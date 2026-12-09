@@ -1,0 +1,940 @@
+/* Typed block IR. Scalar SSA values are local to a block. Explicit virtual
+ * variables carry mutable state across blocks. */
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+  AIR_VALUES = 128,
+  AIR_BLOCKS = 32,
+  AIR_BYTES = 8192,
+  AIR_MAX_VALUES = 1u << 20,
+  AIR_MAX_BLOCKS = 1u << 16,
+  AIR_MAX_BYTES = 1u << 22
+};
+
+typedef enum {
+  AIR_I64 = 0,
+  AIR_U64 = 1,
+  AIR_F64 = 2,
+  AIR_BOOL = 3
+} AirType;
+
+typedef enum {
+  AIR_CC_EQ = 0,
+  AIR_CC_NE = 1,
+  AIR_CC_SLT = 2,
+  AIR_CC_SLE = 3,
+  AIR_CC_SGT = 4,
+  AIR_CC_SGE = 5,
+  AIR_CC_ULT = 6,
+  AIR_CC_ULE = 7,
+  AIR_CC_UGT = 8,
+  AIR_CC_UGE = 9
+} AirCc;
+
+typedef enum {
+  AIR_NOP = 0,
+  AIR_ARG,          /* imm = param index (0..argc-1), type = I64/U64/F64 */
+  AIR_IMM,          /* imm = 64-bit constant (int or IEEE-754 f64 bits) */
+  AIR_COPY,         /* a */
+  AIR_VGET,         /* imm = var id */
+  AIR_VSET,         /* imm = var id, a = value */
+  AIR_FRAME_ADDR,   /* imm = signed byte offset from the logical frame base */
+  AIR_PIN_GET,      /* aux = physical GPR index */
+  AIR_PIN_SET,      /* aux = physical GPR index, a = value */
+  AIR_PIN_ADDR,     /* aux = pin table index (0..npins-1) */
+  AIR_DATA_ADDR,    /* aux = data_idx, imm = extra byte offset */
+  AIR_SHORT_ADDR,   /* aux = data_idx (short relocation) */
+  AIR_LADDR,        /* aux = target block index */
+  /* Integer unary & binary */
+  AIR_ZERO,         /* !a -> 0/1 */
+  AIR_NEG,          /* -a */
+  AIR_BNOT,         /* ~a */
+  AIR_SEXT,         /* a, aux = source width (1, 2, 4) */
+  AIR_ZEXT,         /* a, aux = source width (1, 2, 4) */
+  AIR_ADD,
+  AIR_SUB,
+  AIR_MUL,
+  AIR_UMULHI,       /* high 64 bits of a full unsigned product */
+  AIR_SDIV,
+  AIR_UDIV,
+  AIR_SMOD,
+  AIR_UMOD,
+  AIR_AND,
+  AIR_OR,
+  AIR_XOR,
+  AIR_SHL,
+  AIR_SHR,          /* logical (unsigned) right shift */
+  AIR_SAR,          /* arithmetic (signed) right shift */
+  AIR_ICMP,         /* a, b, aux = AirCc */
+  AIR_SELECT,       /* a = cond, b = true_val, c = false_val */
+  /* Floating-point (F64) */
+  AIR_FADD,
+  AIR_FSUB,
+  AIR_FMUL,
+  AIR_FDIV,
+  AIR_FNEG,
+  AIR_FABS,
+  AIR_FSQRT,
+  AIR_FCMP,         /* a, b, aux = AirCc (EQ, NE, SLT, SLE, SGT, SGE) */
+  AIR_I2F,          /* signed i64 -> f64 */
+  AIR_U2F,          /* unsigned u64 -> f64 */
+  AIR_F2I,          /* f64 -> signed i64 (saturating, NaN -> 0) */
+  AIR_F2U,          /* f64 -> unsigned u64 (saturating, NaN/neg -> 0) */
+  AIR_BITCAST_I2F,  /* i64 bits -> f64 */
+  AIR_BITCAST_F2I,  /* f64 -> i64 bits */
+  /* Memory, segments, atomics, builtins */
+  AIR_LOAD,         /* a = addr, aux = width | (is_signed << 4) | (is_f64 << 5) */
+  AIR_STORE,        /* a = addr, b = val, aux = width | (is_f64 << 5) */
+  AIR_SEG_LOAD,     /* imm = segment offset, aux = is_gs */
+  AIR_ATOMIC_RMW,   /* a = addr, b = val, aux = width | (rmw_op << 4) | (is_signed << 8) */
+  AIR_BITOP,        /* a = addr, b = bit, aux = (op << 1) | lock */
+  AIR_MEMCPY_SMALL, /* a = dst, b = src, imm = size (1..128) */
+  AIR_MEMSET_SMALL, /* a = dst, aux = byte (0..255), imm = size (1..128) */
+  AIR_MEMCMP_SMALL, /* a = lhs, b = rhs, imm = size (1..128) -> 0/1 */
+  AIR_BOUNDS_CHECK, /* a = addr, aux = width */
+  /* Calls & inline raw asm */
+  AIR_CALL,         /* aux = call_id, a = callee (if !is_short) */
+  AIR_RAW_ASM       /* aux = asm_id */
+} AirOp;
+
+typedef enum {
+  AIR_NEXT = 0,
+  AIR_RET = 1,
+  AIR_JMP = 2,
+  AIR_JNZ = 3,
+  AIR_JMPI = 4,
+  AIR_TRAP = 5
+} AirExit;
+
+typedef struct {
+  AirOp op;
+  AirType type;
+  unsigned a, b, c;
+  int aux;
+  uint64_t imm;
+  int line;
+} AirValue;
+
+typedef struct {
+  unsigned start, end, result, target;
+  AirExit exit;
+  int line;
+} AirBlock;
+
+typedef struct {
+  AirType type;
+  unsigned uses;
+} AirVar;
+
+typedef struct {
+  unsigned val;
+  uint8_t is_f64;
+} AirCallArg;
+
+typedef struct {
+  unsigned arg_start;
+  unsigned nargs;
+  uint8_t ret_f64;
+  uint8_t is_vararg;
+  uint8_t is_short;
+  uint8_t has_vargc_val;
+  uint8_t frame_read_only;  /* Frontend guarantees no writes to private frame slots. */
+  int short_data_idx;
+  int vargc_imm;
+  unsigned vargc_val;
+} AirCall;
+
+typedef struct {
+  const uint8_t *bytes;
+  unsigned len;
+  unsigned reloc_start;
+  unsigned nrelocs;
+  unsigned emit_off;
+} AirRawAsm;
+
+typedef struct {
+  AirValue *v;
+  unsigned nv, vcap;
+  AirBlock *block;
+  unsigned nb, bcap;
+  AirVar *vars;
+  unsigned nvars, varcap;
+  AirCall *calls;
+  unsigned ncalls, callcap;
+  AirCallArg *call_args;
+  unsigned ncall_args, call_argcap;
+  AirRawAsm *asms;
+  unsigned nasms, asmcap;
+  uint8_t *param_f64;
+  unsigned argc, param_cap;
+  int ret_f64;
+  int is_vararg;
+  int is_aot;
+  int use_avx;
+  uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
+  int frame_size;   /* size of frame locals at negative offsets */
+  int neg_span;     /* extent of positive logical frame offsets */
+  int extra_frame;  /* static scratch frame bytes (varargs, foreign calls, jump tables) */
+  int npins;
+  int pin_regs[32];
+  uint64_t bc_base;
+  uint64_t bc_span;
+  uint64_t bc_shadow;
+  uint64_t bc_fail_fn;
+} AirFunction;
+
+typedef struct {
+  unsigned *last;   /* 0 denotes dead definition */
+  int *reg;         /* physical target register, -1 if spilled/imm */
+  int *spill;       /* spill slot index if reg == -1 */
+  int *var_reg;     /* callee-saved physical reg for AirVar, -1 if stack slot */
+  int *var_slot;    /* stack slot index for AirVar if var_reg == -1 */
+  unsigned cap, var_cap;
+  unsigned slots;       /* spill slots for block-local SSA values */
+  unsigned var_slots;   /* stack slots for unpromoted AirVars */
+  uint16_t saved_gprs;  /* bitmask of callee-saved GPRs used by this function */
+  uint16_t saved_xmms;  /* bitmask of callee-saved XMMs used (Win64 XMM6..15) */
+  int has_calls;
+} AirAllocation;
+
+/*@ assigns \nothing;
+    ensures -1 <= \result <= 3;
+*/
+static inline int air_arity(AirOp op) {
+  switch (op) {
+  case AIR_NOP:
+  case AIR_ARG:
+  case AIR_IMM:
+  case AIR_VGET:
+  case AIR_FRAME_ADDR:
+  case AIR_PIN_GET:
+  case AIR_PIN_ADDR:
+  case AIR_DATA_ADDR:
+  case AIR_SHORT_ADDR:
+  case AIR_LADDR:
+  case AIR_SEG_LOAD:
+  case AIR_RAW_ASM:
+    return 0;
+  case AIR_COPY:
+  case AIR_VSET:
+  case AIR_PIN_SET:
+  case AIR_ZERO:
+  case AIR_NEG:
+  case AIR_BNOT:
+  case AIR_SEXT:
+  case AIR_ZEXT:
+  case AIR_FNEG:
+  case AIR_FABS:
+  case AIR_FSQRT:
+  case AIR_I2F:
+  case AIR_U2F:
+  case AIR_F2I:
+  case AIR_F2U:
+  case AIR_BITCAST_I2F:
+  case AIR_BITCAST_F2I:
+  case AIR_LOAD:
+  case AIR_MEMSET_SMALL:
+  case AIR_BOUNDS_CHECK:
+    return 1;
+  case AIR_ADD:
+  case AIR_SUB:
+  case AIR_MUL:
+  case AIR_UMULHI:
+  case AIR_SDIV:
+  case AIR_UDIV:
+  case AIR_SMOD:
+  case AIR_UMOD:
+  case AIR_AND:
+  case AIR_OR:
+  case AIR_XOR:
+  case AIR_SHL:
+  case AIR_SHR:
+  case AIR_SAR:
+  case AIR_ICMP:
+  case AIR_FADD:
+  case AIR_FSUB:
+  case AIR_FMUL:
+  case AIR_FDIV:
+  case AIR_FCMP:
+  case AIR_STORE:
+  case AIR_ATOMIC_RMW:
+  case AIR_BITOP:
+  case AIR_MEMCPY_SMALL:
+  case AIR_MEMCMP_SMALL:
+    return 2;
+  case AIR_SELECT:
+    return 3;
+  case AIR_CALL:
+    return 0; /* operands tracked in AirCall */
+  default:
+    return -1;
+  }
+}
+
+/*@ assigns \nothing;
+    ensures \result == 0 || \result == 1;
+*/
+static inline int air_has_side_effect(AirOp op) {
+  switch (op) {
+  case AIR_VSET:
+  case AIR_PIN_GET:
+  case AIR_PIN_SET:
+  case AIR_LOAD:
+  case AIR_STORE:
+  case AIR_SEG_LOAD:
+  case AIR_ATOMIC_RMW:
+  case AIR_BITOP:
+  case AIR_MEMCPY_SMALL:
+  case AIR_MEMSET_SMALL:
+  case AIR_BOUNDS_CHECK:
+  case AIR_CALL:
+  case AIR_RAW_ASM:
+  case AIR_SDIV:
+  case AIR_UDIV:
+  case AIR_SMOD:
+  case AIR_UMOD:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static inline int air_is_f64_type(AirType t) { return t == AIR_F64; }
+
+/*@ assigns \nothing;
+    ensures \result != 0 ==> lo <= id < use <= AIR_MAX_VALUES;
+*/
+static int air_operand(unsigned lo, unsigned use, unsigned id) {
+  return lo <= id && id < use && use <= AIR_MAX_VALUES;
+}
+
+static int air_valid(const AirFunction *f) {
+  if (!f->nb || f->nb > AIR_MAX_BLOCKS || f->nv > AIR_MAX_VALUES)
+    return 0;
+  unsigned end = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->start != end || b->end < end || b->end > f->nv)
+      return 0;
+    for (unsigned i = b->start; i < b->end; i++) {
+      const AirValue *v = &f->v[i];
+      int arity = air_arity(v->op);
+      if (arity < 0 || (unsigned)v->type > AIR_BOOL)
+        return 0;
+      if (v->op == AIR_ARG && v->imm >= f->argc)
+        return 0;
+      if ((v->op == AIR_VGET || v->op == AIR_VSET) && v->imm >= f->nvars)
+        return 0;
+      if (v->op == AIR_LADDR && (unsigned)v->aux >= f->nb)
+        return 0;
+      if (arity >= 1 && !air_operand(b->start, i, v->a))
+        return 0;
+      if (arity >= 2 && !air_operand(b->start, i, v->b))
+        return 0;
+      if (arity == 3 && !air_operand(b->start, i, v->c))
+        return 0;
+      if (v->op == AIR_CALL) {
+        if ((unsigned)v->aux >= f->ncalls)
+          return 0;
+        const AirCall *c = &f->calls[v->aux];
+        if (!c->is_short && !air_operand(b->start, i, v->a))
+          return 0;
+        if (c->arg_start + c->nargs > f->ncall_args)
+          return 0;
+        for (unsigned j = 0; j < c->nargs; j++)
+          if (!air_operand(b->start, i, f->call_args[c->arg_start + j].val))
+            return 0;
+        if (c->has_vargc_val && !air_operand(b->start, i, c->vargc_val))
+          return 0;
+      }
+      if (v->op == AIR_RAW_ASM && (unsigned)v->aux >= f->nasms)
+        return 0;
+    }
+    if ((unsigned)b->exit > AIR_TRAP)
+      return 0;
+    if ((b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) &&
+        !air_operand(b->start, b->end, b->result))
+      return 0;
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target >= f->nb)
+      return 0;
+    if ((b->exit == AIR_NEXT || b->exit == AIR_JNZ) && k + 1 >= f->nb)
+      return 0;
+    end = b->end;
+  }
+  return end == f->nv;
+}
+
+/*@ requires \valid(out);
+    assigns *out;
+    ensures \result == 0 || \result == 1;
+*/
+static int air_fold_un(AirOp op, int aux, uint64_t val, uint64_t *out) {
+  switch (op) {
+  case AIR_ZERO: *out = !val; return 1;
+  case AIR_NEG:  *out = 0ULL - val; return 1;
+  case AIR_BNOT: *out = ~val; return 1;
+  case AIR_SEXT:
+    if (aux == 1) {
+      uint64_t b = val & 0xffULL;
+      *out = b >= 0x80ULL ? (b | 0xffffffffffffff00ULL) : b;
+    } else if (aux == 2) {
+      uint64_t h = val & 0xffffULL;
+      *out = h >= 0x8000ULL ? (h | 0xffffffffffff0000ULL) : h;
+    } else {
+      uint64_t w = val & 0xffffffffULL;
+      *out = w >= 0x80000000ULL ? (w | 0xffffffff00000000ULL) : w;
+    }
+    return 1;
+  case AIR_ZEXT:
+    if (aux == 1) *out = val & 0xffULL;
+    else if (aux == 2) *out = val & 0xffffULL;
+    else *out = val & 0xffffffffULL;
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/*@ assigns \nothing; */
+static uint64_t air_fold_bin(AirOp op, uint64_t lhs, uint64_t rhs) {
+  unsigned s = (unsigned)(rhs % 64u);
+  switch (op) {
+  case AIR_ADD: return lhs + rhs;
+  case AIR_SUB: return lhs - rhs;
+  case AIR_MUL: return lhs * rhs;
+  case AIR_AND: return lhs & rhs;
+  case AIR_OR:  return lhs | rhs;
+  case AIR_XOR: return lhs ^ rhs;
+  case AIR_SHL: return lhs << s;
+  case AIR_SHR: return lhs >> s;
+  case AIR_SAR: {
+    if (s == 0u) return lhs;
+    uint64_t q = lhs >> s;
+    if (lhs >= 0x8000000000000000ULL) q |= (~0ULL) << (64u - s);
+    return q;
+  }
+  default: return 0;
+  }
+}
+
+/*@ assigns \nothing;
+    ensures \result == 0 || \result == 1;
+*/
+static uint64_t air_fold_icmp(AirCc cc, uint64_t a, uint64_t b) {
+  uint64_t sa = a ^ 0x8000000000000000ULL;
+  uint64_t sb = b ^ 0x8000000000000000ULL;
+  switch (cc) {
+  case AIR_CC_EQ:  return a == b;
+  case AIR_CC_NE:  return a != b;
+  case AIR_CC_SLT: return sa < sb;
+  case AIR_CC_SLE: return sa <= sb;
+  case AIR_CC_SGT: return sa > sb;
+  case AIR_CC_SGE: return sa >= sb;
+  case AIR_CC_ULT: return a < b;
+  case AIR_CC_ULE: return a <= b;
+  case AIR_CC_UGT: return a > b;
+  case AIR_CC_UGE: return a >= b;
+  default: return 0;
+  }
+}
+
+/*@ requires \valid(shift_out);
+    assigns *shift_out;
+    ensures \result == 0 || \result == 1;
+    ensures \result != 0 ==> *shift_out < 64;
+*/
+static int air_is_pow2(uint64_t x, unsigned *shift_out) {
+  if (!x || (x & (x - 1u))) return 0;
+  unsigned s = 0;
+  /*@ loop invariant 0 <= s < 64;
+      loop assigns s;
+      loop variant 64 - s;
+  */
+  while (s < 63u && (x >> s) > 1u) s++;
+  *shift_out = s;
+  return 1;
+}
+
+/*@ assigns \nothing;
+    ensures \result == 0 || \result == 1;
+*/
+static int air_is_identity_rhs(AirOp op, uint64_t rhs_imm) {
+  if (rhs_imm == 0 &&
+      (op == AIR_ADD || op == AIR_SUB || op == AIR_OR || op == AIR_XOR ||
+       op == AIR_SHL || op == AIR_SHR || op == AIR_SAR))
+    return 1;
+  if (rhs_imm == 1 && (op == AIR_MUL || op == AIR_SDIV || op == AIR_UDIV))
+    return 1;
+  if (rhs_imm == UINT64_MAX && op == AIR_AND)
+    return 1;
+  return 0;
+}
+
+/*@ assigns \nothing;
+    ensures \result == 0 || \result == 1;
+*/
+static int air_is_zero_rhs(AirOp op, uint64_t rhs_imm) {
+  return rhs_imm == 0 && (op == AIR_MUL || op == AIR_AND);
+}
+
+static int air_is_boolean(const AirValue *v) {
+  return v->op == AIR_ICMP || v->op == AIR_FCMP || v->op == AIR_ZERO;
+}
+
+static AirCc air_invert_icmp(AirCc cc) {
+  static const AirCc inverse[] = {
+    [AIR_CC_EQ] = AIR_CC_NE, [AIR_CC_NE] = AIR_CC_EQ,
+    [AIR_CC_SLT] = AIR_CC_SGE, [AIR_CC_SLE] = AIR_CC_SGT,
+    [AIR_CC_SGT] = AIR_CC_SLE, [AIR_CC_SGE] = AIR_CC_SLT,
+    [AIR_CC_ULT] = AIR_CC_UGE, [AIR_CC_ULE] = AIR_CC_UGT,
+    [AIR_CC_UGT] = AIR_CC_ULE, [AIR_CC_UGE] = AIR_CC_ULT,
+  };
+  return inverse[cc];
+}
+
+/* Literal remainder traps only for zero or signed MIN / -1. */
+static int air_rem_is_nontrapping(const AirFunction *f, const AirValue *v) {
+  if (v->op != AIR_UMOD && v->op != AIR_SMOD) return 0;
+  const AirValue *d = &f->v[v->b];
+  return d->op == AIR_IMM && d->imm &&
+         (v->op == AIR_UMOD || d->imm != UINT64_MAX);
+}
+
+static void air_mark_use(AirAllocation *alloc, unsigned id, unsigned at) {
+  if (alloc->last[id] < at) alloc->last[id] = at;
+}
+
+static void air_liveness_block(const AirFunction *f, AirAllocation *alloc,
+                               const AirBlock *b) {
+  if (b->end > b->start)
+    memset(alloc->last + b->start, 0, (b->end - b->start) * sizeof *alloc->last);
+  if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI)
+    air_mark_use(alloc, b->result, b->end + 1);
+  for (unsigned i = b->end; i-- > b->start;) {
+    const AirValue *v = &f->v[i];
+    if (!alloc->last[i] && air_has_side_effect(v->op) &&
+        !air_rem_is_nontrapping(f, v))
+      alloc->last[i] = i + 1;
+    if (!alloc->last[i]) continue;
+    if (v->op == AIR_CALL) {
+      const AirCall *c = &f->calls[v->aux];
+      if (!c->is_short) air_mark_use(alloc, v->a, i + 1);
+      for (unsigned j = 0; j < c->nargs; j++)
+        air_mark_use(alloc, f->call_args[c->arg_start + j].val, i + 1);
+      if (c->has_vargc_val) air_mark_use(alloc, c->vargc_val, i + 1);
+      continue;
+    }
+    int n = air_arity(v->op);
+    if (n >= 1) air_mark_use(alloc, v->a, i + 1);
+    if (n >= 2) air_mark_use(alloc, v->b, i + 1);
+    if (n == 3) air_mark_use(alloc, v->c, i + 1);
+  }
+}
+
+static unsigned air_follow_empty(const unsigned *empty_next, unsigned target) {
+  for (unsigned hops = 0; hops < 16; hops++) {
+    unsigned next = empty_next[target];
+    if (next == UINT32_MAX || next == target) break;
+    target = next;
+  }
+  return target;
+}
+
+static int air_eval_vget_expr(const AirFunction *f, unsigned id,
+                              unsigned var_id, uint64_t imm_val,
+                              unsigned depth, uint64_t *out) {
+  if (depth > 4) return 0;
+  const AirValue *v = &f->v[id];
+  if (air_is_f64_type(v->type)) return 0;
+  if (v->op == AIR_IMM) { *out = v->imm; return 1; }
+  if (v->op == AIR_VGET) {
+    if ((unsigned)v->imm != var_id) return 0;
+    *out = imm_val;
+    return 1;
+  }
+  if (v->op == AIR_COPY)
+    return air_eval_vget_expr(f, v->a, var_id, imm_val, depth + 1, out);
+  if (v->op == AIR_ZERO) {
+    uint64_t x = 0;
+    if (!air_eval_vget_expr(f, v->a, var_id, imm_val, depth + 1, &x)) return 0;
+    *out = !x;
+    return 1;
+  }
+  if (v->op == AIR_ICMP) {
+    uint64_t x = 0, y = 0;
+    if (!air_eval_vget_expr(f, v->a, var_id, imm_val, depth + 1, &x) ||
+        !air_eval_vget_expr(f, v->b, var_id, imm_val, depth + 1, &y))
+      return 0;
+    *out = air_fold_icmp((AirCc)v->aux, x, y);
+    return 1;
+  }
+  return 0;
+}
+
+/* True iff block blk_idx has no side-effecting live ops and its AIR_JNZ
+ * condition depends solely on var_id (and constants). */
+static int air_eval_pure_vget_branch(const AirFunction *f,
+                                     const AirAllocation *alloc,
+                                     unsigned blk_idx, unsigned var_id,
+                                     uint64_t imm_val, int *taken_out) {
+  const AirBlock *t = &f->block[blk_idx];
+  if (t->exit != AIR_JNZ) return 0;
+  for (unsigned i = t->start; i < t->end; i++) {
+    if (alloc->last[i] && air_has_side_effect(f->v[i].op))
+      return 0;
+  }
+  uint64_t res = 0;
+  if (!air_eval_vget_expr(f, t->result, var_id, imm_val, 0, &res))
+    return 0;
+  *taken_out = res != 0;
+  return 1;
+}
+
+/* Bounded empty-block forwarding and pure single-var jump threading.
+ * Never deletes/renumbers blocks or rewrites AIR_LADDR / AIR_JMPI targets. */
+static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
+                             const unsigned *exit_var,
+                             const uint64_t *exit_imm) {
+  if (f->nb <= 1) return;
+  unsigned *empty_next = (unsigned *)malloc(f->nb * sizeof *empty_next);
+  if (!empty_next) return;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    empty_next[k] = UINT32_MAX;
+    if (b->exit != AIR_JMP && b->exit != AIR_NEXT) continue;
+    int has_live = 0;
+    for (unsigned i = b->start; i < b->end; i++) {
+      if (alloc->last[i]) { has_live = 1; break; }
+    }
+    if (!has_live)
+      empty_next[k] = b->exit == AIR_JMP ? b->target : k + 1;
+  }
+
+  for (unsigned k = 0; k < f->nb; k++) {
+    AirBlock *b = &f->block[k];
+    if (b->exit == AIR_JMP) {
+      unsigned t = air_follow_empty(empty_next, b->target);
+      if (exit_var[k] != UINT32_MAX) {
+        for (unsigned h = 0; h < 8; h++) {
+          int taken = 0;
+          if (!air_eval_pure_vget_branch(f, alloc, t, exit_var[k], exit_imm[k], &taken))
+            break;
+          unsigned next = air_follow_empty(empty_next, taken ? f->block[t].target : t + 1);
+          if (next == t) break;
+          t = next;
+        }
+      }
+      b->target = t;
+      if (b->target == k + 1 && k + 1 < f->nb) {
+        b->exit = AIR_NEXT;
+        b->target = 0;
+      }
+    } else if (b->exit == AIR_JNZ) {
+      unsigned t = air_follow_empty(empty_next, b->target);
+      unsigned ft = air_follow_empty(empty_next, k + 1);
+      b->target = t;
+      if (t == ft) {
+        if (ft == k + 1) {
+          b->exit = AIR_NEXT;
+          b->target = 0;
+        } else {
+          b->exit = AIR_JMP;
+          b->target = ft;
+        }
+        b->result = 0;
+        air_liveness_block(f, alloc, b);
+      }
+    } else if (b->exit == AIR_NEXT && exit_var[k] != UINT32_MAX) {
+      unsigned t = air_follow_empty(empty_next, k + 1);
+      int taken = 0;
+      if (air_eval_pure_vget_branch(f, alloc, t, exit_var[k], exit_imm[k], &taken)) {
+        unsigned dest = air_follow_empty(empty_next, taken ? f->block[t].target : t + 1);
+        for (unsigned h = 0; h < 7; h++) {
+          if (!air_eval_pure_vget_branch(f, alloc, dest, exit_var[k], exit_imm[k], &taken))
+            break;
+          unsigned next = air_follow_empty(empty_next, taken ? f->block[dest].target : dest + 1);
+          if (next == dest) break;
+          dest = next;
+        }
+        if (dest != k + 1) {
+          b->exit = AIR_JMP;
+          b->target = dest;
+        }
+      }
+    }
+  }
+  free(empty_next);
+}
+
+/* Cheap per-block optimization pass:
+ * 1. Copy & identity propagation (x+0, x-0, x*1, x|0, x^0, x&-1, COPY).
+ * 2. Integer constant folding and same-SSA-value identities.
+ * 3. Local virtual-variable forwarding and constant branch folding.
+ * 4. Backward liveness walk (dead pure definitions get last[i] == 0).
+ * 5. Bounded empty-block forwarding and pure single-var jump threading. */
+static int air_optimize(AirFunction *f, AirAllocation *alloc) {
+  if (f->nv > alloc->cap) {
+    unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
+    free(alloc->last);
+    free(alloc->reg);
+    free(alloc->spill);
+    alloc->last = (unsigned *)malloc(nc * sizeof *alloc->last);
+    alloc->reg = (int *)malloc(nc * sizeof *alloc->reg);
+    alloc->spill = (int *)malloc(nc * sizeof *alloc->spill);
+    if (!alloc->last || !alloc->reg || !alloc->spill) {
+      alloc->cap = 0;
+      return 0;
+    }
+    alloc->cap = nc;
+  }
+  if (f->nv) memset(alloc->last, 0, f->nv * sizeof *alloc->last);
+
+  /* Track only block-local definitions of compiler-owned virtual slots.
+     The combined array adds no allocation on the JIT hot path. */
+  size_t words = (size_t)f->nv + f->nvars + f->nb;
+  if (words > SIZE_MAX / sizeof(unsigned)) return 0;
+  unsigned *source = (unsigned *)malloc((words ? words : 1) * sizeof *source);
+  uint64_t *exit_imm = f->nb > 1 ? (uint64_t *)malloc(f->nb * sizeof *exit_imm) : NULL;
+  if (!source || (f->nb > 1 && !exit_imm)) {
+    free(source);
+    free(exit_imm);
+    return 0;
+  }
+  unsigned *last_set = source + f->nv;
+  unsigned *exit_var = last_set + f->nvars;
+  for (unsigned j = 0; j < f->nvars; ++j) last_set[j] = UINT32_MAX;
+
+  alloc->has_calls = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    AirBlock *b = &f->block[k];
+    unsigned forward_from = b->start;
+    unsigned block_last_vset = UINT32_MAX;
+    for (unsigned i = b->start; i < b->end; i++) {
+      AirValue *v = &f->v[i];
+      source[i] = i;
+      /* Keep the store itself, including writes observed by successor
+         blocks. Don't reason through calls, inline asm or physical pins. */
+      if (v->op == AIR_VGET) {
+        unsigned set = last_set[v->imm];
+        if (set >= forward_from && set < i) {
+          unsigned value = f->v[set].a;
+          if (f->v[value].type == v->type) source[i] = value;
+        }
+        continue;
+      }
+      if (v->op == AIR_VSET) {
+        v->a = source[v->a];
+        last_set[v->imm] = i;
+        block_last_vset = i;
+        continue;
+      }
+      if (v->op == AIR_CALL || v->op == AIR_RAW_ASM ||
+          v->op == AIR_PIN_SET || v->op == AIR_PIN_ADDR) {
+        forward_from = i + 1;
+        block_last_vset = UINT32_MAX;
+      }
+      if (v->op == AIR_CALL) {
+        alloc->has_calls = 1;
+        AirCall *c = &f->calls[v->aux];
+        if (!c->is_short) v->a = source[v->a];
+        for (unsigned j = 0; j < c->nargs; j++) {
+          unsigned arg = f->call_args[c->arg_start + j].val;
+          f->call_args[c->arg_start + j].val = source[arg];
+        }
+        if (c->has_vargc_val) c->vargc_val = source[c->vargc_val];
+        continue;
+      }
+      int arity = air_arity(v->op);
+      if (arity <= 0) continue;
+      v->a = source[v->a];
+      if (arity >= 2) v->b = source[v->b];
+      if (arity == 3) v->c = source[v->c];
+      const AirValue *a = &f->v[v->a];
+      const AirValue *rhs = arity >= 2 ? &f->v[v->b] : a;
+
+      if (v->op == AIR_COPY) {
+        if (a->type == v->type || (!air_is_f64_type(a->type) && !air_is_f64_type(v->type))) {
+          source[i] = v->a;
+          continue;
+        }
+      }
+      /* HolyC boolifies conditions before negating them. Keep one integer
+       * compare so a target can branch on flags or the original operands. */
+      if (v->op == AIR_ICMP && rhs->op == AIR_IMM && !rhs->imm &&
+          air_is_boolean(a) && (v->aux == AIR_CC_EQ || v->aux == AIR_CC_NE)) {
+        if (v->aux == AIR_CC_NE) {
+          source[i] = v->a;
+          continue;
+        }
+        v->op = AIR_ZERO;
+        arity = 1;
+      }
+      if (v->op == AIR_ZERO && a->op == AIR_ICMP) {
+        v->op = AIR_ICMP;
+        v->aux = air_invert_icmp((AirCc)a->aux);
+        v->a = a->a;
+        v->b = a->b;
+        continue;
+      }
+      /* These conversions reinterpret all 64 bits, including NaN payloads
+       * and the sign bit of zero. Numeric conversions are separate opcodes. */
+      if (v->op == AIR_BITCAST_I2F || v->op == AIR_BITCAST_F2I) {
+        if (a->op == AIR_IMM) {
+          v->op = AIR_IMM;
+          v->imm = a->imm;
+          continue;
+        }
+        if (((v->op == AIR_BITCAST_I2F && a->op == AIR_BITCAST_F2I) ||
+             (v->op == AIR_BITCAST_F2I && a->op == AIR_BITCAST_I2F)) &&
+            f->v[a->a].type == v->type) {
+          source[i] = a->a;
+          continue;
+        }
+      }
+      if (arity == 1 && a->op == AIR_IMM) {
+        uint64_t folded = 0;
+        if (air_fold_un(v->op, v->aux, a->imm, &folded)) {
+          v->op = AIR_IMM;
+          v->imm = folded;
+          continue;
+        }
+      }
+      if (arity == 2 && !air_is_f64_type(v->type)) {
+        if (v->a == v->b && !air_is_f64_type(a->type)) {
+          if (v->op == AIR_AND || v->op == AIR_OR) {
+            source[i] = v->a;
+            continue;
+          }
+          if (v->op == AIR_SUB || v->op == AIR_XOR || v->op == AIR_ICMP) {
+            v->imm = v->op == AIR_ICMP
+                         ? air_fold_icmp((AirCc)v->aux, 0, 0) : 0;
+            v->op = AIR_IMM;
+            continue;
+          }
+        }
+        if (rhs->op == AIR_IMM) {
+          if (air_is_identity_rhs(v->op, rhs->imm)) {
+            source[i] = v->a;
+            continue;
+          }
+          if (air_is_zero_rhs(v->op, rhs->imm)) {
+            v->op = AIR_IMM;
+            v->imm = 0;
+            continue;
+          }
+        }
+        if (a->op == AIR_IMM && rhs->op == AIR_IMM) {
+          if (v->op == AIR_ADD || v->op == AIR_SUB || v->op == AIR_MUL ||
+              v->op == AIR_AND || v->op == AIR_OR || v->op == AIR_XOR ||
+              v->op == AIR_SHL || v->op == AIR_SHR || v->op == AIR_SAR) {
+            v->imm = air_fold_bin(v->op, a->imm, rhs->imm);
+            v->op = AIR_IMM;
+            continue;
+          }
+          if (v->op == AIR_ICMP) {
+            v->imm = air_fold_icmp((AirCc)v->aux, a->imm, rhs->imm);
+            v->op = AIR_IMM;
+            continue;
+          }
+        }
+
+      }
+    }
+
+    exit_var[k] = UINT32_MAX;
+    if (f->nb > 1 && block_last_vset != UINT32_MAX) {
+      const AirValue *sv = &f->v[block_last_vset];
+      const AirValue *rv = &f->v[sv->a];
+      if (rv->op == AIR_IMM && !air_is_f64_type(rv->type)) {
+        exit_var[k] = (unsigned)sv->imm;
+        exit_imm[k] = rv->imm;
+      }
+    }
+
+    if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) {
+      b->result = source[b->result];
+      const AirValue *r = &f->v[b->result];
+      if (b->exit == AIR_JNZ && r->op == AIR_IMM && !air_is_f64_type(r->type)) {
+        b->exit = r->imm && b->target != k + 1 ? AIR_JMP : AIR_NEXT;
+        if (b->exit == AIR_NEXT) b->target = 0;
+        b->result = 0;
+      }
+    }
+
+    air_liveness_block(f, alloc, b);
+  }
+  if (f->nb > 1)
+    air_thread_jumps(f, alloc, exit_var, exit_imm);
+  free(exit_imm);
+  free(source);
+  return 1;
+}
+
+enum { AIR_FRAME_FOLDED = -2 };
+
+/* A frame address used only as a memory base needs no materialized SSA value. */
+static void air_fold_frame_addresses(const AirFunction *f, AirAllocation *a) {
+  for (unsigned i = 0; i < f->nv; i++)
+    a->spill[i] = f->v[i].op == AIR_FRAME_ADDR ? AIR_FRAME_FOLDED : -1;
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (!a->last[i]) continue;
+    const AirValue *v = &f->v[i];
+    int n = air_arity(v->op);
+    if (n >= 1 && v->op != AIR_LOAD && v->op != AIR_STORE) a->spill[v->a] = -1;
+    if (n >= 2) a->spill[v->b] = -1;
+    if (n == 3) a->spill[v->c] = -1;
+    if (v->op == AIR_CALL) {
+      const AirCall *c = &f->calls[v->aux];
+      if (!c->is_short) a->spill[v->a] = -1;
+      if (c->has_vargc_val) a->spill[c->vargc_val] = -1;
+      for (unsigned j = 0; j < c->nargs; j++)
+        a->spill[f->call_args[c->arg_start + j].val] = -1;
+    }
+  }
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI)
+      a->spill[b->result] = -1;
+  }
+}
+
+typedef struct {
+  int64_t offset;
+  int fp;
+} AirScalarFrameSlot;
+
+/* Find full-width, disjoint frame slots when no address derived from this
+ * frame escapes. A call may change arbitrary memory, but it has no pointer
+ * to these slots. Inline asm, pinned registers and bounds-check slow paths
+ * can expose frame state outside this analysis. */
+static inline unsigned air_collect_scalar_frame_slots(
+    const AirFunction *f, const AirAllocation *a, AirScalarFrameSlot *slots,
+    unsigned capacity, int include_arg_homes) {
+  if (f->nasms || f->npins || f->bc_fail_fn) return 0;
+  unsigned count = 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (!a->last[i]) continue;
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_FRAME_ADDR && a->spill[i] != AIR_FRAME_FOLDED) return 0;
+    if (v->op != AIR_LOAD && v->op != AIR_STORE) continue;
+    const AirValue *address = &f->v[v->a];
+    if (address->op != AIR_FRAME_ADDR) continue;
+    int64_t offset = (int64_t)address->imm;
+    int local = offset < 0 && offset >= -(int64_t)f->frame_size;
+    int arg_home = include_arg_homes && offset >= 16 && offset <= f->neg_span;
+    if ((v->aux & 15) != 8 || (offset & 7) || !(local || arg_home)) return 0;
+    unsigned slot = 0;
+    while (slot < count && slots[slot].offset != offset) slot++;
+    if (slot != count) {
+      slots[slot].fp &= v->type == AIR_F64;
+      continue;
+    }
+    if (count == capacity) return 0;
+    slots[count++] = (AirScalarFrameSlot){offset, v->type == AIR_F64};
+  }
+  return count;
+}

@@ -1,0 +1,281 @@
+#undef NDEBUG
+#include <assert.h>
+
+#include "air/block_licm.h"
+
+#define TARGET(exit_, target_) { .exit = (exit_), .target = (target_) }
+#define END(exit_) { .exit = (exit_) }
+#define BIT(k) (UINT64_C(1) << (k))
+
+static void check_diamond(void) {
+  AirBlock blocks[] = {
+    TARGET(AIR_JNZ, 3), TARGET(AIR_JMP, 4), TARGET(AIR_JMP, 4),
+    END(AIR_NEXT), END(AIR_RET), END(AIR_JMPI), TARGET(AIR_JMP, 6),
+  };
+  AirFunction f = { .block = blocks, .nb = 7 };
+  AirCfg cfg;
+  assert(air_cfg_analyze(&f, &cfg));
+  assert(cfg.reachable == (BIT(0) | BIT(1) | BIT(3) | BIT(4)));
+  assert(!cfg.headers);
+  const uint8_t dom[] = {0, 0, AIR_CFG_NO_BLOCK, 0, 0,
+                        AIR_CFG_NO_BLOCK, AIR_CFG_NO_BLOCK};
+  assert(!memcmp(cfg.idom, dom, sizeof dom));
+  assert(air_cfg_dominator_chain(&cfg, 4) == (BIT(0) | BIT(4)));
+  assert(!air_cfg_dominator_chain(&cfg, 6));
+}
+
+static void check_nested_loops(void) {
+  AirBlock blocks[] = {
+    END(AIR_NEXT), TARGET(AIR_JNZ, 7),
+    TARGET(AIR_JNZ, 5), TARGET(AIR_JNZ, 2), TARGET(AIR_JMP, 2),
+    END(AIR_NEXT), TARGET(AIR_JMP, 1), END(AIR_RET),
+  };
+  AirFunction f = { .block = blocks, .nb = 8 };
+  AirCfg cfg;
+  assert(air_cfg_analyze(&f, &cfg));
+  assert(cfg.reachable == 0xff);
+  assert(cfg.headers == (BIT(1) | BIT(2)));
+  assert(cfg.members[1] == 0x7e);
+  assert(cfg.members[2] == (BIT(2) | BIT(3) | BIT(4)));
+  assert(!cfg.members[3] && !cfg.members[7]);
+  assert(cfg.entry_pred[1] == 0 && cfg.entry_pred[2] == 1);
+  assert(cfg.dedicated_preheaders == BIT(1)); /* Inner entry is conditional. */
+  const uint8_t dom[] = {0, 0, 1, 2, 3, 2, 5, 1};
+  assert(!memcmp(cfg.idom, dom, sizeof dom));
+}
+
+static void check_layout_order(void) {
+  AirBlock blocks[] = {
+    TARGET(AIR_JMP, 3), TARGET(AIR_JMP, 3), END(AIR_TRAP),
+    TARGET(AIR_JMP, 1),
+  };
+  AirFunction f = { .block = blocks, .nb = 4 };
+  AirCfg cfg;
+  assert(air_cfg_analyze(&f, &cfg));
+  assert(cfg.headers == BIT(3) && cfg.idom[1] == 3);
+  assert(cfg.members[3] == (BIT(1) | BIT(3)));
+
+  blocks[1].exit = AIR_RET;
+  assert(air_cfg_analyze(&f, &cfg));
+  assert(!cfg.headers && !cfg.members[3]);
+
+  blocks[0].exit = AIR_JNZ;
+  blocks[0].target = 0;
+  assert(air_cfg_analyze(&f, &cfg));
+  assert(cfg.headers == BIT(0) && cfg.members[0] == BIT(0));
+}
+
+static void check_unsupported(void) {
+  AirBlock blocks[] = {
+    TARGET(AIR_JNZ, 2), TARGET(AIR_JMP, 2), TARGET(AIR_JMP, 1),
+  };
+  AirFunction f = { .block = blocks, .nb = 3 };
+  AirCfg cfg;
+  assert(!air_cfg_analyze(&f, &cfg)); /* Two entries to a cycle. */
+  blocks[2].exit = AIR_JMPI;
+  assert(!air_cfg_analyze(&f, &cfg));
+  blocks[2].exit = AIR_NEXT;
+  assert(!air_cfg_analyze(&f, &cfg)); /* Missing fallthrough block. */
+  blocks[2].exit = AIR_RET;
+  f.nasms = 1;
+  assert(!air_cfg_analyze(&f, &cfg));
+}
+
+static void check_bound(void) {
+  AirBlock blocks[AIR_CFG_MAX_BLOCKS + 1] = {{0}};
+  unsigned last = AIR_CFG_MAX_BLOCKS - 1;
+  blocks[last] = (AirBlock)TARGET(AIR_JMP, last - 1);
+  AirFunction f = { .block = blocks, .nb = AIR_CFG_MAX_BLOCKS };
+  AirCfg cfg;
+  assert(air_cfg_analyze(&f, &cfg));
+  assert(cfg.reachable == UINT64_MAX);
+  assert(cfg.idom[last] == last - 1);
+  assert(cfg.headers == BIT(last - 1));
+  assert(cfg.members[last - 1] == (BIT(last) | BIT(last - 1)));
+  f.nb++;
+  assert(!air_cfg_analyze(&f, &cfg));
+}
+
+/* One invariant multiply, one loop-carried variable, and a loop exit.
+ * Changing the multiply's input in the loop must disable the rewrite. */
+static void check_licm(int variant) {
+  AirValue values[] = {
+    {.op=AIR_ARG},
+    {.op=AIR_VSET, .a=0},
+    {.op=AIR_IMM, .imm=0},
+    {.op=AIR_VSET, .a=2, .imm=1},
+    {.op=AIR_VGET},
+    {.op=AIR_IMM, .imm=193},
+    {.op=AIR_MUL, .a=4, .b=5},
+    {.op=AIR_VGET, .imm=1},
+    {.op=AIR_ADD, .a=6, .b=7},
+    {.op=AIR_VSET, .a=8, .imm=1},
+    {.op=AIR_VGET, .imm=1},
+    {.op=AIR_IMM, .imm=1000},
+    {.op=AIR_ICMP, .a=10, .b=11, .aux=AIR_CC_ULT},
+    {.op=AIR_VGET, .imm=1},
+  };
+  AirBlock blocks[] = {
+    {.end=4, .exit=AIR_NEXT},
+    {.start=4, .end=13, .exit=AIR_JNZ, .result=12, .target=1},
+    {.start=13, .end=14, .exit=AIR_RET, .result=13},
+  };
+  if (variant == 1) values[9].imm = 0;
+  if (variant == 2) values[6].op = AIR_SDIV;
+  if (variant == 3) values[1].imm = 1; /* Input slot is not initialized. */
+  AirFunction f = {.v=malloc(sizeof values), .nv=14, .vcap=14, .argc=1,
+                   .block=blocks, .nb=3, .nvars=2, .varcap=2,
+                   .vars=calloc(2, sizeof(AirVar))};
+  AirAllocation a = {0};
+  assert(f.v && f.vars);
+  memcpy(f.v, values, sizeof values);
+  assert(air_valid(&f) && air_optimize(&f, &a));
+  assert(air_licm(&f, &a, 1) == !variant);
+  assert(air_valid(&f));
+  if (!variant) {
+    assert(f.nvars == 3 && f.nv == 18);
+    assert(blocks[0].end == 8 && blocks[1].start == 8);
+    assert(f.v[6].op == AIR_MUL);
+    assert(f.v[7].op == AIR_VSET && f.v[7].imm == 2 && f.v[7].a == 6);
+    assert(f.v[10].op == AIR_VGET && f.v[10].imm == 2);
+    assert(blocks[2].result == 17);
+    assert(air_optimize(&f, &a) && air_valid(&f));
+  }
+  free(a.last); free(a.reg); free(a.spill); free(f.v); free(f.vars);
+}
+
+static void check_licm_frame(int variant) {
+  AirValue values[] = {
+    {.op=AIR_FRAME_ADDR, .imm=(uint64_t)-8},
+    {.op=AIR_ARG},
+    {.op=AIR_STORE, .a=0, .b=1, .aux=8},
+    {.op=AIR_FRAME_ADDR, .imm=(uint64_t)-8},
+    {.op=AIR_LOAD, .a=3, .aux=8},
+    {.op=AIR_IMM, .imm=193},
+    {.op=AIR_MUL, .a=4, .b=5},
+    {.op=AIR_VSET, .a=6},
+    {.op=AIR_VGET},
+  };
+  AirBlock blocks[] = {
+    {.end=3, .exit=AIR_NEXT},
+    {.start=3, .end=8, .exit=AIR_JNZ, .result=7, .target=1},
+    {.start=8, .end=9, .exit=AIR_RET, .result=8},
+  };
+  if (variant == 1) values[7] = (AirValue){.op=AIR_STORE, .a=3, .b=6, .aux=8};
+  if (variant == 2) values[2].aux = 4;
+  if (variant == 3) values[7].a = 3; /* Address escapes into virtual state. */
+  if (variant == 4) values[2].op = AIR_NOP; /* No dominating initialization. */
+  if (variant >= 5) { values[2].aux = 4; values[4].aux = 4; }
+  if (variant == 6) values[7] = (AirValue){.op=AIR_STORE, .a=3, .b=6, .aux=1};
+  /* Branch uses the multiply in the original, so the load can only be
+   * hoisted when the branch instead consumes the constant. */
+  blocks[1].result = 5;
+  AirFunction f = {.v=malloc(sizeof values), .nv=9, .vcap=9, .argc=1,
+                   .block=blocks, .nb=3, .nvars=1, .varcap=1, .frame_size=8,
+                   .vars=calloc(1, sizeof(AirVar))};
+  AirAllocation a = {0};
+  assert(f.v && f.vars);
+  memcpy(f.v, values, sizeof values);
+  /* Keep the synthetic back edge without letting constant folding remove
+   * the fallthrough: liveness alone is sufficient for this unit fixture. */
+  a.cap = f.nv;
+  a.last = calloc(a.cap, sizeof *a.last);
+  a.spill = calloc(a.cap, sizeof *a.spill);
+  assert(a.last && a.spill && air_valid(&f));
+  for (unsigned k = 0; k < f.nb; k++) air_liveness_block(&f, &a, &blocks[k]);
+  int want = variant == 0 || variant == 5;
+  assert(air_licm(&f, &a, variant >= 5 ? 2 : 1) == want);
+  assert(air_valid(&f));
+  if (want) {
+    assert(f.v[4].op == AIR_LOAD);
+    assert(f.v[9].op == AIR_NOP); /* No leftover original load. */
+  }
+  free(a.last); free(a.spill); free(f.v); free(f.vars);
+}
+
+/* Calls cannot see AIR virtual slots, but their explicit callee and
+ * argument SSA references still have to be remapped after insertion. */
+static void check_licm_call(void) {
+  AirValue values[] = {
+    {.op=AIR_ARG},
+    {.op=AIR_VSET,.a=0},
+    {.op=AIR_VGET},
+    {.op=AIR_IMM,.imm=97},
+    {.op=AIR_MUL,.a=2,.b=3},
+    {.op=AIR_IMM,.imm=123},
+    {.op=AIR_CALL,.a=5},
+    {.op=AIR_VSET,.a=6,.imm=1},
+    {.op=AIR_VGET,.imm=1},
+  };
+  AirCall call = {.nargs=1,.has_vargc_val=1,.vargc_val=3};
+  AirCallArg arg = {.val=4};
+  AirBlock blocks[] = {
+    {.end=2,.exit=AIR_NEXT},
+    {.start=2,.end=8,.exit=AIR_JNZ,.result=6,.target=1},
+    {.start=8,.end=9,.exit=AIR_RET,.result=8},
+  };
+  AirFunction f = {.v=malloc(sizeof values),.nv=9,.vcap=9,.argc=1,
+                   .block=blocks,.nb=3,.nvars=2,.varcap=2,
+                   .vars=calloc(2,sizeof(AirVar)),.calls=&call,.ncalls=1,
+                   .call_args=&arg,.ncall_args=1};
+  AirAllocation a = {0};
+  assert(f.v && f.vars);
+  memcpy(f.v, values, sizeof values);
+  assert(air_valid(&f) && air_optimize(&f, &a));
+  assert(!air_licm(&f, &a, 1));
+  assert(air_licm(&f, &a, 2));
+  assert(air_valid(&f) && f.v[10].op == AIR_CALL && f.v[10].a == 9);
+  assert(arg.val == 8 && call.vargc_val == 7 && f.v[arg.val].op == AIR_VGET);
+  assert(air_optimize(&f, &a) && air_valid(&f));
+  free(a.last); free(a.reg); free(a.spill); free(f.v); free(f.vars);
+}
+
+static void check_licm_frame_call(int mode, int trusted) {
+  AirValue values[] = {
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},
+    {.op=AIR_ARG},
+    {.op=AIR_STORE,.a=0,.b=1,.aux=8},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},
+    {.op=AIR_LOAD,.a=3,.aux=8},
+    {.op=AIR_IMM,.imm=97},
+    {.op=AIR_MUL,.a=4,.b=5},
+    {.op=AIR_CALL},
+    {.op=AIR_VSET,.a=6},
+    {.op=AIR_VGET},
+  };
+  AirCall call = {.is_short=1,.frame_read_only=trusted};
+  AirBlock blocks[] = {
+    {.end=3,.exit=AIR_NEXT},
+    {.start=3,.end=9,.exit=AIR_JNZ,.result=7,.target=1},
+    {.start=9,.end=10,.exit=AIR_RET,.result=9},
+  };
+  AirFunction f = {.v=malloc(sizeof values),.nv=10,.vcap=10,.argc=1,
+                   .block=blocks,.nb=3,.nvars=1,.varcap=1,.frame_size=8,
+                   .vars=calloc(1,sizeof(AirVar)),.calls=&call,.ncalls=1};
+  AirAllocation a = {0};
+  assert(f.v && f.vars);
+  memcpy(f.v, values, sizeof values);
+  assert(air_valid(&f) && air_optimize(&f, &a));
+  assert(air_licm(&f, &a, mode) == (mode == 3 && trusted ? 2 : 0));
+  assert(air_valid(&f));
+  if (mode == 3 && trusted) {
+    assert(f.v[4].op == AIR_LOAD && f.v[9].op == AIR_NOP);
+    assert(blocks[1].result == 12 && f.v[12].op == AIR_CALL);
+  }
+  free(a.last); free(a.reg); free(a.spill); free(f.v); free(f.vars);
+}
+
+int main(void) {
+  check_diamond();
+  check_nested_loops();
+  check_layout_order();
+  check_unsupported();
+  check_bound();
+  for (int i = 0; i != 4; i++) check_licm(i);
+  for (int i = 0; i != 7; i++) check_licm_frame(i);
+  check_licm_call();
+  check_licm_frame_call(2, 1);
+  check_licm_frame_call(3, 0);
+  check_licm_frame_call(3, 1);
+  return 0;
+}

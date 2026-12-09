@@ -1,0 +1,65 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "headers",
+    hdrs = glob(["include/air/**/*.h"]),
+    includes = ["include"],
+)
+
+cc_library(
+    name = "air",
+    srcs = glob(["src/*.c", "src/*.h", "src/*.inc"]),
+    deps = [":headers"],
+)
+
+cc_binary(
+    name = "air_emit",
+    srcs = ["examples/emit.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_emit_test",
+    size = "small",
+    srcs = ["examples/emit.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_cfg_test",
+    size = "small",
+    srcs = ["tests/test_air_cfg.c"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "air_inline_test",
+    size = "small",
+    srcs = ["tests/test_air_inline.c"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "air_local_test",
+    size = "small",
+    srcs = ["tests/test_air_local.c"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "air_ssa_test",
+    size = "small",
+    srcs = ["tests/test_air_ssa.c"],
+    deps = [":headers"],
+)
+
+exports_files(["tests/fuzz_block_backend.c"])
+
+cc_test(
+    name = "air_api_test",
+    size = "small",
+    srcs = ["tests/test_api.c"],
+    deps = [":air"],
+)

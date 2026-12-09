@@ -1,0 +1,1120 @@
+/* Fixed-width native ABI, allocation, and instruction selection for Air IR.
+ * RV64 atomic lowering uses the AMO and masked LR/SC approach from
+ * vendor/mir/mir-gen-riscv64.c (aiwn_out_atomic_rmw), at Aiwnios
+ * 1ae442151fabef32d3ca43604ecb6470d6da9e23. See emitters/LICENSE.mir. */
+#pragma once
+#include "block_cfg.h"
+#include "emitters/risc64.h"
+
+#ifndef AIR_RV64_SSA_REGS
+#  define AIR_RV64_SSA_REGS 4
+#endif
+#if AIR_RV64_SSA_REGS != 2 && AIR_RV64_SSA_REGS != 4
+#  error "RV64 SSA register pool must be 2 or 4"
+#endif
+
+typedef struct {
+  unsigned site;
+  int data_idx;
+  int64_t extra;
+} AirRiscBlobRef;
+
+typedef struct {
+  unsigned *value, *end, *block;
+  unsigned vcap, bcap;
+  AirRiscBlobRef *blob_refs;
+  unsigned nblob_refs, blob_cap;
+} AirOffsets;
+
+typedef struct {
+  unsigned reg;
+  int stack;
+  int fp;
+} RiscArg;
+
+typedef struct {
+  unsigned gi, fi;
+  int stack;
+} RiscArgs;
+
+typedef struct {
+  int64_t offset;
+  unsigned reg;
+  int fp;
+} RiscFrameReg;
+
+typedef struct {
+  AirRiscCode *s;
+  const AirFunction *f;
+  AirAllocation *a;
+  AirOffsets *off;
+  unsigned sp, fp, link, t0, t1, t2, t3, tmp, int_ret, fp_ret;
+  unsigned spill, vars, pins, args, frame, saved, pin_addrs, pin_calls, size;
+  unsigned nframe_regs, rv_ssa_saved_mask;
+  unsigned nhomed_args;
+  uint32_t arg_live_mask;
+  uint8_t arg_live_reg[32];
+  uint8_t arg_live_fp[32];
+  uint8_t arg_home_slot[32];
+  RiscFrameReg frame_regs[8];
+} RiscLayout;
+
+static unsigned risc_align16(unsigned bytes) { return (bytes + 15) & ~15u; }
+
+static RiscArg risc_arg(int rv, RiscArgs *used, int fp) {
+  if (fp && used->fi < 8)
+    return (RiscArg){(rv ? 10 : 0) + used->fi++, -1, 1};
+  if ((!fp || rv) && used->gi < 8)
+    return (RiscArg){(rv ? 10 : 0) + used->gi++, -1, 0};
+  RiscArg arg = {0, used->stack, 0};
+  used->stack += 8;
+  return arg;
+}
+
+static int risc_pinned(const AirFunction *f, unsigned reg) {
+  for (int p = 0; p < f->npins; p++)
+    if (f->pin_regs[p] == (int)reg) return 1;
+  return 0;
+}
+
+static int risc_clobbers(AirOp op) {
+  return op == AIR_CALL || op == AIR_RAW_ASM || op == AIR_BOUNDS_CHECK;
+}
+
+/* Keep CFG scratch off the stack on the fast path. When analysis declines
+ * the graph, the caller's lexical edge check remains the promotion heuristic. */
+static __attribute__((noinline)) int risc_cfg_allows_promotion(const AirFunction *f) {
+  AirCfg cfg;
+  return !air_cfg_analyze(f, &cfg) || cfg.headers;
+}
+
+/* Both banks used here are callee-saved. Only RV64 enables promotion
+ * in calling loops. Its ABI supports the same slot assignment across calls. */
+static void risc_promote_frame(RiscLayout *l) {
+  const AirFunction *f = l->f;
+  if ((!l->s->rv && f->ncalls) || f->nasms || f->npins || f->bc_fail_fn) return;
+  int loop = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    loop |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
+  }
+  if (!loop) return;
+  AirScalarFrameSlot slots[sizeof l->frame_regs / sizeof *l->frame_regs];
+  unsigned count = air_collect_scalar_frame_slots(
+      f, l->a, slots, sizeof slots / sizeof *slots, 0);
+  /* Every cycle needs a non-increasing layout edge, so the lexical check
+   * above is a cheap prefilter. Slot safety is established independently. */
+  if (!count || (f->use_cfg_analysis && !risc_cfg_allows_promotion(f))) return;
+  for (unsigned i = 0; i < count; i++) {
+    l->frame_regs[i] = (RiscFrameReg){
+      .offset = slots[i].offset,
+      .reg = (l->s->rv ? 18 : slots[i].fp ? 8 : 19) + i,
+      .fp = slots[i].fp,
+    };
+  }
+  l->nframe_regs = count;
+}
+
+/* Decide which incoming register arguments can remain live in their ABI
+ * registers without prologue stack homes. Falls back for varargs, inline asm,
+ * bounds-check slow paths, stack/mixed-class args, pinned regs, or any
+ * AIR_ARG reachable after a call/clobbering op. */
+static void risc_plan_args(RiscLayout *l) {
+  const AirFunction *f = l->f;
+  const AirAllocation *a = l->a;
+  l->arg_live_mask = 0;
+  l->nhomed_args = f->argc;
+  if (!f->argc || f->argc > 32 || f->is_vararg || f->nasms || f->bc_fail_fn)
+    return;
+
+  int block0_reentered = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target == 0)
+      block0_reentered = 1;
+  }
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (a->last[i] && f->v[i].op == AIR_LADDR && f->v[i].aux == 0)
+      block0_reentered = 1;
+  }
+
+  int has_clobber = f->ncalls != 0;
+  if (l->s->rv) {
+    for (unsigned i = 0; i < f->nv; i++) {
+      if (a->last[i] && f->v[i].op == AIR_ATOMIC_RMW && (f->v[i].aux & 15) < 4)
+        has_clobber = 1;
+    }
+  }
+
+  if (has_clobber) {
+    if (block0_reentered) return;
+    /* All live AIR_ARGs must execute in block 0 before the first clobber. */
+    const AirBlock *b0 = &f->block[0];
+    unsigned first_clobber = b0->end;
+    for (unsigned i = b0->start; i < b0->end; i++) {
+      if (!a->last[i]) continue;
+      AirOp op = f->v[i].op;
+      if (risc_clobbers(op) ||
+          (l->s->rv && op == AIR_ATOMIC_RMW && (f->v[i].aux & 15) < 4)) {
+        first_clobber = i;
+        break;
+      }
+    }
+    for (unsigned i = 0; i < f->nv; i++) {
+      if (a->last[i] && f->v[i].op == AIR_ARG && i >= first_clobber)
+        return;
+    }
+  }
+
+  RiscArgs used = {0};
+  unsigned homed = 0;
+  for (unsigned i = 0; i < f->argc; i++) {
+    RiscArg arg = risc_arg(l->s->rv, &used, f->param_f64[i]);
+    int want_fp = f->param_f64[i] != 0;
+    if (arg.stack < 0 && arg.fp == want_fp &&
+        (arg.fp || !risc_pinned(f, arg.reg))) {
+      l->arg_live_mask |= 1u << i;
+      l->arg_live_reg[i] = (uint8_t)arg.reg;
+      l->arg_live_fp[i] = (uint8_t)arg.fp;
+    } else {
+      l->arg_home_slot[i] = (uint8_t)homed++;
+    }
+  }
+  l->nhomed_args = homed;
+}
+
+enum { AIR_MSUB_FUSED = -3, AIR_CMP_JNZ_FUSED = -4 };
+
+static AirCc risc_swap_cc(AirCc cc) {
+  static const AirCc swapped[] = {
+    [AIR_CC_EQ] = AIR_CC_EQ,   [AIR_CC_NE] = AIR_CC_NE,
+    [AIR_CC_SLT] = AIR_CC_SGT, [AIR_CC_SLE] = AIR_CC_SGE,
+    [AIR_CC_SGT] = AIR_CC_SLT, [AIR_CC_SGE] = AIR_CC_SLE,
+    [AIR_CC_ULT] = AIR_CC_UGT, [AIR_CC_ULE] = AIR_CC_UGE,
+    [AIR_CC_UGT] = AIR_CC_ULT, [AIR_CC_UGE] = AIR_CC_ULE,
+  };
+  return swapped[cc];
+}
+
+/* On AArch64, fuse a single-use AIR_MUL feeding AIR_SUB into MSUB when no
+ * clobbering op intervenes. Extends multiply operand liveness to the SUB. */
+static void risc_fuse_arm_msub(const AirFunction *f, AirAllocation *a) {
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    for (unsigned i = b->start; i < b->end; i++) {
+      if (!a->last[i]) continue;
+      const AirValue *v = &f->v[i];
+      if (v->op != AIR_SUB || v->a == v->b || air_is_f64_type(v->type)) continue;
+      unsigned mid = v->b;
+      if (mid < b->start || mid >= i || a->last[mid] != i + 1) continue;
+      const AirValue *m = &f->v[mid];
+      if (m->op != AIR_MUL || air_is_f64_type(m->type)) continue;
+      int ok = 1;
+      for (unsigned j = mid + 1; j < i; j++) {
+        if (!a->last[j]) continue;
+        const AirValue *u = &f->v[j];
+        if (risc_clobbers(u->op)) { ok = 0; break; }
+        int n = air_arity(u->op);
+        if ((n >= 1 && u->a == mid) || (n >= 2 && u->b == mid) ||
+            (n == 3 && u->c == mid)) {
+          ok = 0;
+          break;
+        }
+      }
+      if (!ok) continue;
+      a->last[mid] = 0;
+      a->spill[mid] = AIR_MSUB_FUSED;
+      air_mark_use(a, m->a, i + 1);
+      air_mark_use(a, m->b, i + 1);
+    }
+  }
+}
+
+/* Fuse a single-use AIR_ICMP feeding AIR_JNZ into a direct compare-and-branch
+ * on both AArch64 and RV64 when no clobbering op intervenes. */
+static void risc_fuse_cmp_jnz(const AirFunction *f, AirAllocation *a) {
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit != AIR_JNZ) continue;
+    unsigned cid = b->result;
+    if (cid < b->start || cid >= b->end || a->last[cid] != b->end + 1) continue;
+    const AirValue *cv = &f->v[cid];
+    if (cv->op != AIR_ICMP) continue;
+    int ok = 1;
+    for (unsigned j = cid + 1; j < b->end; j++) {
+      if (!a->last[j]) continue;
+      const AirValue *u = &f->v[j];
+      if (risc_clobbers(u->op)) { ok = 0; break; }
+      int n = air_arity(u->op);
+      if ((n >= 1 && u->a == cid) || (n >= 2 && u->b == cid) ||
+          (n == 3 && u->c == cid)) {
+        ok = 0;
+        break;
+      }
+    }
+    if (!ok) continue;
+    a->last[cid] = 0;
+    a->spill[cid] = AIR_CMP_JNZ_FUSED;
+    air_mark_use(a, cv->a, b->end + 1);
+    air_mark_use(a, cv->b, b->end + 1);
+  }
+}
+
+static int risc_allocate(RiscLayout *l) {
+  const AirFunction *f = l->f;
+  AirAllocation *a = l->a;
+  /* Disjoint from argument, return, and code-selection scratch registers. */
+  static const unsigned arm_pool[] = {8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
+  /* t0/t1 are call-clobbered. s10/s11 are outside the frame-promotion
+   * registers (s2..s9), so only their actual use needs ABI saves. */
+  static const unsigned rv_pool[] = {5, 6, 26, 27};
+  const unsigned *pool = l->s->rv ? rv_pool : arm_pool;
+  unsigned nregs = l->s->rv ? AIR_RV64_SSA_REGS
+                            : sizeof arm_pool / sizeof *arm_pool;
+  /* The raw-asm clobber list is not modeled. Preserve its old allocation. */
+  if (l->s->rv && f->nasms) nregs = 2;
+  unsigned out = 0;
+  a->slots = 0;
+  for (unsigned c = 0; c < f->ncalls; c++) {
+    const AirCall *call = &f->calls[c];
+    RiscArgs positions = {0};
+    for (unsigned j = 0; j < call->nargs; j++)
+      risc_arg(l->s->rv, &positions, f->call_args[call->arg_start + j].is_f64);
+    if ((unsigned)positions.stack > out) out = positions.stack;
+  }
+  if (f->frame_size < 0 || f->neg_span < 0 || f->extra_frame < 0)
+    return 0;
+  air_fold_frame_addresses(f, a);
+  if (!l->s->rv) risc_fuse_arm_msub(f, a);
+  risc_fuse_cmp_jnz(f, a);
+  risc_plan_args(l);
+  risc_promote_frame(l);
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    unsigned busy[10] = {0}, fp_busy[8] = {0}, slots = 0, barrier = 0;
+    for (unsigned i = b->start; i < b->end; i++) {
+      if (barrier <= i) {
+        barrier = i + 1;
+        while (barrier < b->end && !risc_clobbers(f->v[barrier].op)) barrier++;
+      }
+      a->reg[i] = -1;
+      if (a->spill[i] == AIR_FRAME_FOLDED || a->spill[i] == AIR_MSUB_FUSED ||
+          a->spill[i] == AIR_CMP_JNZ_FUSED ||
+          a->last[i] <= i + 1 || f->v[i].op == AIR_IMM) continue;
+      if (a->last[i] <= barrier + 1) {
+        if (f->v[i].type == AIR_F64) {
+          for (unsigned r = 0; r < sizeof fp_busy / sizeof *fp_busy; r++) {
+            if (fp_busy[r] > i + 1) continue;
+            a->reg[i] = (l->s->rv ? 0 : 16) + (int)r;
+            fp_busy[r] = a->last[i];
+            break;
+          }
+        } else for (unsigned r = 0; r < nregs; r++) {
+          if (busy[r] > i + 1) continue;
+          unsigned reg = pool[r];
+          if (risc_pinned(f, reg) || reg == l->t0 || reg == l->t1 ||
+              reg == l->t2 || reg == l->t3 || reg == l->tmp) continue;
+          a->reg[i] = (int)reg;
+          if (l->s->rv && reg >= 26)
+            l->rv_ssa_saved_mask |= 1u << (reg - 26);
+          busy[r] = a->last[i];
+          break;
+        }
+      }
+      if (a->reg[i] < 0) a->spill[i] = (int)slots++;
+    }
+    if (slots > a->slots) a->slots = slots;
+  }
+  uint64_t bytes = (uint64_t)out + (uint64_t)f->frame_size + f->neg_span + f->extra_frame +
+                   8 * ((uint64_t)a->slots + f->argc + f->nvars + 3 * f->npins) + 128;
+  if (bytes > INT32_MAX) return 0;
+  l->frame = risc_align16(out) + risc_align16((unsigned)f->frame_size);
+  l->spill = l->frame + risc_align16((unsigned)f->neg_span + 16) +
+             risc_align16((unsigned)f->extra_frame);
+  l->vars = l->spill + a->slots * 8;
+  l->args = l->vars + f->nvars * 8;
+  l->pins = l->args + l->nhomed_args * 8;
+  l->pin_addrs = l->pins + (unsigned)f->npins * 8;
+  l->pin_calls = l->pin_addrs + (unsigned)f->npins * 8;
+  l->saved = risc_align16(l->pin_calls + (unsigned)f->npins * 8);
+  unsigned nssa_saved = !!(l->rv_ssa_saved_mask & 1) + !!(l->rv_ssa_saved_mask & 2);
+  l->size = l->saved + 32 + risc_align16((l->nframe_regs + nssa_saved) * 8);
+  return 1;
+}
+
+static void risc_stack(RiscLayout *l, int load, unsigned reg, unsigned off, int fp) {
+  risc_mem(l->s, load, reg, l->sp, off, 8, fp, 0, l->tmp);
+}
+
+static void risc_read(RiscLayout *l, unsigned id, unsigned dst) {
+  if (l->f->v[id].op == AIR_IMM)
+    risc_imm(l->s, dst, l->f->v[id].imm);
+  else if (l->a->reg[id] >= 0) {
+    unsigned reg = (unsigned)l->a->reg[id];
+    if (l->f->v[id].type == AIR_F64)
+      risc_fp(l->s, AIR_BITCAST_F2I, dst, reg, 0);
+    else
+      risc_mov(l->s, dst, reg);
+  }
+  else
+    risc_stack(l, 1, dst, l->spill + (unsigned)l->a->spill[id] * 8, 0);
+}
+
+static void risc_result(RiscLayout *l, unsigned id, unsigned src) {
+  if (l->a->reg[id] >= 0) {
+    unsigned reg = (unsigned)l->a->reg[id];
+    if (l->f->v[id].type == AIR_F64)
+      risc_fp(l->s, AIR_BITCAST_I2F, reg, src, 0);
+    else
+      risc_mov(l->s, reg, src);
+  } else if (l->a->spill[id] >= 0)
+    risc_stack(l, 0, src, l->spill + (unsigned)l->a->spill[id] * 8, 0);
+}
+
+static int risc_blob(RiscLayout *l, unsigned reg, int idx, int64_t extra) {
+  AirOffsets *o = l->off;
+  if (o->nblob_refs == o->blob_cap) {
+    unsigned cap = o->blob_cap ? o->blob_cap * 2 : 16;
+    AirRiscBlobRef *refs = realloc(o->blob_refs, cap * sizeof *refs);
+    if (!refs) return 0;
+    o->blob_refs = refs;
+    o->blob_cap = cap;
+  }
+  o->blob_refs[o->nblob_refs++] = (AirRiscBlobRef){l->s->len, idx, extra};
+  risc_relative(l->s, reg, 0);
+  return 1;
+}
+
+static int risc_offsets(AirOffsets *o, const AirFunction *f) {
+  if (f->nv > o->vcap) {
+    unsigned *v = realloc(o->value, f->nv * sizeof *v);
+    if (!v) return 0;
+    o->value = v;
+    o->vcap = f->nv;
+  }
+  if (f->nb > o->bcap) {
+    unsigned *end = realloc(o->end, f->nb * sizeof *end);
+    if (!end) return 0;
+    o->end = end;
+    unsigned *block = realloc(o->block, f->nb * sizeof *block);
+    if (!block) return 0;
+    o->block = block;
+    o->bcap = f->nb;
+  }
+  o->nblob_refs = 0;
+  return 1;
+}
+
+static void risc_save_ssa(RiscLayout *l, int load) {
+  unsigned off = l->saved + 32 + l->nframe_regs * 8;
+  for (unsigned i = 0; i < 2; i++) {
+    if (!(l->rv_ssa_saved_mask & (1u << i))) continue;
+    risc_stack(l, load, 26 + i, off, 0);
+    off += 8;
+  }
+}
+
+static void risc_prologue(RiscLayout *l) {
+  AirRiscCode *s = l->s;
+  risc_addr(s, l->sp, l->sp, -(int64_t)l->size, l->tmp);
+  risc_stack(l, 0, l->fp, l->saved, 0);
+  risc_stack(l, 0, l->link, l->saved + 8, 0);
+  for (unsigned i = 0; i < l->nframe_regs; i++)
+    risc_stack(l, 0, l->frame_regs[i].reg, l->saved + 32 + i * 8, l->frame_regs[i].fp);
+  risc_save_ssa(l, 0);
+  for (int i = 0; i < l->f->npins; i++)
+    risc_stack(l, 0, (unsigned)l->f->pin_regs[i], l->pins + (unsigned)i * 8, 0);
+  RiscArgs used = {0};
+  for (unsigned i = 0; i < l->f->argc; i++) {
+    RiscArg a = risc_arg(s->rv, &used, l->f->param_f64[i]);
+    if (i < 32 && (l->arg_live_mask & (1u << i))) continue;
+    if (a.stack >= 0) {
+      risc_stack(l, 1, l->t0, l->size + (unsigned)a.stack, 0);
+      a.reg = l->t0;
+    }
+    unsigned slot = l->arg_live_mask ? (unsigned)l->arg_home_slot[i] : i;
+    risc_stack(l, 0, a.reg, l->args + slot * 8, a.fp);
+  }
+  /* Caller() walks [fp] and [fp + 8], independently of HolyC frame slots. */
+  risc_addr(s, l->fp, l->sp, l->saved, l->tmp);
+}
+
+static int risc_callee_saved(const RiscLayout *l, unsigned reg) {
+  return l->s->rv ? reg == 9 || (reg >= 18 && reg <= 27) : reg >= 19 && reg <= 28;
+}
+
+static void risc_save_call_pins(RiscLayout *l, int load) {
+  for (int i = 0; i < l->f->npins; i++) {
+    unsigned reg = (unsigned)l->f->pin_regs[i];
+    if (!risc_callee_saved(l, reg))
+      risc_stack(l, load, reg, l->pin_calls + (unsigned)i * 8, 0);
+  }
+}
+
+static void risc_epilogue(RiscLayout *l) {
+  for (int i = 0; i < l->f->npins; i++) {
+    unsigned reg = (unsigned)l->f->pin_regs[i];
+    if (risc_callee_saved(l, reg))
+      risc_stack(l, 1, reg, l->pins + (unsigned)i * 8, 0);
+  }
+  for (unsigned i = 0; i < l->nframe_regs; i++)
+    risc_stack(l, 1, l->frame_regs[i].reg, l->saved + 32 + i * 8, l->frame_regs[i].fp);
+  risc_save_ssa(l, 1);
+  risc_stack(l, 1, l->fp, l->saved, 0);
+  risc_stack(l, 1, l->link, l->saved + 8, 0);
+  risc_addr(l->s, l->sp, l->sp, l->size, l->tmp);
+  risc_word(l->s, l->s->rv ? rv_i(0x67, 0, l->link, 0) : 0xd65f03c0);
+}
+
+static int risc_call(RiscLayout *l, const AirValue *v) {
+  AirRiscCode *s = l->s;
+  const AirCall *call = &l->f->calls[v->aux];
+  risc_save_call_pins(l, 0);
+  RiscArgs used = {0};
+  for (unsigned j = 0; j < call->nargs; j++) {
+    const AirCallArg *arg = &l->f->call_args[call->arg_start + j];
+    RiscArg a = risc_arg(s->rv, &used, arg->is_f64);
+    if (a.stack >= 0) {
+      risc_read(l, arg->val, l->t0);
+      risc_stack(l, 0, l->t0, (unsigned)a.stack, 0);
+    } else if (a.fp) {
+      risc_read(l, arg->val, l->t0);
+      risc_fp(s, AIR_BITCAST_I2F, a.reg, l->t0, 0);
+    } else {
+      risc_read(l, arg->val, a.reg);
+    }
+  }
+  if (call->is_short) {
+    if (!risc_blob(l, l->t1, call->short_data_idx, 0)) return 0;
+    risc_mem(s, 1, l->t1, l->t1, 0, 8, 0, 0, l->tmp);
+  } else {
+    risc_read(l, v->a, l->t1);
+  }
+  risc_indirect(s, l->t1, 1);
+  return 1;
+}
+
+static void risc_trap(AirRiscCode *s) { risc_word(s, s->rv ? 0 : 0xd4200000); }
+
+/* Return the old value in t0. RV64's base A extension only provides
+ * word/doubleword atomics, so update subwords with a masked LR/SC loop. */
+static void risc_rmw(RiscLayout *l, AirOp op, unsigned width) {
+  AirRiscCode *s = l->s;
+  unsigned addr = l->t0, val = l->t1, old = l->t2, updated = l->t3, status = l->tmp;
+  if (!s->rv) {
+    unsigned w = width == 8 ? 3 : width == 4 ? 2 : width == 2 ? 1 : 0;
+    unsigned loop = s->len;
+    risc_word(s, arm_r(0x085ffc00 | w << 30, old, addr, 0)); /* LDAXR */
+    risc_bin(s, op, updated, old, val);
+    risc_word(s, arm_r(0x0800fc00 | w << 30, updated, addr, status)); /* STLXR */
+    uint32_t back = (loop - s->len) / 4; // unsigned wrap, then keep imm19
+    risc_word(s, 0x35000000 | (back & 0x7ffff) << 5 | status);
+  } else if (width >= 4) {
+    unsigned funct = op == AIR_AND ? 12 : op == AIR_OR ? 8 : op == AIR_XOR ? 4 : 0;
+    if (op == AIR_SUB) risc_bin(s, AIR_SUB, val, 0, val);
+    risc_word(s, rv_r(funct << 27 | 3 << 25 | (width == 8 ? 3u : 2u) << 12 | 0x2f,
+                      old, addr, val));
+  } else {
+    unsigned shift = l->int_ret, mask = shift + 1;
+    risc_stack(l, 0, shift, l->saved + 16, 0);
+    risc_stack(l, 0, mask, l->saved + 24, 0);
+    risc_word(s, rv_i(0x7013, shift, addr, 3));
+    risc_shift(s, AIR_SHL, shift, shift, 3);
+    risc_word(s, rv_i(0x7013, addr, addr, -4));
+    risc_imm(s, mask, width == 1 ? 255 : 65535);
+    risc_bin(s, AIR_SHL, mask, mask, shift);
+    unsigned loop = s->len;
+    risc_word(s, rv_r(0x1400202f, old, addr, 0)); /* LR.W.AQ */
+    risc_bin(s, AIR_SHR, updated, old, shift);
+    risc_bin(s, op, updated, updated, val);
+    risc_bin(s, AIR_SHL, updated, updated, shift);
+    risc_bin(s, AIR_XOR, updated, updated, old);
+    risc_bin(s, AIR_AND, updated, updated, mask);
+    risc_bin(s, AIR_XOR, updated, updated, old);
+    risc_word(s, rv_r(0x1a00202f, status, addr, updated)); /* SC.W.RL */
+    risc_word(s, rv_branch(status, 1, (int)loop - (int)s->len));
+    risc_bin(s, AIR_SHR, old, old, shift);
+    risc_stack(l, 1, shift, l->saved + 16, 0);
+    risc_stack(l, 1, mask, l->saved + 24, 0);
+  }
+  risc_mov(s, addr, old);
+}
+
+static void risc_bitop(RiscLayout *l, unsigned op, int lock) {
+  AirRiscCode *s = l->s;
+  unsigned addr = l->t0, bit = l->t1, z = l->t2, w = l->t3;
+  /* Address the containing byte, then use the low three bits as its lane. */
+  risc_shift(s, AIR_SAR, z, bit, 3);
+  risc_bin(s, AIR_ADD, addr, addr, z);
+  risc_imm(s, z, 7);
+  risc_bin(s, AIR_AND, bit, bit, z);
+  risc_imm(s, z, 1);
+  risc_bin(s, AIR_SHL, bit, z, bit);
+  if (op == 0 || !lock) {
+    risc_mem(s, 1, z, addr, 0, 1, 0, 0, l->tmp);
+    if (op) {
+      AirOp bin = op == 1 ? AIR_OR : op == 2 ? AIR_AND : AIR_XOR;
+      if (op == 2) {
+        risc_imm(s, w, UINT64_MAX);
+        risc_bin(s, AIR_XOR, w, w, bit);
+        risc_bin(s, bin, w, z, w);
+      } else {
+        risc_bin(s, bin, w, z, bit);
+      }
+      risc_mem(s, 0, w, addr, 0, 1, 0, 0, l->tmp);
+    }
+    risc_mov(s, addr, z);
+  } else {
+    if (op == 2) {
+      risc_imm(s, z, UINT64_MAX);
+      risc_bin(s, AIR_XOR, bit, bit, z);
+    }
+    risc_rmw(l, op == 1 ? AIR_OR : op == 2 ? AIR_AND : AIR_XOR, 1);
+    if (op == 2) {
+      risc_imm(s, z, UINT64_MAX);
+      risc_bin(s, AIR_XOR, bit, bit, z);
+    }
+  }
+  risc_bin(s, AIR_AND, addr, addr, bit);
+  risc_icmp(s, addr, addr, risc_zero(s), AIR_CC_NE);
+}
+
+static int risc_copy_small(RiscLayout *l, unsigned size) {
+  AirRiscCode *s = l->s;
+  unsigned dst = l->t0, src = l->t1, tmp = l->t2;
+  risc_icmp(s, tmp, dst, src, AIR_CC_UGT);
+  risc_skip(s, tmp, 1, s->rv ? 2 : 1);
+  unsigned forward = s->len;
+  risc_relative(s, l->tmp, 1);
+  for (unsigned i = size; i-- > 0;) {
+    risc_mem(s, 1, tmp, src, i, 1, 0, 0, l->tmp);
+    risc_mem(s, 0, tmp, dst, i, 1, 0, 0, l->tmp);
+  }
+  unsigned done = s->len;
+  risc_relative(s, l->tmp, 1);
+  unsigned start = s->len;
+  for (unsigned i = 0; i < size; i++) {
+    risc_mem(s, 1, tmp, src, i, 1, 0, 0, l->tmp);
+    risc_mem(s, 0, tmp, dst, i, 1, 0, 0, l->tmp);
+  }
+  return !s->failed &&
+         risc_patch_relative(s->bytes + forward, s->rv, start - forward) &&
+         risc_patch_relative(s->bytes + done, s->rv, s->len - done);
+}
+
+static unsigned risc_operand(RiscLayout *l, unsigned id, unsigned scratch) {
+  if (l->a->reg[id] >= 0 && l->f->v[id].type != AIR_F64)
+    return (unsigned)l->a->reg[id];
+  if (l->f->v[id].op == AIR_IMM && !l->f->v[id].imm)
+    return risc_zero(l->s);
+  risc_read(l, id, scratch);
+  return scratch;
+}
+
+static int risc_bin_imm(AirRiscCode *s, AirOp op, unsigned dst, unsigned src,
+                        uint64_t imm) {
+  if (op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) {
+    unsigned count = imm & 63;
+    if (count) risc_shift(s, op, dst, src, count);
+    else risc_mov(s, dst, src);
+    return 1;
+  }
+  if (!s->rv) {
+    if (dst == 31 || src == 31) return 0;
+    if (op == AIR_ADD || op == AIR_SUB) {
+      int sub = op == AIR_SUB;
+      uint64_t mag = imm;
+      if ((int64_t)imm < 0 && (uint64_t)(0 - imm) < (4096ULL << 12)) {
+        sub = !sub;
+        mag = 0 - imm;
+      }
+      uint32_t base = sub ? 0xd1000000 : 0x91000000;
+      if (mag < 4096) {
+        risc_word(s, base | ((uint32_t)mag << 10) | (src << 5) | dst);
+        return 1;
+      }
+      if ((mag & 0xfff) == 0 && (mag >> 12) < 4096) {
+        risc_word(s, (base | 0x00400000) | ((uint32_t)(mag >> 12) << 10) | (src << 5) | dst);
+        return 1;
+      }
+      return 0;
+    }
+    if (op == AIR_AND || op == AIR_OR || op == AIR_XOR) {
+      uint32_t enc = 0;
+      if (!arm_encode_bitmask(imm, &enc)) return 0;
+      uint32_t base = op == AIR_AND ? 0x92000000 : op == AIR_OR ? 0xb2000000 : 0xd2000000;
+      risc_word(s, base | enc | (src << 5) | dst);
+      return 1;
+    }
+    return 0;
+  }
+  if (op == AIR_SUB) imm = 0 - imm;
+  if (imm >= 2048 && imm < UINT64_MAX - 2047) return 0;
+  uint32_t opcode;
+  switch (op) {
+  case AIR_ADD: case AIR_SUB: opcode = 0x13; break;
+  case AIR_AND: opcode = 0x7013; break;
+  case AIR_OR: opcode = 0x6013; break;
+  case AIR_XOR: opcode = 0x4013; break;
+  default: return 0;
+  }
+  risc_word(s, rv_i(opcode, dst, src, imm & 4095));
+  return 1;
+}
+
+/* Operations with independent source and destination fields can use allocated
+ * registers directly. Keep the fixed scratch convention for multi-step ops. */
+static int risc_direct_value(RiscLayout *l, unsigned id) {
+  const AirValue *v = &l->f->v[id];
+  AirRiscCode *s = l->s;
+  int fp_dst = l->a->reg[id] >= 0 && v->type == AIR_F64;
+  unsigned dst = l->a->reg[id] >= 0 && !fp_dst ? (unsigned)l->a->reg[id] : l->t0;
+  unsigned a;
+  switch (v->op) {
+  case AIR_FRAME_ADDR:
+    if (l->a->spill[id] != AIR_FRAME_FOLDED)
+      risc_addr(s, dst, l->sp, (int64_t)l->frame + (int64_t)v->imm, l->tmp);
+    break;
+  case AIR_LOAD: case AIR_STORE: {
+    const AirValue *address = &l->f->v[v->a];
+    int frame = address->op == AIR_FRAME_ADDR;
+    int load = v->op == AIR_LOAD;
+    if (frame) {
+      for (unsigned i = 0; i < l->nframe_regs; i++) {
+        const RiscFrameReg *slot = &l->frame_regs[i];
+        if (slot->offset != (int64_t)address->imm) continue;
+        if (slot->fp) {
+          if (load) {
+            if (fp_dst)
+              risc_fmov(s, (unsigned)l->a->reg[id], slot->reg);
+            else if (l->a->spill[id] >= 0)
+              risc_stack(l, 0, slot->reg, l->spill + (unsigned)l->a->spill[id] * 8, 1);
+          } else if (l->f->v[v->b].type == AIR_F64 && l->a->reg[v->b] >= 0) {
+            risc_fmov(s, slot->reg, (unsigned)l->a->reg[v->b]);
+          } else {
+            risc_read(l, v->b, l->t1);
+            risc_fp(s, AIR_BITCAST_I2F, slot->reg, l->t1, 0);
+          }
+        } else if (load) {
+          risc_result(l, id, slot->reg);
+        } else {
+          risc_read(l, v->b, slot->reg);
+        }
+        return 1;
+      }
+    }
+    /* AArch64 register 31 is SP in a memory base field, not zero. */
+    unsigned base = l->sp;
+    if (!frame) {
+      if (!s->rv && address->op == AIR_IMM && !address->imm) {
+        risc_read(l, v->a, l->t0);
+        base = l->t0;
+      } else {
+        base = risc_operand(l, v->a, l->t0);
+      }
+    }
+    int64_t off = frame ? (int64_t)l->frame + (int64_t)address->imm : 0;
+    int fp = load ? fp_dst : (v->aux & 32) &&
+                             l->f->v[v->b].type == AIR_F64 && l->a->reg[v->b] >= 0;
+    unsigned reg = fp ? (unsigned)l->a->reg[load ? id : v->b]
+                      : load ? dst : risc_operand(l, v->b, l->t1);
+    risc_mem(s, load, reg, base, off, v->aux & 15, fp, v->aux & 16, l->tmp);
+    if (!load || fp) return 1;
+    break;
+  }
+  case AIR_ARG:
+    if (v->imm < 32 && (l->arg_live_mask & (1u << v->imm))) {
+      if (l->arg_live_fp[v->imm])
+        risc_fp(s, AIR_BITCAST_F2I, dst, l->arg_live_reg[v->imm], 0);
+      else
+        risc_mov(s, dst, l->arg_live_reg[v->imm]);
+      break;
+    }
+    return 0;
+  case AIR_COPY: case AIR_BITCAST_F2I:
+    risc_read(l, v->a, dst);
+    break;
+  case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI: case AIR_AND: case AIR_OR:
+  case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
+    if (!s->rv && v->op == AIR_SUB && l->a->spill[v->b] == AIR_MSUB_FUSED) {
+      const AirValue *m = &l->f->v[v->b];
+      unsigned ra = risc_operand(l, v->a, l->t0);
+      unsigned rn = risc_operand(l, m->a, l->t1);
+      unsigned rm = risc_operand(l, m->b, l->t2);
+      risc_word(s, arm_r(0x9b008000, dst, rn, rm) | (ra << 10));
+      break;
+    }
+    a = risc_operand(l, v->a, l->t0);
+    if (l->f->v[v->b].op != AIR_IMM || (a == 31 && !s->rv) ||
+        !risc_bin_imm(s, v->op, dst, a, l->f->v[v->b].imm))
+      risc_bin(s, v->op, dst, a, risc_operand(l, v->b, l->t1));
+    break;
+  case AIR_SMOD:
+  case AIR_UMOD:
+    if (!s->rv || !air_rem_is_nontrapping(l->f, v)) return 0;
+    a = risc_operand(l, v->a, l->t0);
+    risc_bin(s, v->op, dst, a, risc_operand(l, v->b, l->t1));
+    break;
+  case AIR_ICMP: {
+    const AirValue *left = &l->f->v[v->a], *right = &l->f->v[v->b];
+    if (!s->rv && left->op == AIR_IMM && right->op != AIR_IMM && arm_imm12_ok(left->imm)) {
+      unsigned rb = risc_operand(l, v->b, l->t1);
+      if (arm_cmp_imm(s, dst, rb, left->imm, risc_swap_cc((AirCc)v->aux)))
+        break;
+    }
+    a = risc_operand(l, v->a, l->t0);
+    if (v->aux == AIR_CC_NE && right->op == AIR_IMM && !right->imm &&
+        (left->op == AIR_ICMP || left->op == AIR_FCMP || left->op == AIR_ZERO))
+      risc_mov(s, dst, a);
+    else if (!s->rv && right->op == AIR_IMM &&
+             arm_cmp_imm(s, dst, a, right->imm, (AirCc)v->aux))
+      ;
+    else
+      risc_icmp(s, dst, a, risc_operand(l, v->b, l->t1), (AirCc)v->aux);
+    break;
+  }
+  case AIR_SELECT:
+    if (s->rv || v->type == AIR_F64) return 0;
+    {
+      unsigned cond = risc_operand(l, v->a, l->t0);
+      unsigned tv = risc_operand(l, v->b, l->t1);
+      unsigned fv = risc_operand(l, v->c, l->t2);
+      if (cond == 31) {
+        risc_mov(s, dst, fv);
+      } else {
+        risc_word(s, 0xf100001f | (cond << 5)); /* cmp cond, #0 */
+        risc_word(s, 0x9a801000 | (fv << 16) | (tv << 5) | dst); /* csel dst, tv, fv, ne */
+      }
+    }
+    break;
+  case AIR_ZERO:
+    risc_icmp(s, dst, risc_operand(l, v->a, l->t0), risc_zero(s), AIR_CC_EQ);
+    break;
+  default:
+    return 0;
+  }
+  if (fp_dst || l->a->spill[id] >= 0) risc_result(l, id, dst);
+  return 1;
+}
+
+static unsigned risc_float_operand(RiscLayout *l, unsigned id, unsigned scratch) {
+  if (l->f->v[id].type == AIR_F64 && l->a->reg[id] >= 0)
+    return (unsigned)l->a->reg[id];
+  if (l->a->spill[id] >= 0) {
+    risc_stack(l, 1, scratch, l->spill + (unsigned)l->a->spill[id] * 8, 1);
+  } else {
+    risc_read(l, id, l->t0);
+    risc_fp(l->s, AIR_BITCAST_I2F, scratch, l->t0, 0);
+  }
+  return scratch;
+}
+
+static void risc_float_result(RiscLayout *l, unsigned id, unsigned reg) {
+  if (l->a->spill[id] >= 0)
+    risc_stack(l, 0, reg, l->spill + (unsigned)l->a->spill[id] * 8, 1);
+}
+
+static int risc_float_value(RiscLayout *l, unsigned id) {
+  const AirValue *v = &l->f->v[id];
+  AirRiscCode *s = l->s;
+  unsigned dst = l->a->reg[id] >= 0 ? (unsigned)l->a->reg[id] : 28;
+  switch (v->op) {
+  case AIR_ARG:
+    if (v->type == AIR_F64 && v->imm < 32 &&
+        (l->arg_live_mask & (1u << v->imm)) && l->arg_live_fp[v->imm]) {
+      risc_fmov(s, dst, l->arg_live_reg[v->imm]);
+      break;
+    }
+    return 0;
+  case AIR_I2F: case AIR_U2F: case AIR_BITCAST_I2F:
+    risc_fp(s, v->op, dst, risc_operand(l, v->a, l->t0), 0);
+    break;
+  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+  case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: {
+    unsigned a = risc_float_operand(l, v->a, 28);
+    unsigned b = air_arity(v->op) == 2 ? risc_float_operand(l, v->b, 29) : 0;
+    risc_fp(s, v->op, dst, a, b);
+    break;
+  }
+  case AIR_SELECT:
+    if (s->rv || v->type != AIR_F64) return 0;
+    {
+      unsigned cond = risc_operand(l, v->a, l->t0);
+      unsigned tv = risc_float_operand(l, v->b, 28);
+      unsigned fv = risc_float_operand(l, v->c, 29);
+      if (cond == 31) {
+        risc_fmov(s, dst, fv);
+      } else {
+        risc_word(s, 0xf100001f | (cond << 5)); /* cmp cond, #0 */
+        risc_word(s, 0x1e601c00 | (fv << 16) | (tv << 5) | dst); /* fcsel dst, tv, fv, ne */
+      }
+    }
+    break;
+  default:
+    return 0;
+  }
+  risc_float_result(l, id, dst);
+  return 1;
+}
+
+static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
+  const AirValue *v = &l->f->v[id];
+  AirRiscCode *s = l->s;
+  unsigned x = l->t0, y = l->t1, z = l->t2, w = l->t3;
+  unsigned fp0 = 28;
+  int n = air_arity(v->op);
+  if (v->op == AIR_NOP || v->op == AIR_IMM || risc_float_value(l, id) || risc_direct_value(l, id)) return 1;
+  int fp_inputs = v->op == AIR_FCMP || v->op == AIR_F2I || v->op == AIR_F2U;
+  if (!fp_inputs && n >= 1) risc_read(l, v->a, x);
+  if (!fp_inputs && n >= 2) risc_read(l, v->b, y);
+  if (n >= 3) risc_read(l, v->c, z);
+  switch (v->op) {
+  case AIR_ARG: {
+    unsigned slot = (unsigned)v->imm;
+    if (l->arg_live_mask) slot = (unsigned)l->arg_home_slot[slot];
+    risc_stack(l, 1, x, l->args + slot * 8, 0);
+    break;
+  }
+  case AIR_VGET:
+    risc_stack(l, 1, x, l->vars + (unsigned)v->imm * 8, 0);
+    break;
+  case AIR_VSET:
+    risc_stack(l, 0, x, l->vars + (unsigned)v->imm * 8, 0);
+    return 1;
+  case AIR_PIN_GET:
+    risc_mov(s, x, (unsigned)v->aux);
+    break;
+  case AIR_PIN_SET:
+    risc_mov(s, (unsigned)v->aux, x);
+    return 1;
+  case AIR_PIN_ADDR:
+    risc_stack(l, 0, (unsigned)l->f->pin_regs[v->aux], l->pin_addrs + (unsigned)v->aux * 8, 0);
+    risc_addr(s, x, l->sp, l->pin_addrs + (unsigned)v->aux * 8, l->tmp);
+    break;
+  case AIR_DATA_ADDR: case AIR_SHORT_ADDR:
+    if (!risc_blob(l, x, v->aux, (int64_t)v->imm)) return 0;
+    if (v->op == AIR_SHORT_ADDR) risc_mem(s, 1, x, x, 0, 8, 0, 0, l->tmp);
+    break;
+  case AIR_LADDR:
+    risc_relative(s, x, 0);
+    break;
+  case AIR_NEG: risc_bin(s, AIR_SUB, x, risc_zero(s), x); break;
+  case AIR_BNOT:
+    risc_imm(s, y, UINT64_MAX);
+    risc_bin(s, AIR_XOR, x, x, y);
+    break;
+  case AIR_SEXT: case AIR_ZEXT:
+    risc_ext(s, x, x, (unsigned)v->aux, v->op == AIR_SEXT);
+    break;
+  case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD:
+    risc_skip(s, y, 1, 1);
+    risc_trap(s);
+    risc_bin(s, v->op, z, x, y);
+    risc_mov(s, x, z);
+    break;
+  case AIR_SELECT:
+    risc_skip(s, x, 0, 1);
+    risc_mov(s, z, y);
+    risc_mov(s, x, z);
+    break;
+  case AIR_FCMP: {
+    unsigned a = risc_float_operand(l, v->a, 28);
+    unsigned b = risc_float_operand(l, v->b, 29);
+    risc_fcmp(s, x, a, b, (AirCc)v->aux);
+    break;
+  }
+  case AIR_F2I: case AIR_F2U:
+    fp0 = risc_float_operand(l, v->a, 28);
+    risc_fp(s, v->op, x, fp0, 0);
+    if (s->rv) {
+      /* RV64 saturates NaNs to the positive limit. Air requires zero. */
+      risc_fcmp(s, y, fp0, fp0, AIR_CC_EQ);
+      risc_bin(s, AIR_SUB, y, 0, y);
+      risc_bin(s, AIR_AND, x, x, y);
+    }
+    break;
+  case AIR_SEG_LOAD: {
+    unsigned base = s->rv ? 4 : 28;
+    risc_mem(s, 1, x, base, (int64_t)v->imm, 8, 0, 0, l->tmp);
+    break;
+  }
+  case AIR_ATOMIC_RMW: {
+    static const AirOp ops[] = {AIR_ADD, AIR_SUB, AIR_AND, AIR_OR, AIR_XOR};
+    unsigned width = v->aux & 15;
+    unsigned op = ((unsigned)v->aux >> 4) & 15;
+    if (op >= sizeof ops / sizeof *ops) return 0;
+    risc_rmw(l, ops[op], width);
+    if (width < 8) risc_ext(s, x, x, width, v->aux & 256);
+    break;
+  }
+  case AIR_BITOP:
+    risc_bitop(l, ((unsigned)v->aux >> 1) & 3, v->aux & 1);
+    break;
+  case AIR_MEMCPY_SMALL: return risc_copy_small(l, (unsigned)v->imm);
+  case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
+    if (v->op == AIR_MEMSET_SMALL) risc_imm(s, z, (unsigned)v->aux);
+    if (v->op == AIR_MEMCMP_SMALL) risc_imm(s, w, 0);
+    for (unsigned i = 0; i < v->imm; i++) {
+      if (v->op != AIR_MEMSET_SMALL)
+        risc_mem(s, 1, z, y, i, 1, 0, 0, l->tmp);
+      if (v->op != AIR_MEMCMP_SMALL) {
+        risc_mem(s, 0, z, x, i, 1, 0, 0, l->tmp);
+      } else {
+        risc_mem(s, 1, l->tmp, x, i, 1, 0, 0, l->tmp);
+        risc_bin(s, AIR_XOR, z, z, l->tmp);
+        risc_bin(s, AIR_OR, w, w, z);
+      }
+    }
+    if (v->op != AIR_MEMCMP_SMALL) return 1;
+    risc_icmp(s, x, w, risc_zero(s), AIR_CC_NE);
+    break;
+  case AIR_CALL:
+    if (!risc_call(l, v)) return 0;
+    if (l->f->calls[v->aux].ret_f64) risc_fp(s, AIR_BITCAST_F2I, x, l->fp_ret, 0);
+    else risc_mov(s, x, l->int_ret);
+    risc_save_call_pins(l, 1);
+    break;
+  case AIR_RAW_ASM: {
+    AirRawAsm *a = &l->f->asms[v->aux];
+    if (a->len % (s->rv ? 2 : 4)) { *reason = "unaligned inline assembly"; return 0; }
+    a->emit_off = s->len;
+    risc_append(s, a->bytes, a->len);
+    return 1;
+  }
+  case AIR_BOUNDS_CHECK:
+    if (!l->f->bc_fail_fn) return 1;
+    risc_imm(s, y, l->f->bc_base);
+    risc_bin(s, AIR_SUB, z, x, y);
+    risc_imm(s, y, l->f->bc_span);
+    risc_icmp(s, y, z, y, AIR_CC_ULT);
+    /* Branch over the slow path and patch after emission. */
+    risc_skip(s, y, 1, s->rv ? 2 : 1);
+    unsigned outside = s->len;
+    risc_relative(s, l->tmp, 1);
+    risc_imm(s, y, 3);
+    risc_bin(s, AIR_SHR, w, z, y);
+    risc_imm(s, y, l->f->bc_shadow);
+    risc_bin(s, AIR_ADD, w, w, y);
+    risc_mem(s, 1, w, w, 0, 1, 0, 1, l->tmp);
+    risc_imm(s, y, 7);
+    risc_bin(s, AIR_AND, z, z, y);
+    risc_imm(s, y, (unsigned)v->aux);
+    risc_bin(s, AIR_ADD, z, z, y);
+    risc_icmp(s, w, z, w, AIR_CC_SGT);
+    risc_skip(s, w, 1, s->rv ? 2 : 1);
+    unsigned within = s->len;
+    risc_relative(s, l->tmp, 1);
+    risc_save_call_pins(l, 0);
+    risc_mov(s, l->int_ret, x);
+    risc_mov(s, l->int_ret + 1, y);
+    risc_imm(s, y, l->f->bc_fail_fn);
+    risc_indirect(s, y, 1);
+    risc_save_call_pins(l, 1);
+    return !s->failed &&
+           risc_patch_relative(s->bytes + outside, s->rv, s->len - outside) &&
+           risc_patch_relative(s->bytes + within, s->rv, s->len - within);
+  default:
+    *reason = "unsupported target Air operation";
+    return 0;
+  }
+  risc_result(l, id, x);
+  return 1;
+}
+
+static int risc_generate(const AirFunction *f, AirAllocation *a, AirOffsets *off,
+                         AirRiscCode *s, const char **reason) {
+  RiscLayout l = {.s=s, .f=f, .a=a, .off=off};
+  s->failed = 0;
+  s->len = 0;
+  if (s->rv) {
+    l.sp = 2; l.fp = 8; l.link = 1;
+    l.t0 = 28; l.t1 = 29; l.t2 = 30; l.t3 = 31; l.tmp = 7;
+    l.int_ret = l.fp_ret = 10;
+  } else {
+    l.sp = 31; l.fp = 29; l.link = 30;
+    unsigned scratch[5], count = 0;
+    for (unsigned r = 8; r <= 17 && count < 5; r++)
+      if (!risc_pinned(f, r)) scratch[count++] = r;
+    if (count < 5) {
+      *reason = "insufficient target scratch registers";
+      return 0;
+    }
+    l.t0 = scratch[0]; l.t1 = scratch[1]; l.t2 = scratch[2];
+    l.t3 = scratch[3]; l.tmp = scratch[4];
+  }
+  for (int i = 0; i < f->npins; i++) {
+    unsigned p = (unsigned)f->pin_regs[i];
+    if (p == l.sp || p == l.fp || p == l.link ||
+        p == l.tmp || p == l.t0 || p == l.t1 || p == l.t2 || p == l.t3) {
+      *reason = "explicit register conflicts with target scratch or frame register";
+      return 0;
+    }
+  }
+  if (!risc_offsets(off, f) || !risc_allocate(&l)) return 0;
+  risc_prologue(&l);
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    off->block[k] = s->len;
+    for (unsigned i = b->start; i < b->end; i++) {
+      off->value[i] = s->len;
+      if (a->last[i] && !risc_value(&l, i, reason)) return 0;
+    }
+    off->end[k] = s->len;
+    switch (b->exit) {
+    case AIR_NEXT: break;
+    case AIR_RET:
+      if (f->ret_f64) {
+        risc_read(&l, b->result, l.int_ret);
+        risc_fp(s, AIR_BITCAST_I2F, l.fp_ret, l.int_ret, 0);
+      } else {
+        risc_read(&l, b->result, l.int_ret);
+      }
+      risc_epilogue(&l);
+      break;
+    case AIR_JMPI:
+      risc_read(&l, b->result, l.t0);
+      risc_indirect(s, l.t0, 0);
+      break;
+    case AIR_JNZ:
+      if (a->spill[b->result] == AIR_CMP_JNZ_FUSED) {
+        const AirValue *cv = &f->v[b->result];
+        const AirValue *left = &f->v[cv->a], *right = &f->v[cv->b];
+        unsigned skip_n = s->rv ? 2 : 1;
+        if (!s->rv && left->op == AIR_IMM && right->op != AIR_IMM && arm_imm12_ok(left->imm)) {
+          unsigned rb = risc_operand(&l, cv->b, l.t1);
+          if (!arm_skip_cmp_imm(s, rb, left->imm, risc_swap_cc((AirCc)cv->aux), skip_n))
+            risc_skip_cmp(s, risc_operand(&l, cv->a, l.t0), rb, (AirCc)cv->aux, skip_n);
+        } else {
+          unsigned ra = risc_operand(&l, cv->a, l.t0);
+          if (!s->rv && right->op == AIR_IMM &&
+              arm_skip_cmp_imm(s, ra, right->imm, (AirCc)cv->aux, skip_n))
+            ;
+          else
+            risc_skip_cmp(s, ra, risc_operand(&l, cv->b, l.t1), (AirCc)cv->aux, skip_n);
+        }
+      } else {
+        risc_skip(s, risc_operand(&l, b->result, l.t0), 0, s->rv ? 2 : 1);
+      }
+      /* fall through */
+    case AIR_JMP: risc_relative(s, l.tmp, 1); break;
+    case AIR_TRAP: risc_trap(s); break;
+    }
+  }
+  if (s->failed) return 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    for (unsigned i = b->start; i < b->end; i++) {
+      if (a->last[i] && f->v[i].op == AIR_LADDR) {
+        unsigned site = off->value[i];
+        if (!risc_patch_relative(s->bytes + site, s->rv, (int64_t)off->block[f->v[i].aux] - site))
+          return 0;
+      }
+    }
+    if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
+      unsigned site = (k + 1 < f->nb ? off->block[k + 1] : s->len) - (s->rv ? 8 : 4);
+      if (!risc_patch_relative(s->bytes + site, s->rv, (int64_t)off->block[b->target] - site))
+        return 0;
+    }
+  }
+  return 1;
+}

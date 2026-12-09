@@ -1,0 +1,313 @@
+/* Small, speculative LICM for AIR's block-local SSA. Keep cross-block
+ * results in a compiler-owned virtual slot, not a foreign SSA value. */
+#pragma once
+#include "block_cfg.h"
+
+enum { AIR_LICM_VALUES = 512, AIR_LICM_NODES = 12, AIR_LICM_SLOTS = 24 };
+
+typedef struct {
+  int64_t offset;
+  unsigned width;
+} AirLicmSlot;
+
+typedef struct {
+  const AirFunction *f;
+  const unsigned char *stable_var;
+  const AirLicmSlot *slots;
+  unsigned nslots, stable_frame, start, level;
+  unsigned ids[AIR_LICM_NODES], count, cost, reads, frame_reads, budget;
+} AirLicmExpr;
+
+static inline unsigned air_licm_frame_slot(const AirLicmSlot *slots,
+                                           unsigned n, uint64_t offset,
+                                           unsigned width) {
+  for (unsigned i = 0; i < n; i++)
+    if ((uint64_t)slots[i].offset == offset && slots[i].width == width) return i;
+  return n;
+}
+
+/* In aggressive mode consider each candidate load separately. A narrow or
+ * unaligned access elsewhere needn't invalidate every stack slot. The proof
+ * still rejects any escaping frame address, and overlapping stores kill the
+ * individual candidate even when the widths differ. */
+static unsigned air_licm_slots(const AirFunction *f, AirAllocation *a,
+                                AirLicmSlot *slots, unsigned level) {
+  air_fold_frame_addresses(f, a);
+  if (level < 2) {
+    AirScalarFrameSlot scalar[AIR_LICM_SLOTS];
+    unsigned n = air_collect_scalar_frame_slots(f, a, scalar, AIR_LICM_SLOTS, 1);
+    for (unsigned i = 0; i < n; i++)
+      slots[i] = (AirLicmSlot){scalar[i].offset, 8};
+    return n;
+  }
+  unsigned count = 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (!a->last[i]) continue;
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_FRAME_ADDR && a->spill[i] != AIR_FRAME_FOLDED) return 0;
+    if (count == AIR_LICM_SLOTS || v->op != AIR_LOAD ||
+        f->v[v->a].op != AIR_FRAME_ADDR || air_is_f64_type(v->type)) continue;
+    unsigned width = v->aux & 15;
+    int64_t off = (int64_t)f->v[v->a].imm;
+    if (width != 1 && width != 2 && width != 4 && width != 8) continue;
+    if (off & (width - 1)) continue;
+    int local = off >= -(int64_t)f->frame_size && off <= -(int64_t)width;
+    int arg = off >= 16 && off <= f->neg_span &&
+              off + width <= (int64_t)f->neg_span + 8;
+    if (!(local || arg) || air_licm_frame_slot(slots, count, off, width) != count)
+      continue;
+    slots[count++] = (AirLicmSlot){off, width};
+  }
+  return count;
+}
+
+/* Return arithmetic cost, or -1 for operations we cannot speculate. */
+static inline int air_licm_cost(const AirFunction *f, const AirValue *v,
+                                unsigned level) {
+  switch (v->op) {
+  case AIR_IMM: case AIR_VGET: case AIR_LOAD: case AIR_FRAME_ADDR: return 0;
+  case AIR_ADD: case AIR_SUB: case AIR_AND: case AIR_OR: case AIR_XOR:
+  case AIR_SHL: case AIR_SHR: case AIR_SAR: case AIR_NEG: case AIR_BNOT:
+  case AIR_SEXT: case AIR_ZEXT: case AIR_ZERO: case AIR_ICMP: return 1;
+  case AIR_MUL: case AIR_UMULHI: return 2;
+  case AIR_SELECT: return level >= 2 ? 2 : -1;
+  case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD: {
+    if (level < 2) return -1;
+    const AirValue *d = &f->v[v->b];
+    int signed_op = v->op == AIR_SDIV || v->op == AIR_SMOD;
+    return d->op == AIR_IMM && d->imm && (!signed_op || d->imm != UINT64_MAX)
+        ? 4 : -1;
+  }
+  default: return -1;
+  }
+}
+
+static int air_licm_collect(AirLicmExpr *e, unsigned id) {
+  if (id < e->start || !e->budget) return 0;
+  e->budget--;
+  for (unsigned j = 0; j < e->count; j++)
+    if (e->ids[j] == id) return 1;
+  if (e->count == AIR_LICM_NODES) return 0;
+  const AirValue *v = &e->f->v[id];
+  int cost = air_licm_cost(e->f, v, e->level);
+  if (cost < 0 || air_is_f64_type(v->type)) return 0;
+  if (v->op == AIR_VGET) {
+    if (!e->stable_var[v->imm]) return 0;
+    e->reads++;
+  } else if (v->op == AIR_LOAD) {
+    const AirValue *addr = &e->f->v[v->a];
+    if (addr->op != AIR_FRAME_ADDR) return 0;
+    unsigned slot = air_licm_frame_slot(e->slots, e->nslots, addr->imm,
+                                        v->aux & 15);
+    if (slot == e->nslots || !(e->stable_frame & (1u << slot))) return 0;
+    e->reads++;
+    e->frame_reads++;
+  }
+  int n = air_arity(v->op);
+  if (n >= 1 && !air_licm_collect(e, v->a)) return 0;
+  if (n >= 2 && !air_licm_collect(e, v->b)) return 0;
+  if (n == 3 && !air_licm_collect(e, v->c)) return 0;
+  if (e->count == AIR_LICM_NODES) return 0;
+  e->ids[e->count++] = id;
+  e->cost += cost;
+  return 1;
+}
+
+static unsigned air_licm_clone_operand(const AirLicmExpr *e, unsigned base,
+                                       unsigned id) {
+  for (unsigned j = 0; j < e->count; j++)
+    if (e->ids[j] == id) return base + j;
+  abort(); /* The collector included every operand. */
+}
+
+/* Generic AIR treats loads as observable. Remove only the original copies
+ * of proven-safe loads whose values the rewritten block no longer needs. */
+static void air_licm_remove_unused_inputs(AirFunction *f, unsigned body,
+                                         unsigned shift, const AirLicmExpr *e) {
+  unsigned char live[AIR_LICM_VALUES + AIR_LICM_NODES + 1] = {0};
+  const AirBlock *b = &f->block[body];
+  if (b->exit == AIR_JNZ || b->exit == AIR_RET || b->exit == AIR_JMPI)
+    live[b->result] = 1;
+  for (unsigned i = b->end; i > b->start;) {
+    AirValue *v = &f->v[--i];
+    if (!live[i]) {
+      if (!air_has_side_effect(v->op)) continue;
+      if (v->op == AIR_LOAD || v->op == AIR_SDIV || v->op == AIR_UDIV ||
+          v->op == AIR_SMOD || v->op == AIR_UMOD) {
+        unsigned j = 0;
+        while (j < e->count && e->ids[j] + shift != i) j++;
+        if (j < e->count) {
+          v->op = AIR_NOP;
+          continue;
+        }
+      }
+    }
+    if (v->op == AIR_CALL) {
+      const AirCall *c = &f->calls[v->aux];
+      if (!c->is_short) live[v->a] = 1;
+      for (unsigned j = 0; j < c->nargs; j++) live[f->call_args[c->arg_start + j].val] = 1;
+      if (c->has_vargc_val) live[c->vargc_val] = 1;
+    }
+    int n = air_arity(v->op);
+    if (n >= 1) live[v->a] = 1;
+    if (n >= 2) live[v->b] = 1;
+    if (n == 3) live[v->c] = 1;
+  }
+}
+
+static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
+                            const AirLicmExpr *e) {
+  unsigned cut = f->block[pre].end, added = e->count + 1;
+  unsigned root = e->ids[e->count - 1], slot = f->nvars;
+  AirValue clone[AIR_LICM_NODES + 1];
+  for (unsigned j = 0; j < e->count; j++) {
+    AirValue v = f->v[e->ids[j]];
+    int n = air_arity(v.op);
+    if (n >= 1) v.a = air_licm_clone_operand(e, cut, v.a);
+    if (n >= 2) v.b = air_licm_clone_operand(e, cut, v.b);
+    if (n == 3) v.c = air_licm_clone_operand(e, cut, v.c);
+    clone[j] = v;
+  }
+  AirType type = f->v[root].type;
+  clone[e->count] = (AirValue){.op = AIR_VSET, .type = type,
+                             .a = cut + e->count - 1, .imm = slot,
+                             .line = f->block[pre].line};
+  if (f->vcap < f->nv + added) {
+    unsigned cap = (f->nv + added) * 2;
+    AirValue *v = (AirValue *)realloc(f->v, cap * sizeof *v);
+    if (!v) return 0;
+    f->v = v;
+    f->vcap = cap;
+  }
+  if (f->varcap <= slot) {
+    unsigned cap = (slot + 1) * 2;
+    AirVar *v = (AirVar *)realloc(f->vars, cap * sizeof *v);
+    if (!v) return 0;
+    f->vars = v;
+    f->varcap = cap;
+  }
+  memmove(f->v + cut + added, f->v + cut, (f->nv - cut) * sizeof *f->v);
+  f->nv += added;
+  for (unsigned i = cut + added; i < f->nv; i++) {
+    AirValue *v = &f->v[i];
+    int n = air_arity(v->op);
+    /* Every descriptor belongs to one call and its operands are block-local. */
+    if (v->op == AIR_CALL) {
+      AirCall *c = &f->calls[v->aux];
+      if (!c->is_short) v->a += added;
+      for (unsigned j = 0; j < c->nargs; j++)
+        f->call_args[c->arg_start + j].val += added;
+      if (c->has_vargc_val) c->vargc_val += added;
+    }
+    if (n >= 1) v->a += added;
+    if (n >= 2) v->b += added;
+    if (n == 3) v->c += added;
+  }
+  memcpy(f->v + cut, clone, added * sizeof *clone);
+  for (unsigned k = pre + 1; k < f->nb; k++) {
+    AirBlock *b = &f->block[k];
+    b->start += added;
+    b->end += added;
+    if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) b->result += added;
+  }
+  f->block[pre].end += added;
+  f->nvars++;
+  f->vars[slot] = (AirVar){.type = type, .uses = 2};
+  for (unsigned j = 0; j < e->count; j++)
+    if (clone[j].op == AIR_VGET) f->vars[clone[j].imm].uses++;
+  unsigned shift = body > pre ? added : 0;
+  AirValue *old = &f->v[root + shift];
+  *old = (AirValue){.op = AIR_VGET, .type = type, .imm = slot, .line = old->line};
+  air_licm_remove_unused_inputs(f, body, shift, e);
+  return 1;
+}
+
+/* Run after folding/threading and liveness. One bounded rewrite per scan.
+ * No new edges, arbitrary loads, FP environment effects or physical pins. */
+static __attribute__((noinline)) int air_licm(AirFunction *f, AirAllocation *a,
+                                              unsigned level) {
+  if (f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_LICM_VALUES ||
+      f->nvars > AIR_LICM_VALUES || (level < 2 && f->ncalls) ||
+      f->npins || f->nasms ||
+      f->bc_fail_fn) return 0;
+  int back = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+      back = 1;
+      break;
+    }
+  }
+  if (!back) return 0;
+  AirCfg cfg;
+  if (!air_cfg_analyze(f, &cfg) || !cfg.headers) return 0;
+  for (unsigned i = 0; i < f->nv; i++)
+    if (f->v[i].op == AIR_LADDR) return 0;
+
+  AirLicmSlot slots[AIR_LICM_SLOTS];
+  unsigned ns = air_licm_slots(f, a, slots, level);
+  uint64_t headers = cfg.headers;
+  unsigned attempts = level >= 2 ? 64 : 32;
+  while (headers && attempts) {
+    unsigned h = air_cfg_take(&headers), pre = cfg.entry_pred[h];
+    if (pre == AIR_CFG_NO_BLOCK) continue;
+    /* A conditional entry also works: speculated operations cannot trap
+     * and writing a fresh virtual slot is unobservable on the bypass. */
+    uint64_t loop = cfg.members[h], scan;
+    unsigned char stable_var[AIR_LICM_VALUES] = {0};
+    unsigned initialized = 0, modified = 0, read_only_calls = 0;
+    scan = loop | air_cfg_dominator_chain(&cfg, pre);
+    while (scan) {
+      unsigned k = air_cfg_take(&scan);
+      int inside = (loop & air_cfg_bit(k)) != 0;
+      for (unsigned i = f->block[k].start; i < f->block[k].end; i++) {
+        const AirValue *v = &f->v[i];
+        if (!a->last[i]) continue;
+        if (v->op == AIR_VSET) stable_var[v->imm] |= inside ? 2 : 1;
+        /* Calls never access compiler-owned virtual slots. They may change
+         * memory, so a call inside this loop disables frame-load speculation. */
+        if (inside && v->op == AIR_CALL) {
+          if (level >= 3 && f->calls[v->aux].frame_read_only) read_only_calls++;
+          else modified = UINT32_MAX;
+        }
+        if (ns && v->op == AIR_STORE && f->v[v->a].op == AIR_FRAME_ADDR) {
+          int64_t off = (int64_t)f->v[v->a].imm;
+          unsigned width = v->aux & 15;
+          for (unsigned slot = 0; slot < ns; slot++) {
+            int64_t base = slots[slot].offset;
+            if (inside) {
+              /* Avoid overflowing the displacement even for malformed AIR. */
+              if (off <= base ? (uint64_t)base - (uint64_t)off < width
+                              : (uint64_t)off - (uint64_t)base < slots[slot].width)
+                modified |= 1u << slot;
+            } else if (off <= base && width >= slots[slot].width &&
+                       (uint64_t)base - (uint64_t)off <= width - slots[slot].width &&
+                       (base < 0 || (k == 0 && f->v[v->b].op == AIR_ARG))) {
+              initialized |= 1u << slot;
+            }
+          }
+        }
+      }
+    }
+    for (unsigned i = 0; i < f->nvars; i++) stable_var[i] = stable_var[i] == 1;
+    while (loop && attempts) {
+      unsigned body = air_cfg_take(&loop);
+      const AirBlock *b = &f->block[body];
+      for (unsigned i = b->end; i > b->start && attempts;) {
+        --i;
+        if (!a->last[i] || air_licm_cost(f, &f->v[i], level) <= 0 ||
+            (b->exit == AIR_JNZ && i == b->result)) continue;
+        attempts--;
+        AirLicmExpr e = {.f = f, .stable_var = stable_var, .slots = slots,
+                        .nslots = ns, .stable_frame = initialized & ~modified,
+                        .start = b->start, .level = level, .budget = 3 * AIR_LICM_NODES};
+        if (air_licm_collect(&e, i) && e.reads &&
+            (e.cost >= 2 || (level >= 3 && e.frame_reads && read_only_calls))) {
+          if (!air_licm_rewrite(f, pre, body, &e)) return 0;
+          return read_only_calls && e.frame_reads ? 2 : 1;
+        }
+      }
+    }
+  }
+  return 0;
+}

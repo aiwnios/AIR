@@ -1,0 +1,667 @@
+/* x86-64 machine-code byte encoder.
+ * Register, REX, ModRM, MOV-immediate, segment-load, atomic RMW/bitstring,
+ * SSE2/AVX bitcast, and small memory-builtin encodings adapted from
+ * vendor/mir/mir-gen-x86_64.c (aiwn_rex, aiwn_mem_modrm, aiwn_gpr_movi64,
+ * aiwn_out_seg_load, aiwn_out_atomic_bit, aiwn_out_atomic_rmw,
+ * aiwn_out_memcpy_small, aiwn_out_memset_small, aiwn_out_memcmp_small)
+ * at Aiwnios 1ae442151fabef32d3ca43604ecb6470d6da9e23.
+ * Upstream MIR dc2c763f1c8bc746102ce87933d866335f9e6c06.
+ * See LICENSE.mir in this directory.
+ *
+ * Pure instruction encoding only: ABI lowering, register allocation, stack
+ * layout, and relocation fixups live in x64_layout.h. */
+#pragma once
+#include "../block_ir.h"
+
+typedef struct {
+  uint8_t *bytes;
+  unsigned len;
+  unsigned cap;
+  int failed;
+} X64Stream;
+
+/*@ requires \valid(s);
+    requires s->cap <= AIR_MAX_BYTES;
+    requires \valid(s->bytes + (0 .. s->cap - 1));
+    assigns s->failed, s->len, s->bytes[0 .. s->cap - 1];
+    ensures s->len == \old(s->len) || s->len == \old(s->len) + width;
+    ensures !s->failed ==> s->len <= s->cap;
+    ensures \old(s->len) > s->cap || width > 8 ||
+            width > s->cap - \old(s->len) ==> s->failed;
+*/
+static void x64_put(X64Stream *s, uint64_t bits, unsigned width) {
+  unsigned start = s->len;
+  if (s->failed || start > s->cap || width > 8 || width > s->cap - start) {
+    s->failed = 1;
+    return;
+  }
+  /*@ loop invariant 0 <= i <= width;
+      loop assigns i, bits, s->bytes[start .. start+width-1];
+      loop variant width - i;
+  */
+  for (unsigned i = 0; i < width; i++) {
+    s->bytes[start + i] = (uint8_t)bits;
+    bits >>= 8;
+  }
+  s->len = start + width;
+}
+
+static inline int x64_ensure(X64Stream *s, unsigned need) {
+  if (s->failed) return 0;
+  if (s->cap >= s->len && s->cap - s->len >= need) return 1;
+  unsigned nc = s->cap ? s->cap * 2 : 4096;
+  while (nc < s->len + need) {
+    if (nc >= AIR_MAX_BYTES) { s->failed = 1; return 0; }
+    nc = nc <= AIR_MAX_BYTES / 2 ? nc * 2 : AIR_MAX_BYTES;
+  }
+  if (nc > AIR_MAX_BYTES) { s->failed = 1; return 0; }
+  uint8_t *p = (uint8_t *)realloc(s->bytes, nc);
+  if (!p) { s->failed = 1; return 0; }
+  s->bytes = p;
+  s->cap = nc;
+  return 1;
+}
+
+/*@ requires r < 16 && x < 16 && b < 16;
+    assigns \nothing;
+    ensures 0x40 <= \result <= 0x4f;
+*/
+static inline unsigned x64_rex_w(int w, unsigned r, unsigned x, unsigned b) {
+  return 0x40u + (w ? 8u : 0u) + (r / 8u) * 4u + (x / 8u) * 2u + (b / 8u);
+}
+static inline unsigned x64_rex(unsigned r, unsigned b) {
+  return x64_rex_w(1, r, 0, b);
+}
+static inline void x64_put_rex_opt(X64Stream *s, int w, unsigned r, unsigned x, unsigned b) {
+  unsigned rex = x64_rex_w(w, r, x, b);
+  if (rex != 0x40u) x64_put(s, rex, 1);
+}
+/*@ assigns \nothing;
+    ensures 0xc0 <= \result <= 0xff;
+*/
+static inline unsigned x64_modrm(unsigned reg, unsigned rm) {
+  return 0xc0u + (reg % 8u) * 8u + (rm % 8u);
+}
+
+/* Emit ModRM (+ optional SIB + disp) for [base + disp]. */
+static inline void x64_mem_disp(X64Stream *s, unsigned reg, unsigned base, int32_t disp) {
+  unsigned r7 = reg & 7u, b7 = base & 7u;
+  if (disp == 0 && b7 != 5u) {
+    x64_put(s, (r7 << 3) | b7, 1);
+    if (b7 == 4u) x64_put(s, 0x24, 1);
+  } else if (disp >= -128 && disp <= 127) {
+    x64_put(s, 0x40u | (r7 << 3) | b7, 1);
+    if (b7 == 4u) x64_put(s, 0x24, 1);
+    x64_put(s, (uint8_t)disp, 1);
+  } else {
+    x64_put(s, 0x80u | (r7 << 3) | b7, 1);
+    if (b7 == 4u) x64_put(s, 0x24, 1);
+    x64_put(s, (uint32_t)disp, 4);
+  }
+}
+
+/* Emit ModRM + SIB for [base + idx*1]. */
+static inline void x64_mem_idx(X64Stream *s, unsigned reg, unsigned base, unsigned idx) {
+  unsigned r7 = reg & 7u, b7 = base & 7u, i7 = idx & 7u;
+  if (b7 == 5u) {
+    x64_put(s, 0x44u | (r7 << 3), 1);
+    x64_put(s, (i7 << 3) | b7, 1);
+    x64_put(s, 0, 1);
+  } else {
+    x64_put(s, 0x04u | (r7 << 3), 1);
+    x64_put(s, (i7 << 3) | b7, 1);
+  }
+}
+
+/* ---- GPR register-register & immediate operations ---- */
+static inline void x64_rr(X64Stream *s, unsigned opcode, unsigned dst, unsigned src) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(dst, src), 1);
+  x64_put(s, opcode, opcode > 255 ? 2 : 1);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
+static inline void x64_mov(X64Stream *s, unsigned dst, unsigned src) {
+  if (dst != src) x64_rr(s, 0x8b, dst, src);
+}
+static inline void x64_zero(X64Stream *s, unsigned dst) {
+  if (dst >= 16) { s->failed = 1; return; }
+  x64_put_rex_opt(s, 0, dst, 0, dst);
+  x64_put(s, 0x31, 1);
+  x64_put(s, x64_modrm(dst, dst), 1);
+}
+static inline void x64_imm(X64Stream *s, unsigned dst, uint64_t value) {
+  if (dst >= 16) { s->failed = 1; return; }
+  if (value == 0) {
+    x64_zero(s, dst);
+  } else if (value <= UINT32_MAX) {
+    if (dst >= 8) x64_put(s, 0x41, 1);
+    x64_put(s, 0xb8u | (dst & 7u), 1);
+    x64_put(s, value, 4);
+  } else if ((int64_t)value >= INT32_MIN && (int64_t)value <= INT32_MAX) {
+    x64_put(s, x64_rex(0, dst), 1);
+    x64_put(s, 0xc7, 1);
+    x64_put(s, 0xc0u | (dst & 7u), 1);
+    x64_put(s, (uint32_t)(int32_t)(int64_t)value, 4);
+  } else {
+    x64_put(s, x64_rex(0, dst), 1);
+    x64_put(s, 0xb8u | (dst & 7u), 1);
+    x64_put(s, value, 8);
+  }
+}
+static inline void x64_alu_imm32(X64Stream *s, unsigned ext, unsigned dst, int32_t imm) {
+  if (dst >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(0, dst), 1);
+  if (imm >= -128 && imm <= 127) {
+    x64_put(s, 0x83, 1);
+    x64_put(s, 0xc0u | ((ext & 7u) << 3) | (dst & 7u), 1);
+    x64_put(s, (uint8_t)imm, 1);
+  } else {
+    x64_put(s, 0x81, 1);
+    x64_put(s, 0xc0u | ((ext & 7u) << 3) | (dst & 7u), 1);
+    x64_put(s, (uint32_t)imm, 4);
+  }
+}
+static inline void x64_cmp_rr(X64Stream *s, unsigned lhs, unsigned rhs) {
+  /* cmp lhs, rhs (0x39: r/m64 - r64 -> rm=lhs, reg=rhs) */
+  if (lhs >= 16 || rhs >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(rhs, lhs), 1);
+  x64_put(s, 0x39, 1);
+  x64_put(s, x64_modrm(rhs, lhs), 1);
+}
+static inline void x64_test_rr(X64Stream *s, unsigned a, unsigned b) {
+  if (a >= 16 || b >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(b, a), 1);
+  x64_put(s, 0x85, 1);
+  x64_put(s, x64_modrm(b, a), 1);
+}
+static inline void x64_neg(X64Stream *s, unsigned dst) {
+  if (dst >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(0, dst), 1);
+  x64_put(s, 0xf7, 1);
+  x64_put(s, 0xd8u | (dst & 7u), 1);
+}
+static inline void x64_not(X64Stream *s, unsigned dst) {
+  if (dst >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(0, dst), 1);
+  x64_put(s, 0xf7, 1);
+  x64_put(s, 0xd0u | (dst & 7u), 1);
+}
+static inline void x64_shift_cl(X64Stream *s, unsigned ext, unsigned dst) {
+  if (dst >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(0, dst), 1);
+  x64_put(s, 0xd3, 1);
+  x64_put(s, 0xc0u | ((ext & 7u) << 3) | (dst & 7u), 1);
+}
+static inline void x64_shift_imm(X64Stream *s, unsigned ext, unsigned dst, uint8_t sh) {
+  if (dst >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(0, dst), 1);
+  x64_put(s, 0xc1, 1);
+  x64_put(s, 0xc0u | ((ext & 7u) << 3) | (dst & 7u), 1);
+  x64_put(s, sh & 63u, 1);
+}
+static inline void x64_cqo(X64Stream *s) { x64_put(s, 0x9948, 2); }
+static inline void x64_idiv(X64Stream *s, unsigned src) {
+  if (src >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(0, src), 1);
+  x64_put(s, 0xf7, 1);
+  x64_put(s, 0xf8u | (src & 7u), 1);
+}
+static inline void x64_div(X64Stream *s, unsigned src) {
+  if (src >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(0, src), 1);
+  x64_put(s, 0xf7, 1);
+  x64_put(s, 0xf0u | (src & 7u), 1);
+}
+static inline void x64_mul_wide(X64Stream *s, unsigned src) {
+  if (src >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(0, src), 1);
+  x64_put(s, 0xf7, 1);
+  x64_put(s, 0xe0u | (src & 7u), 1);
+}
+static inline void x64_setcc(X64Stream *s, unsigned cc, unsigned dst) {
+  if (dst >= 16) { s->failed = 1; return; }
+  if (dst >= 4) x64_put(s, 0x40u | (dst >= 8 ? 1u : 0u), 1);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, 0x90u | (cc & 15u), 1);
+  x64_put(s, 0xc0u | (dst & 7u), 1);
+  /* movzx r64, r8 */
+  x64_put(s, x64_rex(dst, dst), 1);
+  x64_put(s, 0xb60f, 2);
+  x64_put(s, x64_modrm(dst, dst), 1);
+}
+static inline void x64_cmovcc(X64Stream *s, unsigned cc, unsigned dst, unsigned src) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(dst, src), 1);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, 0x40u | (cc & 15u), 1);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
+static inline void x64_sext(X64Stream *s, unsigned dst, unsigned src, int width) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  if (width == 1) {
+    x64_put(s, x64_rex(dst, src), 1);
+    x64_put(s, 0xbe0f, 2);
+    x64_put(s, x64_modrm(dst, src), 1);
+  } else if (width == 2) {
+    x64_put(s, x64_rex(dst, src), 1);
+    x64_put(s, 0xbf0f, 2);
+    x64_put(s, x64_modrm(dst, src), 1);
+  } else {
+    x64_put(s, x64_rex(dst, src), 1);
+    x64_put(s, 0x63, 1);
+    x64_put(s, x64_modrm(dst, src), 1);
+  }
+}
+static inline void x64_zext(X64Stream *s, unsigned dst, unsigned src, int width) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  if (width == 1) {
+    x64_put(s, x64_rex(dst, src), 1);
+    x64_put(s, 0xb60f, 2);
+    x64_put(s, x64_modrm(dst, src), 1);
+  } else if (width == 2) {
+    x64_put(s, x64_rex(dst, src), 1);
+    x64_put(s, 0xb70f, 2);
+    x64_put(s, x64_modrm(dst, src), 1);
+  } else {
+    /* mov r32, r32 zero-extends to 64 bits */
+    x64_put_rex_opt(s, 0, dst, 0, src);
+    x64_put(s, 0x8b, 1);
+    x64_put(s, x64_modrm(dst, src), 1);
+  }
+}
+
+/* ---- Memory, LEA, Push/Pop, Branches, Calls ---- */
+static inline void x64_lea_disp(X64Stream *s, unsigned dst, unsigned base, int32_t disp) {
+  if (dst >= 16 || base >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(dst, base), 1);
+  x64_put(s, 0x8d, 1);
+  x64_mem_disp(s, dst, base, disp);
+}
+static inline unsigned x64_lea_rip(X64Stream *s, unsigned dst) {
+  if (dst >= 16) { s->failed = 1; return 0; }
+  x64_put(s, x64_rex(dst, 0), 1);
+  x64_put(s, 0x8d, 1);
+  x64_put(s, 0x05u | ((dst & 7u) << 3), 1);
+  unsigned site = s->len;
+  x64_put(s, 0, 4);
+  return site;
+}
+static inline void x64_load_mem(X64Stream *s, unsigned dst, unsigned base,
+                                int32_t disp, int width, int is_signed) {
+  if (dst >= 16 || base >= 16) { s->failed = 1; return; }
+  if (width == 1) {
+    x64_put(s, x64_rex(dst, base), 1);
+    x64_put(s, is_signed ? 0xbe0f : 0xb60f, 2);
+    x64_mem_disp(s, dst, base, disp);
+  } else if (width == 2) {
+    x64_put(s, x64_rex(dst, base), 1);
+    x64_put(s, is_signed ? 0xbf0f : 0xb70f, 2);
+    x64_mem_disp(s, dst, base, disp);
+  } else if (width == 4) {
+    if (is_signed) {
+      x64_put(s, x64_rex(dst, base), 1);
+      x64_put(s, 0x63, 1);
+      x64_mem_disp(s, dst, base, disp);
+    } else {
+      x64_put_rex_opt(s, 0, dst, 0, base);
+      x64_put(s, 0x8b, 1);
+      x64_mem_disp(s, dst, base, disp);
+    }
+  } else {
+    x64_put(s, x64_rex(dst, base), 1);
+    x64_put(s, 0x8b, 1);
+    x64_mem_disp(s, dst, base, disp);
+  }
+}
+static inline void x64_load_i8_idx(X64Stream *s, unsigned dst, unsigned base, unsigned idx) {
+  if (dst >= 16 || base >= 16 || idx >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex_w(1, dst, idx, base), 1);
+  x64_put(s, 0xbe0f, 2);
+  x64_mem_idx(s, dst, base, idx);
+}
+static inline void x64_store_mem(X64Stream *s, unsigned base, int32_t disp,
+                                 unsigned src, int width) {
+  if (src >= 16 || base >= 16) { s->failed = 1; return; }
+  if (width == 1) {
+    if (src >= 4 || base >= 8)
+      x64_put(s, x64_rex_w(0, src, 0, base), 1);
+    x64_put(s, 0x88, 1);
+    x64_mem_disp(s, src, base, disp);
+  } else if (width == 2) {
+    x64_put(s, 0x66, 1);
+    x64_put_rex_opt(s, 0, src, 0, base);
+    x64_put(s, 0x89, 1);
+    x64_mem_disp(s, src, base, disp);
+  } else if (width == 4) {
+    x64_put_rex_opt(s, 0, src, 0, base);
+    x64_put(s, 0x89, 1);
+    x64_mem_disp(s, src, base, disp);
+  } else {
+    x64_put(s, x64_rex(src, base), 1);
+    x64_put(s, 0x89, 1);
+    x64_mem_disp(s, src, base, disp);
+  }
+}
+static inline void x64_push(X64Stream *s, unsigned reg) {
+  if (reg >= 16) { s->failed = 1; return; }
+  if (reg >= 8) x64_put(s, 0x41, 1);
+  x64_put(s, 0x50u | (reg & 7u), 1);
+}
+static inline void x64_pop(X64Stream *s, unsigned reg) {
+  if (reg >= 16) { s->failed = 1; return; }
+  if (reg >= 8) x64_put(s, 0x41, 1);
+  x64_put(s, 0x58u | (reg & 7u), 1);
+}
+static inline void x64_call_reg(X64Stream *s, unsigned reg) {
+  if (reg >= 16) { s->failed = 1; return; }
+  if (reg >= 8) x64_put(s, 0x41, 1);
+  x64_put(s, 0xff, 1);
+  x64_put(s, 0xd0u | (reg & 7u), 1);
+}
+static inline unsigned x64_call_rel32(X64Stream *s) {
+  x64_put(s, 0xe8, 1);
+  unsigned site = s->len;
+  x64_put(s, 0, 4);
+  return site;
+}
+static inline void x64_jmp_reg(X64Stream *s, unsigned reg) {
+  if (reg >= 16) { s->failed = 1; return; }
+  if (reg >= 8) x64_put(s, 0x41, 1);
+  x64_put(s, 0xff, 1);
+  x64_put(s, 0xe0u | (reg & 7u), 1);
+}
+static inline unsigned x64_jmp_rel32(X64Stream *s) {
+  x64_put(s, 0xe9, 1);
+  unsigned site = s->len;
+  x64_put(s, 0, 4);
+  return site;
+}
+static inline unsigned x64_jcc_rel32(X64Stream *s, unsigned cc) {
+  x64_put(s, 0x0f, 1);
+  x64_put(s, 0x80u | (cc & 15u), 1);
+  unsigned site = s->len;
+  x64_put(s, 0, 4);
+  return site;
+}
+static inline void x64_ud2(X64Stream *s) { x64_put(s, 0x0b0f, 2); }
+static inline void x64_ret(X64Stream *s) { x64_put(s, 0xc3, 1); }
+
+/* ---- SSE2 / AVX F64 operations ---- */
+static inline void x64_movapd(X64Stream *s, unsigned dst, unsigned src) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  if (dst == src) return;
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, dst, 0, src);
+  x64_put(s, 0x280f, 2);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
+static inline void x64_movsd_load(X64Stream *s, unsigned dst, unsigned base, int32_t disp) {
+  if (dst >= 16 || base >= 16) { s->failed = 1; return; }
+  x64_put(s, 0xf2, 1);
+  x64_put_rex_opt(s, 0, dst, 0, base);
+  x64_put(s, 0x100f, 2);
+  x64_mem_disp(s, dst, base, disp);
+}
+static inline void x64_movsd_store(X64Stream *s, unsigned base, int32_t disp, unsigned src) {
+  if (src >= 16 || base >= 16) { s->failed = 1; return; }
+  x64_put(s, 0xf2, 1);
+  x64_put_rex_opt(s, 0, src, 0, base);
+  x64_put(s, 0x110f, 2);
+  x64_mem_disp(s, src, base, disp);
+}
+static inline void x64_sd_op(X64Stream *s, unsigned op, unsigned dst, unsigned src) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  x64_put(s, 0xf2, 1);
+  x64_put_rex_opt(s, 0, dst, 0, src);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, op, 1);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
+static inline void x64_pd_op(X64Stream *s, unsigned op, unsigned dst, unsigned src) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, dst, 0, src);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, op, 1);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
+static inline void x64_ucomisd(X64Stream *s, unsigned a, unsigned b) {
+  x64_pd_op(s, 0x2e, a, b);
+}
+static inline void x64_cvtsi2sd(X64Stream *s, unsigned dst_xmm, unsigned src_gpr) {
+  if (dst_xmm >= 16 || src_gpr >= 16) { s->failed = 1; return; }
+  x64_put(s, 0xf2, 1);
+  x64_put(s, x64_rex(dst_xmm, src_gpr), 1);
+  x64_put(s, 0x2a0f, 2);
+  x64_put(s, x64_modrm(dst_xmm, src_gpr), 1);
+}
+static inline void x64_cvttsd2si(X64Stream *s, unsigned dst_gpr, unsigned src_xmm) {
+  if (dst_gpr >= 16 || src_xmm >= 16) { s->failed = 1; return; }
+  x64_put(s, 0xf2, 1);
+  x64_put(s, x64_rex(dst_gpr, src_xmm), 1);
+  x64_put(s, 0x2c0f, 2);
+  x64_put(s, x64_modrm(dst_gpr, src_xmm), 1);
+}
+static inline void x64_movq_i2f(X64Stream *s, unsigned dst_xmm, unsigned src_gpr, int use_avx) {
+  if (dst_xmm >= 16 || src_gpr >= 16) { s->failed = 1; return; }
+  if (use_avx) {
+    x64_put(s, 0xc4, 1);
+    x64_put(s, 0x01u | ((dst_xmm < 8 ? 1u : 0u) << 7) | (1u << 6) | ((src_gpr < 8 ? 1u : 0u) << 5), 1);
+    x64_put(s, 0xf9, 1);
+    x64_put(s, 0x6e, 1);
+  } else {
+    x64_put(s, 0x66, 1);
+    x64_put(s, x64_rex(dst_xmm, src_gpr), 1);
+    x64_put(s, 0x6e0f, 2);
+  }
+  x64_put(s, x64_modrm(dst_xmm, src_gpr), 1);
+}
+static inline void x64_movq_f2i(X64Stream *s, unsigned dst_gpr, unsigned src_xmm, int use_avx) {
+  if (dst_gpr >= 16 || src_xmm >= 16) { s->failed = 1; return; }
+  if (use_avx) {
+    x64_put(s, 0xc4, 1);
+    x64_put(s, 0x01u | ((src_xmm < 8 ? 1u : 0u) << 7) | (1u << 6) | ((dst_gpr < 8 ? 1u : 0u) << 5), 1);
+    x64_put(s, 0xf9, 1);
+    x64_put(s, 0x7e, 1);
+  } else {
+    x64_put(s, 0x66, 1);
+    x64_put(s, x64_rex(src_xmm, dst_gpr), 1);
+    x64_put(s, 0x7e0f, 2);
+  }
+  x64_put(s, x64_modrm(src_xmm, dst_gpr), 1);
+}
+
+/* ---- Segment load, Atomic bitop, Atomic RMW, Small Mem builtins ---- */
+static inline void x64_seg_load(X64Stream *s, unsigned dst, uint32_t off, int use_fs_prefix) {
+  if (dst >= 16) { s->failed = 1; return; }
+  x64_put(s, use_fs_prefix ? 0x64 : 0x65, 1);
+  x64_put(s, x64_rex(dst, 0), 1);
+  x64_put(s, 0x8b, 1);
+  x64_put(s, ((dst & 7u) << 3) | 4u, 1);
+  x64_put(s, 0x25, 1);
+  x64_put(s, off, 4);
+}
+
+static inline void x64_atomic_bit(X64Stream *s, unsigned dst, unsigned addr,
+                                  unsigned bit, int op, int locked) {
+  if (dst >= 16 || addr >= 16 || bit >= 16) { s->failed = 1; return; }
+  unsigned op2 = op == 0 ? 0xa3u : op == 1 ? 0xabu : op == 2 ? 0xb3u : 0xbbu;
+  if (locked && op != 0) x64_put(s, 0xf0, 1);
+  x64_put(s, x64_rex(bit, addr), 1);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, op2, 1);
+  x64_mem_disp(s, bit, addr, 0);
+  x64_setcc(s, 0x2, dst); /* setc + movzx */
+}
+
+/* Atomic RMW (0=ADD,1=SUB,2=AND,3=OR,4=XOR) of width 1/2/4/8.
+ * Caller supplies scratch1, scratch2 distinct from addr/val (and rax if op>=2). */
+static inline void x64_atomic_rmw(X64Stream *s, unsigned dst, unsigned addr,
+                                  unsigned val, unsigned scratch1, unsigned scratch2,
+                                  int op, int width) {
+  if (dst >= 16 || addr >= 16 || val >= 16 || scratch1 >= 16 || scratch2 >= 16) {
+    s->failed = 1;
+    return;
+  }
+  if (width == 0) width = 8;
+  int w = width == 8;
+  if (op <= 1) {
+    x64_mov(s, scratch1, val);
+    if (op == 1) {
+      if (width == 2) x64_put(s, 0x66, 1);
+      if (width == 1 && scratch1 >= 4 && scratch1 < 8) x64_put(s, 0x40, 1);
+      else x64_put_rex_opt(s, w, 0, 0, scratch1);
+      x64_put(s, width == 1 ? 0xf6 : 0xf7, 1);
+      x64_put(s, 0xd8u | (scratch1 & 7u), 1);
+    }
+    x64_put(s, 0xf0, 1);
+    if (width == 2) x64_put(s, 0x66, 1);
+    if (width == 1 && scratch1 >= 4 && scratch1 < 8 && addr < 8) x64_put(s, 0x40, 1);
+    else x64_put_rex_opt(s, w, scratch1, 0, addr);
+    x64_put(s, 0x0f, 1);
+    x64_put(s, width == 1 ? 0xc0 : 0xc1, 1);
+    x64_mem_disp(s, scratch1, addr, 0);
+    x64_mov(s, dst, scratch1);
+  } else {
+    unsigned logic = width == 1 ? (op == 2 ? 0x20u : op == 3 ? 0x08u : 0x30u)
+                                : (op == 2 ? 0x21u : op == 3 ? 0x09u : 0x31u);
+    x64_mov(s, scratch2, val);
+    if (addr == 0) {
+      /* move addr out of rax? caller guarantees addr != 0 when op >= 2 */
+      s->failed = 1;
+      return;
+    }
+    x64_push(s, 0); /* save rax */
+    if (width == 2) x64_put(s, 0x66, 1);
+    x64_put_rex_opt(s, w, 0, 0, addr);
+    x64_put(s, width == 1 ? 0x8a : 0x8b, 1);
+    x64_mem_disp(s, 0, addr, 0);
+    unsigned loop_start = s->len;
+    x64_mov(s, scratch1, 0);
+    if (width == 2) x64_put(s, 0x66, 1);
+    if (width == 1 && (scratch1 >= 4 || scratch2 >= 4) && scratch1 < 8 && scratch2 < 8)
+      x64_put(s, 0x40, 1);
+    else
+      x64_put_rex_opt(s, w, scratch2, 0, scratch1);
+    x64_put(s, logic, 1);
+    x64_put(s, x64_modrm(scratch2, scratch1), 1);
+    x64_put(s, 0xf0, 1);
+    if (width == 2) x64_put(s, 0x66, 1);
+    if (width == 1 && scratch1 >= 4 && scratch1 < 8 && addr < 8) x64_put(s, 0x40, 1);
+    else x64_put_rex_opt(s, w, scratch1, 0, addr);
+    x64_put(s, 0x0f, 1);
+    x64_put(s, width == 1 ? 0xb0 : 0xb1, 1);
+    x64_mem_disp(s, scratch1, addr, 0);
+    x64_put(s, 0x75, 1); /* jne loop_start */
+    int rel = (int)loop_start - (int)(s->len + 1);
+    x64_put(s, (uint8_t)rel, 1);
+    x64_mov(s, scratch1, 0);
+    x64_pop(s, 0);
+    x64_mov(s, dst, scratch1);
+  }
+}
+
+static inline void x64_movdqu_ldst(X64Stream *s, unsigned xmm, unsigned base,
+                                   int32_t disp, int store) {
+  if (xmm >= 16 || base >= 16) { s->failed = 1; return; }
+  x64_put(s, 0xf3, 1);
+  x64_put_rex_opt(s, 0, xmm, 0, base);
+  x64_put(s, store ? 0x7f0f : 0x6f0f, 2);
+  x64_mem_disp(s, xmm, base, disp);
+}
+
+static inline void x64_copy_run(X64Stream *s, unsigned dst, unsigned src,
+                                unsigned tmp, unsigned xmm, size_t size, int backward) {
+  int32_t off = backward ? (int32_t)size : 0;
+  int32_t rem = (int32_t)size;
+  while (rem >= 16) {
+    if (backward) off -= 16;
+    x64_movdqu_ldst(s, xmm, src, off, 0);
+    x64_movdqu_ldst(s, xmm, dst, off, 1);
+    if (!backward) off += 16;
+    rem -= 16;
+  }
+  for (int w = 8; w >= 1; w >>= 1) {
+    while (rem >= w) {
+      if (backward) off -= w;
+      x64_load_mem(s, tmp, src, off, w, 0);
+      x64_store_mem(s, dst, off, tmp, w);
+      if (!backward) off += w;
+      rem -= w;
+    }
+  }
+}
+
+static inline void x64_memcpy_small(X64Stream *s, unsigned dst, unsigned src,
+                                    unsigned tmp, unsigned xmm, size_t size) {
+  x64_cmp_rr(s, dst, src);
+  unsigned jbe_site = x64_jcc_rel32(s, 0x6); /* jbe fwd */
+  x64_copy_run(s, dst, src, tmp, xmm, size, 1);
+  unsigned jmp_site = x64_jmp_rel32(s);
+  unsigned fwd_pc = s->len;
+  uint32_t d1 = fwd_pc - (jbe_site + 4);
+  if (!s->failed && jbe_site + 4 <= s->len) memcpy(s->bytes + jbe_site, &d1, 4);
+  x64_copy_run(s, dst, src, tmp, xmm, size, 0);
+  unsigned end_pc = s->len;
+  uint32_t d2 = end_pc - (jmp_site + 4);
+  if (!s->failed && jmp_site + 4 <= s->len) memcpy(s->bytes + jmp_site, &d2, 4);
+}
+
+static inline void x64_memset_small(X64Stream *s, unsigned dst, unsigned tmp,
+                                    unsigned xmm, size_t size, unsigned byte) {
+  uint64_t magic = (uint64_t)(byte & 0xffu) * 0x0101010101010101ULL;
+  x64_imm(s, tmp, magic);
+  int32_t off = 0, rem = (int32_t)size;
+  if (rem >= 16) {
+    x64_movq_i2f(s, xmm, tmp, 0);
+    /* punpcklqdq xmm, xmm -> 66 [rex] 0f 6c modrm */
+    x64_pd_op(s, 0x6c, xmm, xmm);
+    while (rem >= 16) {
+      x64_movdqu_ldst(s, xmm, dst, off, 1);
+      off += 16;
+      rem -= 16;
+    }
+  }
+  for (int w = 8; w >= 1; w >>= 1) {
+    while (rem >= w) {
+      x64_store_mem(s, dst, off, tmp, w);
+      off += w;
+      rem -= w;
+    }
+  }
+}
+
+static inline void x64_memcmp_small(X64Stream *s, unsigned out, unsigned lhs,
+                                    unsigned rhs, unsigned t1, unsigned acc, size_t size) {
+  x64_zero(s, acc);
+  int32_t off = 0, rem = (int32_t)size;
+  for (int w = 8; w >= 1; w >>= 1) {
+    while (rem >= w) {
+      x64_load_mem(s, t1, lhs, off, w, 0);
+      /* xor t1, [rhs + off] */
+      if (w == 1) {
+        if (t1 >= 4 || rhs >= 8) x64_put(s, x64_rex_w(0, t1, 0, rhs), 1);
+        x64_put(s, 0x32, 1);
+        x64_mem_disp(s, t1, rhs, off);
+      } else if (w == 2) {
+        x64_put(s, 0x66, 1);
+        x64_put_rex_opt(s, 0, t1, 0, rhs);
+        x64_put(s, 0x33, 1);
+        x64_mem_disp(s, t1, rhs, off);
+      } else if (w == 4) {
+        x64_put_rex_opt(s, 0, t1, 0, rhs);
+        x64_put(s, 0x33, 1);
+        x64_mem_disp(s, t1, rhs, off);
+      } else {
+        x64_put(s, x64_rex(t1, rhs), 1);
+        x64_put(s, 0x33, 1);
+        x64_mem_disp(s, t1, rhs, off);
+      }
+      x64_rr(s, 0x0b, acc, t1); /* or acc, t1 */
+      off += w;
+      rem -= w;
+    }
+  }
+  x64_test_rr(s, acc, acc);
+  x64_setcc(s, 0x5, out); /* setne + movzx */
+}
