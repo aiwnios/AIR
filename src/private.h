@@ -1,5 +1,6 @@
 #pragma once
 #include "air/air.h"
+#include "air/block_ir.h"
 
 int air_compile_x64_sysv(AirFunction *f, AirMachineCode *out);
 int air_compile_x64_win64(AirFunction *f, AirMachineCode *out);

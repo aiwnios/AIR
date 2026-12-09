@@ -1,7 +1,7 @@
 #ifndef AIR_AIR_H
 #define AIR_AIR_H
 
-#include "block_ir.h"
+#include "ir.h"
 
 /* C literals can borrow mutable arrays with no allocation or serialization.
  * Optional passes that grow the IR require caller-owned heap storage. */

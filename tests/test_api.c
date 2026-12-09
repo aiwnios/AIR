@@ -2,6 +2,7 @@
 #undef NDEBUG
 #include "air/air.h"
 #include <assert.h>
+#include <string.h>
 
 #if defined(__linux__) && defined(__GNUC__)
 #include <sys/mman.h>
