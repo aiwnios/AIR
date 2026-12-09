@@ -6,6 +6,15 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#if defined(__x86_64__)
+/* Keep the two call sites separate: GCC can merge casts of the same
+ * pointer in a conditional and emit only one calling convention. */
+static __attribute__((noinline)) int64_t call_win64(void *p, int64_t i) {
+  int64_t (__attribute__((ms_abi)) *fn)(int64_t) = p;
+  return fn(i);
+}
+#endif
+
 /* Execute only our own fixture. airc itself never executes its output. */
 int main(int argc, char **argv) {
   assert(argc == 3);
@@ -23,8 +32,7 @@ int main(int argc, char **argv) {
     int64_t result;
 #if defined(__x86_64__)
     if (!strcmp(argv[2],"x64-win64")) {
-      int64_t (__attribute__((ms_abi)) *win_fn)(int64_t) = p;
-      result = win_fn(i);
+      result = call_win64(p,i);
     } else
 #endif
       result = fn(i);
