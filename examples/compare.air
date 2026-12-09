@@ -1,0 +1,15 @@
+# A C-ABI memcmp called via an address supplied by the embedding program.
+air 3
+fn compare i64 u64 u64 u64 u64
+callarg 1 0
+callarg 2 0
+callarg 3 0
+call 0 3 0 0 0 0 0 -1 0 0
+block 0
+0 = arg u64 0 0 0 0 0 # caller-supplied memcmp address
+1 = arg u64 0 0 0 0 1 # lhs
+2 = arg u64 0 0 0 0 2 # rhs
+3 = arg u64 0 0 0 0 3 # runtime length
+4 = call i64 0 0 0 0 0
+5 = sext i64 4 0 0 4 0 # C int -> signed i64
+ret 5

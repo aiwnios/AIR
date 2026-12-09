@@ -1,0 +1,64 @@
+/* Define AIR_OPCODE(C_ENUM, text_name) before including. */
+AIR_OPCODE(AIR_NOP, nop)
+AIR_OPCODE(AIR_ARG, arg)  /* imm = param index (0..argc-1), type = I64/U64/F64 */
+AIR_OPCODE(AIR_IMM, imm)  /* imm = 64-bit constant (int or IEEE-754 f64 bits) */
+AIR_OPCODE(AIR_COPY, copy)  /* a */
+AIR_OPCODE(AIR_VGET, vget)  /* imm = var id */
+AIR_OPCODE(AIR_VSET, vset)  /* imm = var id, a = value */
+AIR_OPCODE(AIR_FRAME_ADDR, frame_addr)  /* imm = signed byte offset from the logical frame base */
+AIR_OPCODE(AIR_PIN_GET, pin_get)  /* aux = physical GPR index */
+AIR_OPCODE(AIR_PIN_SET, pin_set)  /* aux = physical GPR index, a = value */
+AIR_OPCODE(AIR_PIN_ADDR, pin_addr)  /* aux = pin table index (0..npins-1) */
+AIR_OPCODE(AIR_DATA_ADDR, data_addr)  /* aux = data_idx, imm = extra byte offset */
+AIR_OPCODE(AIR_SHORT_ADDR, short_addr)  /* aux = data_idx (short relocation) */
+AIR_OPCODE(AIR_LADDR, laddr)  /* aux = target block index */
+/* Integer unary & binary */
+AIR_OPCODE(AIR_ZERO, zero)  /* !a -> 0/1 */
+AIR_OPCODE(AIR_NEG, neg)  /* -a */
+AIR_OPCODE(AIR_BNOT, bnot)  /* ~a */
+AIR_OPCODE(AIR_SEXT, sext)  /* a, aux = source width (1, 2, 4) */
+AIR_OPCODE(AIR_ZEXT, zext)  /* a, aux = source width (1, 2, 4) */
+AIR_OPCODE(AIR_ADD, add)
+AIR_OPCODE(AIR_SUB, sub)
+AIR_OPCODE(AIR_MUL, mul)
+AIR_OPCODE(AIR_UMULHI, umulhi)  /* high 64 bits of a full unsigned product */
+AIR_OPCODE(AIR_SDIV, sdiv)
+AIR_OPCODE(AIR_UDIV, udiv)
+AIR_OPCODE(AIR_SMOD, smod)
+AIR_OPCODE(AIR_UMOD, umod)
+AIR_OPCODE(AIR_AND, and)
+AIR_OPCODE(AIR_OR, or)
+AIR_OPCODE(AIR_XOR, xor)
+AIR_OPCODE(AIR_SHL, shl)
+AIR_OPCODE(AIR_SHR, shr)  /* logical (unsigned) right shift */
+AIR_OPCODE(AIR_SAR, sar)  /* arithmetic (signed) right shift */
+AIR_OPCODE(AIR_ICMP, icmp)  /* a, b, aux = AirCc */
+AIR_OPCODE(AIR_SELECT, select)  /* a = cond, b = true_val, c = false_val */
+/* Floating-point (F64) */
+AIR_OPCODE(AIR_FADD, fadd)
+AIR_OPCODE(AIR_FSUB, fsub)
+AIR_OPCODE(AIR_FMUL, fmul)
+AIR_OPCODE(AIR_FDIV, fdiv)
+AIR_OPCODE(AIR_FNEG, fneg)
+AIR_OPCODE(AIR_FABS, fabs)
+AIR_OPCODE(AIR_FSQRT, fsqrt)
+AIR_OPCODE(AIR_FCMP, fcmp)  /* a, b, aux = AirCc (EQ, NE, SLT, SLE, SGT, SGE) */
+AIR_OPCODE(AIR_I2F, i2f)  /* signed i64 -> f64 */
+AIR_OPCODE(AIR_U2F, u2f)  /* unsigned u64 -> f64 */
+AIR_OPCODE(AIR_F2I, f2i)  /* f64 -> signed i64 (saturating, NaN -> 0) */
+AIR_OPCODE(AIR_F2U, f2u)  /* f64 -> unsigned u64 (saturating, NaN/neg -> 0) */
+AIR_OPCODE(AIR_BITCAST_I2F, bitcast_i2f)  /* i64 bits -> f64 */
+AIR_OPCODE(AIR_BITCAST_F2I, bitcast_f2i)  /* f64 -> i64 bits */
+/* Memory, segments, atomics, builtins */
+AIR_OPCODE(AIR_LOAD, load)  /* a = addr, aux = width | (is_signed << 4) | (is_f64 << 5) */
+AIR_OPCODE(AIR_STORE, store)  /* a = addr, b = val, aux = width | (is_f64 << 5) */
+AIR_OPCODE(AIR_SEG_LOAD, seg_load)  /* imm = segment offset, aux = is_gs */
+AIR_OPCODE(AIR_ATOMIC_RMW, atomic_rmw)  /* a = addr, b = val, aux = width | (rmw_op << 4) | (is_signed << 8) */
+AIR_OPCODE(AIR_BITOP, bitop)  /* a = addr, b = bit, aux = (op << 1) | lock */
+AIR_OPCODE(AIR_MEMCPY_SMALL, memcpy_small)  /* a = dst, b = src, imm = size (1..128) */
+AIR_OPCODE(AIR_MEMSET_SMALL, memset_small)  /* a = dst, aux = byte (0..255), imm = size (1..128) */
+AIR_OPCODE(AIR_MEMCMP_SMALL, memcmp_small)  /* a = lhs, b = rhs, imm = size (1..128) -> 0/1 */
+AIR_OPCODE(AIR_BOUNDS_CHECK, bounds_check)  /* a = addr, aux = width */
+/* Calls & inline raw asm */
+AIR_OPCODE(AIR_CALL, call)  /* aux = call_id, a = callee (if !is_short) */
+AIR_OPCODE(AIR_RAW_ASM, raw_asm)  /* aux = asm_id */

@@ -26,17 +26,37 @@ static char *read_source(FILE *in, size_t *size) {
   }
 }
 
+static int write_relocs(FILE *out, const char *target, const AirRelocs *relocs) {
+  static const char *const kind[] = {
+    "x64-data","x64-short-addr","x64-short-call","aarch64-relative","rv64-relative","raw"};
+  if (fprintf(out,"air-relocs 1 %s\n",target) < 0) return 0;
+  for (size_t i=0;i<relocs->count;i++) {
+    const AirReloc *r = &relocs->items[i];
+    if (fprintf(out,"%s %u %u %lld %u\n",kind[r->kind],r->site,r->id,
+                (long long)r->addend,r->count) < 0) return 0;
+  }
+  return 1;
+}
+
 int main(int argc, char **argv) {
   const char *targets[] = {"x64-sysv","x64-win64","aarch64","rv64"};
+  if (argc == 2 && !strcmp(argv[1],"opcodes")) {
+    for (unsigned i=0;i<AIR_OP_COUNT;i++) printf("op %s\n",air_opcode_name((AirOp)i));
+    for (unsigned i=0;i<AIR_EXIT_COUNT;i++) printf("exit %s\n",air_exit_name((AirExit)i));
+    return 0;
+  }
   int check = argc == 3 && !strcmp(argv[1],"check");
   int emit = argc == 5 && !strcmp(argv[1],"emit");
-  if (!check && !emit) {
-    fputs("usage: airc check INPUT\n"
-          "       airc emit {x64-sysv|x64-win64|aarch64|rv64} INPUT OUTPUT\n",stderr);
+  int emit_reloc = argc == 6 && !strcmp(argv[1],"emit-reloc");
+  if (!check && !emit && !emit_reloc) {
+    fputs("usage: airc opcodes\n"
+          "       airc check INPUT\n"
+          "       airc emit {x64-sysv|x64-win64|aarch64|rv64} INPUT OUTPUT\n"
+          "       airc emit-reloc TARGET INPUT OUTPUT RELOCS\n",stderr);
     return 2;
   }
   unsigned t = 0;
-  if (emit) {
+  if (!check) {
     while (t < AIR_ARRAY_COUNT(targets) && strcmp(argv[2],targets[t])) t++;
     if (t == AIR_ARRAY_COUNT(targets)) {
       fprintf(stderr,"airc: unknown target '%s'\n",argv[2]);
@@ -64,10 +84,17 @@ int main(int argc, char **argv) {
   }
   if (check) { air_text_free(p); return 0; }
   AirMachineCode code = {0};
-  int compiled = air_compile((AirTarget)t,air_text_function(p),&code);
+  AirRelocs relocs = {0};
+  int compiled = air_compile_relocatable((AirTarget)t,air_text_function(p),&code,&relocs);
   air_text_free(p);
   if (!compiled) {
     fprintf(stderr,"airc: code generation failed for %s\n",targets[t]);
+    return 1;
+  }
+  if (!emit_reloc && relocs.count) {
+    fputs("airc: unresolved relocations; use emit-reloc\n",stderr);
+    air_relocs_dispose(&relocs);
+    air_machine_code_dispose(&code);
     return 1;
   }
   FILE *out = fopen(argv[4],"wbx");
@@ -80,7 +107,18 @@ int main(int argc, char **argv) {
   if (!ok) {
     fprintf(stderr,"airc: cannot write %s: %s\n",argv[4],strerror(errno));
     if (created) remove(argv[4]);
+  } else if (emit_reloc) {
+    FILE *sidecar = fopen(argv[5],"wbx");
+    int sidecar_created = sidecar != NULL;
+    ok = sidecar && write_relocs(sidecar,targets[t],&relocs);
+    if (sidecar && fclose(sidecar)) ok = 0;
+    if (!ok) {
+      fprintf(stderr,"airc: cannot write %s: %s\n",argv[5],strerror(errno));
+      if (sidecar_created) remove(argv[5]);
+      remove(argv[4]);
+    }
   }
+  air_relocs_dispose(&relocs);
   air_machine_code_dispose(&code);
   return !ok;
 }

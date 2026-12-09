@@ -1,0 +1,82 @@
+# AIR 3: direct opcodes
+
+AIR 3 exposes the same value opcodes and terminators as `AirFunction`.
+It is intentionally explicit, for cases where the readable register syntax
+is too restrictive. AIR 2 is still the convenient PTX-style format, and
+AIR 1 remains compatible.
+
+```text
+air 3
+fn copy8 u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = memcpy_small i64 0 1 0 0 8
+ret 0
+```
+
+Run `airc opcodes` to print the complete list. Each value is written as
+`ID = OPCODE TYPE A B C AUX IMM`. All fields are explicit; put 0 in unused
+fields. Opcode names and field descriptions are in
+[`include/air/opcodes.def`](../include/air/opcodes.def). Types are
+`i64`, `u64`, `f64`, and `bool`. For `imm f64`, use the IEEE-754 bit
+pattern, not a decimal float. `IMM` accepts unsigned decimal, hexadecimal
+bits, or signed decimal; `AUX` is a signed integer. Values are numbered
+from zero in function order; operands reference earlier values in the
+same block except where an instruction specifically uses metadata.
+Block terminators are `next`, `ret VALUE`, `jmp BLOCK`,
+`jnz VALUE TRUE_BLOCK`, `jmpi VALUE`, and `trap`.
+
+The function signature is `fn NAME RETURN_TYPE [ARG_TYPE ...]`.
+Declarations below go between that signature and the first block.
+Slots, pins, call arguments, calls and raw byte sequences are numbered
+by declaration order, starting at zero.
+
+| Declaration | Fields |
+|---|---|
+| `slot` | `TYPE` |
+| `frame` | `FRAME_SIZE NEG_SPAN EXTRA_FRAME` in bytes |
+| `flags` | `IS_VARARG IS_AOT USE_AVX USE_CFG_ANALYSIS`, each 0 or 1 |
+| `pin` | physical GPR number; `pin_get` and `pin_set` use the GPR, `pin_addr` uses its declaration index |
+| `bounds` | `BASE SPAN SHADOW FAIL_FN`; addresses must be supplied by the embedding program |
+| `callarg` | `VALUE IS_F64` |
+| `call` | `ARG_START NARGS RET_F64 IS_VARARG IS_SHORT HAS_VARGC_VAL FRAME_READ_ONLY SHORT_DATA_IDX VARGC_IMM VARGC_VAL`; use -1 for an unused short data id |
+| `raw` | `HEX RELOC_START NRELOCS`; `-` is empty, the relocation table belongs to the host |
+
+Comparison conditions are `eq ne slt sle sgt sge ult ule ugt uge`
+in that numeric order (0–9) in `AUX`; floating comparisons only use 0–5.
+`memcpy_small` uses AIR's overlap-safe small-copy path, `memset_small`
+takes a literal byte, and `memcmp_small` returns 0 for equal and 1 for
+different. For runtime lengths or signed libc ordering, use `call` with
+a caller-supplied function pointer; [compare.air](../examples/compare.air)
+shows the call and sign-extension for libc's 32-bit result.
+
+## Emission and relocation
+
+```sh
+airc check examples/compare.air
+airc emit x64-sysv examples/compare.air compare.bin
+airc emit-reloc aarch64 input.air output.bin output.relocs
+```
+
+`check` accepts the opcode vocabulary and validates representation. It
+does not guarantee emission for every opcode/target/ABI combination.
+For example Win64 short calls and unaligned RISC raw assembly are refused
+by emission. AIR 3 takes trusted compiler IR, not sandboxed input.
+`airc` never executes the output.
+
+`emit` refuses unresolved fixups; `emit-reloc` returns raw code plus a text
+sidecar. It is not an object file or a linker. The sidecar header is
+`air-relocs 1 TARGET`, followed by `KIND SITE ID ADDEND COUNT`. Count is zero
+for generated relocations. For `x64-data`, `x64-short-addr`, and
+`x64-short-call`, site is the four-byte displacement field and the PC is
+`SITE+4`. `aarch64-relative` describes an ADR at site;
+`rv64-relative` describes an AUIPC/ADDI pair starting there. IDs refer to
+the host's data/binding table. RISC short refs use a host-populated pointer
+slot rather than a direct x64 rel32 call. For `raw`, site is the start of
+the byte sequence, ID and COUNT select a range in the host's raw fixup
+table, and a descriptor with fixups must not be used more than once.
+
+C/C++ callers can get these records directly with `air_compile_relocatable`.
+The original `air_compile` API still refuses unresolved fixups and
+host-specific raw/bounds configuration.

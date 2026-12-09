@@ -34,78 +34,17 @@ typedef enum {
 } AirCc;
 
 typedef enum {
-  AIR_NOP = 0,
-  AIR_ARG,          /* imm = param index (0..argc-1), type = I64/U64/F64 */
-  AIR_IMM,          /* imm = 64-bit constant (int or IEEE-754 f64 bits) */
-  AIR_COPY,         /* a */
-  AIR_VGET,         /* imm = var id */
-  AIR_VSET,         /* imm = var id, a = value */
-  AIR_FRAME_ADDR,   /* imm = signed byte offset from the logical frame base */
-  AIR_PIN_GET,      /* aux = physical GPR index */
-  AIR_PIN_SET,      /* aux = physical GPR index, a = value */
-  AIR_PIN_ADDR,     /* aux = pin table index (0..npins-1) */
-  AIR_DATA_ADDR,    /* aux = data_idx, imm = extra byte offset */
-  AIR_SHORT_ADDR,   /* aux = data_idx (short relocation) */
-  AIR_LADDR,        /* aux = target block index */
-  /* Integer unary & binary */
-  AIR_ZERO,         /* !a -> 0/1 */
-  AIR_NEG,          /* -a */
-  AIR_BNOT,         /* ~a */
-  AIR_SEXT,         /* a, aux = source width (1, 2, 4) */
-  AIR_ZEXT,         /* a, aux = source width (1, 2, 4) */
-  AIR_ADD,
-  AIR_SUB,
-  AIR_MUL,
-  AIR_UMULHI,       /* high 64 bits of a full unsigned product */
-  AIR_SDIV,
-  AIR_UDIV,
-  AIR_SMOD,
-  AIR_UMOD,
-  AIR_AND,
-  AIR_OR,
-  AIR_XOR,
-  AIR_SHL,
-  AIR_SHR,          /* logical (unsigned) right shift */
-  AIR_SAR,          /* arithmetic (signed) right shift */
-  AIR_ICMP,         /* a, b, aux = AirCc */
-  AIR_SELECT,       /* a = cond, b = true_val, c = false_val */
-  /* Floating-point (F64) */
-  AIR_FADD,
-  AIR_FSUB,
-  AIR_FMUL,
-  AIR_FDIV,
-  AIR_FNEG,
-  AIR_FABS,
-  AIR_FSQRT,
-  AIR_FCMP,         /* a, b, aux = AirCc (EQ, NE, SLT, SLE, SGT, SGE) */
-  AIR_I2F,          /* signed i64 -> f64 */
-  AIR_U2F,          /* unsigned u64 -> f64 */
-  AIR_F2I,          /* f64 -> signed i64 (saturating, NaN -> 0) */
-  AIR_F2U,          /* f64 -> unsigned u64 (saturating, NaN/neg -> 0) */
-  AIR_BITCAST_I2F,  /* i64 bits -> f64 */
-  AIR_BITCAST_F2I,  /* f64 -> i64 bits */
-  /* Memory, segments, atomics, builtins */
-  AIR_LOAD,         /* a = addr, aux = width | (is_signed << 4) | (is_f64 << 5) */
-  AIR_STORE,        /* a = addr, b = val, aux = width | (is_f64 << 5) */
-  AIR_SEG_LOAD,     /* imm = segment offset, aux = is_gs */
-  AIR_ATOMIC_RMW,   /* a = addr, b = val, aux = width | (rmw_op << 4) | (is_signed << 8) */
-  AIR_BITOP,        /* a = addr, b = bit, aux = (op << 1) | lock */
-  AIR_MEMCPY_SMALL, /* a = dst, b = src, imm = size (1..128) */
-  AIR_MEMSET_SMALL, /* a = dst, aux = byte (0..255), imm = size (1..128) */
-  AIR_MEMCMP_SMALL, /* a = lhs, b = rhs, imm = size (1..128) -> 0/1 */
-  AIR_BOUNDS_CHECK, /* a = addr, aux = width */
-  /* Calls & inline raw asm */
-  AIR_CALL,         /* aux = call_id, a = callee (if !is_short) */
-  AIR_RAW_ASM       /* aux = asm_id */
+#define AIR_OPCODE(symbol, name) symbol,
+#include "opcodes.def"
+#undef AIR_OPCODE
+  AIR_OP_COUNT
 } AirOp;
 
 typedef enum {
-  AIR_NEXT = 0,
-  AIR_RET = 1,
-  AIR_JMP = 2,
-  AIR_JNZ = 3,
-  AIR_JMPI = 4,
-  AIR_TRAP = 5
+#define AIR_EXITCODE(symbol, name) symbol,
+#include "exitcodes.def"
+#undef AIR_EXITCODE
+  AIR_EXIT_COUNT
 } AirExit;
 
 typedef struct {

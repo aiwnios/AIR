@@ -22,6 +22,24 @@ typedef struct {
   size_t size;
 } AirMachineCode;
 
+typedef enum {
+  AIR_RELOC_X64_DATA, AIR_RELOC_X64_SHORT_ADDR, AIR_RELOC_X64_SHORT_CALL,
+  AIR_RELOC_AARCH64_REL, AIR_RELOC_RV64_REL, AIR_RELOC_RAW
+} AirRelocKind;
+
+typedef struct {
+  AirRelocKind kind;
+  unsigned site;       /* Offset relative to code.bytes. */
+  unsigned id;         /* Host data id, or raw relocation-table start. */
+  int64_t addend;
+  unsigned count;      /* Raw relocation count; zero for generated refs. */
+} AirReloc;
+
+typedef struct {
+  AirReloc *items;
+  size_t count;
+} AirRelocs;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -34,6 +52,11 @@ int air_compile(AirTarget target, AirFunction *f, AirMachineCode *out);
 /* Compile without changing the source arrays. Useful for comparing targets.
  * The regular air_compile path remains zero-copy. */
 int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out);
+/* Low-level emit for explicit host bindings. code and relocs start zeroed.
+ * The caller resolves the returned offsets before executing the bytes. */
+int air_compile_relocatable(AirTarget target, AirFunction *f,
+                            AirMachineCode *code, AirRelocs *relocs);
+void air_relocs_dispose(AirRelocs *relocs);
 void air_machine_code_dispose(AirMachineCode *out);
 
 #ifdef __cplusplus

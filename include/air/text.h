@@ -9,6 +9,10 @@ extern "C" {
 
 enum { AIR_TEXT_MAX_BYTES = 4 * 1024 * 1024 };
 
+/* Text spellings for all value opcodes and block terminators. */
+const char *air_opcode_name(AirOp op);
+const char *air_exit_name(AirExit exit);
+
 typedef struct AirTextProgram AirTextProgram;
 
 typedef struct {
@@ -16,7 +20,7 @@ typedef struct {
   const char *message;   /* Static string; NULL after success. */
 } AirTextError;
 
-/* Parse AIR 1 or AIR 2 from exactly size bytes. No NUL terminator is
+/* Parse AIR 1, AIR 2 or AIR 3 from exactly size bytes. No NUL terminator is
  * required, and the parser doesn't retain source. Returns owned IR or
  * NULL. error can be NULL. Does not read files, emit code, or execute it. */
 AirTextProgram *air_text_parse(const char *source, size_t size, AirTextError *error);

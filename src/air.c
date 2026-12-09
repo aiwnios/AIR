@@ -1,21 +1,52 @@
 #include "private.h"
 
-static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out) {
+static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out, int low_level) {
   return f && out && !out->bytes && !out->size && f->block &&
     (!f->nv || f->v) && (!f->nvars || f->vars) &&
     (!f->argc || f->param_f64) && (!f->ncalls || f->calls) &&
-    (!f->ncall_args || f->call_args) && !f->nasms && !f->bc_fail_fn;
+    (!f->ncall_args || f->call_args) && f->npins >= 0 && f->npins <= 32 &&
+    (low_level ? !f->nasms || f->asms : !f->nasms && !f->bc_fail_fn);
+}
+
+static int compile(AirTarget target, AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
+  if (!compile_inputs_valid(f,out,relocs != NULL) || !air_valid(f)) return 0;
+  if (relocs && (relocs->items || relocs->count)) return 0;
+  if (f->nasms) {
+    for (unsigned i=0;i<f->nasms;i++) {
+      AirRawAsm *a = &f->asms[i];
+      if (a->len && !a->bytes) return 0;
+      a->emit_off = UINT_MAX;
+    }
+    for (unsigned i=0;i<f->nv;i++) {
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_RAW_ASM && f->asms[v->aux].nrelocs) {
+        AirRawAsm *a=&f->asms[v->aux];
+        if (a->emit_off != UINT_MAX) return 0;
+        a->emit_off=0;
+      }
+    }
+    for (unsigned i=0;i<f->nasms;i++) f->asms[i].emit_off=UINT_MAX;
+  }
+  switch (target) {
+  case AIR_TARGET_X64_SYSV: return air_compile_x64_sysv(f,out,relocs);
+  case AIR_TARGET_X64_WIN64: return air_compile_x64_win64(f,out,relocs);
+  case AIR_TARGET_AARCH64: return air_compile_risc(0,f,out,relocs);
+  case AIR_TARGET_RV64: return air_compile_risc(1,f,out,relocs);
+  default: return 0;
+  }
 }
 
 int air_compile(AirTarget target, AirFunction *f, AirMachineCode *out) {
-  if (!compile_inputs_valid(f, out) || !air_valid(f)) return 0;
-  switch (target) {
-  case AIR_TARGET_X64_SYSV: return air_compile_x64_sysv(f, out);
-  case AIR_TARGET_X64_WIN64: return air_compile_x64_win64(f, out);
-  case AIR_TARGET_AARCH64: return air_compile_risc(0, f, out);
-  case AIR_TARGET_RV64: return air_compile_risc(1, f, out);
-  default: return 0;
-  }
+  return compile(target,f,out,NULL);
+}
+
+int air_compile_relocatable(AirTarget target, AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
+  return relocs && compile(target,f,out,relocs);
+}
+
+void air_relocs_dispose(AirRelocs *relocs) {
+  free(relocs->items);
+  *relocs = (AirRelocs){0};
 }
 
 static void *copy_array(const void *src, size_t count, size_t stride) {
@@ -27,7 +58,7 @@ static void *copy_array(const void *src, size_t count, size_t stride) {
 }
 
 int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out) {
-  if (!compile_inputs_valid(f, out) || !air_valid(f)) return 0;
+  if (!compile_inputs_valid(f, out, 0) || !air_valid(f)) return 0;
   AirFunction w = *f;
   w.v = copy_array(f->v, f->nv, sizeof *f->v);
   w.block = copy_array(f->block, f->nb, sizeof *f->block);

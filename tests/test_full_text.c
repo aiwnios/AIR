@@ -1,0 +1,75 @@
+#undef NDEBUG
+#include "air/air.h"
+#include "air/text.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static void all_opcodes(void) {
+  for (int op=0;op<AIR_OP_COUNT;op++) {
+    int aux=0, imm=0;
+    switch (op) {
+    case AIR_SEXT: case AIR_ZEXT: case AIR_LOAD: case AIR_STORE: case AIR_ATOMIC_RMW:
+    case AIR_BOUNDS_CHECK: aux=4; break;
+    case AIR_PIN_GET: case AIR_PIN_SET: aux=12; break;
+    case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL: imm=8; break;
+    default: break;
+    }
+    const char *name=air_opcode_name((AirOp)op);
+    assert(name && *name);
+    char text[512];
+    int n = snprintf(text,sizeof text,
+      "air 3\nfn f i64 i64\nslot i64\npin 12\ncallarg 0 0\n"
+      "call 0 1 0 0 0 0 0 -1 0 0\nraw 90 0 0\nblock 0\n"
+      "0 = arg i64 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"
+      "2 = %s i64 0 1 1 %d %d\nret 0\n",name,aux,imm);
+    assert(n>0 && n<(int)sizeof text);
+    AirTextError error;
+    AirTextProgram *p=air_text_parse(text,n,&error);
+    if (!p) fprintf(stderr,"%s: %u %s\n",name,error.line,error.message);
+    assert(p);
+    AirFunction *f=air_text_function(p);
+    assert(f->nv == 3 && f->v[2].op == (AirOp)op);
+    air_text_free(p);
+  }
+  for (int k=0;k<AIR_EXIT_COUNT;k++) {
+    const char *name=air_exit_name((AirExit)k);
+    assert(name && *name);
+    char text[256];
+    const char *arg=k==AIR_RET || k==AIR_JMPI ? " 0" :
+                    k==AIR_JNZ ? " 0 1" : k==AIR_JMP ? " 1" : "";
+    int n=snprintf(text,sizeof text,
+      "air 3\nfn f i64\nblock 0\n0 = imm i64 0 0 0 0 1\n%s%s\n"
+      "block 1\n1 = imm i64 0 0 0 0 0\nret 1\n",name,arg);
+    AirTextProgram *p=air_text_parse(text,n,NULL);
+    assert(p && air_text_function(p)->block[0].exit == (AirExit)k);
+    air_text_free(p);
+  }
+}
+
+static void relocs(void) {
+  const char *text="air 3\nfn f u64\nraw 00000000 9 2\nblock 0\n"
+    "0 = raw_asm i64 0 0 0 0 0\n1 = data_addr u64 0 0 0 7 -4\nret 1\n";
+  const AirRelocKind expected[]={AIR_RELOC_X64_DATA,AIR_RELOC_X64_DATA,
+                                AIR_RELOC_AARCH64_REL,AIR_RELOC_RV64_REL};
+  for (int t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_RV64;t++) {
+    AirTextProgram *p=air_text_parse(text,strlen(text),NULL);
+    assert(p);
+    AirMachineCode code={0};
+    AirRelocs r={0};
+    assert(air_compile_relocatable((AirTarget)t,air_text_function(p),&code,&r));
+    assert(code.size && r.count==2 && r.items[0].kind==AIR_RELOC_RAW);
+    assert(r.items[0].id==9 && r.items[0].count==2 && r.items[0].site<code.size);
+    assert(r.items[1].kind==expected[t] && r.items[1].id==7 && r.items[1].addend==-4);
+    assert(r.items[1].site+4<=code.size);
+    air_relocs_dispose(&r);
+    air_machine_code_dispose(&code);
+    air_text_free(p);
+  }
+}
+
+int main(void) {
+  all_opcodes();
+  relocs();
+  return 0;
+}

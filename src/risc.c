@@ -1,13 +1,20 @@
 #include "private.h"
 #include "air/risc64_layout.h"
 
-int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out) {
+int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
   AirAllocation a = {0};
   AirOffsets off = {0};
   AirRiscCode code = {.rv = rv};
   const char *reason = NULL;
   int ok = air_optimize(f, &a) && risc_generate(f, &a, &off, &code, &reason) &&
-           !off.nblob_refs;
+           air_begin_relocs(relocs,f,off.nblob_refs);
+  if (ok && relocs) {
+    for (unsigned i=0;i<off.nblob_refs;i++) {
+      const AirRiscBlobRef *r = &off.blob_refs[i];
+      relocs->items[relocs->count++] = (AirReloc){
+        rv ? AIR_RELOC_RV64_REL : AIR_RELOC_AARCH64_REL,r->site,(unsigned)r->data_idx,r->extra,0};
+    }
+  }
   air_release_allocation(&a);
   free(off.value);
   free(off.end);

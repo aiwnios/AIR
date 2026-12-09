@@ -4,7 +4,7 @@ package(default_visibility = ["//visibility:public"])
 
 cc_library(
     name = "headers",
-    hdrs = glob(["include/air/**/*.h"]),
+    hdrs = glob(["include/air/**/*.h", "include/air/**/*.def"]),
     includes = ["include"],
 )
 
@@ -74,5 +74,12 @@ cc_test(
     name = "air_text_api_test",
     size = "small",
     srcs = ["tests/test_text_api.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_full_text_test",
+    size = "small",
+    srcs = ["tests/test_full_text.c"],
     deps = [":air"],
 )

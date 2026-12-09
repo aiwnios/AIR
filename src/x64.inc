@@ -1,13 +1,28 @@
 #include "private.h"
 #include "air/x64_layout.h"
 
-int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out) {
+int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
+  for (int i=0;i<f->npins;i++)
+    if ((unsigned)f->pin_regs[i] >= 16 || f->pin_regs[i] == 4 || f->pin_regs[i] == 5) return 0;
+  if (AIR_X64_WIN64) {
+    for (unsigned i=0;i<f->nv;i++)
+      if (f->v[i].op == AIR_CALL && f->calls[f->v[i].aux].is_short) return 0;
+  }
   AirAllocation a = {0};
   X64Layout layout = {0};
   AirOffsets off = {0};
   X64Stream code = {0};
   int ok = air_optimize(f, &a) && x64_allocate(f, &a, &layout) &&
-           x64_generate(f, &a, &layout, &off, &code) && !off.nblob_refs;
+           x64_generate(f, &a, &layout, &off, &code) &&
+           air_begin_relocs(relocs,f,off.nblob_refs);
+  if (ok && relocs) {
+    for (unsigned i=0;i<off.nblob_refs;i++) {
+      const X64BlobRef *r = &off.blob_refs[i];
+      AirRelocKind k = r->is_short==2 ? AIR_RELOC_X64_SHORT_CALL :
+                      r->is_short==1 ? AIR_RELOC_X64_SHORT_ADDR : AIR_RELOC_X64_DATA;
+      relocs->items[relocs->count++] = (AirReloc){k,r->site,(unsigned)r->data_idx,r->extra,0};
+    }
+  }
   air_release_allocation(&a);
   free(layout.arg_is_reg);
   free(layout.arg_loc);

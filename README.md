@@ -23,6 +23,11 @@ is still supported.
 `airc` outputs raw function bytes, not an object file or executable, and
 refuses to overwrite an existing output.
 
+For the complete opcode vocabulary, use `airc opcodes` and the
+[AIR 3 direct format](docs/text-format-v3.md). It covers memory ops, calls,
+floating point, raw code, and target-specific metadata. `emit-reloc`
+also reports fixups that must be resolved by a host.
+
 ## Use it from another project
 
 To use an installed SDK, run `cmake --install build --prefix /path/to/air-sdk`,

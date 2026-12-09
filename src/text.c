@@ -1,6 +1,8 @@
-/* AIR 1 and AIR 2 parsers share the same typed IR and slot checks. */
+/* Text parsers for AIR 1, AIR 2 and raw opcodes (AIR 3). */
 #include "air/air.h"
 #include "air/text.h"
+#include "air/block_ir.h"
+#include <limits.h>
 #include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -128,7 +130,7 @@ static const char *value(Program *p, int n, char **w) {
 
 static const char *statement(Program *p, int n, char **w) {
   if (!p->header) {
-    if (n != 2 || !word(w[0],"air") || !word(w[1],"1")) return "expected 'air 1' or 'air 2'";
+    if (n != 2 || !word(w[0],"air") || !word(w[1],"1")) return "expected 'air 1', 'air 2', or 'air 3'";
     p->header = 1;
     return NULL;
   }
@@ -223,6 +225,7 @@ static const char *validate(Program *p) {
 }
 
 #include "register_text.inc"
+#include "full_text.inc"
 
 static const char *read_program(const char *text, size_t size, Program *p) {
   char line[1024];
@@ -266,15 +269,19 @@ static const char *read_program(const char *text, size_t size, Program *p) {
       version = 2;
       continue;
     }
-    version = 1;
-    const char *err = statement(p,n,w);
+    if (!version && n == 2 && word(w[0],"air") && word(w[1],"3")) {
+      version = 3;
+      continue;
+    }
+    if (!version) version = 1;
+    const char *err = version == 3 ? full_statement(p,n,w) : statement(p,n,w);
     if (err) return err;
   }
   if (version == 2) {
     const char *err = finish_register_text(p,&regs);
     if (err) return err;
   }
-  return validate(p);
+  return version == 3 ? full_validate(p) : validate(p);
 }
 
 AirFunction *air_text_function(AirTextProgram *program) {
@@ -287,6 +294,10 @@ void air_text_free(AirTextProgram *program) {
   free(program->f.block);
   free(program->f.vars);
   free(program->f.param_f64);
+  free(program->f.calls);
+  free(program->f.call_args);
+  for (unsigned i=0;i<program->f.nasms;i++) free((void *)program->f.asms[i].bytes);
+  free(program->f.asms);
   free(program);
 }
 
