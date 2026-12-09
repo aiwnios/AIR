@@ -66,6 +66,6 @@ cc_test(
 
 cc_binary(
     name = "airc",
-    srcs = ["tools/airc.c"],
+    srcs = ["tools/airc.c", "tools/register_text.inc"],
     deps = [":air"],
 )

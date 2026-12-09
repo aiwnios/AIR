@@ -1,4 +1,4 @@
-/* Standalone reader for the AIR 1 scalar text format. Never executes code. */
+/* Standalone reader for the AIR scalar text formats. Never executes code. */
 #include "air/air.h"
 #include <ctype.h>
 #include <errno.h>
@@ -132,7 +132,7 @@ static const char *value(Program *p, int n, char **w) {
 
 static const char *statement(Program *p, int n, char **w) {
   if (!p->header) {
-    if (n != 2 || !word(w[0],"air") || !word(w[1],"1")) return "expected 'air 1'";
+    if (n != 2 || !word(w[0],"air") || !word(w[1],"1")) return "expected 'air 1' or 'air 2'";
     p->header = 1;
     return NULL;
   }
@@ -187,7 +187,7 @@ static const char *validate(Program *p) {
   for (unsigned k=0;k<p->f.nb;k++) {
     const AirBlock *b = &p->blocks[k];
     if (((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target >= p->f.nb) ||
-        (b->exit == AIR_JNZ && k+1 == p->f.nb)) {
+        ((b->exit == AIR_JNZ || b->exit == AIR_NEXT) && k+1 == p->f.nb)) {
       p->line = (unsigned)b->line;
       return "branch target or fallthrough block does not exist";
     }
@@ -201,7 +201,7 @@ static const char *validate(Program *p) {
       const AirBlock *b = &p->blocks[k];
       if (!reached[k] || b->exit == AIR_RET) continue;
       uint64_t out = incoming[k] | writes[k];
-      unsigned dest[2] = {b->target,k+1};
+      unsigned dest[2] = {b->exit == AIR_NEXT ? k+1 : b->target,k+1};
       for (unsigned j=0;j<(b->exit == AIR_JNZ ? 2u : 1u);j++) {
         unsigned next = dest[j];
         uint64_t in = reached[next] ? incoming[next] & out : out;
@@ -226,8 +226,12 @@ static const char *validate(Program *p) {
   return NULL;
 }
 
+#include "register_text.inc"
+
 static const char *read_program(FILE *in, Program *p) {
   char line[1024];
+  RegisterText regs = {0};
+  int version = 0;
   for (;;) {
     size_t length = 0;
     int c;
@@ -239,6 +243,15 @@ static const char *read_program(FILE *in, Program *p) {
     }
     if (c == EOF && !length) { p->line--; break; }
     line[length] = 0;
+    if (version == 2) {
+      const char *err = register_line(p,&regs,line);
+      if (err) return err;
+      continue;
+    }
+    if (!version) {
+      char *comment = strstr(line,"//");
+      if (comment) *comment = 0;
+    }
     char *comment = strchr(line,'#');
     if (comment) *comment = 0;
     char *w[MAX_ARGS+3];
@@ -248,10 +261,19 @@ static const char *read_program(FILE *in, Program *p) {
       w[n++] = s;
     }
     if (!n) continue;
+    if (!version && n == 2 && word(w[0],"air") && word(w[1],"2")) {
+      version = 2;
+      continue;
+    }
+    version = 1;
     const char *err = statement(p,n,w);
     if (err) return err;
   }
   if (ferror(in)) return "could not read input";
+  if (version == 2) {
+    const char *err = finish_register_text(p,&regs);
+    if (err) return err;
+  }
   return validate(p);
 }
 

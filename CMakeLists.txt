@@ -70,6 +70,7 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_text COMMAND "${CMAKE_COMMAND}"
       "-DAIRC=$<TARGET_FILE:airc>" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/examples/sum.air"
       "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/air-text-test"
+      "-DLEGACY=${CMAKE_CURRENT_SOURCE_DIR}/examples/sum-ssa.air"
       "-DNATIVE=${AIR_TEXT_NATIVE}" ${AIR_TEXT_RUN_ARGS}
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/text.cmake")
   endif()

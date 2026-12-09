@@ -16,8 +16,10 @@ ctest --test-dir build --output-on-failure
 # Or: bazel run //:airc -- check examples/sum.air
 ```
 
-[sum.air](examples/sum.air) is a loop with branches and virtual slots.
-[The AIR 1 text format](docs/text-format.md) covers scalar integer functions.
+[sum.air](examples/sum.air) is a loop with named mutable registers and
+predicate branches. [AIR 2](docs/text-format.md) is PTX-inspired and doesn't
+require SSA. [AIR 1](docs/text-format-v1.md), the original numbered form,
+is still supported.
 `airc` outputs raw function bytes, not an object file or executable, and
 refuses to overwrite an existing output.
 

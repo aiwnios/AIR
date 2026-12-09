@@ -1,46 +1,60 @@
-# AIR 1 text format
+# AIR 2: mutable register syntax
 
-`airc` accepts one function per file. Lines are whitespace-separated and
-`#` starts a comment. A file starts with:
+`airc` accepts a single scalar CPU function per file. Version 2 borrows
+typed registers, labels, and predicate-guarded branches from
+[PTX](https://docs.nvidia.com/cuda/parallel-thread-execution/#predicated-execution).
+This is AIR syntax, not CUDA PTX. It emits machine code for AIR's CPU
+targets. There are no GPU execution or memory-space semantics.
 
 ```text
-air 1
-fn scale i64 i64
-block 0
-0 = arg 0
-1 = const i64 7
-2 = mul 0 1
-ret 2
+air 2
+.func .s64 sum(.s64 %n) {
+    .reg .s64 %sum;
+    .reg .pred %more;
+
+    mov.s64 %sum, 0;
+loop:
+    setp.lt.s64 %more, 0, %n;
+    @!%more bra done;
+    add.s64 %sum, %sum, %n;
+    sub.s64 %n, %n, 1;
+    bra loop;
+done:
+    ret %sum;
+}
 ```
 
-Number blocks and values in source order from 0. Value IDs are unique in the
-function, but use of an earlier value from a different block is an error.
-Use slots for state that crosses a block boundary. `set` is numbered but
-doesn't produce a usable value. Reads of reachable slots must follow a write
-on every possible incoming path.
-
-Types: `i64`, `u64`, and `bool`. Booleans are 0 or 1, including ABI
-inputs. Integer arithmetic wraps modulo 2⁶⁴. Constants are decimal or
-`0x` followed by hexadecimal bits. Negative decimal constants are only
-allowed for `i64`; hexadecimal accepts the full 64-bit bit pattern.
+A `.func` declaration names the return type and the parameters, which are
+mutable registers initialized by the caller. Declare other registers with
+`.reg .TYPE %name;` (comma-separated names are allowed). Types are `.s64`,
+`.u64`, and `.pred`; predicates have values 0 or 1. Instructions end
+with semicolons, labels with colons. One declaration, label, or instruction
+per line. Use `//` for line comments in the function body.
 
 | Instruction | Operands |
 |---|---|
-| `arg` | parameter index |
-| `const` | type, literal |
-| `get` | slot index |
-| `set` | slot index, value |
-| `add sub mul and or xor` | two same-type values; booleans only support bitwise operators |
-| `eq ne lt le` | two same-type values; `lt` and `le` use the operand signedness, and don't accept bool |
+| `mov.TYPE` | destination, source |
+| `add.TYPE`, `sub.TYPE`, `mul.TYPE` | destination, two sources; integers only |
+| `and.TYPE`, `or.TYPE`, `xor.TYPE` | destination, two sources |
+| `setp.CC.TYPE` | predicate destination, two sources; `eq`, `ne`, `lt`, `le` |
+| `bra` | label, including forward references |
+| `@%pred bra`, `@!%pred bra` | label; fall through if guard is false |
+| `ret` | register or literal of the declared return type |
 
-Each block ends with `ret VALUE`, `jmp BLOCK`, or `br BOOL_VALUE TRUE_BLOCK`.
-The false successor of `br` is the next block in source order. The
-return value's type must match the function declaration. See
-[`examples/sum.air`](../examples/sum.air) for a complete loop.
+Operands can be registers or integer literals. Decimal and hexadecimal
+literals follow [AIR 1's rules](text-format-v1.md). Arithmetic wraps modulo
+2⁶⁴. Ordered comparisons use the suffix's signedness and reject predicates.
+Conditional branches only accept `.pred` registers. Predication is
+supported on branches, not on arbitrary instructions.
 
-The text format is intentionally smaller than the C IR. No call ABI
-extensions, relocation, memory operations, FP, or inline assembly are
-accepted. The reader limits input to 256 blocks, 8,192 values, 64 slots, and
-32 parameters. This is a local compiler/test format, not a bytecode
-sandbox. `airc check` checks the format and the reader's IR rules;
-`airc emit` also asks the selected target to generate machine code.
+Registers can be assigned many times. A register may be read only if
+initialized on every reachable incoming path, including at a join. There
+are no user-visible SSA value IDs or phi nodes. The reader keeps current
+values as SSA within each basic block and uses AIR slots where mutable
+state crosses edges. The existing optimizer and backend handle the result.
+
+The original [AIR 1 numbered format](text-format-v1.md) still works for
+debugging and machine-generated tests. The text frontend is a scalar
+subset of the C IR: no calls, FP, memory operations, relocation, or inline
+assembly. The reader limits input to 256 internal blocks, 8,192 internal
+values, 64 registers including parameters, and 32 parameters.
