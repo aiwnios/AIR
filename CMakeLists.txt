@@ -21,7 +21,7 @@ target_include_directories(air_headers INTERFACE
 target_compile_features(air_headers INTERFACE c_std_11)
 add_library(AIR::headers ALIAS air_headers)
 
-add_library(air STATIC src/air.c src/x64_sysv.c src/x64_win64.c src/risc.c)
+add_library(air STATIC src/air.c src/x64_sysv.c src/x64_win64.c src/risc.c src/text.c)
 target_link_libraries(air PUBLIC AIR::headers)
 add_library(AIR::air ALIAS air)
 
@@ -51,6 +51,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_api tests/test_api.c)
   target_link_libraries(test_api PRIVATE AIR::air)
   add_test(NAME air_api COMMAND test_api)
+  add_executable(test_text_api tests/test_text_api.c)
+  target_link_libraries(test_text_api PRIVATE AIR::air)
+  add_test(NAME air_text_api COMMAND test_text_api)
 
   if(AIR_BUILD_TOOLS)
     set(AIR_TEXT_RUN_ARGS "")

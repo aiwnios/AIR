@@ -1,5 +1,5 @@
 /* AIR 2: PTX-inspired mutable virtual registers over AIR's block-local SSA.
- * Included by airc. No runtime or backend dependency on this syntax. */
+ * Included by text.c. No runtime or backend dependency on this syntax. */
 enum { REG_NAME = 48, REG_TOKENS = MAX_ARGS * 3 + 10 };
 #define NO_VALUE ((unsigned)-1)
 
@@ -42,7 +42,7 @@ static int declare_reg(Program *p, RegisterText *a, const char *s, AirType t) {
     return 0;
   unsigned i = p->f.nvars++;
   strcpy(a->reg[i],s+1);
-  p->slots[i].type = t;
+  p->f.vars[i].type = t;
   return 1;
 }
 
@@ -50,13 +50,13 @@ static unsigned add_value(Program *p, AirValue v) {
   if (p->f.nv == MAX_VALUES) return NO_VALUE;
   unsigned i = p->f.nv++;
   v.line = (int)p->line;
-  p->values[i] = v;
+  p->f.v[i] = v;
   return i;
 }
 
 static int start_block(Program *p, RegisterText *a) {
   if (p->f.nb == MAX_BLOCKS) return 0;
-  p->blocks[p->f.nb++] = (AirBlock){.start=p->f.nv,.line=(int)p->line};
+  p->f.block[p->f.nb++] = (AirBlock){.start=p->f.nv,.line=(int)p->line};
   p->sealed = 0;
   a->dirty = 0;
   for (unsigned i=0;i<MAX_SLOTS;i++) a->current[i] = NO_VALUE;
@@ -68,10 +68,10 @@ static int seal_block(Program *p, RegisterText *a, AirExit exit,
   /* No architectural register state is observed at a return. */
   for (unsigned i=0;exit != AIR_RET && i<p->f.nvars;i++)
     if ((a->dirty & (UINT64_C(1) << i)) &&
-        add_value(p,(AirValue){.op=AIR_VSET,.type=p->slots[i].type,
+        add_value(p,(AirValue){.op=AIR_VSET,.type=p->f.vars[i].type,
                              .imm=i,.a=a->current[i]}) == NO_VALUE)
       return 0;
-  AirBlock *b = &p->blocks[p->f.nb-1];
+  AirBlock *b = &p->f.block[p->f.nb-1];
   b->end = p->f.nv;
   b->exit = exit;
   b->target = target;
@@ -84,7 +84,7 @@ static int seal_block(Program *p, RegisterText *a, AirExit exit,
 static unsigned reg_read(Program *p, RegisterText *a, const char *s, AirType t) {
   if (*s == '%') {
     unsigned i = reg_id(p,a,s);
-    if (i == NO_VALUE || t != p->slots[i].type) return NO_VALUE;
+    if (i == NO_VALUE || t != p->f.vars[i].type) return NO_VALUE;
     if (a->current[i] == NO_VALUE)
       a->current[i] = add_value(p,(AirValue){.op=AIR_VGET,.type=t,.imm=i});
     return a->current[i];
@@ -198,7 +198,7 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
   int cmp = !strncmp(w[0],"setp.",5);
   unsigned d;
   if (n != (move ? 5 : 7) || !word(w[2],",") || (!move && !word(w[4],",")) ||
-      (d = reg_id(p,a,w[1])) == NO_VALUE || p->slots[d].type != (cmp ? AIR_BOOL : t))
+      (d = reg_id(p,a,w[1])) == NO_VALUE || p->f.vars[d].type != (cmp ? AIR_BOOL : t))
     return "invalid destination or operand list";
   unsigned x = reg_read(p,a,w[3],t);
   if (x == NO_VALUE) return "invalid source operand or type";
@@ -258,7 +258,7 @@ static const char *register_line(Program *p, RegisterText *a, const char *line) 
 static const char *finish_register_text(Program *p, const RegisterText *a) {
   if (!a->closed) return "missing closing '}'";
   for (unsigned i=0;i<p->f.nb;i++) {
-    AirBlock *b = &p->blocks[i];
+    AirBlock *b = &p->f.block[i];
     if (b->exit != AIR_JMP && b->exit != AIR_JNZ) continue;
     unsigned target = a->label[b->target].block;
     if (target == NO_VALUE) {

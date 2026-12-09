@@ -66,6 +66,13 @@ cc_test(
 
 cc_binary(
     name = "airc",
-    srcs = ["tools/airc.c", "tools/register_text.inc"],
+    srcs = ["tools/airc.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_text_api_test",
+    size = "small",
+    srcs = ["tests/test_text_api.c"],
     deps = [":air"],
 )

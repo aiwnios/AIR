@@ -1,17 +1,16 @@
 #include <air/air.h>
+#include <air/text.h>
 
 int main() {
-  AirValue v[1] = {};
-  v[0].op = AIR_IMM;
-  v[0].imm = 42;
-  AirBlock b[1] = {};
-  b[0].end = 1;
-  b[0].exit = AIR_RET;
-  AirFunction f = {};
-  f.v = v; f.nv = 1;
-  f.block = b; f.nb = 1;
+  constexpr char text[] =
+    "air 2\n.func .s64 inc(.s64 %x) {\nadd.s64 %x, %x, 1;\nret %x;\n}\n";
+  AirTextError error = {};
+  AirTextProgram *p = air_text_parse(text, sizeof(text) - 1, &error);
+  if (!p) return 1;
   AirMachineCode code = {};
-  if (!air_compile(AIR_TARGET_X64_SYSV, &f, &code) || !code.size) return 1;
+  int ok = air_compile(AIR_TARGET_X64_SYSV, air_text_function(p), &code);
+  air_text_free(p);
+  if (!ok || !code.size) return 1;
   air_machine_code_dispose(&code);
   return 0;
 }

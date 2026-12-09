@@ -39,6 +39,13 @@ only needs `<air/air.h>`. [examples/emit.c](examples/emit.c) shows how to
 declare IR as C literals; [tests/consumer](tests/consumer) is a separate CMake
 project that builds against the installed package.
 
+To accept AIR text inside your own executable, include `<air/text.h>` and
+call `air_text_parse(source, length, &error)`. It returns an owned program;
+`air_text_function(program)` borrows the lowered `AirFunction` until
+`air_text_free(program)`. Pass it directly to the compiler or inspect the
+IR first. The parser takes a byte buffer, doesn't keep it, and has no file
+I/O. `airc` is a thin caller of this same API.
+
 AIR stores SSA values local to their block. Cross-block values go through
 virtual slots. `air_compile` borrows arrays and optimizes them in place
 without copying the input IR; `air_compile_copy` preserves your original
