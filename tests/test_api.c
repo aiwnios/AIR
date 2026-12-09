@@ -64,5 +64,20 @@ int main(void) {
     assert(!air_compile(target,&f,&code));
     assert(!code.bytes && !code.size);
   }
+  AirValue v[] = {{.op=AIR_IMM,.imm=5},{.op=AIR_IMM,.imm=7},
+                  {.op=AIR_ADD,.a=0,.b=1}};
+  AirBlock b[] = {{.end=3,.exit=AIR_RET,.result=2}};
+  AirFunction f = {AIR_LITERAL(v,b)};
+  for (int target = AIR_TARGET_X64_SYSV; target <= AIR_TARGET_RV64; target++) {
+    AirMachineCode code = {0};
+    assert(air_compile_copy(target,&f,&code) && code.size);
+    assert(v[2].op == AIR_ADD && v[2].a == 0 && v[2].b == 1);
+    assert(b[0].result == 2 && f.v == v && f.block == b);
+    air_machine_code_dispose(&code);
+  }
+  AirMachineCode code = {0};
+  assert(air_compile(AIR_TARGET_X64_SYSV,&f,&code) && v[2].op == AIR_IMM);
+  assert(v[2].imm == 12);
+  air_machine_code_dispose(&code);
   return 0;
 }

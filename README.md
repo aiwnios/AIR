@@ -1,39 +1,66 @@
 # AIR
 
-AIR is a C11 block IR and little-endian machine-code generator. It has no
-dependency on a parser, MIR, Cranelift, an executable allocator, a loader, or
-an operating system runtime. It emits x86-64 SysV/Win64, AArch64 and RV64GC.
-It does not currently have a Wasm emitter.
+AIR is a C11 block IR and little-endian machine-code generator. It needs no
+Aiwnios checkout, parser, MIR, Cranelift, executable allocator, or loader.
+It emits x86-64 SysV/Win64, AArch64 and RV64GC. There is no Wasm emitter yet.
+
+## Try it without writing C
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/air_emit
-# or: bazel test //...
+
+./build/airc check examples/sum.air
+./build/airc emit x64-sysv examples/sum.air sum.bin
+# Or: bazel run //:airc -- check examples/sum.air
 ```
 
-[examples/emit.c](examples/emit.c) declares a function as C literals and
-requests raw machine code for all four targets. Value operands are indices
-of previous operations in the same basic block. Cross-block values go through
-virtual slots. Function, block and value storage is mutable and borrowed:
-`air_compile` optimizes the arrays in place, so rebuild a literal before
-emitting it for a second target. IR is trusted compiler input; this is not
-a validator for untrusted binaries or serialized IR.
+[sum.air](examples/sum.air) is a loop with branches and virtual slots.
+[The AIR 1 text format](docs/text-format.md) covers scalar integer functions.
+`airc` outputs raw function bytes, not an object file or executable, and
+refuses to overwrite an existing output.
 
-For consumers that need embedded relocations or host-specific calling
-conventions, include the appropriate layout header directly. Include only
-one layout family per translation unit. The low-level emitter returns byte
-offsets and relocation records to the host, which owns symbol resolution,
-host-call conventions, debug metadata, memory protection and code publication.
-The high-level `air_compile` wrapper only returns self-contained code and
-never makes it executable. The two emit paths use the same backend code.
+## Use it from another project
 
-Aiwnios embeds these headers and compiles them in its existing backend
-translation unit. Its HolyC-to-AIR lowering is the only IR conversion;
-there is no serialization, extra copy, or wrapper call at the boundary.
-Aiwnios decides when to run CFG/LICM/SSA/inlining and which host imports
-and bindings satisfy those passes. AIR does not inspect Aiwnios state.
+To use an installed SDK, run `cmake --install build --prefix /path/to/air-sdk`,
+then configure your project with `-DCMAKE_PREFIX_PATH=/path/to/air-sdk`:
+
+```cmake
+find_package(AIR 0.1.0 CONFIG REQUIRED)
+target_link_libraries(my_frontend PRIVATE AIR::air)
+```
+
+You can also use `add_subdirectory(path/to/air)` and the same CMake target,
+or add AIR as a Bazel module and depend on `@air//:air`. Your C or C++ frontend
+only needs `<air/air.h>`. [examples/emit.c](examples/emit.c) shows how to
+declare IR as C literals; [tests/consumer](tests/consumer) is a separate CMake
+project that builds against the installed package.
+
+AIR stores SSA values local to their block. Cross-block values go through
+virtual slots. `air_compile` borrows arrays and optimizes them in place
+without copying the input IR; `air_compile_copy` preserves your original
+arrays, for example when comparing targets. This C API takes trusted compiler
+input, not serialized IR or untrusted binaries.
+
+The library API returns self-contained machine code and never allocates
+executable memory. For host relocations or lower-level control over the
+passes, use the headers directly (`AIR::headers` or `@air//:headers`).
+Use one layout family per translation unit. The host owns symbol resolution,
+address fixups, debug metadata, memory protection and code publication.
+
+## Where the backend lives
+
+- `include/air/ir.h`: typed IR, independent of any frontend.
+- `block_ir.h`, `block_cfg.h`, `block_ssa.h`, `block_licm.h`, `block_inline.h`:
+  shared optimizer and optional passes.
+- `x64_layout.h`, `risc64_layout.h`, `emitters/`: register allocation,
+  ABI lowering, instruction selection, fixups, and instruction encoding.
+
+Aiwnios uses the same headers inside its existing backend translation unit.
+There is no serialization, wrapper call, or extra IR copy in that path.
+Aiwnios still decides when to run the optional passes and what it can assume
+about host imports or bindings.
 
 Extracted from Aiwnios. Distribution terms are in [LICENSE](LICENSE).
 Selected instruction encoders derive from MIR; see

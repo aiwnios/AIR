@@ -63,3 +63,9 @@ cc_test(
     srcs = ["tests/test_api.c"],
     deps = [":air"],
 )
+
+cc_binary(
+    name = "airc",
+    srcs = ["tools/airc.c"],
+    deps = [":air"],
+)

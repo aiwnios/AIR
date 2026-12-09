@@ -22,11 +22,22 @@ typedef struct {
   size_t size;
 } AirMachineCode;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Compile trusted IR in place with the baseline optimization pass. This API
  * emits self-contained code only. Use backend layouts directly for host
  * symbol/blob relocation and raw assembly. Output must be zero-initialized
  * (or disposed); on success it owns bytes. No executable memory is allocated. */
 int air_compile(AirTarget target, AirFunction *f, AirMachineCode *out);
+/* Compile without changing the source arrays. Useful for comparing targets.
+ * The regular air_compile path remains zero-copy. */
+int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out);
 void air_machine_code_dispose(AirMachineCode *out);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
