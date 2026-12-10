@@ -30,17 +30,17 @@ int main(int argc,char **argv) {
     f=(AirFunction){.v=call_values,.nv=7,.block=&call_block,.nb=1,.argc=2,
          .param_f64=call_abi,.frame_size=16,.calls=&call,.ncalls=1,.call_args=&arg,.ncall_args=1};
   AirValue try_values[]={
-    V(ARG,0,0,0,0),V(WASM_TRY,0,0,0,0),
-    V(ARG,0,0,0,0),V(WASM_LONGJMP,2,0,0,0),V(IMM,0,0,9,0),
+    V(ARG,0,0,0,0),V(IMM,0,0,128,0),V(WASM_TRY,0,0,0,0),V(STORE,1,2,0,8),
+    V(ARG,0,0,0,0),V(WASM_LONGJMP,4,0,0,0),V(IMM,0,0,9,0),
     V(IMM,0,0,17,0),
   };
   AirBlock try_blocks[]={
-    {.start=0,.end=2,.exit=AIR_JNZ,.result=1,.target=2},
-    {.start=2,.end=5,.exit=AIR_RET,.result=4},
-    {.start=5,.end=6,.exit=AIR_RET,.result=5},
+    {.start=0,.end=4,.exit=AIR_JNZ,.result=2,.target=2},
+    {.start=4,.end=7,.exit=AIR_RET,.result=6},
+    {.start=7,.end=8,.exit=AIR_RET,.result=7},
   };
   if(argc==3 && !strcmp(argv[2],"try"))
-    f=(AirFunction){.v=try_values,.nv=6,.block=try_blocks,.nb=3,.argc=1,.param_f64=abi};
+    f=(AirFunction){.v=try_values,.nv=8,.block=try_blocks,.nb=3,.argc=1,.param_f64=abi};
   AirMachineCode code={0};
   AirCompileError err={0};
   AirWasmJitOptions opt={.flag=48,.check=70,.yield=6};

@@ -629,19 +629,19 @@ static void wasm_switch_compact(Wasm *w, AirSwitchKind kind, const AirSwitchComp
 }
 
 static void wasm_emit_switch(Wasm *w, const AirFunction *f, const AirBlock *b,
-                              unsigned k, unsigned sel, int dispatch, unsigned pc) {
+                              unsigned k, unsigned nb, unsigned sel, int dispatch, unsigned pc) {
   const AirSwitch *sw = &f->switches[b->target];
   unsigned dft = air_switch_case_body(f, sw->default_block);
   const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
   AirSwitchCompact compact;
   AirSwitchKind kind = air_switch_compact(f, b, &compact);
   if (kind != AIR_SWITCH_GENERAL) {
-    wasm_switch_compact(w, kind, &compact, dft, sel, k, f->nb, dispatch, pc);
+    wasm_switch_compact(w, kind, &compact, dft, sel, k, nb, dispatch, pc);
     return;
   }
   AirSwitchPlan p = air_switch_plan(f, b);
   if (!p.span || dispatch) {
-    wasm_switch_tree(w, c, sw->count, dft, sel, k, f->nb, 0, dispatch, pc);
+    wasm_switch_tree(w, c, sw->count, dft, sel, k, nb, 0, dispatch, pc);
     return;
   }
   if (p.guarded) {
@@ -706,6 +706,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   Wasm w={0};
   AirAllocation alloc={0};
   AirRelocs pending={0};
+  unsigned *try_depth=NULL;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI && !scratch_count) scratch_count=1;
@@ -791,6 +792,22 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     }
   }
 
+  /* Every setjmp can return again immediately after its own instruction,
+   * even when a store or another side effect follows it in the same block.
+   * Keep the original CFG pc numbers and append the extra resume pc numbers
+   * to the table; their Wasm labels are interleaved with the CFG labels. */
+  unsigned cases=f->nb, ntry=0;
+  if (has_try) {
+    try_depth=calloc(f->nv,sizeof *try_depth);
+    if (!try_depth) { why="cannot allocate wasm resume table"; goto fail; }
+    for (unsigned k=0;k<f->nb;k++)
+      for (unsigned i=f->block[k].start;i<f->block[k].end;i++)
+        if (alloc.last[i] && f->v[i].op==AIR_WASM_TRY) {
+          try_depth[ntry]=k+ntry+1;
+          ntry++;
+        }
+    cases+=ntry;
+  }
   int dispatch=has_try;
   for (unsigned k=0;k<f->nb && !dispatch;k++) dispatch=backedge(f,k);
   int polling=0;
@@ -905,29 +922,32 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   }
   if (dispatch) {
     put(&w,0x03); put(&w,0x40); /* loop with i32 pc, initially zero */
-    for (unsigned i=0;i<=f->nb;i++) { put(&w,0x02); put(&w,0x40); }
-    local(&w,0x20,pc); put(&w,0x0e); uleb(&w,f->nb);
-    for (unsigned i=0;i<=f->nb;i++) uleb(&w,i);
+    for (unsigned i=0;i<=cases;i++) { put(&w,0x02); put(&w,0x40); }
+    local(&w,0x20,pc); put(&w,0x0e); uleb(&w,cases);
+    unsigned extra=0;
+    for (unsigned k=0;k<f->nb;k++) {
+      uleb(&w,k+extra);
+      while (extra<ntry && try_depth[extra]==k+extra+1) extra++;
+    }
+    for (unsigned i=0;i<ntry;i++) uleb(&w,try_depth[i]);
+    uleb(&w,cases);
   } else {
     for (unsigned k=1;k<f->nb;k++) { put(&w,0x02); put(&w,0x40); }
   }
+  unsigned emitted_tries=0;
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
     if (dispatch) put(&w,0x0b); /* expose the next br_table case */
     for (unsigned i=b->start;i<b->end;i++) {
       if (!alloc.last[i]) continue;
-      unsigned target=UINT_MAX;
-      if (f->v[i].op==AIR_WASM_TRY) {
-        if (b->exit!=AIR_JNZ || b->result!=i || alloc.last[i]!=b->end+1) {
-          why="noncanonical HolyC setjmp use"; line=(unsigned)f->v[i].line; goto fail;
-        }
-        for (unsigned j=i+1;j<b->end;j++) if (alloc.last[j]) {
-          why="setjmp must end its Wasm block"; line=(unsigned)f->v[i].line; goto fail;
-        }
-        target=b->target;
-      }
+      int is_try=f->v[i].op==AIR_WASM_TRY;
+      unsigned target=is_try?f->nb+emitted_tries:UINT_MAX;
       if (!emit_value(&w,f,i,base,pt,memory64,aux,scratch,top,cell,&calls,target,&pending)) {
         line=(unsigned)f->v[i].line; goto fail;
+      }
+      if (is_try) {
+        put(&w,0x0b); /* expose the resume point after setjmp */
+        emitted_tries++;
       }
     }
     if (polling && backedge(f,k))
@@ -939,7 +959,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       put(&w,0x0f); break;
     case AIR_TRAP: put(&w,0); break;
     case AIR_SWITCH:
-      wasm_emit_switch(&w, f, b, k, base+b->result, dispatch, pc);
+      wasm_emit_switch(&w, f, b, k+emitted_tries, cases, base+b->result, dispatch, pc);
       break;
     case AIR_JNZ:
       if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; goto fail; }
@@ -953,7 +973,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       }
       iconst(&w,0x41,k+1); iconst(&w,0x41,b->target);
       local(&w,0x20,base+b->result); put(&w,0x50); put(&w,0x1b);
-      local(&w,0x21,pc); local(&w,0x0c,f->nb-k); break;
+      local(&w,0x21,pc); local(&w,0x0c,cases-k-emitted_tries); break;
     case AIR_NEXT: case AIR_JMP:
       if (!dispatch) {
         if (b->exit==AIR_JMP && b->target!=k+1) {
@@ -962,7 +982,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         break;
       }
       iconst(&w,0x41,b->exit==AIR_NEXT ? k+1 : b->target);
-      local(&w,0x21,pc); local(&w,0x0c,f->nb-k); break;
+      local(&w,0x21,pc); local(&w,0x0c,cases-k-emitted_tries); break;
     default: why="unsupported wasm branch"; line=(unsigned)b->line; goto fail;
     }
     if (!dispatch && k+1<f->nb) put(&w,0x0b);
@@ -976,15 +996,17 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     unsigned n=0;
     for (unsigned k=0;k<f->nb;k++) {
       const AirBlock *b=&f->block[k];
-      if (b->exit!=AIR_JNZ || f->v[b->result].op!=AIR_WASM_TRY) continue;
-      local(&w,0x20,resume); iconst(&w,0x42,b->target); put(&w,0x51);
-      if (n++) put(&w,0x72);
+      for (unsigned i=b->start;i<b->end;i++) if (alloc.last[i] && f->v[i].op==AIR_WASM_TRY) {
+        local(&w,0x20,resume); iconst(&w,0x42,f->nb+n); put(&w,0x51);
+        put(&w,0x04); put(&w,0x40);
+        iconst(&w,0x42,1); local(&w,0x21,base+i);
+        iconst(&w,0x41,f->nb+n); local(&w,0x21,pc);
+        local(&w,0x0c,2); /* back to exception reentry */
+        put(&w,0x0b);
+        n++;
+      }
     }
-    if (!n) iconst(&w,0x41,0);
-    put(&w,0x04); put(&w,0x40);
-    local(&w,0x20,resume); put(&w,0xa7); local(&w,0x21,pc);
-    local(&w,0x0c,2); /* back to exception reentry */
-    put(&w,0x0b); put(&w,0x0b);
+    put(&w,0x0b);
     local(&w,0x20,exn); put(&w,0x0a); /* rethrow */
     put(&w,0x0b); put(&w,0);
   }
@@ -995,12 +1017,12 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     size_finish(&w,mark);
   }
   if (w.failed) { why="wasm module exceeds output capacity"; goto fail; }
-  free(pt); air_release_allocation(&alloc);
+  free(pt); free(try_depth); air_release_allocation(&alloc);
   *out=(AirMachineCode){w.p,w.len};
   if (relocs) *relocs=pending;
   return 1;
 fail:
-  free(w.p); free(pt); free(pending.items); air_release_allocation(&alloc);
+  free(w.p); free(pt); free(try_depth); free(pending.items); air_release_allocation(&alloc);
   return air_compile_fail(error,why,line);
 }
 

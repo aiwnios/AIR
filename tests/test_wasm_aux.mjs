@@ -244,6 +244,7 @@ ret 3
       __aiwn_exn_tag:exceptionTag,
     }}).exports.run;
     assert.equal(run(trial,112n),17n);
+    assert.equal(new DataView(memory.buffer).getBigInt64(128,true),1n);
     assert.equal(fast.getBigInt64(32,true),16384n);
   }
 } finally {
