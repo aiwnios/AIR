@@ -18,7 +18,11 @@ const char *air_exit_name(AirExit exit) {
 }
 
 static int full_type(const char *s, AirType *t) {
+  if (word(s,"f32")) { *t = AIR_F32; return 1; }
   if (word(s,"f64")) { *t = AIR_F64; return 1; }
+  static const char *names[] = {"i8","u8","i16","u16","i32","u32"};
+  for (unsigned j=0;j<sizeof names/sizeof names[0];j++)
+    if (word(s,names[j])) { *t=(AirType)(AIR_I8+j); return 1; }
   return type(s,t);
 }
 
@@ -108,10 +112,10 @@ static const char *full_statement(Program *p, int n, char **w) {
   if (!p->signature) {
     if (n < 3 || n > MAX_ARGS+3 || !word(w[0],"fn") || !ident(w[1]) || !full_type(w[2],&p->ret))
       return "expected fn NAME RETURN_TYPE [PARAM_TYPE ...]";
-    f->ret_f64 = p->ret == AIR_F64;
+    f->ret_f64 = air_is_float_type(p->ret);
     for (int i=3;i<n;i++) {
       if (!full_type(w[i], &p->params[f->argc])) return "invalid parameter type";
-      f->param_f64[f->argc] = p->params[f->argc] == AIR_F64;
+      f->param_f64[f->argc] = air_is_float_type(p->params[f->argc]);
       f->argc++;
     }
     p->signature = 1;
@@ -172,6 +176,9 @@ static const char *full_validate(Program *p) {
   }
   for (unsigned j=0;j<f->nb;j++) {
     const AirBlock *b = &f->block[j];
+    if (b->exit == AIR_RET && b->result < f->nv &&
+        (p->ret == AIR_F32 || f->v[b->result].type == AIR_F32) &&
+        p->ret != f->v[b->result].type) return "f32 return type mismatch";
     for (unsigned i=b->start;i<b->end;i++) {
       const AirValue *v = &f->v[i];
       unsigned width = (unsigned)v->aux & 15;

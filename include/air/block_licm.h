@@ -46,7 +46,7 @@ static unsigned air_licm_slots(const AirFunction *f, AirAllocation *a,
     const AirValue *v = &f->v[i];
     if (v->op == AIR_FRAME_ADDR && a->spill[i] != AIR_FRAME_FOLDED) return 0;
     if (count == AIR_LICM_SLOTS || v->op != AIR_LOAD ||
-        f->v[v->a].op != AIR_FRAME_ADDR || air_is_f64_type(v->type)) continue;
+        f->v[v->a].op != AIR_FRAME_ADDR || air_is_float_type(v->type)) continue;
     unsigned width = v->aux & 15;
     int64_t off = (int64_t)f->v[v->a].imm;
     if (width != 1 && width != 2 && width != 4 && width != 8) continue;
@@ -90,7 +90,7 @@ static int air_licm_collect(AirLicmExpr *e, unsigned id) {
   if (e->count == AIR_LICM_NODES) return 0;
   const AirValue *v = &e->f->v[id];
   int cost = air_licm_cost(e->f, v, e->level);
-  if (cost < 0 || air_is_f64_type(v->type)) return 0;
+  if (cost < 0 || air_is_float_type(v->type)) return 0;
   if (v->op == AIR_VGET) {
     if (!e->stable_var[v->imm]) return 0;
     e->reads++;

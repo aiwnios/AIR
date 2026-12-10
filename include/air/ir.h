@@ -17,8 +17,25 @@ typedef enum {
   AIR_I64 = 0,
   AIR_U64 = 1,
   AIR_F64 = 2,
-  AIR_BOOL = 3
+  AIR_BOOL = 3,
+  AIR_F32 = 4,
+  AIR_I8, AIR_U8, AIR_I16, AIR_U16, AIR_I32, AIR_U32,
+  AIR_TYPE_COUNT
 } AirType;
+
+static inline unsigned air_int_width(AirType t) {
+  switch (t) {
+  case AIR_I8: case AIR_U8: return 8;
+  case AIR_I16: case AIR_U16: return 16;
+  case AIR_I32: case AIR_U32: return 32;
+  case AIR_I64: case AIR_U64: return 64;
+  default: return 0;
+  }
+}
+
+static inline int air_int_signed(AirType t) {
+  return t == AIR_I8 || t == AIR_I16 || t == AIR_I32 || t == AIR_I64;
+}
 
 typedef enum {
   AIR_CC_EQ = 0,

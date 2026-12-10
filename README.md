@@ -57,6 +57,25 @@ without copying the input IR; `air_compile_copy` preserves your original
 arrays, for example when comparing targets. This C API takes trusted compiler
 input, not serialized IR or untrusted binaries.
 
+AIR 3 has native `f32` on x86-64 SysV and Win64. The existing float
+arithmetic opcodes take `f32` or `f64` operands of matching width;
+`fconvert` changes the width explicitly. Float loads and stores use the
+floating-point bit in `aux` plus a byte width (36 for `f32`). The legacy
+ABI fields named `param_f64`, `ret_f64`, and `is_f64` indicate the
+floating-point register class; the SSA type determines precision. A C
+variadic caller must widen `f32` to `f64` before passing it. The RISC
+backends currently reject `f32` instead of silently emitting `f64`.
+
+The integer types `i8/u8`, `i16/u16`, and `i32/u32` use the same
+opcodes as `i64/u64`. A shared pass normalizes narrow SSA results before
+the usual optimizer and register allocator; arithmetic wraps to the
+result width. Signed operations such as `sdiv`, `smod`, and `sar`
+sign-extend operands from their declared widths. Widening a signed value
+with `copy` sign-extends it; widening an unsigned value zero-extends it.
+The pass also applies the target's narrow integer ABI extension where
+necessary. The lower-level emitter headers expect already legalized
+integer IR; use `air_compile` to run the full pipeline.
+
 The library API returns self-contained machine code and never allocates
 executable memory. For host relocations or lower-level control over the
 passes, use the headers directly (`AIR::headers` or `@air//:headers`).

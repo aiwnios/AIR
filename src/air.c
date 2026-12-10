@@ -1,4 +1,5 @@
 #include "private.h"
+#include "legalize_int.inc"
 
 static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out, int low_level) {
   return f && out && !out->bytes && !out->size && f->block &&
@@ -11,6 +12,12 @@ static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out,
 static int compile(AirTarget target, AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
   if (!compile_inputs_valid(f,out,relocs != NULL) || !air_valid(f)) return 0;
   if (relocs && (relocs->items || relocs->count)) return 0;
+  if (has_narrow_int(f)) {
+    AirFunction legalized;
+    int ok = narrow_lower(target,f,&legalized) && compile(target,&legalized,out,relocs);
+    narrow_free(&legalized);
+    return ok;
+  }
   if (f->nasms) {
     for (unsigned i=0;i<f->nasms;i++) {
       AirRawAsm *a = &f->asms[i];

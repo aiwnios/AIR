@@ -62,3 +62,4 @@ AIR_OPCODE(AIR_BOUNDS_CHECK, bounds_check)  /* a = addr, aux = width */
 /* Calls & inline raw asm */
 AIR_OPCODE(AIR_CALL, call)  /* aux = call_id, a = callee (if !is_short) */
 AIR_OPCODE(AIR_RAW_ASM, raw_asm)  /* aux = asm_id */
+AIR_OPCODE(AIR_FCONVERT, fconvert)  /* f32 <-> f64 according to operand and result types */

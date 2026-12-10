@@ -83,3 +83,18 @@ cc_test(
     srcs = ["tests/test_full_text.c"],
     deps = [":air"],
 )
+
+cc_test(
+    name = "air_f32_test",
+    size = "small",
+    srcs = ["tests/test_f32.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_narrow_test",
+    size = "small",
+    srcs = ["tests/test_narrow.c"],
+    deps = [":air"],
+)

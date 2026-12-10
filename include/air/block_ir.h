@@ -47,6 +47,7 @@ static inline int air_arity(AirOp op) {
   case AIR_FNEG:
   case AIR_FABS:
   case AIR_FSQRT:
+  case AIR_FCONVERT:
   case AIR_I2F:
   case AIR_U2F:
   case AIR_F2I:
@@ -121,12 +122,44 @@ static inline int air_has_side_effect(AirOp op) {
 }
 
 static inline int air_is_f64_type(AirType t) { return t == AIR_F64; }
+static inline int air_is_float_type(AirType t) { return t == AIR_F64 || t == AIR_F32; }
 
 /*@ assigns \nothing;
     ensures \result != 0 ==> lo <= id < use <= AIR_MAX_VALUES;
 */
 static int air_operand(unsigned lo, unsigned use, unsigned id) {
   return lo <= id && id < use && use <= AIR_MAX_VALUES;
+}
+
+static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int arity) {
+  AirType a = arity >= 1 ? f->v[v->a].type : AIR_U64;
+  AirType b = arity >= 2 ? f->v[v->b].type : AIR_U64;
+  AirType c = arity >= 3 ? f->v[v->c].type : AIR_U64;
+  int single = v->type == AIR_F32;
+  if (v->op == AIR_FCONVERT)
+    return (a == AIR_F32 && v->type == AIR_F64) || (a == AIR_F64 && single);
+  if ((v->op == AIR_VSET || v->op == AIR_VGET) &&
+      f->vars[v->imm].type == AIR_F32)
+    return v->op == AIR_VSET ? a == AIR_F32 : single;
+  if (!single && a != AIR_F32 && b != AIR_F32 && c != AIR_F32)
+    return 1;
+  switch (v->op) {
+  case AIR_IMM: return single && v->imm <= UINT32_MAX;
+  case AIR_ARG: return single && f->param_f64[v->imm];
+  case AIR_CALL: return single && f->calls[v->aux].ret_f64;
+  case AIR_COPY: case AIR_FNEG: case AIR_FABS: case AIR_FSQRT:
+    return single && a == AIR_F32;
+  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+    return single && a == AIR_F32 && b == AIR_F32;
+  case AIR_FCMP: return !air_is_float_type(v->type) && a == AIR_F32 && b == AIR_F32;
+  case AIR_SELECT: return single && !air_is_float_type(a) && b == AIR_F32 && c == AIR_F32;
+  case AIR_LOAD: return single && !air_is_float_type(a) && v->aux == (32|4);
+  case AIR_STORE: return !single && !air_is_float_type(a) && b == AIR_F32 && v->aux == (32|4);
+  case AIR_I2F: case AIR_U2F: case AIR_BITCAST_I2F: return single && !air_is_float_type(a);
+  case AIR_F2I: case AIR_F2U: case AIR_BITCAST_F2I:
+    return !air_is_float_type(v->type) && a == AIR_F32;
+  default: return 0;
+  }
 }
 
 static int air_valid(const AirFunction *f) {
@@ -140,7 +173,7 @@ static int air_valid(const AirFunction *f) {
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
       int arity = air_arity(v->op);
-      if (arity < 0 || (unsigned)v->type > AIR_BOOL)
+      if (arity < 0 || (unsigned)v->type >= AIR_TYPE_COUNT)
         return 0;
       if (v->op == AIR_ARG && v->imm >= f->argc)
         return 0;
@@ -160,21 +193,30 @@ static int air_valid(const AirFunction *f) {
         const AirCall *c = &f->calls[v->aux];
         if (!c->is_short && !air_operand(b->start, i, v->a))
           return 0;
-        if (c->arg_start + c->nargs > f->ncall_args)
+        if (c->arg_start > f->ncall_args || c->nargs > f->ncall_args-c->arg_start)
           return 0;
-        for (unsigned j = 0; j < c->nargs; j++)
-          if (!air_operand(b->start, i, f->call_args[c->arg_start + j].val))
+        for (unsigned j = 0; j < c->nargs; j++) {
+          const AirCallArg *arg = &f->call_args[c->arg_start + j];
+          if (!air_operand(b->start, i, arg->val))
             return 0;
+          if (f->v[arg->val].type == AIR_F32 && (!arg->is_f64 || c->is_vararg))
+            return 0; /* C variadic callers must promote float explicitly. */
+        }
         if (c->has_vargc_val && !air_operand(b->start, i, c->vargc_val))
           return 0;
       }
       if (v->op == AIR_RAW_ASM && (unsigned)v->aux >= f->nasms)
+        return 0;
+      if (!air_f32_operands_valid(f,v,arity))
         return 0;
     }
     if ((unsigned)b->exit > AIR_TRAP)
       return 0;
     if ((b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) &&
         !air_operand(b->start, b->end, b->result))
+      return 0;
+    if ((b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) &&
+        f->v[b->result].type == AIR_F32 && (b->exit != AIR_RET || !f->ret_f64))
       return 0;
     if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target >= f->nb)
       return 0;
@@ -366,7 +408,7 @@ static int air_eval_vget_expr(const AirFunction *f, unsigned id,
                               unsigned depth, uint64_t *out) {
   if (depth > 4) return 0;
   const AirValue *v = &f->v[id];
-  if (air_is_f64_type(v->type)) return 0;
+  if (air_is_float_type(v->type)) return 0;
   if (v->op == AIR_IMM) { *out = v->imm; return 1; }
   if (v->op == AIR_VGET) {
     if ((unsigned)v->imm != var_id) return 0;
@@ -574,7 +616,7 @@ static int air_optimize(AirFunction *f, AirAllocation *alloc) {
       const AirValue *rhs = arity >= 2 ? &f->v[v->b] : a;
 
       if (v->op == AIR_COPY) {
-        if (a->type == v->type || (!air_is_f64_type(a->type) && !air_is_f64_type(v->type))) {
+        if (a->type == v->type || (!air_is_float_type(a->type) && !air_is_float_type(v->type))) {
           source[i] = v->a;
           continue;
         }
@@ -620,8 +662,8 @@ static int air_optimize(AirFunction *f, AirAllocation *alloc) {
           continue;
         }
       }
-      if (arity == 2 && !air_is_f64_type(v->type)) {
-        if (v->a == v->b && !air_is_f64_type(a->type)) {
+      if (arity == 2 && !air_is_float_type(v->type)) {
+        if (v->a == v->b && !air_is_float_type(a->type)) {
           if (v->op == AIR_AND || v->op == AIR_OR) {
             source[i] = v->a;
             continue;
@@ -666,7 +708,7 @@ static int air_optimize(AirFunction *f, AirAllocation *alloc) {
     if (f->nb > 1 && block_last_vset != UINT32_MAX) {
       const AirValue *sv = &f->v[block_last_vset];
       const AirValue *rv = &f->v[sv->a];
-      if (rv->op == AIR_IMM && !air_is_f64_type(rv->type)) {
+      if (rv->op == AIR_IMM && !air_is_float_type(rv->type)) {
         exit_var[k] = (unsigned)sv->imm;
         exit_imm[k] = rv->imm;
       }
@@ -675,7 +717,7 @@ static int air_optimize(AirFunction *f, AirAllocation *alloc) {
     if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) {
       b->result = source[b->result];
       const AirValue *r = &f->v[b->result];
-      if (b->exit == AIR_JNZ && r->op == AIR_IMM && !air_is_f64_type(r->type)) {
+      if (b->exit == AIR_JNZ && r->op == AIR_IMM && !air_is_float_type(r->type)) {
         b->exit = r->imm && b->target != k + 1 ? AIR_JMP : AIR_NEXT;
         if (b->exit == AIR_NEXT) b->target = 0;
         b->result = 0;

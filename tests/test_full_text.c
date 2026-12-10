@@ -23,6 +23,10 @@ static void all_opcodes(void) {
       "call 0 1 0 0 0 0 0 -1 0 0\nraw 90 0 0\nblock 0\n"
       "0 = arg i64 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"
       "2 = %s i64 0 1 1 %d %d\nret 0\n",name,aux,imm);
+    if (op == AIR_FCONVERT)
+      n = snprintf(text,sizeof text,"air 3\nfn f f64 f32\nblock 0\n"
+        "0 = arg f32 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"
+        "2 = fconvert f64 0 0 0 0 0\nret 2\n");
     assert(n>0 && n<(int)sizeof text);
     AirTextError error;
     AirTextProgram *p=air_text_parse(text,n,&error);
