@@ -1,0 +1,298 @@
+/* Included by block_ir.h. Bounded integer identities inspired by
+ * GCC's match.pd. No CFG queries, extra allocation, or fixpoint sweep. */
+#pragma once
+
+typedef struct {
+  int *user;
+  unsigned start, end;
+  int ready;
+} AirLocalUses;
+
+static void air_local_note_use(AirLocalUses *u, unsigned id, unsigned at) {
+  int *owner=&u->user[id];
+  if (*owner==-1) *owner=(int)at;
+  else if (*owner!=(int)at) *owner=-2;
+}
+
+static void air_local_init_uses(AirLocalUses *u, const AirFunction *f,
+                                const AirBlock *b) {
+  for (unsigned j=u->start;j<u->end;j++) u->user[j]=-1;
+  for (unsigned j=u->start;j<u->end;j++) {
+    const AirValue *v=&f->v[j];
+    int n=air_arity(v->op);
+    if (n>=1) air_local_note_use(u,v->a,j);
+    if (n>=2) air_local_note_use(u,v->b,j);
+    if (n==3) air_local_note_use(u,v->c,j);
+    if (v->op==AIR_CALL) {
+      const AirCall *call=&f->calls[v->aux];
+      if (!call->is_short) air_local_note_use(u,v->a,j);
+      for (unsigned k=0;k<call->nargs;k++)
+        air_local_note_use(u,f->call_args[call->arg_start+k].val,j);
+      if (call->has_vargc_val) air_local_note_use(u,call->vargc_val,j);
+    }
+  }
+  if (b->exit==AIR_RET || b->exit==AIR_JNZ || b->exit==AIR_JMPI)
+    air_local_note_use(u,b->result,b->end);
+  u->ready=1;
+}
+
+static int air_local_only_user(AirLocalUses *u, const AirFunction *f,
+                                const AirBlock *b, unsigned def, unsigned user) {
+  if (!u->ready) air_local_init_uses(u,f,b);
+  return u->user[def]==(int)user;
+}
+
+/* Ownership is conservatively invalidated when a rewrite exposes a new
+ * operand. Stale old edges can inhibit a rewrite but cannot authorize one. */
+static void air_local_new_use(AirLocalUses *u, unsigned id) {
+  if (u->ready) u->user[id]=-2;
+}
+
+static unsigned air_local_other(const AirValue *v, unsigned id, int commutes) {
+  if (v->b==id) return v->a;
+  if (commutes && v->a==id) return v->b;
+  return UINT32_MAX;
+}
+
+static void air_local_imm(AirValue *v, uint64_t bits) {
+  v->op=AIR_IMM;
+  v->imm=bits;
+}
+
+typedef struct { uint64_t zero, one; } AirLocalBits;
+
+static AirLocalBits air_local_bits(const AirFunction *f, const AirValue *v) {
+  AirLocalBits k={0,0};
+  if (air_is_float_type(v->type)) return k;
+  if (air_is_boolean(v)) return (AirLocalBits){~UINT64_C(1),0};
+  if (v->op==AIR_ZEXT ||
+      (v->op==AIR_LOAD && !(v->aux&~15))) {
+    unsigned width=(unsigned)v->aux;
+    if (width==1 || width==2 || width==4)
+      k.zero=UINT64_MAX<<(width*8);
+  } else if ((v->op==AIR_AND || v->op==AIR_OR) && air_int_width(v->type)==64) {
+    const AirValue *rhs=&f->v[v->b], *lhs=&f->v[v->a];
+    if (rhs->op!=AIR_IMM) rhs=lhs;
+    if (rhs->op==AIR_IMM && !air_is_float_type(rhs->type)) {
+      if (v->op==AIR_AND) k.zero=~rhs->imm;
+      else k.one=rhs->imm;
+    }
+  }
+  return k;
+}
+
+/* lt, eq, gt masks; equality is shared, ordering needs one signedness. */
+static int air_local_cc_family(int cc) {
+  return cc<=AIR_CC_NE?0:cc<=AIR_CC_SGE?1:2;
+}
+
+static int air_local_cc_mask(int cc) {
+  static const unsigned masks[]={2,5,1,3,4,6,1,3,4,6};
+  return (int)masks[cc];
+}
+
+static inline int air_local_candidate(AirOp op, AirOp lhs, AirOp rhs) {
+  /* AIR opcodes currently fit in a single word. Each row says which
+   * producers can start a rule without inspecting their own operands. */
+#define OPBIT(x) (UINT64_C(1) << AIR_##x)
+#define BITS (OPBIT(ZEXT)|OPBIT(LOAD)|OPBIT(AND)|OPBIT(OR)|OPBIT(ICMP)|OPBIT(FCMP)|OPBIT(ZERO))
+  static const uint64_t shape[AIR_OP_COUNT]={
+    [AIR_ADD]=OPBIT(ADD)|OPBIT(SUB),
+    [AIR_SUB]=OPBIT(ADD)|OPBIT(SUB),
+    [AIR_AND]=BITS, [AIR_OR]=BITS, [AIR_XOR]=OPBIT(XOR)|OPBIT(ICMP),
+    [AIR_ICMP]=BITS|OPBIT(SUB),
+    [AIR_SHL]=OPBIT(SHL), [AIR_SHR]=OPBIT(SHR), [AIR_SAR]=OPBIT(SAR)
+  };
+  _Static_assert(AIR_OP_COUNT<=64,"extend local combine opcode mask");
+#undef BITS
+#undef OPBIT
+  return ((shape[op]>>lhs)|(shape[op]>>rhs))&1u;
+}
+
+static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
+                                         AirLocalUses *uses, unsigned i) {
+  AirValue *v=&f->v[i];
+  AirOp op=v->op;
+  if (op==AIR_SELECT) {
+    const AirValue *c=&f->v[v->a], *yes=&f->v[v->b], *no=&f->v[v->c];
+    if (air_is_float_type(v->type)) return i;
+    if (yes->type!=v->type || no->type!=v->type) return i;
+    if (v->b==v->c) return v->b;
+    if (c->op==AIR_IMM && !air_is_float_type(c->type))
+      return c->imm?v->b:v->c;
+    if (yes->op==AIR_SELECT && yes->a==v->a && f->v[yes->b].type==v->type) {
+      v->b=yes->b;
+      air_local_new_use(uses,v->b);
+    }
+    if (no->op==AIR_SELECT && no->a==v->a && f->v[no->c].type==v->type) {
+      v->c=no->c;
+      air_local_new_use(uses,v->c);
+    }
+    if (v->b==v->c) return v->b;
+    yes=&f->v[v->b]; no=&f->v[v->c];
+    if (air_is_boolean(c) && c->type==v->type && yes->op==AIR_IMM &&
+        no->op==AIR_IMM && yes->imm==1 && !no->imm) return v->a;
+    return i;
+  }
+
+  if (op!=AIR_ADD && op!=AIR_SUB && op!=AIR_AND && op!=AIR_OR && op!=AIR_XOR &&
+      op!=AIR_ICMP && op!=AIR_SHL && op!=AIR_SHR && op!=AIR_SAR) return i;
+  AirValue *a=&f->v[v->a], *b=&f->v[v->b];
+  if (air_is_float_type(v->type) || air_is_float_type(a->type) ||
+      air_is_float_type(b->type)) return i;
+
+  if ((op==AIR_ADD || op==AIR_AND || op==AIR_OR || op==AIR_XOR) &&
+      a->op==AIR_IMM && (b->op==op || (op==AIR_ADD && b->op==AIR_SUB))) {
+    unsigned t=v->a; v->a=v->b; v->b=t; a=&f->v[v->a]; b=&f->v[v->b];
+  }
+  if (op==AIR_ICMP) {
+    if (a->op==AIR_IMM && b->op!=AIR_IMM && v->aux<=AIR_CC_NE) {
+      unsigned t=v->a; v->a=v->b; v->b=t; a=&f->v[v->a]; b=&f->v[v->b];
+    }
+    if (b->op!=AIR_IMM) return i;
+    uint64_t c=b->imm;
+    if (v->aux<=AIR_CC_NE && c==0 && a->op==AIR_SUB &&
+        air_int_width(a->type)==64 && air_int_width(f->v[a->a].type)==64 &&
+        air_int_width(f->v[a->b].type)==64) {
+      v->a=a->a; v->b=a->b;
+      air_local_new_use(uses,v->a); air_local_new_use(uses,v->b);
+      return i;
+    }
+    AirLocalBits k=air_local_bits(f,a);
+    int eq=v->aux==AIR_CC_EQ, ne=v->aux==AIR_CC_NE;
+    if ((eq || ne) && ((c&k.zero) || (~c&k.one))) {
+      air_local_imm(v,ne);
+      return i;
+    }
+    if (k.zero || k.one) {
+      uint64_t lo=k.one, hi=~k.zero;
+      switch (v->aux) {
+      case AIR_CC_ULT:
+        if (hi<c || lo>=c) air_local_imm(v,hi<c);
+        break;
+      case AIR_CC_ULE:
+        if (hi<=c || lo>c) air_local_imm(v,hi<=c);
+        break;
+      case AIR_CC_UGT:
+        if (lo>c || hi<=c) air_local_imm(v,lo>c);
+        break;
+      case AIR_CC_UGE:
+        if (lo>=c || hi<c) air_local_imm(v,lo>=c);
+        break;
+      }
+    }
+    if (v->op!=AIR_ICMP || !(eq || ne) || a->op!=AIR_AND ||
+        air_int_width(a->type)!=64) return i;
+    AirValue *mask=&f->v[a->b], *add=&f->v[a->a];
+    /* Use the old addition's definition for the new compare constant. */
+    if (mask->op==AIR_IMM && mask->imm &&
+        !(mask->imm&(mask->imm+1)) && (add->op==AIR_ADD || add->op==AIR_SUB) &&
+        air_int_width(add->type)==64 && f->v[add->b].op==AIR_IMM &&
+        air_local_only_user(uses,f,blk,v->a,i) &&
+        air_local_only_user(uses,f,blk,a->a,v->a)) {
+      unsigned old=a->a;
+      uint64_t delta=f->v[add->b].imm;
+      if (add->op==AIR_SUB) delta=UINT64_C(0)-delta;
+      a->a=add->a; v->b=old;
+      air_local_new_use(uses,a->a);
+      air_local_imm(add,(c-delta)&mask->imm);
+      uses->user[old]=(int)i;
+    }
+    return i;
+  }
+
+  if (op==AIR_AND || op==AIR_OR || op==AIR_XOR) {
+    if (a->op==AIR_ICMP && b->op==AIR_ICMP &&
+        a->a==b->a && a->b==b->b &&
+        !air_is_float_type(f->v[a->a].type) &&
+        !air_is_float_type(f->v[a->b].type)) {
+      int fa=air_local_cc_family(a->aux), fb=air_local_cc_family(b->aux);
+      if (!fa || !fb || fa==fb) {
+        int p=air_local_cc_mask(a->aux), q=air_local_cc_mask(b->aux);
+        int m=op==AIR_AND?(p&q):op==AIR_OR?(p|q):(p^q);
+        if (!m || m==7) air_local_imm(v,m!=0);
+        else {
+          static const int cc[]={-1,AIR_CC_SLT,AIR_CC_EQ,AIR_CC_SLE,
+                                  AIR_CC_SGT,AIR_CC_NE,AIR_CC_SGE};
+          int pred=cc[m];
+          if (pred>AIR_CC_NE && (fa==2 || fb==2)) pred+=4;
+          v->op=AIR_ICMP; v->aux=pred; v->a=a->a; v->b=a->b;
+          air_local_new_use(uses,v->a); air_local_new_use(uses,v->b);
+        }
+        return i;
+      }
+    }
+    /* Two comparisons against zero can share one OR. Materialize it
+     * only where both original comparisons are unused elsewhere. */
+    int cc=op==AIR_AND?AIR_CC_EQ:op==AIR_OR?AIR_CC_NE:-1;
+    if (a->op==AIR_ICMP && a->aux==cc && b->op==AIR_ICMP && b->aux==cc &&
+        f->v[a->b].op==AIR_IMM && !f->v[a->b].imm &&
+        f->v[b->b].op==AIR_IMM && !f->v[b->b].imm &&
+        air_int_width(f->v[a->a].type)==64 && air_int_width(f->v[b->a].type)==64 &&
+        air_local_only_user(uses,f,blk,v->a,i) &&
+        air_local_only_user(uses,f,blk,v->b,i)) {
+      unsigned slot=v->a>v->b?v->a:v->b, zero=a->b;
+      unsigned lhs=a->a, rhs=b->a;
+      f->v[slot]=(AirValue){.op=AIR_OR,.type=AIR_U64,.a=lhs,.b=rhs,
+                            .line=f->v[slot].line};
+      v->op=AIR_ICMP; v->aux=cc; v->a=slot; v->b=zero;
+      air_local_new_use(uses,lhs); air_local_new_use(uses,rhs);
+      air_local_new_use(uses,zero);
+      return i;
+    }
+    if (b->op==AIR_IMM && a->op!=AIR_IMM) {
+      AirLocalBits k=air_local_bits(f,a);
+      if (op==AIR_AND && a->type==v->type && (b->imm|k.zero)==UINT64_MAX)
+        return v->a;
+      if (op==AIR_OR && a->type==v->type && (b->imm&k.one)==b->imm)
+        return v->a;
+    }
+  }
+
+  unsigned width=air_int_width(v->type);
+  if (!width || air_int_width(a->type)!=width || air_int_width(b->type)!=width)
+    return i;
+  if (op==AIR_ADD || op==AIR_SUB) {
+    unsigned other=UINT32_MAX;
+    if (op==AIR_SUB && a->op==AIR_ADD)
+      other=air_local_other(a,v->b,1);
+    else if (op==AIR_ADD && a->op==AIR_SUB && a->b==v->b) other=a->a;
+    else if (op==AIR_ADD && b->op==AIR_SUB && b->b==v->a) other=b->a;
+    if (other!=UINT32_MAX && f->v[other].type==v->type) return other;
+  }
+
+  if (b->op!=AIR_IMM || a->op==AIR_IMM) return i;
+  int additive=(op==AIR_ADD || op==AIR_SUB) &&
+               (a->op==AIR_ADD || a->op==AIR_SUB);
+  int shifts=op==AIR_SHL || op==AIR_SHR || op==AIR_SAR;
+  if (!additive && a->op!=op) return i;
+  if (a->op!=AIR_ADD && a->op!=AIR_SUB && a->op!=AIR_AND && a->op!=AIR_OR &&
+      a->op!=AIR_XOR && a->op!=AIR_SHL && a->op!=AIR_SHR && a->op!=AIR_SAR)
+    return i;
+  if (f->v[a->b].op!=AIR_IMM || air_int_width(f->v[a->a].type)!=width ||
+      (shifts && width!=64))
+    return i;
+  uint64_t c1=f->v[a->b].imm, c2=b->imm, c;
+  if (shifts) {
+    c=(c1&63u)+(c2&63u);
+    if (c>=64 && op!=AIR_SAR) {
+      air_local_imm(v,0);
+      return i;
+    }
+    if (c>=64) c=63;
+  } else if (additive) {
+    c=(a->op==AIR_SUB?UINT64_C(0)-c1:c1)+(op==AIR_SUB?UINT64_C(0)-c2:c2);
+    op=AIR_ADD;
+  } else {
+    c=air_fold_bin(op,c1,c2);
+  }
+  if (width<64) c&=(UINT64_C(1)<<width)-1;
+  unsigned lhs=a->a;
+  if (f->v[lhs].type==v->type && air_is_identity_rhs(op,c)) return lhs;
+  unsigned slot=v->a;
+  if (!air_local_only_user(uses,f,blk,slot,i)) return i;
+  air_local_imm(a,c);
+  v->op=op; v->a=lhs; v->b=slot;
+  air_local_new_use(uses,lhs);
+  return i;
+}

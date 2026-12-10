@@ -281,6 +281,189 @@ static void frame_reload_distance_and_block(int split) {
   release(a);
 }
 
+
+static void local_combine_chain(int variant) {
+  AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_I64},
+      IMM(12), {.op=AIR_ADD,.a=0,.b=1},
+      IMM(8), {.op=AIR_SUB,.a=2,.b=3},
+      {.op=AIR_ADD,.a=2,.b=4}
+  };
+  if (variant==2) {
+    v[1].imm=0xff;
+    v[2].op=v[4].op=AIR_AND;
+    v[3].imm=0xf;
+  }
+  if (variant>=3) {
+    v[1].imm=variant==3?3:40;
+    v[3].imm=variant==3?4:30;
+    v[2].op=v[4].op=variant==5?AIR_SAR:AIR_SHR;
+  }
+  AirBlock b[]={BLOCK(0,variant==1?6u:5u,AIR_RET,variant==1?5u:4u,0)};
+  AirFunction f={.v=v,.nv=b[0].end,.block=b,.nb=1,.argc=1};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  if (variant==1) {
+    assert(v[2].op==AIR_ADD && v[4].op==AIR_SUB && v[5].a==2);
+  } else if (variant==4) {
+    assert(v[4].op==AIR_IMM && !v[4].imm);
+  } else {
+    static const unsigned expected[]={4,0,15,7,0,63};
+    assert(v[2].op==AIR_IMM && v[2].imm==expected[variant]);
+    assert(v[4].a==0 && v[4].b==2);
+  }
+  release(a);
+}
+
+static void local_combine_width(AirType type) {
+  AirValue v[]={
+      {.op=AIR_ARG,.type=type},
+      {.op=AIR_IMM,.type=type,.imm=12},
+      {.op=AIR_ADD,.type=type,.a=0,.b=1},
+      {.op=AIR_IMM,.type=type,.imm=13},
+      {.op=AIR_SUB,.type=type,.a=2,.b=3}
+  };
+  AirBlock b[]={BLOCK(0,5,AIR_RET,4,0)};
+  AirFunction f={.v=v,.nv=5,.block=b,.nb=1,.argc=1};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(v[2].op==AIR_IMM && v[2].type==type);
+  assert(v[2].imm==(UINT64_MAX>>(64-air_int_width(type))));
+  assert(v[4].op==AIR_ADD && v[4].a==0 && v[4].b==2);
+  release(a);
+}
+
+static void local_combine_predicates(unsigned variant) {
+  AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_I64,.imm=0},
+      {.op=AIR_ARG,.type=AIR_I64,.imm=1},
+      IMM(0), IMM(1), IMM(3), IMM(15), IMM(256),
+      {.op=AIR_NOP}, {.op=AIR_NOP}, {.op=AIR_NOP}
+  };
+  unsigned result=9;
+  switch (variant) {
+  case 0:
+    v[7]=(AirValue){.op=AIR_ICMP,.a=0,.b=1,.aux=AIR_CC_ULT};
+    v[8]=(AirValue){.op=AIR_ICMP,.a=0,.b=1,.aux=AIR_CC_EQ};
+    v[9]=(AirValue){.op=AIR_OR,.a=7,.b=8};
+    break;
+  case 1:
+    v[7]=(AirValue){.op=AIR_ICMP,.a=0,.b=2,.aux=AIR_CC_EQ};
+    v[8]=(AirValue){.op=AIR_ICMP,.a=1,.b=2,.aux=AIR_CC_EQ};
+    v[9]=(AirValue){.op=AIR_AND,.a=7,.b=8};
+    break;
+  case 2:
+    v[7]=(AirValue){.op=AIR_SUB,.a=0,.b=1};
+    v[9]=(AirValue){.op=AIR_ICMP,.a=7,.b=2,.aux=AIR_CC_EQ};
+    break;
+  case 3:
+    v[7]=(AirValue){.op=AIR_LOAD,.a=0,.aux=1};
+    v[9]=(AirValue){.op=AIR_ICMP,.a=7,.b=6,.aux=AIR_CC_EQ};
+    break;
+  case 4:
+    v[7]=(AirValue){.op=AIR_ADD,.a=0,.b=4};
+    v[8]=(AirValue){.op=AIR_AND,.a=7,.b=5};
+    v[9]=(AirValue){.op=AIR_ICMP,.a=8,.b=2,.aux=AIR_CC_EQ};
+    break;
+  case 5:
+    v[7]=(AirValue){.op=AIR_ZEXT,.a=0,.aux=1};
+    v[6].imm=255;
+    v[9]=(AirValue){.op=AIR_AND,.a=7,.b=6};
+    result=7;
+    break;
+  case 6:
+    v[9]=(AirValue){.op=AIR_SELECT,.a=3,.b=0,.c=1};
+    result=0;
+    break;
+  case 7:
+    v[9]=(AirValue){.op=AIR_SELECT,.a=0,.b=1,.c=1};
+    result=1;
+    break;
+  case 8:
+    v[7]=(AirValue){.op=AIR_SELECT,.a=0,.b=0,.c=1};
+    v[9]=(AirValue){.op=AIR_SELECT,.a=0,.b=7,.c=1};
+    break;
+  case 9:
+    v[7]=(AirValue){.op=AIR_ADD,.a=0,.b=1};
+    v[9]=(AirValue){.op=AIR_SUB,.a=7,.b=0};
+    result=1;
+    break;
+  }
+  AirBlock b[]={BLOCK(0,10,AIR_RET,9,0)};
+  AirFunction f={.v=v,.nv=10,.block=b,.nb=1,.argc=2};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(b[0].result==result);
+  if (variant==0) assert(v[9].op==AIR_ICMP && v[9].aux==AIR_CC_ULE && !a.last[7] && !a.last[8]);
+  if (variant==1) assert(v[9].a==8 && v[8].op==AIR_OR && !a.last[7]);
+  if (variant==2) assert(v[9].a==0 && v[9].b==1 && !a.last[7]);
+  if (variant==3) assert(v[9].op==AIR_IMM && v[9].imm==0 && a.last[7]);
+  if (variant==4) assert(v[8].a==0 && v[9].b==7 && v[7].op==AIR_IMM && v[7].imm==13);
+  if (variant==8) assert(v[9].b==0 && v[9].c==1 && !a.last[7]);
+  release(a);
+}
+
+static uint64_t local_rand(uint64_t *s) {
+  *s^=*s<<13; *s^=*s>>7; *s^=*s<<17;
+  return *s;
+}
+
+static uint64_t local_eval(const AirFunction *f,uint64_t x,uint64_t y) {
+  uint64_t val[64]={0};
+  for (unsigned i=0;i<f->nv;i++) {
+    const AirValue *v=&f->v[i];
+    uint64_t a=val[v->a], b=val[v->b], out=0;
+    switch (v->op) {
+    case AIR_NOP: break;
+    case AIR_ARG: out=v->imm?y:x; break;
+    case AIR_IMM: out=v->imm; break;
+    case AIR_COPY: out=a; break;
+    case AIR_SELECT: out=a?b:val[v->c]; break;
+    case AIR_ICMP: out=air_fold_icmp((AirCc)v->aux,a,b); break;
+    case AIR_ZEXT: case AIR_NEG: case AIR_BNOT: case AIR_ZERO:
+      assert(air_fold_un(v->op,v->aux,a,&out)); break;
+    case AIR_ADD: case AIR_SUB: case AIR_AND: case AIR_OR: case AIR_XOR:
+    case AIR_SHL: case AIR_SHR: case AIR_SAR:
+      out=air_fold_bin(v->op,a,b); break;
+    default: assert(0);
+    }
+    val[i]=out;
+  }
+  return val[f->block[0].result];
+}
+
+static void local_combine_random(void) {
+  uint64_t rng=UINT64_C(0xbef23a17d8435109);
+  AirAllocation alloc={0};
+  for (unsigned trial=0;trial<6000;trial++) {
+    AirValue v[40]={
+      {.op=AIR_ARG,.imm=0},{.op=AIR_ARG,.imm=1},IMM(0),IMM(1),IMM(255),
+      IMM(15),IMM(8),IMM(32),IMM(64),IMM(UINT64_MAX)
+    };
+    static const AirOp ops[]={AIR_ADD,AIR_SUB,AIR_AND,AIR_OR,AIR_XOR,AIR_SHL,
+      AIR_SHR,AIR_SAR,AIR_ICMP,AIR_SELECT,AIR_COPY,AIR_ZEXT,AIR_NEG,AIR_ZERO};
+    for (unsigned j=10;j<40;j++) {
+      AirOp op=ops[local_rand(&rng)%ARRAY_SIZE(ops)];
+      unsigned a=(unsigned)(local_rand(&rng)%j);
+      unsigned b=(unsigned)(local_rand(&rng)%j);
+      unsigned c=(unsigned)(local_rand(&rng)%j);
+      if ((j&3)==1) a=j-1;
+      int aux=op==AIR_ICMP?(int)(local_rand(&rng)%10u):op==AIR_ZEXT?1:0;
+      v[j]=(AirValue){.op=op,.a=a,.b=b,.c=c,.aux=aux};
+    }
+    AirValue before[40]; memcpy(before,v,sizeof v);
+    AirBlock a[]={BLOCK(0,40,AIR_RET,39,0)}, b[]={BLOCK(0,40,AIR_RET,39,0)};
+    AirFunction f={.v=v,.nv=40,.block=a,.nb=1,.argc=2}, ref=f;
+    ref.v=before; ref.block=b;
+    assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+    for (unsigned k=0;k<8;k++) {
+      uint64_t val=local_rand(&rng), val2=local_rand(&rng);
+      assert(local_eval(&f,val,val2)==local_eval(&ref,val,val2));
+    }
+  }
+  release(alloc);
+}
+
 int main(void) {
   for (int swap = 0; swap < 2; swap++) {
     bitwise_fold(AIR_OR, AIR_AND, swap, 0, 0);
@@ -292,6 +475,11 @@ int main(void) {
   }
   for (unsigned i=0;i<9;i++) frame_reload(i,1);
   frame_reload(0,0);
+  for (int i=0;i<6;i++) local_combine_chain(i);
+  for (unsigned i=0;i<AIR_TYPE_COUNT;i++)
+    if (air_int_width((AirType)i)) local_combine_width((AirType)i);
+  for (unsigned i=0;i<10;i++) local_combine_predicates(i);
+  local_combine_random();
   frame_reload_distance_and_block(0);
   frame_reload_distance_and_block(1);
   local_and_successor();

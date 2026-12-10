@@ -559,6 +559,10 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
 }
 
 #include "frame_reload.h"
+#include "local_combine.h"
+#ifndef AIR_ENABLE_LOCAL_COMBINE
+#define AIR_ENABLE_LOCAL_COMBINE 1
+#endif
 #ifndef AIR_ENABLE_FRAME_RELOAD
 #define AIR_ENABLE_FRAME_RELOAD 1
 #endif
@@ -609,6 +613,7 @@ static int air_optimize_target(AirFunction *f, AirAllocation *alloc,
     unsigned forward_from = b->start;
     unsigned block_last_vset = UINT32_MAX;
     AirReloadCache cache;
+    AirLocalUses local={alloc->reg,b->start,b->end,0};
     cache.count=cache.next=0;
     for (unsigned i = b->start; i < b->end; i++) {
       AirValue *v = &f->v[i];
@@ -625,6 +630,8 @@ static int air_optimize_target(AirFunction *f, AirAllocation *alloc,
       }
       if (v->op == AIR_VSET) {
         v->a = source[v->a];
+        if (AIR_ENABLE_LOCAL_COMBINE && local.ready)
+          air_local_note_use(&local,v->a,i);
         last_set[v->imm] = i;
         block_last_vset = i;
         continue;
@@ -644,6 +651,12 @@ static int air_optimize_target(AirFunction *f, AirAllocation *alloc,
           f->call_args[c->arg_start + j].val = source[arg];
         }
         if (c->has_vargc_val) c->vargc_val = source[c->vargc_val];
+        if (AIR_ENABLE_LOCAL_COMBINE && local.ready) {
+          if (!c->is_short) air_local_note_use(&local,v->a,i);
+          for (unsigned j=0;j<c->nargs;j++)
+            air_local_note_use(&local,f->call_args[c->arg_start+j].val,i);
+          if (c->has_vargc_val) air_local_note_use(&local,c->vargc_val,i);
+        }
         continue;
       }
       int arity = air_arity(v->op);
@@ -662,6 +675,11 @@ static int air_optimize_target(AirFunction *f, AirAllocation *alloc,
           v->op=AIR_COPY; v->a=previous;
           continue;
         }
+      }
+      if (AIR_ENABLE_LOCAL_COMBINE && local.ready) {
+        air_local_note_use(&local,v->a,i);
+        if (arity>=2) air_local_note_use(&local,v->b,i);
+        if (arity==3) air_local_note_use(&local,v->c,i);
       }
       const AirValue *a = &f->v[v->a];
       const AirValue *rhs = arity >= 2 ? &f->v[v->b] : a;
@@ -688,6 +706,8 @@ static int air_optimize_target(AirFunction *f, AirAllocation *alloc,
         v->aux = air_invert_icmp((AirCc)a->aux);
         v->a = a->a;
         v->b = a->b;
+        air_local_new_use(&local,v->a);
+        air_local_new_use(&local,v->b);
         continue;
       }
       /* These conversions reinterpret all 64 bits, including NaN payloads
@@ -810,6 +830,12 @@ static int air_optimize_target(AirFunction *f, AirAllocation *alloc,
         }
 
       }
+      /* Run the extra patterns only on survivors of the cheap identities.
+         No need to rerun local folding: downstream users see the new form. */
+      if (AIR_ENABLE_LOCAL_COMBINE &&
+          (v->op==AIR_SELECT ||
+           (arity==2 && air_local_candidate(v->op,a->op,rhs->op))))
+        source[i]=air_local_combine(f,b,&local,i);
     }
 
     exit_var[k] = UINT32_MAX;
