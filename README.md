@@ -76,6 +76,13 @@ The pass also applies the target's narrow integer ABI extension where
 necessary. The lower-level emitter headers expect already legalized
 integer IR; use `air_compile` to run the full pipeline.
 
+The PTX-style AIR 2 spelling `add.u8`, `add.s32`, and `add.u64`
+produces `AIR_ADD` with the corresponding type, exactly as if an embedder
+filled in an `AirValue` in C. Floating spellings `add.f32` and `add.f64`
+produce the existing `AIR_FADD`. AIR 3 is the literal typed opcode format;
+AIR 2's registers and labels are just shorthand for its SSA values,
+virtual slots, and block exits.
+
 The library API returns self-contained machine code and never allocates
 executable memory. For host relocations or lower-level control over the
 passes, use the headers directly (`AIR::headers` or `@air//:headers`).

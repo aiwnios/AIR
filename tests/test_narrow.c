@@ -25,6 +25,36 @@ static AirMachineCode compile(const char *text, AirTarget target) {
   return code;
 }
 
+static void register_parity(const char *suffix, AirType type, AirOp op) {
+  char text[320];
+  int n=snprintf(text,sizeof text,"air 2\n.func %s f(%s %%a, %s %%b) {\n"
+                 ".reg %s %%sum;\nadd%s %%sum, %%a, %%b;\nret %%sum;\n}\n",
+                 suffix,suffix,suffix,suffix,suffix);
+  assert(n>0 && (size_t)n<sizeof text);
+  AirTextProgram *p=parse(text);
+  AirFunction *read=air_text_function(p);
+  assert(read->nv==3 && read->v[2].op==op && read->v[2].type==type);
+  AirValue values[]={{.op=AIR_ARG,.type=type},{.op=AIR_ARG,.type=type,.imm=1},
+                     {.op=op,.type=type,.a=0,.b=1}};
+  AirBlock block={.start=0,.end=3,.exit=AIR_RET,.result=2};
+  AirVar slots[]={{.type=type},{.type=type},{.type=type}};
+  int fp=type==AIR_F32 || type==AIR_F64;
+  uint8_t abi[]={(uint8_t)fp,(uint8_t)fp};
+  AirFunction c={.v=values,.nv=3,.vcap=3,.block=&block,.nb=1,.bcap=1,
+                 .vars=slots,.nvars=3,.varcap=3,.argc=2,.param_cap=2,
+                 .param_f64=abi,.ret_f64=fp};
+  unsigned end=type==AIR_F32?AIR_TARGET_X64_WIN64:AIR_TARGET_RV64;
+  for (unsigned target=AIR_TARGET_X64_SYSV;target<=end;target++) {
+    AirMachineCode a={0},b={0};
+    assert(air_compile_copy(target,read,&a));
+    assert(air_compile_copy(target,&c,&b));
+    assert(a.size==b.size && !memcmp(a.bytes,b.bytes,a.size));
+    air_machine_code_dispose(&a);
+    air_machine_code_dispose(&b);
+  }
+  air_text_free(p);
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 static void *load(const char *text, size_t *size) {
   AirMachineCode code=compile(text,AIR_TARGET_X64_SYSV);
@@ -90,6 +120,13 @@ static void fuzz(const char *type,unsigned width,int is_signed) {
 #endif
 
 int main(void) {
+  register_parity(".s8",AIR_I8,AIR_ADD); register_parity(".u8",AIR_U8,AIR_ADD);
+  register_parity(".s16",AIR_I16,AIR_ADD); register_parity(".u16",AIR_U16,AIR_ADD);
+  register_parity(".s32",AIR_I32,AIR_ADD); register_parity(".u32",AIR_U32,AIR_ADD);
+  register_parity(".s64",AIR_I64,AIR_ADD); register_parity(".u64",AIR_U64,AIR_ADD);
+  register_parity(".f32",AIR_F32,AIR_FADD); register_parity(".f64",AIR_F64,AIR_FADD);
+  const char *too_big="air 2\n.func .u8 f() {\nret 256;\n}\n";
+  assert(!air_text_parse(too_big,strlen(too_big),NULL));
   const char *mixed="air 3\nfn f i8 i8\nblock 0\n0 = arg i8 0 0 0 0 0\n"
     "1 = imm i8 0 0 0 0 1\n2 = add i8 0 1 0 0 0\nret 2\n";
   for (unsigned target=AIR_TARGET_X64_SYSV;target<=AIR_TARGET_RV64;target++) {

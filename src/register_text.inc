@@ -23,10 +23,30 @@ static int name_ok(const char *s) {
 }
 
 static int register_type(const char *s, AirType *t) {
-  if (word(s,".s64")) *t = AIR_I64;
-  else if (word(s,".u64")) *t = AIR_U64;
-  else if (word(s,".pred")) *t = AIR_BOOL;
-  else return 0;
+  static const struct { const char *name; AirType type; } names[] = {
+    {".s8",AIR_I8},{".u8",AIR_U8},{".s16",AIR_I16},{".u16",AIR_U16},
+    {".s32",AIR_I32},{".u32",AIR_U32},{".s64",AIR_I64},{".u64",AIR_U64},
+    {".f32",AIR_F32},{".f64",AIR_F64},{".pred",AIR_BOOL},
+  };
+  for (unsigned i=0;i<AIR_ARRAY_COUNT(names);i++)
+    if (word(s,names[i].name)) { *t=names[i].type; return 1; }
+  return 0;
+}
+
+static int register_literal(const char *s, AirType t, uint64_t *bits) {
+  int hex=s[0]=='0' && (s[1]=='x' || s[1]=='X');
+  if (air_is_float_type(t))
+    return hex && literal(s,AIR_U64,bits) && (t!=AIR_F32 || *bits<=UINT32_MAX);
+  unsigned n=air_int_width(t);
+  if (!n || n==64) return literal(s,t,bits);
+  int sign=air_int_signed(t);
+  if (!literal(s,sign ? AIR_I64 : AIR_U64,bits)) return 0;
+  uint64_t mask=(UINT64_C(1)<<n)-1;
+  if (!hex && sign) {
+    int64_t bound=INT64_C(1)<<(n-1);
+    if ((int64_t)*bits < -bound || (int64_t)*bits >= bound) return 0;
+  } else if (*bits>mask) return 0;
+  *bits &= mask;
   return 1;
 }
 
@@ -90,7 +110,7 @@ static unsigned reg_read(Program *p, RegisterText *a, const char *s, AirType t) 
     return a->current[i];
   }
   uint64_t imm;
-  if (!literal(s,t,&imm)) return NO_VALUE;
+  if (!register_literal(s,t,&imm)) return NO_VALUE;
   return add_value(p,(AirValue){.op=AIR_IMM,.type=t,.imm=imm});
 }
 
@@ -115,12 +135,14 @@ static const char *func_decl(Program *p, RegisterText *a, int n, char **w) {
     if (i+1 >= n-2 || p->f.argc == MAX_ARGS || !register_type(w[i],&t) ||
         !declare_reg(p,a,w[i+1],t))
       return "invalid or duplicate parameter declaration";
+    p->f.param_f64[p->f.argc] = air_is_float_type(t);
     p->params[p->f.argc++] = t;
     i += 2;
     if (i < n-2 && (!word(w[i++],",") || i == n-2))
       return "expected another parameter after ','";
   }
   p->signature = 1;
+  p->f.ret_f64 = air_is_float_type(p->ret);
   return NULL;
 }
 
@@ -192,7 +214,7 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
   /* Keep the width/signedness explicit, as in PTX, even if it is inferable. */
   char *suffix = strrchr(w[0],'.');
   AirType t;
-  if (!suffix || !register_type(suffix,&t)) return "expected .s64, .u64, or .pred instruction suffix";
+  if (!suffix || !register_type(suffix,&t)) return "expected a supported AIR type suffix";
   *suffix = 0;
   int move = word(w[0],"mov");
   int cmp = !strncmp(w[0],"setp.",5);
@@ -209,24 +231,26 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
     AirValue v = {.type=t,.a=x,.b=y};
     if (cmp) {
       const char *cc = w[0]+5;
-      v.op = AIR_ICMP;
+      v.op = air_is_float_type(t) ? AIR_FCMP : AIR_ICMP;
       v.type = AIR_BOOL;
       if (word(cc,"eq")) v.aux = AIR_CC_EQ;
       else if (word(cc,"ne")) v.aux = AIR_CC_NE;
       else if (t == AIR_BOOL) return "predicates support only eq/ne";
-      else if (word(cc,"lt")) v.aux = t == AIR_I64 ? AIR_CC_SLT : AIR_CC_ULT;
-      else if (word(cc,"le")) v.aux = t == AIR_I64 ? AIR_CC_SLE : AIR_CC_ULE;
+      else if (word(cc,"lt")) v.aux = (air_int_signed(t) || air_is_float_type(t)) ? AIR_CC_SLT : AIR_CC_ULT;
+      else if (word(cc,"le")) v.aux = (air_int_signed(t) || air_is_float_type(t)) ? AIR_CC_SLE : AIR_CC_ULE;
       else return "unknown setp comparison";
     } else {
-      static const struct { const char *s; AirOp op; } ops[] = {
-        {"add",AIR_ADD},{"sub",AIR_SUB},{"mul",AIR_MUL},
-        {"and",AIR_AND},{"or",AIR_OR},{"xor",AIR_XOR},
+      /* Text aliases select existing semantic opcodes, never backend policy. */
+      static const struct { const char *s; AirOp integer, fp; } ops[] = {
+        {"add",AIR_ADD,AIR_FADD},{"sub",AIR_SUB,AIR_FSUB},{"mul",AIR_MUL,AIR_FMUL},
+        {"and",AIR_AND,AIR_OP_COUNT},{"or",AIR_OR,AIR_OP_COUNT},{"xor",AIR_XOR,AIR_OP_COUNT},
       };
       unsigned i = 0;
       while (i < AIR_ARRAY_COUNT(ops) && !word(w[0],ops[i].s)) i++;
       if (i == AIR_ARRAY_COUNT(ops)) return "unknown instruction";
       if (t == AIR_BOOL && i < 3) return "predicates support only bitwise operations";
-      v.op = ops[i].op;
+      v.op = air_is_float_type(t) ? ops[i].fp : ops[i].integer;
+      if (v.op == AIR_OP_COUNT) return "instruction does not accept floating operands";
     }
     result = add_value(p,v);
     if (result == NO_VALUE) return "too many values";
