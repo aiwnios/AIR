@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #undef NDEBUG
 #include "air/air.h"
+#include "air/block_licm.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -265,7 +266,62 @@ static void atomic_cas(void) {
 }
 #endif
 
+/* A switch latch counts iterations; bootstrap LICM can hoist the frame load
+ * plus add despite the bounded memory write at another offset. Compare the
+ * generated functions, including the zero-trip entry. */
+static void licm_switch_mem(int overlap, int unsafe_div) {
+  uint8_t abi[3]={0};
+  AirValue v[]={
+    ARG(0),SET(0,0),IMM(0),SET(1,2),V(FRAME_ADDR,0,0,(uint64_t)-8,0),
+    ARG(1),V(STORE,4,5,0,8),ALU(ZERO,0,0),
+    V(FRAME_ADDR,0,0,(uint64_t)-16,0),V(MEMSET_SMALL,8,0,4,37),
+    V(FRAME_ADDR,0,0,(uint64_t)-8,0),V(LOAD,10,0,0,8),IMM(7),ALU(ADD,11,12),
+    GET(1),ALU(ADD,14,13),SET(1,15),GET(0),IMM(1),ALU(SUB,17,18),SET(0,19),
+    GET(1)
+  };
+  if(overlap) v[8].imm=(uint64_t)-12,v[9].imm=5; /* One byte overlaps. */
+  if(unsafe_div) v[12].imm=0,v[13].op=AIR_UDIV;
+  AirBlock b[]={B(0,8,JNZ,7,2),B(8,21,SWITCH,19,0),B(21,22,RET,21,0)};
+  AirSwitch sw={.count=1,.default_block=1};
+  AirSwitchCase key={.key=0,.block=2};
+  AirVar slots[2]={{.type=AIR_U64},{.type=AIR_U64}};
+  AirFunction f={.nv=N(v),.vcap=N(v),.v=malloc(sizeof v),.block=b,.nb=N(b),
+    .argc=3,.param_f64=abi,.nvars=N(slots),.varcap=N(slots),.vars=malloc(sizeof slots),
+    .frame_size=16,.nswitches=1,.switches=&sw,.nswitch_cases=1,.switch_cases=&key};
+  assert(f.v && f.vars);
+  memcpy(f.v,v,sizeof v); memcpy(f.vars,slots,sizeof slots);
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a));
+  const size_t orig_nv=f.nv;
+  for(unsigned phase=0;phase<2;phase++) {
+    if(phase) {
+      int want=!overlap && !unsafe_div;
+      assert(air_licm(&f,&a,2)==want);
+      assert(air_valid(&f));
+      if(want) assert(f.nv>orig_nv && f.v[b[0].end-1].op==AIR_VSET);
+    }
+    for(AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_RV64;t++) {
+      if(!native_target(t)) continue;
+      AirMachineCode code={0};
+      assert(air_compile_copy(t,&f,&code));
+#if defined(__linux__)
+      void *p=map_code(code);
+      for(unsigned j=0;j<130;j++) {
+        unsigned n=unsafe_div?0:j%65;
+        uint64_t x=j*UINT64_C(0x9e3779b97f4a7c15)+5;
+        uint64_t y=overlap?(x&~UINT64_C(255))|37:x;
+        assert(run(p,t,n,x,0)==n*(y+7));
+      }
+      assert(!munmap(p,code.size));
+#endif
+      air_machine_code_dispose(&code);
+    }
+  }
+  free(a.last); free(a.reg); free(a.spill); free(f.v); free(f.vars);
+}
+
 int main(void) {
+  licm_switch_mem(0,0); licm_switch_mem(1,0); licm_switch_mem(0,1);
   loop(0);
   loop(1);
   for (unsigned i=0;i<4;i++)

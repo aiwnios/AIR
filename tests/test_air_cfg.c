@@ -368,7 +368,54 @@ static void check_random_cfgs(void) {
   }
 }
 
+static void check_licm_memory_guards(void) {
+  AirValue v[]={{.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},{.op=AIR_IMM},
+                {.op=AIR_MEMCPY_SMALL,.a=1,.b=0,.imm=8},{.op=AIR_IMM}};
+  unsigned last[]={3,3,3,5};
+  AirBlock b={.end=4,.exit=AIR_RET,.result=3};
+  AirCall c={.is_short=1,.nargs=1};
+  AirCallArg arg={.val=0};
+  AirFunction f={.v=v,.nv=4,.block=&b,.nb=1,.calls=&c,.call_args=&arg};
+  AirAllocation a={.last=last};
+  assert(air_licm_frame_is_private(&f,&a)); /* Read the slot as memcpy source. */
+  v[2].a=0; v[2].b=1;
+  assert(air_licm_frame_is_private(&f,&a)); /* Writes are tracked separately. */
+  last[2]=4;
+  assert(!air_licm_frame_is_private(&f,&a)); /* No assumption on returned pointer. */
+  v[2].op=AIR_MEMCMP_SMALL;
+  assert(air_licm_frame_is_private(&f,&a)); /* Integer compare result may escape. */
+  v[2].imm=129;
+  assert(!air_licm_frame_is_private(&f,&a));
+  v[2]=(AirValue){.op=AIR_STORE,.a=1,.b=0,.aux=8};
+  assert(!air_licm_frame_is_private(&f,&a)); /* The address is stored as data. */
+  v[2]=(AirValue){.op=AIR_CALL};
+  assert(!air_licm_frame_is_private(&f,&a));
+  c.nargs=0; c.has_vargc_val=1; c.vargc_val=0;
+  assert(!air_licm_frame_is_private(&f,&a));
+  c.has_vargc_val=0; c.is_short=0;
+  assert(!air_licm_frame_is_private(&f,&a));
+  v[2]=(AirValue){.op=AIR_ATOMIC_RMW,.a=0,.b=1,.aux=8};
+  assert(!air_licm_frame_is_private(&f,&a));
+  v[2].op=AIR_V128_BIN_MEM; v[2].c=1;
+  assert(!air_licm_frame_is_private(&f,&a));
+  v[2].op=AIR_NOP; b.result=0;
+  assert(!air_licm_frame_is_private(&f,&a));
+  AirValue div={.op=AIR_SDIV,.b=1,.type=AIR_I8};
+  v[1].imm=256; assert(air_licm_cost(&f,&div,2)<0);
+  v[1].imm=255; assert(air_licm_cost(&f,&div,2)<0);
+  v[1].imm=3; assert(air_licm_cost(&f,&div,2)>0);
+
+  /* Refuse huge inputs before walking metadata or constructing a CFG. */
+  f.nb=3; f.ncall_args=10000;
+  assert(!air_licm(&f,&a,3));
+  f.nb=3; f.ncall_args=0; f.nswitches=1; f.nswitch_cases=10000;
+  assert(!air_licm(&f,&a,3));
+  f.nswitch_cases=1; f.nv=AIR_LICM_VALUES+1;
+  assert(!air_licm(&f,&a,3));
+}
+
 int main(void) {
+  check_licm_memory_guards();
   check_diamond();
   check_nested_loops();
   check_layout_order();

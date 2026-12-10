@@ -222,6 +222,14 @@ exist. It uses a cycle-only DFS that stops at the first backedge and stays
 conservative for large CFGs, raw assembly, or unknown successors. LICM
 continues to use the full dominator and natural-loop analysis.
 
+Bootstrap LICM levels 2 and 3 include loops with direct switch edges. They can
+move a single integer operation if it eliminates a repeated load from an
+initialized private frame slot. Bounded `memset` and `memcpy` writes kill
+overlapping byte ranges; a `memcpy` source or either `memcmp` operand does not
+write the frame. An escaped frame address, an untrusted call inside the loop,
+or an unproven divisor still prevents speculative frame reads or division.
+The default JIT does not invoke LICM.
+
 ### Frame load forwarding
 
 The native optimizer tracks integer values in bounded frame byte ranges within

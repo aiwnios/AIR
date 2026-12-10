@@ -26,25 +26,56 @@ static inline unsigned air_licm_frame_slot(const AirLicmSlot *slots,
   return n;
 }
 
+/* Direct, bounded memory intrinsics consume addresses synchronously and never
+ * expose them. A pointer used as data, returned, passed to a call, or used
+ * for variable-offset arithmetic still disables frame speculation. Do not
+ * infer object boundaries merely from disjoint frame address constants. */
+static int air_licm_frame_is_private(const AirFunction *f, const AirAllocation *a) {
+  for (unsigned i = 0; i < f->nv; ++i) {
+    if (!a->last[i]) continue;
+    const AirValue *v = &f->v[i];
+    int n = air_arity(v->op);
+    if (v->op == AIR_CALL) {
+      const AirCall *c = &f->calls[v->aux];
+      if ((!c->is_short && f->v[v->a].op == AIR_FRAME_ADDR) ||
+          (c->has_vargc_val && f->v[c->vargc_val].op == AIR_FRAME_ADDR)) return 0;
+      for (unsigned j = 0; j < c->nargs; j++)
+        if (f->v[f->call_args[c->arg_start + j].val].op == AIR_FRAME_ADDR) return 0;
+    }
+    int bounded = (v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
+                   v->op == AIR_MEMCMP_SMALL) && v->imm && v->imm <= 128 &&
+                  (v->op == AIR_MEMCMP_SMALL || a->last[i] == i + 1);
+    if (n >= 1 && f->v[v->a].op == AIR_FRAME_ADDR &&
+        v->op != AIR_LOAD && v->op != AIR_STORE && !bounded) return 0;
+    if (n >= 2 && f->v[v->b].op == AIR_FRAME_ADDR &&
+        !(bounded && (v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMCMP_SMALL))) return 0;
+    if (n == 3 && f->v[v->c].op == AIR_FRAME_ADDR) return 0;
+  }
+  for (unsigned k = 0; k < f->nb; k++)
+    if (air_exit_has_value(f->block[k].exit) &&
+        f->v[f->block[k].result].op == AIR_FRAME_ADDR) return 0;
+  return 1;
+}
+
 /* In aggressive mode consider each candidate load separately. A narrow or
  * unaligned access elsewhere needn't invalidate every stack slot. The proof
  * still rejects any escaping frame address, and overlapping stores kill the
  * individual candidate even when the widths differ. */
 static unsigned air_licm_slots(const AirFunction *f, AirAllocation *a,
                                 AirLicmSlot *slots, unsigned level) {
-  air_fold_frame_addresses(f, a);
   if (level < 2) {
+    air_fold_frame_addresses(f, a);
     AirScalarFrameSlot scalar[AIR_LICM_SLOTS];
     unsigned n = air_collect_scalar_frame_slots(f, a, scalar, AIR_LICM_SLOTS, 1);
     for (unsigned i = 0; i < n; i++)
       slots[i] = (AirLicmSlot){scalar[i].offset, 8};
     return n;
   }
+  if (!air_licm_frame_is_private(f, a)) return 0;
   unsigned count = 0;
   for (unsigned i = 0; i < f->nv; i++) {
     if (!a->last[i]) continue;
     const AirValue *v = &f->v[i];
-    if (v->op == AIR_FRAME_ADDR && a->spill[i] != AIR_FRAME_FOLDED) return 0;
     if (count == AIR_LICM_SLOTS || v->op != AIR_LOAD ||
         f->v[v->a].op != AIR_FRAME_ADDR || air_is_float_type(v->type)) continue;
     unsigned width = v->aux & 15;
@@ -75,8 +106,11 @@ static inline int air_licm_cost(const AirFunction *f, const AirValue *v,
     if (level < 2) return -1;
     const AirValue *d = &f->v[v->b];
     int signed_op = v->op == AIR_SDIV || v->op == AIR_SMOD;
-    return d->op == AIR_IMM && d->imm && (!signed_op || d->imm != UINT64_MAX)
-        ? 4 : -1;
+    unsigned bits = air_int_width(v->type);
+    if (!bits || d->op != AIR_IMM) return -1;
+    uint64_t mask = UINT64_MAX >> (64 - bits);
+    uint64_t divisor = d->imm & mask;
+    return divisor && (!signed_op || divisor != mask) ? 4 : -1;
   }
   default: return -1;
   }
@@ -227,15 +261,22 @@ static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
 static __attribute__((noinline)) int air_licm(AirFunction *f, AirAllocation *a,
                                               unsigned level) {
   if (f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_LICM_VALUES ||
-      f->nvars > AIR_LICM_VALUES || (level < 2 && f->ncalls) ||
-      f->npins || f->nasms || f->nswitches ||
+      f->nvars > AIR_LICM_VALUES || f->ncall_args > 2 * AIR_LICM_VALUES ||
+      (level < 2 && f->ncalls) ||
+      f->npins || f->nasms || (f->nswitches && (level < 2 || f->nswitch_cases > AIR_LICM_VALUES)) ||
       f->bc_fail_fn) return 0;
   int back = 0;
+  unsigned switch_budget = AIR_LICM_VALUES;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
-      back = 1;
-      break;
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) back = 1;
+    if (b->exit == AIR_SWITCH) {
+      /* Several terminators can reuse the same case array. Bound CFG work by
+       * actual traversals, not only the number of stored cases. */
+      unsigned count = f->switches[b->target].count;
+      if (count > switch_budget) return 0;
+      switch_budget -= count;
+      back = 1; /* Let CFG distinguish a switch backedge from an acyclic one. */
     }
   }
   if (!back) return 0;
@@ -270,9 +311,10 @@ static __attribute__((noinline)) int air_licm(AirFunction *f, AirAllocation *a,
           if (level >= 3 && f->calls[v->aux].frame_read_only) read_only_calls++;
           else modified = UINT32_MAX;
         }
-        if (ns && v->op == AIR_STORE && f->v[v->a].op == AIR_FRAME_ADDR) {
+        if (ns && (v->op == AIR_STORE || v->op == AIR_MEMCPY_SMALL ||
+                   v->op == AIR_MEMSET_SMALL) && f->v[v->a].op == AIR_FRAME_ADDR) {
           int64_t off = (int64_t)f->v[v->a].imm;
-          unsigned width = v->aux & 15;
+          unsigned width = v->op == AIR_STORE ? v->aux & 15 : (unsigned)v->imm;
           for (unsigned slot = 0; slot < ns; slot++) {
             int64_t base = slots[slot].offset;
             if (inside) {
@@ -282,7 +324,7 @@ static __attribute__((noinline)) int air_licm(AirFunction *f, AirAllocation *a,
                 modified |= 1u << slot;
             } else if (off <= base && width >= slots[slot].width &&
                        (uint64_t)base - (uint64_t)off <= width - slots[slot].width &&
-                       (base < 0 || (k == 0 && f->v[v->b].op == AIR_ARG))) {
+                       (base < 0 || (v->op == AIR_STORE && k == 0 && f->v[v->b].op == AIR_ARG))) {
               initialized |= 1u << slot;
             }
           }
@@ -302,7 +344,7 @@ static __attribute__((noinline)) int air_licm(AirFunction *f, AirAllocation *a,
                         .nslots = ns, .stable_frame = initialized & ~modified,
                         .start = b->start, .level = level, .budget = 3 * AIR_LICM_NODES};
         if (air_licm_collect(&e, i) && e.reads &&
-            (e.cost >= 2 || (level >= 3 && e.frame_reads && read_only_calls))) {
+            (e.cost >= 2 || (level >= 2 && e.frame_reads))) {
           if (!air_licm_rewrite(f, pre, body, &e)) return 0;
           return read_only_calls && e.frame_reads ? 2 : 1;
         }
