@@ -92,6 +92,39 @@ ret 3
     assert.throws(() => vec.run(1n,65522n,23n), WebAssembly.RuntimeError);
     assert.deepEqual([...mem],before);
   }
+  const high = emit(`air 3
+fn f u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = umulhi u64 0 1 0 0 0
+ret 2
+`).run;
+  const edge = [0n, 1n, 0xffffffffn, 0x100000000n, 0x8000000000000000n, 0xffffffffffffffffn];
+  function checkMul(a,b) { assert.equal(BigInt.asUintN(64,high(a,b)),(a*b)>>32n>>32n); }
+  for (const a of edge) for (const b of edge) checkMul(a,b);
+  let seed = 0x5c324bbn;
+  function next() { seed=BigInt.asUintN(64,seed*6364136223846793005n+1n); return seed; }
+  for (let i=0;i<10000;i++) checkMul(next(),next());
+  for (const count of [1,2,3,4,7,8,15,16,31,64,127,128]) {
+    const cmp = emit(`air 3
+fn f u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = memcmp_small u64 0 1 0 0 ${count}
+ret 2
+`);
+    const m = new Uint8Array(cmp.memory.buffer);
+    for (let i=0;i<count;i++) m[17+i]=m[257+i]=(i*97+53)&255;
+    assert.equal(cmp.run(17n,257n),0n);
+    for (let i=0;i<count;i++) {
+      m[257+i]^=255;
+      assert.equal(cmp.run(17n,257n),1n);
+      m[257+i]^=255;
+    }
+    assert.throws(() => cmp.run(17n,65537n-BigInt(count)),WebAssembly.RuntimeError);
+  }
   const rounding = emit(`air 3
 fn f f64 f32 f32
 block 0

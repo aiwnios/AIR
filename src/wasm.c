@@ -71,9 +71,28 @@ static void address(Wasm *w,unsigned id,int memory64) {
   if (!memory64) put(w,0xa7); /* i32.wrap_i64 */
 }
 
+/* 64x64 unsigned product, using four 32x32 products. Keep the low carry
+ * instead of converting through f64 or calling a runtime helper. */
+static void half(Wasm *w,unsigned id,int high) {
+  local(w,0x20,id);
+  iconst(w,0x42,high ? 32 : UINT32_MAX);
+  put(w,high ? 0x88 : 0x83);
+}
+static void mulhi(Wasm *w,unsigned a,unsigned b,unsigned scratch) {
+  half(w,a,0); half(w,b,0); put(w,0x7e);
+  iconst(w,0x42,32); put(w,0x88);
+  half(w,a,1); half(w,b,0); put(w,0x7e); put(w,0x7c);
+  local(w,0x21,scratch); /* t = a_hi*b_lo + ((a_lo*b_lo)>>32) */
+
+  half(w,a,1); half(w,b,1); put(w,0x7e);
+  half(w,scratch,1); put(w,0x7c);
+  half(w,a,0); half(w,b,1); put(w,0x7e);
+  half(w,scratch,0); put(w,0x7c);
+  iconst(w,0x42,32); put(w,0x88); put(w,0x7c);
+}
 #define GET(j) local(w,0x20,base+(j))
 static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
-                      const uint8_t *pt,int memory64) {
+                      const uint8_t *pt,int memory64,unsigned scratch) {
   const AirValue *v=&f->v[i];
   unsigned t=wt(v->type), op=0, arity=0;
   unsigned a=air_arity(v->op)>0 ? wt(f->v[v->a].type) : W_I64;
@@ -142,6 +161,24 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     if (store) GET(v->b);
     put(w,op); put(w,0); put(w,0);  /* unaligned, offset zero */
     if (store) return 1;
+    break;
+  }
+  case AIR_UMULHI:
+    if (a!=W_I64 || b!=W_I64 || t!=W_I64) return 0;
+    mulhi(w,base+v->a,base+v->b,scratch); break;
+  case AIR_MEMCMP_SMALL: {
+    if (a!=W_I64 || b!=W_I64 || t!=W_I64 || !v->imm || v->imm>128) return 0;
+    iconst(w,0x42,0);
+    for (unsigned j=0;j<v->imm;) {
+      unsigned rem=(unsigned)v->imm-j;
+      unsigned width=rem>=8?8:rem>=4?4:rem>=2?2:1;
+      unsigned op=memop(0,width,W_I64);
+      address(w,base+v->a,memory64); put(w,op); put(w,0); uleb(w,j);
+      address(w,base+v->b,memory64); put(w,op); put(w,0); uleb(w,j);
+      put(w,0x85); put(w,0x84); /* accumulate all differing bits */
+      j+=width;
+    }
+    put(w,0x50); put(w,0x45); put(w,0xad);
     break;
   }
   case AIR_V128_BIN_MEM: {
@@ -218,10 +255,12 @@ int air_compile_wasm(int memory64, AirFunction *f, AirMachineCode *out, AirCompi
   if (!pt) return air_compile_fail(error,"cannot allocate wasm signature",0);
   const char *why="unsupported wasm operation or type";
   unsigned line=0, rt=0;
+  int need_mulhi=0;
   Wasm w={0};
   AirAllocation alloc={0};
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
+    if (v->op==AIR_UMULHI) need_mulhi=1;
     if (v->op!=AIR_ARG) continue;
     unsigned t=wt(v->type);
     if ((pt[v->imm] && pt[v->imm]!=t) || ((t!=W_I64)!=!!f->param_f64[v->imm])) {
@@ -259,10 +298,11 @@ int air_compile_wasm(int memory64, AirFunction *f, AirMachineCode *out, AirCompi
   mark=section(&w,10); put(&w,1);
   size_t body=size_mark(&w);
   unsigned pc=f->argc+f->nvars+f->nv, base=f->argc+f->nvars;
-  uleb(&w,f->nvars+f->nv+1);
+  uleb(&w,f->nvars+f->nv+1+(unsigned)need_mulhi);
   for (unsigned i=0;i<f->nvars;i++) { put(&w,1); put(&w,wt(f->vars[i].type)); }
   for (unsigned i=0;i<f->nv;i++) { put(&w,1); put(&w,wt(f->v[i].type)); }
   put(&w,1); put(&w,W_I32);
+  if (need_mulhi) { put(&w,1); put(&w,W_I64); }
   int dispatch=f->nb>1 || f->block[0].exit==AIR_JMP;
   if (dispatch) {
     put(&w,0x03); put(&w,0x40); /* loop with i32 pc, initially zero */
@@ -274,7 +314,7 @@ int air_compile_wasm(int memory64, AirFunction *f, AirMachineCode *out, AirCompi
     const AirBlock *b=&f->block[k];
     if (dispatch) put(&w,0x0b); /* expose the next br_table case */
     for (unsigned i=b->start;i<b->end;i++) if (alloc.last[i] &&
-          !emit_value(&w,f,i,base,pt,memory64)) { line=(unsigned)f->v[i].line; goto fail; }
+          !emit_value(&w,f,i,base,pt,memory64,pc+1)) { line=(unsigned)f->v[i].line; goto fail; }
     switch (b->exit) {
     case AIR_RET:
       local(&w,0x20,base+b->result); put(&w,0x0f); break;

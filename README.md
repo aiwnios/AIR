@@ -156,3 +156,6 @@ a memory64-capable Node with `ctest -R wasm64`.
 values and the exported scalar ABI stay i64. An address above 0xffffffff
 traps rather than wrapping. Both Wasm targets lower existing small copy and
 fill intrinsics to `memory.copy` and `memory.fill`.
+The Wasm targets also implement unsigned high multiply with integer limbs and
+`memcmp_small` with bounded loads. Like the native opcode, the latter returns
+0 for equal bytes and 1 for unequal bytes, not a C `memcmp` ordering result.
