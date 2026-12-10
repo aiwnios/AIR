@@ -255,10 +255,19 @@ static void call_runtime(Wasm *w,const AirFunction *f,const AirCall *call,
   put(w,0x0b);
 }
 
+/* An activation with a try site always has a distinct reserved frame
+ * while it calls another activation. Tag its frame base so it cannot
+ * collide with MIR's plain pad-address cookie or a different task. */
+static void try_cookie(Wasm *w,unsigned top,unsigned size) {
+  local(w,0x20,top);
+  iconst(w,0x42,size); put(w,0x7d);
+  iconst(w,0x42,UINT64_C(1)<<63); put(w,0x84);
+}
+
 #define GET(j) local(w,0x20,base+(j))
 static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
                       const uint8_t *pt,int memory64,int aux,unsigned scratch,unsigned frame_top,
-                      unsigned frame_cell,const WasmCalls *calls,AirRelocs *pending) {
+                      unsigned frame_cell,const WasmCalls *calls,unsigned try_target,AirRelocs *pending) {
   const AirValue *v=&f->v[i];
   unsigned t=wt(v->type), op=0, arity=0;
   unsigned a=air_arity(v->op)>0 ? wt(f->v[v->a].type) : W_I64;
@@ -343,6 +352,21 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     for (unsigned j=0;j<9;j++) put(w,0x80);
     put(w,0);
     break;
+  case AIR_WASM_TRY:
+    if (!calls->opt || a!=W_I64 || t!=W_I64 ||
+        frame_top==UINT_MAX || try_target==UINT_MAX) return 0;
+    GET(v->a); try_cookie(w,frame_top,(unsigned)f->frame_size);
+    put(w,0x37); put(w,3); put(w,0); /* pad[0]: activation cookie */
+    GET(v->a); iconst(w,0x42,try_target);
+    put(w,0x37); put(w,3); put(w,8); /* pad[1]: catch block */
+    iconst(w,0x42,0);
+    break;
+  case AIR_WASM_LONGJMP:
+    if (!calls->opt || a!=W_I64 || t!=W_I64) return 0;
+    GET(v->a); put(w,0x29); put(w,3); put(w,0);
+    GET(v->a); put(w,0x29); put(w,3); put(w,8);
+    put(w,0x08); put(w,0); /* throw the shared HolyC tag */
+    return 1;
   case AIR_CALL: {
     if (!aux || a!=W_I64) return 0;
     const AirCall *call=&f->calls[v->aux];
@@ -666,7 +690,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   const char *why="unsupported wasm operation or type";
   unsigned line=0, rt=0;
   unsigned scratch_count=0;
-  int framed=0, shared=0;
+  int framed=0, shared=0, has_try=0, needs_tag=0;
   Wasm w={0};
   AirAllocation alloc={0};
   AirRelocs pending={0};
@@ -677,6 +701,8 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     if (v->op==AIR_ATOMIC_CAS || v->op==AIR_ATOMIC_RMW ||
         (v->op==AIR_BITOP && (v->aux&1) && (v->aux>>1))) shared=1;
     if (v->op==AIR_FRAME_ADDR) framed=1;
+    if (v->op==AIR_WASM_TRY) { has_try=1; needs_tag=1; }
+    if (v->op==AIR_WASM_LONGJMP) needs_tag=1;
     if (v->op==AIR_CALL) {
       const AirCall *c=&f->calls[v->aux];
       unsigned t=wt(v->type);
@@ -691,6 +717,13 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       why="inconsistent wasm argument type"; line=(unsigned)v->line; goto fail;
     }
     pt[v->imm]=(uint8_t)t;
+  }
+  if (needs_tag && !poll) {
+    why="HolyC exceptions require the Wasm runtime profile"; goto fail;
+  }
+  if (has_try && !framed) {
+    framed=1;
+    if (f->frame_size<16) f->frame_size=16;
   }
   if (framed) {
     if (!aux || (!poll && f->ncalls) || f->frame_size<=0 || f->frame_size>1024*1024 ||
@@ -746,9 +779,11 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     }
   }
 
-  int dispatch=0;
+  int dispatch=has_try;
   for (unsigned k=0;k<f->nb && !dispatch;k++) dispatch=backedge(f,k);
-  int polling=!bundle && poll && dispatch;
+  int polling=0;
+  if (!bundle && poll)
+    for (unsigned k=0;k<f->nb && !polling;k++) polling=backedge(f,k);
   if (polling && (!poll->flag || !poll->check || !poll->yield)) {
     why="missing wasm JIT poll bindings"; goto fail;
   }
@@ -763,12 +798,14 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   if (host_calls) calls.host=import_fns++;
   if (bundle) calls=(WasmCalls){.opt=poll,.jit=4,.host=0,.suspend=UINT_MAX,.indirect_type=1};
   unsigned nargs=aux?AIWN_AUX_ARGC:f->argc;
+  unsigned tag_type=2+(unsigned)framed+(unsigned)host_sig;
+  unsigned catch_type=bundle?4:tag_type+1;
   size_t mark=0, body=0;
   if (!bundle) {
     const uint8_t header[]={0,0x61,0x73,0x6d,1,0,0,0};
     for (unsigned i=0;i<sizeof header;i++) put(&w,header[i]);
     mark=section(&w,1);
-    put(&w,aux?2+(unsigned)framed+(unsigned)host_sig:1); put(&w,0x60);
+    put(&w,aux?tag_type+(unsigned)needs_tag+(unsigned)has_try:1); put(&w,0x60);
     uleb(&w,nargs);
     for (unsigned i=0;i<nargs;i++) put(&w,aux?W_I64:pt[i]);
     put(&w,1); put(&w,aux?W_I64:rt);
@@ -779,9 +816,15 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       for (unsigned i=0;i<2+AIWN_AUX_ARGC;i++) put(&w,W_I64);
       put(&w,1); put(&w,W_I64);
     }
+    if (needs_tag) {
+      put(&w,0x60); put(&w,2); put(&w,W_I64); put(&w,W_I64); put(&w,0);
+    }
+    if (has_try) {
+      put(&w,0x60); put(&w,0); put(&w,3); put(&w,W_I64); put(&w,W_I64); put(&w,0x69);
+    }
     size_finish(&w,mark);
     if (aux) {
-      mark=section(&w,2); put(&w,4+import_fns);
+      mark=section(&w,2); put(&w,4+import_fns+(unsigned)needs_tag);
       if (framed) { aiwn_import(&w,"__aiwn_frame_cell",0); put(&w,2); }
       if (suspending) { aiwn_import(&w,"__aiwn_ffi_suspend",0); put(&w,2+(unsigned)framed); }
       if (jit_calls) { aiwn_import(&w,"__aiwn_jit_call",0); put(&w,2+(unsigned)framed); }
@@ -794,6 +837,9 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       put(&w,0x70); put(&w,4); put(&w,1);
       aiwn_import(&w,"__aiwn_table_index",3);
       put(&w,W_I32); put(&w,0);
+      if (needs_tag) {
+        aiwn_import(&w,"__aiwn_exn_tag",4); put(&w,0); put(&w,tag_type);
+      }
       size_finish(&w,mark);
     }
     mark=section(&w,3); put(&w,aux?2:1); put(&w,0);
@@ -825,15 +871,26 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   unsigned scratch=pc+(unsigned)dispatch;
   unsigned top=framed?scratch+scratch_count:UINT_MAX;
   unsigned cell=framed && poll ? top+1 : UINT_MAX;
+  unsigned cookie=has_try?cell+1:UINT_MAX, resume=cookie+1, exn=resume+1;
   uleb(&w,f->nvars+f->nv+(unsigned)dispatch+scratch_count+(unsigned)framed+
-       (cell!=UINT_MAX));
+       (cell!=UINT_MAX)+(has_try?3:0));
   for (unsigned i=0;i<f->nvars;i++) { put(&w,1); put(&w,wt(f->vars[i].type)); }
   for (unsigned i=0;i<f->nv;i++) { put(&w,1); put(&w,wt(f->v[i].type)); }
   if (dispatch) { put(&w,1); put(&w,W_I32); }
   for (unsigned j=0;j<scratch_count;j++) { put(&w,1); put(&w,W_I64); }
   if (framed) { put(&w,1); put(&w,W_I64); }
   if (cell!=UINT_MAX) { put(&w,1); put(&w,W_I64); }
+  if (has_try) {
+    for (unsigned j=0;j<2;j++) { put(&w,1); put(&w,W_I64); }
+    put(&w,1); put(&w,0x69);
+  }
   if (framed) leaf_frame(&w,top,(unsigned)f->frame_size,cell,poll!=NULL,bundle?3:0);
+  if (has_try) {
+    put(&w,0x03); put(&w,0x40); /* exception reentry */
+    put(&w,0x02); put(&w,catch_type);
+    put(&w,0x1f); put(&w,0x40);
+    put(&w,1); put(&w,1); put(&w,0); put(&w,0); /* catch_ref tag 0 -> block */
+  }
   if (dispatch) {
     put(&w,0x03); put(&w,0x40); /* loop with i32 pc, initially zero */
     for (unsigned i=0;i<=f->nb;i++) { put(&w,0x02); put(&w,0x40); }
@@ -845,8 +902,19 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
     if (dispatch) put(&w,0x0b); /* expose the next br_table case */
-    for (unsigned i=b->start;i<b->end;i++) if (alloc.last[i] &&
-          !emit_value(&w,f,i,base,pt,memory64,aux,scratch,top,cell,&calls,&pending)) { line=(unsigned)f->v[i].line; goto fail; }
+    for (unsigned i=b->start;i<b->end;i++) {
+      if (!alloc.last[i]) continue;
+      unsigned target=UINT_MAX;
+      if (f->v[i].op==AIR_WASM_TRY) {
+        if (b->exit!=AIR_JNZ || b->result!=i || alloc.last[i]!=b->end+1) {
+          why="noncanonical HolyC setjmp use"; line=(unsigned)f->v[i].line; goto fail;
+        }
+        target=b->target;
+      }
+      if (!emit_value(&w,f,i,base,pt,memory64,aux,scratch,top,cell,&calls,target,&pending)) {
+        line=(unsigned)f->v[i].line; goto fail;
+      }
+    }
     if (polling && backedge(f,k))
       poll_backedge(&w,poll,calls.suspend,top,cell,(unsigned)f->frame_size);
     switch (b->exit) {
@@ -885,6 +953,26 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     if (!dispatch && k+1<f->nb) put(&w,0x0b);
   }
   if (dispatch) { put(&w,0x0b); put(&w,0); put(&w,0x0b); put(&w,0); }
+  if (has_try) {
+    put(&w,0x0b); put(&w,0); put(&w,0x0b); /* try_table, unreachable, caught */
+    local(&w,0x21,exn); local(&w,0x21,resume); local(&w,0x21,cookie);
+    local(&w,0x20,cookie); try_cookie(&w,top,(unsigned)f->frame_size); put(&w,0x51);
+    put(&w,0x04); put(&w,0x40);
+    unsigned n=0;
+    for (unsigned k=0;k<f->nb;k++) {
+      const AirBlock *b=&f->block[k];
+      if (b->exit!=AIR_JNZ || f->v[b->result].op!=AIR_WASM_TRY) continue;
+      local(&w,0x20,resume); iconst(&w,0x42,b->target); put(&w,0x51);
+      if (n++) put(&w,0x72);
+    }
+    if (!n) iconst(&w,0x41,0);
+    put(&w,0x04); put(&w,0x40);
+    local(&w,0x20,resume); put(&w,0xa7); local(&w,0x21,pc);
+    local(&w,0x0c,2); /* back to exception reentry */
+    put(&w,0x0b); put(&w,0x0b);
+    local(&w,0x20,exn); put(&w,0x0a); /* rethrow */
+    put(&w,0x0b); put(&w,0);
+  }
   put(&w,0x0b);
   if (!bundle) {
     size_finish(&w,body);

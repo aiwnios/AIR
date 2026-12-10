@@ -233,6 +233,18 @@ ret 3
     fast.setBigInt64(32,8192n,true);
     assert.throws(()=>run(call,6n,10n),WebAssembly.RuntimeError);
     assert.equal(fast.getBigInt64(32,true),8192n);
+    fast.setBigInt64(32,16384n,true);
+    const tryDst=join(dir,'try.wasm');
+    execFileSync(emitPoll,[tryDst,'try']);
+    const tryMod=new WebAssembly.Module(readFileSync(tryDst));
+    const exceptionTag=new WebAssembly.Tag({parameters:['i64','i64']});
+    const trial=new WebAssembly.Instance(tryMod,{env:{
+      memory,__aiwn_frame_cell:()=>cell,__indirect_function_table:table,
+      __aiwn_scratch:scratch,__aiwn_table_index:new WebAssembly.Global({value:'i32'},32),
+      __aiwn_exn_tag:exceptionTag,
+    }}).exports.run;
+    assert.equal(run(trial,112n),17n);
+    assert.equal(fast.getBigInt64(32,true),16384n);
   }
 } finally {
   rmSync(dir,{recursive:true,force:true});

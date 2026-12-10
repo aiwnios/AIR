@@ -1,6 +1,7 @@
 /* Generate an integrated Wasm64 loop for the Node polling/stack test. */
 #include "air/air.h"
 #include <stdio.h>
+#include <string.h>
 #define V(o,x,y,i,m) {.op=AIR_##o,.type=AIR_U64,.a=x,.b=y,.imm=i,.aux=m}
 int main(int argc,char **argv) {
   if(argc!=2 && argc!=3) return 1;
@@ -25,13 +26,25 @@ int main(int argc,char **argv) {
   AirCall call={.arg_start=0,.nargs=1};
   AirCallArg arg={.val=1};
   uint8_t call_abi[]={0,0};
-  if(argc==3)
+  if(argc==3 && !strcmp(argv[2],"call"))
     f=(AirFunction){.v=call_values,.nv=7,.block=&call_block,.nb=1,.argc=2,
          .param_f64=call_abi,.frame_size=16,.calls=&call,.ncalls=1,.call_args=&arg,.ncall_args=1};
+  AirValue try_values[]={
+    V(ARG,0,0,0,0),V(WASM_TRY,0,0,0,0),
+    V(ARG,0,0,0,0),V(WASM_LONGJMP,2,0,0,0),V(IMM,0,0,9,0),
+    V(IMM,0,0,17,0),
+  };
+  AirBlock try_blocks[]={
+    {.start=0,.end=2,.exit=AIR_JNZ,.result=1,.target=2},
+    {.start=2,.end=5,.exit=AIR_RET,.result=4},
+    {.start=5,.end=6,.exit=AIR_RET,.result=5},
+  };
+  if(argc==3 && !strcmp(argv[2],"try"))
+    f=(AirFunction){.v=try_values,.nv=6,.block=try_blocks,.nb=3,.argc=1,.param_f64=abi};
   AirMachineCode code={0};
   AirCompileError err={0};
   AirWasmJitOptions opt={.flag=48,.check=70,.yield=6};
-  if (argc==3) { opt.guest_base=25; opt.suspend[0]=7; }
+  if (argc==3 && !strcmp(argv[2],"call")) { opt.guest_base=25; opt.suspend[0]=7; }
   if(!air_compile_wasm_jit_runtime(&f,&code,NULL,&err,&opt)) {
     fprintf(stderr,"%s\n",err.message);
     return 1;

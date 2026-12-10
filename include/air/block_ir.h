@@ -57,6 +57,8 @@ static inline int air_arity(AirOp op) {
   case AIR_LOAD:
   case AIR_MEMSET_SMALL:
   case AIR_BOUNDS_CHECK:
+  case AIR_WASM_TRY:
+  case AIR_WASM_LONGJMP:
     return 1;
   case AIR_ADD:
   case AIR_SUB:
@@ -113,6 +115,8 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_MEMSET_SMALL:
   case AIR_V128_BIN_MEM:
   case AIR_BOUNDS_CHECK:
+  case AIR_WASM_TRY:
+  case AIR_WASM_LONGJMP:
   case AIR_CALL:
   case AIR_RAW_ASM:
   case AIR_SDIV:
