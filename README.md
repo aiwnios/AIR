@@ -168,7 +168,9 @@ traps rather than wrapping. Both Wasm targets lower existing small copy and
 fill intrinsics to `memory.copy` and `memory.fill`.
 The Wasm targets also implement unsigned high multiply with integer limbs and
 `memcmp_small` with bounded loads. Like the native opcode, the latter returns
-0 for equal bytes and 1 for unequal bytes, not a C `memcmp` ordering result.
+0 for equal bytes and 1 for unequal bytes, not a C `memcmp` ordering result. Standalone modules
+that contain atomic operations export shared memory. Integer RMW and CAS
+require naturally aligned addresses and use Wasm's atomic ordering.
 
 `wasm64-aux` targets the Aiwnios late-link module shape instead of exporting
 its own memory. It imports the shared memory64, scratch page, table64 and
@@ -177,8 +179,17 @@ and reports that slot through scratch. The function and fixed-signature
 indirect calls use the HolyC Wasm 16-word calling convention, including float
 bit patterns. `emit-reloc` supports absolute data references through a
 fixed 10-byte signed LEB128 `i64.const` relocation. Resolve these before
-instantiating the module. It supports task-local static frames for non-calling, non-suspending leaf functions. It does not yet support nested frames,
-foreign/suspending calls, or the Aiwnios compiler entry point.
+instantiating the module. The CLI profile only supports task-local
+static frames for non-calling, non-suspending leaf functions.
+
+For the Aiwnios JIT, `air_compile_wasm_jit` takes integer-legalized AIR
+and additionally supports backward-edge polling and calls to generated
+16-word table entries. The embedder must classify callees before using
+this API. The runtime supplies the suspending break-check and on-demand
+link imports. For framed functions, `__aiwn_frame_cell` returns the
+address of the task's cursor, with the arena's lower bound eight bytes
+before it. The emitter reserves and restores the frame around nested
+calls. This profile does not assemble an Aiwnios AOT bundle.
 
 ### Shared integer strength reduction
 
