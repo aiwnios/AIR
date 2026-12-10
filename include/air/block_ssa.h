@@ -7,7 +7,7 @@
 
 enum { AIR_SSA_LIMIT = 512, AIR_SSA_SLOTS = 24, AIR_SSA_BUDGET = 2048 };
 enum { AIR_SSA_UNSEEN, AIR_SSA_UNDEF, AIR_SSA_DEF_BASE };
-enum { AIR_SSA_PENDING, AIR_SSA_CONSTANT, AIR_SSA_VARYING };
+enum { AIR_SSA_PENDING, AIR_SSA_KNOWN, AIR_SSA_VARYING };
 
 typedef struct {
   uint64_t reachable, pred[AIR_CFG_MAX_BLOCKS], succ[AIR_CFG_MAX_BLOCKS];
@@ -19,10 +19,12 @@ typedef struct {
 } AirSsaNames;
 
 typedef struct {
-  uint64_t bits;
-  AirType type;
-  unsigned kind;
+  uint64_t imm;
+  int aux;
+  uint8_t kind, type, root; /* Keep the per-phi table compact. */
 } AirSsaFact;
+typedef char AirSsaFactEnumsFit[(AIR_OP_COUNT <= UINT8_MAX + 1 &&
+                                AIR_TYPE_COUNT <= UINT8_MAX + 1) ? 1 : -1];
 
 typedef struct {
   unsigned slots, phis, folds, dead;
@@ -49,7 +51,7 @@ static int air_ssa_edges(const AirFunction *f, AirSsaEdges *g) {
 /* access: 0 unrelated, 1 read, 2 definition. The source of a definition
  * stays an ordinary in-block AIR value. */
 static int air_ssa_names(const AirSsaEdges *g, const AirFunction *f,
-                         const uint8_t *access, AirSsaNames *s) {
+                         const uint8_t *access, AirSsaNames *s, int live_only) {
   unsigned tail[AIR_CFG_MAX_BLOCKS] = {0};
   uint64_t exposed = 0, killed = 0, done = g->reachable;
   memset(s, 0, sizeof *s);
@@ -76,6 +78,7 @@ static int air_ssa_names(const AirSsaEdges *g, const AirFunction *f,
     work |= add;
   }
 
+  if (live_only) return 1;
   work = g->reachable;
   unsigned phi_base = AIR_SSA_DEF_BASE + f->nv;
   unsigned budget = AIR_SSA_BUDGET;
@@ -113,8 +116,9 @@ static int air_ssa_names(const AirSsaEdges *g, const AirFunction *f,
 static AirSsaFact air_ssa_meet(AirSsaFact a, AirSsaFact b) {
   if (a.kind == AIR_SSA_PENDING) return b;
   if (b.kind == AIR_SSA_PENDING) return a;
-  if (a.kind == AIR_SSA_CONSTANT && b.kind == AIR_SSA_CONSTANT &&
-      a.bits == b.bits && a.type == b.type) return a;
+  if (a.kind == AIR_SSA_KNOWN && b.kind == AIR_SSA_KNOWN &&
+      a.imm == b.imm && a.type == b.type &&
+      a.root == b.root && a.aux == b.aux) return a;
   return (AirSsaFact){.kind = AIR_SSA_VARYING};
 }
 
@@ -125,10 +129,15 @@ static AirSsaFact air_ssa_fact(const AirFunction *f, unsigned name,
   if (at >= f->nv) return phi[at - f->nv];
   const AirValue *store = &f->v[at];
   const AirValue *src = &f->v[frame ? store->b : store->a];
-  if (src->op != AIR_IMM || src->type != store->type)
+  /* This is the address of the relocation slot, never the mutable value
+   * loaded from it. Its symbol id and addend must match at every join.
+   * Do not duplicate FRAME_ADDR here: even a directly foldable frame
+   * address regressed the SQLite workload on the AIR-built TinyCC. */
+  int address = !frame && src->op == AIR_DATA_ADDR;
+  if ((src->op != AIR_IMM && !address) || src->type != store->type)
     return (AirSsaFact){.kind = AIR_SSA_VARYING};
-  return (AirSsaFact){.kind = AIR_SSA_CONSTANT, .bits = src->imm,
-                      .type = src->type};
+  return (AirSsaFact){.kind = AIR_SSA_KNOWN, .imm = src->imm,
+                      .type = src->type, .root = src->op, .aux = address ? src->aux : 0};
 }
 
 static int air_ssa_phi_facts(const AirFunction *f, const AirSsaEdges *g,
@@ -155,11 +164,13 @@ static int air_ssa_phi_facts(const AirFunction *f, const AirSsaEdges *g,
 }
 
 static void air_ssa_slot(AirFunction *f, const AirSsaEdges *g, uint8_t *access,
-                         int frame, AirSsaStats *stats) {
+                         int frame, int private_local, const AirAllocation *a,
+                         AirSsaStats *stats) {
   AirSsaNames s;
-  if (!air_ssa_names(g, f, access, &s)) return;
+  if (!air_ssa_names(g, f, access, &s, 0)) return;
   AirSsaFact phi[AIR_CFG_MAX_BLOCKS] = {{0}};
   if (!air_ssa_phi_facts(f, g, &s, phi, frame)) return;
+  unsigned old_folds = stats->folds;
   stats->slots++;
   stats->phis += (unsigned)__builtin_popcountll(s.phis);
   uint64_t work = g->reachable;
@@ -171,9 +182,9 @@ static void air_ssa_slot(AirFunction *f, const AirSsaEdges *g, uint8_t *access,
       else if (access[i] == 1) {
         AirValue *v = &f->v[i];
         AirSsaFact fact = air_ssa_fact(f, name, phi, frame);
-        if (fact.kind == AIR_SSA_CONSTANT && fact.type == v->type) {
-          *v = (AirValue){.op = AIR_IMM, .type = v->type,
-                          .imm = fact.bits, .line = v->line};
+        if (fact.kind == AIR_SSA_KNOWN && fact.type == v->type) {
+          *v = (AirValue){.op = fact.root, .aux = fact.aux, .type = v->type,
+                          .imm = fact.imm, .line = v->line};
           access[i] = 0;
           stats->folds++;
         }
@@ -181,8 +192,13 @@ static void air_ssa_slot(AirFunction *f, const AirSsaEdges *g, uint8_t *access,
     }
   }
 
-  /* Frame stores remain untouched. Virtual slots are never addressable. */
-  if (frame || !air_ssa_names(g, f, access, &s)) return;
+  /* Only the private negative portion of the frame dies at return. Never
+   * drop a write to an incoming argument home. The caller has proved
+   * exact full-width accesses, a nonescaping frame and no calls. */
+  if (frame && !private_local) return;
+  /* Dead-store elimination needs live-in bits, not a second forward solve.
+   * If no read disappeared, the first solve's bits already apply. */
+  if (stats->folds != old_folds) air_ssa_names(g, f, access, &s, 1);
   work = g->reachable;
   while (work) {
     unsigned k = air_cfg_take(&work);
@@ -191,7 +207,7 @@ static void air_ssa_slot(AirFunction *f, const AirSsaEdges *g, uint8_t *access,
     for (unsigned i = b->end; i-- > b->start;) {
       if (access[i] == 1) needed = 1;
       else if (access[i] == 2) {
-        if (!needed) { f->v[i].op = AIR_NOP; stats->dead++; }
+        if (!needed && a->last[i] == i + 1) { f->v[i].op = AIR_NOP; stats->dead++; }
         needed = 0;
       }
     }
@@ -227,7 +243,8 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa(AirFunction *f,
   unsigned char reads[AIR_SSA_LIMIT] = {0}, writes[AIR_SSA_LIMIT] = {0};
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *v = &f->v[i];
-    if (v->op == AIR_LADDR) return stats;
+    if (v->op == AIR_LADDR || v->op == AIR_WASM_TRY ||
+        v->op == AIR_WASM_LONGJMP || v->op == AIR_WASM_AOT_YIELD) return stats;
     if (!a->last[i]) continue;
     if (v->op == AIR_VGET) reads[v->imm] = 1;
     else if (v->op == AIR_VSET) writes[v->imm] = 1;
@@ -242,7 +259,7 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa(AirFunction *f,
       if (f->v[i].op == AIR_VGET) access[i] = 1;
       if (f->v[i].op == AIR_VSET) access[i] = 2;
     }
-    air_ssa_slot(f, &g, access, 0, &stats);
+    air_ssa_slot(f, &g, access, 0, 0, a, &stats);
     left--;
   }
   if (stats.folds || stats.dead) air_ssa_compact_vars(f);
@@ -263,7 +280,9 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa(AirFunction *f,
       if (v->op == AIR_LOAD) access[i] = used = 1;
       else { access[i] = 2; defined = 1; }
     }
-    if (used && defined) air_ssa_slot(f, &g, access, 1, &stats);
+    int private_local = slots[slot].offset < 0;
+    if (defined && (used || private_local))
+      air_ssa_slot(f, &g, access, 1, private_local, a, &stats);
   }
   return stats;
 }
