@@ -263,9 +263,11 @@ ret 2
   let seed = 0x5c324bbn;
   function next() { seed=BigInt.asUintN(64,seed*6364136223846793005n+1n); return seed; }
   for (let i=0;i<10000;i++) checkMul(next(),next());
-  for (const count of [1,2,3,4,7,8,15,16,31,64,127,128]) {
+  for (const feature of ["", "feature simd128"])
+  for (const count of [1,2,3,4,7,8,15,16,17,31,32,33,63,64,65,127,128]) {
     const cmp = emit(`air 3
 fn f u64 u64 u64
+${feature}
 block 0
 0 = arg u64 0 0 0 0 0
 1 = arg u64 0 0 0 0 1
@@ -280,6 +282,10 @@ ret 2
       assert.equal(cmp.run(17n,257n),1n);
       m[257+i]^=255;
     }
+    const end=65536-count;
+    m.copyWithin(end,17,17+count);
+    assert.equal(cmp.run(17n,BigInt(end)),0n); // last legal byte; never overread
+    m[end]^=1; // mismatch in the first chunk must not bypass a later trap
     assert.throws(() => cmp.run(17n,65537n-BigInt(count)),WebAssembly.RuntimeError);
   }
   const rounding = emit(`air 3

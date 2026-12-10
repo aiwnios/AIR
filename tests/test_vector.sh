@@ -34,6 +34,24 @@ air 2
 AIR
 "$airc" emit "$target" register.air register.bin
 printf '.text\n.balign 16\n.globl op_text\nop_text:\n.incbin "register.bin"\n' >> funcs.S
+# Every tail length in the bounded SIMD reduction; memory operands are not aligned.
+feature=
+case "$target" in x64*) feature='feature avx2';; esac
+for n in $(seq 16 128); do
+  cat > cmp.air <<AIR
+air 3
+fn f u64 u64 u64
+$feature
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = memcmp_small u64 0 1 0 0 $n
+ret 2
+AIR
+  "$airc" emit "$target" cmp.air "cmp$n.bin"
+  printf '.text\n.balign 16\n.globl cmp%s\ncmp%s:\n.incbin "cmp%s.bin"\n' "$n" "$n" "$n" >> funcs.S
+  printf 'CASE(%s)\n' "$n" >> sizes.inc
+done
 cat > test.c <<'C'
 #ifdef MS
 #define ABI __attribute__((ms_abi))
@@ -45,6 +63,33 @@ extern void *ABI op0(void *,const void *,const void *);
 extern void *ABI op1(void *,const void *,const void *);
 extern void *ABI op2(void *,const void *,const void *);
 extern void *ABI op_text(void *,const void *,const void *);
+typedef unsigned long long (ABI *Cmp)(const void *,const void *);
+#define CASE(n) extern unsigned long long ABI cmp##n(const void *,const void *);
+#include "sizes.inc"
+#undef CASE
+static int test_cmps(void) {
+#if defined(__x86_64__)
+  if (!__builtin_cpu_supports("avx2")) return 0; /* Other tests still run. */
+#endif
+#define CASE(n) cmp##n,
+  Cmp cmps[]={
+#include "sizes.inc"
+  };
+#undef CASE
+  unsigned char left[192],right[192];
+  for (unsigned n=16;n<=128;n++) for (unsigned k=0;k<32;k++) {
+    unsigned char *a=left+k,*b=right+31-k;
+    for (unsigned i=0;i<192;i++) left[i]=0xAA,right[i]=0x55;
+    for (unsigned i=0;i<n;i++) a[i]=b[i]=(unsigned char)(i*97+k);
+    if (cmps[n-16](a,b)!=0 || cmps[n-16](a,a)!=0) return 3;
+    for (unsigned i=0;i<n;i++) {
+      b[i]^=(unsigned char)(1u<<(i%8));
+      if (cmps[n-16](a,b)!=1) return 4;
+      b[i]^=(unsigned char)(1u<<(i%8));
+    }
+  }
+  return 0;
+}
 int test(void) {
   Op funcs[]={op0,op1,op2,op_text};
   for (unsigned op=0;op<4;op++)
@@ -60,7 +105,7 @@ int test(void) {
         if (funcs[op](buf+dst,buf+src,buf+23)!=buf+dst) return 1;
         for (unsigned i=0;i<64;i++) if (buf[i]!=expected[i]) return 2;
       }
-  return 0;
+  return test_cmps();
 }
 C
 case "$target" in
@@ -93,4 +138,4 @@ ecall'
     ;;
   *) exit 2;;
 esac
-printf '%s: vector bitops passed 8100 alignment/alias cases\n' "$target"
+printf '%s: vector bitops passed; checked all SIMD memcmp sizes where supported\n' "$target"

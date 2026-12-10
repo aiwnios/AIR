@@ -130,6 +130,17 @@ typedef struct {
   unsigned emit_off;
 } AirRawAsm;
 
+/* Optional ISA features promised by the target, never inferred from the
+ * compiler host. AVX2 includes OS support for saving the YMM state. */
+enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u };
+
+/* Cover a comparison with whole vector reads. The last vector may overlap
+ * its predecessor; repeated bits do not affect OR-of-differences. */
+static inline unsigned air_cmp_chunk(unsigned chunk, unsigned size, unsigned width) {
+  unsigned offset = chunk * width;
+  return offset < size - width ? offset : size - width;
+}
+
 typedef struct {
   AirValue *v;
   unsigned nv, vcap;
@@ -154,6 +165,7 @@ typedef struct {
   int is_aot;
   int use_avx;
   uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
+  uint8_t target_features;   /* AIR_FEATURE_*; zero keeps baseline ISA. */
   int frame_size;   /* size of frame locals at negative offsets */
   int neg_span;     /* extent of positive logical frame offsets */
   int extra_frame;  /* static scratch frame bytes (varargs, foreign calls, jump tables) */

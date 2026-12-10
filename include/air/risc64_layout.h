@@ -1132,6 +1132,21 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     break;
   case AIR_MEMCPY_SMALL: return risc_copy_small(l, (unsigned)v->imm);
   case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
+    if (!s->rv && v->op == AIR_MEMCMP_SMALL && v->imm >= 16 && v->imm <= 128) {
+      /* v28-v30 are caller-saved, outside the scalar FP pool (v16-v23). */
+      unsigned size = (unsigned)v->imm;
+      for (unsigned j=0; j*16<size; j++) {
+        unsigned off = air_cmp_chunk(j,size,16);
+        risc_word(s,0x3cc00000 | (off<<12) | (x<<5) | 28); /* ldur q28 */
+        risc_word(s,0x3cc00000 | (off<<12) | (y<<5) | 29);
+        risc_word(s,0x6e3d1f80 | (j ? 28 : 30)); /* eor vD.16b,v28,v29 */
+        if (j) risc_word(s,0x4ebc1fde); /* orr v30.16b,v30,v28 */
+      }
+      risc_word(s,0x6e30abde); /* umaxv b30,v30.16b */
+      risc_word(s,0x0e013fc0 | x); /* umov wX,v30.b[0] */
+      risc_icmp(s,x,x,risc_zero(s),AIR_CC_NE);
+      break;
+    }
     if (v->op == AIR_MEMSET_SMALL) risc_imm(s, z, (unsigned)v->aux);
     if (v->op == AIR_MEMCMP_SMALL) risc_imm(s, w, 0);
     for (unsigned i = 0; i < v->imm; i++) {

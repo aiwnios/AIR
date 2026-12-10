@@ -37,6 +37,7 @@ by declaration order, starting at zero.
 | `slot` | `TYPE` |
 | `frame` | `FRAME_SIZE NEG_SPAN EXTRA_FRAME` in bytes |
 | `flags` | `IS_VARARG IS_AOT USE_AVX USE_CFG_ANALYSIS`, each 0 or 1 |
+| `feature` | Optional target guarantee: `avx2` (x64 with OS YMM support) or `simd128` (WebAssembly). Independent of the scalar `USE_AVX` flag. |
 | `pin` | physical GPR number; `pin_get` and `pin_set` use the GPR, `pin_addr` uses its declaration index |
 | `bounds` | `BASE SPAN SHADOW FAIL_FN`; addresses must be supplied by the embedding program |
 | `callarg` | `VALUE IS_F64` |
@@ -53,6 +54,15 @@ takes a literal byte, and `memcmp_small` returns 0 for equal and 1 for
 different. For runtime lengths or signed libc ordering, use `call` with
 a caller-supplied function pointer; [compare.air](../examples/compare.air)
 shows the call and sign-extension for libc's 32-bit result.
+
+For bounded equality, AArch64 compares chunks of 16 bytes with NEON.
+WebAssembly can do the same with `feature simd128`; x64 uses 32-byte
+chunks with `feature avx2`. Otherwise the target keeps the scalar path.
+Unaligned buffers and overlapping input spans are allowed. The final vector
+ends at the last requested byte, never beyond it. These are nonvolatile,
+non-atomic reads. No target feature is inferred from the machine running
+`airc`. With the C API, set the corresponding `AirFunction.target_features`
+bits only when the execution target supports them.
 
 For atomic compare-exchange, `3 = atomic_cas u64 0 1 2 4 0` takes
 address 0, expected value 1, and replacement value 2 and performs a

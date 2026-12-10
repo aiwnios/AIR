@@ -1747,6 +1747,11 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         unsigned out = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         unsigned lhs = x64_read_gpr(s, f, a, L, v->a, L->tmp1);
         unsigned rhs = x64_read_gpr(s, f, a, L, v->b, L->tmp2);
+        if ((f->target_features & AIR_FEATURE_AVX2) && v->imm >= 32 && v->imm <= 128) {
+          x64_memcmp_avx2(s,out,lhs,rhs,x64_xmm_tmp0,x64_xmm_tmp1,(unsigned)v->imm);
+          x64_store_result_gpr(s,a,L,i,out);
+          break;
+        }
         /* Need 2 temps distinct from lhs/rhs; push/pop if needed, or copy lhs/rhs to stack */
         if (lhs == L->tmp0 || rhs == L->tmp0) {
           /* tmp0 is reserved so lhs/rhs can never be tmp0 */

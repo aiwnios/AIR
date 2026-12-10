@@ -61,6 +61,11 @@ static const char *full_meta(Program *p, int n, char **w) {
     } else {
       f->is_vararg = a[0]; f->is_aot = a[1]; f->use_avx = a[2]; f->use_cfg_analysis = a[3];
     }
+  } else if (word(w[0],"feature")) {
+    if (n != 2) return "expected feature avx2 or feature simd128";
+    if (word(w[1],"avx2")) f->target_features |= AIR_FEATURE_AVX2;
+    else if (word(w[1],"simd128")) f->target_features |= AIR_FEATURE_SIMD128;
+    else return "unknown target feature";
   } else if (word(w[0],"bounds")) {
     if (n != 5 || !literal(w[1],AIR_U64,&f->bc_base) || !literal(w[2],AIR_U64,&f->bc_span) ||
         !literal(w[3],AIR_U64,&f->bc_shadow) || !literal(w[4],AIR_U64,&f->bc_fail_fn))

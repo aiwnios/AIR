@@ -441,6 +441,18 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     mulhi(w,base+v->a,base+v->b,scratch); break;
   case AIR_MEMCMP_SMALL: {
     if (a!=W_I64 || b!=W_I64 || t!=W_I64 || !v->imm || v->imm>128) return 0;
+    if ((f->target_features & AIR_FEATURE_SIMD128) && v->imm >= 16) {
+      unsigned size=(unsigned)v->imm;
+      for (unsigned j=0; j*16<size; j++) {
+        unsigned off=air_cmp_chunk(j,size,16);
+        address(w,base+v->a,memory64); put(w,0xfd); put(w,0); put(w,0); uleb(w,off);
+        address(w,base+v->b,memory64); put(w,0xfd); put(w,0); put(w,0); uleb(w,off);
+        put(w,0xfd); put(w,0x51); /* v128.xor */
+        if (j) { put(w,0xfd); put(w,0x50); } /* v128.or */
+      }
+      put(w,0xfd); put(w,0x53); put(w,0xad); /* v128.any_true; i64.extend_i32_u */
+      break;
+    }
     iconst(w,0x42,0);
     for (unsigned j=0;j<v->imm;) {
       unsigned rem=(unsigned)v->imm-j;

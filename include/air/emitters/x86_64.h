@@ -707,6 +707,29 @@ static inline void x64_memset_small(X64Stream *s, unsigned dst, unsigned tmp,
   }
 }
 
+/* VEX.NDS.256 encodings; src1=0 gives encoded vvvv=1111 for
+ * two-operand instructions. This path requires explicit target AVX2. */
+static inline void x64_vex_ymm(X64Stream *s, unsigned map, unsigned pp,
+                               unsigned reg, unsigned src1, unsigned rm) {
+  x64_put(s,0xc4,1);
+  x64_put(s, (reg < 8 ? 0x80 : 0) | 0x40 | (rm < 8 ? 0x20 : 0) | map,1);
+  x64_put(s, ((~src1 & 15u) << 3) | 4u | pp,1);
+}
+static inline void x64_memcmp_avx2(X64Stream *s, unsigned out, unsigned lhs,
+                                   unsigned rhs, unsigned acc, unsigned tmp, unsigned size) {
+  for (unsigned j=0; j*32<size; j++) {
+    unsigned off = air_cmp_chunk(j,size,32), r = j ? tmp : acc;
+    x64_vex_ymm(s,1,2,r,0,lhs); x64_put(s,0x6f,1); x64_mem_disp(s,r,lhs,off); /* vmovdqu */
+    x64_vex_ymm(s,1,1,r,r,rhs); x64_put(s,0xef,1); x64_mem_disp(s,r,rhs,off); /* vpxor */
+    if (j) {
+      x64_vex_ymm(s,1,1,acc,acc,r); x64_put(s,0xeb,1); x64_put(s,x64_modrm(acc,r),1);
+    }
+  }
+  x64_vex_ymm(s,2,1,acc,0,acc); x64_put(s,0x17,1); x64_put(s,x64_modrm(acc,acc),1); /* vptest */
+  x64_setcc(s,5,out);
+  x64_put(s,0x77f8c5,3); /* vzeroupper: only scalar XMM values can live across this op. */
+}
+
 static inline void x64_memcmp_small(X64Stream *s, unsigned out, unsigned lhs,
                                     unsigned rhs, unsigned t1, unsigned acc, size_t size) {
   x64_zero(s, acc);
