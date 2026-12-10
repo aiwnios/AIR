@@ -340,7 +340,7 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
   return 1;
 }
 
-enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7 };
+enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7, X64_DISP_ADDRESS = -8 };
 
 typedef struct {
   unsigned base, index, shift, scale;
@@ -367,27 +367,45 @@ static int x64_scaled_address(const AirFunction *f, unsigned id, X64ScaledAddres
   return 1;
 }
 
+/* A native effective address performs a full-width addition. A signed
+ * disp32 represents the same 64-bit bit pattern without an ALU instruction. */
+static int x64_displaced_address(const AirFunction *f, unsigned id,
+                                 unsigned *base, int32_t *disp) {
+  const AirValue *v = &f->v[id];
+  if (v->op != AIR_ADD || air_int_width(v->type) != 64) return 0;
+  unsigned a = v->a, b = v->b;
+  if (f->v[a].op == AIR_IMM) { unsigned t = a; a = b; b = t; }
+  if (f->v[a].op == AIR_IMM || f->v[b].op != AIR_IMM ||
+      air_int_width(f->v[a].type) != 64) return 0;
+  int64_t d = (int64_t)f->v[b].imm;
+  if (d < INT32_MIN || d > INT32_MAX) return 0;
+  *base = a;
+  *disp = (int32_t)d;
+  return 1;
+}
+
 static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
   if (f->nasms) return;
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *m = &f->v[i];
     if (!a->last[i] || (m->op != AIR_LOAD && m->op != AIR_STORE) ||
-        (m->aux & 32) || m->a >= i || i - m->a > 12 ||
+        m->a >= i || i - m->a > 12 ||
         a->last[m->a] != i + 1 || (m->op == AIR_STORE && m->a == m->b))
       continue;
-    X64ScaledAddress d;
-    if (!x64_scaled_address(f, m->a, &d)) continue;
+    X64ScaledAddress d = {.shift = UINT32_MAX};
+    int32_t ignored;
+    int disp = x64_displaced_address(f, m->a, &d.base, &ignored);
+    if (!disp && ((m->aux & 32) || !x64_scaled_address(f, m->a, &d))) continue;
     if (d.shift != UINT32_MAX && (i - d.shift > 16 ||
         a->last[d.shift] != m->a + 1 || (m->op == AIR_STORE && m->b == d.shift))) {
       /* The shift is shared; it can remain as an unscaled input. */
       const AirValue *add = &f->v[m->a];
       d = (X64ScaledAddress){add->a, add->b, UINT32_MAX, 0};
     }
-    /* Resolved JIT globals have literal bases. Materialize that base in
-     * scratch and fold the shift/add into SIB. Keep the unscaled literal
-     * case in the regular path, which already handles cheap displacements. */
-    if (f->v[d.index].op == AIR_IMM ||
-        (d.shift == UINT32_MAX && f->v[d.base].op == AIR_IMM)) continue;
+    /* Resolved JIT globals can use a literal as the scaled base. Two
+     * literal operands (or a displacement that does not fit) don't fold. */
+    if (!disp && (f->v[d.index].op == AIR_IMM ||
+        (d.shift == UINT32_MAX && f->v[d.base].op == AIR_IMM))) continue;
     int legal = 1;
     /* last[] is sufficient for later uses, not earlier extra uses.
        Reject opaque/hidden consumers and even dead intervening uses. */
@@ -405,11 +423,12 @@ static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
     }
     if (!legal) continue;
     /* The address node records which form to reconstruct in the emitter. */
-    a->spill[m->a] = d.shift == UINT32_MAX ? X64_INDEX_ADDRESS : X64_SCALED_ADDRESS;
+    a->spill[m->a] = disp ? X64_DISP_ADDRESS :
+        d.shift == UINT32_MAX ? X64_INDEX_ADDRESS : X64_SCALED_ADDRESS;
     a->last[m->a] = 0;
     if (d.shift != UINT32_MAX) a->last[d.shift] = 0;
     air_mark_use(a, d.base, i + 1);
-    air_mark_use(a, d.index, i + 1);
+    if (!disp) air_mark_use(a, d.index, i + 1);
   }
 }
 
@@ -1747,17 +1766,22 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           }
         } else {
           unsigned addr = L->tmp1;
-          if (a->spill[v->a] == AIR_FRAME_FOLDED)
+          int32_t disp = 0;
+          if (a->spill[v->a] == X64_DISP_ADDRESS) {
+            unsigned base;
+            if (!x64_displaced_address(f, v->a, &base, &disp)) return 0;
+            addr = x64_read_gpr(s, f, a, L, base, addr);
+          } else if (a->spill[v->a] == AIR_FRAME_FOLDED)
             x64_frame_address(s, addr, fdisp);
           else
             addr = x64_read_gpr(s, f, a, L, v->a, addr);
           if (is_f64) {
             unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
-            x64_scalar_load(s, dst, addr, 0, v->type == AIR_F32);
+            x64_scalar_load(s, dst, addr, disp, v->type == AIR_F32);
             x64_store_result_xmm(s, a, L, i, dst);
           } else {
             unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-            x64_load_mem(s, dst, addr, 0, width, is_signed);
+            x64_load_mem(s, dst, addr, disp, width, is_signed);
             x64_store_result_gpr(s, a, L, i, dst);
           }
         }
@@ -1794,16 +1818,21 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           }
         } else {
           unsigned addr = L->tmp1;
-          if (a->spill[v->a] == AIR_FRAME_FOLDED)
+          int32_t disp = 0;
+          if (a->spill[v->a] == X64_DISP_ADDRESS) {
+            unsigned base;
+            if (!x64_displaced_address(f, v->a, &base, &disp)) return 0;
+            addr = x64_read_gpr(s, f, a, L, base, addr);
+          } else if (a->spill[v->a] == AIR_FRAME_FOLDED)
             x64_frame_address(s, addr, fdisp);
           else
             addr = x64_read_gpr(s, f, a, L, v->a, addr);
           if (is_f64) {
             unsigned val = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
-            x64_scalar_store(s, addr, 0, val, f->v[v->b].type == AIR_F32);
+            x64_scalar_store(s, addr, disp, val, f->v[v->b].type == AIR_F32);
           } else {
             unsigned val = x64_read_gpr(s, f, a, L, v->b, L->tmp0);
-            x64_store_mem(s, addr, 0, val, width);
+            x64_store_mem(s, addr, disp, val, width);
           }
         }
         break;
