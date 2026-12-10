@@ -202,7 +202,7 @@ static inline int air_inline_types_fit(AirType a, AirType b) {
 static inline int air_inline_splice_bounded(AirFunction *f, unsigned block,
                                             unsigned at, const AirInlineLeaf *leaf,
                                             unsigned caller_limit) {
-  if (block >= f->nb || f->nv > caller_limit || caller_limit > 1024 ||
+  if (block >= f->nb || f->nv > caller_limit || caller_limit > 2048 ||
       at < f->block[block].start || at >= f->block[block].end ||
       f->v[at].op != AIR_CALL || air_is_float_type(f->v[at].type) ||
       (unsigned)f->v[at].aux >= f->ncalls || leaf->n > AIR_INLINE_VALUES ||
