@@ -43,7 +43,8 @@ static int compile(AirTarget target, AirFunction *f, AirMachineCode *out, AirRel
   case AIR_TARGET_X64_WIN64: return air_compile_x64_win64(f,out,relocs,error);
   case AIR_TARGET_AARCH64: return air_compile_risc(0,f,out,relocs,error);
   case AIR_TARGET_RV64: return air_compile_risc(1,f,out,relocs,error);
-  case AIR_TARGET_WASM64: return air_compile_wasm64(f,out,error);
+  case AIR_TARGET_WASM64: return air_compile_wasm(1,f,out,error);
+  case AIR_TARGET_WASM32: return air_compile_wasm(0,f,out,error);
   default: return air_compile_fail(error,"unknown AIR target",0);
   }
 }

@@ -60,9 +60,20 @@ static unsigned memop(int store,unsigned aux,unsigned t) {
   }
 }
 
+/* AIR integer SSA is still i64 on wasm32. Only addresses and bulk memory
+ * lengths use i32. Prevent a high-bit address from silently aliasing page 0. */
+static void address(Wasm *w,unsigned id,int memory64) {
+  if (!memory64) {
+    local(w,0x20,id); iconst(w,0x42,UINT64_C(1)<<32); put(w,0x5a); /* i64.ge_u */
+    put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b); /* if: unreachable */
+  }
+  local(w,0x20,id);
+  if (!memory64) put(w,0xa7); /* i32.wrap_i64 */
+}
+
 #define GET(j) local(w,0x20,base+(j))
 static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
-                      const uint8_t *pt) {
+                      const uint8_t *pt,int memory64) {
   const AirValue *v=&f->v[i];
   unsigned t=wt(v->type), op=0, arity=0;
   unsigned a=air_arity(v->op)>0 ? wt(f->v[v->a].type) : W_I64;
@@ -127,12 +138,27 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
   case AIR_LOAD: case AIR_STORE: {
     int store=v->op==AIR_STORE;
     if (a!=W_I64 || !(op=memop(store,(unsigned)v->aux,store?b:t))) return 0;
-    GET(v->a);
+    address(w,base+v->a,memory64);
     if (store) GET(v->b);
     put(w,op); put(w,0); put(w,0);  /* unaligned, offset zero */
     if (store) return 1;
     break;
   }
+  case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL:
+    if (a!=W_I64 || !v->imm || v->imm>128) return 0;
+    address(w,base+v->a,memory64);
+    if (v->op==AIR_MEMCPY_SMALL) {
+      if (b!=W_I64) return 0;
+      address(w,base+v->b,memory64);
+    } else {
+      if ((unsigned)v->aux>255) return 0;
+      iconst(w,0x41,(unsigned)v->aux);
+    }
+    iconst(w,memory64?0x42:0x41,v->imm);
+    put(w,0xfc); put(w,v->op==AIR_MEMCPY_SMALL?10:11);
+    put(w,0); /* memory index */
+    if (v->op==AIR_MEMCPY_SMALL) put(w,0);
+    return 1;
   case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
     if (a!=t || b!=t || t==W_I64) return 0;
     arity=2;
@@ -171,14 +197,14 @@ result:
 }
 #undef GET
 
-int air_compile_wasm64(AirFunction *f, AirMachineCode *out, AirCompileError *error) {
+int air_compile_wasm(int memory64, AirFunction *f, AirMachineCode *out, AirCompileError *error) {
   if (f->is_vararg || f->ncalls || f->nasms || f->npins || f->bc_fail_fn)
-    return air_compile_fail(error,"wasm64 does not support native ABI, calls, raw code or host bounds callbacks",0);
+    return air_compile_fail(error,"wasm does not support native ABI, calls, raw code or host bounds callbacks",0);
   if (f->argc>1000 || (uint64_t)f->argc+f->nv+f->nvars>=50000 || f->nb>4096)
-    return air_compile_fail(error,"wasm64 function exceeds implementation limits",0);
+    return air_compile_fail(error,"wasm function exceeds implementation limits",0);
   uint8_t *pt=calloc(f->argc?f->argc:1,1);
-  if (!pt) return air_compile_fail(error,"cannot allocate wasm64 signature",0);
-  const char *why="unsupported wasm64 operation or type";
+  if (!pt) return air_compile_fail(error,"cannot allocate wasm signature",0);
+  const char *why="unsupported wasm operation or type";
   unsigned line=0, rt=0;
   Wasm w={0};
   AirAllocation alloc={0};
@@ -187,24 +213,24 @@ int air_compile_wasm64(AirFunction *f, AirMachineCode *out, AirCompileError *err
     if (v->op!=AIR_ARG) continue;
     unsigned t=wt(v->type);
     if ((pt[v->imm] && pt[v->imm]!=t) || ((t!=W_I64)!=!!f->param_f64[v->imm])) {
-      why="inconsistent wasm64 argument type"; line=(unsigned)v->line; goto fail;
+      why="inconsistent wasm argument type"; line=(unsigned)v->line; goto fail;
     }
     pt[v->imm]=(uint8_t)t;
   }
   for (unsigned i=0;i<f->argc;i++) if (!pt[i]) {
-    if (f->param_f64[i]) { why="unused floating wasm64 argument lacks a type"; goto fail; }
+    if (f->param_f64[i]) { why="unused floating wasm argument lacks a type"; goto fail; }
     pt[i]=W_I64;
   }
   for (unsigned k=0;k<f->nb;k++) if (f->block[k].exit==AIR_RET) {
     const AirBlock *b=&f->block[k];
     unsigned t=wt(f->v[b->result].type);
     if ((rt && rt!=t) || ((t!=W_I64)!=!!f->ret_f64)) {
-      why="inconsistent wasm64 return type"; line=(unsigned)b->line; goto fail;
+      why="inconsistent wasm return type"; line=(unsigned)b->line; goto fail;
     }
     rt=t;
   }
   if (!rt) rt=f->ret_f64 ? W_F64 : W_I64;
-  if (!air_optimize(f,&alloc)) { why="wasm64 shared optimization failed"; goto fail; }
+  if (!air_optimize(f,&alloc)) { why="wasm shared optimization failed"; goto fail; }
 
   const uint8_t header[]={0,0x61,0x73,0x6d,1,0,0,0};
   for (unsigned i=0;i<sizeof header;i++) put(&w,header[i]);
@@ -213,7 +239,7 @@ int air_compile_wasm64(AirFunction *f, AirMachineCode *out, AirCompileError *err
   for (unsigned i=0;i<f->argc;i++) put(&w,pt[i]);
   put(&w,1); put(&w,rt); size_finish(&w,mark);
   mark=section(&w,3); put(&w,1); put(&w,0); size_finish(&w,mark);
-  mark=section(&w,5); put(&w,1); put(&w,4); put(&w,1); size_finish(&w,mark);
+  mark=section(&w,5); put(&w,1); put(&w,memory64?4:0); put(&w,1); size_finish(&w,mark);
   mark=section(&w,7); put(&w,2);
   name(&w,"run"); put(&w,0); put(&w,0);
   name(&w,"memory"); put(&w,2); put(&w,0); size_finish(&w,mark);
@@ -236,7 +262,7 @@ int air_compile_wasm64(AirFunction *f, AirMachineCode *out, AirCompileError *err
     const AirBlock *b=&f->block[k];
     if (dispatch) put(&w,0x0b); /* expose the next br_table case */
     for (unsigned i=b->start;i<b->end;i++) if (alloc.last[i] &&
-          !emit_value(&w,f,i,base,pt)) { line=(unsigned)f->v[i].line; goto fail; }
+          !emit_value(&w,f,i,base,pt,memory64)) { line=(unsigned)f->v[i].line; goto fail; }
     switch (b->exit) {
     case AIR_RET:
       local(&w,0x20,base+b->result); put(&w,0x0f); break;
@@ -249,13 +275,13 @@ int air_compile_wasm64(AirFunction *f, AirMachineCode *out, AirCompileError *err
     case AIR_NEXT: case AIR_JMP:
       iconst(&w,0x41,b->exit==AIR_NEXT ? k+1 : b->target);
       local(&w,0x21,pc); local(&w,0x0c,f->nb-k); break;
-    default: why="unsupported wasm64 branch"; line=(unsigned)b->line; goto fail;
+    default: why="unsupported wasm branch"; line=(unsigned)b->line; goto fail;
     }
   }
   if (dispatch) { put(&w,0x0b); put(&w,0); put(&w,0x0b); put(&w,0); }
   put(&w,0x0b);
   size_finish(&w,body); size_finish(&w,mark);
-  if (w.failed) { why="wasm64 module exceeds output capacity"; goto fail; }
+  if (w.failed) { why="wasm module exceeds output capacity"; goto fail; }
   free(pt); air_release_allocation(&alloc);
   *out=(AirMachineCode){w.p,w.len};
   return 1;

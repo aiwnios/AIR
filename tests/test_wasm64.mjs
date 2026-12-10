@@ -4,9 +4,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const [airc, loop] = process.argv.slice(2);
+const [airc, loop, target='wasm64'] = process.argv.slice(2);
+const wide = target === 'wasm64';
 const bareMemory64 = Uint8Array.of(0,0x61,0x73,0x6d,1,0,0,0,5,3,1,4,1);
-if (!WebAssembly.validate(bareMemory64)) {
+if (wide && !WebAssembly.validate(bareMemory64)) {
   console.log('SKIP: this Node does not support memory64');
   process.exit(77);
 }
@@ -16,7 +17,7 @@ function emit(source, onDisk = false) {
   const file = join(scratch, String(count++));
   const input = onDisk ? source : file + '.air';
   if (!onDisk) writeFileSync(input, source);
-  execFileSync(airc, ['emit', 'wasm64', input, file]);
+  execFileSync(airc, ['emit', target, input, file]);
   const bytes = readFileSync(file);
   assert(WebAssembly.validate(bytes), 'invalid emitted module');
   return new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
@@ -45,7 +46,7 @@ block 0
 4 = store u64 1 3 0 36 0
 ret 3
 `);
-  assert.equal(mem.memory.grow(0n), 1n);
+  assert.equal(mem.memory.grow(wide?0n:0), wide?1n:1);
   const bytes = new DataView(mem.memory.buffer);
   bytes.setFloat32(9, 3.25, true);
   bytes.setUint8(24, 203);
@@ -53,6 +54,19 @@ ret 3
   assert.equal(bytes.getFloat32(20, true), -3.25);
   assert.equal(bytes.getUint8(24), 203);
   assert.throws(() => mem.run(0x100000009n, 20n), WebAssembly.RuntimeError);
+  const bulk = emit(`air 3
+fn f u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = memset_small u64 0 0 0 166 32
+3 = memcpy_small u64 1 0 0 0 31
+ret 1
+`);
+  assert.equal(bulk.run(5n,13n),13n);
+  const bytesBulk = new Uint8Array(bulk.memory.buffer);
+  assert.deepEqual([...bytesBulk.slice(4,45)], [0,...Array(39).fill(166),0]);
+  assert.throws(() => bulk.run(5n,0x10000000dn), WebAssembly.RuntimeError);
   const rounding = emit(`air 3
 fn f f64 f32 f32
 block 0
@@ -92,11 +106,11 @@ block 0
 ret 0
 `);
   const dest = bad + '.wasm';
-  const fail = spawnSync(airc, ['emit','wasm64',bad,dest], {encoding:'utf8'});
+  const fail = spawnSync(airc, ['emit',target,bad,dest], {encoding:'utf8'});
   assert.equal(fail.status, 1);
-  assert.match(fail.stderr,/unsupported\.air:4: unsupported wasm64/);
+  assert.match(fail.stderr,/unsupported\.air:4: unsupported wasm/);
   assert(!existsSync(dest));
 } finally {
   rmSync(scratch, { recursive:true, force:true });
 }
-console.log('AIR_WASM64_PASS');
+console.log('AIR_' + target.toUpperCase() + '_PASS');

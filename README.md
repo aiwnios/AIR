@@ -151,3 +151,8 @@ assembly, indirect jumps and native pinning. Unsupported live operations
 fail with a compile diagnostic. Integer division uses Wasm traps. Nontrapping
 float-to-integer conversions use Wasm's saturating casts. Run the tests on
 a memory64-capable Node with `ctest -R wasm64`.
+
+`wasm32` uses the same pipeline with i32 linear memory addresses; AIR integer
+values and the exported scalar ABI stay i64. An address above 0xffffffff
+traps rather than wrapping. Both Wasm targets lower existing small copy and
+fill intrinsics to `memory.copy` and `memory.fill`.
