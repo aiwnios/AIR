@@ -1,5 +1,5 @@
 #include "private.h"
-#include "legalize_int.inc"
+#include "air/integer_lowering.h"
 
 static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out, int low_level) {
   return f && out && !out->bytes && !out->size && f->block &&
@@ -15,12 +15,17 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (!air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
-  if (legalize && needs_integer_legalization(f)) {
+  if (legalize && air_needs_integer_lowering(f)) {
     AirFunction legalized;
-    int ok = narrow_lower(target,f,&legalized) ? compile_impl(target,&legalized,out,relocs,error,0)
-             : air_compile_fail(error,"integer legalization failed",0);
-    narrow_free(&legalized);
-    return ok;
+    if (air_lower_integer_copy(target,f,&legalized)) {
+      int ok=compile_impl(target,&legalized,out,relocs,error,0);
+      air_free_integer_copy(&legalized);
+      return ok;
+    }
+    air_free_integer_copy(&legalized);
+    /* Expansion is optional for word-only IR. */
+    if (air_has_narrow_integers(f))
+      return air_compile_fail(error,"integer legalization failed",0);
   }
   if (f->nasms) {
     for (unsigned i=0;i<f->nasms;i++) {

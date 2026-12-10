@@ -153,6 +153,52 @@ static void literal_arithmetic(const char *type,unsigned width,int is_signed) {
   }
 }
 
+/* Exercise all 8-bit divisors, and boundary and random full-width inputs.
+ * Signed -1 is deliberately excluded: native MIN / -1 may trap. */
+static void general_divrem(const char *type,unsigned width,int is_signed) {
+  uint64_t mask=UINT64_MAX>>(64-width), sign=UINT64_C(1)<<(width-1);
+  uint64_t seed=UINT64_C(0xe41a7085c1223219);
+  unsigned nd=width==8?mask:80;
+  for (unsigned j=1;j<=nd;j++) {
+    uint64_t d=j;
+    if (width>8 && j>16) {
+      uint64_t edges[]={sign,sign-1,sign+1,mask-1,mask,7,UINT64_C(0)-7};
+      d=(j<24?edges[j-17]:step(&seed))&mask;
+    }
+    if (!d || (is_signed && d==mask)) continue;
+    for (unsigned op=0;op<4;op++) {
+      char text[512];
+      /* Use both operand orders for the zero comparison. */
+      int eq=op==2, predicate=op>=2;
+      snprintf(text,sizeof text,
+        "air 3\nfn f %s %s\nblock 0\n0 = arg %s 0 0 0 0 0\n"
+        "1 = imm %s 0 0 0 0 %llu\n2 = %s %s 0 1 0 0 0\n",
+        predicate?"i64":type,type,type,type,(unsigned long long)d,
+        is_signed?(op?"smod":"sdiv"):(op?"umod":"udiv"),type);
+      size_t len=strlen(text);
+      if (predicate)
+        snprintf(text+len,sizeof text-len,
+          "3 = imm %s 0 0 0 0 0\n4 = icmp bool %u %u 0 %d 0\nret 4\n",
+          type,eq?2:3,eq?3:2,eq?AIR_CC_EQ:AIR_CC_NE);
+      else
+        strcpy(text+len,"ret 2\n");
+      size_t size;
+      uint64_t (*fn)(uint64_t)=load(text,&size);
+      for (unsigned k=0;k<256;k++) {
+        uint64_t edges[]={0,1,mask,sign,sign-1,sign+1,d,d-1,d+1,2*d};
+        uint64_t x=(width==8?k:k<sizeof edges/sizeof edges[0]?edges[k]:step(&seed))&mask;
+        int64_t sx=width==64?(int64_t)x:widen(x,width);
+        int64_t sd=width==64?(int64_t)d:widen(d,width);
+        uint64_t expect=is_signed?(uint64_t)(op?sx%sd:sx/sd):(op?x%d:x/d);
+        if (predicate) expect=(expect==0)==eq;
+        else if (is_signed && width<64) expect=(uint64_t)widen(expect,width);
+        assert(fn(x)==expect);
+      }
+      munmap((void*)fn,size);
+    }
+  }
+}
+
 #endif
 
 int main(void) {
@@ -177,6 +223,10 @@ int main(void) {
   literal_arithmetic("i16",16,1); literal_arithmetic("u16",16,0);
   literal_arithmetic("i32",32,1); literal_arithmetic("u32",32,0);
   literal_arithmetic("i64",64,1); literal_arithmetic("u64",64,0);
+  general_divrem("i8",8,1); general_divrem("u8",8,0);
+  general_divrem("i16",16,1); general_divrem("u16",16,0);
+  general_divrem("i32",32,1); general_divrem("u32",32,0);
+  general_divrem("i64",64,1); general_divrem("u64",64,0);
 #endif
   return 0;
 }

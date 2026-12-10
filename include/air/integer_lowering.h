@@ -1,0 +1,377 @@
+#pragma once
+#include "air/air.h"
+#include "air/block_ir.h"
+#include <limits.h>
+
+/* Legalize narrow integer SSA values to canonical low bits in GPRs. The
+ * target allocators continue to choose their own physical registers. */
+static int narrow_int(AirType type) {
+  unsigned n = air_int_width(type);
+  return n && n < 64;
+}
+
+typedef struct {
+  uint64_t magnitude;
+  unsigned operand, width;
+  int negative, is_signed;
+} AirLiteralArith;
+
+static uint64_t air_width_mask(unsigned width) {
+  return UINT64_MAX >> (64-width);
+}
+
+static int air_integer_literal(const AirFunction *f, unsigned id,
+                               uint64_t *bits) {
+  const AirValue *v=&f->v[id];
+  unsigned width=air_int_width(v->type);
+  if (!width) return 0;
+  if (v->op==AIR_IMM) *bits=v->imm;
+  else if (v->op==AIR_NEG && f->v[v->a].op==AIR_IMM &&
+           air_int_width(f->v[v->a].type)==width)
+    *bits=UINT64_C(0)-f->v[v->a].imm;
+  else return 0;
+  *bits &= air_width_mask(width);
+  return 1;
+}
+
+static int air_match_arithmetic(const AirFunction *f, const AirValue *v,
+                                AirLiteralArith *out) {
+  switch (v->op) {
+  case AIR_MUL: case AIR_UDIV: case AIR_UMOD: case AIR_SDIV: case AIR_SMOD:
+    break;
+  default: return 0;
+  }
+  unsigned width=air_int_width(v->type);
+  if (!width || air_int_width(f->v[v->a].type)!=width ||
+      air_int_width(f->v[v->b].type)!=width) return 0;
+  uint64_t d;
+  unsigned x=v->a;
+  if (!air_integer_literal(f,v->b,&d)) {
+    if (v->op!=AIR_MUL || !air_integer_literal(f,v->a,&d)) return 0;
+    x=v->b;
+  }
+  int signed_op=v->op==AIR_SDIV || v->op==AIR_SMOD;
+  if (v->op==AIR_MUL) {
+    unsigned shift;
+    if (!air_is_pow2(d,&shift) || !shift) return 0;
+  } else if (!d || (signed_op && d==air_width_mask(width))) {
+    return 0; /* Preserve existing zero and signed MIN/-1 behavior. */
+  }
+  int negative=signed_op && (d>>(width-1));
+  if (negative) d=(UINT64_C(0)-d)&air_width_mask(width);
+  *out=(AirLiteralArith){d,x,width,negative,signed_op};
+  return 1;
+}
+
+/* Return the remainder expression tested by EQ/NE, or NULL. */
+static const AirValue *air_match_divisibility(const AirFunction *f,
+                                               const AirValue *v,
+                                               AirLiteralArith *out) {
+  if (v->op!=AIR_ICMP || (v->aux!=AIR_CC_EQ && v->aux!=AIR_CC_NE))
+    return NULL;
+  const AirValue *rem=&f->v[v->a];
+  unsigned zero=v->b;
+  if (rem->op!=AIR_UMOD && rem->op!=AIR_SMOD) {
+    rem=&f->v[v->b];
+    zero=v->a;
+  }
+  uint64_t z;
+  if ((rem->op!=AIR_UMOD && rem->op!=AIR_SMOD) ||
+      !air_integer_literal(f,zero,&z) || z ||
+      !air_match_arithmetic(f,rem,out) || !(out->magnitude&1u))
+    return NULL;
+  return rem;
+}
+
+static int air_has_narrow_integers(const AirFunction *f) {
+  for (unsigned i=0;i<f->nv;i++) if (narrow_int(f->v[i].type)) return 1;
+  for (unsigned i=0;i<f->nvars;i++) if (narrow_int(f->vars[i].type)) return 1;
+  return 0;
+}
+
+static int air_needs_integer_lowering(const AirFunction *f) {
+  for (unsigned i=0;i<f->nv;i++) {
+    AirLiteralArith lit;
+    if (narrow_int(f->v[i].type) || air_match_arithmetic(f,&f->v[i],&lit))
+      return 1;
+  }
+  for (unsigned i=0;i<f->nvars;i++) if (narrow_int(f->vars[i].type)) return 1;
+  return 0;
+}
+
+static unsigned narrow_emit(AirFunction *w, AirValue v) {
+  if (w->nv == w->vcap) {
+    unsigned next = w->vcap < AIR_MAX_VALUES/2 ? 2*w->vcap : AIR_MAX_VALUES;
+    if (next == w->vcap) return UINT_MAX;
+    AirValue *p = realloc(w->v,next*sizeof *p);
+    if (!p) return UINT_MAX;
+    w->v=p;
+    w->vcap=next;
+  }
+  w->v[w->nv]=v;
+  return w->nv++;
+}
+
+static unsigned narrow_ext(AirFunction *w, unsigned id, AirType t, int sign) {
+  if (id == UINT_MAX || !narrow_int(t)) return id;
+  return narrow_emit(w,(AirValue){.op=sign?AIR_SEXT:AIR_ZEXT,.type=AIR_U64,
+                                 .a=id,.aux=(int)(air_int_width(t)/8)});
+}
+
+static unsigned narrow_imm(AirFunction *w, uint64_t n) {
+  return narrow_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=n});
+}
+
+static unsigned narrow_bin(AirFunction *w, AirOp op, unsigned a, unsigned b) {
+  if (a==UINT_MAX || b==UINT_MAX) return UINT_MAX;
+  return narrow_emit(w,(AirValue){.op=op,.type=AIR_U64,.a=a,.b=b});
+}
+
+static unsigned air_word_unary(AirFunction *w, AirOp op, unsigned x) {
+  if (x==UINT_MAX) return x;
+  return narrow_emit(w,(AirValue){.op=op,.type=AIR_U64,.a=x});
+}
+
+static unsigned air_word_cmp(AirFunction *w, AirCc cc, unsigned a, unsigned b) {
+  if (a==UINT_MAX || b==UINT_MAX) return UINT_MAX;
+  return narrow_emit(w,(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.a=a,.b=b,.aux=cc});
+}
+
+static unsigned air_word_apply_sign(AirFunction *w, unsigned x, unsigned sign) {
+  return narrow_bin(w,AIR_SUB,narrow_bin(w,AIR_XOR,x,sign),sign);
+}
+
+static unsigned air_expand_divisibility(AirFunction *w, const AirLiteralArith *lit,
+                                         unsigned x, AirCc cc) {
+  unsigned width=lit->width;
+  uint64_t d=lit->magnitude, mask=air_width_mask(width);
+  uint64_t high=UINT64_C(1)<<(width-1);
+  uint64_t inv=1;
+  for (unsigned bits=1;bits<width;bits*=2) inv*=2-d*inv;
+  /* Multiplication by the inverse permutes all width-bit residues. The
+   * multiples map to a contiguous interval, after biasing signed quotients. */
+  uint64_t bias=lit->is_signed ? high/d : 0;
+  uint64_t limit=(lit->is_signed ? (high-1)/d : mask/d)+bias;
+  unsigned prod=narrow_bin(w,AIR_MUL,x,narrow_imm(w,inv&mask));
+  if (bias) prod=narrow_bin(w,AIR_ADD,prod,narrow_imm(w,bias));
+  if (width<64) prod=narrow_bin(w,AIR_AND,prod,narrow_imm(w,mask));
+  return air_word_cmp(w,cc==AIR_CC_EQ ? AIR_CC_ULE : AIR_CC_UGT,
+                      prod,narrow_imm(w,limit));
+}
+
+static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
+                                       const AirValue *v, AirFunction *w,
+                                       const AirLiteralArith *lit,
+                                       unsigned x, unsigned original_rhs) {
+  unsigned width=lit->width, shift;
+  uint64_t d=lit->magnitude;
+  int rem=v->op==AIR_SMOD || v->op==AIR_UMOD;
+  int power=air_is_pow2(d,&shift);
+  if (v->op==AIR_MUL) return narrow_bin(w,AIR_SHL,x,narrow_imm(w,shift));
+  if (d==1) return rem ? narrow_imm(w,0) : x;
+  uint64_t literal;
+  if (air_integer_literal(f,lit->operand,&literal)) {
+    uint64_t high=UINT64_C(1)<<(width-1), mask=air_width_mask(width);
+    int neg=lit->is_signed && (literal&high);
+    if (neg) literal=(UINT64_C(0)-literal)&mask;
+    uint64_t result=rem ? literal%d : literal/d;
+    if (neg ^ (!rem && lit->negative)) result=UINT64_C(0)-result;
+    return narrow_imm(w,result & mask);
+  }
+  if (lit->is_signed) x=narrow_ext(w,x,f->v[lit->operand].type,1);
+  unsigned q;
+  if (power) {
+    if (!lit->is_signed)
+      return narrow_bin(w,rem?AIR_AND:AIR_SHR,x,narrow_imm(w,rem?d-1:shift));
+    /* Bias negatives so the shift rounds toward zero. */
+    unsigned sign=narrow_bin(w,AIR_SAR,x,narrow_imm(w,63));
+    unsigned bias=narrow_bin(w,AIR_AND,sign,narrow_imm(w,d-1));
+    unsigned k=narrow_imm(w,shift);
+    q=narrow_bin(w,AIR_SAR,narrow_bin(w,AIR_ADD,x,bias),k);
+    if (rem) return narrow_bin(w,AIR_SUB,x,narrow_bin(w,AIR_SHL,q,k));
+    return lit->negative ? air_word_unary(w,AIR_NEG,q) : q;
+  }
+  /* Preserve the original RV64 preference for a small immediate and REM.
+   * Divisibility still bypasses REM when its result isn't needed. */
+  if (target==AIR_TARGET_RV64 && v->op==AIR_SMOD && width==64 && d<2048)
+    return narrow_bin(w,v->op,x,original_rhs);
+  unsigned n=x, sign=0;
+  if (lit->is_signed) {
+    sign=narrow_bin(w,AIR_SAR,x,narrow_imm(w,63));
+    n=air_word_apply_sign(w,x,sign);
+  }
+  /* floor(2^width/d) yields a quotient at most one too small. Narrow
+   * words fit their full product in 64 bits, so they don't need UMULHI. */
+  uint64_t max=air_width_mask(width);
+  uint64_t recip=max/d+(max%d==d-1);
+  unsigned m=narrow_imm(w,recip);
+  q=width==64 ? narrow_bin(w,AIR_UMULHI,n,m) :
+    narrow_bin(w,AIR_SHR,narrow_bin(w,AIR_MUL,n,m),narrow_imm(w,width));
+  unsigned divisor=narrow_imm(w,d);
+  unsigned r=narrow_bin(w,AIR_SUB,n,narrow_bin(w,AIR_MUL,q,divisor));
+  unsigned ge=air_word_cmp(w,AIR_CC_UGE,r,divisor);
+  if (rem) {
+    unsigned sub=narrow_bin(w,AIR_SUB,r,divisor);
+    if (ge==UINT_MAX || sub==UINT_MAX) return UINT_MAX;
+    q=narrow_emit(w,(AirValue){.op=AIR_SELECT,.type=AIR_U64,.a=ge,.b=sub,.c=r});
+  } else {
+    q=narrow_bin(w,AIR_ADD,q,ge);
+    if (lit->negative) sign=air_word_unary(w,AIR_BNOT,sign);
+  }
+  return lit->is_signed ? air_word_apply_sign(w,q,sign) : q;
+}
+
+static unsigned abi_extend(AirFunction *w, unsigned id, AirType t, AirTarget target) {
+  if (!narrow_int(t)) return id;
+  /* RV64 psABI widens u32 to 32, then sign extends it to XLEN. */
+  int sign=air_int_signed(t) || (target == AIR_TARGET_RV64 && air_int_width(t)==32);
+  return sign ? narrow_ext(w,id,t,1) : id;
+}
+
+static void air_free_integer_copy(AirFunction *w) {
+  free(w->v); free(w->block); free(w->vars); free(w->calls); free(w->call_args);
+}
+
+static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFunction *w) {
+  *w=*f;
+  w->nv=0;
+  w->ncalls=0;
+  w->ncall_args=0;
+  w->vcap=f->nv > 64 ? f->nv : 64;
+  w->v=malloc(w->vcap*sizeof *w->v);
+  w->block=calloc(f->nb,sizeof *w->block);
+  w->bcap=f->nb;
+  w->vars=calloc(f->nvars ? f->nvars : 1,sizeof *w->vars);
+  w->varcap=f->nvars;
+  unsigned ca=0, calls=0;
+  for (unsigned i=0;i<f->nv;i++) if (f->v[i].op==AIR_CALL) {
+    unsigned n=f->calls[f->v[i].aux].nargs;
+    if (n>AIR_MAX_VALUES-ca) {
+      w->calls=NULL; w->call_args=NULL;
+      return 0;
+    }
+    ca+=n; calls++;
+  }
+  w->calls=calloc(calls?calls:1,sizeof *w->calls);
+  w->call_args=calloc(ca?ca:1,sizeof *w->call_args);
+  w->callcap=calls; w->call_argcap=ca;
+  unsigned *map=calloc(f->nv?f->nv:1,sizeof *map);
+  int ok=0;
+  if (!map || !w->v || !w->block || !w->vars || !w->calls || !w->call_args) goto done;
+  for (unsigned i=0;i<f->nvars;i++) {
+    w->vars[i]=f->vars[i];
+    if (narrow_int(w->vars[i].type)) w->vars[i].type=AIR_U64;
+  }
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    AirBlock *dest=&w->block[k];
+    *dest=*b;
+    dest->start=w->nv;
+    for (unsigned i=b->start;i<b->end;i++) {
+      AirValue v=f->v[i];
+      AirType type=v.type;
+      int arity=air_arity(v.op);
+      AirType a=arity>=1 ? f->v[v.a].type : AIR_U64;
+      AirType btype=arity>=2 ? f->v[v.b].type : AIR_U64;
+      if (arity>=1) v.a=map[v.a];
+      if (arity>=2) v.b=map[v.b];
+      if (arity==3) v.c=map[v.c];
+      if (narrow_int(type)) v.type=AIR_U64;
+      AirLiteralArith lit;
+      unsigned id;
+      if (air_match_divisibility(f,&f->v[i],&lit)) {
+        id=air_expand_divisibility(w,&lit,map[lit.operand],(AirCc)v.aux);
+        if (id==UINT_MAX) goto done;
+        w->v[id].line=v.line;
+        map[i]=id;
+        continue;
+      }
+      if (air_match_arithmetic(f,&f->v[i],&lit)) {
+        id=air_expand_arithmetic(target,f,&f->v[i],w,&lit,map[lit.operand],v.b);
+        if (id==UINT_MAX) goto done;
+        /* An identity may reuse an earlier definition; retain its line. */
+        if (id!=map[lit.operand]) w->v[id].line=v.line;
+        map[i]=narrow_ext(w,id,type,0);
+        if (map[i]==UINT_MAX) goto done;
+        continue;
+      }
+      switch (v.op) {
+      case AIR_IMM:
+        if (narrow_int(type)) v.imm &= (UINT64_C(1)<<air_int_width(type))-1;
+        break;
+      case AIR_COPY:
+        if (air_int_signed(a) && air_int_width(type)>air_int_width(a))
+          v.a=narrow_ext(w,v.a,a,1);
+        break;
+      case AIR_SDIV: case AIR_SMOD:
+        v.a=narrow_ext(w,v.a,a,1);
+        v.b=narrow_ext(w,v.b,btype,1);
+        break;
+      case AIR_SAR: case AIR_I2F:
+        v.a=narrow_ext(w,v.a,a,1);
+        break;
+      case AIR_ICMP:
+        if (v.aux>=AIR_CC_SLT && v.aux<=AIR_CC_SGE) {
+          v.a=narrow_ext(w,v.a,a,1);
+          v.b=narrow_ext(w,v.b,btype,1);
+        }
+        break;
+      case AIR_VSET: {
+        AirType slot=f->vars[v.imm].type;
+        if (narrow_int(slot)) v.a=narrow_ext(w,v.a,slot,0);
+        break;
+      }
+      case AIR_CALL: {
+        AirCall spec=f->calls[v.aux];
+        unsigned start=spec.arg_start;
+        spec.arg_start=w->ncall_args;
+        for (unsigned j=0;j<spec.nargs;j++) {
+          AirCallArg arg=f->call_args[start+j];
+          arg.val=abi_extend(w,map[arg.val],f->v[arg.val].type,target);
+          if (arg.val==UINT_MAX) goto done;
+          w->call_args[w->ncall_args++]=arg;
+        }
+        if (!spec.is_short) v.a=map[v.a];
+        if (spec.has_vargc_val) spec.vargc_val=map[spec.vargc_val];
+        v.aux=(int)w->ncalls;
+        w->calls[w->ncalls++]=spec;
+        break;
+      }
+      default: break;
+      }
+      if (v.a==UINT_MAX || v.b==UINT_MAX || v.c==UINT_MAX) goto done;
+      id=narrow_emit(w,v);
+      if (v.op!=AIR_IMM && v.op!=AIR_VSET)
+        id=narrow_ext(w,id,type,0);
+      if (id==UINT_MAX) goto done;
+      map[i]=id;
+    }
+    if (b->exit==AIR_RET || b->exit==AIR_JNZ || b->exit==AIR_JMPI) {
+      dest->result=map[b->result];
+      if (b->exit==AIR_RET)
+        dest->result=abi_extend(w,dest->result,f->v[b->result].type,target);
+      if (dest->result==UINT_MAX) goto done;
+    }
+    dest->end=w->nv;
+  }
+  ok=1;
+done:
+  free(map);
+  return ok;
+}
+
+/* For clients that own the mutable IR arrays and use emitters directly.
+ * A failed expansion leaves the input intact. Borrowing clients use the
+ * copy form instead. Neither path touches the native code/reloc buffers. */
+static inline int air_lower_integers_owned(AirTarget target, AirFunction *f) {
+  if (!air_valid(f)) return 0;
+  if (!air_needs_integer_lowering(f)) return 1;
+  AirFunction next;
+  if (!air_lower_integer_copy(target,f,&next) || !air_valid(&next)) {
+    air_free_integer_copy(&next);
+    return !air_has_narrow_integers(f);
+  }
+  air_free_integer_copy(f);
+  *f=next;
+  return 1;
+}

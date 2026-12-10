@@ -169,3 +169,19 @@ bit patterns. `emit-reloc` supports absolute data references through a
 fixed 10-byte signed LEB128 `i64.const` relocation. Resolve these before
 instantiating the module. It supports task-local static frames for non-calling, non-suspending leaf functions. It does not yet support nested frames,
 foreign/suspending calls, or the Aiwnios compiler entry point.
+
+### Shared integer strength reduction
+
+Pass typed integer operations to AIR as ordinary multiply, divide, remainder,
+and compare instructions. The shared lowering accepts 8-, 16-, 32-, and 64-bit
+integers, reduces power-of-two multiply/divide/remainder, and replaces other
+known integer divisors with reciprocal multiplication and correction. For odd
+divisors, an equality or inequality test against a zero remainder can use a
+modular inverse without computing the remainder. RV64 can keep a native
+`rem` for small signed 64-bit divisors when the remainder itself is needed.
+
+Zero divisors, signed `-1` division/remainder, and dynamic divisors keep
+their existing target behavior. Native embedders using the emitters directly
+can call `air_lower_integers_owned` from `air/integer_lowering.h` before
+the non-growing optimizer. The library compile entry points do this lowering
+automatically without taking ownership of caller-owned buffers.

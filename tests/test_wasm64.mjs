@@ -82,6 +82,45 @@ ret 2
       }
     }
   }
+  for (const width of [8, 16, 32, 64]) for (const signed of [false, true]) {
+    const t=(signed?'i':'u')+width;
+    const canon=signed?BigInt.asIntN:BigInt.asUintN;
+    const sign=1n<<BigInt(width-1);
+    for (const d of [7n, 10n, sign-1n, signed?-7n:sign+1n]) {
+      for (const mode of ['div','rem','eq','ne']) {
+        const divided=mode==='div';
+        const cmp=mode==='eq'||mode==='ne';
+        const run=emit(`air 3
+fn f ${cmp?'i64':t} ${t}
+block 0
+0 = arg ${t} 0 0 0 0 0
+1 = imm ${t} 0 0 0 0 ${BigInt.asUintN(width,d)}
+2 = ${signed?'s':'u'}${divided?'div':'mod'} ${t} 0 1 0 0 0
+${cmp?`3 = imm ${t} 0 0 0 0 0
+4 = icmp bool 2 3 0 ${mode==='eq'?0:1} 0
+ret 4`:'ret 2'}
+`).run;
+        for (const input of [0n, 1n, d, d-1n, d+1n, -1n, -d, -d-1n,
+                             sign, sign-1n, sign+1n, 2n*sign-1n]) {
+          const x=canon(width,input);
+          const r=divided?x/d:x%d;
+          const expected=cmp?BigInt((r===0n)===(mode==='eq')):canon(width,r);
+          assert.equal(run(BigInt.asIntN(64,input)),BigInt.asIntN(64,expected));
+        }
+      }
+    }
+  }
+  for (const [d, x] of [[0n, 42n], [(1n<<64n)-1n, -(1n<<63n)]]) {
+    const run=emit(`air 3
+fn f i64 i64
+block 0
+0 = arg i64 0 0 0 0 0
+1 = imm i64 0 0 0 0 ${d}
+2 = sdiv i64 0 1 0 0 0
+ret 2
+`).run;
+    assert.throws(() => run(x), WebAssembly.RuntimeError);
+  }
   for (const t of ['f32','f64']) {
     const run=emit(`air 3
 fn f ${t} ${t}
