@@ -351,14 +351,22 @@ static void wasm_switch_jcc(Wasm *w, unsigned dst, unsigned k, unsigned nb,
   }
 }
 
+static void wasm_switch_index(Wasm *w, unsigned sel, uint64_t first);
+
 static void wasm_switch_tree(Wasm *w, const AirSwitchCase *c, unsigned n,
                              unsigned dft, unsigned sel, unsigned k, unsigned nb,
                              unsigned depth, int dispatch, unsigned pc) {
   if (n <= 3) {
     for (unsigned j = 0; j < n; j++) {
-      local(w, 0x20, sel);
-      iconst(w, 0x42, c[j].key);
-      put(w, 0x51); /* i64.eq */
+      if (c[j].span) {
+        wasm_switch_index(w, sel, c[j].key);
+        iconst(w, 0x42, c[j].span);
+        put(w, 0x58); /* i64.le_u */
+      } else {
+        local(w, 0x20, sel);
+        iconst(w, 0x42, c[j].key);
+        put(w, 0x51); /* i64.eq */
+      }
       wasm_switch_jcc(w, c[j].block, k, nb, depth, dispatch, pc);
     }
     wasm_switch_jump(w, dft, k, nb, depth, dispatch, pc);
@@ -445,7 +453,7 @@ static void wasm_emit_switch(Wasm *w, const AirFunction *f, const AirBlock *b,
   put(w, 0xa7); /* i32.wrap_i64 */
   local(w, 0x0e, p.span);
   for (unsigned i = 0, j = 0; i < p.span; i++) {
-    unsigned dst = j < sw->count && c[j].key == p.first + i ? c[j++].block : dft;
+    unsigned dst = air_switch_table_target(c, sw->count, &j, p.first + i, dft);
     uleb(w, dst - k - 1);
   }
   uleb(w, dft - k - 1);

@@ -41,7 +41,8 @@ by declaration order, starting at zero.
 | `bounds` | `BASE SPAN SHADOW FAIL_FN`; addresses must be supplied by the embedding program |
 | `callarg` | `VALUE IS_F64` |
 | `call` | `ARG_START NARGS RET_F64 IS_VARARG IS_SHORT HAS_VARGC_VAL FRAME_READ_ONLY SHORT_DATA_IDX VARGC_IMM VARGC_VAL`; use -1 for an unused short data id |
-| `switchcase` | `KEY BLOCK`; each key is a 64-bit bit pattern |
+| `switchcase` | `KEY BLOCK`; singleton with a 64-bit key |
+| `switchrange` | `LOW HIGH BLOCK`; inclusive range in signed 64-bit order |
 | `switchmap` | `FIRST COUNT DEFAULT_BLOCK`; case offsets and map IDs are zero-based |
 | `raw` | `HEX RELOC_START NRELOCS`; `-` is empty, the relocation table belongs to the host |
 
@@ -55,10 +56,10 @@ shows the call and sign-extension for libc's 32-bit result.
 
 ## Switches
 
-A switch's selector is a word-sized integer or boolean. Each map's keys are
-unique and sorted by their signed 64-bit interpretation; equality compares
-the bits. Missing keys go to the default block, which may be a trap.
-Multiple keys can share a target. See [switch.air](../examples/switch.air).
+A switch's selector is a word-sized integer or boolean. A map counts
+entries, not covered values. Its singleton cases and inclusive ranges must
+be disjoint and sorted in signed 64-bit order. Misses go to the default
+block, which may be a trap. Multiple entries can share a target. See [switch.air](../examples/switch.air).
 
 All backends try short chains of merged ranges before dispatching individual
 keys. A scattered set of keys with one nondefault destination and a span of

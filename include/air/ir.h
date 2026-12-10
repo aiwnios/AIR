@@ -86,11 +86,13 @@ typedef struct {
   int line;
 } AirBlock;
 
-/* Cases are unique and sorted by the signed interpretation of their 64-bit
- * keys. Equality itself is bitwise. Holes and misses go to default_block. */
+/* Disjoint inclusive intervals in signed 64-bit key order. A singleton
+ * has span == 0; span is the unsigned distance from key to the last key.
+ * Holes and misses go to default_block. */
 typedef struct {
   uint64_t key;
   unsigned block;
+  uint64_t span;
 } AirSwitchCase;
 
 typedef struct {

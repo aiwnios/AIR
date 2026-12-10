@@ -65,13 +65,18 @@ static const char *full_meta(Program *p, int n, char **w) {
     if (n != 5 || !literal(w[1],AIR_U64,&f->bc_base) || !literal(w[2],AIR_U64,&f->bc_span) ||
         !literal(w[3],AIR_U64,&f->bc_shadow) || !literal(w[4],AIR_U64,&f->bc_fail_fn))
       return "expected bounds BASE SPAN SHADOW FAIL_FN";
-  } else if (word(w[0],"switchcase")) {
-    uint64_t key;
-    if (n != 3 || !literal(w[1], *w[1] == '-' ? AIR_I64 : AIR_U64, &key) ||
-        !number(w[2],FULL_MAX_BLOCKS,&a[0]) || f->nswitch_cases >= FULL_MAX_VALUES)
-      return "expected switchcase KEY BLOCK";
+  } else if (word(w[0],"switchcase") || word(w[0],"switchrange")) {
+    int range = word(w[0],"switchrange");
+    uint64_t key, last;
+    if (n != 3 + range || !literal(w[1], *w[1] == '-' ? AIR_I64 : AIR_U64, &key) ||
+        !number(w[2+range],FULL_MAX_BLOCKS,&a[0]) || f->nswitch_cases >= FULL_MAX_VALUES)
+      return "expected switchcase KEY BLOCK or switchrange LOW HIGH BLOCK";
+    last = key;
+    if (range && (!literal(w[2], *w[2] == '-' ? AIR_I64 : AIR_U64, &last) ||
+                  air_switch_order(last) < air_switch_order(key)))
+      return "invalid signed switch range";
     if (!air_switch_reserve(f, f->nswitches, f->nswitch_cases + 1)) return "out of memory";
-    f->switch_cases[f->nswitch_cases++] = (AirSwitchCase){key,a[0]};
+    f->switch_cases[f->nswitch_cases++] = (AirSwitchCase){key,a[0],last-key};
   } else if (word(w[0],"switchmap")) {
     if (n != 4 || !number(w[1],FULL_MAX_VALUES+1,&a[0]) ||
         !number(w[2],FULL_MAX_VALUES+1,&a[1]) || !number(w[3],FULL_MAX_BLOCKS,&a[2]) ||

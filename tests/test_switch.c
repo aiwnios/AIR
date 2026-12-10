@@ -183,16 +183,85 @@ static void leaf_switch_homes(void) {
 }
 #endif
 
+static void first_class_ranges(void) {
+  /* More than four destinations, including a vast range and signed
+     extremes. This forces the sparse tree rather than the compact chain. */
+  static const AirSwitchCase cases[] = {
+    {UINT64_C(0x8000000000000000),1,3},
+    {(uint64_t)-3000000000000LL,2,UINT64_C(2999999999900)},
+    {(uint64_t)-8,3,UINT64_C(16)},
+    {11,4,0},
+    {777,5,UINT64_C(12)},
+    {UINT64_C(0x7ffffffffffffffc),6,3},
+  };
+  AirSwitchCase map[LENGTH(cases)];
+  memcpy(map,cases,sizeof map);
+  AirValue v[8]={{.op=AIR_ARG,.type=AIR_I64}};
+  AirBlock b[8]={{.start=0,.end=1,.exit=AIR_SWITCH}};
+  for (unsigned j=1;j<8;j++) {
+    v[j]=(AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=j};
+    b[j]=(AirBlock){.start=j,.end=j+1,.exit=AIR_RET,.result=j};
+  }
+  uint8_t abi[]={0};
+  AirSwitch sw={0,LENGTH(cases),7};
+  AirFunction f={.v=v,.nv=8,.block=b,.nb=8,.argc=1,.param_f64=abi,.switches=&sw,
+                 .nswitches=1,.switch_cases=map,.nswitch_cases=LENGTH(cases)};
+  assert(air_valid(&f) && !air_switch_plan(&f,b).span);
+  AirSwitchCompact compact;
+  assert(air_switch_compact(&f,b,&compact)==AIR_SWITCH_GENERAL);
+  map[2].key=(uint64_t)-101;
+  assert(!air_valid(&f));
+  map[2]=cases[2];
+  map[5].span=4;
+  assert(!air_valid(&f));
+  map[5]=cases[5];
+  for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_WASM32;t++) {
+    AirMachineCode code={0};
+    assert(air_compile_copy(t,&f,&code) && code.size<2048);
+#if defined(__linux__) && defined(__x86_64__)
+    if (t==AIR_TARGET_X64_SYSV) {
+      void *entry=mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+      assert(entry!=MAP_FAILED);
+      memcpy(entry,code.bytes,code.size);
+      assert(mprotect(entry,code.size,PROT_READ|PROT_EXEC)==0);
+      uint64_t (*fn)(uint64_t)=entry;
+      uint64_t r=5;
+      for (unsigned i=0;i<8192;i++) {
+        r=r*UINT64_C(6364136223846793005)+1;
+        const AirSwitchCase *c=&cases[i%LENGTH(cases)];
+        uint64_t x=i<36 ? c->key + (i/6>=3 ? c->span : 0) + (i/6%3) - 1
+                        : (i&1 ? r : c->key + (r & 8191));
+        unsigned want=7;
+        for (unsigned j=0;j<LENGTH(cases);j++)
+          if (x-cases[j].key<=cases[j].span) want=cases[j].block;
+        assert(air_switch_find(&f,&sw,x)==want && fn(x)==want);
+      }
+      assert(munmap(entry,code.size)==0);
+    }
+#endif
+    air_machine_code_dispose(&code);
+  }
+  /* A dense table can equally contain intervals: no hole aliases a case. */
+  for (unsigned j=0;j<4;j++) map[j]=(AirSwitchCase){j*3, j+1, 1};
+  sw.count=4;
+  AirSwitchPlan plan=air_switch_plan(&f,b);
+  assert(air_valid(&f) && plan.span==11 && plan.first==0 && plan.guarded);
+  for (unsigned i=0,j=0;i<plan.span;i++)
+    assert(air_switch_table_target(map,sw.count,&j,i,7) == (i%3==2 ? 7 : i/3+1));
+}
+
 int main(void) {
 #if defined(__linux__) && defined(__x86_64__)
   leaf_switch_homes();
 #endif
   for (int mode=0;mode<12;mode++) dispatch(mode);
-  const char *ir="air 3\nfn f i64 i64\nswitchcase -1 1\nswitchmap 0 1 2\n"
+  first_class_ranges();
+  const char *ir="air 3\nfn f i64 i64\nswitchrange -1 10 1\nswitchmap 0 1 2\n"
                  "block 0\n0 = arg i64 0 0 0 0 0\nswitch 0 0\n"
                  "block 1\n1 = imm i64 0 0 0 0 12\nret 1\nblock 2\ntrap\n";
   AirTextProgram *p=air_text_parse(ir,strlen(ir),NULL);
   assert(p && air_text_function(p)->block[0].exit == AIR_SWITCH);
+  assert(air_text_function(p)->switch_cases[0].span==11);
   air_text_free(p);
   puts("AIR_SWITCH_PASS");
 }

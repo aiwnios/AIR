@@ -16,7 +16,9 @@ function compile(target, path) {
 }
 
 function fixture(keys, mask, backwards = false) {
-  const cases = keys.map(k => `switchcase ${k} ${backwards ? 1 : 2}`).join('\n');
+  const cases = keys.map(k => Array.isArray(k)
+    ? `switchrange ${k[0]} ${k[1]} ${backwards ? 1 : 2}`
+    : `switchcase ${k} ${backwards ? 1 : 2}`).join('\n');
   const first = `air 3\nfn f i64 i64\n${cases}\nswitchmap 0 ${keys.length} 3\n`;
   if (backwards) return first + `slot i64
 block 0
@@ -57,6 +59,22 @@ try {
     const run = compile(target, source);
     for (let i = -10n; i < 10n; i++)
       assert.equal(run((1n << 54n) + i), expected[Number(i & 7n)]);
+    for (const backwards of [false, true]) {
+      const file = join(work, 'ranges.air');
+      writeFileSync(file, fixture([[-(1n << 61n), -1n], [5n, 10n],
+                                  [1n << 60n, 1n << 61n]], null, backwards));
+      const range = compile(target, file);
+      assert.equal(range(-(1n << 61n)), 12n);
+      assert.equal(range(-(1n << 61n) - 1n), 1n);
+      assert.equal(range(-1n), 12n);
+      assert.equal(range(0n), 1n);
+      assert.equal(range(4n), 1n);
+      assert.equal(range(5n), 12n);
+      assert.equal(range(10n), 12n);
+      assert.equal(range(11n), 1n);
+      assert.equal(range(1n << 61n), 12n);
+      assert.equal(range((1n << 61n) + 1n), 1n);
+    }
     const samples = [
       [[-4n,-3n,-2n,-1n,0n,1n,2n,3n], null, false],
       [[-8n,-4n,1n,7n,55n], null, false],

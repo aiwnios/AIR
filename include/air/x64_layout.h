@@ -949,14 +949,24 @@ static void x64_switch_cmp(X64Stream *s, unsigned sel, unsigned tmp, uint64_t im
   }
 }
 
-static int x64_switch_tree(X64Stream *s, unsigned sel, unsigned tmp,
+static void x64_switch_index(X64Stream *s, unsigned index, unsigned sel,
+                             unsigned tmp, uint64_t first);
+
+static int x64_switch_tree(X64Stream *s, unsigned sel, unsigned tmp, unsigned idx,
                            const AirSwitchCase *c, unsigned n, unsigned dft,
                            const unsigned *offs) {
   if (!x64_ensure(s, 96)) return 0;
   if (n <= 3) {
     for (unsigned j = 0; j < n; j++) {
-      x64_switch_cmp(s, sel, tmp, c[j].key);
-      unsigned site = x64_jcc_rel32(s, 4); /* eq */
+      unsigned cc = 4;
+      if (c[j].span) {
+        x64_switch_index(s, idx, sel, tmp, c[j].key);
+        x64_switch_cmp(s, idx, tmp, c[j].span);
+        cc = 6; /* unsigned <= */
+      } else {
+        x64_switch_cmp(s, sel, tmp, c[j].key);
+      }
+      unsigned site = x64_jcc_rel32(s, cc);
       if (offs && !x64_switch_rel32(s, site, offs[c[j].block])) return 0;
     }
     unsigned site = x64_jmp_rel32(s);
@@ -965,9 +975,9 @@ static int x64_switch_tree(X64Stream *s, unsigned sel, unsigned tmp,
   unsigned mid = n / 2;
   x64_switch_cmp(s, sel, tmp, c[mid].key);
   unsigned left = x64_jcc_rel32(s, 12); /* signed lt */
-  if (!x64_switch_tree(s, sel, tmp, c + mid, n - mid, dft, offs) ||
+  if (!x64_switch_tree(s, sel, tmp, idx, c + mid, n - mid, dft, offs) ||
       !x64_switch_rel32(s, left, s->len)) return 0;
-  return x64_switch_tree(s, sel, tmp, c, mid, dft, offs);
+  return x64_switch_tree(s, sel, tmp, idx, c, mid, dft, offs);
 }
 
 static void x64_switch_index(X64Stream *s, unsigned index, unsigned sel,
@@ -1039,7 +1049,7 @@ static int x64_emit_switch(X64Stream *s, const AirFunction *f, const AirBlock *b
   unsigned base = l->tmp1, tmp = l->tmp2;
   if (kind != AIR_SWITCH_GENERAL)
     return x64_switch_compact(s, l, x, kind, &compact, dft, next, offs);
-  if (!p.span) return x64_switch_tree(s, x, base, c, sw->count, dft, offs);
+  if (!p.span) return x64_switch_tree(s, x, base, tmp, c, sw->count, dft, offs);
   x64_switch_index(s, l->tmp0, x, base, p.first);
   x = l->tmp0;
   if (p.guarded) {
@@ -1058,7 +1068,7 @@ static int x64_emit_switch(X64Stream *s, const AirFunction *f, const AirBlock *b
   unsigned table = s->len;
   if (!x64_switch_rel32(s, address, table)) return 0;
   for (unsigned i = 0, j = 0; i < p.span; i++) {
-    unsigned dst = j < sw->count && c[j].key == p.first + i ? c[j++].block : dft;
+    unsigned dst = air_switch_table_target(c, sw->count, &j, p.first + i, dft);
     x64_put(s, offs ? (uint32_t)((int64_t)offs[dst] - table) : 0, 4);
   }
   return !s->failed;

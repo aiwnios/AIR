@@ -39,8 +39,8 @@ static inline int air_switch_valid(const AirFunction *f, const AirBlock *b,
   *budget -= sw->count;
   for (unsigned j = 0; j < sw->count; j++) {
     const AirSwitchCase *c = &f->switch_cases[sw->start + j];
-    if (c->block >= f->nb ||
-        (j && air_switch_order(c[-1].key) >= air_switch_order(c->key))) return 0;
+    if (c->block >= f->nb || c->span > UINT64_MAX - air_switch_order(c->key) ||
+        (j && air_switch_order(c[-1].key) + c[-1].span >= air_switch_order(c->key))) return 0;
   }
   return 1;
 }
@@ -59,11 +59,20 @@ static inline unsigned air_switch_find(const AirFunction *f, const AirSwitch *sw
   while (lo < hi) {
     unsigned mid = lo + (hi - lo) / 2;
     const AirSwitchCase *c = &f->switch_cases[sw->start + mid];
-    if (c->key == key) return c->block;
+    if (key - c->key <= c->span) return c->block;
     if (air_switch_order(c->key) < air_switch_order(key)) lo = mid + 1;
     else hi = mid;
   }
   return sw->default_block;
+}
+
+/* Only used once a bounded codegen table has actually been chosen. */
+static inline unsigned air_switch_table_target(const AirSwitchCase *c, unsigned n,
+                                                unsigned *cursor, uint64_t key,
+                                                unsigned dft) {
+  while (*cursor < n && air_switch_order(c[*cursor].key) + c[*cursor].span <
+                        air_switch_order(key)) ++*cursor;
+  return *cursor < n && key - c[*cursor].key <= c[*cursor].span ? c[*cursor].block : dft;
 }
 
 typedef struct { uint64_t first; unsigned span; int guarded; } AirSwitchPlan;
@@ -120,10 +129,11 @@ static inline unsigned air_switch_case_body(const AirFunction *f, unsigned targe
 static inline AirSwitchKind air_switch_compact(const AirFunction *f, const AirBlock *b,
                                                 AirSwitchCompact *out) {
   const AirSwitch *sw = &f->switches[b->target];
-  if (sw->count < 2) return AIR_SWITCH_GENERAL;
+  if (!sw->count || (sw->count == 1 && !f->switch_cases[sw->start].span))
+    return AIR_SWITCH_GENERAL;
   const AirSwitchCase *c = &f->switch_cases[sw->start];
   uint64_t first = 0, last = 0, mask = 0;
-  unsigned hit = 0, n = 0, nruns = 0;
+  unsigned hit = 0, n = 0, nkeys = 0, nruns = 0;
   unsigned dft = air_switch_case_body(f, sw->default_block);
   int bits = 1;
   for (unsigned j = 0; j < sw->count; j++) {
@@ -132,30 +142,32 @@ static inline AirSwitchKind air_switch_compact(const AirFunction *f, const AirBl
     uint64_t key = c[j].key;
     if (!n) { first = key; hit = target; }
     uint64_t delta = key - first;
-    bits &= delta < 64 && target == hit;
-    if (bits) mask |= UINT64_C(1) << delta;
-    last = key;
+    uint64_t span = c[j].span;
+    bits &= delta < 64 && span < 64 - (delta & 63) && target == hit;
+    if (bits) mask |= (UINT64_MAX >> (63 - span)) << delta;
+    last = key + span;
+    nkeys += span >= 7 ? 8 : (unsigned)span + 1;
     n++;
     if (nruns <= AIR_SWITCH_MAX_RUNS) {
       AirSwitchRun *tail = nruns ? &out->runs[nruns - 1] : NULL;
       if (tail && key - tail->last == 1 && tail->target == target) {
-        tail->last = key;
+        tail->last = last;
       } else {
         if (nruns < AIR_SWITCH_MAX_RUNS)
-          out->runs[nruns] = (AirSwitchRun){key, key, target};
+          out->runs[nruns] = (AirSwitchRun){key, last, target};
         nruns++;
       }
     }
     if (!bits && nruns > AIR_SWITCH_MAX_RUNS) return AIR_SWITCH_GENERAL;
   }
-  if (bits && n >= 4 && nruns >= 3) {
+  if (bits && nkeys >= 4 && nruns >= 3) {
     out->guarded = !air_switch_range_proven(f, b, first, last);
     out->runs[0] = (AirSwitchRun){first, last, hit};
     out->mask = mask;
     return AIR_SWITCH_BITS;
   }
   if (nruns <= AIR_SWITCH_MAX_RUNS &&
-      (!nruns || (n > nruns && (nruns <= 2 || n >= 2 * nruns)))) {
+      (!nruns || (nkeys > nruns && (nruns <= 2 || nkeys >= 2 * nruns)))) {
     out->nruns = nruns;
     out->guarded = nruns != 1 || !air_switch_range_proven(f, b, first, last);
     return AIR_SWITCH_RUNS;
@@ -168,11 +180,14 @@ static inline AirSwitchKind air_switch_compact(const AirFunction *f, const AirBl
  * even when a missing default is represented by a trap. */
 static inline AirSwitchPlan air_switch_plan(const AirFunction *f, const AirBlock *b) {
   const AirSwitch *sw = &f->switches[b->target];
-  if (sw->count < 5) return (AirSwitchPlan){0};
+  if (!sw->count) return (AirSwitchPlan){0};
   const AirSwitchCase *c = &f->switch_cases[sw->start];
-  uint64_t first = c[0].key, last = c[sw->count - 1].key;
+  uint64_t first = c[0].key, last = c[sw->count - 1].key + c[sw->count - 1].span;
   uint64_t diff = last - first;  /* wraps across zero, not across signed order */
-  if (diff >= 4096 || diff + 1 > 2u * sw->count) return (AirSwitchPlan){0};
+  if (diff >= 4096) return (AirSwitchPlan){0};
+  uint64_t occupied = 0;
+  for (unsigned j = 0; j < sw->count; j++) occupied += c[j].span + 1;
+  if (occupied < 5 || diff + 1 > 2 * occupied) return (AirSwitchPlan){0};
   int guards = !air_switch_range_proven(f, b, first, last);
   return (AirSwitchPlan){first,(unsigned)diff + 1,guards};
 }

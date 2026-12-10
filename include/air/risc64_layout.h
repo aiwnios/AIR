@@ -1156,12 +1156,19 @@ static void risc_switch_cmp_reg(RiscLayout *l, unsigned reg, uint64_t imm, AirCc
   risc_skip_cmp(s, reg, l->t1, cc, skip);
 }
 
+static void risc_switch_index(RiscLayout *l, unsigned dst, uint64_t first);
+
 static int risc_switch_tree(RiscLayout *l, const AirSwitchCase *c, unsigned n,
                             unsigned dft, const unsigned *offs) {
   AirRiscCode *s = l->s;
   if (n <= 3) {
     for (unsigned j = 0; j < n; j++) {
-      risc_switch_cmp_reg(l, l->t0, c[j].key, AIR_CC_EQ);
+      if (c[j].span) {
+        risc_switch_index(l, l->t2, c[j].key);
+        risc_switch_cmp_reg(l, l->t2, c[j].span, AIR_CC_ULE);
+      } else {
+        risc_switch_cmp_reg(l, l->t0, c[j].key, AIR_CC_EQ);
+      }
       if (!risc_switch_jump(l, c[j].block, offs)) return 0;
     }
     return risc_switch_jump(l, dft, offs);
@@ -1255,7 +1262,7 @@ static int risc_emit_switch(RiscLayout *l, const AirBlock *b, const unsigned *of
   unsigned table = s->len;
   if (s->failed || !risc_patch_relative(s->bytes + addr, s->rv, (int64_t)table - addr)) return 0;
   for (unsigned i = 0, j = 0; i < p.span; i++) {
-    unsigned dst = j < sw->count && c[j].key == p.first + i ? c[j++].block : dft;
+    unsigned dst = air_switch_table_target(c, sw->count, &j, p.first + i, dft);
     risc_word(s, offs ? (uint32_t)((int64_t)offs[dst] - table) : 0);
   }
   return !s->failed;
