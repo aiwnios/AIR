@@ -774,6 +774,8 @@ static void poll_backedge(Wasm *w,const AirWasmJitOptions *poll,unsigned ffi,
   put(w,0x0b);
 }
 
+#include "wasm_loop_fill.inc"
+
 static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error,const AirWasmJitOptions *poll, int bundle) {
   if ((!poll && f->is_vararg) || (!aux && f->ncalls) || f->nasms || f->npins || f->bc_fail_fn)
@@ -1030,6 +1032,11 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         emitted_tries++;
       }
     }
+    /* Only the straight-line preheader executes the vector prefix. Alternate
+     * entries, the original scalar backedge and tails bypass it. */
+    if (memory64 && !aux && !shared && !poll && (f->target_features&AIR_FEATURE_SIMD128) &&
+        k+1<f->nb && (b->exit==AIR_NEXT || (b->exit==AIR_JMP && b->target==k+1)))
+      wasm_try_vector_fill(&w,f,&alloc,k+1,nargs);
     if (polling && backedge(f,k))
       poll_backedge(&w,poll,calls.suspend,top,cell,(unsigned)f->frame_size);
     switch (b->exit) {

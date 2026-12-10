@@ -86,6 +86,9 @@ if(AIR_BUILD_TESTS)
   if(AIR_BUILD_TOOLS)
     find_program(AIR_NODE node)
     if(AIR_NODE)
+      add_test(NAME air_wasm_fill COMMAND "${AIR_NODE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm_fill.mjs" "$<TARGET_FILE:airc>")
+      set_tests_properties(air_wasm_fill PROPERTIES SKIP_RETURN_CODE 77)
       add_test(NAME air_wasm_switch COMMAND "${AIR_NODE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm_switch.mjs" "$<TARGET_FILE:airc>"
         "${CMAKE_CURRENT_SOURCE_DIR}/examples/switch.air")

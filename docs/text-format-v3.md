@@ -64,6 +64,17 @@ non-atomic reads. No target feature is inferred from the machine running
 `airc`. With the C API, set the corresponding `AirFunction.target_features`
 bits only when the execution target supports them.
 
+On standalone, non-shared Wasm64, `feature simd128` also enables a small
+loop recognizer. An ordinary scalar loop that stores an invariant integer,
+advances the pointer by the store width, and counts down to zero can use
+`i16x8.splat`, `i32x4.splat`, or `i64x2.splat` with `v128.store`; a byte
+fill uses `memory.fill` instead. No new source opcode is needed. The emitter
+checks the entire span once at the preheader: an out-of-bounds fill still
+executes scalar stores up to the exact original trap. A legal partial vector
+runs in the original loop. Shared memories, Aiwnios's shared runtime profile,
+and polled loops are excluded. This does not vectorize all forms of array
+initialization.
+
 For atomic compare-exchange, `3 = atomic_cas u64 0 1 2 4 0` takes
 address 0, expected value 1, and replacement value 2 and performs a
 32-bit CAS. The address must be naturally aligned. `AUX` can be 1, 2,
