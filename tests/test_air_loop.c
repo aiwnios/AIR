@@ -1,0 +1,150 @@
+#define _GNU_SOURCE
+#undef NDEBUG
+#include "air/air.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+#define N(x) (sizeof(x) / sizeof((x)[0]))
+#define V(opcode, x, y, literal, mode) \
+  {.op=AIR_##opcode, .type=AIR_U64, .a=x, .b=y, .imm=literal, .aux=mode}
+#define ARG(i) V(ARG,0,0,i,0)
+#define GET(i) V(VGET,0,0,i,0)
+#define SET(i,v) V(VSET,v,0,i,0)
+#define IMM(i) V(IMM,0,0,i,0)
+#define ALU(op,x,y) V(op,x,y,0,0)
+#define B(s,e,t,r,j) {.start=s,.end=e,.exit=AIR_##t,.result=r,.target=j}
+
+#if defined(__linux__) && defined(__x86_64__)
+static __attribute__((noinline)) uint64_t win_call(void *p, uint64_t x, uint64_t y, uint64_t z) {
+  uint64_t (__attribute__((ms_abi)) *fn)(uint64_t,uint64_t,uint64_t)=p;
+  return fn(x,y,z);
+}
+#endif
+
+static uint64_t run(void *p, AirTarget target, uint64_t x, uint64_t y, uint64_t z) {
+#if defined(__linux__) && defined(__x86_64__)
+  if (target == AIR_TARGET_X64_WIN64) return win_call(p,x,y,z);
+#else
+  (void)target;
+#endif
+  uint64_t (*fn)(uint64_t,uint64_t,uint64_t)=p;
+  return fn(x,y,z);
+}
+
+static int native_target(AirTarget t) {
+#if defined(__linux__) && defined(__x86_64__)
+  return t == AIR_TARGET_X64_SYSV || t == AIR_TARGET_X64_WIN64;
+#elif defined(__linux__) && defined(__aarch64__)
+  return t == AIR_TARGET_AARCH64;
+#elif defined(__linux__) && defined(__riscv)
+  return t == AIR_TARGET_RV64;
+#else
+  (void)t;
+  return 0;
+#endif
+}
+
+#if defined(__linux__)
+static void *map_code(AirMachineCode code) {
+  void *p=mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(p!=MAP_FAILED);
+  memcpy(p,code.bytes,code.size);
+  __builtin___clear_cache(p,(char *)p+code.size);
+  assert(mprotect(p,code.size,PROT_READ|PROT_EXEC)==0);
+  return p;
+}
+#endif
+
+/* Carry a count through the latch and rotate the two live values. In
+ * snapshot mode, the old a must survive overwriting its slot before b is
+ * assigned. Coalescing the latch copy is fine; coalescing a and b is not. */
+static void loop(int snapshot) {
+  AirVar slots[4]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
+  uint8_t abi[3]={0};
+  AirValue v[]={
+    ARG(0),SET(0,0),ARG(1),SET(1,2),ARG(2),SET(2,4),
+    GET(2),
+    GET(0),GET(1),ALU(SUB,7,8),
+    GET(0),GET(1),ALU(ADD,10,11),SET(0,12),SET(1,11),
+    GET(2),IMM(1),ALU(SUB,15,16),SET(3,17),
+    GET(3),SET(2,19),
+  };
+  if (snapshot) v[14].a=10;
+  AirBlock b[]={B(0,6,NEXT,0,0),B(6,7,JNZ,6,3),B(7,10,RET,9,0),
+                B(10,19,NEXT,0,0),B(19,21,JMP,0,1)};
+  AirFunction f={.v=v,.nv=N(v),.block=b,.nb=N(b),.vars=slots,.nvars=N(slots),
+                 .argc=N(abi),.param_f64=abi};
+  for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_WASM64;t++) {
+    AirMachineCode code={0};
+    assert(air_compile_copy(t,&f,&code));
+#if defined(__linux__)
+    if (native_target(t)) {
+      void *p=map_code(code);
+      uint64_t seed=113;
+      for (unsigned i=0;i<1024;i++) {
+        uint64_t x=seed=seed*UINT64_C(6364136223846793005)+1;
+        uint64_t y=seed=seed*UINT64_C(6364136223846793005)+1;
+        unsigned n=i%65;
+        uint64_t a=x,b0=y;
+        for (unsigned j=0;j<n;j++) {
+          uint64_t old=a;
+          a+=b0;
+          if (snapshot) b0=old;
+        }
+        assert(run(p,t,x,y,n)==a-b0);
+      }
+      assert(!munmap(p,code.size));
+    }
+#endif
+    air_machine_code_dispose(&code);
+  }
+}
+
+static void indexed(unsigned bits, int sign, int shared) {
+  unsigned width=1u<<bits;
+  AirValue v[]={ARG(0),ARG(1),ARG(2),IMM(bits),ALU(SHL,1,3),ALU(ADD,0,4),
+                V(STORE,5,2,0,0),ALU(ADD,4,0),V(LOAD,7,0,0,0)};
+  v[6].aux=width;
+  v[8].aux=width | ((unsigned)sign<<4);
+  if (shared) v[8].a=5;
+  uint8_t abi[3]={0};
+  AirBlock b=B(0,9,RET,8,0);
+  AirFunction f={.v=v,.nv=N(v),.block=&b,.nb=1,.argc=N(abi),.param_f64=abi};
+  for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_WASM64;t++) {
+    AirMachineCode code={0};
+    assert(air_compile_copy(t,&f,&code));
+#if defined(__linux__)
+    if (native_target(t)) {
+      void *p=map_code(code);
+      uint64_t array[20];
+      uint64_t input=UINT64_C(0xbadc0ffee1e2e3e4);
+      uint64_t mask=UINT64_MAX>>(64-8*width);
+      uint64_t expected=input&mask;
+      if (sign && (expected & (UINT64_C(1)<<(8*width-1)))) expected|=~mask;
+      for (unsigned n=1;n<16;n++) {
+        memset(array,0x55,sizeof array);
+        assert(run(p,t,(uintptr_t)(array+1),n,input)==expected);
+        unsigned char want[sizeof array];
+        memset(want,0x55,sizeof want);
+        memcpy(want+8+n*width,&input,width);
+        assert(!memcmp(want,array,sizeof want));
+      }
+      assert(!munmap(p,code.size));
+    }
+#endif
+    air_machine_code_dispose(&code);
+  }
+}
+
+int main(void) {
+  loop(0);
+  loop(1);
+  for (unsigned i=0;i<4;i++)
+    for (int s=0;s<2;s++)
+      for (int shared=0;shared<2;shared++) indexed(i,s,shared);
+  puts("AIR_LOOP_PASS");
+}

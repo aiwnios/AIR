@@ -796,6 +796,121 @@ static void air_prune_leaf_writes(AirFunction *f, AirAllocation *a) {
   }
 }
 
+/* Coalesce virtual copies before register allocation. AIR's virtual slots
+ * already represent values crossing block edges. Prove that two slots can
+ * share a home using CFG liveness, without introducing cross-block SSA IDs.
+ * Bounded and allocation-free; no changes if the analysis exceeds budget. */
+enum { AIR_COPY_BLOCKS = 16, AIR_COPY_SLOTS = 16, AIR_COPY_VALUES = 192 };
+static int air_coalesce_slot_copies(AirFunction *f, AirAllocation *a) {
+  if (f->nb < 2 || f->nb > AIR_COPY_BLOCKS || f->nvars < 2 ||
+      f->nvars > AIR_COPY_SLOTS || f->nv > AIR_COPY_VALUES ||
+      f->nasms || f->npins || f->nswitches || f->bc_fail_fn) return 0;
+  int backedge = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    backedge |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
+  }
+  if (!backedge) return 0;
+  unsigned short copies[AIR_COPY_VALUES] = {0};
+  unsigned succ[AIR_COPY_BLOCKS], use[AIR_COPY_BLOCKS] = {0};
+  unsigned def[AIR_COPY_BLOCKS] = {0}, in[AIR_COPY_BLOCKS] = {0};
+  unsigned conflict[AIR_COPY_SLOTS] = {0}, parent[AIR_COPY_SLOTS];
+  unsigned copied = 0, read = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    switch (b->exit) {
+    case AIR_JNZ: succ[k] = (1u << (k + 1)) | (1u << b->target);
+      break;
+    case AIR_JMP: succ[k] = 1u << b->target; break;
+    case AIR_NEXT: succ[k] = 1u << (k + 1); break;
+    case AIR_RET: case AIR_TRAP: succ[k] = 0; break;
+    default: return 0;
+    }
+    unsigned written[AIR_COPY_SLOTS] = {0};
+    for (unsigned i = b->start; i < b->end; i++) {
+      if (!a->last[i]) continue;
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_LADDR) return 0;
+      if (v->op == AIR_VGET) {
+        read |= 1u << v->imm;
+        use[k] |= (1u << v->imm) & ~def[k];
+      } else if (v->op == AIR_VSET) {
+        const AirValue *src = &f->v[v->a];
+        if (src->op == AIR_VGET && src->imm != v->imm &&
+            f->vars[src->imm].type == f->vars[v->imm].type &&
+            written[src->imm] <= v->a) {
+          copies[i] = (unsigned short)(src->imm + 1);
+          use[k] |= (1u << src->imm) & ~def[k];
+          copied |= 1u << v->imm;
+        }
+        def[k] |= 1u << v->imm;
+        written[v->imm] = i + 1;
+      }
+    }
+  }
+  if (!(copied & read)) return 0;
+  unsigned changed;
+  unsigned budget = 32;
+  do {
+    changed = 0;
+    for (unsigned k = f->nb; k--;) {
+      unsigned out = 0;
+      for (unsigned edges = succ[k]; edges; edges &= edges - 1)
+        out |= in[__builtin_ctz(edges)];
+      unsigned live = use[k] | (out & ~def[k]);
+      changed |= in[k] ^ live;
+      in[k] = live;
+    }
+  } while (changed && --budget);
+  if (changed) return 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    unsigned live = 0;
+    for (unsigned edges = succ[k]; edges; edges &= edges - 1)
+      live |= in[__builtin_ctz(edges)];
+    for (unsigned i = b->end; i-- > b->start;) {
+      if (!a->last[i]) continue;
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_VGET) {
+        live |= 1u << v->imm;
+      } else if (v->op == AIR_VSET) {
+        unsigned other = live & ~(1u << v->imm);
+        if (copies[i]) other &= ~(1u << (copies[i] - 1));
+        conflict[v->imm] |= other;
+        for (; other; other &= other - 1)
+          conflict[__builtin_ctz(other)] |= 1u << v->imm;
+        live &= ~(1u << v->imm);
+        if (copies[i]) live |= 1u << (copies[i] - 1);
+      }
+    }
+  }
+  for (unsigned j = 0; j < f->nvars; j++) parent[j] = j;
+  unsigned merged = 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (!copies[i] || !(read & (1u << f->v[i].imm))) continue;
+    unsigned src = parent[copies[i] - 1], dst = parent[f->v[i].imm];
+    if (src == dst || (conflict[src] & (1u << dst))) continue;
+    /* Use the lowest slot as the stable representative. */
+    unsigned lo = src < dst ? src : dst, hi = src < dst ? dst : src;
+    unsigned edges = conflict[lo] | conflict[hi];
+    conflict[lo] = edges;
+    for (unsigned j = 0; j < f->nvars; j++) {
+      if (parent[j] == hi) parent[j] = lo;
+      if (edges & (1u << j)) conflict[j] |= 1u << lo;
+    }
+    merged = 1;
+  }
+  if (!merged) return 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    AirValue *v = &f->v[i];
+    if (v->op == AIR_VGET || v->op == AIR_VSET) v->imm = parent[v->imm];
+    if (copies[i] && parent[copies[i] - 1] == v->imm) v->op = AIR_NOP;
+  }
+  for (unsigned k = 0; k < f->nb; k++)
+    air_liveness_block(f, a, &f->block[k]);
+  return 1;
+}
+
 /* Cheap per-block optimization pass:
  * 1. Copy & identity propagation (x+0, x-0, x*1, x|0, x^0, x&-1, COPY).
  * 2. Integer constant folding and same-SSA-value identities.
@@ -1117,6 +1232,11 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   if (literal_diamond) air_convert_literal_diamonds(f, alloc, source, exit_var);
   if (f->nb > 1)
     air_thread_jumps(f, alloc, exit_var, exit_imm, source);
+  if (air_coalesce_slot_copies(f, alloc)) {
+    air_prune_leaf_writes(f, alloc);
+    for (unsigned k = 0; k < f->nb; k++) exit_var[k] = UINT32_MAX;
+    air_thread_jumps(f, alloc, exit_var, exit_imm, source);
+  }
   if (f->nvars && air_small_switch_leaf(f)) air_prune_leaf_writes(f, alloc);
   air_optimizer_scratch_dispose(&temporary);
   return 1;

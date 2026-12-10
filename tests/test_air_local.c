@@ -678,6 +678,34 @@ static void edge_outcome_oracle(void) {
           }
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+static void indexed_address_plan(int keep_shift, int keep_address) {
+  AirValue v[] = {
+    {.op=AIR_ARG}, {.op=AIR_ARG,.imm=1}, IMM(2),
+    {.op=AIR_SHL,.a=1,.b=2}, {.op=AIR_ADD,.a=0,.b=3},
+    {.op=AIR_LOAD,.a=4,.aux=4}, {.op=AIR_ADD,.a=5,.b=5},
+  };
+  if (keep_shift) v[6].b=3;
+  if (keep_address) v[6].b=4;
+  AirBlock b = BLOCK(0,7,AIR_RET,6,0);
+  uint8_t abi[2]={0};
+  AirFunction f={.v=v,.nv=7,.block=&b,.nb=1,.argc=2,.param_f64=abi};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a));
+  air_plan_native_operands(&f,&a,1);
+  x64_plan_scaled_addresses(&f,&a);
+  if (keep_address) {
+    assert(a.last[4] && a.spill[4] == -1);
+  } else {
+    assert(!a.last[4]);
+    assert(a.spill[4] == (keep_shift ? X64_INDEX_ADDRESS : X64_SCALED_ADDRESS));
+    assert(!!a.last[3] == keep_shift && a.last[0] == 6);
+    if (!keep_shift) assert(a.last[1] == 6);
+  }
+  release(a);
+}
+#endif
+
 int main(void) {
   for (int i=0;i<9;i++) edge_facts(i);
   edge_outcome_oracle();
@@ -714,6 +742,9 @@ int main(void) {
   reusable_optimizer_scratch();
 #if defined(__linux__) && defined(__x86_64__)
   reusable_x64_arguments();
+  indexed_address_plan(0,0);
+  indexed_address_plan(1,0);
+  indexed_address_plan(0,1);
 #endif
   frame_reload_distance_and_block(0);
   frame_reload_distance_and_block(1);
