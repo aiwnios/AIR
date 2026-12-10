@@ -8,9 +8,28 @@ cc_library(
     includes = ["include"],
 )
 
+AIR_SRCS = glob(["src/*.c", "src/*.h", "src/*.inc"])
+
 cc_library(
     name = "air",
-    srcs = glob(["src/*.c", "src/*.h", "src/*.inc"]),
+    srcs = AIR_SRCS,
+    deps = [":headers"],
+)
+
+config_setting(name = "is_wasm32", constraint_values = ["@platforms//cpu:wasm32"])
+config_setting(name = "is_wasm64", constraint_values = ["@platforms//cpu:wasm64"])
+
+# The Emscripten transition can select a wasm32 toolchain even when a
+# consumer emits a memory64 executable. Match its object ABI explicitly.
+cc_library(
+    name = "air_wasm64",
+    srcs = AIR_SRCS,
+    copts = ["--target=wasm64", "-pthread"],
+    target_compatible_with = select({
+        ":is_wasm32": [],
+        ":is_wasm64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
     deps = [":headers"],
 )
 
