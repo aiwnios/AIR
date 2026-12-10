@@ -58,35 +58,36 @@ int main(void) {
   air_machine_code_dispose(&code);
   air_text_free(p);
   size_t n;
+  /* Do not let GCC merge calls through pointers with different ABIs. */
   for (int abi=AIR_TARGET_X64_SYSV;abi<=AIR_TARGET_X64_WIN64;abi++) {
     int ms=abi==AIR_TARGET_X64_WIN64;
     void *entry=load(test,abi,&n);
     float (*f)(float,float)=entry;
-    float (__attribute__((ms_abi)) *mf)(float,float)=entry;
+    float (__attribute__((ms_abi)) *volatile mf)(float,float)=entry;
     assert((ms?mf(16777216.0f,1.0f):f(16777216.0f,1.0f))==0.0f);
     assert((ms?mf(1.0f,0.5f):f(1.0f,0.5f))==0.5f);
     munmap(entry,n);
     entry=load(mem,abi,&n);
     float (*move)(float*,void*)=entry;
-    float (__attribute__((ms_abi)) *mmove)(float*,void*)=entry;
+    float (__attribute__((ms_abi)) *volatile mmove)(float*,void*)=entry;
     float x=3.0f;
     struct { float f; unsigned canary; } y={0.0f,0xdeadbeef};
     assert((ms?mmove(&x,&y):move(&x,&y))==-3.0f && y.f==-3.0f && y.canary==0xdeadbeef);
     munmap(entry,n);
     entry=load(conv,abi,&n);
     double (*cast)(double)=entry;
-    double (__attribute__((ms_abi)) *mcast)(double)=entry;
+    double (__attribute__((ms_abi)) *volatile mcast)(double)=entry;
     assert((ms?mcast(16777217.0):cast(16777217.0))==16777216.0);
     munmap(entry,n);
     entry=load(cmp,abi,&n);
     unsigned long (*lt)(float,float)=entry;
-    unsigned long (__attribute__((ms_abi)) *mlt)(float,float)=entry;
+    unsigned long (__attribute__((ms_abi)) *volatile mlt)(float,float)=entry;
     assert((ms?mlt(1.0f,2.0f):lt(1.0f,2.0f))==1);
     assert((ms?mlt(NAN,2.0f):lt(NAN,2.0f))==0);
     munmap(entry,n);
     entry=load(from_u64,abi,&n);
     float (*u2f)(uint64_t)=entry;
-    float (__attribute__((ms_abi)) *mu2f)(uint64_t)=entry;
+    float (__attribute__((ms_abi)) *volatile mu2f)(uint64_t)=entry;
     uint64_t seed=UINT64_C(0x5326aac425);
     for (unsigned i=0;i<10000;i++) {
       seed ^= seed<<13; seed ^= seed>>7; seed ^= seed<<17;
@@ -96,7 +97,7 @@ int main(void) {
     munmap(entry,n);
     entry=load(call,abi,&n);
     float (*invoke)(uintptr_t,float,float)=entry;
-    float (__attribute__((ms_abi)) *minvoke)(uintptr_t,float,float)=entry;
+    float (__attribute__((ms_abi)) *volatile minvoke)(uintptr_t,float,float)=entry;
     assert((ms?minvoke((uintptr_t)ms_plus,2.5f,4.0f):invoke((uintptr_t)plus,2.5f,4.0f))==6.5f);
     munmap(entry,n);
   }
