@@ -107,7 +107,7 @@ static void leaf_frame(Wasm *w,unsigned top,unsigned size,unsigned cell,int boun
 static int frame_access(const AirFunction *f,unsigned address,unsigned width) {
   const AirValue *v=&f->v[address];
   int64_t offset=(int64_t)v->imm;
-  return width && offset>=-(int64_t)f->frame_size && offset<=-(int64_t)width;
+  return offset>=-(int64_t)f->frame_size && offset<=-(int64_t)width;
 }
 static unsigned memop(int store,unsigned aux,unsigned t) {
   if (aux&~63u) return 0;
@@ -331,7 +331,7 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     break;
   }
   case AIR_FRAME_ADDR:
-    if (frame_top==UINT_MAX || t!=W_I64 || !frame_access(f,i,1)) return 0;
+    if (frame_top==UINT_MAX || t!=W_I64 || !frame_access(f,i,calls->opt?0:1)) return 0;
     local(w,0x20,frame_top); iconst(w,0x42,v->imm); put(w,0x7c);
     break;
   case AIR_DATA_ADDR:
@@ -657,7 +657,7 @@ static void poll_backedge(Wasm *w,const AirWasmJitOptions *poll,unsigned ffi,
 
 static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error,const AirWasmJitOptions *poll) {
-  if (f->is_vararg || (!aux && f->ncalls) || f->nasms || f->npins || f->bc_fail_fn)
+  if ((!poll && f->is_vararg) || (!aux && f->ncalls) || f->nasms || f->npins || f->bc_fail_fn)
     return air_compile_fail(error,"wasm does not support native ABI, calls, raw code or host bounds callbacks",0);
   if (f->argc>(aux?AIWN_AUX_ARGC:1000u) || (uint64_t)f->argc+f->nv+f->nvars>=50000 || f->nb>4096 || f->ncalls>4096)
     return air_compile_fail(error,"wasm function exceeds implementation limits",0);
@@ -680,7 +680,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     if (v->op==AIR_CALL) {
       const AirCall *c=&f->calls[v->aux];
       unsigned t=wt(v->type);
-      if (c->is_short || c->is_vararg || c->has_vargc_val || c->vargc_imm ||
+      if (c->is_short || (!poll && (c->is_vararg || c->has_vargc_val || c->vargc_imm)) ||
           c->nargs>AIWN_AUX_ARGC || ((t!=W_I64)!=!!c->ret_f64)) {
         why="unsupported wasm table call signature"; line=(unsigned)v->line; goto fail;
       }
@@ -705,17 +705,18 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     for (unsigned i=0;i<f->nv;i++) {
       const AirValue *v=&f->v[i];
       int n=air_arity(v->op);
+      int memory=v->op==AIR_LOAD || v->op==AIR_STORE ||
+                 v->op==AIR_ATOMIC_RMW || v->op==AIR_ATOMIC_CAS;
       if ((n>=1 && f->v[v->a].op==AIR_FRAME_ADDR &&
-           ((v->op!=AIR_LOAD && v->op!=AIR_STORE &&
-             v->op!=AIR_ATOMIC_RMW && v->op!=AIR_ATOMIC_CAS) ||
-            !frame_access(f,v->a,(unsigned)v->aux&15))) ||
-          (n>=2 && f->v[v->b].op==AIR_FRAME_ADDR) ||
-          (n>=3 && f->v[v->c].op==AIR_FRAME_ADDR)) {
-        why="wasm leaf frame address escapes or access exceeds the frame";
+           ((memory && ((v->aux&15)==0 || !frame_access(f,v->a,(unsigned)v->aux&15))) ||
+            (!memory && !poll))) ||
+          (!poll && ((n>=2 && f->v[v->b].op==AIR_FRAME_ADDR) ||
+                     (n>=3 && f->v[v->c].op==AIR_FRAME_ADDR)))) {
+        why="wasm frame access exceeds the frame or is unsupported";
         line=(unsigned)v->line; goto fail;
       }
     }
-    for (unsigned k=0;k<f->nb;k++) {
+    for (unsigned k=0;!poll && k<f->nb;k++) {
       const AirBlock *b=&f->block[k];
       if (air_exit_has_value(b->exit) &&
           f->v[b->result].op==AIR_FRAME_ADDR) {
