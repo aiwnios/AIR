@@ -30,7 +30,9 @@ int main(int argc,char **argv) {
          .param_f64=call_abi,.frame_size=16,.calls=&call,.ncalls=1,.call_args=&arg,.ncall_args=1};
   AirMachineCode code={0};
   AirCompileError err={0};
-  if(!air_compile_wasm_jit(&f,&code,NULL,&err,48,70,6)) {
+  AirWasmJitOptions opt={.flag=48,.check=70,.yield=6};
+  if (argc==3) { opt.guest_base=25; opt.suspend[0]=7; }
+  if(!air_compile_wasm_jit_runtime(&f,&code,NULL,&err,&opt)) {
     fprintf(stderr,"%s\n",err.message);
     return 1;
   }

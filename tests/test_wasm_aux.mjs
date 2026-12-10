@@ -205,6 +205,16 @@ ret 3
     const call=new WebAssembly.Instance(new WebAssembly.Module(readFileSync(callDst)),{env:{
       memory,__aiwn_frame_cell:()=>cell,__indirect_function_table:table,
       __aiwn_scratch:scratch,__aiwn_table_index:new WebAssembly.Global({value:'i32'},31),
+      __aiwn_ffi:(index,argc,value)=>{
+        assert.equal(index,6n);
+        assert.equal(argc,1n);
+        return value+100n;
+      },
+      __aiwn_ffi_suspend:(index,argc,value)=>{
+        assert.equal(index,7n);
+        assert.equal(argc,1n);
+        return value+200n;
+      },
       __aiwn_jit_call:(index,argc,value)=>{
         assert.equal(index,29n);
         assert.equal(argc,1n);
@@ -213,7 +223,9 @@ ret 3
         return value*2n;
       },
     }}).exports.run;
-    assert.equal(run(call,6n,10n),65n);
+    assert.equal(run(call,6n,10n),120n);
+    assert.equal(run(call,7n,10n),220n);
+    assert.equal(run(call,30n,4n),4n);
     assert.equal(misses,0);
     assert.equal(run(call,29n,10n),30n);
     assert.equal(misses,1);

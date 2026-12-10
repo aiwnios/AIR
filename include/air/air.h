@@ -74,6 +74,14 @@ int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *code,
 int air_compile_wasm_jit(AirFunction *f, AirMachineCode *code, AirRelocs *relocs,
                          AirCompileError *error, uint64_t flag_address,
                          uint64_t break_check_index, uint64_t yield_index);
+typedef enum { AIR_WASM_GUEST, AIR_WASM_HOST, AIR_WASM_SUSPEND } AirWasmCallee;
+typedef struct {
+  uint64_t flag, check, yield, guest_base;
+  uint64_t suspend[4]; /* Optional indirect host indices requiring JSPI. */
+  AirWasmCallee (*classify)(uint64_t); /* Constants only; NULL uses guest_base. */
+} AirWasmJitOptions;
+int air_compile_wasm_jit_runtime(AirFunction *f, AirMachineCode *code, AirRelocs *relocs,
+                                 AirCompileError *error, const AirWasmJitOptions *options);
 void air_relocs_dispose(AirRelocs *relocs);
 void air_machine_code_dispose(AirMachineCode *out);
 
