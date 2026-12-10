@@ -39,6 +39,119 @@ static void test_leaf_proof(AirInlineLeaf *leaf) {
   assert(!air_inline_extract(&f,&scratch));
 }
 
+/* A two-branch clamp, with entry argument homing and a dead epilogue.
+ * Repeated arguments and literals still fit the old eight-value budget. */
+static void clamp_body(AirFunction *f, AirValue *v, AirBlock *b, uint8_t *abi) {
+  const AirValue values[] = {
+    {.op=AIR_ARG,.type=AIR_I64},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},
+    {.op=AIR_STORE,.aux=8,.a=1,.b=0},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=3},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_SLT,.a=0,.b=3},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},
+    {.op=AIR_LOAD,.type=AIR_I64,.aux=8,.a=5},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=19},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_SGT,.a=6,.b=7},
+    {.op=AIR_ARG,.type=AIR_I64},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=19},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=3},
+  };
+  const AirBlock blocks[] = {
+    {.end=5,.exit=AIR_JNZ,.result=4,.target=4},
+    {.start=5,.end=9,.exit=AIR_JNZ,.result=8,.target=3},
+    {.start=9,.end=10,.exit=AIR_RET,.result=9},
+    {.start=10,.end=11,.exit=AIR_RET,.result=10},
+    {.start=11,.end=12,.exit=AIR_RET,.result=11},
+    {.start=12,.end=12,.exit=AIR_TRAP},
+  };
+  memcpy(v, values, sizeof values);
+  memcpy(b, blocks, sizeof blocks);
+  *f = (AirFunction){.v=v,.nv=12,.block=b,.nb=6,.argc=1,.frame_size=8,
+                     .param_f64=abi};
+}
+
+static void test_return_tree(void) {
+  AirValue v[12];
+  AirBlock b[6];
+  AirFunction f;
+  AirInlineLeaf leaf, scratch;
+  uint8_t abi=0;
+  clamp_body(&f,v,b,&abi);
+  assert(air_valid(&f) && air_inline_extract(&f,&leaf));
+  assert(leaf.n == 7);
+  assert(leaf.value[leaf.result].op == AIR_SELECT);
+  assert(leaf.value[leaf.value[leaf.result].c].op == AIR_SELECT);
+
+  b[0].target=0; /* Backedge. */
+  assert(air_valid(&f) && !air_inline_extract(&f,&scratch));
+  b[0].target=4;
+  b[2].exit=AIR_JMP; b[2].target=3; /* Two paths share an exit. */
+  assert(air_valid(&f) && !air_inline_extract(&f,&scratch));
+  b[2].exit=AIR_RET;
+  b[3].exit=AIR_TRAP; /* A taken trap cannot become a select. */
+  assert(!air_inline_extract(&f,&scratch));
+  b[3].exit=AIR_RET;
+  v[11].type=AIR_U64; /* Select arms must have the same type. */
+  assert(!air_inline_extract(&f,&scratch));
+  v[11].type=AIR_I64;
+  v[8]=(AirValue){.op=AIR_SDIV,.a=6,.b=7};
+  assert(air_valid(&f) && !air_inline_extract(&f,&scratch));
+  v[8]=(AirValue){.op=AIR_STORE,.a=5,.b=6,.aux=8};
+  assert(air_valid(&f) && !air_inline_extract(&f,&scratch));
+  v[8]=(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_SGT,.a=6,.b=7};
+  v[5].imm=(uint64_t)-16; /* Unknown/uninitialized home in one arm. */
+  assert(!air_inline_extract(&f,&scratch));
+}
+
+static void test_dead_template_values(void) {
+  /* Eight unused pure definitions must not hide a tiny live branch. */
+  AirValue v[11]={{.op=AIR_ARG}};
+  for (unsigned i=1;i<9;i++)
+    v[i]=(AirValue){.op=AIR_NEG,.a=i-1};
+  v[9]=(AirValue){.op=AIR_IMM,.imm=11};
+  v[10]=(AirValue){.op=AIR_IMM,.imm=22};
+  AirBlock b[] = {
+    {.end=9,.exit=AIR_JNZ,.result=0,.target=2},
+    {.start=9,.end=10,.exit=AIR_RET,.result=9},
+    {.start=10,.end=11,.exit=AIR_RET,.result=10},
+  };
+  AirFunction f={.v=v,.nv=11,.nb=3,.block=b,.argc=1};
+  AirInlineLeaf leaf;
+  assert(air_inline_extract(&f,&leaf) && leaf.n==4);
+  v[8]=(AirValue){.op=AIR_SDIV,.a=7,.b=0};
+  assert(air_valid(&f) && !air_inline_extract(&f,&leaf));
+}
+
+static void test_narrow_return_tree(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_I8},
+    {.op=AIR_IMM,.type=AIR_I8,.imm=0},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_SLT,.a=0,.b=1},
+    {.op=AIR_ARG,.type=AIR_I8},
+    {.op=AIR_IMM,.type=AIR_I8,.imm=0},
+  };
+  AirBlock b[] = {
+    {.end=3,.exit=AIR_JNZ,.result=2,.target=2},
+    {.start=3,.end=4,.exit=AIR_RET,.result=3},
+    {.start=4,.end=5,.exit=AIR_RET,.result=4},
+  };
+  AirFunction f={.v=v,.nv=5,.block=b,.nb=3,.argc=1};
+  AirInlineLeaf leaf;
+  assert(air_inline_extract(&f,&leaf));
+  assert(leaf.value[leaf.result].type==AIR_I8);
+  AirValue cv[16] = {{.op=AIR_ARG,.type=AIR_U8},{.op=AIR_CALL,.type=AIR_I8}};
+  AirBlock cb={.end=2,.exit=AIR_RET,.result=1};
+  AirCall call={.nargs=1,.is_short=1};
+  AirCallArg ca={.val=0};
+  AirFunction caller={.v=cv,.nv=2,.vcap=16,.block=&cb,.nb=1,.argc=1,
+                      .calls=&call,.ncalls=1,.call_args=&ca,.ncall_args=1};
+  assert(!air_inline_splice(&caller,0,1,&leaf));
+  assert(caller.nv==2 && cv[1].op==AIR_CALL);
+  cv[0].type=AIR_I8;
+  assert(air_inline_splice(&caller,0,1,&leaf) && air_valid(&caller));
+  assert(cv[cb.result].type==AIR_I8 && cv[cv[cb.result].a].op==AIR_SELECT);
+}
+
 static void test_splice(const AirInlineLeaf *leaf) {
   AirValue values[] = {
     {.op=AIR_IMM,.imm=5},
@@ -134,6 +247,46 @@ static InlineCode build_native(AirFunction *f) {
   return (InlineCode){p,code.len};
 }
 
+static void test_native_clamp(void) {
+  AirValue v[12];
+  AirBlock b[6];
+  AirFunction callee;
+  AirInlineLeaf leaf;
+  uint8_t abi=0;
+  clamp_body(&callee,v,b,&abi);
+  assert(air_inline_extract(&callee,&leaf));
+  InlineCode target = build_native(&callee);
+  AirValue values[] = {{.op=AIR_ARG},
+                       {.op=AIR_IMM,.imm=(uint64_t)(uintptr_t)target.p},
+                       {.op=AIR_CALL,.a=1}};
+  AirBlock block = {.end=3,.exit=AIR_RET,.result=2};
+  AirCall call = {.nargs=1};
+  AirCallArg arg = {.val=0};
+  AirFunction caller = {.v=malloc(sizeof values),.nv=3,.vcap=3,.nb=1,.block=&block,
+                        .argc=1,.param_f64=&abi,.calls=&call,.ncalls=1,
+                        .call_args=&arg,.ncall_args=1};
+  assert(caller.v);
+  memcpy(caller.v,values,sizeof values);
+  InlineCode direct=build_native(&caller);
+  assert(air_inline_splice(&caller,0,2,&leaf));
+  InlineCode inlined=build_native(&caller);
+  int64_t (*before)(int64_t)=(int64_t (*)(int64_t))direct.p;
+  int64_t (*after)(int64_t)=(int64_t (*)(int64_t))inlined.p;
+  const int64_t boundary[]={INT64_MIN,-1,0,2,3,4,18,19,20,INT64_MAX};
+  for (size_t i=0;i<sizeof boundary/sizeof boundary[0];i++) {
+    int64_t x=boundary[i], want=x<3?3:x>19?19:x;
+    assert(before(x)==want && after(x)==want);
+  }
+  for (uint64_t i=0;i<10000;i++) {
+    int64_t x=(int64_t)(i*UINT64_C(0x9e3779b97f4a7c15));
+    assert(before(x)==after(x));
+  }
+  assert(!munmap(direct.p,direct.len));
+  assert(!munmap(inlined.p,inlined.len));
+  assert(!munmap(target.p,target.len));
+  free(caller.v);
+}
+
 static uint64_t inline_time_ns(void) {
   struct timespec t;
   assert(!clock_gettime(CLOCK_MONOTONIC, &t));
@@ -204,10 +357,14 @@ static void test_native(void) {
 int main(void) {
   AirInlineLeaf leaf;
   test_leaf_proof(&leaf);
+  test_return_tree();
+  test_narrow_return_tree();
+  test_dead_template_values();
   test_splice(&leaf);
   test_late_divisor();
 #if defined(__linux__) && defined(__x86_64__)
   test_native();
+  test_native_clamp();
 #endif
   return 0;
 }

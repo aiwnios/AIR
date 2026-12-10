@@ -28,64 +28,148 @@ static inline int air_inline_pure(const AirValue *v) {
   }
 }
 
-/* Prove an entire leaf body pure. AIR parameters often start with local
- * frame stores; allow only one full-width store of an incoming integer
- * argument to each distinct, aligned frame slot and loads of those slots.
- * A frame address cannot be an operand or return value of the template. */
-static inline int air_inline_extract(const AirFunction *f, AirInlineLeaf *out) {
-  if (!f->nb || f->nb > 4 || f->nv > AIR_INLINE_SOURCE_VALUES ||
-      f->argc > AIR_INLINE_ARGS || f->ret_f64 || f->is_vararg ||
-      f->ncalls || f->npins || f->nasms || f->extra_frame || f->bc_fail_fn ||
-      f->block[0].exit != AIR_RET || !air_valid(f))
-    return 0;
-  /* The frontend emits a leave-label block after an explicit return.
-   * It and any following blocks are unreachable from the function entry;
-   * reject label-address exposure rather than assume an alternate entry. */
-  for (unsigned i = 0; i < f->nv; i++)
-    if (f->v[i].op == AIR_LADDR) return 0;
-  AirInlineLeaf leaf = {.argc = f->argc};
+/* Keep the existing value budget. Match bounded, forward-only return trees
+ * rather than cloning general control flow. Every speculated arm must pass
+ * the same nontrapping integer allowlist as the straight-line case. */
+enum { AIR_INLINE_BLOCKS = 8, AIR_INLINE_BRANCHES = 2 };
+typedef struct {
+  AirInlineLeaf leaf;
   unsigned ids[AIR_INLINE_SOURCE_VALUES];
   struct { int64_t off; unsigned value; } homes[AIR_INLINE_ARGS];
-  unsigned nhome = 0;
-  for (unsigned i = 0; i < f->block[0].end; i++) {
+  unsigned nhome, visited, branches;
+} AirInlineExtract;
+
+/* AIR has block-local SSA and this extractor admits at most 32 source
+ * values. Work backward in one word to avoid charging dead definitions.
+ * Keep dependencies of argument homes, which may be read by either arm. */
+static inline uint32_t air_inline_block_live(const AirFunction *f, const AirBlock *b) {
+  uint32_t live = (b->exit == AIR_RET || b->exit == AIR_JNZ)
+                    ? UINT32_C(1) << b->result : 0;
+  for (unsigned i = b->end; i-- > b->start;) {
+    const AirValue *v = &f->v[i];
+    if (!(live & (UINT32_C(1) << i)) && v->op != AIR_STORE) continue;
+    int arity = air_arity(v->op);
+    if (arity >= 1) live |= UINT32_C(1) << v->a;
+    if (arity >= 2) live |= UINT32_C(1) << v->b;
+    if (arity == 3) live |= UINT32_C(1) << v->c;
+  }
+  return live;
+}
+
+static inline unsigned air_inline_extract_block(const AirFunction *f,
+                                               AirInlineExtract *ctx, unsigned k) {
+  /* Reject joins too: this keeps the flattened cost independent of the
+   * number of paths. The caller has already checked block indices. */
+  unsigned bit = 1u << k;
+  if (ctx->visited & bit) return UINT32_MAX;
+  ctx->visited |= bit;
+  AirInlineLeaf *leaf = &ctx->leaf;
+  unsigned *ids = ctx->ids;
+  const AirBlock *b = &f->block[k];
+  uint32_t live = f->block[0].exit == AIR_RET ? UINT32_MAX : air_inline_block_live(f, b);
+  for (unsigned i = b->start; i < b->end; i++) {
     AirValue v = f->v[i];
     ids[i] = UINT32_MAX;
     if (v.op == AIR_NOP || v.op == AIR_FRAME_ADDR) continue;
-    if (v.type == AIR_F64) return 0;
+    if (air_is_float_type(v.type)) return UINT32_MAX;
     if (v.op == AIR_STORE || v.op == AIR_LOAD) {
       const AirValue *addr = &f->v[v.a];
       int64_t off = (int64_t)addr->imm;
       int local = off >= -(int64_t)f->frame_size && off <= -8;
       int home = off >= 16 && off <= f->neg_span;
       if (addr->op != AIR_FRAME_ADDR || (v.aux & ~16) != 8 || (off & 7) ||
-          !(local || home)) return 0;
+          !(local || home)) return UINT32_MAX;
       unsigned j = 0;
-      while (j < nhome && homes[j].off != off) j++;
+      while (j < ctx->nhome && ctx->homes[j].off != off) j++;
       if (v.op == AIR_LOAD) {
-        if (j == nhome || leaf.value[homes[j].value].type != v.type) return 0;
-        ids[i] = homes[j].value;
+        if (j == ctx->nhome || leaf->value[ctx->homes[j].value].type != v.type) return UINT32_MAX;
+        ids[i] = ctx->homes[j].value;
       } else {
         unsigned src = ids[v.b];
-        if (j != nhome || nhome == AIR_INLINE_ARGS || src == UINT32_MAX ||
-            leaf.value[src].op != AIR_ARG) return 0;
-        homes[nhome].off = off;
-        homes[nhome++].value = src;
+        if (k || j != ctx->nhome || ctx->nhome == AIR_INLINE_ARGS || src == UINT32_MAX ||
+            leaf->value[src].op != AIR_ARG) return UINT32_MAX;
+        ctx->homes[ctx->nhome].off = off;
+        ctx->homes[ctx->nhome++].value = src;
       }
       continue;
     }
-    if (v.op != AIR_ARG && !air_inline_pure(&v)) return 0;
-    if (leaf.n == AIR_INLINE_VALUES) return 0;
+    if (v.op != AIR_ARG && !air_inline_pure(&v)) return UINT32_MAX;
+    if (!(live & (UINT32_C(1) << i))) continue;
+    /* Block-local SSA repeats arguments and literals on different arms.
+     * Reuse their template IDs so those copies don't consume the budget. */
+    if (ctx->branches && (v.op == AIR_ARG || v.op == AIR_IMM)) {
+      for (unsigned j = 0; j < leaf->n; j++) {
+        const AirValue *prev = &leaf->value[j];
+        if (v.op == prev->op && v.type == prev->type && v.imm == prev->imm) {
+          ids[i] = j;
+          break;
+        }
+      }
+      if (ids[i] != UINT32_MAX) continue;
+    }
+    if (leaf->n == AIR_INLINE_VALUES) return UINT32_MAX;
     int n = air_arity(v.op);
-    if (n >= 1 && (v.a = ids[v.a]) == UINT32_MAX) return 0;
-    if (n >= 2 && (v.b = ids[v.b]) == UINT32_MAX) return 0;
-    if (n == 3 && (v.c = ids[v.c]) == UINT32_MAX) return 0;
-    leaf.value[leaf.n] = v;
-    ids[i] = leaf.n++;
+    if (n >= 1 && (v.a = ids[v.a]) == UINT32_MAX) return UINT32_MAX;
+    if (n >= 2 && (v.b = ids[v.b]) == UINT32_MAX) return UINT32_MAX;
+    if (n == 3 && (v.c = ids[v.c]) == UINT32_MAX) return UINT32_MAX;
+    leaf->value[leaf->n] = v;
+    ids[i] = leaf->n++;
   }
-  leaf.result = ids[f->block[0].result];
-  if (leaf.result == UINT32_MAX) return 0;
-  *out = leaf;
+
+  switch (b->exit) {
+  case AIR_RET:
+    return ids[b->result];
+  case AIR_NEXT:
+    return air_inline_extract_block(f, ctx, k + 1);
+  case AIR_JMP:
+    if (b->target <= k) return UINT32_MAX;
+    return air_inline_extract_block(f, ctx, b->target);
+  case AIR_JNZ: {
+    unsigned cond = ids[b->result];
+    if (cond == UINT32_MAX || b->target <= k ||
+        ++ctx->branches > AIR_INLINE_BRANCHES) return UINT32_MAX;
+    if (b->target == k + 1) return air_inline_extract_block(f, ctx, k + 1);
+    unsigned tv = air_inline_extract_block(f, ctx, b->target);
+    if (tv == UINT32_MAX) return UINT32_MAX;
+    unsigned fv = air_inline_extract_block(f, ctx, k + 1);
+    if (fv == UINT32_MAX || leaf->value[tv].type != leaf->value[fv].type ||
+        leaf->n == AIR_INLINE_VALUES) return UINT32_MAX;
+    unsigned result = leaf->n++;
+    leaf->value[result] = (AirValue){.op = AIR_SELECT, .type = leaf->value[tv].type,
+                                    .a = cond, .b = tv, .c = fv};
+    return result;
+  }
+  default:
+    return UINT32_MAX;
+  }
+}
+
+/* Only entry-block stores of incoming integer arguments to distinct aligned
+ * frame slots are permitted. Loads may read those same private homes; frame
+ * addresses themselves cannot escape into the flattened template. */
+static inline int air_inline_extract(const AirFunction *f, AirInlineLeaf *out) {
+  if (!f->nb || f->nb > AIR_INLINE_BLOCKS || f->nv > AIR_INLINE_SOURCE_VALUES ||
+      f->argc > AIR_INLINE_ARGS || f->ret_f64 || f->is_vararg ||
+      f->ncalls || f->npins || f->nasms || f->extra_frame || f->bc_fail_fn ||
+      !air_valid(f))
+    return 0;
+  AirInlineExtract ctx = {.leaf = {.argc = f->argc}};
+  /* A frontend may leave unreachable epilogue blocks after returns.
+   * Reject label-address exposure rather than assuming no alternate entry. */
+  for (unsigned i = 0; i < f->nv; i++)
+    if (f->v[i].op == AIR_LADDR) return 0;
+  unsigned result = air_inline_extract_block(f, &ctx, 0);
+  if (result == UINT32_MAX) return 0;
+  ctx.leaf.result = result;
+  *out = ctx.leaf;
   return 1;
+}
+
+/* Narrow arguments/results need the same type (or a real conversion),
+ * because substitution also replaces the type seen by width legalization. */
+static inline int air_inline_types_fit(AirType a, AirType b) {
+  unsigned aw = air_int_width(a), bw = air_int_width(b);
+  return a == b || ((!aw || aw == 64) && (!bw || bw == 64));
 }
 
 /* Insert the explicit template just before the old call and leave a typed
@@ -95,7 +179,7 @@ static inline int air_inline_splice(AirFunction *f, unsigned block,
                                     unsigned at, const AirInlineLeaf *leaf) {
   if (block >= f->nb || f->nv > AIR_INLINE_CALLER_VALUES ||
       at < f->block[block].start || at >= f->block[block].end ||
-      f->v[at].op != AIR_CALL || f->v[at].type == AIR_F64 ||
+      f->v[at].op != AIR_CALL || air_is_float_type(f->v[at].type) ||
       (unsigned)f->v[at].aux >= f->ncalls || leaf->n > AIR_INLINE_VALUES ||
       leaf->argc > AIR_INLINE_ARGS || leaf->result >= leaf->n ||
       !air_valid(f)) return 0;
@@ -105,7 +189,7 @@ static inline int air_inline_splice(AirFunction *f, unsigned block,
   unsigned args[AIR_INLINE_ARGS];
   for (unsigned j = 0; j < call->nargs; j++) {
     const AirCallArg *arg = &f->call_args[call->arg_start + j];
-    if (arg->is_f64 || f->v[arg->val].type == AIR_F64) return 0;
+    if (arg->is_f64 || air_is_float_type(f->v[arg->val].type)) return 0;
     args[j] = arg->val;
   }
 
@@ -113,9 +197,10 @@ static inline int air_inline_splice(AirFunction *f, unsigned block,
   unsigned ids[AIR_INLINE_VALUES], count = 0;
   for (unsigned i = 0; i < leaf->n; i++) {
     AirValue v = leaf->value[i];
-    if (v.type == AIR_F64) return 0;
+    if (air_is_float_type(v.type)) return 0;
     if (v.op == AIR_ARG) {
-      if (v.imm >= call->nargs) return 0;
+      if (v.imm >= call->nargs ||
+          !air_inline_types_fit(v.type, f->v[args[v.imm]].type)) return 0;
       ids[i] = args[v.imm];
       continue;
     }
@@ -130,6 +215,8 @@ static inline int air_inline_splice(AirFunction *f, unsigned block,
     ids[i] = at + count;
     add[count++] = v;
   }
+  if (!air_inline_types_fit(leaf->value[leaf->result].type, f->v[at].type))
+    return 0;
   if (count) {
     if (f->vcap < f->nv + count) {
       unsigned cap = (f->nv + count) * 2;
