@@ -588,6 +588,62 @@ static void x64_loop_weights(void) {
   assert(!x64_loop_slot_weights(&f,&a,weights));
 }
 
+static uint64_t frame_call_trace;
+static uint64_t frame_note(uint64_t j) {
+  frame_call_trace=10*frame_call_trace+j;
+  return j;
+}
+
+static void x64_private_frame_loop(unsigned mode) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_I64},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, IMM(4),
+    {.op=AIR_STORE,.a=1,.b=2,.aux=8},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},
+    {.op=AIR_LOAD,.type=AIR_I64,.a=4,.aux=8},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-12}, /* disjoint narrow read */
+    {.op=AIR_LOAD,.type=AIR_I64,.a=6,.aux=4},
+    IMM((uintptr_t)frame_note), {.op=AIR_CALL,.type=AIR_I64,.a=8},
+    IMM(1), {.op=AIR_SUB,.type=AIR_I64,.a=5,.b=10},
+    {.op=AIR_STORE,.a=4,.b=11,.aux=8}, IMM(71),
+  };
+  AirBlock b[] = {
+    BLOCK(0,1,AIR_NEXT,0,0), BLOCK(1,4,AIR_NEXT,0,0),
+    BLOCK(4,13,AIR_JNZ,11,2), BLOCK(13,14,AIR_RET,13,0),
+  };
+  AirCall call={.nargs=1};
+  AirCallArg ca={.val=5};
+  uint8_t abi=0;
+  AirFunction f={.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),
+                 .frame_size=16,.argc=1,.param_f64=&abi,
+                 .calls=&call,.ncalls=1,.call_args=&ca,.ncall_args=1};
+  if (mode==1) b[0]=(AirBlock)BLOCK(0,1,AIR_JNZ,0,2); /* skips initialization */
+  if (mode==2) v[6].imm=(uint64_t)-7; /* partial overlap */
+  if (mode==3) ca.val=4; /* escapes through call */
+  AirAllocation a={0};
+  X64Layout l={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
+  assert(l.registered_frame_slots == (mode ? 0u : 1u));
+  if (!mode) {
+    AirOffsets off={0};
+    X64Stream code={0};
+    assert(x64_generate(&f,&a,&l,&off,&code));
+    void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(page!=MAP_FAILED);
+    memcpy(page,code.bytes,code.len);
+    assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+    uint64_t (*fn)(uint64_t)=page;
+    frame_call_trace=0;
+    assert(fn(0)==71 && frame_call_trace==4321);
+    munmap(page,code.len);
+    free(off.value); free(off.end); free(off.block);
+    free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+  }
+  release(a);
+  free(a.var_reg); free(a.var_slot);
+  free(l.arg_is_reg); free(l.arg_loc);
+}
+
 static void reusable_x64_arguments(void) {
   AirValue v[]={
       {.op=AIR_ARG,.type=AIR_I64,.imm=0},
@@ -999,6 +1055,7 @@ int main(void) {
 #if defined(__linux__) && defined(__x86_64__)
   reusable_x64_arguments();
   x64_loop_weights();
+  for (unsigned mode=0;mode<4;mode++) x64_private_frame_loop(mode);
   x64_call_clobber_boundaries(31);
   x64_call_clobber_boundaries(32);
   x64_call_clobber_boundaries(64);

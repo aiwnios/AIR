@@ -180,7 +180,11 @@ static inline unsigned x64_cc_from_air(AirCc cc) {
   }
 }
 
+#include "x64_frame_promotion.h"
+
 typedef struct {
+  uint64_t registered_frame_slots;
+  uint8_t frame_regs[X64_FRAME_WORDS];
   uint16_t pinned_mask;
   unsigned tmp0, tmp1, tmp2; /* 3 non-pinned scratch GPRs */
   int saved_gpr_list[8];
@@ -569,8 +573,11 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
     a->var_reg[v] = leaf_vars ? homes[v] : -1;
     a->var_slot[v] = -1;
   }
-  int weighted = !leaf_vars && f->nvars > (unsigned)n_cs && n_cs && !f->nasms &&
-      x64_loop_slot_weights(f, a, a->var_slot);
+  air_plan_native_operands(f, a, 1);
+  unsigned frame_weights[X64_FRAME_WORDS] = {0};
+  uint64_t frame_candidates = n_cs ? x64_frame_weights(f, a, frame_weights) : 0;
+  int weighted = !leaf_vars && (frame_candidates || f->nvars > (unsigned)n_cs) &&
+      f->nvars && n_cs && !f->nasms && x64_loop_slot_weights(f, a, a->var_slot);
   unsigned loop_uses[AIR_COPY_SLOTS] = {0};
   if (leaf_vars)
     for (unsigned i = 0; i < f->nv; i++)
@@ -589,8 +596,22 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
         best = (int)v;
       }
     }
-    if (best < 0) break;
-    a->var_reg[best] = avail_cs[c];
+    int best_frame = -1;
+    for (uint64_t left = frame_candidates; left; left &= left - 1) {
+      unsigned v = (unsigned)__builtin_ctzll(left);
+      if (frame_weights[v] > best_uses) {
+        best_uses = frame_weights[v];
+        best_frame = (int)v;
+      }
+    }
+    if (best_frame >= 0) {
+      uint64_t bit = UINT64_C(1) << (unsigned)best_frame;
+      frame_candidates &= ~bit;
+      L->registered_frame_slots |= bit;
+      L->frame_regs[best_frame] = (uint8_t)avail_cs[c];
+    } else if (best >= 0) {
+      a->var_reg[best] = avail_cs[c];
+    } else break;
     a->saved_gprs |= (uint16_t)(1u << (unsigned)avail_cs[c]);
   }
   for (unsigned v = 0; v < f->nvars; v++) {
@@ -626,7 +647,6 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
       xmm_pool[nxmm++] = r;
   }
 
-  air_plan_native_operands(f, a, 1);
   x64_plan_scaled_addresses(f, a);
 
   /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers). */
@@ -862,6 +882,14 @@ static inline int32_t x64_var_disp(const X64Layout *L, int slot) {
 }
 static inline int32_t x64_pin_disp(const X64Layout *L, int idx) {
   return L->pin_base_disp + idx * 8;
+}
+
+static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
+                                  unsigned id) {
+  if (!L->registered_frame_slots || f->v[id].op != AIR_FRAME_ADDR) return -1;
+  int slot = x64_frame_slot(f, (int64_t)f->v[id].imm);
+  return slot >= 0 && (L->registered_frame_slots & (UINT64_C(1) << (unsigned)slot))
+      ? L->frame_regs[slot] : -1;
 }
 
 static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
@@ -1731,6 +1759,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_LOAD: {
+        int home = x64_promoted_frame_reg(f, L, v->a);
+        if (home >= 0) {
+          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+          x64_mov(s, dst, (unsigned)home);
+          x64_store_result_gpr(s, a, L, i, dst);
+          break;
+        }
         int width = v->aux & 0xf;
         int is_signed = (v->aux >> 4) & 1;
         int is_f64 = (v->aux >> 5) & 1;
@@ -1788,6 +1823,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_STORE: {
+        int home = x64_promoted_frame_reg(f, L, v->a);
+        if (home >= 0) {
+          unsigned val = x64_read_gpr(s, f, a, L, v->b, (unsigned)home);
+          x64_mov(s, (unsigned)home, val);
+          break;
+        }
         int width = v->aux & 0xf;
         int is_f64 = (v->aux >> 5) & 1;
         if (a->spill[v->a] == X64_SCALED_ADDRESS || a->spill[v->a] == X64_INDEX_ADDRESS) {

@@ -1369,6 +1369,13 @@ static inline void air_fold_frame_addresses(const AirFunction *f, AirAllocation 
   air_plan_native_operands(f, a, 0);
 }
 
+/* Caller must run air_plan_native_operands first. */
+static inline int air_native_frame_address_escapes(const AirFunction *f,
+                                                    const AirAllocation *a,
+                                                    unsigned id) {
+  return f->v[id].op == AIR_FRAME_ADDR && a->spill[id] != AIR_FRAME_FOLDED;
+}
+
 typedef struct {
   int64_t offset;
   int fp;
@@ -1386,7 +1393,7 @@ static inline unsigned air_collect_scalar_frame_slots(
   for (unsigned i = 0; i < f->nv; i++) {
     if (!a->last[i]) continue;
     const AirValue *v = &f->v[i];
-    if (v->op == AIR_FRAME_ADDR && a->spill[i] != AIR_FRAME_FOLDED) return 0;
+    if (air_native_frame_address_escapes(f, a, i)) return 0;
     if (v->op != AIR_LOAD && v->op != AIR_STORE) continue;
     const AirValue *address = &f->v[v->a];
     if (address->op != AIR_FRAME_ADDR) continue;
