@@ -98,7 +98,8 @@ static void leaf_frame(Wasm *w,unsigned top,unsigned size,unsigned cell,int boun
   put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b);
   if (bounded) {
     local(w,0x20,top); iconst(w,0x42,size); put(w,0x7d);
-    local(w,0x20,cell); put(w,0x29); put(w,3); put(w,8); /* arena lower bound */
+    local(w,0x20,cell); iconst(w,0x42,8); put(w,0x7d);
+    put(w,0x29); put(w,3); put(w,0); /* arena lower bound */
     put(w,0x54); put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b);
   }
 }

@@ -171,7 +171,7 @@ ret 3
     const pollModule=new WebAssembly.Module(readFileSync(dst));
     cell=32n;
     fast.setBigInt64(32,16384n,true);
-    fast.setBigInt64(40,8192n,true);
+    fast.setBigInt64(24,8192n,true);
     let polls=0, fail=false, needsYield=false;
     const failure=new WebAssembly.Exception(new WebAssembly.Tag({parameters:[]}),[]);
     const poll=new WebAssembly.Instance(pollModule,{env:{
