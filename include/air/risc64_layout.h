@@ -1072,7 +1072,10 @@ static int risc_generate(const AirFunction *f, AirAllocation *a, AirOffsets *off
     off->block[k] = s->len;
     for (unsigned i = b->start; i < b->end; i++) {
       off->value[i] = s->len;
-      if (a->last[i] && !risc_value(&l, i, reason)) return 0;
+      if (a->last[i] && (!risc_value(&l, i, reason) || s->failed)) {
+        s->rejected_line=(unsigned)f->v[i].line;
+        return 0;
+      }
     }
     off->end[k] = s->len;
     switch (b->exit) {

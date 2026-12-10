@@ -1,12 +1,14 @@
 #include "private.h"
 #include "air/x64_layout.h"
 
-int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
+int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
   for (int i=0;i<f->npins;i++)
-    if ((unsigned)f->pin_regs[i] >= 16 || f->pin_regs[i] == 4 || f->pin_regs[i] == 5) return 0;
+    if ((unsigned)f->pin_regs[i] >= 16 || f->pin_regs[i] == 4 || f->pin_regs[i] == 5)
+      return air_compile_fail(error,"invalid x86-64 register pin",0);
   if (AIR_X64_WIN64) {
     for (unsigned i=0;i<f->nv;i++)
-      if (f->v[i].op == AIR_CALL && f->calls[f->v[i].aux].is_short) return 0;
+      if (f->v[i].op == AIR_CALL && f->calls[f->v[i].aux].is_short)
+        return air_compile_fail(error,"short-table calls are not implemented on Win64",(unsigned)f->v[i].line);
   }
   AirAllocation a = {0};
   X64Layout layout = {0};
@@ -33,7 +35,9 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
   free(off.laddr_refs);
   if (!ok) {
     free(code.bytes);
-    return 0;
+    return air_compile_fail(error,code.unsupported ? "AIR opcode is not implemented on x86-64"
+                                                   : "x86-64 code generation or relocation failed",
+                            code.rejected_line);
   }
   *out = (AirMachineCode){code.bytes, code.len};
   return 1;

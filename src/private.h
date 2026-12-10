@@ -3,9 +3,14 @@
 #include "air/block_ir.h"
 #include <limits.h>
 
-int air_compile_x64_sysv(AirFunction *f, AirMachineCode *out, AirRelocs *relocs);
-int air_compile_x64_win64(AirFunction *f, AirMachineCode *out, AirRelocs *relocs);
-int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs);
+int air_compile_x64_sysv(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+int air_compile_x64_win64(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+
+static inline int air_compile_fail(AirCompileError *error,const char *message,unsigned line) {
+  if (error) *error=(AirCompileError){message,line};
+  return 0;
+}
 
 static inline int air_begin_relocs(AirRelocs *relocs, const AirFunction *f,
                                    unsigned references) {

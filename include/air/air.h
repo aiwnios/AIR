@@ -40,6 +40,11 @@ typedef struct {
   size_t count;
 } AirRelocs;
 
+typedef struct {
+  const char *message; /* Static storage; NULL on success. */
+  unsigned line;      /* Source line when the rejected operation has one. */
+} AirCompileError;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -56,6 +61,10 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
  * The caller resolves the returned offsets before executing the bytes. */
 int air_compile_relocatable(AirTarget target, AirFunction *f,
                             AirMachineCode *code, AirRelocs *relocs);
+/* Like air_compile (relocs=NULL) or air_compile_relocatable, with diagnostics.
+ * Unsupported lowering returns zero and never publishes partial code. */
+int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *code,
+                         AirRelocs *relocs, AirCompileError *error);
 void air_relocs_dispose(AirRelocs *relocs);
 void air_machine_code_dispose(AirMachineCode *out);
 

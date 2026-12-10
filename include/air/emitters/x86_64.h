@@ -18,6 +18,8 @@ typedef struct {
   unsigned len;
   unsigned cap;
   int failed;
+  unsigned rejected_line;
+  int unsupported;
 } X64Stream;
 
 /*@ requires \valid(s);

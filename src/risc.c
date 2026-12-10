@@ -1,7 +1,7 @@
 #include "private.h"
 #include "air/risc64_layout.h"
 
-int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
+int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
   AirAllocation a = {0};
   AirOffsets off = {0};
   AirRiscCode code = {.rv = rv};
@@ -22,7 +22,8 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   free(off.blob_refs);
   if (!ok) {
     free(code.bytes);
-    return 0;
+    return air_compile_fail(error,reason ? reason : "RISC code generation or relocation failed",
+                            code.rejected_line);
   }
   *out = (AirMachineCode){code.bytes, code.len};
   return 1;

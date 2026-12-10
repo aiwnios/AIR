@@ -85,10 +85,13 @@ int main(int argc, char **argv) {
   if (check) { air_text_free(p); return 0; }
   AirMachineCode code = {0};
   AirRelocs relocs = {0};
-  int compiled = air_compile_relocatable((AirTarget)t,air_text_function(p),&code,&relocs);
+  AirCompileError diagnostic = {0};
+  int compiled = air_compile_detailed((AirTarget)t,air_text_function(p),&code,&relocs,&diagnostic);
   air_text_free(p);
   if (!compiled) {
-    fprintf(stderr,"airc: code generation failed for %s\n",targets[t]);
+    const char *message=diagnostic.message ? diagnostic.message : "code generation failed";
+    if (diagnostic.line) fprintf(stderr,"%s:%u: %s (%s)\n",path,diagnostic.line,message,targets[t]);
+    else fprintf(stderr,"airc: %s (%s)\n",message,targets[t]);
     return 1;
   }
   if (!emit_reloc && relocs.count) {

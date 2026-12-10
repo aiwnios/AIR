@@ -72,8 +72,36 @@ static void relocs(void) {
   }
 }
 
+static void diagnostics(void) {
+  const char *short_call="air 3\nfn f u64\ncall 0 0 0 0 1 0 0 1 0 0\nblock 0\n"
+    "0 = call u64 0 0 0 0 0\nret 0\n";
+  AirTextProgram *p=air_text_parse(short_call,strlen(short_call),NULL);
+  assert(p);
+  AirMachineCode code={0};
+  AirRelocs r={0};
+  AirCompileError error={0};
+  assert(!air_compile_detailed(AIR_TARGET_X64_WIN64,air_text_function(p),&code,&r,&error));
+  assert(error.line==5 && strstr(error.message,"not implemented on Win64"));
+  assert(!code.bytes && !r.items);
+  assert(air_compile_detailed(AIR_TARGET_X64_SYSV,air_text_function(p),&code,&r,&error));
+  assert(!error.message && !error.line);
+  air_machine_code_dispose(&code);
+  air_relocs_dispose(&r);
+  air_text_free(p);
+
+  const char *odd_raw="air 3\nfn f u64\nraw 90 0 0\nblock 0\n"
+    "0 = raw_asm u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 42\nret 1\n";
+  p=air_text_parse(odd_raw,strlen(odd_raw),NULL);
+  assert(p);
+  assert(!air_compile_detailed(AIR_TARGET_RV64,air_text_function(p),&code,&r,&error));
+  assert(error.line==5 && strstr(error.message,"unaligned inline assembly"));
+  assert(!code.bytes && !r.items);
+  air_text_free(p);
+}
+
 int main(void) {
   all_opcodes();
   relocs();
+  diagnostics();
   return 0;
 }

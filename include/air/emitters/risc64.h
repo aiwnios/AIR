@@ -7,6 +7,7 @@ typedef struct {
   unsigned len, cap;
   int failed;
   int rv;
+  unsigned rejected_line;
 } AirRiscCode;
 
 static void risc_append(AirRiscCode *s, const void *data, unsigned len) {
@@ -104,7 +105,12 @@ static void risc_bin(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned 
     risc_bin(s, op == AIR_SMOD ? AIR_SDIV : AIR_UDIV, d, a, b);
     risc_word(s, arm_r(0x9b008000, d, d, b) | a << 10);
   } else {
-    risc_word(s, s->rv ? rv_r(rv[op], d, a, b) : arm_r(arm[op], d, a, b));
+    unsigned n = s->rv ? sizeof rv/sizeof rv[0] : sizeof arm/sizeof arm[0];
+    if ((unsigned)op >= n) { s->failed=1; return; }
+    uint32_t encoding = s->rv ? rv[op] : arm[op];
+    /* AIR_ADD's RV opcode is 0x33, so zero always indicates a missing entry. */
+    if (!encoding) { s->failed=1; return; }
+    risc_word(s, s->rv ? rv_r(encoding, d, a, b) : arm_r(encoding, d, a, b));
   }
 }
 
@@ -262,6 +268,10 @@ static void risc_fp_width(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsi
     [AIR_BITCAST_I2F]=0xf2000053, [AIR_BITCAST_F2I]=0xe2000053
   };
   if (s->rv && (op == AIR_FNEG || op == AIR_FABS)) b = a;
+  if ((unsigned)op >= sizeof arm/sizeof arm[0] ||
+      (unsigned)op >= sizeof rv/sizeof rv[0] || !arm[op] || !rv[op]) {
+    s->failed=1; return;
+  }
   uint32_t arm_op=arm[op], rv_op=rv[op];
   if (single) {
     arm_op &= ~UINT32_C(0x00400000);

@@ -177,6 +177,9 @@ static int air_valid(const AirFunction *f) {
         return 0;
       if (v->op == AIR_ARG && v->imm >= f->argc)
         return 0;
+      if ((v->op == AIR_ICMP && (unsigned)v->aux > AIR_CC_UGE) ||
+          (v->op == AIR_FCMP && (unsigned)v->aux >= AIR_CC_ULT))
+        return 0;
       if ((v->op == AIR_VGET || v->op == AIR_VSET) && v->imm >= f->nvars)
         return 0;
       if (v->op == AIR_LADDR && (unsigned)v->aux >= f->nb)

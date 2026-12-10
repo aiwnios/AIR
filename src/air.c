@@ -9,46 +9,56 @@ static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out,
     (low_level ? !f->nasms || f->asms : !f->nasms && !f->bc_fail_fn);
 }
 
-static int compile(AirTarget target, AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
-  if (!compile_inputs_valid(f,out,relocs != NULL) || !air_valid(f)) return 0;
-  if (relocs && (relocs->items || relocs->count)) return 0;
+static int compile(AirTarget target, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
+  if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);
+  if (!air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
+  if (relocs && (relocs->items || relocs->count))
+    return air_compile_fail(error,"relocation output must be empty",0);
   if (has_narrow_int(f)) {
     AirFunction legalized;
-    int ok = narrow_lower(target,f,&legalized) && compile(target,&legalized,out,relocs);
+    int ok = narrow_lower(target,f,&legalized) ? compile(target,&legalized,out,relocs,error)
+             : air_compile_fail(error,"integer legalization failed",0);
     narrow_free(&legalized);
     return ok;
   }
   if (f->nasms) {
     for (unsigned i=0;i<f->nasms;i++) {
       AirRawAsm *a = &f->asms[i];
-      if (a->len && !a->bytes) return 0;
+      if (a->len && !a->bytes) return air_compile_fail(error,"missing raw assembly bytes",0);
       a->emit_off = UINT_MAX;
     }
     for (unsigned i=0;i<f->nv;i++) {
       const AirValue *v = &f->v[i];
       if (v->op == AIR_RAW_ASM && f->asms[v->aux].nrelocs) {
         AirRawAsm *a=&f->asms[v->aux];
-        if (a->emit_off != UINT_MAX) return 0;
+        if (a->emit_off != UINT_MAX)
+          return air_compile_fail(error,"raw assembly relocation used more than once",(unsigned)v->line);
         a->emit_off=0;
       }
     }
     for (unsigned i=0;i<f->nasms;i++) f->asms[i].emit_off=UINT_MAX;
   }
   switch (target) {
-  case AIR_TARGET_X64_SYSV: return air_compile_x64_sysv(f,out,relocs);
-  case AIR_TARGET_X64_WIN64: return air_compile_x64_win64(f,out,relocs);
-  case AIR_TARGET_AARCH64: return air_compile_risc(0,f,out,relocs);
-  case AIR_TARGET_RV64: return air_compile_risc(1,f,out,relocs);
-  default: return 0;
+  case AIR_TARGET_X64_SYSV: return air_compile_x64_sysv(f,out,relocs,error);
+  case AIR_TARGET_X64_WIN64: return air_compile_x64_win64(f,out,relocs,error);
+  case AIR_TARGET_AARCH64: return air_compile_risc(0,f,out,relocs,error);
+  case AIR_TARGET_RV64: return air_compile_risc(1,f,out,relocs,error);
+  default: return air_compile_fail(error,"unknown AIR target",0);
   }
 }
 
 int air_compile(AirTarget target, AirFunction *f, AirMachineCode *out) {
-  return compile(target,f,out,NULL);
+  return compile(target,f,out,NULL,NULL);
 }
 
 int air_compile_relocatable(AirTarget target, AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
-  return relocs && compile(target,f,out,relocs);
+  return relocs && compile(target,f,out,relocs,NULL);
+}
+
+int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *out,
+                         AirRelocs *relocs, AirCompileError *error) {
+  if (error) *error=(AirCompileError){0};
+  return compile(target,f,out,relocs,error);
 }
 
 void air_relocs_dispose(AirRelocs *relocs) {

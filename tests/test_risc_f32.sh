@@ -103,6 +103,32 @@ block 0
 1 = u2f f32 0 0 0 0 0
 ret 1
 AIR
+for width in i8 u8 i16 u16 i32 u32; do
+    {
+      printf 'air 3\nfn f %s %s %s\nblock 0\n' "$width" "$width" "$width"
+      printf '0 = arg %s 0 0 0 0 0\n1 = arg %s 0 0 0 0 1\n' "$width" "$width"
+      printf '2 = add %s 0 1 0 0 0\nret 2\n' "$width"
+    } > "air_$width.air"
+done
+cat > air_i8_ninth.air <<'AIR'
+air 3
+fn f i64 i8 i8 i8 i8 i8 i8 i8 i8 i8
+block 0
+0 = arg i8 0 0 0 0 8
+1 = copy i64 0 0 0 0 0
+ret 1
+AIR
+cat > air_call_i8.air <<'AIR'
+air 3
+fn f i64 u64 i8
+callarg 1 0
+call 0 1 0 0 0 0 0 -1 0 0
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg i8 0 0 0 0 1
+2 = call i64 0 0 0 0 0
+ret 2
+AIR
 for target in ${2:-aarch64 rv64}; do
     case "$target" in
       aarch64)
@@ -132,10 +158,10 @@ ecall'
          -ffp-contract=off -O2 -nostdlib -static -fuse-ld=lld \
          "$dir/risc_f32_payload.c" code.s -o run
     if "$qemu" ./run; then
-      printf '%s: native f32 passed\n' "$target"
+      printf '%s: native f32 and narrow integer ABI tests passed\n' "$target"
     else
       status=$?
-      echo "$target: f32 test failed (status $status)" >&2
+      echo "$target: scalar test failed (status $status)" >&2
       exit "$status"
     fi
     rm -f ./*.bin

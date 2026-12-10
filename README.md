@@ -91,6 +91,11 @@ produce the existing `AIR_FADD`. AIR 3 is the literal typed opcode format;
 AIR 2's registers and labels are just shorthand for its SSA values,
 virtual slots, and block exits.
 
+Unhandled operations or target features fail compilation instead of emitting
+placeholder machine code. Use `air_compile_detailed` to get the reason and,
+when known, the input line. The CLI reports this diagnostic and exits
+nonzero without creating a partial output file.
+
 The library API returns self-contained machine code and never allocates
 executable memory. For host relocations or lower-level control over the
 passes, use the headers directly (`AIR::headers` or `@air//:headers`).

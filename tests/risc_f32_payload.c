@@ -13,8 +13,18 @@ extern float air_many(float,float,float,float,float,float,float,float,float,floa
 extern float air_call_many(usize,float,float,float,float,float,float,float,float,float,float);
 extern long air_to_int(float);
 extern float air_from_uint(usize);
+extern signed char air_i8(signed char,signed char);
+extern unsigned char air_u8(unsigned char,unsigned char);
+extern short air_i16(short,short);
+extern unsigned short air_u16(unsigned short,unsigned short);
+extern int air_i32(int,int);
+extern unsigned int air_u32(unsigned int,unsigned int);
+extern long air_i8_ninth(signed char,signed char,signed char,signed char,signed char,
+                         signed char,signed char,signed char,signed char);
+extern long air_call_i8(usize,signed char);
 
 static __attribute__((noinline)) float callback(float a,float b) { return a-b; }
+static __attribute__((noinline)) long callback_i8(signed char x) { return x-123; }
 static __attribute__((noinline)) float many(float a,float b,float c,float d,float e,
                                            float f,float g,float h,float i,float j) {
   return a+b+c+d+e+f+g+h+i+j;
@@ -38,6 +48,11 @@ int test(void) {
   if (air_to_int(-123.9f)!=-123 || air_to_int(nan.fl)!=0) return 8;
   if (air_from_uint(~0UL)!=(float)~0UL) return 9;
   if (air_call_many((usize)many,1,2,3,4,5,6,7,8,9,10)!=55.0f) return 11;
+  if (air_i8(127,1)!=-128 || air_u8(255,2)!=1) return 12;
+  if (air_i16(32767,1)!=-32768 || air_u16(65535,2)!=1) return 13;
+  if (air_i32(2147483647,1)!=-2147483647-1 || air_u32(0x7fffffffu,2)!=0x80000001u) return 14;
+  if (air_i8_ninth(1,2,3,4,5,6,7,8,-128)!=-128 || air_call_i8((usize)callback_i8,-100)!=-223)
+    return 15;
   u32 state=0x26ab5311u;
   for (unsigned i=0;i<10000;i++) {
     volatile float a=(float)(int)next(&state)*0.00006f;
@@ -45,6 +60,11 @@ int test(void) {
     volatile float sum=a+b;
     float expected=sum-a;
     if (air_math(a,b)!=expected) return 10;
+    u32 aint=next(&state), bint=next(&state);
+    if (air_u32(aint,bint)!=aint+bint ||
+        (u32)air_i32((int)aint,(int)bint)!=aint+bint ||
+        (unsigned char)air_i8((signed char)aint,(signed char)bint)!=(unsigned char)(aint+bint) ||
+        (unsigned short)air_i16((short)aint,(short)bint)!=(unsigned short)(aint+bint)) return 16;
   }
   return 0;
 }

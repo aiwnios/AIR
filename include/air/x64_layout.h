@@ -1511,6 +1511,8 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         break;
       }
       default:
+        s->unsupported=1;
+        s->rejected_line=(unsigned)v->line;
         free(sites);
         return 0;
       }
