@@ -63,7 +63,7 @@ static void *map_code(AirMachineCode code) {
 /* Carry a count through the latch and rotate the two live values. In
  * snapshot mode, the old a must survive overwriting its slot before b is
  * assigned. Coalescing the latch copy is fine; coalescing a and b is not. */
-static void loop(int snapshot) {
+static void loop(int snapshot, int framed) {
   AirVar slots[4]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
   uint8_t abi[3]={0};
   AirValue v[]={
@@ -78,7 +78,7 @@ static void loop(int snapshot) {
   AirBlock b[]={B(0,6,NEXT,0,0),B(6,7,JNZ,6,3),B(7,10,RET,9,0),
                 B(10,19,NEXT,0,0),B(19,21,JMP,0,1)};
   AirFunction f={.v=v,.nv=N(v),.block=b,.nb=N(b),.vars=slots,.nvars=N(slots),
-                 .argc=N(abi),.param_f64=abi};
+                 .argc=N(abi),.param_f64=abi,.extra_frame=framed ? 16 : 0};
   for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_WASM64;t++) {
     AirMachineCode code={0};
     assert(air_compile_copy(t,&f,&code));
@@ -322,8 +322,8 @@ static void licm_switch_mem(int overlap, int unsafe_div) {
 
 int main(void) {
   licm_switch_mem(0,0); licm_switch_mem(1,0); licm_switch_mem(0,1);
-  loop(0);
-  loop(1);
+  loop(0,0); loop(0,1);
+  loop(1,0); loop(1,1);
   for (unsigned i=0;i<4;i++)
     for (int s=0;s<2;s++)
       for (int shared=0;shared<2;shared++) indexed(i,s,shared);

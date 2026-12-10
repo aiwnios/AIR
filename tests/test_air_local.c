@@ -566,6 +566,28 @@ static void reusable_optimizer_scratch(void) {
 }
 
 #if defined(__linux__) && defined(__x86_64__)
+/* Disjoint lexical loops don't make the intervening block hot. */
+static void x64_loop_weights(void) {
+  AirValue v[] = {VGET,VGET,VGET,VGET,VGET,VGET,VGET,VGET};
+  for (unsigned i=0;i<ARRAY_SIZE(v);i++) v[i].imm=i;
+  AirBlock b[] = {
+    BLOCK(0,1,AIR_NEXT,0,0), BLOCK(1,2,AIR_NEXT,0,0),
+    BLOCK(2,3,AIR_JNZ,2,1), BLOCK(3,4,AIR_NEXT,0,0),
+    BLOCK(4,5,AIR_NEXT,0,0), BLOCK(5,6,AIR_JNZ,5,4),
+    BLOCK(6,7,AIR_NEXT,0,0), BLOCK(7,8,AIR_RET,7,0),
+  };
+  unsigned last[] = {1,2,3,4,0,6,7,8};
+  int weights[ARRAY_SIZE(v)];
+  AirAllocation a = {.last=last};
+  AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),
+                   .nvars=ARRAY_SIZE(v)};
+  assert(x64_loop_slot_weights(&f,&a,weights));
+  int expected[] = {1,8,8,1,0,8,1,1};
+  assert(!memcmp(weights,expected,sizeof weights));
+  b[2].exit=b[5].exit=AIR_NEXT;
+  assert(!x64_loop_slot_weights(&f,&a,weights));
+}
+
 static void reusable_x64_arguments(void) {
   AirValue v[]={
       {.op=AIR_ARG,.type=AIR_I64,.imm=0},
@@ -780,6 +802,41 @@ static void indexed_literal_base(void) {
   free(off.value); free(off.end); free(off.block);
   free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
 }
+static void adjacent_literal_bases(int shared) {
+  uint64_t cells[] = {17, 81, 33, 54}, other[] = {11, 42, 22, 6};
+  uint64_t literal=(uintptr_t)cells, second=shared ? literal : (uintptr_t)other;
+  AirValue v[] = {IMM(literal),IMM(second),{.op=AIR_ARG},{.op=AIR_ARG,.imm=1},
+    IMM(3),{.op=AIR_SHL,.a=2,.b=4},{.op=AIR_ADD,.a=0,.b=5},
+    {.op=AIR_LOAD,.a=6,.aux=8},{.op=AIR_SHL,.a=3,.b=4},
+    {.op=AIR_ADD,.a=1,.b=8},{.op=AIR_LOAD,.a=9,.aux=8},{.op=AIR_ADD,.a=7,.b=10}};
+  AirBlock b = BLOCK(0,12,AIR_RET,11,0);
+  uint8_t abi[]={0,0};
+  AirFunction f={.v=v,.nv=ARRAY_SIZE(v),.block=&b,.nb=1,.argc=2,.param_f64=abi};
+  AirAllocation a={0};
+  X64Layout l={0};
+  AirOffsets off={0};
+  X64Stream code={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
+  assert(a.spill[6] == X64_SCALED_ADDRESS && a.spill[9] == X64_SCALED_ADDRESS);
+  assert(x64_generate(&f,&a,&l,&off,&code));
+  unsigned count=0;
+  for (unsigned i=0;i+sizeof literal<=code.len;i++)
+    count+=!memcmp(code.bytes+i,&literal,sizeof literal) ||
+           (!shared && !memcmp(code.bytes+i,&second,sizeof second));
+  assert(count == (shared ? 1u : 2u));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page != MAP_FAILED);
+  memcpy(page,code.bytes,code.len);
+  assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*read_cells)(uint64_t,uint64_t)=page;
+  for (unsigned i=0;i<4;i++) for (unsigned j=0;j<4;j++)
+    assert(read_cells(i,j)==cells[i]+(shared ? cells[j] : other[j]));
+  munmap(page,code.len);
+  release(a);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+}
 static void indexed_address_plan(int keep_shift, int keep_address) {
   AirValue v[] = {
     {.op=AIR_ARG}, {.op=AIR_ARG,.imm=1}, IMM(2),
@@ -905,10 +962,13 @@ int main(void) {
   reusable_optimizer_scratch();
 #if defined(__linux__) && defined(__x86_64__)
   reusable_x64_arguments();
+  x64_loop_weights();
   x64_call_clobber_boundaries(31);
   x64_call_clobber_boundaries(32);
   x64_call_clobber_boundaries(64);
   indexed_literal_base();
+  adjacent_literal_bases(0);
+  adjacent_literal_bases(1);
   indexed_address_plan(0,0);
   indexed_address_plan(1,0);
   indexed_address_plan(0,1);

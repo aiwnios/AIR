@@ -3,6 +3,7 @@
  * Separated cleanly from the raw byte encoder in emitters/x86_64.h. */
 #pragma once
 #include "emitters/x86_64.h"
+#include <limits.h>
 
 #ifndef AIR_X64_WIN64
 #  if defined(_WIN32) || defined(_WIN64)
@@ -422,6 +423,39 @@ static inline int x64_parallel_call_ok(const AirFunction *f, const AirCall *c) {
   return 1;
 }
 
+/* A backward edge gives a cheap estimate of where slot traffic repeats.
+ * Count only live virtual accesses. The lexical range may include cold
+ * blocks, so this is a register preference, never a correctness fact. */
+static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
+                                 int *weights) {
+  unsigned last_latch = f->nb;
+  for (unsigned k = f->nb; k-- > 0;) {
+    const AirBlock *b = &f->block[k];
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+      last_latch = k;
+      break;
+    }
+  }
+  if (last_latch == f->nb) return 0;
+  memset(weights, 0, (size_t)f->nvars * sizeof *weights);
+  unsigned header = f->nb;
+  for (unsigned k = f->nb; k-- > 0;) {
+    const AirBlock *b = &f->block[k];
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k &&
+        b->target < header)
+      header = b->target;
+    int weight = k >= header ? 8 : 1;
+    for (unsigned i = b->start; i < b->end; i++) {
+      const AirValue *v = &f->v[i];
+      if (a->last[i] && (v->op == AIR_VGET || v->op == AIR_VSET) &&
+          weights[v->imm] <= INT_MAX - weight)
+        weights[v->imm] += weight;
+    }
+    if (k == header) header = f->nb;
+  }
+  return 1;
+}
+
 static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
                                   X64Layout *L, X64ArgScratch *scratch) {
   memset(L, 0, sizeof *L);
@@ -516,6 +550,8 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
     a->var_reg[v] = leaf_vars ? homes[v] : -1;
     a->var_slot[v] = -1;
   }
+  int weighted = !leaf_vars && f->nvars > (unsigned)n_cs && n_cs && !f->nasms &&
+      x64_loop_slot_weights(f, a, a->var_slot);
   unsigned loop_uses[AIR_COPY_SLOTS] = {0};
   if (leaf_vars)
     for (unsigned i = 0; i < f->nv; i++)
@@ -527,7 +563,8 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
     for (unsigned v = 0; v < f->nvars; v++) {
       if (a->var_reg[v] >= 0 || air_is_float_type(f->vars[v].type) ||
           (leaf_vars && !(used & (1u << v)))) continue;
-      unsigned count = leaf_vars ? loop_uses[v] : f->vars[v].uses;
+      unsigned count = leaf_vars ? loop_uses[v] : weighted ?
+          (unsigned)a->var_slot[v] : f->vars[v].uses;
       if (count > best_uses) {
         best_uses = count;
         best = (int)v;
@@ -540,6 +577,8 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
   for (unsigned v = 0; v < f->nvars; v++) {
     if (a->var_reg[v] < 0 && (!leaf_vars || (used & (1u << v))))
       a->var_slot[v] = (int)(a->var_slots++);
+    else
+      a->var_slot[v] = -1;
   }
 
   /* 3. Build caller-saved GPR & XMM pools for block-local linear scan. */
@@ -675,7 +714,11 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
         }
       }
 
-      if (leaf_vars && v->op == AIR_VGET && a->var_reg[v->imm] >= 0) {
+      /* Reuse the virtual home directly when it is unchanged through the
+       * final use. Non-leaf homes are callee-saved. Keep the extra search
+       * bounded for general JIT blocks and exclude opaque assembly. */
+      if ((leaf_vars || (!f->nasms && end_use - i <= 16)) &&
+          v->op == AIR_VGET && a->var_reg[v->imm] >= 0) {
         int stable = 1;
         for (unsigned u = i + 1; u < b->end && u < end_use; u++)
           if (f->v[u].op == AIR_VSET && f->v[u].imm == v->imm) {
@@ -1247,6 +1290,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
     }
 
+    /* Adjacent indexed accesses can share a materialized literal base.
+     * Track the emitted offset, not IR adjacency: dead address nodes emit
+     * nothing, but any intervening instruction invalidates the scratch. */
+    unsigned base_end = UINT_MAX;
+    uint64_t base_literal = 0;
     for (unsigned i = b->start; i < b->end; i++) {
       if (!x64_ensure(s, 512)) { return 0; }
       const AirValue *v = &f->v[i];
@@ -1673,10 +1721,15 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (a->spill[v->a] == X64_SCALED_ADDRESS && !x64_scaled_address(f, v->a, &d))
             return 0;
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-          unsigned base = x64_read_gpr(s, f, a, L, d.base, L->tmp1);
+          int literal = f->v[d.base].op == AIR_IMM;
+          uint64_t bits = f->v[d.base].imm;
+          unsigned base = literal && base_end == s->len && base_literal == bits ?
+              L->tmp1 : x64_read_gpr(s, f, a, L, d.base, L->tmp1);
           unsigned idx = x64_read_gpr(s, f, a, L, d.index, L->tmp2);
           x64_load_scaled(s, dst, base, idx, d.scale, width, is_signed);
           x64_store_result_gpr(s, a, L, i, dst);
+          base_end = literal ? s->len : UINT_MAX;
+          base_literal = bits;
           break;
         }
         /* Fold [rbp + disp] when addr is AIR_FRAME_ADDR */
@@ -1718,10 +1771,15 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           X64ScaledAddress d = {add->a, add->b, UINT32_MAX, 0};
           if (a->spill[v->a] == X64_SCALED_ADDRESS && !x64_scaled_address(f, v->a, &d))
             return 0;
-          unsigned base = x64_read_gpr(s, f, a, L, d.base, L->tmp1);
+          int literal = f->v[d.base].op == AIR_IMM;
+          uint64_t bits = f->v[d.base].imm;
+          unsigned base = literal && base_end == s->len && base_literal == bits ?
+              L->tmp1 : x64_read_gpr(s, f, a, L, d.base, L->tmp1);
           unsigned idx = x64_read_gpr(s, f, a, L, d.index, L->tmp2);
           unsigned val = x64_read_gpr(s, f, a, L, v->b, L->tmp0);
           x64_store_scaled(s, base, idx, d.scale, val, width);
+          base_end = literal ? s->len : UINT_MAX;
+          base_literal = bits;
           break;
         }
         int folded = (f->v[v->a].op == AIR_FRAME_ADDR);
