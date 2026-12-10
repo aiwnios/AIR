@@ -2,11 +2,6 @@
 #include "air/risc64_layout.h"
 
 int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs) {
-  /* Narrow scalar floating-point is currently x86-64 only. */
-  for (unsigned i=0;i<f->nv;i++)
-    if (f->v[i].type == AIR_F32 || f->v[i].op == AIR_FCONVERT) return 0;
-  for (unsigned i=0;i<f->nvars;i++)
-    if (f->vars[i].type == AIR_F32) return 0;
   AirAllocation a = {0};
   AirOffsets off = {0};
   AirRiscCode code = {.rv = rv};

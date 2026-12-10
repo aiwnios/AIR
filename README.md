@@ -57,14 +57,22 @@ without copying the input IR; `air_compile_copy` preserves your original
 arrays, for example when comparing targets. This C API takes trusted compiler
 input, not serialized IR or untrusted binaries.
 
-AIR 3 has native `f32` on x86-64 SysV and Win64. The existing float
+AIR 3 has native `f32` arithmetic on x86-64 SysV, Win64, AArch64, and
+RV64 with the F/D extensions and the LP64D ABI. The existing float
 arithmetic opcodes take `f32` or `f64` operands of matching width;
 `fconvert` changes the width explicitly. Float loads and stores use the
 floating-point bit in `aux` plus a byte width (36 for `f32`). The legacy
 ABI fields named `param_f64`, `ret_f64`, and `is_f64` indicate the
 floating-point register class; the SSA type determines precision. A C
 variadic caller must widen `f32` to `f64` before passing it. The RISC
-backends currently reject `f32` instead of silently emitting `f64`.
+backends use ordinary SSA register/stack slots for single-precision bits
+and FP registers for arithmetic and ABI moves; RV64 re-boxes singles
+when loading them into FP registers.
+
+The freestanding cross-architecture execution test can be run with
+`tests/test_risc_f32.sh path/to/airc`. It needs Clang, LLD, and
+`qemu-aarch64` and `qemu-riscv64` on PATH (or set `QEMU_AARCH64` and
+`QEMU_RISCV64` to the emulator binaries).
 
 The integer types `i8/u8`, `i16/u16`, and `i32/u32` use the same
 opcodes as `i64/u64`. A shared pass normalizes narrow SSA results before

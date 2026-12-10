@@ -51,9 +51,11 @@ int main(void) {
     "2 = fadd f32 0 1 0 0 0\nret 2\n";
   assert(!air_text_parse(bad,strlen(bad),NULL));
   AirTextProgram *p = air_text_parse(test,strlen(test),NULL);
-  AirMachineCode no_code = {0};
-  assert(p && !air_compile(AIR_TARGET_AARCH64,air_text_function(p),&no_code));
-  assert(!air_compile(AIR_TARGET_RV64,air_text_function(p),&no_code));
+  AirMachineCode code = {0};
+  assert(p && air_compile_copy(AIR_TARGET_AARCH64,air_text_function(p),&code));
+  air_machine_code_dispose(&code);
+  assert(air_compile_copy(AIR_TARGET_RV64,air_text_function(p),&code));
+  air_machine_code_dispose(&code);
   air_text_free(p);
   size_t n;
   for (int abi=AIR_TARGET_X64_SYSV;abi<=AIR_TARGET_X64_WIN64;abi++) {

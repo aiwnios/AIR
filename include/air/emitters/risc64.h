@@ -244,7 +244,7 @@ static void risc_icmp(AirRiscCode *s, unsigned d, unsigned a, unsigned b, AirCc 
   }
 }
 
-static void risc_fp(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b) {
+static void risc_fp_width(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b, int single) {
   static const uint32_t arm[] = {
     [AIR_FADD]=0x1e602800, [AIR_FSUB]=0x1e603800,
     [AIR_FMUL]=0x1e600800, [AIR_FDIV]=0x1e601800,
@@ -262,7 +262,25 @@ static void risc_fp(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b
     [AIR_BITCAST_I2F]=0xf2000053, [AIR_BITCAST_F2I]=0xe2000053
   };
   if (s->rv && (op == AIR_FNEG || op == AIR_FABS)) b = a;
-  risc_word(s, s->rv ? rv_r(rv[op], d, a, b) : arm_r(arm[op], d, a, b));
+  uint32_t arm_op=arm[op], rv_op=rv[op];
+  if (single) {
+    arm_op &= ~UINT32_C(0x00400000);
+    rv_op &= ~UINT32_C(0x02000000);
+    if (op==AIR_BITCAST_I2F || op==AIR_BITCAST_F2I)
+      arm_op &= ~UINT32_C(0x80000000);
+  }
+  risc_word(s, s->rv ? rv_r(rv_op, d, a, b) : arm_r(arm_op, d, a, b));
+  if (s->rv && single && op==AIR_BITCAST_F2I)
+    risc_ext(s,d,d,4,0); /* fmv.x.w sign-extends; AIR returns the low 32 bits. */
+}
+
+static void risc_fp(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b) {
+  risc_fp_width(s,op,d,a,b,0);
+}
+
+static void risc_fconvert(AirRiscCode *s,unsigned dst,unsigned src,int to_single) {
+  risc_word(s,s->rv ? rv_r(to_single ? 0x40107053 : 0x42000053,dst,src,0)
+                    : arm_r(to_single ? 0x1e624000 : 0x1e22c000,dst,src,0));
 }
 
 static void risc_fmov(AirRiscCode *s, unsigned dst, unsigned src) {
@@ -271,17 +289,17 @@ static void risc_fmov(AirRiscCode *s, unsigned dst, unsigned src) {
                        : arm_r(0x1e604000, dst, src, 0));
 }
 
-static void risc_fcmp(AirRiscCode *s, unsigned d, unsigned a, unsigned b, AirCc cc) {
+static void risc_fcmp(AirRiscCode *s, unsigned d, unsigned a, unsigned b, AirCc cc, int single) {
   if (s->rv) {
     if (cc == AIR_CC_SGT || cc == AIR_CC_SGE) {
       unsigned swap = a; a = b; b = swap;
     }
     unsigned funct = cc <= AIR_CC_NE ? 2 : cc == AIR_CC_SLT || cc == AIR_CC_SGT ? 1 : 0;
-    risc_word(s, rv_r(0xa2000053 | funct << 12, d, a, b));
+    risc_word(s, rv_r((single ? 0xa0000053 : 0xa2000053) | funct << 12, d, a, b));
     if (cc == AIR_CC_NE) risc_word(s, rv_i(0x4013, d, d, 1));
   } else {
     static const unsigned cond[] = {0, 1, 4, 9, 12, 10};
-    risc_word(s, arm_r(0x1e602000, 0, a, b));
+    risc_word(s, arm_r(single ? 0x1e202000 : 0x1e602000, 0, a, b));
     risc_word(s, 0x9a9f07e0 | (cond[cc] ^ 1) << 12 | d);
   }
 }

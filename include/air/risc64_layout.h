@@ -479,7 +479,7 @@ static int risc_call(RiscLayout *l, const AirValue *v) {
       risc_stack(l, 0, l->t0, (unsigned)a.stack, 0);
     } else if (a.fp) {
       risc_read(l, arg->val, l->t0);
-      risc_fp(s, AIR_BITCAST_I2F, a.reg, l->t0, 0);
+      risc_fp_width(s, AIR_BITCAST_I2F, a.reg, l->t0, 0, l->f->v[arg->val].type == AIR_F32);
     } else {
       risc_read(l, arg->val, a.reg);
     }
@@ -725,7 +725,7 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
   case AIR_ARG:
     if (v->imm < 32 && (l->arg_live_mask & (1u << v->imm))) {
       if (l->arg_live_fp[v->imm])
-        risc_fp(s, AIR_BITCAST_F2I, dst, l->arg_live_reg[v->imm], 0);
+        risc_fp_width(s, AIR_BITCAST_F2I, dst, l->arg_live_reg[v->imm], 0, v->type == AIR_F32);
       else
         risc_mov(s, dst, l->arg_live_reg[v->imm]);
       break;
@@ -798,6 +798,11 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
 }
 
 static unsigned risc_float_operand(RiscLayout *l, unsigned id, unsigned scratch) {
+  if (l->f->v[id].type == AIR_F32) {
+    risc_read(l,id,l->t0);
+    risc_fp_width(l->s,AIR_BITCAST_I2F,scratch,l->t0,0,1);
+    return scratch;
+  }
   if (l->f->v[id].type == AIR_F64 && l->a->reg[id] >= 0)
     return (unsigned)l->a->reg[id];
   if (l->a->spill[id] >= 0) {
@@ -817,7 +822,8 @@ static void risc_float_result(RiscLayout *l, unsigned id, unsigned reg) {
 static int risc_float_value(RiscLayout *l, unsigned id) {
   const AirValue *v = &l->f->v[id];
   AirRiscCode *s = l->s;
-  unsigned dst = l->a->reg[id] >= 0 ? (unsigned)l->a->reg[id] : 28;
+  int single=v->type == AIR_F32;
+  unsigned dst = !single && l->a->reg[id] >= 0 ? (unsigned)l->a->reg[id] : 28;
   switch (v->op) {
   case AIR_ARG:
     if (v->type == AIR_F64 && v->imm < 32 &&
@@ -827,15 +833,18 @@ static int risc_float_value(RiscLayout *l, unsigned id) {
     }
     return 0;
   case AIR_I2F: case AIR_U2F: case AIR_BITCAST_I2F:
-    risc_fp(s, v->op, dst, risc_operand(l, v->a, l->t0), 0);
+    risc_fp_width(s, v->op, dst, risc_operand(l, v->a, l->t0), 0, single);
     break;
   case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
   case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: {
     unsigned a = risc_float_operand(l, v->a, 28);
     unsigned b = air_arity(v->op) == 2 ? risc_float_operand(l, v->b, 29) : 0;
-    risc_fp(s, v->op, dst, a, b);
+    risc_fp_width(s, v->op, dst, a, b, single);
     break;
   }
+  case AIR_FCONVERT:
+    risc_fconvert(s,dst,risc_float_operand(l,v->a,28),single);
+    break;
   case AIR_SELECT:
     if (s->rv || v->type != AIR_F64) return 0;
     {
@@ -853,7 +862,12 @@ static int risc_float_value(RiscLayout *l, unsigned id) {
   default:
     return 0;
   }
-  risc_float_result(l, id, dst);
+  if (single) {
+    risc_fp_width(s,AIR_BITCAST_F2I,l->t0,dst,0,1);
+    risc_result(l,id,l->t0);
+  } else {
+    risc_float_result(l, id, dst);
+  }
   return 1;
 }
 
@@ -873,6 +887,7 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     unsigned slot = (unsigned)v->imm;
     if (l->arg_live_mask) slot = (unsigned)l->arg_home_slot[slot];
     risc_stack(l, 1, x, l->args + slot * 8, 0);
+    if (v->type==AIR_F32) risc_ext(s,x,x,4,0);
     break;
   }
   case AIR_VGET:
@@ -920,15 +935,15 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
   case AIR_FCMP: {
     unsigned a = risc_float_operand(l, v->a, 28);
     unsigned b = risc_float_operand(l, v->b, 29);
-    risc_fcmp(s, x, a, b, (AirCc)v->aux);
+    risc_fcmp(s, x, a, b, (AirCc)v->aux, l->f->v[v->a].type==AIR_F32);
     break;
   }
   case AIR_F2I: case AIR_F2U:
     fp0 = risc_float_operand(l, v->a, 28);
-    risc_fp(s, v->op, x, fp0, 0);
+    risc_fp_width(s, v->op, x, fp0, 0, l->f->v[v->a].type==AIR_F32);
     if (s->rv) {
       /* RV64 saturates NaNs to the positive limit. Air requires zero. */
-      risc_fcmp(s, y, fp0, fp0, AIR_CC_EQ);
+      risc_fcmp(s, y, fp0, fp0, AIR_CC_EQ, l->f->v[v->a].type==AIR_F32);
       risc_bin(s, AIR_SUB, y, 0, y);
       risc_bin(s, AIR_AND, x, x, y);
     }
@@ -970,7 +985,7 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     break;
   case AIR_CALL:
     if (!risc_call(l, v)) return 0;
-    if (l->f->calls[v->aux].ret_f64) risc_fp(s, AIR_BITCAST_F2I, x, l->fp_ret, 0);
+    if (l->f->calls[v->aux].ret_f64) risc_fp_width(s, AIR_BITCAST_F2I, x, l->fp_ret, 0, v->type==AIR_F32);
     else risc_mov(s, x, l->int_ret);
     risc_save_call_pins(l, 1);
     break;
@@ -1065,7 +1080,7 @@ static int risc_generate(const AirFunction *f, AirAllocation *a, AirOffsets *off
     case AIR_RET:
       if (f->ret_f64) {
         risc_read(&l, b->result, l.int_ret);
-        risc_fp(s, AIR_BITCAST_I2F, l.fp_ret, l.int_ret, 0);
+        risc_fp_width(s, AIR_BITCAST_I2F, l.fp_ret, l.int_ret, 0, f->v[b->result].type==AIR_F32);
       } else {
         risc_read(&l, b->result, l.int_ret);
       }

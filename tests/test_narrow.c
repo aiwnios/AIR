@@ -43,8 +43,7 @@ static void register_parity(const char *suffix, AirType type, AirOp op) {
   AirFunction c={.v=values,.nv=3,.vcap=3,.block=&block,.nb=1,.bcap=1,
                  .vars=slots,.nvars=3,.varcap=3,.argc=2,.param_cap=2,
                  .param_f64=abi,.ret_f64=fp};
-  unsigned end=type==AIR_F32?AIR_TARGET_X64_WIN64:AIR_TARGET_RV64;
-  for (unsigned target=AIR_TARGET_X64_SYSV;target<=end;target++) {
+  for (unsigned target=AIR_TARGET_X64_SYSV;target<=AIR_TARGET_RV64;target++) {
     AirMachineCode a={0},b={0};
     assert(air_compile_copy(target,read,&a));
     assert(air_compile_copy(target,&c,&b));
