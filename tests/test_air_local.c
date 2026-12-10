@@ -743,7 +743,33 @@ static void indexed_address_plan(int keep_shift, int keep_address) {
 }
 #endif
 
+/* One load at the same address and width may absorb a new extension.
+ * A later reload must not inherit the now-signed value from the cache.
+ * Keeping both representations live must also inhibit producer mutation. */
+static void extend_load_shape(int shared) {
+  AirValue v[]={
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-4},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=4},
+    {.op=AIR_SEXT,.type=AIR_U64,.a=1,.aux=4},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=4},
+    {.op=AIR_SUB,.type=AIR_U64,.a=2,.b=shared?1:3}
+  };
+  AirBlock b[]={BLOCK(0,5,AIR_RET,4,0)};
+  AirFunction f={.v=v,.nv=5,.block=b,.nb=1,.frame_size=16};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  if (shared) {
+    assert(v[1].aux==4 && a.last[2]);
+  } else {
+    assert(v[1].aux==(4|16) && !a.last[2]);
+    assert(v[3].op==AIR_LOAD && v[3].aux==4);
+    assert(v[4].a==1 && v[4].b==3);
+  }
+  release(a);
+}
+
 int main(void) {
+  extend_load_shape(0); extend_load_shape(1);
   for (int i=0;i<9;i++) edge_facts(i);
   edge_outcome_oracle();
   interval_fold(1,0,0);
