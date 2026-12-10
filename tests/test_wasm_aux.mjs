@@ -171,6 +171,7 @@ ret 3
     const pollModule=new WebAssembly.Module(readFileSync(dst));
     cell=32n;
     fast.setBigInt64(32,16384n,true);
+    fast.setBigInt64(40,8192n,true);
     let polls=0, fail=false, needsYield=false;
     const failure=new WebAssembly.Exception(new WebAssembly.Tag({parameters:[]}),[]);
     const poll=new WebAssembly.Instance(pollModule,{env:{
@@ -198,6 +199,28 @@ ret 3
     assert.throws(()=>run(poll,2n),e=>e===failure);
     assert.equal(fast.getBigInt64(32,true),16384n);
     fast.setUint8(48,0);
+    const callDst=join(dir,'call.wasm');
+    execFileSync(emitPoll,[callDst,'call']);
+    let misses=0;
+    const call=new WebAssembly.Instance(new WebAssembly.Module(readFileSync(callDst)),{env:{
+      memory,__aiwn_frame_cell:()=>cell,__indirect_function_table:table,
+      __aiwn_scratch:scratch,__aiwn_table_index:new WebAssembly.Global({value:'i32'},31),
+      __aiwn_jit_call:(index,argc,value)=>{
+        assert.equal(index,29n);
+        assert.equal(argc,1n);
+        assert.equal(fast.getBigInt64(32,true),16368n);
+        misses++;
+        return value*2n;
+      },
+    }}).exports.run;
+    assert.equal(run(call,6n,10n),65n);
+    assert.equal(misses,0);
+    assert.equal(run(call,29n,10n),30n);
+    assert.equal(misses,1);
+    assert.equal(fast.getBigInt64(32,true),16384n);
+    fast.setBigInt64(32,8192n,true);
+    assert.throws(()=>run(call,6n,10n),WebAssembly.RuntimeError);
+    assert.equal(fast.getBigInt64(32,true),8192n);
   }
 } finally {
   rmSync(dir,{recursive:true,force:true});

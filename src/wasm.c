@@ -87,7 +87,7 @@ static void from_word(Wasm *w,unsigned t) {
 /* A leaf's static frame is private to the current task. No generated
  * call can re-enter it, so the task's allocation top need not be changed.
  * That also leaves the cell untouched if a memory access traps. */
-static void leaf_frame(Wasm *w,unsigned top,unsigned size,unsigned cell) {
+static void leaf_frame(Wasm *w,unsigned top,unsigned size,unsigned cell,int bounded) {
   put(w,0x10); put(w,0); /* __aiwn_frame_cell() */
   local(w,0x22,top); put(w,0x50); /* reject allocation failure/null cell */
   put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b);
@@ -96,6 +96,11 @@ static void leaf_frame(Wasm *w,unsigned top,unsigned size,unsigned cell) {
   put(w,0x29); put(w,3); put(w,0); /* read the current top */
   local(w,0x22,top); iconst(w,0x42,size); put(w,0x54); /* top < frame size */
   put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b);
+  if (bounded) {
+    local(w,0x20,top); iconst(w,0x42,size); put(w,0x7d);
+    local(w,0x20,cell); put(w,0x29); put(w,3); put(w,8); /* arena lower bound */
+    put(w,0x54); put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b);
+  }
 }
 /* Only direct memory operands may refer to a leaf frame address. */
 static int frame_access(const AirFunction *f,unsigned address,unsigned width) {
@@ -147,9 +152,45 @@ static void mulhi(Wasm *w,unsigned a,unsigned b,unsigned scratch) {
   half(w,scratch,0); put(w,0x7c);
   iconst(w,0x42,32); put(w,0x88); put(w,0x7c);
 }
+static void set_frame_top(Wasm *w,unsigned top,unsigned cell,unsigned size) {
+  local(w,0x20,cell);
+  local(w,0x20,top);
+  if (size) { iconst(w,0x42,size); put(w,0x7d); }
+  put(w,0x37); put(w,3); put(w,0);
+}
+
+/* Only reserve a leaf-style frame while somebody else can allocate
+ * against this task's cell. Restore it on normal return and Wasm EH unwind. */
+static void enter_nested(Wasm *w,unsigned top,unsigned cell,unsigned size) {
+  set_frame_top(w,top,cell,size);
+  put(w,0x02); put(w,0x40); /* normal continuation */
+  put(w,0x02); put(w,0x69); /* exception reference */
+  put(w,0x1f); put(w,0x40); put(w,1); put(w,3); put(w,0); /* catch_all_ref */
+}
+
+static void leave_nested(Wasm *w,unsigned top,unsigned cell) {
+  put(w,0x0b); /* try_table */
+  set_frame_top(w,top,cell,0);
+  local(w,0x0c,1);
+  put(w,0x0b); /* catch target */
+  set_frame_top(w,top,cell,0);
+  put(w,0x0a); /* throw_ref */
+  put(w,0x0b);
+}
+
+static void call_args(Wasm *w,const AirFunction *f,const AirCall *call,unsigned base) {
+  for (unsigned j=0;j<call->nargs;j++) {
+    unsigned id=f->call_args[call->arg_start+j].val;
+    local(w,0x20,base+id);
+    into_word(w,wt(f->v[id].type));
+  }
+  for (unsigned j=call->nargs;j<AIWN_AUX_ARGC;j++) iconst(w,0x42,0);
+}
+
 #define GET(j) local(w,0x20,base+(j))
 static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
-                      const uint8_t *pt,int memory64,int aux,unsigned scratch,unsigned frame_top,AirRelocs *pending) {
+                      const uint8_t *pt,int memory64,int aux,unsigned scratch,unsigned frame_top,
+                      unsigned frame_cell,unsigned jit_import,AirRelocs *pending) {
   const AirValue *v=&f->v[i];
   unsigned t=wt(v->type), op=0, arity=0;
   unsigned a=air_arity(v->op)>0 ? wt(f->v[v->a].type) : W_I64;
@@ -239,15 +280,35 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     const AirCall *call=&f->calls[v->aux];
     for (unsigned j=0;j<call->nargs;j++) {
       const AirCallArg *arg=&f->call_args[call->arg_start+j];
-      unsigned arg_t=wt(f->v[arg->val].type);
-      if ((arg_t!=W_I64)!=!!arg->is_f64) return 0;
-      GET(arg->val);
-      into_word(w,arg_t);
+      if ((wt(f->v[arg->val].type)!=W_I64)!=!!arg->is_f64) return 0;
     }
-    for (unsigned j=call->nargs;j<AIWN_AUX_ARGC;j++) iconst(w,0x42,0);
+    if (frame_cell!=UINT_MAX)
+      enter_nested(w,frame_top,frame_cell,(unsigned)f->frame_size);
+    if (jit_import!=UINT_MAX) {
+      /* A worker can lag the main thread's table. Never attempt table.get
+       * on a missing index. The runtime links that module on demand. */
+      GET(v->a); put(w,0xfc); put(w,16); put(w,0); put(w,0x54); /* lt_u */
+      put(w,0x04); put(w,W_I32);
+      GET(v->a); put(w,0x25); put(w,0); put(w,0xd1); put(w,0x45);
+      put(w,0x05); iconst(w,0x41,0); put(w,0x0b);
+      put(w,0x04); put(w,W_I64);
+    }
+    call_args(w,f,call,base);
     GET(v->a);
     put(w,0x11); put(w,0); put(w,0); /* type 0, table 0 */
+    if (jit_import!=UINT_MAX) {
+      put(w,0x05);
+      GET(v->a); iconst(w,0x42,call->nargs);
+      call_args(w,f,call,base);
+      local(w,0x10,jit_import);
+      put(w,0x0b);
+    }
     from_word(w,t);
+    if (frame_cell!=UINT_MAX) {
+      local(w,0x21,base+i);
+      leave_nested(w,frame_top,frame_cell);
+      return 1;
+    }
     break;
   }
   case AIR_UMULHI:
@@ -528,24 +589,12 @@ static int backedge(const AirFunction *f,unsigned k) {
   return 0;
 }
 
-static void set_frame_top(Wasm *w,unsigned top,unsigned cell,unsigned size) {
-  local(w,0x20,cell);
-  local(w,0x20,top);
-  if (size) { iconst(w,0x42,size); put(w,0x7d); }
-  put(w,0x37); put(w,3); put(w,0);
-}
-
 static void poll_backedge(Wasm *w,const WasmPoll *poll,unsigned ffi,
                           unsigned top,unsigned cell,unsigned size) {
   iconst(w,0x42,poll->flag);
   put(w,0xfe); put(w,0x12); put(w,0); put(w,0); /* i32.atomic.load8_u */
   put(w,0x04); put(w,0x40); /* if the shared poll flag is nonzero */
-  if (cell!=UINT_MAX) {
-    set_frame_top(w,top,cell,size);
-    put(w,0x02); put(w,0x40); /* normal continuation */
-    put(w,0x02); put(w,0x69); /* exception reference */
-    put(w,0x1f); put(w,0x40); put(w,1); put(w,3); put(w,0); /* catch_all_ref */
-  }
+  if (cell!=UINT_MAX) enter_nested(w,top,cell,size);
   iconst(w,0x42,poll->check);
   for (unsigned i=0;i<=AIWN_AUX_ARGC;i++) iconst(w,0x42,0); /* argc + args */
   local(w,0x10,ffi); /* same suspending BreakCheck bridge as the MIR JIT */
@@ -554,15 +603,7 @@ static void poll_backedge(Wasm *w,const WasmPoll *poll,unsigned ffi,
   iconst(w,0x42,poll->yield);
   put(w,0x11); put(w,0); put(w,0); put(w,0x1a); /* HolyC Yield; discard result */
   put(w,0x0b);
-  if (cell!=UINT_MAX) {
-    put(w,0x0b); /* try_table */
-    set_frame_top(w,top,cell,0);
-    local(w,0x0c,1);
-    put(w,0x0b); /* catch target */
-    set_frame_top(w,top,cell,0);
-    put(w,0x0a); /* throw_ref */
-    put(w,0x0b);
-  }
+  if (cell!=UINT_MAX) leave_nested(w,top,cell);
   put(w,0x0b);
 }
 
@@ -604,7 +645,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     pt[v->imm]=(uint8_t)t;
   }
   if (framed) {
-    if (!aux || f->ncalls || f->frame_size<=0 || f->frame_size>1024*1024 ||
+    if (!aux || (!poll && f->ncalls) || f->frame_size<=0 || f->frame_size>1024*1024 ||
         f->neg_span || f->extra_frame) {
       why="wasm frames require a reserved static leaf frame";
       for (unsigned i=0;i<f->nv;i++) if (f->v[i].op==AIR_FRAME_ADDR) {
@@ -662,18 +703,21 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   if (polling && (!poll->flag || !poll->check || !poll->yield)) {
     why="missing wasm JIT poll bindings"; goto fail;
   }
-  unsigned import_fns=(unsigned)framed+(unsigned)polling;
+  const int jit_calls=poll && f->ncalls;
+  const int host_sig=polling || jit_calls;
+  unsigned import_fns=(unsigned)framed+(unsigned)polling+(unsigned)jit_calls;
+  unsigned jit_import=jit_calls?(unsigned)framed+(unsigned)polling:UINT_MAX;
   const uint8_t header[]={0,0x61,0x73,0x6d,1,0,0,0};
   for (unsigned i=0;i<sizeof header;i++) put(&w,header[i]);
   size_t mark=section(&w,1);
-  put(&w,aux?2+import_fns:1); put(&w,0x60);
+  put(&w,aux?2+(unsigned)framed+(unsigned)host_sig:1); put(&w,0x60);
   unsigned nargs=aux?AIWN_AUX_ARGC:f->argc;
   uleb(&w,nargs);
   for (unsigned i=0;i<nargs;i++) put(&w,aux?W_I64:pt[i]);
   put(&w,1); put(&w,aux?W_I64:rt);
   if (aux) { put(&w,0x60); put(&w,0); put(&w,0); }
   if (framed) { put(&w,0x60); put(&w,0); put(&w,1); put(&w,W_I64); }
-  if (polling) {
+  if (host_sig) {
     put(&w,0x60); put(&w,2+AIWN_AUX_ARGC);
     for (unsigned i=0;i<2+AIWN_AUX_ARGC;i++) put(&w,W_I64);
     put(&w,1); put(&w,W_I64);
@@ -683,6 +727,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     mark=section(&w,2); put(&w,4+import_fns);
     if (framed) { aiwn_import(&w,"__aiwn_frame_cell",0); put(&w,2); }
     if (polling) { aiwn_import(&w,"__aiwn_ffi_suspend",0); put(&w,2+(unsigned)framed); }
+    if (jit_calls) { aiwn_import(&w,"__aiwn_jit_call",0); put(&w,2+(unsigned)framed); }
     aiwn_import(&w,"memory",2);
     put(&w,7); put(&w,1); uleb(&w,131072); /* shared memory64, 8 GiB max */
     aiwn_import(&w,"__aiwn_scratch",2);
@@ -720,7 +765,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   unsigned base=nargs+f->nvars, pc=base+f->nv;
   unsigned scratch=pc+(unsigned)dispatch;
   unsigned top=framed?scratch+scratch_count:UINT_MAX;
-  unsigned cell=framed && polling ? top+1 : UINT_MAX;
+  unsigned cell=framed && poll ? top+1 : UINT_MAX;
   uleb(&w,f->nvars+f->nv+(unsigned)dispatch+scratch_count+(unsigned)framed+
        (cell!=UINT_MAX));
   for (unsigned i=0;i<f->nvars;i++) { put(&w,1); put(&w,wt(f->vars[i].type)); }
@@ -729,7 +774,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   for (unsigned j=0;j<scratch_count;j++) { put(&w,1); put(&w,W_I64); }
   if (framed) { put(&w,1); put(&w,W_I64); }
   if (cell!=UINT_MAX) { put(&w,1); put(&w,W_I64); }
-  if (framed) leaf_frame(&w,top,(unsigned)f->frame_size,cell);
+  if (framed) leaf_frame(&w,top,(unsigned)f->frame_size,cell,poll!=NULL);
   if (dispatch) {
     put(&w,0x03); put(&w,0x40); /* loop with i32 pc, initially zero */
     for (unsigned i=0;i<=f->nb;i++) { put(&w,0x02); put(&w,0x40); }
@@ -742,7 +787,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     const AirBlock *b=&f->block[k];
     if (dispatch) put(&w,0x0b); /* expose the next br_table case */
     for (unsigned i=b->start;i<b->end;i++) if (alloc.last[i] &&
-          !emit_value(&w,f,i,base,pt,memory64,aux,scratch,top,&pending)) { line=(unsigned)f->v[i].line; goto fail; }
+          !emit_value(&w,f,i,base,pt,memory64,aux,scratch,top,cell,jit_import,&pending)) { line=(unsigned)f->v[i].line; goto fail; }
     if (polling && backedge(f,k))
       poll_backedge(&w,poll,(unsigned)framed,top,cell,(unsigned)f->frame_size);
     switch (b->exit) {
@@ -803,6 +848,9 @@ int air_compile_wasm(int memory64,int aux,AirFunction *f,AirMachineCode *out,
 
 int air_compile_wasm_jit(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
                          AirCompileError *error,uint64_t flag,uint64_t check,uint64_t yield) {
+  if (!f || !out || out->bytes || out->size || (relocs && (relocs->items || relocs->count)) ||
+      !air_valid(f))
+    return air_compile_fail(error,"invalid Wasm JIT compile inputs",0);
   const WasmPoll poll={flag,check,yield};
   return compile_wasm(1,1,f,out,relocs,error,&poll);
 }
