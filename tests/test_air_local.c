@@ -229,6 +229,58 @@ static void bitwise_fold(AirOp outer, AirOp inner, int swap, int constant,
   release(a);
 }
 
+static void frame_reload(unsigned variant, int enabled) {
+  AirValue v[]={
+    {.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)-32},
+    {.op=AIR_LOAD,.type=AIR_I64,.a=0,.aux=8},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=17},
+    {.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)-16},
+    {.op=AIR_STORE,.a=3,.b=2,.aux=4},
+    {.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)-32},
+    {.op=AIR_LOAD,.type=AIR_I64,.a=5,.aux=8},
+    {.op=AIR_ADD,.type=AIR_I64,.a=1,.b=6},
+    {.op=AIR_NOP}
+  };
+  AirCall call={.is_short=1};
+  if (variant==1) v[3].imm=(uint64_t)-28; /* Partially overlaps. */
+  if (variant==2) v[4]=(AirValue){.op=AIR_CALL};
+  if (variant==3) v[3]=(AirValue){.op=AIR_IMM,.imm=123}; /* Unknown address. */
+  if (variant==4) v[8]=(AirValue){.op=AIR_COPY,.a=5}; /* Frame address escapes. */
+  if (variant==5) v[6].aux=4; /* Different width. */
+  if (variant==6) v[4]=(AirValue){.op=AIR_ATOMIC_RMW,.a=3,.b=2,.aux=4};
+  if (variant==7) v[0].imm=v[5].imm=(uint64_t)16; /* Incoming area. */
+  if (variant==8) v[4]=(AirValue){.op=AIR_NOP};
+  AirBlock b[]={BLOCK(0,9,AIR_RET,7,0)};
+  AirFunction f={.v=v,.nv=9,.block=b,.nb=1,.frame_size=32,
+                 .calls=&call,.ncalls=variant==2};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize_target(&f,&a,enabled) && air_valid(&f));
+  int reuse=enabled && (variant==0 || variant==8);
+  assert(v[6].op==(reuse?AIR_COPY:AIR_LOAD));
+  if (reuse) assert(v[7].b==1 && a.last[1] && !a.last[6]);
+  release(a);
+}
+
+static void frame_reload_distance_and_block(int split) {
+  AirValue v[22]={0};
+  v[0]=(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)-8};
+  v[1]=(AirValue){.op=AIR_LOAD,.type=AIR_I64,.a=0,.aux=8};
+  v[20]=(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)-8};
+  v[21]=(AirValue){.op=AIR_LOAD,.type=AIR_I64,.a=20,.aux=8};
+  AirBlock b[]={BLOCK(0,22,AIR_RET,21,0),BLOCK(20,22,AIR_RET,21,0)};
+  if (split) {
+    b[0]=(AirBlock)BLOCK(0,20,AIR_NEXT,0,0);
+    /* Put the first load next to the boundary: distance itself is small. */
+    v[18]=v[0]; v[19]=v[1]; v[19].a=18;
+    v[0].op=v[1].op=AIR_NOP;
+  }
+  AirFunction f={.v=v,.nv=22,.block=b,.nb=1+(unsigned)split,.frame_size=8};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(v[21].op==AIR_LOAD && a.last[21]);
+  release(a);
+}
+
 int main(void) {
   for (int swap = 0; swap < 2; swap++) {
     bitwise_fold(AIR_OR, AIR_AND, swap, 0, 0);
@@ -238,6 +290,10 @@ int main(void) {
     bitwise_fold(AIR_OR, AIR_BNOT, swap, 0, UINT64_MAX);
     bitwise_fold(AIR_XOR, AIR_XOR, swap, 1, UINT64_MAX);
   }
+  for (unsigned i=0;i<9;i++) frame_reload(i,1);
+  frame_reload(0,0);
+  frame_reload_distance_and_block(0);
+  frame_reload_distance_and_block(1);
   local_and_successor();
   false_and_fallthrough();
   barrier(AIR_CALL); barrier(AIR_RAW_ASM);

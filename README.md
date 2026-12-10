@@ -200,3 +200,14 @@ RISC frame-slot promotion only needs to know whether a reachable loop might
 exist. It uses a cycle-only DFS that stops at the first backedge and stays
 conservative for large CFGs, raw assembly, or unknown successors. LICM
 continues to use the full dominator and natural-loop analysis.
+
+### Private frame reload reuse
+
+The native local optimizer can reuse an integer load from the same
+non-escaping frame bytes within a block. This requires identical type,
+width and extension, and keeps the original load. An overlapping store
+invalidates the cached value; a disjoint, in-frame store doesn't. Unknown
+writes, calls, atomics and other observable operations invalidate the cache.
+The lookup is bounded to eight entries and sixteen IR instructions. Incoming
+argument homes, exposed frame addresses, inline assembly, and Wasm's linear
+memory are outside this optimization.

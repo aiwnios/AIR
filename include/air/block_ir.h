@@ -558,13 +558,20 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
   free(empty_next);
 }
 
+#include "frame_reload.h"
+#ifndef AIR_ENABLE_FRAME_RELOAD
+#define AIR_ENABLE_FRAME_RELOAD 1
+#endif
+
 /* Cheap per-block optimization pass:
  * 1. Copy & identity propagation (x+0, x-0, x*1, x|0, x^0, x&-1, COPY).
  * 2. Integer constant folding and same-SSA-value identities.
  * 3. Local virtual-variable forwarding and constant branch folding.
  * 4. Backward liveness walk (dead pure definitions get last[i] == 0).
  * 5. Bounded empty-block forwarding and pure single-var jump threading. */
-static int air_optimize(AirFunction *f, AirAllocation *alloc) {
+static int air_optimize_target(AirFunction *f, AirAllocation *alloc,
+                               int allow_frame_reload) {
+  int reload=AIR_ENABLE_FRAME_RELOAD && allow_frame_reload && air_reload_private_frame(f);
   if (f->nv > alloc->cap) {
     unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
     free(alloc->last);
@@ -601,6 +608,8 @@ static int air_optimize(AirFunction *f, AirAllocation *alloc) {
     AirBlock *b = &f->block[k];
     unsigned forward_from = b->start;
     unsigned block_last_vset = UINT32_MAX;
+    AirReloadCache cache;
+    cache.count=cache.next=0;
     for (unsigned i = b->start; i < b->end; i++) {
       AirValue *v = &f->v[i];
       source[i] = i;
@@ -626,6 +635,7 @@ static int air_optimize(AirFunction *f, AirAllocation *alloc) {
         block_last_vset = UINT32_MAX;
       }
       if (v->op == AIR_CALL) {
+        if (reload) cache.count=0;
         alloc->has_calls = 1;
         AirCall *c = &f->calls[v->aux];
         if (!c->is_short) v->a = source[v->a];
@@ -637,10 +647,22 @@ static int air_optimize(AirFunction *f, AirAllocation *alloc) {
         continue;
       }
       int arity = air_arity(v->op);
-      if (arity <= 0) continue;
+      if (arity <= 0) {
+        if (reload && air_has_side_effect(v->op) && v->op!=AIR_VSET)
+          cache.count=0;
+        continue;
+      }
       v->a = source[v->a];
       if (arity >= 2) v->b = source[v->b];
       if (arity == 3) v->c = source[v->c];
+      if (reload && (v->op==AIR_LOAD || cache.count)) {
+        unsigned previous=air_reload_step(&cache,f,i);
+        if (previous!=i) {
+          source[i]=previous;
+          v->op=AIR_COPY; v->a=previous;
+          continue;
+        }
+      }
       const AirValue *a = &f->v[v->a];
       const AirValue *rhs = arity >= 2 ? &f->v[v->b] : a;
 
@@ -817,6 +839,10 @@ static int air_optimize(AirFunction *f, AirAllocation *alloc) {
   free(exit_imm);
   free(source);
   return 1;
+}
+
+static inline int air_optimize(AirFunction *f, AirAllocation *alloc) {
+  return air_optimize_target(f,alloc,1);
 }
 
 enum { AIR_FRAME_FOLDED = -2 };

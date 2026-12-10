@@ -406,7 +406,7 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
     rt=t;
   }
   if (!rt) rt=f->ret_f64 ? W_F64 : W_I64;
-  if (!air_optimize(f,&alloc)) { why="wasm shared optimization failed"; goto fail; }
+  if (!air_optimize_target(f,&alloc,0)) { why="wasm shared optimization failed"; goto fail; }
   if (aux && relocs) {
     unsigned count=0;
     for (unsigned i=0;i<f->nv;i++) count+=(alloc.last[i] && f->v[i].op==AIR_DATA_ADDR);
