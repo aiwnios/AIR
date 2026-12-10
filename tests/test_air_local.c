@@ -768,8 +768,40 @@ static void extend_load_shape(int shared) {
   release(a);
 }
 
+/* Equality is invariant under a common translation in a fixed-size word.
+ * Signed/unsigned ordering can change on wrap; reversed subtraction is
+ * not the same translation. A narrowing compare must not discard high bits. */
+static void equal_cancel_shape(AirType word, AirOp op, AirCc cc,
+                               int swapped, int wider_input, int expect) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=wider_input?AIR_U64:word,.imm=0},
+    {.op=AIR_ARG,.type=word,.imm=1}, {.op=AIR_ARG,.type=word,.imm=2},
+    {.op=op,.type=word,.a=0,.b=2},
+    {.op=op,.type=word,.a=swapped?2:1,.b=swapped?1:2},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=3,.b=4,.aux=cc}
+  };
+  uint8_t abi[]={0,0,0};
+  AirBlock b[]={BLOCK(0,6,AIR_RET,5,0)};
+  AirFunction f={.v=v,.nv=6,.block=b,.nb=1,.argc=3,.param_f64=abi};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(v[5].op==AIR_ICMP && v[5].aux==cc);
+  assert(v[5].a==(expect?0u:3u) && v[5].b==(expect?1u:4u));
+  release(a);
+}
+
 int main(void) {
   extend_load_shape(0); extend_load_shape(1);
+  for(unsigned t=0;t<AIR_TYPE_COUNT;t++) if(air_int_width((AirType)t)) {
+    AirType w=(AirType)t;
+    equal_cancel_shape(w,AIR_ADD,AIR_CC_EQ,1,0,1);
+    equal_cancel_shape(w,AIR_XOR,AIR_CC_NE,0,0,1);
+    equal_cancel_shape(w,AIR_SUB,AIR_CC_NE,0,0,1);
+    equal_cancel_shape(w,AIR_SUB,AIR_CC_EQ,1,0,0);
+    equal_cancel_shape(w,AIR_ADD,AIR_CC_ULT,0,0,0);
+    equal_cancel_shape(w,AIR_ADD,AIR_CC_SGT,0,0,0);
+    if(air_int_width(w)<64) equal_cancel_shape(w,AIR_ADD,AIR_CC_EQ,0,1,0);
+  }
   for (int i=0;i<9;i++) edge_facts(i);
   edge_outcome_oracle();
   interval_fold(1,0,0);
