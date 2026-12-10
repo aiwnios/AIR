@@ -486,10 +486,9 @@ static int air_eval_pure_vget_branch(const AirFunction *f,
  * Never deletes/renumbers blocks or rewrites AIR_LADDR / AIR_JMPI targets. */
 static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
                              const unsigned *exit_var,
-                             const uint64_t *exit_imm) {
+                             const uint64_t *exit_imm,
+                             unsigned *empty_next) {
   if (f->nb <= 1) return;
-  unsigned *empty_next = (unsigned *)malloc(f->nb * sizeof *empty_next);
-  if (!empty_next) return;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     empty_next[k] = UINT32_MAX;
@@ -555,7 +554,6 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
       }
     }
   }
-  free(empty_next);
 }
 
 #include "frame_reload.h"
@@ -567,14 +565,41 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
 #define AIR_ENABLE_FRAME_RELOAD 1
 #endif
 
+typedef struct {
+  unsigned *source;
+  uint64_t *exit_imm;
+  size_t source_cap, exit_cap;
+} AirOptimizerScratch;
+
+static inline void air_optimizer_scratch_dispose(AirOptimizerScratch *s) {
+  free(s->source);
+  free(s->exit_imm);
+  *s=(AirOptimizerScratch){0};
+}
+
+static int air_optimizer_reserve(AirOptimizerScratch *s, size_t words,
+                                 size_t exits) {
+  if (words>s->source_cap) {
+    unsigned *p=(unsigned *)realloc(s->source,words*sizeof *p);
+    if (!p) return 0;
+    s->source=p; s->source_cap=words;
+  }
+  if (exits>s->exit_cap) {
+    uint64_t *p=(uint64_t *)realloc(s->exit_imm,exits*sizeof *p);
+    if (!p) return 0;
+    s->exit_imm=p; s->exit_cap=exits;
+  }
+  return 1;
+}
+
 /* Cheap per-block optimization pass:
  * 1. Copy & identity propagation (x+0, x-0, x*1, x|0, x^0, x&-1, COPY).
  * 2. Integer constant folding and same-SSA-value identities.
  * 3. Local virtual-variable forwarding and constant branch folding.
  * 4. Backward liveness walk (dead pure definitions get last[i] == 0).
  * 5. Bounded empty-block forwarding and pure single-var jump threading. */
-static int air_optimize_target(AirFunction *f, AirAllocation *alloc,
-                               int allow_frame_reload) {
+static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
+                                       int allow_frame_reload, AirOptimizerScratch *scratch) {
   int reload=AIR_ENABLE_FRAME_RELOAD && allow_frame_reload && air_reload_private_frame(f);
   if (f->nv > alloc->cap) {
     unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
@@ -592,19 +617,22 @@ static int air_optimize_target(AirFunction *f, AirAllocation *alloc,
   }
   if (f->nv) memset(alloc->last, 0, f->nv * sizeof *alloc->last);
 
-  /* Track only block-local definitions of compiler-owned virtual slots.
-     The combined array adds no allocation on the JIT hot path. */
-  size_t words = (size_t)f->nv + f->nvars + f->nb;
+  /* Reuse the now-dead copy/virtual maps for the jump-threading work
+     after all blocks are processed; keep the exit facts separate. */
+  size_t prefix = (size_t)f->nv + f->nvars;
+  if (prefix<f->nb) prefix=f->nb;
+  size_t words = prefix + f->nb;
   if (words > SIZE_MAX / sizeof(unsigned)) return 0;
-  unsigned *source = (unsigned *)malloc((words ? words : 1) * sizeof *source);
-  uint64_t *exit_imm = f->nb > 1 ? (uint64_t *)malloc(f->nb * sizeof *exit_imm) : NULL;
-  if (!source || (f->nb > 1 && !exit_imm)) {
-    free(source);
-    free(exit_imm);
+  AirOptimizerScratch temporary={0};
+  AirOptimizerScratch *buffer=scratch?scratch:&temporary;
+  if (!air_optimizer_reserve(buffer,words?words:1,f->nb>1?f->nb:0)) {
+    air_optimizer_scratch_dispose(&temporary);
     return 0;
   }
+  unsigned *source=buffer->source;
+  uint64_t *exit_imm=buffer->exit_imm;
   unsigned *last_set = source + f->nv;
-  unsigned *exit_var = last_set + f->nvars;
+  unsigned *exit_var = source + prefix;
   for (unsigned j = 0; j < f->nvars; ++j) last_set[j] = UINT32_MAX;
 
   alloc->has_calls = 0;
@@ -861,10 +889,14 @@ static int air_optimize_target(AirFunction *f, AirAllocation *alloc,
     air_liveness_block(f, alloc, b);
   }
   if (f->nb > 1)
-    air_thread_jumps(f, alloc, exit_var, exit_imm);
-  free(exit_imm);
-  free(source);
+    air_thread_jumps(f, alloc, exit_var, exit_imm, source);
+  air_optimizer_scratch_dispose(&temporary);
   return 1;
+}
+
+static inline int air_optimize_target(AirFunction *f, AirAllocation *alloc,
+                                      int allow_frame_reload) {
+  return air_optimize_target_scratch(f,alloc,allow_frame_reload,NULL);
 }
 
 static inline int air_optimize(AirFunction *f, AirAllocation *alloc) {

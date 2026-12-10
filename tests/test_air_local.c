@@ -464,6 +464,60 @@ static void local_combine_random(void) {
   release(alloc);
 }
 
+
+static void reusable_optimizer_scratch(void) {
+  /* There are more blocks than values: jump scratch must not overlap
+     exit facts even in a function made mostly of empty blocks. */
+  AirValue v[]={IMM(42)};
+  AirBlock original[]={
+    BLOCK(0,0,AIR_JMP,0,2),
+    BLOCK(0,0,AIR_NEXT,0,0),
+    BLOCK(0,0,AIR_NEXT,0,0),
+    BLOCK(0,1,AIR_RET,0,0)
+  };
+  AirAllocation a={0};
+  AirOptimizerScratch scratch={0};
+  unsigned *source=NULL;
+  uint64_t *exit_imm=NULL;
+  for (unsigned i=0;i<2;i++) {
+    AirBlock blocks[ARRAY_SIZE(original)];
+    memcpy(blocks,original,sizeof blocks);
+    AirFunction f={.v=v,.nv=1,.block=blocks,.nb=ARRAY_SIZE(blocks)};
+    assert(air_valid(&f) && air_optimize_target_scratch(&f,&a,1,&scratch));
+    assert(blocks[0].exit==AIR_JMP && blocks[0].target==3);
+    if (!i) { source=scratch.source; exit_imm=scratch.exit_imm; }
+    else assert(source==scratch.source && exit_imm==scratch.exit_imm);
+  }
+  air_optimizer_scratch_dispose(&scratch);
+  assert(!scratch.source && !scratch.exit_imm);
+  release(a);
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+static void reusable_x64_arguments(void) {
+  AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_I64,.imm=0},
+      {.op=AIR_ARG,.type=AIR_I64,.imm=1},
+      {.op=AIR_ADD,.type=AIR_I64,.a=0,.b=1}
+  };
+  AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
+  uint8_t param[]={0,0};
+  AirFunction f={.v=v,.nv=3,.block=b,.nb=1,.argc=2,.param_f64=param};
+  AirAllocation a={0};
+  X64ArgScratch args={0};
+  X64Layout l={0};
+  assert(air_valid(&f) && air_optimize(&f,&a));
+  assert(x64_allocate_with_args(&f,&a,&l,&args));
+  int *data=args.data;
+  assert(l.arg_is_reg[0] && l.arg_is_reg[1] && l.arg_loc[0]!=l.arg_loc[1]);
+  assert(x64_allocate_with_args(&f,&a,&l,&args) && args.data==data);
+  assert(l.arg_is_reg==data && l.arg_loc==data+args.cap);
+  x64_arg_scratch_dispose(&args);
+  assert(!args.data && !args.cap);
+  release(a);
+}
+#endif
+
 int main(void) {
   for (int swap = 0; swap < 2; swap++) {
     bitwise_fold(AIR_OR, AIR_AND, swap, 0, 0);
@@ -480,6 +534,10 @@ int main(void) {
     if (air_int_width((AirType)i)) local_combine_width((AirType)i);
   for (unsigned i=0;i<10;i++) local_combine_predicates(i);
   local_combine_random();
+  reusable_optimizer_scratch();
+#if defined(__linux__) && defined(__x86_64__)
+  reusable_x64_arguments();
+#endif
   frame_reload_distance_and_block(0);
   frame_reload_distance_and_block(1);
   local_and_successor();

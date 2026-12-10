@@ -224,7 +224,20 @@ static void x64_frame_address(X64Stream *s, unsigned dst, int64_t disp) {
   }
 }
 
-static int x64_allocate(const AirFunction *f, AirAllocation *a, X64Layout *L) {
+/* Optional caller-owned parameter scratch; no allocation after the
+ * largest signature seen so far fits. x64_allocate retains legacy ownership. */
+typedef struct {
+  int *data;
+  unsigned cap;
+} X64ArgScratch;
+
+static inline void x64_arg_scratch_dispose(X64ArgScratch *s) {
+  free(s->data);
+  *s=(X64ArgScratch){0};
+}
+
+static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
+                                  X64Layout *L, X64ArgScratch *scratch) {
   memset(L, 0, sizeof *L);
   x64_pick_temps(f, L);
 
@@ -274,9 +287,21 @@ static int x64_allocate(const AirFunction *f, AirAllocation *a, X64Layout *L) {
   }
 
   /* 2. Compute incoming ABI parameter locations. */
-  L->arg_is_reg = (int *)calloc(f->argc ? f->argc : 1, sizeof(int));
-  L->arg_loc = (int *)calloc(f->argc ? f->argc : 1, sizeof(int));
-  if (!L->arg_is_reg || !L->arg_loc) return 0;
+  if (f->argc && scratch) {
+    if (f->argc>scratch->cap) {
+      unsigned cap=f->argc<16?16:f->argc;
+      if (cap>AIR_MAX_VALUES) return 0;
+      int *p=(int *)realloc(scratch->data,(size_t)cap*2*sizeof *p);
+      if (!p) return 0;
+      scratch->data=p; scratch->cap=cap;
+    }
+    L->arg_is_reg=scratch->data;
+    L->arg_loc=scratch->data+scratch->cap;
+  } else if (f->argc) {
+    L->arg_is_reg = (int *)malloc((size_t)f->argc * sizeof(int));
+    L->arg_loc = (int *)malloc((size_t)f->argc * sizeof(int));
+    if (!L->arg_is_reg || !L->arg_loc) return 0;
+  }
   uint16_t incoming_gpr_mask = 0;
   uint16_t incoming_xmm_mask = 0;
 #if AIR_X64_WIN64
@@ -505,6 +530,10 @@ static int x64_allocate(const AirFunction *f, AirAllocation *a, X64Layout *L) {
   return 1;
 }
 
+static inline int x64_allocate(const AirFunction *f, AirAllocation *a, X64Layout *L) {
+  return x64_allocate_with_args(f,a,L,NULL);
+}
+
 static inline int32_t x64_spill_disp(const X64Layout *L, int slot) {
   return L->spill_base_disp + slot * 8;
 }
@@ -706,11 +735,9 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
   s->len = 0;
   s->failed = 0;
 
-  unsigned *sites = (unsigned *)calloc(f->nb ? f->nb : 1, sizeof *sites);
-  if (!sites) return 0;
 
   /* ---- Prologue ---- */
-  if (!x64_ensure(s, 256)) { free(sites); return 0; }
+  if (!x64_ensure(s, 256)) { return 0; }
   if (!L->leaf_noframe) {
     x64_push(s, 5 /* rbp */);
     x64_mov(s, 5 /* rbp */, 4 /* rsp */);
@@ -746,7 +773,7 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
     }
 
     for (unsigned i = b->start; i < b->end; i++) {
-      if (!x64_ensure(s, 512)) { free(sites); return 0; }
+      if (!x64_ensure(s, 512)) { return 0; }
       const AirValue *v = &f->v[i];
       off->value[i] = s->len;
       if (!a->last[i] || v->op == AIR_NOP || v->op == AIR_IMM ||
@@ -856,7 +883,7 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         unsigned site = x64_lea_rip(s, dst);
         if (!x64_record_blob_ref(off, site, v->aux, (int64_t)v->imm, 0)) {
-          free(sites); return 0;
+          return 0;
         }
         x64_store_result_gpr(s, a, L, i, dst);
         break;
@@ -865,7 +892,7 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         unsigned site = x64_lea_rip(s, dst);
         if (!x64_record_blob_ref(off, site, v->aux, 0, 1)) {
-          free(sites); return 0;
+          return 0;
         }
         x64_store_result_gpr(s, a, L, i, dst);
         break;
@@ -874,7 +901,7 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         unsigned site = x64_lea_rip(s, dst);
         if (!x64_record_laddr(off, site, (unsigned)v->aux)) {
-          free(sites); return 0;
+          return 0;
         }
         x64_store_result_gpr(s, a, L, i, dst);
         break;
@@ -1349,7 +1376,7 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
       }
       case AIR_CALL: {
         const AirCall *c = &f->calls[v->aux];
-        if (!x64_ensure(s, 256 + c->nargs * 32)) { free(sites); return 0; }
+        if (!x64_ensure(s, 256 + c->nargs * 32)) { return 0; }
         /* 1. Store stack arguments first (from spill/imm/regs before clobbering arg regs). */
 #if AIR_X64_WIN64
         for (unsigned j = 4; j < c->nargs; j++) {
@@ -1404,7 +1431,7 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         } else {
           unsigned site = x64_call_rel32(s);
           if (!x64_record_blob_ref(off, site, c->short_data_idx, 0, 2)) {
-            free(sites); return 0;
+            return 0;
           }
         }
 #else
@@ -1504,7 +1531,7 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         } else {
           unsigned site = x64_call_rel32(s);
           if (!x64_record_blob_ref(off, site, c->short_data_idx, 0, 2)) {
-            free(sites); return 0;
+            return 0;
           }
         }
 #endif
@@ -1514,7 +1541,7 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
       }
       case AIR_RAW_ASM: {
         AirRawAsm *ra = &f->asms[v->aux];
-        if (!x64_ensure(s, ra->len + 16)) { free(sites); return 0; }
+        if (!x64_ensure(s, ra->len + 16)) { return 0; }
         ra->emit_off = s->len;
         if (ra->len) {
           memcpy(s->bytes + s->len, ra->bytes, ra->len);
@@ -1525,13 +1552,12 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
       default:
         s->unsupported=1;
         s->rejected_line=(unsigned)v->line;
-        free(sites);
         return 0;
       }
     }
 
     /* ---- Block Terminator ---- */
-    if (!x64_ensure(s, 128)) { free(sites); return 0; }
+    if (!x64_ensure(s, 128)) { return 0; }
     off->end[k] = s->len;
     if (b->exit == AIR_RET) {
       if (f->ret_f64) {
@@ -1551,7 +1577,7 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
       x64_emit_epilogue(s, f, L);
     } else if (b->exit == AIR_JMP) {
       if (b->target != k + 1)
-        sites[k] = x64_jmp_rel32(s);
+        (void)x64_jmp_rel32(s);
     } else if (b->exit == AIR_JNZ) {
       if (fused_cmp >= 0) {
         const AirValue *cv = &f->v[fused_cmp];
@@ -1564,11 +1590,11 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
           unsigned rhs = x64_read_gpr(s, f, a, L, cv->b, L->tmp1);
           x64_cmp_rr(s, lhs, rhs);
         }
-        sites[k] = x64_jcc_rel32(s, x64_cc_from_air((AirCc)cv->aux));
+        (void)x64_jcc_rel32(s, x64_cc_from_air((AirCc)cv->aux));
       } else {
         unsigned cond = x64_read_gpr(s, f, a, L, b->result, L->tmp0);
         x64_test_rr(s, cond, cond);
-        sites[k] = x64_jcc_rel32(s, 0x5u /* jne */);
+        (void)x64_jcc_rel32(s, 0x5u /* jne */);
       }
     } else if (b->exit == AIR_JMPI) {
       unsigned tgt = x64_read_gpr(s, f, a, L, b->result, L->tmp0);
@@ -1580,9 +1606,10 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
 
   /* ---- Fixups ---- */
   for (unsigned k = 0; k < f->nb; k++) {
-    if (sites[k] && !x64_fixup(s, sites[k], off->block[f->block[k].target])) {
-      free(sites);
-      return 0;
+    const AirBlock *b=&f->block[k];
+    if (b->exit==AIR_JNZ || (b->exit==AIR_JMP && b->target!=k+1)) {
+      unsigned end=k+1<f->nb?off->block[k+1]:s->len;
+      if (end<4 || !x64_fixup(s,end-4,off->block[b->target])) return 0;
     }
   }
   for (unsigned i = 0; i < off->nladdr_refs; i++) {
@@ -1591,10 +1618,8 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
     int64_t disp = (int64_t)off->block[tb] - (int64_t)(site + 4);
     if (disp < INT32_MIN || disp > INT32_MAX ||
         !x64_patch_rel32(s, site, (int32_t)disp)) {
-      free(sites);
       return 0;
     }
   }
-  free(sites);
   return !s->failed && s->len > 0;
 }
