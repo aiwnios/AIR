@@ -2,7 +2,7 @@
 
 AIR is a C11 block IR and little-endian machine-code generator. It needs no
 Aiwnios checkout, parser, MIR, Cranelift, executable allocator, or loader.
-It emits x86-64 SysV/Win64, AArch64 and RV64GC. There is no Wasm emitter yet.
+It emits x86-64 SysV/Win64, AArch64, RV64GC, Wasm32 and Wasm64.
 
 ## Try it without writing C
 
@@ -27,6 +27,16 @@ For the complete opcode vocabulary, use `airc opcodes` and the
 [AIR 3 direct format](docs/text-format-v3.md). It covers memory ops, calls,
 floating point, raw code, and target-specific metadata. `emit-reloc`
 also reports fixups that must be resolved by a host.
+
+## Atomic compare-exchange
+
+`old = atomic_cas(addr, expected, replacement)` is a strong, sequentially
+consistent compare-exchange. It returns the old value whether it stores or
+not. `aux` is the width in bytes (1, 2, 4 or 8); inputs are truncated to
+that width and the result is zero-extended to `u64`. A frontend can compare
+`old` against the truncated expected value to produce a success flag.
+The address must be naturally aligned. Standalone Wasm modules using this
+opcode export shared memory and require Wasm threads support.
 
 ## Use it from another project
 

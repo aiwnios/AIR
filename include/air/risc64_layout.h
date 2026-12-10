@@ -146,7 +146,8 @@ static void risc_plan_args(RiscLayout *l) {
   int has_clobber = f->ncalls != 0;
   if (l->s->rv) {
     for (unsigned i = 0; i < f->nv; i++) {
-      if (a->last[i] && f->v[i].op == AIR_ATOMIC_RMW && (f->v[i].aux & 15) < 4)
+      if (a->last[i] && (f->v[i].op == AIR_ATOMIC_RMW || f->v[i].op == AIR_ATOMIC_CAS) &&
+          (f->v[i].aux & 15) < 4)
         has_clobber = 1;
     }
   }
@@ -160,7 +161,8 @@ static void risc_plan_args(RiscLayout *l) {
       if (!a->last[i]) continue;
       AirOp op = f->v[i].op;
       if (risc_clobbers(op) ||
-          (l->s->rv && op == AIR_ATOMIC_RMW && (f->v[i].aux & 15) < 4)) {
+          (l->s->rv && (op == AIR_ATOMIC_RMW || op == AIR_ATOMIC_CAS) &&
+           (f->v[i].aux & 15) < 4)) {
         first_clobber = i;
         break;
       }
@@ -583,6 +585,64 @@ static void risc_rmw(RiscLayout *l, AirOp op, unsigned width) {
     risc_stack(l, 1, mask, l->saved + 24, 0);
   }
   risc_mov(s, addr, old);
+}
+
+/* Strong CAS retries only when the conditional store loses its reservation.
+ * The mismatch path still performs an ordered read and returns it. */
+static void risc_cas(RiscLayout *l, unsigned width) {
+  AirRiscCode *s=l->s;
+  unsigned addr=l->t0, expect=l->t1, value=l->t2, old=l->t3, tmp=l->tmp;
+  if (!s->rv) {
+    unsigned size=width==8?3:width==4?2:width==2?1:0;
+    if (width<8) risc_ext(s,expect,expect,width,0);
+    risc_word(s,0xd5033bbf); /* dmb ish */
+    unsigned loop=s->len;
+    risc_word(s,arm_r(0x085ffc00 | size<<30,old,addr,0)); /* ldaxr */
+    risc_skip_cmp(s,old,expect,AIR_CC_EQ,2);
+    risc_word(s,arm_r(0x0800fc00 | size<<30,value,addr,tmp)); /* stlxr */
+    uint32_t back=(loop-s->len)/4;
+    risc_word(s,0x35000000 | ((back&0x7ffff)<<5) | tmp);
+    risc_word(s,0xd5033f5f); /* clrex on the mismatch path */
+    risc_word(s,0xd5033bbf); /* dmb ish */
+  } else {
+    risc_word(s,0x0330000f); /* fence rw,rw */
+    if (width>=4) {
+      if (width==4) risc_ext(s,expect,expect,4,1); /* lr.w sign-extends */
+      unsigned lane=(width==8?3u:2u)<<12, loop=s->len;
+      risc_word(s,rv_r(0x1400002f|lane,old,addr,0)); /* lr.aq */
+      risc_skip_cmp(s,old,expect,AIR_CC_EQ,2);
+      risc_word(s,rv_r(0x1a00002f|lane,tmp,addr,value)); /* sc.rl */
+      risc_word(s,rv_branch(tmp,1,(int)loop-(int)s->len));
+    } else {
+      unsigned shift=l->int_ret, mask=shift+1;
+      risc_stack(l,0,shift,l->saved+16,0);
+      risc_stack(l,0,mask,l->saved+24,0);
+      risc_ext(s,expect,expect,width,0);
+      risc_ext(s,value,value,width,0);
+      risc_word(s,rv_i(0x7013,shift,addr,3));
+      risc_shift(s,AIR_SHL,shift,shift,3);
+      risc_word(s,rv_i(0x7013,addr,addr,-4));
+      risc_imm(s,mask,width==1?255:65535);
+      risc_bin(s,AIR_SHL,mask,mask,shift);
+      risc_bin(s,AIR_SHL,expect,expect,shift);
+      risc_bin(s,AIR_SHL,value,value,shift);
+      unsigned loop=s->len;
+      risc_word(s,rv_r(0x1400202f,old,addr,0)); /* lr.w.aq */
+      risc_bin(s,AIR_AND,tmp,old,mask);
+      risc_skip_cmp(s,tmp,expect,AIR_CC_EQ,5);
+      risc_bin(s,AIR_XOR,tmp,old,value);
+      risc_bin(s,AIR_AND,tmp,tmp,mask);
+      risc_bin(s,AIR_XOR,tmp,tmp,old);
+      risc_word(s,rv_r(0x1a00202f,tmp,addr,tmp)); /* sc.w.rl */
+      risc_word(s,rv_branch(tmp,1,(int)loop-(int)s->len));
+      risc_bin(s,AIR_SHR,old,old,shift);
+      risc_stack(l,1,shift,l->saved+16,0);
+      risc_stack(l,1,mask,l->saved+24,0);
+    }
+    risc_word(s,0x0330000f); /* fence rw,rw */
+  }
+  if (width<8) risc_ext(s,addr,old,width,0);
+  else risc_mov(s,addr,old);
 }
 
 static void risc_bitop(RiscLayout *l, unsigned op, int lock) {
@@ -1037,6 +1097,7 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     if (width < 8) risc_ext(s, x, x, width, v->aux & 256);
     break;
   }
+  case AIR_ATOMIC_CAS: risc_cas(l,(unsigned)v->aux); break;
   case AIR_BITOP:
     risc_bitop(l, ((unsigned)v->aux >> 1) & 3, v->aux & 1);
     break;

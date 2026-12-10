@@ -1643,6 +1643,37 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         x64_store_result_gpr(s, a, L, i, dst);
         break;
       }
+      case AIR_ATOMIC_CAS: {
+        int width=v->aux;
+        /* tmp1/tmp2 cannot be RAX: pick_temps puts it first, or
+         * excludes it when pinned. Stage all inputs before changing RAX. */
+        unsigned addr=L->tmp1, replacement=L->tmp2;
+        if (!addr || !replacement || addr==replacement ||
+            (L->pinned_mask & ((1u<<addr)|(1u<<replacement)))) {
+          s->failed=1;
+          break;
+        }
+        unsigned p=x64_read_gpr(s,f,a,L,v->a,addr);
+        if (p!=addr) x64_mov(s,addr,p);
+        unsigned r=x64_read_gpr(s,f,a,L,v->c,replacement);
+        if (r!=replacement) x64_mov(s,replacement,r);
+        int save_rax=L->tmp0!=0 || (L->pinned_mask&1);
+        if (save_rax) x64_push(s,0);
+        unsigned expected=x64_read_gpr(s,f,a,L,v->b,0);
+        if (expected) x64_mov(s,0,expected);
+        x64_put(s,0xf0,1);
+        if (width==2) x64_put(s,0x66,1);
+        if (width==1 && replacement>=4 && replacement<8 && addr<8) x64_put(s,0x40,1);
+        else x64_put_rex_opt(s,width==8,replacement,0,addr);
+        x64_put(s,0x0f,1);
+        x64_put(s,width==1?0xb0:0xb1,1);
+        x64_mem_disp(s,replacement,addr,0);
+        if (width<8) x64_zext(s,addr,0,width);
+        else x64_mov(s,addr,0);
+        if (save_rax) x64_pop(s,0);
+        x64_store_result_gpr(s,a,L,i,addr);
+        break;
+      }
       case AIR_ATOMIC_RMW: {
         int width = v->aux & 0xf;
         int rmw_op = (v->aux >> 4) & 0xf;

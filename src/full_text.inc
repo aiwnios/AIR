@@ -227,7 +227,7 @@ static const char *full_validate(Program *p) {
       case AIR_ATOMIC_RMW:
         if (((v->aux >> 4) & 15) > 4 || (unsigned)v->aux > 0x148) return "invalid atomic operation";
         /* fall through */
-      case AIR_LOAD: case AIR_STORE: case AIR_BOUNDS_CHECK:
+      case AIR_LOAD: case AIR_STORE: case AIR_BOUNDS_CHECK: case AIR_ATOMIC_CAS:
         if (width!=1 && width!=2 && width!=4 && width!=8) return "invalid memory width";
         break;
       case AIR_MEMSET_SMALL:

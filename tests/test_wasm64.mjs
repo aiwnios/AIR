@@ -252,6 +252,31 @@ ret 2
 `).run;
   assert.equal(signedDiv(-27n, 8n), -3n);
   assert.throws(() => signedDiv(1n, 0n), WebAssembly.RuntimeError);
+  for (const width of [1, 2, 4, 8]) {
+    const { run: cas, memory } = emit(`air 3
+fn f u64 u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = arg u64 0 0 0 0 2
+3 = atomic_cas u64 0 1 2 ${width} 0
+ret 3
+`);
+    assert(memory.buffer instanceof SharedArrayBuffer);
+    const data = new DataView(memory.buffer);
+    const initial = 0xffeeddccbbaa9988n;
+    const mask = (1n << BigInt(8 * width)) - 1n;
+    for (let off=0; off<8; off+=width) {
+      data.setBigUint64(0, initial, true);
+      const shift=BigInt(off*8), old=(initial>>shift)&mask;
+      assert.equal(BigInt.asUintN(64,cas(BigInt(off),old^1n,1n)),old);
+      assert.equal(data.getBigUint64(0,true),initial);
+      assert.equal(BigInt.asUintN(64,cas(BigInt(off),old|~mask,-2n)),old);
+      assert.equal(data.getBigUint64(0,true),
+                   (initial&~(mask<<shift))|((-2n&mask)<<shift));
+    }
+    if (width>1) assert.throws(() => cas(1n,0n,1n), WebAssembly.RuntimeError);
+  }
   const bad = join(scratch,'unsupported.air');
   writeFileSync(bad, `air 3
 fn f u64

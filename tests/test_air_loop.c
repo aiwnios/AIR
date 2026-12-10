@@ -187,6 +187,36 @@ static void frame_escape(int homes) {
     air_machine_code_dispose(&code);
   }
 }
+
+static void atomic_cas(void) {
+  for (unsigned width=1;width<=8;width*=2) {
+    uint8_t abi[3]={0};
+    AirValue v[]={ARG(0),ARG(1),ARG(2),V(ATOMIC_CAS,0,1,0,width)};
+    v[3].c=2;
+    AirBlock b=B(0,N(v),RET,3,0);
+    AirFunction f={.v=v,.nv=N(v),.block=&b,.nb=1,.argc=N(abi),.param_f64=abi};
+    uint64_t mask=UINT64_MAX>>(64-width*8);
+    for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_RV64;t++) {
+      if (!native_target(t)) continue;
+      AirMachineCode code={0};
+      assert(air_compile_copy(t,&f,&code));
+      void *p=map_code(code);
+      uint64_t seed=113;
+      for (unsigned i=0;i<1024;i++) {
+        uint64_t data=seed=seed*UINT64_C(6364136223846793005)+1;
+        uint64_t replacement=seed=seed*UINT64_C(6364136223846793005)+1;
+        unsigned off=(i*width)&7, shift=8*off;
+        uint64_t old=(data>>shift)&mask, before=data;
+        assert(run(p,t,(uintptr_t)&data+off,old^1,replacement)==old);
+        assert(data==before);
+        assert(run(p,t,(uintptr_t)&data+off,old|~mask,replacement)==old);
+        assert(data==((before&~(mask<<shift))|((replacement&mask)<<shift)));
+      }
+      assert(!munmap(p,code.size));
+      air_machine_code_dispose(&code);
+    }
+  }
+}
 #endif
 
 int main(void) {
@@ -198,6 +228,7 @@ int main(void) {
 #if defined(__linux__)
   frame_escape(0);
   frame_escape(1);
+  atomic_cas();
 #endif
   puts("AIR_LOOP_PASS");
 }

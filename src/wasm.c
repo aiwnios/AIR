@@ -266,6 +266,15 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     put(w,0x50); put(w,0x45); put(w,0xad);
     break;
   }
+  case AIR_ATOMIC_CAS: {
+    const unsigned op=v->aux==1?0x4c:v->aux==2?0x4d:v->aux==4?0x4e:0x49;
+    const unsigned align=v->aux==1?0:v->aux==2?1:v->aux==4?2:3;
+    address(w,base+v->a,memory64);
+    local(w,0x20,base+v->b);
+    local(w,0x20,base+v->c);
+    put(w,0xfe); uleb(w,op); uleb(w,align); uleb(w,0);
+    break;
+  }
   case AIR_V128_BIN_MEM: {
     static const uint8_t ops[]={0x4e,0x50,0x51};
     address(w,base+v->a,memory64);
@@ -468,13 +477,14 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
   if (!pt) return air_compile_fail(error,"cannot allocate wasm signature",0);
   const char *why="unsupported wasm operation or type";
   unsigned line=0, rt=0;
-  int need_mulhi=0, framed=0;
+  int need_mulhi=0, framed=0, shared=0;
   Wasm w={0};
   AirAllocation alloc={0};
   AirRelocs pending={0};
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI) need_mulhi=1;
+    if (v->op==AIR_ATOMIC_CAS) shared=1;
     if (v->op==AIR_FRAME_ADDR) framed=1;
     if (v->op==AIR_CALL) {
       const AirCall *c=&f->calls[v->aux];
@@ -571,7 +581,10 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
   if (aux) put(&w,1);
   size_finish(&w,mark);
   if (!aux) {
-    mark=section(&w,5); put(&w,1); put(&w,memory64?4:0); put(&w,1); size_finish(&w,mark);
+    mark=section(&w,5); put(&w,1);
+    put(&w,(memory64?4:0)|(shared?3:0)); put(&w,1);
+    if (shared) uleb(&w,memory64?131072:65536);
+    size_finish(&w,mark);
   }
   mark=section(&w,7); put(&w,aux?1:2);
   name(&w,"run"); put(&w,0); put(&w,(unsigned)framed);

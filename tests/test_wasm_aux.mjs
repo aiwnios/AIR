@@ -151,6 +151,20 @@ ret 6
   assert.equal(fast.getBigInt64(32,true),16384n);
   assert.equal(fast.getBigInt64(40,true),32768n);
 
+  const cas=link(compile(`air 3
+fn f u64 u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = arg u64 0 0 0 0 2
+3 = atomic_cas u64 0 1 2 8 0
+ret 3
+`),14).run;
+  assert.equal(run(cas,4096n,0n,8n),7n);
+  assert.equal(fast.getBigInt64(4096,true),7n);
+  assert.equal(run(cas,4096n,7n,8n),7n);
+  assert.equal(fast.getBigInt64(4096,true),8n);
+
 } finally {
   rmSync(dir,{recursive:true,force:true});
 }

@@ -64,3 +64,4 @@ AIR_OPCODE(AIR_CALL, call)  /* aux = call_id, a = callee (if !is_short) */
 AIR_OPCODE(AIR_RAW_ASM, raw_asm)  /* aux = asm_id */
 AIR_OPCODE(AIR_FCONVERT, fconvert)  /* f32 <-> f64 according to operand and result types */
 AIR_OPCODE(AIR_V128_BIN_MEM, v128_bin_mem)  /* a = dst, b = lhs, c = rhs, aux = AirVecBitOp; returns dst */
+AIR_OPCODE(AIR_ATOMIC_CAS, atomic_cas)  /* a = addr, b = expected, c = replacement; aux = bytes */

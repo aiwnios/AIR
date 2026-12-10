@@ -54,6 +54,12 @@ different. For runtime lengths or signed libc ordering, use `call` with
 a caller-supplied function pointer; [compare.air](../examples/compare.air)
 shows the call and sign-extension for libc's 32-bit result.
 
+For atomic compare-exchange, `3 = atomic_cas u64 0 1 2 4 0` takes
+address 0, expected value 1, and replacement value 2 and performs a
+32-bit CAS. The address must be naturally aligned. `AUX` can be 1, 2,
+4 or 8, and the result is the zero-extended prior value, on either
+success or failure. This is strong CAS with sequential consistency.
+
 ## Switches
 
 A switch's selector is a word-sized integer or boolean. A map counts
