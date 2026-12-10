@@ -109,6 +109,51 @@ static inline int air_local_candidate(AirOp op, AirOp lhs, AirOp rhs) {
   return ((shape[op]>>lhs)|(shape[op]>>rhs))&1u;
 }
 
+/* Recover min/max from operands, not a symbol name. Only compare-and-
+ * select of the very same values qualifies. Do not assume bounds ordered. */
+typedef struct {
+  unsigned input, literal;
+  int family, max;
+} AirLocalBound;
+
+static inline int air_local_bound(const AirFunction *f, const AirValue *v,
+                                   AirLocalBound *out) {
+  if (v->op != AIR_SELECT || air_int_width(v->type) != 64) return 0;
+  const AirValue *p = &f->v[v->a];
+  if (p->op != AIR_ICMP || p->aux < AIR_CC_SLT || p->aux > AIR_CC_UGE)
+    return 0;
+  int direct = p->a == v->b && p->b == v->c;
+  if (!direct && (p->a != v->c || p->b != v->b)) return 0;
+  if (f->v[v->b].type != v->type || f->v[v->c].type != v->type) return 0;
+  int gt = p->aux == AIR_CC_SGT || p->aux == AIR_CC_SGE ||
+           p->aux == AIR_CC_UGT || p->aux == AIR_CC_UGE;
+  int bc = f->v[v->b].op == AIR_IMM, cc = f->v[v->c].op == AIR_IMM;
+  if (bc == cc) return 0;
+  *out = (AirLocalBound){bc ? v->c : v->b, bc ? v->b : v->c,
+                        air_local_cc_family(p->aux), gt ^ !direct};
+  return 1;
+}
+
+static inline unsigned air_local_fold_bounds(const AirFunction *f, unsigned i) {
+  AirLocalBound outer, inner;
+  if (!air_local_bound(f, &f->v[i], &outer) ||
+      !air_local_bound(f, &f->v[outer.input], &inner) ||
+      outer.family != inner.family || f->v[i].type != f->v[inner.literal].type)
+    return i;
+  AirCc cc = outer.family == 1
+              ? (outer.max ? AIR_CC_SLE : AIR_CC_SGE)
+              : (outer.max ? AIR_CC_ULE : AIR_CC_UGE);
+  int nonrestrictive = air_fold_icmp(cc, f->v[outer.literal].imm,
+                                    f->v[inner.literal].imm);
+  if (outer.max == inner.max) return nonrestrictive ? outer.input : i;
+  /* With opposite directions, equal or crossed bounds force a constant. */
+  AirCc opposite = outer.family == 1
+                    ? (outer.max ? AIR_CC_SGE : AIR_CC_SLE)
+                    : (outer.max ? AIR_CC_UGE : AIR_CC_ULE);
+  return air_fold_icmp(opposite, f->v[outer.literal].imm,
+                      f->v[inner.literal].imm) ? outer.literal : i;
+}
+
 static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
                                          AirLocalUses *uses, unsigned i) {
   AirValue *v=&f->v[i];
@@ -132,7 +177,7 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     yes=&f->v[v->b]; no=&f->v[v->c];
     if (air_is_boolean(c) && c->type==v->type && yes->op==AIR_IMM &&
         no->op==AIR_IMM && yes->imm==1 && !no->imm) return v->a;
-    return i;
+    return air_local_fold_bounds(f, i);
   }
 
   if (op!=AIR_ADD && op!=AIR_SUB && op!=AIR_AND && op!=AIR_OR && op!=AIR_XOR &&

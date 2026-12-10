@@ -371,7 +371,7 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
       xmm_pool[nxmm++] = r;
   }
 
-  air_fold_frame_addresses(f, a);
+  air_plan_native_operands(f, a, 1);
 
   /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers). */
   for (unsigned k = 0; k < f->nb; k++) {
@@ -554,6 +554,32 @@ static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
   }
   x64_load_mem(s, scratch, 5 /* rbp */, x64_spill_disp(L, a->spill[id]), 8, 0);
   return scratch;
+}
+
+/* Read the select arms after CMP. In particular, zero must use MOV,
+ * since the ordinary zero-idiom XOR would overwrite the comparison flags. */
+static unsigned x64_read_select_arm(X64Stream *s, const AirFunction *f,
+                                    const AirAllocation *a, const X64Layout *L,
+                                    unsigned id, unsigned scratch, int flags_live) {
+  if (flags_live && f->v[id].op == AIR_IMM && !f->v[id].imm) {
+    if (scratch >= 8) x64_put(s, 0x41, 1);
+    x64_put(s, 0xb8u | (scratch & 7u), 1);
+    x64_put(s, 0, 4);
+    return scratch;
+  }
+  return x64_read_gpr(s, f, a, L, id, scratch);
+}
+
+static void x64_cmp_value(X64Stream *s, const AirFunction *f,
+                         const AirAllocation *a, const X64Layout *L,
+                         const AirValue *cmp) {
+  unsigned lhs = x64_read_gpr(s, f, a, L, cmp->a, L->tmp0);
+  const AirValue *rhs = &f->v[cmp->b];
+  if (rhs->op == AIR_IMM && (int64_t)rhs->imm >= INT32_MIN &&
+      (int64_t)rhs->imm <= INT32_MAX)
+    x64_alu_imm32(s, 7, lhs, (int32_t)(int64_t)rhs->imm);
+  else
+    x64_cmp_rr(s, lhs, x64_read_gpr(s, f, a, L, cmp->b, L->tmp1));
 }
 
 static unsigned x64_read_xmm(X64Stream *s, const AirFunction *f,
@@ -1022,21 +1048,14 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
       }
       case AIR_ICMP: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-        unsigned lhs = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
-        if (f->v[v->b].op == AIR_IMM &&
-            (int64_t)f->v[v->b].imm >= INT32_MIN &&
-            (int64_t)f->v[v->b].imm <= INT32_MAX) {
-          x64_alu_imm32(s, 7 /* cmp */, lhs, (int32_t)(int64_t)f->v[v->b].imm);
-        } else {
-          unsigned rhs = x64_read_gpr(s, f, a, L, v->b, L->tmp1);
-          x64_cmp_rr(s, lhs, rhs);
-        }
+        x64_cmp_value(s, f, a, L, v);
         x64_setcc(s, x64_cc_from_air((AirCc)v->aux), dst);
         x64_store_result_gpr(s, a, L, i, dst);
         break;
       }
       case AIR_SELECT: {
-        unsigned cond = x64_read_gpr(s, f, a, L, v->a, L->tmp2);
+        int fused = a->spill[v->a] == AIR_CMP_SELECT_FUSED;
+        unsigned cond = fused ? 0 : x64_read_gpr(s, f, a, L, v->a, L->tmp2);
         if (air_is_float_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned tv = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
@@ -1051,15 +1070,20 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
           x64_store_result_xmm(s, a, L, i, dst);
         } else {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
-          unsigned tv = x64_read_gpr(s, f, a, L, v->b, L->tmp0);
-          unsigned fv = x64_read_gpr(s, f, a, L, v->c, L->tmp1);
+          unsigned cc = 0x5u; /* ne for a materialized boolean */
+          if (fused) {
+            const AirValue *cmp = &f->v[v->a];
+            x64_cmp_value(s, f, a, L, cmp);
+            cc = x64_cc_from_air((AirCc)cmp->aux);
+          }
+          unsigned tv = x64_read_select_arm(s, f, a, L, v->b, L->tmp0, fused);
+          unsigned fv = x64_read_select_arm(s, f, a, L, v->c, L->tmp1, fused);
+          if (!fused) x64_test_rr(s, cond, cond);
           if (dst == tv && dst != fv) {
-            x64_test_rr(s, cond, cond);
-            x64_cmovcc(s, 0x4u /* cmove */, dst, fv);
+            x64_cmovcc(s, cc ^ 1, dst, fv);
           } else {
             x64_mov(s, dst, fv);
-            x64_test_rr(s, cond, cond);
-            x64_cmovcc(s, 0x5u /* cmovne */, dst, tv);
+            x64_cmovcc(s, cc, dst, tv);
           }
           x64_store_result_gpr(s, a, L, i, dst);
         }

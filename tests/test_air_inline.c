@@ -247,6 +247,35 @@ static InlineCode build_native(AirFunction *f) {
   return (InlineCode){p,code.len};
 }
 
+static void test_native_literal_choice(void) {
+  /* No call/inlining: a regular if/else writes a local on either edge. */
+  AirValue v[] = {
+    {.op=AIR_ARG}, {.op=AIR_ARG,.imm=1},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_ULT,.a=0,.b=1},
+    {.op=AIR_IMM,.imm=7}, {.op=AIR_VSET,.a=3},
+    {.op=AIR_IMM,.imm=0}, {.op=AIR_VSET,.a=5},
+    {.op=AIR_VGET},
+  };
+  AirBlock b[] = {
+    {.end=3,.exit=AIR_JNZ,.result=2,.target=2},
+    {.start=3,.end=5,.exit=AIR_JMP,.target=3},
+    {.start=5,.end=7,.exit=AIR_NEXT},
+    {.start=7,.end=8,.exit=AIR_RET,.result=7},
+  };
+  AirVar vars[]={{.type=AIR_I64}};
+  uint8_t abi[2]={0};
+  AirFunction f={.v=v,.nv=8,.block=b,.nb=4,.vars=vars,.nvars=1,
+                 .argc=2,.param_f64=abi};
+  InlineCode code=build_native(&f);
+  uint64_t (*fn)(uint64_t,uint64_t)=(uint64_t (*)(uint64_t,uint64_t))code.p;
+  for (uint64_t i=0;i<10000;i++) {
+    uint64_t a=i*UINT64_C(0x9e3779b97f4a7c15), b=~a;
+    assert(fn(a,b)==(a<b?0u:7u));
+  }
+  assert(fn(0,0)==7 && fn(0,1)==0 && fn(UINT64_MAX,0)==7);
+  assert(!munmap(code.p,code.len));
+}
+
 static void test_native_clamp(void) {
   AirValue v[12];
   AirBlock b[6];
@@ -365,6 +394,7 @@ int main(void) {
 #if defined(__linux__) && defined(__x86_64__)
   test_native();
   test_native_clamp();
+  test_native_literal_choice();
 #endif
   return 0;
 }

@@ -518,7 +518,74 @@ static void reusable_x64_arguments(void) {
 }
 #endif
 
+static void literal_diamond(int extra_edge, int zero) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_I64},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=5},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_SLT,.a=0,.b=1},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=1},
+    {.op=AIR_VSET,.type=AIR_I64,.a=3},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=2},
+    {.op=AIR_VSET,.type=AIR_I64,.a=5},
+    {.op=AIR_VGET,.type=AIR_I64},
+  };
+  if (zero) v[5].imm=0;
+  AirBlock b[] = {
+    {.end=3,.exit=AIR_JNZ,.result=2,.target=2},
+    {.start=3,.end=5,.exit=AIR_JMP,.target=3},
+    {.start=5,.end=7,.exit=AIR_NEXT},
+    {.start=7,.end=8,.exit=AIR_RET,.result=7},
+    {.start=8,.end=8,.exit=AIR_JMP,.target=1},
+  };
+  AirVar vars[]={{.type=AIR_I64}};
+  AirFunction f={.v=v,.nv=8,.block=b,.nb=extra_edge ? 5 : 4,.vars=vars,
+                 .nvars=1,.argc=1};
+  AirAllocation alloc={0};
+  assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+  if (extra_edge) {
+    assert(b[0].exit==AIR_JNZ && v[4].op==AIR_VSET && v[6].op==AIR_VSET);
+  } else {
+    assert(b[0].end==7 && b[0].exit==AIR_NEXT && v[5].op==AIR_SELECT);
+    assert(v[v[5].b].imm==(zero?0u:2u) && v[v[5].c].imm==1);
+    air_plan_native_operands(&f,&alloc,1);
+    assert(alloc.spill[2]==AIR_CMP_SELECT_FUSED && !alloc.last[2]);
+    assert(alloc.last[0]==6 && alloc.last[1]==6);
+  }
+  free(alloc.last); free(alloc.reg); free(alloc.spill);
+}
+
+static void nested_bounds(int outer_max, int unsigned_order, uint64_t inner,
+                          uint64_t outer, int expect) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_I64},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=inner},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=unsigned_order?AIR_CC_UGT:AIR_CC_SGT,.a=0,.b=1},
+    {.op=AIR_SELECT,.type=AIR_I64,.a=2,.b=0,.c=1},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=outer},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=4,.b=3,
+     .aux=outer_max?(unsigned_order?AIR_CC_ULE:AIR_CC_SLE):
+                    (unsigned_order?AIR_CC_UGE:AIR_CC_SGE)},
+    {.op=AIR_SELECT,.type=AIR_I64,.a=5,.b=3,.c=4},
+  };
+  AirBlock b={.end=7,.exit=AIR_RET,.result=6};
+  AirFunction f={.v=v,.nv=7,.block=&b,.nb=1,.argc=1};
+  AirAllocation alloc={0};
+  assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+  assert(b.result==(unsigned)expect);
+  free(alloc.last); free(alloc.reg); free(alloc.spill);
+}
+
 int main(void) {
+  literal_diamond(0,0);
+  literal_diamond(0,1);
+  literal_diamond(1,0);
+  nested_bounds(0,0,20,10,4); /* Contradictory clamp. */
+  nested_bounds(0,0,10,20,6); /* Ordered clamp remains. */
+  nested_bounds(1,0,20,10,3); /* Outer lower bound redundant. */
+  nested_bounds(1,0,10,20,6); /* Outer lower bound stricter. */
+  nested_bounds(0,1,UINT64_MAX,1,4);
+  nested_bounds(0,0,UINT64_MAX,1,6); /* -1, not UINT64_MAX. */
+
   for (int swap = 0; swap < 2; swap++) {
     bitwise_fold(AIR_OR, AIR_AND, swap, 0, 0);
     bitwise_fold(AIR_AND, AIR_OR, swap, 0, 0);

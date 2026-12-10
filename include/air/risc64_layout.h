@@ -283,7 +283,7 @@ static int risc_allocate(RiscLayout *l) {
   }
   if (f->frame_size < 0 || f->neg_span < 0 || f->extra_frame < 0)
     return 0;
-  air_fold_frame_addresses(f, a);
+  air_plan_native_operands(f, a, 1);
   if (!l->s->rv) risc_fuse_arm_msub(f, a);
   risc_fuse_cmp_jnz(f, a);
   risc_plan_args(l);
@@ -910,12 +910,42 @@ static int risc_float_value(RiscLayout *l, unsigned id) {
   return 1;
 }
 
+static void risc_select_cmp(RiscLayout *l, unsigned id) {
+  const AirValue *v = &l->f->v[id], *cmp = &l->f->v[v->a];
+  AirCc cc = (AirCc)cmp->aux;
+  unsigned tv = risc_operand(l, v->b, l->t2);
+  unsigned fv = risc_operand(l, v->c, l->t3);
+  unsigned lhs = risc_operand(l, cmp->a, l->t0);
+  unsigned dst = l->a->reg[id] >= 0 ? (unsigned)l->a->reg[id] : l->t0;
+  if (l->s->rv) {
+    unsigned rhs = risc_operand(l, cmp->b, l->t1);
+    risc_mov(l->s, l->tmp, fv);
+    risc_skip_cmp(l->s, lhs, rhs, cc, 1);
+    /* tmp is outside both the allocation pool and operand scratches. */
+    risc_mov(l->s, l->tmp, tv);
+    risc_mov(l->s, dst, l->tmp);
+  } else {
+    static const unsigned cond[] = {0, 1, 11, 13, 12, 10, 3, 9, 8, 2};
+    const AirValue *rhs = &l->f->v[cmp->b];
+    if (rhs->op != AIR_IMM || !arm_cmp_imm_flags(l->s, lhs, rhs->imm))
+      risc_word(l->s, arm_r(0xeb000000, 31, lhs,
+                            risc_operand(l, cmp->b, l->t1)));
+    risc_word(l->s, 0x9a800000 | (fv << 16) | (cond[cc] << 12) |
+                    (tv << 5) | dst);
+  }
+  risc_result(l, id, dst);
+}
+
 static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
   const AirValue *v = &l->f->v[id];
   AirRiscCode *s = l->s;
   unsigned x = l->t0, y = l->t1, z = l->t2, w = l->t3;
   unsigned fp0 = 28;
   int n = air_arity(v->op);
+  if (v->op == AIR_SELECT && l->a->spill[v->a] == AIR_CMP_SELECT_FUSED) {
+    risc_select_cmp(l, id);
+    return 1;
+  }
   if (v->op == AIR_NOP || v->op == AIR_IMM || risc_float_value(l, id) || risc_direct_value(l, id)) return 1;
   int fp_inputs = v->op == AIR_FCMP || v->op == AIR_F2I || v->op == AIR_F2U;
   if (!fp_inputs && n >= 1) risc_read(l, v->a, x);

@@ -592,6 +592,65 @@ static int air_optimizer_reserve(AirOptimizerScratch *s, size_t words,
   return 1;
 }
 
+static inline int air_literal_diamond_shape(const AirFunction *f, unsigned k) {
+  const AirBlock *b = &f->block[k];
+  return f->nvars && b->exit == AIR_JNZ && k + 3 < f->nb && b->target == k + 2 &&
+         f->block[k + 1].end - f->block[k + 1].start == 2 &&
+         f->block[k + 2].end - f->block[k + 2].start == 2;
+}
+
+/* Convert a private, forward diamond with two literal assignments to one
+ * virtual slot. Reuse its four instruction positions; do not grow the IR
+ * or renumber blocks. Exact incoming edge counts exclude alternate entry. */
+static void air_convert_literal_diamonds(AirFunction *f, AirAllocation *a,
+                                         unsigned *pred, unsigned *exit_var) {
+  if (f->nasms) return;
+  for (unsigned i = 0; i < f->nv; i++)
+    if (f->v[i].op == AIR_LADDR) return;
+  memset(pred, 0, f->nb * sizeof *pred);
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_JMPI) return;
+    if (b->exit == AIR_JMP || b->exit == AIR_JNZ) pred[b->target]++;
+    if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) pred[k + 1]++;
+  }
+  for (unsigned k = 0; k + 3 < f->nb; k++) {
+    if (!air_literal_diamond_shape(f, k) || pred[k + 1] != 1 || pred[k + 2] != 1)
+      continue;
+    AirBlock *head = &f->block[k], *no = &f->block[k + 1], *yes = &f->block[k + 2];
+    if (no->exit != AIR_JMP || no->target != k + 3 ||
+        (yes->exit != AIR_NEXT && !(yes->exit == AIR_JMP && yes->target == k + 3)) ||
+        f->block[k + 3].exit == AIR_JNZ || air_is_float_type(f->v[head->result].type))
+      continue; /* Leave constant-arm jump threading opportunities alone. */
+    unsigned p = no->start;
+    AirValue *v = f->v + p;
+    if (v[0].op != AIR_IMM || v[2].op != AIR_IMM || v[1].op != AIR_VSET ||
+        v[3].op != AIR_VSET || v[1].a != p || v[3].a != p + 2 ||
+        v[1].imm != v[3].imm || v[0].type != v[2].type ||
+        v[0].type != f->vars[v[1].imm].type || air_is_float_type(v[0].type))
+      continue;
+    if (v[0].imm == v[2].imm) {
+      v[1].op = v[2].op = AIR_NOP;
+      v[3].a = p;
+    } else {
+      v[1] = v[2];
+      v[2] = (AirValue){.op = AIR_SELECT, .type = v[0].type, .a = head->result,
+                        .b = p + 1, .c = p, .line = head->line};
+      v[3].a = p + 2;
+    }
+    head->end = no->start = no->end = yes->start = yes->end;
+    head->exit = no->exit = yes->exit = AIR_NEXT;
+    head->result = head->target = no->target = yes->target = 0;
+    for (unsigned j = k; j < k + 3; j++) exit_var[j] = UINT32_MAX;
+    air_liveness_block(f, a, head);
+    /* The only changed predecessor counts are these consumed arms and
+     * their join (two edges become one). The join can't be another arm:
+     * it has an incoming edge from inside the region we just consumed. */
+    pred[k + 3]--;
+    k += 2;
+  }
+}
+
 /* Cheap per-block optimization pass:
  * 1. Copy & identity propagation (x+0, x-0, x*1, x|0, x^0, x&-1, COPY).
  * 2. Integer constant folding and same-SSA-value identities.
@@ -636,6 +695,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   for (unsigned j = 0; j < f->nvars; ++j) last_set[j] = UINT32_MAX;
 
   alloc->has_calls = 0;
+  int literal_diamond = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *b = &f->block[k];
     unsigned forward_from = b->start;
@@ -886,8 +946,10 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       }
     }
 
+    if (!literal_diamond && air_literal_diamond_shape(f, k)) literal_diamond = 1;
     air_liveness_block(f, alloc, b);
   }
+  if (literal_diamond) air_convert_literal_diamonds(f, alloc, source, exit_var);
   if (f->nb > 1)
     air_thread_jumps(f, alloc, exit_var, exit_imm, source);
   air_optimizer_scratch_dispose(&temporary);
@@ -903,10 +965,39 @@ static inline int air_optimize(AirFunction *f, AirAllocation *alloc) {
   return air_optimize_target(f,alloc,1);
 }
 
-enum { AIR_FRAME_FOLDED = -2 };
+enum { AIR_FRAME_FOLDED = -2, AIR_CMP_SELECT_FUSED = -5 };
 
-/* A frame address used only as a memory base needs no materialized SSA value. */
-static void air_fold_frame_addresses(const AirFunction *f, AirAllocation *a) {
+/* Sink a single-use comparison to an integer select, without mutating AIR
+ * or allocating a use-count table. The small window also limits added live
+ * ranges. Check even dead intervening ops: an earlier matched select could
+ * have sunk one of their operands and made it live at a new position. */
+static inline void air_try_fuse_integer_select(const AirFunction *f,
+                                               AirAllocation *a, unsigned i) {
+  const AirValue *v = &f->v[i], *cmp = &f->v[v->a];
+  if (cmp->op != AIR_ICMP || i - v->a > 12 || a->last[v->a] != i + 1 ||
+      v->b == v->a || v->c == v->a ||
+      air_is_float_type(v->type) || air_is_float_type(cmp->type) ||
+      air_is_float_type(f->v[v->b].type) || air_is_float_type(f->v[v->c].type) ||
+      air_is_float_type(f->v[cmp->a].type) || air_is_float_type(f->v[cmp->b].type))
+    return;
+  for (unsigned j = v->a + 1; j < i; j++) {
+    const AirValue *u = &f->v[j];
+    if (u->op == AIR_CALL || u->op == AIR_RAW_ASM || u->op == AIR_BOUNDS_CHECK)
+      return;
+    int n = air_arity(u->op);
+    if ((n >= 1 && u->a == v->a) || (n >= 2 && u->b == v->a) ||
+        (n == 3 && u->c == v->a)) return;
+  }
+  a->last[v->a] = 0;
+  a->spill[v->a] = AIR_CMP_SELECT_FUSED;
+  air_mark_use(a, cmp->a, i + 1);
+  air_mark_use(a, cmp->b, i + 1);
+}
+
+/* A frame address used only as a memory base needs no materialized SSA value.
+ * Native backends also discover compare-select pairs in this existing walk. */
+static void air_plan_native_operands(const AirFunction *f, AirAllocation *a,
+                                      int fuse_selects) {
   for (unsigned i = 0; i < f->nv; i++)
     a->spill[i] = f->v[i].op == AIR_FRAME_ADDR ? AIR_FRAME_FOLDED : -1;
   for (unsigned i = 0; i < f->nv; i++) {
@@ -916,6 +1007,8 @@ static void air_fold_frame_addresses(const AirFunction *f, AirAllocation *a) {
     if (n >= 1 && v->op != AIR_LOAD && v->op != AIR_STORE) a->spill[v->a] = -1;
     if (n >= 2) a->spill[v->b] = -1;
     if (n == 3) a->spill[v->c] = -1;
+    if (fuse_selects && v->op == AIR_SELECT)
+      air_try_fuse_integer_select(f, a, i);
     if (v->op == AIR_CALL) {
       const AirCall *c = &f->calls[v->aux];
       if (!c->is_short) a->spill[v->a] = -1;
@@ -929,6 +1022,10 @@ static void air_fold_frame_addresses(const AirFunction *f, AirAllocation *a) {
     if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI)
       a->spill[b->result] = -1;
   }
+}
+
+static inline void air_fold_frame_addresses(const AirFunction *f, AirAllocation *a) {
+  air_plan_native_operands(f, a, 0);
 }
 
 typedef struct {

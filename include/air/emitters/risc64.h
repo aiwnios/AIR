@@ -211,8 +211,7 @@ static int arm_imm12_ok(uint64_t imm) {
   return imm < 4096 || ((imm & 0xfff) == 0 && (imm >> 12) < 4096);
 }
 
-static int arm_cmp_imm(AirRiscCode *s, unsigned d, unsigned a, uint64_t imm, AirCc cc) {
-  static const unsigned cond[] = {0, 1, 11, 13, 12, 10, 3, 9, 8, 2};
+static int arm_cmp_imm_flags(AirRiscCode *s, unsigned a, uint64_t imm) {
   uint32_t insn;
   if (a == 31) return 0;
   if (imm < 4096) {
@@ -223,6 +222,12 @@ static int arm_cmp_imm(AirRiscCode *s, unsigned d, unsigned a, uint64_t imm, Air
     return 0;
   }
   risc_word(s, insn);
+  return 1;
+}
+
+static int arm_cmp_imm(AirRiscCode *s, unsigned d, unsigned a, uint64_t imm, AirCc cc) {
+  static const unsigned cond[] = {0, 1, 11, 13, 12, 10, 3, 9, 8, 2};
+  if (!arm_cmp_imm_flags(s, a, imm)) return 0;
   risc_word(s, 0x9a9f07e0 | (cond[cc] ^ 1) << 12 | d);
   return 1;
 }

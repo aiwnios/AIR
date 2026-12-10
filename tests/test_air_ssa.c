@@ -4,31 +4,32 @@
 #include "air/block_ssa.h"
 
 static void check_diamond(int variant) {
+  /* The extra slot keeps this fixture on the global SSA path. */
   AirValue v[] = {
     {.op=AIR_ARG},
-    {.op=AIR_IMM,.imm=21}, {.op=AIR_VSET,.a=1},
-    {.op=AIR_IMM,.imm=21}, {.op=AIR_VSET,.a=3},
+    {.op=AIR_IMM,.imm=21}, {.op=AIR_VSET,.a=1}, {.op=AIR_NOP},
+    {.op=AIR_IMM,.imm=21}, {.op=AIR_VSET,.a=4},
     {.op=AIR_VGET},
   };
   AirBlock b[] = {
     {.end=1,.exit=AIR_JNZ,.result=0,.target=2},
-    {.start=1,.end=3,.exit=AIR_JMP,.target=3},
-    {.start=3,.end=5,.exit=AIR_NEXT},
-    {.start=5,.end=6,.exit=AIR_RET,.result=5},
+    {.start=1,.end=4,.exit=AIR_JMP,.target=3},
+    {.start=4,.end=6,.exit=AIR_NEXT},
+    {.start=6,.end=7,.exit=AIR_RET,.result=6},
   };
   AirVar slots[1] = {{0}};
-  AirFunction f = {.v=v,.nv=6,.block=b,.nb=4,.vars=slots,.nvars=1,.argc=1};
-  if (variant == 1) v[3].imm = 22;
-  if (variant == 2) v[4].op = AIR_NOP; /* One incoming definition is missing. */
+  AirFunction f = {.v=v,.nv=7,.block=b,.nb=4,.vars=slots,.nvars=1,.argc=1};
+  if (variant == 1) v[4].imm = 22;
+  if (variant == 2) v[5].op = AIR_NOP; /* One incoming definition is missing. */
   AirAllocation a = {0};
   assert(air_valid(&f) && air_optimize(&f, &a));
   AirSsaStats r = air_global_ssa(&f, &a);
   assert(r.phis == 1 && air_valid(&f));
   if (variant) {
-    assert(!r.folds && !r.dead && v[5].op == AIR_VGET && f.nvars == 1);
+    assert(!r.folds && !r.dead && v[6].op == AIR_VGET && f.nvars == 1);
   } else {
     assert(r.folds == 1 && r.dead == 2 && f.nvars == 0);
-    assert(v[5].op == AIR_IMM && v[5].imm == 21);
+    assert(v[6].op == AIR_IMM && v[6].imm == 21);
   }
   free(a.last); free(a.reg); free(a.spill);
 }
