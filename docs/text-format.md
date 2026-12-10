@@ -65,6 +65,7 @@ addresses. It maps directly to `AIR_V128_BIN_MEM` with `AIR_VEC_AND`,
 `AIR_VEC_OR` or `AIR_VEC_XOR`. The two 16-byte reads precede the write, so
 unaligned and overlapping operands are legal. The C opcode returns the
 destination address; the text instruction discards that result. This is
-a way to express explicit vector work, not an automatic loop vectorizer.
+a way to express explicit vector work. For a separate, bounded AOT loop
+transform, see [native frame-loop SIMD](../README.md#native-frame-loop-simd).
 x64 uses SSE2, AArch64 uses NEON, Wasm uses SIMD, and RV64 uses a base-ISA
 fallback that does not assume RVV or hardware unaligned accesses.

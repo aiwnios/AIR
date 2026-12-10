@@ -1,5 +1,6 @@
 #include "private.h"
 #include "air/integer_lowering.h"
+#include "air/block_vectorize.h"
 
 static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out, int low_level) {
   return f && out && !out->bytes && !out->size && f->block &&
@@ -10,15 +11,26 @@ static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out,
 }
 
 static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
-                        AirRelocs *relocs, AirCompileError *error, int legalize) {
+                        AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize) {
   if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);
   if (!air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
+  if (vectorize && f->is_aot && f->use_cfg_analysis &&
+      (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
+    AirFunction widened;
+    if (air_vectorize_frame_copy(f,&widened)) {
+      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0);
+      free(widened.v);
+      free(widened.block);
+      if (ok) return 1;
+      if (error) *error=(AirCompileError){0}; /* Optional AOT transform. */
+    }
+  }
   if (legalize && air_needs_integer_lowering(f)) {
     AirFunction legalized;
     if (air_lower_integer_copy(target,f,&legalized)) {
-      int ok=compile_impl(target,&legalized,out,relocs,error,0);
+      int ok=compile_impl(target,&legalized,out,relocs,error,0,0);
       air_free_integer_copy(&legalized);
       return ok;
     }
@@ -58,7 +70,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
 
 static int compile(AirTarget target, AirFunction *f, AirMachineCode *out,
                    AirRelocs *relocs, AirCompileError *error) {
-  return compile_impl(target,f,out,relocs,error,1);
+  return compile_impl(target,f,out,relocs,error,1,1);
 }
 
 int air_compile(AirTarget target, AirFunction *f, AirMachineCode *out) {

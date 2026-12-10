@@ -145,6 +145,23 @@ cc -O2 -Iinclude tools/bench_compile.c /tmp/air-release/libair.a -o /tmp/air-ben
 taskset -c 2 /tmp/air-bench 8 x64-sysv corpus/*.air
 ```
 
+### Native frame-loop SIMD
+
+On x64 and AArch64, the C compile API/`airc` can widen one counted loop per
+function when both AOT and CFG analysis are enabled (AIR 3
+`flags 0 1 0 1`). It recognizes contiguous 8-, 16-, 32- or 64-bit integer
+loads followed by AND, OR or XOR and a store. The three spans must be
+provably inside the native local frame. The destination must be disjoint
+from each source, or have exactly the same base. Partially overlapping spans
+that could introduce a loop-carried dependency are left scalar.
+
+A constant count divisible by the number of lanes needs no extra loop.
+Otherwise the vector loop handles only complete 16-byte chunks and the
+original loop handles the remainder. Counts must be constant or bounded by
+an integer mask so the pass can prove all accesses fit. Unknown
+pointers, calls, exceptions, and the normal JIT path are unchanged.
+The pass uses the existing SSE2/NEON lowerings of `AIR_V128_BIN_MEM`.
+
 ### Experimental standalone wasm64
 
 `airc emit wasm64 examples/sum.air /tmp/sum.wasm` emits a complete module.
