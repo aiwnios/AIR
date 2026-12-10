@@ -190,7 +190,7 @@ static void call_args(Wasm *w,const AirFunction *f,const AirCall *call,unsigned 
 
 typedef struct {
   const AirWasmJitOptions *opt;
-  unsigned jit, host, suspend;
+  unsigned jit, host, suspend, indirect_type;
 } WasmCalls;
 
 static void call_bridge(Wasm *w,const AirFunction *f,const AirCall *call,
@@ -202,7 +202,7 @@ static void call_bridge(Wasm *w,const AirFunction *f,const AirCall *call,
 }
 
 static void call_guest(Wasm *w,const AirFunction *f,const AirCall *call,
-                       unsigned base,unsigned callee,unsigned jit_import) {
+                       unsigned base,unsigned callee,unsigned jit_import,unsigned type) {
   if (jit_import!=UINT_MAX) {
     local(w,0x20,callee); put(w,0xfc); put(w,16); put(w,0); put(w,0x54);
     put(w,0x04); put(w,W_I32);
@@ -212,7 +212,7 @@ static void call_guest(Wasm *w,const AirFunction *f,const AirCall *call,
   }
   call_args(w,f,call,base);
   local(w,0x20,callee);
-  put(w,0x11); put(w,0); put(w,0);
+  put(w,0x11); put(w,type); put(w,0);
   if (jit_import!=UINT_MAX) {
     put(w,0x05);
     call_bridge(w,f,call,base,callee,jit_import);
@@ -225,20 +225,20 @@ static void call_runtime(Wasm *w,const AirFunction *f,const AirCall *call,
   unsigned callee=base+id;
   const AirWasmJitOptions *opt=calls->opt;
   if (calls->host==UINT_MAX) {
-    call_guest(w,f,call,base,callee,calls->jit);
+    call_guest(w,f,call,base,callee,calls->jit,calls->indirect_type);
     return;
   }
   if (f->v[id].op==AIR_IMM) {
     uint64_t addr=f->v[id].imm;
     AirWasmCallee abi=opt->classify?opt->classify(addr):
                            addr>=opt->guest_base?AIR_WASM_GUEST:AIR_WASM_HOST;
-    if (abi==AIR_WASM_GUEST) call_guest(w,f,call,base,callee,calls->jit);
+    if (abi==AIR_WASM_GUEST) call_guest(w,f,call,base,callee,calls->jit,calls->indirect_type);
     else call_bridge(w,f,call,base,callee,abi==AIR_WASM_SUSPEND?calls->suspend:calls->host);
     return;
   }
   local(w,0x20,callee); iconst(w,0x42,opt->guest_base); put(w,0x5a); /* ge_u */
   put(w,0x04); put(w,W_I64);
-  call_guest(w,f,call,base,callee,calls->jit);
+  call_guest(w,f,call,base,callee,calls->jit,calls->indirect_type);
   put(w,0x05);
   unsigned count=0;
   for (unsigned j=0;j<AIR_ARRAY_COUNT(opt->suspend);j++) if (opt->suspend[j]) {
@@ -748,7 +748,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
 
   int dispatch=0;
   for (unsigned k=0;k<f->nb && !dispatch;k++) dispatch=backedge(f,k);
-  int polling=poll && dispatch;
+  int polling=!bundle && poll && dispatch;
   if (polling && (!poll->flag || !poll->check || !poll->yield)) {
     why="missing wasm JIT poll bindings"; goto fail;
   }
@@ -761,6 +761,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   if (suspending) calls.suspend=import_fns++;
   if (jit_calls) calls.jit=import_fns++;
   if (host_calls) calls.host=import_fns++;
+  if (bundle) calls=(WasmCalls){.opt=poll,.jit=4,.host=0,.suspend=UINT_MAX,.indirect_type=1};
   unsigned nargs=aux?AIWN_AUX_ARGC:f->argc;
   size_t mark=0, body=0;
   if (!bundle) {
@@ -923,8 +924,11 @@ int air_compile_wasm_jit(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
 }
 
 
-int air_compile_wasm_bundle_leaf(AirFunction *f,AirMachineCode *out,AirCompileError *error) {
-  if (!f || !out || out->bytes || out->size || !air_valid(f) || f->ncalls)
-    return air_compile_fail(error,"invalid Wasm bundle leaf inputs",0);
-  return compile_wasm(1,1,f,out,NULL,error,NULL,1);
+int air_compile_wasm_bundle_body(AirFunction *f,AirMachineCode *out,
+                                 AirRelocs *relocs,AirCompileError *error) {
+  if (!f || !out || out->bytes || out->size || (relocs && (relocs->items || relocs->count)) ||
+      !air_valid(f))
+    return air_compile_fail(error,"invalid Wasm bundle body inputs",0);
+  const AirWasmJitOptions opt={.guest_base=UINT64_C(1048576)};
+  return compile_wasm(1,1,f,out,relocs,error,&opt,1);
 }
