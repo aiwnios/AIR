@@ -152,6 +152,77 @@ static void test_narrow_return_tree(void) {
   assert(cv[cb.result].type==AIR_I8 && cv[cv[cb.result].a].op==AIR_SELECT);
 }
 
+static void test_reference_leaf(void) {
+  /* The argument is homed, as in HolyC; the second load reads a field. */
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},
+    {.op=AIR_STORE,.aux=8,.a=1,.b=0},
+    {.op=AIR_LOAD,.type=AIR_U64,.aux=8,.a=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=4},
+    {.op=AIR_ADD,.type=AIR_U64,.a=3,.b=4},
+    {.op=AIR_LOAD,.type=AIR_I64,.aux=4|16,.a=5},
+  };
+  AirBlock b[] = {
+    {.end=7,.exit=AIR_RET,.result=6},
+    {.start=7,.end=7,.exit=AIR_TRAP},
+  };
+  AirFunction f={.v=v,.nv=7,.block=b,.nb=2,.argc=1,.frame_size=8};
+  AirInlineLeaf leaf, other;
+  assert(air_inline_extract(&f,&leaf));
+  assert(leaf.n==4 && leaf.value[3].op==AIR_LOAD && leaf.value[3].aux==(4|16));
+  v[6].aux=4;
+  assert(air_inline_extract(&f,&other));
+  assert(!air_inline_same_template(&leaf,&other));
+  v[6].aux=4|16;
+  b[0].exit=AIR_JNZ; b[0].target=1;
+  assert(!air_inline_extract(&f,&other));
+  b[0].exit=AIR_RET;
+  v[6].a=4; /* Absolute address, not tied to an argument. */
+  assert(!air_inline_extract(&f,&other));
+  v[6].a=5;
+  v[6].op=AIR_STORE; v[6].b=3;
+  assert(!air_inline_extract(&f,&other));
+
+  /* An unused return value does not license deleting the read. */
+  AirValue cv[16] = {{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_CALL},
+                     {.op=AIR_IMM,.imm=42}};
+  AirBlock cb={.end=3,.exit=AIR_RET,.result=2};
+  AirCall call={.nargs=1,.is_short=1};
+  AirCallArg ca={.val=0};
+  uint8_t abi=0;
+  AirFunction caller={.v=cv,.nv=3,.vcap=16,.block=&cb,.nb=1,.argc=1,
+                      .param_f64=&abi,.calls=&call,.ncalls=1,
+                      .call_args=&ca,.ncall_args=1};
+  assert(air_inline_splice(&caller,0,1,&leaf) && air_valid(&caller));
+  AirAllocation a={0};
+  assert(air_optimize(&caller,&a) && a.last[3] && cv[3].op==AIR_LOAD);
+#if defined(__linux__) && defined(__x86_64__)
+  /* Now return the loaded field and exercise signed width and mutability. */
+  cb.result=3;
+  X64Layout l={0};
+  AirOffsets off={0};
+  X64Stream code={0};
+  assert(air_optimize(&caller,&a) && x64_allocate(&caller,&a,&l));
+  assert(x64_generate(&caller,&a,&l,&off,&code));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page!=MAP_FAILED);
+  memcpy(page,code.bytes,code.len);
+  assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  int64_t (*read_field)(int32_t *)=page;
+  int32_t data[2]={17,-42};
+  assert(read_field(data)==-42);
+  data[1]=123;
+  assert(read_field(data)==123);
+  munmap(page,code.len);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(a.var_reg); free(a.var_slot);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+#endif
+  free(a.last); free(a.reg); free(a.spill);
+}
+
 static void test_template_identity(const AirInlineLeaf *leaf) {
   AirInlineLeaf other=*leaf;
   assert(air_inline_same_template(leaf,&other));
@@ -451,6 +522,7 @@ int main(void) {
   AirInlineLeaf leaf;
   test_leaf_proof(&leaf);
   test_template_identity(&leaf);
+  test_reference_leaf();
   test_return_tree();
   test_narrow_return_tree();
   test_dead_template_values();

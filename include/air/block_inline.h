@@ -28,6 +28,25 @@ static inline int air_inline_pure(const AirValue *v) {
   }
 }
 
+/* Only ordinary integer reads through a pointer argument or that pointer
+ * plus a constant byte offset. Never classify these as pure: a branch
+ * must not speculate a read, and a discarded result must keep the load. */
+static inline int air_inline_reference_load(const AirValue *v,
+                                             const AirValue *prefix, unsigned n) {
+  unsigned width = (unsigned)v->aux & 15u;
+  if (v->op != AIR_LOAD || ((unsigned)v->aux & ~31u) ||
+      (width != 1 && width != 2 && width != 4 && width != 8) ||
+      !air_int_width(v->type) || v->a >= n) return 0;
+  const AirValue *addr = &prefix[v->a];
+  if (air_int_width(addr->type) != 64) return 0;
+  if (addr->op == AIR_ARG) return 1;
+  if (addr->op != AIR_ADD || addr->a >= v->a || addr->b >= v->a) return 0;
+  const AirValue *a = &prefix[addr->a], *b = &prefix[addr->b];
+  return air_int_width(a->type) == 64 && air_int_width(b->type) == 64 &&
+      ((a->op == AIR_ARG && b->op == AIR_IMM) ||
+       (b->op == AIR_ARG && a->op == AIR_IMM));
+}
+
 /* Keep the existing value budget. Match bounded, forward-only return trees
  * rather than cloning general control flow. Every speculated arm must pass
  * the same nontrapping integer allowlist as the straight-line case. */
@@ -72,7 +91,9 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
     ids[i] = UINT32_MAX;
     if (v.op == AIR_NOP || v.op == AIR_FRAME_ADDR) continue;
     if (air_is_float_type(v.type)) return UINT32_MAX;
-    if (v.op == AIR_STORE || v.op == AIR_LOAD) {
+    int ref_read = v.op == AIR_LOAD && f->v[v.a].op != AIR_FRAME_ADDR;
+    if (ref_read && (k || b->exit != AIR_RET)) return UINT32_MAX;
+    if (v.op == AIR_STORE || (v.op == AIR_LOAD && !ref_read)) {
       const AirValue *addr = &f->v[v.a];
       int64_t off = (int64_t)addr->imm;
       int local = off >= -(int64_t)f->frame_size && off <= -8;
@@ -93,7 +114,7 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
       }
       continue;
     }
-    if (v.op != AIR_ARG && !air_inline_pure(&v)) return UINT32_MAX;
+    if (v.op != AIR_ARG && !ref_read && !air_inline_pure(&v)) return UINT32_MAX;
     if (!(live & (UINT32_C(1) << i))) continue;
     /* Block-local SSA repeats arguments and literals on different arms.
      * Reuse their template IDs so those copies don't consume the budget. */
@@ -112,6 +133,8 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
     if (n >= 1 && (v.a = ids[v.a]) == UINT32_MAX) return UINT32_MAX;
     if (n >= 2 && (v.b = ids[v.b]) == UINT32_MAX) return UINT32_MAX;
     if (n == 3 && (v.c = ids[v.c]) == UINT32_MAX) return UINT32_MAX;
+    if (ref_read && !air_inline_reference_load(&v, leaf->value, leaf->n))
+      return UINT32_MAX;
     leaf->value[leaf->n] = v;
     ids[i] = leaf->n++;
   }
@@ -145,7 +168,8 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
 }
 
 /* Only entry-block stores of incoming integer arguments to distinct aligned
- * frame slots are permitted. Loads may read those same private homes; frame
+ * frame slots are permitted. Loads may read those same private homes;
+ * straight-line leaves may also read through pointer arguments. Frame
  * addresses themselves cannot escape into the flattened template. */
 static inline int air_inline_extract(const AirFunction *f, AirInlineLeaf *out) {
   if (!f->nb || f->nb > AIR_INLINE_BLOCKS || f->nv > AIR_INLINE_SOURCE_VALUES ||
@@ -180,7 +204,7 @@ static inline int air_inline_same_template(const AirInlineLeaf *a, const AirInli
     case AIR_ARG: case AIR_IMM:
       if (x->imm != y->imm) return 0;
       break;
-    case AIR_ICMP: case AIR_SEXT: case AIR_ZEXT:
+    case AIR_ICMP: case AIR_SEXT: case AIR_ZEXT: case AIR_LOAD:
       if (x->aux != y->aux) return 0;
       break;
     default: break;
@@ -229,7 +253,8 @@ static inline int air_inline_splice_bounded(AirFunction *f, unsigned block,
       ids[i] = args[v.imm];
       continue;
     }
-    if (!air_inline_pure(&v)) return 0;
+    if (!air_inline_pure(&v) && !air_inline_reference_load(&v, leaf->value, i))
+      return 0;
     int n = air_arity(v.op);
     if ((n >= 1 && v.a >= i) || (n >= 2 && v.b >= i) ||
         (n == 3 && v.c >= i)) return 0;
