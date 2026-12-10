@@ -553,6 +553,25 @@ static inline void x64_atomic_bit(X64Stream *s, unsigned dst, unsigned addr,
 
 /* Atomic RMW (0=ADD,1=SUB,2=AND,3=OR,4=XOR) of width 1/2/4/8.
  * Caller supplies scratch1, scratch2 distinct from addr/val (and rax if op>=2). */
+/* Locked memory-destination ALU operation; no register result or clobber. */
+static inline void x64_atomic_rmw_discard(X64Stream *s, unsigned addr,
+                                          unsigned val, unsigned op, int width) {
+  static const uint8_t bytes[] = {0x00, 0x28, 0x20, 0x08, 0x30};
+  if (addr >= 16 || val >= 16 || op >= sizeof bytes ||
+      (width != 0 && width != 1 && width != 2 && width != 4 && width != 8)) {
+    s->failed = 1;
+    return;
+  }
+  x64_put(s, 0xf0, 1);
+  if (width == 2) x64_put(s, 0x66, 1);
+  if (width == 1 && val >= 4 && val < 8 && addr < 8)
+    x64_put(s, 0x40, 1); /* SPL/BPL/SIL/DIL rather than AH/CH/DH/BH. */
+  else
+    x64_put_rex_opt(s, width == 0 || width == 8, val, 0, addr);
+  x64_put(s, bytes[op] + (width != 1), 1);
+  x64_mem_disp(s, val, addr, 0);
+}
+
 static inline void x64_atomic_rmw(X64Stream *s, unsigned dst, unsigned addr,
                                   unsigned val, unsigned scratch1, unsigned scratch2,
                                   int op, int width) {

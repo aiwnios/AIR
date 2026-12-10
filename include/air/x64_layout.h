@@ -580,6 +580,11 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
           v->op == AIR_BOUNDS_CHECK || v->op == AIR_RAW_ASM)
         continue;
 
+      /* A side-effect-only RMW has no result register or spill slot. */
+      if (v->op == AIR_ATOMIC_RMW && a->last[i] == i + 1 &&
+          ((v->aux >> 4) & 0xf) <= 4)
+        continue;
+
       /* Check if value crosses a call, raw_asm, or fixed-reg clobber */
       int crosses_call = 0, crosses_div = 0, crosses_sh = 0;
       unsigned end_use = a->last[i];
@@ -1680,6 +1685,13 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         int is_signed = (v->aux >> 8) & 1;
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         unsigned addr = x64_read_gpr(s, f, a, L, v->a, L->tmp2);
+        /* Liveness records i + 1 for the side effect alone; every
+         * actual use is strictly later. Retain the same locked ordering. */
+        if (a->last[i] == i + 1 && rmw_op <= 4) {
+          unsigned val = x64_read_gpr(s, f, a, L, v->b, L->tmp1);
+          x64_atomic_rmw_discard(s, addr, val, (unsigned)rmw_op, width);
+          break;
+        }
         if (rmw_op >= 2 && addr == 0) {
           x64_mov(s, L->tmp2, addr);
           addr = L->tmp2;

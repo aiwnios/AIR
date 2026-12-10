@@ -188,6 +188,52 @@ static void frame_escape(int homes) {
   }
 }
 
+#if defined(__x86_64__)
+static void atomic_rmw_discard(void) {
+  static const unsigned opcode[] = {0x00,0x28,0x20,0x08,0x30};
+  for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_X64_WIN64;t++)
+    for (unsigned width=1;width<=8;width*=2)
+      for (unsigned op=0;op<N(opcode);op++)
+        for (int used=0;used<2;used++) {
+          uint8_t abi[3]={0};
+          AirValue v[]={ARG(0),ARG(1),ARG(2),V(ATOMIC_RMW,0,1,0,width|(op<<4))};
+          /* Keep the source live in the discard case: it must not be clobbered. */
+          AirBlock b=B(0,N(v),RET,used?3:1,0);
+          AirFunction f={.v=v,.nv=N(v),.block=&b,.nb=1,.argc=N(abi),.param_f64=abi};
+          AirMachineCode code={0};
+          assert(air_compile_copy(t,&f,&code));
+          unsigned locked=0;
+          for (size_t j=0;j+2<code.size;j++) {
+            if (code.bytes[j]!=0xf0) continue;
+            size_t k=j+1;
+            if (code.bytes[k]==0x66) k++;
+            if ((code.bytes[k]&0xf0)==0x40) k++;
+            const unsigned expected=used ? 0x0f : opcode[op]+(width!=1);
+            assert(k+1<code.size && code.bytes[k]==expected);
+            if (used)
+              assert(code.bytes[k+1]==(op<2 ? (width==1?0xc0:0xc1)
+                                           : (width==1?0xb0:0xb1)));
+            locked++;
+          }
+          assert(locked==1);
+          void *p=map_code(code);
+          uint64_t mask=UINT64_MAX>>(64-width*8), seed=113;
+          for (unsigned i=0;i<256;i++) {
+            uint64_t data=seed=seed*UINT64_C(6364136223846793005)+1;
+            uint64_t val=seed=seed*UINT64_C(6364136223846793005)+1;
+            unsigned off=(i*width)&7, shift=8*off;
+            uint64_t before=data, old=(data>>shift)&mask;
+            uint64_t next=op==0?old+val:op==1?old-val:op==2?old&val:
+                          op==3?old|val:old^val;
+            assert(run(p,t,(uintptr_t)&data+off,val,0)==(used?old:val));
+            assert(data==((before&~(mask<<shift))|((next&mask)<<shift)));
+          }
+          assert(!munmap(p,code.size));
+          air_machine_code_dispose(&code);
+        }
+}
+#endif
+
 static void atomic_cas(void) {
   for (unsigned width=1;width<=8;width*=2) {
     uint8_t abi[3]={0};
@@ -229,6 +275,9 @@ int main(void) {
   frame_escape(0);
   frame_escape(1);
   atomic_cas();
+#if defined(__x86_64__)
+  atomic_rmw_discard();
+#endif
 #endif
   puts("AIR_LOOP_PASS");
 }
