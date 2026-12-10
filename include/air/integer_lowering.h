@@ -211,10 +211,20 @@ static unsigned air_expand_divisibility(AirFunction *w, const AirLiteralArith *l
                       prod,narrow_imm(w,limit));
 }
 
+/* The same quotient estimate, residual and correction bit serve both / and %.
+ * Cache only the most recent reciprocal expansion in the current block. The
+ * short window bounds additional live ranges; there is no search or planner. */
+typedef struct {
+  unsigned position_plus_one;
+  AirLiteralArith key;
+  unsigned estimate, divisor, residual, correction, sign;
+} AirReciprocalMemo;
+
 static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
                                        const AirValue *v, AirFunction *w,
                                        const AirLiteralArith *lit,
-                                       unsigned x, unsigned original_rhs) {
+                                       unsigned x, unsigned original_rhs,
+                                       unsigned position, AirReciprocalMemo *memo) {
   unsigned width=lit->width, shift;
   uint64_t d=lit->magnitude;
   int rem=v->op==AIR_SMOD || v->op==AIR_UMOD;
@@ -230,11 +240,11 @@ static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
     if (neg ^ (!rem && lit->negative)) result=UINT64_C(0)-result;
     return narrow_imm(w,result & mask);
   }
-  if (lit->is_signed) x=narrow_ext(w,x,f->v[lit->operand].type,1);
   unsigned q;
   if (power) {
     if (!lit->is_signed)
       return narrow_bin(w,rem?AIR_AND:AIR_SHR,x,narrow_imm(w,rem?d-1:shift));
+    x=narrow_ext(w,x,f->v[lit->operand].type,1);
     /* Bias negatives so the shift rounds toward zero. */
     unsigned sign=narrow_bin(w,AIR_SAR,x,narrow_imm(w,63));
     unsigned bias=narrow_bin(w,AIR_AND,sign,narrow_imm(w,d-1));
@@ -243,25 +253,40 @@ static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
     if (rem) return narrow_bin(w,AIR_SUB,x,narrow_bin(w,AIR_SHL,q,k));
     return lit->negative ? air_word_unary(w,AIR_NEG,q) : q;
   }
-  /* Preserve the original RV64 preference for a small immediate and REM.
-   * Divisibility still bypasses REM when its result isn't needed. */
-  if (target==AIR_TARGET_RV64 && v->op==AIR_SMOD && width==64 && d<2048)
-    return narrow_bin(w,v->op,x,original_rhs);
-  unsigned n=x, sign=0;
-  if (lit->is_signed) {
-    sign=narrow_bin(w,AIR_SAR,x,narrow_imm(w,63));
-    n=air_word_apply_sign(w,x,sign);
+  unsigned pos=memo->position_plus_one;
+  /* abs(-d) and abs(d) have the same expansion; only the last sign
+   * adjustment of the quotient differs. Never share signed and unsigned. */
+  int hit=pos && position-(pos-1)<=6 && memo->key.operand==lit->operand &&
+          memo->key.width==width && memo->key.magnitude==d &&
+          memo->key.is_signed==lit->is_signed;
+  unsigned sign, divisor, r, ge;
+  if (hit) {
+    q=memo->estimate; sign=memo->sign; divisor=memo->divisor;
+    r=memo->residual; ge=memo->correction;
+  } else {
+    /* Keep RV64's native small-immediate remainder unless a reciprocal
+     * has already been computed for its neighboring quotient. */
+    if (target==AIR_TARGET_RV64 && v->op==AIR_SMOD && width==64 && d<2048)
+      return narrow_bin(w,v->op,x,original_rhs);
+    unsigned n=x;
+    sign=0;
+    if (lit->is_signed) {
+      x=narrow_ext(w,x,f->v[lit->operand].type,1);
+      sign=narrow_bin(w,AIR_SAR,x,narrow_imm(w,63));
+      n=air_word_apply_sign(w,x,sign);
+    }
+    /* floor(2^width/d) yields a quotient at most one too small. Narrow
+     * words fit their full product in 64 bits, so they don't need UMULHI. */
+    uint64_t max=air_width_mask(width);
+    uint64_t recip=max/d+(max%d==d-1);
+    unsigned m=narrow_imm(w,recip);
+    q=width==64 ? narrow_bin(w,AIR_UMULHI,n,m) :
+      narrow_bin(w,AIR_SHR,narrow_bin(w,AIR_MUL,n,m),narrow_imm(w,width));
+    divisor=narrow_imm(w,d);
+    r=narrow_bin(w,AIR_SUB,n,narrow_bin(w,AIR_MUL,q,divisor));
+    ge=air_word_cmp(w,AIR_CC_UGE,r,divisor);
+    *memo=(AirReciprocalMemo){position+1,*lit,q,divisor,r,ge,sign};
   }
-  /* floor(2^width/d) yields a quotient at most one too small. Narrow
-   * words fit their full product in 64 bits, so they don't need UMULHI. */
-  uint64_t max=air_width_mask(width);
-  uint64_t recip=max/d+(max%d==d-1);
-  unsigned m=narrow_imm(w,recip);
-  q=width==64 ? narrow_bin(w,AIR_UMULHI,n,m) :
-    narrow_bin(w,AIR_SHR,narrow_bin(w,AIR_MUL,n,m),narrow_imm(w,width));
-  unsigned divisor=narrow_imm(w,d);
-  unsigned r=narrow_bin(w,AIR_SUB,n,narrow_bin(w,AIR_MUL,q,divisor));
-  unsigned ge=air_word_cmp(w,AIR_CC_UGE,r,divisor);
   if (rem) {
     unsigned sub=narrow_bin(w,AIR_SUB,r,divisor);
     if (ge==UINT_MAX || sub==UINT_MAX) return UINT_MAX;
@@ -393,6 +418,7 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
     AirBlock *dest=&w->block[k];
     *dest=*b;
     dest->start=w->nv;
+    AirReciprocalMemo reciprocal={0}; /* Definitions are block-local. */
     for (unsigned i=b->start;i<b->end;i++) {
       AirValue v=f->v[i];
       if (predicate_only_plan && map[i] == AIR_REM_PREDICATE) {
@@ -423,7 +449,7 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
         continue;
       }
       if (air_match_arithmetic(f,&f->v[i],&lit)) {
-        id=air_expand_arithmetic(target,f,&f->v[i],w,&lit,map[lit.operand],v.b);
+        id=air_expand_arithmetic(target,f,&f->v[i],w,&lit,map[lit.operand],v.b,i,&reciprocal);
         if (id==UINT_MAX) goto done;
         /* An identity may reuse an earlier definition; retain its line. */
         if (id!=map[lit.operand]) w->v[id].line=v.line;

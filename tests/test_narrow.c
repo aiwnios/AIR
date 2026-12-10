@@ -1,6 +1,7 @@
 #undef NDEBUG
 #include "air/air.h"
 #include "air/text.h"
+#include "air/integer_lowering.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -52,6 +53,32 @@ static void register_parity(const char *suffix, AirType type, AirOp op) {
     air_machine_code_dispose(&b);
   }
   air_text_free(p);
+}
+
+/* Count expensive integer products after shared legalization. The tests below
+ * also execute the generated code; this independently checks the intended shape. */
+static void reciprocal_shape(void) {
+  const char *names[]={"udiv","umod","sdiv","smod"};
+  for (unsigned j=0;j<4;j++) for (unsigned mode=0;mode<5;mode++) {
+    int signed_op=j>=2;
+    uint64_t rhs=mode==1 && signed_op ? UINT64_C(0)-7 : mode==2 ? 11 : 7;
+    const char *second=names[(j^1u)^(mode==3 ? 2u : 0u)];
+    char text[1024]; size_t len=(size_t)snprintf(text,sizeof text,
+      "air 3\nfn f u64 u64 u64\nblock 0\n0 = arg u64 0 0 0 0 0\n"
+      "1 = arg u64 0 0 0 0 1\n2 = imm u64 0 0 0 0 7\n"
+      "3 = %s u64 0 2 0 0 0\n4 = imm u64 0 0 0 0 %llu\n",names[j],(unsigned long long)rhs);
+    snprintf(text+len,sizeof text-len,
+      "5 = %s u64 %u 4 0 0 0\n6 = xor u64 3 5 0 0 0\nret 6\n",second,mode==4);
+    AirTextProgram *p=parse(text);
+    AirFunction legalized;
+    assert(air_lower_integer_copy(AIR_TARGET_X64_SYSV,air_text_function(p),&legalized));
+    assert(air_valid(&legalized));
+    unsigned products=0;
+    for (unsigned k=0;k<legalized.nv;k++) products+=legalized.v[k].op==AIR_UMULHI;
+    assert(products==(mode==0 || mode==1 ? 1u : 2u));
+    air_free_integer_copy(&legalized);
+    air_text_free(p);
+  }
 }
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -266,9 +293,41 @@ static void general_divrem(const char *type,unsigned width,int is_signed) {
   }
 }
 
+/* Exercise both value orders, distinct constant IDs, and opposite divisor signs.
+ * Each checksum uses both the quotient and the remainder. */
+static void paired_divrem(const char *type,unsigned width,int is_signed) {
+  uint64_t mask=UINT64_MAX>>(64-width), sign=UINT64_C(1)<<(width-1);
+  uint64_t seed=UINT64_C(0x5d34a2da99be361);
+  for(unsigned rev=0;rev<2;rev++) for(unsigned mode=0;mode<4;mode++) {
+    uint64_t d=mode>=2?11:7, dr=mode==3?7:d;
+    if (mode==1 && is_signed) dr=(UINT64_C(0)-dr)&mask;
+    char text[512];
+    snprintf(text,sizeof text,"air 3\nfn f %s %s\nblock 0\n0 = arg %s 0 0 0 0 0\n"
+      "1 = imm %s 0 0 0 0 %llu\n2 = %c%s %s 0 1 0 0 0\n"
+      "3 = imm %s 0 0 0 0 %llu\n4 = %c%s %s 0 3 0 0 0\n"
+      "5 = xor %s 2 4 0 0 0\nret 5\n",type,type,type,
+      type,(unsigned long long)(rev?dr:d),is_signed?'s':'u',rev?"mod":"div",type,
+      type,(unsigned long long)(rev?d:dr),is_signed?'s':'u',rev?"div":"mod",type,type);
+    size_t size; uint64_t (*fn)(uint64_t)=load(text,&size);
+    for(unsigned k=0;k<320;k++) {
+      uint64_t edges[]={0,1,mask,sign,sign-1,sign+1,d-1,d,d+1,2*d-1,2*d};
+      uint64_t x=(width==8?k:k<AIR_ARRAY_COUNT(edges)?edges[k]:step(&seed))&mask;
+      int64_t sx=width==64?(int64_t)x:widen(x,width);
+      int64_t sr=width==64?(int64_t)dr:widen(dr,width);
+      uint64_t got=is_signed ? ((uint64_t)(sx/(int64_t)d)^(uint64_t)(sx%sr)) :
+                               ((x/d)^(x%dr));
+      got &= mask;
+      if (is_signed && width<64) got=(uint64_t)widen(got,width);
+      assert(fn(x)==got);
+    }
+    munmap((void*)fn,size);
+  }
+}
+
 #endif
 
 int main(void) {
+  reciprocal_shape();
   register_parity(".s8",AIR_I8,AIR_ADD); register_parity(".u8",AIR_U8,AIR_ADD);
   register_parity(".s16",AIR_I16,AIR_ADD); register_parity(".u16",AIR_U16,AIR_ADD);
   register_parity(".s32",AIR_I32,AIR_ADD); register_parity(".u32",AIR_U32,AIR_ADD);
@@ -287,6 +346,10 @@ int main(void) {
   const char *width_types[]={"i8","u8","i16","u16","i32","u32","i64","u64"};
   for (unsigned j=0;j<8;j++)
     bounded_word_ops(width_types[j],8u<<(j/2),!(j&1));
+  paired_divrem("i8",8,1); paired_divrem("u8",8,0);
+  paired_divrem("i16",16,1); paired_divrem("u16",16,0);
+  paired_divrem("i32",32,1); paired_divrem("u32",32,0);
+  paired_divrem("i64",64,1); paired_divrem("u64",64,0);
   fuzz("i8",8,1); fuzz("u8",8,0);
   fuzz("i16",16,1); fuzz("u16",16,0);
   fuzz("i32",32,1); fuzz("u32",32,0);
