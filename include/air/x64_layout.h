@@ -570,8 +570,40 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
         if (f->v[i].op == AIR_ARG) last_arg_pos = i + 1;
     }
 
+    /* Long blocks can have many overlapping live ranges. Record which
+       fixed-register clobbers follow each value using a single sweep and
+       reuse the unassigned register array until the forward scan. */
+    int precomputed = b->end - b->start >= 32;
+    if (precomputed) {
+      unsigned call_at = b->end, div_at = b->end, shift_at = b->end;
+      for (unsigned i = b->end; i-- > b->start;) {
+        unsigned end = a->last[i];
+        if (end > b->end) end = b->end;
+        int clobbers = 0;
+        if (call_at < end) clobbers = 1;
+        else {
+          if (div_at < end) clobbers |= 2;
+          if (shift_at < end) clobbers |= 4;
+        }
+        a->reg[i] = clobbers;
+        switch (f->v[i].op) {
+        case AIR_CALL: case AIR_RAW_ASM: case AIR_BOUNDS_CHECK:
+          call_at = i;
+          break;
+        case AIR_UMULHI: case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD:
+          div_at = i;
+          break;
+        case AIR_SHL: case AIR_SHR: case AIR_SAR:
+          shift_at = i;
+          break;
+        default: break;
+        }
+      }
+    }
+
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
+      int clobbers = precomputed ? a->reg[i] : 0;
       a->reg[i] = -1;
       if (a->spill[i] == AIR_FRAME_FOLDED) continue;
       if (!a->last[i] || v->op == AIR_IMM || v->op == AIR_NOP ||
@@ -586,9 +618,10 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
         continue;
 
       /* Check if value crosses a call, raw_asm, or fixed-reg clobber */
-      int crosses_call = 0, crosses_div = 0, crosses_sh = 0;
+      int crosses_call = clobbers & 1, crosses_div = clobbers & 2,
+          crosses_sh = clobbers & 4;
       unsigned end_use = a->last[i];
-      for (unsigned u = i + 1; u < b->end && u < end_use; u++) {
+      for (unsigned u = i + 1; !precomputed && u < b->end && u < end_use; u++) {
         AirOp uop = f->v[u].op;
         if (uop == AIR_CALL || uop == AIR_RAW_ASM || uop == AIR_BOUNDS_CHECK) {
           crosses_call = 1;

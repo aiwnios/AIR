@@ -165,6 +165,41 @@ static void no_thread_side_effect_branch(void) {
 }
 
 #if defined(__linux__) && defined(__x86_64__)
+/* Compare the tiny-block scan and the reverse sweep at the same liveness
+   boundaries. Last use is stored as the consuming instruction index + 1,
+   so the call itself remains a clobber, as does a call before last use. */
+static void x64_call_clobber_boundaries(unsigned count) {
+  unsigned call_at = count - 2;
+  AirValue v[64] = {
+    {.op=AIR_ARG, .type=AIR_I64},
+    IMM(7),
+    {.op=AIR_ADD, .type=AIR_I64, .a=0, .b=1},
+    {.op=AIR_SUB, .type=AIR_I64, .a=0, .b=1},
+    {.op=AIR_XOR, .type=AIR_I64, .a=0, .b=1},
+  };
+  v[call_at-1]=(AirValue){.op=AIR_STORE, .a=0, .b=2, .aux=8};
+  v[call_at]=(AirValue){.op=AIR_CALL, .type=AIR_I64, .a=0};
+  v[call_at+1]=(AirValue){.op=AIR_ADD, .type=AIR_I64, .a=call_at, .b=4};
+  AirBlock b[]={BLOCK(0,count,AIR_RET,call_at+1,0)};
+  uint8_t abi[]={0};
+  AirCall calls[]={{.nargs=1}};
+  AirCallArg args[]={{.val=3}};
+  AirFunction f={
+    .v=v,.nv=count,.block=b,.nb=1,.argc=1,.param_f64=abi,
+    .calls=calls,.ncalls=1,.call_args=args,.ncall_args=1,
+  };
+  AirAllocation a={0};
+  X64Layout layout={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(a.last[2]==call_at && a.last[3]==call_at+1 && a.last[4]==call_at+2);
+  assert(x64_allocate(&f,&a,&layout));
+  assert(a.reg[2]>=0 && a.spill[2]==-1);
+  assert(a.reg[3]==-1 && a.spill[3]>=0);
+  assert(a.reg[4]==-1 && a.spill[4]>=0);
+  free(layout.arg_is_reg); free(layout.arg_loc);
+  release(a);
+}
+
 /* Execute the actual native emitter output from a valid, synthetic function.
    Test both outcomes of a folded branch and values crossing its merge. */
 static void native_execution(unsigned constant) {
@@ -841,6 +876,9 @@ int main(void) {
   reusable_optimizer_scratch();
 #if defined(__linux__) && defined(__x86_64__)
   reusable_x64_arguments();
+  x64_call_clobber_boundaries(31);
+  x64_call_clobber_boundaries(32);
+  x64_call_clobber_boundaries(64);
   indexed_address_plan(0,0);
   indexed_address_plan(1,0);
   indexed_address_plan(0,1);
