@@ -277,6 +277,52 @@ ret 3
     }
     if (width>1) assert.throws(() => cas(1n,0n,1n), WebAssembly.RuntimeError);
   }
+  for (const width of [1, 2, 4, 8]) {
+    const initial = 0xffeeddccbbaa9988n;
+    const mask = (1n << BigInt(8 * width)) - 1n;
+    for (let op=0; op<5; op++) for (const signed of [false,true]) {
+      const {run: rmw, memory} = emit(`air 3
+fn f u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = atomic_rmw u64 0 1 0 ${width+16*op+(signed?256:0)} 0
+ret 2
+`);
+      assert(memory.buffer instanceof SharedArrayBuffer);
+      const data = new DataView(memory.buffer), val=0xfedcbaan;
+      for (let off=0; off<8; off+=width) {
+        data.setBigUint64(0,initial,true);
+        const shift=BigInt(off*8), old=(initial>>shift)&mask;
+        const next=[old+val,old-val,old&val,old|val,old^val][op];
+        const ret=rmw(BigInt(off),val);
+        assert.equal(ret,signed?BigInt.asIntN(8*width,old):BigInt.asIntN(64,old));
+        assert.equal(data.getBigUint64(0,true),
+                     (initial&~(mask<<shift))|((next&mask)<<shift));
+      }
+      if (width>1) assert.throws(() => rmw(1n,1n), WebAssembly.RuntimeError);
+    }
+  }
+  for (let mode=0; mode<8; mode++) {
+    const {run: bit, memory}=emit(`air 3
+fn f u64 u64 i64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg i64 0 0 0 0 1
+2 = bitop u64 0 1 0 ${mode} 0
+ret 2
+`);
+    const data=new Uint8Array(memory.buffer), kind=mode>>1;
+    assert.equal(memory.buffer instanceof SharedArrayBuffer,!!(kind&&(mode&1)));
+    for (const idx of [-13,-1,0,9,71]) for (const old of [0,1]) {
+      const byte=16+(idx>>3), mask=1<<(idx&7);
+      const original=(0xaa&~mask)|(old?mask:0);
+      data.fill(0x5a,0,32); data[byte]=original;
+      assert.equal(bit(16n,BigInt(idx)),BigInt(old));
+      assert.equal(data[byte],[original,original|mask,original&~mask,original^mask][kind]);
+      for(let j=0;j<32;j++) if(j!==byte) assert.equal(data[j],0x5a);
+    }
+  }
   const bad = join(scratch,'unsupported.air');
   writeFileSync(bad, `air 3
 fn f u64

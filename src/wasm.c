@@ -266,6 +266,51 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     put(w,0x50); put(w,0x45); put(w,0xad);
     break;
   }
+  case AIR_ATOMIC_RMW: {
+    const unsigned width=(unsigned)v->aux&15, rmw=((unsigned)v->aux>>4)&15;
+    if (a!=W_I64 || b!=W_I64 || t!=W_I64 || rmw>4 ||
+        (width!=1 && width!=2 && width!=4 && width!=8) || (unsigned)v->aux>0x148)
+      return 0;
+    const unsigned lane=width==8?1:width==1?4:width==2?5:6;
+    const unsigned align=width==8?3:width==1?0:width==2?1:2;
+    address(w,base+v->a,memory64);
+    GET(v->b);
+    put(w,0xfe); uleb(w,0x1e + 7*rmw + lane); uleb(w,align); uleb(w,0);
+    if ((v->aux&256) && width<8) put(w,0xc0+align+2); /* i64.extend{8,16,32}_s */
+    break;
+  }
+  case AIR_BITOP: {
+    const unsigned auxbits=(unsigned)v->aux, kind=auxbits>>1;
+    const int locked=(auxbits&1) && kind;
+    if (a!=W_I64 || b!=W_I64 || t!=W_I64 || kind>3) return 0;
+    /* Use the containing byte as on AIR's RISC targets. The signed
+     * arithmetic shift allows bit indices preceding the base address. */
+    GET(v->a); GET(v->b); iconst(w,0x42,3); put(w,0x87); put(w,0x7c);
+    local(w,0x21,scratch);
+    iconst(w,0x42,1); GET(v->b); iconst(w,0x42,7); put(w,0x83); put(w,0x86);
+    local(w,0x21,scratch+1);
+    address(w,scratch,memory64);
+    if (locked) {
+      local(w,0x20,scratch+1);
+      if (kind==2) { iconst(w,0x42,UINT64_MAX); put(w,0x85); }
+      put(w,0xfe); uleb(w,kind==1?0x37:kind==2?0x30:0x3e); put(w,0); put(w,0);
+    } else {
+      put(w,0x31); put(w,0); put(w,0); /* i64.load8_u */
+      if (kind) {
+        local(w,0x21,base+i); /* save the old byte */
+        address(w,scratch,memory64);
+        local(w,0x20,base+i);
+        local(w,0x20,scratch+1);
+        if (kind==2) { iconst(w,0x42,UINT64_MAX); put(w,0x85); }
+        put(w,kind==1?0x84:kind==2?0x83:0x85);
+        put(w,0x3c); put(w,0); put(w,0); /* i64.store8 */
+        local(w,0x20,base+i);
+      }
+    }
+    local(w,0x20,scratch+1);
+    put(w,0x83); put(w,0x50); put(w,0x45); put(w,0xad);
+    break;
+  }
   case AIR_ATOMIC_CAS: {
     const unsigned op=v->aux==1?0x4c:v->aux==2?0x4d:v->aux==4?0x4e:0x49;
     const unsigned align=v->aux==1?0:v->aux==2?1:v->aux==4?2:3;
@@ -477,14 +522,17 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
   if (!pt) return air_compile_fail(error,"cannot allocate wasm signature",0);
   const char *why="unsupported wasm operation or type";
   unsigned line=0, rt=0;
-  int need_mulhi=0, framed=0, shared=0;
+  unsigned scratch_count=0;
+  int framed=0, shared=0;
   Wasm w={0};
   AirAllocation alloc={0};
   AirRelocs pending={0};
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
-    if (v->op==AIR_UMULHI) need_mulhi=1;
-    if (v->op==AIR_ATOMIC_CAS) shared=1;
+    if (v->op==AIR_UMULHI && !scratch_count) scratch_count=1;
+    if (v->op==AIR_BITOP) scratch_count=2;
+    if (v->op==AIR_ATOMIC_CAS || v->op==AIR_ATOMIC_RMW ||
+        (v->op==AIR_BITOP && (v->aux&1) && (v->aux>>1))) shared=1;
     if (v->op==AIR_FRAME_ADDR) framed=1;
     if (v->op==AIR_CALL) {
       const AirCall *c=&f->calls[v->aux];
@@ -515,7 +563,8 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
       const AirValue *v=&f->v[i];
       int n=air_arity(v->op);
       if ((n>=1 && f->v[v->a].op==AIR_FRAME_ADDR &&
-           ((v->op!=AIR_LOAD && v->op!=AIR_STORE) ||
+           ((v->op!=AIR_LOAD && v->op!=AIR_STORE &&
+             v->op!=AIR_ATOMIC_RMW && v->op!=AIR_ATOMIC_CAS) ||
             !frame_access(f,v->a,(unsigned)v->aux&15))) ||
           (n>=2 && f->v[v->b].op==AIR_FRAME_ADDR) ||
           (n>=3 && f->v[v->c].op==AIR_FRAME_ADDR)) {
@@ -618,12 +667,12 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
   }
   unsigned base=nargs+f->nvars, pc=base+f->nv;
   unsigned scratch=pc+(unsigned)dispatch;
-  unsigned top=framed?scratch+(unsigned)need_mulhi:UINT_MAX;
-  uleb(&w,f->nvars+f->nv+(unsigned)dispatch+(unsigned)need_mulhi+(unsigned)framed);
+  unsigned top=framed?scratch+scratch_count:UINT_MAX;
+  uleb(&w,f->nvars+f->nv+(unsigned)dispatch+scratch_count+(unsigned)framed);
   for (unsigned i=0;i<f->nvars;i++) { put(&w,1); put(&w,wt(f->vars[i].type)); }
   for (unsigned i=0;i<f->nv;i++) { put(&w,1); put(&w,wt(f->v[i].type)); }
   if (dispatch) { put(&w,1); put(&w,W_I32); }
-  if (need_mulhi) { put(&w,1); put(&w,W_I64); }
+  for (unsigned j=0;j<scratch_count;j++) { put(&w,1); put(&w,W_I64); }
   if (framed) { put(&w,1); put(&w,W_I64); leaf_frame(&w,top,(unsigned)f->frame_size); }
   if (dispatch) {
     put(&w,0x03); put(&w,0x40); /* loop with i32 pc, initially zero */
