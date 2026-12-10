@@ -9,6 +9,8 @@
 #include <string.h>
 
 enum { MAX_VALUES = 8192, MAX_BLOCKS = 256, MAX_SLOTS = 64, MAX_ARGS = 32 };
+/* AIR 3 uses explicit numeric blocks and does not use the legacy fixed CFG tables. */
+enum { FULL_MAX_VALUES = 65536, FULL_MAX_BLOCKS = 4096 };
 typedef struct AirTextProgram {
   AirFunction f;
   AirType params[MAX_ARGS], ret;
@@ -270,6 +272,15 @@ static const char *read_program(const char *text, size_t size, Program *p) {
       continue;
     }
     if (!version && n == 2 && word(w[0],"air") && word(w[1],"3")) {
+      AirFunction *f = &p->f;
+      AirValue *values = realloc(f->v, FULL_MAX_VALUES * sizeof *f->v);
+      if (!values) return "out of memory";
+      f->v = values;
+      f->vcap = FULL_MAX_VALUES;
+      AirBlock *blocks = realloc(f->block, FULL_MAX_BLOCKS * sizeof *f->block);
+      if (!blocks) return "out of memory";
+      f->block = blocks;
+      f->bcap = FULL_MAX_BLOCKS;
       version = 3;
       continue;
     }

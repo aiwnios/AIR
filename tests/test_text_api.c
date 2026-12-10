@@ -2,6 +2,7 @@
 #include "air/air.h"
 #include "air/text.h"
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,6 +25,26 @@ static void check(const char *text, size_t size) {
   air_text_free(p);
 }
 
+static void check_large_air3(void) {
+  enum { blocks=1300, values=9, cap=1024*1024 };
+  char *source=malloc(cap);
+  assert(source);
+  size_t len=(size_t)snprintf(source,cap,"air 3\nfn large u64 u64\n");
+  for (unsigned b=0;b<blocks;b++) {
+    len+=(size_t)snprintf(source+len,cap-len,"block %u\n",b);
+    for (unsigned k=0;k<values;k++)
+      len+=(size_t)snprintf(source+len,cap-len,"%u = imm u64 0 0 0 0 %u\n",
+                           b*values+k,k);
+    if (b+1<blocks)
+      len+=(size_t)snprintf(source+len,cap-len,"next\n");
+    else
+      len+=(size_t)snprintf(source+len,cap-len,"ret %u\n",blocks*values-1);
+    assert(len<cap-512);
+  }
+  check(source,len);
+  free(source);
+}
+
 int main(void) {
   static const char legacy[] =
     "air 1\nfn inc i64 i64\nblock 0\n0 = arg 0\n1 = const i64 1\n2 = add 0 1\nret 2";
@@ -31,6 +52,7 @@ int main(void) {
     "air 2\r\n.func .s64 inc(.s64 %x) {\nadd.s64 %x, %x, 1;\nret %x;\n}";
   check(legacy,sizeof legacy-1);
   check(regs,sizeof regs-1);
+  check_large_air3();
   static const char broken[] = "air 2\n.func .s64 f() {\nbra nowhere;\n}\n";
   AirTextError error;
   assert(!air_text_parse(broken,sizeof broken-1,&error));

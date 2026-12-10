@@ -62,35 +62,35 @@ static const char *full_meta(Program *p, int n, char **w) {
         !literal(w[3],AIR_U64,&f->bc_shadow) || !literal(w[4],AIR_U64,&f->bc_fail_fn))
       return "expected bounds BASE SPAN SHADOW FAIL_FN";
   } else if (word(w[0],"callarg")) {
-    if (n != 3 || f->ncall_args == MAX_VALUES || !number(w[1],MAX_VALUES,&a[0]) ||
+    if (n != 3 || f->ncall_args == FULL_MAX_VALUES || !number(w[1],FULL_MAX_VALUES,&a[0]) ||
         !number(w[2],2,&a[1])) return "expected callarg VALUE IS_F64";
-    if (!f->call_args) f->call_args = calloc(MAX_VALUES,sizeof *f->call_args);
+    if (!f->call_args) f->call_args = calloc(FULL_MAX_VALUES,sizeof *f->call_args);
     if (!f->call_args) return "out of memory";
-    f->call_argcap = MAX_VALUES;
+    f->call_argcap = FULL_MAX_VALUES;
     f->call_args[f->ncall_args++] = (AirCallArg){a[0],(uint8_t)a[1]};
   } else if (word(w[0],"call")) {
     int idx, imm;
-    if (n != 11 || f->ncalls == MAX_VALUES) return "wrong call metadata field count or limit";
+    if (n != 11 || f->ncalls == FULL_MAX_VALUES) return "wrong call metadata field count or limit";
     for (int i=1;i<=7;i++)
-      if (!number(w[i],i <= 2 ? MAX_VALUES+1 : 2,&a[i-1])) return "invalid call metadata";
+      if (!number(w[i],i <= 2 ? FULL_MAX_VALUES+1 : 2,&a[i-1])) return "invalid call metadata";
     if (!signed_aux(w[8],&idx) || idx < -1 || !signed_aux(w[9],&imm) ||
-        imm < 0 || imm > 255 || !number(w[10],MAX_VALUES,&a[7]))
+        imm < 0 || imm > 255 || !number(w[10],FULL_MAX_VALUES,&a[7]))
       return "invalid call relocation or vararg metadata";
-    if (!f->calls) f->calls = calloc(MAX_VALUES,sizeof *f->calls);
+    if (!f->calls) f->calls = calloc(FULL_MAX_VALUES,sizeof *f->calls);
     if (!f->calls) return "out of memory";
-    f->callcap = MAX_VALUES;
+    f->callcap = FULL_MAX_VALUES;
     f->calls[f->ncalls++] = (AirCall){
       .arg_start=a[0],.nargs=a[1],.ret_f64=a[2],.is_vararg=a[3],
       .is_short=a[4],.has_vargc_val=a[5],.frame_read_only=a[6],
       .short_data_idx=idx,.vargc_imm=imm,.vargc_val=a[7]};
   } else if (word(w[0],"raw")) {
-    if (n != 4 || f->nasms == MAX_VALUES || !number(w[2],MAX_VALUES,&a[0]) ||
-        !number(w[3],MAX_VALUES,&a[1])) return "expected raw HEX RELOC_START NRELOCS";
+    if (n != 4 || f->nasms == FULL_MAX_VALUES || !number(w[2],FULL_MAX_VALUES,&a[0]) ||
+        !number(w[3],FULL_MAX_VALUES,&a[1])) return "expected raw HEX RELOC_START NRELOCS";
     size_t len = word(w[1],"-") ? 0 : strlen(w[1]);
     if (len & 1) return "raw needs pairs of hex digits";
-    if (!f->asms) f->asms = calloc(MAX_VALUES,sizeof *f->asms);
+    if (!f->asms) f->asms = calloc(FULL_MAX_VALUES,sizeof *f->asms);
     if (!f->asms) return "out of memory";
-    f->asmcap = MAX_VALUES;
+    f->asmcap = FULL_MAX_VALUES;
     uint8_t *bytes = malloc(len/2 + 1);
     if (!bytes) return "out of memory";
     for (size_t i=0;i<len;i+=2) {
@@ -125,7 +125,7 @@ static const char *full_statement(Program *p, int n, char **w) {
   }
   if (word(w[0],"block")) {
     unsigned id;
-    if (n != 2 || (f->nb && !p->sealed) || !number(w[1],MAX_BLOCKS,&id) || id != f->nb)
+    if (n != 2 || (f->nb && !p->sealed) || !number(w[1],FULL_MAX_BLOCKS,&id) || id != f->nb)
       return "expected next block number";
     f->block[f->nb++] = (AirBlock){.start=f->nv,.line=(int)p->line};
     p->sealed = 0;
@@ -140,7 +140,7 @@ static const char *full_statement(Program *p, int n, char **w) {
     int value = exit == AIR_RET || exit == AIR_JNZ || exit == AIR_JMPI;
     int target = exit == AIR_JMP || exit == AIR_JNZ;
     if (n != 1+value+target || (value && !operand(p,w[1],&b->result)) ||
-        (target && !number(w[1+value],MAX_BLOCKS,&b->target))) return "bad terminator operands";
+        (target && !number(w[1+value],FULL_MAX_BLOCKS,&b->target))) return "bad terminator operands";
     b->exit = (AirExit)exit;
     b->end = f->nv;
     p->sealed = 1;
@@ -148,9 +148,9 @@ static const char *full_statement(Program *p, int n, char **w) {
   }
   unsigned id;
   AirValue v = {.line=(int)p->line};
-  if (n != 9 || !number(w[0],MAX_VALUES,&id) || id != f->nv ||
-      !word(w[1],"=") || !full_type(w[3],&v.type) || !number(w[4],MAX_VALUES,&v.a) ||
-      !number(w[5],MAX_VALUES,&v.b) || !number(w[6],MAX_VALUES,&v.c) ||
+  if (n != 9 || !number(w[0],FULL_MAX_VALUES,&id) || id != f->nv ||
+      !word(w[1],"=") || !full_type(w[3],&v.type) || !number(w[4],FULL_MAX_VALUES,&v.a) ||
+      !number(w[5],FULL_MAX_VALUES,&v.b) || !number(w[6],FULL_MAX_VALUES,&v.c) ||
       !signed_aux(w[7],&v.aux) ||
       !literal(w[8],*w[8]=='-' ? AIR_I64 : AIR_U64,&v.imm))
     return "expected ID = OPCODE TYPE A B C AUX IMM";
