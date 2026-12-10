@@ -185,3 +185,18 @@ their existing target behavior. Native embedders using the emitters directly
 can call `air_lower_integers_owned` from `air/integer_lowering.h` before
 the non-growing optimizer. The library compile entry points do this lowering
 automatically without taking ownership of caller-owned buffers.
+
+### Bounded CFG and dominator tree
+
+For up to 64 reachable blocks (and at most 64 blocks total), the analysis
+keeps immediate dominators as a compact parent column. Inspired by
+[Apter-style indexed trees](https://github.com/tlack/atree), it builds a second
+column of root-path masks in reverse postorder. The deepest common dominator
+is the highest bit common to all forward predecessor paths. Backedge
+validation needs one bit test, and the path column reuses the DFS work buffer.
+The CFG itself is still a graph; this is only its dominator tree.
+
+RISC frame-slot promotion only needs to know whether a reachable loop might
+exist. It uses a cycle-only DFS that stops at the first backedge and stays
+conservative for large CFGs, raw assembly, or unknown successors. LICM
+continues to use the full dominator and natural-loop analysis.

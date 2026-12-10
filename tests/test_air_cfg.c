@@ -71,14 +71,18 @@ static void check_unsupported(void) {
   };
   AirFunction f = { .block = blocks, .nb = 3 };
   AirCfg cfg;
-  assert(!air_cfg_analyze(&f, &cfg)); /* Two entries to a cycle. */
+  assert(!air_cfg_analyze(&f, &cfg));
+  assert(air_cfg_maybe_has_loop(&f)); /* Two entries to a cycle. */
   blocks[2].exit = AIR_JMPI;
   assert(!air_cfg_analyze(&f, &cfg));
+  assert(air_cfg_maybe_has_loop(&f));
   blocks[2].exit = AIR_NEXT;
-  assert(!air_cfg_analyze(&f, &cfg)); /* Missing fallthrough block. */
+  assert(!air_cfg_analyze(&f, &cfg));
+  assert(air_cfg_maybe_has_loop(&f)); /* Missing fallthrough block. */
   blocks[2].exit = AIR_RET;
   f.nasms = 1;
   assert(!air_cfg_analyze(&f, &cfg));
+  assert(air_cfg_maybe_has_loop(&f));
 }
 
 static void check_bound(void) {
@@ -94,6 +98,7 @@ static void check_bound(void) {
   assert(cfg.members[last - 1] == (BIT(last) | BIT(last - 1)));
   f.nb++;
   assert(!air_cfg_analyze(&f, &cfg));
+  assert(air_cfg_maybe_has_loop(&f));
 }
 
 /* One invariant multiply, one loop-carried variable, and a loop exit.
@@ -265,12 +270,111 @@ static void check_licm_frame_call(int mode, int trusted) {
   free(a.last); free(a.reg); free(a.spill); free(f.v); free(f.vars);
 }
 
+/* Fixed point over physical block IDs, independent of DFS/RPO and the
+ * production dominator tree. Removing dominance backedges from a reducible
+ * graph must leave a DAG, so also check that the analysis declines correctly. */
+static void check_cfg_against_oracle(const AirFunction *f) {
+  uint64_t succ[64], pred[64]={0}, dom[64], loop[64]={0};
+  uint64_t seen=1, work=1, headers=0;
+  while (work) {
+    unsigned k=air_cfg_take(&work);
+    assert(air_cfg_successors(f,k,&succ[k]));
+    uint64_t edges=succ[k];
+    while (edges) {
+      unsigned v=air_cfg_take(&edges);
+      pred[v]|=BIT(k);
+      if (!(seen&BIT(v))) work|=BIT(v);
+      seen|=BIT(v);
+    }
+  }
+  for (unsigned k=0;k<f->nb;k++) dom[k]=k&&((seen&BIT(k))!=0)?seen:BIT(0);
+  int changed;
+  do {
+    changed=0;
+    for (unsigned k=1;k<f->nb;k++) if (seen&BIT(k)) {
+      uint64_t parents=pred[k], next=seen;
+      while (parents) next&=dom[air_cfg_take(&parents)];
+      next|=BIT(k);
+      changed|=next!=dom[k];
+      dom[k]=next;
+    }
+  } while (changed);
+  uint64_t forward[64]={0};
+  for (unsigned k=0;k<f->nb;k++) if (seen&BIT(k)) {
+    uint64_t edges=succ[k];
+    while (edges) {
+      unsigned dst=air_cfg_take(&edges);
+      if (dom[k]&BIT(dst)) {
+        headers|=BIT(dst);
+        loop[dst]|=BIT(k)|BIT(dst);
+      } else {
+        forward[dst]|=BIT(k);
+      }
+    }
+  }
+  uint64_t dag=seen;
+  do {
+    changed=0;
+    for (unsigned k=0;k<f->nb;k++)
+      if ((dag&BIT(k)) && !(forward[k]&dag)) {
+        dag&=~BIT(k);
+        changed=1;
+      }
+  } while (changed);
+  AirCfg cfg;
+  assert(air_cfg_analyze(f,&cfg)==!dag);
+  assert(air_cfg_maybe_has_loop(f)==(dag!=0 || headers!=0));
+  if (dag) return;
+  assert(cfg.headers==headers && cfg.reachable==seen);
+  for (unsigned k=0;k<f->nb;k++) {
+    assert(air_cfg_dominator_chain(&cfg,k)==((seen&BIT(k))?dom[k]:0));
+    if (k && (seen&BIT(k))) {
+      unsigned p=cfg.idom[k];
+      assert(p<f->nb && (dom[k]&~BIT(k))==dom[p]);
+    }
+    if (headers&BIT(k)) {
+      uint64_t prev;
+      do {
+        prev=loop[k];
+        for (unsigned m=0;m<f->nb;m++)
+          if (m!=k && (prev&BIT(m))) loop[k]|=pred[m];
+      } while (prev!=loop[k]);
+    }
+    assert(cfg.members[k]==loop[k]);
+  }
+}
+
+static uint32_t cfg_seed=UINT32_C(0xe14afd51);
+static uint32_t cfg_step(void) {
+  cfg_seed^=cfg_seed<<13; cfg_seed^=cfg_seed>>17; cfg_seed^=cfg_seed<<5;
+  return cfg_seed;
+}
+
+static void check_random_cfgs(void) {
+  AirBlock blocks[64];
+  AirFunction f={.block=blocks};
+  for (unsigned i=0;i<12000;i++) {
+    f.nb=1+cfg_step()%64;
+    for (unsigned k=0;k<f.nb;k++) {
+      unsigned sel=cfg_step()%8;
+      AirExit exit=sel<4?AIR_NEXT:sel<6?AIR_JNZ:sel<7?AIR_JMP:AIR_RET;
+      if (k+1==f.nb && (exit==AIR_NEXT || exit==AIR_JNZ)) exit=AIR_JMP;
+      unsigned target=cfg_step()%f.nb;
+      if (i%2 && k+1<f.nb && (exit==AIR_JMP || exit==AIR_JNZ))
+        target=k+1+target%(f.nb-k-1);
+      blocks[k]=(AirBlock){.exit=exit,.target=target};
+    }
+    check_cfg_against_oracle(&f);
+  }
+}
+
 int main(void) {
   check_diamond();
   check_nested_loops();
   check_layout_order();
   check_unsupported();
   check_bound();
+  check_random_cfgs();
   for (int i = 0; i != 4; i++) check_licm(i);
   for (int i = 0; i != 7; i++) check_licm_frame(i);
   check_licm_call();

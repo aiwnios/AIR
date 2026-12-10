@@ -1,8 +1,9 @@
 /* On-demand control-flow facts for small AIR functions. */
 #pragma once
 #include "block_ir.h"
+#include "index_tree64.h"
 
-enum { AIR_CFG_MAX_BLOCKS = 64, AIR_CFG_NO_BLOCK = UINT8_MAX };
+enum { AIR_CFG_MAX_BLOCKS = AIR_INDEX_TREE_CAPACITY, AIR_CFG_NO_BLOCK = UINT8_MAX };
 
 typedef struct {
   uint64_t reachable;
@@ -49,16 +50,6 @@ static inline int air_cfg_successors(const AirFunction *f, unsigned k,
   }
 }
 
-static inline unsigned air_cfg_intersect(const AirCfg *cfg,
-                                         const uint8_t *order,
-                                         unsigned a, unsigned b) {
-  while (a != b) {
-    if (order[a] > order[b]) a = cfg->idom[a];
-    else b = cfg->idom[b];
-  }
-  return a;
-}
-
 /* Query only after a successful analysis. Unreachable blocks have no chain. */
 static inline uint64_t air_cfg_dominator_chain(const AirCfg *cfg, unsigned k) {
   if (k >= AIR_CFG_MAX_BLOCKS || !(cfg->reachable & air_cfg_bit(k))) return 0;
@@ -70,6 +61,34 @@ static inline uint64_t air_cfg_dominator_chain(const AirCfg *cfg, unsigned k) {
   return chain;
 }
 
+/* A cheap gate for clients that only need to rule out reachable loops.
+ * Like the conservative full-analysis policy, unknown control flow means
+ * "maybe cyclic". Bail out on the first edge to an active DFS ancestor. */
+static inline int air_cfg_maybe_has_loop(const AirFunction *f) {
+  if (!f->nb || f->nb > AIR_CFG_MAX_BLOCKS || f->nasms) return 1;
+  uint64_t pending[AIR_CFG_MAX_BLOCKS], active=1, seen=1;
+  uint8_t node[AIR_CFG_MAX_BLOCKS]={0};
+  unsigned depth=1;
+  if (!air_cfg_successors(f,0,&pending[0])) return 1;
+  while (depth) {
+    unsigned top=depth-1;
+    if (!pending[top]) {
+      active &= ~air_cfg_bit(node[top]);
+      depth--;
+      continue;
+    }
+    unsigned dst=air_cfg_take(&pending[top]);
+    uint64_t bit=air_cfg_bit(dst);
+    if (active&bit) return 1;
+    if (seen&bit) continue;
+    if (!air_cfg_successors(f,dst,&pending[depth])) return 1;
+    seen |= bit;
+    active |= bit;
+    node[depth++]=dst;
+  }
+  return 0;
+}
+
 /* Return true only when all facts are available. Unreachable blocks have no
  * idom and never contribute predecessors or loop members. Raw assembly can
  * contain control flow outside AIR, so decline any function containing it. */
@@ -77,23 +96,27 @@ static inline int air_cfg_analyze(const AirFunction *f, AirCfg *cfg) {
   cfg->reachable = cfg->headers = 0;
   if (!f->nb || f->nb > AIR_CFG_MAX_BLOCKS || f->nasms) return 0;
 
-  uint64_t pred[AIR_CFG_MAX_BLOCKS] = {0}, pending[AIR_CFG_MAX_BLOCKS];
+  uint64_t pred[AIR_CFG_MAX_BLOCKS] = {0};
+  union {
+    uint64_t pending[AIR_CFG_MAX_BLOCKS];
+    AirIndexTree64 tree;
+  } scratch;
   uint8_t stack[AIR_CFG_MAX_BLOCKS] = {0}, rpo[AIR_CFG_MAX_BLOCKS];
   uint8_t order[AIR_CFG_MAX_BLOCKS];
   unsigned depth = 1, first = f->nb;
   uint64_t seen = 1;
-  if (!air_cfg_successors(f, 0, &pending[0])) return 0;
+  if (!air_cfg_successors(f, 0, &scratch.pending[0])) return 0;
   while (depth) {
     unsigned k = stack[depth - 1];
-    if (!pending[depth - 1]) {
+    if (!scratch.pending[depth - 1]) {
       rpo[--first] = k;
       depth--;
       continue;
     }
-    unsigned target = air_cfg_take(&pending[depth - 1]);
+    unsigned target = air_cfg_take(&scratch.pending[depth - 1]);
     pred[target] |= air_cfg_bit(k);
     if (seen & air_cfg_bit(target)) continue;
-    if (!air_cfg_successors(f, target, &pending[depth])) return 0;
+    if (!air_cfg_successors(f, target, &scratch.pending[depth])) return 0;
     seen |= air_cfg_bit(target);
     stack[depth++] = target;
   }
@@ -101,43 +124,50 @@ static inline int air_cfg_analyze(const AirFunction *f, AirCfg *cfg) {
   for (unsigned i = first; i < f->nb; i++) order[rpo[i]] = i;
   memset(cfg->idom, AIR_CFG_NO_BLOCK, sizeof cfg->idom);
   cfg->idom[0] = 0;
+  AirIndexTree64 *tree=&scratch.tree;
+  air_index_tree_root(tree, first);
   /* First compute exact dominators in the DAG of RPO-forward edges.
    * The DFS tree keeps every reachable node connected in this DAG. If each
    * removed edge targets a dominator of its source (checked below), adding it
    * back cannot invalidate any dominance fact: its source already satisfies
    * every dominance requirement at the target. Otherwise decline the CFG.
    * This avoids repeated fixed-point sweeps on valid reducible graphs. */
+  uint64_t processed = 1;
   for (unsigned i = first + 1; i < f->nb; i++) {
-    unsigned k = rpo[i], dom = AIR_CFG_NO_BLOCK;
-    uint64_t incoming = pred[k];
-    while (incoming) {
-      unsigned p = air_cfg_take(&incoming);
-      if (order[p] >= i) continue;
-      dom = dom == AIR_CFG_NO_BLOCK ? p : air_cfg_intersect(cfg, order, dom, p);
+    unsigned k = rpo[i];
+    uint64_t incoming = pred[k] & processed;
+    if (!incoming) return 0; /* DFS must leave a forward predecessor. */
+    unsigned dom = order[air_cfg_take(&incoming)];
+    if (incoming) {
+      uint64_t common = tree->path[dom];
+      do {
+        unsigned p = order[air_cfg_take(&incoming)];
+        common &= tree->path[p];
+      } while (incoming);
+      dom = air_index_tree_lca(common);
     }
-    if (dom == AIR_CFG_NO_BLOCK) return 0;
-    cfg->idom[k] = dom;
+    cfg->idom[k] = rpo[dom];
+    air_index_tree_append(tree, i, dom);
+    processed |= air_cfg_bit(k);
   }
 
   uint64_t headers = 0;
   memset(cfg->members, 0, sizeof cfg->members);
   memset(cfg->entry_pred, AIR_CFG_NO_BLOCK, sizeof cfg->entry_pred);
   cfg->dedicated_preheaders = 0;
+  processed = 0;
   for (unsigned i = first; i < f->nb; i++) {
     unsigned header = rpo[i];
-    uint64_t latches = 0, incoming = pred[header];
+    uint64_t head = air_cfg_bit(header);
+    uint64_t latches = pred[header] & ~processed;
+    processed |= head;
+    if (!latches) continue;
+    uint64_t incoming = latches;
     while (incoming) {
       unsigned p = air_cfg_take(&incoming);
-      /* Edges back in DFS reverse postorder must go to a dominator.
-       * A back edge to a different entry makes the graph irreducible. */
-      if (order[p] < i) continue;
-      unsigned dom = p;
-      while (order[dom] > i) dom = cfg->idom[dom];
-      if (dom != header) return 0;
-      latches |= air_cfg_bit(p);
+      /* A back edge to a different entry makes the graph irreducible. */
+      if (!(tree->path[order[p]] & air_index_tree_bit(i))) return 0;
     }
-    if (!latches) continue;
-    uint64_t head = air_cfg_bit(header);
     uint64_t members = latches | head;
     uint64_t work = latches & ~head;
     while (work) {

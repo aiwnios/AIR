@@ -84,8 +84,7 @@ static int risc_clobbers(AirOp op) {
 /* Keep CFG scratch off the stack on the fast path. When analysis declines
  * the graph, the caller's lexical edge check remains the promotion heuristic. */
 static __attribute__((noinline)) int risc_cfg_allows_promotion(const AirFunction *f) {
-  AirCfg cfg;
-  return !air_cfg_analyze(f, &cfg) || cfg.headers;
+  return air_cfg_maybe_has_loop(f);
 }
 
 /* Both banks used here are callee-saved. Only RV64 enables promotion
