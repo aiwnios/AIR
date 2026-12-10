@@ -412,6 +412,16 @@ static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
   }
 }
 
+/* Start with register-only integer calls, no pins/varargs/stack args.
+ * The emitter has a parallel move path for exactly this subset. */
+static inline int x64_parallel_call_ok(const AirFunction *f, const AirCall *c) {
+  if (f->npins || f->nasms || c->is_vararg || c->nargs > (sizeof x64_int_args / sizeof *x64_int_args))
+    return 0;
+  for (unsigned j = 0; j < c->nargs; j++)
+    if (f->call_args[c->arg_start + j].is_f64) return 0;
+  return 1;
+}
+
 static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
                                   X64Layout *L, X64ArgScratch *scratch) {
   memset(L, 0, sizeof *L);
@@ -580,19 +590,25 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
     int precomputed = b->end - b->start >= 32;
     if (precomputed) {
       unsigned call_at = b->end, div_at = b->end, shift_at = b->end;
+      int call_parallel = 0;
       for (unsigned i = b->end; i-- > b->start;) {
         unsigned end = a->last[i];
         if (end > b->end) end = b->end;
         int clobbers = 0;
-        if (call_at < end) clobbers = 1;
+        if (call_at < end && !(call_parallel && call_at + 1 == a->last[i])) clobbers = 1;
         else {
           if (div_at < end) clobbers |= 2;
           if (shift_at < end) clobbers |= 4;
         }
         a->reg[i] = clobbers;
         switch (f->v[i].op) {
-        case AIR_CALL: case AIR_RAW_ASM: case AIR_BOUNDS_CHECK:
+        case AIR_CALL:
           call_at = i;
+          call_parallel = x64_parallel_call_ok(f, &f->calls[f->v[i].aux]);
+          break;
+        case AIR_RAW_ASM: case AIR_BOUNDS_CHECK:
+          call_at = i;
+          call_parallel = 0;
           break;
         case AIR_UMULHI: case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD:
           div_at = i;
@@ -628,8 +644,11 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
       for (unsigned u = i + 1; !precomputed && u < b->end && u < end_use; u++) {
         AirOp uop = f->v[u].op;
         if (uop == AIR_CALL || uop == AIR_RAW_ASM || uop == AIR_BOUNDS_CHECK) {
-          crosses_call = 1;
-          break;
+          if (!(uop == AIR_CALL && u + 1 == end_use &&
+                x64_parallel_call_ok(f, &f->calls[f->v[u].aux]))) {
+            crosses_call = 1;
+            break;
+          }
         }
         if (uop == AIR_UMULHI || uop == AIR_SDIV || uop == AIR_UDIV ||
             uop == AIR_SMOD || uop == AIR_UMOD)
@@ -1112,6 +1131,57 @@ static int x64_emit_switch(X64Stream *s, const AirFunction *f, const AirBlock *b
   for (unsigned i = 0, j = 0; i < p.span; i++) {
     unsigned dst = air_switch_table_target(c, sw->count, &j, p.first + i, dft);
     x64_put(s, offs ? (uint32_t)((int64_t)offs[dst] - table) : 0, 4);
+  }
+  return !s->failed;
+}
+
+/* Read an indirect target before touching argument registers. Topologically
+ * emit register moves; each cycle needs only one reserved scratch register.
+ * Immediates and spills cannot be sources of destructive parallel moves. */
+static int x64_parallel_call(X64Stream *s, const AirFunction *f,
+                             const AirAllocation *a, const X64Layout *l,
+                             const AirValue *v, const AirCall *c, AirOffsets *off) {
+  if (!c->is_short) {
+    unsigned src = x64_read_gpr(s, f, a, l, v->a, l->tmp1);
+    if (src != l->tmp1) x64_mov(s, l->tmp1, src);
+  }
+  int source[(sizeof x64_int_args / sizeof *x64_int_args)];
+  unsigned pending = 0;
+  for (unsigned j = 0; j < c->nargs; j++) {
+    unsigned id = f->call_args[c->arg_start + j].val;
+    source[j] = a->reg[id];
+    if (source[j] >= 0 && source[j] != x64_int_args[j]) pending |= 1u << j;
+  }
+  while (pending) {
+    unsigned needed = 0;
+    for (unsigned j = 0; j < c->nargs; j++)
+      if (pending & (1u << j)) needed |= 1u << source[j];
+    unsigned before = pending;
+    for (unsigned j = 0; j < c->nargs; j++) {
+      unsigned dst = (unsigned)x64_int_args[j];
+      if ((pending & (1u << j)) && !(needed & (1u << dst))) {
+        x64_mov(s, dst, (unsigned)source[j]);
+        pending &= ~(1u << j);
+      }
+    }
+    if (pending == before) {
+      unsigned dst = (unsigned)x64_int_args[(unsigned)__builtin_ctz(pending)];
+      x64_mov(s, l->tmp2, dst);
+      for (unsigned j = 0; j < c->nargs; j++)
+        if ((pending & (1u << j)) && source[j] == (int)dst) source[j] = (int)l->tmp2;
+    }
+  }
+  for (unsigned j = 0; j < c->nargs; j++) {
+    if (source[j] >= 0) continue;
+    unsigned id = f->call_args[c->arg_start + j].val;
+    unsigned dst = (unsigned)x64_int_args[j], src = x64_read_gpr(s, f, a, l, id, dst);
+    if (src != dst) x64_mov(s, dst, src);
+  }
+  if (!c->is_short) {
+    x64_call_reg(s, l->tmp1);
+  } else {
+    unsigned site = x64_call_rel32(s);
+    if (!x64_record_blob_ref(off, site, c->short_data_idx, 0, 2)) return 0;
   }
   return !s->failed;
 }
@@ -1845,6 +1915,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_CALL: {
         const AirCall *c = &f->calls[v->aux];
+        if (x64_parallel_call_ok(f, c)) {
+          if (!x64_parallel_call(s, f, a, L, v, c, off)) return 0;
+          if (c->ret_f64) x64_store_result_xmm(s, a, L, i, 0);
+          else x64_store_result_gpr(s, a, L, i, 0);
+          break;
+        }
         if (!x64_ensure(s, 256 + c->nargs * 32)) { return 0; }
         /* 1. Store stack arguments first (from spill/imm/regs before clobbering arg regs). */
 #if AIR_X64_WIN64

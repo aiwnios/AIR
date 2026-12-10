@@ -167,7 +167,7 @@ static void no_thread_side_effect_branch(void) {
 #if defined(__linux__) && defined(__x86_64__)
 /* Compare the tiny-block scan and the reverse sweep at the same liveness
    boundaries. Last use is stored as the consuming instruction index + 1,
-   so the call itself remains a clobber, as does a call before last use. */
+   so a value consumed at the call is not live across it. */
 static void x64_call_clobber_boundaries(unsigned count) {
   unsigned call_at = count - 2;
   AirValue v[64] = {
@@ -194,7 +194,7 @@ static void x64_call_clobber_boundaries(unsigned count) {
   assert(a.last[2]==call_at && a.last[3]==call_at+1 && a.last[4]==call_at+2);
   assert(x64_allocate(&f,&a,&layout));
   assert(a.reg[2]>=0 && a.spill[2]==-1);
-  assert(a.reg[3]==-1 && a.spill[3]>=0);
+  assert(a.reg[3]>=0 && a.spill[3]==-1);
   assert(a.reg[4]==-1 && a.spill[4]>=0);
   free(layout.arg_is_reg); free(layout.arg_loc);
   release(a);
