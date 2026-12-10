@@ -136,6 +136,16 @@ enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u };
 
 /* Cover a comparison with whole vector reads. The last vector may overlap
  * its predecessor; repeated bits do not affect OR-of-differences. */
+/*@ requires width == 16 || width == 32;
+    requires width <= size <= 128;
+    requires (integer)chunk * width < size;
+    assigns \nothing;
+    ensures 0 <= \result <= size - width;
+    ensures \result == \min((integer)chunk * width,size - width);
+    ensures (integer)(chunk+1) * width >= size ==> \result + width == size;
+    ensures \forall integer byte; (integer)chunk * width <= byte < (integer)(chunk+1) * width &&
+             byte < size ==> \result <= byte < \result + width;
+*/
 static inline unsigned air_cmp_chunk(unsigned chunk, unsigned size, unsigned width) {
   unsigned offset = chunk * width;
   return offset < size - width ? offset : size - width;

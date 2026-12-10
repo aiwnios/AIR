@@ -71,6 +71,23 @@ static int air_reload_private_frame(const AirFunction *f) {
   return 1;
 }
 
+/*@ predicate air_valid_reload_width(integer w) = w == 1 || w == 2 || w == 4 || w == 8;
+    predicate air_exists_reload_range(AirFunction *f,integer off,integer w,integer extended) =
+      (-((integer)f->frame_size) <= off && off + w <= 0) ||
+      (extended != 0 && 16 <= off <= f->neg_span &&
+       off + w <= (integer)f->neg_span + 8);
+*/
+/*@ requires \valid_read(f) && \valid_read(v) && \valid(offset);
+    requires \valid_read(f->v + v->a);
+    requires \separated(offset, f, v, f->v + v->a);
+    assigns *offset;
+    ensures \result == 0 || \result == ((unsigned)v->aux & 15u);
+    ensures \result != 0 <==> f->v[v->a].op == AIR_FRAME_ADDR &&
+             air_valid_reload_width((unsigned)v->aux & 15u) &&
+             air_exists_reload_range(f,(int64_t)f->v[v->a].imm,((unsigned)v->aux & 15u),extended);
+    ensures \result != 0 ==> *offset == (int64_t)f->v[v->a].imm;
+    ensures \result == 0 ==> *offset == \old(*offset);
+*/
 static unsigned air_reload_range(const AirFunction *f, const AirValue *v,
                                  int64_t *offset, int extended) {
   const AirValue *base=&f->v[v->a];

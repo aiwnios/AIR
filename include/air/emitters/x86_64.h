@@ -22,14 +22,26 @@ typedef struct {
   int unsupported;
 } X64Stream;
 
-/*@ requires \valid(s);
-    requires s->cap <= AIR_MAX_BYTES;
-    requires \valid(s->bytes + (0 .. s->cap - 1));
-    assigns s->failed, s->len, s->bytes[0 .. s->cap - 1];
-    ensures s->len == \old(s->len) || s->len == \old(s->len) + width;
-    ensures !s->failed ==> s->len <= s->cap;
-    ensures \old(s->len) > s->cap || width > 8 ||
-            width > s->cap - \old(s->len) ==> s->failed;
+/*@ predicate x64_stream_storage(X64Stream *s) =
+      \valid(s) && s->cap <= AIR_MAX_BYTES &&
+      \valid(s->bytes + (0 .. s->cap - 1)) &&
+      \separated(s, s->bytes + (0 .. s->cap - 1));
+
+    predicate x64_put_fits(X64Stream *s, integer width) =
+      !s->failed && 0 <= width <= 8 && (integer)s->len + width <= s->cap;
+*/
+/*@ requires x64_stream_storage(s);
+    behavior emits:
+      assumes x64_put_fits(s, width);
+      assigns s->len, s->bytes[s->len .. s->len + width - 1];
+      ensures !s->failed;
+      ensures s->len == \old(s->len) + width;
+    behavior rejects:
+      assumes !x64_put_fits(s, width);
+      assigns s->failed;
+      ensures s->failed == 1;
+    complete behaviors;
+    disjoint behaviors;
 */
 static void x64_put(X64Stream *s, uint64_t bits, unsigned width) {
   unsigned start = s->len;

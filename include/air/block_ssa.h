@@ -113,6 +113,26 @@ static int air_ssa_names(const AirSsaEdges *g, const AirFunction *f,
   return 1;
 }
 
+/*@ predicate air_ssa_same_value(AirSsaFact a, AirSsaFact b) =
+      a.imm == b.imm && a.type == b.type && a.root == b.root && a.aux == b.aux;
+*/
+/*@ assigns \nothing;
+    behavior pending_left:
+      assumes a.kind == AIR_SSA_PENDING;
+      ensures \result.kind == b.kind && air_ssa_same_value(\result,b);
+    behavior pending_right:
+      assumes a.kind != AIR_SSA_PENDING && b.kind == AIR_SSA_PENDING;
+      ensures \result.kind == a.kind && air_ssa_same_value(\result,a);
+    behavior agreed:
+      assumes a.kind == AIR_SSA_KNOWN && b.kind == AIR_SSA_KNOWN && air_ssa_same_value(a,b);
+      ensures \result.kind == AIR_SSA_KNOWN && air_ssa_same_value(\result,a);
+    behavior disagreed:
+      assumes a.kind != AIR_SSA_PENDING && b.kind != AIR_SSA_PENDING;
+      assumes !(a.kind == AIR_SSA_KNOWN && b.kind == AIR_SSA_KNOWN && air_ssa_same_value(a,b));
+      ensures \result.kind == AIR_SSA_VARYING;
+    complete behaviors;
+    disjoint behaviors;
+*/
 static AirSsaFact air_ssa_meet(AirSsaFact a, AirSsaFact b) {
   if (a.kind == AIR_SSA_PENDING) return b;
   if (b.kind == AIR_SSA_PENDING) return a;
