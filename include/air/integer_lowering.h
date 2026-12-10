@@ -369,6 +369,67 @@ static void air_plan_remainder_uses(const AirFunction *f, unsigned *uses) {
   }
 }
 
+/* Narrow the result of a modular op only when its sole observer is an
+ * ordinary integer store which discards the high bits. Keep promoted
+ * widths on returned, compared, divided, shifted, passed, and reused
+ * expressions. These are value widths, not changes to memory accesses. */
+static inline AirType air_store_integer_width(int aux) {
+  switch (aux) {
+  case 1: return AIR_U8;
+  case 2: return AIR_U16;
+  case 4: return AIR_U32;
+  default: return AIR_I64;
+  }
+}
+static inline int air_narrow_store_candidate(const AirFunction *f,
+                                               const AirValue *v) {
+  if (v->op!=AIR_STORE || air_store_integer_width(v->aux)==AIR_I64) return 0;
+  const AirValue *value=&f->v[v->b];
+  if (value->type!=AIR_I64 && value->type!=AIR_U64) return 0;
+  switch (value->op) {
+  case AIR_ADD: case AIR_SUB: case AIR_MUL:
+  case AIR_AND: case AIR_OR: case AIR_XOR: return 1;
+  default: return 0;
+  }
+}
+/* Precondition: air_valid(f). The allocation is best-effort; failing to
+ * find/prove a narrow value leaves the input unchanged. */
+static unsigned air_narrow_store_values(AirFunction *f) {
+  if (f->nasms || f->npins) return 0;
+  unsigned hit=0;
+  while (hit<f->nv && !air_narrow_store_candidate(f,&f->v[hit])) hit++;
+  if (hit==f->nv) return 0;
+  uint8_t *demand=calloc(f->nv,1);
+  if (!demand) return 0;
+  for (unsigned i=0;i<f->nv;i++) {
+    const AirValue *v=&f->v[i];
+    int arity=air_arity(v->op);
+    if (arity>=1) demand[v->a]=UINT8_MAX;
+    if (arity>=2) {
+      if (!demand[v->b] && air_narrow_store_candidate(f,v))
+        demand[v->b]=(uint8_t)v->aux;
+      else demand[v->b]=UINT8_MAX;
+    }
+    if (arity==3) demand[v->c]=UINT8_MAX;
+    if (v->op==AIR_CALL) {
+      const AirCall *call=&f->calls[v->aux];
+      if (!call->is_short) demand[v->a]=UINT8_MAX;
+      if (call->has_vargc_val) demand[call->vargc_val]=UINT8_MAX;
+      for (unsigned j=0;j<call->nargs;j++)
+        demand[f->call_args[call->arg_start+j].val]=UINT8_MAX;
+    }
+  }
+  for (unsigned k=0;k<f->nb;k++)
+    if (air_exit_has_value(f->block[k].exit)) demand[f->block[k].result]=UINT8_MAX;
+  unsigned changed=0;
+  for (unsigned i=0;i<f->nv;i++) {
+    AirType t=air_store_integer_width(demand[i]);
+    if (t!=AIR_I64) { f->v[i].type=t; changed++; }
+  }
+  free(demand);
+  return changed;
+}
+
 static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFunction *w) {
   *w=*f;
   w->nv=0;
@@ -478,6 +539,18 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
           v.b=narrow_ext(w,v.b,btype,1);
         }
         break;
+      case AIR_STORE: {
+        /* The narrow store already truncates. Do not materialize an
+         * extension even for a reused input, if the store sees only bits
+         * below the extension's source width. */
+        if (v.b!=UINT_MAX && air_store_integer_width(v.aux)!=AIR_I64) {
+          const AirValue *src=&w->v[v.b];
+          if ((src->op==AIR_ZEXT || src->op==AIR_SEXT) &&
+              air_store_integer_width(src->aux)!=AIR_I64 && src->aux>=v.aux)
+            v.b=src->a;
+        }
+        break;
+      }
       case AIR_VSET: {
         AirType slot=f->vars[v.imm].type;
         if (narrow_int(slot)) v.a=narrow_ext(w,v.a,slot,0);

@@ -326,7 +326,50 @@ static void paired_divrem(const char *type,unsigned width,int is_signed) {
 
 #endif
 
+/* HolyC promotes expressions. Only low-bit store consumers justify
+ * narrowing, and the legalizer must not emit a redundant store mask. */
+static void narrow_store_demands(void) {
+  const AirType types[]={AIR_U8,AIR_U16,AIR_U32};
+  for (unsigned w=0;w<3;w++) {
+    char text[512];
+    snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64 u64\nblock 0\n"
+      "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n2 = arg u64 0 0 0 0 2\n"
+      "3 = add u64 1 2 0 0 0\n4 = store i64 0 3 0 %u 0\nret 2\n",1u<<w);
+    AirTextProgram *p=parse(text);
+    AirFunction f=*air_text_function(p), lower={0};
+    assert(air_valid(&f) && air_narrow_store_values(&f)==1);
+    assert(f.v[3].type==types[w] && f.v[4].aux==(int)(1u<<w) && air_valid(&f));
+    assert(air_lower_integer_copy(AIR_TARGET_X64_SYSV,&f,&lower));
+    unsigned stores=0;
+    for (unsigned j=0;j<lower.nv;j++) if (lower.v[j].op==AIR_STORE) {
+      stores++;
+      assert(lower.v[lower.v[j].b].op==AIR_ADD);
+    }
+    assert(stores==1);
+    air_free_integer_copy(&lower);
+    air_text_free(p);
+  }
+  const char *sources[]={
+    "3 = add u64 1 2 0 0 0\n4 = store i64 0 3 0 1 0\nret 3\n",
+    "3 = udiv u64 1 2 0 0 0\n4 = store i64 0 3 0 1 0\nret 2\n",
+    "3 = shr u64 1 2 0 0 0\n4 = store i64 0 3 0 1 0\nret 2\n",
+    "3 = add u64 1 2 0 0 0\n4 = store i64 0 3 0 1 0\n"
+      "5 = store i64 0 3 0 2 0\nret 2\n",
+    "3 = add u64 1 2 0 0 0\n4 = store i64 0 3 0 8 0\nret 2\n",
+  };
+  for (unsigned i=0;i<sizeof sources/sizeof *sources;i++) {
+    char text[512];
+    snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64 u64\nblock 0\n"
+       "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n2 = arg u64 0 0 0 0 2\n%s",sources[i]);
+    AirTextProgram *p=parse(text);
+    AirFunction f=*air_text_function(p);
+    assert(air_valid(&f) && air_narrow_store_values(&f)==0 && f.v[3].type==AIR_U64);
+    air_text_free(p);
+  }
+}
+
 int main(void) {
+  narrow_store_demands();
   reciprocal_shape();
   register_parity(".s8",AIR_I8,AIR_ADD); register_parity(".u8",AIR_U8,AIR_ADD);
   register_parity(".s16",AIR_I16,AIR_ADD); register_parity(".u16",AIR_U16,AIR_ADD);
