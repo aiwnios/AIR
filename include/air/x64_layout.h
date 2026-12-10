@@ -1079,9 +1079,10 @@ static int x64_emit_switch(X64Stream *s, const AirFunction *f, const AirBlock *b
   return !s->failed;
 }
 
-static int x64_generate(AirFunction *f, const AirAllocation *a,
-                        const X64Layout *L, AirOffsets *off, X64Stream *s) {
-  if (f->nv > off->vcap) {
+static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
+                             const X64Layout *L, AirOffsets *off, X64Stream *s,
+                             int keep_value_offsets) {
+  if (keep_value_offsets && f->nv > off->vcap) {
     unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
     free(off->value);
     off->value = (unsigned *)malloc(nc * sizeof *off->value);
@@ -1142,7 +1143,7 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
     for (unsigned i = b->start; i < b->end; i++) {
       if (!x64_ensure(s, 512)) { return 0; }
       const AirValue *v = &f->v[i];
-      off->value[i] = s->len;
+      if (keep_value_offsets) off->value[i] = s->len;
       if (!a->last[i] || v->op == AIR_NOP || v->op == AIR_IMM ||
           a->spill[i] == AIR_FRAME_FOLDED) continue;
       if ((int)i == fused_cmp) continue;
@@ -2068,4 +2069,10 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
     }
   }
   return !s->failed && s->len > 0;
+}
+
+/* Embedded consumers may need every offset for debugger line maps. */
+static inline int x64_generate(AirFunction *f, const AirAllocation *a,
+                               const X64Layout *layout, AirOffsets *off, X64Stream *s) {
+  return x64_generate_mode(f, a, layout, off, s, 1);
 }

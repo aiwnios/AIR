@@ -20,10 +20,16 @@ typedef struct {
 } AirRiscBlobRef;
 
 typedef struct {
+  unsigned site, target;
+} AirRiscLabelRef;
+
+typedef struct {
   unsigned *value, *end, *block;
   unsigned vcap, bcap;
   AirRiscBlobRef *blob_refs;
   unsigned nblob_refs, blob_cap;
+  AirRiscLabelRef *labels;
+  unsigned nlabels, label_cap;
 } AirOffsets;
 
 typedef struct {
@@ -392,8 +398,21 @@ static int risc_blob(RiscLayout *l, unsigned reg, int idx, int64_t extra) {
   return 1;
 }
 
-static int risc_offsets(AirOffsets *o, const AirFunction *f) {
-  if (f->nv > o->vcap) {
+static int risc_record_label(AirOffsets *o, unsigned site, unsigned target) {
+  if (o->nlabels == o->label_cap) {
+    unsigned cap = o->label_cap ? o->label_cap * 2 : 8;
+    if (cap <= o->label_cap || SIZE_MAX / cap < sizeof *o->labels) return 0;
+    AirRiscLabelRef *labels = realloc(o->labels, (size_t)cap * sizeof *labels);
+    if (!labels) return 0;
+    o->labels = labels;
+    o->label_cap = cap;
+  }
+  o->labels[o->nlabels++] = (AirRiscLabelRef){site, target};
+  return 1;
+}
+
+static int risc_offsets(AirOffsets *o, const AirFunction *f, int keep_value_offsets) {
+  if (keep_value_offsets && f->nv > o->vcap) {
     unsigned *v = realloc(o->value, f->nv * sizeof *v);
     if (!v) return 0;
     o->value = v;
@@ -409,6 +428,7 @@ static int risc_offsets(AirOffsets *o, const AirFunction *f) {
     o->bcap = f->nb;
   }
   o->nblob_refs = 0;
+  o->nlabels = 0;
   return 1;
 }
 
@@ -1345,7 +1365,8 @@ static int risc_emit_switch(RiscLayout *l, const AirBlock *b, const unsigned *of
 }
 
 static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets *off,
-                              AirRiscCode *s, const char **reason, int allow_frameless) {
+                              AirRiscCode *s, const char **reason, int allow_frameless,
+                              int keep_value_offsets) {
   RiscLayout l = {.s=s, .f=f, .a=a, .off=off};
   s->failed = 0;
   s->len = 0;
@@ -1373,15 +1394,18 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
       return 0;
     }
   }
-  if (!risc_offsets(off, f) || !risc_allocate(&l)) return 0;
+  if (!risc_offsets(off, f, keep_value_offsets) || !risc_allocate(&l)) return 0;
   int frameless = allow_frameless && risc_can_omit_frame(&l);
   if (!frameless) risc_prologue(&l);
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     off->block[k] = s->len;
     for (unsigned i = b->start; i < b->end; i++) {
-      off->value[i] = s->len;
-      if (a->last[i] && (!risc_value(&l, i, reason) || s->failed)) {
+      if (keep_value_offsets) off->value[i] = s->len;
+      if (!a->last[i]) continue;
+      if ((!keep_value_offsets && f->v[i].op == AIR_LADDR &&
+           !risc_record_label(off, s->len, (unsigned)f->v[i].aux)) ||
+          !risc_value(&l, i, reason) || s->failed) {
         s->rejected_line=(unsigned)f->v[i].line;
         return 0;
       }
@@ -1432,9 +1456,14 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
     }
   }
   if (s->failed) return 0;
+  for (unsigned i = 0; i < off->nlabels; i++) {
+    const AirRiscLabelRef *ref = &off->labels[i];
+    if (!risc_patch_relative(s->bytes + ref->site, s->rv,
+                             (int64_t)off->block[ref->target] - ref->site)) return 0;
+  }
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    for (unsigned i = b->start; i < b->end; i++) {
+    if (keep_value_offsets) for (unsigned i = b->start; i < b->end; i++) {
       if (a->last[i] && f->v[i].op == AIR_LADDR) {
         unsigned site = off->value[i];
         if (!risc_patch_relative(s->bytes + site, s->rv, (int64_t)off->block[f->v[i].aux] - site))
@@ -1466,5 +1495,5 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
 /* The embedded caller walks the frame chain even for leaf functions. */
 static inline int risc_generate(const AirFunction *f, AirAllocation *a, AirOffsets *off,
                                 AirRiscCode *s, const char **reason) {
-  return risc_generate_mode(f, a, off, s, reason, 0);
+  return risc_generate_mode(f, a, off, s, reason, 0, 1);
 }

@@ -6,7 +6,7 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   AirOffsets off = {0};
   AirRiscCode code = {.rv = rv};
   const char *reason = NULL;
-  int ok = air_optimize(f, &a) && risc_generate_mode(f, &a, &off, &code, &reason, 1) &&
+  int ok = air_optimize(f, &a) && risc_generate_mode(f, &a, &off, &code, &reason, 1, 0) &&
            air_begin_relocs(relocs,f,off.nblob_refs);
   if (ok && relocs) {
     for (unsigned i=0;i<off.nblob_refs;i++) {
@@ -20,6 +20,7 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   free(off.end);
   free(off.block);
   free(off.blob_refs);
+  free(off.labels);
   if (!ok) {
     free(code.bytes);
     return air_compile_fail(error,reason ? reason : "RISC code generation or relocation failed",

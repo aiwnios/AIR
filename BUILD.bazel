@@ -138,3 +138,10 @@ cc_test(
     srcs = ["tests/test_air_loop.c"],
     deps = [":air"],
 )
+
+cc_test(
+    name = "risc_offsets_test",
+    size = "small",
+    srcs = ["tests/test_risc_offsets.c"],
+    deps = [":headers"],
+)

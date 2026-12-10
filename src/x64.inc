@@ -15,7 +15,7 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
   AirOffsets off = {0};
   X64Stream code = {0};
   int ok = air_optimize(f, &a) && x64_allocate(f, &a, &layout) &&
-           x64_generate(f, &a, &layout, &off, &code) &&
+           x64_generate_mode(f, &a, &layout, &off, &code, 0) &&
            air_begin_relocs(relocs,f,off.nblob_refs);
   if (ok && relocs) {
     for (unsigned i=0;i<off.nblob_refs;i++) {
