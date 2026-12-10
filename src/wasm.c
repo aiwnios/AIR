@@ -1,7 +1,7 @@
 #include "private.h"
 
 enum { W_I64=0x7e, W_F32=0x7d, W_F64=0x7c, W_I32=0x7f, AIWN_AUX_ARGC=16 };
-typedef struct { uint8_t *p; size_t len, cap; int failed; } Wasm;
+typedef struct { uint8_t *p; size_t len, cap, set_end, set_op; unsigned set_id; int failed; } Wasm;
 
 static void put(Wasm *w, unsigned byte) {
   if (w->failed) return;
@@ -43,7 +43,18 @@ static void name(Wasm *w,const char *s) {
   uleb(w,(unsigned)strlen(s));
   for (;*s;s++) put(w,(unsigned char)*s);
 }
-static void local(Wasm *w,unsigned op,unsigned id) { put(w,op); uleb(w,id); }
+/* Fold only adjacent instructions: tee stores exactly the same local and
+ * leaves its value on the stack. Never look backwards through operands, raw
+ * immediates, relocation slots, or control boundaries. */
+static void local(Wasm *w,unsigned op,unsigned id) {
+  if (op==0x20 && w->set_end && w->len==w->set_end && w->set_id==id && !w->failed) {
+    w->p[w->set_op]=0x22; w->set_end=0;
+    return;
+  }
+  size_t mark=w->len;
+  put(w,op); uleb(w,id);
+  if (op==0x21) { w->set_end=w->len; w->set_op=mark; w->set_id=id; }
+}
 /* Aiwnios's late-link start ABI: table64 plus a separate memory32 scratch
  * page, with the reserved i32 table index supplied by the linker. */
 static void aiwn_import(Wasm *w,const char *sym,unsigned kind) {
@@ -75,6 +86,34 @@ static void aux_start(Wasm *w) {
 }
 static unsigned wt(AirType t) { return t==AIR_F32 ? W_F32 : t==AIR_F64 ? W_F64 : W_I64; }
 
+/* A local declaration is (count, type), not one declaration per SSA value.
+ * Preserve the local numbering used by the emitter and merge equal runs. */
+typedef struct { unsigned type, len, groups; } LocalRuns;
+static void local_run(Wasm *w,LocalRuns *r,unsigned type) {
+  if (r->len && r->type!=type) {
+    uleb(w,r->len); put(w,r->type); r->groups++; r->len=0;
+  }
+  r->type=type; r->len++;
+}
+static void emit_locals(Wasm *w,const AirFunction *f,int dispatch,unsigned scratch,
+                        int framed,int cell,int has_try) {
+  unsigned n=f->nvars+f->nv+(unsigned)dispatch+scratch+framed+cell+3u*has_try;
+  size_t mark=w->len;
+  /* Reserve the ULEB width of the worst-case number of groups. A padded
+   * count avoids moving the vector when an unusually large function has
+   * only a few groups. */
+  uleb(w,n); size_t after=w->len;
+  LocalRuns r={0};
+  for (unsigned i=0;i<f->nvars;i++) local_run(w,&r,wt(f->vars[i].type));
+  for (unsigned i=0;i<f->nv;i++) local_run(w,&r,wt(f->v[i].type));
+  if (dispatch) local_run(w,&r,W_I32);
+  for (unsigned i=0;i<scratch+(unsigned)framed+(unsigned)cell+2u*has_try;i++)
+    local_run(w,&r,W_I64);
+  if (has_try) local_run(w,&r,0x69);
+  local_run(w,&r,0); /* flush; zero is never a value type */
+  if (!w->failed) for (size_t i=mark;i<after;i++,r.groups>>=7)
+    w->p[i]=(r.groups&127)|(i+1<after?128:0);
+}
 /* HolyC Wasm function pointers use 16 i64 words, including FP payloads. */
 static void into_word(Wasm *w,unsigned t) {
   if (t==W_F32) { put(w,0xbc); put(w,0xad); }
@@ -673,6 +712,38 @@ static int backedge(const AirFunction *f,unsigned k) {
   return 0;
 }
 
+/* Small reducibility fast path: every backward edge must target the same
+ * header, and the interval [head,tail] must have no other entry. Natural
+ * loops of this shape need a Wasm loop label, never a dispatch pc. Skip
+ * switches and exception re-entry; neither is an ordinary branch edge. */
+typedef struct { unsigned head, tail; } WasmLoop;
+static int single_loop(const AirFunction *f,WasmLoop *loop) {
+  unsigned h=UINT_MAX,t=0;
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    if (b->exit==AIR_SWITCH) return 0;
+    if ((b->exit!=AIR_JMP && b->exit!=AIR_JNZ) || b->target>k) continue;
+    if (h!=UINT_MAX && h!=b->target) return 0;
+    h=b->target; t=k;
+  }
+  if (h==UINT_MAX) return 0;
+  for (unsigned k=0;k<h;k++) {
+    const AirBlock *b=&f->block[k];
+    if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target>h && b->target<=t) return 0;
+  }
+  loop->head=h; loop->tail=t; return 1;
+}
+
+/* Forward targets are enclosing block ends. The extra loop label lies
+ * between its internal forward labels and the outer (exit) labels. */
+static unsigned branch_depth(WasmLoop loop,unsigned k,unsigned dst) {
+  if (dst<=k) return loop.tail-k; /* the unique loop header */
+  unsigned depth=dst-k-1;
+  if (k<loop.head && dst>loop.tail) depth-=loop.tail-loop.head;
+  if (k>=loop.head && k<=loop.tail && dst>loop.tail) depth++;
+  return depth;
+}
+
 static void poll_backedge(Wasm *w,const AirWasmJitOptions *poll,unsigned ffi,
                           unsigned top,unsigned cell,unsigned size) {
   iconst(w,0x42,poll->flag);
@@ -810,6 +881,8 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   }
   int dispatch=has_try;
   for (unsigned k=0;k<f->nb && !dispatch;k++) dispatch=backedge(f,k);
+  WasmLoop loop={UINT_MAX,UINT_MAX};
+  if (dispatch && !has_try && single_loop(f,&loop)) dispatch=0;
   int polling=0;
   if (!bundle && poll)
     for (unsigned k=0;k<f->nb && !polling;k++) polling=backedge(f,k);
@@ -901,18 +974,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   unsigned top=framed?scratch+scratch_count:UINT_MAX;
   unsigned cell=framed && poll ? top+1 : UINT_MAX;
   unsigned cookie=has_try?cell+1:UINT_MAX, resume=cookie+1, exn=resume+1;
-  uleb(&w,f->nvars+f->nv+(unsigned)dispatch+scratch_count+(unsigned)framed+
-       (cell!=UINT_MAX)+(has_try?3:0));
-  for (unsigned i=0;i<f->nvars;i++) { put(&w,1); put(&w,wt(f->vars[i].type)); }
-  for (unsigned i=0;i<f->nv;i++) { put(&w,1); put(&w,wt(f->v[i].type)); }
-  if (dispatch) { put(&w,1); put(&w,W_I32); }
-  for (unsigned j=0;j<scratch_count;j++) { put(&w,1); put(&w,W_I64); }
-  if (framed) { put(&w,1); put(&w,W_I64); }
-  if (cell!=UINT_MAX) { put(&w,1); put(&w,W_I64); }
-  if (has_try) {
-    for (unsigned j=0;j<2;j++) { put(&w,1); put(&w,W_I64); }
-    put(&w,1); put(&w,0x69);
-  }
+  emit_locals(&w,f,dispatch,scratch_count,framed,cell!=UINT_MAX,has_try);
   if (framed) leaf_frame(&w,top,(unsigned)f->frame_size,cell,poll!=NULL,bundle?3:0);
   if (has_try) {
     put(&w,0x03); put(&w,0x40); /* exception reentry */
@@ -932,12 +994,18 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     for (unsigned i=0;i<ntry;i++) uleb(&w,try_depth[i]);
     uleb(&w,cases);
   } else {
-    for (unsigned k=1;k<f->nb;k++) { put(&w,0x02); put(&w,0x40); }
+    for (unsigned k=1;k<f->nb;k++) if (k<=loop.head || k>loop.tail) {
+      put(&w,0x02); put(&w,0x40);
+    }
   }
   unsigned emitted_tries=0;
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
     if (dispatch) put(&w,0x0b); /* expose the next br_table case */
+    if (k==loop.head) {
+      put(&w,0x03); put(&w,0x40);
+      for (unsigned j=k;j<loop.tail;j++) { put(&w,0x02); put(&w,0x40); }
+    }
     for (unsigned i=b->start;i<b->end;i++) {
       if (!alloc.last[i]) continue;
       int is_try=f->v[i].op==AIR_WASM_TRY;
@@ -963,11 +1031,11 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       break;
     case AIR_JNZ:
       if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; goto fail; }
-      if (!dispatch) {
+      if (!dispatch || (!has_try && b->target>k)) {
         if (b->target!=k+1) {
           local(&w,0x20,base+b->result);
           put(&w,0x50); put(&w,0x45); /* i64 nonzero -> i32 */
-          put(&w,0x0d); uleb(&w,b->target-k-1);
+          local(&w,0x0d,branch_depth(loop,k,b->target));
         }
         break;
       }
@@ -975,15 +1043,19 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       local(&w,0x20,base+b->result); put(&w,0x50); put(&w,0x1b);
       local(&w,0x21,pc); local(&w,0x0c,cases-k-emitted_tries); break;
     case AIR_NEXT: case AIR_JMP:
-      if (!dispatch) {
+      if (!dispatch || (!has_try && (b->exit==AIR_NEXT || b->target>k))) {
         if (b->exit==AIR_JMP && b->target!=k+1) {
-          put(&w,0x0c); uleb(&w,b->target-k-1);
+          local(&w,0x0c,branch_depth(loop,k,b->target));
         }
         break;
       }
       iconst(&w,0x41,b->exit==AIR_NEXT ? k+1 : b->target);
       local(&w,0x21,pc); local(&w,0x0c,cases-k-emitted_tries); break;
     default: why="unsupported wasm branch"; line=(unsigned)b->line; goto fail;
+    }
+    if (k==loop.tail) {
+      put(&w,0x0b); /* loop end */
+      if (k+1==f->nb) put(&w,0); /* final backedge has no fallthrough */
     }
     if (!dispatch && k+1<f->nb) put(&w,0x0b);
   }

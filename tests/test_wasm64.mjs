@@ -26,6 +26,67 @@ try {
   const { run } = emit(loop, true);
   for (let n = -3; n < 128; n++)
     assert.equal(run(BigInt(n)), BigInt(n > 0 ? n * (n + 1) / 2 : 0));
+  // Skipping the loop from its preheader, multiple latches, exits from
+  // inside the loop, and an external entry into its body (dispatcher
+  // fallback). All terminate, so compare against the same JS oracle.
+  for (const alternateEntry of [false,true]) {
+    const run=emit(`air 2
+.func .s64 f(.s64 %n, .s64 %mode) {
+  .reg .s64 %sum, %odd;
+  .reg .pred %p;
+  mov.s64 %sum, 0;
+  setp.lt.s64 %p, %n, 0;
+  @%p bra skip;
+  ${alternateEntry ? 'setp.eq.s64 %p, %mode, 2;\n  @%p bra odd;' : ''}
+head:
+  setp.le.s64 %p, %n, 0;
+  @%p bra done;
+  setp.eq.s64 %p, %sum, 19;
+  @%p bra skip;
+  and.s64 %odd, %n, 1;
+  setp.ne.s64 %p, %odd, 0;
+  @%p bra odd;
+  add.s64 %sum, %sum, 1;
+  sub.s64 %n, %n, 1;
+  bra head;
+odd:
+  add.s64 %sum, %sum, 3;
+  sub.s64 %n, %n, 1;
+  bra head;
+skip:
+  sub.s64 %sum, %sum, 99;
+done:
+  ret %sum;
+}
+`).run;
+    for (let n=-4;n<72;n++) for (const mode of [1,2]) {
+      let x=n,sum=0;
+      if (x<0) sum-=99;
+      else {
+        if (alternateEntry && mode===2) {sum+=3; x--;}
+        while(x>0) {
+          if (sum===19) {sum-=99; break;}
+          sum+=(x&1)?3:1; x--;
+        }
+      }
+      assert.equal(run(BigInt(n),BigInt(mode)),BigInt(sum));
+    }
+  }
+  // With the latch at the very end the loop has no fallthrough; the Wasm
+  // validator still needs a bottom-typed function tail. A self-edge uses
+  // the loop label directly, even when the previous block is a return.
+  const finalLoop=emit(`air 2
+.func .s64 f(.s64 %n) {
+  .reg .pred %p;
+loop:
+  setp.le.s64 %p, %n, 0;
+  @!%p bra again;
+  ret %n;
+again:
+  sub.s64 %n, %n, 2;
+  bra loop;
+}`).run;
+  for (let x=0n;x<90n;x++) assert.equal(finalLoop(x),-(x%2n));
   // Forward branches cross multiple nested labels and rejoin once.
   const forward = emit(`air 2
 .func .u64 forward(.u64 %x, .u64 %y) {
