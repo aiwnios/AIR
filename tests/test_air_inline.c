@@ -3,6 +3,7 @@
 #include <assert.h>
 
 #include "air/block_inline.h"
+#include "air/integer_lowering.h"
 #if defined(__linux__) && defined(__x86_64__)
 #include <sys/mman.h>
 #include <stdio.h>
@@ -70,6 +71,47 @@ static void test_splice(const AirInlineLeaf *leaf) {
   assert(air_optimize(&f,&a) && air_valid(&f));
   assert(f.v[3].op == AIR_IMM && f.v[3].imm == 35 && args[1].val == 3);
   free(a.last); free(a.reg); free(a.spill); free(f.v);
+}
+
+/* A constant argument to a tiny leaf becomes a literal only after inlining
+ * and local folding. The bounded late revisit must see that new divisor. */
+static void test_late_divisor(void) {
+  AirValue values[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=2},
+    {.op=AIR_CALL,.type=AIR_U64},
+    {.op=AIR_UDIV,.type=AIR_U64,.a=0,.b=2},
+  };
+  const AirInlineLeaf leaf = {.n=3,.argc=1,.result=2,.value={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=9},
+    {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1},
+  }};
+  AirFunction f = {.v=malloc(sizeof values),.nv=4,.vcap=4,
+    .block=malloc(sizeof(AirBlock)),.nb=1,.bcap=1,.argc=1,
+    .calls=malloc(sizeof(AirCall)),.ncalls=1,.callcap=1,
+    .call_args=malloc(sizeof(AirCallArg)),.ncall_args=1,.call_argcap=1};
+  assert(f.v && f.block && f.calls && f.call_args);
+  memcpy(f.v,values,sizeof values);
+  f.block[0]=(AirBlock){.end=4,.exit=AIR_RET,.result=3};
+  f.calls[0]=(AirCall){.nargs=1,.is_short=1};
+  f.call_args[0]=(AirCallArg){.val=1};
+  AirAllocation a={0};
+  int changed;
+  assert(air_lower_integers_owned_report(AIR_TARGET_X64_SYSV,&f,&changed) && !changed);
+  assert(air_inline_splice(&f,0,2,&leaf));
+  assert(air_optimize(&f,&a) && air_valid(&f));
+  assert(f.v[f.v[f.block[0].result].b].imm==11);
+  assert(air_lower_integers_owned_report(AIR_TARGET_X64_SYSV,&f,&changed) && changed);
+  assert(air_optimize(&f,&a) && air_valid(&f));
+  unsigned high_mul=0;
+  for (unsigned i=0;i<f.nv;i++) if (a.last[i]) {
+    assert(f.v[i].op!=AIR_UDIV && f.v[i].op!=AIR_CALL);
+    high_mul+=f.v[i].op==AIR_UMULHI;
+  }
+  assert(high_mul==1);
+  free(a.last); free(a.reg); free(a.spill);
+  air_free_integer_copy(&f);
 }
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -163,6 +205,7 @@ int main(void) {
   AirInlineLeaf leaf;
   test_leaf_proof(&leaf);
   test_splice(&leaf);
+  test_late_divisor();
 #if defined(__linux__) && defined(__x86_64__)
   test_native();
 #endif

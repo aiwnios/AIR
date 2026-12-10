@@ -363,7 +363,9 @@ done:
 /* For clients that own the mutable IR arrays and use emitters directly.
  * A failed expansion leaves the input intact. Borrowing clients use the
  * copy form instead. Neither path touches the native code/reloc buffers. */
-static inline int air_lower_integers_owned(AirTarget target, AirFunction *f) {
+static inline int air_lower_integers_owned_report(AirTarget target,
+                                                   AirFunction *f, int *changed) {
+  if (changed) *changed=0;
   if (!air_valid(f)) return 0;
   if (!air_needs_integer_lowering(f)) return 1;
   AirFunction next;
@@ -373,5 +375,10 @@ static inline int air_lower_integers_owned(AirTarget target, AirFunction *f) {
   }
   air_free_integer_copy(f);
   *f=next;
+  if (changed) *changed=1;
   return 1;
+}
+
+static inline int air_lower_integers_owned(AirTarget target, AirFunction *f) {
+  return air_lower_integers_owned_report(target,f,NULL);
 }
