@@ -69,6 +69,11 @@ int air_compile_relocatable(AirTarget target, AirFunction *f,
  * Unsupported lowering returns zero and never publishes partial code. */
 int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *code,
                          AirRelocs *relocs, AirCompileError *error);
+/* Aiwnios Wasm64 JIT with cooperative polling on backward edges. The
+ * linker must provide __aiwn_ffi_suspend when polling is emitted. */
+int air_compile_wasm_jit(AirFunction *f, AirMachineCode *code, AirRelocs *relocs,
+                         AirCompileError *error, uint64_t flag_address,
+                         uint64_t break_check_index, uint64_t yield_index);
 void air_relocs_dispose(AirRelocs *relocs);
 void air_machine_code_dispose(AirMachineCode *out);
 

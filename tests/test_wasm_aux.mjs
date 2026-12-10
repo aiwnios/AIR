@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const [airc, loop] = process.argv.slice(2);
+const [airc, loop, emitPoll] = process.argv.slice(2);
 let memory, table;
 try {
   memory=new WebAssembly.Memory({address:'i64',initial:1n,maximum:131072n,shared:true});
@@ -165,6 +165,40 @@ ret 3
   assert.equal(run(cas,4096n,7n,8n),7n);
   assert.equal(fast.getBigInt64(4096,true),8n);
 
+  if (emitPoll) {
+    const dst=join(dir,'poll.wasm');
+    execFileSync(emitPoll,[dst]);
+    const pollModule=new WebAssembly.Module(readFileSync(dst));
+    cell=32n;
+    fast.setBigInt64(32,16384n,true);
+    let polls=0, fail=false, needsYield=false;
+    const failure=new WebAssembly.Exception(new WebAssembly.Tag({parameters:[]}),[]);
+    const poll=new WebAssembly.Instance(pollModule,{env:{
+      memory,__aiwn_frame_cell:()=>cell,__indirect_function_table:table,
+      __aiwn_scratch:scratch,__aiwn_table_index:new WebAssembly.Global({value:'i32'},30),
+      __aiwn_ffi_suspend:(index,argc)=>{
+        assert.equal(index,70n);
+        assert.equal(argc,0n);
+        assert.equal(fast.getBigInt64(32,true),16368n);
+        polls++;
+        if (fail) throw failure;
+        fast.setUint8(48,0);
+        return needsYield?1n:0n;
+      },
+    }}).exports.run;
+    assert.equal(run(poll,3n),0n);
+    assert.equal(polls,0);
+    fast.setUint8(48,1);
+    needsYield=true; /* Calls the existing table entry 6 with zero args. */
+    assert.equal(run(poll,4n),0n);
+    assert.equal(polls,1);
+    assert.equal(fast.getBigInt64(32,true),16384n);
+    fast.setUint8(48,1);
+    fail=true;
+    assert.throws(()=>run(poll,2n),e=>e===failure);
+    assert.equal(fast.getBigInt64(32,true),16384n);
+    fast.setUint8(48,0);
+  }
 } finally {
   rmSync(dir,{recursive:true,force:true});
 }

@@ -83,9 +83,11 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm64.mjs" "$<TARGET_FILE:airc>"
         "${CMAKE_CURRENT_SOURCE_DIR}/examples/sum.air")
       set_tests_properties(air_wasm64 PROPERTIES SKIP_RETURN_CODE 77)
+      add_executable(emit_wasm_poll tests/emit_wasm_poll.c)
+      target_link_libraries(emit_wasm_poll PRIVATE AIR::air)
       add_test(NAME air_wasm64_aux COMMAND "${AIR_NODE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm_aux.mjs" "$<TARGET_FILE:airc>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/examples/sum.air")
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/sum.air" "$<TARGET_FILE:emit_wasm_poll>")
       set_tests_properties(air_wasm64_aux PROPERTIES SKIP_RETURN_CODE 77)
       add_test(NAME air_wasm32 COMMAND "${AIR_NODE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm64.mjs" "$<TARGET_FILE:airc>"
