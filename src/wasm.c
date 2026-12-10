@@ -87,8 +87,8 @@ static void from_word(Wasm *w,unsigned t) {
 /* A leaf's static frame is private to the current task. No generated
  * call can re-enter it, so the task's allocation top need not be changed.
  * That also leaves the cell untouched if a memory access traps. */
-static void leaf_frame(Wasm *w,unsigned top,unsigned size,unsigned cell,int bounded) {
-  put(w,0x10); put(w,0); /* __aiwn_frame_cell() */
+static void leaf_frame(Wasm *w,unsigned top,unsigned size,unsigned cell,int bounded,unsigned import_id) {
+  local(w,0x10,import_id); /* __aiwn_frame_cell() */
   local(w,0x22,top); put(w,0x50); /* reject allocation failure/null cell */
   put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b);
   if (cell!=UINT_MAX) { local(w,0x20,top); local(w,0x21,cell); }
@@ -656,7 +656,7 @@ static void poll_backedge(Wasm *w,const AirWasmJitOptions *poll,unsigned ffi,
 }
 
 static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
-                        AirRelocs *relocs, AirCompileError *error,const AirWasmJitOptions *poll) {
+                        AirRelocs *relocs, AirCompileError *error,const AirWasmJitOptions *poll, int bundle) {
   if ((!poll && f->is_vararg) || (!aux && f->ncalls) || f->nasms || f->npins || f->bc_fail_fn)
     return air_compile_fail(error,"wasm does not support native ABI, calls, raw code or host bounds callbacks",0);
   if (f->argc>(aux?AIWN_AUX_ARGC:1000u) || (uint64_t)f->argc+f->nv+f->nvars>=50000 || f->nb>4096 || f->ncalls>4096)
@@ -761,60 +761,63 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   if (suspending) calls.suspend=import_fns++;
   if (jit_calls) calls.jit=import_fns++;
   if (host_calls) calls.host=import_fns++;
-  const uint8_t header[]={0,0x61,0x73,0x6d,1,0,0,0};
-  for (unsigned i=0;i<sizeof header;i++) put(&w,header[i]);
-  size_t mark=section(&w,1);
-  put(&w,aux?2+(unsigned)framed+(unsigned)host_sig:1); put(&w,0x60);
   unsigned nargs=aux?AIWN_AUX_ARGC:f->argc;
-  uleb(&w,nargs);
-  for (unsigned i=0;i<nargs;i++) put(&w,aux?W_I64:pt[i]);
-  put(&w,1); put(&w,aux?W_I64:rt);
-  if (aux) { put(&w,0x60); put(&w,0); put(&w,0); }
-  if (framed) { put(&w,0x60); put(&w,0); put(&w,1); put(&w,W_I64); }
-  if (host_sig) {
-    put(&w,0x60); put(&w,2+AIWN_AUX_ARGC);
-    for (unsigned i=0;i<2+AIWN_AUX_ARGC;i++) put(&w,W_I64);
-    put(&w,1); put(&w,W_I64);
-  }
-  size_finish(&w,mark);
-  if (aux) {
-    mark=section(&w,2); put(&w,4+import_fns);
-    if (framed) { aiwn_import(&w,"__aiwn_frame_cell",0); put(&w,2); }
-    if (suspending) { aiwn_import(&w,"__aiwn_ffi_suspend",0); put(&w,2+(unsigned)framed); }
-    if (jit_calls) { aiwn_import(&w,"__aiwn_jit_call",0); put(&w,2+(unsigned)framed); }
-    if (host_calls) { aiwn_import(&w,"__aiwn_ffi",0); put(&w,2+(unsigned)framed); }
-    aiwn_import(&w,"memory",2);
-    put(&w,7); put(&w,1); uleb(&w,131072); /* shared memory64, 8 GiB max */
-    aiwn_import(&w,"__aiwn_scratch",2);
-    put(&w,1); put(&w,1); put(&w,1);
-    aiwn_import(&w,"__indirect_function_table",1);
-    put(&w,0x70); put(&w,4); put(&w,1);
-    aiwn_import(&w,"__aiwn_table_index",3);
-    put(&w,W_I32); put(&w,0);
+  size_t mark=0, body=0;
+  if (!bundle) {
+    const uint8_t header[]={0,0x61,0x73,0x6d,1,0,0,0};
+    for (unsigned i=0;i<sizeof header;i++) put(&w,header[i]);
+    mark=section(&w,1);
+    put(&w,aux?2+(unsigned)framed+(unsigned)host_sig:1); put(&w,0x60);
+    uleb(&w,nargs);
+    for (unsigned i=0;i<nargs;i++) put(&w,aux?W_I64:pt[i]);
+    put(&w,1); put(&w,aux?W_I64:rt);
+    if (aux) { put(&w,0x60); put(&w,0); put(&w,0); }
+    if (framed) { put(&w,0x60); put(&w,0); put(&w,1); put(&w,W_I64); }
+    if (host_sig) {
+      put(&w,0x60); put(&w,2+AIWN_AUX_ARGC);
+      for (unsigned i=0;i<2+AIWN_AUX_ARGC;i++) put(&w,W_I64);
+      put(&w,1); put(&w,W_I64);
+    }
     size_finish(&w,mark);
-  }
-  mark=section(&w,3); put(&w,aux?2:1); put(&w,0);
-  if (aux) put(&w,1);
-  size_finish(&w,mark);
-  if (!aux) {
-    mark=section(&w,5); put(&w,1);
-    put(&w,(memory64?4:0)|(shared?3:0)); put(&w,1);
-    if (shared) uleb(&w,memory64?131072:65536);
+    if (aux) {
+      mark=section(&w,2); put(&w,4+import_fns);
+      if (framed) { aiwn_import(&w,"__aiwn_frame_cell",0); put(&w,2); }
+      if (suspending) { aiwn_import(&w,"__aiwn_ffi_suspend",0); put(&w,2+(unsigned)framed); }
+      if (jit_calls) { aiwn_import(&w,"__aiwn_jit_call",0); put(&w,2+(unsigned)framed); }
+      if (host_calls) { aiwn_import(&w,"__aiwn_ffi",0); put(&w,2+(unsigned)framed); }
+      aiwn_import(&w,"memory",2);
+      put(&w,7); put(&w,1); uleb(&w,131072); /* shared memory64, 8 GiB max */
+      aiwn_import(&w,"__aiwn_scratch",2);
+      put(&w,1); put(&w,1); put(&w,1);
+      aiwn_import(&w,"__indirect_function_table",1);
+      put(&w,0x70); put(&w,4); put(&w,1);
+      aiwn_import(&w,"__aiwn_table_index",3);
+      put(&w,W_I32); put(&w,0);
+      size_finish(&w,mark);
+    }
+    mark=section(&w,3); put(&w,aux?2:1); put(&w,0);
+    if (aux) put(&w,1);
     size_finish(&w,mark);
-  }
-  mark=section(&w,7); put(&w,aux?1:2);
-  name(&w,"run"); put(&w,0); put(&w,import_fns);
-  if (!aux) { name(&w,"memory"); put(&w,2); put(&w,0); }
-  size_finish(&w,mark);
-  if (aux) {
-    mark=section(&w,8); put(&w,1+import_fns); size_finish(&w,mark); /* start, function 1 */
-    mark=section(&w,9); put(&w,1);
-    put(&w,1); put(&w,0); put(&w,1); put(&w,import_fns); /* passive run element */
+    if (!aux) {
+      mark=section(&w,5); put(&w,1);
+      put(&w,(memory64?4:0)|(shared?3:0)); put(&w,1);
+      if (shared) uleb(&w,memory64?131072:65536);
+      size_finish(&w,mark);
+    }
+    mark=section(&w,7); put(&w,aux?1:2);
+    name(&w,"run"); put(&w,0); put(&w,import_fns);
+    if (!aux) { name(&w,"memory"); put(&w,2); put(&w,0); }
     size_finish(&w,mark);
-  }
+    if (aux) {
+      mark=section(&w,8); put(&w,1+import_fns); size_finish(&w,mark); /* start, function 1 */
+      mark=section(&w,9); put(&w,1);
+      put(&w,1); put(&w,0); put(&w,1); put(&w,import_fns); /* passive run element */
+      size_finish(&w,mark);
+    }
 
-  mark=section(&w,10); put(&w,aux?2:1);
-  size_t body=size_mark(&w);
+    mark=section(&w,10); put(&w,aux?2:1);
+    body=size_mark(&w);
+  }
   /* Ordered forward CFGs need only nested block labels. Branching out
    * to the end of one skips straight to its target; no loop or pc local. */
   unsigned base=nargs+f->nvars, pc=base+f->nv;
@@ -829,7 +832,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   for (unsigned j=0;j<scratch_count;j++) { put(&w,1); put(&w,W_I64); }
   if (framed) { put(&w,1); put(&w,W_I64); }
   if (cell!=UINT_MAX) { put(&w,1); put(&w,W_I64); }
-  if (framed) leaf_frame(&w,top,(unsigned)f->frame_size,cell,poll!=NULL);
+  if (framed) leaf_frame(&w,top,(unsigned)f->frame_size,cell,poll!=NULL,bundle?3:0);
   if (dispatch) {
     put(&w,0x03); put(&w,0x40); /* loop with i32 pc, initially zero */
     for (unsigned i=0;i<=f->nb;i++) { put(&w,0x02); put(&w,0x40); }
@@ -882,9 +885,11 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   }
   if (dispatch) { put(&w,0x0b); put(&w,0); put(&w,0x0b); put(&w,0); }
   put(&w,0x0b);
-  size_finish(&w,body);
-  if (aux) aux_start(&w);
-  size_finish(&w,mark);
+  if (!bundle) {
+    size_finish(&w,body);
+    if (aux) aux_start(&w);
+    size_finish(&w,mark);
+  }
   if (w.failed) { why="wasm module exceeds output capacity"; goto fail; }
   free(pt); air_release_allocation(&alloc);
   *out=(AirMachineCode){w.p,w.len};
@@ -898,7 +903,7 @@ fail:
 
 int air_compile_wasm(int memory64,int aux,AirFunction *f,AirMachineCode *out,
                      AirRelocs *relocs,AirCompileError *error) {
-  return compile_wasm(memory64,aux,f,out,relocs,error,NULL);
+  return compile_wasm(memory64,aux,f,out,relocs,error,NULL,0);
 }
 
 int air_compile_wasm_jit_runtime(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
@@ -907,7 +912,7 @@ int air_compile_wasm_jit_runtime(AirFunction *f,AirMachineCode *out,AirRelocs *r
       !air_valid(f))
     return air_compile_fail(error,"invalid Wasm JIT compile inputs",0);
   if (!poll) return air_compile_fail(error,"missing Wasm JIT options",0);
-  return compile_wasm(1,1,f,out,relocs,error,poll);
+  return compile_wasm(1,1,f,out,relocs,error,poll,0);
 }
 
 
@@ -915,4 +920,11 @@ int air_compile_wasm_jit(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
                          AirCompileError *error,uint64_t flag,uint64_t check,uint64_t yield) {
   const AirWasmJitOptions poll={.flag=flag,.check=check,.yield=yield};
   return air_compile_wasm_jit_runtime(f,out,relocs,error,&poll);
+}
+
+
+int air_compile_wasm_bundle_leaf(AirFunction *f,AirMachineCode *out,AirCompileError *error) {
+  if (!f || !out || out->bytes || out->size || !air_valid(f) || f->ncalls)
+    return air_compile_fail(error,"invalid Wasm bundle leaf inputs",0);
+  return compile_wasm(1,1,f,out,NULL,error,NULL,1);
 }

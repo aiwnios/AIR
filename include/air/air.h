@@ -82,6 +82,10 @@ typedef struct {
 } AirWasmJitOptions;
 int air_compile_wasm_jit_runtime(AirFunction *f, AirMachineCode *code, AirRelocs *relocs,
                                  AirCompileError *error, const AirWasmJitOptions *options);
+/* Leaf body for the Aiwnios HCRT Wasm64 bundle. Includes local decls
+ * and final end, but no size prefix/sections. Frame-cell import is 3. */
+int air_compile_wasm_bundle_leaf(AirFunction *f, AirMachineCode *body,
+                                 AirCompileError *error);
 void air_relocs_dispose(AirRelocs *relocs);
 void air_machine_code_dispose(AirMachineCode *out);
 
