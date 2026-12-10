@@ -20,15 +20,65 @@ static uint64_t air_width_mask(unsigned width) {
   return UINT64_MAX >> (64-width);
 }
 
-static int air_integer_literal(const AirFunction *f, unsigned id,
-                               uint64_t *bits) {
-  const AirValue *v=&f->v[id];
-  unsigned width=air_int_width(v->type);
+/* Literal arithmetic runs before local folding. See through a small
+ * constant expression at its use, rather than running the optimizer twice.
+ * A shared budget caps the full walk, not just its maximum depth. */
+static int air_integer_literal_walk(const AirFunction *f, unsigned id,
+                                    unsigned width, unsigned *fuel, uint64_t *bits) {
+  const AirValue *v = &f->v[id];
+  if (air_int_width(v->type) != width) return 0;
+  if (v->op == AIR_IMM) {
+    *bits = v->imm;
+    return 1;
+  }
+  if (!*fuel) return 0;
+  --*fuel;
+  uint64_t a, b;
+  switch (v->op) {
+  case AIR_COPY: case AIR_NEG: case AIR_BNOT:
+    if (!air_integer_literal_walk(f, v->a, width, fuel, &a)) return 0;
+    *bits = v->op == AIR_NEG ? UINT64_C(0) - a : v->op == AIR_BNOT ? ~a : a;
+    return 1;
+  case AIR_ADD: case AIR_SUB: case AIR_MUL:
+  case AIR_AND: case AIR_OR: case AIR_XOR:
+    if (!air_integer_literal_walk(f, v->a, width, fuel, &a) ||
+        !air_integer_literal_walk(f, v->b, width, fuel, &b)) return 0;
+    *bits = air_fold_bin(v->op, a, b);
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static inline int air_integer_literal(const AirFunction *f, unsigned id,
+                                      uint64_t *bits) {
+  const AirValue *v = &f->v[id];
+  unsigned width = air_int_width(v->type);
   if (!width) return 0;
-  if (v->op==AIR_IMM) *bits=v->imm;
-  else if (v->op==AIR_NEG && f->v[v->a].op==AIR_IMM &&
-           air_int_width(f->v[v->a].type)==width)
-    *bits=UINT64_C(0)-f->v[v->a].imm;
+  if (v->op == AIR_IMM) *bits = v->imm;
+  else {
+    switch (v->op) {
+    case AIR_COPY: case AIR_NEG: case AIR_BNOT:
+    case AIR_ADD: case AIR_SUB: case AIR_MUL:
+    case AIR_AND: case AIR_OR: case AIR_XOR: break;
+    default: return 0;
+    }
+    unsigned fuel = 6;
+    if (!air_integer_literal_walk(f, id, width, &fuel, bits)) return 0;
+  }
+  *bits &= air_width_mask(width);
+  return 1;
+}
+
+/* Multiplication is already cheap, so don't walk its operand trees on
+ * the common scan. Keep the existing immediate/negated-immediate case. */
+static inline int air_simple_mul_literal(const AirFunction *f, unsigned id,
+                                         unsigned width, uint64_t *bits) {
+  const AirValue *v = &f->v[id];
+  if (v->op == AIR_IMM) *bits = v->imm;
+  else if (v->op == AIR_NEG && f->v[v->a].op == AIR_IMM &&
+           air_int_width(f->v[v->a].type) == width)
+    *bits = UINT64_C(0) - f->v[v->a].imm;
   else return 0;
   *bits &= air_width_mask(width);
   return 1;
@@ -46,14 +96,16 @@ static int air_match_arithmetic(const AirFunction *f, const AirValue *v,
       air_int_width(f->v[v->b].type)!=width) return 0;
   uint64_t d;
   unsigned x=v->a;
-  if (!air_integer_literal(f,v->b,&d)) {
-    if (v->op!=AIR_MUL || !air_integer_literal(f,v->a,&d)) return 0;
-    x=v->b;
-  }
   int signed_op=v->op==AIR_SDIV || v->op==AIR_SMOD;
   if (v->op==AIR_MUL) {
+    if (!air_simple_mul_literal(f,v->b,width,&d)) {
+      if (!air_simple_mul_literal(f,v->a,width,&d)) return 0;
+      x=v->b;
+    }
     unsigned shift;
     if (!air_is_pow2(d,&shift) || !shift) return 0;
+  } else if (!air_integer_literal(f,v->b,&d)) {
+    return 0;
   } else if (!d || (signed_op && d==air_width_mask(width))) {
     return 0; /* Preserve existing zero and signed MIN/-1 behavior. */
   }
@@ -232,6 +284,48 @@ static void air_free_integer_copy(AirFunction *w) {
   free(w->v); free(w->block); free(w->vars); free(w->calls); free(w->call_args);
 }
 
+enum { AIR_REM_PREDICATE = 1u, AIR_REM_VALUE = 2u };
+
+static inline int air_is_rem(AirOp op) { return op == AIR_UMOD || op == AIR_SMOD; }
+
+static inline void air_note_rem_value(const AirFunction *f, unsigned *uses, unsigned id) {
+  if (air_is_rem(f->v[id].op)) uses[id] |= AIR_REM_VALUE;
+}
+
+/* The inverse-multiply predicate consumes the dividend directly. If all uses
+ * take that path, building a remainder first only gives DCE work to undo.
+ * Reuse the not-yet-written remap buffer for the two use flags. */
+static void air_plan_remainder_uses(const AirFunction *f, unsigned *uses) {
+  for (unsigned i = 0; i < f->nv; i++) {
+    const AirValue *v = &f->v[i];
+    AirLiteralArith lit;
+    if (v->op == AIR_ICMP) {
+      const AirValue *rem = air_match_divisibility(f, v, &lit);
+      if (rem) {
+        uses[rem - f->v] |= AIR_REM_PREDICATE;
+        continue;
+      }
+    }
+    if (v->op == AIR_CALL) {
+      const AirCall *call = &f->calls[v->aux];
+      if (!call->is_short) air_note_rem_value(f, uses, v->a);
+      if (call->has_vargc_val) air_note_rem_value(f, uses, call->vargc_val);
+      for (unsigned j = 0; j < call->nargs; j++)
+        air_note_rem_value(f, uses, f->call_args[call->arg_start + j].val);
+      continue;
+    }
+    int arity = air_arity(v->op);
+    if (arity >= 1) air_note_rem_value(f, uses, v->a);
+    if (arity >= 2) air_note_rem_value(f, uses, v->b);
+    if (arity == 3) air_note_rem_value(f, uses, v->c);
+  }
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI)
+      air_note_rem_value(f, uses, b->result);
+  }
+}
+
 static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFunction *w) {
   *w=*f;
   w->nv=0;
@@ -239,12 +333,20 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
   w->ncall_args=0;
   w->vcap=f->nv > 64 ? f->nv : 64;
   w->v=malloc(w->vcap*sizeof *w->v);
-  w->block=calloc(f->nb,sizeof *w->block);
+  w->block=malloc(f->nb*sizeof *w->block);
   w->bcap=f->nb;
-  w->vars=calloc(f->nvars ? f->nvars : 1,sizeof *w->vars);
+  w->vars=f->nvars ? malloc(f->nvars*sizeof *w->vars) : NULL;
   w->varcap=f->nvars;
   unsigned ca=0, calls=0;
-  for (unsigned i=0;i<f->nv;i++) if (f->v[i].op==AIR_CALL) {
+  int predicate_only_plan = 0;
+  for (unsigned i=0;i<f->nv;i++) {
+    const AirValue *v = &f->v[i];
+    if (!predicate_only_plan && v->op == AIR_ICMP &&
+        (air_is_rem(f->v[v->a].op) || air_is_rem(f->v[v->b].op))) {
+      AirLiteralArith lit;
+      predicate_only_plan = air_match_divisibility(f, v, &lit) != NULL;
+    }
+    if (f->v[i].op != AIR_CALL) continue;
     unsigned n=f->calls[f->v[i].aux].nargs;
     if (n>AIR_MAX_VALUES-ca) {
       w->calls=NULL; w->call_args=NULL;
@@ -252,12 +354,18 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
     }
     ca+=n; calls++;
   }
-  w->calls=calloc(calls?calls:1,sizeof *w->calls);
-  w->call_args=calloc(ca?ca:1,sizeof *w->call_args);
+  w->calls=calls ? malloc(calls*sizeof *w->calls) : NULL;
+  w->call_args=ca ? malloc(ca*sizeof *w->call_args) : NULL;
   w->callcap=calls; w->call_argcap=ca;
-  unsigned *map=calloc(f->nv?f->nv:1,sizeof *map);
+  /* Definitions are remapped before use, so only the predicate-use
+     planner needs an initialized map. Empty metadata needs no allocation. */
+  size_t map_count=f->nv ? f->nv : 1u;
+  unsigned *map=predicate_only_plan ? calloc(map_count,sizeof *map)
+                                   : malloc(map_count*sizeof *map);
   int ok=0;
-  if (!map || !w->v || !w->block || !w->vars || !w->calls || !w->call_args) goto done;
+  if (!map || !w->v || !w->block || (f->nvars && !w->vars) ||
+      (calls && !w->calls) || (ca && !w->call_args)) goto done;
+  if (predicate_only_plan) air_plan_remainder_uses(f, map);
   for (unsigned i=0;i<f->nvars;i++) {
     w->vars[i]=f->vars[i];
     if (narrow_int(w->vars[i].type)) w->vars[i].type=AIR_U64;
@@ -269,6 +377,10 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
     dest->start=w->nv;
     for (unsigned i=b->start;i<b->end;i++) {
       AirValue v=f->v[i];
+      if (predicate_only_plan && map[i] == AIR_REM_PREDICATE) {
+        map[i] = UINT_MAX;
+        continue;
+      }
       AirType type=v.type;
       int arity=air_arity(v.op);
       AirType a=arity>=1 ? f->v[v.a].type : AIR_U64;

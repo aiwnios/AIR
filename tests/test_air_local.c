@@ -575,7 +575,39 @@ static void nested_bounds(int outer_max, int unsigned_order, uint64_t inner,
   free(alloc.last); free(alloc.reg); free(alloc.spill);
 }
 
+static void interval_fold(int ordered, int keep_other_use, int is_unsigned) {
+  uint64_t lo = is_unsigned ? UINT64_MAX - 100 : (uint64_t)-40;
+  uint64_t hi = is_unsigned ? UINT64_MAX - 30 : 30;
+  if (!ordered) { uint64_t t=lo; lo=hi; hi=t; }
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=hi},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=is_unsigned?AIR_CC_UGE:AIR_CC_SGE,.a=1,.b=0},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=lo},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=is_unsigned?AIR_CC_ULE:AIR_CC_SLE,.a=3,.b=0},
+    {.op=AIR_AND,.type=AIR_BOOL,.a=4,.b=2},
+    {.op=AIR_ADD,.type=AIR_U64,.a=5,.b=2},
+  };
+  AirBlock b={.end=keep_other_use?7u:6u,.exit=AIR_RET,.result=keep_other_use?6u:5u};
+  AirFunction f={.v=v,.nv=b.end,.block=&b,.nb=1,.argc=1};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  if (!ordered) assert(v[5].op==AIR_IMM && !v[5].imm);
+  else if (keep_other_use) assert(v[5].op==AIR_AND && v[2].op==AIR_ICMP);
+  else {
+    assert(v[2].op==AIR_IMM && v[2].imm==hi-lo);
+    assert(v[4].op==AIR_SUB && v[4].a==0 && v[4].b==3);
+    assert(v[5].op==AIR_ICMP && v[5].aux==AIR_CC_ULE);
+  }
+  free(a.last); free(a.reg); free(a.spill);
+}
+
 int main(void) {
+  interval_fold(1,0,0);
+  interval_fold(1,0,1);
+  interval_fold(0,0,0);
+  interval_fold(1,1,1);
+
   literal_diamond(0,0);
   literal_diamond(0,1);
   literal_diamond(1,0);

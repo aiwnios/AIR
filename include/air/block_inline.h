@@ -165,6 +165,30 @@ static inline int air_inline_extract(const AirFunction *f, AirInlineLeaf *out) {
   return 1;
 }
 
+/* Structural equality for already-proven templates, including their types
+ * and every semantic operand (source lines and stale unused fields differ
+ * after independent lowering). This does not resolve or validate a callee. */
+static inline int air_inline_same_template(const AirInlineLeaf *a, const AirInlineLeaf *b) {
+  if (a->n != b->n || a->argc != b->argc || a->result != b->result) return 0;
+  for (unsigned i = 0; i < a->n; i++) {
+    const AirValue *x = &a->value[i], *y = &b->value[i];
+    if (x->op != y->op || x->type != y->type) return 0;
+    int n = air_arity(x->op);
+    if ((n >= 1 && x->a != y->a) || (n >= 2 && x->b != y->b) ||
+        (n == 3 && x->c != y->c)) return 0;
+    switch (x->op) {
+    case AIR_ARG: case AIR_IMM:
+      if (x->imm != y->imm) return 0;
+      break;
+    case AIR_ICMP: case AIR_SEXT: case AIR_ZEXT:
+      if (x->aux != y->aux) return 0;
+      break;
+    default: break;
+    }
+  }
+  return 1;
+}
+
 /* Narrow arguments/results need the same type (or a real conversion),
  * because substitution also replaces the type seen by width legalization. */
 static inline int air_inline_types_fit(AirType a, AirType b) {

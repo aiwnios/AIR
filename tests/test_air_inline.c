@@ -152,6 +152,25 @@ static void test_narrow_return_tree(void) {
   assert(cv[cb.result].type==AIR_I8 && cv[cv[cb.result].a].op==AIR_SELECT);
 }
 
+static void test_template_identity(const AirInlineLeaf *leaf) {
+  AirInlineLeaf other=*leaf;
+  assert(air_inline_same_template(leaf,&other));
+  other.value[1].line++;
+  other.value[1].a=25; /* Not an operand of IMM. */
+  assert(air_inline_same_template(leaf,&other));
+  other.value[1].imm++;
+  assert(!air_inline_same_template(leaf,&other));
+  other=*leaf;
+  other.value[2].b=0;
+  assert(!air_inline_same_template(leaf,&other));
+  other=*leaf;
+  other.value[0].type=AIR_U64;
+  assert(!air_inline_same_template(leaf,&other));
+  other=*leaf;
+  other.argc++;
+  assert(!air_inline_same_template(leaf,&other));
+}
+
 static void test_splice(const AirInlineLeaf *leaf) {
   AirValue values[] = {
     {.op=AIR_IMM,.imm=5},
@@ -225,6 +244,51 @@ static void test_late_divisor(void) {
   assert(high_mul==1);
   free(a.last); free(a.reg); free(a.spill);
   air_free_integer_copy(&f);
+}
+
+static void test_early_divisor_and_predicate(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=3},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=4},
+    {.op=AIR_ADD,.type=AIR_U64,.a=1,.b=2},
+    {.op=AIR_COPY,.type=AIR_U64,.a=3},
+    {.op=AIR_UDIV,.type=AIR_U64,.a=0,.b=4},
+    {.op=AIR_IMM,.type=AIR_U64},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_EQ,.a=5,.b=6},
+    {.op=AIR_ADD,.type=AIR_U64,.a=5,.b=7},
+  };
+  AirBlock b={.end=6,.exit=AIR_RET,.result=5};
+  AirFunction f={.v=v,.nv=6,.block=&b,.nb=1,.argc=1}, out;
+  assert(air_valid(&f) && air_needs_integer_lowering(&f));
+  assert(air_lower_integer_copy(AIR_TARGET_X64_SYSV,&f,&out) && air_valid(&out));
+  unsigned recip=0;
+  for (unsigned i=0;i<out.nv;i++) {
+    assert(out.v[i].op!=AIR_UDIV);
+    recip+=out.v[i].op==AIR_UMULHI;
+  }
+  assert(recip==1);
+  air_free_integer_copy(&out);
+
+  v[3].op=AIR_SUB; v[2].imm=3; /* x / (3 - 3) must still trap. */
+  assert(!air_needs_integer_lowering(&f));
+  v[3].op=AIR_ADD; v[2].imm=4;
+  v[5].op=AIR_UMOD;
+  for (unsigned exact=0;exact<2;exact++) {
+    b.end=f.nv=8+exact; b.result=7+exact;
+    assert(air_valid(&f) && air_needs_integer_lowering(&f));
+    assert(air_lower_integer_copy(AIR_TARGET_X64_SYSV,&f,&out) && air_valid(&out));
+    recip=0;
+    for (unsigned i=0;i<out.nv;i++) recip+=out.v[i].op==AIR_UMULHI;
+    assert(recip==exact); /* No full remainder if only the predicate reads it. */
+    air_free_integer_copy(&out);
+  }
+  b.end=f.nv=8; b.result=5;
+  assert(air_lower_integer_copy(AIR_TARGET_X64_SYSV,&f,&out) && air_valid(&out));
+  recip=0;
+  for (unsigned i=0;i<out.nv;i++) recip+=out.v[i].op==AIR_UMULHI;
+  assert(recip==1); /* Terminator uses count, even with a predicate present. */
+  air_free_integer_copy(&out);
 }
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -386,11 +450,13 @@ static void test_native(void) {
 int main(void) {
   AirInlineLeaf leaf;
   test_leaf_proof(&leaf);
+  test_template_identity(&leaf);
   test_return_tree();
   test_narrow_return_tree();
   test_dead_template_values();
   test_splice(&leaf);
   test_late_divisor();
+  test_early_divisor_and_predicate();
 #if defined(__linux__) && defined(__x86_64__)
   test_native();
   test_native_clamp();

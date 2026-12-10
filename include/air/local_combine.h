@@ -154,6 +154,56 @@ static inline unsigned air_local_fold_bounds(const AirFunction *f, unsigned i) {
                       f->v[inner.literal].imm) ? outer.literal : i;
 }
 
+/* Interpret an inclusive integer comparison as x >= bound or x <= bound,
+ * with either operand order. Keep the comparison's signedness. */
+static inline int air_local_interval_end(const AirFunction *f, const AirValue *v,
+                                         unsigned *x, unsigned *bound, int *lower) {
+  if (v->op != AIR_ICMP ||
+      (v->aux != AIR_CC_SLE && v->aux != AIR_CC_SGE &&
+       v->aux != AIR_CC_ULE && v->aux != AIR_CC_UGE)) return 0;
+  int ac = f->v[v->a].op == AIR_IMM, bc = f->v[v->b].op == AIR_IMM;
+  if (ac == bc || air_int_width(f->v[v->a].type) != 64 ||
+                  air_int_width(f->v[v->b].type) != 64) return 0;
+  *x = ac ? v->b : v->a;
+  *bound = ac ? v->a : v->b;
+  *lower = (v->aux == AIR_CC_SGE || v->aux == AIR_CC_UGE) ^ ac;
+  return 1;
+}
+
+static inline int air_local_fold_interval(AirFunction *f, const AirBlock *blk,
+                                          AirLocalUses *uses, unsigned i) {
+  AirValue *v = &f->v[i], *a = &f->v[v->a], *b = &f->v[v->b];
+  unsigned x, y, lo, hi;
+  int alower, blower;
+  if (!air_local_interval_end(f, a, &x, &lo, &alower) ||
+      !air_local_interval_end(f, b, &y, &hi, &blower) ||
+      x != y || alower == blower || air_local_cc_family(a->aux) != air_local_cc_family(b->aux))
+    return 0;
+  if (!alower) { unsigned t = lo; lo = hi; hi = t; }
+  uint64_t low = f->v[lo].imm, high = f->v[hi].imm;
+  if (!air_fold_icmp(a->aux < AIR_CC_ULT ? AIR_CC_SLE : AIR_CC_ULE, low, high)) {
+    air_local_imm(v, 0);
+    return 1;
+  }
+  if (high - low == UINT64_MAX) {
+    air_local_imm(v, 1);
+    return 1;
+  }
+  if (!air_local_only_user(uses, f, blk, v->a, i) ||
+      !air_local_only_user(uses, f, blk, v->b, i)) return 0;
+  /* Reuse the two old comparisons. Unsigned subtraction wraps exactly
+   * the values below the lower bound out of the accepted interval. */
+  unsigned lit = v->a < v->b ? v->a : v->b;
+  unsigned delta = v->a < v->b ? v->b : v->a;
+  f->v[lit] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = high - low,
+                        .line = f->v[lit].line};
+  f->v[delta] = (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = x, .b = lo,
+                          .line = f->v[delta].line};
+  v->op = AIR_ICMP; v->aux = AIR_CC_ULE; v->a = delta; v->b = lit;
+  air_local_new_use(uses, x); air_local_new_use(uses, lo);
+  return 1;
+}
+
 static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
                                          AirLocalUses *uses, unsigned i) {
   AirValue *v=&f->v[i];
@@ -247,6 +297,8 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
   }
 
   if (op==AIR_AND || op==AIR_OR || op==AIR_XOR) {
+    if (op==AIR_AND && a->op==AIR_ICMP && b->op==AIR_ICMP &&
+        air_local_fold_interval(f,blk,uses,i)) return i;
     if (a->op==AIR_ICMP && b->op==AIR_ICMP &&
         a->a==b->a && a->b==b->b &&
         !air_is_float_type(f->v[a->a].type) &&
