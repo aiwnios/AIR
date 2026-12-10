@@ -352,6 +352,18 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     for (unsigned j=0;j<9;j++) put(w,0x80);
     put(w,0);
     break;
+  case AIR_WASM_AOT_YIELD:
+    if (calls->indirect_type!=1 || a!=W_I64 || b!=W_I64 || t!=W_I64) return 0;
+    if (frame_cell!=UINT_MAX)
+      enter_nested(w,frame_top,frame_cell,(unsigned)f->frame_size);
+    GET(v->a); GET(v->b);
+    local(w,0x10,1); /* __aiwn_yield; directly suspends the active stack */
+    if (frame_cell!=UINT_MAX) {
+      local(w,0x21,base+i);
+      leave_nested(w,frame_top,frame_cell);
+      return 1;
+    }
+    break;
   case AIR_WASM_TRY:
     if (!calls->opt || a!=W_I64 || t!=W_I64 ||
         frame_top==UINT_MAX || try_target==UINT_MAX) return 0;
@@ -908,6 +920,9 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       if (f->v[i].op==AIR_WASM_TRY) {
         if (b->exit!=AIR_JNZ || b->result!=i || alloc.last[i]!=b->end+1) {
           why="noncanonical HolyC setjmp use"; line=(unsigned)f->v[i].line; goto fail;
+        }
+        for (unsigned j=i+1;j<b->end;j++) if (alloc.last[j]) {
+          why="setjmp must end its Wasm block"; line=(unsigned)f->v[i].line; goto fail;
         }
         target=b->target;
       }

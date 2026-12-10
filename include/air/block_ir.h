@@ -85,6 +85,7 @@ static inline int air_arity(AirOp op) {
   case AIR_BITOP:
   case AIR_MEMCPY_SMALL:
   case AIR_MEMCMP_SMALL:
+  case AIR_WASM_AOT_YIELD:
     return 2;
   case AIR_SELECT:
   case AIR_V128_BIN_MEM:
@@ -117,6 +118,7 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_BOUNDS_CHECK:
   case AIR_WASM_TRY:
   case AIR_WASM_LONGJMP:
+  case AIR_WASM_AOT_YIELD:
   case AIR_CALL:
   case AIR_RAW_ASM:
   case AIR_SDIV:

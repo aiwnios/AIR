@@ -67,3 +67,4 @@ AIR_OPCODE(AIR_V128_BIN_MEM, v128_bin_mem)  /* a = dst, b = lhs, c = rhs, aux = 
 AIR_OPCODE(AIR_ATOMIC_CAS, atomic_cas)  /* a = addr, b = expected, c = replacement; aux = bytes */
 AIR_OPCODE(AIR_WASM_TRY, wasm_try)  /* a = HolyC pad; direct JNZ condition */
 AIR_OPCODE(AIR_WASM_LONGJMP, wasm_longjmp)  /* a = HolyC pad; throws the shared tag */
+AIR_OPCODE(AIR_WASM_AOT_YIELD, wasm_aot_yield)  /* a = self, b = next; bundle yield import */

@@ -92,8 +92,8 @@ static int air_local_cc_mask(int cc) {
 }
 
 static inline int air_local_candidate(AirOp op, AirOp lhs, AirOp rhs) {
-  /* AIR opcodes currently fit in a single word. Each row says which
-   * producers can start a rule without inspecting their own operands. */
+  /* The local combine rule's producer opcodes fit in one word. Other
+   * producers cannot match and must not become out-of-range shifts. */
 #define OPBIT(x) (UINT64_C(1) << AIR_##x)
 #define BITS (OPBIT(ZEXT)|OPBIT(LOAD)|OPBIT(AND)|OPBIT(OR)|OPBIT(ICMP)|OPBIT(FCMP)|OPBIT(ZERO))
   static const uint64_t shape[AIR_OP_COUNT]={
@@ -103,10 +103,12 @@ static inline int air_local_candidate(AirOp op, AirOp lhs, AirOp rhs) {
     [AIR_ICMP]=BITS|OPBIT(SUB),
     [AIR_SHL]=OPBIT(SHL), [AIR_SHR]=OPBIT(SHR), [AIR_SAR]=OPBIT(SAR)
   };
-  _Static_assert(AIR_OP_COUNT<=64,"extend local combine opcode mask");
+  _Static_assert(AIR_SAR<64 && AIR_LOAD<64 && AIR_SELECT<64,
+                 "extend local combine producer opcode mask");
 #undef BITS
 #undef OPBIT
-  return ((shape[op]>>lhs)|(shape[op]>>rhs))&1u;
+  unsigned a=(unsigned)lhs, b=(unsigned)rhs;
+  return ((a<64 ? shape[op]>>a : 0)|(b<64 ? shape[op]>>b : 0))&1u;
 }
 
 /* Recover min/max from operands, not a symbol name. Only compare-and-
