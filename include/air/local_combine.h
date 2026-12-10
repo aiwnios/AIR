@@ -81,6 +81,55 @@ static AirLocalBits air_local_bits(const AirFunction *f, const AirValue *v) {
   return k;
 }
 
+/* A same-width integer load followed by a sign/zero extension can
+ * perform that extension at the load. Never change the access size or
+ * position (a wider read can touch a different page). For an unsigned
+ * load followed by a wider extension, or a boolean, no work is needed.
+ * Mutate a producer only with a unique consumer, and discard cached
+ * reload facts referring to its old representation. */
+static inline unsigned air_local_extend(AirFunction *f, const AirBlock *b,
+                                        AirLocalUses *uses, AirReloadCache *cache,
+                                        unsigned i) {
+  AirValue *ext=&f->v[i], *v=&f->v[ext->a];
+  if (air_int_width(ext->type)!=64 || air_is_float_type(v->type)) return i;
+  unsigned width=(unsigned)ext->aux;
+  if (width!=1 && width!=2 && width!=4) return i;
+  if (air_is_boolean(v) && air_int_width(v->type)==64) return ext->a;
+  if (v->op!=AIR_LOAD || (v->aux&~31) || air_int_width(v->type)!=64) return i;
+  unsigned bytes=(unsigned)v->aux&15u, is_signed=(unsigned)v->aux&16u;
+  if (width<bytes || (bytes!=1 && bytes!=2 && bytes!=4)) return i;
+  unsigned want=ext->op==AIR_SEXT?16u:0u;
+  if (width>bytes) return !is_signed || want ? ext->a : i;
+  if (is_signed!=want) {
+    if (!air_local_only_user(uses,f,b,ext->a,i)) return i;
+    v->aux=(int)(bytes|want);
+    if (cache->count && f->v[v->a].op==AIR_FRAME_ADDR) cache->count=0;
+  }
+  return ext->a;
+}
+
+/* Translations and XOR by a fixed word are bijections, including at the
+ * wrap point. Cancellation is only valid for equality, not ordering. */
+static inline int air_local_equal_inputs(const AirFunction *f, const AirValue *v,
+                                         unsigned *out_x, unsigned *out_y) {
+  const AirValue *a=&f->v[v->a], *b=&f->v[v->b];
+  if (v->aux>AIR_CC_NE || a->op!=b->op ||
+      (a->op!=AIR_ADD && a->op!=AIR_SUB && a->op!=AIR_XOR)) return 0;
+  unsigned width=air_int_width(a->type);
+  if (!width || air_int_width(b->type)!=width) return 0;
+  int commutes=a->op!=AIR_SUB;
+  unsigned x,y;
+  if (a->a==b->a) { x=a->b; y=b->b; }
+  else if (a->b==b->b) { x=a->a; y=b->a; }
+  else if (commutes && a->a==b->b) { x=a->b; y=b->a; }
+  else if (commutes && a->b==b->a) { x=a->a; y=b->b; }
+  else return 0;
+  if (air_int_width(f->v[x].type)!=width || air_int_width(f->v[y].type)!=width)
+    return 0;
+  *out_x=x; *out_y=y;
+  return 1;
+}
+
 /* lt, eq, gt masks; equality is shared, ordering needs one signedness. */
 static int air_local_cc_family(int cc) {
   return cc<=AIR_CC_NE?0:cc<=AIR_CC_SGE?1:2;
@@ -100,7 +149,7 @@ static inline int air_local_candidate(AirOp op, AirOp lhs, AirOp rhs) {
     [AIR_ADD]=OPBIT(ADD)|OPBIT(SUB),
     [AIR_SUB]=OPBIT(ADD)|OPBIT(SUB),
     [AIR_AND]=BITS, [AIR_OR]=BITS, [AIR_XOR]=OPBIT(XOR)|OPBIT(ICMP),
-    [AIR_ICMP]=BITS|OPBIT(SUB),
+    [AIR_ICMP]=BITS|OPBIT(SUB)|OPBIT(ADD)|OPBIT(XOR),
     [AIR_SHL]=OPBIT(SHL), [AIR_SHR]=OPBIT(SHR), [AIR_SAR]=OPBIT(SAR)
   };
   _Static_assert(AIR_SAR<64 && AIR_LOAD<64 && AIR_SELECT<64,
@@ -246,9 +295,19 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     if (a->op==AIR_IMM && b->op!=AIR_IMM && v->aux<=AIR_CC_NE) {
       unsigned t=v->a; v->a=v->b; v->b=t; a=&f->v[v->a]; b=&f->v[v->b];
     }
-    if (b->op!=AIR_IMM) return i;
+    if (b->op!=AIR_IMM) {
+      unsigned x,y;
+      if (air_local_equal_inputs(f,v,&x,&y)) {
+        if (x==y) air_local_imm(v,v->aux==AIR_CC_EQ);
+        else {
+          v->a=x; v->b=y;
+          air_local_new_use(uses,x); air_local_new_use(uses,y);
+        }
+      }
+      return i;
+    }
     uint64_t c=b->imm;
-    if (v->aux<=AIR_CC_NE && c==0 && a->op==AIR_SUB &&
+    if (v->aux<=AIR_CC_NE && c==0 && (a->op==AIR_SUB || a->op==AIR_XOR) &&
         air_int_width(a->type)==64 && air_int_width(f->v[a->a].type)==64 &&
         air_int_width(f->v[a->b].type)==64) {
       v->a=a->a; v->b=a->b;

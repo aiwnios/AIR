@@ -116,6 +116,73 @@ static void fuzz(const char *type,unsigned width,int is_signed) {
   assert(fn(UINT64_MAX)==(is_signed?UINT64_MAX:mask));
   munmap((void*)fn,n);
 }
+/* Compile one function per case and compare its output with an independent
+ * low-bits oracle. Passing garbage in high bits exercises the actual ABI. */
+static void bounded_word_ops(const char *type,unsigned width,int is_signed) {
+  uint64_t mask=UINT64_MAX>>(64-width), seed=4354;
+  const char *names[]={"and","or","xor","shr","udiv","umod","select"};
+  for (unsigned j=0;j<7;j++) {
+    char text[768];
+    snprintf(text,sizeof text,"air 3\nfn f %s %s %s u64\nblock 0\n"
+      "0 = arg %s 0 0 0 0 0\n1 = arg %s 0 0 0 0 1\n2 = arg u64 0 0 0 0 2\n"
+      "3 = %s %s %d %d %d 0 0\nret 3\n",
+      type,type,type,type,type,names[j],type,j==6?2:0,j==6?0:1,j==6?1:0);
+    size_t size; uint64_t (*fn)(uint64_t,uint64_t,uint64_t)=load(text,&size);
+    for (unsigned k=0;k<256;k++) {
+      uint64_t a=step(&seed), b=step(&seed), x=a&mask, y=b&mask, z;
+      if (j==3) b=y=k%width;
+      if ((j==4 || j==5) && !y) b=y=1;
+      switch(j) {
+      case 0: z=x&y; break; case 1: z=x|y; break; case 2: z=x^y; break;
+      case 3: z=x>>y; break; case 4: z=x/y; break; case 5: z=x%y; break;
+      default: z=(k&1)?x:y; break;
+      }
+      if (is_signed && width<64) z=(uint64_t)widen(z,width);
+      assert(fn(a,b,k&1)==z);
+    }
+    munmap((void*)fn,size);
+  }
+  for (unsigned j=0;j<3;j++) for (unsigned side=0;side<2;side++) {
+    const char *bin=(const char*[]){"add","sub","xor"}[j];
+    const unsigned eq=side?AIR_CC_EQ:AIR_CC_NE;
+    unsigned lhs0=side?2:0, rhs0=side?0:2;
+    unsigned lhs1=(side || j!=1)?2:1, rhs1=(side || j!=1)?1:2;
+    char text[768];
+    snprintf(text,sizeof text,"air 3\nfn f u64 %s %s %s\nblock 0\n"
+      "0 = arg %s 0 0 0 0 0\n1 = arg %s 0 0 0 0 1\n2 = arg %s 0 0 0 0 2\n"
+      "3 = %s %s %u %u 0 0 0\n4 = %s %s %u %u 0 0 0\n"
+      "5 = icmp bool 3 4 0 %u 0\nret 5\n",
+      type,type,type,type,type,type,bin,type,lhs0,rhs0,bin,type,lhs1,rhs1,eq);
+    size_t size; uint64_t (*fn)(uint64_t,uint64_t,uint64_t)=load(text,&size);
+    for (unsigned k=0;k<256;k++) {
+      uint64_t a=step(&seed),b=k%2?step(&seed):a^~mask,c=step(&seed);
+      assert(fn(a,b,c)==(((a&mask)==(b&mask))==(eq==AIR_CC_EQ)));
+    }
+    munmap((void*)fn,size);
+  }
+}
+
+static void extend_loaded_words(void) {
+  for (unsigned l=1;l<=4;l*=2) for (unsigned w=1;w<=4;w*=2)
+    for (unsigned sl=0;sl<2;sl++) for (unsigned se=0;se<2;se++)
+    for (unsigned shared=0;shared<2;shared++) {
+      char text[512];
+      snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = load u64 0 0 0 %u 0\n"
+        "2 = %s u64 1 0 0 %u 0\n%s",l+16*sl,se?"sext":"zext",w,
+        shared?"3 = xor u64 1 2 0 0 0\nret 3\n":"ret 2\n");
+      size_t size; uint64_t (*fn)(const void *)=load(text,&size);
+      uint64_t seed=55, lmask=UINT64_MAX>>(64-8*l), wmask=UINT64_MAX>>(64-8*w);
+      for (unsigned k=0;k<128;k++) {
+        uint64_t raw=step(&seed);
+        uint64_t input=sl?(uint64_t)widen(raw,8*l):raw&lmask;
+        uint64_t out=se?(uint64_t)widen(input,8*w):input&wmask;
+        assert(fn(&raw)==(shared?input^out:out));
+      }
+      munmap((void*)fn,size);
+    }
+}
+
 static void literal_arithmetic(const char *type,unsigned width,int is_signed) {
   const uint64_t mask=UINT64_MAX>>(64-width), sign=UINT64_C(1)<<(width-1);
   char text[320];
@@ -216,6 +283,10 @@ int main(void) {
     air_machine_code_dispose(&code);
   }
 #if defined(__linux__) && defined(__x86_64__)
+  extend_loaded_words();
+  const char *width_types[]={"i8","u8","i16","u16","i32","u32","i64","u64"};
+  for (unsigned j=0;j<8;j++)
+    bounded_word_ops(width_types[j],8u<<(j/2),!(j&1));
   fuzz("i8",8,1); fuzz("u8",8,0);
   fuzz("i16",16,1); fuzz("u16",16,0);
   fuzz("i32",32,1); fuzz("u32",32,0);

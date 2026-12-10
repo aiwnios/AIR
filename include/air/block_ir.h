@@ -1091,6 +1091,10 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
           continue;
         }
       }
+      if (AIR_ENABLE_LOCAL_COMBINE && (v->op==AIR_ZEXT || v->op==AIR_SEXT)) {
+        unsigned kept=air_local_extend(f,b,&local,&cache,i);
+        if (kept!=i) { source[i]=kept; continue; }
+      }
       /* Truncation composes with previous extensions. Keep the extension
        * if it would otherwise change upper bits needed by a consumer/ABI. */
       if ((v->op == AIR_ZEXT || v->op == AIR_SEXT) &&

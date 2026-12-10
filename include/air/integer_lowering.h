@@ -273,6 +273,24 @@ static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
   return lit->is_signed ? air_word_apply_sign(w,q,sign) : q;
 }
 
+/* The map holds canonical low bits for every narrow result. Some word
+ * operations cannot set a bit beyond their inputs, so avoid manufacturing
+ * a redundant ZEXT just to remove it later. SHR takes its bound from
+ * the value, not the shift count. Nothing here removes a divide/trap. */
+static inline int air_result_fits_narrow(AirOp op, AirType dst, AirType a,
+                                         AirType b, AirType c) {
+  unsigned n=air_int_width(dst), x=air_int_width(a), y=air_int_width(b);
+  switch (op) {
+  case AIR_ZERO: case AIR_ICMP: case AIR_FCMP: return 1;
+  case AIR_AND: return (x && x<=n) || (y && y<=n);
+  case AIR_OR: case AIR_XOR: return x && x<=n && y && y<=n;
+  case AIR_SHR: case AIR_UDIV: return x && x<=n;
+  case AIR_UMOD: return (x && x<=n) || (y && y<=n);
+  case AIR_SELECT: return y && y<=n && air_int_width(c) && air_int_width(c)<=n;
+  default: return 0;
+  }
+}
+
 static unsigned abi_extend(AirFunction *w, unsigned id, AirType t, AirTarget target) {
   if (!narrow_int(t)) return id;
   /* RV64 psABI widens u32 to 32, then sign extends it to XLEN. */
@@ -385,6 +403,12 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
       int arity=air_arity(v.op);
       AirType a=arity>=1 ? f->v[v.a].type : AIR_U64;
       AirType btype=arity>=2 ? f->v[v.b].type : AIR_U64;
+      /* Cancel before widening injects masks between a narrow compare and
+       * its producers. Equality uses the low bits regardless of signedness. */
+      if (v.op==AIR_ICMP && narrow_int(a)) {
+        unsigned x,y;
+        if (air_local_equal_inputs(f,&v,&x,&y)) { v.a=x; v.b=y; }
+      }
       if (arity>=1) v.a=map[v.a];
       if (arity>=2) v.b=map[v.b];
       if (arity==3) v.c=map[v.c];
@@ -453,7 +477,9 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
       }
       if (v.a==UINT_MAX || v.b==UINT_MAX || v.c==UINT_MAX) goto done;
       id=narrow_emit(w,v);
-      if (v.op!=AIR_IMM && v.op!=AIR_VSET)
+      if (narrow_int(type) && v.op!=AIR_IMM && v.op!=AIR_VSET &&
+          !air_result_fits_narrow(v.op,type,a,btype,
+                                  arity==3?f->v[f->v[i].c].type:AIR_U64))
         id=narrow_ext(w,id,type,0);
       if (id==UINT_MAX) goto done;
       map[i]=id;
