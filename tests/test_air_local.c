@@ -602,7 +602,85 @@ static void interval_fold(int ordered, int keep_other_use, int is_unsigned) {
   free(a.last); free(a.reg); free(a.spill);
 }
 
+/* Both edges, swapped operands, mutable slots and an independent entry. */
+static void edge_facts(int mode) {
+  AirValue v[] = {
+    VGET, IMM(8), {.op=AIR_ICMP,.type=AIR_BOOL,.a=0,.b=1,.aux=AIR_CC_ULT},
+    IMM(5),
+    VGET, IMM(16), {.op=AIR_ICMP,.type=AIR_BOOL,.a=5,.b=4,.aux=AIR_CC_UGT},
+    IMM(10), IMM(20), IMM(30)
+  };
+  AirBlock b[] = {
+    BLOCK(0,3,AIR_JNZ,2,2), BLOCK(3,4,AIR_RET,3,0),
+    BLOCK(4,7,AIR_JNZ,6,4), BLOCK(7,8,AIR_RET,7,0),
+    BLOCK(8,9,AIR_RET,8,0), BLOCK(9,10,AIR_RET,9,0)
+  };
+  if (mode == 1) {  /* Independent entry to b2. */
+    b[5] = (AirBlock)BLOCK(9,10,AIR_JMP,0,2);
+  } else if (mode == 2) { /* righthand block can be entered indirectly. */
+    v[9] = (AirValue){.op=AIR_LADDR,.type=AIR_I64,.aux=2};
+  } else if (mode == 3) { /* False edge implies x >= 8. */
+    b[0].target = 4;
+    b[1] = (AirBlock)BLOCK(3,7,AIR_JNZ,6,4);
+    b[2] = (AirBlock)BLOCK(7,7,AIR_JMP,0,3);
+    v[5].imm = 8;
+  } else if (mode == 4) { /* Predicated old value differs from successor's value. */
+    v[3] = (AirValue)VSET(1);
+    b[0].end = b[1].start = 4;
+    b[1] = (AirBlock)BLOCK(4,4,AIR_JMP,0,5);
+  } else if (mode == 5) { /* A comparison with a different value. */
+    v[5].imm = 6;
+  } else if (mode == 6) { /* ARG rereads are deliberately outside the rule. */
+    v[0].op = v[4].op = AIR_ARG;
+  } else if (mode == 7) { /* Taken and fallthrough eventually reach the same block. */
+    b[1] = (AirBlock)BLOCK(3,4,AIR_JMP,0,2);
+  } else if (mode == 8) { /* A bare nonzero test establishes x != 0. */
+    b[0].result = 0;
+    v[6] = (AirValue){.op=AIR_ZERO,.type=AIR_BOOL,.a=4};
+  }
+
+  AirVar vars[] = {{.type=AIR_I64}};
+  uint8_t param[] = {0};
+  AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),
+                   .vars=vars,.nvars=1,.argc=1,.param_f64=param};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  if (mode == 0) {
+    assert(b[2].exit == AIR_JMP && b[2].target == 4 && !a.last[6]);
+  } else if (mode == 3) {
+    assert(b[1].exit == AIR_NEXT && !a.last[6]);
+  } else if (mode == 8) {
+    assert(b[2].exit == AIR_NEXT && !a.last[6]);
+  } else {
+    assert(b[2].exit == AIR_JNZ && a.last[6]);
+  }
+  release(a);
+}
+
+static void edge_outcome_oracle(void) {
+  const uint64_t edge[] = {0,1,7,8,9,15,16,17,INT64_MAX,UINT64_C(1)<<63,
+                           (UINT64_C(1)<<63)+1,UINT64_MAX-1,UINT64_MAX};
+  for (int a=0;a<10;a++)
+    for (int b=0;b<10;b++)
+      for (unsigned i=0;i<ARRAY_SIZE(edge);i++)
+        for (unsigned j=0;j<ARRAY_SIZE(edge);j++)
+          for (int taken=0;taken<2;taken++) {
+            AirEdgeTest fact = {0,(unsigned)air_local_cc_mask(a)^(taken?0:7),
+                                air_local_cc_family(a),edge[i]};
+            AirEdgeTest query = {0,(unsigned)air_local_cc_mask(b),
+                                 air_local_cc_family(b),edge[j]};
+            unsigned outcomes=air_edge_outcomes(&fact,&query);
+            unsigned hits=outcomes&query.mask;
+            if (hits && hits!=outcomes) continue;
+            for (unsigned k=0;k<ARRAY_SIZE(edge);k++)
+              if (air_fold_icmp((AirCc)a,edge[k],edge[i])==(unsigned)taken)
+                assert(air_fold_icmp((AirCc)b,edge[k],edge[j]) == !!hits);
+          }
+}
+
 int main(void) {
+  for (int i=0;i<9;i++) edge_facts(i);
+  edge_outcome_oracle();
   interval_fold(1,0,0);
   interval_fold(1,0,1);
   interval_fold(0,0,0);

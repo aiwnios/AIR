@@ -651,12 +651,122 @@ static void air_convert_literal_diamonds(AirFunction *f, AirAllocation *a,
   }
 }
 
+/* AIR values are block-local. The only cross-block identities used here
+ * are reads of the same virtual slot with no intervening write. */
+typedef struct {
+  unsigned id;
+  unsigned mask; /* lt, eq, gt */
+  int family;    /* equality, signed, unsigned */
+  uint64_t imm;
+} AirEdgeTest;
+
+static inline int air_edge_test(const AirFunction *f, const AirBlock *b,
+                                AirEdgeTest *t) {
+  const AirValue *cmp = &f->v[b->result];
+  if (cmp->op == AIR_VGET || cmp->op == AIR_ZERO) {
+    unsigned id = cmp->op == AIR_VGET ? b->result : cmp->a;
+    const AirValue *v = &f->v[id];
+    if (v->op != AIR_VGET || !air_int_width(v->type)) return 0;
+    *t = (AirEdgeTest){id, cmp->op == AIR_ZERO ? 2u : 5u, 0, 0};
+    return 1;
+  }
+  if (cmp->op != AIR_ICMP) return 0;
+  unsigned id = cmp->a, lit = cmp->b;
+  unsigned mask = (unsigned)air_local_cc_mask(cmp->aux);
+  if (f->v[lit].op != AIR_IMM) {
+    id = cmp->b;
+    lit = cmp->a;
+    mask = ((mask & 1u) << 2) | (mask & 2u) | ((mask & 4u) >> 2);
+  }
+  const AirValue *v = &f->v[id], *c = &f->v[lit];
+  if (v->op != AIR_VGET || c->op != AIR_IMM ||
+      air_int_width(v->type) != 64 || air_int_width(c->type) != 64)
+    return 0;
+  *t = (AirEdgeTest){id, mask, air_local_cc_family(cmp->aux), c->imm};
+  return 1;
+}
+
+static int air_edge_slot_unchanged(const AirFunction *f, unsigned from,
+                                   unsigned end, uint64_t slot) {
+  if (end - from > 32) return 0;
+  for (; from < end; from++) {
+    const AirValue *v = &f->v[from];
+    if ((v->op == AIR_VSET && v->imm == slot) || v->op == AIR_CALL ||
+        v->op == AIR_PIN_SET || v->op == AIR_PIN_ADDR)
+      return 0;
+  }
+  return 1;
+}
+
+/* Return possible outcomes of x vs query given the observed comparison
+ * against bound. A strict ordering only answers as much as the bounds
+ * prove; deliberately don't infer adjacency or interval endpoints. */
+static inline unsigned air_edge_outcomes(const AirEdgeTest *fact,
+                                         const AirEdgeTest *query) {
+  if (fact->imm == query->imm) {
+    if (!fact->family || !query->family || fact->family == query->family)
+      return fact->mask;
+    return (fact->mask & 2u) | ((fact->mask & 5u) ? 5u : 0u);
+  }
+  if (!fact->family && !query->family)
+    return fact->mask == 2 ? 5 : 7;
+  if (fact->family && query->family && fact->family != query->family)
+    return 7;
+  const uint64_t bias = (fact->family == 1 || query->family == 1)
+                           ? UINT64_C(1) << 63 : 0;
+  if ((fact->imm ^ bias) < (query->imm ^ bias))
+    return ((fact->mask & 3u) ? 1u : 0u) | ((fact->mask & 4u) ? 7u : 0u);
+  return ((fact->mask & 6u) ? 4u : 0u) | ((fact->mask & 1u) ? 7u : 0u);
+}
+
+/* Fold only a direct successor's branch, not its computations. Count
+ * incoming edges once on the current CFG. We remove edges, never add
+ * any, so the snapshot stays conservative. No loop walk or fixpoint. */
+static void air_fold_edge_branches(AirFunction *f, AirAllocation *a,
+                                   unsigned *pred) {
+  memset(pred, 0, f->nb * sizeof *pred);
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_JMP || b->exit == AIR_JNZ) pred[b->target]++;
+    if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) pred[k + 1]++;
+  }
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *head = &f->block[k];
+    AirEdgeTest fact;
+    if (head->exit != AIR_JNZ || head->target == k + 1 ||
+        !air_edge_test(f, head, &fact))
+      continue;
+    for (unsigned taken = 0; taken <= 1; taken++) {
+      unsigned dst = taken ? head->target : k + 1;
+      AirBlock *b = &f->block[dst];
+      AirEdgeTest query;
+      if (dst <= k || pred[dst] != 1 || b->exit != AIR_JNZ ||
+          !air_edge_test(f, b, &query))
+        continue;
+      const AirValue *v = &f->v[fact.id], *q = &f->v[query.id];
+      if (v->imm != q->imm || v->type != q->type) continue;
+      AirEdgeTest observed = fact;
+      if (!taken) observed.mask ^= 7;
+      unsigned outcomes = air_edge_outcomes(&observed, &query);
+      unsigned hits = outcomes & query.mask;
+      if (hits && hits != outcomes) continue;
+      if (!air_edge_slot_unchanged(f, fact.id + 1, head->end, v->imm) ||
+          !air_edge_slot_unchanged(f, b->start, query.id, v->imm))
+        continue;
+      b->exit = hits && b->target != dst + 1 ? AIR_JMP : AIR_NEXT;
+      if (b->exit == AIR_NEXT) b->target = 0;
+      b->result = 0;
+      air_liveness_block(f, a, b);
+    }
+  }
+}
+
 /* Cheap per-block optimization pass:
  * 1. Copy & identity propagation (x+0, x-0, x*1, x|0, x^0, x&-1, COPY).
  * 2. Integer constant folding and same-SSA-value identities.
  * 3. Local virtual-variable forwarding and constant branch folding.
  * 4. Backward liveness walk (dead pure definitions get last[i] == 0).
- * 5. Bounded empty-block forwarding and pure single-var jump threading. */
+ * 5. Fold branches on single-entry edges, then thread jumps. */
 static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
                                        int allow_frame_reload, AirOptimizerScratch *scratch) {
   int reload=AIR_ENABLE_FRAME_RELOAD && allow_frame_reload && air_reload_private_frame(f);
@@ -695,7 +805,8 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   for (unsigned j = 0; j < f->nvars; ++j) last_set[j] = UINT32_MAX;
 
   alloc->has_calls = 0;
-  int literal_diamond = 0;
+  int literal_diamond = 0, edge_candidate = 0;
+  int opaque_edges = f->nasms != 0;
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *b = &f->block[k];
     unsigned forward_from = b->start;
@@ -947,7 +1058,22 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     }
 
     if (!literal_diamond && air_literal_diamond_shape(f, k)) literal_diamond = 1;
+    opaque_edges |= b->exit == AIR_JMPI;
+    if (!edge_candidate && !opaque_edges && f->nvars && b->exit == AIR_JNZ &&
+        (f->block[k + 1].exit == AIR_JNZ ||
+         (b->target > k && f->block[b->target].exit == AIR_JNZ))) {
+      AirEdgeTest test;
+      edge_candidate = air_edge_test(f, b, &test);
+    }
     air_liveness_block(f, alloc, b);
+  }
+  if (edge_candidate && !opaque_edges) {
+    for (unsigned i = 0; i < f->nv; i++) {
+      if (f->v[i].op != AIR_LADDR) continue;
+      opaque_edges = 1;
+      break;
+    }
+    if (!opaque_edges) air_fold_edge_branches(f, alloc, source);
   }
   if (literal_diamond) air_convert_literal_diamonds(f, alloc, source, exit_var);
   if (f->nb > 1)
