@@ -767,6 +767,35 @@ static void air_fold_edge_branches(AirFunction *f, AirAllocation *a,
   }
 }
 
+/* Small switch leaves often have write-only temporaries from parallel phi
+ * copies. Virtual slots aren't addressable. This scan runs on live uses
+ * after branch folding, and doesn't allocate or run a fixed point. */
+enum { AIR_SWITCH_LEAF_VALUES = 96, AIR_SWITCH_LEAF_SLOTS = 8, AIR_SWITCH_LEAF_BLOCKS = 16 };
+
+static inline int air_small_switch_leaf(const AirFunction *f) {
+  return f->nswitches && f->nb <= AIR_SWITCH_LEAF_BLOCKS &&
+         f->nv <= AIR_SWITCH_LEAF_VALUES && f->nvars <= AIR_SWITCH_LEAF_SLOTS &&
+         !f->ncalls && !f->nasms && !f->npins && !f->bc_fail_fn && !f->is_vararg;
+}
+
+static void air_prune_leaf_writes(AirFunction *f, AirAllocation *a) {
+  unsigned reads = 0;
+  for (unsigned i = 0; i < f->nv; i++)
+    if (a->last[i] && f->v[i].op == AIR_VGET) reads |= 1u << f->v[i].imm;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    int changed = 0;
+    for (unsigned i = b->start; i < b->end; i++) {
+      AirValue *v = &f->v[i];
+      if (v->op == AIR_VSET && !(reads & (1u << v->imm))) {
+        v->op = AIR_NOP;
+        changed = 1;
+      }
+    }
+    if (changed) air_liveness_block(f, a, b);
+  }
+}
+
 /* Cheap per-block optimization pass:
  * 1. Copy & identity propagation (x+0, x-0, x*1, x|0, x^0, x&-1, COPY).
  * 2. Integer constant folding and same-SSA-value identities.
@@ -1088,6 +1117,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   if (literal_diamond) air_convert_literal_diamonds(f, alloc, source, exit_var);
   if (f->nb > 1)
     air_thread_jumps(f, alloc, exit_var, exit_imm, source);
+  if (f->nvars && air_small_switch_leaf(f)) air_prune_leaf_writes(f, alloc);
   air_optimizer_scratch_dispose(&temporary);
   return 1;
 }

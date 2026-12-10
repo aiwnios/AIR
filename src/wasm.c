@@ -420,16 +420,17 @@ static void wasm_switch_compact(Wasm *w, AirSwitchKind kind, const AirSwitchComp
 static void wasm_emit_switch(Wasm *w, const AirFunction *f, const AirBlock *b,
                               unsigned k, unsigned sel, int dispatch, unsigned pc) {
   const AirSwitch *sw = &f->switches[b->target];
+  unsigned dft = air_switch_case_body(f, sw->default_block);
   const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
   AirSwitchCompact compact;
   AirSwitchKind kind = air_switch_compact(f, b, &compact);
   if (kind != AIR_SWITCH_GENERAL) {
-    wasm_switch_compact(w, kind, &compact, sw->default_block, sel, k, f->nb, dispatch, pc);
+    wasm_switch_compact(w, kind, &compact, dft, sel, k, f->nb, dispatch, pc);
     return;
   }
   AirSwitchPlan p = air_switch_plan(f, b);
   if (!p.span || dispatch) {
-    wasm_switch_tree(w, c, sw->count, sw->default_block, sel, k, f->nb, 0, dispatch, pc);
+    wasm_switch_tree(w, c, sw->count, dft, sel, k, f->nb, 0, dispatch, pc);
     return;
   }
   if (p.guarded) {
@@ -437,17 +438,17 @@ static void wasm_emit_switch(Wasm *w, const AirFunction *f, const AirBlock *b,
     if (p.first) { iconst(w, 0x42, 0 - p.first); put(w, 0x7c); }
     iconst(w, 0x42, p.span);
     put(w, 0x5a); /* i64.ge_u, before narrowing */
-    local(w, 0x0d, sw->default_block - k - 1);
+    local(w, 0x0d, dft - k - 1);
   }
   local(w, 0x20, sel);
   if (p.first) { iconst(w, 0x42, 0 - p.first); put(w, 0x7c); }
   put(w, 0xa7); /* i32.wrap_i64 */
   local(w, 0x0e, p.span);
   for (unsigned i = 0, j = 0; i < p.span; i++) {
-    unsigned dst = j < sw->count && c[j].key == p.first + i ? c[j++].block : sw->default_block;
+    unsigned dst = j < sw->count && c[j].key == p.first + i ? c[j++].block : dft;
     uleb(w, dst - k - 1);
   }
-  uleb(w, sw->default_block - k - 1);
+  uleb(w, dft - k - 1);
 }
 
 int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {

@@ -63,7 +63,10 @@ Multiple keys can share a target. See [switch.air](../examples/switch.air).
 All backends try short chains of merged ranges before dispatching individual
 keys. A scattered set of keys with one nondefault destination and a span of
 at most 64 values can use a bit test. Unless AIR proves the index is in range,
-it checks the full selector before using it as a bit index.
+it checks the full selector. On x64 the check can zero the mask with a
+conditional move before the register bit test, so it needs no separate
+branch. Cases reached through empty default blocks can jump directly to
+their body.
 
 Native x64, AArch64 and RV64 emit relative tables for sufficiently dense
 maps, otherwise comparisons. Forward-only Wasm uses `br_table` for dense

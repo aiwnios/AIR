@@ -1226,18 +1226,19 @@ static int risc_emit_switch(RiscLayout *l, const AirBlock *b, const unsigned *of
   const AirFunction *f = l->f;
   AirRiscCode *s = l->s;
   const AirSwitch *sw = &f->switches[b->target];
+  unsigned dft = air_switch_case_body(f, sw->default_block);
   const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
   AirSwitchCompact compact;
   AirSwitchKind kind = air_switch_compact(f, b, &compact);
   risc_read(l, b->result, l->t0);
   if (kind != AIR_SWITCH_GENERAL)
-    return risc_switch_compact(l, kind, &compact, sw->default_block, offs);
+    return risc_switch_compact(l, kind, &compact, dft, offs);
   AirSwitchPlan p = air_switch_plan(f, b);
-  if (!p.span) return risc_switch_tree(l, c, sw->count, sw->default_block, offs);
+  if (!p.span) return risc_switch_tree(l, c, sw->count, dft, offs);
   risc_switch_index(l, l->t0, p.first);
   if (p.guarded) {
     risc_switch_cmp_reg(l, l->t0, p.span, AIR_CC_UGE);
-    if (!risc_switch_jump(l, sw->default_block, offs)) return 0;
+    if (!risc_switch_jump(l, dft, offs)) return 0;
   }
   unsigned addr = s->len;
   risc_relative(s, l->t1, 0);
@@ -1254,7 +1255,7 @@ static int risc_emit_switch(RiscLayout *l, const AirBlock *b, const unsigned *of
   unsigned table = s->len;
   if (s->failed || !risc_patch_relative(s->bytes + addr, s->rv, (int64_t)table - addr)) return 0;
   for (unsigned i = 0, j = 0; i < p.span; i++) {
-    unsigned dst = j < sw->count && c[j].key == p.first + i ? c[j++].block : sw->default_block;
+    unsigned dst = j < sw->count && c[j].key == p.first + i ? c[j++].block : dft;
     risc_word(s, offs ? (uint32_t)((int64_t)offs[dst] - table) : 0);
   }
   return !s->failed;

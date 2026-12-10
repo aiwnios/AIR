@@ -129,7 +129,64 @@ static void dispatch(int mode) {
   }
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+/* Keep the calling conventions separate in the host optimizer. */
+static __attribute__((noinline)) uint64_t call_leaf_win(void *entry, uint64_t x, uint64_t y) {
+  uint64_t (__attribute__((ms_abi)) *win)(uint64_t,uint64_t)=entry;
+  return win(x,y);
+}
+
+/* A write-only phi copy needs no home; a live old value must not alias
+ * its mutable home across a later store. The immutable inputs, a
+ * mutable slot, and all dispatch tests still fit without a frame. */
+static void leaf_switch_homes(void) {
+  const char *ir =
+    "air 3\nfn f u64 u64 u64\nslot u64\nslot u64\nslot u64\n"
+    "switchcase 1 4\nswitchcase 4 4\nswitchcase 7 4\nswitchcase 9 4\n"
+    "switchmap 0 4 5\nblock 0\n"
+    "0 = arg u64 0 0 0 0 0\n1 = vset u64 0 0 0 0 0\n"
+    "2 = arg u64 0 0 0 0 1\n3 = vset u64 2 0 0 0 1\nnext\n"
+    "block 1\n4 = vget u64 0 0 0 0 0\nswitch 4 0\n"
+    "block 2\ntrap\nblock 3\nnext\n"
+    "block 4\n5 = vget u64 0 0 0 0 1\n6 = imm u64 0 0 0 0 33\n"
+    "7 = vset u64 6 0 0 0 1\n8 = vset u64 5 0 0 0 2\n"
+    "9 = add u64 5 6 0 0 0\nret 9\n"
+    "block 5\n10 = vget u64 0 0 0 0 1\nret 10\n";
+  for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_X64_WIN64;t++) {
+    AirTextProgram *p=air_text_parse(ir,strlen(ir),NULL);
+    assert(p);
+    AirMachineCode code={0};
+    assert(air_compile_copy(t,air_text_function(p),&code));
+    assert(code.bytes[0]!=0x55); /* no push rbp */
+    unsigned guarded_jumps=0;
+    for (unsigned i=0;i+1<code.size;i++)
+      if (code.bytes[i]==0x0f && code.bytes[i+1]==0x87) guarded_jumps++;
+    assert(!guarded_jumps); /* out-of-range condition folded into BT */
+    void *entry=mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(entry!=MAP_FAILED);
+    memcpy(entry,code.bytes,code.size);
+    assert(mprotect(entry,code.size,PROT_READ|PROT_EXEC)==0);
+    for (uint64_t x=0;x<128;x++) {
+      uint64_t y=x*31+123, got;
+      if (t==AIR_TARGET_X64_WIN64) {
+        got=call_leaf_win(entry,x,y);
+      } else {
+        uint64_t (*fn)(uint64_t,uint64_t)=entry;
+        got=fn(x,y);
+      }
+      assert(got == y + ((x==1 || x==4 || x==7 || x==9) ? 33 : 0));
+    }
+    assert(munmap(entry,code.size)==0);
+    air_machine_code_dispose(&code);
+    air_text_free(p);
+  }
+}
+#endif
+
 int main(void) {
+#if defined(__linux__) && defined(__x86_64__)
+  leaf_switch_homes();
+#endif
   for (int mode=0;mode<12;mode++) dispatch(mode);
   const char *ir="air 3\nfn f i64 i64\nswitchcase -1 1\nswitchmap 0 1 2\n"
                  "block 0\n0 = arg i64 0 0 0 0 0\nswitch 0 0\n"
