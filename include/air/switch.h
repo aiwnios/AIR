@@ -68,16 +68,10 @@ static inline unsigned air_switch_find(const AirFunction *f, const AirSwitch *sw
 
 typedef struct { uint64_t first; unsigned span; int guarded; } AirSwitchPlan;
 
-/* Four-byte relative entries, up to 16 KiB/table and at least 50% density.
- * Use a tree for the rest. An unchecked table needs an actual range proof,
- * even when a missing default is represented by a trap. */
-static inline AirSwitchPlan air_switch_plan(const AirFunction *f, const AirBlock *b) {
-  const AirSwitch *sw = &f->switches[b->target];
-  if (sw->count < 5) return (AirSwitchPlan){0};
-  const AirSwitchCase *c = &f->switch_cases[sw->start];
-  uint64_t first = c[0].key, last = c[sw->count - 1].key;
-  uint64_t diff = last - first;  /* wraps across zero, not across signed order */
-  if (diff >= 4096 || diff + 1 > 2u * sw->count) return (AirSwitchPlan){0};
+/* A cheap unsigned zero-based bound on the selector. The tested interval
+ * is in signed key order, so it must contain zero through that upper bound. */
+static inline int air_switch_range_proven(const AirFunction *f, const AirBlock *b,
+                                          uint64_t first, uint64_t last) {
   const AirValue *v = &f->v[b->result];
   uint64_t upper = UINT64_MAX;
   if (v->op == AIR_AND) {
@@ -89,9 +83,96 @@ static inline AirSwitchPlan air_switch_plan(const AirFunction *f, const AirBlock
   } else if (v->op == AIR_SHR && f->v[v->b].op == AIR_IMM) {
     upper >>= f->v[v->b].imm & 63;
   }
-  /* If zero is in the table, distance to end is exactly last, not wrapped.
-   * In-range holes still use the default entry. */
-  int guards = !(air_switch_order(first) <= air_switch_order(0) &&
-                 air_switch_order(last) >= air_switch_order(0) && upper <= last);
+  return air_switch_order(first) <= air_switch_order(0) &&
+         air_switch_order(last) >= air_switch_order(0) && upper <= last;
+}
+
+enum { AIR_SWITCH_MAX_RUNS = 4 };
+typedef struct { uint64_t first, last; unsigned target; } AirSwitchRun;
+typedef enum { AIR_SWITCH_GENERAL, AIR_SWITCH_RUNS, AIR_SWITCH_BITS } AirSwitchKind;
+typedef struct {
+  unsigned nruns;
+  int guarded;
+  uint64_t mask;
+  AirSwitchRun runs[AIR_SWITCH_MAX_RUNS];
+} AirSwitchCompact;
+
+/* A frontend can give labels that share a case body separate empty
+ * blocks. Compare the effective destinations without mutating case maps
+ * or rewriting any address-taken blocks. */
+static inline unsigned air_switch_case_body(const AirFunction *f, unsigned target) {
+  for (unsigned hops = 0; hops < 8; hops++) {
+    const AirBlock *b = &f->block[target];
+    if (b->start != b->end) break;
+    unsigned next;
+    if (b->exit == AIR_JMP) next = b->target;
+    else if (b->exit == AIR_NEXT) next = target + 1;
+    else break;
+    if (next == target) break;
+    target = next;
+  }
+  return target;
+}
+
+/* One bounded-storage scan, with early exit for ordinary multiway switches.
+ * Only use a short chain when merging really shrinks it. A bit test needs
+ * one nondefault destination and a window no wider than one machine word. */
+static inline AirSwitchKind air_switch_compact(const AirFunction *f, const AirBlock *b,
+                                                AirSwitchCompact *out) {
+  const AirSwitch *sw = &f->switches[b->target];
+  if (sw->count < 2) return AIR_SWITCH_GENERAL;
+  const AirSwitchCase *c = &f->switch_cases[sw->start];
+  uint64_t first = 0, last = 0, mask = 0;
+  unsigned hit = 0, n = 0, nruns = 0;
+  unsigned dft = air_switch_case_body(f, sw->default_block);
+  int bits = 1;
+  for (unsigned j = 0; j < sw->count; j++) {
+    unsigned target = air_switch_case_body(f, c[j].block);
+    if (target == dft) continue;
+    uint64_t key = c[j].key;
+    if (!n) { first = key; hit = target; }
+    uint64_t delta = key - first;
+    bits &= delta < 64 && target == hit;
+    if (bits) mask |= UINT64_C(1) << delta;
+    last = key;
+    n++;
+    if (nruns <= AIR_SWITCH_MAX_RUNS) {
+      AirSwitchRun *tail = nruns ? &out->runs[nruns - 1] : NULL;
+      if (tail && key - tail->last == 1 && tail->target == target) {
+        tail->last = key;
+      } else {
+        if (nruns < AIR_SWITCH_MAX_RUNS)
+          out->runs[nruns] = (AirSwitchRun){key, key, target};
+        nruns++;
+      }
+    }
+    if (!bits && nruns > AIR_SWITCH_MAX_RUNS) return AIR_SWITCH_GENERAL;
+  }
+  if (bits && n >= 4 && nruns >= 3) {
+    out->guarded = !air_switch_range_proven(f, b, first, last);
+    out->runs[0] = (AirSwitchRun){first, last, hit};
+    out->mask = mask;
+    return AIR_SWITCH_BITS;
+  }
+  if (nruns <= AIR_SWITCH_MAX_RUNS &&
+      (!nruns || (n > nruns && (nruns <= 2 || n >= 2 * nruns)))) {
+    out->nruns = nruns;
+    out->guarded = nruns != 1 || !air_switch_range_proven(f, b, first, last);
+    return AIR_SWITCH_RUNS;
+  }
+  return AIR_SWITCH_GENERAL;
+}
+
+/* Four-byte relative entries, up to 16 KiB/table and at least 50% density.
+ * Use a tree for the rest. An unchecked table needs an actual range proof,
+ * even when a missing default is represented by a trap. */
+static inline AirSwitchPlan air_switch_plan(const AirFunction *f, const AirBlock *b) {
+  const AirSwitch *sw = &f->switches[b->target];
+  if (sw->count < 5) return (AirSwitchPlan){0};
+  const AirSwitchCase *c = &f->switch_cases[sw->start];
+  uint64_t first = c[0].key, last = c[sw->count - 1].key;
+  uint64_t diff = last - first;  /* wraps across zero, not across signed order */
+  if (diff >= 4096 || diff + 1 > 2u * sw->count) return (AirSwitchPlan){0};
+  int guards = !air_switch_range_proven(f, b, first, last);
   return (AirSwitchPlan){first,(unsigned)diff + 1,guards};
 }

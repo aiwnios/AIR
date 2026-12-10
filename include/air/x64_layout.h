@@ -773,26 +773,70 @@ static int x64_switch_tree(X64Stream *s, unsigned sel, unsigned tmp,
   return x64_switch_tree(s, sel, tmp, c, mid, dft, offs);
 }
 
+static void x64_switch_index(X64Stream *s, unsigned index, unsigned sel,
+                             unsigned tmp, uint64_t first) {
+  x64_mov(s, index, sel);
+  if (!first) return;
+  if (first <= INT32_MAX || first >= UINT64_MAX - INT32_MAX)
+    x64_alu_imm32(s, 5, index, (int32_t)first);
+  else {
+    x64_imm(s, tmp, first);
+    x64_rr(s, 0x2b, index, tmp);
+  }
+}
+
+static int x64_switch_compact(X64Stream *s, const X64Layout *l, unsigned x,
+                              AirSwitchKind kind, const AirSwitchCompact *p,
+                              unsigned dft, const unsigned *offs) {
+  const AirSwitchRun *r = p->runs;
+  if (kind == AIR_SWITCH_BITS) {
+    unsigned idx = l->tmp2, mask = l->tmp1;
+    x64_switch_index(s, idx, x, mask, r->first);
+    if (p->guarded) {
+      x64_switch_cmp(s, idx, mask, r->last - r->first);
+      unsigned site = x64_jcc_rel32(s, 7); /* unsigned above */
+      if (offs && !x64_switch_rel32(s, site, offs[dft])) return 0;
+    }
+    x64_imm(s, mask, p->mask);
+    x64_put(s, x64_rex(idx, mask), 1);
+    x64_put(s, 0xa30f, 2); /* bt mask, idx */
+    x64_put(s, x64_modrm(idx, mask), 1);
+    unsigned site = x64_jcc_rel32(s, 2); /* carry: selected bit set */
+    if (offs && !x64_switch_rel32(s, site, offs[r->target])) return 0;
+  } else if (!p->guarded) {
+    dft = r->target;
+  } else for (unsigned j = 0; j < p->nruns; j++, r++) {
+    unsigned cc = 4;
+    if (r->first == r->last) {
+      x64_switch_cmp(s, x, l->tmp1, r->first);
+    } else {
+      x64_switch_index(s, l->tmp2, x, l->tmp1, r->first);
+      x64_switch_cmp(s, l->tmp2, l->tmp1, r->last - r->first);
+      cc = 6; /* unsigned below or equal */
+    }
+    unsigned site = x64_jcc_rel32(s, cc);
+    if (offs && !x64_switch_rel32(s, site, offs[r->target])) return 0;
+  }
+  unsigned site = x64_jmp_rel32(s);
+  return !offs || x64_switch_rel32(s, site, offs[dft]);
+}
+
 static int x64_emit_switch(X64Stream *s, const AirFunction *f, const AirBlock *b,
                            const AirAllocation *a, const X64Layout *l,
                            const unsigned *offs) {
   const AirSwitch *sw = &f->switches[b->target];
   const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
-  AirSwitchPlan p = air_switch_plan(f, b);
-  if (!x64_ensure(s, 128 + p.span * 4)) return 0;
+  AirSwitchCompact compact;
+  AirSwitchKind kind = air_switch_compact(f, b, &compact);
+  AirSwitchPlan p = kind == AIR_SWITCH_GENERAL ? air_switch_plan(f, b) : (AirSwitchPlan){0};
+  if (!x64_ensure(s, 160 + p.span * 4)) return 0;
   unsigned x = x64_read_gpr(s, f, a, l, b->result, l->tmp0);
   unsigned base = l->tmp1, tmp = l->tmp2;
+  if (kind != AIR_SWITCH_GENERAL)
+    return x64_switch_compact(s, l, x, kind, &compact, sw->default_block, offs);
   if (!p.span) return x64_switch_tree(s, x, base, c, sw->count, sw->default_block, offs);
-  x64_mov(s, l->tmp0, x);
+  x64_switch_index(s, l->tmp0, x, base, p.first);
   x = l->tmp0;
-  if (p.first) {
-    if (p.first <= INT32_MAX || p.first >= UINT64_MAX - INT32_MAX)
-      x64_alu_imm32(s, 5, x, (int32_t)p.first);
-    else {
-      x64_imm(s, base, p.first);
-      x64_rr(s, 0x2b, x, base);
-    }
-  }
   if (p.guarded) {
     x64_alu_imm32(s, 7, x, (int32_t)p.span);
     unsigned site = x64_jcc_rel32(s, 3); /* unsigned >= */

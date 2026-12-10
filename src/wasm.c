@@ -340,6 +340,17 @@ static void wasm_switch_jump(Wasm *w, unsigned dst, unsigned k, unsigned nb,
   } else local(w, 0x0c, dst - k - 1 + depth);
 }
 
+static void wasm_switch_jcc(Wasm *w, unsigned dst, unsigned k, unsigned nb,
+                            unsigned depth, int dispatch, unsigned pc) {
+  if (!dispatch) {
+    local(w, 0x0d, dst - k - 1 + depth);
+  } else {
+    put(w, 0x04); put(w, 0x40); /* if */
+    wasm_switch_jump(w, dst, k, nb, depth + 1, 1, pc);
+    put(w, 0x0b);
+  }
+}
+
 static void wasm_switch_tree(Wasm *w, const AirSwitchCase *c, unsigned n,
                              unsigned dft, unsigned sel, unsigned k, unsigned nb,
                              unsigned depth, int dispatch, unsigned pc) {
@@ -348,13 +359,7 @@ static void wasm_switch_tree(Wasm *w, const AirSwitchCase *c, unsigned n,
       local(w, 0x20, sel);
       iconst(w, 0x42, c[j].key);
       put(w, 0x51); /* i64.eq */
-      if (!dispatch) {
-        local(w, 0x0d, c[j].block - k - 1 + depth);
-      } else {
-        put(w, 0x04); put(w, 0x40); /* if */
-        wasm_switch_jump(w, c[j].block, k, nb, depth + 1, 1, pc);
-        put(w, 0x0b);
-      }
+      wasm_switch_jcc(w, c[j].block, k, nb, depth, dispatch, pc);
     }
     wasm_switch_jump(w, dft, k, nb, depth, dispatch, pc);
     return;
@@ -372,10 +377,56 @@ static void wasm_switch_tree(Wasm *w, const AirSwitchCase *c, unsigned n,
   put(w, 0x00);
 }
 
+static void wasm_switch_index(Wasm *w, unsigned sel, uint64_t first) {
+  local(w, 0x20, sel);
+  if (first) { iconst(w, 0x42, 0 - first); put(w, 0x7c); }
+}
+
+static void wasm_switch_compact(Wasm *w, AirSwitchKind kind, const AirSwitchCompact *p,
+                                unsigned dft, unsigned sel, unsigned k, unsigned nb,
+                                int dispatch, unsigned pc) {
+  const AirSwitchRun *r = p->runs;
+  if (kind == AIR_SWITCH_BITS) {
+    if (p->guarded) {
+      wasm_switch_index(w, sel, r->first);
+      iconst(w, 0x42, r->last - r->first);
+      put(w, 0x56); /* i64.gt_u */
+      wasm_switch_jcc(w, dft, k, nb, 0, dispatch, pc);
+    }
+    iconst(w, 0x42, p->mask);
+    wasm_switch_index(w, sel, r->first);
+    put(w, 0x88); /* i64.shr_u */
+    put(w, 0xa7); /* i32.wrap_i64 */
+    iconst(w, 0x41, 1);
+    put(w, 0x71); /* i32.and */
+    wasm_switch_jcc(w, r->target, k, nb, 0, dispatch, pc);
+  } else if (!p->guarded) {
+    dft = r->target;
+  } else for (unsigned j = 0; j < p->nruns; j++, r++) {
+    if (r->first == r->last) {
+      local(w, 0x20, sel);
+      iconst(w, 0x42, r->first);
+      put(w, 0x51); /* i64.eq */
+    } else {
+      wasm_switch_index(w, sel, r->first);
+      iconst(w, 0x42, r->last - r->first);
+      put(w, 0x58); /* i64.le_u */
+    }
+    wasm_switch_jcc(w, r->target, k, nb, 0, dispatch, pc);
+  }
+  wasm_switch_jump(w, dft, k, nb, 0, dispatch, pc);
+}
+
 static void wasm_emit_switch(Wasm *w, const AirFunction *f, const AirBlock *b,
                               unsigned k, unsigned sel, int dispatch, unsigned pc) {
   const AirSwitch *sw = &f->switches[b->target];
   const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
+  AirSwitchCompact compact;
+  AirSwitchKind kind = air_switch_compact(f, b, &compact);
+  if (kind != AIR_SWITCH_GENERAL) {
+    wasm_switch_compact(w, kind, &compact, sw->default_block, sel, k, f->nb, dispatch, pc);
+    return;
+  }
   AirSwitchPlan p = air_switch_plan(f, b);
   if (!p.span || dispatch) {
     wasm_switch_tree(w, c, sw->count, sw->default_block, sel, k, f->nb, 0, dispatch, pc);

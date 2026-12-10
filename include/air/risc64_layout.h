@@ -1148,12 +1148,12 @@ static int risc_switch_jump(RiscLayout *l, unsigned target, const unsigned *offs
          risc_patch_relative(s->bytes + at, s->rv, (int64_t)offs[target] - at));
 }
 
-static void risc_switch_cmp(RiscLayout *l, uint64_t imm, AirCc cc) {
+static void risc_switch_cmp_reg(RiscLayout *l, unsigned reg, uint64_t imm, AirCc cc) {
   AirRiscCode *s = l->s;
   unsigned skip = s->rv ? 2 : 1;
-  if (!s->rv && arm_skip_cmp_imm(s, l->t0, imm, cc, skip)) return;
+  if (!s->rv && arm_skip_cmp_imm(s, reg, imm, cc, skip)) return;
   risc_imm(s, l->t1, imm);
-  risc_skip_cmp(s, l->t0, l->t1, cc, skip);
+  risc_skip_cmp(s, reg, l->t1, cc, skip);
 }
 
 static int risc_switch_tree(RiscLayout *l, const AirSwitchCase *c, unsigned n,
@@ -1161,13 +1161,13 @@ static int risc_switch_tree(RiscLayout *l, const AirSwitchCase *c, unsigned n,
   AirRiscCode *s = l->s;
   if (n <= 3) {
     for (unsigned j = 0; j < n; j++) {
-      risc_switch_cmp(l, c[j].key, AIR_CC_EQ);
+      risc_switch_cmp_reg(l, l->t0, c[j].key, AIR_CC_EQ);
       if (!risc_switch_jump(l, c[j].block, offs)) return 0;
     }
     return risc_switch_jump(l, dft, offs);
   }
   unsigned mid = n / 2;
-  risc_switch_cmp(l, c[mid].key, AIR_CC_SLT);
+  risc_switch_cmp_reg(l, l->t0, c[mid].key, AIR_CC_SLT);
   unsigned left = s->len;
   risc_relative(s, l->tmp, 1);
   if (!risc_switch_tree(l, c + mid, n - mid, dft, offs) ||
@@ -1175,20 +1175,68 @@ static int risc_switch_tree(RiscLayout *l, const AirSwitchCase *c, unsigned n,
   return risc_switch_tree(l, c, mid, dft, offs);
 }
 
+static void risc_switch_index(RiscLayout *l, unsigned dst, uint64_t first) {
+  if (!first) {
+    risc_mov(l->s, dst, l->t0);
+  } else {
+    int64_t delta = (int64_t)(0 - first);
+    if (delta >= -2048 && delta <= 2047)
+      risc_addr(l->s, dst, l->t0, delta, l->t1);
+    else {
+      risc_imm(l->s, l->t1, first);
+      risc_bin(l->s, AIR_SUB, dst, l->t0, l->t1);
+    }
+  }
+}
+
+static int risc_switch_compact(RiscLayout *l, AirSwitchKind kind,
+                               const AirSwitchCompact *p, unsigned dft,
+                               const unsigned *offs) {
+  const AirSwitchRun *r = p->runs;
+  if (kind == AIR_SWITCH_BITS) {
+    AirRiscCode *s = l->s;
+    risc_switch_index(l, l->t2, r->first);
+    if (p->guarded) {
+      risc_switch_cmp_reg(l, l->t2, r->last - r->first, AIR_CC_UGT);
+      if (!risc_switch_jump(l, dft, offs)) return 0;
+    }
+    risc_imm(s, l->t1, p->mask);
+    risc_bin(s, AIR_SHR, l->t1, l->t1, l->t2);
+    if (s->rv)
+      risc_word(s, rv_i(0x7013, l->t1, l->t1, 1)); /* andi */
+    else
+      risc_word(s, 0x92400000 | l->t1 << 5 | l->t1); /* and #1 */
+    risc_skip(s, l->t1, 0, s->rv ? 2 : 1);
+    if (!risc_switch_jump(l, r->target, offs)) return 0;
+  } else if (!p->guarded) {
+    dft = r->target;
+  } else for (unsigned j = 0; j < p->nruns; j++, r++) {
+    if (r->first == r->last) {
+      risc_switch_cmp_reg(l, l->t0, r->first, AIR_CC_EQ);
+    } else {
+      risc_switch_index(l, l->t2, r->first);
+      risc_switch_cmp_reg(l, l->t2, r->last - r->first, AIR_CC_ULE);
+    }
+    if (!risc_switch_jump(l, r->target, offs)) return 0;
+  }
+  return risc_switch_jump(l, dft, offs);
+}
+
 static int risc_emit_switch(RiscLayout *l, const AirBlock *b, const unsigned *offs) {
   const AirFunction *f = l->f;
   AirRiscCode *s = l->s;
   const AirSwitch *sw = &f->switches[b->target];
   const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
-  AirSwitchPlan p = air_switch_plan(f, b);
+  AirSwitchCompact compact;
+  AirSwitchKind kind = air_switch_compact(f, b, &compact);
   risc_read(l, b->result, l->t0);
+  if (kind != AIR_SWITCH_GENERAL)
+    return risc_switch_compact(l, kind, &compact, sw->default_block, offs);
+  AirSwitchPlan p = air_switch_plan(f, b);
   if (!p.span) return risc_switch_tree(l, c, sw->count, sw->default_block, offs);
-  if (p.first) {
-    risc_imm(s, l->t1, p.first);
-    risc_bin(s, AIR_SUB, l->t0, l->t0, l->t1);
-  }
+  risc_switch_index(l, l->t0, p.first);
   if (p.guarded) {
-    risc_switch_cmp(l, p.span, AIR_CC_UGE);
+    risc_switch_cmp_reg(l, l->t0, p.span, AIR_CC_UGE);
     if (!risc_switch_jump(l, sw->default_block, offs)) return 0;
   }
   unsigned addr = s->len;
