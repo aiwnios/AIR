@@ -261,6 +261,10 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa(AirFunction *f,
       f->nvars > AIR_SSA_LIMIT || f->npins || f->nasms) return stats;
   unsigned left = AIR_SSA_SLOTS;
   unsigned char reads[AIR_SSA_LIMIT] = {0}, writes[AIR_SSA_LIMIT] = {0};
+  /* Intrusive lists in compact scratch, indexed by virtual slot. An earlier
+   * slot may change a store's input, but it never creates or retargets a
+   * VGET/VSET of another slot. A zero link ends the list. */
+  uint16_t heads[AIR_SSA_LIMIT] = {0}, links[AIR_SSA_LIMIT];
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *v = &f->v[i];
     if (v->op == AIR_LADDR || v->op == AIR_WASM_TRY ||
@@ -268,14 +272,17 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa(AirFunction *f,
     if (!a->last[i]) continue;
     if (v->op == AIR_VGET) reads[v->imm] = 1;
     else if (v->op == AIR_VSET) writes[v->imm] = 1;
+    else continue;
+    links[i] = heads[v->imm];
+    heads[v->imm] = (uint16_t)(i + 1);
   }
   AirSsaEdges g;
   if (!air_ssa_edges(f, &g)) return stats;
   for (unsigned slot = 0; slot < f->nvars && left; slot++) {
     if (!reads[slot] || !writes[slot]) continue;
     uint8_t access[AIR_SSA_LIMIT] = {0};
-    for (unsigned i = 0; i < f->nv; i++) {
-      if (!a->last[i] || f->v[i].imm != slot) continue;
+    for (unsigned entry = heads[slot]; entry; entry = links[entry - 1]) {
+      unsigned i = entry - 1;
       if (f->v[i].op == AIR_VGET) access[i] = 1;
       if (f->v[i].op == AIR_VSET) access[i] = 2;
     }

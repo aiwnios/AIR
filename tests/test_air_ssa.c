@@ -63,6 +63,42 @@ static void check_loop(int different) {
   free(a.last); free(a.reg); free(a.spill);
 }
 
+/* Each earlier fold can change the source of a later slot's store,
+ * but not which instructions access that later slot. Constants 1/2
+ * deliberately coincide with slot IDs. */
+static void check_slot_chain(int unknown) {
+  AirValue v[] = {
+    {.op=AIR_IMM,.imm=1}, {.op=AIR_VSET,.a=0},
+    {.op=AIR_VGET}, {.op=AIR_VSET,.a=2,.imm=1},
+    {.op=AIR_VGET,.imm=1}, {.op=AIR_IMM,.imm=2},
+    {.op=AIR_ADD,.a=4,.b=5}, {.op=AIR_VSET,.a=6,.imm=2},
+    {.op=AIR_VGET,.imm=2},
+  };
+  if (unknown) v[0]=(AirValue){.op=AIR_ARG};
+  else v[7].a=4; /* Carry the newly folded immediate through all three slots. */
+  AirBlock b[] = {
+    {.end=2,.exit=AIR_NEXT},
+    {.start=2,.end=4,.exit=AIR_NEXT},
+    {.start=4,.end=8,.exit=AIR_NEXT},
+    {.start=8,.end=9,.exit=AIR_RET,.result=8},
+  };
+  AirVar slots[3] = {{0}};
+  AirFunction f={.v=v,.nv=9,.block=b,.nb=4,.vars=slots,.nvars=3,.argc=1};
+  unsigned last[9]; int spill[9];
+  AirAllocation a={.last=last,.spill=spill,.cap=9};
+  assert(air_valid(&f));
+  for (unsigned k=0;k<f.nb;k++) air_liveness_block(&f,&a,&b[k]);
+  AirSsaStats r=air_global_ssa(&f,&a);
+  assert(air_valid(&f) && r.slots==3);
+  if (unknown) {
+    assert(!r.folds && !r.dead && f.nvars==3);
+    assert(v[2].op==AIR_VGET && v[4].op==AIR_VGET && v[8].op==AIR_VGET);
+  } else {
+    assert(r.folds==3 && r.dead==3 && f.nvars==0);
+    assert(v[2].op==AIR_IMM && v[4].op==AIR_IMM && v[8].op==AIR_IMM && v[8].imm==1);
+  }
+}
+
 static void check_frame(int escape) {
   AirValue v[] = {
     {.op=AIR_IMM,.imm=37}, {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},
@@ -232,6 +268,8 @@ int main(void) {
   for (int i = 0; i < 3; i++) check_diamond(i);
   check_loop(0);
   check_loop(1);
+  check_slot_chain(0);
+  check_slot_chain(1);
   check_frame(0);
   check_frame(1);
   for(int i=0;i<7;i++) check_address_phi(i);
