@@ -210,7 +210,34 @@ static void native_execution(unsigned constant) {
 }
 #endif
 
+static void bitwise_fold(AirOp outer, AirOp inner, int swap, int constant,
+                         uint64_t expected) {
+  AirValue v[] = {VGET, VGET, IMM(UINT64_MAX),
+    {.op=inner, .type=AIR_I64, .a=0, .b=constant ? 2 : 1},
+    {.op=outer, .type=AIR_I64, .a=swap ? 0 : 3, .b=swap ? 3 : 0}};
+  v[1].imm = 1;
+  AirVar vars[] = {{.type=AIR_I64}, {.type=AIR_I64}};
+  AirBlock b[] = {BLOCK(0,5,AIR_RET,4,0)};
+  AirFunction f = {.v=v,.nv=5,.block=b,.nb=1,.vars=vars,.nvars=2};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f, &a) && air_valid(&f));
+  assert(!a.last[3]);
+  if (inner == AIR_BNOT || constant)
+    assert(b[0].result == 4 && v[4].op == AIR_IMM && v[4].imm == expected);
+  else
+    assert(b[0].result == expected);
+  release(a);
+}
+
 int main(void) {
+  for (int swap = 0; swap < 2; swap++) {
+    bitwise_fold(AIR_OR, AIR_AND, swap, 0, 0);
+    bitwise_fold(AIR_AND, AIR_OR, swap, 0, 0);
+    bitwise_fold(AIR_XOR, AIR_XOR, swap, 0, 1);
+    bitwise_fold(AIR_AND, AIR_BNOT, swap, 0, 0);
+    bitwise_fold(AIR_OR, AIR_BNOT, swap, 0, UINT64_MAX);
+    bitwise_fold(AIR_XOR, AIR_XOR, swap, 1, UINT64_MAX);
+  }
   local_and_successor();
   false_and_fallthrough();
   barrier(AIR_CALL); barrier(AIR_RAW_ASM);

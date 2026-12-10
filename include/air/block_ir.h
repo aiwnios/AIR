@@ -343,6 +343,24 @@ static int air_is_zero_rhs(AirOp op, uint64_t rhs_imm) {
   return rhs_imm == 0 && (op == AIR_MUL || op == AIR_AND);
 }
 
+/* Cheap bitwise folds, local to the already rewritten SSA operands.
+ * A matched producer may have other uses; normal liveness keeps those. */
+static inline int air_is_complement(const AirValue *v, unsigned other,
+                                    const AirValue *values, uint64_t ones) {
+  if (v->op == AIR_BNOT) return v->a == other;
+  if (v->op != AIR_XOR) return 0;
+  return (v->a == other && values[v->b].op == AIR_IMM && values[v->b].imm == ones) ||
+         (v->b == other && values[v->a].op == AIR_IMM && values[v->a].imm == ones);
+}
+
+static inline unsigned air_bitwise_rhs(const AirValue *v, unsigned other,
+                                       AirOp op) {
+  if (v->op != op) return UINT32_MAX;
+  if (v->a == other) return v->b;
+  if (v->b == other) return v->a;
+  return UINT32_MAX;
+}
+
 static int air_is_boolean(const AirValue *v) {
   return v->op == AIR_ICMP || v->op == AIR_FCMP || v->op == AIR_ZERO;
 }
@@ -676,6 +694,34 @@ static int air_optimize(AirFunction *f, AirAllocation *alloc) {
                          ? air_fold_icmp((AirCc)v->aux, 0, 0) : 0;
             v->op = AIR_IMM;
             continue;
+          }
+        }
+        if ((v->op == AIR_AND || v->op == AIR_OR || v->op == AIR_XOR) &&
+            (v->type == AIR_I64 || v->type == AIR_U64) &&
+            a->type == v->type && rhs->type == v->type) {
+          uint64_t ones = UINT64_MAX;
+          if (air_is_complement(a, v->b, f->v, ones) ||
+              air_is_complement(rhs, v->a, f->v, ones)) {
+            v->imm = v->op == AIR_AND ? 0 : ones;
+            v->op = AIR_IMM;
+            continue;
+          }
+          AirOp inner = v->op == AIR_AND ? AIR_OR : v->op == AIR_OR ? AIR_AND : AIR_XOR;
+          unsigned kept = air_bitwise_rhs(a, v->b, inner);
+          if (kept != UINT32_MAX) {
+            unsigned result = v->op == AIR_XOR ? kept : v->b;
+            if (f->v[result].type == v->type) {
+              source[i] = result;
+              continue;
+            }
+          }
+          kept = air_bitwise_rhs(rhs, v->a, inner);
+          if (kept != UINT32_MAX) {
+            unsigned result = v->op == AIR_XOR ? kept : v->a;
+            if (f->v[result].type == v->type) {
+              source[i] = result;
+              continue;
+            }
           }
         }
         if (rhs->op == AIR_IMM) {

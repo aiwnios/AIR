@@ -118,3 +118,19 @@ about host imports or bindings.
 Extracted from Aiwnios. Distribution terms are in [LICENSE](LICENSE).
 Selected instruction encoders derive from MIR; see
 [its license](include/air/emitters/LICENSE.mir) and the file headers.
+
+### Measuring backend compile time
+
+Use the same saved AIR inputs and the same Release-build toolchain for both
+revisions. `tools/bench_compile.c` warms up once, then reports mean CPU time
+per corpus pass for the compile API alone (including legalization, shared
+optimization, allocation and emission). It excludes text parsing and disk I/O.
+Pin both executables to the same CPU and alternate execution order. Compare
+medians across process pairs and track code size separately.
+
+```sh
+cmake -S . -B /tmp/air-release -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/air-release
+cc -O2 -Iinclude tools/bench_compile.c /tmp/air-release/libair.a -o /tmp/air-bench
+taskset -c 2 /tmp/air-bench 8 x64-sysv corpus/*.air
+```
