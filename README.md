@@ -167,5 +167,5 @@ and reports that slot through scratch. The function and fixed-signature
 indirect calls use the HolyC Wasm 16-word calling convention, including float
 bit patterns. `emit-reloc` supports absolute data references through a
 fixed 10-byte signed LEB128 `i64.const` relocation. Resolve these before
-instantiating the module. This profile does not yet support per-task frames,
+instantiating the module. It supports task-local static frames for non-calling, non-suspending leaf functions. It does not yet support nested frames,
 foreign/suspending calls, or the Aiwnios compiler entry point.

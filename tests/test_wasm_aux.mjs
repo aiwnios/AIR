@@ -16,7 +16,7 @@ try {
 const dir=mkdtempSync(join(tmpdir(),'air-wasm-aux-'));
 const scratch=new WebAssembly.Memory({initial:1,maximum:1});
 const indices=new Uint32Array(scratch.buffer);
-let sequence=0;
+let sequence=0, cell=0n;
 function run(fn,...args) { return fn(...args,...Array(16-args.length).fill(0n)); }
 const bits=new DataView(new ArrayBuffer(8));
 function toWord(f) { bits.setFloat64(0,f,true); return bits.getBigInt64(0,true); }
@@ -29,7 +29,7 @@ function compile(source,existing=false) {
   return new WebAssembly.Module(readFileSync(name));
 }
 function link(module,idx) {
-  const env={memory,__indirect_function_table:table,__aiwn_scratch:scratch,
+  const env={memory,__aiwn_frame_cell:()=>cell,__indirect_function_table:table,__aiwn_scratch:scratch,
     __aiwn_table_index:new WebAssembly.Global({value:'i32',mutable:false},idx)};
   return new WebAssembly.Instance(module,{env}).exports;
 }
@@ -120,6 +120,36 @@ ret 1
   }
   const rel=link(new WebAssembly.Module(patched),12);
   assert.equal(run(rel.run),0x0123456789abcdefn);
+
+  const framed=compile(`air 3
+fn f u64 u64 u64
+frame 16 0 0
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = frame_addr u64 0 0 0 0 -8
+3 = store u64 2 0 0 8 0
+4 = load u64 2 0 0 8 0
+5 = load u64 1 0 0 8 0
+6 = add u64 4 5 0 0 0
+ret 6
+`);
+  const leaf=link(framed,13).run;
+  const fast=new DataView(memory.buffer);
+  fast.setBigInt64(4096,7n,true);
+  fast.setBigInt64(32,16384n,true);
+  fast.setBigInt64(40,32768n,true);
+  assert.throws(() => run(leaf,5n,4096n),WebAssembly.RuntimeError); // null cell
+  cell=32n;
+  assert.equal(run(leaf,5n,4096n),12n);
+  assert.equal(fast.getBigInt64(16376,true),5n);
+  cell=40n;
+  assert.equal(run(leaf,11n,4096n),18n);
+  assert.equal(fast.getBigInt64(32760,true),11n);
+  assert.equal(fast.getBigInt64(16376,true),5n);
+  assert.throws(() => run(leaf,13n,65535n),WebAssembly.RuntimeError);
+  assert.equal(fast.getBigInt64(32,true),16384n);
+  assert.equal(fast.getBigInt64(40,true),32768n);
 
 } finally {
   rmSync(dir,{recursive:true,force:true});

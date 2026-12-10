@@ -84,6 +84,23 @@ static void from_word(Wasm *w,unsigned t) {
   if (t==W_F32) { put(w,0xa7); put(w,0xbe); }
   if (t==W_F64) put(w,0xbf);
 }
+/* A leaf's static frame is private to the current task. No generated
+ * call can re-enter it, so the task's allocation top need not be changed.
+ * That also leaves the cell untouched if a memory access traps. */
+static void leaf_frame(Wasm *w,unsigned top,unsigned size) {
+  put(w,0x10); put(w,0); /* __aiwn_frame_cell() */
+  local(w,0x22,top); put(w,0x50); /* reject allocation failure/null cell */
+  put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b);
+  local(w,0x20,top); put(w,0x29); put(w,3); put(w,0); /* read the current top */
+  local(w,0x22,top); iconst(w,0x42,size); put(w,0x54); /* top < frame size */
+  put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b);
+}
+/* Only direct memory operands may refer to a leaf frame address. */
+static int frame_access(const AirFunction *f,unsigned address,unsigned width) {
+  const AirValue *v=&f->v[address];
+  int64_t offset=(int64_t)v->imm;
+  return width && offset>=-(int64_t)f->frame_size && offset<=-(int64_t)width;
+}
 static unsigned memop(int store,unsigned aux,unsigned t) {
   if (aux&~63u) return 0;
   if (t==W_F32) return aux==(32|4) ? (store?0x38:0x2a) : 0;
@@ -130,7 +147,7 @@ static void mulhi(Wasm *w,unsigned a,unsigned b,unsigned scratch) {
 }
 #define GET(j) local(w,0x20,base+(j))
 static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
-                      const uint8_t *pt,int memory64,int aux,unsigned scratch,AirRelocs *pending) {
+                      const uint8_t *pt,int memory64,int aux,unsigned scratch,unsigned frame_top,AirRelocs *pending) {
   const AirValue *v=&f->v[i];
   unsigned t=wt(v->type), op=0, arity=0;
   unsigned a=air_arity(v->op)>0 ? wt(f->v[v->a].type) : W_I64;
@@ -202,6 +219,10 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     if (store) return 1;
     break;
   }
+  case AIR_FRAME_ADDR:
+    if (frame_top==UINT_MAX || t!=W_I64 || !frame_access(f,i,1)) return 0;
+    local(w,0x20,frame_top); iconst(w,0x42,v->imm); put(w,0x7c);
+    break;
   case AIR_DATA_ADDR:
     if (!pending->items || t!=W_I64 || v->aux<0) return 0;
     put(w,0x42);
@@ -319,13 +340,14 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
   if (!pt) return air_compile_fail(error,"cannot allocate wasm signature",0);
   const char *why="unsupported wasm operation or type";
   unsigned line=0, rt=0;
-  int need_mulhi=0;
+  int need_mulhi=0, framed=0;
   Wasm w={0};
   AirAllocation alloc={0};
   AirRelocs pending={0};
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI) need_mulhi=1;
+    if (v->op==AIR_FRAME_ADDR) framed=1;
     if (v->op==AIR_CALL) {
       const AirCall *c=&f->calls[v->aux];
       unsigned t=wt(v->type);
@@ -340,6 +362,36 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
       why="inconsistent wasm argument type"; line=(unsigned)v->line; goto fail;
     }
     pt[v->imm]=(uint8_t)t;
+  }
+  if (framed) {
+    if (!aux || f->ncalls || f->frame_size<=0 || f->frame_size>1024*1024 ||
+        f->neg_span || f->extra_frame) {
+      why="wasm frames require a reserved static leaf frame";
+      for (unsigned i=0;i<f->nv;i++) if (f->v[i].op==AIR_FRAME_ADDR) {
+        line=(unsigned)f->v[i].line;
+        break;
+      }
+      goto fail;
+    }
+    for (unsigned i=0;i<f->nv;i++) {
+      const AirValue *v=&f->v[i];
+      int n=air_arity(v->op);
+      if ((n>=1 && f->v[v->a].op==AIR_FRAME_ADDR &&
+           ((v->op!=AIR_LOAD && v->op!=AIR_STORE) ||
+            !frame_access(f,v->a,(unsigned)v->aux&15))) ||
+          (n>=2 && f->v[v->b].op==AIR_FRAME_ADDR) ||
+          (n>=3 && f->v[v->c].op==AIR_FRAME_ADDR)) {
+        why="wasm leaf frame address escapes or access exceeds the frame";
+        line=(unsigned)v->line; goto fail;
+      }
+    }
+    for (unsigned k=0;k<f->nb;k++) {
+      const AirBlock *b=&f->block[k];
+      if ((b->exit==AIR_RET || b->exit==AIR_JMPI || b->exit==AIR_JNZ) &&
+          f->v[b->result].op==AIR_FRAME_ADDR) {
+        why="wasm leaf frame address escapes"; line=(unsigned)b->line; goto fail;
+      }
+    }
   }
   for (unsigned i=0;i<f->argc;i++) if (!pt[i]) {
     if (f->param_f64[i]) { why="unused floating wasm argument lacks a type"; goto fail; }
@@ -366,15 +418,17 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
   const uint8_t header[]={0,0x61,0x73,0x6d,1,0,0,0};
   for (unsigned i=0;i<sizeof header;i++) put(&w,header[i]);
   size_t mark=section(&w,1);
-  put(&w,aux?2:1); put(&w,0x60);
+  put(&w,aux?2+(unsigned)framed:1); put(&w,0x60);
   unsigned nargs=aux?AIWN_AUX_ARGC:f->argc;
   uleb(&w,nargs);
   for (unsigned i=0;i<nargs;i++) put(&w,aux?W_I64:pt[i]);
   put(&w,1); put(&w,aux?W_I64:rt);
   if (aux) { put(&w,0x60); put(&w,0); put(&w,0); }
+  if (framed) { put(&w,0x60); put(&w,0); put(&w,1); put(&w,W_I64); }
   size_finish(&w,mark);
   if (aux) {
-    mark=section(&w,2); put(&w,4);
+    mark=section(&w,2); put(&w,4+(unsigned)framed);
+    if (framed) { aiwn_import(&w,"__aiwn_frame_cell",0); put(&w,2); }
     aiwn_import(&w,"memory",2);
     put(&w,7); put(&w,1); uleb(&w,131072); /* shared memory64, 8 GiB max */
     aiwn_import(&w,"__aiwn_scratch",2);
@@ -392,24 +446,26 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
     mark=section(&w,5); put(&w,1); put(&w,memory64?4:0); put(&w,1); size_finish(&w,mark);
   }
   mark=section(&w,7); put(&w,aux?1:2);
-  name(&w,"run"); put(&w,0); put(&w,0);
+  name(&w,"run"); put(&w,0); put(&w,(unsigned)framed);
   if (!aux) { name(&w,"memory"); put(&w,2); put(&w,0); }
   size_finish(&w,mark);
   if (aux) {
-    mark=section(&w,8); put(&w,1); size_finish(&w,mark); /* start, function 1 */
+    mark=section(&w,8); put(&w,1+(unsigned)framed); size_finish(&w,mark); /* start, function 1 */
     mark=section(&w,9); put(&w,1);
-    put(&w,1); put(&w,0); put(&w,1); put(&w,0); /* passive [function 0] */
+    put(&w,1); put(&w,0); put(&w,1); put(&w,(unsigned)framed); /* passive run element */
     size_finish(&w,mark);
   }
 
   mark=section(&w,10); put(&w,aux?2:1);
   size_t body=size_mark(&w);
   unsigned base=nargs+f->nvars, pc=base+f->nv;
-  uleb(&w,f->nvars+f->nv+1+(unsigned)need_mulhi);
+  unsigned top=framed?pc+1+(unsigned)need_mulhi:UINT_MAX;
+  uleb(&w,f->nvars+f->nv+1+(unsigned)need_mulhi+(unsigned)framed);
   for (unsigned i=0;i<f->nvars;i++) { put(&w,1); put(&w,wt(f->vars[i].type)); }
   for (unsigned i=0;i<f->nv;i++) { put(&w,1); put(&w,wt(f->v[i].type)); }
   put(&w,1); put(&w,W_I32);
   if (need_mulhi) { put(&w,1); put(&w,W_I64); }
+  if (framed) { put(&w,1); put(&w,W_I64); leaf_frame(&w,top,(unsigned)f->frame_size); }
   int dispatch=f->nb>1 || f->block[0].exit==AIR_JMP;
   if (dispatch) {
     put(&w,0x03); put(&w,0x40); /* loop with i32 pc, initially zero */
@@ -421,7 +477,7 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
     const AirBlock *b=&f->block[k];
     if (dispatch) put(&w,0x0b); /* expose the next br_table case */
     for (unsigned i=b->start;i<b->end;i++) if (alloc.last[i] &&
-          !emit_value(&w,f,i,base,pt,memory64,aux,pc+1,&pending)) { line=(unsigned)f->v[i].line; goto fail; }
+          !emit_value(&w,f,i,base,pt,memory64,aux,pc+1,top,&pending)) { line=(unsigned)f->v[i].line; goto fail; }
     switch (b->exit) {
     case AIR_RET:
       local(&w,0x20,base+b->result);

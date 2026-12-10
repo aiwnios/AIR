@@ -166,7 +166,7 @@ ret 0
   const dest = bad + '.wasm';
   const fail = spawnSync(airc, ['emit',target,bad,dest], {encoding:'utf8'});
   assert.equal(fail.status, 1);
-  assert.match(fail.stderr,/unsupported\.air:4: unsupported wasm/);
+  assert.match(fail.stderr,/unsupported\.air:4: wasm frames require/);
   assert(!existsSync(dest));
 } finally {
   rmSync(scratch, { recursive:true, force:true });
