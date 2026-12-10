@@ -965,6 +965,35 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
   case AIR_BITOP:
     risc_bitop(l, ((unsigned)v->aux >> 1) & 3, v->aux & 1);
     break;
+  case AIR_V128_BIN_MEM:
+    if (!s->rv) {
+      static const uint32_t ops[]={0x4e201c00,0x4ea01c00,0x6e201c00};
+      /* q28 and q29 are volatile and reserved by the scalar FP allocator. */
+      risc_word(s,0x3dc00000 | (y<<5) | 28);
+      risc_word(s,0x3dc00000 | (z<<5) | 29);
+      risc_word(s,ops[v->aux] | (29<<16) | (28<<5) | 28);
+      risc_word(s,0x3d800000 | (x<<5) | 28);
+    } else {
+      static const AirOp ops[]={AIR_AND,AIR_OR,AIR_XOR};
+      /* RV64 base has no vector extension or mandated unaligned ld/sd.
+       * Snapshot bytes before stores, including when dst overlaps an input. */
+      risc_addr(s,l->sp,l->sp,-16,l->tmp);
+      for (unsigned j=0;j<16;j++) {
+        risc_mem(s,1,w,y,j,1,0,0,l->tmp);
+        risc_mem(s,1,l->tmp,z,j,1,0,0,w);
+        risc_bin(s,ops[v->aux],w,w,l->tmp);
+        risc_mem(s,0,w,l->sp,j,1,0,0,l->tmp);
+      }
+      risc_mem(s,1,w,l->sp,0,8,0,0,l->tmp);
+      risc_mem(s,1,l->tmp,l->sp,8,8,0,0,z);
+      risc_addr(s,l->sp,l->sp,16,z);
+      for (unsigned j=0;j<16;j++) {
+        unsigned src=j<8?w:l->tmp;
+        risc_mem(s,0,src,x,j,1,0,0,z);
+        if ((j&7)!=7) risc_bin_imm(s,AIR_SHR,src,src,8);
+      }
+    }
+    break;
   case AIR_MEMCPY_SMALL: return risc_copy_small(l, (unsigned)v->imm);
   case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
     if (v->op == AIR_MEMSET_SMALL) risc_imm(s, z, (unsigned)v->aux);

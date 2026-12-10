@@ -144,6 +144,18 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     if (store) return 1;
     break;
   }
+  case AIR_V128_BIN_MEM: {
+    static const uint8_t ops[]={0x4e,0x50,0x51};
+    address(w,base+v->a,memory64);
+    address(w,base+v->b,memory64);
+    put(w,0xfd); put(w,0); put(w,0); put(w,0); /* v128.load */
+    address(w,base+v->c,memory64);
+    put(w,0xfd); put(w,0); put(w,0); put(w,0);
+    put(w,0xfd); put(w,ops[v->aux]);
+    put(w,0xfd); put(w,11); put(w,0); put(w,0); /* v128.store */
+    GET(v->a);
+    break;
+  }
   case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL:
     if (a!=W_I64 || !v->imm || v->imm>128) return 0;
     address(w,base+v->a,memory64);

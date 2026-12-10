@@ -85,6 +85,7 @@ static inline int air_arity(AirOp op) {
   case AIR_MEMCMP_SMALL:
     return 2;
   case AIR_SELECT:
+  case AIR_V128_BIN_MEM:
     return 3;
   case AIR_CALL:
     return 0; /* operands tracked in AirCall */
@@ -108,6 +109,7 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_BITOP:
   case AIR_MEMCPY_SMALL:
   case AIR_MEMSET_SMALL:
+  case AIR_V128_BIN_MEM:
   case AIR_BOUNDS_CHECK:
   case AIR_CALL:
   case AIR_RAW_ASM:
@@ -189,6 +191,12 @@ static int air_valid(const AirFunction *f) {
       if (arity >= 2 && !air_operand(b->start, i, v->b))
         return 0;
       if (arity == 3 && !air_operand(b->start, i, v->c))
+        return 0;
+      if (v->op == AIR_V128_BIN_MEM &&
+          ((unsigned)v->aux > AIR_VEC_XOR || v->type != AIR_U64 ||
+           air_int_width(f->v[v->a].type) != 64 ||
+           air_int_width(f->v[v->b].type) != 64 ||
+           air_int_width(f->v[v->c].type) != 64))
         return 0;
       if (v->op == AIR_CALL) {
         if ((unsigned)v->aux >= f->ncalls)

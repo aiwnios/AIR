@@ -67,6 +67,31 @@ ret 1
   const bytesBulk = new Uint8Array(bulk.memory.buffer);
   assert.deepEqual([...bytesBulk.slice(4,45)], [0,...Array(39).fill(166),0]);
   assert.throws(() => bulk.run(5n,0x10000000dn), WebAssembly.RuntimeError);
+  for (let op = 0; op < 3; op++) {
+    const vec = emit(`air 3
+fn f u64 u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = arg u64 0 0 0 0 2
+3 = v128_bin_mem u64 0 1 2 ${op} 0
+ret 3
+`);
+    const mem = new Uint8Array(vec.memory.buffer, 0, 64);
+    for (let dst = 0; dst < 45; dst++) for (let src = 0; src < 45; src++) {
+      for (let i = 0; i < 64; i++) mem[i] = i * 97 + dst * 17 + src;
+      const expected = [...mem];
+      for (let i = 0; i < 16; i++) {
+        const a = mem[src+i], b = mem[23+i];
+        expected[dst+i] = op === 0 ? a&b : op === 1 ? a|b : a^b;
+      }
+      assert.equal(vec.run(BigInt(dst),BigInt(src),23n),BigInt(dst));
+      assert.deepEqual([...mem],expected);
+    }
+    const before = [...mem];
+    assert.throws(() => vec.run(1n,65522n,23n), WebAssembly.RuntimeError);
+    assert.deepEqual([...mem],before);
+  }
   const rounding = emit(`air 3
 fn f f64 f32 f32
 block 0

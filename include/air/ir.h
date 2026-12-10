@@ -64,6 +64,9 @@ typedef enum {
   AIR_EXIT_COUNT
 } AirExit;
 
+/* Two complete 16-byte reads then one write; alignment and overlap allowed. */
+typedef enum { AIR_VEC_AND=0, AIR_VEC_OR=1, AIR_VEC_XOR=2 } AirVecBitOp;
+
 typedef struct {
   AirOp op;
   AirType type;

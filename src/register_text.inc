@@ -211,6 +211,20 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
       ? NULL : "too many values";
   }
 
+  int vec_op = word(w[0],"and.v128.mem") ? AIR_VEC_AND :
+               word(w[0],"or.v128.mem") ? AIR_VEC_OR :
+               word(w[0],"xor.v128.mem") ? AIR_VEC_XOR : -1;
+  if (vec_op >= 0) {
+    if (n != 7 || !word(w[2],",") || !word(w[4],","))
+      return "vector memory op needs destination, left and right addresses";
+    unsigned d = reg_read(p,a,w[1],AIR_U64);
+    unsigned x = reg_read(p,a,w[3],AIR_U64);
+    unsigned y = reg_read(p,a,w[5],AIR_U64);
+    if (d == NO_VALUE || x == NO_VALUE || y == NO_VALUE)
+      return "vector memory op addresses need .u64 operands";
+    return add_value(p,(AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,
+                     .a=d,.b=x,.c=y,.aux=vec_op}) == NO_VALUE ? "too many values" : NULL;
+  }
   /* Keep the width/signedness explicit, as in PTX, even if it is inferable. */
   char *suffix = strrchr(w[0],'.');
   AirType t;

@@ -58,3 +58,13 @@ debugging and machine-generated tests. The text frontend is a scalar
 subset of the C IR: no calls, FP, memory operations, relocation, or inline
 assembly. The reader limits input to 256 internal blocks, 8,192 internal
 values, 64 registers including parameters, and 32 parameters.
+
+For frontends that already have three contiguous 16-byte operands in memory,
+`and.v128.mem %dst, %lhs, %rhs;` (also `or` and `xor`) takes three `.u64`
+addresses. It maps directly to `AIR_V128_BIN_MEM` with `AIR_VEC_AND`,
+`AIR_VEC_OR` or `AIR_VEC_XOR`. The two 16-byte reads precede the write, so
+unaligned and overlapping operands are legal. The C opcode returns the
+destination address; the text instruction discards that result. This is
+a way to express explicit vector work, not an automatic loop vectorizer.
+x64 uses SSE2, AArch64 uses NEON, Wasm uses SIMD, and RV64 uses a base-ISA
+fallback that does not assume RVV or hardware unaligned accesses.

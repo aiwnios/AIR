@@ -82,6 +82,12 @@ if(AIR_BUILD_TESTS)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
       if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
         set(AIR_TEXT_NATIVE "x64-sysv;x64-win64")
+        foreach(target IN ITEMS x64-sysv x64-win64)
+          add_test(NAME "air_vector_${target}" COMMAND "${CMAKE_COMMAND}" -E env
+            "CC=${CMAKE_C_COMPILER}" sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vector.sh"
+            "$<TARGET_FILE:airc>" "${target}")
+        endforeach()
+
       elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
         set(AIR_TEXT_NATIVE "aarch64")
       elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")

@@ -1267,6 +1267,18 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         x64_store_result_gpr(s, a, L, i, dst);
         break;
       }
+      case AIR_V128_BIN_MEM: {
+        static const uint8_t opcode[]={0xdb,0xeb,0xef}; /* pand, por, pxor */
+        unsigned dst = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
+        unsigned lhs = x64_read_gpr(s, f, a, L, v->b, L->tmp1);
+        unsigned rhs = x64_read_gpr(s, f, a, L, v->c, L->tmp2);
+        x64_movdqu_ldst(s,x64_xmm_tmp0,lhs,0,0);
+        x64_movdqu_ldst(s,x64_xmm_tmp1,rhs,0,0);
+        x64_pd_op(s,opcode[v->aux],x64_xmm_tmp0,x64_xmm_tmp1);
+        x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
       case AIR_MEMCPY_SMALL: {
         unsigned dst = x64_read_gpr(s, f, a, L, v->a, L->tmp1);
         unsigned src = x64_read_gpr(s, f, a, L, v->b, L->tmp2);
