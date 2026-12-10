@@ -683,6 +683,35 @@ static int air_optimize(AirFunction *f, AirAllocation *alloc) {
           continue;
         }
       }
+      /* Truncation composes with previous extensions. Keep the extension
+       * if it would otherwise change upper bits needed by a consumer/ABI. */
+      if ((v->op == AIR_ZEXT || v->op == AIR_SEXT) &&
+          (a->op == AIR_ZEXT || a->op == AIR_SEXT) &&
+          (v->aux == 1 || v->aux == 2 || v->aux == 4) &&
+          (a->aux == 1 || a->aux == 2 || a->aux == 4)) {
+        if (a->type == v->type && v->aux >= a->aux &&
+            (v->op == a->op || (a->op == AIR_ZEXT && v->aux > a->aux))) {
+          source[i] = v->a;
+          continue;
+        }
+        if (v->aux <= a->aux) {
+          v->a = a->a;
+          a = &f->v[v->a];
+        }
+      }
+      /* fneg is a sign-bit operation, so cancelling two preserves -0 and
+       * every NaN payload. No reassociation or fast-math identities. */
+      if (v->op == AIR_FNEG) {
+        if (a->op == AIR_FNEG && f->v[a->a].type == v->type) {
+          source[i] = a->a;
+          continue;
+        }
+        if (a->op == AIR_IMM && a->type == v->type && air_is_float_type(v->type)) {
+          v->op = AIR_IMM;
+          v->imm = a->imm ^ (v->type == AIR_F32 ? UINT64_C(1)<<31 : UINT64_C(1)<<63);
+          continue;
+        }
+      }
       if (arity == 1 && a->op == AIR_IMM) {
         uint64_t folded = 0;
         if (air_fold_un(v->op, v->aux, a->imm, &folded)) {

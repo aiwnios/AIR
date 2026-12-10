@@ -59,6 +59,40 @@ finish:
   for (let x = -128; x <= 127; x++) for (let y = -128; y <= 127; y++)
     assert.equal(narrow(BigInt(x), BigInt(y)), BigInt.asIntN(8, BigInt(x + y)));
 
+  // All scalar widths, every operation family, with signed boundaries and
+  // high-bit inputs. The Wasm ABI returns signed JS BigInts for i64 results.
+  for (const width of [8, 16, 32, 64]) for (const signed of [false, true]) {
+    const t = (signed ? 'i' : 'u') + width;
+    for (const op of ['mul', signed?'sdiv':'udiv', signed?'smod':'umod']) {
+      const run = emit(`air 3
+fn f ${t} ${t}
+block 0
+0 = arg ${t} 0 0 0 0 0
+1 = imm ${t} 0 0 0 0 8
+2 = ${op} ${t} 0 1 0 0 0
+ret 2
+`).run;
+      const limit=1n<<BigInt(width-1);
+      const canon = signed ? BigInt.asIntN : BigInt.asUintN;
+      for (const x of [0n, 1n, -1n, -7n, -8n, -9n, limit, limit-1n,
+                       -limit+1n, (1n<<(BigInt(width)+2n))+15n]) {
+        const a=canon(width,x);
+        const r=op==='mul'?a*8n:op.endsWith('div')?a/8n:a%8n;
+        assert.equal(run(BigInt.asIntN(64,x)),BigInt.asIntN(64,canon(width,r)));
+      }
+    }
+  }
+  for (const t of ['f32','f64']) {
+    const run=emit(`air 3
+fn f ${t} ${t}
+block 0
+0 = arg ${t} 0 0 0 0 0
+1 = fneg ${t} 0 0 0 0 0
+2 = fneg ${t} 1 0 0 0 0
+ret 2
+`).run;
+    for(const x of [0,-0,1.25,-2.5,Infinity,-Infinity,NaN]) assert(Object.is(run(x),x));
+  }
   const mem = emit(`air 3
 fn f f32 u64 u64
 block 0

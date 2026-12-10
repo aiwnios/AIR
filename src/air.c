@@ -9,14 +9,15 @@ static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out,
     (low_level ? !f->nasms || f->asms : !f->nasms && !f->bc_fail_fn);
 }
 
-static int compile(AirTarget target, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
+static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
+                        AirRelocs *relocs, AirCompileError *error, int legalize) {
   if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);
   if (!air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
-  if (has_narrow_int(f)) {
+  if (legalize && needs_integer_legalization(f)) {
     AirFunction legalized;
-    int ok = narrow_lower(target,f,&legalized) ? compile(target,&legalized,out,relocs,error)
+    int ok = narrow_lower(target,f,&legalized) ? compile_impl(target,&legalized,out,relocs,error,0)
              : air_compile_fail(error,"integer legalization failed",0);
     narrow_free(&legalized);
     return ok;
@@ -48,6 +49,11 @@ static int compile(AirTarget target, AirFunction *f, AirMachineCode *out, AirRel
   case AIR_TARGET_WASM64_AUX: return air_compile_wasm(1,1,f,out,relocs,error);
   default: return air_compile_fail(error,"unknown AIR target",0);
   }
+}
+
+static int compile(AirTarget target, AirFunction *f, AirMachineCode *out,
+                   AirRelocs *relocs, AirCompileError *error) {
+  return compile_impl(target,f,out,relocs,error,1);
 }
 
 int air_compile(AirTarget target, AirFunction *f, AirMachineCode *out) {

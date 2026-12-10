@@ -5,8 +5,37 @@ static int narrow_int(AirType type) {
   return n && n < 64;
 }
 
-static int has_narrow_int(const AirFunction *f) {
-  for (unsigned i=0;i<f->nv;i++) if (narrow_int(f->v[i].type)) return 1;
+/* Only grow IR for profitable literal arithmetic or actual narrow types.
+ * Test the literal at its source width, before converting to word SSA. */
+static unsigned literal_shift(const AirFunction *f, const AirValue *v,
+                              unsigned *operand) {
+  switch (v->op) {
+  case AIR_MUL: case AIR_UDIV: case AIR_UMOD: case AIR_SDIV: case AIR_SMOD:
+    break;
+  default: return 0;
+  }
+  if (!air_int_width(v->type)) return 0;
+  const AirValue *rhs=&f->v[v->b];
+  *operand=v->a;
+  if (v->op==AIR_MUL && rhs->op!=AIR_IMM) {
+    rhs=&f->v[v->a];
+    *operand=v->b;
+  }
+  if (rhs->op!=AIR_IMM) return 0;
+  unsigned width=air_int_width(rhs->type), shift;
+  if (!width) return 0;
+  uint64_t bits=rhs->imm;
+  if (width<64) bits&=(UINT64_C(1)<<width)-1;
+  if ((v->op==AIR_SDIV || v->op==AIR_SMOD) && (bits>>(width-1))) return 0;
+  return air_is_pow2(bits,&shift) ? shift : 0;
+}
+
+static int needs_integer_legalization(const AirFunction *f) {
+  for (unsigned i=0;i<f->nv;i++) {
+    unsigned operand;
+    if (narrow_int(f->v[i].type) || literal_shift(f,&f->v[i],&operand))
+      return 1;
+  }
   for (unsigned i=0;i<f->nvars;i++) if (narrow_int(f->vars[i].type)) return 1;
   return 0;
 }
@@ -28,6 +57,45 @@ static unsigned narrow_ext(AirFunction *w, unsigned id, AirType t, int sign) {
   if (id == UINT_MAX || !narrow_int(t)) return id;
   return narrow_emit(w,(AirValue){.op=sign?AIR_SEXT:AIR_ZEXT,.type=AIR_U64,
                                  .a=id,.aux=(int)(air_int_width(t)/8)});
+}
+
+static unsigned narrow_imm(AirFunction *w, uint64_t n) {
+  return narrow_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=n});
+}
+
+static unsigned narrow_bin(AirFunction *w, AirOp op, unsigned a, unsigned b) {
+  if (a==UINT_MAX || b==UINT_MAX) return UINT_MAX;
+  return narrow_emit(w,(AirValue){.op=op,.type=AIR_U64,.a=a,.b=b});
+}
+
+static int lower_literal(AirFunction *w, AirValue *v, unsigned x,
+                         AirType type, unsigned shift) {
+  uint64_t mask=(UINT64_C(1)<<shift)-1;
+  switch (v->op) {
+  case AIR_MUL:
+    v->op=AIR_SHL; v->a=x; v->b=narrow_imm(w,shift); break;
+  case AIR_UDIV:
+    v->op=AIR_SHR; v->a=x; v->b=narrow_imm(w,shift); break;
+  case AIR_UMOD:
+    v->op=AIR_AND; v->a=x; v->b=narrow_imm(w,mask); break;
+  case AIR_SDIV: case AIR_SMOD: {
+    x=narrow_ext(w,x,type,1);
+    /* x >> k rounds down. Bias only negative inputs so it rounds to zero. */
+    unsigned sign=narrow_bin(w,AIR_SAR,x,narrow_imm(w,63));
+    unsigned bias=narrow_bin(w,AIR_AND,sign,narrow_imm(w,mask));
+    unsigned adjusted=narrow_bin(w,AIR_ADD,x,bias);
+    unsigned k=narrow_imm(w,shift);
+    if (v->op==AIR_SDIV) {
+      v->op=AIR_SAR; v->a=adjusted; v->b=k;
+    } else {
+      unsigned q=narrow_bin(w,AIR_SAR,adjusted,k);
+      v->op=AIR_SUB; v->a=x; v->b=narrow_bin(w,AIR_SHL,q,k);
+    }
+    break;
+  }
+  default: return 0;
+  }
+  return v->a!=UINT_MAX && v->b!=UINT_MAX;
 }
 
 static unsigned abi_extend(AirFunction *w, unsigned id, AirType t, AirTarget target) {
@@ -86,7 +154,12 @@ static int narrow_lower(AirTarget target, const AirFunction *f, AirFunction *w) 
       if (arity>=2) v.b=map[v.b];
       if (arity==3) v.c=map[v.c];
       if (narrow_int(type)) v.type=AIR_U64;
-      switch (v.op) {
+      unsigned operand;
+      unsigned shift=literal_shift(f,&f->v[i],&operand);
+      if (shift) {
+        if (!lower_literal(w,&v,map[operand],f->v[operand].type,shift))
+          goto done;
+      } else switch (v.op) {
       case AIR_IMM:
         if (narrow_int(type)) v.imm &= (UINT64_C(1)<<air_int_width(type))-1;
         break;

@@ -116,6 +116,43 @@ static void fuzz(const char *type,unsigned width,int is_signed) {
   assert(fn(UINT64_MAX)==(is_signed?UINT64_MAX:mask));
   munmap((void*)fn,n);
 }
+static void literal_arithmetic(const char *type,unsigned width,int is_signed) {
+  const uint64_t mask=UINT64_MAX>>(64-width), sign=UINT64_C(1)<<(width-1);
+  char text[320];
+  const char *names[]={"mul","udiv","umod","sdiv","smod"};
+  uint64_t seed=UINT64_C(37198271);
+  for(unsigned j=0;j<sizeof names/sizeof names[0];j++) {
+    if(j>=3 && !is_signed) continue;
+    for(unsigned shift=1;shift<width-(j>=3);shift++) {
+      uint64_t divisor=UINT64_C(1)<<shift;
+      snprintf(text,sizeof text,
+        "air 3\nfn f %s %s\nblock 0\n0 = arg %s 0 0 0 0 0\n"
+        "1 = imm %s 0 0 0 0 %llu\n2 = %s %s 0 1 0 0 0\nret 2\n",
+        type,type,type,type,(unsigned long long)divisor,names[j],type);
+      size_t size;
+      uint64_t (*fn)(uint64_t)=load(text,&size);
+      for(unsigned k=0;k<256;k++) {
+        uint64_t arg=width==8?k:step(&seed);
+        if(k<6 && width>8)
+          arg=(uint64_t[]){0,1,mask,sign,sign-1,sign+1}[k];
+        uint64_t x=arg&mask,r;
+        if(j==0)r=x*divisor;
+        else if(j==1)r=x/divisor;
+        else if(j==2)r=x%divisor;
+        else {
+          int64_t sx=width==64?(int64_t)x:widen(x,width);
+          r=j==3 ? (uint64_t)(sx/(int64_t)divisor)
+                 : (uint64_t)(sx%(int64_t)divisor);
+        }
+        r&=mask;
+        if(is_signed && width<64) r=(uint64_t)widen(r,width);
+        assert(fn(arg)==r);
+      }
+      munmap((void*)fn,size);
+    }
+  }
+}
+
 #endif
 
 int main(void) {
@@ -136,6 +173,10 @@ int main(void) {
   fuzz("i8",8,1); fuzz("u8",8,0);
   fuzz("i16",16,1); fuzz("u16",16,0);
   fuzz("i32",32,1); fuzz("u32",32,0);
+  literal_arithmetic("i8",8,1); literal_arithmetic("u8",8,0);
+  literal_arithmetic("i16",16,1); literal_arithmetic("u16",16,0);
+  literal_arithmetic("i32",32,1); literal_arithmetic("u32",32,0);
+  literal_arithmetic("i64",64,1); literal_arithmetic("u64",64,0);
 #endif
   return 0;
 }
