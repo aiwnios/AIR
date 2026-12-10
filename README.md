@@ -134,3 +134,20 @@ cmake --build /tmp/air-release
 cc -O2 -Iinclude tools/bench_compile.c /tmp/air-release/libair.a -o /tmp/air-bench
 taskset -c 2 /tmp/air-bench 8 x64-sysv corpus/*.air
 ```
+
+### Experimental standalone wasm64
+
+`airc emit wasm64 examples/sum.air /tmp/sum.wasm` emits a complete module.
+Load it in a memory64-capable engine and call export `run` (integer parameters
+and results use Wasm i64, hence BigInt in JavaScript). It exports one
+memory64 page as `memory`; addresses are i64 and out-of-bounds accesses trap.
+The module can use scalar integer and float operations, typed integer
+legalization, virtual slots and direct control flow. Arbitrary CFGs use a
+`br_table` dispatcher, not a structured control-flow optimizer.
+
+This is not the Aiwnios Wasm runtime or its ABI. It does not link modules,
+call imports, lower native frame layouts or relocations, or support raw
+assembly, indirect jumps and native pinning. Unsupported live operations
+fail with a compile diagnostic. Integer division uses Wasm traps. Nontrapping
+float-to-integer conversions use Wasm's saturating casts. Run the tests on
+a memory64-capable Node with `ctest -R wasm64`.

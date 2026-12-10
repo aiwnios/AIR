@@ -1,0 +1,265 @@
+#include "private.h"
+
+enum { W_I64=0x7e, W_F32=0x7d, W_F64=0x7c, W_I32=0x7f };
+typedef struct { uint8_t *p; size_t len, cap; int failed; } Wasm;
+
+static void put(Wasm *w, unsigned byte) {
+  if (w->failed) return;
+  if (w->len == w->cap) {
+    size_t n=w->cap ? w->cap*2 : 256;
+    if (n>AIR_MAX_BYTES) { w->failed=1; return; }
+    uint8_t *p=realloc(w->p,n);
+    if (!p) { w->failed=1; return; }
+    w->p=p; w->cap=n;
+  }
+  w->p[w->len++]=(uint8_t)byte;
+}
+static void uleb(Wasm *w, unsigned n) {
+  do { unsigned b=n&127; n>>=7; put(w,b|(n?128:0)); } while (n);
+}
+static void iconst(Wasm *w, unsigned op, uint64_t n) {
+  put(w,op);
+  for (;;) {
+    unsigned b=(unsigned)n&127;
+    uint64_t tail=(n>>7)|((n>>63) ? (UINT64_MAX<<57) : 0);
+    int end=(tail==0 && !(b&64)) || (tail==UINT64_MAX && (b&64));
+    put(w,b|(end?0:128));
+    if (end) break;
+    n=tail;
+  }
+}
+static size_t size_mark(Wasm *w) {
+  size_t mark=w->len;
+  for (int i=0;i<5;i++) put(w,0);
+  return mark;
+}
+static void size_finish(Wasm *w,size_t mark) {
+  if (w->failed) return;
+  size_t n=w->len-mark-5;
+  for (unsigned i=0;i<5;i++) { w->p[mark+i]=(n&127)|(i<4?128:0); n>>=7; }
+}
+static size_t section(Wasm *w,unsigned id) { put(w,id); return size_mark(w); }
+static void name(Wasm *w,const char *s) {
+  uleb(w,(unsigned)strlen(s));
+  for (;*s;s++) put(w,(unsigned char)*s);
+}
+static void local(Wasm *w,unsigned op,unsigned id) { put(w,op); uleb(w,id); }
+static unsigned wt(AirType t) { return t==AIR_F32 ? W_F32 : t==AIR_F64 ? W_F64 : W_I64; }
+
+static unsigned memop(int store,unsigned aux,unsigned t) {
+  if (aux&~63u) return 0;
+  if (t==W_F32) return aux==(32|4) ? (store?0x38:0x2a) : 0;
+  if (t==W_F64) return aux==(32|8) ? (store?0x39:0x2b) : 0;
+  if (aux&32) return 0;
+  switch (aux&15) {
+  case 1: return store ? 0x3c : (aux&16 ? 0x30 : 0x31);
+  case 2: return store ? 0x3d : (aux&16 ? 0x32 : 0x33);
+  case 4: return store ? 0x3e : (aux&16 ? 0x34 : 0x35);
+  case 8: return store ? 0x37 : 0x29;
+  default: return 0;
+  }
+}
+
+#define GET(j) local(w,0x20,base+(j))
+static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
+                      const uint8_t *pt) {
+  const AirValue *v=&f->v[i];
+  unsigned t=wt(v->type), op=0, arity=0;
+  unsigned a=air_arity(v->op)>0 ? wt(f->v[v->a].type) : W_I64;
+  unsigned b=air_arity(v->op)>1 ? wt(f->v[v->b].type) : W_I64;
+  static const uint8_t integers[AIR_OP_COUNT]={
+    [AIR_ADD]=0x7c,[AIR_SUB]=0x7d,[AIR_MUL]=0x7e,
+    [AIR_SDIV]=0x7f,[AIR_UDIV]=0x80,[AIR_SMOD]=0x81,[AIR_UMOD]=0x82,
+    [AIR_AND]=0x83,[AIR_OR]=0x84,[AIR_XOR]=0x85,
+    [AIR_SHL]=0x86,[AIR_SAR]=0x87,[AIR_SHR]=0x88,
+  };
+  if ((unsigned)v->op < AIR_OP_COUNT && integers[v->op]) {
+    if (a!=W_I64 || b!=W_I64 || t!=W_I64) return 0;
+    GET(v->a); GET(v->b); put(w,integers[v->op]);
+    goto result;
+  }
+  switch (v->op) {
+  case AIR_NOP: return 1;
+  case AIR_IMM:
+    if (t==W_I64) iconst(w,0x42,v->imm);
+    else {
+      put(w,t==W_F32 ? 0x43 : 0x44);
+      for (unsigned j=0;j<(t==W_F32?4u:8u);j++) put(w,(unsigned)(v->imm>>(j*8)));
+    }
+    break;
+  case AIR_ARG:
+    if (pt[v->imm]!=t) return 0;
+    local(w,0x20,(unsigned)v->imm);
+    break;
+  case AIR_COPY:
+    if (a!=t) return 0;
+    GET(v->a); break;
+  case AIR_VGET:
+    if (wt(f->vars[v->imm].type)!=t) return 0;
+    local(w,0x20,f->argc+(unsigned)v->imm); break;
+  case AIR_VSET:
+    if (wt(f->vars[v->imm].type)!=a) return 0;
+    GET(v->a); local(w,0x21,f->argc+(unsigned)v->imm); return 1;
+  case AIR_NEG: case AIR_BNOT: case AIR_ZERO:
+    if (a!=W_I64 || t!=W_I64) return 0;
+    if (v->op==AIR_NEG) { iconst(w,0x42,0); GET(v->a); put(w,0x7d); }
+    else if (v->op==AIR_BNOT) { GET(v->a); iconst(w,0x42,UINT64_MAX); put(w,0x85); }
+    else { GET(v->a); put(w,0x50); put(w,0xad); }
+    break;
+  case AIR_SEXT: case AIR_ZEXT: {
+    if (a!=W_I64 || t!=W_I64 || (v->aux!=1 && v->aux!=2 && v->aux!=4)) return 0;
+    GET(v->a);
+    if (v->op==AIR_SEXT) put(w,v->aux==1 ? 0xc2 : v->aux==2 ? 0xc3 : 0xc4);
+    else { iconst(w,0x42,(UINT64_C(1)<<(v->aux*8))-1); put(w,0x83); }
+    break;
+  }
+  case AIR_ICMP: case AIR_FCMP: {
+    static const uint8_t ic[]={0x51,0x52,0x53,0x57,0x55,0x59,0x54,0x58,0x56,0x5a};
+    static const uint8_t fc[]={0,1,2,4,3,5};
+    if (a!=b || t!=W_I64 || (v->op==AIR_ICMP)!=(a==W_I64)) return 0;
+    GET(v->a); GET(v->b);
+    put(w,a==W_I64 ? ic[v->aux] : (a==W_F32?0x5b:0x61)+fc[v->aux]);
+    put(w,0xad); break;
+  }
+  case AIR_SELECT:
+    if (a!=W_I64 || b!=t || wt(f->v[v->c].type)!=t) return 0;
+    GET(v->b); GET(v->c); GET(v->a); put(w,0x50); put(w,0x45); put(w,0x1b); break;
+  case AIR_LOAD: case AIR_STORE: {
+    int store=v->op==AIR_STORE;
+    if (a!=W_I64 || !(op=memop(store,(unsigned)v->aux,store?b:t))) return 0;
+    GET(v->a);
+    if (store) GET(v->b);
+    put(w,op); put(w,0); put(w,0);  /* unaligned, offset zero */
+    if (store) return 1;
+    break;
+  }
+  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+    if (a!=t || b!=t || t==W_I64) return 0;
+    arity=2;
+    op=(t==W_F32?0x92:0xa0)+(v->op-AIR_FADD);
+    break;
+  case AIR_FABS: case AIR_FNEG: case AIR_FSQRT:
+    if (a!=t || t==W_I64) return 0;
+    arity=1;
+    op=(t==W_F32?0x8b:0x99)+(v->op==AIR_FABS?0:v->op==AIR_FNEG?1:6);
+    break;
+  case AIR_FCONVERT:
+    if (a==W_I64 || t==W_I64 || a==t) return 0;
+    arity=1; op=t==W_F32 ? 0xb6 : 0xbb; break;
+  case AIR_I2F: case AIR_U2F:
+    if (a!=W_I64 || t==W_I64) return 0;
+    arity=1; op=(t==W_F32?0xb4:0xb9)+(v->op==AIR_U2F); break;
+  case AIR_F2I: case AIR_F2U:
+    if (a==W_I64 || t!=W_I64) return 0;
+    GET(v->a); put(w,0xfc); put(w,(a==W_F32?4:6)+(v->op==AIR_F2U)); break;
+  case AIR_BITCAST_I2F:
+    if (a!=W_I64 || t==W_I64) return 0;
+    GET(v->a);
+    if (t==W_F32) put(w,0xa7);
+    put(w,t==W_F32?0xbe:0xbf); break;
+  case AIR_BITCAST_F2I:
+    if (a==W_I64 || t!=W_I64) return 0;
+    GET(v->a); put(w,a==W_F32?0xbc:0xbd);
+    if (a==W_F32) put(w,0xad);
+    break;
+  default: return 0;
+  }
+  if (arity) { GET(v->a); if (arity==2) GET(v->b); put(w,op); }
+result:
+  local(w,0x21,base+i);
+  return 1;
+}
+#undef GET
+
+int air_compile_wasm64(AirFunction *f, AirMachineCode *out, AirCompileError *error) {
+  if (f->is_vararg || f->ncalls || f->nasms || f->npins || f->bc_fail_fn)
+    return air_compile_fail(error,"wasm64 does not support native ABI, calls, raw code or host bounds callbacks",0);
+  if (f->argc>1000 || (uint64_t)f->argc+f->nv+f->nvars>=50000 || f->nb>4096)
+    return air_compile_fail(error,"wasm64 function exceeds implementation limits",0);
+  uint8_t *pt=calloc(f->argc?f->argc:1,1);
+  if (!pt) return air_compile_fail(error,"cannot allocate wasm64 signature",0);
+  const char *why="unsupported wasm64 operation or type";
+  unsigned line=0, rt=0;
+  Wasm w={0};
+  AirAllocation alloc={0};
+  for (unsigned i=0;i<f->nv;i++) {
+    const AirValue *v=&f->v[i];
+    if (v->op!=AIR_ARG) continue;
+    unsigned t=wt(v->type);
+    if ((pt[v->imm] && pt[v->imm]!=t) || ((t!=W_I64)!=!!f->param_f64[v->imm])) {
+      why="inconsistent wasm64 argument type"; line=(unsigned)v->line; goto fail;
+    }
+    pt[v->imm]=(uint8_t)t;
+  }
+  for (unsigned i=0;i<f->argc;i++) if (!pt[i]) {
+    if (f->param_f64[i]) { why="unused floating wasm64 argument lacks a type"; goto fail; }
+    pt[i]=W_I64;
+  }
+  for (unsigned k=0;k<f->nb;k++) if (f->block[k].exit==AIR_RET) {
+    const AirBlock *b=&f->block[k];
+    unsigned t=wt(f->v[b->result].type);
+    if ((rt && rt!=t) || ((t!=W_I64)!=!!f->ret_f64)) {
+      why="inconsistent wasm64 return type"; line=(unsigned)b->line; goto fail;
+    }
+    rt=t;
+  }
+  if (!rt) rt=f->ret_f64 ? W_F64 : W_I64;
+  if (!air_optimize(f,&alloc)) { why="wasm64 shared optimization failed"; goto fail; }
+
+  const uint8_t header[]={0,0x61,0x73,0x6d,1,0,0,0};
+  for (unsigned i=0;i<sizeof header;i++) put(&w,header[i]);
+  size_t mark=section(&w,1);
+  put(&w,1); put(&w,0x60); uleb(&w,f->argc);
+  for (unsigned i=0;i<f->argc;i++) put(&w,pt[i]);
+  put(&w,1); put(&w,rt); size_finish(&w,mark);
+  mark=section(&w,3); put(&w,1); put(&w,0); size_finish(&w,mark);
+  mark=section(&w,5); put(&w,1); put(&w,4); put(&w,1); size_finish(&w,mark);
+  mark=section(&w,7); put(&w,2);
+  name(&w,"run"); put(&w,0); put(&w,0);
+  name(&w,"memory"); put(&w,2); put(&w,0); size_finish(&w,mark);
+
+  mark=section(&w,10); put(&w,1);
+  size_t body=size_mark(&w);
+  unsigned pc=f->argc+f->nvars+f->nv, base=f->argc+f->nvars;
+  uleb(&w,f->nvars+f->nv+1);
+  for (unsigned i=0;i<f->nvars;i++) { put(&w,1); put(&w,wt(f->vars[i].type)); }
+  for (unsigned i=0;i<f->nv;i++) { put(&w,1); put(&w,wt(f->v[i].type)); }
+  put(&w,1); put(&w,W_I32);
+  int dispatch=f->nb>1 || f->block[0].exit==AIR_JMP;
+  if (dispatch) {
+    put(&w,0x03); put(&w,0x40); /* loop with i32 pc, initially zero */
+    for (unsigned i=0;i<=f->nb;i++) { put(&w,0x02); put(&w,0x40); }
+    local(&w,0x20,pc); put(&w,0x0e); uleb(&w,f->nb);
+    for (unsigned i=0;i<=f->nb;i++) uleb(&w,i);
+  }
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    if (dispatch) put(&w,0x0b); /* expose the next br_table case */
+    for (unsigned i=b->start;i<b->end;i++) if (alloc.last[i] &&
+          !emit_value(&w,f,i,base,pt)) { line=(unsigned)f->v[i].line; goto fail; }
+    switch (b->exit) {
+    case AIR_RET:
+      local(&w,0x20,base+b->result); put(&w,0x0f); break;
+    case AIR_TRAP: put(&w,0); break;
+    case AIR_JNZ:
+      if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; goto fail; }
+      iconst(&w,0x41,k+1); iconst(&w,0x41,b->target);
+      local(&w,0x20,base+b->result); put(&w,0x50); put(&w,0x1b);
+      local(&w,0x21,pc); local(&w,0x0c,f->nb-k); break;
+    case AIR_NEXT: case AIR_JMP:
+      iconst(&w,0x41,b->exit==AIR_NEXT ? k+1 : b->target);
+      local(&w,0x21,pc); local(&w,0x0c,f->nb-k); break;
+    default: why="unsupported wasm64 branch"; line=(unsigned)b->line; goto fail;
+    }
+  }
+  if (dispatch) { put(&w,0x0b); put(&w,0); put(&w,0x0b); put(&w,0); }
+  put(&w,0x0b);
+  size_finish(&w,body); size_finish(&w,mark);
+  if (w.failed) { why="wasm64 module exceeds output capacity"; goto fail; }
+  free(pt); air_release_allocation(&alloc);
+  *out=(AirMachineCode){w.p,w.len};
+  return 1;
+fail:
+  free(w.p); free(pt); air_release_allocation(&alloc);
+  return air_compile_fail(error,why,line);
+}

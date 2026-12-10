@@ -21,7 +21,7 @@ target_include_directories(air_headers INTERFACE
 target_compile_features(air_headers INTERFACE c_std_11)
 add_library(AIR::headers ALIAS air_headers)
 
-add_library(air STATIC src/air.c src/x64_sysv.c src/x64_win64.c src/risc.c src/text.c)
+add_library(air STATIC src/air.c src/x64_sysv.c src/x64_win64.c src/risc.c src/text.c src/wasm64.c)
 target_link_libraries(air PUBLIC AIR::headers)
 add_library(AIR::air ALIAS air)
 
@@ -68,6 +68,13 @@ if(AIR_BUILD_TESTS)
   endif()
 
   if(AIR_BUILD_TOOLS)
+    find_program(AIR_NODE node)
+    if(AIR_NODE)
+      add_test(NAME air_wasm64 COMMAND "${AIR_NODE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm64.mjs" "$<TARGET_FILE:airc>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/sum.air")
+      set_tests_properties(air_wasm64 PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     set(AIR_TEXT_RUN_ARGS "")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
       if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")

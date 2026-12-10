@@ -15,6 +15,7 @@ typedef enum {
   AIR_TARGET_X64_WIN64,
   AIR_TARGET_AARCH64,
   AIR_TARGET_RV64,
+  AIR_TARGET_WASM64, /* Standalone Wasm module, exports run and memory. */
 } AirTarget;
 
 typedef struct {

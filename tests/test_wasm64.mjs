@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const [airc, loop] = process.argv.slice(2);
+const bareMemory64 = Uint8Array.of(0,0x61,0x73,0x6d,1,0,0,0,5,3,1,4,1);
+if (!WebAssembly.validate(bareMemory64)) {
+  console.log('SKIP: this Node does not support memory64');
+  process.exit(77);
+}
+const scratch = mkdtempSync(join(tmpdir(), 'air-wasm64-'));
+let count = 0;
+function emit(source, onDisk = false) {
+  const file = join(scratch, String(count++));
+  const input = onDisk ? source : file + '.air';
+  if (!onDisk) writeFileSync(input, source);
+  execFileSync(airc, ['emit', 'wasm64', input, file]);
+  const bytes = readFileSync(file);
+  assert(WebAssembly.validate(bytes), 'invalid emitted module');
+  return new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+}
+try {
+  const { run } = emit(loop, true);
+  for (let n = -3; n < 128; n++)
+    assert.equal(run(BigInt(n)), BigInt(n > 0 ? n * (n + 1) / 2 : 0));
+  const narrow = emit(`air 2
+.func .s8 f(.s8 %x, .s8 %y) {
+  .reg .s8 %sum;
+  add.s8 %sum, %x, %y;
+  ret %sum;
+}
+`).run;
+  for (let x = -128; x <= 127; x++) for (let y = -128; y <= 127; y++)
+    assert.equal(narrow(BigInt(x), BigInt(y)), BigInt.asIntN(8, BigInt(x + y)));
+
+  const mem = emit(`air 3
+fn f f32 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = load f32 0 0 0 36 0
+3 = fneg f32 2 0 0 0 0
+4 = store u64 1 3 0 36 0
+ret 3
+`);
+  assert.equal(mem.memory.grow(0n), 1n);
+  const bytes = new DataView(mem.memory.buffer);
+  bytes.setFloat32(9, 3.25, true);
+  bytes.setUint8(24, 203);
+  assert.equal(mem.run(9n, 20n), -3.25);
+  assert.equal(bytes.getFloat32(20, true), -3.25);
+  assert.equal(bytes.getUint8(24), 203);
+  assert.throws(() => mem.run(0x100000009n, 20n), WebAssembly.RuntimeError);
+  const rounding = emit(`air 3
+fn f f64 f32 f32
+block 0
+0 = arg f32 0 0 0 0 0
+1 = arg f32 0 0 0 0 1
+2 = fadd f32 0 1 0 0 0
+3 = fconvert f64 2 0 0 0 0
+ret 3
+`).run;
+  assert.equal(rounding(16777216, 1), 16777216);
+  assert(Object.is(rounding(-0, -0), -0));
+  const saturate = emit(`air 3
+fn f u64 f64
+block 0
+0 = arg f64 0 0 0 0 0
+1 = f2u u64 0 0 0 0 0
+ret 1
+`).run;
+  assert.equal(saturate(NaN), 0n);
+  assert.equal(saturate(-1), 0n);
+  assert.equal(saturate(Infinity), -1n);
+  const signedDiv = emit(`air 3
+fn f i64 i64 i64
+block 0
+0 = arg i64 0 0 0 0 0
+1 = arg i64 0 0 0 0 1
+2 = sdiv i64 0 1 0 0 0
+ret 2
+`).run;
+  assert.equal(signedDiv(-27n, 8n), -3n);
+  assert.throws(() => signedDiv(1n, 0n), WebAssembly.RuntimeError);
+  const bad = join(scratch,'unsupported.air');
+  writeFileSync(bad, `air 3
+fn f u64
+block 0
+0 = frame_addr u64 0 0 0 0 0
+ret 0
+`);
+  const dest = bad + '.wasm';
+  const fail = spawnSync(airc, ['emit','wasm64',bad,dest], {encoding:'utf8'});
+  assert.equal(fail.status, 1);
+  assert.match(fail.stderr,/unsupported\.air:4: unsupported wasm64/);
+  assert(!existsSync(dest));
+} finally {
+  rmSync(scratch, { recursive:true, force:true });
+}
+console.log('AIR_WASM64_PASS');

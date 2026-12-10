@@ -39,7 +39,7 @@ static int write_relocs(FILE *out, const char *target, const AirRelocs *relocs) 
 }
 
 int main(int argc, char **argv) {
-  const char *targets[] = {"x64-sysv","x64-win64","aarch64","rv64"};
+  const char *targets[] = {"x64-sysv","x64-win64","aarch64","rv64","wasm64"};
   if (argc == 2 && !strcmp(argv[1],"opcodes")) {
     for (unsigned i=0;i<AIR_OP_COUNT;i++) printf("op %s\n",air_opcode_name((AirOp)i));
     for (unsigned i=0;i<AIR_EXIT_COUNT;i++) printf("exit %s\n",air_exit_name((AirExit)i));
@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
   if (!check && !emit && !emit_reloc) {
     fputs("usage: airc opcodes\n"
           "       airc check INPUT\n"
-          "       airc emit {x64-sysv|x64-win64|aarch64|rv64} INPUT OUTPUT\n"
+          "       airc emit {x64-sysv|x64-win64|aarch64|rv64|wasm64} INPUT OUTPUT\n"
           "       airc emit-reloc TARGET INPUT OUTPUT RELOCS\n",stderr);
     return 2;
   }
