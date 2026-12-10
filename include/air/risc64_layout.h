@@ -450,6 +450,46 @@ static void risc_save_call_pins(RiscLayout *l, int load) {
   }
 }
 
+/* Keep this allowlist tied to lowering that uses only caller-saved scratch.
+ * In particular, RV64 narrow atomics and V128 use implicit stack storage.
+ * A new opcode does not become eligible merely by having no SSA spills. */
+static int risc_can_omit_frame(const RiscLayout *l) {
+  const AirFunction *f = l->f;
+  if (f->is_vararg || f->ncalls || f->nasms || f->bc_fail_fn ||
+      f->npins || f->nvars || f->frame_size || f->neg_span || f->extra_frame ||
+      l->a->slots || l->nhomed_args || l->nframe_regs || l->rv_ssa_saved_mask)
+    return 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    switch (b->exit) {
+    case AIR_NEXT: case AIR_RET: case AIR_JMP: case AIR_JNZ: break;
+    default: return 0;
+    }
+    for (unsigned i = b->start; i < b->end; i++) {
+      if (!l->a->last[i]) continue;
+      switch (f->v[i].op) {
+      case AIR_ARG:
+        if (f->v[i].imm >= 32 || !(l->arg_live_mask & (1u << f->v[i].imm)))
+          return 0;
+        break;
+      case AIR_NOP: case AIR_IMM:
+      case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
+      case AIR_AND: case AIR_OR: case AIR_XOR:
+      case AIR_SHL: case AIR_SHR: case AIR_SAR:
+      case AIR_NEG: case AIR_BNOT: case AIR_SEXT: case AIR_ZEXT:
+      case AIR_ICMP: case AIR_SELECT: case AIR_ZERO:
+        break;
+      default: return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static void risc_return(RiscLayout *l) {
+  risc_word(l->s, l->s->rv ? rv_i(0x67, 0, l->link, 0) : 0xd65f03c0);
+}
+
 static void risc_epilogue(RiscLayout *l) {
   for (int i = 0; i < l->f->npins; i++) {
     unsigned reg = (unsigned)l->f->pin_regs[i];
@@ -462,7 +502,7 @@ static void risc_epilogue(RiscLayout *l) {
   risc_stack(l, 1, l->fp, l->saved, 0);
   risc_stack(l, 1, l->link, l->saved + 8, 0);
   risc_addr(l->s, l->sp, l->sp, l->size, l->tmp);
-  risc_word(l->s, l->s->rv ? rv_i(0x67, 0, l->link, 0) : 0xd65f03c0);
+  risc_return(l);
 }
 
 static int risc_call(RiscLayout *l, const AirValue *v) {
@@ -1064,8 +1104,8 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
   return 1;
 }
 
-static int risc_generate(const AirFunction *f, AirAllocation *a, AirOffsets *off,
-                         AirRiscCode *s, const char **reason) {
+static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets *off,
+                              AirRiscCode *s, const char **reason, int allow_frameless) {
   RiscLayout l = {.s=s, .f=f, .a=a, .off=off};
   s->failed = 0;
   s->len = 0;
@@ -1094,7 +1134,8 @@ static int risc_generate(const AirFunction *f, AirAllocation *a, AirOffsets *off
     }
   }
   if (!risc_offsets(off, f) || !risc_allocate(&l)) return 0;
-  risc_prologue(&l);
+  int frameless = allow_frameless && risc_can_omit_frame(&l);
+  if (!frameless) risc_prologue(&l);
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     off->block[k] = s->len;
@@ -1115,7 +1156,8 @@ static int risc_generate(const AirFunction *f, AirAllocation *a, AirOffsets *off
       } else {
         risc_read(&l, b->result, l.int_ret);
       }
-      risc_epilogue(&l);
+      if (frameless) risc_return(&l);
+      else risc_epilogue(&l);
       break;
     case AIR_JMPI:
       risc_read(&l, b->result, l.t0);
@@ -1163,4 +1205,10 @@ static int risc_generate(const AirFunction *f, AirAllocation *a, AirOffsets *off
     }
   }
   return 1;
+}
+
+/* The embedded caller walks the frame chain even for leaf functions. */
+static inline int risc_generate(const AirFunction *f, AirAllocation *a, AirOffsets *off,
+                                AirRiscCode *s, const char **reason) {
+  return risc_generate_mode(f, a, off, s, reason, 0);
 }

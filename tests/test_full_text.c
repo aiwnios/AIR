@@ -103,9 +103,53 @@ static void diagnostics(void) {
   air_text_free(p);
 }
 
+static uint32_t instruction(const unsigned char *p) {
+  return (uint32_t)p[0] | (uint32_t)p[1]<<8 |
+         (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
+}
+
+static void risc_leaf_frames(void) {
+  static const struct {
+    const char *ir;
+    int framed;
+  } cases[]={
+    {"fn f i64 i64\nblock 0\n0 = arg i64 0 0 0 0 0\n"
+     "1 = imm i64 0 0 0 0 1\n2 = add i64 0 1 0 0 0\nret 2\n",0},
+    {"fn f i64 i64 i64 i64 i64 i64 i64 i64 i64 i64\nblock 0\n"
+     "0 = arg i64 0 0 0 0 8\nret 0\n",1},
+    {"fn f u64\nblock 0\n0 = frame_addr u64 0 0 0 0 0\nret 0\n",1},
+    {"fn f i64\ncall 0 0 0 0 0 0 0 -1 0 0\nblock 0\n"
+     "0 = imm u64 0 0 0 0 1024\n1 = call i64 0 0 0 0 0\nret 1\n",1},
+  };
+  for (int target=AIR_TARGET_AARCH64;target<=AIR_TARGET_RV64;target++) {
+    int rv=target==AIR_TARGET_RV64;
+    for (unsigned i=0;i<sizeof cases/sizeof *cases;i++) {
+      char text[256];
+      int len=snprintf(text,sizeof text,"air 3\n%s",cases[i].ir);
+      assert(len>0 && len<(int)sizeof text);
+      AirTextProgram *p=air_text_parse(text,(size_t)len,NULL);
+      assert(p);
+      AirMachineCode code={0};
+      AirCompileError error={0};
+      int ok=air_compile_detailed((AirTarget)target,air_text_function(p),&code,NULL,&error);
+      if (!ok) fprintf(stderr,"RISC leaf frame case %u: %s\n",i,error.message);
+      assert(ok);
+      assert(code.size>=4 && code.size%4==0);
+      uint32_t insn=instruction(code.bytes);
+      int adjusts_sp=rv ? (insn&0x000fffff)==0x00010113 && (insn>>31)!=0
+                        : (insn&0xffc003ff)==0xd10003ff;
+      assert(adjusts_sp==cases[i].framed);
+      assert(instruction(code.bytes+code.size-4)==(rv ? 0x00008067 : 0xd65f03c0));
+      air_machine_code_dispose(&code);
+      air_text_free(p);
+    }
+  }
+}
+
 int main(void) {
   all_opcodes();
   relocs();
   diagnostics();
+  risc_leaf_frames();
   return 0;
 }
