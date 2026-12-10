@@ -140,11 +140,64 @@ static void indexed(unsigned bits, int sign, int shared) {
   }
 }
 
+#if defined(__linux__)
+/* An escaped raw frame pointer may be used to address a second slot.
+ * Run emitted code so retaining the wrong value across the call fails. */
+static void overwrite_neighbor(uint64_t *p, uint64_t value) {
+  memcpy((char *)p-16,&value,sizeof value);
+}
+#if defined(__x86_64__)
+static void __attribute__((ms_abi)) overwrite_neighbor_win(uint64_t *p, uint64_t value) {
+  overwrite_neighbor(p,value);
+}
+#endif
+
+static void frame_escape(int homes) {
+  uint8_t abi[3]={0};
+  AirValue v[]={ARG(0),ARG(1),ARG(2),V(FRAME_ADDR,0,0,(uint64_t)-32,0),
+                V(FRAME_ADDR,0,0,(uint64_t)-16,0),V(STORE,3,1,0,8),
+                V(STORE,4,0,0,8),V(LOAD,3,0,0,8),V(CALL,2,0,0,0),
+                V(LOAD,3,0,0,8),ALU(ADD,7,9)};
+  AirCall call={.nargs=2};
+  AirCallArg args[]={{.val=4},{.val=0}};
+  AirBlock b=B(0,N(v),RET,10,0);
+  AirFunction f={.v=v,.nv=N(v),.block=&b,.nb=1,.argc=N(abi),.param_f64=abi,
+                 .calls=&call,.ncalls=1,.call_args=args,.ncall_args=N(args),
+                 .frame_size=32};
+  if (homes) {
+    v[3].imm=16; v[4].imm=32;
+    f.frame_size=0; f.neg_span=32;
+  }
+  for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_RV64;t++) {
+    if (!native_target(t)) continue;
+    AirMachineCode code={0};
+    assert(air_compile_copy(t,&f,&code));
+    void *p=map_code(code);
+    uintptr_t callback=(uintptr_t)overwrite_neighbor;
+#if defined(__x86_64__)
+    if (t==AIR_TARGET_X64_WIN64) callback=(uintptr_t)overwrite_neighbor_win;
+#endif
+    uint64_t seed=113;
+    for (unsigned i=0;i<1024;i++) {
+      uint64_t x=seed=seed*UINT64_C(6364136223846793005)+1;
+      uint64_t y=seed=seed*UINT64_C(6364136223846793005)+1;
+      assert(run(p,t,x,y,callback)==x+y);
+    }
+    assert(!munmap(p,code.size));
+    air_machine_code_dispose(&code);
+  }
+}
+#endif
+
 int main(void) {
   loop(0);
   loop(1);
   for (unsigned i=0;i<4;i++)
     for (int s=0;s<2;s++)
       for (int shared=0;shared<2;shared++) indexed(i,s,shared);
+#if defined(__linux__)
+  frame_escape(0);
+  frame_escape(1);
+#endif
   puts("AIR_LOOP_PASS");
 }

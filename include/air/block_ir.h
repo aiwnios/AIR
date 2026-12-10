@@ -919,7 +919,9 @@ static int air_coalesce_slot_copies(AirFunction *f, AirAllocation *a) {
  * 5. Fold branches on single-entry edges, then thread jumps. */
 static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
                                        int allow_frame_reload, AirOptimizerScratch *scratch) {
-  int reload=AIR_ENABLE_FRAME_RELOAD && allow_frame_reload && air_reload_private_frame(f);
+  int reload=AIR_ENABLE_FRAME_RELOAD && allow_frame_reload && air_reload_frame_enabled(f);
+  int reload_extended=reload && !air_reload_may_loop(f);
+  if (reload && !reload_extended) reload=air_reload_private_frame(f);
   if (f->nv > alloc->cap) {
     unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
     free(alloc->last);
@@ -1017,11 +1019,12 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       v->a = source[v->a];
       if (arity >= 2) v->b = source[v->b];
       if (arity == 3) v->c = source[v->c];
-      if (reload && (v->op==AIR_LOAD || cache.count)) {
-        unsigned previous=air_reload_step(&cache,f,i);
+      if (reload && (v->op==AIR_LOAD || cache.count || (reload_extended && v->op==AIR_STORE))) {
+        unsigned previous=air_reload_step(&cache,f,i,reload_extended);
         if (previous!=i) {
           source[i]=previous;
           v->op=AIR_COPY; v->a=previous;
+          air_local_new_use(&local,previous);
           continue;
         }
       }

@@ -1,13 +1,14 @@
-/* Included by block_ir.h. These facts apply only to native, private frame
- * bytes. No conclusions are drawn about heap pointers or incoming homes. */
+/* Included by block_ir.h. Track proven native frame byte ranges within each
+ * block. A pointer may escape, but unknown writes and calls kill the cached
+ * values. Native lowering gives declared incoming homes their own frame
+ * storage too; the ABI's actual incoming stack area is not tracked. */
 #pragma once
 
 enum { AIR_RELOAD_SLOTS = 8, AIR_RELOAD_DISTANCE = 16 };
 
 typedef struct {
   int64_t offset;
-  unsigned id;
-  unsigned aux;
+  unsigned value, width, aux;
   AirType type;
 } AirReloadEntry;
 
@@ -15,6 +16,30 @@ typedef struct {
   AirReloadEntry entries[AIR_RELOAD_SLOTS];
   unsigned count, next;
 } AirReloadCache;
+
+static int air_reload_frame_enabled(const AirFunction *f) {
+  return (f->frame_size > 0 || f->neg_span >= 16) &&
+         !f->nasms && !f->npins && !f->bc_fail_fn;
+}
+
+/* Keep the existing reload policy in cyclic functions. Reusing an
+ * earlier value lengthens its live range, and extra spills in a hot loop
+ * can cost more than the removed load. Every cycle has a backward edge
+ * in layout order; indirect jumps are necessarily conservative. */
+static int air_reload_may_loop(const AirFunction *f) {
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    if (b->exit==AIR_JMPI ||
+        ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target<=k)) return 1;
+    if (b->exit==AIR_SWITCH) {
+      const AirSwitch *sw=&f->switches[b->target];
+      if (sw->default_block<=k) return 1;
+      for (unsigned i=0;i<sw->count;i++)
+        if (f->switch_cases[sw->start+i].block<=k) return 1;
+    }
+  }
+  return 0;
+}
 
 static int air_reload_private_frame(const AirFunction *f) {
   if (f->frame_size <= 0 || f->nasms || f->npins || f->bc_fail_fn) return 0;
@@ -47,48 +72,62 @@ static int air_reload_private_frame(const AirFunction *f) {
 }
 
 static unsigned air_reload_range(const AirFunction *f, const AirValue *v,
-                                 int64_t *offset) {
+                                 int64_t *offset, int extended) {
   const AirValue *base=&f->v[v->a];
   unsigned width=v->aux&15u;
   if (base->op!=AIR_FRAME_ADDR || (width!=1 && width!=2 && width!=4 && width!=8))
     return 0;
   int64_t off=(int64_t)base->imm;
-  if (off<-(int64_t)f->frame_size || off>-(int64_t)width) return 0;
+  int local=off>=-(int64_t)f->frame_size && off<=-(int64_t)width;
+  int home=extended && off>=16 && off<=f->neg_span &&
+           off+width<=(int64_t)f->neg_span+8;
+  if (!local && !home) return 0;
   *offset=off;
   return width;
 }
 
-/* Return the earlier load on a hit. It has already executed and dominates
- * the second load within the block, so there is no speculative memory read. */
+static void air_reload_remember(AirReloadCache *cache, AirReloadEntry entry) {
+  unsigned j=cache->count<AIR_RELOAD_SLOTS?cache->count++:cache->next;
+  cache->next=(j+1)%AIR_RELOAD_SLOTS;
+  cache->entries[j]=entry;
+}
+
+/* Return the known SSA value on a hit. The defining load or store has
+ * already executed in this block, so no memory access is speculated. */
 static unsigned air_reload_step(AirReloadCache *cache, const AirFunction *f,
-                                unsigned i) {
+                                unsigned i, int extended) {
   const AirValue *v=&f->v[i];
   int64_t off;
   if (v->op==AIR_LOAD) {
-    if (!air_int_width(v->type) || !air_reload_range(f,v,&off)) return i;
+    unsigned width=air_reload_range(f,v,&off,extended);
+    if (!width || !air_int_width(v->type)) return i;
     for (unsigned j=0;j<cache->count;j++) {
       const AirReloadEntry *entry=&cache->entries[j];
-      if (entry->offset==off && entry->aux==(unsigned)v->aux &&
-          entry->type==v->type && i-entry->id<=AIR_RELOAD_DISTANCE)
-        return entry->id;
+      if (entry->offset==off && entry->width==width &&
+          (entry->aux==(unsigned)v->aux || entry->aux==UINT32_MAX) &&
+          entry->type==v->type && i-entry->value<=AIR_RELOAD_DISTANCE)
+        return entry->value;
     }
-    unsigned j=cache->count<AIR_RELOAD_SLOTS?cache->count++:cache->next;
-    cache->next=(j+1)%AIR_RELOAD_SLOTS;
-    cache->entries[j]=(AirReloadEntry){off,i,(unsigned)v->aux,v->type};
-  } else if (cache->count && v->op==AIR_STORE) {
-    unsigned width=air_reload_range(f,v,&off);
+    air_reload_remember(cache,(AirReloadEntry){off,i,width,(unsigned)v->aux,v->type});
+  } else if (v->op==AIR_STORE) {
+    unsigned width=air_reload_range(f,v,&off,extended);
     if (!width) {
       cache->count=0;
     } else {
       unsigned kept=0;
       for (unsigned j=0;j<cache->count;j++) {
-        AirReloadEntry entry=cache->entries[j];
-        unsigned len=entry.aux&15u;
-        if (off+width<=entry.offset || entry.offset+len<=off)
-          cache->entries[kept++]=entry;
+        const AirReloadEntry *entry=&cache->entries[j];
+        if (off+width<=entry->offset || entry->offset+entry->width<=off)
+          cache->entries[kept++]=*entry;
       }
       cache->count=kept;
       cache->next=0;
+      /* With no truncation or extension, both signed and unsigned reads
+       * of this type recover exactly the stored bits. */
+      const AirValue *value=&f->v[v->b];
+      if (extended && !(v->aux&32) && air_int_width(value->type)==width*8 &&
+          i-v->b<=AIR_RELOAD_DISTANCE)
+        air_reload_remember(cache,(AirReloadEntry){off,v->b,width,UINT32_MAX,value->type});
     }
   } else if (cache->count && v->op!=AIR_VSET && air_has_side_effect(v->op)) {
     cache->count=0;

@@ -201,13 +201,17 @@ exist. It uses a cycle-only DFS that stops at the first backedge and stays
 conservative for large CFGs, raw assembly, or unknown successors. LICM
 continues to use the full dominator and natural-loop analysis.
 
-### Private frame reload reuse
+### Frame load forwarding
 
-The native local optimizer can reuse an integer load from the same
-non-escaping frame bytes within a block. This requires identical type,
-width and extension, and keeps the original load. An overlapping store
-invalidates the cached value; a disjoint, in-frame store doesn't. Unknown
-writes, calls, atomics and other observable operations invalidate the cache.
-The lookup is bounded to eight entries and sixteen IR instructions. Incoming
-argument homes, exposed frame addresses, inline assembly, and Wasm's linear
-memory are outside this optimization.
+The native optimizer tracks integer values in bounded frame byte ranges within
+each block. A second load can reuse an identical earlier load or a full-width
+store of the same type. This includes declared argument homes. Taking a frame
+address is not itself a write. An overlapping store invalidates that range,
+while calls, unknown writes and atomics clear the cache: a callback can use
+an escaped pointer to reach even a neighboring slot.
+
+The lookup is bounded to eight entries and sixteen IR instructions. For
+functions that may loop, AIR keeps the older, more conservative policy:
+reload reuse only for unexposed local frames. Extending live ranges in hot
+loops can add spills. Inline assembly, pinned registers, bounds-check slow
+paths, and Wasm linear memory are outside this optimization.

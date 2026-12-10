@@ -229,7 +229,7 @@ static void bitwise_fold(AirOp outer, AirOp inner, int swap, int constant,
   release(a);
 }
 
-static void frame_reload(unsigned variant, int enabled) {
+static void frame_reload(unsigned variant, int enabled, int cyclic) {
   AirValue v[]={
     {.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)-32},
     {.op=AIR_LOAD,.type=AIR_I64,.a=0,.aux=8},
@@ -239,7 +239,8 @@ static void frame_reload(unsigned variant, int enabled) {
     {.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)-32},
     {.op=AIR_LOAD,.type=AIR_I64,.a=5,.aux=8},
     {.op=AIR_ADD,.type=AIR_I64,.a=1,.b=6},
-    {.op=AIR_NOP}
+    {.op=AIR_NOP},
+    {.op=AIR_IMM}
   };
   AirCall call={.is_short=1};
   if (variant==1) v[3].imm=(uint64_t)-28; /* Partially overlaps. */
@@ -250,14 +251,50 @@ static void frame_reload(unsigned variant, int enabled) {
   if (variant==6) v[4]=(AirValue){.op=AIR_ATOMIC_RMW,.a=3,.b=2,.aux=4};
   if (variant==7) v[0].imm=v[5].imm=(uint64_t)16; /* Incoming area. */
   if (variant==8) v[4]=(AirValue){.op=AIR_NOP};
-  AirBlock b[]={BLOCK(0,9,AIR_RET,7,0)};
-  AirFunction f={.v=v,.nv=9,.block=b,.nb=1,.frame_size=32,
-                 .calls=&call,.ncalls=variant==2};
+  if (variant==9) v[0].imm=v[5].imm=(uint64_t)16; /* Declared home. */
+  AirBlock b[]={BLOCK(0,9,AIR_RET,7,0),BLOCK(9,10,AIR_RET,9,0)};
+  if (cyclic) b[0].exit=AIR_JNZ; /* Backedge to block 0 with a fallthrough. */
+  AirFunction f={.v=v,.nv=9+(unsigned)cyclic,.block=b,.nb=1+(unsigned)cyclic,
+                 .frame_size=32,
+                 .calls=&call,.ncalls=variant==2,.neg_span=variant==9?16:0};
   AirAllocation a={0};
   assert(air_valid(&f) && air_optimize_target(&f,&a,enabled) && air_valid(&f));
-  int reuse=enabled && (variant==0 || variant==8);
+  int reuse=enabled && (variant==0 || variant==8 ||
+                       (!cyclic && (variant==4 || variant==9)));
   assert(v[6].op==(reuse?AIR_COPY:AIR_LOAD));
   if (reuse) assert(v[7].b==1 && a.last[1] && !a.last[6]);
+  release(a);
+}
+
+static void frame_forward_with_escape(unsigned variant) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_I64},
+    {.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)-32},
+    {.op=AIR_FRAME_ADDR,.type=AIR_I64,.imm=(uint64_t)-16},
+    {.op=AIR_STORE,.a=1,.b=0,.aux=8},
+    {.op=AIR_STORE,.a=2,.b=0,.aux=8},
+    {.op=AIR_LOAD,.type=AIR_I64,.a=1,.aux=8|16},
+    {.op=AIR_CALL},
+    {.op=AIR_LOAD,.type=AIR_I64,.a=1,.aux=8|16},
+    {.op=AIR_ADD,.type=AIR_I64,.a=5,.b=7},
+  };
+  AirCall call={.is_short=1,.nargs=1};
+  AirCallArg arg={.val=2};
+  uint8_t param=0;
+  if (variant==1) v[2].imm=(uint64_t)-28; /* Aligned access not required. */
+  if (variant==2) v[4].a=0;              /* Unknown store could alias. */
+  if (variant==3) arg.val=1;             /* The callback gets this slot itself. */
+  if (variant==4) v[3].aux=4;            /* Truncating store is not a full def. */
+  if (variant==5) v[4].op=AIR_ATOMIC_RMW; /* Keep atomics as barriers. */
+  if (variant==6) v[2].imm=(uint64_t)-32; /* Same slot, later store wins. */
+  AirBlock b[]={BLOCK(0,9,AIR_RET,8,0)};
+  AirFunction f={.v=v,.nv=9,.block=b,.nb=1,.frame_size=32,
+                 .calls=&call,.ncalls=1,.call_args=&arg,.ncall_args=1,
+                 .argc=1,.param_f64=&param};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(v[5].op==((variant==0 || variant==3 || variant==6)?AIR_COPY:AIR_LOAD));
+  assert(v[7].op==AIR_LOAD);
   release(a);
 }
 
@@ -732,8 +769,12 @@ int main(void) {
     bitwise_fold(AIR_OR, AIR_BNOT, swap, 0, UINT64_MAX);
     bitwise_fold(AIR_XOR, AIR_XOR, swap, 1, UINT64_MAX);
   }
-  for (unsigned i=0;i<9;i++) frame_reload(i,1);
-  frame_reload(0,0);
+  for (unsigned i=0;i<10;i++) {
+    frame_reload(i,1,0);
+    frame_reload(i,1,1);
+  }
+  for (unsigned i=0;i<7;i++) frame_forward_with_escape(i);
+  frame_reload(0,0,0);
   for (int i=0;i<6;i++) local_combine_chain(i);
   for (unsigned i=0;i<AIR_TYPE_COUNT;i++)
     if (air_int_width((AirType)i)) local_combine_width((AirType)i);
