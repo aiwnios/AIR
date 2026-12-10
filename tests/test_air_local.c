@@ -751,6 +751,35 @@ static void edge_outcome_oracle(void) {
 }
 
 #if defined(__linux__) && defined(__x86_64__)
+static void indexed_literal_base(void) {
+  uint64_t cells[] = {17, 81, 33, 54};
+  AirValue v[] = {
+    IMM((uintptr_t)cells), {.op=AIR_ARG}, IMM(3),
+    {.op=AIR_SHL,.a=1,.b=2}, {.op=AIR_ADD,.a=0,.b=3},
+    {.op=AIR_LOAD,.a=4,.aux=8},
+  };
+  AirBlock b = BLOCK(0,6,AIR_RET,5,0);
+  uint8_t abi[]={0};
+  AirFunction f={.v=v,.nv=6,.block=&b,.nb=1,.argc=1,.param_f64=abi};
+  AirAllocation a={0};
+  X64Layout l={0};
+  AirOffsets off={0};
+  X64Stream code={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
+  assert(a.spill[4] == X64_SCALED_ADDRESS && !a.last[3] && !a.last[4]);
+  assert(x64_generate(&f,&a,&l,&off,&code));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page != MAP_FAILED);
+  memcpy(page,code.bytes,code.len);
+  assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*read_cell)(uint64_t)=page;
+  for (unsigned i=0;i<4;i++) assert(read_cell(i)==cells[i]);
+  munmap(page,code.len);
+  release(a);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+}
 static void indexed_address_plan(int keep_shift, int keep_address) {
   AirValue v[] = {
     {.op=AIR_ARG}, {.op=AIR_ARG,.imm=1}, IMM(2),
@@ -879,6 +908,7 @@ int main(void) {
   x64_call_clobber_boundaries(31);
   x64_call_clobber_boundaries(32);
   x64_call_clobber_boundaries(64);
+  indexed_literal_base();
   indexed_address_plan(0,0);
   indexed_address_plan(1,0);
   indexed_address_plan(0,1);

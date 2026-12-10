@@ -382,7 +382,11 @@ static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
       const AirValue *add = &f->v[m->a];
       d = (X64ScaledAddress){add->a, add->b, UINT32_MAX, 0};
     }
-    if (f->v[d.base].op == AIR_IMM || f->v[d.index].op == AIR_IMM) continue;
+    /* Resolved JIT globals have literal bases. Materialize that base in
+     * scratch and fold the shift/add into SIB. Keep the unscaled literal
+     * case in the regular path, which already handles cheap displacements. */
+    if (f->v[d.index].op == AIR_IMM ||
+        (d.shift == UINT32_MAX && f->v[d.base].op == AIR_IMM)) continue;
     int legal = 1;
     /* last[] is sufficient for later uses, not earlier extra uses.
        Reject opaque/hidden consumers and even dead intervening uses. */
