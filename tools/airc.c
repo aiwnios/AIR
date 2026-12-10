@@ -28,7 +28,7 @@ static char *read_source(FILE *in, size_t *size) {
 
 static int write_relocs(FILE *out, const char *target, const AirRelocs *relocs) {
   static const char *const kind[] = {
-    "x64-data","x64-short-addr","x64-short-call","aarch64-relative","rv64-relative","raw"};
+    "x64-data","x64-short-addr","x64-short-call","aarch64-relative","rv64-relative","raw","wasm-i64-leb"};
   if (fprintf(out,"air-relocs 1 %s\n",target) < 0) return 0;
   for (size_t i=0;i<relocs->count;i++) {
     const AirReloc *r = &relocs->items[i];
@@ -39,7 +39,7 @@ static int write_relocs(FILE *out, const char *target, const AirRelocs *relocs) 
 }
 
 int main(int argc, char **argv) {
-  const char *targets[] = {"x64-sysv","x64-win64","aarch64","rv64","wasm64","wasm32"};
+  const char *targets[] = {"x64-sysv","x64-win64","aarch64","rv64","wasm64","wasm32","wasm64-aux"};
   if (argc == 2 && !strcmp(argv[1],"opcodes")) {
     for (unsigned i=0;i<AIR_OP_COUNT;i++) printf("op %s\n",air_opcode_name((AirOp)i));
     for (unsigned i=0;i<AIR_EXIT_COUNT;i++) printf("exit %s\n",air_exit_name((AirExit)i));
@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
   if (!check && !emit && !emit_reloc) {
     fputs("usage: airc opcodes\n"
           "       airc check INPUT\n"
-          "       airc emit {x64-sysv|x64-win64|aarch64|rv64|wasm64|wasm32} INPUT OUTPUT\n"
+          "       airc emit {x64-sysv|x64-win64|aarch64|rv64|wasm64|wasm32|wasm64-aux} INPUT OUTPUT\n"
           "       airc emit-reloc TARGET INPUT OUTPUT RELOCS\n",stderr);
     return 2;
   }

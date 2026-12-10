@@ -159,3 +159,13 @@ fill intrinsics to `memory.copy` and `memory.fill`.
 The Wasm targets also implement unsigned high multiply with integer limbs and
 `memcmp_small` with bounded loads. Like the native opcode, the latter returns
 0 for equal bytes and 1 for unequal bytes, not a C `memcmp` ordering result.
+
+`wasm64-aux` targets the Aiwnios late-link module shape instead of exporting
+its own memory. It imports the shared memory64, scratch page, table64 and
+reserved table index. Its start function installs `run` in the reserved slot
+and reports that slot through scratch. The function and fixed-signature
+indirect calls use the HolyC Wasm 16-word calling convention, including float
+bit patterns. `emit-reloc` supports absolute data references through a
+fixed 10-byte signed LEB128 `i64.const` relocation. Resolve these before
+instantiating the module. This profile does not yet support per-task frames,
+foreign/suspending calls, or the Aiwnios compiler entry point.

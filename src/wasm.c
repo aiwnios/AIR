@@ -1,6 +1,6 @@
 #include "private.h"
 
-enum { W_I64=0x7e, W_F32=0x7d, W_F64=0x7c, W_I32=0x7f };
+enum { W_I64=0x7e, W_F32=0x7d, W_F64=0x7c, W_I32=0x7f, AIWN_AUX_ARGC=16 };
 typedef struct { uint8_t *p; size_t len, cap; int failed; } Wasm;
 
 static void put(Wasm *w, unsigned byte) {
@@ -44,8 +44,46 @@ static void name(Wasm *w,const char *s) {
   for (;*s;s++) put(w,(unsigned char)*s);
 }
 static void local(Wasm *w,unsigned op,unsigned id) { put(w,op); uleb(w,id); }
+/* Aiwnios's late-link start ABI: table64 plus a separate memory32 scratch
+ * page, with the reserved i32 table index supplied by the linker. */
+static void aiwn_import(Wasm *w,const char *sym,unsigned kind) {
+  name(w,"env"); name(w,sym); put(w,kind);
+}
+static void aux_start(Wasm *w) {
+  size_t mark=size_mark(w);
+  put(w,1); put(w,2); put(w,W_I64); /* index, growth delta */
+  local(w,0x23,0); put(w,0xad); local(w,0x21,0);
+  local(w,0x20,0); iconst(w,0x42,1); put(w,0x7c);
+  put(w,0xfc); put(w,16); put(w,0); /* table.size */
+  put(w,0x7d); local(w,0x22,1);
+  iconst(w,0x42,0); put(w,0x55); /* signed delta > 0 */
+  put(w,0x04); put(w,0x40);
+  put(w,0xd0); put(w,0x70); local(w,0x20,1);
+  put(w,0xfc); put(w,15); put(w,0); /* table.grow */
+  put(w,0x1a); put(w,0x0b);
+
+  /* Never silently replace a different function in an occupied slot. */
+  local(w,0x20,0); local(w,0x25,0); put(w,0xd1); put(w,0x45);
+  put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b);
+  local(w,0x20,0); iconst(w,0x41,0); iconst(w,0x41,1);
+  put(w,0xfc); put(w,12); put(w,0); put(w,0); /* table.init */
+  put(w,0xfc); put(w,13); put(w,0); /* elem.drop */
+  iconst(w,0x41,0); local(w,0x20,0); put(w,0xa7);
+  put(w,0x36); put(w,0x42); put(w,1); put(w,0); /* i32.store to memory 1 */
+  put(w,0x0b);
+  size_finish(w,mark);
+}
 static unsigned wt(AirType t) { return t==AIR_F32 ? W_F32 : t==AIR_F64 ? W_F64 : W_I64; }
 
+/* HolyC Wasm function pointers use 16 i64 words, including FP payloads. */
+static void into_word(Wasm *w,unsigned t) {
+  if (t==W_F32) { put(w,0xbc); put(w,0xad); }
+  if (t==W_F64) put(w,0xbd);
+}
+static void from_word(Wasm *w,unsigned t) {
+  if (t==W_F32) { put(w,0xa7); put(w,0xbe); }
+  if (t==W_F64) put(w,0xbf);
+}
 static unsigned memop(int store,unsigned aux,unsigned t) {
   if (aux&~63u) return 0;
   if (t==W_F32) return aux==(32|4) ? (store?0x38:0x2a) : 0;
@@ -92,7 +130,7 @@ static void mulhi(Wasm *w,unsigned a,unsigned b,unsigned scratch) {
 }
 #define GET(j) local(w,0x20,base+(j))
 static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
-                      const uint8_t *pt,int memory64,unsigned scratch) {
+                      const uint8_t *pt,int memory64,int aux,unsigned scratch,AirRelocs *pending) {
   const AirValue *v=&f->v[i];
   unsigned t=wt(v->type), op=0, arity=0;
   unsigned a=air_arity(v->op)>0 ? wt(f->v[v->a].type) : W_I64;
@@ -120,16 +158,17 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
   case AIR_ARG:
     if (pt[v->imm]!=t) return 0;
     local(w,0x20,(unsigned)v->imm);
+    if (aux) from_word(w,t);
     break;
   case AIR_COPY:
     if (a!=t) return 0;
     GET(v->a); break;
   case AIR_VGET:
     if (wt(f->vars[v->imm].type)!=t) return 0;
-    local(w,0x20,f->argc+(unsigned)v->imm); break;
+    local(w,0x20,(aux?AIWN_AUX_ARGC:f->argc)+(unsigned)v->imm); break;
   case AIR_VSET:
     if (wt(f->vars[v->imm].type)!=a) return 0;
-    GET(v->a); local(w,0x21,f->argc+(unsigned)v->imm); return 1;
+    GET(v->a); local(w,0x21,(aux?AIWN_AUX_ARGC:f->argc)+(unsigned)v->imm); return 1;
   case AIR_NEG: case AIR_BNOT: case AIR_ZERO:
     if (a!=W_I64 || t!=W_I64) return 0;
     if (v->op==AIR_NEG) { iconst(w,0x42,0); GET(v->a); put(w,0x7d); }
@@ -161,6 +200,31 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     if (store) GET(v->b);
     put(w,op); put(w,0); put(w,0);  /* unaligned, offset zero */
     if (store) return 1;
+    break;
+  }
+  case AIR_DATA_ADDR:
+    if (!pending->items || t!=W_I64 || v->aux<0) return 0;
+    put(w,0x42);
+    pending->items[pending->count++]=(AirReloc){
+      AIR_RELOC_WASM_I64,(unsigned)w->len,(unsigned)v->aux,(int64_t)v->imm,10
+    };
+    for (unsigned j=0;j<9;j++) put(w,0x80);
+    put(w,0);
+    break;
+  case AIR_CALL: {
+    if (!aux || a!=W_I64) return 0;
+    const AirCall *call=&f->calls[v->aux];
+    for (unsigned j=0;j<call->nargs;j++) {
+      const AirCallArg *arg=&f->call_args[call->arg_start+j];
+      unsigned arg_t=wt(f->v[arg->val].type);
+      if ((arg_t!=W_I64)!=!!arg->is_f64) return 0;
+      GET(arg->val);
+      into_word(w,arg_t);
+    }
+    for (unsigned j=call->nargs;j<AIWN_AUX_ARGC;j++) iconst(w,0x42,0);
+    GET(v->a);
+    put(w,0x11); put(w,0); put(w,0); /* type 0, table 0 */
+    from_word(w,t);
     break;
   }
   case AIR_UMULHI:
@@ -246,21 +310,30 @@ result:
 }
 #undef GET
 
-int air_compile_wasm(int memory64, AirFunction *f, AirMachineCode *out, AirCompileError *error) {
-  if (f->is_vararg || f->ncalls || f->nasms || f->npins || f->bc_fail_fn)
+int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
+  if (f->is_vararg || (!aux && f->ncalls) || f->nasms || f->npins || f->bc_fail_fn)
     return air_compile_fail(error,"wasm does not support native ABI, calls, raw code or host bounds callbacks",0);
-  if (f->argc>1000 || (uint64_t)f->argc+f->nv+f->nvars>=50000 || f->nb>4096)
+  if (f->argc>(aux?AIWN_AUX_ARGC:1000u) || (uint64_t)f->argc+f->nv+f->nvars>=50000 || f->nb>4096 || f->ncalls>4096)
     return air_compile_fail(error,"wasm function exceeds implementation limits",0);
-  uint8_t *pt=calloc(f->argc?f->argc:1,1);
+  uint8_t *pt=calloc((size_t)f->argc+1,1);
   if (!pt) return air_compile_fail(error,"cannot allocate wasm signature",0);
   const char *why="unsupported wasm operation or type";
   unsigned line=0, rt=0;
   int need_mulhi=0;
   Wasm w={0};
   AirAllocation alloc={0};
+  AirRelocs pending={0};
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI) need_mulhi=1;
+    if (v->op==AIR_CALL) {
+      const AirCall *c=&f->calls[v->aux];
+      unsigned t=wt(v->type);
+      if (c->is_short || c->is_vararg || c->has_vargc_val || c->vargc_imm ||
+          c->nargs>AIWN_AUX_ARGC || ((t!=W_I64)!=!!c->ret_f64)) {
+        why="unsupported wasm table call signature"; line=(unsigned)v->line; goto fail;
+      }
+    }
     if (v->op!=AIR_ARG) continue;
     unsigned t=wt(v->type);
     if ((pt[v->imm] && pt[v->imm]!=t) || ((t!=W_I64)!=!!f->param_f64[v->imm])) {
@@ -282,22 +355,56 @@ int air_compile_wasm(int memory64, AirFunction *f, AirMachineCode *out, AirCompi
   }
   if (!rt) rt=f->ret_f64 ? W_F64 : W_I64;
   if (!air_optimize(f,&alloc)) { why="wasm shared optimization failed"; goto fail; }
+  if (aux && relocs) {
+    unsigned count=0;
+    for (unsigned i=0;i<f->nv;i++) count+=(alloc.last[i] && f->v[i].op==AIR_DATA_ADDR);
+    if (count && !(pending.items=calloc(count,sizeof *pending.items))) {
+      why="cannot allocate wasm relocations"; goto fail;
+    }
+  }
 
   const uint8_t header[]={0,0x61,0x73,0x6d,1,0,0,0};
   for (unsigned i=0;i<sizeof header;i++) put(&w,header[i]);
   size_t mark=section(&w,1);
-  put(&w,1); put(&w,0x60); uleb(&w,f->argc);
-  for (unsigned i=0;i<f->argc;i++) put(&w,pt[i]);
-  put(&w,1); put(&w,rt); size_finish(&w,mark);
-  mark=section(&w,3); put(&w,1); put(&w,0); size_finish(&w,mark);
-  mark=section(&w,5); put(&w,1); put(&w,memory64?4:0); put(&w,1); size_finish(&w,mark);
-  mark=section(&w,7); put(&w,2);
+  put(&w,aux?2:1); put(&w,0x60);
+  unsigned nargs=aux?AIWN_AUX_ARGC:f->argc;
+  uleb(&w,nargs);
+  for (unsigned i=0;i<nargs;i++) put(&w,aux?W_I64:pt[i]);
+  put(&w,1); put(&w,aux?W_I64:rt);
+  if (aux) { put(&w,0x60); put(&w,0); put(&w,0); }
+  size_finish(&w,mark);
+  if (aux) {
+    mark=section(&w,2); put(&w,4);
+    aiwn_import(&w,"memory",2);
+    put(&w,7); put(&w,1); uleb(&w,131072); /* shared memory64, 8 GiB max */
+    aiwn_import(&w,"__aiwn_scratch",2);
+    put(&w,1); put(&w,1); put(&w,1);
+    aiwn_import(&w,"__indirect_function_table",1);
+    put(&w,0x70); put(&w,4); put(&w,1);
+    aiwn_import(&w,"__aiwn_table_index",3);
+    put(&w,W_I32); put(&w,0);
+    size_finish(&w,mark);
+  }
+  mark=section(&w,3); put(&w,aux?2:1); put(&w,0);
+  if (aux) put(&w,1);
+  size_finish(&w,mark);
+  if (!aux) {
+    mark=section(&w,5); put(&w,1); put(&w,memory64?4:0); put(&w,1); size_finish(&w,mark);
+  }
+  mark=section(&w,7); put(&w,aux?1:2);
   name(&w,"run"); put(&w,0); put(&w,0);
-  name(&w,"memory"); put(&w,2); put(&w,0); size_finish(&w,mark);
+  if (!aux) { name(&w,"memory"); put(&w,2); put(&w,0); }
+  size_finish(&w,mark);
+  if (aux) {
+    mark=section(&w,8); put(&w,1); size_finish(&w,mark); /* start, function 1 */
+    mark=section(&w,9); put(&w,1);
+    put(&w,1); put(&w,0); put(&w,1); put(&w,0); /* passive [function 0] */
+    size_finish(&w,mark);
+  }
 
-  mark=section(&w,10); put(&w,1);
+  mark=section(&w,10); put(&w,aux?2:1);
   size_t body=size_mark(&w);
-  unsigned pc=f->argc+f->nvars+f->nv, base=f->argc+f->nvars;
+  unsigned base=nargs+f->nvars, pc=base+f->nv;
   uleb(&w,f->nvars+f->nv+1+(unsigned)need_mulhi);
   for (unsigned i=0;i<f->nvars;i++) { put(&w,1); put(&w,wt(f->vars[i].type)); }
   for (unsigned i=0;i<f->nv;i++) { put(&w,1); put(&w,wt(f->v[i].type)); }
@@ -314,10 +421,12 @@ int air_compile_wasm(int memory64, AirFunction *f, AirMachineCode *out, AirCompi
     const AirBlock *b=&f->block[k];
     if (dispatch) put(&w,0x0b); /* expose the next br_table case */
     for (unsigned i=b->start;i<b->end;i++) if (alloc.last[i] &&
-          !emit_value(&w,f,i,base,pt,memory64,pc+1)) { line=(unsigned)f->v[i].line; goto fail; }
+          !emit_value(&w,f,i,base,pt,memory64,aux,pc+1,&pending)) { line=(unsigned)f->v[i].line; goto fail; }
     switch (b->exit) {
     case AIR_RET:
-      local(&w,0x20,base+b->result); put(&w,0x0f); break;
+      local(&w,0x20,base+b->result);
+      if (aux) into_word(&w,rt);
+      put(&w,0x0f); break;
     case AIR_TRAP: put(&w,0); break;
     case AIR_JNZ:
       if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; goto fail; }
@@ -332,12 +441,15 @@ int air_compile_wasm(int memory64, AirFunction *f, AirMachineCode *out, AirCompi
   }
   if (dispatch) { put(&w,0x0b); put(&w,0); put(&w,0x0b); put(&w,0); }
   put(&w,0x0b);
-  size_finish(&w,body); size_finish(&w,mark);
+  size_finish(&w,body);
+  if (aux) aux_start(&w);
+  size_finish(&w,mark);
   if (w.failed) { why="wasm module exceeds output capacity"; goto fail; }
   free(pt); air_release_allocation(&alloc);
   *out=(AirMachineCode){w.p,w.len};
+  if (relocs) *relocs=pending;
   return 1;
 fail:
-  free(w.p); free(pt); air_release_allocation(&alloc);
+  free(w.p); free(pt); free(pending.items); air_release_allocation(&alloc);
   return air_compile_fail(error,why,line);
 }
