@@ -436,6 +436,38 @@ static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
   }
 }
 
+enum { X64_MASK_BYTE_FRAME = -10 };
+
+static void x64_plan_masked_branches(const AirFunction *f, AirAllocation *a) {
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    AirMaskedBranch p;
+    if (!air_match_masked_branch(f, a, b, &p)) continue;
+    const AirValue *load = &f->v[p.a];
+    int memory = p.literal && p.mask <= UINT8_MAX && load->op == AIR_LOAD &&
+        (load->aux == 1 || load->aux == (1|16)) &&
+        p.and_id-p.a <= 12 && a->last[p.a] == p.and_id+1 &&
+        f->v[load->a].op == AIR_FRAME_ADDR &&
+        a->spill[load->a] == AIR_FRAME_FOLDED;
+    /* Don't change access width or move the read across real operations.
+     * A value still available in a register uses the ordinary TEST path. */
+    if (memory) {
+      int64_t off=(int64_t)f->v[load->a].imm;
+      memory=off<0 && off>=-(int64_t)f->frame_size &&
+             f->frame_size<=0x100000 && f->extra_frame<=0x100000;
+      for (unsigned j=p.a+1; memory && j<p.and_id; j++)
+        if ((a->last[j] && f->v[j].op != AIR_IMM && f->v[j].op != AIR_NOP) ||
+            air_has_side_effect(f->v[j].op))
+          memory=0;
+    }
+    air_select_masked_branch(a, b, p);
+    if (memory) {
+      a->last[p.a]=0;
+      a->spill[p.a]=X64_MASK_BYTE_FRAME;
+    }
+  }
+}
+
 /* Start with register-only integer calls, no pins/varargs/stack args.
  * The emitter has a parallel move path for exactly this subset. */
 static inline int x64_parallel_call_ok(const AirFunction *f, const AirCall *c) {
@@ -648,6 +680,7 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
   }
 
   x64_plan_scaled_addresses(f, a);
+  x64_plan_masked_branches(f, a);
 
   /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers). */
   for (unsigned k = 0; k < f->nb; k++) {
@@ -1274,6 +1307,43 @@ static int x64_parallel_call(X64Stream *s, const AirFunction *f,
     if (!x64_record_blob_ref(off, site, c->short_data_idx, 0, 2)) return 0;
   }
   return !s->failed;
+}
+
+static void x64_emit_masked_branch(X64Stream *s, const AirFunction *f,
+                                   const AirAllocation *a, const X64Layout *l,
+                                   const AirBlock *b) {
+  AirMaskedBranch p = air_selected_masked_branch(f, b);
+  if (a->spill[p.a] == X64_MASK_BYTE_FRAME) {
+    int64_t off = (int64_t)l->frame_base_disp + (int64_t)f->v[f->v[p.a].a].imm;
+    if (off < INT32_MIN || off > INT32_MAX) { s->failed=1; return; }
+    x64_put(s, 0xf6, 1);
+    x64_mem_disp(s, 0, 5 /* rbp */, (int32_t)off);
+    x64_put(s, p.mask, 1);
+    (void)x64_jcc_rel32(s, p.equal ? 4u : 5u);
+    return;
+  }
+  unsigned lhs = x64_read_gpr(s, f, a, l, p.a, l->tmp0);
+  uint64_t imm = p.mask;
+  if (p.literal && imm <= UINT8_MAX) {
+    x64_put(s, x64_rex_w(0, 0, 0, lhs), 1); /* REX selects low bytes. */
+    x64_put(s, 0xf6, 1);
+    x64_put(s, x64_modrm(0, lhs), 1);
+    x64_put(s, imm, 1);
+  } else if (p.literal && (imm <= UINT32_MAX ||
+             imm == (uint64_t)(int64_t)(int32_t)imm)) {
+    x64_put(s, x64_rex_w(imm > UINT32_MAX, 0, 0, lhs), 1);
+    x64_put(s, 0xf7, 1);
+    x64_put(s, x64_modrm(0, lhs), 1);
+    x64_put(s, (uint32_t)imm, 4);
+  } else {
+    unsigned rhs = l->tmp1;
+    if (p.literal) x64_imm(s, rhs, imm);
+    else rhs = x64_read_gpr(s, f, a, l, p.b, rhs);
+    x64_put(s, x64_rex_w(p.width > 32, rhs, 0, lhs), 1);
+    x64_put(s, 0x85, 1);
+    x64_put(s, x64_modrm(rhs, lhs), 1);
+  }
+  (void)x64_jcc_rel32(s, p.equal ? 4u : 5u);
 }
 
 static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
@@ -2252,7 +2322,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       if (b->target != k + 1)
         (void)x64_jmp_rel32(s);
     } else if (b->exit == AIR_JNZ) {
-      if (fused_cmp >= 0) {
+      if (a->spill[b->result] == AIR_MASKED_BRANCH_FUSED) {
+        x64_emit_masked_branch(s, f, a, L, b);
+      } else if (fused_cmp >= 0) {
         const AirValue *cv = &f->v[fused_cmp];
         unsigned lhs = x64_read_gpr(s, f, a, L, cv->a, L->tmp0);
         if (f->v[cv->b].op == AIR_IMM &&

@@ -893,6 +893,40 @@ static void adjacent_literal_bases(int shared) {
   free(off.value); free(off.end); free(off.block);
   free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
 }
+static void masked_frame_branch(int barrier) {
+  AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},
+    {.op=AIR_STORE,.a=1,.b=0,.aux=1},
+    {.op=AIR_LOAD,.type=AIR_I64,.a=1,.aux=1|16},
+    IMM(0),{.op=AIR_NOP},IMM(0xc0),
+    {.op=AIR_AND,.type=AIR_I64,.a=3,.b=6},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=7,.b=4,.aux=AIR_CC_EQ},IMM(17),IMM(99)};
+  if (barrier) v[5]=(AirValue){.op=AIR_STORE,.a=1,.b=4,.aux=1};
+  AirBlock b[]={BLOCK(0,9,AIR_JNZ,8,2),BLOCK(9,10,AIR_RET,9,0),
+                BLOCK(10,11,AIR_RET,10,0)};
+  uint8_t abi=0;
+  AirFunction f={.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),
+                 .frame_size=8,.argc=1,.param_f64=&abi};
+  AirAllocation a={0};
+  X64Layout l={0};
+  AirOffsets off={0};
+  X64Stream code={0};
+  assert(air_valid(&f) && air_optimize_target(&f,&a,0) && x64_allocate(&f,&a,&l));
+  assert(a.spill[b[0].result]==AIR_MASKED_BRANCH_FUSED);
+  assert((a.spill[3]==X64_MASK_BYTE_FRAME)==!barrier);
+  assert(x64_generate(&f,&a,&l,&off,&code));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page != MAP_FAILED);
+  memcpy(page,code.bytes,code.len);
+  assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t)=page;
+  for (unsigned j=0;j<256;j++) assert(fn(j)==((j&0xc0)?17u:99u));
+  munmap(page,code.len);
+  release(a);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+}
 static void displaced_address(int64_t disp, int swapped, int store, int shared) {
   AirValue v[] = {{.op=AIR_ARG,.type=AIR_U64}, IMM((uint64_t)disp),
                   {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1},
@@ -1062,6 +1096,8 @@ int main(void) {
   indexed_literal_base();
   adjacent_literal_bases(0);
   adjacent_literal_bases(1);
+  masked_frame_branch(0);
+  masked_frame_branch(1);
   displaced_address(4,0,0,0);
   displaced_address(-4,1,1,0);
   displaced_address(INT32_MIN,1,0,0);

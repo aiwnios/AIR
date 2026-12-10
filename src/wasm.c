@@ -776,6 +776,29 @@ static void poll_backedge(Wasm *w,const AirWasmJitOptions *poll,unsigned ffi,
 
 #include "wasm_loop_fill.inc"
 
+/* Feed an i32 directly to br_if/select, bypassing SSA locals for both
+ * the masked value and its boolean. Low masks can also avoid i64.eqz. */
+static void wasm_masked_condition(Wasm *w, unsigned base, AirMaskedBranch p) {
+  int low = p.width <= 32 || (p.literal && p.mask <= UINT32_MAX);
+  local(w,0x20,base+p.a);
+  if (low) put(w,0xa7); /* i32.wrap_i64 */
+  if (p.literal) {
+    iconst(w,low ? 0x41 : 0x42,
+           low ? (uint64_t)(int64_t)(int32_t)p.mask : p.mask);
+  } else {
+    local(w,0x20,base+p.b);
+    if (low) put(w,0xa7);
+  }
+  put(w,low ? 0x71 : 0x83); /* and */
+  if (low) {
+    if (p.equal) put(w,0x45); /* i32.eqz */
+  } else {
+    put(w,0x50); /* i64.eqz */
+    if (!p.equal) put(w,0x45);
+  }
+}
+
+
 static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error,const AirWasmJitOptions *poll, int bundle) {
   if ((!poll && f->is_vararg) || (!aux && f->ncalls) || f->nasms || f->npins || f->bc_fail_fn)
@@ -1020,8 +1043,14 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       put(&w,0x03); put(&w,0x40);
       for (unsigned j=k;j<loop.tail;j++) { put(&w,0x02); put(&w,0x40); }
     }
+    AirMaskedBranch mask_branch;
+    int use_mask_branch=air_match_masked_branch(f,&alloc,b,&mask_branch);
+    unsigned mask_imm=use_mask_branch && mask_branch.literal &&
+        mask_branch.b+1==mask_branch.and_id &&
+        alloc.last[mask_branch.b]==mask_branch.and_id+1 ? mask_branch.b : UINT_MAX;
     for (unsigned i=b->start;i<b->end;i++) {
-      if (!alloc.last[i]) continue;
+      if (!alloc.last[i] || i==mask_imm || (use_mask_branch &&
+          (i==mask_branch.and_id || i==b->result))) continue;
       int is_try=f->v[i].op==AIR_WASM_TRY;
       unsigned target=is_try?f->nb+emitted_tries:UINT_MAX;
       if (!emit_value(&w,f,i,base,pt,memory64,aux,scratch,top,cell,&calls,target,&pending)) {
@@ -1052,14 +1081,23 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; goto fail; }
       if (!dispatch || (!has_try && b->target>k)) {
         if (b->target!=k+1) {
-          local(&w,0x20,base+b->result);
-          put(&w,0x50); put(&w,0x45); /* i64 nonzero -> i32 */
+          if (use_mask_branch) wasm_masked_condition(&w,base,mask_branch);
+          else {
+            local(&w,0x20,base+b->result);
+            put(&w,0x50); put(&w,0x45); /* i64 nonzero -> i32 */
+          }
           local(&w,0x0d,branch_depth(loop,k,b->target));
         }
         break;
       }
-      iconst(&w,0x41,k+1); iconst(&w,0x41,b->target);
-      local(&w,0x20,base+b->result); put(&w,0x50); put(&w,0x1b);
+      if (use_mask_branch) {
+        iconst(&w,0x41,b->target); iconst(&w,0x41,k+1);
+        wasm_masked_condition(&w,base,mask_branch);
+      } else {
+        iconst(&w,0x41,k+1); iconst(&w,0x41,b->target);
+        local(&w,0x20,base+b->result); put(&w,0x50);
+      }
+      put(&w,0x1b);
       local(&w,0x21,pc); local(&w,0x0c,cases-k-emitted_tries); break;
     case AIR_NEXT: case AIR_JMP:
       if (!dispatch || (!has_try && (b->exit==AIR_NEXT || b->target>k))) {

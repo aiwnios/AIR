@@ -1308,6 +1308,8 @@ static inline int air_optimize(AirFunction *f, AirAllocation *alloc) {
 
 enum { AIR_FRAME_FOLDED = -2, AIR_CMP_SELECT_FUSED = -5 };
 
+#include "masked_branch.h"
+
 /* Sink a single-use comparison to an integer select, without mutating AIR
  * or allocating a use-count table. The small window also limits added live
  * ranges. Check even dead intervening ops: an earlier matched select could

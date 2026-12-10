@@ -299,6 +299,7 @@ static int risc_allocate(RiscLayout *l) {
     return 0;
   air_plan_native_operands(f, a, 1);
   if (!l->s->rv) risc_fuse_arm_msub(f, a);
+  air_plan_masked_branches(f, a, l->s->rv);
   risc_fuse_cmp_jnz(f, a);
   risc_plan_args(l);
   risc_promote_frame(l);
@@ -1364,6 +1365,52 @@ static int risc_emit_switch(RiscLayout *l, const AirBlock *b, const unsigned *of
   return !s->failed;
 }
 
+/* Compare the AND result directly against x0. RV64 has no flags.
+ * ANDI sign-extends imm12 to XLEN: don't use a negative immediate when
+ * a 32-bit mask was truncated, since operand high bits can be live. */
+static void rv_emit_masked_branch(RiscLayout *l, const AirBlock *b) {
+  AirRiscCode *s = l->s;
+  AirMaskedBranch p = air_selected_masked_branch(l->f, b);
+  unsigned lhs = risc_operand(l, p.a, l->t0);
+  int64_t imm = (int64_t)p.mask;
+  if (p.literal && imm >= (p.width == 64 ? -2048 : 0) && imm <= 2047) {
+    risc_word(s, rv_i(0x7013, l->t0, lhs, imm)); /* andi */
+  } else {
+    unsigned rhs = l->t1;
+    if (p.literal) risc_imm(s, rhs, p.mask);
+    else rhs = risc_operand(l, p.b, rhs);
+    risc_word(s, rv_r(0x7033, l->t0, lhs, rhs)); /* and */
+    if (!p.literal && p.width == 32)
+      risc_word(s, rv_i(0x1b, l->t0, l->t0, 0)); /* addiw: truncate for zero test */
+  }
+  risc_skip(s, l->t0, p.equal, 2);
+}
+
+/* Use a short skip over the existing long unconditional-branch slot.
+ * This keeps block fixups independent of the test encoding. */
+static void arm_emit_masked_branch(RiscLayout *l, const AirBlock *b) {
+  AirRiscCode *s = l->s;
+  AirMaskedBranch p = air_selected_masked_branch(l->f, b);
+  unsigned lhs = risc_operand(l, p.a, l->t0);
+  uint32_t enc;
+  if (p.literal && p.mask && !(p.mask & (p.mask - 1))) {
+    unsigned bit = risc_ctz64(p.mask);
+    risc_word(s, (p.equal ? 0x37000000u : 0x36000000u) |
+        ((bit & 32u) << 26) | ((bit & 31u) << 19) | (2u << 5) | lhs);
+    return;
+  }
+  if (p.literal && arm_encode_bitmask(p.mask, &enc)) {
+    risc_word(s, 0xf200001fu | enc | (lhs << 5)); /* tst Xn, #mask */
+  } else {
+    unsigned rhs = l->t1;
+    if (p.literal) risc_imm(s, rhs, p.mask);
+    else rhs = risc_operand(l, p.b, rhs);
+    risc_word(s, arm_r(p.width > 32 ? 0xea000000u : 0x6a000000u,
+                      31, lhs, rhs)); /* tst */
+  }
+  risc_word(s, 0x54000000u | (2u << 5) | (unsigned)p.equal);
+}
+
 static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets *off,
                               AirRiscCode *s, const char **reason, int allow_frameless,
                               int keep_value_offsets) {
@@ -1431,7 +1478,10 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
       risc_indirect(s, l.t0, 0);
       break;
     case AIR_JNZ:
-      if (a->spill[b->result] == AIR_CMP_JNZ_FUSED) {
+      if (a->spill[b->result] == AIR_MASKED_BRANCH_FUSED) {
+        if (s->rv) rv_emit_masked_branch(&l, b);
+        else arm_emit_masked_branch(&l, b);
+      } else if (a->spill[b->result] == AIR_CMP_JNZ_FUSED) {
         const AirValue *cv = &f->v[b->result];
         const AirValue *left = &f->v[cv->a], *right = &f->v[cv->b];
         unsigned skip_n = s->rv ? 2 : 1;

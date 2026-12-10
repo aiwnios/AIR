@@ -320,6 +320,59 @@ static void licm_switch_mem(int overlap, int unsafe_div) {
   free(a.last); free(a.reg); free(a.spill); free(f.v); free(f.vars);
 }
 
+static void masked_branch(uint64_t mask, int dynamic, int equal, int shared) {
+  AirValue v[] = {ARG(0),ARG(1),ALU(AND,0,1),IMM(0),
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=2,.b=3,.aux=equal?AIR_CC_EQ:AIR_CC_NE},
+    IMM(19),IMM(42)};
+  if (!dynamic) v[1]=(AirValue)V(IMM,0,0,mask,0);
+  if (equal==2) v[4]=(AirValue){.op=AIR_ZERO,.type=AIR_BOOL,.a=2};
+  uint8_t abi[]={0,0};
+  AirBlock b[]={B(0,5,JNZ,4,2),B(5,6,RET,5,0),B(6,7,RET,6,0)};
+  if (shared) {
+    /* Keep an earlier real use of the AND via a virtual slot. */
+    AirValue extra[]={v[0],v[1],v[2],SET(0,2),v[3],v[4],v[5],GET(0)};
+    extra[5].b=4;
+    AirBlock blocks[]={B(0,6,JNZ,5,2),B(6,7,RET,6,0),B(7,8,RET,7,0)};
+    AirVar slot={.type=AIR_U64};
+    AirFunction f={.v=extra,.nv=N(extra),.block=blocks,.nb=N(blocks),
+      .argc=2,.param_f64=abi,.vars=&slot,.nvars=1};
+    for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_RV64;t++) {
+      AirMachineCode code={0};
+      assert(air_compile_copy(t,&f,&code));
+#if defined(__linux__)
+      if (native_target(t)) {
+        void *p=map_code(code);
+        for (unsigned k=0;k<64;k++) {
+          uint64_t bit=UINT64_C(1)<<k, q=bit & (dynamic?UINT64_C(0xa6c094129817433b):mask);
+          assert(run(p,t,bit,UINT64_C(0xa6c094129817433b),0)==
+                 ((equal ? q==0 : q!=0) ? q : 19));
+        }
+        assert(!munmap(p,code.size));
+      }
+#endif
+      air_machine_code_dispose(&code);
+    }
+    return;
+  }
+  AirFunction f={.v=v,.nv=N(v),.block=b,.nb=N(b),.argc=2,.param_f64=abi};
+  for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_RV64;t++) {
+    AirMachineCode code={0};
+    assert(air_compile_copy(t,&f,&code));
+#if defined(__linux__)
+    if (native_target(t)) {
+      void *p=map_code(code);
+      for (unsigned k=0;k<64;k++) {
+        uint64_t bit=UINT64_C(1)<<k, q=bit & (dynamic?UINT64_C(0xa6c094129817433b):mask);
+        assert(run(p,t,bit,UINT64_C(0xa6c094129817433b),0)==
+               ((equal ? q==0 : q!=0) ? 42 : 19));
+      }
+      assert(!munmap(p,code.size));
+    }
+#endif
+    air_machine_code_dispose(&code);
+  }
+}
+
 int main(void) {
   licm_switch_mem(0,0); licm_switch_mem(1,0); licm_switch_mem(0,1);
   loop(0,0); loop(0,1);
@@ -335,5 +388,14 @@ int main(void) {
   atomic_rmw_discard();
 #endif
 #endif
+  for (int eq=0;eq<2;eq++) {
+    masked_branch(0xc0,0,eq,0);
+    masked_branch(UINT64_C(1)<<63,0,eq,0);
+    masked_branch(UINT64_C(0xffffffff80000001),0,eq,0);
+    masked_branch(UINT64_C(0x4444444400000003),0,eq,0);
+    masked_branch(0,1,eq,0);
+    masked_branch(0,1,eq,1);
+  }
+  masked_branch(0xc0,0,2,0); /* Explicit zero predicate, including RV64. */
   puts("AIR_LOOP_PASS");
 }
