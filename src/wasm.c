@@ -458,26 +458,38 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
 
   mark=section(&w,10); put(&w,aux?2:1);
   size_t body=size_mark(&w);
+  /* Ordered forward CFGs need only nested block labels. Branching out
+   * to the end of one skips straight to its target; no loop or pc local. */
+  int dispatch=0;
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target<=k) {
+      dispatch=1;
+      break;
+    }
+  }
   unsigned base=nargs+f->nvars, pc=base+f->nv;
-  unsigned top=framed?pc+1+(unsigned)need_mulhi:UINT_MAX;
-  uleb(&w,f->nvars+f->nv+1+(unsigned)need_mulhi+(unsigned)framed);
+  unsigned scratch=pc+(unsigned)dispatch;
+  unsigned top=framed?scratch+(unsigned)need_mulhi:UINT_MAX;
+  uleb(&w,f->nvars+f->nv+(unsigned)dispatch+(unsigned)need_mulhi+(unsigned)framed);
   for (unsigned i=0;i<f->nvars;i++) { put(&w,1); put(&w,wt(f->vars[i].type)); }
   for (unsigned i=0;i<f->nv;i++) { put(&w,1); put(&w,wt(f->v[i].type)); }
-  put(&w,1); put(&w,W_I32);
+  if (dispatch) { put(&w,1); put(&w,W_I32); }
   if (need_mulhi) { put(&w,1); put(&w,W_I64); }
   if (framed) { put(&w,1); put(&w,W_I64); leaf_frame(&w,top,(unsigned)f->frame_size); }
-  int dispatch=f->nb>1 || f->block[0].exit==AIR_JMP;
   if (dispatch) {
     put(&w,0x03); put(&w,0x40); /* loop with i32 pc, initially zero */
     for (unsigned i=0;i<=f->nb;i++) { put(&w,0x02); put(&w,0x40); }
     local(&w,0x20,pc); put(&w,0x0e); uleb(&w,f->nb);
     for (unsigned i=0;i<=f->nb;i++) uleb(&w,i);
+  } else {
+    for (unsigned k=1;k<f->nb;k++) { put(&w,0x02); put(&w,0x40); }
   }
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
     if (dispatch) put(&w,0x0b); /* expose the next br_table case */
     for (unsigned i=b->start;i<b->end;i++) if (alloc.last[i] &&
-          !emit_value(&w,f,i,base,pt,memory64,aux,pc+1,top,&pending)) { line=(unsigned)f->v[i].line; goto fail; }
+          !emit_value(&w,f,i,base,pt,memory64,aux,scratch,top,&pending)) { line=(unsigned)f->v[i].line; goto fail; }
     switch (b->exit) {
     case AIR_RET:
       local(&w,0x20,base+b->result);
@@ -486,14 +498,29 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
     case AIR_TRAP: put(&w,0); break;
     case AIR_JNZ:
       if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; goto fail; }
+      if (!dispatch) {
+        if (b->target!=k+1) {
+          local(&w,0x20,base+b->result);
+          put(&w,0x50); put(&w,0x45); /* i64 nonzero -> i32 */
+          put(&w,0x0d); uleb(&w,b->target-k-1);
+        }
+        break;
+      }
       iconst(&w,0x41,k+1); iconst(&w,0x41,b->target);
       local(&w,0x20,base+b->result); put(&w,0x50); put(&w,0x1b);
       local(&w,0x21,pc); local(&w,0x0c,f->nb-k); break;
     case AIR_NEXT: case AIR_JMP:
+      if (!dispatch) {
+        if (b->exit==AIR_JMP && b->target!=k+1) {
+          put(&w,0x0c); uleb(&w,b->target-k-1);
+        }
+        break;
+      }
       iconst(&w,0x41,b->exit==AIR_NEXT ? k+1 : b->target);
       local(&w,0x21,pc); local(&w,0x0c,f->nb-k); break;
     default: why="unsupported wasm branch"; line=(unsigned)b->line; goto fail;
     }
+    if (!dispatch && k+1<f->nb) put(&w,0x0b);
   }
   if (dispatch) { put(&w,0x0b); put(&w,0); put(&w,0x0b); put(&w,0); }
   put(&w,0x0b);

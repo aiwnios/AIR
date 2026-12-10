@@ -26,6 +26,29 @@ try {
   const { run } = emit(loop, true);
   for (let n = -3; n < 128; n++)
     assert.equal(run(BigInt(n)), BigInt(n > 0 ? n * (n + 1) / 2 : 0));
+  // Forward branches cross multiple nested labels and rejoin once.
+  const forward = emit(`air 2
+.func .u64 forward(.u64 %x, .u64 %y) {
+  .reg .u64 %r;
+  .reg .pred %p;
+  setp.eq.u64 %p, %x, 0;
+  @%p bra zero;
+  setp.eq.u64 %p, %y, 0;
+  @%p bra no_y;
+  mov.u64 %r, 33;
+  bra finish;
+no_y:
+  mov.u64 %r, 22;
+  bra finish;
+zero:
+  mov.u64 %r, 11;
+finish:
+  ret %r;
+}
+`).run;
+  for (const x of [0n, 1n, 0x100000000n, -1n])
+    for (const y of [0n, 1n, 0x100000000n])
+      assert.equal(forward(x, y), x === 0n ? 11n : y === 0n ? 22n : 33n);
   const narrow = emit(`air 2
 .func .s8 f(.s8 %x, .s8 %y) {
   .reg .s8 %sum;
