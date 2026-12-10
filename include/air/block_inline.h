@@ -199,9 +199,10 @@ static inline int air_inline_types_fit(AirType a, AirType b) {
 /* Insert the explicit template just before the old call and leave a typed
  * COPY in its former result slot. Existing emitters require no new opcode.
  * The caller must rerun AIR's local optimizer/liveness afterward. */
-static inline int air_inline_splice(AirFunction *f, unsigned block,
-                                    unsigned at, const AirInlineLeaf *leaf) {
-  if (block >= f->nb || f->nv > AIR_INLINE_CALLER_VALUES ||
+static inline int air_inline_splice_bounded(AirFunction *f, unsigned block,
+                                            unsigned at, const AirInlineLeaf *leaf,
+                                            unsigned caller_limit) {
+  if (block >= f->nb || f->nv > caller_limit || caller_limit > 1024 ||
       at < f->block[block].start || at >= f->block[block].end ||
       f->v[at].op != AIR_CALL || air_is_float_type(f->v[at].type) ||
       (unsigned)f->v[at].aux >= f->ncalls || leaf->n > AIR_INLINE_VALUES ||
@@ -282,4 +283,9 @@ static inline int air_inline_splice(AirFunction *f, unsigned block,
   *old = (AirValue){.op = AIR_COPY, .type = old->type,
                     .a = ids[leaf->result], .line = old->line};
   return 1;
+}
+
+static inline int air_inline_splice(AirFunction *f, unsigned block,
+                                    unsigned at, const AirInlineLeaf *leaf) {
+  return air_inline_splice_bounded(f, block, at, leaf, AIR_INLINE_CALLER_VALUES);
 }
