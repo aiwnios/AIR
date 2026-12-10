@@ -574,6 +574,7 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
   }
 }
 
+#include "edge_placement.h"
 #include "frame_reload.h"
 #include "local_combine.h"
 #ifndef AIR_ENABLE_LOCAL_COMBINE
@@ -781,9 +782,7 @@ static void air_fold_edge_branches(AirFunction *f, AirAllocation *a,
   }
 }
 
-/* Small switch leaves often have write-only temporaries from parallel phi
- * copies. Virtual slots aren't addressable. This scan runs on live uses
- * after branch folding, and doesn't allocate or run a fixed point. */
+/* Small switch leaves can receive special ABI treatment in the emitters. */
 enum { AIR_SWITCH_LEAF_VALUES = 96, AIR_SWITCH_LEAF_SLOTS = 8, AIR_SWITCH_LEAF_BLOCKS = 16 };
 
 static inline int air_small_switch_leaf(const AirFunction *f) {
@@ -792,16 +791,28 @@ static inline int air_small_switch_leaf(const AirFunction *f) {
          !f->ncalls && !f->nasms && !f->npins && !f->bc_fail_fn && !f->is_vararg;
 }
 
-static void air_prune_leaf_writes(AirFunction *f, AirAllocation *a) {
-  unsigned reads = 0;
-  for (unsigned i = 0; i < f->nv; i++)
-    if (a->last[i] && f->v[i].op == AIR_VGET) reads |= 1u << f->v[i].imm;
+/* Mutable AIR slots have no address, unlike AIR_FRAME_ADDR memory. Calls can
+ * read them only through an explicit operand (whose VGET is marked live).
+ * Include every block, even one invisible to static control flow. Preserve
+ * a VSET that is itself an SSA operand. The mask is exact for <=64 slots. */
+static void air_prune_unread_slot_writes(AirFunction *f, AirAllocation *a) {
+  uint64_t reads = 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (!a->last[i]) continue;
+    const AirValue *v=&f->v[i];
+    /* Liveness treats memcmp as pure; do not make a possibly trapping
+     * read newly dead just because it fed an otherwise unread slot. */
+    if (v->op==AIR_MEMCMP_SMALL) return;
+    if (v->op==AIR_VGET) reads |= UINT64_C(1) << v->imm;
+  }
+  if (f->nvars && reads == (UINT64_MAX >> (64-f->nvars))) return;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     int changed = 0;
     for (unsigned i = b->start; i < b->end; i++) {
       AirValue *v = &f->v[i];
-      if (v->op == AIR_VSET && !(reads & (1u << v->imm))) {
+      if (v->op == AIR_VSET && a->last[i] == i+1 &&
+          !(reads & (UINT64_C(1) << v->imm))) {
         v->op = AIR_NOP;
         changed = 1;
       }
@@ -970,6 +981,9 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   unsigned *exit_var = source + prefix;
   for (unsigned j = 0; j < f->nvars; ++j) last_set[j] = UINT32_MAX;
 
+#if defined(AIR_ENABLE_EDGE_PLACEMENT) && AIR_ENABLE_EDGE_PLACEMENT
+  air_place_edge_values(f);
+#endif
   alloc->has_calls = 0;
   int literal_diamond = 0, edge_candidate = 0;
   int opaque_edges = f->nasms != 0;
@@ -1254,11 +1268,13 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   if (f->nb > 1)
     air_thread_jumps(f, alloc, exit_var, exit_imm, source);
   if (air_coalesce_slot_copies(f, alloc)) {
-    air_prune_leaf_writes(f, alloc);
+    air_prune_unread_slot_writes(f, alloc);
     for (unsigned k = 0; k < f->nb; k++) exit_var[k] = UINT32_MAX;
     air_thread_jumps(f, alloc, exit_var, exit_imm, source);
   }
-  if (f->nvars && air_small_switch_leaf(f)) air_prune_leaf_writes(f, alloc);
+  if (f->nvars && f->nvars <= 64 && f->nb <= 32 && f->nv <= 256 &&
+      !f->nasms && !f->npins && !f->bc_fail_fn && !f->is_vararg)
+    air_prune_unread_slot_writes(f, alloc);
   air_optimizer_scratch_dispose(&temporary);
   return 1;
 }

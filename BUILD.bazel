@@ -74,6 +74,13 @@ cc_test(
     deps = [":headers"],
 )
 
+cc_test(
+    name = "air_placement_test",
+    size = "small",
+    srcs = ["tests/test_air_placement.c"],
+    deps = [":air"],
+)
+
 exports_files(["tests/fuzz_block_backend.c"])
 
 cc_test(

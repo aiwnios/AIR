@@ -55,7 +55,11 @@ static void check_loop(int different) {
   AirSsaStats r = air_global_ssa(&f, &a);
   assert(r.phis == 1 && air_valid(&f));
   if (different) assert(!r.folds && !r.dead && v[7].op == AIR_VGET);
-  else assert(r.folds == 2 && r.dead == 2 && v[7].op == AIR_IMM && v[7].imm == 7);
+  else {
+    /* Local DCE already removed the write of v[3] to unread slot 1. */
+    assert(v[4].op == AIR_NOP && !a.last[3]);
+    assert(r.folds == 1 && r.dead == 2 && v[7].op == AIR_IMM && v[7].imm == 7);
+  }
   free(a.last); free(a.reg); free(a.spill);
 }
 
