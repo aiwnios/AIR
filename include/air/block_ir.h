@@ -256,9 +256,20 @@ static int air_valid(const AirFunction *f) {
   return end == f->nv;
 }
 
+/*@ logic integer air_extended_bits(integer op, integer x, integer mask) =
+      (op == AIR_SEXT && (x & mask) > mask / 2)
+        ? ((0xffffffffffffffff - mask) | (x & mask)) : (x & mask);
+*/
 /*@ requires \valid(out);
     assigns *out;
     ensures \result == 0 || \result == 1;
+    ensures (op == AIR_SEXT || op == AIR_ZEXT) ==> \result == 1;
+    ensures (op == AIR_SEXT || op == AIR_ZEXT) && aux == 1 ==>
+        *out == air_extended_bits(op, val, 0xff);
+    ensures (op == AIR_SEXT || op == AIR_ZEXT) && aux == 2 ==>
+        *out == air_extended_bits(op, val, 0xffff);
+    ensures (op == AIR_SEXT || op == AIR_ZEXT) && aux == 4 ==>
+        *out == air_extended_bits(op, val, 0xffffffff);
 */
 static int air_fold_un(AirOp op, int aux, uint64_t val, uint64_t *out) {
   switch (op) {
@@ -287,7 +298,14 @@ static int air_fold_un(AirOp op, int aux, uint64_t val, uint64_t *out) {
   }
 }
 
-/*@ assigns \nothing; */
+/*@ assigns \nothing;
+    ensures op == AIR_ADD ==> \result == (uint64_t)(lhs + rhs);
+    ensures op == AIR_SUB ==> \result == (uint64_t)(lhs - rhs);
+    ensures op == AIR_MUL ==> \result == (uint64_t)(lhs * rhs);
+    ensures op == AIR_AND ==> \result == (uint64_t)(lhs & rhs);
+    ensures op == AIR_OR ==> \result == (uint64_t)(lhs | rhs);
+    ensures op == AIR_XOR ==> \result == (uint64_t)(lhs ^ rhs);
+*/
 static uint64_t air_fold_bin(AirOp op, uint64_t lhs, uint64_t rhs) {
   unsigned s = (unsigned)(rhs % 64u);
   switch (op) {
