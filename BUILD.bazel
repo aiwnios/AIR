@@ -98,3 +98,10 @@ cc_test(
     srcs = ["tests/test_narrow.c"],
     deps = [":air"],
 )
+
+cc_test(
+    name = "air_switch_test",
+    size = "small",
+    srcs = ["tests/test_switch.c"],
+    deps = [":air"],
+)

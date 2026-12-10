@@ -303,6 +303,8 @@ void air_text_free(AirTextProgram *program) {
   if (!program) return;
   free(program->f.v);
   free(program->f.block);
+  free(program->f.switches);
+  free(program->f.switch_cases);
   free(program->f.vars);
   free(program->f.param_f64);
   free(program->f.calls);

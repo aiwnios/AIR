@@ -321,7 +321,7 @@ static void air_plan_remainder_uses(const AirFunction *f, unsigned *uses) {
   }
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI)
+    if (air_exit_has_value(b->exit))
       air_note_rem_value(f, uses, b->result);
   }
 }
@@ -458,7 +458,7 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
       if (id==UINT_MAX) goto done;
       map[i]=id;
     }
-    if (b->exit==AIR_RET || b->exit==AIR_JNZ || b->exit==AIR_JMPI) {
+    if (air_exit_has_value(b->exit)) {
       dest->result=map[b->result];
       if (b->exit==AIR_RET)
         dest->result=abi_extend(w,dest->result,f->v[b->result].type,target);

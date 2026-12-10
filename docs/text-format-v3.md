@@ -25,7 +25,7 @@ bits, or signed decimal; `AUX` is a signed integer. Values are numbered
 from zero in function order; operands reference earlier values in the
 same block except where an instruction specifically uses metadata.
 Block terminators are `next`, `ret VALUE`, `jmp BLOCK`,
-`jnz VALUE TRUE_BLOCK`, `jmpi VALUE`, and `trap`.
+`jnz VALUE TRUE_BLOCK`, `jmpi VALUE`, `switch VALUE MAP`, and `trap`.
 
 The function signature is `fn NAME RETURN_TYPE [ARG_TYPE ...]`.
 Declarations below go between that signature and the first block.
@@ -41,6 +41,8 @@ by declaration order, starting at zero.
 | `bounds` | `BASE SPAN SHADOW FAIL_FN`; addresses must be supplied by the embedding program |
 | `callarg` | `VALUE IS_F64` |
 | `call` | `ARG_START NARGS RET_F64 IS_VARARG IS_SHORT HAS_VARGC_VAL FRAME_READ_ONLY SHORT_DATA_IDX VARGC_IMM VARGC_VAL`; use -1 for an unused short data id |
+| `switchcase` | `KEY BLOCK`; each key is a 64-bit bit pattern |
+| `switchmap` | `FIRST COUNT DEFAULT_BLOCK`; case offsets and map IDs are zero-based |
 | `raw` | `HEX RELOC_START NRELOCS`; `-` is empty, the relocation table belongs to the host |
 
 Comparison conditions are `eq ne slt sle sgt sge ult ule ugt uge`
@@ -50,6 +52,20 @@ takes a literal byte, and `memcmp_small` returns 0 for equal and 1 for
 different. For runtime lengths or signed libc ordering, use `call` with
 a caller-supplied function pointer; [compare.air](../examples/compare.air)
 shows the call and sign-extension for libc's 32-bit result.
+
+## Switches
+
+A switch's selector is a word-sized integer or boolean. Each map's keys are
+unique and sorted by their signed 64-bit interpretation; equality compares
+the bits. Missing keys go to the default block, which may be a trap.
+Multiple keys can share a target. See [switch.air](../examples/switch.air).
+
+Native x64, AArch64 and RV64 emit relative tables for sufficiently dense
+maps, otherwise comparisons. Forward-only Wasm uses `br_table` for dense
+maps; with backedges it uses the usual block dispatcher and a comparison tree.
+The range check is mandatory unless AIR can prove the selector is in range
+(e.g. a mask of 7 for cases covering 0 through 7). The default still handles
+holes, even when AIR eliminates the range check.
 
 ## Emission and relocation
 

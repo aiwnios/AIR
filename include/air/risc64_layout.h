@@ -131,6 +131,12 @@ static void risc_plan_args(RiscLayout *l) {
     const AirBlock *b = &f->block[k];
     if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target == 0)
       block0_reentered = 1;
+    if (b->exit == AIR_SWITCH) {
+      const AirSwitch *sw = &f->switches[b->target];
+      block0_reentered |= sw->default_block == 0;
+      for (unsigned j = 0; !block0_reentered && j < sw->count; j++)
+        block0_reentered = f->switch_cases[sw->start + j].block == 0;
+    }
   }
   for (unsigned i = 0; i < f->nv; i++) {
     if (a->last[i] && f->v[i].op == AIR_LADDR && f->v[i].aux == 0)
@@ -462,7 +468,7 @@ static int risc_can_omit_frame(const RiscLayout *l) {
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     switch (b->exit) {
-    case AIR_NEXT: case AIR_RET: case AIR_JMP: case AIR_JNZ: break;
+    case AIR_NEXT: case AIR_RET: case AIR_JMP: case AIR_JNZ: case AIR_SWITCH: break;
     default: return 0;
     }
     for (unsigned i = b->start; i < b->end; i++) {
@@ -1134,6 +1140,78 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
   return 1;
 }
 
+static int risc_switch_jump(RiscLayout *l, unsigned target, const unsigned *offs) {
+  AirRiscCode *s = l->s;
+  unsigned at = s->len;
+  risc_relative(s, l->tmp, 1);
+  return !s->failed && (!offs ||
+         risc_patch_relative(s->bytes + at, s->rv, (int64_t)offs[target] - at));
+}
+
+static void risc_switch_cmp(RiscLayout *l, uint64_t imm, AirCc cc) {
+  AirRiscCode *s = l->s;
+  unsigned skip = s->rv ? 2 : 1;
+  if (!s->rv && arm_skip_cmp_imm(s, l->t0, imm, cc, skip)) return;
+  risc_imm(s, l->t1, imm);
+  risc_skip_cmp(s, l->t0, l->t1, cc, skip);
+}
+
+static int risc_switch_tree(RiscLayout *l, const AirSwitchCase *c, unsigned n,
+                            unsigned dft, const unsigned *offs) {
+  AirRiscCode *s = l->s;
+  if (n <= 3) {
+    for (unsigned j = 0; j < n; j++) {
+      risc_switch_cmp(l, c[j].key, AIR_CC_EQ);
+      if (!risc_switch_jump(l, c[j].block, offs)) return 0;
+    }
+    return risc_switch_jump(l, dft, offs);
+  }
+  unsigned mid = n / 2;
+  risc_switch_cmp(l, c[mid].key, AIR_CC_SLT);
+  unsigned left = s->len;
+  risc_relative(s, l->tmp, 1);
+  if (!risc_switch_tree(l, c + mid, n - mid, dft, offs) ||
+      !risc_patch_relative(s->bytes + left, s->rv, (int64_t)s->len - left)) return 0;
+  return risc_switch_tree(l, c, mid, dft, offs);
+}
+
+static int risc_emit_switch(RiscLayout *l, const AirBlock *b, const unsigned *offs) {
+  const AirFunction *f = l->f;
+  AirRiscCode *s = l->s;
+  const AirSwitch *sw = &f->switches[b->target];
+  const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
+  AirSwitchPlan p = air_switch_plan(f, b);
+  risc_read(l, b->result, l->t0);
+  if (!p.span) return risc_switch_tree(l, c, sw->count, sw->default_block, offs);
+  if (p.first) {
+    risc_imm(s, l->t1, p.first);
+    risc_bin(s, AIR_SUB, l->t0, l->t0, l->t1);
+  }
+  if (p.guarded) {
+    risc_switch_cmp(l, p.span, AIR_CC_UGE);
+    if (!risc_switch_jump(l, sw->default_block, offs)) return 0;
+  }
+  unsigned addr = s->len;
+  risc_relative(s, l->t1, 0);
+  if (s->rv) {
+    risc_word(s, rv_i(0x1013, l->t0, l->t0, 2)); /* slli */
+    risc_bin(s, AIR_ADD, l->t0, l->t1, l->t0);
+    risc_mem(s, 1, l->t0, l->t0, 0, 4, 0, 1, l->tmp);
+  } else {
+    /* ldrsw Xt, [Xn, Xm, lsl #2] */
+    risc_word(s, arm_r(0xb8a07800, l->t0, l->t1, l->t0));
+  }
+  risc_bin(s, AIR_ADD, l->t0, l->t1, l->t0);
+  risc_indirect(s, l->t0, 0);
+  unsigned table = s->len;
+  if (s->failed || !risc_patch_relative(s->bytes + addr, s->rv, (int64_t)table - addr)) return 0;
+  for (unsigned i = 0, j = 0; i < p.span; i++) {
+    unsigned dst = j < sw->count && c[j].key == p.first + i ? c[j++].block : sw->default_block;
+    risc_word(s, offs ? (uint32_t)((int64_t)offs[dst] - table) : 0);
+  }
+  return !s->failed;
+}
+
 static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets *off,
                               AirRiscCode *s, const char **reason, int allow_frameless) {
   RiscLayout l = {.s=s, .f=f, .a=a, .off=off};
@@ -1189,6 +1267,9 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
       if (frameless) risc_return(&l);
       else risc_epilogue(&l);
       break;
+    case AIR_SWITCH:
+      if (!risc_emit_switch(&l, b, NULL)) return 0;
+      break;
     case AIR_JMPI:
       risc_read(&l, b->result, l.t0);
       risc_indirect(s, l.t0, 0);
@@ -1233,6 +1314,19 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
       if (!risc_patch_relative(s->bytes + site, s->rv, (int64_t)off->block[b->target] - site))
         return 0;
     }
+  }
+  /* Only switch terminators are re-emitted after all target offsets are known.
+   * Position-independent table entries need no host/linker relocations. */
+  if (f->nswitches) {
+    unsigned total = s->len;
+    for (unsigned k = 0; k < f->nb; k++) {
+      const AirBlock *b = &f->block[k];
+      if (b->exit != AIR_SWITCH) continue;
+      s->len = off->end[k];
+      if (!risc_emit_switch(&l, b, off->block) ||
+          s->len != (k + 1 < f->nb ? off->block[k + 1] : total)) return 0;
+    }
+    s->len = total;
   }
   return 1;
 }

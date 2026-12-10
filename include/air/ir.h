@@ -76,11 +76,26 @@ typedef struct {
   int line;
 } AirValue;
 
+static inline int air_exit_has_value(AirExit exit) {
+  return exit == AIR_RET || exit == AIR_JNZ || exit == AIR_JMPI || exit == AIR_SWITCH;
+}
+
 typedef struct {
-  unsigned start, end, result, target;
+  unsigned start, end, result, target; /* SWITCH target indexes switches. */
   AirExit exit;
   int line;
 } AirBlock;
+
+/* Cases are unique and sorted by the signed interpretation of their 64-bit
+ * keys. Equality itself is bitwise. Holes and misses go to default_block. */
+typedef struct {
+  uint64_t key;
+  unsigned block;
+} AirSwitchCase;
+
+typedef struct {
+  unsigned start, count, default_block;
+} AirSwitch;
 
 typedef struct {
   AirType type;
@@ -118,6 +133,10 @@ typedef struct {
   unsigned nv, vcap;
   AirBlock *block;
   unsigned nb, bcap;
+  AirSwitch *switches;
+  unsigned nswitches, switchcap;
+  AirSwitchCase *switch_cases;
+  unsigned nswitch_cases, switch_casecap;
   AirVar *vars;
   unsigned nvars, varcap;
   AirCall *calls;

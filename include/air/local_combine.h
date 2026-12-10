@@ -31,7 +31,7 @@ static void air_local_init_uses(AirLocalUses *u, const AirFunction *f,
       if (call->has_vargc_val) air_local_note_use(u,call->vargc_val,j);
     }
   }
-  if (b->exit==AIR_RET || b->exit==AIR_JNZ || b->exit==AIR_JMPI)
+  if (air_exit_has_value(b->exit))
     air_local_note_use(u,b->result,b->end);
   u->ready=1;
 }

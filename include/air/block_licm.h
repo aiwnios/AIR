@@ -126,7 +126,7 @@ static void air_licm_remove_unused_inputs(AirFunction *f, unsigned body,
                                          unsigned shift, const AirLicmExpr *e) {
   unsigned char live[AIR_LICM_VALUES + AIR_LICM_NODES + 1] = {0};
   const AirBlock *b = &f->block[body];
-  if (b->exit == AIR_JNZ || b->exit == AIR_RET || b->exit == AIR_JMPI)
+  if (air_exit_has_value(b->exit))
     live[b->result] = 1;
   for (unsigned i = b->end; i > b->start;) {
     AirValue *v = &f->v[--i];
@@ -208,7 +208,7 @@ static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
     AirBlock *b = &f->block[k];
     b->start += added;
     b->end += added;
-    if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) b->result += added;
+    if (air_exit_has_value(b->exit)) b->result += added;
   }
   f->block[pre].end += added;
   f->nvars++;
@@ -228,7 +228,7 @@ static __attribute__((noinline)) int air_licm(AirFunction *f, AirAllocation *a,
                                               unsigned level) {
   if (f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_LICM_VALUES ||
       f->nvars > AIR_LICM_VALUES || (level < 2 && f->ncalls) ||
-      f->npins || f->nasms ||
+      f->npins || f->nasms || f->nswitches ||
       f->bc_fail_fn) return 0;
   int back = 0;
   for (unsigned k = 0; k < f->nb; k++) {

@@ -44,6 +44,7 @@ static void all_opcodes(void) {
     const char *name=air_exit_name((AirExit)k);
     assert(name && *name);
     char text[256];
+    if (k==AIR_SWITCH) continue; /* Covered by switch runtime fixtures. */
     const char *arg=k==AIR_RET || k==AIR_JMPI ? " 0" :
                     k==AIR_JNZ ? " 0 1" : k==AIR_JMP ? " 1" : "";
     int n=snprintf(text,sizeof text,

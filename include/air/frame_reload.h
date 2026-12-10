@@ -40,7 +40,7 @@ static int air_reload_private_frame(const AirFunction *f) {
   if (loads<2) return 0;
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
-    if ((b->exit==AIR_RET || b->exit==AIR_JMPI || b->exit==AIR_JNZ) &&
+    if (air_exit_has_value(b->exit) &&
         f->v[b->result].op==AIR_FRAME_ADDR) return 0;
   }
   return 1;

@@ -41,6 +41,13 @@ static inline int air_cfg_successors(const AirFunction *f, unsigned k,
     if (b->target >= f->nb) return 0;
     *edges |= air_cfg_bit(b->target);
     return 1;
+  case AIR_SWITCH: {
+    const AirSwitch *sw = &f->switches[b->target];
+    *edges = air_cfg_bit(sw->default_block);
+    for (unsigned j = 0; j < sw->count; j++)
+      *edges |= air_cfg_bit(f->switch_cases[sw->start + j].block);
+    return 1;
+  }
   case AIR_NEXT:
     if (k + 1 >= f->nb) return 0;
     *edges = air_cfg_bit(k + 1);

@@ -57,6 +57,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_full_text tests/test_full_text.c)
   target_link_libraries(test_full_text PRIVATE AIR::air)
   add_test(NAME air_full_text COMMAND test_full_text)
+  add_executable(test_switch tests/test_switch.c)
+  target_link_libraries(test_switch PRIVATE AIR::air)
+  add_test(NAME air_switch COMMAND test_switch)
   add_executable(test_narrow tests/test_narrow.c)
   target_link_libraries(test_narrow PRIVATE AIR::air)
   add_test(NAME air_narrow COMMAND test_narrow)
@@ -70,6 +73,9 @@ if(AIR_BUILD_TESTS)
   if(AIR_BUILD_TOOLS)
     find_program(AIR_NODE node)
     if(AIR_NODE)
+      add_test(NAME air_wasm_switch COMMAND "${AIR_NODE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm_switch.mjs" "$<TARGET_FILE:airc>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/switch.air")
       add_test(NAME air_wasm64 COMMAND "${AIR_NODE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm64.mjs" "$<TARGET_FILE:airc>"
         "${CMAKE_CURRENT_SOURCE_DIR}/examples/sum.air")

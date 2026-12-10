@@ -256,7 +256,7 @@ static inline int air_inline_splice(AirFunction *f, unsigned block,
     for (unsigned k = block; k < f->nb; k++) {
       AirBlock *b = &f->block[k];
       if (k != block) { b->start += count; b->end += count; }
-      if ((b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) &&
+      if (air_exit_has_value(b->exit) &&
           b->result >= at) b->result += count;
     }
     for (unsigned i = at + count + 1; i < f->nv; i++) {

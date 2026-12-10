@@ -738,6 +738,83 @@ static void x64_emit_f2i_sat(X64Stream *s, unsigned dst, unsigned src_xmm,
   }
 }
 
+/* Switch fixups may point beyond the current emission cursor in pass two. */
+static inline int x64_switch_rel32(X64Stream *s, unsigned site, unsigned target) {
+  return x64_patch_rel32(s, site, (int32_t)((int64_t)target - site - 4));
+}
+
+static void x64_switch_cmp(X64Stream *s, unsigned sel, unsigned tmp, uint64_t imm) {
+  if (imm <= INT32_MAX || imm >= UINT64_MAX - INT32_MAX)
+    x64_alu_imm32(s, 7, sel, (int32_t)imm);
+  else {
+    x64_imm(s, tmp, imm);
+    x64_cmp_rr(s, sel, tmp);
+  }
+}
+
+static int x64_switch_tree(X64Stream *s, unsigned sel, unsigned tmp,
+                           const AirSwitchCase *c, unsigned n, unsigned dft,
+                           const unsigned *offs) {
+  if (!x64_ensure(s, 96)) return 0;
+  if (n <= 3) {
+    for (unsigned j = 0; j < n; j++) {
+      x64_switch_cmp(s, sel, tmp, c[j].key);
+      unsigned site = x64_jcc_rel32(s, 4); /* eq */
+      if (offs && !x64_switch_rel32(s, site, offs[c[j].block])) return 0;
+    }
+    unsigned site = x64_jmp_rel32(s);
+    return !offs || x64_switch_rel32(s, site, offs[dft]);
+  }
+  unsigned mid = n / 2;
+  x64_switch_cmp(s, sel, tmp, c[mid].key);
+  unsigned left = x64_jcc_rel32(s, 12); /* signed lt */
+  if (!x64_switch_tree(s, sel, tmp, c + mid, n - mid, dft, offs) ||
+      !x64_switch_rel32(s, left, s->len)) return 0;
+  return x64_switch_tree(s, sel, tmp, c, mid, dft, offs);
+}
+
+static int x64_emit_switch(X64Stream *s, const AirFunction *f, const AirBlock *b,
+                           const AirAllocation *a, const X64Layout *l,
+                           const unsigned *offs) {
+  const AirSwitch *sw = &f->switches[b->target];
+  const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
+  AirSwitchPlan p = air_switch_plan(f, b);
+  if (!x64_ensure(s, 128 + p.span * 4)) return 0;
+  unsigned x = x64_read_gpr(s, f, a, l, b->result, l->tmp0);
+  unsigned base = l->tmp1, tmp = l->tmp2;
+  if (!p.span) return x64_switch_tree(s, x, base, c, sw->count, sw->default_block, offs);
+  x64_mov(s, l->tmp0, x);
+  x = l->tmp0;
+  if (p.first) {
+    if (p.first <= INT32_MAX || p.first >= UINT64_MAX - INT32_MAX)
+      x64_alu_imm32(s, 5, x, (int32_t)p.first);
+    else {
+      x64_imm(s, base, p.first);
+      x64_rr(s, 0x2b, x, base);
+    }
+  }
+  if (p.guarded) {
+    x64_alu_imm32(s, 7, x, (int32_t)p.span);
+    unsigned site = x64_jcc_rel32(s, 3); /* unsigned >= */
+    if (offs && !x64_switch_rel32(s, site, offs[sw->default_block])) return 0;
+  }
+  unsigned address = x64_lea_rip(s, base);
+  x64_put(s, x64_rex_w(1, tmp, x, base), 1);
+  x64_put(s, 0x63, 1); /* movsxd tmp, [base + x*4] */
+  x64_put(s, ((base & 7) == 5 ? 0x44 : 0x04) | ((tmp & 7) << 3), 1);
+  x64_put(s, 0x80 | ((x & 7) << 3) | (base & 7), 1);
+  if ((base & 7) == 5) x64_put(s, 0, 1);
+  x64_rr(s, 0x03, tmp, base);
+  x64_jmp_reg(s, tmp);
+  unsigned table = s->len;
+  if (!x64_switch_rel32(s, address, table)) return 0;
+  for (unsigned i = 0, j = 0; i < p.span; i++) {
+    unsigned dst = j < sw->count && c[j].key == p.first + i ? c[j++].block : sw->default_block;
+    x64_put(s, offs ? (uint32_t)((int64_t)offs[dst] - table) : 0, 4);
+  }
+  return !s->failed;
+}
+
 static int x64_generate(AirFunction *f, const AirAllocation *a,
                         const X64Layout *L, AirOffsets *off, X64Stream *s) {
   if (f->nv > off->vcap) {
@@ -1620,6 +1697,8 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
         x64_test_rr(s, cond, cond);
         (void)x64_jcc_rel32(s, 0x5u /* jne */);
       }
+    } else if (b->exit == AIR_SWITCH) {
+      if (!x64_emit_switch(s, f, b, a, L, NULL)) return 0;
     } else if (b->exit == AIR_JMPI) {
       unsigned tgt = x64_read_gpr(s, f, a, L, b->result, L->tmp0);
       x64_jmp_reg(s, tgt);
@@ -1635,6 +1714,19 @@ static int x64_generate(AirFunction *f, const AirAllocation *a,
       unsigned end=k+1<f->nb?off->block[k+1]:s->len;
       if (end<4 || !x64_fixup(s,end-4,off->block[b->target])) return 0;
     }
+  }
+  /* Only switch terminators are re-emitted after all target offsets are known.
+   * Position-independent table entries need no host/linker relocations. */
+  if (f->nswitches) {
+    unsigned total = s->len;
+    for (unsigned k = 0; k < f->nb; k++) {
+      const AirBlock *b = &f->block[k];
+      if (b->exit != AIR_SWITCH) continue;
+      s->len = off->end[k];
+      if (!x64_emit_switch(s, f, b, a, L, off->block) ||
+          s->len != (k + 1 < f->nb ? off->block[k + 1] : total)) return 0;
+    }
+    s->len = total;
   }
   for (unsigned i = 0; i < off->nladdr_refs; i++) {
     unsigned site = off->laddr_refs[i].site;

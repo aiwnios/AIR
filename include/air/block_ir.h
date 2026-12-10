@@ -164,10 +164,12 @@ static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int a
   }
 }
 
+#include "switch.h"
+
 static int air_valid(const AirFunction *f) {
   if (!f->nb || f->nb > AIR_MAX_BLOCKS || f->nv > AIR_MAX_VALUES)
     return 0;
-  unsigned end = 0;
+  unsigned end = 0, switch_budget = AIR_MAX_VALUES;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     if (b->start != end || b->end < end || b->end > f->nv)
@@ -221,13 +223,15 @@ static int air_valid(const AirFunction *f) {
       if (!air_f32_operands_valid(f,v,arity))
         return 0;
     }
-    if ((unsigned)b->exit > AIR_TRAP)
+    if ((unsigned)b->exit >= AIR_EXIT_COUNT)
       return 0;
-    if ((b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) &&
+    if (air_exit_has_value(b->exit) &&
         !air_operand(b->start, b->end, b->result))
       return 0;
-    if ((b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) &&
+    if (air_exit_has_value(b->exit) &&
         f->v[b->result].type == AIR_F32 && (b->exit != AIR_RET || !f->ret_f64))
+      return 0;
+    if (b->exit == AIR_SWITCH && !air_switch_valid(f, b, &switch_budget))
       return 0;
     if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target >= f->nb)
       return 0;
@@ -400,7 +404,7 @@ static void air_liveness_block(const AirFunction *f, AirAllocation *alloc,
                                const AirBlock *b) {
   if (b->end > b->start)
     memset(alloc->last + b->start, 0, (b->end - b->start) * sizeof *alloc->last);
-  if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI)
+  if (air_exit_has_value(b->exit))
     air_mark_use(alloc, b->result, b->end + 1);
   for (unsigned i = b->end; i-- > b->start;) {
     const AirValue *v = &f->v[i];
@@ -611,6 +615,7 @@ static void air_convert_literal_diamonds(AirFunction *f, AirAllocation *a,
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     if (b->exit == AIR_JMPI) return;
+    if (b->exit == AIR_SWITCH) air_switch_count_preds(f, b, pred);
     if (b->exit == AIR_JMP || b->exit == AIR_JNZ) pred[b->target]++;
     if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) pred[k + 1]++;
   }
@@ -727,6 +732,7 @@ static void air_fold_edge_branches(AirFunction *f, AirAllocation *a,
   memset(pred, 0, f->nb * sizeof *pred);
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_SWITCH) air_switch_count_preds(f, b, pred);
     if (b->exit == AIR_JMP || b->exit == AIR_JNZ) pred[b->target]++;
     if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) pred[k + 1]++;
   }
@@ -1047,10 +1053,14 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       }
     }
 
-    if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI) {
+    if (air_exit_has_value(b->exit)) {
       b->result = source[b->result];
       const AirValue *r = &f->v[b->result];
-      if (b->exit == AIR_JNZ && r->op == AIR_IMM && !air_is_float_type(r->type)) {
+      if (b->exit == AIR_SWITCH && r->op == AIR_IMM) {
+        b->target = air_switch_find(f, &f->switches[b->target], r->imm);
+        b->exit = AIR_JMP;
+        b->result = 0;
+      } else if (b->exit == AIR_JNZ && r->op == AIR_IMM && !air_is_float_type(r->type)) {
         b->exit = r->imm && b->target != k + 1 ? AIR_JMP : AIR_NEXT;
         if (b->exit == AIR_NEXT) b->target = 0;
         b->result = 0;
@@ -1145,7 +1155,7 @@ static void air_plan_native_operands(const AirFunction *f, AirAllocation *a,
   }
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if (b->exit == AIR_RET || b->exit == AIR_JNZ || b->exit == AIR_JMPI)
+    if (air_exit_has_value(b->exit))
       a->spill[b->result] = -1;
   }
 }

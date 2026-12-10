@@ -331,6 +331,74 @@ result:
 }
 #undef GET
 
+static void wasm_switch_jump(Wasm *w, unsigned dst, unsigned k, unsigned nb,
+                             unsigned depth, int dispatch, unsigned pc) {
+  if (dispatch) {
+    iconst(w, 0x41, dst);
+    local(w, 0x21, pc);
+    local(w, 0x0c, nb - k + depth);
+  } else local(w, 0x0c, dst - k - 1 + depth);
+}
+
+static void wasm_switch_tree(Wasm *w, const AirSwitchCase *c, unsigned n,
+                             unsigned dft, unsigned sel, unsigned k, unsigned nb,
+                             unsigned depth, int dispatch, unsigned pc) {
+  if (n <= 3) {
+    for (unsigned j = 0; j < n; j++) {
+      local(w, 0x20, sel);
+      iconst(w, 0x42, c[j].key);
+      put(w, 0x51); /* i64.eq */
+      if (!dispatch) {
+        local(w, 0x0d, c[j].block - k - 1 + depth);
+      } else {
+        put(w, 0x04); put(w, 0x40); /* if */
+        wasm_switch_jump(w, c[j].block, k, nb, depth + 1, 1, pc);
+        put(w, 0x0b);
+      }
+    }
+    wasm_switch_jump(w, dft, k, nb, depth, dispatch, pc);
+    return;
+  }
+  unsigned mid = n / 2;
+  local(w, 0x20, sel);
+  iconst(w, 0x42, c[mid].key);
+  put(w, 0x53); /* i64.lt_s */
+  put(w, 0x04); put(w, 0x40);
+  wasm_switch_tree(w, c, mid, dft, sel, k, nb, depth + 1, dispatch, pc);
+  put(w, 0x05);
+  wasm_switch_tree(w, c + mid, n - mid, dft, sel, k, nb, depth + 1, dispatch, pc);
+  put(w, 0x0b);
+  /* Both arms branch away. State that explicitly for the Wasm validator. */
+  put(w, 0x00);
+}
+
+static void wasm_emit_switch(Wasm *w, const AirFunction *f, const AirBlock *b,
+                              unsigned k, unsigned sel, int dispatch, unsigned pc) {
+  const AirSwitch *sw = &f->switches[b->target];
+  const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
+  AirSwitchPlan p = air_switch_plan(f, b);
+  if (!p.span || dispatch) {
+    wasm_switch_tree(w, c, sw->count, sw->default_block, sel, k, f->nb, 0, dispatch, pc);
+    return;
+  }
+  if (p.guarded) {
+    local(w, 0x20, sel);
+    if (p.first) { iconst(w, 0x42, 0 - p.first); put(w, 0x7c); }
+    iconst(w, 0x42, p.span);
+    put(w, 0x5a); /* i64.ge_u, before narrowing */
+    local(w, 0x0d, sw->default_block - k - 1);
+  }
+  local(w, 0x20, sel);
+  if (p.first) { iconst(w, 0x42, 0 - p.first); put(w, 0x7c); }
+  put(w, 0xa7); /* i32.wrap_i64 */
+  local(w, 0x0e, p.span);
+  for (unsigned i = 0, j = 0; i < p.span; i++) {
+    unsigned dst = j < sw->count && c[j].key == p.first + i ? c[j++].block : sw->default_block;
+    uleb(w, dst - k - 1);
+  }
+  uleb(w, sw->default_block - k - 1);
+}
+
 int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
   if (f->is_vararg || (!aux && f->ncalls) || f->nasms || f->npins || f->bc_fail_fn)
     return air_compile_fail(error,"wasm does not support native ABI, calls, raw code or host bounds callbacks",0);
@@ -387,7 +455,7 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
     }
     for (unsigned k=0;k<f->nb;k++) {
       const AirBlock *b=&f->block[k];
-      if ((b->exit==AIR_RET || b->exit==AIR_JMPI || b->exit==AIR_JNZ) &&
+      if (air_exit_has_value(b->exit) &&
           f->v[b->result].op==AIR_FRAME_ADDR) {
         why="wasm leaf frame address escapes"; line=(unsigned)b->line; goto fail;
       }
@@ -467,6 +535,13 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
       dispatch=1;
       break;
     }
+    if (b->exit==AIR_SWITCH) {
+      const AirSwitch *sw=&f->switches[b->target];
+      dispatch=sw->default_block<=k;
+      for (unsigned j=0;!dispatch && j<sw->count;j++)
+        dispatch=f->switch_cases[sw->start+j].block<=k;
+      if (dispatch) break;
+    }
   }
   unsigned base=nargs+f->nvars, pc=base+f->nv;
   unsigned scratch=pc+(unsigned)dispatch;
@@ -496,6 +571,9 @@ int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
       if (aux) into_word(&w,rt);
       put(&w,0x0f); break;
     case AIR_TRAP: put(&w,0); break;
+    case AIR_SWITCH:
+      wasm_emit_switch(&w, f, b, k, base+b->result, dispatch, pc);
+      break;
     case AIR_JNZ:
       if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; goto fail; }
       if (!dispatch) {
