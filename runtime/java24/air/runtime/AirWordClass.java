@@ -26,7 +26,7 @@ public final class AirWordClass {
     public enum Op {
         ARG, IMM, COPY, VGET, VSET, ZERO, NEG, BNOT,
         ADD, SUB, MUL, SDIV, SMOD, AND, OR, XOR, SHL, SHR, SAR,
-        EQ, NE, SLT, SLE, SGT, SGE, CALL, LOAD, STORE,
+        EQ, NE, SLT, SLE, SGT, SGE, CALL, LOAD, STORE, FRAME_ADDR,
         FIMM, FNEG, FADD, FSUB, FMUL, FDIV, FEQ, FNE, FLT, FLE, FGT, FGE, I2F, F2I
     }
     public enum Exit { RET, JUMP, JZ, JNZ }
@@ -70,7 +70,10 @@ public final class AirWordClass {
 
     /** Optional embedding-defined static load(long,int):long and store(long,long,int):void.
      * Format: low nibble = width in bytes, bit 4 = sign extension on load.
-     * Without this binding, any memory operation is rejected at emission. */
+     * A FRAME_ADDR carries the byte size of the function's frame in a and the
+     * byte offset in imm. It also needs static enterFrame(int):long and
+     * leaveFrame(long):void. The JVM method releases its frame on return or
+     * exception. Without an embedding, memory operations are rejected. */
     public static byte[] emitModule(String className, List<Function> input, ClassDesc memory) {
         if(!identifier(className)) throw new IllegalArgumentException("Invalid bounded JVM AIR class name");
         return emitModule(ClassDesc.of(className),input,memory,List.of());
@@ -138,6 +141,20 @@ public final class AirWordClass {
         List<Block> blocks=f.blocks();
         Label[] labels=blocks.stream().map(block->code.newLabel()).toArray(Label[]::new);
         int base=2*(argc+variables);
+        int frameSize=0;
+        for(var block:blocks) for(var value:block.code()) if(value.op()==Op.FRAME_ADDR) {
+            if(memory==null || value.a()<1 || value.a()>65536 ||
+               value.imm()<0 || value.imm()>=value.a() || (frameSize!=0 && frameSize!=value.a()))
+                throw new IllegalArgumentException("Invalid or unbound AIR frame address");
+            frameSize=value.a();
+        }
+        final int frameSlot=base, resultSlot=base+2, exceptionSlot=base+4;
+        Label begin=code.newLabel(), cleanup=code.newLabel(), handler=code.newLabel();
+        if(frameSize>0) {
+            code.ldc(frameSize).invokestatic(memory,"enterFrame",MethodTypeDesc.ofDescriptor("(I)J"))
+                .lstore(frameSlot).labelBinding(begin);
+            base+=6;
+        }
         for(int i=0;i<variables;i++) {
             if(f.locals().get(i)==Type.F64) code.dconst_0();
             else code.lconst_0();
@@ -181,6 +198,7 @@ public final class AirWordClass {
                     else code.invokestatic(owner,callee.name(),descriptor(callee));
                     result=callee.result();
                 }
+                case FRAME_ADDR -> code.lload(frameSlot).ldc(v.imm()).ladd();
                 case LOAD, STORE -> {
                     int mode=Math.toIntExact(v.imm());
                     int width=mode & 15;
@@ -261,7 +279,10 @@ public final class AirWordClass {
             switch(block.exit()) {
             case RET -> {
                 typed(code,types,block.value(),f.result(),base);
-                if(f.result()==Type.F64) code.dreturn();
+                if(frameSize>0) {
+                    put(code,f.result(),resultSlot);
+                    code.goto_(cleanup);
+                } else if(f.result()==Type.F64) code.dreturn();
                 else code.lreturn();
             }
             case JUMP -> code.goto_(labels[index(block.target(),labels.length,"jump")]);
@@ -274,6 +295,16 @@ public final class AirWordClass {
                 code.goto_(labels[index(block.other(),labels.length,"other target")]);
             }
             }
+        }
+        if(frameSize>0) {
+            var leave=MethodTypeDesc.ofDescriptor("(J)V");
+            code.labelBinding(cleanup).lload(frameSlot).invokestatic(memory,"leaveFrame",leave);
+            get(code,f.result(),resultSlot);
+            if(f.result()==Type.F64) code.dreturn();
+            else code.lreturn();
+            code.labelBinding(handler).astore(exceptionSlot).lload(frameSlot)
+                .invokestatic(memory,"leaveFrame",leave).aload(exceptionSlot).athrow();
+            code.exceptionCatchAll(begin,cleanup,handler);
         }
     }
 
