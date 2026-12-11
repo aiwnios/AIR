@@ -120,6 +120,11 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_context.py" "$<TARGET_FILE:airc>"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/TaskContext.java"
         --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
+      add_test(NAME air_jvm_static_data COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_static_data.py" "$<TARGET_FILE:airc>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/StaticData.java"
+        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
       add_test(NAME air_jvm_frame COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_frame.py" "$<TARGET_FILE:airc>"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"

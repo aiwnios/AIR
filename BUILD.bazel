@@ -89,6 +89,11 @@ filegroup(
     srcs = ["runtime/java/air/runtime/NativeMemory.java"],
 )
 
+filegroup(
+    name = "jvm_static_data_src",
+    srcs = [":jvm_runtime_src", "runtime/java/air/runtime/StaticData.java"],
+)
+
 cc_test(
     name = "air_api_test",
     size = "small",
@@ -130,6 +135,25 @@ py_test(
     main = "tests/test_jvm_context.py",
     args = ["$(rootpath :airc)", "$(rootpath runtime/java/air/runtime/TaskContext.java)"],
     data = [":airc", "runtime/java/air/runtime/TaskContext.java", "tests/JvmContextOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+py_test(
+    name = "air_jvm_static_data_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_static_data.py"],
+    main = "tests/test_jvm_static_data.py",
+    args = [
+        "$(rootpath :airc)",
+        "$(rootpath :jvm_runtime_src)",
+        "$(rootpath runtime/java/air/runtime/StaticData.java)",
+    ],
+    data = [
+        ":airc",
+        ":jvm_runtime_src",
+        "runtime/java/air/runtime/StaticData.java",
+        "tests/JvmStaticDataOracle.java",
+    ],
     tags = ["manual", "requires-jdk"],
 )
 

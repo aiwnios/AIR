@@ -135,6 +135,14 @@ a runtime warning (see [JEP 498](https://openjdk.org/jeps/498)); runtimes that
 disable or remove these memory methods cannot run this target. The regular
 `jvm` target does not need the helper.
 
+A module host can use `air.runtime.StaticData` to own aligned initialized
+blobs, zeroed data, and writable relocation cells at stable addresses in the
+current JVM. Keep the owner open for every generated use and close it once
+those users stop. Blobs copy exactly the supplied bytes, so include the
+terminal zero for C strings. The Bazel sources are available as
+`@air//:jvm_static_data_src`. Raw addresses are not portable across runs
+and must not be used after close.
+
 For fixed 64-bit integer and floating-point C calls, see the
 [Java 22+ registered native calls example](docs/jvm-native-calls.md). It
 requires the matching native library in the same Java process. A raw address

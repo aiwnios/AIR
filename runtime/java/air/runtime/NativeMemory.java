@@ -85,6 +85,11 @@ public final class NativeMemory {
         }
     }
 
+    /* Internal: a StaticData owner already allocated and validated this extent. */
+    static void clear(long addr, long bytes) {
+        MEMORY.setMemory(addr, bytes, (byte) 0);
+    }
+
     private static void smallSize(int n) {
         if (n < 1 || n > 128) throw new IllegalArgumentException("Expected 1..128 bytes");
     }
