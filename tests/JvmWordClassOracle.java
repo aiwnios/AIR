@@ -1,0 +1,71 @@
+import air.runtime.AirWordClass;
+import java.lang.reflect.InvocationTargetException;
+import java.util.List;
+
+import static air.runtime.AirWordClass.Exit.*;
+import static air.runtime.AirWordClass.Op.*;
+
+public final class JvmWordClassOracle {
+    private static AirWordClass.Value v(AirWordClass.Op op,int a,int b,long imm) {
+        return new AirWordClass.Value(op,a,b,imm);
+    }
+    private static AirWordClass.Block b(AirWordClass.Exit exit,int val,int target,int other,
+                                        AirWordClass.Value... values) {
+        return new AirWordClass.Block(List.of(values),exit,val,target,other);
+    }
+    private static Class<?> load(byte[] bytes) {
+        return new ClassLoader() {
+            Class<?> loadBytes() { return defineClass(null,bytes,0,bytes.length); }
+        }.loadBytes();
+    }
+
+    public static void main(String[] args) throws Exception {
+        byte[] foo=AirWordClass.emit("ManagedAirLoop","sum",1,2,List.of(
+            b(JUMP,0,1,0,v(ARG,0,0,0),v(VSET,0,0,0)),
+            b(JZ,2,3,2,v(VGET,0,0,0),v(IMM,0,0,0),v(SGT,0,1,0)),
+            b(JUMP,0,1,0,v(VGET,0,0,1),v(VGET,0,0,0),v(ADD,0,1,0),v(VSET,2,0,1),
+                         v(IMM,0,0,1),v(SUB,1,4,0),v(VSET,5,0,0)),
+            b(RET,0,0,0,v(VGET,0,0,1))));
+        var sum=load(foo).getMethod("sum",long.class);
+        for(long i=-500;i<=500;i++) {
+            long expected=i<0?0:i*(i+1)/2;
+            if((long)sum.invoke(null,i)!=expected) throw new AssertionError("Wrong result for "+i);
+        }
+        byte[] divBytes=AirWordClass.emit("ManagedAirDiv","div",2,0,List.of(
+            b(RET,2,0,0,v(ARG,0,0,0),v(ARG,0,0,1),v(SDIV,0,1,0))));
+        var div=load(divBytes).getMethod("div",long.class,long.class);
+        if((long)div.invoke(null,19L,-4L)!=-4) throw new AssertionError("Wrong signed divide");
+        for(long[] args2:new long[][]{{1L,0L},{Long.MIN_VALUE,-1L}}) {
+            try { div.invoke(null,args2[0],args2[1]); }
+            catch(InvocationTargetException ex) {
+                if(ex.getCause() instanceof ArithmeticException) continue;
+                throw ex;
+            }
+            throw new AssertionError("Division trap lost");
+        }
+        try {
+            AirWordClass.emit("BadManagedAir","bad",0,0,List.of(b(RET,0,0,0,v(COPY,0,0,0))));
+            throw new AssertionError("Use-before-definition accepted");
+        } catch(IllegalArgumentException expected) {}
+        var callee=new AirWordClass.Function("scaled",2,0,List.of(
+            b(RET,2,0,0,v(ARG,0,0,0),v(ARG,0,0,1),v(MUL,0,1,0))),List.of());
+        var caller=new AirWordClass.Function("through",3,0,List.of(
+            b(RET,4,0,0,v(ARG,0,0,0),v(ARG,0,0,1),v(ARG,0,0,2),
+                         v(CALL,0,0,0),v(ADD,2,3,0))),
+            List.of(new AirWordClass.Call(1,List.of(0,1))));
+        var through=load(AirWordClass.emitModule("ManagedCall",List.of(caller,callee)))
+            .getMethod("through",long.class,long.class,long.class);
+        if((long)through.invoke(null,6L,-5L,7L)!=-23)
+            throw new AssertionError("Wrong linked call order or argument arity");
+        for(var bad : List.of(new AirWordClass.Call(1,List.of(0)),
+                              new AirWordClass.Call(77,List.of(0,1)),
+                              new AirWordClass.Call(1,List.of(0,3)))) {
+            try {
+                AirWordClass.emitModule("BadManagedCall",List.of(
+                    new AirWordClass.Function("through",3,0,caller.blocks(),List.of(bad)),callee));
+                throw new AssertionError("Invalid AIR call accepted");
+            } catch(IllegalArgumentException expected) {}
+        }
+        System.out.println("JVM-emitted AIR loop matched 1001 inputs; divide traps, direct module calls, and invalid input checks passed");
+    }
+}
