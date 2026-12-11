@@ -196,7 +196,10 @@ static void risc_plan_args(RiscLayout *l) {
   l->nhomed_args = homed;
 }
 
-enum { AIR_MSUB_FUSED = -3, AIR_CMP_JNZ_FUSED = -4 };
+enum {
+  AIR_MSUB_FUSED = -3, AIR_CMP_JNZ_FUSED = -4,
+  AIR_ARM_INDEX_LHS = -10, AIR_ARM_INDEX_RHS = -11, AIR_ARM_INDEX_PART = -12
+};
 
 static AirCc risc_swap_cc(AirCc cc) {
   static const AirCc swapped[] = {
@@ -209,14 +212,76 @@ static AirCc risc_swap_cc(AirCc cc) {
   return swapped[cc];
 }
 
-/* On AArch64, fuse a single-use AIR_MUL feeding AIR_SUB into MSUB when no
- * clobbering op intervenes. Extends multiply operand liveness to the SUB. */
-static void risc_fuse_arm_msub(const AirFunction *f, AirAllocation *a) {
+/* A value must feed just this user, not an earlier use or a hidden call
+ * argument. Keep the lookback bounded, including through dead nodes: another
+ * selector can already have sunk their operands. AIR operands are block-local. */
+static int arm_index_single_use(const AirFunction *f, const AirAllocation *a,
+                                unsigned producer, unsigned user) {
+  if (user - producer > 12 || a->last[producer] != user + 1) return 0;
+  for (unsigned j = producer + 1; j < user; j++) {
+    const AirValue *v = &f->v[j];
+    if (risc_clobbers(v->op)) return 0;
+    int n = air_arity(v->op);
+    if ((n >= 1 && v->a == producer) || (n >= 2 && v->b == producer) ||
+        (n == 3 && v->c == producer)) return 0;
+  }
+  return 1;
+}
+
+/* Fold a full-width address sum into a register-offset memory instruction.
+ * Only absorb shifts at the access's natural scale, and only use a W index
+ * when AIR explicitly extends from 32 bits. Otherwise preserve the exact X
+ * value. Leave constant addresses for immediate-offset selection. */
+static __attribute__((noinline)) void arm_plan_index(const AirFunction *f, AirAllocation *a,
+                                                      unsigned id) {
+  const AirValue *mem = &f->v[id], *add = &f->v[mem->a];
+  unsigned width = (unsigned)mem->aux & 15;
+  if ((mem->aux & ~31) || (width != 1 && width != 2 && width != 4 && width != 8) ||
+      !air_int_width(f->v[mem->op == AIR_LOAD ? id : mem->b].type) ||
+      air_int_width(add->type) != 64 ||
+      (mem->op == AIR_STORE && mem->a == mem->b) ||
+      !arm_index_single_use(f, a, mem->a, id)) return;
+  if (air_int_width(f->v[add->a].type) != 64 || air_int_width(f->v[add->b].type) != 64 ||
+      f->v[add->a].op == AIR_IMM || f->v[add->b].op == AIR_IMM) return;
+  unsigned logw = width == 8 ? 3 : width == 4 ? 2 : width == 2 ? 1 : 0;
+  for (unsigned side = 0; side < 2; side++) {
+    unsigned base = side ? add->b : add->a, ix = side ? add->a : add->b;
+    unsigned src = ix, consumer = mem->a;
+    const AirValue *v = &f->v[src];
+    int scale = base != ix && v->op == AIR_SHL && logw &&
+                f->v[v->b].op == AIR_IMM && f->v[v->b].imm == logw &&
+                air_int_width(f->v[v->a].type) == 64 &&
+                arm_index_single_use(f, a, ix, consumer);
+    if (scale) { consumer = ix; src = v->a; v = &f->v[src]; }
+    int ext = base != ix && (v->op == AIR_SEXT || v->op == AIR_ZEXT) &&
+              v->aux == 4 && air_int_width(f->v[v->a].type) &&
+              arm_index_single_use(f, a, src, consumer);
+    if (!side && !ext && !scale) continue; /* try the commuted form */
+    if (ext) {
+      a->last[src] = 0; a->spill[src] = AIR_ARM_INDEX_PART;
+      src = v->a;
+    }
+    if (scale) { a->last[ix] = 0; a->spill[ix] = AIR_ARM_INDEX_PART; }
+    a->last[mem->a] = 0;
+    a->spill[mem->a] = side ? AIR_ARM_INDEX_LHS : AIR_ARM_INDEX_RHS;
+    air_mark_use(a, base, id + 1);
+    air_mark_use(a, src, id + 1);
+    return;
+  }
+}
+
+/* Plan AArch64 register-offset addressing and single-use MUL/SUB (MSUB)
+ * before allocation, extending operand lifetimes to the actual consumer. */
+static void risc_plan_arm_values(const AirFunction *f, AirAllocation *a) {
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
       if (!a->last[i]) continue;
       const AirValue *v = &f->v[i];
+      if (v->op == AIR_LOAD || v->op == AIR_STORE) {
+        if (f->v[v->a].op == AIR_ADD) arm_plan_index(f, a, i);
+        continue;
+      }
       if (v->op != AIR_SUB || v->a == v->b || air_is_f64_type(v->type)) continue;
       unsigned mid = v->b;
       if (mid < b->start || mid >= i || a->last[mid] != i + 1) continue;
@@ -302,7 +367,7 @@ static int risc_allocate(RiscLayout *l) {
   if (f->frame_size < 0 || f->neg_span < 0 || f->extra_frame < 0)
     return 0;
   air_plan_native_operands(f, a, 1);
-  if (!l->s->rv) risc_fuse_arm_msub(f, a);
+  if (!l->s->rv) risc_plan_arm_values(f, a);
   air_plan_masked_branches(f, a, l->s->rv);
   risc_fuse_cmp_jnz(f, a);
   risc_plan_args(l);
@@ -803,6 +868,30 @@ static int risc_bin_imm(AirRiscCode *s, AirOp op, unsigned dst, unsigned src,
   return 1;
 }
 
+/* Keep the indexed case out of the hot scalar dispatcher. */
+static __attribute__((noinline)) void arm_emit_index(RiscLayout *l, const AirValue *v,
+                                                      unsigned dst, int marker) {
+  const AirValue *address = &l->f->v[v->a];
+  int load = v->op == AIR_LOAD;
+  unsigned lhs = marker == AIR_ARM_INDEX_LHS;
+  unsigned base = risc_operand(l, lhs ? address->b : address->a, l->t0);
+  unsigned ix = lhs ? address->a : address->b;
+  int scaled = l->a->spill[ix] == AIR_ARM_INDEX_PART && l->f->v[ix].op == AIR_SHL;
+  if (scaled) ix = l->f->v[ix].a;
+  unsigned option = 3; /* LSL: use all 64 bits */
+  if (l->a->spill[ix] == AIR_ARM_INDEX_PART) {
+    option = l->f->v[ix].op == AIR_SEXT ? 6 : 2; /* SXTW / UXTW */
+    ix = l->f->v[ix].a;
+  }
+  unsigned index = risc_operand(l, ix, l->t2);
+  unsigned reg = load ? dst : risc_operand(l, v->b, l->t1);
+  unsigned width = v->aux & 15;
+  unsigned size = width == 8 ? 3 : width == 4 ? 2 : width == 2 ? 1 : 0;
+  unsigned opc = !load ? 0 : (v->aux & 16) && size < 3 ? 2 : 1;
+  risc_word(l->s, 0x38200800u | (uint32_t)size << 30 | opc << 22 |
+            index << 16 | option << 13 | (unsigned)scaled << 12 | base << 5 | reg);
+}
+
 /* Operations with independent source and destination fields can use allocated
  * registers directly. Keep the fixed scratch convention for multi-step ops. */
 static int risc_direct_value(RiscLayout *l, unsigned id) {
@@ -842,6 +931,14 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
           risc_read(l, v->b, slot->reg);
         }
         return 1;
+      }
+    }
+    if (!s->rv && address->op == AIR_ADD) {
+      int marker = l->a->spill[v->a];
+      if (marker == AIR_ARM_INDEX_LHS || marker == AIR_ARM_INDEX_RHS) {
+        arm_emit_index(l, v, dst, marker);
+        if (!load) return 1;
+        break;
       }
     }
     /* AArch64 register 31 is SP in a memory base field, not zero. */

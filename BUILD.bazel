@@ -145,3 +145,10 @@ cc_test(
     srcs = ["tests/test_risc_offsets.c"],
     deps = [":headers"],
 )
+
+cc_test(
+    name = "arm_index_test",
+    size = "small",
+    srcs = ["tests/test_arm_index.c"],
+    deps = [":air"],
+)
