@@ -1,9 +1,7 @@
-# AIR 3: direct opcodes
+# AIR 3: exact IR records
 
 AIR 3 exposes the same value opcodes and terminators as `AirFunction`.
-It is intentionally explicit, for cases where the readable register syntax
-is too restrictive. AIR 2 is still the convenient PTX-style format, and
-AIR 1 remains compatible.
+Use exact records when generating code or when the [typed register syntax](text-format.md) needs explicit value and block IDs. Both use the same AIR 3 header and compiler.
 
 ```text
 air 3
@@ -19,8 +17,8 @@ Run `airc opcodes` to print the complete list. Each value is written as
 `ID = OPCODE TYPE A B C AUX IMM`. All fields are explicit; put 0 in unused
 fields. Opcode names and field descriptions are in
 [`include/air/opcodes.def`](../include/air/opcodes.def). Types are
-`i64`, `u64`, `f64`, and `bool`. For `imm f64`, use the IEEE-754 bit
-pattern, not a decimal float. `IMM` accepts unsigned decimal, hexadecimal
+signed/unsigned integers from 8 to 64 bits, `f32`, `f64`, and `bool`. For
+a floating `imm`, use the IEEE-754 bit pattern, not a decimal float. `IMM` accepts unsigned decimal, hexadecimal
 bits, or signed decimal; `AUX` is a signed integer. Values are numbered
 from zero in function order; operands reference earlier values in the
 same block except where an instruction specifically uses metadata.

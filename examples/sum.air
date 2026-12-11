@@ -1,5 +1,5 @@
-air 2
-.func .s64 sum(.s64 %n) {
+air 3
+fn sum i64 i64 %n
     .reg .s64 %sum;
     .reg .pred %more;
 
@@ -12,4 +12,3 @@ loop:
     bra loop;
 done:
     ret %sum;
-}

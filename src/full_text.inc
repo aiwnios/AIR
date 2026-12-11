@@ -130,49 +130,9 @@ static const char *full_meta(Program *p, int n, char **w) {
   return NULL;
 }
 
-static const char *full_statement(Program *p, int n, char **w) {
-  AirFunction *f = &p->f;
-  if (!p->signature) {
-    if (n < 3 || n > MAX_ARGS+3 || !word(w[0],"fn") || !ident(w[1]) || !full_type(w[2],&p->ret))
-      return "expected fn NAME RETURN_TYPE [PARAM_TYPE ...]";
-    f->ret_f64 = air_is_float_type(p->ret);
-    for (int i=3;i<n;i++) {
-      if (!full_type(w[i], &p->params[f->argc])) return "invalid parameter type";
-      f->param_f64[f->argc] = air_is_float_type(p->params[f->argc]);
-      f->argc++;
-    }
-    p->signature = 1;
-    return NULL;
-  }
-  if (word(w[0],"slot")) {
-    if (n != 2 || f->nb || f->nvars == MAX_SLOTS || !full_type(w[1],&f->vars[f->nvars].type))
-      return "expected slot TYPE before blocks";
-    f->nvars++;
-    return NULL;
-  }
-  if (word(w[0],"block")) {
-    unsigned id;
-    if (n != 2 || (f->nb && !p->sealed) || !number(w[1],FULL_MAX_BLOCKS,&id) || id != f->nb)
-      return "expected next block number";
-    f->block[f->nb++] = (AirBlock){.start=f->nv,.line=(int)p->line};
-    p->sealed = 0;
-    return NULL;
-  }
-  if (!f->nb) return full_meta(p,n,w);
-  if (p->sealed) return "expected a block";
-  AirBlock *b = &f->block[f->nb-1];
-  unsigned exit=0;
-  while (exit < AIR_EXIT_COUNT && !word(w[0],air_exit_name((AirExit)exit))) exit++;
-  if (exit < AIR_EXIT_COUNT) {
-    int value = air_exit_has_value((AirExit)exit);
-    int target = exit == AIR_JMP || exit == AIR_JNZ || exit == AIR_SWITCH;
-    if (n != 1+value+target || (value && !operand(p,w[1],&b->result)) ||
-        (target && !number(w[1+value],FULL_MAX_BLOCKS,&b->target))) return "bad terminator operands";
-    b->exit = (AirExit)exit;
-    b->end = f->nv;
-    p->sealed = 1;
-    return NULL;
-  }
+/* Literal AirValue fields for producers which already have value IDs. */
+static const char *full_value(Program *p, int n, char **w) {
+  AirFunction *f=&p->f;
   unsigned id;
   AirValue v = {.line=(int)p->line};
   if (n != 9 || !number(w[0],FULL_MAX_VALUES,&id) || id != f->nv ||
@@ -185,6 +145,7 @@ static const char *full_statement(Program *p, int n, char **w) {
   while (op < AIR_OP_COUNT && !word(w[2],air_opcode_name((AirOp)op))) op++;
   if (op == AIR_OP_COUNT) return "unknown opcode";
   v.op = (AirOp)op;
+  if (!room_value(p)) return "too many values or out of memory";
   f->v[f->nv++] = v;
   return NULL;
 }

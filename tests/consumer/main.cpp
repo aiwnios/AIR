@@ -3,7 +3,7 @@
 
 int main() {
   constexpr char text[] =
-    "air 2\n.func .s64 inc(.s64 %x) {\nadd.s64 %x, %x, 1;\nret %x;\n}\n";
+    "air 3\nfn inc i64 i64 %x\nadd.s64 %x, %x, 1;\nret %x;\n";
   AirTextError error = {};
   AirTextProgram *p = air_text_parse(text, sizeof(text) - 1, &error);
   if (!p) return 1;

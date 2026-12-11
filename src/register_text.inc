@@ -1,4 +1,4 @@
-/* AIR 2: PTX-inspired mutable virtual registers over AIR's block-local SSA.
+/* AIR 3 assembler and mutable virtual registers over AIR's block-local SSA.
  * Included by text.c. No runtime or backend dependency on this syntax. */
 enum { REG_NAME = 48, REG_TOKENS = MAX_ARGS * 3 + 10 };
 #define NO_VALUE ((unsigned)-1)
@@ -10,12 +10,13 @@ typedef struct {
 
 typedef struct {
   char reg[MAX_SLOTS][REG_NAME];
-  TextLabel label[MAX_BLOCKS];
+  TextLabel label[MAX_LABELS];
   unsigned nlabels;
   unsigned current[MAX_SLOTS];
-  unsigned branch_line[MAX_BLOCKS];
+  unsigned short label_ref[FULL_MAX_BLOCKS]; /* label index + 1; zero = exact target */
+  unsigned char param_slot[MAX_ARGS]; /* slot index + 1 for named parameters */
   uint64_t dirty;
-  int started, closed;
+  uint64_t named;
 } RegisterText;
 
 static int name_ok(const char *s) {
@@ -62,12 +63,13 @@ static int declare_reg(Program *p, RegisterText *a, const char *s, AirType t) {
     return 0;
   unsigned i = p->f.nvars++;
   strcpy(a->reg[i],s+1);
+  a->named |= UINT64_C(1)<<i;
   p->f.vars[i].type = t;
   return 1;
 }
 
 static unsigned add_value(Program *p, AirValue v) {
-  if (p->f.nv == MAX_VALUES) return NO_VALUE;
+  if (!room_value(p)) return NO_VALUE;
   unsigned i = p->f.nv++;
   v.line = (int)p->line;
   p->f.v[i] = v;
@@ -75,7 +77,7 @@ static unsigned add_value(Program *p, AirValue v) {
 }
 
 static int start_block(Program *p, RegisterText *a) {
-  if (p->f.nb == MAX_BLOCKS) return 0;
+  if (!room_block(p)) return 0;
   p->f.block[p->f.nb++] = (AirBlock){.start=p->f.nv,.line=(int)p->line};
   p->sealed = 0;
   a->dirty = 0;
@@ -96,7 +98,7 @@ static int seal_block(Program *p, RegisterText *a, AirExit exit,
   b->exit = exit;
   b->target = target;
   b->result = value;
-  a->branch_line[p->f.nb-1] = p->line;
+
   p->sealed = 1;
   return 1;
 }
@@ -118,7 +120,7 @@ static unsigned text_label(RegisterText *a, const char *s) {
   if (!name_ok(s)) return NO_VALUE;
   for (unsigned i=0;i<a->nlabels;i++)
     if (word(s,a->label[i].name)) return i;
-  if (a->nlabels == MAX_BLOCKS) return NO_VALUE;
+  if (a->nlabels == MAX_LABELS) return NO_VALUE;
   unsigned i = a->nlabels++;
   strcpy(a->label[i].name,s);
   a->label[i].block = NO_VALUE;
@@ -126,20 +128,17 @@ static unsigned text_label(RegisterText *a, const char *s) {
 }
 
 static const char *func_decl(Program *p, RegisterText *a, int n, char **w) {
-  if (n < 6 || !word(w[0],".func") || !register_type(w[1],&p->ret) ||
-      !name_ok(w[2]) || !word(w[3],"(") || !word(w[n-2],")") || !word(w[n-1],"{"))
-    return "expected '.func .TYPE NAME(.TYPE %param, ...) {'";
-  int i = 4;
-  while (i < n-2) {
+  if (n<3 || !word(w[0],"fn") || !ident(w[1]) || !full_type(w[2],&p->ret))
+    return "expected fn NAME RETURN_TYPE [TYPE [%param] ...]";
+  for (int i=3;i<n;) {
+    unsigned j=p->f.argc;
     AirType t;
-    if (i+1 >= n-2 || p->f.argc == MAX_ARGS || !register_type(w[i],&t) ||
-        !declare_reg(p,a,w[i+1],t))
-      return "invalid or duplicate parameter declaration";
-    p->f.param_f64[p->f.argc] = air_is_float_type(t);
-    p->params[p->f.argc++] = t;
-    i += 2;
-    if (i < n-2 && (!word(w[i++],",") || i == n-2))
-      return "expected another parameter after ','";
+    if (j==MAX_ARGS || !full_type(w[i++],&t)) return "invalid parameter type or count";
+    if (i<n && *w[i]=='%') {
+      if (!declare_reg(p,a,w[i++],t)) return "invalid or duplicate parameter register";
+      a->param_slot[j]=(unsigned char)p->f.nvars;
+    }
+    p->f.param_f64[j]=air_is_float_type(t); p->params[j]=t; p->f.argc++;
   }
   p->signature = 1;
   p->f.ret_f64 = air_is_float_type(p->ret);
@@ -147,46 +146,136 @@ static const char *func_decl(Program *p, RegisterText *a, int n, char **w) {
 }
 
 static int start_code(Program *p, RegisterText *a) {
-  if (a->started) return 1;
-  a->started = 1;
+  if (p->f.nb) return 1;
   if (!start_block(p,a)) return 0;
   for (unsigned i=0;i<p->f.argc;i++) {
+    if (!a->param_slot[i]) continue;
+    unsigned slot=a->param_slot[i]-1;
     unsigned id = add_value(p,(AirValue){.op=AIR_ARG,.type=p->params[i],.imm=i});
     if (id == NO_VALUE) return 0;
-    a->current[i] = id;
-    a->dirty |= UINT64_C(1) << i;
+    a->current[slot] = id;
+    a->dirty |= UINT64_C(1) << slot;
   }
   return 1;
 }
 
+/* Literal opcode escape backed by the same spelling table as C, with named
+ * result/sources. A/B/C have no implicit conversion; 0 in unused positions.
+ * An explicit AUX and IMM preserve operation-specific metadata exactly. */
+static const char *literal_register_op(Program *p, RegisterText *r, int n, char **w) {
+  AirType t;
+  char *suffix=strrchr(w[0],'.');
+  if (suffix==w[0]+2 || !register_type(suffix,&t)) return "expected ir.OPCODE.TYPE";
+  *suffix=0;
+  unsigned op=0;
+  while (op<AIR_OP_COUNT && !word(w[0]+3,air_opcode_name((AirOp)op))) op++;
+  if (op==AIR_OP_COUNT) return "unknown opcode";
+  if (n!=13 || !word(w[2],",") || !word(w[4],",") || !word(w[6],",") ||
+      !word(w[8],",") || !word(w[10],",")) return "expected ir.OP.TYPE DST, A, B, C, AUX, IMM;";
+  unsigned d=reg_id(p,r,w[1]);
+  if (!word(w[1],"_") && (d==NO_VALUE || p->f.vars[d].type!=t)) return "destination type mismatch";
+  AirValue v={.op=(AirOp)op,.type=t};
+  if (!signed_aux(w[9],&v.aux) || !literal(w[11], *w[11]=='-'?AIR_I64:AIR_U64,&v.imm))
+    return "invalid AUX or IMM";
+  if ((v.op==AIR_VSET || v.op==AIR_VGET) && v.imm<MAX_SLOTS && (r->named&(UINT64_C(1)<<v.imm)))
+    return "numeric slot access requires an anonymous slot";
+  int arity=air_arity(v.op);
+  if (v.op==AIR_CALL) {
+    if ((unsigned)v.aux>=p->f.ncalls) return "invalid call metadata index";
+    arity=!p->f.calls[v.aux].is_short;
+  }
+  unsigned *fields[]={&v.a,&v.b,&v.c};
+  for (int j=0;j<3;j++) {
+    const char *src=w[3+2*j];
+    if (j>=arity) {
+      if (!word(src,"0")) return "unused operand field must be 0";
+      continue;
+    }
+    unsigned slot=reg_id(p,r,src);
+    if (slot==NO_VALUE) return "expected a declared source register";
+    AirType st=p->f.vars[slot].type;
+    /* Arithmetic operands use their operation width, unlike e.g. load (addr)
+     * and select (predicate plus two payloads). Explicit copy converts width. */
+    if (((v.op>=AIR_ADD && v.op<=AIR_SAR) || (v.op>=AIR_FADD && v.op<=AIR_FSQRT) ||
+         v.op==AIR_NEG || v.op==AIR_BNOT || (v.op==AIR_SELECT && j!=0)) && st!=t)
+      return "source width/type mismatch";
+    *fields[j]=reg_read(p,r,src,st);
+    if (*fields[j]==NO_VALUE) return "too many values";
+  }
+  if ((v.op>=AIR_ADD && v.op<=AIR_SAR && !air_int_width(t) &&
+       !(t==AIR_BOOL && (v.op==AIR_AND || v.op==AIR_OR || v.op==AIR_XOR))) ||
+      (v.op>=AIR_FADD && v.op<=AIR_FSQRT && !air_is_float_type(t)))
+    return "wrong opcode type";
+  unsigned result=add_value(p,v);
+  if (result==NO_VALUE) return "too many values";
+  if (d!=NO_VALUE) {
+    if (v.op==AIR_VSET) return "vset has no result";
+    r->current[d]=result; r->dirty|=UINT64_C(1)<<d;
+  }
+  return NULL;
+}
+
 static const char *register_statement(Program *p, RegisterText *a, int n, char **w) {
-  if (a->closed) return "unexpected statement after function";
-  if (!p->signature) return func_decl(p,a,n,w);
-  if (n == 1 && word(w[0],"}")) {
-    if (!a->started || !p->sealed) return "function needs a final terminator";
-    a->closed = 1;
+  if (!p->header) {
+    if (n!=2 || !word(w[0],"air") || !word(w[1],"3"))
+      return "expected 'air 3'; AIR 1 and AIR 2 are no longer supported";
+    p->header=1;
     return NULL;
+  }
+  if (!p->signature) return func_decl(p,a,n,w);
+  if (word(w[0],"slot")) {
+    if (n!=2 || p->f.nb || p->f.nvars==MAX_SLOTS || !full_type(w[1],&p->f.vars[p->f.nvars].type))
+      return "expected slot TYPE before blocks";
+    p->f.nvars++;
+    return NULL;
+  }
+  if (word(w[0],"block")) {
+    unsigned id;
+    if (n!=2 || !number(w[1],FULL_MAX_BLOCKS,&id) || id!=p->f.nb || (id && !p->sealed))
+      return "expected next block number after a terminator";
+    return (id ? start_block(p,a) : start_code(p,a)) ? NULL : "too many blocks or values";
   }
   if (word(w[0],".reg")) {
     AirType t;
-    if (a->started || n < 4 || (n & 1) || !register_type(w[1],&t) || !word(w[n-1],";"))
+    if (p->f.nb || n < 4 || (n & 1) || !register_type(w[1],&t) || !word(w[n-1],";"))
       return "expected '.reg .TYPE %reg[, %reg ...];' before code";
     for (int i=2;i<n-1;i+=2)
       if (!declare_reg(p,a,w[i],t) || (i+2 < n && !word(w[i+1],",")))
         return "invalid or duplicate register declaration";
     return NULL;
   }
-  if (!start_code(p,a)) return "function exceeds AIR text limits";
-  if (n == 2 && word(w[1],":")) {
-    unsigned i = text_label(a,w[0]);
-    if (i == NO_VALUE || a->label[i].block != NO_VALUE) return "invalid or duplicate label";
-    if ((!p->sealed && !seal_block(p,a,AIR_NEXT,0,0)) || !start_block(p,a))
-      return "function exceeds AIR text limits";
-    a->label[i].block = p->f.nb-1;
+  if (n==2 && word(w[1],":")) {
+    unsigned i=text_label(a,w[0]);
+    if (i==NO_VALUE || a->label[i].block!=NO_VALUE) return "invalid or duplicate label";
+    if ((!p->f.nb && !start_code(p,a)) ||
+        (!p->sealed && !seal_block(p,a,AIR_NEXT,0,0)) || !start_block(p,a))
+      return "too many blocks or values";
+    a->label[i].block=p->f.nb-1;
     return NULL;
   }
-  if (!word(w[n-1],";")) return "expected ';' after instruction";
-  if (p->sealed && !start_block(p,a)) return "function exceeds AIR text limits";
+  if (!word(w[n-1],";")) {
+    if (!p->f.nb) return full_meta(p,n,w);
+    if (p->sealed) return "expected a block";
+    if (isdigit((unsigned char)*w[0])) {
+      const char *err=full_value(p,n,w);
+      if (err) return err;
+      AirValue *v=&p->f.v[p->f.nv-1];
+      if ((v->op==AIR_VSET || v->op==AIR_VGET) && v->imm<MAX_SLOTS &&
+          (a->named & (UINT64_C(1)<<v->imm)))
+        return "use a named register directly; numeric slot access requires an anonymous slot";
+      return NULL;
+    }
+    for (unsigned i=0;i<AIR_EXIT_COUNT;i++) if (word(w[0],air_exit_name((AirExit)i))) {
+      AirExit exit=(AirExit)i;
+      int value=air_exit_has_value(exit), target=exit==AIR_JMP || exit==AIR_JNZ || exit==AIR_SWITCH;
+      unsigned v=0,dst=0;
+      if (n!=1+value+target || (value && !operand(p,w[1],&v)) ||
+          (target && !number(w[1+value],FULL_MAX_BLOCKS,&dst))) return "bad terminator operands";
+      return seal_block(p,a,exit,v,dst) ? NULL : "too many values";
+    }
+    return "expected an AIR record or ';' after register instruction";
+  }
+  if (!start_code(p,a) || (p->sealed && !start_block(p,a))) return "too many blocks or values";
   if (word(w[0],"ret")) {
     unsigned v;
     if (n != 3 || (v = reg_read(p,a,w[1],p->ret)) == NO_VALUE)
@@ -207,10 +296,13 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
       if (neg) pred = add_value(p,(AirValue){.op=AIR_ZERO,.type=AIR_BOOL,.a=pred});
       if (pred == NO_VALUE) return "too many values";
     }
+    a->label_ref[p->f.nb-1]=(unsigned short)(target+1);
+    p->f.block[p->f.nb-1].line=(int)p->line;
     return seal_block(p,a,conditional ? AIR_JNZ : AIR_JMP,pred,target)
       ? NULL : "too many values";
   }
 
+  if (!strncmp(w[0],"ir.",3)) return literal_register_op(p,a,n,w);
   int vec_op = word(w[0],"and.v128.mem") ? AIR_VEC_AND :
                word(w[0],"or.v128.mem") ? AIR_VEC_OR :
                word(w[0],"xor.v128.mem") ? AIR_VEC_XOR : -1;
@@ -281,12 +373,12 @@ static const char *register_line(Program *p, RegisterText *a, const char *line) 
   int n = 0;
   while (*line) {
     if (isspace((unsigned char)*line)) { line++; continue; }
-    if (line[0] == '/' && line[1] == '/') break;
+    if (*line=='#' || (line[0] == '/' && line[1] == '/')) break;
     if (n == REG_TOKENS) return "too many tokens";
     w[n++] = out;
     if (strchr(punct,*line)) *out++ = *line++;
     else do { *out++ = *line++; }
-      while (*line && !isspace((unsigned char)*line) && !strchr(punct,*line) &&
+      while (*line && !isspace((unsigned char)*line) && !strchr(punct,*line) && *line!='#' &&
              !(line[0] == '/' && line[1] == '/'));
     *out++ = 0;
   }
@@ -294,13 +386,13 @@ static const char *register_line(Program *p, RegisterText *a, const char *line) 
 }
 
 static const char *finish_register_text(Program *p, const RegisterText *a) {
-  if (!a->closed) return "missing closing '}'";
+
   for (unsigned i=0;i<p->f.nb;i++) {
     AirBlock *b = &p->f.block[i];
-    if (b->exit != AIR_JMP && b->exit != AIR_JNZ) continue;
-    unsigned target = a->label[b->target].block;
+    if (!a->label_ref[i]) continue;
+    unsigned target = a->label[a->label_ref[i]-1].block;
     if (target == NO_VALUE) {
-      p->line = a->branch_line[i];
+      p->line = (unsigned)b->line;
       return "branch to undefined label";
     }
     b->target = target;
@@ -308,3 +400,60 @@ static const char *finish_register_text(Program *p, const RegisterText *a) {
   return NULL;
 }
 #undef NO_VALUE
+
+static int join_regs(uint8_t *reached, uint64_t *in, unsigned dst, uint64_t out) {
+  uint64_t next=reached[dst] ? in[dst]&out : out;
+  if (reached[dst] && in[dst]==next) return 0;
+  reached[dst]=1; in[dst]=next; return 1;
+}
+
+/* The exact producer's anonymous slots retain their C IR semantics. Named
+ * registers use must-initialize facts on every reachable incoming edge. */
+static const char *validate_registers(Program *p, const RegisterText *regs) {
+  const AirFunction *f=&p->f;
+  uint64_t *sets=calloc(2*f->nb,sizeof *sets);
+  uint8_t *reached=calloc(f->nb,1);
+  const char *err=NULL;
+  if (!sets || !reached) {err="out of memory"; goto done;}
+  uint64_t *in=sets, *writes=sets+f->nb;
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    for (unsigned i=b->start;i<b->end;i++)
+      if (f->v[i].op==AIR_VSET) writes[k]|=UINT64_C(1)<<f->v[i].imm;
+  }
+  reached[0]=1;
+  int changed;
+  do {
+    changed=0;
+    for (unsigned k=0;k<f->nb;k++) {
+      if (!reached[k]) continue;
+      const AirBlock *b=&f->block[k];
+      uint64_t out=in[k]|writes[k];
+      if (b->exit==AIR_JMP || b->exit==AIR_JNZ)
+        changed|=join_regs(reached,in,b->target,out);
+      if (b->exit==AIR_NEXT || b->exit==AIR_JNZ)
+        changed|=join_regs(reached,in,k+1,out);
+      if (b->exit==AIR_SWITCH) {
+        const AirSwitch *sw=&f->switches[b->target];
+        changed|=join_regs(reached,in,sw->default_block,out);
+        for (unsigned j=0;j<sw->count;j++)
+          changed|=join_regs(reached,in,f->switch_cases[sw->start+j].block,out);
+      }
+      if (b->exit==AIR_JMPI)
+        for (unsigned dst=0;dst<f->nb;dst++) changed|=join_regs(reached,in,dst,out);
+    }
+  } while (changed);
+  for (unsigned k=0;k<f->nb;k++) if (reached[k]) {
+    uint64_t bits=in[k]|~regs->named;
+    for (unsigned i=f->block[k].start;i<f->block[k].end;i++) {
+      const AirValue *v=&f->v[i];
+      if (v->op==AIR_VSET) bits|=UINT64_C(1)<<v->imm;
+      if (v->op==AIR_VGET && !(bits&(UINT64_C(1)<<v->imm))) {
+        p->line=(unsigned)v->line;
+        err="slot read before initialization on every incoming path"; goto done;
+      }
+    }
+  }
+done:
+  free(sets); free(reached); return err;
+}

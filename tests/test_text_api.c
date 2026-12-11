@@ -49,12 +49,13 @@ int main(void) {
   static const char legacy[] =
     "air 1\nfn inc i64 i64\nblock 0\n0 = arg 0\n1 = const i64 1\n2 = add 0 1\nret 2";
   static const char regs[] =
-    "air 2\r\n.func .s64 inc(.s64 %x) {\nadd.s64 %x, %x, 1;\nret %x;\n}";
-  check(legacy,sizeof legacy-1);
+    "air 3\r\nfn inc i64 i64 %x\nadd.s64 %x, %x, 1;\nret %x;\n";
+  AirTextError error;
+  assert(!air_text_parse(legacy,sizeof legacy-1,&error));
+  assert(error.line == 1 && strstr(error.message,"air 3"));
   check(regs,sizeof regs-1);
   check_large_air3();
-  static const char broken[] = "air 2\n.func .s64 f() {\nbra nowhere;\n}\n";
-  AirTextError error;
+  static const char broken[] = "air 3\nfn f i64\nbra nowhere;\n";
   assert(!air_text_parse(broken,sizeof broken-1,&error));
   assert(error.line == 3 && strstr(error.message,"undefined label"));
   assert(!air_text_parse("air 1\0rest",10,&error));

@@ -17,14 +17,15 @@ ctest --test-dir build --output-on-failure
 ```
 
 [sum.air](examples/sum.air) is a loop with named mutable registers and
-predicate branches. [AIR 2](docs/text-format.md) is PTX-inspired and doesn't
-require SSA. [AIR 1](docs/text-format-v1.md), the original numbered form,
-is still supported.
+predicate branches. [AIR 3 typed assembly](docs/text-format.md) is
+PTX-inspired and does not require SSA. AIR 1 and AIR 2 are no longer
+accepted. See [AIR architecture and target coverage](docs/architecture.md)
+for the pipeline, opcode groups, and per-target optimization gaps.
 `airc` outputs raw function bytes, not an object file or executable, and
 refuses to overwrite an existing output.
 
 For the complete opcode vocabulary, use `airc opcodes` and the
-[AIR 3 direct format](docs/text-format-v3.md). It covers memory ops, calls,
+[AIR 3 exact IR records](docs/text-format-v3.md). It covers memory ops, calls,
 floating point, raw code, and target-specific metadata. `emit-reloc`
 also reports fixups that must be resolved by a host.
 
@@ -94,12 +95,11 @@ The pass also applies the target's narrow integer ABI extension where
 necessary. The lower-level emitter headers expect already legalized
 integer IR; use `air_compile` to run the full pipeline.
 
-The PTX-style AIR 2 spelling `add.u8`, `add.s32`, and `add.u64`
+The PTX-style AIR 3 spelling `add.u8`, `add.s32`, and `add.u64`
 produces `AIR_ADD` with the corresponding type, exactly as if an embedder
 filled in an `AirValue` in C. Floating spellings `add.f32` and `add.f64`
-produce the existing `AIR_FADD`. AIR 3 is the literal typed opcode format;
-AIR 2's registers and labels are just shorthand for its SSA values,
-virtual slots, and block exits.
+produce the existing `AIR_FADD`. The named syntax lowers to the same SSA values, virtual slots, and block
+exits as explicit AIR 3 records.
 
 Unhandled operations or target features fail compilation instead of emitting
 placeholder machine code. Use `air_compile_detailed` to get the reason and,

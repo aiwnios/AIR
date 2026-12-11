@@ -7,13 +7,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 cat > air_math.air <<'AIR'
-air 2
-.func .f32 air_math(.f32 %a, .f32 %b) {
+air 3
+fn air_math f32 f32 %a f32 %b
     .reg .f32 %sum, %out;
     add.f32 %sum, %a, %b;
     sub.f32 %out, %sum, %a;
     ret %out;
-}
 AIR
 cat > air_load_store.air <<'AIR'
 air 3
@@ -27,12 +26,11 @@ block 0
 ret 3
 AIR
 cat > air_ordered_lt.air <<'AIR'
-air 2
-.func .pred f(.f32 %a, .f32 %b) {
+air 3
+fn f bool f32 %a f32 %b
     .reg .pred %out;
     setp.lt.f32 %out, %a, %b;
     ret %out;
-}
 AIR
 cat > air_round.air <<'AIR'
 air 3

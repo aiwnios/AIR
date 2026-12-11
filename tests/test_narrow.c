@@ -27,10 +27,12 @@ static AirMachineCode compile(const char *text, AirTarget target) {
 }
 
 static void register_parity(const char *suffix, AirType type, AirOp op) {
-  char text[320];
-  int n=snprintf(text,sizeof text,"air 2\n.func %s f(%s %%a, %s %%b) {\n"
-                 ".reg %s %%sum;\nadd%s %%sum, %%a, %%b;\nret %%sum;\n}\n",
-                 suffix,suffix,suffix,suffix,suffix);
+  char text[320], spelling[8];
+  (void)snprintf(spelling,sizeof spelling,"%s",suffix+1);
+  if (spelling[0]=='s') spelling[0]='i';
+  int n=snprintf(text,sizeof text,"air 3\nfn f %s %s %%a %s %%b\n"
+                 ".reg %s %%sum;\nadd%s %%sum, %%a, %%b;\nret %%sum;\n",
+                 spelling,spelling,spelling,suffix,suffix);
   assert(n>0 && (size_t)n<sizeof text);
   AirTextProgram *p=parse(text);
   AirFunction *read=air_text_function(p);
@@ -376,7 +378,7 @@ int main(void) {
   register_parity(".s32",AIR_I32,AIR_ADD); register_parity(".u32",AIR_U32,AIR_ADD);
   register_parity(".s64",AIR_I64,AIR_ADD); register_parity(".u64",AIR_U64,AIR_ADD);
   register_parity(".f32",AIR_F32,AIR_FADD); register_parity(".f64",AIR_F64,AIR_FADD);
-  const char *too_big="air 2\n.func .u8 f() {\nret 256;\n}\n";
+  const char *too_big="air 3\nfn f u8\nret 256;\n";
   assert(!air_text_parse(too_big,strlen(too_big),NULL));
   const char *mixed="air 3\nfn f i8 i8\nblock 0\n0 = arg i8 0 0 0 0 0\n"
     "1 = imm i8 0 0 0 0 1\n2 = add i8 0 1 0 0 0\nret 2\n";

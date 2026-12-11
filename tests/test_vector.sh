@@ -26,11 +26,10 @@ if "$airc" emit "$target" bad.air bad.bin > bad.log 2>&1 || [ -e bad.bin ]; then
   exit 1
 fi
 cat > register.air <<'AIR'
-air 2
-.func .u64 f(.u64 %d, .u64 %a, .u64 %b) {
+air 3
+fn f u64 u64 %d u64 %a u64 %b
     xor.v128.mem %d, %a, %b;
     ret %d;
-}
 AIR
 "$airc" emit "$target" register.air register.bin
 printf '.text\n.balign 16\n.globl op_text\nop_text:\n.incbin "register.bin"\n' >> funcs.S

@@ -30,8 +30,8 @@ try {
   // inside the loop, and an external entry into its body (dispatcher
   // fallback). All terminate, so compare against the same JS oracle.
   for (const alternateEntry of [false,true]) {
-    const run=emit(`air 2
-.func .s64 f(.s64 %n, .s64 %mode) {
+    const run=emit(`air 3
+fn f i64 i64 %n i64 %mode
   .reg .s64 %sum, %odd;
   .reg .pred %p;
   mov.s64 %sum, 0;
@@ -57,7 +57,6 @@ skip:
   sub.s64 %sum, %sum, 99;
 done:
   ret %sum;
-}
 `).run;
     for (let n=-4;n<72;n++) for (const mode of [1,2]) {
       let x=n,sum=0;
@@ -75,8 +74,8 @@ done:
   // With the latch at the very end the loop has no fallthrough; the Wasm
   // validator still needs a bottom-typed function tail. A self-edge uses
   // the loop label directly, even when the previous block is a return.
-  const finalLoop=emit(`air 2
-.func .s64 f(.s64 %n) {
+  const finalLoop=emit(`air 3
+fn f i64 i64 %n
   .reg .pred %p;
 loop:
   setp.le.s64 %p, %n, 0;
@@ -85,11 +84,11 @@ loop:
 again:
   sub.s64 %n, %n, 2;
   bra loop;
-}`).run;
+`).run;
   for (let x=0n;x<90n;x++) assert.equal(finalLoop(x),-(x%2n));
   // Forward branches cross multiple nested labels and rejoin once.
-  const forward = emit(`air 2
-.func .u64 forward(.u64 %x, .u64 %y) {
+  const forward = emit(`air 3
+fn forward u64 u64 %x u64 %y
   .reg .u64 %r;
   .reg .pred %p;
   setp.eq.u64 %p, %x, 0;
@@ -105,17 +104,15 @@ zero:
   mov.u64 %r, 11;
 finish:
   ret %r;
-}
 `).run;
   for (const x of [0n, 1n, 0x100000000n, -1n])
     for (const y of [0n, 1n, 0x100000000n])
       assert.equal(forward(x, y), x === 0n ? 11n : y === 0n ? 22n : 33n);
-  const narrow = emit(`air 2
-.func .s8 f(.s8 %x, .s8 %y) {
+  const narrow = emit(`air 3
+fn f i8 i8 %x i8 %y
   .reg .s8 %sum;
   add.s8 %sum, %x, %y;
   ret %sum;
-}
 `).run;
   for (let x = -128; x <= 127; x++) for (let y = -128; y <= 127; y++)
     assert.equal(narrow(BigInt(x), BigInt(y)), BigInt.asIntN(8, BigInt(x + y)));
