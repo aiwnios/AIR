@@ -37,6 +37,8 @@ typedef struct {
   unsigned returns_void; /* Emit JVM V; AIR_RET's integer operand is a dummy. */
   const AirJvmBinding *addresses; /* data/short address value -> import array index */
   size_t naddresses;
+  const AirJvmBinding *blobs; /* AIR_DATA_ADDR value -> module blob index */
+  size_t nblobs;
 } AirJvmMethod;
 typedef struct { const char *name; uint64_t initial; } AirJvmGlobal;
 
@@ -86,6 +88,22 @@ int air_compile_jvm_module_linked(const char *class_name,
                                   const AirJvmImport *imports, size_t nimports,
                                   int native_memory, AirMachineCode *code,
                                   AirCompileError *error);
+typedef struct { const uint8_t *bytes; size_t size; unsigned alignment; } AirJvmBlob;
+
+/* Each explicitly bound blob becomes independent native storage for this
+ * Java class (including its class loader). AIR copies bytes into the classfile;
+ * addresses are created lazily by air.runtime.ModuleBlobs, not by the compiler.
+ * Requires native-memory opt-in. The caller must keep the generated Class
+ * reachable until every user of its escaped raw addresses has stopped.
+ * AIR_DATA_ADDR's byte addend must identify a byte of the bound blob. */
+int air_compile_jvm_module_with_data(const char *class_name,
+                                     const AirJvmMethod *methods, size_t nmethods,
+                                     const AirJvmGlobal *globals, size_t nglobals,
+                                     const unsigned *initializers, size_t ninitializers,
+                                     const AirJvmImport *imports, size_t nimports,
+                                     const AirJvmBlob *blobs, size_t nblobs,
+                                     int native_memory, AirMachineCode *code,
+                                     AirCompileError *error);
 #ifdef __cplusplus
 }
 #endif

@@ -160,3 +160,14 @@ adds the byte addend of `AIR_DATA_ADDR`, if present.
 `AIR_SHORT_ADDR` has no addend. These bindings can't overlap scalar-global
 or symbolic-callee bindings. The provider and its host own the memory and
 must keep it live and in bounds until generated code stops using it.
+
+For a native-memory JVM module with embedded bytes, use
+`air_compile_jvm_module_with_data` and bind each `AIR_DATA_ADDR` value to a
+blob table index. The classfile owns the bytes; compile and runtime do not
+depend on the compiler's input pointers. Blobs allocate lazily, preserve
+alignment, and remain distinct by index and defining class loader. An index
+keeps one mutable address throughout the class lifetime. Keep the generated
+`Class` reachable until every escaped raw pointer is unused. Include
+`air.runtime.ModuleBlobs`, `StaticData`, and `NativeMemory` in the Java
+runtime. Individual blobs must be 1–32,767 bytes, with power-of-two alignment
+up to 64; the sum of padded blob extents must fit within 64 MiB.
