@@ -94,6 +94,17 @@ public final class NativeMemory {
         return bitOpImpl(addr, bit, mode, 0, 0);
     }
 
+    /** Copy packed HolyC words out of the emitter's live private frame.
+     * The caller may retain the array after the generated method returns. */
+    public static long[] copyFrameArgs(long count, long argv, long base, long size) {
+        if (count < 0 || count > 256 || size < 0 || count * 8 > size ||
+                Long.compareUnsigned(argv - base, size - count * 8) > 0)
+            throw new IndexOutOfBoundsException("Packed JVM arguments exceed the private frame");
+        long[] words = new long[(int)count];
+        for (int i = 0; i < words.length; i++) words[i] = load(argv + i*8L, 8);
+        return words;
+    }
+
     /** Same operation with an emitter-owned private frame's checked extent. */
     public static long bitOpFrame(long addr, long bit, int mode, long frame, long bytes) {
         if (bytes <= 0) throw new IllegalArgumentException("Invalid JVM bit operation frame");

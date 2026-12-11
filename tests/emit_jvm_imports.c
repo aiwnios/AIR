@@ -96,7 +96,7 @@ int main(void) {
   changed[2].method_name="missing";
   emit("Missing","Missing.class",changed); /* JVM resolution requires a matching host method. */
   changed[2]=imports[2];
-  const char *invalid[]={"(JJ)","(JV)J","(JJ)Vfoo","([J)J","(I)J","(Ljava/lang/Long;)J",NULL};
+  const char *invalid[]={"(JJ)","(JV)J","(JJ)Vfoo","([I)J","(I)J","(Ljava/lang/Long;)J",NULL};
   for (size_t i=0;i<COUNT(invalid);i++) {
     changed[0].descriptor=invalid[i];
     rejected(changed,start,"descriptor");
