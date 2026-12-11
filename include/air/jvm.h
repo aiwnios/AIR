@@ -35,6 +35,8 @@ typedef struct {
   const AirJvmBinding *globals; /* zero-offset data/short address value -> global index */
   size_t nglobals;
   unsigned returns_void; /* Emit JVM V; AIR_RET's integer operand is a dummy. */
+  const AirJvmBinding *addresses; /* data/short address value -> import array index */
+  size_t naddresses;
 } AirJvmMethod;
 typedef struct { const char *name; uint64_t initial; } AirJvmGlobal;
 
@@ -71,8 +73,12 @@ typedef struct {
 /* Like air_compile_jvm_module_init, with explicitly trusted Java static
  * imports. Call binding indices first select local methods, then imports:
  * index nmethods+i names imports[i]. Initializers still select only local
- * methods. Import classes are resolved by the JVM, not by AIR; no reflection
- * or host address lookup is emitted. Inputs are borrowed. */
+ * methods. With native_memory, addresses[] can bind data/short address values
+ * to ()J imports. Those indices are relative to imports[], without the local
+ * method count. The import supplies a live native base address and the host
+ * owns its bounds and lifetime. AIR_DATA_ADDR adds its byte addend to that base.
+ * Import classes are resolved by the JVM, not by AIR; no reflection or host
+ * address lookup is emitted. Inputs are borrowed. */
 int air_compile_jvm_module_linked(const char *class_name,
                                   const AirJvmMethod *methods, size_t nmethods,
                                   const AirJvmGlobal *globals, size_t nglobals,
