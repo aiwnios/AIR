@@ -205,6 +205,22 @@ py_test(
 )
 
 cc_binary(
+    name = "air_emit_jvm_packed_args",
+    srcs = ["tests/emit_jvm_packed_args.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_packed_args_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_packed_args.py"],
+    main = "tests/test_jvm_packed_args.py",
+    args = ["$(rootpath :air_emit_jvm_packed_args)"],
+    data = [":air_emit_jvm_packed_args", "tests/PackedArgsOracle.java", "runtime/java/air/runtime/NativeMemory.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+cc_binary(
     name = "air_emit_jvm_imports",
     srcs = ["tests/emit_jvm_imports.c"],
     deps = [":air"],

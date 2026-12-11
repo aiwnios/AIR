@@ -58,7 +58,7 @@ typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
                F_BITS, D_BITS, TRAP_INIT, DIV_INIT, MEM_LOAD, MEM_STORE,
                MEM_ALLOC, MEM_FREE, MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
                MEM_BITOP, FRAME_BITOP, FRAME_FAIL, NATIVE_CALL, MANAGED_CALL,
-               SEGMENT_LOAD, MODULE_BLOB, HELPER_COUNT } Helper;
+               SEGMENT_LOAD, MODULE_BLOB, PACK_FRAME_ARGS, HELPER_COUNT } Helper;
 static const struct { const char *owner, *name, *desc; } helpers[] = {
   [DIVU]={"java/lang/Long","divideUnsigned","(JJ)J"},
   [REMU]={"java/lang/Long","remainderUnsigned","(JJ)J"},
@@ -83,13 +83,14 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [VEC_MEM]={"air/runtime/NativeMemory","vectorBits","(JJJI)J"},
   [MEM_BITOP]={"air/runtime/NativeMemory","bitOp","(JJI)J"},
   [FRAME_BITOP]={"air/runtime/NativeMemory","bitOpFrame","(JJIJJ)J"},
+  [PACK_FRAME_ARGS]={"air/runtime/NativeMemory","copyFrameArgs","(JJJJ)[J"},
   [FRAME_FAIL]={"java/lang/IndexOutOfBoundsException","<init>","()V"},
   [NATIVE_CALL]={"air/runtime/NativeCalls","invoke","(J[JLjava/lang/String;)J"},
   [MANAGED_CALL]={"air/runtime/NativeCalls","invokeManaged","(J[JLjava/lang/String;)J"}
 };
 typedef struct { unsigned pos, block; } Fixup;
 typedef struct {
-  unsigned name, sig, ref, arg_slots, result_kind;
+  unsigned name, sig, ref, arg_slots, result_kind, packed;
   char desc[259];
 } MethodRef;
 typedef struct { unsigned name, ref; } GlobalRef;
@@ -353,9 +354,25 @@ static const char *emit_module_call(Jvm *j,const AirValue *v,unsigned binding) {
   const AirFunction *f=j->f;
   const AirCall *call=&f->calls[v->aux];
   const MethodRef *target=&j->module_targets[binding-1];
-  unsigned argc=(unsigned)strlen(target->desc)-3;
-  if (call->is_vararg || call->has_vargc_val || call->vargc_imm ||
-      call->nargs!=argc || kind(v->type)!=(target->result_kind==J_VOID?J_LONG:target->result_kind) ||
+  // The final [J of a trusted managed import is a checked value-copy of
+  // the actual HolyC (argc, argv) pair; it never exposes our private frame.
+  unsigned argc=(unsigned)strlen(target->desc)-3-(target->packed?2:0);
+  if (target->packed) {
+    if (!call->is_vararg || call->nargs!=argc+2 || !j->frame_ref)
+      return "packed JVM import requires a private argument vector";
+    unsigned count=f->call_args[call->arg_start+argc].val;
+    unsigned ptr=f->call_args[call->arg_start+argc+1].val;
+    if ((call->has_vargc_val && call->vargc_val!=count) ||
+        (!call->has_vargc_val && (f->v[count].op!=AIR_IMM ||
+         f->v[count].imm!=(uint64_t)call->vargc_imm || call->vargc_imm<0 || call->vargc_imm>256)))
+      return "packed JVM import count disagrees with AIR vararg metadata";
+    if (f->call_args[call->arg_start+argc].is_f64 || f->call_args[call->arg_start+argc+1].is_f64 ||
+        air_int_width(f->v[count].type)!=64 || air_int_width(f->v[ptr].type)!=64 ||
+        j->frame_ref[count] || !j->frame_ref[ptr] || j->slots[count]==UINT_MAX || j->slots[ptr]==UINT_MAX)
+      return "packed JVM import requires an integer count and a private argv address";
+  } else if (call->is_vararg || call->has_vargc_val || call->vargc_imm || call->nargs!=argc)
+    return "incompatible JVM module call signature";
+  if (kind(v->type)!=(target->result_kind==J_VOID?J_LONG:target->result_kind) ||
       !!call->ret_f64!=air_is_float_type(v->type))
     return "incompatible JVM module call signature";
   for (unsigned n=0;n<argc;n++) {
@@ -365,6 +382,14 @@ static const char *emit_module_call(Jvm *j,const AirValue *v,unsigned binding) {
         !!arg->is_f64!=air_is_float_type(t) || j->slots[arg->val]==UINT_MAX)
       return "incompatible JVM module call argument";
     get(j,arg->val);
+  }
+  if (target->packed) {
+    get(j,f->call_args[call->arg_start+argc].val);
+    get(j,f->call_args[call->arg_start+argc+1].val);
+    local(j,J_LONG,j->frame_low_slot,0);
+    constant(j,J_LONG,j->frame_size);
+    invoke(j,PACK_FRAME_ARGS);
+    if (target->arg_slots+7>j->max_stack) j->max_stack=target->arg_slots+7;
   }
   if (target->arg_slots>j->max_stack) j->max_stack=target->arg_slots;
   ins2(j,INVOKESTATIC,target->ref);
@@ -764,7 +789,9 @@ static const char *frame_validate(Jvm *j,unsigned *line) {
       const AirCall *call=&f->calls[v->aux];
       if (!call->is_short && j->frame_ref[v->a]) return escape;
       for (unsigned n=0;n<call->nargs;n++)
-        if (j->frame_ref[f->call_args[call->arg_start+n].val]) return escape;
+        if (j->frame_ref[f->call_args[call->arg_start+n].val] &&
+            !(n+1==call->nargs && call->is_vararg && j->call_binding && j->call_binding[i] &&
+              j->module_targets[j->call_binding[i]-1].packed)) return escape;
     }
     if (!ap && !bp && !cp) continue;
     switch (v->op) {
@@ -852,6 +879,11 @@ static int import_signature(const char *desc,MethodRef *target) {
   size_t end=1;
   for (;desc[end]!=')';end++) {
     unsigned kind=(unsigned)desc[end];
+    if (kind=='[' && desc[end+1]=='J' && desc[end+2]==')') {
+      target->packed=1; ++end;
+      if (++target->arg_slots>255) return 0;
+      continue;
+    }
     if (kind!=J_LONG && kind!=J_FLOAT && kind!=J_DOUBLE) return 0;
     target->arg_slots+=kind==J_FLOAT?1:2;
     if (target->arg_slots>255) return 0;
@@ -859,6 +891,7 @@ static int import_signature(const char *desc,MethodRef *target) {
   unsigned rt=(unsigned)desc[end+1];
   if ((rt!=J_VOID && rt!=J_LONG && rt!=J_FLOAT && rt!=J_DOUBLE) || desc[end+2])
     return 0;
+  if (end+3>sizeof target->desc) return 0;
   target->result_kind=rt;
   memcpy(target->desc,desc,end+3);
   return 1;
@@ -1232,6 +1265,7 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
       why="invalid JVM import class or method name"; goto done;
     }
     if (!import_signature(imp->descriptor,target)) { why="invalid JVM import descriptor"; goto done; }
+    if (target->packed && !native_memory) { why="packed argv requires native-memory opt-in"; goto done; }
     unsigned owner=cls(&j,imp->class_name);
     target->name=utf(&j,imp->method_name);
     target->sig=utf(&j,target->desc);

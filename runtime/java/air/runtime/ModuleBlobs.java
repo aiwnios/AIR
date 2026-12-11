@@ -43,6 +43,19 @@ public final class ModuleBlobs {
             return address;
         }
 
+        synchronized byte[] readBytes(long address, int size) {
+            if (size < 0) throw new IllegalArgumentException("Invalid blob copy length");
+            for (Entry entry : values.values()) {
+                long offset = address - entry.address;
+                if (Long.compareUnsigned(offset, entry.size) >= 0) continue;
+                if (size > entry.size - (int)offset) throw new IndexOutOfBoundsException("Copy exceeds AIR blob");
+                byte[] result = new byte[size];
+                for (int i = 0; i < size; i++) result[i] = (byte)NativeMemory.load(address+i, 1);
+                return result;
+            }
+            return null;
+        }
+
         synchronized byte[] readCString(long address) {
             for (Entry entry : values.values()) {
                 long offset = address - entry.address;
@@ -64,6 +77,15 @@ public final class ModuleBlobs {
     public static long address(Class<?> owner, int index, String hex, int alignment) {
         try {
             return states.get(owner).address(index, hex, alignment);
+        } finally {
+            Reference.reachabilityFence(owner);
+        }
+    }
+
+    /** Copy exactly size bytes, including embedded NULs, from this owner's live blob. */
+    public static byte[] readBytes(Class<?> owner, long address, int size) {
+        try {
+            return states.get(owner).readBytes(address, size);
         } finally {
             Reference.reachabilityFence(owner);
         }

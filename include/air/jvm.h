@@ -74,7 +74,7 @@ int air_compile_jvm_module_init(const char *class_name,
 typedef struct {
   const char *class_name;  /* External JVM class, slash-separated internal name. */
   const char *method_name; /* Accessible static method of that class. */
-  const char *descriptor;  /* J, F or D arguments; J, F, D or V result. */
+  const char *descriptor;  /* J/F/D arguments; optional final [J copies a private packed argv. J/F/D/V result. */
 } AirJvmImport;
 
 /* Like air_compile_jvm_module_init, with explicitly trusted Java static
