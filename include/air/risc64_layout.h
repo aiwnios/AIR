@@ -278,14 +278,18 @@ static int risc_allocate(RiscLayout *l) {
   AirAllocation *a = l->a;
   /* Disjoint from argument, return, and code-selection scratch registers. */
   static const unsigned arm_pool[] = {8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
-  /* t0/t1 are call-clobbered. s10/s11 are outside the frame-promotion
-   * registers (s2..s9), so only their actual use needs ABI saves. */
-  static const unsigned rv_pool[] = {5, 6, 26, 27};
+  /* t0/t1 are dedicated temporaries. Borrow a6/a7 only when the ABI
+   * signature leaves them free; never trust them during call argument setup.
+   * s10/s11 do not overlap the s2..s9 frame-promotion bank. */
+  unsigned rv_pool[6] = {5, 6}, nrv = 2;
+  if (l->s->rv && AIR_RV64_SSA_REGS == 4 && !f->nasms) {
+    if (!f->is_vararg && f->argc <= 6) rv_pool[nrv++] = 16;
+    if (!f->is_vararg && f->argc <= 7) rv_pool[nrv++] = 17;
+    rv_pool[nrv++] = 26;
+    rv_pool[nrv++] = 27;
+  }
   const unsigned *pool = l->s->rv ? rv_pool : arm_pool;
-  unsigned nregs = l->s->rv ? AIR_RV64_SSA_REGS
-                            : sizeof arm_pool / sizeof *arm_pool;
-  /* The raw-asm clobber list is not modeled. Preserve its old allocation. */
-  if (l->s->rv && f->nasms) nregs = 2;
+  unsigned nregs = l->s->rv ? nrv : sizeof arm_pool / sizeof *arm_pool;
   unsigned out = 0;
   a->slots = 0;
   for (unsigned c = 0; c < f->ncalls; c++) {
@@ -315,22 +319,33 @@ static int risc_allocate(RiscLayout *l) {
       if (a->spill[i] == AIR_FRAME_FOLDED || a->spill[i] == AIR_MSUB_FUSED ||
           a->spill[i] == AIR_CMP_JNZ_FUSED ||
           a->last[i] <= i + 1 || f->v[i].op == AIR_IMM) continue;
-      if (a->last[i] <= barrier + 1) {
-        if (f->v[i].type == AIR_F64) {
-          for (unsigned r = 0; r < sizeof fp_busy / sizeof *fp_busy; r++) {
-            if (fp_busy[r] > i + 1) continue;
-            a->reg[i] = (l->s->rv ? 0 : 16) + (int)r;
-            fp_busy[r] = a->last[i];
-            break;
-          }
-        } else for (unsigned r = 0; r < nregs; r++) {
+      int call_local = a->last[i] <= barrier + 1;
+      if (f->v[i].type == AIR_F64) {
+        if (call_local) for (unsigned r = 0; r < sizeof fp_busy / sizeof *fp_busy; r++) {
+          if (fp_busy[r] > i + 1) continue;
+          a->reg[i] = (l->s->rv ? 0 : 16) + (int)r;
+          fp_busy[r] = a->last[i];
+          break;
+        }
+      } else if (call_local || (l->rv_ssa_saved_mask && !f->bc_fail_fn)) {
+        for (unsigned r = 0; r < nregs; r++) {
           if (busy[r] > i + 1) continue;
           unsigned reg = pool[r];
           if (risc_pinned(f, reg) || reg == l->t0 || reg == l->t1 ||
               reg == l->t2 || reg == l->t3 || reg == l->tmp) continue;
+          if (l->s->rv) {
+            /* The call may fill outgoing a6/a7 before reading this operand
+             * (including an indirect target). Equality is unsafe here. */
+            if ((reg == 16 || reg == 17) && barrier < b->end &&
+                a->last[i] >= barrier + 1) continue;
+            /* Do not pay a new prologue/epilogue pair for a one-use spill.
+             * Once nonvolatile registers are already saved, reuse them even
+             * across multiple calls. Raw assembly disables this bank above. */
+            if (!call_local && (reg < 26 ||
+                !(l->rv_ssa_saved_mask & (1u << (reg - 26))))) continue;
+            if (reg >= 26) l->rv_ssa_saved_mask |= 1u << (reg - 26);
+          }
           a->reg[i] = (int)reg;
-          if (l->s->rv && reg >= 26)
-            l->rv_ssa_saved_mask |= 1u << (reg - 26);
           busy[r] = a->last[i];
           break;
         }
