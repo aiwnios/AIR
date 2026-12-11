@@ -152,3 +152,19 @@ cc_test(
     srcs = ["tests/test_arm_index.c"],
     deps = [":air"],
 )
+
+cc_test(
+    name = "x64_call_home_test",
+    size = "small",
+    srcs = ["tests/test_x64_call_home.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "rv64_ssa_pool_test",
+    size = "small",
+    srcs = ["tests/test_rv64_ssa_pool.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:riscv64"],
+    deps = [":headers"],
+)
