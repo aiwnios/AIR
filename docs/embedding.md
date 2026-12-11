@@ -19,7 +19,8 @@ call `air_text_parse(source, length, &error)`. It returns an owned program;
 `air_text_function(program)` borrows the lowered `AirFunction` until
 `air_text_free(program)`. Pass it directly to the compiler or inspect the
 IR first. The parser takes a byte buffer, doesn't keep it, and has no file
-I/O. `airc` is a thin caller of this same API.
+I/O. `air_text_name(program)` borrows the declared name for the same lifetime.
+`airc` is a thin caller of this same API.
 
 AIR stores SSA values local to their block. Cross-block values go through
 virtual slots. `air_compile` borrows arrays and optimizes them in place
@@ -69,3 +70,21 @@ executable memory. For host relocations or lower-level control over the
 passes, use the headers directly (`AIR::headers` or `@air//:headers`).
 Use one layout family per translation unit. The host owns symbol resolution,
 address fixups, debug metadata, memory protection and code publication.
+
+
+## JVM class files
+
+Include `<air/jvm.h>` and pass the function, a class name, a method name, an
+empty `AirMachineCode`, and an optional `AirCompileError` to
+`air_compile_jvm`. The emitter borrows the IR without modifying it. On
+success the buffer owns a complete class file; release it with
+`air_machine_code_dispose`. Use a slash-separated internal class name such
+as `example/math/Sum` for a named Java package. The CLI instead uses the
+output basename and the default package. No JDK is required to build the
+compiler or emit a class, and there is no native relocation sidecar.
+
+The C ABI flags distinguish float from integer, not `f32` from `f64`.
+The emitter therefore needs a typed `AIR_ARG` for each float parameter
+and a typed return for a float result. It rejects ambiguous signatures
+instead of guessing precision. Named parameters in text assembly produce
+an `AIR_ARG` even if their value is never used.

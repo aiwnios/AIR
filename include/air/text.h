@@ -29,6 +29,8 @@ AirTextProgram *air_text_parse(const char *source, size_t size, AirTextError *er
  * in-place compilation or air_compile_copy to preserve it. AIR passes may
  * mutate its arrays; the program still owns them. */
 AirFunction *air_text_function(AirTextProgram *program);
+/* Borrow the function name from the fn declaration for the same lifetime. */
+const char *air_text_name(const AirTextProgram *program);
 void air_text_free(AirTextProgram *program);
 
 #ifdef __cplusplus

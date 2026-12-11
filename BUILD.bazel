@@ -1,4 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("@rules_python//python:defs.bzl", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -94,6 +95,17 @@ cc_binary(
     name = "airc",
     srcs = ["tools/airc.c"],
     deps = [":air"],
+)
+
+# The host JDK is needed only for this execution/oracle test, not to emit classes.
+py_test(
+    name = "air_jvm_test",
+    size = "medium",
+    srcs = ["tests/test_jvm.py"],
+    main = "tests/test_jvm.py",
+    args = ["$(rootpath :airc)"],
+    data = [":airc", "tests/JvmOracle.java"],
+    tags = ["manual", "requires-jdk"],
 )
 
 cc_test(

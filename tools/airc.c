@@ -1,10 +1,86 @@
 /* CLI driver: file I/O and target selection only. */
 #include "air/air.h"
 #include "air/text.h"
+#include "air/jvm.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+static const char *path_basename(const char *path) {
+  const char *base = path;
+  for (; *path; path++) {
+    if (*path == '/'
+#ifdef _WIN32
+        || *path == '\\'
+#endif
+    ) base = path + 1;
+  }
+  return base;
+}
+
+/* A path selects the directory; only its basename names the class. */
+static char *jvm_class_name(const char *path) {
+  const char *base = path_basename(path);
+  size_t len = strlen(base);
+  if (len <= 6 || strcmp(base + len - 6, ".class")) return NULL;
+  len -= 6;
+  for (size_t i=0; i<len; i++) {
+    char c = base[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+          c == '_' || c == '$' || (i && c >= '0' && c <= '9'))) return NULL;
+  }
+  char *name = malloc(len + 1);
+  if (name) { memcpy(name, base, len); name[len] = 0; }
+  return name;
+}
+
+/* Publish only a fully written class, never replacing an existing file.
+ * The temporary file lives in the same directory as the destination. */
+static int write_class_file(const char *path, const AirMachineCode *code) {
+  size_t dirlen = (size_t)(path_basename(path) - path);
+  char *tmp = malloc(dirlen + 64);
+  if (!tmp) { errno = ENOMEM; return 0; }
+  memcpy(tmp, path, dirlen);
+#ifdef _WIN32
+  long pid = (long)_getpid();
+#else
+  long pid = (long)getpid();
+#endif
+  FILE *out = NULL;
+  for (unsigned n=0; n<256; n++) {
+    snprintf(tmp + dirlen, 64, ".airc-%ld-%u.tmp", pid, n);
+    out = fopen(tmp, "wbx");
+    if (out || errno != EEXIST) break;
+  }
+  int ok = 0;
+  if (out) {
+    ok = fwrite(code->bytes, 1, code->size, out) == code->size;
+    int err = ok ? 0 : errno;
+    if (fclose(out) && ok) { err = errno; ok = 0; }
+    if (ok) {
+#ifdef _WIN32
+      /* Windows CRT rename refuses an existing destination. */
+      ok = rename(tmp, path) == 0;
+#else
+      ok = link(tmp, path) == 0;
+#endif
+      if (!ok) err = errno;
+    }
+#ifdef _WIN32
+    if (!ok)
+#endif
+      remove(tmp);
+    if (!ok) errno = err;
+  }
+  free(tmp);
+  return ok;
+}
 
 static char *read_source(FILE *in, size_t *size) {
   size_t cap = 4096;
@@ -51,12 +127,17 @@ int main(int argc, char **argv) {
   if (!check && !emit && !emit_reloc) {
     fputs("usage: airc opcodes\n"
           "       airc check INPUT\n"
-          "       airc emit {x64-sysv|x64-win64|aarch64|rv64|wasm64|wasm32|wasm64-aux} INPUT OUTPUT\n"
+          "       airc emit {x64-sysv|x64-win64|aarch64|rv64|wasm64|wasm32|wasm64-aux|jvm} INPUT OUTPUT\n"
           "       airc emit-reloc TARGET INPUT OUTPUT RELOCS\n",stderr);
     return 2;
   }
   unsigned t = 0;
-  if (!check) {
+  int jvm = !check && !strcmp(argv[2], "jvm");
+  if (jvm && emit_reloc) {
+    fputs("airc: JVM classes have no relocation sidecar; use emit jvm\n",stderr);
+    return 2;
+  }
+  if (!check && !jvm) {
     while (t < AIR_ARRAY_COUNT(targets) && strcmp(argv[2],targets[t])) t++;
     if (t == AIR_ARRAY_COUNT(targets)) {
       fprintf(stderr,"airc: unknown target '%s'\n",argv[2]);
@@ -86,13 +167,34 @@ int main(int argc, char **argv) {
   AirMachineCode code = {0};
   AirRelocs relocs = {0};
   AirCompileError diagnostic = {0};
-  int compiled = air_compile_detailed((AirTarget)t,air_text_function(p),&code,&relocs,&diagnostic);
+  int compiled;
+  const char *target = argv[2];
+  if (jvm) {
+    errno = 0;
+    char *class_name = jvm_class_name(argv[4]);
+    if (!class_name) {
+      if (errno == ENOMEM) perror("airc");
+      else fprintf(stderr,"airc: JVM output needs an ASCII class name followed by .class: %s\n",argv[4]);
+      air_text_free(p);
+      return 1;
+    }
+    compiled = air_compile_jvm(air_text_function(p),class_name,air_text_name(p),&code,&diagnostic);
+    free(class_name);
+  } else {
+    compiled = air_compile_detailed((AirTarget)t,air_text_function(p),&code,&relocs,&diagnostic);
+  }
   air_text_free(p);
   if (!compiled) {
     const char *message=diagnostic.message ? diagnostic.message : "code generation failed";
-    if (diagnostic.line) fprintf(stderr,"%s:%u: %s (%s)\n",path,diagnostic.line,message,targets[t]);
-    else fprintf(stderr,"airc: %s (%s)\n",message,targets[t]);
+    if (diagnostic.line) fprintf(stderr,"%s:%u: %s (%s)\n",path,diagnostic.line,message,target);
+    else fprintf(stderr,"airc: %s (%s)\n",message,target);
     return 1;
+  }
+  if (jvm) {
+    int ok = write_class_file(argv[4],&code);
+    if (!ok) fprintf(stderr,"airc: cannot write %s: %s\n",argv[4],strerror(errno));
+    air_machine_code_dispose(&code);
+    return !ok;
   }
   if (!emit_reloc && relocs.count) {
     fputs("airc: unresolved relocations; use emit-reloc\n",stderr);

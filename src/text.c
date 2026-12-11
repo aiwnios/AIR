@@ -12,6 +12,7 @@ enum { MAX_LABELS = 256, MAX_SLOTS = 64, MAX_ARGS = 32 };
 enum { FULL_MAX_VALUES = 65536, FULL_MAX_BLOCKS = 4096 };
 typedef struct AirTextProgram {
   AirFunction f;
+  char *name;
   AirType params[MAX_ARGS], ret;
   unsigned line;
   int legacy_header, signature, sealed;
@@ -132,8 +133,13 @@ AirFunction *air_text_function(AirTextProgram *program) {
   return program ? &program->f : NULL;
 }
 
+const char *air_text_name(const AirTextProgram *program) {
+  return program ? program->name : NULL;
+}
+
 void air_text_free(AirTextProgram *program) {
   if (!program) return;
+  free(program->name);
   free(program->f.v);
   free(program->f.block);
   free(program->f.switches);

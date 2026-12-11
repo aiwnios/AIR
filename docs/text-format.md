@@ -3,7 +3,7 @@
 `airc` accepts one function per file. AIR 3 borrows
 typed registers, labels, and predicate-guarded branches from
 [PTX](https://docs.nvidia.com/cuda/parallel-thread-execution/#predicated-execution).
-This is AIR syntax, not CUDA PTX. It emits native machine code or WebAssembly. There are no GPU execution or memory-space semantics.
+This is AIR syntax, not CUDA PTX. AIR can emit native machine code, WebAssembly, or a JVM class for the supported scalar subset. There are no GPU execution or memory-space semantics.
 
 ```text
 fn sum i64 i64 %n

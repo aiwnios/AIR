@@ -1,0 +1,507 @@
+#include "air/jvm.h"
+#include "private.h"
+#include <string.h>
+
+/* Classfile version 49: the JVM infers verifier types at joins, so no
+ * StackMapTable is needed. Only regular Java 8 library methods are used.
+ * Between AIR instructions the JVM operand stack is empty. Variables occupy
+ * stable local slots; SSA temporaries reuse a fresh local area in each block. */
+enum {
+  J_LONG = 'J', J_FLOAT = 'F', J_DOUBLE = 'D',
+  NOP = 0x00, ICONST_M1 = 0x02, ICONST_0 = 0x03, LCONST_0 = 0x09,
+  FCONST_0 = 0x0b, DCONST_0 = 0x0e, BIPUSH = 0x10, SIPUSH = 0x11,
+  LDC_W = 0x13, LDC2_W = 0x14, LLOAD = 0x16, FLOAD = 0x17, DLOAD = 0x18,
+  LSTORE = 0x37, FSTORE = 0x38, DSTORE = 0x39, DUP = 0x59, DUP2 = 0x5c,
+  LADD = 0x61, FADD = 0x62, DADD = 0x63, LSUB = 0x65, DSUB = 0x67, LMUL = 0x69,
+  LDIV = 0x6d, LREM = 0x71, LNEG = 0x75, FNEG = 0x76, DNEG = 0x77,
+  LSHL = 0x79, LSHR = 0x7b, LUSHR = 0x7d, LAND = 0x7f, LOR = 0x81,
+  LXOR = 0x83, I2L = 0x85, L2I = 0x88, L2F = 0x89, L2D = 0x8a,
+  F2L = 0x8c, F2D = 0x8d, D2L = 0x8f, D2F = 0x90, I2B = 0x91,
+  I2S = 0x93, LCMP = 0x94, FCMPL = 0x95, FCMPG = 0x96,
+  DCMPL = 0x97, DCMPG = 0x98, IFEQ = 0x99, IFNE = 0x9a, IFLT = 0x9b,
+  IFGE = 0x9c, IFGT = 0x9d, IFLE = 0x9e, GOTO = 0xa7,
+  LRETURN = 0xad, FRETURN = 0xae, DRETURN = 0xaf, INVOKESPECIAL = 0xb7,
+  INVOKESTATIC = 0xb8, NEW = 0xbb, ATHROW = 0xbf, WIDE = 0xc4, GOTO_W = 0xc8
+};
+
+typedef struct {
+  uint8_t *p;
+  size_t n, cap, limit;
+  int bad;
+} Bytes;
+
+static void append(Bytes *b, const void *p, size_t n) {
+  if (b->bad || n > b->limit - b->n) { b->bad = 1; return; }
+  if (n > b->cap - b->n) {
+    size_t cap = b->cap ? 2*b->cap : 256;
+    if (cap < b->n+n) cap = b->n+n;
+    if (cap > b->limit) cap = b->limit;
+    void *q = realloc(b->p, cap);
+    if (!q) { b->bad = 1; return; }
+    b->p = q; b->cap = cap;
+  }
+  if (n) memcpy(b->p+b->n,p,n);
+  b->n += n;
+}
+static void u1(Bytes *b, unsigned v) { uint8_t p = (uint8_t)v; append(b,&p,1); }
+static void u2(Bytes *b, unsigned v) {
+  uint8_t p[] = {(uint8_t)(v>>8),(uint8_t)v}; append(b,p,sizeof p);
+}
+static void u4(Bytes *b, uint32_t v) { u2(b,v>>16); u2(b,v); }
+static unsigned kind(AirType t) { return t==AIR_F32 ? J_FLOAT : t==AIR_F64 ? J_DOUBLE : J_LONG; }
+
+typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
+               F_BITS, D_BITS, TRAP_INIT, DIV_INIT, HELPER_COUNT } Helper;
+static const struct { const char *owner, *name, *desc; } helpers[] = {
+  [DIVU]={"java/lang/Long","divideUnsigned","(JJ)J"},
+  [REMU]={"java/lang/Long","remainderUnsigned","(JJ)J"},
+  [CMPU]={"java/lang/Long","compareUnsigned","(JJ)I"},
+  [SQRT]={"java/lang/Math","sqrt","(D)D"},
+  [ABSF]={"java/lang/Math","abs","(F)F"}, [ABSD]={"java/lang/Math","abs","(D)D"},
+  [F_FROM_BITS]={"java/lang/Float","intBitsToFloat","(I)F"},
+  [D_FROM_BITS]={"java/lang/Double","longBitsToDouble","(J)D"},
+  [F_BITS]={"java/lang/Float","floatToRawIntBits","(F)I"},
+  [D_BITS]={"java/lang/Double","doubleToRawLongBits","(D)J"},
+  [TRAP_INIT]={"java/lang/IllegalStateException","<init>","()V"},
+  [DIV_INIT]={"java/lang/ArithmeticException","<init>","()V"}
+};
+typedef struct { unsigned pos, block; } Fixup;
+typedef struct {
+  Bytes cp, body;
+  unsigned cp_count, method[HELPER_COUNT], owner[HELPER_COUNT];
+  unsigned *slots, *var, *labels, args[255], argkind[255];
+  unsigned scratch, maxlocals;
+  Fixup *fix;
+  size_t nfix, fixcap;
+  const AirFunction *f;
+} Jvm;
+
+/* The second slot of a Long or Double constant is unusable by definition. */
+static unsigned pool(Jvm *j, unsigned tag) {
+  unsigned n = (tag==5 || tag==6) ? 2 : 1, index = j->cp_count;
+  if (n > 65535-index) { j->cp.bad=1; return 0; }
+  j->cp_count+=n; u1(&j->cp,tag); return index;
+}
+static unsigned utf(Jvm *j,const char *s) {
+  unsigned id=pool(j,1); size_t n=strlen(s);
+  if (!n || n>65535) { j->cp.bad=1; return 0; }
+  u2(&j->cp,(unsigned)n); append(&j->cp,s,n); return id;
+}
+static unsigned cls(Jvm *j,const char *name) {
+  unsigned name_id=utf(j,name), id=pool(j,7);
+  u2(&j->cp,name_id); return id;
+}
+static unsigned method(Jvm *j,Helper h) {
+  if (!j->method[h]) {
+    j->owner[h]=cls(j,helpers[h].owner);
+    unsigned n=utf(j,helpers[h].name), d=utf(j,helpers[h].desc), nt=pool(j,12);
+    u2(&j->cp,n); u2(&j->cp,d);
+    j->method[h]=pool(j,10); u2(&j->cp,j->owner[h]); u2(&j->cp,nt);
+  }
+  return j->method[h];
+}
+static void op(Jvm *j,unsigned byte) { u1(&j->body,byte); }
+static void ins2(Jvm *j,unsigned byte,unsigned arg) { op(j,byte); u2(&j->body,arg); }
+static void invoke(Jvm *j,Helper h) { ins2(j,INVOKESTATIC,method(j,h)); }
+static void raise_exception(Jvm *j,Helper h) {
+  unsigned init=method(j,h);
+  ins2(j,NEW,j->owner[h]); op(j,DUP); ins2(j,INVOKESPECIAL,init); op(j,ATHROW);
+}
+static void constant(Jvm *j,unsigned k,uint64_t bits) {
+  if (k==J_LONG && bits<=1) { op(j,LCONST_0+(unsigned)bits); return; }
+  if (k==J_LONG && (bits<=32767 || bits>=UINT64_MAX-32767)) {
+    if (bits==UINT64_MAX || bits<=5) op(j,(ICONST_0+(unsigned)bits)&255);
+    else if (bits<=127 || bits>=UINT64_MAX-127) { op(j,BIPUSH); op(j,(unsigned)bits); }
+    else ins2(j,SIPUSH,(unsigned)bits);
+    op(j,I2L); return;
+  }
+  unsigned id=pool(j,k==J_LONG?5:k==J_FLOAT?4:6);
+  if (k!=J_FLOAT) u4(&j->cp,(uint32_t)(bits>>32));
+  u4(&j->cp,(uint32_t)bits); ins2(j,k==J_FLOAT?LDC_W:LDC2_W,id);
+}
+static void local(Jvm *j,unsigned k,unsigned slot,int store) {
+  unsigned byte=(k==J_LONG?LLOAD:k==J_FLOAT?FLOAD:DLOAD)+(store ? LSTORE-LLOAD:0);
+  if (slot<=255) { op(j,byte); op(j,slot); }
+  else { op(j,WIDE); ins2(j,byte,slot); }
+}
+static void get(Jvm *j,unsigned id) { local(j,kind(j->f->v[id].type),j->slots[id],0); }
+static void extend(Jvm *j,unsigned width,int sign) {
+  if (!width || width>=64) return;
+  if (!sign) { constant(j,J_LONG,(UINT64_C(1)<<width)-1); op(j,LAND); }
+  else {
+    op(j,L2I);
+    if (width==8 || width==16) op(j,width==8?I2B:I2S);
+    op(j,I2L);
+  }
+}
+static void signed_get(Jvm *j,unsigned id) {
+  get(j,id); extend(j,air_int_width(j->f->v[id].type),1);
+}
+
+/* Intra-instruction branches are short forward jumps. Cross-block fixups
+ * always use goto_w, including conditional branches with an inverted guard. */
+static unsigned jump_short(Jvm *j,unsigned byte) {
+  unsigned pos=(unsigned)j->body.n; ins2(j,byte,0); return pos;
+}
+static void here(Jvm *j,unsigned pos) {
+  unsigned off=(unsigned)j->body.n-pos;
+  if (j->body.bad || off>32767 || pos+3>j->body.n) { j->body.bad=1; return; }
+  j->body.p[pos+1]=(uint8_t)(off>>8); j->body.p[pos+2]=(uint8_t)off;
+}
+static void go_block(Jvm *j,unsigned block) {
+  if (j->body.bad) return;
+  if (j->nfix==j->fixcap) {
+    size_t n=j->fixcap?2*j->fixcap:16;
+    Fixup *p=realloc(j->fix,n*sizeof *p);
+    if (!p) { j->body.bad=1; return; }
+    j->fix=p; j->fixcap=n;
+  }
+  j->fix[j->nfix++]=(Fixup){(unsigned)j->body.n,block};
+  op(j,GOTO_W); u4(&j->body,0);
+}
+static void boolean(Jvm *j,unsigned cc) {
+  unsigned yes=jump_short(j,cc); op(j,LCONST_0);
+  unsigned end=jump_short(j,GOTO); here(j,yes); op(j,LCONST_0+1); here(j,end);
+}
+static int identifier(const char *s,int internal) {
+  if (!s || !*s) return 0;
+  int first=1;
+  for (;*s;s++) {
+    unsigned char c=(unsigned char)*s;
+    if (internal && c=='/' && !first) { first=1; continue; }
+    if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_'||c=='$'||
+          (!first&&c>='0'&&c<='9'))) return 0;
+    first=0;
+  }
+  return !first;
+}
+
+static void half(Jvm *j,unsigned id,int high) {
+  get(j,id);
+  if (high) { op(j,BIPUSH); op(j,32); op(j,LUSHR); }
+  else extend(j,32,0);
+}
+static void high_half(Jvm *j) { op(j,BIPUSH); op(j,32); op(j,LUSHR); }
+
+/* Unsigned high product in four 32-bit limbs, without requiring Java 9
+ * Math.multiplyHigh. The cross-products are combined before they overflow. */
+static void umulhi(Jvm *j,unsigned a,unsigned b) {
+  half(j,a,0); half(j,b,0); op(j,LMUL); high_half(j);
+  half(j,a,1); half(j,b,0); op(j,LMUL); op(j,LADD);
+  local(j,J_LONG,j->scratch,1);                 /* t = x1*y0 + high(x0*y0) */
+  local(j,J_LONG,j->scratch,0); extend(j,32,0);
+  half(j,a,0); half(j,b,1); op(j,LMUL); op(j,LADD); high_half(j);
+  local(j,J_LONG,j->scratch,0); high_half(j); op(j,LADD);
+  half(j,a,1); half(j,b,1); op(j,LMUL); op(j,LADD);
+}
+
+/* Java's signed conversion is already round-to-nearest-even. When the sign
+ * bit is set, halve with a sticky low bit, then multiply by two exactly. */
+static void unsigned_to_float(Jvm *j,unsigned a,unsigned tk) {
+  unsigned cvt=tk==J_FLOAT?L2F:L2D;
+  get(j,a); op(j,LCONST_0); op(j,LCMP); unsigned small=jump_short(j,IFGE);
+  get(j,a); op(j,ICONST_0+1); op(j,LUSHR);
+  get(j,a); op(j,LCONST_0+1); op(j,LAND); op(j,LOR); op(j,cvt);
+  op(j,tk==J_FLOAT?DUP:DUP2);
+  op(j,tk==J_FLOAT?FADD:DADD);
+  unsigned end=jump_short(j,GOTO); here(j,small); get(j,a); op(j,cvt); here(j,end);
+}
+static void as_double(Jvm *j,unsigned a) {
+  get(j,a); if (kind(j->f->v[a].type)==J_FLOAT) op(j,F2D);
+}
+static void float_to_unsigned(Jvm *j,unsigned a) {
+  as_double(j,a); op(j,DCONST_0); op(j,DCMPL);
+  unsigned zero=jump_short(j,IFLT); /* includes unordered */
+  as_double(j,a); constant(j,J_DOUBLE,UINT64_C(0x43e0000000000000)); /* 2^63 */
+  op(j,DCMPL); unsigned small=jump_short(j,IFLT);
+  as_double(j,a); constant(j,J_DOUBLE,UINT64_C(0x43e0000000000000));
+  op(j,DSUB); op(j,D2L); constant(j,J_LONG,UINT64_C(1)<<63); op(j,LXOR);
+  unsigned end=jump_short(j,GOTO); here(j,zero); op(j,LCONST_0);
+  unsigned end2=jump_short(j,GOTO); here(j,small); as_double(j,a); op(j,D2L);
+  here(j,end); here(j,end2);
+}
+
+static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
+  const AirFunction *f=j->f;
+  unsigned a=v->a,b=v->b,c=v->c,tk=kind(v->type);
+  int arity=air_arity(v->op);
+  unsigned ak=arity>=1?kind(f->v[a].type):0, bk=arity>=2?kind(f->v[b].type):0;
+  static const char mismatch[]="inconsistent JVM operand or result type";
+  if ((arity>=1 && j->slots[a]==UINT_MAX) || (arity>=2 && j->slots[b]==UINT_MAX) ||
+      (arity>=3 && j->slots[c]==UINT_MAX)) return "JVM operand has no value";
+  /* Input ranges are checked by air_valid before reaching here. */
+  static const uint8_t intop[AIR_OP_COUNT]={
+    [AIR_ADD]=LADD,[AIR_SUB]=LSUB,[AIR_MUL]=LMUL,[AIR_AND]=LAND,
+    [AIR_OR]=LOR,[AIR_XOR]=LXOR,[AIR_SHL]=LSHL,[AIR_SHR]=LUSHR,[AIR_SAR]=LSHR
+  };
+  if (intop[v->op]) {
+    if (ak!=J_LONG || bk!=J_LONG || tk!=J_LONG) return mismatch;
+    if (v->op==AIR_SAR) signed_get(j,a); else get(j,a);
+    get(j,b);
+    if (v->op==AIR_SHL || v->op==AIR_SHR || v->op==AIR_SAR) op(j,L2I);
+    op(j,intop[v->op]);
+  } else switch (v->op) {
+  case AIR_NOP: return NULL;
+  case AIR_ARG: local(j,tk,j->args[v->imm],0); break;
+  case AIR_IMM: constant(j,tk,v->imm); break;
+  case AIR_VGET:
+    if (kind(f->vars[v->imm].type)!=tk) return mismatch;
+    local(j,tk,j->var[v->imm],0); break;
+  case AIR_VSET: {
+    AirType vt=f->vars[v->imm].type;
+    if (kind(vt)!=ak) return mismatch;
+    get(j,a); extend(j,air_int_width(vt),0); local(j,ak,j->var[v->imm],1); return NULL;
+  }
+  case AIR_COPY:
+    if (ak!=tk) return mismatch;
+    get(j,a);
+    if (air_int_signed(f->v[a].type) && air_int_width(v->type)>air_int_width(f->v[a].type))
+      extend(j,air_int_width(f->v[a].type),1);
+    break;
+  case AIR_ZERO: case AIR_NEG: case AIR_BNOT: case AIR_SEXT: case AIR_ZEXT:
+    if (ak!=J_LONG || tk!=J_LONG) return mismatch;
+    get(j,a);
+    if (v->op==AIR_ZERO) { op(j,LCONST_0); op(j,LCMP); boolean(j,IFEQ); }
+    else if (v->op==AIR_NEG) op(j,LNEG);
+    else if (v->op==AIR_BNOT) { constant(j,J_LONG,UINT64_MAX); op(j,LXOR); }
+    else {
+      if (v->aux!=1 && v->aux!=2 && v->aux!=4) return "invalid JVM integer extension width";
+      extend(j,(unsigned)v->aux*8,v->op==AIR_SEXT);
+    }
+    break;
+  case AIR_UDIV: case AIR_UMOD: case AIR_SDIV: case AIR_SMOD: case AIR_UMULHI:
+    if (ak!=J_LONG || bk!=J_LONG || tk!=J_LONG) return mismatch;
+    if (v->op==AIR_UMULHI) { umulhi(j,a,b); break; }
+    if (v->op==AIR_UDIV || v->op==AIR_UMOD) {
+      get(j,a); get(j,b); invoke(j,v->op==AIR_UDIV?DIVU:REMU);
+    } else {
+      /* Match trapping WebAssembly sdiv for the one overflowing i64 pair.
+       * ldiv itself wraps; narrow inputs are already widened and cannot
+       * overflow ldiv. lrem produces the required zero for MIN % -1. */
+      if (v->op==AIR_SDIV && (air_int_width(f->v[a].type)==64 || f->v[a].type==AIR_BOOL)) {
+        get(j,a); constant(j,J_LONG,UINT64_C(1)<<63); op(j,LCMP);
+        unsigned ok1=jump_short(j,IFNE);
+        signed_get(j,b); constant(j,J_LONG,UINT64_MAX); op(j,LCMP);
+        unsigned ok2=jump_short(j,IFNE);
+        raise_exception(j,DIV_INIT); here(j,ok1); here(j,ok2);
+      }
+      signed_get(j,a); signed_get(j,b); op(j,v->op==AIR_SDIV?LDIV:LREM);
+    }
+    break;
+  case AIR_ICMP: case AIR_FCMP: {
+    static const uint8_t cmp[]={IFEQ,IFNE,IFLT,IFLE,IFGT,IFGE,IFLT,IFLE,IFGT,IFGE};
+    if (tk!=J_LONG || ak!=bk || (v->op==AIR_ICMP)!=(ak==J_LONG)) return mismatch;
+    if (v->op==AIR_ICMP) {
+      int sign=v->aux>=AIR_CC_SLT && v->aux<=AIR_CC_SGE;
+      if (sign) { signed_get(j,a); signed_get(j,b); } else { get(j,a); get(j,b); }
+      if (v->aux>=AIR_CC_ULT) invoke(j,CMPU); else op(j,LCMP);
+    } else {
+      int g=v->aux==AIR_CC_SLT || v->aux==AIR_CC_SLE; /* unordered is false */
+      get(j,a); get(j,b); op(j,ak==J_FLOAT?(g?FCMPG:FCMPL):(g?DCMPG:DCMPL));
+    }
+    boolean(j,cmp[v->aux]); break;
+  }
+  case AIR_SELECT: {
+    if (ak!=J_LONG || bk!=tk || kind(f->v[c].type)!=tk) return mismatch;
+    get(j,a); op(j,LCONST_0); op(j,LCMP); unsigned no=jump_short(j,IFEQ);
+    get(j,b); unsigned end=jump_short(j,GOTO); here(j,no); get(j,c); here(j,end);
+    break;
+  }
+  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+    if (tk==J_LONG || ak!=tk || bk!=tk) return mismatch;
+    get(j,a); get(j,b); op(j,(tk==J_FLOAT?FADD:DADD)+4*(v->op-AIR_FADD)); break;
+  case AIR_FNEG: case AIR_FABS: case AIR_FSQRT:
+    if (tk==J_LONG || ak!=tk) return mismatch;
+    get(j,a);
+    if (v->op==AIR_FNEG) op(j,tk==J_FLOAT?FNEG:DNEG);
+    else if (v->op==AIR_FABS) invoke(j,tk==J_FLOAT?ABSF:ABSD);
+    else { if (tk==J_FLOAT) op(j,F2D); invoke(j,SQRT); if (tk==J_FLOAT) op(j,D2F); }
+    break;
+  case AIR_FCONVERT:
+    if (ak==tk || ak==J_LONG || tk==J_LONG) return mismatch;
+    get(j,a); op(j,tk==J_FLOAT?D2F:F2D); break;
+  case AIR_I2F: case AIR_U2F:
+    if (ak!=J_LONG || tk==J_LONG) return mismatch;
+    if (v->op==AIR_I2F) { signed_get(j,a); op(j,tk==J_FLOAT?L2F:L2D); }
+    else unsigned_to_float(j,a,tk);
+    break;
+  case AIR_F2I: case AIR_F2U:
+    if (ak==J_LONG || tk!=J_LONG) return mismatch;
+    if (v->op==AIR_F2I) { get(j,a); op(j,ak==J_FLOAT?F2L:D2L); }
+    else float_to_unsigned(j,a);
+    break;
+  case AIR_BITCAST_I2F:
+    if (ak!=J_LONG || tk==J_LONG) return mismatch;
+    get(j,a); if (tk==J_FLOAT) op(j,L2I); invoke(j,tk==J_FLOAT?F_FROM_BITS:D_FROM_BITS); break;
+  case AIR_BITCAST_F2I:
+    if (ak==J_LONG || tk!=J_LONG) return mismatch;
+    get(j,a); invoke(j,ak==J_FLOAT?F_BITS:D_BITS);
+    if (ak==J_FLOAT) { op(j,I2L); extend(j,32,0); }
+    break;
+  default: return "JVM does not support this AIR operation";
+  }
+  extend(j,air_int_width(v->type),0);
+  local(j,tk,j->slots[id],1);
+  return NULL;
+}
+
+static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
+  const AirFunction *f=j->f;
+  if (air_exit_has_value(b->exit) && j->slots[b->result]==UINT_MAX)
+    return "JVM block result has no value";
+  switch (b->exit) {
+  case AIR_NEXT: return NULL;
+  case AIR_JMP: go_block(j,b->target); return NULL;
+  case AIR_JNZ:
+    if (kind(f->v[b->result].type)!=J_LONG) return "JVM branch needs an integer condition";
+    get(j,b->result); op(j,LCONST_0); op(j,LCMP);
+    ins2(j,IFEQ,8); go_block(j,b->target); return NULL;
+  case AIR_RET: {
+    AirType t=f->v[b->result].type;
+    get(j,b->result);
+    if (air_int_signed(t)) extend(j,air_int_width(t),1);
+    op(j,rt==J_LONG?LRETURN:rt==J_FLOAT?FRETURN:DRETURN); return NULL;
+  }
+  case AIR_TRAP: raise_exception(j,TRAP_INIT); return NULL;
+  case AIR_SWITCH: {
+    const AirSwitch *sw=&f->switches[b->target];
+    for (unsigned i=0;i<sw->count;i++) {
+      const AirSwitchCase *c=&f->switch_cases[sw->start+i];
+      get(j,b->result); constant(j,J_LONG,c->key); op(j,LCMP);
+      if (!c->span) { ins2(j,IFNE,8); go_block(j,c->block); }
+      else {
+        unsigned miss=jump_short(j,IFLT);
+        get(j,b->result); constant(j,J_LONG,c->key+c->span); op(j,LCMP);
+        ins2(j,IFGT,8); go_block(j,c->block); here(j,miss);
+      }
+    }
+    go_block(j,sw->default_block); return NULL;
+  }
+  default: return "JVM does not support indirect jumps";
+  }
+}
+static const char *unsupported(AirOp x) {
+  if ((unsigned)x<=AIR_VSET || (x>=AIR_ZERO && x<=AIR_BITCAST_F2I) || x==AIR_FCONVERT)
+    return NULL;
+  switch (x) {
+#define AIR_OPCODE(symbol,name) case symbol: return "JVM does not support AIR " #name;
+#include "air/opcodes.def"
+#undef AIR_OPCODE
+  default: return "invalid AIR opcode";
+  }
+}
+
+int air_compile_jvm(const AirFunction *f,const char *class_name,const char *method_name,
+                    AirMachineCode *out,AirCompileError *error) {
+  if (error) *error=(AirCompileError){0};
+  if (!f || !out || out->bytes || out->size || !f->block || (!f->v && f->nv) ||
+      (!f->vars && f->nvars) || (!f->param_f64 && f->argc))
+    return air_compile_fail(error,"invalid JVM compile inputs",0);
+  if (!identifier(class_name,1) || !identifier(method_name,0))
+    return air_compile_fail(error,"invalid JVM class or method name",0);
+  if (f->nv>AIR_MAX_VALUES || !f->nb || f->nb>AIR_MAX_BLOCKS ||
+      f->nvars>65535 || f->argc>255)
+    return air_compile_fail(error,"AIR function exceeds JVM limits",0);
+  for (unsigned i=0;i<f->nv;i++) {
+    const char *why=unsupported(f->v[i].op);
+    if (why) return air_compile_fail(error,why,(unsigned)f->v[i].line);
+  }
+  if (f->is_vararg || f->nasms || f->npins || f->bc_fail_fn)
+    return air_compile_fail(error,"JVM does not support native ABI, varargs, asm or bounds callbacks",0);
+  if (!air_valid(f)) return air_compile_fail(error,"invalid AIR function for JVM",0);
+
+  Jvm j={.f=f,.cp={.limit=UINT32_MAX},.body={.limit=65535},.cp_count=1};
+  Bytes file={.limit=UINT32_MAX};
+  const char *why=NULL; unsigned line=0,rt=0,base=0;
+  char desc[259]; int needs_scratch=0;
+  j.slots=calloc(f->nv?f->nv:1,sizeof *j.slots);
+  j.var=calloc(f->nvars?f->nvars:1,sizeof *j.var);
+  j.labels=calloc(f->nb,sizeof *j.labels);
+  if (!j.slots || !j.var || !j.labels) { why="cannot allocate JVM local layout"; goto done; }
+  for (unsigned i=0;i<f->nv;i++) {
+    const AirValue *v=&f->v[i];
+    if (v->op==AIR_UMULHI) needs_scratch=1;
+    if (v->op!=AIR_ARG) continue;
+    unsigned t=kind(v->type),a=(unsigned)v->imm;
+    if ((j.argkind[a] && j.argkind[a]!=t) || ((t!=J_LONG)!=!!f->param_f64[a])) {
+      why="inconsistent JVM argument type"; line=(unsigned)v->line; goto done;
+    }
+    j.argkind[a]=t;
+  }
+  desc[0]='(';
+  for (unsigned i=0;i<f->argc;i++) {
+    unsigned t=j.argkind[i];
+    if (!t && f->param_f64[i]) { why="unused floating JVM argument lacks a type"; goto done; }
+    if (!t) t=J_LONG;
+    desc[i+1]=(char)t;
+    j.args[i]=base; base+=t==J_FLOAT?1:2;
+  }
+  if (base>255) { why="JVM method exceeds 255 argument slots"; goto done; }
+  for (unsigned k=0;k<f->nb;k++) if (f->block[k].exit==AIR_RET) {
+    const AirBlock *b=&f->block[k]; unsigned t=kind(f->v[b->result].type);
+    if ((rt && rt!=t) || ((t!=J_LONG)!=!!f->ret_f64)) {
+      why="inconsistent JVM return type"; line=(unsigned)b->line; goto done;
+    }
+    rt=t;
+  }
+  if (!rt && f->ret_f64) { why="floating JVM result lacks a typed return"; goto done; }
+  if (!rt) rt=J_LONG; /* throw-only or infinite-loop function */
+  desc[f->argc+1]=')'; desc[f->argc+2]=(char)rt; desc[f->argc+3]=0;
+  unsigned self=cls(&j,class_name),super=cls(&j,"java/lang/Object");
+  unsigned name=utf(&j,method_name),sig=utf(&j,desc),code_attr=utf(&j,"Code");
+  for (unsigned i=0;i<f->nvars;i++) {
+    if ((unsigned)f->vars[i].type>=AIR_TYPE_COUNT) { why="invalid JVM virtual variable type"; goto done; }
+    unsigned t=kind(f->vars[i].type);
+    j.var[i]=base; base+=t==J_FLOAT?1:2;
+    if (base>65535) { why="JVM method exceeds 65535 local slots"; goto done; }
+    op(&j,t==J_FLOAT?FCONST_0:t==J_DOUBLE?DCONST_0:LCONST_0);
+    local(&j,t,j.var[i],1);
+  }
+  j.scratch=base;
+  if (needs_scratch) base+=2;
+  if (base>65535) { why="JVM method exceeds 65535 local slots"; goto done; }
+  j.maxlocals=base;
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    unsigned slot=base;
+    j.labels[k]=(unsigned)j.body.n;
+    for (unsigned i=b->start;i<b->end;i++) {
+      const AirValue *v=&f->v[i]; line=(unsigned)v->line;
+      if (v->op==AIR_NOP || v->op==AIR_VSET) j.slots[i]=UINT_MAX;
+      else {
+        j.slots[i]=slot; slot+=kind(v->type)==J_FLOAT?1:2;
+        if (slot>65535) { why="JVM block exceeds 65535 local slots"; goto done; }
+      }
+      why=emit_value(&j,v,i);
+      if (why) goto done;
+      if (j.body.bad || j.cp.bad) break;
+    }
+    if (j.maxlocals<slot) j.maxlocals=slot;
+    if (!j.body.bad && !j.cp.bad) { line=(unsigned)b->line; why=emit_exit(&j,b,rt); }
+    if (why || j.body.bad || j.cp.bad) break;
+  }
+  if (why) goto done;
+  if (j.body.bad || j.cp.bad) { why="JVM method or constant pool exceeds classfile limits, or allocation failed"; goto done; }
+  for (size_t i=0;i<j.nfix;i++) {
+    unsigned pos=j.fix[i].pos, target=j.labels[j.fix[i].block];
+    uint32_t delta=(uint32_t)target-(uint32_t)pos;
+    for (unsigned n=0;n<4;n++) j.body.p[pos+1+n]=(uint8_t)(delta>>(24-8*n));
+  }
+  u4(&file,0xcafebabeu); u2(&file,0); u2(&file,49);
+  u2(&file,j.cp_count); append(&file,j.cp.p,j.cp.n);
+  u2(&file,0x0031); /* ACC_PUBLIC | ACC_FINAL | ACC_SUPER */
+  u2(&file,self); u2(&file,super); u2(&file,0); u2(&file,0); /* interfaces, fields */
+  u2(&file,1); u2(&file,0x0809); /* one public static strictfp method */
+  u2(&file,name); u2(&file,sig); u2(&file,1);
+  u2(&file,code_attr); u4(&file,(uint32_t)j.body.n+12);
+  /* Conservative upper bound: even the four-limb multiply uses <= 8 slots.
+   * Each instruction sequence consumes its own stack values before the next. */
+  u2(&file,12); u2(&file,j.maxlocals); u4(&file,(uint32_t)j.body.n);
+  append(&file,j.body.p,j.body.n); u2(&file,0); u2(&file,0); u2(&file,0);
+  if (file.bad) { why="cannot allocate JVM classfile"; goto done; }
+  out->bytes=file.p; out->size=file.n; file.p=NULL;
+done:
+  free(file.p); free(j.cp.p); free(j.body.p); free(j.slots);
+  free(j.var); free(j.labels); free(j.fix);
+  return why ? air_compile_fail(error,why,line) : 1;
+}

@@ -140,6 +140,9 @@ static const char *func_decl(Program *p, RegisterText *a, int n, char **w) {
     }
     p->f.param_f64[j]=air_is_float_type(t); p->params[j]=t; p->f.argc++;
   }
+  p->name = malloc(strlen(w[1])+1);
+  if (!p->name) return "out of memory";
+  strcpy(p->name,w[1]);
   p->signature = 1;
   p->f.ret_f64 = air_is_float_type(p->ret);
   return NULL;

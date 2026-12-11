@@ -1,6 +1,6 @@
 # AIR
 
-AIR turns typed function IR into native machine code or WebAssembly. We use
+AIR turns typed function IR into native machine code, WebAssembly, or experimental JVM bytecode. We use
 it as a code generator for [Aiwnios](https://github.com/aiwnios/Aiwnios):
 HolyC is parsed and lowered to Aiwnios's CIR, then to AIR. AIR handles shared
 optimizations, register allocation, instruction selection, and emission.
@@ -8,6 +8,7 @@ Aiwnios still owns the frontend, runtime, symbol binding, and executable memory.
 
 The standalone C11 library also works without Aiwnios. Its targets are
 x86-64 (SysV and Win64), AArch64, RV64GC (LP64D), Wasm32, and Wasm64.
+A separate JVM emitter writes a class file for a scalar AIR function.
 
 ## What we use it for
 
@@ -69,6 +70,37 @@ Use `emit-reloc` if the host needs relocation records.
 
 More [runnable examples](examples/README.md) include a byte-buffer hash, an
 audio-sample clipper, a switch, and a call through a C function pointer.
+
+### Call an AIR function from Java
+
+`airc emit jvm` writes a real `.class` file directly, without running
+`javac`. The output basename names a class in the default package; the
+AIR function name becomes its public static method. For example, compile
+the [sum loop](examples/sum.air), then call it from an ordinary Java program:
+
+```sh
+out=$(mktemp -d)
+./build/airc emit jvm examples/sum.air "$out/Sum.class"
+javap -classpath "$out" -c -s Sum
+cat > "$out/Run.java" <<'JAVA'
+class Run {
+    public static void main(String[] args) {
+        System.out.println(Sum.sum(10L));
+    }
+}
+JAVA
+javac -classpath "$out" "$out/Run.java"
+java -Xverify:all -classpath "$out" Run
+# 55
+```
+
+All integer widths and predicates use Java `long` at the method boundary.
+`f32` and `f64` use `float` and `double`. Use a simple ASCII class name
+and a fresh output path; the CLI won't overwrite an existing class.
+Use Java 8 or later to run the generated code.
+Scalar arithmetic and control flow can run without an Aiwnios runtime.
+Raw pointers, native calls, and relocations aren't supported. This emitter
+doesn't boot HolyC or produce a standalone Java `main`.
 
 ## Embed AIR
 

@@ -25,7 +25,7 @@ if(AIR_EXPERIMENTAL_EDGE_PLACEMENT)
 endif()
 add_library(AIR::headers ALIAS air_headers)
 
-add_library(air STATIC src/air.c src/x64_sysv.c src/x64_win64.c src/risc.c src/text.c src/wasm.c)
+add_library(air STATIC src/air.c src/x64_sysv.c src/x64_win64.c src/risc.c src/text.c src/wasm.c src/jvm.c)
 target_link_libraries(air PUBLIC AIR::headers)
 add_library(AIR::air ALIAS air)
 
@@ -90,6 +90,15 @@ if(AIR_BUILD_TESTS)
   endif()
 
   if(AIR_BUILD_TOOLS)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    find_program(AIR_JAVA java)
+    find_program(AIR_JAVAC javac)
+    find_program(AIR_JAVAP javap)
+    if(Python3_Interpreter_FOUND AND AIR_JAVA AND AIR_JAVAC AND AIR_JAVAP AND NOT CMAKE_CROSSCOMPILING)
+      add_test(NAME air_jvm COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm.py" "$<TARGET_FILE:airc>"
+        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}")
+    endif()
     find_program(AIR_NODE node)
     if(AIR_NODE)
       foreach(target IN ITEMS wasm32 wasm64)
