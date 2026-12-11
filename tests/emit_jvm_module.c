@@ -98,6 +98,30 @@ static AirFunction identity = {
   BODY(identity_v,identity_b),.argc=1,.param_f64=float_param,.ret_f64=1
 };
 
+static AirValue set_v[] = {
+  VAL(ARG,I64,.imm=0),
+  VAL(DATA_ADDR,U64,.imm=0),
+  VAL(STORE,I64,.a=1,.b=0,.aux=8),
+};
+static AirBlock set_b[] = { RET(COUNT(set_v),0) };
+static AirFunction set = { BODY(set_v,set_b),.argc=1,.param_f64=integer_param };
+static const AirJvmBinding set_bind[] = {{1,0}};
+
+static AirValue void_forward_v[] = {
+  VAL(ARG,I64,.imm=0),
+  VAL(CALL,I64,.aux=0),
+  VAL(ADD,I64,.a=1,.b=1), /* Only in invalid fixture below. */
+};
+static AirBlock void_forward_b[] = { RET(2,1) };
+static AirCall void_forward_call[] = {{.nargs=1,.is_short=1}};
+static AirCallArg void_forward_args[] = {{.val=0}};
+static AirFunction void_forward = {
+  .v=void_forward_v,.nv=2,.block=void_forward_b,.nb=1,
+  CALLS(void_forward_call,void_forward_args),.argc=1,.param_f64=integer_param,
+};
+enum { VOID_SETTER=7, VOID_FORWARD=8 };
+static const AirJvmBinding void_forward_bind[] = {{1,VOID_SETTER}};
+
 static AirJvmMethod methods[] = {
   {.name="pipeline",.function=&pipeline,.calls=pipeline_bind,.ncalls=COUNT(pipeline_bind)},
   {.name="bump",.function=&bump,.globals=bump_bind,.nglobals=COUNT(bump_bind)},
@@ -106,6 +130,9 @@ static AirJvmMethod methods[] = {
   {.name="factorial",.function=&fact,.calls=fact_bind,.ncalls=COUNT(fact_bind)},
   {.name="forwardFloat",.function=&forward,.calls=forward_bind,.ncalls=COUNT(forward_bind)},
   {.name="identity",.function=&identity},
+  {.name="set",.function=&set,.globals=set_bind,.nglobals=COUNT(set_bind),.returns_void=1},
+  {.name="setViaCall",.function=&void_forward,.calls=void_forward_bind,
+     .ncalls=COUNT(void_forward_bind),.returns_void=1},
 };
 static AirJvmGlobal globals[] = {
   {.name="counter",.initial=UINT64_C(0xfedcba9876543210)},
@@ -178,6 +205,15 @@ static int negatives(void) {
   methods[3].name=methods[2].name;
   if (!rejected("duplicate method signature")) return 0;
   methods[3].name="other";
+  methods[VOID_FORWARD].returns_void=0;
+  if (!rejected("void call returned as a value")) return 0;
+  methods[VOID_FORWARD].returns_void=1;
+  void_forward.nv=void_forward_b[0].end=3;
+  if (!rejected("void call result used as an arithmetic operand")) return 0;
+  void_forward.nv=void_forward_b[0].end=2;
+  methods[6].returns_void=1;
+  if (!rejected("floating AIR result declared void")) return 0;
+  methods[6].returns_void=0;
   return 1;
 }
 

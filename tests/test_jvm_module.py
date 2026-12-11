@@ -17,7 +17,7 @@ def run(cmd, cwd):
 def verify(opts, directory):
     run([opts.emitter, "AirModule.class"], directory)
     code = run([opts.javap, "-p", "-classpath", ".", "-s", "-c", "AirModule"], directory)
-    for expected in ("invokestatic", "getstatic", "putstatic", "descriptor: (F)F"):
+    for expected in ("invokestatic", "getstatic", "putstatic", "descriptor: (F)F", "descriptor: (J)V", "Method set:(J)V"):
         if expected not in code:
             raise RuntimeError(f"Missing {expected} in module disassembly:\n{code}")
     oracle = Path(__file__).resolve().with_name("JvmModuleOracle.java")
