@@ -123,6 +123,21 @@ py_test(
     tags = ["manual", "requires-jdk"],
 )
 
+py_test(
+    name = "air_jvm_frame_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_frame.py"],
+    main = "tests/test_jvm_frame.py",
+    args = ["$(rootpath :airc)", "$(rootpath :jvm_runtime_src)"],
+    data = [":airc", ":jvm_runtime_src", "tests/JvmFrameOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+filegroup(
+    name = "jvm_foreign_calls_src",
+    srcs = ["runtime/java22/air/runtime/NativeCalls.java"],
+)
+
 cc_test(
     name = "air_text_api_test",
     size = "small",

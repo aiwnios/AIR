@@ -43,6 +43,7 @@ write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/AIRConfigVersion.c
 install(TARGETS air air_headers EXPORT AIRTargets ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(DIRECTORY include/air DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 install(DIRECTORY runtime/java/air DESTINATION "${CMAKE_INSTALL_DATADIR}/air/jvm")
+install(DIRECTORY runtime/java22/air DESTINATION "${CMAKE_INSTALL_DATADIR}/air/jvm-java22")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/air")
 install(EXPORT AIRTargets NAMESPACE AIR:: DESTINATION "${AIR_CMAKE_DIR}")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/AIRConfig.cmake"
@@ -103,6 +104,10 @@ if(AIR_BUILD_TESTS)
     if(Python3_Interpreter_FOUND AND AIR_JAVA AND AIR_JAVAC AND NOT CMAKE_CROSSCOMPILING)
       add_test(NAME air_jvm_unsafe COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_unsafe.py" "$<TARGET_FILE:airc>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
+        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
+      add_test(NAME air_jvm_frame COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_frame.py" "$<TARGET_FILE:airc>"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
         --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
     endif()

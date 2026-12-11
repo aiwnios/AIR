@@ -99,9 +99,10 @@ All integer widths and predicates use Java `long` at the method boundary.
 and a fresh output path; the CLI won't overwrite an existing class.
 Use Java 8 or later to run the generated code.
 Scalar arithmetic and control flow can run without an Aiwnios runtime.
-The default JVM target rejects raw-pointer operations. Neither JVM
-target supports native calls or relocations, boots HolyC, or produces
-a standalone Java `main`.
+The default JVM target rejects raw-pointer operations and native calls.
+The unsafe profile can access native memory and call registered functions.
+Neither profile emits native relocations, boots the HolyC runtime, or
+produces a standalone Java `main`.
 
 ### Opt in to native memory from Java
 
@@ -121,12 +122,20 @@ The example allocates, initializes, increments, and frees one 64-bit value.
 Addresses are passed as Java `long`. The caller must keep the entire range
 valid for the duration of the access. Do not pass null, freed, out-of-bounds,
 or untrusted addresses. Invalid accesses can corrupt memory or crash the JVM.
-This target adds no Java-heap access API or bounds checks.
+Caller-supplied raw addresses are not bounds-checked. AIR private frame
+addresses are separately allocated per invocation, range-checked, and freed
+on return or exception. Private frame pointers cannot escape to the caller
+or to a registered native routine.
 
 The helper uses `sun.misc.Unsafe`, an unsupported JDK API. OpenJDK can issue
 a runtime warning (see [JEP 498](https://openjdk.org/jeps/498)); runtimes that
 disable or remove these memory methods cannot run this target. The regular
 `jvm` target does not need the helper.
+
+For fixed 64-bit integer and floating-point C calls, see the
+[Java 22+ registered native calls example](docs/jvm-native-calls.md). It
+requires the matching native library in the same Java process. A raw address
+from a different process is not a valid native call target.
 
 ## Embed AIR
 
