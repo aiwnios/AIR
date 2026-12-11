@@ -76,6 +76,10 @@ typedef struct {
   int line;
 } AirValue;
 
+/* Optional, semantics-free frontend hint on a full-width ADD: the constant
+   operand is a source member displacement. Targets must validate the operands. */
+#define AIR_ADD_FIELD_HINT 0x415302
+
 static inline int air_exit_has_value(AirExit exit) {
   return exit == AIR_RET || exit == AIR_JNZ || exit == AIR_JMPI || exit == AIR_SWITCH;
 }
