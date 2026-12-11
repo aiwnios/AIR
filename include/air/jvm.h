@@ -50,6 +50,17 @@ int air_compile_jvm_module(const char *class_name,
                            const AirJvmGlobal *globals, size_t nglobals,
                            int native_memory, AirMachineCode *code,
                            AirCompileError *error);
+/* Like air_compile_jvm_module, with an ordered list of zero-parameter method
+ * indices. After initializing global fields, JVM class initialization calls
+ * these methods in order (duplicates are allowed) and discards results.
+ * An empty list is identical to air_compile_jvm_module. Normal JVM class
+ * initialization governs one-time execution and exception propagation. */
+int air_compile_jvm_module_init(const char *class_name,
+                                const AirJvmMethod *methods, size_t nmethods,
+                                const AirJvmGlobal *globals, size_t nglobals,
+                                const unsigned *initializers, size_t ninitializers,
+                                int native_memory, AirMachineCode *code,
+                                AirCompileError *error);
 #ifdef __cplusplus
 }
 #endif

@@ -1,5 +1,6 @@
 #include "air/jvm.h"
 #include "private.h"
+#include <stdio.h>
 #include <string.h>
 
 /* Classfile version 49: the JVM infers verifier types at joins, so no
@@ -13,7 +14,7 @@ enum {
   FCONST_0 = 0x0b, DCONST_0 = 0x0e, BIPUSH = 0x10, SIPUSH = 0x11,
   LDC_W = 0x13, LDC2_W = 0x14, LLOAD = 0x16, FLOAD = 0x17, DLOAD = 0x18,
   LSTORE = 0x37, FSTORE = 0x38, DSTORE = 0x39, LASTORE = 0x50,
-  DUP = 0x59, DUP2 = 0x5c,
+  POP = 0x57, POP2 = 0x58, DUP = 0x59, DUP2 = 0x5c,
   LADD = 0x61, FADD = 0x62, DADD = 0x63, LSUB = 0x65, DSUB = 0x67, LMUL = 0x69,
   LDIV = 0x6d, LREM = 0x71, LNEG = 0x75, FNEG = 0x76, DNEG = 0x77,
   LSHL = 0x79, LSHR = 0x7b, LUSHR = 0x7d, LAND = 0x7f, LOR = 0x81,
@@ -945,18 +946,74 @@ static int unique_names(const char **names,size_t count) {
   return 1;
 }
 
+/* One action occupies at most seven bytes (long literal plus PUTSTATIC).
+ * One root dispatch occupies three bytes. Hence both the dispatcher and its
+ * private chunks are guaranteed to fit their JVM Code attributes. */
+enum { INIT_CHUNK_ACTIONS = 4096, INIT_DISPATCH_LIMIT = (65535-1)/3 };
+
+static const char *write_ordered_initializers(Jvm *j,Bytes *members,unsigned self,
+                                              unsigned code_attr,const AirJvmGlobal *globals,
+                                              size_t nglobals,const unsigned *initializers,
+                                              size_t ninitializers,unsigned chunks) {
+  unsigned *refs=malloc((size_t)chunks*sizeof *refs);
+  if (!refs) return "cannot allocate JVM initializer dispatch";
+  unsigned sig=utf(j,"()V");
+  j->max_stack=2; j->maxlocals=0;
+  size_t g=0, i=0;
+  for (unsigned chunk=0;chunk<chunks;chunk++) {
+    j->body.n=0;
+    unsigned actions=0;
+    for (;g<nglobals && actions<INIT_CHUNK_ACTIONS;g++) if (globals[g].initial) {
+      constant(j,J_LONG,globals[g].initial);
+      ins2(j,PUTSTATIC,j->module_globals[g].ref);
+      actions++;
+    }
+    for (;i<ninitializers && actions<INIT_CHUNK_ACTIONS;i++,actions++) {
+      const MethodRef *m=&j->module_methods[initializers[i]];
+      ins2(j,INVOKESTATIC,m->ref);
+      unsigned carrier=(unsigned)m->desc[2];
+      if (carrier!='V') op(j,carrier==J_FLOAT?POP:POP2);
+    }
+    op(j,RETURN);
+
+    /* JVM unqualified names permit '-', which our input identifiers do not.
+     * Synthetic chunk names therefore cannot collide with user methods. */
+    char name[32];
+    snprintf(name,sizeof name,"-air-init-%u",chunk);
+    unsigned id=utf(j,name);
+    refs[chunk]=member_ref(j,10,self,id,sig);
+    if (j->body.bad || j->cp.bad) break;
+    write_method(j,members,0x100a,id,sig,code_attr,0,0,0,0); /* private static synthetic */
+    if (members->bad) break;
+  }
+  if (!j->body.bad && !j->cp.bad && !members->bad) {
+    j->body.n=0; j->max_stack=0;
+    for (unsigned chunk=0;chunk<chunks;chunk++) ins2(j,INVOKESTATIC,refs[chunk]);
+    op(j,RETURN);
+    unsigned id=utf(j,"<clinit>");
+    write_method(j,members,0x0008,id,sig,code_attr,0,0,0,0);
+  }
+  free(refs);
+  if (j->body.bad || j->cp.bad || members->bad)
+    return "JVM ordered initializer exceeds classfile limits or allocation failed";
+  return NULL;
+}
+
 static int compile_class(const char *class_name,const AirJvmMethod *methods,size_t nmethods,
-                         const AirJvmGlobal *globals,size_t nglobals,int native_memory,
-                         int module,AirMachineCode *out,AirCompileError *error) {
+                         const AirJvmGlobal *globals,size_t nglobals,const unsigned *initializers,
+                         size_t ninitializers,int native_memory,int module,
+                         AirMachineCode *out,AirCompileError *error) {
   if (error) *error=(AirCompileError){0};
   if (!out || out->bytes || out->size || !methods || nmethods==0 || nmethods>65535 ||
-      (!globals && nglobals) || nglobals>65535)
+      (!globals && nglobals) || nglobals>65535 || (!initializers && ninitializers))
     return air_compile_fail(error,"invalid JVM class compile inputs",0);
+  if (ninitializers>(size_t)INIT_DISPATCH_LIMIT*INIT_CHUNK_ACTIONS)
+    return air_compile_fail(error,"JVM initializer list exceeds classfile dispatch limits",0);
   if (!identifier(class_name,1)) return air_compile_fail(error,"invalid JVM class name",0);
 
   Jvm j={.cp={.limit=UINT32_MAX},.body={.limit=65535},.cp_count=1};
   Bytes members={.limit=UINT32_MAX}, file={.limit=UINT32_MAX};
-  const char *why=NULL; unsigned line=0, init=0;
+  const char *why=NULL; unsigned line=0, init=0, nonzero=0, chunks=0;
   MethodRef *m=calloc(nmethods,sizeof *m);
   GlobalRef *g=nglobals?calloc(nglobals,sizeof *g):NULL;
   size_t maxnames=nmethods>nglobals?nmethods:nglobals;
@@ -982,10 +1039,23 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
     if (!identifier(names[i],0)) { why="invalid JVM global name"; goto done; }
     g[i].name=utf(&j,names[i]);
     g[i].ref=member_ref(&j,9,self,g[i].name,long_sig);
-    init|=globals[i].initial!=0;
+    nonzero+=globals[i].initial!=0;
   }
   if (!unique_names(names,nglobals)) { why="duplicate JVM module global name"; goto done; }
-  if (nmethods+init>65535 || j.cp.bad) { why="JVM class exceeds member or constant pool limits"; goto done; }
+  init=nonzero!=0 || ninitializers!=0;
+  if (ninitializers) {
+    size_t actions=nonzero+ninitializers;
+    chunks=(unsigned)((actions+INIT_CHUNK_ACTIONS-1)/INIT_CHUNK_ACTIONS);
+    if (chunks>INIT_DISPATCH_LIMIT) { why="JVM initializer list exceeds classfile dispatch limits"; goto done; }
+  }
+  if (nmethods+init+chunks>65535 || j.cp.bad) {
+    why="JVM class exceeds member or constant pool limits"; goto done;
+  }
+  for (size_t i=0;i<ninitializers;i++) {
+    unsigned index=initializers[i];
+    if (index>=nmethods) { why="invalid JVM module initializer method index"; goto done; }
+    if (m[index].arg_slots) { why="JVM module initializer requires zero parameters"; goto done; }
+  }
   for (size_t i=0;i<nmethods;i++) {
     j.f=methods[i].function; line=0;
     if (module) why=bind_method(&j,&methods[i],nmethods,nglobals,native_memory,&line);
@@ -994,7 +1064,12 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
     j.call_binding=NULL; j.global_binding=NULL; j.symbolic_callee=NULL;
     if (why) goto done;
   }
-  if (init) {
+  if (chunks) {
+    line=0;
+    why=write_ordered_initializers(&j,&members,self,code_attr,globals,nglobals,
+                                   initializers,ninitializers,chunks);
+    if (why) goto done;
+  } else if (init) {
     line=0; j.body.n=0; j.max_stack=2; j.maxlocals=0;
     for (size_t i=0;i<nglobals;i++) if (globals[i].initial) {
       constant(&j,J_LONG,globals[i].initial);
@@ -1016,7 +1091,7 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
     u2(&file,0x000a); /* ACC_PRIVATE | ACC_STATIC */
     u2(&file,g[i].name); u2(&file,long_sig); u2(&file,0);
   }
-  u2(&file,(unsigned)nmethods+init);
+  u2(&file,(unsigned)nmethods+init+chunks);
   append(&file,members.p,members.n); u2(&file,0); /* no class attributes */
   if (file.bad) { why="cannot allocate JVM classfile"; goto done; }
   out->bytes=file.p; out->size=file.n; file.p=NULL;
@@ -1029,18 +1104,28 @@ done:
 int air_compile_jvm(const AirFunction *f,const char *class_name,const char *method_name,
                     AirMachineCode *out,AirCompileError *error) {
   AirJvmMethod m={.name=method_name,.function=f};
-  return compile_class(class_name,&m,1,NULL,0,0,0,out,error);
+  return compile_class(class_name,&m,1,NULL,0,NULL,0,0,0,out,error);
 }
 
 int air_compile_jvm_unsafe(const AirFunction *f,const char *class_name,const char *method_name,
                            AirMachineCode *out,AirCompileError *error) {
   AirJvmMethod m={.name=method_name,.function=f};
-  return compile_class(class_name,&m,1,NULL,0,1,0,out,error);
+  return compile_class(class_name,&m,1,NULL,0,NULL,0,1,0,out,error);
 }
 
 int air_compile_jvm_module(const char *class_name,
                            const AirJvmMethod *methods,size_t nmethods,
                            const AirJvmGlobal *globals,size_t nglobals,
                            int native_memory,AirMachineCode *out,AirCompileError *error) {
-  return compile_class(class_name,methods,nmethods,globals,nglobals,native_memory,1,out,error);
+  return compile_class(class_name,methods,nmethods,globals,nglobals,NULL,0,native_memory,1,out,error);
+}
+
+
+int air_compile_jvm_module_init(const char *class_name,
+                                const AirJvmMethod *methods,size_t nmethods,
+                                const AirJvmGlobal *globals,size_t nglobals,
+                                const unsigned *initializers,size_t ninitializers,
+                                int native_memory,AirMachineCode *out,AirCompileError *error) {
+  return compile_class(class_name,methods,nmethods,globals,nglobals,initializers,ninitializers,
+                       native_memory,1,out,error);
 }
