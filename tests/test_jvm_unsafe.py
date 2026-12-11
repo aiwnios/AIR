@@ -42,18 +42,18 @@ def verify(opts, directory):
     if result.returncode <= 0 or rejected.exists():
         raise AssertionError("plain jvm must reject memory and publish no class")
 
-    # An Unsafe target is not a general native-call target.
-    native_call = directory / "Indirect.air"
-    native_call.write_text("""fn apply i64 u64 %addr i64 %value
-    .reg .s64 %r;
+    # The opt-in profile covers scalar memory, not AIR atomic operations.
+    native_cas = directory / "Atomic.air"
+    native_cas.write_text("""fn cmpxchg u64 u64 %ptr u32 %expected u32 %replacement
+    .reg .u64 %old;
 
-    call.s64 %r, %addr, %value;
-    ret %r;
+    atom.cas.u32 %old, %ptr, %expected, %replacement;
+    ret %old;
 """, encoding="ascii")
-    run(opts.airc, "check", native_call)
-    result = run(opts.airc, "emit", "jvm-unsafe", native_call, rejected, check=False)
+    run(opts.airc, "check", native_cas)
+    result = run(opts.airc, "emit", "jvm-unsafe", native_cas, rejected, check=False)
     if result.returncode <= 0 or rejected.exists():
-        raise AssertionError("jvm-unsafe must reject indirect native calls")
+        raise AssertionError("jvm-unsafe must reject unsupported atomic operations")
 
     oracle = Path(__file__).with_name("JvmUnsafeOracle.java").resolve()
     run(opts.javac, "-classpath", ".", "-d", ".", opts.runtime, oracle)
