@@ -1,4 +1,4 @@
-# JVM-resident i64 AIR emission
+# JVM-resident I64 and F64 AIR emission
 
 `air.runtime.AirWordClass` emits and loads no compiler library. It accepts
 block-local AIR values, mutable virtual variables, and control-flow exits,
@@ -9,7 +9,7 @@ parse source, or constant-fold the source on the caller's behalf.
 This is a small in-JVM backend profile. It supports signed i64 arithmetic
 and comparisons, bit operations, virtual variables, scalar arguments, and
 return or branch exits. It is not a replacement for AIR's full C JVM writer:
-floats, native external calls and module relocations are not part of this interface.
+native external calls and module relocations are not part of this interface.
 
 ```sh
 javac --release 24 -d /tmp/air-word-classes \
@@ -42,3 +42,13 @@ generated caller loads its handle from per-class constant data and uses
 The embedder must validate the handles' exact types against the supplied
 signatures before publication. No process-wide registry or native lookup
 is created.
+
+
+A `Function` optionally carries distinct `I64` or `F64` result, argument,
+and local types. Calls use the resulting Java `long`/`double` descriptor,
+including exact imported MethodHandles. The emitter validates operand,
+local, argument and result types; use `I2F`/`F2I` for numeric conversions.
+F64 results retain their type in locals and in SSA slots. The ordered
+comparison operations return I64 predicates, with NaN satisfying only
+`FNE`. `F2I` truncates and saturates like Java `d2l`, with NaN becoming
+zero. This profile does not bind F64 memory operations.

@@ -5,8 +5,6 @@ import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.Label;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.DynamicConstantDesc;
-import static java.lang.constant.ConstantDescs.BSM_CLASS_DATA_AT;
-import static java.lang.constant.ConstantDescs.CD_MethodHandle;
 import java.lang.constant.MethodTypeDesc;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -14,10 +12,13 @@ import java.util.List;
 
 import static java.lang.classfile.ClassFile.ACC_PUBLIC;
 import static java.lang.classfile.ClassFile.ACC_STATIC;
+import static java.lang.constant.ConstantDescs.BSM_CLASS_DATA_AT;
+import static java.lang.constant.ConstantDescs.CD_MethodHandle;
+import static java.lang.constant.ConstantDescs.CD_double;
 import static java.lang.constant.ConstantDescs.CD_long;
 
 /**
- * JVM-resident emitter for the scalar i64 subset of AIR. SSA value numbers
+ * JVM-resident emitter for the i64/f64 scalar subset of AIR. SSA value numbers
  * are local to each block; mutable virtual variables connect blocks. This
  * interface takes checked AIR operations, never frontend tokens or syntax.
  */
@@ -25,7 +26,8 @@ public final class AirWordClass {
     public enum Op {
         ARG, IMM, COPY, VGET, VSET, ZERO, NEG, BNOT,
         ADD, SUB, MUL, SDIV, SMOD, AND, OR, XOR, SHL, SHR, SAR,
-        EQ, NE, SLT, SLE, SGT, SGE, CALL, LOAD, STORE
+        EQ, NE, SLT, SLE, SGT, SGE, CALL, LOAD, STORE,
+        FIMM, FNEG, FADD, FSUB, FMUL, FDIV, FEQ, FNE, FLT, FLE, FGT, FGE, I2F, F2I
     }
     public enum Exit { RET, JUMP, JZ, JNZ }
     public record Value(Op op, int a, int b, long imm) {}
@@ -37,8 +39,22 @@ public final class AirWordClass {
     public record Call(int target, List<Integer> args) {
         public Call { args=List.copyOf(args); }
     }
-    public record Function(String name, int argc, int variables, List<Block> blocks, List<Call> calls) {
-        public Function { blocks=List.copyOf(blocks); calls=List.copyOf(calls); }
+    public enum Type { I64, F64 }
+    public record Function(String name, int argc, int variables, List<Block> blocks, List<Call> calls,
+                           Type result, List<Type> arguments, List<Type> locals) {
+        public Function {
+            blocks=List.copyOf(blocks);
+            calls=List.copyOf(calls);
+            arguments=List.copyOf(arguments);
+            locals=List.copyOf(locals);
+            java.util.Objects.requireNonNull(result);
+            if(argc!=arguments.size() || variables!=locals.size())
+                throw new IllegalArgumentException("Invalid AIR type vector length");
+        }
+        public Function(String name, int argc, int variables, List<Block> blocks, List<Call> calls) {
+            this(name,argc,variables,blocks,calls,Type.I64,
+                java.util.Collections.nCopies(argc,Type.I64),java.util.Collections.nCopies(variables,Type.I64));
+        }
     }
 
     private AirWordClass() {}
@@ -87,7 +103,7 @@ public final class AirWordClass {
         return ClassFile.of().build(owner,cb -> {
             for(int i=0;i<functions.size();i++) if(imports[i]<0) {
                 Function f=functions.get(i);
-                cb.withMethodBody(f.name(),descriptor(f.argc()),ACC_PUBLIC|ACC_STATIC,
+                cb.withMethodBody(f.name(),descriptor(f),ACC_PUBLIC|ACC_STATIC,
                     code->body(code,f,owner,functions,memory,imports));
             }
         });
@@ -97,10 +113,24 @@ public final class AirWordClass {
         return name.matches("[A-Za-z_$][A-Za-z0-9_$]*");
     }
 
-    private static MethodTypeDesc descriptor(int argc) {
-        ClassDesc[] args=new ClassDesc[argc];
-        Arrays.fill(args,CD_long);
-        return MethodTypeDesc.of(CD_long,args);
+    private static ClassDesc desc(Type t) { return t==Type.F64 ? CD_double : CD_long; }
+
+    private static MethodTypeDesc descriptor(Function f) {
+        return MethodTypeDesc.of(desc(f.result()),f.arguments().stream().map(AirWordClass::desc).toList());
+    }
+
+    private static void get(CodeBuilder code,Type t,int n) {
+        if(t==Type.F64) code.dload(n);
+        else code.lload(n);
+    }
+    private static void put(CodeBuilder code,Type t,int n) {
+        if(t==Type.F64) code.dstore(n);
+        else code.lstore(n);
+    }
+    private static void typed(CodeBuilder code,Type[] types,int id,Type expected,int base) {
+        int n=index(id,types.length,"operand");
+        if(types[n]!=expected) throw new IllegalArgumentException("Invalid AIR operand type for value "+id);
+        get(code,expected,base+2*n);
     }
 
     private static void body(CodeBuilder code, Function f, ClassDesc owner, List<Function> functions, ClassDesc memory, int[] imports) {
@@ -108,20 +138,36 @@ public final class AirWordClass {
         List<Block> blocks=f.blocks();
         Label[] labels=blocks.stream().map(block->code.newLabel()).toArray(Label[]::new);
         int base=2*(argc+variables);
-        for(int i=0;i<variables;i++) code.lconst_0().lstore(2*(argc+i));
+        for(int i=0;i<variables;i++) {
+            if(f.locals().get(i)==Type.F64) code.dconst_0();
+            else code.lconst_0();
+            put(code,f.locals().get(i),2*(argc+i));
+        }
         for(int k=0;k<blocks.size();k++) {
             Block block=blocks.get(k);
             int size=block.code().size();
             if(size>4096) throw new IllegalArgumentException("Invalid JVM AIR block size");
             code.labelBinding(labels[k]);
-            int[] slots=new int[size];
-            Arrays.fill(slots,-1);
+            Type[] types=new Type[size];
             for(int i=0;i<size;i++) {
                 Value v=block.code().get(i);
+                Type result=Type.I64;
                 switch(v.op()) {
-                case ARG -> code.lload(2*index(v.imm(),argc,"argument"));
+                case ARG -> {
+                    int n=index(v.imm(),argc,"argument");
+                    result=f.arguments().get(n);
+                    get(code,result,2*n);
+                }
                 case IMM -> code.ldc(v.imm());
-                case VGET -> code.lload(2*(argc+index(v.imm(),variables,"variable")));
+                case FIMM -> {
+                    code.ldc(Double.longBitsToDouble(v.imm()));
+                    result=Type.F64;
+                }
+                case VGET -> {
+                    int n=index(v.imm(),variables,"variable");
+                    result=f.locals().get(n);
+                    get(code,result,2*(argc+n));
+                }
                 case CALL -> {
                     Call call=f.calls().get(index(v.imm(),f.calls().size(),"call"));
                     Function callee=functions.get(index(call.target(),functions.size(),"callee"));
@@ -129,9 +175,11 @@ public final class AirWordClass {
                         throw new IllegalArgumentException("Wrong AIR call arity for "+callee.name());
                     int bound=imports[call.target()];
                     if(bound>=0) code.ldc(DynamicConstantDesc.ofNamed(BSM_CLASS_DATA_AT,"_",CD_MethodHandle,bound));
-                    for(int arg:call.args()) code.lload(slot(slots,arg));
-                    if(bound>=0) code.invokevirtual(CD_MethodHandle,"invokeExact",descriptor(callee.argc()));
-                    else code.invokestatic(owner,callee.name(),descriptor(callee.argc()));
+                    for(int j=0;j<callee.argc();j++)
+                        typed(code,types,call.args().get(j),callee.arguments().get(j),base);
+                    if(bound>=0) code.invokevirtual(CD_MethodHandle,"invokeExact",descriptor(callee));
+                    else code.invokestatic(owner,callee.name(),descriptor(callee));
+                    result=callee.result();
                 }
                 case LOAD, STORE -> {
                     int mode=Math.toIntExact(v.imm());
@@ -139,20 +187,57 @@ public final class AirWordClass {
                     if(memory==null || (width!=1 && width!=2 && width!=4 && width!=8) ||
                        (mode & ~(v.op()==Op.LOAD ? 31 : 15))!=0)
                         throw new IllegalArgumentException("Invalid or unbound AIR memory operation");
-                    code.lload(slot(slots,v.a()));
+                    typed(code,types,v.a(),Type.I64,base);
                     if(v.op()==Op.STORE) {
-                        code.lload(slot(slots,v.b())).ldc(mode)
-                            .invokestatic(memory,"store",MethodTypeDesc.ofDescriptor("(JJI)V"));
+                        typed(code,types,v.b(),Type.I64,base);
+                        code.ldc(mode).invokestatic(memory,"store",MethodTypeDesc.ofDescriptor("(JJI)V"));
                         continue;
                     }
                     code.ldc(mode).invokestatic(memory,"load",MethodTypeDesc.ofDescriptor("(JI)J"));
                 }
                 case VSET -> {
-                    code.lload(slot(slots,v.a())).lstore(2*(argc+index(v.imm(),variables,"variable")));
+                    int n=index(v.imm(),variables,"variable");
+                    typed(code,types,v.a(),f.locals().get(n),base);
+                    put(code,f.locals().get(n),2*(argc+n));
                     continue;
                 }
+                case FNEG,F2I -> {
+                    typed(code,types,v.a(),Type.F64,base);
+                    if(v.op()==Op.FNEG) {code.dneg(); result=Type.F64;}
+                    else code.d2l();
+                }
+                case I2F -> {
+                    typed(code,types,v.a(),Type.I64,base);
+                    code.l2d();
+                    result=Type.F64;
+                }
+                case FADD,FSUB,FMUL,FDIV,FEQ,FNE,FLT,FLE,FGT,FGE -> {
+                    typed(code,types,v.a(),Type.F64,base);
+                    typed(code,types,v.b(),Type.F64,base);
+                    switch(v.op()) {
+                    case FADD -> code.dadd();
+                    case FSUB -> code.dsub();
+                    case FMUL -> code.dmul();
+                    case FDIV -> code.ddiv();
+                    // Order predicates are false for NaN. Equality is ordered;
+                    // inequality is true when unordered (NaN != anything).
+                    case FEQ -> {code.dcmpl(); flag(code,Op.EQ);}
+                    case FNE -> {code.dcmpl(); flag(code,Op.NE);}
+                    case FLT -> {code.dcmpg(); flag(code,Op.SLT);}
+                    case FLE -> {code.dcmpg(); flag(code,Op.SLE);}
+                    case FGT -> {code.dcmpl(); flag(code,Op.SGT);}
+                    case FGE -> {code.dcmpl(); flag(code,Op.SGE);}
+                    default -> throw new AssertionError(v.op());
+                    }
+                    if(v.op()==Op.FADD || v.op()==Op.FSUB || v.op()==Op.FMUL || v.op()==Op.FDIV)
+                        result=Type.F64;
+                }
                 case COPY, NEG, BNOT, ZERO -> {
-                    code.lload(slot(slots,v.a()));
+                    if(v.op()==Op.COPY) {
+                        result=types[index(v.a(),types.length,"copy")];
+                        if(result==null) throw new IllegalArgumentException("AIR copy of unavailable value");
+                    }
+                    typed(code,types,v.a(),result,base);
                     switch(v.op()) {
                     case NEG -> code.lneg();
                     case BNOT -> code.ldc(-1L).lxor();
@@ -163,16 +248,26 @@ public final class AirWordClass {
                     default -> {}
                     }
                 }
-                default -> binary(code,v.op(),slot(slots,v.a()),slot(slots,v.b()));
+                default -> {
+                    int a=index(v.a(),types.length,"left operand"), b=index(v.b(),types.length,"right operand");
+                    if(types[a]!=Type.I64 || types[b]!=Type.I64)
+                        throw new IllegalArgumentException("Integer AIR operation on invalid operand");
+                    binary(code,v.op(),base+2*a,base+2*b);
                 }
-                slots[i]=base+2*i;
-                code.lstore(slots[i]);
+                }
+                types[i]=result;
+                put(code,result,base+2*i);
             }
             switch(block.exit()) {
-            case RET -> code.lload(slot(slots,block.value())).lreturn();
+            case RET -> {
+                typed(code,types,block.value(),f.result(),base);
+                if(f.result()==Type.F64) code.dreturn();
+                else code.lreturn();
+            }
             case JUMP -> code.goto_(labels[index(block.target(),labels.length,"jump")]);
             case JZ, JNZ -> {
-                code.lload(slot(slots,block.value())).lconst_0().lcmp();
+                typed(code,types,block.value(),Type.I64,base);
+                code.lconst_0().lcmp();
                 Label dest=labels[index(block.target(),labels.length,"target")];
                 if(block.exit()==Exit.JZ) code.ifeq(dest);
                 else code.ifne(dest);
@@ -186,12 +281,6 @@ public final class AirWordClass {
         if(n<0 || n>=length) throw new IllegalArgumentException("Invalid AIR "+what+": "+n);
         return (int)n;
     }
-    private static int slot(int[] slots,int n) {
-        int result=slots[index(n,slots.length,"operand")];
-        if(result<0) throw new IllegalArgumentException("AIR operand is not a prior value of this block: "+n);
-        return result;
-    }
-
     private static void binary(CodeBuilder c,Op op,int a,int b) {
         if(op==Op.SDIV) {
             // AIR's signed word divide traps on the lone overflow pair.

@@ -106,6 +106,23 @@ public final class JvmWordClassOracle {
                 throw new AssertionError("Invalid import table accepted");
             } catch(IllegalArgumentException expected) {}
         }
+        var i64=AirWordClass.Type.I64;
+        var f64=AirWordClass.Type.F64;
+        var addTyped=new AirWordClass.Function("addTyped",2,1,List.of(
+            b(RET,5,0,0,v(ARG,0,0,0),v(ARG,0,0,1),v(I2F,0,0,0),v(FADD,2,1,0),
+                        v(VSET,3,0,0),v(VGET,0,0,0))),
+            List.of(),f64,List.of(i64,f64),List.of(f64));
+        var typed=load(AirWordClass.emitModule("WordDouble",List.of(addTyped)))
+            .getMethod("addTyped",long.class,double.class);
+        if(typed.getReturnType()!=double.class || (double)typed.invoke(null,2L,3.75)!=5.75)
+            throw new AssertionError("Wrong typed Java descriptor or arithmetic");
+        var badFloat=new AirWordClass.Function("badFloat",1,0,List.of(
+            b(RET,1,0,0,v(ARG,0,0,0),v(FNEG,0,0,0))),
+            List.of(),f64,List.of(i64),List.of());
+        try {
+            AirWordClass.emitModule("BadDouble",List.of(badFloat));
+            throw new AssertionError("Ill-typed AIR floating operand accepted");
+        } catch(IllegalArgumentException expected) {}
         System.out.println("JVM-emitted AIR loop matched 1001 inputs; divide traps, direct module calls, and invalid input checks passed");
     }
 }
