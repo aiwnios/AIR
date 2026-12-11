@@ -724,36 +724,61 @@ static int backedge(const AirFunction *f,unsigned k) {
   return 0;
 }
 
-/* Small reducibility fast path: every backward edge must target the same
- * header, and the interval [head,tail] must have no other entry. Natural
- * loops of this shape need a Wasm loop label, never a dispatch pc. Skip
- * switches and exception re-entry; neither is an ordinary branch edge. */
-typedef struct { unsigned head, tail; } WasmLoop;
-static int single_loop(const AirFunction *f,WasmLoop *loop) {
-  unsigned h=UINT_MAX,t=0;
-  for (unsigned k=0;k<f->nb;k++) {
+/* Each backedge to h extends one lexical loop interval [h,end). Accept a
+ * forest of nested/disjoint intervals; no edge may enter an interval except
+ * at its header. Switches and exception re-entry keep their dispatcher.
+ * Each region opens one forward block per directly contained entry (other
+ * than the region's own header), followed by each child loop at its header.
+ * Planning is linear in the number of blocks and does not recurse. */
+typedef struct {
+  unsigned end, parent, labels, closes;
+  unsigned forward_level, loop_level, active;
+} WasmRegion;
+
+static WasmRegion *structured_loops(const AirFunction *f) {
+  unsigned root=f->nb, owner=root;
+  for (unsigned k=0;k<root;k++) if (f->block[k].exit==AIR_SWITCH) return NULL;
+  WasmRegion *p=calloc((size_t)root+1,sizeof *p);
+  if (!p) return NULL; /* the ordinary dispatcher needs no plan */
+  p[root].end=root;
+  for (unsigned k=0;k<root;k++) {
     const AirBlock *b=&f->block[k];
-    if (b->exit==AIR_SWITCH) return 0;
-    if ((b->exit!=AIR_JMP && b->exit!=AIR_JNZ) || b->target>k) continue;
-    if (h!=UINT_MAX && h!=b->target) return 0;
-    h=b->target; t=k;
+    if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target<=k)
+      p[b->target].end=k+1;
   }
-  if (h==UINT_MAX) return 0;
-  for (unsigned k=0;k<h;k++) {
+  for (unsigned k=0;k<root;k++) {
+    while (owner!=root && p[owner].end==k) owner=p[owner].parent;
+    p[k].parent=owner; /* owner of the forward landing label, even for headers */
+    if (k) p[owner].labels++;
+    if (p[k].end) {
+      if (p[k].end>p[owner].end) goto fallback; /* crossing intervals */
+      p[p[k].end-1].closes++;
+      owner=k;
+    }
+  }
+  unsigned open=p[root].labels;
+  for (unsigned k=0;k<root;k++) {
     const AirBlock *b=&f->block[k];
-    if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target>h && b->target<=t) return 0;
+    if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target>k) {
+      unsigned landing=p[b->target].parent;
+      if (landing!=root && k<landing) goto fallback; /* side entry */
+    }
+    if (k) p[k].forward_level=open--;
+    if (p[k].end) {
+      p[k].loop_level=++open;
+      open+=p[k].labels;
+    }
+    p[k].active=open;
+    open-=p[k].closes;
   }
-  loop->head=h; loop->tail=t; return 1;
+  return p;
+fallback:
+  free(p); return NULL;
 }
 
-/* Forward targets are enclosing block ends. The extra loop label lies
- * between its internal forward labels and the outer (exit) labels. */
-static unsigned branch_depth(WasmLoop loop,unsigned k,unsigned dst) {
-  if (dst<=k) return loop.tail-k; /* the unique loop header */
-  unsigned depth=dst-k-1;
-  if (k<loop.head && dst>loop.tail) depth-=loop.tail-loop.head;
-  if (k>=loop.head && k<=loop.tail && dst>loop.tail) depth++;
-  return depth;
+static unsigned branch_depth(const WasmRegion *p,unsigned k,unsigned dst) {
+  if (!p) return dst-k-1; /* ordered CFG, or a dispatcher's direct forward edge */
+  return p[k].active-(dst<=k ? p[dst].loop_level : p[dst].forward_level);
 }
 
 static void poll_backedge(Wasm *w,const AirWasmJitOptions *poll,unsigned ffi,
@@ -815,6 +840,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   AirAllocation alloc={0};
   AirRelocs pending={0};
   unsigned *try_depth=NULL;
+  WasmRegion *regions=NULL;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI && !scratch_count) scratch_count=1;
@@ -918,8 +944,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   }
   int dispatch=has_try;
   for (unsigned k=0;k<f->nb && !dispatch;k++) dispatch=backedge(f,k);
-  WasmLoop loop={UINT_MAX,UINT_MAX};
-  if (dispatch && !has_try && single_loop(f,&loop)) dispatch=0;
+  if (dispatch && !has_try && (regions=structured_loops(f))) dispatch=0;
   int polling=0;
   if (!bundle && poll)
     for (unsigned k=0;k<f->nb && !polling;k++) polling=backedge(f,k);
@@ -1031,7 +1056,8 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     for (unsigned i=0;i<ntry;i++) uleb(&w,try_depth[i]);
     uleb(&w,cases);
   } else {
-    for (unsigned k=1;k<f->nb;k++) if (k<=loop.head || k>loop.tail) {
+    unsigned labels=regions ? regions[f->nb].labels : f->nb-1;
+    for (unsigned j=0;j<labels;j++) {
       put(&w,0x02); put(&w,0x40);
     }
   }
@@ -1039,9 +1065,9 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
     if (dispatch) put(&w,0x0b); /* expose the next br_table case */
-    if (k==loop.head) {
+    if (regions && regions[k].end) {
       put(&w,0x03); put(&w,0x40);
-      for (unsigned j=k;j<loop.tail;j++) { put(&w,0x02); put(&w,0x40); }
+      for (unsigned j=0;j<regions[k].labels;j++) { put(&w,0x02); put(&w,0x40); }
     }
     AirMaskedBranch mask_branch;
     int use_mask_branch=air_match_masked_branch(f,&alloc,b,&mask_branch);
@@ -1086,7 +1112,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
             local(&w,0x20,base+b->result);
             put(&w,0x50); put(&w,0x45); /* i64 nonzero -> i32 */
           }
-          local(&w,0x0d,branch_depth(loop,k,b->target));
+          local(&w,0x0d,branch_depth(regions,k,b->target));
         }
         break;
       }
@@ -1102,7 +1128,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     case AIR_NEXT: case AIR_JMP:
       if (!dispatch || (!has_try && (b->exit==AIR_NEXT || b->target>k))) {
         if (b->exit==AIR_JMP && b->target!=k+1) {
-          local(&w,0x0c,branch_depth(loop,k,b->target));
+          local(&w,0x0c,branch_depth(regions,k,b->target));
         }
         break;
       }
@@ -1110,8 +1136,8 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       local(&w,0x21,pc); local(&w,0x0c,cases-k-emitted_tries); break;
     default: why="unsupported wasm branch"; line=(unsigned)b->line; goto fail;
     }
-    if (k==loop.tail) {
-      put(&w,0x0b); /* loop end */
+    if (regions && regions[k].closes) {
+      for (unsigned j=0;j<regions[k].closes;j++) put(&w,0x0b); /* loop end */
       if (k+1==f->nb) put(&w,0); /* final backedge has no fallthrough */
     }
     if (!dispatch && k+1<f->nb) put(&w,0x0b);
@@ -1146,12 +1172,12 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     size_finish(&w,mark);
   }
   if (w.failed) { why="wasm module exceeds output capacity"; goto fail; }
-  free(pt); free(try_depth); air_release_allocation(&alloc);
+  free(pt); free(try_depth); free(regions); air_release_allocation(&alloc);
   *out=(AirMachineCode){w.p,w.len};
   if (relocs) *relocs=pending;
   return 1;
 fail:
-  free(w.p); free(pt); free(try_depth); free(pending.items); air_release_allocation(&alloc);
+  free(w.p); free(pt); free(try_depth); free(regions); free(pending.items); air_release_allocation(&alloc);
   return air_compile_fail(error,why,line);
 }
 

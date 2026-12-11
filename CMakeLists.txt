@@ -89,6 +89,11 @@ if(AIR_BUILD_TESTS)
   if(AIR_BUILD_TOOLS)
     find_program(AIR_NODE node)
     if(AIR_NODE)
+      foreach(target IN ITEMS wasm32 wasm64)
+        add_test(NAME air_${target}_loops COMMAND "${AIR_NODE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm_loops.mjs" "$<TARGET_FILE:airc>" "${target}")
+        set_tests_properties(air_${target}_loops PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+      endforeach()
       add_test(NAME air_wasm_mask COMMAND "${AIR_NODE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm_mask.mjs" "$<TARGET_FILE:airc>")
       add_test(NAME air_wasm_fill COMMAND "${AIR_NODE}"
