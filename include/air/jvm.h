@@ -39,14 +39,19 @@ typedef struct {
   size_t naddresses;
   const AirJvmBinding *blobs; /* AIR_DATA_ADDR value -> module blob index */
   size_t nblobs;
+  const unsigned *managed_calls; /* fixed indirect AIR_CALL value IDs, disjoint from calls */
+  size_t nmanaged_calls;
 } AirJvmMethod;
 typedef struct { const char *name; uint64_t initial; } AirJvmGlobal;
 
 /* Emits one class with direct static calls and shared 64-bit integer fields.
  * Symbolic addresses cannot escape their call or 8-byte load/store. Direct
  * calls may be short or use a symbolic AIR_DATA_ADDR/AIR_SHORT_ADDR operand.
- * Every call must be explicitly bound. A void call has no usable result;
- * its value ID may only be used as the dummy AIR_RET in a void method.
+ * Every call must be explicitly bound. A managed_calls[] site accepts only
+ * a matching registered Java handle, never a native address. Managed calls
+ * need the Java 22+ runtime but do not require native-memory opt-in. A void
+ * direct call has no usable result; its value ID may only be used as the
+ * dummy AIR_RET in a void method.
  * native_memory also permits the raw
  * load/store and bounded private frames described above, not native calls.
  * All inputs are borrowed; successful output is owned as in air_compile_jvm. */

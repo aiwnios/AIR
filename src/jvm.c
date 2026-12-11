@@ -57,7 +57,8 @@ static unsigned kind(AirType t) { return t==AIR_F32 ? J_FLOAT : t==AIR_F64 ? J_D
 typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
                F_BITS, D_BITS, TRAP_INIT, DIV_INIT, MEM_LOAD, MEM_STORE,
                MEM_ALLOC, MEM_FREE, MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
-               MEM_BITOP, FRAME_BITOP, FRAME_FAIL, NATIVE_CALL, SEGMENT_LOAD, MODULE_BLOB, HELPER_COUNT } Helper;
+               MEM_BITOP, FRAME_BITOP, FRAME_FAIL, NATIVE_CALL, MANAGED_CALL,
+               SEGMENT_LOAD, MODULE_BLOB, HELPER_COUNT } Helper;
 static const struct { const char *owner, *name, *desc; } helpers[] = {
   [DIVU]={"java/lang/Long","divideUnsigned","(JJ)J"},
   [REMU]={"java/lang/Long","remainderUnsigned","(JJ)J"},
@@ -83,7 +84,8 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [MEM_BITOP]={"air/runtime/NativeMemory","bitOp","(JJI)J"},
   [FRAME_BITOP]={"air/runtime/NativeMemory","bitOpFrame","(JJIJJ)J"},
   [FRAME_FAIL]={"java/lang/IndexOutOfBoundsException","<init>","()V"},
-  [NATIVE_CALL]={"air/runtime/NativeCalls","invoke","(J[JLjava/lang/String;)J"}
+  [NATIVE_CALL]={"air/runtime/NativeCalls","invoke","(J[JLjava/lang/String;)J"},
+  [MANAGED_CALL]={"air/runtime/NativeCalls","invokeManaged","(J[JLjava/lang/String;)J"}
 };
 typedef struct { unsigned pos, block; } Fixup;
 typedef struct {
@@ -98,7 +100,7 @@ typedef struct {
   unsigned *call_binding, *global_binding, *address_binding, *blob_binding;
   unsigned self, *blob_strings;
   const AirJvmBlob *module_blobs;
-  uint8_t *symbolic_callee;
+  uint8_t *symbolic_callee, *managed_call;
   const MethodRef *module_targets;
   const GlobalRef *module_globals;
   unsigned max_stack;
@@ -300,17 +302,19 @@ static void small_int(Jvm *j,unsigned value) {
   else ins2(j,SIPUSH,value); /* caller limits to 0..255 */
 }
 
-static const char *emit_native_call(Jvm *j,const AirValue *v) {
+static const char *emit_indirect_call(Jvm *j,const AirValue *v,int managed) {
   const AirFunction *f=j->f;
   const AirCall *call=&f->calls[v->aux];
   if (call->is_short || call->is_vararg || call->has_vargc_val || call->vargc_imm)
-    return "JVM native calls require a fixed, non-short C ABI";
+    return managed ? "JVM managed calls require a fixed indirect call" :
+                     "JVM native calls require a fixed, non-short C ABI";
   if (call->nargs>NATIVE_CALL_MAX_ARGS)
-    return "JVM native call exceeds 64 arguments";
+    return managed ? "JVM managed call exceeds 64 arguments" : "JVM native call exceeds 64 arguments";
   if (air_int_width(f->v[v->a].type)!=64 || j->slots[v->a]==UINT_MAX)
-    return "JVM native call target must be an available 64-bit integer";
+    return managed ? "JVM managed call target must be an available 64-bit integer" :
+                     "JVM native call target must be an available 64-bit integer";
   if (!native_carrier(v->type) || !!call->ret_f64!=air_is_float_type(v->type))
-    return "invalid JVM native call result carrier";
+    return managed ? "invalid JVM managed call result carrier" : "invalid JVM native call result carrier";
 
   /* air_valid has checked that target/arg indices refer to earlier values
    * inside this block; reject result-less operands in addition. */
@@ -320,7 +324,7 @@ static const char *emit_native_call(Jvm *j,const AirValue *v) {
     AirType t=f->v[arg->val].type;
     if (!native_carrier(t) || !!arg->is_f64!=air_is_float_type(t) ||
         j->slots[arg->val]==UINT_MAX)
-      return "invalid JVM native call argument carrier";
+      return managed ? "invalid JVM managed call argument carrier" : "invalid JVM native call argument carrier";
     signature[n]=(char)kind(t);
   }
   signature[call->nargs]=':';
@@ -338,7 +342,7 @@ static const char *emit_native_call(Jvm *j,const AirValue *v) {
   }
   unsigned utf_id=utf(j,signature), string_id=pool(j,8); /* CONSTANT_String */
   u2(&j->cp,utf_id); ins2(j,LDC_W,string_id);
-  invoke(j,NATIVE_CALL);
+  invoke(j,managed?MANAGED_CALL:NATIVE_CALL);
   if (v->type==AIR_F32) { op(j,L2I); invoke(j,F_FROM_BITS); }
   else if (v->type==AIR_F64) invoke(j,D_FROM_BITS);
   return NULL;
@@ -550,7 +554,8 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
     break;
   case AIR_CALL: {
     unsigned binding=j->call_binding ? j->call_binding[id] : 0;
-    const char *why=binding ? emit_module_call(j,v,binding) : emit_native_call(j,v);
+    int managed=j->managed_call && j->managed_call[id];
+    const char *why=binding ? emit_module_call(j,v,binding) : emit_indirect_call(j,v,managed);
     if (why || is_void_call(j,id)) return why;
     break;
   }
@@ -873,7 +878,8 @@ static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size
   if ((!m->calls && m->ncalls) || m->ncalls>f->nv ||
       (!m->globals && m->nglobals) || m->nglobals>f->nv ||
       (!m->addresses && m->naddresses) || m->naddresses>f->nv ||
-      (!m->blobs && m->nblobs) || m->nblobs>f->nv)
+      (!m->blobs && m->nblobs) || m->nblobs>f->nv ||
+      (!m->managed_calls && m->nmanaged_calls) || m->nmanaged_calls>f->nv)
     return "invalid JVM module binding arrays";
   if (m->naddresses && !native_memory)
     return "JVM module address providers require native-memory opt-in";
@@ -885,7 +891,9 @@ static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size
   j->symbolic_callee=calloc(n,1);
   if (m->naddresses) j->address_binding=calloc(n,sizeof *j->address_binding);
   if (m->nblobs) j->blob_binding=calloc(n,sizeof *j->blob_binding);
+  if (m->nmanaged_calls) j->managed_call=calloc(n,1);
   if ((m->nblobs && !j->blob_binding) || !j->call_binding || !j->global_binding || !j->symbolic_callee ||
+      (m->nmanaged_calls && !j->managed_call) ||
       (m->naddresses && !j->address_binding))
     return "cannot allocate JVM module binding maps";
   for (size_t i=0;i<m->nglobals;i++) {
@@ -934,6 +942,20 @@ static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size
       j->symbolic_callee[v->a]=1;
     }
   }
+  for (size_t i=0;i<m->nmanaged_calls;i++) {
+    unsigned id=m->managed_calls[i];
+    if (id>=f->nv) return "invalid JVM managed call value index";
+    const AirValue *v=&f->v[id]; *line=(unsigned)v->line;
+    if (v->op!=AIR_CALL) return "JVM managed call binding requires AIR_CALL";
+    if (j->managed_call[id] || j->call_binding[id])
+      return "duplicate or conflicting JVM managed call binding";
+    const AirCall *call=&f->calls[v->aux];
+    if (call->is_short || call->is_vararg || call->has_vargc_val || call->vargc_imm)
+      return "JVM managed calls require a fixed indirect call";
+    if (is_symbol(j,v->a) || provided_address(j,v->a) || provided_blob(j,v->a))
+      return "JVM managed call target cannot be a symbolic or native address";
+    j->managed_call[id]=1;
+  }
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i]; *line=(unsigned)v->line;
     int arity=air_arity(v->op), mem=v->op==AIR_LOAD || v->op==AIR_STORE;
@@ -952,7 +974,8 @@ static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size
         return "JVM module global access must use a 64-bit integer load or store";
     }
     if (v->op==AIR_CALL) {
-      if (!j->call_binding[i]) return "unbound JVM module call";
+      if (!j->call_binding[i] && (!j->managed_call || !j->managed_call[i]))
+        return "unbound JVM module call";
       const AirCall *call=&f->calls[v->aux];
       for (unsigned k=0;k<call->nargs;k++) {
         unsigned arg=f->call_args[call->arg_start+k].val;
@@ -1243,8 +1266,8 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
     j.f=methods[i].function; line=0;
     if (module) why=bind_method(&j,&methods[i],nmethods,nimports,nglobals,nblobs,native_memory,&line);
     if (!why) why=compile_method(&j,&members,code_attr,&m[i],&line);
-    free(j.call_binding); free(j.global_binding); free(j.symbolic_callee); free(j.address_binding); free(j.blob_binding);
-    j.call_binding=NULL; j.global_binding=NULL; j.symbolic_callee=NULL; j.address_binding=NULL; j.blob_binding=NULL;
+    free(j.call_binding); free(j.global_binding); free(j.symbolic_callee); free(j.address_binding); free(j.blob_binding); free(j.managed_call);
+    j.call_binding=NULL; j.global_binding=NULL; j.symbolic_callee=NULL; j.address_binding=NULL; j.blob_binding=NULL; j.managed_call=NULL;
     if (why) goto done;
   }
   if (chunks) {

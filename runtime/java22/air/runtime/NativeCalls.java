@@ -23,7 +23,8 @@ public final class NativeCalls {
     private static final long MANAGED_TAG = 0x4641495200000000L;
     private static final long MANAGED_ID_MASK = 0xffffffffL;
     private static final AtomicLong NEXT_MANAGED_ID = new AtomicLong(1);
-    private static final ConcurrentMap<Long, Registration> REGISTERED = new ConcurrentHashMap<>();
+    private static final ConcurrentMap<Long, Registration> NATIVE = new ConcurrentHashMap<>();
+    private static final ConcurrentMap<Long, Registration> MANAGED = new ConcurrentHashMap<>();
     private static final MethodHandle UNPACK_F = adapter("unpackF", float.class, long.class);
     private static final MethodHandle UNPACK_D = adapter("unpackD", double.class, long.class);
     private static final MethodHandle PACK_F = adapter("packF", long.class, float.class);
@@ -47,7 +48,7 @@ public final class NativeCalls {
 
         /** Prevent future lookups. The caller must let outstanding calls return before unloading. */
         @Override public void close() {
-            REGISTERED.remove(handle, this);
+            registry(handle).remove(handle, this);
         }
     }
 
@@ -63,7 +64,7 @@ public final class NativeCalls {
             throw new IllegalArgumentException("Expected a live, non-null native symbol");
         }
         long address = symbol.address();
-        if ((address & ~MANAGED_ID_MASK) == MANAGED_TAG) {
+        if (hasManagedTag(address)) {
             throw new IllegalArgumentException("Native symbol collides with reserved managed handles");
         }
 
@@ -75,7 +76,7 @@ public final class NativeCalls {
         FunctionDescriptor desc = FunctionDescriptor.of(layout(type.returnType()), parameters);
         MethodHandle call = Linker.nativeLinker().downcallHandle(symbol, desc);
         Registration entry = new Registration(address, signature, rawCarriers(call, type));
-        if (REGISTERED.putIfAbsent(entry.handle, entry) != null) {
+        if (NATIVE.putIfAbsent(entry.handle, entry) != null) {
             throw new IllegalArgumentException("Native symbol already registered");
         }
         return entry;
@@ -97,7 +98,7 @@ public final class NativeCalls {
         if (id > MANAGED_ID_MASK) throw new IllegalStateException("Out of managed call handles");
 
         Registration entry = new Registration(MANAGED_TAG | id, signature, call);
-        REGISTERED.put(entry.handle, entry);
+        MANAGED.put(entry.handle, entry);
         return entry;
     }
 
@@ -107,7 +108,31 @@ public final class NativeCalls {
      * result is zero-extended into the returned long.
      */
     public static long invoke(long handle, long[] rawArgs, String signature) {
-        Registration entry = REGISTERED.get(handle);
+        return invokeRegistered(registry(handle), handle, rawArgs, signature);
+    }
+
+    /**
+     * Call a registered Java method only. A raw address, even one registered
+     * for the matching native-call signature, cannot enter this dispatch.
+     */
+    public static long invokeManaged(long handle, long[] rawArgs, String signature) {
+        if (!hasManagedTag(handle)) {
+            throw new IllegalArgumentException("Expected a managed AIR call handle");
+        }
+        return invokeRegistered(MANAGED, handle, rawArgs, signature);
+    }
+
+    private static boolean hasManagedTag(long handle) {
+        return (handle & ~MANAGED_ID_MASK) == MANAGED_TAG;
+    }
+
+    private static ConcurrentMap<Long, Registration> registry(long handle) {
+        return hasManagedTag(handle) ? MANAGED : NATIVE;
+    }
+
+    private static long invokeRegistered(ConcurrentMap<Long, Registration> registered,
+                                         long handle, long[] rawArgs, String signature) {
+        Registration entry = registered.get(handle);
         if (entry == null || !entry.signature.equals(signature)) {
             throw new IllegalArgumentException("Call handle and signature are not registered");
         }
