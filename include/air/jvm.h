@@ -33,13 +33,16 @@ typedef struct {
   size_t ncalls;
   const AirJvmBinding *globals; /* zero-offset data/short address value -> global index */
   size_t nglobals;
+  unsigned returns_void; /* Emit JVM V; AIR_RET's integer operand is a dummy. */
 } AirJvmMethod;
 typedef struct { const char *name; uint64_t initial; } AirJvmGlobal;
 
 /* Emits one class with direct static calls and shared 64-bit integer fields.
  * Symbolic addresses cannot escape their call or 8-byte load/store. Direct
  * calls may be short or use a symbolic AIR_DATA_ADDR/AIR_SHORT_ADDR operand.
- * Every call must be explicitly bound. native_memory also permits the raw
+ * Every call must be explicitly bound. A void call has no usable result;
+ * its value ID may only be used as the dummy AIR_RET in a void method.
+ * native_memory also permits the raw
  * load/store and bounded private frames described above, not native calls.
  * All inputs are borrowed; successful output is owned as in air_compile_jvm. */
 int air_compile_jvm_module(const char *class_name,

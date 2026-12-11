@@ -8,7 +8,7 @@
  * Between AIR instructions the JVM operand stack is empty. Variables occupy
  * stable local slots; SSA temporaries reuse a fresh local area in each block. */
 enum {
-  J_LONG = 'J', J_FLOAT = 'F', J_DOUBLE = 'D',
+  J_LONG = 'J', J_FLOAT = 'F', J_DOUBLE = 'D', J_VOID = 'V',
   NOP = 0x00, ICONST_M1 = 0x02, ICONST_0 = 0x03, LCONST_0 = 0x09,
   FCONST_0 = 0x0b, DCONST_0 = 0x0e, BIPUSH = 0x10, SIPUSH = 0x11,
   LDC_W = 0x13, LDC2_W = 0x14, LLOAD = 0x16, FLOAD = 0x17, DLOAD = 0x18,
@@ -77,7 +77,7 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
 };
 typedef struct { unsigned pos, block; } Fixup;
 typedef struct {
-  unsigned name, sig, ref, arg_slots;
+  unsigned name, sig, ref, arg_slots, result_kind;
   char desc[259];
 } MethodRef;
 typedef struct { unsigned name, ref; } GlobalRef;
@@ -323,7 +323,7 @@ static const char *emit_module_call(Jvm *j,const AirValue *v,unsigned binding) {
   const MethodRef *target=&j->module_methods[binding-1];
   unsigned argc=(unsigned)strlen(target->desc)-3;
   if (call->is_vararg || call->has_vargc_val || call->vargc_imm ||
-      call->nargs!=argc || kind(v->type)!=(unsigned)target->desc[argc+2] ||
+      call->nargs!=argc || kind(v->type)!=(target->result_kind==J_VOID?J_LONG:target->result_kind) ||
       !!call->ret_f64!=air_is_float_type(v->type))
     return "incompatible JVM module call signature";
   for (unsigned n=0;n<argc;n++) {
@@ -338,8 +338,14 @@ static const char *emit_module_call(Jvm *j,const AirValue *v,unsigned binding) {
   ins2(j,INVOKESTATIC,target->ref);
   return NULL;
 }
-static int has_result(AirOp op) {
-  return op!=AIR_NOP && op!=AIR_VSET && op!=AIR_STORE && !symbolic_addr(op);
+static int is_void_call(const Jvm *j,unsigned id) {
+  unsigned binding=j->call_binding ? j->call_binding[id] : 0;
+  return binding && j->module_methods[binding-1].result_kind==J_VOID;
+}
+static int has_result(const Jvm *j,unsigned id) {
+  AirOp op=j->f->v[id].op;
+  return op!=AIR_NOP && op!=AIR_VSET && op!=AIR_STORE && !symbolic_addr(op) &&
+         !is_void_call(j,id);
 }
 
 /* JVM memory deliberately uses native addresses only at the last step. The
@@ -484,7 +490,7 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
   case AIR_CALL: {
     unsigned binding=j->call_binding ? j->call_binding[id] : 0;
     const char *why=binding ? emit_module_call(j,v,binding) : emit_native_call(j,v);
-    if (why) return why;
+    if (why || is_void_call(j,id)) return why;
     break;
   }
   case AIR_LOAD: case AIR_STORE: {
@@ -524,11 +530,12 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
 }
 
 static unsigned return_op(unsigned rt) {
-  return rt==J_LONG?LRETURN:rt==J_FLOAT?FRETURN:DRETURN;
+  return rt==J_VOID?RETURN:rt==J_LONG?LRETURN:rt==J_FLOAT?FRETURN:DRETURN;
 }
 static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
   const AirFunction *f=j->f;
-  if (air_exit_has_value(b->exit) && j->slots[b->result]==UINT_MAX)
+  int returns_void=b->exit==AIR_RET && rt==J_VOID;
+  if (!returns_void && air_exit_has_value(b->exit) && j->slots[b->result]==UINT_MAX)
     return "JVM block result has no value";
   switch (b->exit) {
   case AIR_NEXT: return NULL;
@@ -538,11 +545,13 @@ static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
     get(j,b->result); op(j,LCONST_0); op(j,LCMP);
     ins2(j,IFEQ,8); go_block(j,b->target); return NULL;
   case AIR_RET: {
-    AirType t=f->v[b->result].type;
-    get(j,b->result);
-    if (air_int_signed(t)) extend(j,air_int_width(t),1);
+    if (!returns_void) {
+      AirType t=f->v[b->result].type;
+      get(j,b->result);
+      if (air_int_signed(t)) extend(j,air_int_width(t),1);
+    }
     if (j->frame_ref) {
-      local(j,rt,j->ret_slot,1);
+      if (!returns_void) local(j,rt,j->ret_slot,1);
       go_block(j,f->nb); /* common epilogue, outside the protected body */
     } else op(j,return_op(rt));
     return NULL;
@@ -694,7 +703,8 @@ static const char *validate_function(const AirFunction *f,int native_memory,int 
   return NULL;
 }
 
-static const char *signature(const AirFunction *f,MethodRef *m,unsigned *line) {
+static const char *signature(const AirJvmMethod *method,MethodRef *m,unsigned *line) {
+  const AirFunction *f=method->function;
   unsigned rt=0;
   char *desc=m->desc;
   for (unsigned i=0;i<f->nv;i++) {
@@ -720,8 +730,13 @@ static const char *signature(const AirFunction *f,MethodRef *m,unsigned *line) {
     }
     rt=t;
   }
+  if (method->returns_void) {
+    if (f->ret_f64) return "void JVM method must use integer AIR return placeholders";
+    rt=J_VOID;
+  }
   if (!rt && f->ret_f64) return "floating JVM result lacks a typed return";
   if (!rt) rt=J_LONG; /* throw-only or infinite-loop function */
+  m->result_kind=rt;
   desc[f->argc+1]=')'; desc[f->argc+2]=(char)rt; desc[f->argc+3]=0;
   return NULL;
 }
@@ -736,6 +751,7 @@ static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size
                                int native_memory,unsigned *line) {
   const AirFunction *f=m->function;
   static const char escape[]="unsupported JVM module symbol use or escape";
+  static const char void_use[]="JVM void call result is used as a value";
   if ((!m->calls && m->ncalls) || m->ncalls>f->nv ||
       (!m->globals && m->nglobals) || m->nglobals>f->nv)
     return "invalid JVM module binding arrays";
@@ -771,6 +787,8 @@ static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size
     if (symbolic_addr(v->op) && !is_symbol(j,i)) return "unbound JVM module address";
     if (arity>=1 && is_symbol(j,v->a) && (!mem || !j->global_binding[v->a])) return escape;
     if ((arity>=2 && is_symbol(j,v->b)) || (arity>=3 && is_symbol(j,v->c))) return escape;
+    if ((arity>=1 && is_void_call(j,v->a)) || (arity>=2 && is_void_call(j,v->b)) ||
+        (arity>=3 && is_void_call(j,v->c))) return void_use;
     if (mem) {
       unsigned global=j->global_binding[v->a];
       if (!global && !native_memory) return "JVM module raw memory requires native-memory opt-in";
@@ -782,15 +800,20 @@ static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size
     if (v->op==AIR_CALL) {
       if (!j->call_binding[i]) return "unbound JVM module call";
       const AirCall *call=&f->calls[v->aux];
-      for (unsigned k=0;k<call->nargs;k++)
-        if (is_symbol(j,f->call_args[call->arg_start+k].val)) return escape;
+      for (unsigned k=0;k<call->nargs;k++) {
+        unsigned arg=f->call_args[call->arg_start+k].val;
+        if (is_symbol(j,arg)) return escape;
+        if (is_void_call(j,arg)) return void_use;
+      }
     }
   }
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
-    if (air_exit_has_value(b->exit) && is_symbol(j,b->result)) {
+    if (air_exit_has_value(b->exit)) {
       *line=(unsigned)b->line;
-      return escape;
+      if (is_symbol(j,b->result)) return escape;
+      if (is_void_call(j,b->result) && !(b->exit==AIR_RET && m->returns_void))
+        return void_use;
     }
   }
   *line=0;
@@ -814,7 +837,7 @@ static void write_method(Jvm *j,Bytes *members,unsigned access,unsigned name,uns
 static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const MethodRef *m,
                                   unsigned *error_line) {
   const AirFunction *f=j->f;
-  const char *why=NULL; unsigned line=0,rt=(unsigned)m->desc[f->argc+2],base=0;
+  const char *why=NULL; unsigned line=0,rt=m->result_kind,base=0;
   int needs_scratch=0, framed=0, has_ret=0;
   unsigned try_start=0,try_end=0,handler=0;
   j->body.n=0; j->body.bad=0;
@@ -838,7 +861,7 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     line=0;
     j->frame_raw_slot=base; base+=2;
     j->frame_low_slot=base; base+=2;
-    if (has_ret) { j->ret_slot=base; base+=rt==J_FLOAT?1:2; }
+    if (has_ret && rt!=J_VOID) { j->ret_slot=base; base+=rt==J_FLOAT?1:2; }
 
     /* Align the base of the backing allocation to 16. Keep the unadjusted
      * allocation address for free(); only the usable logical extent is checked.
@@ -870,7 +893,7 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     j->labels[k]=(unsigned)j->body.n;
     for (unsigned i=b->start;i<b->end;i++) {
       const AirValue *v=&f->v[i]; line=(unsigned)v->line;
-      if (!has_result(v->op)) j->slots[i]=UINT_MAX;
+      if (!has_result(j,i)) j->slots[i]=UINT_MAX;
       else {
         j->slots[i]=slot; slot+=kind(v->type)==J_FLOAT?1:2;
         if (slot>65535) { why="JVM block exceeds 65535 local slots"; goto done; }
@@ -889,7 +912,8 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     if (has_ret) {
       j->labels[f->nb]=try_end;
       free_frame(j);
-      local(j,rt,j->ret_slot,0); op(j,return_op(rt));
+      if (rt!=J_VOID) local(j,rt,j->ret_slot,0);
+      op(j,return_op(rt));
     }
     handler=(unsigned)j->body.n;
     /* The handler starts with the original Throwable on the stack. Free
@@ -944,7 +968,7 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
     names[i]=methods[i].name;
     if (!identifier(names[i],0)) { why="invalid JVM method name"; goto done; }
     why=validate_function(methods[i].function,native_memory,module,&line);
-    if (!why) why=signature(methods[i].function,&m[i],&line);
+    if (!why) why=signature(&methods[i],&m[i],&line);
     if (why) goto done;
     m[i].name=utf(&j,names[i]);
     m[i].sig=utf(&j,m[i].desc);
