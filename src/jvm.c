@@ -3,7 +3,8 @@
 #include <string.h>
 
 /* Classfile version 49: the JVM infers verifier types at joins, so no
- * StackMapTable is needed. Only regular Java 8 library methods are used.
+ * StackMapTable is needed. Scalar methods have no external dependencies
+ * beyond Java 8; native memory uses the explicit Unsafe runtime profile.
  * Between AIR instructions the JVM operand stack is empty. Variables occupy
  * stable local slots; SSA temporaries reuse a fresh local area in each block. */
 enum {
@@ -51,7 +52,8 @@ static void u4(Bytes *b, uint32_t v) { u2(b,v>>16); u2(b,v); }
 static unsigned kind(AirType t) { return t==AIR_F32 ? J_FLOAT : t==AIR_F64 ? J_DOUBLE : J_LONG; }
 
 typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
-               F_BITS, D_BITS, TRAP_INIT, DIV_INIT, HELPER_COUNT } Helper;
+               F_BITS, D_BITS, TRAP_INIT, DIV_INIT, MEM_LOAD, MEM_STORE,
+               HELPER_COUNT } Helper;
 static const struct { const char *owner, *name, *desc; } helpers[] = {
   [DIVU]={"java/lang/Long","divideUnsigned","(JJ)J"},
   [REMU]={"java/lang/Long","remainderUnsigned","(JJ)J"},
@@ -63,7 +65,9 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [F_BITS]={"java/lang/Float","floatToRawIntBits","(F)I"},
   [D_BITS]={"java/lang/Double","doubleToRawLongBits","(D)J"},
   [TRAP_INIT]={"java/lang/IllegalStateException","<init>","()V"},
-  [DIV_INIT]={"java/lang/ArithmeticException","<init>","()V"}
+  [DIV_INIT]={"java/lang/ArithmeticException","<init>","()V"},
+  [MEM_LOAD]={"air/runtime/NativeMemory","load","(JI)J"},
+  [MEM_STORE]={"air/runtime/NativeMemory","store","(JJI)V"}
 };
 typedef struct { unsigned pos, block; } Fixup;
 typedef struct {
@@ -221,6 +225,17 @@ static void float_to_unsigned(Jvm *j,unsigned a) {
   here(j,end); here(j,end2);
 }
 
+/* The runtime uses AIR aux verbatim: byte count in the low nibble, sign
+ * extension (loads only) in bit 4, and raw floating-point bits in bit 5.
+ * Floating conversion is bit reinterpretation here, not in the runtime. */
+static int native_mode_valid(unsigned mode,unsigned value_kind,int store) {
+  if (value_kind==J_FLOAT) return mode==(32|4);
+  if (value_kind==J_DOUBLE) return mode==(32|8);
+  unsigned width=mode&15u;
+  return !(mode&~(store?15u:31u)) && (width==1 || width==2 || width==4 || width==8);
+}
+static int has_result(AirOp op) { return op!=AIR_NOP && op!=AIR_VSET && op!=AIR_STORE; }
+
 static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
   const AirFunction *f=j->f;
   unsigned a=v->a,b=v->b,c=v->c,tk=kind(v->type);
@@ -330,6 +345,26 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
     if (v->op==AIR_F2I) { get(j,a); op(j,ak==J_FLOAT?F2L:D2L); }
     else float_to_unsigned(j,a);
     break;
+  case AIR_LOAD: case AIR_STORE: {
+    int store=v->op==AIR_STORE;
+    unsigned mode=(unsigned)v->aux;
+    if (air_int_width(f->v[a].type)!=64)
+      return "JVM native memory address must be a 64-bit integer";
+    if (!native_mode_valid(mode,store?bk:tk,store))
+      return "invalid JVM native memory width, flags, or value type";
+    get(j,a);
+    if (store) {
+      get(j,b);
+      if (bk==J_FLOAT) { invoke(j,F_BITS); op(j,I2L); extend(j,32,0); }
+      else if (bk==J_DOUBLE) invoke(j,D_BITS);
+    }
+    op(j,BIPUSH); op(j,mode);
+    invoke(j,store?MEM_STORE:MEM_LOAD);
+    if (store) return NULL;
+    if (tk==J_FLOAT) { op(j,L2I); invoke(j,F_FROM_BITS); }
+    else if (tk==J_DOUBLE) invoke(j,D_FROM_BITS);
+    break;
+  }
   case AIR_BITCAST_I2F:
     if (ak!=J_LONG || tk==J_LONG) return mismatch;
     get(j,a); if (tk==J_FLOAT) op(j,L2I); invoke(j,tk==J_FLOAT?F_FROM_BITS:D_FROM_BITS); break;
@@ -380,8 +415,9 @@ static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
   default: return "JVM does not support indirect jumps";
   }
 }
-static const char *unsupported(AirOp x) {
-  if ((unsigned)x<=AIR_VSET || (x>=AIR_ZERO && x<=AIR_BITCAST_F2I) || x==AIR_FCONVERT)
+static const char *unsupported(AirOp x,int native_memory) {
+  if ((unsigned)x<=AIR_VSET || (x>=AIR_ZERO && x<=AIR_BITCAST_F2I) || x==AIR_FCONVERT ||
+      (native_memory && (x==AIR_LOAD || x==AIR_STORE)))
     return NULL;
   switch (x) {
 #define AIR_OPCODE(symbol,name) case symbol: return "JVM does not support AIR " #name;
@@ -391,8 +427,8 @@ static const char *unsupported(AirOp x) {
   }
 }
 
-int air_compile_jvm(const AirFunction *f,const char *class_name,const char *method_name,
-                    AirMachineCode *out,AirCompileError *error) {
+static int compile_jvm(const AirFunction *f,const char *class_name,const char *method_name,
+                       AirMachineCode *out,AirCompileError *error,int native_memory) {
   if (error) *error=(AirCompileError){0};
   if (!f || !out || out->bytes || out->size || !f->block || (!f->v && f->nv) ||
       (!f->vars && f->nvars) || (!f->param_f64 && f->argc))
@@ -403,7 +439,7 @@ int air_compile_jvm(const AirFunction *f,const char *class_name,const char *meth
       f->nvars>65535 || f->argc>255)
     return air_compile_fail(error,"AIR function exceeds JVM limits",0);
   for (unsigned i=0;i<f->nv;i++) {
-    const char *why=unsupported(f->v[i].op);
+    const char *why=unsupported(f->v[i].op,native_memory);
     if (why) return air_compile_fail(error,why,(unsigned)f->v[i].line);
   }
   if (f->is_vararg || f->nasms || f->npins || f->bc_fail_fn)
@@ -467,7 +503,7 @@ int air_compile_jvm(const AirFunction *f,const char *class_name,const char *meth
     j.labels[k]=(unsigned)j.body.n;
     for (unsigned i=b->start;i<b->end;i++) {
       const AirValue *v=&f->v[i]; line=(unsigned)v->line;
-      if (v->op==AIR_NOP || v->op==AIR_VSET) j.slots[i]=UINT_MAX;
+      if (!has_result(v->op)) j.slots[i]=UINT_MAX;
       else {
         j.slots[i]=slot; slot+=kind(v->type)==J_FLOAT?1:2;
         if (slot>65535) { why="JVM block exceeds 65535 local slots"; goto done; }
@@ -504,4 +540,14 @@ done:
   free(file.p); free(j.cp.p); free(j.body.p); free(j.slots);
   free(j.var); free(j.labels); free(j.fix);
   return why ? air_compile_fail(error,why,line) : 1;
+}
+
+int air_compile_jvm(const AirFunction *f,const char *class_name,const char *method_name,
+                    AirMachineCode *out,AirCompileError *error) {
+  return compile_jvm(f,class_name,method_name,out,error,0);
+}
+
+int air_compile_jvm_unsafe(const AirFunction *f,const char *class_name,const char *method_name,
+                           AirMachineCode *out,AirCompileError *error) {
+  return compile_jvm(f,class_name,method_name,out,error,1);
 }
