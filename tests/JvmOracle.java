@@ -69,8 +69,9 @@ public final class JvmOracle {
             -32768, -129, -128, -1, 0, 1, 2, 7, 63, 127, 128, 255, 32767, 65535,
             0x7fffffffL, 0xffffffffL, 0x100000000L, Long.MAX_VALUE};
         for (long a : edges) {
-            eq("many locals", Wide.calc(a, 1), a + 2100 * 7);
+            eq("many locals", Wide.calc(a, 1), a + 5500 * 7);
             eq("long forward branch", Wide.calc(a, 0), a);
+            eq("mutable slot snapshot", Snapshot.calc(a, a * 5 + 2), a - (a * 5 + 2));
             for (long b : edges) integers(a, b);
         }
         Random random = new Random(0x4149524aL);
