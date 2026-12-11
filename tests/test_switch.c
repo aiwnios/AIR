@@ -12,6 +12,14 @@
 
 #define LENGTH(a) (sizeof(a) / sizeof((a)[0]))
 
+#if defined(__linux__) && defined(__x86_64__)
+/* Keep GCC from folding the SysV and Win64 indirect calls into one call. */
+static __attribute__((noinline)) uint64_t call_dispatch_win(void *entry, uint64_t input) {
+  uint64_t (__attribute__((ms_abi)) *win)(uint64_t)=entry;
+  return win(input);
+}
+#endif
+
 static void dispatch(int mode) {
   /* Dense checked, dense proven, sparse, and dense with a default hole. */
   static const int64_t keys[][8] = {
@@ -112,8 +120,7 @@ static void dispatch(int mode) {
         uint64_t got;
 #if defined(__x86_64__)
         if (t==AIR_TARGET_X64_WIN64) {
-          uint64_t (__attribute__((ms_abi)) *win)(uint64_t)=entry;
-          got=win(input);
+          got=call_dispatch_win(entry,input);
         } else
 #endif
         {
