@@ -245,6 +245,16 @@ py_test(
     tags = ["manual", "requires-jdk"],
 )
 
+py_test(
+    name = "air_jvm_bitop_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_bitop.py"],
+    main = "tests/test_jvm_bitop.py",
+    args = ["$(rootpath :airc)", "$(rootpath :jvm_runtime_src)"],
+    data = [":airc", ":jvm_runtime_src", "tests/JvmBitOpOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
 cc_test(
     name = "air_text_api_test",
     size = "small",

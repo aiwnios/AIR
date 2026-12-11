@@ -171,3 +171,24 @@ keeps one mutable address throughout the class lifetime. Keep the generated
 `air.runtime.ModuleBlobs`, `StaticData`, and `NativeMemory` in the Java
 runtime. Individual blobs must be 1–32,767 bytes, with power-of-two alignment
 up to 64; the sum of padded blob extents must fit within 64 MiB.
+
+### JVM native bit operations
+
+The unsafe JVM memory profile supports `AIR_BITOP` with a 64-bit address
+and signed 64-bit bit index. It returns the previous bit, as 0 or 1. The
+index chooses byte `base + (bit >> 3)` and the low three bits select a
+lane inside that byte, including for negative indices. In `aux`, the low
+bit requests locking and the remaining bits select test, set, reset, or
+complement (0–3). Tests are ordinary reads even when the lock bit is set,
+matching the x64 emitter. Unlocked mutations use ordinary byte accesses.
+
+Locked mutations use a volatile 32-bit native compare-and-swap loop and
+change only the selected bit. The JVM profile requires a 4-byte-aligned
+base and a live, writable aligned 4-byte word containing the bit. Misaligned
+bases are rejected, rather than relying on unaligned CAS or falling back to
+an ordinary write. The selected byte itself can be any lane in the word.
+This access footprint differs from native x64's memory operand; the CAS
+uses the host's byte order, while bit numbering in each byte is unchanged.
+For private frames AIR checks the complete byte or CAS word before access.
+For caller memory the host owns that bounds and lifetime contract. A plain
+access is not a substitute for an atomic access to shared memory.
