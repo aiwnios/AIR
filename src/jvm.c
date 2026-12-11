@@ -167,6 +167,12 @@ static void raise_exception(Jvm *j,Helper h) {
 }
 static void constant(Jvm *j,unsigned k,uint64_t bits) {
   if (k==J_LONG && bits<=1) { op(j,LCONST_0+(unsigned)bits); return; }
+  if (k==J_FLOAT && (bits==0 || bits==0x3f800000u || bits==0x40000000u)) {
+    op(j, FCONST_0+(bits==0 ? 0 : bits==0x3f800000u ? 1 : 2)); return;
+  }
+  if (k==J_DOUBLE && (bits==0 || bits==UINT64_C(0x3ff0000000000000))) {
+    op(j,DCONST_0+(bits!=0)); return;
+  }
   if (k==J_LONG && (bits<=32767 || bits>=UINT64_MAX-32767)) {
     if (bits==UINT64_MAX || bits<=5) op(j,(ICONST_0+(unsigned)bits)&255);
     else if (bits<=127 || bits>=UINT64_MAX-127) { op(j,BIPUSH); op(j,(unsigned)bits); }
@@ -179,10 +185,23 @@ static void constant(Jvm *j,unsigned k,uint64_t bits) {
 }
 static void local(Jvm *j,unsigned k,unsigned slot,int store) {
   unsigned byte=(k==J_LONG?LLOAD:k==J_FLOAT?FLOAD:DLOAD)+(store ? LSTORE-LLOAD:0);
-  if (slot<=255) { op(j,byte); op(j,slot); }
+  if (slot<=3) {
+    unsigned short_base=k==J_LONG?0x1e:k==J_FLOAT?0x22:0x26; /* lload_0, fload_0, dload_0 */
+    op(j,short_base+slot+(store?0x21:0));
+  } else if (slot<=255) { op(j,byte); op(j,slot); }
   else { op(j,WIDE); ins2(j,byte,slot); }
 }
-static void get(Jvm *j,unsigned id) { local(j,kind(j->f->v[id].type),j->slots[id],0); }
+
+#define JVM_INLINE_IMM (UINT_MAX-1)
+static void get(Jvm *j,unsigned id) {
+  const AirValue *v=&j->f->v[id];
+  unsigned slot=j->slots[id];
+  if (slot==JVM_INLINE_IMM) {
+    unsigned width=air_int_width(v->type);
+    uint64_t bits=width && width<64 ? v->imm&((UINT64_C(1)<<width)-1) : v->imm;
+    constant(j,kind(v->type),bits);
+  } else local(j,kind(v->type),slot,0);
+}
 static void extend(Jvm *j,unsigned width,int sign) {
   if (!width || width>=64) return;
   if (!sign) { constant(j,J_LONG,(UINT64_C(1)<<width)-1); op(j,LAND); }
@@ -492,7 +511,10 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
   case AIR_VSET: {
     AirType vt=f->vars[v->imm].type;
     if (kind(vt)!=ak) return mismatch;
-    get(j,a); extend(j,air_int_width(vt),0); local(j,ak,j->var[v->imm],1); return NULL;
+    if (j->var[v->imm]!=UINT_MAX) {
+      get(j,a); extend(j,air_int_width(vt),0); local(j,ak,j->var[v->imm],1);
+    }
+    return NULL;
   }
   case AIR_COPY:
     if (ak!=tk) return mismatch;
@@ -1044,6 +1066,55 @@ static void write_method(Jvm *j,Bytes *members,unsigned access,unsigned name,uns
   u2(members,0);
 }
 
+typedef struct { unsigned last, expires; } LocalLife;
+
+static void local_lifetimes(const AirFunction *f,LocalLife *life,unsigned *end, uint8_t *read_var) {
+  for (unsigned i=0;i<f->nv;i++) {
+    life[i].last=i;
+    end[i]=UINT_MAX;
+  }
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    for (unsigned i=b->start;i<b->end;i++) {
+      const AirValue *v=&f->v[i];
+      if (v->op==AIR_VGET) read_var[v->imm]=1;
+      if (v->op==AIR_CALL) {
+        const AirCall *call=&f->calls[v->aux];
+        if (!call->is_short) life[v->a].last=i;
+        for (unsigned a=0;a<call->nargs;a++)
+          life[f->call_args[call->arg_start+a].val].last=i;
+        if (call->has_vargc_val) life[call->vargc_val].last=i;
+      } else {
+        int arity=air_arity(v->op);
+        if (arity>=1) life[v->a].last=i;
+        if (arity>=2) life[v->b].last=i;
+        if (arity>=3) life[v->c].last=i;
+      }
+    }
+    if (air_exit_has_value(b->exit)) life[b->result].last=b->end;
+    for (unsigned i=b->start;i<b->end;i++) if (life[i].last<b->end) {
+      unsigned at=life[i].last;
+      life[i].expires=end[at];
+      end[at]=i;
+    }
+  }
+}
+
+static void local_aliases(const AirFunction *f,const LocalLife *life,
+                          unsigned *next_set,uint8_t *alias) {
+  for (unsigned i=0;i<f->nvars;i++) next_set[i]=UINT_MAX;
+  for (unsigned i=f->nv;i--;) {
+    const AirValue *v=&f->v[i];
+    if (v->op==AIR_VSET) next_set[v->imm]=i;
+    else if (v->op==AIR_VGET && life[i].last<=next_set[v->imm]) {
+      AirType vt=f->vars[v->imm].type;
+      /* Narrow variables are normalized when written. Loading the old
+       * value as an operand of the next VSET still precedes that write. */
+      alias[i]=vt==v->type || (air_int_width(v->type)==64 && kind(vt)==J_LONG);
+    }
+  }
+}
+
 static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const MethodRef *m,
                                   unsigned *error_line) {
   const AirFunction *f=j->f;
@@ -1053,10 +1124,18 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
   j->body.n=0; j->body.bad=0;
   j->max_stack=12; /* native operations use at most nine slots before a call */
   j->nfix=0;
-  j->slots=calloc(f->nv?f->nv:1,sizeof *j->slots);
-  j->var=calloc(f->nvars?f->nvars:1,sizeof *j->var);
+  size_t nv=f->nv?f->nv:1, nvars=f->nvars?f->nvars:1;
+  j->slots=calloc(nv,sizeof *j->slots);
+  j->var=calloc(nvars,sizeof *j->var);
   j->labels=calloc((size_t)f->nb+1,sizeof *j->labels);
-  if (!j->slots || !j->var || !j->labels) { why="cannot allocate JVM local layout"; goto done; }
+  LocalLife *life=malloc(nv*sizeof *life);
+  unsigned *end=malloc(nv*sizeof *end), *free_one=malloc(nv*sizeof *free_one),
+           *free_two=malloc(nv*sizeof *free_two);
+  uint8_t *read_var=calloc(nvars,1), *alias=calloc(nv,1);
+  if (!j->slots || !j->var || !j->labels || !life || !end || !free_one ||
+      !free_two || !read_var || !alias) { why="cannot allocate JVM local layout"; goto done; }
+  local_lifetimes(f,life,end,read_var);
+  local_aliases(f,life,j->var,alias); /* reuse the var array before allocation */
   for (unsigned i=0;i<f->nv;i++) {
     needs_scratch |= f->v[i].op==AIR_UMULHI;
     framed |= f->v[i].op==AIR_FRAME_ADDR;
@@ -1087,6 +1166,7 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
   }
   for (unsigned i=0;i<f->nvars;i++) {
     if ((unsigned)f->vars[i].type>=AIR_TYPE_COUNT) { why="invalid JVM virtual variable type"; goto done; }
+    if (!read_var[i]) { j->var[i]=UINT_MAX; continue; }
     unsigned t=kind(f->vars[i].type);
     j->var[i]=base; base+=t==J_FLOAT?1:2;
     if (base>65535) { why="JVM method exceeds 65535 local slots"; goto done; }
@@ -1099,18 +1179,35 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
   j->maxlocals=base;
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
-    unsigned slot=base;
+    unsigned slot=base, nfree_one=0, nfree_two=0;
     j->labels[k]=(unsigned)j->body.n;
     for (unsigned i=b->start;i<b->end;i++) {
       const AirValue *v=&f->v[i]; line=(unsigned)v->line;
+      int emit=1;
       if (!has_result(j,i)) j->slots[i]=UINT_MAX;
+      else if (v->op==AIR_IMM) { j->slots[i]=JVM_INLINE_IMM; emit=0; }
+      else if (v->op==AIR_ARG && (!air_int_width(v->type) || air_int_width(v->type)==64)) {
+        j->slots[i]=j->args[v->imm]; emit=0;
+      } else if (alias[i]) { j->slots[i]=j->var[v->imm]; emit=0; }
       else {
-        j->slots[i]=slot; slot+=kind(v->type)==J_FLOAT?1:2;
-        if (slot>65535) { why="JVM block exceeds 65535 local slots"; goto done; }
+        int single=kind(v->type)==J_FLOAT;
+        unsigned *pool=single?free_one:free_two, *count=single?&nfree_one:&nfree_two;
+        if (*count) j->slots[i]=pool[--*count];
+        else {
+          j->slots[i]=slot; slot+=single?1:2;
+          if (slot>65535) { why="JVM block exceeds 65535 local slots"; goto done; }
+        }
       }
-      why=emit_value(j,v,i);
+      if (emit) why=emit_value(j,v,i);
       if (why) goto done;
       if (j->body.bad || j->cp.bad) break;
+      for (unsigned v_id=end[i];v_id!=UINT_MAX;v_id=life[v_id].expires) {
+        unsigned dead=j->slots[v_id];
+        if (dead>=base && dead<slot) {
+          if (kind(f->v[v_id].type)==J_FLOAT) free_one[nfree_one++]=dead;
+          else free_two[nfree_two++]=dead;
+        }
+      }
     }
     if (j->maxlocals<slot) j->maxlocals=slot;
     if (!j->body.bad && !j->cp.bad) { line=(unsigned)b->line; why=emit_exit(j,b,rt); }
@@ -1141,6 +1238,7 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
   if (members->bad) why="cannot allocate JVM class members";
 done:
   free(j->slots); free(j->var); free(j->labels); free(j->frame_ref);
+  free(life); free(end); free(free_one); free(free_two); free(read_var); free(alias);
   j->slots=NULL; j->var=NULL; j->labels=NULL; j->frame_ref=NULL;
   *error_line=line;
   return why;
