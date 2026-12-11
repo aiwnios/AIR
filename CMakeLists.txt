@@ -100,6 +100,12 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm.py" "$<TARGET_FILE:airc>"
         --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}")
     endif()
+    if(Python3_Interpreter_FOUND AND AIR_JAVA AND AIR_JAVAC AND NOT CMAKE_CROSSCOMPILING)
+      add_test(NAME air_jvm_unsafe COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_unsafe.py" "$<TARGET_FILE:airc>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
+        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
+    endif()
     find_program(AIR_NODE node)
     if(AIR_NODE)
       foreach(target IN ITEMS wasm32 wasm64)
