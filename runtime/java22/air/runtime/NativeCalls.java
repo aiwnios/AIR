@@ -11,13 +11,18 @@ import java.lang.invoke.MethodType;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Optional Java 22+ bridge for trusted, explicitly registered native symbols.
- * No names or addresses are resolved by invoke; the application owns linkage
- * and must keep the defining native library and its symbol alive during calls.
+ * Optional Java 22+ bridge for trusted, explicitly registered call targets.
+ * The application supplies either a live native symbol or a Java method handle.
+ * Invoke never resolves a name or converts an unregistered token into an address.
  */
 public final class NativeCalls {
+    // Separate managed tokens from the native addresses accepted by register.
+    private static final long MANAGED_TAG = 0x4641495200000000L;
+    private static final long MANAGED_ID_MASK = 0xffffffffL;
+    private static final AtomicLong NEXT_MANAGED_ID = new AtomicLong(1);
     private static final ConcurrentMap<Long, Registration> REGISTERED = new ConcurrentHashMap<>();
     private static final MethodHandle UNPACK_F = adapter("unpackF", float.class, long.class);
     private static final MethodHandle UNPACK_D = adapter("unpackD", double.class, long.class);
@@ -27,19 +32,22 @@ public final class NativeCalls {
     private NativeCalls() {}
 
     public static final class Registration implements AutoCloseable {
-        private final long address;
+        private final long handle;
         private final String signature;
         private final MethodHandle call;
 
-        private Registration(long address, String signature, MethodHandle call) {
-            this.address = address;
+        private Registration(long handle, String signature, MethodHandle call) {
+            this.handle = handle;
             this.signature = signature;
             this.call = call;
         }
 
-        /** Prevent new lookups. The caller must let outstanding calls return before unloading. */
+        /** AIR call target: a native address or an opaque, call-only managed token. */
+        public long handle() { return handle; }
+
+        /** Prevent future lookups. The caller must let outstanding calls return before unloading. */
         @Override public void close() {
-            REGISTERED.remove(address, this);
+            REGISTERED.remove(handle, this);
         }
     }
 
@@ -51,66 +59,109 @@ public final class NativeCalls {
      */
     public static Registration register(MemorySegment symbol, String signature) {
         Objects.requireNonNull(symbol, "symbol");
-        Objects.requireNonNull(signature, "signature");
-        if (!symbol.isNative() || symbol.address() == 0 || !symbol.scope().isAlive()) {
+        if (!symbol.isNative() || !symbol.scope().isAlive() || symbol.address() == 0) {
             throw new IllegalArgumentException("Expected a live, non-null native symbol");
         }
-        int args = signature.length() - 2;
-        if (args < 0 || args > 64 || signature.charAt(args) != ':') {
-            throw new IllegalArgumentException("Expected J/F/D arguments followed by : and a J/F/D result");
+        long address = symbol.address();
+        if ((address & ~MANAGED_ID_MASK) == MANAGED_TAG) {
+            throw new IllegalArgumentException("Native symbol collides with reserved managed handles");
         }
 
-        MemoryLayout[] parameters = new MemoryLayout[args];
-        MethodHandle[] adapters = new MethodHandle[args];
-        for (int i = 0; i < args; ++i) {
-            char type = signature.charAt(i);
-            parameters[i] = layout(type);
-            adapters[i] = type == 'F' ? UNPACK_F : type == 'D' ? UNPACK_D : null;
+        MethodType type = parse(signature);
+        MemoryLayout[] parameters = new MemoryLayout[type.parameterCount()];
+        for (int i = 0; i < parameters.length; ++i) {
+            parameters[i] = layout(type.parameterType(i));
         }
-        char result = signature.charAt(args + 1);
-        FunctionDescriptor type = FunctionDescriptor.of(layout(result), parameters);
-        MethodHandle call = Linker.nativeLinker().downcallHandle(symbol, type);
-        call = MethodHandles.filterArguments(call, 0, adapters);
-        if (result != 'J') {
-            call = MethodHandles.filterReturnValue(call, result == 'F' ? PACK_F : PACK_D);
-        }
-        call = call.asSpreader(long[].class, args);
-        Registration entry = new Registration(symbol.address(), signature, call);
-        if (REGISTERED.putIfAbsent(entry.address, entry) != null) {
+        FunctionDescriptor desc = FunctionDescriptor.of(layout(type.returnType()), parameters);
+        MethodHandle call = Linker.nativeLinker().downcallHandle(symbol, desc);
+        Registration entry = new Registration(address, signature, rawCarriers(call, type));
+        if (REGISTERED.putIfAbsent(entry.handle, entry) != null) {
             throw new IllegalArgumentException("Native symbol already registered");
         }
         return entry;
     }
 
     /**
-     * Call a registered native symbol with raw carriers. The low 32 bits of an F
-     * argument are IEEE-754 float bits. D uses all 64 bits. An F result is
-     * zero-extended into the returned long.
+     * Register a trusted Java method handle with the same exact J/F/D signature.
+     * The returned token identifies the method for AIR calls only. It is not a
+     * memory address and is never passed to the foreign linker.
      */
-    public static long invoke(long address, long[] rawArgs, String signature) {
-        Registration entry = REGISTERED.get(address);
+    public static Registration registerManaged(MethodHandle target, String signature) {
+        Objects.requireNonNull(target, "target");
+        MethodType type = parse(signature);
+        if (!type.equals(target.type())) {
+            throw new IllegalArgumentException("Managed method type does not match signature");
+        }
+        MethodHandle call = rawCarriers(target, type);
+        long id = NEXT_MANAGED_ID.getAndUpdate(value -> value <= MANAGED_ID_MASK ? value + 1 : value);
+        if (id > MANAGED_ID_MASK) throw new IllegalStateException("Out of managed call handles");
+
+        Registration entry = new Registration(MANAGED_TAG | id, signature, call);
+        REGISTERED.put(entry.handle, entry);
+        return entry;
+    }
+
+    /**
+     * Call a registered native or managed target with raw carriers. The low 32
+     * bits of an F argument are IEEE-754 float bits. D uses all 64 bits. An F
+     * result is zero-extended into the returned long.
+     */
+    public static long invoke(long handle, long[] rawArgs, String signature) {
+        Registration entry = REGISTERED.get(handle);
         if (entry == null || !entry.signature.equals(signature)) {
-            throw new IllegalArgumentException("Native address and signature are not registered");
+            throw new IllegalArgumentException("Call handle and signature are not registered");
         }
         if (rawArgs == null || rawArgs.length != signature.length() - 2) {
-            throw new IllegalArgumentException("Native argument count does not match signature");
+            throw new IllegalArgumentException("Argument count does not match registered signature");
         }
         try {
             return (long) entry.call.invokeExact(rawArgs);
         } catch (RuntimeException | Error e) {
             throw e;
         } catch (Throwable t) {
-            throw new IllegalStateException("Native call failed", t);
+            throw new IllegalStateException("Registered call failed", t);
         }
     }
 
-    private static MemoryLayout layout(char type) {
-        switch (type) {
-            case 'J': return ValueLayout.JAVA_LONG;
-            case 'F': return ValueLayout.JAVA_FLOAT;
-            case 'D': return ValueLayout.JAVA_DOUBLE;
-            default: throw new IllegalArgumentException("Unsupported native carrier: " + type);
+    private static MethodType parse(String signature) {
+        Objects.requireNonNull(signature, "signature");
+        int args = signature.length() - 2;
+        if (args < 0 || args > 64 || signature.charAt(args) != ':') {
+            throw new IllegalArgumentException("Expected J/F/D arguments followed by : and a J/F/D result");
         }
+        Class<?>[] parameters = new Class<?>[args];
+        for (int i = 0; i < args; ++i) parameters[i] = carrier(signature.charAt(i));
+        return MethodType.methodType(carrier(signature.charAt(args + 1)), parameters);
+    }
+
+    private static Class<?> carrier(char type) {
+        return switch (type) {
+            case 'J' -> long.class;
+            case 'F' -> float.class;
+            case 'D' -> double.class;
+            default -> throw new IllegalArgumentException("Unsupported call carrier: " + type);
+        };
+    }
+
+    private static MethodHandle rawCarriers(MethodHandle call, MethodType type) {
+        MethodHandle[] adapters = new MethodHandle[type.parameterCount()];
+        for (int i = 0; i < adapters.length; ++i) {
+            Class<?> param = type.parameterType(i);
+            adapters[i] = param == float.class ? UNPACK_F : param == double.class ? UNPACK_D : null;
+        }
+        call = MethodHandles.filterArguments(call, 0, adapters);
+        Class<?> result = type.returnType();
+        if (result != long.class) {
+            call = MethodHandles.filterReturnValue(call, result == float.class ? PACK_F : PACK_D);
+        }
+        return call.asSpreader(long[].class, adapters.length);
+    }
+
+    private static MemoryLayout layout(Class<?> type) {
+        if (type == long.class) return ValueLayout.JAVA_LONG;
+        if (type == float.class) return ValueLayout.JAVA_FLOAT;
+        if (type == double.class) return ValueLayout.JAVA_DOUBLE;
+        throw new AssertionError(type);
     }
 
     private static MethodHandle adapter(String name, Class<?> dest, Class<?> src) {
