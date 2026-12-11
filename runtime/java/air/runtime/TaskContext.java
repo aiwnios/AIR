@@ -29,6 +29,14 @@ public final class TaskContext {
         requireScope().gsValue = value;
     }
 
+    /** An embedding may opt into the bound task without requiring a task scope. */
+    public static long fsOrZero(long offset) {
+        Scope s=current.get();
+        if(s==null) return 0;
+        if(s.fsOffset!=offset) throw new IllegalStateException("unbound AIR task segment "+offset);
+        return s.fsValue;
+    }
+
     /** Called by emitted bytecode. A bound zero is distinct from a missing binding. */
     public static long load(int selector, long offset) {
         Scope s = requireScope();

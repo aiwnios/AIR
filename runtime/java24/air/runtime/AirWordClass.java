@@ -6,7 +6,9 @@ import java.lang.classfile.Label;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.DynamicConstantDesc;
 import java.lang.constant.MethodTypeDesc;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 
@@ -39,10 +41,15 @@ public final class AirWordClass {
     public record Call(int target, List<Integer> args) {
         public Call { args=List.copyOf(args); }
     }
+    /** A half-open protected block range with a typed JVM landing pad.
+     * Entry at the target block has an empty operand stack; normal AIR
+     * registers stay in their method-local slots across the exceptional edge. */
+    public record ExceptionRegion(int first, int end, int target, ClassDesc type) {}
     public enum Type { I64, F64 }
     public record Function(String name, int argc, int variables, List<Block> blocks, List<Call> calls,
-                           Type result, List<Type> arguments, List<Type> locals) {
+                           Type result, List<Type> arguments, List<Type> locals, List<ExceptionRegion> exceptions) {
         public Function {
+            exceptions=List.copyOf(exceptions);
             blocks=List.copyOf(blocks);
             calls=List.copyOf(calls);
             arguments=List.copyOf(arguments);
@@ -53,7 +60,16 @@ public final class AirWordClass {
         }
         public Function(String name, int argc, int variables, List<Block> blocks, List<Call> calls) {
             this(name,argc,variables,blocks,calls,Type.I64,
-                java.util.Collections.nCopies(argc,Type.I64),java.util.Collections.nCopies(variables,Type.I64));
+                java.util.Collections.nCopies(argc,Type.I64),java.util.Collections.nCopies(variables,Type.I64),List.of());
+        }
+        public Function(String name, int argc, int variables, List<Block> blocks, List<Call> calls,
+                        Type result, List<Type> arguments,List<Type> locals) {
+            this(name,argc,variables,blocks,calls,result,arguments,locals,List.of());
+        }
+        public Function(String name, int argc, int variables, List<Block> blocks, List<Call> calls,
+                        List<ExceptionRegion> exceptions) {
+            this(name,argc,variables,blocks,calls,Type.I64,
+                java.util.Collections.nCopies(argc,Type.I64),java.util.Collections.nCopies(variables,Type.I64),exceptions);
         }
     }
 
@@ -100,7 +116,7 @@ public final class AirWordClass {
             boolean imported=imports[i]>=0;
             if(!identifier(f.name()) || !names.add(f.name()) || f.argc()<0 || f.argc()>127 ||
                f.variables()<0 || f.variables()>4096 || f.blocks().isEmpty()!=imported || f.blocks().size()>4096 ||
-               (imported && (!f.calls().isEmpty() || f.variables()!=0)))
+               (imported && (!f.calls().isEmpty() || f.variables()!=0 || !f.exceptions().isEmpty())))
                 throw new IllegalArgumentException("Invalid bounded JVM AIR method: "+f.name());
         }
         return ClassFile.of().build(owner,cb -> {
@@ -140,6 +156,25 @@ public final class AirWordClass {
         int argc=f.argc(), variables=f.variables();
         List<Block> blocks=f.blocks();
         Label[] labels=blocks.stream().map(block->code.newLabel()).toArray(Label[]::new);
+        var regions=new ArrayList<>(f.exceptions());
+        if(regions.size()>256) throw new IllegalArgumentException("Too many JVM AIR exception regions");
+        for(var r:regions) {
+            if(r.first()<0 || r.end()<=r.first() || r.end()>labels.length ||
+               r.target()<0 || r.target()>=labels.length ||
+               (r.target()>=r.first() && r.target()<r.end()) ||
+               !r.type().isClassOrInterface())
+                throw new IllegalArgumentException("Invalid JVM AIR exception region: "+r);
+        }
+        // JVM dispatch takes the first matching interval. Keep the inner
+        // region first; stable sorting preserves caller-defined sibling order.
+        regions.sort(Comparator.comparingInt(r -> r.end()-r.first()));
+        for(int i=0;i<regions.size();i++) for(int j=i+1;j<regions.size();j++) {
+            var a=regions.get(i); var b=regions.get(j);
+            if(a.first()<b.end() && b.first()<a.end() &&
+               !(b.first()<=a.first() && a.end()<=b.end()))
+                throw new IllegalArgumentException("Partly overlapping JVM AIR exception regions");
+        }
+        Label end=code.newLabel();
         int base=2*(argc+variables);
         int frameSize=0;
         for(var block:blocks) for(var value:block.code()) if(value.op()==Op.FRAME_ADDR) {
@@ -296,6 +331,12 @@ public final class AirWordClass {
             }
             }
         }
+        code.labelBinding(end);
+        Label[] landings=regions.stream().map(r->code.newLabel()).toArray(Label[]::new);
+        for(int i=0;i<regions.size();i++) {
+            var r=regions.get(i);
+            code.exceptionCatch(labels[r.first()],r.end()==labels.length ? end : labels[r.end()],landings[i],r.type());
+        }
         if(frameSize>0) {
             var leave=MethodTypeDesc.ofDescriptor("(J)V");
             code.labelBinding(cleanup).lload(frameSlot).invokestatic(memory,"leaveFrame",leave);
@@ -305,6 +346,10 @@ public final class AirWordClass {
             code.labelBinding(handler).astore(exceptionSlot).lload(frameSlot)
                 .invokestatic(memory,"leaveFrame",leave).aload(exceptionSlot).athrow();
             code.exceptionCatchAll(begin,cleanup,handler);
+        }
+        for(int i=0;i<regions.size();i++) {
+            var r=regions.get(i);
+            code.labelBinding(landings[i]).pop().goto_(labels[r.target()]);
         }
     }
 
