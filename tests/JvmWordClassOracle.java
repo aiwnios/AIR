@@ -84,6 +84,28 @@ public final class JvmWordClassOracle {
         if((long)roundtrip.invoke(null,17L,-123L)!=-123 || cell!=-123) throw new AssertionError("load/store");
         try {AirWordClass.emitModule("NoMemory",List.of(memoryFn));throw new AssertionError("unbound memory");}
         catch(IllegalArgumentException expected) {}
+        // A declared extern has an exact type but no emitted method. Its
+        // MethodHandle belongs to this single hidden class, not a global map.
+        var external=new AirWordClass.Function("hostRead",2,0,List.of(),List.of());
+        var user=new AirWordClass.Function("invokeRead",2,0,List.of(
+            b(RET,2,0,0,v(ARG,0,0,0),v(ARG,0,0,1),v(CALL,0,0,0))),
+            List.of(new AirWordClass.Call(1,List.of(0,1))));
+        var importBytes=AirWordClass.emitModule(java.lang.constant.ClassDesc.of("BoundExtern"),
+            List.of(user,external),null,List.of(1));
+        var lookup=java.lang.invoke.MethodHandles.lookup();
+        var times=lookup.findStatic(Math.class,"multiplyExact",
+            java.lang.invoke.MethodType.methodType(long.class,long.class,long.class));
+        var hidden=lookup.defineHiddenClassWithClassData(importBytes,List.of(times),true).lookupClass();
+        if((long)hidden.getMethod("invokeRead",long.class,long.class).invoke(null,7L,-5L)!=-35)
+            throw new AssertionError("Wrong bound function dispatch");
+        try {hidden.getDeclaredMethod("hostRead",long.class,long.class);throw new AssertionError("Import was exported");}
+        catch(NoSuchMethodException expected) {}
+        for(var badSlots:List.of(List.of(0),List.of(1,1),List.of(3))) {
+            try {
+                AirWordClass.emitModule(java.lang.constant.ClassDesc.of("BadExtern"),List.of(user,external),null,badSlots);
+                throw new AssertionError("Invalid import table accepted");
+            } catch(IllegalArgumentException expected) {}
+        }
         System.out.println("JVM-emitted AIR loop matched 1001 inputs; divide traps, direct module calls, and invalid input checks passed");
     }
 }

@@ -9,7 +9,7 @@ parse source, or constant-fold the source on the caller's behalf.
 This is a small in-JVM backend profile. It supports signed i64 arithmetic
 and comparisons, bit operations, virtual variables, scalar arguments, and
 return or branch exits. It is not a replacement for AIR's full C JVM writer:
-floats, external calls and module relocations are not part of this interface.
+floats, native external calls and module relocations are not part of this interface.
 
 ```sh
 javac --release 24 -d /tmp/air-word-classes \
@@ -31,3 +31,14 @@ including bounds/lifetime checks. A memory operation without a binding is an
 emission error. Its immediate encodes 1, 2, 4 or 8 bytes, plus optional bit
 0x10 to request a signed load; stores take an address and bits and publish no
 SSA result. No native pointer access is intrinsic to emitted classes.
+
+
+For explicitly bound JVM function imports, supply an owner `ClassDesc` and
+the import slots (function signatures with no bodies) to `emitModule`.
+Define the result with `Lookup.defineHiddenClassWithClassData`, passing a
+list of exact `MethodHandle`s in the same order as the import slots. The
+generated caller loads its handle from per-class constant data and uses
+`invokeExact`; imported slots do not introduce new exported Java methods.
+The embedder must validate the handles' exact types against the supplied
+signatures before publication. No process-wide registry or native lookup
+is created.

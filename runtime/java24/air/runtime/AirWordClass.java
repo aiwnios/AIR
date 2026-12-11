@@ -4,6 +4,9 @@ import java.lang.classfile.ClassFile;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.Label;
 import java.lang.constant.ClassDesc;
+import java.lang.constant.DynamicConstantDesc;
+import static java.lang.constant.ConstantDescs.BSM_CLASS_DATA_AT;
+import static java.lang.constant.ConstantDescs.CD_MethodHandle;
 import java.lang.constant.MethodTypeDesc;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -53,19 +56,40 @@ public final class AirWordClass {
      * Format: low nibble = width in bytes, bit 4 = sign extension on load.
      * Without this binding, any memory operation is rejected at emission. */
     public static byte[] emitModule(String className, List<Function> input, ClassDesc memory) {
+        if(!identifier(className)) throw new IllegalArgumentException("Invalid bounded JVM AIR class name");
+        return emitModule(ClassDesc.of(className),input,memory,List.of());
+    }
+
+    /** Imported function slots have a signature and no body. A call to one uses
+     * the corresponding exact MethodHandle in the hidden class's class-data list;
+     * no Java reflection, symbol lookup or native address in the emitted method. */
+    public static byte[] emitModule(ClassDesc owner,List<Function> input,ClassDesc memory,List<Integer> boundSlots) {
+        if(!owner.isClassOrInterface()) throw new IllegalArgumentException("Invalid bounded JVM AIR class");
         var functions=List.copyOf(input);
-        if(!identifier(className) || functions.isEmpty() || functions.size()>4096)
+        if(functions.isEmpty() || functions.size()>4096)
             throw new IllegalArgumentException("Invalid bounded JVM AIR module");
         var names=new HashSet<String>();
-        for(Function f:functions)
+        int[] imports=new int[functions.size()];
+        Arrays.fill(imports,-1);
+        for(int i=0;i<boundSlots.size();i++) {
+            int k=index(boundSlots.get(i),functions.size(),"import slot");
+            if(imports[k]!=-1) throw new IllegalArgumentException("Duplicate AIR import slot");
+            imports[k]=i;
+        }
+        for(int i=0;i<functions.size();i++) {
+            Function f=functions.get(i);
+            boolean imported=imports[i]>=0;
             if(!identifier(f.name()) || !names.add(f.name()) || f.argc()<0 || f.argc()>127 ||
-               f.variables()<0 || f.variables()>4096 || f.blocks().isEmpty() || f.blocks().size()>4096)
+               f.variables()<0 || f.variables()>4096 || f.blocks().isEmpty()!=imported || f.blocks().size()>4096 ||
+               (imported && (!f.calls().isEmpty() || f.variables()!=0)))
                 throw new IllegalArgumentException("Invalid bounded JVM AIR method: "+f.name());
-        ClassDesc owner=ClassDesc.of(className);
+        }
         return ClassFile.of().build(owner,cb -> {
-            for(Function f:functions)
+            for(int i=0;i<functions.size();i++) if(imports[i]<0) {
+                Function f=functions.get(i);
                 cb.withMethodBody(f.name(),descriptor(f.argc()),ACC_PUBLIC|ACC_STATIC,
-                    code->body(code,f,owner,functions,memory));
+                    code->body(code,f,owner,functions,memory,imports));
+            }
         });
     }
 
@@ -79,7 +103,7 @@ public final class AirWordClass {
         return MethodTypeDesc.of(CD_long,args);
     }
 
-    private static void body(CodeBuilder code, Function f, ClassDesc owner, List<Function> functions, ClassDesc memory) {
+    private static void body(CodeBuilder code, Function f, ClassDesc owner, List<Function> functions, ClassDesc memory, int[] imports) {
         int argc=f.argc(), variables=f.variables();
         List<Block> blocks=f.blocks();
         Label[] labels=blocks.stream().map(block->code.newLabel()).toArray(Label[]::new);
@@ -103,8 +127,11 @@ public final class AirWordClass {
                     Function callee=functions.get(index(call.target(),functions.size(),"callee"));
                     if(call.args().size()!=callee.argc())
                         throw new IllegalArgumentException("Wrong AIR call arity for "+callee.name());
+                    int bound=imports[call.target()];
+                    if(bound>=0) code.ldc(DynamicConstantDesc.ofNamed(BSM_CLASS_DATA_AT,"_",CD_MethodHandle,bound));
                     for(int arg:call.args()) code.lload(slot(slots,arg));
-                    code.invokestatic(owner,callee.name(),descriptor(callee.argc()));
+                    if(bound>=0) code.invokevirtual(CD_MethodHandle,"invokeExact",descriptor(callee.argc()));
+                    else code.invokestatic(owner,callee.name(),descriptor(callee.argc()));
                 }
                 case LOAD, STORE -> {
                     int mode=Math.toIntExact(v.imm());
