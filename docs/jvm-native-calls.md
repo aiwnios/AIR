@@ -43,3 +43,13 @@ On Linux, build a small test library and run the runtime oracle with:
 ```sh
 tests/test_jvm_native_calls.sh
 ```
+
+
+Pass a built `airc` binary to the script to also emit the
+[named AIR example](../examples/native_mix.air) and run it against the
+same library. The example uses `airc emit jvm-unsafe`; plain `jvm` still
+rejects native calls.
+
+```sh
+tests/test_jvm_native_calls.sh ./build/airc
+```

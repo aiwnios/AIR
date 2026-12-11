@@ -1,0 +1,5 @@
+fn apply f64 u64 %addr i64 %a f32 %b i64 %c
+    .reg .f64 %result;
+
+    call.f64 %result, %addr, %a, %b, %c;
+    ret %result;
