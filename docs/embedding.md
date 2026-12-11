@@ -1,0 +1,71 @@
+# Embedding AIR
+
+To use an installed SDK, run `cmake --install build --prefix /path/to/air-sdk`,
+then configure your project with `-DCMAKE_PREFIX_PATH=/path/to/air-sdk`:
+
+```cmake
+find_package(AIR 0.1.0 CONFIG REQUIRED)
+target_link_libraries(my_frontend PRIVATE AIR::air)
+```
+
+You can also use `add_subdirectory(path/to/air)` and the same CMake target,
+or add AIR as a Bazel module and depend on `@air//:air`. Your C or C++ frontend
+only needs `<air/air.h>`. [examples/emit.c](../examples/emit.c) shows how to
+declare IR as C literals; [tests/consumer](../tests/consumer) is a separate CMake
+project that builds against the installed package.
+
+To accept AIR text inside your own executable, include `<air/text.h>` and
+call `air_text_parse(source, length, &error)`. It returns an owned program;
+`air_text_function(program)` borrows the lowered `AirFunction` until
+`air_text_free(program)`. Pass it directly to the compiler or inspect the
+IR first. The parser takes a byte buffer, doesn't keep it, and has no file
+I/O. `airc` is a thin caller of this same API.
+
+AIR stores SSA values local to their block. Cross-block values go through
+virtual slots. `air_compile` borrows arrays and optimizes them in place
+without copying the input IR; `air_compile_copy` preserves your original
+arrays, for example when comparing targets. This C API takes trusted compiler
+input, not serialized IR or untrusted binaries.
+
+AIR supports `f32` and `f64`. On native targets, RV64 floating point requires
+the F/D extensions and uses LP64D. The existing float
+arithmetic opcodes take `f32` or `f64` operands of matching width;
+`fconvert` changes the width explicitly. Float loads and stores use the
+floating-point bit in `aux` plus a byte width (36 for `f32`). The legacy
+ABI fields named `param_f64`, `ret_f64`, and `is_f64` indicate the
+floating-point register class; the SSA type determines precision. A C
+variadic caller must widen `f32` to `f64` before passing it. The RISC
+backends use ordinary SSA register/stack slots for single-precision bits
+and FP registers for arithmetic and ABI moves; RV64 re-boxes singles
+when loading them into FP registers.
+
+The freestanding cross-architecture execution test can be run with
+`tests/test_risc_f32.sh path/to/airc`. It needs Clang, LLD, and
+`qemu-aarch64` and `qemu-riscv64` on PATH (or set `QEMU_AARCH64` and
+`QEMU_RISCV64` to the emulator binaries).
+
+The integer types `i8/u8`, `i16/u16`, and `i32/u32` use the same
+opcodes as `i64/u64`. A shared pass normalizes narrow SSA results before
+the usual optimizer and register allocator; arithmetic wraps to the
+result width. Signed operations such as `sdiv`, `smod`, and `sar`
+sign-extend operands from their declared widths. Widening a signed value
+with `copy` sign-extends it; widening an unsigned value zero-extends it.
+The pass also applies the target's narrow integer ABI extension where
+necessary. The lower-level emitter headers expect already legalized
+integer IR; use `air_compile` to run the full pipeline.
+
+The PTX-style AIR 3 spelling `add.u8`, `add.s32`, and `add.u64`
+produces `AIR_ADD` with the corresponding type, exactly as if an embedder
+filled in an `AirValue` in C. Floating spellings `add.f32` and `add.f64`
+produce the existing `AIR_FADD`. Named syntax and compiler-generated records lower to the same IR.
+
+Unhandled operations or target features fail compilation instead of emitting
+placeholder machine code. Use `air_compile_detailed` to get the reason and,
+when known, the input line. The CLI reports this diagnostic and exits
+nonzero without creating a partial output file.
+
+The library API returns self-contained machine code and never allocates
+executable memory. For host relocations or lower-level control over the
+passes, use the headers directly (`AIR::headers` or `@air//:headers`).
+Use one layout family per translation unit. The host owns symbol resolution,
+address fixups, debug metadata, memory protection and code publication.
