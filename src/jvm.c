@@ -57,7 +57,7 @@ static unsigned kind(AirType t) { return t==AIR_F32 ? J_FLOAT : t==AIR_F64 ? J_D
 typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
                F_BITS, D_BITS, TRAP_INIT, DIV_INIT, MEM_LOAD, MEM_STORE,
                MEM_ALLOC, MEM_FREE, MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
-               FRAME_FAIL, NATIVE_CALL, SEGMENT_LOAD, MODULE_BLOB, HELPER_COUNT } Helper;
+               MEM_BITOP, FRAME_BITOP, FRAME_FAIL, NATIVE_CALL, SEGMENT_LOAD, MODULE_BLOB, HELPER_COUNT } Helper;
 static const struct { const char *owner, *name, *desc; } helpers[] = {
   [DIVU]={"java/lang/Long","divideUnsigned","(JJ)J"},
   [REMU]={"java/lang/Long","remainderUnsigned","(JJ)J"},
@@ -80,6 +80,8 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [MEM_SET]={"air/runtime/NativeMemory","setSmall","(JII)V"},
   [MEM_CMP]={"air/runtime/NativeMemory","compareSmall","(JJI)J"},
   [VEC_MEM]={"air/runtime/NativeMemory","vectorBits","(JJJI)J"},
+  [MEM_BITOP]={"air/runtime/NativeMemory","bitOp","(JJI)J"},
+  [FRAME_BITOP]={"air/runtime/NativeMemory","bitOpFrame","(JJIJJ)J"},
   [FRAME_FAIL]={"java/lang/IndexOutOfBoundsException","<init>","()V"},
   [NATIVE_CALL]={"air/runtime/NativeCalls","invoke","(J[JLjava/lang/String;)J"}
 };
@@ -571,6 +573,17 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
     if (fill || v->op==AIR_MEMCPY_SMALL) return NULL;
     break;
   }
+  case AIR_BITOP:
+    if (air_int_width(f->v[a].type)!=64 || air_int_width(f->v[b].type)!=64 || tk!=J_LONG ||
+        (unsigned)v->aux>7)
+      return "invalid JVM bit operation mode or operand type";
+    get(j,a); get(j,b); small_int(j,(unsigned)v->aux);
+    if (j->frame_ref && j->frame_ref[a]) {
+      local(j,J_LONG,j->frame_low_slot,0);
+      constant(j,J_LONG,j->frame_size);
+      invoke(j,FRAME_BITOP);
+    } else invoke(j,MEM_BITOP);
+    break;
   case AIR_LOAD: case AIR_STORE: {
     int store=v->op==AIR_STORE;
     unsigned mode=(unsigned)v->aux;
@@ -656,7 +669,8 @@ static const char *unsupported(AirOp x,int native_memory,int module) {
   if ((unsigned)x<=AIR_VSET || (x>=AIR_ZERO && x<=AIR_BITCAST_F2I) || x==AIR_FCONVERT ||
       (native_memory && (x==AIR_LOAD || x==AIR_STORE || x==AIR_FRAME_ADDR || x==AIR_CALL ||
                          x==AIR_MEMCPY_SMALL || x==AIR_MEMSET_SMALL ||
-                         x==AIR_MEMCMP_SMALL || x==AIR_V128_BIN_MEM || x==AIR_SEG_LOAD)) ||
+                         x==AIR_MEMCMP_SMALL || x==AIR_V128_BIN_MEM || x==AIR_SEG_LOAD ||
+                         x==AIR_BITOP)) ||
       (module && (x==AIR_CALL || x==AIR_LOAD || x==AIR_STORE || symbolic_addr(x))))
     return NULL;
   switch (x) {
@@ -752,7 +766,7 @@ static const char *frame_validate(Jvm *j,unsigned *line) {
     case AIR_COPY: case AIR_ADD: if (!ap || !bp) continue; break;
     case AIR_SUB: if (ap && !bp) continue; break;
     case AIR_SELECT: if (!ap && bp && cp) continue; break;
-    case AIR_LOAD: case AIR_STORE: if (ap && !bp) continue; break;
+    case AIR_LOAD: case AIR_STORE: case AIR_BITOP: if (ap && !bp) continue; break;
     case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL:
     case AIR_MEMCMP_SMALL: case AIR_V128_BIN_MEM: continue; /* every operand is a checked address */
     default: break;
@@ -981,7 +995,7 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
   int needs_scratch=0, framed=0, has_ret=0;
   unsigned try_start=0,try_end=0,handler=0;
   j->body.n=0; j->body.bad=0;
-  j->max_stack=12; /* scalar operations and native call packing use <= 8 slots */
+  j->max_stack=12; /* native operations use at most nine slots before a call */
   j->nfix=0;
   j->slots=calloc(f->nv?f->nv:1,sizeof *j->slots);
   j->var=calloc(f->nvars?f->nvars:1,sizeof *j->var);

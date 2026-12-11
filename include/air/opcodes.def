@@ -54,7 +54,7 @@ AIR_OPCODE(AIR_LOAD, load)  /* a = addr, aux = width | (is_signed << 4) | (is_f6
 AIR_OPCODE(AIR_STORE, store)  /* a = addr, b = val, aux = width | (is_f64 << 5) */
 AIR_OPCODE(AIR_SEG_LOAD, seg_load)  /* imm = segment offset, aux = is_gs */
 AIR_OPCODE(AIR_ATOMIC_RMW, atomic_rmw)  /* a = addr, b = val, aux = width | (rmw_op << 4) | (is_signed << 8) */
-AIR_OPCODE(AIR_BITOP, bitop)  /* a = addr, b = bit, aux = (op << 1) | lock */
+AIR_OPCODE(AIR_BITOP, bitop)  /* a = addr, b = signed bit offset; aux = (op << 1) | lock */
 AIR_OPCODE(AIR_MEMCPY_SMALL, memcpy_small)  /* a = dst, b = src, imm = size (1..128) */
 AIR_OPCODE(AIR_MEMSET_SMALL, memset_small)  /* a = dst, aux = byte (0..255), imm = size (1..128) */
 AIR_OPCODE(AIR_MEMCMP_SMALL, memcmp_small)  /* a = lhs, b = rhs, imm = size (1..128) -> 0/1 */

@@ -85,6 +85,62 @@ public final class NativeMemory {
         }
     }
 
+    /**
+     * AIR bit test/set/reset/complement, returning the previous bit (0 or 1).
+     * Bit indices are signed; for a locked mutation the base must be 4-byte
+     * aligned and the entire aligned word containing the bit must be live.
+     */
+    public static long bitOp(long addr, long bit, int mode) {
+        return bitOpImpl(addr, bit, mode, 0, 0);
+    }
+
+    /** Same operation with an emitter-owned private frame's checked extent. */
+    public static long bitOpFrame(long addr, long bit, int mode, long frame, long bytes) {
+        if (bytes <= 0) throw new IllegalArgumentException("Invalid JVM bit operation frame");
+        return bitOpImpl(addr, bit, mode, frame, bytes);
+    }
+
+    private static long bitOpImpl(long addr, long bit, int mode, long frame, long bytes) {
+        if ((mode & ~7) != 0) throw new IllegalArgumentException("Invalid AIR bit operation");
+        int kind = mode >>> 1;
+        // A test never takes LOCK: the x64 backend emits plain BT in either mode.
+        boolean locked = kind != 0 && (mode & 1) != 0;
+        if (locked && (addr & 3) != 0)
+            throw new IllegalArgumentException("Locked AIR bit operation requires a 4-byte-aligned base");
+        long selected = addr + (bit >> 3);
+        long access = locked ? selected & ~3L : selected;
+        int width = locked ? 4 : 1;
+        if (bytes != 0 && (bytes < width || Long.compareUnsigned(access - frame, bytes - width) > 0))
+            throw new IndexOutOfBoundsException("AIR bit operation exceeds the private frame");
+        requireAddress(access);
+        int lane = (int) bit & 7;
+        if (!locked) {
+            int mask = 1 << lane;
+            int old = Byte.toUnsignedInt(MEMORY.getByte(access));
+            if (kind != 0) MEMORY.putByte(access, (byte) changeBit(old, mask, kind));
+            return (old & mask) == 0 ? 0 : 1;
+        }
+
+        // Real atomic word accesses with volatile semantics, not an ordinary
+        // read followed by a write or a JVM-local mutex. Pick the mask in
+        // native byte order and preserve every other bit of the CAS word.
+        int mask = 1 << (shift((int) (selected & 3), 4) + lane);
+        int old;
+        do {
+            old = MEMORY.getIntVolatile(null, access);
+        } while (!MEMORY.compareAndSwapInt(null, access, old, changeBit(old, mask, kind)));
+        return (old & mask) == 0 ? 0 : 1;
+    }
+
+    private static int changeBit(int old, int mask, int kind) {
+        switch (kind) {
+            case 1: return old | mask;
+            case 2: return old & ~mask;
+            case 3: return old ^ mask;
+            default: throw new AssertionError(kind);
+        }
+    }
+
     /* Internal: a StaticData owner already allocated and validated this extent. */
     static void clear(long addr, long bytes) {
         MEMORY.setMemory(addr, bytes, (byte) 0);
