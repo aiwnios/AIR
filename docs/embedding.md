@@ -149,3 +149,14 @@ Imports use direct JVM static linkage and do not require native-memory mode.
 AIR rejects descriptors that don't match the AIR call and the JVM resolves
 the actual class and method at runtime. There is no reflection, native symbol
 search, automatic C fallback, or static-interface method support.
+
+For addressable data such as a Java-owned native blob or relocation cell,
+enable native memory and bind each address value with
+`AirJvmMethod.addresses`. Its binding index selects `imports[index]`
+directly, without adding the local method count. The import must be an
+accessible class static method with descriptor `()J`. Each execution of
+the bound instruction calls the provider for a live native base address and
+adds the byte addend of `AIR_DATA_ADDR`, if present.
+`AIR_SHORT_ADDR` has no addend. These bindings can't overlap scalar-global
+or symbolic-callee bindings. The provider and its host own the memory and
+must keep it live and in bounds until generated code stops using it.

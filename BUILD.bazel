@@ -220,6 +220,31 @@ py_test(
     tags = ["manual", "requires-jdk"],
 )
 
+cc_binary(
+    name = "air_emit_jvm_address_providers",
+    srcs = ["tests/emit_jvm_address_providers.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_address_providers_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_address_providers.py"],
+    main = "tests/test_jvm_address_providers.py",
+    args = [
+        "$(rootpath :air_emit_jvm_address_providers)",
+        "$(rootpath runtime/java/air/runtime/NativeMemory.java)",
+        "$(rootpath runtime/java/air/runtime/StaticData.java)",
+    ],
+    data = [
+        ":air_emit_jvm_address_providers",
+        "runtime/java/air/runtime/NativeMemory.java",
+        "runtime/java/air/runtime/StaticData.java",
+        "tests/JvmAddressOracle.java",
+    ],
+    tags = ["manual", "requires-jdk"],
+)
+
 cc_test(
     name = "air_text_api_test",
     size = "small",
