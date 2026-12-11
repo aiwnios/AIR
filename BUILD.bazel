@@ -262,6 +262,14 @@ cc_test(
 )
 
 cc_test(
+    name = "x64_field_address_test",
+    size = "small",
+    srcs = ["tests/test_x64_field_address.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "x64_call_home_test",
     size = "small",
     srcs = ["tests/test_x64_call_home.c"],
