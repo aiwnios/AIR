@@ -147,6 +147,20 @@ public final class JvmWordClassOracle {
             AirWordClass.emitModule("UnboundFloatMemory",List.of(floatMemory));
             throw new AssertionError("Unbound F64 load/store accepted");
         } catch(IllegalArgumentException expected) {}
+        var narrow=AirWordClass.emit("NarrowWord","extend",1,0,List.of(
+            b(RET,3,0,0,v(ARG,0,0,0),v(ZEXT,0,0,2),v(SEXT,0,0,1),v(ADD,1,2,0))));
+        var extend=load(narrow).getMethod("extend",long.class);
+        if((long)extend.invoke(null,0xdeadfffeL)!=65532)
+            throw new AssertionError("Narrow signed or unsigned extension failed");
+        var unsigned=new AirWordClass.Function("unsignedDouble",1,0,List.of(
+            b(RET,1,0,0,v(ARG,0,0,0),v(U2F,0,0,0))),List.of(),f64,List.of(i64),List.of());
+        var fromDouble=new AirWordClass.Function("fromUnsignedDouble",1,0,List.of(
+            b(RET,1,0,0,v(ARG,0,0,0),v(F2U,0,0,0))),List.of(),i64,List.of(f64),List.of());
+        var unsignedClass=load(AirWordClass.emitModule("UnsignedDouble",List.of(unsigned,fromDouble)));
+        if((double)unsignedClass.getMethod("unsignedDouble",long.class).invoke(null,-1L)!=0x1.0p64 ||
+           (long)unsignedClass.getMethod("fromUnsignedDouble",double.class).invoke(null,Double.NaN)!=0L ||
+           (long)unsignedClass.getMethod("fromUnsignedDouble",double.class).invoke(null,0x1.0p64)!=-1L)
+            throw new AssertionError("Unsigned numeric conversion failed");
         System.out.println("JVM-emitted AIR loop matched 1001 inputs; divide traps, direct module calls, and invalid input checks passed");
     }
 }

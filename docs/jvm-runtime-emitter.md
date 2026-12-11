@@ -59,3 +59,12 @@ must be 8 (bytes); the address operand is I64, and the loaded or stored
 value is F64. This keeps F64 memory arithmetic typed all the way through
 the emitted bytecode and lets the embedding apply the same bounds/lifetime
 policy as word loads and stores.
+
+
+Narrow integers can use a Java `long` carrier with explicitly requested
+`SEXT` and `ZEXT` from 1, 2, or 4 bytes. Use `UDIV`, `UMOD` and
+the `UL*`/`UG*` comparisons for unsigned word semantics. `U2F`
+rounds a full unsigned word to the nearest F64 value; `F2U` truncates
+toward zero, saturates to the unsigned range, and returns zero for NaN.
+The integer memory binding still chooses read signedness and write width
+from the same AIR memory immediate.

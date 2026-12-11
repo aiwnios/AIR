@@ -27,9 +27,9 @@ import static java.lang.constant.ConstantDescs.CD_long;
 public final class AirWordClass {
     public enum Op {
         ARG, IMM, COPY, VGET, VSET, ZERO, NEG, BNOT,
-        ADD, SUB, MUL, SDIV, SMOD, AND, OR, XOR, SHL, SHR, SAR,
-        EQ, NE, SLT, SLE, SGT, SGE, CALL, LOAD, STORE, FLOAD, FSTORE, FRAME_ADDR,
-        FIMM, FNEG, FADD, FSUB, FMUL, FDIV, FEQ, FNE, FLT, FLE, FGT, FGE, I2F, F2I
+        ADD, SUB, MUL, SDIV, SMOD, UDIV, UMOD, SEXT, ZEXT, AND, OR, XOR, SHL, SHR, SAR,
+        EQ, NE, SLT, SLE, SGT, SGE, ULT, ULE, UGT, UGE, CALL, LOAD, STORE, FLOAD, FSTORE, FRAME_ADDR,
+        FIMM, FNEG, FADD, FSUB, FMUL, FDIV, FEQ, FNE, FLT, FLE, FGT, FGE, I2F, U2F, F2I, F2U
     }
     public enum Exit { RET, JUMP, JZ, JNZ }
     public record Value(Op op, int a, int b, long imm) {}
@@ -271,6 +271,44 @@ public final class AirWordClass {
                     if(v.op()==Op.FNEG) {code.dneg(); result=Type.F64;}
                     else code.d2l();
                 }
+                case SEXT,ZEXT -> {
+                    int width=Math.toIntExact(v.imm());
+                    if(width!=1 && width!=2 && width!=4)
+                        throw new IllegalArgumentException("Invalid AIR extension width");
+                    int shift=64-8*width;
+                    typed(code,types,v.a(),Type.I64,base);
+                    if(v.op()==Op.SEXT) code.ldc(shift).lshl().ldc(shift).lshr();
+                    else code.ldc((1L<<(width*8))-1).land();
+                }
+                case U2F -> {
+                    var small=code.newLabel();
+                    var done=code.newLabel();
+                    typed(code,types,v.a(),Type.I64,base);
+                    code.lconst_0().lcmp().ifge(small);
+                    typed(code,types,v.a(),Type.I64,base);
+                    code.iconst_1().lushr();
+                    typed(code,types,v.a(),Type.I64,base);
+                    code.lconst_1().land().lor().l2d().dup2().dadd().goto_(done);
+                    code.labelBinding(small);
+                    typed(code,types,v.a(),Type.I64,base);
+                    code.l2d().labelBinding(done);
+                    result=Type.F64;
+                }
+                case F2U -> {
+                    var zero=code.newLabel();
+                    var small=code.newLabel();
+                    var done=code.newLabel();
+                    typed(code,types,v.a(),Type.F64,base);
+                    code.dconst_0().dcmpl().iflt(zero); // includes NaN
+                    typed(code,types,v.a(),Type.F64,base);
+                    code.ldc(0x1.0p63).dcmpl().iflt(small);
+                    typed(code,types,v.a(),Type.F64,base);
+                    code.ldc(0x1.0p63).dsub().d2l().ldc(Long.MIN_VALUE).lxor().goto_(done);
+                    code.labelBinding(zero).lconst_0().goto_(done);
+                    code.labelBinding(small);
+                    typed(code,types,v.a(),Type.F64,base);
+                    code.d2l().labelBinding(done);
+                }
                 case I2F -> {
                     typed(code,types,v.a(),Type.I64,base);
                     code.l2d();
@@ -381,12 +419,22 @@ public final class AirWordClass {
             c.labelBinding(safe);
         }
         c.lload(a).lload(b);
+        var longs=ClassDesc.of("java.lang.Long");
         switch(op) {
         case ADD -> c.ladd();
         case SUB -> c.lsub();
         case MUL -> c.lmul();
         case SDIV -> c.ldiv();
         case SMOD -> c.lrem();
+        case UDIV,UMOD -> c.invokestatic(longs,op==Op.UDIV?"divideUnsigned":"remainderUnsigned",
+                                          MethodTypeDesc.ofDescriptor("(JJ)J"));
+        case ULT,ULE,UGT,UGE -> {
+            c.invokestatic(longs,"compareUnsigned",MethodTypeDesc.ofDescriptor("(JJ)I"));
+            flag(c,switch(op) {
+                case ULT -> Op.SLT; case ULE -> Op.SLE; case UGT -> Op.SGT; case UGE -> Op.SGE;
+                default -> throw new AssertionError(op);
+            });
+        }
         case AND -> c.land();
         case OR -> c.lor();
         case XOR -> c.lxor();
