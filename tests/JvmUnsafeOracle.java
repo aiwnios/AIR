@@ -1,5 +1,9 @@
 import air.runtime.NativeMemory;
 import java.nio.ByteOrder;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.util.Arrays;
 import java.util.Random;
 
 class JvmUnsafeOracle {
@@ -32,7 +36,92 @@ class JvmUnsafeOracle {
         }
     }
 
-    public static void main(String[] args) {
+    private static MethodHandle fn(String name, int arity) throws ReflectiveOperationException {
+        Class<?>[] args = new Class<?>[arity];
+        Arrays.fill(args, long.class);
+        return MethodHandles.lookup().findStatic(Class.forName(name), "apply", MethodType.methodType(long.class, args));
+    }
+
+    private static byte[] seedMemory(long mem, int size) {
+        byte[] bytes = new byte[size];
+        for (int i = 0; i < size; i++) {
+            bytes[i] = (byte)(i * 17 + (i >> 2) * 3);
+            NativeMemory.store(mem + i, bytes[i], 1);
+        }
+        return bytes;
+    }
+
+    private static void bytesEqual(long mem, byte[] want) {
+        for (int i = 0; i < want.length; ++i) expect(NativeMemory.load(mem + i, 1), want[i] & 255);
+    }
+
+    private static void bulk() throws Throwable {
+        int[] sizes = {1, 2, 7, 8, 15, 16, 17, 31, 32, 63, 64, 127, 128};
+        int size = 320;
+        long mem = NativeMemory.allocate(size);
+        try {
+            for (int n : sizes) {
+                MethodHandle fill = fn("Fill" + n, 1), copy = fn("Copy" + n, 2), cmp = fn("Cmp" + n, 2);
+                for (int d : new int[]{0, 3, 10, 11, 12, 19, 84, size - n}) {
+                    byte[] want = seedMemory(mem, size);
+                    expect((long) copy.invokeExact(mem + d, mem + 11), mem + d);
+                    System.arraycopy(want, 11, want, d, n);
+                    bytesEqual(mem, want);
+                    expect((long) fill.invokeExact(mem + d), mem + d);
+                    Arrays.fill(want, d, d + n, (byte)(n * 127 + 255));
+                    bytesEqual(mem, want);
+                }
+
+                seedMemory(mem, size);
+                long right = mem + size - n;
+                for (int k = 0; k < n; k++) NativeMemory.store(right + k, NativeMemory.load(mem + k, 1), 1);
+                expect((long) cmp.invokeExact(mem, right), 0);
+                expect((long) cmp.invokeExact(mem, mem), 0);
+                for (int k = 0; k < n; k++) {
+                    long expected = NativeMemory.load(mem + k, 1);
+                    NativeMemory.store(right + k, expected ^ 128, 1);
+                    expect((long) cmp.invokeExact(mem, right), 1);
+                    expect((long) cmp.invokeExact(right, mem), 1);
+                    NativeMemory.store(right + k, expected, 1);
+                }
+            }
+
+            // Place the destination before, after, on or between the inputs.
+            for (int op = 0; op < 3; op++) {
+                MethodHandle vec = fn("Vec" + op, 3);
+                for (int d = 0; d < 40; ++d) for (int r = 9; r <= 24; ++r) {
+                    byte[] want = seedMemory(mem, 64), saved = want.clone();
+                    for (int i = 0; i < 16; ++i) {
+                        int a = saved[11 + i], b = saved[r + i];
+                        want[d + i] = (byte)(op == 0 ? a & b : op == 1 ? a | b : a ^ b);
+                    }
+                    expect((long) vec.invokeExact(mem + d, mem + 11, mem + r), mem + d);
+                    bytesEqual(mem, want);
+                }
+            }
+        } finally {
+            NativeMemory.free(mem);
+        }
+        for (String op : new String[]{"Fill", "Copy", "Cmp", "Vec", "Oversized"}) {
+            MethodHandle local = fn("Local" + op, 3);
+            int arity = op.equals("Vec") ? 3 : op.equals("Copy") || op.equals("Cmp") ? 2 : 1;
+            for (int i = -1; i < arity; ++i) {
+                long a = i == 0 ? 1 : 0, b = i == 1 ? 1 : 0, c = i == 2 ? 1 : 0;
+                boolean reject = i >= 0 || op.equals("Oversized");
+                try {
+                    long result = (long) local.invokeExact(a, b, c);
+                    if (reject) throw new AssertionError(op + ": frame overrun was accepted");
+                    expect(result, 3);
+                } catch (IndexOutOfBoundsException expected) {
+                    if (!reject) throw expected;
+                    ++checks;
+                }
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Throwable {
+        bulk();
         long mem = NativeMemory.allocate(128);
         try {
             Random rng = new Random(619224L);

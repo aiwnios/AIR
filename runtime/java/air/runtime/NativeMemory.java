@@ -85,6 +85,57 @@ public final class NativeMemory {
         }
     }
 
+    private static void smallSize(int n) {
+        if (n < 1 || n > 128) throw new IllegalArgumentException("Expected 1..128 bytes");
+    }
+
+    /** Overlap-safe bounded copy. Never touch bytes outside the two operands. */
+    public static void copySmall(long dst, long src, int n) {
+        smallSize(n);
+        requireAddress(dst);
+        requireAddress(src);
+        if (Long.compareUnsigned(dst, src) > 0) {
+            for (int i = n - 1; i >= 0; --i) MEMORY.putByte(dst + i, MEMORY.getByte(src + i));
+        } else {
+            for (int i = 0; i < n; ++i) MEMORY.putByte(dst + i, MEMORY.getByte(src + i));
+        }
+    }
+
+    public static void setSmall(long dst, int value, int n) {
+        smallSize(n);
+        if ((value & ~255) != 0) throw new IllegalArgumentException("Expected an unsigned byte");
+        requireAddress(dst);
+        MEMORY.setMemory(dst, n, (byte) value);
+    }
+
+    /** AIR uses equality, not libc ordering. Consume the full input on mismatch. */
+    public static long compareSmall(long lhs, long rhs, int n) {
+        smallSize(n);
+        requireAddress(lhs);
+        requireAddress(rhs);
+        int diff = 0;
+        for (int i = 0; i < n; ++i) diff |= MEMORY.getByte(lhs + i) ^ MEMORY.getByte(rhs + i);
+        return diff == 0 ? 0 : 1;
+    }
+
+    /** Snapshot both 16-byte inputs before writing even on partial overlap. */
+    public static long vectorBits(long dst, long lhs, long rhs, int op) {
+        requireAddress(dst);
+        requireAddress(lhs);
+        requireAddress(rhs);
+        long a = load(lhs, 8), b = load(lhs + 8, 8);
+        long c = load(rhs, 8), d = load(rhs + 8, 8);
+        switch (op) {
+            case 0: a &= c; b &= d; break;
+            case 1: a |= c; b |= d; break;
+            case 2: a ^= c; b ^= d; break;
+            default: throw new IllegalArgumentException("Invalid AIR vector bit operation");
+        }
+        store(dst, a, 8);
+        store(dst + 8, b, 8);
+        return dst;
+    }
+
     private static void requireAddress(long addr) {
         if (addr == 0) throw new IllegalArgumentException("Null native-memory address");
     }

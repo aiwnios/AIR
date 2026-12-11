@@ -107,7 +107,10 @@ produces a standalone Java `main`.
 ### Opt in to native memory from Java
 
 For trusted AIR and application-owned off-heap memory, `jvm-unsafe` enables
-plain `ld.TYPE` and `st.TYPE` through the Java runtime helper:
+plain `ld.TYPE` and `st.TYPE` through the Java runtime helper. It also supports
+fixed-size copy, fill and equality (1–128 bytes), and 16-byte bitwise AND, OR
+and XOR. Copy supports overlapping ranges, like `memmove`; equality returns
+0 for equal bytes and 1 for different bytes, not libc ordering. For example:
 
 ```sh
 out=$(mktemp -d)

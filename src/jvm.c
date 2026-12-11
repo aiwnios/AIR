@@ -56,7 +56,8 @@ static unsigned kind(AirType t) { return t==AIR_F32 ? J_FLOAT : t==AIR_F64 ? J_D
 
 typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
                F_BITS, D_BITS, TRAP_INIT, DIV_INIT, MEM_LOAD, MEM_STORE,
-               MEM_ALLOC, MEM_FREE, FRAME_FAIL, NATIVE_CALL, HELPER_COUNT } Helper;
+               MEM_ALLOC, MEM_FREE, MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
+               FRAME_FAIL, NATIVE_CALL, HELPER_COUNT } Helper;
 static const struct { const char *owner, *name, *desc; } helpers[] = {
   [DIVU]={"java/lang/Long","divideUnsigned","(JJ)J"},
   [REMU]={"java/lang/Long","remainderUnsigned","(JJ)J"},
@@ -73,6 +74,10 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [MEM_STORE]={"air/runtime/NativeMemory","store","(JJI)V"},
   [MEM_ALLOC]={"air/runtime/NativeMemory","allocate","(J)J"},
   [MEM_FREE]={"air/runtime/NativeMemory","free","(J)V"},
+  [MEM_COPY]={"air/runtime/NativeMemory","copySmall","(JJI)V"},
+  [MEM_SET]={"air/runtime/NativeMemory","setSmall","(JII)V"},
+  [MEM_CMP]={"air/runtime/NativeMemory","compareSmall","(JJI)J"},
+  [VEC_MEM]={"air/runtime/NativeMemory","vectorBits","(JJJI)J"},
   [FRAME_FAIL]={"java/lang/IndexOutOfBoundsException","<init>","()V"},
   [NATIVE_CALL]={"air/runtime/NativeCalls","invoke","(J[JLjava/lang/String;)J"}
 };
@@ -270,7 +275,8 @@ static int native_carrier(AirType t) {
 
 static void small_int(Jvm *j,unsigned value) {
   if (value<=5) op(j,ICONST_0+value);
-  else { op(j,BIPUSH); op(j,value); } /* NATIVE_CALL_MAX_ARGS <= 127 */
+  else if (value<=127) { op(j,BIPUSH); op(j,value); }
+  else ins2(j,SIPUSH,value); /* caller limits to 0..255 */
 }
 
 static const char *emit_native_call(Jvm *j,const AirValue *v) {
@@ -345,7 +351,8 @@ static int is_void_call(const Jvm *j,unsigned id) {
 }
 static int has_result(const Jvm *j,unsigned id) {
   AirOp op=j->f->v[id].op;
-  return op!=AIR_NOP && op!=AIR_VSET && op!=AIR_STORE && !symbolic_addr(op) &&
+  return op!=AIR_NOP && op!=AIR_VSET && op!=AIR_STORE &&
+         op!=AIR_MEMCPY_SMALL && op!=AIR_MEMSET_SMALL && !symbolic_addr(op) &&
          !is_void_call(j,id);
 }
 
@@ -353,6 +360,7 @@ static int has_result(const Jvm *j,unsigned id) {
  * verifier below makes every use of a derived frame address visible, and the
  * access here checks the entire byte interval before touching memory. */
 static void frame_access(Jvm *j,unsigned address,unsigned width) {
+  if (width>j->frame_size) { raise_exception(j,FRAME_FAIL); return; }
   get(j,address); local(j,J_LONG,j->frame_low_slot,0); op(j,LSUB);
   constant(j,J_LONG,j->frame_size-width);
   invoke(j,CMPU);
@@ -494,6 +502,25 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
     if (why || is_void_call(j,id)) return why;
     break;
   }
+  case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL:
+  case AIR_MEMCMP_SMALL: case AIR_V128_BIN_MEM: {
+    int vec=v->op==AIR_V128_BIN_MEM, fill=v->op==AIR_MEMSET_SMALL;
+    if (!vec && (!v->imm || v->imm>128)) return "invalid JVM small memory size";
+    if (fill && (unsigned)v->aux>255) return "invalid JVM small memory fill byte";
+    if (v->op==AIR_MEMCMP_SMALL && tk!=J_LONG) return mismatch;
+    unsigned width=vec ? 16 : (unsigned)v->imm, addr[]={a,b,c};
+    for (int n=0;n<arity;n++) {
+      if (air_int_width(f->v[addr[n]].type)!=64)
+        return "JVM native memory address must be a 64-bit integer";
+      if (j->frame_ref && j->frame_ref[addr[n]]) frame_access(j,addr[n],width);
+    }
+    for (int n=0;n<arity;n++) get(j,addr[n]);
+    if (fill) small_int(j,(unsigned)v->aux);
+    small_int(j,vec ? (unsigned)v->aux : width);
+    invoke(j,vec ? VEC_MEM : fill ? MEM_SET : v->op==AIR_MEMCMP_SMALL ? MEM_CMP : MEM_COPY);
+    if (fill || v->op==AIR_MEMCPY_SMALL) return NULL;
+    break;
+  }
   case AIR_LOAD: case AIR_STORE: {
     int store=v->op==AIR_STORE;
     unsigned mode=(unsigned)v->aux;
@@ -577,7 +604,9 @@ static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
 }
 static const char *unsupported(AirOp x,int native_memory,int module) {
   if ((unsigned)x<=AIR_VSET || (x>=AIR_ZERO && x<=AIR_BITCAST_F2I) || x==AIR_FCONVERT ||
-      (native_memory && (x==AIR_LOAD || x==AIR_STORE || x==AIR_FRAME_ADDR || x==AIR_CALL)) ||
+      (native_memory && (x==AIR_LOAD || x==AIR_STORE || x==AIR_FRAME_ADDR || x==AIR_CALL ||
+                         x==AIR_MEMCPY_SMALL || x==AIR_MEMSET_SMALL ||
+                         x==AIR_MEMCMP_SMALL || x==AIR_V128_BIN_MEM)) ||
       (module && (x==AIR_CALL || x==AIR_LOAD || x==AIR_STORE || symbolic_addr(x))))
     return NULL;
   switch (x) {
@@ -629,7 +658,7 @@ static const char *frame_validate(Jvm *j,unsigned *line) {
     case AIR_FRAME_ADDR: queue[added++]=i; j->frame_ref[i]=1; break;
     case AIR_ADD: case AIR_SUB:
       frame_edge(head,edge,&count,v->b,i); /* fall through */
-    case AIR_COPY:
+    case AIR_COPY: case AIR_V128_BIN_MEM: /* vector returns its destination */
       frame_edge(head,edge,&count,v->a,i); break;
     case AIR_SELECT:
       frame_edge(head,edge,&count,v->b,i);
@@ -674,6 +703,8 @@ static const char *frame_validate(Jvm *j,unsigned *line) {
     case AIR_SUB: if (ap && !bp) continue; break;
     case AIR_SELECT: if (!ap && bp && cp) continue; break;
     case AIR_LOAD: case AIR_STORE: if (ap && !bp) continue; break;
+    case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL:
+    case AIR_MEMCMP_SMALL: case AIR_V128_BIN_MEM: continue; /* every operand is a checked address */
     default: break;
     }
     return escape;
