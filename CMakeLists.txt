@@ -105,6 +105,11 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_jvm_module COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_module.py" "$<TARGET_FILE:air_emit_jvm_module>"
         --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}")
+      add_executable(air_emit_jvm_initializers tests/emit_jvm_initializers.c)
+      target_link_libraries(air_emit_jvm_initializers PRIVATE AIR::air)
+      add_test(NAME air_jvm_initializers COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_initializers.py" "$<TARGET_FILE:air_emit_jvm_initializers>"
+        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
     endif()
     if(Python3_Interpreter_FOUND AND AIR_JAVA AND AIR_JAVAC AND NOT CMAKE_CROSSCOMPILING)
       add_test(NAME air_jvm_unsafe COMMAND "${Python3_EXECUTABLE}"

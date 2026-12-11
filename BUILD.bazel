@@ -154,6 +154,22 @@ py_test(
     tags = ["manual", "requires-jdk"],
 )
 
+cc_binary(
+    name = "air_emit_jvm_initializers",
+    srcs = ["tests/emit_jvm_initializers.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_initializers_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_initializers.py"],
+    main = "tests/test_jvm_initializers.py",
+    args = ["$(rootpath :air_emit_jvm_initializers)"],
+    data = [":air_emit_jvm_initializers", "tests/JvmInitializerOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
 cc_test(
     name = "air_text_api_test",
     size = "small",

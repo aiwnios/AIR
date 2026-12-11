@@ -125,3 +125,11 @@ names or discover native symbols. A frontend such as Aiwnios resolves those
 names and supplies the bindings. Module globals currently support direct
 64-bit integer load/store. Raw native memory is an explicit module option;
 registered native calls still use the separate single-function unsafe API.
+
+If your frontend has module startup code, use
+`air_compile_jvm_module_init` with that code's ordered array of
+zero-parameter method indices. Duplicate indices repeat the corresponding
+method. The JVM initializes all fields first, then calls these methods in
+order and ignores their return values. This runs as normal Java class
+initialization, so an exception ends initialization and leaves the class
+unusable. An empty array emits the same class as `air_compile_jvm_module`.
