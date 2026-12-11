@@ -1,4 +1,3 @@
-air 3
 fn sum i64 i64 %n
     .reg .s64 %sum;
     .reg .pred %more;

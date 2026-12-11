@@ -54,6 +54,9 @@ int main(void) {
   assert(!air_text_parse(legacy,sizeof legacy-1,&error));
   assert(error.line == 1 && strstr(error.message,"air 3"));
   check(regs,sizeof regs-1);
+  static const char headerless[] =
+    "// no version marker\r\n\r\nfn inc i64 i64 %x\nadd.s64 %x, %x, 1;\nret %x;";
+  check(headerless,sizeof headerless-1);
   check_large_air3();
   static const char broken[] = "air 3\nfn f i64\nbra nowhere;\n";
   assert(!air_text_parse(broken,sizeof broken-1,&error));

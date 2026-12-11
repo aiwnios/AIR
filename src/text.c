@@ -14,7 +14,7 @@ typedef struct AirTextProgram {
   AirFunction f;
   AirType params[MAX_ARGS], ret;
   unsigned line;
-  int header, signature, sealed;
+  int legacy_header, signature, sealed;
 } Program;
 
 static int word(const char *s, const char *expected) { return !strcmp(s, expected); }
@@ -121,7 +121,7 @@ static const char *read_program(const char *text, size_t size, Program *p) {
     const char *err=register_line(p,&regs,line);
     if (err) return err;
   }
-  if (!p->header) return "expected 'air 3'";
+  if (!p->signature) return "expected fn NAME RETURN_TYPE [TYPE [%param] ...]";
   const char *err=finish_register_text(p,&regs);
   if (!err) err=full_validate(p);
   if (!err && regs.named) err=validate_registers(p,&regs);

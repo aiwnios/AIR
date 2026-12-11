@@ -6,7 +6,6 @@ typed registers, labels, and predicate-guarded branches from
 This is AIR syntax, not CUDA PTX. It emits native machine code or WebAssembly. There are no GPU execution or memory-space semantics.
 
 ```text
-air 3
 fn sum i64 i64 %n
     .reg .s64 %sum;
     .reg .pred %more;
@@ -22,7 +21,8 @@ done:
     ret %sum;
 ```
 
-The signature is `fn NAME RETURN_TYPE [TYPE [%param] ...]`, with no braces.
+Start the file with `fn NAME RETURN_TYPE [TYPE [%param] ...]`, with no
+version header or braces.
 Named parameters are mutable registers initialized by the caller. Declare
 other registers with `.reg .TYPE %name;` (comma-separated names are allowed).
 Signatures use `i8/u8`, `i16/u16`, `i32/u32`, `i64/u64`, `f32/f64`,
@@ -63,7 +63,6 @@ from their registers. Use `_` to discard the result. For example, libc's
 `memcmp` returns a signed 32-bit `int`:
 
 ```text
-air 3
 fn compare i64 u64 %memcmp u64 %lhs u64 %rhs u64 %len
     .reg .s32 %result;
     .reg .s64 %wide;
@@ -98,8 +97,8 @@ less common operations. Those can use
 Backends can reject operations that aren't supported on the selected target.
 
 This is the public assembly style. The older numbered AIR 3 records are
-still accepted for existing compiler-generated input. Files with an
-`air 1` or `air 2` header are rejected. There are up to 64 register/slot
+still accepted for existing compiler-generated input. An old `air 3` marker is still accepted;
+`air 1` and `air 2` markers are rejected. There are up to 64 register/slot
 entries, 32 parameters, and 256 named labels per function.
 
 For frontends that already have three contiguous 16-byte operands in memory,

@@ -351,10 +351,12 @@ static const char *named_switch(Program *p, RegisterText *r, int n, char **w) {
 }
 
 static const char *register_statement(Program *p, RegisterText *a, int n, char **w) {
-  if (!p->header) {
-    if (n!=2 || !word(w[0],"air") || !word(w[1],"3"))
-      return "expected 'air 3'; AIR 1 and AIR 2 are no longer supported";
-    p->header=1;
+  /* Older producers still emit the optional version marker. Hand-written
+   * assembly starts at fn, which is also the only function declaration. */
+  if (!p->signature && !p->legacy_header && word(w[0],"air")) {
+    if (n!=2 || !word(w[1],"3"))
+      return "invalid version marker; expected optional 'air 3'";
+    p->legacy_header=1;
     return NULL;
   }
   if (!p->signature) return func_decl(p,a,n,w);

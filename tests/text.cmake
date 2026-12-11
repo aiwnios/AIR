@@ -36,11 +36,16 @@ endforeach()
 
 set(bad "${OUT}/bad.air")
 file(WRITE "${bad}" "air 9\n")
-run_bad("expected 'air 3'" check "${bad}")
+run_bad("invalid version marker" check "${bad}")
 foreach(version 1 2)
   file(WRITE "${bad}" "air ${version}\n")
-  run_bad("expected 'air 3'" check "${bad}")
+  run_bad("invalid version marker" check "${bad}")
 endforeach()
+
+file(WRITE "${bad}" "air 3\nair 3\nfn f i64\nret 0;\n")
+run_bad("expected fn" check "${bad}")
+file(WRITE "${bad}" "air 3\n")
+run_bad("expected fn" check "${bad}")
 
 file(WRITE "${bad}" "air 3\nfn f i64 bool %p\n.reg .s64 %r;\n@%p bra join;\nmov.s64 %r, 1;\njoin:\nret %r;\n")
 run_bad("slot read before" check "${bad}")

@@ -2,7 +2,8 @@
 
 For hand-written assembly, use the [typed register syntax](text-format.md).
 This page describes the numbered compatibility records still read by
-`airc` for existing compiler-generated inputs such as the LLVM bridge.
+`airc` for existing compiler-generated inputs such as the LLVM bridge. These producers can
+continue emitting the optional `air 3` marker.
 
 Run `airc opcodes` to print the complete list. Each value is written as
 `ID = OPCODE TYPE A B C AUX IMM`. All fields are explicit; put 0 in unused

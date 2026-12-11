@@ -1,4 +1,3 @@
-air 3
 fn masked_dispatch i64 i64 %value
     .reg .s64 %key;
 

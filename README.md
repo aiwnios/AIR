@@ -18,8 +18,8 @@ ctest --test-dir build --output-on-failure
 
 [sum.air](examples/sum.air) is a loop with named mutable registers and
 predicate branches. [AIR 3 typed assembly](docs/text-format.md) is
-PTX-inspired and does not require SSA. AIR 1 and AIR 2 are no longer
-accepted. See [AIR architecture and target coverage](docs/architecture.md)
+PTX-inspired and does not require SSA. Files start directly with `fn`.
+An older `air 3` marker is optional; versions 1 and 2 are no longer accepted. See [AIR architecture and target coverage](docs/architecture.md)
 for the pipeline, opcode groups, and per-target optimization gaps.
 `airc` outputs raw function bytes, not an object file or executable, and
 refuses to overwrite an existing output.
