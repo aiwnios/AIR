@@ -149,6 +149,10 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_frame.py" "$<TARGET_FILE:airc>"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
         --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
+      add_test(NAME air_jvm_bitop COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_bitop.py" "$<TARGET_FILE:airc>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
+        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
     endif()
     find_program(AIR_NODE node)
     if(AIR_NODE)
