@@ -255,6 +255,26 @@ py_test(
     tags = ["manual", "requires-jdk"],
 )
 
+cc_binary(
+    name = "air_emit_jvm_managed_module",
+    srcs = ["tests/emit_jvm_managed_module.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_managed_module_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_managed_module.py"],
+    main = "tests/test_jvm_managed_module.py",
+    args = [
+        "$(rootpath :air_emit_jvm_managed_module)",
+        "$(rootpath :jvm_foreign_calls_src)",
+        "--skip-is-success",
+    ],
+    data = [":air_emit_jvm_managed_module", ":jvm_foreign_calls_src", "tests/JvmManagedModuleOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
 cc_test(
     name = "air_text_api_test",
     size = "small",

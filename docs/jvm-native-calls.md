@@ -81,3 +81,21 @@ permission, but this shared runtime still requires Java 22 or later.
 ```sh
 tests/test_jvm_managed_calls.sh ./build/airc
 ```
+
+## Managed-only indirect sites in JVM modules
+
+With the module embedding API, set `AirJvmMethod.managed_calls` to an array
+of AIR value IDs and `nmanaged_calls` to its length. Each ID must identify a
+fixed indirect `AIR_CALL` and must not also appear in `calls`. The operand
+must supply a 64-bit managed token, for example from a parameter or a load
+of a token supplied by the host. A site uses the same fixed `J/F/D` carrier
+signature as `registerManaged`. There is no implicit void-to-value
+conversion, variadic call, or default handling for unbound sites.
+
+A marked site always calls `NativeCalls.invokeManaged`. It checks the
+managed tag and the exact registration and signature in the managed-only
+table. Even a matching registered native address is rejected. This
+works with native access denied and does not require the module's
+native-memory option. Unmarked module calls still require explicit local
+or imported static bindings. The single-function unsafe profile's existing
+call behavior is unchanged.
