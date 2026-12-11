@@ -138,6 +138,22 @@ filegroup(
     srcs = ["runtime/java22/air/runtime/NativeCalls.java"],
 )
 
+cc_binary(
+    name = "air_emit_jvm_module",
+    srcs = ["tests/emit_jvm_module.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_module_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_module.py"],
+    main = "tests/test_jvm_module.py",
+    args = ["$(rootpath :air_emit_jvm_module)"],
+    data = [":air_emit_jvm_module", "tests/JvmModuleOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
 cc_test(
     name = "air_text_api_test",
     size = "small",

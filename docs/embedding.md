@@ -107,3 +107,21 @@ assembly, and calls through pointers are not provided. This API has no
 provenance, lifetime, or range enforcement. Do not use it to run untrusted
 AIR. Use `air_compile_jvm` to keep native memory inaccessible to emitted
 code.
+
+
+### Link several AIR functions into one JVM class
+
+Use `air_compile_jvm_module` from `<air/jvm.h>` to emit a module. Supply
+a list of named `AirJvmMethod` records and `AirJvmGlobal` records. For each
+method, bind a call instruction's AIR value index to the destination method's
+module index. Bind each symbolic global base value to the corresponding
+global's module index. AIR validates signatures and lowers those bindings to
+direct class-local calls and private static 64-bit fields, initialized once
+per loaded class. A caller can reach the same global from any method in the
+module. Symbolic addresses aren't exposed as native pointers.
+
+The structured API takes borrowed AIR functions; it does not parse source
+names or discover native symbols. A frontend such as Aiwnios resolves those
+names and supplies the bindings. Module globals currently support direct
+64-bit integer load/store. Raw native memory is an explicit module option;
+registered native calls still use the separate single-function unsafe API.

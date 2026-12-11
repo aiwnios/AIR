@@ -25,6 +25,28 @@ int air_compile_jvm(const AirFunction *f, const char *class_name,
 int air_compile_jvm_unsafe(const AirFunction *f, const char *class_name,
                            const char *method_name, AirMachineCode *code,
                            AirCompileError *error);
+typedef struct { unsigned value, index; } AirJvmBinding;
+typedef struct {
+  const char *name;
+  const AirFunction *function;
+  const AirJvmBinding *calls;   /* AIR_CALL value -> method index */
+  size_t ncalls;
+  const AirJvmBinding *globals; /* zero-offset data/short address value -> global index */
+  size_t nglobals;
+} AirJvmMethod;
+typedef struct { const char *name; uint64_t initial; } AirJvmGlobal;
+
+/* Emits one class with direct static calls and shared 64-bit integer fields.
+ * Symbolic addresses cannot escape their call or 8-byte load/store. Direct
+ * calls may be short or use a symbolic AIR_DATA_ADDR/AIR_SHORT_ADDR operand.
+ * Every call must be explicitly bound. native_memory also permits the raw
+ * load/store and bounded private frames described above, not native calls.
+ * All inputs are borrowed; successful output is owned as in air_compile_jvm. */
+int air_compile_jvm_module(const char *class_name,
+                           const AirJvmMethod *methods, size_t nmethods,
+                           const AirJvmGlobal *globals, size_t nglobals,
+                           int native_memory, AirMachineCode *code,
+                           AirCompileError *error);
 #ifdef __cplusplus
 }
 #endif

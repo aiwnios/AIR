@@ -22,7 +22,8 @@ enum {
   I2S = 0x93, LCMP = 0x94, FCMPL = 0x95, FCMPG = 0x96,
   DCMPL = 0x97, DCMPG = 0x98, IFEQ = 0x99, IFNE = 0x9a, IFLT = 0x9b,
   IFGE = 0x9c, IFGT = 0x9d, IFLE = 0x9e, GOTO = 0xa7,
-  LRETURN = 0xad, FRETURN = 0xae, DRETURN = 0xaf, INVOKESPECIAL = 0xb7,
+  LRETURN = 0xad, FRETURN = 0xae, DRETURN = 0xaf, RETURN = 0xb1,
+  GETSTATIC = 0xb2, PUTSTATIC = 0xb3, INVOKESPECIAL = 0xb7,
   INVOKESTATIC = 0xb8, NEW = 0xbb, NEWARRAY = 0xbc, ATHROW = 0xbf, WIDE = 0xc4, GOTO_W = 0xc8
 };
 
@@ -35,7 +36,7 @@ typedef struct {
 static void append(Bytes *b, const void *p, size_t n) {
   if (b->bad || n > b->limit - b->n) { b->bad = 1; return; }
   if (n > b->cap - b->n) {
-    size_t cap = b->cap ? 2*b->cap : 256;
+    size_t cap = b->cap > b->limit/2 ? b->limit : b->cap ? 2*b->cap : 256;
     if (cap < b->n+n) cap = b->n+n;
     if (cap > b->limit) cap = b->limit;
     void *q = realloc(b->p, cap);
@@ -76,9 +77,19 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
 };
 typedef struct { unsigned pos, block; } Fixup;
 typedef struct {
+  unsigned name, sig, ref, arg_slots;
+  char desc[259];
+} MethodRef;
+typedef struct { unsigned name, ref; } GlobalRef;
+typedef struct {
   Bytes cp, body;
   unsigned cp_count, method[HELPER_COUNT], owner[HELPER_COUNT];
-  unsigned *slots, *var, *labels, args[255], argkind[255];
+  unsigned *slots, *var, *labels, args[255];
+  unsigned *call_binding, *global_binding;
+  uint8_t *symbolic_callee;
+  const MethodRef *module_methods;
+  const GlobalRef *module_globals;
+  unsigned max_stack;
   unsigned scratch, maxlocals;
   uint8_t *frame_ref; /* value IDs followed by virtual variable IDs */
   unsigned frame_size, frame_padding, frame_raw_slot, frame_low_slot, ret_slot;
@@ -102,12 +113,18 @@ static unsigned cls(Jvm *j,const char *name) {
   unsigned name_id=utf(j,name), id=pool(j,7);
   u2(&j->cp,name_id); return id;
 }
+static unsigned member_ref(Jvm *j,unsigned tag,unsigned owner,unsigned name,unsigned desc) {
+  unsigned nt=pool(j,12);
+  u2(&j->cp,name); u2(&j->cp,desc);
+  unsigned ref=pool(j,tag);
+  u2(&j->cp,owner); u2(&j->cp,nt);
+  return ref;
+}
 static unsigned method(Jvm *j,Helper h) {
   if (!j->method[h]) {
     j->owner[h]=cls(j,helpers[h].owner);
-    unsigned n=utf(j,helpers[h].name), d=utf(j,helpers[h].desc), nt=pool(j,12);
-    u2(&j->cp,n); u2(&j->cp,d);
-    j->method[h]=pool(j,10); u2(&j->cp,j->owner[h]); u2(&j->cp,nt);
+    unsigned n=utf(j,helpers[h].name), d=utf(j,helpers[h].desc);
+    j->method[h]=member_ref(j,10,j->owner[h],n,d);
   }
   return j->method[h];
 }
@@ -298,7 +315,32 @@ static const char *emit_native_call(Jvm *j,const AirValue *v) {
   else if (v->type==AIR_F64) invoke(j,D_FROM_BITS);
   return NULL;
 }
-static int has_result(AirOp op) { return op!=AIR_NOP && op!=AIR_VSET && op!=AIR_STORE; }
+static int symbolic_addr(AirOp op) { return op==AIR_DATA_ADDR || op==AIR_SHORT_ADDR; }
+
+static const char *emit_module_call(Jvm *j,const AirValue *v,unsigned binding) {
+  const AirFunction *f=j->f;
+  const AirCall *call=&f->calls[v->aux];
+  const MethodRef *target=&j->module_methods[binding-1];
+  unsigned argc=(unsigned)strlen(target->desc)-3;
+  if (call->is_vararg || call->has_vargc_val || call->vargc_imm ||
+      call->nargs!=argc || kind(v->type)!=(unsigned)target->desc[argc+2] ||
+      !!call->ret_f64!=air_is_float_type(v->type))
+    return "incompatible JVM module call signature";
+  for (unsigned n=0;n<argc;n++) {
+    const AirCallArg *arg=&f->call_args[call->arg_start+n];
+    AirType t=f->v[arg->val].type;
+    if (kind(t)!=(unsigned)target->desc[n+1] ||
+        !!arg->is_f64!=air_is_float_type(t) || j->slots[arg->val]==UINT_MAX)
+      return "incompatible JVM module call argument";
+    get(j,arg->val);
+  }
+  if (target->arg_slots>j->max_stack) j->max_stack=target->arg_slots;
+  ins2(j,INVOKESTATIC,target->ref);
+  return NULL;
+}
+static int has_result(AirOp op) {
+  return op!=AIR_NOP && op!=AIR_VSET && op!=AIR_STORE && !symbolic_addr(op);
+}
 
 /* JVM memory deliberately uses native addresses only at the last step. The
  * verifier below makes every use of a derived frame address visible, and the
@@ -319,6 +361,18 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
   int arity=air_arity(v->op);
   unsigned ak=arity>=1?kind(f->v[a].type):0, bk=arity>=2?kind(f->v[b].type):0;
   static const char mismatch[]="inconsistent JVM operand or result type";
+  if (symbolic_addr(v->op)) return NULL; /* bound module symbols have no address value */
+  unsigned global=j->global_binding && arity>=1 ? j->global_binding[a] : 0;
+  if (global && (v->op==AIR_LOAD || v->op==AIR_STORE)) {
+    unsigned ref=j->module_globals[global-1].ref;
+    if (v->op==AIR_STORE) {
+      if (j->slots[b]==UINT_MAX) return "JVM global store operand has no value";
+      get(j,b); ins2(j,PUTSTATIC,ref);
+      return NULL;
+    }
+    ins2(j,GETSTATIC,ref); local(j,J_LONG,j->slots[id],1);
+    return NULL;
+  }
   if ((arity>=1 && j->slots[a]==UINT_MAX) || (arity>=2 && j->slots[b]==UINT_MAX) ||
       (arity>=3 && j->slots[c]==UINT_MAX)) return "JVM operand has no value";
   /* Input ranges are checked by air_valid before reaching here. */
@@ -428,7 +482,8 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
     op(j,LADD);
     break;
   case AIR_CALL: {
-    const char *why=emit_native_call(j,v);
+    unsigned binding=j->call_binding ? j->call_binding[id] : 0;
+    const char *why=binding ? emit_module_call(j,v,binding) : emit_native_call(j,v);
     if (why) return why;
     break;
   }
@@ -510,9 +565,10 @@ static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
   default: return "JVM does not support indirect jumps";
   }
 }
-static const char *unsupported(AirOp x,int native_memory) {
+static const char *unsupported(AirOp x,int native_memory,int module) {
   if ((unsigned)x<=AIR_VSET || (x>=AIR_ZERO && x<=AIR_BITCAST_F2I) || x==AIR_FCONVERT ||
-      (native_memory && (x==AIR_LOAD || x==AIR_STORE || x==AIR_FRAME_ADDR || x==AIR_CALL)))
+      (native_memory && (x==AIR_LOAD || x==AIR_STORE || x==AIR_FRAME_ADDR || x==AIR_CALL)) ||
+      (module && (x==AIR_CALL || x==AIR_LOAD || x==AIR_STORE || symbolic_addr(x))))
     return NULL;
   switch (x) {
 #define AIR_OPCODE(symbol,name) case symbol: return "JVM does not support AIR " #name;
@@ -621,168 +677,346 @@ static const char *frame_validate(Jvm *j,unsigned *line) {
   return NULL;
 }
 
-static int compile_jvm(const AirFunction *f,const char *class_name,const char *method_name,
-                       AirMachineCode *out,AirCompileError *error,int native_memory) {
-  if (error) *error=(AirCompileError){0};
-  if (!f || !out || out->bytes || out->size || !f->block || (!f->v && f->nv) ||
-      (!f->vars && f->nvars) || (!f->param_f64 && f->argc) ||
-      (!f->calls && f->ncalls) || (!f->call_args && f->ncall_args))
-    return air_compile_fail(error,"invalid JVM compile inputs",0);
-  if (!identifier(class_name,1) || !identifier(method_name,0))
-    return air_compile_fail(error,"invalid JVM class or method name",0);
+static const char *validate_function(const AirFunction *f,int native_memory,int module,unsigned *line) {
+  if (!f || !f->block || (!f->v && f->nv) || (!f->vars && f->nvars) ||
+      (!f->param_f64 && f->argc) || (!f->calls && f->ncalls) || (!f->call_args && f->ncall_args))
+    return "invalid JVM compile inputs";
   if (f->nv>AIR_MAX_VALUES || !f->nb || f->nb>AIR_MAX_BLOCKS ||
       f->nvars>65535 || f->argc>255)
-    return air_compile_fail(error,"AIR function exceeds JVM limits",0);
+    return "AIR function exceeds JVM limits";
   for (unsigned i=0;i<f->nv;i++) {
-    const char *why=unsupported(f->v[i].op,native_memory);
-    if (why) return air_compile_fail(error,why,(unsigned)f->v[i].line);
+    const char *why=unsupported(f->v[i].op,native_memory,module);
+    if (why) { *line=(unsigned)f->v[i].line; return why; }
   }
   if (f->is_vararg || f->nasms || f->npins || f->bc_fail_fn)
-    return air_compile_fail(error,"JVM does not support native ABI, varargs, asm or bounds callbacks",0);
-  if (!air_valid(f)) return air_compile_fail(error,"invalid AIR function for JVM",0);
+    return "JVM does not support native ABI, varargs, asm or bounds callbacks";
+  if (!air_valid(f)) return "invalid AIR function for JVM";
+  return NULL;
+}
 
-  Jvm j={.f=f,.cp={.limit=UINT32_MAX},.body={.limit=65535},.cp_count=1};
-  Bytes file={.limit=UINT32_MAX};
-  const char *why=NULL; unsigned line=0,rt=0,base=0;
-  char desc[259]; int needs_scratch=0, framed=0, has_ret=0;
-  unsigned try_start=0,try_end=0,handler=0;
-  j.slots=calloc(f->nv?f->nv:1,sizeof *j.slots);
-  j.var=calloc(f->nvars?f->nvars:1,sizeof *j.var);
-  j.labels=calloc((size_t)f->nb+1,sizeof *j.labels);
-  if (!j.slots || !j.var || !j.labels) { why="cannot allocate JVM local layout"; goto done; }
+static const char *signature(const AirFunction *f,MethodRef *m,unsigned *line) {
+  unsigned rt=0;
+  char *desc=m->desc;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
-    if (v->op==AIR_UMULHI) needs_scratch=1;
-    if (v->op==AIR_FRAME_ADDR) framed=1;
     if (v->op!=AIR_ARG) continue;
-    unsigned t=kind(v->type),a=(unsigned)v->imm;
-    if ((j.argkind[a] && j.argkind[a]!=t) || ((t!=J_LONG)!=!!f->param_f64[a])) {
-      why="inconsistent JVM argument type"; line=(unsigned)v->line; goto done;
+    unsigned t=kind(v->type),a=(unsigned)v->imm+1;
+    if ((desc[a] && (unsigned)desc[a]!=t) || ((t!=J_LONG)!=!!f->param_f64[a-1])) {
+      *line=(unsigned)v->line; return "inconsistent JVM argument type";
     }
-    j.argkind[a]=t;
+    desc[a]=(char)t;
   }
   desc[0]='(';
   for (unsigned i=0;i<f->argc;i++) {
-    unsigned t=j.argkind[i];
-    if (!t && f->param_f64[i]) { why="unused floating JVM argument lacks a type"; goto done; }
-    if (!t) t=J_LONG;
-    desc[i+1]=(char)t;
-    j.args[i]=base; base+=t==J_FLOAT?1:2;
+    if (!desc[i+1] && f->param_f64[i]) return "unused floating JVM argument lacks a type";
+    if (!desc[i+1]) desc[i+1]=J_LONG;
+    m->arg_slots+=desc[i+1]==J_FLOAT?1:2;
   }
-  if (base>255) { why="JVM method exceeds 255 argument slots"; goto done; }
+  if (m->arg_slots>255) return "JVM method exceeds 255 argument slots";
   for (unsigned k=0;k<f->nb;k++) if (f->block[k].exit==AIR_RET) {
     const AirBlock *b=&f->block[k]; unsigned t=kind(f->v[b->result].type);
     if ((rt && rt!=t) || ((t!=J_LONG)!=!!f->ret_f64)) {
-      why="inconsistent JVM return type"; line=(unsigned)b->line; goto done;
+      *line=(unsigned)b->line; return "inconsistent JVM return type";
     }
-    rt=t; has_ret=1;
+    rt=t;
   }
-  if (!rt && f->ret_f64) { why="floating JVM result lacks a typed return"; goto done; }
+  if (!rt && f->ret_f64) return "floating JVM result lacks a typed return";
   if (!rt) rt=J_LONG; /* throw-only or infinite-loop function */
   desc[f->argc+1]=')'; desc[f->argc+2]=(char)rt; desc[f->argc+3]=0;
+  return NULL;
+}
+
+static int bound_symbol(const AirValue *v) {
+  return symbolic_addr(v->op) && v->imm==0 && air_int_width(v->type)==64;
+}
+static int is_symbol(const Jvm *j,unsigned value) {
+  return j->global_binding[value] || j->symbolic_callee[value];
+}
+static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size_t nglobals,
+                               int native_memory,unsigned *line) {
+  const AirFunction *f=m->function;
+  static const char escape[]="unsupported JVM module symbol use or escape";
+  if ((!m->calls && m->ncalls) || m->ncalls>f->nv ||
+      (!m->globals && m->nglobals) || m->nglobals>f->nv)
+    return "invalid JVM module binding arrays";
+  size_t n=f->nv ? f->nv : 1;
+  j->call_binding=calloc(n,sizeof *j->call_binding);
+  j->global_binding=calloc(n,sizeof *j->global_binding);
+  j->symbolic_callee=calloc(n,1);
+  if (!j->call_binding || !j->global_binding || !j->symbolic_callee)
+    return "cannot allocate JVM module binding maps";
+  for (size_t i=0;i<m->nglobals;i++) {
+    AirJvmBinding b=m->globals[i];
+    if (b.value>=f->nv || b.index>=nglobals) return "invalid JVM global binding index";
+    *line=(unsigned)f->v[b.value].line;
+    if (j->global_binding[b.value] || !bound_symbol(&f->v[b.value]))
+      return "invalid or duplicate JVM global binding";
+    j->global_binding[b.value]=b.index+1;
+  }
+  for (size_t i=0;i<m->ncalls;i++) {
+    AirJvmBinding b=m->calls[i];
+    if (b.value>=f->nv || b.index>=nmethods) return "invalid JVM method binding index";
+    const AirValue *v=&f->v[b.value]; *line=(unsigned)v->line;
+    if (j->call_binding[b.value] || v->op!=AIR_CALL)
+      return "invalid or duplicate JVM method binding";
+    j->call_binding[b.value]=b.index+1;
+    if (!f->calls[v->aux].is_short) {
+      if (!bound_symbol(&f->v[v->a]) || j->global_binding[v->a]) return "invalid JVM symbolic callee";
+      j->symbolic_callee[v->a]=1;
+    }
+  }
+  for (unsigned i=0;i<f->nv;i++) {
+    const AirValue *v=&f->v[i]; *line=(unsigned)v->line;
+    int arity=air_arity(v->op), mem=v->op==AIR_LOAD || v->op==AIR_STORE;
+    if (symbolic_addr(v->op) && !is_symbol(j,i)) return "unbound JVM module address";
+    if (arity>=1 && is_symbol(j,v->a) && (!mem || !j->global_binding[v->a])) return escape;
+    if ((arity>=2 && is_symbol(j,v->b)) || (arity>=3 && is_symbol(j,v->c))) return escape;
+    if (mem) {
+      unsigned global=j->global_binding[v->a];
+      if (!global && !native_memory) return "JVM module raw memory requires native-memory opt-in";
+      if (global && (v->op==AIR_LOAD ?
+          ((v->aux!=8 && v->aux!=24) || air_int_width(v->type)!=64) :
+          (v->aux!=8 || air_int_width(f->v[v->b].type)!=64)))
+        return "JVM module global access must use a 64-bit integer load or store";
+    }
+    if (v->op==AIR_CALL) {
+      if (!j->call_binding[i]) return "unbound JVM module call";
+      const AirCall *call=&f->calls[v->aux];
+      for (unsigned k=0;k<call->nargs;k++)
+        if (is_symbol(j,f->call_args[call->arg_start+k].val)) return escape;
+    }
+  }
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    if (air_exit_has_value(b->exit) && is_symbol(j,b->result)) {
+      *line=(unsigned)b->line;
+      return escape;
+    }
+  }
+  *line=0;
+  return NULL;
+}
+
+static void write_method(Jvm *j,Bytes *members,unsigned access,unsigned name,unsigned sig,
+                         unsigned code_attr,unsigned framed,unsigned try_start,
+                         unsigned try_end,unsigned handler) {
+  u2(members,access); u2(members,name); u2(members,sig); u2(members,1);
+  u2(members,code_attr); u4(members,(uint32_t)j->body.n+12+(framed?8:0));
+  u2(members,j->max_stack); u2(members,j->maxlocals); u4(members,(uint32_t)j->body.n);
+  append(members,j->body.p,j->body.n);
+  u2(members,framed);
   if (framed) {
-    why=frame_validate(&j,&line);
+    u2(members,try_start); u2(members,try_end); u2(members,handler); u2(members,0); /* catch all */
+  }
+  u2(members,0);
+}
+
+static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const MethodRef *m,
+                                  unsigned *error_line) {
+  const AirFunction *f=j->f;
+  const char *why=NULL; unsigned line=0,rt=(unsigned)m->desc[f->argc+2],base=0;
+  int needs_scratch=0, framed=0, has_ret=0;
+  unsigned try_start=0,try_end=0,handler=0;
+  j->body.n=0; j->body.bad=0;
+  j->max_stack=12; /* scalar operations and native call packing use <= 8 slots */
+  j->nfix=0;
+  j->slots=calloc(f->nv?f->nv:1,sizeof *j->slots);
+  j->var=calloc(f->nvars?f->nvars:1,sizeof *j->var);
+  j->labels=calloc((size_t)f->nb+1,sizeof *j->labels);
+  if (!j->slots || !j->var || !j->labels) { why="cannot allocate JVM local layout"; goto done; }
+  for (unsigned i=0;i<f->nv;i++) {
+    needs_scratch |= f->v[i].op==AIR_UMULHI;
+    framed |= f->v[i].op==AIR_FRAME_ADDR;
+  }
+  for (unsigned i=0;i<f->argc;i++) {
+    j->args[i]=base; base+=m->desc[i+1]==J_FLOAT?1:2;
+  }
+  for (unsigned k=0;k<f->nb;k++) has_ret |= f->block[k].exit==AIR_RET;
+  if (framed) {
+    why=frame_validate(j,&line);
     if (why) goto done;
     line=0;
-    j.frame_raw_slot=base; base+=2;
-    j.frame_low_slot=base; base+=2;
-    if (has_ret) { j.ret_slot=base; base+=rt==J_FLOAT?1:2; }
+    j->frame_raw_slot=base; base+=2;
+    j->frame_low_slot=base; base+=2;
+    if (has_ret) { j->ret_slot=base; base+=rt==J_FLOAT?1:2; }
 
     /* Align the base of the backing allocation to 16. Keep the unadjusted
      * allocation address for free(); only the usable logical extent is checked.
      * Publish no handler for allocation failures: ownership starts after lstore. */
-    constant(&j,J_LONG,j.frame_size+j.frame_padding+15);
-    invoke(&j,MEM_ALLOC); local(&j,J_LONG,j.frame_raw_slot,1);
-    try_start=(unsigned)j.body.n;
-    local(&j,J_LONG,j.frame_raw_slot,0);
-    constant(&j,J_LONG,15); op(&j,LADD);
-    constant(&j,J_LONG,UINT64_MAX-15); op(&j,LAND);
-    if (j.frame_padding) { constant(&j,J_LONG,j.frame_padding); op(&j,LADD); }
-    local(&j,J_LONG,j.frame_low_slot,1);
+    constant(j,J_LONG,j->frame_size+j->frame_padding+15);
+    invoke(j,MEM_ALLOC); local(j,J_LONG,j->frame_raw_slot,1);
+    try_start=(unsigned)j->body.n;
+    local(j,J_LONG,j->frame_raw_slot,0);
+    constant(j,J_LONG,15); op(j,LADD);
+    constant(j,J_LONG,UINT64_MAX-15); op(j,LAND);
+    if (j->frame_padding) { constant(j,J_LONG,j->frame_padding); op(j,LADD); }
+    local(j,J_LONG,j->frame_low_slot,1);
   }
-  unsigned self=cls(&j,class_name),super=cls(&j,"java/lang/Object");
-  unsigned name=utf(&j,method_name),sig=utf(&j,desc),code_attr=utf(&j,"Code");
   for (unsigned i=0;i<f->nvars;i++) {
     if ((unsigned)f->vars[i].type>=AIR_TYPE_COUNT) { why="invalid JVM virtual variable type"; goto done; }
     unsigned t=kind(f->vars[i].type);
-    j.var[i]=base; base+=t==J_FLOAT?1:2;
+    j->var[i]=base; base+=t==J_FLOAT?1:2;
     if (base>65535) { why="JVM method exceeds 65535 local slots"; goto done; }
-    op(&j,t==J_FLOAT?FCONST_0:t==J_DOUBLE?DCONST_0:LCONST_0);
-    local(&j,t,j.var[i],1);
+    op(j,t==J_FLOAT?FCONST_0:t==J_DOUBLE?DCONST_0:LCONST_0);
+    local(j,t,j->var[i],1);
   }
-  j.scratch=base;
+  j->scratch=base;
   if (needs_scratch) base+=2;
   if (base>65535) { why="JVM method exceeds 65535 local slots"; goto done; }
-  j.maxlocals=base;
+  j->maxlocals=base;
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
     unsigned slot=base;
-    j.labels[k]=(unsigned)j.body.n;
+    j->labels[k]=(unsigned)j->body.n;
     for (unsigned i=b->start;i<b->end;i++) {
       const AirValue *v=&f->v[i]; line=(unsigned)v->line;
-      if (!has_result(v->op)) j.slots[i]=UINT_MAX;
+      if (!has_result(v->op)) j->slots[i]=UINT_MAX;
       else {
-        j.slots[i]=slot; slot+=kind(v->type)==J_FLOAT?1:2;
+        j->slots[i]=slot; slot+=kind(v->type)==J_FLOAT?1:2;
         if (slot>65535) { why="JVM block exceeds 65535 local slots"; goto done; }
       }
-      why=emit_value(&j,v,i);
+      why=emit_value(j,v,i);
       if (why) goto done;
-      if (j.body.bad || j.cp.bad) break;
+      if (j->body.bad || j->cp.bad) break;
     }
-    if (j.maxlocals<slot) j.maxlocals=slot;
-    if (!j.body.bad && !j.cp.bad) { line=(unsigned)b->line; why=emit_exit(&j,b,rt); }
-    if (why || j.body.bad || j.cp.bad) break;
+    if (j->maxlocals<slot) j->maxlocals=slot;
+    if (!j->body.bad && !j->cp.bad) { line=(unsigned)b->line; why=emit_exit(j,b,rt); }
+    if (why || j->body.bad || j->cp.bad) break;
   }
   if (why) goto done;
-  if (framed && !j.body.bad && !j.cp.bad) {
-    try_end=(unsigned)j.body.n;
+  if (framed && !j->body.bad && !j->cp.bad) {
+    try_end=(unsigned)j->body.n;
     if (has_ret) {
-      j.labels[f->nb]=try_end;
-      free_frame(&j);
-      local(&j,rt,j.ret_slot,0); op(&j,return_op(rt));
+      j->labels[f->nb]=try_end;
+      free_frame(j);
+      local(j,rt,j->ret_slot,0); op(j,return_op(rt));
     }
-    handler=(unsigned)j.body.n;
+    handler=(unsigned)j->body.n;
     /* The handler starts with the original Throwable on the stack. Free
      * consumes only the long above it; ATHROW rethrows the same object. */
-    free_frame(&j); op(&j,ATHROW);
+    free_frame(j); op(j,ATHROW);
   }
-  if (j.body.bad || j.cp.bad) { why="JVM method or constant pool exceeds classfile limits, or allocation failed"; goto done; }
-  for (size_t i=0;i<j.nfix;i++) {
-    unsigned pos=j.fix[i].pos, target=j.labels[j.fix[i].block];
+  if (j->body.bad || j->cp.bad) { why="JVM method or constant pool exceeds classfile limits, or allocation failed"; goto done; }
+  for (size_t i=0;i<j->nfix;i++) {
+    unsigned pos=j->fix[i].pos, target=j->labels[j->fix[i].block];
     uint32_t delta=(uint32_t)target-(uint32_t)pos;
-    for (unsigned n=0;n<4;n++) j.body.p[pos+1+n]=(uint8_t)(delta>>(24-8*n));
+    for (unsigned n=0;n<4;n++) j->body.p[pos+1+n]=(uint8_t)(delta>>(24-8*n));
   }
+  write_method(j,members,0x0809,m->name,m->sig,code_attr,(unsigned)framed,
+               try_start,try_end,handler);
+  if (members->bad) why="cannot allocate JVM class members";
+done:
+  free(j->slots); free(j->var); free(j->labels); free(j->frame_ref);
+  j->slots=NULL; j->var=NULL; j->labels=NULL; j->frame_ref=NULL;
+  *error_line=line;
+  return why;
+}
+
+static int by_name(const void *a,const void *b) {
+  return strcmp(*(const char *const *)a,*(const char *const *)b);
+}
+static int unique_names(const char **names,size_t count) {
+  qsort(names,count,sizeof *names,by_name);
+  for (size_t i=1;i<count;i++) if (!strcmp(names[i-1],names[i])) return 0;
+  return 1;
+}
+
+static int compile_class(const char *class_name,const AirJvmMethod *methods,size_t nmethods,
+                         const AirJvmGlobal *globals,size_t nglobals,int native_memory,
+                         int module,AirMachineCode *out,AirCompileError *error) {
+  if (error) *error=(AirCompileError){0};
+  if (!out || out->bytes || out->size || !methods || nmethods==0 || nmethods>65535 ||
+      (!globals && nglobals) || nglobals>65535)
+    return air_compile_fail(error,"invalid JVM class compile inputs",0);
+  if (!identifier(class_name,1)) return air_compile_fail(error,"invalid JVM class name",0);
+
+  Jvm j={.cp={.limit=UINT32_MAX},.body={.limit=65535},.cp_count=1};
+  Bytes members={.limit=UINT32_MAX}, file={.limit=UINT32_MAX};
+  const char *why=NULL; unsigned line=0, init=0;
+  MethodRef *m=calloc(nmethods,sizeof *m);
+  GlobalRef *g=nglobals?calloc(nglobals,sizeof *g):NULL;
+  size_t maxnames=nmethods>nglobals?nmethods:nglobals;
+  const char **names=malloc(maxnames*sizeof *names);
+  if (!m || (nglobals && !g) || !names) { why="cannot allocate JVM class layout"; goto done; }
+  j.module_methods=m; j.module_globals=g;
+  unsigned self=cls(&j,class_name),super=cls(&j,"java/lang/Object"),code_attr=utf(&j,"Code");
+  for (size_t i=0;i<nmethods;i++) {
+    names[i]=methods[i].name;
+    if (!identifier(names[i],0)) { why="invalid JVM method name"; goto done; }
+    why=validate_function(methods[i].function,native_memory,module,&line);
+    if (!why) why=signature(methods[i].function,&m[i],&line);
+    if (why) goto done;
+    m[i].name=utf(&j,names[i]);
+    m[i].sig=utf(&j,m[i].desc);
+    if (module) m[i].ref=member_ref(&j,10,self,m[i].name,m[i].sig);
+  }
+  if (!unique_names(names,nmethods)) { why="duplicate JVM module method name"; goto done; }
+
+  unsigned long_sig=nglobals?utf(&j,"J"):0;
+  for (size_t i=0;i<nglobals;i++) {
+    names[i]=globals[i].name;
+    if (!identifier(names[i],0)) { why="invalid JVM global name"; goto done; }
+    g[i].name=utf(&j,names[i]);
+    g[i].ref=member_ref(&j,9,self,g[i].name,long_sig);
+    init|=globals[i].initial!=0;
+  }
+  if (!unique_names(names,nglobals)) { why="duplicate JVM module global name"; goto done; }
+  if (nmethods+init>65535 || j.cp.bad) { why="JVM class exceeds member or constant pool limits"; goto done; }
+  for (size_t i=0;i<nmethods;i++) {
+    j.f=methods[i].function; line=0;
+    if (module) why=bind_method(&j,&methods[i],nmethods,nglobals,native_memory,&line);
+    if (!why) why=compile_method(&j,&members,code_attr,&m[i],&line);
+    free(j.call_binding); free(j.global_binding); free(j.symbolic_callee);
+    j.call_binding=NULL; j.global_binding=NULL; j.symbolic_callee=NULL;
+    if (why) goto done;
+  }
+  if (init) {
+    line=0; j.body.n=0; j.max_stack=2; j.maxlocals=0;
+    for (size_t i=0;i<nglobals;i++) if (globals[i].initial) {
+      constant(&j,J_LONG,globals[i].initial);
+      ins2(&j,PUTSTATIC,g[i].ref);
+    }
+    op(&j,RETURN);
+    if (j.body.bad || j.cp.bad) { why="JVM global initializer exceeds classfile limits"; goto done; }
+    unsigned name=utf(&j,"<clinit>"), sig=utf(&j,"()V");
+    write_method(&j,&members,0x0008,name,sig,code_attr,0,0,0,0);
+  }
+  if (j.cp.bad || members.bad) { why="JVM class exceeds limits or allocation failed"; goto done; }
+
   u4(&file,0xcafebabeu); u2(&file,0); u2(&file,49);
   u2(&file,j.cp_count); append(&file,j.cp.p,j.cp.n);
   u2(&file,0x0031); /* ACC_PUBLIC | ACC_FINAL | ACC_SUPER */
-  u2(&file,self); u2(&file,super); u2(&file,0); u2(&file,0); /* interfaces, fields */
-  u2(&file,1); u2(&file,0x0809); /* one public static strictfp method */
-  u2(&file,name); u2(&file,sig); u2(&file,1);
-  u2(&file,code_attr); u4(&file,(uint32_t)j.body.n+12+(framed?8:0));
-  /* Conservative bound: four-limb multiplication and native call packing
-   * each use at most eight stack slots.
-   * Each instruction sequence consumes its own stack values before the next. */
-  u2(&file,12); u2(&file,j.maxlocals); u4(&file,(uint32_t)j.body.n);
-  append(&file,j.body.p,j.body.n);
-  u2(&file,(unsigned)framed);
-  if (framed) {
-    u2(&file,try_start); u2(&file,try_end); u2(&file,handler); u2(&file,0); /* catch all */
+  u2(&file,self); u2(&file,super); u2(&file,0); /* no interfaces */
+  u2(&file,(unsigned)nglobals);
+  for (size_t i=0;i<nglobals;i++) {
+    u2(&file,0x000a); /* ACC_PRIVATE | ACC_STATIC */
+    u2(&file,g[i].name); u2(&file,long_sig); u2(&file,0);
   }
-  u2(&file,0); u2(&file,0);
+  u2(&file,(unsigned)nmethods+init);
+  append(&file,members.p,members.n); u2(&file,0); /* no class attributes */
   if (file.bad) { why="cannot allocate JVM classfile"; goto done; }
   out->bytes=file.p; out->size=file.n; file.p=NULL;
 done:
-  free(file.p); free(j.cp.p); free(j.body.p); free(j.slots);
-  free(j.var); free(j.labels); free(j.fix); free(j.frame_ref);
+  free(m); free(g); free(names); free(members.p); free(file.p);
+  free(j.cp.p); free(j.body.p); free(j.fix);
   return why ? air_compile_fail(error,why,line) : 1;
 }
 
 int air_compile_jvm(const AirFunction *f,const char *class_name,const char *method_name,
                     AirMachineCode *out,AirCompileError *error) {
-  return compile_jvm(f,class_name,method_name,out,error,0);
+  AirJvmMethod m={.name=method_name,.function=f};
+  return compile_class(class_name,&m,1,NULL,0,0,0,out,error);
 }
 
 int air_compile_jvm_unsafe(const AirFunction *f,const char *class_name,const char *method_name,
                            AirMachineCode *out,AirCompileError *error) {
-  return compile_jvm(f,class_name,method_name,out,error,1);
+  AirJvmMethod m={.name=method_name,.function=f};
+  return compile_class(class_name,&m,1,NULL,0,1,0,out,error);
+}
+
+int air_compile_jvm_module(const char *class_name,
+                           const AirJvmMethod *methods,size_t nmethods,
+                           const AirJvmGlobal *globals,size_t nglobals,
+                           int native_memory,AirMachineCode *out,AirCompileError *error) {
+  return compile_class(class_name,methods,nmethods,globals,nglobals,native_memory,1,out,error);
 }
