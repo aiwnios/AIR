@@ -4,7 +4,7 @@
 
 /* Classfile version 49: the JVM infers verifier types at joins, so no
  * StackMapTable is needed. Scalar methods have no external dependencies
- * beyond Java 8; native memory uses the explicit Unsafe runtime profile.
+ * beyond Java 8; native operations use the explicit Unsafe runtime profile.
  * Between AIR instructions the JVM operand stack is empty. Variables occupy
  * stable local slots; SSA temporaries reuse a fresh local area in each block. */
 enum {
@@ -12,7 +12,8 @@ enum {
   NOP = 0x00, ICONST_M1 = 0x02, ICONST_0 = 0x03, LCONST_0 = 0x09,
   FCONST_0 = 0x0b, DCONST_0 = 0x0e, BIPUSH = 0x10, SIPUSH = 0x11,
   LDC_W = 0x13, LDC2_W = 0x14, LLOAD = 0x16, FLOAD = 0x17, DLOAD = 0x18,
-  LSTORE = 0x37, FSTORE = 0x38, DSTORE = 0x39, DUP = 0x59, DUP2 = 0x5c,
+  LSTORE = 0x37, FSTORE = 0x38, DSTORE = 0x39, LASTORE = 0x50,
+  DUP = 0x59, DUP2 = 0x5c,
   LADD = 0x61, FADD = 0x62, DADD = 0x63, LSUB = 0x65, DSUB = 0x67, LMUL = 0x69,
   LDIV = 0x6d, LREM = 0x71, LNEG = 0x75, FNEG = 0x76, DNEG = 0x77,
   LSHL = 0x79, LSHR = 0x7b, LUSHR = 0x7d, LAND = 0x7f, LOR = 0x81,
@@ -22,7 +23,7 @@ enum {
   DCMPL = 0x97, DCMPG = 0x98, IFEQ = 0x99, IFNE = 0x9a, IFLT = 0x9b,
   IFGE = 0x9c, IFGT = 0x9d, IFLE = 0x9e, GOTO = 0xa7,
   LRETURN = 0xad, FRETURN = 0xae, DRETURN = 0xaf, INVOKESPECIAL = 0xb7,
-  INVOKESTATIC = 0xb8, NEW = 0xbb, ATHROW = 0xbf, WIDE = 0xc4, GOTO_W = 0xc8
+  INVOKESTATIC = 0xb8, NEW = 0xbb, NEWARRAY = 0xbc, ATHROW = 0xbf, WIDE = 0xc4, GOTO_W = 0xc8
 };
 
 typedef struct {
@@ -53,7 +54,7 @@ static unsigned kind(AirType t) { return t==AIR_F32 ? J_FLOAT : t==AIR_F64 ? J_D
 
 typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
                F_BITS, D_BITS, TRAP_INIT, DIV_INIT, MEM_LOAD, MEM_STORE,
-               MEM_ALLOC, MEM_FREE, FRAME_FAIL, HELPER_COUNT } Helper;
+               MEM_ALLOC, MEM_FREE, FRAME_FAIL, NATIVE_CALL, HELPER_COUNT } Helper;
 static const struct { const char *owner, *name, *desc; } helpers[] = {
   [DIVU]={"java/lang/Long","divideUnsigned","(JJ)J"},
   [REMU]={"java/lang/Long","remainderUnsigned","(JJ)J"},
@@ -70,7 +71,8 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [MEM_STORE]={"air/runtime/NativeMemory","store","(JJI)V"},
   [MEM_ALLOC]={"air/runtime/NativeMemory","allocate","(J)J"},
   [MEM_FREE]={"air/runtime/NativeMemory","free","(J)V"},
-  [FRAME_FAIL]={"java/lang/IndexOutOfBoundsException","<init>","()V"}
+  [FRAME_FAIL]={"java/lang/IndexOutOfBoundsException","<init>","()V"},
+  [NATIVE_CALL]={"air/runtime/NativeCalls","invoke","(J[JLjava/lang/String;)J"}
 };
 typedef struct { unsigned pos, block; } Fixup;
 typedef struct {
@@ -239,6 +241,63 @@ static int native_mode_valid(unsigned mode,unsigned value_kind,int store) {
   unsigned width=mode&15u;
   return !(mode&~(store?15u:31u)) && (width==1 || width==2 || width==4 || width==8);
 }
+/* Keep the signature and the FFM downcall bounded. J means a native
+ * 64-bit integer carrier, not a dereferenced pointer or Java reference. The
+ * Java host is responsible for registering a symbol of this exact ABI. */
+enum { NATIVE_CALL_MAX_ARGS = 64 };
+
+static int native_carrier(AirType t) {
+  return air_int_width(t)==64 || air_is_float_type(t);
+}
+
+static void small_int(Jvm *j,unsigned value) {
+  if (value<=5) op(j,ICONST_0+value);
+  else { op(j,BIPUSH); op(j,value); } /* NATIVE_CALL_MAX_ARGS <= 127 */
+}
+
+static const char *emit_native_call(Jvm *j,const AirValue *v) {
+  const AirFunction *f=j->f;
+  const AirCall *call=&f->calls[v->aux];
+  if (call->is_short || call->is_vararg || call->has_vargc_val || call->vargc_imm)
+    return "JVM native calls require a fixed, non-short C ABI";
+  if (call->nargs>NATIVE_CALL_MAX_ARGS)
+    return "JVM native call exceeds 64 arguments";
+  if (air_int_width(f->v[v->a].type)!=64 || j->slots[v->a]==UINT_MAX)
+    return "JVM native call target must be an available 64-bit integer";
+  if (!native_carrier(v->type) || !!call->ret_f64!=air_is_float_type(v->type))
+    return "invalid JVM native call result carrier";
+
+  /* air_valid has checked that target/arg indices refer to earlier values
+   * inside this block; reject result-less operands in addition. */
+  char signature[NATIVE_CALL_MAX_ARGS+3];
+  for (unsigned n=0;n<call->nargs;n++) {
+    const AirCallArg *arg=&f->call_args[call->arg_start+n];
+    AirType t=f->v[arg->val].type;
+    if (!native_carrier(t) || !!arg->is_f64!=air_is_float_type(t) ||
+        j->slots[arg->val]==UINT_MAX)
+      return "invalid JVM native call argument carrier";
+    signature[n]=(char)kind(t);
+  }
+  signature[call->nargs]=':';
+  signature[call->nargs+1]=(char)kind(v->type);
+  signature[call->nargs+2]=0;
+
+  get(j,v->a);
+  small_int(j,call->nargs); op(j,NEWARRAY); op(j,11); /* T_LONG */
+  for (unsigned n=0;n<call->nargs;n++) {
+    unsigned src=f->call_args[call->arg_start+n].val;
+    op(j,DUP); small_int(j,n); get(j,src);
+    if (signature[n]==J_FLOAT) { invoke(j,F_BITS); op(j,I2L); extend(j,32,0); }
+    else if (signature[n]==J_DOUBLE) invoke(j,D_BITS);
+    op(j,LASTORE);
+  }
+  unsigned utf_id=utf(j,signature), string_id=pool(j,8); /* CONSTANT_String */
+  u2(&j->cp,utf_id); ins2(j,LDC_W,string_id);
+  invoke(j,NATIVE_CALL);
+  if (v->type==AIR_F32) { op(j,L2I); invoke(j,F_FROM_BITS); }
+  else if (v->type==AIR_F64) invoke(j,D_FROM_BITS);
+  return NULL;
+}
 static int has_result(AirOp op) { return op!=AIR_NOP && op!=AIR_VSET && op!=AIR_STORE; }
 
 /* JVM memory deliberately uses native addresses only at the last step. The
@@ -368,6 +427,11 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
     constant(j,J_LONG,v->imm+(unsigned)f->frame_size);
     op(j,LADD);
     break;
+  case AIR_CALL: {
+    const char *why=emit_native_call(j,v);
+    if (why) return why;
+    break;
+  }
   case AIR_LOAD: case AIR_STORE: {
     int store=v->op==AIR_STORE;
     unsigned mode=(unsigned)v->aux;
@@ -448,7 +512,7 @@ static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
 }
 static const char *unsupported(AirOp x,int native_memory) {
   if ((unsigned)x<=AIR_VSET || (x>=AIR_ZERO && x<=AIR_BITCAST_F2I) || x==AIR_FCONVERT ||
-      (native_memory && (x==AIR_LOAD || x==AIR_STORE || x==AIR_FRAME_ADDR)))
+      (native_memory && (x==AIR_LOAD || x==AIR_STORE || x==AIR_FRAME_ADDR || x==AIR_CALL)))
     return NULL;
   switch (x) {
 #define AIR_OPCODE(symbol,name) case symbol: return "JVM does not support AIR " #name;
@@ -531,6 +595,13 @@ static const char *frame_validate(Jvm *j,unsigned *line) {
       if (!ap || air_int_width(f->vars[v->imm].type)!=64) return escape;
       continue;
     }
+    if (v->op==AIR_CALL) {
+      /* AIR's dynamic call operands are stored outside its ordinary arity. */
+      const AirCall *call=&f->calls[v->aux];
+      if (!call->is_short && j->frame_ref[v->a]) return escape;
+      for (unsigned n=0;n<call->nargs;n++)
+        if (j->frame_ref[f->call_args[call->arg_start+n].val]) return escape;
+    }
     if (!ap && !bp && !cp) continue;
     switch (v->op) {
     case AIR_COPY: case AIR_ADD: if (!ap || !bp) continue; break;
@@ -554,7 +625,8 @@ static int compile_jvm(const AirFunction *f,const char *class_name,const char *m
                        AirMachineCode *out,AirCompileError *error,int native_memory) {
   if (error) *error=(AirCompileError){0};
   if (!f || !out || out->bytes || out->size || !f->block || (!f->v && f->nv) ||
-      (!f->vars && f->nvars) || (!f->param_f64 && f->argc))
+      (!f->vars && f->nvars) || (!f->param_f64 && f->argc) ||
+      (!f->calls && f->ncalls) || (!f->call_args && f->ncall_args))
     return air_compile_fail(error,"invalid JVM compile inputs",0);
   if (!identifier(class_name,1) || !identifier(method_name,0))
     return air_compile_fail(error,"invalid JVM class or method name",0);
@@ -687,7 +759,8 @@ static int compile_jvm(const AirFunction *f,const char *class_name,const char *m
   u2(&file,1); u2(&file,0x0809); /* one public static strictfp method */
   u2(&file,name); u2(&file,sig); u2(&file,1);
   u2(&file,code_attr); u4(&file,(uint32_t)j.body.n+12+(framed?8:0));
-  /* Conservative upper bound: even the four-limb multiply uses <= 8 slots.
+  /* Conservative bound: four-limb multiplication and native call packing
+   * each use at most eight stack slots.
    * Each instruction sequence consumes its own stack values before the next. */
   u2(&file,12); u2(&file,j.maxlocals); u4(&file,(uint32_t)j.body.n);
   append(&file,j.body.p,j.body.n);
