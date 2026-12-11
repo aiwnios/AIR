@@ -1,17 +1,8 @@
-# AIR 3: exact IR records
+# AIR 3: compiler interchange compatibility
 
-AIR 3 exposes the same value opcodes and terminators as `AirFunction`.
-Use exact records when generating code or when the [typed register syntax](text-format.md) needs explicit value and block IDs. Both use the same AIR 3 header and compiler.
-
-```text
-air 3
-fn copy8 u64 u64 u64
-block 0
-0 = arg u64 0 0 0 0 0
-1 = arg u64 0 0 0 0 1
-2 = memcpy_small i64 0 1 0 0 8
-ret 0
-```
+For hand-written assembly, use the [typed register syntax](text-format.md).
+This page describes the numbered compatibility records still read by
+`airc` for existing compiler-generated inputs such as the LLVM bridge.
 
 Run `airc opcodes` to print the complete list. Each value is written as
 `ID = OPCODE TYPE A B C AUX IMM`. All fields are explicit; put 0 in unused
@@ -73,11 +64,11 @@ runs in the original loop. Shared memories, Aiwnios's shared runtime profile,
 and polled loops are excluded. This does not vectorize all forms of array
 initialization.
 
-For atomic compare-exchange, `3 = atomic_cas u64 0 1 2 4 0` takes
-address 0, expected value 1, and replacement value 2 and performs a
-32-bit CAS. The address must be naturally aligned. `AUX` can be 1, 2,
-4 or 8, and the result is the zero-extended prior value, on either
-success or failure. This is strong CAS with sequential consistency.
+The named spelling for a 32-bit atomic compare-exchange is
+`atom.cas.u32 %old, %ptr, %expected, %replacement;`. See [cas32.air](../examples/cas32.air).
+The exact opcode's width is 1, 2, 4 or 8 bytes. The address must be naturally
+aligned. The result is the zero-extended prior value. CAS is strong and
+sequentially consistent.
 
 ## Switches
 

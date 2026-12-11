@@ -17,39 +17,14 @@ function compile(target, path) {
 
 function fixture(keys, mask, backwards = false) {
   const cases = keys.map(k => Array.isArray(k)
-    ? `switchrange ${k[0]} ${k[1]} ${backwards ? 1 : 2}`
-    : `switchcase ${k} ${backwards ? 1 : 2}`).join('\n');
-  const first = `air 3\nfn f i64 i64\n${cases}\nswitchmap 0 ${keys.length} 3\n`;
-  if (backwards) return first + `slot i64
-block 0
-0 = arg i64 0 0 0 0 0
-1 = vset i64 0 0 0 0 0
-jmp 2
-block 1
-2 = imm i64 0 0 0 0 12
-ret 2
-block 2
-3 = vget i64 0 0 0 0 0
-switch 3 0
-block 3
-4 = imm i64 0 0 0 0 1
-ret 4
-`;
-  const sel = mask == null ? 'switch 0 0' :
-    `1 = imm i64 0 0 0 0 ${mask}\n2 = and i64 0 1 0 0 0\nswitch 2 0`;
-  const v = mask == null ? 1 : 3;
-  return first + `block 0
-0 = arg i64 0 0 0 0 0
-${sel}
-block 1
-trap
-block 2
-${v} = imm i64 0 0 0 0 12
-ret ${v}
-block 3
-${v + 1} = imm i64 0 0 0 0 1
-ret ${v + 1}
-`;
+    ? `${k[0]}..${k[1]}: hit` : `${k}: hit`).join(', ');
+  const setup = mask == null ? '' : `    and.s64 %key, %key, ${mask};\n`;
+  const begin = 'air 3\nfn f i64 i64 %key\n';
+  const hit = 'hit:\n    ret 12;\n';
+  const miss = 'miss:\n    ret 1;\n';
+  const dispatch = `${setup}    switch.s64 %key, miss, ${cases};\n`;
+  return backwards ? begin + '    bra dispatch;\n' + hit + 'dispatch:\n' + dispatch + miss
+                   : begin + dispatch + hit + miss;
 }
 
 try {

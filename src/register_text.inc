@@ -215,6 +215,141 @@ static const char *literal_register_op(Program *p, RegisterText *r, int n, char 
   return NULL;
 }
 
+static const char *write_register(Program *p, RegisterText *r, unsigned dst, AirValue v) {
+  unsigned id=add_value(p,v);
+  if (id==NO_VALUE) return "too many values";
+  if (dst!=NO_VALUE) {
+    r->current[dst]=id;
+    r->dirty |= UINT64_C(1)<<dst;
+  }
+  return NULL;
+}
+
+static const char *named_call(Program *p, RegisterText *r, int n, char **w) {
+  AirFunction *f=&p->f;
+  AirType t;
+  if (!register_type(w[0]+4,&t) || n<5 || !(n&1) || (n-5)/2>MAX_ARGS)
+    return "expected call.TYPE DST, TARGET[, ARG ...];";
+  for (int i=2;i<n-1;i+=2)
+    if (!word(w[i],",")) return "expected comma between call operands";
+  unsigned dst=reg_id(p,r,w[1]);
+  if (!word(w[1],"_") && (dst==NO_VALUE || f->vars[dst].type!=t))
+    return "call result register type mismatch";
+  unsigned target=reg_read(p,r,w[3],AIR_U64), count=(unsigned)(n-5)/2;
+  if (target==NO_VALUE) return "call target must be a .u64 pointer";
+  if (f->ncalls==FULL_MAX_VALUES || count>FULL_MAX_VALUES-f->ncall_args)
+    return "too many calls or call arguments";
+  AirCallArg args[MAX_ARGS];
+  for (unsigned j=0;j<count;j++) {
+    const char *src=w[5+2*j];
+    unsigned slot=reg_id(p,r,src);
+    if (slot==NO_VALUE) return "call arguments must be declared registers";
+    AirType ty=f->vars[slot].type;
+    unsigned arg=reg_read(p,r,src,ty);
+    if (arg==NO_VALUE) return "too many values";
+    args[j]=(AirCallArg){arg,(uint8_t)air_is_float_type(ty)};
+  }
+  if (!f->calls) {
+    f->calls=calloc(FULL_MAX_VALUES,sizeof *f->calls);
+    if (!f->calls) return "out of memory";
+    f->callcap=FULL_MAX_VALUES;
+  }
+  if (count && !f->call_args) {
+    f->call_args=calloc(FULL_MAX_VALUES,sizeof *f->call_args);
+    if (!f->call_args) return "out of memory";
+    f->call_argcap=FULL_MAX_VALUES;
+  }
+  const unsigned first=f->ncall_args;
+  if (count) memcpy(f->call_args+first,args,count*sizeof *args);
+  f->ncall_args+=count;
+  unsigned i=f->ncalls++;
+  f->calls[i]=(AirCall){.arg_start=first,.nargs=count,
+                       .ret_f64=air_is_float_type(t),.short_data_idx=-1};
+  return write_register(p,r,dst,(AirValue){.op=AIR_CALL,.type=t,.a=target,.aux=(int)i});
+}
+
+static const char *named_convert(Program *p, RegisterText *r, int n, char **w) {
+  AirType from,to;
+  char *suffix=strrchr(w[0],'.');
+  if (suffix==w[0]+3 || !register_type(suffix,&from) || !air_int_width(from))
+    return "expected cvt.DST_TYPE.SRC_TYPE DST, SRC;";
+  *suffix=0;
+  if (!register_type(w[0]+3,&to) || !air_int_width(to) || n!=5 || !word(w[2],","))
+    return "expected cvt.DST_TYPE.SRC_TYPE DST, SRC;";
+  unsigned dst=reg_id(p,r,w[1]), val=reg_read(p,r,w[3],from);
+  if (dst==NO_VALUE || p->f.vars[dst].type!=to || val==NO_VALUE)
+    return "conversion operand type mismatch";
+  return write_register(p,r,dst,(AirValue){.op=AIR_COPY,.type=to,.a=val});
+}
+
+static const char *named_memory(Program *p, RegisterText *r, int n, char **w, int store) {
+  AirType t;
+  if (!register_type(w[0]+2,&t) || n!=5 || !word(w[2],",") || t==AIR_BOOL)
+    return "expected ld.TYPE DST, ADDR; or st.TYPE ADDR, SRC;";
+  unsigned bits=air_is_float_type(t) ? (t==AIR_F32 ? 32 : 64) : air_int_width(t);
+  unsigned addr=reg_read(p,r,w[store ? 1 : 3],AIR_U64);
+  if (addr==NO_VALUE) return "memory address must be .u64";
+  int mode=(int)(bits/8) | (air_is_float_type(t) ? 32 : 0);
+  if (store) {
+    unsigned src=reg_read(p,r,w[3],t);
+    if (src==NO_VALUE) return "store source type mismatch";
+    return write_register(p,r,NO_VALUE,(AirValue){.op=AIR_STORE,.type=AIR_U64,
+                                                .a=addr,.b=src,.aux=mode});
+  }
+  unsigned dst=reg_id(p,r,w[1]);
+  if (dst==NO_VALUE || p->f.vars[dst].type!=t) return "load destination type mismatch";
+  if (air_int_signed(t)) mode|=16;
+  return write_register(p,r,dst,(AirValue){.op=AIR_LOAD,.type=t,.a=addr,.aux=mode});
+}
+
+static const char *named_cas(Program *p, RegisterText *r, int n, char **w) {
+  AirType t;
+  if (!register_type(w[0]+8,&t) || !air_int_width(t) || air_int_signed(t) ||
+      n!=9 || !word(w[2],",") || !word(w[4],",") || !word(w[6],","))
+    return "expected atom.cas.UWIDTH DST, ADDR, EXPECTED, REPLACEMENT;";
+  unsigned dst=reg_id(p,r,w[1]), addr=reg_read(p,r,w[3],AIR_U64);
+  unsigned expected=reg_read(p,r,w[5],t), replacement=reg_read(p,r,w[7],t);
+  if (dst==NO_VALUE || p->f.vars[dst].type!=AIR_U64 || addr==NO_VALUE ||
+      expected==NO_VALUE || replacement==NO_VALUE) return "CAS operand type mismatch";
+  return write_register(p,r,dst,(AirValue){.op=AIR_ATOMIC_CAS,.type=AIR_U64,
+      .a=addr,.b=expected,.c=replacement,.aux=(int)air_int_width(t)/8});
+}
+
+static const char *named_switch(Program *p, RegisterText *r, int n, char **w) {
+  AirFunction *f=&p->f;
+  AirType t;
+  if (!register_type(w[0]+6,&t) || (air_int_width(t)!=64 && t!=AIR_BOOL) ||
+      n<9 || (n-5)%4 || !word(w[2],","))
+    return "expected switch.TYPE KEY, DEFAULT, NUMBER: LABEL[, ...];";
+  unsigned key=reg_read(p,r,w[1],t);
+  unsigned def=text_label(r,w[3]), count=(unsigned)(n-5)/4, first=f->nswitch_cases;
+  if (key==NO_VALUE || def==NO_VALUE) return "invalid switch selector or default label";
+  if (f->nswitches==FULL_MAX_VALUES || count>FULL_MAX_VALUES-first ||
+      !air_switch_reserve(f,f->nswitches+1,first+count)) return "too many switches or out of memory";
+  for (unsigned i=0;i<count;i++) {
+    unsigned j=4+4*i;
+    uint64_t lo,hi;
+    char *end=strstr(w[j+1],"..");
+    if (end) { *end=0; end+=2; }
+    unsigned dst=text_label(r,w[j+3]);
+    AirType lit=t==AIR_BOOL ? AIR_BOOL : *w[j+1]=='-' ? AIR_I64 : AIR_U64;
+    if (!word(w[j],",") || !word(w[j+2],":") ||
+        !literal(w[j+1],lit,&lo) || dst==NO_VALUE) return "invalid switch case";
+    hi=lo;
+    if (end && !literal(end,t==AIR_BOOL ? AIR_BOOL : *end=='-' ? AIR_I64 : AIR_U64,&hi))
+      return "invalid switch range";
+    if (air_switch_order(hi)<air_switch_order(lo) ||
+        (i && air_switch_order(lo)<=air_switch_order(f->switch_cases[first+i-1].key+
+                                                      f->switch_cases[first+i-1].span)))
+      return "switch cases must be disjoint and sorted";
+    f->switch_cases[first+i]=(AirSwitchCase){lo,FULL_MAX_BLOCKS+dst,hi-lo};
+  }
+  f->nswitch_cases+=count;
+  unsigned ix=f->nswitches++;
+  f->switches[ix]=(AirSwitch){first,count,FULL_MAX_BLOCKS+def};
+  return seal_block(p,r,AIR_SWITCH,key,ix) ? NULL : "too many values";
+}
+
 static const char *register_statement(Program *p, RegisterText *a, int n, char **w) {
   if (!p->header) {
     if (n!=2 || !word(w[0],"air") || !word(w[1],"3"))
@@ -302,6 +437,24 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
       ? NULL : "too many values";
   }
 
+  if (!strncmp(w[0],"call.",5)) return named_call(p,a,n,w);
+  if (!strncmp(w[0],"cvt.",4)) return named_convert(p,a,n,w);
+  if (!strncmp(w[0],"switch.",7)) return named_switch(p,a,n,w);
+  if (!strncmp(w[0],"ld.",3) || !strncmp(w[0],"st.",3))
+    return named_memory(p,a,n,w,*w[0]=='s');
+  if (!strncmp(w[0],"atom.cas.",9)) return named_cas(p,a,n,w);
+  if (word(w[0],"trap"))
+    return n==2 && seal_block(p,a,AIR_TRAP,0,0) ? NULL : "expected trap;";
+  if (word(w[0],"memcpy.u64")) {
+    unsigned bytes;
+    if (n!=7 || !word(w[2],",") || !word(w[4],",") ||
+        !number(w[5],129,&bytes) || !bytes)
+      return "expected memcpy.u64 DST, SRC, SIZE (1..128);";
+    unsigned dst=reg_read(p,a,w[1],AIR_U64), src=reg_read(p,a,w[3],AIR_U64);
+    if (dst==NO_VALUE || src==NO_VALUE) return "memcpy needs .u64 addresses";
+    return write_register(p,a,NO_VALUE,(AirValue){.op=AIR_MEMCPY_SMALL,.type=AIR_I64,
+                                                .a=dst,.b=src,.imm=bytes});
+  }
   if (!strncmp(w[0],"ir.",3)) return literal_register_op(p,a,n,w);
   int vec_op = word(w[0],"and.v128.mem") ? AIR_VEC_AND :
                word(w[0],"or.v128.mem") ? AIR_VEC_OR :
@@ -396,6 +549,20 @@ static const char *finish_register_text(Program *p, const RegisterText *a) {
       return "branch to undefined label";
     }
     b->target = target;
+  }
+  /* Only named switches carry out-of-range label IDs before validation. */
+  for (unsigned i=0;i<p->f.nswitches;i++) {
+    AirSwitch *sw=&p->f.switches[i];
+    if (sw->default_block<FULL_MAX_BLOCKS) continue;
+    unsigned def=a->label[sw->default_block-FULL_MAX_BLOCKS].block;
+    if (def==NO_VALUE) return "switch default refers to undefined label";
+    sw->default_block=def;
+    for (unsigned j=0;j<sw->count;j++) {
+      AirSwitchCase *c=&p->f.switch_cases[sw->start+j];
+      unsigned dst=a->label[c->block-FULL_MAX_BLOCKS].block;
+      if (dst==NO_VALUE) return "switch case refers to undefined label";
+      c->block=dst;
+    }
   }
   return NULL;
 }

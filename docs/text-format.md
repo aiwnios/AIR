@@ -44,8 +44,7 @@ per line. Use `//` for line comments in the function body.
 
 Shorthand operands can be registers or typed literals. Integers accept
 decimal or hexadecimal and must fit the declared width. Integer arithmetic
-wraps to the instruction width. Float shorthand accepts decimal literals or
-hex bit patterns. Ordered comparisons use the suffix's signedness for
+wraps to the instruction width. Float literals use IEEE-754 hex bit patterns. Ordered comparisons use the suffix's signedness for
 integers and reject predicates.
 Conditional branches only accept `.pred` registers. Predication is
 supported on branches, not on arbitrary instructions.
@@ -56,30 +55,52 @@ are no user-visible SSA value IDs or phi nodes. The reader keeps current
 values as SSA within each basic block and uses AIR slots where mutable
 state crosses edges. The existing optimizer and backend handle the result.
 
-## Full opcodes and metadata
+## Calls, memory and switches
 
-Use the instruction table in [opcodes.def](../include/air/opcodes.def) or
-`airc opcodes` to look up explicit opcodes. An instruction with named
-operands can spell out the same fields as an exact IR record:
+A fixed-signature call takes a function pointer in a `.u64` register.
+The callee's return type is the instruction suffix; argument types come
+from their registers. Use `_` to discard the result. For example, libc's
+`memcmp` returns a signed 32-bit `int`:
 
 ```text
 air 3
-fn load_div u32 u64 %ptr u32 %denominator
-.reg .u32 %result;
-ir.load.u32 %result, %ptr, 0, 0, 4, 0;
-ir.udiv.u32 %result, %result, %denominator, 0, 0, 0;
-ret %result;
+fn compare i64 u64 %memcmp u64 %lhs u64 %rhs u64 %len
+    .reg .s32 %result;
+    .reg .s64 %wide;
+
+    call.s32 %result, %memcmp, %lhs, %rhs, %len;
+    cvt.s64.s32 %wide, %result;
+    ret %wide;
 ```
 
-The general form is `ir.OPCODE.TYPE DST, A, B, C, AUX, IMM;`.
-Use `_` to discard the result and 0 for unused source fields.
-Used source fields name registers. `AUX` and `IMM` use the opcode's exact
-metadata encoding (e.g. load width in bytes). Use
-[explicit records](text-format-v3.md) when numeric value IDs or exact
-block/metadata references are needed. Both forms use the same `air 3`
-header, `fn` signature, and compiler. Files with `air 1` or `air 2` headers
-are rejected. There are up to 64 register/slot entries, 32 parameters, and
-256 named labels per function.
+| Instruction | Operands |
+|---|---|
+| `call.TYPE` | destination or `_`, function pointer, argument registers |
+| `cvt.DST.SRC` | destination, source; integer widening follows source signedness |
+| `ld.TYPE` | destination, `.u64` address |
+| `st.TYPE` | `.u64` address, source |
+| `memcpy.u64` | destination address, source address, byte count (1–128); overlaps are safe |
+| `atom.cas.UWIDTH` | `.u64` destination, address, expected, replacement |
+| `switch.TYPE` | selector, default label, comma-separated `key: label` or `low..high: label` |
+| `trap` | no operands |
+
+CAS returns the zero-extended prior value, on success or failure.
+The suffix gives the atomic access width, not the result width.
+Switch cases must be disjoint and sorted in signed 64-bit key order.
+See [cas32.air](../examples/cas32.air) and [switch.air](../examples/switch.air).
+
+## Other opcodes
+
+Use `airc opcodes` or [opcodes.def](../include/air/opcodes.def) to look up
+less common operations. Those can use
+`ir.OPCODE.TYPE DST, A, B, C, AUX, IMM;` with named registers. Use
+`_` to discard the result and 0 for unused source fields.
+Backends can reject operations that aren't supported on the selected target.
+
+This is the public assembly style. The older numbered AIR 3 records are
+still accepted for existing compiler-generated input. Files with an
+`air 1` or `air 2` header are rejected. There are up to 64 register/slot
+entries, 32 parameters, and 256 named labels per function.
 
 For frontends that already have three contiguous 16-byte operands in memory,
 `and.v128.mem %dst, %lhs, %rhs;` (also `or` and `xor`) takes three `.u64`

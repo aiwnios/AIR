@@ -24,10 +24,10 @@ for the pipeline, opcode groups, and per-target optimization gaps.
 `airc` outputs raw function bytes, not an object file or executable, and
 refuses to overwrite an existing output.
 
-For the complete opcode vocabulary, use `airc opcodes` and the
-[AIR 3 exact IR records](docs/text-format-v3.md). It covers memory ops, calls,
-floating point, raw code, and target-specific metadata. `emit-reloc`
-also reports fixups that must be resolved by a host.
+Use `airc opcodes` for the complete opcode vocabulary. The [examples](examples/)
+use typed registers and labels, including calls, memory intrinsics, and
+switches. Numbered records remain a compatibility format for existing
+compiler-generated input. `emit-reloc` reports fixups for the host.
 
 ## Atomic compare-exchange
 

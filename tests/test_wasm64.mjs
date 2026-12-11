@@ -191,14 +191,12 @@ ret 2
     for(const x of [0,-0,1.25,-2.5,Infinity,-Infinity,NaN]) assert(Object.is(run(x),x));
   }
   const mem = emit(`air 3
-fn f f32 u64 u64
-block 0
-0 = arg u64 0 0 0 0 0
-1 = arg u64 0 0 0 0 1
-2 = load f32 0 0 0 36 0
-3 = fneg f32 2 0 0 0 0
-4 = store u64 1 3 0 36 0
-ret 3
+fn f f32 u64 %src u64 %dst
+    .reg .f32 %value;
+    ld.f32 %value, %src;
+    ir.fneg.f32 %value, %value, 0, 0, 0, 0;
+    st.f32 %dst, %value;
+    ret %value;
 `);
   assert.equal(mem.memory.grow(wide?0n:0), wide?1n:1);
   const bytes = new DataView(mem.memory.buffer);
@@ -317,14 +315,15 @@ ret 2
   assert.equal(signedDiv(-27n, 8n), -3n);
   assert.throws(() => signedDiv(1n, 0n), WebAssembly.RuntimeError);
   for (const width of [1, 2, 4, 8]) {
+    const bits = width * 8;
     const { run: cas, memory } = emit(`air 3
-fn f u64 u64 u64 u64
-block 0
-0 = arg u64 0 0 0 0 0
-1 = arg u64 0 0 0 0 1
-2 = arg u64 0 0 0 0 2
-3 = atomic_cas u64 0 1 2 ${width} 0
-ret 3
+fn f u64 u64 %ptr u64 %expected u64 %replacement
+    .reg .u${bits} %e, %r;
+    .reg .u64 %old;
+    cvt.u${bits}.u64 %e, %expected;
+    cvt.u${bits}.u64 %r, %replacement;
+    atom.cas.u${bits} %old, %ptr, %e, %r;
+    ret %old;
 `);
     assert(memory.buffer instanceof SharedArrayBuffer);
     const data = new DataView(memory.buffer);

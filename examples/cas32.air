@@ -1,0 +1,6 @@
+air 3
+fn cas32 u64 u64 %ptr u32 %expected u32 %replacement
+    .reg .u64 %old;
+
+    atom.cas.u32 %old, %ptr, %expected, %replacement;
+    ret %old;
