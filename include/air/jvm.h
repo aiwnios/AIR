@@ -16,11 +16,12 @@ int air_compile_jvm(const AirFunction *f, const char *class_name,
                     const char *method_name, AirMachineCode *code,
                     AirCompileError *error);
 
-/* Explicitly opt into native scalar load/store. Generated classes that use
- * memory require air.runtime.NativeMemory at runtime. Only compile trusted
- * input and pass live, in-bounds native addresses to generated methods.
- * Otherwise the JVM may crash or process memory may be corrupted. No native
- * calls, host symbols or frame addresses are supported. */
+/* Explicitly opt into native scalar load/store and bounded private frames.
+ * Generated classes that use memory require air.runtime.NativeMemory.
+ * Only compile trusted input and pass live, in-bounds caller addresses,
+ * which are not covered by the private frame's bounds checks. Otherwise the
+ * JVM may crash or process memory may be corrupted. No native calls or host
+ * symbols are supported. Frame addresses cannot escape. */
 int air_compile_jvm_unsafe(const AirFunction *f, const char *class_name,
                            const char *method_name, AirMachineCode *code,
                            AirCompileError *error);

@@ -53,7 +53,7 @@ static unsigned kind(AirType t) { return t==AIR_F32 ? J_FLOAT : t==AIR_F64 ? J_D
 
 typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
                F_BITS, D_BITS, TRAP_INIT, DIV_INIT, MEM_LOAD, MEM_STORE,
-               HELPER_COUNT } Helper;
+               MEM_ALLOC, MEM_FREE, FRAME_FAIL, HELPER_COUNT } Helper;
 static const struct { const char *owner, *name, *desc; } helpers[] = {
   [DIVU]={"java/lang/Long","divideUnsigned","(JJ)J"},
   [REMU]={"java/lang/Long","remainderUnsigned","(JJ)J"},
@@ -67,7 +67,10 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [TRAP_INIT]={"java/lang/IllegalStateException","<init>","()V"},
   [DIV_INIT]={"java/lang/ArithmeticException","<init>","()V"},
   [MEM_LOAD]={"air/runtime/NativeMemory","load","(JI)J"},
-  [MEM_STORE]={"air/runtime/NativeMemory","store","(JJI)V"}
+  [MEM_STORE]={"air/runtime/NativeMemory","store","(JJI)V"},
+  [MEM_ALLOC]={"air/runtime/NativeMemory","allocate","(J)J"},
+  [MEM_FREE]={"air/runtime/NativeMemory","free","(J)V"},
+  [FRAME_FAIL]={"java/lang/IndexOutOfBoundsException","<init>","()V"}
 };
 typedef struct { unsigned pos, block; } Fixup;
 typedef struct {
@@ -75,6 +78,8 @@ typedef struct {
   unsigned cp_count, method[HELPER_COUNT], owner[HELPER_COUNT];
   unsigned *slots, *var, *labels, args[255], argkind[255];
   unsigned scratch, maxlocals;
+  uint8_t *frame_ref; /* value IDs followed by virtual variable IDs */
+  unsigned frame_size, frame_padding, frame_raw_slot, frame_low_slot, ret_slot;
   Fixup *fix;
   size_t nfix, fixcap;
   const AirFunction *f;
@@ -236,6 +241,19 @@ static int native_mode_valid(unsigned mode,unsigned value_kind,int store) {
 }
 static int has_result(AirOp op) { return op!=AIR_NOP && op!=AIR_VSET && op!=AIR_STORE; }
 
+/* JVM memory deliberately uses native addresses only at the last step. The
+ * verifier below makes every use of a derived frame address visible, and the
+ * access here checks the entire byte interval before touching memory. */
+static void frame_access(Jvm *j,unsigned address,unsigned width) {
+  get(j,address); local(j,J_LONG,j->frame_low_slot,0); op(j,LSUB);
+  constant(j,J_LONG,j->frame_size-width);
+  invoke(j,CMPU);
+  unsigned ok=jump_short(j,IFLE); raise_exception(j,FRAME_FAIL); here(j,ok);
+}
+static void free_frame(Jvm *j) {
+  local(j,J_LONG,j->frame_raw_slot,0); invoke(j,MEM_FREE);
+}
+
 static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
   const AirFunction *f=j->f;
   unsigned a=v->a,b=v->b,c=v->c,tk=kind(v->type);
@@ -345,6 +363,11 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
     if (v->op==AIR_F2I) { get(j,a); op(j,ak==J_FLOAT?F2L:D2L); }
     else float_to_unsigned(j,a);
     break;
+  case AIR_FRAME_ADDR:
+    local(j,J_LONG,j->frame_low_slot,0);
+    constant(j,J_LONG,v->imm+(unsigned)f->frame_size);
+    op(j,LADD);
+    break;
   case AIR_LOAD: case AIR_STORE: {
     int store=v->op==AIR_STORE;
     unsigned mode=(unsigned)v->aux;
@@ -352,6 +375,7 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
       return "JVM native memory address must be a 64-bit integer";
     if (!native_mode_valid(mode,store?bk:tk,store))
       return "invalid JVM native memory width, flags, or value type";
+    if (j->frame_ref && j->frame_ref[a]) frame_access(j,a,mode&15);
     get(j,a);
     if (store) {
       get(j,b);
@@ -380,6 +404,9 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
   return NULL;
 }
 
+static unsigned return_op(unsigned rt) {
+  return rt==J_LONG?LRETURN:rt==J_FLOAT?FRETURN:DRETURN;
+}
 static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
   const AirFunction *f=j->f;
   if (air_exit_has_value(b->exit) && j->slots[b->result]==UINT_MAX)
@@ -395,7 +422,11 @@ static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
     AirType t=f->v[b->result].type;
     get(j,b->result);
     if (air_int_signed(t)) extend(j,air_int_width(t),1);
-    op(j,rt==J_LONG?LRETURN:rt==J_FLOAT?FRETURN:DRETURN); return NULL;
+    if (j->frame_ref) {
+      local(j,rt,j->ret_slot,1);
+      go_block(j,f->nb); /* common epilogue, outside the protected body */
+    } else op(j,return_op(rt));
+    return NULL;
   }
   case AIR_TRAP: raise_exception(j,TRAP_INIT); return NULL;
   case AIR_SWITCH: {
@@ -417,7 +448,7 @@ static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
 }
 static const char *unsupported(AirOp x,int native_memory) {
   if ((unsigned)x<=AIR_VSET || (x>=AIR_ZERO && x<=AIR_BITCAST_F2I) || x==AIR_FCONVERT ||
-      (native_memory && (x==AIR_LOAD || x==AIR_STORE)))
+      (native_memory && (x==AIR_LOAD || x==AIR_STORE || x==AIR_FRAME_ADDR)))
     return NULL;
   switch (x) {
 #define AIR_OPCODE(symbol,name) case symbol: return "JVM does not support AIR " #name;
@@ -425,6 +456,98 @@ static const char *unsupported(AirOp x,int native_memory) {
 #undef AIR_OPCODE
   default: return "invalid AIR opcode";
   }
+}
+
+typedef struct { unsigned dst, next; } FrameEdge;
+
+static uint64_t align16(uint64_t n) { return (n+15u)&~UINT64_C(15); }
+static void frame_edge(unsigned *head,FrameEdge *edge,unsigned *count,unsigned src,unsigned dst) {
+  edge[*count]=(FrameEdge){dst,head[src]};
+  head[src]=(*count)++;
+}
+
+/* Block-local SSA means all ordinary dataflow goes forward, but VGET/VSET
+ * form cycles through virtual variables. A linear worklist finds every
+ * potentially frame-derived value regardless of block order. Each such value
+ * is then restricted to 64-bit pointer arithmetic, homogeneous selects, a
+ * dedicated virtual slot or a checked memory address. In particular a frame
+ * pointer cannot be stored even into a frame (that would require tracking
+ * address aliases), or returned as an integer, or mixed with a native pointer. */
+static const char *frame_validate(Jvm *j,unsigned *line) {
+  const AirFunction *f=j->f;
+  enum { FRAME_LIMIT = 1024*1024 };
+  static const char escape[]="unsupported JVM frame address use or escape";
+  if (f->frame_size<0 || f->neg_span<0 || f->extra_frame<0)
+    return "invalid JVM private frame size";
+  unsigned lower=(unsigned)f->frame_size;
+  uint64_t upper=align16((uint64_t)f->neg_span+16)+align16((uint64_t)f->extra_frame);
+  if (align16(lower)+upper+15>FRAME_LIMIT) return "oversized JVM private frame";
+  j->frame_padding=(unsigned)align16(lower)-lower;
+  j->frame_size=lower+(unsigned)upper;
+  unsigned n=f->nv+f->nvars, added=0, done=0, count=0;
+  unsigned *head=malloc((size_t)n*sizeof *head), *queue=malloc((size_t)n*sizeof *queue);
+  FrameEdge *edge=malloc((size_t)2*f->nv*sizeof *edge);
+  j->frame_ref=calloc(n,1);
+  if (!head || !queue || !edge || !j->frame_ref) {
+    free(head); free(queue); free(edge);
+    return "cannot allocate JVM frame address analysis";
+  }
+  for (unsigned i=0;i<n;i++) head[i]=UINT_MAX;
+  for (unsigned i=0;i<f->nv;i++) {
+    const AirValue *v=&f->v[i];
+    switch (v->op) {
+    case AIR_FRAME_ADDR: queue[added++]=i; j->frame_ref[i]=1; break;
+    case AIR_ADD: case AIR_SUB:
+      frame_edge(head,edge,&count,v->b,i); /* fall through */
+    case AIR_COPY:
+      frame_edge(head,edge,&count,v->a,i); break;
+    case AIR_SELECT:
+      frame_edge(head,edge,&count,v->b,i);
+      frame_edge(head,edge,&count,v->c,i); break;
+    case AIR_VGET:
+      frame_edge(head,edge,&count,f->nv+(unsigned)v->imm,i); break;
+    case AIR_VSET:
+      frame_edge(head,edge,&count,v->a,f->nv+(unsigned)v->imm); break;
+    default: break;
+    }
+  }
+  while (done<added) for (unsigned q=head[queue[done++]];q!=UINT_MAX;q=edge[q].next) {
+    unsigned dst=edge[q].dst;
+    if (!j->frame_ref[dst]) { j->frame_ref[dst]=1; queue[added++]=dst; }
+  }
+  free(head); free(queue); free(edge);
+
+  for (unsigned i=0;i<f->nv;i++) {
+    const AirValue *v=&f->v[i];
+    int arity=air_arity(v->op);
+    int ap=arity>=1 && j->frame_ref[v->a], bp=arity>=2 && j->frame_ref[v->b],
+        cp=arity>=3 && j->frame_ref[v->c], own=j->frame_ref[i];
+    *line=(unsigned)v->line;
+    if (v->op==AIR_FRAME_ADDR &&
+        (v->aux || v->imm+lower>j->frame_size))
+      return "JVM frame address is outside the private frame or is not lowered";
+    if (own && air_int_width(v->type)!=64) return escape;
+    if (v->op==AIR_VSET && j->frame_ref[f->nv+v->imm]) {
+      if (!ap || air_int_width(f->vars[v->imm].type)!=64) return escape;
+      continue;
+    }
+    if (!ap && !bp && !cp) continue;
+    switch (v->op) {
+    case AIR_COPY: case AIR_ADD: if (!ap || !bp) continue; break;
+    case AIR_SUB: if (ap && !bp) continue; break;
+    case AIR_SELECT: if (!ap && bp && cp) continue; break;
+    case AIR_LOAD: case AIR_STORE: if (ap && !bp) continue; break;
+    default: break;
+    }
+    return escape;
+  }
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    if (air_exit_has_value(b->exit) && j->frame_ref[b->result]) {
+      *line=(unsigned)b->line; return escape;
+    }
+  }
+  return NULL;
 }
 
 static int compile_jvm(const AirFunction *f,const char *class_name,const char *method_name,
@@ -449,14 +572,16 @@ static int compile_jvm(const AirFunction *f,const char *class_name,const char *m
   Jvm j={.f=f,.cp={.limit=UINT32_MAX},.body={.limit=65535},.cp_count=1};
   Bytes file={.limit=UINT32_MAX};
   const char *why=NULL; unsigned line=0,rt=0,base=0;
-  char desc[259]; int needs_scratch=0;
+  char desc[259]; int needs_scratch=0, framed=0, has_ret=0;
+  unsigned try_start=0,try_end=0,handler=0;
   j.slots=calloc(f->nv?f->nv:1,sizeof *j.slots);
   j.var=calloc(f->nvars?f->nvars:1,sizeof *j.var);
-  j.labels=calloc(f->nb,sizeof *j.labels);
+  j.labels=calloc((size_t)f->nb+1,sizeof *j.labels);
   if (!j.slots || !j.var || !j.labels) { why="cannot allocate JVM local layout"; goto done; }
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI) needs_scratch=1;
+    if (v->op==AIR_FRAME_ADDR) framed=1;
     if (v->op!=AIR_ARG) continue;
     unsigned t=kind(v->type),a=(unsigned)v->imm;
     if ((j.argkind[a] && j.argkind[a]!=t) || ((t!=J_LONG)!=!!f->param_f64[a])) {
@@ -478,11 +603,31 @@ static int compile_jvm(const AirFunction *f,const char *class_name,const char *m
     if ((rt && rt!=t) || ((t!=J_LONG)!=!!f->ret_f64)) {
       why="inconsistent JVM return type"; line=(unsigned)b->line; goto done;
     }
-    rt=t;
+    rt=t; has_ret=1;
   }
   if (!rt && f->ret_f64) { why="floating JVM result lacks a typed return"; goto done; }
   if (!rt) rt=J_LONG; /* throw-only or infinite-loop function */
   desc[f->argc+1]=')'; desc[f->argc+2]=(char)rt; desc[f->argc+3]=0;
+  if (framed) {
+    why=frame_validate(&j,&line);
+    if (why) goto done;
+    line=0;
+    j.frame_raw_slot=base; base+=2;
+    j.frame_low_slot=base; base+=2;
+    if (has_ret) { j.ret_slot=base; base+=rt==J_FLOAT?1:2; }
+
+    /* Align the base of the backing allocation to 16. Keep the unadjusted
+     * allocation address for free(); only the usable logical extent is checked.
+     * Publish no handler for allocation failures: ownership starts after lstore. */
+    constant(&j,J_LONG,j.frame_size+j.frame_padding+15);
+    invoke(&j,MEM_ALLOC); local(&j,J_LONG,j.frame_raw_slot,1);
+    try_start=(unsigned)j.body.n;
+    local(&j,J_LONG,j.frame_raw_slot,0);
+    constant(&j,J_LONG,15); op(&j,LADD);
+    constant(&j,J_LONG,UINT64_MAX-15); op(&j,LAND);
+    if (j.frame_padding) { constant(&j,J_LONG,j.frame_padding); op(&j,LADD); }
+    local(&j,J_LONG,j.frame_low_slot,1);
+  }
   unsigned self=cls(&j,class_name),super=cls(&j,"java/lang/Object");
   unsigned name=utf(&j,method_name),sig=utf(&j,desc),code_attr=utf(&j,"Code");
   for (unsigned i=0;i<f->nvars;i++) {
@@ -517,6 +662,18 @@ static int compile_jvm(const AirFunction *f,const char *class_name,const char *m
     if (why || j.body.bad || j.cp.bad) break;
   }
   if (why) goto done;
+  if (framed && !j.body.bad && !j.cp.bad) {
+    try_end=(unsigned)j.body.n;
+    if (has_ret) {
+      j.labels[f->nb]=try_end;
+      free_frame(&j);
+      local(&j,rt,j.ret_slot,0); op(&j,return_op(rt));
+    }
+    handler=(unsigned)j.body.n;
+    /* The handler starts with the original Throwable on the stack. Free
+     * consumes only the long above it; ATHROW rethrows the same object. */
+    free_frame(&j); op(&j,ATHROW);
+  }
   if (j.body.bad || j.cp.bad) { why="JVM method or constant pool exceeds classfile limits, or allocation failed"; goto done; }
   for (size_t i=0;i<j.nfix;i++) {
     unsigned pos=j.fix[i].pos, target=j.labels[j.fix[i].block];
@@ -529,16 +686,21 @@ static int compile_jvm(const AirFunction *f,const char *class_name,const char *m
   u2(&file,self); u2(&file,super); u2(&file,0); u2(&file,0); /* interfaces, fields */
   u2(&file,1); u2(&file,0x0809); /* one public static strictfp method */
   u2(&file,name); u2(&file,sig); u2(&file,1);
-  u2(&file,code_attr); u4(&file,(uint32_t)j.body.n+12);
+  u2(&file,code_attr); u4(&file,(uint32_t)j.body.n+12+(framed?8:0));
   /* Conservative upper bound: even the four-limb multiply uses <= 8 slots.
    * Each instruction sequence consumes its own stack values before the next. */
   u2(&file,12); u2(&file,j.maxlocals); u4(&file,(uint32_t)j.body.n);
-  append(&file,j.body.p,j.body.n); u2(&file,0); u2(&file,0); u2(&file,0);
+  append(&file,j.body.p,j.body.n);
+  u2(&file,(unsigned)framed);
+  if (framed) {
+    u2(&file,try_start); u2(&file,try_end); u2(&file,handler); u2(&file,0); /* catch all */
+  }
+  u2(&file,0); u2(&file,0);
   if (file.bad) { why="cannot allocate JVM classfile"; goto done; }
   out->bytes=file.p; out->size=file.n; file.p=NULL;
 done:
   free(file.p); free(j.cp.p); free(j.body.p); free(j.slots);
-  free(j.var); free(j.labels); free(j.fix);
+  free(j.var); free(j.labels); free(j.fix); free(j.frame_ref);
   return why ? air_compile_fail(error,why,line) : 1;
 }
 
