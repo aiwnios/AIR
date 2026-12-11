@@ -699,7 +699,11 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
        fixed-register clobbers follow each value using a single sweep and
        reuse the unassigned register array until the forward scan. */
     int precomputed = b->end - b->start >= 32;
+    enum { X64_STABLE_HOME = 8 };
     if (precomputed) {
+      /* Only register-backed virtual slots are interesting. Track writes by
+       * physical home, so even aliased homes cannot invalidate a snapshot. */
+      unsigned next_write[16] = {0};
       unsigned call_at = b->end, div_at = b->end, shift_at = b->end;
       int call_parallel = 0;
       for (unsigned i = b->end; i-- > b->start;) {
@@ -711,8 +715,18 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
           if (div_at < end) clobbers |= 2;
           if (shift_at < end) clobbers |= 4;
         }
-        a->reg[i] = clobbers;
         switch (f->v[i].op) {
+        case AIR_VGET: {
+          int r = a->var_reg[f->v[i].imm];
+          if (r >= 0 && (!next_write[r] || a->last[i] <= next_write[r]))
+            clobbers |= X64_STABLE_HOME;
+          break;
+        }
+        case AIR_VSET: {
+          int r = a->var_reg[f->v[i].imm];
+          if (r >= 0) next_write[r] = i;
+          break;
+        }
         case AIR_CALL:
           call_at = i;
           call_parallel = x64_parallel_call_ok(f, &f->calls[f->v[i].aux]);
@@ -729,6 +743,7 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
           break;
         default: break;
         }
+        a->reg[i] = clobbers;
       }
     }
 
@@ -786,17 +801,20 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
         }
       }
 
-      /* Reuse the virtual home directly when it is unchanged through the
-       * final use. Non-leaf homes are callee-saved. Keep the extra search
-       * bounded for general JIT blocks and exclude opaque assembly. */
-      if ((leaf_vars || (!f->nasms && end_use - i <= 16)) &&
-          v->op == AIR_VGET && a->var_reg[v->imm] >= 0) {
-        int stable = 1;
-        for (unsigned u = i + 1; u < b->end && u < end_use; u++)
-          if (f->v[u].op == AIR_VSET && f->v[u].imm == v->imm) {
-            stable = 0;
-            break;
-          }
+      /* A stable non-leaf home is already callee-saved. It can supply
+       * even distant uses across a call without a spill or another save.
+       * Long blocks use the reverse pass; short-block lookahead is bounded. */
+      if (!f->nasms && v->op == AIR_VGET && a->var_reg[v->imm] >= 0) {
+        int stable = clobbers & X64_STABLE_HOME;
+        if (!precomputed) {
+          stable = 1;
+          int home = a->var_reg[v->imm];
+          for (unsigned u = i + 1; u < b->end && u < end_use; u++)
+            if (f->v[u].op == AIR_VSET && a->var_reg[f->v[u].imm] == home) {
+              stable = 0;
+              break;
+            }
+        }
         if (stable) {
           a->reg[i] = a->var_reg[v->imm];
           continue;
