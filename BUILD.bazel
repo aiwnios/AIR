@@ -317,3 +317,103 @@ cc_test(
     target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:riscv64"],
     deps = [":headers"],
 )
+
+cc_binary(
+    name = "air_emit_jvm_blobs",
+    srcs = ["tests/emit_jvm_blobs.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_blobs_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_blobs.py"],
+    main = "tests/test_jvm_blobs.py",
+    args = [
+        "$(rootpath :air_emit_jvm_blobs)",
+        "$(rootpath runtime/java/air/runtime/NativeMemory.java)",
+        "$(rootpath runtime/java/air/runtime/StaticData.java)",
+        "$(rootpath runtime/java/air/runtime/ModuleBlobs.java)",
+    ],
+    data = [
+        ":air_emit_jvm_blobs",
+        "runtime/java/air/runtime/NativeMemory.java",
+        "runtime/java/air/runtime/StaticData.java",
+        "runtime/java/air/runtime/ModuleBlobs.java",
+        "tests/JvmBlobsOracle.java",
+    ],
+    tags = ["manual", "requires-jdk"],
+)
+
+cc_test(
+    name = "air_text_api_test",
+    size = "small",
+    srcs = ["tests/test_text_api.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_full_text_test",
+    size = "small",
+    srcs = ["tests/test_full_text.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_f32_test",
+    size = "small",
+    srcs = ["tests/test_f32.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_narrow_test",
+    size = "small",
+    srcs = ["tests/test_narrow.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_switch_test",
+    size = "small",
+    srcs = ["tests/test_switch.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_loop_test",
+    size = "small",
+    srcs = ["tests/test_air_loop.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "risc_offsets_test",
+    size = "small",
+    srcs = ["tests/test_risc_offsets.c"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "arm_index_test",
+    size = "small",
+    srcs = ["tests/test_arm_index.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "x64_call_home_test",
+    size = "small",
+    srcs = ["tests/test_x64_call_home.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "rv64_ssa_pool_test",
+    size = "small",
+    srcs = ["tests/test_rv64_ssa_pool.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:riscv64"],
+    deps = [":headers"],
+)
