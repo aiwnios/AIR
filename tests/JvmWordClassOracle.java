@@ -19,6 +19,16 @@ public final class JvmWordClassOracle {
         }.loadBytes();
     }
 
+    private static long cell;
+    public static long load(long addr,int mode) {
+        if(addr!=17 || mode!=8) throw new AssertionError("wrong load");
+        return cell;
+    }
+    public static void store(long addr,long bits,int mode) {
+        if(addr!=17 || mode!=8) throw new AssertionError("wrong store");
+        cell=bits;
+    }
+
     public static void main(String[] args) throws Exception {
         byte[] foo=AirWordClass.emit("ManagedAirLoop","sum",1,2,List.of(
             b(JUMP,0,1,0,v(ARG,0,0,0),v(VSET,0,0,0)),
@@ -66,6 +76,14 @@ public final class JvmWordClassOracle {
                 throw new AssertionError("Invalid AIR call accepted");
             } catch(IllegalArgumentException expected) {}
         }
+        var memoryFn=new AirWordClass.Function("roundtrip",2,0,List.of(
+            b(RET,3,0,0,v(ARG,0,0,0),v(ARG,0,0,1),v(STORE,0,1,8),v(LOAD,0,0,8))),List.of());
+        var bound=JvmWordClassOracle.class.describeConstable().orElseThrow();
+        var roundtrip=load(AirWordClass.emitModule("WordMemory",List.of(memoryFn),bound))
+            .getMethod("roundtrip",long.class,long.class);
+        if((long)roundtrip.invoke(null,17L,-123L)!=-123 || cell!=-123) throw new AssertionError("load/store");
+        try {AirWordClass.emitModule("NoMemory",List.of(memoryFn));throw new AssertionError("unbound memory");}
+        catch(IllegalArgumentException expected) {}
         System.out.println("JVM-emitted AIR loop matched 1001 inputs; divide traps, direct module calls, and invalid input checks passed");
     }
 }

@@ -22,7 +22,7 @@ public final class AirWordClass {
     public enum Op {
         ARG, IMM, COPY, VGET, VSET, ZERO, NEG, BNOT,
         ADD, SUB, MUL, SDIV, SMOD, AND, OR, XOR, SHL, SHR, SAR,
-        EQ, NE, SLT, SLE, SGT, SGE, CALL
+        EQ, NE, SLT, SLE, SGT, SGE, CALL, LOAD, STORE
     }
     public enum Exit { RET, JUMP, JZ, JNZ }
     public record Value(Op op, int a, int b, long imm) {}
@@ -46,6 +46,13 @@ public final class AirWordClass {
 
     /** Emits one module, resolving calls strictly to the supplied method table. */
     public static byte[] emitModule(String className, List<Function> input) {
+        return emitModule(className,input,null);
+    }
+
+    /** Optional embedding-defined static load(long,int):long and store(long,long,int):void.
+     * Format: low nibble = width in bytes, bit 4 = sign extension on load.
+     * Without this binding, any memory operation is rejected at emission. */
+    public static byte[] emitModule(String className, List<Function> input, ClassDesc memory) {
         var functions=List.copyOf(input);
         if(!identifier(className) || functions.isEmpty() || functions.size()>4096)
             throw new IllegalArgumentException("Invalid bounded JVM AIR module");
@@ -58,7 +65,7 @@ public final class AirWordClass {
         return ClassFile.of().build(owner,cb -> {
             for(Function f:functions)
                 cb.withMethodBody(f.name(),descriptor(f.argc()),ACC_PUBLIC|ACC_STATIC,
-                    code->body(code,f,owner,functions));
+                    code->body(code,f,owner,functions,memory));
         });
     }
 
@@ -72,7 +79,7 @@ public final class AirWordClass {
         return MethodTypeDesc.of(CD_long,args);
     }
 
-    private static void body(CodeBuilder code, Function f, ClassDesc owner, List<Function> functions) {
+    private static void body(CodeBuilder code, Function f, ClassDesc owner, List<Function> functions, ClassDesc memory) {
         int argc=f.argc(), variables=f.variables();
         List<Block> blocks=f.blocks();
         Label[] labels=blocks.stream().map(block->code.newLabel()).toArray(Label[]::new);
@@ -98,6 +105,20 @@ public final class AirWordClass {
                         throw new IllegalArgumentException("Wrong AIR call arity for "+callee.name());
                     for(int arg:call.args()) code.lload(slot(slots,arg));
                     code.invokestatic(owner,callee.name(),descriptor(callee.argc()));
+                }
+                case LOAD, STORE -> {
+                    int mode=Math.toIntExact(v.imm());
+                    int width=mode & 15;
+                    if(memory==null || (width!=1 && width!=2 && width!=4 && width!=8) ||
+                       (mode & ~(v.op()==Op.LOAD ? 31 : 15))!=0)
+                        throw new IllegalArgumentException("Invalid or unbound AIR memory operation");
+                    code.lload(slot(slots,v.a()));
+                    if(v.op()==Op.STORE) {
+                        code.lload(slot(slots,v.b())).ldc(mode)
+                            .invokestatic(memory,"store",MethodTypeDesc.ofDescriptor("(JJI)V"));
+                        continue;
+                    }
+                    code.ldc(mode).invokestatic(memory,"load",MethodTypeDesc.ofDescriptor("(JI)J"));
                 }
                 case VSET -> {
                     code.lload(slot(slots,v.a())).lstore(2*(argc+index(v.imm(),variables,"variable")));
