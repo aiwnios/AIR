@@ -105,6 +105,13 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_jvm_module COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_module.py" "$<TARGET_FILE:air_emit_jvm_module>"
         --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}")
+      add_executable(air_emit_jvm_managed_module tests/emit_jvm_managed_module.c)
+      target_link_libraries(air_emit_jvm_managed_module PRIVATE AIR::air)
+      add_test(NAME air_jvm_managed_module COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_managed_module.py" "$<TARGET_FILE:air_emit_jvm_managed_module>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java22/air/runtime/NativeCalls.java"
+        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}" --cc "${CMAKE_C_COMPILER}")
+      set_tests_properties(air_jvm_managed_module PROPERTIES SKIP_RETURN_CODE 77)
       add_executable(air_emit_jvm_initializers tests/emit_jvm_initializers.c)
       target_link_libraries(air_emit_jvm_initializers PRIVATE AIR::air)
       add_test(NAME air_jvm_initializers COMMAND "${Python3_EXECUTABLE}"
