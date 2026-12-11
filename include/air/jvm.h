@@ -75,6 +75,7 @@ typedef struct {
   const char *class_name;  /* External JVM class, slash-separated internal name. */
   const char *method_name; /* Accessible static method of that class. */
   const char *descriptor;  /* J/F/D arguments; optional final [J copies a private packed argv. J/F/D/V result. */
+  uint64_t frame_borrow_args; /* Bit i permits a synchronous, bounds-checked borrow of word arg i. Never retain it. */
 } AirJvmImport;
 
 /* Like air_compile_jvm_module_init, with explicitly trusted Java static

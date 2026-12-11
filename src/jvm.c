@@ -56,7 +56,7 @@ static unsigned kind(AirType t) { return t==AIR_F32 ? J_FLOAT : t==AIR_F64 ? J_D
 
 typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
                F_BITS, D_BITS, TRAP_INIT, DIV_INIT, MEM_LOAD, MEM_STORE,
-               MEM_ALLOC, MEM_FREE, MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
+               FRAME_ALLOC, FRAME_FREE, MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
                MEM_BITOP, FRAME_BITOP, FRAME_FAIL, NATIVE_CALL, MANAGED_CALL,
                SEGMENT_LOAD, MODULE_BLOB, PACK_FRAME_ARGS, HELPER_COUNT } Helper;
 static const struct { const char *owner, *name, *desc; } helpers[] = {
@@ -75,8 +75,8 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [SEGMENT_LOAD]={"air/runtime/TaskContext","load","(IJ)J"},
   [MEM_LOAD]={"air/runtime/NativeMemory","load","(JI)J"},
   [MEM_STORE]={"air/runtime/NativeMemory","store","(JJI)V"},
-  [MEM_ALLOC]={"air/runtime/NativeMemory","allocate","(J)J"},
-  [MEM_FREE]={"air/runtime/NativeMemory","free","(J)V"},
+  [FRAME_ALLOC]={"air/runtime/NativeMemory","allocateFrame","(JJ)J"},
+  [FRAME_FREE]={"air/runtime/NativeMemory","freeFrame","(J)V"},
   [MEM_COPY]={"air/runtime/NativeMemory","copySmall","(JJI)V"},
   [MEM_SET]={"air/runtime/NativeMemory","setSmall","(JII)V"},
   [MEM_CMP]={"air/runtime/NativeMemory","compareSmall","(JJI)J"},
@@ -91,6 +91,7 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
 typedef struct { unsigned pos, block; } Fixup;
 typedef struct {
   unsigned name, sig, ref, arg_slots, result_kind, packed;
+  uint64_t frame_borrow_args;
   char desc[259];
 } MethodRef;
 typedef struct { unsigned name, ref; } GlobalRef;
@@ -452,7 +453,7 @@ static void frame_access(Jvm *j,unsigned address,unsigned width) {
   unsigned ok=jump_short(j,IFLE); raise_exception(j,FRAME_FAIL); here(j,ok);
 }
 static void free_frame(Jvm *j) {
-  local(j,J_LONG,j->frame_raw_slot,0); invoke(j,MEM_FREE);
+  local(j,J_LONG,j->frame_raw_slot,0); invoke(j,FRAME_FREE);
 }
 
 static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
@@ -810,10 +811,14 @@ static const char *frame_validate(Jvm *j,unsigned *line) {
       /* AIR's dynamic call operands are stored outside its ordinary arity. */
       const AirCall *call=&f->calls[v->aux];
       if (!call->is_short && j->frame_ref[v->a]) return escape;
-      for (unsigned n=0;n<call->nargs;n++)
-        if (j->frame_ref[f->call_args[call->arg_start+n].val] &&
-            !(n+1==call->nargs && call->is_vararg && j->call_binding && j->call_binding[i] &&
-              j->module_targets[j->call_binding[i]-1].packed)) return escape;
+      const MethodRef *target=j->call_binding && j->call_binding[i]
+          ? &j->module_targets[j->call_binding[i]-1] : NULL;
+      for (unsigned n=0;n<call->nargs;n++) {
+        if (!j->frame_ref[f->call_args[call->arg_start+n].val]) continue;
+        if (target && n+1==call->nargs && call->is_vararg && target->packed) continue;
+        if (target && n<64 && (target->frame_borrow_args&(UINT64_C(1)<<n))) continue;
+        return escape;
+      }
     }
     if (!ap && !bp && !cp) continue;
     switch (v->op) {
@@ -1155,8 +1160,9 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     /* Align the base of the backing allocation to 16. Keep the unadjusted
      * allocation address for free(); only the usable logical extent is checked.
      * Publish no handler for allocation failures: ownership starts after lstore. */
-    constant(j,J_LONG,j->frame_size+j->frame_padding+15);
-    invoke(j,MEM_ALLOC); local(j,J_LONG,j->frame_raw_slot,1);
+    constant(j,J_LONG,j->frame_size);
+    constant(j,J_LONG,j->frame_padding);
+    invoke(j,FRAME_ALLOC); local(j,J_LONG,j->frame_raw_slot,1);
     try_start=(unsigned)j->body.n;
     local(j,J_LONG,j->frame_raw_slot,0);
     constant(j,J_LONG,15); op(j,LADD);
@@ -1363,6 +1369,15 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
       why="invalid JVM import class or method name"; goto done;
     }
     if (!import_signature(imp->descriptor,target)) { why="invalid JVM import descriptor"; goto done; }
+    if (imp->frame_borrow_args) {
+      uint64_t allowed=0;
+      for (unsigned a=0;a<64 && target->desc[a+1]!=')' && target->desc[a+1]!='[';a++)
+        if (target->desc[a+1]==J_LONG) allowed|=UINT64_C(1)<<a;
+      if (!native_memory || (imp->frame_borrow_args&~allowed)) {
+        why="JVM frame borrow requires native-memory and a word argument"; goto done;
+      }
+      target->frame_borrow_args=imp->frame_borrow_args;
+    }
     if (target->packed && !native_memory) { why="packed argv requires native-memory opt-in"; goto done; }
     unsigned owner=cls(&j,imp->class_name);
     target->name=utf(&j,imp->method_name);

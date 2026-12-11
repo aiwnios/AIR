@@ -42,6 +42,71 @@ public final class NativeMemory {
         MEMORY.freeMemory(addr);
     }
 
+    private record LiveFrame(long raw,long first,long size) {}
+    private static final ThreadLocal<java.util.ArrayDeque<LiveFrame>> FRAMES = new ThreadLocal<>();
+
+    /** Allocate the emitter's 16-byte aligned, thread-owned guest frame. */
+    public static long allocateFrame(long size,long padding) {
+        if(size<=0 || padding<0) throw new IllegalArgumentException("Invalid guest frame");
+        long space=Math.addExact(Math.addExact(size,padding),15);
+        long address=allocate(space);
+        try {
+            var stack=FRAMES.get();
+            if(stack==null) {
+                stack=new java.util.ArrayDeque<>();
+                FRAMES.set(stack);
+            }
+            stack.push(new LiveFrame(address,((address+15)&~15L)+padding,size));
+            return address;
+        } catch(RuntimeException | Error failure) {
+            free(address);
+            throw failure;
+        }
+    }
+
+    /** Retire the frame before freeing its memory, including on exceptional return. */
+    public static void freeFrame(long raw) {
+        var stack=FRAMES.get();
+        if(stack==null || stack.isEmpty() || stack.peek().raw()!=raw)
+            throw new IllegalStateException("Guest frames must close in allocation order");
+        stack.pop();
+        free(raw);
+    }
+
+    /** Remaining live bytes on this thread, or -1 outside its emitted guest frames. */
+    public static long frameBytesRemaining(long pointer) {
+        var stack=FRAMES.get();
+        if(stack!=null)
+            for(var frame:stack) {
+                long offset=pointer-frame.first();
+                if(Long.compareUnsigned(offset,frame.size())<0) return frame.size()-offset;
+            }
+        return -1;
+    }
+
+    public static byte[] readFrame(long pointer,int count) {
+        if(count<0 || frameBytesRemaining(pointer)<count)
+            throw new IndexOutOfBoundsException("Read is outside a live guest frame");
+        byte[] copy=new byte[count];
+        for(int i=0;i<count;i++) copy[i]=MEMORY.getByte(pointer+i);
+        return copy;
+    }
+
+    /** Copy one NUL-terminated string without reading past a live frame. */
+    public static byte[] readFrameCString(long pointer,int max) {
+        long left=frameBytesRemaining(pointer);
+        if(left<0 || max<0) throw new IllegalArgumentException("Invalid guest frame string");
+        int limit=(int)Math.min(left,max);
+        for(int i=0;i<limit;i++) if(MEMORY.getByte(pointer+i)==0) return readFrame(pointer,i);
+        throw new IllegalArgumentException("Unterminated guest frame string");
+    }
+
+    public static void writeFrame(long pointer,byte[] source,int count) {
+        if(count<0 || count>source.length || frameBytesRemaining(pointer)<count)
+            throw new IndexOutOfBoundsException("Write is outside a live guest frame");
+        for(int i=0;i<count;i++) MEMORY.putByte(pointer+i,source[i]);
+    }
+
     /** Load an integer or raw floating-point bits in native byte order. */
     public static long load(long addr, int mode) {
         int width = checkedWidth(mode, false);
