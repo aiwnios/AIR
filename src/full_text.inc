@@ -203,7 +203,10 @@ static const char *full_validate(Program *p) {
         if (!v->imm || v->imm > 128) return "small memory op needs a size from 1 to 128";
         break;
       case AIR_SEG_LOAD:
-        if ((unsigned)v->aux > 1 || v->imm > UINT32_MAX) return "invalid segment or offset";
+        /* Traditional manifests may encode an unsigned disp32. Native TLS
+         * slots also use negative signed displacements (e.g. on RV64). */
+        if ((unsigned)v->aux > 1 || (v->imm > UINT32_MAX && v->imm < UINT64_MAX - INT32_MAX))
+          return "invalid segment or offset";
         break;
       case AIR_BITOP:
         if ((unsigned)v->aux > 7) return "invalid bit operation";

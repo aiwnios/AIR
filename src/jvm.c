@@ -57,7 +57,7 @@ static unsigned kind(AirType t) { return t==AIR_F32 ? J_FLOAT : t==AIR_F64 ? J_D
 typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
                F_BITS, D_BITS, TRAP_INIT, DIV_INIT, MEM_LOAD, MEM_STORE,
                MEM_ALLOC, MEM_FREE, MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
-               FRAME_FAIL, NATIVE_CALL, HELPER_COUNT } Helper;
+               FRAME_FAIL, NATIVE_CALL, SEGMENT_LOAD, HELPER_COUNT } Helper;
 static const struct { const char *owner, *name, *desc; } helpers[] = {
   [DIVU]={"java/lang/Long","divideUnsigned","(JJ)J"},
   [REMU]={"java/lang/Long","remainderUnsigned","(JJ)J"},
@@ -70,6 +70,7 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [D_BITS]={"java/lang/Double","doubleToRawLongBits","(D)J"},
   [TRAP_INIT]={"java/lang/IllegalStateException","<init>","()V"},
   [DIV_INIT]={"java/lang/ArithmeticException","<init>","()V"},
+  [SEGMENT_LOAD]={"air/runtime/TaskContext","load","(IJ)J"},
   [MEM_LOAD]={"air/runtime/NativeMemory","load","(JI)J"},
   [MEM_STORE]={"air/runtime/NativeMemory","store","(JJI)V"},
   [MEM_ALLOC]={"air/runtime/NativeMemory","allocate","(J)J"},
@@ -404,6 +405,11 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
   } else switch (v->op) {
   case AIR_NOP: return NULL;
   case AIR_ARG: local(j,tk,j->args[v->imm],0); break;
+  case AIR_SEG_LOAD:
+    if ((unsigned)v->aux>1 || air_int_width(v->type)!=64)
+      return "invalid JVM segment selector or result type";
+    small_int(j,(unsigned)v->aux); constant(j,J_LONG,v->imm); invoke(j,SEGMENT_LOAD);
+    break;
   case AIR_IMM: constant(j,tk,v->imm); break;
   case AIR_VGET:
     if (kind(f->vars[v->imm].type)!=tk) return mismatch;
@@ -606,7 +612,7 @@ static const char *unsupported(AirOp x,int native_memory,int module) {
   if ((unsigned)x<=AIR_VSET || (x>=AIR_ZERO && x<=AIR_BITCAST_F2I) || x==AIR_FCONVERT ||
       (native_memory && (x==AIR_LOAD || x==AIR_STORE || x==AIR_FRAME_ADDR || x==AIR_CALL ||
                          x==AIR_MEMCPY_SMALL || x==AIR_MEMSET_SMALL ||
-                         x==AIR_MEMCMP_SMALL || x==AIR_V128_BIN_MEM)) ||
+                         x==AIR_MEMCMP_SMALL || x==AIR_V128_BIN_MEM || x==AIR_SEG_LOAD)) ||
       (module && (x==AIR_CALL || x==AIR_LOAD || x==AIR_STORE || symbolic_addr(x))))
     return NULL;
   switch (x) {
@@ -725,11 +731,16 @@ static const char *validate_function(const AirFunction *f,int native_memory,int 
   if (f->nv>AIR_MAX_VALUES || !f->nb || f->nb>AIR_MAX_BLOCKS ||
       f->nvars>65535 || f->argc>255)
     return "AIR function exceeds JVM limits";
+  int has_context=0;
   for (unsigned i=0;i<f->nv;i++) {
+    if (f->v[i].op==AIR_SEG_LOAD) has_context=1;
     const char *why=unsupported(f->v[i].op,native_memory,module);
     if (why) { *line=(unsigned)f->v[i].line; return why; }
   }
-  if (f->is_vararg || f->nasms || f->npins || f->bc_fail_fn)
+  /* Native frontends can reserve registers for segment loads. A reservation
+   * alone is inert on the JVM; pin reads/writes/addresses remain unsupported. */
+  if (f->is_vararg || f->nasms || f->npins<0 || f->npins>32 ||
+      (f->npins && !has_context) || f->bc_fail_fn)
     return "JVM does not support native ABI, varargs, asm or bounds callbacks";
   if (!air_valid(f)) return "invalid AIR function for JVM";
   return NULL;

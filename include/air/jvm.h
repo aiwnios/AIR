@@ -21,7 +21,8 @@ int air_compile_jvm(const AirFunction *f, const char *class_name,
  * Only compile trusted input and pass live, in-bounds caller addresses,
  * which are not covered by the private frame's bounds checks. Otherwise the
  * JVM may crash or process memory may be corrupted. No native calls or host
- * symbols are supported. Frame addresses cannot escape. */
+ * symbols are implicitly resolved. Segment loads require explicit per-thread
+ * bindings via air.runtime.TaskContext. Frame addresses cannot escape. */
 int air_compile_jvm_unsafe(const AirFunction *f, const char *class_name,
                            const char *method_name, AirMachineCode *code,
                            AirCompileError *error);

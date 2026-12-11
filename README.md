@@ -140,6 +140,15 @@ For fixed 64-bit integer and floating-point C calls, see the
 requires the matching native library in the same Java process. A raw address
 from a different process is not a valid native call target.
 
+For segment loads, compile `runtime/java/air/runtime/TaskContext.java` and
+install the slots the program expects before invoking generated code:
+`try (TaskContext.Scope scope = TaskContext.enter(fsOffset, fsValue, gsOffset, gsValue)) { ... }`.
+The offsets must match the AIR immediates, including their sign. The values
+are supplied by the embedding program; no JVM or native thread state is read.
+Nested scopes restore the previous pair on close. A missing scope or mismatched
+selector/offset throws `IllegalStateException` rather than returning a fake pointer.
+This is available with `jvm-unsafe`, not the standalone scalar target.
+
 ## Embed AIR
 
 Use `AIR::air` from CMake or `@air//:air` from Bazel. A frontend can construct
