@@ -127,14 +127,16 @@ int main(int argc, char **argv) {
   if (!check && !emit && !emit_reloc) {
     fputs("usage: airc opcodes\n"
           "       airc check INPUT\n"
-          "       airc emit {x64-sysv|x64-win64|aarch64|rv64|wasm64|wasm32|wasm64-aux|jvm} INPUT OUTPUT\n"
+          "       airc emit {x64-sysv|x64-win64|aarch64|rv64|wasm64|wasm32|wasm64-aux} INPUT OUTPUT\n"
+          "       airc emit {jvm|jvm-unsafe} INPUT CLASS.class\n"
           "       airc emit-reloc TARGET INPUT OUTPUT RELOCS\n",stderr);
     return 2;
   }
   unsigned t = 0;
-  int jvm = !check && !strcmp(argv[2], "jvm");
+  int jvm_unsafe = !check && !strcmp(argv[2], "jvm-unsafe");
+  int jvm = jvm_unsafe || (!check && !strcmp(argv[2], "jvm"));
   if (jvm && emit_reloc) {
-    fputs("airc: JVM classes have no relocation sidecar; use emit jvm\n",stderr);
+    fprintf(stderr,"airc: JVM classes have no relocation sidecar; use emit %s\n",argv[2]);
     return 2;
   }
   if (!check && !jvm) {
@@ -178,7 +180,10 @@ int main(int argc, char **argv) {
       air_text_free(p);
       return 1;
     }
-    compiled = air_compile_jvm(air_text_function(p),class_name,air_text_name(p),&code,&diagnostic);
+    int (*compile)(const AirFunction *, const char *, const char *,
+                   AirMachineCode *, AirCompileError *) =
+        jvm_unsafe ? air_compile_jvm_unsafe : air_compile_jvm;
+    compiled = compile(air_text_function(p),class_name,air_text_name(p),&code,&diagnostic);
     free(class_name);
   } else {
     compiled = air_compile_detailed((AirTarget)t,air_text_function(p),&code,&relocs,&diagnostic);

@@ -84,6 +84,11 @@ cc_test(
 
 exports_files(["tests/fuzz_block_backend.c"])
 
+filegroup(
+    name = "jvm_runtime_src",
+    srcs = ["runtime/java/air/runtime/NativeMemory.java"],
+)
+
 cc_test(
     name = "air_api_test",
     size = "small",

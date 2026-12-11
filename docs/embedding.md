@@ -88,3 +88,22 @@ The emitter therefore needs a typed `AIR_ARG` for each float parameter
 and a typed return for a float result. It rejects ambiguous signatures
 instead of guessing precision. Named parameters in text assembly produce
 an `AIR_ARG` even if their value is never used.
+
+
+### Off-heap loads and stores (experimental)
+
+Use `air_compile_jvm_unsafe` with the same arguments as `air_compile_jvm`.
+A generated method with plain `AIR_LOAD` or `AIR_STORE` needs
+`air/runtime/NativeMemory` on its classpath. Build the [runtime source](
+../runtime/java/air/runtime/NativeMemory.java) with a JDK. CMake installs
+the source under `share/air/jvm` by default; Bazel exposes it as
+`@air//:jvm_runtime_src`. A C-only build still needs no JDK.
+
+Addresses use `long` and refer only to live off-heap data owned by the
+application. Ordinary loads/stores support integer widths 8/16/32/64 and
+`f32`/`f64`, including unaligned accesses, in the process's native byte
+order. Atomics, fences, segmented accesses, stack/frame addresses, raw
+assembly, and calls through pointers are not provided. This API has no
+provenance, lifetime, or range enforcement. Do not use it to run untrusted
+AIR. Use `air_compile_jvm` to keep native memory inaccessible to emitted
+code.

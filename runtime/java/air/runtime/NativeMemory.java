@@ -1,0 +1,108 @@
+package air.runtime;
+
+import java.lang.reflect.Field;
+import java.nio.ByteOrder;
+import sun.misc.Unsafe;
+
+/**
+ * Runtime for AIR's opt-in JVM native-memory target. Addresses must refer
+ * to live, app-owned off-heap memory with enough bytes for each access.
+ * Apart from rejecting null, this class cannot check pointer provenance,
+ * bounds, lifetime, or whether the memory is writable.
+ */
+public final class NativeMemory {
+    private static final Unsafe MEMORY = findUnsafe();
+    private static final boolean LITTLE_ENDIAN =
+        ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+    private static final int WIDTH_MASK = 0x0f;
+    private static final int SIGNED = 0x10;
+    private static final int FLOAT_BITS = 0x20;
+
+    private NativeMemory() {}
+
+    private static Unsafe findUnsafe() {
+        try {
+            Field field = Unsafe.class.getDeclaredField("theUnsafe");
+            field.setAccessible(true);
+            return (Unsafe) field.get(null);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /** Allocate uninitialized off-heap memory. Free the returned address once. */
+    public static long allocate(long bytes) {
+        if (bytes <= 0) throw new IllegalArgumentException("Expected a positive allocation size");
+        return MEMORY.allocateMemory(bytes);
+    }
+
+    /** Free a live base address returned by allocate, not an interior pointer. */
+    public static void free(long addr) {
+        requireAddress(addr);
+        MEMORY.freeMemory(addr);
+    }
+
+    /** Load an integer or raw floating-point bits in native byte order. */
+    public static long load(long addr, int mode) {
+        int width = checkedWidth(mode, false);
+        requireAddress(addr);
+        long bits;
+        if ((addr & (width - 1)) == 0) {
+            switch (width) {
+                case 1: bits = Byte.toUnsignedLong(MEMORY.getByte(addr)); break;
+                case 2: bits = Short.toUnsignedLong(MEMORY.getShort(addr)); break;
+                case 4: bits = Integer.toUnsignedLong(MEMORY.getInt(addr)); break;
+                case 8: bits = MEMORY.getLong(addr); break;
+                default: throw new AssertionError(width);
+            }
+        } else {
+            // Unsafe's typed accesses need native alignment. Assemble bytes
+            // explicitly for ordinary unaligned loads.
+            bits = 0;
+            for (int i = 0; i < width; ++i) {
+                bits |= Byte.toUnsignedLong(MEMORY.getByte(addr + i)) << shift(i, width);
+            }
+        }
+        int shift = 64 - 8 * width;
+        return (mode & SIGNED) != 0 ? (bits << shift) >> shift : bits;
+    }
+
+    /** Store the low width bytes in native order. Floats arrive as raw bits. */
+    public static void store(long addr, long bits, int mode) {
+        int width = checkedWidth(mode, true);
+        requireAddress(addr);
+        if ((addr & (width - 1)) == 0) {
+            switch (width) {
+                case 1: MEMORY.putByte(addr, (byte) bits); return;
+                case 2: MEMORY.putShort(addr, (short) bits); return;
+                case 4: MEMORY.putInt(addr, (int) bits); return;
+                case 8: MEMORY.putLong(addr, bits); return;
+                default: throw new AssertionError(width);
+            }
+        }
+        for (int i = 0; i < width; ++i) {
+            MEMORY.putByte(addr + i, (byte) (bits >>> shift(i, width)));
+        }
+    }
+
+    private static void requireAddress(long addr) {
+        if (addr == 0) throw new IllegalArgumentException("Null native-memory address");
+    }
+
+    private static int shift(int i, int width) {
+        return 8 * (LITTLE_ENDIAN ? i : width - 1 - i);
+    }
+
+    private static int checkedWidth(int mode, boolean store) {
+        int width = mode & WIDTH_MASK;
+        int validFlags = WIDTH_MASK | SIGNED | FLOAT_BITS;
+        boolean floating = (mode & FLOAT_BITS) != 0;
+        boolean signed = (mode & SIGNED) != 0;
+        if ((mode & ~validFlags) != 0 ||
+            (width != 1 && width != 2 && width != 4 && width != 8) ||
+            (floating && (width < 4 || signed)) || (store && signed)) {
+            throw new IllegalArgumentException("Invalid AIR native-memory mode: " + mode);
+        }
+        return width;
+    }
+}

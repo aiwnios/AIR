@@ -99,8 +99,34 @@ All integer widths and predicates use Java `long` at the method boundary.
 and a fresh output path; the CLI won't overwrite an existing class.
 Use Java 8 or later to run the generated code.
 Scalar arithmetic and control flow can run without an Aiwnios runtime.
-Raw pointers, native calls, and relocations aren't supported. This emitter
-doesn't boot HolyC or produce a standalone Java `main`.
+The default JVM target rejects raw-pointer operations. Neither JVM
+target supports native calls or relocations, boots HolyC, or produces
+a standalone Java `main`.
+
+### Opt in to native memory from Java
+
+For trusted AIR and application-owned off-heap memory, `jvm-unsafe` enables
+plain `ld.TYPE` and `st.TYPE` through the Java runtime helper:
+
+```sh
+out=$(mktemp -d)
+./build/airc emit jvm-unsafe examples/native_bump.air "$out/NativeBump.class"
+javac -classpath "$out" -d "$out" \
+  runtime/java/air/runtime/NativeMemory.java examples/RunNativeBump.java
+java -Xverify:all -classpath "$out" RunNativeBump
+# 42
+```
+
+The example allocates, initializes, increments, and frees one 64-bit value.
+Addresses are passed as Java `long`. The caller must keep the entire range
+valid for the duration of the access. Do not pass null, freed, out-of-bounds,
+or untrusted addresses. Invalid accesses can corrupt memory or crash the JVM.
+This target adds no Java-heap access API or bounds checks.
+
+The helper uses `sun.misc.Unsafe`, an unsupported JDK API. OpenJDK can issue
+a runtime warning (see [JEP 498](https://openjdk.org/jeps/498)); runtimes that
+disable or remove these memory methods cannot run this target. The regular
+`jvm` target does not need the helper.
 
 ## Embed AIR
 
