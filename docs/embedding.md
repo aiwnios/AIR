@@ -133,3 +133,19 @@ method. The JVM initializes all fields first, then calls these methods in
 order and ignores their return values. This runs as normal Java class
 initialization, so an exception ends initialization and leaves the class
 unusable. An empty array emits the same class as `air_compile_jvm_module`.
+
+For explicitly trusted Java runtime shims, use
+`air_compile_jvm_module_linked`. Each `AirJvmImport` names a class, an
+accessible static method of that class, and its JVM descriptor. Call binding
+index `nmethods + i` selects `imports[i]`; smaller indices still select
+local methods. Descriptors accept `J`, `F`, and `D` parameters, with
+`J`, `F`, `D`, or `V` for the return. For example, an import named
+`example/runtime/Bootstrap`, `initialize`, `(J)V` calls the Java method
+`public static void initialize(long task)`. Ordered initializers still name
+local methods, which in turn may call imports. A void import follows the same
+no-result rules as a local void method.
+
+Imports use direct JVM static linkage and do not require native-memory mode.
+AIR rejects descriptors that don't match the AIR call and the JVM resolves
+the actual class and method at runtime. There is no reflection, native symbol
+search, automatic C fallback, or static-interface method support.
