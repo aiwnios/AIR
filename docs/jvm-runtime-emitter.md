@@ -51,4 +51,11 @@ local, argument and result types; use `I2F`/`F2I` for numeric conversions.
 F64 results retain their type in locals and in SSA slots. The ordered
 comparison operations return I64 predicates, with NaN satisfying only
 `FNE`. `F2I` truncates and saturates like Java `d2l`, with NaN becoming
-zero. This profile does not bind F64 memory operations.
+zero.
+
+`FLOAD` and `FSTORE` use the memory binding's public static
+`loadF64(long):double` and `storeF64(long,double):void`. The immediate
+must be 8 (bytes); the address operand is I64, and the loaded or stored
+value is F64. This keeps F64 memory arithmetic typed all the way through
+the emitted bytecode and lets the embedding apply the same bounds/lifetime
+policy as word loads and stores.

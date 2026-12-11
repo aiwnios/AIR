@@ -28,7 +28,7 @@ public final class AirWordClass {
     public enum Op {
         ARG, IMM, COPY, VGET, VSET, ZERO, NEG, BNOT,
         ADD, SUB, MUL, SDIV, SMOD, AND, OR, XOR, SHL, SHR, SAR,
-        EQ, NE, SLT, SLE, SGT, SGE, CALL, LOAD, STORE, FRAME_ADDR,
+        EQ, NE, SLT, SLE, SGT, SGE, CALL, LOAD, STORE, FLOAD, FSTORE, FRAME_ADDR,
         FIMM, FNEG, FADD, FSUB, FMUL, FDIV, FEQ, FNE, FLT, FLE, FGT, FGE, I2F, F2I
     }
     public enum Exit { RET, JUMP, JZ, JNZ }
@@ -234,6 +234,18 @@ public final class AirWordClass {
                     result=callee.result();
                 }
                 case FRAME_ADDR -> code.lload(frameSlot).ldc(v.imm()).ladd();
+                case FLOAD, FSTORE -> {
+                    if(memory==null || v.imm()!=8)
+                        throw new IllegalArgumentException("Invalid or unbound AIR F64 memory operation");
+                    typed(code,types,v.a(),Type.I64,base);
+                    if(v.op()==Op.FSTORE) {
+                        typed(code,types,v.b(),Type.F64,base);
+                        code.invokestatic(memory,"storeF64",MethodTypeDesc.ofDescriptor("(JD)V"));
+                        continue;
+                    }
+                    code.invokestatic(memory,"loadF64",MethodTypeDesc.ofDescriptor("(J)D"));
+                    result=Type.F64;
+                }
                 case LOAD, STORE -> {
                     int mode=Math.toIntExact(v.imm());
                     int width=mode & 15;

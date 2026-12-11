@@ -29,6 +29,16 @@ public final class JvmWordClassOracle {
         cell=bits;
     }
 
+    private static double fcell;
+    public static double loadF64(long addr) {
+        if(addr!=17) throw new AssertionError("wrong F64 load");
+        return fcell;
+    }
+    public static void storeF64(long addr,double data) {
+        if(addr!=17) throw new AssertionError("wrong F64 store");
+        fcell=data;
+    }
+
     public static void main(String[] args) throws Exception {
         byte[] foo=AirWordClass.emit("ManagedAirLoop","sum",1,2,List.of(
             b(JUMP,0,1,0,v(ARG,0,0,0),v(VSET,0,0,0)),
@@ -122,6 +132,20 @@ public final class JvmWordClassOracle {
         try {
             AirWordClass.emitModule("BadDouble",List.of(badFloat));
             throw new AssertionError("Ill-typed AIR floating operand accepted");
+        } catch(IllegalArgumentException expected) {}
+        var floatMemory=new AirWordClass.Function("floatMemory",2,0,List.of(
+            b(RET,3,0,0,v(ARG,0,0,0),v(ARG,0,0,1),v(FSTORE,0,1,8),v(FLOAD,0,0,8))),
+            List.of(),f64,List.of(i64,f64),List.of());
+        var floatRoundtrip=load(AirWordClass.emitModule("WordDoubleMemory",List.of(floatMemory),bound))
+            .getMethod("floatMemory",long.class,double.class);
+        long nanBits=0x7ff8000000000442L;
+        double payload=Double.longBitsToDouble(nanBits);
+        if(Double.doubleToRawLongBits((double)floatRoundtrip.invoke(null,17L,payload))!=nanBits ||
+           Double.doubleToRawLongBits((double)floatRoundtrip.invoke(null,17L,-0.0))!=Long.MIN_VALUE)
+            throw new AssertionError("F64 memory altered a raw payload");
+        try {
+            AirWordClass.emitModule("UnboundFloatMemory",List.of(floatMemory));
+            throw new AssertionError("Unbound F64 load/store accepted");
         } catch(IllegalArgumentException expected) {}
         System.out.println("JVM-emitted AIR loop matched 1001 inputs; divide traps, direct module calls, and invalid input checks passed");
     }
