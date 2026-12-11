@@ -61,6 +61,7 @@ if __name__ == "__main__":
         for mode, cls in enumerate(NAMES):
             emit(args, work, cls, fixture(mode))
         emit(args, work, "Frame", FRAME)
+        emit(args, work, "FramePacked", FRAME.replace(" -16", " -15"))
         # Selected byte is in the frame but its aligned CAS word is not.
         fringe = """fn apply i64 i64
 frame 29 0 0
