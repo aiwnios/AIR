@@ -145,7 +145,10 @@ install the slots the program expects before invoking generated code:
 `try (TaskContext.Scope scope = TaskContext.enter(fsOffset, fsValue, gsOffset, gsValue)) { ... }`.
 The offsets must match the AIR immediates, including their sign. The values
 are supplied by the embedding program; no JVM or native thread state is read.
-Nested scopes restore the previous pair on close. A missing scope or mismatched
+`TaskContext.setFs(value)` and `TaskContext.setGs(value)` update only the
+active scope on the calling thread, keeping its offsets fixed. Closing a
+nested scope restores the previous pair, including any earlier updates to it.
+A missing scope or mismatched
 selector/offset throws `IllegalStateException` rather than returning a fake pointer.
 This is available with `jvm-unsafe`, not the standalone scalar target.
 

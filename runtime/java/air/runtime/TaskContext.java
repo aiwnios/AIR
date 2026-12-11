@@ -13,17 +13,33 @@ public final class TaskContext {
         return next;
     }
 
-    /** Called by emitted bytecode. A bound zero is distinct from a missing binding. */
-    public static long load(int selector, long offset) {
+    private static Scope requireScope() {
         Scope s = current.get();
         if (s == null) throw new IllegalStateException("no AIR task context on this thread");
+        return s;
+    }
+
+    /** Replace the current task slot without changing its AIR offset or any outer scope. */
+    public static void setFs(long value) {
+        requireScope().fsValue = value;
+    }
+
+    /** Replace the current CPU slot without changing its AIR offset or any outer scope. */
+    public static void setGs(long value) {
+        requireScope().gsValue = value;
+    }
+
+    /** Called by emitted bytecode. A bound zero is distinct from a missing binding. */
+    public static long load(int selector, long offset) {
+        Scope s = requireScope();
         if (selector == 0 && offset == s.fsOffset) return s.fsValue;
         if (selector == 1 && offset == s.gsOffset) return s.gsValue;
         throw new IllegalStateException("unbound AIR segment " + selector + " offset " + offset);
     }
 
     public static final class Scope implements AutoCloseable {
-        private final long fsOffset, fsValue, gsOffset, gsValue;
+        private final long fsOffset, gsOffset;
+        private long fsValue, gsValue;
         private final Scope previous;
         private Scope(Scope previous, long fsOffset, long fsValue, long gsOffset, long gsValue) {
             this.previous = previous;
