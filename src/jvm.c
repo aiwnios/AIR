@@ -94,7 +94,7 @@ typedef struct {
   unsigned *slots, *var, *labels, args[255];
   unsigned *call_binding, *global_binding;
   uint8_t *symbolic_callee;
-  const MethodRef *module_methods;
+  const MethodRef *module_targets;
   const GlobalRef *module_globals;
   unsigned max_stack;
   unsigned scratch, maxlocals;
@@ -328,7 +328,7 @@ static int symbolic_addr(AirOp op) { return op==AIR_DATA_ADDR || op==AIR_SHORT_A
 static const char *emit_module_call(Jvm *j,const AirValue *v,unsigned binding) {
   const AirFunction *f=j->f;
   const AirCall *call=&f->calls[v->aux];
-  const MethodRef *target=&j->module_methods[binding-1];
+  const MethodRef *target=&j->module_targets[binding-1];
   unsigned argc=(unsigned)strlen(target->desc)-3;
   if (call->is_vararg || call->has_vargc_val || call->vargc_imm ||
       call->nargs!=argc || kind(v->type)!=(target->result_kind==J_VOID?J_LONG:target->result_kind) ||
@@ -348,7 +348,7 @@ static const char *emit_module_call(Jvm *j,const AirValue *v,unsigned binding) {
 }
 static int is_void_call(const Jvm *j,unsigned id) {
   unsigned binding=j->call_binding ? j->call_binding[id] : 0;
-  return binding && j->module_methods[binding-1].result_kind==J_VOID;
+  return binding && j->module_targets[binding-1].result_kind==J_VOID;
 }
 static int has_result(const Jvm *j,unsigned id) {
   AirOp op=j->f->v[id].op;
@@ -784,13 +784,30 @@ static const char *signature(const AirJvmMethod *method,MethodRef *m,unsigned *l
   return NULL;
 }
 
+static int import_signature(const char *desc,MethodRef *target) {
+  if (!desc || *desc!='(') return 0;
+  size_t end=1;
+  for (;desc[end]!=')';end++) {
+    unsigned kind=(unsigned)desc[end];
+    if (kind!=J_LONG && kind!=J_FLOAT && kind!=J_DOUBLE) return 0;
+    target->arg_slots+=kind==J_FLOAT?1:2;
+    if (target->arg_slots>255) return 0;
+  }
+  unsigned rt=(unsigned)desc[end+1];
+  if ((rt!=J_VOID && rt!=J_LONG && rt!=J_FLOAT && rt!=J_DOUBLE) || desc[end+2])
+    return 0;
+  target->result_kind=rt;
+  memcpy(target->desc,desc,end+3);
+  return 1;
+}
+
 static int bound_symbol(const AirValue *v) {
   return symbolic_addr(v->op) && v->imm==0 && air_int_width(v->type)==64;
 }
 static int is_symbol(const Jvm *j,unsigned value) {
   return j->global_binding[value] || j->symbolic_callee[value];
 }
-static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size_t nglobals,
+static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t ntargets,size_t nglobals,
                                int native_memory,unsigned *line) {
   const AirFunction *f=m->function;
   static const char escape[]="unsupported JVM module symbol use or escape";
@@ -814,7 +831,7 @@ static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size
   }
   for (size_t i=0;i<m->ncalls;i++) {
     AirJvmBinding b=m->calls[i];
-    if (b.value>=f->nv || b.index>=nmethods) return "invalid JVM method binding index";
+    if (b.value>=f->nv || b.index>=ntargets) return "invalid JVM method binding index";
     const AirValue *v=&f->v[b.value]; *line=(unsigned)v->line;
     if (j->call_binding[b.value] || v->op!=AIR_CALL)
       return "invalid or duplicate JVM method binding";
@@ -1011,7 +1028,7 @@ static const char *write_ordered_initializers(Jvm *j,Bytes *members,unsigned sel
       actions++;
     }
     for (;i<ninitializers && actions<INIT_CHUNK_ACTIONS;i++,actions++) {
-      const MethodRef *m=&j->module_methods[initializers[i]];
+      const MethodRef *m=&j->module_targets[initializers[i]];
       ins2(j,INVOKESTATIC,m->ref);
       unsigned carrier=(unsigned)m->desc[2];
       if (carrier!='V') op(j,carrier==J_FLOAT?POP:POP2);
@@ -1043,11 +1060,12 @@ static const char *write_ordered_initializers(Jvm *j,Bytes *members,unsigned sel
 
 static int compile_class(const char *class_name,const AirJvmMethod *methods,size_t nmethods,
                          const AirJvmGlobal *globals,size_t nglobals,const unsigned *initializers,
-                         size_t ninitializers,int native_memory,int module,
-                         AirMachineCode *out,AirCompileError *error) {
+                         size_t ninitializers,const AirJvmImport *imports,size_t nimports,
+                         int native_memory,int module,AirMachineCode *out,AirCompileError *error) {
   if (error) *error=(AirCompileError){0};
   if (!out || out->bytes || out->size || !methods || nmethods==0 || nmethods>65535 ||
-      (!globals && nglobals) || nglobals>65535 || (!initializers && ninitializers))
+      (!globals && nglobals) || nglobals>65535 || (!initializers && ninitializers) ||
+      (!imports && nimports) || nimports>65535-nmethods)
     return air_compile_fail(error,"invalid JVM class compile inputs",0);
   if (ninitializers>(size_t)INIT_DISPATCH_LIMIT*INIT_CHUNK_ACTIONS)
     return air_compile_fail(error,"JVM initializer list exceeds classfile dispatch limits",0);
@@ -1056,12 +1074,13 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
   Jvm j={.cp={.limit=UINT32_MAX},.body={.limit=65535},.cp_count=1};
   Bytes members={.limit=UINT32_MAX}, file={.limit=UINT32_MAX};
   const char *why=NULL; unsigned line=0, init=0, nonzero=0, chunks=0;
-  MethodRef *m=calloc(nmethods,sizeof *m);
+  size_t ntargets=nmethods+nimports;
+  MethodRef *m=calloc(ntargets,sizeof *m);
   GlobalRef *g=nglobals?calloc(nglobals,sizeof *g):NULL;
   size_t maxnames=nmethods>nglobals?nmethods:nglobals;
   const char **names=malloc(maxnames*sizeof *names);
   if (!m || (nglobals && !g) || !names) { why="cannot allocate JVM class layout"; goto done; }
-  j.module_methods=m; j.module_globals=g;
+  j.module_targets=m; j.module_globals=g;
   unsigned self=cls(&j,class_name),super=cls(&j,"java/lang/Object"),code_attr=utf(&j,"Code");
   for (size_t i=0;i<nmethods;i++) {
     names[i]=methods[i].name;
@@ -1074,6 +1093,20 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
     if (module) m[i].ref=member_ref(&j,10,self,m[i].name,m[i].sig);
   }
   if (!unique_names(names,nmethods)) { why="duplicate JVM module method name"; goto done; }
+  for (size_t i=0;i<nimports;i++) {
+    const AirJvmImport *imp=&imports[i];
+    MethodRef *target=&m[nmethods+i];
+    if (!identifier(imp->class_name,1) || !identifier(imp->method_name,0) ||
+        !strcmp(imp->class_name,class_name)) {
+      why="invalid JVM import class or method name"; goto done;
+    }
+    if (!import_signature(imp->descriptor,target)) { why="invalid JVM import descriptor"; goto done; }
+    unsigned owner=cls(&j,imp->class_name);
+    target->name=utf(&j,imp->method_name);
+    target->sig=utf(&j,target->desc);
+    target->ref=member_ref(&j,10,owner,target->name,target->sig);
+    if (j.cp.bad) { why="JVM imports exceed constant pool limits"; goto done; }
+  }
 
   unsigned long_sig=nglobals?utf(&j,"J"):0;
   for (size_t i=0;i<nglobals;i++) {
@@ -1100,7 +1133,7 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
   }
   for (size_t i=0;i<nmethods;i++) {
     j.f=methods[i].function; line=0;
-    if (module) why=bind_method(&j,&methods[i],nmethods,nglobals,native_memory,&line);
+    if (module) why=bind_method(&j,&methods[i],ntargets,nglobals,native_memory,&line);
     if (!why) why=compile_method(&j,&members,code_attr,&m[i],&line);
     free(j.call_binding); free(j.global_binding); free(j.symbolic_callee);
     j.call_binding=NULL; j.global_binding=NULL; j.symbolic_callee=NULL;
@@ -1146,20 +1179,21 @@ done:
 int air_compile_jvm(const AirFunction *f,const char *class_name,const char *method_name,
                     AirMachineCode *out,AirCompileError *error) {
   AirJvmMethod m={.name=method_name,.function=f};
-  return compile_class(class_name,&m,1,NULL,0,NULL,0,0,0,out,error);
+  return compile_class(class_name,&m,1,NULL,0,NULL,0,NULL,0,0,0,out,error);
 }
 
 int air_compile_jvm_unsafe(const AirFunction *f,const char *class_name,const char *method_name,
                            AirMachineCode *out,AirCompileError *error) {
   AirJvmMethod m={.name=method_name,.function=f};
-  return compile_class(class_name,&m,1,NULL,0,NULL,0,1,0,out,error);
+  return compile_class(class_name,&m,1,NULL,0,NULL,0,NULL,0,1,0,out,error);
 }
 
 int air_compile_jvm_module(const char *class_name,
                            const AirJvmMethod *methods,size_t nmethods,
                            const AirJvmGlobal *globals,size_t nglobals,
                            int native_memory,AirMachineCode *out,AirCompileError *error) {
-  return compile_class(class_name,methods,nmethods,globals,nglobals,NULL,0,native_memory,1,out,error);
+  return compile_class(class_name,methods,nmethods,globals,nglobals,NULL,0,NULL,0,
+                       native_memory,1,out,error);
 }
 
 
@@ -1169,5 +1203,15 @@ int air_compile_jvm_module_init(const char *class_name,
                                 const unsigned *initializers,size_t ninitializers,
                                 int native_memory,AirMachineCode *out,AirCompileError *error) {
   return compile_class(class_name,methods,nmethods,globals,nglobals,initializers,ninitializers,
-                       native_memory,1,out,error);
+                       NULL,0,native_memory,1,out,error);
+}
+
+int air_compile_jvm_module_linked(const char *class_name,
+                                  const AirJvmMethod *methods,size_t nmethods,
+                                  const AirJvmGlobal *globals,size_t nglobals,
+                                  const unsigned *initializers,size_t ninitializers,
+                                  const AirJvmImport *imports,size_t nimports,
+                                  int native_memory,AirMachineCode *out,AirCompileError *error) {
+  return compile_class(class_name,methods,nmethods,globals,nglobals,initializers,ninitializers,
+                       imports,nimports,native_memory,1,out,error);
 }

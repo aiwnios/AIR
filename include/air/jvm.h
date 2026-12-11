@@ -62,6 +62,24 @@ int air_compile_jvm_module_init(const char *class_name,
                                 const unsigned *initializers, size_t ninitializers,
                                 int native_memory, AirMachineCode *code,
                                 AirCompileError *error);
+typedef struct {
+  const char *class_name;  /* External JVM class, slash-separated internal name. */
+  const char *method_name; /* Accessible static method of that class. */
+  const char *descriptor;  /* J, F or D arguments; J, F, D or V result. */
+} AirJvmImport;
+
+/* Like air_compile_jvm_module_init, with explicitly trusted Java static
+ * imports. Call binding indices first select local methods, then imports:
+ * index nmethods+i names imports[i]. Initializers still select only local
+ * methods. Import classes are resolved by the JVM, not by AIR; no reflection
+ * or host address lookup is emitted. Inputs are borrowed. */
+int air_compile_jvm_module_linked(const char *class_name,
+                                  const AirJvmMethod *methods, size_t nmethods,
+                                  const AirJvmGlobal *globals, size_t nglobals,
+                                  const unsigned *initializers, size_t ninitializers,
+                                  const AirJvmImport *imports, size_t nimports,
+                                  int native_memory, AirMachineCode *code,
+                                  AirCompileError *error);
 #ifdef __cplusplus
 }
 #endif
