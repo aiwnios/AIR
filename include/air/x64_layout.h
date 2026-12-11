@@ -344,7 +344,7 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
   return 1;
 }
 
-enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7, X64_DISP_ADDRESS = -8 };
+enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7, X64_DISP_ADDRESS = -8, X64_STRUCT_ADDRESS = -11 };
 
 typedef struct {
   unsigned base, index, shift, scale;
@@ -388,6 +388,44 @@ static int x64_displaced_address(const AirFunction *f, unsigned id,
   return 1;
 }
 
+/* Fuse (base + index*scale) + constant into one ordinary memory operand.
+ * The hint identifies a frontend-address candidate; require the actual
+ * width, value graph and single uses before eliminating any instruction. */
+static int x64_struct_address(const AirFunction *f, unsigned outer,
+                              X64ScaledAddress *d, unsigned *inner, int32_t *disp) {
+  return f->v[outer].aux == AIR_ADD_FIELD_HINT &&
+         x64_displaced_address(f, outer, inner, disp) && *inner < outer &&
+         x64_scaled_address(f, *inner, d) &&
+         f->v[d->base].op != AIR_IMM && f->v[d->index].op != AIR_IMM;
+}
+static int x64_plan_struct_address(const AirFunction *f, AirAllocation *a, unsigned i) {
+  const AirValue *m = &f->v[i];
+  unsigned outer = m->a, inner;
+  int32_t disp;
+  X64ScaledAddress d;
+  if ((m->aux & 32) || !x64_struct_address(f,outer,&d,&inner,&disp)) return 0;
+  unsigned first = d.shift == UINT32_MAX ? inner : d.shift;
+  if (first >= i || i-first > 15 || a->last[inner] != outer+1 ||
+      (d.shift != UINT32_MAX && a->last[d.shift] != inner+1) ||
+      (m->op == AIR_STORE && (m->b == inner || m->b == d.shift))) return 0;
+  for (unsigned j = first+1; j < i; ++j) {
+    const AirValue *u = &f->v[j];
+    int n = air_arity(u->op);
+    if (n < 0 || u->op == AIR_CALL || u->op == AIR_RAW_ASM || u->op == AIR_BOUNDS_CHECK) return 0;
+    unsigned src[3] = {u->a,u->b,u->c};
+    for (int k=0;k<n;++k) {
+      if ((src[k]==inner && j!=outer) || (src[k]==d.shift && j!=inner) ||
+          src[k]==outer) return 0;
+    }
+  }
+  a->spill[outer] = X64_STRUCT_ADDRESS;
+  a->last[outer] = a->last[inner] = 0;
+  if (d.shift != UINT32_MAX) a->last[d.shift] = 0;
+  air_mark_use(a,d.base,i+1);
+  air_mark_use(a,d.index,i+1);
+  return 1;
+}
+
 static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
   if (f->nasms) return;
   for (unsigned i = 0; i < f->nv; i++) {
@@ -396,6 +434,7 @@ static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
         m->a >= i || i - m->a > 12 ||
         a->last[m->a] != i + 1 || (m->op == AIR_STORE && m->a == m->b))
       continue;
+    if (x64_plan_struct_address(f,a,i)) continue;
     X64ScaledAddress d = {.shift = UINT32_MAX};
     int32_t ignored;
     int disp = x64_displaced_address(f, m->a, &d.base, &ignored);
@@ -1857,18 +1896,23 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         int width = v->aux & 0xf;
         int is_signed = (v->aux >> 4) & 1;
         int is_f64 = (v->aux >> 5) & 1;
-        if (a->spill[v->a] == X64_SCALED_ADDRESS || a->spill[v->a] == X64_INDEX_ADDRESS) {
+        if (a->spill[v->a] == X64_SCALED_ADDRESS || a->spill[v->a] == X64_INDEX_ADDRESS ||
+            a->spill[v->a] == X64_STRUCT_ADDRESS) {
           const AirValue *add = &f->v[v->a];
           X64ScaledAddress d = {add->a, add->b, UINT32_MAX, 0};
           if (a->spill[v->a] == X64_SCALED_ADDRESS && !x64_scaled_address(f, v->a, &d))
             return 0;
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+          int32_t disp = 0;
+          unsigned inner;
+          if (a->spill[v->a] == X64_STRUCT_ADDRESS &&
+              !x64_struct_address(f,v->a,&d,&inner,&disp)) return 0;
           int literal = f->v[d.base].op == AIR_IMM;
           uint64_t bits = f->v[d.base].imm;
           unsigned base = literal && base_end == s->len && base_literal == bits ?
               L->tmp1 : x64_read_gpr(s, f, a, L, d.base, L->tmp1);
           unsigned idx = x64_read_gpr(s, f, a, L, d.index, L->tmp2);
-          x64_load_scaled(s, dst, base, idx, d.scale, width, is_signed);
+          x64_load_scaled_disp(s, dst, base, idx, d.scale, width, is_signed, disp);
           x64_store_result_gpr(s, a, L, i, dst);
           base_end = literal ? s->len : UINT_MAX;
           base_literal = bits;
@@ -1919,18 +1963,23 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         int width = v->aux & 0xf;
         int is_f64 = (v->aux >> 5) & 1;
-        if (a->spill[v->a] == X64_SCALED_ADDRESS || a->spill[v->a] == X64_INDEX_ADDRESS) {
+        if (a->spill[v->a] == X64_SCALED_ADDRESS || a->spill[v->a] == X64_INDEX_ADDRESS ||
+            a->spill[v->a] == X64_STRUCT_ADDRESS) {
           const AirValue *add = &f->v[v->a];
           X64ScaledAddress d = {add->a, add->b, UINT32_MAX, 0};
           if (a->spill[v->a] == X64_SCALED_ADDRESS && !x64_scaled_address(f, v->a, &d))
             return 0;
+          int32_t disp = 0;
+          unsigned inner;
+          if (a->spill[v->a] == X64_STRUCT_ADDRESS &&
+              !x64_struct_address(f,v->a,&d,&inner,&disp)) return 0;
           int literal = f->v[d.base].op == AIR_IMM;
           uint64_t bits = f->v[d.base].imm;
           unsigned base = literal && base_end == s->len && base_literal == bits ?
               L->tmp1 : x64_read_gpr(s, f, a, L, d.base, L->tmp1);
           unsigned idx = x64_read_gpr(s, f, a, L, d.index, L->tmp2);
           unsigned val = x64_read_gpr(s, f, a, L, v->b, L->tmp0);
-          x64_store_scaled(s, base, idx, d.scale, val, width);
+          x64_store_scaled_disp(s, base, idx, d.scale, val, width, disp);
           base_end = literal ? s->len : UINT_MAX;
           base_literal = bits;
           break;
