@@ -93,6 +93,12 @@ if(AIR_BUILD_TESTS)
     find_program(AIR_NODE node)
     if(AIR_NODE)
       foreach(target IN ITEMS wasm32 wasm64)
+        add_test(NAME "air_practical_${target}" COMMAND "${AIR_NODE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_practical_examples.mjs" "$<TARGET_FILE:airc>"
+          "${CMAKE_CURRENT_SOURCE_DIR}/examples" "${target}")
+        set_tests_properties("air_practical_${target}" PROPERTIES SKIP_RETURN_CODE 77)
+      endforeach()
+      foreach(target IN ITEMS wasm32 wasm64)
         add_test(NAME air_${target}_loops COMMAND "${AIR_NODE}"
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm_loops.mjs" "$<TARGET_FILE:airc>" "${target}")
         set_tests_properties(air_${target}_loops PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
@@ -135,6 +141,12 @@ if(AIR_BUILD_TESTS)
         set(AIR_TEXT_NATIVE "rv64")
       endif()
       if(AIR_TEXT_NATIVE)
+        add_executable(test_practical_run tests/test_practical_run.c)
+        add_test(NAME air_practical_native COMMAND "${CMAKE_COMMAND}"
+          "-DAIRC=$<TARGET_FILE:airc>" "-DRUNNER=$<TARGET_FILE:test_practical_run>"
+          "-DEXAMPLES=${CMAKE_CURRENT_SOURCE_DIR}/examples"
+          "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/air-practical" "-DNATIVE=${AIR_TEXT_NATIVE}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/practical_examples.cmake")
         add_executable(test_text_run tests/test_text_run.c)
         add_executable(test_full_run tests/test_full_run.c)
         set(AIR_TEXT_RUN_ARGS "-DRUNNER=$<TARGET_FILE:test_text_run>"

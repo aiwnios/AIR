@@ -1,0 +1,26 @@
+air 3
+fn ascii_upper u64 u64 %buf u64 %len
+    .reg .u64 %ptr, %changed;
+    .reg .u8 %byte;
+    .reg .pred %p;
+
+    mov.u64 %ptr, %buf;
+    mov.u64 %changed, 0;
+loop:
+    setp.eq.u64 %p, %len, 0;
+    @%p bra done;
+    ld.u8 %byte, %ptr;
+    setp.lt.u8 %p, %byte, 97;   // 'a'
+    @%p bra advance;
+    setp.lt.u8 %p, 122, %byte;  // 'z'
+    @%p bra advance;
+
+    sub.u8 %byte, %byte, 32;
+    st.u8 %ptr, %byte;
+    add.u64 %changed, %changed, 1;
+advance:
+    add.u64 %ptr, %ptr, 1;
+    sub.u64 %len, %len, 1;
+    bra loop;
+done:
+    ret %changed;

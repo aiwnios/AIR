@@ -24,7 +24,7 @@ for the pipeline, opcode groups, and per-target optimization gaps.
 `airc` outputs raw function bytes, not an object file or executable, and
 refuses to overwrite an existing output.
 
-Use `airc opcodes` for the complete opcode vocabulary. The [examples](examples/)
+Use `airc opcodes` for the complete opcode vocabulary. The [runnable examples](examples/README.md)
 use typed registers and labels, including calls, memory intrinsics, and
 switches. Numbered records remain a compatibility format for existing
 compiler-generated input. `emit-reloc` reports fixups for the host.
