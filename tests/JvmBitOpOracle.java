@@ -23,10 +23,8 @@ public final class JvmBitOpOracle {
         for (int mode = 0; mode < OPS.length; mode++) {
             random.nextBytes(expected);
             for (int i = 0; i < expected.length; i++) NativeMemory.store(p + i, expected[i], 1);
-            // Only locked mutations require an aligned base, not LOCK on a test.
-            boolean writesLocked = mode >= 3 && (mode & 1) != 0;
-            int base = writesLocked ? 64 : 65;
             for (int i = 0; i < 2048; i++) {
+                int base = 64 + (i & 3);
                 int bit = random.nextInt(512) - 256;
                 int at = base + (bit >> 3), mask = 1 << (bit & 7), old = expected[at];
                 equal(OPS[mode].applyAsLong(p + base, bit), (old & mask) == 0 ? 0 : 1);
@@ -40,12 +38,6 @@ public final class JvmBitOpOracle {
             for (int i = 0; i < expected.length; i++)
                 equal(NativeMemory.load(p + i, 1), expected[i] & 255);
         }
-        try {
-            LockedSet.apply(p + 65, 14);
-            throw new AssertionError("unaligned atomic base accepted");
-        } catch (IllegalArgumentException expectedException) {}
-        for (int i = 0; i < expected.length; i++)
-            equal(NativeMemory.load(p + i, 1), expected[i] & 255);
     }
 
     private static void contention(long p) throws Exception {
@@ -62,11 +54,11 @@ public final class JvmBitOpOracle {
             Future<long[]>[] results = new Future[8];
             final int iterations = 20001; // odd per worker, even per lane
             for (int i = 0; i < results.length; i++) {
-                final int lane = lanes[i / 2];
+                final int lane = lanes[i / 2], skew = i % 4;
                 results[i] = workers.submit(() -> {
                     start.await();
                     long oldOnes = 0;
-                    for (int n = 0; n < iterations; n++) oldOnes += LockedToggle.apply(p,lane);
+                    for (int n = 0; n < iterations; n++) oldOnes += LockedToggle.apply(p + skew, lane-8L*skew);
                     return new long[] {lane, oldOnes};
                 });
             }
@@ -120,6 +112,10 @@ public final class JvmBitOpOracle {
             contention(base);
             equal(Frame.apply(255), 1);
             equal(Frame.apply(192), 1);
+            equal(FramePacked.apply(247), 1);
+            equal(FramePacked.apply(191), 1);
+            try { FramePacked.apply(-16); throw new AssertionError("Broke packed private frame bounds"); }
+            catch (IndexOutOfBoundsException expected) {}
             try {
                 FrameFringe.apply(-1);
                 throw new AssertionError("partial frame CAS word accepted");

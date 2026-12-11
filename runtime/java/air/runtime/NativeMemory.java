@@ -87,8 +87,9 @@ public final class NativeMemory {
 
     /**
      * AIR bit test/set/reset/complement, returning the previous bit (0 or 1).
-     * Bit indices are signed; for a locked mutation the base must be 4-byte
-     * aligned and the entire aligned word containing the bit must be live.
+     * Bit indices are signed. The base can be unaligned (e.g. a packed
+     * HolyC field). For a locked mutation the caller must keep the entire
+     * naturally aligned 32-bit word containing the selected byte live.
      */
     public static long bitOp(long addr, long bit, int mode) {
         return bitOpImpl(addr, bit, mode, 0, 0);
@@ -116,8 +117,6 @@ public final class NativeMemory {
         int kind = mode >>> 1;
         // A test never takes LOCK: the x64 backend emits plain BT in either mode.
         boolean locked = kind != 0 && (mode & 1) != 0;
-        if (locked && (addr & 3) != 0)
-            throw new IllegalArgumentException("Locked AIR bit operation requires a 4-byte-aligned base");
         long selected = addr + (bit >> 3);
         long access = locked ? selected & ~3L : selected;
         int width = locked ? 4 : 1;
