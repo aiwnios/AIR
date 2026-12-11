@@ -114,18 +114,18 @@ static inline void x64_mem_disp(X64Stream *s, unsigned reg, unsigned base, int32
   }
 }
 
-/* Emit ModRM + SIB for [base + idx*(1 << scale)]. */
+/* Emit ModRM + SIB and optional disp8/disp32 for [base + idx*(1 << scale) + disp]. */
+static inline void x64_mem_scaled_disp(X64Stream *s, unsigned reg, unsigned base,
+                                       unsigned idx, unsigned scale, int32_t disp) {
+  unsigned b7 = base & 7u;
+  unsigned mod = !disp && b7 != 5 ? 0u : (disp >= -128 && disp <= 127 ? 1u : 2u);
+  x64_put(s, (mod << 6) | ((reg & 7) << 3) | 4u, 1);
+  x64_put(s, (scale << 6) | ((idx & 7) << 3) | b7, 1);
+  if (mod) x64_put(s, (uint32_t)disp, mod == 1 ? 1 : 4);
+}
 static inline void x64_mem_scaled(X64Stream *s, unsigned reg, unsigned base,
                                   unsigned idx, unsigned scale) {
-  unsigned r7 = reg & 7u, b7 = base & 7u, i7 = idx & 7u;
-  if (b7 == 5u) {
-    x64_put(s, 0x44u | (r7 << 3), 1);
-    x64_put(s, (scale << 6) | (i7 << 3) | b7, 1);
-    x64_put(s, 0, 1);
-  } else {
-    x64_put(s, 0x04u | (r7 << 3), 1);
-    x64_put(s, (scale << 6) | (i7 << 3) | b7, 1);
-  }
+  x64_mem_scaled_disp(s, reg, base, idx, scale, 0);
 }
 
 static inline void x64_mem_idx(X64Stream *s, unsigned reg, unsigned base, unsigned idx) {
@@ -338,8 +338,8 @@ static inline void x64_load_mem(X64Stream *s, unsigned dst, unsigned base,
     x64_mem_disp(s, dst, base, disp);
   }
 }
-static inline void x64_load_scaled(X64Stream *s, unsigned dst, unsigned base,
-                                   unsigned idx, unsigned scale, int width, int sign) {
+static inline void x64_load_scaled_disp(X64Stream *s, unsigned dst, unsigned base,
+                                   unsigned idx, unsigned scale, int width, int sign, int32_t disp) {
   if (dst >= 16 || base >= 16 || idx >= 16 || idx == 4 || scale > 3) {
     s->failed = 1; return;
   }
@@ -348,10 +348,10 @@ static inline void x64_load_scaled(X64Stream *s, unsigned dst, unsigned base,
               : width == 2 ? (sign ? 0xbf0f : 0xb70f)
               : width == 4 && sign ? 0x63 : 0x8b;
   x64_put(s, op, op > 255 ? 2 : 1);
-  x64_mem_scaled(s, dst, base, idx, scale);
+  x64_mem_scaled_disp(s, dst, base, idx, scale, disp);
 }
-static inline void x64_store_scaled(X64Stream *s, unsigned base, unsigned idx,
-                                    unsigned scale, unsigned src, int width) {
+static inline void x64_store_scaled_disp(X64Stream *s, unsigned base, unsigned idx,
+                                    unsigned scale, unsigned src, int width, int32_t disp) {
   if (src >= 16 || base >= 16 || idx >= 16 || idx == 4 || scale > 3) {
     s->failed = 1; return;
   }
@@ -361,7 +361,7 @@ static inline void x64_store_scaled(X64Stream *s, unsigned base, unsigned idx,
   else
     x64_put_rex_opt(s, width == 8, src, idx, base);
   x64_put(s, width == 1 ? 0x88 : 0x89, 1);
-  x64_mem_scaled(s, src, base, idx, scale);
+  x64_mem_scaled_disp(s, src, base, idx, scale, disp);
 }
 static inline void x64_load_i8_idx(X64Stream *s, unsigned dst, unsigned base, unsigned idx) {
   if (dst >= 16 || base >= 16 || idx >= 16) { s->failed = 1; return; }
