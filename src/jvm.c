@@ -89,7 +89,7 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [NATIVE_CALL]={"air/runtime/NativeCalls","invoke","(J[JLjava/lang/String;)J"},
   [MANAGED_CALL]={"air/runtime/NativeCalls","invokeManaged","(J[JLjava/lang/String;)J"}
 };
-typedef struct { unsigned pos, block; } Fixup;
+typedef struct { unsigned pos, block, cc, removed; } Fixup;
 typedef struct {
   unsigned name, sig, ref, arg_slots, result_kind, packed;
   uint64_t frame_borrow_args;
@@ -227,8 +227,8 @@ static void signed_get(Jvm *j,unsigned id) {
   get(j,id); extend(j,air_int_width(j->f->v[id].type),1);
 }
 
-/* Intra-instruction branches are short forward jumps. Cross-block fixups
- * always use goto_w, including conditional branches with an inverted guard. */
+/* Intra-instruction branches are short forward jumps. Reserve wide edges
+ * across blocks, then compact conditional guards once layout is known. */
 static unsigned jump_short(Jvm *j,unsigned byte) {
   unsigned pos=(unsigned)j->body.n; ins2(j,byte,0); return pos;
 }
@@ -245,8 +245,16 @@ static void go_block(Jvm *j,unsigned block) {
     if (!p) { j->body.bad=1; return; }
     j->fix=p; j->fixcap=n;
   }
-  j->fix[j->nfix++]=(Fixup){(unsigned)j->body.n,block};
+  j->fix[j->nfix++]=(Fixup){(unsigned)j->body.n,block,0,0};
   op(j,GOTO_W); u4(&j->body,0);
+}
+/* ifeq/ifne, iflt/ifge, ifgt/ifle are adjacent pairs starting at 0x99. */
+static unsigned inverse(unsigned cc) { return IFEQ+((cc-IFEQ)^1u); }
+
+static void branch_if(Jvm *j,unsigned cc,unsigned block) {
+  ins2(j,inverse(cc),8);
+  go_block(j,block);
+  if (!j->body.bad) j->fix[j->nfix-1].cc=cc;
 }
 static void boolean(Jvm *j,unsigned cc) {
   unsigned yes=jump_short(j,cc); op(j,LCONST_0);
@@ -472,7 +480,7 @@ static void free_frame(Jvm *j) {
   local(j,J_LONG,j->frame_raw_slot,0); invoke(j,FRAME_FREE);
 }
 
-static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
+static const char *emit_value(Jvm *j,const AirValue *v,unsigned id,unsigned *branch_cc) {
   const AirFunction *f=j->f;
   unsigned a=v->a,b=v->b,c=v->c,tk=kind(v->type);
   int arity=air_arity(v->op);
@@ -510,8 +518,11 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
   if (intop[v->op]) {
     if (ak!=J_LONG || bk!=J_LONG || tk!=J_LONG) return mismatch;
     if (v->op==AIR_SAR) signed_get(j,a); else get(j,a);
-    get(j,b);
-    if (v->op==AIR_SHL || v->op==AIR_SHR || v->op==AIR_SAR) op(j,L2I);
+    if (v->op==AIR_SHL || v->op==AIR_SHR || v->op==AIR_SAR) {
+      /* Long shifts consume an int and mask the distance to six bits. */
+      if (j->slots[b]==JVM_INLINE_IMM) small_int(j,(unsigned)f->v[b].imm&63u);
+      else { get(j,b); op(j,L2I); }
+    } else get(j,b);
     op(j,intop[v->op]);
   } else switch (v->op) {
   case AIR_NOP: return NULL;
@@ -542,8 +553,11 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
   case AIR_ZERO: case AIR_NEG: case AIR_BNOT: case AIR_SEXT: case AIR_ZEXT:
     if (ak!=J_LONG || tk!=J_LONG) return mismatch;
     get(j,a);
-    if (v->op==AIR_ZERO) { op(j,LCONST_0); op(j,LCMP); boolean(j,IFEQ); }
-    else if (v->op==AIR_NEG) op(j,LNEG);
+    if (v->op==AIR_ZERO) {
+      op(j,LCONST_0); op(j,LCMP);
+      if (branch_cc) { *branch_cc=IFEQ; return NULL; }
+      boolean(j,IFEQ);
+    } else if (v->op==AIR_NEG) op(j,LNEG);
     else if (v->op==AIR_BNOT) { constant(j,J_LONG,UINT64_MAX); op(j,LXOR); }
     else {
       if (v->aux!=1 && v->aux!=2 && v->aux!=4) return "invalid JVM integer extension width";
@@ -580,6 +594,7 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
       int g=v->aux==AIR_CC_SLT || v->aux==AIR_CC_SLE; /* unordered is false */
       get(j,a); get(j,b); op(j,ak==J_FLOAT?(g?FCMPG:FCMPL):(g?DCMPG:DCMPL));
     }
+    if (branch_cc) { *branch_cc=cmp[v->aux]; return NULL; }
     boolean(j,cmp[v->aux]); break;
   }
   case AIR_SELECT: {
@@ -692,18 +707,49 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
 static unsigned return_op(unsigned rt) {
   return rt==J_VOID?RETURN:rt==J_LONG?LRETURN:rt==J_FLOAT?FRETURN:DRETURN;
 }
-static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt) {
+/* Find a tail like (predicate != 0) == 0 used only by JNZ. Each step
+ * consumes the preceding result once. Only skip operations known to emit
+ * no code. A live VSET, another use or any instruction gap stops fusion.
+ * Invert the branch, not the floating compare: unordered stays unordered. */
+static unsigned branch_predicate(const Jvm *j,const AirBlock *b,int *negated) {
+  const AirFunction *f=j->f;
+  if (b->exit!=AIR_JNZ) return UINT_MAX;
+  unsigned id=b->result, first=UINT_MAX;
+  int flip=0;
+  for (unsigned i=b->end;i>b->start;) {
+    const AirValue *v=&f->v[--i];
+    if (v->op==AIR_IMM || v->op==AIR_NOP) continue;
+    /* Frontends may flush dead virtual variables before the exit. Preserve
+     * the operand and type checks even when no JVM local backs the slot. */
+    if (v->op==AIR_VSET && j->var[v->imm]==UINT_MAX && has_result(j,v->a) &&
+        kind(f->v[v->a].type)==kind(f->vars[v->imm].type)) continue;
+    if (i!=id || kind(v->type)!=J_LONG ||
+        (v->op!=AIR_ICMP && v->op!=AIR_FCMP && v->op!=AIR_ZERO)) break;
+    first=i; *negated=flip;
+    if (v->op==AIR_ZERO) { id=v->a; flip^=1; }
+    else if (v->op==AIR_ICMP && (v->aux==AIR_CC_EQ || v->aux==AIR_CC_NE)) {
+      const AirValue *a=&f->v[v->a], *r=&f->v[v->b];
+      if (r->op==AIR_IMM && !r->imm && kind(r->type)==J_LONG) id=v->a;
+      else if (a->op==AIR_IMM && !a->imm && kind(a->type)==J_LONG) id=v->b;
+      else break;
+      flip^=v->aux==AIR_CC_EQ;
+    } else break;
+  }
+  return first;
+}
+
+static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt,unsigned cc) {
   const AirFunction *f=j->f;
   int returns_void=b->exit==AIR_RET && rt==J_VOID;
-  if (!returns_void && air_exit_has_value(b->exit) && j->slots[b->result]==UINT_MAX)
+  if (!cc && !returns_void && air_exit_has_value(b->exit) && j->slots[b->result]==UINT_MAX)
     return "JVM block result has no value";
   switch (b->exit) {
   case AIR_NEXT: return NULL;
   case AIR_JMP: go_block(j,b->target); return NULL;
   case AIR_JNZ:
     if (kind(f->v[b->result].type)!=J_LONG) return "JVM branch needs an integer condition";
-    get(j,b->result); op(j,LCONST_0); op(j,LCMP);
-    ins2(j,IFEQ,8); go_block(j,b->target); return NULL;
+    if (!cc) { get(j,b->result); op(j,LCONST_0); op(j,LCMP); cc=IFNE; }
+    branch_if(j,cc,b->target); return NULL;
   case AIR_RET: {
     if (!returns_void) {
       AirType t=f->v[b->result].type;
@@ -1160,6 +1206,47 @@ static void patch_branch(Bytes *body,unsigned pos,unsigned target) {
   for (unsigned n=0;n<4;n++) body->p[pos+1+n]=(uint8_t)(delta>>(24-8*n));
 }
 
+/* Positions and destinations here are byte offsets in the final (possibly
+ * outlined) method. For an in-range conditional, keep just the direct if
+ * and discard its goto_w. Shrinking other edges cannot increase a distance.
+ * Leave ordinary goto_w alone: switch range guards can jump over one. */
+static unsigned link_branches(Bytes *body,Fixup *fix,size_t count) {
+  unsigned removed=0;
+  for (size_t i=0;i<count;i++) {
+    Fixup *e=&fix[i];
+    int delta=(int)e->block-(int)e->pos+3;
+    if (delta<-32768 || delta>32767) e->cc=0;
+    e->removed=removed;
+    if (e->cc) removed+=5;
+  }
+  unsigned at=0;
+  for (size_t i=0;i<count;i++) {
+    Fixup e=fix[i];
+    /* Each destination moves by the number of bytes discarded before it. */
+    size_t lo=0,hi=count;
+    while (lo<hi) {
+      size_t mid=lo+(hi-lo)/2;
+      if (fix[mid].pos<e.block) lo=mid+1; else hi=mid;
+    }
+    unsigned dst=e.block-(lo==count?removed:fix[lo].removed);
+    unsigned pos=e.pos-e.removed;
+    if (e.removed) memmove(body->p+at-e.removed,body->p+at,e.pos-at);
+    if (e.cc) {
+      uint16_t delta=(uint16_t)(dst-(pos-3));
+      body->p[pos-3]=(uint8_t)e.cc;
+      body->p[pos-2]=(uint8_t)(delta>>8);
+      body->p[pos-1]=(uint8_t)delta;
+    } else {
+      body->p[pos]=GOTO_W;
+      patch_branch(body,pos,dst);
+    }
+    at=e.pos+5;
+  }
+  if (removed) memmove(body->p+at-removed,body->p+at,body->n-at);
+  body->n-=removed;
+  return removed;
+}
+
 typedef struct { unsigned end, first, second; } Region;
 typedef struct { unsigned low, high; } Incoming;
 
@@ -1251,6 +1338,7 @@ static const char *outline_framed(Jvm *j,Bytes *members,unsigned code_attr,const
         Fixup fx=j->fix[edge++];
         append(&w.body,j->body.p+at,fx.pos-at);
         go_block(&w,fx.block);
+        if (!w.body.bad) w.fix[w.nfix-1].cc=fx.cc;
         at=fx.pos+5;
       }
       append(&w.body,j->body.p+at,end-at);
@@ -1260,11 +1348,14 @@ static const char *outline_framed(Jvm *j,Bytes *members,unsigned code_attr,const
       op(&h,ICONST_0); op(&h,IRETURN);
       if (r.second!=UINT_MAX) { op(&h,ICONST_0+1); op(&h,IRETURN); }
       if (h.body.bad) { why="cannot allocate JVM outlined region"; goto done; }
+      size_t first=edge;
       while (edge<j->nfix && j->fix[edge].pos<end) {
-        Fixup fx=j->fix[edge++];
-        unsigned dst=fx.block==r.first ? end : fx.block==r.second ? end+2 : j->labels[fx.block];
-        patch_branch(&h.body,fx.pos-begin,dst-begin);
+        Fixup *fx=&j->fix[edge++];
+        unsigned dst=fx->block==r.first ? end : fx->block==r.second ? end+2 : j->labels[fx->block];
+        fx->pos-=begin;
+        fx->block=dst-begin;
       }
+      if (edge>first) link_branches(&h.body,j->fix+first,edge-first);
       char name[40];
       snprintf(name,sizeof name,"-air-region-%u",j->regions++);
       unsigned id=utf(j,name), ref=member_ref(j,10,j->self,id,sig);
@@ -1274,7 +1365,7 @@ static const char *outline_framed(Jvm *j,Bytes *members,unsigned code_attr,const
       local(&w,J_LONG,j->frame_low_slot,0);
       ins2(&w,INVOKESTATIC,ref);
       if (r.second==UINT_MAX) op(&w,POP);
-      else { ins2(&w,IFEQ,8); go_block(&w,r.second); }
+      else branch_if(&w,IFNE,r.second);
       go_block(&w,r.first);
     }
     i=next;
@@ -1282,9 +1373,11 @@ static const char *outline_framed(Jvm *j,Bytes *members,unsigned code_attr,const
   w.labels[f->nb]=(unsigned)w.body.n;
   append(&w.body,j->body.p+*try_end,j->body.n-*try_end);
   if (w.body.bad || j->cp.bad || members->bad) { why="JVM outlined method exceeds classfile limits"; goto done; }
-  for (size_t i=0;i<w.nfix;i++) patch_branch(&w.body,w.fix[i].pos,w.labels[w.fix[i].block]);
-  *handler=w.labels[f->nb]+(*handler-*try_end);
-  *try_end=w.labels[f->nb];
+  for (size_t i=0;i<w.nfix;i++) w.fix[i].block=w.labels[w.fix[i].block];
+  unsigned end=w.labels[f->nb]-link_branches(&w.body,w.fix,w.nfix);
+  *handler=end+(*handler-*try_end);
+  *try_end=end;
+  j->nfix=0; /* The wrapper and its regions have all been linked. */
   j->region_budget-=count;
   if (j->max_stack<m->arg_slots+4) j->max_stack=m->arg_slots+4;
   free(j->body.p); j->body=w.body; w.body.p=NULL;
@@ -1358,10 +1451,18 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
   j->maxlocals=base;
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
+    int negated=0;
+    unsigned pred=branch_predicate(j,b,&negated), cc=0;
     unsigned slot=base, nfree_one=0, nfree_two=0;
     j->labels[k]=(unsigned)j->body.n;
     for (unsigned i=b->start;i<b->end;i++) {
       const AirValue *v=&f->v[i]; line=(unsigned)v->line;
+      if (i==pred) {
+        why=emit_value(j,v,i,&cc);
+        if (why) goto done;
+        if (negated) cc=inverse(cc);
+        break;
+      }
       int emit=1;
       if (!has_result(j,i)) j->slots[i]=UINT_MAX;
       /* Rematerialize a frame address only for its single, adjacent scalar
@@ -1386,7 +1487,7 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
           if (slot>65535) { why="JVM block exceeds 65535 local slots"; goto done; }
         }
       }
-      if (emit) why=emit_value(j,v,i);
+      if (emit) why=emit_value(j,v,i,NULL);
       if (why) goto done;
       if (j->body.bad || j->cp.bad) break;
       for (unsigned v_id=end[i];v_id!=UINT_MAX;v_id=life[v_id].expires) {
@@ -1398,7 +1499,7 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
       }
     }
     if (j->maxlocals<slot) j->maxlocals=slot;
-    if (!j->body.bad && !j->cp.bad) { line=(unsigned)b->line; why=emit_exit(j,b,rt); }
+    if (!j->body.bad && !j->cp.bad) { line=(unsigned)b->line; why=emit_exit(j,b,rt,cc); }
     if (why || j->body.bad || j->cp.bad) break;
   }
   if (why) goto done;
@@ -1416,12 +1517,13 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     free_frame(j); op(j,ATHROW);
   }
   if (j->body.bad || j->cp.bad) { why="JVM method or constant pool exceeds classfile limits, or allocation failed"; goto done; }
-  for (size_t i=0;i<j->nfix;i++)
-    patch_branch(&j->body,j->fix[i].pos,j->labels[j->fix[i].block]);
   if (framed) {
     why=outline_framed(j,members,code_attr,m,&try_end,&handler);
     if (why) goto done;
   }
+  for (size_t i=0;i<j->nfix;i++) j->fix[i].block=j->labels[j->fix[i].block];
+  unsigned removed=link_branches(&j->body,j->fix,j->nfix);
+  if (framed) { try_end-=removed; handler-=removed; }
   write_method(j,members,0x0809,m->name,m->sig,code_attr,(unsigned)framed,
                try_start,try_end,handler);
   if (members->bad) why="cannot allocate JVM class members";

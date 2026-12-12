@@ -46,6 +46,9 @@ public final class JvmOracle {
         eq("u64 add", U64Add.calc(a, b), sum);
         eq("signed branch join", Merge.choose(a, b), -3 * (a < b ? a + b : a - b));
         eq("unsigned comparison", UnsignedCmp.less(a, b), Long.compareUnsigned(a, b) < 0 ? 1 : 0);
+        eq("signed branch", SignedGuard.calc(a,b), (short)a < (short)b ? 17 : 19);
+        eq("unsigned branch", UnsignedGuard.calc(a,b), Long.compareUnsigned(a,b) <= 0 ? 17 : 19);
+        eq("shared predicate", SharedGuard.calc(a,b), a < b ? 1 : 17);
         int shift = (int)b & 63;
         eq("left shift", Left.calc(a, shift), a << shift);
         eq("logical shift", Right.calc(a, shift), a >>> shift);
@@ -69,6 +72,11 @@ public final class JvmOracle {
             -32768, -129, -128, -1, 0, 1, 2, 7, 63, 127, 128, 255, 32767, 65535,
             0x7fffffffL, 0xffffffffL, 0x100000000L, Long.MAX_VALUE};
         for (long a : edges) {
+            eq("shl 32", LeftImm.calc(a), a << 32);
+            eq("shr 65", RightImm.calc(a), a >>> 1);
+            eq("sar -1", SignedRightImm.calc(a), a >> 63);
+            eq("deep boolean chain", DeepGuard.calc(a), a == 0 ? 19 : 17);
+            eq("wide backward branch", WideLoop.calc(a,2), a + 11000 * 7);
             eq("many locals", Wide.calc(a, 1), a + 5500 * 7);
             eq("long forward branch", Wide.calc(a, 0), a);
             eq("mutable slot snapshot", Snapshot.calc(a, a * 5 + 2), a - (a * 5 + 2));
@@ -108,6 +116,8 @@ public final class JvmOracle {
                 float bf = (float)b;
                 eq("f32 add", Float.floatToIntBits(F32Add.calc(af, bf)), Float.floatToIntBits(af+bf));
                 eq("f64 add", Double.doubleToLongBits(F64Add.calc(a, b)), Double.doubleToLongBits(a+b));
+                eq("inverted f32 guard", FloatGuard.calc(af,bf), af > bf ? 17 : 19);
+                eq("inverted f64 guard", DoubleGuard.calc(a,b), a < b ? 17 : 19);
                 eq("ordered FP less", DoubleCmp.less(a, b), a < b ? 1 : 0);
             }
         }

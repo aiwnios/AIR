@@ -80,6 +80,72 @@ same:
     setp.lt.u64 %p, %a, %b;
     ret %p;
 """
+    # Block-local SSA records preserve the exact branch shapes that the
+    # textual register frontend might change by inserting vsets.
+    for cls, typ, cmp, cc in (("SignedGuard", "i16", "icmp", 2),
+                              ("UnsignedGuard", "u64", "icmp", 7),
+                              ("FloatGuard", "f32", "fcmp", 4),
+                              ("DoubleGuard", "f64", "fcmp", 2)):
+        yield cls, f"""fn calc i64 {typ} {typ}
+slot bool
+block 0
+0 = arg {typ} 0 0 0 0 0
+1 = arg {typ} 0 0 0 0 1
+2 = {cmp} bool 0 1 0 {cc} 0
+3 = imm i64 0 0 0 0 0
+4 = icmp bool 3 2 0 1 0
+5 = zero bool 4 0 0 0 0
+6 = vset bool 2 0 0 0 0
+jnz 5 2
+block 1
+7 = imm i64 0 0 0 0 17
+ret 7
+block 2
+8 = imm i64 0 0 0 0 19
+ret 8
+"""
+    # Predicate used as both data and control: the vset must survive.
+    yield "SharedGuard", """fn calc i64 i64 i64
+slot bool
+block 0
+0 = arg i64 0 0 0 0 0
+1 = arg i64 0 0 0 0 1
+2 = icmp bool 0 1 0 2 0
+3 = vset bool 2 0 0 0 0
+jnz 2 2
+block 1
+4 = imm i64 0 0 0 0 17
+ret 4
+block 2
+5 = vget bool 0 0 0 0 0
+ret 5
+"""
+    for cls, op, distance in (("LeftImm", "shl", 32), ("RightImm", "shr", 65),
+                              ("SignedRightImm", "sar", -1)):
+        yield cls, f"""fn calc i64 i64
+block 0
+0 = arg i64 0 0 0 0 0
+1 = imm i64 0 0 0 0 {distance}
+2 = {op} i64 0 1 0 0 0
+ret 2
+"""
+    # A branch-only chain that would exceed 64 KiB if materialized.
+    chain = 10001
+    yield "DeepGuard", ("fn calc i64 i64\nblock 0\n0 = arg i64 0 0 0 0 0\n" +
+                        "".join(f"{i} = zero bool {i-1} 0 0 0 0\n"
+                                for i in range(1, chain+1)) +
+                        f"jnz {chain} 2\nblock 1\n{chain+1} = imm i64 0 0 0 0 17\n"
+                        f"ret {chain+1}\nblock 2\n{chain+2} = imm i64 0 0 0 0 19\n"
+                        f"ret {chain+2}\n")
+    yield "WideLoop", ("""fn calc i64 i64 %x i64 %n
+    .reg .pred %again;
+loop:
+""" + "    add.s64 %x, %x, 7;\n" * 5500 + """
+    sub.s64 %n, %n, 1;
+    setp.lt.s64 %again, 0, %n;
+    @%again bra loop;
+    ret %x;
+""")
     # This sees a >32 KiB forward edge even after JVM local reuse. The old
     # emitter exhausted Code's 64 KiB limit on this single-block chain.
     yield "Wide", ("""fn calc i64 i64 %x i64 %enabled
@@ -149,6 +215,19 @@ def verify(opts, directory):
     if not local_count or int(local_count[1]) > 16:
         raise RuntimeError("Wide fixture exceeds the JVM local-reuse bound")
 
+    back = run([opts.javap, "-classpath", ".", "-c", "WideLoop"], directory).stdout
+    branches = re.findall(r"^\s*(\d+):\s+goto_w\s+(\d+)", back, re.M)
+    if not any(int(dst) - int(src) < -32768 for src, dst in branches):
+        raise RuntimeError("WideLoop does not exercise a long backward branch")
+
+    guards = run([opts.javap, "-classpath", ".", "-c", "SignedGuard", "UnsignedGuard",
+                  "DoubleGuard", "FloatGuard", "DeepGuard"], directory).stdout
+    if "goto" in guards or len(re.findall(r":\s+if\w+\s+\d+", guards)) != 5:
+        raise RuntimeError("Expected one direct branch per fused predicate:\n" + guards[:1600])
+    shifts = run([opts.javap, "-classpath", ".", "-c", "LeftImm", "RightImm",
+                  "SignedRightImm"], directory).stdout
+    if "l2i" in shifts or "i2l" in shifts:
+        raise RuntimeError("Constant shifts emitted redundant conversions:\n" + shifts)
     oversized = directory / "Oversized.air"
     oversized.write_text("fn huge i64 i64 %v\n" +
                          "    add.s64 %v, %v, 7;\n" * 12000 + "    ret %v;\n",
@@ -161,6 +240,12 @@ def verify(opts, directory):
 
     # These are valid AIR. A JVM rejection must not leave a partial class file.
     for cls, code in [
+        ("BadGuard", "fn bad i64 f64\nblock 0\n0 = arg f64 0 0 0 0 0\n"
+                     "1 = zero bool 0 0 0 0 0\njnz 1 1\nblock 1\n"
+                     "2 = imm i64 0 0 0 0 0\nret 2\n"),
+        ("BadDeadSlot", "fn bad i64 i64\nslot f64\nblock 0\n0 = arg i64 0 0 0 0 0\n"
+                        "1 = zero bool 0 0 0 0 0\n2 = vset f64 1 0 0 0 0\n"
+                        "jnz 1 1\nblock 1\n3 = imm i64 0 0 0 0 0\nret 3\n"),
         ("NoLoad", "fn read u8 u64 %ptr\n    .reg .u8 %v;\n"
                    "    ld.u8 %v, %ptr;\n    ret %v;\n"),
         ("NoCall", "fn foo i64 u64 %addr i64 %value\n    .reg .s64 %r;\n"
