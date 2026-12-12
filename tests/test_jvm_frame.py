@@ -84,7 +84,39 @@ def emit(opts, work, cls, air, target="jvm-unsafe", ok=True):
         raise RuntimeError(f"{cls}: expected a diagnostic and no output")
 
 
+def outlined_frame():
+    """Large guarded function with an early exit and an exception in a helper."""
+    code = ["fn calc i64 i64 i64", "frame 32 0 0", "block 0",
+            "0 = frame_addr i64 0 0 0 0 -29", "1 = imm i64 0 0 0 0 42",
+            "2 = store u64 0 1 0 8 0", "next"]
+    n = 3
+    for block in range(1, 21):
+        code.extend([f"block {block}", f"{n} = frame_addr i64 0 0 0 0 -29",
+                     f"{n+1} = imm i64 0 0 0 0 1"])
+        addr = n
+        n += 2
+        for _ in range(24):
+            code.extend([f"{n} = load i64 {addr} 0 0 8 0",
+                         f"{n+1} = add i64 {n} {addr+1} 0 0 0",
+                         f"{n+2} = store u64 {addr} {n+1} 0 8 0"])
+            n += 3
+        if block == 3:
+            code.extend([f"{n} = arg i64 0 0 0 0 0", f"jnz {n} 21"])
+            n += 1
+        elif block == 13:
+            code.extend([f"{n} = arg i64 0 0 0 0 1",
+                         f"{n+1} = sdiv i64 {n-2} {n} 0 0 0",
+                         f"{n+2} = store u64 {addr} {n+1} 0 8 0", "next"])
+            n += 3
+        else:
+            code.append("next")
+    code.extend(["block 21", f"{n} = frame_addr i64 0 0 0 0 -29",
+                 f"{n+1} = load i64 {n} 0 0 8 0", f"ret {n+1}"])
+    return "\n".join(code) + "\n"
+
+
 def verify(opts, work):
+    emit(opts, work, "FrameRegions", outlined_frame())
     emit(opts, work, "FrameLoop", LOOP)
     emit(opts, work, "FrameMixed", MIXED)
     emit(opts, work, "NoFrame", LOOP, target="jvm", ok=False)

@@ -2,6 +2,19 @@ import air.runtime.NativeMemory;
 
 class JvmFrameOracle {
     public static void main(String[] args) {
+        long helpers = java.util.Arrays.stream(FrameRegions.class.getDeclaredMethods())
+                .filter(m -> m.isSynthetic() && java.lang.reflect.Modifier.isPrivate(m.getModifiers()))
+                .count();
+        if (helpers < 2) throw new AssertionError("large frame not outlined");
+        for (int i = 0; i < 100; ++i) {
+            if (FrameRegions.calc(1, 0) != 114 || FrameRegions.calc(0, 1) != 522 ||
+                FrameRegions.calc(0, 2) != 345)
+                throw new AssertionError("incorrect region exit or shared frame");
+            try {
+                FrameRegions.calc(0, 0);
+                throw new AssertionError("missing exception inside outlined helper");
+            } catch (ArithmeticException expected) {}
+        }
         long ptr = NativeMemory.allocate(8);
         try {
             NativeMemory.store(ptr, 222, 8);

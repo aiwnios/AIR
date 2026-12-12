@@ -6,8 +6,9 @@
 /* Classfile version 49: the JVM infers verifier types at joins, so no
  * StackMapTable is needed. Scalar methods have no external dependencies
  * beyond Java 8; native operations use the explicit Unsafe runtime profile.
- * Between AIR instructions the JVM operand stack is empty. Variables occupy
- * stable local slots; SSA temporaries reuse a fresh local area in each block. */
+ * The JVM operand stack is empty at each AIR block boundary. Variables occupy
+ * stable slots. A single-use SSA result can feed the next operation directly;
+ * remaining temporaries reuse a fresh local area in each block. */
 enum {
   J_LONG = 'J', J_FLOAT = 'F', J_DOUBLE = 'D', J_VOID = 'V',
   NOP = 0x00, ICONST_M1 = 0x02, ICONST_0 = 0x03, LCONST_0 = 0x09,
@@ -23,7 +24,7 @@ enum {
   I2S = 0x93, LCMP = 0x94, FCMPL = 0x95, FCMPG = 0x96,
   DCMPL = 0x97, DCMPG = 0x98, IFEQ = 0x99, IFNE = 0x9a, IFLT = 0x9b,
   IFGE = 0x9c, IFGT = 0x9d, IFLE = 0x9e, GOTO = 0xa7,
-  LRETURN = 0xad, FRETURN = 0xae, DRETURN = 0xaf, RETURN = 0xb1,
+  IRETURN = 0xac, LRETURN = 0xad, FRETURN = 0xae, DRETURN = 0xaf, RETURN = 0xb1,
   GETSTATIC = 0xb2, PUTSTATIC = 0xb3, INVOKESPECIAL = 0xb7,
   INVOKESTATIC = 0xb8, NEW = 0xbb, NEWARRAY = 0xbc, ATHROW = 0xbf, WIDE = 0xc4, GOTO_W = 0xc8
 };
@@ -106,7 +107,7 @@ typedef struct {
   const MethodRef *module_targets;
   const GlobalRef *module_globals;
   unsigned max_stack;
-  unsigned scratch, maxlocals;
+  unsigned scratch, maxlocals, regions, region_budget;
   uint8_t *frame_ref; /* value IDs followed by virtual variable IDs */
   unsigned frame_size, frame_padding, frame_raw_slot, frame_low_slot, ret_slot;
   Fixup *fix;
@@ -194,10 +195,20 @@ static void local(Jvm *j,unsigned k,unsigned slot,int store) {
 }
 
 #define JVM_INLINE_IMM (UINT_MAX-1)
+#define JVM_INLINE_FRAME (UINT_MAX-2)
+#define JVM_ON_STACK (UINT_MAX-3)
+static void save_result(Jvm *j,unsigned id) {
+  if (j->slots[id]!=JVM_ON_STACK) local(j,kind(j->f->v[id].type),j->slots[id],1);
+}
 static void get(Jvm *j,unsigned id) {
   const AirValue *v=&j->f->v[id];
   unsigned slot=j->slots[id];
-  if (slot==JVM_INLINE_IMM) {
+  if (slot==JVM_ON_STACK) return;
+  if (slot==JVM_INLINE_FRAME) {
+    uint64_t offset=v->imm+(unsigned)j->f->frame_size;
+    local(j,J_LONG,j->frame_low_slot,0);
+    if (offset) { constant(j,J_LONG,offset); op(j,LADD); }
+  } else if (slot==JVM_INLINE_IMM) {
     unsigned width=air_int_width(v->type);
     uint64_t bits=width && width<64 ? v->imm&((UINT64_C(1)<<width)-1) : v->imm;
     constant(j,kind(v->type),bits);
@@ -447,6 +458,11 @@ static int has_result(const Jvm *j,unsigned id) {
  * access here checks the entire byte interval before touching memory. */
 static void frame_access(Jvm *j,unsigned address,unsigned width) {
   if (width>j->frame_size) { raise_exception(j,FRAME_FAIL); return; }
+  /* frame_validate has proved this address relative to the aligned frame.
+   * Check the complete, non-wrapping access interval at emission time. */
+  const AirValue *v=&j->f->v[address];
+  if (v->op==AIR_FRAME_ADDR && v->imm+(unsigned)j->f->frame_size<=j->frame_size-width)
+    return;
   get(j,address); local(j,J_LONG,j->frame_low_slot,0); op(j,LSUB);
   constant(j,J_LONG,j->frame_size-width);
   invoke(j,CMPU);
@@ -469,7 +485,7 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
       if (blob) emit_blob(j,blob-1);
       else ins2(j,INVOKESTATIC,j->module_targets[provider-1].ref);
       if (v->imm) { constant(j,J_LONG,v->imm); op(j,LADD); }
-      local(j,J_LONG,j->slots[id],1);
+      save_result(j,id);
     }
     return NULL; /* Address providers materialize a value; other symbols don't. */
   }
@@ -481,7 +497,7 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
       get(j,b); ins2(j,PUTSTATIC,ref);
       return NULL;
     }
-    ins2(j,GETSTATIC,ref); local(j,J_LONG,j->slots[id],1);
+    ins2(j,GETSTATIC,ref); save_result(j,id);
     return NULL;
   }
   if ((arity>=1 && j->slots[a]==UINT_MAX) || (arity>=2 && j->slots[b]==UINT_MAX) ||
@@ -669,7 +685,7 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id) {
   default: return "JVM does not support this AIR operation";
   }
   extend(j,air_int_width(v->type),0);
-  local(j,tk,j->slots[id],1);
+  save_result(j,id);
   return NULL;
 }
 
@@ -1120,6 +1136,163 @@ static void local_aliases(const AirFunction *f,const LocalLife *life,
   }
 }
 
+/* Only consumers that read operand a first and exactly once. Keep checked
+ * dynamic memory accesses, calls and ops with repeated reads on locals. */
+static int stack_consumer(const Jvm *j,unsigned id) {
+  const AirValue *next=&j->f->v[id+1];
+  if (next->a!=id) return 0;
+  switch (next->op) {
+  case AIR_COPY: case AIR_ZERO: case AIR_NEG: case AIR_BNOT: case AIR_SEXT: case AIR_ZEXT:
+  case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: case AIR_FCONVERT: case AIR_I2F:
+  case AIR_F2I: case AIR_BITCAST_F2I: case AIR_BITCAST_I2F: return 1;
+  case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
+  case AIR_SHL: case AIR_SHR: case AIR_SAR: case AIR_UDIV: case AIR_UMOD:
+  case AIR_ICMP: case AIR_FCMP: case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+    return next->b!=id;
+  case AIR_LOAD:
+    return (!j->frame_ref || !j->frame_ref[id]) && (!j->global_binding || !j->global_binding[id]);
+  default: return 0;
+  }
+}
+
+static void patch_branch(Bytes *body,unsigned pos,unsigned target) {
+  uint32_t delta=(uint32_t)target-(uint32_t)pos;
+  for (unsigned n=0;n<4;n++) body->p[pos+1+n]=(uint8_t)(delta>>(24-8*n));
+}
+
+typedef struct { unsigned end, first, second; } Region;
+typedef struct { unsigned low, high; } Incoming;
+
+/* AIR SSA temporaries never outlive a block. Without VGET, only immutable
+ * arguments and the allocated frame cross block boundaries. Select a whole
+ * region with one entry and at most two exits, never an arbitrary byte cut.
+ * Bound the search even for very large runs of empty blocks. */
+static Region find_region(const Jvm *j,const Incoming *in,unsigned start) {
+  const AirFunction *f=j->f;
+  Region best={0};
+  unsigned required=start;
+  for (unsigned end=start+1;end<f->nb && end-start<=128;end++) {
+    unsigned last=end-1;
+    AirExit exit=f->block[last].exit;
+    if (exit!=AIR_JMP && exit!=AIR_JNZ && exit!=AIR_NEXT) break;
+    unsigned size=j->labels[end]-j->labels[start];
+    if (size>7500) break;
+    if (last!=start) {
+      if (in[last].low<start) break;
+      if (required<in[last].high) required=in[last].high;
+    }
+    if (size<640 || required>=end) continue;
+    unsigned a=exit==AIR_JMP?f->block[last].target:end,b=UINT_MAX;
+    if (a>=start && a<end) a=UINT_MAX;
+    unsigned k;
+    for (k=start;k<end;k++) {
+      const AirBlock *blk=&f->block[k];
+      if (blk->exit==AIR_NEXT) continue;
+      unsigned t=blk->target;
+      if ((t>=start && t<end) || t==a || t==b) continue;
+      if (a==UINT_MAX) a=t;
+      else if (b==UINT_MAX) b=t;
+      else break;
+    }
+    if (k==end && a!=UINT_MAX) best=(Region){end,a,b};
+  }
+  return best;
+}
+
+/* HotSpot can leave methods larger than 8,000 bytes in the interpreter.
+ * Keep frame lifetime and return paths in the caller. Helpers use identical
+ * local indices, borrow the same frame and return an exit selector. There
+ * is no recursion, argument array, secondary stack or exception translation. */
+static const char *outline_framed(Jvm *j,Bytes *members,unsigned code_attr,const MethodRef *m,
+                                  unsigned *try_end,unsigned *handler) {
+  const AirFunction *f=j->f;
+  if (j->body.n<=8000 || m->arg_slots>251 || f->nb<2) return NULL;
+  for (unsigned i=0;i<f->nvars;i++) if (j->var[i]!=UINT_MAX) return NULL;
+  for (unsigned i=0;i<f->nb;i++) if (f->block[i].exit==AIR_SWITCH) return NULL;
+
+  Incoming *in=calloc(f->nb,sizeof *in);
+  Region *plan=calloc(f->nb,sizeof *plan);
+  Jvm w={.body={.limit=65535}}, h={.body={.limit=65535},
+        .max_stack=j->max_stack,.maxlocals=j->maxlocals};
+  w.labels=calloc(f->nb+1,sizeof *w.labels);
+  const char *why=NULL;
+  if (!in || !plan || !w.labels) goto done; /* optional optimization */
+  for (unsigned i=0;i<f->nb;i++) in[i].low=UINT_MAX;
+  for (unsigned i=0;i<f->nb;i++) {
+    const AirBlock *b=&f->block[i];
+    if (b->exit==AIR_JMP || b->exit==AIR_JNZ) {
+      Incoming *edge=&in[b->target];
+      if (edge->low>i) edge->low=i;
+      edge->high=i;
+    }
+  }
+  unsigned count=0;
+  for (unsigned i=0;i<f->nb;) {
+    Region r=find_region(j,in,i);
+    if (!r.end) { ++i; continue; }
+    plan[i]=r; ++count; i=r.end;
+  }
+  if (!count || count>j->region_budget || 1+count*3>65535-j->cp_count) goto done;
+
+  char desc[259];
+  memcpy(desc,m->desc,f->argc+1);
+  memcpy(desc+f->argc+1,"JJ)I",5);
+  unsigned sig=utf(j,desc);
+  append(&w.body,j->body.p,j->labels[0]);
+  size_t edge=0;
+  for (unsigned i=0;i<f->nb;) {
+    Region r=plan[i];
+    unsigned next=r.end?r.end:i+1;
+    unsigned begin=j->labels[i], end=next==f->nb?*try_end:j->labels[next];
+    w.labels[i]=(unsigned)w.body.n;
+    if (!r.end) {
+      unsigned at=begin;
+      while (edge<j->nfix && j->fix[edge].pos<end) {
+        Fixup fx=j->fix[edge++];
+        append(&w.body,j->body.p+at,fx.pos-at);
+        go_block(&w,fx.block);
+        at=fx.pos+5;
+      }
+      append(&w.body,j->body.p+at,end-at);
+    } else {
+      h.body.n=0;
+      append(&h.body,j->body.p+begin,end-begin);
+      op(&h,ICONST_0); op(&h,IRETURN);
+      if (r.second!=UINT_MAX) { op(&h,ICONST_0+1); op(&h,IRETURN); }
+      if (h.body.bad) { why="cannot allocate JVM outlined region"; goto done; }
+      while (edge<j->nfix && j->fix[edge].pos<end) {
+        Fixup fx=j->fix[edge++];
+        unsigned dst=fx.block==r.first ? end : fx.block==r.second ? end+2 : j->labels[fx.block];
+        patch_branch(&h.body,fx.pos-begin,dst-begin);
+      }
+      char name[40];
+      snprintf(name,sizeof name,"-air-region-%u",j->regions++);
+      unsigned id=utf(j,name), ref=member_ref(j,10,j->self,id,sig);
+      write_method(&h,members,0x180a,id,sig,code_attr,0,0,0,0);
+      for (unsigned a=0;a<f->argc;a++) local(&w,(unsigned)m->desc[a+1],j->args[a],0);
+      local(&w,J_LONG,j->frame_raw_slot,0);
+      local(&w,J_LONG,j->frame_low_slot,0);
+      ins2(&w,INVOKESTATIC,ref);
+      if (r.second==UINT_MAX) op(&w,POP);
+      else { ins2(&w,IFEQ,8); go_block(&w,r.second); }
+      go_block(&w,r.first);
+    }
+    i=next;
+  }
+  w.labels[f->nb]=(unsigned)w.body.n;
+  append(&w.body,j->body.p+*try_end,j->body.n-*try_end);
+  if (w.body.bad || j->cp.bad || members->bad) { why="JVM outlined method exceeds classfile limits"; goto done; }
+  for (size_t i=0;i<w.nfix;i++) patch_branch(&w.body,w.fix[i].pos,w.labels[w.fix[i].block]);
+  *handler=w.labels[f->nb]+(*handler-*try_end);
+  *try_end=w.labels[f->nb];
+  j->region_budget-=count;
+  if (j->max_stack<m->arg_slots+4) j->max_stack=m->arg_slots+4;
+  free(j->body.p); j->body=w.body; w.body.p=NULL;
+done:
+  free(w.labels); free(w.fix); free(w.body.p); free(h.body.p); free(plan); free(in);
+  return why;
+}
+
 static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const MethodRef *m,
                                   unsigned *error_line) {
   const AirFunction *f=j->f;
@@ -1191,10 +1364,19 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
       const AirValue *v=&f->v[i]; line=(unsigned)v->line;
       int emit=1;
       if (!has_result(j,i)) j->slots[i]=UINT_MAX;
+      /* Rematerialize a frame address only for its single, adjacent scalar
+       * access. Multiple uses, derived pointers and call arguments keep a local. */
+      else if (v->op==AIR_FRAME_ADDR && i+1<b->end && life[i].last==i+1 &&
+               (f->v[i+1].op==AIR_LOAD || f->v[i+1].op==AIR_STORE) && f->v[i+1].a==i &&
+               v->imm+(unsigned)f->frame_size<=j->frame_size-((unsigned)f->v[i+1].aux&15u)) {
+        j->slots[i]=JVM_INLINE_FRAME; emit=0;
+      }
       else if (v->op==AIR_IMM) { j->slots[i]=JVM_INLINE_IMM; emit=0; }
       else if (v->op==AIR_ARG && (!air_int_width(v->type) || air_int_width(v->type)==64)) {
         j->slots[i]=j->args[v->imm]; emit=0;
       } else if (alias[i]) { j->slots[i]=j->var[v->imm]; emit=0; }
+      else if (i+1<b->end && life[i].last==i+1 && stack_consumer(j,i))
+        j->slots[i]=JVM_ON_STACK;
       else {
         int single=kind(v->type)==J_FLOAT;
         unsigned *pool=single?free_one:free_two, *count=single?&nfree_one:&nfree_two;
@@ -1234,10 +1416,11 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     free_frame(j); op(j,ATHROW);
   }
   if (j->body.bad || j->cp.bad) { why="JVM method or constant pool exceeds classfile limits, or allocation failed"; goto done; }
-  for (size_t i=0;i<j->nfix;i++) {
-    unsigned pos=j->fix[i].pos, target=j->labels[j->fix[i].block];
-    uint32_t delta=(uint32_t)target-(uint32_t)pos;
-    for (unsigned n=0;n<4;n++) j->body.p[pos+1+n]=(uint8_t)(delta>>(24-8*n));
+  for (size_t i=0;i<j->nfix;i++)
+    patch_branch(&j->body,j->fix[i].pos,j->labels[j->fix[i].block]);
+  if (framed) {
+    why=outline_framed(j,members,code_attr,m,&try_end,&handler);
+    if (why) goto done;
   }
   write_method(j,members,0x0809,m->name,m->sig,code_attr,(unsigned)framed,
                try_start,try_end,handler);
@@ -1404,6 +1587,7 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
   if (nmethods+init+chunks>65535 || j.cp.bad) {
     why="JVM class exceeds member or constant pool limits"; goto done;
   }
+  j.region_budget=65535-(unsigned)nmethods-init-chunks;
   for (size_t i=0;i<ninitializers;i++) {
     unsigned index=initializers[i];
     if (index>=nmethods) { why="invalid JVM module initializer method index"; goto done; }
@@ -1444,7 +1628,7 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
     u2(&file,0x000a); /* ACC_PRIVATE | ACC_STATIC */
     u2(&file,g[i].name); u2(&file,long_sig); u2(&file,0);
   }
-  u2(&file,(unsigned)nmethods+init+chunks);
+  u2(&file,(unsigned)nmethods+init+chunks+j.regions);
   append(&file,members.p,members.n); u2(&file,0); /* no class attributes */
   if (file.bad) { why="cannot allocate JVM classfile"; goto done; }
   out->bytes=file.p; out->size=file.n; file.p=NULL;
