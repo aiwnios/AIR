@@ -19,6 +19,17 @@ def fixture(directory, class_name, type_name, suffix, write):
     return path
 
 
+def mixed_access():
+    # One method exercises every typed helper, including both FP descriptors.
+    types = ("s8", "u8", "s16", "u16", "s32", "u32", "s64", "u64", "f32", "f64")
+    lines = ["fn apply u64 u64 %src u64 %dst"]
+    lines.extend(f"    .reg .{t} %{t};" for t in types)
+    for t in types:
+        lines.extend([f"    ld.{t} %{t}, %src;", f"    st.{t} %dst, %{t};",
+                      "    add.u64 %dst, %dst, 8;"])
+    return "\n".join(lines + ["    ret %u64;", ""])
+
+
 def verify(opts, directory):
     def run(*cmd, check=True):
         return subprocess.run([str(s) for s in cmd], cwd=directory, check=check, timeout=60)
@@ -42,6 +53,14 @@ def verify(opts, directory):
         result = run(opts.airc, "emit", target, src, cls, check=ok)
         if not ok and (result.returncode <= 0 or cls.exists()):
             raise AssertionError(f"{name}: expected rejection without a class file")
+
+    emit_class("MixedAccess", mixed_access())
+    image = (directory / "MixedAccess.class").read_bytes()
+    for method in ("loadI8", "loadU8", "loadI16", "loadU16", "loadI32", "loadU32",
+                   "load64", "loadF32", "loadF64", "store8", "store16", "store32",
+                   "store64", "storeF32", "storeF64"):
+        if method.encode("ascii") not in image:
+            raise AssertionError(f"Missing typed memory helper: {method}")
 
     copy = "fn apply u64 u64 %dst u64 %src\n    memcpy.u64 %dst, %src, {n};\n    ret %dst;\n"
     fill = ("fn apply u64 u64 %dst\n"

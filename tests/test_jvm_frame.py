@@ -95,7 +95,9 @@ def outlined_frame():
                      f"{n+1} = imm i64 0 0 0 0 1"])
         addr = n
         n += 2
-        for _ in range(24):
+        # Keep the fixture above the 8k outlining threshold even with typed
+        # loads/stores and stack forwarding.
+        for _ in range(40):
             code.extend([f"{n} = load i64 {addr} 0 0 8 0",
                          f"{n+1} = add i64 {n} {addr+1} 0 0 0",
                          f"{n+2} = store u64 {addr} {n+1} 0 8 0"])

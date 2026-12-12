@@ -7,8 +7,8 @@ class JvmFrameOracle {
                 .count();
         if (helpers < 2) throw new AssertionError("large frame not outlined");
         for (int i = 0; i < 100; ++i) {
-            if (FrameRegions.calc(1, 0) != 114 || FrameRegions.calc(0, 1) != 522 ||
-                FrameRegions.calc(0, 2) != 345)
+            if (FrameRegions.calc(1, 0) != 42 + 3 * 40 || FrameRegions.calc(0, 1) != 42 + 20 * 40 ||
+                FrameRegions.calc(0, 2) != (42 + 13 * 40) / 2 + 7 * 40)
                 throw new AssertionError("incorrect region exit or shared frame");
             try {
                 FrameRegions.calc(0, 0);

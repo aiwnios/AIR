@@ -107,46 +107,92 @@ public final class NativeMemory {
         for(int i=0;i<count;i++) MEMORY.putByte(pointer+i,source[i]);
     }
 
-    /** Load an integer or raw floating-point bits in native byte order. */
-    public static long load(long addr, int mode) {
-        int width = checkedWidth(mode, false);
+    // Typed entry points for emitted code. Unsafe's typed accesses require
+    // alignment; the slow paths touch only the requested bytes, in native order.
+    private static long loadUnaligned(long addr, int width) {
+        long bits = 0;
+        for (int i = 0; i < width; ++i)
+            bits |= Byte.toUnsignedLong(MEMORY.getByte(addr + i)) << shift(i, width);
+        return bits;
+    }
+
+    private static void storeUnaligned(long addr, long bits, int width) {
+        for (int i = 0; i < width; ++i)
+            MEMORY.putByte(addr + i, (byte) (bits >>> shift(i, width)));
+    }
+
+    public static long loadI8(long addr) {
         requireAddress(addr);
-        long bits;
-        if ((addr & (width - 1)) == 0) {
-            switch (width) {
-                case 1: bits = Byte.toUnsignedLong(MEMORY.getByte(addr)); break;
-                case 2: bits = Short.toUnsignedLong(MEMORY.getShort(addr)); break;
-                case 4: bits = Integer.toUnsignedLong(MEMORY.getInt(addr)); break;
-                case 8: bits = MEMORY.getLong(addr); break;
-                default: throw new AssertionError(width);
-            }
-        } else {
-            // Unsafe's typed accesses need native alignment. Assemble bytes
-            // explicitly for ordinary unaligned loads.
-            bits = 0;
-            for (int i = 0; i < width; ++i) {
-                bits |= Byte.toUnsignedLong(MEMORY.getByte(addr + i)) << shift(i, width);
-            }
+        return MEMORY.getByte(addr);
+    }
+
+    public static long loadI16(long addr) {
+        requireAddress(addr);
+        return (addr & 1) == 0 ? MEMORY.getShort(addr) : (short) loadUnaligned(addr, 2);
+    }
+
+    public static long loadI32(long addr) {
+        requireAddress(addr);
+        return (addr & 3) == 0 ? MEMORY.getInt(addr) : (int) loadUnaligned(addr, 4);
+    }
+
+    public static long load64(long addr) {
+        requireAddress(addr);
+        return (addr & 7) == 0 ? MEMORY.getLong(addr) : loadUnaligned(addr, 8);
+    }
+
+    public static long loadU8(long addr) { return loadI8(addr) & 0xffL; }
+    public static long loadU16(long addr) { return loadI16(addr) & 0xffffL; }
+    public static long loadU32(long addr) { return loadI32(addr) & 0xffffffffL; }
+    public static float loadF32(long addr) { return Float.intBitsToFloat((int) loadI32(addr)); }
+    public static double loadF64(long addr) { return Double.longBitsToDouble(load64(addr)); }
+
+    public static void store8(long addr, long bits) {
+        requireAddress(addr);
+        MEMORY.putByte(addr, (byte) bits);
+    }
+
+    public static void store16(long addr, long bits) {
+        requireAddress(addr);
+        if ((addr & 1) == 0) MEMORY.putShort(addr, (short) bits);
+        else storeUnaligned(addr, bits, 2);
+    }
+
+    public static void store32(long addr, long bits) {
+        requireAddress(addr);
+        if ((addr & 3) == 0) MEMORY.putInt(addr, (int) bits);
+        else storeUnaligned(addr, bits, 4);
+    }
+
+    public static void store64(long addr, long bits) {
+        requireAddress(addr);
+        if ((addr & 7) == 0) MEMORY.putLong(addr, bits);
+        else storeUnaligned(addr, bits, 8);
+    }
+
+    public static void storeF32(long addr, float value) { store32(addr, Float.floatToRawIntBits(value)); }
+    public static void storeF64(long addr, double value) { store64(addr, Double.doubleToRawLongBits(value)); }
+
+    /** Generic ABI for existing classes and callers with a dynamic mode. */
+    public static long load(long addr, int mode) {
+        boolean signed = (mode & SIGNED) != 0;
+        switch (checkedWidth(mode, false)) {
+            case 1: return signed ? loadI8(addr) : loadU8(addr);
+            case 2: return signed ? loadI16(addr) : loadU16(addr);
+            case 4: return signed ? loadI32(addr) : loadU32(addr);
+            case 8: return load64(addr);
+            default: throw new AssertionError();
         }
-        int shift = 64 - 8 * width;
-        return (mode & SIGNED) != 0 ? (bits << shift) >> shift : bits;
     }
 
     /** Store the low width bytes in native order. Floats arrive as raw bits. */
     public static void store(long addr, long bits, int mode) {
-        int width = checkedWidth(mode, true);
-        requireAddress(addr);
-        if ((addr & (width - 1)) == 0) {
-            switch (width) {
-                case 1: MEMORY.putByte(addr, (byte) bits); return;
-                case 2: MEMORY.putShort(addr, (short) bits); return;
-                case 4: MEMORY.putInt(addr, (int) bits); return;
-                case 8: MEMORY.putLong(addr, bits); return;
-                default: throw new AssertionError(width);
-            }
-        }
-        for (int i = 0; i < width; ++i) {
-            MEMORY.putByte(addr + i, (byte) (bits >>> shift(i, width)));
+        switch (checkedWidth(mode, true)) {
+            case 1: store8(addr, bits); return;
+            case 2: store16(addr, bits); return;
+            case 4: store32(addr, bits); return;
+            case 8: store64(addr, bits); return;
+            default: throw new AssertionError();
         }
     }
 

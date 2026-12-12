@@ -120,10 +120,33 @@ class JvmUnsafeOracle {
         }
     }
 
+    private static void mixedAccess(long mem) {
+        int[] widths = {1, 1, 2, 2, 4, 4, 8, 8, 4, 8};
+        for (int i = 0; i < 8; i++) {
+            long src = mem + 8 + i, dst = mem + 24 + i;
+            // Finite as float or double in native byte order.
+            putBytes(src, 0x8899aabbccddeeffL, 8);
+            NativeMemory.setSmall(dst, 0x55, 80);
+            expect(MixedAccess.apply(src, dst), 0x8899aabbccddeeffL);
+            for (int n = 0; n < widths.length; n++) for (int b = 0; b < 8; b++)
+                expect(NativeMemory.load(dst + 8*n + b, 1),
+                       b < widths[n] ? NativeMemory.load(src + b, 1) : 0x55);
+        }
+        try {
+            MixedAccess.apply(0, mem + 16);
+            throw new AssertionError("null load accepted");
+        } catch (IllegalArgumentException expected) { ++checks; }
+        try {
+            MixedAccess.apply(mem + 8, 0);
+            throw new AssertionError("null store accepted");
+        } catch (IllegalArgumentException expected) { ++checks; }
+    }
+
     public static void main(String[] args) throws Throwable {
         bulk();
         long mem = NativeMemory.allocate(128);
         try {
+            mixedAccess(mem);
             Random rng = new Random(619224L);
             for (int i = 0; i < 2048; ++i) {
                 int offset = i % 8;

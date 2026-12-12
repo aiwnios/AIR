@@ -56,7 +56,9 @@ static void u4(Bytes *b, uint32_t v) { u2(b,v>>16); u2(b,v); }
 static unsigned kind(AirType t) { return t==AIR_F32 ? J_FLOAT : t==AIR_F64 ? J_DOUBLE : J_LONG; }
 
 typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
-               F_BITS, D_BITS, TRAP_INIT, DIV_INIT, MEM_LOAD, MEM_STORE,
+               F_BITS, D_BITS, TRAP_INIT, DIV_INIT,
+               LOAD_I8, LOAD_U8, LOAD_I16, LOAD_U16, LOAD_I32, LOAD_U32, LOAD_64,
+               LOAD_F32, LOAD_F64, STORE_8, STORE_16, STORE_32, STORE_64, STORE_F32, STORE_F64,
                FRAME_ALLOC, FRAME_FREE, MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
                MEM_BITOP, FRAME_BITOP, FRAME_FAIL, NATIVE_CALL, MANAGED_CALL,
                SEGMENT_LOAD, MODULE_BLOB, PACK_FRAME_ARGS, HELPER_COUNT } Helper;
@@ -74,8 +76,21 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [DIV_INIT]={"java/lang/ArithmeticException","<init>","()V"},
   [MODULE_BLOB]={"air/runtime/ModuleBlobs","address","(Ljava/lang/Class;ILjava/lang/String;I)J"},
   [SEGMENT_LOAD]={"air/runtime/TaskContext","load","(IJ)J"},
-  [MEM_LOAD]={"air/runtime/NativeMemory","load","(JI)J"},
-  [MEM_STORE]={"air/runtime/NativeMemory","store","(JJI)V"},
+  [LOAD_I8]={"air/runtime/NativeMemory","loadI8","(J)J"},
+  [LOAD_U8]={"air/runtime/NativeMemory","loadU8","(J)J"},
+  [LOAD_I16]={"air/runtime/NativeMemory","loadI16","(J)J"},
+  [LOAD_U16]={"air/runtime/NativeMemory","loadU16","(J)J"},
+  [LOAD_I32]={"air/runtime/NativeMemory","loadI32","(J)J"},
+  [LOAD_U32]={"air/runtime/NativeMemory","loadU32","(J)J"},
+  [LOAD_64]={"air/runtime/NativeMemory","load64","(J)J"},
+  [LOAD_F32]={"air/runtime/NativeMemory","loadF32","(J)F"},
+  [LOAD_F64]={"air/runtime/NativeMemory","loadF64","(J)D"},
+  [STORE_8]={"air/runtime/NativeMemory","store8","(JJ)V"},
+  [STORE_16]={"air/runtime/NativeMemory","store16","(JJ)V"},
+  [STORE_32]={"air/runtime/NativeMemory","store32","(JJ)V"},
+  [STORE_64]={"air/runtime/NativeMemory","store64","(JJ)V"},
+  [STORE_F32]={"air/runtime/NativeMemory","storeF32","(JF)V"},
+  [STORE_F64]={"air/runtime/NativeMemory","storeF64","(JD)V"},
   [FRAME_ALLOC]={"air/runtime/NativeMemory","allocateFrame","(JJ)J"},
   [FRAME_FREE]={"air/runtime/NativeMemory","freeFrame","(J)V"},
   [MEM_COPY]={"air/runtime/NativeMemory","copySmall","(JJI)V"},
@@ -318,14 +333,21 @@ static void float_to_unsigned(Jvm *j,unsigned a) {
   here(j,end); here(j,end2);
 }
 
-/* The runtime uses AIR aux verbatim: byte count in the low nibble, sign
- * extension (loads only) in bit 4, and raw floating-point bits in bit 5.
- * Floating conversion is bit reinterpretation here, not in the runtime. */
-static int native_mode_valid(unsigned mode,unsigned value_kind,int store) {
-  if (value_kind==J_FLOAT) return mode==(32|4);
-  if (value_kind==J_DOUBLE) return mode==(32|8);
-  unsigned width=mode&15u;
-  return !(mode&~(store?15u:31u)) && (width==1 || width==2 || width==4 || width==8);
+/* Width, sign extension and carrier are known at emission time. Keep invalid
+ * modes out of the bytecode rather than passing a mode to every memory call. */
+static Helper memory_helper(unsigned mode,unsigned value_kind,int store) {
+  if (value_kind==J_FLOAT)
+    return mode==(32|4) ? (store ? STORE_F32 : LOAD_F32) : HELPER_COUNT;
+  if (value_kind==J_DOUBLE)
+    return mode==(32|8) ? (store ? STORE_F64 : LOAD_F64) : HELPER_COUNT;
+  if (mode & ~(store ? 15u : 31u)) return HELPER_COUNT;
+  switch (mode & 15u) {
+  case 1: return store ? STORE_8 : (mode&16) ? LOAD_I8 : LOAD_U8;
+  case 2: return store ? STORE_16 : (mode&16) ? LOAD_I16 : LOAD_U16;
+  case 4: return store ? STORE_32 : (mode&16) ? LOAD_I32 : LOAD_U32;
+  case 8: return store ? STORE_64 : LOAD_64;
+  default: return HELPER_COUNT;
+  }
 }
 /* Keep the signature and the FFM downcall bounded. J means a native
  * 64-bit integer carrier, not a dereferenced pointer or Java reference. The
@@ -673,20 +695,14 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id,unsigned *bra
     unsigned mode=(unsigned)v->aux;
     if (air_int_width(f->v[a].type)!=64)
       return "JVM native memory address must be a 64-bit integer";
-    if (!native_mode_valid(mode,store?bk:tk,store))
+    Helper helper=memory_helper(mode,store?bk:tk,store);
+    if (helper==HELPER_COUNT)
       return "invalid JVM native memory width, flags, or value type";
     if (j->frame_ref && j->frame_ref[a]) frame_access(j,a,mode&15);
     get(j,a);
-    if (store) {
-      get(j,b);
-      if (bk==J_FLOAT) { invoke(j,F_BITS); op(j,I2L); extend(j,32,0); }
-      else if (bk==J_DOUBLE) invoke(j,D_BITS);
-    }
-    op(j,BIPUSH); op(j,mode);
-    invoke(j,store?MEM_STORE:MEM_LOAD);
+    if (store) get(j,b);
+    invoke(j,helper);
     if (store) return NULL;
-    if (tk==J_FLOAT) { op(j,L2I); invoke(j,F_FROM_BITS); }
-    else if (tk==J_DOUBLE) invoke(j,D_FROM_BITS);
     break;
   }
   case AIR_BITCAST_I2F:
