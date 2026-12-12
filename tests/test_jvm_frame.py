@@ -117,7 +117,60 @@ def outlined_frame():
     return "\n".join(code) + "\n"
 
 
+def slot_regions(keep_live=False):
+    """Four loop bodies with switch entries, mixed locals and a shared frame."""
+    code = ["fn calc i64 i64 i64", "frame 32 0 0", "slot i64", "slot f32",
+            "slot f64", "slot i64", "switchcase -1 19", "switchcase 0 2",
+            "switchrange 1 4 6", "switchcase 5 10", "switchmap 0 4 14", "block 0",
+            "0 = frame_addr i64 0 0 0 0 -29", "1 = imm i64 0 0 0 0 42",
+            "2 = store u64 0 1 0 8 0", "3 = arg i64 0 0 0 0 1",
+            "4 = vset i64 3 0 0 0 3", "next", "block 1",
+            "5 = arg i64 0 0 0 0 0", "switch 5 0"]
+    n = 6
+    for start in range(2, 18, 4):
+        code.extend([f"block {start}", f"{n} = imm i64 0 0 0 0 2",
+                     f"{n+1} = vset i64 {n} 0 0 0 0",
+                     f"{n+2} = imm f32 0 0 0 0 1065353216",
+                     f"{n+3} = vset f32 {n+2} 0 0 0 1",
+                     f"{n+4} = imm f64 0 0 0 0 4611686018427387904",
+                     f"{n+5} = vset f64 {n+4} 0 0 0 2", "next",
+                     f"block {start+1}", f"{n+6} = frame_addr i64 0 0 0 0 -29",
+                     f"{n+7} = imm i64 0 0 0 0 1"])
+        addr = n + 6
+        n += 8
+        for _ in range(180):
+            code.extend([f"{n} = load i64 {addr} 0 0 8 0",
+                         f"{n+1} = add i64 {n} {addr+1} 0 0 0",
+                         f"{n+2} = store u64 {addr} {n+1} 0 8 0"])
+            n += 3
+        code.extend(["next", f"block {start+2}", f"{n} = vget f32 0 0 0 0 1",
+                     f"{n+1} = vget f64 0 0 0 0 2",
+                     f"{n+2} = f2i i64 {n} 0 0 0 0", f"{n+3} = f2i i64 {n+1} 0 0 0 0",
+                     f"{n+4} = add i64 {n+2} {n+3} 0 0 0",
+                     f"{n+5} = frame_addr i64 0 0 0 0 -29",
+                     f"{n+6} = load i64 {n+5} 0 0 8 0",
+                     f"{n+7} = add i64 {n+6} {n+4} 0 0 0",
+                     f"{n+8} = store u64 {n+5} {n+7} 0 8 0",
+                     f"{n+9} = vget i64 0 0 0 0 0", f"{n+10} = imm i64 0 0 0 0 1",
+                     f"{n+11} = sub i64 {n+9} {n+10} 0 0 0",
+                     f"{n+12} = vset i64 {n+11} 0 0 0 0", f"jnz {n+11} {start+1}",
+                     f"block {start+3}", "next"])
+        n += 13
+    code.extend(["block 18", f"{n} = frame_addr i64 0 0 0 0 -29",
+                 f"{n+1} = load i64 {n} 0 0 8 0"])
+    if keep_live:
+        code.extend([f"{n+2} = vget i64 0 0 0 0 3", f"{n+3} = add i64 {n+1} {n+2} 0 0 0",
+                     f"ret {n+3}"])
+        n += 2
+    else:
+        code.append(f"ret {n+1}")
+    code.extend(["block 19", f"{n+2} = vget i64 0 0 0 0 3", f"ret {n+2}"])
+    return "\n".join(code) + "\n"
+
+
 def verify(opts, work):
+    emit(opts, work, "SlotRegions", slot_regions())
+    emit(opts, work, "CrossRegionLive", slot_regions(keep_live=True))
     emit(opts, work, "FrameRegions", outlined_frame())
     emit(opts, work, "FrameLoop", LOOP)
     emit(opts, work, "FrameMixed", MIXED)

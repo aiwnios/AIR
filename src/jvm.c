@@ -1264,15 +1264,86 @@ static unsigned link_branches(Bytes *body,Fixup *fix,size_t count) {
 }
 
 typedef struct { unsigned end, first, second; } Region;
-typedef struct { unsigned low, high; } Incoming;
+typedef struct {
+  unsigned low, high;
+  int in_loop;
+  uint64_t use, def, live;
+} Incoming;
 
-/* AIR SSA temporaries never outlive a block. Without VGET, only immutable
- * arguments and the allocated frame cross block boundaries. Select a whole
- * region with one entry and at most two exits, never an arbitrary byte cut.
- * Bound the search even for very large runs of empty blocks. */
+static void incoming_edge(Incoming *in,unsigned from,unsigned to) {
+  if (in[to].low>from) in[to].low=from;
+  in[to].high=from; /* visited in block order */
+}
+
+/* A helper receives the original parameters and borrowed frame only. Its JVM
+ * local slots are fresh, so neither its entry nor any successor may require
+ * a virtual variable from another region. Solve ordinary backward liveness;
+ * use the unoutlined method if the local or iteration budget runs out. */
+static int region_flow(const Jvm *j,Incoming *in) {
+  const AirFunction *f=j->f;
+  uint8_t *bit=f->nvars ? malloc(f->nvars) : NULL;
+  if (f->nvars && !bit) return 0;
+  unsigned vars=0;
+  for (unsigned i=0;i<f->nvars;i++) if (j->var[i]!=UINT_MAX) {
+    if (vars==64) { free(bit); return 0; }
+    bit[i]=(uint8_t)vars++;
+  }
+  for (unsigned i=0;i<f->nb;i++) in[i].low=UINT_MAX;
+  for (unsigned i=0;i<f->nb;i++) {
+    const AirBlock *b=&f->block[i];
+    if (b->exit==AIR_JMP || b->exit==AIR_JNZ) incoming_edge(in,i,b->target);
+    else if (b->exit==AIR_SWITCH) {
+      /* Dispatch stays in the caller. Include all edges so no switch case
+       * or default can enter the middle of an outlined region. */
+      const AirSwitch *sw=&f->switches[b->target];
+      incoming_edge(in,i,sw->default_block);
+      for (unsigned k=0;k<sw->count;k++)
+        incoming_edge(in,i,f->switch_cases[sw->start+k].block);
+    }
+    for (unsigned k=b->start;k<b->end;k++) {
+      const AirValue *v=&f->v[k];
+      if ((v->op!=AIR_VGET && v->op!=AIR_VSET) || j->var[v->imm]==UINT_MAX) continue;
+      uint64_t mask=UINT64_C(1)<<bit[v->imm];
+      if (v->op==AIR_VSET) in[i].def|=mask;
+      else in[i].use|=mask&~in[i].def;
+    }
+  }
+  free(bit);
+  /* Preserve whole backward-edge intervals, even for overlapping loops.
+   * The header itself is a legal entry, not a cut through the loop. */
+  unsigned last=0;
+  for (unsigned i=0;i<f->nb;i++) {
+    in[i].in_loop=i!=0 && i<=last;
+    if (in[i].high>last) last=in[i].high;
+  }
+  if (!vars) return 1;
+  for (unsigned pass=0;pass<64;pass++) {
+    int changed=0;
+    for (unsigned i=f->nb;i--;) {
+      const AirBlock *b=&f->block[i];
+      uint64_t out=0;
+      if (b->exit==AIR_NEXT || b->exit==AIR_JNZ) out=in[i+1].live;
+      if (b->exit==AIR_JMP || b->exit==AIR_JNZ) out|=in[b->target].live;
+      else if (b->exit==AIR_SWITCH) {
+        const AirSwitch *sw=&f->switches[b->target];
+        out=in[sw->default_block].live;
+        for (unsigned k=0;k<sw->count;k++) out|=in[f->switch_cases[sw->start+k].block].live;
+      }
+      uint64_t live=in[i].use | (out & ~in[i].def);
+      if (live!=in[i].live) { in[i].live=live; changed=1; }
+    }
+    if (!changed) return 1;
+  }
+  return 0;
+}
+
+/* AIR SSA temporaries never outlive a block. Select a whole region with
+ * one entry and at most two exits, never an arbitrary byte cut. Bound the
+ * search even for very large runs of empty blocks. */
 static Region find_region(const Jvm *j,const Incoming *in,unsigned start) {
   const AirFunction *f=j->f;
   Region best={0};
+  if (in[start].live || in[start].in_loop) return best;
   unsigned required=start;
   for (unsigned end=start+1;end<f->nb && end-start<=128;end++) {
     unsigned last=end-1;
@@ -1284,7 +1355,7 @@ static Region find_region(const Jvm *j,const Incoming *in,unsigned start) {
       if (in[last].low<start) break;
       if (required<in[last].high) required=in[last].high;
     }
-    if (size<640 || required>=end) continue;
+    if (size<640 || required>=end || in[end].in_loop) continue;
     unsigned a=exit==AIR_JMP?f->block[last].target:end,b=UINT_MAX;
     if (a>=start && a<end) a=UINT_MAX;
     unsigned k;
@@ -1297,7 +1368,8 @@ static Region find_region(const Jvm *j,const Incoming *in,unsigned start) {
       else if (b==UINT_MAX) b=t;
       else break;
     }
-    if (k==end && a!=UINT_MAX) best=(Region){end,a,b};
+    if (k==end && a!=UINT_MAX && !in[a].live && (b==UINT_MAX || !in[b].live))
+      best=(Region){end,a,b};
   }
   return best;
 }
@@ -1310,8 +1382,6 @@ static const char *outline_framed(Jvm *j,Bytes *members,unsigned code_attr,const
                                   unsigned *try_end,unsigned *handler) {
   const AirFunction *f=j->f;
   if (j->body.n<=8000 || m->arg_slots>251 || f->nb<2) return NULL;
-  for (unsigned i=0;i<f->nvars;i++) if (j->var[i]!=UINT_MAX) return NULL;
-  for (unsigned i=0;i<f->nb;i++) if (f->block[i].exit==AIR_SWITCH) return NULL;
 
   Incoming *in=calloc(f->nb,sizeof *in);
   Region *plan=calloc(f->nb,sizeof *plan);
@@ -1320,15 +1390,7 @@ static const char *outline_framed(Jvm *j,Bytes *members,unsigned code_attr,const
   w.labels=calloc(f->nb+1,sizeof *w.labels);
   const char *why=NULL;
   if (!in || !plan || !w.labels) goto done; /* optional optimization */
-  for (unsigned i=0;i<f->nb;i++) in[i].low=UINT_MAX;
-  for (unsigned i=0;i<f->nb;i++) {
-    const AirBlock *b=&f->block[i];
-    if (b->exit==AIR_JMP || b->exit==AIR_JNZ) {
-      Incoming *edge=&in[b->target];
-      if (edge->low>i) edge->low=i;
-      edge->high=i;
-    }
-  }
+  if (!region_flow(j,in)) goto done;
   unsigned count=0;
   for (unsigned i=0;i<f->nb;) {
     Region r=find_region(j,in,i);

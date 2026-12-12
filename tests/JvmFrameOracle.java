@@ -6,6 +6,18 @@ class JvmFrameOracle {
                 .filter(m -> m.isSynthetic() && java.lang.reflect.Modifier.isPrivate(m.getModifiers()))
                 .count();
         if (helpers < 2) throw new AssertionError("large frame not outlined");
+        if (SlotRegions.class.getDeclaredMethods().length < 5)
+            throw new AssertionError("switch entries or locally defined slots prevented outlining");
+        if (CrossRegionLive.class.getDeclaredMethods().length != 1)
+            throw new AssertionError("a region crossed a live virtual variable");
+        for (long key : new long[]{-1, 0, 1, 4, 5, 6, 0x100000000L, Long.MIN_VALUE}) {
+            long groups = key == 0 ? 4 : key >= 1 && key <= 4 ? 3 : key == 5 ? 2 : 1;
+            long value = 42 + groups * 2 * (180 + 1 + 2);
+            long extra = key ^ 0x335579abL;
+            if (SlotRegions.calc(key, extra) != (key == -1 ? extra : value) ||
+                CrossRegionLive.calc(key, extra) != (key == -1 ? extra : value + extra))
+                throw new AssertionError("incorrect switch, live variable, or loop exit: " + key);
+        }
         for (int i = 0; i < 100; ++i) {
             if (FrameRegions.calc(1, 0) != 42 + 3 * 40 || FrameRegions.calc(0, 1) != 42 + 20 * 40 ||
                 FrameRegions.calc(0, 2) != (42 + 13 * 40) / 2 + 7 * 40)
