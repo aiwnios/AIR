@@ -73,6 +73,8 @@ audio-sample clipper, a switch, and a call through a C function pointer.
 
 ### Call an AIR function from Java
 
+[Backend guide: C and JVM emitters, memory profiles, and current limits](docs/jvm-backend.md).
+
 `airc emit jvm` writes a real `.class` file directly, without running
 `javac`. The output basename names a class in the default package; the
 AIR function name becomes its public static method. For example, compile

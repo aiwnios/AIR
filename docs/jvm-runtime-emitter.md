@@ -23,7 +23,6 @@ block-local SSA id; the emitter checks target and arity before encoding
 an `invokestatic`. Neither the JVM nor a native symbol table participates
 in resolving those links.
 
-
 To emit `LOAD` and `STORE`, opt in by passing an embedding-provided
 `ClassDesc` to `emitModule`. Its public static `load(long,int):long` and
 `store(long,long,int):void` methods implement the chosen guest memory model,
@@ -31,7 +30,6 @@ including bounds/lifetime checks. A memory operation without a binding is an
 emission error. Its immediate encodes 1, 2, 4 or 8 bytes, plus optional bit
 0x10 to request a signed load; stores take an address and bits and publish no
 SSA result. No native pointer access is intrinsic to emitted classes.
-
 
 For explicitly bound JVM function imports, supply an owner `ClassDesc` and
 the import slots (function signatures with no bodies) to `emitModule`.
@@ -42,7 +40,6 @@ generated caller loads its handle from per-class constant data and uses
 The embedder must validate the handles' exact types against the supplied
 signatures before publication. No process-wide registry or native lookup
 is created.
-
 
 A `Function` optionally carries distinct `I64` or `F64` result, argument,
 and local types. Calls use the resulting Java `long`/`double` descriptor,
@@ -59,7 +56,6 @@ must be 8 (bytes); the address operand is I64, and the loaded or stored
 value is F64. This keeps F64 memory arithmetic typed all the way through
 the emitted bytecode and lets the embedding apply the same bounds/lifetime
 policy as word loads and stores.
-
 
 Narrow integers can use a Java `long` carrier with explicitly requested
 `SEXT` and `ZEXT` from 1, 2, or 4 bytes. Use `UDIV`, `UMOD` and
