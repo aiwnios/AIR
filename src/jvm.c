@@ -113,6 +113,7 @@ typedef struct {
 typedef struct { unsigned name, ref; } GlobalRef;
 typedef struct {
   Bytes cp, body;
+  const char *checked_memory; /* Memory helper owner, NULL for ordinary classes. */
   unsigned cp_count, method[HELPER_COUNT], owner[HELPER_COUNT];
   unsigned *slots, *var, *labels, args[255];
   unsigned *call_binding, *global_binding, *address_binding, *blob_binding;
@@ -169,7 +170,9 @@ static unsigned member_ref(Jvm *j,unsigned tag,unsigned owner,unsigned name,unsi
 }
 static unsigned method(Jvm *j,Helper h) {
   if (!j->method[h]) {
-    j->owner[h]=cls(j,helpers[h].owner);
+    const char *owner=helpers[h].owner;
+    if (j->checked_memory && h>=LOAD_I8 && h<=FRAME_FREE) owner=j->checked_memory;
+    j->owner[h]=cls(j,owner);
     unsigned n=utf(j,helpers[h].name), d=utf(j,helpers[h].desc);
     j->method[h]=member_ref(j,10,j->owner[h],n,d);
   }
@@ -919,7 +922,7 @@ static const char *frame_validate(Jvm *j,unsigned *line) {
   return NULL;
 }
 
-static const char *validate_function(const AirFunction *f,int native_memory,int module,unsigned *line) {
+static const char *validate_function(const AirFunction *f,int native_memory,int module,int checked,unsigned *line) {
   if (!f || !f->block || (!f->v && f->nv) || (!f->vars && f->nvars) ||
       (!f->param_f64 && f->argc) || (!f->calls && f->ncalls) || (!f->call_args && f->ncall_args))
     return "invalid JVM compile inputs";
@@ -928,6 +931,10 @@ static const char *validate_function(const AirFunction *f,int native_memory,int 
     return "AIR function exceeds JVM limits";
   int has_context=0;
   for (unsigned i=0;i<f->nv;i++) {
+    /* Module mode already permits scalar loads/stores and explicit calls.
+     * Frame addresses are the only extra opcode required for checked code.
+     * Do not enable native-only helpers (atomics, segment loads, vectors). */
+    if (checked && f->v[i].op==AIR_FRAME_ADDR) continue;
     if (f->v[i].op==AIR_SEG_LOAD) has_context=1;
     const char *why=unsupported(f->v[i].op,native_memory,module);
     if (why) { *line=(unsigned)f->v[i].line; return why; }
@@ -1105,7 +1112,7 @@ static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size
         (arity>=3 && is_void_call(j,v->c))) return void_use;
     if (mem) {
       unsigned global=j->global_binding[v->a];
-      if (!global && !native_memory) return "JVM module raw memory requires native-memory opt-in";
+      if (!global && !native_memory && !j->checked_memory) return "JVM module raw memory requires native-memory opt-in";
       if (global && (v->op==AIR_LOAD ?
           ((v->aux!=8 && v->aux!=24) || air_int_width(v->type)!=64) :
           (v->aux!=8 || air_int_width(f->v[v->b].type)!=64)))
@@ -1679,7 +1686,8 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
                          const AirJvmGlobal *globals,size_t nglobals,const unsigned *initializers,
                          size_t ninitializers,const AirJvmImport *imports,size_t nimports,
                          const AirJvmBlob *blobs,size_t nblobs,
-                         int native_memory,int module,AirMachineCode *out,AirCompileError *error) {
+                         int native_memory,int module,const char *checked_memory,
+                         AirMachineCode *out,AirCompileError *error) {
   if (error) *error=(AirCompileError){0};
   if (!out || out->bytes || out->size || !methods || nmethods==0 || nmethods>65535 ||
       (!globals && nglobals) || nglobals>65535 || (!initializers && ninitializers) ||
@@ -1700,7 +1708,7 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
   }
   if (!identifier(class_name,1)) return air_compile_fail(error,"invalid JVM class name",0);
 
-  Jvm j={.cp={.limit=UINT32_MAX},.body={.limit=65535},.cp_count=1};
+  Jvm j={.checked_memory=checked_memory,.cp={.limit=UINT32_MAX},.body={.limit=65535},.cp_count=1};
   Bytes members={.limit=UINT32_MAX}, file={.limit=UINT32_MAX};
   const char *why=NULL; unsigned line=0, init=0, nonzero=0, chunks=0;
   size_t ntargets=nmethods+nimports;
@@ -1716,7 +1724,9 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
   for (size_t i=0;i<nmethods;i++) {
     names[i]=methods[i].name;
     if (!identifier(names[i],0)) { why="invalid JVM method name"; goto done; }
-    why=validate_function(methods[i].function,native_memory,module,&line);
+    why=validate_function(methods[i].function,native_memory,module,checked_memory!=NULL,&line);
+    if (!why && checked_memory && methods[i].nmanaged_calls)
+      why="checked JVM memory does not support indirect calls";
     if (!why) why=signature(&methods[i],&m[i],&line);
     if (why) goto done;
     m[i].name=utf(&j,names[i]);
@@ -1821,13 +1831,13 @@ done:
 int air_compile_jvm(const AirFunction *f,const char *class_name,const char *method_name,
                     AirMachineCode *out,AirCompileError *error) {
   AirJvmMethod m={.name=method_name,.function=f};
-  return compile_class(class_name,&m,1,NULL,0,NULL,0,NULL,0,NULL,0,0,0,out,error);
+  return compile_class(class_name,&m,1,NULL,0,NULL,0,NULL,0,NULL,0,0,0,NULL,out,error);
 }
 
 int air_compile_jvm_unsafe(const AirFunction *f,const char *class_name,const char *method_name,
                            AirMachineCode *out,AirCompileError *error) {
   AirJvmMethod m={.name=method_name,.function=f};
-  return compile_class(class_name,&m,1,NULL,0,NULL,0,NULL,0,NULL,0,1,0,out,error);
+  return compile_class(class_name,&m,1,NULL,0,NULL,0,NULL,0,NULL,0,1,0,NULL,out,error);
 }
 
 int air_compile_jvm_module(const char *class_name,
@@ -1835,7 +1845,7 @@ int air_compile_jvm_module(const char *class_name,
                            const AirJvmGlobal *globals,size_t nglobals,
                            int native_memory,AirMachineCode *out,AirCompileError *error) {
   return compile_class(class_name,methods,nmethods,globals,nglobals,NULL,0,NULL,0,NULL,0,
-                       native_memory,1,out,error);
+                       native_memory,1,NULL,out,error);
 }
 
 
@@ -1845,7 +1855,18 @@ int air_compile_jvm_module_init(const char *class_name,
                                 const unsigned *initializers,size_t ninitializers,
                                 int native_memory,AirMachineCode *out,AirCompileError *error) {
   return compile_class(class_name,methods,nmethods,globals,nglobals,initializers,ninitializers,
-                       NULL,0,NULL,0,native_memory,1,out,error);
+                       NULL,0,NULL,0,native_memory,1,NULL,out,error);
+}
+
+int air_compile_jvm_module_checked(const char *class_name,
+                                   const AirJvmMethod *methods,size_t nmethods,
+                                   const AirJvmImport *imports,size_t nimports,
+                                   const char *memory_class,AirMachineCode *out,AirCompileError *error) {
+  if (!identifier(memory_class,1) || !strcmp(memory_class,"air/runtime/NativeMemory") ||
+      (class_name && !strcmp(memory_class,class_name)))
+    return air_compile_fail(error,"invalid checked JVM memory provider",0);
+  return compile_class(class_name,methods,nmethods,NULL,0,NULL,0,imports,nimports,NULL,0,
+                       0,1,memory_class,out,error);
 }
 
 int air_compile_jvm_module_linked(const char *class_name,
@@ -1855,7 +1876,7 @@ int air_compile_jvm_module_linked(const char *class_name,
                                   const AirJvmImport *imports,size_t nimports,
                                   int native_memory,AirMachineCode *out,AirCompileError *error) {
   return compile_class(class_name,methods,nmethods,globals,nglobals,initializers,ninitializers,
-                       imports,nimports,NULL,0,native_memory,1,out,error);
+                       imports,nimports,NULL,0,native_memory,1,NULL,out,error);
 }
 
 int air_compile_jvm_module_with_data(const char *class_name,
@@ -1866,5 +1887,5 @@ int air_compile_jvm_module_with_data(const char *class_name,
                                      const AirJvmBlob *blobs,size_t nblobs,
                                      int native_memory,AirMachineCode *out,AirCompileError *error) {
   return compile_class(class_name,methods,nmethods,globals,nglobals,initializers,ninitializers,
-                       imports,nimports,blobs,nblobs,native_memory,1,out,error);
+                       imports,nimports,blobs,nblobs,native_memory,1,NULL,out,error);
 }

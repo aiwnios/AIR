@@ -78,6 +78,17 @@ typedef struct {
   uint64_t frame_borrow_args; /* Bit i permits a synchronous, bounds-checked borrow of word arg i. Never retain it. */
 } AirJvmImport;
 
+/* Checked scalar memory ABI. The embedder provides a trusted Java class that
+ * checks each access against the active guest before any dereference. The class
+ * implements loadI8/U8/I16/U16/I32/U32/64/F32/F64, store8/16/32/64/F32/F64,
+ * allocateFrame(size,padding) and freeFrame with the NativeMemory descriptors.
+ * No global/address/blob providers, indirect calls, packed argv, native segment
+ * accesses, atomics or bulk memory operations. Imports remain explicitly trusted. */
+int air_compile_jvm_module_checked(const char *class_name,
+                                   const AirJvmMethod *methods,size_t nmethods,
+                                   const AirJvmImport *imports,size_t nimports,
+                                   const char *memory_class,AirMachineCode *out,AirCompileError *error);
+
 /* Like air_compile_jvm_module_init, with explicitly trusted Java static
  * imports. Call binding indices first select local methods, then imports:
  * index nmethods+i names imports[i]. Initializers still select only local
