@@ -360,13 +360,15 @@ public final class AirWordClass {
                     case FLOAD, FSTORE -> {
                         if (memory == null || v.imm() != 8)
                             throw new IllegalArgumentException("Invalid or unbound AIR F64 memory operation");
+                        boolean liveMem = memory.descriptorString().endsWith("/LiveDataMemory;");
+                        ClassDesc target = liveMem ? ClassDesc.of("air.runtime.NativeMemory") : memory;
                         typed(code, types, v.a(), Type.I64, base);
                         if (v.op() == Op.FSTORE) {
                             typed(code, types, v.b(), Type.F64, base);
-                            code.invokestatic(memory, "storeF64", MethodTypeDesc.ofDescriptor("(JD)V"));
+                            code.invokestatic(target, "storeF64", MethodTypeDesc.ofDescriptor("(JD)V"));
                             continue;
                         }
-                        code.invokestatic(memory, "loadF64", MethodTypeDesc.ofDescriptor("(J)D"));
+                        code.invokestatic(target, "loadF64", MethodTypeDesc.ofDescriptor("(J)D"));
                         result = Type.F64;
                     }
                     case LOAD, STORE -> {
@@ -375,6 +377,8 @@ public final class AirWordClass {
                         if (memory == null || (width != 1 && width != 2 && width != 4 && width != 8)
                                 || (mode & ~(v.op() == Op.LOAD ? 31 : 15)) != 0)
                             throw new IllegalArgumentException("Invalid or unbound AIR memory operation");
+                        boolean liveMem = memory.descriptorString().endsWith("/LiveDataMemory;");
+                        ClassDesc nativeMem = ClassDesc.of("air.runtime.NativeMemory");
                         typed(code, types, v.a(), Type.I64, base);
                         if (v.op() == Op.STORE) {
                             typed(code, types, v.b(), Type.I64, base);
@@ -385,8 +389,8 @@ public final class AirWordClass {
                                 case 8 -> "store64";
                                 default -> null;
                             };
-                            if (storeName != null && memory.descriptorString().endsWith("/LiveDataMemory;"))
-                                code.invokestatic(memory, storeName, MethodTypeDesc.ofDescriptor("(JJ)V"));
+                            if (storeName != null && liveMem)
+                                code.invokestatic(nativeMem, storeName, MethodTypeDesc.ofDescriptor("(JJ)V"));
                             else
                                 code.ldc(mode).invokestatic(
                                         memory, "store", MethodTypeDesc.ofDescriptor("(JJI)V"));
@@ -402,8 +406,9 @@ public final class AirWordClass {
                             case 0x14 -> "loadI32";
                             default -> null;
                         };
-                        if (loadName != null && memory.descriptorString().endsWith("/LiveDataMemory;"))
-                            code.invokestatic(memory, loadName, MethodTypeDesc.ofDescriptor("(J)J"));
+                        if (loadName != null && liveMem)
+                            code.invokestatic(mode == 8 ? memory : nativeMem, loadName,
+                                    MethodTypeDesc.ofDescriptor("(J)J"));
                         else
                             code.ldc(mode).invokestatic(memory, "load", MethodTypeDesc.ofDescriptor("(JI)J"));
                     }
