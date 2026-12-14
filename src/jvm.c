@@ -527,6 +527,24 @@ static void free_frame(Jvm *j) {
  * of the private AIR frame. Offset is relative to frame_low, whose native
  * alignment includes frame_padding. Never move an ordinary guest address
  * into this namespace. Each shadow initially contains the original bytes. */
+static int shadow_const_i64(const AirFunction *f,unsigned id,uint64_t *out,unsigned depth) {
+  if (depth>=8 || id>=f->nv) return 0;
+  const AirValue *v=&f->v[id];
+  if (v->op==AIR_IMM) { *out=v->imm; return 1; }
+  if (v->op==AIR_COPY) return shadow_const_i64(f,v->a,out,depth+1);
+  if (v->op==AIR_ADD || v->op==AIR_SUB || v->op==AIR_MUL || v->op==AIR_SHL) {
+    uint64_t a=0, b=0;
+    if (!shadow_const_i64(f,v->a,&a,depth+1) || !shadow_const_i64(f,v->b,&b,depth+1))
+      return 0;
+    if (v->op==AIR_ADD) *out=a+b;
+    else if (v->op==AIR_SUB) *out=a-b;
+    else if (v->op==AIR_MUL) *out=a*b;
+    else *out=a<<(b&63u);
+    return 1;
+  }
+  return 0;
+}
+
 static int shadow_offset(const Jvm *j,unsigned address,uint64_t *offset) {
   const AirFunction *f=j->f;
   uint64_t delta=0;
@@ -539,12 +557,16 @@ static int shadow_offset(const Jvm *j,unsigned address,uint64_t *offset) {
     }
     if (v->op==AIR_COPY) { address=v->a; continue; }
     if (v->op!=AIR_ADD && v->op!=AIR_SUB) return 0;
-    unsigned src=v->a, cid=v->b;
-    if (v->op==AIR_ADD && f->v[v->a].op==AIR_IMM) {
-      src=v->b; cid=v->a;
+    unsigned src=v->a;
+    uint64_t cval=0;
+    if (shadow_const_i64(f,v->b,&cval,0)) {
+      src=v->a;
+    } else if (v->op==AIR_ADD && shadow_const_i64(f,v->a,&cval,0)) {
+      src=v->b;
+    } else {
+      return 0;
     }
-    if (f->v[cid].op!=AIR_IMM || air_int_width(f->v[cid].type)!=64) return 0;
-    delta+=v->op==AIR_ADD?f->v[cid].imm:0-f->v[cid].imm;
+    delta+=v->op==AIR_ADD?cval:0-cval;
     address=src;
   }
   return 0;
