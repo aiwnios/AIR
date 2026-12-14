@@ -10,15 +10,23 @@ public final class JvmAddressOracle {
         private static int bufferCalls;
         private static int cellCalls;
 
-        public static long buffer() { bufferCalls++; return base; }
-        public static long cell() { cellCalls++; return reloc; }
+        public static long buffer() {
+            bufferCalls++;
+            return base;
+        }
+
+        public static long cell() {
+            cellCalls++;
+            return reloc;
+        }
     }
 
     public static void main(String[] args) {
         try (StaticData owner = new StaticData(4096)) {
             long[] blocks = {owner.zeroed(64, 16), owner.zeroed(64, 16)};
             ByteBuffer[] oracle = {ByteBuffer.allocate(64), ByteBuffer.allocate(64)};
-            for (ByteBuffer b : oracle) b.order(ByteOrder.nativeOrder());
+            for (ByteBuffer b : oracle)
+                b.order(ByteOrder.nativeOrder());
             Provider.reloc = owner.cell(blocks[0]);
             Random r = new Random(0x895321);
             for (int i = 0; i < 2048; i++) {
@@ -41,10 +49,11 @@ public final class JvmAddressOracle {
                         throw new AssertionError("relocation or neighboring bytes");
                 }
             }
-            if (Addresses.separate() != 0xface87119L ||
-                Provider.bufferCalls != 2048 || Provider.cellCalls != 2048 * 64)
+            if (Addresses.separate() != 0xface87119L || Provider.bufferCalls != 2048
+                    || Provider.cellCalls != 2048 * 64)
                 throw new AssertionError("scalar/provider binding state");
         }
-        System.out.println("2,048 retargeted native address writes and 131,072 relocation-byte checks passed");
+        System.out.println(
+                "2,048 retargeted native address writes and 131,072 relocation-byte checks passed");
     }
 }

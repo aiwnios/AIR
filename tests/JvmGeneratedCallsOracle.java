@@ -23,7 +23,7 @@ class JvmGeneratedCallsOracle {
                     long a = 0x123456789abL + i;
                     long c = -0x56789abcd01L + i;
                     float b = (i - 1024) / 8.0f;
-                    double want = a % 1024 + (double)b * 2 - c % 256;
+                    double want = a % 1024 + (double) b * 2 - c % 256;
                     double got = NativeMix.apply(mix.address(), a, b, c);
                     if (Double.doubleToRawLongBits(got) != Double.doubleToRawLongBits(want))
                         throw new AssertionError(got + " vs " + want);
@@ -31,6 +31,7 @@ class JvmGeneratedCallsOracle {
             }
             reject(() -> NativeMix.apply(mix.address(), 7L, 2.5f, 3L));
         }
-        System.out.println("2048 generated AIR → JVM → FFM calls passed; calls without registration rejected");
+        System.out.println(
+                "2048 generated AIR → JVM → FFM calls passed; calls without registration rejected");
     }
 }

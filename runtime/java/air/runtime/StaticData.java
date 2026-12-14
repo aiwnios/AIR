@@ -30,7 +30,8 @@ public final class StaticData implements AutoCloseable {
 
     /** Bound live native bytes, including over-allocation for alignment. */
     public StaticData(long maxBytes) {
-        if (maxBytes <= 0) throw new IllegalArgumentException("Expected a positive static-data budget");
+        if (maxBytes <= 0)
+            throw new IllegalArgumentException("Expected a positive static-data budget");
         limit = maxBytes;
     }
 
@@ -38,7 +39,8 @@ public final class StaticData implements AutoCloseable {
     public synchronized long blob(byte[] bytes, int alignment) {
         checkOpen();
         long address = allocate(bytes.length, alignment, false);
-        for (int i = 0; i < bytes.length; i++) NativeMemory.store(address+i, bytes[i], 1);
+        for (int i = 0; i < bytes.length; i++)
+            NativeMemory.store(address + i, bytes[i], 1);
         return address;
     }
 
@@ -69,13 +71,15 @@ public final class StaticData implements AutoCloseable {
     }
 
     private void checkOpen() {
-        if (closed) throw new IllegalStateException("Static data has been closed");
+        if (closed)
+            throw new IllegalStateException("Static data has been closed");
     }
 
     private void checkCell(long address) {
         checkOpen();
         Block block = blocks.get(address);
-        if (block == null || !block.cell) throw new IllegalArgumentException("Not a relocation cell in this owner");
+        if (block == null || !block.cell)
+            throw new IllegalArgumentException("Not a relocation cell in this owner");
     }
 
     private long allocate(long bytes, int alignment, boolean cell) {
@@ -85,9 +89,11 @@ public final class StaticData implements AutoCloseable {
         if (bytes <= 0 || bytes > Long.MAX_VALUE - pad)
             throw new IllegalArgumentException("Invalid static-data extent");
         long space = bytes + pad;
-        if (space > limit - reserved) throw new IllegalStateException("Static-data budget exhausted");
+        if (space > limit - reserved)
+            throw new IllegalStateException("Static-data budget exhausted");
         long raw = NativeMemory.allocate(space);
-        if (raw == 0) throw new OutOfMemoryError("Static-data allocation failed");
+        if (raw == 0)
+            throw new OutOfMemoryError("Static-data allocation failed");
         long address = raw + ((-raw) & pad);
         Long key = null;
         boolean owned = false;
@@ -99,7 +105,8 @@ public final class StaticData implements AutoCloseable {
             owned = true;
         } finally {
             if (!owned) {
-                if (key != null) blocks.remove(key);
+                if (key != null)
+                    blocks.remove(key);
                 NativeMemory.free(raw);
             }
         }
@@ -108,10 +115,13 @@ public final class StaticData implements AutoCloseable {
     }
 
     /** Release all blocks. The host must first quiesce every raw-pointer user. */
-    @Override public synchronized void close() {
-        if (closed) return;
+    @Override
+    public synchronized void close() {
+        if (closed)
+            return;
         closed = true;
-        for (Block block : blocks.values()) NativeMemory.free(block.rawAddress);
+        for (Block block : blocks.values())
+            NativeMemory.free(block.rawAddress);
         blocks.clear();
         reserved = 0;
     }

@@ -25,20 +25,21 @@ public final class JvmModuleOracle {
             equal("independent field", AirModule.other(), 0x100000005L);
             float f = Float.intBitsToFloat(random.nextInt());
             equal("F32 method and call descriptor", Float.floatToIntBits(AirModule.forwardFloat(f)),
-                  Float.floatToIntBits(f));
+                    Float.floatToIntBits(f));
         }
-        for (long v : new long[]{0, -1, Long.MIN_VALUE, Long.MAX_VALUE}) {
+        for (long v : new long[] {0, -1, Long.MIN_VALUE, Long.MAX_VALUE}) {
             AirModule.set(v);
             equal("void global store", AirModule.readValue(), v);
             AirModule.setViaCall(~v);
             equal("void calling void", AirModule.readValue(), ~v);
         }
         equal("raw signed zero through a typed call", Float.floatToRawIntBits(AirModule.forwardFloat(-0.0f)),
-              0x80000000);
+                0x80000000);
         long value = 1;
         equal("negative recursion input", AirModule.factorial(-7), 1);
         for (int n = 0; n < 24; ++n) {
-            if (n > 1) value *= n;
+            if (n > 1)
+                value *= n;
             equal("recursive call", AirModule.factorial(n), value);
         }
         System.out.println(checked + " module oracle checks passed");

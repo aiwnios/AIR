@@ -8,11 +8,14 @@ import java.util.Map;
 /** Native data explicitly embedded by trusted AIR modules. Keep a strong reference
  * to the generated Class as long as any of its escaped raw pointers are in use. */
 public final class ModuleBlobs {
-    private ModuleBlobs() {}
+    private ModuleBlobs() {
+    }
+
     private static final long LIMIT = 64L << 20;
     private static final Cleaner cleaner = Cleaner.create();
     private static final ClassValue<State> states = new ClassValue<>() {
-        @Override protected State computeValue(Class<?> owner) {
+        @Override
+        protected State computeValue(Class<?> owner) {
             var state = new State();
             cleaner.register(owner, state.data::close);
             return state;
@@ -27,7 +30,8 @@ public final class ModuleBlobs {
 
         synchronized long address(int index, String hex, int alignment) {
             Entry old = values.get(index);
-            if (old != null) return old.address;
+            if (old != null)
+                return old.address;
             int n = hex.length();
             if (index < 0 || n < 2 || n > 65534 || (n & 1) != 0)
                 throw new IllegalArgumentException("Invalid AIR blob payload");
@@ -35,7 +39,8 @@ public final class ModuleBlobs {
             for (int i = 0; i < bytes.length; i++) {
                 int a = Character.digit(hex.charAt(2 * i), 16);
                 int b = Character.digit(hex.charAt(2 * i + 1), 16);
-                if (a < 0 || b < 0) throw new IllegalArgumentException("Invalid AIR blob encoding");
+                if (a < 0 || b < 0)
+                    throw new IllegalArgumentException("Invalid AIR blob encoding");
                 bytes[i] = (byte) ((a << 4) | b);
             }
             long address = data.blob(bytes, alignment);
@@ -44,13 +49,17 @@ public final class ModuleBlobs {
         }
 
         synchronized byte[] readBytes(long address, int size) {
-            if (size < 0) throw new IllegalArgumentException("Invalid blob copy length");
+            if (size < 0)
+                throw new IllegalArgumentException("Invalid blob copy length");
             for (Entry entry : values.values()) {
                 long offset = address - entry.address;
-                if (Long.compareUnsigned(offset, entry.size) >= 0) continue;
-                if (size > entry.size - (int)offset) throw new IndexOutOfBoundsException("Copy exceeds AIR blob");
+                if (Long.compareUnsigned(offset, entry.size) >= 0)
+                    continue;
+                if (size > entry.size - (int) offset)
+                    throw new IndexOutOfBoundsException("Copy exceeds AIR blob");
                 byte[] result = new byte[size];
-                for (int i = 0; i < size; i++) result[i] = (byte)NativeMemory.load(address+i, 1);
+                for (int i = 0; i < size; i++)
+                    result[i] = (byte) NativeMemory.load(address + i, 1);
                 return result;
             }
             return null;
@@ -59,12 +68,15 @@ public final class ModuleBlobs {
         synchronized byte[] readCString(long address) {
             for (Entry entry : values.values()) {
                 long offset = address - entry.address;
-                if (Long.compareUnsigned(offset, entry.size) >= 0) continue;
+                if (Long.compareUnsigned(offset, entry.size) >= 0)
+                    continue;
                 int available = entry.size - (int) offset;
                 for (int n = 0; n < available; n++) {
-                    if (NativeMemory.load(address + n, 1) != 0) continue;
+                    if (NativeMemory.load(address + n, 1) != 0)
+                        continue;
                     byte[] result = new byte[n + 1];
-                    for (int i = 0; i < n; i++) result[i] = (byte) NativeMemory.load(address + i, 1);
+                    for (int i = 0; i < n; i++)
+                        result[i] = (byte) NativeMemory.load(address + i, 1);
                     return result;
                 }
                 throw new IllegalArgumentException("Unterminated C string in AIR module blob");

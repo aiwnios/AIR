@@ -36,7 +36,8 @@ public final class NativeCalls {
     private static final MethodHandle PACK_F = adapter("packF", long.class, float.class);
     private static final MethodHandle PACK_D = adapter("packD", long.class, double.class);
 
-    private NativeCalls() {}
+    private NativeCalls() {
+    }
 
     public static final class Registration implements AutoCloseable {
         private final long handle;
@@ -50,12 +51,17 @@ public final class NativeCalls {
         }
 
         /** AIR call target: a native address or an opaque, call-only managed token. */
-        public long handle() { return handle; }
+        public long handle() {
+            return handle;
+        }
 
         /** Prevent future lookups. The caller must let outstanding calls return before unloading. */
-        @Override public void close() {
-            if (!hasManagedTag(handle)) NATIVE.remove(handle, this);
-            else if (!MANAGED.compareAndSet(slot(handle), this, null)) OVERFLOW.remove(handle, this);
+        @Override
+        public void close() {
+            if (!hasManagedTag(handle))
+                NATIVE.remove(handle, this);
+            else if (!MANAGED.compareAndSet(slot(handle), this, null))
+                OVERFLOW.remove(handle, this);
         }
     }
 
@@ -124,10 +130,12 @@ public final class NativeCalls {
 
         public Registration register() {
             long id = NEXT_MANAGED_ID.getAndUpdate(value -> value <= MANAGED_ID_MASK ? value + 1 : value);
-            if (id > MANAGED_ID_MASK) throw new IllegalStateException("Out of managed call handles");
+            if (id > MANAGED_ID_MASK)
+                throw new IllegalStateException("Out of managed call handles");
 
             Registration entry = new Registration(MANAGED_TAG | id, signature, call);
-            if (!MANAGED.compareAndSet(slot(entry.handle), null, entry)) OVERFLOW.put(entry.handle, entry);
+            if (!MANAGED.compareAndSet(slot(entry.handle), null, entry))
+                OVERFLOW.put(entry.handle, entry);
             return entry;
         }
     }
@@ -138,7 +146,8 @@ public final class NativeCalls {
      * result is zero-extended into the returned long.
      */
     public static long invoke(long handle, long[] rawArgs, String signature) {
-        return invokeRegistered(hasManagedTag(handle) ? managed(handle) : NATIVE.get(handle), rawArgs, signature);
+        return invokeRegistered(
+                hasManagedTag(handle) ? managed(handle) : NATIVE.get(handle), rawArgs, signature);
     }
 
     /**
@@ -192,7 +201,8 @@ public final class NativeCalls {
             throw new IllegalArgumentException("Expected J/F/D arguments followed by : and a J/F/D result");
         }
         Class<?>[] parameters = new Class<?>[args];
-        for (int i = 0; i < args; ++i) parameters[i] = carrier(signature.charAt(i));
+        for (int i = 0; i < args; ++i)
+            parameters[i] = carrier(signature.charAt(i));
         return MethodType.methodType(carrier(signature.charAt(args + 1)), parameters);
     }
 
@@ -220,23 +230,37 @@ public final class NativeCalls {
     }
 
     private static MemoryLayout layout(Class<?> type) {
-        if (type == long.class) return ValueLayout.JAVA_LONG;
-        if (type == float.class) return ValueLayout.JAVA_FLOAT;
-        if (type == double.class) return ValueLayout.JAVA_DOUBLE;
+        if (type == long.class)
+            return ValueLayout.JAVA_LONG;
+        if (type == float.class)
+            return ValueLayout.JAVA_FLOAT;
+        if (type == double.class)
+            return ValueLayout.JAVA_DOUBLE;
         throw new AssertionError(type);
     }
 
     private static MethodHandle adapter(String name, Class<?> dest, Class<?> src) {
         try {
             return MethodHandles.lookup().findStatic(
-                NativeCalls.class, name, MethodType.methodType(dest, src));
+                    NativeCalls.class, name, MethodType.methodType(dest, src));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
         }
     }
 
-    private static float unpackF(long bits) { return Float.intBitsToFloat((int) bits); }
-    private static double unpackD(long bits) { return Double.longBitsToDouble(bits); }
-    private static long packF(float value) { return Integer.toUnsignedLong(Float.floatToRawIntBits(value)); }
-    private static long packD(double value) { return Double.doubleToRawLongBits(value); }
+    private static float unpackF(long bits) {
+        return Float.intBitsToFloat((int) bits);
+    }
+
+    private static double unpackD(long bits) {
+        return Double.longBitsToDouble(bits);
+    }
+
+    private static long packF(float value) {
+        return Integer.toUnsignedLong(Float.floatToRawIntBits(value));
+    }
+
+    private static long packD(double value) {
+        return Double.doubleToRawLongBits(value);
+    }
 }

@@ -24,7 +24,7 @@ class JvmManagedCallsOracle {
     public static void main(String[] args) throws ReflectiveOperationException {
         var lookup = MethodHandles.lookup();
         var method = lookup.findStatic(JvmManagedCallsOracle.class, "update",
-            MethodType.methodType(double.class, long.class, float.class, long.class));
+                MethodType.methodType(double.class, long.class, float.class, long.class));
         reject(() -> NativeCalls.registerManaged(method, "JDD:D"));
         reject(() -> NativeCalls.registerManaged(method, "JFJ:J"));
         reject(() -> NativeCalls.registerManaged(method, "JFJ:V"));
@@ -55,6 +55,7 @@ class JvmManagedCallsOracle {
             }
             reject(() -> NativeMix.apply(handle, 7L, 2.5f, 3L));
         }
-        System.out.println("2048 generated managed calls passed, including state changes and closed-handle rejection");
+        System.out.println(
+                "2048 generated managed calls passed, including state changes and closed-handle rejection");
     }
 }

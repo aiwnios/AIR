@@ -3,14 +3,16 @@ import java.util.concurrent.*;
 
 public final class JvmContextOracle {
     static void same(long got, long want) {
-        if (got != want) throw new AssertionError(got + " != " + want);
+        if (got != want)
+            throw new AssertionError(got + " != " + want);
     }
 
     static void missing(Runnable operation) {
         try {
             operation.run();
             throw new AssertionError("unbound or invalid context succeeded");
-        } catch (IllegalStateException expected) {}
+        } catch (IllegalStateException expected) {
+        }
     }
 
     public static void main(String[] args) throws Exception {
@@ -70,10 +72,12 @@ public final class JvmContextOracle {
                 worker.get(5, TimeUnit.SECONDS);
                 // A pooled worker can be reused without leaking its old task.
                 thread.submit(() -> {
-                    missing(TaskSlot::read);
-                    missing(() -> TaskContext.setFs(47));
-                }).get(5, TimeUnit.SECONDS);
-            } finally { thread.shutdownNow(); }
+                          missing(TaskSlot::read);
+                          missing(() -> TaskContext.setFs(47));
+                      }).get(5, TimeUnit.SECONDS);
+            } finally {
+                thread.shutdownNow();
+            }
             same(TaskSlot.read(), -1);
             same(CpuSlot.read(), Long.MAX_VALUE);
         }
@@ -87,6 +91,7 @@ public final class JvmContextOracle {
             same(TaskSlot.read(), 7);
             same(BothSlot.read(), 0);
         }
-        System.out.println("JVM task context: scoped reads and updates, missing slots and thread isolation passed");
+        System.out.println(
+                "JVM task context: scoped reads and updates, missing slots and thread isolation passed");
     }
 }

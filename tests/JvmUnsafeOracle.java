@@ -39,20 +39,22 @@ class JvmUnsafeOracle {
     private static MethodHandle fn(String name, int arity) throws ReflectiveOperationException {
         Class<?>[] args = new Class<?>[arity];
         Arrays.fill(args, long.class);
-        return MethodHandles.lookup().findStatic(Class.forName(name), "apply", MethodType.methodType(long.class, args));
+        return MethodHandles.lookup().findStatic(
+                Class.forName(name), "apply", MethodType.methodType(long.class, args));
     }
 
     private static byte[] seedMemory(long mem, int size) {
         byte[] bytes = new byte[size];
         for (int i = 0; i < size; i++) {
-            bytes[i] = (byte)(i * 17 + (i >> 2) * 3);
+            bytes[i] = (byte) (i * 17 + (i >> 2) * 3);
             NativeMemory.store(mem + i, bytes[i], 1);
         }
         return bytes;
     }
 
     private static void bytesEqual(long mem, byte[] want) {
-        for (int i = 0; i < want.length; ++i) expect(NativeMemory.load(mem + i, 1), want[i] & 255);
+        for (int i = 0; i < want.length; ++i)
+            expect(NativeMemory.load(mem + i, 1), want[i] & 255);
     }
 
     private static void bulk() throws Throwable {
@@ -62,19 +64,20 @@ class JvmUnsafeOracle {
         try {
             for (int n : sizes) {
                 MethodHandle fill = fn("Fill" + n, 1), copy = fn("Copy" + n, 2), cmp = fn("Cmp" + n, 2);
-                for (int d : new int[]{0, 3, 10, 11, 12, 19, 84, size - n}) {
+                for (int d : new int[] {0, 3, 10, 11, 12, 19, 84, size - n}) {
                     byte[] want = seedMemory(mem, size);
                     expect((long) copy.invokeExact(mem + d, mem + 11), mem + d);
                     System.arraycopy(want, 11, want, d, n);
                     bytesEqual(mem, want);
                     expect((long) fill.invokeExact(mem + d), mem + d);
-                    Arrays.fill(want, d, d + n, (byte)(n * 127 + 255));
+                    Arrays.fill(want, d, d + n, (byte) (n * 127 + 255));
                     bytesEqual(mem, want);
                 }
 
                 seedMemory(mem, size);
                 long right = mem + size - n;
-                for (int k = 0; k < n; k++) NativeMemory.store(right + k, NativeMemory.load(mem + k, 1), 1);
+                for (int k = 0; k < n; k++)
+                    NativeMemory.store(right + k, NativeMemory.load(mem + k, 1), 1);
                 expect((long) cmp.invokeExact(mem, right), 0);
                 expect((long) cmp.invokeExact(mem, mem), 0);
                 for (int k = 0; k < n; k++) {
@@ -89,20 +92,21 @@ class JvmUnsafeOracle {
             // Place the destination before, after, on or between the inputs.
             for (int op = 0; op < 3; op++) {
                 MethodHandle vec = fn("Vec" + op, 3);
-                for (int d = 0; d < 40; ++d) for (int r = 9; r <= 24; ++r) {
-                    byte[] want = seedMemory(mem, 64), saved = want.clone();
-                    for (int i = 0; i < 16; ++i) {
-                        int a = saved[11 + i], b = saved[r + i];
-                        want[d + i] = (byte)(op == 0 ? a & b : op == 1 ? a | b : a ^ b);
+                for (int d = 0; d < 40; ++d)
+                    for (int r = 9; r <= 24; ++r) {
+                        byte[] want = seedMemory(mem, 64), saved = want.clone();
+                        for (int i = 0; i < 16; ++i) {
+                            int a = saved[11 + i], b = saved[r + i];
+                            want[d + i] = (byte) (op == 0 ? a & b : op == 1 ? a | b : a ^ b);
+                        }
+                        expect((long) vec.invokeExact(mem + d, mem + 11, mem + r), mem + d);
+                        bytesEqual(mem, want);
                     }
-                    expect((long) vec.invokeExact(mem + d, mem + 11, mem + r), mem + d);
-                    bytesEqual(mem, want);
-                }
             }
         } finally {
             NativeMemory.free(mem);
         }
-        for (String op : new String[]{"Fill", "Copy", "Cmp", "Vec", "Oversized"}) {
+        for (String op : new String[] {"Fill", "Copy", "Cmp", "Vec", "Oversized"}) {
             MethodHandle local = fn("Local" + op, 3);
             int arity = op.equals("Vec") ? 3 : op.equals("Copy") || op.equals("Cmp") ? 2 : 1;
             for (int i = -1; i < arity; ++i) {
@@ -110,10 +114,12 @@ class JvmUnsafeOracle {
                 boolean reject = i >= 0 || op.equals("Oversized");
                 try {
                     long result = (long) local.invokeExact(a, b, c);
-                    if (reject) throw new AssertionError(op + ": frame overrun was accepted");
+                    if (reject)
+                        throw new AssertionError(op + ": frame overrun was accepted");
                     expect(result, 3);
                 } catch (IndexOutOfBoundsException expected) {
-                    if (!reject) throw expected;
+                    if (!reject)
+                        throw expected;
                     ++checks;
                 }
             }
@@ -128,18 +134,23 @@ class JvmUnsafeOracle {
             putBytes(src, 0x8899aabbccddeeffL, 8);
             NativeMemory.setSmall(dst, 0x55, 80);
             expect(MixedAccess.apply(src, dst), 0x8899aabbccddeeffL);
-            for (int n = 0; n < widths.length; n++) for (int b = 0; b < 8; b++)
-                expect(NativeMemory.load(dst + 8*n + b, 1),
-                       b < widths[n] ? NativeMemory.load(src + b, 1) : 0x55);
+            for (int n = 0; n < widths.length; n++)
+                for (int b = 0; b < 8; b++)
+                    expect(NativeMemory.load(dst + 8 * n + b, 1),
+                            b < widths[n] ? NativeMemory.load(src + b, 1) : 0x55);
         }
         try {
             MixedAccess.apply(0, mem + 16);
             throw new AssertionError("null load accepted");
-        } catch (IllegalArgumentException expected) { ++checks; }
+        } catch (IllegalArgumentException expected) {
+            ++checks;
+        }
         try {
             MixedAccess.apply(mem + 8, 0);
             throw new AssertionError("null store accepted");
-        } catch (IllegalArgumentException expected) { ++checks; }
+        } catch (IllegalArgumentException expected) {
+            ++checks;
+        }
     }
 
     public static void main(String[] args) throws Throwable {
@@ -183,17 +194,27 @@ class JvmUnsafeOracle {
                 // patterns and negative zero deliberately.
                 int fa = (int) a;
                 int fb = (int) b;
-                if (Float.isNaN(Float.intBitsToFloat(fa))) fa |= 0x00400000;
-                if (Float.isNaN(Float.intBitsToFloat(fb))) fb |= 0x00400000;
-                if (i < 8) { fa = 0x80000000; fb = 0x7fc7442f; }
+                if (Float.isNaN(Float.intBitsToFloat(fa)))
+                    fa |= 0x00400000;
+                if (Float.isNaN(Float.intBitsToFloat(fb)))
+                    fb |= 0x00400000;
+                if (i < 8) {
+                    fa = 0x80000000;
+                    fb = 0x7fc7442f;
+                }
                 putBytes(src, fa, 4);
                 guards(dst, 4);
                 expect(Float.floatToRawIntBits(Float32.apply(src, dst, Float.intBitsToFloat(fb))), fa);
                 checkBytes(dst, 4, fb);
 
-                if (Double.isNaN(Double.longBitsToDouble(a))) a |= 0x0008000000000000L;
-                if (Double.isNaN(Double.longBitsToDouble(b))) b |= 0x0008000000000000L;
-                if (i < 8) { a = 0x7ffc0123456789abL; b = 0x8000000000000000L; }
+                if (Double.isNaN(Double.longBitsToDouble(a)))
+                    a |= 0x0008000000000000L;
+                if (Double.isNaN(Double.longBitsToDouble(b)))
+                    b |= 0x0008000000000000L;
+                if (i < 8) {
+                    a = 0x7ffc0123456789abL;
+                    b = 0x8000000000000000L;
+                }
                 putBytes(src, a, 8);
                 guards(dst, 8);
                 expect(Double.doubleToRawLongBits(Float64.apply(src, dst, Double.longBitsToDouble(b))), a);

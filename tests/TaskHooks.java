@@ -10,14 +10,20 @@ public final class TaskHooks {
         if (initial != 0 || isCode != stage || (isCode != 0 && owner != task))
             throw new AssertionError("HeapCtrlInit arguments/order");
         long token = owner ^ (isCode != 0 ? 0x4411L : 0x800000000003L);
-        if (isCode == 0) { task = owner; data = token; }
-        else code = token;
+        if (isCode == 0) {
+            task = owner;
+            data = token;
+        } else
+            code = token;
         stage++;
         return token;
     }
 
     public static void QueInit(long head) {
-        if (stage == 0 && head == 42) { boots++; return; }
+        if (stage == 0 && head == 42) {
+            boots++;
+            return;
+        }
         if (stage != 2 || head != task + 32)
             throw new AssertionError("QueInit argument/order");
         stage = 0;

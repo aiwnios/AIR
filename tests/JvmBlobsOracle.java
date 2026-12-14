@@ -6,11 +6,14 @@ import java.nio.file.Path;
 
 public final class JvmBlobsOracle {
     static void same(long x, long y) {
-        if (x != y) throw new AssertionError(x + " != " + y);
+        if (x != y)
+            throw new AssertionError(x + " != " + y);
     }
 
     private static final class Isolated extends ClassLoader {
-        Class<?> guest(byte[] bytes) { return defineClass("ModuleData", bytes, 0, bytes.length); }
+        Class<?> guest(byte[] bytes) {
+            return defineClass("ModuleData", bytes, 0, bytes.length);
+        }
     }
 
     public static void main(String[] args) throws Exception {
@@ -36,16 +39,17 @@ public final class JvmBlobsOracle {
         same(NativeMemory.load(head, 1), 97);
         same(NativeMemory.load(independent, 1), 0);
         same(NativeMemory.load(otherClass, 1), 0);
-        if (!Arrays.equals(ModuleBlobs.readCString(a, head), new byte[]{97, (byte) 0x80, 0}))
+        if (!Arrays.equals(ModuleBlobs.readCString(a, head), new byte[] {97, (byte) 0x80, 0}))
             throw new AssertionError("Wrong bounded interior CString");
-        if (!Arrays.equals(ModuleBlobs.readCString(a, head + 1), new byte[]{(byte) 0x80, 0}))
+        if (!Arrays.equals(ModuleBlobs.readCString(a, head + 1), new byte[] {(byte) 0x80, 0}))
             throw new AssertionError("Wrong suffix CString");
         if (ModuleBlobs.readCString(b, head) != null)
             throw new AssertionError("A different Class does not own this region");
         try {
             ModuleBlobs.readCString(a, head + 3);
             throw new AssertionError("Unterminated source accepted");
-        } catch (IllegalArgumentException expected) {}
+        } catch (IllegalArgumentException expected) {
+        }
         java.lang.ref.Reference.reachabilityFence(a);
         java.lang.ref.Reference.reachabilityFence(b);
         System.out.println("JVM module blobs: 32,773 exact bytes and isolated loader storage verified");
