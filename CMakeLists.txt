@@ -108,6 +108,11 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_jvm_module COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_module.py" "$<TARGET_FILE:air_emit_jvm_module>"
         --java "${AIR_JAVA}" --javac "${AIR_JAVAC}" --javap "${AIR_JAVAP}")
+      add_executable(air_emit_jvm_exceptions tests/emit_jvm_exceptions.c)
+      target_link_libraries(air_emit_jvm_exceptions PRIVATE AIR::air)
+      add_test(NAME air_jvm_exceptions COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_exceptions.py" "$<TARGET_FILE:air_emit_jvm_exceptions>"
+        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
       add_executable(air_emit_jvm_managed_module tests/emit_jvm_managed_module.c)
       target_link_libraries(air_emit_jvm_managed_module PRIVATE AIR::air)
       add_test(NAME air_jvm_managed_module COMMAND "${Python3_EXECUTABLE}"
@@ -147,6 +152,10 @@ if(AIR_BUILD_TESTS)
         --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
     endif()
     if(Python3_Interpreter_FOUND AND AIR_JAVA AND AIR_JAVAC AND NOT CMAKE_CROSSCOMPILING)
+      add_test(NAME air_jvm_word_class COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_word_class.py"
+        --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
+      set_tests_properties(air_jvm_word_class PROPERTIES SKIP_RETURN_CODE 77)
       add_test(NAME air_jvm_unsafe COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_unsafe.py" "$<TARGET_FILE:airc>"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"

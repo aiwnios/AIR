@@ -27,6 +27,12 @@ int air_compile_jvm_unsafe(const AirFunction *f, const char *class_name,
                            const char *method_name, AirMachineCode *code,
                            AirCompileError *error);
 typedef struct { unsigned value, index; } AirJvmBinding;
+/* Half-open AIR block interval. Earlier entries have precedence. The catch
+ * block starts with an empty operand stack; the JVM exception is discarded. */
+typedef struct {
+  unsigned first, end, handler;
+  const char *type; /* JVM internal name of the caught Throwable subclass */
+} AirJvmExceptionRegion;
 typedef struct {
   const char *name;
   const AirFunction *function;
@@ -41,6 +47,8 @@ typedef struct {
   size_t nblobs;
   const unsigned *managed_calls; /* fixed indirect AIR_CALL value IDs, disjoint from calls */
   size_t nmanaged_calls;
+  const AirJvmExceptionRegion *exceptions;
+  size_t nexceptions;
 } AirJvmMethod;
 typedef struct { const char *name; uint64_t initial; } AirJvmGlobal;
 

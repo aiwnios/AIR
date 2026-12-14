@@ -17,6 +17,10 @@ javac --release 24 -d /tmp/air-word-classes \
 java -Xverify:all --illegal-native-access=deny -cp /tmp/air-word-classes JvmWordClassOracle
 ```
 
+With the AIR CMake test configuration, run `ctest -R '^air_jvm_word_class$'`
+to check the emitter and predicate oracles on JDK 24 or newer. The Bazel
+equivalent is the manual target `//:air_jvm_word_class_test`.
+
 Use `emitModule` for several linked methods. AIR call records refer to
 functions by index in the supplied method table and to arguments by
 block-local SSA id; the emitter checks target and arity before encoding
@@ -41,6 +45,15 @@ The embedder must validate the handles' exact types against the supplied
 signatures before publication. No process-wide registry or native lookup
 is created.
 
+An embedding may also supply a concrete read-binding class and the number
+of such bindings. Append the binding objects after the call imports in
+class data. `LINKED_READ` and `LINKED_FREAD` index these bindings and use
+typed calls to `readWord():long` or `readDouble():double`. They do not use
+function-table entries, and executing one must reread the source. It is
+the embedding's responsibility to validate the original relocation, width,
+scope and lifetime before using a binding; the emitter does not make
+arbitrary pointers eligible or assume reads are pure or immutable.
+
 A `Function` optionally carries distinct `I64` or `F64` result, argument,
 and local types. Calls use the resulting Java `long`/`double` descriptor,
 including exact imported MethodHandles. The emitter validates operand,
@@ -48,7 +61,11 @@ local, argument and result types; use `I2F`/`F2I` for numeric conversions.
 F64 results retain their type in locals and in SSA slots. The ordered
 comparison operations return I64 predicates, with NaN satisfying only
 `FNE`. `F2I` truncates and saturates like Java `d2l`, with NaN becoming
-zero.
+zero. If a block's last value is a comparison or `ZERO` and its only
+consumer is that block's `JZ` or `JNZ`, the emitter branches directly on
+the JVM comparison result. Predicates used as values still produce I64
+0 or 1. This removes a redundant conditional, not the actual program
+branch; HotSpot can still deoptimize at the latter.
 
 `FLOAD` and `FSTORE` use the memory binding's public static
 `loadF64(long):double` and `storeF64(long,double):void`. The immediate

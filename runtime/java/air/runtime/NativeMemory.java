@@ -1,5 +1,6 @@
 package air.runtime;
 
+import java.lang.ref.Cleaner;
 import java.lang.reflect.Field;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -44,12 +45,49 @@ public final class NativeMemory {
         MEMORY.freeMemory(addr);
     }
 
-    // Reuse only the thread's metadata, never the native allocations. Each
-    // live entry is [raw allocation, first accessible byte, byte count].
+    private static final Cleaner SLAB_CLEANER = Cleaner.create();
+    private static final long SLAB_SIZE = 65536;
+    private static final long SLAB_MAX_FRAME = 4096;
+    private static final long SLAB_GAP = 16;
+
+    private static final class NativeSlab {
+        final long base;
+
+        NativeSlab(long base) {
+            this.base = base;
+        }
+    }
+
+    // Per-thread LIFO frame metadata plus a 64 KiB bump-pointer native slab
+    // for small frames. Frames are separated by SLAB_GAP bytes so adjacent
+    // live frames never share boundary addresses, and retired frames are
+    // immediately removed from the live table before their space is reused.
     private static final class FrameStack {
         private static final int WORDS = 3;
         private long[] entries = new long[8 * WORDS];
         private int used;
+        private NativeSlab slab;
+        private long slabBase;
+        private long slabEnd;
+        private long slabCursor;
+
+        void ensureSlab() {
+            if (slab != null)
+                return;
+            long raw = MEMORY.allocateMemory(SLAB_SIZE);
+            if (raw == 0)
+                return;
+            NativeSlab owner = new NativeSlab(raw);
+            SLAB_CLEANER.register(owner, () -> MEMORY.freeMemory(raw));
+            slab = owner;
+            slabBase = (raw + 15) & ~15L;
+            slabEnd = raw + SLAB_SIZE;
+            slabCursor = slabBase;
+        }
+
+        boolean inSlab(long raw) {
+            return slab != null && Long.compareUnsigned(raw - slabBase, slabEnd - slabBase) < 0;
+        }
 
         void push(long raw, long first, long size) {
             if (used == entries.length)
@@ -85,13 +123,26 @@ public final class NativeMemory {
         if (size <= 0 || padding < 0)
             throw new IllegalArgumentException("Invalid guest frame");
         long space = Math.addExact(Math.addExact(size, padding), 15);
+        var stack = FRAMES.get();
+        if (stack == null) {
+            stack = new FrameStack();
+            FRAMES.set(stack);
+        }
+        if (space <= SLAB_MAX_FRAME) {
+            stack.ensureSlab();
+            if (stack.slab != null) {
+                long raw = stack.slabCursor;
+                long first = raw + padding;
+                long nextCursor = (first + size + SLAB_GAP + 15) & ~15L;
+                if (nextCursor <= stack.slabEnd && nextCursor > raw) {
+                    stack.push(raw, first, size);
+                    stack.slabCursor = nextCursor;
+                    return raw;
+                }
+            }
+        }
         long address = allocate(space);
         try {
-            var stack = FRAMES.get();
-            if (stack == null) {
-                stack = new FrameStack();
-                FRAMES.set(stack);
-            }
             stack.push(address, ((address + 15) & ~15L) + padding, size);
             return address;
         } catch (RuntimeException | Error failure) {
@@ -100,12 +151,22 @@ public final class NativeMemory {
         }
     }
 
+    /** Allocate a zeroed 16-byte aligned, thread-owned guest frame (returns usable base). */
+    public static long allocateZeroedFrame(int size) {
+        long raw = allocateFrame(size, 0);
+        MEMORY.setMemory(raw, size, (byte) 0);
+        return raw;
+    }
+
     /** Retire the frame before freeing its memory, including on exceptional return. */
     public static void freeFrame(long raw) {
         var stack = FRAMES.get();
         if (stack == null || !stack.pop(raw))
             throw new IllegalStateException("Guest frames must close in allocation order");
-        free(raw);
+        if (stack.inSlab(raw))
+            stack.slabCursor = raw;
+        else
+            free(raw);
         // Don't retain a deep recursion's high-water mark on a long-lived worker.
         if (stack.used == 0 && stack.entries.length > 256 * FrameStack.WORDS)
             FRAMES.remove();
@@ -160,116 +221,165 @@ public final class NativeMemory {
     }
 
     public static long loadI8(long addr) {
-        requireAddress(addr);
         return MEMORY.getByte(addr);
     }
 
     public static long loadI16(long addr) {
-        requireAddress(addr);
-        return (addr & 1) == 0 ? MEMORY.getShort(addr) : (short) loadUnaligned(addr, 2);
+        return MEMORY.getShort(addr);
     }
 
     public static long loadI32(long addr) {
-        requireAddress(addr);
-        return (addr & 3) == 0 ? MEMORY.getInt(addr) : (int) loadUnaligned(addr, 4);
+        return MEMORY.getInt(addr);
+    }
+
+    /** JVM emitter only: the aligned word was proven in bounds in this
+     * method's live native frame. No application address can select it. */
+    public static long frameWordRaw(long address) {
+        return MEMORY.getLong(address);
+    }
+
+    /** Same private-frame proof as frameWordRaw. */
+    public static void storeFrameWordRaw(long address, long value) {
+        MEMORY.putLong(address, value);
+    }
+
+    /** Pure bit manipulation of a proven private-frame word, not a dereference. */
+    public static long frameWordExtract(long word, int byteOffset, int mode) {
+        int width = mode & 15, bits = width * 8;
+        int offset = (LITTLE_ENDIAN ? byteOffset : 8 - byteOffset - width) * 8;
+        long value = word >>> offset;
+        if ((mode & SIGNED) != 0)
+            return value << (64 - bits) >> (64 - bits);
+        return value & (-1L >>> (64 - bits));
+    }
+
+    /** Pure bit manipulation of a proven private-frame word, not a dereference. */
+    public static long frameWordMerge(long word, long value, int byteOffset, int width) {
+        int bits = width * 8;
+        int offset = (LITTLE_ENDIAN ? byteOffset : 8 - byteOffset - width) * 8;
+        long mask = -1L >>> (64 - bits);
+        return (word & ~(mask << offset)) | ((value & mask) << offset);
+    }
+
+    /** Emitter only: a statically in-range word of a live, aligned private frame. */
+    public static long loadAligned64(long addr) {
+        return MEMORY.getLong(addr);
+    }
+
+    /** Same alignment and bounds contract as loadAligned64. */
+    public static void storeAligned64(long addr, long bits) {
+        MEMORY.putLong(addr, bits);
     }
 
     public static long load64(long addr) {
-        requireAddress(addr);
-        return (addr & 7) == 0 ? MEMORY.getLong(addr) : loadUnaligned(addr, 8);
+        return MEMORY.getLong(addr);
     }
 
     public static long loadU8(long addr) {
-        return loadI8(addr) & 0xffL;
+        return MEMORY.getByte(addr) & 0xffL;
     }
 
     public static long loadU16(long addr) {
-        return loadI16(addr) & 0xffffL;
+        return MEMORY.getShort(addr) & 0xffffL;
     }
 
     public static long loadU32(long addr) {
-        return loadI32(addr) & 0xffffffffL;
+        return MEMORY.getInt(addr) & 0xffffffffL;
     }
 
     public static float loadF32(long addr) {
-        return Float.intBitsToFloat((int) loadI32(addr));
+        return Float.intBitsToFloat(MEMORY.getInt(addr));
     }
 
     public static double loadF64(long addr) {
-        return Double.longBitsToDouble(load64(addr));
+        return Double.longBitsToDouble(MEMORY.getLong(addr));
     }
 
     public static void store8(long addr, long bits) {
-        requireAddress(addr);
         MEMORY.putByte(addr, (byte) bits);
     }
 
     public static void store16(long addr, long bits) {
-        requireAddress(addr);
-        if ((addr & 1) == 0)
-            MEMORY.putShort(addr, (short) bits);
-        else
-            storeUnaligned(addr, bits, 2);
+        MEMORY.putShort(addr, (short) bits);
     }
 
     public static void store32(long addr, long bits) {
-        requireAddress(addr);
-        if ((addr & 3) == 0)
-            MEMORY.putInt(addr, (int) bits);
-        else
-            storeUnaligned(addr, bits, 4);
+        MEMORY.putInt(addr, (int) bits);
     }
 
     public static void store64(long addr, long bits) {
-        requireAddress(addr);
-        if ((addr & 7) == 0)
-            MEMORY.putLong(addr, bits);
-        else
-            storeUnaligned(addr, bits, 8);
+        MEMORY.putLong(addr, bits);
     }
 
     public static void storeF32(long addr, float value) {
-        store32(addr, Float.floatToRawIntBits(value));
+        MEMORY.putInt(addr, Float.floatToRawIntBits(value));
     }
 
     public static void storeF64(long addr, double value) {
-        store64(addr, Double.doubleToRawLongBits(value));
+        MEMORY.putLong(addr, Double.doubleToRawLongBits(value));
+    }
+
+    public static void setFast(long dst, long value, long bytes) {
+        if (bytes > 0)
+            MEMORY.setMemory(dst, bytes, (byte) value);
+    }
+
+    public static void copyFast(long dst, long src, long bytes) {
+        if (bytes > 0)
+            MEMORY.copyMemory(src, dst, bytes);
+    }
+
+    public static void fillU16(long dst, long value, long count) {
+        if (count <= 0)
+            return;
+        long v16 = value & 0xffffL;
+        long v64 = v16 | (v16 << 16) | (v16 << 32) | (v16 << 48);
+        long i = 0;
+        for (; i + 4 <= count; i += 4)
+            MEMORY.putLong(dst + (i << 1), v64);
+        for (; i < count; i++)
+            MEMORY.putShort(dst + (i << 1), (short) v16);
+    }
+
+    public static void fillU32(long dst, long value, long count) {
+        if (count <= 0)
+            return;
+        long v32 = value & 0xffffffffL;
+        long v64 = v32 | (v32 << 32);
+        long i = 0;
+        for (; i + 2 <= count; i += 2)
+            MEMORY.putLong(dst + (i << 2), v64);
+        if (i < count)
+            MEMORY.putInt(dst + (i << 2), (int) v32);
+    }
+
+    public static void fillU64(long dst, long value, long count) {
+        for (long i = 0; i < count; i++)
+            MEMORY.putLong(dst + (i << 3), value);
     }
 
     /** Generic ABI for existing classes and callers with a dynamic mode. */
     public static long load(long addr, int mode) {
-        boolean signed = (mode & SIGNED) != 0;
-        switch (checkedWidth(mode, false)) {
-            case 1:
-                return signed ? loadI8(addr) : loadU8(addr);
-            case 2:
-                return signed ? loadI16(addr) : loadU16(addr);
-            case 4:
-                return signed ? loadI32(addr) : loadU32(addr);
-            case 8:
-                return load64(addr);
-            default:
-                throw new AssertionError();
-        }
+        return switch (mode) {
+            case 8, 0x18, 0x28 -> MEMORY.getLong(addr);
+            case 4, 0x24 -> MEMORY.getInt(addr) & 0xffffffffL;
+            case 1 -> MEMORY.getByte(addr) & 0xffL;
+            case 2 -> MEMORY.getShort(addr) & 0xffffL;
+            case 0x14 -> MEMORY.getInt(addr);
+            case 0x11 -> MEMORY.getByte(addr);
+            case 0x12 -> MEMORY.getShort(addr);
+            default -> throw new IllegalArgumentException("Unsupported memory load mode: " + mode);
+        };
     }
 
     /** Store the low width bytes in native order. Floats arrive as raw bits. */
     public static void store(long addr, long bits, int mode) {
-        switch (checkedWidth(mode, true)) {
-            case 1:
-                store8(addr, bits);
-                return;
-            case 2:
-                store16(addr, bits);
-                return;
-            case 4:
-                store32(addr, bits);
-                return;
-            case 8:
-                store64(addr, bits);
-                return;
-            default:
-                throw new AssertionError();
+        switch (mode) {
+            case 8, 0x18, 0x28 -> MEMORY.putLong(addr, bits);
+            case 4, 0x14, 0x24 -> MEMORY.putInt(addr, (int) bits);
+            case 1, 0x11 -> MEMORY.putByte(addr, (byte) bits);
+            case 2, 0x12 -> MEMORY.putShort(addr, (short) bits);
+            default -> throw new IllegalArgumentException("Unsupported memory store mode: " + mode);
         }
     }
 

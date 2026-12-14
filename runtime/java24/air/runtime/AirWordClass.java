@@ -64,6 +64,8 @@ public final class AirWordClass {
         STORE,
         FLOAD,
         FSTORE,
+        LINKED_READ,
+        LINKED_FREAD,
         FRAME_ADDR,
         FIMM,
         FNEG,
@@ -168,6 +170,17 @@ public final class AirWordClass {
      * no Java reflection, symbol lookup or native address in the emitted method. */
     public static byte[] emitModule(
             ClassDesc owner, List<Function> input, ClassDesc memory, List<Integer> boundSlots) {
+        return emitModule(owner, input, memory, boundSlots, null, 0);
+    }
+
+    /** Linked reads index the objects after the MethodHandle imports in hidden
+     * class data. Each embedding-defined receiver implements readWord():long
+     * and readDouble():double, and owns its lookup and lifetime semantics. */
+    public static byte[] emitModule(ClassDesc owner, List<Function> input, ClassDesc memory,
+            List<Integer> boundSlots, ClassDesc linkedReader, int linkedReadCount) {
+        if (linkedReadCount < 0 || linkedReadCount > 4096
+                || linkedReadCount != 0 && (linkedReader == null || !linkedReader.isClassOrInterface()))
+            throw new IllegalArgumentException("Invalid bounded JVM AIR linked reads");
         if (!owner.isClassOrInterface())
             throw new IllegalArgumentException("Invalid bounded JVM AIR class");
         var functions = List.copyOf(input);
@@ -197,7 +210,8 @@ public final class AirWordClass {
                 if (imports[i] < 0) {
                     Function f = functions.get(i);
                     cb.withMethodBody(f.name(), descriptor(f), ACC_PUBLIC | ACC_STATIC,
-                            code -> body(code, f, owner, functions, memory, imports));
+                            code -> body(code, f, owner, functions, memory, imports, linkedReader,
+                                    boundSlots.size(), linkedReadCount));
                 }
         });
     }
@@ -236,7 +250,7 @@ public final class AirWordClass {
     }
 
     private static void body(CodeBuilder code, Function f, ClassDesc owner, List<Function> functions,
-            ClassDesc memory, int[] imports) {
+            ClassDesc memory, int[] imports, ClassDesc linkedReader, int readerBase, int readerCount) {
         int argc = f.argc(), variables = f.variables();
         List<Block> blocks = f.blocks();
         Label[] labels = blocks.stream().map(block -> code.newLabel()).toArray(Label[] ::new);
@@ -294,7 +308,11 @@ public final class AirWordClass {
                 throw new IllegalArgumentException("Invalid JVM AIR block size");
             code.labelBinding(labels[k]);
             Type[] types = new Type[size];
-            for (int i = 0; i < size; i++) {
+            // AIR value ids are local to the block. The final compare result
+            // has no users except this exit, so it need not become a long.
+            Value predicate = branchPredicate(block, size);
+            int values = predicate == null ? size : size - 1;
+            for (int i = 0; i < values; i++) {
                 Value v = block.code().get(i);
                 Type result = Type.I64;
                 switch (v.op()) {
@@ -330,6 +348,14 @@ public final class AirWordClass {
                             code.invokestatic(owner, callee.name(), descriptor(callee));
                         result = callee.result();
                     }
+                    case LINKED_READ, LINKED_FREAD -> {
+                        int bound = readerBase + index(v.imm(), readerCount, "linked read");
+                        boolean floating = v.op() == Op.LINKED_FREAD;
+                        code.ldc(DynamicConstantDesc.ofNamed(BSM_CLASS_DATA_AT, "_", linkedReader, bound))
+                                .invokevirtual(linkedReader, floating ? "readDouble" : "readWord",
+                                        MethodTypeDesc.of(floating ? CD_double : CD_long));
+                        result = floating ? Type.F64 : Type.I64;
+                    }
                     case FRAME_ADDR -> code.lload(frameSlot).ldc(v.imm()).ladd();
                     case FLOAD, FSTORE -> {
                         if (memory == null || v.imm() != 8)
@@ -352,11 +378,34 @@ public final class AirWordClass {
                         typed(code, types, v.a(), Type.I64, base);
                         if (v.op() == Op.STORE) {
                             typed(code, types, v.b(), Type.I64, base);
-                            code.ldc(mode).invokestatic(
-                                    memory, "store", MethodTypeDesc.ofDescriptor("(JJI)V"));
+                            String storeName = switch (width) {
+                                case 1 -> "store8";
+                                case 2 -> "store16";
+                                case 4 -> "store32";
+                                case 8 -> "store64";
+                                default -> null;
+                            };
+                            if (storeName != null && memory.descriptorString().endsWith("/LiveDataMemory;"))
+                                code.invokestatic(memory, storeName, MethodTypeDesc.ofDescriptor("(JJ)V"));
+                            else
+                                code.ldc(mode).invokestatic(
+                                        memory, "store", MethodTypeDesc.ofDescriptor("(JJI)V"));
                             continue;
                         }
-                        code.ldc(mode).invokestatic(memory, "load", MethodTypeDesc.ofDescriptor("(JI)J"));
+                        String loadName = switch (mode) {
+                            case 1 -> "loadU8";
+                            case 2 -> "loadU16";
+                            case 4 -> "loadU32";
+                            case 8 -> "load64";
+                            case 0x11 -> "loadI8";
+                            case 0x12 -> "loadI16";
+                            case 0x14 -> "loadI32";
+                            default -> null;
+                        };
+                        if (loadName != null && memory.descriptorString().endsWith("/LiveDataMemory;"))
+                            code.invokestatic(memory, loadName, MethodTypeDesc.ofDescriptor("(J)J"));
+                        else
+                            code.ldc(mode).invokestatic(memory, "load", MethodTypeDesc.ofDescriptor("(JI)J"));
                     }
                     case VSET -> {
                         int n = index(v.imm(), variables, "variable");
@@ -417,7 +466,7 @@ public final class AirWordClass {
                         code.l2d();
                         result = Type.F64;
                     }
-                    case FADD, FSUB, FMUL, FDIV, FEQ, FNE, FLT, FLE, FGT, FGE -> {
+                    case FADD, FSUB, FMUL, FDIV -> {
                         typed(code, types, v.a(), Type.F64, base);
                         typed(code, types, v.b(), Type.F64, base);
                         switch (v.op()) {
@@ -425,38 +474,13 @@ public final class AirWordClass {
                             case FSUB -> code.dsub();
                             case FMUL -> code.dmul();
                             case FDIV -> code.ddiv();
-                            // Order predicates are false for NaN. Equality is ordered;
-                            // inequality is true when unordered (NaN != anything).
-                            case FEQ -> {
-                                code.dcmpl();
-                                flag(code, Op.EQ);
-                            }
-                            case FNE -> {
-                                code.dcmpl();
-                                flag(code, Op.NE);
-                            }
-                            case FLT -> {
-                                code.dcmpg();
-                                flag(code, Op.SLT);
-                            }
-                            case FLE -> {
-                                code.dcmpg();
-                                flag(code, Op.SLE);
-                            }
-                            case FGT -> {
-                                code.dcmpl();
-                                flag(code, Op.SGT);
-                            }
-                            case FGE -> {
-                                code.dcmpl();
-                                flag(code, Op.SGE);
-                            }
                             default -> throw new AssertionError(v.op());
                         }
-                        if (v.op() == Op.FADD || v.op() == Op.FSUB || v.op() == Op.FMUL || v.op() == Op.FDIV)
-                            result = Type.F64;
+                        result = Type.F64;
                     }
-                    case COPY, NEG, BNOT, ZERO -> {
+                    case ZERO, EQ, NE, SLT, SLE, SGT, SGE, ULT, ULE, UGT, UGE, FEQ, FNE, FLT, FLE, FGT, FGE ->
+                        flag(code, comparePredicate(code, types, base, v));
+                    case COPY, NEG, BNOT -> {
                         if (v.op() == Op.COPY) {
                             result = types[index(v.a(), types.length, "copy")];
                             if (result == null)
@@ -466,10 +490,6 @@ public final class AirWordClass {
                         switch (v.op()) {
                             case NEG -> code.lneg();
                             case BNOT -> code.ldc(-1L).lxor();
-                            case ZERO -> {
-                                code.lconst_0().lcmp();
-                                flag(code, Op.EQ);
-                            }
                             default -> {
                             }
                         }
@@ -498,13 +518,15 @@ public final class AirWordClass {
                 }
                 case JUMP -> code.goto_(labels[index(block.target(), labels.length, "jump")]);
                 case JZ, JNZ -> {
-                    typed(code, types, block.value(), Type.I64, base);
-                    code.lconst_0().lcmp();
                     Label dest = labels[index(block.target(), labels.length, "target")];
-                    if (block.exit() == Exit.JZ)
-                        code.ifeq(dest);
-                    else
-                        code.ifne(dest);
+                    if (predicate == null) {
+                        typed(code, types, block.value(), Type.I64, base);
+                        code.lconst_0().lcmp();
+                        ifCompare(code, block.exit() == Exit.JZ ? Op.EQ : Op.NE, dest);
+                    } else {
+                        Op test = comparePredicate(code, types, base, predicate);
+                        ifCompare(code, block.exit() == Exit.JZ ? negatePredicate(test) : test, dest);
+                    }
                     code.goto_(labels[index(block.other(), labels.length, "other target")]);
                 }
             }
@@ -565,31 +587,97 @@ public final class AirWordClass {
             case UDIV, UMOD ->
                 c.invokestatic(longs, op == Op.UDIV ? "divideUnsigned" : "remainderUnsigned",
                         MethodTypeDesc.ofDescriptor("(JJ)J"));
-            case ULT, ULE, UGT, UGE -> {
-                c.invokestatic(longs, "compareUnsigned", MethodTypeDesc.ofDescriptor("(JJ)I"));
-                flag(c, switch (op) {
-                    case ULT -> Op.SLT;
-                    case ULE -> Op.SLE;
-                    case UGT -> Op.SGT;
-                    case UGE -> Op.SGE;
-                    default -> throw new AssertionError(op);
-                });
-            }
             case AND -> c.land();
             case OR -> c.lor();
             case XOR -> c.lxor();
             case SHL -> c.l2i().lshl();
             case SHR -> c.l2i().lushr();
             case SAR -> c.l2i().lshr();
-            default -> {
-                c.lcmp();
-                flag(c, op);
-            }
+            default -> throw new IllegalArgumentException("Unsupported AIR i64 operation: " + op);
         }
+    }
+
+    private static Value branchPredicate(Block block, int size) {
+        if ((block.exit() != Exit.JZ && block.exit() != Exit.JNZ) || size == 0 || block.value() != size - 1)
+            return null;
+        var last = block.code().getLast();
+        return switch (last.op()) {
+            case ZERO, EQ, NE, SLT, SLE, SGT, SGE, ULT, ULE, UGT, UGE, FEQ, FNE, FLT, FLE, FGT, FGE -> last;
+            default -> null;
+        };
+    }
+
+    /** Push the three-way comparison result and return its integer predicate.
+     * JZ inverts the integer test, not the floating-point relation: this
+     * retains the branch taken for NaN with the original dcmp variant. */
+    private static Op comparePredicate(CodeBuilder c, Type[] types, int base, Value v) {
+        var op = v.op();
+        switch (op) {
+            case ZERO -> {
+                typed(c, types, v.a(), Type.I64, base);
+                c.lconst_0().lcmp();
+                return Op.EQ;
+            }
+            case FEQ, FNE, FLT, FLE, FGT, FGE -> {
+                typed(c, types, v.a(), Type.F64, base);
+                typed(c, types, v.b(), Type.F64, base);
+                // Ordered predicates are false for NaN, except !=.
+                if (op == Op.FLT || op == Op.FLE)
+                    c.dcmpg();
+                else
+                    c.dcmpl();
+                return switch (op) {
+                    case FEQ -> Op.EQ;
+                    case FNE -> Op.NE;
+                    case FLT -> Op.SLT;
+                    case FLE -> Op.SLE;
+                    case FGT -> Op.SGT;
+                    case FGE -> Op.SGE;
+                    default -> throw new AssertionError(op);
+                };
+            }
+            case ULT, ULE, UGT, UGE -> {
+                typed(c, types, v.a(), Type.I64, base);
+                typed(c, types, v.b(), Type.I64, base);
+                c.invokestatic(ClassDesc.of("java.lang.Long"), "compareUnsigned",
+                        MethodTypeDesc.ofDescriptor("(JJ)I"));
+                return switch (op) {
+                    case ULT -> Op.SLT;
+                    case ULE -> Op.SLE;
+                    case UGT -> Op.SGT;
+                    case UGE -> Op.SGE;
+                    default -> throw new AssertionError(op);
+                };
+            }
+            case EQ, NE, SLT, SLE, SGT, SGE -> {
+                typed(c, types, v.a(), Type.I64, base);
+                typed(c, types, v.b(), Type.I64, base);
+                c.lcmp();
+                return op;
+            }
+            default -> throw new AssertionError(op);
+        }
+    }
+
+    private static Op negatePredicate(Op op) {
+        return switch (op) {
+            case EQ -> Op.NE;
+            case NE -> Op.EQ;
+            case SLT -> Op.SGE;
+            case SLE -> Op.SGT;
+            case SGT -> Op.SLE;
+            case SGE -> Op.SLT;
+            default -> throw new AssertionError(op);
+        };
     }
 
     private static void flag(CodeBuilder c, Op op) {
         Label yes = c.newLabel(), done = c.newLabel();
+        ifCompare(c, op, yes);
+        c.lconst_0().goto_(done).labelBinding(yes).lconst_1().labelBinding(done);
+    }
+
+    private static void ifCompare(CodeBuilder c, Op op, Label yes) {
         switch (op) {
             case EQ -> c.ifeq(yes);
             case NE -> c.ifne(yes);
@@ -599,6 +687,5 @@ public final class AirWordClass {
             case SGE -> c.ifge(yes);
             default -> throw new IllegalArgumentException("Unsupported AIR i64 operation: " + op);
         }
-        c.lconst_0().goto_(done).labelBinding(yes).lconst_1().labelBinding(done);
     }
 }

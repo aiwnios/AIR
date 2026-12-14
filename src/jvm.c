@@ -59,9 +59,12 @@ typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
                F_BITS, D_BITS, TRAP_INIT, DIV_INIT,
                LOAD_I8, LOAD_U8, LOAD_I16, LOAD_U16, LOAD_I32, LOAD_U32, LOAD_64,
                LOAD_F32, LOAD_F64, STORE_8, STORE_16, STORE_32, STORE_64, STORE_F32, STORE_F64,
-               FRAME_ALLOC, FRAME_FREE, MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
+               FRAME_ALLOC, FRAME_FREE, ALIGNED_LOAD_64, ALIGNED_STORE_64,
+               MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
                MEM_BITOP, FRAME_BITOP, FRAME_FAIL, NATIVE_CALL, MANAGED_CALL,
-               SEGMENT_LOAD, MODULE_BLOB, PACK_FRAME_ARGS, HELPER_COUNT } Helper;
+               SEGMENT_LOAD, MODULE_BLOB, PACK_FRAME_ARGS,
+               FRAME_WORD_RAW, FRAME_WORD_STORE_RAW, FRAME_WORD_EXTRACT, FRAME_WORD_MERGE,
+               HELPER_COUNT } Helper;
 static const struct { const char *owner, *name, *desc; } helpers[] = {
   [DIVU]={"java/lang/Long","divideUnsigned","(JJ)J"},
   [REMU]={"java/lang/Long","remainderUnsigned","(JJ)J"},
@@ -91,6 +94,12 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [STORE_64]={"air/runtime/NativeMemory","store64","(JJ)V"},
   [STORE_F32]={"air/runtime/NativeMemory","storeF32","(JF)V"},
   [STORE_F64]={"air/runtime/NativeMemory","storeF64","(JD)V"},
+  [FRAME_WORD_RAW]={"air/runtime/NativeMemory","frameWordRaw","(J)J"},
+  [FRAME_WORD_STORE_RAW]={"air/runtime/NativeMemory","storeFrameWordRaw","(JJ)V"},
+  [FRAME_WORD_EXTRACT]={"air/runtime/NativeMemory","frameWordExtract","(JII)J"},
+  [FRAME_WORD_MERGE]={"air/runtime/NativeMemory","frameWordMerge","(JJII)J"},
+  [ALIGNED_LOAD_64]={"air/runtime/NativeMemory","loadAligned64","(J)J"},
+  [ALIGNED_STORE_64]={"air/runtime/NativeMemory","storeAligned64","(JJ)V"},
   [FRAME_ALLOC]={"air/runtime/NativeMemory","allocateFrame","(JJ)J"},
   [FRAME_FREE]={"air/runtime/NativeMemory","freeFrame","(J)V"},
   [MEM_COPY]={"air/runtime/NativeMemory","copySmall","(JJI)V"},
@@ -111,6 +120,8 @@ typedef struct {
   char desc[259];
 } MethodRef;
 typedef struct { unsigned name, ref; } GlobalRef;
+enum { JVM_SHADOW_WORDS=31 };
+typedef struct { unsigned word,slot; } FrameWord;
 typedef struct {
   Bytes cp, body;
   const char *checked_memory; /* Memory helper owner, NULL for ordinary classes. */
@@ -125,6 +136,7 @@ typedef struct {
   unsigned max_stack;
   unsigned scratch, maxlocals, regions, region_budget;
   uint8_t *frame_ref; /* value IDs followed by virtual variable IDs */
+  FrameWord shadow[JVM_SHADOW_WORDS]; unsigned nshadow; int frame_elided;
   unsigned frame_size, frame_padding, frame_raw_slot, frame_low_slot, ret_slot;
   Fixup *fix;
   size_t nfix, fixcap;
@@ -223,9 +235,13 @@ static void get(Jvm *j,unsigned id) {
   unsigned slot=j->slots[id];
   if (slot==JVM_ON_STACK) return;
   if (slot==JVM_INLINE_FRAME) {
-    uint64_t offset=v->imm+(unsigned)j->f->frame_size;
-    local(j,J_LONG,j->frame_low_slot,0);
-    if (offset) { constant(j,J_LONG,offset); op(j,LADD); }
+    if (j->frame_elided) {
+      op(j,LCONST_0);
+    } else {
+      uint64_t offset=v->imm+(unsigned)j->f->frame_size;
+      local(j,J_LONG,j->frame_low_slot,0);
+      if (offset) { constant(j,J_LONG,offset); op(j,LADD); }
+    }
   } else if (slot==JVM_INLINE_IMM) {
     unsigned width=air_int_width(v->type);
     uint64_t bits=width && width<64 ? v->imm&((UINT64_C(1)<<width)-1) : v->imm;
@@ -488,21 +504,296 @@ static int has_result(const Jvm *j,unsigned id) {
 
 /* JVM memory deliberately uses native addresses only at the last step. The
  * verifier below makes every use of a derived frame address visible, and the
- * access here checks the entire byte interval before touching memory. */
-static void frame_access(Jvm *j,unsigned address,unsigned width) {
-  if (width>j->frame_size) { raise_exception(j,FRAME_FAIL); return; }
+ * access here checks the entire byte interval before touching memory.
+ * Return true only if the interval is statically known to be in bounds. */
+static int frame_access(Jvm *j,unsigned address,unsigned width) {
+  if (width>j->frame_size) { raise_exception(j,FRAME_FAIL); return 0; }
   /* frame_validate has proved this address relative to the aligned frame.
    * Check the complete, non-wrapping access interval at emission time. */
   const AirValue *v=&j->f->v[address];
   if (v->op==AIR_FRAME_ADDR && v->imm+(unsigned)j->f->frame_size<=j->frame_size-width)
-    return;
+    return 1;
   get(j,address); local(j,J_LONG,j->frame_low_slot,0); op(j,LSUB);
   constant(j,J_LONG,j->frame_size-width);
   invoke(j,CMPU);
   unsigned ok=jump_short(j,IFLE); raise_exception(j,FRAME_FAIL); here(j,ok);
+  return 0;
 }
 static void free_frame(Jvm *j) {
   local(j,J_LONG,j->frame_raw_slot,0); invoke(j,FRAME_FREE);
+}
+
+/* Whole-function scalar replacement for small, statically addressed words
+ * of the private AIR frame. Offset is relative to frame_low, whose native
+ * alignment includes frame_padding. Never move an ordinary guest address
+ * into this namespace. Each shadow initially contains the original bytes. */
+static int shadow_offset(const Jvm *j,unsigned address,uint64_t *offset) {
+  const AirFunction *f=j->f;
+  uint64_t delta=0;
+  for (unsigned depth=0;depth<8;depth++) {
+    const AirValue *v=&f->v[address];
+    if (air_int_width(v->type)!=64) return 0;
+    if (v->op==AIR_FRAME_ADDR) {
+      *offset=v->imm+delta;
+      return 1;
+    }
+    if (v->op==AIR_COPY) { address=v->a; continue; }
+    if (v->op!=AIR_ADD && v->op!=AIR_SUB) return 0;
+    unsigned src=v->a, cid=v->b;
+    if (v->op==AIR_ADD && f->v[v->a].op==AIR_IMM) {
+      src=v->b; cid=v->a;
+    }
+    if (f->v[cid].op!=AIR_IMM || air_int_width(f->v[cid].type)!=64) return 0;
+    delta+=v->op==AIR_ADD?f->v[cid].imm:0-f->v[cid].imm;
+    address=src;
+  }
+  return 0;
+}
+
+static int shadow_access(const Jvm *j,unsigned address,unsigned width,unsigned *word,unsigned *at) {
+  uint64_t address_offset;
+  if (!width || width>8 || j->frame_size<8 || !shadow_offset(j,address,&address_offset)) return 0;
+  unsigned offset=(unsigned)(address_offset&7);
+  uint64_t base=(address_offset&~UINT64_C(7))+(unsigned)j->f->frame_size;
+  if (base>j->frame_size-8 || offset+width>8) return 0;
+  *word=(unsigned)base; *at=offset;
+  return 1;
+}
+
+static unsigned shadow_find(const Jvm *j,unsigned word) {
+  for (unsigned i=0;i<j->nshadow;i++) if (j->shadow[i].word==word) return i;
+  return UINT_MAX;
+}
+
+static void shadow_load_native(Jvm *j,unsigned i) {
+  local(j,J_LONG,j->frame_low_slot,0);
+  if (j->shadow[i].word) { constant(j,J_LONG,j->shadow[i].word); op(j,LADD); }
+  invoke(j,FRAME_WORD_RAW);
+  local(j,J_LONG,j->shadow[i].slot,1);
+}
+
+static void shadow_store_native(Jvm *j,unsigned i) {
+  local(j,J_LONG,j->frame_low_slot,0);
+  if (j->shadow[i].word) { constant(j,J_LONG,j->shadow[i].word); op(j,LADD); }
+  local(j,J_LONG,j->shadow[i].slot,0);
+  invoke(j,FRAME_WORD_STORE_RAW);
+}
+
+static unsigned shadow_intersection(const Jvm *j,unsigned address,unsigned width) {
+  if (!j->frame_ref || !j->frame_ref[address]) return 0;
+  unsigned all=(1u<<j->nshadow)-1u;
+  uint64_t off;
+  if (!shadow_offset(j,address,&off)) return all;
+  off+=(unsigned)j->f->frame_size;
+  if (!width || width>j->frame_size || off>j->frame_size-width) return all;
+  unsigned mask=0;
+  for (unsigned i=0;i<j->nshadow;i++) {
+    unsigned word=j->shadow[i].word;
+    if (off<word+8 && word<off+width) mask|=1u<<i;
+  }
+  return mask;
+}
+
+static unsigned shadow_barrier(const Jvm *j,const AirValue *v,unsigned *writes) {
+  *writes=0;
+  if (!j->nshadow) return 0;
+  unsigned mask=0;
+  switch (v->op) {
+  case AIR_LOAD: case AIR_STORE: {
+    unsigned width=(unsigned)v->aux&15u,word,at;
+    if (shadow_access(j,v->a,width,&word,&at) && shadow_find(j,word)!=UINT_MAX) return 0;
+    mask=shadow_intersection(j,v->a,width);
+    if (v->op==AIR_STORE) *writes=mask;
+    return mask;
+  }
+  case AIR_BITOP:
+    if (j->frame_ref[v->a]) mask=(1u<<j->nshadow)-1u;
+    if (v->aux>>1) *writes=mask;
+    return mask;
+  case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL:
+  case AIR_MEMCMP_SMALL: case AIR_V128_BIN_MEM: {
+    int arity=air_arity(v->op);
+    unsigned width=v->op==AIR_V128_BIN_MEM?16:(unsigned)v->imm;
+    unsigned args[]={v->a,v->b,v->c};
+    for (int i=0;i<arity;i++) {
+      unsigned m=shadow_intersection(j,args[i],width);
+      mask|=m;
+      if (!i && v->op!=AIR_MEMCMP_SMALL) *writes=m;
+    }
+    return mask;
+  }
+  case AIR_CALL: {
+    const AirCall *call=&j->f->calls[v->aux];
+    for (unsigned i=0;i<call->nargs;i++)
+      if (j->frame_ref[j->f->call_args[call->arg_start+i].val]) {
+        /* Borrow annotations prove nonescape, not a fixed byte count or
+         * a readonly call. Materialize all shadows for this unknown alias. */
+        *writes=(1u<<j->nshadow)-1u;
+        return *writes;
+      }
+    return 0;
+  }
+  default: return 0;
+  }
+}
+
+static void shadow_memory(Jvm *j,const AirValue *v,unsigned id,unsigned i,unsigned at) {
+  int store=v->op==AIR_STORE;
+  unsigned type=kind(store?j->f->v[v->b].type:v->type),mode=(unsigned)v->aux,width=mode&15u;
+  unsigned slot=j->shadow[i].slot;
+  if (!store || width<8) local(j,J_LONG,slot,0);
+  if (!store) {
+    if (width<8) { small_int(j,at); small_int(j,mode&31u); invoke(j,FRAME_WORD_EXTRACT); }
+    if (type==J_FLOAT) { op(j,L2I); invoke(j,F_FROM_BITS); }
+    if (type==J_DOUBLE) invoke(j,D_FROM_BITS);
+    extend(j,air_int_width(v->type),0);
+    save_result(j,id);
+  } else {
+    get(j,v->b);
+    if (type==J_FLOAT) { invoke(j,F_BITS); op(j,I2L); }
+    if (type==J_DOUBLE) invoke(j,D_BITS);
+    if (width<8) { small_int(j,at); small_int(j,width); invoke(j,FRAME_WORD_MERGE); }
+    local(j,J_LONG,slot,1);
+  }
+}
+
+static unsigned shadow_def(const Jvm *j,const AirValue *v) {
+  unsigned word,at;
+  if (!j->nshadow || v->op!=AIR_STORE ||
+      !shadow_access(j,v->a,(unsigned)v->aux&15u,&word,&at)) return 0;
+  unsigned i=shadow_find(j,word);
+  return i==UINT_MAX ? 0 : 1u<<i;
+}
+
+static int shadow_edge(unsigned *in,unsigned to,unsigned mask) {
+  unsigned old=in[to];
+  in[to]|=mask;
+  return in[to]!=old;
+}
+
+/* Track words that may differ from the physical frame. A single uniform
+ * writeback at a barrier is enough at a merge: all incoming paths keep
+ * their exact current bits in their JVM local, clean or dirty. */
+static void shadow_flow(const Jvm *j,unsigned *in) {
+  const AirFunction *f=j->f;
+  unsigned all=(1u<<j->nshadow)-1u;
+  for (unsigned pass=0;pass<32;pass++) {
+    int changed=0;
+    for (unsigned k=0;k<f->nb;k++) {
+      const AirBlock *b=&f->block[k];
+      unsigned dirty=in[k];
+      for (unsigned i=b->start;i<b->end;i++) {
+        unsigned writes;
+        dirty&=~shadow_barrier(j,&f->v[i],&writes);
+        dirty|=shadow_def(j,&f->v[i]);
+      }
+      switch (b->exit) {
+      case AIR_SWITCH: {
+        const AirSwitch *sw=&f->switches[b->target];
+        changed|=shadow_edge(in,sw->default_block,dirty);
+        for (unsigned i=0;i<sw->count;i++)
+          changed|=shadow_edge(in,f->switch_cases[sw->start+i].block,dirty);
+        break;
+      }
+      case AIR_JNZ:
+        changed|=shadow_edge(in,k+1,dirty);
+        /* fall through */
+      case AIR_JMP: changed|=shadow_edge(in,b->target,dirty); break;
+      case AIR_NEXT: changed|=shadow_edge(in,k+1,dirty); break;
+      default: break;
+      }
+    }
+    if (!changed) return;
+  }
+  for (unsigned k=0;k<f->nb;k++) in[k]=all;
+}
+
+static void shadow_select_words(Jvm *j) {
+  const AirFunction *f=j->f;
+  enum { SHADOW_CANDIDATES = 64 };
+  struct Score { unsigned word, n, reads, writes; } scores[SHADOW_CANDIDATES];
+  unsigned count=0;
+  for (unsigned i=0;i<f->nv;i++) {
+    const AirValue *v=&f->v[i];
+    int store=v->op==AIR_STORE;
+    if (!store && v->op!=AIR_LOAD) continue;
+    unsigned word,at,mode=(unsigned)v->aux;
+    if (!shadow_access(j,v->a,mode&15u,&word,&at) ||
+        memory_helper(mode,kind(store?f->v[v->b].type:v->type),store)==HELPER_COUNT) continue;
+    unsigned k;
+    for (k=0;k<count;k++) if (scores[k].word==word) break;
+    if (k==count) {
+      if (count==SHADOW_CANDIDATES) continue;
+      scores[count++]=(struct Score){.word=word};
+    }
+    scores[k].n++;
+    if (store) scores[k].writes++; else scores[k].reads++;
+  }
+  /* Pick up to JVM_SHADOW_WORDS hottest words (all of them if count <= JVM_SHADOW_WORDS). */
+  for (unsigned i=0;i<count;i++) {
+    unsigned best=i;
+    for (unsigned k=i+1;k<count;k++)
+      if (scores[k].n>scores[best].n) best=k;
+    if (best!=i) { struct Score t=scores[i]; scores[i]=scores[best]; scores[best]=t; }
+  }
+  j->nshadow=0;
+  for (unsigned i=0;i<count && j->nshadow<JVM_SHADOW_WORDS;i++) {
+    j->shadow[j->nshadow++]=(FrameWord){scores[i].word,0};
+  }
+}
+
+static int shadow_can_elide_frame(const Jvm *j) {
+  const AirFunction *f=j->f;
+  if (!j->nshadow || !j->frame_ref) return 0;
+  for (unsigned i=0;i<f->nv;i++) {
+    const AirValue *v=&f->v[i];
+    switch (v->op) {
+    case AIR_LOAD: case AIR_STORE: {
+      if (v->op==AIR_STORE && j->frame_ref[v->b]) return 0;
+      if (!j->frame_ref[v->a]) break;
+      unsigned word,at;
+      if (!shadow_access(j,v->a,(unsigned)v->aux&15u,&word,&at) ||
+          shadow_find(j,word)==UINT_MAX) return 0;
+      break;
+    }
+    case AIR_BITOP:
+      if (j->frame_ref[v->a]) return 0;
+      break;
+    case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL:
+    case AIR_MEMCMP_SMALL: case AIR_V128_BIN_MEM: {
+      int arity=air_arity(v->op);
+      unsigned args[]={v->a,v->b,v->c};
+      for (int k=0;k<arity;k++) if (j->frame_ref[args[k]]) return 0;
+      break;
+    }
+    case AIR_CALL: {
+      const AirCall *call=&f->calls[v->aux];
+      for (unsigned k=0;k<call->nargs;k++)
+        if (j->frame_ref[f->call_args[call->arg_start+k].val]) return 0;
+      break;
+    }
+    case AIR_VSET:
+      if (j->frame_ref[v->a]) return 0;
+      break;
+    case AIR_SELECT:
+      if (j->frame_ref[v->b] || j->frame_ref[v->c]) return 0;
+      break;
+    case AIR_FRAME_ADDR: case AIR_ADD: case AIR_SUB: case AIR_COPY:
+      break;
+    default: {
+      int arity=air_arity(v->op);
+      unsigned args[]={v->a,v->b,v->c};
+      for (int k=0;k<arity;k++) if (j->frame_ref[args[k]]) return 0;
+      break;
+    }
+    }
+  }
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    if ((b->exit==AIR_RET || b->exit==AIR_JNZ || b->exit==AIR_SWITCH) &&
+        b->result!=UINT_MAX && b->result<f->nv && j->frame_ref[b->result]) return 0;
+  }
+  return 1;
 }
 
 static const char *emit_value(Jvm *j,const AirValue *v,unsigned id,unsigned *branch_cc) {
@@ -652,9 +943,13 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id,unsigned *bra
     else float_to_unsigned(j,a);
     break;
   case AIR_FRAME_ADDR:
-    local(j,J_LONG,j->frame_low_slot,0);
-    constant(j,J_LONG,v->imm+(unsigned)f->frame_size);
-    op(j,LADD);
+    if (j->frame_elided) {
+      op(j,LCONST_0);
+    } else {
+      local(j,J_LONG,j->frame_low_slot,0);
+      constant(j,J_LONG,v->imm+(unsigned)f->frame_size);
+      op(j,LADD);
+    }
     break;
   case AIR_CALL: {
     unsigned binding=j->call_binding ? j->call_binding[id] : 0;
@@ -701,7 +996,21 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id,unsigned *bra
     Helper helper=memory_helper(mode,store?bk:tk,store);
     if (helper==HELPER_COUNT)
       return "invalid JVM native memory width, flags, or value type";
-    if (j->frame_ref && j->frame_ref[a]) frame_access(j,a,mode&15);
+    if (j->nshadow) {
+      unsigned word,at;
+      if (shadow_access(j,a,mode&15,&word,&at)) {
+        unsigned i=shadow_find(j,word);
+        if (i!=UINT_MAX) { shadow_memory(j,v,id,i,at); return NULL; }
+      }
+    }
+    if (j->frame_ref && j->frame_ref[a]) {
+      int fixed=frame_access(j,a,mode&15);
+      /* frame_padding + f->frame_size is a multiple of 16. The immediate
+       * therefore decides alignment. Never change a checked owner's ABI. */
+      if (fixed && !j->checked_memory && !(f->v[a].imm&7) &&
+          (helper==LOAD_64 || helper==STORE_64))
+        helper=store ? ALIGNED_STORE_64 : ALIGNED_LOAD_64;
+    }
     get(j,a);
     if (store) get(j,b);
     invoke(j,helper);
@@ -775,7 +1084,7 @@ static const char *emit_exit(Jvm *j,const AirBlock *b,unsigned rt,unsigned cc) {
       get(j,b->result);
       if (air_int_signed(t)) extend(j,air_int_width(t),1);
     }
-    if (j->frame_ref) {
+    if (j->frame_ref && !j->frame_elided) {
       if (!returns_void) local(j,rt,j->ret_slot,1);
       go_block(j,f->nb); /* common epilogue, outside the protected body */
     } else op(j,return_op(rt));
@@ -1142,18 +1451,31 @@ static const char *bind_method(Jvm *j,const AirJvmMethod *m,size_t nmethods,size
   return NULL;
 }
 
-static void write_method(Jvm *j,Bytes *members,unsigned access,unsigned name,unsigned sig,
+typedef struct { unsigned first, end, handler, type; } ExceptionEntry;
+
+static void write_method_ex(Jvm *j,Bytes *members,unsigned access,unsigned name,unsigned sig,
                          unsigned code_attr,unsigned framed,unsigned try_start,
-                         unsigned try_end,unsigned handler) {
+                         unsigned try_end,unsigned handler,
+                         const ExceptionEntry *entries,unsigned count) {
   u2(members,access); u2(members,name); u2(members,sig); u2(members,1);
-  u2(members,code_attr); u4(members,(uint32_t)j->body.n+12+(framed?8:0));
+  u2(members,code_attr); u4(members,(uint32_t)j->body.n+12+8*(framed+count));
   u2(members,j->max_stack); u2(members,j->maxlocals); u4(members,(uint32_t)j->body.n);
   append(members,j->body.p,j->body.n);
-  u2(members,framed);
+  u2(members,framed+count);
+  for (unsigned i=0;i<count;i++) {
+    u2(members,entries[i].first); u2(members,entries[i].end);
+    u2(members,entries[i].handler); u2(members,entries[i].type);
+  }
   if (framed) {
     u2(members,try_start); u2(members,try_end); u2(members,handler); u2(members,0); /* catch all */
   }
   u2(members,0);
+}
+
+static void write_method(Jvm *j,Bytes *members,unsigned access,unsigned name,unsigned sig,
+                         unsigned code_attr,unsigned framed,unsigned try_start,
+                         unsigned try_end,unsigned handler) {
+  write_method_ex(j,members,access,name,sig,code_attr,framed,try_start,try_end,handler,NULL,0);
 }
 
 typedef struct { unsigned last, expires; } LocalLife;
@@ -1471,12 +1793,30 @@ done:
   return why;
 }
 
-static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const MethodRef *m,
-                                  unsigned *error_line) {
+static unsigned compacted_pc(unsigned pc,const Fixup *fix,size_t count,unsigned removed) {
+  size_t lo=0,hi=count;
+  while (lo<hi) {
+    size_t mid=lo+(hi-lo)/2;
+    if (fix[mid].pos<pc) lo=mid+1; else hi=mid;
+  }
+  return pc-(lo==count?removed:fix[lo].removed);
+}
+
+static const char *compile_method_pass(Jvm *j,Bytes *members,unsigned code_attr,const MethodRef *m,
+                                       const AirJvmMethod *spec,unsigned *error_line,int allow_shadow) {
   const AirFunction *f=j->f;
+  if (spec->nexceptions>65534 || (spec->nexceptions && !spec->exceptions))
+    return "invalid JVM exception table";
+  ExceptionEntry *entries=NULL;
+  if (spec->nexceptions) {
+    entries=calloc(spec->nexceptions,sizeof *entries);
+    if (!entries) return "cannot allocate JVM exception table";
+  }
   const char *why=NULL; unsigned line=0,rt=m->result_kind,base=0;
   int needs_scratch=0, framed=0, has_ret=0;
   unsigned try_start=0,try_end=0,handler=0;
+  unsigned *shadow_in=NULL;
+  j->nshadow=0; j->frame_elided=0;
   j->body.n=0; j->body.bad=0;
   j->max_stack=12; /* native operations use at most nine slots before a call */
   j->nfix=0;
@@ -1504,6 +1844,15 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     why=frame_validate(j,&line);
     if (why) goto done;
     line=0;
+    if (allow_shadow && !spec->nexceptions && !j->checked_memory && f->nv<=4000) {
+      shadow_select_words(j);
+      if (shadow_can_elide_frame(j)) {
+        j->frame_elided=1;
+        framed=0;
+      }
+    }
+  }
+  if (framed) {
     j->frame_raw_slot=base; base+=2;
     j->frame_low_slot=base; base+=2;
     if (has_ret && rt!=J_VOID) { j->ret_slot=base; base+=rt==J_FLOAT?1:2; }
@@ -1520,6 +1869,29 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     constant(j,J_LONG,UINT64_MAX-15); op(j,LAND);
     if (j->frame_padding) { constant(j,J_LONG,j->frame_padding); op(j,LADD); }
     local(j,J_LONG,j->frame_low_slot,1);
+  }
+  if (j->nshadow) {
+    unsigned original=base;
+    for (unsigned i=0;i<j->nshadow;i++) {
+      j->shadow[i].slot=base;
+      base+=2;
+    }
+    if (j->frame_elided) {
+      for (unsigned i=0;i<j->nshadow;i++) {
+        op(j,LCONST_0);
+        local(j,J_LONG,j->shadow[i].slot,1);
+      }
+    } else {
+      shadow_in=calloc(f->nb,sizeof *shadow_in);
+      if (!shadow_in) { j->nshadow=0; base=original; }
+      else {
+        shadow_flow(j,shadow_in);
+        for (unsigned i=0;i<j->nshadow;i++) {
+          op(j,LCONST_0);
+          local(j,J_LONG,j->shadow[i].slot,1);
+        }
+      }
+    }
   }
   for (unsigned i=0;i<f->nvars;i++) {
     if ((unsigned)f->vars[i].type>=AIR_TYPE_COUNT) { why="invalid JVM virtual variable type"; goto done; }
@@ -1539,6 +1911,7 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     int negated=0;
     unsigned pred=branch_predicate(j,b,&negated), cc=0;
     unsigned slot=base, nfree_one=0, nfree_two=0;
+    unsigned dirty=shadow_in ? shadow_in[k] : 0;
     j->labels[k]=(unsigned)j->body.n;
     for (unsigned i=b->start;i<b->end;i++) {
       const AirValue *v=&f->v[i]; line=(unsigned)v->line;
@@ -1572,7 +1945,14 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
           if (slot>65535) { why="JVM block exceeds 65535 local slots"; goto done; }
         }
       }
-      if (emit) why=emit_value(j,v,i,NULL);
+      if (emit) {
+        unsigned writes, reads=shadow_barrier(j,v,&writes);
+        for (unsigned m=reads&dirty;m;m&=m-1) shadow_store_native(j,(unsigned)__builtin_ctz(m));
+        why=emit_value(j,v,i,NULL);
+        if (!why) for (unsigned m=writes;m;m&=m-1) shadow_load_native(j,(unsigned)__builtin_ctz(m));
+        dirty=(dirty&~reads)|shadow_def(j,v);
+      }
+
       if (why) goto done;
       if (j->body.bad || j->cp.bad) break;
       for (unsigned v_id=end[i];v_id!=UINT_MAX;v_id=life[v_id].expires) {
@@ -1588,6 +1968,23 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     if (why || j->body.bad || j->cp.bad) break;
   }
   if (why) goto done;
+  unsigned count=0;
+  if (spec->nexceptions && !j->body.bad && !j->cp.bad) {
+    j->labels[f->nb]=(unsigned)j->body.n;
+    for (size_t i=0;i<spec->nexceptions;i++) {
+      const AirJvmExceptionRegion *e=&spec->exceptions[i];
+      if (e->first>=e->end || e->end>f->nb || e->handler>=f->nb ||
+          (e->handler>=e->first && e->handler<e->end) ||
+          !e->type || !identifier(e->type,1)) {
+        why="invalid JVM exception region"; goto done;
+      }
+      unsigned first=j->labels[e->first],end=j->labels[e->end];
+      if (first==end) continue;
+      entries[count++]=(ExceptionEntry){first,end,(unsigned)j->body.n,cls(j,e->type)};
+      op(j,POP); /* pop exception before entering the AIR block */
+      go_block(j,e->handler);
+    }
+  }
   if (framed && !j->body.bad && !j->cp.bad) {
     try_end=(unsigned)j->body.n;
     if (has_ret) {
@@ -1602,21 +1999,39 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
     free_frame(j); op(j,ATHROW);
   }
   if (j->body.bad || j->cp.bad) { why="JVM method or constant pool exceeds classfile limits, or allocation failed"; goto done; }
-  if (framed) {
+  if (allow_shadow && j->nshadow && !j->frame_elided && j->body.n>=7800) {
+    why="RETRY_NO_SHADOW";
+    goto done;
+  }
+  if (framed && !spec->nexceptions && !j->nshadow) {
     why=outline_framed(j,members,code_attr,m,&try_end,&handler);
     if (why) goto done;
   }
   for (size_t i=0;i<j->nfix;i++) j->fix[i].block=j->labels[j->fix[i].block];
   unsigned removed=link_branches(&j->body,j->fix,j->nfix);
   if (framed) { try_end-=removed; handler-=removed; }
-  write_method(j,members,0x0809,m->name,m->sig,code_attr,(unsigned)framed,
-               try_start,try_end,handler);
+  for (unsigned i=0;i<count;i++) {
+    entries[i].first=compacted_pc(entries[i].first,j->fix,j->nfix,removed);
+    entries[i].end=compacted_pc(entries[i].end,j->fix,j->nfix,removed);
+    entries[i].handler=compacted_pc(entries[i].handler,j->fix,j->nfix,removed);
+  }
+  write_method_ex(j,members,0x0809,m->name,m->sig,code_attr,(unsigned)framed,
+                  try_start,try_end,handler,entries,count);
   if (members->bad) why="cannot allocate JVM class members";
 done:
   free(j->slots); free(j->var); free(j->labels); free(j->frame_ref);
+  free(entries); free(shadow_in);
   free(life); free(end); free(free_one); free(free_two); free(read_var); free(alias);
   j->slots=NULL; j->var=NULL; j->labels=NULL; j->frame_ref=NULL;
   *error_line=line;
+  return why;
+}
+
+static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const MethodRef *m,
+                                  const AirJvmMethod *spec,unsigned *error_line) {
+  const char *why=compile_method_pass(j,members,code_attr,m,spec,error_line,1);
+  if (why && strcmp(why,"RETRY_NO_SHADOW")==0)
+    why=compile_method_pass(j,members,code_attr,m,spec,error_line,0);
   return why;
 }
 
@@ -1786,7 +2201,7 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
   for (size_t i=0;i<nmethods;i++) {
     j.f=methods[i].function; line=0;
     if (module) why=bind_method(&j,&methods[i],nmethods,nimports,nglobals,nblobs,native_memory,&line);
-    if (!why) why=compile_method(&j,&members,code_attr,&m[i],&line);
+    if (!why) why=compile_method(&j,&members,code_attr,&m[i],&methods[i],&line);
     free(j.call_binding); free(j.global_binding); free(j.symbolic_callee); free(j.address_binding); free(j.blob_binding); free(j.managed_call);
     j.call_binding=NULL; j.global_binding=NULL; j.symbolic_callee=NULL; j.address_binding=NULL; j.blob_binding=NULL; j.managed_call=NULL;
     if (why) goto done;

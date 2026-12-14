@@ -43,11 +43,13 @@ public final class NativeCalls {
         private final long handle;
         private final String signature;
         private final MethodHandle call;
+        private final MethodHandle direct;
 
-        private Registration(long handle, String signature, MethodHandle call) {
+        private Registration(long handle, String signature, MethodHandle call, MethodHandle direct) {
             this.handle = handle;
             this.signature = signature;
             this.call = call;
+            this.direct = direct;
         }
 
         /** AIR call target: a native address or an opaque, call-only managed token. */
@@ -88,7 +90,9 @@ public final class NativeCalls {
         }
         FunctionDescriptor desc = FunctionDescriptor.of(layout(type.returnType()), parameters);
         MethodHandle call = Linker.nativeLinker().downcallHandle(symbol, desc);
-        Registration entry = new Registration(address, signature, rawCarriers(call, type));
+        MethodHandle direct = rawDirect(call, type);
+        Registration entry = new Registration(
+                address, signature, direct.asSpreader(long[].class, type.parameterCount()), direct);
         if (NATIVE.putIfAbsent(entry.handle, entry) != null) {
             throw new IllegalArgumentException("Native symbol already registered");
         }
@@ -113,6 +117,7 @@ public final class NativeCalls {
     public static final class ManagedTarget {
         private final String signature;
         private final MethodHandle call;
+        private final MethodHandle direct;
 
         public ManagedTarget(MethodHandle target, String signature) {
             Objects.requireNonNull(target, "target");
@@ -121,7 +126,8 @@ public final class NativeCalls {
                 throw new IllegalArgumentException("Managed method type does not match signature");
             }
             this.signature = signature;
-            this.call = rawCarriers(target, type);
+            this.direct = rawDirect(target, type);
+            this.call = direct.asSpreader(long[].class, type.parameterCount());
         }
 
         public long invoke(long[] rawArgs) {
@@ -133,7 +139,7 @@ public final class NativeCalls {
             if (id > MANAGED_ID_MASK)
                 throw new IllegalStateException("Out of managed call handles");
 
-            Registration entry = new Registration(MANAGED_TAG | id, signature, call);
+            Registration entry = new Registration(MANAGED_TAG | id, signature, call, direct);
             if (!MANAGED.compareAndSet(slot(entry.handle), null, entry))
                 OVERFLOW.put(entry.handle, entry);
             return entry;
@@ -159,6 +165,36 @@ public final class NativeCalls {
             throw new IllegalArgumentException("Expected a managed AIR call handle");
         }
         return invokeRegistered(managed(handle), rawArgs, signature);
+    }
+
+    /** Zero-allocation 4-arg managed call (e.g. DCTransform). */
+    public static long invokeManaged4(
+            long handle, long a0, long a1, long a2, long a3, String signature) {
+        Registration entry = managed(handle);
+        if (entry == null)
+            throw new IllegalArgumentException("Call handle and signature are not registered");
+        try {
+            return (long) entry.direct.invokeExact(a0, a1, a2, a3);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException("Registered call failed", t);
+        }
+    }
+
+    /** Zero-allocation 5-arg managed call (e.g. DCLighting). */
+    public static long invokeManaged5(
+            long handle, long a0, long a1, long a2, long a3, long a4, String signature) {
+        Registration entry = managed(handle);
+        if (entry == null)
+            throw new IllegalArgumentException("Call handle and signature are not registered");
+        try {
+            return (long) entry.direct.invokeExact(a0, a1, a2, a3, a4);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new IllegalStateException("Registered call failed", t);
+        }
     }
 
     private static boolean hasManagedTag(long handle) {
@@ -215,7 +251,7 @@ public final class NativeCalls {
         };
     }
 
-    private static MethodHandle rawCarriers(MethodHandle call, MethodType type) {
+    private static MethodHandle rawDirect(MethodHandle call, MethodType type) {
         MethodHandle[] adapters = new MethodHandle[type.parameterCount()];
         for (int i = 0; i < adapters.length; ++i) {
             Class<?> param = type.parameterType(i);
@@ -226,7 +262,7 @@ public final class NativeCalls {
         if (result != long.class) {
             call = MethodHandles.filterReturnValue(call, result == float.class ? PACK_F : PACK_D);
         }
-        return call.asSpreader(long[].class, adapters.length);
+        return call;
     }
 
     private static MemoryLayout layout(Class<?> type) {

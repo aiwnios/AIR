@@ -119,6 +119,20 @@ py_test(
 )
 
 py_test(
+    name = "air_jvm_word_class_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_word_class.py"],
+    main = "tests/test_jvm_word_class.py",
+    args = ["--skip-is-success"],
+    data = [
+        "runtime/java24/air/runtime/AirWordClass.java",
+        "tests/JvmPredicateBranchOracle.java",
+        "tests/JvmWordClassOracle.java",
+    ],
+    tags = ["manual", "requires-jdk"],
+)
+
+py_test(
     name = "air_jvm_unsafe_test",
     size = "medium",
     srcs = ["tests/test_jvm_unsafe.py"],
@@ -170,6 +184,18 @@ py_test(
 filegroup(
     name = "jvm_foreign_calls_src",
     srcs = ["runtime/java22/air/runtime/NativeCalls.java"],
+)
+
+# All Java runtime sources read by the consumer's standalone JAR builder.
+filegroup(
+    name = "jvm_guest_runtime_src",
+    srcs = [
+        ":jvm_foreign_calls_src",
+        ":jvm_static_data_src",
+        "runtime/java/air/runtime/ModuleBlobs.java",
+        "runtime/java/air/runtime/TaskContext.java",
+        "runtime/java24/air/runtime/AirWordClass.java",
+    ],
 )
 
 cc_binary(

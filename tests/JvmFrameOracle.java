@@ -43,6 +43,17 @@ class JvmFrameOracle {
         }
         long ptr = NativeMemory.allocate(8);
         try {
+            for (long bits : new long[] {Long.MIN_VALUE, Long.MAX_VALUE, -1, 0x1122334455667788L}) {
+                NativeMemory.store(ptr, bits, 8);
+                if (FrameMixed.calc(ptr, 1) != bits || FrameNegative.calc(ptr, 1) != bits
+                        || FrameUnaligned.calc(ptr, 1) != bits)
+                    throw new AssertionError("incorrect frame word or byte order");
+            }
+            try {
+                FrameOverrun.calc(ptr, 1); // aligned, but one past the end
+                throw new AssertionError("missing static frame bounds check");
+            } catch (IndexOutOfBoundsException expected) {
+            }
             NativeMemory.store(ptr, 222, 8);
             for (int i = 0; i < 1000; ++i) {
                 for (int n = 0; n <= 11; ++n) {
