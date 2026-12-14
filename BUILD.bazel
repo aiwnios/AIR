@@ -163,7 +163,7 @@ py_test(
     srcs = ["tests/test_jvm_frame.py"],
     main = "tests/test_jvm_frame.py",
     args = ["$(rootpath :airc)", "$(rootpath :jvm_runtime_src)"],
-    data = [":airc", ":jvm_runtime_src", "tests/JvmFrameOracle.java"],
+    data = [":airc", ":jvm_runtime_src", "tests/JvmFrameOracle.java", "tests/JvmLiveFrameOracle.java"],
     tags = ["manual", "requires-jdk"],
 )
 

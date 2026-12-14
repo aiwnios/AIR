@@ -2,14 +2,61 @@ import air.runtime.NativeCalls;
 import java.lang.foreign.Arena;
 import java.lang.foreign.Linker;
 import java.lang.foreign.SymbolLookup;
+import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.nio.file.Path;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 public final class JvmManagedModuleOracle {
     public static double left(long j, float f, double d) { return d - j * f; }
     public static double right(long j, float f, double d) { return d + j * f; }
     public static long plus(long j) { return j + 8; }
+    private static long pause(CountDownLatch entered, CountDownLatch resume, long j) throws Exception {
+        entered.countDown();
+        if (!resume.await(10, TimeUnit.SECONDS)) throw new AssertionError("timed out waiting for close");
+        return j + 1;
+    }
+
+    // Keep an older registration live while the next ID wraps to its slot.
+    private static NativeCalls.Registration nextGeneration(MethodHandle target) {
+        for (int i = 1; i < 8192; ++i) NativeCalls.registerManaged(target, "J:J").close();
+        return NativeCalls.registerManaged(target, "J:J");
+    }
+
+    private static void generations() throws Exception {
+        var lookup = MethodHandles.lookup();
+        var plus = lookup.findStatic(JvmManagedModuleOracle.class, "plus", MethodType.methodType(long.class, long.class));
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var paused = lookup.findStatic(JvmManagedModuleOracle.class, "pause",
+            MethodType.methodType(long.class, CountDownLatch.class, CountDownLatch.class, long.class))
+            .bindTo(entered).bindTo(resume);
+        try (var first = NativeCalls.registerManaged(paused, "J:J"); var second = nextGeneration(plus)) {
+            long old = first.handle(), spill = second.handle();
+            var running = new FutureTask<>(() -> ManagedModule.step(old, 3));
+            Thread.startVirtualThread(running);
+            try {
+                if (!entered.await(10, TimeUnit.SECONDS)) throw new AssertionError("call did not start");
+                first.close();
+                rejected(() -> ManagedModule.step(old, 3));
+                rejected(() -> NativeCalls.invokeManaged(spill, new long[]{3}, "D:D"));
+                if (NativeCalls.invoke(spill, new long[]{3}, "J:J") != 11)
+                    throw new AssertionError("lost overflow registration");
+                try (var third = nextGeneration(plus)) {
+                    first.close();
+                    rejected(() -> ManagedModule.step(old, 3));
+                    if (ManagedModule.step(spill, 4) != 12) throw new AssertionError("lost live generation");
+                    second.close();
+                    rejected(() -> ManagedModule.step(spill, 4));
+                    if (ManagedModule.step(third.handle(), 5) != 13) throw new AssertionError("lost new owner");
+                }
+            } finally { resume.countDown(); }
+            if (running.get(10, TimeUnit.SECONDS) != 4) throw new AssertionError("retirement broke in-flight call");
+        }
+    }
 
     private static void rejected(Runnable action) {
         try {
@@ -65,6 +112,7 @@ public final class JvmManagedModuleOracle {
             expired = step.handle();
         }
         rejected(() -> ManagedModule.step(expired,11));
+        generations();
         System.out.println("2,048 iterations of two managed targets and J/F/D signature checks with FFM denied");
     }
 }

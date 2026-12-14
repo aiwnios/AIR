@@ -2,6 +2,16 @@ import air.runtime.NativeMemory;
 
 class JvmFrameOracle {
     public static void main(String[] args) {
+        // A leaked frame on any generated return/exception will fail this LIFO pop.
+        long sentinel = NativeMemory.allocateFrame(1, 0);
+        try {
+            checkGeneratedFrames();
+        } finally {
+            NativeMemory.freeFrame(sentinel);
+        }
+    }
+
+    private static void checkGeneratedFrames() {
         long helpers = java.util.Arrays.stream(FrameRegions.class.getDeclaredMethods())
                 .filter(m -> m.isSynthetic() && java.lang.reflect.Modifier.isPrivate(m.getModifiers()))
                 .count();

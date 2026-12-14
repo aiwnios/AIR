@@ -12,6 +12,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Optional Java 22+ bridge for trusted, explicitly registered call targets.
@@ -24,7 +25,12 @@ public final class NativeCalls {
     private static final long MANAGED_ID_MASK = 0xffffffffL;
     private static final AtomicLong NEXT_MANAGED_ID = new AtomicLong(1);
     private static final ConcurrentMap<Long, Registration> NATIVE = new ConcurrentHashMap<>();
-    private static final ConcurrentMap<Long, Registration> MANAGED = new ConcurrentHashMap<>();
+    // Managed IDs are dense and never reused. Each registration lives in
+    // exactly one place until close: an indexed slot, or the overflow map
+    // when an older generation still occupies that slot. Avoid boxing a
+    // Long on every generated callback, without retaining retired targets.
+    private static final AtomicReferenceArray<Registration> MANAGED = new AtomicReferenceArray<>(8192);
+    private static final ConcurrentMap<Long, Registration> OVERFLOW = new ConcurrentHashMap<>();
     private static final MethodHandle UNPACK_F = adapter("unpackF", float.class, long.class);
     private static final MethodHandle UNPACK_D = adapter("unpackD", double.class, long.class);
     private static final MethodHandle PACK_F = adapter("packF", long.class, float.class);
@@ -48,7 +54,8 @@ public final class NativeCalls {
 
         /** Prevent future lookups. The caller must let outstanding calls return before unloading. */
         @Override public void close() {
-            registry(handle).remove(handle, this);
+            if (!hasManagedTag(handle)) NATIVE.remove(handle, this);
+            else if (!MANAGED.compareAndSet(slot(handle), this, null)) OVERFLOW.remove(handle, this);
         }
     }
 
@@ -88,18 +95,41 @@ public final class NativeCalls {
      * memory address and is never passed to the foreign linker.
      */
     public static Registration registerManaged(MethodHandle target, String signature) {
-        Objects.requireNonNull(target, "target");
-        MethodType type = parse(signature);
-        if (!type.equals(target.type())) {
-            throw new IllegalArgumentException("Managed method type does not match signature");
-        }
-        MethodHandle call = rawCarriers(target, type);
-        long id = NEXT_MANAGED_ID.getAndUpdate(value -> value <= MANAGED_ID_MASK ? value + 1 : value);
-        if (id > MANAGED_ID_MASK) throw new IllegalStateException("Out of managed call handles");
+        return new ManagedTarget(target, signature).register();
+    }
 
-        Registration entry = new Registration(MANAGED_TAG | id, signature, call);
-        MANAGED.put(entry.handle, entry);
-        return entry;
+    /**
+     * A Java target adapted by its owner before publication. Its lifetime is
+     * independent of its public tokens: unregistering a token prevents new
+     * lookups, but an owner that already acquired the target can finish a call.
+     * There is intentionally no way to obtain this object from a token.
+     */
+    public static final class ManagedTarget {
+        private final String signature;
+        private final MethodHandle call;
+
+        public ManagedTarget(MethodHandle target, String signature) {
+            Objects.requireNonNull(target, "target");
+            MethodType type = parse(signature);
+            if (!type.equals(target.type())) {
+                throw new IllegalArgumentException("Managed method type does not match signature");
+            }
+            this.signature = signature;
+            this.call = rawCarriers(target, type);
+        }
+
+        public long invoke(long[] rawArgs) {
+            return invokeAdapted(call, rawArgs, signature);
+        }
+
+        public Registration register() {
+            long id = NEXT_MANAGED_ID.getAndUpdate(value -> value <= MANAGED_ID_MASK ? value + 1 : value);
+            if (id > MANAGED_ID_MASK) throw new IllegalStateException("Out of managed call handles");
+
+            Registration entry = new Registration(MANAGED_TAG | id, signature, call);
+            if (!MANAGED.compareAndSet(slot(entry.handle), null, entry)) OVERFLOW.put(entry.handle, entry);
+            return entry;
+        }
     }
 
     /**
@@ -108,7 +138,7 @@ public final class NativeCalls {
      * result is zero-extended into the returned long.
      */
     public static long invoke(long handle, long[] rawArgs, String signature) {
-        return invokeRegistered(registry(handle), handle, rawArgs, signature);
+        return invokeRegistered(hasManagedTag(handle) ? managed(handle) : NATIVE.get(handle), rawArgs, signature);
     }
 
     /**
@@ -119,28 +149,35 @@ public final class NativeCalls {
         if (!hasManagedTag(handle)) {
             throw new IllegalArgumentException("Expected a managed AIR call handle");
         }
-        return invokeRegistered(MANAGED, handle, rawArgs, signature);
+        return invokeRegistered(managed(handle), rawArgs, signature);
     }
 
     private static boolean hasManagedTag(long handle) {
         return (handle & ~MANAGED_ID_MASK) == MANAGED_TAG;
     }
 
-    private static ConcurrentMap<Long, Registration> registry(long handle) {
-        return hasManagedTag(handle) ? MANAGED : NATIVE;
+    private static int slot(long handle) {
+        return (int) handle & (MANAGED.length() - 1);
     }
 
-    private static long invokeRegistered(ConcurrentMap<Long, Registration> registered,
-                                         long handle, long[] rawArgs, String signature) {
-        Registration entry = registered.get(handle);
+    private static Registration managed(long handle) {
+        Registration entry = MANAGED.get(slot(handle));
+        return entry != null && entry.handle == handle ? entry : OVERFLOW.get(handle);
+    }
+
+    private static long invokeRegistered(Registration entry, long[] rawArgs, String signature) {
         if (entry == null || !entry.signature.equals(signature)) {
             throw new IllegalArgumentException("Call handle and signature are not registered");
         }
+        return invokeAdapted(entry.call, rawArgs, signature);
+    }
+
+    private static long invokeAdapted(MethodHandle call, long[] rawArgs, String signature) {
         if (rawArgs == null || rawArgs.length != signature.length() - 2) {
             throw new IllegalArgumentException("Argument count does not match registered signature");
         }
         try {
-            return (long) entry.call.invokeExact(rawArgs);
+            return (long) call.invokeExact(rawArgs);
         } catch (RuntimeException | Error e) {
             throw e;
         } catch (Throwable t) {

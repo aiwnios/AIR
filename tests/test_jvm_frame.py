@@ -180,8 +180,10 @@ def verify(opts, work):
              "fn nope i64\nframe 16 0 0\nblock 0\n0 = frame_addr i64 0 0 0 0 -8\n" + body,
              ok=False)
     oracle = Path(__file__).resolve().with_name("JvmFrameOracle.java")
-    run([opts.javac, "-classpath", ".", "-d", ".", opts.runtime, oracle], work)
-    print(run([opts.java, "-Xverify:all", "-classpath", ".", "JvmFrameOracle"], work).stdout.strip())
+    oracles = [oracle, oracle.with_name("JvmLiveFrameOracle.java")]
+    run([opts.javac, "-classpath", ".", "-d", ".", opts.runtime, *oracles], work)
+    for test in oracles:
+        print(run([opts.java, "-Xverify:all", "-classpath", ".", test.stem], work).stdout.strip())
 
 
 if __name__ == "__main__":

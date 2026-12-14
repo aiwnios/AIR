@@ -2,6 +2,7 @@ package air.runtime;
 
 import java.lang.reflect.Field;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import sun.misc.Unsafe;
 
 /**
@@ -42,8 +43,39 @@ public final class NativeMemory {
         MEMORY.freeMemory(addr);
     }
 
-    private record LiveFrame(long raw,long first,long size) {}
-    private static final ThreadLocal<java.util.ArrayDeque<LiveFrame>> FRAMES = new ThreadLocal<>();
+    // Reuse only the thread's metadata, never the native allocations. Each
+    // live entry is [raw allocation, first accessible byte, byte count].
+    private static final class FrameStack {
+        private static final int WORDS = 3;
+        private long[] entries = new long[8 * WORDS];
+        private int used;
+
+        void push(long raw, long first, long size) {
+            if (used == entries.length)
+                entries = Arrays.copyOf(entries, Math.multiplyExact(used, 2));
+            entries[used] = raw;
+            entries[used + 1] = first;
+            entries[used + 2] = size;
+            used += WORDS;
+        }
+
+        boolean pop(long raw) {
+            if (used == 0 || entries[used - WORDS] != raw) return false;
+            used -= WORDS;
+            return true;
+        }
+
+        long remaining(long pointer) {
+            for (int i = used - WORDS; i >= 0; i -= WORDS) {
+                long offset = pointer - entries[i + 1];
+                long size = entries[i + 2];
+                if (Long.compareUnsigned(offset, size) < 0) return size - offset;
+            }
+            return -1;
+        }
+    }
+
+    private static final ThreadLocal<FrameStack> FRAMES = new ThreadLocal<>();
 
     /** Allocate the emitter's 16-byte aligned, thread-owned guest frame. */
     public static long allocateFrame(long size,long padding) {
@@ -53,10 +85,10 @@ public final class NativeMemory {
         try {
             var stack=FRAMES.get();
             if(stack==null) {
-                stack=new java.util.ArrayDeque<>();
+                stack=new FrameStack();
                 FRAMES.set(stack);
             }
-            stack.push(new LiveFrame(address,((address+15)&~15L)+padding,size));
+            stack.push(address,((address+15)&~15L)+padding,size);
             return address;
         } catch(RuntimeException | Error failure) {
             free(address);
@@ -67,21 +99,17 @@ public final class NativeMemory {
     /** Retire the frame before freeing its memory, including on exceptional return. */
     public static void freeFrame(long raw) {
         var stack=FRAMES.get();
-        if(stack==null || stack.isEmpty() || stack.peek().raw()!=raw)
+        if(stack==null || !stack.pop(raw))
             throw new IllegalStateException("Guest frames must close in allocation order");
-        stack.pop();
         free(raw);
+        // Don't retain a deep recursion's high-water mark on a long-lived worker.
+        if (stack.used == 0 && stack.entries.length > 256 * FrameStack.WORDS) FRAMES.remove();
     }
 
     /** Remaining live bytes on this thread, or -1 outside its emitted guest frames. */
     public static long frameBytesRemaining(long pointer) {
         var stack=FRAMES.get();
-        if(stack!=null)
-            for(var frame:stack) {
-                long offset=pointer-frame.first();
-                if(Long.compareUnsigned(offset,frame.size())<0) return frame.size()-offset;
-            }
-        return -1;
+        return stack == null ? -1 : stack.remaining(pointer);
     }
 
     public static byte[] readFrame(long pointer,int count) {
