@@ -60,7 +60,7 @@ typedef enum { DIVU, REMU, CMPU, SQRT, ABSF, ABSD, F_FROM_BITS, D_FROM_BITS,
                LOAD_I8, LOAD_U8, LOAD_I16, LOAD_U16, LOAD_I32, LOAD_U32, LOAD_64,
                LOAD_F32, LOAD_F64, STORE_8, STORE_16, STORE_32, STORE_64, STORE_F32, STORE_F64,
                FRAME_ALLOC, FRAME_FREE, ALIGNED_LOAD_64, ALIGNED_STORE_64,
-               MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
+               NON_NULL_ADDRESS, MEM_COPY, MEM_SET, MEM_CMP, VEC_MEM,
                MEM_BITOP, FRAME_BITOP, FRAME_FAIL, NATIVE_CALL, MANAGED_CALL,
                SEGMENT_LOAD, MODULE_BLOB, PACK_FRAME_ARGS,
                FRAME_WORD_RAW, FRAME_WORD_STORE_RAW, FRAME_WORD_EXTRACT, FRAME_WORD_MERGE,
@@ -102,6 +102,7 @@ static const struct { const char *owner, *name, *desc; } helpers[] = {
   [ALIGNED_STORE_64]={"air/runtime/NativeMemory","storeAligned64","(JJ)V"},
   [FRAME_ALLOC]={"air/runtime/NativeMemory","allocateFrame","(JJ)J"},
   [FRAME_FREE]={"air/runtime/NativeMemory","freeFrame","(J)V"},
+  [NON_NULL_ADDRESS]={"air/runtime/NativeMemory","nonNullAddress","(J)J"},
   [MEM_COPY]={"air/runtime/NativeMemory","copySmall","(JJI)V"},
   [MEM_SET]={"air/runtime/NativeMemory","setSmall","(JII)V"},
   [MEM_CMP]={"air/runtime/NativeMemory","compareSmall","(JJI)J"},
@@ -1034,6 +1035,10 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id,unsigned *bra
         helper=store ? ALIGNED_STORE_64 : ALIGNED_LOAD_64;
     }
     get(j,a);
+    /* Keep the native-address profile's null diagnostic for external
+     * pointers. Proven frame addresses and checked owners need no extra call. */
+    if (!j->checked_memory && (!j->frame_ref || !j->frame_ref[a]))
+      invoke(j,NON_NULL_ADDRESS);
     if (store) get(j,b);
     invoke(j,helper);
     if (store) return NULL;

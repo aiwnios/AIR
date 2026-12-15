@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   jvm:
-    name: AIR tests (JDK 25)
+    name: AIR native, JVM and Wasm tests
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -26,13 +26,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+      # Node 22 can validate memory64 modules, but its JS Memory.grow
+      # cannot take the BigInt page count exercised by the wasm64 oracle.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '26'
+          package-manager-cache: false
       - name: Configure and build
         run: |
           cmake -S . -B build -DAIR_BUILD_TESTS=ON \
             -DAIR_JAVA="$JAVA_HOME/bin/java" -DAIR_JAVAC="$JAVA_HOME/bin/javac" \
-            -DAIR_JAVAP="$JAVA_HOME/bin/javap"
+            -DAIR_JAVAP="$JAVA_HOME/bin/javap" -DAIR_NODE="$(command -v node)"
           cmake --build build --parallel 2
-      - name: Run native and JVM tests
+      - name: Run native, JVM and Wasm tests
         run: ctest --test-dir build --output-on-failure --no-tests=error
 
 
@@ -64,7 +70,7 @@ jobs:
           [[ "$air_sha" =~ ^[0-9a-f]{40}$ ]]
           echo "sha=$air_sha" >> "$GITHUB_OUTPUT"
 
-      - name: Check out the exact AIR submodule revision privately
+      - name: Check out the exact AIR submodule revision
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.pin.outputs.sha }}

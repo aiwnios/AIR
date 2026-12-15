@@ -173,19 +173,21 @@ def verify(opts, work):
     emit(opts, work, "CrossRegionLive", slot_regions(keep_live=True))
     emit(opts, work, "FrameRegions", outlined_frame())
     emit(opts, work, "FrameLoop", LOOP)
-    # Nine bytes below the frame base require seven bytes of padding.
-    # Prove the emitter tests the resulting address, not just the raw offset.
-    for cls, offset, aligned in [
+    # The frame low address includes padding for the nine-byte local area.
+    # A complete aligned word can be scalar-replaced, but an unaligned
+    # access spanning two words (or one beyond the frame) needs the frame.
+    for cls, offset, scalar_replaced in [
             ("FrameMixed", 40, True), ("FrameNegative", -8, True),
             ("FrameUnaligned", 39, False), ("FrameOverrun", 48, False)]:
         emit(opts, work, cls, MIXED.replace("frame_addr i64 0 0 0 0 40",
                                           f"frame_addr i64 0 0 0 0 {offset}"))
         image = (work / (cls + ".class")).read_bytes()
-        if b"load64" not in image:  # raw caller pointer, no alignment guarantee
+        if b"load64" not in image:  # raw caller pointer, no frame proof
             raise AssertionError(f"{cls}: raw pointer incorrectly specialized")
-        for op in (b"loadAligned64", b"storeAligned64"):
-            if (op in image) != aligned:
-                raise AssertionError(f"{cls}: unexpected dispatch for {op!r}")
+        if (b"allocateFrame" not in image) != scalar_replaced:
+            raise AssertionError(f"{cls}: unexpected frame allocation")
+        if b"loadAligned64" in image or b"storeAligned64" in image:
+            raise AssertionError(f"{cls}: unexpected physical aligned-word dispatch")
     emit(opts, work, "NoFrame", LOOP, target="jvm", ok=False)
     for i, body in enumerate(INVALID):
         emit(opts, work, f"BadFrame{i}",

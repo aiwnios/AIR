@@ -528,6 +528,12 @@ public final class NativeMemory {
         return dst;
     }
 
+    /** Entry point used by AOT bytecode before dereferencing external native pointers. */
+    public static long nonNullAddress(long addr) {
+        requireAddress(addr);
+        return addr;
+    }
+
     private static void requireAddress(long addr) {
         if (addr == 0)
             throw new IllegalArgumentException("Null native-memory address");
