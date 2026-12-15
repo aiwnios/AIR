@@ -24,6 +24,10 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="air-jvm-address-providers-") as work:
         run([args.emitter], work)
         code = run([args.javap, "-p", "-classpath", ".", "-c", "Addresses"], work)
+        # Linked embeddings can project the typed memory helper ABI onto a
+        # different provider. Do not inject a standalone-only helper there.
+        if "nonNullAddress" in code:
+            raise RuntimeError("Standalone native-pointer helper leaked into a linked module")
         for expected in ("JvmAddressOracle$Provider.buffer:()J", "JvmAddressOracle$Provider.cell:()J"):
             if not any("invokestatic" in line and expected in line for line in code.splitlines()):
                 raise RuntimeError("Missing address provider for " + expected)

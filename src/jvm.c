@@ -126,6 +126,7 @@ typedef struct { unsigned word,slot; } FrameWord;
 typedef struct {
   Bytes cp, body;
   const char *checked_memory; /* Memory helper owner, NULL for ordinary classes. */
+  int standalone_native_memory;
   unsigned cp_count, method[HELPER_COUNT], owner[HELPER_COUNT];
   unsigned *slots, *var, *labels, args[255];
   unsigned *call_binding, *global_binding, *address_binding, *blob_binding;
@@ -1035,9 +1036,9 @@ static const char *emit_value(Jvm *j,const AirValue *v,unsigned id,unsigned *bra
         helper=store ? ALIGNED_STORE_64 : ALIGNED_LOAD_64;
     }
     get(j,a);
-    /* Keep the native-address profile's null diagnostic for external
-     * pointers. Proven frame addresses and checked owners need no extra call. */
-    if (!j->checked_memory && (!j->frame_ref || !j->frame_ref[a]))
+    /* Standalone jvm-unsafe owns its native-pointer diagnostic. Modules
+     * depend only on the typed memory ABI, which embeddings may rebind. */
+    if (j->standalone_native_memory && (!j->frame_ref || !j->frame_ref[a]))
       invoke(j,NON_NULL_ADDRESS);
     if (store) get(j,b);
     invoke(j,helper);
@@ -2150,7 +2151,8 @@ static int compile_class(const char *class_name,const AirJvmMethod *methods,size
   }
   if (!identifier(class_name,1)) return air_compile_fail(error,"invalid JVM class name",0);
 
-  Jvm j={.checked_memory=checked_memory,.cp={.limit=UINT32_MAX},.body={.limit=65535},.cp_count=1};
+  Jvm j={.checked_memory=checked_memory,.standalone_native_memory=native_memory && !module,
+         .cp={.limit=UINT32_MAX},.body={.limit=65535},.cp_count=1};
   Bytes members={.limit=UINT32_MAX}, file={.limit=UINT32_MAX};
   const char *why=NULL; unsigned line=0, init=0, nonzero=0, chunks=0;
   size_t ntargets=nmethods+nimports;
