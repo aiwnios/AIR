@@ -220,33 +220,60 @@ public final class NativeMemory {
             MEMORY.putByte(addr + i, (byte) (bits >>> shift(i, width)));
     }
 
+    private static short getShortLE(long addr) {
+        short v = MEMORY.getShort(addr);
+        return LITTLE_ENDIAN ? v : Short.reverseBytes(v);
+    }
+
+    private static int getIntLE(long addr) {
+        int v = MEMORY.getInt(addr);
+        return LITTLE_ENDIAN ? v : Integer.reverseBytes(v);
+    }
+
+    private static long getLongLE(long addr) {
+        long v = MEMORY.getLong(addr);
+        return LITTLE_ENDIAN ? v : Long.reverseBytes(v);
+    }
+
+    private static void putShortLE(long addr, short v) {
+        MEMORY.putShort(addr, LITTLE_ENDIAN ? v : Short.reverseBytes(v));
+    }
+
+    private static void putIntLE(long addr, int v) {
+        MEMORY.putInt(addr, LITTLE_ENDIAN ? v : Integer.reverseBytes(v));
+    }
+
+    private static void putLongLE(long addr, long v) {
+        MEMORY.putLong(addr, LITTLE_ENDIAN ? v : Long.reverseBytes(v));
+    }
+
     public static long loadI8(long addr) {
         return MEMORY.getByte(addr);
     }
 
     public static long loadI16(long addr) {
-        return MEMORY.getShort(addr);
+        return getShortLE(addr);
     }
 
     public static long loadI32(long addr) {
-        return MEMORY.getInt(addr);
+        return getIntLE(addr);
     }
 
     /** JVM emitter only: the aligned word was proven in bounds in this
      * method's live native frame. No application address can select it. */
     public static long frameWordRaw(long address) {
-        return MEMORY.getLong(address);
+        return getLongLE(address);
     }
 
     /** Same private-frame proof as frameWordRaw. */
     public static void storeFrameWordRaw(long address, long value) {
-        MEMORY.putLong(address, value);
+        putLongLE(address, value);
     }
 
     /** Pure bit manipulation of a proven private-frame word, not a dereference. */
     public static long frameWordExtract(long word, int byteOffset, int mode) {
         int width = mode & 15, bits = width * 8;
-        int offset = (LITTLE_ENDIAN ? byteOffset : 8 - byteOffset - width) * 8;
+        int offset = byteOffset * 8;
         long value = word >>> offset;
         if ((mode & SIGNED) != 0)
             return value << (64 - bits) >> (64 - bits);
@@ -256,23 +283,23 @@ public final class NativeMemory {
     /** Pure bit manipulation of a proven private-frame word, not a dereference. */
     public static long frameWordMerge(long word, long value, int byteOffset, int width) {
         int bits = width * 8;
-        int offset = (LITTLE_ENDIAN ? byteOffset : 8 - byteOffset - width) * 8;
+        int offset = byteOffset * 8;
         long mask = -1L >>> (64 - bits);
         return (word & ~(mask << offset)) | ((value & mask) << offset);
     }
 
     /** Emitter only: a statically in-range word of a live, aligned private frame. */
     public static long loadAligned64(long addr) {
-        return MEMORY.getLong(addr);
+        return getLongLE(addr);
     }
 
     /** Same alignment and bounds contract as loadAligned64. */
     public static void storeAligned64(long addr, long bits) {
-        MEMORY.putLong(addr, bits);
+        putLongLE(addr, bits);
     }
 
     public static long load64(long addr) {
-        return MEMORY.getLong(addr);
+        return getLongLE(addr);
     }
 
     public static long loadU8(long addr) {
@@ -280,19 +307,19 @@ public final class NativeMemory {
     }
 
     public static long loadU16(long addr) {
-        return MEMORY.getShort(addr) & 0xffffL;
+        return getShortLE(addr) & 0xffffL;
     }
 
     public static long loadU32(long addr) {
-        return MEMORY.getInt(addr) & 0xffffffffL;
+        return getIntLE(addr) & 0xffffffffL;
     }
 
     public static float loadF32(long addr) {
-        return Float.intBitsToFloat(MEMORY.getInt(addr));
+        return Float.intBitsToFloat(getIntLE(addr));
     }
 
     public static double loadF64(long addr) {
-        return Double.longBitsToDouble(MEMORY.getLong(addr));
+        return Double.longBitsToDouble(getLongLE(addr));
     }
 
     public static void store8(long addr, long bits) {
@@ -300,23 +327,23 @@ public final class NativeMemory {
     }
 
     public static void store16(long addr, long bits) {
-        MEMORY.putShort(addr, (short) bits);
+        putShortLE(addr, (short) bits);
     }
 
     public static void store32(long addr, long bits) {
-        MEMORY.putInt(addr, (int) bits);
+        putIntLE(addr, (int) bits);
     }
 
     public static void store64(long addr, long bits) {
-        MEMORY.putLong(addr, bits);
+        putLongLE(addr, bits);
     }
 
     public static void storeF32(long addr, float value) {
-        MEMORY.putInt(addr, Float.floatToRawIntBits(value));
+        putIntLE(addr, Float.floatToRawIntBits(value));
     }
 
     public static void storeF64(long addr, double value) {
-        MEMORY.putLong(addr, Double.doubleToRawLongBits(value));
+        putLongLE(addr, Double.doubleToRawLongBits(value));
     }
 
     public static void setFast(long dst, long value, long bytes) {
@@ -332,53 +359,56 @@ public final class NativeMemory {
     public static void fillU16(long dst, long value, long count) {
         if (count <= 0)
             return;
-        long v16 = value & 0xffffL;
+        short raw16 = LITTLE_ENDIAN ? (short) value : Short.reverseBytes((short) value);
+        long v16 = Short.toUnsignedLong(raw16);
         long v64 = v16 | (v16 << 16) | (v16 << 32) | (v16 << 48);
         long i = 0;
         for (; i + 4 <= count; i += 4)
             MEMORY.putLong(dst + (i << 1), v64);
         for (; i < count; i++)
-            MEMORY.putShort(dst + (i << 1), (short) v16);
+            MEMORY.putShort(dst + (i << 1), raw16);
     }
 
     public static void fillU32(long dst, long value, long count) {
         if (count <= 0)
             return;
-        long v32 = value & 0xffffffffL;
+        int raw32 = LITTLE_ENDIAN ? (int) value : Integer.reverseBytes((int) value);
+        long v32 = Integer.toUnsignedLong(raw32);
         long v64 = v32 | (v32 << 32);
         long i = 0;
         for (; i + 2 <= count; i += 2)
             MEMORY.putLong(dst + (i << 2), v64);
         if (i < count)
-            MEMORY.putInt(dst + (i << 2), (int) v32);
+            MEMORY.putInt(dst + (i << 2), raw32);
     }
 
     public static void fillU64(long dst, long value, long count) {
+        long raw64 = LITTLE_ENDIAN ? value : Long.reverseBytes(value);
         for (long i = 0; i < count; i++)
-            MEMORY.putLong(dst + (i << 3), value);
+            MEMORY.putLong(dst + (i << 3), raw64);
     }
 
     /** Generic ABI for existing classes and callers with a dynamic mode. */
     public static long load(long addr, int mode) {
         return switch (mode) {
-            case 8, 0x18, 0x28 -> MEMORY.getLong(addr);
-            case 4, 0x24 -> MEMORY.getInt(addr) & 0xffffffffL;
+            case 8, 0x18, 0x28 -> getLongLE(addr);
+            case 4, 0x24 -> getIntLE(addr) & 0xffffffffL;
             case 1 -> MEMORY.getByte(addr) & 0xffL;
-            case 2 -> MEMORY.getShort(addr) & 0xffffL;
-            case 0x14 -> MEMORY.getInt(addr);
+            case 2 -> getShortLE(addr) & 0xffffL;
+            case 0x14 -> getIntLE(addr);
             case 0x11 -> MEMORY.getByte(addr);
-            case 0x12 -> MEMORY.getShort(addr);
+            case 0x12 -> getShortLE(addr);
             default -> throw new IllegalArgumentException("Unsupported memory load mode: " + mode);
         };
     }
 
-    /** Store the low width bytes in native order. Floats arrive as raw bits. */
+    /** Store the low width bytes in little-endian guest order. Floats arrive as raw bits. */
     public static void store(long addr, long bits, int mode) {
         switch (mode) {
-            case 8, 0x18, 0x28 -> MEMORY.putLong(addr, bits);
-            case 4, 0x14, 0x24 -> MEMORY.putInt(addr, (int) bits);
+            case 8, 0x18, 0x28 -> putLongLE(addr, bits);
+            case 4, 0x14, 0x24 -> putIntLE(addr, (int) bits);
             case 1, 0x11 -> MEMORY.putByte(addr, (byte) bits);
-            case 2, 0x12 -> MEMORY.putShort(addr, (short) bits);
+            case 2, 0x12 -> putShortLE(addr, (short) bits);
             default -> throw new IllegalArgumentException("Unsupported memory store mode: " + mode);
         }
     }
