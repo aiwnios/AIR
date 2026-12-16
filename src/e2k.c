@@ -9,6 +9,9 @@
 #if AIR_EXPERIMENTAL_E2K_SSA
 #include "e2k_ssa.h"
 #endif
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+#include "e2k_unroll.h"
+#endif
 
 /* Bound the scheduling graph on giant source blocks. A split is an order
  * barrier, never a new guest block or an additional register window. */
@@ -33,6 +36,9 @@ typedef struct {
   AirE2kInsn region[REGION];
   Reference refs[REGION];
   unsigned n, link_base, link_site, branch_site;
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+  unsigned unroll_body, ordered_guest_memory;
+#endif
   uint8_t *code;
   unsigned length, capacity, *block;
   Fix *fix;
@@ -492,7 +498,13 @@ static int memory(Emitter *e, const AirValue *v, unsigned d) {
   if (store) d = force(e, read_value(e, v->b, Y), Y);
   /* Addressable frame storage is NOT a disjoint scheduler slot: any guest
    * pointer could be the same address. */
-  alu(e, memory_op(width, store), d, base, displacement);
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+  if (e->ordered_guest_memory)
+    issue(e, (AirE2kInsn){.op=memory_op(width, store), .dst=d, .src1=base,
+        .src2=displacement, .ordered_memory=1});
+  else
+#endif
+    alu(e, memory_op(width, store), d, base, displacement);
   if (!store && width < 8 && (v->aux & 16)) return extend(e, d, REG(d), width, 1);
   return !e->reason;
 }
@@ -1156,6 +1168,11 @@ static int generate(Emitter *e) {
     e->block[k] = e->length;
     int prepared = self_loop(e, k);
     if (prepared && !loop_entry(e)) return 0;
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+    e->ordered_guest_memory = e->unroll_body && k == e->unroll_body;
+    unsigned packets = e->stats.packet_count, slots = e->stats.alu_slots;
+    unsigned nops = e->stats.nop_cycles;
+#endif
     unsigned condition = 0;
     for (unsigned i = b->start; i < b->end; ++i) {
       if (!e->a.last[i]) continue;
@@ -1171,6 +1188,13 @@ static int generate(Emitter *e) {
     }
     e->line = (unsigned)b->line;
     if (!exit_block(e, b, condition, prepared)) return 0;
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+    if (e->ordered_guest_memory) {
+      e->stats.unroll_body_packets = e->stats.packet_count - packets;
+      e->stats.unroll_body_alu_slots = e->stats.alu_slots - slots;
+      e->stats.unroll_body_nop_cycles = e->stats.nop_cycles - nops;
+    }
+#endif
   }
   return finish(e);
 }
@@ -1222,8 +1246,13 @@ static int publish_blocks(Emitter *e) {
   return 1;
 }
 
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+static int compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                        AirCompileError *error, unsigned unroll_body, unsigned exact) {
+#else
 int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                     AirCompileError *error) {
+#endif
   Emitter e = {.f=f, .iset=3, .relocatable=relocs != NULL};
   if (f->e2k_blocks && (!f->e2k_blocks->offsets || f->e2k_blocks->capacity < f->nb))
     return air_compile_fail(error, "invalid e2k block map capacity", 0);
@@ -1240,6 +1269,9 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
     e.stats.ssa_dead_stores = ssa->dead_stores;
   }
 #endif
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+  e.unroll_body = unroll_body;
+#endif
   int ok = generate(&e);
   if (ok && f->e2k_blocks) ok = publish_blocks(&e);
   if (ok && f->e2k_stats) {
@@ -1251,6 +1283,12 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
     e.stats.window_gprs = (e.stats.gpr_high_water + 1) & ~1u;
     e.stats.spill_slots = e.a.slots;
     e.stats.save_slots = e.plan.call_slots;
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+    unsigned policy = f->e2k_unroll_factor;
+    e.stats.unroll_factor = !unroll_body ? 0u : (policy == AIR_E2K_UNROLL_EXACT2 ? 2u :
+                            policy == AIR_E2K_UNROLL_EXACT4 ? 4u : policy);
+    e.stats.unroll_exact_iterations = exact;
+#endif
     *f->e2k_stats = e.stats;
   }
   air_release_allocation(&e.a);
@@ -1269,3 +1307,39 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
   if (relocs) *relocs = e.relocs;
   return 1;
 }
+
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                    AirCompileError *error) {
+  if (f->e2k_blocks && (!f->e2k_blocks->offsets || f->e2k_blocks->capacity < f->nb))
+    return air_compile_fail(error, "invalid e2k block map capacity", 0);
+  unsigned factor = f->e2k_unroll_factor;
+  int lean = factor == AIR_E2K_UNROLL_EXACT2 || factor == AIR_E2K_UNROLL_EXACT4;
+  if (lean) factor = factor == AIR_E2K_UNROLL_EXACT2 ? 2 : 4;
+  E2kLoop loop;
+  AirFunction wider;
+  /* No heap traffic until a bounded, fully proven shape is found. Failed
+   * cloning/codegen leaves input IR, relocation and offset sinks intact. */
+  if (factor && e2k_find_loop(f, &loop, factor, lean)) {
+    uint64_t first;
+    unsigned exact = e2k_loop_exact_trip(f, &loop, factor, &first);
+    if (lean && (exact != factor || !e2k_loop_lean(f, &loop)))
+      return compile_e2k(f, out, relocs, error, 0, 0);
+    int copied = exact ? e2k_loop_copy_exact(f, &loop, exact, first, &wider) :
+                         e2k_loop_copy(f, &loop, factor, &wider);
+    if (copied) {
+      uint32_t offsets[E2K_UNROLL_MAX_BLOCKS + E2K_UNROLL_EXTRA_BLOCKS];
+      AirE2kBlockMap map = {offsets, wider.nb};
+      if (f->e2k_blocks) wider.e2k_blocks = &map;
+      int ok = compile_e2k(&wider, out, relocs, error, exact ? loop.body : f->nb+2, exact);
+      e2k_loop_dispose(&wider);
+      if (ok) {
+        if (f->e2k_blocks) memcpy(f->e2k_blocks->offsets, offsets, f->nb*sizeof *offsets);
+        return 1;
+      }
+      if (error) *error = (AirCompileError){0};
+    }
+  }
+  return compile_e2k(f, out, relocs, error, 0, 0);
+}
+#endif

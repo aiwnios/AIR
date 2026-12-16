@@ -23,6 +23,9 @@ typedef struct {
   unsigned memory;          /* 0: ordinary; other: private disjoint spill id */
   AirE2kControl control;
   unsigned channels;        /* zero: all legal; otherwise narrow ALC mask */
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+  unsigned ordered_memory;  /* Preserve plain memory issue order in a cloned loop. */
+#endif
 } AirE2kInsn;
 
 typedef struct {

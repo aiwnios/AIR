@@ -58,6 +58,12 @@ typedef struct AirE2kStats {
   /* Only accesses whose source address is an explicit AIR_FRAME_ADDR.
    * Indirect aliases and general guest pointers remain in memory only. */
   AirE2kAccesses direct_frame;
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+  /* Optional counted-loop versioning. Zero means no loop was changed.
+   * Duplicated-body counters include the wide backedge, not its prelude. */
+  uint32_t unroll_factor, unroll_exact_iterations;
+  uint32_t unroll_body_packets, unroll_body_alu_slots, unroll_body_nop_cycles;
+#endif
 } AirE2kStats;
 
 #endif

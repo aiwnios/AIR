@@ -140,6 +140,9 @@ enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u };
 #if AIR_EXPERIMENTAL_E2K_SSA
 enum { AIR_E2K_SSA_FRAME = 1u };
 #endif
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+enum { AIR_E2K_UNROLL_EXACT2 = 1u, AIR_E2K_UNROLL_EXACT4 = 3u };
+#endif
 
 /* Cover a comparison with whole vector reads. The last vector may overlap
  * its predecessor; repeated bits do not affect OR-of-differences. */
@@ -206,5 +209,11 @@ typedef struct {
 #if AIR_EXPERIMENTAL_E2K_SSA
   /* Experimental AIR_E2K_SSA_* policy. Never an ownership assertion. */
   uint8_t e2k_ssa_flags;
+#endif
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+  /* Experimental AIR_TARGET_E2K loop factor (2/4), or AIR_E2K_UNROLL_EXACT2
+   * for a small constant-trip integer leaf. Zero leaves stock emission
+   * unchanged. Requires AIR_EXPERIMENTAL_E2K_UNROLL. */
+  uint8_t e2k_unroll_factor;
 #endif
 } AirFunction;

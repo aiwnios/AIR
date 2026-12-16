@@ -207,6 +207,10 @@ static int build_node(Graph *g, unsigned id) {
   Node *node = &g->node[id];
   const AirE2kInsn *i = &g->insn[id];
   unsigned k = 0, dst = NONE;
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+  if (i->ordered_memory && (i->memory || i->control != AIR_E2K_ALS ||
+      (!load_op(i->op) && !store_op(i->op)))) return 0;
+#endif
   if (conditional(i) && (i->condition < 0x40 || i->condition > 0x7f)) return 0;
   if (i->control == AIR_E2K_PREP_MOVTD) {
     if (i->src1 || i->memory || conditional(i) || (i->channels && i->channels != 1)) return 0;
@@ -252,6 +256,12 @@ static int build_node(Graph *g, unsigned id) {
     if (store_op(i->op))
       return read_token(g, id, reg_id(i->dst), &k, 1) && write_token(g, id, mem);
     if (!read_token(g, id, mem, &k, 0)) return 0;
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+    /* A cloned load cannot pass another guest access (even another load).
+     * Keep the regular load-after-store latency as well. Unlike a full
+     * region split, arithmetic from adjacent iterations can still coissue. */
+    if (i->ordered_memory && !write_token(g, id, mem)) return 0;
+#endif
   }
   if (i->op >= AIR_E2K_UDIVS && i->op <= AIR_E2K_SDIVD && !write_token(g, id, TRAP))
     return 0;
