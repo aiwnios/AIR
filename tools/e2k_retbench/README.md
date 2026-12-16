@@ -207,3 +207,18 @@ three high-pressure kernels the emitted byte and packet counts, spill
 traffic and caller saves matched default. Two extra predicate operations
 fit existing packets, one per return site. Code growth in the smaller
 kernels remains; keep the switch opt-in until real workloads justify it.
+
+### Why keep the FP mirror?
+
+A separate E8C2 experiment kept only PC in r24 and loaded the enclosing
+FP from the current frame in parallel with `movtd`. That freed one GPR
+and removed one predicated reload per continuation. At 0, 4, 16 and 80
+live values the recursive test function shrank by 16, 8, 8 and 8 bytes,
+respectively. The packet count stayed the same.
+
+Against the adaptive pair, 57 of the 70 cases tied exactly in both runs
+with the run order reversed. All ten 80-live cases took **one additional
+cycle per chain**, independent of depth, in both runs. The other three
+midpoint changes were at most 0.30%, within run-to-run variation. There
+was no clear latency advantage to offset that extra dependency, so the
+PC-only variant remains an experiment, not a third build mode.
