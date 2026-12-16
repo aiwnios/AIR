@@ -24,7 +24,8 @@ typedef struct AirE2kStats {
   uint32_t occupancy[7]; /* Packets with 0..6 active ALU slots, including padding. */
 
   /* Classifies this function, never an indirect callee. Each call site
-   * jumps to its target; it is not an e2k hardware call instruction. */
+   * jumps to its target; it is not an e2k hardware call instruction.
+   * Includes conditional bounds reporters, even if never taken at runtime. */
   uint32_t is_leaf, call_sites, return_sites;
   uint32_t frame_bytes;    /* Peak static software stack reservation. */
   uint32_t gpr_high_water; /* Exclusive allocator bound, including ABI/scratch. */

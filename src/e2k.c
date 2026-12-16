@@ -299,8 +299,8 @@ static int plan_frame(Emitter *e) {
     if (v->op == AIR_CALL) {
       const AirCall *c = &f->calls[v->aux];
       if (c->nargs > max_args) max_args = c->nargs;
-      if (i < first_call) first_call = i;
     }
+    if (air_e2k_call_site(f, v) && i < first_call) first_call = i;
     if (v->op == AIR_FRAME_ADDR) {
       logical = 1;
       if (e->a.spill[i] == AIR_FRAME_FOLDED) e->a.last[i] = 0;
@@ -508,9 +508,9 @@ static void live_set(Emitter *e, const AirE2kCallLive *live, int load) {
   }
 }
 
-static int guest_call(Emitter *e, unsigned id, unsigned d) {
+static int guest_call(Emitter *e, unsigned id, unsigned d, unsigned checked_address) {
   const AirValue *v = &e->f->v[id];
-  const AirCall *call = &e->f->calls[v->aux];
+  const AirCall *call = v->op == AIR_CALL ? &e->f->calls[v->aux] : NULL;
   const AirE2kCallLive *live = air_e2k_call_live(&e->plan, id);
   if (!live) return reject(e, "e2k call has no allocation record");
   /* rrd reads the IP of its own bundle. An unshared late literal makes
@@ -520,7 +520,8 @@ static int guest_call(Emitter *e, unsigned id, unsigned d) {
   e->link_site = UINT_MAX;
   reference(e, LINK, LINK, (Reference){.kind=REF_LINK});
   AirE2kOperand target;
-  if (call->is_short) {
+  if (!call) target = IMM(e->f->bc_fail_fn);
+  else if (call->is_short) {
     if (!data_address(e, X, call->short_data_idx, 0, 1)) return 0;
     target = REG(X);
   } else target = read_value(e, v->a, X);
@@ -530,21 +531,70 @@ static int guest_call(Emitter *e, unsigned id, unsigned d) {
   alu(e, AIR_E2K_CMPEDB, AIR_E2K_RESEED, U(0), IMM(1));
 #endif
   live_set(e, live, 0);
-  for (unsigned j = 0; j < call->nargs; ++j) {
-    unsigned src = e->f->call_args[call->arg_start + j].val;
-    AirE2kOperand value = read_value(e, src, Y);
-    if (j < 8) move(e, gpr(j), value);
-    else slot(e, &e->stats.outgoing_args, 0, force(e, value, Y), (j-8)*8);
+  if (!call) {
+    move(e, R0, REG(checked_address));
+    move(e, gpr(1), IMM((unsigned)v->aux));
+  } else {
+    for (unsigned j = 0; j < call->nargs; ++j) {
+      unsigned src = e->f->call_args[call->arg_start + j].val;
+      AirE2kOperand value = read_value(e, src, Y);
+      if (j < 8) move(e, gpr(j), value);
+      else slot(e, &e->stats.outgoing_args, 0, force(e, value, Y), (j-8)*8);
+    }
+    if (call->nargs > 8) move(e, TAIL, REG(SP));
   }
-  if (call->nargs > 8) move(e, TAIL, REG(SP));
   control(e, AIR_E2K_CT, 1, IMM(0), 0);
   if (!flush(e) || !align_target(e)) return 0;
   if (e->link_site == UINT_MAX) return reject(e, "missing e2k call continuation");
   air_e2k_write_literal64(e->code + e->link_site, e->length - base);
   if (!window(e, 0)) return 0;
   live_set(e, live, 1);
-  if (e->a.last[id] > id + 1) move(e, d, REG(R0));
+  if (call && e->a.last[id] > id + 1) move(e, d, REG(R0));
   return !e->reason;
+}
+
+static int local_branch(Emitter *e, unsigned condition, unsigned *site) {
+  e->branch_site = UINT_MAX;
+  control(e, AIR_E2K_IBRANCH, 0, IMM(0), condition);
+  if (!flush(e) || e->branch_site == UINT_MAX) return 0;
+  *site = e->branch_site;
+  return 1;
+}
+
+static int patch_to_here(Emitter *e, unsigned site) {
+  unsigned delta = e->length - site;
+  return air_e2k_patch_disp(e->code + site, delta, delta) ||
+         reject(e, "e2k local branch relocation failed");
+}
+
+static int bounds_check(Emitter *e, unsigned id) {
+  const AirFunction *f = e->f;
+  const AirValue *v = &f->v[id];
+  if (!f->bc_fail_fn) return 1;
+  if (v->aux <= 0 || !f->bc_span || !f->bc_shadow || (f->bc_fail_fn & 7) ||
+      air_e2k_target_padding(f->bc_fail_fn))
+    return reject(e, "invalid e2k bounds configuration");
+
+  /* Unsigned subtraction covers both sides of the arena. End the packet
+   * region here so no shadow access can issue on the outside path. */
+  unsigned outside, within;
+  unsigned addr = force(e, read_value(e, v->a, X), X);
+  alu(e, AIR_E2K_SUBD, Y, addr, IMM(f->bc_base));
+  alu(e, AIR_E2K_CMPBDB, 0, Y, IMM(f->bc_span));
+  if (!local_branch(e, P(0, 1), &outside)) return 0;
+
+  /* One signed shadow byte per granule: 0..8 valid bytes, negative for
+   * poison. A straddling access needs exact verification by the reporter,
+   * which can return normally. Save live values only on that cold path. */
+  alu(e, AIR_E2K_SHRD, Z, Y, IMM(3));
+  alu(e, AIR_E2K_ANDD, Y, Y, IMM(7));
+  alu(e, AIR_E2K_LDB, Z, Z, IMM(f->bc_shadow));
+  alu(e, AIR_E2K_ADDD, Y, Y, IMM((unsigned)v->aux));
+  if (!extend(e, Z, REG(Z), 1, 1)) return 0;
+  alu(e, AIR_E2K_CMPLEDB, 0, Y, REG(Z));
+  return local_branch(e, P(0, 0), &within) &&
+         guest_call(e, id, NO_REG, addr) && flush(e) && align_target(e) &&
+         patch_to_here(e, outside) && patch_to_here(e, within);
 }
 
 /* Return a condition usable directly by CT, IBRANCH and MERGED. Predicates
@@ -896,7 +946,7 @@ static int value(Emitter *e, unsigned id, unsigned *condition, int fuse) {
     if (!small_memory(e, v, d)) return 0;
     break;
   case AIR_CALL:
-    if (!guest_call(e, id, d)) return 0;
+    if (!guest_call(e, id, d, NO_REG)) return 0;
     break;
   case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD:
   case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
@@ -936,8 +986,7 @@ static int value(Emitter *e, unsigned id, unsigned *condition, int fuse) {
     if (!floating(e, v, d)) return 0;
     break;
   case AIR_BOUNDS_CHECK:
-    if (!e->f->bc_fail_fn) return 1;
-    return reject(e, "e2k bounds failure handler requires a native gateway");
+    return bounds_check(e, id);
   default: return reject(e, "unsupported AIR operation on e2k");
   }
   /* The FP unit preserves the upper half even with WD.dbl=1. Keep AIR
@@ -956,13 +1005,10 @@ static int switch_tree(Emitter *e, unsigned selector, unsigned start,
   if (count > 4) {
     unsigned mid = count / 2;
     alu(e, AIR_E2K_CMPLDB, 0, selector, IMM(cases[start + mid].key));
-    e->branch_site = UINT_MAX;
-    control(e, AIR_E2K_IBRANCH, 0, IMM(0), P(0, 0));
-    if (!flush(e) || e->branch_site == UINT_MAX) return 0;
-    unsigned split = e->branch_site;
-    if (!switch_tree(e, selector, start + mid, count - mid, otherwise) ||
-        !align_target(e) || !air_e2k_patch_disp(e->code + split, e->length - split,
-                                                e->length - split)) return 0;
+    unsigned split;
+    if (!local_branch(e, P(0, 0), &split) ||
+        !switch_tree(e, selector, start + mid, count - mid, otherwise) ||
+        !align_target(e) || !patch_to_here(e, split)) return 0;
     return switch_tree(e, selector, start, mid, otherwise);
   }
   for (unsigned j = 0; j < count; ++j) {

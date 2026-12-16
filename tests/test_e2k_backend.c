@@ -422,6 +422,56 @@ static void atomics(void) {
   }
 }
 
+static void bounds(void) {
+  /* A returning guest reporter deliberately clobbers the low GPRs. The
+   * checked function needs an SSA value and two incoming arguments after
+   * either branch, including the overflow pointer for argument 9. */
+  test_name = "bounds reporter";
+  uint64_t report[3] = {0};
+  uintptr_t data[] = {(uintptr_t)report};
+  AirValue handler[] = {
+    ARG(0), ARG(1), {.op=AIR_DATA_ADDR}, {.op=AIR_DATA_ADDR,.imm=8},
+    {.op=AIR_DATA_ADDR,.imm=16}, {.op=AIR_LOAD,.a=4,.aux=8}, IMM(1), BIN(ADD,5,6),
+    {.op=AIR_STORE,.a=2,.b=0,.aux=8}, {.op=AIR_STORE,.a=3,.b=1,.aux=8},
+    {.op=AIR_STORE,.a=4,.b=7,.aux=8}, IMM(0xdead)
+  };
+  AirBlock hb[] = {RET(0,12,11)};
+  AirFunction hf = FN(handler,hb,2);
+  Image reporter = build(&hf, data, 1);
+
+  test_name = "signed shadow and returning bounds checks";
+  const uint64_t base = UINT64_C(0x123450000000);
+  int8_t shadow[] = {8,5,-3,0};
+  static const int offsets[] = {-1,0,1,4,5,6,7,8,9,10,12,13,16,24,31,32};
+  for (int width = 1; width <= 8; width *= 2) {
+    AirValue v[] = {ARG(0), ARG(1), BIN(XOR,0,1), {.op=AIR_BOUNDS_CHECK,.a=0,.aux=width},
+                    ARG(5), ARG(9), BIN(ADD,2,4), BIN(XOR,6,5)};
+    AirBlock b[] = {RET(0,8,7)};
+    AirFunction f = FN(v,b,10);
+    f.bc_base = base;
+    f.bc_span = sizeof(shadow)*8;
+    f.bc_shadow = (uintptr_t)shadow;
+    f.bc_fail_fn = NATIVE ? (uintptr_t)reporter.entry : 0x10000;
+    f.e2k_code_page_offset = 0xda0;
+    Image image = build(&f, NULL, 0);
+    CHECK(image.stats.call_sites == 1 && image.stats.caller_saves.stores > 0);
+    for (unsigned i = 0; i < COUNT(offsets); ++i) {
+      int off = offsets[i];
+      int slow = (unsigned)off < f.bc_span && (off & 7) + width > shadow[off >> 3];
+      uint64_t address = base + off;
+      int64_t args[10] = {(int64_t)address,0x7654321,0,0,0,371,0,0,0,149};
+      memset(report, 0, sizeof(report));
+      expect(image, 10, args, ((address ^ 0x7654321) + 371) ^ 149);
+      if (NATIVE) {
+        CHECK(report[2] == (unsigned)slow);
+        CHECK(!slow || (report[0] == address && report[1] == (unsigned)width));
+      }
+    }
+    release(image);
+  }
+  release(reporter);
+}
+
 static void profile_copy(void) {
   /* Narrow integer legalization creates a separate AirFunction. The sink
    * must follow it without changing a single byte of the emitted image. */
@@ -467,6 +517,20 @@ static void failures(void) {
   f.asms = (AirRawAsm[]){{0}}; f.nasms = 1;
   CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, &rs, &error));
   CHECK(!code.bytes && !rs.items && error.message);
+  AirValue guarded[] = {ARG(0), {.op=AIR_BOUNDS_CHECK,.aux=4,.line=59}};
+  AirBlock gb[] = {RET(0,2,0)};
+  f = (AirFunction)FN(guarded,gb,1);
+  f.e2k_stats = &stats;
+  f.bc_base = 0x10000;
+  f.bc_span = 32;
+  f.bc_shadow = 0x20000;
+  f.bc_fail_fn = 0x30dc0; /* Cannot jump into this bank. */
+  CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, &rs, &error));
+  CHECK(!code.bytes && !rs.items && error.message && error.line == 59);
+  f.bc_fail_fn = 0x30000;
+  f.bc_shadow = 0;
+  CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, &rs, &error));
+  CHECK(!code.bytes && !rs.items && error.message && error.line == 59);
   CHECK(!memcmp(&stats, &original, sizeof(stats)));
 }
 
@@ -477,6 +541,7 @@ int main(void) {
   pressure();
   small_memory();
   atomics();
+  bounds();
   profile_copy();
   failures();
   printf("e2k: %u compiled images, %u guest executions, rejection paths passed\n",

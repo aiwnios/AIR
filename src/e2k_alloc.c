@@ -22,17 +22,20 @@ const AirE2kCallLive *air_e2k_call_live(const AirE2kPlan *p, unsigned at) {
  * Count an operand multiple times if lowering has to fetch it multiple times. */
 static unsigned collect_uses(const AirFunction *f, const AirAllocation *a,
                              unsigned *uses, unsigned *prefix) {
-  unsigned calls = 0;
+  unsigned calls = 0, hot = 0;
   for (unsigned k = 0; k < f->nb; ++k) {
     const AirBlock *b = &f->block[k];
     if (air_exit_has_value(b->exit)) ++uses[b->result];
     for (unsigned i = b->start; i < b->end; ++i) {
-      prefix[i] = calls;
+      prefix[i] = hot;
       if (!a->last[i]) continue;
       const AirValue *v = &f->v[i];
+      /* Do not spill at every instrumented access just because an error
+       * reporter might run. Only charge unconditional calls to the score. */
+      if (air_e2k_call_site(f, v)) ++calls;
       if (v->op == AIR_CALL) {
         const AirCall *c = &f->calls[v->aux];
-        ++calls;
+        ++hot;
         if (!c->is_short) ++uses[v->a];
         for (unsigned j = 0; j < c->nargs; ++j)
           ++uses[f->call_args[c->arg_start + j].val];
@@ -45,7 +48,7 @@ static unsigned collect_uses(const AirFunction *f, const AirAllocation *a,
       }
     }
   }
-  prefix[f->nv] = calls;
+  prefix[f->nv] = hot;
   return calls;
 }
 
@@ -118,7 +121,7 @@ static int color_slots(const AirFunction *f, AirAllocation *a, unsigned first,
         avail = old;
       }
       if (!a->last[i]) continue;
-      if (f->v[i].op == AIR_CALL) {
+      if (air_e2k_call_site(f, &f->v[i])) {
         if (ci >= p->ncalls || !p->calls) return 0;
         AirE2kCallLive *live = &p->calls[ci++];
         live->at = i;

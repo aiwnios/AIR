@@ -191,6 +191,8 @@ typedef struct {
   uint64_t bc_base;
   uint64_t bc_span;
   uint64_t bc_shadow;
+  /* Like AIR_CALL, the reporter takes (address, width) in the target ABI.
+   * On e2k this is a guest entry, not a native C function pointer. */
   uint64_t bc_fail_fn;
   /* Optional borrowed output for AIR_TARGET_E2K; NULL disables profiling.
    * See air/e2k.h. No ownership transfer, including when copying the IR. */

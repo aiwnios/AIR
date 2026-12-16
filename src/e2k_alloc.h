@@ -7,6 +7,12 @@
  * from %r0..%r63. The caller excludes bridge, scratch and outgoing registers.
  * Neither globals nor the native register-window stack are allocator storage. */
 enum { AIR_E2K_GPRS = 192 };
+
+/* Bounds checks are conditional calls. Their slow path needs the same
+ * liveness mask as an ordinary guest call, but their fast path is local. */
+static inline int air_e2k_call_site(const AirFunction *f, const AirValue *v) {
+  return v->op == AIR_CALL || (v->op == AIR_BOUNDS_CHECK && f->bc_fail_fn);
+}
 typedef struct {
   unsigned at;                /* AIR value id, not AirCall index (may repeat). */
   unsigned count;
