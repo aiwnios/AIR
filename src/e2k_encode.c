@@ -13,51 +13,10 @@ enum {
 typedef struct { uint8_t opcode, channels, flags, extra; } Op;
 
 /* NARROW describes src2, not the result: e.g. SXT produces 64 bits. */
-#define OP(name, code, mask, flags, extra) [AIR_E2K_##name] = {code, mask, flags, extra}
-#define PAIR(name, code, mask, flags) \
-  OP(name##S, code, mask, flags | NARROW, 0), OP(name##D, code+1, mask, flags, 0)
-#define TEST(name, code, condition) \
-  OP(name##SB, code, 0x1b, CMP | NARROW, condition), OP(name##DB, code+1, 0x1b, CMP, condition)
-#define ONE(name, code, mask, flags, ext) OP(name, code, mask, (flags) | UNARY, ext)
+#define OP(name, mn, code, mask, flags, extra) [AIR_E2K_##name] = {code, mask, flags, extra}
 static const Op ops[AIR_E2K_OPCODE_COUNT] = {
-  PAIR(AND,  0x00, 0x3f, 0), PAIR(ANDN, 0x02, 0x3f, 0),
-  PAIR(OR,   0x04, 0x3f, 0), PAIR(ORN,  0x06, 0x3f, 0),
-  PAIR(XOR,  0x08, 0x3f, 0), PAIR(XORN, 0x0a, 0x3f, 0),
-  OP(SXT,    0x0c, 0x3f, NARROW, 0), PAIR(MERGE, 0x0e, 0x3f, MERGE),
-  PAIR(ADD,  0x10, 0x3f, 0), PAIR(SUB, 0x12, 0x3f, 0),
-  PAIR(SCL,  0x14, 0x3f, 0), PAIR(SCR, 0x16, 0x3f, 0),
-  PAIR(SHL,  0x18, 0x3f, 0), PAIR(SHR, 0x1a, 0x3f, 0),
-  PAIR(SAR,  0x1c, 0x3f, 0), PAIR(GETF, 0x1e, 0x3f, 0),
-  PAIR(MUL,  0x20, 0x1b, EXT),
-  OP(UMULX,  0x22, 0x1b, EXT | NARROW, 0), OP(SMULX, 0x23, 0x1b, EXT | NARROW, 0),
-  OP(UMULHD, 0x70, 0x1b, EXT, 0), OP(SMULHD, 0x71, 0x1b, EXT, 0),
-  PAIR(UDIV, 0x40, 0x20, 0), PAIR(SDIV, 0x42, 0x20, 0),
-  OP(LDB, 0x64, 0x2d, LOAD, 0), OP(LDH, 0x65, 0x2d, LOAD, 0),
-  OP(LDW, 0x66, 0x2d, LOAD, 0), OP(LDD, 0x67, 0x2d, LOAD, 0),
-  OP(STB, 0x24, 0x24, STORE, 0), OP(STH, 0x25, 0x24, STORE, 0),
-  OP(STW, 0x26, 0x24, STORE, 0), OP(STD, 0x27, 0x24, STORE, 0),
-  TEST(CMPE, 0x20, 2), TEST(CMPB, 0x20, 1), TEST(CMPBE, 0x20, 3),
-  TEST(CMPL, 0x20, 6), TEST(CMPLE, 0x20, 7), TEST(CMPANDE, 0x22, 2),
-  PAIR(FADD, 0x30, 0x1b, 0), PAIR(FSUB, 0x32, 0x1b, 0),
-  PAIR(FMUL, 0x38, 0x1b, 0), PAIR(FDIV, 0x48, 0x20, EXT),
-  ONE(FSQRTS, 0x4c, 0x20, EXT | NARROW, 0xc0),
-  ONE(FSQRTID, 0x4d, 0x20, EXT, 0xc0), OP(FSQRTTD, 0x51, 0x20, EXT, 0),
-  TEST(FCMPEQ, 0x2e, 0), TEST(FCMPLT, 0x2e, 1), TEST(FCMPLE, 0x2e, 2),
-  TEST(FCMPUOD, 0x2e, 3), TEST(FCMPNEQ, 0x2e, 4),
-  ONE(ISTOFS, 0x3c, 0x1b, NARROW, 0xc4), ONE(ISTOFD, 0x3e, 0x1b, NARROW, 0xc4),
-  ONE(IDTOFS, 0x3f, 0x1b, 0, 0xc4), ONE(IDTOFD, 0x3d, 0x1b, 0, 0xc4),
-  ONE(FSTOISTR, 0x3c, 0x1b, NARROW, 0xc2), ONE(FSTOIDTR, 0x3e, 0x1b, NARROW, 0xc2),
-  ONE(FDTOISTR, 0x3f, 0x1b, 0, 0xc2), ONE(FDTOIDTR, 0x3d, 0x1b, 0, 0xc2),
-  ONE(FSTOFD, 0x3e, 0x1b, NARROW, 0xc6), ONE(FDTOFS, 0x3f, 0x1b, 0, 0xc6),
-  ONE(MOVTD, 0x61, 0x1b, 0, 0xc0), ONE(GETSP, 0x58, 1, NARROW | EXT, 0xec),
-  ONE(RRD_IP, 0x3f, 1, EXT, 0x81),
-  ONE(POPCNTS, 0x66, 0x12, NARROW, 0xc0), ONE(POPCNTD, 0x67, 0x12, 0, 0xc0),
-  ONE(LZCNTS, 0x64, 0x12, NARROW, 0xc0), ONE(LZCNTD, 0x65, 0x12, 0, 0xc0),
-  ONE(BITREVS, 0x26, 0x1b, NARROW, 0xc0), ONE(BITREVD, 0x27, 0x1b, 0, 0xc0)
+#include "e2k_opcodes.inc"
 };
-#undef ONE
-#undef TEST
-#undef PAIR
 #undef OP
 
 enum {
@@ -480,3 +439,5 @@ int air_e2k_pad(uint8_t *site, size_t n) {
   }
   return 1;
 }
+
+#include "e2k_decode.inc"

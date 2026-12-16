@@ -6,6 +6,7 @@
  *   ./test_e2k_encode --bin | cmp - oracle.bin
  * These instructions test encoding, not an executable program. */
 #include "../src/e2k_encode.h"
+#include "../src/e2k_decode.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,45 @@
 static int print_asm, print_bin;
 static unsigned checked;
 
+static const uint64_t *channel(const uint64_t *d, unsigned ch) {
+  return d + AIR_E2K_DEC_HEADER + ch * AIR_E2K_DEC_STRIDE;
+}
+
+static const char *name(const uint64_t *d, unsigned ch) {
+  return (const char *)(uintptr_t)channel(d, ch)[AIR_E2K_DEC_NAME];
+}
+
+static void check_decode(const uint8_t *bytes, size_t size,
+                         const AirE2kBundle *packet, const char *assembly) {
+  uint64_t d[AIR_E2K_DEC_WORDS], empty[AIR_E2K_DEC_WORDS];
+  memset(empty, 0x5a, sizeof(empty));
+  memcpy(d, empty, sizeof(d));
+  /* An incomplete read must never publish a partial record to the FFI. */
+  for (size_t n = 0; n < size; ++n) {
+    CHECK(!air_e2k_decode(bytes, n, d));
+    CHECK(!memcmp(d, empty, sizeof(d)));
+  }
+  CHECK(air_e2k_decode(bytes, size, d) == size);
+  CHECK(d[AIR_E2K_DEC_SS] == packet->ss && d[AIR_E2K_DEC_NOPS] == packet->nops);
+  CHECK(d[AIR_E2K_DEC_CS0] == packet->cs0 && d[AIR_E2K_DEC_CS1] == packet->cs1);
+  CHECK(d[AIR_E2K_DEC_WD] == packet->wd);
+  CHECK(d[AIR_E2K_DEC_CHANNELS] == packet->channels && d[AIR_E2K_DEC_ALES] == packet->ales);
+  CHECK(!(d[AIR_E2K_DEC_FLAGS] & AIR_E2K_D_UNKNOWN));
+  for (unsigned ch = 0; ch < 6; ++ch) {
+    const uint64_t *a = channel(d, ch);
+    if (!(packet->channels & (1u << ch))) {
+      CHECK(!name(d, ch));
+      continue;
+    }
+    CHECK(name(d, ch) && strstr(assembly, name(d, ch)));
+    CHECK(a[AIR_E2K_DEC_PRED] == packet->conditions[ch]);
+    if (packet->wide & (1u << ch)) CHECK(a[AIR_E2K_DEC_VALUE] == packet->literals[ch]);
+    CHECK(!!(a[AIR_E2K_DEC_ATTR] & AIR_E2K_D_LOAD) == !!(packet->loads & (1u << ch)));
+    CHECK(!!(a[AIR_E2K_DEC_ATTR] & AIR_E2K_D_STORE) == !!(packet->stores & (1u << ch)));
+    CHECK(!!(a[AIR_E2K_DEC_ATTR] & AIR_E2K_D_MERGE) == !!(packet->merges & (1u << ch)));
+  }
+}
+
 static void golden(const AirE2kBundle *packet, const char *assembly,
                    const uint32_t *words, size_t size) {
   uint8_t bytes[64], untouched[64];
@@ -47,6 +87,7 @@ static void golden(const AirE2kBundle *packet, const char *assembly,
     }
   }
   CHECK(!memcmp(bytes + size, untouched + size, sizeof(bytes) - size));
+  check_decode(bytes, size, packet, assembly);
   if (print_asm) printf("{ %s }\n", assembly);
   if (print_bin) CHECK(fwrite(bytes, 1, size, stdout) == size);
   ++checked;
@@ -186,6 +227,119 @@ static void oracle(void) {
        0x3c020034, 0x13c18082, 0x1180c183, 0x1187c28d, 0x13c58689, 0, 0x12694461, 0x04610967);
 }
 
+/* Additional decoder-only bytes assembled with MCST LCC 1.29.16's v5
+ * assembler and checked with ldis. Never execute these as a program.
+ * Use an unaligned buffer to exercise instruction inspection via U8*. */
+static size_t read_words(uint64_t *d, const uint32_t *words, size_t size) {
+  uint8_t storage[AIR_E2K_BUNDLE_MAX + 1], *bytes = storage + 1;
+  CHECK(size <= AIR_E2K_BUNDLE_MAX);
+  for (size_t i = 0; i < size; ++i) bytes[i] = (uint8_t)(words[i/4] >> (8*(i%4)));
+  return air_e2k_decode(bytes, size, d);
+}
+
+static void decode_aux(void) {
+  uint64_t d[AIR_E2K_DEC_WORDS];
+#define READ(...) do { const uint32_t w[] = {__VA_ARGS__}; \
+  CHECK(read_words(d, w, sizeof(w)) == sizeof(w)); } while (0)
+#define BAD(...) do { const uint32_t w[] = {__VA_ARGS__}; \
+  CHECK(!read_words(d, w, sizeof(w))); } while (0)
+#define FIELD(ch, field) (channel(d, ch)[AIR_E2K_DEC_##field])
+  READ(0x04000001, 0x61c081d2);
+  CHECK(d[AIR_E2K_DEC_FLAGS] == AIR_E2K_D_MOVTD && d[AIR_E2K_DEC_PREP] == 2);
+  CHECK(FIELD(0, DST) == 2 && FIELD(0, SRC2) == R(1) && (FIELD(0, ATTR) & AIR_E2K_D_CTPR));
+  READ(0x4001, 0xa000001f);
+  CHECK(d[AIR_E2K_DEC_FLAGS] == AIR_E2K_D_SDISP && d[AIR_E2K_DEC_PREP] == 2);
+  CHECK(d[AIR_E2K_DEC_DELTA] == 31); /* system table index, NOT a branch */
+  READ(0x4001, 0x10000013);
+  CHECK(d[AIR_E2K_DEC_FLAGS] == AIR_E2K_D_PREF && d[AIR_E2K_DEC_DELTA] == 128);
+  READ(0x4001, 0x1ffffff1);
+  CHECK(d[AIR_E2K_DEC_FLAGS] == AIR_E2K_D_PREF && (int64_t)d[AIR_E2K_DEC_DELTA] == -128);
+  READ(0x5012, 0x67, 0x0ffffffb, 0);
+  CHECK(d[AIR_E2K_DEC_FLAGS] == (AIR_E2K_D_IBRANCH | AIR_E2K_D_SS));
+  CHECK(d[AIR_E2K_DEC_COND] == P(7, 1) && (int64_t)d[AIR_E2K_DEC_DELTA] == -40);
+  READ(0x24008013, 0xe78dc090, 0xe78ec091, 0x60601000);
+  CHECK((FIELD(0, ATTR) & AIR_E2K_D_SM) && (FIELD(3, ATTR) & AIR_E2K_D_SM));
+  CHECK(((FIELD(0, ATTR) >> AIR_E2K_D_MAS_SHIFT) & 127) == 3);
+  CHECK(((FIELD(3, ATTR) >> AIR_E2K_D_MAS_SHIFT) & 127) == 32);
+  READ(0x0c010012, 0x91808183, 0x1382c780, 0x0d650000);
+  CHECK((FIELD(0, ATTR) & AIR_E2K_D_SM) && !(FIELD(1, ATTR) & AIR_E2K_D_SM));
+  CHECK(FIELD(0, PRED) == P(5, 0) && FIELD(1, PRED) == P(5, 1));
+  CHECK(FIELD(1, SRC2) == 0xc7 && FIELD(1, VALUE) == 7);
+  READ(0x82000001, 0x51818283);
+  CHECK(!strcmp(name(d, 5), "fsqrttd") && (FIELD(5, ATTR) >> AIR_E2K_D_ALES_SHIFT) == 0x01c0);
+  READ(0x92400013, 0x6184c085, 0x51818283, 0x02c001c0);
+  CHECK(!strcmp(name(d, 2), "ldqp") && !strcmp(name(d, 5), "fsqrttd"));
+  READ(0x92408024, 0x6181c083, 0x2182c084, 0x02c002c0, 0x60020020, 0);
+  CHECK(!strcmp(name(d, 2), "ldqp") && !strcmp(name(d, 5), "stqp"));
+  CHECK((FIELD(2, ATTR) & AIR_E2K_D_DST_QP) && (FIELD(5, ATTR) & AIR_E2K_D_DST_QP));
+  CHECK(((FIELD(2, ATTR) >> AIR_E2K_D_MAS_SHIFT) & 127) == 8);
+  CHECK(((FIELD(5, ATTR) >> AIR_E2K_D_MAS_SHIFT) & 127) == 32);
+  READ(0x45100012, 0x3d808182, 0x3fc08384, 0x02c002c0);
+  CHECK(!strcmp(name(d, 0), "qppackdl") && !strcmp(name(d, 4), "qpswitchd"));
+  CHECK((FIELD(0, ATTR) & AIR_E2K_D_SRC2_D) && (FIELD(4, ATTR) & AIR_E2K_D_SRC2_QP));
+  CHECK(!(FIELD(4, ATTR) & AIR_E2K_D_SRC2_D));
+  /* Well-framed unknown operations retain raw bits, unlike invalid framing. */
+  READ(0x04000001, 0x7f808181);
+  CHECK(!name(d, 0) && FIELD(0, ALS) == 0x7f808181);
+  BAD(0x04000000, 0x11808182); /* missing middle */
+  BAD(0x8001, 0);              /* setwd, no LTS0 */
+  BAD(0x04000001, 0x1180d082); /* missing 16-bit LTS */
+  BAD(0x04000011, 0x1180dd82, 0, 0); /* 64-bit LTS overreads base */
+  BAD(0x04100001, 0x21808182); /* missing ALES0 */
+  BAD(0x04010001, 0x11808182); /* missing CDS */
+  BAD(0x04000071, 0x11808182); /* truncated 64-byte HS */
+  CHECK(!air_e2k_decode(NULL, 64, d));
+  CHECK(!air_e2k_decode((const uint8_t *)d, sizeof(d), NULL));
+#undef FIELD
+#undef BAD
+#undef READ
+}
+
+/* Every scalar descriptor on every allowed channel must be distinguishable.
+ * In particular, an extension or a compare selector can change the mnemonic
+ * while leaving the channel and seven-bit opcode unchanged. */
+static void decode_all_ops(void) {
+  const char *names[AIR_E2K_OPCODE_COUNT] = {0};
+  for (unsigned op = 0; op < AIR_E2K_OPCODE_COUNT; ++op) {
+    for (unsigned ch = 0; ch < 6; ++ch) {
+      if (!(air_e2k_channels((AirE2kOpcode)op) & (1u << ch))) continue;
+      AirE2kBundle b = {0};
+      unsigned dst = R(1);
+      int merge = op == AIR_E2K_MERGES || op == AIR_E2K_MERGED;
+      if (merge) {
+        CHECK(air_e2k_merge(&b, ch, (AirE2kOpcode)op, dst, R(2), S(3), 9, 0));
+      } else {
+        AirE2kOperand src = op == AIR_E2K_RRD_IP ? I(0) : S(3);
+        if (!air_e2k_add(&b, ch, (AirE2kOpcode)op, dst, R(2), src) &&
+            !air_e2k_add(&b, ch, (AirE2kOpcode)op, dst, 0, src)) {
+          dst = 11;
+          CHECK(air_e2k_add(&b, ch, (AirE2kOpcode)op, dst, R(2), src));
+        }
+      }
+      uint8_t bytes[64];
+      uint64_t d[AIR_E2K_DEC_WORDS];
+      size_t n = air_e2k_pack(&b, bytes, sizeof(bytes));
+      CHECK(n && air_e2k_decode(bytes, n, d) == n);
+      CHECK(name(d, ch) && channel(d, ch)[AIR_E2K_DEC_DST] == dst);
+      CHECK(channel(d, ch)[AIR_E2K_DEC_PRED] == (merge ? P(9, 0) : 0));
+      unsigned widths = channel(d, ch)[AIR_E2K_DEC_ATTR] &
+                        (AIR_E2K_D_SRC1_D | AIR_E2K_D_SRC2_D | AIR_E2K_D_DST_D);
+      if (op == AIR_E2K_LDB || op == AIR_E2K_STD || op == AIR_E2K_ADDD)
+        CHECK(widths == (AIR_E2K_D_SRC1_D | AIR_E2K_D_SRC2_D | AIR_E2K_D_DST_D));
+      if (op == AIR_E2K_STW || op == AIR_E2K_CMPEDB)
+        CHECK(widths == (AIR_E2K_D_SRC1_D | AIR_E2K_D_SRC2_D));
+      if (op == AIR_E2K_GETSP || op == AIR_E2K_SXT || op == AIR_E2K_FSTOIDTR ||
+          op == AIR_E2K_RRD_IP || op == AIR_E2K_UMULX) CHECK(widths == AIR_E2K_D_DST_D);
+      if (op == AIR_E2K_FDTOISTR || op == AIR_E2K_IDTOFS) CHECK(widths == AIR_E2K_D_SRC2_D);
+      if (op == AIR_E2K_ADDS || op == AIR_E2K_ISTOFS) CHECK(widths == 0);
+      if (names[op]) CHECK(!strcmp(names[op], name(d, ch)));
+      names[op] = name(d, ch);
+    }
+    CHECK(names[op]);
+    for (unsigned prev = 0; prev < op; ++prev) CHECK(strcmp(names[prev], names[op]));
+  }
+}
+
 static void invalid(void) {
   AirE2kBundle packet = {0}, original;
 #define REJECT(x) do { original = packet; CHECK(!(x)); \
@@ -268,7 +422,10 @@ int main(int argc, char **argv) {
   print_bin = argc == 2 && !strcmp(argv[1], "--bin");
   CHECK(argc == 1 || print_asm || print_bin);
   oracle();
+  decode_aux();
+  decode_all_ops();
   invalid();
-  if (argc == 1) printf("e2k: %u MCST gas golden bundles and encoder invariants passed\n", checked);
+  if (argc == 1) printf("e2k: %u MCST gas golden bundles, %u scalar decodes and invariants passed\n",
+                        checked, (unsigned)AIR_E2K_OPCODE_COUNT);
   return ferror(stdout) ? 1 : 0;
 }

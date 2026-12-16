@@ -7,6 +7,7 @@
 #include "air/air.h"
 #include "air/e2k.h"
 #include "../src/e2k_encode.h"
+#include "../src/e2k_decode.h"
 #include "../src/e2k_bridge.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,11 +48,17 @@ static void inspect(const uint8_t *bytes, size_t n, unsigned rx, const AirE2kSta
     uint32_t hs = word(bytes + i);
     unsigned len = (((hs >> 4) & 7) + 1) * 8;
     CHECK(i + len <= n && (hs & 15) * 4 < len);
+    uint64_t d[AIR_E2K_DEC_WORDS];
+    CHECK(air_e2k_decode(bytes + i, n - i, d) == len);
+    CHECK(!(d[AIR_E2K_DEC_FLAGS] & (AIR_E2K_D_UNKNOWN | AIR_E2K_D_SDISP |
+                                   AIR_E2K_D_RETURN | AIR_E2K_D_CALL)));
     unsigned slot = 1 + ((hs >> 12) & 1);
     unsigned active = 0;
     for (unsigned ch = 0; ch < 6; ++ch) {
       if (!(hs & (1u << (26+ch)))) continue;
       CHECK(slot*4 < len);
+      const uint64_t *decoded = d + AIR_E2K_DEC_HEADER + ch * AIR_E2K_DEC_STRIDE;
+      CHECK(decoded[AIR_E2K_DEC_NAME] && decoded[AIR_E2K_DEC_ALS] == word(bytes + i + 4*slot));
       unsigned opcode = bytes[i + slot*4 + 3] & 127;
       /* Some non-memory operations reuse these opcode numbers, but
        * never on the channels reserved for the corresponding access. */
@@ -76,6 +83,7 @@ static void inspect(const uint8_t *bytes, size_t n, unsigned rx, const AirE2kSta
       CHECK(!(cs & 0x30000000u)); /* no native return or system transfer */
       int64_t delta = (int64_t)(cs & 0x0fffffffu);
       if (delta & 0x08000000) delta -= 0x10000000;
+      CHECK((int64_t)d[AIR_E2K_DEC_DELTA] == 8*delta);
       int64_t target = (int64_t)i + 8*delta;
       CHECK(target >= 0 && (uint64_t)target < n);
       CHECK(!air_e2k_target_padding(rx + (uintptr_t)target));
