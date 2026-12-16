@@ -270,6 +270,64 @@ static void control_flow(void) {
   release(image);
 }
 
+/* Unlike a repeated DISP inside a loop, its prelude targets a later
+ * body packet. The labeled and computed entries both enter the prelude. */
+static int has_loop_prelude(Image image) {
+  for (size_t i = 0; i < image.stats.code_bytes;) {
+    uint64_t d[AIR_E2K_DEC_WORDS];
+    size_t sz = air_e2k_decode(image.entry + i, image.stats.code_bytes - i, d);
+    CHECK(sz);
+    if ((d[AIR_E2K_DEC_FLAGS] & AIR_E2K_D_DISP) &&
+        d[AIR_E2K_DEC_PREP] == 2 && (int64_t)d[AIR_E2K_DEC_DELTA] > 0) return 1;
+    i += sz;
+  }
+  return 0;
+}
+
+static void loop_entries(void) {
+  test_name = "prepared self-loop from direct and escaped entry";
+  AirValue x[] = {ARG(2), {.op=AIR_LADDR,.aux=3}, ARG(1),
+                  {.op=AIR_LOAD,.aux=8,.a=2}, IMM(1), BIN(ADD,3,4),
+                  {.op=AIR_STORE,.aux=8,.a=2,.b=5}, ARG(0),
+                  {.op=AIR_ICMP,.a=5,.b=7,.aux=AIR_CC_ULT},
+                  ARG(1), {.op=AIR_LOAD,.aux=8,.a=9}};
+  AirBlock xb[] = {{.end=1,.exit=AIR_JNZ,.result=0,.target=2},
+                   {.start=1,.end=1,.exit=AIR_JMP,.target=3},
+                   {.start=1,.end=2,.exit=AIR_JMPI,.result=1},
+                   {.start=2,.end=9,.exit=AIR_JNZ,.result=8,.target=3},
+                   RET(9,11,10)};
+  AirFunction f = FN(x,xb,3);
+  f.e2k_code_page_offset = 0xeb0;
+  Image loop = build(&f, NULL, 0);
+  CHECK(has_loop_prelude(loop));
+  for (unsigned route = 0; route <= 1; ++route) {
+    for (unsigned n = 1; n <= 17; n += 4) {
+      uint64_t state = 0;
+      expect(loop, 3, (int64_t[]){n,(intptr_t)&state,route}, n);
+      if (NATIVE) CHECK(state == n);
+    }
+  }
+
+  /* Calling the previous loop clobbers CTPR2. The outer loop MUST use
+   * its ordinary branch setup instead of trusting a cached back edge. */
+  test_name = "a guest call invalidates prepared loop eligibility";
+  AirValue y[] = {ARG(0), ARG(1), IMM(2), IMM(0), IMM((uintptr_t)loop.entry),
+                  {.op=AIR_CALL,.a=4}, ARG(1), {.op=AIR_LOAD,.aux=8,.a=6},
+                  ARG(0), {.op=AIR_ICMP,.a=7,.b=8,.aux=AIR_CC_ULT},
+                  ARG(1), {.op=AIR_LOAD,.aux=8,.a=10}};
+  AirBlock yb[] = {{.end=10,.exit=AIR_JNZ,.result=9,.target=0}, RET(10,12,11)};
+  f = (AirFunction)FN(y,yb,2);
+  f.calls = (AirCall[]){{.nargs=3}}; f.ncalls = 1;
+  f.call_args = (AirCallArg[]){{.val=2},{.val=1},{.val=3}}; f.ncall_args = 3;
+  Image no_hint = build(&f, NULL, 0);
+  CHECK(!has_loop_prelude(no_hint));
+  uint64_t state = 0;
+  expect(no_hint, 2, (int64_t[]){7,(intptr_t)&state}, 7);
+  if (NATIVE) CHECK(state == 7);
+  release(no_hint);
+  release(loop);
+}
+
 static void calls(void) {
   test_name = "guest calls, argument overflow and incoming homes";
   AirValue callee[] = {ARG(0), ARG(7), ARG(8), ARG(9), BIN(ADD,0,1), BIN(ADD,2,3), BIN(ADD,4,5)};
@@ -581,6 +639,7 @@ static void failures(void) {
 int main(void) {
   leaves();
   control_flow();
+  loop_entries();
   calls();
   pressure();
   small_memory();

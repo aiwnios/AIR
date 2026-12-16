@@ -1041,7 +1041,7 @@ static int switch_tree(Emitter *e, unsigned selector, unsigned start,
   return end_branch(e, otherwise, AIR_E2K_ALWAYS);
 }
 
-static int exit_block(Emitter *e, const AirBlock *b, unsigned condition) {
+static int exit_block(Emitter *e, const AirBlock *b, unsigned condition, int prepared) {
   switch (b->exit) {
   case AIR_NEXT: return flush(e);
   case AIR_RET:
@@ -1089,7 +1089,9 @@ static int exit_block(Emitter *e, const AirBlock *b, unsigned condition) {
       alu(e, AIR_E2K_CMPEDB, 0, U(0), read_value(e, b->result, X));
       condition = P(0, 1);
     }
-    return end_branch(e, b->target, condition);
+    if (!prepared) return end_branch(e, b->target, condition);
+    control(e, AIR_E2K_CT, 2, IMM(0), condition);
+    return flush(e);
   case AIR_JMPI:
     control(e, AIR_E2K_PREP_MOVTD, 1, read_value(e, b->result, X), 0);
     control(e, AIR_E2K_CT, 1, IMM(0), 0);
@@ -1108,6 +1110,31 @@ static int exit_block(Emitter *e, const AirBlock *b, unsigned condition) {
   }
 }
 
+/* All normal entries to this block (including an escaped label or a
+ * switch case) execute the prelude. Only its own certified back edge
+ * uses the body-only address captured in CTPR2. Calls, bounds reporters
+ * and atomics' local retry transfers are outside this first fast path. */
+static int self_loop(const Emitter *e, unsigned k) {
+  const AirFunction *f = e->f;
+  const AirBlock *b = f->block + k;
+  if (b->exit != AIR_JNZ || b->target != k) return 0;
+  for (unsigned j = b->start; j < b->end; ++j) {
+    if (!e->a.last[j]) continue;
+    const AirValue *v = f->v + j;
+    if (air_e2k_call_site(f, v) || v->op == AIR_ATOMIC_RMW ||
+        v->op == AIR_ATOMIC_CAS || v->op == AIR_BITOP)
+      return 0;
+  }
+  return 1;
+}
+
+static int loop_entry(Emitter *e) {
+  e->branch_site = UINT_MAX;
+  control(e, AIR_E2K_PREP_DISP, 2, IMM(0), 0);
+  return flush(e) && e->branch_site != UINT_MAX && align_target(e) &&
+         patch_to_here(e, e->branch_site);
+}
+
 static int generate(Emitter *e) {
   AirFunction *f = e->f;
   if (f->e2k_code_page_offset >= 4096 || (f->e2k_code_page_offset & 7) ||
@@ -1124,6 +1151,8 @@ static int generate(Emitter *e) {
     const AirBlock *b = &f->block[k];
     if (!align_target(e)) return 0;
     e->block[k] = e->length;
+    int prepared = self_loop(e, k);
+    if (prepared && !loop_entry(e)) return 0;
     unsigned condition = 0;
     for (unsigned i = b->start; i < b->end; ++i) {
       if (!e->a.last[i]) continue;
@@ -1138,7 +1167,7 @@ static int generate(Emitter *e) {
       if (!value(e, i, &condition, fuse)) return 0;
     }
     e->line = (unsigned)b->line;
-    if (!exit_block(e, b, condition)) return 0;
+    if (!exit_block(e, b, condition, prepared)) return 0;
   }
   return finish(e);
 }

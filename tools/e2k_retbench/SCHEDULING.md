@@ -49,7 +49,23 @@ won 52/70 cases but regressed 18, all at 80–84 live values. Reusing the
 hardware timing model reversed those regressions without capping the
 number of saved GPRs. The corrected test includes nested frames,
 detached tasks, native imports and arithmetic. Use AIR `848cc7c6` for
-a no-co-issue, no-reuse comparison.
+a pre-optimization comparison. The IP-read change is isolated at
+`9d4ff603`.
+
+Reproduce the loop comparison from a native AIR build with
+`AIR_ENABLE_E2K_BACKEND=ON`, default linkage and profile disabled:
+
+```sh
+lcc -std=gnu11 -O2 -Iinclude -Isrc tools/e2k_retbench/{loop.c,ticks.S}   src/e2k_bridge.c src/e2k_gateway.S build/libair.a -pthread -lm -o loop-test
+./loop-test
+taskset -c "$CPU" ./loop-test --measure > loop-results.csv
+```
+
+`loop-test` checks 108 inputs before interpreting timing. Run the same
+source with the baseline and the candidate `libair.a`, on the same core
+in reversed order. All three entry offsets are exercised even without
+timing. Case 0 counts up; case 1 sums an array; case 2 updates an
+external word in a loop that is the function's first AIR block.
 
 The bootstrap trace was a partial compile, not the complete HCRT image.
 For terminal compaction the mechanically re-packed regions used
