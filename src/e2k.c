@@ -605,12 +605,39 @@ static unsigned ip(Emitter *e, unsigned dst) {
   return base;
 }
 
+/* Conservative estimate of minimum issue cycles in the current region
+ * (accounting for 6-wide VLIW packing and multi-cycle load/FP/mul ops).
+ * Prevents emitting DISP+CT (5-cycle prepare latency) on 1-cycle wide
+ * regions where IBRANCH avoids idle nop stalls and speculative I-fetch. */
+static unsigned estimate_region_cycles(const Emitter *e) {
+  unsigned cycles = (e->n + 5u) / 6u;
+  unsigned lat_bonus = 0;
+  for (unsigned i = 0; i < e->n; ++i) {
+    AirE2kOpcode op = e->region[i].op;
+    if (e->region[i].control != AIR_E2K_ALS) continue;
+    if (op >= AIR_E2K_LDB && op <= AIR_E2K_LDD) {
+      if (lat_bonus < 3) lat_bonus = 3;
+    } else if ((op >= AIR_E2K_MULS && op <= AIR_E2K_SDIVD) ||
+               (op >= AIR_E2K_FADDS && op <= AIR_E2K_FDTOFS)) {
+      if (lat_bonus < 4) lat_bonus = 4;
+    }
+  }
+  return cycles + lat_bonus;
+}
+
 static int end_branch(Emitter *e, unsigned target, unsigned condition) {
   /* Give the hardware a prefetch lead when there is useful work to
    * overlap. A short region is smaller with the instant transfer. */
   e->branch_site = UINT_MAX;
-  if (e->n >= 5 && e->n <= e->region_cap - 2) {
-    control(e, AIR_E2K_PREP_DISP, 2, IMM(0), 0);
+  int ipd_opt = !!(e->f->e2k_opt_flags & AIR_E2K_OPT_IPD_POLICY);
+  int use_disp = ipd_opt
+      ? (e->n >= 5 && e->n <= e->region_cap - 2 && estimate_region_cycles(e) >= 5)
+      : (e->n >= 5 && e->n <= e->region_cap - 2);
+  if (use_disp) {
+    /* On conditional branches with IPD_POLICY, cap prefetch depth to ipd=1
+     * (1x256B L1I line) instead of implicit ipd=3 (768B) to avoid L1I pollution. */
+    uint8_t ipd = (ipd_opt && condition != AIR_E2K_ALWAYS) ? 2u /* ipd=1 */ : 0u;
+    issue(e, (AirE2kInsn){.control=AIR_E2K_PREP_DISP, .dst=2, .src2=IMM(0), .ipd=ipd});
     control(e, AIR_E2K_CT, 2, IMM(0), condition);
   } else {
     control(e, AIR_E2K_IBRANCH, 0, IMM(0), condition);
@@ -742,7 +769,8 @@ static int guest_call(Emitter *e, unsigned id, unsigned d, unsigned checked_addr
     if (!data_address(e, X, call->short_data_idx, 0, 1)) return 0;
     target = REG(X);
   } else target = read_value(e, v->a, X);
-  control(e, AIR_E2K_PREP_MOVTD, 1, target, 0);
+  uint8_t call_ipd = (!call && (e->f->e2k_opt_flags & AIR_E2K_OPT_IPD_POLICY)) ? 1u /* ipd=0 */ : 0u;
+  issue(e, (AirE2kInsn){.control=AIR_E2K_PREP_MOVTD, .dst=1, .src2=target, .ipd=call_ipd});
 #if AIR_E2K_LINK_BYPASS
   /* A guest call preserves the pair unless the callee says otherwise. */
   if (mirror(e)) alu(e, AIR_E2K_CMPEDB, AIR_E2K_RESEED, U(0), IMM(1));
@@ -1439,7 +1467,10 @@ static int self_loop(const Emitter *e, unsigned k) {
 
 static int loop_entry(Emitter *e) {
   e->branch_site = UINT_MAX;
-  control(e, AIR_E2K_PREP_DISP, 2, IMM(0), 0);
+  /* Cap loop-body prefetch to ipd=1 (256B) under IPD_POLICY instead of
+   * implicit ipd=3 (768B), avoiding L1I pollution past short loop bodies. */
+  uint8_t ipd = (e->f->e2k_opt_flags & AIR_E2K_OPT_IPD_POLICY) ? 2u /* ipd=1 */ : 0u;
+  issue(e, (AirE2kInsn){.control=AIR_E2K_PREP_DISP, .dst=2, .src2=IMM(0), .ipd=ipd});
   return flush(e) && e->branch_site != UINT_MAX && align_target(e) &&
          patch_to_here(e, e->branch_site);
 }
@@ -1495,7 +1526,8 @@ static int generate(Emitter *e) {
   e->block = malloc(f->nb * sizeof(*e->block));
   if (!e->block) return reject(e, "e2k label allocation failed");
   uint8_t *in_deg = NULL;
-  if ((f->e2k_opt_flags & AIR_E2K_OPT_IFCONV) && !f->e2k_blocks && f->nb >= 3) {
+  if ((f->e2k_opt_flags & (AIR_E2K_OPT_IFCONV | AIR_E2K_OPT_IPD_POLICY)) &&
+      !f->e2k_blocks && f->nb >= 2) {
     in_deg = calloc(f->nb, 1);
     if (in_deg) {
       for (unsigned k = 0; k < f->nb; ++k) {
@@ -1522,9 +1554,10 @@ static int generate(Emitter *e) {
 #if AIR_EXPERIMENTAL_E2K_PACKED
     e->packed_cursor = 0;
 #endif
-    if (!align_target(e)) { free(in_deg); return 0; }
-    e->block[k] = e->length;
     int prepared = self_loop(e, k);
+    if (prepared && !flush(e)) { free(in_deg); return 0; }
+    if (!e->n && !align_target(e)) { free(in_deg); return 0; }
+    e->block[k] = e->length;
     if (prepared && !loop_entry(e)) { free(in_deg); return 0; }
 #if AIR_EXPERIMENTAL_E2K_UNROLL
     e->ordered_guest_memory = e->unroll_body && k == e->unroll_body;
@@ -1548,7 +1581,8 @@ static int generate(Emitter *e) {
     /* Predicated if-conversion: fold single-arm skips (if (c) { body }) and
      * 2-arm diamonds (if (c) { A } else { B }) into the same VLIW region,
      * eliminating ibranch (+6c) and letting both paths co-issue. */
-    if (in_deg && !prepared && b->exit == AIR_JNZ && k + 2 < f->nb &&
+    if (in_deg && (f->e2k_opt_flags & AIR_E2K_OPT_IFCONV) && !prepared &&
+        b->exit == AIR_JNZ && k + 2 < f->nb &&
         b->target == k + 2 && in_deg[k + 1] == 0 && e->n + 48 < e->region_cap) {
       const AirBlock *b1 = &f->block[k + 1];
       int single_arm = (b1->exit == AIR_NEXT || (b1->exit == AIR_JMP && b1->target == k + 2)) &&
@@ -1577,6 +1611,13 @@ static int generate(Emitter *e) {
         if (!flush(e)) { free(in_deg); return 0; }
         continue;
       }
+    }
+    /* Avoid flushing between consecutive fallthrough blocks when the next
+     * block has no other incoming edges, letting both pack into one region. */
+    if (in_deg && (f->e2k_opt_flags & AIR_E2K_OPT_IPD_POLICY) &&
+        b->exit == AIR_NEXT && k + 1 < f->nb && in_deg[k + 1] == 0 &&
+        !self_loop(e, k + 1) && e->n + 32 < e->region_cap) {
+      continue;
     }
     if (!exit_block(e, b, condition, prepared)) { free(in_deg); return 0; }
 #if AIR_EXPERIMENTAL_E2K_UNROLL
