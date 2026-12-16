@@ -73,6 +73,15 @@ For terminal compaction the mechanically re-packed regions used
 excluding layout padding and region-external packets. A smaller
 statically written schedule makes the hardware fill some waits itself.
 
+For a separate **combined prototype** (IP co-issue, loop back edges,
+terminal compaction, and one-use address folding), LCC/QEMU v5 built
+HCRT2 with zero errors: 6,464,851 → 6,247,891 bytes. Both scratch
+images passed the direct SDL/X11 raster oracle (zero differing pixels
+on both palettes), sprite movement and editor repaint/save. The size
+change cannot be attributed to an individual pass. This was a matched
+cross-build of the scheduler experiments, not the native application
+benchmark or the newer `Uf` symbol-export gate.
+
 ### Control and instruction fetch
 
 A taken `ibranch` costs six extra cycles on these cores. A prepared
@@ -105,7 +114,12 @@ target in L2 needs roughly twenty cycles of lead to hide the miss.
 Do useful work in that window instead of padding to a cache latency.
 `pref %iprN,label` can be studied separately; it can keep the target code warm
 across a native call but does not prepare a jump ([control-transfer
-measurements][ct]).
+measurements][ct]). In the native instruction-cache control, prefetch plus
+an instant branch matched the already-warm instant branch. After a
+384 KiB eviction walk, at 4 cycles of lead it was slower (31 vs 23
+cycles), at 24 it helped (32 vs 43), and a prepared `disp/ct` at that
+24-cycle lead reached the warm 25-cycle result. This is a reason to
+prefer naturally early prepares over inserting an IPR hint everywhere.
 
 ## Scope of speculation and prefetch
 
@@ -121,7 +135,12 @@ measurements][ct]).
   tag propagation and tag-safe spills, plus proof that moving the access
   won't cross an alias, volatile operation, atomic or foreign call.
   Wrong-path FP can also change the exception/flag behavior. Ordinary
-  stores are not speculative address operations.
+  stores are not speculative address operations. A standalone native guarded load with compensation skipped
+  faults under the false guard. A fresh required page replayed once;
+  required null, protected and straddling pages still raised SIGSEGV
+  on the ordinary reload. A JIT pass would additionally need to prove
+  those same properties through scheduling, allocation and recovery;
+  the standalone result is not a license to insert speculative loads.
 - A distinct advisory prefetch can discard speculative data into
   `%empty`; do not turn it into a demand load. Native MCST compilation
   with `-fno-semi-spec-ld` and explicit locality emits MAS 0x03/0x23/0x43
