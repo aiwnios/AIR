@@ -156,6 +156,12 @@ static int data_edge(Graph *g, unsigned from, unsigned to, unsigned token, int s
   } else if (token >= PRED) {
     int fp = op >= AIR_E2K_FCMPEQSB;
     own = other = transfer(b) ? (fp ? 5 : 3) : fp ? 4 : g->iset >= 6 ? 1 : 2;
+  } else if (op == AIR_E2K_RRD_IP) {
+    /* Actual e2k-v3/v5/v6 %ip read latency to integer add is two
+     * cycles in ALC0. Budget two extra for the other cluster until
+     * verified (general two-cycle integer forwarding rule). */
+    own = 2;
+    other = 4;
   } else if (op == AIR_E2K_MOVTD) {
     own = 2;
     other = 4;
@@ -215,7 +221,7 @@ static int build_node(Graph *g, unsigned id) {
     if (!node->mask || (i->channels & ~63u) ||
         (merge_op(i->op) && !conditional(i)) ||
         (i->memory && !load_op(i->op) && !store_op(i->op)) ||
-        ((i->op == AIR_E2K_RRD_IP || i->op == AIR_E2K_GETSP) && g->n != 1))
+        (i->op == AIR_E2K_GETSP && g->n != 1))
       return 0;
   }
   node->head = NONE;

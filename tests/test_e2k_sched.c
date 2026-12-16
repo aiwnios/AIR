@@ -153,6 +153,24 @@ static void inputs_and_timing(void) {
   assert(cycleof(&s, 1) == 14 && s.count == 3);
   air_e2k_schedule_dispose(&s);
 
+  /* A guest call can compute its software link without making RRD a
+   * region boundary. Bind the real packet address after co-issue; an
+   * integer use must not schedule this two-cycle result like ADDD. */
+  AirE2kInsn ip[] = {OP(RRD_IP,R(8),0,IMM(0)),
+                    OP(ADDD,R(1),R(3),IMM(1)), OP(ADDD,R(8),R(8),IMM(16))};
+  ip[1].channels = 2;
+  for (unsigned iset = 3; iset <= 6; ++iset) {
+    ip[2].channels = 2;
+    s = run(ip, LEN(ip), iset);
+    assert(cycleof(&s, 0) == 0 && cycleof(&s, 1) == 0 && cycleof(&s, 2) == 2);
+    assert(s.packets[0].channel_to_op[0] == 0 && s.packets[0].channel_to_op[1] == 1);
+    air_e2k_schedule_dispose(&s);
+    ip[2].channels = 8;
+    s = run(ip, LEN(ip), iset);
+    assert(cycleof(&s, 2) == 4);
+    air_e2k_schedule_dispose(&s);
+  }
+
   /* Independent divider users still cannot issue one cycle apart. */
   chain[1] = OP(FDIVD,R(3),R(1),REG(R(1)));
   s = run(chain, 2, 3);
@@ -263,7 +281,7 @@ static void reject(void) {
   assert(!air_e2k_schedule(a, 2, 3, &s));
   a[1].op = AIR_E2K_OPCODE_COUNT;
   assert(!air_e2k_schedule(a, 2, 3, &s));
-  a[1] = OP(RRD_IP,R(1),0,IMM(0));
+  a[1] = OP(GETSP,R(1),0,IMM(0));
   assert(!air_e2k_schedule(a, 2, 3, &s));
   a[1] = (AirE2kInsn){.control=AIR_E2K_PREP_MOVTD,.dst=2,.src2=REG(R(3)),.condition=P(0,0)};
   assert(!air_e2k_schedule(a, 2, 3, &s));

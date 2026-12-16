@@ -3,8 +3,8 @@
 #include "e2k_encode.h"
 
 /* Schedule one straight-line region, ending at most in one transfer.
- * Unknown/opaque operations, labels, calls, fences, setwd/setbn and PC
- * materialisation are region boundaries; never reorder through them.
+ * Unknown/opaque operations, labels, call continuations, fences and
+ * setwd/setbn are region boundaries; never reorder through them.
  * %b[k] uses the fixed guest mapping %r[64+k] (rbs=32, rcur=0). */
 typedef enum {
   AIR_E2K_ALS = 0,          /* op/dst/src1/src2 as for air_e2k_add */
@@ -40,9 +40,9 @@ typedef struct {
 } AirE2kSchedule;
 
 /* iset = 3..6; timing classes are conservative estimates, not CPU detection.
- * Output must be zeroed or disposed. GETSP and RRD_IP each need a singleton
- * region. Bind labels/relocations to the packet containing the original
- * instruction, not the pre-schedule offset. */
+ * Output must be zeroed or disposed. GETSP needs its own region.
+ * RRD_IP may share with independent work; bind its PC and literal to
+ * their actual packed locations, not the pre-schedule offsets. */
 int air_e2k_schedule(const AirE2kInsn *insn, unsigned n, unsigned iset,
                       AirE2kSchedule *out);
 void air_e2k_schedule_dispose(AirE2kSchedule *s);

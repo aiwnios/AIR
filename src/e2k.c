@@ -13,7 +13,7 @@ enum { REGION = 192, GPR_LIMIT = 100, NO_REG = AIR_E2K_INVALID };
 
 typedef enum { FIX_BRANCH, FIX_LABEL } FixKind;
 typedef struct { FixKind kind; unsigned site, base, target; } Fix;
-typedef enum { REF_DATA, REF_LABEL, REF_LINK } RefKind;
+typedef enum { REF_DATA, REF_LABEL, REF_LINK, REF_CALL_IP } RefKind;
 typedef struct { RefKind kind; unsigned id, base; int64_t addend; } Reference;
 
 typedef struct {
@@ -29,7 +29,7 @@ typedef struct {
 
   AirE2kInsn region[REGION];
   Reference refs[REGION];
-  unsigned n, link_site, branch_site;
+  unsigned n, link_base, link_site, branch_site;
   uint8_t *code;
   unsigned length, capacity, *block;
   Fix *fix;
@@ -192,6 +192,10 @@ static int flush(Emitter *e) {
     if ((p->prep != AIR_E2K_NO_OP && e->region[p->prep].control == AIR_E2K_PREP_DISP) ||
         (p->transfer != AIR_E2K_NO_OP && e->region[p->transfer].control == AIR_E2K_IBRANCH))
       e->branch_site = off;
+    unsigned alc0 = p->channel_to_op[0];
+    if (alc0 != AIR_E2K_NO_OP && e->region[alc0].op == AIR_E2K_RRD_IP &&
+        e->refs[alc0].kind == REF_CALL_IP)
+      e->link_base = off;
     for (unsigned j = 0; p->bundle.reloc && j < 6; ++j) {
       unsigned id = p->channel_to_op[j];
       if (id == AIR_E2K_NO_OP || e->region[id].src2.kind != 2) continue;
@@ -210,6 +214,7 @@ static int flush(Emitter *e) {
 
 static void issue(Emitter *e, AirE2kInsn i) {
   if (e->reason || (e->n == REGION && !flush(e))) return;
+  if (i.op == AIR_E2K_RRD_IP) e->refs[e->n].kind = REF_DATA;
   e->region[e->n++] = i;
 }
 
@@ -523,11 +528,14 @@ static int guest_call(Emitter *e, unsigned id, unsigned d, unsigned checked_addr
   const AirCall *call = v->op == AIR_CALL ? &e->f->calls[v->aux] : NULL;
   const AirE2kCallLive *live = air_e2k_call_live(&e->plan, id);
   if (!live) return reject(e, "e2k call has no allocation record");
-  /* rrd reads the IP of its own bundle. An unshared late literal makes
-   * this independent of scheduling, incoming page offset and code base.
-   * The argument list includes HolyC's explicit argc/argv pair verbatim. */
-  unsigned base = ip(e, LINK);
-  e->link_site = UINT_MAX;
+  /* Get IP may co-issue with independent work. Its base and the private
+   * literal's site are both bound AFTER packet formation; neither is an
+   * offset in the unscheduled IR. One call consumes both before another
+   * can be emitted in this region. */
+  e->link_base = e->link_site = UINT_MAX;
+  alu(e, AIR_E2K_RRD_IP, LINK, 0, IMM(0));
+  if (e->reason) return 0;
+  e->refs[e->n-1].kind = REF_CALL_IP;
   reference(e, LINK, LINK, (Reference){.kind=REF_LINK});
   AirE2kOperand target;
   if (!call) target = IMM(e->f->bc_fail_fn);
@@ -555,8 +563,9 @@ static int guest_call(Emitter *e, unsigned id, unsigned d, unsigned checked_addr
   }
   control(e, AIR_E2K_CT, 1, IMM(0), 0);
   if (!flush(e) || !align_target(e)) return 0;
-  if (e->link_site == UINT_MAX) return reject(e, "missing e2k call continuation");
-  air_e2k_write_literal64(e->code + e->link_site, e->length - base);
+  if (e->link_site == UINT_MAX || e->link_base == UINT_MAX)
+    return reject(e, "missing e2k call continuation");
+  air_e2k_write_literal64(e->code + e->link_site, e->length - e->link_base);
   if (!window(e, 0)) return 0;
   live_set(e, live, 1);
   if (call && e->a.last[id] > id + 1) move(e, d, REG(R0));
