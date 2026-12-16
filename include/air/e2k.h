@@ -3,6 +3,13 @@
 
 #include <stdint.h>
 
+#ifndef AIR_EXPERIMENTAL_E2K_UNROLL
+#define AIR_EXPERIMENTAL_E2K_UNROLL 0
+#endif
+#ifndef AIR_EXPERIMENTAL_E2K_PACKED
+#define AIR_EXPERIMENTAL_E2K_PACKED 0
+#endif
+
 /* Optional caller-owned output for AIR_TARGET_E2K. Supply at least f->nb
  * entries and keep both the map and its buffer alive through compilation.
  * On success offsets[k] is the byte offset of original AIR block k, relative
@@ -63,6 +70,9 @@ typedef struct AirE2kStats {
    * Duplicated-body counters include the wide backedge, not its prelude. */
   uint32_t unroll_factor, unroll_exact_iterations;
   uint32_t unroll_body_packets, unroll_body_alu_slots, unroll_body_nop_cycles;
+#endif
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  uint32_t packed_alu, packed_quad_loads, packed_quad_stores, packed_banks;
 #endif
 } AirE2kStats;
 

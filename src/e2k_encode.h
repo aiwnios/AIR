@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef AIR_EXPERIMENTAL_E2K_PACKED
+#define AIR_EXPERIMENTAL_E2K_PACKED 0
+#endif
+
 /* Internal little-endian e2k64 VLIW encoder. All operations here have an
  * Elbrus-v3 encoding; no host compiler or target bitfield layout is assumed.
  * Keep raw register bytes separate from scheduler physical identities. */
@@ -70,6 +74,11 @@ typedef enum {
   AIR_E2K_MOVTD, AIR_E2K_GETSP, AIR_E2K_RRD_IP,
   AIR_E2K_POPCNTS, AIR_E2K_POPCNTD, AIR_E2K_LZCNTS, AIR_E2K_LZCNTD,
   AIR_E2K_BITREVS, AIR_E2K_BITREVD,
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  AIR_E2K_LDQP, AIR_E2K_STQP, AIR_E2K_QPPACKDL, AIR_E2K_QPSWITCHD,
+  AIR_E2K_QPADDB, AIR_E2K_QPADDH, AIR_E2K_QPADDW, AIR_E2K_QPADDD,
+  AIR_E2K_QPSUBB, AIR_E2K_QPSUBH, AIR_E2K_QPSUBW, AIR_E2K_QPSUBD,
+#endif
   AIR_E2K_OPCODE_COUNT
 } AirE2kOpcode;
 
@@ -81,6 +90,9 @@ typedef struct {
   uint8_t conditions[6];
   uint8_t channels, ales, loads, stores, wide, reloc;
   uint8_t merges, based, prepare, flags, nops;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  uint8_t qp_ales;
+#endif
 } AirE2kBundle;
 
 unsigned air_e2k_channels(AirE2kOpcode op);

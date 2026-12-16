@@ -39,6 +39,9 @@ typedef struct {
 #if AIR_EXPERIMENTAL_E2K_UNROLL
   unsigned unroll_body, ordered_guest_memory;
 #endif
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  unsigned packed_banks, packed_cursor;
+#endif
   uint8_t *code;
   unsigned length, capacity, *block;
   Fix *fix;
@@ -265,7 +268,15 @@ static void slot(Emitter *e, AirE2kAccesses *group, int load, unsigned reg, unsi
 static int window(Emitter *e, int entry) {
   AirE2kBundle packet = {0};
   unsigned pairs = (window_high(e) + 1) / 2;
-  if (!air_e2k_setwd(&packet, pairs, 1, 1) ||
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  /* A physical depth-zero NFX probe lost QP upper words when a minor
+   * fault landed inside the live span, even without SETBN. Owning packed
+   * windows preserve full registers; scalar frames retain canonical NFX. */
+  unsigned nfx = !e->packed_banks;
+#else
+  unsigned nfx = 1;
+#endif
+  if (!air_e2k_setwd(&packet, pairs, nfx, 1) ||
       (pairs > 32 && !air_e2k_setbn(&packet, 32, pairs - 33, 0)))
     return reject(e, "invalid e2k guest window");
 #if AIR_E2K_LINK_BYPASS
@@ -334,6 +345,17 @@ static int plan_frame(Emitter *e) {
         v->op == AIR_V128_BIN_MEM || v->op == AIR_MEMCMP_SMALL)
       if (e->first < 20) e->first = 20;
     if (v->op == AIR_MEMCPY_SMALL) e->first = 34;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    if (v->op == AIR_V128_ARITH_MEM) {
+      if (e->iset < 5
+         ) return reject(e, "quad-packed AIR requires independent E8C2 codegen");
+      unsigned banks = f->e2k_packed_banks ? f->e2k_packed_banks : 1;
+      if (banks != 1 && banks != 2 && banks != 4)
+        return reject(e, "invalid quad-packed scratch bank count");
+      e->packed_banks = banks;
+      if (e->first < 16+4*banks) e->first = 16+4*banks;
+    }
+#endif
   }
   if (!air_e2k_allocate(f, &e->a, e->first, GPR_LIMIT, &e->plan))
     return reject(e, "e2k register allocation failed");
@@ -920,6 +942,53 @@ static int small_memory(Emitter *e, const AirValue *v, unsigned d) {
   return !e->reason;
 }
 
+#if AIR_EXPERIMENTAL_E2K_PACKED
+/* Only the implementation owns 128-bit words. Both input snapshots are
+ * complete before the first output write, so exact, partial and cross-pack
+ * overlap has the same order as the AIR operation. No upper value lives
+ * across an AIR result, call, return, safepoint or scheduler region. */
+static int packed_memory(Emitter *e, const AirValue *v, unsigned d) {
+  static const AirE2kOpcode op[] = {
+    AIR_E2K_QPADDB,AIR_E2K_QPADDH,AIR_E2K_QPADDW,AIR_E2K_QPADDD,
+    AIR_E2K_QPSUBB,AIR_E2K_QPSUBH,AIR_E2K_QPSUBW,AIR_E2K_QPSUBD
+  };
+  /* At most three reloads and three immediate moves, ten operations and
+   * one scalar move. Keep all QP dependencies in one scheduling graph. */
+  if (e->n > REGION-17 && !flush(e)) return 0;
+  unsigned a = force(e,read_value(e,v->a,X),X);
+  unsigned b = force(e,read_value(e,v->b,Y),Y);
+  unsigned c = force(e,read_value(e,v->c,Z),Z);
+  unsigned bank = 16 + 4*(e->packed_cursor++ & (e->packed_banks-1));
+  unsigned q0=gpr(bank), q1=gpr(bank+1);
+  if (v->imm == 16) {
+    /* Aligned whole-vector accesses can use the ISA's native LSU code. */
+    alu(e,AIR_E2K_LDQP,q0,b,IMM(0));
+    alu(e,AIR_E2K_LDQP,q1,c,IMM(0));
+    alu(e,op[v->aux],q0,q0,REG(q1));
+    alu(e,AIR_E2K_STQP,q0,a,IMM(0));
+    e->stats.packed_quad_loads += 2;
+    e->stats.packed_quad_stores += 1;
+  } else {
+    /* Use the same unaligned ordinary doubleword accesses as the AIR
+     * v128 bitwise lowering. qppackdl(low = src2, high = src1). */
+    unsigned hi0=gpr(bank+2), hi1=gpr(bank+3);
+    alu(e,AIR_E2K_LDD,q0,b,IMM(0));
+    alu(e,AIR_E2K_LDD,hi0,b,IMM(8));
+    alu(e,AIR_E2K_LDD,q1,c,IMM(0));
+    alu(e,AIR_E2K_LDD,hi1,c,IMM(8));
+    alu(e,AIR_E2K_QPPACKDL,q0,hi0,REG(q0));
+    alu(e,AIR_E2K_QPPACKDL,q1,hi1,REG(q1));
+    alu(e,op[v->aux],q0,q0,REG(q1));
+    alu(e,AIR_E2K_QPSWITCHD,q1,0,REG(q0));
+    alu(e,AIR_E2K_STD,q0,a,IMM(0));
+    alu(e,AIR_E2K_STD,q1,a,IMM(8));
+  }
+  ++e->stats.packed_alu;
+  move(e,d,REG(a));
+  return !e->reason;
+}
+#endif
+
 static int value(Emitter *e, unsigned id, unsigned *condition, int fuse) {
   const AirValue *v = &e->f->v[id];
   unsigned d = e->a.reg[id] < 0 ? Z : gpr((unsigned)e->a.reg[id]);
@@ -979,6 +1048,11 @@ static int value(Emitter *e, unsigned id, unsigned *condition, int fuse) {
   case AIR_MEMSET_SMALL: case AIR_MEMCPY_SMALL: case AIR_MEMCMP_SMALL: case AIR_V128_BIN_MEM:
     if (!small_memory(e, v, d)) return 0;
     break;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  case AIR_V128_ARITH_MEM:
+    if (!packed_memory(e,v,d)) return 0;
+    break;
+#endif
   case AIR_CALL:
     if (!guest_call(e, id, d, NO_REG)) return 0;
     break;
@@ -1164,6 +1238,9 @@ static int generate(Emitter *e) {
   if (!plan_frame(e) || !prologue(e)) return 0;
   for (unsigned k = 0; k < f->nb; ++k) {
     const AirBlock *b = &f->block[k];
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    e->packed_cursor = 0;
+#endif
     if (!align_target(e)) return 0;
     e->block[k] = e->length;
     int prepared = self_loop(e, k);
@@ -1254,6 +1331,9 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                     AirCompileError *error) {
 #endif
   Emitter e = {.f=f, .iset=3, .relocatable=relocs != NULL};
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (f->target_features & AIR_FEATURE_E2K_QP) e.iset = 5;
+#endif
   if (f->e2k_blocks && (!f->e2k_blocks->offsets || f->e2k_blocks->capacity < f->nb))
     return air_compile_fail(error, "invalid e2k block map capacity", 0);
 #if AIR_EXPERIMENTAL_E2K_SSA
@@ -1283,8 +1363,14 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
     e.stats.window_gprs = (e.stats.gpr_high_water + 1) & ~1u;
     e.stats.spill_slots = e.a.slots;
     e.stats.save_slots = e.plan.call_slots;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    e.stats.packed_banks = e.packed_banks;
+#endif
 #if AIR_EXPERIMENTAL_E2K_UNROLL
     unsigned policy = f->e2k_unroll_factor;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    policy &= ~AIR_E2K_UNROLL_HARD;
+#endif
     e.stats.unroll_factor = !unroll_body ? 0u : (policy == AIR_E2K_UNROLL_EXACT2 ? 2u :
                             policy == AIR_E2K_UNROLL_EXACT4 ? 4u : policy);
     e.stats.unroll_exact_iterations = exact;
@@ -1314,19 +1400,34 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
   if (f->e2k_blocks && (!f->e2k_blocks->offsets || f->e2k_blocks->capacity < f->nb))
     return air_compile_fail(error, "invalid e2k block map capacity", 0);
   unsigned factor = f->e2k_unroll_factor;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  int hard = !!(factor & AIR_E2K_UNROLL_HARD);
+  factor &= ~AIR_E2K_UNROLL_HARD;
+#endif
   int lean = factor == AIR_E2K_UNROLL_EXACT2 || factor == AIR_E2K_UNROLL_EXACT4;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (hard && lean) factor = lean = 0; /* Exact controls remain disjoint. */
+#endif
   if (lean) factor = factor == AIR_E2K_UNROLL_EXACT2 ? 2 : 4;
   E2kLoop loop;
   AirFunction wider;
   /* No heap traffic until a bounded, fully proven shape is found. Failed
    * cloning/codegen leaves input IR, relocation and offset sinks intact. */
-  if (factor && e2k_find_loop(f, &loop, factor, lean)) {
+  if (factor && e2k_find_loop(f, &loop, factor, lean
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                             , hard
+#endif
+                            )) {
     uint64_t first;
     unsigned exact = e2k_loop_exact_trip(f, &loop, factor, &first);
     if (lean && (exact != factor || !e2k_loop_lean(f, &loop)))
       return compile_e2k(f, out, relocs, error, 0, 0);
     int copied = exact ? e2k_loop_copy_exact(f, &loop, exact, first, &wider) :
-                         e2k_loop_copy(f, &loop, factor, &wider);
+                         e2k_loop_copy(f, &loop, factor, &wider
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                                       , hard
+#endif
+                                      );
     if (copied) {
       uint32_t offsets[E2K_UNROLL_MAX_BLOCKS + E2K_UNROLL_EXTRA_BLOCKS];
       AirE2kBlockMap map = {offsets, wider.nb};

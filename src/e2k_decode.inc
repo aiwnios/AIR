@@ -41,6 +41,14 @@ static int decode_literal(unsigned x, const uint8_t *end, unsigned words,
  * State reads and predicate results have no encoded scalar operand
  * in those positions. NARROW in the encoder describes only src2. */
 static unsigned decode_widths(unsigned op, const Op *o) {
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (o->flags & QP) {
+    if (o->flags & (LOAD | STORE) || op == AIR_E2K_QPPACKDL)
+      return AIR_E2K_D_DST_QP | AIR_E2K_D_SRC1_D | AIR_E2K_D_SRC2_D;
+    if (op == AIR_E2K_QPSWITCHD) return AIR_E2K_D_DST_QP | AIR_E2K_D_SRC2_QP;
+    return AIR_E2K_D_DST_QP | AIR_E2K_D_SRC1_QP | AIR_E2K_D_SRC2_QP;
+  }
+#endif
   unsigned src = (o->flags & NARROW) ? 0 : AIR_E2K_D_SRC2_D;
   unsigned dst = src ? AIR_E2K_D_DST_D : 0;
   if (op == AIR_E2K_RRD_IP) return AIR_E2K_D_DST_D;
@@ -69,13 +77,20 @@ static int decode_als(uint64_t *out, unsigned ch, unsigned ales,
     attr |= ((out[AIR_E2K_DEC_CS1] >> shift[ch]) & 127) << AIR_E2K_D_MAS_SHIFT;
   }
   const char *name = NULL;
-  if (!ext || ales == DEFAULT_ALES) {
+  if (!ext || ales == DEFAULT_ALES
+#if AIR_EXPERIMENTAL_E2K_PACKED
+      || ales == QP_ALES
+#endif
+     ) {
     /* The channel, extension and operand format all disambiguate opcodes.
      * E.g. 0x21 is a compare OR muld. A mnemonic alone is not a decoder. */
     for (unsigned i = 0; i < AIR_E2K_OPCODE_COUNT; ++i) {
       const Op *o = ops + i;
       if (code != o->opcode || !(o->channels & (1u << ch)) ||
           !!(o->flags & EXT) != ext ||
+#if AIR_EXPERIMENTAL_E2K_PACKED
+          !!(o->flags & QP) != (ext && ales == QP_ALES) ||
+#endif
           ((o->flags & UNARY) && o->extra != a) ||
           ((o->flags & CMP) && o->extra != dst >> 5)) continue;
       if (i == AIR_E2K_RRD_IP) {
@@ -91,10 +106,18 @@ static int decode_als(uint64_t *out, unsigned ch, unsigned ales,
       }
       if (o->flags & CMP) dst &= 31;
       name = mnemonics[i];
-      attr |= o->flags | decode_widths(i, o);
+      attr |=
+#if AIR_EXPERIMENTAL_E2K_PACKED
+          (o->flags & ~QP)
+#else
+          o->flags
+#endif
+          | decode_widths(i, o);
       break;
     }
-  } else if (ales == 0x02c0) {
+  }
+#if !AIR_EXPERIMENTAL_E2K_PACKED
+  else if (ales == QP_ALES) {
     /* These v5 QP forms occur in native helpers, not v3 AIR scalar code.
      * The QP high half aliases the same numbered scalar register. */
     if (code == 0x61 && (0x2d & (1u << ch))) {
@@ -108,6 +131,7 @@ static int decode_als(uint64_t *out, unsigned ch, unsigned ales,
     }
     if (name && !(attr & UNARY)) attr |= AIR_E2K_D_SRC1_D | AIR_E2K_D_SRC2_D;
   }
+#endif
   if (name && !decode_literal(x, end, words, &d[AIR_E2K_DEC_VALUE])) return 0;
   d[AIR_E2K_DEC_NAME] = (uintptr_t)name;
   d[AIR_E2K_DEC_ATTR] = attr;

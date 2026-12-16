@@ -16,6 +16,20 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (!air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (vectorize && target==AIR_TARGET_E2K && f->is_aot && f->use_cfg_analysis &&
+      !f->e2k_blocks && (f->target_features & AIR_FEATURE_E2K_QP)
+     ) {
+    AirFunction widened;
+    if (air_vectorize_frame_copy_policy(f,&widened,1)) {
+      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0);
+      free(widened.v);
+      free(widened.block);
+      if (ok) return 1;
+      if (error) *error=(AirCompileError){0};
+    }
+  }
+#endif
   if (vectorize && f->is_aot && f->use_cfg_analysis &&
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;

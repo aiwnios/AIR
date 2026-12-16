@@ -42,6 +42,22 @@
   ONE(POPCNTS, popcnts, 0x66, 0x12, NARROW, 0xc0), ONE(POPCNTD, popcntd, 0x67, 0x12, 0, 0xc0),
   ONE(LZCNTS, lzcnts, 0x64, 0x12, NARROW, 0xc0), ONE(LZCNTD, lzcntd, 0x65, 0x12, 0, 0xc0),
   ONE(BITREVS, bitrevs, 0x26, 0x1b, NARROW, 0xc0), ONE(BITREVD, bitrevd, 0x27, 0x1b, 0, 0xc0)
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  /* v5, independently assembled on every legal ALC with the SDK gas.
+   * Quad-packed arithmetic owns ALC0/3, not the scalar FP 0/1/3/4 mask. */
+  ,OP(LDQP, ldqp, 0x61, 0x2d, EXT | QP | LOAD, 0),
+  OP(STQP, stqp, 0x21, 0x24, EXT | QP | STORE, 0),
+  OP(QPPACKDL, qppackdl, 0x3d, 0x1b, EXT | QP, 0),
+  ONE(QPSWITCHD, qpswitchd, 0x3f, 0x1b, EXT | QP, 0xc0),
+  OP(QPADDB, qpaddb, 0x48, 0x09, EXT | QP, 0),
+  OP(QPADDH, qpaddh, 0x49, 0x09, EXT | QP, 0),
+  OP(QPADDW, qpaddw, 0x4e, 0x09, EXT | QP, 0),
+  OP(QPADDD, qpaddd, 0x4f, 0x09, EXT | QP, 0),
+  OP(QPSUBB, qpsubb, 0x50, 0x09, EXT | QP, 0),
+  OP(QPSUBH, qpsubh, 0x51, 0x09, EXT | QP, 0),
+  OP(QPSUBW, qpsubw, 0x56, 0x09, EXT | QP, 0),
+  OP(QPSUBD, qpsubd, 0x57, 0x09, EXT | QP, 0)
+#endif
 #undef ONE
 #undef TEST
 #undef PAIR

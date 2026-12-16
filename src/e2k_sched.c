@@ -46,10 +46,16 @@ typedef struct {
 } Scheduler;
 
 static int load_op(AirE2kOpcode op) {
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (op == AIR_E2K_LDQP) return 1;
+#endif
   return op >= AIR_E2K_LDB && op <= AIR_E2K_LDD;
 }
 
 static int store_op(AirE2kOpcode op) {
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (op == AIR_E2K_STQP) return 1;
+#endif
   return op >= AIR_E2K_STB && op <= AIR_E2K_STD;
 }
 
@@ -59,6 +65,9 @@ static int comparison(AirE2kOpcode op) {
 }
 
 static int unary(AirE2kOpcode op) {
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (op >= AIR_E2K_LDQP) return op == AIR_E2K_QPSWITCHD;
+#endif
   return op == AIR_E2K_FSQRTS || op == AIR_E2K_FSQRTID || op >= AIR_E2K_ISTOFS;
 }
 
@@ -168,6 +177,13 @@ static int data_edge(Graph *g, unsigned from, unsigned to, unsigned token, int s
   } else if (load_op(op)) {
     own = g->iset >= 6 ? 5 : 3;
     other = store_data || g->iset >= 6 ? own : 4;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  } else if (op == AIR_E2K_QPPACKDL) {
+    /* LCC emits three explicit idle cycles before the dependent qpadd
+     * on E8C2. Use that conservative same-/other-cluster separation. */
+    own = 4;
+    other = 6;
+#endif
   } else if (fp_pipe(op)) {
     unsigned base = 4;
     if (divider(op))
@@ -227,6 +243,11 @@ static int build_node(Graph *g, unsigned id) {
         (i->memory && !load_op(i->op) && !store_op(i->op)) ||
         (i->op == AIR_E2K_GETSP && g->n != 1))
       return 0;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    if (i->op >= AIR_E2K_LDQP && g->iset < 5) return 0;
+    /* A quad value's high half aliases the same numbered scalar resource;
+     * sharing its ordinary token conservatively covers all D/QP hazards. */
+#endif
   }
   node->head = NONE;
   unsigned ch = 0;

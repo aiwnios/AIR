@@ -78,6 +78,9 @@ static int e2k_loop_op(const AirValue *v) {
   case AIR_ICMP: case AIR_SELECT:
     return 1;
   case AIR_LOAD: case AIR_STORE: return !(v->aux & 32);
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  case AIR_V128_ARITH_MEM: return 1; /* One complete read/read/write snapshot. */
+#endif
   default: return 0; /* Calls, faulting arithmetic, TLS, custom exits, atomics. */
   }
 }
@@ -126,6 +129,9 @@ static int e2k_loop_local_writes(const AirFunction *f, const E2kLoop *l) {
   if (!local) return 1;
   for (unsigned j = body->start; j < body->end; ++j) {
     const AirValue *v = f->v+j;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    if (v->op == AIR_V128_ARITH_MEM) return 0; /* Cannot also prove a local IV/bound. */
+#endif
     int64_t off;
     if (v->op != AIR_STORE) continue;
     if (!e2k_loop_frame(f, v, &off)) return 0;
@@ -168,11 +174,21 @@ static int e2k_loop_incoming(const AirFunction *f, E2kLoop *l) {
   return 1;
 }
 
-static int e2k_loop_match(const AirFunction *f, E2kLoop *l, unsigned factor, int taken) {
+static int e2k_loop_match(const AirFunction *f, E2kLoop *l, unsigned factor, int taken
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                          , int hard
+#endif
+                         ) {
   const AirBlock *test = f->block + l->test;
   const AirBlock *body = f->block + l->body;
   unsigned exit = taken ? l->test+1 : test->target;
-  if (e2k_in_loop(l, exit) || body->end-body->start > E2K_UNROLL_CLONED_VALUES/factor)
+  unsigned budget = E2K_UNROLL_CLONED_VALUES;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  /* Hard-factor controls do not estimate profitability. This is only an
+   * explicit bounded compiler-workspace limit, preserving old 2/4 results. */
+  if (hard) budget = 1536;
+#endif
+  if (e2k_in_loop(l, exit) || body->end-body->start > budget/factor)
     return 0;
   if (l->body != l->test &&
       !((body->exit == AIR_NEXT && l->body+1 == l->test) ||
@@ -240,8 +256,16 @@ static int e2k_loop_match(const AirFunction *f, E2kLoop *l, unsigned factor, int
   return e2k_loop_incoming(f, l) && e2k_loop_local_writes(f, l);
 }
 
-static int e2k_find_loop(const AirFunction *f, E2kLoop *l, unsigned factor, int lean) {
-  if ((factor != 2 && factor != 4) || f->nb < 3 || f->nb > E2K_UNROLL_MAX_BLOCKS ||
+static int e2k_find_loop(const AirFunction *f, E2kLoop *l, unsigned factor, int lean
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                         , int hard
+#endif
+                        ) {
+  if ((factor != 2 && factor != 4
+#if AIR_EXPERIMENTAL_E2K_PACKED
+       && !(hard && (factor == 8 || factor == 16 || factor == 32))
+#endif
+      ) || f->nb < 3 || f->nb > E2K_UNROLL_MAX_BLOCKS ||
       f->nv > E2K_UNROLL_MAX_VALUES || f->nasms || f->npins ||
       f->bc_fail_fn || f->is_vararg) return 0;
   if (lean && (f->ncalls || !f->nvars || f->nvars>8 || f->nb>8 || f->nv>128 ||
@@ -251,10 +275,18 @@ static int e2k_find_loop(const AirFunction *f, E2kLoop *l, unsigned factor, int 
     if (b->exit != AIR_JNZ) continue;
     if (lean && (b->target != k || b->end-b->start > 32)) continue;
     *l = (E2kLoop){.body=b->target, .test=k};
-    if (e2k_loop_match(f, l, factor, 1)) return 1;
+    if (e2k_loop_match(f, l, factor, 1
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                       , hard
+#endif
+                      )) return 1;
     if (lean) continue;
     *l = (E2kLoop){.body=k+1, .test=k};
-    if (e2k_loop_match(f, l, factor, 0)) return 1;
+    if (e2k_loop_match(f, l, factor, 0
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                       , hard
+#endif
+                      )) return 1;
   }
   return 0;
 }
@@ -416,7 +448,11 @@ static unsigned e2k_latch_bound(AirFunction *w, const E2kLoop *l) {
 }
 
 static int e2k_loop_copy(const AirFunction *f, const E2kLoop *l, unsigned factor,
-                         AirFunction *w) {
+                         AirFunction *w
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                         , int hard
+#endif
+                        ) {
   const AirBlock *body = f->block+l->body, *test = f->block+l->test;
   const unsigned length = body->end-body->start;
   const unsigned limit = f->nv + E2K_UNROLL_GUARD_VALUES + factor*length +
@@ -425,6 +461,13 @@ static int e2k_loop_copy(const AirFunction *f, const E2kLoop *l, unsigned factor
   memcpy(w->v, f->v, f->nv*sizeof *w->v);
 
   int line = test->line;
+  AirCc enough_cc = AIR_CC_UGT;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  /* When the original entry is the separate pre-test, the scalar tail
+   * can contain zero iterations. A body-first/do-while entry still
+   * needs its mandatory scalar iteration, hence the strict comparison. */
+  if (hard && l->body != l->test && l->old_entry == l->test) enough_cc = AIR_CC_UGE;
+#endif
   const unsigned guard = f->nb, wide = guard+2, start = w->nv;
   const AirValue fv = {.op=AIR_IMM, .type=AIR_U64, .imm=factor, .line=line};
   unsigned i;
@@ -438,7 +481,7 @@ static int e2k_loop_copy(const AirFunction *f, const E2kLoop *l, unsigned factor
   unsigned limit_v = e2k_loop_emit(w, fv);
   unsigned distance = e2k_loop_emit(w, (AirValue){.op=AIR_SUB, .type=AIR_U64, .a=bound, .b=i, .line=line});
   unsigned enough = e2k_loop_emit(w, (AirValue){.op=AIR_ICMP, .type=AIR_BOOL,
-      .a=distance, .b=limit_v, .aux=AIR_CC_UGT, .line=line});
+      .a=distance, .b=limit_v, .aux=enough_cc, .line=line});
   unsigned increasing = e2k_loop_emit(w, (AirValue){.op=AIR_ICMP, .type=AIR_BOOL,
       .a=i, .b=bound, .aux=l->is_signed ? AIR_CC_SLT : AIR_CC_ULT, .line=line});
   unsigned eligible = e2k_loop_emit(w, (AirValue){.op=AIR_AND, .type=AIR_BOOL,
@@ -458,7 +501,7 @@ static int e2k_loop_copy(const AirFunction *f, const E2kLoop *l, unsigned factor
   limit_v = e2k_loop_emit(w, fv);
   distance = e2k_loop_emit(w, (AirValue){.op=AIR_SUB, .type=AIR_U64, .a=bound, .b=iv_after, .line=line});
   enough = e2k_loop_emit(w, (AirValue){.op=AIR_ICMP, .type=AIR_BOOL,
-      .a=distance, .b=limit_v, .aux=AIR_CC_UGT, .line=line});
+      .a=distance, .b=limit_v, .aux=enough_cc, .line=line});
   e2k_loop_block(w, wide_start, AIR_JNZ, wide, enough, line);
   e2k_loop_block(w, w->nv, AIR_JMP, l->old_entry, 0, line);
   AirBlock *pre = w->block+l->pre;

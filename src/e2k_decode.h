@@ -33,7 +33,7 @@ enum {
    * DST is the stored datum (src3); the two address operands are D. */
   AIR_E2K_D_DST_QP = 1 << 17, AIR_E2K_D_SRC1_D = 1 << 18,
   AIR_E2K_D_SRC2_D = 1 << 19, AIR_E2K_D_DST_D = 1 << 20,
-  AIR_E2K_D_SRC2_QP = 1 << 21, AIR_E2K_D_ALES_SHIFT = 32
+  AIR_E2K_D_SRC2_QP = 1 << 21, AIR_E2K_D_SRC1_QP = 1 << 22, AIR_E2K_D_ALES_SHIFT = 32
 };
 
 /* Return byte length or zero for truncated/inconsistent input. A complete

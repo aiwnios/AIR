@@ -31,6 +31,12 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
         "2 = v128_bin_mem u64 0 1 1 2 0\nret 0\n");
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    if (op == AIR_V128_ARITH_MEM)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nfeature e2k-qp\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 16\n"
+        "2 = v128_arith_mem u64 0 1 1 7 16\nret 2\n");
+#endif
     if (op == AIR_ATOMIC_CAS)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
@@ -42,6 +48,11 @@ static void all_opcodes(void) {
     assert(p);
     AirFunction *f=air_text_function(p);
     assert(f->nv == 3 && f->v[2].op == (AirOp)op);
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    if (op == AIR_V128_ARITH_MEM)
+      assert((f->target_features & AIR_FEATURE_E2K_QP) &&
+             f->v[2].imm==16 && f->v[2].aux==AIR_VEC_SUB64);
+#endif
     air_text_free(p);
   }
   for (int k=0;k<AIR_EXIT_COUNT;k++) {

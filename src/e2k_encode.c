@@ -4,11 +4,11 @@
 /* ISA reference: OpenE2K/relcc2 (8ec8ee6f), spec/isa/{bundle,control-transfer,
  * hwbugs}.md, spec/abi/registers.md. The independent byte oracle is MCST gas
  * 2.41.0-29.023 (OpenE2K/binutils-gdb b4bebd94), not an emulator. This file
- * emits only baseline scalar formats; v5/v6 extensions should add their own
+ * keeps baseline scalar formats; v5/v6 extensions should add their own
  * channel and ALES constraints, not widen the masks below unconditionally. */
 enum {
   LOAD = 1, STORE = 2, NARROW = 4, UNARY = 8, EXT = 16,
-  CMP = 32, MERGE = 64
+  CMP = 32, MERGE = 64, QP = 128
 };
 typedef struct { uint8_t opcode, channels, flags, extra; } Op;
 
@@ -25,6 +25,7 @@ enum {
 };
 #define HAS_CS1 (WITH_WD | WITH_BN | WITH_CALL | WITH_MAS)
 #define DEFAULT_ALES 0x01c0u
+#define QP_ALES 0x02c0u
 
 static unsigned pop6(unsigned mask) {
   mask -= (mask >> 1) & 0x55u;
@@ -121,6 +122,9 @@ static int layout(const AirE2kBundle *b, Layout *l) {
   l->ncds = pack_conditions(b, l->cds);
   l->middle = 1 + !!(b->flags & WITH_SS) + pop6(b->channels)
                 + !!(b->flags & WITH_CS0) + !!(b->flags & HAS_CS1);
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (b->qp_ales & 0x24u) ++l->middle; /* Explicit ALES2/5 before CS1. */
+#endif
   /* ALES2 and ALES5 are implicit at the default extension value. */
   unsigned nhalf = pop6(b->ales & 0x1bu);
   unsigned raw = l->middle + (nhalf + 1)/2 + l->nlit + l->ncds;
@@ -132,7 +136,11 @@ static int accept(AirE2kBundle *b, const AirE2kBundle *trial) {
   Layout l;
   /* At most 10 front words + 2 ALES + 3 CDS + setwd fit by
    * construction. Only other literals can overflow that budget. */
-  if (trial->wide && !layout(trial, &l)) return 0;
+  if ((trial->wide
+#if AIR_EXPERIMENTAL_E2K_PACKED
+       || (trial->qp_ales & 0x24u)
+#endif
+      ) && !layout(trial, &l)) return 0;
   *b = *trial;
   return 1;
 }
@@ -144,6 +152,10 @@ static int add_op(AirE2kBundle *b, unsigned ch, AirE2kOpcode op, unsigned dst,
   unsigned bit = 1u << ch;
   if (b->channels & bit || x.kind > 2 || a > 255 || dst > 255) return 0;
   if (!!(o->flags & MERGE) != !!merge) return 0;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if ((o->flags & QP) && !(o->flags & (LOAD | STORE)) &&
+      (x.kind || (!(o->flags & UNARY) && !isreg(a)))) return 0;
+#endif
 
   /* ALC2 store conflicts with ALC3 load; ALC5 store with ALC0 load.
    * For aliases the scheduler must additionally preserve memory order. */
@@ -202,6 +214,9 @@ static int add_op(AirE2kBundle *b, unsigned ch, AirE2kOpcode op, unsigned dst,
   if (o->flags & LOAD) t.loads |= bit;
   if (o->flags & STORE) t.stores |= bit;
   if (o->flags & EXT) t.ales |= bit;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (o->flags & QP) t.qp_ales |= bit;
+#endif
   t.als[ch] = (uint32_t)o->opcode << 24 | a << 16 | src << 8 | dst;
   return accept(b, &t);
 }
@@ -383,10 +398,31 @@ size_t air_e2k_pack(const AirE2kBundle *b, uint8_t *out, size_t capacity) {
     if (b->channels & (1u << i))
       put32(out + 4*pos++, b->als[i] | (uint32_t)l.codes[i] << 8);
   if (b->flags & WITH_CS0) put32(out + 4*pos++, b->cs0);
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (b->qp_ales & 0x24u) {
+    uint32_t hi = (b->qp_ales & 4u) ? QP_ALES : DEFAULT_ALES;
+    uint32_t lo = (b->qp_ales & 32u) ? QP_ALES : DEFAULT_ALES;
+    put32(out + 4*pos++, hi << 16 | lo);
+  }
+#endif
   if (b->flags & HAS_CS1) put32(out + 4*pos++, b->cs1);
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (b->qp_ales & 0x1bu) {
+    unsigned n = 0, pair = 0;
+    for (unsigned ch = 0; ch < 6; ++ch) {
+      if (!(b->ales & 0x1bu & (1u << ch))) continue;
+      unsigned v = (b->qp_ales & (1u << ch)) ? QP_ALES : DEFAULT_ALES;
+      if (n++ & 1u) { put32(out + 4*pos++, pair | v); pair = 0; }
+      else pair = v << 16;
+    }
+    if (n & 1u) put32(out + 4*pos++, pair);
+  } else
+#endif
+  {
   unsigned halves = pop6(b->ales & 0x1bu);
   for (unsigned i = 0; i < halves; i += 2)
     put32(out + 4*pos++, DEFAULT_ALES << 16 | (i+1 < halves ? DEFAULT_ALES : 0));
+  }
   /* CDS and LTS are addressed backwards. In particular a 64-bit literal
    * contains its high 32-bit word first, unlike 64-bit data in memory. */
   pos = l.words;

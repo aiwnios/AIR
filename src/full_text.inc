@@ -65,6 +65,9 @@ static const char *full_meta(Program *p, int n, char **w) {
     if (n != 2) return "expected feature avx2 or feature simd128";
     if (word(w[1],"avx2")) f->target_features |= AIR_FEATURE_AVX2;
     else if (word(w[1],"simd128")) f->target_features |= AIR_FEATURE_SIMD128;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    else if (word(w[1],"e2k-qp")) f->target_features |= AIR_FEATURE_E2K_QP;
+#endif
     else return "unknown target feature";
   } else if (word(w[0],"bounds")) {
     if (n != 5 || !literal(w[1],AIR_U64,&f->bc_base) || !literal(w[2],AIR_U64,&f->bc_span) ||

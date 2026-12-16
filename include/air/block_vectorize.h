@@ -11,6 +11,9 @@ typedef struct {
   AirValue limit;
   int64_t off[3]; /* destination, lhs, rhs, relative to the frame base */
   AirVecBitOp op;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  unsigned arith, alignment; /* Nonzero arith is AirVecArithOp + 1. */
+#endif
 } AirVecLoop;
 
 static unsigned air_vec_find_set(const AirFunction *f, unsigned block, uint64_t slot) {
@@ -81,7 +84,11 @@ static int air_vec_address(const AirFunction *f, unsigned id, unsigned pre, unsi
 }
 
 static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pred,
-                         AirVecLoop *loop) {
+                         AirVecLoop *loop
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                         , int e2k_arith
+#endif
+                        ) {
   const AirBlock *h=&f->block[head];
   if (h->exit!=AIR_JNZ || h->target==head+1 || h->end-h->start>8) return 0;
   const AirValue *cmp=&f->v[h->result];
@@ -117,6 +124,9 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
     case AIR_NOP: case AIR_VGET: case AIR_IMM: case AIR_FRAME_ADDR:
     case AIR_ADD: case AIR_MUL: case AIR_SHL: case AIR_AND: case AIR_OR: case AIR_XOR:
       break;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    case AIR_SUB: if (e2k_arith) break; return 0;
+#endif
     case AIR_LOAD: loads++; break;
     case AIR_STORE: st=v; stores++; store_index=i; break;
     case AIR_VSET: if (set || v->imm!=slot) return 0; set=v; set_index=i; break;
@@ -152,7 +162,17 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
   if (width!=1 && width!=2 && width!=4 && width!=8) return 0;
   if (bound < 16/width || bound > (unsigned)f->frame_size/width) return 0;
   const AirValue *bin=&f->v[st->b];
-  AirVecBitOp op;
+  AirVecBitOp op = AIR_VEC_AND;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  unsigned arith = 0;
+  if (e2k_arith) {
+    /* A lane consumes exactly the low store width. Truncation commutes
+     * with integer +/- modulo 2^width, including signed input extension. */
+    if (bin->op != AIR_ADD && bin->op != AIR_SUB) return 0;
+    arith = 1u + (unsigned)__builtin_ctz(width) +
+            (bin->op == AIR_SUB ? AIR_VEC_SUB8 : AIR_VEC_ADD8);
+  } else
+#endif
   switch (bin->op) {
   case AIR_AND: op=AIR_VEC_AND; break;
   case AIR_OR: op=AIR_VEC_OR; break;
@@ -177,6 +197,12 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
   *loop=(AirVecLoop){head,body,pre,slot,width,
                      bounded_by_mask || bound % (16/width)!=0,*limit,
                      {off[0],off[1],off[2]},op};
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  loop->arith = arith;
+  /* The e2k guest gateway requires 16-byte SP; logical frame placement
+   * preserves it. A 16-byte-wide iteration never changes the residue. */
+  if (arith && !((off[0] | off[1] | off[2]) & 15)) loop->alignment = 16;
+#endif
   return 1;
 }
 
@@ -204,7 +230,13 @@ static void air_vec_emit_chunk(AirFunction *w, const AirVecLoop *p, const AirBlo
     unsigned base=air_vec_emit(w,(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)p->off[j],.line=b->line});
     a[j]=air_vec_emit(w,(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=base,.b=offset,.line=b->line});
   }
-  air_vec_emit(w,(AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=a[0],.b=a[1],.c=a[2],.aux=p->op,.line=b->line});
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (p->arith)
+    air_vec_emit(w,(AirValue){.op=AIR_V128_ARITH_MEM,.type=AIR_U64,.a=a[0],.b=a[1],.c=a[2],
+                              .aux=(int)p->arith-1,.imm=p->alignment,.line=b->line});
+  else
+#endif
+    air_vec_emit(w,(AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=a[0],.b=a[1],.c=a[2],.aux=p->op,.line=b->line});
   unsigned n=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=16/p->width,.line=b->line});
   unsigned next=air_vec_emit(w,(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=i,.b=n,.line=b->line});
   air_vec_emit(w,(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=next,.imm=p->index,.line=b->line});
@@ -212,7 +244,40 @@ static void air_vec_emit_chunk(AirFunction *w, const AirVecLoop *p, const AirBlo
 
 /* f must be valid; on success w owns v/block only; w borrows all other
  * storage. No changes on miss. Deliberately cap code growth at one loop. */
+#if AIR_EXPERIMENTAL_E2K_PACKED
+static int air_vec_private_frame(const AirFunction *f) {
+  uint8_t address[AIR_VEC_MAX_FUNCTION] = {0};
+  /* `f->nv` is bounded by the structural gate. Array bases may be
+   * affine expressions. Reject any hidden derivation through an opaque
+   * arithmetic op, storing a pointer as data, SSA slot, or exit. */
+  for (unsigned k=0;k<f->nb;++k) {
+    const AirBlock *b=f->block+k;
+    for (unsigned i=b->start;i<b->end;++i) {
+      const AirValue *v=f->v+i;
+      int n=air_arity(v->op);
+      int a=n>=1 && address[v->a], d=n>=2 && address[v->b], c=n==3 && address[v->c];
+      if (v->op==AIR_FRAME_ADDR) address[i]=1;
+      else if ((v->op==AIR_ADD || v->op==AIR_SUB) && (a || d)) {
+        if (air_int_width(v->type)!=64 || (a && d) || (d && v->op==AIR_SUB)) return 0;
+        address[i]=1;
+      } else if (v->op==AIR_COPY && a) {
+        if (air_int_width(v->type)!=64) return 0;
+        address[i]=1;
+      } else if (v->op==AIR_MEMCPY_SMALL || v->op==AIR_MEMSET_SMALL) {
+        address[i]=(uint8_t)a; /* Its result is the destination pointer. */
+      } else if ((a && v->op!=AIR_LOAD && v->op!=AIR_STORE && v->op!=AIR_MEMCMP_SMALL) ||
+                 (d && v->op!=AIR_MEMCMP_SMALL) || c) return 0;
+    }
+    if (air_exit_has_value(b->exit) && address[b->result]) return 0;
+  }
+  return 1;
+}
+
+static inline int air_vectorize_frame_copy_policy(const AirFunction *f, AirFunction *w,
+                                                   int e2k_arith) {
+#else
 static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w) {
+#endif
   if (f->nb<4 || f->nb>AIR_CFG_MAX_BLOCKS || f->nv>AIR_VEC_MAX_FUNCTION ||
       f->frame_size<16 || f->ncalls || f->nasms || f->npins || f->bc_fail_fn ||
       f->nswitches || f->is_vararg) return 0;
@@ -224,8 +289,15 @@ static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w)
   }
   AirVecLoop p;
   unsigned h;
-  for (h=1;h<f->nb;h++) if (air_vec_match(f,h,pred,&p)) break;
+  for (h=1;h<f->nb;h++) if (air_vec_match(f,h,pred,&p
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                                         , e2k_arith
+#endif
+                                        )) break;
   if (h==f->nb) return 0;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (e2k_arith && !air_vec_private_frame(f)) return 0;
+#endif
   for (unsigned i=0;i<f->nv;i++)
     switch (f->v[i].op) {
     case AIR_WASM_TRY: case AIR_WASM_LONGJMP: case AIR_WASM_AOT_YIELD:
@@ -286,3 +358,9 @@ fail:
   *w=(AirFunction){0};
   return 0;
 }
+
+#if AIR_EXPERIMENTAL_E2K_PACKED
+static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w) {
+  return air_vectorize_frame_copy_policy(f,w,0);
+}
+#endif

@@ -4,6 +4,13 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#ifndef AIR_EXPERIMENTAL_E2K_UNROLL
+#define AIR_EXPERIMENTAL_E2K_UNROLL 0
+#endif
+#ifndef AIR_EXPERIMENTAL_E2K_PACKED
+#define AIR_EXPERIMENTAL_E2K_PACKED 0
+#endif
+
 enum {
   AIR_VALUES = 128,
   AIR_BLOCKS = 32,
@@ -66,6 +73,16 @@ typedef enum {
 
 /* Two complete 16-byte reads then one write; alignment and overlap allowed. */
 typedef enum { AIR_VEC_AND=0, AIR_VEC_OR=1, AIR_VEC_XOR=2 } AirVecBitOp;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+/* Modulo arithmetic within each lane, never carries across lanes. The
+ * memory op snapshots both 16-byte inputs before writing any destination
+ * byte, including with overlap. imm=0 permits unaligned addresses; 16 is
+ * a caller promise all three addresses are aligned to 16. Returns dst. */
+typedef enum {
+  AIR_VEC_ADD8, AIR_VEC_ADD16, AIR_VEC_ADD32, AIR_VEC_ADD64,
+  AIR_VEC_SUB8, AIR_VEC_SUB16, AIR_VEC_SUB32, AIR_VEC_SUB64
+} AirVecArithOp;
+#endif
 
 typedef struct {
   AirOp op;
@@ -135,13 +152,17 @@ typedef struct {
 } AirRawAsm;
 
 /* Optional ISA features promised by the target, never inferred from the
- * compiler host. AVX2 includes OS support for saving the YMM state. */
-enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u };
+ * compiler host. AVX2 includes OS support for saving the YMM state;
+ * E2K_QP is the E8C2/v5 quad-packed instruction set. */
+enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u, AIR_FEATURE_E2K_QP = 4u };
 #if AIR_EXPERIMENTAL_E2K_SSA
 enum { AIR_E2K_SSA_FRAME = 1u };
 #endif
 #if AIR_EXPERIMENTAL_E2K_UNROLL
 enum { AIR_E2K_UNROLL_EXACT2 = 1u, AIR_E2K_UNROLL_EXACT4 = 3u };
+#endif
+#if AIR_EXPERIMENTAL_E2K_PACKED
+enum { AIR_E2K_UNROLL_HARD = 128u }; /* OR with an explicit 2/4/8/16/32. */
 #endif
 
 /* Cover a comparison with whole vector reads. The last vector may overlap
@@ -211,9 +232,11 @@ typedef struct {
   uint8_t e2k_ssa_flags;
 #endif
 #if AIR_EXPERIMENTAL_E2K_UNROLL
-  /* Experimental AIR_TARGET_E2K loop factor (2/4), or AIR_E2K_UNROLL_EXACT2
-   * for a small constant-trip integer leaf. Zero leaves stock emission
-   * unchanged. Requires AIR_EXPERIMENTAL_E2K_UNROLL. */
+  /* 1/3 select strict exact2/exact4, 2/4 use the original bounded group
+   * trial. The packed study also has separately encoded hard factors. */
   uint8_t e2k_unroll_factor;
+#endif
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  uint8_t e2k_packed_banks; /* 0/1, 2, 4 scratch banks (each up to four GPRs). */
 #endif
 } AirFunction;
