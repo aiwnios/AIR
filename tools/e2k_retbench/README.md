@@ -118,6 +118,7 @@ for n in 1 2; do
     taskset -c "$CPU" ./jit-$m --measure > jit-$m-$n.csv || exit
   done
 done
+python3 tools/e2k_retbench/compare.py jit-0-1.csv jit-1-1.csv jit-0-2.csv jit-1-2.csv
 ```
 
 The generated driver repeatedly calls a recursive guest function with
@@ -134,12 +135,14 @@ As above, use nine paired slopes; the short batch is 256 chains below 64
 live values and 64 otherwise. Host reference computation and stack walks
 are outside the measurement. Static counters in each CSV row describe
 the recursive **function**, including both branches, not dynamic events.
-Performance comparisons need matching `ffi,live,depth` rows.
+The comparison script validates matching `ffi,live,depth` rows and static
+counts within each build. It reports percentage changes in the median
+cycle count and the range of paired changes. Negative means faster.
 
-The guarded emitter reserves physical r24/r25 for return PC/caller FP,
-leaving r16..23 available for the gateway. Allocator indices stay dense;
-the encoding boundary skips the pair, including in the memcpy scratch
-run. A generated non-leaf publishes the ordinary two-word frame before
+When pressure allows, the guarded emitter uses r24/r25 for the return PC
+and caller FP, keeping r16..23 available for the gateway. Dense allocator
+indices for the memcpy scratch run skip the pair at encoding time. A
+mirrored non-leaf publishes the ordinary two-word frame before
 changing FP. Its return starts `movtd` from the mirror, then refills
 from the caller's frame. If returning to the native leave label, the
 refill first selects the current entry's sentinel; it must not dereference
@@ -152,7 +155,7 @@ prepared CTPR3 shortcut from the assembly `-ct` variants.
 
 ### Measured JIT tradeoff before pressure gating
 
-Both builds passed all 140 checks on E8C2 hardware. We pinned CPU 31
+At AIR `4b552548` both builds passed all 140 checks on E8C2 hardware. We pinned CPU 31
 and reversed the run order for the second pair. Of 70 matching rows,
 41 improved in both runs, 21 regressed, seven tied (native leaf, depth
 zero) and one reversed sign (120 live, depth 32, generated leaf).
@@ -184,3 +187,23 @@ extra reloads replaced two register saves and restores. Seven of the
 eight nonzero-depth rows regressed. The largest slowdown was 3.12%
 (84 live, depth 32, native leaf, 8212 → 8468). The crossover reflects
 these particular live sets, not a threshold on source variable count.
+
+### Adaptive run
+
+The pressure gate runs the allocator once at the original 100-lane
+limit. Dense indices 98/99 encode as r24/r25, so those two GPRs are
+allocated last. When high-water exceeds 98 the function uses ordinary
+software links and sets predicate 31 on return, even if it is a leaf.
+A low-pressure caller then reloads its own mirror. This is a per-function
+decision from final liveness and frame planning, not a hard-coded count
+of call arguments. It adds no guest-side pressure test.
+
+Two further paired runs on the same E8C2 retained all 32 nonzero-depth
+wins through 80 live values. All 20 matched rows at 82 and 84 live tied
+the default medians exactly in both runs. At 120 live, seven of ten also
+tied. The deeper outliers varied between runs (native leaf, depth 32:
++2.97% and +0.005%), so no high-pressure speedup is inferred. For all
+three high-pressure kernels the emitted byte and packet counts, spill
+traffic and caller saves matched default. Two extra predicate operations
+fit existing packets, one per return site. Code growth in the smaller
+kernels remains; keep the switch opt-in until real workloads justify it.

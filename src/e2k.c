@@ -9,8 +9,7 @@
 
 /* Bound the scheduling graph on giant source blocks. A split is an order
  * barrier, never a new guest block or an additional register window. */
-enum { REGION = 192, GPR_LIMIT = 100 - 2*AIR_E2K_LINK_BYPASS,
-       NO_REG = AIR_E2K_INVALID };
+enum { REGION = 192, GPR_LIMIT = 100, NO_REG = AIR_E2K_INVALID };
 
 typedef enum { FIX_BRANCH, FIX_LABEL } FixKind;
 typedef struct { FixKind kind; unsigned site, base, target; } Fix;
@@ -55,19 +54,29 @@ typedef struct {
 #define Y air_e2k_r(14)
 #define Z air_e2k_r(15)
 
-/* The allocator and its per-call bitsets use a dense index space. Skip
- * the mirror pair only at the encoding boundary. This also remaps the
- * large memcpy scratch run; no static reservation of r16..23 is needed. */
+#if AIR_E2K_LINK_BYPASS
+/* Allocate the full pool once. Mirror only when it costs no extra spill
+ * or save. This includes mutable leaf variables and the memcpy scratch run. */
+static int mirror(const Emitter *e) {
+  return e->high <= GPR_LIMIT - 2;
+}
+#endif
+
+/* Keep allocation and per-call bitsets dense. Put r24/r25 last in the
+ * allocation order, not outside the pool. Under pressure those registers
+ * hold ordinary values and the caller must reseed on return. */
 static unsigned gpr(unsigned n) {
 #if AIR_E2K_LINK_BYPASS
-  if (n >= AIR_E2K_MIRROR_LR) n += 2;
+  if (n >= GPR_LIMIT - 2) n = AIR_E2K_MIRROR_LR + (n - (GPR_LIMIT - 2));
+  else if (n >= AIR_E2K_MIRROR_LR) n += 2;
 #endif
   return n < 64 ? air_e2k_r(n) : air_e2k_b(n - 64);
 }
 
 static unsigned window_high(const Emitter *e) {
 #if AIR_E2K_LINK_BYPASS
-  /* Leaves preserve the mirror, so they cannot shrink it out of WD. */
+  if (!mirror(e)) return GPR_LIMIT;
+  /* Small leaves preserve the mirror, so cannot shrink it out of WD. */
   return e->high < AIR_E2K_MIRROR_LR ? AIR_E2K_MIRROR_FP + 1 : e->high + 2;
 #else
   return e->high;
@@ -246,7 +255,7 @@ static int window(Emitter *e, int entry) {
       (pairs > 32 && !air_e2k_setbn(&packet, 32, pairs - 33, 0)))
     return reject(e, "invalid e2k guest window");
 #if AIR_E2K_LINK_BYPASS
-  if (entry && e->plan.ncalls) {
+  if (mirror(e) && entry && e->plan.ncalls) {
     /* Publish both words before changing FP. No signal or stack walker
      * needs to inspect the mirror. Prologue arithmetic follows this packet,
      * so no intersecting load can immediately follow the stores (#123567). */
@@ -255,7 +264,7 @@ static int window(Emitter *e, int entry) {
       return reject(e, "invalid e2k mirrored frame header");
     ++e->stats.caller_fp.stores;
     ++e->stats.return_pc.stores;
-  } else if (!entry) {
+  } else if (mirror(e) && !entry) {
     /* Native CALL clamps WD to twelve pairs and can trash both slots.
      * A same-scope task resume can also arrive with an unrelated pair.
      * The gate requests a refill via pred31. Only generated continuations
@@ -352,20 +361,21 @@ static int plan_frame(Emitter *e) {
 static int prologue(Emitter *e) {
   if (!window(e, 1)) return 0;
 #if AIR_E2K_LINK_BYPASS
-  if (e->plan.ncalls) {
+  if (mirror(e) && e->plan.ncalls) {
     move(e, air_e2k_r(AIR_E2K_MIRROR_LR), REG(LINK));
     move(e, air_e2k_r(AIR_E2K_MIRROR_FP), REG(FP));
     alu(e, AIR_E2K_SUBD, FP, SP, IMM(16));
-  }
-  if (e->frame_size) alu(e, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size));
-#else
-  if (e->frame_size) alu(e, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size));
-  if (e->plan.ncalls) {
-    slot(e, &e->stats.caller_fp, 0, FP, e->frame_size - 16);
-    slot(e, &e->stats.return_pc, 0, LINK, e->frame_size - 8);
-    alu(e, AIR_E2K_ADDD, FP, SP, IMM(e->frame_size - 16));
-  }
+    alu(e, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size));
+  } else
 #endif
+  {
+    if (e->frame_size) alu(e, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size));
+    if (e->plan.ncalls) {
+      slot(e, &e->stats.caller_fp, 0, FP, e->frame_size - 16);
+      slot(e, &e->stats.return_pc, 0, LINK, e->frame_size - 8);
+      alu(e, AIR_E2K_ADDD, FP, SP, IMM(e->frame_size - 16));
+    }
+  }
   for (unsigned i = 0; i <= AIR_E2K_TAIL; ++i)
     if (e->incoming & (1u << i)) slot(e, &e->stats.argument_homes, 0, gpr(i), e->homes + i*8);
   return flush(e);
@@ -527,8 +537,8 @@ static int guest_call(Emitter *e, unsigned id, unsigned d, unsigned checked_addr
   } else target = read_value(e, v->a, X);
   control(e, AIR_E2K_PREP_MOVTD, 1, target, 0);
 #if AIR_E2K_LINK_BYPASS
-  /* A guest call preserves the pair unless a native gate says otherwise. */
-  alu(e, AIR_E2K_CMPEDB, AIR_E2K_RESEED, U(0), IMM(1));
+  /* A guest call preserves the pair unless the callee says otherwise. */
+  if (mirror(e)) alu(e, AIR_E2K_CMPEDB, AIR_E2K_RESEED, U(0), IMM(1));
 #endif
   live_set(e, live, 0);
   if (!call) {
@@ -1029,30 +1039,37 @@ static int exit_block(Emitter *e, const AirBlock *b, unsigned condition) {
     ++e->stats.return_sites;
     if (e->plan.ncalls) {
 #if AIR_E2K_LINK_BYPASS
-      /* Source the branch from a GPR before fetching the NEXT frame.
-       * The entry FP is allowed to be null or a foreign profiling token.
-       * At that boundary select this activation's readable sentinel first;
-       * never speculatively dereference the external value. */
-      unsigned lr = air_e2k_r(AIR_E2K_MIRROR_LR), fp = air_e2k_r(AIR_E2K_MIRROR_FP);
-      unsigned entry = air_e2k_r(AIR_E2K_ENTRY);
-      control(e, AIR_E2K_PREP_MOVTD, 3, REG(lr), 0);
-      move(e, LINK, REG(lr));
-      move(e, FP, REG(fp));
-      alu(e, AIR_E2K_LDD, X, entry, IMM(AIR_E2K_E_LEAVE));
-      alu(e, AIR_E2K_CMPEDB, 4, lr, REG(X));
-      alu(e, AIR_E2K_ADDD, Y, entry, IMM(AIR_E2K_E_SENTINEL));
-      merge(e, Y, fp, REG(Y), P(4, 0));
-      alu(e, AIR_E2K_LDD, lr, Y, IMM(8));
-      alu(e, AIR_E2K_LDD, fp, Y, IMM(0));
-      alu(e, AIR_E2K_CMPEDB, AIR_E2K_RESEED, U(0), IMM(1));
-      ++e->stats.caller_fp.loads;
-      ++e->stats.return_pc.loads;
-#else
-      slot(e, &e->stats.return_pc, 1, LINK, e->frame_size - 8);
-      control(e, AIR_E2K_PREP_MOVTD, 3, REG(LINK), 0);
-      slot(e, &e->stats.caller_fp, 1, FP, e->frame_size - 16);
+      if (mirror(e)) {
+        /* Source the branch from a GPR before fetching the NEXT frame.
+         * The entry FP is allowed to be null or a foreign profiling token.
+         * At that boundary select this activation's readable sentinel first;
+         * never speculatively dereference the external value. */
+        unsigned lr = air_e2k_r(AIR_E2K_MIRROR_LR), fp = air_e2k_r(AIR_E2K_MIRROR_FP);
+        unsigned entry = air_e2k_r(AIR_E2K_ENTRY);
+        control(e, AIR_E2K_PREP_MOVTD, 3, REG(lr), 0);
+        move(e, LINK, REG(lr));
+        move(e, FP, REG(fp));
+        alu(e, AIR_E2K_LDD, X, entry, IMM(AIR_E2K_E_LEAVE));
+        alu(e, AIR_E2K_CMPEDB, 4, lr, REG(X));
+        alu(e, AIR_E2K_ADDD, Y, entry, IMM(AIR_E2K_E_SENTINEL));
+        merge(e, Y, fp, REG(Y), P(4, 0));
+        alu(e, AIR_E2K_LDD, lr, Y, IMM(8));
+        alu(e, AIR_E2K_LDD, fp, Y, IMM(0));
+        alu(e, AIR_E2K_CMPEDB, AIR_E2K_RESEED, U(0), IMM(1));
+        ++e->stats.caller_fp.loads;
+        ++e->stats.return_pc.loads;
+      } else
 #endif
+      {
+        slot(e, &e->stats.return_pc, 1, LINK, e->frame_size - 8);
+        control(e, AIR_E2K_PREP_MOVTD, 3, REG(LINK), 0);
+        slot(e, &e->stats.caller_fp, 1, FP, e->frame_size - 16);
+      }
     }
+#if AIR_E2K_LINK_BYPASS
+    /* Even a high-pressure leaf may have overwritten the caller's pair. */
+    if (!mirror(e)) alu(e, AIR_E2K_CMPEDB, AIR_E2K_RESEED, U(0), IMM(0));
+#endif
     move(e, R0, read_value(e, b->result, X));
     if (e->frame_size) alu(e, AIR_E2K_ADDD, SP, SP, IMM(e->frame_size));
     control(e, AIR_E2K_CT, 3, IMM(0), 0);

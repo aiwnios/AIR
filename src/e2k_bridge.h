@@ -25,9 +25,10 @@
 #define AIR_E2K_FS 16
 #define AIR_E2K_GS 17
 
-/* Experimental linkage bypass. A normal generated non-leaf mirrors its
- * canonical [FP,LR] in r25/r24. A native call invalidates both; pred31 is
- * the reseed request consumed by a generated continuation after setwd. */
+/* Experimental linkage bypass. A low-pressure non-leaf mirrors its
+ * canonical [FP,LR] in r25/r24. Native calls, restored contexts and
+ * full-pool guest callees (even leaves) may invalidate both. They set
+ * pred31 to request a refill at a mirrored caller's continuation. */
 #ifndef AIR_E2K_LINK_BYPASS
 #define AIR_E2K_LINK_BYPASS 0
 #endif

@@ -316,10 +316,23 @@ static void calls(void) {
   release(rec);
 }
 
+/* A low-pressure caller may have an active FP/PC mirror even if its
+ * callee used the full window. Give it work after the call to test
+ * the resumed continuation before the next return. */
+static Image low_pressure_caller(Image callee) {
+  AirValue w[] = {ARG(0), IMM((uintptr_t)callee.entry), {.op=AIR_CALL,.a=1},
+                  IMM(7), BIN(ADD,2,3)};
+  AirBlock b[] = {RET(0,5,4)};
+  AirFunction f = FN(w,b,1);
+  f.calls = (AirCall[]){{.nargs=1}}; f.ncalls = 1;
+  f.call_args = (AirCallArg[]){{.val=0}}; f.ncall_args = 1;
+  return build(&f, NULL, 0);
+}
+
 static void pressure(void) {
   test_name = "based registers and spill pressure";
   enum { N = 120 };
-  AirValue v[N*4+1] = {ARG(0)};
+  AirValue v[N*4+3] = {ARG(0)};
   uint64_t data[N], sum = 0;
   unsigned n = 1;
   for (unsigned i = 0; i < N; ++i) {
@@ -341,6 +354,29 @@ static void pressure(void) {
   CHECK(image.len > 8 && image.stats.window_gprs > 64);
   CHECK(image.stats.spill_slots && image.stats.spills.stores && image.stats.spills.loads);
   expect(image, 1, (int64_t[]){(intptr_t)data}, sum);
+  test_name = "small caller, full-window leaf";
+  Image inner = low_pressure_caller(image);
+  expect(inner, 1, (int64_t[]){(intptr_t)data}, sum + 7);
+
+  /* Turn the same pressure kernel into a non-leaf, preserving the
+   * original sum over a call to inner. The return sequence is now
+   * full-window leaf -> small -> full-window non-leaf -> small. */
+  test_name = "alternating small and full-window callers";
+  v[n++] = (AirValue)IMM((uintptr_t)inner.entry);
+  v[n] = (AirValue){.op=AIR_CALL,.a=n-1}; ++n;
+  v[n] = (AirValue)BIN(ADD,accumulator,n-1); ++n;
+  f.nv = b[0].end = n;
+  b[0].result = n-1;
+  f.calls = (AirCall[]){{.nargs=1}}; f.ncalls = 1;
+  f.call_args = (AirCallArg[]){{.val=0}}; f.ncall_args = 1;
+  Image wide = build(&f, NULL, 0);
+  CHECK(wide.stats.window_gprs == 100 && wide.stats.spill_slots);
+  CHECK(wide.stats.return_pc.loads == 1 && wide.stats.caller_fp.loads == 1);
+  Image outer = low_pressure_caller(wide);
+  expect(outer, 1, (int64_t[]){(intptr_t)data}, 2*sum + 14);
+  release(outer);
+  release(wide);
+  release(inner);
   release(image);
 }
 
