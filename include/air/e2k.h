@@ -73,6 +73,7 @@ typedef struct AirE2kStats {
 #endif
 #if AIR_EXPERIMENTAL_E2K_PACKED
   uint32_t packed_alu, packed_quad_loads, packed_quad_stores, packed_banks;
+  uint32_t packed_bulk, packed_dual, packed_peak_loads, packed_peak_stores;
 #endif
 } AirE2kStats;
 

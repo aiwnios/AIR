@@ -201,6 +201,22 @@ static int flush(Emitter *e) {
   for (unsigned i = 0; i < s.count && ok; ++i) {
     const AirE2kPacket *p = &s.packets[i];
     unsigned off = e->length;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    if (e->f->e2k_stats && e->packed_banks) {
+      unsigned qp=0,loads=0,stores=0;
+      for (unsigned k=0;k<6;++k) {
+        unsigned id=p->channel_to_op[k];
+        if (id==AIR_E2K_NO_OP) continue;
+        AirE2kOpcode op=e->region[id].op;
+        qp+=op>=AIR_E2K_QPADDB && op<=AIR_E2K_QPSUBD;
+        loads+=op==AIR_E2K_LDQP;
+        stores+=op==AIR_E2K_STQP;
+      }
+      e->stats.packed_dual+=qp==2;
+      if (loads>e->stats.packed_peak_loads) e->stats.packed_peak_loads=loads;
+      if (stores>e->stats.packed_peak_stores) e->stats.packed_peak_stores=stores;
+    }
+#endif
     if ((p->prep != AIR_E2K_NO_OP && e->region[p->prep].control == AIR_E2K_PREP_DISP) ||
         (p->transfer != AIR_E2K_NO_OP && e->region[p->transfer].control == AIR_E2K_IBRANCH))
       e->branch_site = off;
@@ -952,6 +968,34 @@ static int packed_memory(Emitter *e, const AirValue *v, unsigned d) {
     AIR_E2K_QPADDB,AIR_E2K_QPADDH,AIR_E2K_QPADDW,AIR_E2K_QPADDD,
     AIR_E2K_QPSUBB,AIR_E2K_QPSUBH,AIR_E2K_QPSUBW,AIR_E2K_QPSUBD
   };
+  if (air_e2k_qp_burst(v->imm)) {
+    /* Groups are admitted only from a proved local frame. Start and end a
+     * private scheduling region: arbitrary memory, bounds/exception
+     * machinery and opaque effects must not bypass these smaller domains.
+     * Within one group both input loads feed its store; across groups the
+     * writable slices are disjoint, including the exact-in-place case. */
+    if (!e->f->e2k_packed_private || !flush(e))
+      return reject(e, "unproved independent quad-packed frame");
+    unsigned a=force(e,read_value(e,v->a,X),X);
+    unsigned b=force(e,read_value(e,v->b,Y),Y);
+    unsigned c=force(e,read_value(e,v->c,Z),Z);
+    unsigned count=(unsigned)v->imm/16;
+    for (unsigned j=0;j<count;++j) {
+      unsigned bank=16+4*(j&(e->packed_banks-1));
+      unsigned q0=gpr(bank),q1=gpr(bank+1);
+      unsigned id=64+j; /* Same slice for its two inputs and output. */
+      issue(e,(AirE2kInsn){.op=AIR_E2K_LDQP,.dst=q0,.src1=b,.src2=IMM(j*16),.memory=id});
+      issue(e,(AirE2kInsn){.op=AIR_E2K_LDQP,.dst=q1,.src1=c,.src2=IMM(j*16),.memory=id});
+      alu(e,op[v->aux],q0,q0,REG(q1));
+      issue(e,(AirE2kInsn){.op=AIR_E2K_STQP,.dst=q0,.src1=a,.src2=IMM(j*16),.memory=id});
+    }
+    e->stats.packed_alu+=count;
+    if (count>e->stats.packed_bulk) e->stats.packed_bulk=count;
+    e->stats.packed_quad_loads+=2*count;
+    e->stats.packed_quad_stores+=count;
+    move(e,d,REG(a));
+    return flush(e);
+  }
   /* At most three reloads and three immediate moves, ten operations and
    * one scalar move. Keep all QP dependencies in one scheduling graph. */
   if (e->n > REGION-17 && !flush(e)) return 0;
@@ -1369,6 +1413,7 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
 #if AIR_EXPERIMENTAL_E2K_UNROLL
     unsigned policy = f->e2k_unroll_factor;
 #if AIR_EXPERIMENTAL_E2K_PACKED
+    if (policy==AIR_E2K_UNROLL_JIT_SMALL) policy=AIR_E2K_UNROLL_EXACT2;
     policy &= ~AIR_E2K_UNROLL_HARD;
 #endif
     e.stats.unroll_factor = !unroll_body ? 0u : (policy == AIR_E2K_UNROLL_EXACT2 ? 2u :
@@ -1400,6 +1445,16 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
   if (f->e2k_blocks && (!f->e2k_blocks->offsets || f->e2k_blocks->capacity < f->nb))
     return air_compile_fail(error, "invalid e2k block map capacity", 0);
   unsigned factor = f->e2k_unroll_factor;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (factor==AIR_E2K_UNROLL_JIT_SMALL) {
+    /* No global profiling, no clone attempt for a big/opaque function.
+     * The same exact-trip, no-ordinary-memory lane as exact2 does the
+     * remaining semantic proof before allocation; never dynamic unroll. */
+    factor=(!f->is_aot && f->nv<=48 && f->nb<=8 && !f->ncalls && !f->nswitches &&
+            !f->nasms && !f->npins && !f->bc_fail_fn && !f->is_vararg)
+           ?AIR_E2K_UNROLL_EXACT2:0;
+  }
+#endif
 #if AIR_EXPERIMENTAL_E2K_PACKED
   int hard = !!(factor & AIR_E2K_UNROLL_HARD);
   factor &= ~AIR_E2K_UNROLL_HARD;

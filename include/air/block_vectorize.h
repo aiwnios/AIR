@@ -12,7 +12,8 @@ typedef struct {
   int64_t off[3]; /* destination, lhs, rhs, relative to the frame base */
   AirVecBitOp op;
 #if AIR_EXPERIMENTAL_E2K_PACKED
-  unsigned arith, alignment; /* Nonzero arith is AirVecArithOp + 1. */
+  unsigned arith, packed_bytes, step; /* Nonzero arith is AirVecArithOp + 1. */
+  int64_t frame_index; /* Direct full-word local, zero for an SSA slot. */
 #endif
 } AirVecLoop;
 
@@ -30,6 +31,27 @@ static int air_vec_slot(const AirFunction *f, const AirValue *v, unsigned slot) 
          air_int_width(f->vars[slot].type)==64;
 }
 
+#if AIR_EXPERIMENTAL_E2K_PACKED
+static int64_t air_vec_frame_word(const AirFunction *f,const AirValue *v) {
+  if ((v->op!=AIR_LOAD && v->op!=AIR_STORE) || ((unsigned)v->aux & ~16u)!=8 ||
+      air_int_width(v->op==AIR_LOAD?v->type:f->v[v->b].type)!=64) return 0;
+  const AirValue *a=f->v+v->a;
+  if (a->op!=AIR_FRAME_ADDR || (a->imm&7u) ||
+      a->imm<UINT64_C(0)-(unsigned)f->frame_size || a->imm>UINT64_C(0)-8)
+    return 0;
+  return -(int64_t)(UINT64_C(0)-a->imm);
+}
+#endif
+
+#if AIR_EXPERIMENTAL_E2K_PACKED
+static int air_vec_index(const AirFunction *f,const AirValue *v,unsigned slot,int64_t frame) {
+  if (frame) return v->op==AIR_LOAD && air_vec_frame_word(f,v)==frame;
+  return air_vec_slot(f,v,slot);
+}
+#else
+#define air_vec_index air_vec_slot
+#endif
+
 static int air_vec_imm(const AirValue *v, uint64_t imm) {
   return v->op==AIR_IMM && v->imm==imm && air_int_width(v->type)==64;
 }
@@ -45,14 +67,22 @@ static const AirValue *air_vec_immediate_operand(const AirFunction *f, const Air
 }
 
 static int air_vec_address(const AirFunction *f, unsigned id, unsigned pre, unsigned index,
-                           unsigned width, uint64_t extent, int64_t *offset) {
+                           unsigned width, uint64_t extent, int64_t *offset
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                           , int64_t frame
+#endif
+                           ) {
   const AirValue *addr=&f->v[id];
   if (addr->op!=AIR_ADD || air_int_width(addr->type)!=64) return 0;
   for (unsigned swap=0; swap<2; swap++) {
     unsigned base=swap ? addr->b : addr->a;
     const AirValue *scale=&f->v[swap ? addr->a : addr->b];
     if (width==1) {
-      if (!air_vec_slot(f,scale,index)) continue;
+      if (!air_vec_index(f,scale,index
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                           , frame
+#endif
+                          )) continue;
     } else {
       if (air_int_width(scale->type)!=64) continue;
       unsigned input;
@@ -65,7 +95,11 @@ static int air_vec_address(const AirFunction *f, unsigned id, unsigned pre, unsi
         imm=air_vec_immediate_operand(f,scale,&input);
         if (!imm || !air_vec_imm(imm,width)) continue;
       } else continue;
-      if (!air_vec_slot(f,&f->v[input],index)) continue;
+      if (!air_vec_index(f,&f->v[input],index
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                           , frame
+#endif
+                          )) continue;
     }
     const AirValue *p=&f->v[base];
     if (p->op==AIR_VGET && p->imm!=index && air_int_width(p->type)==64 &&
@@ -91,7 +125,29 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
                         ) {
   const AirBlock *h=&f->block[head];
   if (h->exit!=AIR_JNZ || h->target==head+1 || h->end-h->start>8) return 0;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  unsigned compare=h->result,invert=0,wrapped=0,wrappers[4];
+  if (e2k_arith) {
+    /* Thin CIR commonly spells a false-edge branch as ZERO(NE(cmp,0)).
+     * Peel only zero tests terminating in the exact relational predicate,
+     * and retain the original branch/booleans on the scalar tail. */
+    for (unsigned pass=0;pass<2;++pass) {
+      const AirValue *v=f->v+compare;
+      if (v->op==AIR_ZERO) {
+        wrappers[wrapped++]=compare;compare=v->a;invert^=1;
+      } else if (v->op==AIR_ICMP && (v->aux==AIR_CC_EQ || v->aux==AIR_CC_NE)) {
+        unsigned other;
+        const AirValue *zero=air_vec_immediate_operand(f,v,&other);
+        if (!zero || !air_vec_imm(zero,0)) break;
+        wrappers[wrapped++]=compare;wrappers[wrapped++]=(unsigned)(zero-f->v);
+        compare=other;invert^=v->aux==AIR_CC_EQ;
+      } else break;
+    }
+  }
+  const AirValue *cmp=&f->v[compare];
+#else
   const AirValue *cmp=&f->v[h->result];
+#endif
   if (cmp->op!=AIR_ICMP || (cmp->type!=AIR_BOOL && air_int_width(cmp->type)!=64)) return 0;
   unsigned body;
   switch (cmp->aux) {
@@ -99,6 +155,9 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
   case AIR_CC_SGE: case AIR_CC_UGE: body=head+1; break;
   default: return 0;
   }
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (invert) body=body==h->target?head+1:h->target;
+#endif
   if (!body || body==head || pred[body]!=air_cfg_bit(head) ||
       !(pred[head]&air_cfg_bit(body))) return 0;
   uint64_t pre_set=pred[head]&~air_cfg_bit(body);
@@ -108,12 +167,38 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
   const AirBlock *b=&f->block[body];
   if (b->exit!=AIR_JMP || b->target!=head || b->end-b->start>AIR_VEC_MAX_BODY) return 0;
   const AirValue *index=&f->v[cmp->a], *limit=&f->v[cmp->b];
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (air_int_width(limit->type)!=64) return 0;
+  /* Thin CIR normally leaves a local IV addressable. Lift only the
+   * matched loop's direct aligned word, not the general frame or SSA. */
+  int64_t frame_iv=e2k_arith && index->op==AIR_LOAD?air_vec_frame_word(f,index):0;
+  const unsigned slot=frame_iv?UINT_MAX:(unsigned)index->imm;
+  if (!frame_iv && (index->op!=AIR_VGET || !air_vec_slot(f,index,slot))) return 0;
+  for (unsigned i=h->start;i<h->end;i++) {
+    if (frame_iv && i==index->a) continue;
+    unsigned wrapper=0;
+    for (unsigned j=0;j<wrapped;++j) wrapper|=i==wrappers[j];
+    if (!wrapper && i!=compare && i!=cmp->a && i!=cmp->b && f->v[i].op!=AIR_NOP)
+      return 0;
+  }
+  unsigned init=UINT_MAX;
+  if (frame_iv) {
+    for (unsigned i=f->block[pre].end;i>f->block[pre].start;) {
+      const AirValue *v=f->v+--i;
+      if (v->op==AIR_STORE && air_vec_frame_word(f,v)==frame_iv) {init=v->b;break;}
+      /* Don't accept an initialization hidden behind a potential partial
+       * or unknown write. This guard need not inspect earlier effects. */
+      if (air_has_side_effect(v->op)) return 0;
+    }
+  } else init=air_vec_find_set(f,pre,slot);
+#else
   if (index->op!=AIR_VGET || !air_vec_slot(f,index,(unsigned)index->imm) ||
       air_int_width(limit->type)!=64) return 0;
   const unsigned slot=(unsigned)index->imm;
   for (unsigned i=h->start;i<h->end;i++)
     if (i!=h->result && i!=cmp->a && i!=cmp->b && f->v[i].op!=AIR_NOP) return 0;
   const unsigned init=air_vec_find_set(f,pre,slot);
+#endif
   if (init==UINT_MAX || !air_vec_imm(&f->v[init],0)) return 0;
 
   const AirValue *set=NULL, *st=NULL;
@@ -127,18 +212,37 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
 #if AIR_EXPERIMENTAL_E2K_PACKED
     case AIR_SUB: if (e2k_arith) break; return 0;
 #endif
-    case AIR_LOAD: loads++; break;
-    case AIR_STORE: st=v; stores++; store_index=i; break;
+    case AIR_LOAD:
+#if AIR_EXPERIMENTAL_E2K_PACKED
+      if (frame_iv && air_vec_frame_word(f,v)==frame_iv) break;
+#endif
+      loads++; break;
+    case AIR_STORE:
+#if AIR_EXPERIMENTAL_E2K_PACKED
+      if (frame_iv && air_vec_frame_word(f,v)==frame_iv) {
+        if (set) return 0;
+        set=v;set_index=i;break;
+      }
+#endif
+      st=v; stores++; store_index=i; break;
     case AIR_VSET: if (set || v->imm!=slot) return 0; set=v; set_index=i; break;
     default: return 0;
     }
   }
   if (!set || !st || stores!=1 || loads!=2 || set_index<=store_index) return 0;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  const AirValue *inc=&f->v[frame_iv?set->b:set->a];
+#else
   const AirValue *inc=&f->v[set->a];
+#endif
   if (inc->op!=AIR_ADD || air_int_width(inc->type)!=64) return 0;
   unsigned prev;
-  const AirValue *step=air_vec_immediate_operand(f,inc,&prev);
-  if (!step || !air_vec_imm(step,1) || !air_vec_slot(f,&f->v[prev],slot)) return 0;
+  const AirValue *inc_imm=air_vec_immediate_operand(f,inc,&prev);
+  if (!inc_imm || !air_vec_imm(inc_imm,1) || !air_vec_index(f,&f->v[prev],slot
+#if AIR_EXPERIMENTAL_E2K_PACKED
+                                                            , frame_iv
+#endif
+                                                           )) return 0;
 
   uint64_t bound;
   unsigned bounded_by_mask=0;
@@ -188,20 +292,45 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
 
   uint64_t extent=bound*width;
   int64_t off[3];
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  const unsigned address[]={st->a,lhs->a,rhs->a};
+  for (unsigned i=0;i<3;++i) {
+    if (!air_vec_address(f,address[i],pre,slot,width,extent,off+i,frame_iv)) return 0;
+    if (frame_iv && off[i]<frame_iv+8 && frame_iv<off[i]+(int64_t)extent) return 0;
+  }
+#else
   if (!air_vec_address(f,st->a,pre,slot,width,extent,&off[0]) ||
       !air_vec_address(f,lhs->a,pre,slot,width,extent,&off[1]) ||
       !air_vec_address(f,rhs->a,pre,slot,width,extent,&off[2])) return 0;
+#endif
   for (unsigned i=1;i<3;i++)
     if (off[0]!=off[i] && off[0]<(int64_t)extent+off[i] &&
                          off[i]<(int64_t)extent+off[0]) return 0;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  unsigned step=16/width;
+  unsigned bulk=e2k_arith?f->e2k_packed_bulk:0;
+  if (bulk>1) {
+    /* The matched intervals are disjoint or exactly equal and entirely
+     * within the private frame; only aligned spans get independent QP
+     * traffic. An incomplete group always stays on the scalar CFG. */
+    if (!air_e2k_qp_burst((uint64_t)16*bulk) ||
+        ((off[0] | off[1] | off[2]) & 15) || bound < (uint64_t)step*bulk)
+      return 0;
+    step*=bulk;
+  }
+  *loop=(AirVecLoop){head,body,pre,slot,width,
+                     bounded_by_mask || bound % step!=0,*limit,
+                     {off[0],off[1],off[2]},op};
+  loop->arith = arith;
+  loop->step = step;
+  loop->frame_index = frame_iv;
+  /* The e2k guest gateway requires 16-byte SP; logical frame placement
+   * preserves it. A 16-byte-wide iteration never changes the residue. */
+  if (arith && !((off[0] | off[1] | off[2]) & 15)) loop->packed_bytes = step*width;
+#else
   *loop=(AirVecLoop){head,body,pre,slot,width,
                      bounded_by_mask || bound % (16/width)!=0,*limit,
                      {off[0],off[1],off[2]},op};
-#if AIR_EXPERIMENTAL_E2K_PACKED
-  loop->arith = arith;
-  /* The e2k guest gateway requires 16-byte SP; logical frame placement
-   * preserves it. A 16-byte-wide iteration never changes the residue. */
-  if (arith && !((off[0] | off[1] | off[2]) & 15)) loop->alignment = 16;
 #endif
   return 1;
 }
@@ -218,8 +347,24 @@ static inline unsigned air_vec_emit(AirFunction *w, AirValue v) {
   return w->nv++;
 }
 
+#if AIR_EXPERIMENTAL_E2K_PACKED
+static unsigned air_vec_emit_iv(AirFunction *w,const AirVecLoop *p,int line,unsigned *address) {
+  *address=UINT_MAX;
+  if (p->frame_index) {
+    *address=air_vec_emit(w,(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,
+                                     .imm=(uint64_t)p->frame_index,.line=line});
+    return air_vec_emit(w,(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=*address,.aux=8,.line=line});
+  }
+  return air_vec_emit(w,(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=p->index,.line=line});
+}
+#endif
+
 static void air_vec_emit_chunk(AirFunction *w, const AirVecLoop *p, const AirBlock *b) {
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  unsigned iv_addr,i=air_vec_emit_iv(w,p,b->line,&iv_addr);
+#else
   unsigned i=air_vec_emit(w,(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=p->index,.line=b->line});
+#endif
   unsigned offset=i;
   if (p->width!=1) {
     unsigned s=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=(unsigned)__builtin_ctz(p->width),.line=b->line});
@@ -233,13 +378,22 @@ static void air_vec_emit_chunk(AirFunction *w, const AirVecLoop *p, const AirBlo
 #if AIR_EXPERIMENTAL_E2K_PACKED
   if (p->arith)
     air_vec_emit(w,(AirValue){.op=AIR_V128_ARITH_MEM,.type=AIR_U64,.a=a[0],.b=a[1],.c=a[2],
-                              .aux=(int)p->arith-1,.imm=p->alignment,.line=b->line});
+                              .aux=(int)p->arith-1,.imm=p->packed_bytes,.line=b->line});
   else
 #endif
     air_vec_emit(w,(AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=a[0],.b=a[1],.c=a[2],.aux=p->op,.line=b->line});
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  unsigned n=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=p->step,.line=b->line});
+#else
   unsigned n=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=16/p->width,.line=b->line});
+#endif
   unsigned next=air_vec_emit(w,(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=i,.b=n,.line=b->line});
-  air_vec_emit(w,(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=next,.imm=p->index,.line=b->line});
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (iv_addr!=UINT_MAX)
+    air_vec_emit(w,(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=iv_addr,.b=next,.aux=8,.line=b->line});
+  else
+#endif
+    air_vec_emit(w,(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=next,.imm=p->index,.line=b->line});
 }
 
 /* f must be valid; on success w owns v/block only; w borrows all other
@@ -307,8 +461,19 @@ static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w)
     }
 
   *w=*f;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (p.arith && p.packed_bytes>16) {
+    /* Cannot be supplied by the generic serialized op or by the parser.
+     * Only the matched and non-escaping frame clone gets this capability. */
+    w->e2k_packed_private=1;
+    if (!w->e2k_packed_banks) w->e2k_packed_banks=2;
+  }
+#endif
   w->nv=w->nb=0;
   w->vcap=f->nv+24;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (p.frame_index) w->vcap+=4;
+#endif
   w->bcap=f->nb+(p.needs_tail?2:0);
   w->v=(AirValue *)malloc(w->vcap*sizeof *w->v);
   w->block=(AirBlock *)malloc(w->bcap*sizeof *w->block);
@@ -317,10 +482,18 @@ static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w)
     const AirBlock *b=&f->block[k];
     if (p.needs_tail && k==p.head) {
       unsigned start=w->nv;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+      unsigned iv_addr,i=air_vec_emit_iv(w,&p,b->line,&iv_addr);
+#else
       unsigned i=air_vec_emit(w,(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=p.index,.line=b->line});
+#endif
       AirValue fresh={.op=p.limit.op,.type=p.limit.type,.imm=p.limit.imm,.line=b->line};
       unsigned n=air_vec_emit(w,fresh);
+#if AIR_EXPERIMENTAL_E2K_PACKED
+      unsigned mask=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=~((uint64_t)p.step-1),.line=b->line});
+#else
       unsigned mask=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=~(UINT64_C(16)/p.width-1),.line=b->line});
+#endif
       unsigned bulk=air_vec_emit(w,(AirValue){.op=AIR_AND,.type=AIR_U64,.a=n,.b=mask,.line=b->line});
       unsigned c=air_vec_emit(w,(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.a=i,.b=bulk,.aux=AIR_CC_UGE,.line=b->line});
       w->block[w->nb++]=(AirBlock){start,w->nv,c,p.head+2,AIR_JNZ,b->line};

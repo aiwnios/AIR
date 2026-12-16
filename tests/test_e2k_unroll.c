@@ -272,6 +272,9 @@ static void build_trip(Image *im, Shape shape, Kind kind, unsigned sign, unsigne
   unsigned expected=kind!=INVALID_UPDATE && (factor==2 || factor==4)?factor:0;
   if (factor==AIR_E2K_UNROLL_EXACT2 && kind==REDUCE && fixed==2) expected=2;
   if (factor==AIR_E2K_UNROLL_EXACT4 && kind==REDUCE && fixed==4) expected=4;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (factor==AIR_E2K_UNROLL_JIT_SMALL && kind==REDUCE && fixed==2 && b.f.nv<=48) expected=2;
+#endif
   if (im->stats.unroll_factor!=expected)
     fprintf(stderr, "shape=%u kind=%u sign=%u policy=%u fixed=%u expected=%u actual=%u\n",
             shape,kind,sign,factor,fixed,expected,im->stats.unroll_factor);
@@ -473,7 +476,11 @@ int main(int argc,char **argv) {
       }
       air_machine_code_dispose(&baseline.mc);
     }
-  const unsigned policies[] = {0, 2, 4, AIR_E2K_UNROLL_EXACT2, AIR_E2K_UNROLL_EXACT4};
+  const unsigned policies[] = {0, 2, 4, AIR_E2K_UNROLL_EXACT2, AIR_E2K_UNROLL_EXACT4
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    , AIR_E2K_UNROLL_JIT_SMALL
+#endif
+  };
   for (Kind k=REDUCE;k<=ORDERED_MEMORY;++k) for (unsigned n=1;n<=4;++n)
     for (unsigned p=0;p<sizeof(policies)/sizeof(*policies);++p)
     for (unsigned sign=0;sign<=1;++sign) {
@@ -507,6 +514,33 @@ int main(int argc,char **argv) {
       ++count;
       air_machine_code_dispose(&im.mc);
     }
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  for (unsigned variant=0;variant<3;++variant) {
+    Builder b;
+    Image im={0},plain={0};
+    make(&b,DO_WHILE,REDUCE,0);
+    if (variant) {
+      b.v[0].op=AIR_IMM; b.v[0].imm=3;
+      AirValue *end=b.v+b.v[b.b[1].result].a;
+      CHECK(end->op==AIR_ARG && end->imm==1);
+      end->op=AIR_IMM; end->imm=5;
+    }
+    if (variant==1) b.f.is_aot=1;
+    if (variant==2) {
+      while (b.f.nv<=48) put(&b,(AirValue){.op=AIR_NOP});
+      close(&b,AIR_RET,0,imm(&b,0));
+    }
+    CHECK(air_compile_detailed(AIR_TARGET_E2K,&b.f,&plain.mc,NULL,NULL));
+    b.f.e2k_unroll_factor=AIR_E2K_UNROLL_JIT_SMALL;
+    b.f.e2k_stats=&im.stats;
+    CHECK(air_compile_detailed(AIR_TARGET_E2K,&b.f,&im.mc,NULL,NULL));
+    CHECK(!im.stats.unroll_factor && im.mc.size==plain.mc.size &&
+          !memcmp(im.mc.bytes,plain.mc.bytes,im.mc.size));
+    ++count;
+    air_machine_code_dispose(&im.mc);
+    air_machine_code_dispose(&plain.mc);
+  }
+#endif
   printf("e2k unroll: %u exact images",count);
 #if NATIVE
   printf(", %u guest/reference calls",checks);

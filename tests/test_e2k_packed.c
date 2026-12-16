@@ -314,6 +314,75 @@ static void build_private(Image *i,unsigned lane,int sub,int aligned,
   ++images;
 }
 
+enum { BULK_SPAN=544, BULK_FRAME=3*BULK_SPAN };
+static unsigned bulk_index(Builder *b,int local) { return local?ld(b,frame(b,local)):idx(b); }
+static void bulk_set(Builder *b,int local,unsigned value) {
+  if (local) st(b,frame(b,local),value);
+  else set(b,value);
+}
+static void build_bulk(Image *im,unsigned lane,int sub,unsigned factor,unsigned variant) {
+  Builder b={0};
+  const unsigned w=1u<<lane;
+  const unsigned n=(variant==5?16:512)/w+1;
+  int off0=-BULK_FRAME,off1=off0+BULK_SPAN,off2=off1+BULK_SPAN;
+  int local=(variant==7 || variant==9)?-BULK_FRAME-8:variant==8?off0:0;
+  if (variant==1) ++off2;                       /* unaligned fallback */
+  if (variant==2) off2=off0+(int)w;             /* partial alias */
+  if (variant==3) off2=off0;                    /* exact in-place */
+  b.f=(AirFunction){.v=b.v,.block=b.b,.vars=b.vars,.vcap=NV,.bcap=NB,
+    .nvars=1,.varcap=1,.argc=2,.param_cap=4,.param_f64=b.abi,.frame_size=BULK_FRAME+((variant==7 || variant==9)?8:0),
+    .is_aot=variant!=4,.use_cfg_analysis=1,.target_features=AIR_FEATURE_E2K_QP,
+    .e2k_packed_bulk=(uint8_t)factor};
+  b.vars[0].type=AIR_U64;
+  unsigned arg0=arg(&b,0);
+  for(unsigned j=0;j<BULK_FRAME;j+=128) {
+    unsigned src=op(&b,AIR_ADD,arg0,lit(&b,j));
+    ad(&b,(AirValue){.op=AIR_MEMCPY_SMALL,.type=AIR_U64,.a=frame(&b,off0+(int)j),.b=src,
+                    .imm=BULK_FRAME-j<128?BULK_FRAME-j:128});
+  }
+  bulk_set(&b,local,lit(&b,0));
+  close_block(&b,AIR_NEXT,0,0);
+  unsigned branch=cmp(&b,variant==9?AIR_CC_UGE:AIR_CC_ULT,bulk_index(&b,local),lit(&b,n));
+  if (variant==9) {
+    branch=cmp(&b,AIR_CC_NE,branch,lit(&b,0));
+    branch=ad(&b,(AirValue){.op=AIR_ZERO,.type=AIR_U64,.a=branch});
+  }
+  close_block(&b,AIR_JNZ,3,branch);
+  unsigned arg1=arg(&b,1);
+  for(unsigned j=0;j<BULK_FRAME;j+=128) {
+    unsigned dest=op(&b,AIR_ADD,arg1,lit(&b,j));
+    ad(&b,(AirValue){.op=AIR_MEMCPY_SMALL,.type=AIR_U64,.a=dest,.b=frame(&b,off0+(int)j),
+                    .imm=BULK_FRAME-j<128?BULK_FRAME-j:128});
+  }
+  close_block(&b,AIR_RET,0,bulk_index(&b,local));
+  unsigned scaled=bulk_index(&b,local);
+  if(lane)scaled=op(&b,AIR_SHL,scaled,lit(&b,lane));
+  unsigned lhs=op(&b,AIR_ADD,scaled,frame(&b,off0));
+  unsigned rhs=op(&b,AIR_ADD,scaled,frame(&b,off1));
+  unsigned dst=op(&b,AIR_ADD,scaled,frame(&b,off2));
+  unsigned x=ad(&b,(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=lhs,.aux=(int)w});
+  unsigned y=ad(&b,(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=rhs,.aux=(int)w|16});
+  ad(&b,(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=dst,.b=op(&b,sub?AIR_SUB:AIR_ADD,x,y),.aux=(int)w});
+  bulk_set(&b,local,op(&b,AIR_ADD,bulk_index(&b,local),lit(&b,1)));
+  close_block(&b,AIR_JMP,1,0);
+  for(unsigned k=0;k<NB;++k)im->offsets[k]=UINT32_MAX;
+  b.f.e2k_stats=&im->stats;
+  b.f.e2k_code_page_offset=(uint16_t)im->rx;
+  if (variant==6) CHECK(emit(im,&b));            /* original source labels */
+  else CHECK(air_compile(AIR_TARGET_E2K,&b.f,&im->mc));
+  unsigned accepts=(variant==0 || variant==3 || variant==7 || variant==9) && factor!=3;
+  CHECK(im->stats.packed_alu==(accepts?factor:0));
+  CHECK(im->stats.packed_quad_stores==(accepts?factor:0));
+  CHECK(im->stats.packed_quad_loads==(accepts?2*factor:0));
+  if (accepts) {
+    CHECK(im->stats.packed_banks==2 && im->stats.packed_bulk==factor);
+    CHECK(im->stats.packed_dual && im->stats.packed_peak_loads==4 &&
+          im->stats.packed_peak_stores==2);
+  } else CHECK(!im->stats.packed_bulk);
+  inspect(im);
+  ++images;
+}
+
 #if GUEST
 static void install(Image *i){
   i->map=mmap(NULL,i->rx+i->mc.size,PROT_READ|PROT_WRITE|PROT_EXEC,
@@ -385,6 +454,29 @@ static void trial_private(const Image *image,unsigned lane,int sub,int aligned,u
     ++checks;
   }
 }
+static void trial_bulk(const Image *im,unsigned lane,int sub,unsigned variant) {
+  _Alignas(16) uint8_t input[BULK_FRAME],out[BULK_FRAME],want[BULK_FRAME];
+  const unsigned w=1u<<lane,n=(variant==5?16:512)/w+1;
+  const unsigned base=variant==1?2*BULK_SPAN+1:variant==2?w:variant==3?0:2*BULK_SPAN;
+  for(unsigned seed=0;seed<5;++seed) {
+    for(unsigned j=0;j<BULK_FRAME;++j)input[j]=want[j]=(uint8_t)(j*83u+j/127u+seed*37u);
+    memset(out,0,sizeof out);
+    for(unsigned i=0;i<n;++i) {
+      unsigned off=i*w;
+      uint64_t x=0,y=0;
+      for(unsigned k=0;k<w;++k) {
+        x|=(uint64_t)want[off+k]<<(k*8);
+        y|=(uint64_t)want[off+k+BULK_SPAN]<<(k*8);
+      }
+      uint64_t z=sub?x-y:x+y;
+      for(unsigned k=0;k<w;++k)want[base+off+k]=(uint8_t)(z>>(k*8));
+    }
+    const uint64_t args[]={(uintptr_t)input,(uintptr_t)out,0,0};
+    CHECK(run(im,args)==n && !memcmp(want,out,sizeof out));
+    ++checks;
+  }
+}
+
 static uint64_t ns(void) {
   struct timespec t;
   CHECK(!clock_gettime(CLOCK_MONOTONIC_RAW,&t));
@@ -488,5 +580,16 @@ int main(int argc,char **argv){
 #endif
       drop(&i);
     }
+  const unsigned bulk[]={2,4,8,16,32,3};
+  for(unsigned k=0;k<sizeof bulk/sizeof bulk[0];++k)
+    for(unsigned w=0;w<4;++w)for(unsigned sub=0;sub<2;++sub)
+      for(unsigned v=0;v<10;++v) {
+        Image im={.rx=(k%3)*128};
+        build_bulk(&im,w,(int)sub,bulk[k],v);
+#if GUEST
+        if(v!=8) {install(&im);trial_bulk(&im,w,(int)sub,v);}
+#endif
+        drop(&im);
+      }
   printf("PACKED_PASS images=%u guest=%u\n",images,checks);
 }

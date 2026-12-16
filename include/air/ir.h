@@ -162,7 +162,16 @@ enum { AIR_E2K_SSA_FRAME = 1u };
 enum { AIR_E2K_UNROLL_EXACT2 = 1u, AIR_E2K_UNROLL_EXACT4 = 3u };
 #endif
 #if AIR_EXPERIMENTAL_E2K_PACKED
-enum { AIR_E2K_UNROLL_HARD = 128u }; /* OR with an explicit 2/4/8/16/32. */
+enum {
+  AIR_E2K_UNROLL_HARD = 128u, /* OR with a requested 2/4/8/16/32. */
+  AIR_E2K_UNROLL_JIT_SMALL = 64u /* Bounded, exact2 and no ordinary memory. */
+};
+/* A packed burst extends the private, aligned frame operation only. Its
+ * byte extent is a power of two from 32 to 512; 0/16 retain the original
+ * single-snapshot access contracts. */
+static inline int air_e2k_qp_burst(uint64_t bytes) {
+  return bytes>=32 && bytes<=512 && !(bytes&(bytes-1));
+}
 #endif
 
 /* Cover a comparison with whole vector reads. The last vector may overlap
@@ -238,5 +247,7 @@ typedef struct {
 #endif
 #if AIR_EXPERIMENTAL_E2K_PACKED
   uint8_t e2k_packed_banks; /* 0/1, 2, 4 scratch banks (each up to four GPRs). */
+  uint8_t e2k_packed_bulk; /* Source request: 0/1, 2/4/8/16/32 independent QP. */
+  uint8_t e2k_packed_private; /* Internal result of the AOT private-frame proof. */
 #endif
 } AirFunction;

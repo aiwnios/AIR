@@ -216,7 +216,10 @@ static int air_valid(const AirFunction *f) {
         return 0;
 #if AIR_EXPERIMENTAL_E2K_PACKED
       if (v->op == AIR_V128_ARITH_MEM &&
-          ((unsigned)v->aux > AIR_VEC_SUB64 || (v->imm && v->imm != 16) ||
+          ((unsigned)v->aux > AIR_VEC_SUB64 ||
+           (v->imm && v->imm != 16 &&
+            !(air_e2k_qp_burst(v->imm) && f->is_aot && f->e2k_packed_private &&
+              !f->e2k_blocks)) ||
            v->type != AIR_U64 || air_int_width(f->v[v->a].type) != 64 ||
            air_int_width(f->v[v->b].type) != 64 || air_int_width(f->v[v->c].type) != 64))
         return 0;

@@ -20,7 +20,7 @@ typedef struct {
   unsigned dst, src1;
   AirE2kOperand src2;
   unsigned condition;       /* zero, AIR_E2K_ALWAYS or air_e2k_pred() */
-  unsigned memory;          /* 0: ordinary; other: private disjoint spill id */
+  unsigned memory;          /* 0: ordinary; other: proven private memory partition */
   AirE2kControl control;
   unsigned channels;        /* zero: all legal; otherwise narrow ALC mask */
 #if AIR_EXPERIMENTAL_E2K_UNROLL
