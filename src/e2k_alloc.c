@@ -93,9 +93,17 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
 
       unsigned r = limit;
       if (rr) {
+        const AirValue *vi = &f->v[i];
+        /* Coalesce dying AIR_COPY/BITCAST operands into their source GPR so
+         * move() elides the copy instead of emitting an extra addd. */
+        if ((vi->op == AIR_COPY || vi->op == AIR_BITCAST_F2I || vi->op == AIR_BITCAST_I2F) &&
+            a->reg[vi->a] >= (int)first && (unsigned)a->reg[vi->a] < high &&
+            a->last[owner[(unsigned)a->reg[vi->a]]] <= i + 1) {
+          r = (unsigned)a->reg[vi->a];
+        }
         unsigned best = limit, best_dead = UINT32_MAX;
         unsigned span = high - first;
-        for (unsigned step = 0; step < span; ++step) {
+        for (unsigned step = 0; r == limit && step < span; ++step) {
           unsigned cand = first + (cursor - first + step) % span;
           unsigned dead = a->last[owner[cand]];
           if (dead <= i + 1 && dead < best_dead) {
@@ -105,12 +113,14 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
         }
         /* Prefer a fresh lane within soft_high if the oldest free lane died
          * fewer than 6 IR ops ago (keeps multi-cycle chains independent). */
-        if (best != limit && (i + 1 >= best_dead + 6 || high >= soft_high)) {
-          r = best;
-        } else if (high < limit) {
-          r = high++;
-        } else if (best != limit) {
-          r = best;
+        if (r == limit) {
+          if (best != limit && (i + 1 >= best_dead + 6 || high >= soft_high)) {
+            r = best;
+          } else if (high < limit) {
+            r = high++;
+          } else if (best != limit) {
+            r = best;
+          }
         }
         if (r < limit && high > first)
           cursor = first + (r - first + 1) % (high - first);
