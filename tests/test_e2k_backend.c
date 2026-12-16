@@ -223,6 +223,8 @@ static void leaves(void) {
 }
 
 static void control_flow(void) {
+  uint32_t offsets[4];
+  AirE2kBlockMap map = {offsets, COUNT(offsets)};
   test_name = "loop-carried variable";
   AirValue v[] = {IMM(0), {.op=AIR_VSET,.a=0},
                   {.op=AIR_VGET}, IMM(1), BIN(ADD,2,3), {.op=AIR_VSET,.a=4},
@@ -234,8 +236,12 @@ static void control_flow(void) {
   f.vars = (AirVar[]){{.type=AIR_I64}};
   f.nvars = 1;
   f.e2k_code_page_offset = 0xdb0;
+  f.e2k_blocks = &map;
   Image image = build(&f, NULL, 0);
   CHECK(image.stats.padding_bytes == 64 && image.stats.padding_packets == 1);
+  CHECK(offsets[0] < offsets[1] && offsets[1] < offsets[2] && offsets[2] < image.stats.code_bytes);
+  for (unsigned k = 0; k < 3; ++k)
+    CHECK(!air_e2k_target_padding(f.e2k_code_page_offset + offsets[k]));
   expect(image, 1, (int64_t[]){13}, 13);
   expect(image, 1, (int64_t[]){-1}, 1);
   release(image);
@@ -245,7 +251,10 @@ static void control_flow(void) {
   AirBlock targets[] = {{.end=1,.exit=AIR_JMPI,.result=0}, RET(1,2,1), RET(2,3,2)};
   f = (AirFunction)FN(addr,targets,0);
   f.e2k_code_page_offset = 0xe98;
+  f.e2k_blocks = &map;
   image = build(&f, NULL, 0);
+  CHECK(offsets[0] < offsets[2] && offsets[2] < image.stats.code_bytes);
+  CHECK(offsets[1] == UINT32_MAX); /* computed jump, only block 2 is address-taken */
   expect(image, 0, NULL, 41);
   release(image);
 
@@ -259,7 +268,9 @@ static void control_flow(void) {
   f.switches = sw; f.nswitches = 1;
   f.switch_cases = cases; f.nswitch_cases = COUNT(cases);
   f.e2k_code_page_offset = 0xd30;
+  f.e2k_blocks = &map;
   image = build(&f, NULL, 0);
+  for (unsigned k = 0; k < 4; ++k) CHECK(offsets[k] < image.stats.code_bytes);
   int64_t keys[] = {INT64_MIN,-72,-71,-69,-68,-67,-1,0,7,8,9,10,99,100,150,151,INT64_MAX};
   for (unsigned i = 0; i < COUNT(keys); ++i) {
     int64_t x = keys[i];
@@ -298,8 +309,16 @@ static void loop_entries(void) {
                    RET(9,11,10)};
   AirFunction f = FN(x,xb,3);
   f.e2k_code_page_offset = 0xeb0;
+  uint32_t offsets[COUNT(xb)];
+  f.e2k_blocks = &(AirE2kBlockMap){offsets, COUNT(offsets)};
   Image loop = build(&f, NULL, 0);
   CHECK(has_loop_prelude(loop));
+  /* A named loop begins at the external entry that prepares CTPR2,
+   * not its body-only backedge; jumping to the latter skips the DISP. */
+  uint64_t header[AIR_E2K_DEC_WORDS];
+  CHECK(offsets[3] < loop.stats.code_bytes);
+  CHECK(air_e2k_decode(loop.entry + offsets[3], loop.stats.code_bytes - offsets[3], header));
+  CHECK((header[AIR_E2K_DEC_FLAGS] & AIR_E2K_D_DISP) && header[AIR_E2K_DEC_PREP] == 2);
   for (unsigned route = 0; route <= 1; ++route) {
     for (unsigned n = 1; n <= 17; n += 4) {
       uint64_t state = 0;
@@ -585,11 +604,48 @@ static void profile_copy(void) {
   AirE2kStats stats = {0};
   CHECK(air_compile_copy(AIR_TARGET_E2K, &f, &plain));
   f.e2k_stats = &stats;
+  uint32_t offsets[] = {UINT32_MAX, 0x11223344};
+  f.e2k_blocks = &(AirE2kBlockMap){offsets, COUNT(offsets)};
   CHECK(air_compile_copy(AIR_TARGET_E2K, &f, &profiled));
+  CHECK(offsets[0] > 0 && offsets[0] < profiled.size && offsets[1] == 0x11223344);
   CHECK(plain.size == profiled.size && !memcmp(plain.bytes, profiled.bytes, plain.size));
   inspect(profiled.bytes, profiled.size, 0, &stats);
   air_machine_code_dispose(&plain);
   air_machine_code_dispose(&profiled);
+}
+
+static void block_map(void) {
+  /* Branch folded: the materialized but unreachable return must not
+   * acquire a source label. An empty NEXT has no distinct packet either. */
+  AirValue v[] = {IMM(0), IMM(13), IMM(27)};
+  AirBlock b[] = {{.end=1,.exit=AIR_JNZ,.result=0,.target=3},
+                  {.start=1,.end=1,.exit=AIR_NEXT}, RET(1,2,1), RET(2,3,2)};
+  AirFunction f = FN(v,b,0);
+  uint32_t offsets[] = {1,2,3,4};
+  AirE2kBlockMap map = {offsets, 3};
+  f.e2k_blocks = &map;
+  AirCompileError error = {0};
+  AirMachineCode code = {0};
+  CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, NULL, &error));
+  CHECK(!code.bytes && !code.size && error.message);
+  CHECK(!memcmp(offsets, (uint32_t[]){1,2,3,4}, sizeof(offsets)));
+  map.capacity = COUNT(offsets);
+  CHECK(air_compile_copy(AIR_TARGET_E2K, &f, &code));
+  CHECK(offsets[0] == UINT32_MAX && offsets[1] == UINT32_MAX && offsets[3] == UINT32_MAX);
+  CHECK(offsets[2] > 0 && offsets[2] < code.size && !(offsets[2] & 7));
+  air_machine_code_dispose(&code);
+  /* More than 64 blocks: no small-CFG cutoff and no stack recursion. */
+  AirBlock chain[129] = {{0}};
+  for (unsigned k = 0; k < COUNT(chain); ++k) chain[k].exit = AIR_NEXT;
+  chain[COUNT(chain)-1] = (AirBlock)RET(0,1,0);
+  AirValue leaf[] = {IMM(7)};
+  uint32_t path[COUNT(chain)];
+  f = (AirFunction)FN(leaf,chain,0);
+  f.e2k_blocks = &(AirE2kBlockMap){path, COUNT(path)};
+  CHECK(air_compile_copy(AIR_TARGET_E2K, &f, &code));
+  for (unsigned k = 0; k + 1 < COUNT(chain); ++k) CHECK(path[k] == UINT32_MAX);
+  CHECK(path[COUNT(chain)-1] < code.size);
+  air_machine_code_dispose(&code);
 }
 
 static void failures(void) {
@@ -598,11 +654,13 @@ static void failures(void) {
   AirFunction f = FN(v,b,0);
   AirCompileError error = {0};
   AirE2kStats stats = {.code_bytes=123}, original = stats;
+  uint32_t offset = 1234;
+  f.e2k_blocks = &(AirE2kBlockMap){&offset, 1};
   f.e2k_stats = &stats;
   AirMachineCode code = {0};
   AirRelocs rs = {0};
   CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, NULL, &error));
-  CHECK(!code.bytes && !code.size && error.message && error.line == 42);
+  CHECK(!code.bytes && !code.size && error.message && error.line == 42 && offset == 1234);
   v[0] = (AirValue)IMM(7);
   unsigned bad[] = {4,0xdc0,0xdf8,0xee0,0xff8,4096};
   for (unsigned i = 0; i < COUNT(bad); ++i) {
@@ -646,6 +704,7 @@ int main(void) {
   atomics();
   bounds();
   profile_copy();
+  block_map();
   failures();
   printf("e2k: %u compiled images, %u guest executions, rejection paths passed\n",
          builds, executions);

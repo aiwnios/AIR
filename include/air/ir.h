@@ -156,6 +156,7 @@ static inline unsigned air_cmp_chunk(unsigned chunk, unsigned size, unsigned wid
 }
 
 struct AirE2kStats;
+struct AirE2kBlockMap;
 
 typedef struct {
   AirValue *v;
@@ -197,4 +198,6 @@ typedef struct {
   /* Optional borrowed output for AIR_TARGET_E2K; NULL disables profiling.
    * See air/e2k.h. No ownership transfer, including when copying the IR. */
   struct AirE2kStats *e2k_stats;
+  /* Optional borrowed map for materialized e2k block entries (air/e2k.h). */
+  struct AirE2kBlockMap *e2k_blocks;
 } AirFunction;

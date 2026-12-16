@@ -3,6 +3,20 @@
 
 #include <stdint.h>
 
+/* Optional caller-owned output for AIR_TARGET_E2K. Supply at least f->nb
+ * entries and keep both the map and its buffer alive through compilation.
+ * On success offsets[k] is the byte offset of original AIR block k, relative
+ * to code.bytes, or UINT32_MAX when no distinct reachable packet survives.
+ * Block zero is entered AFTER the prologue. An address materialized by a
+ * reachable AIR_LADDR also counts as an entry; unknown indirect jumps do not
+ * invent additional edges. Never use these internal offsets as ABI entries.
+ * Failure, other targets and entries past f->nb leave the buffer untouched.
+ * NULL AirFunction.e2k_blocks avoids the reachability pass entirely. */
+typedef struct AirE2kBlockMap {
+  uint32_t *offsets;
+  unsigned capacity;
+} AirE2kBlockMap;
+
 /* Static instruction counts, not bytes transferred or dynamic events.
  * The counters in one profile fit in 32 bits (AIR_MAX_BYTES per image).
  * Use wider accumulators when aggregating multiple functions. */

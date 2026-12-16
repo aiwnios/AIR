@@ -1172,10 +1172,60 @@ static int generate(Emitter *e) {
   return finish(e);
 }
 
+/* Legalization expands values, but preserves block order. The optimizer
+ * also keeps block IDs even when it threads jumps or consumes a diamond.
+ * Follow the final graph, not the pre-fold edges; otherwise a dead label
+ * can be printed over the first packet of an unrelated successor. */
+static void mark_entry(const Emitter *e, unsigned k, unsigned *queue, unsigned *count) {
+  uint32_t *offsets = e->f->e2k_blocks->offsets;
+  if (offsets[k] != UINT32_MAX) return;
+  offsets[k] = e->block[k];
+  queue[(*count)++] = k;
+}
+
+static int publish_blocks(Emitter *e) {
+  const AirFunction *f = e->f;
+  unsigned *queue = malloc(f->nb * sizeof(*queue));
+  if (!queue) return reject(e, "e2k debug block traversal allocation failed");
+  /* No fallible work after the first write. Each block enters the bounded
+   * worklist at most once, even for nested cycles or duplicate switch arms. */
+  uint32_t *offsets = f->e2k_blocks->offsets;
+  for (unsigned k = 0; k < f->nb; ++k) offsets[k] = UINT32_MAX;
+  unsigned count = 0;
+  mark_entry(e, 0, queue, &count);
+  for (unsigned h = 0; h < count; ++h) {
+    unsigned k = queue[h];
+    const AirBlock *b = f->block + k;
+    for (unsigned i = b->start; i < b->end; ++i)
+      if (e->a.last[i] && f->v[i].op == AIR_LADDR)
+        mark_entry(e, (unsigned)f->v[i].aux, queue, &count);
+    if (b->exit == AIR_JMP || b->exit == AIR_JNZ)
+      mark_entry(e, b->target, queue, &count);
+    if (b->exit == AIR_NEXT || b->exit == AIR_JNZ)
+      mark_entry(e, k + 1, queue, &count);
+    if (b->exit == AIR_SWITCH) {
+      const AirSwitch *sw = f->switches + b->target;
+      mark_entry(e, sw->default_block, queue, &count);
+      for (unsigned i = 0; i < sw->count; ++i)
+        mark_entry(e, f->switch_cases[sw->start + i].block, queue, &count);
+    }
+  }
+  /* Consume empty fallthroughs only after traversal: their successors can
+   * be real blocks, but sharing that address would invent a source label. */
+  for (unsigned k = 0; k < f->nb; ++k)
+    if (e->block[k] == (k + 1 < f->nb ? e->block[k + 1] : e->length))
+      offsets[k] = UINT32_MAX;
+  free(queue);
+  return 1;
+}
+
 int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                     AirCompileError *error) {
   Emitter e = {.f=f, .iset=3, .relocatable=relocs != NULL};
+  if (f->e2k_blocks && (!f->e2k_blocks->offsets || f->e2k_blocks->capacity < f->nb))
+    return air_compile_fail(error, "invalid e2k block map capacity", 0);
   int ok = generate(&e);
+  if (ok && f->e2k_blocks) ok = publish_blocks(&e);
   if (ok && f->e2k_stats) {
     e.stats.code_bytes = e.length;
     e.stats.is_leaf = !e.plan.ncalls;
