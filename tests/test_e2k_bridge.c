@@ -81,6 +81,8 @@ static void *check_tls(void *parent) {
   AirE2kThread *t = air_e2k_thread();
   assert(t != parent && t->fs == 0 && t->gs == 0 && !t->active);
   t->fs = 99;
+  air_e2k_request(parent, AIR_E2K_EVENT_INTERRUPT | AIR_E2K_EVENT_PROFILE);
+  assert(!air_e2k_take_events(t));
   return NULL;
 }
 
@@ -100,7 +102,11 @@ int main(void) {
   check_callbacks();
   pthread_t id;
   assert(!pthread_create(&id, NULL, check_tls, air_e2k_thread()));
+  air_e2k_request(air_e2k_thread(), AIR_E2K_EVENT_STOP);
   assert(!pthread_join(id, NULL));
+  assert(air_e2k_take_events(air_e2k_thread()) ==
+         (AIR_E2K_EVENT_STOP | AIR_E2K_EVENT_INTERRUPT | AIR_E2K_EVENT_PROFILE));
+  assert(!air_e2k_take_events(air_e2k_thread()));
   assert(air_e2k_thread()->fs == 10);
   puts("e2k bridge: args, frames, context copy, nested unwind and TLS passed");
   return 0;

@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 #include "air/air.h"
+#include "air/e2k.h"
 #include "../src/e2k_encode.h"
 #include "../src/e2k_bridge.h"
 #include <stdio.h>
@@ -29,6 +30,7 @@
 typedef struct {
   uint8_t *base, *entry;
   size_t len;
+  AirE2kStats stats;
 } Image;
 
 static unsigned builds, executions;
@@ -38,14 +40,36 @@ static uint32_t word(const uint8_t *p) {
   return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
 }
 
-static void inspect(const uint8_t *bytes, size_t n, unsigned rx) {
+static void inspect(const uint8_t *bytes, size_t n, unsigned rx, const AirE2kStats *stats) {
   CHECK(n && n <= AIR_MAX_BYTES && !(n % 8));
+  AirE2kStats trace = {0};
   for (size_t i = 0; i < n;) {
     uint32_t hs = word(bytes + i);
     unsigned len = (((hs >> 4) & 7) + 1) * 8;
     CHECK(i + len <= n && (hs & 15) * 4 < len);
     unsigned slot = 1 + ((hs >> 12) & 1);
-    for (unsigned mask = hs >> 26; mask; mask &= mask-1) ++slot;
+    unsigned active = 0;
+    for (unsigned ch = 0; ch < 6; ++ch) {
+      if (!(hs & (1u << (26+ch)))) continue;
+      CHECK(slot*4 < len);
+      unsigned opcode = bytes[i + slot*4 + 3] & 127;
+      /* Some non-memory operations reuse these opcode numbers, but
+       * never on the channels reserved for the corresponding access. */
+      if (opcode >= 0x64 && opcode <= 0x67 && (0x2d & (1u<<ch))) ++trace.memory.loads;
+      if (opcode >= 0x24 && opcode <= 0x27 && (0x24 & (1u<<ch))) ++trace.memory.stores;
+      ++trace.channels[ch];
+      ++active;
+      ++slot;
+    }
+    ++trace.packet_count;
+    ++trace.occupancy[active];
+    trace.alu_slots += active;
+    trace.nop_cycles += (hs >> 7) & 7;
+    if (i == 0) {
+      CHECK(hs & 0x8000);
+      unsigned wd = word(bytes + len - 4 - ((hs >> 16) & 3)*4);
+      CHECK(stats->window_gprs == 2*(wd >> 5));
+    }
     if (hs & 0x4000) {
       CHECK(slot*4 < len);
       uint32_t cs = word(bytes + i + 4*slot++);
@@ -62,19 +86,31 @@ static void inspect(const uint8_t *bytes, size_t n, unsigned rx) {
     }
     i += len;
   }
+  CHECK(stats->code_bytes == n && stats->packet_count == trace.packet_count);
+  CHECK(stats->alu_slots == trace.alu_slots && stats->nop_cycles == trace.nop_cycles);
+  CHECK(!memcmp(stats->channels, trace.channels, sizeof(trace.channels)));
+  CHECK(!memcmp(stats->occupancy, trace.occupancy, sizeof(trace.occupancy)));
+  CHECK(stats->memory.loads == trace.memory.loads && stats->memory.stores == trace.memory.stores);
+  CHECK(stats->is_leaf == !stats->call_sites && stats->frame_bytes % 16 == 0);
+  CHECK(stats->window_gprs == ((stats->gpr_high_water + 1) & ~1u));
+  CHECK(stats->caller_saves.loads == stats->caller_saves.stores);
 }
 
 static Image build(AirFunction *f, const uintptr_t *data, unsigned ndata) {
   AirMachineCode code = {0};
   AirRelocs rs = {0};
   AirCompileError err = {0};
+  Image image = {0};
+  AirE2kStats *saved = f->e2k_stats;
+  f->e2k_stats = &image.stats;
   if (!air_compile_detailed(AIR_TARGET_E2K, f, &code, &rs, &err)) {
     fprintf(stderr, "%s: %s, line %u\n", test_name, err.message, err.line);
     exit(1);
   }
   CHECK(!err.message && !err.line);
+  f->e2k_stats = saved;
   unsigned rx = f->e2k_code_page_offset;
-  inspect(code.bytes, code.size, rx);
+  inspect(code.bytes, code.size, rx, &image.stats);
   CHECK((ndata != 0) == (rs.count != 0));
   for (size_t i = 0; i < rs.count; ++i) {
     const AirReloc *r = rs.items + i;
@@ -86,7 +122,6 @@ static Image build(AirFunction *f, const uintptr_t *data, unsigned ndata) {
     CHECK(((uint64_t)word(site)<<32 | word(site+4)) == address);
   }
   air_relocs_dispose(&rs);
-  Image image = {0};
   image.len = code.size + rx;
 #if NATIVE
   image.base = mmap(NULL, image.len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
@@ -142,6 +177,8 @@ static void leaves(void) {
   AirBlock b[] = {RET(0,3,2)};
   AirFunction f = FN(v,b,2);
   Image image = build(&f, NULL, 0);
+  CHECK(image.stats.is_leaf && !image.stats.frame_bytes && !image.stats.memory.stores &&
+        !image.stats.memory.loads && image.stats.return_sites == 1);
   expect(image, 2, (int64_t[]){15,27}, 42);
   release(image);
 
@@ -172,6 +209,7 @@ static void leaves(void) {
   f = (AirFunction)FN(frame,last,1);
   f.frame_size = 8;
   image = build(&f, NULL, 0);
+  CHECK(image.stats.direct_frame.loads == 1 && image.stats.direct_frame.stores == 1);
   expect(image, 1, (int64_t[]){0x1ff80}, (uint64_t)-128);
   release(image);
 }
@@ -189,6 +227,7 @@ static void control_flow(void) {
   f.nvars = 1;
   f.e2k_code_page_offset = 0xdb0;
   Image image = build(&f, NULL, 0);
+  CHECK(image.stats.padding_bytes == 64 && image.stats.padding_packets == 1);
   expect(image, 1, (int64_t[]){13}, 13);
   expect(image, 1, (int64_t[]){-1}, 1);
   release(image);
@@ -243,6 +282,16 @@ static void calls(void) {
   f.call_args = ca; f.ncall_args = COUNT(ca); f.calls = cs; f.ncalls = 1;
   f.e2k_code_page_offset = 0xe80;
   Image parent = build(&f, NULL, 0);
+  CHECK(parent.stats.call_sites == 1 && parent.stats.return_sites == 1);
+  CHECK(parent.stats.return_pc.stores == 1 && parent.stats.return_pc.loads == 1);
+  CHECK(parent.stats.caller_fp.stores == 1 && parent.stats.caller_fp.loads == 1);
+  CHECK(parent.stats.save_slots == 1 && parent.stats.caller_saves.stores == 1);
+  CHECK(parent.stats.argument_homes.loads >= 1 && parent.stats.argument_homes.stores == 1);
+  CHECK(parent.stats.outgoing_args.stores == 2);
+  /* No ordinary memory references here: the disjoint categories must
+   * explain the whole decoded memory trace. */
+  CHECK(parent.stats.memory.loads == 3 + parent.stats.argument_homes.loads);
+  CHECK(parent.stats.memory.stores == 6);
   expect(parent, 1, (int64_t[]){20}, 98);
   release(parent);
   release(child);
@@ -257,6 +306,8 @@ static void calls(void) {
   f.calls = (AirCall[]){{.nargs=1,.is_short=1}}; f.ncalls = 1;
   Image rec = build(&f, (uintptr_t[]){(uintptr_t)&self}, 1);
   self = (uintptr_t)rec.entry;
+  CHECK(rec.stats.return_sites == 2 && rec.stats.return_pc.loads == 2);
+  CHECK(rec.stats.return_pc.stores == 1 && rec.stats.caller_fp.stores == 1);
   expect(rec, 1, (int64_t[]){10}, 3628800);
   expect(rec, 1, (int64_t[]){0}, 1);
   release(rec);
@@ -284,7 +335,8 @@ static void pressure(void) {
   AirFunction f = FN(v,b,1);
   f.nv = n;
   Image image = build(&f, NULL, 0);
-  CHECK(image.len > 8);
+  CHECK(image.len > 8 && image.stats.window_gprs > 64);
+  CHECK(image.stats.spill_slots && image.stats.spills.stores && image.stats.spills.loads);
   expect(image, 1, (int64_t[]){(intptr_t)data}, sum);
   release(image);
 }
@@ -367,11 +419,31 @@ static void atomics(void) {
   }
 }
 
+static void profile_copy(void) {
+  /* Narrow integer legalization creates a separate AirFunction. The sink
+   * must follow it without changing a single byte of the emitted image. */
+  AirValue v[] = {{.op=AIR_ARG,.type=AIR_U8}, {.op=AIR_ARG,.imm=1,.type=AIR_U8},
+                  {.op=AIR_ADD,.a=0,.b=1,.type=AIR_U8}};
+  AirBlock b[] = {RET(0,3,2)};
+  AirFunction f = FN(v,b,2);
+  AirMachineCode plain = {0}, profiled = {0};
+  AirE2kStats stats = {0};
+  CHECK(air_compile_copy(AIR_TARGET_E2K, &f, &plain));
+  f.e2k_stats = &stats;
+  CHECK(air_compile_copy(AIR_TARGET_E2K, &f, &profiled));
+  CHECK(plain.size == profiled.size && !memcmp(plain.bytes, profiled.bytes, plain.size));
+  inspect(profiled.bytes, profiled.size, 0, &stats);
+  air_machine_code_dispose(&plain);
+  air_machine_code_dispose(&profiled);
+}
+
 static void failures(void) {
   AirValue v[] = {{.op=AIR_DATA_ADDR,.line=42}};
   AirBlock b[] = {RET(0,1,0)};
   AirFunction f = FN(v,b,0);
   AirCompileError error = {0};
+  AirE2kStats stats = {.code_bytes=123}, original = stats;
+  f.e2k_stats = &stats;
   AirMachineCode code = {0};
   AirRelocs rs = {0};
   CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, NULL, &error));
@@ -392,6 +464,7 @@ static void failures(void) {
   f.asms = (AirRawAsm[]){{0}}; f.nasms = 1;
   CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, &rs, &error));
   CHECK(!code.bytes && !rs.items && error.message);
+  CHECK(!memcmp(&stats, &original, sizeof(stats)));
 }
 
 int main(void) {
@@ -401,6 +474,7 @@ int main(void) {
   pressure();
   small_memory();
   atomics();
+  profile_copy();
   failures();
   printf("e2k: %u compiled images, %u guest executions, rejection paths passed\n",
          builds, executions);

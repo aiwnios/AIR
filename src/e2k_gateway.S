@@ -65,15 +65,53 @@ air_e2k_native_thunk:
 { ldd,0 %dr10,AIR_E2K_E_THREAD,%dr14
   std,2 %dr10,AIR_E2K_E_FP,%dr11 }
 { call %ctpr1,wbs=8 }
-{ movtd,0 %dr8,%ctpr1
-  movtd,1 %dr16,%dr0 ? %pred1
+{ movtd,1 %dr16,%dr0 ? %pred1
+  ldd,0 %dr14,AIR_E2K_T_EVENTS,%dr1
   ldd,2 %dr14,AIR_E2K_T_PENDING,%dr13
   ldd,3 %dr14,AIR_E2K_T_FS,%dg16
   ldd,5 %dr14,AIR_E2K_T_GS,%dg17 }
+{ movtd,0 %dr8,%ctpr1
+  addd,1 %dr14,AIR_E2K_T_PENDING,%dr15
+  ldd,2 %dr14,AIR_E2K_T_STOP,%dr2 }
 { cmpedb,0 %dr13,0,%pred0
-  addd,1 %dr14,AIR_E2K_T_PENDING,%dr15 }
-{ ct %ctpr1 ? %pred0 }
-{ ibranch .Lresume }
+  ord,1 %dr1,%dr2,%dr3 }
+{ cmpedb,0 %dr3,0,%pred2
+  ibranch .Lresume ? ~%pred0 }
+{ ct %ctpr1 ? %pred2 }
+
+/* Safepoint on native return. The aligned event load is only a hint;
+ * the owning host hook consumes the bits with an acquire exchange.
+ * The hook may re-enter the guest. Keep the original result in r0
+ * below WBS, and never invoke the poller recursively. STOP propagates
+ * out one native frame at a time, without pthread_exit's forced unwind. */
+{ cmpedb,0 %dr2,0,%pred3
+  ldd,2 %dr14,AIR_E2K_T_POLL,%dr3
+  ldd,3 %dr14,AIR_E2K_T_POLLING,%dr4 }
+{ ibranch .Lstop ? ~%pred3 }
+{ cmpedb,0 %dr3,0,%pred4
+  cmpedb,1 %dr4,0,%pred5 }
+{ ct %ctpr1 ? %pred4 }
+{ ct %ctpr1 ? ~%pred5 }
+{ movtd,0 %dr3,%ctpr2
+  addd,1 0,1,%dr1
+  addd,3 0,%dr10,%dr16 }
+{ std,2 %dr14,AIR_E2K_T_POLLING,%dr1 }
+{ call %ctpr2,wbs=8 }
+{ movtd,0 %dr8,%ctpr1
+  addd,1 0,0,%dr1
+  ldd,2 %dr14,AIR_E2K_T_PENDING,%dr13
+  ldd,3 %dr14,AIR_E2K_T_FS,%dg16
+  ldd,5 %dr14,AIR_E2K_T_GS,%dg17 }
+{ ldd,0 %dr14,AIR_E2K_T_STOP,%dr2
+  std,2 %dr14,AIR_E2K_T_POLLING,%dr1 }
+{ cmpedb,0 %dr13,0,%pred0
+  cmpedb,1 %dr2,0,%pred2 }
+{ ibranch .Lresume ? ~%pred0 }
+{ ct %ctpr1 ? %pred2 }
+.Lstop:
+{ return %ctpr3
+  addd,0 0,0,%dr0 }
+{ ct %ctpr3 }
 
 /* With caller saves placed by the compiler, the only non-volatile guest
  * state is the continuation PC, SP and FP. No setjmp, getcontext, or

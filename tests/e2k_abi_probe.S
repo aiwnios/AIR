@@ -216,6 +216,7 @@ check %dr12, %dr2, 29
 .quad .Lother_end
 .Lthread:
 .quad 51,52,0,0,0,0,0,.Lentry
+.zero 32
 .Lpad:
 .zero 40
 .Lfresh:

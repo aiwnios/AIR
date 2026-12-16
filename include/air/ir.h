@@ -155,6 +155,8 @@ static inline unsigned air_cmp_chunk(unsigned chunk, unsigned size, unsigned wid
   return offset < size - width ? offset : size - width;
 }
 
+struct AirE2kStats;
+
 typedef struct {
   AirValue *v;
   unsigned nv, vcap;
@@ -190,4 +192,7 @@ typedef struct {
   uint64_t bc_span;
   uint64_t bc_shadow;
   uint64_t bc_fail_fn;
+  /* Optional borrowed output for AIR_TARGET_E2K; NULL disables profiling.
+   * See air/e2k.h. No ownership transfer, including when copying the IR. */
+  struct AirE2kStats *e2k_stats;
 } AirFunction;

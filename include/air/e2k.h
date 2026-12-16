@@ -1,0 +1,43 @@
+#ifndef AIR_E2K_H
+#define AIR_E2K_H
+
+#include <stdint.h>
+
+/* Static instruction counts, not bytes transferred or dynamic events.
+ * The counters in one profile fit in 32 bits (AIR_MAX_BYTES per image).
+ * Use wider accumulators when aggregating multiple functions. */
+typedef struct {
+  uint32_t loads, stores;
+} AirE2kAccesses;
+
+/* Optional caller-owned output for AIR_TARGET_E2K. Initialize to zero and
+ * assign AirFunction.e2k_stats before compilation. Keep it alive until the
+ * compile returns; no backend retains it. Success REPLACES the snapshot,
+ * including through integer legalization and air_compile_copy. Failure and
+ * other targets leave it untouched. Do not share a writable sink between
+ * concurrent compilations. Enabling this emits no extra guest instructions. */
+typedef struct AirE2kStats {
+  uint32_t code_bytes, padding_bytes;
+  uint32_t packet_count, padding_packets;
+  uint32_t alu_slots, nop_cycles;
+  uint32_t channels[6];  /* ALS operations issued per channel (memory included). */
+  uint32_t occupancy[7]; /* Packets with 0..6 active ALU slots, including padding. */
+
+  /* Classifies this function, never an indirect callee. Each call site
+   * jumps to its target; it is not an e2k hardware call instruction. */
+  uint32_t is_leaf, call_sites, return_sites;
+  uint32_t frame_bytes;    /* Peak static software stack reservation. */
+  uint32_t gpr_high_water; /* Exclusive allocator bound, including ABI/scratch. */
+  uint32_t window_gprs;    /* Actual setwd size in GPRs, rounded to pairs. */
+  uint32_t spill_slots, save_slots; /* Reserved 8-byte SSA and call-save slots. */
+
+  AirE2kAccesses memory; /* All emitted loads/stores, including those below. */
+  AirE2kAccesses spills; /* Actual SSA reloads/spills, excluding caller saves. */
+  AirE2kAccesses caller_saves, return_pc, caller_fp;
+  AirE2kAccesses variables, argument_homes, outgoing_args;
+  /* Only accesses whose source address is an explicit AIR_FRAME_ADDR.
+   * Indirect aliases and general guest pointers remain in memory only. */
+  AirE2kAccesses direct_frame;
+} AirE2kStats;
+
+#endif

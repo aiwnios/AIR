@@ -17,6 +17,10 @@ CHECK(AirE2kEntry, stack_hi, AIR_E2K_E_STACK_HI);
 CHECK(AirE2kThread, fs, AIR_E2K_T_FS);
 CHECK(AirE2kThread, gs, AIR_E2K_T_GS);
 CHECK(AirE2kThread, pending, AIR_E2K_T_PENDING);
+CHECK(AirE2kThread, events, AIR_E2K_T_EVENTS);
+CHECK(AirE2kThread, poll, AIR_E2K_T_POLL);
+CHECK(AirE2kThread, stop, AIR_E2K_T_STOP);
+CHECK(AirE2kThread, polling, AIR_E2K_T_POLLING);
 CHECK(AirE2kContext, pc, AIR_E2K_C_PC);
 CHECK(AirE2kContext, sp, AIR_E2K_C_SP);
 CHECK(AirE2kContext, fp, AIR_E2K_C_FP);
@@ -28,6 +32,14 @@ CHECK(AirE2kContext, stack_hi, AIR_E2K_C_STACK_HI);
 AirE2kThread *air_e2k_thread(void) {
   static _Thread_local AirE2kThread thread;
   return &thread;
+}
+
+void air_e2k_request(AirE2kThread *thread, uint64_t events) {
+  __atomic_fetch_or(&thread->events, events, __ATOMIC_RELEASE);
+}
+
+uint64_t air_e2k_take_events(AirE2kThread *thread) {
+  return __atomic_exchange_n(&thread->events, 0, __ATOMIC_ACQ_REL);
 }
 
 /* Stack addresses alone are not activation IDs: C entry wrappers reuse

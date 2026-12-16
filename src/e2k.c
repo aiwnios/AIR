@@ -2,6 +2,7 @@
  * The frame, locals and live-across-call saves are all software-managed.
  * Only the external gateway may issue native call/return operations. */
 #include "private.h"
+#include "air/e2k.h"
 #include "e2k_alloc.h"
 #include "e2k_bridge.h"
 #include "e2k_sched.h"
@@ -19,6 +20,7 @@ typedef struct {
   AirFunction *f;
   AirAllocation a;
   AirE2kPlan plan;
+  AirE2kStats stats; /* Published only after all fixups succeed. */
 
   /* Offsets from the new guest SP. The logical frame (addressable by
    * AIR_FRAME_ADDR) must not overlap the private linkage or spill slots. */
@@ -82,6 +84,20 @@ static int append(Emitter *e, const AirE2kBundle *packet) {
   }
   size_t n = air_e2k_pack(packet, e->code + e->length, e->capacity - e->length);
   if (!n) return reject(e, "invalid e2k packet or code size limit exceeded");
+  if (e->f->e2k_stats) {
+    unsigned used = 0;
+    for (unsigned j = 0; j < 6; ++j) {
+      unsigned hit = (packet->channels >> j) & 1;
+      used += hit;
+      e->stats.channels[j] += hit;
+      e->stats.memory.loads += (packet->loads >> j) & 1;
+      e->stats.memory.stores += (packet->stores >> j) & 1;
+    }
+    ++e->stats.packet_count;
+    ++e->stats.occupancy[used];
+    e->stats.alu_slots += used;
+    e->stats.nop_cycles += packet->nops;
+  }
   e->length += (unsigned)n;
   return 1;
 }
@@ -98,6 +114,13 @@ static int align_target(Emitter *e) {
     e->code = p;
   }
   if (!air_e2k_pad(e->code + e->length, n)) return reject(e, "unaligned e2k label");
+  if (e->f->e2k_stats) {
+    unsigned packets = ((unsigned)n + AIR_E2K_BUNDLE_MAX - 1) / AIR_E2K_BUNDLE_MAX;
+    e->stats.padding_packets += packets;
+    e->stats.padding_bytes += (unsigned)n;
+    e->stats.packet_count += packets;
+    e->stats.occupancy[0] += packets;
+  }
   e->length += (unsigned)n;
   return 1;
 }
@@ -189,7 +212,13 @@ static void reference(Emitter *e, unsigned dst, unsigned a, Reference ref) {
   if (!e->reason) e->refs[e->n-1] = ref;
 }
 
-static void slot(Emitter *e, int load, unsigned reg, unsigned offset) {
+static void count_access(AirE2kAccesses *group, int load) {
+  if (load) ++group->loads;
+  else ++group->stores;
+}
+
+static void slot(Emitter *e, AirE2kAccesses *group, int load, unsigned reg, unsigned offset) {
+  if (e->f->e2k_stats) count_access(group, load);
   issue(e, (AirE2kInsn){.op=load ? AIR_E2K_LDD : AIR_E2K_STD, .dst=reg,
                          .src1=SP, .src2=IMM(offset), .memory=1 + offset/8});
 }
@@ -284,12 +313,12 @@ static int prologue(Emitter *e) {
   if (!window(e, 1)) return 0;
   if (e->frame_size) alu(e, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size));
   if (e->plan.ncalls) {
-    slot(e, 0, FP, e->frame_size - 16);
-    slot(e, 0, LINK, e->frame_size - 8);
+    slot(e, &e->stats.caller_fp, 0, FP, e->frame_size - 16);
+    slot(e, &e->stats.return_pc, 0, LINK, e->frame_size - 8);
     alu(e, AIR_E2K_ADDD, FP, SP, IMM(e->frame_size - 16));
   }
   for (unsigned i = 0; i <= AIR_E2K_TAIL; ++i)
-    if (e->incoming & (1u << i)) slot(e, 0, gpr(i), e->homes + i*8);
+    if (e->incoming & (1u << i)) slot(e, &e->stats.argument_homes, 0, gpr(i), e->homes + i*8);
   return flush(e);
 }
 
@@ -301,7 +330,7 @@ static AirE2kOperand read_value(Emitter *e, unsigned id, unsigned tmp) {
     reject(e, "missing e2k value location");
     return REG(tmp);
   }
-  slot(e, 1, tmp, e->spill + (unsigned)e->a.spill[id] * 8);
+  slot(e, &e->stats.spills, 1, tmp, e->spill + (unsigned)e->a.spill[id] * 8);
   return REG(tmp);
 }
 
@@ -319,7 +348,7 @@ static unsigned left(Emitter *e, AirE2kOperand x, unsigned tmp) {
 static void save(Emitter *e, unsigned id, unsigned result) {
   if (e->a.reg[id] >= 0) move(e, gpr((unsigned)e->a.reg[id]), REG(result));
   else if (e->a.spill[id] >= 0)
-    slot(e, 0, result, e->spill + (unsigned)e->a.spill[id] * 8);
+    slot(e, &e->stats.spills, 0, result, e->spill + (unsigned)e->a.spill[id] * 8);
 }
 
 static unsigned ip(Emitter *e, unsigned dst) {
@@ -386,6 +415,7 @@ static int memory(Emitter *e, const AirValue *v, unsigned d) {
   AirE2kOperand displacement;
   if (e->f->v[v->a].op == AIR_FRAME_ADDR) {
     base = SP;
+    if (e->f->e2k_stats) count_access(&e->stats.direct_frame, !store);
     displacement = IMM(e->logical + e->f->v[v->a].imm);
   } else {
     AirE2kOperand addr = read_value(e, v->a, X);
@@ -412,7 +442,7 @@ static int argument(Emitter *e, unsigned d, unsigned index) {
   unsigned r = index < 8 ? index : AIR_E2K_TAIL;
   unsigned src = gpr(r);
   if (e->incoming & (1u << r)) {
-    slot(e, 1, d, e->homes + 8*r);
+    slot(e, &e->stats.argument_homes, 1, d, e->homes + 8*r);
     src = d;
   }
   if (index < 8) move(e, d, REG(src));
@@ -424,7 +454,7 @@ static void live_set(Emitter *e, const AirE2kCallLive *live, int load) {
   unsigned off = e->saves;
   for (unsigned r = e->first; r < e->high; ++r) {
     if (!(live->regs[r/64] & (UINT64_C(1) << (r%64)))) continue;
-    slot(e, load, gpr(r), off);
+    slot(e, &e->stats.caller_saves, load, gpr(r), off);
     off += 8;
   }
 }
@@ -451,7 +481,7 @@ static int guest_call(Emitter *e, unsigned id, unsigned d) {
     unsigned src = e->f->call_args[call->arg_start + j].val;
     AirE2kOperand value = read_value(e, src, Y);
     if (j < 8) move(e, gpr(j), value);
-    else slot(e, 0, force(e, value, Y), (j-8)*8);
+    else slot(e, &e->stats.outgoing_args, 0, force(e, value, Y), (j-8)*8);
   }
   if (call->nargs > 8) move(e, TAIL, REG(SP));
   control(e, AIR_E2K_CT, 1, IMM(0), 0);
@@ -774,13 +804,13 @@ static int value(Emitter *e, unsigned id, unsigned *condition, int fuse) {
   case AIR_VGET:
     if (e->a.var_reg[v->imm] >= 0)
       move(e, d, REG(gpr((unsigned)e->a.var_reg[v->imm])));
-    else slot(e, 1, d, e->vars + (unsigned)e->a.var_slot[v->imm]*8);
+    else slot(e, &e->stats.variables, 1, d, e->vars + (unsigned)e->a.var_slot[v->imm]*8);
     break;
   case AIR_VSET:
     a = read_value(e, v->a, X);
     if (e->a.var_reg[v->imm] >= 0)
       move(e, gpr((unsigned)e->a.var_reg[v->imm]), a);
-    else slot(e, 0, force(e, a, X), e->vars + (unsigned)e->a.var_slot[v->imm]*8);
+    else slot(e, &e->stats.variables, 0, force(e, a, X), e->vars + (unsigned)e->a.var_slot[v->imm]*8);
     if (e->a.last[id] > id + 1) move(e, d, a);
     break;
   case AIR_FRAME_ADDR:
@@ -897,10 +927,11 @@ static int exit_block(Emitter *e, const AirBlock *b, unsigned condition) {
   switch (b->exit) {
   case AIR_NEXT: return flush(e);
   case AIR_RET:
+    ++e->stats.return_sites;
     if (e->plan.ncalls) {
-      slot(e, 1, LINK, e->frame_size - 8);
+      slot(e, &e->stats.return_pc, 1, LINK, e->frame_size - 8);
       control(e, AIR_E2K_PREP_MOVTD, 3, REG(LINK), 0);
-      slot(e, 1, FP, e->frame_size - 16);
+      slot(e, &e->stats.caller_fp, 1, FP, e->frame_size - 16);
     }
     move(e, R0, read_value(e, b->result, X));
     if (e->frame_size) alu(e, AIR_E2K_ADDD, SP, SP, IMM(e->frame_size));
@@ -970,6 +1001,17 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                     AirCompileError *error) {
   Emitter e = {.f=f, .iset=3, .relocatable=relocs != NULL};
   int ok = generate(&e);
+  if (ok && f->e2k_stats) {
+    e.stats.code_bytes = e.length;
+    e.stats.is_leaf = !e.plan.ncalls;
+    e.stats.call_sites = e.plan.ncalls;
+    e.stats.frame_bytes = e.frame_size;
+    e.stats.gpr_high_water = e.high;
+    e.stats.window_gprs = (e.high + 1) & ~1u;
+    e.stats.spill_slots = e.a.slots;
+    e.stats.save_slots = e.plan.call_slots;
+    *f->e2k_stats = e.stats;
+  }
   air_release_allocation(&e.a);
   air_e2k_plan_dispose(&e.plan);
   free(e.block);

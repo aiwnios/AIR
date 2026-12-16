@@ -22,7 +22,11 @@ typedef struct {
   int aux;
   unsigned literal; /* 0: two arguments, 1: RHS constant, 2: LHS constant */
   uint64_t value;
+  int select;  /* branchless comparison + select fusion */
 } Case;
+
+#define ON_TRUE UINT64_C(0x81234efab900aa11)
+#define ON_FALSE UINT64_C(0x5e78261173ab30dd)
 
 static const char *names[] = {
 #define AIR_OPCODE(symbol, name) #name,
@@ -89,6 +93,8 @@ static uint64_t integer(Case c, uint64_t a, uint64_t b, uint64_t d) {
   unsigned shift = b & 63;
   /* The opcode, not the incoming carrier type, chooses signedness.
    * For example, SAR on u8(0x80) shifts -128, then truncates to u8. */
+  a = extend(a,air_int_width(c.from),0);
+  b = extend(b,air_int_width(c.from),0);
   int64_t x = (int64_t)extend(a,air_int_width(c.from),1);
   int64_t y = (int64_t)extend(b,air_int_width(c.from),1);
   switch (c.op) {
@@ -178,20 +184,11 @@ static uint64_t floating(Case c, uint64_t a, uint64_t b) {
 #ifndef AIR_E2K_ARITH_REFERENCE
 static _Alignas(16) uint8_t stack[16384];
 
-static void *compile(Case c, size_t *len) {
-  uint8_t params[3] = {fp(c.from),fp(c.from),0};
-  AirValue v[] = {{.op=AIR_ARG,.type=c.from,.imm=0},
-                  {.op=AIR_ARG,.type=c.from,.imm=1},
-                  {.op=AIR_ARG,.type=AIR_U64,.imm=2},
-                  {.op=c.op,.type=c.to,.a=0,.b=1,.c=2,.aux=c.aux}};
-  if (c.literal)
-    v[2-c.literal] = (AirValue){.op=AIR_IMM,.type=c.from,.imm=c.value};
-  AirBlock b = {.end=4,.result=3,.exit=AIR_RET};
-  AirFunction f = {.v=v,.nv=4,.block=&b,.nb=1,.argc=3,.param_f64=params,.ret_f64=fp(c.to)};
+static void *compile_fn(AirFunction *f, const char *label, size_t *len) {
   AirCompileError error = {0};
   AirMachineCode code = {0};
-  if (!air_compile_detailed(AIR_TARGET_E2K,&f,&code,NULL,&error)) {
-    fprintf(stderr,"e2k compile %s/%d/%d: %s\n",names[c.op],c.from,c.to,error.message);
+  if (!air_compile_detailed(AIR_TARGET_E2K,f,&code,NULL,&error)) {
+    fprintf(stderr,"e2k compile %s: %s\n",label,error.message);
     exit(1);
   }
   *len = code.size;
@@ -202,6 +199,26 @@ static void *compile(Case c, size_t *len) {
   __builtin___clear_cache((char *)p,(char *)p+code.size);
   air_machine_code_dispose(&code);
   return p;
+}
+
+static void *compile(Case c, size_t *len) {
+  uint8_t params[3] = {fp(c.from),fp(c.from),0};
+  AirValue v[7] = {{.op=AIR_ARG,.type=c.from,.imm=0},
+                  {.op=AIR_ARG,.type=c.from,.imm=1},
+                  {.op=AIR_ARG,.type=AIR_U64,.imm=2},
+                  {.op=c.op,.type=c.to,.a=0,.b=1,.c=2,.aux=c.aux}};
+  if (c.literal)
+    v[2-c.literal] = (AirValue){.op=AIR_IMM,.type=c.from,.imm=c.value};
+  if (c.select) {
+    v[3] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=ON_TRUE};
+    v[4] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=ON_FALSE};
+    v[5] = (AirValue){.op=c.op,.type=AIR_BOOL,.a=0,.b=1,.aux=c.aux};
+    v[6] = (AirValue){.op=AIR_SELECT,.type=AIR_U64,.a=5,.b=3,.c=4};
+  }
+  unsigned n = c.select ? 7 : 4;
+  AirBlock b = {.end=n,.result=n-1,.exit=AIR_RET};
+  AirFunction f = {.v=v,.nv=n,.block=&b,.nb=1,.argc=3,.param_f64=params,.ret_f64=fp(c.to)};
+  return compile_fn(&f,names[c.op],len);
 }
 
 static uint64_t invoke(void *pc, uint64_t x, uint64_t y, uint64_t z) {
@@ -249,6 +266,7 @@ static void exercise(Case c) {
       continue;
     uint64_t expected = fp(c.from) || fp(c.to) ? floating(c,x,y) : integer(c,x,y,z);
     expected = extend(expected,air_int_width(c.to),air_int_signed(c.to));
+    if (c.select) expected = expected ? ON_TRUE : ON_FALSE;
     /* Only arithmetic NaNs admit different payloads. Bitcasts, negation,
      * absolute value and every non-NaN result are bit-for-bit checks. */
     int any_nan = fp(c.to) && c.op != AIR_BITCAST_I2F && c.op != AIR_FNEG &&
@@ -272,6 +290,78 @@ static void exercise(Case c) {
 #endif
 }
 
+/* A collection of single-operation tests cannot detect register lifetime
+ * mistakes. Keep all lane results live, then reduce them in a binary tree.
+ * At 128 lanes this crosses the direct bank, the software spill threshold
+ * and the emitter's packet-region limit. */
+static void compound(unsigned lanes) {
+  enum { MAX_LANES = 128, CAP = 512 };
+  static const AirOp ops[] = {AIR_ADD,AIR_SUB,AIR_MUL,AIR_UMULHI,AIR_AND,
+                              AIR_XOR,AIR_OR,AIR_UDIV,AIR_SMOD};
+  static const AirOp combine[] = {AIR_ADD,AIR_SUB,AIR_XOR};
+  unsigned ids[MAX_LANES], n = 3;
+  AirValue v[CAP] = {{.op=AIR_ARG,.type=AIR_U64},
+                     {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+                     {.op=AIR_ARG,.type=AIR_U64,.imm=2}};
+  for (unsigned j = 0; j < lanes; j++) {
+    unsigned src = j % 3, imm = n++;
+    v[imm] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=(next_word() & INT64_MAX) | 1};
+    AirOp op = ops[next_word() % AIR_ARRAY_COUNT(ops)];
+    v[n++] = (AirValue){.op=op,.type=AIR_U64,.a=src,.b=imm};
+    if (j % 4 == 0) {
+      unsigned value = n - 1, pred = n++;
+      v[pred] = (AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.a=value,.b=(src+1)%3,
+                           .aux=(int)(next_word() % 10)};
+      v[n++] = (AirValue){.op=AIR_SELECT,.type=AIR_U64,.a=pred,.b=src,.c=value};
+    } else if (j % 4 == 1) {
+      v[n] = (AirValue){.op=AIR_SHL,.type=AIR_U64,.a=n-1,.b=(src+2)%3};
+      n++;
+    }
+    ids[j] = n - 1;
+  }
+  for (unsigned m = lanes; m > 1; m /= 2) {
+    for (unsigned i = 0; i < m/2; i++) {
+      AirOp op = combine[next_word() % AIR_ARRAY_COUNT(combine)];
+      v[n] = (AirValue){.op=op,.type=AIR_U64,.a=ids[i],.b=ids[i+m/2]};
+      ids[i] = n++;
+    }
+  }
+  assert(n <= CAP && ids[0] == n-1);
+  functions++;
+#ifndef AIR_E2K_ARITH_REFERENCE
+  AirValue work[CAP];
+  memcpy(work,v,n*sizeof(*v));
+  uint8_t params[3] = {0};
+  AirBlock b = {.end=n,.result=n-1,.exit=AIR_RET};
+  AirFunction f = {.v=work,.nv=n,.block=&b,.nb=1,.argc=3,.param_f64=params};
+  size_t len;
+  void *pc = compile_fn(&f,"compound",&len);
+#endif
+  for (unsigned j = 0; j < 64; j++) {
+    uint64_t word[CAP];
+    word[0] = next_word();
+    word[1] = next_word();
+    word[2] = j;
+    for (unsigned k = 3; k < n; k++) {
+      const AirValue *u = &v[k];
+      Case c = {.op=u->op,.from=AIR_U64,.to=u->type,.aux=u->aux};
+      word[k] = u->op == AIR_IMM ? u->imm : integer(c,word[u->a],word[u->b],word[u->c]);
+    }
+    uint64_t expected = word[n-1];
+#ifndef AIR_E2K_ARITH_REFERENCE
+    uint64_t got = invoke(pc,word[0],word[1],word[2]);
+    if (got != expected && !failed++)
+      fprintf(stderr,"compound: lanes=%u function=%u vector=%u expected=%016" PRIx64
+              " got=%016" PRIx64 "\n",lanes,functions,j,expected,got);
+#endif
+    digest = (digest ^ expected) * UINT64_C(0x100000001b3);
+    checks++;
+  }
+#ifndef AIR_E2K_ARITH_REFERENCE
+  assert(!munmap(pc,len));
+#endif
+}
+
 int main(void) {
   static const AirOp integer_ops[] = {
     AIR_ZERO,AIR_BNOT,AIR_NEG,AIR_ADD,AIR_SUB,AIR_MUL,AIR_UMULHI,
@@ -287,19 +377,32 @@ int main(void) {
     TEST(AIR_SEXT,AIR_U64,AIR_I64,(int)n);
     TEST(AIR_ZEXT,AIR_U64,AIR_U64,(int)n);
   }
-  for (int cc = AIR_CC_EQ; cc <= AIR_CC_UGE; cc++) TEST(AIR_ICMP,AIR_U64,AIR_BOOL,cc);
+  for (int cc = AIR_CC_EQ; cc <= AIR_CC_UGE; cc++) {
+    TEST(AIR_ICMP,AIR_U64,AIR_BOOL,cc);
+    exercise((Case){.op=AIR_ICMP,.from=AIR_U64,.to=AIR_BOOL,.aux=cc,.select=1});
+  }
   for (unsigned j = 0; j < AIR_ARRAY_COUNT(narrow); j++) {
     AirType t = narrow[j];
     TEST(AIR_ADD,t,t,0);
     TEST(AIR_SUB,t,t,0);
     TEST(AIR_MUL,t,t,0);
     TEST(AIR_SAR,t,t,0);
+    TEST(AIR_SHL,t,t,0);
+    TEST(AIR_SHR,t,t,0);
+    TEST(AIR_SDIV,t,t,0);
+    TEST(AIR_SMOD,t,t,0);
+    TEST(AIR_UDIV,t,t,0);
+    TEST(AIR_UMOD,t,t,0);
+    TEST(AIR_ICMP,t,AIR_BOOL,AIR_CC_ULT);
     TEST(AIR_ICMP,t,AIR_BOOL,AIR_CC_SLT);
   }
   for (unsigned i = 0; i < 2; i++) {
     AirType t = i ? AIR_F32 : AIR_F64;
     for (unsigned j = 0; j < AIR_ARRAY_COUNT(fp_ops); j++) TEST(fp_ops[j],t,t,0);
-    for (int cc = AIR_CC_EQ; cc <= AIR_CC_SGE; cc++) TEST(AIR_FCMP,t,AIR_BOOL,cc);
+    for (int cc = AIR_CC_EQ; cc <= AIR_CC_SGE; cc++) {
+      TEST(AIR_FCMP,t,AIR_BOOL,cc);
+      exercise((Case){.op=AIR_FCMP,.from=t,.to=AIR_BOOL,.aux=cc,.select=1});
+    }
     TEST(AIR_FCONVERT,t,i ? AIR_F64 : AIR_F32,0);
     TEST(AIR_F2I,t,AIR_I64,0);
     TEST(AIR_F2U,t,AIR_U64,0);
@@ -311,14 +414,20 @@ int main(void) {
   static const uint64_t divisors[] = {3,7,16,UINT64_C(0x123456789),UINT64_MAX-6};
   for (unsigned i = 0; i < AIR_ARRAY_COUNT(divisors); i++) {
     for (unsigned op = AIR_SDIV; op <= AIR_UMOD; op++)
-      exercise((Case){(AirOp)op,AIR_U64,AIR_U64,0,1,divisors[i]});
+      exercise((Case){(AirOp)op,AIR_U64,AIR_U64,0,1,divisors[i],0});
   }
-  exercise((Case){AIR_SUB,AIR_U64,AIR_U64,0,2,UINT64_C(0x8877665544332211)});
-  exercise((Case){AIR_ADD,AIR_U64,AIR_U64,0,1,UINT64_C(0x8000000000000000)});
-  exercise((Case){AIR_SHL,AIR_U64,AIR_U64,0,1,65});
-  exercise((Case){AIR_FMUL,AIR_F64,AIR_F64,0,2,UINT64_C(0x3fe0000000000000)});
-  exercise((Case){AIR_FSUB,AIR_F32,AIR_F32,0,1,UINT32_C(0xc0180000)});
+  exercise((Case){AIR_SUB,AIR_U64,AIR_U64,0,2,UINT64_C(0x8877665544332211),0});
+  exercise((Case){AIR_ADD,AIR_U64,AIR_U64,0,1,UINT64_C(0x8000000000000000),0});
+  exercise((Case){AIR_SHL,AIR_U64,AIR_U64,0,1,65,0});
+  exercise((Case){AIR_FMUL,AIR_F64,AIR_F64,0,2,UINT64_C(0x3fe0000000000000),0});
+  exercise((Case){AIR_FSUB,AIR_F32,AIR_F32,0,1,UINT32_C(0xc0180000),0});
+  for (unsigned lanes = 4; lanes <= 128; lanes *= 2)
+    for (unsigned j = 0; j < 4; j++) compound(lanes);
+#ifdef AIR_E2K_ARITH_REFERENCE
+  printf("C reference: %u functions, %u vectors, digest=%016" PRIx64 "\n",functions,checks,digest);
+#else
   printf("e2k arithmetic: %u functions, %u vectors, %u mismatches, reference=%016" PRIx64 "\n",
          functions,checks,failed,digest);
+#endif
   return failed != 0;
 }

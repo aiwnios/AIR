@@ -39,6 +39,10 @@
 #define AIR_E2K_T_FS 0
 #define AIR_E2K_T_GS 8
 #define AIR_E2K_T_PENDING 16
+#define AIR_E2K_T_EVENTS 64
+#define AIR_E2K_T_POLL 72
+#define AIR_E2K_T_STOP 80
+#define AIR_E2K_T_POLLING 88
 #define AIR_E2K_C_PC 0
 #define AIR_E2K_C_SP 8
 #define AIR_E2K_C_FP 16
@@ -62,6 +66,10 @@ typedef struct {
   uint64_t fs, gs;
   AirE2kContext pending; /* nonzero pc: propagate through native returns */
   AirE2kEntry *active;
+  uint64_t events; /* atomic through air_e2k_request/take_events */
+  void (*poll)(AirE2kEntry *);
+  uint64_t stop, polling; /* owner thread only */
+
 } AirE2kThread;
 
 struct AirE2kEntry {
@@ -78,6 +86,15 @@ typedef struct {
 } AirE2kFrame;
 
 AirE2kThread *air_e2k_thread(void);
+enum {
+  AIR_E2K_EVENT_INTERRUPT = 1,
+  AIR_E2K_EVENT_STOP = 2,
+  AIR_E2K_EVENT_PROFILE = 4
+};
+/* The host publishes the thread object under its own lifetime lock.
+ * Post from a peer, consume on the owner at a native-return safepoint. */
+void air_e2k_request(AirE2kThread *thread, uint64_t events);
+uint64_t air_e2k_take_events(AirE2kThread *thread);
 /* argv and entry are borrowed until end. A callback gets a new entry;
  * no two active native invocations may share one. */
 int air_e2k_entry_begin(AirE2kEntry *entry, AirE2kThread *thread,

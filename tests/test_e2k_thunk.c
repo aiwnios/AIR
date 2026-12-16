@@ -57,6 +57,29 @@ static int64_t callback(int64_t arg) {
   return value + arg;
 }
 
+static unsigned poll_count;
+static void check_poll(AirE2kEntry *e) {
+  AirE2kThread *t = air_e2k_thread();
+  assert(t->active == e && t->polling == 1 && !t->stop);
+  uint64_t bits = air_e2k_take_events(t);
+  ++poll_count;
+  if (poll_count == 1) {
+    assert(bits == AIR_E2K_EVENT_INTERRUPT);
+    /* Arrives while handling an interrupt. A nested FFI return must
+     * leave this event for the next safepoint, not re-enter the hook. */
+    air_e2k_request(t, AIR_E2K_EVENT_PROFILE);
+    assert(invoke(inner_thunk, 0, NULL, AIR_E2K_ENTRY_DONE) == nullary());
+    assert(t->active == e && t->polling == 1 && poll_count == 1);
+    t->fs = 111;
+    t->gs = 222;
+  } else if (poll_count == 2) {
+    assert(bits == AIR_E2K_EVENT_PROFILE && t->fs == 111 && t->gs == 222);
+  } else {
+    assert(poll_count == 3 && bits == AIR_E2K_EVENT_STOP);
+    t->stop = 1;
+  }
+}
+
 static int64_t escape(void) {
   AirE2kThread *t = air_e2k_thread();
   AirE2kEntry *outer = t->active;
@@ -121,7 +144,22 @@ int main(void) {
   double actual;
   memcpy(&actual, &bits, sizeof(actual));
   assert(actual == mixed(7, y, 11, z));
+  AirE2kThread *t = air_e2k_thread();
+  args[1] = 4;
+  args[3] = -9;
+  t->poll = check_poll;
+  air_e2k_request(t, AIR_E2K_EVENT_INTERRUPT);
+  assert(invoke(a, 8, args, 0) == raw(args));
+  assert(poll_count == 1 && !t->polling);
+  assert(invoke(inner_thunk, 0, NULL, 0) == nullary());
+  assert(poll_count == 2 && !t->polling && !air_e2k_take_events(t));
+  air_e2k_request(t, AIR_E2K_EVENT_STOP);
+  /* Stop in the inner callback must unwind all native frames normally. */
+  assert(!invoke(e, 1, args, 0));
+  assert(poll_count == 3 && t->stop && !t->polling && !t->active);
+  t->poll = NULL;
+  t->stop = 0;
   assert(!munmap(base, page));
-  puts("e2k generated thunks: int64, mixed F64, STK, void, callback and unwind passed");
+  puts("e2k generated thunks: int64, mixed F64, STK, void, callback, unwind, safepoint and stop passed");
   return 0;
 }
