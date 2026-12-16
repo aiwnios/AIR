@@ -50,4 +50,6 @@ typedef struct {
  * their actual packed locations, not the pre-schedule offsets. */
 int air_e2k_schedule(const AirE2kInsn *insn, unsigned n, unsigned iset,
                       AirE2kSchedule *out);
+int air_e2k_schedule_ex(const AirE2kInsn *insn, unsigned n, unsigned iset,
+                        unsigned opt_flags, AirE2kSchedule *out);
 void air_e2k_schedule_dispose(AirE2kSchedule *s);

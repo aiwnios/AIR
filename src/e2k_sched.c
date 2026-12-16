@@ -1,4 +1,5 @@
 #include "e2k_sched.h"
+#include "air/e2k.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -9,7 +10,7 @@
 enum {
   PRED = 224, CTPR = PRED + 32, TRAP = CTPR + 3, MEM = TRAP + 1,
   MEM_BUCKETS = 256, TOKENS = MEM + 1 + MEM_BUCKETS,
-  MAX_READS = 6, LOOKAHEAD = 32, CALENDAR = 32,
+  MAX_READS = 6, LOOKAHEAD_BASE = 32, LOOKAHEAD_MAX = 64, CALENDAR = 32,
   PREP_CHANNEL = 6, PREP_MASK = 1u << PREP_CHANNEL
 };
 #define NONE AIR_E2K_NO_OP
@@ -20,7 +21,7 @@ typedef struct {
 } Edge;
 
 typedef struct {
-  unsigned head, pending, height;
+  unsigned head, pending, init_pending, height;
   unsigned earliest[2]; /* Earliest consumer in each cluster. */
   unsigned mask, options, next_ready;
   unsigned prefer[2];   /* Crossings to single-cluster consumers. */
@@ -41,6 +42,7 @@ typedef struct {
   unsigned calendar[CALENDAR];
   unsigned cycle, issued, divider;
   unsigned forbid[3];
+  unsigned opt_flags, pass;
   AirE2kSchedule result;
   unsigned capacity;
 } Scheduler;
@@ -179,8 +181,16 @@ static int data_edge(Graph *g, unsigned from, unsigned to, unsigned token, int s
     own = 2;
     other = 4;
   } else if (load_op(op)) {
-    own = g->iset >= 6 ? 5 : 3;
-    other = store_data || g->iset >= 6 ? own : 4;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    if (op == AIR_E2K_LDQP && g->iset == 5) {
+      /* On E8C2 (v5), ldqp bypasses L1 and is served from L2 (11 cycles). */
+      own = other = 11;
+    } else
+#endif
+    {
+      own = g->iset >= 6 ? 5 : 3;
+      other = store_data || g->iset >= 6 ? own : 4;
+    }
 #if AIR_EXPERIMENTAL_E2K_PACKED
   } else if (op == AIR_E2K_QPPACKDL) {
     /* LCC emits three explicit idle cycles before the dependent qpadd
@@ -298,12 +308,28 @@ static int build_node(Graph *g, unsigned id) {
   return write_token(g, id, dst);
 }
 
-/* Ready-list priority: longest remaining dependency path, then fewest
- * legal channels, then original order. Near-future candidates live in a
- * bounded timing wheel instead of rescanning every unscheduled instruction. */
+/* Ready-list priority. Pass 0: critical-path height first. Pass 1: boost
+ * high-latency memory/FP/prepare ops to hide stalls. Pass 2: boost zero-
+ * literal ops alongside height to keep 6-wide bundles densely packed. */
+static unsigned node_priority(const Scheduler *s, unsigned id) {
+  const Node *n = &s->g.node[id];
+  const AirE2kInsn *i = &s->g.insn[id];
+  unsigned h = n->height;
+  if (s->pass == 1) {
+    if (i->control == AIR_E2K_PREP_DISP || i->control == AIR_E2K_PREP_MOVTD ||
+        load_op(i->op) || fp_pipe(i->op))
+      h += 3;
+  } else if (s->pass == 2) {
+    unsigned no_lit = !i->src2.kind || (i->src2.kind == 1 && i->src2.value < 16);
+    h = h * 2 + no_lit;
+  }
+  return h;
+}
+
 static int better(const Scheduler *s, unsigned x, unsigned y) {
+  unsigned px = node_priority(s, x), py = node_priority(s, y);
+  if (px != py) return px > py;
   const Node *a = &s->g.node[x], *b = &s->g.node[y];
-  if (a->height != b->height) return a->height > b->height;
   if (a->options != b->options) return a->options < b->options;
   return x < y;
 }
@@ -381,13 +407,24 @@ static unsigned available(const Scheduler *s, unsigned id) {
   return mask;
 }
 
-static unsigned choose(const Node *n, unsigned mask, const unsigned pressure[7]) {
+static unsigned choose(const Scheduler *s, const Node *n, const AirE2kInsn *i,
+                       unsigned mask, const unsigned pressure[7]) {
   unsigned best = NONE, score = NONE;
+  unsigned pref_w = (s->pass == 1) ? 8u : 4u;
+  int l1 = !!(s->opt_flags & (AIR_E2K_OPT_SCHED_L1 | AIR_E2K_OPT_SCHED_L2));
+  int is_load = i->control == AIR_E2K_ALS && load_op(i->op);
   for (unsigned ch = 0; ch < 7; ch++) {
     if (!(mask & (1u << ch))) continue;
     /* Leave scarce channels (especially ALC0 and ALC5) available for
      * constrained operations; break ties by successor cluster affinity. */
-    unsigned cost = pressure[ch] + 4 * n->prefer[ch < 3];
+    unsigned cost = pressure[ch] + pref_w * n->prefer[ch < 3];
+    if (l1 && ch < 6) {
+      /* Preserve producer cluster affinity when one cluster is strictly earlier. */
+      if (ch < 3 && n->earliest[1] < n->earliest[0]) cost += 6;
+      if (ch >= 3 && n->earliest[0] < n->earliest[1]) cost += 6;
+      /* Prefer ALC0/ALC3 for loads so ALC2/ALC5 remain open for stores. */
+      if (is_load && (ch == 2 || ch == 5)) cost += 3;
+    }
     if (cost < score) {
       best = ch;
       score = cost;
@@ -428,8 +465,10 @@ static int idle(Scheduler *s, const AirE2kPacket *blank) {
 }
 
 static unsigned fill(Scheduler *s, AirE2kPacket *p, unsigned used) {
-  unsigned ids[LOOKAHEAD], masks[LOOKAHEAD], pressure[7] = {0};
-  unsigned n = s->size < LOOKAHEAD ? s->size : LOOKAHEAD;
+  unsigned ids[LOOKAHEAD_MAX], masks[LOOKAHEAD_MAX], pressure[7] = {0};
+  unsigned look = (s->opt_flags & (AIR_E2K_OPT_SCHED_L1 | AIR_E2K_OPT_SCHED_L2))
+                  ? LOOKAHEAD_MAX : LOOKAHEAD_BASE;
+  unsigned n = s->size < look ? s->size : look;
   for (unsigned j = 0; j < n; j++) {
     ids[j] = pop(s);
     masks[j] = available(s, ids[j]);
@@ -442,7 +481,7 @@ static unsigned fill(Scheduler *s, AirE2kPacket *p, unsigned used) {
     const AirE2kInsn *i = &s->g.insn[id];
     if (p->bundle.prepare && i->control == AIR_E2K_PREP_MOVTD) mask = 0;
     while (mask) {
-      unsigned ch = choose(node, mask, pressure);
+      unsigned ch = choose(s, node, i, mask, pressure);
       AirE2kBundle trial = p->bundle;
       if (place(&trial, i, ch)) {
         p->bundle = trial;
@@ -507,8 +546,52 @@ void air_e2k_schedule_dispose(AirE2kSchedule *s) {
   memset(s, 0, sizeof(*s));
 }
 
-int air_e2k_schedule(const AirE2kInsn *insn, unsigned n, unsigned iset,
-                     AirE2kSchedule *out) {
+static size_t schedule_bytes(const AirE2kSchedule *s) {
+  size_t total = 0;
+  for (unsigned i = 0; i < s->count; ++i)
+    total += air_e2k_pack(&s->packets[i].bundle, NULL, 0);
+  return total;
+}
+
+static int run_pass(Scheduler *s, unsigned pass) {
+  Graph *g = &s->g;
+  s->pass = pass;
+  s->size = 0;
+  s->cycle = 0;
+  s->issued = 0;
+  s->divider = 0;
+  s->capacity = 0;
+  s->result = (AirE2kSchedule){0};
+  memset(s->forbid, 0, sizeof(s->forbid));
+  memset(s->calendar, 0xff, sizeof(s->calendar));
+  for (unsigned id = g->n; id-- > 0;) {
+    Node *node = &g->node[id];
+    node->pending = node->init_pending;
+    node->earliest[0] = node->earliest[1] = 0;
+    node->next_ready = NONE;
+    if (!node->pending) enqueue(s, id);
+  }
+  while (s->issued < g->n) {
+    if (s->cycle >= 32 * g->n || !packet(s)) {
+      air_e2k_schedule_dispose(&s->result);
+      return 0;
+    }
+    s->cycle++;
+  }
+  /* A load in the next region may alias a final store. */
+  if (s->result.packets[s->result.count - 1].bundle.stores) {
+    AirE2kPacket pad = blank_packet(s->cycle++);
+    if (!emit(s, &pad)) {
+      air_e2k_schedule_dispose(&s->result);
+      return 0;
+    }
+  }
+  s->result.cycles = s->cycle;
+  return 1;
+}
+
+int air_e2k_schedule_ex(const AirE2kInsn *insn, unsigned n, unsigned iset,
+                        unsigned opt_flags, AirE2kSchedule *out) {
   if (!out || out->packets || iset < 3 || iset > 6 || (n && !insn) || n > UINT32_MAX / 32)
     return 0;
   if (!n) {
@@ -520,9 +603,9 @@ int air_e2k_schedule(const AirE2kInsn *insn, unsigned n, unsigned iset,
   g->insn = insn;
   g->n = n;
   g->iset = iset;
+  s.opt_flags = opt_flags;
   memset(g->last, 0xff, sizeof(g->last));
   memset(g->readers, 0xff, sizeof(g->readers));
-  memset(s.calendar, 0xff, sizeof(s.calendar));
   g->node = calloc(n, sizeof(Node));
   g->next_read = calloc(n, MAX_READS * sizeof(unsigned));
   s.heap = calloc(n, sizeof(unsigned));
@@ -531,24 +614,43 @@ int air_e2k_schedule(const AirE2kInsn *insn, unsigned n, unsigned iset,
     if (!build_node(g, id)) goto fail;
   for (unsigned id = n; id-- > 0;) {
     Node *node = &g->node[id];
+    node->init_pending = node->pending;
     for (unsigned j = node->head; j != NONE; j = g->edges[j].next) {
       const Edge *edge = &g->edges[j];
       unsigned h = edge->own + g->node[edge->to].height;
       if (node->height < h) node->height = h;
     }
-    if (!node->pending) enqueue(&s, id);
   }
-  while (s.issued < n) {
-    if (s.cycle >= 32 * n || !packet(&s)) goto fail;
-    s.cycle++;
+  unsigned npasses = ((opt_flags & AIR_E2K_OPT_SCHED_L2) && n >= 6) ? 3u : 1u;
+  AirE2kSchedule best = {0};
+  size_t best_bytes = SIZE_MAX;
+  for (unsigned pass = 0; pass < npasses; ++pass) {
+    if (!run_pass(&s, pass)) {
+      air_e2k_schedule_dispose(&best);
+      goto fail;
+    }
+    if (pass == 0) {
+      best = s.result;
+      if (npasses > 1) best_bytes = schedule_bytes(&best);
+    } else {
+      int wins = s.result.cycles < best.cycles ||
+                 (s.result.cycles == best.cycles && s.result.count < best.count);
+      size_t cand_bytes = 0;
+      if (!wins && s.result.cycles == best.cycles && s.result.count == best.count) {
+        cand_bytes = schedule_bytes(&s.result);
+        wins = cand_bytes < best_bytes;
+      }
+      if (wins) {
+        air_e2k_schedule_dispose(&best);
+        best = s.result;
+        best_bytes = cand_bytes ? cand_bytes : schedule_bytes(&best);
+      } else {
+        air_e2k_schedule_dispose(&s.result);
+      }
+    }
+    s.result = (AirE2kSchedule){0};
   }
-  /* A load in the next region may alias a final store. */
-  if (s.result.packets[s.result.count - 1].bundle.stores) {
-    AirE2kPacket pad = blank_packet(s.cycle++);
-    if (!emit(&s, &pad)) goto fail;
-  }
-  s.result.cycles = s.cycle;
-  *out = s.result;
+  *out = best;
   free(s.heap);
   free(g->next_read);
   free(g->node);
@@ -562,4 +664,9 @@ fail:
   free(g->node);
   free(g->edges);
   return 0;
+}
+
+int air_e2k_schedule(const AirE2kInsn *insn, unsigned n, unsigned iset,
+                     AirE2kSchedule *out) {
+  return air_e2k_schedule_ex(insn, n, iset, 0, out);
 }

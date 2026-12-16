@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "air/e2k.h"
 #include "../src/e2k_sched.h"
 
 #define R air_e2k_r
@@ -118,6 +119,22 @@ static void width_and_literals(void) {
   s = run(fp6, 6, 3);
   assert(s.count == 2 && s.cycles == 2);
   air_e2k_schedule_dispose(&s);
+
+  /* Multi-pass L2 scheduler must never produce more cycles than baseline L0. */
+  AirE2kInsn mix[18];
+  for (unsigned j = 0; j < 6; j++) {
+    mix[3*j + 0] = OP(LDD, R(16 + j), R(0), IMM(j * 8));
+    mix[3*j + 1] = OP(ADDD, R(24 + j), R(16 + j), IMM(UINT64_C(0x123456789abcdef0) + j));
+    mix[3*j + 2] = OP(STD, R(24 + j), R(1), IMM(j * 8));
+  }
+  AirE2kSchedule s0 = {0}, s2 = {0};
+  assert(air_e2k_schedule_ex(mix, 18, 5, 0, &s0));
+  assert(air_e2k_schedule_ex(mix, 18, 5, AIR_E2K_OPT_SCHED_L1 | AIR_E2K_OPT_SCHED_L2, &s2));
+  check(mix, 18, 5, &s0);
+  check(mix, 18, 5, &s2);
+  assert(s2.cycles <= s0.cycles);
+  air_e2k_schedule_dispose(&s0);
+  air_e2k_schedule_dispose(&s2);
 }
 
 static void inputs_and_timing(void) {

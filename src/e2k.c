@@ -15,7 +15,7 @@
 
 /* Bound the scheduling graph on giant source blocks. A split is an order
  * barrier, never a new guest block or an additional register window. */
-enum { REGION = 192, GPR_LIMIT = 100, NO_REG = AIR_E2K_INVALID };
+enum { REGION_BASE = 192, REGION = 512, GPR_LIMIT = 100, NO_REG = AIR_E2K_INVALID };
 
 typedef enum { FIX_BRANCH, FIX_LABEL } FixKind;
 typedef struct { FixKind kind; unsigned site, base, target; } Fix;
@@ -31,7 +31,7 @@ typedef struct {
   /* Offsets from the new guest SP. The logical frame (addressable by
    * AIR_FRAME_ADDR) must not overlap the private linkage or spill slots. */
   unsigned spill, saves, vars, homes, logical, frame_size, incoming;
-  unsigned first, high, limit, iset;
+  unsigned first, high, limit, iset, region_cap;
   unsigned scratch_idx, spill_greg_mask, promoted_vars;
 
   AirE2kInsn region[REGION];
@@ -196,7 +196,7 @@ static int literal_site(Emitter *e, const Reference *r, unsigned site) {
 static int flush(Emitter *e) {
   if (e->reason || !e->n) return !e->reason;
   AirE2kSchedule s = {0};
-  if (!air_e2k_schedule(e->region, e->n, e->iset, &s))
+  if (!air_e2k_schedule_ex(e->region, e->n, e->iset, e->f->e2k_opt_flags, &s))
     return reject(e, "invalid or unschedulable e2k operation");
   int ok = 1;
   for (unsigned i = 0; i < s.count && ok; ++i) {
@@ -243,7 +243,7 @@ static int flush(Emitter *e) {
 }
 
 static void issue(Emitter *e, AirE2kInsn i) {
-  if (e->reason || (e->n == REGION && !flush(e))) return;
+  if (e->reason || (e->n == e->region_cap && !flush(e))) return;
   if (i.op == AIR_E2K_RRD_IP) e->refs[e->n].kind = REF_DATA;
   e->region[e->n++] = i;
 }
@@ -571,7 +571,7 @@ static int end_branch(Emitter *e, unsigned target, unsigned condition) {
   /* Give the hardware a prefetch lead when there is useful work to
    * overlap. A short region is smaller with the instant transfer. */
   e->branch_site = UINT_MAX;
-  if (e->n >= 5 && e->n <= REGION - 2) {
+  if (e->n >= 5 && e->n <= e->region_cap - 2) {
     control(e, AIR_E2K_PREP_DISP, 2, IMM(0), 0);
     control(e, AIR_E2K_CT, 2, IMM(0), condition);
   } else {
@@ -1110,7 +1110,7 @@ static int packed_memory(Emitter *e, const AirValue *v, unsigned d) {
   }
   /* At most three reloads and three immediate moves, ten operations and
    * one scalar move. Keep all QP dependencies in one scheduling graph. */
-  if (e->n > REGION-17 && !flush(e)) return 0;
+  if (e->n > e->region_cap-17 && !flush(e)) return 0;
   unsigned a = force(e,read_value(e,v->a,X),X);
   unsigned b = force(e,read_value(e,v->b,Y),Y);
   unsigned c = force(e,read_value(e,v->c,Z),Z);
@@ -1509,6 +1509,7 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                     AirCompileError *error) {
 #endif
   Emitter e = {.f=f, .iset=(f->e2k_opt_flags & AIR_E2K_OPT_V5_PIPES) ? 5u : 3u,
+               .region_cap=(f->e2k_opt_flags & AIR_E2K_OPT_SCHED_L2) ? REGION : REGION_BASE,
                .relocatable=relocs != NULL};
 #if AIR_EXPERIMENTAL_E2K_PACKED
   if (f->target_features & AIR_FEATURE_E2K_QP) e.iset = 5;
