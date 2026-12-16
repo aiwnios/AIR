@@ -236,6 +236,8 @@ typedef struct {
   struct AirE2kStats *e2k_stats;
   /* Optional borrowed map for materialized e2k block entries (air/e2k.h). */
   struct AirE2kBlockMap *e2k_blocks;
+  /* Bitmask of AIR_E2K_OPT_* backend optimization switches (air/e2k.h). */
+  uint32_t e2k_opt_flags;
 #if AIR_EXPERIMENTAL_E2K_SSA
   /* Experimental AIR_E2K_SSA_* policy. Never an ownership assertion. */
   uint8_t e2k_ssa_flags;

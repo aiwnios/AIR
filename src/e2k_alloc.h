@@ -35,5 +35,7 @@ typedef struct {
  * mutable AirVars are separate from this block-local SSA pool. */
 int air_e2k_allocate(const AirFunction *f, AirAllocation *a, unsigned first,
                      unsigned limit, AirE2kPlan *plan);
+int air_e2k_allocate_ex(const AirFunction *f, AirAllocation *a, unsigned first,
+                        unsigned limit, unsigned opt_flags, AirE2kPlan *plan);
 const AirE2kCallLive *air_e2k_call_live(const AirE2kPlan *plan, unsigned at);
 void air_e2k_plan_dispose(AirE2kPlan *plan);

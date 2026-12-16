@@ -31,7 +31,7 @@ typedef struct {
   /* Offsets from the new guest SP. The logical frame (addressable by
    * AIR_FRAME_ADDR) must not overlap the private linkage or spill slots. */
   unsigned spill, saves, vars, homes, logical, frame_size, incoming;
-  unsigned first, high, iset;
+  unsigned first, high, limit, iset;
 
   AirE2kInsn region[REGION];
   Reference refs[REGION];
@@ -373,7 +373,12 @@ static int plan_frame(Emitter *e) {
     }
 #endif
   }
-  if (!air_e2k_allocate(f, &e->a, e->first, GPR_LIMIT, &e->plan))
+  e->limit = (f->e2k_opt_flags & AIR_E2K_OPT_ALLOC_RR) ? AIR_E2K_GPRS : GPR_LIMIT;
+#if AIR_E2K_LINK_BYPASS
+  /* Legacy r24/r25 bypass remaps relative to GPR_LIMIT. */
+  if (e->limit > GPR_LIMIT) e->limit = GPR_LIMIT;
+#endif
+  if (!air_e2k_allocate_ex(f, &e->a, e->first, e->limit, f->e2k_opt_flags, &e->plan))
     return reject(e, "e2k register allocation failed");
   e->incoming = e->plan.ncalls ? saved : 0;
   e->high = e->plan.high;
@@ -385,7 +390,7 @@ static int plan_frame(Emitter *e) {
     /* A leaf can keep mutable state in the unused end of its own pool.
      * Across a call variables have stable homes, separate from SSA spills. */
     for (unsigned i = 0; i < f->nvars; ++i) {
-      if (!e->plan.ncalls && e->high < GPR_LIMIT) e->a.var_reg[i] = (int)e->high++;
+      if (!e->plan.ncalls && e->high < e->limit) e->a.var_reg[i] = (int)e->high++;
       else e->a.var_slot[i] = (int)e->a.var_slots++;
     }
   }

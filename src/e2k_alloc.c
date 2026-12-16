@@ -1,4 +1,5 @@
 #include "e2k_alloc.h"
+#include "air/e2k.h"
 
 void air_e2k_plan_dispose(AirE2kPlan *p) {
   if (!p) return;
@@ -63,12 +64,21 @@ static int better(unsigned i, unsigned j, const unsigned *score,
   return x > y || (x == y && last[i] < last[j]);
 }
 
+/* Pick a free GPR. Legacy mode greedily reuses the lowest free lane,
+ * which creates back-to-back WAW/WAR anti-dependencies in straight-line
+ * VLIW regions. With AIR_E2K_OPT_ALLOC_RR, pick the least-recently-freed
+ * register and allow a small anti-dependency cushion (free in our single-
+ * window jump ABI) before recycling a lane that just died. */
 static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
-                        unsigned limit, unsigned *score, const unsigned *prefix) {
+                        unsigned limit, unsigned opt_flags, unsigned ncalls,
+                        unsigned *score, const unsigned *prefix) {
   unsigned owner[AIR_E2K_GPRS];
+  const int rr = !!(opt_flags & AIR_E2K_OPT_ALLOC_RR);
+  const unsigned cushion = ncalls ? 16u : 24u;
+  const unsigned soft_high = first + cushion < limit ? first + cushion : limit;
   for (unsigned k = 0; k < f->nb; ++k) {
     const AirBlock *b = &f->block[k];
-    unsigned high = first;
+    unsigned high = first, cursor = first;
     for (unsigned i = b->start; i < b->end; ++i) {
       a->reg[i] = a->spill[i] = -1;
       if (a->last[i] <= i + 1 || f->v[i].op == AIR_IMM || first == limit)
@@ -81,8 +91,34 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
       benefit -= 3 * crossed;
       score[i] = benefit > UINT32_MAX ? UINT32_MAX : (unsigned)benefit;
 
-      unsigned r = first;
-      while (r < high && a->last[owner[r]] > i + 1) ++r;
+      unsigned r = limit;
+      if (rr) {
+        unsigned best = limit, best_dead = UINT32_MAX;
+        unsigned span = high - first;
+        for (unsigned step = 0; step < span; ++step) {
+          unsigned cand = first + (cursor - first + step) % span;
+          unsigned dead = a->last[owner[cand]];
+          if (dead <= i + 1 && dead < best_dead) {
+            best = cand;
+            best_dead = dead;
+          }
+        }
+        /* Prefer a fresh lane within soft_high if the oldest free lane died
+         * fewer than 6 IR ops ago (keeps multi-cycle chains independent). */
+        if (best != limit && (i + 1 >= best_dead + 6 || high >= soft_high)) {
+          r = best;
+        } else if (high < limit) {
+          r = high++;
+        } else if (best != limit) {
+          r = best;
+        }
+        if (r < limit && high > first)
+          cursor = first + (r - first + 1) % (high - first);
+      } else {
+        r = first;
+        while (r < high && a->last[owner[r]] > i + 1) ++r;
+        if (r == high && r < limit) ++high;
+      }
       if (r == limit) {
         unsigned victim = first;
         for (unsigned t = first + 1; t < limit; ++t)
@@ -90,7 +126,7 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
         if (!better(i, owner[victim], score, a->last)) continue;
         r = victim;
         a->reg[owner[r]] = -1;
-      } else if (r == high) ++high;
+      }
       owner[r] = i;
       a->reg[i] = (int)r;
     }
@@ -152,8 +188,8 @@ static int color_slots(const AirFunction *f, AirAllocation *a, unsigned first,
   return ci == p->ncalls;
 }
 
-int air_e2k_allocate(const AirFunction *f, AirAllocation *a, unsigned first,
-                     unsigned limit, AirE2kPlan *p) {
+int air_e2k_allocate_ex(const AirFunction *f, AirAllocation *a, unsigned first,
+                        unsigned limit, unsigned opt_flags, AirE2kPlan *p) {
   if (!f || !a || !p || p->calls || first > limit || limit > AIR_E2K_GPRS ||
       f->npins || f->nasms || a->cap < f->nv || f->nv > AIR_MAX_VALUES ||
       (f->nv && (!a->last || !a->reg || !a->spill))) return 0;
@@ -169,7 +205,7 @@ int air_e2k_allocate(const AirFunction *f, AirAllocation *a, unsigned first,
       return 0;
     }
   }
-  assign_gprs(f, a, first, limit, work, prefix);
+  assign_gprs(f, a, first, limit, opt_flags, plan.ncalls, work, prefix);
   int ok = color_slots(f, a, first, &plan, prefix, work);
   free(work);
   if (!ok) {
@@ -178,4 +214,9 @@ int air_e2k_allocate(const AirFunction *f, AirAllocation *a, unsigned first,
   }
   *p = plan;
   return 1;
+}
+
+int air_e2k_allocate(const AirFunction *f, AirAllocation *a, unsigned first,
+                     unsigned limit, AirE2kPlan *p) {
+  return air_e2k_allocate_ex(f, a, first, limit, 0, p);
 }

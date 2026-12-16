@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "air/air.h"
+#include "air/e2k.h"
 #include "../src/e2k_alloc.h"
 
 #define ARG(n) {.op=AIR_ARG,.type=AIR_I64,.imm=(n)}
@@ -181,10 +182,36 @@ static void stress(void) {
     AirE2kPlan p = {0};
     init(&f,&a);
     unsigned first = rnd() % 155, limit = first + rnd() % 32;
-    assert(air_e2k_allocate(&f,&a,first,limit,&p));
+    unsigned flags = (trial & 1) ? AIR_E2K_OPT_ALLOC_RR : 0;
+    assert(air_e2k_allocate_ex(&f,&a,first,limit,flags,&p));
     verify(&f,&a,&p,first,limit);
     release(&a,&p);
   }
+}
+
+static void round_robin(void) {
+  /* Sequential short-lived temporaries should receive distinct GPRs under
+   * AIR_E2K_OPT_ALLOC_RR instead of colliding on r16, avoiding WAW/WAR. */
+  AirValue v[24];
+  v[0] = (AirValue)ARG(0);
+  v[1] = (AirValue)ARG(1);
+  for (unsigned i = 2; i < 22; i += 2) {
+    v[i] = (AirValue)ADD(0, 1);
+    v[i + 1] = (AirValue){.op=AIR_STORE,.a=0,.b=i,.aux=8};
+  }
+  v[22] = (AirValue)ADD(0, 1);
+  v[23] = (AirValue)ADD(22, 1);
+  AirBlock b = {.end=24,.exit=AIR_RET,.result=23};
+  AirFunction f = {.v=v,.nv=24,.block=&b,.nb=1,.argc=2};
+  AirAllocation a = {0};
+  AirE2kPlan p = {0};
+  init(&f,&a);
+  assert(air_e2k_allocate_ex(&f,&a,16,192,AIR_E2K_OPT_ALLOC_RR,&p));
+  verify(&f,&a,&p,16,192);
+  /* Consecutive independent definitions must not reuse the same GPR. */
+  for (unsigned i = 2; i < 12; i += 2)
+    assert(a.reg[i] != a.reg[i + 2]);
+  release(&a,&p);
 }
 
 int main(void) {
@@ -199,6 +226,7 @@ int main(void) {
   air_e2k_plan_dispose(&p);
   pressure();
   banks();
+  round_robin();
   stress();
   puts("E2K_ALLOC_PASS 400 randomized multiblock functions, pressure and based-bank cases");
 }

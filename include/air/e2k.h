@@ -10,6 +10,19 @@
 #define AIR_EXPERIMENTAL_E2K_PACKED 0
 #endif
 
+/* Opt-in E2K backend optimization flags (AirFunction.e2k_opt_flags).
+ * Zero retains legacy stock behavior. Individual bits can be toggled
+ * independently from c/e2kconfig.h or runtime environment overrides. */
+enum {
+  AIR_E2K_OPT_ALLOC_RR    = 1u << 0, /* Anti-dep RR GPR allocation + 192-GPR pool */
+  AIR_E2K_OPT_GREG_SPILL  = 1u << 1, /* Local-global %g18..%g31 scratch/spill + hot AirVars */
+  AIR_E2K_OPT_V5_PIPES    = 1u << 2, /* E8C2 v5 6-wide FP, v5 timings, compound ops */
+  AIR_E2K_OPT_SCHED_L1    = 1u << 3, /* Resource-aware LTS/CDS/cluster VLIW scheduler */
+  AIR_E2K_OPT_SCHED_L2    = 1u << 4, /* Multi-pass best-of-K scheduler + wider REGION */
+  AIR_E2K_OPT_IFCONV      = 1u << 5, /* Predicated if-conversion + safe ,sm + pred rotation */
+  AIR_E2K_OPT_IPD_POLICY  = 1u << 6  /* Cycle-lead DISP+CT + smart SS.ipd prefetch control */
+};
+
 /* Optional caller-owned output for AIR_TARGET_E2K. Supply at least f->nb
  * entries and keep both the map and its buffer alive through compilation.
  * On success offsets[k] is the byte offset of original AIR block k, relative
