@@ -137,6 +137,9 @@ typedef struct {
 /* Optional ISA features promised by the target, never inferred from the
  * compiler host. AVX2 includes OS support for saving the YMM state. */
 enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u };
+#if AIR_EXPERIMENTAL_E2K_SSA
+enum { AIR_E2K_SSA_FRAME = 1u };
+#endif
 
 /* Cover a comparison with whole vector reads. The last vector may overlap
  * its predecessor; repeated bits do not affect OR-of-differences. */
@@ -200,4 +203,8 @@ typedef struct {
   struct AirE2kStats *e2k_stats;
   /* Optional borrowed map for materialized e2k block entries (air/e2k.h). */
   struct AirE2kBlockMap *e2k_blocks;
+#if AIR_EXPERIMENTAL_E2K_SSA
+  /* Experimental AIR_E2K_SSA_* policy. Never an ownership assertion. */
+  uint8_t e2k_ssa_flags;
+#endif
 } AirFunction;

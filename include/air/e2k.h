@@ -31,6 +31,11 @@ typedef struct {
  * other targets leave it untouched. Do not share a writable sink between
  * concurrent compilations. Enabling this emits no extra guest instructions. */
 typedef struct AirE2kStats {
+#if AIR_EXPERIMENTAL_E2K_SSA
+  /* Rewritten input AIR, before ordinary scheduling/allocation. */
+  uint32_t ssa_slots, ssa_merge_live_ins;
+  uint32_t ssa_loads, ssa_stores, ssa_dead_stores;
+#endif
   uint32_t code_bytes, padding_bytes;
   uint32_t packet_count, padding_packets;
   uint32_t alu_slots, nop_cycles;

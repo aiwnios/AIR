@@ -3,9 +3,14 @@
 set(_AIR_E2K_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../src")
 option(AIR_E2K_PROFILE "Count bridge calls and nested native entry depths" OFF)
 option(AIR_E2K_LINK_BYPASS "Enable experimental E2K guest link bypass" OFF)
+option(AIR_EXPERIMENTAL_E2K_SSA "Build bounded experimental E2K frame SSA" OFF)
 
 # Runtime, emitter, and assembler agree on the guest register and frame ABI.
 function(air_apply_e2k_options target)
+  # AirFunction and AirE2kStats cross the library/embedding boundary.
+  if(AIR_EXPERIMENTAL_E2K_SSA)
+    target_compile_definitions(${target} PUBLIC AIR_EXPERIMENTAL_E2K_SSA=1)
+  endif()
   foreach(flag IN ITEMS AIR_E2K_PROFILE AIR_E2K_LINK_BYPASS)
     if(${flag})
       target_compile_definitions(${target} PRIVATE "${flag}=1")

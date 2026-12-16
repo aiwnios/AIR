@@ -6,6 +6,9 @@
 #include "e2k_alloc.h"
 #include "e2k_bridge.h"
 #include "e2k_sched.h"
+#if AIR_EXPERIMENTAL_E2K_SSA
+#include "e2k_ssa.h"
+#endif
 
 /* Bound the scheduling graph on giant source blocks. A split is an order
  * barrier, never a new guest block or an additional register window. */
@@ -1224,6 +1227,19 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
   Emitter e = {.f=f, .iset=3, .relocatable=relocs != NULL};
   if (f->e2k_blocks && (!f->e2k_blocks->offsets || f->e2k_blocks->capacity < f->nb))
     return air_compile_fail(error, "invalid e2k block map capacity", 0);
+#if AIR_EXPERIMENTAL_E2K_SSA
+  E2kSsaCopy *ssa = NULL;
+  if (f->is_aot && (f->e2k_ssa_flags & AIR_E2K_SSA_FRAME))
+    ssa = e2k_ssa_copy(f);
+  if (ssa) {
+    e.f = &ssa->f;
+    e.stats.ssa_slots = ssa->slots;
+    e.stats.ssa_merge_live_ins = ssa->merge_live_ins;
+    e.stats.ssa_loads = ssa->loads;
+    e.stats.ssa_stores = ssa->stores;
+    e.stats.ssa_dead_stores = ssa->dead_stores;
+  }
+#endif
   int ok = generate(&e);
   if (ok && f->e2k_blocks) ok = publish_blocks(&e);
   if (ok && f->e2k_stats) {
@@ -1241,6 +1257,9 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
   air_e2k_plan_dispose(&e.plan);
   free(e.block);
   free(e.fix);
+#if AIR_EXPERIMENTAL_E2K_SSA
+  free(ssa);
+#endif
   if (!ok) {
     free(e.code);
     free(e.relocs.items);
