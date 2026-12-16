@@ -63,7 +63,8 @@ typedef enum {
   AIR_E2K_CMPBESB, AIR_E2K_CMPBEDB, AIR_E2K_CMPLSB, AIR_E2K_CMPLDB,
   AIR_E2K_CMPLESB, AIR_E2K_CMPLEDB, AIR_E2K_CMPANDESB, AIR_E2K_CMPANDEDB,
   AIR_E2K_FADDS, AIR_E2K_FADDD, AIR_E2K_FSUBS, AIR_E2K_FSUBD,
-  AIR_E2K_FMULS, AIR_E2K_FMULD, AIR_E2K_FDIVS, AIR_E2K_FDIVD,
+  AIR_E2K_FMULS, AIR_E2K_FMULD, AIR_E2K_FMINS, AIR_E2K_FMIND,
+  AIR_E2K_FMAXS, AIR_E2K_FMAXD, AIR_E2K_FDIVS, AIR_E2K_FDIVD,
   AIR_E2K_FSQRTS, AIR_E2K_FSQRTID, AIR_E2K_FSQRTTD,
   AIR_E2K_FCMPEQSB, AIR_E2K_FCMPEQDB, AIR_E2K_FCMPNEQSB, AIR_E2K_FCMPNEQDB,
   AIR_E2K_FCMPLTSB, AIR_E2K_FCMPLTDB, AIR_E2K_FCMPLESB, AIR_E2K_FCMPLEDB,
@@ -90,18 +91,20 @@ typedef struct {
   uint8_t conditions[6];
   uint8_t channels, ales, loads, stores, wide, reloc;
   uint8_t merges, based, prepare, flags, nops;
-#if AIR_EXPERIMENTAL_E2K_PACKED
-  uint8_t qp_ales;
-#endif
+  uint8_t ales_02c0; /* Channels needing 0x02c0 ALES (v4+ ALC2/5 FP, v5 QP). */
 } AirE2kBundle;
 
 unsigned air_e2k_channels(AirE2kOpcode op);
+/* v4+/v5 (E8C2) widens FADD/FSUB/FMUL to all 6 channels (0x3f). */
+unsigned air_e2k_channels_iset(AirE2kOpcode op, unsigned iset);
 /* Channel 0..5. For stores dst is the data register. For compares dst is
  * a predicate number. Unary instructions require src1=0, their operand
  * in src2. RRD_IP additionally requires src2=air_e2k_imm(0). */
 int air_e2k_add(AirE2kBundle *b, unsigned channel, AirE2kOpcode op, unsigned dst,
                 unsigned src1, AirE2kOperand src2);
 int air_e2k_predicate(AirE2kBundle *b, unsigned channel, unsigned pred, unsigned invert);
+/* Mark an already-placed non-store, non-movtd ALS operation speculative (,sm). */
+int air_e2k_speculative(AirE2kBundle *b, unsigned channel);
 /* If the predicate is true take src2, else src1. */
 int air_e2k_merge(AirE2kBundle *b, unsigned channel, AirE2kOpcode op, unsigned dst,
                   unsigned src1, AirE2kOperand src2, unsigned pred, unsigned invert);

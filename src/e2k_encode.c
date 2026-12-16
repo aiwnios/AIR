@@ -37,8 +37,18 @@ static int isreg(uint64_t x) {
   return x < 0xc0 || (x >= 0xe0 && x <= 0xff);
 }
 
+static int v4_wide_fp(AirE2kOpcode op) {
+  return op >= AIR_E2K_FADDS && op <= AIR_E2K_FMULD;
+}
+
 unsigned air_e2k_channels(AirE2kOpcode op) {
   return (unsigned)op < AIR_E2K_OPCODE_COUNT ? ops[op].channels : 0;
+}
+
+unsigned air_e2k_channels_iset(AirE2kOpcode op, unsigned iset) {
+  if ((unsigned)op >= AIR_E2K_OPCODE_COUNT) return 0;
+  if (iset >= 4 && v4_wide_fp(op)) return 0x3fu;
+  return ops[op].channels;
 }
 
 /* Signed literals are sign extended even for unsigned arithmetic. Express
@@ -122,9 +132,7 @@ static int layout(const AirE2kBundle *b, Layout *l) {
   l->ncds = pack_conditions(b, l->cds);
   l->middle = 1 + !!(b->flags & WITH_SS) + pop6(b->channels)
                 + !!(b->flags & WITH_CS0) + !!(b->flags & HAS_CS1);
-#if AIR_EXPERIMENTAL_E2K_PACKED
-  if (b->qp_ales & 0x24u) ++l->middle; /* Explicit ALES2/5 before CS1. */
-#endif
+  if (b->ales_02c0 & 0x24u) ++l->middle; /* Explicit ALES2/5 before CS1. */
   /* ALES2 and ALES5 are implicit at the default extension value. */
   unsigned nhalf = pop6(b->ales & 0x1bu);
   unsigned raw = l->middle + (nhalf + 1)/2 + l->nlit + l->ncds;
@@ -135,19 +143,18 @@ static int layout(const AirE2kBundle *b, Layout *l) {
 static int accept(AirE2kBundle *b, const AirE2kBundle *trial) {
   Layout l;
   /* At most 10 front words + 2 ALES + 3 CDS + setwd fit by
-   * construction. Only other literals can overflow that budget. */
-  if ((trial->wide
-#if AIR_EXPERIMENTAL_E2K_PACKED
-       || (trial->qp_ales & 0x24u)
-#endif
-      ) && !layout(trial, &l)) return 0;
+   * construction. Only other literals or explicit ALES2/5 can overflow. */
+  if ((trial->wide || (trial->ales_02c0 & 0x24u)) && !layout(trial, &l)) return 0;
   *b = *trial;
   return 1;
 }
 
 static int add_op(AirE2kBundle *b, unsigned ch, AirE2kOpcode op, unsigned dst,
                   unsigned a, AirE2kOperand x, unsigned merge, unsigned ctpr) {
-  if (ch >= 6 || !(air_e2k_channels(op) & (1u << ch))) return 0;
+  if (ch >= 6) return 0;
+  unsigned legal = air_e2k_channels(op);
+  int fp25 = v4_wide_fp(op) && (ch == 2 || ch == 5);
+  if (!fp25 && !(legal & (1u << ch))) return 0;
   const Op *o = &ops[op];
   unsigned bit = 1u << ch;
   if (b->channels & bit || x.kind > 2 || a > 255 || dst > 255) return 0;
@@ -213,9 +220,10 @@ static int add_op(AirE2kBundle *b, unsigned ch, AirE2kOpcode op, unsigned dst,
   t.channels |= bit;
   if (o->flags & LOAD) t.loads |= bit;
   if (o->flags & STORE) t.stores |= bit;
-  if (o->flags & EXT) t.ales |= bit;
+  if ((o->flags & EXT) || fp25) t.ales |= bit;
+  if (fp25) t.ales_02c0 |= bit;
 #if AIR_EXPERIMENTAL_E2K_PACKED
-  if (o->flags & QP) t.qp_ales |= bit;
+  if (o->flags & QP) t.ales_02c0 |= bit;
 #endif
   t.als[ch] = (uint32_t)o->opcode << 24 | a << 16 | src << 8 | dst;
   return accept(b, &t);
@@ -233,6 +241,14 @@ int air_e2k_predicate(AirE2kBundle *b, unsigned ch, unsigned pred, unsigned inve
   AirE2kBundle t = *b;
   t.conditions[ch] = (uint8_t)cond;
   return accept(b, &t);
+}
+
+int air_e2k_speculative(AirE2kBundle *b, unsigned ch) {
+  unsigned bit = 1u << ch;
+  if (ch >= 6 || !(b->channels & bit) || (b->stores & bit) ||
+      (ch == 0 && (b->flags & WITH_MOVTD))) return 0;
+  b->als[ch] |= 0x80000000u;
+  return 1;
 }
 
 int air_e2k_merge(AirE2kBundle *b, unsigned ch, AirE2kOpcode op, unsigned dst,
@@ -398,30 +414,25 @@ size_t air_e2k_pack(const AirE2kBundle *b, uint8_t *out, size_t capacity) {
     if (b->channels & (1u << i))
       put32(out + 4*pos++, b->als[i] | (uint32_t)l.codes[i] << 8);
   if (b->flags & WITH_CS0) put32(out + 4*pos++, b->cs0);
-#if AIR_EXPERIMENTAL_E2K_PACKED
-  if (b->qp_ales & 0x24u) {
-    uint32_t hi = (b->qp_ales & 4u) ? QP_ALES : DEFAULT_ALES;
-    uint32_t lo = (b->qp_ales & 32u) ? QP_ALES : DEFAULT_ALES;
+  if (b->ales_02c0 & 0x24u) {
+    uint32_t hi = (b->ales_02c0 & 4u) ? QP_ALES : DEFAULT_ALES;
+    uint32_t lo = (b->ales_02c0 & 32u) ? QP_ALES : DEFAULT_ALES;
     put32(out + 4*pos++, hi << 16 | lo);
   }
-#endif
   if (b->flags & HAS_CS1) put32(out + 4*pos++, b->cs1);
-#if AIR_EXPERIMENTAL_E2K_PACKED
-  if (b->qp_ales & 0x1bu) {
+  if (b->ales_02c0 & 0x1bu) {
     unsigned n = 0, pair = 0;
     for (unsigned ch = 0; ch < 6; ++ch) {
       if (!(b->ales & 0x1bu & (1u << ch))) continue;
-      unsigned v = (b->qp_ales & (1u << ch)) ? QP_ALES : DEFAULT_ALES;
+      unsigned v = (b->ales_02c0 & (1u << ch)) ? QP_ALES : DEFAULT_ALES;
       if (n++ & 1u) { put32(out + 4*pos++, pair | v); pair = 0; }
       else pair = v << 16;
     }
     if (n & 1u) put32(out + 4*pos++, pair);
-  } else
-#endif
-  {
-  unsigned halves = pop6(b->ales & 0x1bu);
-  for (unsigned i = 0; i < halves; i += 2)
-    put32(out + 4*pos++, DEFAULT_ALES << 16 | (i+1 < halves ? DEFAULT_ALES : 0));
+  } else {
+    unsigned halves = pop6(b->ales & 0x1bu);
+    for (unsigned i = 0; i < halves; i += 2)
+      put32(out + 4*pos++, DEFAULT_ALES << 16 | (i+1 < halves ? DEFAULT_ALES : 0));
   }
   /* CDS and LTS are addressed backwards. In particular a 64-bit literal
    * contains its high 32-bit word first, unlike 64-bit data in memory. */

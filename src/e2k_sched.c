@@ -107,9 +107,11 @@ static int place(AirE2kBundle *b, const AirE2kInsn *i, unsigned ch) {
   unsigned p = cond & 31, invert = (cond >> 5) & 1;
   switch (i->control) {
     case AIR_E2K_PREP_DISP:
-      return air_e2k_disp(b, i->dst, (int64_t)i->src2.value);
+      return air_e2k_disp(b, i->dst, (int64_t)i->src2.value) &&
+             (!i->ipd || air_e2k_ipd(b, (unsigned)(i->ipd - 1)));
     case AIR_E2K_PREP_MOVTD:
-      return air_e2k_movtd(b, i->dst, i->src2);
+      return air_e2k_movtd(b, i->dst, i->src2) &&
+             (!i->ipd || air_e2k_ipd(b, (unsigned)(i->ipd - 1)));
     case AIR_E2K_PREP_RETURN:
       return air_e2k_return(b);
     case AIR_E2K_CT:
@@ -118,9 +120,11 @@ static int place(AirE2kBundle *b, const AirE2kInsn *i, unsigned ch) {
       return air_e2k_ibranch(b, (int64_t)i->src2.value, cond);
     case AIR_E2K_ALS:
       if (merge_op(i->op))
-        return air_e2k_merge(b, ch, i->op, i->dst, i->src1, i->src2, p, invert);
+        return air_e2k_merge(b, ch, i->op, i->dst, i->src1, i->src2, p, invert) &&
+               (!i->speculative || air_e2k_speculative(b, ch));
       return air_e2k_add(b, ch, i->op, i->dst, i->src1, i->src2) &&
-             (!conditional(i) || air_e2k_predicate(b, ch, p, invert));
+             (!conditional(i) || air_e2k_predicate(b, ch, p, invert)) &&
+             (!i->speculative || air_e2k_speculative(b, ch));
   }
   return 0;
 }
@@ -185,7 +189,7 @@ static int data_edge(Graph *g, unsigned from, unsigned to, unsigned token, int s
     other = 6;
 #endif
   } else if (fp_pipe(op)) {
-    unsigned base = 4;
+    unsigned base = (op >= AIR_E2K_FMINS && op <= AIR_E2K_FMAXD) ? 2 : 4;
     if (divider(op))
       base = op == AIR_E2K_FDIVD || op == AIR_E2K_FSQRTTD ? 14 :
              op == AIR_E2K_FSQRTS ? 12 : 11;
@@ -236,7 +240,7 @@ static int build_node(Graph *g, unsigned id) {
       return 0;
     node->mask = PREP_MASK;
   } else {
-    node->mask = air_e2k_channels(i->op);
+    node->mask = air_e2k_channels_iset(i->op, g->iset);
     if (i->channels) node->mask &= i->channels;
     if (!node->mask || (i->channels & ~63u) ||
         (merge_op(i->op) && !conditional(i)) ||

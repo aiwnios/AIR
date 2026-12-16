@@ -414,6 +414,28 @@ static void invalid(void) {
   CHECK(air_e2k_pad(pad, sizeof(pad)));
   for (unsigned j = 0; j < sizeof(pad); ++j)
     CHECK(pad[j] == (j % 64 ? 0 : j == 256 ? 0x30 : 0x70));
+
+  /* MCST gas -mcpu=elbrus-8c2 -mptr64 v5 oracle checks: 6-wide FP (ALC2/5),
+   * fmax/fmin, and speculative mode (,sm). */
+  packet = (AirE2kBundle){0};
+  ADD(2, FADDD, R(3), R(1), S(2));
+  ADD(5, FADDD, R(6), R(4), S(5));
+  GOLD("faddd,2 %dr1,%dr2,%dr3; faddd,5 %dr4,%dr5,%dr6",
+       0x92400013, 0x31818283, 0x31848586, 0x02c002c0);
+  ADD(2, FMULD, R(3), R(1), S(2));
+  ADD(5, FMULD, R(6), R(4), S(5));
+  GOLD("fmuld,2 %dr1,%dr2,%dr3; fmuld,5 %dr4,%dr5,%dr6",
+       0x92400013, 0x39818283, 0x39848586, 0x02c002c0);
+  ADD(0, FMAXD, R(3), R(1), S(2));
+  ADD(3, FMIND, R(6), R(4), S(5));
+  GOLD("fmaxd,0 %dr1,%dr2,%dr3; fmind,3 %dr4,%dr5,%dr6",
+       0x24000012, 0x37818283, 0x35848586, 0x00000000);
+  ADD(0, ADDD, R(3), R(1), S(2));
+  CHECK(air_e2k_speculative(&packet, 0));
+  ADD(1, SUBD, R(6), R(4), S(5));
+  CHECK(air_e2k_speculative(&packet, 1));
+  GOLD("addd,0,sm %dr1,%dr2,%dr3; subd,1,sm %dr4,%dr5,%dr6",
+       0x0c000012, 0x91818283, 0x93848586, 0x00000000);
 #undef REJECT
 }
 

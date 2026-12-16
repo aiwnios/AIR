@@ -18,7 +18,7 @@
 
 /* Every input appears once in a real packet. Check emitted bytes and the
  * correspondence between the HS channel masks, index map and issue time. */
-static void check(const AirE2kInsn *insn, unsigned n, const AirE2kSchedule *s) {
+static void check(const AirE2kInsn *insn, unsigned n, unsigned iset, const AirE2kSchedule *s) {
   unsigned char *seen = calloc(n ? n : 1, 1);
   unsigned cycle = 0;
   assert(seen);
@@ -39,7 +39,7 @@ static void check(const AirE2kInsn *insn, unsigned n, const AirE2kSchedule *s) {
       if (i->control == AIR_E2K_PREP_MOVTD) assert(ch == 0);
       else {
         assert(i->control == AIR_E2K_ALS);
-        assert(air_e2k_channels(i->op) & (1u << ch));
+        assert(air_e2k_channels_iset(i->op, iset) & (1u << ch));
       }
       assert(!i->channels || i->channels & (1u << ch));
       channels |= 1u << ch;
@@ -64,7 +64,7 @@ static void check(const AirE2kInsn *insn, unsigned n, const AirE2kSchedule *s) {
 static AirE2kSchedule run(const AirE2kInsn *i, unsigned n, unsigned iset) {
   AirE2kSchedule s = {0};
   assert(air_e2k_schedule(i, n, iset, &s));
-  check(i, n, &s);
+  check(i, n, iset, &s);
   return s;
 }
 
@@ -106,6 +106,17 @@ static void width_and_literals(void) {
   for (unsigned j = 0; j < 6; j++) code[j].src2 = IMM(UINT64_C(0x8877665544332211));
   s = run(code, 6, 3);
   assert(s.count == 1);
+  air_e2k_schedule_dispose(&s);
+
+  /* E8C2 v5 issues 6 independent FP ops in one wide instruction (v3 takes 2). */
+  AirE2kInsn fp6[6];
+  for (unsigned j = 0; j < 6; j++)
+    fp6[j] = OP(FADDD, R(j), R(16 + j), REG(R(24 + j)));
+  s = run(fp6, 6, 5);
+  assert(s.count == 1 && s.cycles == 1 && s.packets[0].bundle.channels == 63);
+  air_e2k_schedule_dispose(&s);
+  s = run(fp6, 6, 3);
+  assert(s.count == 2 && s.cycles == 2);
   air_e2k_schedule_dispose(&s);
 }
 

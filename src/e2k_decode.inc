@@ -77,20 +77,22 @@ static int decode_als(uint64_t *out, unsigned ch, unsigned ales,
     attr |= ((out[AIR_E2K_DEC_CS1] >> shift[ch]) & 127) << AIR_E2K_D_MAS_SHIFT;
   }
   const char *name = NULL;
-  if (!ext || ales == DEFAULT_ALES
-#if AIR_EXPERIMENTAL_E2K_PACKED
-      || ales == QP_ALES
-#endif
-     ) {
+  if (!ext || ales == DEFAULT_ALES || ales == QP_ALES) {
     /* The channel, extension and operand format all disambiguate opcodes.
      * E.g. 0x21 is a compare OR muld. A mnemonic alone is not a decoder. */
     for (unsigned i = 0; i < AIR_E2K_OPCODE_COUNT; ++i) {
       const Op *o = ops + i;
-      if (code != o->opcode || !(o->channels & (1u << ch)) ||
-          !!(o->flags & EXT) != ext ||
+      int fp25 = v4_wide_fp((AirE2kOpcode)i) && (ch == 2 || ch == 5);
+      unsigned mask = fp25 ? 0x3fu : o->channels;
+      int want_ext = (o->flags & EXT) || fp25;
+      int want_02c0 = fp25
 #if AIR_EXPERIMENTAL_E2K_PACKED
-          !!(o->flags & QP) != (ext && ales == QP_ALES) ||
+                      || !!(o->flags & QP)
 #endif
+                      ;
+      if (code != o->opcode || !(mask & (1u << ch)) ||
+          want_ext != (int)ext ||
+          want_02c0 != (ext && ales == QP_ALES) ||
           ((o->flags & UNARY) && o->extra != a) ||
           ((o->flags & CMP) && o->extra != dst >> 5)) continue;
       if (i == AIR_E2K_RRD_IP) {
@@ -117,7 +119,7 @@ static int decode_als(uint64_t *out, unsigned ch, unsigned ales,
     }
   }
 #if !AIR_EXPERIMENTAL_E2K_PACKED
-  else if (ales == QP_ALES) {
+  if (!name && ales == QP_ALES) {
     /* These v5 QP forms occur in native helpers, not v3 AIR scalar code.
      * The QP high half aliases the same numbered scalar register. */
     if (code == 0x61 && (0x2d & (1u << ch))) {

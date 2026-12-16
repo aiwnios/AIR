@@ -1508,7 +1508,8 @@ static int compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
 int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                     AirCompileError *error) {
 #endif
-  Emitter e = {.f=f, .iset=3, .relocatable=relocs != NULL};
+  Emitter e = {.f=f, .iset=(f->e2k_opt_flags & AIR_E2K_OPT_V5_PIPES) ? 5u : 3u,
+               .relocatable=relocs != NULL};
 #if AIR_EXPERIMENTAL_E2K_PACKED
   if (f->target_features & AIR_FEATURE_E2K_QP) e.iset = 5;
 #endif

@@ -23,6 +23,8 @@ typedef struct {
   unsigned memory;          /* 0: ordinary; other: proven private memory partition */
   AirE2kControl control;
   unsigned channels;        /* zero: all legal; otherwise narrow ALC mask */
+  uint8_t speculative;      /* non-zero: emit ALS speculative mode (,sm) */
+  uint8_t ipd;              /* PREP_DISP/MOVTD: 0=default(no SS), 1..4=explicit ipd (ipd-1) */
 #if AIR_EXPERIMENTAL_E2K_UNROLL
   unsigned ordered_memory;  /* Preserve plain memory issue order in a cloned loop. */
 #endif

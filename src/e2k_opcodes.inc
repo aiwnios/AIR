@@ -27,6 +27,7 @@
   TEST(CMPE, cmpe, 0x20, 2), TEST(CMPB, cmpb, 0x20, 1), TEST(CMPBE, cmpbe, 0x20, 3),
   TEST(CMPL, cmpl, 0x20, 6), TEST(CMPLE, cmple, 0x20, 7), TEST(CMPANDE, cmpande, 0x22, 2),
   PAIR(FADD, fadd, 0x30, 0x1b, 0), PAIR(FSUB, fsub, 0x32, 0x1b, 0),
+  PAIR(FMIN, fmin, 0x34, 0x1b, 0), PAIR(FMAX, fmax, 0x36, 0x1b, 0),
   PAIR(FMUL, fmul, 0x38, 0x1b, 0), PAIR(FDIV, fdiv, 0x48, 0x20, EXT),
   ONE(FSQRTS, fsqrts, 0x4c, 0x20, EXT | NARROW, 0xc0),
   ONE(FSQRTID, fsqrtid, 0x4d, 0x20, EXT, 0xc0), OP(FSQRTTD, fsqrttd, 0x51, 0x20, EXT, 0),
