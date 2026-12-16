@@ -283,14 +283,17 @@ static void calls(void) {
   f.e2k_code_page_offset = 0xe80;
   Image parent = build(&f, NULL, 0);
   CHECK(parent.stats.call_sites == 1 && parent.stats.return_sites == 1);
-  CHECK(parent.stats.return_pc.stores == 1 && parent.stats.return_pc.loads == 1);
-  CHECK(parent.stats.caller_fp.stores == 1 && parent.stats.caller_fp.loads == 1);
+  /* Bypass includes the two predicated native-resume reloads, even if a
+   * particular guest-only execution leaves the predicate false. */
+  unsigned refills = AIR_E2K_LINK_BYPASS ? 1 : 0;
+  CHECK(parent.stats.return_pc.stores == 1 && parent.stats.return_pc.loads == 1 + refills);
+  CHECK(parent.stats.caller_fp.stores == 1 && parent.stats.caller_fp.loads == 1 + refills);
   CHECK(parent.stats.save_slots == 1 && parent.stats.caller_saves.stores == 1);
   CHECK(parent.stats.argument_homes.loads >= 1 && parent.stats.argument_homes.stores == 1);
   CHECK(parent.stats.outgoing_args.stores == 2);
   /* No ordinary memory references here: the disjoint categories must
    * explain the whole decoded memory trace. */
-  CHECK(parent.stats.memory.loads == 3 + parent.stats.argument_homes.loads);
+  CHECK(parent.stats.memory.loads == 3 + 3*refills + parent.stats.argument_homes.loads);
   CHECK(parent.stats.memory.stores == 6);
   expect(parent, 1, (int64_t[]){20}, 98);
   release(parent);
@@ -306,7 +309,7 @@ static void calls(void) {
   f.calls = (AirCall[]){{.nargs=1,.is_short=1}}; f.ncalls = 1;
   Image rec = build(&f, (uintptr_t[]){(uintptr_t)&self}, 1);
   self = (uintptr_t)rec.entry;
-  CHECK(rec.stats.return_sites == 2 && rec.stats.return_pc.loads == 2);
+  CHECK(rec.stats.return_sites == 2 && rec.stats.return_pc.loads == 2 + refills);
   CHECK(rec.stats.return_pc.stores == 1 && rec.stats.caller_fp.stores == 1);
   expect(rec, 1, (int64_t[]){10}, 3628800);
   expect(rec, 1, (int64_t[]){0}, 1);

@@ -216,7 +216,10 @@ check %dr12, %dr2, 29
 .quad .Lother_end
 .Lthread:
 .quad 51,52,0,0,0,0,0,.Lentry
-.zero 32
+.zero 40
+#if AIR_E2K_PROFILE
+.zero 56 /* absent sampling hook and six direct counters */
+#endif
 .Lpad:
 .zero 40
 .Lfresh:

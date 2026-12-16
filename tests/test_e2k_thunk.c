@@ -159,6 +159,20 @@ int main(void) {
   assert(poll_count == 3 && t->stop && !t->polling && !t->active);
   t->poll = NULL;
   t->stop = 0;
+  AirE2kTaskContext pad = {0};
+  int64_t dest = (uintptr_t)&pad;
+  assert(!invoke((void *)air_e2k_guest_task_save, 1, &dest, 0));
+  assert(pad.task == t->fs && pad.owner == t->owner && pad.guest.scope);
+  assert(pad.guest.pc == (uintptr_t)air_e2k_guest_leave);
+  assert(pad.guest.sp == pad.guest.stack_hi && !pad.guest.fp);
+#if AIR_E2K_PROFILE
+  const AirE2kProfile *p = &t->stats;
+  assert(p->entries == 14 && p->callbacks == 4 && p->active_peak == 2);
+  assert(p->ffi == 12 && p->depth[0] == 12 && !p->incomplete_walks);
+  assert(p->saves == 1 && p->task_saves == 1 && p->jumps == 1);
+  assert(p->transfers == 2 && p->propagated == 1 && !p->stale);
+  assert(p->polls == 3 && p->stops == 2);
+#endif
   assert(!munmap(base, page));
   puts("e2k generated thunks: int64, mixed F64, STK, void, callback, unwind, safepoint and stop passed");
   return 0;

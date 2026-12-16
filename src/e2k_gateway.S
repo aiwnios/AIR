@@ -10,6 +10,17 @@
 .ignore ld_st_style
 .ignore strict_delay
 
+#if AIR_E2K_PROFILE
+/* The owner is the only writer. These sites do not consume guest r5/r6.
+ * Leave a packet between the load and store, including on v3 machines. */
+.macro profile_count offset
+{ ldd,0 %dr10,AIR_E2K_E_THREAD,%dr6 }
+{ ldd,0 %dr6,\offset,%dr5 }
+{ addd,0 %dr5,1,%dr5 }
+{ std,2 %dr6,\offset,%dr5 }
+.endm
+#endif
+
 /* Keep this small group of indirect targets and the instruction after the
  * C call away from the vulnerable end-of-page banks (MCSTBug 146897). */
 .balign 4096
@@ -31,6 +42,9 @@ air_e2k_gateway:
   ldd,3 %dr10,AIR_E2K_E_WORDS+16,%dr2
   ldd,5 %dr10,AIR_E2K_E_WORDS+24,%dr3 }
 { movtd,0 %dr13,%ctpr1
+#if AIR_E2K_LINK_BYPASS
+  cmpedb,1 0,1,%pred31
+#endif
   ldd,2 %dr14,AIR_E2K_T_FS,%dg16
   ldd,3 %dr14,AIR_E2K_T_GS,%dg17 }
 { ldd,0 %dr10,AIR_E2K_E_WORDS+32,%dr4
@@ -57,17 +71,39 @@ air_e2k_native_call:
 .global air_e2k_native_thunk
 air_e2k_native_thunk:
 { setwd wsz=12,nfx=1,dbl=0
+#if !AIR_E2K_PROFILE
   movtd,0 %dr13,%ctpr1
+#endif
   cmpedb,1 %dr15,0,%pred1
   addd,3 0,0,%dr0
   std,2 %dr10,AIR_E2K_E_PC,%dr8
   std,5 %dr10,AIR_E2K_E_SP,%dr12 }
 { ldd,0 %dr10,AIR_E2K_E_THREAD,%dr14
   std,2 %dr10,AIR_E2K_E_FP,%dr11 }
+#if AIR_E2K_PROFILE
+/* Before the import, preserve its arguments below WBS=12. Sampling on
+ * return would miss non-returning imports and could read a retired stack.
+ * The bare assembler test has no C helper and passes a null hook. */
+{ setwd wsz=16,nfx=1,dbl=0
+  ldd,0 %dr14,AIR_E2K_T_SAMPLE,%dr2 }
+{ cmpedb,0 %dr2,0,%pred0 }
+{ ibranch .Lsample_done ? %pred0 }
+{ movtd,0 %dr2,%ctpr2
+  addd,1 0,%dr10,%dr24 }
+{ call %ctpr2,wbs=12 }
+.Lsample_done:
+{ setwd wsz=12,nfx=1,dbl=0
+  movtd,0 %dr13,%ctpr1
+  cmpedb,1 %dr15,0,%pred1
+  addd,3 0,0,%dr0 }
+#endif
 { call %ctpr1,wbs=8 }
 { movtd,1 %dr16,%dr0 ? %pred1
   ldd,0 %dr14,AIR_E2K_T_EVENTS,%dr1
   ldd,2 %dr14,AIR_E2K_T_PENDING,%dr13
+#if AIR_E2K_LINK_BYPASS
+  cmpedb,4 0,0,%pred31
+#endif
   ldd,3 %dr14,AIR_E2K_T_FS,%dg16
   ldd,5 %dr14,AIR_E2K_T_GS,%dg17 }
 { movtd,0 %dr8,%ctpr1
@@ -96,10 +132,16 @@ air_e2k_native_thunk:
   addd,1 0,1,%dr1
   addd,3 0,%dr10,%dr16 }
 { std,2 %dr14,AIR_E2K_T_POLLING,%dr1 }
+#if AIR_E2K_PROFILE
+profile_count AIR_E2K_T_POLLS
+#endif
 { call %ctpr2,wbs=8 }
 { movtd,0 %dr8,%ctpr1
   addd,1 0,0,%dr1
   ldd,2 %dr14,AIR_E2K_T_PENDING,%dr13
+#if AIR_E2K_LINK_BYPASS
+  cmpedb,4 0,0,%pred31
+#endif
   ldd,3 %dr14,AIR_E2K_T_FS,%dg16
   ldd,5 %dr14,AIR_E2K_T_GS,%dg17 }
 { ldd,0 %dr14,AIR_E2K_T_STOP,%dr2
@@ -109,6 +151,9 @@ air_e2k_native_thunk:
 { ibranch .Lresume ? ~%pred0 }
 { ct %ctpr1 ? %pred2 }
 .Lstop:
+#if AIR_E2K_PROFILE
+profile_count AIR_E2K_T_STOPS
+#endif
 { return %ctpr3
   addd,0 0,0,%dr0 }
 { ct %ctpr3 }
@@ -116,8 +161,23 @@ air_e2k_native_thunk:
 /* With caller saves placed by the compiler, the only non-volatile guest
  * state is the continuation PC, SP and FP. No setjmp, getcontext, or
  * chain-stack access occurs here. SetJmp returns 0, LongJmp resumes at 1. */
+/* The task pad is separate from the by-value exception pad. Preserve
+ * the thread's durable owner ID and the selected HolyC task (Fs), then
+ * save the same jump-only continuation as an ordinary SetJmp. */
+.global air_e2k_guest_task_save
+air_e2k_guest_task_save:
+#if AIR_E2K_PROFILE
+profile_count AIR_E2K_T_TASK_SAVES
+#endif
+{ ldd,0 %dr10,AIR_E2K_E_THREAD,%dr2
+  std,2 %dr0,AIR_E2K_TASK_FS,%dg16 }
+{ ldd,0 %dr2,AIR_E2K_T_OWNER,%dr3 }
+{ std,2 %dr0,AIR_E2K_TASK_OWNER,%dr3 }
 .global air_e2k_guest_setjmp
 air_e2k_guest_setjmp:
+#if AIR_E2K_PROFILE
+profile_count AIR_E2K_T_SAVES
+#endif
 { movtd,0 %dr8,%ctpr1
   ldd,2 %dr10,AIR_E2K_E_STACK_HI,%dr14
   ldd,3 %dr10,AIR_E2K_E_SCOPE,%dr13
@@ -131,9 +191,15 @@ air_e2k_guest_setjmp:
 
 .global air_e2k_guest_longjmp
 air_e2k_guest_longjmp:
+#if AIR_E2K_PROFILE
+profile_count AIR_E2K_T_JUMPS
+#endif
 { ldd,0 %dr10,AIR_E2K_E_THREAD,%dr14
   addd,1 0,%dr0,%dr15 }
 .Lresume:
+#if AIR_E2K_PROFILE
+profile_count AIR_E2K_T_TRANSFERS
+#endif
 { ldd,0 %dr15,AIR_E2K_C_PC,%dr13
   ldd,2 %dr15,AIR_E2K_C_SP,%dr12
   ldd,3 %dr15,AIR_E2K_C_FP,%dr11
@@ -148,6 +214,9 @@ air_e2k_guest_longjmp:
   addd,3 0,0,%dr2
   addd,4 0,1,%dr0 }
 { cmpedb,0 %dr1,%dr3,%pred1
+#if AIR_E2K_LINK_BYPASS
+  cmpedb,1 %dr1,%dr3,%pred31
+#endif
   std,2 %dr10,AIR_E2K_E_STACK_HI,%dr4 ? %pred0
   ct %ctpr1 ? %pred0 }
 { std,2 %dr14,AIR_E2K_T_PENDING,%dr2 ? %pred1

@@ -9,7 +9,9 @@ trap 'rm -rf "$work"' EXIT
 : "${E2K_QEMU:=qemu-e2k}"
 for file in src/e2k_gateway tests/e2k_abi_probe; do
   name=${file##*/}
-  "$CC" -E -P -x assembler-with-cpp -I src "$file.S" -o "$work/$name.s"
+  "$CC" -E -P -x assembler-with-cpp -I src \
+    -DAIR_E2K_PROFILE="${AIR_E2K_PROFILE:-0}" \
+    -DAIR_E2K_LINK_BYPASS="${AIR_E2K_LINK_BYPASS:-0}" "$file.S" -o "$work/$name.s"
   "$E2K_AS" -mcpu=elbrus-v3 -mptr64 "$work/$name.s" -o "$work/$name.o"
 done
 "$E2K_LD" -static -o "$work/probe" "$work/e2k_abi_probe.o" "$work/e2k_gateway.o"

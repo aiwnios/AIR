@@ -25,6 +25,35 @@
 #define AIR_E2K_FS 16
 #define AIR_E2K_GS 17
 
+/* Experimental linkage bypass. A normal generated non-leaf mirrors its
+ * canonical [FP,LR] in r25/r24. A native call invalidates both; pred31 is
+ * the reseed request consumed by a generated continuation after setwd. */
+#ifndef AIR_E2K_LINK_BYPASS
+#define AIR_E2K_LINK_BYPASS 0
+#endif
+#if AIR_E2K_LINK_BYPASS
+#define AIR_E2K_MIRROR_LR 24
+#define AIR_E2K_MIRROR_FP 25
+#define AIR_E2K_RESEED 31
+#define AIR_E2K_E_SENTINEL 136
+#endif
+
+/* Profiling is a separate build. Production code has no counter writes,
+ * profile-only host calls or frame walks on the hot path. */
+#ifndef AIR_E2K_PROFILE
+#define AIR_E2K_PROFILE 0
+#endif
+#if AIR_E2K_PROFILE
+#define AIR_E2K_T_SAMPLE 104
+#define AIR_E2K_T_SAVES 112
+#define AIR_E2K_T_TASK_SAVES 120
+#define AIR_E2K_T_JUMPS 128
+#define AIR_E2K_T_TRANSFERS 136
+#define AIR_E2K_T_POLLS 144
+#define AIR_E2K_T_STOPS 152
+#define AIR_E2K_DEPTH_LAST 32
+#endif
+
 /* Shared with e2k_gateway.S. Offsets in bytes; keep expressions simple
  * so both gas and the lcc preprocessor accept them. */
 #define AIR_E2K_E_THREAD 0
@@ -43,6 +72,9 @@
 #define AIR_E2K_T_POLL 72
 #define AIR_E2K_T_STOP 80
 #define AIR_E2K_T_POLLING 88
+#define AIR_E2K_T_OWNER 96
+#define AIR_E2K_TASK_OWNER 40
+#define AIR_E2K_TASK_FS 48
 #define AIR_E2K_C_PC 0
 #define AIR_E2K_C_SP 8
 #define AIR_E2K_C_FP 16
@@ -62,6 +94,25 @@ typedef struct {
   uint64_t pc, sp, fp, scope, stack_hi;
 } AirE2kContext;
 
+/* Only the scheduler can reattach a detached task. A generic exception
+ * pad intentionally does not carry the additional scheduler provenance. */
+typedef struct {
+  AirE2kContext guest;
+  uint64_t owner, task;
+} AirE2kTaskContext;
+
+#if AIR_E2K_PROFILE
+/* The assembler updates the leading six words. Other counters are
+ * maintained in C. Only the owner thread reads/writes its statistics. */
+typedef struct {
+  uint64_t saves, task_saves, jumps, transfers, polls, stops;
+  uint64_t entries, callbacks, active_peak, ffi;
+  uint64_t ffi_max_depth, ffi_max_stack, incomplete_walks;
+  uint64_t switches, fresh, rebinds, rejected, propagated, stale;
+  uint64_t depth[AIR_E2K_DEPTH_LAST + 1]; /* final bin includes deeper chains */
+} AirE2kProfile;
+#endif
+
 typedef struct {
   uint64_t fs, gs;
   AirE2kContext pending; /* nonzero pc: propagate through native returns */
@@ -69,7 +120,11 @@ typedef struct {
   uint64_t events; /* atomic through air_e2k_request/take_events */
   void (*poll)(AirE2kEntry *);
   uint64_t stop, polling; /* owner thread only */
-
+  uint64_t owner; /* unique for this host thread, independent of TLS reuse */
+#if AIR_E2K_PROFILE
+  void (*sample)(AirE2kEntry *);
+  AirE2kProfile stats;
+#endif
 } AirE2kThread;
 
 struct AirE2kEntry {
@@ -79,6 +134,12 @@ struct AirE2kEntry {
   AirE2kEntry *parent;
   int64_t words[AIR_E2K_ARG_WORDS]; /* incoming args, then STK_* scratch */
   uint64_t stack_hi; /* follows the current task across stack switches */
+#if AIR_E2K_LINK_BYPASS
+  uint64_t sentinel[2]; /* original profiling FP and native leave PC */
+#endif
+  /* The root mapping is reused by later C entries, never by a detached
+   * task. Its native scope is immutable even while task scopes change. */
+  uint64_t native_scope, native_lo, native_top;
 };
 
 typedef struct {
@@ -109,6 +170,12 @@ enum {
  * air_e2k_native_call normally. Do not start a second callback meanwhile. */
 int air_e2k_entry_end(AirE2kEntry *entry);
 void air_e2k_make_context(void *dest, uint64_t pc, uint64_t sp);
+/* Native return hook for the scheduler only. Before launching a gateway,
+ * set entry->native_lo to the first usable byte of its own stack mapping.
+ * [low, high) is the task's *separate* allocation, not the C data stack.
+ * A success queues the transfer; the host must return normally. */
+int air_e2k_task_restore(AirE2kEntry *entry, const void *pad,
+                         uint64_t low, uint64_t high);
 /* PC of the native gate's guest caller at depth zero; higher depths
  * follow guest frames. The caller supplies the mapped guest stack range. */
 uint64_t air_e2k_caller(const AirE2kEntry *entry, size_t depth,
@@ -118,6 +185,7 @@ uint64_t air_e2k_caller(const AirE2kEntry *entry, size_t depth,
  * *guest* addresses, not C entry points, even when taken from C. */
 int64_t air_e2k_gateway(AirE2kEntry *entry);
 extern const unsigned char air_e2k_guest_leave[], air_e2k_native_call[];
+extern const unsigned char air_e2k_guest_task_save[];
 extern const unsigned char air_e2k_guest_setjmp[], air_e2k_guest_longjmp[];
 extern const unsigned char air_e2k_guest_call[], air_e2k_guest_call_args[];
 extern const unsigned char air_e2k_guest_bp[], air_e2k_guest_zero[];

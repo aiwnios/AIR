@@ -9,7 +9,8 @@
 
 /* Bound the scheduling graph on giant source blocks. A split is an order
  * barrier, never a new guest block or an additional register window. */
-enum { REGION = 192, GPR_LIMIT = 100, NO_REG = AIR_E2K_INVALID };
+enum { REGION = 192, GPR_LIMIT = 100 - 2*AIR_E2K_LINK_BYPASS,
+       NO_REG = AIR_E2K_INVALID };
 
 typedef enum { FIX_BRANCH, FIX_LABEL } FixKind;
 typedef struct { FixKind kind; unsigned site, base, target; } Fix;
@@ -54,8 +55,23 @@ typedef struct {
 #define Y air_e2k_r(14)
 #define Z air_e2k_r(15)
 
+/* The allocator and its per-call bitsets use a dense index space. Skip
+ * the mirror pair only at the encoding boundary. This also remaps the
+ * large memcpy scratch run; no static reservation of r16..23 is needed. */
 static unsigned gpr(unsigned n) {
+#if AIR_E2K_LINK_BYPASS
+  if (n >= AIR_E2K_MIRROR_LR) n += 2;
+#endif
   return n < 64 ? air_e2k_r(n) : air_e2k_b(n - 64);
+}
+
+static unsigned window_high(const Emitter *e) {
+#if AIR_E2K_LINK_BYPASS
+  /* Leaves preserve the mirror, so they cannot shrink it out of WD. */
+  return e->high < AIR_E2K_MIRROR_LR ? AIR_E2K_MIRROR_FP + 1 : e->high + 2;
+#else
+  return e->high;
+#endif
 }
 
 static int reject(Emitter *e, const char *why) {
@@ -225,10 +241,34 @@ static void slot(Emitter *e, AirE2kAccesses *group, int load, unsigned reg, unsi
 
 static int window(Emitter *e, int entry) {
   AirE2kBundle packet = {0};
-  unsigned pairs = (e->high + 1) / 2;
+  unsigned pairs = (window_high(e) + 1) / 2;
   if (!air_e2k_setwd(&packet, pairs, 1, 1) ||
       (pairs > 32 && !air_e2k_setbn(&packet, 32, pairs - 33, 0)))
     return reject(e, "invalid e2k guest window");
+#if AIR_E2K_LINK_BYPASS
+  if (entry && e->plan.ncalls) {
+    /* Publish both words before changing FP. No signal or stack walker
+     * needs to inspect the mirror. Prologue arithmetic follows this packet,
+     * so no intersecting load can immediately follow the stores (#123567). */
+    if (!air_e2k_add(&packet, 2, AIR_E2K_STD, FP, SP, IMM(-16)) ||
+        !air_e2k_add(&packet, 5, AIR_E2K_STD, LINK, SP, IMM(-8)))
+      return reject(e, "invalid e2k mirrored frame header");
+    ++e->stats.caller_fp.stores;
+    ++e->stats.return_pc.stores;
+  } else if (!entry) {
+    /* Native CALL clamps WD to twelve pairs and can trash both slots.
+     * A same-scope task resume can also arrive with an unrelated pair.
+     * The gate requests a refill via pred31. Only generated continuations
+     * perform it, and they own a real, canonical frame at FP. */
+    if (!air_e2k_add(&packet, 2, AIR_E2K_LDD, air_e2k_r(AIR_E2K_MIRROR_LR), FP, IMM(8)) ||
+        !air_e2k_predicate(&packet, 2, AIR_E2K_RESEED, 0) ||
+        !air_e2k_add(&packet, 5, AIR_E2K_LDD, air_e2k_r(AIR_E2K_MIRROR_FP), FP, IMM(0)) ||
+        !air_e2k_predicate(&packet, 5, AIR_E2K_RESEED, 0))
+      return reject(e, "invalid e2k linkage refill");
+    ++e->stats.caller_fp.loads;
+    ++e->stats.return_pc.loads;
+  }
+#endif
   /* Plain CT preserves other CTPRs. A leaf has no foreign call, so prepare
    * its software return while setting WD. Never use native RETURN here. */
   if (entry && !e->plan.ncalls && !air_e2k_movtd(&packet, 3, REG(LINK)))
@@ -311,12 +351,21 @@ static int plan_frame(Emitter *e) {
 
 static int prologue(Emitter *e) {
   if (!window(e, 1)) return 0;
+#if AIR_E2K_LINK_BYPASS
+  if (e->plan.ncalls) {
+    move(e, air_e2k_r(AIR_E2K_MIRROR_LR), REG(LINK));
+    move(e, air_e2k_r(AIR_E2K_MIRROR_FP), REG(FP));
+    alu(e, AIR_E2K_SUBD, FP, SP, IMM(16));
+  }
+  if (e->frame_size) alu(e, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size));
+#else
   if (e->frame_size) alu(e, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size));
   if (e->plan.ncalls) {
     slot(e, &e->stats.caller_fp, 0, FP, e->frame_size - 16);
     slot(e, &e->stats.return_pc, 0, LINK, e->frame_size - 8);
     alu(e, AIR_E2K_ADDD, FP, SP, IMM(e->frame_size - 16));
   }
+#endif
   for (unsigned i = 0; i <= AIR_E2K_TAIL; ++i)
     if (e->incoming & (1u << i)) slot(e, &e->stats.argument_homes, 0, gpr(i), e->homes + i*8);
   return flush(e);
@@ -476,6 +525,10 @@ static int guest_call(Emitter *e, unsigned id, unsigned d) {
     target = REG(X);
   } else target = read_value(e, v->a, X);
   control(e, AIR_E2K_PREP_MOVTD, 1, target, 0);
+#if AIR_E2K_LINK_BYPASS
+  /* A guest call preserves the pair unless a native gate says otherwise. */
+  alu(e, AIR_E2K_CMPEDB, AIR_E2K_RESEED, U(0), IMM(1));
+#endif
   live_set(e, live, 0);
   for (unsigned j = 0; j < call->nargs; ++j) {
     unsigned src = e->f->call_args[call->arg_start + j].val;
@@ -929,9 +982,30 @@ static int exit_block(Emitter *e, const AirBlock *b, unsigned condition) {
   case AIR_RET:
     ++e->stats.return_sites;
     if (e->plan.ncalls) {
+#if AIR_E2K_LINK_BYPASS
+      /* Source the branch from a GPR before fetching the NEXT frame.
+       * The entry FP is allowed to be null or a foreign profiling token.
+       * At that boundary select this activation's readable sentinel first;
+       * never speculatively dereference the external value. */
+      unsigned lr = air_e2k_r(AIR_E2K_MIRROR_LR), fp = air_e2k_r(AIR_E2K_MIRROR_FP);
+      unsigned entry = air_e2k_r(AIR_E2K_ENTRY);
+      control(e, AIR_E2K_PREP_MOVTD, 3, REG(lr), 0);
+      move(e, LINK, REG(lr));
+      move(e, FP, REG(fp));
+      alu(e, AIR_E2K_LDD, X, entry, IMM(AIR_E2K_E_LEAVE));
+      alu(e, AIR_E2K_CMPEDB, 4, lr, REG(X));
+      alu(e, AIR_E2K_ADDD, Y, entry, IMM(AIR_E2K_E_SENTINEL));
+      merge(e, Y, fp, REG(Y), P(4, 0));
+      alu(e, AIR_E2K_LDD, lr, Y, IMM(8));
+      alu(e, AIR_E2K_LDD, fp, Y, IMM(0));
+      alu(e, AIR_E2K_CMPEDB, AIR_E2K_RESEED, U(0), IMM(1));
+      ++e->stats.caller_fp.loads;
+      ++e->stats.return_pc.loads;
+#else
       slot(e, &e->stats.return_pc, 1, LINK, e->frame_size - 8);
       control(e, AIR_E2K_PREP_MOVTD, 3, REG(LINK), 0);
       slot(e, &e->stats.caller_fp, 1, FP, e->frame_size - 16);
+#endif
     }
     move(e, R0, read_value(e, b->result, X));
     if (e->frame_size) alu(e, AIR_E2K_ADDD, SP, SP, IMM(e->frame_size));
@@ -1006,8 +1080,8 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
     e.stats.is_leaf = !e.plan.ncalls;
     e.stats.call_sites = e.plan.ncalls;
     e.stats.frame_bytes = e.frame_size;
-    e.stats.gpr_high_water = e.high;
-    e.stats.window_gprs = (e.high + 1) & ~1u;
+    e.stats.gpr_high_water = window_high(&e);
+    e.stats.window_gprs = (e.stats.gpr_high_water + 1) & ~1u;
     e.stats.spill_slots = e.a.slots;
     e.stats.save_slots = e.plan.call_slots;
     *f->e2k_stats = e.stats;
