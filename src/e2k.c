@@ -32,6 +32,7 @@ typedef struct {
    * AIR_FRAME_ADDR) must not overlap the private linkage or spill slots. */
   unsigned spill, saves, vars, homes, logical, frame_size, incoming;
   unsigned first, high, limit, iset;
+  unsigned scratch_idx, spill_greg_mask, promoted_vars;
 
   AirE2kInsn region[REGION];
   Reference refs[REGION];
@@ -237,6 +238,7 @@ static int flush(Emitter *e) {
   }
   air_e2k_schedule_dispose(&s);
   e->n = 0;
+  e->scratch_idx = 0;
   return ok;
 }
 
@@ -252,6 +254,14 @@ static void alu(Emitter *e, AirE2kOpcode op, unsigned dst, unsigned a, AirE2kOpe
 
 static void move(Emitter *e, unsigned dst, AirE2kOperand src) {
   if (src.kind || src.value != dst) alu(e, AIR_E2K_ADDD, dst, U(0), src);
+}
+
+/* Rotate intra-region scratch across signal-safe local globals %g18..%g25
+ * (Linux 6.1 saves/restores %g16..%g31 around signal handlers; guest code
+ * never invokes syscalls directly). Avoids false WAW/WAR on r13..r15. */
+static unsigned pick_tmp(Emitter *e, unsigned fallback) {
+  if (!(e->f->e2k_opt_flags & AIR_E2K_OPT_GREG_SPILL)) return fallback;
+  return air_e2k_g(18u + (e->scratch_idx++ & 7u));
 }
 
 static void merge(Emitter *e, unsigned dst, unsigned on_false, AirE2kOperand on_true,
@@ -382,16 +392,84 @@ static int plan_frame(Emitter *e) {
     return reject(e, "e2k register allocation failed");
   e->incoming = e->plan.ncalls ? saved : 0;
   e->high = e->plan.high;
+  e->spill_greg_mask = 0;
+  e->promoted_vars = 0;
+  if ((f->e2k_opt_flags & AIR_E2K_OPT_GREG_SPILL) && e->a.slots) {
+    /* Identify call-free SSA spill slots (0..5) and place them in %g26..%g31
+     * instead of stack DRAM. Native/guest calls may clobber %g26..%g31, so
+     * any slot whose interval crosses a call stays in stack memory. */
+    unsigned eligible = e->a.slots < 6 ? ((1u << e->a.slots) - 1u) : 0x3fu;
+    for (unsigned k = 0; k < f->nb && eligible; ++k) {
+      const AirBlock *b = &f->block[k];
+      for (unsigned i = b->start; i < b->end && eligible; ++i) {
+        int s = e->a.spill[i];
+        if (s < 0 || s >= 6 || !(eligible & (1u << s))) continue;
+        unsigned end = e->a.last[i] ? e->a.last[i] - 1 : i;
+        for (unsigned j = i + 1; j < end && j < b->end; ++j) {
+          if (e->a.last[j] && air_e2k_call_site(f, &f->v[j])) {
+            eligible &= ~(1u << s);
+            break;
+          }
+        }
+      }
+    }
+    e->spill_greg_mask = eligible;
+  }
   if (f->nvars) {
     e->a.var_reg = malloc(f->nvars * sizeof(*e->a.var_reg));
     e->a.var_slot = malloc(f->nvars * sizeof(*e->a.var_slot));
     if (!e->a.var_reg || !e->a.var_slot) return reject(e, "e2k variable allocation failed");
-    for (unsigned i = 0; i < f->nvars; ++i) e->a.var_reg[i] = -1;
-    /* A leaf can keep mutable state in the unused end of its own pool.
-     * Across a call variables have stable homes, separate from SSA spills. */
     for (unsigned i = 0; i < f->nvars; ++i) {
-      if (!e->plan.ncalls && e->high < e->limit) e->a.var_reg[i] = (int)e->high++;
-      else e->a.var_slot[i] = (int)e->a.var_slots++;
+      e->a.var_reg[i] = -1;
+      e->a.var_slot[i] = -1;
+    }
+    if (!e->plan.ncalls) {
+      /* A leaf can keep mutable state in the unused end of its own pool. */
+      for (unsigned i = 0; i < f->nvars; ++i) {
+        if (e->high < e->limit) e->a.var_reg[i] = (int)e->high++;
+        else e->a.var_slot[i] = (int)e->a.var_slots++;
+      }
+    } else if (f->e2k_opt_flags & AIR_E2K_OPT_GREG_SPILL) {
+      /* Promote hot AirVars in non-leaf functions to GPRs when weighted uses
+       * (6x inside backward-edge loops) outweigh call-site save/reload cost. */
+      unsigned *weight = calloc(f->nvars, sizeof *weight);
+      uint8_t *in_loop = calloc(f->nb ? f->nb : 1, 1);
+      if (weight && in_loop) {
+        for (unsigned k = 0; k < f->nb; ++k) {
+          const AirBlock *b = &f->block[k];
+          if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+            for (unsigned j = b->target; j <= k; ++j) in_loop[j] = 1;
+          }
+        }
+        for (unsigned k = 0; k < f->nb; ++k) {
+          const AirBlock *b = &f->block[k];
+          unsigned w = in_loop[k] ? 6u : 1u;
+          for (unsigned i = b->start; i < b->end; ++i) {
+            if (!e->a.last[i]) continue;
+            const AirValue *v = &f->v[i];
+            if ((v->op == AIR_VGET || v->op == AIR_VSET) && v->imm < f->nvars)
+              weight[v->imm] += w;
+          }
+        }
+        unsigned threshold = 2u * e->plan.ncalls;
+        unsigned budget = 16u;
+        for (unsigned i = 0; i < f->nvars; ++i) {
+          if (e->promoted_vars < budget && e->high < e->limit && weight[i] > threshold) {
+            e->a.var_reg[i] = (int)e->high++;
+            e->a.var_slot[i] = (int)e->a.var_slots++;
+            ++e->promoted_vars;
+          } else {
+            e->a.var_slot[i] = (int)e->a.var_slots++;
+          }
+        }
+      } else {
+        for (unsigned i = 0; i < f->nvars; ++i) e->a.var_slot[i] = (int)e->a.var_slots++;
+      }
+      free(weight);
+      free(in_loop);
+    } else {
+      /* Across a call variables have stable homes, separate from SSA spills. */
+      for (unsigned i = 0; i < f->nvars; ++i) e->a.var_slot[i] = (int)e->a.var_slots++;
     }
   }
   uint64_t spill = max_args > 8 ? (uint64_t)(max_args - 8) * 8 : 0;
@@ -435,6 +513,12 @@ static int prologue(Emitter *e) {
   }
   for (unsigned i = 0; i <= AIR_E2K_TAIL; ++i)
     if (e->incoming & (1u << i)) slot(e, &e->stats.argument_homes, 0, gpr(i), e->homes + i*8);
+  if (e->promoted_vars) {
+    /* Clear promoted non-leaf AirVar GPRs so any early call-save stores
+     * a tag-0 word (required for QEMU-e2k and clean on E8C2). */
+    for (unsigned i = 0; i < e->f->nvars; ++i)
+      if (e->a.var_reg[i] >= 0) move(e, gpr((unsigned)e->a.var_reg[i]), IMM(0));
+  }
   return flush(e);
 }
 
@@ -446,7 +530,10 @@ static AirE2kOperand read_value(Emitter *e, unsigned id, unsigned tmp) {
     reject(e, "missing e2k value location");
     return REG(tmp);
   }
-  slot(e, &e->stats.spills, 1, tmp, e->spill + (unsigned)e->a.spill[id] * 8);
+  unsigned s = (unsigned)e->a.spill[id];
+  if (s < 6 && (e->spill_greg_mask & (1u << s)))
+    return REG(air_e2k_g(26u + s));
+  slot(e, &e->stats.spills, 1, tmp, e->spill + s * 8);
   return REG(tmp);
 }
 
@@ -463,8 +550,13 @@ static unsigned left(Emitter *e, AirE2kOperand x, unsigned tmp) {
 
 static void save(Emitter *e, unsigned id, unsigned result) {
   if (e->a.reg[id] >= 0) move(e, gpr((unsigned)e->a.reg[id]), REG(result));
-  else if (e->a.spill[id] >= 0)
-    slot(e, &e->stats.spills, 0, result, e->spill + (unsigned)e->a.spill[id] * 8);
+  else if (e->a.spill[id] >= 0) {
+    unsigned s = (unsigned)e->a.spill[id];
+    if (s < 6 && (e->spill_greg_mask & (1u << s)))
+      move(e, air_e2k_g(26u + s), REG(result));
+    else
+      slot(e, &e->stats.spills, 0, result, e->spill + s * 8);
+  }
 }
 
 static unsigned ip(Emitter *e, unsigned dst) {
@@ -534,11 +626,15 @@ static int memory(Emitter *e, const AirValue *v, unsigned d) {
     if (e->f->e2k_stats) count_access(&e->stats.direct_frame, !store);
     displacement = IMM(e->logical + e->f->v[v->a].imm);
   } else {
-    AirE2kOperand addr = read_value(e, v->a, X);
+    unsigned ta = pick_tmp(e, X);
+    AirE2kOperand addr = read_value(e, v->a, ta);
     base = addr.kind ? U(0) : (unsigned)addr.value;
     displacement = addr.kind ? addr : IMM(0);
   }
-  if (store) d = force(e, read_value(e, v->b, Y), Y);
+  if (store) {
+    unsigned tb = pick_tmp(e, Y);
+    d = force(e, read_value(e, v->b, tb), tb);
+  }
   /* Addressable frame storage is NOT a disjoint scheduler slot: any guest
    * pointer could be the same address. */
 #if AIR_EXPERIMENTAL_E2K_UNROLL
@@ -578,6 +674,13 @@ static void live_set(Emitter *e, const AirE2kCallLive *live, int load) {
     if (!(live->regs[r/64] & (UINT64_C(1) << (r%64)))) continue;
     slot(e, &e->stats.caller_saves, load, gpr(r), off);
     off += 8;
+  }
+  if (e->promoted_vars) {
+    for (unsigned i = 0; i < e->f->nvars; ++i) {
+      if (e->a.var_reg[i] < 0) continue;
+      slot(e, &e->stats.variables, load, gpr((unsigned)e->a.var_reg[i]),
+           e->vars + (unsigned)e->a.var_slot[i] * 8);
+    }
   }
 }
 
@@ -678,7 +781,8 @@ static int bounds_check(Emitter *e, unsigned id) {
  * are local to the current expression and never live across calls. */
 static unsigned compare(Emitter *e, const AirValue *v) {
   if (v->op == AIR_ZERO) {
-    alu(e, AIR_E2K_CMPEDB, 0, U(0), read_value(e, v->a, X));
+    unsigned tx = pick_tmp(e, X);
+    alu(e, AIR_E2K_CMPEDB, 0, U(0), read_value(e, v->a, tx));
     return P(0, 0);
   }
   AirCc cc = (AirCc)v->aux;
@@ -688,8 +792,9 @@ static unsigned compare(Emitter *e, const AirValue *v) {
   int swap = cc == AIR_CC_SGT || cc == AIR_CC_SGE || cc == AIR_CC_UGT || cc == AIR_CC_UGE;
   if ((cc == AIR_CC_EQ || cc == AIR_CC_NE) && e->f->v[a].op == AIR_IMM) swap = 1;
   if (swap) { unsigned t = a; a = b; b = t; }
-  unsigned lhs = left(e, read_value(e, a, X), X);
-  AirE2kOperand rhs = read_value(e, b, Y);
+  unsigned tx = pick_tmp(e, X), ty = pick_tmp(e, Y);
+  unsigned lhs = left(e, read_value(e, a, tx), tx);
+  AirE2kOperand rhs = read_value(e, b, ty);
   AirE2kOpcode op;
   if (fp) {
     /* Swapping > and >=, rather than inverting <= and <, preserves
@@ -742,13 +847,15 @@ static int binary(Emitter *e, const AirValue *v, unsigned d) {
        v->op == AIR_AND || v->op == AIR_OR || v->op == AIR_XOR)) {
     a = v->b; b = v->a;
   }
-  unsigned lhs = left(e, read_value(e, a, X), X);
-  AirE2kOperand rhs = read_value(e, b, Y);
+  unsigned tx = pick_tmp(e, X), ty = pick_tmp(e, Y);
+  unsigned lhs = left(e, read_value(e, a, tx), tx);
+  AirE2kOperand rhs = read_value(e, b, ty);
   if (v->op == AIR_SMOD || v->op == AIR_UMOD) {
     /* SMODX and UMODX are 64-by-32, not general 64-bit remainder. */
-    alu(e, op, Z, lhs, rhs);
-    alu(e, AIR_E2K_MULD, Z, Z, rhs);
-    alu(e, AIR_E2K_SUBD, d, lhs, REG(Z));
+    unsigned tz = pick_tmp(e, Z);
+    alu(e, op, tz, lhs, rhs);
+    alu(e, AIR_E2K_MULD, tz, tz, rhs);
+    alu(e, AIR_E2K_SUBD, d, lhs, REG(tz));
   } else alu(e, op, d, lhs, rhs);
   return !e->reason;
 }
@@ -1038,9 +1145,9 @@ static int packed_memory(Emitter *e, const AirValue *v, unsigned d) {
 }
 #endif
 
-static int value(Emitter *e, unsigned id, unsigned *condition, int fuse) {
+static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *condition, int fuse) {
   const AirValue *v = &e->f->v[id];
-  unsigned d = e->a.reg[id] < 0 ? Z : gpr((unsigned)e->a.reg[id]);
+  unsigned d = e->a.reg[id] < 0 ? pick_tmp(e, Z) : gpr((unsigned)e->a.reg[id]);
   AirE2kOperand a;
   switch (v->op) {
   case AIR_NOP: case AIR_IMM: return 1;
@@ -1054,18 +1161,40 @@ static int value(Emitter *e, unsigned id, unsigned *condition, int fuse) {
     if (!argument(e, d, (unsigned)v->imm)) return 0;
     break;
   case AIR_COPY: case AIR_BITCAST_F2I: case AIR_BITCAST_I2F:
-    move(e, d, read_value(e, v->a, X));
+    move(e, d, read_value(e, v->a, pick_tmp(e, X)));
     break;
   case AIR_VGET:
-    if (e->a.var_reg[v->imm] >= 0)
+    if (e->a.var_reg[v->imm] >= 0) {
+      if ((e->f->e2k_opt_flags & AIR_E2K_OPT_GREG_SPILL) &&
+          e->a.reg[id] >= 0 && v->type != AIR_F32) {
+        /* Zero-copy alias when the AirVar is not overwritten and no call
+         * intervenes before this VGET's last use in the block. */
+        unsigned end = e->a.last[id] < block_end ? e->a.last[id] : block_end;
+        int stable = 1;
+        for (unsigned j = id + 1; j < end; ++j) {
+          if (!e->a.last[j]) continue;
+          const AirValue *u = &e->f->v[j];
+          if ((u->op == AIR_VSET && u->imm == v->imm) || air_e2k_call_site(e->f, u)) {
+            stable = 0;
+            break;
+          }
+        }
+        if (stable) {
+          e->a.reg[id] = e->a.var_reg[v->imm];
+          return 1;
+        }
+      }
       move(e, d, REG(gpr((unsigned)e->a.var_reg[v->imm])));
-    else slot(e, &e->stats.variables, 1, d, e->vars + (unsigned)e->a.var_slot[v->imm]*8);
+    } else slot(e, &e->stats.variables, 1, d, e->vars + (unsigned)e->a.var_slot[v->imm]*8);
     break;
   case AIR_VSET:
-    a = read_value(e, v->a, X);
+    a = read_value(e, v->a, pick_tmp(e, X));
     if (e->a.var_reg[v->imm] >= 0)
       move(e, gpr((unsigned)e->a.var_reg[v->imm]), a);
-    else slot(e, &e->stats.variables, 0, force(e, a, X), e->vars + (unsigned)e->a.var_slot[v->imm]*8);
+    else {
+      unsigned tx = pick_tmp(e, X);
+      slot(e, &e->stats.variables, 0, force(e, a, tx), e->vars + (unsigned)e->a.var_slot[v->imm]*8);
+    }
     if (e->a.last[id] > id + 1) move(e, d, a);
     break;
   case AIR_FRAME_ADDR:
@@ -1310,7 +1439,7 @@ static int generate(Emitter *e) {
         const AirValue *next = &f->v[i+1];
         fuse = next->op == AIR_SELECT && next->a == i && next->b != i && next->c != i;
       }
-      if (!value(e, i, &condition, fuse)) return 0;
+      if (!value(e, i, b->end, &condition, fuse)) return 0;
     }
     e->line = (unsigned)b->line;
     if (!exit_block(e, b, condition, prepared)) return 0;
