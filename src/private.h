@@ -5,6 +5,7 @@
 
 int air_compile_x64_sysv(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 int air_compile_x64_win64(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 
 int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);

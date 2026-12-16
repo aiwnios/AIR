@@ -1,0 +1,408 @@
+/* Host builds inspect the actual relocations, relative branch destinations
+ * and wide instruction stream. On e2k Linux link e2k_bridge.c and
+ * e2k_gateway.S: the same fixtures also run as W^X guest functions. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "air/air.h"
+#include "../src/e2k_encode.h"
+#include "../src/e2k_bridge.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(__e2k__) || defined(__e2k)
+#define NATIVE 1
+#include <sys/mman.h>
+#else
+#define NATIVE 0
+#endif
+
+#define CHECK(x) do { if (!(x)) { \
+  fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+#define ARG(n) {.op=AIR_ARG, .imm=(n)}
+#define IMM(n) {.op=AIR_IMM, .imm=(uint64_t)(n)}
+#define BIN(operation, lhs, rhs) {.op=AIR_##operation, .a=(lhs), .b=(rhs)}
+#define RET(first, last, id) {.start=(first), .end=(last), .result=(id), .exit=AIR_RET}
+#define FN(v,b,n) {AIR_LITERAL(v,b), .argc=(n), .param_f64=(uint8_t[16]){0}}
+#define COUNT(a) ((unsigned)AIR_ARRAY_COUNT(a))
+
+typedef struct {
+  uint8_t *base, *entry;
+  size_t len;
+} Image;
+
+static unsigned builds, executions;
+static const char *test_name;
+
+static uint32_t word(const uint8_t *p) {
+  return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
+}
+
+static void inspect(const uint8_t *bytes, size_t n, unsigned rx) {
+  CHECK(n && n <= AIR_MAX_BYTES && !(n % 8));
+  for (size_t i = 0; i < n;) {
+    uint32_t hs = word(bytes + i);
+    unsigned len = (((hs >> 4) & 7) + 1) * 8;
+    CHECK(i + len <= n && (hs & 15) * 4 < len);
+    unsigned slot = 1 + ((hs >> 12) & 1);
+    for (unsigned mask = hs >> 26; mask; mask &= mask-1) ++slot;
+    if (hs & 0x4000) {
+      CHECK(slot*4 < len);
+      uint32_t cs = word(bytes + i + 4*slot++);
+      CHECK(!(cs & 0x30000000u)); /* no native return or system transfer */
+      int64_t delta = (int64_t)(cs & 0x0fffffffu);
+      if (delta & 0x08000000) delta -= 0x10000000;
+      int64_t target = (int64_t)i + 8*delta;
+      CHECK(target >= 0 && (uint64_t)target < n);
+      CHECK(!air_e2k_target_padding(rx + (uintptr_t)target));
+    }
+    if (hs & 0x8000) {
+      CHECK(slot*4 < len);
+      CHECK(word(bytes + i + 4*slot) >> 28 != 5); /* no hardware call */
+    }
+    i += len;
+  }
+}
+
+static Image build(AirFunction *f, const uintptr_t *data, unsigned ndata) {
+  AirMachineCode code = {0};
+  AirRelocs rs = {0};
+  AirCompileError err = {0};
+  if (!air_compile_detailed(AIR_TARGET_E2K, f, &code, &rs, &err)) {
+    fprintf(stderr, "%s: %s, line %u\n", test_name, err.message, err.line);
+    exit(1);
+  }
+  CHECK(!err.message && !err.line);
+  unsigned rx = f->e2k_code_page_offset;
+  inspect(code.bytes, code.size, rx);
+  CHECK((ndata != 0) == (rs.count != 0));
+  for (size_t i = 0; i < rs.count; ++i) {
+    const AirReloc *r = rs.items + i;
+    CHECK(r->kind == AIR_RELOC_E2K_LITERAL64 && r->count == 8);
+    CHECK(r->id < ndata && r->site <= code.size-8);
+    uint8_t *site = code.bytes + r->site;
+    uint64_t address = data[r->id] + (uint64_t)r->addend;
+    air_e2k_write_literal64(site, address);
+    CHECK(((uint64_t)word(site)<<32 | word(site+4)) == address);
+  }
+  air_relocs_dispose(&rs);
+  Image image = {0};
+  image.len = code.size + rx;
+#if NATIVE
+  image.base = mmap(NULL, image.len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  CHECK(image.base != MAP_FAILED);
+#else
+  image.base = malloc(image.len);
+  CHECK(image.base);
+#endif
+  image.entry = image.base + rx;
+  memcpy(image.entry, code.bytes, code.size);
+#if NATIVE
+  CHECK(!mprotect(image.base, image.len, PROT_READ|PROT_EXEC));
+  __builtin___clear_cache((char *)image.entry, (char *)image.entry + code.size);
+#endif
+  air_machine_code_dispose(&code);
+  ++builds;
+  return image;
+}
+
+static void expect(Image image, unsigned count, const int64_t *args, uint64_t expected) {
+#if NATIVE
+  static _Alignas(16) uint8_t stack[1 << 18];
+  AirE2kEntry entry;
+  AirE2kThread *t = air_e2k_thread();
+  t->fs = UINT64_C(0x0011223344556677);
+  t->gs = UINT64_C(0x1234567887654321);
+  CHECK(air_e2k_entry_begin(&entry, t, (uintptr_t)image.entry,
+        (uintptr_t)(stack + sizeof(stack)), 0, (uintptr_t)air_e2k_guest_leave, count, args));
+  uint64_t result = (uint64_t)air_e2k_gateway(&entry);
+  CHECK(air_e2k_entry_end(&entry) == AIR_E2K_ENTRY_DONE);
+  if (result != expected) {
+    fprintf(stderr, "%s: got 0x%llx, expected 0x%llx\n", test_name,
+            (unsigned long long)result, (unsigned long long)expected);
+    exit(1);
+  }
+  ++executions;
+#else
+  (void)image; (void)count; (void)args; (void)expected;
+#endif
+}
+
+static void release(Image image) {
+#if NATIVE
+  CHECK(!munmap(image.base, image.len));
+#else
+  free(image.base);
+#endif
+}
+
+static void leaves(void) {
+  test_name = "integer leaf";
+  AirValue v[] = {ARG(0), ARG(1), BIN(ADD,0,1)};
+  AirBlock b[] = {RET(0,3,2)};
+  AirFunction f = FN(v,b,2);
+  Image image = build(&f, NULL, 0);
+  expect(image, 2, (int64_t[]){15,27}, 42);
+  release(image);
+
+  test_name = "Fs/Gs globals";
+  AirValue tls[] = {{.op=AIR_SEG_LOAD}, {.op=AIR_SEG_LOAD,.aux=1,.imm=8}, BIN(XOR,0,1)};
+  f = (AirFunction)FN(tls,b,0);
+  image = build(&f, NULL, 0);
+  expect(image, 0, NULL, UINT64_C(0x0011223344556677) ^ UINT64_C(0x1234567887654321));
+  release(image);
+
+  test_name = "relocated data and pointer slot";
+  uint64_t data[] = {9, 0x13245};
+  uint64_t *slot = &data[1];
+  uintptr_t refs[] = {(uintptr_t)data, (uintptr_t)&slot};
+  AirValue addr[] = {{.op=AIR_DATA_ADDR,.imm=8}, {.op=AIR_SHORT_ADDR,.aux=1},
+                     {.op=AIR_ICMP,.a=0,.b=1,.aux=AIR_CC_EQ}, {.op=AIR_LOAD,.aux=8},
+                     BIN(ADD,2,3)};
+  AirBlock ret[] = {RET(0,5,4)};
+  f = (AirFunction)FN(addr,ret,0);
+  image = build(&f, refs, 2);
+  expect(image, 0, NULL, data[1]+1);
+  release(image);
+
+  test_name = "logical frame and signed load";
+  AirValue frame[] = {ARG(0), {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8},
+                      {.op=AIR_STORE,.a=1,.b=0,.aux=2}, {.op=AIR_LOAD,.a=1,.aux=18}};
+  AirBlock last[] = {RET(0,4,3)};
+  f = (AirFunction)FN(frame,last,1);
+  f.frame_size = 8;
+  image = build(&f, NULL, 0);
+  expect(image, 1, (int64_t[]){0x1ff80}, (uint64_t)-128);
+  release(image);
+}
+
+static void control_flow(void) {
+  test_name = "loop-carried variable";
+  AirValue v[] = {IMM(0), {.op=AIR_VSET,.a=0},
+                  {.op=AIR_VGET}, IMM(1), BIN(ADD,2,3), {.op=AIR_VSET,.a=4},
+                  ARG(0), {.op=AIR_ICMP,.a=4,.b=6,.aux=AIR_CC_SLT},
+                  {.op=AIR_VGET}};
+  AirBlock b[] = {{.end=2,.exit=AIR_NEXT},
+                  {.start=2,.end=8,.exit=AIR_JNZ,.result=7,.target=1}, RET(8,9,8)};
+  AirFunction f = FN(v,b,1);
+  f.vars = (AirVar[]){{.type=AIR_I64}};
+  f.nvars = 1;
+  f.e2k_code_page_offset = 0xdb0;
+  Image image = build(&f, NULL, 0);
+  expect(image, 1, (int64_t[]){13}, 13);
+  expect(image, 1, (int64_t[]){-1}, 1);
+  release(image);
+
+  test_name = "PC-relative label and indirect jump";
+  AirValue addr[] = {{.op=AIR_LADDR,.aux=2}, IMM(3), IMM(41)};
+  AirBlock targets[] = {{.end=1,.exit=AIR_JMPI,.result=0}, RET(1,2,1), RET(2,3,2)};
+  f = (AirFunction)FN(addr,targets,0);
+  f.e2k_code_page_offset = 0xe98;
+  image = build(&f, NULL, 0);
+  expect(image, 0, NULL, 41);
+  release(image);
+
+  test_name = "signed sparse range switch";
+  AirSwitchCase cases[] = {{(uint64_t)-71,1,3}, {(uint64_t)-1,2,0},
+                            {0,1,7}, {9,2,0}, {100,1,50}, {INT64_MAX,2,0}};
+  AirSwitch sw[] = {{0,COUNT(cases),3}};
+  AirValue values[] = {ARG(0), IMM(11), IMM(22), IMM(33)};
+  AirBlock blocks[] = {{.end=1,.exit=AIR_SWITCH}, RET(1,2,1), RET(2,3,2), RET(3,4,3)};
+  f = (AirFunction)FN(values,blocks,1);
+  f.switches = sw; f.nswitches = 1;
+  f.switch_cases = cases; f.nswitch_cases = COUNT(cases);
+  f.e2k_code_page_offset = 0xd30;
+  image = build(&f, NULL, 0);
+  int64_t keys[] = {INT64_MIN,-72,-71,-69,-68,-67,-1,0,7,8,9,10,99,100,150,151,INT64_MAX};
+  for (unsigned i = 0; i < COUNT(keys); ++i) {
+    int64_t x = keys[i];
+    uint64_t answer = (x >= -71 && x <= -68) || (x >= 0 && x <= 7) ||
+                      (x >= 100 && x <= 150) ? 11 : x == -1 || x == 9 || x == INT64_MAX ? 22 : 33;
+    expect(image, 1, keys+i, answer);
+  }
+  release(image);
+}
+
+static void calls(void) {
+  test_name = "guest calls, argument overflow and incoming homes";
+  AirValue callee[] = {ARG(0), ARG(7), ARG(8), ARG(9), BIN(ADD,0,1), BIN(ADD,2,3), BIN(ADD,4,5)};
+  AirBlock sum[] = {RET(0,7,6)};
+  AirFunction g = FN(callee,sum,10);
+  Image child = build(&g, NULL, 0);
+  int64_t args[] = {1,2,3,4,5,6,7,8,9,10};
+  expect(child, COUNT(args), args, 28);
+
+  AirValue caller[] = {ARG(0), IMM(5), BIN(ADD,0,1), IMM((uintptr_t)child.entry),
+                       IMM(1),IMM(2),IMM(3),IMM(4),IMM(5),IMM(6),IMM(7),IMM(8),IMM(9),IMM(10),
+                       {.op=AIR_CALL,.a=3}, BIN(ADD,14,2), ARG(0), BIN(ADD,15,16), BIN(ADD,17,2)};
+  AirBlock ret[] = {RET(0,19,18)};
+  AirCallArg ca[10];
+  for (unsigned i = 0; i < 10; ++i) ca[i] = (AirCallArg){.val=i+4};
+  AirCall cs[] = {{.nargs=10}};
+  AirFunction f = FN(caller,ret,1);
+  f.call_args = ca; f.ncall_args = COUNT(ca); f.calls = cs; f.ncalls = 1;
+  f.e2k_code_page_offset = 0xe80;
+  Image parent = build(&f, NULL, 0);
+  expect(parent, 1, (int64_t[]){20}, 98);
+  release(parent);
+  release(child);
+
+  test_name = "recursive call through late-bound pointer slot";
+  uintptr_t self = 0;
+  AirValue fact[] = {ARG(0), IMM(1), {.op=AIR_ICMP,.a=0,.b=1,.aux=AIR_CC_ULE},
+                     ARG(0), IMM(1), BIN(SUB,3,4), {.op=AIR_CALL}, BIN(MUL,3,6), IMM(1)};
+  AirBlock fb[] = {{.end=3,.exit=AIR_JNZ,.target=2,.result=2}, RET(3,8,7), RET(8,9,8)};
+  f = (AirFunction)FN(fact,fb,1);
+  f.call_args = (AirCallArg[]){{.val=5}}; f.ncall_args = 1;
+  f.calls = (AirCall[]){{.nargs=1,.is_short=1}}; f.ncalls = 1;
+  Image rec = build(&f, (uintptr_t[]){(uintptr_t)&self}, 1);
+  self = (uintptr_t)rec.entry;
+  expect(rec, 1, (int64_t[]){10}, 3628800);
+  expect(rec, 1, (int64_t[]){0}, 1);
+  release(rec);
+}
+
+static void pressure(void) {
+  test_name = "based registers and spill pressure";
+  enum { N = 120 };
+  AirValue v[N*4+1] = {ARG(0)};
+  uint64_t data[N], sum = 0;
+  unsigned n = 1;
+  for (unsigned i = 0; i < N; ++i) {
+    data[i] = UINT64_C(0x13412312001)*i + 17;
+    sum += data[i];
+    v[n++] = (AirValue)IMM(i*8);
+    v[n] = (AirValue)BIN(ADD,0,n-1); ++n;
+    v[n] = (AirValue){.op=AIR_LOAD,.a=n-1,.aux=8}; ++n;
+  }
+  unsigned accumulator = 3;
+  for (unsigned i = 1; i < N; ++i) {
+    v[n] = (AirValue)BIN(ADD,accumulator,3*i+3);
+    accumulator = n++;
+  }
+  AirBlock b[] = {RET(0,n,accumulator)};
+  AirFunction f = FN(v,b,1);
+  f.nv = n;
+  Image image = build(&f, NULL, 0);
+  CHECK(image.len > 8);
+  expect(image, 1, (int64_t[]){(intptr_t)data}, sum);
+  release(image);
+}
+
+static void small_memory(void) {
+  uint8_t bytes[280], expected[280];
+  for (unsigned j = 0; j < sizeof(bytes); ++j) expected[j] = bytes[j] = (uint8_t)(j*31);
+  test_name = "overlapping 127-byte copy";
+  AirValue copy[] = {ARG(0), ARG(1), {.op=AIR_MEMCPY_SMALL,.a=0,.b=1,.imm=127}, IMM(1)};
+  AirBlock b[] = {RET(0,4,3)};
+  AirFunction f = FN(copy,b,2);
+  Image image = build(&f, NULL, 0);
+  memmove(expected+3, expected, 127);
+  expect(image, 2, (int64_t[]){(intptr_t)(bytes+3),(intptr_t)bytes}, 1);
+  if (NATIVE) CHECK(!memcmp(bytes, expected, sizeof(bytes)));
+  release(image);
+
+  test_name = "masked tail fill and compare";
+  AirValue fill[] = {ARG(0), ARG(1), {.op=AIR_MEMSET_SMALL,.a=0,.aux=202,.imm=23},
+                     {.op=AIR_MEMCMP_SMALL,.a=0,.b=1,.imm=23}};
+  f = (AirFunction)FN(fill,b,2);
+  image = build(&f, NULL, 0);
+  memset(bytes+200, 202, 23);
+  expect(image, 2, (int64_t[]){(intptr_t)bytes,(intptr_t)(bytes+200)}, 0);
+  bytes[222] = 4;
+  expect(image, 2, (int64_t[]){(intptr_t)bytes,(intptr_t)(bytes+200)}, 1);
+  release(image);
+
+  test_name = "overlapping vector sources";
+  memcpy(expected, bytes, sizeof(bytes));
+  for (unsigned i = 0; i < 16; ++i) expected[5+i] = bytes[i] ^ bytes[11+i];
+  AirValue vec[] = {ARG(0), ARG(1), ARG(2),
+                    {.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=0,.b=1,.c=2,.aux=AIR_VEC_XOR}};
+  f = (AirFunction)FN(vec,b,3);
+  image = build(&f, NULL, 0);
+  expect(image, 3, (int64_t[]){(intptr_t)(bytes+5),(intptr_t)bytes,(intptr_t)(bytes+11)},
+         (uintptr_t)(bytes+5));
+  if (NATIVE) CHECK(!memcmp(bytes, expected, sizeof(bytes)));
+  release(image);
+}
+
+static void atomics(void) {
+  for (unsigned width = 1; width <= 8; width *= 2) {
+    uint64_t cell = UINT64_C(0x8877665544332211);
+    uint64_t mask = UINT64_MAX >> ((8-width)*8);
+    test_name = "atomic fetch-add";
+    AirValue rmw[] = {ARG(0), ARG(1), {.op=AIR_ATOMIC_RMW,.a=0,.b=1,.aux=(int)width}};
+    AirBlock rb[] = {RET(0,3,2)};
+    AirFunction f = FN(rmw,rb,2);
+    Image image = build(&f, NULL, 0);
+    uint64_t before = cell;
+    expect(image, 2, (int64_t[]){(intptr_t)&cell,9}, before & mask);
+    if (NATIVE) CHECK(cell == before + 9);
+    release(image);
+
+    test_name = "strong CAS match and mismatch";
+    AirValue cas[] = {ARG(0), ARG(1), ARG(2), {.op=AIR_ATOMIC_CAS,.type=AIR_U64,
+                      .a=0,.b=1,.c=2,.aux=(int)width}};
+    AirBlock cb[] = {RET(0,4,3)};
+    f = (AirFunction)FN(cas,cb,3);
+    image = build(&f, NULL, 0);
+    before = cell;
+    expect(image, 3, (int64_t[]){(intptr_t)&cell,99,77}, before & mask);
+    if (NATIVE) CHECK(cell == before);
+    expect(image, 3, (int64_t[]){(intptr_t)&cell,(int64_t)before,44}, before & mask);
+    if (NATIVE) CHECK(cell == ((before & ~mask) | 44));
+    release(image);
+  }
+  for (unsigned lock = 0; lock < 2; ++lock) {
+    test_name = "negative bit offset";
+    uint8_t bytes[] = {0x87,0x55};
+    AirValue bit[] = {ARG(0), ARG(1), {.op=AIR_BITOP,.a=0,.b=1,.aux=(int)(4|lock)}};
+    AirBlock b[] = {RET(0,3,2)};
+    AirFunction f = FN(bit,b,2);
+    Image image = build(&f, NULL, 0);
+    expect(image, 2, (int64_t[]){(intptr_t)(bytes+1),-1}, 1);
+    expect(image, 2, (int64_t[]){(intptr_t)(bytes+1),-1}, 0);
+    if (NATIVE) CHECK(bytes[0] == 7 && bytes[1] == 0x55);
+    release(image);
+  }
+}
+
+static void failures(void) {
+  AirValue v[] = {{.op=AIR_DATA_ADDR,.line=42}};
+  AirBlock b[] = {RET(0,1,0)};
+  AirFunction f = FN(v,b,0);
+  AirCompileError error = {0};
+  AirMachineCode code = {0};
+  AirRelocs rs = {0};
+  CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, NULL, &error));
+  CHECK(!code.bytes && !code.size && error.message && error.line == 42);
+  v[0] = (AirValue)IMM(7);
+  unsigned bad[] = {4,0xdc0,0xdf8,0xee0,0xff8,4096};
+  for (unsigned i = 0; i < COUNT(bad); ++i) {
+    f.e2k_code_page_offset = (uint16_t)bad[i];
+    CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, &rs, &error));
+    CHECK(!code.bytes && !code.size && !rs.items && !rs.count && error.message);
+  }
+  f.e2k_code_page_offset = 0;
+  f.npins = 1;
+  CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, &rs, &error));
+  CHECK(!code.bytes && !rs.items && error.message);
+  f.npins = 0;
+  v[0] = (AirValue){.op=AIR_RAW_ASM};
+  f.asms = (AirRawAsm[]){{0}}; f.nasms = 1;
+  CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &code, &rs, &error));
+  CHECK(!code.bytes && !rs.items && error.message);
+}
+
+int main(void) {
+  leaves();
+  control_flow();
+  calls();
+  pressure();
+  small_memory();
+  atomics();
+  failures();
+  printf("e2k: %u compiled images, %u guest executions, rejection paths passed\n",
+         builds, executions);
+  return 0;
+}

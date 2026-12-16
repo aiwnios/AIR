@@ -57,6 +57,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     for (unsigned i=0;i<f->nasms;i++) f->asms[i].emit_off=UINT_MAX;
   }
   switch (target) {
+#if !defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY
   case AIR_TARGET_X64_SYSV: return air_compile_x64_sysv(f,out,relocs,error);
   case AIR_TARGET_X64_WIN64: return air_compile_x64_win64(f,out,relocs,error);
   case AIR_TARGET_AARCH64: return air_compile_risc(0,f,out,relocs,error);
@@ -64,6 +65,15 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   case AIR_TARGET_WASM64: return air_compile_wasm(1,0,f,out,relocs,error);
   case AIR_TARGET_WASM32: return air_compile_wasm(0,0,f,out,relocs,error);
   case AIR_TARGET_WASM64_AUX: return air_compile_wasm(1,1,f,out,relocs,error);
+#endif
+  case AIR_TARGET_E2K:
+#if defined(AIR_ENABLE_E2K_BACKEND) && AIR_ENABLE_E2K_BACKEND
+    if (f->e2k_code_page_offset >= 4096 || (f->e2k_code_page_offset & 7))
+      return air_compile_fail(error,"invalid e2k code page offset",0);
+    return air_compile_e2k(f,out,relocs,error);
+#else
+    return air_compile_fail(error,"e2k backend was not enabled in this build",0);
+#endif
   default: return air_compile_fail(error,"unknown AIR target",0);
   }
 }

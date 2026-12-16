@@ -1,0 +1,48 @@
+#pragma once
+
+#include "e2k_encode.h"
+
+/* Schedule one straight-line region, ending at most in one transfer.
+ * Unknown/opaque operations, labels, calls, fences, setwd/setbn and PC
+ * materialisation are region boundaries; never reorder through them.
+ * %b[k] uses the fixed guest mapping %r[64+k] (rbs=32, rcur=0). */
+typedef enum {
+  AIR_E2K_ALS = 0,          /* op/dst/src1/src2 as for air_e2k_add */
+  AIR_E2K_PREP_DISP,        /* dst = CTPR, src2.value = relative byte delta */
+  AIR_E2K_PREP_MOVTD,       /* dst = CTPR, src2 = target; ALC0 only */
+  AIR_E2K_PREP_RETURN,      /* CTPR3 */
+  AIR_E2K_CT,               /* dst = CTPR, must be the final input */
+  AIR_E2K_IBRANCH           /* src2.value = byte delta, must be final */
+} AirE2kControl;
+
+typedef struct {
+  AirE2kOpcode op;
+  unsigned dst, src1;
+  AirE2kOperand src2;
+  unsigned condition;       /* zero, AIR_E2K_ALWAYS or air_e2k_pred() */
+  unsigned memory;          /* 0: ordinary; other: private disjoint spill id */
+  AirE2kControl control;
+  unsigned channels;        /* zero: all legal; otherwise narrow ALC mask */
+} AirE2kInsn;
+
+typedef struct {
+  AirE2kBundle bundle;
+  unsigned cycle;
+  /* AIR_E2K_NO_OP if empty. CS0 prep and SS transfer may coexist. */
+  unsigned channel_to_op[6], prep, transfer;
+} AirE2kPacket;
+
+#define AIR_E2K_NO_OP UINT32_MAX
+
+typedef struct {
+  AirE2kPacket *packets;
+  unsigned count, cycles;
+} AirE2kSchedule;
+
+/* iset = 3..6; timing classes are conservative estimates, not CPU detection.
+ * Output must be zeroed or disposed. GETSP and RRD_IP each need a singleton
+ * region. Bind labels/relocations to the packet containing the original
+ * instruction, not the pre-schedule offset. */
+int air_e2k_schedule(const AirE2kInsn *insn, unsigned n, unsigned iset,
+                      AirE2kSchedule *out);
+void air_e2k_schedule_dispose(AirE2kSchedule *s);

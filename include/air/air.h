@@ -18,6 +18,7 @@ typedef enum {
   AIR_TARGET_WASM64, /* Standalone Wasm module, exports run and memory. */
   AIR_TARGET_WASM32,
   AIR_TARGET_WASM64_AUX, /* Aiwnios-compatible late-link bindings, scalar subset. */
+  AIR_TARGET_E2K, /* Experimental jump-only HolyC ABI, not the native LCC ABI. */
 } AirTarget;
 
 typedef struct {
@@ -28,7 +29,8 @@ typedef struct {
 typedef enum {
   AIR_RELOC_X64_DATA, AIR_RELOC_X64_SHORT_ADDR, AIR_RELOC_X64_SHORT_CALL,
   AIR_RELOC_AARCH64_REL, AIR_RELOC_RV64_REL, AIR_RELOC_RAW,
-  AIR_RELOC_WASM_I64 /* 10-byte i64.const signed LEB128 absolute address. */
+  AIR_RELOC_WASM_I64, /* 10-byte i64.const signed LEB128 absolute address. */
+  AIR_RELOC_E2K_LITERAL64 /* 8 bytes: LE high word followed by LE low word. */
 } AirRelocKind;
 
 typedef struct {
@@ -36,7 +38,7 @@ typedef struct {
   unsigned site;       /* Offset relative to code.bytes. */
   unsigned id;         /* Host data id, or raw relocation-table start. */
   int64_t addend;
-  unsigned count;      /* Raw relocation count; zero for generated refs. */
+  unsigned count;      /* Raw relocation count, or fixed encoded field size. */
 } AirReloc;
 
 typedef struct {

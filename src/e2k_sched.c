@@ -1,0 +1,524 @@
+#include "e2k_sched.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* Post-allocation scheduling. A token has one defining instruction and
+ * the readers since that definition. This gives linear-size RAW/WAR/WAW
+ * chains without building the quadratic pairwise conflict graph. */
+enum {
+  PRED = 224, CTPR = PRED + 32, TRAP = CTPR + 3, MEM = TRAP + 1,
+  MEM_BUCKETS = 256, TOKENS = MEM + 1 + MEM_BUCKETS,
+  MAX_READS = 6, LOOKAHEAD = 32, CALENDAR = 32,
+  PREP_CHANNEL = 6, PREP_MASK = 1u << PREP_CHANNEL
+};
+#define NONE AIR_E2K_NO_OP
+
+typedef struct {
+  unsigned to, next;
+  uint8_t own, other;
+} Edge;
+
+typedef struct {
+  unsigned head, pending, height;
+  unsigned earliest[2]; /* Earliest consumer in each cluster. */
+  unsigned mask, options, next_ready;
+  unsigned prefer[2];   /* Crossings to single-cluster consumers. */
+} Node;
+
+typedef struct {
+  const AirE2kInsn *insn;
+  unsigned iset, n;
+  Node *node;
+  Edge *edges;
+  unsigned nedge, capacity;
+  unsigned last[TOKENS], readers[TOKENS], *next_read;
+} Graph;
+
+typedef struct {
+  Graph g;
+  unsigned *heap, size;
+  unsigned calendar[CALENDAR];
+  unsigned cycle, issued, divider;
+  unsigned forbid[3];
+  AirE2kSchedule result;
+  unsigned capacity;
+} Scheduler;
+
+static int load_op(AirE2kOpcode op) {
+  return op >= AIR_E2K_LDB && op <= AIR_E2K_LDD;
+}
+
+static int store_op(AirE2kOpcode op) {
+  return op >= AIR_E2K_STB && op <= AIR_E2K_STD;
+}
+
+static int comparison(AirE2kOpcode op) {
+  return (op >= AIR_E2K_CMPESB && op <= AIR_E2K_CMPANDEDB) ||
+         (op >= AIR_E2K_FCMPEQSB && op <= AIR_E2K_FCMPUODDB);
+}
+
+static int unary(AirE2kOpcode op) {
+  return op == AIR_E2K_FSQRTS || op == AIR_E2K_FSQRTID || op >= AIR_E2K_ISTOFS;
+}
+
+static int merge_op(AirE2kOpcode op) {
+  return op == AIR_E2K_MERGES || op == AIR_E2K_MERGED;
+}
+
+static int divider(AirE2kOpcode op) {
+  return (op >= AIR_E2K_UDIVS && op <= AIR_E2K_SDIVD) ||
+         (op >= AIR_E2K_FDIVS && op <= AIR_E2K_FSQRTTD);
+}
+
+static int fp_pipe(AirE2kOpcode op) {
+  return (op >= AIR_E2K_MULS && op <= AIR_E2K_SDIVD) ||
+         (op >= AIR_E2K_FADDS && op <= AIR_E2K_FDTOFS);
+}
+
+static int transfer(const AirE2kInsn *i) {
+  return i->control == AIR_E2K_CT || i->control == AIR_E2K_IBRANCH;
+}
+
+static int conditional(const AirE2kInsn *i) {
+  return i->condition && i->condition != AIR_E2K_ALWAYS;
+}
+
+/* Return the physical register token, not the (overlapping) 7-bit index
+ * within a register class. Only src1 may have an embedded 5-bit constant. */
+static unsigned reg_id(unsigned r) {
+  if (r < 0x80) return 64 + r;
+  if (r < 0xc0) return r - 0x80;
+  if (r >= 0xe0 && r <= 0xff) return 192 + r - 0xe0;
+  return NONE;
+}
+
+static int place(AirE2kBundle *b, const AirE2kInsn *i, unsigned ch) {
+  unsigned cond = i->condition ? i->condition : AIR_E2K_ALWAYS;
+  unsigned p = cond & 31, invert = (cond >> 5) & 1;
+  switch (i->control) {
+    case AIR_E2K_PREP_DISP:
+      return air_e2k_disp(b, i->dst, (int64_t)i->src2.value);
+    case AIR_E2K_PREP_MOVTD:
+      return air_e2k_movtd(b, i->dst, i->src2);
+    case AIR_E2K_PREP_RETURN:
+      return air_e2k_return(b);
+    case AIR_E2K_CT:
+      return air_e2k_ct(b, i->dst, cond);
+    case AIR_E2K_IBRANCH:
+      return air_e2k_ibranch(b, (int64_t)i->src2.value, cond);
+    case AIR_E2K_ALS:
+      if (merge_op(i->op))
+        return air_e2k_merge(b, ch, i->op, i->dst, i->src1, i->src2, p, invert);
+      return air_e2k_add(b, ch, i->op, i->dst, i->src1, i->src2) &&
+             (!conditional(i) || air_e2k_predicate(b, ch, p, invert));
+  }
+  return 0;
+}
+
+static int add_edge(Graph *g, unsigned from, unsigned to, unsigned own, unsigned other) {
+  if (from == NONE || from == to) return 1;
+  if (g->nedge == g->capacity) {
+    size_t cap = g->capacity ? 2 * (size_t)g->capacity : g->n;
+    if (cap > SIZE_MAX / sizeof(Edge) || cap > UINT32_MAX) return 0;
+    Edge *edges = realloc(g->edges, cap * sizeof(Edge));
+    if (!edges) return 0;
+    g->edges = edges;
+    g->capacity = (unsigned)cap;
+  }
+  Node *a = &g->node[from], *b = &g->node[to];
+  g->edges[g->nedge] = (Edge){to, a->head, (uint8_t)own, (uint8_t)other};
+  a->head = g->nedge++;
+  b->pending++;
+  if (other > own) {
+    if (!(b->mask & 0x38)) a->prefer[0] += other - own;
+    if (!(b->mask & 0x07)) a->prefer[1] += other - own;
+  }
+  return 1;
+}
+
+/* Timing estimates: OpenE2K/relcc2 (8ec8ee6), spec/isa/timing.md and
+ * control-transfer.md. FP-class includes integer multiplies. Integer
+ * division depends on the quotient: use a small-quotient estimate, not a
+ * worst-case padding penalty on every division. Interlocks cover misses. */
+static int data_edge(Graph *g, unsigned from, unsigned to, unsigned token, int store_data) {
+  if (from == NONE) return 1;
+  const AirE2kInsn *a = &g->insn[from], *b = &g->insn[to];
+  AirE2kOpcode op = a->op;
+  unsigned own = 1, other = 1;
+  if (token >= MEM) {
+    if (load_op(b->op)) own = other = 2;
+  } else if (token == TRAP) {
+    /* Order potentially trapping integer division against guest memory. */
+  } else if (token >= CTPR) {
+    own = other = a->control == AIR_E2K_PREP_DISP ? 5 :
+                  a->control == AIR_E2K_PREP_RETURN ? 6 : 9;
+  } else if (token >= PRED) {
+    int fp = op >= AIR_E2K_FCMPEQSB;
+    own = other = transfer(b) ? (fp ? 5 : 3) : fp ? 4 : g->iset >= 6 ? 1 : 2;
+  } else if (op == AIR_E2K_MOVTD) {
+    own = 2;
+    other = 4;
+  } else if (load_op(op)) {
+    own = g->iset >= 6 ? 5 : 3;
+    other = store_data || g->iset >= 6 ? own : 4;
+  } else if (fp_pipe(op)) {
+    unsigned base = 4;
+    if (divider(op))
+      base = op == AIR_E2K_FDIVD || op == AIR_E2K_FSQRTTD ? 14 :
+             op == AIR_E2K_FSQRTS ? 12 : 11;
+    own = (store_data || fp_pipe(b->op)) ? base : base + 2;
+    other = base + 2;
+  } else {
+    other = store_data ? 1 : 2;
+  }
+  return add_edge(g, from, to, own, other);
+}
+
+static int read_token(Graph *g, unsigned id, unsigned token, unsigned *k, int data) {
+  if (token == NONE) return 1;
+  if (*k == MAX_READS || !data_edge(g, g->last[token], id, token, data)) return 0;
+  unsigned index = id * MAX_READS + (*k)++;
+  g->next_read[index] = g->readers[token];
+  g->readers[token] = index;
+  return 1;
+}
+
+static int write_token(Graph *g, unsigned id, unsigned token) {
+  if (!add_edge(g, g->last[token], id, 1, 1)) return 0;
+  /* The packet reads the incoming GPR file. A later write may therefore
+   * share a packet with the final read, never issue before it. This matters
+   * when the allocator reuses a temporary at its last consumer. */
+  unsigned war = token < PRED ? 0 : 1;
+  for (unsigned r = g->readers[token]; r != NONE; r = g->next_read[r])
+    if (!add_edge(g, r / MAX_READS, id, war, war)) return 0;
+  g->readers[token] = NONE;
+  g->last[token] = id;
+  return 1;
+}
+
+static int build_node(Graph *g, unsigned id) {
+  Node *node = &g->node[id];
+  const AirE2kInsn *i = &g->insn[id];
+  unsigned k = 0, dst = NONE;
+  if (conditional(i) && (i->condition < 0x40 || i->condition > 0x7f)) return 0;
+  if (i->control == AIR_E2K_PREP_MOVTD) {
+    if (i->src1 || i->memory || conditional(i) || (i->channels && i->channels != 1)) return 0;
+    node->mask = 1;
+  } else if (i->control != AIR_E2K_ALS) {
+    if (i->channels || i->memory || (transfer(i) ? id + 1 != g->n : conditional(i)))
+      return 0;
+    node->mask = PREP_MASK;
+  } else {
+    node->mask = air_e2k_channels(i->op);
+    if (i->channels) node->mask &= i->channels;
+    if (!node->mask || (i->channels & ~63u) ||
+        (merge_op(i->op) && !conditional(i)) ||
+        (i->memory && !load_op(i->op) && !store_op(i->op)) ||
+        ((i->op == AIR_E2K_RRD_IP || i->op == AIR_E2K_GETSP) && g->n != 1))
+      return 0;
+  }
+  node->head = NONE;
+  unsigned ch = 0;
+  while (!(node->mask & (1u << ch))) ++ch;
+  for (unsigned m = node->mask; m; m &= m - 1) node->options++;
+  /* Validate operands using the encoder before indexing token tables.
+   * In particular, malformed CTPRs and predicates cannot alias GPRs. */
+  AirE2kBundle trial = {0};
+  if (!place(&trial, i, ch)) return 0;
+  if (conditional(i) && !read_token(g, id, PRED + (i->condition & 31), &k, 0))
+    return 0;
+  if (transfer(i))
+    return i->control != AIR_E2K_CT || read_token(g, id, CTPR + i->dst - 1, &k, 0);
+  if (i->control == AIR_E2K_PREP_DISP || i->control == AIR_E2K_PREP_RETURN)
+    return write_token(g, id, i->control == AIR_E2K_PREP_RETURN ? CTPR + 2 : CTPR + i->dst - 1);
+  if (i->control == AIR_E2K_PREP_MOVTD)
+    return (i->src2.kind || read_token(g, id, reg_id((unsigned)i->src2.value), &k, 0)) &&
+           write_token(g, id, CTPR + i->dst - 1);
+  if (!unary(i->op) && !read_token(g, id, reg_id(i->src1), &k, 0)) return 0;
+  if (!i->src2.kind && !read_token(g, id, reg_id((unsigned)i->src2.value), &k, 0))
+    return 0;
+  if (load_op(i->op) || store_op(i->op)) {
+    /* Only backend-owned slots may use a private alias id. A collision
+     * only serializes unrelated slots; it cannot conceal a dependency. */
+    unsigned mem = i->memory ? MEM + 1 + (i->memory - 1) % MEM_BUCKETS : MEM;
+    if (!i->memory && !read_token(g, id, TRAP, &k, 0)) return 0;
+    if (store_op(i->op))
+      return read_token(g, id, reg_id(i->dst), &k, 1) && write_token(g, id, mem);
+    if (!read_token(g, id, mem, &k, 0)) return 0;
+  }
+  if (i->op >= AIR_E2K_UDIVS && i->op <= AIR_E2K_SDIVD && !write_token(g, id, TRAP))
+    return 0;
+  if (comparison(i->op)) dst = PRED + i->dst;
+  else dst = reg_id(i->dst);
+  /* A false predicate retains the previous value. MERGE instead writes
+   * one of its two inputs unconditionally. */
+  if (conditional(i) && !merge_op(i->op) && !read_token(g, id, dst, &k, 0)) return 0;
+  return write_token(g, id, dst);
+}
+
+/* Ready-list priority: longest remaining dependency path, then fewest
+ * legal channels, then original order. Near-future candidates live in a
+ * bounded timing wheel instead of rescanning every unscheduled instruction. */
+static int better(const Scheduler *s, unsigned x, unsigned y) {
+  const Node *a = &s->g.node[x], *b = &s->g.node[y];
+  if (a->height != b->height) return a->height > b->height;
+  if (a->options != b->options) return a->options < b->options;
+  return x < y;
+}
+
+static void push(Scheduler *s, unsigned id) {
+  unsigned k = s->size++;
+  while (k && better(s, id, s->heap[(k - 1) / 2])) {
+    s->heap[k] = s->heap[(k - 1) / 2];
+    k = (k - 1) / 2;
+  }
+  s->heap[k] = id;
+}
+
+static unsigned pop(Scheduler *s) {
+  unsigned first = s->heap[0], k = 0, last = s->heap[--s->size];
+  while (2 * k + 1 < s->size) {
+    unsigned child = 2 * k + 1;
+    if (child + 1 < s->size && better(s, s->heap[child + 1], s->heap[child])) child++;
+    if (!better(s, s->heap[child], last)) break;
+    s->heap[k] = s->heap[child];
+    k = child;
+  }
+  s->heap[k] = last;
+  return first;
+}
+
+static void enqueue(Scheduler *s, unsigned id) {
+  Node *n = &s->g.node[id];
+  if (transfer(&s->g.insn[id])) return;
+  unsigned first = (n->mask & (7 | PREP_MASK)) ? n->earliest[0] : NONE;
+  if ((n->mask & 0x38) && n->earliest[1] < first) first = n->earliest[1];
+  if (first <= s->cycle) push(s, id);
+  else {
+    unsigned t = first % CALENDAR;
+    n->next_ready = s->calendar[t];
+    s->calendar[t] = id;
+  }
+}
+
+static void issue(Scheduler *s, unsigned id, unsigned ch) {
+  const Graph *g = &s->g;
+  unsigned cluster = ch >= 3 && ch < 6;
+  const AirE2kInsn *i = &g->insn[id];
+  if (i->control == AIR_E2K_ALS) {
+    if (divider(i->op)) s->divider = s->cycle + 2;
+    /* An integer result in the producer's ALC at +2 can push a 6-cycle
+     * FP-to-integer use out to 7. Avoid the conflict, not every ALC. */
+    if ((i->op >= AIR_E2K_MULS && i->op <= AIR_E2K_SMULHD) ||
+        (i->op >= AIR_E2K_FADDS && i->op <= AIR_E2K_FMULD))
+      s->forbid[(s->cycle + 2) % 3] |= 1u << ch;
+  }
+  s->issued++;
+  for (unsigned j = g->node[id].head; j != NONE; j = g->edges[j].next) {
+    const Edge *e = &g->edges[j];
+    Node *next = &g->node[e->to];
+    for (unsigned k = 0; k < 2; k++) {
+      unsigned cycle = s->cycle + (cluster == k ? e->own : e->other);
+      if (next->earliest[k] < cycle) next->earliest[k] = cycle;
+    }
+    if (!--next->pending) enqueue(s, e->to);
+  }
+}
+
+static unsigned available(const Scheduler *s, unsigned id) {
+  const Node *n = &s->g.node[id];
+  const AirE2kInsn *i = &s->g.insn[id];
+  unsigned mask = n->mask;
+  if (s->cycle < n->earliest[0]) mask &= ~(7u | PREP_MASK);
+  if (s->cycle < n->earliest[1]) mask &= ~0x38u;
+  if (i->control == AIR_E2K_ALS) {
+    if (divider(i->op) && s->cycle < s->divider) return 0;
+    if (!fp_pipe(i->op) && !store_op(i->op) && !comparison(i->op))
+      mask &= ~s->forbid[s->cycle % 3];
+  }
+  return mask;
+}
+
+static unsigned choose(const Node *n, unsigned mask, const unsigned pressure[7]) {
+  unsigned best = NONE, score = NONE;
+  for (unsigned ch = 0; ch < 7; ch++) {
+    if (!(mask & (1u << ch))) continue;
+    /* Leave scarce channels (especially ALC0 and ALC5) available for
+     * constrained operations; break ties by successor cluster affinity. */
+    unsigned cost = pressure[ch] + 4 * n->prefer[ch < 3];
+    if (cost < score) {
+      best = ch;
+      score = cost;
+    }
+  }
+  return best;
+}
+
+static AirE2kPacket blank_packet(unsigned cycle) {
+  AirE2kPacket p = {0};
+  p.cycle = cycle;
+  for (unsigned ch = 0; ch < 6; ch++) p.channel_to_op[ch] = NONE;
+  p.prep = p.transfer = NONE;
+  return p;
+}
+
+static int emit(Scheduler *s, const AirE2kPacket *p) {
+  if (s->result.count == s->capacity) {
+    size_t cap = s->capacity ? 2 * (size_t)s->capacity : 4;
+    if (cap > SIZE_MAX / sizeof(*p) || cap > UINT32_MAX) return 0;
+    AirE2kPacket *packets = realloc(s->result.packets, cap * sizeof(*p));
+    if (!packets) return 0;
+    s->result.packets = packets;
+    s->capacity = (unsigned)cap;
+  }
+  s->result.packets[s->result.count++] = *p;
+  return 1;
+}
+
+static int idle(Scheduler *s, const AirE2kPacket *blank) {
+  if (!s->result.count) return emit(s, blank);
+  AirE2kBundle *prev = &s->result.packets[s->result.count - 1].bundle;
+  /* MCST #123567 (E8C2/E12C/E16C): a following intersecting load needs
+   * an intervening *wide instruction*, not HS.nop in the store packet.
+   * Keep the fix for v3 output too, which also runs on those CPUs. */
+  if (prev->stores || prev->nops == 7) return emit(s, blank);
+  return air_e2k_nop(prev, prev->nops + 1);
+}
+
+static unsigned fill(Scheduler *s, AirE2kPacket *p, unsigned used) {
+  unsigned ids[LOOKAHEAD], masks[LOOKAHEAD], pressure[7] = {0};
+  unsigned n = s->size < LOOKAHEAD ? s->size : LOOKAHEAD;
+  for (unsigned j = 0; j < n; j++) {
+    ids[j] = pop(s);
+    masks[j] = available(s, ids[j]);
+    for (unsigned ch = 0; ch < 7; ch++)
+      if (masks[j] & (1u << ch)) pressure[ch] += 6 / s->g.node[ids[j]].options;
+  }
+  for (unsigned j = 0; j < n; j++) {
+    unsigned id = ids[j], mask = masks[j] & ~used;
+    const Node *node = &s->g.node[id];
+    const AirE2kInsn *i = &s->g.insn[id];
+    if (p->bundle.prepare && i->control == AIR_E2K_PREP_MOVTD) mask = 0;
+    while (mask) {
+      unsigned ch = choose(node, mask, pressure);
+      AirE2kBundle trial = p->bundle;
+      if (place(&trial, i, ch)) {
+        p->bundle = trial;
+        used |= 1u << ch;
+        if (ch == PREP_CHANNEL) p->prep = id;
+        else p->channel_to_op[ch] = id;
+        issue(s, id, ch);
+        break;
+      }
+      mask &= ~(1u << ch);
+    }
+    if (!mask) push(s, id);
+    for (unsigned ch = 0; ch < 7; ch++)
+      if (masks[j] & (1u << ch)) pressure[ch] -= 6 / node->options;
+  }
+
+  return used;
+}
+
+static int predicated(const AirE2kBundle *b) {
+  for (unsigned ch = 0; ch < 6; ch++)
+    if (b->conditions[ch]) return 1;
+  return 0;
+}
+
+static int packet(Scheduler *s) {
+  unsigned t = s->cycle % CALENDAR;
+  for (unsigned i = s->calendar[t]; i != NONE; i = s->g.node[i].next_ready)
+    push(s, i);
+  s->calendar[t] = NONE;
+  AirE2kPacket p = blank_packet(s->cycle);
+  unsigned used = 0;
+  while (s->size && (used & 63) != 63) {
+    unsigned size = s->size, issued = s->issued;
+    used = fill(s, &p, used);
+    /* Only a zero-delay WAR edge can promote a new node into this packet.
+     * Each successful iteration consumes at least one of the seven slots. */
+    if (s->issued == issued || s->size + (s->issued - issued) == size) break;
+  }
+
+  /* An exit can share the last packet only once all preceding instructions
+   * have issued and its predicate and CTPR are ready. Keep predicate readers off
+   * native returns: the interlock can fail on older cores. With a live-in
+   * CTPR3 the scheduler cannot tell native and guest returns apart. */
+  const AirE2kInsn *last = &s->g.insn[s->g.n - 1];
+  const Node *end = &s->g.node[s->g.n - 1];
+  if (s->issued + 1 == s->g.n && transfer(last) && !end->pending &&
+      s->cycle >= end->earliest[0] && !p.bundle.stores &&
+      !(last->control == AIR_E2K_CT && last->dst == 3 && predicated(&p.bundle)) &&
+      place(&p.bundle, last, 0)) {
+    p.transfer = s->g.n - 1;
+    s->issued++;
+  }
+  s->forbid[s->cycle % 3] = 0;
+  if (used || p.transfer != NONE) return emit(s, &p);
+  return idle(s, &p);
+}
+
+void air_e2k_schedule_dispose(AirE2kSchedule *s) {
+  if (!s) return;
+  free(s->packets);
+  memset(s, 0, sizeof(*s));
+}
+
+int air_e2k_schedule(const AirE2kInsn *insn, unsigned n, unsigned iset,
+                     AirE2kSchedule *out) {
+  if (!out || out->packets || iset < 3 || iset > 6 || (n && !insn) || n > UINT32_MAX / 32)
+    return 0;
+  if (!n) {
+    *out = (AirE2kSchedule){0};
+    return 1;
+  }
+  Scheduler s = {0};
+  Graph *g = &s.g;
+  g->insn = insn;
+  g->n = n;
+  g->iset = iset;
+  memset(g->last, 0xff, sizeof(g->last));
+  memset(g->readers, 0xff, sizeof(g->readers));
+  memset(s.calendar, 0xff, sizeof(s.calendar));
+  g->node = calloc(n, sizeof(Node));
+  g->next_read = calloc(n, MAX_READS * sizeof(unsigned));
+  s.heap = calloc(n, sizeof(unsigned));
+  if (!g->node || !g->next_read || !s.heap) goto fail;
+  for (unsigned id = 0; id < n; id++)
+    if (!build_node(g, id)) goto fail;
+  for (unsigned id = n; id-- > 0;) {
+    Node *node = &g->node[id];
+    for (unsigned j = node->head; j != NONE; j = g->edges[j].next) {
+      const Edge *edge = &g->edges[j];
+      unsigned h = edge->own + g->node[edge->to].height;
+      if (node->height < h) node->height = h;
+    }
+    if (!node->pending) enqueue(&s, id);
+  }
+  while (s.issued < n) {
+    if (s.cycle >= 32 * n || !packet(&s)) goto fail;
+    s.cycle++;
+  }
+  /* A load in the next region may alias a final store. */
+  if (s.result.packets[s.result.count - 1].bundle.stores) {
+    AirE2kPacket pad = blank_packet(s.cycle++);
+    if (!emit(&s, &pad)) goto fail;
+  }
+  s.result.cycles = s.cycle;
+  *out = s.result;
+  free(s.heap);
+  free(g->next_read);
+  free(g->node);
+  free(g->edges);
+  return 1;
+
+fail:
+  air_e2k_schedule_dispose(&s.result);
+  free(s.heap);
+  free(g->next_read);
+  free(g->node);
+  free(g->edges);
+  return 0;
+}

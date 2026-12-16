@@ -180,6 +180,7 @@ typedef struct {
   int use_avx;
   uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
   uint8_t target_features;   /* AIR_FEATURE_*; zero keeps baseline ISA. */
+  uint16_t e2k_code_page_offset; /* RX entry mod 4096; keep congruent at load. */
   int frame_size;   /* size of frame locals at negative offsets */
   int neg_span;     /* extent of positive logical frame offsets */
   int extra_frame;  /* static scratch frame bytes (varargs, foreign calls, jump tables) */
