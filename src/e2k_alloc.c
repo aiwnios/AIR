@@ -74,7 +74,13 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
                         unsigned *score, const unsigned *prefix) {
   unsigned owner[AIR_E2K_GPRS];
   const int rr = !!(opt_flags & AIR_E2K_OPT_ALLOC_RR);
-  const unsigned cushion = ncalls ? 16u : 24u;
+  /* E2K-v5 has 64 direct window GPRs (%r0..%r63, no setbn needed) plus 128
+   * based GPRs (%db[0..127]). A wide anti-dependency cushion (48 in leaves,
+   * 32 in non-leaves) costs zero extra call saves (live_set only saves live
+   * regs) and prevents false WAR/WAW serialization across 6-wide VLIW loads
+   * and FP chains (6 IR ops is only ~1-2 VLIW packets on E8C2). */
+  const unsigned cushion = ncalls ? 32u : 48u;
+  const unsigned dead_dist = ncalls ? 32u : 64u;
   const unsigned soft_high = first + cushion < limit ? first + cushion : limit;
   for (unsigned k = 0; k < f->nb; ++k) {
     const AirBlock *b = &f->block[k];
@@ -111,10 +117,10 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
             best_dead = dead;
           }
         }
-        /* Prefer a fresh lane within soft_high if the oldest free lane died
-         * fewer than 6 IR ops ago (keeps multi-cycle chains independent). */
+        /* Prefer a fresh lane within soft_high until the oldest free lane died
+         * at least dead_dist IR ops ago (keeps parallel load/FP chains disjoint). */
         if (r == limit) {
-          if (best != limit && (i + 1 >= best_dead + 6 || high >= soft_high)) {
+          if (best != limit && (i + 1 >= best_dead + dead_dist || high >= soft_high)) {
             r = best;
           } else if (high < limit) {
             r = high++;

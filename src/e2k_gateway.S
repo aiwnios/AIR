@@ -80,6 +80,12 @@ air_e2k_native_thunk:
   std,5 %dr10,AIR_E2K_E_SP,%dr12 }
 { ldd,0 %dr10,AIR_E2K_E_THREAD,%dr14
   std,2 %dr10,AIR_E2K_E_FP,%dr11 }
+{ std,2 %dr10,AIR_E2K_E_SAVED_G,%dg26
+  std,5 %dr10,AIR_E2K_E_SAVED_G+8,%dg27 }
+{ std,2 %dr10,AIR_E2K_E_SAVED_G+16,%dg28
+  std,5 %dr10,AIR_E2K_E_SAVED_G+24,%dg29 }
+{ std,2 %dr10,AIR_E2K_E_SAVED_G+32,%dg30
+  std,5 %dr10,AIR_E2K_E_SAVED_G+40,%dg31 }
 #if AIR_E2K_PROFILE
 /* Before the import, preserve its arguments below WBS=12. Sampling on
  * return would miss non-returning imports and could read a retired stack.
@@ -106,9 +112,15 @@ air_e2k_native_thunk:
 #endif
   ldd,3 %dr14,AIR_E2K_T_FS,%dg16
   ldd,5 %dr14,AIR_E2K_T_GS,%dg17 }
+{ ldd,0 %dr10,AIR_E2K_E_SAVED_G,%dg26
+  ldd,2 %dr10,AIR_E2K_E_SAVED_G+8,%dg27
+  ldd,3 %dr10,AIR_E2K_E_SAVED_G+16,%dg28
+  ldd,5 %dr10,AIR_E2K_E_SAVED_G+24,%dg29 }
 { movtd,0 %dr8,%ctpr1
   addd,1 %dr14,AIR_E2K_T_PENDING,%dr15
-  ldd,2 %dr14,AIR_E2K_T_STOP,%dr2 }
+  ldd,2 %dr14,AIR_E2K_T_STOP,%dr2
+  ldd,3 %dr10,AIR_E2K_E_SAVED_G+32,%dg30
+  ldd,5 %dr10,AIR_E2K_E_SAVED_G+40,%dg31 }
 { cmpedb,0 %dr13,0,%pred0
   ord,1 %dr1,%dr2,%dr3 }
 { cmpedb,0 %dr3,0,%pred2
@@ -144,6 +156,12 @@ profile_count AIR_E2K_T_POLLS
 #endif
   ldd,3 %dr14,AIR_E2K_T_FS,%dg16
   ldd,5 %dr14,AIR_E2K_T_GS,%dg17 }
+{ ldd,0 %dr10,AIR_E2K_E_SAVED_G,%dg26
+  ldd,2 %dr10,AIR_E2K_E_SAVED_G+8,%dg27
+  ldd,3 %dr10,AIR_E2K_E_SAVED_G+16,%dg28
+  ldd,5 %dr10,AIR_E2K_E_SAVED_G+24,%dg29 }
+{ ldd,0 %dr10,AIR_E2K_E_SAVED_G+32,%dg30
+  ldd,3 %dr10,AIR_E2K_E_SAVED_G+40,%dg31 }
 { ldd,0 %dr14,AIR_E2K_T_STOP,%dr2
   std,2 %dr14,AIR_E2K_T_POLLING,%dr1 }
 { cmpedb,0 %dr13,0,%pred0
@@ -184,6 +202,12 @@ profile_count AIR_E2K_T_SAVES
   std,5 %dr0,AIR_E2K_C_PC,%dr8 }
 { std,2 %dr0,AIR_E2K_C_SP,%dr12
   std,5 %dr0,AIR_E2K_C_FP,%dr11 }
+{ std,2 %dr0,AIR_E2K_C_G26,%dg26
+  std,5 %dr0,AIR_E2K_C_G26+8,%dg27 }
+{ std,2 %dr0,AIR_E2K_C_G26+16,%dg28
+  std,5 %dr0,AIR_E2K_C_G26+24,%dg29 }
+{ std,2 %dr0,AIR_E2K_C_G26+32,%dg30
+  std,5 %dr0,AIR_E2K_C_G26+40,%dg31 }
 { std,2 %dr0,AIR_E2K_C_SCOPE,%dr13
   std,5 %dr0,AIR_E2K_C_STACK_HI,%dr14
   addd,0 0,0,%dr0
@@ -208,14 +232,20 @@ profile_count AIR_E2K_T_TRANSFERS
   ldd,2 %dr10,AIR_E2K_E_LEAVE,%dr8
   ldd,3 %dr14,AIR_E2K_T_FS,%dg16
   ldd,5 %dr14,AIR_E2K_T_GS,%dg17 }
+{ ldd,0 %dr15,AIR_E2K_C_G26,%dg26
+  ldd,2 %dr15,AIR_E2K_C_G26+8,%dg27
+  ldd,3 %dr15,AIR_E2K_C_G26+16,%dg28
+  ldd,5 %dr15,AIR_E2K_C_G26+24,%dg29 }
 { movtd,0 %dr13,%ctpr1
   cmpedb,1 %dr1,0,%pred0
   ldd,2 %dr15,AIR_E2K_C_STACK_HI,%dr4
-  addd,3 0,0,%dr2
+  ldd,3 %dr15,AIR_E2K_C_G26+32,%dg30
+  ldd,5 %dr15,AIR_E2K_C_G26+40,%dg31
   addd,4 0,1,%dr0 }
-{ cmpedb,0 %dr1,%dr3,%pred1
+{ addd,0 0,0,%dr2
+  cmpedb,1 %dr1,%dr3,%pred1
 #if AIR_E2K_LINK_BYPASS
-  cmpedb,1 %dr1,%dr3,%pred31
+  cmpedb,4 %dr1,%dr3,%pred31
 #endif
   std,2 %dr10,AIR_E2K_E_STACK_HI,%dr4 ? %pred0
   ct %ctpr1 ? %pred0 }
@@ -233,6 +263,12 @@ profile_count AIR_E2K_T_TRANSFERS
 { std,2 %dr14,AIR_E2K_T_PENDING+24,%dr1
   std,5 %dr14,AIR_E2K_T_PENDING,%dr13
   addd,0 0,0,%dr0 }
+{ std,2 %dr14,AIR_E2K_T_PENDING+AIR_E2K_C_G26,%dg26
+  std,5 %dr14,AIR_E2K_T_PENDING+AIR_E2K_C_G26+8,%dg27 }
+{ std,2 %dr14,AIR_E2K_T_PENDING+AIR_E2K_C_G26+16,%dg28
+  std,5 %dr14,AIR_E2K_T_PENDING+AIR_E2K_C_G26+24,%dg29 }
+{ std,2 %dr14,AIR_E2K_T_PENDING+AIR_E2K_C_G26+32,%dg30
+  std,5 %dr14,AIR_E2K_T_PENDING+AIR_E2K_C_G26+40,%dg31 }
 { std,2 %dr14,AIR_E2K_T_PENDING+32,%dr4
   ct %ctpr3 }
 

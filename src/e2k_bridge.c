@@ -17,6 +17,7 @@ CHECK(AirE2kEntry, words, AIR_E2K_E_WORDS);
 CHECK(AirE2kEntry, sentinel, AIR_E2K_E_SENTINEL);
 #endif
 CHECK(AirE2kEntry, stack_hi, AIR_E2K_E_STACK_HI);
+CHECK(AirE2kEntry, saved_g, AIR_E2K_E_SAVED_G);
 CHECK(AirE2kThread, fs, AIR_E2K_T_FS);
 CHECK(AirE2kThread, gs, AIR_E2K_T_GS);
 CHECK(AirE2kThread, pending, AIR_E2K_T_PENDING);
@@ -41,6 +42,7 @@ CHECK(AirE2kContext, sp, AIR_E2K_C_SP);
 CHECK(AirE2kContext, fp, AIR_E2K_C_FP);
 CHECK(AirE2kContext, scope, AIR_E2K_C_SCOPE);
 CHECK(AirE2kContext, stack_hi, AIR_E2K_C_STACK_HI);
+CHECK(AirE2kContext, g, AIR_E2K_C_G26);
 #undef CHECK
 #endif
 

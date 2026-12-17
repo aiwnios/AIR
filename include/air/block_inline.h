@@ -3,8 +3,16 @@
 #pragma once
 #include "block_ir.h"
 
+#ifdef __e2k__
+/* E2K-v5 has 128 KiB L1I (256-byte lines), 6-wide VLIW, and ~20-cycle guest
+ * call/return overhead, so aggressive leaf inlining pays off far more than
+ * on OoO x86/ARM. */
+enum { AIR_INLINE_VALUES = 24, AIR_INLINE_SOURCE_VALUES = 64,
+       AIR_INLINE_ARGS = 8, AIR_INLINE_CALLER_VALUES = 2048 };
+#else
 enum { AIR_INLINE_VALUES = 8, AIR_INLINE_SOURCE_VALUES = 32,
        AIR_INLINE_ARGS = 4, AIR_INLINE_CALLER_VALUES = 512 };
+#endif
 
 typedef struct {
   AirValue value[AIR_INLINE_VALUES];
@@ -55,22 +63,23 @@ typedef struct {
   AirInlineLeaf leaf;
   unsigned ids[AIR_INLINE_SOURCE_VALUES];
   struct { int64_t off; unsigned value; } homes[AIR_INLINE_ARGS];
-  unsigned nhome, visited, branches;
+  struct { uint64_t var; unsigned value; } vhomes[AIR_INLINE_ARGS];
+  unsigned nhome, nvhome, visited, branches;
 } AirInlineExtract;
 
-/* AIR has block-local SSA and this extractor admits at most 32 source
- * values. Work backward in one word to avoid charging dead definitions.
+/* AIR has block-local SSA and this extractor admits at most AIR_INLINE_SOURCE_VALUES
+ * source values. Work backward in one 64-bit word to avoid charging dead definitions.
  * Keep dependencies of argument homes, which may be read by either arm. */
-static inline uint32_t air_inline_block_live(const AirFunction *f, const AirBlock *b) {
-  uint32_t live = (b->exit == AIR_RET || b->exit == AIR_JNZ)
-                    ? UINT32_C(1) << b->result : 0;
+static inline uint64_t air_inline_block_live(const AirFunction *f, const AirBlock *b) {
+  uint64_t live = (b->exit == AIR_RET || b->exit == AIR_JNZ)
+                    ? UINT64_C(1) << b->result : 0;
   for (unsigned i = b->end; i-- > b->start;) {
     const AirValue *v = &f->v[i];
-    if (!(live & (UINT32_C(1) << i)) && v->op != AIR_STORE) continue;
+    if (!(live & (UINT64_C(1) << i)) && v->op != AIR_STORE && v->op != AIR_VSET) continue;
     int arity = air_arity(v->op);
-    if (arity >= 1) live |= UINT32_C(1) << v->a;
-    if (arity >= 2) live |= UINT32_C(1) << v->b;
-    if (arity == 3) live |= UINT32_C(1) << v->c;
+    if (arity >= 1) live |= UINT64_C(1) << v->a;
+    if (arity >= 2) live |= UINT64_C(1) << v->b;
+    if (arity == 3) live |= UINT64_C(1) << v->c;
   }
   return live;
 }
@@ -85,12 +94,30 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
   AirInlineLeaf *leaf = &ctx->leaf;
   unsigned *ids = ctx->ids;
   const AirBlock *b = &f->block[k];
-  uint32_t live = f->block[0].exit == AIR_RET ? UINT32_MAX : air_inline_block_live(f, b);
+  uint64_t live = f->block[0].exit == AIR_RET ? ~UINT64_C(0) : air_inline_block_live(f, b);
   for (unsigned i = b->start; i < b->end; i++) {
     AirValue v = f->v[i];
     ids[i] = UINT32_MAX;
     if (v.op == AIR_NOP || v.op == AIR_FRAME_ADDR) continue;
     if (air_is_float_type(v.type)) return UINT32_MAX;
+    /* Support read-only VALUE_ARGS AirVars (VSET of AIR_ARG in entry block,
+     * VGET in entry or branch arms). */
+    if (v.op == AIR_VSET || v.op == AIR_VGET) {
+      unsigned j = 0;
+      while (j < ctx->nvhome && ctx->vhomes[j].var != v.imm) j++;
+      if (v.op == AIR_VGET) {
+        if (j == ctx->nvhome || leaf->value[ctx->vhomes[j].value].type != v.type)
+          return UINT32_MAX;
+        ids[i] = ctx->vhomes[j].value;
+      } else {
+        unsigned src = ids[v.a];
+        if (k || j != ctx->nvhome || ctx->nvhome == AIR_INLINE_ARGS || src == UINT32_MAX ||
+            leaf->value[src].op != AIR_ARG) return UINT32_MAX;
+        ctx->vhomes[ctx->nvhome].var = v.imm;
+        ctx->vhomes[ctx->nvhome++].value = src;
+      }
+      continue;
+    }
     int ref_read = v.op == AIR_LOAD && f->v[v.a].op != AIR_FRAME_ADDR;
     if (ref_read && (k || b->exit != AIR_RET)) return UINT32_MAX;
     if (v.op == AIR_STORE || (v.op == AIR_LOAD && !ref_read)) {
@@ -115,7 +142,7 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
       continue;
     }
     if (v.op != AIR_ARG && !ref_read && !air_inline_pure(&v)) return UINT32_MAX;
-    if (!(live & (UINT32_C(1) << i))) continue;
+    if (!(live & (UINT64_C(1) << i))) continue;
     /* Block-local SSA repeats arguments and literals on different arms.
      * Reuse their template IDs so those copies don't consume the budget. */
     if (ctx->branches && (v.op == AIR_ARG || v.op == AIR_IMM)) {

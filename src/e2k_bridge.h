@@ -45,13 +45,13 @@
 #define AIR_E2K_PROFILE 0
 #endif
 #if AIR_E2K_PROFILE
-#define AIR_E2K_T_SAMPLE 104
-#define AIR_E2K_T_SAVES 112
-#define AIR_E2K_T_TASK_SAVES 120
-#define AIR_E2K_T_JUMPS 128
-#define AIR_E2K_T_TRANSFERS 136
-#define AIR_E2K_T_POLLS 144
-#define AIR_E2K_T_STOPS 152
+#define AIR_E2K_T_SAMPLE 152
+#define AIR_E2K_T_SAVES 160
+#define AIR_E2K_T_TASK_SAVES 168
+#define AIR_E2K_T_JUMPS 176
+#define AIR_E2K_T_TRANSFERS 184
+#define AIR_E2K_T_POLLS 192
+#define AIR_E2K_T_STOPS 200
 #define AIR_E2K_DEPTH_LAST 32
 #endif
 
@@ -66,21 +66,27 @@
 #define AIR_E2K_E_TAIL 48
 #define AIR_E2K_E_WORDS 64
 #define AIR_E2K_E_STACK_HI 128
+#if AIR_E2K_LINK_BYPASS
+#define AIR_E2K_E_SAVED_G 152
+#else
+#define AIR_E2K_E_SAVED_G 136
+#endif
 #define AIR_E2K_T_FS 0
 #define AIR_E2K_T_GS 8
 #define AIR_E2K_T_PENDING 16
-#define AIR_E2K_T_EVENTS 64
-#define AIR_E2K_T_POLL 72
-#define AIR_E2K_T_STOP 80
-#define AIR_E2K_T_POLLING 88
-#define AIR_E2K_T_OWNER 96
-#define AIR_E2K_TASK_OWNER 40
-#define AIR_E2K_TASK_FS 48
+#define AIR_E2K_T_EVENTS 112
+#define AIR_E2K_T_POLL 120
+#define AIR_E2K_T_STOP 128
+#define AIR_E2K_T_POLLING 136
+#define AIR_E2K_T_OWNER 144
+#define AIR_E2K_TASK_OWNER 88
+#define AIR_E2K_TASK_FS 96
 #define AIR_E2K_C_PC 0
 #define AIR_E2K_C_SP 8
 #define AIR_E2K_C_FP 16
 #define AIR_E2K_C_SCOPE 24
 #define AIR_E2K_C_STACK_HI 32
+#define AIR_E2K_C_G26 40
 
 #if !defined(__ASSEMBLER__) && !defined(AIR_E2K_ASM)
 #include <stddef.h>
@@ -93,6 +99,7 @@ typedef struct AirE2kEntry AirE2kEntry;
  * intentionally absent: the scheduler selects Fs before restoring a task. */
 typedef struct {
   uint64_t pc, sp, fp, scope, stack_hi;
+  uint64_t g[6]; /* Callee-saved guest local globals %g26..%g31 */
 } AirE2kContext;
 
 /* Only the scheduler can reattach a detached task. A generic exception
@@ -138,6 +145,7 @@ struct AirE2kEntry {
 #if AIR_E2K_LINK_BYPASS
   uint64_t sentinel[2]; /* original profiling FP and native leave PC */
 #endif
+  uint64_t saved_g[6]; /* %g26..%g31 preserved across native C calls */
   /* The root mapping is reused by later C entries, never by a detached
    * task. Its native scope is immutable even while task scopes change. */
   uint64_t native_scope, native_lo, native_top;

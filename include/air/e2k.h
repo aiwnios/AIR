@@ -20,7 +20,11 @@ enum {
   AIR_E2K_OPT_SCHED_L1    = 1u << 3, /* Resource-aware LTS/CDS/cluster VLIW scheduler */
   AIR_E2K_OPT_SCHED_L2    = 1u << 4, /* Multi-pass best-of-K scheduler + wider REGION */
   AIR_E2K_OPT_IFCONV      = 1u << 5, /* Predicated if-conversion + safe ,sm + pred rotation */
-  AIR_E2K_OPT_IPD_POLICY  = 1u << 6  /* Cycle-lead DISP+CT + smart SS.ipd prefetch control */
+  AIR_E2K_OPT_IPD_POLICY  = 1u << 6, /* Cycle-lead DISP+CT + smart SS.ipd prefetch control */
+  AIR_E2K_OPT_ADDR_FOLD   = 1u << 7, /* [base+imm] load/store folding & private frame buckets */
+  AIR_E2K_OPT_FP_OPT      = 1u << 8, /* Exact I2F/U2F fold, pow2 FDIV->FMUL & int pow2, pred/tmp rotation */
+  AIR_E2K_OPT_CALLEE_SAVED = 1u << 9, /* Callee-saved guest register bank in %g26..%g31 */
+  AIR_E2K_OPT_TCO          = 1u << 10 /* Jump-only tail-call optimization (ct %ctpr1 with restored frame) */
 };
 
 /* Optional caller-owned output for AIR_TARGET_E2K. Supply at least f->nb
