@@ -1,0 +1,82 @@
+/* E-graph + Apter-64 pre-RA instruction scheduler for AIR.
+ *
+ * Operates in-place per basic block on AirFunction before target register
+ * allocation. Combines:
+ *   1. E-graph equality saturation & target-cost extraction (AIR_SCHED_MODE_EGRAPH):
+ *      hashconsed GVN/CSE, algebraic identities, power-of-2 strength reduction,
+ *      constant reassociation, distributive factoring, and associative
+ *      tree-height balancing to reduce critical-path latency and register
+ *      pressure before scheduling.
+ *   2. Hybrid Apter-64 columnar bitmask (N <= 64, zero-alloc L1d-resident) /
+ *      CSR (N > 64) dependency DAG covering SSA RAW, AirVar RAW/WAR/WAW,
+ *      frame-disambiguated memory aliasing, and call/atomic/trap barriers.
+ *   3. Target-parameterized bidirectional register-pressure + critical-path +
+ *      stall + resource list scheduler, gated by PGO block_counts / branch_prob.
+ *   4. Strict air_can_schedule(f) bypass for inline asm or pinned registers. */
+#pragma once
+
+#include "air.h"
+#include "block_ir.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+  unsigned gpr_limit;     /* GPR live budget before spilling begins. */
+  unsigned fpr_limit;     /* FPR/XMM live budget before spilling begins. */
+  unsigned issue_width;   /* Nominal instructions issued per cycle. */
+  unsigned alu_units;     /* Integer ALU pipelines per cycle. */
+  unsigned fp_units;      /* Floating-point / SIMD pipelines per cycle. */
+  unsigned mem_units;     /* Memory load/store pipelines per cycle. */
+  uint8_t lat_alu;        /* Simple integer arithmetic latency. */
+  uint8_t lat_mul;        /* Integer multiply latency. */
+  uint8_t lat_div;        /* Integer divide/modulo latency. */
+  uint8_t lat_load;       /* Memory load latency. */
+  uint8_t lat_fadd;       /* FP add/sub/cmp/convert latency. */
+  uint8_t lat_fmul;       /* FP multiply latency. */
+  uint8_t lat_fdiv;       /* FP divide/sqrt latency. */
+  uint8_t prefer_latency; /* Non-zero for in-order/VLIW targets (RV64, E2K). */
+} AirSchedTarget;
+
+typedef enum {
+  AIR_SCHED_MODE_OFF = 0,    /* Tier 0: bypass scheduling completely. */
+  AIR_SCHED_MODE_FAST = 1,   /* Tier 1: fast Apter-64 / top-down list sched. */
+  AIR_SCHED_MODE_FULL = 2,   /* Bidirectional pressure+latency (no e-graph). */
+  AIR_SCHED_MODE_EGRAPH = 3, /* Tier 2 / AOT: e-graph saturation + bidir sched. */
+} AirSchedMode;
+
+typedef struct {
+  unsigned blocks_considered;
+  unsigned blocks_scheduled;
+  unsigned blocks_reordered;
+  unsigned blocks_pgo_skipped;
+  unsigned blocks_hot;
+  unsigned apter64_regions;
+  unsigned csr_regions;
+  unsigned egraph_rewrites;
+  unsigned egraph_nodes_saved;
+  unsigned peak_gpr_before;
+  unsigned peak_gpr_after;
+  unsigned peak_fpr_before;
+  unsigned peak_fpr_after;
+  unsigned crit_cycles_before;
+  unsigned crit_cycles_after;
+} AirSchedStats;
+
+/* Return the scheduling model for a target architecture. */
+AirSchedTarget air_sched_target_default(AirTarget target);
+
+/* Schedule basic blocks of f in place and refresh alloc->last if alloc != NULL.
+ * Returns 1 on success (including clean bypass), 0 only on allocation failure. */
+int air_schedule(AirFunction *f, AirAllocation *alloc, AirTarget target,
+                 AirSchedMode mode, AirSchedStats *stats);
+
+/* Same as air_schedule() with an explicit target scheduling model. */
+int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
+                             const AirSchedTarget *tgt, AirSchedMode mode,
+                             AirSchedStats *stats);
+
+#ifdef __cplusplus
+}
+#endif

@@ -113,6 +113,13 @@ cc_test(
     deps = [":air"],
 )
 
+cc_test(
+    name = "air_sched_test",
+    size = "small",
+    srcs = ["tests/test_air_sched.c"],
+    deps = [":air"],
+)
+
 exports_files(["tests/fuzz_block_backend.c"])
 
 filegroup(

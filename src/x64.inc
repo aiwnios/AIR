@@ -1,4 +1,5 @@
 #include "private.h"
+#include "air/block_sched.h"
 #include "air/x64_layout.h"
 
 int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
@@ -14,7 +15,11 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
   X64Layout layout = {0};
   AirOffsets off = {0};
   X64Stream code = {0};
-  int ok = air_optimize(f, &a) && x64_allocate(f, &a, &layout) &&
+  AirTarget sched_target = AIR_X64_WIN64 ? AIR_TARGET_X64_WIN64 : AIR_TARGET_X64_SYSV;
+  AirSchedMode sched_mode = f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST;
+  int ok = air_optimize(f, &a) &&
+           air_schedule(f, &a, sched_target, sched_mode, NULL) &&
+           x64_allocate(f, &a, &layout) &&
            x64_generate_mode(f, &a, &layout, &off, &code, 0) &&
            air_begin_relocs(relocs,f,off.nblob_refs);
   if (ok && relocs) {
