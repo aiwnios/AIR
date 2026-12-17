@@ -260,9 +260,18 @@ static void call_guest(Wasm *w,const AirFunction *f,const AirCall *call,
 }
 
 static void call_runtime(Wasm *w,const AirFunction *f,const AirCall *call,
-                          unsigned base,unsigned id,const WasmCalls *calls) {
+                          unsigned base,unsigned id,const WasmCalls *calls,int bundle) {
   unsigned callee=base+id;
   const AirWasmJitOptions *opt=calls->opt;
+  if (bundle && f->v[id].op==AIR_IMM && f->v[id].imm>=opt->guest_base) {
+    /* Within the AOT HCRT bundle, imports 0..4 precede bundle function 0,
+     * so guest table index `addr` is static WASM function index
+     * 5 + (addr - guest_base). Emitting direct `call` eliminates table.size,
+     * table.get, ref.is_null, fallback call_indirect, and enables Turboshaft inlining. */
+    call_args(w,f,call,base);
+    local(w,0x10,(unsigned)(5u+(f->v[id].imm-opt->guest_base)));
+    return;
+  }
   if (calls->host==UINT_MAX) {
     call_guest(w,f,call,base,callee,calls->jit,calls->indirect_type);
     return;
@@ -303,10 +312,66 @@ static void try_cookie(Wasm *w,unsigned top,unsigned size) {
   iconst(w,0x42,UINT64_C(1)<<63); put(w,0x84);
 }
 
+/* Match `addr = base + imm` within the same block so AIR_LOAD / AIR_STORE fold
+ * the constant displacement directly into WASM `memarg.offset`. V8 Turboshaft
+ * folds `offset <= INT32_MAX` into native `[mem_start + index + disp32]`
+ * addressing and shares memory64 bounds checks across fields of a base pointer.
+ *
+ * Soundness on memory64: WASM computes effective address `index + offset`
+ * WITHOUT 64-bit wraparound (`unsigned u64 index + u32 offset`), whereas AIR_ADD
+ * wraps mod 2^64. If a base were a negative signed offset (e.g. -8) added to a
+ * large constant base (e.g. 0x100000), folding that constant into memarg.offset
+ * would evaluate `0xfffffff8 + 0x100000` > 4GiB and trap OOB. Therefore only fold
+ * when `base` is an AIR_FRAME_ADDR (always a positive stack pointer in linear
+ * memory, safe up to INT32_MAX) OR `imm < 1024` (Emscripten reserves [0, 1024) as
+ * a NULL guard, so a valid struct access with small field offset < 1024 cannot
+ * arise from negative-index wraparound into a valid pointer >= 1024). */
+static int wasm_match_mem_offset(const AirFunction *f,unsigned blk_start,
+                                 unsigned addr_id,unsigned *base_out,uint32_t *off_out) {
+  if (addr_id<blk_start) return 0;
+  const AirValue *va=&f->v[addr_id];
+  if (va->op!=AIR_ADD || wt(va->type)!=W_I64) return 0;
+  if (f->v[va->b].op==AIR_IMM && f->v[va->a].op!=AIR_IMM && wt(f->v[va->a].type)==W_I64) {
+    uint64_t imm=f->v[va->b].imm;
+    if ((f->v[va->a].op==AIR_FRAME_ADDR && imm<=INT32_MAX) || imm<1024) {
+      *base_out=va->a;
+      *off_out=(uint32_t)imm;
+      return 1;
+    }
+  }
+  if (f->v[va->a].op==AIR_IMM && f->v[va->b].op!=AIR_IMM && wt(f->v[va->b].type)==W_I64) {
+    uint64_t imm=f->v[va->a].imm;
+    if ((f->v[va->b].op==AIR_FRAME_ADDR && imm<=INT32_MAX) || imm<1024) {
+      *base_out=va->b;
+      *off_out=(uint32_t)imm;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int wasm_value_only_used_by(const AirFunction *f,const AirAllocation *alloc,
+                                   const AirBlock *b,unsigned id,unsigned user) {
+  if (alloc->last[id]!=user+1) return 0;
+  for (unsigned j=id+1;j<user;j++) {
+    if (!alloc->last[j]) continue;
+    const AirValue *v=&f->v[j];
+    int n=air_arity(v->op);
+    if ((n>=1 && v->a==id) || (n>=2 && v->b==id) || (n>=3 && v->c==id)) return 0;
+    if (v->op==AIR_CALL) {
+      const AirCall *c=&f->calls[v->aux];
+      for (unsigned a=0;a<c->nargs;a++)
+        if (f->call_args[c->arg_start+a].val==id) return 0;
+    }
+  }
+  (void)b;
+  return 1;
+}
+
 #define GET(j) local(w,0x20,base+(j))
-static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
+static int emit_value(Wasm *w,const AirFunction *f,unsigned blk_start,unsigned i,unsigned base,
                       const uint8_t *pt,int memory64,int aux,unsigned scratch,unsigned frame_top,
-                      unsigned frame_cell,const WasmCalls *calls,unsigned try_target,AirRelocs *pending) {
+                      unsigned frame_cell,const WasmCalls *calls,int bundle,unsigned try_target,AirRelocs *pending) {
   const AirValue *v=&f->v[i];
   unsigned t=wt(v->type), op=0, arity=0;
   unsigned a=air_arity(v->op)>0 ? wt(f->v[v->a].type) : W_I64;
@@ -372,9 +437,12 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
   case AIR_LOAD: case AIR_STORE: {
     int store=v->op==AIR_STORE;
     if (a!=W_I64 || !(op=memop(store,(unsigned)v->aux,store?b:t))) return 0;
-    address(w,base+v->a,memory64);
+    unsigned mem_base=v->a;
+    uint32_t mem_off=0;
+    wasm_match_mem_offset(f,blk_start,v->a,&mem_base,&mem_off);
+    address(w,base+mem_base,memory64);
     if (store) GET(v->b);
-    put(w,op); put(w,0); put(w,0);  /* unaligned, offset zero */
+    put(w,op); put(w,0); uleb(w,mem_off); /* unaligned, folded constant offset */
     if (store) return 1;
     break;
   }
@@ -427,7 +495,7 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned i,unsigned base,
     }
     if (frame_cell!=UINT_MAX)
       enter_nested(w,frame_top,frame_cell,(unsigned)f->frame_size);
-    call_runtime(w,f,call,base,v->a,calls);
+    call_runtime(w,f,call,base,v->a,calls,bundle);
     from_word(w,t);
     if (frame_cell!=UINT_MAX) {
       local(w,0x21,base+i);
@@ -585,29 +653,49 @@ result:
 }
 #undef GET
 
-static void wasm_switch_jump(Wasm *w, unsigned dst, unsigned k, unsigned nb,
+/* Each backedge to h extends one lexical loop interval [h,end). Accept a
+ * forest of nested/disjoint intervals; no edge may enter an interval except
+ * at its header. Structured loops are critical for V8:
+ * - Liftoff only pins loop-read locals (<29) and hoists memory0 base outside
+ *   the outer loop dispatch when inner loops remain nested.
+ * - Turboshaft builds nested NewLoopHeader()s for LICM and memory64 bounds-check
+ *   hoisting instead of flattening the entire function into a SwitchOp outer loop. */
+typedef struct {
+  unsigned end, parent, labels, closes;
+  unsigned forward_level, loop_level, active;
+} WasmRegion;
+
+static unsigned branch_depth(const WasmRegion *p,unsigned k,unsigned dst) {
+  if (!p) return dst-k-1; /* ordered CFG, or a dispatcher's direct forward edge */
+  return p[k].active-(dst<=k ? p[dst].loop_level : p[dst].forward_level);
+}
+
+static void wasm_switch_jump(Wasm *w, const WasmRegion *regions,
+                             unsigned dst, unsigned k, unsigned nb,
                              unsigned depth, int dispatch, unsigned pc) {
   if (dispatch) {
     iconst(w, 0x41, dst);
     local(w, 0x21, pc);
     local(w, 0x0c, nb - k + depth);
-  } else local(w, 0x0c, dst - k - 1 + depth);
+  } else local(w, 0x0c, branch_depth(regions, k, dst) + depth);
 }
 
-static void wasm_switch_jcc(Wasm *w, unsigned dst, unsigned k, unsigned nb,
+static void wasm_switch_jcc(Wasm *w, const WasmRegion *regions,
+                            unsigned dst, unsigned k, unsigned nb,
                             unsigned depth, int dispatch, unsigned pc) {
   if (!dispatch) {
-    local(w, 0x0d, dst - k - 1 + depth);
+    local(w, 0x0d, branch_depth(regions, k, dst) + depth);
   } else {
     put(w, 0x04); put(w, 0x40); /* if */
-    wasm_switch_jump(w, dst, k, nb, depth + 1, 1, pc);
+    wasm_switch_jump(w, regions, dst, k, nb, depth + 1, 1, pc);
     put(w, 0x0b);
   }
 }
 
 static void wasm_switch_index(Wasm *w, unsigned sel, uint64_t first);
 
-static void wasm_switch_tree(Wasm *w, const AirSwitchCase *c, unsigned n,
+static void wasm_switch_tree(Wasm *w, const WasmRegion *regions,
+                             const AirSwitchCase *c, unsigned n,
                              unsigned dft, unsigned sel, unsigned k, unsigned nb,
                              unsigned depth, int dispatch, unsigned pc) {
   if (n <= 3) {
@@ -621,9 +709,9 @@ static void wasm_switch_tree(Wasm *w, const AirSwitchCase *c, unsigned n,
         iconst(w, 0x42, c[j].key);
         put(w, 0x51); /* i64.eq */
       }
-      wasm_switch_jcc(w, c[j].block, k, nb, depth, dispatch, pc);
+      wasm_switch_jcc(w, regions, c[j].block, k, nb, depth, dispatch, pc);
     }
-    wasm_switch_jump(w, dft, k, nb, depth, dispatch, pc);
+    wasm_switch_jump(w, regions, dft, k, nb, depth, dispatch, pc);
     return;
   }
   unsigned mid = n / 2;
@@ -631,9 +719,9 @@ static void wasm_switch_tree(Wasm *w, const AirSwitchCase *c, unsigned n,
   iconst(w, 0x42, c[mid].key);
   put(w, 0x53); /* i64.lt_s */
   put(w, 0x04); put(w, 0x40);
-  wasm_switch_tree(w, c, mid, dft, sel, k, nb, depth + 1, dispatch, pc);
+  wasm_switch_tree(w, regions, c, mid, dft, sel, k, nb, depth + 1, dispatch, pc);
   put(w, 0x05);
-  wasm_switch_tree(w, c + mid, n - mid, dft, sel, k, nb, depth + 1, dispatch, pc);
+  wasm_switch_tree(w, regions, c + mid, n - mid, dft, sel, k, nb, depth + 1, dispatch, pc);
   put(w, 0x0b);
   /* Both arms branch away. State that explicitly for the Wasm validator. */
   put(w, 0x00);
@@ -644,7 +732,8 @@ static void wasm_switch_index(Wasm *w, unsigned sel, uint64_t first) {
   if (first) { iconst(w, 0x42, 0 - first); put(w, 0x7c); }
 }
 
-static void wasm_switch_compact(Wasm *w, AirSwitchKind kind, const AirSwitchCompact *p,
+static void wasm_switch_compact(Wasm *w, const WasmRegion *regions,
+                                AirSwitchKind kind, const AirSwitchCompact *p,
                                 unsigned dft, unsigned sel, unsigned k, unsigned nb,
                                 int dispatch, unsigned pc) {
   const AirSwitchRun *r = p->runs;
@@ -653,7 +742,7 @@ static void wasm_switch_compact(Wasm *w, AirSwitchKind kind, const AirSwitchComp
       wasm_switch_index(w, sel, r->first);
       iconst(w, 0x42, r->last - r->first);
       put(w, 0x56); /* i64.gt_u */
-      wasm_switch_jcc(w, dft, k, nb, 0, dispatch, pc);
+      wasm_switch_jcc(w, regions, dft, k, nb, 0, dispatch, pc);
     }
     iconst(w, 0x42, p->mask);
     wasm_switch_index(w, sel, r->first);
@@ -661,7 +750,7 @@ static void wasm_switch_compact(Wasm *w, AirSwitchKind kind, const AirSwitchComp
     put(w, 0xa7); /* i32.wrap_i64 */
     iconst(w, 0x41, 1);
     put(w, 0x71); /* i32.and */
-    wasm_switch_jcc(w, r->target, k, nb, 0, dispatch, pc);
+    wasm_switch_jcc(w, regions, r->target, k, nb, 0, dispatch, pc);
   } else if (!p->guarded) {
     dft = r->target;
   } else for (unsigned j = 0; j < p->nruns; j++, r++) {
@@ -674,25 +763,26 @@ static void wasm_switch_compact(Wasm *w, AirSwitchKind kind, const AirSwitchComp
       iconst(w, 0x42, r->last - r->first);
       put(w, 0x58); /* i64.le_u */
     }
-    wasm_switch_jcc(w, r->target, k, nb, 0, dispatch, pc);
+    wasm_switch_jcc(w, regions, r->target, k, nb, 0, dispatch, pc);
   }
-  wasm_switch_jump(w, dft, k, nb, 0, dispatch, pc);
+  wasm_switch_jump(w, regions, dft, k, nb, 0, dispatch, pc);
 }
 
-static void wasm_emit_switch(Wasm *w, const AirFunction *f, const AirBlock *b,
-                              unsigned k, unsigned nb, unsigned sel, int dispatch, unsigned pc) {
+static void wasm_emit_switch(Wasm *w, const AirFunction *f, const WasmRegion *regions,
+                             const AirBlock *b, unsigned k, unsigned nb,
+                             unsigned sel, int dispatch, unsigned pc) {
   const AirSwitch *sw = &f->switches[b->target];
   unsigned dft = air_switch_case_body(f, sw->default_block);
   const AirSwitchCase *c = sw->count ? f->switch_cases + sw->start : NULL;
   AirSwitchCompact compact;
   AirSwitchKind kind = air_switch_compact(f, b, &compact);
   if (kind != AIR_SWITCH_GENERAL) {
-    wasm_switch_compact(w, kind, &compact, dft, sel, k, nb, dispatch, pc);
+    wasm_switch_compact(w, regions, kind, &compact, dft, sel, k, nb, dispatch, pc);
     return;
   }
   AirSwitchPlan p = air_switch_plan(f, b);
   if (!p.span || dispatch) {
-    wasm_switch_tree(w, c, sw->count, dft, sel, k, nb, 0, dispatch, pc);
+    wasm_switch_tree(w, regions, c, sw->count, dft, sel, k, nb, 0, dispatch, pc);
     return;
   }
   if (p.guarded) {
@@ -700,7 +790,7 @@ static void wasm_emit_switch(Wasm *w, const AirFunction *f, const AirBlock *b,
     if (p.first) { iconst(w, 0x42, 0 - p.first); put(w, 0x7c); }
     iconst(w, 0x42, p.span);
     put(w, 0x5a); /* i64.ge_u, before narrowing */
-    local(w, 0x0d, dft - k - 1);
+    local(w, 0x0d, branch_depth(regions, k, dft));
   }
   local(w, 0x20, sel);
   if (p.first) { iconst(w, 0x42, 0 - p.first); put(w, 0x7c); }
@@ -708,9 +798,9 @@ static void wasm_emit_switch(Wasm *w, const AirFunction *f, const AirBlock *b,
   local(w, 0x0e, p.span);
   for (unsigned i = 0, j = 0; i < p.span; i++) {
     unsigned dst = air_switch_table_target(c, sw->count, &j, p.first + i, dft);
-    uleb(w, dst - k - 1);
+    uleb(w, branch_depth(regions, k, dst));
   }
-  uleb(w, dft - k - 1);
+  uleb(w, branch_depth(regions, k, dft));
 }
 
 static int backedge(const AirFunction *f,unsigned k) {
@@ -724,27 +814,36 @@ static int backedge(const AirFunction *f,unsigned k) {
   return 0;
 }
 
-/* Each backedge to h extends one lexical loop interval [h,end). Accept a
- * forest of nested/disjoint intervals; no edge may enter an interval except
- * at its header. Switches and exception re-entry keep their dispatcher.
- * Each region opens one forward block per directly contained entry (other
- * than the region's own header), followed by each child loop at its header.
- * Planning is linear in the number of blocks and does not recurse. */
-typedef struct {
-  unsigned end, parent, labels, closes;
-  unsigned forward_level, loop_level, active;
-} WasmRegion;
+static int switch_target_ok(const WasmRegion *p,unsigned root,unsigned k,unsigned dst) {
+  if (dst>k) {
+    unsigned landing=p[dst].parent;
+    if (landing!=root && k<landing) return 0;
+  }
+  return 1;
+}
 
 static WasmRegion *structured_loops(const AirFunction *f) {
   unsigned root=f->nb, owner=root;
-  for (unsigned k=0;k<root;k++) if (f->block[k].exit==AIR_SWITCH) return NULL;
   WasmRegion *p=calloc((size_t)root+1,sizeof *p);
   if (!p) return NULL; /* the ordinary dispatcher needs no plan */
   p[root].end=root;
   for (unsigned k=0;k<root;k++) {
     const AirBlock *b=&f->block[k];
-    if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target<=k)
-      p[b->target].end=k+1;
+    if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target<=k) {
+      if (k+1>p[b->target].end) p[b->target].end=k+1;
+    } else if (b->exit==AIR_SWITCH) {
+      const AirSwitch *sw=&f->switches[b->target];
+      unsigned dft=air_switch_case_body(f,sw->default_block);
+      if ((sw->default_block<=k) != (dft<=k)) goto fallback;
+      if (dft<=k && k+1>p[dft].end) p[dft].end=k+1;
+      for (unsigned j=0;j<sw->count;j++) {
+        unsigned raw=f->switch_cases[sw->start+j].block;
+        unsigned body=air_switch_case_body(f,raw);
+        if ((raw<=k) != (body<=k)) goto fallback;
+        if (raw<=k && k+1>p[raw].end) p[raw].end=k+1;
+        if (body<=k && k+1>p[body].end) p[body].end=k+1;
+      }
+    }
   }
   for (unsigned k=0;k<root;k++) {
     while (owner!=root && p[owner].end==k) owner=p[owner].parent;
@@ -762,6 +861,18 @@ static WasmRegion *structured_loops(const AirFunction *f) {
     if ((b->exit==AIR_JMP || b->exit==AIR_JNZ) && b->target>k) {
       unsigned landing=p[b->target].parent;
       if (landing!=root && k<landing) goto fallback; /* side entry */
+    } else if (b->exit==AIR_SWITCH) {
+      const AirSwitch *sw=&f->switches[b->target];
+      unsigned dft=air_switch_case_body(f,sw->default_block);
+      if (!switch_target_ok(p,root,k,sw->default_block) ||
+          !switch_target_ok(p,root,k,dft))
+        goto fallback;
+      for (unsigned j=0;j<sw->count;j++) {
+        unsigned raw=f->switch_cases[sw->start+j].block;
+        unsigned body=air_switch_case_body(f,raw);
+        if (!switch_target_ok(p,root,k,raw) || !switch_target_ok(p,root,k,body))
+          goto fallback;
+      }
     }
     if (k) p[k].forward_level=open--;
     if (p[k].end) {
@@ -774,11 +885,6 @@ static WasmRegion *structured_loops(const AirFunction *f) {
   return p;
 fallback:
   free(p); return NULL;
-}
-
-static unsigned branch_depth(const WasmRegion *p,unsigned k,unsigned dst) {
-  if (!p) return dst-k-1; /* ordered CFG, or a dispatcher's direct forward edge */
-  return p[k].active-(dst<=k ? p[dst].loop_level : p[dst].forward_level);
 }
 
 static void poll_backedge(Wasm *w,const AirWasmJitOptions *poll,unsigned ffi,
@@ -801,6 +907,60 @@ static void poll_backedge(Wasm *w,const AirWasmJitOptions *poll,unsigned ffi,
 
 #include "wasm_loop_fill.inc"
 
+/* Match single-use AIR_ICMP / AIR_FCMP / AIR_ZERO feeding AIR_JNZ directly,
+ * emitting raw i32 cmp/eqz into br_if/select instead of i64.extend_i32_u ->
+ * local.set -> local.get -> i64.eqz -> i32.eqz (5 redundant instructions per
+ * branch that V8 Liftoff does not peephole away). */
+static int wasm_match_cmp_branch(const AirFunction *f, const AirAllocation *alloc,
+                                 const AirBlock *b) {
+  if (b->exit != AIR_JNZ || b->result < b->start || b->result >= b->end)
+    return 0;
+  unsigned cid = b->result;
+  const AirValue *v = &f->v[cid];
+  if (v->op != AIR_ICMP && v->op != AIR_FCMP && v->op != AIR_ZERO)
+    return 0;
+  unsigned a = wt(f->v[v->a].type);
+  if (wt(v->type) != W_I64) return 0;
+  if (v->op == AIR_ZERO) {
+    if (a != W_I64) return 0;
+  } else {
+    unsigned bty = wt(f->v[v->b].type);
+    if (a != bty || (v->op == AIR_ICMP) != (a == W_I64)) return 0;
+  }
+  /* b->result marks alloc->last[cid] = b->end + 1 (not b->end). Ensure cid
+   * has no other live users in [cid + 1, b->end) and no AIR_WASM_TRY between
+   * cid and the block terminator. */
+  if (alloc->last[cid] != b->end + 1) return 0;
+  for (unsigned j = cid + 1; j < b->end; j++) {
+    if (!alloc->last[j]) continue;
+    const AirValue *u = &f->v[j];
+    if (u->op == AIR_WASM_TRY) return 0;
+    int n = air_arity(u->op);
+    if ((n >= 1 && u->a == cid) || (n >= 2 && u->b == cid) || (n >= 3 && u->c == cid))
+      return 0;
+    if (u->op == AIR_CALL) {
+      const AirCall *c = &f->calls[u->aux];
+      for (unsigned k = 0; k < c->nargs; k++)
+        if (f->call_args[c->arg_start + k].val == cid) return 0;
+    }
+  }
+  return 1;
+}
+
+static void wasm_cmp_condition(Wasm *w, const AirFunction *f, unsigned base, unsigned cid) {
+  const AirValue *v = &f->v[cid];
+  if (v->op == AIR_ZERO) {
+    local(w, 0x20, base + v->a);
+    put(w, 0x50); /* i64.eqz -> i32 (1 iff v->a == 0) */
+    return;
+  }
+  static const uint8_t ic[] = {0x51,0x52,0x53,0x57,0x55,0x59,0x54,0x58,0x56,0x5a};
+  static const uint8_t fc[] = {0,1,2,4,3,5};
+  unsigned a = wt(f->v[v->a].type);
+  local(w, 0x20, base + v->a);
+  local(w, 0x20, base + v->b);
+  put(w, a == W_I64 ? ic[v->aux] : (a == W_F32 ? 0x5b : 0x61) + fc[v->aux]);
+}
 /* Feed an i32 directly to br_if/select, bypassing SSA locals for both
  * the masked value and its boolean. Low masks can also avoid i64.eqz. */
 static void wasm_masked_condition(Wasm *w, unsigned base, AirMaskedBranch p) {
@@ -1071,15 +1231,32 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     }
     AirMaskedBranch mask_branch;
     int use_mask_branch=air_match_masked_branch(f,&alloc,b,&mask_branch);
+    int use_cmp_branch=!use_mask_branch && wasm_match_cmp_branch(f,&alloc,b);
     unsigned mask_imm=use_mask_branch && mask_branch.literal &&
         mask_branch.b+1==mask_branch.and_id &&
         alloc.last[mask_branch.b]==mask_branch.and_id+1 ? mask_branch.b : UINT_MAX;
     for (unsigned i=b->start;i<b->end;i++) {
       if (!alloc.last[i] || i==mask_imm || (use_mask_branch &&
-          (i==mask_branch.and_id || i==b->result))) continue;
+          (i==mask_branch.and_id || i==b->result)) ||
+          (use_cmp_branch && i==b->result)) continue;
+      if (f->v[i].op==AIR_ADD) {
+        unsigned mem_base;
+        uint32_t mem_off;
+        /* Skip emitting base+imm ADD when its sole user in block b is a folded
+         * AIR_LOAD/AIR_STORE memarg.offset (saves add + local in both JIT and AOT). */
+        if (alloc.last[i]>i+1 && alloc.last[i]<=b->end) {
+          unsigned user=alloc.last[i]-1;
+          const AirValue *uv=&f->v[user];
+          if ((uv->op==AIR_LOAD || uv->op==AIR_STORE) && uv->a==i &&
+              !(uv->op==AIR_STORE && uv->b==i) &&
+              wasm_match_mem_offset(f,b->start,i,&mem_base,&mem_off) &&
+              wasm_value_only_used_by(f,&alloc,b,i,user))
+            continue;
+        }
+      }
       int is_try=f->v[i].op==AIR_WASM_TRY;
       unsigned target=is_try?f->nb+emitted_tries:UINT_MAX;
-      if (!emit_value(&w,f,i,base,pt,memory64,aux,scratch,top,cell,&calls,target,&pending)) {
+      if (!emit_value(&w,f,b->start,i,base,pt,memory64,aux,scratch,top,cell,&calls,bundle,target,&pending)) {
         line=(unsigned)f->v[i].line; goto fail;
       }
       if (is_try) {
@@ -1101,13 +1278,14 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       put(&w,0x0f); break;
     case AIR_TRAP: put(&w,0); break;
     case AIR_SWITCH:
-      wasm_emit_switch(&w, f, b, k+emitted_tries, cases, base+b->result, dispatch, pc);
+      wasm_emit_switch(&w, f, regions, b, k+emitted_tries, cases, base+b->result, dispatch, pc);
       break;
     case AIR_JNZ:
       if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; goto fail; }
       if (!dispatch || (!has_try && b->target>k)) {
         if (b->target!=k+1) {
           if (use_mask_branch) wasm_masked_condition(&w,base,mask_branch);
+          else if (use_cmp_branch) wasm_cmp_condition(&w,f,base,b->result);
           else {
             local(&w,0x20,base+b->result);
             put(&w,0x50); put(&w,0x45); /* i64 nonzero -> i32 */
@@ -1119,6 +1297,9 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       if (use_mask_branch) {
         iconst(&w,0x41,b->target); iconst(&w,0x41,k+1);
         wasm_masked_condition(&w,base,mask_branch);
+      } else if (use_cmp_branch) {
+        iconst(&w,0x41,b->target); iconst(&w,0x41,k+1);
+        wasm_cmp_condition(&w,f,base,b->result);
       } else {
         iconst(&w,0x41,k+1); iconst(&w,0x41,b->target);
         local(&w,0x20,base+b->result); put(&w,0x50);

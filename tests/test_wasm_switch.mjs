@@ -64,6 +64,39 @@ try {
         assert.equal(dispatch(x), keys.includes(mask == null ? x : x & mask) ? 12n : 1n);
       assert.equal(dispatch(1n << 32n), mask == null ? 1n : 12n);
     }
+    // Structured loop containing switch (GrHLine/GrVLine pattern) must not
+    // fall back or miscompute branch_depth() across dense br_table/tree/compact.
+    const loopSwitchFile = join(work, 'loop_switch.air');
+    writeFileSync(loopSwitchFile, `air 3
+fn f i64 i64 %n i64 %mode
+  .reg .s64 %acc, %i, %k;
+  .reg .pred %p;
+  mov.s64 %acc, 0;
+  mov.s64 %i, 0;
+loop:
+  setp.le.s64 %p, %n, %i;
+  @%p bra done;
+  and.s64 %k, %i, 3;
+  switch.s64 %k, c_dft, 0: c0, 1: c1, 2: c2;
+c0:
+  add.s64 %acc, %acc, 1;
+  bra step;
+c1:
+  add.s64 %acc, %acc, 10;
+  bra step;
+c2:
+  add.s64 %acc, %acc, 100;
+  bra step;
+c_dft:
+  add.s64 %acc, %acc, %mode;
+step:
+  add.s64 %i, %i, 1;
+  bra loop;
+done:
+  ret %acc;
+`);
+    const runLoopSw = compile(target, loopSwitchFile);
+    assert.equal(runLoopSw(8n, 1000n), 2222n);
   }
 } finally {
   rmSync(work, { recursive: true, force: true });
