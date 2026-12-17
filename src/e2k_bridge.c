@@ -18,6 +18,8 @@ CHECK(AirE2kEntry, sentinel, AIR_E2K_E_SENTINEL);
 #endif
 CHECK(AirE2kEntry, stack_hi, AIR_E2K_E_STACK_HI);
 CHECK(AirE2kEntry, saved_g, AIR_E2K_E_SAVED_G);
+CHECK(AirE2kThread, tls[0], AIR_E2K_T_TLS0);
+CHECK(AirE2kThread, tls[1], AIR_E2K_T_TLS1);
 CHECK(AirE2kThread, fs, AIR_E2K_T_FS);
 CHECK(AirE2kThread, gs, AIR_E2K_T_GS);
 CHECK(AirE2kThread, pending, AIR_E2K_T_PENDING);
@@ -180,7 +182,7 @@ static int request_task(AirE2kEntry *e, const void *pad, uint64_t lo, uint64_t h
   if (!e || !e->thread || e->thread->active != e || !pad)
     return 0;
   AirE2kThread *t = e->thread;
-  if (t->pending.pc || t->stop || !t->fs)
+  if (t->pending.pc || t->stop || !t->tls[0])
     return 0;
   AirE2kContext c;
   memcpy(&c, pad, sizeof(c));
@@ -189,7 +191,7 @@ static int request_task(AirE2kEntry *e, const void *pad, uint64_t lo, uint64_t h
   if (c.scope) {
     AirE2kTaskContext saved;
     memcpy(&saved, pad, sizeof(saved));
-    if (saved.owner != t->owner || saved.task != t->fs)
+    if (saved.owner != t->owner || saved.task != t->tls[0])
       return 0;
   }
   /* Reusing an address does not revive an expired native activation. A

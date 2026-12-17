@@ -475,6 +475,7 @@ static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w)
   if (p.frame_index) w->vcap+=4;
 #endif
   w->bcap=f->nb+(p.needs_tail?2:0);
+  if (w->bcap!=f->nb) { w->block_counts=NULL; w->branch_prob=NULL; }
   w->v=(AirValue *)malloc(w->vcap*sizeof *w->v);
   w->block=(AirBlock *)malloc(w->bcap*sizeof *w->block);
   if (!w->v || !w->block) goto fail;

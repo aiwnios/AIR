@@ -30,7 +30,7 @@ typedef struct {
 
 typedef struct {
   const AirE2kInsn *insn;
-  unsigned iset, n;
+  unsigned iset, n, serial;
   Node *node;
   Edge *edges;
   unsigned nedge, capacity;
@@ -327,6 +327,9 @@ static int build_node(Graph *g, unsigned id) {
   /* A false predicate retains the previous value. MERGE instead writes
    * one of its two inputs unconditionally. */
   if (conditional(i) && !merge_op(i->op) && !read_token(g, id, dst, &k, 0)) return 0;
+  /* Opaque barriers (inline asm or pinned physical regs) disallow cross-insn
+   * reordering; serialize consecutive instructions in program order. */
+  if (g->serial && id > 0 && !add_edge(g, id - 1, id, 1, 1)) return 0;
   return write_token(g, id, dst);
 }
 
@@ -625,8 +628,8 @@ typedef struct {
 
 static _Thread_local SchedScratch sched_tls;
 
-int air_e2k_schedule_ex(const AirE2kInsn *insn, unsigned n, unsigned iset,
-                        unsigned opt_flags, AirE2kSchedule *out) {
+static int schedule_internal(const AirE2kInsn *insn, unsigned n, unsigned iset,
+                             unsigned opt_flags, unsigned serial, AirE2kSchedule *out) {
   if (!out || out->packets || iset < 3 || iset > 6 || (n && !insn) || n > UINT32_MAX / 32)
     return 0;
   if (!n) {
@@ -638,6 +641,7 @@ int air_e2k_schedule_ex(const AirE2kInsn *insn, unsigned n, unsigned iset,
   g->insn = insn;
   g->iset = iset;
   g->n = n;
+  g->serial = serial;
   g->nedge = 0;
   s.size = 0;
   s.cycle = 0;
@@ -740,6 +744,20 @@ fail:
   sched_tls.edge_cap = g->capacity;
   air_e2k_schedule_dispose(&s.result);
   return 0;
+}
+
+int air_e2k_schedule_ex(const AirE2kInsn *insn, unsigned n, unsigned iset,
+                        unsigned opt_flags, AirE2kSchedule *out) {
+  return schedule_internal(insn, n, iset, opt_flags, 0, out);
+}
+
+int air_e2k_schedule_fn(const AirFunction *f, const AirE2kInsn *insn, unsigned n,
+                        unsigned iset, unsigned opt_flags, AirE2kSchedule *out) {
+  /* Respect inline-asm and pinned-register barriers via air_can_schedule(). */
+  int can_sched = air_can_schedule(f);
+  if (!can_sched)
+    opt_flags &= ~(AIR_E2K_OPT_SCHED_L1 | AIR_E2K_OPT_SCHED_L2);
+  return schedule_internal(insn, n, iset, opt_flags, !can_sched, out);
 }
 
 int air_e2k_schedule(const AirE2kInsn *insn, unsigned n, unsigned iset,

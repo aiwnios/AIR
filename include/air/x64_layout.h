@@ -530,7 +530,7 @@ static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
       break;
     }
   }
-  if (last_latch == f->nb) return 0;
+  if (!f->block_counts && last_latch == f->nb) return 0;
   memset(weights, 0, (size_t)f->nvars * sizeof *weights);
   unsigned header = f->nb;
   for (unsigned k = f->nb; k-- > 0;) {
@@ -538,12 +538,12 @@ static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
     if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k &&
         b->target < header)
       header = b->target;
-    int weight = k >= header ? 8 : 1;
+    uint32_t pw = f->block_counts ? f->block_counts[k] : (k >= header ? 8u : 1u);
+    int weight = pw > (uint32_t)INT_MAX ? INT_MAX : (int)pw;
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
-      if (a->last[i] && (v->op == AIR_VGET || v->op == AIR_VSET) &&
-          weights[v->imm] <= INT_MAX - weight)
-        weights[v->imm] += weight;
+      if (a->last[i] && (v->op == AIR_VGET || v->op == AIR_VSET))
+        weights[v->imm] = weights[v->imm] > INT_MAX - weight ? INT_MAX : weights[v->imm] + weight;
     }
     if (k == header) header = f->nb;
   }
@@ -651,9 +651,12 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
       f->nvars && n_cs && !f->nasms && x64_loop_slot_weights(f, a, a->var_slot);
   unsigned loop_uses[AIR_COPY_SLOTS] = {0};
   if (leaf_vars)
-    for (unsigned i = 0; i < f->nv; i++)
-      if (a->last[i] && (f->v[i].op == AIR_VGET || f->v[i].op == AIR_VSET))
-        loop_uses[f->v[i].imm]++;
+    for (unsigned k = 0; k < f->nb; k++) {
+      uint32_t w = f->block_counts ? f->block_counts[k] : 1u;
+      for (unsigned i = f->block[k].start; i < f->block[k].end; i++)
+        if (a->last[i] && (f->v[i].op == AIR_VGET || f->v[i].op == AIR_VSET))
+          loop_uses[f->v[i].imm] = air_pgo_add_sat(loop_uses[f->v[i].imm], w);
+    }
   for (int c = 0; c < n_cs; c++) {
     int best = -1;
     unsigned best_uses = 0;

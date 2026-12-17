@@ -34,6 +34,7 @@ static uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
         b->target < header)
       header = b->target;
     int hot = k >= header;
+    uint32_t block_w = f->block_counts ? f->block_counts[k] : (hot ? 8u : 1u);
     defs[k] = needs[k] = 0;
     for (unsigned i = b->start; i < b->end; i++) {
       if (!a->last[i]) continue;
@@ -65,11 +66,11 @@ static uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
         continue;
       }
       uint64_t bit = UINT64_C(1) << (unsigned)slot;
-      weights[slot] += hot ? 8 : 1;
+      weights[slot] = air_pgo_add_sat(weights[slot], block_w);
       if (v->op == AIR_STORE) defs[k] |= bit;
       else {
         needs[k] |= bit & ~defs[k];
-        if (hot) hot_reads |= bit;
+        if (hot && (!f->block_counts || f->block_counts[k] > 0)) hot_reads |= bit;
       }
     }
     writes |= defs[k];

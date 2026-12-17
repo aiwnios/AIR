@@ -99,17 +99,48 @@ static void risc_promote_frame(RiscLayout *l) {
   const AirFunction *f = l->f;
   if ((!l->s->rv && f->ncalls) || f->nasms || f->npins || f->bc_fail_fn) return;
   int loop = 0;
+  uint32_t max_count = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     loop |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
+    if (f->block_counts && f->block_counts[k] > max_count)
+      max_count = f->block_counts[k];
   }
-  if (!loop) return;
+  if (!loop && !(f->block_counts && max_count >= 4)) return;
   AirScalarFrameSlot slots[sizeof l->frame_regs / sizeof *l->frame_regs];
   unsigned count = air_collect_scalar_frame_slots(
       f, l->a, slots, sizeof slots / sizeof *slots, 0);
   /* Every cycle needs a non-increasing layout edge, so the lexical check
    * above is a cheap prefilter. Slot safety is established independently. */
-  if (!count || (f->use_cfg_analysis && !risc_cfg_allows_promotion(f))) return;
+  if (!count || (f->use_cfg_analysis && loop && !risc_cfg_allows_promotion(f))) return;
+  if (f->block_counts) {
+    uint32_t weights[sizeof l->frame_regs / sizeof *l->frame_regs] = {0};
+    for (unsigned k = 0; k < f->nb; k++) {
+      uint32_t bw = f->block_counts[k];
+      if (!bw) continue;
+      const AirBlock *b = &f->block[k];
+      for (unsigned i = b->start; i < b->end; i++) {
+        if (!l->a->last[i]) continue;
+        const AirValue *v = &f->v[i];
+        if ((v->op != AIR_LOAD && v->op != AIR_STORE) || f->v[v->a].op != AIR_FRAME_ADDR)
+          continue;
+        int64_t off = (int64_t)f->v[v->a].imm;
+        for (unsigned j = 0; j < count; j++)
+          if (slots[j].offset == off) weights[j] = air_pgo_add_sat(weights[j], bw);
+      }
+    }
+    /* Rank candidate frame slots by PGO weight descending and drop cold slots. */
+    for (unsigned i = 0; i < count; i++) {
+      for (unsigned j = i + 1; j < count; j++) {
+        if (weights[j] > weights[i]) {
+          uint32_t tw = weights[i]; weights[i] = weights[j]; weights[j] = tw;
+          AirScalarFrameSlot ts = slots[i]; slots[i] = slots[j]; slots[j] = ts;
+        }
+      }
+    }
+    while (count && !weights[count - 1]) count--;
+    if (!count) return;
+  }
   for (unsigned i = 0; i < count; i++) {
     l->frame_regs[i] = (RiscFrameReg){
       .offset = slots[i].offset,
@@ -385,6 +416,8 @@ static int risc_allocate(RiscLayout *l) {
           a->spill[i] == AIR_CMP_JNZ_FUSED ||
           a->last[i] <= i + 1 || f->v[i].op == AIR_IMM) continue;
       int call_local = a->last[i] <= barrier + 1;
+      int hot_block = f->block_counts &&
+          (f->block_counts[k] >= 4 || f->block_counts[k] > f->block_counts[0]);
       if (f->v[i].type == AIR_F64) {
         if (call_local) for (unsigned r = 0; r < sizeof fp_busy / sizeof *fp_busy; r++) {
           if (fp_busy[r] > i + 1) continue;
@@ -392,7 +425,7 @@ static int risc_allocate(RiscLayout *l) {
           fp_busy[r] = a->last[i];
           break;
         }
-      } else if (call_local || (l->rv_ssa_saved_mask && !f->bc_fail_fn)) {
+      } else if (call_local || ((l->rv_ssa_saved_mask || (l->s->rv && hot_block)) && !f->bc_fail_fn)) {
         for (unsigned r = 0; r < nregs; r++) {
           if (busy[r] > i + 1) continue;
           unsigned reg = pool[r];
@@ -403,11 +436,10 @@ static int risc_allocate(RiscLayout *l) {
              * (including an indirect target). Equality is unsafe here. */
             if ((reg == 16 || reg == 17) && barrier < b->end &&
                 a->last[i] >= barrier + 1) continue;
-            /* Do not pay a new prologue/epilogue pair for a one-use spill.
-             * Once nonvolatile registers are already saved, reuse them even
-             * across multiple calls. Raw assembly disables this bank above. */
+            /* Do not pay a new prologue/epilogue pair for a one-use spill unless
+             * PGO marks this block hot; once saved, reuse across calls. */
             if (!call_local && (reg < 26 ||
-                !(l->rv_ssa_saved_mask & (1u << (reg - 26))))) continue;
+                (!hot_block && !(l->rv_ssa_saved_mask & (1u << (reg - 26)))))) continue;
             if (reg >= 26) l->rv_ssa_saved_mask |= 1u << (reg - 26);
           }
           a->reg[i] = (int)reg;
@@ -631,6 +663,21 @@ static int risc_call(RiscLayout *l, const AirValue *v) {
     } else {
       risc_read(l, arg->val, a.reg);
     }
+  }
+  if (call->is_short == 2 && !s->rv) {
+    /* Direct PC-relative AArch64 BL relocation (used for <2 GiB JIT entries;
+     * callers patch imm26 or fall back to a data-section veneer if >128 MiB). */
+    AirOffsets *o = l->off;
+    if (o->nblob_refs == o->blob_cap) {
+      unsigned cap = o->blob_cap ? o->blob_cap * 2 : 16;
+      AirRiscBlobRef *refs = realloc(o->blob_refs, cap * sizeof *refs);
+      if (!refs) return 0;
+      o->blob_refs = refs;
+      o->blob_cap = cap;
+    }
+    o->blob_refs[o->nblob_refs++] = (AirRiscBlobRef){s->len, call->short_data_idx, 0};
+    risc_word(s, 0x94000000u); /* bl +0 */
+    return 1;
   }
   if (call->is_short) {
     if (!risc_blob(l, l->t1, call->short_data_idx, 0)) return 0;
@@ -1084,12 +1131,25 @@ static int risc_float_value(RiscLayout *l, unsigned id) {
     risc_fconvert(s,dst,risc_float_operand(l,v->a,28),single);
     break;
   case AIR_SELECT:
-    if (s->rv || v->type != AIR_F64) return 0;
+    if (v->type != AIR_F64) return 0;
     {
       unsigned cond = risc_operand(l, v->a, l->t0);
       unsigned tv = risc_float_operand(l, v->b, 28);
       unsigned fv = risc_float_operand(l, v->c, 29);
-      if (cond == 31) {
+      if (s->rv) {
+        if (dst == tv) {
+          /* Stage in f30 when dst aliases tv so writing fv does not clobber tv. */
+          unsigned ftmp = 30;
+          risc_fmov(s, ftmp, fv);
+          risc_skip(s, cond, 0, 1);
+          risc_fmov(s, ftmp, tv);
+          risc_fmov(s, dst, ftmp);
+        } else {
+          risc_fmov(s, dst, fv);
+          risc_skip(s, cond, 0, 1);
+          risc_fmov(s, dst, tv);
+        }
+      } else if (cond == 31) {
         risc_fmov(s, dst, fv);
       } else {
         risc_word(s, 0xf100001f | (cond << 5)); /* cmp cond, #0 */
@@ -1218,7 +1278,15 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     break;
   case AIR_SEG_LOAD: {
     unsigned base = s->rv ? 4 : 28;
-    risc_mem(s, 1, x, base, (int64_t)v->imm, 8, 0, 0, l->tmp);
+    int64_t off = (int64_t)v->imm;
+    if (s->rv && (off < -2048 || off > 2047)) {
+      /* RV64 `ld` only encodes a signed 12-bit offset [-2048, 2047] relative
+       * to tp (x4); materialize larger TLS displacements via scratch before ld. */
+      risc_addr(s, l->tmp, base, off, l->tmp);
+      risc_mem(s, 1, x, l->tmp, 0, 8, 0, 0, l->tmp);
+    } else {
+      risc_mem(s, 1, x, base, off, 8, 0, 0, l->tmp);
+    }
     break;
   }
   case AIR_ATOMIC_RMW: {

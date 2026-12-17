@@ -1,5 +1,5 @@
-/* Bounded integer leaf inlining. No symbol resolution or code-address cache:
- * the caller must establish that a template is for this exact live callee. */
+/* Bounded leaf inlining (integer and F64). No symbol resolution or code-address
+ * cache: the caller must establish that a template is for this exact live callee. */
 #pragma once
 #include "block_ir.h"
 
@@ -26,9 +26,15 @@ static inline int air_inline_pure(const AirValue *v) {
   case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
   case AIR_AND: case AIR_OR: case AIR_XOR:
   case AIR_SHL: case AIR_SHR: case AIR_SAR: case AIR_SELECT:
+  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+  case AIR_FNEG: case AIR_FABS:
+  case AIR_I2F: case AIR_U2F:
+  case AIR_BITCAST_I2F: case AIR_BITCAST_F2I:
     return 1;
   case AIR_ICMP:
     return (unsigned)v->aux <= AIR_CC_UGE;
+  case AIR_FCMP:
+    return (unsigned)v->aux < AIR_CC_ULT;
   case AIR_SEXT: case AIR_ZEXT:
     return v->aux == 1 || v->aux == 2 || v->aux == 4;
   default:
@@ -36,15 +42,21 @@ static inline int air_inline_pure(const AirValue *v) {
   }
 }
 
-/* Only ordinary integer reads through a pointer argument or that pointer
+/* Only ordinary integer or F64 reads through a pointer argument or that pointer
  * plus a constant byte offset. Never classify these as pure: a branch
  * must not speculate a read, and a discarded result must keep the load. */
 static inline int air_inline_reference_load(const AirValue *v,
                                              const AirValue *prefix, unsigned n) {
   unsigned width = (unsigned)v->aux & 15u;
-  if (v->op != AIR_LOAD || ((unsigned)v->aux & ~31u) ||
-      (width != 1 && width != 2 && width != 4 && width != 8) ||
-      !air_int_width(v->type) || v->a >= n) return 0;
+  int is_f64 = v->type == AIR_F64;
+  if (v->op != AIR_LOAD || v->a >= n) return 0;
+  if (is_f64) {
+    if (v->aux != (32 | 8)) return 0;
+  } else if (((unsigned)v->aux & ~31u) ||
+             (width != 1 && width != 2 && width != 4 && width != 8) ||
+             !air_int_width(v->type)) {
+    return 0;
+  }
   const AirValue *addr = &prefix[v->a];
   if (air_int_width(addr->type) != 64) return 0;
   if (addr->op == AIR_ARG) return 1;
@@ -85,11 +97,12 @@ static inline uint64_t air_inline_block_live(const AirFunction *f, const AirBloc
 }
 
 static inline unsigned air_inline_extract_block(const AirFunction *f,
-                                               AirInlineExtract *ctx, unsigned k) {
-  /* Reject joins too: this keeps the flattened cost independent of the
-   * number of paths. The caller has already checked block indices. */
+                                               AirInlineExtract *ctx, unsigned k,
+                                               unsigned depth) {
+  /* Reject joins and runaway recursion: this keeps the flattened cost bounded
+   * and independent of path count. The caller already checked block indices. */
   unsigned bit = 1u << k;
-  if (ctx->visited & bit) return UINT32_MAX;
+  if (depth >= AIR_INLINE_BLOCKS || (ctx->visited & bit)) return UINT32_MAX;
   ctx->visited |= bit;
   AirInlineLeaf *leaf = &ctx->leaf;
   unsigned *ids = ctx->ids;
@@ -99,7 +112,9 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
     AirValue v = f->v[i];
     ids[i] = UINT32_MAX;
     if (v.op == AIR_NOP || v.op == AIR_FRAME_ADDR) continue;
-    if (air_is_float_type(v.type)) return UINT32_MAX;
+    if (v.type == AIR_F32) return UINT32_MAX;
+    if (v.op == AIR_ARG && f->param_f64 && !!f->param_f64[v.imm] != (v.type == AIR_F64))
+      return UINT32_MAX;
     /* Support read-only VALUE_ARGS AirVars (VSET of AIR_ARG in entry block,
      * VGET in entry or branch arms). */
     if (v.op == AIR_VSET || v.op == AIR_VGET) {
@@ -125,7 +140,9 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
       int64_t off = (int64_t)addr->imm;
       int local = off >= -(int64_t)f->frame_size && off <= -8;
       int home = off >= 16 && off <= f->neg_span;
-      if (addr->op != AIR_FRAME_ADDR || (v.aux & ~16) != 8 || (off & 7) ||
+      int is_f64_mem = (v.op == AIR_LOAD ? v.type : f->v[v.b].type) == AIR_F64;
+      int aux_ok = is_f64_mem ? (v.aux == (32 | 8)) : ((v.aux & ~16) == 8);
+      if (addr->op != AIR_FRAME_ADDR || !aux_ok || (off & 7) ||
           !(local || home)) return UINT32_MAX;
       unsigned j = 0;
       while (j < ctx->nhome && ctx->homes[j].off != off) j++;
@@ -167,21 +184,25 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
   }
 
   switch (b->exit) {
-  case AIR_RET:
-    return ids[b->result];
+  case AIR_RET: {
+    unsigned res = ids[b->result];
+    if (res == UINT32_MAX || (leaf->value[res].type == AIR_F64) != !!f->ret_f64)
+      return UINT32_MAX;
+    return res;
+  }
   case AIR_NEXT:
-    return air_inline_extract_block(f, ctx, k + 1);
+    return air_inline_extract_block(f, ctx, k + 1, depth + 1);
   case AIR_JMP:
     if (b->target <= k) return UINT32_MAX;
-    return air_inline_extract_block(f, ctx, b->target);
+    return air_inline_extract_block(f, ctx, b->target, depth + 1);
   case AIR_JNZ: {
     unsigned cond = ids[b->result];
     if (cond == UINT32_MAX || b->target <= k ||
         ++ctx->branches > AIR_INLINE_BRANCHES) return UINT32_MAX;
-    if (b->target == k + 1) return air_inline_extract_block(f, ctx, k + 1);
-    unsigned tv = air_inline_extract_block(f, ctx, b->target);
+    if (b->target == k + 1) return air_inline_extract_block(f, ctx, k + 1, depth + 1);
+    unsigned tv = air_inline_extract_block(f, ctx, b->target, depth + 1);
     if (tv == UINT32_MAX) return UINT32_MAX;
-    unsigned fv = air_inline_extract_block(f, ctx, k + 1);
+    unsigned fv = air_inline_extract_block(f, ctx, k + 1, depth + 1);
     if (fv == UINT32_MAX || leaf->value[tv].type != leaf->value[fv].type ||
         leaf->n == AIR_INLINE_VALUES) return UINT32_MAX;
     unsigned result = leaf->n++;
@@ -194,13 +215,13 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
   }
 }
 
-/* Only entry-block stores of incoming integer arguments to distinct aligned
- * frame slots are permitted. Loads may read those same private homes;
- * straight-line leaves may also read through pointer arguments. Frame
- * addresses themselves cannot escape into the flattened template. */
+/* Only entry-block stores of incoming arguments to distinct aligned frame
+ * slots are permitted. Loads may read those same private homes; straight-line
+ * leaves may also read through pointer arguments. Frame addresses themselves
+ * cannot escape into the flattened template. */
 static inline int air_inline_extract(const AirFunction *f, AirInlineLeaf *out) {
   if (!f->nb || f->nb > AIR_INLINE_BLOCKS || f->nv > AIR_INLINE_SOURCE_VALUES ||
-      f->argc > AIR_INLINE_ARGS || f->ret_f64 || f->is_vararg ||
+      f->argc > AIR_INLINE_ARGS || f->is_vararg ||
       f->ncalls || f->npins || f->nasms || f->extra_frame || f->bc_fail_fn ||
       (!f->skip_verify && !air_valid(f)))
     return 0;
@@ -209,7 +230,7 @@ static inline int air_inline_extract(const AirFunction *f, AirInlineLeaf *out) {
    * Reject label-address exposure rather than assuming no alternate entry. */
   for (unsigned i = 0; i < f->nv; i++)
     if (f->v[i].op == AIR_LADDR) return 0;
-  unsigned result = air_inline_extract_block(f, &ctx, 0);
+  unsigned result = air_inline_extract_block(f, &ctx, 0, 0);
   if (result == UINT32_MAX) return 0;
   ctx.leaf.result = result;
   *out = ctx.leaf;
@@ -231,7 +252,7 @@ static inline int air_inline_same_template(const AirInlineLeaf *a, const AirInli
     case AIR_ARG: case AIR_IMM:
       if (x->imm != y->imm) return 0;
       break;
-    case AIR_ICMP: case AIR_SEXT: case AIR_ZEXT: case AIR_LOAD:
+    case AIR_ICMP: case AIR_FCMP: case AIR_SEXT: case AIR_ZEXT: case AIR_LOAD:
       if (x->aux != y->aux) return 0;
       break;
     default: break;
@@ -240,11 +261,31 @@ static inline int air_inline_same_template(const AirInlineLeaf *a, const AirInli
   return 1;
 }
 
-/* Narrow arguments/results need the same type (or a real conversion),
- * because substitution also replaces the type seen by width legalization. */
+/* Narrow arguments/results and floating-point values need matching types,
+ * because substitution also replaces the type seen by width legalization and
+ * register allocation. Never alias AIR_F64/AIR_F32 with 64-bit integers. */
 static inline int air_inline_types_fit(AirType a, AirType b) {
+  if (a == b) return 1;
+  if (air_is_float_type(a) || air_is_float_type(b)) return 0;
   unsigned aw = air_int_width(a), bw = air_int_width(b);
-  return a == b || ((!aw || aw == 64) && (!bw || bw == 64));
+  return (!aw || aw == 64) && (!bw || bw == 64);
+}
+
+/* Scale the caller's value budget using PGO call-site hotness when supplied.
+ * Cold sites (0 executions inside a non-zero-entry function) decline inlining
+ * to avoid code bloat; hot sites scale up to 2x (capped at 2048). */
+static inline unsigned air_inline_pgo_budget(const AirFunction *f,
+                                             unsigned block,
+                                             unsigned base_limit) {
+  if (!f->block_counts || block >= f->nb) return base_limit;
+  uint32_t site = f->block_counts[block];
+  uint32_t entry = f->block_counts[0];
+  if (entry > 0 && site == 0) return 0;
+  if (site >= 16 && site > entry) {
+    unsigned scaled = base_limit <= 1024 ? base_limit * 2 : 2048;
+    return scaled > 2048 ? 2048 : scaled;
+  }
+  return base_limit;
 }
 
 /* Insert the explicit template just before the old call and leave a typed
@@ -254,18 +295,21 @@ static inline int air_inline_splice_bounded(AirFunction *f, unsigned block,
                                             unsigned at, const AirInlineLeaf *leaf,
                                             unsigned caller_limit) {
   if (block >= f->nb || f->nv > caller_limit || caller_limit > 2048 ||
+      (f->block_counts && f->block_counts[0] > 0 && f->block_counts[block] == 0) ||
       at < f->block[block].start || at >= f->block[block].end ||
-      f->v[at].op != AIR_CALL || air_is_float_type(f->v[at].type) ||
-      (unsigned)f->v[at].aux >= f->ncalls || leaf->n > AIR_INLINE_VALUES ||
+      f->v[at].op != AIR_CALL || f->v[at].type == AIR_F32 ||
+      (unsigned)f->v[at].aux >= f->ncalls || !leaf->n || leaf->n > AIR_INLINE_VALUES ||
       leaf->argc > AIR_INLINE_ARGS || leaf->result >= leaf->n ||
       (!f->skip_verify && !air_valid(f))) return 0;
   const AirCall *call = &f->calls[f->v[at].aux];
-  if (call->ret_f64 || call->is_vararg || call->has_vargc_val ||
+  int leaf_ret_f64 = leaf->value[leaf->result].type == AIR_F64;
+  if (!!call->ret_f64 != leaf_ret_f64 || call->is_vararg || call->has_vargc_val ||
       call->nargs != leaf->argc) return 0;
   unsigned args[AIR_INLINE_ARGS];
   for (unsigned j = 0; j < call->nargs; j++) {
     const AirCallArg *arg = &f->call_args[call->arg_start + j];
-    if (arg->is_f64 || air_is_float_type(f->v[arg->val].type)) return 0;
+    AirType aty = f->v[arg->val].type;
+    if (aty == AIR_F32 || !!arg->is_f64 != (aty == AIR_F64)) return 0;
     args[j] = arg->val;
   }
 
@@ -273,7 +317,7 @@ static inline int air_inline_splice_bounded(AirFunction *f, unsigned block,
   unsigned ids[AIR_INLINE_VALUES], count = 0;
   for (unsigned i = 0; i < leaf->n; i++) {
     AirValue v = leaf->value[i];
-    if (air_is_float_type(v.type)) return 0;
+    if (v.type == AIR_F32) return 0;
     if (v.op == AIR_ARG) {
       if (v.imm >= call->nargs ||
           !air_inline_types_fit(v.type, f->v[args[v.imm]].type)) return 0;
@@ -339,5 +383,22 @@ static inline int air_inline_splice_bounded(AirFunction *f, unsigned block,
 
 static inline int air_inline_splice(AirFunction *f, unsigned block,
                                     unsigned at, const AirInlineLeaf *leaf) {
-  return air_inline_splice_bounded(f, block, at, leaf, AIR_INLINE_CALLER_VALUES);
+  unsigned limit = air_inline_pgo_budget(f, block, AIR_INLINE_CALLER_VALUES);
+  if (!limit) return 0;
+  return air_inline_splice_bounded(f, block, at, leaf, limit);
+}
+
+/* Recursion-guarded splice for multi-pass / transitive inliners: rejects
+ * self-recursive calls (caller == callee) and expansion past max_depth. */
+static inline int air_inline_splice_guarded(AirFunction *f, unsigned block,
+                                            unsigned at, const AirInlineLeaf *leaf,
+                                            unsigned caller_limit,
+                                            const void *caller_id,
+                                            const void *callee_id,
+                                            unsigned depth, unsigned max_depth) {
+  if ((caller_id && caller_id == callee_id) || depth >= max_depth)
+    return 0;
+  unsigned limit = air_inline_pgo_budget(f, block, caller_limit);
+  if (!limit) return 0;
+  return air_inline_splice_bounded(f, block, at, leaf, limit);
 }

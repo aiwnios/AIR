@@ -8,7 +8,7 @@
  * r0..7: scalar argument words (including doubles); r0: result.
  * r8: return PC, r9: &argv[8] if present, r10: AirE2kEntry *.
  * r11: guest frame pointer, r12: guest stack pointer, r13..15: scratch.
- * g16/g17: Fs/Gs, mirrored in the host thread; never use g12/g13.
+ * g16/g17: guest TLS selectors (tls[0]/tls[1]), mirrored in the host thread; never use g12/g13.
  * Other registers are caller-clobbered. On a non-leaf path, save the
  * incoming r8 at [fp+8] and the caller's r11 at [fp]. After any call or
  * context resume, re-establish WD/BN before reloading the live set.
@@ -22,8 +22,11 @@
 #define AIR_E2K_SP 12
 #define AIR_E2K_NATIVE_TARGET 13
 #define AIR_E2K_NATIVE_ARGS 16
-#define AIR_E2K_FS 16
-#define AIR_E2K_GS 17
+#define AIR_E2K_TLS0 16
+#define AIR_E2K_TLS1 17
+/* Compatibility aliases for callers still using Fs/Gs slot names. */
+#define AIR_E2K_FS AIR_E2K_TLS0
+#define AIR_E2K_GS AIR_E2K_TLS1
 
 /* Experimental linkage bypass. A low-pressure non-leaf mirrors its
  * canonical [FP,LR] in r25/r24. Native calls, restored contexts and
@@ -71,8 +74,10 @@
 #else
 #define AIR_E2K_E_SAVED_G 136
 #endif
-#define AIR_E2K_T_FS 0
-#define AIR_E2K_T_GS 8
+#define AIR_E2K_T_TLS0 0
+#define AIR_E2K_T_TLS1 8
+#define AIR_E2K_T_FS AIR_E2K_T_TLS0
+#define AIR_E2K_T_GS AIR_E2K_T_TLS1
 #define AIR_E2K_T_PENDING 16
 #define AIR_E2K_T_EVENTS 112
 #define AIR_E2K_T_POLL 120
@@ -80,7 +85,8 @@
 #define AIR_E2K_T_POLLING 136
 #define AIR_E2K_T_OWNER 144
 #define AIR_E2K_TASK_OWNER 88
-#define AIR_E2K_TASK_FS 96
+#define AIR_E2K_TASK_TLS0 96
+#define AIR_E2K_TASK_FS AIR_E2K_TASK_TLS0
 #define AIR_E2K_C_PC 0
 #define AIR_E2K_C_SP 8
 #define AIR_E2K_C_FP 16
@@ -94,9 +100,9 @@
 
 typedef struct AirE2kEntry AirE2kEntry;
 
-/* No pointers into a save pad. A HolyC exception copies this by value and
- * frees the old pad. Zero scope denotes a never-entered task. Fs/Gs are
- * intentionally absent: the scheduler selects Fs before restoring a task. */
+/* No pointers into a save pad. Unwinding runtimes copy this by value and
+ * free the old pad. Zero scope denotes a never-entered task. TLS selectors
+ * are omitted intentionally: the scheduler selects tls[0] before resuming. */
 typedef struct {
   uint64_t pc, sp, fp, scope, stack_hi;
   uint64_t g[6]; /* Callee-saved guest local globals %g26..%g31 */
@@ -122,7 +128,14 @@ typedef struct {
 #endif
 
 typedef struct {
-  uint64_t fs, gs;
+  /* Host-mirrored guest TLS selector bank (mapped to %g16/%g17 on entry).
+   * Anonymous fs/gs aliases preserve source compatibility for C runtimes. */
+  union {
+    uint64_t tls[2];
+    struct {
+      uint64_t fs, gs;
+    };
+  };
   AirE2kContext pending; /* nonzero pc: propagate through native returns */
   AirE2kEntry *active;
   uint64_t events; /* atomic through air_e2k_request/take_events */

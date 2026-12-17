@@ -220,9 +220,13 @@ typedef struct {
   uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
   uint8_t target_features;   /* AIR_FEATURE_*; zero keeps baseline ISA. */
   uint16_t e2k_code_page_offset; /* RX entry mod 4096; keep congruent at load. */
-  int frame_size;   /* size of frame locals at negative offsets */
-  int neg_span;     /* extent of positive logical frame offsets */
-  int extra_frame;  /* static scratch frame bytes (varargs, foreign calls, jump tables) */
+  /* Logical frame-home bounds relative to the function's frame base:
+   * - frame_size: bytes of negative-offset local frame storage [-frame_size, 0).
+   * - neg_span:   bytes of positive-offset incoming/caller-home slots [16, 16 + neg_span).
+   * - extra_frame: static scratch frame bytes (varargs, foreign calls, jump tables). */
+  int frame_size;
+  int neg_span;
+  int extra_frame;
   int npins;
   int pin_regs[32];
   uint64_t bc_base;
@@ -238,9 +242,14 @@ typedef struct {
   struct AirE2kBlockMap *e2k_blocks;
   /* Bitmask of AIR_E2K_OPT_* backend optimization switches (air/e2k.h). */
   uint32_t e2k_opt_flags;
-  /* When non-zero, skip redundant air_valid() checks in hot compile paths
-   * (gated in Aiwnios by AIWN_VERIFY_CODE). Default 0 keeps full validation. */
+  /* When non-zero, skip redundant air_valid() checks in hot compile paths.
+   * Default 0 keeps full validation. */
   uint8_t skip_verify;
+  /* Optional caller-owned PGO inputs (nb entries each; NULL = static heuristic
+   * at zero cost). No ownership transfer, including when copying the IR.
+   * branch_prob[k] is the Q16 taken probability [0..65535] of block k's exit. */
+  const uint32_t *block_counts;
+  const uint16_t *branch_prob;
 #if AIR_EXPERIMENTAL_E2K_SSA
   /* Experimental AIR_E2K_SSA_* policy. Never an ownership assertion. */
   uint8_t e2k_ssa_flags;
@@ -256,3 +265,23 @@ typedef struct {
   uint8_t e2k_packed_private; /* Internal result of the AOT private-frame proof. */
 #endif
 } AirFunction;
+
+/* Inline assembly blobs and pinned physical registers act as opaque scheduling
+ * barriers: instruction schedulers cannot track implicit register, flag, or
+ * memory dependencies across raw bytes or fixed register pins, so callers must
+ * preserve original order whenever nasms or npins is non-zero. */
+static inline int air_can_schedule(const AirFunction *f) {
+  return f && !f->nasms && !f->npins;
+}
+
+static inline uint32_t air_pgo_add_sat(uint32_t acc, uint32_t w) {
+  return acc > UINT32_MAX - w ? UINT32_MAX : acc + w;
+}
+
+/* Return 1 when block k's branch is strongly biased (> 95% or < 5% taken in
+ * Q16 fixed point), indicating hardware branch prediction beats predication. */
+static inline int air_pgo_branch_biased(const AirFunction *f, unsigned k) {
+  if (!f || !f->branch_prob || k >= f->nb) return 0;
+  uint16_t p = f->branch_prob[k];
+  return p > 62258u || p < 3277u;
+}

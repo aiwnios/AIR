@@ -256,7 +256,22 @@ static int e2k_loop_match(const AirFunction *f, E2kLoop *l, unsigned factor, int
            v->op != AIR_ICMP) || !e2k_loop_op(v)) return 0;
     }
   }
-  return e2k_loop_incoming(f, l) && e2k_loop_local_writes(f, l);
+  if (!e2k_loop_incoming(f, l) || !e2k_loop_local_writes(f, l)) return 0;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  if (!hard)
+#endif
+  {
+    /* Skip unrolling cold or single-trip loops when PGO data is supplied, so
+     * prologue guard/wide-body code bloat is spent only on hot loops. */
+    if (f->block_counts &&
+        (!f->block_counts[l->body] ||
+         (f->block_counts[l->pre] && f->block_counts[l->body] <= f->block_counts[l->pre])))
+      return 0;
+    if (f->branch_prob &&
+        (taken ? f->branch_prob[l->test] < 32768u : f->branch_prob[l->test] > 32768u))
+      return 0;
+  }
+  return 1;
 }
 
 static int e2k_find_loop(const AirFunction *f, E2kLoop *l, unsigned factor, int lean
@@ -347,6 +362,12 @@ static void e2k_loop_dispose(AirFunction *w) {
 static int e2k_loop_copy_storage(const AirFunction *f, AirFunction *w, unsigned limit,
                                  unsigned bcap) {
   *w = *f;
+  /* Cloned functions with extra guard/tail blocks no longer match caller's
+   * nb-sized PGO arrays; drop them so downstream passes never overread. */
+  if (bcap != f->nb) {
+    w->block_counts = NULL;
+    w->branch_prob = NULL;
+  }
   w->v = malloc(limit*sizeof *w->v);
   w->block = malloc(bcap*sizeof *w->block);
   w->vars = f->nvars ? malloc(f->nvars*sizeof *w->vars) : NULL;

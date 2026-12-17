@@ -2,6 +2,7 @@
  * The frame, locals and live-across-call saves are all software-managed.
  * Only the external gateway may issue native call/return operations. */
 #include "private.h"
+#include "air/block_sched.h"
 #include "air/e2k.h"
 #include "e2k_alloc.h"
 #include "e2k_bridge.h"
@@ -204,7 +205,7 @@ static int literal_site(Emitter *e, const Reference *r, unsigned site) {
 static int flush(Emitter *e) {
   if (e->reason || !e->n) return !e->reason;
   AirE2kSchedule s = {0};
-  if (!air_e2k_schedule_ex(e->region, e->n, e->iset, e->f->e2k_opt_flags, &s))
+  if (!air_e2k_schedule_fn(e->f, e->region, e->n, e->iset, e->f->e2k_opt_flags, &s))
     return reject(e, "invalid or unschedulable e2k operation");
   int ok = 1;
   for (unsigned i = 0; i < s.count && ok; ++i) {
@@ -699,12 +700,12 @@ static int plan_frame(Emitter *e) {
         }
         for (unsigned k = 0; k < f->nb; ++k) {
           const AirBlock *b = &f->block[k];
-          unsigned w = in_loop[k] ? 12u : 1u;
+          unsigned w = f->block_counts ? f->block_counts[k] : (in_loop[k] ? 12u : 1u);
           for (unsigned i = b->start; i < b->end; ++i) {
             if (!e->a.last[i]) continue;
             const AirValue *v = &f->v[i];
             if ((v->op == AIR_VGET || v->op == AIR_VSET) && v->imm < f->nvars)
-              weight[v->imm] += w;
+              weight[v->imm] = air_pgo_add_sat(weight[v->imm], w);
           }
         }
         if (f->e2k_opt_flags & AIR_E2K_OPT_CALLEE_SAVED) {
@@ -766,6 +767,8 @@ static int plan_frame(Emitter *e) {
   uint64_t csaves = homes + (e->incoming ? 80 : 0);
   uint64_t size = align16(csaves + (uint64_t)csave_cnt * 8);
   uint64_t base = size;
+  /* Negative-offset locals occupy [logical - frame_size, logical) and
+   * positive-offset caller-home slots occupy [logical, logical + neg_span + 16). */
   if (logical) {
     base += align16((unsigned)f->frame_size);
     size = base + align16((unsigned)f->neg_span + 16) + align16((unsigned)f->extra_frame);
@@ -1738,9 +1741,10 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
     break;
   }
   case AIR_SEG_LOAD:
-    if (v->imm == AIR_E2K_T_FS) move(e, d, REG(air_e2k_g(AIR_E2K_FS)));
-    else if (v->imm == AIR_E2K_T_GS) move(e, d, REG(air_e2k_g(AIR_E2K_GS)));
-    else return reject(e, "e2k only exposes HolyC Fs/Gs TLS slots");
+    /* Two host-mirrored TLS slot selectors (%g16/%g17 at byte offsets 0 and 8). */
+    if (v->imm == AIR_E2K_T_TLS0) move(e, d, REG(air_e2k_g(AIR_E2K_TLS0)));
+    else if (v->imm == AIR_E2K_T_TLS1) move(e, d, REG(air_e2k_g(AIR_E2K_TLS1)));
+    else return reject(e, "e2k only exposes two TLS slot selectors (offsets 0 and 8)");
     break;
   case AIR_LOAD: case AIR_STORE:
     if (!memory(e, v, d)) return 0;
@@ -2172,7 +2176,8 @@ static int match_hw_loop_2blk(const Emitter *e, const uint8_t *in_deg,
     if (bm->exit == AIR_NEXT) {
       if (in_deg[m + 1] != 0) return 0;
     } else if (bm->exit == AIR_JNZ && m + 2 <= tail && bm->target == m + 2 &&
-               in_deg[m + 1] == 0 && (f->e2k_opt_flags & AIR_E2K_OPT_IFCONV)) {
+               in_deg[m + 1] == 0 && (f->e2k_opt_flags & AIR_E2K_OPT_IFCONV) &&
+               !air_pgo_branch_biased(f, m)) {
       const AirBlock *b1 = &f->block[m + 1];
       int single_arm = (b1->exit == AIR_NEXT || (b1->exit == AIR_JMP && b1->target == m + 2)) &&
                        ifconv_arm_ok(e, m + 1);
@@ -2296,9 +2301,12 @@ static int generate(Emitter *e) {
     return reject(e, "e2k does not support physical register variables or inline assembly");
   if (f->nvars > AIR_MAX_VALUES || !air_optimize(f, &e->a))
     return reject(e, "e2k AIR optimization failed");
+  if (!air_schedule(f, &e->a, AIR_TARGET_E2K,
+                    f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST, NULL))
+    return reject(e, "e2k AIR pre-RA scheduling failed");
   if (f->e2k_opt_flags & AIR_E2K_OPT_FP_OPT) {
-    /* Fold exact compile-time integer-to-float conversions (such as HolyC's
-     * GR_SCALE = 0x100000000) into FP immediates so downstream pow2 FDIV->FMUL
+    /* Fold exact compile-time integer-to-float conversions (e.g. power-of-2
+     * scale constants) into FP immediates so downstream pow2 FDIV->FMUL
      * sees the constant and no runtime idtofd/istofs is emitted. */
     for (unsigned i = 0; i < f->nv; ++i) {
       if (!e->a.last[i]) continue;
@@ -2591,6 +2599,7 @@ static int generate(Emitter *e) {
      * eliminating ibranch (+6c) and letting both paths co-issue. */
     if (in_deg && (f->e2k_opt_flags & AIR_E2K_OPT_IFCONV) && !prepared &&
         b->exit == AIR_JNZ && k + 2 < f->nb &&
+        !air_pgo_branch_biased(f, k) &&
         b->target == k + 2 && in_deg[k + 1] == 0 && e->n + 48 < e->region_cap) {
       const AirBlock *b1 = &f->block[k + 1];
       int single_arm = (b1->exit == AIR_NEXT || (b1->exit == AIR_JMP && b1->target == k + 2)) &&

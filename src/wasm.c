@@ -1,7 +1,40 @@
 #include "private.h"
 
-enum { W_I64=0x7e, W_F32=0x7d, W_F64=0x7c, W_I32=0x7f, AIWN_AUX_ARGC=16 };
+enum { W_I64=0x7e, W_F32=0x7d, W_F64=0x7c, W_I32=0x7f, AIR_WASM_DEFAULT_ARGC=16 };
 typedef struct { uint8_t *p; size_t len, cap, set_end, set_op; unsigned set_id; int failed; } Wasm;
+
+typedef struct {
+  unsigned fixed_word_argc;
+  const char *import_module;
+  const char *frame_cell_sym;
+  const char *ffi_sym;
+  const char *ffi_suspend_sym;
+  const char *jit_call_sym;
+  const char *memory_sym;
+  const char *scratch_sym;
+  const char *table_sym;
+  const char *table_index_sym;
+  const char *exn_tag_sym;
+  unsigned bundle_import_base;
+} ResolvedWasmProfile;
+
+static ResolvedWasmProfile resolve_wasm_profile(const AirWasmJitOptions *poll) {
+  const AirWasmRuntimeProfile *p = poll ? poll->profile : NULL;
+  return (ResolvedWasmProfile){
+    .fixed_word_argc = (p && p->fixed_word_argc) ? p->fixed_word_argc : AIR_WASM_DEFAULT_ARGC,
+    .import_module = (p && p->import_module) ? p->import_module : "env",
+    .frame_cell_sym = (p && p->frame_cell_sym) ? p->frame_cell_sym : "__aiwn_frame_cell",
+    .ffi_sym = (p && p->ffi_sym) ? p->ffi_sym : "__aiwn_ffi",
+    .ffi_suspend_sym = (p && p->ffi_suspend_sym) ? p->ffi_suspend_sym : "__aiwn_ffi_suspend",
+    .jit_call_sym = (p && p->jit_call_sym) ? p->jit_call_sym : "__aiwn_jit_call",
+    .memory_sym = (p && p->memory_sym) ? p->memory_sym : "memory",
+    .scratch_sym = (p && p->scratch_sym) ? p->scratch_sym : "__aiwn_scratch",
+    .table_sym = (p && p->table_sym) ? p->table_sym : "__indirect_function_table",
+    .table_index_sym = (p && p->table_index_sym) ? p->table_index_sym : "__aiwn_table_index",
+    .exn_tag_sym = (p && p->exn_tag_sym) ? p->exn_tag_sym : "__aiwn_exn_tag",
+    .bundle_import_base = (p && p->bundle_import_base) ? p->bundle_import_base : 5u,
+  };
+}
 
 static void put(Wasm *w, unsigned byte) {
   if (w->failed) return;
@@ -55,10 +88,10 @@ static void local(Wasm *w,unsigned op,unsigned id) {
   put(w,op); uleb(w,id);
   if (op==0x21) { w->set_end=w->len; w->set_op=mark; w->set_id=id; }
 }
-/* Aiwnios's late-link start ABI: table64 plus a separate memory32 scratch
- * page, with the reserved i32 table index supplied by the linker. */
-static void aiwn_import(Wasm *w,const char *sym,unsigned kind) {
-  name(w,"env"); name(w,sym); put(w,kind);
+/* Late-link start ABI: table64 plus a separate memory32 scratch page,
+ * with the reserved i32 table index supplied by the runtime linker. */
+static void wasm_import(Wasm *w,const char *mod,const char *sym,unsigned kind) {
+  name(w,mod); name(w,sym); put(w,kind);
 }
 static void aux_start(Wasm *w) {
   size_t mark=size_mark(w);
@@ -218,30 +251,32 @@ static void leave_nested(Wasm *w,unsigned top,unsigned cell) {
   put(w,0x0b);
 }
 
-static void call_args(Wasm *w,const AirFunction *f,const AirCall *call,unsigned base) {
+static void call_args(Wasm *w,const AirFunction *f,const AirCall *call,
+                      unsigned base,unsigned fixed_argc) {
   for (unsigned j=0;j<call->nargs;j++) {
     unsigned id=f->call_args[call->arg_start+j].val;
     local(w,0x20,base+id);
     into_word(w,wt(f->v[id].type));
   }
-  for (unsigned j=call->nargs;j<AIWN_AUX_ARGC;j++) iconst(w,0x42,0);
+  for (unsigned j=call->nargs;j<fixed_argc;j++) iconst(w,0x42,0);
 }
 
 typedef struct {
   const AirWasmJitOptions *opt;
+  ResolvedWasmProfile prof;
   unsigned jit, host, suspend, indirect_type;
 } WasmCalls;
 
 static void call_bridge(Wasm *w,const AirFunction *f,const AirCall *call,
-                         unsigned base,unsigned callee,unsigned import_id) {
+                         unsigned base,unsigned callee,unsigned import_id,unsigned fixed_argc) {
   local(w,0x20,callee);
   iconst(w,0x42,call->nargs);
-  call_args(w,f,call,base);
+  call_args(w,f,call,base,fixed_argc);
   local(w,0x10,import_id);
 }
 
 static void call_guest(Wasm *w,const AirFunction *f,const AirCall *call,
-                       unsigned base,unsigned callee,unsigned jit_import,unsigned type) {
+                       unsigned base,unsigned callee,unsigned jit_import,unsigned type,unsigned fixed_argc) {
   if (jit_import!=UINT_MAX) {
     local(w,0x20,callee); put(w,0xfc); put(w,16); put(w,0); put(w,0x54);
     put(w,0x04); put(w,W_I32);
@@ -249,12 +284,12 @@ static void call_guest(Wasm *w,const AirFunction *f,const AirCall *call,
     put(w,0x05); iconst(w,0x41,0); put(w,0x0b);
     put(w,0x04); put(w,W_I64);
   }
-  call_args(w,f,call,base);
+  call_args(w,f,call,base,fixed_argc);
   local(w,0x20,callee);
   put(w,0x11); put(w,type); put(w,0);
   if (jit_import!=UINT_MAX) {
     put(w,0x05);
-    call_bridge(w,f,call,base,callee,jit_import);
+    call_bridge(w,f,call,base,callee,jit_import,fixed_argc);
     put(w,0x0b);
   }
 }
@@ -263,30 +298,31 @@ static void call_runtime(Wasm *w,const AirFunction *f,const AirCall *call,
                           unsigned base,unsigned id,const WasmCalls *calls,int bundle) {
   unsigned callee=base+id;
   const AirWasmJitOptions *opt=calls->opt;
+  unsigned fixed_argc=calls->prof.fixed_word_argc;
   if (bundle && f->v[id].op==AIR_IMM && f->v[id].imm>=opt->guest_base) {
-    /* Within the AOT HCRT bundle, imports 0..4 precede bundle function 0,
+    /* Within the AOT bundle, leading imports precede bundle function 0,
      * so guest table index `addr` is static WASM function index
-     * 5 + (addr - guest_base). Emitting direct `call` eliminates table.size,
-     * table.get, ref.is_null, fallback call_indirect, and enables Turboshaft inlining. */
-    call_args(w,f,call,base);
-    local(w,0x10,(unsigned)(5u+(f->v[id].imm-opt->guest_base)));
+     * bundle_import_base + (addr - guest_base). Emitting direct `call`
+     * avoids indirect dispatch and enables host-engine inlining. */
+    call_args(w,f,call,base,fixed_argc);
+    local(w,0x10,(unsigned)(calls->prof.bundle_import_base+(f->v[id].imm-opt->guest_base)));
     return;
   }
   if (calls->host==UINT_MAX) {
-    call_guest(w,f,call,base,callee,calls->jit,calls->indirect_type);
+    call_guest(w,f,call,base,callee,calls->jit,calls->indirect_type,fixed_argc);
     return;
   }
   if (f->v[id].op==AIR_IMM) {
     uint64_t addr=f->v[id].imm;
     AirWasmCallee abi=opt->classify?opt->classify(addr):
                            addr>=opt->guest_base?AIR_WASM_GUEST:AIR_WASM_HOST;
-    if (abi==AIR_WASM_GUEST) call_guest(w,f,call,base,callee,calls->jit,calls->indirect_type);
-    else call_bridge(w,f,call,base,callee,abi==AIR_WASM_SUSPEND?calls->suspend:calls->host);
+    if (abi==AIR_WASM_GUEST) call_guest(w,f,call,base,callee,calls->jit,calls->indirect_type,fixed_argc);
+    else call_bridge(w,f,call,base,callee,abi==AIR_WASM_SUSPEND?calls->suspend:calls->host,fixed_argc);
     return;
   }
   local(w,0x20,callee); iconst(w,0x42,opt->guest_base); put(w,0x5a); /* ge_u */
   put(w,0x04); put(w,W_I64);
-  call_guest(w,f,call,base,callee,calls->jit,calls->indirect_type);
+  call_guest(w,f,call,base,callee,calls->jit,calls->indirect_type,fixed_argc);
   put(w,0x05);
   unsigned count=0;
   for (unsigned j=0;j<AIR_ARRAY_COUNT(opt->suspend);j++) if (opt->suspend[j]) {
@@ -295,10 +331,10 @@ static void call_runtime(Wasm *w,const AirFunction *f,const AirCall *call,
   }
   if (count) {
     put(w,0x04); put(w,W_I64);
-    call_bridge(w,f,call,base,callee,calls->suspend);
+    call_bridge(w,f,call,base,callee,calls->suspend,fixed_argc);
     put(w,0x05);
   }
-  call_bridge(w,f,call,base,callee,calls->host);
+  call_bridge(w,f,call,base,callee,calls->host,fixed_argc);
   if (count) put(w,0x0b);
   put(w,0x0b);
 }
@@ -406,10 +442,10 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned blk_start,unsigned i
     GET(v->a); break;
   case AIR_VGET:
     if (wt(f->vars[v->imm].type)!=t) return 0;
-    local(w,0x20,(aux?AIWN_AUX_ARGC:f->argc)+(unsigned)v->imm); break;
+    local(w,0x20,(aux?calls->prof.fixed_word_argc:f->argc)+(unsigned)v->imm); break;
   case AIR_VSET:
     if (wt(f->vars[v->imm].type)!=a) return 0;
-    GET(v->a); local(w,0x21,(aux?AIWN_AUX_ARGC:f->argc)+(unsigned)v->imm); return 1;
+    GET(v->a); local(w,0x21,(aux?calls->prof.fixed_word_argc:f->argc)+(unsigned)v->imm); return 1;
   case AIR_NEG: case AIR_BNOT: case AIR_ZERO:
     if (a!=W_I64 || t!=W_I64) return 0;
     if (v->op==AIR_NEG) { iconst(w,0x42,0); GET(v->a); put(w,0x7d); }
@@ -888,18 +924,18 @@ fallback:
 }
 
 static void poll_backedge(Wasm *w,const AirWasmJitOptions *poll,unsigned ffi,
-                          unsigned top,unsigned cell,unsigned size) {
+                          unsigned top,unsigned cell,unsigned size,unsigned fixed_argc) {
   iconst(w,0x42,poll->flag);
   put(w,0xfe); put(w,0x12); put(w,0); put(w,0); /* i32.atomic.load8_u */
   put(w,0x04); put(w,0x40); /* if the shared poll flag is nonzero */
   if (cell!=UINT_MAX) enter_nested(w,top,cell,size);
   iconst(w,0x42,poll->check);
-  for (unsigned i=0;i<=AIWN_AUX_ARGC;i++) iconst(w,0x42,0); /* argc + args */
-  local(w,0x10,ffi); /* same suspending BreakCheck bridge as the MIR JIT */
+  for (unsigned i=0;i<=fixed_argc;i++) iconst(w,0x42,0); /* argc + args */
+  local(w,0x10,ffi); /* suspending FFI break-check bridge */
   put(w,0x50); put(w,0x45); put(w,0x04); put(w,0x40);
-  for (unsigned i=0;i<AIWN_AUX_ARGC;i++) iconst(w,0x42,0);
+  for (unsigned i=0;i<fixed_argc;i++) iconst(w,0x42,0);
   iconst(w,0x42,poll->yield);
-  put(w,0x11); put(w,0); put(w,0); put(w,0x1a); /* HolyC Yield; discard result */
+  put(w,0x11); put(w,0); put(w,0); put(w,0x1a); /* runtime Yield; discard result */
   put(w,0x0b);
   if (cell!=UINT_MAX) leave_nested(w,top,cell);
   put(w,0x0b);
@@ -986,9 +1022,12 @@ static void wasm_masked_condition(Wasm *w, unsigned base, AirMaskedBranch p) {
 
 static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error,const AirWasmJitOptions *poll, int bundle) {
+  ResolvedWasmProfile prof=resolve_wasm_profile(poll);
   if ((!poll && f->is_vararg) || (!aux && f->ncalls) || f->nasms || f->npins || f->bc_fail_fn)
     return air_compile_fail(error,"wasm does not support native ABI, calls, raw code or host bounds callbacks",0);
-  if (f->argc>(aux?AIWN_AUX_ARGC:1000u) || (uint64_t)f->argc+f->nv+f->nvars>=50000 || f->nb>4096 || f->ncalls>4096)
+  if ((aux && prof.fixed_word_argc>1000u) ||
+      f->argc>(aux?prof.fixed_word_argc:1000u) ||
+      (uint64_t)f->argc+f->nv+f->nvars>=50000 || f->nb>4096 || f->ncalls>4096)
     return air_compile_fail(error,"wasm function exceeds implementation limits",0);
   uint8_t *pt=calloc((size_t)f->argc+1,1);
   if (!pt) return air_compile_fail(error,"cannot allocate wasm signature",0);
@@ -1014,7 +1053,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       const AirCall *c=&f->calls[v->aux];
       unsigned t=wt(v->type);
       if (c->is_short || (!poll && (c->is_vararg || c->has_vargc_val || c->vargc_imm)) ||
-          c->nargs>AIWN_AUX_ARGC || ((t!=W_I64)!=!!c->ret_f64)) {
+          c->nargs>prof.fixed_word_argc || ((t!=W_I64)!=!!c->ret_f64)) {
         why="unsupported wasm table call signature"; line=(unsigned)v->line; goto fail;
       }
     }
@@ -1116,12 +1155,12 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   const int suspending=polling || host_calls;
   const int host_sig=suspending || jit_calls;
   unsigned import_fns=(unsigned)framed;
-  WasmCalls calls={.opt=poll,.jit=UINT_MAX,.host=UINT_MAX,.suspend=UINT_MAX};
+  WasmCalls calls={.opt=poll,.prof=prof,.jit=UINT_MAX,.host=UINT_MAX,.suspend=UINT_MAX};
   if (suspending) calls.suspend=import_fns++;
   if (jit_calls) calls.jit=import_fns++;
   if (host_calls) calls.host=import_fns++;
-  if (bundle) calls=(WasmCalls){.opt=poll,.jit=4,.host=0,.suspend=UINT_MAX,.indirect_type=1};
-  unsigned nargs=aux?AIWN_AUX_ARGC:f->argc;
+  if (bundle) calls=(WasmCalls){.opt=poll,.prof=prof,.jit=4,.host=0,.suspend=UINT_MAX,.indirect_type=1};
+  unsigned nargs=aux?prof.fixed_word_argc:f->argc;
   unsigned tag_type=2+(unsigned)framed+(unsigned)host_sig;
   unsigned catch_type=bundle?4:tag_type+1;
   size_t mark=0, body=0;
@@ -1136,8 +1175,8 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     if (aux) { put(&w,0x60); put(&w,0); put(&w,0); }
     if (framed) { put(&w,0x60); put(&w,0); put(&w,1); put(&w,W_I64); }
     if (host_sig) {
-      put(&w,0x60); put(&w,2+AIWN_AUX_ARGC);
-      for (unsigned i=0;i<2+AIWN_AUX_ARGC;i++) put(&w,W_I64);
+      put(&w,0x60); uleb(&w,2+prof.fixed_word_argc);
+      for (unsigned i=0;i<2+prof.fixed_word_argc;i++) put(&w,W_I64);
       put(&w,1); put(&w,W_I64);
     }
     if (needs_tag) {
@@ -1149,20 +1188,20 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     size_finish(&w,mark);
     if (aux) {
       mark=section(&w,2); put(&w,4+import_fns+(unsigned)needs_tag);
-      if (framed) { aiwn_import(&w,"__aiwn_frame_cell",0); put(&w,2); }
-      if (suspending) { aiwn_import(&w,"__aiwn_ffi_suspend",0); put(&w,2+(unsigned)framed); }
-      if (jit_calls) { aiwn_import(&w,"__aiwn_jit_call",0); put(&w,2+(unsigned)framed); }
-      if (host_calls) { aiwn_import(&w,"__aiwn_ffi",0); put(&w,2+(unsigned)framed); }
-      aiwn_import(&w,"memory",2);
+      if (framed) { wasm_import(&w,prof.import_module,prof.frame_cell_sym,0); put(&w,2); }
+      if (suspending) { wasm_import(&w,prof.import_module,prof.ffi_suspend_sym,0); put(&w,2+(unsigned)framed); }
+      if (jit_calls) { wasm_import(&w,prof.import_module,prof.jit_call_sym,0); put(&w,2+(unsigned)framed); }
+      if (host_calls) { wasm_import(&w,prof.import_module,prof.ffi_sym,0); put(&w,2+(unsigned)framed); }
+      wasm_import(&w,prof.import_module,prof.memory_sym,2);
       put(&w,7); put(&w,1); uleb(&w,131072); /* shared memory64, 8 GiB max */
-      aiwn_import(&w,"__aiwn_scratch",2);
+      wasm_import(&w,prof.import_module,prof.scratch_sym,2);
       put(&w,1); put(&w,1); put(&w,1);
-      aiwn_import(&w,"__indirect_function_table",1);
+      wasm_import(&w,prof.import_module,prof.table_sym,1);
       put(&w,0x70); put(&w,4); put(&w,1);
-      aiwn_import(&w,"__aiwn_table_index",3);
+      wasm_import(&w,prof.import_module,prof.table_index_sym,3);
       put(&w,W_I32); put(&w,0);
       if (needs_tag) {
-        aiwn_import(&w,"__aiwn_exn_tag",4); put(&w,0); put(&w,tag_type);
+        wasm_import(&w,prof.import_module,prof.exn_tag_sym,4); put(&w,0); put(&w,tag_type);
       }
       size_finish(&w,mark);
     }
@@ -1270,7 +1309,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         k+1<f->nb && (b->exit==AIR_NEXT || (b->exit==AIR_JMP && b->target==k+1)))
       wasm_try_vector_fill(&w,f,&alloc,k+1,nargs);
     if (polling && backedge(f,k))
-      poll_backedge(&w,poll,calls.suspend,top,cell,(unsigned)f->frame_size);
+      poll_backedge(&w,poll,calls.suspend,top,cell,(unsigned)f->frame_size,prof.fixed_word_argc);
     switch (b->exit) {
     case AIR_RET:
       local(&w,0x20,base+b->result);
@@ -1385,11 +1424,18 @@ int air_compile_wasm_jit(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
 }
 
 
-int air_compile_wasm_bundle_body(AirFunction *f,AirMachineCode *out,
-                                 AirRelocs *relocs,AirCompileError *error) {
+int air_compile_wasm_bundle_body_ex(AirFunction *f,AirMachineCode *out,
+                                    AirRelocs *relocs,AirCompileError *error,
+                                    const AirWasmRuntimeProfile *profile,
+                                    uint64_t guest_base) {
   if (!f || !out || out->bytes || out->size || (relocs && (relocs->items || relocs->count)) ||
       (!f->skip_verify && !air_valid(f)))
     return air_compile_fail(error,"invalid Wasm bundle body inputs",0);
-  const AirWasmJitOptions opt={.guest_base=UINT64_C(1048576)};
+  const AirWasmJitOptions opt={.guest_base=guest_base,.profile=profile};
   return compile_wasm(1,1,f,out,relocs,error,&opt,1);
+}
+
+int air_compile_wasm_bundle_body(AirFunction *f,AirMachineCode *out,
+                                 AirRelocs *relocs,AirCompileError *error) {
+  return air_compile_wasm_bundle_body_ex(f,out,relocs,error,NULL,UINT64_C(1048576));
 }

@@ -425,7 +425,7 @@ static int risc_patch_relative(uint8_t *p, int rv, int64_t delta) {
     uint32_t hi = (uint32_t)delta + 2048;
     risc_write_word(p, first | (hi & 0xfffff000));
     risc_write_word(p + 4, risc_read_word(p + 4) | lo << 20);
-  } else if (first == 0x14000000) {
+  } else if (first == 0x14000000 || first == 0x94000000) {
     if (delta % 4 || delta < -(1 << 27) || delta >= (1 << 27)) return 0;
     risc_write_word(p, first | ((uint32_t)(delta / 4) & 0x3ffffff));
   } else {

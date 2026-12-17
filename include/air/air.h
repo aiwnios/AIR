@@ -17,8 +17,8 @@ typedef enum {
   AIR_TARGET_RV64,
   AIR_TARGET_WASM64, /* Standalone Wasm module, exports run and memory. */
   AIR_TARGET_WASM32,
-  AIR_TARGET_WASM64_AUX, /* Aiwnios-compatible late-link bindings, scalar subset. */
-  AIR_TARGET_E2K, /* Experimental jump-only HolyC ABI, not the native LCC ABI. */
+  AIR_TARGET_WASM64_AUX, /* Late-link host-runtime bindings, scalar subset. */
+  AIR_TARGET_E2K, /* Experimental jump-only guest ABI, not the native LCC ABI. */
 } AirTarget;
 
 typedef struct {
@@ -71,8 +71,26 @@ int air_compile_relocatable(AirTarget target, AirFunction *f,
  * Unsupported lowering returns zero and never publishes partial code. */
 int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *code,
                          AirRelocs *relocs, AirCompileError *error);
-/* Aiwnios Wasm64 JIT with cooperative polling on backward edges. The
- * linker must provide __aiwn_ffi_suspend when polling is emitted. */
+/* Optional host-runtime binding names and ABI constants for Wasm AUX/JIT/AOT
+ * emission. Zero/NULL fields select the default runtime bindings cleanly so
+ * embedders can decouple import names and word-ABI width from any single host. */
+typedef struct {
+  unsigned fixed_word_argc;    /* 0 defaults to 16 fixed i64 argument words. */
+  const char *import_module;   /* NULL defaults to "env". */
+  const char *frame_cell_sym;  /* NULL defaults to "__aiwn_frame_cell". */
+  const char *ffi_sym;         /* NULL defaults to "__aiwn_ffi". */
+  const char *ffi_suspend_sym; /* NULL defaults to "__aiwn_ffi_suspend". */
+  const char *jit_call_sym;    /* NULL defaults to "__aiwn_jit_call". */
+  const char *memory_sym;      /* NULL defaults to "memory". */
+  const char *scratch_sym;     /* NULL defaults to "__aiwn_scratch". */
+  const char *table_sym;       /* NULL defaults to "__indirect_function_table". */
+  const char *table_index_sym; /* NULL defaults to "__aiwn_table_index". */
+  const char *exn_tag_sym;     /* NULL defaults to "__aiwn_exn_tag". */
+  unsigned bundle_import_base; /* 0 defaults to 5 leading bundle imports. */
+} AirWasmRuntimeProfile;
+
+/* Wasm64 JIT with cooperative polling on backward edges. The linker must
+ * provide the configured suspending FFI import when polling is emitted. */
 int air_compile_wasm_jit(AirFunction *f, AirMachineCode *code, AirRelocs *relocs,
                          AirCompileError *error, uint64_t flag_address,
                          uint64_t break_check_index, uint64_t yield_index);
@@ -81,13 +99,18 @@ typedef struct {
   uint64_t flag, check, yield, guest_base;
   uint64_t suspend[4]; /* Optional indirect host indices requiring JSPI. */
   AirWasmCallee (*classify)(uint64_t); /* Constants only; NULL uses guest_base. */
+  const AirWasmRuntimeProfile *profile; /* NULL uses default runtime bindings. */
 } AirWasmJitOptions;
 int air_compile_wasm_jit_runtime(AirFunction *f, AirMachineCode *code, AirRelocs *relocs,
                                  AirCompileError *error, const AirWasmJitOptions *options);
-/* Body for the Aiwnios HCRT Wasm64 bundle. Includes local decls and
- * final end, but no size prefix/sections. Uses the fixed HCRT imports. */
+/* Body for a late-linked Wasm64 bundle. Includes local decls and final end,
+ * but no size prefix/sections. Uses the configured bundle imports. */
 int air_compile_wasm_bundle_body(AirFunction *f, AirMachineCode *body,
                                  AirRelocs *relocs, AirCompileError *error);
+int air_compile_wasm_bundle_body_ex(AirFunction *f, AirMachineCode *body,
+                                    AirRelocs *relocs, AirCompileError *error,
+                                    const AirWasmRuntimeProfile *profile,
+                                    uint64_t guest_base);
 void air_relocs_dispose(AirRelocs *relocs);
 void air_machine_code_dispose(AirMachineCode *out);
 

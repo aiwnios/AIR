@@ -1,10 +1,14 @@
 #pragma once
 
+#include "air/ir.h"
 #include "e2k_encode.h"
 
 /* Schedule one straight-line region, ending at most in one transfer.
  * Unknown/opaque operations, labels, call continuations, fences and
  * setwd/setbn are region boundaries; never reorder through them.
+ * Inline assembly (nasms) and pinned physical registers (npins) are opaque
+ * barriers checked via air_can_schedule(f): when !air_can_schedule(f), the
+ * scheduler preserves strict in-order issue across the region.
  * %b[k] uses the fixed guest mapping %r[64+k] (rbs=32, rcur=0). */
 typedef enum {
   AIR_E2K_ALS = 0,          /* op/dst/src1/src2 as for air_e2k_add */
@@ -54,4 +58,6 @@ int air_e2k_schedule(const AirE2kInsn *insn, unsigned n, unsigned iset,
                       AirE2kSchedule *out);
 int air_e2k_schedule_ex(const AirE2kInsn *insn, unsigned n, unsigned iset,
                         unsigned opt_flags, AirE2kSchedule *out);
+int air_e2k_schedule_fn(const AirFunction *f, const AirE2kInsn *insn, unsigned n,
+                        unsigned iset, unsigned opt_flags, AirE2kSchedule *out);
 void air_e2k_schedule_dispose(AirE2kSchedule *s);
