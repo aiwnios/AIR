@@ -2218,7 +2218,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_CALL: {
         const AirCall *c = &f->calls[v->aux];
         int is_tail = c->is_sibling_tail && b->exit == AIR_RET && i == b->result &&
-                      !c->is_vararg && !f->is_vararg && !f->npins && !f->nasms &&
+                      !c->is_vararg && !f->is_vararg && !f->has_setjmp &&
+                      !f->npins && !f->nasms &&
                       c->ret_f64 == (uint8_t)(f->ret_f64 != 0);
         if (is_tail) {
           for (unsigned t = i + 1; t < b->end; t++)

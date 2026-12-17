@@ -654,8 +654,8 @@ static int risc_tail_call_eligible(const RiscLayout *l, const AirValue *v) {
   const AirFunction *f = l->f;
   const AirCall *call = &f->calls[v->aux];
   if (!call->is_sibling_tail || call->is_vararg || f->is_vararg ||
-      f->npins || f->nasms || call->ret_f64 != (uint8_t)(f->ret_f64 != 0) ||
-      call->is_short == 2)
+      f->has_setjmp || f->npins || f->nasms ||
+      call->ret_f64 != (uint8_t)(f->ret_f64 != 0) || call->is_short == 2)
     return 0;
   RiscArgs used = {0};
   for (unsigned j = 0; j < call->nargs; j++) {

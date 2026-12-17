@@ -805,7 +805,8 @@ static int s390x_tail_call_eligible(const S390xLayout *l, const AirValue *v) {
   const AirFunction *f = l->f;
   const AirCall *call = &f->calls[v->aux];
   if (!call->is_sibling_tail || call->is_vararg || f->is_vararg ||
-      f->npins || f->nasms || call->ret_f64 != (uint8_t)(f->ret_f64 != 0))
+      f->has_setjmp || f->npins || f->nasms ||
+      call->ret_f64 != (uint8_t)(f->ret_f64 != 0))
     return 0;
   /* Keep lmg r6,r15 in single disp20 form so l->tmp (r1) is not clobbered,
    * and limit int args to r2..r5 (<= 4) so restoring r6 does not overwrite arg 5. */

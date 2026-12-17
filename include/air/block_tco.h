@@ -137,6 +137,10 @@ static int air_tco_function_eligible(const AirFunction *f) {
   /* Pinned physical registers carry explicit prologue/epilogue save-restore
    * contracts and fixed register bindings across the function body. */
   if (f->npins) return 0;
+  /* Functions that capture their stack frame via setjmp/getcontext must keep
+   * that frame intact until longjmp returns; popping or reusing the frame via
+   * self or sibling TCO lets the tail callee overwrite the saved frame. */
+  if (f->has_setjmp) return 0;
   /* Exception / setjmp frames register frame-scoped unwind records; looping
    * or tail-jumping without unwinding would leave stale handler state. */
   for (unsigned i = 0; i < f->nv; i++) {

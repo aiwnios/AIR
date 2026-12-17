@@ -409,6 +409,35 @@ static void test_sibling_tail_call(void) {
   free_fn(&f);
 }
 
+/* 7. Functions marked has_setjmp MUST NOT undergo self or sibling TCO. */
+static void test_setjmp_blocks_tco(void) {
+  uint8_t pf64[] = {0};
+  AirCall calls[] = {{ .arg_start = 0, .nargs = 1, .ret_f64 = 0, .is_self_tail = 1 }};
+  AirCallArg cargs[] = {{ .val = 0, .is_f64 = 0 }};
+  AirValue v[] = {
+    { .op = AIR_ARG,  .type = AIR_I64, .imm = 0 },
+    { .op = AIR_IMM,  .type = AIR_I64, .imm = (uint64_t)(uintptr_t)&sibling_helper },
+    { .op = AIR_CALL, .type = AIR_I64, .a = 1, .aux = 0 },
+  };
+  AirBlock b[] = {
+    { .start = 0, .end = 3, .exit = AIR_RET, .result = 2 },
+  };
+  AirFunction f = {
+    .v = (AirValue *)copy_heap(v, 3, sizeof *v), .nv = 3, .vcap = 3,
+    .block = (AirBlock *)copy_heap(b, 1, sizeof *b), .nb = 1, .bcap = 1,
+    .calls = (AirCall *)copy_heap(calls, 1, sizeof *calls), .ncalls = 1, .callcap = 1,
+    .call_args = (AirCallArg *)copy_heap(cargs, 1, sizeof *cargs), .ncall_args = 1, .call_argcap = 1,
+    .param_f64 = (uint8_t *)copy_heap(pf64, 1, 1), .argc = 1, .param_cap = 1,
+    .has_setjmp = 1,
+  };
+  assert(air_valid(&f));
+  assert(air_optimize_tail_recursion(&f, (uint64_t)(uintptr_t)&sibling_helper) == 0);
+  assert(air_mark_sibling_tail_calls(&f) == 0);
+  assert(f.calls[0].is_sibling_tail == 0);
+  compile_all_targets(&f, 0);
+  free_fn(&f);
+}
+
 int main(void) {
   test_countdown_tco();
   test_sum_tail_tco();
@@ -416,6 +445,7 @@ int main(void) {
   test_non_tail_not_transformed();
   test_escaping_frame_not_transformed();
   test_sibling_tail_call();
+  test_setjmp_blocks_tco();
   puts("test_air_tco: PASS");
   return 0;
 }

@@ -221,6 +221,7 @@ typedef struct {
   int use_avx;
   uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
   uint8_t target_features;   /* AIR_FEATURE_*; zero keeps baseline ISA. */
+  uint8_t has_setjmp;        /* Calls setjmp/getcontext: frame must outlive tail calls. */
   uint16_t e2k_code_page_offset; /* RX entry mod 4096; keep congruent at load. */
   /* Logical frame-home bounds relative to the function's frame base:
    * - frame_size: bytes of negative-offset local frame storage [-frame_size, 0).
