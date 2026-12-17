@@ -170,9 +170,10 @@ an `AirFunction` in C or parse text using `<air/text.h>`. Use
 compile path can modify it. AIR takes trusted compiler input and never
 allocates executable memory.
 
+- [Inside AIR: Architecture deep-dive (IR, E-Graph/Apter-64 scheduler, PGO, VLIW E2K, backends, formal verification)](docs/ARCHITECTURE.md)
 - [Embedding and C API](docs/embedding.md)
 - [Assembly syntax](docs/text-format.md)
-- [Architecture, opcode map, and target gaps](docs/architecture.md)
+- [Opcode map and target coverage](docs/architecture.md)
 - [Backend details and benchmarking](docs/backend-notes.md)
 
 Extracted from Aiwnios. See [LICENSE](LICENSE). Some instruction encoders
