@@ -1,0 +1,38 @@
+#include "private.h"
+#include "air/block_sched.h"
+#include "air/s390x_layout.h"
+
+int air_compile_s390x(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
+                      AirCompileError *error) {
+  AirAllocation a = {0};
+  AirS390xOffsets off = {0};
+  AirS390xCode code = {0};
+  const char *reason = NULL;
+  AirSchedMode sched_mode = f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST;
+  int ok = air_optimize(f, &a) &&
+           air_schedule(f, &a, AIR_TARGET_S390X, sched_mode, NULL) &&
+           s390x_generate_mode(f, &a, &off, &code, &reason, 1, 0) &&
+           air_begin_relocs(relocs, f, off.nblob_refs);
+  if (ok && relocs) {
+    for (unsigned i = 0; i < off.nblob_refs; i++) {
+      const AirS390xBlobRef *r = &off.blob_refs[i];
+      relocs->items[relocs->count++] = (AirReloc){
+        AIR_RELOC_S390X_REL, r->site, (unsigned)r->data_idx, r->extra, 6
+      };
+    }
+  }
+  air_release_allocation(&a);
+  free(off.value);
+  free(off.end);
+  free(off.block);
+  free(off.blob_refs);
+  free(off.labels);
+  if (!ok) {
+    free(code.bytes);
+    return air_compile_fail(
+        error, reason ? reason : "s390x code generation or relocation failed",
+        code.rejected_line);
+  }
+  *out = (AirMachineCode){code.bytes, code.len};
+  return 1;
+}

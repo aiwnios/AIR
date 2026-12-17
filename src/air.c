@@ -79,6 +79,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   case AIR_TARGET_WASM64: return air_compile_wasm(1,0,f,out,relocs,error);
   case AIR_TARGET_WASM32: return air_compile_wasm(0,0,f,out,relocs,error);
   case AIR_TARGET_WASM64_AUX: return air_compile_wasm(1,1,f,out,relocs,error);
+  case AIR_TARGET_S390X: return air_compile_s390x(f,out,relocs,error);
 #endif
   case AIR_TARGET_E2K:
 #if defined(AIR_ENABLE_E2K_BACKEND) && AIR_ENABLE_E2K_BACKEND

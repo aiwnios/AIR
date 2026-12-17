@@ -19,6 +19,7 @@ typedef enum {
   AIR_TARGET_WASM32,
   AIR_TARGET_WASM64_AUX, /* Late-link host-runtime bindings, scalar subset. */
   AIR_TARGET_E2K, /* Experimental jump-only guest ABI, not the native LCC ABI. */
+  AIR_TARGET_S390X, /* Linux-on-Z 64-bit big-endian ELF ABI. */
 } AirTarget;
 
 typedef struct {
@@ -30,7 +31,8 @@ typedef enum {
   AIR_RELOC_X64_DATA, AIR_RELOC_X64_SHORT_ADDR, AIR_RELOC_X64_SHORT_CALL,
   AIR_RELOC_AARCH64_REL, AIR_RELOC_RV64_REL, AIR_RELOC_RAW,
   AIR_RELOC_WASM_I64, /* 10-byte i64.const signed LEB128 absolute address. */
-  AIR_RELOC_E2K_LITERAL64 /* 8 bytes: LE high word followed by LE low word. */
+  AIR_RELOC_E2K_LITERAL64, /* 8 bytes: LE high word followed by LE low word. */
+  AIR_RELOC_S390X_REL /* 6-byte larl with 32-bit signed halfword disp at +2. */
 } AirRelocKind;
 
 typedef struct {

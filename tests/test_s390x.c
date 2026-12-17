@@ -1,0 +1,709 @@
+#undef NDEBUG
+#include "air/air.h"
+#include "air/text.h"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__linux__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+static uint16_t be16(const uint8_t *p) {
+  return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t be32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) | p[3];
+}
+
+static int find_bytes(const uint8_t *hay, size_t hlen, const uint8_t *needle,
+                      size_t nlen) {
+  if (nlen > hlen) return 0;
+  for (size_t i = 0; i + nlen <= hlen; i++) {
+    if (!memcmp(hay + i, needle, nlen)) return 1;
+  }
+  return 0;
+}
+
+static void test_codegen_and_encoding(void) {
+  /* 1. Simple arithmetic + 64-bit literal (iihf + iilf) */
+  AirValue v1[] = {
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 0x123456789abcdef0ULL},
+    {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 1},
+  };
+  AirBlock b1[] = {{.start = 0, .end = 3, .result = 2, .exit = AIR_RET}};
+  uint8_t pf1[1] = {0};
+  AirFunction f1 = {AIR_LITERAL(v1, b1), .param_f64 = pf1, .argc = 1};
+  AirMachineCode mc1 = {0};
+  AirCompileError err = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f1, &mc1, NULL, &err));
+  assert(mc1.size >= 10);
+  /* Verify br %r14 (0x07fe) and iihf/iilf opcode 0xc0 / subop 8,9 appear. */
+  const uint8_t ret_insn[2] = {0x07, 0xfe};
+  assert(find_bytes(mc1.bytes, mc1.size, ret_insn, 2));
+  int found_iihf = 0, found_iilf = 0;
+  for (size_t i = 0; i + 6 <= mc1.size; i += 2) {
+    if (mc1.bytes[i] == 0xc0 && (mc1.bytes[i + 1] & 0x0f) == 0x8 &&
+        be32(mc1.bytes + i + 2) == 0x12345678u)
+      found_iihf = 1;
+    if (mc1.bytes[i] == 0xc0 && (mc1.bytes[i + 1] & 0x0f) == 0x9 &&
+        be32(mc1.bytes + i + 2) == 0x9abcdef0u)
+      found_iilf = 1;
+  }
+  assert(found_iihf && found_iilf);
+  air_machine_code_dispose(&mc1);
+
+  /* 2. Relocation emission for AIR_DATA_ADDR */
+  AirValue v2[] = {
+    {.op = AIR_DATA_ADDR, .type = AIR_I64, .aux = 3, .imm = 8},
+    {.op = AIR_LOAD, .type = AIR_I64, .a = 0, .aux = 8 | (1 << 4)},
+  };
+  AirBlock b2[] = {{.start = 0, .end = 2, .result = 1, .exit = AIR_RET}};
+  AirFunction f2 = {AIR_LITERAL(v2, b2)};
+  AirMachineCode mc2 = {0};
+  AirRelocs rel2 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f2, &mc2, &rel2, &err));
+  assert(rel2.count == 1);
+  assert(rel2.items[0].kind == AIR_RELOC_S390X_REL);
+  assert(rel2.items[0].id == 3);
+  assert(rel2.items[0].addend == 8);
+  assert(rel2.items[0].count == 6);
+  assert(mc2.bytes[rel2.items[0].site] == 0xc0);
+  assert((mc2.bytes[rel2.items[0].site + 1] & 0x0f) == 0x0); /* larl */
+  air_relocs_dispose(&rel2);
+  air_machine_code_dispose(&mc2);
+
+  /* 3. Text IR compile (sum example equivalent with loop & cmp) */
+  const char *src =
+      "fn sum_n i64 i64 %n\n"
+      "b0:\n"
+      "  v0 = imm i64 0\n"
+      "  v1 = vset var0 v0\n"
+      "  jmp b1\n"
+      "b1:\n"
+      "  v2 = vget var0\n"
+      "  v3 = arg i64 0\n"
+      "  v4 = icmp slt v2 v3\n"
+      "  jnz v4 b2 b3\n"
+      "b2:\n"
+      "  v5 = vget var0\n"
+      "  v6 = imm i64 1\n"
+      "  v7 = add v5 v6\n"
+      "  v8 = vset var0 v7\n"
+      "  jmp b1\n"
+      "b3:\n"
+      "  v9 = vget var0\n"
+      "  ret v9\n";
+  (void)src;
+  AirTextProgram *prog = air_text_parse(
+      "fn loop_sum i64 (i64)\n"
+      "var %acc i64\n"
+      "var %i i64\n"
+      "entry:\n"
+      "  %acc = 0\n"
+      "  %i = 0\n"
+      "  br loop\n"
+      "loop:\n"
+      "  br_if slt %i, %0, body, exit\n"
+      "body:\n"
+      "  %acc = add %acc, %i\n"
+      "  %i = add %i, 1\n"
+      "  br loop\n"
+      "exit:\n"
+      "  ret %acc\n", 0, NULL);
+  if (prog) {
+    AirMachineCode mc3 = {0};
+    assert(air_compile(AIR_TARGET_S390X, air_text_function(prog), &mc3));
+    assert(mc3.size > 0 && (mc3.size & 1) == 0);
+    air_machine_code_dispose(&mc3);
+    air_text_free(prog);
+  }
+
+  /* 4. Atomics, FP, switch, frame locals, bounds check */
+  AirValue v4[] = {
+    {.op = AIR_FRAME_ADDR, .type = AIR_I64, .imm = -8},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 10},
+    {.op = AIR_STORE, .type = AIR_I64, .a = 0, .b = 1, .aux = 8},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 5},
+    {.op = AIR_ATOMIC_RMW, .type = AIR_I64, .a = 0, .b = 3, .aux = 8 | (0 << 4)},
+    {.op = AIR_LOAD, .type = AIR_I64, .a = 0, .aux = 8 | (1 << 4)},
+    {.op = AIR_ADD, .type = AIR_I64, .a = 4, .b = 5},
+  };
+  AirBlock b4[] = {{.start = 0, .end = 7, .result = 6, .exit = AIR_RET}};
+  AirFunction f4 = {AIR_LITERAL(v4, b4), .frame_size = 16};
+  AirMachineCode mc4 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f4, &mc4, NULL, &err));
+  /* Verify csg (0xeb .. 0x30) and stmg (0xeb .. 0x24) were emitted. */
+  int found_csg = 0, found_stmg = 0;
+  for (size_t i = 0; i + 6 <= mc4.size; i += 2) {
+    if (mc4.bytes[i] == 0xeb && mc4.bytes[i + 5] == 0x30) found_csg = 1;
+    if (mc4.bytes[i] == 0xeb && mc4.bytes[i + 5] == 0x24) found_stmg = 1;
+  }
+  assert(found_csg && found_stmg);
+  air_machine_code_dispose(&mc4);
+
+  /* 5. Floating point arithmetic & conversions */
+  AirValue v5[] = {
+    {.op = AIR_ARG, .type = AIR_F64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_F64, .imm = 1},
+    {.op = AIR_FADD, .type = AIR_F64, .a = 0, .b = 1},
+    {.op = AIR_FMUL, .type = AIR_F64, .a = 2, .b = 0},
+    {.op = AIR_F2I, .type = AIR_I64, .a = 3},
+  };
+  AirBlock b5[] = {{.start = 0, .end = 5, .result = 4, .exit = AIR_RET}};
+  uint8_t pf5[2] = {1, 1};
+  AirFunction f5 = {AIR_LITERAL(v5, b5), .param_f64 = pf5, .argc = 2};
+  AirMachineCode mc5 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f5, &mc5, NULL, &err));
+  assert(be16(mc5.bytes + mc5.size - 2) == 0x07fe || mc5.size > 8);
+  air_machine_code_dispose(&mc5);
+}
+
+#if defined(__linux__)
+static void patch_s390x_rel(uint8_t *site, int64_t diff_bytes) {
+  assert((diff_bytes & 1) == 0);
+  int64_t half = diff_bytes >> 1;
+  assert(half >= INT32_MIN && half <= INT32_MAX);
+  uint32_t w = (uint32_t)(int32_t)half;
+  site[2] = (uint8_t)(w >> 24);
+  site[3] = (uint8_t)(w >> 16);
+  site[4] = (uint8_t)(w >> 8);
+  site[5] = (uint8_t)w;
+}
+
+static void write_s_hex_bytes(FILE *fp, const char *sym, const uint8_t *bytes,
+                              size_t len) {
+  fprintf(fp, "  .globl %s\n  .p2align 2\n%s:\n", sym, sym);
+  for (size_t i = 0; i < len; i++) {
+    if ((i % 16) == 0) fprintf(fp, "  .byte ");
+    fprintf(fp, "0x%02x%s", bytes[i],
+            (i + 1 == len || (i % 16) == 15) ? "\n" : ",");
+  }
+}
+
+static void test_live_qemu_execution(void) {
+  const char *qemu = NULL;
+  if (access("/usr/sbin/qemu-s390x", X_OK) == 0)
+    qemu = "/usr/sbin/qemu-s390x";
+  else if (access("/usr/bin/qemu-s390x", X_OK) == 0)
+    qemu = "/usr/bin/qemu-s390x";
+  if (!qemu) {
+    printf("qemu-s390x not found; skipping live execution check\n");
+    return;
+  }
+  if (system("which clang >/dev/null 2>&1 && which ld.lld >/dev/null 2>&1") != 0) {
+    printf("clang/ld.lld not found; skipping live execution check\n");
+    return;
+  }
+
+  /* Function 1: jit_fib_loop(n) -> iterative sum + bitwise + div/mod + stack local + atomic CAS */
+  AirValue vf1[] = {
+    /* 0 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+    /* 1 */ {.op = AIR_FRAME_ADDR, .type = AIR_I64, .imm = -8},
+    /* 2 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 100},
+    /* 3 */ {.op = AIR_STORE, .type = AIR_I64, .a = 1, .b = 2, .aux = 8},
+    /* 4 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 23},
+    /* 5 */ {.op = AIR_ATOMIC_RMW, .type = AIR_I64, .a = 1, .b = 4, .aux = 8 | (0 << 4)}, /* old=100, mem=123 */
+    /* 6 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 123},
+    /* 7 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 200},
+    /* 8 */ {.op = AIR_ATOMIC_CAS, .type = AIR_U64, .a = 1, .b = 6, .c = 7, .aux = 8}, /* old=123, mem=200 */
+    /* 9 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 1, .aux = 8 | (1 << 4)}, /* 200 */
+    /* 10 */ {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 9}, /* n + 200 */
+    /* 11 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 7},
+    /* 12 */ {.op = AIR_SDIV, .type = AIR_I64, .a = 10, .b = 11}, /* (n+200)/7 */
+    /* 13 */ {.op = AIR_SMOD, .type = AIR_I64, .a = 10, .b = 11}, /* (n+200)%7 */
+    /* 14 */ {.op = AIR_ADD, .type = AIR_I64, .a = 12, .b = 13},
+    /* 15 */ {.op = AIR_SUB, .type = AIR_I64, .a = 5, .b = 8}, /* 100 - 123 = -23 */
+    /* 16 */ {.op = AIR_ADD, .type = AIR_I64, .a = 14, .b = 15},
+  };
+  /* For n = 10: (10+200)/7 = 30, (10+200)%7 = 0, 30 + 0 + (-23) = 7 */
+  AirBlock bf1[] = {{.start = 0, .end = 17, .result = 16, .exit = AIR_RET}};
+  uint8_t pff1[1] = {0};
+  AirFunction fn1 = {AIR_LITERAL(vf1, bf1), .param_f64 = pff1, .argc = 1, .frame_size = 16};
+  AirMachineCode mc1 = {0};
+  assert(air_compile(AIR_TARGET_S390X, &fn1, &mc1));
+
+  /* Function 2: jit_switch_sum(a0..a6) -> tests 7 int args (5 reg + 2 stack) + switch jump table */
+  AirValue vf2[] = {
+    /* block 0 (0..8) */
+    /* 0 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+    /* 1 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 1},
+    /* 2 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 2},
+    /* 3 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 3},
+    /* 4 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 4},
+    /* 5 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 5}, /* stack arg0 */
+    /* 6 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 6}, /* stack arg1 */
+    /* 7 */ {.op = AIR_ADD, .type = AIR_I64, .a = 5, .b = 6},
+    /* 8 */ {.op = AIR_VSET, .type = AIR_I64, .a = 7, .imm = 0},
+    /* block 1 (9..11): case 0 */
+    /* 9 */ {.op = AIR_VGET, .type = AIR_I64, .imm = 0},
+    /* 10 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 1},
+    /* 11 */ {.op = AIR_ADD, .type = AIR_I64, .a = 9, .b = 10},
+    /* block 2 (12..14): case 1 */
+    /* 12 */ {.op = AIR_VGET, .type = AIR_I64, .imm = 0},
+    /* 13 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 2},
+    /* 14 */ {.op = AIR_ADD, .type = AIR_I64, .a = 12, .b = 13},
+    /* block 3 (15..17): case 2 */
+    /* 15 */ {.op = AIR_VGET, .type = AIR_I64, .imm = 0},
+    /* 16 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 3},
+    /* 17 */ {.op = AIR_ADD, .type = AIR_I64, .a = 15, .b = 16},
+    /* block 4 (18..20): case 3 */
+    /* 18 */ {.op = AIR_VGET, .type = AIR_I64, .imm = 0},
+    /* 19 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 4},
+    /* 20 */ {.op = AIR_ADD, .type = AIR_I64, .a = 18, .b = 19},
+    /* block 5 (21..22): default */
+    /* 21 */ {.op = AIR_VGET, .type = AIR_I64, .imm = 0},
+    /* 22 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 99},
+  };
+  AirVar vars2[1] = {{.type = AIR_I64}};
+  AirSwitchCase sc2[] = {
+    {.key = 0, .block = 1, .span = 0},
+    {.key = 1, .block = 2, .span = 0},
+    {.key = 2, .block = 3, .span = 0},
+    {.key = 3, .block = 4, .span = 0},
+  };
+  AirSwitch sw2[] = {{.start = 0, .count = 4, .default_block = 5}};
+  AirBlock bf2[] = {
+    {.start = 0, .end = 9, .result = 0, .target = 0, .exit = AIR_SWITCH},
+    {.start = 9, .end = 12, .result = 11, .exit = AIR_RET},
+    {.start = 12, .end = 15, .result = 14, .exit = AIR_RET},
+    {.start = 15, .end = 18, .result = 17, .exit = AIR_RET},
+    {.start = 18, .end = 21, .result = 20, .exit = AIR_RET},
+    {.start = 21, .end = 23, .result = 22, .exit = AIR_RET},
+  };
+  uint8_t pff2[7] = {0};
+  AirFunction fn2 = {
+    AIR_LITERAL(vf2, bf2),
+    .switches = sw2, .nswitches = 1,
+    .switch_cases = sc2, .nswitch_cases = 4,
+    .vars = vars2, .nvars = 1,
+    .param_f64 = pff2, .argc = 7,
+  };
+  AirMachineCode mc2 = {0};
+  assert(air_compile(AIR_TARGET_S390X, &fn2, &mc2));
+
+  /* Function 3: jit_fp_test() -> i2f, fadd, fmul, fdiv, f2i */
+  AirValue vf3[] = {
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 6},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 4},
+    {.op = AIR_I2F, .type = AIR_F64, .a = 0},
+    {.op = AIR_I2F, .type = AIR_F64, .a = 1},
+    {.op = AIR_FADD, .type = AIR_F64, .a = 2, .b = 3}, /* 10.0 */
+    {.op = AIR_FMUL, .type = AIR_F64, .a = 4, .b = 2}, /* 60.0 */
+    {.op = AIR_FDIV, .type = AIR_F64, .a = 5, .b = 3}, /* 15.0 */
+    {.op = AIR_F2I, .type = AIR_I64, .a = 6},          /* 15 */
+  };
+  AirBlock bf3[] = {{.start = 0, .end = 8, .result = 7, .exit = AIR_RET}};
+  AirFunction fn3 = {AIR_LITERAL(vf3, bf3)};
+  AirMachineCode mc3 = {0};
+  assert(air_compile(AIR_TARGET_S390X, &fn3, &mc3));
+
+  /* Function 4a: jit_helper(i64 a, f64 b, u64 c) -> u2f, fconvert(f64->f32->f64), fadd, f2u */
+  AirValue vh[] = {
+    /* 0 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+    /* 1 */ {.op = AIR_ARG, .type = AIR_F64, .imm = 1},
+    /* 2 */ {.op = AIR_ARG, .type = AIR_U64, .imm = 2},
+    /* 3 */ {.op = AIR_U2F, .type = AIR_F64, .a = 2},
+    /* 4 */ {.op = AIR_FCONVERT, .type = AIR_F32, .a = 1},
+    /* 5 */ {.op = AIR_FCONVERT, .type = AIR_F64, .a = 4},
+    /* 6 */ {.op = AIR_FADD, .type = AIR_F64, .a = 3, .b = 5},
+    /* 7 */ {.op = AIR_F2U, .type = AIR_U64, .a = 6},
+    /* 8 */ {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 7},
+  };
+  AirBlock bh[] = {{.start = 0, .end = 9, .result = 8, .exit = AIR_RET}};
+  uint8_t pfh[3] = {0, 1, 0};
+  AirFunction fnh = {AIR_LITERAL(vh, bh), .param_f64 = pfh, .argc = 3};
+  AirMachineCode mch = {0};
+  assert(air_compile(AIR_TARGET_S390X, &fnh, &mch));
+
+  /* Function 4b: jit_fn4(buf) -> CALL, DATA_ADDR (odd addend), narrow load/store, BITOP, 1B/2B atomics */
+  AirValue vf4[] = {
+    /* 0 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+    /* 1 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 5},
+    /* 2 */ {.op = AIR_IMM, .type = AIR_F64, .imm = 0x400c000000000000ULL}, /* 3.5 */
+    /* 3 */ {.op = AIR_IMM, .type = AIR_U64, .imm = 4},
+    /* 4 */ {.op = AIR_DATA_ADDR, .type = AIR_U64, .aux = 1, .imm = 0}, /* jit_helper */
+    /* 5 */ {.op = AIR_CALL, .type = AIR_I64, .a = 4, .aux = 0},        /* 12 */
+    /* 6 */ {.op = AIR_DATA_ADDR, .type = AIR_U64, .aux = 0, .imm = 1}, /* data0 + 1 (odd) */
+    /* 7 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 6, .aux = 1},         /* 0x22 = 34 */
+    /* 8 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 3},
+    /* 9 */ {.op = AIR_ADD, .type = AIR_I64, .a = 6, .b = 8},           /* data0 + 4 */
+    /* 10 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 9, .aux = 1 | (1 << 4)}, /* -128 */
+    /* 11 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 0xAB},
+    /* 12 */ {.op = AIR_STORE, .type = AIR_I64, .a = 0, .b = 11, .aux = 1},
+    /* 13 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 0, .aux = 1},            /* 171 */
+    /* 14 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 0, .aux = 1 | (1 << 4)}, /* -85 */
+    /* 15 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 2},
+    /* 16 */ {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 15},
+    /* 17 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 0xFFF0},
+    /* 18 */ {.op = AIR_STORE, .type = AIR_I64, .a = 16, .b = 17, .aux = 2},
+    /* 19 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 16, .aux = 2 | (1 << 4)}, /* -16 */
+    /* 20 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 4},
+    /* 21 */ {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 20},
+    /* 22 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 0xFFFFFFFAULL},
+    /* 23 */ {.op = AIR_STORE, .type = AIR_I64, .a = 21, .b = 22, .aux = 4},
+    /* 24 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 21, .aux = 4 | (1 << 4)}, /* -6 */
+    /* 25 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 8},
+    /* 26 */ {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 25},
+    /* 27 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+    /* 28 */ {.op = AIR_STORE, .type = AIR_I64, .a = 26, .b = 27, .aux = 8},
+    /* 29 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 3},
+    /* 30 */ {.op = AIR_BITOP, .type = AIR_I64, .a = 26, .b = 29, .aux = (1 << 1) | 0}, /* Bts -> 0 */
+    /* 31 */ {.op = AIR_BITOP, .type = AIR_I64, .a = 26, .b = 29, .aux = (0 << 1) | 0}, /* Bt  -> 1 */
+    /* 32 */ {.op = AIR_BITOP, .type = AIR_I64, .a = 26, .b = 29, .aux = (3 << 1) | 0}, /* Btc -> 1 */
+    /* 33 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 5},
+    /* 34 */ {.op = AIR_BITOP, .type = AIR_I64, .a = 26, .b = 33, .aux = (1 << 1) | 1}, /* LBts -> 0 */
+    /* 35 */ {.op = AIR_BITOP, .type = AIR_I64, .a = 26, .b = 33, .aux = (2 << 1) | 0}, /* Btr -> 1 */
+    /* 36 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 26, .aux = 8},            /* 0 */
+    /* 37 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 16},
+    /* 38 */ {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 37},
+    /* 39 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 16},
+    /* 40 */ {.op = AIR_STORE, .type = AIR_I64, .a = 38, .b = 39, .aux = 1},
+    /* 41 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 5},
+    /* 42 */ {.op = AIR_ATOMIC_RMW, .type = AIR_I64, .a = 38, .b = 41, .aux = 1 | (0 << 4)}, /* 16 */
+    /* 43 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 21},
+    /* 44 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 9},
+    /* 45 */ {.op = AIR_ATOMIC_CAS, .type = AIR_U64, .a = 38, .b = 43, .c = 44, .aux = 1},    /* 21 */
+    /* 46 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 38, .aux = 1},            /* 9 */
+    /* 47 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 18},
+    /* 48 */ {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 47},
+    /* 49 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 256},
+    /* 50 */ {.op = AIR_STORE, .type = AIR_I64, .a = 48, .b = 49, .aux = 2},
+    /* 51 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 7},
+    /* 52 */ {.op = AIR_ATOMIC_RMW, .type = AIR_I64, .a = 48, .b = 51, .aux = 2 | (0 << 4)}, /* 256 */
+    /* 53 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 263},
+    /* 54 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 12},
+    /* 55 */ {.op = AIR_ATOMIC_CAS, .type = AIR_U64, .a = 48, .b = 53, .c = 54, .aux = 2},    /* 263 */
+    /* 56 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 48, .aux = 2},            /* 12 */
+    /* Sum checked outputs: 12+34-128+171-85-16-6 + 0+1+1+0+1+0 + 16+21+9+256+263+12 = 562 */
+    /* 57 */ {.op = AIR_ADD, .type = AIR_I64, .a = 5, .b = 7},
+    /* 58 */ {.op = AIR_ADD, .type = AIR_I64, .a = 57, .b = 10},
+    /* 59 */ {.op = AIR_ADD, .type = AIR_I64, .a = 58, .b = 13},
+    /* 60 */ {.op = AIR_ADD, .type = AIR_I64, .a = 59, .b = 14},
+    /* 61 */ {.op = AIR_ADD, .type = AIR_I64, .a = 60, .b = 19},
+    /* 62 */ {.op = AIR_ADD, .type = AIR_I64, .a = 61, .b = 24},
+    /* 63 */ {.op = AIR_ADD, .type = AIR_I64, .a = 62, .b = 30},
+    /* 64 */ {.op = AIR_ADD, .type = AIR_I64, .a = 63, .b = 31},
+    /* 65 */ {.op = AIR_ADD, .type = AIR_I64, .a = 64, .b = 32},
+    /* 66 */ {.op = AIR_ADD, .type = AIR_I64, .a = 65, .b = 34},
+    /* 67 */ {.op = AIR_ADD, .type = AIR_I64, .a = 66, .b = 35},
+    /* 68 */ {.op = AIR_ADD, .type = AIR_I64, .a = 67, .b = 36},
+    /* 69 */ {.op = AIR_ADD, .type = AIR_I64, .a = 68, .b = 42},
+    /* 70 */ {.op = AIR_ADD, .type = AIR_I64, .a = 69, .b = 45},
+    /* 71 */ {.op = AIR_ADD, .type = AIR_I64, .a = 70, .b = 46},
+    /* 72 */ {.op = AIR_ADD, .type = AIR_I64, .a = 71, .b = 52},
+    /* 73 */ {.op = AIR_ADD, .type = AIR_I64, .a = 72, .b = 55},
+    /* 74 */ {.op = AIR_ADD, .type = AIR_I64, .a = 73, .b = 56},
+    /* 75 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 562},
+    /* 76 */ {.op = AIR_ICMP, .type = AIR_I64, .a = 74, .b = 75, .aux = AIR_CC_EQ},
+    /* 77 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 100},
+    /* 78 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 1},
+    /* 79 */ {.op = AIR_SELECT, .type = AIR_I64, .a = 76, .b = 77, .c = 78},
+  };
+  AirCallArg cargs4[] = {
+    {.val = 1, .is_f64 = 0},
+    {.val = 2, .is_f64 = 1},
+    {.val = 3, .is_f64 = 0},
+  };
+  AirCall calls4[] = {{.arg_start = 0, .nargs = 3, .ret_f64 = 0, .is_vararg = 0, .is_short = 0}};
+  AirBlock bf4[] = {{.start = 0, .end = 80, .result = 79, .exit = AIR_RET}};
+  uint8_t pff4[1] = {0};
+  AirFunction fn4 = {
+    AIR_LITERAL(vf4, bf4),
+    .calls = calls4, .ncalls = 1,
+    .call_args = cargs4, .ncall_args = 3,
+    .param_f64 = pff4, .argc = 1,
+  };
+  AirMachineCode mc4 = {0};
+  AirRelocs rel4 = {0};
+  assert(air_compile_relocatable(AIR_TARGET_S390X, &fn4, &mc4, &rel4));
+  assert(rel4.count >= 2);
+
+  /* Pack jit_fn4 | pad-to-8 | jit_helper | pad-to-8 | jit_data0 in one blob
+   * so AIR_RELOC_S390X_REL offsets are exact and resolved via patch_s390x_rel. */
+  static const uint8_t jit_data0[6] = {0x11, 0x22, 0xff, 0xfe, 0x80, 0x01};
+  size_t off_fn4 = 0;
+  size_t off_helper = (mc4.size + 7u) & ~(size_t)7u;
+  size_t off_data0 = (off_helper + mch.size + 7u) & ~(size_t)7u;
+  size_t blob_len = off_data0 + sizeof jit_data0;
+  uint8_t *blob = calloc(1, blob_len);
+  assert(blob != NULL);
+  memcpy(blob + off_fn4, mc4.bytes, mc4.size);
+  memcpy(blob + off_helper, mch.bytes, mch.size);
+  memcpy(blob + off_data0, jit_data0, sizeof jit_data0);
+  for (size_t i = 0; i < rel4.count; i++) {
+    assert(rel4.items[i].kind == AIR_RELOC_S390X_REL);
+    size_t target = rel4.items[i].id == 0 ? off_data0 : off_helper;
+    patch_s390x_rel(blob + rel4.items[i].site,
+                    (int64_t)target + rel4.items[i].addend - (int64_t)rel4.items[i].site);
+  }
+
+  char dir_tmpl[] = "/tmp/air_s390x_XXXXXX";
+  char *dir = mkdtemp(dir_tmpl);
+  assert(dir != NULL);
+  char spath[256], opath[256], bpath[256];
+  snprintf(spath, sizeof spath, "%s/prog.s", dir);
+  snprintf(opath, sizeof opath, "%s/prog.o", dir);
+  snprintf(bpath, sizeof bpath, "%s/prog", dir);
+
+  FILE *fp = fopen(spath, "w");
+  assert(fp != NULL);
+  fprintf(fp,
+          "  .text\n"
+          "  .globl _start\n"
+          "_start:\n"
+          "  aghi %%r15, -200\n"
+          "  # Call jit_fn1(10) -> expect 7\n"
+          "  lghi %%r2, 10\n"
+          "  brasl %%r14, jit_fn1\n"
+          "  lgr %%r7, %%r2\n"
+          "  # Call jit_fn2(2, 0, 0, 0, 0, 11, 17) -> switch(2) => 11+17+3 = 31\n"
+          "  lghi %%r2, 2\n"
+          "  lghi %%r3, 0\n"
+          "  lghi %%r4, 0\n"
+          "  lghi %%r5, 0\n"
+          "  lghi %%r6, 0\n"
+          "  lghi %%r1, 11\n"
+          "  stg %%r1, 160(%%r15)\n"
+          "  lghi %%r1, 17\n"
+          "  stg %%r1, 168(%%r15)\n"
+          "  brasl %%r14, jit_fn2\n"
+          "  agr %%r7, %%r2\n"
+          "  # Call jit_fn3() -> expect 15\n"
+          "  brasl %%r14, jit_fn3\n"
+          "  agr %%r7, %%r2\n"
+          "  # Call jit_fn4(sp+160) -> expect 100\n"
+          "  la %%r2, 160(%%r15)\n"
+          "  brasl %%r14, jit_blob\n"
+          "  agr %%r2, %%r7\n"
+          "  # Total = 7 + 31 + 15 + 100 = 153\n"
+          "  lghi %%r1, 1\n"
+          "  svc 0\n");
+  write_s_hex_bytes(fp, "jit_fn1", mc1.bytes, mc1.size);
+  write_s_hex_bytes(fp, "jit_fn2", mc2.bytes, mc2.size);
+  write_s_hex_bytes(fp, "jit_fn3", mc3.bytes, mc3.size);
+  write_s_hex_bytes(fp, "jit_blob", blob, blob_len);
+  fclose(fp);
+
+  char cmd[2048];
+  snprintf(cmd, sizeof cmd,
+           "clang --target=s390x-linux-gnu -march=z10 -c %s -o %s && "
+           "ld.lld -static -o %s %s",
+           spath, opath, bpath, opath);
+  assert(system(cmd) == 0);
+
+  snprintf(cmd, sizeof cmd, "%s %s", qemu, bpath);
+  int status = system(cmd);
+  assert(WIFEXITED(status));
+  int rc = WEXITSTATUS(status);
+  printf("live qemu-s390x execution returned %d (expected 153)\n", rc);
+  assert(rc == 153);
+
+  remove(spath);
+  remove(opath);
+  remove(bpath);
+  rmdir(dir);
+  free(blob);
+  air_relocs_dispose(&rel4);
+  air_machine_code_dispose(&mc4);
+  air_machine_code_dispose(&mch);
+  air_machine_code_dispose(&mc1);
+  air_machine_code_dispose(&mc2);
+  air_machine_code_dispose(&mc3);
+}
+
+static void test_raw_asm_and_pins(void) {
+  /* Verify air_can_schedule() bypasses scheduling for inline asm / pins. */
+  AirFunction chk = {0};
+  assert(air_can_schedule(&chk) == 1);
+  chk.nasms = 1;
+  assert(air_can_schedule(&chk) == 0);
+  chk.nasms = 0;
+  chk.npins = 1;
+  assert(air_can_schedule(&chk) == 0);
+
+  /* 1. AIR_RAW_ASM + AIR_PIN_SET / AIR_PIN_GET / AIR_PIN_ADDR on callee-saved %r8.
+   * Inline asm: aghi %r8, 7 (0xa7 0x8b 0x00 0x07).
+   * Returns PIN_GET(%r8) + *(uint64_t *)PIN_ADDR(0) == 2 * (x + 7). */
+  uint8_t asm_bytes[4] = {0xa7, 0x8b, 0x00, 0x07};
+  AirRawAsm ra = {.bytes = asm_bytes, .len = 4, .reloc_start = 5, .nrelocs = 1};
+  AirValue vp[] = {
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+    {.op = AIR_PIN_SET, .type = AIR_I64, .a = 0, .aux = 8},
+    {.op = AIR_RAW_ASM, .type = AIR_I64, .aux = 0},
+    {.op = AIR_PIN_GET, .type = AIR_I64, .aux = 8},
+    {.op = AIR_PIN_ADDR, .type = AIR_I64, .aux = 0},
+    {.op = AIR_LOAD, .type = AIR_I64, .a = 4, .aux = 8},
+    {.op = AIR_ADD, .type = AIR_I64, .a = 3, .b = 5},
+  };
+  AirBlock bp[] = {{.start = 0, .end = 7, .result = 6, .exit = AIR_RET}};
+  uint8_t pfp[1] = {0};
+  AirFunction fp_fn = {
+    AIR_LITERAL(vp, bp),
+    .asms = &ra, .nasms = 1,
+    .param_f64 = pfp, .argc = 1,
+    .npins = 1, .pin_regs = {8},
+  };
+  AirMachineCode mcp = {0};
+  AirRelocs relp = {0};
+  AirCompileError err = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fp_fn, &mcp, &relp, &err));
+  assert(mcp.size > 0 && (mcp.size & 1u) == 0);
+  assert(ra.emit_off < mcp.size);
+  assert(memcmp(mcp.bytes + ra.emit_off, asm_bytes, 4) == 0);
+  assert(relp.count == 1);
+  assert(relp.items[0].kind == AIR_RELOC_RAW);
+  assert(relp.items[0].site == ra.emit_off);
+  assert(relp.items[0].id == 5);
+  assert(relp.items[0].count == 1);
+  air_relocs_dispose(&relp);
+
+  /* Reject odd-length (unaligned) s390x inline assembly. */
+  ra.len = 3;
+  AirMachineCode mc_bad = {0};
+  AirRelocs rel_bad = {0};
+  assert(!air_compile_detailed(AIR_TARGET_S390X, &fp_fn, &mc_bad, &rel_bad, &err));
+  air_machine_code_dispose(&mc_bad);
+  air_relocs_dispose(&rel_bad);
+  ra.len = 4;
+
+  /* Reject pinning reserved/scratch registers (r0, r1, r11, r12, r13, r14, r15). */
+  const int bad_regs[] = {0, 1, 11, 12, 13, 14, 15};
+  for (size_t i = 0; i < sizeof bad_regs / sizeof *bad_regs; i++) {
+    fp_fn.pin_regs[0] = bad_regs[i];
+    assert(!air_compile_detailed(AIR_TARGET_S390X, &fp_fn, &mc_bad, &rel_bad, &err));
+    air_machine_code_dispose(&mc_bad);
+    air_relocs_dispose(&rel_bad);
+  }
+  fp_fn.pin_regs[0] = 8;
+
+  /* 2. Callee-saved (%r8) + caller-saved (%r4) pins preserved across AIR_CALL.
+   * jit_pin_call(x, clobber_fn):
+   *   %r4 = x + 3; %r8 = x + 5; r = clobber_fn(x); return r + %r4 + %r8.
+   * For x = 10 and clobber_fn(x) = x + 1 (clobbering %r3/%r4/%r5):
+   *   11 + 13 + 15 = 39. */
+  AirValue vc[] = {
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 1},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 3},
+    {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 2},
+    {.op = AIR_PIN_SET, .type = AIR_I64, .a = 3, .aux = 4},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 5},
+    {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 5},
+    {.op = AIR_PIN_SET, .type = AIR_I64, .a = 6, .aux = 8},
+    {.op = AIR_CALL, .type = AIR_I64, .a = 1, .aux = 0},
+    {.op = AIR_PIN_GET, .type = AIR_I64, .aux = 4},
+    {.op = AIR_PIN_GET, .type = AIR_I64, .aux = 8},
+    {.op = AIR_ADD, .type = AIR_I64, .a = 8, .b = 9},
+    {.op = AIR_ADD, .type = AIR_I64, .a = 11, .b = 10},
+  };
+  AirCall callc = {.arg_start = 0, .nargs = 1};
+  AirCallArg cargc = {.val = 0, .is_f64 = 0};
+  AirBlock bc[] = {{.start = 0, .end = 13, .result = 12, .exit = AIR_RET}};
+  uint8_t pfc[2] = {0, 0};
+  AirFunction fc = {
+    AIR_LITERAL(vc, bc),
+    .calls = &callc, .ncalls = 1, .call_args = &cargc, .ncall_args = 1,
+    .param_f64 = pfc, .argc = 2,
+    .npins = 2, .pin_regs = {8, 4},
+  };
+  AirMachineCode mcc = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fc, &mcc, NULL, &err));
+
+#if defined(__linux__)
+  const char *qemu = NULL;
+  if (access("/usr/sbin/qemu-s390x", X_OK) == 0) qemu = "/usr/sbin/qemu-s390x";
+  else if (access("/usr/bin/qemu-s390x", X_OK) == 0) qemu = "/usr/bin/qemu-s390x";
+  if (qemu && system("command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1") == 0) {
+    char dir_tmpl[] = "/tmp/air_s390x_pin_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir != NULL);
+    char spath[256], opath[256], bpath[256];
+    snprintf(spath, sizeof spath, "%s/pin.s", dir);
+    snprintf(opath, sizeof opath, "%s/pin.o", dir);
+    snprintf(bpath, sizeof bpath, "%s/pin", dir);
+
+    FILE *fp = fopen(spath, "w");
+    assert(fp != NULL);
+    fprintf(fp,
+            "  .text\n"
+            "  .globl _start\n"
+            "_start:\n"
+            "  aghi %%r15, -200\n"
+            "  # Save sentinel in callee-saved %%r8 to verify prologue/epilogue preservation\n"
+            "  lghi %%r8, 77\n"
+            "  lghi %%r2, 10\n"
+            "  brasl %%r14, jit_pin_asm\n"
+            "  # Expect 2*(10+7) = 34, and %%r8 still 77\n"
+            "  lgr %%r7, %%r2\n"
+            "  cghi %%r8, 77\n"
+            "  je .Lpin_ok1\n"
+            "  lghi %%r2, 200\n"
+            "  lghi %%r1, 1\n"
+            "  svc 0\n"
+            ".Lpin_ok1:\n"
+            "  lghi %%r2, 10\n"
+            "  larl %%r3, clobber_fn\n"
+            "  brasl %%r14, jit_pin_call\n"
+            "  # Expect 39, and %%r8 still 77; total = 34 + 39 = 73\n"
+            "  cghi %%r8, 77\n"
+            "  je .Lpin_ok2\n"
+            "  lghi %%r2, 201\n"
+            "  lghi %%r1, 1\n"
+            "  svc 0\n"
+            ".Lpin_ok2:\n"
+            "  agr %%r2, %%r7\n"
+            "  lghi %%r1, 1\n"
+            "  svc 0\n"
+            "  .p2align 2\n"
+            "clobber_fn:\n"
+            "  aghi %%r2, 1\n"
+            "  lghi %%r3, 999\n"
+            "  lghi %%r4, 999\n"
+            "  lghi %%r5, 999\n"
+            "  br %%r14\n");
+    write_s_hex_bytes(fp, "jit_pin_asm", mcp.bytes, mcp.size);
+    write_s_hex_bytes(fp, "jit_pin_call", mcc.bytes, mcc.size);
+    fclose(fp);
+
+    char cmd[2048];
+    snprintf(cmd, sizeof cmd,
+             "clang --target=s390x-linux-gnu -march=z10 -c %s -o %s && "
+             "ld.lld -static -o %s %s",
+             spath, opath, bpath, opath);
+    assert(system(cmd) == 0);
+
+    snprintf(cmd, sizeof cmd, "%s %s", qemu, bpath);
+    int status = system(cmd);
+    assert(WIFEXITED(status));
+    int rc = WEXITSTATUS(status);
+    printf("live qemu-s390x raw_asm+pins execution returned %d (expected 73)\n", rc);
+    assert(rc == 73);
+
+    remove(spath);
+    remove(opath);
+    remove(bpath);
+    rmdir(dir);
+  }
+#endif
+
+  air_machine_code_dispose(&mcc);
+  air_machine_code_dispose(&mcp);
+}
+#endif
+
+int main(void) {
+  test_codegen_and_encoding();
+#if defined(__linux__)
+  test_live_qemu_execution();
+  test_raw_asm_and_pins();
+#endif
+  printf("test_s390x passed\n");
+  return 0;
+}

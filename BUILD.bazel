@@ -378,6 +378,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_s390x_test",
+    size = "small",
+    srcs = ["tests/test_s390x.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_switch_test",
     size = "small",
     srcs = ["tests/test_switch.c"],
