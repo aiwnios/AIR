@@ -75,16 +75,17 @@ static void assign_gprs(const AirFunction *f, AirAllocation *a, unsigned first,
   unsigned owner[AIR_E2K_GPRS];
   const int rr = !!(opt_flags & AIR_E2K_OPT_ALLOC_RR);
   /* E2K-v5 has 64 direct window GPRs (%r0..%r63, no setbn needed) plus 128
-   * based GPRs (%db[0..127]). A wide anti-dependency cushion (48 in leaves,
-   * 32 in non-leaves) costs zero extra call saves (live_set only saves live
-   * regs) and prevents false WAR/WAW serialization across 6-wide VLIW loads
-   * and FP chains (6 IR ops is only ~1-2 VLIW packets on E8C2). */
-  const unsigned cushion = ncalls ? 32u : 48u;
-  const unsigned dead_dist = ncalls ? 32u : 64u;
+   * based GPRs (%db[0..127]). Keep `high` and `cursor` persistent across
+   * blocks when RR is enabled so both arms of an if-converted diamond (and
+   * merged fallthrough blocks) get disjoint physical registers instead of
+   * serializing on false WAR/WAW dependencies. */
+  const unsigned cushion = ncalls ? 40u : 64u;
+  const unsigned dead_dist = ncalls ? 48u : 128u;
   const unsigned soft_high = first + cushion < limit ? first + cushion : limit;
+  unsigned high = first, cursor = first;
   for (unsigned k = 0; k < f->nb; ++k) {
     const AirBlock *b = &f->block[k];
-    unsigned high = first, cursor = first;
+    if (!rr) { high = first; cursor = first; }
     for (unsigned i = b->start; i < b->end; ++i) {
       a->reg[i] = a->spill[i] = -1;
       if (a->last[i] <= i + 1 || f->v[i].op == AIR_IMM || first == limit)
