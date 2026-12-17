@@ -1438,8 +1438,37 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     x64_mov(s, 5 /* rbp */, 4 /* rsp */);
     for (int i = 0; i < L->n_saved_gprs; i++)
       x64_push(s, (unsigned)L->saved_gpr_list[i]);
-    if (L->frame_sub > 0)
+    if (L->frame_sub > 0) {
+#if AIR_X64_WIN64
+      /* Windows commits thread stacks one 4 KiB guard page at a time: jumping
+       * rsp past an untouched guard page raises STATUS_ACCESS_VIOLATION instead
+       * of growing the stack. Probe every 4 KiB page in descending order when
+       * frame_sub >= 4096 (inline __chkstk), preserving rax for pinned vars. */
+      if (L->frame_sub >= 4096) {
+        int32_t rem = L->frame_sub - 8;
+        int32_t rax_disp = -((L->n_saved_gprs + 1) * 8);
+        x64_push(s, 0 /* rax */);
+        if (rem >= 4096) {
+          x64_put(s, 0xb8, 1); x64_put(s, (uint32_t)rem, 4);    /* mov eax, rem */
+          x64_put(s, 0xec8148u, 3); x64_put(s, 4096u, 4);       /* sub rsp, 4096 */
+          x64_put(s, 0x240485u, 3);                             /* test [rsp], eax */
+          x64_put(s, 0x2d, 1); x64_put(s, 4096u, 4);            /* sub eax, 4096 */
+          x64_put(s, 0x3d, 1); x64_put(s, 4096u, 4);            /* cmp eax, 4096 */
+          x64_put(s, 0xea73u, 2);                               /* jae -22 */
+          x64_put(s, 0xc42948u, 3);                             /* sub rsp, rax */
+          x64_put(s, 0x240485u, 3);                             /* test [rsp], eax */
+        } else {
+          x64_alu_imm32(s, 5 /* sub */, 4 /* rsp */, rem);
+          x64_put(s, 0x240485u, 3);                             /* test [rsp], eax */
+        }
+        x64_load_mem(s, 0 /* rax */, 5 /* rbp */, rax_disp, 8, 0);
+      } else {
+        x64_alu_imm32(s, 5 /* sub */, 4 /* rsp */, L->frame_sub);
+      }
+#else
       x64_alu_imm32(s, 5 /* sub */, 4 /* rsp */, L->frame_sub);
+#endif
+    }
   }
   for (int p = 0; p < f->npins; p++)
     x64_store_mem(s, 5 /* rbp */, x64_pin_disp(L, p), (unsigned)f->pin_regs[p], 8);
