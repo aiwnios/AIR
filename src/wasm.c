@@ -1190,7 +1190,7 @@ int air_compile_wasm(int memory64,int aux,AirFunction *f,AirMachineCode *out,
 int air_compile_wasm_jit_runtime(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
                                  AirCompileError *error,const AirWasmJitOptions *poll) {
   if (!f || !out || out->bytes || out->size || (relocs && (relocs->items || relocs->count)) ||
-      !air_valid(f))
+      (!f->skip_verify && !air_valid(f)))
     return air_compile_fail(error,"invalid Wasm JIT compile inputs",0);
   if (!poll) return air_compile_fail(error,"missing Wasm JIT options",0);
   return compile_wasm(1,1,f,out,relocs,error,poll,0);
@@ -1207,7 +1207,7 @@ int air_compile_wasm_jit(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
 int air_compile_wasm_bundle_body(AirFunction *f,AirMachineCode *out,
                                  AirRelocs *relocs,AirCompileError *error) {
   if (!f || !out || out->bytes || out->size || (relocs && (relocs->items || relocs->count)) ||
-      !air_valid(f))
+      (!f->skip_verify && !air_valid(f)))
     return air_compile_fail(error,"invalid Wasm bundle body inputs",0);
   const AirWasmJitOptions opt={.guest_base=UINT64_C(1048576)};
   return compile_wasm(1,1,f,out,relocs,error,&opt,1);

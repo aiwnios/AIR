@@ -612,6 +612,19 @@ static int run_pass(Scheduler *s, unsigned pass) {
   return 1;
 }
 
+/* Per-thread reusable scratch buffers to avoid ~100k calloc/free cycles
+ * per bootstrap across small basic blocks. */
+typedef struct {
+  Node *node;
+  unsigned *next_read;
+  unsigned *heap;
+  Edge *edges;
+  unsigned node_cap;
+  unsigned edge_cap;
+} SchedScratch;
+
+static _Thread_local SchedScratch sched_tls;
+
 int air_e2k_schedule_ex(const AirE2kInsn *insn, unsigned n, unsigned iset,
                         unsigned opt_flags, AirE2kSchedule *out) {
   if (!out || out->packets || iset < 3 || iset > 6 || (n && !insn) || n > UINT32_MAX / 32)
@@ -620,20 +633,51 @@ int air_e2k_schedule_ex(const AirE2kInsn *insn, unsigned n, unsigned iset,
     *out = (AirE2kSchedule){0};
     return 1;
   }
-  Scheduler s = {0};
+  Scheduler s;
   Graph *g = &s.g;
   g->insn = insn;
-  g->n = n;
   g->iset = iset;
+  g->n = n;
+  g->nedge = 0;
+  s.size = 0;
+  s.cycle = 0;
+  s.issued = 0;
+  s.divider = 0;
+  s.forbid[0] = s.forbid[1] = s.forbid[2] = 0;
   s.opt_flags = opt_flags;
+  s.pass = 0;
+  s.result = (AirE2kSchedule){0};
+  s.capacity = 0;
+
+  if (n > sched_tls.node_cap) {
+    unsigned nc = sched_tls.node_cap ? sched_tls.node_cap * 2 : 64;
+    while (nc < n) nc *= 2;
+    Node *nn = (Node *)realloc(sched_tls.node, nc * sizeof(Node));
+    unsigned *nr = (unsigned *)realloc(sched_tls.next_read, nc * MAX_READS * sizeof(unsigned));
+    unsigned *hp = (unsigned *)realloc(sched_tls.heap, nc * sizeof(unsigned));
+    if (!nn || !nr || !hp) {
+      if (nn) sched_tls.node = nn;
+      if (nr) sched_tls.next_read = nr;
+      if (hp) sched_tls.heap = hp;
+      return 0;
+    }
+    sched_tls.node = nn;
+    sched_tls.next_read = nr;
+    sched_tls.heap = hp;
+    sched_tls.node_cap = nc;
+  }
+  g->node = sched_tls.node;
+  g->next_read = sched_tls.next_read;
+  s.heap = sched_tls.heap;
+  g->edges = sched_tls.edges;
+  g->capacity = sched_tls.edge_cap;
+
   memset(g->last, 0xff, sizeof(g->last));
   memset(g->readers, 0xff, sizeof(g->readers));
-  g->node = calloc(n, sizeof(Node));
-  g->next_read = calloc(n, MAX_READS * sizeof(unsigned));
-  s.heap = calloc(n, sizeof(unsigned));
-  if (!g->node || !g->next_read || !s.heap) goto fail;
+  memset(g->node, 0, n * sizeof(Node));
   for (unsigned id = 0; id < n; id++)
     if (!build_node(g, id)) goto fail;
+  unsigned max_h = 0;
   for (unsigned id = n; id-- > 0;) {
     Node *node = &g->node[id];
     node->init_pending = node->pending;
@@ -642,10 +686,18 @@ int air_e2k_schedule_ex(const AirE2kInsn *insn, unsigned n, unsigned iset,
       unsigned h = edge->own + g->node[edge->to].height;
       if (node->height < h) node->height = h;
     }
+    if (node->height > max_h) max_h = node->height;
   }
+  /* Multi-pass scheduling heuristic:
+   * - Tiny regions (n < 6) run pass 0 only.
+   * - After pass 0, early-exit if already at the theoretical critical-path
+   *   lower bound (cycles <= max_h + 1 and tight packet count) or <= 2 packets.
+   * - Compute encoded byte sizes lazily only on exact cycle+packet ties. */
   unsigned npasses = ((opt_flags & AIR_E2K_OPT_SCHED_L2) && n >= 6) ? 3u : 1u;
+  unsigned lb_cycles = max_h + 1u;
+  unsigned lb_pkts = (n + 5u) / 6u;
   AirE2kSchedule best = {0};
-  size_t best_bytes = SIZE_MAX;
+  size_t best_bytes = 0;
   for (unsigned pass = 0; pass < npasses; ++pass) {
     if (!run_pass(&s, pass)) {
       air_e2k_schedule_dispose(&best);
@@ -653,38 +705,40 @@ int air_e2k_schedule_ex(const AirE2kInsn *insn, unsigned n, unsigned iset,
     }
     if (pass == 0) {
       best = s.result;
-      if (npasses > 1) best_bytes = schedule_bytes(&best);
+      if (npasses > 1 &&
+          (best.count <= 2u ||
+           (best.cycles <= lb_cycles && best.count <= lb_pkts + 1u))) {
+        s.result = (AirE2kSchedule){0};
+        break;
+      }
     } else {
       int wins = s.result.cycles < best.cycles ||
                  (s.result.cycles == best.cycles && s.result.count < best.count);
       size_t cand_bytes = 0;
       if (!wins && s.result.cycles == best.cycles && s.result.count == best.count) {
+        if (!best_bytes) best_bytes = schedule_bytes(&best);
         cand_bytes = schedule_bytes(&s.result);
         wins = cand_bytes < best_bytes;
       }
       if (wins) {
         air_e2k_schedule_dispose(&best);
         best = s.result;
-        best_bytes = cand_bytes ? cand_bytes : schedule_bytes(&best);
+        best_bytes = cand_bytes;
       } else {
         air_e2k_schedule_dispose(&s.result);
       }
     }
     s.result = (AirE2kSchedule){0};
   }
+  sched_tls.edges = g->edges;
+  sched_tls.edge_cap = g->capacity;
   *out = best;
-  free(s.heap);
-  free(g->next_read);
-  free(g->node);
-  free(g->edges);
   return 1;
 
 fail:
+  sched_tls.edges = g->edges;
+  sched_tls.edge_cap = g->capacity;
   air_e2k_schedule_dispose(&s.result);
-  free(s.heap);
-  free(g->next_read);
-  free(g->node);
-  free(g->edges);
   return 0;
 }
 

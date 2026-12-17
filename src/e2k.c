@@ -38,6 +38,7 @@ typedef struct {
   uint8_t pred_val_cond[8];
   const AirBlock *cur_block;
   int private_frame;
+  int prologue_fused;
 
   AirE2kInsn region[REGION];
   Reference refs[REGION];
@@ -456,6 +457,33 @@ static int window(Emitter *e, int entry) {
    * its software return while setting WD. Never use native RETURN here. */
   if (entry && !e->plan.ncalls && !air_e2k_movtd(&packet, 3, REG(LINK)))
     return reject(e, "e2k leaf return preparation failed");
+  /* Fuse frame setup + caller FP/LINK save directly into Packet 0 alongside
+   * setwd (on E2K VLIW all inputs are read before any output is written, so
+   * subd SP/FP and std [SP-16]/[SP-8] execute in parallel in 1 single cycle,
+   * collapsing 3-4 prologue packets down to 1). */
+  if (entry && e->frame_size
+#if AIR_E2K_LINK_BYPASS
+      && !(mirror(e) && e->plan.ncalls)
+#endif
+     ) {
+    AirE2kBundle trial = packet;
+    if (e->plan.ncalls) {
+      if (air_e2k_add(&trial, 0, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size)) &&
+          air_e2k_add(&trial, 1, AIR_E2K_SUBD, FP, SP, IMM(16)) &&
+          air_e2k_add(&trial, 2, AIR_E2K_STD, FP, SP, IMM((uint64_t)-16)) &&
+          air_e2k_add(&trial, 5, AIR_E2K_STD, LINK, SP, IMM((uint64_t)-8))) {
+        packet = trial;
+        e->prologue_fused = 1;
+        ++e->stats.caller_fp.stores;
+        ++e->stats.return_pc.stores;
+      }
+    } else {
+      if (air_e2k_add(&trial, 1, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size))) {
+        packet = trial;
+        e->prologue_fused = 1;
+      }
+    }
+  }
   return append(e, &packet);
 }
 
@@ -755,6 +783,7 @@ static int plan_frame(Emitter *e) {
 }
 
 static int prologue(Emitter *e, int keep_open) {
+  e->prologue_fused = 0;
   if (!window(e, 1)) return 0;
 #if AIR_E2K_LINK_BYPASS
   if (mirror(e) && e->plan.ncalls) {
@@ -764,7 +793,7 @@ static int prologue(Emitter *e, int keep_open) {
     alu(e, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size));
   } else
 #endif
-  {
+  if (!e->prologue_fused) {
     if (e->frame_size) alu(e, AIR_E2K_SUBD, SP, SP, IMM(e->frame_size));
     if (e->plan.ncalls) {
       slot(e, &e->stats.caller_fp, 0, FP, e->frame_size - 16);
@@ -782,9 +811,10 @@ static int prologue(Emitter *e, int keep_open) {
       coff += 8;
     }
   }
-  if (e->promoted_vars) {
+  if (e->promoted_vars && e->plan.ncalls) {
     /* Clear promoted non-leaf caller-saved AirVar GPRs so any early call-save
-     * stores a tag-0 word (required for QEMU-e2k and clean on E8C2). */
+     * stores a tag-0 word (required for QEMU-e2k and clean on E8C2). Leaf
+     * functions never call-save, so skip dead zero-inits there. */
     for (unsigned i = 0; i < e->f->nvars; ++i)
       if (e->a.var_reg[i] >= 0 && e->a.var_reg[i] < (int)AIR_E2K_CSAVE_FIRST)
         move(e, gpr((unsigned)e->a.var_reg[i]), IMM(0));
@@ -1872,7 +1902,7 @@ static int switch_tree(Emitter *e, unsigned cur_block, unsigned selector,
 }
 
 static int exit_block(Emitter *e, unsigned cur_block, const AirBlock *b,
-                      unsigned condition, int prepared) {
+                      unsigned condition, int prepared, int link_hoisted) {
   switch (b->exit) {
   case AIR_NEXT: return flush(e);
   case AIR_RET:
@@ -1901,8 +1931,10 @@ static int exit_block(Emitter *e, unsigned cur_block, const AirBlock *b,
       } else
 #endif
       {
-        slot(e, &e->stats.return_pc, 1, LINK, e->frame_size - 8);
-        control(e, AIR_E2K_PREP_MOVTD, 3, REG(LINK), 0);
+        if (!link_hoisted) {
+          slot(e, &e->stats.return_pc, 1, LINK, e->frame_size - 8);
+          control(e, AIR_E2K_PREP_MOVTD, 3, REG(LINK), 0);
+        }
         slot(e, &e->stats.caller_fp, 1, FP, e->frame_size - 16);
       }
     }
@@ -2346,7 +2378,7 @@ static int generate(Emitter *e) {
     }
   }
   int keep_pro_open = in_deg && (f->e2k_opt_flags & AIR_E2K_OPT_IPD_POLICY) &&
-                      !f->e2k_blocks && f->nb >= 1 && in_deg[0] == 0 && !self_loop(e, 0);
+                      f->nb >= 1 && in_deg[0] == 0 && !self_loop(e, 0);
   if (!plan_frame(e) || !prologue(e, keep_pro_open)) { free(in_deg); free(loop_hdr); return 0; }
   unsigned hw_loop_tail = UINT_MAX, hw_loop_exit = 0, hw_loop_skip_blk = UINT_MAX;
   for (unsigned k = 0; k < f->nb; ++k) {
@@ -2468,8 +2500,37 @@ static int generate(Emitter *e) {
 #endif
     unsigned condition = 0;
     int tail_done = 0;
+    int link_hoisted = 0;
     e->cur_block = b;
     e->pred_val_n = 0;
+    /* Hoist the non-leaf return-PC load (ldd [SP + frame_size - 8]) and
+     * movtd %ctpr3 to the top of AIR_RET blocks when no call, atomic, bitop,
+     * or raw asm appears in the block. Since [SP + frame_size - 8] is the
+     * private header slot and movtd -> ct takes 9 cycles on E2K-v5, issuing it
+     * upfront overlaps return-PC preparation with the block body, %g26..%g31
+     * callee-save restores, FP restore, and addd SP. Requires k > 0 or
+     * prologue_fused so Packet 0's std LINK has already executed. */
+    if (b->exit == AIR_RET && e->plan.ncalls && !prepared &&
+#if AIR_E2K_LINK_BYPASS
+        !mirror(e) &&
+#endif
+        (k > 0 || e->prologue_fused) && b->end > b->start) {
+      int can_hoist = 1;
+      for (unsigned j = b->start; j < b->end; ++j) {
+        if (!e->a.last[j]) continue;
+        AirOp jo = f->v[j].op;
+        if (air_e2k_call_site(f, &f->v[j]) || jo == AIR_ATOMIC_RMW ||
+            jo == AIR_ATOMIC_CAS || jo == AIR_BITOP) {
+          can_hoist = 0;
+          break;
+        }
+      }
+      if (can_hoist) {
+        slot(e, &e->stats.return_pc, 1, LINK, e->frame_size - 8);
+        control(e, AIR_E2K_PREP_MOVTD, 3, REG(LINK), 0);
+        link_hoisted = 1;
+      }
+    }
     for (unsigned i = b->start; i < b->end; ++i) {
       if (!e->a.last[i]) continue;
       if (hw_loop && i == hw.cmp_id) continue;
@@ -2590,7 +2651,7 @@ static int generate(Emitter *e) {
     } else if (hw_loop) {
       issue(e, (AirE2kInsn){.dst=2, .control=AIR_E2K_CT_LOOP});
       if (!flush(e)) { free(in_deg); free(loop_hdr); return 0; }
-    } else if (!exit_block(e, k, b, condition, prepared)) { free(in_deg); free(loop_hdr); return 0; }
+    } else if (!exit_block(e, k, b, condition, prepared, link_hoisted)) { free(in_deg); free(loop_hdr); return 0; }
 #if AIR_EXPERIMENTAL_E2K_UNROLL
     if (e->ordered_guest_memory) {
       e->stats.unroll_body_packets = e->stats.packet_count - packets;

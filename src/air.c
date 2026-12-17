@@ -13,7 +13,7 @@ static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out,
 static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize) {
   if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);
-  if (!air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
+  if (!f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
 #if AIR_EXPERIMENTAL_E2K_PACKED
@@ -125,7 +125,7 @@ static void *copy_array(const void *src, size_t count, size_t stride) {
 }
 
 int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out) {
-  if (!compile_inputs_valid(f, out, 0) || !air_valid(f)) return 0;
+  if (!compile_inputs_valid(f, out, 0) || (!f->skip_verify && !air_valid(f))) return 0;
   AirFunction w = *f;
   w.v = copy_array(f->v, f->nv, sizeof *f->v);
   w.block = copy_array(f->block, f->nb, sizeof *f->block);

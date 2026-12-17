@@ -603,10 +603,10 @@ done:
 static inline int air_lower_integers_owned_report(AirTarget target,
                                                    AirFunction *f, int *changed) {
   if (changed) *changed=0;
-  if (!air_valid(f)) return 0;
+  if (!f->skip_verify && !air_valid(f)) return 0;
   if (!air_needs_integer_lowering(f)) return 1;
   AirFunction next;
-  if (!air_lower_integer_copy(target,f,&next) || !air_valid(&next)) {
+  if (!air_lower_integer_copy(target,f,&next) || (!f->skip_verify && !air_valid(&next))) {
     air_free_integer_copy(&next);
     return !air_has_narrow_integers(f);
   }

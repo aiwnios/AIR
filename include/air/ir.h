@@ -238,6 +238,9 @@ typedef struct {
   struct AirE2kBlockMap *e2k_blocks;
   /* Bitmask of AIR_E2K_OPT_* backend optimization switches (air/e2k.h). */
   uint32_t e2k_opt_flags;
+  /* When non-zero, skip redundant air_valid() checks in hot compile paths
+   * (gated in Aiwnios by AIWN_VERIFY_CODE). Default 0 keeps full validation. */
+  uint8_t skip_verify;
 #if AIR_EXPERIMENTAL_E2K_SSA
   /* Experimental AIR_E2K_SSA_* policy. Never an ownership assertion. */
   uint8_t e2k_ssa_flags;

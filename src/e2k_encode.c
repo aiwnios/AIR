@@ -142,9 +142,24 @@ static int layout(const AirE2kBundle *b, Layout *l) {
 
 static int accept(AirE2kBundle *b, const AirE2kBundle *trial) {
   Layout l;
-  /* At most 10 front words + 2 ALES + 3 CDS + setwd fit by
-   * construction. Only other literals, PLS, or explicit ALES2/5 can overflow. */
-  if ((trial->wide || trial->npls || (trial->ales_02c0 & 0x24u)) && !layout(trial, &l)) return 0;
+  /* Fast upper-bound check avoids pack_literals()/layout() on ~90% of
+   * scheduler trial placements while guaranteeing identical acceptance:
+   * if at most 2 wide literals (including setwd) are present, LTS cannot
+   * exceed 4 words; if the worst-case word count fits in 16, accept directly. */
+  if (trial->wide || trial->npls || (trial->ales_02c0 & 0x24u)) {
+    unsigned nw = pop6(trial->wide);
+    unsigned has_wd = !!(trial->flags & WITH_WD);
+    if (nw + has_wd > 2) {
+      if (!layout(trial, &l)) return 0;
+    } else {
+      unsigned mid = 1u + !!(trial->flags & WITH_SS) + pop6(trial->channels) +
+                     !!(trial->flags & WITH_CS0) + !!(trial->flags & HAS_CS1) +
+                     !!(trial->ales_02c0 & 0x24u);
+      unsigned worst = mid + (pop6(trial->ales & 0x1bu) + 1u) / 2u +
+                       has_wd + 2u * nw + 3u + trial->npls;
+      if (worst > 16u && !layout(trial, &l)) return 0;
+    }
+  }
   *b = *trial;
   return 1;
 }

@@ -202,7 +202,7 @@ static inline int air_inline_extract(const AirFunction *f, AirInlineLeaf *out) {
   if (!f->nb || f->nb > AIR_INLINE_BLOCKS || f->nv > AIR_INLINE_SOURCE_VALUES ||
       f->argc > AIR_INLINE_ARGS || f->ret_f64 || f->is_vararg ||
       f->ncalls || f->npins || f->nasms || f->extra_frame || f->bc_fail_fn ||
-      !air_valid(f))
+      (!f->skip_verify && !air_valid(f)))
     return 0;
   AirInlineExtract ctx = {.leaf = {.argc = f->argc}};
   /* A frontend may leave unreachable epilogue blocks after returns.
@@ -258,7 +258,7 @@ static inline int air_inline_splice_bounded(AirFunction *f, unsigned block,
       f->v[at].op != AIR_CALL || air_is_float_type(f->v[at].type) ||
       (unsigned)f->v[at].aux >= f->ncalls || leaf->n > AIR_INLINE_VALUES ||
       leaf->argc > AIR_INLINE_ARGS || leaf->result >= leaf->n ||
-      !air_valid(f)) return 0;
+      (!f->skip_verify && !air_valid(f))) return 0;
   const AirCall *call = &f->calls[f->v[at].aux];
   if (call->ret_f64 || call->is_vararg || call->has_vargc_val ||
       call->nargs != leaf->argc) return 0;
