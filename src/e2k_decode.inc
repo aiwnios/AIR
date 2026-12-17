@@ -170,7 +170,10 @@ static int decode_control(uint64_t *d, const uint8_t *end, unsigned words) {
     d[AIR_E2K_DEC_CT] = ct;
     d[AIR_E2K_DEC_COND] = cond;
     if (ct && cond) flags |= AIR_E2K_D_CT;
-    if (ss & 0x3ffff200u) flags |= AIR_E2K_D_UNKNOWN;
+    /* Allow SS bit 16 (alc alct=1) paired with ct ? %NOT_LOOP_END. */
+    uint32_t ss_unk = ss & 0x3ffff200u;
+    if (ct && cond == AIR_E2K_NOT_LOOP_END) ss_unk &= ~(1u << 16);
+    if (ss_unk) flags |= AIR_E2K_D_UNKNOWN;
   }
   if (hs & (1u << 14)) {
     unsigned cp = cs0 >> 30, op = (cs0 >> 28) & 3;
@@ -220,7 +223,20 @@ static int decode_control(uint64_t *d, const uint8_t *end, unsigned words) {
       if (cs1 & (1u << 27)) flags |= AIR_E2K_D_UNKNOWN;
     }
   }
-  if ((hs >> 18) & 3) flags |= AIR_E2K_D_UNKNOWN; /* raw PLS */
+  unsigned npls = (hs >> 18) & 3;
+  if (npls > 1) flags |= AIR_E2K_D_UNKNOWN;
+  else if (npls == 1) {
+    /* PLS0 sits immediately after CDS from the end of the packet (end points
+     * right before PLS0). Recognize standard ELP0/ELP1 (%predN) + landp/andp
+     * with vdst=1. */
+    uint32_t pls0 = get32(end);
+    unsigned elp0 = (pls0 >> 24) & 0x7fu, elp1 = (pls0 >> 16) & 0x7fu;
+    unsigned opc = (pls0 >> 14) & 3u, vdst = (pls0 >> 5) & 1u;
+    if ((elp0 >> 5) == 3u && (elp1 >> 5) == 3u && opc <= 1u && vdst)
+      flags |= AIR_E2K_D_PLS;
+    else
+      flags |= AIR_E2K_D_UNKNOWN;
+  }
   d[AIR_E2K_DEC_FLAGS] = flags;
   return 1;
 }

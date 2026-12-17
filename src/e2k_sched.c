@@ -11,7 +11,8 @@ enum {
   PRED = 224, CTPR = PRED + 32, TRAP = CTPR + 3, MEM = TRAP + 1,
   MEM_BUCKETS = 256, TOKENS = MEM + 1 + MEM_BUCKETS,
   MAX_READS = 8, LOOKAHEAD_BASE = 32, LOOKAHEAD_MAX = 64, CALENDAR = 32,
-  PREP_CHANNEL = 6, PREP_MASK = 1u << PREP_CHANNEL
+  PREP_CHANNEL = 6, PREP_MASK = 1u << PREP_CHANNEL,
+  PLS_CHANNEL = 7, PLS_MASK = 1u << PLS_CHANNEL
 };
 #define NONE AIR_E2K_NO_OP
 
@@ -88,7 +89,8 @@ static int fp_pipe(AirE2kOpcode op) {
 }
 
 static int transfer(const AirE2kInsn *i) {
-  return i->control == AIR_E2K_CT || i->control == AIR_E2K_IBRANCH;
+  return i->control == AIR_E2K_CT || i->control == AIR_E2K_CT_LOOP ||
+         i->control == AIR_E2K_IBRANCH;
 }
 
 static int conditional(const AirE2kInsn *i) {
@@ -116,8 +118,13 @@ static int place(AirE2kBundle *b, const AirE2kInsn *i, unsigned ch) {
              (!i->ipd || air_e2k_ipd(b, (unsigned)(i->ipd - 1)));
     case AIR_E2K_PREP_RETURN:
       return air_e2k_return(b);
+    case AIR_E2K_PLS_LANDP:
+      return air_e2k_landp(b, i->dst, i->src1 & 31u, (i->src1 >> 5) & 1u,
+                           (unsigned)i->src2.value & 31u, ((unsigned)i->src2.value >> 5) & 1u);
     case AIR_E2K_CT:
       return air_e2k_ct(b, i->dst, cond);
+    case AIR_E2K_CT_LOOP:
+      return air_e2k_ct_loop(b, i->dst);
     case AIR_E2K_IBRANCH:
       return air_e2k_ibranch(b, (int64_t)i->src2.value, cond);
     case AIR_E2K_ALS:
@@ -169,8 +176,11 @@ static int data_edge(Graph *g, unsigned from, unsigned to, unsigned token, int s
     own = other = a->control == AIR_E2K_PREP_DISP ? 5 :
                   a->control == AIR_E2K_PREP_RETURN ? 6 : 9;
   } else if (token >= PRED) {
-    int fp = op >= AIR_E2K_FCMPEQSB;
-    own = other = transfer(b) ? (fp ? 5 : 3) : fp ? 4 : g->iset >= 6 ? 1 : 2;
+    int fp = a->control == AIR_E2K_ALS && op >= AIR_E2K_FCMPEQSB;
+    if (b->control == AIR_E2K_PLS_LANDP)
+      own = other = fp ? 3 : 1; /* int cmp -> PLS0 landp is 1c on E8C2 */
+    else
+      own = other = transfer(b) ? (fp ? 5 : 3) : fp ? 4 : g->iset >= 6 ? 1 : 2;
   } else if (op == AIR_E2K_RRD_IP) {
     /* Actual e2k-v3/v5/v6 %ip read latency to integer add is two
      * cycles in ALC0. Budget two extra for the other cluster until
@@ -245,6 +255,11 @@ static int build_node(Graph *g, unsigned id) {
   if (i->control == AIR_E2K_PREP_MOVTD) {
     if (i->src1 || i->memory || conditional(i) || (i->channels && i->channels != 1)) return 0;
     node->mask = 1;
+  } else if (i->control == AIR_E2K_PLS_LANDP) {
+    if (i->channels || i->memory || conditional(i) ||
+        i->src1 < 0x40 || i->src1 > 0x7f || i->src2.value < 0x40 || i->src2.value > 0x7f)
+      return 0;
+    node->mask = PLS_MASK;
   } else if (i->control != AIR_E2K_ALS) {
     if (i->channels || i->memory || (transfer(i) ? id + 1 != g->n : conditional(i)))
       return 0;
@@ -274,9 +289,14 @@ static int build_node(Graph *g, unsigned id) {
   if (conditional(i) && !read_token(g, id, PRED + (i->condition & 31), &k, 0))
     return 0;
   if (transfer(i))
-    return i->control != AIR_E2K_CT || read_token(g, id, CTPR + i->dst - 1, &k, 0);
+    return (i->control != AIR_E2K_CT && i->control != AIR_E2K_CT_LOOP) ||
+           read_token(g, id, CTPR + i->dst - 1, &k, 0);
   if (i->control == AIR_E2K_PREP_DISP || i->control == AIR_E2K_PREP_RETURN)
     return write_token(g, id, i->control == AIR_E2K_PREP_RETURN ? CTPR + 2 : CTPR + i->dst - 1);
+  if (i->control == AIR_E2K_PLS_LANDP)
+    return read_token(g, id, PRED + (i->src1 & 31u), &k, 0) &&
+           read_token(g, id, PRED + ((unsigned)i->src2.value & 31u), &k, 0) &&
+           write_token(g, id, PRED + i->dst);
   if (i->control == AIR_E2K_PREP_MOVTD)
     return (i->src2.kind || read_token(g, id, reg_id((unsigned)i->src2.value), &k, 0)) &&
            write_token(g, id, CTPR + i->dst - 1);
@@ -298,6 +318,8 @@ static int build_node(Graph *g, unsigned id) {
     if (i->ordered_memory && !write_token(g, id, mem)) return 0;
 #endif
   }
+  if (i->op == AIR_E2K_RWD)
+    return write_token(g, id, TRAP);
   if (i->op >= AIR_E2K_UDIVS && i->op <= AIR_E2K_SDIVD && !write_token(g, id, TRAP))
     return 0;
   if (comparison(i->op)) dst = PRED + i->dst;
@@ -359,7 +381,7 @@ static unsigned pop(Scheduler *s) {
 static void enqueue(Scheduler *s, unsigned id) {
   Node *n = &s->g.node[id];
   if (transfer(&s->g.insn[id])) return;
-  unsigned first = (n->mask & (7 | PREP_MASK)) ? n->earliest[0] : NONE;
+  unsigned first = (n->mask & (7 | PREP_MASK | PLS_MASK)) ? n->earliest[0] : NONE;
   if ((n->mask & 0x38) && n->earliest[1] < first) first = n->earliest[1];
   if (first <= s->cycle) push(s, id);
   else {
@@ -397,7 +419,7 @@ static unsigned available(const Scheduler *s, unsigned id) {
   const Node *n = &s->g.node[id];
   const AirE2kInsn *i = &s->g.insn[id];
   unsigned mask = n->mask;
-  if (s->cycle < n->earliest[0]) mask &= ~(7u | PREP_MASK);
+  if (s->cycle < n->earliest[0]) mask &= ~(7u | PREP_MASK | PLS_MASK);
   if (s->cycle < n->earliest[1]) mask &= ~0x38u;
   if (i->control == AIR_E2K_ALS) {
     if (divider(i->op) && s->cycle < s->divider) return 0;
@@ -408,12 +430,12 @@ static unsigned available(const Scheduler *s, unsigned id) {
 }
 
 static unsigned choose(const Scheduler *s, const Node *n, const AirE2kInsn *i,
-                       unsigned mask, const unsigned pressure[7]) {
+                       unsigned mask, const unsigned pressure[8]) {
   unsigned best = NONE, score = NONE;
   unsigned pref_w = (s->pass == 1) ? 8u : 4u;
   int l1 = !!(s->opt_flags & (AIR_E2K_OPT_SCHED_L1 | AIR_E2K_OPT_SCHED_L2));
   int is_load = i->control == AIR_E2K_ALS && load_op(i->op);
-  for (unsigned ch = 0; ch < 7; ch++) {
+  for (unsigned ch = 0; ch < 8; ch++) {
     if (!(mask & (1u << ch))) continue;
     /* Leave scarce channels (especially ALC0 and ALC5) available for
      * constrained operations; break ties by successor cluster affinity. */
@@ -465,14 +487,14 @@ static int idle(Scheduler *s, const AirE2kPacket *blank) {
 }
 
 static unsigned fill(Scheduler *s, AirE2kPacket *p, unsigned used) {
-  unsigned ids[LOOKAHEAD_MAX], masks[LOOKAHEAD_MAX], pressure[7] = {0};
+  unsigned ids[LOOKAHEAD_MAX], masks[LOOKAHEAD_MAX], pressure[8] = {0};
   unsigned look = (s->opt_flags & (AIR_E2K_OPT_SCHED_L1 | AIR_E2K_OPT_SCHED_L2))
                   ? LOOKAHEAD_MAX : LOOKAHEAD_BASE;
   unsigned n = s->size < look ? s->size : look;
   for (unsigned j = 0; j < n; j++) {
     ids[j] = pop(s);
     masks[j] = available(s, ids[j]);
-    for (unsigned ch = 0; ch < 7; ch++)
+    for (unsigned ch = 0; ch < 8; ch++)
       if (masks[j] & (1u << ch)) pressure[ch] += 6 / s->g.node[ids[j]].options;
   }
   for (unsigned j = 0; j < n; j++) {
@@ -487,14 +509,14 @@ static unsigned fill(Scheduler *s, AirE2kPacket *p, unsigned used) {
         p->bundle = trial;
         used |= 1u << ch;
         if (ch == PREP_CHANNEL) p->prep = id;
-        else p->channel_to_op[ch] = id;
+        else if (ch < 6) p->channel_to_op[ch] = id;
         issue(s, id, ch);
         break;
       }
       mask &= ~(1u << ch);
     }
     if (!mask) push(s, id);
-    for (unsigned ch = 0; ch < 7; ch++)
+    for (unsigned ch = 0; ch < 8; ch++)
       if (masks[j] & (1u << ch)) pressure[ch] -= 6 / node->options;
   }
 

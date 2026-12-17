@@ -14,7 +14,10 @@
 enum {
   AIR_E2K_BUNDLE_MAX = 64,
   AIR_E2K_INVALID = 256,
-  AIR_E2K_ALWAYS = 1u << 5
+  AIR_E2K_ALWAYS = 1u << 5,
+  AIR_E2K_NOT_LOOP_END = 5u << 5,
+  AIR_E2K_SR_LSR = 0x83,
+  AIR_E2K_SR_LSR1 = 0xc3
 };
 
 static inline unsigned air_e2k_r(unsigned n) { return n < 64 ? 0x80 + n : AIR_E2K_INVALID; }
@@ -72,7 +75,7 @@ typedef enum {
   AIR_E2K_ISTOFS, AIR_E2K_ISTOFD, AIR_E2K_IDTOFS, AIR_E2K_IDTOFD,
   AIR_E2K_FSTOISTR, AIR_E2K_FSTOIDTR, AIR_E2K_FDTOISTR, AIR_E2K_FDTOIDTR,
   AIR_E2K_FSTOFD, AIR_E2K_FDTOFS,
-  AIR_E2K_MOVTD, AIR_E2K_GETSP, AIR_E2K_RRD_IP,
+  AIR_E2K_MOVTD, AIR_E2K_GETSP, AIR_E2K_RRD_IP, AIR_E2K_RWD,
   AIR_E2K_POPCNTS, AIR_E2K_POPCNTD, AIR_E2K_LZCNTS, AIR_E2K_LZCNTD,
   AIR_E2K_BITREVS, AIR_E2K_BITREVD,
 #if AIR_EXPERIMENTAL_E2K_PACKED
@@ -87,10 +90,10 @@ typedef enum {
  * permit scheduler trial placements; rejected edits never change a packet. */
 typedef struct {
   uint64_t literals[6];
-  uint32_t als[6], ss, cs0, cs1, wd;
+  uint32_t als[6], ss, cs0, cs1, wd, pls0;
   uint8_t conditions[6];
   uint8_t channels, ales, loads, stores, wide, reloc;
-  uint8_t merges, based, prepare, flags, nops;
+  uint8_t merges, based, prepare, flags, nops, npls;
   uint8_t ales_02c0; /* Channels needing 0x02c0 ALES (v4+ ALC2/5 FP, v5 QP). */
 } AirE2kBundle;
 
@@ -105,6 +108,11 @@ int air_e2k_add(AirE2kBundle *b, unsigned channel, AirE2kOpcode op, unsigned dst
 int air_e2k_predicate(AirE2kBundle *b, unsigned channel, unsigned pred, unsigned invert);
 /* Mark an already-placed non-store, non-movtd ALS operation speculative (,sm). */
 int air_e2k_speculative(AirE2kBundle *b, unsigned channel);
+/* Combine two predicate registers in PLS0 (zero ALU slots):
+ * %pred[dst] = (neg0 ? ~%pred[p0] : %pred[p0]) && (neg1 ? ~%pred[p1] : %pred[p1]).
+ * Uses ELP0 -> @p0, ELP1 -> @p1, CLP0 landp @p0, @p1, @p4 with vdst=1 -> %pred[dst]. */
+int air_e2k_landp(AirE2kBundle *b, unsigned dst, unsigned p0, unsigned neg0,
+                  unsigned p1, unsigned neg1);
 /* If the predicate is true take src2, else src1. */
 int air_e2k_merge(AirE2kBundle *b, unsigned channel, AirE2kOpcode op, unsigned dst,
                   unsigned src1, AirE2kOperand src2, unsigned pred, unsigned invert);
@@ -123,6 +131,8 @@ int air_e2k_disp(AirE2kBundle *b, unsigned ctpr, int64_t delta);
 int air_e2k_movtd(AirE2kBundle *b, unsigned ctpr, AirE2kOperand target);
 int air_e2k_return(AirE2kBundle *b);
 int air_e2k_ct(AirE2kBundle *b, unsigned ctpr, unsigned condition);
+/* Hardware-counted loop backedge: ct %ctpr ? %NOT_LOOP_END; alc alcf=0, alct=1. */
+int air_e2k_ct_loop(AirE2kBundle *b, unsigned ctpr);
 int air_e2k_call(AirE2kBundle *b, unsigned ctpr, unsigned wbs, unsigned condition);
 int air_e2k_ibranch(AirE2kBundle *b, int64_t delta, unsigned condition);
 

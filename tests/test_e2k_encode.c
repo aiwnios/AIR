@@ -308,6 +308,9 @@ static void decode_all_ops(void) {
       int merge = op == AIR_E2K_MERGES || op == AIR_E2K_MERGED;
       if (merge) {
         CHECK(air_e2k_merge(&b, ch, (AirE2kOpcode)op, dst, R(2), S(3), 9, 0));
+      } else if (op == AIR_E2K_RWD) {
+        dst = AIR_E2K_SR_LSR;
+        CHECK(air_e2k_add(&b, ch, (AirE2kOpcode)op, dst, 0, S(3)));
       } else {
         AirE2kOperand src = op == AIR_E2K_RRD_IP ? I(0) : S(3);
         if (!air_e2k_add(&b, ch, (AirE2kOpcode)op, dst, R(2), src) &&
@@ -436,6 +439,20 @@ static void invalid(void) {
   CHECK(air_e2k_speculative(&packet, 1));
   GOLD("addd,0,sm %dr1,%dr2,%dr3; subd,1,sm %dr4,%dr5,%dr6",
        0x0c000012, 0x91818283, 0x93848586, 0x00000000);
+  CHECK(air_e2k_nop(&packet, 1));
+  CHECK(air_e2k_landp(&packet, 0, 1, 0, 0, 0));
+  GOLD("nop 1; pass %pred1,@p0; pass %pred0,@p1; landp @p0,@p1,@p4; pass @p4,%pred0",
+       0x00040080, 0x61604060);
+  CHECK(air_e2k_add(&packet, 0, AIR_E2K_RWD, AIR_E2K_SR_LSR, 0, S(0)));
+  GOLD("rwd,0 %dr0, %lsr",
+       0x04100011, 0x3dc08083, 0x01c00000, 0x00000000);
+  CHECK(air_e2k_add(&packet, 0, AIR_E2K_RWD, AIR_E2K_SR_LSR1, 0, S(1)));
+  GOLD("rwd,0 %dr1, %lsr1",
+       0x04100011, 0x3dc081c3, 0x01c00000, 0x00000000);
+  ADD(0, ADDD, R(2), R(2), I(1));
+  CHECK(air_e2k_ct_loop(&packet, 2));
+  GOLD("addd,0 %dr2, 1, %dr2; ct %ctpr2 ? %NOT_LOOP_END; alc alcf=0, alct=1",
+       0x04001012, 0xc00108a0, 0x1182c182, 0x00000000);
 #undef REJECT
 }
 

@@ -11,7 +11,9 @@ typedef enum {
   AIR_E2K_PREP_DISP,        /* dst = CTPR, src2.value = relative byte delta */
   AIR_E2K_PREP_MOVTD,       /* dst = CTPR, src2 = target; ALC0 only */
   AIR_E2K_PREP_RETURN,      /* CTPR3 */
+  AIR_E2K_PLS_LANDP,        /* dst = pred, src1 = pred(p0,neg0), src2.value = pred(p1,neg1) */
   AIR_E2K_CT,               /* dst = CTPR, must be the final input */
+  AIR_E2K_CT_LOOP,          /* dst = CTPR, ? %NOT_LOOP_END; alc alcf=0, alct=1 */
   AIR_E2K_IBRANCH           /* src2.value = byte delta, must be final */
 } AirE2kControl;
 

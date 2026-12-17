@@ -7,7 +7,7 @@
 enum {
   E2K_UNROLL_MAX_BLOCKS = 512,
   E2K_UNROLL_MAX_VALUES = 16384,
-  E2K_UNROLL_CLONED_VALUES = 144,
+  E2K_UNROLL_CLONED_VALUES = 256,
   E2K_UNROLL_EXTRA_BLOCKS = 4,
   E2K_UNROLL_GUARD_VALUES = 9,
   E2K_UNROLL_LATCH_VALUES = 5
@@ -67,7 +67,6 @@ static int e2k_loop_test(const AirFunction *f, const AirBlock *b, int inverted,
 }
 
 static int e2k_loop_op(const AirValue *v) {
-  if (air_is_float_type(v->type)) return 0;
   switch (v->op) {
   case AIR_ARG: return v->imm < 8; /* No hidden load from the incoming stack. */
   case AIR_NOP: case AIR_IMM: case AIR_COPY: case AIR_VGET: case AIR_VSET:
@@ -76,12 +75,16 @@ static int e2k_loop_op(const AirValue *v) {
   case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
   case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
   case AIR_ICMP: case AIR_SELECT:
+  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+  case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: case AIR_FCONVERT:
+  case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U: case AIR_FCMP:
+  case AIR_BITCAST_F2I: case AIR_BITCAST_I2F:
     return 1;
-  case AIR_LOAD: case AIR_STORE: return !(v->aux & 32);
+  case AIR_LOAD: case AIR_STORE: return 1;
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM: return 1; /* One complete read/read/write snapshot. */
 #endif
-  default: return 0; /* Calls, faulting arithmetic, TLS, custom exits, atomics. */
+  default: return 0; /* Calls, faulting integer div, TLS, custom exits, atomics. */
   }
 }
 

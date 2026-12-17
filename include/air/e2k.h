@@ -24,7 +24,9 @@ enum {
   AIR_E2K_OPT_ADDR_FOLD   = 1u << 7, /* [base+imm] load/store folding & private frame buckets */
   AIR_E2K_OPT_FP_OPT      = 1u << 8, /* Exact I2F/U2F fold, pow2 FDIV->FMUL & int pow2, pred/tmp rotation */
   AIR_E2K_OPT_CALLEE_SAVED = 1u << 9, /* Callee-saved guest register bank in %g26..%g31 */
-  AIR_E2K_OPT_TCO          = 1u << 10 /* Jump-only tail-call optimization (ct %ctpr1 with restored frame) */
+  AIR_E2K_OPT_TCO          = 1u << 10, /* Jump-only tail-call optimization (ct %ctpr1 with restored frame) */
+  AIR_E2K_OPT_PLS_PRED     = 1u << 11, /* PLS0 (landp) zero-ALU compound predicate logic fusion */
+  AIR_E2K_OPT_HW_LOOP      = 1u << 12  /* E2K-v5 %lsr/%lsr1 hardware counted loops (zero cmp->ct stall) */
 };
 
 /* Optional caller-owned output for AIR_TARGET_E2K. Supply at least f->nb
