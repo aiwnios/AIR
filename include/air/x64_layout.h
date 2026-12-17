@@ -14,7 +14,7 @@
 #endif
 
 #ifndef AIR_X64_TLS_FS_SEGMENT
-#  if defined(__OpenBSD__) || defined(__NetBSD__)
+#  if defined(__OpenBSD__) || defined(__NetBSD__) || defined(__HAIKU__)
 #    define AIR_X64_TLS_FS_SEGMENT 1
 #  else
 #    define AIR_X64_TLS_FS_SEGMENT 0
