@@ -631,7 +631,7 @@ static void risc_return(RiscLayout *l) {
   risc_word(l->s, l->s->rv ? rv_i(0x67, 0, l->link, 0) : 0xd65f03c0);
 }
 
-static void risc_epilogue(RiscLayout *l) {
+static void risc_epilogue_body(RiscLayout *l) {
   for (int i = 0; i < l->f->npins; i++) {
     unsigned reg = (unsigned)l->f->pin_regs[i];
     if (risc_callee_saved(l, reg))
@@ -643,7 +643,53 @@ static void risc_epilogue(RiscLayout *l) {
   risc_stack(l, 1, l->fp, l->saved, 0);
   risc_stack(l, 1, l->link, l->saved + 8, 0);
   risc_addr(l->s, l->sp, l->sp, l->size, l->tmp);
+}
+
+static void risc_epilogue(RiscLayout *l) {
+  risc_epilogue_body(l);
   risc_return(l);
+}
+
+static int risc_tail_call_eligible(const RiscLayout *l, const AirValue *v) {
+  const AirFunction *f = l->f;
+  const AirCall *call = &f->calls[v->aux];
+  if (!call->is_sibling_tail || call->is_vararg || f->is_vararg ||
+      f->npins || f->nasms || call->ret_f64 != (uint8_t)(f->ret_f64 != 0) ||
+      call->is_short == 2)
+    return 0;
+  RiscArgs used = {0};
+  for (unsigned j = 0; j < call->nargs; j++) {
+    const AirCallArg *arg = &f->call_args[call->arg_start + j];
+    RiscArg a = risc_arg(l->s->rv, &used, arg->is_f64);
+    if (a.stack >= 0) return 0;
+  }
+  return 1;
+}
+
+static int risc_tail_call(RiscLayout *l, const AirValue *v, int frameless) {
+  AirRiscCode *s = l->s;
+  const AirCall *call = &l->f->calls[v->aux];
+  RiscArgs used = {0};
+  for (unsigned j = 0; j < call->nargs; j++) {
+    const AirCallArg *arg = &l->f->call_args[call->arg_start + j];
+    RiscArg a = risc_arg(s->rv, &used, arg->is_f64);
+    if (a.fp) {
+      risc_read(l, arg->val, l->t0);
+      risc_fp_width(s, AIR_BITCAST_I2F, a.reg, l->t0, 0, l->f->v[arg->val].type == AIR_F32);
+    } else {
+      risc_read(l, arg->val, a.reg);
+    }
+  }
+  /* Hold target in l->t1 (scratch reg untouched by risc_epilogue_body). */
+  if (call->is_short) {
+    if (!risc_blob(l, l->t1, call->short_data_idx, 0)) return 0;
+    risc_mem(s, 1, l->t1, l->t1, 0, 8, 0, 0, l->tmp);
+  } else {
+    risc_read(l, v->a, l->t1);
+  }
+  if (!frameless) risc_epilogue_body(l);
+  risc_indirect(s, l->t1, 0);
+  return 1;
 }
 
 static int risc_call(RiscLayout *l, const AirValue *v) {
@@ -1627,8 +1673,25 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     off->block[k] = s->len;
+    unsigned tail_idx = ~0u;
+    if (b->exit == AIR_RET && b->result >= b->start && b->result < b->end &&
+        f->v[b->result].op == AIR_CALL && risc_tail_call_eligible(&l, &f->v[b->result])) {
+      int last_live = 1;
+      for (unsigned t = b->result + 1; t < b->end; t++)
+        if (f->v[t].op != AIR_NOP) { last_live = 0; break; }
+      if (last_live) tail_idx = b->result;
+    }
+    int tail_returned = 0;
     for (unsigned i = b->start; i < b->end; i++) {
       if (keep_value_offsets) off->value[i] = s->len;
+      if (i == tail_idx) {
+        if (!risc_tail_call(&l, &f->v[i], frameless) || s->failed) {
+          s->rejected_line=(unsigned)f->v[i].line;
+          return 0;
+        }
+        tail_returned = 1;
+        continue;
+      }
       if (!a->last[i]) continue;
       if ((!keep_value_offsets && f->v[i].op == AIR_LADDR &&
            !risc_record_label(off, s->len, (unsigned)f->v[i].aux)) ||
@@ -1641,14 +1704,16 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
     switch (b->exit) {
     case AIR_NEXT: break;
     case AIR_RET:
-      if (f->ret_f64) {
-        risc_read(&l, b->result, l.int_ret);
-        risc_fp_width(s, AIR_BITCAST_I2F, l.fp_ret, l.int_ret, 0, f->v[b->result].type==AIR_F32);
-      } else {
-        risc_read(&l, b->result, l.int_ret);
+      if (!tail_returned) {
+        if (f->ret_f64) {
+          risc_read(&l, b->result, l.int_ret);
+          risc_fp_width(s, AIR_BITCAST_I2F, l.fp_ret, l.int_ret, 0, f->v[b->result].type==AIR_F32);
+        } else {
+          risc_read(&l, b->result, l.int_ret);
+        }
+        if (frameless) risc_return(&l);
+        else risc_epilogue(&l);
       }
-      if (frameless) risc_return(&l);
-      else risc_epilogue(&l);
       break;
     case AIR_SWITCH:
       if (!risc_emit_switch(&l, b, NULL)) return 0;

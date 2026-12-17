@@ -138,6 +138,8 @@ typedef struct {
   uint8_t is_short;
   uint8_t has_vargc_val;
   uint8_t frame_read_only;  /* Frontend guarantees no writes to private frame slots. */
+  uint8_t is_self_tail;     /* Frontend marks direct recursive call to current function. */
+  uint8_t is_sibling_tail;  /* TCO pass marks tail-position call eligible for tail-jump. */
   int short_data_idx;
   int vargc_imm;
   unsigned vargc_val;

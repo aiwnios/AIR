@@ -780,7 +780,7 @@ static void s390x_return(S390xLayout *l) {
   s390x_rr(l->s, 0x07u, 15, l->link); /* br r14 */
 }
 
-static void s390x_epilogue(S390xLayout *l) {
+static void s390x_epilogue_body(S390xLayout *l) {
   AirS390xCode *s = l->s;
   for (int i = 0; i < l->f->npins; i++) {
     unsigned reg = (unsigned)l->f->pin_regs[i];
@@ -794,7 +794,54 @@ static void s390x_epilogue(S390xLayout *l) {
     s390x_addr(s, l->tmp, l->fp, (int64_t)l->size, l->t0);
     s390x_rsy(s, 0xebu, 0x04u, 6, 15, l->tmp, 48); /* lmg r6,r15,48(r1) */
   }
+}
+
+static void s390x_epilogue(S390xLayout *l) {
+  s390x_epilogue_body(l);
   s390x_return(l);
+}
+
+static int s390x_tail_call_eligible(const S390xLayout *l, const AirValue *v) {
+  const AirFunction *f = l->f;
+  const AirCall *call = &f->calls[v->aux];
+  if (!call->is_sibling_tail || call->is_vararg || f->is_vararg ||
+      f->npins || f->nasms || call->ret_f64 != (uint8_t)(f->ret_f64 != 0))
+    return 0;
+  /* Keep lmg r6,r15 in single disp20 form so l->tmp (r1) is not clobbered,
+   * and limit int args to r2..r5 (<= 4) so restoring r6 does not overwrite arg 5. */
+  if (!s390x_disp20_ok((int64_t)l->size + 48)) return 0;
+  unsigned ni = 0, nf = 0;
+  for (unsigned j = 0; j < call->nargs; j++) {
+    if (f->call_args[call->arg_start + j].is_f64) nf++;
+    else ni++;
+  }
+  return ni <= 4 && nf <= 4;
+}
+
+static int s390x_tail_call(S390xLayout *l, const AirValue *v, int frameless) {
+  AirS390xCode *s = l->s;
+  const AirCall *call = &l->f->calls[v->aux];
+  S390xArgs used = {0};
+  for (unsigned j = 0; j < call->nargs; j++) {
+    const AirCallArg *arg = &l->f->call_args[call->arg_start + j];
+    S390xArg a = s390x_arg_loc(&used, arg->is_f64);
+    int single = l->f->v[arg->val].type == AIR_F32;
+    if (a.fp) {
+      s390x_read(l, arg->val, l->t0);
+      s390x_bitcast_i2f(s, a.reg, l->t0, single, l->tmp);
+    } else {
+      s390x_read(l, arg->val, a.reg);
+    }
+  }
+  if (call->is_short) {
+    if (!s390x_blob(l, l->tmp, call->short_data_idx, 0)) return 0;
+    s390x_mem(s, 1, l->tmp, l->tmp, 0, 8, 0, 0, l->t0);
+  } else {
+    s390x_read(l, v->a, l->tmp);
+  }
+  if (!frameless) s390x_epilogue_body(l);
+  s390x_rr(s, 0x07u, 15, l->tmp); /* br r1 */
+  return 1;
 }
 
 static int s390x_call(S390xLayout *l, const AirValue *v) {
@@ -1663,8 +1710,25 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     off->block[k] = s->len;
+    unsigned tail_idx = ~0u;
+    if (b->exit == AIR_RET && b->result >= b->start && b->result < b->end &&
+        f->v[b->result].op == AIR_CALL && s390x_tail_call_eligible(&l, &f->v[b->result])) {
+      int last_live = 1;
+      for (unsigned t = b->result + 1; t < b->end; t++)
+        if (f->v[t].op != AIR_NOP) { last_live = 0; break; }
+      if (last_live) tail_idx = b->result;
+    }
+    int tail_returned = 0;
     for (unsigned i = b->start; i < b->end; i++) {
       if (keep_value_offsets) off->value[i] = s->len;
+      if (i == tail_idx) {
+        if (!s390x_tail_call(&l, &f->v[i], frameless) || s->failed) {
+          s->rejected_line = (unsigned)f->v[i].line;
+          return 0;
+        }
+        tail_returned = 1;
+        continue;
+      }
       if (!a->last[i]) continue;
       if ((!keep_value_offsets && f->v[i].op == AIR_LADDR &&
            !s390x_record_label(off, s->len, (unsigned)f->v[i].aux)) ||
@@ -1677,11 +1741,13 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
     switch (b->exit) {
     case AIR_NEXT: break;
     case AIR_RET:
-      s390x_read(&l, b->result, l.int_ret);
-      if (f->ret_f64)
-        s390x_bitcast_i2f(s, l.fp_ret, l.int_ret, f->v[b->result].type == AIR_F32, l.tmp);
-      if (frameless) s390x_return(&l);
-      else s390x_epilogue(&l);
+      if (!tail_returned) {
+        s390x_read(&l, b->result, l.int_ret);
+        if (f->ret_f64)
+          s390x_bitcast_i2f(s, l.fp_ret, l.int_ret, f->v[b->result].type == AIR_F32, l.tmp);
+        if (frameless) s390x_return(&l);
+        else s390x_epilogue(&l);
+      }
       break;
     case AIR_SWITCH:
       if (!s390x_emit_switch(&l, b, NULL)) return 0;
