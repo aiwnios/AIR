@@ -278,14 +278,19 @@ static void issue(Emitter *e, AirE2kInsn i) {
                       i.op != AIR_E2K_MOVTD;
     int can_spec = is_pure_int || is_load;
     int writes_var = 0;
-    if (can_spec && e->f->nvars && e->a.var_reg) {
-      for (unsigned v = 0; v < e->f->nvars; ++v) {
-        if (e->a.var_reg[v] >= 0 && gpr((unsigned)e->a.var_reg[v]) == i.dst) {
-          writes_var = 1;
-          break;
+    if (can_spec) {
+      if (e->f->nvars && e->a.var_reg) {
+        for (unsigned v = 0; v < e->f->nvars; ++v) {
+          if (e->a.var_reg[v] >= 0 && gpr((unsigned)e->a.var_reg[v]) == i.dst) {
+            writes_var = 1;
+            break;
+          }
         }
       }
-      for (unsigned r = 0; r < e->nframe_regs; ++r) {
+      /* Promoted frame-slot registers live in leaf window GPRs or %g26..%g31
+       * even when f->nvars == 0 (the common case for HolyC functions), so
+       * writes to them inside an if-converted arm must always be predicated. */
+      for (unsigned r = 0; !writes_var && r < e->nframe_regs; ++r) {
         if (gpr((unsigned)e->frame_reg_id[r]) == i.dst) {
           writes_var = 1;
           break;
@@ -787,10 +792,13 @@ static int plan_frame(Emitter *e) {
               weight[v->imm] = air_pgo_add_sat(weight[v->imm], w);
           }
         }
-        if (f->e2k_opt_flags & AIR_E2K_OPT_CALLEE_SAVED) {
+        if ((f->e2k_opt_flags & AIR_E2K_OPT_CALLEE_SAVED) && !f->has_setjmp) {
           unsigned cslot = 0;
           while (cslot < AIR_E2K_CSAVE_COUNT) {
-            unsigned best = f->nvars, best_w = 1u;
+            /* Only promote AirVars to callee-saved %g26..%g31 when they are
+             * loop-hot or accessed >= 4 times; promoting 2-3 use non-loop
+             * locals adds prologue/epilogue save/restore packets on every call. */
+            unsigned best = f->nvars, best_w = 3u;
             for (unsigned i = 0; i < f->nvars; ++i) {
               if (e->a.var_reg[i] < 0 && weight[i] > best_w) {
                 best = i;
@@ -841,7 +849,7 @@ static int plan_frame(Emitter *e) {
    * %g26..%g31 slots when CALLEE_SAVED is enabled, avoiding repeated
    * live_set/spill DRAM traffic across calls. */
   if (e->plan.ncalls && (f->e2k_opt_flags & AIR_E2K_OPT_CALLEE_SAVED) &&
-      e->csave_mask != 0x3fu) {
+      !f->has_setjmp && e->csave_mask != 0x3fu) {
     unsigned var_csave_mask = e->csave_mask;
     unsigned n_rets = 0;
     uint8_t *in_loop = calloc(f->nb ? f->nb : 1, 1);
@@ -900,7 +908,7 @@ static int plan_frame(Emitter *e) {
             int already_saved = !!(e->csave_mask & (1u << cand_cslot));
             unsigned weight = in_loop[k] ? 8u : 1u;
             unsigned save_cost = already_saved ? 0u : (1u + (n_rets ? n_rets : 1u));
-            if (body_mem * weight < save_cost) continue;
+            if (body_mem * weight <= save_cost) continue;
             if (!already_saved && e->a.reg[i] >= 0 && crossed == 1 && !in_loop[k] && n_rets > 1)
               continue;
             unsigned score = body_mem * weight;
@@ -942,7 +950,7 @@ static int plan_frame(Emitter *e) {
 #if AIR_EXPERIMENTAL_E2K_SSA
   if (f->e2k_ssa_flags) exp_skip = 1;
 #endif
-  if (e->private_frame && logical && !exp_skip) {
+  if (e->private_frame && logical && !exp_skip && !f->has_setjmp) {
     AirScalarFrameSlot fslots[8];
     unsigned cnt = air_collect_scalar_frame_slots(f, &e->a, fslots, 8, 0);
     if (cnt > 0 && (!e->plan.ncalls || (f->e2k_opt_flags & AIR_E2K_OPT_CALLEE_SAVED))) {
@@ -983,7 +991,9 @@ static int plan_frame(Emitter *e) {
             if (!e->plan.ncalls) {
               if (fuses[s] < 2u) continue;
             } else {
-              if (fuses[s] < 3u && fweight[s] < 12u) continue;
+              /* Non-leaf %g26..%g31 promotion adds prologue/epilogue save/restore
+               * traffic on every call; only promote loop-hot or heavily reused slots. */
+              if (fuses[s] < 5u && fweight[s] < 12u) continue;
             }
             if (fweight[s] > best_w) { best_w = fweight[s]; best = s; }
           }
@@ -2373,6 +2383,8 @@ static int ifconv_arm_ok(const Emitter *e, unsigned k) {
 
 static int ifconv_emit_arm(Emitter *e, unsigned k, unsigned guard) {
   const AirBlock *b = &e->f->block[k];
+  const AirBlock *prev_block = e->cur_block;
+  e->cur_block = b;
   e->active_guard = guard;
   unsigned cond = 0;
   for (unsigned i = b->start; i < b->end; ++i) {
@@ -2380,10 +2392,12 @@ static int ifconv_emit_arm(Emitter *e, unsigned k, unsigned guard) {
     e->line = (unsigned)e->f->v[i].line;
     if (!value(e, i, b->end, &cond, 0)) {
       e->active_guard = 0;
+      e->cur_block = prev_block;
       return 0;
     }
   }
   e->active_guard = 0;
+  e->cur_block = prev_block;
   return 1;
 }
 
@@ -2635,9 +2649,19 @@ static int generate(Emitter *e) {
     return reject(e, "e2k does not support physical register variables or inline assembly");
   if (f->nvars > AIR_MAX_VALUES || !air_optimize(f, &e->a))
     return reject(e, "e2k AIR optimization failed");
-  if (!air_schedule(f, &e->a, AIR_TARGET_E2K,
-                    f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST, NULL))
+  /* E2K already runs a full 6-wide post-RA VLIW packet scheduler (e2k_sched.c).
+   * Run pre-RA e-graph + scheduling on non-trivial AOT leaf functions (e.g.
+   * Mat4x4MulXYZ) and fast pre-RA scheduling on JIT functions (zero bootstrap
+   * compile-time cost), skipping large multi-call AOT functions where pre-RA
+   * latency stretching bloats live ranges and slows bootstrap by ~20%. */
+  if (f->is_aot) {
+    if (!f->ncalls && f->nv >= 24 &&
+        !air_schedule(f, &e->a, AIR_TARGET_E2K, AIR_SCHED_MODE_EGRAPH, NULL))
+      return reject(e, "e2k AIR pre-RA scheduling failed");
+  } else if (f->nv >= 24 &&
+             !air_schedule(f, &e->a, AIR_TARGET_E2K, AIR_SCHED_MODE_FAST, NULL)) {
     return reject(e, "e2k AIR pre-RA scheduling failed");
+  }
   if (f->e2k_opt_flags & AIR_E2K_OPT_FP_OPT) {
     /* Fold exact compile-time integer-to-float conversions (e.g. power-of-2
      * scale constants) into FP immediates so downstream pow2 FDIV->FMUL
@@ -2883,7 +2907,7 @@ static int generate(Emitter *e) {
        * and no frame address escapes (private_frame), tear down our frame and
        * jump directly to the callee. */
       if ((f->e2k_opt_flags & AIR_E2K_OPT_TCO) && !f->is_aot && !prepared &&
-          e->private_frame && !f->is_vararg && !f->extra_frame &&
+          e->private_frame && !f->has_setjmp && !f->is_vararg && !f->extra_frame &&
           b->exit == AIR_RET && b->result == i &&
           f->v[i].op == AIR_CALL && f->v[i].type != AIR_F32 &&
           !f->calls[f->v[i].aux].is_vararg && !f->calls[f->v[i].aux].has_vargc_val &&

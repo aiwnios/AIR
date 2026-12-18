@@ -822,6 +822,103 @@ static void coalesce_live_alias_conflict(void) {
   release(vi);
 }
 
+/* Regression for if-conversion over promoted frame-slot registers when
+ * f->nvars == 0 (the common case for HolyC functions): writes to promoted
+ * leaf window GPRs or non-leaf %g26..%g31 slots inside an if-converted arm
+ * must be predicated with the arm guard, never emitted speculatively (,sm). */
+static void ifconv_promoted_frame_reg(void) {
+  test_name = "ifconv predicates promoted frame-slot writes when nvars==0";
+  uint32_t opts = AIR_E2K_OPT_ADDR_FOLD | AIR_E2K_OPT_IFCONV |
+                  AIR_E2K_OPT_GREG_SPILL | AIR_E2K_OPT_CALLEE_SAVED |
+                  AIR_E2K_OPT_V5_PIPES | AIR_E2K_OPT_SCHED_L1 |
+                  AIR_E2K_OPT_SCHED_L2;
+  /* Helper callee: returns a0 + 1 so the caller is non-leaf and promotes
+   * frame[-8] into a callee-saved %g26..%g31 register. */
+  AirValue cv[] = {ARG(0), IMM(1), BIN(ADD, 0, 1)};
+  AirBlock cb[] = {RET(0, 3, 2)};
+  AirFunction cf = FN(cv, cb, 1);
+  cf.e2k_opt_flags = opts;
+  Image callee = build(&cf, NULL, 0);
+  uintptr_t callee_addr = (uintptr_t)callee.entry;
+
+  /* Caller (nvars == 0, private frame[-8]):
+   *   frame[-8] = callee(a0);
+   *   if ((a1 & 1) == 0) { frame[-8] = 0; }      // 1-arm ifconv skip
+   *   if ((a1 & 2) == 0) { frame[-8] = frame[-8] + 100; }
+   *   else               { frame[-8] = frame[-8] + 200; } // 2-arm diamond
+   *   return callee(frame[-8]); */
+  AirValue v[] = {
+    /* block 0 [0..7): r = callee(a0); frame[-8] = r; jnz (a1 & 1) -> blk 2 */
+    ARG(0), {.op=AIR_DATA_ADDR,.aux=0}, {.op=AIR_CALL,.a=1},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_STORE,.a=3,.b=2,.aux=8},
+    ARG(1), IMM(1), BIN(AND, 5, 6),
+    /* block 1 [8..11): frame[-8] = 0 */
+    IMM(0), {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_STORE,.a=9,.b=8,.aux=8},
+    /* block 2 [11..14): jnz (a1 & 2) -> blk 4 */
+    ARG(1), IMM(2), BIN(AND, 11, 12),
+    /* block 3 [14..20): frame[-8] = frame[-8] + 100; jmp blk 5 */
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_LOAD,.a=14,.aux=8},
+    IMM(100), BIN(ADD, 15, 16),
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_STORE,.a=18,.b=17,.aux=8},
+    /* block 4 [20..26): frame[-8] = frame[-8] + 200; jmp blk 5 */
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_LOAD,.a=20,.aux=8},
+    IMM(200), BIN(ADD, 21, 22),
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_STORE,.a=24,.b=23,.aux=8},
+    /* block 5 [26..30): return callee(frame[-8]) */
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_LOAD,.a=26,.aux=8},
+    {.op=AIR_DATA_ADDR,.aux=0}, {.op=AIR_CALL,.a=28,.aux=1},
+  };
+  AirBlock b[] = {
+    {.start=0,.end=8,.exit=AIR_JNZ,.result=7,.target=2},
+    {.start=8,.end=11,.exit=AIR_NEXT},
+    {.start=11,.end=14,.exit=AIR_JNZ,.result=13,.target=4},
+    {.start=14,.end=20,.exit=AIR_JMP,.target=5},
+    {.start=20,.end=26,.exit=AIR_NEXT},
+    {.start=26,.end=30,.exit=AIR_RET,.result=29},
+  };
+  AirCall calls[] = {
+    {.arg_start=0,.nargs=1},
+    {.arg_start=1,.nargs=1},
+  };
+  AirCallArg cargs[] = {{.val=0}, {.val=27}};
+  AirFunction f = FN(v, b, 2);
+  f.frame_size = 16;
+  f.calls = calls; f.ncalls = COUNT(calls);
+  f.call_args = cargs; f.ncall_args = COUNT(cargs);
+  f.e2k_opt_flags = opts;
+
+  Image img = build(&f, &callee_addr, 1);
+  /* Frame slot [-8] must be promoted into %g26 (zero direct frame memory ops)
+   * and zero speculative (,sm) writes may target %g26..%g31. */
+  CHECK(img.stats.direct_frame.loads == 0 && img.stats.direct_frame.stores == 0);
+  unsigned pred_g26_writes = 0;
+  for (size_t off = 0; off < img.stats.code_bytes;) {
+    uint64_t d[AIR_E2K_DEC_WORDS];
+    size_t len = air_e2k_decode(img.entry + off, img.stats.code_bytes - off, d);
+    CHECK(len);
+    for (unsigned ch = 0; ch < 6; ++ch) {
+      const uint64_t *dec = d + AIR_E2K_DEC_HEADER + ch * AIR_E2K_DEC_STRIDE;
+      const char *nm = (const char *)(uintptr_t)dec[AIR_E2K_DEC_NAME];
+      if (!nm) continue;
+      if (dec[AIR_E2K_DEC_DST] >= air_e2k_g(26) &&
+          dec[AIR_E2K_DEC_DST] <= air_e2k_g(31) &&
+          !(dec[AIR_E2K_DEC_ATTR] & AIR_E2K_D_STORE)) {
+        CHECK(!(dec[AIR_E2K_DEC_ATTR] & AIR_E2K_D_SM));
+        if (dec[AIR_E2K_DEC_PRED]) ++pred_g26_writes;
+      }
+    }
+    off += len;
+  }
+  CHECK(pred_g26_writes >= 3);
+  /* Verify all 4 (a1 & 1, a1 & 2) combinations when executing natively. */
+  expect(img, 2, (int64_t[]){40, 0}, 0 + 100 + 1);
+  expect(img, 2, (int64_t[]){40, 1}, (40 + 1) + 100 + 1);
+  expect(img, 2, (int64_t[]){40, 2}, 0 + 200 + 1);
+  expect(img, 2, (int64_t[]){40, 3}, (40 + 1) + 200 + 1);
+  release(img);
+  release(callee);
+}
+
 int main(void) {
   leaves();
   control_flow();
@@ -835,6 +932,7 @@ int main(void) {
   block_map();
   failures();
   coalesce_live_alias_conflict();
+  ifconv_promoted_frame_reg();
   printf("e2k: %u compiled images, %u guest executions, rejection paths passed\n",
          builds, executions);
   return 0;
