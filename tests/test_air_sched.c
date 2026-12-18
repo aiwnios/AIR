@@ -1035,8 +1035,32 @@ static void test_arg_pin_and_i32_width_guard(void) {
   }
 }
 
+/* A full CSR window reaches byte indices above 127 and sees a duplicate
+ * operand on each instruction. The cache must preserve unique-use pressure
+ * tracking, including at the end of the window. */
+static void test_csr_repeated_operand(void) {
+  enum { K = 256 };
+  AirValue v[K] = {{.op = AIR_ARG, .type = AIR_I64, .imm = 0}};
+  for (unsigned i = 1; i < K; ++i)
+    v[i] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = i - 1, .b = i - 1};
+  AirBlock block = {.start = 0, .end = K, .exit = AIR_RET, .result = K - 1};
+  uint8_t param_f64[1] = {0};
+  AirFunction f = {.v = v, .nv = K, .vcap = K, .block = &block, .nb = 1,
+                   .bcap = 1, .argc = 1, .param_f64 = param_f64, .is_aot = 1};
+  AirSchedTarget target = air_sched_target_default(AIR_TARGET_X64_SYSV);
+  target.gpr_limit = 1;
+  AirSchedStats st;
+  assert(air_schedule_with_target(&f, NULL, &target, AIR_SCHED_MODE_FULL, &st));
+  assert(air_valid(&f));
+  assert(st.apter64_regions == 0 && st.csr_regions == 1);
+  assert(st.peak_gpr_before == 2 && st.peak_gpr_after == 2);
+  for (unsigned i = 1; i < K; ++i)
+    assert(v[i].a == i - 1 && v[i].b == i - 1);
+}
+
 int main(void) {
   test_apter64_repeated_operand();
+  test_csr_repeated_operand();
   test_pressure_reduction_and_parity();
   test_hazards_and_memory_barriers();
   test_pgo_gating();
