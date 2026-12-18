@@ -1216,7 +1216,8 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     why="missing wasm JIT poll bindings"; goto fail;
   }
   if (framed && !has_try && !f->nasms && !f->npins && !f->bc_fail_fn &&
-      (bundle || (poll && !f->is_vararg))) {
+      !f->is_vararg && (bundle || poll)) {
+    air_fold_frame_addresses(f, &alloc);
     unsigned cnt=air_collect_scalar_frame_slots(f,&alloc,fslots,64,0);
     if (cnt>0) {
       int ok_all=1;
@@ -1345,25 +1346,62 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     body=size_mark(&w);
   }
   /* Compact block-local SSA value indices into disjoint type pools and omit
-   * locals for inlineable constants / promoted frame addresses. */
+   * locals for inlineable constants, promoted frame addresses, and sunk ops.
+   * Extend operand liveness to sunk emission points (LOAD/STORE memarg folding
+   * and JNZ cmp/mask branches) so intervening values cannot clobber them. */
   unsigned *ssa_loc=f->nv ? malloc(f->nv*sizeof *ssa_loc) : NULL;
   if (f->nv && !ssa_loc) { why="cannot allocate wasm local map"; goto fail; }
   unsigned max_i64=0, max_f32=0, max_f64=0;
-  unsigned *end_i64=NULL, *end_f32=NULL, *end_f64=NULL;
+  unsigned *end_i64=NULL, *end_f32=NULL, *end_f64=NULL, *loc_last=NULL;
   if (f->nv) {
     end_i64=malloc(f->nv*sizeof *end_i64);
     end_f32=malloc(f->nv*sizeof *end_f32);
     end_f64=malloc(f->nv*sizeof *end_f64);
-    if (!end_i64 || !end_f32 || !end_f64) {
-      free(end_i64); free(end_f32); free(end_f64); free(ssa_loc);
+    loc_last=malloc(f->nv*sizeof *loc_last);
+    if (!end_i64 || !end_f32 || !end_f64 || !loc_last) {
+      free(end_i64); free(end_f32); free(end_f64); free(loc_last); free(ssa_loc);
       why="cannot allocate wasm local liveness"; goto fail;
+    }
+    memcpy(loc_last, alloc.last, f->nv*sizeof *loc_last);
+    for (unsigned k=0;k<f->nb;k++) {
+      const AirBlock *b=&f->block[k];
+      AirMaskedBranch mb;
+      int umb=air_match_masked_branch(f,&alloc,b,&mb);
+      int ucb=!umb && wasm_match_cmp_branch(f,&alloc,b);
+      if (umb) {
+        if (loc_last[mb.a]<b->end+1) loc_last[mb.a]=b->end+1;
+        if (!mb.literal && loc_last[mb.b]<b->end+1) loc_last[mb.b]=b->end+1;
+        loc_last[mb.and_id]=0;
+        loc_last[b->result]=0;
+      } else if (ucb) {
+        const AirValue *cv=&f->v[b->result];
+        if (loc_last[cv->a]<b->end+1) loc_last[cv->a]=b->end+1;
+        if (cv->op!=AIR_ZERO && loc_last[cv->b]<b->end+1) loc_last[cv->b]=b->end+1;
+        loc_last[b->result]=0;
+      }
+      for (unsigned i=b->start;i<b->end;i++) {
+        if (!alloc.last[i]) continue;
+        const AirValue *v=&f->v[i];
+        if ((v->op==AIR_LOAD || v->op==AIR_STORE) &&
+            !(nfslots && f->v[v->a].op==AIR_FRAME_ADDR)) {
+          unsigned mem_base=0;
+          uint32_t mem_off=0;
+          if (wasm_match_mem_offset(f,b->start,v->a,&mem_base,&mem_off)) {
+            if (loc_last[mem_base]<i+1) loc_last[mem_base]=i+1;
+            if (!(v->op==AIR_STORE && v->b==v->a) &&
+                alloc.last[v->a]==i+1 &&
+                wasm_value_only_used_by(f,&alloc,b,v->a,i))
+              loc_last[v->a]=0;
+          }
+        }
+      }
     }
     for (unsigned k=0;k<f->nb;k++) {
       const AirBlock *b=&f->block[k];
       unsigned cur_i64=0, cur_f32=0, cur_f64=0;
       for (unsigned i=b->start;i<b->end;i++) {
         ssa_loc[i]=UINT_MAX;
-        if (!alloc.last[i]) continue;
+        if (!loc_last[i]) continue;
         AirOp op=f->v[i].op;
         if (op==AIR_NOP) continue;
         if (op==AIR_IMM && !(b->exit==AIR_SWITCH && b->result==i)) continue;
@@ -1376,11 +1414,11 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         while (slot<*cur && pool[slot]>i) slot++;
         if (slot==*cur) (*cur)++;
         if (*cur>*mx) *mx=*cur;
-        pool[slot]=alloc.last[i];
+        pool[slot]=loc_last[i];
         ssa_loc[i]=slot;
       }
     }
-    free(end_i64); free(end_f32); free(end_f64);
+    free(end_i64); free(end_f32); free(end_f64); free(loc_last);
   }
   unsigned frame_base=nargs+f->nvars;
   unsigned i64_base=frame_base+nfslots;

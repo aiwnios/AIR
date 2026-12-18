@@ -386,6 +386,61 @@ ret 2
       for(let j=0;j<32;j++) if(j!==byte) assert.equal(data[j],0x5a);
     }
   }
+  /* Sunk memarg.offset operands and sunk ICMP->JNZ operands must stay live
+   * across intervening same-type SSA values so local reuse never clobbers them. */
+  const sunkMem = emit(`air 3
+fn f u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = add u64 0 1 0 0 0
+3 = imm u64 0 0 0 0 8
+4 = add u64 2 3 0 0 0
+5 = imm u64 0 0 0 0 999
+6 = xor u64 1 5 0 0 0
+7 = load u64 4 0 0 8 0
+8 = add u64 0 1 0 0 0
+9 = imm u64 0 0 0 0 16
+10 = add u64 8 9 0 0 0
+11 = imm u64 0 0 0 0 777
+12 = xor u64 0 11 0 0 0
+13 = store u64 10 12 0 8 0
+14 = add u64 7 6 0 0 0
+15 = add u64 14 12 0 0 0
+ret 15
+`);
+  const sunkMemDv = new DataView(sunkMem.memory.buffer);
+  sunkMemDv.setBigUint64(160 + 8, 123456n, true);
+  sunkMemDv.setBigUint64(160 + 16, 0n, true);
+  assert.equal(sunkMem.run(128n, 32n), 123456n + (32n ^ 999n) + (128n ^ 777n));
+  assert.equal(sunkMemDv.getBigUint64(160 + 16, true), 128n ^ 777n);
+
+  const sunkCmp = emit(`air 3
+fn f i64 i64 i64
+slot i64
+block 0
+0 = arg i64 0 0 0 0 0
+1 = arg i64 0 0 0 0 1
+2 = add i64 0 1 0 0 0
+3 = imm i64 0 0 0 0 10
+4 = icmp i64 2 3 0 4 0
+5 = imm i64 0 0 0 0 12345
+6 = xor i64 0 5 0 0 0
+7 = vset i64 6 0 0 0 0
+jnz 4 2
+block 1
+8 = vget i64 0 0 0 0 0
+9 = imm i64 0 0 0 0 100
+10 = add i64 8 9 0 0 0
+ret 10
+block 2
+11 = vget i64 0 0 0 0 0
+12 = imm i64 0 0 0 0 200
+13 = add i64 11 12 0 0 0
+ret 13
+`).run;
+  assert.equal(sunkCmp(7n, 4n), (7n ^ 12345n) + 200n);
+  assert.equal(sunkCmp(7n, 2n), (7n ^ 12345n) + 100n);
   const bad = join(scratch,'unsupported.air');
   writeFileSync(bad, `air 3
 fn f u64

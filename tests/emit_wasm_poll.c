@@ -41,6 +41,22 @@ int main(int argc,char **argv) {
   };
   if(argc==3 && !strcmp(argv[2],"try"))
     f=(AirFunction){.v=try_values,.nv=8,.block=try_blocks,.nb=3,.argc=1,.param_f64=abi};
+  AirValue leaf_frame_values[]={
+    V(ARG,0,0,0,0),V(ARG,0,0,1,0),V(FRAME_ADDR,0,0,-8,0),
+    V(STORE,2,0,0,8),V(LOAD,2,0,0,8),V(ADD,4,1,0,0),
+  };
+  AirBlock leaf_frame_block={.start=0,.end=6,.exit=AIR_RET,.result=5};
+  if(argc==3 && !strcmp(argv[2],"frame_leaf"))
+    f=(AirFunction){.v=leaf_frame_values,.nv=6,.block=&leaf_frame_block,.nb=1,.argc=2,
+         .param_f64=call_abi,.frame_size=16};
+  AirValue esc_values[]={
+    V(ARG,0,0,0,0),V(FRAME_ADDR,0,0,-16,0),V(IMM,0,0,8,0),
+    V(ADD,1,2,0,0),V(STORE,3,0,0,8),V(LOAD,3,0,0,8),
+  };
+  AirBlock esc_block={.start=0,.end=6,.exit=AIR_RET,.result=5};
+  if(argc==3 && !strcmp(argv[2],"frame_escape"))
+    f=(AirFunction){.v=esc_values,.nv=6,.block=&esc_block,.nb=1,.argc=1,
+         .param_f64=abi,.frame_size=16};
   AirMachineCode code={0};
   AirCompileError err={0};
   AirWasmJitOptions opt={.flag=48,.check=70,.yield=6};

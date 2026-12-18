@@ -246,6 +246,33 @@ ret 3
     assert.equal(run(trial,112n),17n);
     assert.equal(new DataView(memory.buffer).getBigInt64(128,true),1n);
     assert.equal(fast.getBigInt64(32,true),16384n);
+
+    /* Non-escaping private scalar frame slot in a pure leaf omits __aiwn_frame_cell. */
+    const leafFrameDst=join(dir,'frame_leaf.wasm');
+    execFileSync(emitPoll,[leafFrameDst,'frame_leaf']);
+    const leafFrameMod=new WebAssembly.Module(readFileSync(leafFrameDst));
+    assert.equal(WebAssembly.Module.imports(leafFrameMod).some(i=>i.name==='__aiwn_frame_cell'),false);
+    const leafFrameFn=new WebAssembly.Instance(leafFrameMod,{env:{
+      memory,__indirect_function_table:table,__aiwn_scratch:scratch,
+      __aiwn_table_index:new WebAssembly.Global({value:'i32'},33),
+    }}).exports.run;
+    assert.equal(run(leafFrameFn,19n,23n),42n);
+
+    /* Escaping AIR_FRAME_ADDR (passed to ADD) must NOT be promoted and must use linear memory. */
+    const escDst=join(dir,'frame_escape.wasm');
+    execFileSync(emitPoll,[escDst,'frame_escape']);
+    const escMod=new WebAssembly.Module(readFileSync(escDst));
+    assert.equal(WebAssembly.Module.imports(escMod).some(i=>i.name==='__aiwn_frame_cell'),true);
+    cell=32n;
+    fast.setBigInt64(32,16384n,true);
+    fast.setBigInt64(16376,0n,true);
+    const escFn=new WebAssembly.Instance(escMod,{env:{
+      memory,__aiwn_frame_cell:()=>cell,__indirect_function_table:table,
+      __aiwn_scratch:scratch,__aiwn_table_index:new WebAssembly.Global({value:'i32'},34),
+    }}).exports.run;
+    assert.equal(run(escFn,77n),77n);
+    assert.equal(fast.getBigInt64(16376,true),77n);
+    assert.equal(fast.getBigInt64(32,true),16384n);
   }
 } finally {
   rmSync(dir,{recursive:true,force:true});
