@@ -1,0 +1,340 @@
+#ifndef AIR_CLEAN_C_FRONTEND_H
+#define AIR_CLEAN_C_FRONTEND_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Original source infrastructure; tokens own immutable, NUL-terminated spelling. */
+typedef struct { const char *path; unsigned line,column; } SrcLoc;
+typedef enum { T_EOF, T_IDENT, T_NUMBER, T_STRING, T_CHARACTER, T_PUNCT, T_NL, T_HEADER, T_COMMENT, T_PRAGMA } TokenKind;
+typedef struct {
+  TokenKind kind;
+  unsigned char pack; /* #pragma pack admits 0, 1, 2, 4, 8 or 16. */
+  bool spaced,source_start; /* source_start marks a distinct source inclusion */
+  const char *text,*spelling;
+  SrcLoc loc;
+  /* Source-location builtins use the outermost macro invocation's end.
+     Keep that separate from the token's spelling/diagnostic location. */
+  unsigned expansion_line,expansion_column;
+} Tok;
+/* Semantic UTF-8 name may differ from its source spelling (a UCN). */
+static inline const char *fe_spelling(Tok t) { return t.spelling?t.spelling:t.text; }
+typedef struct { Tok *data; size_t len,cap; } Tokens;
+typedef struct { const char **data; size_t len,cap; } Strs;
+typedef struct {
+  bool c23,c2y,gnu,assembler_cpp,quiet,no_builtin_alloca,werror,hosted,plain_char_unsigned,short_wchar,short_enums,dump_macros,no_sse,keep_comments,auto_var_zero,strict_flex_arrays;
+  bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
+  bool warn_undef, error_date_time, pedantic_errors, warn_pedantic;
+  int warn_c11_c23; /* zero pedantic default, positive enabled, negative disabled */
+  bool warn_missing_declarations, warn_missing_prototypes, warn_vla, no_attributes;
+  bool warn_strict_prototypes;
+  int warn_old_style_definition; /* -1 disabled, 0 dialect default, 1 enabled */
+  int strict_proto_severity, old_style_severity; /* -1 warning, 0 inherit, 1 error */
+  bool no_warn_overflow,no_warn_switch_range,no_warn_varargs;
+  int warn_c23_c2y; /* zero pedantic default, positive enabled, negative disabled */
+  unsigned standard_year;
+  int gnu89_inline; /* zero dialect default, positive GNU, negative ISO */
+  int asm_words; /* zero dialect default; positive GNU spellings; negative ISO only */
+  unsigned attr_warn_on, attr_warn_off, attr_warn_group;
+  Strs include_dirs, system_dirs, defines, undefines, forced_includes, dependencies, embed_dirs, macro_prefix_maps;
+} FeOptions;
+/* -fno-asm drops GNU keywords but cannot unreserve standard keywords.
+   Double-underscore aliases are available independently of this option. */
+static inline bool fe_bare_asm(const FeOptions *o) {
+  return o&&(o->asm_words>0||(!o->asm_words&&o->gnu));
+}
+static inline bool fe_bare_inline(const FeOptions *o) {
+  return !o||o->standard_year>=1999||fe_bare_asm(o);
+}
+static inline bool fe_bare_typeof(const FeOptions *o) {
+  return !o||o->c23||fe_bare_asm(o);
+}
+static inline uint32_t fe_name_hash(const char *s) {
+  uint32_t h=2166136261u;
+  while (*s) h=(h^(unsigned char)*s++)*16777619u;
+  return h;
+}
+void *fe_alloc(size_t bytes);
+char *fe_copy(const char *text,size_t bytes);
+char *fe_read(const char *filename);
+Tok *fe_append_token(Tokens *v);
+static inline void fe_push(Tokens *v,Tok t) { *fe_append_token(v)=t; }
+void fe_strpush(Strs *v,const char *s);
+const char *fe_macro_path(const FeOptions *o,const char *path);
+const char *fe_source_basename(const char *path);
+_Noreturn void fe_error(SrcLoc loc,const char *fmt,...);
+/* For a fully parsed construct with a safe typed recovery, keep checking
+   later source. The frontend must never emit after this diagnostic. */
+void fe_semantic_error(SrcLoc loc,const char *fmt,...);
+bool fe_semantic_failed(void);
+void fe_warn(SrcLoc loc,const char *fmt,...);
+void fe_c23_extension(const FeOptions *o, SrcLoc at, const char *feature);
+void fe_floatn_compat(const FeOptions *o, SrcLoc at, const char *type_name);
+void fe_octal_prefix(const FeOptions *o,SrcLoc at);
+void fe_group_warn(SrcLoc loc,int severity,const char *fmt,...);
+void fe_note(SrcLoc loc,const char *fmt,...);
+bool fe_digraph_eq(const char *text,const char *s);
+/* Keep the spelling test visible to callers with a literal argument. Only
+   six canonical punctuation spellings can match a different first byte. */
+static inline bool fe_token_eq(const Tok *t,const char *s) {
+  const char *text=t->text;
+  if(!text)return false;
+  if(text[0]==s[0])
+    return !text[0] || (text[1]==s[1] && (!text[1] || !strcmp(text+2,s+2)));
+  return t->kind==T_PUNCT &&
+    (s[0]=='[' || s[0]==']' || s[0]=='{' || s[0]=='}' || s[0]=='#') &&
+    fe_digraph_eq(text,s);
+}
+/* Borrow the token once, even for calls such as fe_eq(ts[i++], ","). */
+#define fe_eq(t,s) fe_token_eq(&(t),(s))
+/* Lex has significant newlines and appends exactly one EOF. PP output no NL. */
+Tokens fe_lex(const char *path,const char *input);
+Tokens fe_lex_mode(const char *path,const char *input,bool assembler_cpp);
+Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool keep_comments);
+Tokens fe_pp(const char *path,const char *input,FeOptions *options);
+void fe_dump_macros(FILE *out);
+void fe_print_tokens(FILE *out,const Tokens *tokens);
+void fe_print_asm_debug_tokens(FILE *out,const Tokens *tokens);
+
+enum { FE_DEPRECATED=1, FE_UNUSED_RESULT=2, FE_UNUSED_VARIABLE=4,
+       FE_UNUSED_PARAMETER=8, FE_UNUSED_LABEL=16 };
+typedef struct FeAttrs FeAttrs;
+typedef enum { FE_VIS_NONE, FE_VIS_DEFAULT, FE_VIS_HIDDEN, FE_VIS_INTERNAL, FE_VIS_PROTECTED } FeVisibility;
+struct FeAttrs { Tok cleanup; SrcLoc loc,gnu_const,nodiscard_at,noreturn_at,noipa_at,fallthrough_at,deprecated_at,maybe_unused_at; const char *deprecated,*nodiscard,*section,*alias; FeVisibility visibility; bool maybe_unused,used,retain,weak,always_inline,noinline,gnu_inline,uninitialized,returns_twice; };
+typedef enum { ATTR_NONE, ATTR_DEPRECATED, ATTR_NODISCARD, ATTR_NORETURN, ATTR_FALLTHROUGH, ATTR_MAYBE_UNUSED, ATTR_SECTION, ATTR_USED, ATTR_RETAIN, ATTR_WEAK, ATTR_ALIAS, ATTR_ALWAYS_INLINE, ATTR_NOINLINE, ATTR_NOIPA, ATTR_GNU_INLINE, ATTR_UNINITIALIZED, ATTR_RETURNS_TWICE, ATTR_VISIBILITY, ATTR_GNU_CONST, ATTR_CLEANUP } FeAttrKind;
+/* Shared by parsing and __has_c_attribute: do not advertise ignored tokens. */
+static inline FeAttrKind fe_standard_attr(Tok t) {
+  if (fe_eq(t,"deprecated") || fe_eq(t,"__deprecated__")) return ATTR_DEPRECATED;
+  if (fe_eq(t,"nodiscard") || fe_eq(t,"__nodiscard__")) return ATTR_NODISCARD;
+  if (fe_eq(t,"noreturn") || fe_eq(t,"__noreturn__") ||
+      fe_eq(t,"_Noreturn") || fe_eq(t,"___Noreturn__")) return ATTR_NORETURN;
+  if (fe_eq(t,"maybe_unused") || fe_eq(t,"__maybe_unused__")) return ATTR_MAYBE_UNUSED;
+  return ATTR_NONE;
+}
+
+typedef enum { TY_VOID, TY_BOOL, TY_INT, TY_FLOAT, TY_PTR, TY_ARRAY, TY_FN, TY_STRUCT, TY_UNION, TY_ENUM, TY_NULLPTR, TY_COMPLEX } TypeKind;
+typedef struct Type Type;
+typedef struct Field Field;
+typedef struct FieldIndex FieldIndex;
+typedef struct { Field *field; size_t ordinal; } FieldSlot;
+typedef struct Var Var;
+typedef struct Expr Expr;
+typedef struct Stmt Stmt;
+enum { FE_FN_REPRODUCIBLE=1, FE_FN_UNSEQUENCED=2 };
+struct Type {
+  TypeKind kind;
+  unsigned size,align,bits,rank;
+  unsigned float_family; /* 0 standard, otherwise _FloatN identity */
+  bool uns,is_const,is_volatile,is_atomic,is_restrict,incomplete,vararg,prototype,is_plain_char;
+  bool vla_star; /* complete, variable dimension with unspecified prototype bound */
+  bool prototype_vla_star; /* [*] occurs in this function's own parameter scope */
+  Type *base; /* pointer/array element or function result */
+  size_t count; /* constant array length */
+  Expr *vla_count; /* evaluated bound of this array dimension, if any */
+  Expr *typeof_operand; /* a variably modified expression evaluated with this type */
+  Var *params; /* function parameter declarations, parameter order */
+  bool explicit_int_sign; /* signed keyword provenance, inherited by typedefs only */
+  bool transparent_union; /* GNU: fixed parameter ABI is the first member. */
+  bool ms_abi;
+  unsigned char fn_effects; /* Observed attribute metadata, not optimization facts. */
+  bool old_style; /* function definition uses default-promoted legacy ABI */
+  bool enum_fixed; /* Explicit underlying type, including a forward declaration. */
+  Field *fields;
+  FieldIndex *field_index; /* Direct lookup for wide records without promoted names. */
+  Type *tag_identity; const char *tag_name; bool structural_tag;
+  FeAttrs *tag_attrs; /* Canonical tagged entity, not a type qualifier. */
+};
+static inline bool fe_vla_dimension(const Type *t) {
+  return t->kind==TY_ARRAY&&(t->vla_count||t->vla_star);
+}
+struct Field { const char *name; Type *type; size_t offset; unsigned bit_width,bit_offset,alignment; Field *next; FeAttrs *attrs; };
+/* An unnamed scalar member is a layout-only bit-field. Anonymous
+   structs/unions remain real subobjects and participate in initialization. */
+static inline bool fe_field_is_padding(const Field *f) {
+  return !f->name && f->type->kind!=TY_STRUCT && f->type->kind!=TY_UNION;
+}
+typedef enum { V_OBJECT,V_FUNCTION,V_TYPEDEF,V_ENUM,V_MODULE_ASM,V_GLOBAL_RSP,V_AUTO_PENDING } VarKind;
+struct Var {
+  VarKind kind; const char *name; Type *type; SrcLoc loc;
+  SrcLoc tls_definition_loc; /* first non-tentative C23 TLS definition */
+  bool defined,local,internal,external,tls,is_constexpr,checking_constexpr_initializer,auto_zero;
+  uint64_t enum_value,enum_value_hi;
+  FeAttrs *attrs;
+  bool inline_definition,inline_def_gnu,inline_def_extern,inline_file_external,inline_only;
+  unsigned unused_check,link_alignment; bool referenced,inline_hint,native_live,block_static;
+  Var *next; /* declarations, locals, or parameters */
+  Var *locals; /* function local declarations, excludes parameters */
+  Var *lexical_owner; /* automatic object's function, or nested function's parent */
+  unsigned capture_slot,capture_count; /* one-based object slot; count on its owning function */
+  bool has_nested; /* this definition needs a private enclosing frame */
+  bool parameter_register; /* spelling on the definition, for va_start diagnostics */
+  bool inferred_vm; /* capture the initializer's variable type after evaluating it */
+  Type *declared_param_type; /* before array/function parameter adjustment */
+  Type *definition_type; /* actual formal parameter objects, not a prior prototype */
+  Stmt *body; Expr *initializer;
+  unsigned char native_truth,truth_writes; /* uniform integer truth after a dominating write */
+  bool truth_seen,truth_dominated;
+  bool native_immediate_alias; /* entry local used only as a proven asm immediate */
+  const char *asm_name; /* optional linkage spelling, independent of C lookup */
+  const char *register_name; /* GNU block-scope asm register, or canonical RSP spelling for V_GLOBAL_RSP */
+  Var *cleanup_fn; /* GNU cleanup: direct function taking this automatic object's address */
+  Var *link_alias; /* validated GNU alias target (no storage or body on the alias) */
+};
+typedef enum {
+  X_INT,X_FLOAT,X_COMPLEX_VALUE,X_STRING,X_VAR,X_CAST,X_ADDR,X_DEREF,X_FIELD,X_CALL,X_INDEX,
+  X_NEG,X_BNOT,X_NOT,X_ADD,X_SUB,X_MUL,X_DIV,X_MOD,X_SHL,X_SHR,X_AND,X_XOR,X_OR,
+  X_LT,X_LE,X_GT,X_GE,X_EQ,X_NE,X_LAND,X_LOR,X_COMMA,X_ASSIGN,X_COND,
+  X_PREINC,X_PREDEC,X_POSTINC,X_POSTDEC,X_INIT_LIST,X_STMT_EXPR,X_VLA_SIZE,X_VLA_COUNT,X_NESTED_TYPE_REF,X_ATOMIC,X_UNREACHABLE,X_LABEL_ADDR,X_BIT_INTRINSIC,X_OVERFLOW,X_VA_START,X_VA_COPY,X_VA_END,X_VA_ARG,X_MEM_BUILTIN,X_CLEAR_PADDING,X_PREFETCH,X_FRAME_ADDRESS,X_RETURN_ADDRESS,X_ALLOCA,X_ABORT,X_ISNAN,X_SIGNBIT
+} ExprKind;
+struct Expr {
+  bool ordinary_alloca, constexpr_literal;
+  bool non_lvalue_initializer; /* GNU cast to union, not a compound literal. */
+  bool register_compound; /* register compound literal or its indexed subobject. */
+  ExprKind kind; Type *type; SrcLoc loc;
+  Expr *a,*b,*c,*next; /* next is argument/initializer list; call a=callee,b=args */
+  Var *var; Field *field;
+  Type *of_type; /* VLA sizeof or explicit variably-modified cast type */
+  uint64_t integer; long double real;
+  bool real_raw; uint16_t real_exponent; /* IEEE bits in integer; x87 sign/exponent separately */
+  const char *bytes; size_t len; Stmt *statements;
+  const Expr *range_init; /* shared immutable value recipe for a GNU range */
+  const char *nodiscard_reason; /* Captured at the call site, before later redeclarations. */
+  SrcLoc nodiscard_decl;
+  bool nodiscard_type;
+};
+typedef struct FeAsmArg FeAsmArg;
+struct FeAsmArg { const char *name,*constraint; Expr *expr; FeAsmArg *next; };
+typedef struct {
+  const char *text; bool extended,is_volatile; FeAsmArg *outputs,*inputs; Strs clobbers,labels,label_spellings;
+} FeAsm;
+typedef enum { S_EMPTY,S_BLOCK,S_EXPR,S_DECL,S_RETURN,S_IF,S_WHILE,S_DO,S_FOR,S_BREAK,S_CONTINUE,S_GOTO,S_LABEL,S_SWITCH,S_CASE,S_DEFAULT,S_ASM } StmtKind;
+struct Stmt {
+  StmtKind kind; SrcLoc loc; Stmt *next,*body,*other,*initial;
+  Expr *expr,*step; Var *var; const char *label;
+  const Stmt *named_target; /* enclosing loop/switch for C2Y break or continue */
+  FeAsm *assembly;
+  bool lexical_scope; /* S_BLOCK with braces or an iteration scope; not a declaration group */
+  bool address_taken; /* reference through GNU &&label */
+  bool case_empty; /* still reachable by fallthrough, not by switch selection */
+  bool explicit_fallthrough; /* validated C23 null statement */
+};
+typedef struct Scope Scope;
+enum { FE_TYPE_SLOTS=128 };
+typedef struct {
+  const Tok *toks; size_t pos,len; const FeOptions *options;
+  Tok eof;
+  Scope *scope; Var *globals,*function;
+  bool extension_expression, no_emit_static_compound;
+  unsigned auto_initializer_depth,constexpr_initializer_depth,prototype_depth;
+  unsigned nested_typeof_depth,nested_typeof_refs;
+  bool prototype_has_star;
+  unsigned char type_index[FE_TYPE_SLOTS];
+} Parser;
+void p_init_type_words(Parser *p);
+void p_pedantic(Parser *p, SrcLoc at, const char *message);
+void p_c11_compat(Parser *p, SrcLoc at, const char *message);
+/* Keep lookahead addressable without a copy of the full token. */
+static inline const Tok *p_current(const Parser *p) {
+  return p->pos<p->len ? &p->toks[p->pos] : &p->eof;
+}
+#define p_peek(p) (*p_current(p))
+Tok p_next(Parser *p);
+bool p_accept(Parser *p,const char *s);
+Tok p_expect(Parser *p,const char *s);
+bool p_file_scope(Parser *p);
+void p_enter(Parser *p);
+void p_leave(Parser *p);
+Var *p_lookup(Parser *p, const char *name);
+Var *p_lookup_view(Parser *p,const char *name,Type **type);
+const char *p_use_label(Parser *p,Tok name);
+void p_bind(Parser *p,Var *variable);
+void p_bind_enumerator(Parser *p,Var *variable);
+Type *p_tag(Parser *p,const char *name);
+Type *p_current_tag(Parser *p,const char *name);
+void p_bind_tag(Parser *p,const char *name,Type *type);
+bool p_is_type(Parser *p);
+const FieldSlot *p_indexed_member(FieldIndex *index,const char *name);
+Type *fe_adjust_parameter(Type *type);
+Type *fe_restrict_type(Type *type,SrcLoc at,const char *alias);
+Type *fe_default_arg_type(Type *type);
+Type *p_typespec(Parser *p,unsigned *storage);
+Type *p_typespec_literal(Parser *p,unsigned *storage);
+Type *p_typespec_attrs(Parser *p,unsigned *storage,FeAttrs **attrs);
+Type *p_declarator_attrs(Parser *p,Type *base,const char **name,bool abstract,FeAttrs **attrs);
+Type *p_parameter_declarator(Parser *p,Type *base,const char **name,bool abstract,FeAttrs **attrs);
+Type *p_declarator(Parser *p,Type *base,const char **name, bool abstract);
+Type *p_typename(Parser *p);
+Type *p_post_attributes(Parser *p,Type *type,FeAttrs **attrs);
+bool fe_attr_option(FeOptions *options,const char *flag);
+bool fe_attr_enabled(const FeOptions *options,unsigned category);
+void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name);
+void fe_attr_ignored(Parser *p,Tok scope,Tok name);
+void fe_attr_merge(FeAttrs **out,FeAttrs *a);
+typedef enum { ATTR_OBJECT, ATTR_FUNCTION, ATTR_TYPEDEF, ATTR_MEMBER,
+               ATTR_ENUMERATOR, ATTR_TAG_DEF, ATTR_TAG_DECL, ATTR_LABEL,
+               ATTR_TYPE_ONLY, ATTR_STATEMENT, ATTR_NULL_STATEMENT, ATTR_FILE_ATTR_DECL } FeAttrTarget;
+void fe_attr_validate(Parser *p,FeAttrs *a,FeAttrTarget target);
+void fe_attr_deprecated(Parser *p,FeAttrs *a,Tok use);
+FeAttrs *fe_tag_attrs(Type *t);
+void fe_attr_discarded(Parser *p,Stmt *s);
+void fe_attr_value(Parser *p,Expr *e);
+void fe_attr_call(Expr *call,const Expr *callee);
+bool fe_has_brackets(Parser *p);
+FeAttrs *p_statement_attrs(Parser *p);
+FeAttrs *p_gnu_label_attrs(Parser *p,bool *nonempty);
+void p_skip_attr_args(Parser *p);
+bool p_is_vm(Type *t);
+bool fe_builtin_types_compatible(Type *a,Type *b);
+bool fe_types_compatible(Type *a,Type *b,bool ignore_top_qualifiers);
+Type *fe_composite_types(Type *a,Type *b); /* compatible operands only */
+Expr *p_size_expr(Type *t, SrcLoc at);
+Type *fe_ptr(Type *base);
+Type *fe_function_effects(Type *type,unsigned effects);
+Type *fe_constexpr_object_type(Type *t);
+void p_constexpr_qualifiers(Type *t,SrcLoc loc);
+Type *fe_char(bool unsigned_char);
+Type *fe_builtin_va_list(void);
+Type *fe_wchar(const FeOptions *options);
+Type *fe_integer(unsigned bits,bool uns,unsigned rank);
+Type *fe_basic(TypeKind kind,unsigned bits);
+Type *fe_complex(Type *component);
+bool fe_is_integer(Type *t);
+static inline bool fe_is_bool(const Type *t) {
+  return t->kind==TY_BOOL||(t->kind==TY_ENUM&&t->base&&t->base->kind==TY_BOOL);
+}
+static inline bool fe_has_truth(Type *t) {
+  return fe_is_integer(t)||t->kind==TY_FLOAT||t->kind==TY_COMPLEX||
+    t->kind==TY_PTR||t->kind==TY_NULLPTR;
+}
+Type *fe_usual(Type *a,Type *b);
+Expr *p_expr(Parser *p);
+Expr *p_typeof_expression(Parser *p);
+Expr *p_assignment(Parser *p);
+Expr *p_initializer(Parser *p,Type *t);
+void p_check_constexpr(Parser *p,Expr *e);
+Expr *p_object_initializer(Parser *p,Var *v);
+Expr *p_convert(Expr *e,Type *t);
+Expr *p_assign_value(Parser *p,Expr *e,Type *t);
+Expr *p_value(Expr *e);
+bool p_nested_designator(const Expr *e);
+void p_require_complete_value(const Expr *e);
+uint64_t p_const(Parser *p,Expr *e);
+bool p_constant_complex_parts(Expr *e,Expr **real,Expr **imag);
+bool p_is_ice(Expr *e);
+bool p_expr_is_lvalue(const Expr *e);
+bool p_const_truth(Parser *p,Expr *e);
+bool p_try_integer_truth(Expr *e,bool *out);
+long double p_const_real(Parser *p,Expr *e);
+bool p_raw_real(Expr *e,uint64_t *bits,uint16_t *exp);
+void p_const_words(Parser *p,Expr *e,uint64_t *lo,uint64_t *hi);
+const char *p_use_label(Parser *p,Tok name);
+void p_static_assertion(Parser *p);
+void p_record_inline_storage(Parser *p,Type *type,SrcLoc loc,const char *name);
+Stmt *p_stmt(Parser *p);
+Stmt *p_stmt_expr_block(Parser *p);
+Var *fe_parse(const Tokens *tokens,const FeOptions *options);
+enum { SC_TYPEDEF=1, SC_EXTERN=2, SC_STATIC=4, SC_TLS=8, SC_CONSTEXPR=16, SC_AUTO=32, SC_INFER=64, SC_INLINE=128, SC_REGISTER=256, SC_GNU_AUTO=512 };
+#endif
