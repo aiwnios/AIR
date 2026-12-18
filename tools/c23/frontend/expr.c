@@ -1,0 +1,2602 @@
+/* C expression parsing and scalar conversions, shared by initializers and statements. */
+#include "static_image.h"
+#include <ctype.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Work with compilers that support the __int128 type specifier but do not
+   predeclare GCC's private __int128_t and __uint128_t aliases. */
+typedef unsigned __int128 FoldWord;
+typedef __int128 FoldSigned;
+static FoldWord const_value(Parser *,Expr *);
+static FoldWord truncate_to(FoldWord,Type *);
+static Expr *zero(Type *,SrcLoc);
+static Expr *initializer(Parser *,Type *,bool,bool,bool,bool);
+static Expr *mk(ExprKind k,Type *t,SrcLoc at,Expr *a,Expr *b) {
+    /* Expressions live through lowering. Each block is zeroed once and
+       never moved, so argument, initializer and subtree links stay valid. */
+    static Expr *next;
+    static unsigned left;
+    if(!left){left=256;next=fe_alloc(left*sizeof *next);}
+    Expr *e=next++; --left;
+    e->kind=k; e->type=t; e->loc=at; e->a=a; e->b=b;
+    return e;
+}
+static Type *sint(void){return fe_integer(32,false,3);}
+static Type *sword(void){return fe_integer(64,false,4);}
+static Type *usize(void){return fe_integer(64,true,4);}
+static Expr *integer(SrcLoc at,Type *t,uint64_t n){Expr *e=mk(X_INT,t,at,NULL,NULL);e->integer=n;return e;}
+static Expr *integer_wide(SrcLoc at,Type *t,FoldWord v){
+    Expr *e=integer(at,t,(uint64_t)v);
+    if(t->bits>64&&v>UINT64_MAX){
+        char repr[42];size_t pos=sizeof(repr);repr[--pos]=0;
+        do{repr[--pos]=(char)('0'+v%10);v/=10;}while(v);
+        e->bytes=fe_copy(repr+pos,sizeof(repr)-pos-1);
+    }
+    return e;
+}
+static Type *array(Type *base,size_t len) {
+    Type *r=fe_alloc(sizeof(*r)); *r=(Type){.kind=TY_ARRAY,.base=base,.count=len,.align=base->align,.size=(unsigned)(len*base->size)}; return r;
+}
+static bool ptr(Type *t){return t->kind==TY_PTR;}
+static bool arith(Type *t){return fe_is_integer(t)||t->kind==TY_FLOAT;}
+static bool direct_cast_scalar(Type *t){return arith(t)||ptr(t)||t->kind==TY_NULLPTR;}
+static bool aggregate(Type *t){return t->kind==TY_STRUCT||t->kind==TY_UNION;}
+/* Anonymous structure/union members promote names without flattening
+   their storage: preserve each field link for layout, lvalues and unions. */
+typedef struct FieldPath {Field *f;size_t index;struct FieldPath *next;} FieldPath;
+static FieldPath *find_member(Type *t,const char *name,SrcLoc at){
+    FieldPath *result=NULL;size_t i=0;
+    if(t->field_index){
+        const FieldSlot *slot=p_indexed_member(t->field_index,name);
+        if(!slot)return NULL;
+        result=fe_alloc(sizeof(*result));*result=(FieldPath){slot->field,slot->ordinal,NULL};
+        return result;
+    }
+    for(Field *f=t->fields;f;f=f->next,i++){
+        FieldPath *suffix=NULL;
+        if(!f->name&&aggregate(f->type)){suffix=find_member(f->type,name,at);if(!suffix)continue;}
+        else if(!f->name||strcmp(f->name,name))continue;
+        if(result)fe_error(at,"ambiguous promoted member '%s'",name);
+        result=fe_alloc(sizeof(*result));*result=(FieldPath){f,i,suffix};
+    }return result;
+}
+static FieldPath *require_member(Parser *p,Type *t,Tok name){
+    if(!aggregate(t)||name.kind!=T_IDENT)fe_error(name.loc,"invalid member lookup");
+    FieldPath *path=find_member(t,name.text,name.loc);
+    if(!path)fe_error(name.loc,"unknown field '%s'",name.text);
+    for(FieldPath *q=path;q;q=q->next)fe_attr_deprecated(p,q->f->attrs,name);
+    return path;
+}
+static Type *member_qualified(Type *record,Type *field){
+    if(!record->is_const&&!record->is_volatile)return field;
+    Type *q=fe_alloc(sizeof(*q));*q=*field;q->is_const|=record->is_const;q->is_volatile|=record->is_volatile;return q;
+}
+static bool lv(const Expr *e){return e->kind==X_VAR || e->kind==X_DEREF || e->kind==X_INDEX || e->kind==X_STRING || (e->kind==X_INIT_LIST&&!e->non_lvalue_initializer) || (e->kind==X_FIELD && lv(e->a));}
+bool p_expr_is_lvalue(const Expr *e){return lv(e);}
+static unsigned qual(Type *t){return t->is_const | (unsigned)t->is_volatile<<1 | (unsigned)t->is_atomic<<2 | (unsigned)t->is_restrict<<3;}
+static bool compatible(Type *a,Type *b){return fe_types_compatible(a,b,true);}
+Expr *p_convert(Expr *e,Type *t){if(e->type==t)return e;return mk(X_CAST,t,e->loc,e,NULL);}
+bool p_nested_designator(const Expr *e){
+    return e->kind==X_VAR&&e->var->kind==V_FUNCTION&&e->var->lexical_owner;
+}
+/* An incomplete object's location and type can be used without its value.
+   For example, &*p and typeof(*p) remain valid for a forward-declared tag. */
+void p_require_complete_value(const Expr *e){
+    if(p_nested_designator(e))
+        fe_semantic_error(e->loc,"nested function '%s' can only be called directly",e->var->name);
+    Type *t=e->type;
+    if(!t->incomplete||t->kind==TY_ARRAY||t->kind==TY_VOID||!lv(e))return;
+    if(t->tag_name){
+        const char *tag=t->kind==TY_STRUCT?"struct":t->kind==TY_UNION?"union":"enum";
+        fe_semantic_error(e->loc,"incomplete type '%s %s' where a complete type is required",tag,t->tag_name);
+    }else fe_semantic_error(e->loc,"incomplete type where a complete type is required");
+}
+/* Preserve storage provenance through direct member access, but stop at
+   a dereference: a pointer loaded from the literal can name other storage. */
+static bool register_compound_object(const Expr *e){
+    while(e->kind==X_FIELD)e=e->a;
+    return e->register_compound;
+}
+static Expr *decay(Expr *e){
+    if(e->type->kind==TY_ARRAY){
+        if(register_compound_object(e))
+            fe_semantic_error(e->loc,"address of register compound literal requested");
+        return p_convert(e,fe_ptr(e->type->base));
+    }
+    if(e->type->kind==TY_FN)return p_convert(e,fe_ptr(e->type));
+    return e;
+}
+Expr *p_value(Expr *e){
+    p_require_complete_value(e);
+    return decay(e);
+}
+/* These operators produce values of the bit-field's range, not new
+   full-width integer objects. Preserve that provenance at the promotion
+   boundary without making their result an addressable bit-field. */
+static unsigned promotion_field_width(const Expr *e){
+    for(;e;){
+        switch(e->kind){
+        case X_FIELD:return e->field?e->field->bit_width:0;
+        case X_ASSIGN:case X_PREINC:case X_PREDEC:e=e->a;break;
+        case X_COMMA:e=e->b;break;
+        default:return 0;
+        }
+    }
+    return 0;
+}
+static Expr *promote(Expr *e){
+    Type *t=e->type;
+    unsigned width=promotion_field_width(e);
+    Type *base=t->kind==TY_ENUM&&t->base?t->base:t;
+    /* A conventional field's width, not its storage container, determines
+       whether int can represent all its values. _BitInt is exempt. */
+    if(base->kind==TY_INT&&base->rank&&width&&width<=32)
+        return p_convert(e,base->uns&&width==32?fe_integer(32,true,3):sint());
+    return (fe_is_bool(t) || (fe_is_integer(t)&&t->rank&&t->rank<3))?p_convert(e,sint()):e;
+}
+static bool nullvalue(Expr *e){
+    if(e->type->kind==TY_NULLPTR)return true;
+    if(e->kind==X_CAST && ptr(e->type) && e->type->base->kind==TY_VOID&&!qual(e->type->base))e=e->a;
+    return fe_is_integer(e->type)&&p_is_ice(e)&&const_value(NULL,e)==0;
+}
+static void modifiable(Expr *e){
+    if(e->kind==X_VAR && e->var->kind==V_GLOBAL_RSP)
+        fe_error(e->loc,"cannot assign to the reserved stack register from C");
+    if(!lv(e)||e->type->incomplete||e->type->kind==TY_ARRAY||e->type->kind==TY_FN||e->type->kind==TY_VOID)
+        fe_error(e->loc,"expected a modifiable lvalue");
+    if(e->type->is_const)fe_semantic_error(e->loc,"assignment of read-only location; expected a modifiable lvalue");
+}
+/* C23 arrays have their element's cv-qualification, even through multiple
+   dimensions. A pointer element is a boundary: int ** and const int ** do
+   not become assignment-compatible by stripping nested qualification. */
+static unsigned array_cv(Type *t){
+    unsigned q=0;
+    while(t->kind==TY_ARRAY){q|=qual(t)&11u;t=t->base;}
+    return q|(qual(t)&11u);
+}
+static unsigned target_qual(Type *t,bool array_quals){
+    return array_quals&&t->kind==TY_ARRAY?array_cv(t):qual(t);
+}
+static bool array_assignable(Type *a,Type *b){
+    while(a->kind==TY_ARRAY&&b->kind==TY_ARRAY){
+        if(!a->incomplete&&!b->incomplete&&!fe_vla_dimension(a)&&!fe_vla_dimension(b)&&a->count!=b->count)return false;
+        a=a->base;b=b->base;
+    }
+    return a->kind!=TY_ARRAY&&b->kind!=TY_ARRAY&&a->is_atomic==b->is_atomic&&compatible(a,b);
+}
+static Expr *complex_from_real(Expr *e,Type *t){
+    Expr *zero=mk(X_FLOAT,t->base,e->loc,NULL,NULL);
+    return mk(X_COMPLEX_VALUE,t,e->loc,p_convert(e,t->base),zero);
+}
+static Expr *complex_convert(Expr *e,Type *t){
+    if(e->type->base->bits!=t->base->bits&&(e->type->is_atomic||t->is_atomic))
+        fe_error(e->loc,"native atomic complex precision conversion is not implemented");
+    return mk(X_CAST,t,e->loc,e,NULL);
+}
+static Expr *assign_context(Parser *p,Expr *e,Type *t,const char *action){
+    e=p_value(e); Type *s=e->type;
+    if(t->kind==TY_COMPLEX&&arith(s))return complex_from_real(e,t);
+    if(t->kind==TY_COMPLEX&&s->kind==TY_COMPLEX)return complex_convert(e,t);
+    if((arith(t)&&arith(s))||(fe_is_bool(t) && fe_has_truth(s))||compatible(t,s))return p_convert(e,t);
+    if(ptr(t)&&nullvalue(e))return p_convert(e,t);
+    if(ptr(t)&&ptr(s)){
+        Type *dst=t->base,*src=s->base;
+        bool arrays=p&&p->options&&(p->options->c23||p->options->gnu);
+        bool through_array=arrays&&dst->kind==TY_ARRAY&&src->kind==TY_ARRAY&&array_assignable(dst,src);
+        unsigned discarded=target_qual(src,arrays)&~target_qual(dst,arrays);
+        if(compatible(dst,src)||through_array||dst->kind==TY_VOID||src->kind==TY_VOID){
+            if(through_array&&array_cv(dst)!=array_cv(src))
+                p_c11_compat(p,e->loc,"pointers to arrays with different qualifiers before C23");
+            if(discarded){
+                const char *q=discarded==1?"'const' qualifier":discarded==2?"'volatile' qualifier":"qualifiers";
+                const char *option=arrays&&(dst->kind==TY_ARRAY||src->kind==TY_ARRAY)?
+                    "-Wdiscarded-array-qualifiers":"-Wdiscarded-qualifiers";
+                if(p&&p->options&&(p->options->pedantic_errors||(p->options->werror&&!p->options->quiet)))
+                    fe_semantic_error(e->loc,"%s discards %s from pointer target type [%s]",action,q,option);
+                else fe_warn(e->loc,"%s discards %s from pointer target type [%s]",action,q,option);
+                return p_convert(e,t);
+            }
+            if(arrays&&dst->kind==TY_ARRAY&&src->kind==TY_VOID&&(qual(src)&~qual(dst)))
+                p_c11_compat(p,e->loc,"array with qualifier on the element is not qualified before C23");
+            return p_convert(e,t);
+        }
+    }
+    if(t->kind==TY_NULLPTR && nullvalue(e))return p_convert(e,t);
+    if(t->kind==TY_NULLPTR||s->kind==TY_NULLPTR){
+        fe_semantic_error(e->loc,"incompatible types in %s involving nullptr_t",action);
+        return p_convert(e,t);
+    }
+    if(ptr(t)&&ptr(s)&&t->base->kind==TY_FN&&s->base->kind==TY_FN&&t->base->ms_abi!=s->base->ms_abi)
+        fe_error(e->loc,"implicit conversion between different function calling conventions");
+    if(p&&p->options&&p->options->c23&&ptr(t)&&ptr(s)&&t->base->kind==TY_ENUM&&s->base->kind==TY_ENUM){
+        fe_semantic_error(e->loc,"%s from incompatible pointer type",action);
+        return p_convert(e,t);
+    }
+    /* GNU modes diagnose incompatible pointer conversions but continue.
+       This matters for byte-buffer APIs whose callers use unsigned char *. */
+    if(p&&p->options&&p->options->gnu && ((ptr(t)&&(ptr(s)||fe_is_integer(s)))||(fe_is_integer(t)&&ptr(s)))){
+        fe_warn(e->loc,"incompatible pointer conversion");return p_convert(e,t);
+    }
+    fe_error(e->loc,"incompatible assignment");
+}
+static Expr *assign_in(Parser *p,Expr *e,Type *t){return assign_context(p,e,t,"assignment");}
+Expr *p_assign_value(Parser *p,Expr *e,Type *t){return assign_context(p,e,t,"return");}
+static unsigned digit(char ch){if(ch>='0'&&ch<='9')return (unsigned)(ch-'0'); if(ch>='A'&&ch<='F')return (unsigned)(ch-'A'+10); if(ch>='a'&&ch<='f')return (unsigned)(ch-'a'+10);return 16;}
+/* A preprocessing number is deliberately broader than a C constant
+   (6.4.8 vs. 6.4.4). Check full digit runs before discarding separators. */
+static const char *number_digits(const char *s,unsigned base,bool separators,Tok t,bool *have){
+    *have=false;
+    while(digit(*s)<base){
+        *have=true;++s;
+        if(*s=='\''){
+            if(!separators || digit(s[1])>=base)
+                fe_error(t.loc,"invalid digit separator in '%s'",t.text);
+            ++s;
+        }
+    }
+    if(*s=='\'')fe_error(t.loc,"invalid digit separator in '%s'",t.text);
+    return s;
+}
+static bool imaginary_suffix(char c){return c=='i'||c=='I'||c=='j'||c=='J';}
+/* Diagnose only after recognizing a well-formed floating suffix. Integer
+   imaginary constants are a separate GNU extension, not a C2Y spelling. */
+static void floating_imaginary_extension(Parser *p,SrcLoc at){
+    const FeOptions *o=p->options;
+    if(!o||o->quiet||p->extension_expression)return;
+    bool pedantic=!o->c2y&&(o->warn_pedantic||o->pedantic_errors);
+    if(!pedantic&&o->warn_c23_c2y<=0)return;
+    const char *m=pedantic?"imaginary constants are a C2Y feature or GCC extension [-Wpedantic]":
+                          "imaginary constants are a C2Y feature [-Wc23-c2y-compat]";
+    if((pedantic&&o->pedantic_errors)||o->werror)fe_semantic_error(at,"%s",m);
+    else fe_warn(at,"%s",m);
+}
+static Expr *number(Parser *p,Tok t){
+    const char *s=t.text;
+    bool c23=!p->options||p->options->c23,gnu=p->options&&p->options->gnu;
+    bool hex=s[0]=='0'&&(s[1]=='x'||s[1]=='X');
+    bool bin=s[0]=='0'&&(s[1]=='b'||s[1]=='B');
+    bool oct=s[0]=='0'&&(s[1]=='o'||s[1]=='O');
+    if(oct&&!p->extension_expression)fe_octal_prefix(p->options,t.loc);
+    if(oct&&strchr(s,'.')){
+        fe_semantic_error(t.loc,"invalid prefix on floating constant '%s'",s);
+        return integer(t.loc,sint(),0);
+    }
+    bool fp=!bin && !oct && (strchr(s,'.')||strpbrk(s,hex?"pP":"eE"));
+    if(fp){
+        unsigned base=hex?16:10,bits=64;bool first,last=false;
+        const char *after=number_digits(s+(hex?2:0),base,c23,t,&first);
+        if(*after=='.')after=number_digits(after+1,base,c23,t,&last);
+        if(!first&&!last)fe_error(t.loc,"floating constant requires significand digits");
+        if(*after && strchr(hex?"pP":"eE",*after)){
+            bool exponent;
+            ++after;if(*after=='+'||*after=='-')++after;
+            after=number_digits(after,10,c23,t,&exponent);
+            if(!exponent)fe_error(t.loc,"floating constant requires exponent digits");
+        }else if(hex)fe_error(t.loc,"hexadecimal floating constant requires a binary exponent");
+        const char *end_number=after;unsigned family=0;
+        bool imaginary=imaginary_suffix(*after);
+        if(imaginary)++after;
+        if(*after=='f'||*after=='F'){
+            bits=32;++after;
+            if(!strncmp(after,"32",2)){
+                after+=2;family=32;
+                if(*after=='x'||*after=='X'){++after;family=33;bits=64;}
+            }else if(!strncmp(after,"64",2)){
+                after+=2;family=64;bits=64;
+                if(*after=='x'||*after=='X'){++after;family=65;bits=80;}
+            }
+        }else if(*after=='l'||*after=='L'){bits=80;++after;}
+        if(!imaginary&&imaginary_suffix(*after)){imaginary=true;++after;}
+        if(*after)fe_error(t.loc,"invalid floating suffix in '%s'",t.text);
+        if(imaginary)floating_imaginary_extension(p,t.loc);
+        if(family&&!p->extension_expression)fe_floatn_compat(p->options,t.loc,NULL);
+        char *clean=fe_alloc((size_t)(end_number-s)+1);size_t n=0;
+        for(;s<end_number;++s)if(*s!='\'')clean[n++]=*s;
+        clean[n]=0;
+        /* Convert directly to the chosen precision instead of double rounding
+           a decimal token through the host's extended value representation. */
+        long double v=bits==32?(long double)strtof(clean,NULL):
+                      bits==64?(long double)strtod(clean,NULL):strtold(clean,NULL);
+        Type *component=fe_basic(TY_FLOAT,bits);component->float_family=family;
+        Expr *e=mk(X_FLOAT,component,t.loc,NULL,NULL);e->real=v;
+        if(!imaginary)return e;
+        Expr *zero=mk(X_FLOAT,component,t.loc,NULL,NULL);
+        return mk(X_COMPLEX_VALUE,fe_complex(component),t.loc,zero,e);
+    }
+    if(bin&&!c23&&!gnu)fe_error(t.loc,"binary integer constant requires C23 or GNU mode");
+    if(bin)p_c11_compat(p,t.loc,"binary constants are a C23 feature");
+    unsigned radix=hex?16:bin?2:*s=='0'?8:10;
+    const char *start=s+(hex||bin||oct?2:0);bool any;
+    const char *q=number_digits(start,radix,c23,t,&any);
+    if(oct&&(*q=='8'||*q=='9')){
+        fe_semantic_error(t.loc,"invalid digit in octal constant '%s'",s);
+        return integer(t.loc,sint(),0);
+    }
+    if(oct&&!any){
+        fe_semantic_error(t.loc,"invalid suffix on integer constant '%s'",s);
+        return integer(t.loc,sint(),0);
+    }
+    if(!any)fe_error(t.loc,"invalid integer literal '%s'",t.text);
+    FoldWord v=0;
+    for(const char *d=start;d<q;d++)if(*d!='\''){
+        unsigned a=digit(*d);
+        /* A radix of at most 16 can add at most four significant bits. */
+        if((v>>124) && v>((~(FoldWord)0)-a)/radix)fe_error(t.loc,"integer literal exceeds 128 bits");
+        v=v*radix+a;
+    }
+    bool u=*q=='u'||*q=='U',wb=false;unsigned l=0;
+    if(u)++q;
+    if(!strncmp(q,"wb",2)||!strncmp(q,"WB",2)){
+        if(!p->extension_expression)
+            fe_c23_extension(p->options,t.loc,"literal 'wb' suffixes");
+        wb=true;q+=2;
+    }else if(*q=='l'||*q=='L'){
+        char c=*q++;l=1;if(*q==c){++l;++q;}
+    }
+    if(!u&&(*q=='u'||*q=='U')){u=true;++q;}
+    if(oct&&*q){
+        fe_semantic_error(t.loc,"invalid suffix on integer constant '%s'",s);
+        return integer(t.loc,sint(),0);
+    }
+    if(*q)fe_error(t.loc,"invalid integer suffix or digit in '%s'",t.text);
+    if(wb){
+        unsigned bits=1;for(FoldWord n=v;n>1;n>>=1)bits++;
+        bits+=!u; if(bits>128)fe_error(t.loc,"literal exceeds supported _BitInt width");
+        return integer_wide(t.loc,fe_integer(bits,u,0),v);
+    }
+    if(v>UINT64_MAX)fe_error(t.loc,"integer literal exceeds standard integer range");
+    for(unsigned rank=3+l;rank<=5;rank++){
+        unsigned bits=rank==3?32:64;uint64_t sm=bits==32?INT32_MAX:INT64_MAX;
+        if(!u && v<=sm)return integer(t.loc,fe_integer(bits,false,rank),v);
+        if((u||radix!=10)&&(bits==64||v<=UINT32_MAX))return integer(t.loc,fe_integer(bits,true,rank),v);
+    }
+    fe_error(t.loc,"decimal literal has no representable integer type");
+}
+static uint32_t escape(const char **pp,SrcLoc at){
+    const char *q=*pp; unsigned c=(unsigned char)*q++; if(c!='\\'){*pp=q;return c;}
+    c=(unsigned char)*q++;uint32_t val=0;
+    switch(c){
+    case 'a':val=7;break;case 'b':val=8;break;case 't':val=9;break;case 'n':val=10;break;case 'v':val=11;break;case 'f':val=12;break;case 'r':val=13;break;
+    case '\\':case '\'':case '"':case '?':val=c;break;case 'e':val=27;break;
+    case 'x':
+        if(digit(*q)==16)fe_error(at,"empty hexadecimal escape");
+        while(digit(*q)<16){unsigned d=digit(*q++);
+            if(val>(UINT32_MAX-d)/16)fe_error(at,"hexadecimal escape is out of range");
+            val=16*val+d;
+        }
+        break;
+    case 'u':case 'U':for(unsigned i=0;i<(c=='u'?4u:8u);i++){if(digit(*q)==16)fe_error(at,"invalid universal character");val=16*val+digit(*q++);}break;
+    default:if(c<'0'||c>'7')fe_error(at,"unknown escape sequence"); val=c-'0';for(int i=1;i<3&&*q>='0'&&*q<='7';i++)val=8*val+(unsigned)(*q++-'0');
+    }
+    *pp=q;return val;
+}
+static void putbyte(unsigned char **buf,size_t *len,size_t *cap,unsigned val){
+    if(*len+1>=*cap){*cap*=2;*buf=realloc(*buf,*cap);if(!*buf)abort();}
+    (*buf)[(*len)++]=(unsigned char)val;
+}
+static void utf8(unsigned char **buf,size_t *len,size_t *cap,uint32_t x){
+    unsigned n=x<128?1:x<2048?2:x<65536?3:4;
+    if(n==1){putbyte(buf,len,cap,x);return;}
+    putbyte(buf,len,cap,((0xffu<<(8-n))&255u)|(x>>(6*(n-1))));
+    while(--n)putbyte(buf,len,cap,128|((x>>(6*(n-1)))&63));
+}
+static unsigned encoding(Tok t,char delim){
+    const char *q=strchr(t.text,delim);if(!q)fe_error(t.loc,"bad literal spelling");
+    return q==t.text?0:q-t.text==2?8:*t.text=='L'?1:*t.text=='u'?16:32;
+}
+static uint32_t source_char(const char **pp,SrcLoc at){
+    const unsigned char *p=(const unsigned char *)*pp;unsigned c=*p++,need;
+    if(c<128){*pp=(const char *)p;return c;}
+    if(c>=0xc2&&c<=0xdf){need=1;c&=31;}
+    else if(c>=0xe0&&c<=0xef){need=2;c&=15;}
+    else if(c>=0xf0&&c<=0xf4){need=3;c&=7;}
+    else fe_error(at,"invalid UTF-8 literal");
+    unsigned min=need==1?128:need==2?2048:65536;
+    while(need--){unsigned b=*p++;if((b&0xc0)!=0x80)fe_error(at,"invalid UTF-8 continuation");c=(c<<6)|(b&63);}
+    if(c<min||c>0x10ffff||(c>=0xd800&&c<=0xdfff))fe_error(at,"invalid UTF-8 scalar");
+    *pp=(const char *)p;return c;
+}
+static Expr *literal(Parser *p,Tok t){
+    bool str=t.kind==T_STRING; char delim=str?'"':'\'';size_t cap=32,len=0;unsigned char *buf=malloc(cap);
+    if(!buf)abort();
+    SrcLoc start=t.loc;unsigned enc=encoding(t,delim);
+    /* Concatenation determines the encoding for all components, even an
+       ordinary string preceding its first wide neighbor. */
+    bool invalid_concat=false;
+    for(size_t i=p->pos;str && i<p->len && p->toks[i].kind==T_STRING;i++){
+        unsigned next=encoding(p->toks[i],delim);
+        if(next&&enc&&next!=enc){
+            if(!invalid_concat)
+                fe_semantic_error(p->toks[i].loc,"unsupported non-standard concatenation of string literals with different encodings");
+            invalid_concat=true;
+        }else if(next)enc=next;
+    }
+    Type *elem=enc==1?fe_wchar(p->options):enc==16?fe_integer(16,true,2):enc==32?fe_integer(32,true,3):
+        enc==8 && p->options && p->options->c23?fe_integer(8,true,1):fe_char(p->options&&p->options->plain_char_unsigned);
+    if(invalid_concat){
+        /* Consume the malformed sequence once. A typed empty recovery node
+           lets parsing continue, but the error prevents all codegen. */
+        while(p_peek(p).kind==T_STRING)p_next(p);
+        memset(buf,0,elem->size);
+        Expr *e=mk(X_STRING,array(elem,1),start,NULL,NULL);
+        e->bytes=(const char *)buf;e->len=elem->size;return e;
+    }
+    unsigned unit=elem->size;uint64_t v=0;
+    bool utf8_char=!str&&enc==8;
+    for(;;){
+        const char *q=strchr(t.text,delim)+1;
+        while(*q&&*q!=delim){
+            const char *spelling=q;
+            bool slash=*q=='\\',ucn=slash&&(q[1]=='u'||q[1]=='U');
+            uint32_t x=slash?escape(&q,t.loc):source_char(&q,t.loc);
+            bool unicode=ucn||!slash;
+            if(unicode&&(x>0x10ffff||(x>=0xd800&&x<=0xdfff))){
+                if(!utf8_char)fe_error(t.loc,"invalid Unicode scalar");
+                fe_semantic_error(t.loc,"invalid Unicode scalar in character literal");
+                free(buf);return integer(start,elem,0);
+            }
+            if(unit==1 && unicode){
+                if(utf8_char&&x>127){
+                    fe_semantic_error(t.loc,"character not encodable in a single code unit");
+                    free(buf);return integer(start,elem,0);
+                }
+                size_t old=len;utf8(&buf,&len,&cap,x);
+                for(size_t k=old;k<len;k++)v=(v<<8)|buf[k];
+            }else{
+                if(unit==1&&x>255){
+                    if(!utf8_char)fe_error(t.loc,"escape out of range for byte literal");
+                    fe_semantic_error(t.loc,"%s escape sequence out of range",spelling[1]=='x'?"hex":"octal");
+                    free(buf);return integer(start,elem,0);
+                }
+                if(unit==2 && x>65535){if(!str||!unicode)fe_error(t.loc,"character does not fit one UTF-16 code unit");x-=0x10000;
+                    unsigned hi=0xd800+(x>>10);putbyte(&buf,&len,&cap,hi);putbyte(&buf,&len,&cap,hi>>8);x=0xdc00+(x&1023);}
+                for(unsigned j=0;j<unit;j++)putbyte(&buf,&len,&cap,x>>(j*8));
+                v=unit==1?(v<<8)|(unsigned char)x:x;
+            }
+        }
+        if(!*q)fe_error(t.loc,"unterminated literal");
+        if(!str||p_peek(p).kind!=T_STRING)break;
+        t=p_next(p);
+    }
+    if(!str){free(buf);
+        if(!len){
+            fe_semantic_error(start,"empty character constant");
+            return integer(start,enc?elem:sint(),0);
+        }
+        if(enc && len!=unit){
+            if(!utf8_char)fe_error(start,"prefixed character literal must have one code unit");
+            fe_semantic_error(start,"multi-character literal cannot have an encoding prefix");
+            return integer(start,elem,0);
+        }
+        /* Ordinary single-byte constants have type int, with the value
+           obtained from plain char in this target's execution encoding. */
+        if(!enc && len==1 && !elem->uns && (v&128))v|=~UINT64_C(255);
+        return integer(start,enc?elem:sint(),v);}
+    for(unsigned j=0;j<unit;j++)putbyte(&buf,&len,&cap,0);
+    Expr *e=mk(X_STRING,array(elem,len/unit),start,NULL,NULL);e->bytes=(const char*)buf;e->len=len;return e;
+}
+static Expr *cast(Parser *p);
+static Expr *conditional(Parser *p);
+/* Builtins taking types cannot be parsed as ordinary call arguments. */
+/* ISO C2Y introduces type control and allows incomplete/function
+   associations. Before C2Y GCC accepts these as extensions; compatibility
+   flags may independently enable or suppress their diagnostics. */
+static void generic_c2y(Parser *p,SrcLoc at,const char *feature){
+    const FeOptions *o=p->options;
+    if(!o||p->extension_expression||o->warn_c23_c2y<0)return;
+    const char *group=o->warn_c23_c2y>0?"-Wc23-c2y-compat":"-Wpedantic";
+    if(!o->c2y&&o->pedantic_errors)
+        fe_semantic_error(at,"ISO C does not support %s before C2Y [%s]",feature,group);
+    else if(o->warn_c23_c2y>0||(!o->c2y&&o->warn_pedantic)){
+        if(o->werror&&!o->quiet)
+            fe_semantic_error(at,"ISO C does not support %s before C2Y [%s]",feature,group);
+        else fe_warn(at,"ISO C does not support %s before C2Y [%s]",feature,group);
+    }
+}
+static Expr *generic(Parser *p,Tok op){
+    p_expect(p,"(");bool type_control=p_is_type(p);Type *control;
+    if(type_control){
+        SrcLoc at=p_peek(p).loc;
+        generic_c2y(p,at,"use of type name as '_Generic' controlling operand");
+        control=p_typename(p);
+        if(p_is_vm(control))fe_error(at,"variable length type in '_Generic' controlling operand");
+    }else{
+        /* Generic selection uses the converted type but never requires the
+           value of its controlling expression, even with an incomplete tag. */
+        control=decay(p_assignment(p))->type;
+    }
+    p_expect(p,",");
+    Expr *hit=NULL,*fallback=NULL;Type **seen=NULL;size_t n=0;
+    do{
+        Type *key=NULL;
+        if(!p_accept(p,"default")){
+            SrcLoc at=p_peek(p).loc;
+            key=p_typename(p);
+            if(p_is_vm(key))fe_error(at,"'_Generic' association has variable length type");
+            if(key->kind==TY_FN)
+                generic_c2y(p,at,"'_Generic' association with function type");
+            else if(key->kind==TY_VOID||key->incomplete)
+                generic_c2y(p,at,"'_Generic' association with incomplete type");
+            for(size_t i=0;i<n;i++)if(fe_types_compatible(key,seen[i],false))fe_error(op.loc,"duplicate compatible generic association");
+            Type **tmp=realloc(seen,(n+1)*sizeof(*seen));if(!tmp)abort();seen=tmp;seen[n++]=key;
+        }else if(fallback)fe_error(op.loc,"duplicate default generic association");
+        p_expect(p,":");Expr *arm=p_assignment(p);
+        if(!key)fallback=arm;
+        else if(type_control?fe_types_compatible(key,control,false):!qual(key)&&compatible(key,control))hit=arm;
+    }while(p_accept(p,","));
+    p_expect(p,")");free(seen);if(!hit&&!fallback)fe_error(op.loc,"no matching generic association");
+    return hit?hit:fallback;
+}
+static bool constant_form(Expr *e){
+    switch(e->kind){
+    case X_INT:case X_FLOAT:case X_STRING:return true;
+    case X_CAST:case X_BNOT:case X_NOT:case X_NEG:return constant_form(e->a);
+    case X_COND:return constant_form(e->a)&&constant_form(e->b)&&constant_form(e->c);
+    default:return e->kind>=X_ADD&&e->kind<=X_LOR&&constant_form(e->a)&&constant_form(e->b);
+    }
+}
+/* This is a GCC builtin fold, not an integer constant expression rule.
+   In particular a volatile/atomic read or call must not disappear merely
+   because another operand would make the numerical result independent. */
+static bool probe_pure(Expr *e){
+    if(e->type->is_volatile||e->type->is_atomic)return false;
+    switch(e->kind){
+    case X_INT:case X_FLOAT:case X_STRING:case X_VAR:return true;
+    case X_CAST:case X_NOT:case X_BNOT:return probe_pure(e->a);
+    case X_LAND:case X_LOR:case X_AND:case X_OR:case X_XOR:
+        return probe_pure(e->a)&&probe_pure(e->b);
+    default:return false;
+    }
+}
+enum { PROBE_UNKNOWN=-1,PROBE_ZERO,PROBE_NONZERO };
+static int probe_truth(Expr *e){
+    if(!fe_is_integer(e->type))return PROBE_UNKNOWN;
+    switch(e->kind){
+    case X_INT: {
+        uint64_t lo,hi;p_const_words(NULL,e,&lo,&hi);
+        return (lo||hi)?PROBE_NONZERO:PROBE_ZERO;
+    }
+    case X_CAST:
+        if(probe_truth(e->a)==PROBE_ZERO)return PROBE_ZERO;
+        return PROBE_UNKNOWN;
+    case X_NOT:{
+        int a=probe_truth(e->a);return a==PROBE_UNKNOWN?a:!a;
+    }
+    case X_LAND:case X_LOR:{
+        int stop=e->kind==X_LAND?PROBE_ZERO:PROBE_NONZERO;
+        int a=probe_truth(e->a);
+        if(a==stop)return stop; /* An unevaluated arm may have effects. */
+        int b=probe_truth(e->b);
+        if(a!=PROBE_UNKNOWN&&(b!=PROBE_UNKNOWN))return b;
+        if(b==stop&&probe_pure(e->a))return stop;
+        return PROBE_UNKNOWN;
+    }
+    case X_MUL:case X_AND:
+        if((probe_truth(e->a)==PROBE_ZERO&&probe_pure(e->b))||
+           (probe_truth(e->b)==PROBE_ZERO&&probe_pure(e->a)))return PROBE_ZERO;
+        return PROBE_UNKNOWN;
+    case X_COND:{
+        int predicate=probe_truth(e->a);
+        return predicate==PROBE_UNKNOWN?predicate:probe_truth(predicate?e->b:e->c);
+    }
+    default:return PROBE_UNKNOWN;
+    }
+}
+static bool builtin_constant_form(Expr *e){
+    /* A constant mask or comparison can select the constant arm even when
+       the unselected arm calls a function.  Use the checked evaluator, not
+       the diagnostic ICE path: this builtin never evaluates its operand. */
+    bool truth;
+    if(constant_form(e)||p_try_integer_truth(e,&truth)||probe_truth(e)!=PROBE_UNKNOWN)return true;
+    if(e->kind==X_COND){
+        int predicate=probe_truth(e->a);
+        if(predicate!=PROBE_UNKNOWN)return builtin_constant_form(predicate?e->b:e->c);
+    }
+    return false;
+}
+/* Keep the order operands in the AST even when AIR strengthens a legal
+   operation to sequential consistency: their side effects still happen. */
+static Expr *atomic_builtin(Parser *p,Tok op,const char *name,bool gnu_fetch){
+    if(!strcmp(name,"is_lock_free")){
+        p_expect(p,"(");Expr *arg=p_value(p_assignment(p));p_expect(p,")");
+        if(!ptr(arg->type)||!arg->type->base->is_atomic)
+            fe_error(op.loc,"operation requires pointer to atomic object");
+        Type *t=arg->type->base;
+        bool lock_free=(fe_is_integer(t)||ptr(t)) && t->align>=t->size &&
+            (t->size==1||t->size==2||t->size==4||t->size==8) &&
+            (t->kind!=TY_INT||t->bits==8*t->size);
+        Type *b=fe_basic(TY_BOOL,1);
+        return mk(X_COMMA,b,op.loc,arg,integer(op.loc,b,lock_free));
+    }
+    bool fence=!strcmp(name,"thread_fence")||!strcmp(name,"signal_fence");
+    bool load=!strcmp(name,"load"),store=!strcmp(name,"store"),ex=!strcmp(name,"exchange"),cmp=!strcmp(name,"compare_exchange");
+    bool fetch=!strcmp(name,"fetch_add")||!strcmp(name,"fetch_sub")||!strcmp(name,"fetch_and")||!strcmp(name,"fetch_or")||!strcmp(name,"fetch_xor");
+    if((gnu_fetch&&!fetch)||(!fence&&!load&&!store&&!ex&&!cmp&&!fetch))return NULL;
+    unsigned n=fence?1:load?2:cmp?5:3;
+    Expr *args[5]={0};p_expect(p,"(");for(unsigned i=0;i<n;i++){if(i)p_expect(p,",");args[i]=p_value(p_assignment(p));}p_expect(p,")");
+    Type *r=fe_basic(TY_VOID,0);
+    if(!fence){
+        Type *pt=args[0]->type;
+        if(!ptr(pt)||(!gnu_fetch&&!pt->base->is_atomic))fe_error(op.loc,"operation requires pointer to atomic object");
+        Type *obj=pt->base;
+        if(!load && obj->is_const)fe_error(op.loc,"atomic object is read-only");
+        bool floating=(load||store||ex)&&obj->kind==TY_FLOAT&&(obj->bits==32||obj->bits==64);
+        if(!(fe_is_integer(obj)||ptr(obj)||floating) || (obj->size!=1&&obj->size!=2&&obj->size!=4&&obj->size!=8) ||
+           (!gnu_fetch&&obj->kind==TY_INT&&obj->bits!=8*obj->size))
+            fe_error(op.loc,"unsupported atomic scalar type");
+        if(gnu_fetch&&(!fe_is_integer(obj)||obj->kind==TY_BOOL||obj->align<obj->size))
+            fe_error(op.loc,"GNU atomic fetch requires naturally aligned integer storage");
+        Type *base=fe_alloc(sizeof(*base));*base=*obj;base->is_atomic=base->is_volatile=base->is_const=false;
+        bool address_fetch=fetch&&ptr(base)&&(!strcmp(name,"fetch_add")||!strcmp(name,"fetch_sub"));
+        if(fetch&&!address_fetch&&(!fe_is_integer(base)||base->kind==TY_BOOL))
+            fe_error(op.loc,"atomic fetch requires an integer object or pointer for add/sub");
+        if(address_fetch&&(!base->base->size||!fe_is_integer(args[1]->type)))
+            fe_error(op.loc,"atomic pointer fetch requires a complete pointed-to object and integer operand");
+        if(cmp){
+            Type *exp=args[1]->type;
+            if(!ptr(exp)||exp->base->is_const||exp->base->is_atomic||!compatible(exp->base,base))
+                fe_error(args[1]->loc,"compare-exchange expected operand must point to a compatible writable non-atomic value");
+            args[2]=assign_in(p,args[2],base);r=fe_basic(TY_BOOL,1);
+        }else{if(!load&&!address_fetch)args[1]=assign_in(p,args[1],base);if(!store)r=base;}
+    }
+    for(unsigned i=n-(cmp?2:1);i<n;i++){
+        if(!fe_is_integer(args[i]->type))fe_error(args[i]->loc,"atomic memory order must be integer");
+        if(gnu_fetch&&p_is_ice(args[i])&&p_const(p,args[i])>5)
+            fe_error(args[i]->loc,"GNU atomic memory order must be in [0, 5]");
+        args[i]=p_convert(args[i],sint());
+    }
+    for(unsigned i=1;i<n;i++)args[i-1]->next=args[i];
+    Expr *e=mk(X_ATOMIC,r,op.loc,args[0],NULL);e->bytes=name;e->integer=gnu_fetch;return e;
+}
+#include "expr_bit_intrinsics.inc"
+#include "expr_overflow.inc"
+#include "expr_memory.inc"
+static Expr *object_size_builtin(Parser *,Tok);
+static Expr *cursor_operand(Parser *p){
+    Expr *e=p_value(p_assignment(p));Type *t=fe_builtin_va_list();
+    if(e->type->kind!=TY_PTR || !fe_types_compatible(e->type->base,t->base,true))
+        fe_error(e->loc,"expected a SysV va_list cursor");
+    return e;
+}
+/* C23 does not evaluate the optional va_start tail. It can contain
+   preprocessing tokens that are not even a valid C expression. */
+static void c23_va_start_tail(Parser *p,Tok t){
+    bool warn=!p->options||!p->options->no_warn_varargs;
+    Tok first=p_peek(p);
+    if(first.kind==T_IDENT){
+        p_next(p);
+        if(fe_eq(p_peek(p),")")){
+            if(!warn)return;
+            Var *last=p->function->definition_type->params;
+            while(last&&last->next)last=last->next;
+            if(!last||p_lookup(p,first.text)!=last)
+                fe_warn(t.loc,"optional second parameter of 'va_start' not last named argument [-Wvarargs]");
+            else if(last->parameter_register)
+                fe_warn(t.loc,"undefined behavior when second parameter of 'va_start' is declared with 'register' storage [-Wvarargs]");
+            return;
+        }
+    }
+    unsigned depth=0;
+    for(;;){
+        Tok v=p_peek(p);
+        if(v.kind==T_EOF)fe_error(t.loc,"unterminated va_start argument list");
+        if(fe_eq(v,")")){if(!depth)break;--depth;}
+        else if(fe_eq(v,"("))++depth;
+        p_next(p);
+    }
+    if(warn)fe_warn(t.loc,"'va_start' macro used with additional arguments other than identifier of the last named argument [-Wvarargs]");
+}
+static Expr *va_builtin(Parser *p,Tok t,ExprKind k) {
+    p_expect(p,"(");
+    bool c23_start=fe_eq(t,"__builtin_c23_va_start");
+    if(c23_start&&fe_eq(p_peek(p),")"))fe_error(t.loc,"expected expression before ')' token");
+    Expr *a=cursor_operand(p),*b=NULL;
+    Type *result=fe_basic(TY_VOID,0);
+    if(k==X_VA_START){
+        if(!p->function || !p->function->type->vararg)
+            fe_error(t.loc,"va_start is allowed only in variadic functions");
+        if(p_accept(p,",")){
+            if(c23_start)c23_va_start_tail(p,t);
+            else (void)p_assignment(p); /* No evaluation of the last formal. */
+        }else if(!(p->options&&p->options->c23)&&!c23_start)
+            fe_error(t.loc,"legacy va_start requires the last named parameter");
+    }else if(k==X_VA_COPY){p_expect(p,",");b=cursor_operand(p);}
+    else if(k==X_VA_ARG){
+        p_expect(p,",");result=p_typename(p);
+        if(result->incomplete||result->kind==TY_VOID||result->kind==TY_FN||result->kind==TY_ARRAY)
+            fe_error(t.loc,"va_arg requires a complete, non-array object type");
+    }
+    p_expect(p,")");return mk(k,result,t.loc,a,b);
+}
+static Expr *complex_projection(Expr *z,bool imaginary,SrcLoc at){
+    Field *f=fe_alloc(sizeof(*f));f->type=z->type->base;
+    f->offset=imaginary?f->type->size:0;
+    Expr *e=mk(X_FIELD,member_qualified(z->type,f->type),at,z,NULL);
+    e->field=f;return e;
+}
+static bool constexpr_arithmetic(Expr *e);
+static bool constant_signbit(Expr *e){
+    uint64_t bits;uint16_t exponent;
+    if(p_raw_real(e,&bits,&exponent))
+        return e->type->bits==80?(exponent&0x8000)!=0:(bits>>(e->type->bits-1))!=0;
+    /* p_const_real rounds to target precision, including underflow to a
+       signed zero. The native front end uses the AMD64 extended format. */
+    long double value=p_const_real(NULL,e);
+    memcpy(&exponent,(const unsigned char *)&value+8,sizeof exponent);
+    return (exponent&0x8000)!=0;
+}
+static bool float_builtin_name(Tok t,const char *name,unsigned *bits){
+    size_t n=strlen(name);
+    if(strncmp(t.text,name,n))return false;
+    const char *suffix=t.text+n;
+    if(!*suffix)*bits=64;
+    else if(suffix[0]=='f'&&!suffix[1])*bits=32;
+    else if(suffix[0]=='l'&&!suffix[1])*bits=80;
+    else return false;
+    return true;
+}
+static uint64_t nan_payload(Parser *p,Tok t){
+    Expr *e=p_assignment(p);
+    if(e->kind!=X_STRING||e->type->base->size!=1)
+        fe_error(t.loc,"NaN builtin requires a narrow string literal payload");
+    const char *s=e->bytes,*end=s+e->len-1;
+    unsigned radix=10;
+    if(end-s>=2&&s[0]=='0'&&(s[1]=='x'||s[1]=='X')){radix=16;s+=2;
+        if(s==end)fe_error(t.loc,"invalid NaN payload");}
+    else if(s<end&&*s=='0')radix=8;
+    uint64_t result=0;
+    for(;s<end;s++){
+        unsigned d=digit(*s);
+        if(d>=radix)fe_error(t.loc,"invalid NaN payload");
+        result=result*radix+d; /* target payload takes only low fraction bits */
+    }
+    return result;
+}
+/* AMD64 object masks are unioned over all possible members; only bits
+   which are padding for every possible union member may be cleared. */
+static void value_bits(unsigned char *mask,size_t start,size_t n) {
+    for(size_t j=start;j<start+n;++j)mask[j/8]|=1u<<(j%8);
+}
+static void padding_mask(Type *t,unsigned char *mask,size_t start,bool *vol,SrcLoc at) {
+    *vol|=t->is_volatile;
+    if(t->incomplete||t->is_atomic||t->vla_count)
+        fe_error(at,"clear_padding requires complete fixed-size non-atomic members");
+    if(t->kind==TY_ARRAY){
+        if(!t->base->size)return;
+        for(size_t j=0;j<t->count;++j)padding_mask(t->base,mask,start+j*t->base->size*8,vol,at);
+    }else if(aggregate(t)){
+        for(Field *f=t->fields;f;f=f->next){
+            size_t field=start+f->offset*8;
+            if(f->bit_width){
+                if(f->name)value_bits(mask,field+f->bit_offset,f->bit_width);
+                *vol|=f->type->is_volatile;
+            }else if(f->name||aggregate(f->type)){
+                padding_mask(f->type,mask,field,vol,at);
+            }
+        }
+    }else if(t->kind==TY_COMPLEX){
+        padding_mask(t->base,mask,start,vol,at);
+        padding_mask(t->base,mask,start+t->base->size*8,vol,at);
+    }else if(fe_is_integer(t)||t->kind==TY_FLOAT||t->kind==TY_PTR||t->kind==TY_NULLPTR){
+        size_t bits=(t->kind==TY_BOOL||t->kind==TY_PTR||t->kind==TY_NULLPTR)?t->size*8:t->bits;
+        value_bits(mask,start,bits);
+    }else fe_error(at,"clear_padding unsupported object representation");
+}
+/* Consult the preprocessor's invocation range without rewriting
+   diagnostics, #line directives or include resolution. */
+static Expr *source_builtin(Parser *p,Tok t){
+    if(strncmp(t.text,"__builtin_",10))return NULL;
+    const char *text=NULL;
+    if(fe_eq(t,"__builtin_LINE")||fe_eq(t,"__builtin_COLUMN")){
+        p_expect(p,"(");p_expect(p,")");
+        unsigned line=t.expansion_column?t.expansion_line:t.loc.line;
+        unsigned column=t.expansion_column?t.expansion_column:t.loc.column;
+        return integer(t.loc,fe_integer(32,true,3),fe_eq(t,"__builtin_LINE")?line:column);
+    }
+    const char *path=t.loc.path?t.loc.path:"";
+    if(fe_eq(t,"__builtin_FILE"))text=fe_macro_path(p->options,path);
+    else if(fe_eq(t,"__builtin_FILE_NAME"))text=fe_macro_path(p->options,fe_source_basename(path));
+    else if(fe_eq(t,"__builtin_FUNCTION"))text=p->function?p->function->name:"";
+    else return NULL;
+    p_expect(p,"(");p_expect(p,")");
+    size_t n=strlen(text)+1;
+    Type *ch=fe_char(p->options&&p->options->plain_char_unsigned);
+    Expr *e=mk(X_STRING,array(ch,n),t.loc,NULL,NULL);e->bytes=text;e->len=n;
+    /* These expressions have pointer type, unlike a spelled string
+       literal used to infer and initialize a character array directly. */
+    return p_value(e);
+}
+#include "expr_has_attribute.inc"
+
+static Expr *builtin(Parser *p,Tok t){
+    if(fe_eq(t,"__builtin_has_attribute"))return has_attribute_builtin(p,t);
+    if(fe_eq(t,"__builtin_printf")){
+        /* An explicit library builtin denotes the external ABI symbol even
+           without stdio.h or with -fno-builtin. Use the normal postfix call
+           path for the fixed format pointer and vararg promotions; a function
+           pointer to the explicit spelling has the same prototype. */
+        Type *ch=fe_char(p->options&&p->options->plain_char_unsigned);
+        ch->is_const=true;
+        Type *fn=fe_basic(TY_FN,0);
+        Var *param=fe_alloc(sizeof(*param)),*callee=fe_alloc(sizeof(*callee));
+        *param=(Var){.kind=V_OBJECT,.type=fe_ptr(ch),.loc=t.loc};
+        fn->base=sint();fn->prototype=true;fn->vararg=true;fn->params=param;
+        *callee=(Var){.kind=V_FUNCTION,.name=t.text,.asm_name="printf",
+                      .type=fn,.loc=t.loc,.external=true};
+        Expr *e=mk(X_VAR,fn,t.loc,NULL,NULL);e->var=callee;return e;
+    }
+    if(t.text[0]=='_'&&t.text[1]=='_'){
+        Expr *source=source_builtin(p,t);
+        if(source)return source;
+    }
+    if(fe_eq(t,"__builtin_malloc")){
+        /* This explicit hosted library builtin is an ordinary external
+           SysV call; the user need not have included a declaration. */
+        Type *size=usize(),*result=fe_ptr(fe_basic(TY_VOID,0)),*fn=fe_basic(TY_FN,0);
+        Var *param=fe_alloc(sizeof(*param)),*callee=fe_alloc(sizeof(*callee));
+        *param=(Var){.kind=V_OBJECT,.type=size,.loc=t.loc};
+        fn->base=result;fn->prototype=true;fn->params=param;
+        *callee=(Var){.kind=V_FUNCTION,.name="malloc",.type=fn,.loc=t.loc,.external=true};
+        p_expect(p,"(");Expr *n=assign_in(p,p_assignment(p),size);p_expect(p,")");
+        Expr *target=mk(X_VAR,fn,t.loc,NULL,NULL);target->var=callee;
+        return mk(X_CALL,result,t.loc,target,n);
+    }
+    if(fe_eq(t,"__builtin_signbit")){
+        p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
+        if(a->type->kind!=TY_FLOAT)fe_error(t.loc,"__builtin_signbit requires a real floating argument");
+        if(a->type->bits!=32&&a->type->bits!=64&&a->type->bits!=80)
+            fe_error(t.loc,"unsupported floating format for __builtin_signbit");
+        if(constexpr_arithmetic(a))return integer(t.loc,sint(),constant_signbit(a));
+        return mk(X_SIGNBIT,sint(),t.loc,a,NULL);
+    }
+    if(fe_eq(t,"__builtin_isnan")){
+        p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
+        if(a->type->kind!=TY_FLOAT)fe_error(t.loc,"__builtin_isnan requires a real floating argument");
+        if(a->type->bits!=32 && a->type->bits!=64 && a->type->bits!=80)
+            fe_error(t.loc,"unsupported floating format for __builtin_isnan");
+        uint64_t bits;uint16_t exponent;
+        if(p_raw_real(a,&bits,&exponent)){
+            bool nan=a->type->bits==32 ? (bits&UINT32_C(0x7fffffff))>UINT32_C(0x7f800000) :
+                a->type->bits==64 ? (bits&UINT64_C(0x7fffffffffffffff))>UINT64_C(0x7ff0000000000000) :
+                (exponent&0x7fff)==0x7fff && (bits&UINT64_C(0x7fffffffffffffff));
+            return integer(t.loc,sint(),nan);
+        }
+        if(a->kind==X_FLOAT)return integer(t.loc,sint(),a->real!=a->real);
+        return mk(X_ISNAN,sint(),t.loc,a,NULL);
+    }
+    unsigned width=0;
+    bool imag=float_builtin_name(t,"__builtin_cimag",&width);
+    if(imag||float_builtin_name(t,"__builtin_creal",&width)){
+        p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
+        Type *out=fe_basic(TY_FLOAT,width);
+        if(a->type->kind==TY_COMPLEX){
+            if(a->type->is_atomic)fe_error(t.loc,"native atomic complex projection is not implemented");
+            /* Unlike GNU __real__/__imag__, builtins yield a value rather
+               than an assignable component of the original object. */
+            return mk(X_CAST,out,t.loc,complex_projection(a,imag,t.loc),NULL);
+        }
+        if(!arith(a->type))fe_error(t.loc,"complex component builtin requires an arithmetic argument");
+        if(!imag)return mk(X_CAST,out,t.loc,a,NULL);
+        return mk(X_COMMA,out,t.loc,a,mk(X_FLOAT,out,t.loc,NULL,NULL));
+    }
+    bool signaling=float_builtin_name(t,"__builtin_nans",&width);
+    bool quiet=!signaling&&float_builtin_name(t,"__builtin_nan",&width);
+    if(signaling||quiet||float_builtin_name(t,"__builtin_inf",&width)||
+       float_builtin_name(t,"__builtin_huge_val",&width)){
+        p_expect(p,"(");
+        uint64_t payload=(signaling||quiet)?nan_payload(p,t):0;
+        p_expect(p,")");
+        unsigned fraction=width==32?23:width==64?52:63;
+        uint64_t quiet_bit=UINT64_C(1)<<(fraction-1);
+        payload&=quiet_bit-1;
+        if(quiet)payload|=quiet_bit;
+        if(signaling&&!payload)payload=quiet_bit>>1;
+        Expr *e=mk(X_FLOAT,fe_basic(TY_FLOAT,width),t.loc,NULL,NULL);
+        e->real_raw=true;
+        e->integer=payload|(width==32?UINT64_C(0x7f800000):
+                            width==64?UINT64_C(0x7ff0000000000000):UINT64_C(1)<<63);
+        e->real_exponent=width==80?0x7fff:0;
+        return e;
+    }
+    if(fe_eq(t,"__builtin_complex")){
+        p_expect(p,"(");Expr *re=p_value(p_assignment(p));p_expect(p,",");
+        Expr *im=p_value(p_assignment(p));p_expect(p,")");
+        if(re->type->kind!=TY_FLOAT||!compatible(re->type,im->type))
+            fe_error(t.loc,"__builtin_complex requires two matching real floating operands");
+        return mk(X_COMPLEX_VALUE,fe_complex(re->type),t.loc,re,im);
+    }
+    if(fe_eq(t,"__builtin_prefetch")){
+        p_expect(p,"(");Expr *address=p_value(p_assignment(p));
+        if(!ptr(address->type)&&!nullvalue(address))fe_error(address->loc,"prefetch address must be a pointer");
+        unsigned locality=3;
+        for(unsigned arg=1;arg<=2&&p_accept(p,",");arg++){
+            Expr *option=p_assignment(p);
+            if(!fe_is_integer(option->type)||!p_is_ice(option))
+                fe_error(option->loc,"prefetch control argument must be an integer constant");
+            uint64_t value=p_const(p,option);
+            if(value>(arg==1?1u:3u))fe_error(option->loc,"prefetch control argument is out of range");
+            if(arg==2)locality=(unsigned)value;
+        }
+        p_expect(p,")");
+        Type *v=fe_basic(TY_VOID,0);
+        Expr *e=mk(X_PREFETCH,v,t.loc,p_convert(address,fe_ptr(v)),NULL);
+        e->integer=locality;return e;
+    }
+    if(fe_eq(t,"__builtin_clear_padding")){
+        p_expect(p,"(");Expr *address=p_value(p_assignment(p));p_expect(p,")");
+        Type *object=ptr(address->type)?address->type->base:NULL;
+        if(!object||object->incomplete||object->is_const||object->is_atomic)
+            fe_error(t.loc,"clear_padding requires a pointer to a writable complete object");
+        Expr *e=mk(X_CLEAR_PADDING,fe_basic(TY_VOID,0),t.loc,address,NULL);
+        if(aggregate(object)||object->kind==TY_ARRAY||object->kind==TY_COMPLEX){
+            /* Bound compile-time storage and bytewise masks for large objects. */
+            if(object->size>65536)fe_error(t.loc,"clear_padding aggregate exceeds 65536 bytes");
+            bool vol=false;
+            unsigned char *mask=fe_alloc(object->size);
+            padding_mask(object,mask,0,&vol,t.loc);
+            e->bytes=(const char *)mask;e->integer=vol;
+        }else if(!fe_is_integer(object)&&object->kind!=TY_PTR&&object->kind!=TY_FLOAT)
+            fe_error(t.loc,"clear_padding unsupported object representation");
+        e->of_type=object;return e;
+    }
+    if(fe_eq(t,"__builtin_object_size"))return object_size_builtin(p,t);
+    if(fe_eq(t,"__builtin_va_start")||fe_eq(t,"__builtin_c23_va_start"))return va_builtin(p,t,X_VA_START);
+    if(fe_eq(t,"__builtin_va_copy"))return va_builtin(p,t,X_VA_COPY);
+    if(fe_eq(t,"__builtin_va_end"))return va_builtin(p,t,X_VA_END);
+    if(fe_eq(t,"__builtin_va_arg"))return va_builtin(p,t,X_VA_ARG);
+    Expr *memory=memory_builtin(p,t);if(memory)return memory;
+    Expr *overflow=overflow_builtin(p,t);if(overflow)return overflow;
+    Expr *bits=bit_intrinsic(p,t);if(bits)return bits;
+    if(fe_eq(t,"__builtin_abort")){
+        /* The explicit spelling denotes the ABI function even with
+           -fno-builtin or in a freestanding translation unit. */
+        p_expect(p,"(");p_expect(p,")");
+        return mk(X_ABORT,fe_basic(TY_VOID,0),t.loc,NULL,NULL);
+    }
+    if(fe_eq(t,"__builtin_unreachable")||fe_eq(t,"__builtin_trap")){p_expect(p,"(");p_expect(p,")");return mk(X_UNREACHABLE,fe_basic(TY_VOID,0),t.loc,NULL,NULL);}
+    if(!strncmp(t.text,"__air_atomic_",13))return atomic_builtin(p,t,t.text+13,false);
+    if(!strncmp(t.text,"__atomic_fetch_",15))return atomic_builtin(p,t,t.text+9,true);
+    if(fe_eq(t,"_Generic"))return generic(p,t);
+    if(fe_eq(t,"__builtin_air_va_kind")){
+        p_expect(p,"(");Type *ty=p_typename(p);p_expect(p,")");
+        if(ptr(ty)||ty->kind==TY_NULLPTR||(fe_is_integer(ty)&&ty->bits<=64))return integer(t.loc,sint(),0);
+        if(ty->kind==TY_FLOAT)return integer(t.loc,sint(),ty->bits>64?2:1);
+        if(fe_is_integer(ty)&&ty->bits<=128)return integer(t.loc,sint(),4u+(1u|(1u<<2)));
+        if(aggregate(ty)){
+            CirType ct=cir_type(ty);
+            if(!ct.size)return integer(t.loc,sint(),3);
+            if(ct.flags&CIR_BY_MEMORY)return integer(t.loc,sint(),2);
+            if(ct.abi)return integer(t.loc,sint(),4u+ct.abi);
+        }
+        fe_error(t.loc,"unsupported va_arg classification for this ABI");
+    }
+    if(fe_eq(t,"__builtin_types_compatible_p")){
+        p_expect(p,"(");Type *l=p_typename(p);p_expect(p,",");Type *r=p_typename(p);p_expect(p,")");
+        return integer(t.loc,sint(),fe_builtin_types_compatible(l,r));
+    }
+    if(fe_eq(t,"__builtin_choose_expr")){
+        p_expect(p,"(");bool sel=const_value(p,p_assignment(p))!=0;p_expect(p,",");Expr *a=p_assignment(p);
+        p_expect(p,",");Expr *b=p_assignment(p);p_expect(p,")");return sel?a:b;
+    }
+    if(fe_eq(t,"__builtin_constant_p")){
+        p_expect(p,"(");Expr *e=p_assignment(p);p_expect(p,")");return integer(t.loc,sint(),builtin_constant_form(e));
+    }
+    if(fe_eq(t,"__builtin_alloca")){
+        p_expect(p,"(");Expr *n=assign_in(p,p_assignment(p),usize());p_expect(p,")");
+        return mk(X_ALLOCA,fe_ptr(fe_basic(TY_VOID,0)),t.loc,n,NULL);
+    }
+    if(fe_eq(t,"__builtin_extract_return_addr")){
+        /* This native frontend targets x86-64 SysV, whose saved return
+           address is already a code pointer (no tag or offset to strip). */
+        p_expect(p,"(");
+        Type *address=fe_ptr(fe_basic(TY_VOID,0));
+        Expr *source=assign_in(p,p_assignment(p),address);
+        p_expect(p,")");
+        return mk(X_CAST,address,t.loc,source,NULL);
+    }
+    if(fe_eq(t,"__builtin_frame_address")||fe_eq(t,"__builtin_return_address")){
+        bool ret=fe_eq(t,"__builtin_return_address");
+        const char *which=ret?"return address":"frame address";
+        if(!p->function)fe_error(t.loc,"%s is only available in a function",which);
+        p_expect(p,"(");Expr *level=p_assignment(p);p_expect(p,")");
+        if(!p_is_ice(level))fe_error(level->loc,"%s depth must be an integer constant",which);
+        uint64_t depth,hi;p_const_words(p,level,&depth,&hi);
+        if(hi||depth>UINT_MAX)fe_error(level->loc,"%s depth must be nonnegative and representable",which);
+        Expr *e=mk(ret?X_RETURN_ADDRESS:X_FRAME_ADDRESS,fe_ptr(fe_basic(TY_VOID,0)),t.loc,NULL,NULL);
+        e->integer=depth;return e;
+    }
+    if(fe_eq(t,"__builtin_expect")){
+        p_expect(p,"(");Expr *e=assign_in(p,p_assignment(p),sword());p_expect(p,",");
+        Expr *hint=assign_in(p,p_assignment(p),sword());p_expect(p,")");
+        /* A folded result needs no prediction. For a runtime result, retain
+           effects of evaluating the hint, as GCC and Clang do. */
+        return p_is_ice(e)||p_is_ice(hint)?e:mk(X_COMMA,sword(),t.loc,hint,e);
+    }
+    if(fe_eq(t,"__builtin_offsetof")){
+        p_expect(p,"(");Type *ty=p_typename(p);p_expect(p,",");uint64_t off=0;Expr *dynamic=NULL;
+        for(;;){
+            Tok name=p_next(p);
+            for(FieldPath *path=require_member(p,ty,name);path;path=path->next){
+                if(path->f->bit_width)fe_error(name.loc,"offsetof on bit-field");
+                off+=path->f->offset;ty=path->f->type;
+            }
+            while(p_accept(p,"[")){if(ty->kind!=TY_ARRAY)fe_error(name.loc,"offsetof member is not an array");
+                Expr *index=p_value(p_assignment(p));p_expect(p,"]");ty=ty->base;
+                if(!fe_is_integer(index->type))fe_error(index->loc,"offsetof index is not an integer");
+                if(p_is_ice(index)||!p->options||!p->options->gnu)off+=p_const(p,index)*ty->size;
+                else{
+                    p_pedantic(p,index->loc,"nonconstant array index in offsetof");
+                    Expr *term=mk(X_MUL,usize(),index->loc,p_convert(index,usize()),integer(index->loc,usize(),ty->size));
+                    dynamic=dynamic?mk(X_ADD,usize(),index->loc,dynamic,term):term;
+                }
+            }
+            if(!p_accept(p,"."))break;
+        }p_expect(p,")");
+        Expr *fixed=integer(t.loc,usize(),off);
+        return dynamic?mk(X_ADD,usize(),t.loc,dynamic,fixed):fixed;
+    }
+    if(fe_eq(t,"__func__")||fe_eq(t,"__FUNCTION__")||fe_eq(t,"__PRETTY_FUNCTION__")){
+        if(!p->function)fe_error(t.loc,"function name outside function");
+        size_t n=strlen(p->function->name)+1;Type *ch=fe_char(p->options&&p->options->plain_char_unsigned);ch->is_const=true;
+        Expr *e=mk(X_STRING,array(ch,n),t.loc,NULL,NULL);e->bytes=p->function->name;e->len=n;return e;
+    }
+    return NULL;
+}
+static Expr *primary(Parser *p){
+    Tok t=p_next(p);
+    if(fe_eq(t,"(")){
+        if(fe_eq(p_peek(p),"{")){
+            if(!p->function)fe_error(t.loc,"statement expression at file scope");
+            p_pedantic(p,t.loc,"ISO C forbids braced-groups within expressions");
+            Stmt *block=p_stmt_expr_block(p);Stmt **tail=&block->body;
+            while(*tail&&(*tail)->next)tail=&(*tail)->next;
+            /* A label does not stop the final expression statement from
+               producing the value of the enclosing GNU expression. */
+            while(*tail&&(*tail)->kind==S_LABEL)tail=&(*tail)->body;
+            Expr *val=NULL;if(*tail&&(*tail)->kind==S_EXPR){val=(*tail)->expr;*tail=NULL;}
+            p_expect(p,")");Expr *e=mk(X_STMT_EXPR,val?val->type:fe_basic(TY_VOID,0),t.loc,val,NULL);
+            e->statements=block->body;return e;
+        }Expr *a=p_expr(p);p_expect(p,")");return a;}
+    if(t.kind==T_NUMBER)return number(p,t);
+    if(t.kind==T_STRING||t.kind==T_CHARACTER)return literal(p,t);
+    if(t.kind==T_IDENT){
+        if(t.text[0]=='_'){
+            Expr *intrinsic=builtin(p,t);if(intrinsic)return intrinsic;
+        }
+        if(fe_eq(t,"true")||fe_eq(t,"false"))return integer(t.loc,fe_basic(TY_BOOL,8),fe_eq(t,"true"));
+        if(fe_eq(t,"nullptr")){
+            p_c11_compat(p,t.loc,"ISO C does not support 'nullptr' before C23");
+            return integer(t.loc,fe_basic(TY_NULLPTR,64),0);
+        }
+        Type *view=NULL;Var *v=p_lookup_view(p,t.text,&view);
+        if(v&&v->kind==V_AUTO_PENDING){
+            fe_semantic_error(t.loc,"underspecified '%s' referenced in its initializer",t.text);
+            return integer(t.loc,sint(),0);
+        }
+        if(!v||v->kind==V_TYPEDEF)fe_error(t.loc,"undeclared expression identifier '%s'",t.text);
+        if(v->checking_constexpr_initializer)
+            fe_semantic_error(t.loc,"underspecified '%s' referenced in its initializer",t.text);
+        v->referenced=true;
+        fe_attr_deprecated(p,v->attrs,t);
+        if(v->kind==V_ENUM)
+            return integer_wide(t.loc,v->type,((FoldWord)v->enum_value_hi<<64)|v->enum_value);
+        if(p->function&&p->function->lexical_owner&&v->local&&v->kind==V_OBJECT&&
+           v->lexical_owner&&v->lexical_owner!=p->function){
+            if(v->register_name||p_is_vm(v->type))
+                fe_error(t.loc,"variably modified or fixed-register nested function capture is not supported");
+            if(!v->capture_slot)v->capture_slot=++v->lexical_owner->capture_count;
+        }
+        Expr *e=mk(X_VAR,view?view:v->type,t.loc,NULL,NULL);e->var=v;return e;
+    }
+    fe_error(t.loc,"expected expression, found '%s'",t.text);
+}
+static bool gnu_empty_stride(Parser *p,Type *base){
+    return p->options&&p->options->gnu&&!base->incomplete&&
+        (aggregate(base)||base->kind==TY_ARRAY)&&!base->size;
+}
+static bool step_pointer(Parser *p,Type *t){
+    if(!ptr(t))return false;
+    Type *base=t->base;
+    return base->size||p_is_vm(base)||gnu_empty_stride(p,base)||(p->options&&p->options->gnu&&
+        (base->kind==TY_VOID||base->kind==TY_FN));
+}
+static void complex_incdec_extension(Parser *p,SrcLoc at){
+    const FeOptions *o=p->options;
+    if(!o||p->extension_expression||o->warn_c23_c2y<0)return;
+    bool old_pedantic=!o->c2y&&(o->warn_pedantic||o->pedantic_errors);
+    if(!old_pedantic&&o->warn_c23_c2y<=0)return;
+    const char *msg="ISO C does not support '++' and '--' on complex types before C2Y";
+    const char *group=o->warn_c23_c2y>0?"-Wc23-c2y-compat":"-Wpedantic";
+    if(old_pedantic&&o->pedantic_errors)fe_semantic_error(at,"%s [%s]",msg,group);
+    else fe_warn(at,"%s [%s]",msg,group);
+}
+static Expr *incdec(Parser *p,Expr *e,Tok t,bool pre){
+    modifiable(e);
+    if(e->type->kind==TY_COMPLEX){
+        Type *component=e->type->base;
+        if(e->type->is_atomic)fe_error(t.loc,"native atomic complex increment is not implemented");
+        if(component->kind!=TY_FLOAT||(component->bits!=32&&component->bits!=64&&component->bits!=80))
+            fe_error(t.loc,"native complex increment component width is not implemented");
+        complex_incdec_extension(p,t.loc);
+    }else if(!arith(e->type)&&!step_pointer(p,e->type))fe_error(t.loc,"invalid increment operand");
+    return mk(fe_eq(t,"++")?(pre?X_PREINC:X_POSTINC):(pre?X_PREDEC:X_POSTDEC),e->type,t.loc,e,NULL);
+}
+static Expr *parameter_arg(Parser *p,Expr *x,const Var *param,Expr *callee,unsigned n){
+    Type *t=param->type;
+    if(!t->transparent_union){
+        const char *name=callee->kind==X_VAR?callee->var->name:NULL;
+        char context[256];
+        if(name)snprintf(context,sizeof context,"passing argument %u of '%s'",n,name);
+        else snprintf(context,sizeof context,"passing argument %u",n);
+        Type *src=x->type;
+        if(t->kind==TY_NULLPTR&&!nullvalue(x)){
+            fe_semantic_error(x->loc,"incompatible type for %s",context);
+            const char *actual=src->kind==TY_FLOAT?(src->bits==32?"float":src->bits==64?"double":"long double"):
+                fe_is_integer(src)?(src->bits==32&&!src->uns?"int":"integer type"):
+                ptr(src)?"pointer type":"non-null-pointer type";
+            fe_note(param->loc,"expected 'nullptr_t' but argument is of type '%s'",actual);
+            return p_convert(x,t);
+        }
+        if(ptr(t)&&ptr(src)&&t->base->kind==TY_ARRAY&&src->base->kind==TY_ARRAY&&
+           !array_assignable(t->base,src->base)){
+            fe_semantic_error(x->loc,"%s from incompatible pointer type",context);
+            return p_convert(x,t);
+        }
+        return assign_context(p,x,t,context);
+    }
+    Field *first=t->fields,*pointer=NULL,*fallback=NULL;
+    if(compatible(t,x->type)){
+        Expr *field=mk(X_FIELD,first->type,x->loc,x,NULL);
+        field->field=first;
+        return field;
+    }
+    for(Field *f=first;f;f=f->next){
+        Type *m=f->type,*s=x->type;
+        if(compatible(m,s))return p_convert(x,first->type);
+        if(!ptr(m))continue;
+        if(!pointer)pointer=f;
+        if(ptr(s)&&!(qual(s->base)&~qual(m->base))){
+            if(compatible(m->base,s->base))return p_convert(x,first->type);
+            if((m->base->kind==TY_VOID&&s->base->kind!=TY_FN)||
+               (s->base->kind==TY_VOID&&m->base->kind!=TY_FN))fallback=f;
+        }
+    }
+    if(fallback||(pointer&&nullvalue(x)))return p_convert(x,first->type);
+    fe_error(x->loc,"argument does not match a transparent_union member");
+}
+static Expr *postfix(Parser *p,Expr *a){
+    for(;;){Tok t=p_peek(p);
+        if(p_accept(p,"(")){
+            bool nested=p_nested_designator(a);
+            Expr *fn=nested?decay(a):p_value(a);
+            Type *ft=fn->type;if(ptr(ft))ft=ft->base;
+            if(ft->kind!=TY_FN)fe_error(t.loc,"called expression is not a function");
+            if(nested&&p_is_vm(ft->base)&&p->function!=a->var->lexical_owner)
+                fe_error(t.loc,"variably modified nested function result requires its declaring function");
+            Var *param=ft->prototype?ft->params:NULL;Expr *args=NULL,**tail=&args;unsigned arg_number=1;
+            if(!p_accept(p,")")){do{Expr *x=p_value(p_assignment(p));
+                if(param){x=parameter_arg(p,x,param,a,arg_number++);param=param->next;}
+                else if(ft->prototype&&!ft->vararg)fe_error(t.loc,"too many function arguments");
+                else {x=promote(x);x=p_convert(x,fe_default_arg_type(x->type));}
+                *tail=x;tail=&x->next;
+            }while(p_accept(p,","));p_expect(p,")");}
+            if(param)fe_error(t.loc,"too few function arguments");
+            bool ordinary_alloca=p->options&&p->options->gnu&&p->options->hosted&&
+                !p->options->no_builtin_alloca&&a->kind==X_VAR&&
+                a->var->kind==V_FUNCTION&&!strcmp(a->var->name,"alloca")&&
+                !ft->ms_abi&&ft->prototype&&!ft->vararg&&ft->params&&!ft->params->next&&
+                compatible(ft->params->type,usize())&&compatible(ft->base,fe_ptr(fe_basic(TY_VOID,0)));
+            a=mk(X_CALL,ft->base,t.loc,fn,args);
+            a->ordinary_alloca=ordinary_alloca;
+            fe_attr_call(a,fn);
+        }else if(p_accept(p,"[")){
+            Expr *i=p_expr(p);p_expect(p,"]");
+            bool a_reg=a->type->kind==TY_ARRAY&&register_compound_object(a);
+            bool i_reg=i->type->kind==TY_ARRAY&&register_compound_object(i);
+            /* C2Y permits direct indexing without an observable address
+               conversion. The unchecked cast is just internal lowering;
+               the selected subobject still belongs to register storage. */
+            if((a_reg!=i_reg) && (a_reg?fe_is_integer(i->type):fe_is_integer(a->type))){
+                if(!p->options||!p->options->c2y)
+                    p_pedantic(p,t.loc,"ISO C forbids subscripting 'register' array before C2Y");
+                if(i_reg){Expr *sw=a;a=i;i=sw;}
+                a=p_convert(a,fe_ptr(a->type->base)); i=p_value(i);
+            }else {a=p_value(a);i=p_value(i);}
+            if(!ptr(a->type)){Expr *sw=a;a=i;i=sw;}
+            if(!ptr(a->type)||!fe_is_integer(i->type)||(!a->type->base->size&&!p_is_vm(a->type->base)&&!gnu_empty_stride(p,a->type->base)))fe_error(t.loc,"invalid indexing operands");
+            a=mk(X_INDEX,a->type->base,t.loc,a,promote(i));
+            a->register_compound=a_reg||i_reg;
+        }else if(fe_eq(t,".")||fe_eq(t,"->")){
+            p_next(p);if(fe_eq(t,"->")){a=p_value(a);if(!ptr(a->type))fe_error(t.loc,"arrow requires pointer");a=mk(X_DEREF,a->type->base,t.loc,a,NULL);}
+            Tok name=p_next(p);
+            for(FieldPath *path=require_member(p,a->type,name);path;path=path->next){
+                Field *f=path->f;a=mk(X_FIELD,member_qualified(a->type,f->type),t.loc,a,NULL);a->field=f;
+            }
+        }else if(fe_eq(t,"++")||fe_eq(t,"--")){p_next(p);a=incdec(p,a,t,false);}
+        else break;
+    }return a;
+}
+/* A parenthesized type can start either a compound literal expression or
+   sizeof(type). Retain its specifiers until the following brace decides. */
+static Type *compound_or_cast_type(Parser *p,unsigned *sc){
+    Type *base=p_typespec_literal(p,sc);
+    const char *name=NULL;
+    Type *t=p_declarator(p,base,&name,true);
+    if(name)fe_error(p_peek(p).loc,"unexpected name in cast type");
+    p_expect(p,")");
+    return t;
+}
+/* A pointer to a VLA is variably modified but is not itself a VLA. */
+static bool init_vla(Type *t){
+    for(;t&&t->kind==TY_ARRAY;t=t->base)if(t->vla_count)return true;
+    return false;
+}
+static bool empty_braces(Parser *p){
+    return fe_eq(p_peek(p),"{")&&p->pos+1<p->len&&fe_eq(p->toks[p->pos+1],"}");
+}
+/* Recover through the complete initializer after a constraint violation.
+   No invalid VLA element count should reach the fixed-size designator code. */
+static void discard_initializer(Parser *p){
+    if(!p_accept(p,"{")){(void)p_assignment(p);return;}
+    unsigned depth=1;
+    while(depth){
+        Tok t=p_next(p);
+        if(t.kind==T_EOF)fe_error(t.loc,"unterminated array initializer");
+        if(fe_eq(t,"{"))++depth;
+        else if(fe_eq(t,"}"))--depth;
+    }
+}
+static Expr *compound_literal(Parser *p,Type *t,unsigned sc,bool unevaluated){
+    SrcLoc at=p_peek(p).loc;
+    if(sc){
+        if(!p->options||!p->options->c23)
+            p_pedantic(p,at,"ISO C forbids storage class specifiers in compound literals before C23");
+        p_c11_compat(p,at,"ISO C forbids storage class specifiers in compound literals before C23");
+    }
+    if(sc&~(SC_STATIC|SC_TLS|SC_CONSTEXPR|SC_REGISTER))
+        fe_error(at,"invalid storage class for compound literal");
+    if(sc&SC_CONSTEXPR)sc&=~SC_TLS; /* Already diagnosed conflicting storage. */
+    if((sc&SC_REGISTER)&&p_file_scope(p)){
+        fe_semantic_error(at,"file-scope compound literal specifies 'register'");
+        sc&=~SC_REGISTER;
+    }else if((sc&SC_REGISTER)&&(sc&(SC_STATIC|SC_TLS)))
+        fe_error(at,"invalid register storage class for compound literal");
+    if((sc&SC_TLS)&&!(sc&SC_STATIC)&&!p_file_scope(p)){
+        fe_semantic_error(at,"compound literal implicitly auto and declared 'thread_local'");
+        sc&=~SC_TLS;
+    }
+    if(t->kind==TY_ARRAY&&t->incomplete&&empty_braces(p)&&
+       p->options&&p->options->c23&&!p->extension_expression){
+        if(p->options->pedantic_errors)
+            fe_semantic_error(at,"array of unknown size with empty initializer [-Wpedantic]");
+        else p_pedantic(p,at,"array of unknown size with empty initializer");
+    }
+    if(init_vla(t)){
+        /* There is no variable-size storage for a compound literal in AIR.
+           Reject rather than materializing an undersized temporary. */
+        fe_semantic_error(at,"compound literal has variable size");
+        discard_initializer(p);
+        return postfix(p,zero(t,at));
+    }
+    bool exact=(sc&SC_CONSTEXPR)!=0;
+    if(exact){
+        p_constexpr_qualifiers(t,at);
+        if(p_is_vm(t))fe_semantic_error(at,"'constexpr' object has variably modified type");
+        t=fe_constexpr_object_type(t);
+        ++p->constexpr_initializer_depth;
+    }
+    bool static_duration=p_file_scope(p)||(sc&(SC_STATIC|SC_TLS));
+    bool old_no_emit=p->no_emit_static_compound;
+    p->no_emit_static_compound|=unevaluated;
+    Expr *init=initializer(p,t,false,exact,static_duration,true);
+    p->no_emit_static_compound=old_no_emit;
+    if(exact){--p->constexpr_initializer_depth;p_check_constexpr(p,init);}
+    if(t->kind==TY_ARRAY&&t->incomplete)t=init->type;
+    /* Unevaluated affects runtime materialization, not the constraints
+       attached to the literal's declared storage duration. */
+    if(static_duration&&!exact)fe_validate_static_initializer(t,init);
+    if(static_duration)p_record_inline_storage(p,t,at,NULL);
+    if(!unevaluated&&static_duration){
+        static unsigned serial;
+        char tmp[64];snprintf(tmp,sizeof(tmp),".c23.compound.%u",serial++);
+        Var *v=fe_alloc(sizeof(*v));*v=(Var){.kind=V_OBJECT,.name=fe_copy(tmp,strlen(tmp)),
+            .type=t,.loc=at,.defined=true,.internal=true,.tls=!!(sc&SC_TLS),
+            .is_constexpr=exact,.initializer=init,.next=p->globals};
+        /* A nested literal can be referenced by an unevaluated static
+           initializer's constant address without emitting its storage. */
+        if(!old_no_emit)p->globals=v;
+        Expr *ref=mk(X_VAR,t,at,NULL,NULL);ref->var=v;return postfix(p,ref);
+    }
+    if(init->kind!=X_INIT_LIST)init=mk(X_INIT_LIST,t,at,init,NULL);
+    /* A fixed-size pointer compound literal can still have a variable
+       array bound in its type. Associate that effect with the literal,
+       so a fixed-size sizeof may discard it without evaluating it. */
+    if(p_is_vm(t))init->of_type=t;
+    init->constexpr_literal=exact;
+    init->register_compound=!!(sc&SC_REGISTER);
+    return postfix(p,init);
+}
+static Expr *unary(Parser *p){
+    Tok t=p_peek(p);
+    if(fe_eq(t,"__real")||fe_eq(t,"__real__")||fe_eq(t,"__imag")||fe_eq(t,"__imag__")){
+        p_next(p);Expr *z=cast(p);
+        if(z->type->kind!=TY_COMPLEX)fe_error(t.loc,"complex component selection requires a complex operand");
+        return complex_projection(z,fe_eq(t,"__imag")||fe_eq(t,"__imag__"),t.loc);
+    }
+    if(p_accept(p,"&&")){
+        if(!p->options||!p->options->gnu||!p->function)fe_error(t.loc,"label address requires GNU function scope");
+        p_pedantic(p,t.loc,"taking the address of a label is non-standard");
+        Tok label=p_next(p);if(label.kind!=T_IDENT)fe_error(label.loc,"expected label name");
+        Expr *e=mk(X_LABEL_ADDR,fe_ptr(fe_basic(TY_VOID,0)),t.loc,NULL,NULL);
+        e->bytes=p_use_label(p,label);e->var=p->function;return e;
+    }
+    if(fe_eq(t,"++")||fe_eq(t,"--")){
+        p_next(p);size_t start=p->pos;
+        if(p_accept(p,"(")&&p_is_type(p)){
+            /* A compound literal is a postfix expression and can appear
+               here. A cast alone cannot serve as the unary operand. */
+            unsigned sc=0;Type *type=compound_or_cast_type(p,&sc);
+            if(!fe_eq(p_peek(p),"{"))
+                fe_error(t.loc,"prefix '%s' requires a modifiable lvalue, not a cast",t.text);
+            return incdec(p,compound_literal(p,type,sc,false),t,true);
+        }
+        p->pos=start;
+        return incdec(p,unary(p),t,true);
+    }
+    bool countof=fe_eq(t,"_Countof");
+    if(countof||fe_eq(t,"sizeof")||fe_eq(t,"_Alignof")||fe_eq(t,"alignof")||fe_eq(t,"__alignof__")||fe_eq(t,"__alignof")){
+        p_next(p);Type *ty=NULL;Expr *operand=NULL;
+        if(p_accept(p,"(")){
+            if(p_is_type(p)){
+                unsigned sc=0;ty=compound_or_cast_type(p,&sc);
+                if(fe_eq(p_peek(p),"{"))operand=compound_literal(p,ty,sc,true);
+                else if(sc)fe_error(t.loc,"storage class not allowed in type name");
+            }else p->pos--;
+        }
+        if(!ty)operand=unary(p);
+        if(operand)ty=operand->type;
+        if(countof){
+            const FeOptions *o=p->options;
+            if(o&&!p->extension_expression){
+                const char *legacy="'_Countof' is a C2y extension";
+                const char *compat="'_Countof' is incompatible with C standards before C2y";
+                if(!o->c2y&&o->pedantic_errors)fe_semantic_error(t.loc,"%s",legacy);
+                else if(o->warn_c23_c2y>0)fe_warn(t.loc,"%s [-Wc23-c2y-compat]",compat);
+                else if(!o->c2y&&o->warn_pedantic)fe_warn(t.loc,"%s [-Wpedantic]",legacy);
+            }
+            if(ty->kind!=TY_ARRAY||ty->incomplete){
+                fe_semantic_error(t.loc,ty->incomplete?"invalid application of '_Countof' to an incomplete type":
+                                       "'_Countof' requires an argument of array type");
+                return integer(t.loc,usize(),0);
+            }
+            /* Only the outside dimension controls evaluation. In
+               particular int[5][n++] has a constant count of five. */
+            if(!fe_vla_dimension(ty))return integer(t.loc,usize(),ty->count);
+            Expr *e=mk(X_VLA_COUNT,usize(),t.loc,operand,NULL);
+            e->of_type=ty;return e;
+        }
+        bool size=fe_eq(t,"sizeof");
+        if(operand&&operand->field&&operand->field->bit_width)
+            fe_error(t.loc,"size or alignment of bit-field");
+        if(!size&&operand){
+            bool gnu_operator=fe_eq(t,"__alignof__")||fe_eq(t,"__alignof");
+            if(!gnu_operator)p_pedantic(p,t.loc,"ISO C does not allow alignof(expression)");
+            /* GNU alignment queries inspect the declaration, not just its type.
+               A named function has its own link alignment, not an aligned
+               function type; an incomplete array still has element alignment. */
+            bool named_function=gnu_operator&&ty->kind==TY_FN&&operand->kind==X_VAR&&
+                                operand->var->kind==V_FUNCTION;
+            if(named_function||ty->kind==TY_ARRAY||(!ty->incomplete&&ty->kind!=TY_VOID&&ty->kind!=TY_FN)){
+                unsigned alignment=ty->align;
+                if(operand->field&&operand->field->alignment)alignment=operand->field->alignment;
+                else if(operand->kind==X_VAR&&operand->var->link_alignment>alignment)
+                    alignment=operand->var->link_alignment;
+                return integer(t.loc,usize(),alignment);
+            }
+        }
+        /* GNU C assigns a byte stride to arithmetic on void and function
+           pointers. Its sizeof extension makes that unit size observable. */
+        if((ty->kind==TY_FN||ty->kind==TY_VOID)&&p->options&&p->options->gnu){
+            p_pedantic(p,t.loc,size?(ty->kind==TY_VOID?"invalid application of 'sizeof' to a void type":"invalid application of 'sizeof' to a function type"):
+                         (ty->kind==TY_VOID?"invalid application of 'alignof' to a void type":"invalid application of 'alignof' to a function type"));
+            return integer(t.loc,usize(),size?1:ty->align);
+        }
+        if(!size&&ty->incomplete&&ty->kind==TY_ARRAY){
+            /* N3273 permits this alignment query only: the missing outer
+               bound does not change alignment of the complete element type. */
+            const FeOptions *o=p->options;
+            if(o&&!p->extension_expression){
+                const char *legacy="'alignof' on an incomplete array type is a C2y extension";
+                const char *compat="'alignof' on an incomplete array type is incompatible with C standards before C2y";
+                if(!o->c2y&&o->pedantic_errors)fe_semantic_error(t.loc,"%s",legacy);
+                else if(o->warn_c23_c2y>0)fe_warn(t.loc,"%s [-Wc23-c2y-compat]",compat);
+                else if(!o->c2y&&o->warn_pedantic)fe_warn(t.loc,"%s [-Wpedantic]",legacy);
+            }
+            return integer(t.loc,usize(),ty->align);
+        }
+        if(!size&&(ty->incomplete||ty->kind==TY_FN||ty->kind==TY_VOID)){
+            fe_semantic_error(t.loc,"invalid application of 'alignof' to %s",
+                ty->kind==TY_VOID?"void type":ty->kind==TY_FN?"function type":"incomplete type");
+            return integer(t.loc,usize(),1);
+        }
+        if(ty->incomplete||ty->kind==TY_FN||ty->kind==TY_VOID)fe_error(t.loc,"size or alignment of incomplete/non-object type");
+        if(!size)return integer(t.loc,usize(),ty->align);
+        Expr *e=p_size_expr(ty,t.loc);
+        /* Only a VLA sizeof expression computes its operand's location.
+           The fixed-size case and a type-name operand do not do so. */
+        if(e->kind==X_VLA_SIZE)e->a=operand;
+        return e;
+    }
+    if(fe_eq(t,"+")||fe_eq(t,"-")||fe_eq(t,"~")||fe_eq(t,"!")||fe_eq(t,"&")||fe_eq(t,"*")){
+        p_next(p);Expr *a=cast(p);
+        if(fe_eq(t,"&")){
+            if(p_nested_designator(a))fe_error(t.loc,"nested function '%s' can only be called directly",a->var->name);
+            if(register_compound_object(a)){
+                fe_semantic_error(t.loc,"address of register compound literal requested");
+                return p_convert(integer(t.loc,sint(),0),fe_ptr(a->type));
+            }
+            if(a->field&&a->field->bit_width){
+                fe_semantic_error(t.loc,"cannot take address of bit-field");
+                return p_convert(integer(t.loc,sint(),0),fe_ptr(a->type));
+            }
+            if((!lv(a)&&a->type->kind!=TY_FN)||
+               (a->kind==X_VAR&&a->var->register_name))fe_error(t.loc,"not addressable");
+            return mk(X_ADDR,fe_ptr(a->type),t.loc,a,NULL);
+        }
+        a=p_value(a);
+        if(fe_eq(t,"*")){if(!ptr(a->type))fe_error(t.loc,"dereference requires pointer");return mk(X_DEREF,a->type->base,t.loc,a,NULL);}
+        if(fe_eq(t,"!")){if(!fe_has_truth(a->type))fe_error(t.loc,"logical not requires scalar");return mk(X_NOT,sint(),t.loc,a,NULL);}
+        if(a->type->kind==TY_NULLPTR){
+            fe_semantic_error(t.loc,"wrong type argument to unary %s",fe_eq(t,"+")?"plus":fe_eq(t,"-")?"minus":"complement");
+            return integer(t.loc,sint(),0);
+        }
+        if(!arith(a->type)||(fe_eq(t,"~")&&!fe_is_integer(a->type)))fe_error(t.loc,"invalid unary operand");
+        a=promote(a);
+        if(fe_eq(t,"+")){
+            /* Unary + performs value conversion even when the arithmetic
+               value does not change; it never preserves an lvalue. */
+            Type *type=a->type;
+            if(qual(type)){
+                type=fe_alloc(sizeof(*type));*type=*a->type;
+                type->is_const=type->is_volatile=type->is_atomic=type->is_restrict=false;
+            }
+            return mk(X_CAST,type,t.loc,a,NULL);
+        }
+        return mk(fe_eq(t,"-")?X_NEG:X_BNOT,a->type,t.loc,a,NULL);
+    }
+    return postfix(p,primary(p));
+}
+static Expr *cast(Parser *p){
+    if(p_accept(p,"__extension__")){
+        bool prev=p->extension_expression;p->extension_expression=true;
+        Expr *e=cast(p);p->extension_expression=prev;return e;
+    }
+    if(p_accept(p,"(")){if(p_is_type(p)){
+        unsigned sc=0;Type *t=compound_or_cast_type(p,&sc);
+        if(fe_eq(p_peek(p),"{"))return compound_literal(p,t,sc,false);
+        if(sc)fe_error(p_peek(p).loc,"storage class in cast");
+        Expr *a=p_value(cast(p));
+        if(t->kind==TY_COMPLEX&&arith(a->type))return complex_from_real(a,t);
+        if(t->kind==TY_COMPLEX&&a->type->kind==TY_COMPLEX)return complex_convert(a,t);
+        if(fe_is_bool(t)&&a->type->kind==TY_COMPLEX)return p_convert(a,t);
+        if(aggregate(t)&&!t->incomplete&&p->options&&p->options->gnu){
+            if(compatible(t,a->type)){
+                p_pedantic(p,a->loc,"ISO C forbids casts to the same aggregate type");
+                return mk(X_CAST,t,a->loc,a,NULL);
+            }
+            if(t->kind==TY_UNION){
+                for(Field *f=t->fields;f;f=f->next)if(f->name&&compatible(f->type,a->type)){
+                    p_pedantic(p,a->loc,"ISO C forbids casts to union type");
+                    Expr *init=mk(X_INIT_LIST,t,a->loc,p_convert(a,f->type),NULL);
+                    init->field=f;init->non_lvalue_initializer=true;
+                    return init;
+                }
+                fe_error(a->loc,"cast to union type from type not present in union");
+            }
+        }
+        if((t->kind==TY_NULLPTR&&!nullvalue(a))||
+           (a->type->kind==TY_NULLPTR&&t->kind!=TY_NULLPTR&&t->kind!=TY_VOID&&!ptr(t)&&!fe_is_bool(t))){
+            fe_semantic_error(a->loc,"invalid conversion involving nullptr_t");
+            return p_convert(a,t);
+        }
+        if(t->kind!=TY_VOID&&(!direct_cast_scalar(t)||!direct_cast_scalar(a->type)))fe_error(a->loc,"invalid cast");
+        /* Even a same-type cast is an rvalue, not the original object or
+           a bit-field subject to the field's narrow integer promotion. */
+        Expr *e=mk(X_CAST,t,a->loc,a,NULL);
+        if(p_is_vm(t))e->of_type=t;
+        return e;}
+        p->pos--;}
+    return unary(p);
+}
+/* Index the operator family by the first byte. A zero precedence rejects
+   delimiters, ++/-- and other punctuation without a spelling search. */
+typedef struct {unsigned char k,prec; bool assignable;} Operator;
+static const struct {Operator single,doubled,equal;} ops[128]={
+    ['|']={.single={X_OR,3,true}, .doubled={X_LOR,1,false}},
+    ['&']={.single={X_AND,5,true},.doubled={X_LAND,2,false}},
+    ['^']={.single={X_XOR,4,true}},
+    ['=']={.equal={X_EQ,6,false}}, ['!']={.equal={X_NE,6,false}},
+    ['<']={.single={X_LT,7,false},.doubled={X_SHL,8,true},.equal={X_LE,7,false}},
+    ['>']={.single={X_GT,7,false},.doubled={X_SHR,8,true},.equal={X_GE,7,false}},
+    ['+']={.single={X_ADD,9,true}}, ['-']={.single={X_SUB,9,true}},
+    ['*']={.single={X_MUL,10,true}}, ['/']={.single={X_DIV,10,true}},
+    ['%']={.single={X_MOD,10,true}}
+};
+static const Operator *operator_for(const Tok *t,bool compound){
+    if(t->kind!=T_PUNCT)return NULL;
+    const unsigned char *s=(const unsigned char *)t->text;
+    unsigned c=*s++;
+    if(!c||c>=sizeof ops/sizeof *ops)return NULL;
+    const Operator *op=&ops[c].single;
+    if(*s=='='&&!compound){op=&ops[c].equal;s++;}
+    else if(*s==c){op=&ops[c].doubled;s++;}
+    if(!op->prec)return NULL;
+    if(compound && (!op->assignable || *s++!='='))return NULL;
+    return *s?NULL:op;
+}
+static Expr *binary(Parser *p,ExprKind k,SrcLoc at,Expr *a,Expr *b){
+    a=p_value(a);b=p_value(b);Type *l=a->type,*r=b->type;
+    if(k==X_LAND||k==X_LOR){
+        if(!fe_has_truth(l)||!fe_has_truth(r))fe_error(at,"logical operator requires scalar operands");
+        return mk(k,sint(),at,a,b);
+    }
+    if(l->kind==TY_COMPLEX||r->kind==TY_COMPLEX){
+        if(k!=X_EQ&&k!=X_NE&&k!=X_MUL)
+            fe_error(at,"native complex arithmetic and ordered comparison are not implemented");
+        if((l->kind!=TY_COMPLEX&&!arith(l))||(r->kind!=TY_COMPLEX&&!arith(r)))
+            fe_error(at,"complex operation requires arithmetic operands");
+        if((l->kind==TY_COMPLEX&&l->is_atomic)||(r->kind==TY_COMPLEX&&r->is_atomic))
+            fe_error(at,"native atomic complex operation is not implemented");
+        Type *result=sint();
+        if(k==X_MUL){
+            result=fe_usual(l,r);
+            /* A scalar operand's load qualifiers do not qualify the
+               arithmetic result's real/imaginary component type. */
+            Type *component=result->base;
+            if(qual(component)){
+                Type *unqualified=fe_basic(TY_FLOAT,component->bits);
+                unqualified->float_family=component->float_family;
+                result->base=unqualified;
+            }
+        }
+        return mk(k,result,at,promote(a),promote(b));
+    }
+    bool eq=k==X_EQ||k==X_NE,cmp=eq||k==X_LT||k==X_GT||k==X_LE||k==X_GE;
+    if(ptr(l)||ptr(r)||l->kind==TY_NULLPTR||r->kind==TY_NULLPTR){
+        if(k==X_ADD&&!ptr(l)&&ptr(r))return binary(p,k,at,b,a);
+        if((k==X_ADD||k==X_SUB)&&step_pointer(p,l)&&fe_is_integer(r))return mk(k,l,at,a,promote(b));
+        bool both=ptr(l)&&ptr(r);
+        bool arrays=both&&p->options&&(p->options->c23||p->options->gnu)&&
+            l->base->kind==TY_ARRAY&&r->base->kind==TY_ARRAY&&array_assignable(l->base,r->base);
+        if(arrays&&(cmp||k==X_SUB)&&array_cv(l->base)!=array_cv(r->base))
+            p_c11_compat(p,at,"pointers to arrays with different qualifiers before C23");
+        if(k==X_SUB&&step_pointer(p,l)&&ptr(r)&&(compatible(l->base,r->base)||arrays)){
+            /* Subtraction counts elements; unlike p+i, no quotient exists at zero stride. */
+            if(!l->base->size&&!p_is_vm(l->base)&&(aggregate(l->base)||l->base->kind==TY_ARRAY))
+                fe_error(at,"subtraction of pointers to zero-sized objects");
+            return mk(k,sword(),at,a,b);
+        }
+        if(cmp && ((ptr(l)&&ptr(r)&&(compatible(l->base,r->base)||arrays||(eq&&(l->base->kind==TY_VOID||r->base->kind==TY_VOID))))||(eq&&((nullvalue(a)&&nullvalue(b))||(ptr(l)&&nullvalue(b))||(ptr(r)&&nullvalue(a))))))
+            {
+                Type *address=ptr(l)?l:ptr(r)?r:fe_ptr(fe_basic(TY_VOID,0));
+                return mk(k,sint(),at,p_convert(a,address),p_convert(b,address));
+            }
+        if(l->kind==TY_NULLPTR||r->kind==TY_NULLPTR){
+            fe_semantic_error(at,cmp&&!eq&&(ptr(l)||ptr(r))?
+                "ordered comparison of a pointer with nullptr_t":"invalid operands involving nullptr_t");
+            return integer(at,sint(),0);
+        }
+        fe_error(at,"invalid pointer operands");
+    }
+    if(!arith(l)||!arith(r))fe_error(at,"expected arithmetic operands");
+    if(k==X_SHL||k==X_SHR||k==X_MOD||k==X_AND||k==X_XOR||k==X_OR){
+        if(!fe_is_integer(l)||!fe_is_integer(r))fe_error(at,"operator requires integer operands");
+    }
+    a=promote(a);b=promote(b);
+    if(k==X_SHL||k==X_SHR){
+        Expr *shift=mk(k,a->type,at,a,b);
+        /* GNU accepts wrapping signed left shifts as a constant-expression
+           extension. Keep the decision on the AST for static initializers
+           later folded without a Parser. Shift counts are still checked. */
+        shift->integer=k==X_SHL&&p->options&&p->options->gnu&&!p->options->pedantic_errors;
+        return shift;
+    }
+    Type *common=fe_usual(a->type,b->type);
+    return mk(k,cmp?sint():common,at,p_convert(a,common),p_convert(b,common));
+}
+static Expr *binparse(Parser *p,unsigned min){
+    Expr *e=cast(p);
+    for(;;){const Operator *op=operator_for(p_current(p),false);
+        if(!op||op->prec<min)break;
+        SrcLoc at=p_next(p).loc;
+        Expr *rhs=binparse(p,op->prec+1);e=binary(p,op->k,at,e,rhs);
+    }return e;
+}
+/* Compatible C23 record declarations in distinct scopes can disagree on
+   whether a member's pointed-to array has a known bound. Construct a
+   composite for the conditional, without completing either source tag. */
+typedef struct ConditionalPair ConditionalPair;
+struct ConditionalPair {Type *left,*right,*result;const ConditionalPair *outer;};
+static Type *conditional_composite(Type *a,Type *b,const ConditionalPair *seen){
+    if(a==b||a->kind!=b->kind)return a;
+    switch(a->kind){
+    case TY_ENUM:case TY_STRUCT:case TY_UNION:{
+        if(a->incomplete||b->incomplete)return a->incomplete?b:a;
+        if(a->kind==TY_ENUM||a->tag_identity==b->tag_identity)return a;
+        /* Register the new record before walking its fields: a recursive
+           pointer member needs to keep the completed composite as well. */
+        for(const ConditionalPair *p=seen;p;p=p->outer)
+            if(p->left==a&&p->right==b)return p->result;
+        Type *r=fe_alloc(sizeof(*r));*r=*a;
+        ConditionalPair pair={a,b,r,seen};
+        r->field_index=NULL; /* The cloned fields below have new identities. */
+        Field **tail=&r->fields;
+        for(Field *x=a->fields,*y=b->fields;x&&y;x=x->next,y=y->next){
+            Field *f=fe_alloc(sizeof(*f));*f=*x;f->next=NULL;
+            /* GCC treats direct flexible and zero-length members as
+               compatible, but preserves the left record's member bound. */
+            if(x->type->kind!=TY_ARRAY||y->type->kind!=TY_ARRAY||
+               x->type->incomplete==y->type->incomplete)
+                f->type=conditional_composite(x->type,y->type,&pair);
+            *tail=f;tail=&f->next;
+        }
+        return r;
+    }
+    case TY_PTR:case TY_ARRAY:case TY_FN:{
+        Type *pick=a;
+        if((a->kind==TY_ARRAY&&a->incomplete&&!b->incomplete)||
+           (a->kind==TY_FN&&!a->prototype&&b->prototype))pick=b;
+        Type *base=conditional_composite(a->base,b->base,seen);
+        Var *params=pick->params;
+        if(a->kind==TY_FN&&a->prototype&&b->prototype&&a->params!=b->params){
+            Var **tail=&params;
+            for(Var *x=a->params,*y=b->params;x&&y;x=x->next,y=y->next){
+                Type *t=conditional_composite(x->type,y->type,seen);
+                if(t==x->type&&tail==&params)continue;
+                if(tail==&params){
+                    for(Var *old=a->params;old!=x;old=old->next){
+                        Var *v=fe_alloc(sizeof(*v));*v=*old;*tail=v;tail=&v->next;
+                    }
+                }
+                Var *v=fe_alloc(sizeof(*v));*v=*x;v->type=t;*tail=v;tail=&v->next;
+            }
+        }
+        if(base!=pick->base||params!=pick->params){
+            Type *r=fe_alloc(sizeof(*r));*r=*pick;r->base=base;r->params=params;pick=r;
+        }
+        return a->kind==TY_FN?fe_function_effects(pick,a->fn_effects|b->fn_effects):pick;
+    }
+    default:return a;
+    }
+}
+Type *fe_composite_types(Type *a,Type *b){return conditional_composite(a,b,NULL);}
+/* Arrays carry their element qualification transparently, unlike an
+   additional pointer level. Merge const/volatile through array dimensions
+   where C23 (or legacy GNU C) permits array element qualification. */
+static Type *conditional_pointee(Type *a,Type *b,bool array_quals){
+    Type *pick=a,*element=NULL;
+    if(array_quals&&a->kind==TY_ARRAY&&b->kind==TY_ARRAY){
+        if(!a->incomplete&&!b->incomplete&&!fe_vla_dimension(a)&&!fe_vla_dimension(b)&&a->count!=b->count)
+            return NULL;
+        element=conditional_pointee(a->base,b->base,true);
+        if(!element)return NULL;
+        if(a->incomplete&&!b->incomplete)pick=b;
+    }else if(a->kind==TY_VOID||b->kind==TY_VOID){
+        pick=b->kind==TY_VOID?b:a;
+        /* Ordinary void works as a common target for object pointers;
+           atomic void is only compatible with another void target. */
+        if(a->kind!=b->kind&&pick->is_atomic)return NULL;
+    }else if(a->is_atomic==b->is_atomic&&compatible(a,b)){
+        pick=fe_composite_types(a,b);
+    }else return NULL;
+    unsigned q=qual(a)|qual(b);
+    if(array_quals&&pick->kind==TY_VOID)q=target_qual(a,true)|target_qual(b,true);
+    bool is_const=(q&1)!=0;
+    /* Atomic qualification is not merged like const or volatile. Preserve
+       it only when both compatible pointed-to types already have it. */
+    bool is_atomic=a->is_atomic&&b->is_atomic;
+    bool is_volatile=(q&2)!=0;
+    bool is_restrict=(q&8)!=0&&pick->kind==TY_PTR;
+    if((!element||element==pick->base)&&is_const==pick->is_const&&
+       is_atomic==pick->is_atomic&&is_volatile==pick->is_volatile&&is_restrict==pick->is_restrict)return pick;
+    Type *base=fe_alloc(sizeof(*base));*base=*pick;
+    if(element)base->base=element;
+    base->is_const=is_const;base->is_atomic=is_atomic;base->is_volatile=is_volatile;base->is_restrict=is_restrict;
+    return base;
+}
+static Expr *conditional(Parser *p){
+    Expr *cond=binparse(p,1);if(!p_accept(p,"?"))return cond;
+    cond=p_value(cond);if(!fe_has_truth(cond->type))fe_error(cond->loc,"condition must be scalar");
+    bool omitted=fe_eq(p_peek(p),":");
+    if(omitted && (!p->options || !p->options->gnu))
+        fe_error(p_peek(p).loc,"empty true operand requires GNU conditional-expression syntax");
+    if(omitted)p_pedantic(p,p_peek(p).loc,"ISO C forbids omitting the middle term of a '?:' expression");
+    Expr *a=omitted?cond:p_value(p_expr(p));
+    p_expect(p,":");Expr *b=p_value(conditional(p));Type *t=NULL,*l=a->type,*r=b->type;
+    if(arith(l)&&arith(r)){a=promote(a);b=promote(b);t=fe_usual(a->type,b->type);}
+    else if(ptr(l)&&nullvalue(b))t=l;else if(ptr(r)&&nullvalue(a))t=r;
+    else if(ptr(l)&&ptr(r)){
+        bool array_quals=!p->options||p->options->gnu||p->options->c23;
+        Type *base=conditional_pointee(l->base,r->base,array_quals);
+        if(base){
+            Type *a=l->base,*b=r->base;
+            if(array_quals&&base->kind==TY_VOID&&
+                ((a->kind==TY_ARRAY&&(array_cv(a)&~qual(b)))||
+                 (b->kind==TY_ARRAY&&(array_cv(b)&~qual(a)))))
+                p_c11_compat(p,cond->loc,"pointer to array loses qualifier in conditional before C23");
+            if(array_quals&&a->kind==TY_ARRAY&&b->kind==TY_ARRAY&&array_cv(a)!=array_cv(b))
+                p_c11_compat(p,cond->loc,"pointers to arrays with different qualifiers before C23");
+            t=fe_ptr(base);
+        }else if(l->base->is_atomic||r->base->is_atomic||
+                 (p->options&&p->options->c23&&(l->base->kind==TY_ARRAY||r->base->kind==TY_ARRAY||
+                                              (aggregate(l->base)&&aggregate(r->base))))){
+            fe_semantic_error(cond->loc,"pointer type mismatch in conditional expression: incompatible conditional arms");
+            t=fe_ptr(fe_basic(TY_VOID,0));
+        }
+    }else if(compatible(l,r))t=l;
+    if(!t&&(l->kind==TY_NULLPTR||r->kind==TY_NULLPTR)){
+        fe_semantic_error(a->loc,"type mismatch in conditional expression involving nullptr_t");
+        return integer(cond->loc,sint(),0);
+    }
+    if(!t)fe_error(a->loc,"incompatible conditional arms");
+    Expr *e=mk(X_COND,t,cond->loc,cond,p_convert(a,t));
+    e->c=p_convert(b,t);e->integer=omitted;return e;
+}
+Expr *p_assignment(Parser *p){
+    Expr *a=conditional(p);const Operator *op=operator_for(p_current(p),true);
+    if(!op&&!fe_eq(p_peek(p),"="))return a;
+    modifiable(a);Tok t=p_next(p);Expr *b=p_assignment(p);Expr *e=mk(X_ASSIGN,a->type,t.loc,a,NULL);
+    if(op){
+        Expr *converted=binary(p,op->k,t.loc,a,b);
+        if(converted->type->kind==TY_COMPLEX&&a->type->is_atomic)
+            fe_error(t.loc,"native atomic compound complex operation is not implemented");
+        e->integer=op->k;e->b=converted->b;e->c=converted;
+    }
+    else{
+        Type *dest=a->type;
+        if(dest->kind==TY_ENUM&&!dest->uns&&dest->bits&&fe_is_integer(b->type)&&
+           (!p->options||!p->options->no_warn_overflow)&&p_is_ice(b)){
+            FoldWord value=const_value(p,b),converted=truncate_to(value,dest);
+            bool sign_changed=(converted>>127)&&b->type->uns;
+            if(value!=converted||sign_changed)
+                fe_warn(b->loc,"overflow in conversion from %u-bit integer to signed %u-bit enum [-Woverflow]",
+                        b->type->bits,dest->bits);
+        }
+        e->b=assign_in(p,b,dest);
+    }
+    return e;
+}
+static Expr *nested_type_ref(Parser *p,Expr *e,bool pointer){
+    if(p_is_vm(e->type->base)&&p->function!=e->var->lexical_owner)
+        fe_error(e->loc,"variably modified nested function type requires its declaring function");
+    ++p->nested_typeof_refs;
+    return mk(X_NESTED_TYPE_REF,pointer?fe_ptr(e->type):e->type,e->loc,NULL,NULL);
+}
+Expr *p_expr(Parser *p){
+    Expr *a=p_assignment(p);
+    while(p_accept(p,",")){
+        Expr *b=p_assignment(p);
+        if(p->nested_typeof_depth&&p_nested_designator(b))b=nested_type_ref(p,b,true);
+        else b=p_value(b);
+        a=mk(X_COMMA,b->type,a->loc,p_value(a),b);
+    }
+    return a;
+}
+Expr *p_typeof_expression(Parser *p){
+    unsigned saved=p->nested_typeof_refs;
+    ++p->nested_typeof_depth;
+    Expr *e=p_expr(p);
+    if(p_nested_designator(e))e=nested_type_ref(p,e,false);
+    --p->nested_typeof_depth;
+    unsigned count=p->nested_typeof_refs-saved;
+    p->nested_typeof_refs=saved;
+    if(count){
+        /* The eventual result only supplies a type. No operator, argument,
+           initializer or discarded left arm may consume its address. */
+        const Expr *result=e;
+        while(result->kind==X_COMMA)result=result->b;
+        if(count!=1||result->kind!=X_NESTED_TYPE_REF)
+            fe_semantic_error(e->loc,"nested function in typeof may supply a type but not a function value");
+    }
+    return e;
+}
+static FoldWord truncate_to(FoldWord u,Type *t){
+    if(fe_is_bool(t))return !!u;
+    unsigned n=t->bits;
+    if(n && n<128){FoldWord mask=((FoldWord)1<<n)-1;u&=mask;if(!t->uns && (u>>(n-1)))u|=~mask;}
+    return u;
+}
+static uint64_t constant_addr(Parser *p,Expr *e){
+    if(e->kind==X_DEREF)return p_const(p,e->a);
+    if(e->kind==X_FIELD)return constant_addr(p,e->a)+e->field->offset;
+    if(e->kind==X_INDEX)return p_const(p,e->a)+e->type->size*p_const(p,e->b);
+    fe_error(e->loc,"address is not an integer constant");
+}
+static Expr *constant_object(Expr *e);
+static Expr *constant_aggregate_value(Expr *e) {
+    if(!e||(!aggregate(e->type)&&e->type->kind!=TY_ARRAY))return e;
+    if(e->kind==X_VAR||e->kind==X_CAST||e->kind==X_FIELD||e->kind==X_INDEX)
+        return constant_object(e);
+    return e;
+}
+static Expr *constant_object(Expr *e){
+    if(e->kind==X_INIT_LIST&&e->constexpr_literal)
+        return aggregate(e->type)||e->type->kind==TY_ARRAY?e:e->a;
+    if(e->kind==X_CAST&&aggregate(e->type)&&fe_types_compatible(e->type,e->a->type,true))
+        return constant_object(e->a);
+    if(e->kind==X_INDEX && p_is_ice(e->b)){
+        uint64_t i=p_const(NULL,e->b);Expr *base=e->a;
+        while(base->kind==X_CAST)base=base->a;
+        if(base->type->kind!=TY_ARRAY || i>=base->type->count)return NULL;
+        Expr *init=base->kind==X_STRING?base:constant_object(base);
+        if(!init)return NULL;
+        if(init->kind==X_STRING){
+            size_t w=e->type->size,off=(size_t)i*w;uint64_t v=0;
+            if(w>8)return NULL;
+            for(size_t j=0;j<w && off+j<init->len;j++)v|=(uint64_t)(unsigned char)init->bytes[off+j]<<(8*j);
+            return integer(e->loc,e->type,v);
+        }
+        if(init->kind!=X_INIT_LIST)return NULL;
+        Expr *x=init->a;while(x&&i--)x=x->next;return x?constant_aggregate_value(x):zero(e->type,e->loc);
+    }
+    if(e->kind==X_VAR && e->var->is_constexpr){
+        Expr *value=e->var->initializer;
+        if(value&&aggregate(e->type)&&(value->kind==X_CAST||value->kind==X_VAR||
+                                      value->kind==X_FIELD||value->kind==X_INDEX))
+            return constant_object(value);
+        return value;
+    }
+    if(e->kind==X_FIELD){
+        Expr *base=constant_object(e->a);
+        if(e->a->type->kind==TY_COMPLEX){
+            if(e->a->kind==X_COMPLEX_VALUE)base=e->a;
+            while(base&&(base->kind==X_INIT_LIST||base->kind==X_CAST))base=base->a;
+            return base&&base->kind==X_COMPLEX_VALUE?(e->field->offset?base->b:base->a):NULL;
+        }
+        if(!base||base->kind!=X_INIT_LIST)return NULL;
+        Expr *x=base->a;
+        if(e->a->type->kind==TY_UNION){
+            Field *active=base->field;
+            if(!active){
+                active=e->a->type->fields;
+                while(active&&fe_field_is_padding(active))active=active->next;
+            }
+            if(active!=e->field)return NULL;
+            return x?constant_aggregate_value(x):zero(e->type,e->loc);
+        }
+        for(Field *f=e->a->type->fields;f!=e->field&&f;f=f->next)if(x)x=x->next;
+        return x?constant_aggregate_value(x):zero(e->type,e->loc);
+    }return NULL;
+}
+/* Keep the scalar conversions induced by each stage of a complex cast
+   (narrowing then widening must not regain the lost information). */
+bool p_constant_complex_parts(Expr *e,Expr **real,Expr **imag){
+    if(!e||e->type->kind!=TY_COMPLEX)return false;
+    if(e->kind==X_COMPLEX_VALUE){*real=e->a;*imag=e->b;return true;}
+    Expr *source=NULL;
+    if(e->kind==X_CAST)source=e->a;
+    else if(e->kind==X_INIT_LIST&&e->a&&!e->a->next)source=e->a;
+    else if(e->kind==X_VAR&&e->var->initializer&&!strncmp(e->var->name,".c23.compound.",14))
+        source=e->var->initializer;
+    else if(e->kind==X_VAR||e->kind==X_FIELD||e->kind==X_INDEX)source=constant_object(e);
+    if(!source||source==e||!p_constant_complex_parts(source,real,imag))return false;
+    *real=p_convert(*real,e->type->base);
+    *imag=p_convert(*imag,e->type->base);
+    return true;
+}
+bool p_is_ice(Expr *e){
+    if(!e||!fe_is_integer(e->type))return false;
+    switch(e->kind){
+    case X_INT:return true;
+    case X_VAR:case X_FIELD:case X_INDEX:case X_INIT_LIST:{Expr *x=constant_object(e);return x && p_is_ice(x);}
+    case X_CAST:return e->a->kind==X_FLOAT || p_is_ice(e->a);
+    case X_NEG:case X_BNOT:case X_NOT:return p_is_ice(e->a);
+    case X_COND:return p_is_ice(e->a) && p_is_ice(const_value(NULL,e->a)?e->b:e->c);
+    case X_LAND:case X_LOR:
+        if(!p_is_ice(e->a))return false;
+        if((const_value(NULL,e->a)!=0)==(e->kind==X_LOR))return true;
+        return p_is_ice(e->b);
+    default:return e->kind>=X_ADD&&e->kind<=X_NE&&p_is_ice(e->a)&&p_is_ice(e->b);
+    }
+}
+/* An arithmetic constant expression can contain a float anywhere along
+   an explicit cast chain. Keep this separate from C's stronger ICE rule,
+   which applies to constexpr integer destinations and static assertions. */
+static bool constexpr_arithmetic(Expr *e){
+    if(!e||!arith(e->type))return false;
+    switch(e->kind){
+    case X_INT:case X_FLOAT:return true;
+    case X_VAR:case X_FIELD:case X_INDEX:case X_INIT_LIST:
+        return constexpr_arithmetic(constant_object(e));
+    case X_CAST:case X_NEG:case X_NOT:case X_BNOT:
+        return constexpr_arithmetic(e->a);
+    case X_COND:
+        return constexpr_arithmetic(e->a)&&
+            constexpr_arithmetic(p_const_truth(NULL,e->a)?e->b:e->c);
+    case X_LAND:case X_LOR:
+        if(!constexpr_arithmetic(e->a))return false;
+        return p_const_truth(NULL,e->a)==(e->kind==X_LOR)||
+            constexpr_arithmetic(e->b);
+    default:
+        return e->kind>=X_ADD&&e->kind<=X_NE&&
+            constexpr_arithmetic(e->a)&&constexpr_arithmetic(e->b);
+    }
+}
+/* A constexpr pointer object stores only the null pointer. Verify the
+   permitted value without address evaluation or pointer dereferencing. */
+static bool constexpr_null_pointer(Parser *p,Expr *e){
+    if(!e)return false;
+    switch(e->kind){
+    case X_INT:return const_value(p,e)==0;
+    case X_VAR:case X_FIELD:case X_INDEX:case X_INIT_LIST:
+        return constexpr_null_pointer(p,constant_object(e));
+    case X_CAST:
+        if(ptr(e->a->type)||e->a->type->kind==TY_NULLPTR)return constexpr_null_pointer(p,e->a);
+        return p_is_ice(e->a)&&const_value(p,e->a)==0;
+    case X_COND:
+        return constexpr_arithmetic(e->a)&&
+            constexpr_null_pointer(p,p_const_truth(p,e->a)?e->b:e->c);
+    default:return false;
+    }
+}
+/* Check the lowered initializer tree after the per-assignment checks.
+   This also covers copies of already initialized aggregate constants. */
+void p_check_constexpr(Parser *p,Expr *e){
+    if(e->kind==X_INIT_LIST){
+        for(Expr *i=e->a;i;i=i->next)p_check_constexpr(p,i);
+    }else if(e->kind==X_COMPLEX_VALUE){
+        p_check_constexpr(p,e->a);p_check_constexpr(p,e->b);
+    }else if(e->kind==X_STRING&&e->type->kind==TY_ARRAY){
+        return;
+    }else if(ptr(e->type)||e->type->kind==TY_NULLPTR){
+        if(!constexpr_null_pointer(p,e))
+            fe_semantic_error(e->loc,"'constexpr' pointer initializer is not null");
+    }else if(e->type->kind==TY_FLOAT){
+        if(constexpr_arithmetic(e))(void)p_const_real(p,e);
+        else fe_semantic_error(e->loc,"initializer element is not a constant expression");
+    }else if(fe_is_integer(e->type)){
+        if(p_is_ice(e))(void)const_value(p,e);
+        else fe_semantic_error(e->loc,"initializer element is not constant");
+    }else if(e->kind==X_CAST&&
+             ((e->type->kind==TY_COMPLEX&&e->a->type->kind==TY_COMPLEX)||
+              (aggregate(e->type)&&fe_types_compatible(e->type,e->a->type,true)))){
+        p_check_constexpr(p,e->a);
+    }else if(!constant_object(e)){
+        fe_semantic_error(e->loc,"initializer element is not constant");
+    }
+}
+/* Round at each source precision, not just once on storage. Integer to
+   floating conversion must distinguish signed/unsigned all the way to 128. */
+/* Keep special constants in target format through non-arithmetic value
+   wrappers; going through a host float conversion would quiet an sNaN. */
+static unsigned real_fraction(unsigned width){return width==32?23:width==64?52:63;}
+static void convert_raw_real(unsigned src,unsigned dst,uint64_t *bits,uint16_t *exp){
+    unsigned sf=real_fraction(src),df=real_fraction(dst);
+    bool negative=src==80?(*exp&0x8000)!=0:(*bits>>(src-1))!=0;
+    uint64_t fraction=*bits&((UINT64_C(1)<<sf)-1);
+    bool nan=fraction!=0;
+    if(df<sf)fraction>>=sf-df;else fraction<<=df-sf;
+    if(nan)fraction|=UINT64_C(1)<<(df-1); /* changing format quiets an sNaN */
+    *bits=fraction|(dst==32?UINT64_C(0x7f800000):
+                   dst==64?UINT64_C(0x7ff0000000000000):UINT64_C(1)<<63);
+    *exp=dst==80?(negative?0xffff:0x7fff):0;
+    if(dst!=80&&negative)*bits|=UINT64_C(1)<<(dst-1);
+}
+bool p_raw_real(Expr *e,uint64_t *bits,uint16_t *exp){
+    if(!e||e->type->kind!=TY_FLOAT)return false;
+    if(e->kind==X_FLOAT&&e->real_raw){*bits=e->integer;*exp=e->real_exponent;return true;}
+    if(e->kind==X_NEG&&p_raw_real(e->a,bits,exp)){
+        if(e->type->bits==80)*exp^=0x8000;
+        else *bits^=UINT64_C(1)<<(e->type->bits-1);
+        return true;
+    }
+    Expr *v=NULL;
+    if(e->kind==X_CAST||e->kind==X_INIT_LIST)v=e->a;
+    else if(e->kind==X_COND)v=p_const_truth(NULL,e->a)?e->b:e->c;
+    else if(e->kind==X_VAR||e->kind==X_FIELD||e->kind==X_INDEX)v=constant_object(e);
+    if(!v||v->type->kind!=TY_FLOAT||!p_raw_real(v,bits,exp))return false;
+    if(v->type->bits!=e->type->bits)
+        convert_raw_real(v->type->bits,e->type->bits,bits,exp);
+    return true;
+}
+static bool raw_signals(Expr *e){
+    uint64_t bits;uint16_t exp;
+    if(!p_raw_real(e,&bits,&exp))return false;
+    unsigned fraction=real_fraction(e->type->bits);
+    uint64_t quiet=UINT64_C(1)<<(fraction-1);
+    return !(bits&quiet)&&(bits&(quiet-1));
+}
+long double p_const_real(Parser *p,Expr *e){
+    long double x=0;
+    if(e->type->kind!=TY_FLOAT){FoldWord u=const_value(p,e);
+        return (e->type->uns||e->type->kind==TY_PTR)?(long double)u:(long double)(FoldSigned)u;}
+    switch(e->kind){
+    case X_FLOAT:
+        if(!e->real_raw)x=e->real;
+        else if(e->type->bits==32){uint32_t u=(uint32_t)e->integer;
+            if(u&0x7fffff)u|=0x400000;
+            float f;memcpy(&f,&u,4);x=f;}
+        else if(e->type->bits==64){uint64_t u=e->integer;
+            if(u&UINT64_C(0xfffffffffffff))u|=UINT64_C(0x8000000000000);
+            double d;memcpy(&d,&u,8);x=d;}
+        else {unsigned char raw[sizeof(long double)]={0};
+            uint64_t u=e->integer;
+            if(u&UINT64_C(0x7fffffffffffffff))u|=UINT64_C(0x4000000000000000);
+            memcpy(raw,&u,8);memcpy(raw+8,&e->real_exponent,2);memcpy(&x,raw,sizeof x);}
+        break;
+    case X_CAST:x=p_const_real(p,e->a);break;
+    case X_NEG:x=-p_const_real(p,e->a);break;
+    case X_ADD:x=p_const_real(p,e->a)+p_const_real(p,e->b);break;
+    case X_SUB:x=p_const_real(p,e->a)-p_const_real(p,e->b);break;
+    case X_MUL:x=p_const_real(p,e->a)*p_const_real(p,e->b);break;
+    case X_DIV:x=p_const_real(p,e->a)/p_const_real(p,e->b);break;
+    case X_VAR:case X_FIELD:case X_INDEX:case X_INIT_LIST:{Expr *v=constant_object(e);
+        if(!v)fe_error(e->loc,"initializer is not a floating constant");
+        x=p_const_real(p,v);break;}
+    case X_COND:x=p_const_real(p,p_const_truth(p,e->a)?e->b:e->c);break;
+    default:fe_error(e->loc,"expected arithmetic constant expression");
+    }
+    return e->type->bits==32?(long double)(float)x:e->type->bits==64?(long double)(double)x:x;
+}
+static bool const_test(Parser *p,Expr *e){
+    /* Static scalar initializers may fold addresses that are not integer
+       constant expressions. Do not extend static assertion semantics. */
+    return p?const_value(p,e)!=0:p_const_truth(NULL,e);
+}
+/* Keep arithmetic in the unsigned 128-bit carrier so checking the
+   target's signed result never invokes host signed overflow. */
+static FoldWord fold_sign(Type *t){
+    return fe_is_integer(t)&&!t->uns&&t->bits?((FoldWord)1<<(t->bits-1)):0;
+}
+static void fold_overflow(Expr *e){
+    fe_error(e->loc,"signed integer overflow in constant expression");
+}
+static const char *try_int_bin(Expr *e,FoldWord a,FoldWord b,FoldWord *out){
+    bool uns=e->a->type->uns;FoldWord v=0;
+    FoldWord sign=fold_sign(e->type);
+    switch(e->kind){
+    case X_ADD:
+        v=a+b;
+        if(sign && !((a^b)&sign) && ((a^v)&sign))return "signed integer overflow in constant expression";
+        break;
+    case X_SUB:
+        v=a-b;
+        if(sign && ((a^b)&sign) && ((a^v)&sign))return "signed integer overflow in constant expression";
+        break;
+    case X_MUL:
+        if(sign&&a&&b){
+            FoldWord ma=a&sign?0-a:a,mb=b&sign?0-b:b;
+            FoldWord limit=sign-!((a^b)&sign);
+            if(mb>limit/ma)return "signed integer overflow in constant expression";
+        }
+        v=a*b;break;
+    case X_DIV:case X_MOD:
+        if(!b)return "division by zero in constant expression";
+        if(!uns && e->type->bits && a==truncate_to((FoldWord)1<<(e->type->bits-1),e->type)&&b==~(FoldWord)0)return "signed division overflow";
+        if(e->kind==X_DIV)v=uns?a/b:(FoldWord)((FoldSigned)a/(FoldSigned)b);
+        else v=uns?a%b:(FoldWord)((FoldSigned)a%(FoldSigned)b);
+        break;
+    case X_SHL:case X_SHR:
+        if(b>=e->a->type->bits)return "invalid constant shift count";
+        if(e->kind==X_SHL && sign && !e->integer && a>((sign-1)>>b))
+            return "signed left shift is not representable in constant expression";
+        v=e->kind==X_SHL?a<<b:uns?a>>b:(FoldWord)((FoldSigned)a>>b);break;
+    case X_AND:v=a&b;break;case X_OR:v=a|b;break;case X_XOR:v=a^b;break;
+    case X_EQ:v=a==b;break;case X_NE:v=a!=b;break;
+    case X_LT:v=uns?a<b:(FoldSigned)a<(FoldSigned)b;break;case X_LE:v=uns?a<=b:(FoldSigned)a<=(FoldSigned)b;break;
+    case X_GT:v=uns?a>b:(FoldSigned)a>(FoldSigned)b;break;case X_GE:v=uns?a>=b:(FoldSigned)a>=(FoldSigned)b;break;
+    default:return "not a constant expression";
+    }*out=truncate_to(v,e->type);return NULL;
+}
+static FoldWord const_value(Parser *p,Expr *e){
+    FoldWord a,b;
+    switch(e->kind){
+    case X_ADDR:return constant_addr(p,e->a);
+    case X_INT:{
+        FoldWord u=e->integer;if(e->bytes){u=0;for(const char *q=e->bytes;*q;q++)u=u*10+(*q-'0');}
+        return truncate_to(u,e->type);
+    }
+    case X_VAR:case X_FIELD:case X_INDEX:case X_INIT_LIST:{Expr *x=constant_object(e);if(x)return const_value(p,x);break;}
+    case X_CAST:
+        if(e->a->type->kind==TY_COMPLEX&&fe_is_bool(e->type))return p_const_truth(p,e->a);
+        if(e->a->type->kind==TY_FLOAT&&fe_is_integer(e->type)){
+        long double f=p_const_real(p,e->a);if(fe_is_bool(e->type))return f!=0;
+        unsigned n=e->type->bits;bool unsigned_type=e->type->uns;
+        long double limit=(long double)((FoldWord)1<<(n-1));
+        if(unsigned_type)limit*=2;
+        long double min=unsigned_type?0:-limit, lower=min-1;
+        /* Truncation permits -0.5 -> unsigned zero and, say, -256.5 ->
+           signed _BitInt(9). For wide targets min-1 can round to min in
+           host extended precision, in which case min itself stays valid. */
+        if(!(f<limit && (lower==min?f>=min:f>lower)))
+            fe_error(e->loc,"floating constant is out of range for integer conversion");
+        if(unsigned_type)return truncate_to((FoldWord)f,e->type);
+        return truncate_to((FoldWord)(FoldSigned)f,e->type);}
+        return truncate_to(const_value(p,e->a),e->type);
+    case X_LAND:return const_test(p,e->a)&&const_test(p,e->b);
+    case X_LOR:return const_test(p,e->a)||const_test(p,e->b);
+    case X_COND:return const_value(p,const_test(p,e->a)?e->b:e->c);
+    case X_NEG:{
+        FoldWord operand=const_value(p,e->a),sign=fold_sign(e->type);
+        if(sign && operand==truncate_to(sign,e->type))fold_overflow(e);
+        return truncate_to(0-operand,e->type);
+    }
+    case X_NOT:return !const_test(p,e->a);
+    case X_BNOT:return truncate_to(~const_value(p,e->a),e->type);
+    default:break;
+    }
+    if(!e->a||!e->b||e->kind<X_ADD||e->kind>X_NE)fe_error(e->loc,"expected integer constant expression");
+    if(e->a->type->kind==TY_FLOAT && e->kind>=X_LT && e->kind<=X_NE){
+        long double l=p_const_real(p,e->a),r=p_const_real(p,e->b);
+        switch(e->kind){case X_LT:return l<r;case X_GT:return l>r;case X_LE:return l<=r;case X_GE:return l>=r;case X_EQ:return l==r;default:return l!=r;}
+    }
+    if(!p&&(e->kind==X_EQ||e->kind==X_NE)){
+        bool l,r;
+        if(fe_static_address_truth(e->a,&l)&&fe_static_address_truth(e->b,&r)&&!(l&&r))
+            return (e->kind==X_EQ)==(l==r);
+    }
+    a=const_value(p,e->a);b=const_value(p,e->b);
+    FoldWord result;
+    const char *error=try_int_bin(e,a,b,&result);
+    if(error)fe_error(e->loc,"%s",error);
+    return result;
+}
+uint64_t p_const(Parser *p,Expr *e){return (uint64_t)const_value(p,e);}
+static bool const_complex_truth(Parser *p,Expr *e){
+    switch(e->kind){
+    case X_COMPLEX_VALUE:{
+        /* Both components must be arithmetic constant expressions even
+           if the first is already nonzero. */
+        long double real=p_const_real(p,e->a),imag=p_const_real(p,e->b);
+        return real!=0||imag!=0;
+    }
+    case X_COND:
+        return const_complex_truth(p,p_const_truth(p,e->a)?e->b:e->c);
+    case X_CAST:case X_INIT_LIST:
+        if(e->a&&e->a->type->kind==TY_COMPLEX&&compatible(e->type,e->a->type))
+            return const_complex_truth(p,e->a);
+        break;
+    case X_VAR:case X_FIELD:case X_INDEX:{
+        Expr *v=constant_object(e);
+        if(v&&v!=e)return const_complex_truth(p,v);
+        break;
+    }
+    default:break;
+    }
+    fe_error(e->loc,"expected arithmetic constant expression for complex truth conversion");
+}
+bool p_const_truth(Parser *p,Expr *e){
+    bool truth;
+    if(e->type->kind==TY_COMPLEX)return const_complex_truth(p,e);
+    if(!p&&fe_static_address_truth(e,&truth))return truth;
+    return e->type->kind==TY_FLOAT?p_const_real(p,e)!=0:const_value(p,e)!=0;
+}
+void p_const_words(Parser *p,Expr *e,uint64_t *lo,uint64_t *hi){
+    FoldWord u=const_value(p,e);*lo=(uint64_t)u;*hi=(uint64_t)(u>>64);
+}
+#include "expr_object_size.inc"
+bool p_try_integer_truth(Expr *e,bool *out){
+    FoldWord value;if(!bos_integer(e,&value))return false;
+    *out=value!=0;return true;
+}
+static Expr *zero(Type *t,SrcLoc at){
+    if(t->kind==TY_COMPLEX)return complex_from_real(mk(X_FLOAT,t->base,at,NULL,NULL),t);
+    if(aggregate(t)||t->kind==TY_ARRAY)return mk(X_INIT_LIST,t,at,NULL,NULL);
+    if(t->kind==TY_FLOAT){Expr *e=mk(X_FLOAT,t,at,NULL,NULL);e->real=0.0L;return e;}
+    return integer(at,t,0);
+}
+static void complete_array(Type *t,size_t n,SrcLoc at){
+    if(n>UINT_MAX || (t->base->size && n>UINT_MAX/t->base->size))fe_error(at,"array initializer too large");
+    t->count=n;t->size=(unsigned)(n*t->base->size);t->incomplete=false;
+}
+/* A cursor identifies the current subobject relative to this pair of braces.
+   Advancing from the deepest designator handles both brace elision and the
+   implicit item immediately following a nested designator. */
+typedef struct {
+    Type *parent;size_t index;Field *field;
+    size_t range_first,range_last;bool ranged;
+} MemberPos;
+typedef struct {
+    MemberPos *data;size_t n,cap;
+    Field *flex_field;
+    Type *flex_array; /* object-only incomplete view, never a record member type */
+} Cursor;
+static Type *copy_type(Type *t){
+    Type *copy=fe_alloc(sizeof(*copy));*copy=*t;return copy;
+}
+static Field *next_init_field(Field *f,size_t *i){
+    while(f&&fe_field_is_padding(f)){f=f->next;++*i;}
+    return f;
+}
+static void cursor_push(Cursor *c,Type *t,size_t i,Field *f){
+    f=next_init_field(f,&i);
+    if(t->kind==TY_UNION)i=0;
+    if(c->n==c->cap){c->cap=c->cap?2*c->cap:8;c->data=realloc(c->data,c->cap*sizeof(*c->data));if(!c->data)abort();}
+    c->data[c->n++]=(MemberPos){.parent=t,.index=i,.field=f};
+}
+static Type *member_type(const Cursor *c,MemberPos m,SrcLoc at){
+    if(m.parent->kind==TY_ARRAY) {
+        if(!m.parent->incomplete && m.index>=m.parent->count)fe_error(at,"excess array initializer");
+        if(m.index>=UINT_MAX/(m.parent->base->size?m.parent->base->size:1))fe_error(at,"array initializer too large");
+        return m.parent->base;
+    }
+    if(!m.field)fe_error(at,"excess member initializer");
+    Type *t=m.field->type;
+    if(t->kind==TY_ARRAY&&t->incomplete){
+        if(m.field!=c->flex_field)fe_error(at,"flexible array member initializer requires a GNU static object");
+        return c->flex_array;
+    }
+    return t;
+}
+static void cursor_next(Cursor *c){
+    while(c->n){
+        MemberPos *m=&c->data[c->n-1];
+        m->index++;
+        if(m->parent->kind==TY_ARRAY){
+            if(m->parent->incomplete||m->index<m->parent->count)return;
+        }else if(m->parent->kind!=TY_UNION && m->field){
+            m->field=next_init_field(m->field->next,&m->index);
+            if(m->field)return;
+        }
+        c->n--;
+    }
+}
+static void init_write(Expr *root,Cursor *c,Expr *item,SrcLoc at){
+    Expr *list=root;
+    for(size_t level=0;level<c->n;level++){
+        MemberPos m=c->data[level];Type *t=member_type(c,m,at);
+        if(m.parent->kind==TY_UNION){
+            if(list->field!=m.field)list->a=NULL;
+            list->field=m.field;
+        }
+        Expr **slot=&list->a;Field *pad=m.parent->fields;
+        for(size_t k=0;k<m.index;k++){
+            if(!*slot)*slot=zero(m.parent->kind==TY_ARRAY?m.parent->base:pad->type,at);
+            slot=&(*slot)->next;if(pad)pad=pad->next;
+        }
+        if(level+1==c->n){if(*slot)item->next=(*slot)->next;*slot=item;}
+        else {
+            if(!*slot||(*slot)->kind!=X_INIT_LIST||(*slot)->range_init){
+                Expr *newlist=mk(X_INIT_LIST,t,at,NULL,NULL);
+                if(*slot){
+                    Expr *old=*slot;newlist->next=old->next;
+                    /* A constant string is an array image. Preserve its
+                       unmodified elements in a later nested designator.
+                       A saved runtime aggregate instead initializes this
+                       whole object, so a nested override replaces it. */
+                    if(t->kind==TY_ARRAY&&old->kind==X_STRING&&!old->range_init){
+                        unsigned width=t->base->size;
+                        Expr **entry=&newlist->a;
+                        for(size_t i=0;i<old->len;i+=width){
+                            uint64_t word=0;
+                            for(unsigned j=0;j<width;j++)word|=(uint64_t)(unsigned char)old->bytes[i+j]<<(8*j);
+                            *entry=integer(old->loc,t->base,word);entry=&(*entry)->next;
+                        }
+                    }
+                }
+                *slot=newlist;
+            }
+            list=*slot;
+        }
+    }
+}
+static bool range_constant(Expr *e);
+static const Expr *range_constant_object(const Expr *e){
+    const Expr *x=e;
+    while(x->kind==X_CAST)x=x->a;
+    if(x->kind==X_VAR&&x->var->initializer&&
+       (x->var->is_constexpr||!strncmp(x->var->name,".c23.compound.",14)))
+        return x->var->initializer;
+    return NULL;
+}
+/* GNU stores a nonconstant range initializer as one saved value. In
+   particular a saved record is opaque to a later nested override, while
+   a constant braced image can still be updated member by member. */
+static bool range_constant(Expr *e){
+    if(e->kind==X_INIT_LIST){
+        for(Expr *x=e->a;x;x=x->next)if(!range_constant(x))return false;
+        return true;
+    }
+    if(e->kind==X_COMPLEX_VALUE)return range_constant(e->a)&&range_constant(e->b);
+    if(constant_form(e)||p_is_ice(e)||fe_static_asm_addressable(e))return true;
+    if(e->kind==X_COND&&p_is_ice(e->a))
+        return range_constant(p_const_truth(NULL,e->a)?e->b:e->c);
+    const Expr *object=range_constant_object(e);
+    return object&&object!=e&&range_constant((Expr*)object);
+}
+static Expr *range_clone(const Expr *e){
+    Expr *r=fe_alloc(sizeof(*r));*r=*e;r->next=NULL;
+    if(e->kind==X_INIT_LIST&&!e->range_init){
+        /* Descendant overrides must not modify another member of the range
+           or the original immutable recipe. Non-list expressions are pure
+           AST shapes and can share their non-initializer children. */
+        Expr **dst=&r->a;
+        for(const Expr *x=e->a;x;x=x->next){*dst=range_clone(x);dst=&(*dst)->next;}
+        *dst=NULL;
+    }
+    return r;
+}
+static void range_write(Expr *root,Cursor *c,size_t level,const Expr *value,
+                        const Expr *saved,SrcLoc at){
+    if(level==c->n){
+        Expr *item;
+        if(saved){
+            item=fe_alloc(sizeof(*item));*item=*value;
+            item->next=NULL;item->range_init=saved;
+        }else item=range_clone(value);
+        init_write(root,c,item,at);return;
+    }
+    MemberPos *m=&c->data[level];
+    if(!m->ranged){range_write(root,c,level+1,value,saved,at);return;}
+    for(size_t n=m->range_first;;n++){
+        m->index=n;
+        range_write(root,c,level+1,value,saved,at);
+        if(n==m->range_last)break;
+    }
+}
+static const char constexpr_representation[]=
+    "'constexpr' initializer not representable in type of object";
+static Expr *string_init(Type *t,Expr *e,bool exact){
+    size_t units=e->len/e->type->base->size, width=t->base->size;
+    Type *src=e->type->base,*dst=t->base;
+    /* Byte strings can initialize any of the three character types. Wider
+       strings require an element type compatible with the code unit type,
+       not just an integer of the same width. Ignore cv but not _Atomic. */
+    bool valid=!dst->is_atomic&&(src->size==1 ?
+        dst->kind==TY_INT&&dst->rank==1&&dst->bits==8 :
+        fe_types_compatible(src,dst,true));
+    if(!valid){
+        const char *name=src->is_plain_char?"char":src->size==1?"unsigned char":
+            src->size==2?"unsigned short":src->uns?"unsigned int":"int";
+        fe_semantic_error(e->loc,"cannot initialize array from a string literal with type array of '%s'",name);
+        /* Never copy bytes using the wrong element width. Complete an
+           unknown bound so later declarations can still be checked. */
+        if(t->incomplete)complete_array(t,units,e->loc);
+        return zero(t,e->loc);
+    }
+    if(t->incomplete)complete_array(t,units,e->loc);
+    if(units-1>t->count)fe_error(e->loc,"string exceeds array bound");
+    if(e->len>t->size)e->len=t->size;
+    if(exact&&e->type->base->uns!=t->base->uns){
+        /* The bytes encode values in the literal's element type
+           (including plain-char mode and C23's unsigned u8 type).
+           Copying the representation is ordinarily permitted, but
+           constexpr requires each destination value to be exact. */
+        for(size_t i=width-1;i<e->len;i+=width)if((unsigned char)e->bytes[i]&128){
+            fe_semantic_error(e->loc,"%s",constexpr_representation);
+            break;
+        }
+    }
+    e->type=t;return e;
+}
+/* C23 constexpr initialization is stricter than ordinary assignment.
+   Check the source value before the implicit conversion; a written cast
+   has already changed the expression's value and is not rejected here. */
+static Expr *init_assignment(Parser *p,Expr *e,Type *t,bool exact,bool arithmetic_detail){
+    if(exact&&t->kind==TY_COMPLEX){
+        if(arith(e->type)){
+            Expr *re=init_assignment(p,e,t->base,true,true);
+            return complex_from_real(re,t);
+        }
+        Expr *re,*im;
+        if(p_constant_complex_parts(e,&re,&im)){
+            re=init_assignment(p,re,t->base,true,true);
+            im=init_assignment(p,im,t->base,true,true);
+            return mk(X_COMPLEX_VALUE,t,e->loc,re,im);
+        }
+    }
+    if(exact&&fe_is_integer(t)&&!p_is_ice(e)){
+        if(ptr(e->type)||e->type->kind==TY_ARRAY)
+            fe_semantic_error(e->loc,"initialization of integer from pointer without a cast");
+        fe_semantic_error(e->loc,constexpr_arithmetic(e)?
+            "'constexpr' integer initializer is not an integer constant expression":
+            "initializer element is not constant");
+        return zero(t,e->loc);
+    }
+    if(exact&&t->kind==TY_FLOAT){
+        if(e->type->kind==TY_COMPLEX){
+            fe_semantic_error(e->loc,"'constexpr' initializer for a real type is of complex type");
+            return zero(t,e->loc);
+        }
+        if(!constexpr_arithmetic(e)){
+            fe_semantic_error(e->loc,"initializer element is not a constant expression");
+            if(arithmetic_detail)
+                fe_semantic_error(e->loc,"'constexpr' initializer is not an arithmetic constant expression");
+            return zero(t,e->loc);
+        }
+    }
+    if(exact&&fe_is_integer(e->type)){
+        if(fe_is_integer(t)||t->kind==TY_FLOAT){
+            FoldWord v=const_value(p,e);
+            bool negative=!e->type->uns&&(FoldSigned)v<0;
+            FoldWord magnitude=negative?0-v:v;
+            bool fits=true;
+            if(fe_is_bool(t))fits=!negative&&magnitude<=1;
+            else if(fe_is_integer(t)){
+                unsigned n=t->bits;
+                FoldWord lim=(FoldWord)1<<(n-1);
+                fits=t->uns ? !negative && (n==128 || magnitude<lim*2)
+                            : negative ? magnitude<=lim : magnitude<lim;
+            }else{
+                unsigned precision=t->bits==32?24:t->bits==64?53:64;
+                /* The low bits falling below the significand must all be
+                   zero. This uses the integer carrier even for _BitInt(128). */
+                FoldWord limit=(FoldWord)1<<precision;
+                while(magnitude>=limit){
+                    if(magnitude&1){fits=false;break;}
+                    magnitude>>=1;
+                }
+            }
+            if(!fits){
+                if((!p->options||!p->options->no_warn_overflow)&&
+                   !fe_is_bool(t)&&fe_is_integer(t)&&!t->uns&&t->bits<e->type->bits)
+                    fe_warn(e->loc,"overflow in conversion from %u-bit integer to signed %u-bit integer [-Woverflow]",
+                            e->type->bits,t->bits);
+                fe_semantic_error(e->loc,"%s",constexpr_representation);
+                return zero(t,e->loc);
+            }
+        }
+    }
+    if(exact&&e->type->kind==TY_FLOAT&&t->kind==TY_FLOAT&&
+       t->bits!=e->type->bits&&raw_signals(e)){
+        fe_semantic_error(e->loc,"%s",constexpr_representation);
+        return zero(t,e->loc);
+    }
+    if(exact&&e->type->kind==TY_FLOAT&&t->kind==TY_FLOAT&&t->bits<e->type->bits){
+        long double src=p_const_real(p,e);
+        long double dst=t->bits==32?(long double)(float)src:(long double)(double)src;
+        if(src==src&&src!=dst){
+            fe_semantic_error(e->loc,"%s",constexpr_representation);
+            return zero(t,e->loc);
+        }
+    }
+    return assign_context(p,e,t,"initialization");
+}
+static Expr *initializer(Parser *p,Type *t,bool flex_allowed,bool exact,bool static_duration,bool arithmetic_detail){
+    /* Initialization completes this object's array, not the declaration's
+       possibly shared incomplete type (e.g. typedef int A[]). */
+    if(t->kind==TY_ARRAY&&t->incomplete)t=copy_type(t);
+    Tok tok=p_peek(p);
+    if(!p_accept(p,"{")){
+        Expr *e=p_assignment(p);
+        /* Parentheses and a generic selection do not turn the selected
+           string literal into an arbitrary array expression (N3605). */
+        if(t->kind==TY_ARRAY&&fe_is_integer(t->base)&&e->kind==X_STRING)
+            return string_init(t,e,exact);
+        return init_assignment(p,e,t,exact,arithmetic_detail);
+    }
+    if(fe_eq(p_peek(p),"}"))p_c11_compat(p,tok.loc,"ISO C forbids empty initializer braces before C23");
+    if(!aggregate(t)&&t->kind!=TY_ARRAY){
+        if(p_accept(p,"}"))return zero(t,tok.loc);
+        Expr *e=initializer(p,t,false,exact,static_duration,arithmetic_detail);p_accept(p,",");p_expect(p,"}");return e;
+    }
+    Expr *list=mk(X_INIT_LIST,t,tok.loc,NULL,NULL);
+    size_t n=0;Cursor c={0};cursor_push(&c,t,0,t->fields);
+    if(flex_allowed&&t->kind==TY_STRUCT){
+        Field *tail=t->fields;
+        while(tail&&tail->next)tail=tail->next;
+        if(tail&&tail->type->kind==TY_ARRAY&&tail->type->incomplete){
+            c.flex_field=tail;
+            c.flex_array=copy_type(tail->type);
+        }
+    }
+    while(!p_accept(p,"}")){
+        Tok at=p_peek(p);Type *dst=t;bool range=false;
+        bool designated=fe_eq(at,".")||fe_eq(at,"[");
+        if(designated){
+            c.n=0;
+            do{
+                if(p_accept(p,"[")){
+                    if(dst->kind!=TY_ARRAY)fe_error(at.loc,"array designator requires array");
+                    Expr *index=conditional(p);uint64_t i=0;
+                    if(!fe_is_integer(index->type))fe_semantic_error(index->loc,"array designator index is not of integer type");
+                    else i=p_const(p,index);
+                    cursor_push(&c,dst,i,NULL);
+                    if(p_accept(p,"...")){
+                        if(!p->options||!p->options->gnu)fe_error(at.loc,"unsupported array range designator");
+                        p_pedantic(p,at.loc,"ISO C forbids specifying range of elements to initialize");
+                        Expr *bound=conditional(p);uint64_t last=i;
+                        if(!fe_is_integer(bound->type))fe_semantic_error(bound->loc,"array designator endpoint is not of integer type");
+                        else last=p_const(p,bound);
+                        if(last<i || (!dst->incomplete&&last>=dst->count) ||
+                           last>=UINT_MAX/(dst->base->size?dst->base->size:1))
+                            fe_error(at.loc,"invalid designator range");
+                        if(i<last){
+                            MemberPos *m=&c.data[c.n-1];
+                            m->ranged=true;m->range_first=i;m->range_last=last;range=true;
+                        }
+                    }
+                    p_expect(p,"]");
+                }else{p_expect(p,".");Tok name=p_next(p);
+                    for(FieldPath *path=require_member(p,dst,name);path;path=path->next){
+                        cursor_push(&c,dst,dst->kind==TY_UNION?0:path->index,path->f);dst=path->f->type;
+                    }
+                }
+                dst=member_type(&c,c.data[c.n-1],at.loc);
+            }while(fe_eq(p_peek(p),".")||fe_eq(p_peek(p),"["));
+            p_expect(p,"=");
+        }else{
+            if(!c.n)fe_error(at.loc,"excess initializer");
+            dst=member_type(&c,c.data[c.n-1],at.loc);
+        }
+        Expr *v=NULL;
+        if(fe_eq(p_peek(p),"{")){
+            if(!aggregate(dst)&&dst->kind!=TY_ARRAY)
+                fe_warn(at.loc,"braces around scalar initializer");
+            v=initializer(p,dst,false,exact,static_duration,true);
+        }
+        else {
+            v=p_assignment(p);
+            /* The optional braces can enclose a single literal, even if
+               it appeared only after generic replacement. A designator or
+               preceding element selects a subobject instead. */
+            if(!designated&&!n&&t->kind==TY_ARRAY&&fe_is_integer(t->base)&&v->kind==X_STRING){
+                free(c.data);p_accept(p,",");p_expect(p,"}");
+                return string_init(t,v,exact);
+            }
+            for(;;){
+                if(dst->kind==TY_ARRAY&&v->kind==X_STRING&&fe_is_integer(dst->base)){
+                    v=string_init(dst==c.flex_array?copy_type(dst):dst,v,exact);break;
+                }
+                if(aggregate(dst)&&compatible(dst,v->type))break;
+                if(!aggregate(dst)&&dst->kind!=TY_ARRAY){v=init_assignment(p,v,dst,exact,true);break;}
+                cursor_push(&c,dst,0,dst->fields);dst=member_type(&c,c.data[c.n-1],at.loc);
+            }
+        }
+        if(!range)init_write(list,&c,v,at.loc);
+        else {
+            /* Static constraints apply to every written range initializer,
+               even when a later designator will discard all its stores. */
+            if(static_duration)fe_validate_static_initializer(v->type,v);
+            bool constant=static_duration||range_constant(v);
+            const Expr *image=v;
+            if(constant&&(aggregate(v->type)||v->type->kind==TY_ARRAY)){
+                const Expr *object=range_constant_object(v);
+                if(object&&object->type->size==v->type->size&&
+                   (object->kind==X_INIT_LIST||object->kind==X_STRING))
+                    image=object;
+            }
+            range_write(list,&c,0,image,constant?NULL:v,at.loc);
+            for(size_t j=0;j<c.n;j++)c.data[j].ranged=false;
+        }
+        if(c.data[0].index>=n)n=c.data[0].index+1;
+        cursor_next(&c);
+        if(!p_accept(p,",")){p_expect(p,"}");break;}
+    }
+    free(c.data);if(t->kind==TY_ARRAY&&t->incomplete)complete_array(t,n,tok.loc);
+    if(c.flex_field){
+        Expr *tail=list->a;
+        for(Field *f=t->fields;tail&&f!=c.flex_field;f=f->next)tail=tail->next;
+        if(tail){
+            p_pedantic(p,tail->loc,"initialization of a flexible array member is a GNU extension");
+            /* Multiple clauses may grow the final initializer beyond an
+               earlier braced value. Count its completed shape, not the tag. */
+            size_t count=0;
+            if(tail->kind==X_STRING)count=tail->len/c.flex_array->base->size;
+            else if(tail->kind==X_INIT_LIST)for(Expr *e=tail->a;e;e=e->next)count++;
+            else fe_error(tail->loc,"invalid flexible array member initializer");
+            complete_array(c.flex_array,count,tail->loc);tail->type=c.flex_array;
+        }
+    }
+    return list;
+}
+Expr *p_initializer(Parser *p,Type *t){return initializer(p,t,false,false,p_file_scope(p),false);}
+Expr *p_object_initializer(Parser *p,Var *v){
+    Type *t=v->type;
+    if(t->kind==TY_ARRAY){
+        bool empty=empty_braces(p);
+        if(t->incomplete&&empty&&p->options&&!p->extension_expression&&
+           (p->options->warn_pedantic||p->options->pedantic_errors))
+            fe_semantic_error(v->loc,"zero or negative size array '%s'",v->name);
+        if(!empty&&init_vla(t)){
+            SrcLoc at=p_peek(p).loc;
+            fe_semantic_error(at,"variable-sized object may not be initialized except with an empty initializer");
+            discard_initializer(p);
+            return zero(t,at);
+        }
+    }
+    return initializer(p,v->type,p->options&&p->options->gnu&&!v->local&&!v->is_constexpr,
+                       v->is_constexpr,!v->local,false);
+}

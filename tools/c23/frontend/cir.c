@@ -1,0 +1,428 @@
+#include "cir.h"
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void *grow(void *old, size_t *cap, size_t count, size_t width) {
+  if (count < *cap) return old;
+  if (*cap > SIZE_MAX / 2 || !width) fe_error((SrcLoc){0}, "CIR: vector capacity overflow");
+  size_t n = *cap ? *cap * 2 : 8;
+  if (n > SIZE_MAX / width) fe_error((SrcLoc){0}, "CIR: vector size overflow");
+  void *p = realloc(old, n * width);
+  if (!p) fe_error((SrcLoc){0}, "CIR: out of memory");
+  *cap = n;
+  return p;
+}
+
+static bool misaligned_field(const Type *t,size_t off) {
+  switch(t->kind){
+  case TY_ARRAY:
+    return misaligned_field(t->base,off);
+  case TY_STRUCT:case TY_UNION:
+    for(const Field *f=t->fields;f;f=f->next) {
+      if(!f->bit_width && misaligned_field(f->type,off+f->offset))return true;
+    }
+    return false;
+  default:{
+    size_t natural=t->align;
+    /* Packed members can have reduced declared alignment. Their natural
+       alignment still determines whether the aggregate is a register class. */
+    if(t->kind==TY_INT && t->size>natural)natural=t->size>8 && !t->rank?8:t->size;
+    if((t->kind==TY_FLOAT||t->kind==TY_PTR) && t->size>natural)natural=t->size;
+    return natural && off%natural!=0;
+  }
+  }
+}
+/* Neither target pointers nor front-end AST nodes survive this classification. */
+enum { ABI_GP=1, ABI_SSE=2, ABI_X87=3, ABI_X87UP=4 };
+static bool merge_class(unsigned *lane,unsigned add){
+  if(!*lane||*lane==add){*lane=add;return true;}
+  if(*lane==ABI_GP||add==ABI_GP){*lane=ABI_GP;return true;}
+  /* In an aggregate, an x87 lane conflicting with SSE or the other x87
+     lane puts the complete object in memory (SysV psABI 3.2.3). */
+  return false;
+}
+static bool record_parts(const Type *t,unsigned offset,unsigned *lanes) {
+  switch(t->kind){
+  case TY_STRUCT:case TY_UNION:
+    for(const Field *f=t->fields;f;f=f->next){
+      if(f->bit_width){
+        unsigned bit=(unsigned)(offset+f->offset)*8+f->bit_offset;
+        for(unsigned j=bit/64;j<=(bit+f->bit_width-1)/64;j++)if(j<2)lanes[j]=ABI_GP;
+      } else if((f->name || f->type->kind==TY_STRUCT || f->type->kind==TY_UNION) &&
+                !record_parts(f->type,offset+(unsigned)f->offset,lanes))return false;
+    }
+    return true;
+  case TY_ARRAY:
+    for(size_t j=0;j<t->count;j++)if(!record_parts(t->base,offset+j*t->base->size,lanes))return false;
+    return true;
+  default:{
+    if(!t->size)return true;
+    unsigned abi=t->kind==TY_FLOAT?ABI_SSE:ABI_GP;
+    if(t->kind==TY_FLOAT && t->bits>64){
+      if(t->bits!=80||t->size!=16||offset)return false;
+      return merge_class(&lanes[0],ABI_X87)&&merge_class(&lanes[1],ABI_X87UP);
+    }
+    if(t->kind==TY_COMPLEX){
+      return record_parts(t->base,offset,lanes)&&record_parts(t->base,offset+t->base->size,lanes);
+    }
+    for(unsigned j=offset/8;j<=(offset+t->size-1)/8;j++){
+      if(j>=2||!merge_class(&lanes[j],abi))return false;
+    }
+    return true;
+  }
+  }
+}
+CirType cir_type(const Type *t) {
+  if (!t) return (CirType){CIR_VOID,0,0,1,0};
+  CirKind k;
+  if (t->kind == TY_VOID) k = CIR_VOID;
+  else if (t->kind == TY_FLOAT) k = CIR_FLOAT;
+  else if (t->kind == TY_PTR || t->kind == TY_NULLPTR || t->kind == TY_FN) k = CIR_PTR;
+  else if (t->kind == TY_INT || t->kind == TY_ENUM || t->kind == TY_BOOL) k = CIR_INT;
+  else k = CIR_AGG;
+  unsigned lanes[2]={0};
+  bool by_memory=k==CIR_AGG&&(t->size>16||misaligned_field(t,0)||!record_parts(t,0,lanes));
+  bool x87=lanes[0]==ABI_X87&&lanes[1]==ABI_X87UP;
+  bool complex_x87=t->kind==TY_COMPLEX&&t->base->bits==80&&t->base->size==16;
+  /* Only a top-level complex x87 value gets the two-register result.
+     A struct/union containing one is a normal memory-class aggregate. */
+  if(!x87&&(lanes[0]>=ABI_X87||lanes[1]>=ABI_X87))by_memory=true;
+  /* A complete X87/X87UP pair is passed on the stack, but returned in ST0.
+     CIR_ABI_X87 encodes that whole result, not a packed per-lane class. */
+  unsigned abi=complex_x87?CIR_ABI_COMPLEX_X87:by_memory?0:x87?CIR_ABI_X87:lanes[0]|(lanes[1]<<2);
+  return (CirType){k, k == CIR_PTR ? 64 : t->bits,
+    k == CIR_PTR ? 8 : t->size, k == CIR_PTR ? 8 : t->align,
+    (t->uns ? CIR_UNSIGNED : 0) | (t->is_volatile ? CIR_VOLATILE : 0) |
+    (t->is_atomic ? CIR_ATOMIC : 0) | (fe_is_bool(t) ? CIR_BOOL : 0) |
+    (by_memory||x87?CIR_BY_MEMORY:0), abi};
+}
+CirFn *cir_function(CirModule *m, const char *name, CirType result,
+                    const CirType *params, size_t nparams, bool internal, bool variadic) {
+  CirFn *f = fe_alloc(sizeof *f);
+  *f = (CirFn){.name=name, .result=result, .nparams=nparams,
+    .internal=internal, .variadic=variadic, .next_id=1};
+  if (nparams > SIZE_MAX / sizeof *params) fe_error((SrcLoc){0},"CIR: too many parameters");
+  if (nparams) {
+    f->params=fe_alloc(nparams * sizeof *params);
+    memcpy(f->params,params,nparams * sizeof *params);
+  }
+  m->fns=grow(m->fns,&m->cap,m->len,sizeof *m->fns);
+  m->fns[m->len++]=f;
+  return f;
+}
+CirId cir_block(CirFn *f) {
+  if (f->len >= UINT_MAX) fe_error((SrcLoc){0}, "CIR: too many blocks");
+  f->blocks=grow(f->blocks,&f->cap,f->len,sizeof *f->blocks);
+  f->blocks[f->len++]=(CirBlock){0};
+  return (CirId)f->len;
+}
+static bool terminator(CirOp op) {
+  return (op>=CIR_JUMP&&op<=CIR_UNREACHABLE)||op==CIR_INDIRECT_JUMP||op==CIR_SWITCH;
+}
+
+CirId cir_push(CirFn *f, CirId block, CirInst inst) {
+  if (!block || block>f->len) fe_error(inst.loc,"CIR: invalid block");
+  CirBlock *b=&f->blocks[block-1];
+  if (b->len && terminator(b->inst[b->len-1].op))
+    fe_error(inst.loc,"CIR: instruction after terminator");
+  bool value=inst.type.kind!=CIR_VOID && inst.op!=CIR_STORE && inst.op!=CIR_COPY && !terminator(inst.op);
+  if (value && f->next_id==UINT_MAX) fe_error(inst.loc,"CIR: too many values");
+  inst.id=value ? f->next_id++ : 0;
+  b->inst=grow(b->inst,&b->cap,b->len,sizeof *b->inst);
+  b->inst[b->len++]=inst;
+  return inst.id;
+}
+void cir_add_data(CirModule *m, CirData data) {
+  m->data=grow(m->data,&m->datacap,m->ndata,sizeof *m->data);
+  m->data[m->ndata++]=data;
+}
+void cir_add_link(CirModule *m, CirLink link) {
+  m->links=grow(m->links,&m->linkcap,m->nlinks,sizeof *m->links);
+  m->links[m->nlinks++]=link;
+}
+const CirVisibility *cir_symbol_visibility(const CirModule *m,const char *name) {
+  for(size_t i=0;i<m->nvisibility;i++)if(!strcmp(m->visibility[i].name,name))return &m->visibility[i];
+  return NULL;
+}
+void cir_add_visibility(CirModule *m,CirVisibility attr,SrcLoc loc) {
+  for(size_t i=0;i<m->nvisibility;i++)if(!strcmp(m->visibility[i].name,attr.name)){
+    if(m->visibility[i].visibility!=attr.visibility)
+      fe_error(loc,"conflicting visibility for ELF symbol '%s'",attr.name);
+    m->visibility[i].weak_undefined|=attr.weak_undefined;
+    return;
+  }
+  m->visibility=grow(m->visibility,&m->visibilitycap,m->nvisibility,sizeof *m->visibility);
+  m->visibility[m->nvisibility++]=attr;
+}
+static const char *opname(CirOp op) {
+  static const char *const names[]={
+    "param","const","fconst","local","symbol","load","store","copy","cast",
+    "add","sub","mul","div","mod","shl","shr","and","or","xor","neg","bnot",
+    "eq","ne","lt","le","gt","ge","ptradd","call","jump","branch","return","unreachable","asm","bit_intrinsic","va_start","va_copy","va_end","va_arg",
+    "stack_save","stack_restore","vla_alloc","atomic","tls_addr","overflow","label_mark","label_addr","indirect_jump","frame_address","return_address","alloca","switch"};
+  return (unsigned)op<sizeof names/sizeof *names ? names[op] : NULL;
+}
+static void check_value(const CirFn *f, CirId id, const CirInst *i) {
+  if (!id || id >= f->next_id) fe_error(i->loc,"CIR: invalid value %u",id);
+}
+static void check_target(const CirFn *f, CirId id, const CirInst *i) {
+  if (!id || id > f->len) fe_error(i->loc,"CIR: invalid branch target %u",id);
+}
+void cir_verify(const CirModule *m) {
+  for(size_t j=0;j<m->nvisibility;j++){
+    const CirVisibility *v=&m->visibility[j];
+    if(!v->name||!*v->name||v->visibility<=FE_VIS_NONE||v->visibility>FE_VIS_PROTECTED)
+      fe_error((SrcLoc){0},"CIR: malformed ELF symbol visibility");
+  }
+  for(size_t j=0;j<m->nlinks;j++){
+    const CirLink *l=&m->links[j];
+    if(!l->name||!*l->name||(l->internal&&l->weak)||
+       (l->target?(!*l->target||!strcmp(l->name,l->target)):!l->weak))
+      fe_error((SrcLoc){0},"CIR: malformed ELF linkage declaration");
+  }
+  for (size_t j=0;j<m->ndata;++j) {
+    const CirData *d=&m->data[j];
+    if (!d->name || !d->align || (d->align & (d->align-1)))
+      fe_error((SrcLoc){0},"CIR: malformed global object");
+    for (size_t n=0;n<d->nrelocs;++n) {
+      const CirReloc *r=&d->relocs[n];
+      if (!r->symbol || (r->width!=1 && r->width!=2 && r->width!=4 && r->width!=8) ||
+          r->offset>d->size || r->width>d->size-r->offset)
+        fe_error((SrcLoc){0},"CIR: malformed relocation in %s",d->name);
+    }
+  }
+  for (size_t j=0;j<m->len;++j) {
+    const CirFn *f=m->fns[j];
+    if (!f->len) fe_error((SrcLoc){0},"CIR: missing entry block in %s",f->name);
+    for (size_t n=0;n<f->len;++n) {
+      const CirBlock *b=&f->blocks[n];
+      if (!b->len || !terminator(b->inst[b->len-1].op))
+        fe_error((SrcLoc){0},"CIR: unterminated block %zu in %s",n+1,f->name);
+      for (size_t k=0;k<b->len;++k) {
+        const CirInst *i=&b->inst[k];
+        if (!opname(i->op)) fe_error(i->loc,"CIR: invalid opcode");
+        if (i->a) check_value(f,i->a,i);
+        if (i->b) check_value(f,i->b,i);
+        if (i->op==CIR_PARAM && i->imm>=f->nparams) fe_error(i->loc,"CIR: invalid parameter");
+        if (i->op==CIR_JUMP || i->op==CIR_BRANCH) check_target(f,i->yes,i);
+        if (i->op==CIR_BRANCH) { check_value(f,i->a,i); check_target(f,i->no,i); }
+        if(i->op==CIR_LABEL_MARK){
+          const char *sym=i->symbol;
+          if(k||i->id||i->type.kind!=CIR_VOID||!sym||strncmp(sym,".Lc23_label.",12)||
+             sym[strspn(sym,".Lc23_label0123456789abcdef")])
+            fe_error(i->loc,"CIR: malformed assembler label marker");
+        }
+        if(i->op==CIR_LABEL_ADDR){
+          check_target(f,i->yes,i);
+          if(i->type.kind!=CIR_PTR)fe_error(i->loc,"CIR: malformed label address");
+        }
+        if(i->op==CIR_INDIRECT_JUMP)check_value(f,i->a,i);
+        if(i->op==CIR_SWITCH){
+          check_value(f,i->a,i);
+          const CirSwitch *d=i->dispatch;
+          if(!d||!d->cases||!d->count||i->b||i->yes||i->no||i->nargs)
+            fe_error(i->loc,"CIR: malformed switch");
+          check_target(f,d->fallback,i);
+          uint64_t prev=0;
+          for(size_t n=0;n<d->count;n++){
+            const CirSwitchCase *cs=d->cases+n;
+            uint64_t start=cir_switch_order(cs->key);
+            if(cs->span>UINT64_MAX-start||(n&&start<=prev))
+              fe_error(i->loc,"CIR: unordered or overlapping switch cases");
+            prev=start+cs->span;
+            check_target(f,cs->target,i);
+          }
+        }
+        if((i->op==CIR_FRAME_ADDRESS||i->op==CIR_RETURN_ADDRESS)&&(i->type.kind!=CIR_PTR||i->a||i->b||i->imm>UINT_MAX))
+          fe_error(i->loc,"CIR: malformed frame address operation");
+        if (i->op==CIR_RETURN && (i->a!=0)!=(f->result.kind!=CIR_VOID))
+          fe_error(i->loc,"CIR: inconsistent return value");
+        if (i->op==CIR_BIT_INTRINSIC) {
+          check_value(f,i->a,i);
+          if(i->imm<FE_BIT_CTZ||i->imm>FE_BIT_CLRSB||i->type.kind!=CIR_INT||
+             i->b||i->yes||i->no||i->nargs)
+            fe_error(i->loc,"CIR: malformed bit intrinsic");
+        }
+        if(i->op==CIR_VA_ARG){
+          check_value(f,i->a,i);
+          if(i->type.kind!=CIR_PTR||i->va_type.kind==CIR_VOID)
+            fe_error(i->loc,"CIR: malformed va_arg");
+        }
+        if (i->op==CIR_VA_START||i->op==CIR_VA_COPY||i->op==CIR_VA_END) {
+          check_value(f,i->a,i);
+          if(i->op==CIR_VA_COPY)check_value(f,i->b,i);
+          if(i->op==CIR_VA_START&&!f->variadic)fe_error(i->loc,"va_start in non-variadic function");
+        }
+        if (i->op==CIR_TLS_ADDR && (!i->symbol||i->type.kind!=CIR_PTR||i->a||i->b))
+          fe_error(i->loc,"CIR: malformed TLS address");
+        if (i->op==CIR_STACK_SAVE && (i->type.kind!=CIR_PTR||i->a||i->b))
+          fe_error(i->loc,"CIR: malformed dynamic stack mark");
+        if (i->op==CIR_STACK_RESTORE && (i->type.kind!=CIR_VOID||!i->a||i->b))
+          fe_error(i->loc,"CIR: malformed dynamic stack restore");
+        if (i->op==CIR_VLA_ALLOC &&
+            (i->type.kind!=CIR_PTR||!i->a||i->b||!i->hi||(i->hi&(i->hi-1))||i->hi>INT_MAX))
+          fe_error(i->loc,"CIR: malformed variable local");
+        if(i->op==CIR_ALLOCA&&(i->type.kind!=CIR_PTR||!i->a||i->b||!f->has_alloca))
+          fe_error(i->loc,"CIR: malformed function-lifetime stack allocation");
+        if(i->op==CIR_OVERFLOW){
+          if(!i->a||!i->b||i->nargs!=1||!i->args||!i->arg_types||
+             i->arg_types[0].kind!=CIR_INT||!i->arg_types[0].bits||i->arg_types[0].bits>128||
+             !(i->type.flags&CIR_BOOL)||i->imm>C_OV_MUL)
+            fe_error(i->loc,"CIR: malformed integer overflow operation");
+          check_value(f,i->args[0],i);
+        }
+        if (i->op==CIR_ATOMIC_OP) {
+          bool fence=i->imm==C_ATOMIC_THREAD_FENCE||i->imm==C_ATOMIC_SIGNAL_FENCE;
+          if(i->imm>C_ATOMIC_SIGNAL_FENCE || (i->nargs!= (i->imm==C_ATOMIC_COMPARE?1u:0u)) ||
+             (!fence&&!i->a) || (fence&&(i->type.kind!=CIR_VOID||i->a||i->b)) ||
+             (!fence&&((i->imm==C_ATOMIC_LOAD)==!!i->b)))
+            fe_error(i->loc,"CIR: malformed atomic operation");
+          if(i->nargs)check_value(f,i->args[0],i);
+        }
+        if (i->op==CIR_ASM) {
+          const CirAsm *a=i->assembly;
+          if (!a || !a->text || a->nops>30 || (a->nops && !a->ops) ||
+              a->labels.len>30 || a->label_spellings.len!=a->labels.len)
+            fe_error(i->loc,"CIR: malformed inline assembler");
+          if(a->labels.len ? (!a->extended || !i->id || i->type.kind!=CIR_INT ||
+                              i->type.bits!=32 || !(i->type.flags&CIR_UNSIGNED))
+                           : (i->id || i->type.kind!=CIR_VOID))
+            fe_error(i->loc,"CIR: malformed inline assembler successor selector");
+          bool saw_input=false;
+          for (size_t j=0;j<a->nops;j++) {
+            const CirAsmOperand *op=a->ops+j;
+            if (!op->constraint || !*op->constraint || (op->output && (saw_input || (!op->address&&!op->stack_pointer))))
+              fe_error(i->loc,"CIR: invalid asm operand");
+            saw_input|=!op->output;
+            if(op->stack_pointer){
+              if(op->type.bits!=64||op->address||op->value||op->integer_const||op->fixed_register||
+                 strcmp(op->constraint,op->output?"+r":"r"))
+                fe_error(i->loc,"CIR: invalid architectural stack pointer operand");
+              continue;
+            }
+            if (op->address) check_value(f,op->address,i);
+            if (op->value) check_value(f,op->value,i);
+            if(op->symbol&&(op->output||op->fixed_register||op->address||op->value||
+               op->integer_const||strcmp(op->constraint,"i")))
+              fe_error(i->loc,"CIR: malformed symbolic asm operand");
+            if (!op->address && !op->value && !op->integer_const && !op->symbol)
+              fe_error(i->loc,"CIR: asm operand has no value or address");
+          }
+        }
+        if (i->op==CIR_CALL) {
+          if(i->nfixed>i->nargs||(!i->variadic&&i->nfixed))
+            fe_error(i->loc,"CIR: invalid fixed arguments on variadic call");
+          if (!i->symbol) check_value(f,i->a,i);
+          for (size_t a=0;a<i->nargs;++a) check_value(f,i->args[a],i);
+        }
+      }
+    }
+  }
+}
+static void print_type(FILE *out,CirType t) {
+  switch (t.kind) {
+  case CIR_VOID: fputs("void",out); break;
+  case CIR_INT: fprintf(out,"%c%u",t.flags&CIR_UNSIGNED?'u':'i',t.bits); break;
+  case CIR_FLOAT: fprintf(out,"f%u",t.bits); break;
+  case CIR_PTR: fprintf(out,"ptr%u",t.bits); break;
+  case CIR_AGG: fprintf(out,"aggregate[%u,%u]",t.size,t.align); break;
+  }
+  if (t.flags&CIR_VOLATILE) fputs(" volatile",out);
+  if (t.flags&CIR_ATOMIC) fputs(" atomic",out);
+}
+void cir_dump(FILE *out,const CirModule *m) {
+  fputs("c23-cir 1\n",out);
+  static const char *const visibility[]={NULL,"default","hidden","internal","protected"};
+  for(size_t j=0;j<m->nvisibility;j++){
+    const CirVisibility *v=&m->visibility[j];
+    fprintf(out,"visibility @%s %s%s\n",v->name,visibility[v->visibility],
+      v->weak_undefined?" weak_undefined":"");
+  }
+  for(size_t j=0;j<m->nlinks;j++){
+    const CirLink *l=&m->links[j];
+    if(l->target)fprintf(out,"%salias @%s = @%s\n",l->weak?"weak ":"",l->name,l->target);
+    else fprintf(out,"weak_declare @%s\n",l->name);
+  }
+  for(size_t j=0;j<m->file_asm.len;j++)fprintf(out,"file_asm bytes=%zu\n",strlen(m->file_asm.data[j]));
+  for (size_t j=0;j<m->ndata;++j) {
+    const CirData *d=&m->data[j];
+    if(d->section)fprintf(out,"# object section: %s\n",d->section);
+    fprintf(out,"%sobject @%s size=%zu align=%zu relocations=%zu\n",d->weak?"weak ":"",d->name,d->size,d->align,d->nrelocs);
+  }
+  for (size_t j=0;j<m->len;++j) {
+    const CirFn *f=m->fns[j];
+    if(f->section)fprintf(out,"# function section: %s\n",f->section);
+    fprintf(out,"%sfunction @%s(",f->weak?"weak ":"",f->name);
+    for (size_t p=0;p<f->nparams;++p) {
+      if (p) fputs(", ",out);
+      print_type(out,f->params[p]);
+    }
+    if (f->variadic) fputs(f->nparams?", ...":"...",out);
+    fputs(") -> ",out); print_type(out,f->result); fputs(" {\n",out);
+    for (size_t n=0;n<f->len;++n) {
+      const CirBlock *b=&f->blocks[n];
+      fprintf(out,"bb%zu:\n",n+1);
+      for (size_t k=0;k<b->len;++k) {
+        const CirInst *i=&b->inst[k];
+        fputs("  ",out);
+        if (i->id) fprintf(out,"%%%u = ",i->id);
+        fputs(opname(i->op),out);
+        if (i->type.kind!=CIR_VOID) { fputc(' ',out); print_type(out,i->type); }
+        if(i->op==CIR_VA_ARG){fputs(" of ",out);print_type(out,i->va_type);}
+        if (i->symbol) fprintf(out," @%s",i->symbol);
+        if (i->a) fprintf(out," %%%u",i->a);
+        if (i->b) fprintf(out," %%%u",i->b);
+        if(i->op==CIR_SWITCH){
+          const CirSwitch *d=i->dispatch;
+          fprintf(out," default=bb%u",d->fallback);
+          for(size_t j=0;j<d->count;j++){
+            const CirSwitchCase *cs=d->cases+j;
+            fprintf(out," [0x%jx+0x%jx:bb%u]",(uintmax_t)cs->key,(uintmax_t)cs->span,cs->target);
+          }
+        }
+        if (i->op==CIR_LOCAL)
+          fprintf(out," bytes=%llu align=%llu",(unsigned long long)i->imm,(unsigned long long)i->hi);
+        if (i->op==CIR_VLA_ALLOC) fprintf(out," align=%llu",(unsigned long long)i->hi);
+        if (i->op==CIR_CONST || i->op==CIR_PARAM) {
+          if (i->hi) fprintf(out," 0x%llx%016llx",(unsigned long long)i->hi,(unsigned long long)i->imm);
+          else fprintf(out," 0x%llx",(unsigned long long)i->imm);
+        }
+        if (i->op==CIR_VA_START||i->op==CIR_VA_COPY||i->op==CIR_VA_END) {
+          check_value(f,i->a,i);
+          if(i->op==CIR_VA_COPY)check_value(f,i->b,i);
+          if(i->op==CIR_VA_START&&!f->variadic)fe_error(i->loc,"va_start in non-variadic function");
+        }
+        if (i->op==CIR_ASM) {
+          const CirAsm *a=i->assembly;
+          fprintf(out," %s operands=%zu",a->is_volatile?"volatile":"ordinary",a->nops);
+          for (size_t j=0;j<a->nops;j++) {
+            const CirAsmOperand *op=a->ops+j;
+            fprintf(out," [%s",op->constraint);
+            if(op->fixed_register)fprintf(out," register=%s",op->fixed_register);
+            if(op->symbol)fprintf(out," symbol=@%s%+lld",op->symbol,(long long)op->addend);
+            if (op->address) fprintf(out," addr=%%%u",op->address);
+            if (op->value) fprintf(out," val=%%%u",op->value);
+            if (op->integer_const) fprintf(out," imm=0x%llx",(unsigned long long)op->imm);
+            fputc(']',out);
+          }
+        }
+        if (i->op==CIR_BIT_INTRINSIC) {
+          static const char *const names[]={NULL,"ctz","clz","popcount","bswap","ffs","parity","clrsb"};
+          fprintf(out," %s",names[i->imm]);
+        }
+        if (i->op==CIR_ATOMIC_OP) fprintf(out," kind=%llu",(unsigned long long)i->imm);
+        if (i->op==CIR_FCONST){
+          if(i->fconst_raw)fprintf(out," bits=0x%jx:0x%jx",(uintmax_t)i->hi,(uintmax_t)i->imm);
+          else fprintf(out," %La",i->real);
+        }
+        if (i->op==CIR_FRAME_ADDRESS||i->op==CIR_RETURN_ADDRESS)fprintf(out," depth=%u",(unsigned)i->imm);
+        for (size_t a=0;a<i->nargs;++a) fprintf(out," %%%u",i->args[a]);
+        if (i->yes) fprintf(out," bb%u",i->yes);
+        if (i->no) fprintf(out," bb%u",i->no);
+        fputc('\n',out);
+      }
+    }
+    fputs("}\n",out);
+  }
+}

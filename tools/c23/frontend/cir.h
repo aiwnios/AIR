@@ -1,0 +1,182 @@
+#ifndef AIR_C23_CIR_H
+#define AIR_C23_CIR_H
+
+#include "fe.h"
+#include "bit_intrinsics.h"
+#include "overflow_builtin.h"
+
+/* C's typed value/control-flow IR. IDs are local to a function and 1-based.
+   Locals are explicit memory; scalar instruction results are immutable.
+   Backends receive this schema, not C expression/statement trees. */
+typedef unsigned CirId;
+typedef enum { CIR_VOID, CIR_INT, CIR_FLOAT, CIR_PTR, CIR_AGG } CirKind;
+enum { CIR_ABI_X87=3, CIR_ABI_COMPLEX_X87=7 }; /* whole-result classes */
+enum { CIR_UNSIGNED=1, CIR_VOLATILE=2, CIR_ATOMIC=4, CIR_BOOL=8, CIR_BY_MEMORY=16 };
+typedef struct {
+  CirKind kind;
+  unsigned bits, size, align, flags;
+  unsigned abi; /* packed SysV per-eightbyte classification for records */
+} CirType;
+
+typedef enum {
+  CIR_PARAM, CIR_CONST, CIR_FCONST, CIR_LOCAL, CIR_SYMBOL,
+  CIR_LOAD, CIR_STORE, CIR_COPY, CIR_CAST,
+  CIR_ADD, CIR_SUB, CIR_MUL, CIR_DIV, CIR_MOD, CIR_SHL, CIR_SHR,
+  CIR_AND, CIR_OR, CIR_XOR, CIR_NEG, CIR_BNOT,
+  CIR_EQ, CIR_NE, CIR_LT, CIR_LE, CIR_GT, CIR_GE, CIR_PTRADD,
+  CIR_CALL, CIR_JUMP, CIR_BRANCH, CIR_RETURN, CIR_UNREACHABLE, CIR_ASM,
+  CIR_BIT_INTRINSIC, CIR_VA_START, CIR_VA_COPY, CIR_VA_END, CIR_VA_ARG,
+  CIR_STACK_SAVE, CIR_STACK_RESTORE, CIR_VLA_ALLOC, CIR_ATOMIC_OP, CIR_TLS_ADDR, CIR_OVERFLOW,
+  CIR_LABEL_MARK, CIR_LABEL_ADDR, CIR_INDIRECT_JUMP, CIR_FRAME_ADDRESS, CIR_RETURN_ADDRESS, CIR_ALLOCA,
+  CIR_SWITCH
+} CirOp;
+
+
+typedef enum {
+  C_ATOMIC_LOAD, C_ATOMIC_EXCHANGE, C_ATOMIC_COMPARE,
+  C_ATOMIC_ADD, C_ATOMIC_SUB, C_ATOMIC_AND, C_ATOMIC_OR, C_ATOMIC_XOR,
+  C_ATOMIC_THREAD_FENCE, C_ATOMIC_SIGNAL_FENCE,
+} CirAtomic;
+
+typedef struct {
+  const char *name,*constraint,*fixed_register;
+  const char *symbol; int64_t addend; /* optional link-time immediate */
+  CirType type;
+  CirId value,address; /* lvalue address OR already evaluated primitive value */
+  bool output,integer_const,stack_pointer; /* direct %rsp only; no C object home */
+  uint64_t imm;
+} CirAsmOperand;
+typedef struct {
+  const char *text; bool extended,is_volatile;
+  CirAsmOperand *ops; size_t nops;
+  Strs clobbers, labels;
+  Strs label_spellings; /* source spellings for %l[name], not CIR branch identities */
+  unsigned serial; /* unique per statement in the assembly TU for %= */
+} CirAsm;
+
+typedef struct {
+  uint64_t key, span; /* Signed word order; unsigned distance through last key. */
+  CirId target;
+} CirSwitchCase;
+typedef struct {
+  CirId fallback;
+  size_t count;
+  const CirSwitchCase *cases;
+} CirSwitch;
+static inline uint64_t cir_switch_order(uint64_t key) {
+  return key ^ (UINT64_C(1)<<63);
+}
+
+typedef struct {
+  CirOp op;
+  CirType type; /* result type, or stored/copied type for STORE/COPY */
+  CirType va_type; /* requested object type of the address returned by VA_ARG */
+  SrcLoc loc;
+  CirId id, a, b; /* inputs are value IDs; unused operands zero */
+  CirId yes, no;  /* branch target blocks */
+  uint64_t imm, hi;
+  long double real;
+  bool fconst_raw; /* CIR_FCONST: imm/hi are raw target bits instead of host real. */
+  const char *symbol;
+  CirId *args; /* call argument IDs, source order; a = callee for indirect calls */
+  CirType *arg_types; /* source argument types; aggregate IDs carry addresses */
+  size_t nargs, nfixed; /* source-language fixed prefix for a variadic call */
+  bool returns_twice;
+  bool variadic, ms_abi, private_direct_call; /* call ABI; private edge also permits IPA */
+  CirAsm *assembly; /* CIR_ASM only: no source AST survives */
+  const CirSwitch *dispatch; /* CIR_SWITCH uses a as the normalized word key. */
+} CirInst;
+
+typedef struct { CirInst *inst; size_t len, cap; } CirBlock;
+typedef struct {
+  const char *name;
+  SrcLoc loc;
+  CirType result;
+  CirType *params;
+  size_t nparams;
+  bool internal, variadic, weak, has_alloca;
+  CirBlock *blocks;
+  size_t len, cap;
+  CirId next_id;
+  const char *section;
+  unsigned alignment;
+  bool retain, maybe_unused_private, private_unplaced, noipa;
+} CirFn;
+
+typedef struct {
+  size_t offset;
+  unsigned width;
+  const char *symbol;
+  int64_t addend;
+  const char *subtract; /* optional second symbol for a same-section difference */
+} CirReloc;
+
+typedef struct {
+  const char *name;
+  size_t size, align;
+  bool internal, readonly, tls, weak;
+  const unsigned char *bytes; /* NULL = zero-initialized storage */
+  const CirReloc *relocs;
+  size_t nrelocs;
+  const char *section;
+  bool retain;
+} CirData;
+
+typedef struct {
+  const char *name, *target; /* target NULL means an undefined weak declaration */
+  bool internal, weak;
+} CirLink;
+typedef struct {
+  const char *name;
+  FeVisibility visibility;
+  bool weak_undefined;
+} CirVisibility;
+typedef struct {
+  CirFn **fns;
+  size_t len, cap;
+  CirData *data;
+  size_t ndata, datacap;
+  CirLink *links;
+  size_t nlinks, linkcap;
+  CirVisibility *visibility;
+  size_t nvisibility, visibilitycap;
+  Strs file_asm; /* source-authored GNU assembler blocks in lexical order */
+  bool prune_orphan_statics;
+  bool optimize_switches;
+  bool unroll_loops,peel_loops,trace_tails; /* enable bounded exact-trip C loop expansion */
+  bool kernel_image; /* non-PIC, statically bound kernel definitions */
+  bool conserve_stack; /* use ABI-owned parameter homes rather than duplicate */
+} CirModule;
+
+typedef enum { CIR_PIC, CIR_ABSOLUTE_SMALL, CIR_ABSOLUTE_KERNEL } CirCodeModel;
+typedef struct {
+  bool frame_pointer, egraph, no_sse, no_x87, verbose_asm, kernel_stack8, skip_rax_setup;
+  bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
+  bool shared_ssa, leaf_ssa, shared_licm;
+  const char *debug_input; /* NULL suppresses DWARF source metadata */
+  CirCodeModel code_model;
+  unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */
+  unsigned warn_frame_gt; /* warn about explicit local area at a lower bound */
+} CirOptions;
+
+CirType cir_type(const Type *t);
+CirFn *cir_function(CirModule *m, const char *name, CirType result,
+                    const CirType *params, size_t nparams, bool internal, bool variadic);
+CirId cir_block(CirFn *fn);
+CirId cir_push(CirFn *fn, CirId block, CirInst inst);
+void cir_add_data(CirModule *m, CirData data);
+void cir_add_link(CirModule *m, CirLink link);
+void cir_add_visibility(CirModule *m, CirVisibility visibility, SrcLoc loc);
+const CirVisibility *cir_symbol_visibility(const CirModule *m, const char *name);
+void cir_verify(const CirModule *m);
+void cir_dump(FILE *out, const CirModule *m);
+/* Distinct production passes. */
+void fe_lower_cir(CirModule *m, Var *globals);
+void cir_lower_x87(CirModule *m);
+void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model);
+void cir_emit_links(FILE *out, const CirModule *m);
+void cir_emit_symbol_visibility(FILE *out, const CirModule *m, const char *name);
+bool cir_retains_section(const CirModule *m,const char *section);
+void cir_emit_air(FILE *out, const CirModule *m, const CirOptions *options);
+
+#endif
