@@ -21,6 +21,8 @@
 
 static const unsigned char AIR_PGO_FILE_MAGIC[AIR_PGO_MAGIC_LEN] = {
     'A', 'I', 'P', 'G', 'O', '0', '0', '1'};
+static const unsigned char AIR_PGO_MAP_FILE_MAGIC[AIR_PGO_MAP_MAGIC_LEN] = {
+    'A', 'I', 'R', 'P', 'G', 'O', '0', '1'};
 
 /* ---- Locking & serialization helpers ---- */
 
@@ -866,5 +868,501 @@ int air_pgo_instrument_direct(AirFunction *f, uint64_t *counters,
   if (!air_pgo_instrument_cb(f, pgo_emit_direct_ptr, &dc))
     return 0;
   if (used_out) *used_out = f->nb;
+  return 1;
+}
+
+
+/* ---- AOT block-map, counter-session & LE serialization ---- */
+
+void air_pgo_map_init(AirPgoMap *map, uint32_t max_counters) {
+  if (!map) return;
+  memset(map, 0, sizeof *map);
+  map->max_counters = max_counters ? max_counters : UINT32_MAX;
+}
+
+void air_pgo_map_free(AirPgoMap *map) {
+  if (!map) return;
+  for (uint32_t i = 0; i < map->count; i++)
+    free(map->fns[i].name);
+  free(map->fns);
+  memset(map, 0, sizeof *map);
+}
+
+int air_pgo_map_alloc(AirPgoMap *map, const char *name, uint32_t nb,
+                      uint64_t cfg_hash, uint32_t *base_idx_out) {
+  if (!map || !name || !*name || !nb || nb > AIR_MAX_BLOCKS || !base_idx_out)
+    return 0;
+  size_t nlen = strlen(name);
+  if (nlen == 0 || nlen > 65535u) return 0;
+
+  pgo_lock(&map->lock);
+  uint32_t limit = map->max_counters ? map->max_counters : UINT32_MAX;
+  if (nb > limit || map->total_counters > limit - nb) {
+    pgo_unlock(&map->lock);
+    return 0;
+  }
+
+  if (map->count == map->cap) {
+    uint32_t ncap = map->cap ? map->cap * 2u : 256u;
+    if (ncap <= map->cap || (size_t)ncap > SIZE_MAX / sizeof *map->fns) {
+      pgo_unlock(&map->lock);
+      return 0;
+    }
+    AirPgoMapFn *grown =
+        (AirPgoMapFn *)realloc(map->fns, (size_t)ncap * sizeof *grown);
+    if (!grown) {
+      pgo_unlock(&map->lock);
+      return 0;
+    }
+    map->fns = grown;
+    map->cap = ncap;
+  }
+
+  char *ncopy = (char *)malloc(nlen + 1u);
+  if (!ncopy) {
+    pgo_unlock(&map->lock);
+    return 0;
+  }
+  memcpy(ncopy, name, nlen + 1u);
+
+  uint32_t base = map->total_counters;
+  map->total_counters += nb;
+  map->fns[map->count++] = (AirPgoMapFn){
+      .name = ncopy,
+      .cfg_hash = cfg_hash,
+      .base_idx = base,
+      .nb = nb,
+  };
+  pgo_unlock(&map->lock);
+  *base_idx_out = base;
+  return 1;
+}
+
+static void pgo_map_rollback(AirPgoMap *map, uint32_t base_idx, uint32_t nb) {
+  if (!map) return;
+  pgo_lock(&map->lock);
+  if (map->count > 0) {
+    AirPgoMapFn *last = &map->fns[map->count - 1u];
+    if (last->base_idx == base_idx && last->nb == nb &&
+        map->total_counters >= nb) {
+      free(last->name);
+      map->count--;
+      map->total_counters -= nb;
+    }
+  }
+  pgo_unlock(&map->lock);
+}
+
+int air_pgo_map_serialize(const AirPgoMap *map, uint8_t **buf_out,
+                          size_t *size_out) {
+  if (!buf_out || !size_out) return 0;
+  *buf_out = NULL;
+  *size_out = 0;
+  if (!map) return 0;
+
+  AirPgoMap *mmap = (AirPgoMap *)(uintptr_t)map;
+  pgo_lock(&mmap->lock);
+  if (!map->count) {
+    pgo_unlock(&mmap->lock);
+    return 0;
+  }
+
+  size_t payload_bytes = 0;
+  for (uint32_t i = 0; i < map->count; i++) {
+    const AirPgoMapFn *fn = &map->fns[i];
+    if (!fn->name || !*fn->name) {
+      pgo_unlock(&mmap->lock);
+      return 0;
+    }
+    size_t nlen = strlen(fn->name);
+    if (nlen > 65535u ||
+        payload_bytes > SIZE_MAX - AIR_PGO_MAP_FOOTER_SIZE -
+                            AIR_PGO_MAP_ENTRY_HDR_SIZE - nlen) {
+      pgo_unlock(&mmap->lock);
+      return 0;
+    }
+    payload_bytes += AIR_PGO_MAP_ENTRY_HDR_SIZE + nlen;
+  }
+
+  size_t total_size = payload_bytes + AIR_PGO_MAP_FOOTER_SIZE;
+  uint8_t *buf = (uint8_t *)malloc(total_size);
+  if (!buf) {
+    pgo_unlock(&mmap->lock);
+    return 0;
+  }
+
+  uint8_t *p = buf;
+  for (uint32_t i = 0; i < map->count; i++) {
+    const AirPgoMapFn *fn = &map->fns[i];
+    uint16_t nlen = (uint16_t)strlen(fn->name);
+    put_le64(p + 0, fn->cfg_hash);
+    put_le32(p + 8, fn->base_idx);
+    put_le32(p + 12, fn->nb);
+    put_le16(p + 16, nlen);
+    put_le16(p + 18, 0);
+    p += AIR_PGO_MAP_ENTRY_HDR_SIZE;
+    memcpy(p, fn->name, nlen);
+    p += nlen;
+  }
+
+  memcpy(p + 0, AIR_PGO_MAP_FILE_MAGIC, AIR_PGO_MAP_MAGIC_LEN);
+  put_le32(p + 8, map->count);
+  put_le32(p + 12, map->total_counters);
+  put_le64(p + 16, (uint64_t)payload_bytes);
+  pgo_unlock(&mmap->lock);
+
+  *buf_out = buf;
+  *size_out = total_size;
+  return 1;
+}
+
+int air_pgo_map_append_file(const AirPgoMap *map, const char *path,
+                            size_t *bytes_written_out) {
+  if (bytes_written_out) *bytes_written_out = 0;
+  if (!map || !path || !*path) return 0;
+
+  uint8_t *buf = NULL;
+  size_t sz = 0;
+  if (!air_pgo_map_serialize(map, &buf, &sz)) return 0;
+
+  FILE *fp = fopen(path, "ab");
+  if (!fp) {
+    free(buf);
+    return 0;
+  }
+  int ok = fwrite(buf, 1, sz, fp) == sz && fflush(fp) == 0;
+  if (fclose(fp) != 0) ok = 0;
+  free(buf);
+  if (ok && bytes_written_out) *bytes_written_out = sz;
+  return ok;
+}
+
+int air_pgo_map_deserialize(AirPgoMap *map, const void *image, size_t size) {
+  if (!map || !image || size < AIR_PGO_MAP_FOOTER_SIZE) return 0;
+  const unsigned char *base = (const unsigned char *)image;
+  const unsigned char *f = base + (size - AIR_PGO_MAP_FOOTER_SIZE);
+  if (memcmp(f, AIR_PGO_MAP_FILE_MAGIC, AIR_PGO_MAP_MAGIC_LEN) != 0)
+    return 0;
+
+  uint32_t nfuncs = get_le32(f + 8);
+  uint32_t total_cnt = get_le32(f + 12);
+  uint64_t payload_bytes = get_le64(f + 16);
+
+  pgo_lock(&map->lock);
+  uint32_t limit = map->max_counters ? map->max_counters : UINT32_MAX;
+  pgo_unlock(&map->lock);
+
+  if (!nfuncs || total_cnt > limit ||
+      payload_bytes > (uint64_t)(size - AIR_PGO_MAP_FOOTER_SIZE) ||
+      (uint64_t)nfuncs > payload_bytes / AIR_PGO_MAP_ENTRY_HDR_SIZE ||
+      (uint64_t)nfuncs > SIZE_MAX / sizeof(AirPgoMapFn))
+    return 0;
+
+  const unsigned char *p = f - (size_t)payload_bytes;
+  const unsigned char *end = f;
+
+  AirPgoMapFn *fns = (AirPgoMapFn *)calloc(nfuncs, sizeof *fns);
+  if (!fns) return 0;
+
+  uint32_t loaded = 0;
+  for (uint32_t i = 0; i < nfuncs; i++) {
+    if ((size_t)(end - p) < AIR_PGO_MAP_ENTRY_HDR_SIZE) goto fail;
+    uint64_t cfg_hash = get_le64(p + 0);
+    uint32_t base_idx = get_le32(p + 8);
+    uint32_t nb = get_le32(p + 12);
+    uint16_t nlen = get_le16(p + 16);
+    p += AIR_PGO_MAP_ENTRY_HDR_SIZE;
+    if (!nb || nb > AIR_MAX_BLOCKS || !nlen ||
+        base_idx > total_cnt || nb > total_cnt - base_idx ||
+        (size_t)(end - p) < nlen || memchr(p, '\0', nlen) != NULL)
+      goto fail;
+
+    char *name = (char *)malloc((size_t)nlen + 1u);
+    if (!name) goto fail;
+    memcpy(name, p, nlen);
+    name[nlen] = '\0';
+    p += nlen;
+
+    fns[loaded++] = (AirPgoMapFn){
+        .name = name,
+        .cfg_hash = cfg_hash,
+        .base_idx = base_idx,
+        .nb = nb,
+    };
+  }
+  if (p != end) goto fail;
+
+  pgo_lock(&map->lock);
+  for (uint32_t i = 0; i < map->count; i++)
+    free(map->fns[i].name);
+  free(map->fns);
+  map->fns = fns;
+  map->count = loaded;
+  map->cap = nfuncs;
+  map->total_counters = total_cnt;
+  pgo_unlock(&map->lock);
+  return 1;
+
+fail:
+  for (uint32_t i = 0; i < loaded; i++) free(fns[i].name);
+  free(fns);
+  return 0;
+}
+
+void air_pgo_session_init(AirPgoSession *sess, uint64_t *counters,
+                          uint32_t max_counters) {
+  if (!sess) return;
+  memset(sess, 0, sizeof *sess);
+  air_pgo_map_init(&sess->map, max_counters);
+  sess->counters = counters;
+  sess->counter_cap = counters ? (max_counters ? max_counters : UINT32_MAX) : 0u;
+  air_pgo_profile_init(&sess->use_prof);
+}
+
+void air_pgo_session_free(AirPgoSession *sess) {
+  if (!sess) return;
+  air_pgo_map_free(&sess->map);
+  if (sess->owns_counters) free(sess->counters);
+  air_pgo_profile_free(&sess->use_prof);
+  free(sess->use_path);
+  memset(sess, 0, sizeof *sess);
+}
+
+int air_pgo_session_bind_counters(AirPgoSession *sess, uint64_t *counters,
+                                  uint32_t counter_cap) {
+  if (!sess) return 0;
+  if (sess->owns_counters) {
+    free(sess->counters);
+    sess->owns_counters = 0;
+  }
+  sess->counters = counters;
+  sess->counter_cap = counters ? counter_cap : 0u;
+  return 1;
+}
+
+int air_pgo_session_alloc_counters(AirPgoSession *sess) {
+  if (!sess) return 0;
+  pgo_lock(&sess->map.lock);
+  uint32_t total = sess->map.total_counters;
+  pgo_unlock(&sess->map.lock);
+  size_t alloc_n = total ? (size_t)total : 1u;
+  if (alloc_n > SIZE_MAX / sizeof(uint64_t)) return 0;
+  uint64_t *buf = (uint64_t *)calloc(alloc_n, sizeof *buf);
+  if (!buf) return 0;
+  if (sess->owns_counters) free(sess->counters);
+  sess->counters = buf;
+  sess->counter_cap = total;
+  sess->owns_counters = 1;
+  return 1;
+}
+
+int air_pgo_session_set_use_path(AirPgoSession *sess, const char *path) {
+  if (!sess) return 0;
+  char *copy = NULL;
+  if (path && *path) {
+    size_t len = strlen(path);
+    copy = (char *)malloc(len + 1u);
+    if (!copy) return 0;
+    memcpy(copy, path, len + 1u);
+  }
+  pgo_lock(&sess->use_lock);
+  free(sess->use_path);
+  sess->use_path = copy;
+  __atomic_store_n(&sess->use_loaded, 0, __ATOMIC_RELEASE);
+  sess->use_has_data = 0;
+  air_pgo_profile_free(&sess->use_prof);
+  air_pgo_profile_init(&sess->use_prof);
+  pgo_unlock(&sess->use_lock);
+  return 1;
+}
+
+AirPgoProfile *air_pgo_session_use_profile(AirPgoSession *sess) {
+  if (!sess) return NULL;
+  if (__atomic_load_n(&sess->use_loaded, __ATOMIC_ACQUIRE))
+    return sess->use_has_data ? &sess->use_prof : NULL;
+
+  pgo_lock(&sess->use_lock);
+  if (!sess->use_loaded) {
+    if (sess->use_path && *sess->use_path &&
+        air_pgo_profile_load(&sess->use_prof, sess->use_path))
+      sess->use_has_data = 1;
+    __atomic_store_n(&sess->use_loaded, 1, __ATOMIC_RELEASE);
+  }
+  int has_data = sess->use_has_data;
+  pgo_unlock(&sess->use_lock);
+  return has_data ? &sess->use_prof : NULL;
+}
+
+int air_pgo_session_attach(AirPgoSession *sess, AirFunction *f,
+                           const char *name, AirPgoHints *hints_out) {
+  if (!sess || !f || !name || !*name || !f->nb || !hints_out) return 0;
+  AirPgoProfile *prof = air_pgo_session_use_profile(sess);
+  if (!prof) {
+    __atomic_fetch_add(&sess->stat_missed, 1u, __ATOMIC_RELAXED);
+    return 0;
+  }
+  if (air_pgo_attach(f, prof, name, hints_out)) {
+    __atomic_fetch_add(&sess->stat_matched, 1u, __ATOMIC_RELAXED);
+    if (hints_out->block_counts && hints_out->block_counts[0] > 0)
+      __atomic_fetch_add(&sess->stat_hot, 1u, __ATOMIC_RELAXED);
+    else
+      __atomic_fetch_add(&sess->stat_cold, 1u, __ATOMIC_RELAXED);
+    return 1;
+  }
+  __atomic_fetch_add(&sess->stat_missed, 1u, __ATOMIC_RELAXED);
+  return 0;
+}
+
+void air_pgo_session_use_stats(const AirPgoSession *sess, AirPgoUseStats *out) {
+  if (!out) return;
+  memset(out, 0, sizeof *out);
+  if (!sess) return;
+  out->matched = __atomic_load_n(&sess->stat_matched, __ATOMIC_RELAXED);
+  out->hot = __atomic_load_n(&sess->stat_hot, __ATOMIC_RELAXED);
+  out->cold = __atomic_load_n(&sess->stat_cold, __ATOMIC_RELAXED);
+  out->missed = __atomic_load_n(&sess->stat_missed, __ATOMIC_RELAXED);
+  if (__atomic_load_n(&sess->use_loaded, __ATOMIC_ACQUIRE) && sess->use_has_data) {
+    AirPgoProfile *mprof = (AirPgoProfile *)(uintptr_t)&sess->use_prof;
+    pgo_lock(&mprof->lock);
+    out->total_execs = mprof->total_execs;
+    pgo_unlock(&mprof->lock);
+  }
+}
+
+int air_pgo_session_flush(AirPgoSession *sess, const char *gen_path,
+                          AirPgoFlushStats *stats_out) {
+  if (stats_out) memset(stats_out, 0, sizeof *stats_out);
+  if (!sess || !gen_path || !*gen_path || !sess->counters) return 0;
+
+  pgo_lock(&sess->map.lock);
+  if (!sess->map.count) {
+    pgo_unlock(&sess->map.lock);
+    return 0;
+  }
+  if (__atomic_exchange_n(&sess->flushed, 1u, __ATOMIC_ACQ_REL) != 0u) {
+    pgo_unlock(&sess->map.lock);
+    return 0;
+  }
+
+  AirPgoProfile run_prof;
+  air_pgo_profile_init(&run_prof);
+
+  uint32_t executed_fns = 0;
+  uint32_t total_fns = sess->map.count;
+  uint64_t run_execs = 0;
+  int oob = 0;
+
+  for (uint32_t i = 0; i < total_fns; i++) {
+    const AirPgoMapFn *mf = &sess->map.fns[i];
+    if (mf->base_idx > sess->counter_cap ||
+        mf->nb > sess->counter_cap - mf->base_idx) {
+      oob = 1;
+      break;
+    }
+    uint64_t fn_sum = 0;
+    for (uint32_t k = 0; k < mf->nb; k++)
+      fn_sum = sat_add_u64(fn_sum, sess->counters[mf->base_idx + k]);
+    if (fn_sum > 0) executed_fns++;
+    run_execs = sat_add_u64(run_execs, fn_sum);
+
+    if (!air_pgo_profile_add_ex(&run_prof, mf->name, mf->cfg_hash,
+                                &sess->counters[mf->base_idx], mf->nb, NULL)) {
+      oob = 1;
+      break;
+    }
+  }
+  pgo_unlock(&sess->map.lock);
+
+  int ok = !oob && air_pgo_profile_merge_save(&run_prof, gen_path);
+  if (stats_out) {
+    stats_out->executed_fns = executed_fns;
+    stats_out->total_fns = total_fns;
+    stats_out->run_execs = run_execs;
+  }
+  air_pgo_profile_free(&run_prof);
+  return ok;
+}
+
+unsigned air_pgo_emit_counter_ptr(void *ctx, AirFunction *f,
+                                  unsigned block_idx) {
+  const AirPgoCounterPtrCtx *pc = (const AirPgoCounterPtrCtx *)ctx;
+  if (!pc || pc->data_idx < 0 || !f || !f->block || block_idx >= f->nb)
+    return UINT32_MAX;
+  int line = f->block[block_idx].line;
+  unsigned v_slot = air_pgo_emit_value(f, (AirValue){
+      .op = AIR_DATA_ADDR,
+      .type = AIR_I64,
+      .aux = pc->data_idx,
+      .line = line,
+  });
+  if (v_slot == UINT32_MAX) return UINT32_MAX;
+  unsigned v_base = air_pgo_emit_value(f, (AirValue){
+      .op = AIR_LOAD,
+      .type = AIR_I64,
+      .a = v_slot,
+      .aux = 8,
+      .line = line,
+  });
+  if (v_base == UINT32_MAX) return UINT32_MAX;
+  if (block_idx == 0) return v_base;
+  unsigned v_off = air_pgo_emit_value(f, (AirValue){
+      .op = AIR_IMM,
+      .type = AIR_I64,
+      .imm = (uint64_t)block_idx * 8u,
+      .line = line,
+  });
+  if (v_off == UINT32_MAX) return UINT32_MAX;
+  return air_pgo_emit_value(f, (AirValue){
+      .op = AIR_ADD,
+      .type = AIR_I64,
+      .a = v_base,
+      .b = v_off,
+      .line = line,
+  });
+}
+
+int air_pgo_instrument_fn(
+    AirFunction *f, AirPgoMap *map, const char *fn_name,
+    uint64_t cfg_hash, int has_cfg_hash,
+    AirAllocation *alloc, AirOptimizerScratch *opt_scratch,
+    AirPgoReserveSlotFn reserve_slot,
+    unsigned (*emit_counter_ptr)(void *ctx, AirFunction *f,
+                                 unsigned block_idx),
+    void *ctx) {
+  if (!f || !map || !fn_name || !*fn_name || (!reserve_slot && !emit_counter_ptr))
+    return 0;
+  if (!f->nb || f->nb > AIR_PGO_MAX_INSTRUMENT_BLOCKS || f->nasms || f->npins)
+    return 0;
+  if (f->nv > AIR_MAX_VALUES || f->nb > (AIR_MAX_VALUES - f->nv) / 8u)
+    return 0;
+
+  uint64_t hash = has_cfg_hash ? cfg_hash : air_pgo_cfg_hash(f);
+  uint32_t nb = f->nb;
+  uint32_t base_idx = 0;
+  if (!air_pgo_map_alloc(map, fn_name, nb, hash, &base_idx))
+    return 0;
+
+  int data_idx = -1;
+  if (reserve_slot && !reserve_slot(ctx, base_idx, nb, &data_idx)) {
+    pgo_map_rollback(map, base_idx, nb);
+    return 0;
+  }
+
+  int inst_ok = 0;
+  if (emit_counter_ptr) {
+    inst_ok = air_pgo_instrument_cb(f, emit_counter_ptr, ctx);
+  } else if (data_idx >= 0) {
+    AirPgoCounterPtrCtx pctx = {.data_idx = data_idx};
+    inst_ok = air_pgo_instrument_cb(f, air_pgo_emit_counter_ptr, &pctx);
+  }
+  if (!inst_ok) {
+    pgo_map_rollback(map, base_idx, nb);
+    return 0;
+  }
+
+  if (alloc && !air_optimize_target_scratch(f, alloc, 0, opt_scratch)) {
+    pgo_map_rollback(map, base_idx, nb);
+    return 0;
+  }
   return 1;
 }
