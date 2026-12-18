@@ -255,7 +255,11 @@ static void bind_record_extern(Parser *p,Var *v,Type *t,SrcLoc loc) {
 }
 static Var *type_alias(Parser *p,const char *name,Type *t,SrcLoc loc) {
   Binding *b=find(&p->scope->names,name);
-  if (b && b->var->kind==V_TYPEDEF && fe_types_compatible(t,b->var->type,false) && !p_is_vm(t)) return b->var;
+  if(b && b->var->kind==V_TYPEDEF){
+    if(!fe_types_identical(t,b->var->type)||p_is_vm(t))
+      fe_semantic_error(loc,"redefinition of typedef '%s'",name);
+    return b->var;
+  }
   Var *v=variable(V_TYPEDEF,name,t,loc); p_bind(p,v);return v;
 }
 static Tok ident(Parser *p) {
@@ -1463,7 +1467,7 @@ static Stmt *parse_stmt(Parser *p,Label *direct) {
     if(p_peek(p).kind==T_IDENT){
       Tok n=p_next(p);
       if(!p->options||!p->options->c2y)
-        fe_semantic_error(t.loc,"named '%s' is only supported in C2y",t.text);
+        fe_semantic_error(n.loc,"ISO C does not support '%s' statement with an identifier operand before C2Y",t.text);
       else {
         Label *l=find_label(p,n);NamedControl *f=c->named;
         while(f&&f->label!=l)f=f->outer;

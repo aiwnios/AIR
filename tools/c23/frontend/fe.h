@@ -288,6 +288,7 @@ FeAttrs *p_gnu_label_attrs(Parser *p,bool *nonempty);
 void p_skip_attr_args(Parser *p);
 bool p_is_vm(Type *t);
 bool fe_builtin_types_compatible(Type *a,Type *b);
+bool fe_types_identical(Type *a,Type *b);
 bool fe_types_compatible(Type *a,Type *b,bool ignore_top_qualifiers);
 Type *fe_composite_types(Type *a,Type *b); /* compatible operands only */
 Expr *p_size_expr(Type *t, SrcLoc at);

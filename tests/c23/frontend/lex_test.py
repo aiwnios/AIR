@@ -411,6 +411,24 @@ static_assert(0);
         self.assertNotEqual(p.returncode, 0, p.stderr)
         self.assertIn(b"omitting the string", p.stderr)
 
+    def test_compatible_tags_are_not_identical_for_redeclarations(self):
+        src = """
+struct entry { int n; };
+void f(void) {
+    typedef struct entry *ptr;
+    struct box { struct entry *p; };
+    struct entry { int n; } local;
+    ptr allowed = &local;
+    typedef struct entry *ptr;
+    struct box { struct entry *p; };
+}
+"""
+        p = self.front(src, "-std=c23", "-fsyntax-only")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(p.stderr.count(b"error:"), 2, p.stderr)
+        self.assertIn(b"redefinition of typedef 'ptr'", p.stderr)
+        self.assertIn(b"redefinition of struct or union 'box'", p.stderr)
+
     def test_record_errors_keep_original_tag_and_continue(self):
         src = """
 struct sample { int value : 3; } original;
@@ -427,7 +445,7 @@ static_assert(0, "continued after record errors");
         p = self.front(src, "-std=c23", "-fsyntax-only")
         self.assertNotEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stderr.count(b"error:"), 4, p.stderr)
-        for error in (b"address of bit-field", b"redefinition of tag 'sample'", b"pointer type mismatch",
+        for error in (b"address of bit-field", b"redefinition of struct or union 'sample'", b"pointer type mismatch",
                       b"continued after record errors"):
             self.assertIn(error, p.stderr)
 

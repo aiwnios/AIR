@@ -1424,6 +1424,12 @@ int main(void) {
         assert bad_atomic.stderr.count("_Atomic cannot be applied to") == 7, bad_atomic.stderr
         assert bad_atomic.stderr.count("_Atomic array qualification") == 2, bad_atomic.stderr
         named_loop = str(Path(__file__).with_name("frontend") / "named_loop.c")
+        strict_named = sp.run([cc, "-std=c23", "-pedantic-errors", "-fsyntax-only", named_loop],
+                              cwd=root, env=env, text=True, capture_output=True)
+        assert strict_named.returncode == 1, strict_named.stderr
+        for jump in ("break", "continue"):
+            diagnostic = f"ISO C does not support '{jump}' statement with an identifier operand before C2Y"
+            assert strict_named.stderr.count(diagnostic) == 2, strict_named.stderr
         for opt in ("-O0", "-O2"):
             run(cc, "-std=c2y", "-pedantic-errors", "-Wunused-label", opt,
                 named_loop, "-o", "named-loop")

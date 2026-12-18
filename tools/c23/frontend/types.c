@@ -1390,6 +1390,9 @@ static bool compare_types(Type *a,Type *b,bool skipq,bool strict,bool anon,Compa
   case TY_ENUM:case TY_STRUCT:case TY_UNION:{
     if(a->tag_identity && a->tag_identity==b->tag_identity)return true;
     if(!anon) {
+      /* A structurally compatible tag from a different scope is still a
+         distinct type for typedef and same-scope member redeclarations. */
+      if(strict)return false;
       if(!a->structural_tag||!b->structural_tag||!a->tag_name||!b->tag_name||strcmp(a->tag_name,b->tag_name))return false;
       if(a->incomplete||b->incomplete){
         /* An active definition is not an opaque forward declaration.
@@ -1439,6 +1442,7 @@ static bool compare_types(Type *a,Type *b,bool skipq,bool strict,bool anon,Compa
   default:return a->bits==b->bits&&a->rank==b->rank&&a->uns==b->uns&&a->is_plain_char==b->is_plain_char&&a->float_family==b->float_family;
   }
 }
+bool fe_types_identical(Type *a,Type *b){return compare_types(a,b,false,true,false,NULL);}
 static bool same_member_type(Type *a,Type *b,bool compare_members) {
   return compare_types(a,b,false,true,compare_members,NULL);
 }
@@ -1654,7 +1658,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   active_tags=active.outer;
   if(repeated) {
     if(!same_member_type(tag,t,true)){
-      fe_semantic_error(start.loc,"redefinition of tag '%s' with incompatible members",name);
+      fe_semantic_error(start.loc,"redefinition of struct or union '%s' with incompatible members",name);
       return tag;
     }
     fe_attr_merge(&tag->tag_attrs,att.diagnostics);
