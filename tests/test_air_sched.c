@@ -1189,7 +1189,47 @@ static void test_argument_capture_before_clobbers(void) {
   }
 }
 
+/* Keep more than one 64-entry ready word live and refill from both ends.
+ * Unlike a single chain, the scheduler may choose a new order here. */
+static void test_csr_wide_frontier(void) {
+  enum { TERMS = 85, N = TERMS * 3 };
+  AirValue v[N] = {{.op = AIR_ARG, .type = AIR_U64}};
+  unsigned id[TERMS], count = 1;
+  for (unsigned i = 0; i < TERMS; ++i) {
+    unsigned imm = count;
+    v[count++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = i + 19};
+    id[i] = count;
+    v[count++] = (AirValue){.op = AIR_XOR, .type = AIR_U64, .a = 0, .b = imm};
+  }
+  unsigned partial = id[0];
+  for (unsigned i = 1; i < TERMS; ++i) {
+    v[count] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = partial, .b = id[i]};
+    partial = count++;
+  }
+  assert(count == N);
+  AirBlock block = {.end = N, .exit = AIR_RET, .result = partial};
+  uint8_t param_f64[1] = {0};
+  AirFunction f = {.v = v, .nv = N, .vcap = N, .block = &block, .nb = 1,
+                   .bcap = 1, .argc = 1, .param_f64 = param_f64, .is_aot = 1};
+#if defined(__linux__) && defined(__x86_64__)
+  size_t size = 0;
+  uint64_t (*fn)(uint64_t) = compile_x64_exec(&f, AIR_SCHED_MODE_FULL, &size, NULL);
+  for (unsigned i = 0; i < 10; ++i) {
+    uint64_t x = UINT64_MAX - i * UINT64_C(0x102030405060708);
+    uint64_t expected = 0;
+    for (unsigned j = 0; j < TERMS; ++j) expected += x ^ (j + 19);
+    assert(fn(x) == expected);
+  }
+  assert(munmap((void *)fn, size) == 0);
+#endif
+  AirSchedStats stats;
+  assert(air_valid(&f));
+  assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_FULL, &stats));
+  assert(air_valid(&f) && stats.csr_regions == 1 && stats.apter64_regions == 0);
+}
+
 int main(void) {
+  test_csr_wide_frontier();
   test_argument_capture_before_clobbers();
   test_apter64_repeated_operand();
   test_csr_repeated_operand();
