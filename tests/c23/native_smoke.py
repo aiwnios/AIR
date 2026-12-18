@@ -440,6 +440,16 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
             stack_moves = [op for op in ops if op.startswith("mov")
                            and ("(%rbp)" in op or "(%rsp)" in op)]
             assert bool(stack_moves) == (opt == "-O0"), shape
+        remat = str(Path(__file__).with_name("frontend") / "fixed_frame_rematerialization.c")
+        for flags in (("-O0",), ("-O2",), ("-O2","-g","-fasynchronous-unwind-tables")):
+            run(cc, "-std=gnu23", *flags, remat, "-o", "fixed-frame-remat")
+            run(str(root / "fixed-frame-remat"))
+            if flags != ("-O2",): continue
+            shape = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=fixed_frame_probe",
+                        "fixed-frame-remat", stdout=sp.PIPE).stdout
+            addresses = [line.split("(%rbp),%rdi")[0].split()[-1]
+                         for line in shape.splitlines() if "lea" in line and "(%rbp),%rdi" in line]
+            assert any(addresses.count(addr) >= 2 for addr in addresses), shape
         fallthrough = str(Path(__file__).with_name("frontend") / "branch_fallthrough.c")
         for opt in ("-O0", "-O2"):
             flags = ("-std=gnu23", opt, "-g", "-fasynchronous-unwind-tables", "-fPIC")

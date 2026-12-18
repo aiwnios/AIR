@@ -17,6 +17,9 @@ typedef struct { Sym *data; unsigned len,cap; unsigned *slots; size_t nslots; } 
 typedef struct {
   unsigned block,av,var;
   CirId entry_writer;
+  int fixed_frame_offset;
+  unsigned materialized_block;
+  bool fixed_frame;
   bool exported,entry_candidate,entry_read,virtual_local;
   uint8_t private_bytes;
   CirType type;
@@ -40,6 +43,7 @@ typedef struct {
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg;
   unsigned promoted_locals;
+  bool rematerialize_frame;
   CirId stored_local;
   unsigned stored_value;
   CirType stored_type;
@@ -177,6 +181,16 @@ static unsigned get(Fn *s,CirId id) {
   if(!id||id>=s->src->next_id||!s->values[id].block)fe_error(s->at,"CIR backend: undefined value %u",id);
   Value *v=&s->values[id];
   if(v->block==s->cur)return v->av;
+  if(v->fixed_frame) {
+    /* Fixed entry objects keep their RBP-relative identity through calls
+       and branches. Recreate this address instead of giving it a vreg
+       home and loading that pointer before each dereference. */
+    if(v->materialized_block!=s->cur) {
+      v->av=put(s,AIR_FRAME_ADDR,AIR_U64,0,0,0,(uint64_t)(int64_t)v->fixed_frame_offset);
+      v->materialized_block=s->cur;
+    }
+    return v->av;
+  }
   s->f.vars[v->var].uses++;
   return put(s,AIR_VGET,word(s,v->type),0,0,0,v->var);
 }
@@ -438,7 +452,12 @@ static unsigned lower(Fn *s,const CirInst *i) {
     uint64_t bits=0;if(t.bits==32){float v=(float)i->real;uint32_t x;memcpy(&x,&v,4);bits=x;}
     else {double v=(double)i->real;memcpy(&bits,&v,8);}return put(s,AIR_IMM,at,0,0,0,bits);
   }
-  case CIR_LOCAL:return frame(s,i->imm,i->hi);
+  case CIR_LOCAL:{
+    unsigned addr=frame(s,i->imm,i->hi);
+    if(s->values[i->id].fixed_frame)
+      s->values[i->id].fixed_frame_offset=-s->f.frame_size;
+    return addr;
+  }
   case CIR_TLS_ADDR:{
     AirFunction *f=&s->f;
     if(s->code_model==CIR_ABSOLUTE_KERNEL)
@@ -555,6 +574,7 @@ static void prepare(Fn *s) {
       if(i->id){
         Value *v=&s->values[i->id];
         *v=(Value){.type=i->type,.block=(unsigned)j+1};
+        v->fixed_frame=s->rematerialize_frame&&!j&&i->op==CIR_LOCAL&&i->hi<=8&&i->imm<=8;
         if(s->forward_local_stores&&i->op==CIR_LOCAL&&
            (i->imm==1||i->imm==2||i->imm==4||i->imm==8)){
           v->private_bytes=(uint8_t)i->imm;
@@ -563,6 +583,10 @@ static void prepare(Fn *s) {
       }
       /* Physical frame introspection exposes addresses not expressed in CIR. */
       if(i->op==CIR_FRAME_ADDRESS)s->forward_local_stores=false;
+      if(i->returns_twice||i->op==CIR_ASM||i->op==CIR_FRAME_ADDRESS||
+         i->op==CIR_RETURN_ADDRESS||i->op==CIR_LABEL_MARK||
+         i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP)
+        s->rematerialize_frame=false;
       if(!s->forward_local_stores||i->op==CIR_ASM||i->op==CIR_RETURN_ADDRESS||
          i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP||
          i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||i->op==CIR_VLA_ALLOC||
@@ -593,6 +617,11 @@ static void prepare(Fn *s) {
     }
   }
   if(s->scalar_mem2reg&&s->promote_entry_locals)plan_scalar_mem2reg(s);
+  for(unsigned n=1;n<c->next_id;n++){
+    Value *v=&s->values[n];
+    if(!s->rematerialize_frame||!v->exported||v->virtual_local||v->entry_writer)v->fixed_frame=false;
+    if(v->fixed_frame)v->exported=false;
+  }
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)s->values[n].var=f->nvars++;
   f->vars=calloc(f->nvars?f->nvars:1,sizeof *f->vars); f->varcap=f->nvars;
   if(!f->vars||!f->block)fe_error(s->at,"out of memory");
@@ -949,6 +978,8 @@ void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
       s.code_model=options->code_model;
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       s.scalar_mem2reg=options->scalar_mem2reg&&c23_shared_passes_safe(s.src,options);
+      s.rematerialize_frame=s.forward_local_stores&&!options->debug_input&&
+        !options->async_unwind&&!s.src->variadic&&!s.src->has_alloca&&!s.src->noipa;
       s.prefer_c_fallthrough=options->prefer_c_fallthrough&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       if(options->fn_align_log2)s.fn_align=options->fn_align_log2-1;
       s.verbose_asm=options->verbose_asm;
