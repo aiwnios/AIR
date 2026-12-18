@@ -73,7 +73,7 @@ static Type *member_qualified(Type *record,Type *field){
     if(!record->is_const&&!record->is_volatile)return field;
     Type *q=fe_alloc(sizeof(*q));*q=*field;q->is_const|=record->is_const;q->is_volatile|=record->is_volatile;return q;
 }
-static bool lv(const Expr *e){return e->kind==X_VAR || e->kind==X_DEREF || e->kind==X_INDEX || e->kind==X_STRING || (e->kind==X_INIT_LIST&&!e->non_lvalue_initializer) || (e->kind==X_FIELD && lv(e->a));}
+static bool lv(const Expr *e){return e->kind==X_INVALID_LITERAL || e->kind==X_VAR || e->kind==X_DEREF || e->kind==X_INDEX || e->kind==X_STRING || (e->kind==X_INIT_LIST&&!e->non_lvalue_initializer) || (e->kind==X_FIELD && lv(e->a));}
 bool p_expr_is_lvalue(const Expr *e){return lv(e);}
 static unsigned qual(Type *t){return t->is_const | (unsigned)t->is_volatile<<1 | (unsigned)t->is_atomic<<2 | (unsigned)t->is_restrict<<3;}
 static bool compatible(Type *a,Type *b){return fe_types_compatible(a,b,true);}
@@ -1255,14 +1255,23 @@ static Expr *compound_literal(Parser *p,Type *t,unsigned sc,bool unevaluated){
             p_pedantic(p,at,"ISO C forbids storage class specifiers in compound literals before C23");
         p_c11_compat(p,at,"ISO C forbids storage class specifiers in compound literals before C23");
     }
-    if(sc&~(SC_STATIC|SC_TLS|SC_CONSTEXPR|SC_REGISTER))
-        fe_error(at,"invalid storage class for compound literal");
+    unsigned allowed=SC_STATIC|SC_TLS|SC_CONSTEXPR|SC_REGISTER;
+    if(sc&~allowed){
+        fe_semantic_error(at,"expected a compound-literal type name without this storage class");
+        sc&=allowed;
+    }
     if(sc&SC_CONSTEXPR)sc&=~SC_TLS; /* Already diagnosed conflicting storage. */
+    if((sc&SC_REGISTER)&&(sc&SC_STATIC)){
+        fe_semantic_error(at,"multiple storage classes in declaration specifiers");
+        sc&=~SC_REGISTER;
+    }else if((sc&SC_REGISTER)&&(sc&SC_TLS)){
+        fe_semantic_error(at,"'thread_local' used with 'register'");
+        sc&=~SC_TLS;
+    }
     if((sc&SC_REGISTER)&&p_file_scope(p)){
         fe_semantic_error(at,"file-scope compound literal specifies 'register'");
         sc&=~SC_REGISTER;
-    }else if((sc&SC_REGISTER)&&(sc&(SC_STATIC|SC_TLS)))
-        fe_error(at,"invalid register storage class for compound literal");
+    }
     if((sc&SC_TLS)&&!(sc&SC_STATIC)&&!p_file_scope(p)){
         fe_semantic_error(at,"compound literal implicitly auto and declared 'thread_local'");
         sc&=~SC_TLS;
@@ -1296,7 +1305,8 @@ static Expr *compound_literal(Parser *p,Type *t,unsigned sc,bool unevaluated){
     if(t->kind==TY_ARRAY&&t->incomplete)t=init->type;
     /* Unevaluated affects runtime materialization, not the constraints
        attached to the literal's declared storage duration. */
-    if(static_duration&&!exact)fe_validate_static_initializer(t,init);
+    if(static_duration&&!exact&&!fe_check_compound_image(t,init))
+        return postfix(p,mk(X_INVALID_LITERAL,t,at,NULL,NULL));
     if(static_duration)p_record_inline_storage(p,t,at,NULL);
     if(!unevaluated&&static_duration){
         static unsigned serial;
@@ -1352,7 +1362,7 @@ static Expr *unary(Parser *p){
             if(p_is_type(p)){
                 unsigned sc=0;ty=compound_or_cast_type(p,&sc);
                 if(fe_eq(p_peek(p),"{"))operand=compound_literal(p,ty,sc,true);
-                else if(sc)fe_error(t.loc,"storage class not allowed in type name");
+                else if(sc)fe_semantic_error(t.loc,"storage class specifier in '%s' (storage class not allowed in type name)",t.text);
             }else p->pos--;
         }
         if(!ty)operand=unary(p);
@@ -1476,7 +1486,7 @@ static Expr *cast(Parser *p){
     if(p_accept(p,"(")){if(p_is_type(p)){
         unsigned sc=0;Type *t=compound_or_cast_type(p,&sc);
         if(fe_eq(p_peek(p),"{"))return compound_literal(p,t,sc,false);
-        if(sc)fe_error(p_peek(p).loc,"storage class in cast");
+        if(sc)fe_semantic_error(p_peek(p).loc,"storage class specifier in cast");
         Expr *a=p_value(cast(p));
         if(t->kind==TY_COMPLEX&&arith(a->type))return complex_from_real(a,t);
         if(t->kind==TY_COMPLEX&&a->type->kind==TY_COMPLEX)return complex_convert(a,t);
@@ -1812,7 +1822,7 @@ static uint64_t constant_addr(Parser *p,Expr *e){
     if(e->kind==X_DEREF)return p_const(p,e->a);
     if(e->kind==X_FIELD)return constant_addr(p,e->a)+e->field->offset;
     if(e->kind==X_INDEX)return p_const(p,e->a)+e->type->size*p_const(p,e->b);
-    fe_error(e->loc,"address is not an integer constant");
+    fe_nonconstant(e->loc,"address is not an integer constant");
 }
 static Expr *constant_object(Expr *e);
 static Expr *constant_aggregate_value(Expr *e) {
@@ -2033,10 +2043,10 @@ long double p_const_real(Parser *p,Expr *e){
     case X_MUL:x=p_const_real(p,e->a)*p_const_real(p,e->b);break;
     case X_DIV:x=p_const_real(p,e->a)/p_const_real(p,e->b);break;
     case X_VAR:case X_FIELD:case X_INDEX:case X_INIT_LIST:{Expr *v=constant_object(e);
-        if(!v)fe_error(e->loc,"initializer is not a floating constant");
+        if(!v)fe_nonconstant(e->loc,"initializer is not a floating constant");
         x=p_const_real(p,v);break;}
     case X_COND:x=p_const_real(p,p_const_truth(p,e->a)?e->b:e->c);break;
-    default:fe_error(e->loc,"expected arithmetic constant expression");
+    default:fe_nonconstant(e->loc,"expected arithmetic constant expression");
     }
     return e->type->bits==32?(long double)(float)x:e->type->bits==64?(long double)(double)x:x;
 }
@@ -2127,7 +2137,7 @@ static FoldWord const_value(Parser *p,Expr *e){
     case X_BNOT:return truncate_to(~const_value(p,e->a),e->type);
     default:break;
     }
-    if(!e->a||!e->b||e->kind<X_ADD||e->kind>X_NE)fe_error(e->loc,"expected integer constant expression");
+    if(!e->a||!e->b||e->kind<X_ADD||e->kind>X_NE)fe_nonconstant(e->loc,"expected integer constant expression");
     if(e->a->type->kind==TY_FLOAT && e->kind>=X_LT && e->kind<=X_NE){
         long double l=p_const_real(p,e->a),r=p_const_real(p,e->b);
         switch(e->kind){case X_LT:return l<r;case X_GT:return l>r;case X_LE:return l<=r;case X_GE:return l>=r;case X_EQ:return l==r;default:return l!=r;}
@@ -2165,7 +2175,7 @@ static bool const_complex_truth(Parser *p,Expr *e){
     }
     default:break;
     }
-    fe_error(e->loc,"expected arithmetic constant expression for complex truth conversion");
+    fe_nonconstant(e->loc,"expected arithmetic constant expression for complex truth conversion");
 }
 bool p_const_truth(Parser *p,Expr *e){
     bool truth;

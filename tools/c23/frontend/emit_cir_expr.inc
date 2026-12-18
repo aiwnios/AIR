@@ -466,6 +466,7 @@ static CV cexpr(CL *c,const Expr *e){
        providers belong to the target runtime, not an AIR hardware trap. */
     ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(t),.symbol="abort",.loc=l});
     ctrap(c,l);cplace(c,cblock(c),l);return 0;
+  case X_INVALID_LITERAL:fe_error(l,"invalid compound literal reached lowering");
   case X_UNREACHABLE:ctrap(c,l);cplace(c,cblock(c),l);return 0;
   default:fe_error(l,"unsupported expression kind %d in direct C IR",e->kind);
   }

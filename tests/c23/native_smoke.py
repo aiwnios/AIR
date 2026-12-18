@@ -647,6 +647,15 @@ int main(void) {
             bad = sp.run([cc, "-std=c23", "-fsyntax-only", "bad-static-sizeof.c"],
                          cwd=root, env=env, capture_output=True, text=True)
             assert bad.returncode and reason in bad.stderr, bad
+        recovery = Path(__file__).with_name("frontend") / "compound_literal_recovery_invalid.c"
+        bad = sp.run([cc, "-std=c23", "-c", str(recovery), "-o", "invalid-compound.o"],
+                     cwd=root, env=env, capture_output=True, text=True)
+        assert bad.returncode and not (root / "invalid-compound.o").exists(), bad
+        for line, reason in ((6, "not constant"), (7, "not constant"),
+                             (8, "automatic object"), (9, "address of register"),
+                             (10, "storage class specifier in")):
+            assert any(f"{recovery.name}:{line}:" in msg and reason in msg
+                       for msg in bad.stderr.splitlines()), bad
         encoded = str(Path(__file__).with_name("frontend") / "encoded_string_concat.c")
         for opt in ("-O0", "-O2"):
             run(cc, "-std=c23", "-pedantic-errors", opt, encoded, "-o", "encoded-concat")

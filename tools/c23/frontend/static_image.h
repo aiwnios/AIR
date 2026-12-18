@@ -18,6 +18,10 @@ size_t fe_static_storage_size(Type *type,const Expr *initializer);
 FeStaticImage fe_static_image(Type *type,Expr *initializer);
 /* Check a static initializer without allocating storage or relocations. */
 void fe_validate_static_initializer(Type *type,Expr *initializer);
+/* Pure validation after parsing a literal's closing brace. Only constant
+   constraints are recoverable; no writer or lowering operation is caught. */
+bool fe_check_compound_image(Type *type,Expr *initializer);
+_Noreturn void fe_nonconstant(SrcLoc loc,const char *detail);
 /* Fold a provable address truth value, never a dynamic pointer load. */
 bool fe_static_address_truth(Expr *e,bool *out);
 const char *cir_string_literal(CirModule *m,const Expr *e);

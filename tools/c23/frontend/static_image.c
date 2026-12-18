@@ -4,6 +4,7 @@
 #include <float.h>
 #include <limits.h>
 #include <math.h>
+#include <setjmp.h>
 #include <string.h>
 
 typedef struct {const Expr *plus,*minus;uint64_t bias;} Address;
@@ -51,7 +52,7 @@ static bool address(Expr *e,bool object,Address *v){
     case X_CAST:return address(e->a,false,v);
     case X_VAR:
         if(!object && e->type->kind!=TY_FN && e->type->kind!=TY_ARRAY)return false;
-        if(e->var->local)fe_error(e->loc,"static initializer refers to automatic object");
+        if(e->var->local)fe_nonconstant(e->loc,"static initializer refers to automatic object");
         *v=(Address){.plus=e};return true;
     case X_STRING:case X_LABEL_ADDR:*v=(Address){.plus=e};return true;
     case X_FIELD:
@@ -129,7 +130,7 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
         if(e->kind==X_INIT_LIST&&!e->a)return; /* zeroed by the static image */
         Expr *re,*imag;
         if(!p_constant_complex_parts(e,&re,&imag))
-            fe_error(e->loc,"aggregate initializer is not a constant object");
+            fe_nonconstant(e->loc,"aggregate initializer is not a constant object");
         object(im,off,t->base,p_convert(re,t->base));
         object(im,off+t->base->size,t->base,p_convert(imag,t->base));
         return;
@@ -166,7 +167,7 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
         while(e->kind==X_CAST)e=e->a;
         if(e->kind==X_VAR && e->var->initializer && (e->var->is_constexpr || !strncmp(e->var->name,".c23.compound.",14))){
             object(im,off,t,e->var->initializer);return;}
-        fe_error(e->loc,"aggregate initializer is not a constant object");
+        fe_nonconstant(e->loc,"aggregate initializer is not a constant object");
     }
     if(t->kind==TY_FLOAT){floating(dst,t,e);return;}
     Address addr={0};
@@ -175,7 +176,7 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
             if(t->size!=8 && t->size!=4)fe_error(e->loc,"unsupported static relocation width");
             if((addr.plus&&addr.plus->kind==X_VAR&&addr.plus->var->tls)||
                (addr.minus&&addr.minus->kind==X_VAR&&addr.minus->var->tls))
-                fe_error(e->loc,"thread-local address is not a static initializer constant");
+                fe_nonconstant(e->loc,"thread-local address is not a static initializer constant");
             if(!im->bytes)return;
             FeStaticRef *ref=fe_alloc(sizeof(*ref));*ref=(FeStaticRef){im->references,off,t->size,(int64_t)addr.bias,addr.plus,addr.minus};
             im->references=ref;
@@ -211,6 +212,29 @@ void fe_validate_static_initializer(Type *t,Expr *e){
     FeStaticImage check={.len=fe_static_storage_size(t,e)};
     if(e)object(&check,0,t,e);
 }
+/* No parser, allocator cleanup or emitter lives inside this boundary. A
+   failed fold cannot supply a dummy numeric value to a parent operation,
+   turn into a relocation, or register an anonymous static object. */
+static jmp_buf *compound_check;
+_Noreturn void fe_nonconstant(SrcLoc at,const char *detail){
+    if(compound_check){
+        fe_semantic_error(at,"initializer element is not constant: %s",detail);
+        longjmp(*compound_check,1);
+    }
+    fe_error(at,"%s",detail);
+}
+bool fe_check_compound_image(Type *t,Expr *e){
+    jmp_buf frame;
+    jmp_buf *previous=compound_check;
+    if(setjmp(frame)){
+        compound_check=previous;
+        return false;
+    }
+    compound_check=&frame;
+    fe_validate_static_initializer(t,e);
+    compound_check=previous;
+    return true;
+}
 const char *fe_link_name(const Var *v){return v->asm_name?v->asm_name:v->name;}
 
 const char *cir_c_label(CirModule *m,const Var *fn,const char *label){
@@ -242,7 +266,7 @@ const char *cir_string_literal(CirModule *m,const Expr *e){
 }
 static void validate_target(const Expr *e){
     if(e->kind==X_VAR){
-        if(e->var->tls)fe_error(e->loc,"thread-local address is not a static initializer constant");
+        if(e->var->tls)fe_nonconstant(e->loc,"thread-local address is not a static initializer constant");
     }else if(e->kind!=X_STRING&&e->kind!=X_LABEL_ADDR)
         fe_error(e->loc,"invalid CIR data relocation target");
 }
