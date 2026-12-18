@@ -13,7 +13,39 @@ typedef struct { const char *name; uint32_t hash; bool cell; } Sym;
 typedef struct {size_t at;int reg,offset;} Cfi;
 typedef struct {size_t at;unsigned id;} DebugRow;
 typedef struct {FILE *out; Strs paths;} DebugFiles;
-typedef struct { Sym *data; unsigned len,cap; unsigned *slots; size_t nslots; } Names;
+typedef struct {
+  Sym *data; unsigned len,cap; unsigned *slots; size_t nslots;
+  const char **local_data; size_t nlocal;
+} Names;
+
+/* Only definitions that this module emits with ELF local binding qualify.
+ * Skip file-level assembler (it can change binding), weak declarations, TLS,
+ * aliases and explicitly placed data. Never infer linkage from a spelling. */
+static int cmp_local_name(const void *p,const void *q) {
+  return strcmp(*(const char *const *)p,*(const char *const *)q);
+}
+static void index_local_data(Names *s,const CirModule *m) {
+  if(!m->ndata)return;
+  s->local_data=fe_alloc(m->ndata*sizeof *s->local_data);
+  for(size_t j=0;j<m->ndata;j++){
+    const CirData *d=&m->data[j];
+    if(!d->internal || d->weak || d->tls || d->section)continue;
+    bool bound=true;
+    for(size_t k=0;k<m->nlinks;k++)
+      if(!strcmp(d->name,m->links[k].name)){bound=false;break;}
+    if(bound)s->local_data[s->nlocal++]=d->name;
+  }
+  if(s->nlocal>1)qsort(s->local_data,s->nlocal,sizeof *s->local_data,cmp_local_name);
+}
+static bool is_local_data(const Names *s,const char *name) {
+  size_t lo=0,hi=s->nlocal;
+  while(lo<hi){
+    size_t i=lo+(hi-lo)/2; int cmp=strcmp(name,s->local_data[i]);
+    if(!cmp)return true;
+    if(cmp<0)hi=i;else lo=i+1;
+  }
+  return false;
+}
 typedef struct {
   unsigned block,av,var;
   CirId entry_writer;
@@ -483,8 +515,9 @@ static unsigned lower(Fn *s,const CirInst *i) {
        Address it at the use site, without an absolute pointer slot. An
        undefined weak reference can resolve to the absolute zero address
        and needs the ordinary ELF slot path even when it is hidden. */
-    if(vis&&!vis->weak_undefined&&
-       (vis->visibility==FE_VIS_HIDDEN||vis->visibility==FE_VIS_INTERNAL))
+    if((vis&&!vis->weak_undefined&&
+        (vis->visibility==FE_VIS_HIDDEN||vis->visibility==FE_VIS_INTERNAL)) ||
+       (!vis&&is_local_data(s->symbols,i->symbol)))
       return put(s,AIR_DATA_ADDR,AIR_U64,0,0,(int)symbol(s->symbols,i->symbol,false),i->imm);
     /* An explicit read-only address slot gives the linker a PIC-compatible
        reference even for preemptible or undefined ELF objects/functions. */
@@ -961,17 +994,23 @@ static bool c23_shared_passes_safe(const CirFn *f,const CirOptions *o){
   }
   return true;
 }
-static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *options){
+static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *options,
+                              bool no_source_file_asm){
   AsmPlacement **placement=m->len?fe_alloc(m->len*sizeof(*placement)):NULL;
   bool verify_placement=false;
+  bool local_pic=no_source_file_asm&&options&&options->code_model==CIR_PIC;
   for(size_t j=0;j<m->len;j++){
     placement[j]=construct_placement(m->fns[j]);
     verify_placement|=placement[j]&&placement[j]->requires_verification;
-    for(size_t k=0;!verify_placement&&k<m->fns[j]->len;k++)
-      for(size_t i=0;!verify_placement&&i<m->fns[j]->blocks[k].len;i++){
+    for(size_t k=0;(!verify_placement||local_pic)&&k<m->fns[j]->len;k++)
+      for(size_t i=0;(!verify_placement||local_pic)&&i<m->fns[j]->blocks[k].len;i++){
         const CirInst *in=&m->fns[j]->blocks[k].inst[i];
         if(in->op!=CIR_ASM)continue;
         const char *p=in->assembly->text;
+        /* An assembler directive can change binding; plain instructions
+           cannot. Fail closed even for a dot in a comment. */
+        if(local_pic&&strchr(p,'.'))local_pic=false;
+        if(verify_placement)continue;
         verify_placement=strstr(p,".align")||strstr(p,".balign")||strstr(p,".p2align");
         for(size_t j=0;!verify_placement&&j<in->assembly->nops;j++)
           verify_placement=fe_asm_flag_constraint(in->assembly->ops[j].constraint);
@@ -987,6 +1026,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   DebugFiles debug_files={.out=out};
   if(options&&options->debug_input)debug_file(&debug_files,options->debug_input);
   cir_emit_data(out,m,options?options->code_model:CIR_PIC);Names names={0};
+  if(local_pic)index_local_data(&names,m);
   for(size_t j=0;j<m->len;j++) {
     Fn s={.src=m->fns[j],.symbols=&names,.module=m,.fn_align=4,
       .placement=placement[j],.asm_proof=&proof};
@@ -1058,7 +1098,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     quoted(out,names.data[i].name);fputc('\n',out);
   }
   cir_emit_links(out,m);
-  fputs("\t.section .note.GNU-stack,\"\",@progbits\n",out);free(names.slots);free(names.data);free(debug_files.paths.data);
+  fputs("\t.section .note.GNU-stack,\"\",@progbits\n",out);free(names.local_data);free(names.slots);free(names.data);free(debug_files.paths.data);
   if(verify_placement){
     if(fclose(out))fe_error((SrcLoc){0},"cannot finish assembly placement stream");
     if(proof)verify_placement_stream(verified_text,verified_len,proof);
@@ -1070,7 +1110,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
 
 void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
   cir_verify(m);
-  emit_verified_air(out,m,options);
+  /* Direct callers did not pass through the raw translator. In particular,
+     we cannot distinguish user file asm from generated x87 helpers here. */
+  emit_verified_air(out,m,options,false);
 }
 
 FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
@@ -1089,11 +1131,15 @@ FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
         fe_error(i->loc,"x87 argument requires a disabled register file");
     }
   }
+  /* Capture the raw module's assembler presence before x87 adds trusted
+     helper text. Do not expose this attestation in the direct API. */
+  bool no_source_file_asm=!m->file_asm.len;
   bool rewritten=cir_lower_x87(m);
   FILE *out=fe_open_output(path);
-  /* A no-op legalization leaves the verified input unchanged. The x87
-     rewrite, when used, still gets the emitter's post-legalization gate. */
-  if(rewritten)cir_emit_air(out,m,options);
-  else emit_verified_air(out,m,options);
+  /* A no-op legalization leaves the verified input unchanged. Check the
+     module again only when it was rewritten, after opening output just
+     as in the direct emitter path used before. */
+  if(rewritten)cir_verify(m);
+  emit_verified_air(out,m,options,no_source_file_asm);
   return out;
 }
