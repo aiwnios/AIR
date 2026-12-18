@@ -256,10 +256,48 @@ static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
   return 1;
 }
 
+/* Row-stride mode only lifts an integer local times a literal. Do not
+ * pull memory, pointer arithmetic, divisions, or FP exceptions across a
+ * conditional/zero-trip edge. Keep narrowing extensions (C's usual
+ * arithmetic conversions) when cloning the expression. */
+static inline int air_licm_scaled_var(const AirFunction *f,const AirValue *v) {
+  if(v->op!=AIR_MUL||air_is_float_type(v->type))return 0;
+  unsigned operand;
+  if(f->v[v->b].op==AIR_IMM)operand=v->a;
+  else if(f->v[v->a].op==AIR_IMM)operand=v->b;
+  else return 0;
+  const AirValue *index=&f->v[operand];
+  if(index->op==AIR_ZEXT||index->op==AIR_SEXT)index=&f->v[index->a];
+  return index->op==AIR_VGET;
+}
+
+/* Mark only address dependencies, never the data being stored. A loop
+ * invariant scalar multiply used to generate a pseudo-random value did not
+ * repay a longer live range in the heapsort control. Values are ordered SSA
+ * within a block, so a single backward traversal suffices. */
+static inline void air_licm_address_uses(const AirFunction *f,
+                                          const AirAllocation *a,
+                                          unsigned char *address) {
+  for(unsigned i=f->nv;i;) {
+    --i;
+    if(!a->last[i])continue;
+    const AirValue *v=&f->v[i];
+    if(v->op==AIR_LOAD||v->op==AIR_STORE){address[v->a]=1;continue;}
+    if(!address[i])continue;
+    switch(v->op) {
+    case AIR_ADD:case AIR_SUB:case AIR_MUL:case AIR_SHL:
+      address[v->a]=address[v->b]=1;break;
+    case AIR_SEXT:case AIR_ZEXT:
+      address[v->a]=1;break;
+    default:break;
+    }
+  }
+}
+
 /* Run after folding/threading and liveness. One bounded rewrite per scan.
  * No new edges, arbitrary loads, FP environment effects or physical pins. */
-static __attribute__((noinline)) int air_licm_policy(AirFunction *f, AirAllocation *a,
-                                                     unsigned level, int frame_slots) {
+static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAllocation *a,
+                                                     unsigned level, int frame_slots, int scales_only) {
   if (f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_LICM_VALUES ||
       f->nvars > AIR_LICM_VALUES || f->ncall_args > 2 * AIR_LICM_VALUES ||
       (level < 2 && f->ncalls) ||
@@ -288,6 +326,11 @@ static __attribute__((noinline)) int air_licm_policy(AirFunction *f, AirAllocati
   AirLicmSlot slots[AIR_LICM_SLOTS];
   unsigned ns = frame_slots ? air_licm_slots(f, a, slots, level) : 0;
   uint64_t headers = cfg.headers;
+  unsigned char address[AIR_LICM_VALUES];
+  if(scales_only){
+    memset(address,0,f->nv);
+    air_licm_address_uses(f,a,address);
+  }
   unsigned attempts = level >= 2 ? 64 : 32;
   while (headers && attempts) {
     unsigned h = air_cfg_take(&headers), pre = cfg.entry_pred[h];
@@ -339,6 +382,10 @@ static __attribute__((noinline)) int air_licm_policy(AirFunction *f, AirAllocati
         --i;
         if (!a->last[i] || air_licm_cost(f, &f->v[i], level) <= 0 ||
             (b->exit == AIR_JNZ && i == b->result)) continue;
+        /* In a private C call-bearing loop consider only scaled indices:
+         * otherwise the outer loops consume the bounded attempt budget on
+         * unrelated arithmetic before we reach the inner dot product. */
+        if (scales_only && (!address[i] || !air_licm_scaled_var(f,&f->v[i]))) continue;
         attempts--;
         AirLicmExpr e = {.f = f, .stable_var = stable_var, .slots = slots,
                         .nslots = ns, .stable_frame = initialized & ~modified,
@@ -352,6 +399,12 @@ static __attribute__((noinline)) int air_licm_policy(AirFunction *f, AirAllocati
     }
   }
   return 0;
+}
+
+/* Preserve callers' independent memory-speculation and cost policies. */
+static inline int air_licm_policy(AirFunction *f, AirAllocation *a,
+                                  unsigned level, int frame_slots) {
+  return air_licm_policy_mode(f,a,level,frame_slots,0);
 }
 
 /* The existing embedded policy retains its separate proven-frame modes. */

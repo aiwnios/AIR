@@ -17,7 +17,7 @@ typedef struct { Sym *data; unsigned len,cap; unsigned *slots; size_t nslots; } 
 typedef struct {
   unsigned block,av,var;
   CirId entry_writer;
-  bool exported,entry_candidate,entry_read;
+  bool exported,entry_candidate,entry_read,virtual_local;
   uint8_t private_bytes;
   CirType type;
 } Value;
@@ -38,7 +38,8 @@ typedef struct {
   const struct AsmPlacement *placement;
   PlacementMark *placement_marks,**asm_proof;
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
-  bool forward_local_stores,promote_entry_locals;
+  bool forward_local_stores,promote_entry_locals,scalar_mem2reg;
+  unsigned promoted_locals;
   CirId stored_local;
   unsigned stored_value;
   CirType stored_type;
@@ -366,6 +367,16 @@ static unsigned lower(Fn *s,const CirInst *i) {
     s->stored_local=0;
     if(forward)return normalize(s,s->stored_value,i->type);
   }
+  if(i->op==CIR_LOCAL&&s->values[i->id].virtual_local)return 0;
+  if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].virtual_local){
+    Value *v=&s->values[i->a];
+    s->f.vars[v->var].uses++;
+    AirType type=word(s,v->type);
+    if(i->op==CIR_LOAD)return put(s,AIR_VGET,type,0,0,0,v->var);
+    unsigned value=normalize(s,get(s,i->b),v->type);
+    put(s,AIR_VSET,type,value,0,0,v->var);
+    return 0;
+  }
   if(i->op==CIR_LOCAL&&s->values[i->id].entry_writer)return 0;
   if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].entry_writer)
     return i->op==CIR_LOAD?normalize(s,get(s,s->values[i->a].entry_writer),i->type):0;
@@ -526,6 +537,8 @@ static bool invert_for_fallthrough(const Fn *s,const CirInst *term,CirId next){
      adapter's private jump block; no source or switch target is threaded. */
   return s->prefer_c_fallthrough&&term->yes==next&&term->no!=next;
 }
+#include "cir_air_mem2reg.inc"
+
 static void prepare(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;
   s->promote_entry_locals=s->forward_local_stores&&!f->extra_frame&&
@@ -579,10 +592,11 @@ static void prepare(Fn *s) {
       }
     }
   }
-  for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported)s->values[n].var=f->nvars++;
+  if(s->scalar_mem2reg&&s->promote_entry_locals)plan_scalar_mem2reg(s);
+  for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)s->values[n].var=f->nvars++;
   f->vars=calloc(f->nvars?f->nvars:1,sizeof *f->vars); f->varcap=f->nvars;
   if(!f->vars||!f->block)fe_error(s->at,"out of memory");
-  for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported)f->vars[s->values[n].var].type=word(s,s->values[n].type);
+  for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)f->vars[s->values[n].var].type=word(s,s->values[n].type);
   if(c->nparams>UINT_MAX/2-1)fe_error(s->at,"too many parameters");
   s->memret=bymemory(c->result)&&!air_x87_result_slots(c->result.abi);f->sysv_ret_abi=(uint8_t)reg_abi(c->result);
   (void)word(s,c->result);
@@ -934,6 +948,7 @@ void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
     if(options) {
       s.code_model=options->code_model;
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
+      s.scalar_mem2reg=options->scalar_mem2reg&&c23_shared_passes_safe(s.src,options);
       s.prefer_c_fallthrough=options->prefer_c_fallthrough&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       if(options->fn_align_log2)s.fn_align=options->fn_align_log2-1;
       s.verbose_asm=options->verbose_asm;
@@ -963,8 +978,12 @@ void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
       if(options->shared_ssa&&(!options->leaf_ssa||
          (!s.f.ncalls&&s.f.nb<=12&&s.f.nv<=192&&s.f.nvars<=24)))
         s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_SSA;
-      if(options->shared_licm&&!s.f.ncalls&&!s.f.nswitches)
-        s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_LICM;
+      if(options->shared_licm&&!s.f.nswitches) {
+        if(s.promoted_locals&&s.f.ncalls)
+          s.f.x64_opt_flags|=AIR_X64_OPT_PRIVATE_SCALE_LICM;
+        else if(!s.f.ncalls)
+          s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_LICM;
+      }
       if(s.verbose_asm&&s.f.x64_opt_flags)s.f.x64_opt_stats=&shared_stats;
     }
     AirMachineCode code={0};AirRelocs rel={0};AirCompileError err={0};
@@ -976,7 +995,7 @@ void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
       if(s.f.x64_opt_flags&AIR_X64_OPT_VIRTUAL_SSA)
         fprintf(out,"\t# AIR SSA %s: slots=%u folds=%u dead=%u\n",
                 s.src->name,shared_stats.ssa_slots,shared_stats.ssa_folds,shared_stats.ssa_dead);
-      if(s.f.x64_opt_flags&AIR_X64_OPT_VIRTUAL_LICM)
+      if(s.f.x64_opt_flags&(AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))
         fprintf(out,"\t# AIR LICM %s: hoists=%u\n",s.src->name,shared_stats.licm_hoists);
     }
     function_output(out,&s,&code,&rel);air_machine_code_dispose(&code);air_relocs_dispose(&rel);

@@ -132,6 +132,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--optimize-switches"))optimize_switches=true;
     else if(!strcmp(a,"--forward-local-stores"))cir_options.forward_local_stores=true;
     else if(!strcmp(a,"--prefer-c-fallthrough"))cir_options.prefer_c_fallthrough=true;
+    else if(!strcmp(a,"--air-c-mem2reg"))cir_options.scalar_mem2reg=true;
+    else if(!strcmp(a,"--no-air-c-mem2reg"))cir_options.scalar_mem2reg=false;
     else if(!strcmp(a,"--air-global-ssa")||!strcmp(a,"--no-air-global-ssa"))
       shared_ssa=!strcmp(a,"--air-global-ssa")?1:-1;
     else if(!strcmp(a,"--air-licm")||!strcmp(a,"--no-air-licm"))
@@ -295,6 +297,7 @@ int main(int argc,char **argv) {
     else if (pref(a,"-U")) fe_strpush(&o.undefines,a[2]?a+2:argument(argc,argv,&i));
     else fe_error((SrcLoc){0},"unsupported frontend option: %s",a);
   }
+  cir_options.scalar_mem2reg &= opt_tier>=2;
   if(shared_ssa>0&&!opt_tier)
     fe_error((SrcLoc){0},"--air-global-ssa requires -O1, -O2 or -O3");
   if(shared_licm>0&&opt_tier<2)

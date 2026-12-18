@@ -241,6 +241,8 @@ if(AIR_BUILD_TESTS)
       "CANDIDATE=${CMAKE_CURRENT_BINARY_DIR}/aircc" sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x87abi/run.sh")
     set_tests_properties(air_c23_native_x87 PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_frame_mem2reg COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frame_mem2reg.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_native_preprocessing COMMAND "${CMAKE_COMMAND}" -E env
       "AIRC23_INCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/frontend/include"
       "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_pp.py"

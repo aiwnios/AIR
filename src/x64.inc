@@ -101,6 +101,17 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
     if (f->x64_opt_stats) f->x64_opt_stats->licm_hoists = hoisted;
     if (hoisted) ok = air_valid(f) && air_optimize(f, &a);
   }
+  if (ok && (f->x64_opt_flags & AIR_X64_OPT_PRIVATE_SCALE_LICM)) {
+    /* The C adapter proved that all promoted locals have private homes.
+     * Speculate only compiler-owned slot reads and pure integer arithmetic;
+     * a frame slot or arbitrary pointee is never eligible. */
+    unsigned hoisted=0;
+    while (hoisted<4 && air_licm_policy_mode(f,&a,2,0,1)) {
+      hoisted++;
+      if (!(ok=air_valid(f)&&air_optimize(f,&a))) break;
+    }
+    if(f->x64_opt_stats)f->x64_opt_stats->licm_hoists=hoisted;
+  }
   ok = ok && air_schedule(f, &a, sched_target, sched_mode, NULL);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);
