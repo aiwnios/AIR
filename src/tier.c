@@ -34,6 +34,12 @@ struct AirTierEntry {
   uint8_t **blob_owned;         /* Owned payload copies for blobs[i].bytes. */
   size_t nblobs;
   char *name;
+  int enable_live_pgo;          /* >= 0 enables Tier-1 counter instrumentation. */
+  AirPgoProfile *pgo_profile;   /* Optional external profile (seed &/or record). */
+  uint64_t *pgo_counters;       /* Live Tier-1 counters (freed at entry_free only). */
+  unsigned pgo_nblocks;         /* Number of blocks matching te->pgo_counters. */
+  AirPgoHints pgo_hints;        /* Measured Tier-2 hints (freed at entry_free). */
+  uint8_t pgo_hints_ready;      /* Atomic release/acquire guard for pgo_hints. */
 };
 
 typedef void *(*AirTierHelperFn)(AirTierEntry *te);
@@ -808,8 +814,61 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
   AirMachineCode code = {0};
   AirRelocs relocs = {0};
   AirTierPromoteStats stats = {0};
-  uint32_t *pgo_counts = NULL;
+  AirPgoHints live_hints = {0};
+  uint32_t *static_pgo_counts = NULL;
+  int have_real_pgo = 0;
   int ok = 1;
+
+  /* Derive real measured PGO hints before inline_fn / optimization passes so
+   * PGO-gated inlining (air_inline_pgo_budget), frame promotion, regalloc,
+   * and e-graph scheduling all observe real block_counts and branch_prob. */
+  uint64_t *live_ctrs = __atomic_load_n(&te->pgo_counters, __ATOMIC_ACQUIRE);
+  if (live_ctrs && te->pgo_nblocks == f->nb && f->nb > 0) {
+    uint64_t *snap = (uint64_t *)malloc((size_t)f->nb * sizeof *snap);
+    if (snap) {
+      int has_nonzero = 0;
+      for (unsigned k = 0; k < f->nb; k++) {
+        /* Relaxed atomic load avoids C load tearing if a lagging Tier-1
+         * thread is still executing counter stores concurrently. */
+        snap[k] = __atomic_load_n(&live_ctrs[k], __ATOMIC_RELAXED);
+        if (snap[k] > 0) has_nonzero = 1;
+      }
+      if (has_nonzero) {
+        if (te->pgo_profile && te->name && *te->name) {
+          uint64_t cfg_hash = air_pgo_cfg_hash(f);
+          (void)air_pgo_profile_add_ex(te->pgo_profile, te->name, cfg_hash,
+                                       snap, f->nb, NULL);
+          if (air_pgo_attach(f, te->pgo_profile, te->name, &live_hints)) {
+            have_real_pgo = 1;
+            stats.pgo_source = AIR_TIER_PGO_LIVE;
+          }
+        }
+        if (!have_real_pgo && air_pgo_derive_hints(f, snap, f->nb, &live_hints)) {
+          f->block_counts = live_hints.block_counts;
+          f->branch_prob = live_hints.branch_prob;
+          have_real_pgo = 1;
+          stats.pgo_source = AIR_TIER_PGO_LIVE;
+        }
+      }
+      free(snap);
+    }
+  }
+  if (!have_real_pgo && te->pgo_profile && te->name && *te->name) {
+    if (air_pgo_attach(f, te->pgo_profile, te->name, &live_hints)) {
+      int any_nz = 0;
+      for (unsigned k = 0; k < live_hints.nb; k++) {
+        if (live_hints.block_counts[k] > 0) { any_nz = 1; break; }
+      }
+      if (any_nz) {
+        have_real_pgo = 1;
+        stats.pgo_source = AIR_TIER_PGO_PROFILE;
+      } else {
+        air_pgo_hints_free(&live_hints);
+        f->block_counts = NULL;
+        f->branch_prob = NULL;
+      }
+    }
+  }
 
   if (te->host.inline_fn && f->ncalls)
     stats.inlined_calls = te->host.inline_fn(te->host.ctx, f);
@@ -832,24 +891,23 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
       if (!air_optimize_target(opt_f, &alloc, 1)) { ok = 0; break; }
     }
   }
-  /* Synthesize runtime PGO block execution counts from observed call hotness
-   * and loop backedges so PGO-gated frame promotion, regalloc, and e-graph
-   * scheduling focus optimization budget on hot loops. */
-  if (ok && opt_f->nb > 0) {
-    pgo_counts = (uint32_t *)malloc(opt_f->nb * sizeof *pgo_counts);
-    if (pgo_counts) {
+  /* Fall back to static backedge synthesis ONLY when neither live Tier-1
+   * counters nor an external AirPgoProfile supplied observed block counts. */
+  if (ok && !have_real_pgo && opt_f->nb > 0) {
+    static_pgo_counts = (uint32_t *)malloc(opt_f->nb * sizeof *static_pgo_counts);
+    if (static_pgo_counts) {
       uint32_t base_cnt = air_pgo_add_sat(te->t0_calls, te->t1_calls);
       if (base_cnt < 16u) base_cnt = 16u;
       uint32_t loop_boost = base_cnt > (UINT32_MAX / 8u) ? UINT32_MAX : base_cnt * 8u;
-      for (unsigned k = 0; k < opt_f->nb; k++) pgo_counts[k] = base_cnt;
+      for (unsigned k = 0; k < opt_f->nb; k++) static_pgo_counts[k] = base_cnt;
       for (unsigned k = 0; k < opt_f->nb; k++) {
         const AirBlock *b = &opt_f->block[k];
         if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
           for (unsigned j = b->target; j <= k; j++)
-            pgo_counts[j] = air_pgo_add_sat(pgo_counts[j], loop_boost);
+            static_pgo_counts[j] = air_pgo_add_sat(static_pgo_counts[j], loop_boost);
         }
       }
-      opt_f->block_counts = pgo_counts;
+      opt_f->block_counts = static_pgo_counts;
     }
   }
   if (ok) {
@@ -868,7 +926,10 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
   }
 
   opt_f->block_counts = NULL;
-  free(pgo_counts);
+  opt_f->branch_prob = NULL;
+  f->block_counts = NULL;
+  f->branch_prob = NULL;
+  free(static_pgo_counts);
   air_relocs_dispose(&relocs);
   air_machine_code_dispose(&code);
   air_release_allocation(&alloc);
@@ -879,9 +940,21 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
   void *fallback = t1 ? t1 : te->tier0_code;
   void *final_target = published ? published : fallback;
   if (published) {
+    if (have_real_pgo) {
+      te->pgo_hints = live_hints;
+      __atomic_store_n(&te->pgo_hints_ready, 1u, __ATOMIC_RELEASE);
+    } else {
+      air_pgo_hints_free(&live_hints);
+    }
     __atomic_store_n(&te->tier2_code, published, __ATOMIC_RELEASE);
     __atomic_store_n(&te->active_tier, 2, __ATOMIC_RELEASE);
+  } else {
+    air_pgo_hints_free(&live_hints);
   }
+  /* Why te->pgo_counters is NOT freed here:
+   * A concurrent thread that entered Tier 1 before te->target switched to Tier 2
+   * may still be inside the Tier-1 body executing stores to te->pgo_counters[b].
+   * Keeping te->pgo_counters alive until air_tier_entry_free(te) prevents UAF. */
   tier_publish_target(te, final_target, AIR_TIER_STATE_T2);
 
   if (published && te->host.on_promote)
@@ -922,6 +995,19 @@ static void *tier_promote_t1(AirTierEntry *te) {
   AirRelocs relocs = {0};
   AirTierPromoteStats stats = {0};
   int ok = air_function_clone(&te->f, &f);
+
+  if (ok && te->enable_live_pgo >= 0 && f.nb > 0) {
+    uint64_t *ctrs = (uint64_t *)calloc(f.nb, sizeof *ctrs);
+    if (ctrs) {
+      unsigned used = 0;
+      if (air_pgo_instrument_direct(&f, ctrs, f.nb, &used) && used == f.nb) {
+        te->pgo_nblocks = f.nb;
+        __atomic_store_n(&te->pgo_counters, ctrs, __ATOMIC_RELEASE);
+      } else {
+        free(ctrs);
+      }
+    }
+  }
 
   if (ok && te->host.inline_fn && f.ncalls)
     stats.inlined_calls = te->host.inline_fn(te->host.ctx, &f);
@@ -966,6 +1052,12 @@ static void *tier_promote_t1(AirTierEntry *te) {
     return raw_t1;
   }
 
+  /* Tier-1 code was never published, so no thread can ever execute it; safe
+   * to release the unreferenced counter buffer immediately. */
+  uint64_t *unused_ctrs = __atomic_exchange_n(&te->pgo_counters, NULL, __ATOMIC_ACQ_REL);
+  te->pgo_nblocks = 0;
+  free(unused_ctrs);
+
   tier_release_snapshot(te);
   tier_publish_target(te, te->tier0_code, AIR_TIER_STATE_T2);
   return te->tier0_code;
@@ -1006,6 +1098,8 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
     te->direct_patch = cfg->direct_patch;
     te->dispatch_slot = cfg->dispatch_slot;
     te->skip_t1 = cfg->skip_t1;
+    te->enable_live_pgo = cfg->enable_live_pgo;
+    te->pgo_profile = cfg->pgo_profile;
     if (cfg->name) {
       size_t nlen = strlen(cfg->name) + 1u;
       te->name = (char *)tier_dup_mem(cfg->name, nlen);
@@ -1135,6 +1229,22 @@ uint8_t air_tier_entry_state(const AirTierEntry *te) {
   return (uint8_t)__atomic_load_n(&te->state, __ATOMIC_ACQUIRE);
 }
 
+const uint64_t *air_tier_entry_pgo_counters(const AirTierEntry *te,
+                                            unsigned *nblocks_out) {
+  if (nblocks_out) *nblocks_out = 0;
+  if (!te) return NULL;
+  const uint64_t *ctrs = __atomic_load_n(&te->pgo_counters, __ATOMIC_ACQUIRE);
+  if (ctrs && nblocks_out) *nblocks_out = te->pgo_nblocks;
+  return ctrs;
+}
+
+const AirPgoHints *air_tier_entry_pgo_hints(const AirTierEntry *te) {
+  if (!te) return NULL;
+  if (!__atomic_load_n(&te->pgo_hints_ready, __ATOMIC_ACQUIRE))
+    return NULL;
+  return &te->pgo_hints;
+}
+
 int air_tier_promote(AirTierEntry *te, uint8_t target_tier) {
   if (!te || target_tier == 0 || target_tier > 2) return 0;
   if (air_tier_entry_level(te) >= target_tier) return 1;
@@ -1162,6 +1272,11 @@ void air_tier_entry_free(AirTierEntry *te) {
     te->handles[i] = NULL;
   }
   tier_release_snapshot(te);
+  /* Safe to free live Tier-1 PGO counters here once all entry callers are done. */
+  free(te->pgo_counters);
+  te->pgo_counters = NULL;
+  te->pgo_nblocks = 0;
+  air_pgo_hints_free(&te->pgo_hints);
   free(te->name);
   free(te);
 }

@@ -28,6 +28,7 @@
 #include "air.h"
 #include "block_sched.h"
 #include "block_ssa.h"
+#include "pgo.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +52,12 @@ typedef struct {
   void *user;           /* Opaque host pointer (e.g. external callee entry). */
 } AirTierDataBlob;
 
+enum {
+  AIR_TIER_PGO_STATIC = 0,  /* Synthesized from call counts + loop backedges. */
+  AIR_TIER_PGO_LIVE = 1,    /* Derived from measured Tier-1 basic-block counters. */
+  AIR_TIER_PGO_PROFILE = 2, /* Derived from pre-seeded AirPgoProfile. */
+};
+
 typedef struct {
   AirSchedStats sched;
   AirSsaStats ssa;
@@ -58,6 +65,7 @@ typedef struct {
   unsigned inlined_calls;
   size_t code_bytes;
   size_t total_bytes;
+  uint8_t pgo_source; /* AIR_TIER_PGO_* used for this promotion. */
 } AirTierPromoteStats;
 
 typedef struct {
@@ -112,6 +120,8 @@ typedef struct {
                           * returns Tier-2 code directly from air_tier_entry_code once T2 publishes. */
   void *volatile *dispatch_slot; /* Optional RW function-pointer slot updated atomically on promotion. */
   uint8_t skip_t1;       /* Promote directly T0 -> T2 once t0_threshold expires. */
+  int enable_live_pgo;   /* 0 = default (enabled), > 0 = enabled, < 0 = disabled. */
+  AirPgoProfile *pgo_profile; /* Optional external PGO profile (seed &/or record). */
 } AirTierConfig;
 
 typedef struct AirTierEntry AirTierEntry;
@@ -149,6 +159,14 @@ uint8_t air_tier_entry_level(const AirTierEntry *te);
 
 /* Return the raw atomic state (`AIR_TIER_STATE_*`). */
 uint8_t air_tier_entry_state(const AirTierEntry *te);
+
+/* Return live Tier-1 PGO counters (or NULL if Tier 1 was not instrumented). */
+const uint64_t *air_tier_entry_pgo_counters(const AirTierEntry *te,
+                                            unsigned *nblocks_out);
+
+/* Return derived Tier-2 PGO hints (or NULL if Tier 2 used static synthesis or
+ * has not yet promoted). */
+const AirPgoHints *air_tier_entry_pgo_hints(const AirTierEntry *te);
 
 /* Explicitly trigger promotion to `target_tier` (1 or 2). Returns 1 if promoted
  * or already at/above `target_tier`, 0 on error or concurrent compilation conflict. */

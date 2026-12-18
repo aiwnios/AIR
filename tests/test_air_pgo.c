@@ -10,8 +10,14 @@
 #include "air/air.h"
 #include "air/block_inline.h"
 #include "air/block_ir.h"
+#include "air/pgo.h"
 #include "air/risc64_layout.h"
 #include "air/x64_frame_promotion.h"
+
+#if defined(__linux__)
+#  include <pthread.h>
+#  include <unistd.h>
+#endif
 
 #if defined(__linux__) && defined(__x86_64__)
 #  include <sys/mman.h>
@@ -363,10 +369,372 @@ static void test_wasm_runtime_profile(void) {
   air_machine_code_dispose(&body);
 }
 
+static void test_pgo_profile_container_and_merge(void) {
+  AirPgoProfile prof;
+  air_pgo_profile_init(&prof);
+
+  uint64_t c1[3] = {10, UINT64_MAX - 5u, 7};
+  uint64_t c2[3] = {5, 10, 3};
+  assert(air_pgo_profile_add(&prof, "alpha", c1, 3));
+  assert(air_pgo_profile_add(&prof, "alpha", c2, 3));
+  const uint64_t *got = air_pgo_profile_find(&prof, "alpha", 3);
+  assert(got != NULL);
+  assert(got[0] == 15u);
+  assert(got[1] == UINT64_MAX); /* saturating uint64 accumulation */
+  assert(got[2] == 10u);
+  assert(air_pgo_profile_find(&prof, "alpha", 4) == NULL);
+  assert(air_pgo_profile_find(&prof, "missing", 3) == NULL);
+
+  char path1[256], path2[256];
+#if defined(__linux__)
+  unsigned long pid = (unsigned long)getpid();
+#else
+  unsigned long pid = 12345ul;
+#endif
+  snprintf(path1, sizeof path1, "/tmp/test_air_pgo_1_%lu.aipgo", pid);
+  snprintf(path2, sizeof path2, "/tmp/test_air_pgo_2_%lu.aipgo", pid);
+  remove(path1);
+  remove(path2);
+
+  assert(air_pgo_profile_merge_save(&prof, path1));
+
+  /* Second run merges additional counts + new function into existing file. */
+  AirPgoProfile run2;
+  air_pgo_profile_init(&run2);
+  uint64_t c3[3] = {25, 0, 30};
+  uint64_t b_cnt[2] = {42, 42};
+  assert(air_pgo_profile_add(&run2, "alpha", c3, 3));
+  assert(air_pgo_profile_add(&run2, "beta", b_cnt, 2));
+  assert(air_pgo_profile_merge_save(&run2, path1));
+
+  AirPgoProfile loaded;
+  air_pgo_profile_init(&loaded);
+  assert(air_pgo_profile_load(&loaded, path1));
+  const uint64_t *a_got = air_pgo_profile_find(&loaded, "alpha", 3);
+  const uint64_t *b_got = air_pgo_profile_find(&loaded, "beta", 2);
+  assert(a_got && a_got[0] == 40u && a_got[1] == UINT64_MAX && a_got[2] == 40u);
+  assert(b_got && b_got[0] == 42u && b_got[1] == 42u);
+
+  /* Deterministic serialization: saving empty delta produces identical bytes. */
+  AirPgoProfile empty;
+  air_pgo_profile_init(&empty);
+  assert(air_pgo_profile_merge_save(&loaded, path2));
+  assert(air_pgo_profile_merge_save(&empty, path2));
+
+  FILE *f1 = fopen(path1, "rb");
+  FILE *f2 = fopen(path2, "rb");
+  assert(f1 && f2);
+  unsigned char buf1[4096], buf2[4096];
+  size_t n1 = fread(buf1, 1, sizeof buf1, f1);
+  size_t n2 = fread(buf2, 1, sizeof buf2, f2);
+  fclose(f1);
+  fclose(f2);
+  assert(n1 > 24 && n1 == n2);
+  assert(memcmp(buf1, AIR_PGO_MAGIC, AIR_PGO_MAGIC_LEN) == 0);
+  assert(memcmp(buf1, buf2, n1) == 0);
+
+  remove(path1);
+  remove(path2);
+  air_pgo_profile_free(&prof);
+  air_pgo_profile_free(&run2);
+  air_pgo_profile_free(&loaded);
+  air_pgo_profile_free(&empty);
+}
+
+static void test_pgo_derive_hints_and_attach(void) {
+  /* Diamond CFG: b0 (JNZ -> b2) -> b1 (JMP b3) / b2 (NEXT b3) -> b3 (RET). */
+  AirValue v[] = {
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 1},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 2},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 3},
+  };
+  AirBlock b[] = {
+    {.start = 0, .end = 1, .exit = AIR_JNZ, .result = 0, .target = 2},
+    {.start = 1, .end = 2, .exit = AIR_JMP, .target = 3},
+    {.start = 2, .end = 3, .exit = AIR_NEXT},
+    {.start = 3, .end = 4, .exit = AIR_RET, .result = 3},
+  };
+  uint8_t abi[1] = {0};
+  AirFunction f = {
+    .v = v, .nv = AIR_ARRAY_COUNT(v),
+    .block = b, .nb = AIR_ARRAY_COUNT(b),
+    .argc = 1, .param_f64 = abi,
+  };
+  assert(air_valid(&f));
+
+  /* 99% hot taken branch -> prob > 64000 */
+  uint64_t hot_raw[4] = {1000, 10, 990, 1000};
+  AirPgoHints hints = {0};
+  assert(air_pgo_derive_hints(&f, hot_raw, 4, &hints));
+  assert(hints.nb == 4);
+  assert(hints.block_counts[0] == 1000 && hints.block_counts[1] == 10 &&
+         hints.block_counts[2] == 990 && hints.block_counts[3] == 1000);
+  assert(hints.branch_prob[0] > 64000u);
+  assert(hints.branch_prob[1] == AIR_PGO_PROB_NEUTRAL);
+  air_pgo_hints_free(&hints);
+
+  /* 1% cold taken branch -> prob < 1000 */
+  uint64_t cold_raw[4] = {1000, 990, 10, 1000};
+  assert(air_pgo_derive_hints(&f, cold_raw, 4, &hints));
+  assert(hints.branch_prob[0] < 1000u);
+  air_pgo_hints_free(&hints);
+
+  /* Zero counts -> clean neutral fallback */
+  uint64_t zero_raw[4] = {0, 0, 0, 0};
+  assert(air_pgo_derive_hints(&f, zero_raw, 4, &hints));
+  assert(hints.branch_prob[0] == AIR_PGO_PROB_NEUTRAL);
+  air_pgo_hints_free(&hints);
+
+  /* Saturation beyond UINT32_MAX */
+  uint64_t huge_raw[4] = {UINT64_MAX, 1, UINT64_MAX - 1u, UINT64_MAX};
+  assert(air_pgo_derive_hints(&f, huge_raw, 4, &hints));
+  assert(hints.block_counts[0] == UINT32_MAX);
+  assert(hints.block_counts[1] == 1u);
+  assert(hints.branch_prob[0] > 65000u);
+  air_pgo_hints_free(&hints);
+
+  /* Profile attach */
+  AirPgoProfile prof;
+  air_pgo_profile_init(&prof);
+  assert(air_pgo_profile_add(&prof, "diamond", hot_raw, 4));
+  assert(air_pgo_attach(&f, &prof, "diamond", &hints));
+  assert(f.block_counts == hints.block_counts);
+  assert(f.branch_prob == hints.branch_prob);
+  assert(air_pgo_branch_biased(&f, 0) == 1);
+  f.block_counts = NULL;
+  f.branch_prob = NULL;
+  air_pgo_hints_free(&hints);
+  air_pgo_profile_free(&prof);
+}
+
+static int64_t pgo_test_callee(int64_t x) {
+  return x * 2 + 1;
+}
+
+typedef struct {
+  uint64_t *counters;
+  unsigned max_blocks;
+  int fail_at_block;
+} TestCbPgoCtx;
+
+static unsigned test_emit_cb_counter_ptr(void *ctx, AirFunction *f,
+                                         unsigned block_idx) {
+  TestCbPgoCtx *c = (TestCbPgoCtx *)ctx;
+  if (c->fail_at_block >= 0 && block_idx == (unsigned)c->fail_at_block)
+    return UINT32_MAX;
+  assert(block_idx < c->max_blocks);
+  /* Emit two values inside the callback (addr + 0) to verify multi-value
+   * emission and dynamic buffer growth work cleanly inside callbacks. */
+  unsigned base = air_pgo_emit_value(f, (AirValue){
+      .op = AIR_IMM, .type = AIR_U64,
+      .imm = (uint64_t)(uintptr_t)&c->counters[block_idx],
+  });
+  unsigned zero = air_pgo_emit_value(f, (AirValue){
+      .op = AIR_IMM, .type = AIR_U64, .imm = 0,
+  });
+  return air_pgo_emit_value(f, (AirValue){
+      .op = AIR_ADD, .type = AIR_U64, .a = base, .b = zero,
+  });
+}
+
+static void build_branch_loop_call_fn(AirFunction *f) {
+  /* int64_t fn(int64_t n, int64_t mode):
+   *   b0: acc=0, i=0, n=arg0, mode=arg1 -> b1
+   *   b1: if (i >= n) goto b5 else b2
+   *   b2: if (mode != 0) goto b4 else b3
+   *   b3 (cold/alt): tmp = pgo_test_callee(i); acc += tmp; i++; goto b1
+   *   b4 (hot/main): acc += i * 3; i++; goto b1
+   *   b5: return acc */
+  AirValue v[64];
+  unsigned nv = 0;
+
+  unsigned b0_s = nv;
+  unsigned z = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 0};
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = z, .imm = 0}; /* acc */
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = z, .imm = 1}; /* i */
+  unsigned a0 = nv; v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 0};
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = a0, .imm = 2}; /* n */
+  unsigned a1 = nv; v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 1};
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = a1, .imm = 3}; /* mode */
+  unsigned b0_e = nv;
+
+  unsigned b1_s = nv;
+  unsigned b1_i = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1};
+  unsigned b1_n = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 2};
+  unsigned b1_cmp = nv; v[nv++] = (AirValue){.op = AIR_ICMP, .type = AIR_BOOL, .a = b1_i, .b = b1_n, .aux = AIR_CC_SGE};
+  unsigned b1_e = nv;
+
+  unsigned b2_s = nv;
+  unsigned b2_m = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 3};
+  unsigned b2_e = nv;
+
+  unsigned b3_s = nv;
+  unsigned b3_i = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1};
+  unsigned b3_fn = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = (uint64_t)(uintptr_t)pgo_test_callee};
+  unsigned b3_call = nv; v[nv++] = (AirValue){.op = AIR_CALL, .type = AIR_I64, .a = b3_fn, .aux = 0};
+  unsigned b3_acc = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+  unsigned b3_nacc = nv; v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = b3_acc, .b = b3_call};
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = b3_nacc, .imm = 0};
+  unsigned b3_one = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 1};
+  unsigned b3_ni = nv; v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = b3_i, .b = b3_one};
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = b3_ni, .imm = 1};
+  unsigned b3_e = nv;
+
+  unsigned b4_s = nv;
+  unsigned b4_i = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1};
+  unsigned b4_three = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 3};
+  unsigned b4_prod = nv; v[nv++] = (AirValue){.op = AIR_MUL, .type = AIR_I64, .a = b4_i, .b = b4_three};
+  unsigned b4_acc = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+  unsigned b4_nacc = nv; v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = b4_acc, .b = b4_prod};
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = b4_nacc, .imm = 0};
+  unsigned b4_one = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 1};
+  unsigned b4_ni = nv; v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = b4_i, .b = b4_one};
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = b4_ni, .imm = 1};
+  unsigned b4_e = nv;
+
+  unsigned b5_s = nv;
+  unsigned b5_ret = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+  unsigned b5_e = nv;
+
+  AirBlock blk[6] = {
+    {.start = b0_s, .end = b0_e, .exit = AIR_NEXT},
+    {.start = b1_s, .end = b1_e, .exit = AIR_JNZ, .result = b1_cmp, .target = 5},
+    {.start = b2_s, .end = b2_e, .exit = AIR_JNZ, .result = b2_m, .target = 4},
+    {.start = b3_s, .end = b3_e, .exit = AIR_JMP, .target = 1},
+    {.start = b4_s, .end = b4_e, .exit = AIR_JMP, .target = 1},
+    {.start = b5_s, .end = b5_e, .exit = AIR_RET, .result = b5_ret},
+  };
+  AirVar vars[4] = {
+    {.type = AIR_I64, .uses = 6},
+    {.type = AIR_I64, .uses = 8},
+    {.type = AIR_I64, .uses = 2},
+    {.type = AIR_I64, .uses = 2},
+  };
+  AirCall calls[1] = {{.arg_start = 0, .nargs = 1}};
+  AirCallArg cargs[1] = {{.val = b3_i}};
+  uint8_t abi[2] = {0, 0};
+
+  memset(f, 0, sizeof *f);
+  f->v = (AirValue *)malloc((size_t)nv * sizeof *f->v);
+  f->nv = nv; f->vcap = nv;
+  memcpy(f->v, v, (size_t)nv * sizeof *f->v);
+  f->block = (AirBlock *)malloc(sizeof blk);
+  f->nb = 6; f->bcap = 6;
+  memcpy(f->block, blk, sizeof blk);
+  f->vars = (AirVar *)malloc(sizeof vars);
+  f->nvars = 4; f->varcap = 4;
+  memcpy(f->vars, vars, sizeof vars);
+  f->calls = (AirCall *)malloc(sizeof calls);
+  f->ncalls = 1; f->callcap = 1;
+  memcpy(f->calls, calls, sizeof calls);
+  f->call_args = (AirCallArg *)malloc(sizeof cargs);
+  f->ncall_args = 1; f->call_argcap = 1;
+  memcpy(f->call_args, cargs, sizeof cargs);
+  f->param_f64 = (uint8_t *)malloc(sizeof abi);
+  f->argc = 2; f->param_cap = 2;
+  memcpy(f->param_f64, abi, sizeof abi);
+  assert(air_valid(f));
+}
+
+static void free_test_air_fn(AirFunction *f) {
+  free(f->v);
+  free(f->block);
+  free(f->vars);
+  free(f->calls);
+  free(f->call_args);
+  free(f->param_f64);
+  memset(f, 0, sizeof *f);
+}
+
+static void test_pgo_instrument_direct_and_cb(void) {
+  /* 1. Transactional failure leaves IR untouched */
+  AirFunction f_fail;
+  build_branch_loop_call_fn(&f_fail);
+  unsigned orig_nv = f_fail.nv;
+  uint64_t fail_ctrs[6] = {0};
+  TestCbPgoCtx bad_ctx = {.counters = fail_ctrs, .max_blocks = 6, .fail_at_block = 2};
+  assert(!air_pgo_instrument_cb(&f_fail, test_emit_cb_counter_ptr, &bad_ctx));
+  assert(f_fail.nv == orig_nv && air_valid(&f_fail));
+  free_test_air_fn(&f_fail);
+
+  /* 2. Direct instrumentation */
+  AirFunction f_dir;
+  build_branch_loop_call_fn(&f_dir);
+  uint64_t dir_ctrs[6] = {0};
+  unsigned used = 0;
+  assert(air_pgo_instrument_direct(&f_dir, dir_ctrs, 6, &used));
+  assert(used == 6 && air_valid(&f_dir));
+
+  /* 3. Callback instrumentation */
+  AirFunction f_cb;
+  build_branch_loop_call_fn(&f_cb);
+  uint64_t cb_ctrs[6] = {0};
+  TestCbPgoCtx good_ctx = {.counters = cb_ctrs, .max_blocks = 6, .fail_at_block = -1};
+  assert(air_pgo_instrument_cb(&f_cb, test_emit_cb_counter_ptr, &good_ctx));
+  assert(air_valid(&f_cb));
+
+  AirTarget targets[] = {AIR_TARGET_X64_SYSV, AIR_TARGET_X64_WIN64,
+                         AIR_TARGET_AARCH64, AIR_TARGET_RV64, AIR_TARGET_S390X};
+  for (size_t ti = 0; ti < AIR_ARRAY_COUNT(targets); ti++) {
+    AirMachineCode out1 = {0}, out2 = {0};
+    assert(air_compile_copy(targets[ti], &f_dir, &out1));
+    assert(air_compile_copy(targets[ti], &f_cb, &out2));
+    assert(out1.size > 0 && out2.size > 0);
+    air_machine_code_dispose(&out1);
+    air_machine_code_dispose(&out2);
+  }
+
+#if defined(__linux__) && defined(__x86_64__)
+  typedef int64_t (*TestFn)(int64_t, int64_t);
+  size_t sz_dir = 0, sz_cb = 0;
+  void *m_dir = compile_x64_mmap(&f_dir, &sz_dir);
+  void *m_cb = compile_x64_mmap(&f_cb, &sz_cb);
+  TestFn fn_dir, fn_cb;
+  memcpy(&fn_dir, &m_dir, sizeof fn_dir);
+  memcpy(&fn_cb, &m_cb, sizeof fn_cb);
+
+  /* Call 9 times with mode=1 (b4: i*3) and 1 time with mode=0 (b3: callee(i)=2i+1). */
+  for (int i = 0; i < 9; i++) {
+    assert(fn_dir(5, 1) == 30);
+    assert(fn_cb(5, 1) == 30);
+  }
+  assert(fn_dir(4, 0) == (1 + 3 + 5 + 7));
+  assert(fn_cb(4, 0) == (1 + 3 + 5 + 7));
+
+  /* Exact block counts:
+   * b0 (entry): 10 calls
+   * b1 (header): 9*(5+1) + 1*(4+1) = 59
+   * b2 (branch): 9*5 + 1*4 = 49
+   * b3 (mode==0): 4
+   * b4 (mode!=0): 45
+   * b5 (exit): 10 */
+  const uint64_t expected[6] = {10, 59, 49, 4, 45, 10};
+  for (unsigned k = 0; k < 6; k++) {
+    assert(dir_ctrs[k] == expected[k]);
+    assert(cb_ctrs[k] == expected[k]);
+  }
+
+  AirPgoHints hints = {0};
+  assert(air_pgo_derive_hints(&f_dir, dir_ctrs, 6, &hints));
+  assert(hints.branch_prob[2] > 60000u); /* 45/49 = 91.8% */
+  air_pgo_hints_free(&hints);
+
+  assert(!munmap(m_dir, sz_dir));
+  assert(!munmap(m_cb, sz_cb));
+#endif
+
+  free_test_air_fn(&f_dir);
+  free_test_air_fn(&f_cb);
+}
+
 int main(void) {
   test_pgo_helpers();
   test_pgo_regalloc_and_frame_weights();
   test_f64_inline_and_pgo();
   test_wasm_runtime_profile();
+  test_pgo_profile_container_and_merge();
+  test_pgo_derive_hints_and_attach();
+  test_pgo_instrument_direct_and_cb();
   return 0;
 }

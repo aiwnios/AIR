@@ -781,6 +781,237 @@ typedef struct {
   int iters;
 } ThreadHammerArg;
 
+static void build_skewed_branch_fn(AirFunction *f, AirValue *v, AirBlock *blk,
+                                   uint8_t *pf64) {
+  /* int64_t fn(int64_t x):
+   *   b0: if (x != 0) goto b2 else b1
+   *   b1 (cold arm): return-val = x * 5 + 11; jmp b3
+   *   b2 (hot arm):  return-val = x * 3 + 7;  next b3
+   *   b3: return vget(res) */
+  unsigned nv = 0;
+  unsigned b0_s = nv;
+  unsigned a0 = nv; v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 0};
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = a0, .imm = 0};
+  unsigned b0_e = nv;
+
+  unsigned b1_s = nv;
+  unsigned b1_x = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+  unsigned c5 = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 5};
+  unsigned p1 = nv; v[nv++] = (AirValue){.op = AIR_MUL, .type = AIR_I64, .a = b1_x, .b = c5};
+  unsigned c11 = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 11};
+  unsigned r1 = nv; v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = p1, .b = c11};
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = r1, .imm = 1};
+  unsigned b1_e = nv;
+
+  unsigned b2_s = nv;
+  unsigned b2_x = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+  unsigned c3 = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 3};
+  unsigned p2 = nv; v[nv++] = (AirValue){.op = AIR_MUL, .type = AIR_I64, .a = b2_x, .b = c3};
+  unsigned c7 = nv; v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 7};
+  unsigned r2 = nv; v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = p2, .b = c7};
+  v[nv++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = r2, .imm = 1};
+  unsigned b2_e = nv;
+
+  unsigned b3_s = nv;
+  unsigned res = nv; v[nv++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1};
+  unsigned b3_e = nv;
+
+  blk[0] = (AirBlock){.start = b0_s, .end = b0_e, .exit = AIR_JNZ, .result = a0, .target = 2};
+  blk[1] = (AirBlock){.start = b1_s, .end = b1_e, .exit = AIR_JMP, .target = 3};
+  blk[2] = (AirBlock){.start = b2_s, .end = b2_e, .exit = AIR_NEXT};
+  blk[3] = (AirBlock){.start = b3_s, .end = b3_e, .exit = AIR_RET, .result = res};
+
+  static AirVar vars_init[2] = {{.type = AIR_I64, .uses = 3}, {.type = AIR_I64, .uses = 3}};
+  pf64[0] = 0;
+  AirVar *vars = (AirVar *)malloc(sizeof vars_init);
+  assert(vars != NULL);
+  memcpy(vars, vars_init, sizeof vars_init);
+  *f = (AirFunction){
+    .v = v, .nv = nv, .vcap = 0,
+    .block = blk, .nb = 4, .bcap = 0,
+    .vars = vars, .nvars = 2, .varcap = 2,
+    .param_f64 = pf64, .argc = 1, .param_cap = 0,
+  };
+}
+
+static void test_live_t1_to_t2_measured_pgo(void) {
+  AirTarget tgt = host_air_target();
+  AirValue v[64];
+  AirBlock blk[4];
+  uint8_t pf64[1];
+  AirFunction f;
+  build_skewed_branch_fn(&f, v, blk, pf64);
+
+  AirPgoProfile prof;
+  air_pgo_profile_init(&prof);
+
+  TestHostState st = {.target = tgt, .live_exec = 1};
+  AirTierHost host = {
+    .ctx = &st,
+    .alloc_code = test_alloc_code,
+    .free_code = test_free_code,
+    .flush_code = test_flush_code,
+    .on_promote = test_on_promote,
+  };
+  /* Default enable_live_pgo == 0 means live Tier-1 PGO is enabled automatically. */
+  AirTierConfig cfg = {
+    .t0_threshold = 4,
+    .t1_threshold = 20,
+    .name = "skewed_branch",
+    .pgo_profile = &prof,
+  };
+  AirTierEntry *te = air_tier_compile(tgt, &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+
+  typedef int64_t (*SkewFn)(int64_t);
+  SkewFn fn;
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
+
+  /* 4 calls in Tier 0 (call 4 promotes T0 -> T1 and runs T1 body once). */
+  for (int i = 1; i <= 4; i++) {
+    int64_t x = (int64_t)i;
+    assert(fn(x) == x * 3 + 7);
+  }
+  assert(air_tier_entry_level(te) == 1);
+
+  /* Remaining 19 calls in Tier 1 before T1->T2 triggers (total 20 T1 execs:
+   * 19 with x != 0 (taken -> b2), 1 with x == 0 (fallthrough -> b1) = 95%!). */
+  for (int i = 1; i <= 19; i++) {
+    int64_t x = (i == 10) ? 0 : (int64_t)i;
+    int64_t exp = (x != 0) ? (x * 3 + 7) : (x * 5 + 11);
+    assert(fn(x) == exp);
+  }
+  assert(air_tier_entry_level(te) == 1);
+
+  /* 20th T1 countdown triggers T1 -> T2 promotion! */
+  assert(fn(100) == 307);
+  assert(air_tier_entry_level(te) == 2);
+  assert(st.promote_count == 2);
+  assert(st.promote_stats[1].pgo_source == AIR_TIER_PGO_LIVE);
+
+  unsigned pgo_nb = 0;
+  const uint64_t *ctrs = air_tier_entry_pgo_counters(te, &pgo_nb);
+  assert(ctrs != NULL && pgo_nb == 4);
+  assert(ctrs[0] == 20u && ctrs[1] == 1u && ctrs[2] == 19u && ctrs[3] == 20u);
+
+  const AirPgoHints *hints = air_tier_entry_pgo_hints(te);
+  assert(hints != NULL && hints->nb == 4);
+  assert(hints->block_counts[0] == 20u && hints->block_counts[1] == 1u &&
+         hints->block_counts[2] == 19u && hints->block_counts[3] == 20u);
+  /* 19 / 20 = 95% -> Q16 = 62258 (not neutral 32768!). */
+  assert(hints->branch_prob[0] > 62000u && hints->branch_prob[0] != AIR_PGO_PROB_NEUTRAL);
+
+  const uint64_t *prof_cnt = air_pgo_profile_find(&prof, "skewed_branch", 4);
+  assert(prof_cnt != NULL && prof_cnt[0] == 20u && prof_cnt[1] == 1u && prof_cnt[2] == 19u);
+
+  /* Tier-2 calls remain exact and no longer increment Tier-1 counters. */
+  assert(fn(0) == 11);
+  assert(fn(7) == 28);
+  assert(ctrs[0] == 20u);
+
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  /* Now test skip_t1 + enable_live_pgo = -1 consuming the pre-seeded AirPgoProfile! */
+  memset(&st, 0, sizeof st);
+  st.target = tgt;
+  st.live_exec = 1;
+  AirTierConfig seeded_cfg = {
+    .t0_threshold = 2,
+    .skip_t1 = 1,
+    .enable_live_pgo = -1,
+    .name = "skewed_branch",
+    .pgo_profile = &prof,
+  };
+  te = air_tier_compile(tgt, &f, NULL, 0, &seeded_cfg, &host, NULL);
+  assert(te != NULL);
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
+  assert(fn(2) == 13);
+  assert(fn(0) == 11);
+  assert(air_tier_entry_level(te) == 2);
+  assert(st.promote_stats[0].pgo_source == AIR_TIER_PGO_PROFILE);
+  assert(air_tier_entry_pgo_counters(te, NULL) == NULL);
+  hints = air_tier_entry_pgo_hints(te);
+  assert(hints != NULL && hints->branch_prob[0] > 62000u);
+
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+  air_pgo_profile_free(&prof);
+  free(f.vars);
+}
+
+static void *branch_hammer_worker(void *arg) {
+  ThreadHammerArg *ha = (ThreadHammerArg *)arg;
+  typedef int64_t (*SkewFn)(int64_t);
+  SkewFn fn;
+  TEST_CAST_FN(fn, air_tier_entry_stub(ha->te));
+  for (int i = 0; i < ha->iters; i++) {
+    int64_t x = ((i % 20) == 0) ? 0 : (int64_t)(ha->tid + i + 1);
+    int64_t exp = (x != 0) ? (x * 3 + 7) : (x * 5 + 11);
+    assert(fn(x) == exp);
+  }
+  return NULL;
+}
+
+static void test_live_multithread_pgo_concurrent_tsan(void) {
+  AirTarget tgt = host_air_target();
+  AirPgoProfile shared_prof;
+  air_pgo_profile_init(&shared_prof);
+
+  enum { NFNS = 4, NTHREADS = 8, ITERS = 1000 };
+  AirValue v[NFNS][64];
+  AirBlock blk[NFNS][4];
+  uint8_t pf64[NFNS][1];
+  AirFunction f[NFNS];
+  TestHostState st[NFNS];
+  AirTierEntry *tes[NFNS];
+  char names[NFNS][32];
+
+  for (int k = 0; k < NFNS; k++) {
+    build_skewed_branch_fn(&f[k], v[k], blk[k], pf64[k]);
+    memset(&st[k], 0, sizeof st[k]);
+    st[k].target = tgt;
+    st[k].live_exec = 1;
+    snprintf(names[k], sizeof names[k], "mt_pgo_%d", k);
+    AirTierHost host = {
+      .ctx = &st[k],
+      .alloc_code = test_alloc_code,
+      .free_code = test_free_code,
+      .flush_code = test_flush_code,
+      .on_promote = test_on_promote,
+    };
+    AirTierConfig cfg = {
+      .t0_threshold = 4,
+      .t1_threshold = 64,
+      .name = names[k],
+      .pgo_profile = &shared_prof,
+    };
+    tes[k] = air_tier_compile(tgt, &f[k], NULL, 0, &cfg, &host, NULL);
+    assert(tes[k] != NULL);
+  }
+
+  pthread_t tids[NTHREADS];
+  ThreadHammerArg args[NTHREADS];
+  for (int t = 0; t < NTHREADS; t++) {
+    args[t] = (ThreadHammerArg){.te = tes[t % NFNS], .tid = t, .iters = ITERS};
+    assert(pthread_create(&tids[t], NULL, branch_hammer_worker, &args[t]) == 0);
+  }
+  for (int t = 0; t < NTHREADS; t++)
+    assert(pthread_join(tids[t], NULL) == 0);
+
+  for (int k = 0; k < NFNS; k++) {
+    assert(air_tier_entry_level(tes[k]) == 2);
+    assert(st[k].promote_stats[1].pgo_source == AIR_TIER_PGO_LIVE);
+    const AirPgoHints *h = air_tier_entry_pgo_hints(tes[k]);
+    assert(h != NULL && h->block_counts[0] > 0);
+    assert(air_pgo_profile_find(&shared_prof, names[k], 4) != NULL);
+    air_tier_entry_free(tes[k]);
+    assert(st[k].alloc_count == st[k].free_count);
+    free(f[k].vars);
+  }
+  air_pgo_profile_free(&shared_prof);
+}
+
 static void *hammer_worker(void *arg) {
   ThreadHammerArg *ha = (ThreadHammerArg *)arg;
   typedef int64_t (*Fn12I)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
@@ -1064,6 +1295,8 @@ int main(void) {
   test_live_blobs_and_veneer_retry();
   test_live_hooks_direct_patch_and_skip_t1();
   test_live_multithread_concurrent_hammer();
+  test_live_t1_to_t2_measured_pgo();
+  test_live_multithread_pgo_concurrent_tsan();
 #endif
   test_cross_target_all_five();
   test_failed_promotion_active_tier();
