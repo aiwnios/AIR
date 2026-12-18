@@ -694,6 +694,134 @@ static void failures(void) {
   CHECK(!memcmp(&stats, &original, sizeof(stats)));
 }
 
+static void check_add_before_mul_no_alias(const AirMachineCode *code, uint32_t start_off) {
+  int mul_src = -1, saw_add = 0, saw_mul = 0;
+  size_t mul_off = 0;
+  for (size_t off = start_off; off < code->size && !saw_mul;) {
+    uint64_t d[AIR_E2K_DEC_WORDS];
+    size_t len = air_e2k_decode(code->bytes + off, code->size - off, d);
+    CHECK(len);
+    for (unsigned ch = 0; ch < 6; ++ch) {
+      const uint64_t *dec = d + AIR_E2K_DEC_HEADER + ch * AIR_E2K_DEC_STRIDE;
+      const char *nm = (const char *)(uintptr_t)dec[AIR_E2K_DEC_NAME];
+      if (!nm) continue;
+      if (!strcmp(nm, "muld")) {
+        saw_mul = 1;
+        mul_src = (int)dec[AIR_E2K_DEC_SRC1];
+        mul_off = off;
+      }
+    }
+    off += len;
+  }
+  CHECK(saw_mul && mul_src >= 0 && mul_src < 0xc0);
+  for (size_t off = start_off; off <= mul_off;) {
+    uint64_t d[AIR_E2K_DEC_WORDS];
+    size_t len = air_e2k_decode(code->bytes + off, code->size - off, d);
+    CHECK(len);
+    for (unsigned ch = 0; ch < 6; ++ch) {
+      const uint64_t *dec = d + AIR_E2K_DEC_HEADER + ch * AIR_E2K_DEC_STRIDE;
+      const char *nm = (const char *)(uintptr_t)dec[AIR_E2K_DEC_NAME];
+      if (!nm) continue;
+      if (!strcmp(nm, "addd") && dec[AIR_E2K_DEC_SRC1] < 0xc0 &&
+          dec[AIR_E2K_DEC_SRC2] < 0xc0) {
+        saw_add = 1;
+        CHECK((int)dec[AIR_E2K_DEC_DST] != mul_src);
+      }
+    }
+    off += len;
+  }
+  CHECK(saw_add);
+}
+
+/* Regression for producer coalescing into promoted frame / AirVar registers:
+ * an earlier aliased LOAD/VGET live across the producer would be overwritten if
+ * coalescing fails to check still-live aliases in the destination register. */
+static void coalesce_live_alias_conflict(void) {
+  uint32_t offsets[3];
+  AirE2kBlockMap map = {offsets, COUNT(offsets)};
+
+  test_name = "coalesce frame load/store live alias conflict";
+  AirValue fv[] = {
+    /* block 0 [0..5): frame[-8] = a0; if (a0 & 1) goto block 2 */
+    ARG(0), IMM(1), BIN(AND, 0, 1),
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_STORE,.a=3,.b=0,.aux=8},
+    /* block 1 [5..8): frame[-8] = a1 */
+    ARG(1), {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_STORE,.a=6,.b=5,.aux=8},
+    /* block 2 [8..20): x = LOAD(-8); y = a0 + a1; z = x * 3; STORE(-8, y); return z + LOAD(-8) */
+    ARG(0), ARG(1),
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_LOAD,.a=10,.aux=8},
+    BIN(ADD, 8, 9), IMM(3), BIN(MUL, 11, 13),
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_STORE,.a=15,.b=12,.aux=8},
+    {.op=AIR_FRAME_ADDR,.imm=(uint64_t)-8}, {.op=AIR_LOAD,.a=17,.aux=8},
+    BIN(ADD, 14, 18),
+  };
+  AirBlock fb[] = {
+    {.start=0,.end=5,.exit=AIR_JNZ,.result=2,.target=2},
+    {.start=5,.end=8,.exit=AIR_JMP,.target=2},
+    {.start=8,.end=20,.exit=AIR_RET,.result=19},
+  };
+  AirFunction ff = FN(fv, fb, 2);
+  ff.frame_size = 16;
+  ff.e2k_opt_flags = AIR_E2K_OPT_GREG_SPILL | AIR_E2K_OPT_ADDR_FOLD;
+  AirMachineCode code = {0};
+  AirE2kStats stats = {0};
+  ff.e2k_stats = &stats;
+  ff.e2k_blocks = &map;
+  CHECK(air_compile_copy(AIR_TARGET_E2K, &ff, &code));
+  CHECK(offsets[2] < code.size);
+  inspect(code.bytes, code.size, 0, &stats);
+  CHECK(stats.direct_frame.loads == 0 && stats.direct_frame.stores == 0);
+  check_add_before_mul_no_alias(&code, offsets[2]);
+  air_machine_code_dispose(&code);
+  ff.e2k_blocks = NULL;
+
+  Image fi = build(&ff, NULL, 0);
+  expect(fi, 2, (int64_t[]){11, 5}, 11 * 3 + 16);
+  expect(fi, 2, (int64_t[]){10, 5}, 5 * 3 + 15);
+  release(fi);
+
+  test_name = "coalesce VGET/VSET live alias conflict";
+  AirValue vv[] = {
+    /* block 0 [0..4): v0 = a0; if (a0 & 1) goto block 2 */
+    ARG(0), IMM(1), BIN(AND, 0, 1),
+    {.op=AIR_VSET,.a=0,.imm=0},
+    /* block 1 [4..6): v0 = a1 */
+    ARG(1), {.op=AIR_VSET,.a=4,.imm=0},
+    /* block 2 [6..15): x = VGET(v0); y = a0 + a1; z = x * 3; VSET(v0, y); return z + VGET(v0) */
+    ARG(0), ARG(1),
+    {.op=AIR_VGET,.imm=0},
+    BIN(ADD, 6, 7), IMM(3), BIN(MUL, 8, 10),
+    {.op=AIR_VSET,.a=9,.imm=0},
+    {.op=AIR_VGET,.imm=0},
+    BIN(ADD, 11, 13),
+  };
+  AirBlock vb[] = {
+    {.start=0,.end=4,.exit=AIR_JNZ,.result=2,.target=2},
+    {.start=4,.end=6,.exit=AIR_JMP,.target=2},
+    {.start=6,.end=15,.exit=AIR_RET,.result=14},
+  };
+  AirFunction vf = FN(vv, vb, 2);
+  vf.vars = (AirVar[]){{.type=AIR_I64}};
+  vf.nvars = 1;
+  vf.e2k_opt_flags = AIR_E2K_OPT_GREG_SPILL;
+  AirMachineCode vcode = {0};
+  AirE2kStats vstats = {0};
+  vf.e2k_stats = &vstats;
+  vf.e2k_blocks = &map;
+  CHECK(air_compile_copy(AIR_TARGET_E2K, &vf, &vcode));
+  CHECK(offsets[2] < vcode.size);
+  inspect(vcode.bytes, vcode.size, 0, &vstats);
+  CHECK(vstats.variables.loads == 0 && vstats.variables.stores == 0);
+  check_add_before_mul_no_alias(&vcode, offsets[2]);
+  air_machine_code_dispose(&vcode);
+  vf.e2k_blocks = NULL;
+
+  Image vi = build(&vf, NULL, 0);
+  expect(vi, 2, (int64_t[]){11, 5}, 11 * 3 + 16);
+  expect(vi, 2, (int64_t[]){10, 5}, 5 * 3 + 15);
+  release(vi);
+}
+
 int main(void) {
   leaves();
   control_flow();
@@ -706,6 +834,7 @@ int main(void) {
   profile_copy();
   block_map();
   failures();
+  coalesce_live_alias_conflict();
   printf("e2k: %u compiled images, %u guest executions, rejection paths passed\n",
          builds, executions);
   return 0;

@@ -1891,17 +1891,35 @@ static int packed_memory(Emitter *e, const AirValue *v, unsigned d) {
 }
 #endif
 
+static int e2k_can_coalesce_dst(const AirValue *v) {
+  switch (v->op) {
+  case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
+  case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
+  case AIR_NEG: case AIR_BNOT:
+  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+  case AIR_FNEG: case AIR_FABS: case AIR_FCONVERT: case AIR_I2F:
+  case AIR_SELECT:
+    return 1;
+  case AIR_LOAD:
+    return ((unsigned)v->aux & 15u) == 8u;
+  default:
+    return 0;
+  }
+}
+
 static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *condition, int fuse) {
   const AirValue *v = &e->f->v[id];
   /* Coalesce single-use ALU/FP/64-bit-load directly into the destination
-   * AirVar GPR when consumed by AIR_VSET(var, id) with no intervening read/write
-   * of that AirVar. Eliminates redundant `addd 0, tmp, var_reg` copies. */
+   * promoted frame or AirVar register when consumed by AIR_STORE/AIR_VSET
+   * with no intervening read/write, call, or still-live aliased value in
+   * that target register. Eliminates redundant `addd 0, tmp, dst` copies. */
   if ((e->f->e2k_opt_flags & AIR_E2K_OPT_GREG_SPILL) &&
       e->a.reg[id] >= 0 && e->a.reg[id] < (int)AIR_E2K_CSAVE_FIRST &&
-      v->type != AIR_F32 &&
+      v->type != AIR_F32 && e2k_can_coalesce_dst(v) &&
       e->a.last[id] > id + 1 && e->a.last[id] <= block_end) {
     unsigned u = e->a.last[id] - 1;
     const AirValue *nx = &e->f->v[u];
+    unsigned bstart = e->cur_block ? e->cur_block->start : 0u;
     if (e->a.last[u] && nx->op == AIR_STORE && e->f->v[nx->a].op == AIR_FRAME_ADDR &&
         nx->b == id && e->nframe_regs) {
       int64_t foff = (int64_t)e->f->v[nx->a].imm;
@@ -1910,7 +1928,14 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
         if (e->frame_reg_off[fr] == foff) { freg = e->frame_reg_id[fr]; break; }
       if (freg >= 0) {
         int clear = 1;
-        for (unsigned j = id + 1; j < u; ++j) {
+        /* Do not overwrite freg if an earlier value aliasing freg is still live past id. */
+        for (unsigned g = bstart; g < id; ++g) {
+          if (e->a.last[g] > id + 1 && e->a.reg[g] == freg) {
+            clear = 0;
+            break;
+          }
+        }
+        for (unsigned j = id + 1; clear && j < u; ++j) {
           if (!e->a.last[j]) continue;
           const AirValue *mv = &e->f->v[j];
           if (air_e2k_call_site(e->f, mv) ||
@@ -1922,29 +1947,20 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
             break;
           }
         }
-        if (clear) {
-          int ok_dst = 0;
-          switch (v->op) {
-          case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
-          case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
-          case AIR_NEG: case AIR_BNOT:
-          case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
-          case AIR_FNEG: case AIR_FABS: case AIR_FCONVERT: case AIR_I2F:
-          case AIR_SELECT:
-            ok_dst = 1;
-            break;
-          case AIR_LOAD:
-            ok_dst = ((unsigned)v->aux & 15u) == 8u;
-            break;
-          default: break;
-          }
-          if (ok_dst) e->a.reg[id] = freg;
-        }
+        if (clear) e->a.reg[id] = freg;
       }
     }
     if (e->a.last[u] && nx->op == AIR_VSET && nx->a == id && e->a.var_reg[nx->imm] >= 0) {
+      int vreg = e->a.var_reg[nx->imm];
       int clear = 1;
-      for (unsigned j = id + 1; j < u; ++j) {
+      /* Do not overwrite vreg if an earlier value aliasing vreg is still live past id. */
+      for (unsigned g = bstart; g < id; ++g) {
+        if (e->a.last[g] > id + 1 && e->a.reg[g] == vreg) {
+          clear = 0;
+          break;
+        }
+      }
+      for (unsigned j = id + 1; clear && j < u; ++j) {
         if (!e->a.last[j]) continue;
         const AirValue *mv = &e->f->v[j];
         if (air_e2k_call_site(e->f, mv) ||
@@ -1954,24 +1970,7 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
           break;
         }
       }
-      if (clear) {
-        int ok_dst = 0;
-        switch (v->op) {
-        case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
-        case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
-        case AIR_NEG: case AIR_BNOT:
-        case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
-        case AIR_FNEG: case AIR_FABS: case AIR_FCONVERT: case AIR_I2F:
-        case AIR_SELECT:
-          ok_dst = 1;
-          break;
-        case AIR_LOAD:
-          ok_dst = ((unsigned)v->aux & 15u) == 8u;
-          break;
-        default: break;
-        }
-        if (ok_dst) e->a.reg[id] = e->a.var_reg[nx->imm];
-      }
+      if (clear) e->a.reg[id] = vreg;
     }
   }
   unsigned d = e->a.reg[id] < 0 ? pick_tmp(e, Z) : gpr((unsigned)e->a.reg[id]);
