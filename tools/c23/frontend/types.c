@@ -1410,6 +1410,11 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
   else fe_attr_validate(p,c.attrs.diagnostics,ATTR_TYPE_ONLY);
   c.attrs.diagnostics=NULL;
   Type *t=apply(c.head,base);
+  /* The complete declarator distinguishes a function from an object which
+     points to one. GNU aligned on a function is a separate extension. */
+  if(t->kind==TY_FN&&c.attrs.standard_align.text)
+    fe_semantic_error(c.attrs.standard_align.loc,"'%s' cannot specify alignment for a function",
+                      c.attrs.standard_align.text);
   if(c.attrs.leading_effect_at||c.entity_effect_at){
     EffectContext context=function_or_pointer(t)?EFFECT_DECLARATION:EFFECT_NON_FUNCTION;
     reject_standard_effects(p,c.attrs.leading_effect_at,context);

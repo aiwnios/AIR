@@ -54,6 +54,27 @@ static_assert(__alignof__(a2) == 16 && __alignof__(typeof(a2)) == 4);
         self.assertNotEqual(bad_ptr.returncode, 0)
         self.assertIn("plain identifier declarator", bad_ptr.stderr)
 
+    def test_standard_alignment_is_not_function_alignment(self):
+        for src, std in (
+            ("alignas(16) int *f(void);", "-std=c23"),
+            ("alignas(0) int f(void) { return 1; }", "-std=c23"),
+            ("void g(void) { _Alignas(8) extern int f(void); }", "-std=c11"),
+            ("typedef int F(void); _Alignas(16) F f;", "-std=gnu17"),
+            ("alignas(16) int object, *f(void);", "-std=gnu23"),
+        ):
+            with self.subTest(src=src):
+                bad = self.front(src, std)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("alignment for a function", bad.stderr)
+
+        valid = self.front("""
+alignas(16) int (*fp)(void);
+alignas(16) int *object, array[2];
+int f(void) __attribute__((aligned(16)));
+static_assert(__alignof__(fp) == 16 && __alignof__(object) == 16);
+""", "-std=gnu23")
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+
     def test_typeof_does_not_inherit_object_or_member_alignment(self):
         src = """
 __attribute__((aligned(16))) int g0 = 1;
