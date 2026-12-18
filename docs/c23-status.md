@@ -168,13 +168,30 @@ rewrite the AST or alter label or switch-target semantics.
 
 The original, pinned GCC 15.2 compile fixtures
 `c11-labels-{1,2,3}.c` and `c23-labels-{2,3}.c` went from 6 PASS
-and 9 FAIL to 15 PASS and no FAIL. The control `gnu23-stdarg-1.c`
-retained 2 PASS and 2 FAIL; its malformed-parameter-list recovery is
-separate. In particular AIR previously accepted `c11-labels-3.c`
+and 9 FAIL to 15 PASS and no FAIL. In particular AIR previously accepted
+`c11-labels-3.c`
 under `-pedantic-errors`; it now rejects it with all three messages.
 Run the labels via the existing `custom-compile` profile and exact
 `--case` basenames. The native frontend suite also checks warning
 suppression, severity, attributes and execution of a valid C23 example.
+
+### GNU attribute before an ellipsis
+
+A GNU attribute list cannot annotate a variadic ellipsis. When a
+balanced list immediately precedes `...` in a parameter list, AIRcc
+reports the invalid token and consumes only the ellipsis for recovery.
+The native parser keeps the existing prototype boundary and rejects
+the translation unit instead of emitting the recovered type. GNU
+attributes before actual parameters and unadorned C23 ellipses are
+unchanged.
+
+The pinned GCC 15.2 `gnu23-stdarg-1.c` now passes all four DejaGnu
+assertions, formerly two. The combined six-file label/ellipsis group
+passes 19/19. Native controls require the diagnostic at each malformed
+declaration, nested prototype and definition, and check that a later
+unrelated diagnostic is still reached. A separate valid control compiles
+and executes an unnamed C23 variadic function and an attributed named
+parameter through a function-pointer call at both `-O0` and `-O2`.
 
 ### Clang
 

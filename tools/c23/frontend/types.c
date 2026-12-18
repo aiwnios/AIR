@@ -1058,6 +1058,28 @@ bool p_legacy_identifier(Parser *p,Tok t) {
   return !c23(p)||!(eq(t,"alignof")||eq(t,"static_assert")||
                     eq(t,"true")||eq(t,"false")||eq(t,"nullptr"));
 }
+/* Inspect only balanced GNU attribute tokens, without attaching attributes
+   or evaluating arguments. Callers restore the position for real parameters. */
+static void skip_gnu_attribute_sequence(Parser *p) {
+  while(gnu_attribute(p)){
+    p_next(p);p_expect(p,"(");p_skip_attr_args(p);
+  }
+}
+static bool recover_attributed_ellipsis(Parser *p) {
+  if(!gnu_attribute(p))return false;
+  size_t saved=p->pos;
+  skip_gnu_attribute_sequence(p);
+  Tok ellipsis=p_peek(p);
+  if(!p_accept(p,"...")){
+    p->pos=saved;
+    return false;
+  }
+  /* There is no parameter to receive the attribute. Model the bare ellipsis
+     only to finish this prototype and restore the surrounding parser scope.
+     The semantic error prevents use of the recovered type for emission. */
+  fe_semantic_error(ellipsis.loc,"expected a parameter declaration before '...' token");
+  return true;
+}
 static void parameters(Parser *p,Shape *d) {
   d->prototype=true;
   if(p_accept(p,")")) { d->prototype=!p->options || p->options->c23; return; }
@@ -1083,7 +1105,7 @@ static void parameters(Parser *p,Shape *d) {
   ++p->prototype_depth;
   p_enter(p);
   do {
-    if(p_accept(p,"...")) {d->vararg=true; break;}
+    if(p_accept(p,"...")||recover_attributed_ellipsis(p)){d->vararg=true; break;}
     Tok start=p_peek(p); unsigned sc=0; const char *name=NULL;
     FeAttrs *a=NULL;
     Type *base=p_typespec_attrs(p,&sc,&a);
@@ -1181,9 +1203,7 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
    applying it or evaluating an attribute argument twice. */
 static bool starts_parameters(Parser *p) {
   size_t saved=p->pos;
-  while(gnu_attribute(p)){
-    p_next(p);p_expect(p,"(");p_skip_attr_args(p);
-  }
+  skip_gnu_attribute_sequence(p);
   bool result=eq(p_peek(p),")")||eq(p_peek(p),"...")||p_is_type(p);
   p->pos=saved;return result;
 }

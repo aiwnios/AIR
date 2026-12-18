@@ -1071,6 +1071,19 @@ int main(void){
         for opt in ("-O0", "-O2"):
             run(cc, "-std=c23", "-pedantic-errors", opt, enum_ranges, "-o", "enum-ranges")
             run(str(root / "enum-ranges"))
+        bad_ellipsis = str(Path(__file__).with_name("frontend") / "gnu_attributed_ellipsis_error.c")
+        rc = sp.run([cc, "-std=gnu23", "-fsyntax-only", bad_ellipsis], cwd=root,
+                    env=env, text=True, capture_output=True)
+        assert rc.returncode == 1, rc.stderr
+        for line in (1, 2, 3, 4):
+            assert any(f":{line}:" in msg and "expected a parameter declaration" in msg
+                       for msg in rc.stderr.splitlines()), rc.stderr
+        assert rc.stderr.count(": error: ") == 5, rc.stderr
+        assert "array bound is negative" in rc.stderr, rc.stderr
+        good_ellipsis = str(Path(__file__).with_name("frontend") / "gnu_ellipsis_attributes.c")
+        for opt in ("-O0", "-O2"):
+            run(cc, "-std=gnu23", "-pedantic-errors", opt, good_ellipsis, "-o", "gnu-ellipsis")
+            run(str(root / "gnu-ellipsis"))
         va_tail = str(Path(__file__).with_name("frontend") / "c23_va_start_tail.c")
         for opt in ("-O0", "-O2"):
             diag = run(cc, "-std=c23", opt, va_tail, "-o", "va-tail", stderr=sp.PIPE)
