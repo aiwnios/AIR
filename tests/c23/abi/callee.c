@@ -82,4 +82,41 @@ long go(double a,double b,double c,double d,double e,double f,double g,double h,
         struct mixed_arg m,long tail) {
   return (long)(a+b+c+d+e+f+g+h+m.d)+2*m.l+3*tail;
 }
+#elif CASE >= 19 && CASE <= 22
+#include <stdarg.h>
+#if CASE == 19
+int go(long a,long b,long c,long d,long mark,...) {
+  int named=a==1 && b==2 && c==3 && d==4 && mark==5;
+#elif CASE == 20
+int go(double a,double b,double c,double d,double e,double f,double mark,...) {
+  int named=a==1 && b==2 && c==3 && d==4 && e==5 && f==6 && mark==7;
+#elif CASE == 21
+int go(long a,long b,long c,long d,long e,
+       double x1,double x2,double x3,double x4,double x5,double x6,double x7,double mark,...) {
+  int named=a==1 && b==2 && c==3 && d==4 && e==5 &&
+            x1==1 && x2==2 && x3==3 && x4==4 && x5==5 && x6==6 && x7==7 && mark==8;
+#else
+int go(long a,long b,long c,long d,long e,long f,
+       double x1,double x2,double x3,double x4,double x5,double x6,double mark,...) {
+  int named=a==1 && b==2 && c==3 && d==4 && e==5 && f==6 &&
+            x1==1 && x2==2 && x3==3 && x4==4 && x5==5 && x6==6 && mark==7;
+#endif
+  /* The aggregate cannot use only part of its prescribed register group.
+     It must go entirely on the stack, preserving the spare slot for a scalar. */
+  va_list ap; va_start(ap,mark);
+  struct arg_pair p=va_arg(ap,struct arg_pair);
+#if CASE == 19
+  long first=va_arg(ap,long), second=va_arg(ap,long);
+  int unnamed=p.a==-19L && p.b==23L && first==37L && second==-41L;
+#elif CASE == 20
+  double first=va_arg(ap,double), second=va_arg(ap,double);
+  int unnamed=p.a==-19.25 && p.b==23.5 && first==37.75 && second==-41.125;
+#else
+  double first=va_arg(ap,double);
+  long second=va_arg(ap,long);
+  int unnamed=p.l==-19L && p.d==23.5 && first==37.75 && second==-41L;
+#endif
+  va_end(ap);
+  return !(named && unnamed);
+}
 #endif

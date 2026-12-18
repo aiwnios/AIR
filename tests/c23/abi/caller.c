@@ -51,5 +51,15 @@ int main(void) {
   return go(1L,2L,3L,4L,5L,6L,(struct mixed_arg){-1.25,8},3.5)!=37.0;
 #elif CASE == 18
   return go(1.,2.,3.,4.,5.,6.,7.,8.,(struct mixed_arg){1.25,8},-3L)!=44;
+#elif CASE == 19
+  return go(1L,2L,3L,4L,5L,(struct arg_pair){-19L,23L},37L,-41L);
+#elif CASE == 20
+  return go(1.,2.,3.,4.,5.,6.,7.,(struct arg_pair){-19.25,23.5},37.75,-41.125);
+#elif CASE == 21
+  return go(1L,2L,3L,4L,5L,1.,2.,3.,4.,5.,6.,7.,8.,
+            (struct arg_pair){-19L,23.5},37.75,-41L);
+#elif CASE == 22
+  return go(1L,2L,3L,4L,5L,6L,1.,2.,3.,4.,5.,6.,7.,
+            (struct arg_pair){-19L,23.5},37.75,-41L);
 #endif
 }

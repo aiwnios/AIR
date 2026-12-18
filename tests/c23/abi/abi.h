@@ -50,6 +50,19 @@ double go(long,long,long,long,long,long,struct mixed_arg,double);
 #else
 long go(double,double,double,double,double,double,double,double,struct mixed_arg,long);
 #endif
+#elif CASE == 19
+struct arg_pair { long a,b; };
+int go(long,long,long,long,long,...);
+#elif CASE == 20
+struct arg_pair { double a,b; };
+int go(double,double,double,double,double,double,double,...);
+#elif CASE == 21 || CASE == 22
+struct arg_pair { long l; double d; };
+#if CASE == 21
+int go(long,long,long,long,long,double,double,double,double,double,double,double,double,...);
+#else
+int go(long,long,long,long,long,long,double,double,double,double,double,double,double,...);
+#endif
 #else
 #error unknown case
 #endif

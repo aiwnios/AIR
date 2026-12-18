@@ -27,14 +27,18 @@ Target: x86-64 Linux, default SysV LP64, default floating-point mode. These focu
 
 ### Additional scalar call boundary tests
 
-Add `--call-cases` to the same commands to run a separate 32-row matrix:
+Add `--call-cases` to the same commands to run a separate 48-row matrix:
 nine integers through an indirect call; six or nine named GP arguments to a
 variadic callee; nine named SSE arguments; and interleaved GP/SSE arguments
 overflowing both register banks; and named floats plus a promoted unnamed float
 with a hidden result pointer and exhausted SSE registers. Two mixed-aggregate
 cases exhaust just one register class: SysV must put the whole aggregate on
 the stack, leaving the other register available for the trailing scalar. The cases check the actual named arguments,
-unnamed register and stack arguments, and va_copy state. They leave the
+unnamed register and stack arguments, and va_copy state. Four variadic
+aggregate cases check whole-stack placement with one spare GPR, one spare
+XMM, or a mixed INTEGER/SSE argument with either register bank exhausted.
+Trailing scalars check that the spare register remains available and that the
+stack cursor advances past the aggregate. They leave the
 original 40-row matrix unchanged.
 
 Use `python3 bench-calls.py --candidate /path/to/aircc` for the separate
