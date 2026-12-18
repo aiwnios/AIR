@@ -67,6 +67,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_vla COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/language/check_vla.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    add_test(NAME air_c23_native_gnu_alias_appertain COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-alias-appertain/run.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_driver COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/native_driver_test.py" "${CMAKE_CURRENT_BINARY_DIR}/aircc")
     add_test(NAME air_c23_native_gnuc_compat COMMAND sh

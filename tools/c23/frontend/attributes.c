@@ -30,10 +30,10 @@ bool fe_attr_enabled(const FeOptions *o,unsigned category) {
 bool fe_has_brackets(Parser *p) {
   return fe_eq(p_peek(p),"[") && p->pos+1<p->len && fe_eq(p->toks[p->pos+1],"[");
 }
-void p_skip_attr_args(Parser *p) {
+static unsigned skip_attr_args(Parser *p,bool count) {
   /* Called after accepting the opening parenthesis. Braces and brackets
      in ignored vendor arguments still participate in the grammar. */
-  unsigned depth=1;char closes[256]={')'};
+  unsigned depth=1,args=count&&!fe_eq(p_peek(p),")");char closes[256]={')'};
   for(;;){
     Tok t=p_next(p);
     if(t.kind==T_EOF)fe_error(t.loc,"unterminated attribute arguments");
@@ -44,8 +44,21 @@ void p_skip_attr_args(Parser *p) {
       closes[depth++]=open;
     }else if(close){
       if(close!=closes[depth-1])fe_error(t.loc,"unbalanced delimiter in attribute argument");
-      if(!--depth)return;
-    }
+      if(!--depth)return args;
+    }else if(count&&depth==1&&fe_eq(t,","))++args;
+  }
+}
+void p_skip_attr_args(Parser *p) { (void)skip_attr_args(p,false); }
+void fe_attr_type_alias(Parser *p,Tok name) {
+  /* No target is resolved in a type position. Count arguments in the
+     balanced token group, without interpreting a discarded target as a
+     declaration attribute or evaluating it as a C expression. */
+  unsigned argc=p_accept(p,"(")?skip_attr_args(p,true):0;
+  if(argc!=1)fe_semantic_error(name.loc,"wrong number of arguments specified for 'alias' attribute");
+  else if(!p->options||!p->options->no_attributes){
+    const char *msg="'alias' attribute does not apply to types [-Wattributes]";
+    if(p->options&&p->options->werror&&!p->options->quiet)fe_semantic_error(name.loc,"%s",msg);
+    else fe_warn(name.loc,"%s",msg);
   }
 }
 static const char *reason(Parser *p,Tok name,bool legacy) {

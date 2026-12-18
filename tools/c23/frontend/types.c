@@ -127,9 +127,10 @@ static void expect_alignment(Attrs *a,Tok at,uint64_t n) {
   if(n>a->alignment)a->alignment=(unsigned)n;
 }
 static uint64_t constant(Parser *p);
-/* Legacy GNU syntax may attach deprecation to the declaration from
-   specifier or suffix positions where bracket attributes name the type. */
-static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeAttrs **legacy) {
+typedef enum { ALIAS_DECL, ALIAS_BRACKET_TYPE, ALIAS_TYPE } AliasSite;
+/* Legacy GNU syntax may attach aliases and deprecation to the declaration
+   from specifier or suffix positions where bracket attributes name a type. */
+static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeAttrs **legacy,AliasSite alias_site) {
   while(gnu_only?gnu_attribute(p):attr_start(p)) {
     bool bracket=fe_has_brackets(p);
     if(bracket){
@@ -161,7 +162,10 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
       else if(vendor && attr_name(w,"retain"))fe_attr_parse(p,&a->diagnostics,ATTR_RETAIN,w);
       else if(vendor && attr_name(w,"section"))fe_attr_parse(p,&a->diagnostics,ATTR_SECTION,w);
       else if(vendor && attr_name(w,"weak"))fe_attr_parse(p,&a->diagnostics,ATTR_WEAK,w);
-      else if(vendor && attr_name(w,"alias"))fe_attr_parse(p,&a->diagnostics,ATTR_ALIAS,w);
+      else if(vendor && attr_name(w,"alias")){
+        if(alias_site==ALIAS_TYPE||(bracket&&alias_site==ALIAS_BRACKET_TYPE))fe_attr_type_alias(p,w);
+        else fe_attr_parse(p,bracket?&a->diagnostics:legacy,ATTR_ALIAS,w);
+      }
       else if(vendor && attr_name(w,"visibility"))fe_attr_parse(p,&a->diagnostics,ATTR_VISIBILITY,w);
       else if(vendor && attr_name(w,"uninitialized"))fe_attr_parse(p,&a->diagnostics,ATTR_UNINITIALIZED,w);
       else if(vendor && attr_name(w,"returns_twice"))fe_attr_parse(p,&a->diagnostics,ATTR_RETURNS_TWICE,w);
@@ -245,13 +249,13 @@ static bool function_or_pointer(Type *t){
   return t->kind==TY_FN||(t->kind==TY_PTR&&t->base->kind==TY_FN);
 }
 static void attributes(Parser *p,Attrs *a) {
-  parse_attributes(p,a,false,NULL,&a->diagnostics);
+  parse_attributes(p,a,false,NULL,&a->diagnostics,ALIAS_DECL);
 }
 /* GNU attribute lists after a named label belong to that label. A following
    standard attribute list starts the next declaration or statement instead. */
 FeAttrs *p_gnu_label_attrs(Parser *p,bool *nonempty) {
   Attrs a={0};
-  parse_attributes(p,&a,true,nonempty,&a.diagnostics);
+  parse_attributes(p,&a,true,nonempty,&a.diagnostics,ALIAS_DECL);
   return a.diagnostics;
 }
 /* Statements and labels see the same attribute-token grammar as declarations;
@@ -774,19 +778,22 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
   bool duplicate_atomic=false;
   Attrs attrs={0};
   bool extension_specifier=false;
+  size_t first_spec=p->pos;
   for (;;) {
     Tok t=p_peek(p);
     if(attr_start(p)){
+      AliasSite alias_site=!decl_attrs_out?ALIAS_TYPE:
+        (p->pos==first_spec?ALIAS_DECL:ALIAS_BRACKET_TYPE);
       if(!seen){
         attrs.standard_effect_at=attrs.leading_effect_at;
-        attributes(p,&attrs);
+        parse_attributes(p,&attrs,false,NULL,&attrs.diagnostics,alias_site);
         attrs.leading_effect_at=attrs.standard_effect_at;
         attrs.standard_effects=0;attrs.standard_effect_at=NULL;
       } else {
         /* After a type specifier, a standard declaration attribute cannot
            migrate backward to an entity or its leading attribute list. */
         FeAttrs *leading=attrs.diagnostics,*legacy=NULL;attrs.diagnostics=NULL;
-        parse_attributes(p,&attrs,false,NULL,&legacy);
+        parse_attributes(p,&attrs,false,NULL,&legacy,alias_site);
         FeAttrs *post=attrs.diagnostics;
         if(post&&(post->nodiscard||post->noreturn_at.path||post->deprecated||post->maybe_unused_at.path)){
           FeAttrs misplaced={.nodiscard=post->nodiscard,.nodiscard_at=post->nodiscard_at,
@@ -859,7 +866,10 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     else if(word==W_INLINE)sc|=SC_INLINE;
     else if(word==W_REGISTER)sc=storage_once(sc,SC_REGISTER,t);
     else if(word==W_NORETURN) noreturn_spec=t;
-    else if(word==W_EXTENSION) extension_specifier=true;
+    else if(word==W_EXTENSION){
+      extension_specifier=true;
+      if(first_spec==p->pos)++first_spec;
+    }
     else if(word==W_SIGNED) {if(sign||uns) fe_error(t.loc,"conflicting signedness"); sign=true; seen=true;}
     else if(word==W_UNSIGNED) {if(sign||uns) fe_error(t.loc,"conflicting signedness"); uns=true; seen=true;}
     else if(word==W_SHORT) {if(sh) fe_error(t.loc,"duplicate short"); sh=true;seen=true;}
@@ -1087,7 +1097,12 @@ struct Shape {
   bool unspecified,vararg,prototype,old_style,vla_star,prototype_vla_star,has_static;
   size_t count; Expr *bound; Var *params; SrcLoc loc; Tok grouped_abi; Shape *next;
 };
-typedef struct { Shape *head, **tail; Attrs attrs; FunctionEffectAttr *entity_effect_at; } Chain;
+typedef struct {
+  Shape *head, **tail;
+  Attrs attrs;
+  FunctionEffectAttr *entity_effect_at;
+  bool has_entity;
+} Chain;
 static Shape *append(Chain *s,TypeKind k,SrcLoc loc) {
   Shape *d=fe_alloc(sizeof *d); *d=(Shape){.k=k,.loc=loc};
   *s->tail=d; s->tail=&d->next; return d;
@@ -1218,7 +1233,8 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
   a->gnu_effects=0;a->gnu_effect_at=(Tok){0};
   FeAttrs *legacy=NULL;
   if(!entity)a->diagnostics=NULL;
-  parse_attributes(p,a,false,NULL,entity?&a->diagnostics:&legacy);
+  parse_attributes(p,a,false,NULL,entity?&a->diagnostics:&legacy,
+                   !c->has_entity?ALIAS_TYPE:(entity?ALIAS_DECL:ALIAS_BRACKET_TYPE));
   if(appertains&&appertains->k==TY_FN){
     appertains->effects|=a->standard_effects|a->gnu_effects;
     a->gnu_effects=0;a->gnu_effect_at=(Tok){0};
@@ -1235,13 +1251,13 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
     if(a->diagnostics){
       FeAttrs *at=a->diagnostics;
       bool function_noipa=appertains&&appertains->k==TY_FN&&at->noipa_at.path;
-      if(at->cleanup.text||at->section||at->used||at->retain||at->weak||at->alias||
+      if(at->cleanup.text||at->section||at->used||at->retain||at->weak||
          at->returns_twice||at->visibility||function_noipa){
-        FeAttrs link={.loc=at->loc,.cleanup=at->cleanup,.section=at->section,.alias=at->alias,
+        FeAttrs link={.loc=at->loc,.cleanup=at->cleanup,.section=at->section,
                       .used=at->used,.retain=at->retain,.weak=at->weak,.returns_twice=at->returns_twice,
                       .visibility=at->visibility,.noipa_at=function_noipa?at->noipa_at:(SrcLoc){0}};
         if(function_noipa)at->noipa_at=(SrcLoc){0};
-        at->section=at->alias=NULL;at->used=at->retain=at->weak=at->returns_twice=false;
+        at->section=NULL;at->used=at->retain=at->weak=at->returns_twice=false;
         at->visibility=FE_VIS_NONE;at->cleanup=(Tok){0};
         fe_attr_merge(&previous,&link);
       }
@@ -1363,10 +1379,10 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
   const char *ignored=NULL;if(!name) name=&ignored; *name=NULL;
   Attrs prefix={0};
   for(SpecAttr *r=decl_attrs[attr_bucket(base)];r;r=r->next)if(r->anchor==base && r->base){prefix=r->attrs;base=r->base;break;}
-  attributes(p,&prefix);
+  parse_attributes(p,&prefix,false,NULL,&prefix.diagnostics,attrs_out?ALIAS_BRACKET_TYPE:ALIAS_TYPE);
   reject_standard_effects(p,prefix.standard_effect_at,EFFECT_IGNORED);
   prefix.standard_effects=0;prefix.standard_effect_at=NULL;
-  Chain c={.attrs=prefix}; c.tail=&c.head; shape(p,&c,name,abstr);
+  Chain c={.attrs=prefix,.has_entity=attrs_out!=NULL}; c.tail=&c.head; shape(p,&c,name,abstr);
   for(Shape *s=c.head;s;s=s->next)if(s->k==TY_ARRAY&&(!param||s!=c.head)){
     if(s->has_static)
       fe_semantic_error(s->loc,"'static' used in array declarator %s",
@@ -1412,7 +1428,7 @@ Type *p_declarator(Parser *p,Type *base,const char **name,bool abstr) {
   return p_declarator_attrs(p,base,name,abstr,NULL);
 }
 Type *p_post_attributes(Parser *p,Type *t,FeAttrs **attrs) {
-  Attrs a={0};attributes(p,&a);
+  Attrs a={0};parse_attributes(p,&a,false,NULL,&a.diagnostics,ALIAS_BRACKET_TYPE);
   reject_standard_effects(p,a.standard_effect_at,function_or_pointer(t)?EFFECT_DECLARATION:EFFECT_NON_FUNCTION);
   fe_attr_merge(attrs,a.diagnostics);a.diagnostics=NULL;return apply_attrs(t,a);
 }
@@ -1635,7 +1651,8 @@ static FieldIndex *index_member(FieldIndex *index,Field *first,Field *f,size_t c
 }
 
 static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
-  Attrs att={0};attributes(p,&att);Tok start=p_peek(p);const char *name=NULL;
+  Attrs att={0};parse_attributes(p,&att,false,NULL,&att.diagnostics,ALIAS_TYPE);
+  Tok start=p_peek(p);const char *name=NULL;
   reject_standard_effects(p,att.standard_effect_at,EFFECT_NON_FUNCTION);
   if(start.kind==T_IDENT)name=p_next(p).text;
   bool pre_used=att.diagnostics&&att.diagnostics->used,pre_retain=att.diagnostics&&att.diagnostics->retain;
@@ -1717,7 +1734,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   if(promoted)free(index);
   else t->field_index=index;
   if(!members)p_pedantic(p,start.loc,k==TY_UNION?"union has no members":"struct has no members");
-  if(gnu_attribute(p))attributes(p,&att);
+  if(gnu_attribute(p))parse_attributes(p,&att,true,NULL,&att.diagnostics,ALIAS_TYPE);
   fe_attr_validate(p,att.diagnostics,ATTR_TAG_DEF);
   for(Member *m=members;m;m=m->next) {
     Field *f=m->field;Type *ft=f->type;unsigned width=f->bit_width;
@@ -1823,7 +1840,8 @@ static void skip_enum_body(Parser *p){
   }
 }
 static Type *enum_type(Parser *p,Attrs *outer) {
-  Attrs att={0};attributes(p,&att);Tok start=p_peek(p);const char *name=NULL;
+  Attrs att={0};parse_attributes(p,&att,false,NULL,&att.diagnostics,ALIAS_TYPE);
+  Tok start=p_peek(p);const char *name=NULL;
   reject_standard_effects(p,att.standard_effect_at,EFFECT_NON_FUNCTION);
   if(start.kind==T_IDENT) name=p_next(p).text;
   bool pre_used=att.diagnostics&&att.diagnostics->used,pre_retain=att.diagnostics&&att.diagnostics->retain;
@@ -2036,7 +2054,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
       if(value.mag>extreme->mag)*extreme=value;
     }while(p_accept(p,","));
     p_expect(p,"}");active_tags=active.outer;
-    if(gnu_attribute(p))attributes(p,&att);
+    if(gnu_attribute(p))parse_attributes(p,&att,true,NULL,&att.diagnostics,ALIAS_TYPE);
     fe_attr_validate(p,att.diagnostics,ATTR_TAG_DEF);
     fe_attr_merge(&t->tag_attrs,att.diagnostics);
     if(old) {

@@ -287,6 +287,7 @@ Type *p_post_attributes(Parser *p,Type *type,FeAttrs **attrs);
 bool fe_attr_option(FeOptions *options,const char *flag);
 bool fe_attr_enabled(const FeOptions *options,unsigned category);
 void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name);
+void fe_attr_type_alias(Parser *p,Tok name);
 void fe_attr_ignored(Parser *p,Tok scope,Tok name);
 void fe_attr_merge(FeAttrs **out,FeAttrs *a);
 typedef enum { ATTR_OBJECT, ATTR_FUNCTION, ATTR_TYPEDEF, ATTR_MEMBER,
