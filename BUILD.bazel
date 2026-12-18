@@ -107,6 +107,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_sort_merge_test",
+    size = "small",
+    srcs = ["tests/test_air_sort_merge.c"],
+    deps = [":headers"],
+)
+
+cc_test(
     name = "air_ssa_test",
     size = "small",
     srcs = ["tests/test_air_ssa.c"],
