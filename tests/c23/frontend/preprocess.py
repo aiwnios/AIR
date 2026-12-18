@@ -14,7 +14,7 @@ int main(int argc, char **argv) {
   for(int i=2;i<argc;++i) fe_strpush(&o.include_dirs,argv[i]);
   Tokens t=fe_pp(argv[1],fe_read(argv[1]),&o);
   for(size_t i=0;i<t.len;i++) if(t.data[i].kind!=T_EOF) puts(t.data[i].text);
-  return 0;
+  return fe_semantic_failed() ? 1 : 0;
 }
 '''
 
@@ -71,7 +71,7 @@ def main():
             ("badpaste","#define X(a) a ## +\nX(9)","invalid paste"),
             ("badva","#define F(...) __VA_OPT__((", "unterminated"),
             ("badnest","#define F(...) __VA_OPT__(__VA_OPT__(x))","nested"),
-            ("badcond","#if 0\n#else\n#else\n#endif","after #else"),
+            ("badcond","#if 0\n#else\n#else\n#endif","after '#else'"),
             ("badresource",'#embed "raw.bin" limit(1) limit(1)',"duplicate"),
         ]: check(label,src,error=diag)
         print(f"{passed} clean preprocessing tests passed")

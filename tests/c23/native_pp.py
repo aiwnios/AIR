@@ -560,7 +560,18 @@ BEFORE "blocked"
             '#if true ? false : MISSING\n#endif\n', "-E", "-Wundef", "-Werror")
         run('#if 0 ? DEAD : LIVE\n#endif\n', "-E", "-Wundef", "-Werror",
             diag="'LIVE' is not defined")
-        run('#if 1\n#else\n#elifdef X\n#endif\n', "-E", diag="stray #elifdef")
+        run('#if 1\n#else\n#elifdef X\n#endif\n', "-E", diag="'#elifdef' after '#else'")
+        broken_groups = run(
+            "#elifdef STRAY\n"
+            "#if 0\n#else\n#elifndef BAD\n#error invalid branch ran\n#endif\n"
+            "#if 0\n#elifdef\n#error invalid branch ran\n#endif\n"
+            "#if 0\n#elifndef ,\n#error invalid branch ran\n#endif\n"
+            "#if 1\n#elifdef ,\n#error skipped operand was parsed\n#endif\n",
+            "-E", diag="without '#if'")
+        assert broken_groups.stderr.count("error:") == 5, broken_groups.stderr
+        assert "the conditional began here" in broken_groups.stderr, broken_groups.stderr
+        assert "no macro name given" in broken_groups.stderr, broken_groups.stderr
+        assert "macro names must be identifiers" in broken_groups.stderr, broken_groups.stderr
         run('#warning promoted\n', "-E", "-Werror", diag="promoted")
         print("PASS: native C23 macro expansion, conditionals, resources, headers, diagnostics")
 

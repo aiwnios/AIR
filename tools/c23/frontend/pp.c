@@ -2309,18 +2309,25 @@ static void process(PP *p, const char *path, const char *input, int idir,
         l->outer = active;
         l->l = op.loc;
         condstack = l;
-      } else if (!condstack)
-        fe_error(op.loc, "unmatched #%s", op.text);
-      else if (fe_eq(op, "endif")) {
+      } else if (!condstack) {
+        fe_semantic_error(op.loc, "'#%s' without '#if'", op.text);
+        continue;
+      } else if (fe_eq(op, "endif")) {
         if (condstack->outer && n)
-          fe_error(d[0].loc, "extra tokens after #endif");
+          fe_semantic_error(d[0].loc, "extra tokens at end of '#endif' directive");
         condstack = condstack->prev;
         continue;
-      } else if (condstack->seen_else)
-        fe_error(op.loc, "stray #%s after #else", op.text);
+      } else if (condstack->seen_else) {
+        fe_semantic_error(op.loc, "'#%s' after '#else'", op.text);
+        fe_semantic_error(condstack->l, "the conditional began here");
+        /* Keep the opener for its matching #endif but do not enter the
+         * malformed duplicate branch, even if the previous #else was active. */
+        condstack->active = false;
+        continue;
+      }
       if (fe_eq(op, "else")) {
         if (condstack->outer && n)
-          fe_error(d[0].loc, "extra tokens after #else");
+          fe_semantic_error(d[0].loc, "extra tokens at end of '#else' directive");
         condstack->active = condstack->outer && !condstack->taken;
         condstack->seen_else = true;
         continue;
@@ -2331,11 +2338,17 @@ static void process(PP *p, const char *path, const char *input, int idir,
         if (fe_eq(op, "if") || fe_eq(op, "elif"))
           q = cond(p, d, n, op.loc, path, idir);
         else {
-          if (n != 1 || d[0].kind != T_IDENT)
-            fe_error(op.loc, "#%s expects an identifier", op.text);
-          q = defined(p, d[0]);
-          if (fe_eq(op, "ifndef") || fe_eq(op, "elifndef"))
-            q = !q;
+          if (!n)
+            fe_semantic_error(op.loc, "no macro name given in '#%s' directive", op.text);
+          else if (d[0].kind != T_IDENT)
+            fe_semantic_error(d[0].loc, "macro names must be identifiers");
+          else {
+            if (n > 1)
+              fe_semantic_error(d[1].loc, "extra tokens at end of '#%s' directive", op.text);
+            q = defined(p, d[0]);
+            if (fe_eq(op, "ifndef") || fe_eq(op, "elifndef"))
+              q = !q;
+          }
         }
       }
       condstack->active = q;
