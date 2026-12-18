@@ -110,7 +110,13 @@ static bool gnu_attribute(Parser *p) {
   return eq(p_peek(p),"__attribute__")||eq(p_peek(p),"__attribute");
 }
 static bool attr_start(Parser *p) {
-  return gnu_attribute(p)||fe_has_brackets(p);
+  /* Only GNU's leading underscore, a bracket, or its <: digraph can
+     introduce attributes. Most declarator lookaheads are ordinary names
+     or punctuation, so avoid repeated full token comparisons there. */
+  const char *s=p_peek(p).text;
+  if (!s) return false;
+  if (s[0]=='_') return gnu_attribute(p);
+  return (s[0]=='[' || s[0]=='<') && fe_has_brackets(p);
 }
 static bool attr_name(Tok t,const char *s) {
   size_t n=strlen(t.text),z=strlen(s);
@@ -1131,6 +1137,7 @@ static void parameters(Parser *p,Shape *d) {
  * not to one of the nested pointer, function or array types. */
 static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
   Attrs *a=&c->attrs;
+  if (!a->standard_effects && !a->standard_effect_at && !attr_start(p)) return;
   FeAttrs *previous=a->diagnostics;
   unsigned earlier_gnu=a->gnu_effects;
   Tok earlier_gnu_at=a->gnu_effect_at;

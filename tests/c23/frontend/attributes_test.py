@@ -17,6 +17,19 @@ class Attributes(unittest.TestCase):
             return sp.run([CC, "-std=c23", "-fsyntax-only", *options, path],
                           capture_output=True, text=True, timeout=5)
 
+    def test_declarator_attribute_openers(self):
+        src = """
+int old <:<:deprecated("digraph spelling"):>:>;
+struct __attribute((packed)) Packed { char c; int i; };
+static_assert(sizeof(struct Packed) == 5);
+int ordinary<:2:>;
+int read_old(void) { return old + ordinary<:0:>; }
+"""
+        p = self.front(src)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("digraph spelling", p.stderr)
+        self.assertEqual(p.stderr.count("warning:"), 1, p.stderr)
+
     def test_argless_effect_attributes(self):
         p = self.front("""
 int good(void) [[reproducible, unsequenced]];
