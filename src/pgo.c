@@ -1,5 +1,6 @@
 #include "air/pgo.h"
 #include "air/block_ir.h"
+#include "air/sort.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -376,17 +377,14 @@ int air_pgo_profile_load(AirPgoProfile *prof, const char *path) {
   return 1;
 }
 
-static int pgo_entry_cmp(const void *a, const void *b) {
-  const AirPgoEntry *x = (const AirPgoEntry *)a;
-  const AirPgoEntry *y = (const AirPgoEntry *)b;
-  int c = strcmp(x->name, y->name);
-  if (c != 0) return c;
-  if (x->cfg_hash < y->cfg_hash) return -1;
-  if (x->cfg_hash > y->cfg_hash) return 1;
-  if (x->nblocks < y->nblocks) return -1;
-  if (x->nblocks > y->nblocks) return 1;
-  return 0;
+static inline int pgo_entry_less(AirPgoEntry x, AirPgoEntry y) {
+  int c = strcmp(x.name, y.name);
+  if (c != 0) return c < 0;
+  if (x.cfg_hash != y.cfg_hash) return x.cfg_hash < y.cfg_hash;
+  return x.nblocks < y.nblocks;
 }
+
+AIR_DEFINE_SORT(pgo_sort_entries, AirPgoEntry, pgo_entry_less)
 
 /* Serialize concurrent in-process merge-save calls so two threads flushing to
  * the same path never lose updates between load and atomic rename. */
@@ -503,7 +501,7 @@ int air_pgo_profile_merge_save(const AirPgoProfile *prof, const char *path) {
   pgo_unlock(&mprof->lock);
 
   if (ok && merged.count > 1u)
-    qsort(merged.entries, merged.count, sizeof *merged.entries, pgo_entry_cmp);
+    pgo_sort_entries(merged.entries, merged.count);
 
   if (ok) ok = pgo_write_atomic(&merged, path);
 

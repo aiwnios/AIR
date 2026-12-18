@@ -100,6 +100,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_sort_test",
+    size = "small",
+    srcs = ["tests/test_air_sort.c"],
+    deps = [":headers"],
+)
+
+cc_test(
     name = "air_ssa_test",
     size = "small",
     srcs = ["tests/test_air_ssa.c"],

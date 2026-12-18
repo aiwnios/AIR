@@ -1,4 +1,5 @@
 #include "air/jvm.h"
+#include "air/sort.h"
 #include "private.h"
 #include <stdio.h>
 #include <string.h>
@@ -2063,11 +2064,12 @@ static const char *compile_method(Jvm *j,Bytes *members,unsigned code_attr,const
   return why;
 }
 
-static int by_name(const void *a,const void *b) {
-  return strcmp(*(const char *const *)a,*(const char *const *)b);
+static inline int jvm_name_less(const char *a, const char *b) {
+  return strcmp(a, b) < 0;
 }
+AIR_DEFINE_SORT(jvm_sort_names, const char *, jvm_name_less)
 static int unique_names(const char **names,size_t count) {
-  qsort(names,count,sizeof *names,by_name);
+  jvm_sort_names(names,count);
   for (size_t i=1;i<count;i++) if (!strcmp(names[i-1],names[i])) return 0;
   return 1;
 }

@@ -557,7 +557,7 @@ if(AIR_BUILD_TESTS)
       "-DNATIVE=${AIR_TEXT_NATIVE}" ${AIR_TEXT_RUN_ARGS}
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/text.cmake")
   endif()
-  set(AIR_TESTS air_cfg air_inline air_local air_ssa risc_offsets)
+  set(AIR_TESTS air_cfg air_inline air_local air_sort air_ssa risc_offsets)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
       list(APPEND AIR_TESTS arm64_isel)
