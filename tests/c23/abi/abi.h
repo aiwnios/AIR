@@ -43,6 +43,13 @@ long go(long,double,long,double,long,double,long,double,long,double,long,double,
 #elif CASE == 16
 struct result { double a,b,c; };
 struct result go(float,float,float,float,float,float,float,float,float,...);
+#elif CASE == 17 || CASE == 18
+struct mixed_arg { double d; long l; };
+#if CASE == 17
+double go(long,long,long,long,long,long,struct mixed_arg,double);
+#else
+long go(double,double,double,double,double,double,double,double,struct mixed_arg,long);
+#endif
 #else
 #error unknown case
 #endif

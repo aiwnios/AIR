@@ -12,7 +12,8 @@ CASES = ["mixed-sse-int-struct", "hidden-sret", "variadic-register-overflow",
          "stack-arguments", "narrow-arguments-return", "indirect-callback",
          "tls-cross-tu", "bitint67", "long-double", "union-and-sse-pair"]
 CALL_CASES = ["stack-gp-indirect", "variadic-six-gp", "variadic-overflow-gp",
-              "variadic-overflow-sse", "variadic-overflow-mixed", "variadic-named-float"]
+              "variadic-overflow-sse", "variadic-overflow-mixed", "variadic-named-float",
+              "mixed-arg-no-gpr", "mixed-arg-no-xmm"]
 HERE = Path(__file__).resolve().parent
 
 

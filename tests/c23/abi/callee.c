@@ -73,4 +73,13 @@ struct result go(float a,float b,float c,float d,float e,float f,float g,
   va_end(ap);
   return (struct result){a+b+c+d+e+f+g+h,last,tail+k};
 }
+#elif CASE == 17
+double go(long a,long b,long c,long d,long e,long f,struct mixed_arg m,double tail) {
+  return a+b+c+d+e+f+m.l+2*m.d+3*tail;
+}
+#elif CASE == 18
+long go(double a,double b,double c,double d,double e,double f,double g,double h,
+        struct mixed_arg m,long tail) {
+  return (long)(a+b+c+d+e+f+g+h+m.d)+2*m.l+3*tail;
+}
 #endif

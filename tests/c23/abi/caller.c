@@ -47,5 +47,9 @@ int main(void) {
 #elif CASE == 16
   struct result r=go(1,2,3,4,5,6,7,8,9.25f,10.5f,-17);
   return r.a!=36 || r.b!=9.25 || r.c!=-6.5;
+#elif CASE == 17
+  return go(1L,2L,3L,4L,5L,6L,(struct mixed_arg){-1.25,8},3.5)!=37.0;
+#elif CASE == 18
+  return go(1.,2.,3.,4.,5.,6.,7.,8.,(struct mixed_arg){1.25,8},-3L)!=44;
 #endif
 }

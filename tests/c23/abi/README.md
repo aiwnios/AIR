@@ -27,11 +27,13 @@ Target: x86-64 Linux, default SysV LP64, default floating-point mode. These focu
 
 ### Additional scalar call boundary tests
 
-Add `--call-cases` to the same commands to run a separate 24-row matrix:
+Add `--call-cases` to the same commands to run a separate 32-row matrix:
 nine integers through an indirect call; six or nine named GP arguments to a
 variadic callee; nine named SSE arguments; and interleaved GP/SSE arguments
 overflowing both register banks; and named floats plus a promoted unnamed float
-with a hidden result pointer and exhausted SSE registers. The cases check the actual named arguments,
+with a hidden result pointer and exhausted SSE registers. Two mixed-aggregate
+cases exhaust just one register class: SysV must put the whole aggregate on
+the stack, leaving the other register available for the trailing scalar. The cases check the actual named arguments,
 unnamed register and stack arguments, and va_copy state. They leave the
 original 40-row matrix unchanged.
 
