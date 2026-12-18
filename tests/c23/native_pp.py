@@ -448,6 +448,27 @@ PLAN(a,b,t) PLAN(c,d) PLAN(e,f,u)
             "b", "ab", '"a"', "t", "a", "d", "c", "f", "ef", '"e"', "u", "e"]
         pack = "#define M(__VA_ARGS__,...) tag, ## __VA_ARGS__\nM(1)\nM(1,2)\n"
         assert run(pack, "-std=gnu23", "-E", "-P").stdout.split() == ["tag", "tag,1"]
+        # These names share the low 14 bits of the frontend's name hash.
+        # Removing or restoring one cannot change the other's visibility.
+        filter_collision = """
+#define FILTER_NAME_183 11
+#define FILTER_NAME_1250 29
+#pragma push_macro("FILTER_NAME_183")
+#undef FILTER_NAME_183
+#if !defined(FILTER_NAME_1250) || defined(FILTER_NAME_183)
+#error removing one macro corrupted another
+#endif
+FILTER_NAME_1250
+#pragma pop_macro("FILTER_NAME_183")
+#if !defined(FILTER_NAME_183)
+#error restoring a macro lost its definition
+#endif
+FILTER_NAME_183 FILTER_NAME_1250
+#undef FILTER_NAME_1250
+FILTER_NAME_183 FILTER_NAME_1250
+"""
+        assert run(filter_collision, "-E", "-P").stdout.split() == [
+            "29", "11", "29", "11", "FILTER_NAME_1250"]
         # Poison tracks source uses and newly pasted names, not old
         # replacement-list spellings, disabled branches or string contents.
         poison = """

@@ -63,9 +63,13 @@ typedef struct PackEntry {
   struct PackEntry *next;
 } PackEntry;
 #define NBUCKET 8191
+enum { MACRO_FILTER_BITS = 16384 };
 typedef struct {
   TokenPool *pool;
   Macro *table[NBUCKET];
+  /* A small, monotonic one-hash filter avoids touching the much larger
+     macro table for typical non-macro identifiers. */
+  uint64_t macro_filter[MACRO_FILTER_BITS / 64];
   Guard *guards[NBUCKET];
   FeOptions *opt;
   Strs once, poisoned;
@@ -100,14 +104,29 @@ static Tok synth(Tok source, TokenKind k, const char *s) {
 static unsigned hashname(const char *s) {
   return fe_name_hash(s) % NBUCKET;
 }
-static Macro **findslot(PP *p, const char *s) {
-  Macro **r = &p->table[hashname(s)];
+static Macro **findslot_hash(PP *p, const char *s, uint32_t hash) {
+  Macro **r = &p->table[hash % NBUCKET];
   while (*r && strcmp((*r)->name, s))
     r = &(*r)->next;
   return r;
 }
+static Macro **findslot(PP *p, const char *s) {
+  return findslot_hash(p, s, fe_name_hash(s));
+}
+static Macro *lookup(PP *p, const char *s) {
+  uint32_t hash = fe_name_hash(s);
+  unsigned bit = hash & (MACRO_FILTER_BITS - 1);
+  if (!(p->macro_filter[bit / 64] & (UINT64_C(1) << (bit % 64))))
+    return NULL;
+  return *findslot_hash(p, s, hash);
+}
 static void install(PP *p, Macro *m) {
-  Macro **r = findslot(p, m->name);
+  uint32_t hash = fe_name_hash(m->name);
+  unsigned bit = hash & (MACRO_FILTER_BITS - 1);
+  /* Never clear bits on #undef: a different name can share this bit.
+     Redefinition and push_macro/pop_macro all use this installation path. */
+  p->macro_filter[bit / 64] |= UINT64_C(1) << (bit % 64);
+  Macro **r = findslot_hash(p, m->name, hash);
   if (*r)
     m->next = (*r)->next;
   *r = m;
@@ -943,7 +962,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
         continue;
       }
     }
-    Macro *m = t.kind == T_IDENT ? *findslot(p, t.text) : NULL;
+    Macro *m = t.kind == T_IDENT ? lookup(p, t.text) : NULL;
     /* All special identifiers below start with '_'. A user macro of
        the same name still takes precedence, even when hidden. */
     bool special = !m && t.kind == T_IDENT && t.text[0] == '_';
@@ -1825,7 +1844,7 @@ static Val evalbin(ExprCursor *c, int min, bool live) {
   return a;
 }
 static bool defined(PP *p, Tok t) {
-  return special(t.text) || *findslot(p, t.text) != NULL;
+  return special(t.text) || lookup(p, t.text) != NULL;
 }
 typedef struct {
   Seq prefix, suffix, empty;
@@ -2217,7 +2236,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
   if (!contains(&p->opt->dependencies, path))
     fe_strpush(&p->opt->dependencies, path);
   Guard *g = guarded(p, key);
-  if (g && g->name && *findslot(p, g->name)) {
+  if (g && g->name && lookup(p, g->name)) {
     p->depth--;
     return;
   }
