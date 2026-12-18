@@ -99,7 +99,7 @@ static bool oneof(Tok t,const char *const *words) {
 typedef struct FunctionEffectAttr FunctionEffectAttr;
 struct FunctionEffectAttr { Tok token; FunctionEffectAttr *next; };
 typedef struct {
-  unsigned alignment,unaltered_alignment; bool packed,type_alias;
+  unsigned alignment,unaltered_alignment,standard_alignment; bool packed,type_alias;
   Tok mode,transparent,ms_abi,standard_align,gnu_effect_at;
   FunctionEffectAttr *standard_effect_at,*leading_effect_at;
   unsigned standard_effects,gnu_effects;
@@ -345,6 +345,12 @@ static Type *apply_attrs(Type *t,Attrs a) {
   }
   if(a.alignment || a.packed || a.standard_align.text) {
     a.unaltered_alignment=t->align;
+    /* C23 6.7.6 forbids reducing an object or member's alignment below its
+       type's minimum via alignas/_Alignas (except alignas(0), a no-op).
+       Defer the check on TY_VOID placeholders until auto deduces the type. */
+    if(a.standard_alignment && a.standard_alignment<t->align && t->kind!=TY_VOID)
+      fe_semantic_error(a.standard_align.loc,"'%s' specifier cannot reduce alignment from %u to %u",
+                        a.standard_align.text,t->align,a.standard_alignment);
     Type *r=fe_alloc(sizeof *r);*r=*t;r->align=a.alignment?a.alignment:1;
     if(!a.packed && !a.type_alias && r->align<t->align)r->align=t->align;
     unsigned h=attr_bucket(r);SpecAttr *m=fe_alloc(sizeof *m);*m=(SpecAttr){r,NULL,a,decl_attrs[h]};decl_attrs[h]=m;
@@ -359,11 +365,24 @@ static Type *apply_attrs(Type *t,Attrs a) {
 static Type *clone_final_type(Type *t) {
   Type *r=fe_alloc(sizeof *r);*r=*t;
   Attrs a=final_attrs(t);
-  if(a.alignment||a.packed) {
+  if(a.alignment||a.packed||a.standard_align.text) {
     unsigned h=attr_bucket(r);
     SpecAttr *m=fe_alloc(sizeof *m);*m=(SpecAttr){r,NULL,a,decl_attrs[h]};decl_attrs[h]=m;
   }
   return r;
+}
+/* Restore the type's own alignment when typeof/typeof_unqual inspects an
+   object or member whose declaration carries alignas/aligned/packed. */
+static Type *type_without_decl_align(Type *t, Attrs a) {
+  Type *r=fe_alloc(sizeof *r);*r=*t;
+  r->align=a.unaltered_alignment;
+  return r;
+}
+Type *fe_reapply_decl_attrs(Type *t, Type *placeholder) {
+  Attrs a=final_attrs(placeholder);
+  if(!a.alignment && !a.packed && !a.standard_align.text)return t;
+  a.type_alias=false;
+  return apply_attrs(t,a);
 }
 
 /* Store only one-byte indices in the lookup table. Resolve dialect switches
@@ -483,8 +502,8 @@ static void complete_qualifiers(Type *t) {
 }
 static Type *qualify(Type *t,unsigned q) {
   if (!q) return t;
-  Type *r=fe_alloc(sizeof *r);
-  *r=*t; r->is_const |= !!(q&Q_CONST); r->is_volatile |= !!(q&Q_VOLATILE); r->is_atomic |= !!(q&Q_ATOMIC);
+  Type *r=clone_final_type(t);
+  r->is_const |= !!(q&Q_CONST); r->is_volatile |= !!(q&Q_VOLATILE); r->is_atomic |= !!(q&Q_ATOMIC);
   r->is_restrict |= !!(q&Q_RESTRICT);
   if(t->incomplete && (t->kind==TY_STRUCT||t->kind==TY_UNION||t->kind==TY_ENUM)) {
     Type *root=t;
@@ -763,7 +782,9 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     if(word==W_ALIGNAS){
       p_next(p);p_expect(p,"(");
       uint64_t n=p_is_type(p)?p_typename(p)->align:constant(p);
-      p_expect(p,")");expect_alignment(&attrs,t,n);attrs.standard_align=t;continue;
+      p_expect(p,")");expect_alignment(&attrs,t,n);
+      if(n>attrs.standard_alignment)attrs.standard_alignment=(unsigned)n;
+      attrs.standard_align=t;continue;
     }
     if (word==W_ATOMIC && p->pos+1<p->len && eq(p->toks[p->pos+1],"(")) {
       if(seen) break;
@@ -858,8 +879,9 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
       else {
         p_expect(p,"(");
         bool unqual=word==W_TYPEOF_UNQUAL;
+        bool from_type=p_is_type(p);
         bool value_unqual=false;Expr *vm_operand=NULL;
-        if(p_is_type(p))special=p_typename(p);
+        if(from_type)special=p_typename(p);
         else {
           Expr *e=p_typeof_expression(p);special=e->type;
           if(p_is_vm(special))vm_operand=e;
@@ -873,9 +895,13 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
         }
         p_expect(p,")");
         /* typeof queries the type, not the spelling of its declaration. */
-        if(unqual||value_unqual||vm_operand||special->explicit_int_sign) {
+        Attrs decl=final_attrs(special);
+        bool strip_decl_align=!from_type&&!decl.type_alias&&
+          (decl.alignment||decl.packed||decl.standard_align.text);
+        if(unqual||value_unqual||vm_operand||special->explicit_int_sign||strip_decl_align) {
           if(unqual)special=unqual_array_elements(special);
-          Type *u=clone_final_type(special);u->explicit_int_sign=false;
+          Type *u=strip_decl_align?type_without_decl_align(special,decl):clone_final_type(special);
+          u->explicit_int_sign=false;
           if(unqual||value_unqual)u->is_const=u->is_volatile=u->is_atomic=u->is_restrict=false;
           if(vm_operand)u->typeof_operand=vm_operand;
           special=u;
@@ -1032,7 +1058,7 @@ Type *p_typespec(Parser *p,unsigned *storage) {
 typedef struct Shape Shape;
 struct Shape {
   TypeKind k; unsigned q, effects;
-  bool unspecified,vararg,prototype,old_style,vla_star,prototype_vla_star;
+  bool unspecified,vararg,prototype,old_style,vla_star,prototype_vla_star,has_static;
   size_t count; Expr *bound; Var *params; SrcLoc loc; Tok grouped_abi; Shape *next;
 };
 typedef struct { Shape *head, **tail; Attrs attrs; FunctionEffectAttr *entity_effect_at; } Chain;
@@ -1241,11 +1267,18 @@ static void shape(Parser *p,Chain *c,const char **name,bool abstr) {
     if(p_accept(p,"[")) {
       Shape *d=append(c,TY_ARRAY,t.loc);suffix=d;unsigned q;bool has_static=false;
       for(;;) {
-        if(p_accept(p,"static")) {has_static=true;continue;}
+        if(p_accept(p,"static")) {
+          if(has_static)fe_semantic_error(p_peek(p).loc,"duplicate 'static' in array declarator");
+          has_static=true;continue;
+        }
         if((q=qualifier(p,p_peek(p)))) {d->q|=q; p_next(p);continue;}
         break;
       }
-      if(p_accept(p,"]")) d->unspecified=true;
+      d->has_static=has_static;
+      if(p_accept(p,"]")) {
+        if(has_static)fe_semantic_error(t.loc,"'static' may not be used without an array size");
+        d->unspecified=true;
+      }
       else {
         /* Only the stand-alone star is special. In [*p] the star
            starts a normal assignment expression. */
@@ -1309,11 +1342,17 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
   prefix.standard_effects=0;prefix.standard_effect_at=NULL;
   Chain c={.attrs=prefix}; c.tail=&c.head; shape(p,&c,name,abstr);
   for(Shape *s=c.head;s;s=s->next)if(s->k==TY_ARRAY&&(!param||s!=c.head)){
+    if(s->has_static)
+      fe_semantic_error(s->loc,"'static' used in array declarator %s",
+                        param?"that is not the outermost array of a parameter":"outside of function prototype");
     if(s->q&Q_RESTRICT)
       fe_semantic_error(s->loc,"restrict array qualification is only valid on the outermost array of a parameter");
     if(s->q&Q_ATOMIC)
       fe_semantic_error(s->loc,"_Atomic array qualification is only valid on the outermost array of a parameter");
-    s->q&=~(Q_RESTRICT|Q_ATOMIC);
+    if(s->q&(Q_CONST|Q_VOLATILE))
+      fe_semantic_error(s->loc,"type qualifier used in array declarator %s",
+                        param?"that is not the outermost array of a parameter":"outside of function prototype");
+    s->q&=~(Q_CONST|Q_VOLATILE|Q_RESTRICT|Q_ATOMIC);
   }
   if(p->options&&p->options->warn_strict_prototypes&&!p->options->quiet){
     for(Shape *s=c.head;s;s=s->next)if(s->k==TY_FN&&!s->grouped_abi.text&&!s->prototype){

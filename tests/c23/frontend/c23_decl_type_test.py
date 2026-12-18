@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Check C23/GNU auto alignment, typeof declaration alignment, and array declarator constraints."""
+import os
+from pathlib import Path
+import subprocess as sp
+import tempfile
+import unittest
+
+CC = os.environ.get("AIR_C23_FRONTEND")
+
+
+@unittest.skipUnless(CC, "set AIR_C23_FRONTEND to the standalone frontend or aircc")
+class C23DeclTypeTests(unittest.TestCase):
+    def front(self, src, std="-std=c23", *options):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "case.c"
+            path.write_text(src)
+            return sp.run([CC, std, "-fsyntax-only", *options, path],
+                          capture_output=True, text=True, timeout=5)
+
+    def test_auto_with_alignment_specifiers_and_underalign(self):
+        ok = self.front("""
+alignas(16) auto g1 = 1;
+_Alignas(16) const auto g2 = 2;
+alignas(0) auto g3 = 3;
+constexpr alignas(16) auto g4 = 4;
+static_assert(__alignof__(g1) == 16 && alignof(typeof(g1)) == 4);
+static_assert(__alignof__(g2) == 16 && _Generic(&g2, const int *: 1, default: 0));
+static_assert(__alignof__(g3) == alignof(int));
+static_assert(__alignof__(g4) == 16 && alignof(typeof(g4)) == 4 && g4 == 4);
+""", "-std=c23", "-pedantic-errors")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        gnu_ok = self.front("""
+__attribute__((aligned(16))) __auto_type a1 = 1;
+auto a2 __attribute__((aligned(16))) = 2;
+static_assert(__alignof__(a1) == 16 && __alignof__(typeof(a1)) == 4);
+static_assert(__alignof__(a2) == 16 && __alignof__(typeof(a2)) == 4);
+""", "-std=gnu23")
+        self.assertEqual(gnu_ok.returncode, 0, gnu_ok.stderr)
+
+        for bad_src in (
+            "alignas(2) auto x = 1;\n",
+            "alignas(2) int x = 1;\n",
+            "struct S { alignas(2) int x; };\n",
+            "struct __attribute__((packed)) S { alignas(2) int x; };\n",
+        ):
+            with self.subTest(bad_src=bad_src):
+                bad = self.front(bad_src, "-std=c23")
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("cannot reduce alignment", bad.stderr)
+
+        bad_ptr = self.front("int x; alignas(16) auto *p = &x;\n", "-std=c23")
+        self.assertNotEqual(bad_ptr.returncode, 0)
+        self.assertIn("plain identifier declarator", bad_ptr.stderr)
+
+    def test_typeof_does_not_inherit_object_or_member_alignment(self):
+        src = """
+__attribute__((aligned(16))) int g0 = 1;
+int __attribute__((aligned(16))) g1 = 1;
+int g2 __attribute__((aligned(16))) = 1;
+alignas(16) int g3 = 1;
+typedef int __attribute__((aligned(16))) T1;
+T1 g4 = 1;
+alignas(32) T1 g5 = 1;
+struct S { char c; T1 x; int y __attribute__((packed)); int a[2] __attribute__((aligned(64))); };
+static_assert(__alignof__(g0) == 16 && __alignof__(typeof(g0)) == 4);
+static_assert(__alignof__(g1) == 16 && __alignof__(typeof(g1)) == 4);
+static_assert(__alignof__(g2) == 16 && __alignof__(typeof(g2)) == 4);
+static_assert(__alignof__(g3) == 16 && __alignof__(typeof(g3)) == 4);
+static_assert(__alignof__(typeof(g4)) == 16 && __alignof__(g5) == 32 && __alignof__(typeof(g5)) == 16);
+static_assert(__alignof__(typeof(((struct S *)0)->x)) == 16);
+static_assert(__alignof__(typeof(((struct S *)0)->y)) == 4);
+static_assert(__alignof__(typeof(((struct S *)0)->a)) == 4);
+"""
+        p = self.front(src, "-std=gnu23")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_array_declarator_static_and_qualifier_constraints(self):
+        valid = self.front("""
+void f1(int a[static 3]);
+void f2(int a[static const 3]);
+void f3(int a[const]);
+void f4(int a[const *]);
+void f5(int n, int a[static n]);
+""", "-std=c23", "-pedantic-errors")
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+
+        for bad_src in (
+            "void f(int a[static]);\n",
+            "void f(int a[static static 3]);\n",
+            "int a[static 3];\n",
+            "int a[const 3];\n",
+            "typedef int A[static 3];\n",
+            "int f(void) { return (int)sizeof(int[const 3]); }\n",
+            "void f(int a[2][const 3]);\n",
+            "void f(int a[2][static 3]);\n",
+            "void f(int (*p)[const 3]);\n",
+        ):
+            with self.subTest(bad_src=bad_src):
+                bad = self.front(bad_src, "-std=c23")
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("error:", bad.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

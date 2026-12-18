@@ -497,6 +497,9 @@ static Expr *infer_object(Parser *p,Type *placeholder,Type **result,const char *
   u->is_const=placeholder->is_const; u->is_volatile=placeholder->is_volatile;
   u->is_atomic=placeholder->is_atomic; u->is_restrict=false;
   if(placeholder->is_restrict)u=fe_restrict_type(u,e->loc,NULL);
+  /* Alignment specifiers and attributes on the auto/typeof declaration
+     apply to the deduced object after its type is known. */
+  u=fe_reapply_decl_attrs(u,placeholder);
   *result=u; return p_convert(e,u);
 }
 /* GNU cleanup behaves as a call with &object at lifetime exit. Keep the
@@ -719,7 +722,9 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
         fe_semantic_error(loc,"expected expression, not a braced initializer for type inference");
         skip_bad_auto_declaration(p,false);return out;
       }
-      if(!first||t!=base||(sc&SC_TYPEDEF)||((sc&SC_EXTERN)&&(!standard||!file))){
+      /* Attributes/alignas wrap the void placeholder in a fresh Type node,
+         while pointer, array, or function declarators change its kind. */
+      if(!first||t->kind!=TY_VOID||(sc&SC_TYPEDEF)||((sc&SC_EXTERN)&&(!standard||!file))){
         fe_semantic_error(loc,"type inference requires a plain identifier declarator");
         skip_bad_auto_declaration(p,fe_eq(p_peek(p),"{"));return out;
       }
@@ -735,7 +740,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
           fe_semantic_error(loc,"declaration of '%s' with no linkage follows extern declaration",name);
         skip_bad_auto_declaration(p,false);return out;
       }
-      inferred=infer_object(p,base,&t,name,standard);
+      inferred=infer_object(p,t,&t,name,standard);
     }
     if(sc&SC_CONSTEXPR){
       p_constexpr_qualifiers(t,loc);

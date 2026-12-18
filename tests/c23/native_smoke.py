@@ -1511,6 +1511,10 @@ int main(void) {
         for opt in ("-O0", "-O2"):
             run(cc, "-std=c23", "-pedantic-errors", opt, typeof_rvalues, "-o", "typeof-rvalues")
             run(str(root / "typeof-rvalues"))
+        auto_align_typeof = str(Path(__file__).with_name("frontend") / "auto_align_typeof.c")
+        for opt in ("-O0", "-O2"):
+            run(cc, "-std=gnu23", opt, auto_align_typeof, "-o", "auto-align-typeof")
+            run(str(root / "auto-align-typeof"))
         typeof_qualifiers = str(Path(__file__).with_name("frontend") / "typeof_qualifiers.c")
         run(cc, "-std=c2y", "-pedantic-errors", typeof_qualifiers, "-o", "typeof-qualifiers")
         run(str(root / "typeof-qualifiers"))
