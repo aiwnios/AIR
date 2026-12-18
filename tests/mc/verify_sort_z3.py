@@ -1,21 +1,61 @@
 #!/usr/bin/env python3
-"""Formal SMT verification (Z3) for AIR's hybrid Powersort + branchless Fluxsort.
+"""Z3 obligations transcribed from the AIR sort kernels in include/air/sort.h.
 
-Zero-axiom, zero-sorry bit-vector & array proofs matching include/air/sort.h:
-  1. Munro & Wild (2018) air_sort_node_power(): 64/128-bit overflow safety,
-     1 <= power <= 64 bounds, Powersort stack depth <= 65, and equivalence
-     between __int128 __builtin_clzll and portable shift loop.
-  2. Branchless N <= 5 odd-even sorting networks: universal sortedness,
-     permutation, and strict stability across all (2^32)^N key assignments.
-  3. Branchless med3() median-of-3 invariant over all 64-bit inputs.
-  4. Branchless Fluxsort partition (*pl = v; pl += le; *pr = v; pr += !le;) and
-     strict-< equal-peeling pass: bounds, partition predicate, permutation,
-     and subsequence order preservation (strict stability).
-  5. Branchless forward (n1 <= n2) and backward (n1 > n2) stable merge kernels:
-     bounds, sortedness, permutation, and strict stability.
+Unbounded-in-length inductive transition checks (under explicit contracts),
+full-width node-power arithmetic, and separately bounded whole-record replay.
+See docs/air-sort-validation.md for exact coverage and assumptions.
 """
+import hashlib
+from pathlib import Path
+import re
 import sys
 import z3
+
+
+# Stale model checks should not quietly pass after the C source changes.
+# Comments/whitespace can change freely; inspect and update the corresponding
+# proof, then refresh its digest, when a checked kernel changes intentionally.
+SOURCE_MODELS = (
+    ('node power',
+     'static inline unsigned air_sort_node_power(', '#define AIR_DEFINE_SORT(',
+     '48e364665843ba6d39dc9907c33c689997754244934df8975e80bfd6c5191fbf'),
+    ('swap',
+     'static inline void NAME##_cswap(', 'static inline void NAME##_reverse(',
+     'd9f97f5447d7a61fed6320b30a4fd593d02d768db3387533f524d361170de26a'),
+    ('reverse',
+     'static inline void NAME##_reverse(', 'static inline void NAME##_sort_small5(',
+     '1b0f9fada808ba687b64505cae39bdc0736b21620c20c8e8d2573e94b18c5cc3'),
+    ('small networks',
+     'static inline void NAME##_sort_small5(', 'static void NAME##_insertion_sort(',
+     '748b8270c63aebdca1c0eff8c2878b98ddbc8b1ea5c8bfcc9aa259f737f8049f'),
+    ('median',
+     'static inline NAME##_elem_t NAME##_med3(', 'static inline NAME##_elem_t NAME##_pick_pivot(',
+     '50752ce292cd3378fe55f3c848f5a49b723b371dd25fb36fc69daec4379231f1'),
+    ('rotation and bounds',
+     'static void NAME##_rotate(', 'static void NAME##_merge(',
+     'cc358218005c6565e2bf3bebdf63e3476f5ce79a671ad1fc4901b467042942d5'),
+    ('buffered merge',
+     'static void NAME##_merge(', 'static void NAME##_mergesort(',
+     'b222a4c9c9f117a5f818574f39ef91675a6d55ca423511983950c95464acb4ee'),
+    ('Fluxsort',
+     'static void NAME##_fluxsort(', 'static void NAME(NAME##_elem_t',
+     '34a1b56b819b279dc58c88f03a1181252a0dc9d76e75ccd81558b699f3c15d00'),
+    ('run stack',
+     'static void NAME(NAME##_elem_t', '#endif',
+     'acb9eb52531261944a310b4dd71122ee274e80aa31eb4553879d9ac0674e65be'),
+)
+
+
+def check_source_models():
+    src = (Path(__file__).resolve().parents[2] / "include/air/sort.h").read_text()
+    src = re.sub(r"/\*.*?\*/|//[^\n]*", "", src, flags=re.DOTALL)
+    src = re.sub(r"\\\s*\n", "\n", src)
+    for label, first, last, expected in SOURCE_MODELS:
+        start = src.find(first)
+        end = src.find(last, start + len(first)) if start >= 0 else -1
+        canonical = "".join(src[start:end].split()) if end >= 0 else ""
+        if hashlib.sha256(canonical.encode()).hexdigest() != expected:
+            sys.exit(f"FAIL [{label}]: include/air/sort.h changed; review its Z3 model")
 
 
 def bv_lt(a, b, signed=True):
@@ -26,83 +66,115 @@ def bv_le(a, b, signed=True):
     return a <= b if signed else z3.ULE(a, b)
 
 
+checks = 0
+
+
 def check_unsat(solver, label):
+    global checks
+    solver.set(timeout=20_000)
     res = solver.check()
     if res != z3.unsat:
         print(f"FAIL [{label}]: solver returned {res}", file=sys.stderr)
         if res == z3.sat:
             print(solver.model(), file=sys.stderr)
+        if res == z3.unknown:
+            print(solver.reason_unknown(), file=sys.stderr)
         sys.exit(1)
+    checks += 1
+
+
+def prove(label, assumptions, property_):
+    solver = z3.Solver()
+    solver.add(*assumptions, z3.Not(property_))
+    check_unsat(solver, label)
 
 
 def prove_node_power():
-    # Part A: Full 64-bit bounds and overflow freedom in exact mathematical integers.
-    s = z3.Solver()
-    n, s1, n1, n2, a, rem_a, b, rem_b = z3.Ints("n s1 n1 n2 a rem_a b rem_b")
-    u64_max = (1 << 64) - 1
-    pow2_63 = 1 << 63
-    s.add(n >= 2, n <= (1 << 62))
-    s.add(n1 >= 1, n2 >= 1, s1 >= 0, s1 + n1 + n2 <= n)
+    # air_sort_node_power: the unscaled numerators are twice the midpoints.
+    n, start, n1, n2 = z3.Ints("n start n1 n2")
+    domain = [2 <= n, n <= 1 << 63, start >= 0, n1 > 0, n2 > 0,
+              start + n1 + n2 <= n]
+    left = 2 * start + n1
+    right = left + n1 + n2
+    scale = 1 << 63
+    prove("node power: width of exact fast-path intermediates", domain,
+          z3.And(0 < left, left < right, right < 2 * n, 2 <= right - left,
+                 right <= (1 << 64) - 1, right * scale < 1 << 127,
+                 right * scale < n * (1 << 64),
+                 (right - left) * scale >= n))
 
-    l = s1 * 2 + n1
-    r = l + n1 + n2
-    s.add(rem_a >= 0, rem_a < n, a * n + rem_a == l * pow2_63)
-    s.add(rem_b >= 0, rem_b < n, b * n + rem_b == r * pow2_63)
+    # The portable loop only continues when both leading digits are the same.
+    # Check the transition at any iteration, not just 8-bit examples.
+    l, r = z3.Ints("l r")
+    residues = [2 <= n, n <= 1 << 63, 0 <= l, l < r, r < 2 * n]
+    shared = z3.Or(l >= n, r < n)
+    ln = 2 * z3.If(l >= n, l - n, l)
+    rn = 2 * z3.If(l >= n, r - n, r)
+    prove("node power: portable break and non-wrapping shifts", residues,
+          z3.And(z3.Not(shared) == z3.And(l < n, r >= n),
+                 z3.Implies(shared, z3.And(0 <= ln, ln < rn, rn < 2 * n,
+                                           rn < 1 << 64,
+                                           rn - ln == 2 * (r - l)))))
 
-    bad = z3.Or(
-        l < 0, l > u64_max,
-        r < 0, r > u64_max,
-        a < 0, a > u64_max,
-        b < 0, b > u64_max,
-        a > b,
-        a == b,
-    )
-    s.add(bad)
-    check_unsat(s, "node_power_64bit_bounds")
+    # If k bits remain, floor(x*2^(k-1)/n) is what the wide branch
+    # computes at k=64. The displayed equality is the exact Euclidean
+    # quotient decomposition: the low term is in [0, n * 2^(k-1)), so
+    # dividing by positive n preserves the high digit. At k=1 the residual
+    # is the ordinary remainder. Each check is linear integer arithmetic.
+    x = z3.Int("x")
+    d = z3.If(x >= n, 1, 0)
+    reduced = z3.If(x >= n, x - n, x)
+    base = [2 <= n, n <= 1 << 63, 0 <= x, x < 2 * n]
+    prove("node power: last digit exact quotient/remainder", base,
+          z3.And(x == z3.If(d == 1, n, 0) + reduced,
+                 0 <= reduced, reduced < n))
+    for k in range(2, 65):
+        high = 1 << (k - 1)
+        low_term = 2 * reduced * (high // 2)
+        prove(f"node power: exact fast/portable digit k={k}", base,
+              z3.And(x * high == z3.If(d == 1, n * high, 0) + low_term,
+                     0 <= low_term, low_term < n * high))
 
-    # Part B: Exact equivalence between Munro & Wild shift-loop and clz across W=8.
-    W = 8
-    s2 = z3.Solver()
-    nw = z3.BitVec("nw", W * 2)
-    s1w = z3.BitVec("s1w", W * 2)
-    n1w = z3.BitVec("n1w", W * 2)
-    n2w = z3.BitVec("n2w", W * 2)
-    s2.add(z3.UGE(nw, 2), z3.ULE(nw, 1 << (W - 2)))
-    s2.add(z3.UGE(n1w, 1), z3.UGE(n2w, 1))
-    s2.add(z3.ULE(n1w, nw), z3.ULE(n2w, nw), z3.ULE(s1w, nw))
-    s2.add(z3.ULE(s1w + n1w + n2w, nw))
+    # Construct and check the separation lower bound after every matched
+    # digit; at 62 matches it is >= 2^63, so two residues cannot share a
+    # bucket of width at most 2^63 for digit 63.
+    for matches in range(62):
+        prove(f"node power: separation after {matches + 1} matches",
+              [*residues, shared, r - l >= 2 << matches],
+              rn - ln >= 2 << (matches + 1))
+    prove("node power: differing digit reached by 63", [*residues, r - l >= 1 << 63],
+          z3.Not(shared))
 
-    lw = s1w * 2 + n1w
-    rw = lw + n1w + n2w
-    aw = z3.UDiv(lw << (W - 1), nw)
-    bw = z3.UDiv(rw << (W - 1), nw)
-    xw = aw ^ bw
+    # The wide branch uses clz(a^b)+1: higher equal bits leave a zero in
+    # the xor, and the first different bit gives precisely the node power.
+    a, b = z3.BitVecs("a b", 64)
+    zx = a ^ b
+    for bit in range(64):
+        high_equal = z3.BoolVal(True) if bit == 63 else (
+            z3.Extract(63, bit + 1, a) == z3.Extract(63, bit + 1, b))
+        different = z3.Extract(bit, bit, a) != z3.Extract(bit, bit, b)
+        prove(f"node power: first differing bit {bit} matches clz", [high_equal, different],
+              z3.And(z3.UGE(zx, 1 << bit),
+                     z3.ULE(zx, (1 << (bit + 1)) - 1)))
 
-    pwr_clz = z3.BitVecVal(W, 8)
-    for bit in range(W):
-        cond = z3.Extract(bit, bit, xw) == 1
-        pwr_clz = z3.If(cond, z3.BitVecVal(W - 1 - bit, 8), pwr_clz)
-    pwr_clz = pwr_clz + 1
-
-    l_loop = lw << 1
-    r_loop = rw << 1
-    n2x = nw * 2
-    pwr_loop = z3.BitVecVal(0, 8)
-    done = z3.BoolVal(False)
-    for _ in range(W):
-        pwr_loop = z3.If(done, pwr_loop, pwr_loop + 1)
-        c1 = z3.UGE(l_loop, n2x)
-        c2 = z3.UGE(r_loop, n2x)
-        l_next = z3.If(c1, l_loop - n2x, l_loop)
-        r_next = z3.If(c1, r_loop - n2x, r_loop)
-        hit = z3.And(z3.Not(done), z3.Not(c1), c2)
-        done = z3.Or(done, hit)
-        l_loop = z3.If(done, l_loop, l_next << 1)
-        r_loop = z3.If(done, r_loop, r_next << 1)
-
-    s2.add(z3.Or(pwr_clz != pwr_loop, pwr_clz < 1, pwr_clz > W))
-    check_unsat(s2, "node_power_int128_vs_loop_equiv")
-    print("[Z3-PROOF] node_power(): 64-bit overflow freedom, 1<=pwr<=64, and clz/loop equivalence: UNSAT (PROVED).")
+    # All three pushes after the first have identical guards. Induction:
+    # sentinel has power 0; a retained entry at index i has power >= i.
+    # If top>1, the continue/merge guard only stops below 65 with last<p.
+    top, last, p = z3.Ints("top last p")
+    state = [1 <= top, top <= 65, top - 1 <= last, last <= 63,
+             1 <= p, p <= 63,
+             z3.Implies(top == 1, last == 0)]
+    pop = z3.And(top > 1, z3.Or(last >= p, top >= 65))
+    prove("Powersort: pop reads and decreases a valid top", [*state, pop],
+          z3.And(0 <= top - 2, top - 1 < 66, 1 <= top - 1, top - 1 < top))
+    prove("Powersort: push stays in runs[66], extends strict power order",
+          [*state, z3.Not(pop)],
+          z3.And(0 <= top, top < 66, top + 1 <= 65, last < p, p >= top))
+    i, m1, j, m2 = z3.Ints("i m1 j m2")
+    prove("Powersort: merging stack neighbors keeps the same run extent",
+          [0 <= i, m1 > 0, m2 > 0, i + m1 == j, j + m2 <= n, n <= 1 << 63],
+          z3.And(i + (m1 + m2) == j + m2, m1 + m2 <= n))
+    print("[Z3] node power: full-width digits/overflow/termination and run-stack bounds UNSAT")
 
 
 def cswap(arr, i, j, signed):
@@ -168,182 +240,298 @@ def prove_med3():
     print("[Z3-PROOF] med3() exact median property (64-bit signed & unsigned): UNSAT (PROVED).")
 
 
-def list_read(arr, idx, default):
-    res = default
-    for pos, val in enumerate(arr):
-        res = z3.If(idx == pos, val, res)
-    return res
+def prove_partition_geometry():
+    # Both the <= and the strict-< loops have exactly these stores and
+    # pointer increments. Previously committed prefix cells stay intact;
+    # an in-place write cannot change a future read, even when discarded.
+    n, i, pl, pr, j = z3.Ints("n i pl pr j")
+    take = z3.Bool("take")
+    src = z3.Array("src", z3.IntSort(), z3.IntSort())
+    buf = z3.Array("buf", z3.IntSort(), z3.IntSort())
+    bounds = [0 <= i, i < n, 0 <= pl, 0 <= pr, pl + pr == i]
+    pl1 = pl + z3.If(take, 1, 0)
+    pr1 = pr + z3.If(take, 0, 1)
+    v = src[i]
+    src1 = z3.Store(src, pl, v)
+    buf1 = z3.Store(buf, pr, v)
+    prove("partition: both stores in bounds and counters conserve length", bounds,
+          z3.And(pl <= i, pr <= i, pl < n, pr < n,
+                 pl1 >= pl, pr1 >= pr, pl1 + pr1 == i + 1))
+    prove("partition: committed records and not-yet-read input unchanged", bounds,
+          z3.And(z3.Implies(z3.Or(z3.And(0 <= j, j < pl),
+                                  z3.And(i < j, j < n)), src1[j] == src[j]),
+                 z3.Implies(z3.And(0 <= j, j < pr), buf1[j] == buf[j]),
+                 z3.If(take, src1[pl1 - 1], buf1[pr1 - 1]) == v))
+    prove("partition: memcpy joins exactly the two prefixes",
+          [0 <= pl, 0 <= pr, pl + pr == n, 0 <= j, j < pr],
+          z3.And(pl <= pl + j, pl + j < n, j < n))
+    print("[Z3] partition: arbitrary-length write bounds, stable append, and copy extents UNSAT")
 
 
-def list_write(arr, idx, val):
-    return [z3.If(idx == pos, val, old) for pos, old in enumerate(arr)]
+def list_read(items, idx):
+    # The final case is irrelevant on reachable reads; models check each
+    # index separately. A value from a skipped branch never becomes output.
+    r = items[-1]
+    for i, item in enumerate(items[:-1]):
+        r = z3.If(idx == i, item, r)
+    return r
+
+
+def list_write(items, idx, val, active=True):
+    return [z3.If(z3.And(active, idx == i), val, old) for i, old in enumerate(items)]
+
+
+def tagged(keys):
+    # These loops compare ranks and only move whole records. Carry the key
+    # and unique identity as one word. Four signed rank bits suffice for all
+    # weak orderings of up to six inputs and a pivot (relabel by rank).
+    return [z3.Concat(k, z3.BitVecVal(i, 3)) for i, k in enumerate(keys)]
+
+
+def key(record):
+    return z3.Extract(6, 3, record)
+
+
+def tag(record):
+    return z3.Extract(2, 0, record)
+
+
+def stable_records(inputs, output, same_region):
+    result = [z3.Or([wanted == got for got in output]) for wanted in inputs]
+    for i in range(len(output)):
+        for j in range(i + 1, len(output)):
+            result.append(z3.Implies(same_region(i, j), z3.ULT(tag(output[i]), tag(output[j]))))
+    return result
+
+
+def count(v):
+    return z3.BitVecVal(v, 8)
+
+
+def symbolic_partition(arr, buf, size, goes_left):
+    # The first pass has size=len; the peeling pass has size=n_left.
+    # Execute both source-level stores before the pointer increments.
+    pl = pr = count(0)
+    safe = []
+    n = len(arr)
+    for i in range(n):
+        active = z3.ULT(count(i), size)
+        v = arr[i]
+        take = goes_left(key(v))
+        safe.append(z3.Implies(active, z3.And(z3.ULE(pl, i), z3.ULE(pr, i))))
+        arr = list_write(arr, pl, v, active)
+        buf = list_write(buf, pr, v, active)
+        pl = z3.If(z3.And(active, take), pl + 1, pl)
+        pr = z3.If(z3.And(active, z3.Not(take)), pr + 1, pr)
+    for j in range(n):
+        active = z3.ULT(count(j), pr)
+        safe.append(z3.Implies(active, z3.ULT(pl + j, size)))
+        arr = list_write(arr, pl + j, buf[j], active)
+    return arr, buf, pl, pr, [*safe, pl + pr == size]
 
 
 def prove_fluxsort_partition():
-    # Prove exact branchless partition & equal-peeling for N=1..4 in pure QF_BV.
-    for n in range(1, 5):
-        s = z3.Solver()
-        keys = [z3.BitVec(f"k_{i}", 16) for i in range(n)]
-        pivot = z3.BitVec("pivot", 16)
+    prove_partition_geometry()
+    for n in range(1, 6):
+        inputs = tagged([z3.BitVec(f"k_{i}", 4) for i in range(n)])
+        pivot = z3.BitVec("pivot", 4)
+        buf = [z3.BitVec(f"scratch_{i}", 7) for i in range(n)]
+        out, buf, left, _, ok = symbolic_partition(inputs, buf, count(n), lambda k: k <= pivot)
+        ok.extend(stable_records(inputs, out, lambda i, j: z3.Or(z3.ULT(j, left), z3.ULE(left, i))))
+        ok.extend([(key(out[i]) <= pivot) == z3.ULT(i, left) for i in range(n)])
+        prove(f"partition exact stores and copy, N={n}", [], z3.And(ok))
 
-        arr_k = list(keys)
-        arr_id = [z3.BitVecVal(i, 8) for i in range(n)]
-        buf_k = [z3.BitVecVal(0, 16) for _ in range(n)]
-        buf_id = [z3.BitVecVal(0, 8) for _ in range(n)]
-
-        pl = z3.BitVecVal(0, 8)
-        pr = z3.BitVecVal(0, 8)
-        oob = z3.BoolVal(False)
-
+        peeled, _, lt, _, ok = symbolic_partition(out, buf, left, lambda k: k < pivot)
+        ok.extend(stable_records(inputs, peeled,
+                                 lambda i, j: z3.Or(z3.ULT(j, lt), z3.ULE(left, i),
+                                                   z3.And(z3.ULE(lt, i), z3.ULT(j, left)))))
         for i in range(n):
-            vk = arr_k[i]
-            vid = arr_id[i]
-            le = z3.Not(pivot < vk)  # !(pivot < v)
-            oob = z3.Or(oob, z3.UGE(pl, n), z3.UGE(pr, n))
-            new_arr_k = list_write(arr_k, pl, vk)
-            new_arr_id = list_write(arr_id, pl, vid)
-            new_buf_k = list_write(buf_k, pr, vk)
-            new_buf_id = list_write(buf_id, pr, vid)
-            arr_k = [z3.If(le, new_arr_k[m], arr_k[m]) for m in range(n)]
-            arr_id = [z3.If(le, new_arr_id[m], arr_id[m]) for m in range(n)]
-            buf_k = [z3.If(le, buf_k[m], new_buf_k[m]) for m in range(n)]
-            buf_id = [z3.If(le, buf_id[m], new_buf_id[m]) for m in range(n)]
-            pl = z3.If(le, pl + 1, pl)
-            pr = z3.If(le, pr, pr + 1)
+            k = key(peeled[i])
+            ok.extend([(k < pivot) == z3.ULT(i, lt), (k > pivot) == z3.ULE(left, i),
+                       z3.Implies(z3.ULE(left, i), peeled[i] == out[i])])
+        prove(f"partition exact equal-peel stores and copy, N={n}", [], z3.And(ok))
+    print("[Z3] partition: exact tagged replay N=1..5, regions, permutation and stability UNSAT")
 
-        out_k = list(arr_k)
-        out_id = list(arr_id)
-        for j in range(n):
-            in_r = z3.ULT(j, pr)
-            new_k = list_write(out_k, pl + j, buf_k[j])
-            new_id = list_write(out_id, pl + j, buf_id[j])
-            out_k = [z3.If(in_r, new_k[m], out_k[m]) for m in range(n)]
-            out_id = [z3.If(in_r, new_id[m], out_id[m]) for m in range(n)]
 
-        lt_k = list(out_k)
-        lt_id = list(out_id)
-        eq_buf_k = [z3.BitVecVal(0, 16) for _ in range(n)]
-        eq_buf_id = [z3.BitVecVal(0, 8) for _ in range(n)]
-        p_lt = z3.BitVecVal(0, 8)
-        p_eq = z3.BitVecVal(0, 8)
-        for i in range(n):
-            active = z3.ULT(i, pl)
-            vk = lt_k[i]
-            vid = lt_id[i]
-            is_lt = vk < pivot
-            new_ltk = list_write(lt_k, p_lt, vk)
-            new_ltid = list_write(lt_id, p_lt, vid)
-            new_eqk = list_write(eq_buf_k, p_eq, vk)
-            new_eqid = list_write(eq_buf_id, p_eq, vid)
-            lt_k = [z3.If(z3.And(active, is_lt), new_ltk[m], lt_k[m]) for m in range(n)]
-            lt_id = [z3.If(z3.And(active, is_lt), new_ltid[m], lt_id[m]) for m in range(n)]
-            eq_buf_k = [z3.If(z3.And(active, z3.Not(is_lt)), new_eqk[m], eq_buf_k[m]) for m in range(n)]
-            eq_buf_id = [z3.If(z3.And(active, z3.Not(is_lt)), new_eqid[m], eq_buf_id[m]) for m in range(n)]
-            p_lt = z3.If(z3.And(active, is_lt), p_lt + 1, p_lt)
-            p_eq = z3.If(z3.And(active, z3.Not(is_lt)), p_eq + 1, p_eq)
+def prove_merge_geometry():
+    # All indices are element offsets. The real buffers are distinct objects,
+    # arr has n1+n2 elements and scratch has at least min(n1,n2). Byte sizes
+    # are considered separately from memory ownership.
+    n1, n2, size, bytes_max = z3.Ints("n1 n2 size bytes_max")
+    l, r, j = z3.Ints("l r j")
+    take = z3.Bool("take")
+    pieces = [n1 > 0, n2 > 0, size > 0, (n1 + n2) * size <= bytes_max]
+    prove("merge: exact scratch memcpy sizes fit the caller's object", pieces,
+          z3.And(n1 * size <= bytes_max, n2 * size <= bytes_max))
+    for forward in (True, False):
+        label = "forward" if forward else "backward"
+        n = n1 + n2
+        state = [0 < n1, 0 < n2, n1 <= n2 if forward else n1 > n2,
+                 0 <= l, l <= n1, 0 <= r, r <= n2]
+        li = l if forward else l - 1
+        ri = r if forward else r - 1
+        dst = l + r if forward else l + r - 1
+        both = z3.And(l < n1, r < n2) if forward else z3.And(l > 0, r > 0)
+        # `take` always means left; C uses !take_r in the forward loop.
+        ln = l + z3.If(take, 1 if forward else -1, 0)
+        rn = r + z3.If(take, 0, 1 if forward else -1)
+        prove(f"merge {label}: reads, writes, no clobbered unread array cells",
+              [*state, both],
+              z3.And(0 <= li, li < n1, 0 <= ri, ri < n2, 0 <= dst, dst < n,
+                     dst < n1 + ri if forward else dst > li,
+                     0 <= ln, ln <= n1, 0 <= rn, rn <= n2,
+                     ln + rn == l + r + (1 if forward else -1)))
+        for side, old, new, cap, selected in (("left", l, ln, n1, take),
+                                               ("right", r, rn, n2, z3.Not(take))):
+            before = j < old if forward else j >= old
+            after = j < new if forward else j >= new
+            copied = z3.And(selected, j == (old if forward else old - 1))
+            prove(f"merge {label}: each {side} tag consumed once", [*state, both, 0 <= j, j < cap],
+                  z3.And(after == z3.Or(before, copied), z3.Not(z3.And(before, copied))))
+        if forward:
+            prove("merge forward: tail copy or in-place right suffix exactly fills output",
+                  [*state, z3.Not(both)],
+                  z3.And(z3.Implies(l < n1, z3.And(r == n2, l + r + n1 - l == n)),
+                         z3.Implies(l == n1, l + r == n1 + r)))
+        else:
+            prove("merge backward: tail copy or in-place left prefix exactly fills output",
+                  [*state, z3.Not(both)],
+                  z3.And(z3.Implies(r > 0, z3.And(l == 0, l + r == r)),
+                         z3.Implies(r == 0, l + r == l)))
 
-        final_k = list(lt_k)
-        final_id = list(lt_id)
-        for j in range(n):
-            in_eq = z3.ULT(j, p_eq)
-            new_k = list_write(final_k, p_lt + j, eq_buf_k[j])
-            new_id = list_write(final_id, p_lt + j, eq_buf_id[j])
-            final_k = [z3.If(in_eq, new_k[m], final_k[m]) for m in range(n)]
-            final_id = [z3.If(in_eq, new_id[m], final_id[m]) for m in range(n)]
+        # Put a stable order on original records (key, original position).
+        # Any candidate in a sorted input run cannot precede its front head
+        # or follow its back head. On equality left tags precede right tags.
+        kl, kr, il, ir, kw, iw = z3.Ints("kl kr il ir kw iw")
+        head_l, head_r, witness = (kl, il), (kr, ir), (kw, iw)
 
-        bad = [oob, (pl + pr) != n, (p_lt + p_eq) != pl]
-        for i in range(n):
-            ki = out_k[i]
-            fki = final_k[i]
-            bad.append(z3.And(z3.ULT(i, pl), pivot < ki))
-            bad.append(z3.And(z3.UGE(i, pl), z3.Not(pivot < ki)))
-            bad.append(z3.And(z3.ULT(i, p_lt), z3.Not(fki < pivot)))
-            bad.append(z3.And(z3.UGE(i, p_lt), z3.ULT(i, pl), fki != pivot))
-            bad.append(z3.And(z3.UGE(i, pl), z3.Not(pivot < fki)))
-            bad.append(z3.Not(z3.Or([final_id[pos] == i for pos in range(n)])))
+        def le(a, b):
+            return z3.Or(a[0] < b[0], z3.And(a[0] == b[0], a[1] <= b[1]))
 
-        for i in range(n):
-            for j in range(i + 1, n):
-                idi = final_id[i]
-                idj = final_id[j]
-                same_region = z3.Or(
-                    z3.ULT(j, p_lt),
-                    z3.And(z3.UGE(i, p_lt), z3.ULT(j, pl)),
-                    z3.UGE(i, pl),
-                )
-                bad.append(z3.And(same_region, z3.UGE(idi, idj)))
-
-        s.add(z3.Or(bad))
-        check_unsat(s, f"fluxsort_partition_n{n}")
-    print("[Z3-PROOF] fluxsort() branchless partition + equal-peel (N=1..4): bounds + pred + perm + stability: UNSAT (PROVED).")
+        pick_l = kl <= kr if forward else kr < kl
+        chosen = (z3.If(pick_l, kl, kr), z3.If(pick_l, il, ir))
+        for head in (head_l, head_r):
+            relation = le(head, witness) if forward else le(witness, head)
+            result = le(chosen, witness) if forward else le(witness, chosen)
+            prove(f"merge {label}: selected record is extremal among remaining records",
+                  [il < ir, relation], result)
+    print("[Z3] merge: arbitrary-run bounds, no clobber, consumption and stable head selection UNSAT")
 
 
 def prove_branchless_merge():
-    # Prove both n1 <= n2 forward merge and n1 > n2 backward merge for n1+n2 <= 5.
-    for n1 in range(1, 5):
-        for n2 in range(1, 6 - n1):
-            n = n1 + n2
-            s = z3.Solver()
-            lk = [z3.BitVec(f"lk_{i}", 16) for i in range(n1)]
-            rk = [z3.BitVec(f"rk_{j}", 16) for j in range(n2)]
-            for i in range(n1 - 1):
-                s.add(lk[i] <= lk[i + 1])
-            for j in range(n2 - 1):
-                s.add(rk[j] <= rk[j + 1])
-
-            lid = [z3.BitVecVal(i, 8) for i in range(n1)]
-            rid = [z3.BitVecVal(n1 + j, 8) for j in range(n2)]
-            out_k = [z3.BitVecVal(0, 16) for _ in range(n)]
-            out_id = [z3.BitVecVal(0, 8) for _ in range(n)]
-
+    prove_merge_geometry()
+    for n in range(2, 7):
+        for n1 in range(1, n):
+            n2 = n - n1
+            inputs = tagged([z3.BitVec(f"k_{i}", 4) for i in range(n)])
+            assumptions = [key(inputs[i]) <= key(inputs[i + 1])
+                           for i in range(n - 1) if i + 1 != n1]
+            # Account for the guard in _merge (empty runs are trivial).
+            merge_needed = key(inputs[n1]) < key(inputs[n1 - 1])
+            arr = list(inputs)
+            ok = []
             if n1 <= n2:
-                il = z3.BitVecVal(0, 8)
-                ir = z3.BitVecVal(0, 8)
-                for idst in range(n):
-                    both = z3.And(z3.ULT(il, n1), z3.ULT(ir, n2))
-                    vlk = list_read(lk, il, z3.BitVecVal(0, 16))
-                    vlid = list_read(lid, il, z3.BitVecVal(0, 8))
-                    vrk = list_read(rk, ir, z3.BitVecVal(0, 16))
-                    vrid = list_read(rid, ir, z3.BitVecVal(0, 8))
-                    take_r = z3.If(both, vrk < vlk, z3.UGE(il, n1))
-                    out_k[idst] = z3.If(take_r, vrk, vlk)
-                    out_id[idst] = z3.If(take_r, vrid, vlid)
-                    il = z3.If(take_r, il, il + 1)
-                    ir = z3.If(take_r, ir + 1, ir)
+                scratch = arr[:n1]
+                pl, pr, dst = count(0), count(n1), count(0)
+                for _ in range(n):
+                    active = z3.And(merge_needed, z3.ULT(pl, n1), z3.ULT(pr, n))
+                    vl = list_read(scratch, pl)
+                    vr = list_read(arr, pr)
+                    take_r = key(vr) < key(vl)
+                    ok.append(z3.Implies(active, z3.ULT(dst, pr)))
+                    arr = list_write(arr, dst, z3.If(take_r, vr, vl), active)
+                    pl = z3.If(z3.And(active, z3.Not(take_r)), pl + 1, pl)
+                    pr = z3.If(z3.And(active, take_r), pr + 1, pr)
+                    dst = z3.If(active, dst + 1, dst)
+                for j in range(n1):
+                    active = z3.And(merge_needed, z3.UGE(j, pl))
+                    idx = dst + (count(j) - pl)
+                    ok.append(z3.Implies(active, z3.ULT(idx, n)))
+                    arr = list_write(arr, idx, scratch[j], active)
             else:
-                il = z3.BitVecVal(n1, 8)
-                ir = z3.BitVecVal(n2, 8)
-                for idst in range(n - 1, -1, -1):
-                    both = z3.And(z3.UGT(il, 0), z3.UGT(ir, 0))
-                    vlk = list_read(lk, il - 1, z3.BitVecVal(0, 16))
-                    vlid = list_read(lid, il - 1, z3.BitVecVal(0, 8))
-                    vrk = list_read(rk, ir - 1, z3.BitVecVal(0, 16))
-                    vrid = list_read(rid, ir - 1, z3.BitVecVal(0, 8))
-                    take_l = z3.If(both, vrk < vlk, z3.UGT(il, 0))
-                    out_k[idst] = z3.If(take_l, vlk, vrk)
-                    out_id[idst] = z3.If(take_l, vlid, vrid)
-                    il = z3.If(take_l, il - 1, il)
-                    ir = z3.If(take_l, ir, ir - 1)
+                scratch = arr[n1:]
+                il, ir, dst = count(n1), count(n2), count(n)
+                for _ in range(n):
+                    active = z3.And(merge_needed, il != 0, ir != 0)
+                    vl = list_read(arr, il - 1)
+                    vr = list_read(scratch, ir - 1)
+                    take_l = key(vr) < key(vl)
+                    ok.append(z3.Implies(active, z3.And(z3.ULT(dst - 1, n), z3.UGT(dst - 1, il - 1))))
+                    arr = list_write(arr, dst - 1, z3.If(take_l, vl, vr), active)
+                    il = z3.If(z3.And(active, take_l), il - 1, il)
+                    ir = z3.If(z3.And(active, z3.Not(take_l)), ir - 1, ir)
+                    dst = z3.If(active, dst - 1, dst)
+                for j in range(n2):
+                    arr = list_write(arr, count(j), scratch[j], z3.And(merge_needed, z3.ULT(j, ir)))
+            ok.extend(key(arr[i]) <= key(arr[i + 1]) for i in range(n - 1))
+            ok.extend(stable_records(inputs, arr, lambda i, j: key(arr[i]) == key(arr[j])))
+            prove(f"merge exact tagged replay {n1}+{n2}", assumptions, z3.And(ok))
+    print("[Z3] merge: exact tagged replay n1+n2<=6, bounds, sortedness, permutation and stability UNSAT")
 
-            bad = []
-            for i in range(n - 1):
-                bad.append(z3.Not(out_k[i] <= out_k[i + 1]))
-                bad.append(z3.And(out_k[i] == out_k[i + 1], z3.UGT(out_id[i], out_id[i + 1])))
-            for orig in range(n):
-                bad.append(z3.Not(z3.Or([out_id[pos] == orig for pos in range(n)])))
 
-            s.add(z3.Or(bad))
-            check_unsat(s, f"merge_{n1}_{n2}")
-    print("[Z3-PROOF] merge() forward & backward branchless stable merge (n1+n2<=5): UNSAT (PROVED).")
+def prove_inplace_cuts():
+    n, lo, hi, x, middle, k = z3.Ints("n lo hi x middle k")
+    m = lo + (hi - lo) / 2
+    for upper in (False, True):
+        def left_of_cut(item):
+            return item <= k if upper else item < k
+
+        goes_right = left_of_cut(middle)
+        nlo = z3.If(goes_right, m + 1, lo)
+        nhi = z3.If(goes_right, hi, m)
+        name = "upper" if upper else "lower"
+        base = [0 <= lo, lo < hi, hi <= n]
+        prove(f"in-place merge {name}_bound: read valid, interval shrinks", base,
+              z3.And(lo <= m, m < hi, lo <= nlo, nlo <= nhi, nhi <= hi,
+                     nhi - nlo < hi - lo))
+        j = z3.Int("j")
+        prove(f"in-place merge {name}_bound: classify newly excluded keys",
+              [*base, lo <= j, j < hi,
+               z3.Implies(j <= m, x <= middle), z3.Implies(j >= m, x >= middle)],
+              z3.And(z3.Implies(j < nlo, left_of_cut(x)),
+                     z3.Implies(j >= nhi, z3.Not(left_of_cut(x)))))
+
+    n1, n2, m1, m2 = z3.Ints("n1 n2 m1 m2")
+    # The long-side split is interior (>24 combined, both nonempty).
+    # The other cut can be either endpoint. Check actual two pieces remain
+    # in the old range and both are strictly smaller than the parent.
+    a = n1 - m1
+    b = m2
+    common = [n1 > 0, n2 > 0, n1 + n2 > 24, 0 <= m1, m1 <= n1, 0 <= m2, m2 <= n2]
+    for first in (True, False):
+        split = [n1 >= n2, m1 == n1 / 2] if first else [n1 < n2, m2 == n2 / 2]
+        prove(f"in-place merge: rotation and smaller subranges {'left' if first else 'right'} split",
+              [*common, *split],
+              z3.And(0 <= m1, m1 + a + b <= n1 + n2,
+                     0 < m1 + m2, m1 + m2 < n1 + n2,
+                     0 < n1 + n2 - m1 - m2, n1 + n2 - m1 - m2 < n1 + n2))
+    i = z3.Int("i")
+    after_separate_reversals = z3.If(i < a, a - 1 - i, a + (a + b - 1 - i))
+    after_combined_reverse = a + b - 1 - after_separate_reversals
+    prove("in-place merge: three reversals rotate whole records and preserve both run orders",
+          [a > 0, b > 0, 0 <= i, i < a + b],
+          z3.And(0 <= after_combined_reverse, after_combined_reverse < a + b,
+                 after_combined_reverse == z3.If(i < a, i + b, i - a)))
+    # The lower-bound right prefix must be strictly below the left suffix;
+    # the upper-bound left prefix includes equals. This verifies the tie
+    # direction for arbitrary witnesses from the two new subproblems.
+    l0, l1, r0, r1 = z3.Ints("l0 l1 r0 r1")
+    prove("in-place merge: lower-bound cuts separate records stably",
+          [l0 <= k, k <= l1, r0 < k, k <= r1], z3.And(l0 <= r1, r0 < l1))
+    prove("in-place merge: upper-bound cuts separate records stably",
+          [l0 <= k, k < l1, r0 <= k, k <= r1], z3.And(l0 <= r1, r0 < l1))
+    print("[Z3] in-place merge: binary-search, rotation, shrink and stable cut obligations UNSAT")
 
 
 def main():
+    check_source_models()
     prove_node_power()
     prove_small_networks()
     prove_med3()
     prove_fluxsort_partition()
     prove_branchless_merge()
-    print("[Z3-PROOF] ALL 5 SMT PROOFS PASSED (0 axioms, 0 counterexamples).")
+    prove_inplace_cuts()
+    print(f"[Z3] {checks} obligations UNSAT (transition models; see docs/air-sort-validation.md)")
 
 
 if __name__ == "__main__":
