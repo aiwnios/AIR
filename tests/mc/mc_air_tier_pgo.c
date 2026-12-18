@@ -360,7 +360,8 @@ static void test_live_concurrent_tier_and_pgo(void) {
     assert(st[k].promote_count == 2u);
     const AirPgoHints *h = air_tier_entry_pgo_hints(tes[k]);
     assert(h != NULL && h->nb == 4 && h->block_counts[0] > 0);
-    assert(air_pgo_profile_find(&prof, names[k], 4) != NULL);
+    uint64_t found_counts[4] = {0};
+    assert(air_pgo_profile_find(&prof, names[k], 4, found_counts) == 1 && found_counts[0] > 0);
     air_tier_entry_free(tes[k]);
     assert(st[k].alloc_count == st[k].free_count);
   }
@@ -435,9 +436,11 @@ static void test_concurrent_pgo_profile_ops(void) {
   air_pgo_profile_init(&loaded);
   assert(air_pgo_profile_load(&loaded, path) == 1);
   assert(loaded.count >= 1u);
-  const uint16_t *bp = NULL;
-  const uint64_t *got = air_pgo_profile_find_ex(&loaded, "pgo_seed", 0x1111ULL, 4, &bp);
-  assert(got != NULL && got[0] >= 1u && bp != NULL);
+  uint64_t got[4] = {0};
+  uint16_t bp[4] = {0};
+  int has_bp = 0;
+  assert(air_pgo_profile_find_ex(&loaded, "pgo_seed", 0x1111ULL, 4, got, bp, &has_bp) == 1);
+  assert(got[0] >= 1u && has_bp == 1);
 
   air_pgo_profile_free(&loaded);
   air_pgo_profile_free(&prof);

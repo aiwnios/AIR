@@ -48,11 +48,11 @@ sha256_file() {
 
 ensure_tlc_jar() {
   mkdir -p "$TOOLS_DIR" "$(dirname "$TLC_JAR")"
-  if [[ -f "$TLC_JAR" ]]; then
+  if [[ -f "$TLC_JAR" && "${TLA2TOOLS_SKIP_SHA256:-0}" != "1" ]]; then
     local got
     got="$(sha256_file "$TLC_JAR")"
-    if [[ -z "${TLA2TOOLS_JAR:-}" && "$got" != "$TLA2TOOLS_SHA256" ]]; then
-      echo "[air-mc] Cached $TLC_JAR SHA-256 mismatch ($got != $TLA2TOOLS_SHA256); re-downloading..." >&2
+    if [[ "$got" != "$TLA2TOOLS_SHA256" ]]; then
+      echo "[air-mc] Cached $TLC_JAR SHA-256 mismatch ($got != $TLA2TOOLS_SHA256); re-downloading pinned v1.8.0..." >&2
       rm -f "$TLC_JAR"
     fi
   fi
@@ -161,6 +161,9 @@ if (( ! REAL_ONLY )); then
 
   if python3 -c 'import z3' >/dev/null 2>&1; then
     python3 -u "$AIR_ROOT/tests/mc/verify_sort_z3.py"
+  elif [[ "${CI:-}" == "true" || "${AIR_REQUIRE_Z3:-0}" == "1" ]]; then
+    echo "[ERROR] python3 z3 module is required in CI / AIR_REQUIRE_Z3=1 mode." >&2
+    overall_fail=1
   else
     echo "[WARN] python3 z3 module not installed; skipping Z3 SMT proofs."
   fi

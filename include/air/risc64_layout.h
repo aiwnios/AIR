@@ -2168,6 +2168,7 @@ static int risc_emit_blocks(RiscLayout *l, int frameless, int keep_value_offsets
         risc_relative(s, l->tmp, 1);
       break;
     case AIR_TRAP: risc_trap(s); break;
+    case AIR_EXIT_COUNT: break;
     }
   }
   return !s->failed;
