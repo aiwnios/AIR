@@ -1531,10 +1531,13 @@ static void x64_switch_cmp(X64Stream *s, unsigned sel, unsigned tmp, uint64_t im
 static void x64_switch_index(X64Stream *s, unsigned index, unsigned sel,
                              unsigned tmp, uint64_t first);
 
+/* Emit a balanced comparison tree for x86-64 switch dispatch. Single-key
+ * pivots reuse the equality flag from the ordering compare before branching
+ * left, and the leftmost leaf elides the trailing jump when falling through. */
 static int x64_switch_tree(X64Stream *s, unsigned sel, unsigned tmp, unsigned idx,
                            const AirSwitchCase *c, unsigned n, unsigned dft,
-                           const unsigned *offs) {
-  if (!x64_ensure(s, 96)) return 0;
+                           unsigned next, const unsigned *offs) {
+  if (!x64_ensure(s, 160)) return 0;
   if (n <= 3) {
     for (unsigned j = 0; j < n; j++) {
       unsigned cc = 4;
@@ -1548,15 +1551,23 @@ static int x64_switch_tree(X64Stream *s, unsigned sel, unsigned tmp, unsigned id
       unsigned site = x64_jcc_rel32(s, cc);
       if (offs && !x64_switch_rel32(s, site, offs[c[j].block])) return 0;
     }
+    if (dft == next) return !s->failed;
     unsigned site = x64_jmp_rel32(s);
     return !offs || x64_switch_rel32(s, site, offs[dft]);
   }
   unsigned mid = n / 2;
   x64_switch_cmp(s, sel, tmp, c[mid].key);
+  if (!c[mid].span) {
+    /* Neither je nor jl alters EFLAGS, so one compare resolves ==, <, and >. */
+    unsigned eq = x64_jcc_rel32(s, 4);
+    if (offs && !x64_switch_rel32(s, eq, offs[c[mid].block])) return 0;
+  }
   unsigned left = x64_jcc_rel32(s, 12); /* signed lt */
-  if (!x64_switch_tree(s, sel, tmp, idx, c + mid, n - mid, dft, offs) ||
+  const AirSwitchCase *rc = c[mid].span ? c + mid : c + mid + 1;
+  unsigned rn = c[mid].span ? n - mid : n - mid - 1;
+  if (!x64_switch_tree(s, sel, tmp, idx, rc, rn, dft, UINT32_MAX, offs) ||
       !x64_switch_rel32(s, left, s->len)) return 0;
-  return x64_switch_tree(s, sel, tmp, idx, c, mid, dft, offs);
+  return x64_switch_tree(s, sel, tmp, idx, c, mid, dft, next, offs);
 }
 
 static void x64_switch_index(X64Stream *s, unsigned index, unsigned sel,
@@ -1650,6 +1661,13 @@ static int x64_emit_switch(X64Stream *s, const AirFunction *f, const AirBlock *b
   unsigned base = l->tmp1, tmp = l->tmp2;
   if (kind != AIR_SWITCH_GENERAL)
     return x64_switch_compact(s, l, x, kind, &compact, dft, next, offs);
+  /* Small switches run faster as direct compare-branch trees on x86-64:
+   * each conditional branch gets an independent BPU entry instead of funneling
+   * cyclic VM/parser cases through one indirect jump-table branch (plus a
+   * .text data load). Keep jump tables for larger switches (> 16 cases). */
+  enum { X64_SWITCH_TREE_MAX_CASES = 16 };
+  if (sw->count <= X64_SWITCH_TREE_MAX_CASES)
+    return x64_switch_tree(s, x, base, tmp, c, sw->count, dft, next, offs);
   if (cluster.count) {
     /* Guard using a separate index to preserve the selector when the
      * allocator loaded a spill into tmp0. In-table misses go to default;
@@ -1664,9 +1682,9 @@ static int x64_emit_switch(X64Stream *s, const AirFunction *f, const AirBlock *b
     unsigned n = 0;
     for (unsigned j = 0; j < cluster.first; j++) outside[n++] = c[j];
     for (unsigned j = cluster.first + cluster.count; j < sw->count; j++) outside[n++] = c[j];
-    return x64_switch_tree(s, x, base, tmp, outside, n, dft, offs);
+    return x64_switch_tree(s, x, base, tmp, outside, n, dft, next, offs);
   }
-  if (!p.span) return x64_switch_tree(s, x, base, tmp, c, sw->count, dft, offs);
+  if (!p.span) return x64_switch_tree(s, x, base, tmp, c, sw->count, dft, next, offs);
   x64_switch_index(s, l->tmp0, x, base, p.first);
   x = l->tmp0;
   if (p.guarded) {

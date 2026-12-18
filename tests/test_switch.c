@@ -306,7 +306,59 @@ static void dense_cluster_with_fringe(void) {
 #endif
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+static void x64_tree_vs_table_threshold(void) {
+  for (unsigned ncases = 16; ncases <= 17; ncases++) {
+    AirValue v[20]={{.op=AIR_ARG,.type=AIR_I64}};
+    AirBlock b[20]={{.start=0,.end=1,.exit=AIR_SWITCH}};
+    AirSwitchCase cases[17];
+    /* Put default in block 1 (immediately after block 0) to exercise
+     * x64_switch_tree fallthrough when dft == next. */
+    v[1]=(AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=99};
+    b[1]=(AirBlock){.start=1,.end=2,.exit=AIR_RET,.result=1};
+    for (unsigned j=0;j<ncases;j++) {
+      unsigned blk=j+2;
+      v[blk]=(AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=(uint64_t)(j+10)};
+      b[blk]=(AirBlock){.start=blk,.end=blk+1,.exit=AIR_RET,.result=blk};
+      cases[j]=(AirSwitchCase){j,blk,0};
+    }
+    uint8_t abi[]={0};
+    AirSwitch sw={0,ncases,1};
+    AirFunction f={.v=v,.nv=ncases+2,.block=b,.nb=ncases+2,.argc=1,.param_f64=abi,
+                   .nswitches=1,.switches=&sw,.switch_cases=cases,.nswitch_cases=ncases};
+    assert(air_valid(&f));
+    for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_X64_WIN64;t++) {
+      AirMachineCode code={0};
+      assert(air_compile_copy(t,&f,&code) && code.size<2048);
+      int has_indirect_jmp=0;
+      for (unsigned i=0;i+2<code.size;i++)
+        if (code.bytes[i]==0x41 && code.bytes[i+1]==0xff && code.bytes[i+2]==0xe2)
+          has_indirect_jmp=1;
+      assert(has_indirect_jmp == (ncases > 16));
+      void *entry=mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+      assert(entry!=MAP_FAILED);
+      memcpy(entry,code.bytes,code.size);
+      assert(mprotect(entry,code.size,PROT_READ|PROT_EXEC)==0);
+      uint64_t (*fn)(uint64_t)=entry;
+      uint64_t random=11;
+      for (unsigned i=0;i<256;i++) {
+        random=random*UINT64_C(6364136223846793005)+1;
+        uint64_t x=i<32 ? (uint64_t)(int64_t)i-8 : random;
+        uint64_t got=t==AIR_TARGET_X64_WIN64 ? call_dispatch_win(entry,x) : fn(x);
+        uint64_t want=(x<ncases) ? (x+10) : 99;
+        assert(got==want);
+      }
+      assert(munmap(entry,code.size)==0);
+      air_machine_code_dispose(&code);
+    }
+  }
+}
+#endif
+
 int main(void) {
+#if defined(__linux__) && defined(__x86_64__)
+  x64_tree_vs_table_threshold();
+#endif
 #if defined(__linux__) && defined(__x86_64__)
   leaf_switch_homes();
 #endif
