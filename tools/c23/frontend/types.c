@@ -1345,6 +1345,10 @@ static void shape(Parser *p,Chain *c,const char **name,bool abstr) {
             if(!n->type->uns && w && w<=128 &&
                ((w>64?hi>>(w-65):lo>>(w-1))&1u))fe_error(n->loc,"array bound is negative");
             if(hi || lo>SIZE_MAX)fe_error(n->loc,"array bound exceeds size_t");
+            /* The GNU zero-length extension applies to explicitly written
+               constant bounds, including adjusted array parameters. A VLA
+               bound, an omitted bound, and [*] never reach this branch. */
+            if(!lo)p_pedantic(p,n->loc,"ISO C forbids zero-size arrays");
             d->count=(size_t)lo;
           }
         }
@@ -1692,6 +1696,10 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
     Tok first=p_peek(p);
     if(p->options&&p->options->gnu&&p_accept(p,";"))continue;
     if(eq(first,"_Static_assert")||eq(first,"static_assert")){p_static_assertion(p);continue;}
+    /* A member declaration has its own __extension__ scope, just like
+       a file- or block-scope declaration. Do not mask the next member. */
+    bool old_extension=p->extension_expression;
+    if(eq(first,"__extension__"))p->extension_expression=true;
     FeAttrs *lead=NULL;
     Type *base=p_typespec_attrs(p,NULL,&lead);
     do {
@@ -1734,6 +1742,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       if(flex && (!eq(p_peek(p),";") || p->pos+1>=p->len || !eq(p->toks[p->pos+1],"}") || k==TY_UNION))fe_error(first.loc,"flexible array member must finish a structure");
     }while(p_accept(p,","));
     p_expect(p,";");
+    p->extension_expression=old_extension;
   }
   /* Promoted names require a recursive search to diagnose ambiguity. */
   if(promoted)free(index);
