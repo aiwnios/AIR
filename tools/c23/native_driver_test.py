@@ -146,6 +146,29 @@ foo 3, %eax
         plan = run("-###", "main.c").stderr
         frontend = Path(compiler).resolve().with_name("airc23-fe")
         assert native_plan_ok(plan, frontend, link), plan
+        # Optimized C keeps its e-graph default; full skips only saturation.
+        # Explicit modes win independently of -O argument order; last mode wins.
+        for flags, mode in [
+            ([], "fast"), (["-O1"], "fast"), (["-O2"], "egraph"), (["-O3"], "egraph"),
+            (["-Os"], "fast"), (["-O2", "-Og"], "fast"),
+            (["--air-schedule=egraph", "-O2"], "egraph"),
+            (["-O2", "--air-schedule=egraph", "--air-schedule=full"], "full"),
+            (["--air-schedule=fast", "-O3"], "fast"),
+        ]:
+            cmd = shlex.split(run("-###", *flags, "-S", "main.c").stderr.decode().strip())
+            assert [v for v in cmd if v.startswith("--air-schedule=")] == ["--air-schedule="+mode]
+        assert b"--air-schedule expects" in run("--air-schedule=bogus", "-S", "main.c", expect=False).stderr
+        # The frontend is also a standalone entry point, not just a driver child.
+        (work/"schedule.c").write_text(
+            "unsigned long f(unsigned long x,unsigned long y,unsigned long z) { "
+            "return (((x+y)+z)+x)+y+(z<<2); }\n")
+        def direct(*flags):
+            return sp.run([str(frontend), *flags, "--emit-air-asm", "schedule.c"],
+                          cwd=work, env=env, check=True, capture_output=True).stdout
+        for level, mode in [("-O1", "fast"), ("-O2", "egraph"), ("-O3", "egraph")]:
+            assert direct(level) == direct(level, "--air-schedule="+mode)
+        assert direct("-O2", "--air-schedule=egraph") != direct("-O2", "--air-schedule=full")
+        assert direct("-O2", "--air-schedule=egraph", "--air-schedule=full") == direct("-O2", "--air-schedule=full")
         # Canaries: tolerate names in directory components, never extra tools,
         # substituted frontends, or an LLVM operand (even at end of line).
         fake = b"'/safe/clang qa/airc23-fe' --emit-air-asm main.c\nas --64 x.s\n/link x.o\n"

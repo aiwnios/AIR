@@ -569,6 +569,20 @@ static void test_egraph_congruence_closure(void) {
   size_t sz_eg = 0;
   int64_t (*fn_eg)(int64_t, int64_t) =
       (int64_t (*)(int64_t, int64_t))compile_x64_exec(&f, AIR_SCHED_MODE_EGRAPH, &sz_eg, NULL);
+  /* Compare the public compile entry with independently selected scheduler
+   * modes. These must differ on this fixture, or the test is vacuous. */
+  size_t sz_full;
+  void *full = compile_x64_exec(&f, AIR_SCHED_MODE_FULL, &sz_full, NULL);
+  AirMachineCode mc = {0};
+  assert(sz_full != sz_eg || memcmp(full, (void *)fn_eg, sz_eg) != 0);
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV, &f, &mc));
+  assert(mc.size == sz_eg && !memcmp(mc.bytes, (void *)fn_eg, mc.size));
+  air_machine_code_dispose(&mc);
+  f.x64_opt_flags = AIR_X64_OPT_NO_EGRAPH;
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV, &f, &mc));
+  assert(mc.size == sz_full && !memcmp(mc.bytes, full, mc.size));
+  air_machine_code_dispose(&mc);
+  assert(munmap(full, sz_full) == 0);
   for (int64_t a = -7; a <= 7; a++) {
     for (int64_t c = -5; c <= 5; c++)
       assert(fn_eg(a, c) == 2 * a * c);

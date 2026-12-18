@@ -44,6 +44,11 @@ Optimization policy in the public driver:
   exclude applicable asm, volatile/atomic, variable-stack, returns-twice,
   `noipa`, debug/unwind and kernel cases. Each pass can be disabled
   independently using `--no-air-global-ssa` or `--no-air-licm`.
+- Native x86-64 C retains e-graph rewriting and full bidirectional
+  scheduling at `-O2`/`-O3`. Select `--air-schedule=full` to skip
+  only e-graph rewriting, without reducing the scheduling window or
+  disabling bidirectional scheduling. Other levels retain the lighter
+  `fast` default. The embedded AIR library and tier defaults are unchanged.
 - These shared passes are not enabled by default at `-O0`, `-Og`, `-Os` or
   `-Oz`. `-funroll-loops` explicitly enables bounded exact-trip scalar
   specialization at `-O2`/`-O3`; `-fno-unroll-loops` cancels it. The small

@@ -185,8 +185,9 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-fno-omit-frame-pointer")) cir_options.frame_pointer=true;
     else if (pref(a,"--air-schedule=")) {
       const char *mode=a+15;schedule_set=true;
-      if (!strcmp(mode,"fast")) cir_options.egraph=false;
-      else if (!strcmp(mode,"egraph")) cir_options.egraph=true;
+      if (!strcmp(mode,"fast")) cir_options.schedule=CIR_SCHEDULE_FAST;
+      else if (!strcmp(mode,"full")) cir_options.schedule=CIR_SCHEDULE_FULL;
+      else if (!strcmp(mode,"egraph")) cir_options.schedule=CIR_SCHEDULE_EGRAPH;
       else fe_error((SrcLoc){0},"unknown AIR scheduler %s",mode);
     }
     else if (!strcmp(a,"-fsyntax-only")) syntax=true;
@@ -322,7 +323,7 @@ int main(int argc,char **argv) {
   cir_options.shared_ssa=opt_tier>=1&&shared_ssa>=0;
   cir_options.leaf_ssa=opt_tier==1;
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
-  if(!schedule_set)cir_options.egraph=opt_tier>=2;
+  if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
   o.no_sse=cir_options.no_sse;
   if(kernel&&pic)fe_error((SrcLoc){0},"kernel code model does not support PIC or PIE");
   if(kernel_stack8&&(!kernel||!no_red_zone||!cir_options.no_sse||!cir_options.no_x87))

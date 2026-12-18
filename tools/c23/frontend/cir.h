@@ -149,8 +149,10 @@ typedef struct {
 } CirModule;
 
 typedef enum { CIR_PIC, CIR_ABSOLUTE_SMALL, CIR_ABSOLUTE_KERNEL } CirCodeModel;
+typedef enum { CIR_SCHEDULE_FAST, CIR_SCHEDULE_FULL, CIR_SCHEDULE_EGRAPH } CirSchedule;
 typedef struct {
-  bool frame_pointer, egraph, no_sse, no_x87, verbose_asm, kernel_stack8, skip_rax_setup;
+  CirSchedule schedule;
+  bool frame_pointer, no_sse, no_x87, verbose_asm, kernel_stack8, skip_rax_setup;
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg;
   const char *debug_input; /* NULL suppresses DWARF source metadata */

@@ -272,8 +272,8 @@ static void parse(Options *o, const Args *a) {
         else if (prefix(s,"--air-runtime=")) o->runtime=s+14;
         else if (prefix(s,"--air-schedule=")) {
             o->schedule=s+15;
-            if (!eq(o->schedule,"fast") && !eq(o->schedule,"egraph"))
-                error("--air-schedule expects fast or egraph",NULL);
+            if (!eq(o->schedule,"fast") && !eq(o->schedule,"full") && !eq(o->schedule,"egraph"))
+                error("--air-schedule expects fast, full or egraph",NULL);
         } else if (eq(s,"--air-global-ssa") || eq(s,"--no-air-global-ssa"))
             o->shared_ssa=eq(s,"--air-global-ssa")?1:-1;
         else if (eq(s,"--air-c-mem2reg") || eq(s,"--no-air-c-mem2reg"))
@@ -616,7 +616,7 @@ static void help(void) {
          "  -MD, -MMD, -MF, -MT, -MQ, -MP\n"
          "  -L, -l, -Wl,..., -Xlinker, -shared, -static, -pthread\n"
          "  --air-fe=PATH, --air-as=PATH, --air-linker=PATH, --air-runtime=PATH\n"
-         "  --air-schedule=fast|egraph\n"
+         "  --air-schedule=fast|full|egraph   E-graph at -O2/-O3; full skips e-graph rewrites\n"
          "  --air-global-ssa / --no-air-global-ssa   Small leaves at -O1, guarded at -O2/-O3\n"
          "  --air-licm / --no-air-licm               Guarded pure loop hoisting at -O2/-O3\n\n"
          "Linux x86-64 SysV. Links use GNU binutils and the system GCC link driver.");

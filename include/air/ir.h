@@ -224,7 +224,13 @@ static inline unsigned air_cmp_chunk(unsigned chunk, unsigned size, unsigned wid
 struct AirE2kStats;
 struct AirE2kBlockMap;
 
-enum { AIR_X64_OPT_VIRTUAL_SSA = 1u, AIR_X64_OPT_VIRTUAL_LICM = 2u, AIR_X64_OPT_PRIVATE_SCALE_LICM = 4u };
+enum {
+  AIR_X64_OPT_VIRTUAL_SSA = 1u, AIR_X64_OPT_VIRTUAL_LICM = 2u,
+  AIR_X64_OPT_PRIVATE_SCALE_LICM = 4u,
+  /* AOT: keep full bidirectional scheduling but skip e-graph rewriting.
+   * Zero retains the existing AOT and JIT defaults for library callers. */
+  AIR_X64_OPT_NO_EGRAPH = 8u
+};
 typedef struct {
   unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;
 } AirX64OptStats;

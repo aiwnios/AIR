@@ -1006,7 +1006,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.f.x64_no_sse=options->no_sse;s.f.x64_no_x87=options->no_x87;
       s.f.x64_realign_rsp=options->kernel_stack8;
       s.f.x64_skip_rax_setup=options->skip_rax_setup;
-      s.f.is_aot=options->egraph; /* AIR selects its optimizing scheduler. */
+      s.f.is_aot=options->schedule!=CIR_SCHEDULE_FAST;
+      if(options->schedule==CIR_SCHEDULE_FULL)s.f.x64_opt_flags|=AIR_X64_OPT_NO_EGRAPH;
       /* Reserve a word to keep RBP materialized even for a trivial leaf. */
       if(options->frame_pointer)s.f.extra_frame=8;
     }
