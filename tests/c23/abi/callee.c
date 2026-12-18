@@ -1,0 +1,76 @@
+#include "abi.h"
+#if CASE == 1
+struct mixed go(struct mixed v, int k) { v.d += k; v.i -= k; return v; }
+#elif CASE == 2
+struct large go(struct large v, long k, struct large w) {
+  return (struct large){{v.a[2]+w.a[1], w.a[0]-v.a[1], v.a[0]+k+w.a[2]}};
+}
+#elif CASE == 3
+#include <stdarg.h>
+double go(unsigned n, ...) {
+  va_list ap; va_start(ap, n);
+  double result=0;
+  for(unsigned i=0;i<n;++i) {
+    int a=va_arg(ap,int); double b=va_arg(ap,double); result+=(i+1)*(a+b);
+  }
+  va_end(ap); return result;
+}
+#elif CASE == 4
+double go(int a,int b,int c,int d,int e,int f,int g,int h,double i,double j,double k,double l,double m,double n,double o,double p,double q,double r) {
+  return a-b+c-d+e-f+g-h+i-j+k-l+m-n+o-p+q-r;
+}
+#elif CASE == 5
+signed char go(signed char a, unsigned short b, _Bool c) { return a == -112 && b == 65000 && c ? -99 : 43; }
+#elif CASE == 6
+double go(func cb, int n) { return cb(n, 2.5) + cb(n+1, 0.25); }
+#elif CASE == 7
+_Thread_local int tls_var=11;
+int *go(int d) { tls_var+=d; return &tls_var; }
+#elif CASE == 8
+bigbits go(bigbits a, unsigned n) { return (a << n) ^ (a >> (67-n)); }
+#elif CASE == 9
+long double go(long double a,long double b) { return a-b; }
+#elif CASE == 10
+struct sse_pair go(union word w,struct sse_pair s) { return (struct sse_pair){s.d+w.u,s.c,s.b,s.a}; }
+#elif CASE == 11
+long go(cb9 cb,long a,long b,long c,long d,long e,long f,long g,long h,long i) {
+  return cb(i,h,g,f,e,d,c,b,a)+2*cb(a,b,c,d,e,f,g,h,i);
+}
+#elif CASE >= 12 && CASE <= 15
+#include <stdarg.h>
+#if CASE == 12
+long go(long a,long b,long c,long d,long e,long mark,...) {
+  long fixed=a+2*b+3*c+4*d+5*e+6*mark;
+#elif CASE == 13
+long go(long a,long b,long c,long d,long e,long f,long g,long h,long mark,...) {
+  long fixed=a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+9*mark;
+#elif CASE == 14
+long go(double a,double b,double c,double d,double e,double f,double g,double h,
+        double i,long mark,...) {
+  long fixed=(long)a+2*(long)b+3*(long)c+4*(long)d+5*(long)e+6*(long)f+7*(long)g+8*(long)h+9*(long)i+10*mark;
+#else
+long go(long a,double b,long c,double d,long e,double f,long g,double h,long i,double j,
+        long k,double l,long m,double n,long o,double p,long q,double r,long s,double mark,...) {
+  long fixed=a+2*(long)b+3*c+4*(long)d+5*e+6*(long)f+7*g+8*(long)h+9*i+10*(long)j+11*k+12*(long)l+
+             13*m+14*(long)n+15*o+16*(long)p+17*q+18*(long)r+19*s+20*(long)mark;
+#endif
+  va_list ap; va_start(ap, mark);
+  long x=va_arg(ap,long), y=va_arg(ap,long);
+  va_list copy; va_copy(copy,ap);
+  long z=va_arg(copy,long), z2=va_arg(ap,long);
+#if CASE >= 14
+  double last=va_arg(ap,double); if(last!=11.25) return -1;
+#endif
+  va_end(copy); va_end(ap);
+  return fixed+2*x+3*y+4*z+5*z2;
+}
+#elif CASE == 16
+#include <stdarg.h>
+struct result go(float a,float b,float c,float d,float e,float f,float g,
+                 float h,float last,...) {
+  va_list ap; va_start(ap);
+  double tail=va_arg(ap,double); int k=va_arg(ap,int);
+  va_end(ap);
+  return (struct result){a+b+c+d+e+f+g+h,last,tail+k};
+}
+#endif

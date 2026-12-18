@@ -1,0 +1,92 @@
+# Independent C frontend: unchanged project gates (Linux/x86-64)
+
+These are *compiler-under-test* runs of the original AIR frontend. They do not
+use an external C frontend. A passing stock GCC control does not
+count as an AIR success.
+
+Use a frozen AIR revision, not a driver importing Python modules from an active
+working tree. The following build uses the host C compiler to build **the AIR
+toolchain itself**, never to compile project target sources:
+
+```sh
+export AIR_SRC=$PWD
+export TMPWORK=$(mktemp -d)
+REV=$(git -C "$AIR_SRC" rev-parse HEAD)
+printf '%s\n' "$REV" > "$TMPWORK/revision"
+mkdir "$TMPWORK/src"
+git -C "$AIR_SRC" archive "$REV" | tar -xf - -C "$TMPWORK/src"
+cmake -S "$TMPWORK/src" -B "$TMPWORK/build" -DAIR_BUILD_C23=ON \
+  -DAIR_BUILD_TOOLS=ON -DAIR_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build "$TMPWORK/build" --target aircc -j4
+CC_AIR=$TMPWORK/build/aircc
+GATE=$AIR_SRC/tests/c23/realbuild/clean_project_gate.py
+```
+
+Supply local Git repositories containing the pinned commits; the harness
+exports exactly that tree by `git archive`. No network or edits to the project
+source are required. Each invocation needs its own **new** output directory.
+The Linux archive plus build uses approximately 2 GB on disk per run.
+Use Python ≥3.11, CMake, GCC, GNU binutils, strace, Linux kernel build
+prerequisites and `qemu-system-x86_64` (TCG works without `/dev/kvm`).
+
+```sh
+python3 "$GATE" tinycc --repo /path/to/tinycc --baseline --out "$TMPWORK/tcc-gcc"
+python3 "$GATE" tinycc --repo /path/to/tinycc --cc "$CC_AIR" --out "$TMPWORK/tcc-air"
+python3 "$GATE" linux --repo /path/to/linux --baseline --out "$TMPWORK/linux-gcc"
+python3 "$GATE" linux --repo /path/to/linux --cc "$CC_AIR" \
+  --cc-arg=-fgnuc-version=5.1.0 --out "$TMPWORK/linux-air"
+```
+
+TinyCC `79ba990875c3c316f8cd06672896063e38f40887`: runs upstream configure,
+`make ONE_SOURCE=no`, verifies the actual native executable's objects plus all
+`libtcc.a` members came from successful compiler invocations, then `make test`.
+The latter runs the *resulting TinyCC compiler*; that is the program being tested,
+not a fallback compiler. The configure script is called by relative path to avoid
+TinyCC's own backtrace tests truncating long absolute fixture names.
+
+Linux `adc218676eef25575469234709c2d87185ca223a` (v6.12): `tinyconfig`, x86-64
+with serial console, native ELF execution and initramfs, then `olddefconfig`
+and `bzImage`. Both arms pin a GNU11 fallback standard because 6.12's x86 boot
+decompressor has no explicit dialect and modern GCC otherwise defaults to GNU23.
+In candidate mode, the explicit GCC compatibility option enables Kconfig's
+preprocessor version probes; it does not substitute GCC for AIR. Kbuild HOSTCC
+may compile host generators. Target C compiler receipts must match Kbuild's
+`.cmd` files, with separate accounting for recognized host tools and no borrowed
+target `.o` files. QEMU must boot the generated image and run the test init as
+PID 1. Seeing `Linux version` or even `Run /init` is not a pass; the init must
+check `getpid()` and write its exact marker to the serial console.
+
+`build.log`, `report.json`, `invocations/*.json`, `traces/*` and (on a kernel
+boot) `boot.log` capture the stage reached, compiler flags, output, subprocess
+provenance and artifact digests. Candidate `strace` covers compiler children
+and successful file opens. External C compilation, Clang, cc1, chibicc, `llvm2air`, `.ll`, `.bc`,
+LLVM library loads and legacy external `airc` codegen disqualify a candidate.
+The expected sequence is `airc23-fe --emit-air-asm -o file.s` (AST → own typed
+CIR → in-process AIR C API), followed by GNU as consuming **that same** file.s.
+GNU ld links the objects. A hosted GCC driver may supply CRT search paths only
+for a strictly object-only link, and GNU ld must appear in that trace.
+Reports from the earlier LLVM-IR transport are not results for this direct gate.
+These are toolchain/provenance checks, not a sandbox against malicious compilers.
+
+### Self-built compiler and 64-bit PVH boot
+
+Use `--bootstrap-proof /path/to/self-host/report.json` to require matching
+fixed-point stage 3 native driver and frontend hashes. The wrapper takes its
+bundled headers from the proved source export, clears other toolchain overrides,
+and verifies the executed driver and frontend receipts during the actual build.
+
+```sh
+python3 "$GATE" linux --linux-boot=pvh --repo /path/to/linux --baseline \
+  --out /tmp/air-linux-pvh-gcc
+python3 "$GATE" linux --linux-boot=pvh --repo /path/to/linux \
+  --cc /path/to/self-host/stage3/aircc \
+  --bootstrap-proof /path/to/self-host/report.json \
+  --cc-arg=-fgnuc-version=5.1.0 --out /tmp/air-linux-pvh
+```
+
+This selects `CONFIG_HYPERVISOR_GUEST=y` and `CONFIG_PVH=y`, builds the
+upstream x86-64 `vmlinux` ELF, checks provenance for its PVH target object as
+well as core kernel objects, and boots the ELF under QEMU to the same PID 1
+oracle as above. It is an alternative boot protocol, not legacy `bzImage`
+coverage. In particular it excludes the latter's 20 real-mode i386 C setup
+translation units. Neither gate accepts GCC-built target objects.
