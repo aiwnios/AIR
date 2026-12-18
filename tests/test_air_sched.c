@@ -1313,6 +1313,98 @@ static void test_dense_select_operand_windows(void) {
   printf("dense scheduler windows: %u exact permutations, %u reordered\n", tested,moved);
 }
 
+/* A hot block starting at a nonzero global index. Its tail includes operands
+ * from both its own window and the earlier window. These mixed ranges cover
+ * Apter, CSR, and legitimately unscheduled short tails in the same function. */
+static void test_split_window_remap(void) {
+  enum { BASE = 3, CAP = BASE + 256 + 65 };
+  static const unsigned tails[] = {0, 1, 2, 3, 4, 63, 64, 65};
+  static const uint64_t inputs[][3] = {
+    {0, 19, 0}, {1, 0, UINT64_MAX}, {0, UINT64_MAX, 19}, {2, 5, 37}
+  };
+  uint8_t param_f64[3] = {0};
+  uint32_t counts[2] = {100, 100};
+  AirSchedTarget target = air_sched_target_default(AIR_TARGET_X64_SYSV);
+  target.gpr_limit = 1; /* Do not skip short, cheap FAST windows for low pressure. */
+  unsigned tested = 0, reordered = 0;
+  for (int mode = AIR_SCHED_MODE_FAST; mode <= AIR_SCHED_MODE_FULL; ++mode) {
+    unsigned width = mode == AIR_SCHED_MODE_FAST ? 128 : 256;
+    for (unsigned s = 0; s < AIR_ARRAY_COUNT(tails); ++s) {
+      unsigned tail = tails[s], n = width + tail;
+      for (unsigned seed = 0; seed < 4; ++seed) {
+        AirValue src[CAP] = {0}, work[CAP], local[CAP];
+        for (unsigned i = 0; i < BASE; ++i)
+          src[i] = (AirValue){.op=AIR_IMM, .type=AIR_U64, .imm=i};
+        fill_select_window(local, n, seed);
+        for (unsigned i = width; i < n; ++i) {
+          local[i].a = width - 1;
+          local[i].b = i - 1;
+          local[i].c = (i * 13 + seed * 23) % (width - 1);
+        }
+        for (unsigned i = 0; i < n; ++i) {
+          AirValue v = local[i];
+          if (v.op == AIR_SELECT) {
+            v.a += BASE; v.b += BASE; v.c += BASE;
+          }
+          src[BASE + i] = v;
+        }
+        memcpy(work, src, (BASE + n) * sizeof *work);
+        AirBlock blocks[2] = {
+          {.start=0, .end=BASE, .exit=AIR_JMP, .target=1},
+          {.start=BASE, .end=BASE+n, .exit=AIR_RET, .result=BASE+n-1}
+        };
+        AirFunction f = {.v=work,.nv=BASE+n,.vcap=CAP,.block=blocks,.nb=2,.bcap=2,
+          .argc=3,.param_f64=param_f64,.is_aot=1,.block_counts=counts};
+        AirSchedStats stats;
+        assert(air_valid(&f));
+        assert(air_schedule_with_target(&f,NULL,&target,(AirSchedMode)mode,&stats));
+        assert(air_valid(&f) && f.nv == BASE+n);
+        assert(stats.apter64_regions == (tail >= 4 && tail <= 64));
+        assert(stats.csr_regions == 1u + (tail == 65));
+        assert(blocks[0].target == 1 && blocks[1].start == BASE && blocks[1].end == BASE+n);
+        assert(work[blocks[1].result].line == (int)n);
+        unsigned seen[CAP] = {0};
+        for (unsigned i = 0; i < n; ++i) {
+          AirValue v = work[BASE+i];
+          unsigned old = (unsigned)v.line - 1u;
+          assert(old < n && seen[old]++ == 0);
+          /* Reordering stays within each window. Tails shorter than four
+             cannot run the scheduler, but their earlier inputs must remap. */
+          assert((old < width) == (i < width));
+          if (i >= width && tail < 4) assert(old == i);
+          AirValue before = src[BASE+old];
+          assert(v.op == before.op && v.type == before.type);
+          if (v.op == AIR_ARG) {
+            assert(v.imm == before.imm);
+          } else {
+            assert(v.a >= BASE && v.a < BASE+i && work[v.a].line == src[before.a].line);
+            assert(v.b >= BASE && v.b < BASE+i && work[v.b].line == src[before.b].line);
+            assert(v.c >= BASE && v.c < BASE+i && work[v.c].line == src[before.c].line);
+            v.a -= BASE; v.b -= BASE; v.c -= BASE;
+          }
+          local[i] = v;
+        }
+        for (unsigned q = 0; q < AIR_ARRAY_COUNT(inputs); ++q) {
+          uint64_t want[CAP], got[CAP];
+          /* Evaluate the original graph without any scheduled ordinals. */
+          for (unsigned i = 0; i < n; ++i) {
+            AirValue v = src[BASE+i];
+            want[i] = v.op == AIR_ARG ? inputs[q][v.imm] :
+              (want[v.a-BASE] ? want[v.b-BASE] : want[v.c-BASE]);
+          }
+          eval_select_window(local, n, inputs[q], got);
+          for (unsigned i = 0; i < n; ++i)
+            assert(got[i] == want[(unsigned)local[i].line-1u]);
+        }
+        tested++;
+        reordered += stats.blocks_reordered;
+      }
+    }
+  }
+  assert(tested == 64 && reordered > 0);
+  printf("split scheduler windows: %u exact permutations, %u reordered\n", tested, reordered);
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 static uint64_t push_checksum(uint64_t acc, uint64_t item) {
   return (acc ^ item) * UINT64_C(0x100000001b3);
@@ -1398,6 +1490,7 @@ int main(void) {
   test_apter64_repeated_operand();
   test_csr_repeated_operand();
   test_dense_select_operand_windows();
+  test_split_window_remap();
   test_wide_call_across_window_boundaries();
   test_pressure_reduction_and_parity();
   test_hazards_and_memory_barriers();

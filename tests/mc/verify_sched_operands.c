@@ -5,9 +5,26 @@
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
-#include "../../src/sched.c"
+#include <stdlib.h>
 
-enum { VALS = 170, ARGS = 323 };
+/* Use real allocation except at an explicitly selected growth attempt. */
+static unsigned alloc_to_fail;
+static int reject_alloc(void) {
+  return alloc_to_fail && --alloc_to_fail == 0;
+}
+static void *mc_malloc(size_t n) {
+  return reject_alloc() ? NULL : malloc(n);
+}
+static void *mc_realloc(void *old, size_t n) {
+  return reject_alloc() ? NULL : realloc(old, n);
+}
+#define malloc mc_malloc
+#define realloc mc_realloc
+#include "../../src/sched.c"
+#undef realloc
+#undef malloc
+
+enum { SMALL_VALS = 170, VALS = 270, ARGS = 513 };
 
 static void make_call(AirFunction *f, AirValue *v, AirBlock *b,
                       AirCall *call, AirCallArg *args, uint8_t *abi,
@@ -38,9 +55,59 @@ static unsigned expect_operand(unsigned *out, unsigned n, unsigned id,
   return n;
 }
 
+/* Each forced failure uses valid call IR. Retry the same input without
+ * fault injection, checking first-occurrence order independently. */
+static void check_growth_failures(void) {
+  enum { W = 256, LO = 3, HI = LO + W, ROWS = 5 };
+  AirFunction f;
+  AirValue v[VALS];
+  AirBlock b;
+  AirCall call;
+  AirCallArg args[ARGS];
+  uint8_t abi;
+  SchedOpBuf buf;
+  SchedWinOps cache;
+  make_call(&f,v,&b,&call,args,&abi,W,0);
+  for (unsigned failure = 1; failure <= 3; ++failure) {
+    op_buf_init(&buf);
+    alloc_to_fail = failure;
+    assert(!collect_window_ops(&f,VALS-1,LO,HI,&buf));
+    unsigned prefix = 32u << (failure - 1);
+    assert(alloc_to_fail == 0 && buf.n == prefix && buf.cap == prefix);
+    for (unsigned j = 0; j < prefix; ++j) assert(buf.data[j] == j);
+    assert(collect_window_ops(&f,VALS-1,LO,HI,&buf));
+    assert(buf.n == W && buf.cap >= W);
+    for (unsigned j = 0; j < W; ++j) assert(buf.data[j] == j);
+    op_buf_free(&buf);
+  }
+
+  op_buf_init(&buf);
+  win_ops_init(&cache);
+  for (unsigned row = 0; row < ROWS; ++row) {
+    make_call(&f,v,&b,&call,args,&abi,W,row);
+    assert(collect_window_ops(&f,VALS-1,LO,HI,&buf));
+    assert(buf.n == W);
+    if (row == 2 || row == 4) {
+      alloc_to_fail = 1;
+      assert(!win_ops_record(&cache,row,&buf));
+      assert(alloc_to_fail == 0 && cache.n == row * W && cache.cap == row * W);
+    }
+    assert(win_ops_record(&cache,row,&buf));
+    for (unsigned i = 0; i <= row; ++i) {
+      assert(cache.off[i] == W * i && cache.cnt[i] == W);
+      for (unsigned j = 0; j < W; ++j)
+        assert(cache.data[cache.off[i] + j] == (j+i)%W);
+    }
+  }
+  assert(cache.n == ROWS * W);
+  win_ops_free(&cache);
+  op_buf_free(&buf);
+  puts("scheduler operand buffer: ordinal 255 and five forced growth failures/retries PASS");
+}
+
 int main(void) {
   static const unsigned distincts[] = {29,30,31,32,33,64,96,129,160};
-  static const unsigned windows[][2] = {{0,VALS},{1,96},{2,49},{3,VALS},{65,131}};
+  static const unsigned windows[][2] = {{0,SMALL_VALS},{1,96},{2,49},{3,SMALL_VALS},{65,131}};
   enum { CASES=sizeof distincts / sizeof distincts[0] *
                sizeof windows / sizeof windows[0] * 2u };
   AirFunction f;
@@ -96,5 +163,6 @@ int main(void) {
   assert(cache.data == cache.stack && cache.n == 0 && buf.data == buf.stack && buf.n == 0);
   printf("wide scheduler operand-cache component: %u legal call/window cases, %u packed entries\n",
          row,total);
+  check_growth_failures();
   return 0;
 }
