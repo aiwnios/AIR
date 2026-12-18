@@ -1,0 +1,380 @@
+#include "cir.h"
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+extern void fe_diagnostics(bool quiet,bool werror);
+
+static const char *argument(int argc,char **argv,int *i) {
+  if (*i+1 == argc) fe_error((SrcLoc){0},"%s needs an argument",argv[*i]);
+  return argv[++*i];
+}
+
+static bool pref(const char *s,const char *p) { return !strncmp(s,p,strlen(p)); }
+
+static FILE *output(const char *name) {
+  if (!strcmp(name,"-")) return stdout;
+  FILE *f=fopen(name,"w");
+  if (!f) fe_error((SrcLoc){0},"%s: %s",name,strerror(errno));
+  return f;
+}
+
+static void finish(FILE *f) {
+  if ((f==stdout ? fflush(f) : fclose(f))) fe_error((SrcLoc){0},"output write failed");
+}
+
+static void make_quote(FILE *f,const char *p) {
+  for (;*p;++p) {
+    if (*p==' ' || *p=='\t' || *p=='#' || *p=='\\') fputc('\\',f);
+    if (*p=='$') fputc('$',f);
+    fputc(*p,f);
+  }
+}
+
+static bool dir_prefix(const char *s,const char *dir) {
+  size_t len=strlen(dir);
+  return len && !strncmp(s,dir,len) && (dir[len-1]=='/' || s[len]=='/');
+}
+
+int main(int argc,char **argv) {
+  FeOptions o={.c23=true,.gnu=true,.hosted=true};
+  const char *in=NULL,*out="-",*depout=NULL,*target=NULL;
+  bool end=false,preprocess=false,syntax=false,dep=false,dep_only=false,no_system=false,phony=false;
+  bool standard_dirs=true,is_signed_char=true,asm_source_lines=false,no_line_markers=false;
+  bool signaling_nans=false,optimize_switches=false;
+  bool debug=false,dump_cir=false, kernel=false, pic=true, pie=false, conserve_stack=false, unroll_loops=false, peel_loops=false, trace_tails=false;
+  unsigned pic_level=0, opt_tier=0;
+  int shared_ssa=0,shared_licm=0;
+  bool schedule_set=false;
+  bool kernel_stack8=false,no_red_zone=false,prune_orphan_statics=false;
+  CirOptions cir_options={0};
+  const char *standard="202311L";
+  fe_strpush(&o.defines,"__AIRCC__=1");
+  for (int i=1;i<argc;++i) {
+    const char *a=argv[i];
+    if (end || a[0]!='-' || !a[1]) {
+      if (in) fe_error((SrcLoc){0},"expected exactly one input translation unit");
+      in=a; continue;
+    }
+    if (!strcmp(a,"--")) { end=true; continue; }
+    if (pref(a,"-std=")) {
+      const char *s=a+5;
+      if (!strcmp(s,"iso9899:2024")) s="c23";
+      if (!strcmp(s,"iso9899:1999")) s="c99";
+      o.gnu=pref(s,"gnu"); s+=o.gnu?3:(*s=='c'?1:0);
+      if (!strcmp(s,"2y")) standard="202500L";
+      else if (!strcmp(s,"23") || !strcmp(s,"2x")) standard="202311L";
+      else if (!strcmp(s,"17") || !strcmp(s,"18")) standard="201710L";
+      else if (!strcmp(s,"11") || !strcmp(s,"1x")) standard="201112L";
+      else if (!strcmp(s,"99") || !strcmp(s,"9x")) standard="199901L";
+      else if (!strcmp(s,"89") || !strcmp(s,"90")) standard=NULL;
+      else fe_error((SrcLoc){0},"unsupported dialect: %s",a);
+      o.c2y=standard && !strcmp(standard,"202500L");
+      o.c23=o.c2y || (standard && !strcmp(standard,"202311L"));
+    } else if (!strcmp(a,"-o")) out=argument(argc,argv,&i);
+    else if(!strcmp(a,"-g"))debug=true;
+    else if(!strcmp(a,"-g0"))debug=false;
+    else if (!strcmp(a,"-E")) preprocess=true;
+    else if (!strcmp(a,"--assembler-cpp")) {
+      o.assembler_cpp=true;
+      fe_strpush(&o.defines,"__ASSEMBLER__=1");
+    }
+    else if (!strcmp(a,"--assembler-i386")) o.assembler_i386=true;
+    else if (!strcmp(a,"--assembler-tune-i386")) o.assembler_tune_i386=true;
+    else if (!strcmp(a,"--assembler-source-lines")) asm_source_lines=true;
+    else if (!strcmp(a,"-C")) o.keep_comments=true;
+    else if (!strcmp(a,"-dM")) o.dump_macros=true;
+    else if (!strcmp(a,"-fasm")) o.asm_words=1;
+    else if (!strcmp(a,"-fno-asm")) o.asm_words=-1;
+    else if (!strcmp(a,"-fgnu89-inline")) o.gnu89_inline=1;
+    else if (!strcmp(a,"-fno-gnu89-inline")) o.gnu89_inline=-1;
+    else if (!strcmp(a,"-fshort-wchar")) o.short_wchar=true;
+    else if (!strcmp(a,"-fno-short-wchar")) o.short_wchar=false;
+    else if (!strcmp(a,"-fshort-enums")) o.short_enums=true;
+    else if (!strcmp(a,"-fno-short-enums")) o.short_enums=false;
+    else if (!strcmp(a,"-funsigned-bitfields") || !strcmp(a,"-fno-signed-bitfields")) o.unsigned_bitfields=true;
+    else if (!strcmp(a,"-fsigned-bitfields") || !strcmp(a,"-fno-unsigned-bitfields")) o.unsigned_bitfields=false;
+    else if (!strcmp(a,"-mno-sse") || !strcmp(a,"-mno-sse2")) cir_options.no_sse=true;
+    else if (!strcmp(a,"-mno-80387") || !strcmp(a,"-mno-fp-ret-in-387")) cir_options.no_x87=true;
+    else if(!strcmp(a,"-mgeneral-regs-only")) cir_options.no_sse=cir_options.no_x87=true;
+    else if(!strcmp(a,"-mskip-rax-setup"))cir_options.skip_rax_setup=true;
+    else if(!strcmp(a,"-mno-skip-rax-setup"))cir_options.skip_rax_setup=false;
+    else if(!strcmp(a,"-mpreferred-stack-boundary=3"))kernel_stack8=true;
+    else if(!strcmp(a,"-mno-red-zone"))no_red_zone=true;
+    else if(!strcmp(a,"-mno-mmx")||!strcmp(a,"-mno-avx")||
+            !strcmp(a,"-mno-avx2")||!strcmp(a,"-mno-3dnow")) {
+      /* AIR's baseline pushes/allocates all local storage, and never
+         enables MMX, 3DNow or AVX implicitly. */
+    }
+    else if(!strcmp(a,"-fasynchronous-unwind-tables"))cir_options.async_unwind=true;
+    else if(!strcmp(a,"-fno-asynchronous-unwind-tables"))cir_options.async_unwind=false;
+    else if(!strcmp(a,"-mtune=generic")||
+            !strcmp(a,"-fno-unwind-tables")||!strcmp(a,"-fno-delete-null-pointer-checks")||
+            !strcmp(a,"-fno-strict-overflow")||!strcmp(a,"-fno-stack-check")) {
+      /* Generic scheduling, no unwind/stack-check table instrumentation,
+         and no pointer/overflow UB assumptions are baseline AIR invariants. */
+    }
+    else if(!strcmp(a,"-fstrict-flex-arrays=3"))o.strict_flex_arrays=true;
+    else if(!strcmp(a,"-fno-stack-clash-protection")) {
+      /* Native x86-64 SysV stack allocations do not emit page probes. */
+    }
+    else if(!strcmp(a,"-fno-allow-store-data-races")) {
+      /* Native C uses no CFG store speculation, and AIR scalar stores
+         preserve their source widths. This is the default policy. */
+    }
+    else if(!strcmp(a,"-ftrivial-auto-var-init=zero"))o.auto_var_zero=true;
+    else if(!strcmp(a,"-ftrivial-auto-var-init=uninitialized"))o.auto_var_zero=false;
+    else if(!strcmp(a,"-funroll-loops"))unroll_loops=true;
+    else if(!strcmp(a,"-fno-unroll-loops"))unroll_loops=false;
+    else if(!strcmp(a,"-fpeel-loops"))peel_loops=true;
+    else if(!strcmp(a,"-fno-peel-loops"))peel_loops=false;
+    else if(!strcmp(a,"--optimize-switches"))optimize_switches=true;
+    else if(!strcmp(a,"--forward-local-stores"))cir_options.forward_local_stores=true;
+    else if(!strcmp(a,"--prefer-c-fallthrough"))cir_options.prefer_c_fallthrough=true;
+    else if(!strcmp(a,"--air-global-ssa")||!strcmp(a,"--no-air-global-ssa"))
+      shared_ssa=!strcmp(a,"--air-global-ssa")?1:-1;
+    else if(!strcmp(a,"--air-licm")||!strcmp(a,"--no-air-licm"))
+      shared_licm=!strcmp(a,"--air-licm")?1:-1;
+    else if(!strcmp(a,"-O")||!strcmp(a,"-O1"))opt_tier=1;
+    else if(!strcmp(a,"-O2")||!strcmp(a,"-O3"))opt_tier=2;
+    else if(!strcmp(a,"-O0")||!strcmp(a,"-Og")||!strcmp(a,"-Os")||!strcmp(a,"-Oz"))opt_tier=0;
+    else if(!strcmp(a,"-ftracer"))trace_tails=true;
+    else if(!strcmp(a,"-fno-tracer"))trace_tails=false;
+    else if(!strcmp(a,"-fconserve-stack"))conserve_stack=true;
+    else if(!strcmp(a,"-foptimize-sibling-calls"))cir_options.sibling_calls=true;
+    else if(!strcmp(a,"-fno-optimize-sibling-calls"))cir_options.sibling_calls=false;
+    else if(!strcmp(a,"-fverbose-asm"))cir_options.verbose_asm=true;
+    else if(!strcmp(a,"-falign-jumps=1")||!strcmp(a,"-fno-align-jumps")||
+            !strcmp(a,"-falign-loops=1")||!strcmp(a,"-fno-align-loops")||
+            !strcmp(a,"-falign-labels=1")||!strcmp(a,"-fno-align-labels")) {
+      /* AIR does not insert padding at jumps, loop headers, or labels.
+         GCC n=1 also forbids padding; higher alignments are not supported. */
+    }
+    else if(!strcmp(a,"-falign-functions"))cir_options.fn_align_log2=5;
+    else if(!strcmp(a,"-fno-align-functions"))cir_options.fn_align_log2=1;
+    else if(pref(a,"-falign-functions=")||pref(a,"-fmin-function-alignment=")){
+      char *end;const char *v=strchr(a,'=')+1;unsigned long n=strtoul(v,&end,10);
+      if(end==v||*end||n>4096||(n&&(n&(n-1))))fe_error((SrcLoc){0},"function alignment must be a power of two from 1 to 4096");
+      cir_options.fn_align_log2=1;for(;n>1;n>>=1)cir_options.fn_align_log2++;
+    }
+    else if(pref(a,"-Wframe-larger-than=")){
+      char *end;const char *v=strchr(a,'=')+1;unsigned long n=strtoul(v,&end,10);
+      if(end==v||*end||n>0xffffffffUL)fe_error((SrcLoc){0},"invalid stack-frame warning threshold");
+      cir_options.warn_frame_gt=(unsigned)n;
+    }
+    else if(!strcmp(a,"-fcf-protection=none")) {
+      /* AIR's x86-64 backend does not instrument indirect branches or
+         returns with CET, and does not advertise __CET__. */
+    }
+    else if (!strcmp(a,"--prune-orphan-statics")) prune_orphan_statics=true;
+    else if (!strcmp(a,"--emit-cir")) dump_cir=true;
+    else if (!strcmp(a,"--emit-air-asm")) dump_cir=false;
+    else if (!strcmp(a,"-fno-omit-frame-pointer")) cir_options.frame_pointer=true;
+    else if (pref(a,"--air-schedule=")) {
+      const char *mode=a+15;schedule_set=true;
+      if (!strcmp(mode,"fast")) cir_options.egraph=false;
+      else if (!strcmp(mode,"egraph")) cir_options.egraph=true;
+      else fe_error((SrcLoc){0},"unknown AIR scheduler %s",mode);
+    }
+    else if (!strcmp(a,"-fsyntax-only")) syntax=true;
+    else if (!strcmp(a,"-M") || !strcmp(a,"-MM") || !strcmp(a,"-MD") || !strcmp(a,"-MMD")) {
+      dep=true; dep_only=!strcmp(a,"-M") || !strcmp(a,"-MM"); no_system=a[2]=='M';
+    } else if (!strcmp(a,"-MF")) depout=argument(argc,argv,&i);
+    else if (!strcmp(a,"-MT")) target=argument(argc,argv,&i);
+    else if (!strcmp(a,"-MP")) phony=true;
+    else if (!strcmp(a,"-include")) fe_strpush(&o.forced_includes,argument(argc,argv,&i));
+    else if (!strcmp(a,"-isystem")) fe_strpush(&o.system_dirs,argument(argc,argv,&i));
+    else if (pref(a,"-fmacro-prefix-map=")) {
+      const char *map=a+sizeof("-fmacro-prefix-map=")-1;
+      if (!strchr(map,'=')) fe_error((SrcLoc){0},"invalid -fmacro-prefix-map; expected OLD=NEW");
+      fe_strpush(&o.macro_prefix_maps,map);
+    }
+    else if (!strcmp(a,"-nostdinc")) standard_dirs=false;
+    else if (!strcmp(a,"-ffreestanding")) o.hosted=false;
+    else if (!strcmp(a,"-fhosted")) o.hosted=true;
+    else if (!strcmp(a,"--embed-dir") || !strcmp(a,"--embed-directory"))
+      fe_strpush(&o.embed_dirs,argument(argc,argv,&i));
+    else if (pref(a,"--embed-dir=") || pref(a,"--embed-directory="))
+      fe_strpush(&o.embed_dirs,strchr(a,'=')+1);
+    else if (!strcmp(a,"-w")) o.quiet=true;
+    else if (!strcmp(a,"-Wno-pedantic")) o.warn_pedantic=false;
+    else if (!strcmp(a,"-Wc11-c23-compat") || !strcmp(a,"-Wc11-c2x-compat")) o.warn_c11_c23=1;
+    else if (!strcmp(a,"-Wno-c11-c23-compat") || !strcmp(a,"-Wno-c11-c2x-compat")) o.warn_c11_c23=-1;
+    else if (!strcmp(a,"-Wc23-c2y-compat")||!strcmp(a,"-Wpre-c2y-compat")) o.warn_c23_c2y=1;
+    else if (!strcmp(a,"-Wno-c23-c2y-compat")||!strcmp(a,"-Wno-pre-c2y-compat")) o.warn_c23_c2y=-1;
+    else if (!strcmp(a,"-Wvarargs")) o.no_warn_varargs=false;
+    else if (!strcmp(a,"-Wno-varargs")) o.no_warn_varargs=true;
+    else if (!strcmp(a,"-Woverflow")) o.no_warn_overflow=false;
+    else if (!strcmp(a,"-Wno-overflow")) o.no_warn_overflow=true;
+    else if (!strcmp(a,"-Wswitch-outside-range")) o.no_warn_switch_range=false;
+    else if (!strcmp(a,"-Wno-switch-outside-range")) o.no_warn_switch_range=true;
+    else if(fe_attr_option(&o,a)) continue;
+    else if(!strcmp(a,"-Wundef"))o.warn_undef=true;
+    else if(!strcmp(a,"-Wno-undef"))o.warn_undef=false;
+    else if(!strcmp(a,"-Werror=date-time"))o.error_date_time=true;
+    else if(!strcmp(a,"-Wno-date-time")||!strcmp(a,"-Wno-error=date-time"))o.error_date_time=false;
+    else if(!strcmp(a,"-Wstrict-prototypes"))o.warn_strict_prototypes=true;
+    else if(!strcmp(a,"-Werror=strict-prototypes")){o.warn_strict_prototypes=true;o.strict_proto_severity=1;}
+    else if(!strcmp(a,"-Wno-strict-prototypes"))o.warn_strict_prototypes=false;
+    else if(!strcmp(a,"-Wno-error=strict-prototypes"))o.strict_proto_severity=-1;
+    else if(!strcmp(a,"-Wold-style-definition"))o.warn_old_style_definition=1;
+    else if(!strcmp(a,"-Wno-old-style-definition"))o.warn_old_style_definition=-1;
+    else if(!strcmp(a,"-Werror=old-style-definition")){o.warn_old_style_definition=1;o.old_style_severity=1;}
+    else if(!strcmp(a,"-Wno-error=old-style-definition"))o.old_style_severity=-1;
+    else if(!strcmp(a,"-Wmissing-declarations"))o.warn_missing_declarations=true;
+    else if(!strcmp(a,"-Wno-missing-declarations"))o.warn_missing_declarations=false;
+    else if(!strcmp(a,"-Wmissing-prototypes"))o.warn_missing_prototypes=true;
+    else if(!strcmp(a,"-Wno-missing-prototypes"))o.warn_missing_prototypes=false;
+    else if(!strcmp(a,"-Wvla"))o.warn_vla=true;
+    else if(!strcmp(a,"-Wno-vla"))o.warn_vla=false;
+    else if(!strcmp(a,"-Wall")||!strcmp(a,"-Wextra")||!strcmp(a,"-W")||!strcmp(a,"-Wunused")||
+            !strcmp(a,"-Werror=implicit-function-declaration")||!strcmp(a,"-Werror=implicit-int")||
+            !strcmp(a,"-Werror=return-type")||(pref(a,"-Wno-")&&strcmp(a,"-Wno-error"))) {
+      /* Implicit declarations/types and invalid explicit returns are
+         always diagnosed. Groups enable only implemented diagnostic kinds;
+         a disabled kind never affects generated code. */
+    }
+    else if(!strcmp(a,"-fno-builtin")||!strcmp(a,"-fno-builtin-alloca"))o.no_builtin_alloca=true;
+    else if (!strcmp(a,"-fno-strict-aliasing") ||
+             !strcmp(a,"-fno-stack-protector")) {
+      /* Baseline codegen uses no TBAA, no ordinary libc call recognition,
+         and no implicit stack canary. */
+    }
+    else if (!strcmp(a,"-Werror")) o.werror=true;
+    else if (!strcmp(a,"-Wno-error")) o.werror=false;
+    else if (!strcmp(a,"-pedantic-errors")) o.pedantic_errors=true;
+    else if (!strcmp(a,"-pedantic") || !strcmp(a,"-Wpedantic")) o.warn_pedantic=true;
+    else if (!strcmp(a,"-fdiagnostics-plain-output")) {
+      /* Diagnostics already have no carets, quoting, colors, or escapes. */
+    }
+    else if (!strcmp(a,"-fPIC") || !strcmp(a,"-fpic") || !strcmp(a,"-fPIE") || !strcmp(a,"-fpie")) {
+      pic=true;pie=a[4]=='E'||a[4]=='e';pic_level=a[2]=='P'?2:1;
+    } else if(!strcmp(a,"-fno-PIC")||!strcmp(a,"-fno-pic")||!strcmp(a,"-fno-PIE")||!strcmp(a,"-fno-pie")) {
+      pic=false;pie=false;pic_level=0;
+    } else if(!strcmp(a,"-mcmodel=kernel"))kernel=true;
+    else if(!strcmp(a,"-mcmodel=small"))kernel=false;
+    else if (!strcmp(a,"-fno-common")) { /* Tentative storage is defined by this frontend. */ }
+    else if (!strcmp(a,"-fno-function-sections") || !strcmp(a,"-fno-data-sections")) {
+      /* Default emission groups symbols by section; explicit section attributes still apply. */
+    }
+    /* Native x86 floating instructions preserve signaling exceptions; AIR
+       does not use a fast-math mode that assumes signaling NaNs impossible. */
+    else if (!strcmp(a,"-fsignaling-nans")) signaling_nans=true;
+    else if (!strcmp(a,"-fno-signaling-nans")) signaling_nans=false;
+    else if (!strcmp(a,"-fsigned-char")) is_signed_char=true;
+    else if (!strcmp(a,"-funsigned-char")) is_signed_char=false;
+    else if (!strcmp(a,"-P")) no_line_markers=true;
+    else if (pref(a,"-I")) fe_strpush(&o.include_dirs,a[2]?a+2:argument(argc,argv,&i));
+    else if (pref(a,"-D")) fe_strpush(&o.defines,a[2]?a+2:argument(argc,argv,&i));
+    else if (pref(a,"-U")) fe_strpush(&o.undefines,a[2]?a+2:argument(argc,argv,&i));
+    else fe_error((SrcLoc){0},"unsupported frontend option: %s",a);
+  }
+  if(shared_ssa>0&&!opt_tier)
+    fe_error((SrcLoc){0},"--air-global-ssa requires -O1, -O2 or -O3");
+  if(shared_licm>0&&opt_tier<2)
+    fe_error((SrcLoc){0},"--air-licm requires -O2 or -O3");
+  cir_options.shared_ssa=opt_tier>=1&&shared_ssa>=0;
+  cir_options.leaf_ssa=opt_tier==1;
+  cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
+  if(!schedule_set)cir_options.egraph=opt_tier>=2;
+  o.no_sse=cir_options.no_sse;
+  if(kernel&&pic)fe_error((SrcLoc){0},"kernel code model does not support PIC or PIE");
+  if(kernel_stack8&&(!kernel||!no_red_zone||!cir_options.no_sse||!cir_options.no_x87))
+    fe_error((SrcLoc){0},"8-byte incoming stack requires kernel code model, no red zone, no SSE and no x87");
+  cir_options.kernel_stack8=kernel_stack8;
+  if(cir_options.skip_rax_setup&&!cir_options.no_sse)
+    fe_error((SrcLoc){0},"-mskip-rax-setup requires SSE disabled");
+  cir_options.code_model=kernel?CIR_ABSOLUTE_KERNEL:pic?CIR_PIC:CIR_ABSOLUTE_SMALL;
+  if(pic_level) {
+    fe_strpush(&o.defines,pic_level==2?"__PIC__=2":"__PIC__=1");
+    fe_strpush(&o.defines,pic_level==2?"__pic__=2":"__pic__=1");
+    if(pie){
+      fe_strpush(&o.defines,pic_level==2?"__PIE__=2":"__PIE__=1");
+      fe_strpush(&o.defines,pic_level==2?"__pie__=2":"__pie__=1");
+    }
+  }
+  fe_strpush(&o.defines,kernel?"__code_model_kernel__=1":"__code_model_small__=1");
+  if (!in) fe_error((SrcLoc){0},"missing input translation unit");
+  if (o.keep_comments && !preprocess) fe_error((SrcLoc){0},"-C requires -E");
+  if (o.dump_macros && !preprocess) fe_error((SrcLoc){0},"-dM requires -E");
+  fe_diagnostics(o.quiet,o.werror);
+  if (standard) {
+    char v[40];
+    snprintf(v,sizeof v,"__STDC_VERSION__=%s",standard);
+    fe_strpush(&o.defines,fe_copy(v,strlen(v)));
+  }
+  o.plain_char_unsigned = !is_signed_char;
+  if (!is_signed_char) fe_strpush(&o.defines,"__CHAR_UNSIGNED__=1");
+  if (signaling_nans && !o.assembler_cpp) fe_strpush(&o.defines,"__SUPPORT_SNAN__=1");
+  if (!o.gnu) fe_strpush(&o.defines,"__STRICT_ANSI__=1");
+  if((o.assembler_i386||o.assembler_tune_i386||asm_source_lines)&&
+      (!o.assembler_cpp||(!preprocess&&!dep_only)))
+    fe_error((SrcLoc){0},"this target profile is only for assembler preprocessing");
+  if(o.assembler_tune_i386&&!o.assembler_i386)
+    fe_error((SrcLoc){0},"i386 tune requires the assembler i386 target profile");
+  if (standard_dirs) {
+    const char *bundled=getenv("AIRC23_INCLUDE");
+    if (!o.assembler_i386&&bundled&&*bundled) fe_strpush(&o.system_dirs,bundled);
+    const char *target_headers=o.assembler_i386?"/usr/include/i386-linux-gnu":"/usr/include/x86_64-linux-gnu";
+    if(!access(target_headers,R_OK))fe_strpush(&o.system_dirs,target_headers);
+    fe_strpush(&o.system_dirs,"/usr/local/include");
+    fe_strpush(&o.system_dirs,"/usr/include");
+  }
+  o.standard_year=standard?(unsigned)strtoul(standard,NULL,10)/100:1989;
+  if(o.standard_year<1999&&o.gnu89_inline<0)fe_error((SrcLoc){0},"ISO inline rules require C99 or later");
+  o.emit_pragmas=preprocess&&!dep_only&&!o.dump_macros&&!o.assembler_cpp;
+  Tokens t=fe_pp(in,fe_read(in),&o);
+  if (dep) {
+    FILE *f=output(depout ? depout : dep_only ? out : "-");
+    fputs(target ? target : "input.o",f); fputc(':',f);
+    if (strcmp(in,"-")) { fputc(' ',f); make_quote(f,in); }
+    for (size_t i=0;i<o.dependencies.len;++i) {
+      const char *p=o.dependencies.data[i];
+      bool skip=!strcmp(in,p);
+      for (size_t j=0;j<i;++j) if (!strcmp(o.dependencies.data[j],p)) skip=true;
+      for (size_t j=0;no_system && j<o.system_dirs.len;++j) if (dir_prefix(p,o.system_dirs.data[j])) skip=true;
+      if (!skip) { fputc(' ',f); make_quote(f,p); }
+    }
+    fputc('\n',f);
+    if (phony) for (size_t i=0;i<o.dependencies.len;++i) {
+      const char *p=o.dependencies.data[i];
+      if (strcmp(p,in)) { make_quote(f,p); fputs(":\n",f); }
+    }
+    finish(f);
+  }
+  if (dep_only) return fe_semantic_failed() ? 1 : 0;
+  if (preprocess) {
+    FILE *f=output(out);
+    if (o.dump_macros) fe_dump_macros(f);
+    else if(asm_source_lines&&!no_line_markers)fe_print_asm_debug_tokens(f,&t);
+    else fe_print_tokens(f,&t);
+    finish(f); return fe_semantic_failed() ? 1 : 0;
+  }
+  Var *program=fe_parse(&t,&o);
+  if (fe_semantic_failed()) return 1;
+  if (syntax) return 0;
+  if(debug)cir_options.debug_input=in;
+  CirModule module={.prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
+  fe_lower_cir(&module,program);
+  cir_verify(&module);
+  if (dump_cir) {
+    FILE *f=output(out); cir_dump(f,&module); finish(f); return 0;
+  }
+  if(cir_options.no_x87)for(size_t f=0;f<module.len;f++){
+    CirFn *fn=module.fns[f];
+    if(fn->result.kind==CIR_FLOAT&&fn->result.bits==80)
+      fe_error((SrcLoc){0},"x87 return disabled for %s",fn->name);
+    for(size_t p=0;p<fn->nparams;p++)if(fn->params[p].kind==CIR_FLOAT&&fn->params[p].bits==80)
+      fe_error((SrcLoc){0},"x87 argument disabled for %s",fn->name);
+    for(size_t b=0;b<fn->len;b++)for(size_t j=0;j<fn->blocks[b].len;j++){
+      const CirInst *i=&fn->blocks[b].inst[j];
+      if(i->type.kind==CIR_FLOAT&&i->type.bits==80)
+        fe_error(i->loc,"x87 operation requires a disabled register file");
+      if(i->arg_types)for(size_t n=0;n<i->nargs;n++)if(i->arg_types[n].kind==CIR_FLOAT&&i->arg_types[n].bits==80)
+        fe_error(i->loc,"x87 argument requires a disabled register file");
+    }
+  }
+  cir_lower_x87(&module);
+  FILE *f=output(out); cir_emit_air(f,&module,&cir_options); finish(f);
+}

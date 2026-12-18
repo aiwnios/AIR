@@ -1,0 +1,472 @@
+static bool cpointer(Type *t){return t->kind==TY_PTR||t->kind==TY_ARRAY||t->kind==TY_FN||t->kind==TY_NULLPTR;}
+static bool crecord(Type *t){return t->kind==TY_STRUCT||t->kind==TY_UNION||t->kind==TY_COMPLEX;}
+static CV cexpr(CL *,const Expr *);
+static void cinit(CL *,Type *,CV,const Expr *);
+static void cstmt(CL *,const Stmt *);
+static CV cscale(CL *c,CV n,Type *it,Type *elem,SrcLoc at){
+  if(!elem||elem->kind==TY_VOID||elem->kind==TY_FN)return ccast(c,it,n,c->i64,at);
+  if(elem->incomplete)fe_error(at,"incomplete element stride in C IR");
+  CV wide=ccast(c,it,n,c->i64,at),sz=cextent(c,elem,c->i64,at);
+  return cbinary(c,X_MUL,c->i64,wide,sz,at);
+}
+static CV caddr(CL *c,const Expr *e){
+  switch(e->kind){
+  case X_VAR:return chome(c,e->var);
+  case X_STRING:return cstring(c,e);
+  case X_DEREF:return cexpr(c,e->a);
+  case X_INDEX:{CV a=cexpr(c,e->a),b=cexpr(c,e->b);return cptroff(c,a,cscale(c,b,e->b->type,e->type,e->loc),e->loc);}
+  case X_FIELD:return cptroff(c,cexpr(c,e->a),cint(c,c->i64,e->field->offset,e->loc),e->loc);
+  case X_INIT_LIST:{
+    if(e->of_type)ccapture(c,e->of_type);
+    CV p=ctmp(c,e->type,e->loc);cinit(c,e->type,p,e);return p;
+  }
+  default:fe_error(e->loc,"C IR: expression kind %d has no address",e->kind);
+  }
+}
+static CV cfield_read(CL *c,const Expr *e,CV p){
+  if(e->kind!=X_FIELD||!e->field->bit_width)return cload(c,e->type,p,e->loc);
+  unsigned width=e->field->bit_width,off=e->field->bit_offset;
+  if(width>64||off+width>64)fe_error(e->loc,"wide packed bit-field not yet implemented in C IR");
+  Type *u=c->u64;
+  CV v=cint(c,u,0,e->loc);
+  for(unsigned i=0;i<(off+width+7)/8;i++){
+    CV q=cptroff(c,p,cint(c,c->i64,i,e->loc),e->loc);
+    CV b=ccast(c,c->u8,cload(c,c->u8,q,e->loc),u,e->loc);
+    if(i)b=cbinary(c,X_SHL,u,b,cint(c,u,i*8,e->loc),e->loc);
+    v=cbinary(c,X_OR,u,v,b,e->loc);
+  }
+  if(off)v=cbinary(c,X_SHR,u,v,cint(c,u,off,e->loc),e->loc);
+  if(width<64){CV mask=cint(c,u,UINT64_MAX>>(64-width),e->loc);v=cbinary(c,X_AND,u,v,mask,e->loc);
+    if(!e->type->uns){CV sign=cint(c,u,UINT64_C(1)<<(width-1),e->loc);v=cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,v,sign,e->loc),sign,e->loc);}}
+  return ccast(c,u,v,e->type,e->loc);
+}
+static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
+  if(lhs->kind==X_FIELD&&lhs->field->bit_width){
+    unsigned w=lhs->field->bit_width,off=lhs->field->bit_offset;
+    if(w>64||off+w>64)fe_error(lhs->loc,"wide packed bit-field not yet implemented in C IR");
+    uint64_t mask=(UINT64_MAX>>(64-w))<<off;
+    Type *u=c->u64;SrcLoc l=lhs->loc;CV bits=ccast(c,lhs->type,v,u,l);
+    if(off)bits=cbinary(c,X_SHL,u,bits,cint(c,u,off,l),l);
+    CV truncated=cbinary(c,X_AND,u,bits,cint(c,u,mask,l),l);
+    for(unsigned i=0;i<(off+w+7)/8;i++){
+      uint8_t m=mask>>(i*8);CV q=cptroff(c,p,cint(c,c->i64,i,l),l);
+      CV tmp=i?cbinary(c,X_SHR,u,truncated,cint(c,u,8*i,l),l):truncated;
+      CV b=ccast(c,u,tmp,c->u8,l);
+      if(m!=255)b=cbinary(c,X_OR,c->u8,b,cbinary(c,X_AND,c->u8,cload(c,c->u8,q,l),cint(c,c->u8,(unsigned char)~m,l),l),l);
+      cstore(c,c->u8,q,b,l);
+    }
+    if(off)truncated=cbinary(c,X_SHR,u,truncated,cint(c,u,off,l),l);
+    if(w<64&&!lhs->type->uns){CV sign=cint(c,u,UINT64_C(1)<<(w-1),l);truncated=cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,truncated,sign,l),sign,l);}
+    return ccast(c,u,truncated,lhs->type,l);
+  }
+  cstore(c,lhs->type,p,v,lhs->loc);return v;
+}
+static CV cbinary_values(CL *c,ExprKind k,Type *x,Type *y,CV a,CV b,Type *result,SrcLoc at){
+  if((k==X_ADD||k==X_SUB)&&(cpointer(x)||cpointer(y))){
+    if(cpointer(x)&&cpointer(y)){
+      CV lhs=ccast(c,x,a,c->i64,at),rhs=ccast(c,y,b,c->i64,at);
+      CV delta=cbinary(c,X_SUB,c->i64,lhs,rhs,at);size_t z=x->base?x->base->size:1;
+      if(z>1||cvla(x->base))delta=cbinary(c,X_DIV,c->i64,delta,cextent(c,x->base,c->i64,at),at);
+      return ccast(c,c->i64,delta,result,at);
+    }
+    if(!cpointer(x)){CV v=a;a=b;b=v;Type *t=x;x=y;y=t;}
+    b=cscale(c,b,y,x->base,at);if(k==X_SUB)b=cbinary(c,X_SUB,c->i64,cint(c,c->i64,0,at),b,at);
+    return cptroff(c,a,b,at);
+  }
+  if(k==X_SHL||k==X_SHR)b=ccast(c,y,b,x,at);
+  return cbinary(c,k,x,a,b,at);
+}
+typedef struct { CV real,imag; } CComplexPair;
+static CComplexPair ccomplex_parts_at(CL *c,Type *t,CV value,Type *component,SrcLoc l){
+  if(t->kind!=TY_COMPLEX)
+    return (CComplexPair){ccast(c,t,value,component,l),0};
+  /* Snapshot both components immediately, with the original load qualifiers.
+     The other operand may have effects; do not evaluate either twice. */
+  Type source=*t->base;source.is_volatile|=t->is_volatile;
+  CV real=cload(c,&source,value,l);
+  CV addr=cptroff(c,value,cint(c,c->i64,source.size,l),l);
+  CV imag=cload(c,&source,addr,l);
+  return (CComplexPair){ccast(c,&source,real,component,l),ccast(c,&source,imag,component,l)};
+}
+/* A complex scalar compares unequal to zero if either component does.
+   Read each component once, including volatile objects. Do not compare
+   the address of the CIR's aggregate-shaped representation to zero. */
+static CV ccomplex_truth(CL *c,Type *src,CV value,Type *to,SrcLoc at){
+  if(src->is_atomic)fe_error(at,"native atomic complex operation is not implemented");
+  Type *component=src->base;
+  if(component->bits!=32&&component->bits!=64&&component->bits!=80)
+    fe_error(at,"native complex truth component width is not implemented");
+  CComplexPair parts=ccomplex_parts_at(c,src,value,component,at);
+  CV zero=cfloat(c,component,0,at);
+  CV real=cbinary(c,X_NE,component,parts.real,zero,at);
+  CV imag=cbinary(c,X_NE,component,parts.imag,zero,at);
+  return ccast(c,c->sint,cbinary(c,X_OR,c->sint,real,imag,at),to,at);
+}
+static CComplexPair ccomplex_parts(CL *c,const Expr *e,Type *component){
+  CV value=cexpr(c,e);
+  return ccomplex_parts_at(c,e->type,value,component,e->loc);
+}
+static void ccomplex_store(CL *c,Type *t,CV p,CComplexPair x,SrcLoc l){
+  Type component=*t->base;component.is_volatile|=t->is_volatile;
+  cstore(c,&component,p,x.real,l);
+  cstore(c,&component,cptroff(c,p,cint(c,c->i64,component.size,l),l),x.imag,l);
+}
+static CV ccomplex_temporary(CL *c,Type *t,CComplexPair x,SrcLoc l){
+  CV value=ctmp(c,t,l);
+  ccomplex_store(c,t,value,x,l);
+  return value;
+}
+static const char *ccomplex_mul_symbol(Type *component,SrcLoc l){
+  switch(component->bits){
+  case 32:return "__mulsc3";
+  case 64:return "__muldc3";
+  case 80:return "__mulxc3";
+  default:fe_error(l,"native complex multiplication component width is not implemented");
+  }
+}
+static CV ccomplex_multiply(CL *c,Type *t,CComplexPair a,CComplexPair b,SrcLoc l){
+  Type *component=t->base;
+  const char *symbol=ccomplex_mul_symbol(component,l);
+  if(!a.imag||!b.imag){
+    /* C keeps the real operand in the real domain. In particular do not
+       compute an artificial (infinity * zero) cross term anywhere. */
+    CComplexPair z=a.imag?a:b;
+    CV real=a.imag?b.real:a.real;
+    CComplexPair prod={
+      cbinary(c,X_MUL,component,z.real,real,l),
+      cbinary(c,X_MUL,component,z.imag,real,l)
+    };
+    return ccomplex_temporary(c,t,prod,l);
+  }
+  /* Use the target's compiler-runtime ABI, including NaN/Inf recovery
+     rather than the incomplete four-multiply formula alone. No external
+     frontend compiles these operands. The hosted link supplies libgcc. */
+  CirId *args=fe_alloc(4*sizeof(*args));
+  CirType *types=fe_alloc(4*sizeof(*types));
+  args[0]=a.real;args[1]=a.imag;args[2]=b.real;args[3]=b.imag;
+  for(unsigned n=0;n<4;n++)types[n]=cir_type(component);
+  return ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(t),.loc=l,
+    .symbol=symbol,.args=args,.arg_types=types,.nargs=4});
+}
+static CV ccomplex_compare(CL *c,const Expr *e){
+  Type *x=e->a->type,*y=e->b->type;
+  Type *component=fe_usual(x->kind==TY_COMPLEX?x->base:x,y->kind==TY_COMPLEX?y->base:y);
+  if(component->bits!=32&&component->bits!=64&&component->bits!=80)
+    fe_error(e->loc,"native complex comparison component width is not implemented");
+  CComplexPair a=ccomplex_parts(c,e->a,component),b=ccomplex_parts(c,e->b,component);
+  if(!a.imag)a.imag=cfloat(c,component,0,e->loc);
+  if(!b.imag)b.imag=cfloat(c,component,0,e->loc);
+  CV real=cbinary(c,e->kind,component,a.real,b.real,e->loc);
+  CV imag=cbinary(c,e->kind,component,a.imag,b.imag,e->loc);
+  /* Scalar comparisons, not bitwise representation compares: both zeros
+     compare equal and either NaN makes the complete comparison unequal. */
+  return cbinary(c,e->kind==X_EQ?X_AND:X_OR,c->sint,real,imag,e->loc);
+}
+#include "emit_cir_atomic.inc"
+#include "emit_cir_memory.inc"
+/* A direct call with ordinary scalar arguments cannot publish labels or
+   assembler fragments in its enclosing function. A short-circuited call
+   of this form need not produce even an unreachable symbol relocation. */
+static bool cplain_call(const Expr *e){
+  while(e->kind==X_NOT||(e->kind==X_CAST&&!e->of_type&&fe_is_integer(e->type)))
+    e=e->a;
+  if(e->kind!=X_CALL)return false;
+  const Expr *fn=e->a;
+  if(fn->kind==X_CAST||fn->kind==X_ADDR)fn=fn->a;
+  if(fn->kind!=X_VAR||fn->var->kind!=V_FUNCTION)return false;
+  for(const Expr *a=e->b;a;a=a->next){
+    const Expr *v=a;
+    /* Prototype conversions wrap even a plain source variable. A VM cast
+       can contain evaluated bounds and is not one of these wrappers. */
+    while(v->kind==X_CAST&&!v->of_type&&!p_is_vm(v->type))v=v->a;
+    if(v->kind!=X_INT&&v->kind!=X_VAR&&v->kind!=X_FLOAT)return false;
+  }
+  return true;
+}
+/* The same predicate drives AST liveness and emission. When it succeeds
+   no part of the call expression is placed in the enclosing function. */
+static bool cshort_plain(const Expr *e){
+  return (e->kind==X_LAND||e->kind==X_LOR)&&cplain_call(e->b)&&
+    cstatic_truth(e->a)==(e->kind==X_LOR);
+}
+/* A condition can route its result straight to a successor. Only operands
+   used as C values need the merge slot in cexpr. Keep the leaf truth
+   conversion, e.g. for pointers, signed zero, and unordered floats. */
+static void ccondition(CL *c,const Expr *e,CB yes,CB no,SrcLoc at){
+  switch(e->kind){
+  case X_LAND:case X_LOR:{
+    bool either=e->kind==X_LOR;
+    if(cshort_plain(e)){
+      (void)cexpr(c,e->a); /* Keep effects of the always-evaluated operand. */
+      cjump(c,either?yes:no,at);return;
+    }
+    CB rhs=cblock(c);
+    ccondition(c,e->a,either?yes:rhs,either?rhs:no,at);
+    cplace(c,rhs,e->b->loc);
+    ccondition(c,e->b,yes,no,at);return;
+  }
+  case X_NOT:ccondition(c,e->a,no,yes,at);return;
+  case X_COMMA:(void)cexpr(c,e->a);ccondition(c,e->b,yes,no,at);return;
+  default:ctest_known(c,e,cexpr(c,e),yes,no,at);return;
+  }
+}
+static void ceval_extent_operand(CL *c,const Expr *e){
+  if(!e)return;
+  /* Retain effects such as sizeof *p++ without reading array contents. */
+  if(p_expr_is_lvalue(e))(void)caddr(c,e);
+  else (void)cexpr(c,e);
+}
+static CV cexpr(CL *c,const Expr *e){
+  Type *t=e->type;SrcLoc l=e->loc;CV a,b,p;switch(e->kind){
+  case X_INT:if(t->bits>64&&e->bytes){uint64_t lo,hi;p_const_words(NULL,(Expr*)e,&lo,&hi);
+    return ci(c,(CirInst){.op=CIR_CONST,.type=cir_type(t),.imm=lo,.hi=hi,.loc=l});}
+    return cint(c,t,e->integer,l);
+  case X_VLA_SIZE:
+    ceval_extent_operand(c,e->a);
+    return cextent(c,e->of_type,t,l);
+  case X_VLA_COUNT:
+    if(e->of_type->vla_star)fe_error(l,"unspecified prototype array bound cannot be evaluated");
+    ceval_extent_operand(c,e->a);
+    ctypeof_eval(c,e->of_type->typeof_operand);
+    return ccast(c,c->u64,cbound(c,e->of_type->vla_count,false),t,l);
+  case X_COMPLEX_VALUE:
+    p=ctmp(c,t,l);
+    a=cexpr(c,e->a);b=cexpr(c,e->b);
+    cstore(c,t->base,p,a,l);
+    cstore(c,t->base,cptroff(c,p,cint(c,c->i64,t->base->size,l),l),b,l);
+    return p;
+  case X_SIGNBIT:{
+    /* A negative zero or NaN is not less than zero. Use the sign bit of
+       the value's representation; a volatile source is read only once. */
+    Type scalar=*e->a->type;scalar.is_volatile=scalar.is_atomic=false;
+    a=cexpr(c,e->a);p=ctmp(c,&scalar,l);cstore(c,&scalar,p,a,l);
+    unsigned shift=scalar.bits-1;
+    Type *word=scalar.bits==32?fe_integer(32,true,3):c->u64;
+    if(scalar.bits==80){
+      word=fe_integer(16,true,2);
+      p=cptroff(c,p,cint(c,c->i64,8,l),l);
+      shift=15;
+    }
+    return ccast(c,word,cbinary(c,X_SHR,word,cload(c,word,p,l),cint(c,word,shift,l),l),t,l);
+  }
+  case X_ISNAN:{
+    /* Inspect the stored IEEE representation without comparing a signaling
+       NaN in the FPU. The source expression is evaluated exactly once. */
+    Type *ft=e->a->type;
+    unsigned width=ft->bits;
+    a=cexpr(c,e->a);p=ctmp(c,ft,l);cstore(c,ft,p,a,l);
+    Type *u=width==32?fe_integer(32,true,3):c->u64;
+    CV word=cload(c,u,p,l);
+    uint64_t mask=width==32?UINT32_C(0x7fffffff):UINT64_C(0x7fffffffffffffff);
+    CV magnitude=cbinary(c,X_AND,u,word,cint(c,u,mask,l),l);
+    if(width==80){
+      Type *half=fe_integer(16,true,2);
+      CV exp=cload(c,half,cptroff(c,p,cint(c,c->i64,8,l),l),l);
+      CV all=cint(c,half,0x7fff,l);
+      exp=cbinary(c,X_AND,half,exp,all,l);
+      return cbinary(c,X_AND,c->sint,cequal(c,half,exp,all,l),
+                     cbinary(c,X_NE,u,magnitude,cint(c,u,0,l),l),l);
+    }
+    uint64_t inf=width==32?UINT32_C(0x7f800000):UINT64_C(0x7ff0000000000000);
+    return cbinary(c,X_GT,u,magnitude,cint(c,u,inf,l),l);
+  }
+  case X_FLOAT:
+    if(e->real_raw)return ci(c,(CirInst){.op=CIR_FCONST,.type=cir_type(t),.imm=e->integer,
+        .hi=e->real_exponent,.fconst_raw=true,.loc=l});
+    return cfloat(c,t,e->real,l);
+  case X_ATOMIC:return catomic_expr(c,e);
+  case X_VA_START:case X_VA_COPY:case X_VA_END:{
+    a=cexpr(c,e->a);b=e->b?cexpr(c,e->b):0;
+    CirOp op=e->kind==X_VA_START?CIR_VA_START:e->kind==X_VA_COPY?CIR_VA_COPY:CIR_VA_END;
+    return ci(c,(CirInst){.op=op,.a=a,.b=b,.loc=l});
+  }
+  case X_VA_ARG:{
+    a=cexpr(c,e->a);
+    p=ci(c,(CirInst){.op=CIR_VA_ARG,.type=cir_type(c->ptr),.va_type=cir_type(t),.a=a,.loc=l});
+    return crecord(t)?p:cload(c,t,p,l);
+  }
+  case X_PREFETCH:{
+    /* Baseline x86-64 uses the same SSE hint for read/write, like GCC
+       without optional PREFETCHW. The hint has no architectural memory
+       output and must never turn into a load of the requested address. */
+    static const char *text[]={"prefetchnta (%0)","prefetcht2 (%0)","prefetcht1 (%0)","prefetcht0 (%0)"};
+    CirAsm *a=fe_alloc(sizeof(*a));
+    CirAsmOperand *op=fe_alloc(sizeof(*op));
+    *op=(CirAsmOperand){.constraint="r",.type=cir_type(e->a->type),.value=cexpr(c,e->a)};
+    *a=(CirAsm){.text=text[e->integer],.extended=true,.is_volatile=true,.ops=op,.nops=1,.serial=++*c->asmserial};
+    ci(c,(CirInst){.op=CIR_ASM,.assembly=a,.loc=l});return 0;
+  }
+  case X_CLEAR_PADDING:return cclear_padding(c,e);
+  case X_MEM_BUILTIN:return cmemory_builtin(c,e);
+  case X_OVERFLOW:{
+    a=cexpr(c,e->a);b=cexpr(c,e->b);p=cexpr(c,e->c);
+    CirId *destination=fe_alloc(sizeof(*destination));*destination=p;
+    CirType *stored=fe_alloc(sizeof(*stored));*stored=cir_type(e->c->type->base);
+    return ci(c,(CirInst){.op=CIR_OVERFLOW,.type=cir_type(t),.imm=e->integer,
+      .a=a,.b=b,.args=destination,.arg_types=stored,.nargs=1,.loc=l});
+  }
+  case X_STRING:return cstring(c,e);
+  case X_VAR:case X_DEREF:case X_FIELD:case X_INDEX:case X_INIT_LIST:
+    if(e->kind==X_VAR&&e->var==c->unroll_index)return cint(c,t,(uint64_t)c->unroll_value,l);
+    if(e->kind==X_VAR && e->var->kind==V_GLOBAL_RSP){
+      /* Snapshot the actual physical stack pointer, with AIR's stack
+         scheduling barrier; it is not the address of a synthetic object. */
+      CV sp=ci(c,(CirInst){.op=CIR_STACK_SAVE,.type=cir_type(c->ptr),.loc=l});
+      return ccast(c,c->ptr,sp,t,l);
+    }
+    p=caddr(c,e);return t->kind==TY_ARRAY||t->kind==TY_FN||crecord(t)?p:cfield_read(c,e,p);
+  case X_CAST: {
+    CV value=cexpr(c,e->a);
+    if(e->of_type)ccapture(c,e->of_type);
+    Type *src=e->a->type;
+    if(t->kind==TY_COMPLEX&&src->kind==TY_COMPLEX&&t->base->bits!=src->base->bits){
+      if(t->is_atomic||src->is_atomic)fe_error(l,"native atomic complex precision conversion is not implemented");
+      Type result=*t;result.is_volatile=false;
+      CComplexPair parts=ccomplex_parts_at(c,src,value,t->base,l);
+      return ccomplex_temporary(c,&result,parts,l);
+    }
+    return ccast(c,src,value,t,l);
+  }
+  case X_ADDR:return caddr(c,e->a);
+  case X_NESTED_TYPE_REF:fe_error(l,"a nested function type reference has no materializable address");
+  case X_LABEL_ADDR:return ci(c,(CirInst){.op=CIR_LABEL_ADDR,.type=cir_type(t),
+    .yes=cuser(c,e->bytes,0,l),.loc=l});
+  case X_FRAME_ADDRESS:case X_RETURN_ADDRESS:return ci(c,(CirInst){.op=e->kind==X_FRAME_ADDRESS?CIR_FRAME_ADDRESS:CIR_RETURN_ADDRESS,.type=cir_type(t),
+    .imm=e->integer,.loc=l});
+  case X_NEG:case X_NOT:case X_BNOT:return cunary(c,e->kind,e->a->type,cexpr(c,e->a),t,l);
+  case X_EQ:case X_NE:
+    if(e->a->type->kind==TY_COMPLEX||e->b->type->kind==TY_COMPLEX)return ccomplex_compare(c,e);
+    /* fall through */
+  case X_MUL:
+    if(t->kind==TY_COMPLEX){
+      CComplexPair a=ccomplex_parts(c,e->a,t->base),b=ccomplex_parts(c,e->b,t->base);
+      return ccomplex_multiply(c,t,a,b,l);
+    }
+    /* fall through */
+  case X_ADD:case X_SUB:case X_DIV:case X_MOD:case X_SHL:case X_SHR:case X_AND:case X_XOR:case X_OR:
+  case X_LT:case X_LE:case X_GT:case X_GE:
+    a=cexpr(c,e->a);b=cexpr(c,e->b);return cbinary_values(c,e->kind,e->a->type,e->b->type,a,b,t,l);
+  case X_COMMA:cexpr(c,e->a);return cexpr(c,e->b);
+  case X_ALLOCA:return calloca(c,e->a,l);
+  case X_CALL:return ccall(c,e);
+  case X_BIT_INTRINSIC:{
+    a=cexpr(c,e->a);
+    if(e->integer!=FE_BIT_FIRST_LEADING_ONE)
+      return ci(c,(CirInst){.op=CIR_BIT_INTRINSIC,.type=cir_type(t),.loc=l,.a=a,.imm=e->integer});
+    /* Count in zero-extended 64-bit chunks and subtract representation
+       padding. Existing CLZ lowering intentionally returns 64 on zero. */
+    Type *src=e->a->type,*word=c->u64;
+    CV lo=ccast(c,src,a,word,l),word_zero=cint(c,word,0,l);
+    CV clz=ci(c,(CirInst){.op=CIR_BIT_INTRINSIC,.type=cir_type(t),.loc=l,.a=lo,.imm=FE_BIT_CLZ});
+    CV nz=lo;
+    unsigned padded=64;
+    if(src->bits>64){
+      CV upper=cbinary(c,X_SHR,src,a,cint(c,src,64,l),l);
+      CV hi=ccast(c,src,upper,word,l);
+      CV clz_hi=ci(c,(CirInst){.op=CIR_BIT_INTRINSIC,.type=cir_type(t),.loc=l,.a=hi,.imm=FE_BIT_CLZ});
+      CV hi_zero=ccast(c,c->sint,cequal(c,word,hi,word_zero,l),t,l);
+      clz=cbinary(c,X_ADD,t,clz_hi,cbinary(c,X_MUL,t,hi_zero,clz,l),l);
+      nz=cbinary(c,X_OR,word,hi,lo,l);
+      padded=128;
+    }
+    CV nonzero=ccast(c,c->sint,cbinary(c,X_NE,word,nz,word_zero,l),t,l);
+    CV result=cbinary(c,X_ADD,t,clz,cint(c,t,1u+src->bits-padded,l),l);
+    return cbinary(c,X_MUL,t,result,nonzero,l);
+  }
+  case X_STMT_EXPR: {
+    CRegion *outer=c->active;
+    cscanregions(c,e->statements,outer);
+    cstmt(c,e->statements);
+    /* A jump out leaves the continuation unreachable, but enclosing
+       expressions still require a well-formed CIR continuation block. */
+    if(c->ended)cplace(c,cblock(c),l);
+    CV result=e->a?cexpr(c,e->a):0;
+    if(crecord(t)&&c->active!=outer){
+      CV home=ctmp(c,t,l);
+      cstore(c,t,home,result,l);
+      result=home;
+    }
+    cclose(c,outer,l);
+    return result;
+  }
+  case X_ASSIGN:{
+    p=caddr(c,e->a);
+    if(!e->integer)return cwrite(c,e->a,p,cexpr(c,e->b));
+    Type *ct=e->c?e->c->type:t,*rt=e->b->type;
+    if(e->integer==X_MUL&&ct->kind==TY_COMPLEX){
+      bool to_complex=t->kind==TY_COMPLEX;
+      CV old=to_complex?p:cfield_read(c,e->a,p);
+      CComplexPair a=ccomplex_parts_at(c,t,old,ct->base,l),b=ccomplex_parts(c,e->b,ct->base);
+      CV product=ccomplex_multiply(c,ct,a,b,l);
+      if(!to_complex)return cwrite(c,e->a,p,ccast(c,ct->base,cload(c,ct->base,product,l),t,l));
+      CComplexPair converted=ccomplex_parts_at(c,ct,product,t->base,l);
+      ccomplex_store(c,t,p,converted,l);
+      Type result=*t;result.is_volatile=false;
+      return ccomplex_temporary(c,&result,converted,l);
+    }
+    if(e->a->type->is_atomic){
+      b=cexpr(c,e->b);
+      if(!cpointer(ct)&&e->integer!=X_SHL&&e->integer!=X_SHR){b=ccast(c,rt,b,ct,l);rt=ct;}
+      return catomic_update(c,e->a->type,ct,rt,p,b,(ExprKind)e->integer,false,l);
+    }
+    a=ccast(c,e->a->type,cfield_read(c,e->a,p),ct,l);b=cexpr(c,e->b);
+    if(!cpointer(ct)&&e->integer!=X_SHL&&e->integer!=X_SHR){b=ccast(c,rt,b,ct,l);rt=ct;}
+    b=cbinary_values(c,(ExprKind)e->integer,ct,rt,a,b,ct,l);return cwrite(c,e->a,p,ccast(c,ct,b,t,l));
+  }
+  case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:{
+    p=caddr(c,e->a);
+    ExprKind k=e->kind==X_PREINC||e->kind==X_POSTINC?X_ADD:X_SUB;
+    bool post=e->kind==X_POSTINC||e->kind==X_POSTDEC;
+    if(t->kind==TY_COMPLEX){
+      /* N3259: add/subtract real 1 without arithmetic or another store on
+         the imaginary component. Snapshot the value, not the object's
+         address, for both prefix and postfix result expressions. */
+      Type *base=t->base,access=*base,result=*t;
+      access.is_volatile|=t->is_volatile;
+      result.is_volatile=false;
+      CComplexPair old=ccomplex_parts_at(c,t,p,base,l);
+      CV real=cbinary(c,k,base,old.real,cfloat(c,base,1,l),l);
+      cstore(c,&access,p,real,l);
+      return ccomplex_temporary(c,&result,(CComplexPair){post?old.real:real,old.imag},l);
+    }
+    Type *calc=fe_is_bool(t)?c->sint:t,*rhs=cpointer(t)?c->i64:calc;
+    b=rhs->kind==TY_FLOAT?cfloat(c,rhs,1,l):cint(c,rhs,1,l);
+    if(t->is_atomic||e->a->type->is_atomic)
+      return catomic_update(c,e->a->type,calc,rhs,p,b,k,post,l);
+    a=cfield_read(c,e->a,p);
+    b=cbinary_values(c,k,t,rhs,a,b,t,l);b=cwrite(c,e->a,p,b);
+    return post?a:b;
+  }
+  case X_LAND:case X_LOR:case X_COND:{
+    bool logical=e->kind!=X_COND;
+    if(cshort_plain(e)){
+      (void)cexpr(c,e->a); /* left-side effects always execute */
+      return cint(c,t,e->kind==X_LOR,l);
+    }
+    CB yes=cblock(c),no=cblock(c),end=cblock(c);
+    Type *slot=crecord(t)?c->ptr:t;CV dst=t->kind==TY_VOID?0:ctmp(c,slot,l);
+    /* In GNU a ?: b, the condition's value is also the true result. */
+    a=0;
+    if(!logical&&e->integer){
+      a=cexpr(c,e->a);
+      ctest_known(c,e->a,a,yes,no,l);
+    }else ccondition(c,e->a,yes,no,l);
+    cplace(c,yes,l);
+    a=e->kind==X_LOR?cint(c,t,1,l):e->kind==X_COND&&e->integer?ccast(c,e->a->type,a,e->b->type,l):cexpr(c,e->b);
+    if(e->kind==X_LAND)a=ccast(c,c->boolean,ccast(c,e->b->type,a,c->boolean,l),t,l);
+    if(t->kind!=TY_VOID)cstore(c,slot,dst,a,l);
+    cjump(c,end,l);cplace(c,no,l);
+    b=e->kind==X_LAND?cint(c,t,0,l):cexpr(c,logical?e->b:e->c);
+    if(e->kind==X_LOR)b=ccast(c,c->boolean,ccast(c,e->b->type,b,c->boolean,l),t,l);
+    if(t->kind!=TY_VOID)cstore(c,slot,dst,b,l);
+    cjump(c,end,l);cplace(c,end,l);return t->kind==TY_VOID?0:cload(c,slot,dst,l);
+  }
+  case X_ABORT:
+    /* Keep the true extern call: SIGABRT semantics and freestanding
+       providers belong to the target runtime, not an AIR hardware trap. */
+    ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(t),.symbol="abort",.loc=l});
+    ctrap(c,l);cplace(c,cblock(c),l);return 0;
+  case X_UNREACHABLE:ctrap(c,l);cplace(c,cblock(c),l);return 0;
+  default:fe_error(l,"unsupported expression kind %d in direct C IR",e->kind);
+  }
+}

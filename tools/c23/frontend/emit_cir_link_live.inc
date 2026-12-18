@@ -1,0 +1,86 @@
+/* The AST intentionally overapproximates reachability before CFG lowering,
+   especially in functions with inline asm. Once unreachable CIR blocks
+   have been pruned, follow the remaining ELF references from the roots.
+   Only private candidates explicitly permitted by the frontend can go. */
+typedef struct { const char *name; size_t index; } CLinkFn;
+typedef struct {
+  CLinkFn *names;
+  size_t count,*queue,tail;
+  bool *marked;
+} CLinkLive;
+
+static int clink_name_order(const void *a,const void *b){
+  return strcmp(((const CLinkFn*)a)->name,((const CLinkFn*)b)->name);
+}
+static size_t clink_index(const CLinkLive *l,const char *name){
+  size_t lo=0,hi=l->count;
+  while(lo<hi){size_t i=lo+(hi-lo)/2;int c=strcmp(name,l->names[i].name);
+    if(!c)return l->names[i].index;if(c>0)lo=i+1;else hi=i;
+  }
+  return (size_t)-1;
+}
+static void clink_mark(CLinkLive *l,size_t j){
+  if(l->marked[j])return;
+  l->marked[j]=true;l->queue[l->tail++]=j;
+}
+static void clink_symbol(CLinkLive *l,const char *name){
+  if(!name)return;
+  size_t lo=0,hi=l->count;
+  while(lo<hi){
+    size_t i=lo+(hi-lo)/2;
+    if(strcmp(l->names[i].name,name)<0)lo=i+1;else hi=i;
+  }
+  for(size_t i=lo;i<l->count&&!strcmp(l->names[i].name,name);i++)
+    clink_mark(l,l->names[i].index);
+}
+static void clink_asm(CLinkLive *l,const char *text){
+  if(!text||!*text)return;
+  bool all=asm_synthesizes_names(text);
+  for(size_t i=0;i<l->count;i++){
+    size_t j=l->names[i].index;
+    if(!l->marked[j]&&(all||asm_spells_name(text,l->names[i].name)))clink_mark(l,j);
+  }
+}
+static void cprune_unused_private_definitions(CirModule *m){
+  if(!m->len)return;
+  CLinkLive l={.names=fe_alloc(m->len*sizeof *l.names),
+               .queue=fe_alloc(m->len*sizeof *l.queue),.marked=fe_alloc(m->len*sizeof *l.marked)};
+  for(size_t j=0;j<m->len;j++){
+    const CirFn *f=m->fns[j];
+    if(!f->maybe_unused_private){clink_mark(&l,j);continue;}
+    /* Keep opaque assembler definitions and functions with addressable
+       labels: assembly/data can enter the body without naming the function. */
+    bool alternate_entry=false;
+    for(size_t b=0;b<f->len&&!alternate_entry;b++)for(size_t i=0;i<f->blocks[b].len;i++){
+      const CirInst *in=&f->blocks[b].inst[i];
+      if(in->op==CIR_LABEL_MARK||(in->op==CIR_ASM&&!cdiscardable_dead_asm(in->assembly))){
+        alternate_entry=true;break;
+      }
+    }
+    if(alternate_entry)clink_mark(&l,j);
+    else l.names[l.count++]=(CLinkFn){f->name,j};
+  }
+  if(!l.count)return;
+  qsort(l.names,l.count,sizeof *l.names,clink_name_order);
+  for(size_t j=0;j<m->file_asm.len;j++)clink_asm(&l,m->file_asm.data[j]);
+  for(size_t j=0;j<m->nlinks;j++)clink_symbol(&l,m->links[j].target);
+  for(size_t j=0;j<m->ndata;j++)for(size_t k=0;k<m->data[j].nrelocs;k++){
+    const CirReloc *r=&m->data[j].relocs[k];
+    clink_symbol(&l,r->symbol);clink_symbol(&l,r->subtract);
+  }
+  for(size_t head=0;head<l.tail;head++){
+    const CirFn *f=m->fns[l.queue[head]];
+    for(size_t b=0;b<f->len;b++)for(size_t i=0;i<f->blocks[b].len;i++){
+      const CirInst *in=&f->blocks[b].inst[i];
+      clink_symbol(&l,in->symbol);
+      if(in->op==CIR_ASM){
+        const CirAsm *a=in->assembly;
+        clink_asm(&l,a->text);
+        for(size_t k=0;k<a->nops;k++)clink_symbol(&l,a->ops[k].symbol);
+      }
+    }
+  }
+  size_t out=0;
+  for(size_t j=0;j<m->len;j++)if(l.marked[j])m->fns[out++]=m->fns[j];
+  m->len=out;
+}

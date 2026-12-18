@@ -1,0 +1,90 @@
+/* GCC's mathematical overflow operation is signed, unbounded and does not
+   apply the usual arithmetic conversions. To materialize its result we only
+   need sign, low limbs, and whether any high bits exist above those limbs. */
+static unsigned ov_nonzero(Fn *s,unsigned x){
+  return wcmp(s,AIR_CC_NE,x,rawimm(s,0));
+}
+static unsigned ov_negative(Fn *s,unsigned x,CirType t){
+  return uns(t)?rawimm(s,0):wcmp(s,AIR_CC_SLT,x,rawimm(s,0));
+}
+static unsigned ov_not(Fn *s,unsigned x){return wop(s,AIR_XOR,x,rawimm(s,1));}
+static unsigned ov_neg(Fn *s,unsigned x){return wop(s,AIR_NEG,x,0);}
+static unsigned ov_and(Fn *s,unsigned a,unsigned b){return wop(s,AIR_AND,a,b);}
+static unsigned ov_or(Fn *s,unsigned a,unsigned b){return wop(s,AIR_OR,a,b);}
+static unsigned ov_abslimit(Fn *s,unsigned neg,CirType t){
+  if(uns(t))return rawimm(s,UINT64_MAX>>(64-t.bits));
+  return wop(s,AIR_ADD,rawimm(s,UINT64_MAX>>(65-t.bits)),neg);
+}
+static unsigned ov_narrow(Fn *s,CirOverflow op,unsigned a,unsigned b,unsigned address,
+                          CirType l,CirType r,CirType t){
+  unsigned an=ov_negative(s,a,l),bn=ov_negative(s,b,r);
+  unsigned ma=uns(l)?a:wsel(s,an,ov_neg(s,a),a),mb=uns(r)?b:wsel(s,bn,ov_neg(s,b),b);
+  unsigned neg,mag,large;
+  if(op==C_OV_MUL){
+    mag=wop(s,AIR_MUL,ma,mb);
+    large=ov_nonzero(s,wop(s,AIR_UMULHI,ma,mb));neg=wop(s,AIR_XOR,an,bn);
+  }else{
+    if(op==C_OV_SUB)bn=ov_not(s,bn);
+    unsigned same=wcmp(s,AIR_CC_EQ,an,bn);
+    unsigned sum=wop(s,AIR_ADD,ma,mb),smaller=wcmp(s,AIR_CC_ULT,ma,mb);
+    unsigned dif=wsel(s,smaller,wop(s,AIR_SUB,mb,ma),wop(s,AIR_SUB,ma,mb));
+    mag=wsel(s,same,sum,dif);
+    neg=wsel(s,same,an,wsel(s,smaller,bn,an));
+    large=ov_and(s,same,wcmp(s,AIR_CC_ULT,sum,ma));
+  }
+  neg=ov_and(s,neg,ov_or(s,large,ov_nonzero(s,mag))); /* signed-magnitude zero */
+  unsigned out=wsel(s,neg,ov_neg(s,mag),mag);
+  put(s,AIR_STORE,AIR_U64,address,normalize(s,out,t),(int)mem_width(s,t),0);
+  unsigned exceeds=wcmp(s,AIR_CC_UGT,mag,ov_abslimit(s,neg,t));
+  return ov_or(s,large,ov_or(s,exceeds,uns(t)?neg:rawimm(s,0)));
+}
+static WPair ov_pair(Fn *s,unsigned a,CirType type){
+  if(awide(type))return wread(s,a);
+  return (WPair){a,uns(type)?rawimm(s,0):wop(s,AIR_SAR,a,rawimm(s,63))};
+}
+static WPair ov_pair_mul(Fn *s,WPair a,WPair b,unsigned *large){
+  unsigned x=wop(s,AIR_MUL,a.lo,b.hi), y=wop(s,AIR_MUL,a.hi,b.lo);
+  unsigned low_hi=wop(s,AIR_UMULHI,a.lo,b.lo);
+  unsigned half=wop(s,AIR_ADD,low_hi,x),high=wop(s,AIR_ADD,half,y);
+  unsigned upper=ov_or(s,wop(s,AIR_UMULHI,a.lo,b.hi),wop(s,AIR_UMULHI,a.hi,b.lo));
+  unsigned carry=ov_or(s,wcmp(s,AIR_CC_ULT,half,low_hi),wcmp(s,AIR_CC_ULT,high,half));
+  *large=ov_or(s,ov_and(s,ov_nonzero(s,a.hi),ov_nonzero(s,b.hi)),ov_or(s,ov_nonzero(s,upper),carry));
+  return (WPair){wop(s,AIR_MUL,a.lo,b.lo),high};
+}
+static WPair ov_limit(Fn *s,unsigned neg,CirType t){
+  if(t.bits<=64)return (WPair){ov_abslimit(s,neg,t),rawimm(s,0)};
+  unsigned bits=t.bits-64-!uns(t);
+  WPair limit={rawimm(s,UINT64_MAX),rawimm(s,bits?UINT64_MAX>>(64-bits):0)};
+  if(uns(t))return limit;
+  WPair add={neg,rawimm(s,0)};return waddsub(s,false,limit,add);
+}
+static unsigned ov_wide(Fn *s,CirOverflow op,unsigned a,unsigned b,unsigned address,
+                        CirType l,CirType r,CirType t){
+  WPair x=ov_pair(s,a,l),y=ov_pair(s,b,r),mag;
+  unsigned an=ov_negative(s,x.hi,l),bn=ov_negative(s,y.hi,r);
+  WPair ma=uns(l)?x:wpsel(s,an,wneg(s,x),x),mb=uns(r)?y:wpsel(s,bn,wneg(s,y),y);
+  unsigned neg,large;
+  if(op==C_OV_MUL){
+    mag=ov_pair_mul(s,ma,mb,&large);neg=wop(s,AIR_XOR,an,bn);
+  }else{
+    if(op==C_OV_SUB)bn=ov_not(s,bn);
+    unsigned same=wcmp(s,AIR_CC_EQ,an,bn),smaller=wless(s,ma,mb,false);
+    WPair sum=waddsub(s,false,ma,mb);
+    WPair dif=wpsel(s,smaller,waddsub(s,true,mb,ma),waddsub(s,true,ma,mb));
+    mag=wpsel(s,same,sum,dif);
+    neg=wsel(s,same,an,wsel(s,smaller,bn,an));
+    large=ov_and(s,same,wless(s,sum,ma,false));
+  }
+  neg=ov_and(s,neg,ov_or(s,large,ov_nonzero(s,ov_or(s,mag.lo,mag.hi))));
+  WPair out=wpsel(s,neg,wneg(s,mag),mag);
+  if(awide(t))wwrite(s,address,wnorm(s,out,t));
+  else put(s,AIR_STORE,AIR_U64,address,normalize(s,out.lo,t),(int)mem_width(s,t),0);
+  unsigned exceeds=wless(s,ov_limit(s,neg,t),mag,false);
+  return ov_or(s,large,ov_or(s,exceeds,uns(t)?neg:rawimm(s,0)));
+}
+static unsigned lower_overflow(Fn *s,const CirInst *i,unsigned a,unsigned b){
+  CirType l=s->values[i->a].type,r=s->values[i->b].type,t=i->arg_types[0];
+  unsigned dst=get(s,i->args[0]);
+  CirOverflow op=(CirOverflow)i->imm;
+  return awide(l)||awide(r)||awide(t)?ov_wide(s,op,a,b,dst,l,r,t):ov_narrow(s,op,a,b,dst,l,r,t);
+}
