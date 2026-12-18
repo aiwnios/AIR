@@ -61,24 +61,56 @@ static void air_local_imm(AirValue *v, uint64_t bits) {
 
 typedef struct { uint64_t zero, one; } AirLocalBits;
 
-static AirLocalBits air_local_bits(const AirFunction *f, const AirValue *v) {
+static AirLocalBits air_local_bits_depth(const AirFunction *f, const AirValue *v,
+                                         int depth) {
   AirLocalBits k={0,0};
   if (air_is_float_type(v->type)) return k;
+  if (v->op==AIR_IMM) return (AirLocalBits){~v->imm,v->imm};
   if (air_is_boolean(v)) return (AirLocalBits){~UINT64_C(1),0};
   if (v->op==AIR_ZEXT ||
       (v->op==AIR_LOAD && !(v->aux&~15))) {
     unsigned width=(unsigned)v->aux;
     if (width==1 || width==2 || width==4)
       k.zero=UINT64_MAX<<(width*8);
-  } else if ((v->op==AIR_AND || v->op==AIR_OR) && air_int_width(v->type)==64) {
-    const AirValue *rhs=&f->v[v->b], *lhs=&f->v[v->a];
-    if (rhs->op!=AIR_IMM) rhs=lhs;
-    if (rhs->op==AIR_IMM && !air_is_float_type(rhs->type)) {
-      if (v->op==AIR_AND) k.zero=~rhs->imm;
-      else k.one=rhs->imm;
+    return k;
+  }
+  if (depth<=0 || air_int_width(v->type)!=64) return k;
+  if (v->op==AIR_AND || v->op==AIR_OR || v->op==AIR_XOR) {
+    AirLocalBits ka=air_local_bits_depth(f,&f->v[v->a],depth-1);
+    AirLocalBits kb=air_local_bits_depth(f,&f->v[v->b],depth-1);
+    if (v->op==AIR_AND) {
+      k.zero=ka.zero|kb.zero;
+      k.one=ka.one&kb.one;
+    } else if (v->op==AIR_OR) {
+      k.zero=ka.zero&kb.zero;
+      k.one=ka.one|kb.one;
+    } else {
+      k.zero=(ka.zero&kb.zero)|(ka.one&kb.one);
+      k.one=(ka.zero&kb.one)|(ka.one&kb.zero);
     }
+  } else if ((v->op==AIR_SHR || v->op==AIR_SHL) && f->v[v->b].op==AIR_IMM) {
+    unsigned sh=(unsigned)(f->v[v->b].imm&63u);
+    AirLocalBits ka=air_local_bits_depth(f,&f->v[v->a],depth-1);
+    if (v->op==AIR_SHR) {
+      uint64_t top=sh?(UINT64_MAX<<(64-sh)):0;
+      k.zero=top|(ka.zero>>sh);
+      k.one=ka.one>>sh;
+    } else {
+      uint64_t low=sh?((UINT64_C(1)<<sh)-1):0;
+      k.zero=low|(ka.zero<<sh);
+      k.one=ka.one<<sh;
+    }
+  } else if (v->op==AIR_SELECT) {
+    AirLocalBits kb=air_local_bits_depth(f,&f->v[v->b],depth-1);
+    AirLocalBits kc=air_local_bits_depth(f,&f->v[v->c],depth-1);
+    k.zero=kb.zero&kc.zero;
+    k.one=kb.one&kc.one;
   }
   return k;
+}
+
+static AirLocalBits air_local_bits(const AirFunction *f, const AirValue *v) {
+  return air_local_bits_depth(f,v,4);
 }
 
 /* A same-width integer load followed by a sign/zero extension can
@@ -95,6 +127,15 @@ static inline unsigned air_local_extend(AirFunction *f, const AirBlock *b,
   unsigned width=(unsigned)ext->aux;
   if (width!=1 && width!=2 && width!=4) return i;
   if (air_is_boolean(v) && air_int_width(v->type)==64) return ext->a;
+  if (air_int_width(v->type)==64) {
+    AirLocalBits bits=air_local_bits(f,v);
+    uint64_t need=ext->op==AIR_ZEXT?(UINT64_MAX<<(width*8))
+                                   :(UINT64_MAX<<(width*8-1));
+    if ((bits.zero&need)==need) return ext->a;
+    if (ext->op==AIR_SEXT && v->op==AIR_SAR && f->v[v->b].op==AIR_IMM &&
+        (f->v[v->b].imm&63u)>=64u-width*8u)
+      return ext->a;
+  }
   if (v->op!=AIR_LOAD || (v->aux&~31) || air_int_width(v->type)!=64) return i;
   unsigned bytes=(unsigned)v->aux&15u, is_signed=(unsigned)v->aux&16u;
   if (width<bytes || (bytes!=1 && bytes!=2 && bytes!=4)) return i;

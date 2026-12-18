@@ -1035,27 +1035,81 @@ static void test_arg_pin_and_i32_width_guard(void) {
   }
 }
 
-/* A full CSR window reaches byte indices above 127 and sees a duplicate
- * operand on each instruction. The cache must preserve unique-use pressure
- * tracking, including at the end of the window. */
+/* A full CSR window reaches byte indices above 127 and sees duplicate
+ * operands on both linear chains and reorderable DAGs. The cache must preserve
+ * unique-use pressure tracking, including at the end of the window. */
 static void test_csr_repeated_operand(void) {
   enum { K = 256 };
-  AirValue v[K] = {{.op = AIR_ARG, .type = AIR_I64, .imm = 0}};
-  for (unsigned i = 1; i < K; ++i)
-    v[i] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = i - 1, .b = i - 1};
-  AirBlock block = {.start = 0, .end = K, .exit = AIR_RET, .result = K - 1};
-  uint8_t param_f64[1] = {0};
-  AirFunction f = {.v = v, .nv = K, .vcap = K, .block = &block, .nb = 1,
-                   .bcap = 1, .argc = 1, .param_f64 = param_f64, .is_aot = 1};
-  AirSchedTarget target = air_sched_target_default(AIR_TARGET_X64_SYSV);
-  target.gpr_limit = 1;
-  AirSchedStats st;
-  assert(air_schedule_with_target(&f, NULL, &target, AIR_SCHED_MODE_FULL, &st));
-  assert(air_valid(&f));
-  assert(st.apter64_regions == 0 && st.csr_regions == 1);
-  assert(st.peak_gpr_before == 2 && st.peak_gpr_after == 2);
-  for (unsigned i = 1; i < K; ++i)
-    assert(v[i].a == i - 1 && v[i].b == i - 1);
+  {
+    AirValue v[K] = {{.op = AIR_ARG, .type = AIR_I64, .imm = 0}};
+    for (unsigned i = 1; i < K; ++i)
+      v[i] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = i - 1, .b = i - 1};
+    AirBlock block = {.start = 0, .end = K, .exit = AIR_RET, .result = K - 1};
+    uint8_t param_f64[1] = {0};
+    AirFunction f = {.v = v, .nv = K, .vcap = K, .block = &block, .nb = 1,
+                     .bcap = 1, .argc = 1, .param_f64 = param_f64, .is_aot = 1};
+    AirSchedTarget target = air_sched_target_default(AIR_TARGET_X64_SYSV);
+    target.gpr_limit = 1;
+    AirSchedStats st;
+    assert(air_schedule_with_target(&f, NULL, &target, AIR_SCHED_MODE_FULL, &st));
+    assert(air_valid(&f));
+    assert(st.apter64_regions == 0 && st.csr_regions == 1);
+    assert(st.peak_gpr_before == 2 && st.peak_gpr_after == 2);
+    for (unsigned i = 1; i < K; ++i)
+      assert(v[i].a == i - 1 && v[i].b == i - 1);
+  }
+  {
+    /* Interleaved diamonds with repeated operands across indices > 127 so the
+     * CSR scheduler must reorder instructions to reduce live GPR pressure. */
+    AirValue v[K];
+    v[0] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 0};
+    v[1] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 1};
+    unsigned prev = 0;
+    unsigned idx = 2;
+    for (unsigned g = 0; g < 6 && idx + 40 < K; ++g) {
+      unsigned roots[8];
+      for (unsigned k = 0; k < 8; ++k)
+        roots[k] = idx++;
+      for (unsigned k = 0; k < 8; ++k)
+        v[roots[k]] = (AirValue){.op = AIR_ADD, .type = AIR_I64,
+                                 .a = k ? roots[k - 1] : prev, .b = 1};
+      unsigned doubled[8];
+      for (unsigned k = 0; k < 8; ++k) {
+        doubled[k] = idx++;
+        v[doubled[k]] = (AirValue){.op = AIR_ADD, .type = AIR_I64,
+                                   .a = roots[k], .b = roots[k]};
+      }
+      unsigned joined[8];
+      for (unsigned k = 0; k < 8; ++k) {
+        joined[k] = idx++;
+        v[joined[k]] = (AirValue){.op = AIR_XOR, .type = AIR_I64,
+                                  .a = doubled[k], .b = doubled[k]};
+      }
+      unsigned acc = joined[0];
+      for (unsigned k = 1; k < 8; ++k) {
+        unsigned next = idx++;
+        v[next] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = acc, .b = joined[k]};
+        acc = next;
+      }
+      prev = acc;
+    }
+    while (idx < K) {
+      v[idx] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = prev, .b = prev};
+      prev = idx++;
+    }
+    AirBlock block = {.start = 0, .end = K, .exit = AIR_RET, .result = prev};
+    uint8_t param_f64[2] = {0, 0};
+    AirFunction f = {.v = v, .nv = K, .vcap = K, .block = &block, .nb = 1,
+                     .bcap = 1, .argc = 2, .param_f64 = param_f64, .is_aot = 1};
+    AirSchedTarget target = air_sched_target_default(AIR_TARGET_X64_SYSV);
+    target.gpr_limit = 3;
+    AirSchedStats st;
+    assert(air_schedule_with_target(&f, NULL, &target, AIR_SCHED_MODE_FULL, &st));
+    assert(air_valid(&f));
+    assert(st.apter64_regions == 0 && st.csr_regions == 1);
+    assert(st.blocks_reordered == 1);
+    assert(st.peak_gpr_after < st.peak_gpr_before);
+  }
 }
 
 /* ARG is an ABI capture, not a pure constant. Keep even a late-used

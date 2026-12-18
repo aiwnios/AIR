@@ -205,6 +205,19 @@ static inline void x64_neg(X64Stream *s, unsigned dst) {
   x64_put(s, 0xf7, 1);
   x64_put(s, 0xd8u | (dst & 7u), 1);
 }
+static inline void x64_imul_imm(X64Stream *s, unsigned dst, unsigned src, int32_t imm) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  x64_put(s, x64_rex(dst, src), 1);
+  if (imm >= -128 && imm <= 127) {
+    x64_put(s, 0x6b, 1);
+    x64_put(s, x64_modrm(dst, src), 1);
+    x64_put(s, (uint8_t)imm, 1);
+  } else {
+    x64_put(s, 0x69, 1);
+    x64_put(s, x64_modrm(dst, src), 1);
+    x64_put(s, (uint32_t)imm, 4);
+  }
+}
 static inline void x64_not(X64Stream *s, unsigned dst) {
   if (dst >= 16) { s->failed = 1; return; }
   x64_put(s, x64_rex(0, dst), 1);

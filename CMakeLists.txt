@@ -188,6 +188,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_ctz COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_ctz.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_x64_add_immediate COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_add_immediate.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_global_rsp COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/global-rsp/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")

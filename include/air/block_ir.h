@@ -1206,6 +1206,60 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
 #if defined(AIR_ENABLE_EDGE_PLACEMENT) && AIR_ENABLE_EDGE_PLACEMENT
   air_place_edge_values(f);
 #endif
+  /* Track AirVars initialized in entry block before any read whose every
+     write in the function guarantees narrow zero- or sign-extension. */
+  enum { AIR_VAR_EXT_CAP = 512 };
+  uint8_t var_init[AIR_VAR_EXT_CAP];
+  uint8_t var_zext_w[AIR_VAR_EXT_CAP];
+  uint8_t var_sext_w[AIR_VAR_EXT_CAP];
+  unsigned tracked_vars = f->nvars <= AIR_VAR_EXT_CAP ? f->nvars : 0;
+  if (tracked_vars) {
+    uint8_t var_seen_get[AIR_VAR_EXT_CAP];
+    memset(var_init, 0, tracked_vars);
+    memset(var_seen_get, 0, tracked_vars);
+    memset(var_zext_w, 0, tracked_vars);
+    memset(var_sext_w, 0, tracked_vars);
+    for (unsigned i = f->block[0].start; i < f->block[0].end; i++) {
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_VGET) var_seen_get[v->imm] = 1;
+      else if (v->op == AIR_VSET && !var_seen_get[v->imm])
+        var_init[v->imm] = 1;
+    }
+    for (unsigned i = 0; i < f->nv; i++) {
+      const AirValue *v = &f->v[i];
+      if (v->op != AIR_VSET || !var_init[v->imm]) continue;
+      const AirValue *sv = &f->v[v->a];
+      uint8_t zw = 8, sw = 8;
+      if (air_int_width(sv->type) == 64 && air_int_width(f->vars[v->imm].type) == 64) {
+        if (AIR_ENABLE_LOCAL_COMBINE) {
+          AirLocalBits bits = air_local_bits(f, sv);
+          if ((bits.zero | UINT64_C(0xff)) == UINT64_MAX) zw = 1;
+          else if ((bits.zero | UINT64_C(0xffff)) == UINT64_MAX) zw = 2;
+          else if ((bits.zero | UINT64_C(0xffffffff)) == UINT64_MAX) zw = 4;
+        }
+        if (zw == 1) sw = 2;
+        else if (zw == 2) sw = 4;
+        if (sv->op == AIR_SEXT && (sv->aux == 1 || sv->aux == 2 || sv->aux == 4))
+          sw = (uint8_t)sv->aux;
+        else if (sv->op == AIR_LOAD && (sv->aux & 16) && !(sv->aux & ~31)) {
+          unsigned lw = (unsigned)sv->aux & 15u;
+          if (lw == 1 || lw == 2 || lw == 4) sw = (uint8_t)lw;
+        } else if (sv->op == AIR_IMM) {
+          int64_t iv = (int64_t)sv->imm;
+          if (iv >= INT8_MIN && iv <= INT8_MAX) sw = 1;
+          else if (iv >= INT16_MIN && iv <= INT16_MAX) sw = 2;
+          else if (iv >= INT32_MIN && iv <= INT32_MAX) sw = 4;
+        } else if (sv->op == AIR_SAR && f->v[sv->b].op == AIR_IMM) {
+          unsigned sh = (unsigned)(f->v[sv->b].imm & 63u);
+          if (sh >= 56) sw = 1;
+          else if (sh >= 48) sw = 2;
+          else if (sh >= 32) sw = 4;
+        }
+      }
+      if (zw > var_zext_w[v->imm]) var_zext_w[v->imm] = zw;
+      if (sw > var_sext_w[v->imm]) var_sext_w[v->imm] = sw;
+    }
+  }
   alloc->has_calls = 0;
   int literal_diamond = 0, edge_candidate = 0;
   int opaque_edges = f->nasms != 0;
@@ -1269,6 +1323,18 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       v->a = source[v->a];
       if (arity >= 2) v->b = source[v->b];
       if (arity == 3) v->c = source[v->c];
+      /* A narrow integer store discards upper bits, so unwrap redundant
+       * widening extensions on its value operand. */
+      if (v->op == AIR_STORE && !(v->aux & 32)) {
+        unsigned sw = (unsigned)v->aux & 15u;
+        const AirValue *sv = &f->v[v->b];
+        if ((sw == 1 || sw == 2 || sw == 4) &&
+            (sv->op == AIR_ZEXT || sv->op == AIR_SEXT) &&
+            (unsigned)sv->aux >= sw &&
+            air_int_width(f->v[sv->a].type) == 64) {
+          v->b = sv->a;
+        }
+      }
       if (reload && (v->op==AIR_LOAD || cache.count || (reload_extended && v->op==AIR_STORE))) {
         unsigned previous=air_reload_step(&cache,f,i,reload_extended);
         if (previous!=i) {
@@ -1329,6 +1395,15 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
         }
       }
       if (AIR_ENABLE_LOCAL_COMBINE && (v->op==AIR_ZEXT || v->op==AIR_SEXT)) {
+        if (a->op == AIR_VGET && tracked_vars &&
+            air_int_width(v->type) == 64 && air_int_width(a->type) == 64 &&
+            var_init[a->imm]) {
+          uint8_t known = v->op == AIR_ZEXT ? var_zext_w[a->imm] : var_sext_w[a->imm];
+          if (known && known <= (unsigned)v->aux) {
+            source[i] = v->a;
+            continue;
+          }
+        }
         unsigned kept=air_local_extend(f,b,&local,&cache,i);
         if (kept!=i) { source[i]=kept; continue; }
       }
