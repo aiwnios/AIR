@@ -176,3 +176,15 @@ AIR rejects that option. They were not changed to UNSUPPORTED or credited as
 passes. The native `-g` and `-funroll-loops` flag rejections are the highest
 volume torture blockers in these shards. Passing or failing these shards
 does not measure the remaining 24 shards.
+
+### `for` initializer declaration diagnostics
+
+To check the C23 removal of the earlier restriction to automatic and register
+objects, use the pinned `custom-compile` profile with the original
+`c99-fordecl-2.c`, `c99-fordecl-3.c`, and `c23-fordecl-1.c` through
+`c23-fordecl-4.c` (repeat `--case` once per file). On `4dc08e3`, the six files
+had 11 PASS and 18 FAIL: nine missing errors in strict C99 and nine missing
+`-Wc11-c23-compat` warnings in C23. The updated parser makes all 29 assertions
+pass. The native runtime fixture additionally checks that declarations work in
+C23, that references to existing tags do not warn, and that strict C99 still
+accepts an anonymous record type with an automatic object as its sole binding.

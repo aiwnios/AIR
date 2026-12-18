@@ -1334,6 +1334,40 @@ int main(void) {
                                "free-label-attribute.c", stderr=sp.PIPE)
         assert attributed_label.stderr.count("[-Wfree-labels]") == 1, attributed_label.stderr
         assert "a declaration is not a statement" in attributed_label.stderr, attributed_label.stderr
+        for_init = str(Path(__file__).with_name("frontend") / "for_init_dialects.c")
+        for flags, result, severity in (
+            (["-std=c23", "-pedantic-errors"], 0, None),
+            (["-std=c23", "-pedantic-errors", "-Wc11-c23-compat"], 0, "warning"),
+            (["-std=c23", "-Wc11-c23-compat", "-Werror"], 1, "error"),
+            (["-std=c23", "-Wc11-c23-compat", "-Werror", "-w"], 0, None),
+            (["-std=c11", "-Wc11-c23-compat"], 0, "warning"),
+            (["-std=c99", "-pedantic"], 0, "warning"),
+            (["-std=c99", "-pedantic-errors"], 1, "error"),
+            (["-std=c99", "-pedantic-errors", "-Wno-c11-c23-compat"], 0, None),
+            (["-std=c99"], 0, None),
+        ):
+            rc = sp.run([cc, *flags, "-fsyntax-only", for_init], cwd=root,
+                        env=env, text=True, capture_output=True)
+            assert rc.returncode == result, (flags, rc.stderr)
+            if severity:
+                assert rc.stderr.count(f": {severity}: ") == 9, (flags, rc.stderr)
+                assert rc.stderr.count("in 'for' loop initial declaration") == 9, rc.stderr
+                assert rc.stderr.count("declaration of non-variable") == 4, rc.stderr
+                for diagnostic in ("static variable 'i'", "'extern' variable 'shared'",
+                                   "'enum Introduced'", "'struct IntroducedRecord'",
+                                   "'union IntroducedUnion'"):
+                    assert diagnostic in rc.stderr, rc.stderr
+            else:
+                assert not rc.stderr, (flags, rc.stderr)
+        rc = sp.run([cc, "-std=c99", "-pedantic-errors", "-c", for_init, "-o", "invalid-for-init.o"],
+                    cwd=root, env=env, text=True, capture_output=True)
+        assert rc.returncode == 1 and not (root / "invalid-for-init.o").exists(), rc.stderr
+        for opt in ("-O0", "-O2"):
+            run(cc, "-std=c23", "-pedantic-errors", opt, for_init, "-o", "for-init")
+            run(str(root / "for-init"))
+            run(cc, "-std=c99", "-pedantic-errors", "-DONLY_VALID_FOR_INIT", opt, for_init,
+                "-o", "for-init")
+            run(str(root / "for-init"))
         label_attributes = str(Path(__file__).with_name("frontend") / "label_attributes.c")
         run(cc, "-std=c23", "-Wunused-label", "-Werror", label_attributes, "-o", "label-attributes")
         run(str(root / "label-attributes"))

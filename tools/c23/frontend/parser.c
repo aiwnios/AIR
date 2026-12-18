@@ -995,6 +995,37 @@ static Stmt *parse_declaration(Parser *p,bool file,SelectionDeclaration *selecti
   return s;
 }
 static Stmt *declaration(Parser *p,bool file){return parse_declaration(p,file,NULL);}
+
+static void check_for_init_declarations(Parser *p,SrcLoc at) {
+  const FeOptions *o=p->options;
+  if(!o||o->quiet||o->standard_year<1999||o->warn_c11_c23<0)return;
+  bool pedantic=!o->c23&&(o->warn_pedantic||o->pedantic_errors);
+  if(!pedantic&&o->warn_c11_c23==0)return;
+  const char *group=o->warn_c11_c23>0?"-Wc11-c23-compat":"-Wpedantic";
+  void (*diagnose)(SrcLoc,const char *,...)=
+    (pedantic&&o->pedantic_errors)||o->werror?fe_semantic_error:fe_warn;
+
+  /* The scope has just been entered and only the initial declaration has
+     been parsed. Inspect its own bindings, not the parent scope, so a
+     reference to an existing tag is not mistaken for a declaration. */
+  for(unsigned i=0;i<BUCKETS;i++){
+    for(Binding *b=p->scope->names.ordered[i];b;b=b->next){
+      Var *v=b->var;
+      if(v->kind!=V_OBJECT)
+        diagnose(at,"declaration of non-variable '%s' in 'for' loop initial declaration [%s]",b->name,group);
+      else if(v->block_static)
+        diagnose(v->loc,"declaration of static variable '%s' in 'for' loop initial declaration [%s]",b->name,group);
+      else if(!v->local)
+        /* An extern binding can share the Var of an earlier declaration. */
+        diagnose(at,"declaration of 'extern' variable '%s' in 'for' loop initial declaration [%s]",b->name,group);
+    }
+    for(Binding *b=p->scope->tags.ordered[i];b;b=b->next){
+      const char *kind=b->tag->kind==TY_STRUCT?"struct":b->tag->kind==TY_UNION?"union":"enum";
+      diagnose(at,"'%s %s' declared in 'for' loop initial declaration [%s]",kind,b->name,group);
+    }
+  }
+}
+
 static Stmt *block(Parser *p,bool new_scope) {
   SrcLoc loc=p_expect(p,"{").loc;
   if (new_scope) p_enter(p);
@@ -1447,7 +1478,10 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
     /* Preserve legacy GNU declaration initializers as an extension. */
     bool scoped=control_blocks(p)||p_is_type(p); if(scoped)p_enter(p);
     s->kind=S_FOR; s->lexical_scope=scoped;
-    if (p_is_type(p)) s->initial=declaration(p,false);
+    if (p_is_type(p)) {
+      s->initial=declaration(p,false);
+      check_for_init_declarations(p,t.loc);
+    }
     else if (!p_accept(p,";")) {
       Stmt *init=statement(S_EXPR,p_peek(p).loc); init->expr=p_expr(p);
       p_require_complete_value(init->expr);
