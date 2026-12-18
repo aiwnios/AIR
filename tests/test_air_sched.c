@@ -372,7 +372,31 @@ static void test_egraph_saturation_and_apter64(void) {
 #endif
 }
 
+/* The last node uses bit 63. Two uses in one instruction consume one
+ * distinct SSA value, so each step peaks at just the input and result. */
+static void test_apter64_repeated_operand(void) {
+  for (int mode = AIR_SCHED_MODE_FAST; mode <= AIR_SCHED_MODE_FULL; ++mode) {
+    AirValue v[64] = {{.op = AIR_ARG, .type = AIR_I64, .imm = 0}};
+    for (unsigned i = 1; i < 64; ++i)
+      v[i] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = i - 1, .b = i - 1};
+    AirBlock block = {.start = 0, .end = 64, .exit = AIR_RET, .result = 63};
+    uint8_t param_f64[1] = {0};
+    AirFunction f = {.v = v, .nv = 64, .vcap = 64, .block = &block, .nb = 1,
+                     .bcap = 1, .argc = 1, .param_f64 = param_f64, .is_aot = 1};
+    AirSchedTarget target = air_sched_target_default(AIR_TARGET_X64_SYSV);
+    target.gpr_limit = 1;
+    AirSchedStats st;
+    assert(air_schedule_with_target(&f, NULL, &target, (AirSchedMode)mode, &st));
+    assert(air_valid(&f));
+    assert(st.apter64_regions == 1 && st.csr_regions == 0);
+    assert(st.peak_gpr_before == 2 && st.peak_gpr_after == 2);
+    for (unsigned i = 1; i < 64; ++i)
+      assert(v[i].a == i - 1 && v[i].b == i - 1);
+  }
+}
+
 int main(void) {
+  test_apter64_repeated_operand();
   test_pressure_reduction_and_parity();
   test_hazards_and_memory_barriers();
   test_pgo_gating();

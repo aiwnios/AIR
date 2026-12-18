@@ -257,12 +257,62 @@ static void first_class_ranges(void) {
     assert(air_switch_table_target(map,sw.count,&j,i,7) == (i%3==2 ? 7 : i/3+1));
 }
 
+static void dense_cluster_with_fringe(void) {
+  /* Eight dense intervals, two distant intervals, and genuine table holes.
+   * The original selector (not its adjusted table index) selects the
+   * peeled ranges, including the first and last 64-bit keys. */
+  static const AirSwitchCase cases[] = {
+    {(uint64_t)INT64_MIN,1,2},
+    {(uint64_t)-8,2,1}, {(uint64_t)-5,3,0}, {(uint64_t)-3,4,0},
+    {(uint64_t)-1,5,1}, {1,6,0}, {2,7,0}, {4,8,2}, {7,9,0},
+    {(uint64_t)INT64_MAX-2,10,2},
+  };
+  AirValue v[12]={{.op=AIR_ARG,.type=AIR_I64}};
+  AirBlock b[12]={{.start=0,.end=1,.exit=AIR_SWITCH}};
+  for (unsigned j=1;j<LENGTH(b);j++) {
+    v[j]=(AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=j};
+    b[j]=(AirBlock){.start=j,.end=j+1,.exit=AIR_RET,.result=j};
+  }
+  uint8_t abi[]={0};
+  AirSwitchCase map[LENGTH(cases)];
+  memcpy(map,cases,sizeof map);
+  AirSwitch sw={0,LENGTH(cases),11};
+  AirFunction f={.v=v,.nv=LENGTH(v),.block=b,.nb=LENGTH(b),.argc=1,.param_f64=abi,
+                 .nswitches=1,.switches=&sw,.switch_cases=map,.nswitch_cases=LENGTH(cases)};
+  assert(air_valid(&f) && !air_switch_plan(&f,b).span);
+  AirSwitchCluster cluster=air_switch_cluster_plan(&f,b);
+  assert(cluster.first==1 && cluster.count==8 && cluster.table.first==(uint64_t)-8 &&
+         cluster.table.span==16 && cluster.table.guarded);
+#if defined(__linux__) && defined(__x86_64__)
+  for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_X64_WIN64;t++) {
+    AirMachineCode code={0};
+    assert(air_compile_copy(t,&f,&code) && code.size<2048);
+    void *entry=mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(entry!=MAP_FAILED);
+    memcpy(entry,code.bytes,code.size);
+    assert(mprotect(entry,code.size,PROT_READ|PROT_EXEC)==0);
+    uint64_t (*fn)(uint64_t)=entry;
+    uint64_t random=7;
+    for (unsigned i=0;i<2048;i++) {
+      random=random*UINT64_C(6364136223846793005)+1;
+      uint64_t x=i<32 ? (uint64_t)i-16 : i<37 ? (uint64_t)INT64_MIN+i-32 :
+                 i<42 ? (uint64_t)INT64_MAX+i-41 : random;
+      uint64_t result=t==AIR_TARGET_X64_WIN64 ? call_dispatch_win(entry,x) : fn(x);
+      assert(result==air_switch_find(&f,&sw,x));
+    }
+    assert(munmap(entry,code.size)==0);
+    air_machine_code_dispose(&code);
+  }
+#endif
+}
+
 int main(void) {
 #if defined(__linux__) && defined(__x86_64__)
   leaf_switch_homes();
 #endif
   for (int mode=0;mode<12;mode++) dispatch(mode);
   first_class_ranges();
+  dense_cluster_with_fringe();
   const char *ir="air 3\nfn f i64 i64\nswitchrange -1 10 1\nswitchmap 0 1 2\n"
                  "block 0\n0 = arg i64 0 0 0 0 0\nswitch 0 0\n"
                  "block 1\n1 = imm i64 0 0 0 0 12\nret 1\nblock 2\ntrap\n";

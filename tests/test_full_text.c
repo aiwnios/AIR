@@ -23,6 +23,14 @@ static void all_opcodes(void) {
       "call 0 1 0 0 0 0 0 -1 0 0\nraw 90 0 0\nblock 0\n"
       "0 = arg i64 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"
       "2 = %s i64 0 1 1 %d %d\nret 0\n",name,aux,imm);
+    if (op == AIR_STACK_ALLOC)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 16\n"
+        "2 = stack_alloc u64 0 0 0 16 0\nret 1\n");
+    if (op == AIR_SYSV_VA_START)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nflags 1 0 0 0\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
+        "2 = sysv_va_start u64 0 0 0 0 0\nret 1\n");
     if (op == AIR_FCONVERT)
       n = snprintf(text,sizeof text,"air 3\nfn f f64 f32\nblock 0\n"
         "0 = arg f32 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"

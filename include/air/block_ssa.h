@@ -254,8 +254,9 @@ static void air_ssa_compact_vars(AirFunction *f) {
   f->nvars = count;
 }
 
-static __attribute__((noinline)) AirSsaStats air_global_ssa(AirFunction *f,
-                                                            AirAllocation *a) {
+static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *f,
+                                                                   AirAllocation *a,
+                                                                   int frame_slots) {
   AirSsaStats stats = {0};
   if (f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_SSA_LIMIT ||
       f->nvars > AIR_SSA_LIMIT || f->npins || f->nasms) return stats;
@@ -292,7 +293,7 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa(AirFunction *f,
   if (stats.folds || stats.dead) air_ssa_compact_vars(f);
   /* Reject the frame domain if any address escapes or call can
    * observe a frame. The existing fact proves aligned disjoint 8B slots. */
-  if (!left || f->ncalls || f->bc_fail_fn) return stats;
+  if (!frame_slots || !left || f->ncalls || f->bc_fail_fn) return stats;
   AirScalarFrameSlot slots[AIR_SSA_SLOTS];
   air_fold_frame_addresses(f, a);
   unsigned count = air_collect_scalar_frame_slots(f, a, slots, left, 1);
@@ -312,4 +313,9 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa(AirFunction *f,
       air_ssa_slot(f, &g, access, 1, private_local, a, &stats);
   }
   return stats;
+}
+
+/* Embedded callers with stronger frame-ownership proofs retain this policy. */
+static inline AirSsaStats air_global_ssa(AirFunction *f, AirAllocation *a) {
+  return air_global_ssa_policy(f, a, 1);
 }

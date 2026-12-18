@@ -13,7 +13,17 @@ static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out,
 static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize) {
   if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);
+  if ((f->param_stack||f->sysv_ret_abi) && target!=AIR_TARGET_X64_SYSV)
+    return air_compile_fail(error,"stack-by-value parameters or special return ABI requires x86-64 SysV",0);
+  for(unsigned j=0;j<f->ncall_args;j++)if(f->call_args[j].on_stack.size &&
+      target!=AIR_TARGET_X64_SYSV)
+    return air_compile_fail(error,"stack-by-value call ABI requires x86-64 SysV",0);
+  if(target!=AIR_TARGET_X64_SYSV)for(unsigned j=0;j<f->ncalls;j++)
+    if(f->calls[j].sysv_ret_abi)return air_compile_fail(error,"special call return ABI requires x86-64 SysV",0);
   if (!f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
+  for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].x64_tls_gd &&
+      (target!=AIR_TARGET_X64_SYSV || !relocs))
+    return air_compile_fail(error,"ELF TLS access requires relocatable x86-64 SysV output",0);
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
 #if AIR_EXPERIMENTAL_E2K_PACKED
@@ -30,14 +40,17 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
   }
 #endif
-  if (vectorize && f->is_aot && f->use_cfg_analysis &&
+  if (vectorize && f->is_aot && f->use_cfg_analysis && !f->x64_no_sse &&
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;
     if (air_vectorize_frame_copy(f,&widened)) {
       int ok=compile_impl(target,&widened,out,relocs,error,legalize,0);
       free(widened.v);
       free(widened.block);
-      if (ok) return 1;
+      if (ok) {
+        f->x64_frame_base_disp=widened.x64_frame_base_disp;
+        return 1;
+      }
       if (error) *error=(AirCompileError){0}; /* Optional AOT transform. */
     }
   }
@@ -45,6 +58,10 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     AirFunction legalized;
     if (air_lower_integer_copy(target,f,&legalized)) {
       int ok=compile_impl(target,&legalized,out,relocs,error,0,0);
+      /* The machine bytes use this finalized frame layout, not the copy's
+         initial input state. Native frame-backed asm relocations still
+         reference the original function after the temporary copy is freed. */
+      if (ok)f->x64_frame_base_disp=legalized.x64_frame_base_disp;
       air_free_integer_copy(&legalized);
       return ok;
     }

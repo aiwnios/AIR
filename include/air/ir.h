@@ -91,6 +91,7 @@ typedef struct {
   int aux;
   uint64_t imm;
   int line;
+  unsigned debug_location; /* opaque optional source location ID, zero means none */
 } AirValue;
 
 /* Optional, semantics-free frontend hint on a full-width ADD: the constant
@@ -126,10 +127,23 @@ typedef struct {
 } AirVar;
 
 typedef struct {
+  unsigned size, align; /* nonzero size supplies a SysV stack-by-value block */
+} AirStackArg;
+typedef struct {
   unsigned val;
   uint8_t is_f64;
+  AirStackArg on_stack;
 } AirCallArg;
 
+/* Two classes packed low-eightbyte first: 0 unused, 1 INTEGER, 2 SSE.
+ * Register-class aggregate results use a private padded 16-byte home.
+ * Whole marker 3 means scalar x87 ST0 (a 10-byte payload); 7 means
+ * COMPLEX_X87, with ST0/ST1 at offsets 0/16 of a 32-byte home.
+ * These are not eightbyte classes. All forms are x86-64 SysV only. */
+enum { AIR_ABI_INTEGER=1, AIR_ABI_SSE=2, AIR_ABI_X87=3, AIR_ABI_COMPLEX_X87=7 };
+static inline unsigned air_x87_result_slots(unsigned abi) {
+  return abi==AIR_ABI_COMPLEX_X87?2u:abi==AIR_ABI_X87?1u:0u;
+}
 typedef struct {
   unsigned arg_start;
   unsigned nargs;
@@ -143,6 +157,16 @@ typedef struct {
   int short_data_idx;
   int vargc_imm;
   unsigned vargc_val;
+  uint8_t sysv_ret_abi;
+  int32_t sysv_ret_offset; /* logical frame offset of padded result home */
+  /* Relocatable x86-64 ELF TLS access. A zero-argument AIR_CALL reserves a
+     normal ABI call boundary; the ELF sequence supplies the TLS index in RDI.
+     short_data_idx identifies __tls_get_addr, tls_gd_data_idx the TLS symbol. */
+  uint8_t x64_skip_rax_setup; /* private no-SSE variadic callee does not read AL */
+  uint8_t x64_ms_abi; /* outbound fixed-prototype integer/pointer Microsoft x64 edge */
+  uint8_t x64_tls_gd;
+  int tls_gd_data_idx;
+  unsigned vararg_fixed; /* ABI slots before the default-promoted tail, including hidden sret */
 } AirCall;
 
 typedef struct {
@@ -196,6 +220,11 @@ static inline unsigned air_cmp_chunk(unsigned chunk, unsigned size, unsigned wid
 struct AirE2kStats;
 struct AirE2kBlockMap;
 
+enum { AIR_X64_OPT_VIRTUAL_SSA = 1u, AIR_X64_OPT_VIRTUAL_LICM = 2u };
+typedef struct {
+  unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;
+} AirX64OptStats;
+
 typedef struct {
   AirValue *v;
   unsigned nv, vcap;
@@ -214,11 +243,30 @@ typedef struct {
   AirRawAsm *asms;
   unsigned nasms, asmcap;
   uint8_t *param_f64;
+  const AirStackArg *param_stack; /* optional array with argc entries */
   unsigned argc, param_cap;
   int ret_f64;
+  uint8_t sysv_ret_abi; /* AIR_RET consumes the padded result's address */
   int is_vararg;
   int is_aot;
   int use_avx;
+  uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
+  uint8_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
+  AirX64OptStats *x64_opt_stats; /* Optional borrowed pre-scheduler statistics. */
+  /* Optional x64 encoder-native DWARF state stream. A negative register
+     sets CFA (rsp-entry= -1, rsp-after-push= -2, rbp= -3); zero offset for
+     an ordinary register restores its initial rule. SIZE_MAX resets. */
+  void (*x64_cfi)(void *,size_t,int,int);
+  void *x64_cfi_context;
+  void (*x64_debug)(void *,size_t,unsigned); /* emitted PC offset + source ID; SIZE_MAX resets */
+  void *x64_debug_context;
+  /* Optional placement-time bytes for a raw fragment. Called before copying
+     the fragment, with its offset from the final function entry. */
+  void (*x64_place_raw)(void *,unsigned,size_t,AirRawAsm *);
+  void *x64_place_raw_context;
+  int x64_frame_base_disp; /* output: final frame-base offset in rbp-relative x64 layout */
+  uint8_t x64_realign_rsp; /* accept 8-byte incoming stack, keep outgoing stack 16-byte aligned */
+  uint8_t x64_no_sse, x64_no_x87; /* prohibit compiler-generated FP/SIMD instructions */
   uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
   uint8_t target_features;   /* AIR_FEATURE_*; zero keeps baseline ISA. */
   uint8_t has_setjmp;        /* Calls setjmp/getcontext: frame must outlive tail calls. */

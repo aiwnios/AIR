@@ -258,8 +258,8 @@ static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
 
 /* Run after folding/threading and liveness. One bounded rewrite per scan.
  * No new edges, arbitrary loads, FP environment effects or physical pins. */
-static __attribute__((noinline)) int air_licm(AirFunction *f, AirAllocation *a,
-                                              unsigned level) {
+static __attribute__((noinline)) int air_licm_policy(AirFunction *f, AirAllocation *a,
+                                                     unsigned level, int frame_slots) {
   if (f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_LICM_VALUES ||
       f->nvars > AIR_LICM_VALUES || f->ncall_args > 2 * AIR_LICM_VALUES ||
       (level < 2 && f->ncalls) ||
@@ -286,7 +286,7 @@ static __attribute__((noinline)) int air_licm(AirFunction *f, AirAllocation *a,
     if (f->v[i].op == AIR_LADDR) return 0;
 
   AirLicmSlot slots[AIR_LICM_SLOTS];
-  unsigned ns = air_licm_slots(f, a, slots, level);
+  unsigned ns = frame_slots ? air_licm_slots(f, a, slots, level) : 0;
   uint64_t headers = cfg.headers;
   unsigned attempts = level >= 2 ? 64 : 32;
   while (headers && attempts) {
@@ -352,4 +352,9 @@ static __attribute__((noinline)) int air_licm(AirFunction *f, AirAllocation *a,
     }
   }
   return 0;
+}
+
+/* The existing embedded policy retains its separate proven-frame modes. */
+static inline int air_licm(AirFunction *f, AirAllocation *a, unsigned level) {
+  return air_licm_policy(f, a, level, 1);
 }

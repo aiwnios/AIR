@@ -127,6 +127,9 @@ static int air_tco_frame_escapes(const AirFunction *f) {
 
 /* Function-wide safety preconditions shared by self-tail-recursion and sibling TCO. */
 static int air_tco_function_eligible(const AirFunction *f) {
+  if(f->param_stack||f->sysv_ret_abi)return 0;
+  for(unsigned j=0;j<f->ncall_args;j++)if(f->call_args[j].on_stack.size)return 0;
+  for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].sysv_ret_abi)return 0;
   if (!f || !f->nb || !f->block || (!f->nv && f->nb == 0)) return 0;
   /* Variadic functions unpack caller-supplied argument save areas that cannot
    * be reconstructed on a loop backedge or transferred via a tail jump. */
@@ -457,7 +460,7 @@ static unsigned air_mark_sibling_tail_calls(AirFunction *f) {
     if (r != cid) continue;
 
     AirCall *c = &f->calls[f->v[cid].aux];
-    if (c->is_vararg || c->ret_f64 != (uint8_t)(f->ret_f64 != 0)) continue;
+    if (c->x64_tls_gd || c->is_vararg || c->ret_f64 != (uint8_t)(f->ret_f64 != 0)) continue;
 
     /* Collapse any trailing pure values/copies after `cid` into NOPs so native
      * backends see `cid` as the final live instruction before `AIR_RET`. */

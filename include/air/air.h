@@ -32,7 +32,9 @@ typedef enum {
   AIR_RELOC_AARCH64_REL, AIR_RELOC_RV64_REL, AIR_RELOC_RAW,
   AIR_RELOC_WASM_I64, /* 10-byte i64.const signed LEB128 absolute address. */
   AIR_RELOC_E2K_LITERAL64, /* 8 bytes: LE high word followed by LE low word. */
-  AIR_RELOC_S390X_REL /* 6-byte larl with 32-bit signed halfword disp at +2. */
+  AIR_RELOC_S390X_REL, /* 6-byte larl with 32-bit signed halfword disp at +2. */
+  AIR_RELOC_X64_ABS32, AIR_RELOC_X64_ABS32S, /* ELF absolute 32-bit address */
+  AIR_RELOC_X64_TLSGD /* ELF general-dynamic TLS index */
 } AirRelocKind;
 
 typedef struct {

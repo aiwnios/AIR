@@ -14,7 +14,7 @@
  *      A target-aware cost model then extracts the lowest-latency / lowest-
  *      pressure equivalent DAG in-place without growing f->v[].
  *   2. Empirical microbenchmarking of AIR scheduling regions (N <= 64) shows
- *      Apter-64 columnar bitmask storage (uint64_t preds[64]/succs[64]/reach[64],
+ *      Apter-64 columnar bitmask storage (uint64_t preds[64]/succs[64]/operands[64],
  *      zero heap allocation, L1d-resident) is 1.08x-1.79x faster than heap-
  *      allocated CSR edge lists, with single-instruction edge deduplication
  *      and ready-set checks. Regions with N <= 64 use the Apter-64 fast path;
@@ -150,6 +150,10 @@ static MemKind classify_mem(AirOp op) {
   case AIR_BOUNDS_CHECK:
   case AIR_SEG_LOAD:
   case AIR_RAW_ASM:
+  case AIR_SYSV_VA_START:
+  case AIR_STACK_ALLOC:
+  case AIR_STACK_SAVE:
+  case AIR_STACK_RESTORE:
   case AIR_PIN_GET:
   case AIR_PIN_SET:
   case AIR_WASM_TRY:
@@ -167,6 +171,7 @@ static unsigned op_latency(const AirValue *v, const AirSchedTarget *t) {
   case AIR_NOP:
   case AIR_ARG:
   case AIR_FRAME_ADDR:
+  case AIR_X64_ABS_ADDR32:
   case AIR_DATA_ADDR:
   case AIR_SHORT_ADDR:
   case AIR_LADDR:
@@ -1023,9 +1028,13 @@ static int rp_excess(int gpr, int fpr, const AirSchedTarget *t) {
   return eg + ef;
 }
 
+static int rp_critical_limit(unsigned limit) {
+  return limit > 2 ? (int)limit - 2 : 0;
+}
+
 static int rp_critical(int gpr, int fpr, const AirSchedTarget *t) {
-  int cg_lim = t->gpr_limit > 2 ? (int)t->gpr_limit - 2 : 0;
-  int cf_lim = t->fpr_limit > 2 ? (int)t->fpr_limit - 2 : 0;
+  int cg_lim = rp_critical_limit(t->gpr_limit);
+  int cf_lim = rp_critical_limit(t->fpr_limit);
   int cg = gpr > cg_lim ? gpr - cg_lim : 0;
   int cf = fpr > cf_lim ? fpr - cf_lim : 0;
   return cg + cf;
@@ -1061,16 +1070,15 @@ static int cand_better(const SchedCand *try_c, const SchedCand *best,
 }
 
 /* ---- Apter-64 Columnar Bitmask Fast Path (N <= 64, zero heap alloc) ---- */
-static void eval_order_apter64(const AirFunction *f, const uint64_t *succs,
+static void eval_order_apter64(const uint64_t *operands, const uint64_t *succs,
                                const uint8_t *rc, const uint8_t *lat,
                                const unsigned *init_rem, const unsigned *order,
-                               unsigned n, unsigned win_lo, unsigned win_hi,
+                               unsigned n,
                                const AirSchedTarget *t,
                                unsigned *peak_gpr_out, unsigned *peak_fpr_out,
                                unsigned *cycles_out) {
   unsigned rem[SCHED_APTER_MAX];
   unsigned ready_cyc[SCHED_APTER_MAX];
-  unsigned ops[32];
   for (unsigned i = 0; i < n; i++) {
     rem[i] = init_rem[i];
     ready_cyc[i] = 0;
@@ -1086,9 +1094,10 @@ static void eval_order_apter64(const AirFunction *f, const uint64_t *succs,
     if (gpr > (int)peak_g) peak_g = (unsigned)gpr;
     if (fpr > (int)peak_f) peak_f = (unsigned)fpr;
 
-    unsigned nops = collect_window_ops(f, win_lo + u, win_lo, win_hi, ops, 32);
-    for (unsigned j = 0; j < nops; j++) {
-      unsigned op = ops[j];
+    uint64_t inputs = operands[u];
+    while (inputs) {
+      unsigned op = (unsigned)__builtin_ctzll(inputs);
+      inputs &= inputs - 1;
       if (rem[op] > 0 && --rem[op] == 0) {
         if (rc[op] == RC_GPR && gpr > 0) gpr--;
         else if (rc[op] == RC_FPR && fpr > 0) fpr--;
@@ -1117,7 +1126,7 @@ static int schedule_window_apter64(const AirFunction *f,
   unsigned n = win_hi - win_lo;
   uint64_t preds[SCHED_APTER_MAX] = {0};
   uint64_t succs[SCHED_APTER_MAX] = {0};
-  uint64_t reach[SCHED_APTER_MAX] = {0};
+  uint64_t operands[SCHED_APTER_MAX];
   uint16_t depth[SCHED_APTER_MAX] = {0};
   uint16_t height[SCHED_APTER_MAX] = {0};
   uint16_t slack[SCHED_APTER_MAX] = {0};
@@ -1179,7 +1188,6 @@ static int schedule_window_apter64(const AirFunction *f,
     if (f__ != SCHED_NONE && f__ != t__) { \
       preds[t__] |= (UINT64_C(1) << f__); \
       succs[f__] |= (UINT64_C(1) << t__); \
-      reach[t__] |= reach[f__] | (UINT64_C(1) << f__); \
     } \
   } while (0)
 
@@ -1192,6 +1200,9 @@ static int schedule_window_apter64(const AirFunction *f,
       init_rem[ops[j]]++;
       APTER_ADD_EDGE(ops[j], i);
     }
+    /* Only SSA edges consume registers. Snapshot them before adding
+     * variable, memory and exception ordering constraints to this row. */
+    operands[i] = preds[i];
 
     if (v->op == AIR_VGET && f->nvars) {
       unsigned vid = (unsigned)v->imm;
@@ -1277,7 +1288,7 @@ static int schedule_window_apter64(const AirFunction *f,
   unsigned orig_order[SCHED_APTER_MAX];
   for (unsigned i = 0; i < n; i++) orig_order[i] = i;
   unsigned before_gpr = 0, before_fpr = 0, before_cyc = 0;
-  eval_order_apter64(f, succs, rc, lat, init_rem, orig_order, n, win_lo, win_hi,
+  eval_order_apter64(operands, succs, rc, lat, init_rem, orig_order, n,
                      t, &before_gpr, &before_fpr, &before_cyc);
 
   uint64_t top_done = 0, bot_done = 0, sched_mask = 0;
@@ -1305,6 +1316,10 @@ static int schedule_window_apter64(const AirFunction *f,
   unsigned bot_cyc = 0, bot_issued = 0, bot_unit[3] = {0, 0, 0};
   unsigned unit_cap[3] = {t->alu_units, t->fp_units, t->mem_units};
 
+  /* Below both critical thresholds neither pressure penalty can change.
+   * Check both endpoints since a candidate can also relieve pressure. */
+  int crit_g = rp_critical_limit(t->gpr_limit);
+  int crit_f = rp_critical_limit(t->fpr_limit);
   while (top_pos < bot_pos) {
     SchedCand best = {.valid = 0};
     uint64_t tr = top_ready & ~sched_mask;
@@ -1314,19 +1329,21 @@ static int schedule_window_apter64(const AirFunction *f,
       int dg = 0, df = 0;
       if (rc[u] == RC_GPR && rem_top[u] > 0) dg++;
       else if (rc[u] == RC_FPR && rem_top[u] > 0) df++;
-      unsigned nops = collect_window_ops(f, win_lo + u, win_lo, win_hi, ops, 32);
-      for (unsigned j = 0; j < nops; j++) {
-        unsigned op = ops[j];
+      uint64_t inputs = operands[u];
+      while (inputs) {
+        unsigned op = (unsigned)__builtin_ctzll(inputs);
+        inputs &= inputs - 1;
         if (rem_top[op] == 1) {
           if (rc[op] == RC_GPR) dg--;
           else if (rc[op] == RC_FPR) df--;
         }
       }
       int ng = top_gpr + dg, nf = top_fpr + df;
+      int pressure = ng > crit_g || nf > crit_f || top_gpr > crit_g || top_fpr > crit_f;
       SchedCand c = {
         .node = u, .at_top = 1, .valid = 1,
-        .excess_delta = rp_excess(ng, nf, t) - rp_excess(top_gpr, top_fpr, t),
-        .critical_delta = rp_critical(ng, nf, t) - rp_critical(top_gpr, top_fpr, t),
+        .excess_delta = pressure ? rp_excess(ng, nf, t) - rp_excess(top_gpr, top_fpr, t) : 0,
+        .critical_delta = pressure ? rp_critical(ng, nf, t) - rp_critical(top_gpr, top_fpr, t) : 0,
         .max_delta = (ng > top_max_g ? ng - top_max_g : 0) +
                      (nf > top_max_f ? nf - top_max_f : 0),
         .stall = top_ready_cyc[u] > top_cyc ? top_ready_cyc[u] - top_cyc : 0,
@@ -1347,19 +1364,21 @@ static int schedule_window_apter64(const AirFunction *f,
           if (rc[u] == RC_GPR) dg--;
           else if (rc[u] == RC_FPR) df--;
         }
-        unsigned nops = collect_window_ops(f, win_lo + u, win_lo, win_hi, ops, 32);
-        for (unsigned j = 0; j < nops; j++) {
-          unsigned op = ops[j];
+        uint64_t inputs = operands[u];
+        while (inputs) {
+          unsigned op = (unsigned)__builtin_ctzll(inputs);
+          inputs &= inputs - 1;
           if (!live_bot[op]) {
             if (rc[op] == RC_GPR) dg++;
             else if (rc[op] == RC_FPR) df++;
           }
         }
         int ng = bot_gpr + dg, nf = bot_fpr + df;
+        int pressure = ng > crit_g || nf > crit_f || bot_gpr > crit_g || bot_fpr > crit_f;
         SchedCand c = {
           .node = u, .at_top = 0, .valid = 1,
-          .excess_delta = rp_excess(ng, nf, t) - rp_excess(bot_gpr, bot_fpr, t),
-          .critical_delta = rp_critical(ng, nf, t) - rp_critical(bot_gpr, bot_fpr, t),
+          .excess_delta = pressure ? rp_excess(ng, nf, t) - rp_excess(bot_gpr, bot_fpr, t) : 0,
+          .critical_delta = pressure ? rp_critical(ng, nf, t) - rp_critical(bot_gpr, bot_fpr, t) : 0,
           .max_delta = (ng > bot_max_g ? ng - bot_max_g : 0) +
                        (nf > bot_max_f ? nf - bot_max_f : 0),
           .stall = bot_ready_cyc[u] > bot_cyc ? bot_ready_cyc[u] - bot_cyc : 0,
@@ -1395,9 +1414,10 @@ static int schedule_window_apter64(const AirFunction *f,
       else if (rc[u] == RC_FPR && rem_top[u] > 0) top_fpr++;
       if (top_gpr > top_max_g) top_max_g = top_gpr;
       if (top_fpr > top_max_f) top_max_f = top_fpr;
-      unsigned nops = collect_window_ops(f, win_lo + u, win_lo, win_hi, ops, 32);
-      for (unsigned j = 0; j < nops; j++) {
-        unsigned op = ops[j];
+      uint64_t inputs = operands[u];
+      while (inputs) {
+        unsigned op = (unsigned)__builtin_ctzll(inputs);
+        inputs &= inputs - 1;
         if (rem_top[op] > 0 && --rem_top[op] == 0) {
           if (rc[op] == RC_GPR && top_gpr > 0) top_gpr--;
           else if (rc[op] == RC_FPR && top_fpr > 0) top_fpr--;
@@ -1427,9 +1447,10 @@ static int schedule_window_apter64(const AirFunction *f,
         if (rc[u] == RC_GPR && bot_gpr > 0) bot_gpr--;
         else if (rc[u] == RC_FPR && bot_fpr > 0) bot_fpr--;
       }
-      unsigned nops = collect_window_ops(f, win_lo + u, win_lo, win_hi, ops, 32);
-      for (unsigned j = 0; j < nops; j++) {
-        unsigned op = ops[j];
+      uint64_t inputs = operands[u];
+      while (inputs) {
+        unsigned op = (unsigned)__builtin_ctzll(inputs);
+        inputs &= inputs - 1;
         if (!live_bot[op]) {
           live_bot[op] = 1;
           if (rc[op] == RC_GPR) bot_gpr++;
@@ -1450,7 +1471,7 @@ static int schedule_window_apter64(const AirFunction *f,
   }
 
   unsigned after_gpr = 0, after_fpr = 0, after_cyc = 0;
-  eval_order_apter64(f, succs, rc, lat, init_rem, order_out, n, win_lo, win_hi,
+  eval_order_apter64(operands, succs, rc, lat, init_rem, order_out, n,
                      t, &after_gpr, &after_fpr, &after_cyc);
 
   int ex_before = rp_excess((int)before_gpr, (int)before_fpr, t);

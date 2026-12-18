@@ -84,7 +84,7 @@ A target-aware cost model then extracts the lowest-latency, lowest-pressure equi
 
 Once the DAG is extracted, AIR builds its dependency graph covering SSA RAW edges, `AirVar` RAW/WAR/WAW hazards, frame-disambiguated memory aliasing, and call/atomic/trap barriers.
 
-For regions up to 64 instructions (which covers the overwhelming majority of real basic blocks), AIR uses **Apter-64 columnar bitmask storage**: three fixed arrays `uint64_t preds[64]`, `succs[64]`, and `reach[64]` sitting right on the stack in L1d with zero heap allocation. Adding an edge is a single bit OR (automatic deduplication!). Checking whether a node is ready is a single bitmask compare. Empirical microbenchmarking shows this Apter-64 representation is **1.08x to 1.79x faster** than heap-allocated CSR edge lists. Regions with `64 < N <= 256` fall back seamlessly to CSR.
+For regions up to 64 instructions (which covers the overwhelming majority of real basic blocks), AIR uses **Apter-64 columnar bitmask storage**: three fixed arrays `uint64_t preds[64]`, `succs[64]`, and `operands[64]` on the stack. Each operand mask records the unique SSA inputs before memory and ordering edges are added. Candidate scoring and register pressure updates reuse these masks. Adding an edge uses bitwise OR to deduplicate it. Checking whether a node is ready is a single bitmask compare. Empirical microbenchmarking shows this Apter-64 representation is **1.08x to 1.79x faster** than heap-allocated CSR edge lists. Regions with `64 < N <= 256` fall back seamlessly to CSR.
 
 ### LLVM-Inspired Pressure and Latency Heuristics
 

@@ -178,16 +178,50 @@ static inline AirSwitchKind air_switch_compact(const AirFunction *f, const AirBl
 /* Four-byte relative entries, up to 16 KiB/table and at least 50% density.
  * Use a tree for the rest. An unchecked table needs an actual range proof,
  * even when a missing default is represented by a trap. */
-static inline AirSwitchPlan air_switch_plan(const AirFunction *f, const AirBlock *b) {
-  const AirSwitch *sw = &f->switches[b->target];
-  if (!sw->count) return (AirSwitchPlan){0};
-  const AirSwitchCase *c = &f->switch_cases[sw->start];
-  uint64_t first = c[0].key, last = c[sw->count - 1].key + c[sw->count - 1].span;
+static inline AirSwitchPlan air_switch_plan_cases(const AirFunction *f, const AirBlock *b,
+                                                 const AirSwitchCase *c, unsigned count) {
+  uint64_t first = c[0].key, last = c[count - 1].key + c[count - 1].span;
   uint64_t diff = last - first;  /* wraps across zero, not across signed order */
   if (diff >= 4096) return (AirSwitchPlan){0};
   uint64_t occupied = 0;
-  for (unsigned j = 0; j < sw->count; j++) occupied += c[j].span + 1;
+  for (unsigned j = 0; j < count; j++) occupied += c[j].span + 1;
   if (occupied < 5 || diff + 1 > 2 * occupied) return (AirSwitchPlan){0};
   int guards = !air_switch_range_proven(f, b, first, last);
   return (AirSwitchPlan){first,(unsigned)diff + 1,guards};
+}
+
+static inline AirSwitchPlan air_switch_plan(const AirFunction *f, const AirBlock *b) {
+  const AirSwitch *sw = &f->switches[b->target];
+  if (!sw->count) return (AirSwitchPlan){0};
+  return air_switch_plan_cases(f, b, f->switch_cases + sw->start, sw->count);
+}
+
+enum { AIR_SWITCH_CLUSTER_OUTLIERS = 2 };
+typedef struct {
+  AirSwitchPlan table;
+  unsigned first, count; /* subarray of the original sorted case array */
+} AirSwitchCluster;
+
+/* Try one sufficiently large dense table with a small peeled fringe. The
+ * constant search budget and four entries per interval cap avoid turning a
+ * handful of long ranges, or multiple sparse clusters, into large tables.
+ * This is a structure-based heuristic, not a claim about case frequency. */
+static inline AirSwitchCluster air_switch_cluster_plan(const AirFunction *f, const AirBlock *b) {
+  const AirSwitch *sw = &f->switches[b->target];
+  AirSwitchCluster best = {0};
+  if (sw->count < 9) return best;
+  const AirSwitchCase *c = &f->switch_cases[sw->start];
+  for (unsigned peel = 1; peel <= AIR_SWITCH_CLUSTER_OUTLIERS; peel++) {
+    unsigned count = sw->count - peel;
+    if (count < 8) break;
+    for (unsigned left = 0; left <= peel; left++) {
+      AirSwitchPlan p = air_switch_plan_cases(f, b, c + left, count);
+      if (p.span && p.span <= 4 * count && (!best.count || p.span < best.table.span)) {
+        p.guarded = 1; /* Misses must test the excluded cases, not default immediately. */
+        best = (AirSwitchCluster){p,left,count};
+      }
+    }
+    if (best.count) break; /* Prefer covering more intervals. */
+  }
+  return best;
 }

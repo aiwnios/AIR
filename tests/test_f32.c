@@ -50,8 +50,20 @@ int main(void) {
     "0 = arg f32 0 0 0 0 0\n1 = arg f64 0 0 0 0 1\n"
     "2 = fadd f32 0 1 0 0 0\nret 2\n";
   assert(!air_text_parse(bad,strlen(bad),NULL));
+  AirTextProgram *vp=air_text_parse(call,strlen(call),NULL);
+  assert(vp);
+  AirFunction *vf=air_text_function(vp);
+  AirMachineCode code={0};
+  vf->calls[0].is_vararg=1;
+  vf->calls[0].vararg_fixed=1;
+  assert(!air_compile_copy(AIR_TARGET_X64_SYSV,vf,&code)); /* second F32 is not promoted */
+  vf->calls[0].vararg_fixed=3;
+  assert(!air_compile_copy(AIR_TARGET_X64_SYSV,vf,&code)); /* beyond end */
+  vf->calls[0].vararg_fixed=2;
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV,vf,&code));
+  air_machine_code_dispose(&code);
+  air_text_free(vp);
   AirTextProgram *p = air_text_parse(test,strlen(test),NULL);
-  AirMachineCode code = {0};
   assert(p && air_compile_copy(AIR_TARGET_AARCH64,air_text_function(p),&code));
   air_machine_code_dispose(&code);
   assert(air_compile_copy(AIR_TARGET_RV64,air_text_function(p),&code));

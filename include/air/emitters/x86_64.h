@@ -311,6 +311,13 @@ static inline unsigned x64_lea_rip(X64Stream *s, unsigned dst) {
   x64_put(s, 0, 4);
   return site;
 }
+/* FLD m80real (DB /5) / FSTP m80real (DB /7). */
+static inline void x64_x87_mem(X64Stream *s, unsigned base, int32_t disp, int pop_to_mem) {
+  if(base>=16){s->failed=1;return;}
+  x64_put_rex_opt(s,0,0,0,base);
+  x64_put(s,0xdb,1);
+  x64_mem_disp(s,pop_to_mem?7:5,base,disp);
+}
 static inline void x64_load_mem(X64Stream *s, unsigned dst, unsigned base,
                                 int32_t disp, int width, int is_signed) {
   if (dst >= 16 || base >= 16) { s->failed = 1; return; }
@@ -659,10 +666,10 @@ static inline void x64_movdqu_ldst(X64Stream *s, unsigned xmm, unsigned base,
 }
 
 static inline void x64_copy_run(X64Stream *s, unsigned dst, unsigned src,
-                                unsigned tmp, unsigned xmm, size_t size, int backward) {
+                                unsigned tmp, unsigned xmm, size_t size, int backward,int use_sse) {
   int32_t off = backward ? (int32_t)size : 0;
   int32_t rem = (int32_t)size;
-  while (rem >= 16) {
+  while (use_sse && rem >= 16) {
     if (backward) off -= 16;
     x64_movdqu_ldst(s, xmm, src, off, 0);
     x64_movdqu_ldst(s, xmm, dst, off, 1);
@@ -681,26 +688,26 @@ static inline void x64_copy_run(X64Stream *s, unsigned dst, unsigned src,
 }
 
 static inline void x64_memcpy_small(X64Stream *s, unsigned dst, unsigned src,
-                                    unsigned tmp, unsigned xmm, size_t size) {
+                                    unsigned tmp, unsigned xmm, size_t size,int use_sse) {
   x64_cmp_rr(s, dst, src);
   unsigned jbe_site = x64_jcc_rel32(s, 0x6); /* jbe fwd */
-  x64_copy_run(s, dst, src, tmp, xmm, size, 1);
+  x64_copy_run(s, dst, src, tmp, xmm, size, 1,use_sse);
   unsigned jmp_site = x64_jmp_rel32(s);
   unsigned fwd_pc = s->len;
   uint32_t d1 = fwd_pc - (jbe_site + 4);
   if (!s->failed && jbe_site + 4 <= s->len) memcpy(s->bytes + jbe_site, &d1, 4);
-  x64_copy_run(s, dst, src, tmp, xmm, size, 0);
+  x64_copy_run(s, dst, src, tmp, xmm, size, 0,use_sse);
   unsigned end_pc = s->len;
   uint32_t d2 = end_pc - (jmp_site + 4);
   if (!s->failed && jmp_site + 4 <= s->len) memcpy(s->bytes + jmp_site, &d2, 4);
 }
 
 static inline void x64_memset_small(X64Stream *s, unsigned dst, unsigned tmp,
-                                    unsigned xmm, size_t size, unsigned byte) {
+                                    unsigned xmm, size_t size, unsigned byte,int use_sse) {
   uint64_t magic = (uint64_t)(byte & 0xffu) * 0x0101010101010101ULL;
   x64_imm(s, tmp, magic);
   int32_t off = 0, rem = (int32_t)size;
-  if (rem >= 16) {
+  if (use_sse && rem >= 16) {
     x64_movq_i2f(s, xmm, tmp, 0);
     /* punpcklqdq xmm, xmm -> 66 [rex] 0f 6c modrm */
     x64_pd_op(s, 0x6c, xmm, xmm);

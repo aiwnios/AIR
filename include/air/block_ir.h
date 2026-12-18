@@ -27,15 +27,20 @@ static inline int air_arity(AirOp op) {
   case AIR_ARG:
   case AIR_IMM:
   case AIR_VGET:
+  case AIR_STACK_SAVE:
   case AIR_FRAME_ADDR:
   case AIR_PIN_GET:
   case AIR_PIN_ADDR:
+  case AIR_X64_ABS_ADDR32:
   case AIR_DATA_ADDR:
   case AIR_SHORT_ADDR:
   case AIR_LADDR:
   case AIR_SEG_LOAD:
   case AIR_RAW_ASM:
     return 0;
+  case AIR_STACK_ALLOC:
+  case AIR_SYSV_VA_START:
+  case AIR_STACK_RESTORE:
   case AIR_COPY:
   case AIR_VSET:
   case AIR_PIN_SET:
@@ -106,6 +111,10 @@ static inline int air_arity(AirOp op) {
 */
 static inline int air_has_side_effect(AirOp op) {
   switch (op) {
+  case AIR_STACK_ALLOC:
+  case AIR_SYSV_VA_START:
+  case AIR_STACK_SAVE:
+  case AIR_STACK_RESTORE:
   case AIR_VSET:
   case AIR_PIN_GET:
   case AIR_PIN_SET:
@@ -180,9 +189,27 @@ static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int a
 
 #include "switch.h"
 
+static int air_sysv_ret_valid(unsigned abi, int floating) {
+  if(!abi)return 1;
+  if(floating)return 0;
+  if(air_x87_result_slots(abi))return 1;
+  return abi<=15 && (abi&3) && (abi&3)!=3 && (abi>>2)!=3;
+}
+
 static int air_valid(const AirFunction *f) {
   if (!f->nb || f->nb > AIR_MAX_BLOCKS || f->nv > AIR_MAX_VALUES)
     return 0;
+  /* Stack-area offsets are signed displacements. Reject impossible input
+     bounds before adding the frame bytes or rounding individual objects. */
+  if(!air_sysv_ret_valid(f->sysv_ret_abi,f->ret_f64))return 0;
+  unsigned mem_params=0;
+  if(f->param_stack)for(unsigned j=0;j<f->argc;j++) {
+    AirStackArg a=f->param_stack[j];
+    if(!a.size)continue;
+    if(f->param_f64[j] || !a.align || a.align>16 || (a.align&(a.align-1)) ||
+       mem_params>(1u<<24)-16 || a.size>(1u<<24)-16-mem_params) return 0;
+    mem_params+=a.size+16;
+  }
   unsigned end = 0, switch_budget = AIR_MAX_VALUES;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
@@ -193,6 +220,10 @@ static int air_valid(const AirFunction *f) {
       int arity = air_arity(v->op);
       if (arity < 0 || (unsigned)v->type >= AIR_TYPE_COUNT)
         return 0;
+      if (v->op == AIR_X64_ABS_ADDR32 && v->type!=AIR_I64 && v->type!=AIR_U64) return 0;
+      if (v->op == AIR_SYSV_VA_START && !f->is_vararg) return 0;
+      if (v->op == AIR_STACK_ALLOC &&
+          (v->aux <= 0 || (v->aux & (v->aux-1)) || v->type != AIR_U64)) return 0;
       if (v->op == AIR_ARG && v->imm >= f->argc)
         return 0;
       if ((v->op == AIR_ICMP && (unsigned)v->aux > AIR_CC_UGE) ||
@@ -234,15 +265,34 @@ static int air_valid(const AirFunction *f) {
         if ((unsigned)v->aux >= f->ncalls)
           return 0;
         const AirCall *c = &f->calls[v->aux];
+        if(c->x64_tls_gd && (!c->is_short || c->ret_f64 || c->sysv_ret_abi ||
+                            c->nargs || c->is_vararg || c->has_vargc_val ||
+                            c->is_self_tail || c->short_data_idx<0 ||
+                            c->tls_gd_data_idx<0 || v->type!=AIR_U64 ||
+                            f->npins))
+          return 0;
+        int home_size=c->sysv_ret_abi==AIR_ABI_COMPLEX_X87?32:16;
+        if(!air_sysv_ret_valid(c->sysv_ret_abi,c->ret_f64) ||
+           (c->sysv_ret_abi && (c->sysv_ret_offset>-home_size ||
+                               -(int64_t)c->sysv_ret_offset>f->frame_size)))return 0;
         if (!c->is_short && !air_operand(b->start, i, v->a))
           return 0;
-        if (c->arg_start > f->ncall_args || c->nargs > f->ncall_args-c->arg_start)
+        if (c->arg_start > f->ncall_args || c->nargs > f->ncall_args-c->arg_start ||
+            c->vararg_fixed>c->nargs || (!c->is_vararg && c->vararg_fixed))
           return 0;
+        unsigned mem_args=0;
         for (unsigned j = 0; j < c->nargs; j++) {
           const AirCallArg *arg = &f->call_args[c->arg_start + j];
+          AirStackArg a=arg->on_stack;
+          if(a.size){
+            if(arg->is_f64 || !a.align || a.align>16 || (a.align&(a.align-1)) ||
+               mem_args>(1u<<24)-16 || a.size>(1u<<24)-16-mem_args) return 0;
+            mem_args+=a.size+16;
+          }
           if (!air_operand(b->start, i, arg->val))
             return 0;
-          if (f->v[arg->val].type == AIR_F32 && (!arg->is_f64 || c->is_vararg))
+          if (f->v[arg->val].type == AIR_F32 &&
+              (!arg->is_f64 || (c->is_vararg && j>=c->vararg_fixed)))
             return 0; /* C variadic callers must promote float explicitly. */
         }
         if (c->has_vargc_val && !air_operand(b->start, i, c->vargc_val))
@@ -257,6 +307,9 @@ static int air_valid(const AirFunction *f) {
       return 0;
     if (air_exit_has_value(b->exit) &&
         !air_operand(b->start, b->end, b->result))
+      return 0;
+    if (b->exit==AIR_RET && air_x87_result_slots(f->sysv_ret_abi) &&
+        air_int_width(f->v[b->result].type)!=64)
       return 0;
     if (air_exit_has_value(b->exit) &&
         f->v[b->result].type == AIR_F32 && (b->exit != AIR_RET || !f->ret_f64))

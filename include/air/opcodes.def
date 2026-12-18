@@ -71,3 +71,13 @@ AIR_OPCODE(AIR_WASM_AOT_YIELD, wasm_aot_yield)  /* a = self, b = next; bundle yi
 #if AIR_EXPERIMENTAL_E2K_PACKED
 AIR_OPCODE(AIR_V128_ARITH_MEM, v128_arith_mem) /* dst=a, lhs=b, rhs=c; aux=AirVecArithOp */
 #endif
+/* Dynamic stack areas are scoped. The returned stack mark may be restored
+ * only on the dominated paths that captured it in this activation. */
+AIR_OPCODE(AIR_STACK_SAVE, stack_save)
+AIR_OPCODE(AIR_STACK_RESTORE, stack_restore) /* a=mark */
+AIR_OPCODE(AIR_STACK_ALLOC, stack_alloc) /* a=byte count; aux=power-of-two alignment */
+/* Initializes a SysV AMD64 va_list at a. Valid in a variadic function only. */
+AIR_OPCODE(AIR_SYSV_VA_START, sysv_va_start)
+/* Direct x86-64 ELF symbol address; type U64 zero-extends the relocated
+ * immediate, I64 sign-extends. aux is the symbol id, imm is its addend. */
+AIR_OPCODE(AIR_X64_ABS_ADDR32, x64_abs_addr32)
