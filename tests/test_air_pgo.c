@@ -377,13 +377,13 @@ static void test_pgo_profile_container_and_merge(void) {
   uint64_t c2[3] = {5, 10, 3};
   assert(air_pgo_profile_add(&prof, "alpha", c1, 3));
   assert(air_pgo_profile_add(&prof, "alpha", c2, 3));
-  const uint64_t *got = air_pgo_profile_find(&prof, "alpha", 3);
-  assert(got != NULL);
+  uint64_t got[3] = {0};
+  assert(air_pgo_profile_find(&prof, "alpha", 3, got));
   assert(got[0] == 15u);
   assert(got[1] == UINT64_MAX); /* saturating uint64 accumulation */
   assert(got[2] == 10u);
-  assert(air_pgo_profile_find(&prof, "alpha", 4) == NULL);
-  assert(air_pgo_profile_find(&prof, "missing", 3) == NULL);
+  assert(!air_pgo_profile_find(&prof, "alpha", 4, NULL));
+  assert(!air_pgo_profile_find(&prof, "missing", 3, NULL));
 
   char path1[256], path2[256];
 #if defined(__linux__)
@@ -410,10 +410,12 @@ static void test_pgo_profile_container_and_merge(void) {
   AirPgoProfile loaded;
   air_pgo_profile_init(&loaded);
   assert(air_pgo_profile_load(&loaded, path1));
-  const uint64_t *a_got = air_pgo_profile_find(&loaded, "alpha", 3);
-  const uint64_t *b_got = air_pgo_profile_find(&loaded, "beta", 2);
-  assert(a_got && a_got[0] == 40u && a_got[1] == UINT64_MAX && a_got[2] == 40u);
-  assert(b_got && b_got[0] == 42u && b_got[1] == 42u);
+  uint64_t a_got[3] = {0};
+  uint64_t b_got[2] = {0};
+  assert(air_pgo_profile_find(&loaded, "alpha", 3, a_got));
+  assert(air_pgo_profile_find(&loaded, "beta", 2, b_got));
+  assert(a_got[0] == 40u && a_got[1] == UINT64_MAX && a_got[2] == 40u);
+  assert(b_got[0] == 42u && b_got[1] == 42u);
 
   /* Deterministic serialization: saving empty delta produces identical bytes. */
   AirPgoProfile empty;
@@ -768,6 +770,74 @@ static void test_pgo_instrument_direct_and_cb(void) {
   free_test_air_fn(&f_cb);
 }
 
+#if defined(__linux__)
+typedef struct {
+  AirPgoProfile *prof;
+  const char *path;
+  int stop;
+} PgoConcurrentCtx;
+
+static void *pgo_reader_thread(void *arg) {
+  PgoConcurrentCtx *ctx = (PgoConcurrentCtx *)arg;
+  for (int i = 0; i < 1500; i++) {
+    uint64_t counts[3] = {0};
+    uint16_t probs[3] = {0};
+    int has_prob = 0;
+    if (air_pgo_profile_find_ex(ctx->prof, "hot_fn", 0x12345678ULL, 3,
+                                counts, probs, &has_prob)) {
+      assert(counts[0] >= 1u);
+      if (has_prob) assert(probs[0] == 50000u);
+    }
+    (void)air_pgo_profile_find(ctx->prof, "hot_fn", 3, counts);
+  }
+  return NULL;
+}
+
+static void *pgo_writer_thread(void *arg) {
+  PgoConcurrentCtx *ctx = (PgoConcurrentCtx *)arg;
+  const uint64_t inc[3] = {1, 2, 3};
+  const uint16_t prob[3] = {50000u, AIR_PGO_PROB_NEUTRAL, AIR_PGO_PROB_NEUTRAL};
+  for (int i = 0; i < 400; i++) {
+    assert(air_pgo_profile_add_ex(ctx->prof, "hot_fn", 0x12345678ULL, inc, 3, prob));
+    if ((i & 31) == 0)
+      assert(air_pgo_profile_load(ctx->prof, ctx->path));
+  }
+  return NULL;
+}
+
+static void test_pgo_concurrent_find_load_add(void) {
+  char path[256];
+  snprintf(path, sizeof path, "/tmp/test_air_pgo_conc_%lu.aipgo", (unsigned long)getpid());
+  remove(path);
+
+  AirPgoProfile prof;
+  air_pgo_profile_init(&prof);
+  const uint64_t seed_cnt[3] = {10, 20, 30};
+  const uint16_t seed_prob[3] = {50000u, AIR_PGO_PROB_NEUTRAL, AIR_PGO_PROB_NEUTRAL};
+  assert(air_pgo_profile_add_ex(&prof, "hot_fn", 0x12345678ULL, seed_cnt, 3, seed_prob));
+  assert(air_pgo_profile_merge_save(&prof, path));
+
+  PgoConcurrentCtx ctx = {.prof = &prof, .path = path, .stop = 0};
+  pthread_t readers[4], writers[2];
+  for (int i = 0; i < 4; i++)
+    assert(pthread_create(&readers[i], NULL, pgo_reader_thread, &ctx) == 0);
+  for (int i = 0; i < 2; i++)
+    assert(pthread_create(&writers[i], NULL, pgo_writer_thread, &ctx) == 0);
+  for (int i = 0; i < 4; i++) assert(pthread_join(readers[i], NULL) == 0);
+  for (int i = 0; i < 2; i++) assert(pthread_join(writers[i], NULL) == 0);
+
+  uint64_t final_cnt[3] = {0};
+  uint16_t final_prob[3] = {0};
+  int has_prob = 0;
+  assert(air_pgo_profile_find_ex(&prof, "hot_fn", 0x12345678ULL, 3,
+                                 final_cnt, final_prob, &has_prob));
+  assert(final_cnt[0] >= 10u && has_prob && final_prob[0] == 50000u);
+
+  air_pgo_profile_free(&prof);
+  remove(path);
+}
+#endif
+
 int main(void) {
   test_pgo_helpers();
   test_pgo_regalloc_and_frame_weights();
@@ -776,5 +846,8 @@ int main(void) {
   test_pgo_profile_container_and_merge();
   test_pgo_derive_hints_and_attach();
   test_pgo_instrument_direct_and_cb();
+#if defined(__linux__)
+  test_pgo_concurrent_find_load_add();
+#endif
   return 0;
 }

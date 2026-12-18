@@ -129,5 +129,41 @@ int main(void) {
   assert(air_compile(AIR_TARGET_X64_SYSV,&f,&code) && v[2].op == AIR_IMM);
   assert(v[2].imm == 12);
   air_machine_code_dispose(&code);
+
+  /* Regression: air_compile_copy must deep-copy switches, switch_cases, and
+   * param_f64 instead of borrowing caller pointers or leaking/double-freeing. */
+  {
+    AirValue sv[] = {
+      {.op=AIR_ARG,.type=AIR_I64,.imm=0},
+      {.op=AIR_IMM,.type=AIR_I64,.imm=10},
+      {.op=AIR_IMM,.type=AIR_I64,.imm=20},
+      {.op=AIR_IMM,.type=AIR_I64,.imm=30},
+    };
+    AirBlock sb[] = {
+      {.start=0,.end=1,.exit=AIR_SWITCH,.result=0,.target=0},
+      {.start=1,.end=2,.exit=AIR_RET,.result=1},
+      {.start=2,.end=3,.exit=AIR_RET,.result=2},
+      {.start=3,.end=4,.exit=AIR_RET,.result=3},
+    };
+    AirSwitch sw[] = {{.start=0,.count=2,.default_block=3}};
+    AirSwitchCase sc[] = {{.key=1,.block=1,.span=0},{.key=2,.block=2,.span=0}};
+    uint8_t pf[] = {0};
+    AirFunction sf = {
+      AIR_LITERAL(sv, sb),
+      .switches=sw, .nswitches=1, .switchcap=1,
+      .switch_cases=sc, .nswitch_cases=2, .switch_casecap=2,
+      .param_f64=pf, .argc=1, .param_cap=1,
+    };
+    for (int target = AIR_TARGET_X64_SYSV; target <= AIR_TARGET_S390X; target++) {
+      if (target == AIR_TARGET_WASM64 || target == AIR_TARGET_WASM32 ||
+          target == AIR_TARGET_WASM64_AUX)
+        continue;
+      AirMachineCode smc = {0};
+      assert(air_compile_copy(target, &sf, &smc) && smc.size > 0);
+      assert(sf.switches == sw && sf.switch_cases == sc && sf.param_f64 == pf);
+      assert(sw[0].default_block == 3 && sc[0].block == 1 && sc[1].block == 2);
+      air_machine_code_dispose(&smc);
+    }
+  }
   return 0;
 }

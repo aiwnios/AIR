@@ -438,6 +438,84 @@ static void test_setjmp_blocks_tco(void) {
   free_fn(&f);
 }
 
+/* 8. Regression: self-tail-recursion with an AIR_F32 parameter & return value
+ * must preserve AIR_F32 (not collapse !param_f64[j] to I64 or F32 to F64). */
+static void test_f32_param_tco(void) {
+  /* sum_f32(n, acc, step): if (n <= 0) return acc; return sum_f32(n - 1, acc + step, step); */
+  uint8_t pf64[] = {0, 1, 1};
+  AirVar vars[] = {
+    { .type = AIR_I64, .uses = 4 },
+    { .type = AIR_F32, .uses = 4 },
+    { .type = AIR_F32, .uses = 4 },
+  };
+  AirCall calls[] = {{ .arg_start = 0, .nargs = 3, .ret_f64 = 1, .is_self_tail = 1 }};
+  AirCallArg cargs[] = {
+    { .val = 11, .is_f64 = 0 }, /* n - 1 */
+    { .val = 14, .is_f64 = 1 }, /* acc + step (AIR_F32) */
+    { .val = 13, .is_f64 = 1 }, /* step (AIR_F32) */
+  };
+  AirValue v[] = {
+    /* B0 */
+    { .op = AIR_ARG,  .type = AIR_I64, .imm = 0 },                 /* 0: n */
+    { .op = AIR_VSET, .type = AIR_I64, .a = 0, .imm = 0 },         /* 1 */
+    { .op = AIR_ARG,  .type = AIR_F32, .imm = 1 },                 /* 2: acc (F32) */
+    { .op = AIR_VSET, .type = AIR_F32, .a = 2, .imm = 1 },         /* 3 */
+    { .op = AIR_ARG,  .type = AIR_F32, .imm = 2 },                 /* 4: step (F32) */
+    { .op = AIR_VSET, .type = AIR_F32, .a = 4, .imm = 2 },         /* 5 */
+    { .op = AIR_IMM,  .type = AIR_I64, .imm = 0 },                 /* 6: 0 */
+    { .op = AIR_ICMP, .type = AIR_I64, .a = 0, .b = 6, .aux = AIR_CC_SGT }, /* 7 */
+    /* B1: return acc */
+    { .op = AIR_VGET, .type = AIR_F32, .imm = 1 },                 /* 8 */
+    /* B2: return sum_f32(n - 1, acc + step, step) */
+    { .op = AIR_VGET, .type = AIR_I64, .imm = 0 },                 /* 9: n */
+    { .op = AIR_IMM,  .type = AIR_I64, .imm = 1 },                 /* 10: 1 */
+    { .op = AIR_SUB,  .type = AIR_I64, .a = 9, .b = 10 },          /* 11: n - 1 */
+    { .op = AIR_VGET, .type = AIR_F32, .imm = 1 },                 /* 12: acc */
+    { .op = AIR_VGET, .type = AIR_F32, .imm = 2 },                 /* 13: step */
+    { .op = AIR_FADD, .type = AIR_F32, .a = 12, .b = 13 },         /* 14: acc + step */
+    { .op = AIR_IMM,  .type = AIR_I64, .imm = 0 },                 /* 15: dummy callee */
+    { .op = AIR_CALL, .type = AIR_F32, .a = 15, .aux = 0 },        /* 16: self tail call */
+  };
+  AirBlock b[] = {
+    { .start = 0, .end = 8, .exit = AIR_JNZ, .result = 7, .target = 2 },
+    { .start = 8, .end = 9, .exit = AIR_RET, .result = 8 },
+    { .start = 9, .end = 17, .exit = AIR_RET, .result = 16 },
+  };
+  AirFunction f = {
+    .v = (AirValue *)copy_heap(v, 17, sizeof *v), .nv = 17, .vcap = 17,
+    .block = (AirBlock *)copy_heap(b, 3, sizeof *b), .nb = 3, .bcap = 3,
+    .vars = (AirVar *)copy_heap(vars, 3, sizeof *vars), .nvars = 3, .varcap = 3,
+    .calls = (AirCall *)copy_heap(calls, 1, sizeof *calls), .ncalls = 1, .callcap = 1,
+    .call_args = (AirCallArg *)copy_heap(cargs, 3, sizeof *cargs), .ncall_args = 3, .call_argcap = 3,
+    .param_f64 = (uint8_t *)copy_heap(pf64, 3, 1), .argc = 3, .param_cap = 3,
+    .ret_f64 = 1,
+  };
+  assert(air_valid(&f));
+  assert(air_optimize_tail_recursion(&f, 0) == 1);
+  assert(air_valid(&f));
+  assert(count_calls(&f) == 0);
+  /* Newly synthesized parameter AirVars must preserve AIR_F32 types. */
+  assert(f.nvars == 6);
+  assert(f.vars[3].type == AIR_I64);
+  assert(f.vars[4].type == AIR_F32);
+  assert(f.vars[5].type == AIR_F32);
+  compile_all_targets(&f, 1);
+
+#if AIR_HAS_HOST_EXEC && AIR_TCO_HAS_MMAP
+  AirMachineCode code = {0};
+  assert(air_compile_copy(AIR_HOST_TARGET, &f, &code));
+  size_t mlen = 0;
+  float (*fn)(int64_t, float, float) = (float (*)(int64_t, float, float))alloc_exec(&code, &mlen);
+  assert(fn(0, 1.25f, 0.5f) == 1.25f);
+  assert(fn(1000, 0.5f, 0.25f) == 250.5f);
+  /* Verify true F32 rounding semantics: 16777216.0f + 1.0f == 16777216.0f in IEEE-754 binary32. */
+  assert(fn(10, 16777216.0f, 1.0f) == 16777216.0f);
+  munmap((void *)fn, mlen);
+  air_machine_code_dispose(&code);
+#endif
+  free_fn(&f);
+}
+
 int main(void) {
   test_countdown_tco();
   test_sum_tail_tco();
@@ -446,6 +524,7 @@ int main(void) {
   test_escaping_frame_not_transformed();
   test_sibling_tail_call();
   test_setjmp_blocks_tco();
+  test_f32_param_tco();
   puts("test_air_tco: PASS");
   return 0;
 }

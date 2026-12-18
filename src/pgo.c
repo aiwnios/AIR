@@ -240,27 +240,40 @@ int air_pgo_profile_add(AirPgoProfile *prof, const char *name,
   return air_pgo_profile_add_ex(prof, name, 0, counts, nblocks, NULL);
 }
 
-const uint64_t *air_pgo_profile_find_ex(const AirPgoProfile *prof,
-                                        const char *name, uint64_t cfg_hash,
-                                        unsigned nblocks,
-                                        const uint16_t **branch_prob_out) {
-  if (branch_prob_out) *branch_prob_out = NULL;
-  if (!prof || !name || !*name || !nblocks) return NULL;
+int air_pgo_profile_find_ex(const AirPgoProfile *prof, const char *name,
+                            uint64_t cfg_hash, unsigned nblocks,
+                            uint64_t *counts_out, uint16_t *branch_prob_out,
+                            int *has_branch_prob_out) {
+  if (has_branch_prob_out) *has_branch_prob_out = 0;
+  if (!prof || !name || !*name || !nblocks) return 0;
   AirPgoProfile *mprof = (AirPgoProfile *)(uintptr_t)prof;
   pgo_lock(&mprof->lock);
   int idx = pgo_find_index_unlocked(prof, name, cfg_hash, nblocks, cfg_hash != 0);
-  const uint64_t *ret = NULL;
+  int found = 0;
   if (idx >= 0) {
-    ret = prof->entries[idx].counts;
-    if (branch_prob_out) *branch_prob_out = prof->entries[idx].branch_prob;
+    const AirPgoEntry *e = &prof->entries[idx];
+    if (counts_out)
+      memcpy(counts_out, e->counts, (size_t)nblocks * sizeof *counts_out);
+    if (has_branch_prob_out)
+      *has_branch_prob_out = (e->branch_prob != NULL);
+    if (branch_prob_out) {
+      if (e->branch_prob) {
+        memcpy(branch_prob_out, e->branch_prob,
+               (size_t)nblocks * sizeof *branch_prob_out);
+      } else {
+        for (unsigned i = 0; i < nblocks; i++)
+          branch_prob_out[i] = AIR_PGO_PROB_NEUTRAL;
+      }
+    }
+    found = 1;
   }
   pgo_unlock(&mprof->lock);
-  return ret;
+  return found;
 }
 
-const uint64_t *air_pgo_profile_find(const AirPgoProfile *prof,
-                                     const char *name, unsigned nblocks) {
-  return air_pgo_profile_find_ex(prof, name, 0, nblocks, NULL);
+int air_pgo_profile_find(const AirPgoProfile *prof, const char *name,
+                         unsigned nblocks, uint64_t *counts_out) {
+  return air_pgo_profile_find_ex(prof, name, 0, nblocks, counts_out, NULL, NULL);
 }
 
 static int pgo_load_into_unlocked(AirPgoProfile *dst, const char *path) {

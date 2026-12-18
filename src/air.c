@@ -142,7 +142,7 @@ void air_relocs_dispose(AirRelocs *relocs) {
 }
 
 static void *copy_array(const void *src, size_t count, size_t stride) {
-  if (!count || count > SIZE_MAX / stride) return NULL;
+  if (!count || !src || count > SIZE_MAX / stride) return NULL;
   size_t bytes = count * stride;
   void *p = malloc(bytes);
   if (p) memcpy(p, src, bytes);
@@ -152,20 +152,74 @@ static void *copy_array(const void *src, size_t count, size_t stride) {
 int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out) {
   if (!compile_inputs_valid(f, out, 0) || (!f->skip_verify && !air_valid(f))) return 0;
   AirFunction w = *f;
-  w.v = copy_array(f->v, f->nv, sizeof *f->v);
-  w.block = copy_array(f->block, f->nb, sizeof *f->block);
-  w.vars = copy_array(f->vars, f->nvars, sizeof *f->vars);
-  w.calls = copy_array(f->calls, f->ncalls, sizeof *f->calls);
-  w.call_args = copy_array(f->call_args, f->ncall_args, sizeof *f->call_args);
-  w.vcap = w.nv;
-  w.bcap = w.nb;
-  w.varcap = w.nvars;
-  w.callcap = w.ncalls;
-  w.call_argcap = w.ncall_args;
-  /* The baseline optimizer doesn't grow these arrays. If allocation failed,
-   * air_compile rejects the missing arrays before they can be accessed. */
-  int ok = air_compile(target, &w, out);
-  free(w.v); free(w.block); free(w.vars); free(w.calls); free(w.call_args);
+  w.v = NULL; w.vcap = 0;
+  w.block = NULL; w.bcap = 0;
+  w.switches = NULL; w.switchcap = 0;
+  w.switch_cases = NULL; w.switch_casecap = 0;
+  w.vars = NULL; w.varcap = 0;
+  w.calls = NULL; w.callcap = 0;
+  w.call_args = NULL; w.call_argcap = 0;
+  w.asms = NULL; w.asmcap = 0;
+  w.param_f64 = NULL; w.param_cap = 0;
+  w.param_stack = NULL;
+
+  int ok = 1;
+  if (f->nv) {
+    w.v = copy_array(f->v, f->nv, sizeof *f->v);
+    w.vcap = f->nv;
+    ok &= w.v != NULL;
+  }
+  if (ok && f->nb) {
+    w.block = copy_array(f->block, f->nb, sizeof *f->block);
+    w.bcap = f->nb;
+    ok &= w.block != NULL;
+  }
+  if (ok && f->nswitches) {
+    w.switches = copy_array(f->switches, f->nswitches, sizeof *f->switches);
+    w.switchcap = f->nswitches;
+    ok &= w.switches != NULL;
+  }
+  if (ok && f->nswitch_cases) {
+    w.switch_cases = copy_array(f->switch_cases, f->nswitch_cases, sizeof *f->switch_cases);
+    w.switch_casecap = f->nswitch_cases;
+    ok &= w.switch_cases != NULL;
+  }
+  if (ok && f->nvars) {
+    w.vars = copy_array(f->vars, f->nvars, sizeof *f->vars);
+    w.varcap = f->nvars;
+    ok &= w.vars != NULL;
+  }
+  if (ok && f->ncalls) {
+    w.calls = copy_array(f->calls, f->ncalls, sizeof *f->calls);
+    w.callcap = f->ncalls;
+    ok &= w.calls != NULL;
+  }
+  if (ok && f->ncall_args) {
+    w.call_args = copy_array(f->call_args, f->ncall_args, sizeof *f->call_args);
+    w.call_argcap = f->ncall_args;
+    ok &= w.call_args != NULL;
+  }
+  if (ok && f->argc) {
+    if (f->param_f64) {
+      w.param_f64 = copy_array(f->param_f64, f->argc, sizeof *f->param_f64);
+      w.param_cap = f->argc;
+      ok &= w.param_f64 != NULL;
+    }
+    if (ok && f->param_stack) {
+      w.param_stack = copy_array(f->param_stack, f->argc, sizeof *f->param_stack);
+      ok &= w.param_stack != NULL;
+    }
+  }
+  if (ok) ok = air_compile(target, &w, out);
+  free(w.v);
+  free(w.block);
+  free(w.switches);
+  free(w.switch_cases);
+  free(w.vars);
+  free(w.calls);
+  free(w.call_args);
+  free(w.param_f64);
+  free((void *)w.param_stack);
   return ok;
 }
 

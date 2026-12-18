@@ -901,8 +901,9 @@ static void test_live_t1_to_t2_measured_pgo(void) {
   /* 19 / 20 = 95% -> Q16 = 62258 (not neutral 32768!). */
   assert(hints->branch_prob[0] > 62000u && hints->branch_prob[0] != AIR_PGO_PROB_NEUTRAL);
 
-  const uint64_t *prof_cnt = air_pgo_profile_find(&prof, "skewed_branch", 4);
-  assert(prof_cnt != NULL && prof_cnt[0] == 20u && prof_cnt[1] == 1u && prof_cnt[2] == 19u);
+  uint64_t prof_cnt[4] = {0};
+  assert(air_pgo_profile_find(&prof, "skewed_branch", 4, prof_cnt));
+  assert(prof_cnt[0] == 20u && prof_cnt[1] == 1u && prof_cnt[2] == 19u);
 
   /* Tier-2 calls remain exact and no longer increment Tier-1 counters. */
   assert(fn(0) == 11);
@@ -1004,7 +1005,7 @@ static void test_live_multithread_pgo_concurrent_tsan(void) {
     assert(st[k].promote_stats[1].pgo_source == AIR_TIER_PGO_LIVE);
     const AirPgoHints *h = air_tier_entry_pgo_hints(tes[k]);
     assert(h != NULL && h->block_counts[0] > 0);
-    assert(air_pgo_profile_find(&shared_prof, names[k], 4) != NULL);
+    assert(air_pgo_profile_find(&shared_prof, names[k], 4, NULL));
     air_tier_entry_free(tes[k]);
     assert(st[k].alloc_count == st[k].free_count);
     free(f[k].vars);

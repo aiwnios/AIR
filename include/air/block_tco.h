@@ -278,6 +278,59 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
     return 0;
   }
 
+  /* Infer exact parameter AirType from actual AIR_ARG values (and tail-call
+   * argument values for unread parameters) so AIR_F32 and exact integer types
+   * are preserved instead of collapsing !param_f64[j] to AIR_I64 or F32 to F64. */
+  AirType *param_types = f->argc ? (AirType *)malloc(f->argc * sizeof *param_types) : NULL;
+  uint8_t *param_seen = f->argc ? (uint8_t *)calloc(f->argc, 1) : NULL;
+  if (f->argc && (!param_types || !param_seen)) {
+    free(param_types);
+    free(param_seen);
+    free(is_tco);
+    free(tail_id);
+    return 0;
+  }
+  for (unsigned j = 0; j < f->argc; j++)
+    param_types[j] = (f->param_f64 && f->param_f64[j]) ? AIR_F64 : AIR_I64;
+
+  int type_conflict = 0;
+  for (unsigned i = 0; i < f->nv && !type_conflict; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->op != AIR_ARG || v->imm >= f->argc) continue;
+    unsigned j = (unsigned)v->imm;
+    if (!param_seen[j]) {
+      param_types[j] = v->type;
+      param_seen[j] = 1;
+    } else if (param_types[j] != v->type) {
+      if (param_types[j] == AIR_F32 || v->type == AIR_F32 ||
+          air_is_float_type(param_types[j]) != air_is_float_type(v->type) ||
+          air_int_width(param_types[j]) != air_int_width(v->type)) {
+        type_conflict = 1;
+      }
+    }
+  }
+  for (unsigned k = 0; k < f->nb && !type_conflict; k++) {
+    if (!is_tco[k]) continue;
+    const AirCall *c = &f->calls[f->v[tail_id[k]].aux];
+    for (unsigned j = 0; j < f->argc; j++) {
+      AirType at = f->v[f->call_args[c->arg_start + j].val].type;
+      if (!param_seen[j]) {
+        param_types[j] = at;
+        param_seen[j] = 1;
+      } else if ((param_types[j] == AIR_F32) != (at == AIR_F32)) {
+        type_conflict = 1;
+        break;
+      }
+    }
+  }
+  if (type_conflict) {
+    free(param_types);
+    free(param_seen);
+    free(is_tco);
+    free(tail_id);
+    return 0;
+  }
+
   /* Compute exact output value count and check IR limits before mutating `f`. */
   size_t new_nv_sz = (size_t)f->argc * 2u;
   for (unsigned k = 0; k < f->nb; k++) {
@@ -288,6 +341,8 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
       new_nv_sz += (size_t)(b->end - b->start);
   }
   if (new_nv_sz > AIR_MAX_VALUES) {
+    free(param_types);
+    free(param_seen);
     free(is_tco);
     free(tail_id);
     return 0;
@@ -309,6 +364,8 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
     free(new_v);
     free(new_block);
     if (alloc_vars) free(new_vars);
+    free(param_types);
+    free(param_seen);
     free(is_tco);
     free(tail_id);
     return 0;
@@ -323,7 +380,7 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
     f->varcap = new_nvars;
   }
   for (unsigned j = 0; j < f->argc; j++) {
-    AirType pt = (f->param_f64 && f->param_f64[j]) ? AIR_F64 : AIR_I64;
+    AirType pt = param_types[j];
     f->vars[param_base + j] = (AirVar){ .type = pt, .uses = 2u + ntco };
   }
   f->nvars = new_nvars;
@@ -332,7 +389,7 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
   unsigned cur = 0;
   int entry_line = f->block[0].line;
   for (unsigned j = 0; j < f->argc; j++) {
-    AirType pt = (f->param_f64 && f->param_f64[j]) ? AIR_F64 : AIR_I64;
+    AirType pt = param_types[j];
     unsigned arg_val = cur;
     new_v[cur++] = (AirValue){ .op = AIR_ARG, .type = pt, .imm = j, .line = entry_line };
     new_v[cur++] = (AirValue){ .op = AIR_VSET, .type = pt, .a = arg_val,
@@ -381,7 +438,7 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
        * parameter assignment with zero aliasing hazards. */
       for (unsigned j = 0; j < f->argc; j++) {
         unsigned arg_val = f->call_args[c->arg_start + j].val - old_start + new_start;
-        AirType pt = (f->param_f64 && f->param_f64[j]) ? AIR_F64 : AIR_I64;
+        AirType pt = param_types[j];
         new_v[cur++] = (AirValue){
           .op = AIR_VSET, .type = pt, .a = arg_val,
           .imm = param_base + j, .line = cv->line
@@ -431,6 +488,8 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
   f->block_counts = NULL;
   f->branch_prob = NULL;
 
+  free(param_types);
+  free(param_seen);
   free(is_tco);
   free(tail_id);
   return ntco;

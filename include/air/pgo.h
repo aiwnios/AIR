@@ -60,16 +60,22 @@ int air_pgo_profile_add_ex(AirPgoProfile *prof, const char *name,
                            uint64_t cfg_hash, const uint64_t *counts,
                            unsigned nblocks, const uint16_t *branch_prob);
 
-/* Look up counts[0..nblocks-1] for (name, nblocks). Returns NULL if absent. */
-const uint64_t *air_pgo_profile_find(const AirPgoProfile *prof,
-                                     const char *name, unsigned nblocks);
+/* Thread-safe lookup for (name, nblocks). Copies nblocks counts into
+ * caller-owned `counts_out` (may be NULL to query existence only) while
+ * holding the profile lock. Returns 1 if found, 0 if absent or invalid. */
+int air_pgo_profile_find(const AirPgoProfile *prof, const char *name,
+                         unsigned nblocks, uint64_t *counts_out);
 
-/* Extended lookup matching (name, nblocks, cfg_hash) (or cfg_hash == 0 wildcard).
- * When branch_prob_out != NULL, stores the cached Q16 branch_prob pointer (or NULL). */
-const uint64_t *air_pgo_profile_find_ex(const AirPgoProfile *prof,
-                                        const char *name, uint64_t cfg_hash,
-                                        unsigned nblocks,
-                                        const uint16_t **branch_prob_out);
+/* Extended thread-safe lookup matching (name, nblocks, cfg_hash) (or
+ * cfg_hash == 0 wildcard). Under the profile lock, copies nblocks entries into
+ * caller-owned `counts_out` (if non-NULL) and `branch_prob_out` (if non-NULL;
+ * fills AIR_PGO_PROB_NEUTRAL when no cached probabilities exist). If
+ * `has_branch_prob_out` is non-NULL, stores 1 when cached probabilities were
+ * present and 0 otherwise. Returns 1 if found, 0 otherwise. */
+int air_pgo_profile_find_ex(const AirPgoProfile *prof, const char *name,
+                            uint64_t cfg_hash, unsigned nblocks,
+                            uint64_t *counts_out, uint16_t *branch_prob_out,
+                            int *has_branch_prob_out);
 
 /* Load an AIPGO001 binary profile file into `prof`, replacing prior entries. */
 int air_pgo_profile_load(AirPgoProfile *prof, const char *path);
