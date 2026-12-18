@@ -273,14 +273,19 @@ profile_count AIR_E2K_T_TRANSFERS
   ct %ctpr3 }
 
 /* Dynamic guest-to-guest Call and CallArgs are tail transfers: keep r8
- * and the existing stack. Never read a non-existent argv element. */
+ * and the existing stack. Never read a non-existent argv element, and return
+ * 0 cleanly on a NULL target rather than branching to 0x0. */
 .global air_e2k_guest_call
 air_e2k_guest_call:
+{ cmpedb,0 %dr0,0,%pred0 }
+{ ibranch air_e2k_guest_zero ? %pred0 }
 { movtd,0 %dr0,%ctpr1 }
 { ct %ctpr1 }
 
 .global air_e2k_guest_call_args
 air_e2k_guest_call_args:
+{ cmpedb,0 %dr0,0,%pred0 }
+{ ibranch air_e2k_guest_zero ? %pred0 }
 { movtd,0 %dr0,%ctpr1
   addd,1 0,%dr2,%dr13
   addd,3 0,0,%dr9
