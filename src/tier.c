@@ -870,8 +870,19 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
     }
   }
 
-  if (te->host.inline_fn && f->ncalls)
+  if (te->host.inline_fn && f->ncalls) {
     stats.inlined_calls = te->host.inline_fn(te->host.ctx, f);
+    if (have_real_pgo && f->nb != live_hints.nb) {
+      /* inline_fn altered basic-block count, invalidating 1-to-1 block indices
+       * in live_hints; drop real PGO hints so downstream passes never read past
+       * live_hints.nb and static_pgo_counts sizes to post-inline opt_f->nb. */
+      f->block_counts = NULL;
+      f->branch_prob = NULL;
+      air_pgo_hints_free(&live_hints);
+      have_real_pgo = 0;
+      stats.pgo_source = AIR_TIER_PGO_STATIC;
+    }
+  }
 
   if (!tier_legalize_if_needed(te->target_arch, f, &legalized, &used_legalized))
     ok = 0;
@@ -995,16 +1006,18 @@ static void *tier_promote_t1(AirTierEntry *te) {
   AirRelocs relocs = {0};
   AirTierPromoteStats stats = {0};
   int ok = air_function_clone(&te->f, &f);
+  uint64_t *ctrs = NULL;
+  unsigned ctrs_nb = 0;
 
   if (ok && te->enable_live_pgo >= 0 && f.nb > 0) {
-    uint64_t *ctrs = (uint64_t *)calloc(f.nb, sizeof *ctrs);
+    ctrs = (uint64_t *)calloc(f.nb, sizeof *ctrs);
     if (ctrs) {
       unsigned used = 0;
       if (air_pgo_instrument_direct(&f, ctrs, f.nb, &used) && used == f.nb) {
-        te->pgo_nblocks = f.nb;
-        __atomic_store_n(&te->pgo_counters, ctrs, __ATOMIC_RELEASE);
+        ctrs_nb = f.nb;
       } else {
         free(ctrs);
+        ctrs = NULL;
       }
     }
   }
@@ -1043,6 +1056,13 @@ static void *tier_promote_t1(AirTierEntry *te) {
   air_function_free(&f);
 
   if (published) {
+    if (ctrs) {
+      /* Publish counter array pointer only once Tier-1 code is ready so
+       * concurrent air_tier_entry_pgo_counters callers never observe a pointer
+       * that gets freed on Tier-1 publication failure. */
+      te->pgo_nblocks = ctrs_nb;
+      __atomic_store_n(&te->pgo_counters, ctrs, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&te->tier1_code, raw_t1, __ATOMIC_RELEASE);
     __atomic_store_n(&te->active_tier, 1, __ATOMIC_RELEASE);
     tier_publish_target(te, published, AIR_TIER_STATE_T1);
@@ -1052,11 +1072,9 @@ static void *tier_promote_t1(AirTierEntry *te) {
     return raw_t1;
   }
 
-  /* Tier-1 code was never published, so no thread can ever execute it; safe
-   * to release the unreferenced counter buffer immediately. */
-  uint64_t *unused_ctrs = __atomic_exchange_n(&te->pgo_counters, NULL, __ATOMIC_ACQ_REL);
-  te->pgo_nblocks = 0;
-  free(unused_ctrs);
+  /* Tier-1 code was never published, so no thread can ever execute it and
+   * te->pgo_counters was never exposed; safe to free local ctrs directly. */
+  free(ctrs);
 
   tier_release_snapshot(te);
   tier_publish_target(te, te->tier0_code, AIR_TIER_STATE_T2);

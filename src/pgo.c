@@ -155,7 +155,8 @@ static int pgo_add_unlocked(AirPgoProfile *prof, const char *name,
                             uint64_t cfg_hash, const uint64_t *counts,
                             unsigned nblocks, const uint16_t *branch_prob) {
   size_t nlen = strlen(name);
-  if (!nlen || nlen > 65535u || !nblocks || !counts) return 0;
+  if (!nlen || nlen > 65535u || !nblocks || nblocks > AIR_MAX_BLOCKS || !counts)
+    return 0;
 
   uint64_t sum = 0;
   for (unsigned i = 0; i < nblocks; i++)
@@ -293,7 +294,7 @@ static int pgo_load_into_unlocked(AirPgoProfile *dst, const char *path) {
       free(bp);
       goto fail;
     }
-    if (fread(name, 1, nlen, fp) != nlen) {
+    if (fread(name, 1, nlen, fp) != nlen || memchr(name, '\0', nlen) != NULL) {
       free(name);
       free(raw);
       free(bp);
@@ -658,7 +659,7 @@ int air_pgo_attach(AirFunction *f, const AirPgoProfile *prof,
   pgo_lock(&mprof->lock);
   int idx = pgo_find_index_unlocked(prof, name, cfg_hash, f->nb, 1);
   if (idx < 0)
-    idx = pgo_find_index_unlocked(prof, name, 0, f->nb, 0);
+    idx = pgo_find_index_unlocked(prof, name, 0, f->nb, 1);
   int ok = 0;
   if (idx >= 0)
     ok = air_pgo_derive_hints(f, prof->entries[idx].counts, f->nb, out);

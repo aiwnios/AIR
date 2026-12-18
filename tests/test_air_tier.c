@@ -1012,6 +1012,99 @@ static void test_live_multithread_pgo_concurrent_tsan(void) {
   air_pgo_profile_free(&shared_prof);
 }
 
+static unsigned test_inline_block_split_hook(void *ctx, AirFunction *f) {
+  TestHostState *st = (TestHostState *)ctx;
+  __atomic_fetch_add(&st->inline_count, 1, __ATOMIC_RELAXED);
+  /* Simulate an inliner that expands a 1-block call site into a 2-block CFG
+   * during Tier-2 PGO promotion (when f->block_counts is already attached). */
+  if (!f->block_counts || f->nb != 1 || f->ncalls != 1)
+    return 0;
+
+  AirValue *nv = (AirValue *)malloc(8 * sizeof *nv);
+  AirBlock *nb = (AirBlock *)malloc(2 * sizeof *nb);
+  AirVar *nvars = (AirVar *)malloc(1 * sizeof *nvars);
+  assert(nv && nb && nvars);
+
+  /* b0: var0 = arg0 * 100 + 1; AIR_NEXT -> b1: return var0 */
+  nv[0] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 0};
+  nv[1] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 100};
+  nv[2] = (AirValue){.op = AIR_MUL, .type = AIR_I64, .a = 0, .b = 1};
+  nv[3] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 1};
+  nv[4] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = 2, .b = 3};
+  nv[5] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = 4, .imm = 0};
+  nv[6] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+
+  nb[0] = (AirBlock){.start = 0, .end = 6, .exit = AIR_NEXT};
+  nb[1] = (AirBlock){.start = 6, .end = 7, .exit = AIR_RET, .result = 6};
+  nvars[0] = (AirVar){.type = AIR_I64, .uses = 2};
+
+  if (f->vcap > 0) free(f->v);
+  if (f->bcap > 0) free(f->block);
+  if (f->varcap > 0) free(f->vars);
+  f->v = nv; f->nv = 7; f->vcap = 8;
+  f->block = nb; f->nb = 2; f->bcap = 2;
+  f->vars = nvars; f->nvars = 1; f->varcap = 1;
+  f->ncalls = 0;
+  f->ncall_args = 0;
+  assert(air_valid(f));
+  return 1;
+}
+
+static void test_live_pgo_inline_block_split(void) {
+  AirTarget tgt = host_air_target();
+  typedef int64_t (*Helper2Fn)(int64_t, int64_t);
+  Helper2Fn helper_ptr = external_callee_helper;
+  uint64_t helper_addr = 0;
+  memcpy(&helper_addr, &helper_ptr, sizeof helper_addr);
+
+  AirValue v[4] = {
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 1},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = helper_addr},
+    {.op = AIR_CALL, .type = AIR_I64, .a = 2, .aux = 0},
+  };
+  AirCall calls[1] = {{.arg_start = 0, .nargs = 2}};
+  AirCallArg cargs[2] = {{.val = 0}, {.val = 1}};
+  AirBlock blk[1] = {{.start = 0, .end = 4, .exit = AIR_RET, .result = 3}};
+  uint8_t pf64[1] = {0};
+  AirFunction f = {
+    .v = v, .nv = 4, .vcap = 0,
+    .block = blk, .nb = 1, .bcap = 0,
+    .calls = calls, .ncalls = 1, .callcap = 0,
+    .call_args = cargs, .ncall_args = 2, .call_argcap = 0,
+    .param_f64 = pf64, .argc = 1, .param_cap = 0,
+  };
+
+  TestHostState st = {.target = tgt, .live_exec = 1};
+  AirTierHost host = {
+    .ctx = &st,
+    .alloc_code = test_alloc_code,
+    .free_code = test_free_code,
+    .flush_code = test_flush_code,
+    .inline_fn = test_inline_block_split_hook,
+    .on_promote = test_on_promote,
+  };
+  AirTierConfig cfg = {.t0_threshold = 2, .t1_threshold = 3, .name = "inline_split"};
+  AirTierEntry *te = air_tier_compile(tgt, &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+
+  typedef int64_t (*Fn1)(int64_t);
+  Fn1 fn;
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
+  for (int i = 1; i <= 8; i++)
+    assert(fn(i) == (int64_t)i * 100 + 1);
+
+  assert(air_tier_entry_level(te) == 2);
+  assert(st.promote_count == 2);
+  /* Tier 2 dropped stale 1-block live_hints after inline_fn grew f->nb to 2. */
+  assert(st.promote_stats[1].pgo_source == AIR_TIER_PGO_STATIC);
+  assert(air_tier_entry_pgo_hints(te) == NULL);
+  assert(st.inline_count == 2);
+
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+}
+
 static void *hammer_worker(void *arg) {
   ThreadHammerArg *ha = (ThreadHammerArg *)arg;
   typedef int64_t (*Fn12I)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
@@ -1297,6 +1390,7 @@ int main(void) {
   test_live_multithread_concurrent_hammer();
   test_live_t1_to_t2_measured_pgo();
   test_live_multithread_pgo_concurrent_tsan();
+  test_live_pgo_inline_block_split();
 #endif
   test_cross_target_all_five();
   test_failed_promotion_active_tier();

@@ -433,6 +433,32 @@ static void test_pgo_profile_container_and_merge(void) {
   assert(memcmp(buf1, AIR_PGO_MAGIC, AIR_PGO_MAGIC_LEN) == 0);
   assert(memcmp(buf1, buf2, n1) == 0);
 
+  /* Corrupt AIPGO001 record with embedded NUL in function name must be rejected. */
+  char path_bad[256];
+  snprintf(path_bad, sizeof path_bad, "/tmp/test_air_pgo_bad_%lu.aipgo", pid);
+  FILE *fbad = fopen(path_bad, "wb");
+  assert(fbad != NULL);
+  unsigned char bad_rec[24 + 16 + 4 + 8 + 2] = {
+    'A', 'I', 'P', 'G', 'O', '0', '0', '1',
+    1, 0, 0, 0, /* version = 1 */
+    1, 0, 0, 0, /* nfuncs = 1 */
+    1, 0, 0, 0, 0, 0, 0, 0, /* total_execs = 1 */
+    0, 0, 0, 0, 0, 0, 0, 0, /* cfg_hash = 0 */
+    1, 0, 0, 0, /* nb = 1 */
+    4, 0,       /* name_len = 4 */
+    0, 0,       /* flags = 0 */
+    'a', '\0', 'b', 'c', /* embedded NUL in name */
+    1, 0, 0, 0, 0, 0, 0, 0, /* raw_counts[0] */
+    0, 0x80, /* branch_prob[0] */
+  };
+  assert(fwrite(bad_rec, 1, sizeof bad_rec, fbad) == sizeof bad_rec);
+  fclose(fbad);
+  AirPgoProfile bad_prof;
+  air_pgo_profile_init(&bad_prof);
+  assert(!air_pgo_profile_load(&bad_prof, path_bad));
+  air_pgo_profile_free(&bad_prof);
+  remove(path_bad);
+
   remove(path1);
   remove(path2);
   air_pgo_profile_free(&prof);
@@ -494,7 +520,7 @@ static void test_pgo_derive_hints_and_attach(void) {
   assert(hints.branch_prob[0] > 65000u);
   air_pgo_hints_free(&hints);
 
-  /* Profile attach */
+  /* Profile attach: exact cfg_hash match, cfg_hash==0 wildcard, and mismatch reject */
   AirPgoProfile prof;
   air_pgo_profile_init(&prof);
   assert(air_pgo_profile_add(&prof, "diamond", hot_raw, 4));
@@ -505,6 +531,20 @@ static void test_pgo_derive_hints_and_attach(void) {
   f.block_counts = NULL;
   f.branch_prob = NULL;
   air_pgo_hints_free(&hints);
+
+  /* Non-zero mismatched cfg_hash must NOT attach via wildcard fallback. */
+  uint64_t f_hash = air_pgo_cfg_hash(&f);
+  assert(air_pgo_profile_add_ex(&prof, "other", f_hash ^ 0x1234u, hot_raw, 4, NULL));
+  assert(!air_pgo_attach(&f, &prof, "other", &hints));
+  assert(f.block_counts == NULL && f.branch_prob == NULL);
+  assert(air_pgo_profile_add_ex(&prof, "other", f_hash, hot_raw, 4, NULL));
+  assert(air_pgo_attach(&f, &prof, "other", &hints));
+  f.block_counts = NULL;
+  f.branch_prob = NULL;
+  air_pgo_hints_free(&hints);
+
+  /* nblocks > AIR_MAX_BLOCKS rejected cleanly */
+  assert(!air_pgo_profile_add(&prof, "too_big", hot_raw, AIR_MAX_BLOCKS + 1u));
   air_pgo_profile_free(&prof);
 }
 
