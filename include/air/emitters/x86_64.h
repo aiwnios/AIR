@@ -474,6 +474,13 @@ static inline void x64_jmp_mem(X64Stream *s, unsigned base, int32_t disp) {
   x64_mem_disp(s, 4, base, disp);
 }
 
+static inline void x64_call_mem(X64Stream *s, unsigned base, int32_t disp) {
+  if (base >= 16) { s->failed = 1; return; }
+  x64_put_rex_opt(s, 0, 0, 0, base);
+  x64_put(s, 0xff, 1);
+  x64_mem_disp(s, 2, base, disp);
+}
+
 static inline void x64_alu_mem_imm32(X64Stream *s, unsigned ext, unsigned base,
                                      int32_t disp, int32_t imm, int width) {
   if (base >= 16 || ext >= 8 || (width != 4 && width != 8)) {

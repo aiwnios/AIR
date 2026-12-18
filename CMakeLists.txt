@@ -87,6 +87,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_gnu_n_atomic COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-n-atomic/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_icall_pinned COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/icall-pinned-native/run.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_transparent_union COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/transparent-union-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
@@ -410,6 +413,9 @@ if(AIR_BUILD_TESTS)
     add_executable(test_x64_call_home tests/test_x64_call_home.c)
     target_link_libraries(test_x64_call_home PRIVATE AIR::air)
     add_test(NAME air_x64_call_home COMMAND test_x64_call_home)
+    add_executable(test_x64_icall_pinned tests/test_x64_icall_pinned.c)
+    target_link_libraries(test_x64_icall_pinned PRIVATE AIR::air)
+    add_test(NAME air_x64_icall_pinned COMMAND test_x64_icall_pinned)
     add_executable(test_x64_win64_stkprobe tests/test_x64_win64_stkprobe.c)
     target_link_libraries(test_x64_win64_stkprobe PRIVATE AIR::air)
     add_test(NAME air_x64_win64_stkprobe COMMAND test_x64_win64_stkprobe)

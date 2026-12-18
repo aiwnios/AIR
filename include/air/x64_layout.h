@@ -201,6 +201,7 @@ typedef struct {
   int pin_base_disp;   /* negative disp from rbp for pin[0] */
   int var_base_disp;   /* negative disp from rbp for var_slot[0] */
   int spill_base_disp; /* negative disp from rbp for spill[0] */
+  int call_tmp_disp;   /* negative disp from rbp for indirect-call fallback when all volatile regs are pinned/busy */
   int va_base_disp;   /* register-save area, zero when inactive */
   unsigned va_gp, va_sse, va_stack; /* consumed named register/stack slots */
   int extra_base_disp; /* negative disp from rbp for extra_frame */
@@ -228,6 +229,17 @@ static void x64_pick_temps(const AirFunction *f, X64Layout *L) {
   L->tmp0 = picked[0];
   L->tmp1 = picked[1];
   L->tmp2 = picked[2];
+}
+
+/* Pick a non-pinned volatile GPR outside busy_mask for staging an indirect
+   call target, or -1 if every volatile GPR is pinned or holds a call input. */
+static inline int x64_pick_call_reg(const X64Layout *L, unsigned busy_mask) {
+  static const unsigned cands[9] = {11, 10, 0, 1, 2, 9, 8, 6, 7};
+  unsigned forbidden = busy_mask | L->pinned_mask;
+  for (unsigned i = 0; i < 9; i++) {
+    if (!(forbidden & (1u << cands[i]))) return (int)cands[i];
+  }
+  return -1;
 }
 
 static void x64_frame_address(X64Stream *s, unsigned dst, int64_t disp) {
@@ -1011,7 +1023,9 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
         /* Can read incoming arg directly if not clobbered before end_use */
         int ar = L->arg_loc[v->imm];
         int is_f = air_is_float_type(v->type);
-        if (!is_f && !crosses_div && !crosses_sh) {
+        if (!is_f && !crosses_div && !crosses_sh &&
+            !((L->pinned_mask | leaf_reserved) & (1u << (unsigned)ar)) &&
+            ar != (int)L->tmp0 && ar != (int)L->tmp1 && ar != (int)L->tmp2) {
           a->reg[i] = ar;
           for (int j = 0; j < ngpr; j++)
             if (gpr_pool[j] == ar && g_until[j] < end_use) g_until[j] = end_use;
@@ -1225,6 +1239,10 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
   L->var_base_disp = -off;
   off += (int)a->slots * 8;
   L->spill_base_disp = -off;
+  if (L->pinned_mask && a->has_calls) {
+    off += 8;
+    L->call_tmp_disp = -off;
+  }
   int ef = (f->extra_frame + 15) & ~15;
   off += ef;
   L->extra_base_disp = -off;
@@ -1907,15 +1925,22 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_movsd_load(s, dst, 5 /* rbp */, L->arg_loc[idx]);
           }
           x64_store_result_xmm(s, a, L, i, dst);
-        } else {
-          unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+        } else if (a->reg[i] >= 0) {
+          unsigned dst = (unsigned)a->reg[i];
           if (L->arg_is_reg[idx]) {
             if (dst != (unsigned)L->arg_loc[idx])
               x64_mov(s, dst, (unsigned)L->arg_loc[idx]);
           } else {
             x64_load_mem(s, dst, 5 /* rbp */, L->arg_loc[idx], 8, 0);
           }
-          x64_store_result_gpr(s, a, L, i, dst);
+        } else if (a->spill[i] >= 0) {
+          if (L->arg_is_reg[idx]) {
+            x64_store_mem(s, 5 /* rbp */, x64_spill_disp(L, a->spill[i]),
+                          (unsigned)L->arg_loc[idx], 8);
+          } else {
+            x64_load_mem(s, L->tmp0, 5 /* rbp */, L->arg_loc[idx], 8, 0);
+            x64_store_mem(s, 5 /* rbp */, x64_spill_disp(L, a->spill[i]), L->tmp0, 8);
+          }
         }
         break;
       }
@@ -2720,15 +2745,30 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             unsigned arg=x64_read_gpr(s,f,a,L,f->call_args[c->arg_start+j].val,L->tmp0);
             x64_store_mem(s,4,(int32_t)j*8,arg,8);
           }
+          unsigned ms_busy=0;
+          for(unsigned j=0;j<c->nargs&&j<4;j++)ms_busy|=1u<<ms_gprs[j];
+          int ms_reg=c->is_short?-1:x64_pick_call_reg(L,ms_busy);
+          int ms_mem=0;
           if(!c->is_short){
-            unsigned target=x64_read_gpr(s,f,a,L,v->a,L->tmp1);
-            x64_mov(s,L->tmp1,target);
+            if(ms_reg>=0){
+              unsigned target=x64_read_gpr(s,f,a,L,v->a,(unsigned)ms_reg);
+              x64_mov(s,(unsigned)ms_reg,target);
+            }else if(a->reg[v->a]<0&&f->v[v->a].op!=AIR_IMM){
+              ms_mem=1;
+            }else{
+              if(!L->pinned_mask)return 0;
+              unsigned target=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+              x64_store_mem(s,5 /* rbp */,L->call_tmp_disp,target,8);
+              ms_mem=2;
+            }
           }
           for(unsigned j=0;j<c->nargs&&j<4;j++)x64_load_mem(s,ms_gprs[j],4,(int32_t)j*8,8,0);
           if(c->is_short){
             unsigned site=x64_call_rel32(s);
             if(!x64_record_blob_ref(off,site,c->short_data_idx,0,2))return 0;
-          }else x64_call_reg(s,L->tmp1);
+          }else if(ms_mem){
+            x64_call_mem(s,5 /* rbp */,ms_mem==1?x64_spill_disp(L,a->spill[v->a]):L->call_tmp_disp);
+          }else x64_call_reg(s,(unsigned)ms_reg);
           x64_store_result_gpr(s,a,L,i,0);
           break;
         }
@@ -2843,8 +2883,21 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           break;
         }
         if (!c->is_short) {
-          unsigned cr = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
-          x64_call_reg(s, cr);
+          unsigned win_busy = 0;
+          for (unsigned j = 0; j < nreg; j++) {
+            if (!f->call_args[c->arg_start + j].is_f64)
+              win_busy |= 1u << (unsigned)x64_int_args[j];
+          }
+          if (a->reg[v->a] >= 0 && !(win_busy & (1u << (unsigned)a->reg[v->a]))) {
+            x64_call_reg(s, (unsigned)a->reg[v->a]);
+          } else if (a->reg[v->a] < 0 && f->v[v->a].op != AIR_IMM) {
+            x64_call_mem(s, 5 /* rbp */, x64_spill_disp(L, a->spill[v->a]));
+          } else {
+            int wc = x64_pick_call_reg(L, win_busy);
+            if (wc < 0) return 0;
+            unsigned cr = x64_read_gpr(s, f, a, L, v->a, (unsigned)wc);
+            x64_call_reg(s, cr);
+          }
         } else {
           unsigned site = x64_call_rel32(s);
           if (!x64_record_blob_ref(off, site, c->short_data_idx, 0, 2)) {
@@ -2886,37 +2939,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             }
           }
         }
-        /* Stage callee pointer into L->tmp1 before loading arg regs (in case callee is in an arg reg!) */
-        unsigned callee_reg = L->tmp1;
-        if (!c->is_short) {
-          unsigned cr = x64_read_gpr(s, f, a, L, v->a, L->tmp1);
-          x64_mov(s, L->tmp1, cr);
-        }
-        /* Stage vargc_val into L->tmp2 if dynamic */
-        if (c->is_vararg && c->has_vargc_val) {
-          unsigned vr = x64_read_gpr(s, f, a, L, c->vargc_val, L->tmp2);
-          x64_mov(s, L->tmp2, vr);
-        }
-        /* Parallel-safe load of GPR register arguments (push any reg-resident ones first, then pop). */
-        int gpr_pushed[6] = {0};
-        for (int j = 0; j < ngpr_a; j++) {
-          unsigned vid = f->call_args[c->arg_start + (unsigned)gpr_arg_idx[j]].val;
-          if (a->reg[vid] >= 0) {
-            x64_push(s, (unsigned)a->reg[vid]);
-            gpr_pushed[j] = 1;
-          }
-        }
-        for (int j = ngpr_a - 1; j >= 0; j--) {
-          if (gpr_pushed[j]) x64_pop(s, (unsigned)x64_int_args[j]);
-        }
-        for (int j = 0; j < ngpr_a; j++) {
-          if (!gpr_pushed[j]) {
-            unsigned vid = f->call_args[c->arg_start + (unsigned)gpr_arg_idx[j]].val;
-            unsigned r = x64_read_gpr(s, f, a, L, vid, (unsigned)x64_int_args[j]);
-            x64_mov(s, (unsigned)x64_int_args[j], r);
-          }
-        }
-        /* Parallel-safe load of XMM register arguments */
+        /* Parallel-safe load of XMM register arguments before GPR args/callee
+           staging: x64_read_xmm uses L->tmp0 for float immediates, which may
+           overlap x64_int_args when r10/r11/rax are pinned. */
         int xmm_staged = 0;
         for (int j = 0; j < nxmm_a; j++) {
           unsigned vid = f->call_args[c->arg_start + (unsigned)xmm_arg_idx[j]].val;
@@ -2943,13 +2968,64 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_movapd(s, (unsigned)j, r);
           }
         }
-        /* SysV vararg: %al = number of XMM arg regs, %ah = HolyC argc (0..255) */
-        /* Keep the public SysV register contract for external/indirect calls.
-           A private no-SSE callee never examines AL to save vector args. */
-        if (c->is_vararg && !(f->x64_no_sse && c->x64_skip_rax_setup &&
-                             nxmm_a==0 && !c->has_vargc_val && !c->vargc_imm)) {
+        int need_rax_setup = c->is_vararg && !(f->x64_no_sse && c->x64_skip_rax_setup &&
+                                               nxmm_a == 0 && !c->has_vargc_val && !c->vargc_imm);
+        unsigned busy_mask = need_rax_setup ? (1u << 0) : 0u;
+        for (int j = 0; j < ngpr_a; j++)
+          busy_mask |= 1u << (unsigned)x64_int_args[j];
+        /* Stage an indirect callee in a volatile register that is neither pinned
+           nor an active argument/RAX register (never L->tmp1 unconditionally, since
+           pinning r10/r11 promotes RCX to L->tmp1 and arg 4 overwrites it). Fall
+           back to an indirect memory call when all volatile GPRs are busy/pinned. */
+        unsigned callee_reg = L->tmp1;
+        int use_mem_callee = 0;
+        int32_t mem_callee_disp = 0;
+        if (!c->is_short) {
+          int cand = x64_pick_call_reg(L, busy_mask);
+          if (cand >= 0) {
+            callee_reg = (unsigned)cand;
+            unsigned cr = x64_read_gpr(s, f, a, L, v->a, callee_reg);
+            x64_mov(s, callee_reg, cr);
+          } else if (a->reg[v->a] >= 0 && !(busy_mask & (1u << (unsigned)a->reg[v->a]))) {
+            callee_reg = (unsigned)a->reg[v->a];
+          } else if (a->reg[v->a] < 0 && f->v[v->a].op != AIR_IMM) {
+            if (is_tail) return 0;
+            use_mem_callee = 1;
+            mem_callee_disp = x64_spill_disp(L, a->spill[v->a]);
+          } else {
+            if (is_tail || !L->pinned_mask) return 0;
+            unsigned cr = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
+            x64_store_mem(s, 5 /* rbp */, L->call_tmp_disp, cr, 8);
+            use_mem_callee = 1;
+            mem_callee_disp = L->call_tmp_disp;
+          }
+        }
+        /* Parallel-safe load of GPR register arguments (push any reg-resident ones first, then pop). */
+        int gpr_pushed[6] = {0};
+        for (int j = 0; j < ngpr_a; j++) {
+          unsigned vid = f->call_args[c->arg_start + (unsigned)gpr_arg_idx[j]].val;
+          if (a->reg[vid] >= 0) {
+            x64_push(s, (unsigned)a->reg[vid]);
+            gpr_pushed[j] = 1;
+          }
+        }
+        for (int j = ngpr_a - 1; j >= 0; j--) {
+          if (gpr_pushed[j]) x64_pop(s, (unsigned)x64_int_args[j]);
+        }
+        for (int j = 0; j < ngpr_a; j++) {
+          if (!gpr_pushed[j]) {
+            unsigned vid = f->call_args[c->arg_start + (unsigned)gpr_arg_idx[j]].val;
+            unsigned r = x64_read_gpr(s, f, a, L, vid, (unsigned)x64_int_args[j]);
+            x64_mov(s, (unsigned)x64_int_args[j], r);
+          }
+        }
+        /* SysV vararg: %al = number of XMM arg regs, %ah = HolyC argc (0..255).
+           Read dynamic vargc_val directly into RAX after arg regs are loaded so
+           L->tmp2=RDX cannot be clobbered by the third argument. */
+        if (need_rax_setup) {
           if (c->has_vargc_val) {
-            x64_mov(s, 0 /* rax */, L->tmp2);
+            unsigned vr = x64_read_gpr(s, f, a, L, c->vargc_val, 0 /* rax */);
+            x64_mov(s, 0 /* rax */, vr);
             x64_alu_imm32(s, 4 /* and */, 0, 0xff);
             x64_shift_imm(s, 4 /* shl */, 0, 8);
             if (nxmm_a > 0) x64_alu_imm32(s, 1 /* or */, 0, nxmm_a);
@@ -2971,7 +3047,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           break;
         }
         if (!c->is_short) {
-          x64_call_reg(s, callee_reg);
+          if (use_mem_callee) x64_call_mem(s, 5 /* rbp */, mem_callee_disp);
+          else x64_call_reg(s, callee_reg);
         } else {
           unsigned site = x64_call_rel32(s);
           if (!x64_record_blob_ref(off, site, c->short_data_idx, 0, 2)) {
