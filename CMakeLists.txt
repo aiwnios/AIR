@@ -64,6 +64,8 @@ if(AIR_BUILD_TESTS)
   if(AIR_BUILD_C23)
     add_test(NAME air_c23_native_frontend COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_smoke.py" "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    add_test(NAME air_c23_native_scope_bindings COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scope_bindings.py" "${CMAKE_CURRENT_BINARY_DIR}/aircc")
     add_test(NAME air_c23_native_vla COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/language/check_vla.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc")

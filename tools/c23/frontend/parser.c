@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { BUCKETS=64 };
+enum { SMALL_BINDINGS=4, BUCKETS=64 };
 typedef struct Binding Binding;
 struct Binding {
   const char *name; Var *var;
@@ -13,7 +13,7 @@ struct Binding {
   uint32_t hash;
 };
 typedef struct {
-  Binding *ordered[BUCKETS],**expanded;
+  Binding *small[SMALL_BINDINGS],**ordered,**expanded;
   size_t count,capacity;
 } Bindings;
 typedef struct VM VM;
@@ -71,13 +71,28 @@ Tok p_expect(Parser *p,const char *s) {
   return t;
 }
 
+static unsigned binding_bucket(const Binding *b) { return b->hash&(BUCKETS-1); }
+static Binding *first_binding(const Bindings *table,unsigned bucket) {
+  if(table->ordered)return table->ordered[bucket];
+  for(size_t i=0;i<table->count;i++){
+    Binding *b=table->small[i];unsigned current=binding_bucket(b);
+    if(current==bucket)return b;
+    if(current>bucket)break;
+  }
+  return NULL;
+}
 static Binding *find_hashed(const Bindings *table,const char *s,uint32_t h) {
   if(table->expanded) {
     for(Binding *b=table->expanded[h&(table->capacity-1)];b;b=b->lookup_next)
       if(b->hash==h&&!strcmp(b->name,s))return b;
-  } else {
+  } else if(table->ordered) {
     for(Binding *b=table->ordered[h&(BUCKETS-1)];b;b=b->next)
       if(b->hash==h&&!strcmp(b->name,s))return b;
+  } else {
+    for(size_t i=0;i<table->count;i++){
+      Binding *b=table->small[i];
+      if(b->hash==h&&!strcmp(b->name,s))return b;
+    }
   }
   return NULL;
 }
@@ -97,14 +112,38 @@ static void grow_bindings(Bindings *table) {
   }
   free(table->expanded);table->expanded=expanded;table->capacity=capacity;
 }
+static void promote_bindings(Bindings *table) {
+  table->ordered=fe_alloc(BUCKETS*sizeof(*table->ordered));
+  /* Visit in reverse so a bucket head is the newest binding in that bucket.
+     The within-bucket links and individual binding addresses are unchanged. */
+  for(size_t i=table->count;i>0;i--){
+    Binding *b=table->small[i-1];
+    table->ordered[binding_bucket(b)]=b;
+  }
+}
+static void free_binding_indexes(Bindings *table) {
+  free(table->ordered);
+  free(table->expanded);
+}
 static Binding *bind(Bindings *table,const char *name) {
   uint32_t h=fe_name_hash(name);
   Binding *b=find_hashed(table,name,h);
   if(b)return b;
+  if(!table->ordered&&table->count==SMALL_BINDINGS)promote_bindings(table);
   if(table->count>=(table->capacity?table->capacity:BUCKETS*2))grow_bindings(table);
   unsigned i=h&(BUCKETS-1);
   b=fe_alloc(sizeof(*b));b->name=name;b->hash=h;
-  b->next=table->ordered[i];table->ordered[i]=b;table->count++;
+  if(table->ordered){
+    b->next=table->ordered[i];table->ordered[i]=b;
+  }else{
+    /* Match the diagnostic walk: ascending bucket, newest within bucket. */
+    size_t at=0;
+    while(at<table->count&&binding_bucket(table->small[at])<i)at++;
+    if(at<table->count&&binding_bucket(table->small[at])==i)b->next=table->small[at];
+    for(size_t j=table->count;j>at;j--)table->small[j]=table->small[j-1];
+    table->small[at]=b;
+  }
+  table->count++;
   if(table->expanded){
     size_t index=h&(table->capacity-1);
     b->lookup_next=table->expanded[index];table->expanded[index]=b;
@@ -123,20 +162,28 @@ void p_enter(Parser *p) {
   p->scope=s;
 }
 bool p_file_scope(Parser *p) { return p->scope && !p->scope->parent; }
+static void warn_unused_binding(Parser *p,Binding *b) {
+  Var *v=b->var;
+  if(v->unused_check && !v->referenced &&
+     !(v->attrs && v->attrs->maybe_unused) && fe_attr_enabled(p->options,v->unused_check))
+    fe_warn(v->loc,"unused %s '%s'",v->unused_check==FE_UNUSED_PARAMETER?"parameter":"variable",b->name);
+}
 void p_leave(Parser *p) {
-  if(fe_attr_enabled(p->options,FE_UNUSED_VARIABLE|FE_UNUSED_PARAMETER))
-    for(unsigned i=0;i<BUCKETS;++i)for(Binding *b=p->scope->names.ordered[i];b;b=b->next){
-      Var *v=b->var;
-      if(v->unused_check && !v->referenced &&
-         !(v->attrs && v->attrs->maybe_unused) && fe_attr_enabled(p->options,v->unused_check))
-        fe_warn(v->loc,"unused %s '%s'",v->unused_check==FE_UNUSED_PARAMETER?"parameter":"variable",b->name);
-    }
-  /* The AST references declarations and types independently of the scope. */
   Scope *leaving=p->scope;
+  Bindings *names=&leaving->names;
+  if(fe_attr_enabled(p->options,FE_UNUSED_VARIABLE|FE_UNUSED_PARAMETER)){
+    if(names->ordered){
+      for(unsigned i=0;i<BUCKETS;i++)for(Binding *b=names->ordered[i];b;b=b->next)
+        warn_unused_binding(p,b);
+    }else{
+      for(size_t i=0;i<names->count;i++)warn_unused_binding(p,names->small[i]);
+    }
+  }
+  /* The AST references declarations and types independently of the scope. */
   p->scope=leaving->parent;
-  free(leaving->names.expanded);free(leaving->tags.expanded);
+  free_binding_indexes(names);free_binding_indexes(&leaving->tags);
   if(!p->scope){
-    free(leaving->ctx->linkage.expanded);
+    free_binding_indexes(&leaving->ctx->linkage);
     free(leaving->ctx);
   }
   free(leaving);
@@ -1009,7 +1056,7 @@ static void check_for_init_declarations(Parser *p,SrcLoc at) {
      been parsed. Inspect its own bindings, not the parent scope, so a
      reference to an existing tag is not mistaken for a declaration. */
   for(unsigned i=0;i<BUCKETS;i++){
-    for(Binding *b=p->scope->names.ordered[i];b;b=b->next){
+    for(Binding *b=first_binding(&p->scope->names,i);b;b=b->next){
       Var *v=b->var;
       if(v->kind!=V_OBJECT)
         diagnose(at,"declaration of non-variable '%s' in 'for' loop initial declaration [%s]",b->name,group);
@@ -1019,7 +1066,7 @@ static void check_for_init_declarations(Parser *p,SrcLoc at) {
         /* An extern binding can share the Var of an earlier declaration. */
         diagnose(at,"declaration of 'extern' variable '%s' in 'for' loop initial declaration [%s]",b->name,group);
     }
-    for(Binding *b=p->scope->tags.ordered[i];b;b=b->next){
+    for(Binding *b=first_binding(&p->scope->tags,i);b;b=b->next){
       const char *kind=b->tag->kind==TY_STRUCT?"struct":b->tag->kind==TY_UNION?"union":"enum";
       diagnose(at,"'%s %s' declared in 'for' loop initial declaration [%s]",kind,b->name,group);
     }
