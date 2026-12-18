@@ -429,8 +429,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
   case CIR_VA_COPY:put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,24);return 0;
   case CIR_VA_END:return 0;
   case CIR_VA_ARG:
-    if(reg_abi(i->va_type)==AIR_ABI_SSE128)fe_error(i->loc,"native V4SF va_arg is not implemented");
-    return va_arg_address(s,a,i->va_type);
+    if(reg_abi(*i->va_type)==AIR_ABI_SSE128)fe_error(i->loc,"native V4SF va_arg is not implemented");
+    return va_arg_address(s,a,*i->va_type);
   case CIR_PARAM:return awide(t)?widen_abi(s,s->args[i->imm],t):normalize_abi(s,s->args[i->imm],t);
   case CIR_STACK_SAVE:return put(s,AIR_STACK_SAVE,AIR_U64,0,0,0,0);
   case CIR_STACK_RESTORE:

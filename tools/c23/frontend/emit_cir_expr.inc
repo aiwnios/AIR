@@ -289,7 +289,9 @@ static CV cexpr(CL *c,const Expr *e){
   }
   case X_VA_ARG:{
     a=cexpr(c,e->a);
-    p=ci(c,(CirInst){.op=CIR_VA_ARG,.type=cir_type(c->ptr),.va_type=cir_type(t),.a=a,.loc=l});
+    CirType *requested=fe_alloc(sizeof(*requested));
+    *requested=cir_type(t);
+    p=ci(c,(CirInst){.op=CIR_VA_ARG,.type=cir_type(c->ptr),.va_type=requested,.a=a,.loc=l});
     return crecord(t)?p:cload(c,t,p,l);
   }
   case X_PREFETCH:{

@@ -255,7 +255,7 @@ void cir_verify(const CirModule *m) {
         }
         if(i->op==CIR_VA_ARG){
           check_value(f,i->a,i);
-          if(i->type.kind!=CIR_PTR||i->va_type.kind==CIR_VOID)
+          if(i->type.kind!=CIR_PTR||!i->va_type||i->va_type->kind==CIR_VOID)
             fe_error(i->loc,"CIR: malformed va_arg");
         }
         if (i->op==CIR_VA_START||i->op==CIR_VA_COPY||i->op==CIR_VA_END) {
@@ -378,7 +378,7 @@ void cir_dump(FILE *out,const CirModule *m) {
         if (i->id) fprintf(out,"%%%u = ",i->id);
         fputs(opname(i->op),out);
         if (i->type.kind!=CIR_VOID) { fputc(' ',out); print_type(out,i->type); }
-        if(i->op==CIR_VA_ARG){fputs(" of ",out);print_type(out,i->va_type);}
+        if(i->op==CIR_VA_ARG){fputs(" of ",out);print_type(out,*i->va_type);}
         if (i->symbol) fprintf(out," @%s",i->symbol);
         if (i->a) fprintf(out," %%%u",i->a);
         if (i->b) fprintf(out," %%%u",i->b);

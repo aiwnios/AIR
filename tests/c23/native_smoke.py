@@ -1141,6 +1141,14 @@ int main(void){
         for opt in ("-O0", "-O2"):
             run(cc, "-std=gnu11", opt, va_list_compat, "-o", "va-list-compat")
             run(str(root / "va-list-compat"))
+        va_payload = str(Path(__file__).with_name("frontend") / "cir_va_arg_payload.c")
+        cir_payload = run(fe, "--emit-cir", "-std=gnu23", va_payload, stdout=sp.PIPE).stdout
+        for expected in ("ptr64 of i32", "ptr64 of f80", "ptr64 of f64",
+                         "ptr64 of aggregate[16,8]", "ptr64 of u128"):
+            assert f"va_arg {expected}" in cir_payload, cir_payload
+        for opt in ("-O0", "-O2"):
+            run(cc, "-std=gnu23", opt, va_payload, "-o", "cir-va-arg-payload")
+            run(str(root / "cir-va-arg-payload"))
         auto_underspecified = str(Path(__file__).with_name("frontend") / "auto_underspecified.c")
         for opt in ("-O0", "-O2"):
             run(cc, "-std=c23", opt, auto_underspecified, "-o", "auto-underspecified")

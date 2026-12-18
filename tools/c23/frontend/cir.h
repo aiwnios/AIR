@@ -70,21 +70,21 @@ static inline uint64_t cir_switch_order(uint64_t key) {
 typedef struct {
   CirOp op;
   CirType type; /* result type, or stored/copied type for STORE/COPY */
-  CirType va_type; /* requested object type of the address returned by VA_ARG */
-  SrcLoc loc;
   CirId id, a, b; /* inputs are value IDs; unused operands zero */
   CirId yes, no;  /* branch target blocks */
+  SrcLoc loc;
   uint64_t imm, hi;
   long double real;
-  bool fconst_raw; /* CIR_FCONST: imm/hi are raw target bits instead of host real. */
   const char *symbol;
   CirId *args; /* call argument IDs, source order; a = callee for indirect calls */
   CirType *arg_types; /* source argument types; aggregate IDs carry addresses */
   size_t nargs, nfixed; /* source-language fixed prefix for a variadic call */
+  bool fconst_raw; /* CIR_FCONST: imm/hi are raw target bits instead of host real. */
   bool returns_twice;
   bool variadic, ms_abi, private_direct_call; /* call ABI; private edge also permits IPA */
   CirAsm *assembly; /* CIR_ASM only: no source AST survives */
   const CirSwitch *dispatch; /* CIR_SWITCH uses a as the normalized word key. */
+  const CirType *va_type; /* CIR_VA_ARG only: shared immutable requested object type. */
 } CirInst;
 
 typedef struct { CirInst *inst; size_t len, cap; } CirBlock;
