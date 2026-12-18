@@ -1961,13 +1961,68 @@ static int dag_add_edge(SchedDag *d, unsigned from, unsigned to, unsigned lat) {
   return 1;
 }
 
-static int eval_order_csr(const AirFunction *f, const SchedDag *d,
-                          const unsigned *order, unsigned n,
-                          unsigned win_lo, unsigned win_hi,
-                          const AirSchedTarget *t,
-                          SchedOpBuf *op_buf,
-                          unsigned *peak_gpr_out, unsigned *peak_fpr_out,
-                          unsigned *cycles_out) {
+/* Memory and variable ordering edges are also in the DAG, so they cannot
+   stand in for the SSA operand list when tracking register pressure. Keep
+   each instruction's unique in-window operand list once per window without
+   capping per-instruction operand counts. */
+_Static_assert(SCHED_WINDOW_FULL <= UINT8_MAX + 1,
+               "CSR window operands must fit in a byte");
+
+typedef struct {
+  uint8_t stack[512];
+  uint8_t *data;
+  unsigned n;
+  unsigned cap;
+  unsigned off[SCHED_WINDOW_FULL];
+  unsigned cnt[SCHED_WINDOW_FULL];
+} SchedWinOps;
+
+static void win_ops_init(SchedWinOps *w) {
+  w->data = w->stack;
+  w->n = 0;
+  w->cap = (unsigned)(sizeof w->stack);
+}
+
+static void win_ops_free(SchedWinOps *w) {
+  if (w->data != w->stack) free(w->data);
+  w->data = w->stack;
+  w->n = 0;
+  w->cap = (unsigned)(sizeof w->stack);
+}
+
+static int win_ops_record(SchedWinOps *w, unsigned node, const SchedOpBuf *buf) {
+  w->off[node] = w->n;
+  w->cnt[node] = buf->n;
+  if (!buf->n) return 1;
+  if (buf->n > UINT32_MAX - w->n) return 0;
+  unsigned need = w->n + buf->n;
+  if (need > w->cap) {
+    unsigned ncap = w->cap;
+    while (ncap < need) {
+      if (ncap > UINT32_MAX / 2) return 0;
+      ncap *= 2;
+    }
+    uint8_t *nd;
+    if (w->data == w->stack) {
+      nd = (uint8_t *)malloc(ncap);
+      if (!nd) return 0;
+      memcpy(nd, w->stack, w->n);
+    } else {
+      nd = (uint8_t *)realloc(w->data, ncap);
+      if (!nd) return 0;
+    }
+    w->data = nd;
+    w->cap = ncap;
+  }
+  for (unsigned j = 0; j < buf->n; j++) w->data[w->n++] = (uint8_t)buf->data[j];
+  return 1;
+}
+
+static void eval_order_csr(const SchedDag *d, const SchedWinOps *win_ops,
+                           const unsigned *order, unsigned n,
+                           const AirSchedTarget *t,
+                           unsigned *peak_gpr_out, unsigned *peak_fpr_out,
+                           unsigned *cycles_out) {
   unsigned rem[SCHED_WINDOW_FULL], ready_cyc[SCHED_WINDOW_FULL];
   for (unsigned i = 0; i < n; i++) {
     rem[i] = d->nodes[i].rem_uses;
@@ -1983,9 +2038,10 @@ static int eval_order_csr(const AirFunction *f, const SchedDag *d,
     else if (d->nodes[u].rc == RC_FPR && rem[u] > 0) fpr++;
     if (gpr > (int)peak_g) peak_g = (unsigned)gpr;
     if (fpr > (int)peak_f) peak_f = (unsigned)fpr;
-    if (!collect_window_ops(f, win_lo + u, win_lo, win_hi, op_buf)) return 0;
-    for (unsigned j = 0; j < op_buf->n; j++) {
-      unsigned op = op_buf->data[j];
+    const uint8_t *ops = win_ops->data + win_ops->off[u];
+    unsigned nops = win_ops->cnt[u];
+    for (unsigned j = 0; j < nops; j++) {
+      unsigned op = ops[j];
       if (rem[op] > 0 && --rem[op] == 0) {
         if (d->nodes[op].rc == RC_GPR && gpr > 0) gpr--;
         else if (d->nodes[op].rc == RC_FPR && fpr > 0) fpr--;
@@ -2000,7 +2056,6 @@ static int eval_order_csr(const AirFunction *f, const SchedDag *d,
   *peak_gpr_out = peak_g;
   *peak_fpr_out = peak_f;
   *cycles_out = iss.cyc + 1;
-  return 1;
 }
 
 static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
@@ -2043,6 +2098,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
 
   SchedOpBuf op_buf;
   op_buf_init(&op_buf);
+  SchedWinOps win_ops;
+  win_ops_init(&win_ops);
 
   MemAccess loads[SCHED_MEM_TRACK_MAX], stores[SCHED_MEM_TRACK_MAX];
   unsigned nloads = 0, nstores = 0, last_trap = SCHED_NONE, last_arg = SCHED_NONE;
@@ -2051,7 +2108,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   for (unsigned i = 0; i < n && ok; i++) {
     unsigned gid = win_lo + i;
     const AirValue *v = &f->v[gid];
-    if (!collect_window_ops(f, gid, win_lo, win_hi, &op_buf)) { ok = 0; break; }
+    if (!collect_window_ops(f, gid, win_lo, win_hi, &op_buf) ||
+        !win_ops_record(&win_ops, i, &op_buf)) { ok = 0; break; }
     for (unsigned j = 0; j < op_buf.n && ok; j++) {
       unsigned op = op_buf.data[j];
       nodes[op].rem_uses++;
@@ -2103,8 +2161,9 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     }
   }
   free(var_last_set); free(var_reader_head); free(var_reader_next);
+  op_buf_free(&op_buf);
   if (!ok) {
-    op_buf_free(&op_buf);
+    win_ops_free(&win_ops);
     free(d.out_edges); free(d.in_edges);
     return 0;
   }
@@ -2137,12 +2196,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   unsigned orig_order[SCHED_WINDOW_FULL];
   for (unsigned i = 0; i < n; i++) orig_order[i] = i;
   unsigned before_gpr = 0, before_fpr = 0, before_cyc = 0;
-  if (!eval_order_csr(f, &d, orig_order, n, win_lo, win_hi, t, &op_buf,
-                      &before_gpr, &before_fpr, &before_cyc)) {
-    op_buf_free(&op_buf);
-    free(d.out_edges); free(d.in_edges);
-    return 0;
-  }
+  eval_order_csr(&d, &win_ops, orig_order, n, t,
+                 &before_gpr, &before_fpr, &before_cyc);
 
   unsigned top_ready[SCHED_WINDOW_FULL], n_top = 0;
   unsigned bot_ready[SCHED_WINDOW_FULL], n_bot = 0;
@@ -2174,11 +2229,10 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       int dg = 0, df = 0;
       if (nodes[u].rc == RC_GPR && rem_top[u] > 0) dg++;
       else if (nodes[u].rc == RC_FPR && rem_top[u] > 0) df++;
-      if (!collect_window_ops(f, win_lo + u, win_lo, win_hi, &op_buf)) {
-        op_buf_free(&op_buf); free(d.out_edges); free(d.in_edges); return 0;
-      }
-      for (unsigned j = 0; j < op_buf.n; j++) {
-        unsigned op = op_buf.data[j];
+      const uint8_t *ops = win_ops.data + win_ops.off[u];
+      unsigned nops = win_ops.cnt[u];
+      for (unsigned j = 0; j < nops; j++) {
+        unsigned op = ops[j];
         if (rem_top[op] == 1) {
           if (nodes[op].rc == RC_GPR) dg--;
           else if (nodes[op].rc == RC_FPR) df--;
@@ -2199,11 +2253,10 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
           if (nodes[u].rc == RC_GPR) dg--;
           else if (nodes[u].rc == RC_FPR) df--;
         }
-        if (!collect_window_ops(f, win_lo + u, win_lo, win_hi, &op_buf)) {
-          op_buf_free(&op_buf); free(d.out_edges); free(d.in_edges); return 0;
-        }
-        for (unsigned j = 0; j < op_buf.n; j++) {
-          unsigned op = op_buf.data[j];
+        const uint8_t *ops = win_ops.data + win_ops.off[u];
+        unsigned nops = win_ops.cnt[u];
+        for (unsigned j = 0; j < nops; j++) {
+          unsigned op = ops[j];
           if (!live_bot[op]) {
             if (nodes[op].rc == RC_GPR) dg++;
             else if (nodes[op].rc == RC_FPR) df++;
@@ -2218,7 +2271,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     }
     if (!best.valid) {
       for (unsigned i = 0; i < n; i++) order_out[i] = i;
-      op_buf_free(&op_buf);
+      win_ops_free(&win_ops);
       free(d.out_edges); free(d.in_edges);
       return 1;
     }
@@ -2231,11 +2284,10 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       else if (nodes[u].rc == RC_FPR && rem_top[u] > 0) top_fpr++;
       if (top_gpr > top_max_g) top_max_g = top_gpr;
       if (top_fpr > top_max_f) top_max_f = top_fpr;
-      if (!collect_window_ops(f, win_lo + u, win_lo, win_hi, &op_buf)) {
-        op_buf_free(&op_buf); free(d.out_edges); free(d.in_edges); return 0;
-      }
-      for (unsigned j = 0; j < op_buf.n; j++) {
-        unsigned op = op_buf.data[j];
+      const uint8_t *ops = win_ops.data + win_ops.off[u];
+      unsigned nops = win_ops.cnt[u];
+      for (unsigned j = 0; j < nops; j++) {
+        unsigned op = ops[j];
         if (rem_top[op] > 0 && --rem_top[op] == 0) {
           if (nodes[op].rc == RC_GPR && top_gpr > 0) top_gpr--;
           else if (nodes[op].rc == RC_FPR && top_fpr > 0) top_fpr--;
@@ -2256,11 +2308,10 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         if (nodes[u].rc == RC_GPR && bot_gpr > 0) bot_gpr--;
         else if (nodes[u].rc == RC_FPR && bot_fpr > 0) bot_fpr--;
       }
-      if (!collect_window_ops(f, win_lo + u, win_lo, win_hi, &op_buf)) {
-        op_buf_free(&op_buf); free(d.out_edges); free(d.in_edges); return 0;
-      }
-      for (unsigned j = 0; j < op_buf.n; j++) {
-        unsigned op = op_buf.data[j];
+      const uint8_t *ops = win_ops.data + win_ops.off[u];
+      unsigned nops = win_ops.cnt[u];
+      for (unsigned j = 0; j < nops; j++) {
+        unsigned op = ops[j];
         if (!live_bot[op]) {
           live_bot[op] = 1;
           if (nodes[op].rc == RC_GPR) bot_gpr++;
@@ -2280,15 +2331,11 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   }
 
   unsigned after_gpr = 0, after_fpr = 0, after_cyc = 0;
-  if (!eval_order_csr(f, &d, order_out, n, win_lo, win_hi, t, &op_buf,
-                      &after_gpr, &after_fpr, &after_cyc)) {
-    op_buf_free(&op_buf);
-    free(d.out_edges); free(d.in_edges);
-    return 0;
-  }
+  eval_order_csr(&d, &win_ops, order_out, n, t,
+                 &after_gpr, &after_fpr, &after_cyc);
   sched_accept_or_revert(order_out, n, before_gpr, before_fpr, before_cyc,
                          after_gpr, after_fpr, after_cyc, t, 0, stats);
-  op_buf_free(&op_buf);
+  win_ops_free(&win_ops);
   free(d.out_edges); free(d.in_edges);
   return 1;
 }
