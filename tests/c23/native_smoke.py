@@ -463,6 +463,12 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
                 reloads = {src for src, dst in (m for m in moves if len(m) == 2)
                            if dst.startswith("%") and src.startswith("(")}
                 assert stores & reloads, shape
+            bf_shape = run("objdump", "-d", "--no-show-raw-insn",
+                           "--disassemble=volatile_bitfield_pair", "fixed-frame-remat",
+                           stdout=sp.PIPE).stdout
+            bf_loads = [line for line in bf_shape.splitlines()
+                        if "\t" in line and "movzb" in line.split("\t")[-1]]
+            assert len(bf_loads) >= 2, bf_shape
         fallthrough = str(Path(__file__).with_name("frontend") / "branch_fallthrough.c")
         for opt in ("-O0", "-O2"):
             flags = ("-std=gnu23", opt, "-g", "-fasynchronous-unwind-tables", "-fPIC")

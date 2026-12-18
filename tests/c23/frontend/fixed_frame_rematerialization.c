@@ -42,6 +42,16 @@ long volatile_frame_member(int change) {
     if(change) x.v=20;
     return x.v;
 }
+struct VolatileBitfield { volatile unsigned a : 3; volatile unsigned b : 5; };
+long volatile_bitfield_pair(unsigned v) {
+    struct VolatileBitfield x={v, 1};
+    return (long)x.a + (long)x.a;
+}
+long volatile_ldouble_frame(int change) {
+    volatile long double ld=1.5L;
+    if(change) ld=2.5L;
+    return ld==2.5L;
+}
 int main(void) {
     if(fixed_frame_probe(7,1,adjust)!=26) return 1;
     if(fixed_frame_probe(7,0,adjust)!=2) return 2;
@@ -49,5 +59,7 @@ int main(void) {
     if(volatile_frame_direct(0)!=10 || volatile_frame_direct(1)!=20) return 4;
     if(volatile_frame_cast(0)!=10 || volatile_frame_cast(1)!=20) return 5;
     if(volatile_frame_member(0)!=10 || volatile_frame_member(1)!=20) return 6;
+    if(volatile_bitfield_pair(5)!=10) return 7;
+    if(volatile_ldouble_frame(0)!=0 || volatile_ldouble_frame(1)!=1) return 8;
     return 0;
 }

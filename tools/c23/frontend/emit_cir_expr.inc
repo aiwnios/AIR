@@ -28,10 +28,12 @@ static CV cfield_read(CL *c,const Expr *e,CV p){
   unsigned width=e->field->bit_width,off=e->field->bit_offset;
   if(width>64||off+width>64)fe_error(e->loc,"wide packed bit-field not yet implemented in C IR");
   Type *u=c->u64;
+  Type byte=*c->u8;
+  if(e->type->is_volatile)byte.is_volatile=true;
   CV v=cint(c,u,0,e->loc);
   for(unsigned i=0;i<(off+width+7)/8;i++){
     CV q=cptroff(c,p,cint(c,c->i64,i,e->loc),e->loc);
-    CV b=ccast(c,c->u8,cload(c,c->u8,q,e->loc),u,e->loc);
+    CV b=ccast(c,&byte,cload(c,&byte,q,e->loc),u,e->loc);
     if(i)b=cbinary(c,X_SHL,u,b,cint(c,u,i*8,e->loc),e->loc);
     v=cbinary(c,X_OR,u,v,b,e->loc);
   }
@@ -47,15 +49,16 @@ static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
     unsigned w=lhs->field->bit_width,off=lhs->field->bit_offset;
     if(w>64||off+w>64)fe_error(lhs->loc,"wide packed bit-field not yet implemented in C IR");
     uint64_t mask=(UINT64_MAX>>(64-w))<<off;
-    Type *u=c->u64;SrcLoc l=lhs->loc;CV bits=ccast(c,lhs->type,v,u,l);
+    Type *u=c->u64;Type byte=*c->u8;SrcLoc l=lhs->loc;CV bits=ccast(c,lhs->type,v,u,l);
+    if(lhs->type->is_volatile)byte.is_volatile=true;
     if(off)bits=cbinary(c,X_SHL,u,bits,cint(c,u,off,l),l);
     CV truncated=cbinary(c,X_AND,u,bits,cint(c,u,mask,l),l);
     for(unsigned i=0;i<(off+w+7)/8;i++){
       uint8_t m=mask>>(i*8);CV q=cptroff(c,p,cint(c,c->i64,i,l),l);
       CV tmp=i?cbinary(c,X_SHR,u,truncated,cint(c,u,8*i,l),l):truncated;
-      CV b=ccast(c,u,tmp,c->u8,l);
-      if(m!=255)b=cbinary(c,X_OR,c->u8,b,cbinary(c,X_AND,c->u8,cload(c,c->u8,q,l),cint(c,c->u8,(unsigned char)~m,l),l),l);
-      cstore(c,c->u8,q,b,l);
+      CV b=ccast(c,u,tmp,&byte,l);
+      if(m!=255)b=cbinary(c,X_OR,&byte,b,cbinary(c,X_AND,&byte,cload(c,&byte,q,l),cint(c,&byte,(unsigned char)~m,l),l),l);
+      cstore(c,&byte,q,b,l);
     }
     if(off)truncated=cbinary(c,X_SHR,u,truncated,cint(c,u,off,l),l);
     if(w<64&&!lhs->type->uns){CV sign=cint(c,u,UINT64_C(1)<<(w-1),l);truncated=cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,truncated,sign,l),sign,l);}

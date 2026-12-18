@@ -43,7 +43,7 @@ static CirId push(XL *x,CirInst i,CirId keep) {
   return id;
 }
 static CirId local(XL *x,unsigned size,CirId id){return push(x,(CirInst){.op=CIR_LOCAL,.type=pt,.imm=size,.hi=16},id);}
-static void copy(XL *x,CirId dst,CirId src){push(x,(CirInst){.op=CIR_COPY,.type=blob,.a=dst,.b=src},0);}
+static void copy(XL *x,CirId dst,CirId src,uint16_t flags){CirType t=blob;t.flags|=(flags&CIR_VOLATILE);push(x,(CirInst){.op=CIR_COPY,.type=t,.a=dst,.b=src},0);}
 static CirId call_typed(XL *x,const char *s,CirType t,const CirId *args,
                         const CirType *arg_types,size_t count,CirId id){
   CirId *data=count?fe_alloc(count*sizeof(*data)):NULL;
@@ -163,12 +163,12 @@ static void rewrite(XL *x,const CirInst *i){
   if(ext(t)&&(t.flags&CIR_ATOMIC)&&(i->op==CIR_LOAD||i->op==CIR_STORE))
     fe_error(x->at,"atomic long double requires 16-byte atomic object lowering");
   if(i->op==CIR_LOAD&&ext(t)){
-    CirId dst=local(x,16,i->id);copy(x,dst,i->a);return;
+    CirId dst=local(x,16,i->id);copy(x,dst,i->a,t.flags);return;
   }
-  if(i->op==CIR_STORE&&ext(t)){copy(x,i->a,i->b);return;}
+  if(i->op==CIR_STORE&&ext(t)){copy(x,i->a,i->b,t.flags);return;}
   if(i->op==CIR_CAST&&ext(t)){
     CirId dst=local(x,16,i->id);
-    if(ext(a))copy(x,dst,i->a);
+    if(ext(a))copy(x,dst,i->a,0);
     else if(xwide(a))xwide_cast_to_ext(x,dst,i->a,a);
     else call_typed(x,from_scalar(x,a),vo,(CirId[]){dst,i->a},(CirType[]){pt,a},2,0);
     return;
