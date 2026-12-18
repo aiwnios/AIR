@@ -79,6 +79,7 @@ typedef struct {
   unsigned counter, depth, prescan_depth;
   const char *byte_spellings[256];
   enum { TEST_NONE, TEST_IF, TEST_EMBED } testing;
+  bool invalid_if;
   const char *include_path;
   int include_dir;
   const char *base;
@@ -617,16 +618,29 @@ static bool named(Tok t, const char *s) {
          (strlen(t.text) == len + 4 && !strncmp(t.text, "__", 2) &&
           !strncmp(t.text + 2, s, len) && !strcmp(t.text + len + 2, "__"));
 }
+/* An invalid availability query makes this #if invalid, not the next
+ * independent directive. Skip expression evaluation on this line so that
+ * leftover tokens do not cause a second, fatal arithmetic diagnostic. */
+static bool attribute_probe(Tok op) {
+  return fe_eq(op, "__has_c_attribute") || fe_eq(op, "__has_cpp_attribute");
+}
+static unsigned bad_attribute_probe(PP *p, Tok op, const char *why) {
+  if (p->testing != TEST_IF)
+    fe_error(op.loc, "%s %s", op.text, why);
+  fe_semantic_error(op.loc, "%s %s", op.text, why);
+  p->invalid_if = true;
+  return 0;
+}
 /* Keep this allowlist in step with implementations, not merely parsable
  * spellings. In particular SIMD vector_size is not an implemented GNU ABI. */
 static unsigned feature(PP *p, Tok op, Seq a) {
   PToken *v = a.first;
   /* GCC also accepts the C++ spelling in C; it queries this frontend's
      implemented C attribute semantics, not a C++ language capability. */
-  bool cattribute = fe_eq(op, "__has_c_attribute") || fe_eq(op, "__has_cpp_attribute");
+  bool cattribute = attribute_probe(op);
   if (!v || v->t.kind != T_IDENT) {
     if (cattribute)
-      fe_error(op.loc, "%s requires an attribute token", op.text);
+      return bad_attribute_probe(p, op, "requires an identifier");
     return 0;
   }
   bool gnu = false, foreign = false;
@@ -637,7 +651,8 @@ static unsigned feature(PP *p, Tok op, Seq a) {
   }
   if (!v || v->next || v->t.kind != T_IDENT) {
     if (cattribute)
-      fe_error(op.loc, "%s requires an attribute token", op.text);
+      return bad_attribute_probe(p, op, !v || v->t.kind != T_IDENT
+            ? "identifier required after scope" : "expects a single attribute token");
     return 0;
   }
   if (foreign)
@@ -985,8 +1000,16 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
           ++nest;
         put(p, &args, &rest->t, rest->hide);
       }
-      if (!rest)
+      if (!rest) {
+        if (p->testing == TEST_IF && attribute_probe(t)) {
+          Seq arg = expand(p, args, depth + 1);
+          if (!p->invalid_if)
+            bad_attribute_probe(p, t, !arg.first || arg.first->t.kind != T_IDENT
+                  ? "requires an identifier" : "missing ')'");
+          return out;
+        }
         fe_error(t.loc, "unterminated %s", t.text);
+      }
       result = fe_eq(t, "__is_identifier") ? is_identifier(p, t, args)
                : is_header_probe ? probe_header(p, t, args, depth)
                                : feature(p, t, expand(p, args, depth + 1));
@@ -994,7 +1017,11 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       n = rest->next;
       continue;
     }
-    if (special && p->testing && (is_header_probe || fe_eq(t, "__has_c_attribute") || fe_eq(t, "__has_cpp_attribute")))
+    if (special && p->testing == TEST_IF && attribute_probe(t)) {
+      bad_attribute_probe(p, t, "missing '('");
+      return out;
+    }
+    if (special && p->testing && (is_header_probe || attribute_probe(t)))
       fe_error(t.loc, "%s requires a parenthesized argument", t.text);
     if (special) {
       const char *v = NULL;
@@ -1991,11 +2018,14 @@ static unsigned probe_header(PP *p, Tok op, Seq args, unsigned depth) {
 }
 static bool cond(PP *p, Tok *ts, size_t n, SrcLoc loc, const char *path,
                  int idir) {
+  p->invalid_if = false;
   p->testing = TEST_IF;
   p->include_path = path;
   p->include_dir = idir;
   Seq expr = expand(p, seq(p, ts, n), 0);
   p->testing = TEST_NONE;
+  if (p->invalid_if)
+    return false;
   /* GCC does not run _Pragma inside a conditional directive. Diagnose the
    * operator and recover without changing the state of later source lines. */
   for (PToken *n = expr.first; n; n = n->next)

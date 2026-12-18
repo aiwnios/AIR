@@ -287,7 +287,7 @@ __extension__ [[gnu::unused]] static int explicit_extension;
                     self.assertFalse(p.stderr, p.stderr)
         p = self.front("#if __has_cpp_attribute(42)\n#endif\n", "-std=c11", "-fsyntax-only")
         self.assertNotEqual(p.returncode, 0, p.stderr)
-        self.assertIn(b"__has_cpp_attribute requires an attribute token", p.stderr)
+        self.assertIn(b"__has_cpp_attribute requires an identifier", p.stderr)
 
     def test_flexible_record_members_must_correspond(self):
         declarations = """

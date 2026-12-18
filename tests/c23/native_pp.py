@@ -523,6 +523,22 @@ BEFORE "blocked"
         run('#embed "empty.bin" limit(1) limit(2)\n', "-E", diag="duplicate embed")
         run('#embed "empty.bin" limit(-1)\n', "-E", diag="embed limit")
         run('#embed "missing.bin"\n', "-E", diag="cannot open embed resource")
+        # Failure in one conditional must neither activate a branch nor
+        # prevent diagnostics from later independent conditionals.
+        bad_queries = run(
+            "#define QUERY __has_c_attribute\n"
+            "#if QUERY 0\n#error bad branch\n#endif\n"
+            "#if QUERY (0\n#error bad branch\n#endif\n"
+            "#if QUERY (abc\n#error bad branch\n#endif\n"
+            "#if QUERY (vendor::0) || 1\n#error bad branch\n#endif\n"
+            "#if QUERY (gnu::unused)\n#elif QUERY (broken::)\n#error inactive\n#endif\n"
+            "#if !QUERY(nodiscard)\n#error valid query failed after recovery\n#endif\n",
+            "-E", diag="missing '('")
+        assert bad_queries.stderr.count("error:") == 4, bad_queries.stderr
+        for line, msg in [(2, "missing '('"), (5, "requires an identifier"),
+                          (8, "missing ')'"), (11, "identifier required after scope")]:
+            assert any(f":{line}:" in d and msg in d for d in bad_queries.stderr.splitlines()), bad_queries.stderr
+
         # Recognizing an attribute's spelling is not implementing it.
         noreturn_probe = run(
             "#if __has_c_attribute(noreturn) || __has_attribute(noreturn)\n"
