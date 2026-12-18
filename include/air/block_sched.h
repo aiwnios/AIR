@@ -3,13 +3,16 @@
  * Operates in-place per basic block on AirFunction before target register
  * allocation. Combines:
  *   1. E-graph equality saturation & target-cost extraction (AIR_SCHED_MODE_EGRAPH):
- *      hashconsed GVN/CSE, algebraic identities, power-of-2 strength reduction,
- *      constant reassociation, distributive factoring, and associative
- *      tree-height balancing to reduce critical-path latency and register
- *      pressure before scheduling.
- *   2. Hybrid Apter-64 columnar bitmask (N <= 64, zero-alloc L1d-resident) /
- *      CSR (N > 64) dependency DAG covering SSA RAW, AirVar RAW/WAR/WAW,
- *      frame-disambiguated memory aliasing, and call/atomic/trap barriers.
+ *      hashconsed GVN/CSE with rebuilding & congruence closure, algebraic
+ *      identities, power-of-2 strength reduction, constant reassociation,
+ *      distributive factoring, and associative tree-height balancing with
+ *      monotonic acyclic extraction to reduce critical-path latency and
+ *      register pressure before scheduling.
+ *   2. Hybrid Apter-64 columnar bitmask (N <= 64, L1d-resident; zero heap
+ *      allocation when nvars <= 64 and per-op unique operands <= 32) /
+ *      CSR (N > 64, heap-allocated edge lists) dependency DAG covering SSA RAW,
+ *      AirVar RAW/WAR/WAW, frame-disambiguated memory aliasing, and
+ *      call/atomic/trap barriers.
  *   3. Target-parameterized bidirectional register-pressure + critical-path +
  *      stall + resource list scheduler, gated by PGO block_counts / branch_prob.
  *   4. Strict air_can_schedule(f) bypass for inline asm or pinned registers. */

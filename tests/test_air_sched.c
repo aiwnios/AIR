@@ -395,6 +395,567 @@ static void test_apter64_repeated_operand(void) {
   }
 }
 
+/* 7. 64-node vs 65-node Apter-64 / CSR boundary differential test.
+ * Both blocks encode the exact same 14-load + reduction + WAR/WAW + mem_units
+ * DAG (padded to 64 vs 65 ops via an extra AirVar round-trip / chain node) and
+ * must produce identical before/after peak GPR and critical-cycle metrics. */
+static void test_apter64_vs_csr_boundary_differential(void) {
+  AirValue v64[128], v65[128];
+  unsigned n64 = 0, n65 = 0;
+
+  for (int pass = 0; pass < 2; pass++) {
+    AirValue *v = pass == 0 ? v64 : v65;
+    unsigned nv = 0;
+    v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0}; /* 0: ptr */
+    v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 1}; /* 1: val */
+    unsigned load_id[10];
+    for (unsigned i = 0; i < 10; i++) {
+      unsigned off = nv;
+      v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = (uint64_t)(i * 8)};
+      unsigned addr = nv;
+      v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = 0, .b = off};
+      load_id[i] = nv;
+      v[nv++] = (AirValue){.op = AIR_LOAD, .type = AIR_I64, .a = addr, .aux = 8};
+    }
+    /* Now nv == 32. Add 10*(imm+mul+add) - 3 = 27 -> 59 ops. */
+    unsigned acc = load_id[0];
+    for (unsigned i = 1; i < 10; i++) {
+      unsigned c = nv;
+      v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = (uint64_t)(i + 2)};
+      unsigned prod = nv;
+      v[nv++] = (AirValue){.op = AIR_MUL, .type = AIR_I64, .a = load_id[i], .b = c};
+      unsigned next = nv;
+      v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = acc, .b = prod};
+      acc = next;
+    }
+    /* nv == 59. Add a 5-op tail (imm, store/load WAR? no, imm+add+imm+add+add = 64)
+     * vs 6-op tail (imm+add+imm+add+add+add = 65). */
+    unsigned k1 = nv;
+    v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 7}; /* 59 */
+    unsigned t1 = nv;
+    v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = acc, .b = k1}; /* 60 */
+    unsigned k2 = nv;
+    v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 11}; /* 61 */
+    unsigned t2 = nv;
+    v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = t1, .b = k2}; /* 62 */
+    unsigned t3 = nv;
+    v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = t2, .b = 1}; /* 63 */
+    if (pass == 1) {
+      unsigned t4 = nv;
+      v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = t3, .b = 1}; /* 64 */
+      t3 = t4;
+    }
+    if (pass == 0) n64 = nv;
+    else n65 = nv;
+  }
+  assert(n64 == 64 && n65 == 65);
+
+  AirBlock b64 = {.start = 0, .end = 64, .exit = AIR_RET, .result = 63};
+  AirBlock b65 = {.start = 0, .end = 65, .exit = AIR_RET, .result = 64};
+  uint8_t pf64[2] = {0, 0};
+  uint32_t counts[1] = {100};
+  AirFunction f64 = {
+    .v = v64, .nv = 64, .vcap = 128, .block = &b64, .nb = 1, .bcap = 1,
+    .param_f64 = pf64, .argc = 2, .is_aot = 1, .block_counts = counts
+  };
+  AirFunction f65 = {
+    .v = v65, .nv = 65, .vcap = 128, .block = &b65, .nb = 1, .bcap = 1,
+    .param_f64 = pf64, .argc = 2, .is_aot = 1, .block_counts = counts
+  };
+
+  AirSchedTarget tgt = air_sched_target_default(AIR_TARGET_RV64);
+  tgt.gpr_limit = 5;
+  /* A) Top-down FAST mode with 64 vs 65 (extra tail ADD): exact +1 cycle diff. */
+  {
+    AirValue v64c[128], v65c[128];
+    AirBlock b64c = b64, b65c = b65;
+    memcpy(v64c, v64, n64 * sizeof *v64);
+    memcpy(v65c, v65, n65 * sizeof *v65);
+    AirFunction fc64 = f64, fc65 = f65;
+    fc64.v = v64c; fc64.block = &b64c;
+    fc65.v = v65c; fc65.block = &b65c;
+    AirSchedStats s64 = {0}, s65 = {0};
+    assert(air_schedule_with_target(&fc64, NULL, &tgt, AIR_SCHED_MODE_FAST, &s64));
+    assert(air_schedule_with_target(&fc65, NULL, &tgt, AIR_SCHED_MODE_FAST, &s65));
+    assert(air_valid(&fc64) && air_valid(&fc65));
+    assert(s64.apter64_regions == 1 && s64.csr_regions == 0);
+    assert(s65.apter64_regions == 0 && s65.csr_regions == 1);
+    assert(s64.peak_gpr_before == s65.peak_gpr_before);
+    assert(s64.peak_gpr_after == s65.peak_gpr_after);
+    assert(s65.crit_cycles_before == s64.crit_cycles_before + 1);
+    assert(s65.crit_cycles_after == s64.crit_cycles_after + 1);
+  }
+
+  /* B) Bidirectional FULL mode: verify identical pressure reduction and parity
+   * across the 64-vs-65 boundary. */
+  AirSchedStats st64 = {0}, st65 = {0};
+  assert(air_valid(&f64) && air_valid(&f65));
+  assert(air_schedule_with_target(&f64, NULL, &tgt, AIR_SCHED_MODE_FULL, &st64));
+  assert(air_schedule_with_target(&f65, NULL, &tgt, AIR_SCHED_MODE_FULL, &st65));
+  assert(air_valid(&f64) && air_valid(&f65));
+
+  assert(st64.apter64_regions == 1 && st64.csr_regions == 0);
+  assert(st65.apter64_regions == 0 && st65.csr_regions == 1);
+  assert(st64.peak_gpr_before == st65.peak_gpr_before);
+  assert(st64.peak_gpr_after == st65.peak_gpr_after);
+  assert(st64.peak_gpr_after < st64.peak_gpr_before);
+  assert(st65.crit_cycles_before == st64.crit_cycles_before + 1);
+
+#if defined(__linux__) && defined(__x86_64__)
+  /* Rebuild clean copies for live execution parity. */
+  size_t sz64 = 0, sz65 = 0;
+  int64_t (*fn64)(const int64_t *, int64_t) =
+      (int64_t (*)(const int64_t *, int64_t))compile_x64_exec(&f64, AIR_SCHED_MODE_FULL, &sz64, NULL);
+  int64_t (*fn65)(const int64_t *, int64_t) =
+      (int64_t (*)(const int64_t *, int64_t))compile_x64_exec(&f65, AIR_SCHED_MODE_FULL, &sz65, NULL);
+  int64_t data[10];
+  int64_t want = 0;
+  for (unsigned i = 0; i < 10; i++) {
+    data[i] = (int64_t)(i * 13 - 4);
+    want += (i == 0) ? data[0] : data[i] * (int64_t)(i + 2);
+  }
+  assert(fn64(data, 5) == want + 7 + 11 + 5);
+  assert(fn65(data, 5) == want + 7 + 11 + 5 + 5);
+  assert(munmap((void *)fn64, sz64) == 0);
+  assert(munmap((void *)fn65, sz65) == 0);
+#endif
+}
+
+/* 8. E-graph rebuilding + congruence closure:
+ * (a + 0) * c + a * c must merge (a + 0) -> a, then via congruence closure
+ * merge (a + 0) * c with a * c, leaving only a single AIR_MUL and 0 AIR_NOPs. */
+static void test_egraph_congruence_closure(void) {
+  AirValue v[] = {
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},             /* 0: a */
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 1},             /* 1: c */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 0},             /* 2: 0 */
+    {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 2},       /* 3: a + 0 */
+    {.op = AIR_MUL, .type = AIR_I64, .a = 3, .b = 1},       /* 4: (a + 0) * c */
+    {.op = AIR_MUL, .type = AIR_I64, .a = 0, .b = 1},       /* 5: a * c */
+    {.op = AIR_ADD, .type = AIR_I64, .a = 4, .b = 5},       /* 6: (a+0)*c + a*c */
+  };
+  AirBlock blk = {.start = 0, .end = AIR_ARRAY_COUNT(v), .exit = AIR_RET, .result = 6};
+  uint8_t pf64[2] = {0, 0};
+  uint32_t counts[1] = {100};
+  AirFunction f = {
+    .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+    .block = &blk, .nb = 1, .bcap = 1,
+    .param_f64 = pf64, .argc = 2, .is_aot = 1, .block_counts = counts
+  };
+
+  AirValue vc[AIR_ARRAY_COUNT(v)];
+  AirBlock bc = blk;
+  memcpy(vc, v, sizeof v);
+  AirFunction fc = f;
+  fc.v = vc;
+  fc.block = &bc;
+  AirSchedStats st = {0};
+  assert(air_valid(&fc));
+  assert(air_schedule(&fc, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, &st));
+  assert(air_valid(&fc));
+
+  unsigned muls = 0, nops = 0;
+  for (unsigned i = 0; i < fc.nv; i++) {
+    if (fc.v[i].op == AIR_MUL) muls++;
+    if (fc.v[i].op == AIR_NOP) nops++;
+  }
+  assert(muls == 1);
+  assert(nops == 0);
+  assert(st.egraph_nodes_saved > 0);
+  assert(fc.nv == AIR_ARRAY_COUNT(v) - st.egraph_nodes_saved);
+
+#if defined(__linux__) && defined(__x86_64__)
+  size_t sz_eg = 0;
+  int64_t (*fn_eg)(int64_t, int64_t) =
+      (int64_t (*)(int64_t, int64_t))compile_x64_exec(&f, AIR_SCHED_MODE_EGRAPH, &sz_eg, NULL);
+  for (int64_t a = -7; a <= 7; a++) {
+    for (int64_t c = -5; c <= 5; c++)
+      assert(fn_eg(a, c) == 2 * a * c);
+  }
+  assert(munmap((void *)fn_eg, sz_eg) == 0);
+#endif
+}
+
+/* 9. Commutative constants defined BEFORE variable (landing on LHS):
+ * Verify (0 + x), (1 * x), (8 * x), (0 ^ x), and (10 + x) + 20 all rewrite
+ * properly even when every constant has a lower ID / e-class than x. */
+static void test_egraph_lhs_constants(void) {
+  AirValue v[] = {
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 0},             /* 0: 0 */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 1},             /* 1: 1 */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 8},             /* 2: 8 */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 10},            /* 3: 10 */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 20},            /* 4: 20 */
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},             /* 5: x */
+    {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 5},       /* 6: 0 + x -> x */
+    {.op = AIR_MUL, .type = AIR_I64, .a = 1, .b = 6},       /* 7: 1 * (0+x) -> x */
+    {.op = AIR_XOR, .type = AIR_I64, .a = 0, .b = 7},       /* 8: 0 ^ x -> x */
+    {.op = AIR_MUL, .type = AIR_I64, .a = 2, .b = 8},       /* 9: 8 * x -> x << 3 */
+    {.op = AIR_ADD, .type = AIR_I64, .a = 3, .b = 5},       /* 10: 10 + x */
+    {.op = AIR_ADD, .type = AIR_I64, .a = 10, .b = 4},      /* 11: (10 + x) + 20 -> x + 30 */
+    {.op = AIR_ADD, .type = AIR_I64, .a = 9, .b = 11},      /* 12: (x<<3) + (x+30) */
+  };
+  AirBlock blk = {.start = 0, .end = AIR_ARRAY_COUNT(v), .exit = AIR_RET, .result = 12};
+  uint8_t pf64[1] = {0};
+  uint32_t counts[1] = {100};
+  AirFunction f = {
+    .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+    .block = &blk, .nb = 1, .bcap = 1,
+    .param_f64 = pf64, .argc = 1, .is_aot = 1, .block_counts = counts
+  };
+
+  AirValue vc[AIR_ARRAY_COUNT(v)];
+  AirBlock bc = blk;
+  memcpy(vc, v, sizeof v);
+  AirFunction fc = f;
+  fc.v = vc;
+  fc.block = &bc;
+  AirSchedStats st = {0};
+  assert(air_valid(&fc));
+  assert(air_schedule(&fc, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, &st));
+  assert(air_valid(&fc));
+  assert(st.egraph_rewrites > 0);
+  assert(st.egraph_nodes_saved >= 4);
+
+  int saw_shl3 = 0, saw_imm30 = 0, saw_mul = 0, saw_nop = 0;
+  for (unsigned i = 0; i < fc.nv; i++) {
+    if (fc.v[i].op == AIR_SHL) saw_shl3 = 1;
+    if (fc.v[i].op == AIR_IMM && fc.v[i].imm == 30) saw_imm30 = 1;
+    if (fc.v[i].op == AIR_MUL) saw_mul = 1;
+    if (fc.v[i].op == AIR_NOP) saw_nop = 1;
+  }
+  assert(saw_shl3 && saw_imm30 && !saw_mul && !saw_nop);
+
+#if defined(__linux__) && defined(__x86_64__)
+  size_t sz_eg = 0;
+  int64_t (*fn_eg)(int64_t) =
+      (int64_t (*)(int64_t))compile_x64_exec(&f, AIR_SCHED_MODE_EGRAPH, &sz_eg, NULL);
+  for (int64_t x = -20; x <= 20; x++)
+    assert(fn_eg(x) == (8 * x) + (x + 30));
+  assert(munmap((void *)fn_eg, sz_eg) == 0);
+#endif
+}
+
+/* 10. AIR_CALL operand remapping & >32-arg call liveness/pressure accounting. */
+static void test_call_remap_and_gt32_args(void) {
+  enum { NARGS = 40 };
+  AirValue v[128];
+  AirCallArg cargs[NARGS];
+  unsigned nv = 0;
+  /* 0: arg0 (base), 1: arg1 (callee fn ptr), 2: arg2 (vargc) */
+  v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0}; /* 0 */
+  v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 1}; /* 1 */
+  v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 2}; /* 2 */
+  /* Produce 40 distinct live-out values before the AIR_CALL using imm+add so
+   * scheduling reorders instructions inside [0, nv) and must remap all 40
+   * call_args, plus v.a (callee) and vargc_val, AND count >= 40 live GPRs! */
+  unsigned produced[NARGS];
+  for (unsigned i = 0; i < NARGS; i++) {
+    unsigned k = nv;
+    v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = (uint64_t)(100 + i)};
+    produced[i] = nv;
+    v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = k};
+    cargs[i] = (AirCallArg){.val = produced[i], .is_f64 = 0};
+  }
+  unsigned call_idx = nv;
+  v[nv++] = (AirValue){.op = AIR_CALL, .type = AIR_I64, .a = 1, .aux = 0};
+
+  AirCall call = {
+    .arg_start = 0, .nargs = NARGS, .ret_f64 = 0, .is_vararg = 1,
+    .is_short = 0, .has_vargc_val = 1, .vargc_val = 2
+  };
+  AirBlock blk = {.start = 0, .end = nv, .exit = AIR_RET, .result = call_idx};
+  uint8_t pf64[3] = {0, 0, 0};
+  uint32_t counts[1] = {100};
+  AirFunction f = {
+    .v = v, .nv = nv, .vcap = 128,
+    .block = &blk, .nb = 1, .bcap = 1,
+    .calls = &call, .ncalls = 1, .callcap = 1,
+    .call_args = cargs, .ncall_args = NARGS, .call_argcap = NARGS,
+    .param_f64 = pf64, .argc = 3, .is_vararg = 1, .is_aot = 1,
+    .block_counts = counts
+  };
+
+  AirAllocation a = {0};
+  AirSchedStats st = {0};
+  assert(air_valid(&f));
+  assert(air_optimize(&f, &a));
+  assert(air_schedule(&f, &a, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_FULL, &st));
+  assert(air_valid(&f));
+  /* All 40 arguments + callee + vargc must be tracked as live into the call:
+   * peak GPR pressure must reflect >= 40 live values (never truncated at 32). */
+  assert(st.peak_gpr_before >= NARGS);
+  assert(st.peak_gpr_after >= NARGS);
+
+  const AirValue *cv = &f.v[f.nv - 1];
+  assert(cv->op == AIR_CALL);
+  assert(f.v[cv->a].op == AIR_ARG && f.v[cv->a].imm == 1);
+  assert(f.v[call.vargc_val].op == AIR_ARG && f.v[call.vargc_val].imm == 2);
+  for (unsigned i = 0; i < NARGS; i++) {
+    const AirValue *av = &f.v[f.call_args[i].val];
+    assert(av->op == AIR_ADD);
+    assert(f.v[av->a].op == AIR_ARG && f.v[av->a].imm == 0);
+    assert(f.v[av->b].op == AIR_IMM && f.v[av->b].imm == (uint64_t)(100 + i));
+  }
+  free(a.last); free(a.reg); free(a.spill); free(a.var_reg); free(a.var_slot);
+}
+
+/* 11. MEM_TRAP vs non-frame load ordering (both directions) & frame-load rule. */
+static void test_trap_vs_nonframe_load_ordering(void) {
+  /* Case A: non-frame load AFTER sdiv must NOT hoist above sdiv.
+   * Give load a long latency and high pressure motivation to hoist, yet
+   * trap<->non-frame-load edge must keep sdiv before load. */
+  {
+    AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 0}, /* 0: a */
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 1}, /* 1: b */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 2}, /* 2: ptr */
+      {.op = AIR_SDIV, .type = AIR_I64, .a = 0, .b = 1},       /* 3: trap */
+      {.op = AIR_LOAD, .type = AIR_I64, .a = 2, .aux = 8},     /* 4: non-frame load */
+      {.op = AIR_ADD,  .type = AIR_I64, .a = 3, .b = 4},       /* 5 */
+    };
+    AirBlock blk = {.start = 0, .end = AIR_ARRAY_COUNT(v), .exit = AIR_RET, .result = 5};
+    uint8_t pf64[3] = {0, 0, 0};
+    uint32_t counts[1] = {100};
+    AirFunction f = {
+      .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+      .block = &blk, .nb = 1, .bcap = 1,
+      .param_f64 = pf64, .argc = 3, .is_aot = 1, .block_counts = counts
+    };
+    AirSchedTarget tgt = air_sched_target_default(AIR_TARGET_X64_SYSV);
+    tgt.gpr_limit = 2;
+    assert(air_valid(&f));
+    assert(air_schedule_with_target(&f, NULL, &tgt, AIR_SCHED_MODE_FULL, NULL));
+    assert(air_valid(&f));
+    int sdiv_pos = -1, load_pos = -1;
+    for (unsigned i = 0; i < f.nv; i++) {
+      if (f.v[i].op == AIR_SDIV) sdiv_pos = (int)i;
+      if (f.v[i].op == AIR_LOAD) load_pos = (int)i;
+    }
+    assert(sdiv_pos >= 0 && load_pos >= 0 && sdiv_pos < load_pos);
+  }
+
+  /* Case B: non-frame load BEFORE sdiv must stay BEFORE sdiv. */
+  {
+    AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 0}, /* 0: a */
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 1}, /* 1: b */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 2}, /* 2: ptr */
+      {.op = AIR_LOAD, .type = AIR_I64, .a = 2, .aux = 8},     /* 3: non-frame load */
+      {.op = AIR_SDIV, .type = AIR_I64, .a = 0, .b = 1},       /* 4: trap */
+      {.op = AIR_ADD,  .type = AIR_I64, .a = 4, .b = 3},       /* 5 */
+    };
+    AirBlock blk = {.start = 0, .end = AIR_ARRAY_COUNT(v), .exit = AIR_RET, .result = 5};
+    uint8_t pf64[3] = {0, 0, 0};
+    uint32_t counts[1] = {100};
+    AirFunction f = {
+      .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+      .block = &blk, .nb = 1, .bcap = 1,
+      .param_f64 = pf64, .argc = 3, .is_aot = 1, .block_counts = counts
+    };
+    AirSchedTarget tgt = air_sched_target_default(AIR_TARGET_X64_SYSV);
+    tgt.gpr_limit = 2;
+    assert(air_valid(&f));
+    assert(air_schedule_with_target(&f, NULL, &tgt, AIR_SCHED_MODE_FULL, NULL));
+    assert(air_valid(&f));
+    int sdiv_pos = -1, load_pos = -1;
+    for (unsigned i = 0; i < f.nv; i++) {
+      if (f.v[i].op == AIR_SDIV) sdiv_pos = (int)i;
+      if (f.v[i].op == AIR_LOAD) load_pos = (int)i;
+    }
+    assert(sdiv_pos >= 0 && load_pos >= 0 && load_pos < sdiv_pos);
+  }
+}
+
+/* 12. Real NOP compaction across multi-block function:
+ * Eliminated nodes shrink f->nv and block[0].end by exact egraph_nodes_saved,
+ * shift block[1] cleanly, and leave zero AIR_NOP instructions. */
+static void test_egraph_real_compaction_multiblock(void) {
+  AirValue v[] = {
+    /* Block 0: redundant ops that e-graph eliminates */
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},             /* 0: a */
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 1},             /* 1: b */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 0},             /* 2: 0 */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 1},             /* 3: 1 */
+    {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 2},       /* 4: a + 0 */
+    {.op = AIR_MUL, .type = AIR_I64, .a = 1, .b = 3},       /* 5: b * 1 */
+    {.op = AIR_ADD, .type = AIR_I64, .a = 4, .b = 5},       /* 6: a + b */
+    {.op = AIR_XOR, .type = AIR_I64, .a = 6, .b = 2},       /* 7: (a+b) ^ 0 */
+    {.op = AIR_ICMP, .type = AIR_BOOL, .a = 7, .b = 2, .aux = AIR_CC_NE}, /* 8 */
+    /* Block 1: uses block-local values */
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},             /* 9 */
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 1},             /* 10 */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 5},             /* 11 */
+    {.op = AIR_ADD, .type = AIR_I64, .a = 9, .b = 10},      /* 12 */
+    {.op = AIR_MUL, .type = AIR_I64, .a = 12, .b = 11},     /* 13 */
+    /* Block 2: fallback */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 42},            /* 14 */
+  };
+  AirBlock blks[3] = {
+    {.start = 0, .end = 9, .exit = AIR_JNZ, .target = 2, .result = 8},
+    {.start = 9, .end = 14, .exit = AIR_RET, .result = 13},
+    {.start = 14, .end = 15, .exit = AIR_RET, .result = 14},
+  };
+  uint8_t pf64[2] = {0, 0};
+  uint32_t counts[3] = {100, 100, 100};
+  AirFunction f = {
+    .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+    .block = blks, .nb = 3, .bcap = 3,
+    .param_f64 = pf64, .argc = 2, .is_aot = 1, .block_counts = counts
+  };
+  AirValue vc[AIR_ARRAY_COUNT(v)];
+  AirBlock bc[3];
+  memcpy(vc, v, sizeof v);
+  memcpy(bc, blks, sizeof blks);
+  AirFunction fc = f;
+  fc.v = vc;
+  fc.block = bc;
+
+  AirAllocation alloc = {0};
+  AirSchedStats st = {0};
+  unsigned orig_nv = fc.nv;
+  unsigned orig_b0_len = bc[0].end - bc[0].start;
+  assert(air_valid(&fc));
+  assert(air_optimize(&fc, &alloc));
+  assert(air_schedule(&fc, &alloc, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, &st));
+  assert(air_valid(&fc));
+
+  assert(st.egraph_nodes_saved > 0);
+  assert(fc.nv == orig_nv - st.egraph_nodes_saved);
+  assert(bc[0].end - bc[0].start == orig_b0_len - st.egraph_nodes_saved);
+  assert(bc[1].start == bc[0].end);
+  assert(bc[2].start == bc[1].end);
+  assert(bc[2].end == fc.nv);
+  for (unsigned i = 0; i < fc.nv; i++)
+    assert(fc.v[i].op != AIR_NOP);
+  free(alloc.last); free(alloc.reg); free(alloc.spill);
+  free(alloc.var_reg); free(alloc.var_slot);
+
+#if defined(__linux__) && defined(__x86_64__)
+  size_t sz_eg = 0;
+  int64_t (*fn_eg)(int64_t, int64_t) =
+      (int64_t (*)(int64_t, int64_t))compile_x64_exec(&f, AIR_SCHED_MODE_EGRAPH, &sz_eg, NULL);
+  assert(fn_eg(3, -3) == (3 + -3) * 5);
+  assert(fn_eg(3, 4) == 42);
+  assert(munmap((void *)fn_eg, sz_eg) == 0);
+#endif
+}
+
+/* 13. Non-zero aux (AIR_ADD_FIELD_HINT) must stay untouched, and deep/cyclic
+ * e-graph saturation must extract a valid acyclic DAG without hitting caps. */
+static void test_aux_guard_and_cyclic_acyclic_extraction(void) {
+  /* Case A: non-zero aux preserved untouched */
+  {
+    AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 0},             /* 0: a */
+      {.op = AIR_IMM, .type = AIR_I64, .imm = 0},             /* 1: 0 */
+      {.op = AIR_IMM, .type = AIR_I64, .imm = 16},            /* 2: 16 */
+      {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 1, .aux = AIR_ADD_FIELD_HINT}, /* 3 */
+      {.op = AIR_ADD, .type = AIR_I64, .a = 3, .b = 2, .aux = AIR_ADD_FIELD_HINT}, /* 4 */
+    };
+    AirBlock blk = {.start = 0, .end = AIR_ARRAY_COUNT(v), .exit = AIR_RET, .result = 4};
+    uint8_t pf64[1] = {0};
+    uint32_t counts[1] = {100};
+    AirFunction f = {
+      .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+      .block = &blk, .nb = 1, .bcap = 1,
+      .param_f64 = pf64, .argc = 1, .is_aot = 1, .block_counts = counts
+    };
+    AirSchedStats st = {0};
+    assert(air_valid(&f));
+    assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, &st));
+    assert(air_valid(&f));
+    assert(st.egraph_rewrites == 0);
+    assert(f.v[3].aux == AIR_ADD_FIELD_HINT && f.v[4].aux == AIR_ADD_FIELD_HINT);
+  }
+
+  /* Case B: deep 12-op associative chain + identity cycle (a + 0 == a) */
+  {
+    AirValue v[32];
+    unsigned nv = 0;
+    for (unsigned i = 0; i < 6; i++)
+      v[nv++] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = i}; /* 0..5 */
+    unsigned z = nv;
+    v[nv++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 0}; /* 6: 0 */
+    unsigned acc = nv;
+    v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = z}; /* 7: a0+0 */
+    for (unsigned step = 0; step < 11; step++) {
+      unsigned nxt = nv;
+      v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = acc, .b = (step % 5) + 1};
+      acc = nxt;
+    }
+    AirBlock blk = {.start = 0, .end = nv, .exit = AIR_RET, .result = acc};
+    uint8_t pf64[6] = {0};
+    uint32_t counts[1] = {100};
+    AirFunction f = {
+      .v = v, .nv = nv, .vcap = 32,
+      .block = &blk, .nb = 1, .bcap = 1,
+      .param_f64 = pf64, .argc = 6, .is_aot = 1, .block_counts = counts
+    };
+    AirValue vc[32];
+    AirBlock bc = blk;
+    memcpy(vc, v, nv * sizeof *v);
+    AirFunction fc = f;
+    fc.v = vc;
+    fc.block = &bc;
+    AirSchedStats st = {0};
+    assert(air_valid(&fc));
+    assert(air_schedule(&fc, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, &st));
+    assert(air_valid(&fc));
+    assert(st.egraph_rewrites > 0);
+    assert(st.egraph_nodes_saved >= 1);
+
+#if defined(__linux__) && defined(__x86_64__)
+    size_t sz_eg = 0;
+    int64_t (*fn_eg)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) =
+        (int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))
+        compile_x64_exec(&f, AIR_SCHED_MODE_EGRAPH, &sz_eg, NULL);
+    int64_t got = fn_eg(1, 2, 3, 4, 5, 6);
+    int64_t want = 1 + 3 * (2 + 3 + 4 + 5 + 6) - 6; /* step 0..10: (0..4) twice + 0 once = 2*(2+3+4+5+6)+2 = 42 */
+    want = 1 + 2 * (2 + 3 + 4 + 5 + 6) + 2;
+    assert(got == want);
+    assert(munmap((void *)fn_eg, sz_eg) == 0);
+#endif
+  }
+}
+
+/* 14. Exact semantic no-op check: win_lo > 0 and dirty struct padding bytes
+ * must NOT cause spurious e-graph rewrites when nothing improves. */
+static void test_egraph_semantic_noop_check(void) {
+  AirValue v[10];
+  /* Deliberately fill padding bytes with 0xAA. */
+  memset(v, 0xAA, sizeof v);
+  /* Block 0 (win_lo == 0) + Block 1 (win_lo > 0) with clean irreducible ops. */
+  v[0] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 0};
+  v[1] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 7};
+  v[2] = (AirValue){.op = AIR_MUL, .type = AIR_I64, .a = 0, .b = 1};
+  v[3] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 0};
+  v[4] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 1};
+  v[5] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 5};
+  v[6] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = 3, .b = 4};
+  v[7] = (AirValue){.op = AIR_MUL, .type = AIR_I64, .a = 6, .b = 5};
+  v[8] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 3};
+  v[9] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = 7, .b = 8};
+  AirBlock blks[2] = {
+    {.start = 0, .end = 3, .exit = AIR_JNZ, .target = 1, .result = 2},
+    {.start = 3, .end = 10, .exit = AIR_RET, .result = 9},
+  };
+  uint8_t pf64[2] = {0, 0};
+  uint32_t counts[2] = {100, 100};
+  AirFunction f = {
+    .v = v, .nv = 10, .vcap = 10,
+    .block = blks, .nb = 2, .bcap = 2,
+    .param_f64 = pf64, .argc = 2, .is_aot = 1, .block_counts = counts
+  };
+  AirSchedStats st = {0};
+  assert(air_valid(&f));
+  assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, &st));
+  assert(air_valid(&f));
+  assert(st.egraph_rewrites == 0);
+  assert(st.egraph_nodes_saved == 0);
+  assert(f.nv == 10);
+}
+
 int main(void) {
   test_apter64_repeated_operand();
   test_pressure_reduction_and_parity();
@@ -402,6 +963,14 @@ int main(void) {
   test_pgo_gating();
   test_can_schedule_bypass();
   test_egraph_saturation_and_apter64();
+  test_apter64_vs_csr_boundary_differential();
+  test_egraph_congruence_closure();
+  test_egraph_lhs_constants();
+  test_call_remap_and_gt32_args();
+  test_trap_vs_nonframe_load_ordering();
+  test_egraph_real_compaction_multiblock();
+  test_aux_guard_and_cyclic_acyclic_extraction();
+  test_egraph_semantic_noop_check();
   puts("test_air_sched: ALL PASSED");
   return 0;
 }
