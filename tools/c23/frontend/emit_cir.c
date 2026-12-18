@@ -158,6 +158,18 @@ static bool complex_abi_supported(Type *t,Type *fn){
   return (base->bits==32&&base->size==4)||(base->bits==64&&base->size==8)||
          (base->bits==80&&base->size==16);
 }
+static bool contains_v4sf(const Type *t){
+  if(t->kind==TY_VECTOR)return true;
+  if(t->kind==TY_ARRAY)return contains_v4sf(t->base);
+  if(t->kind==TY_STRUCT||t->kind==TY_UNION)
+    for(const Field *f=t->fields;f;f=f->next)
+      if(contains_v4sf(f->type))return true;
+  return false;
+}
+static void check_v4sf_abi(const Type *t,const Type *fn,bool unnamed,SrcLoc at){
+  if((fn->ms_abi||!fn->prototype||unnamed)&&contains_v4sf(t))
+    fe_error(at,"native V4SF requires a prototyped SysV result or named parameter");
+}
 /* A same-TU no-op can be called with the addresses of linker symbols
    which only exist when its configured body uses them. Do not treat
    interposable definitions or parameter-bound evaluation as no-ops. */
@@ -190,6 +202,12 @@ static CV ccall(CL *c,const Expr *e){
   if(!complex_abi_supported(e->type,ft))fe_error(e->loc,"native complex function result ABI is not implemented");
   for(const Expr *p=e->b;p;p=p->next)if(!complex_abi_supported(p->type,ft))
     fe_error(p->loc,"native complex parameter ABI is not implemented");
+  check_v4sf_abi(e->type,ft,false,e->loc);
+  const Var *formal=ft->params;
+  for(const Expr *p=e->b;p;p=p->next){
+    check_v4sf_abi(p->type,ft,ft->vararg&&!formal,p->loc);
+    if(formal)formal=formal->next;
+  }
   CInlinePlan inl;
   if(cinline_plan(e,&inl)||(c->m->kernel_image&&c->m->prune_orphan_statics&&
      c->f->section&&cinline_forward_plan(e,&inl)))return cinline_lower(c,e,&inl);
@@ -357,7 +375,7 @@ static void cinit_inner(CL *c,Type *t,CV p,const Expr *e,CInitOnce **cache){
   }
   czero(c,t,p,e->loc);size_t i=0;Field *f=e->field?e->field:t->fields;
   for(const Expr *x=e->a;x;x=x->next,++i){
-    if(t->kind==TY_ARRAY){CV dst=cptroff(c,p,cint(c,c->i64,i*t->base->size,x->loc),x->loc);
+    if(t->kind==TY_ARRAY||t->kind==TY_VECTOR){CV dst=cptroff(c,p,cint(c,c->i64,i*t->base->size,x->loc),x->loc);
       cinit_inner(c,t->base,dst,x,cache);}
     else{if(!f)fe_error(x->loc,"excess record initializer");
       if(fe_field_is_padding(f)){f=f->next;continue;}
@@ -619,6 +637,8 @@ void fe_lower_cir(CirModule *m,Var *globals){
     if(!complex_abi_supported(ft->base,ft))fe_error(v->loc,"native complex function result ABI is not implemented");
     for(Var *p=ft->params;p;p=p->next)if(!complex_abi_supported(p->type,ft))
       fe_error(p->loc,"native complex parameter ABI is not implemented");
+    check_v4sf_abi(ft->base,ft,false,v->loc);
+    for(const Var *p=ft->params;p;p=p->next)check_v4sf_abi(p->type,ft,false,p->loc);
     Type *pointer=fe_ptr(fe_basic(TY_VOID,0));
     size_t n=v->lexical_owner?1:0;for(Var *p=ft->params;p;p=p->next)++n;
     CirType *params=n?fe_alloc(n*sizeof(*params)):NULL;size_t j=0;

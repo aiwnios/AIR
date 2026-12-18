@@ -10,12 +10,12 @@
    Backends receive this schema, not C expression/statement trees. */
 typedef unsigned CirId;
 typedef enum { CIR_VOID, CIR_INT, CIR_FLOAT, CIR_PTR, CIR_AGG } CirKind;
-enum { CIR_ABI_X87=3, CIR_ABI_COMPLEX_X87=7 }; /* whole-result classes */
+enum { CIR_ABI_X87=3, CIR_ABI_COMPLEX_X87=7, CIR_ABI_SSE128=16 }; /* whole-object classes */
 enum { CIR_UNSIGNED=1, CIR_VOLATILE=2, CIR_ATOMIC=4, CIR_BOOL=8, CIR_BY_MEMORY=16 };
 typedef struct {
   CirKind kind;
   unsigned bits, size, align, flags;
-  unsigned abi; /* packed SysV per-eightbyte classification for records */
+  unsigned abi; /* packed SysV eightbytes or a whole-object CIR_ABI marker */
 } CirType;
 
 typedef enum {

@@ -100,7 +100,7 @@ typedef struct FunctionEffectAttr FunctionEffectAttr;
 struct FunctionEffectAttr { Tok token; FunctionEffectAttr *next; };
 typedef struct {
   unsigned alignment,unaltered_alignment,standard_alignment; bool packed,type_alias;
-  Tok mode,transparent,ms_abi,standard_align,gnu_effect_at;
+  Tok mode,transparent,ms_abi,standard_align,gnu_effect_at,vector_at;
   FunctionEffectAttr *standard_effect_at,*leading_effect_at;
   unsigned standard_effects,gnu_effects;
   FeAttrs *diagnostics;
@@ -176,6 +176,11 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
         uint64_t n=16;if(p_accept(p,"(")){n=constant(p);p_expect(p,")");}expect_alignment(a,w,n);
       } else if(vendor && attr_name(w,"mode")) {
         p_expect(p,"(");a->mode=p_next(p);p_expect(p,")");
+      } else if(vendor && attr_name(w,"vector_size")) {
+        p_expect(p,"(");uint64_t size=constant(p);p_expect(p,")");
+        if(size!=16||!p->options||p->options->no_sse)
+          fe_error(w.loc,"native vector_size requires 16 bytes and SSE on x86-64 SysV");
+        a->vector_at=w;
       } else if(!foreign&&(attr_name(w,"reproducible")||attr_name(w,"unsequenced"))) {
         /* Retain the attached type property without making an optimizer
            assumption about bodies or calls. Placement is checked below. */
@@ -198,7 +203,7 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
           w.text=unsequenced?"unsequenced":"reproducible";
           *at=(FunctionEffectAttr){w,a->standard_effect_at};a->standard_effect_at=at;
         }
-      } else if(vendor && (attr_name(w,"vector_size")||attr_name(w,"scalar_storage_order")||attr_name(w,"weakref")))
+      } else if(vendor && (attr_name(w,"scalar_storage_order")||attr_name(w,"weakref")))
         fe_error(w.loc,"unsupported ABI-affecting attribute '%s'",w.text);
       else {
         /* Do not diagnose known standard spellings whose placement/codegen
@@ -276,7 +281,7 @@ static Attrs final_attrs(Type *t) {
   return (Attrs){0};
 }
 static Type *record_attrs(Type *t,Attrs a) {
-  if(!a.alignment && !a.packed && !a.standard_align.text && !a.mode.text && !a.transparent.text && !a.ms_abi.text && !a.type_alias &&
+  if(!a.alignment && !a.packed && !a.standard_align.text && !a.mode.text && !a.transparent.text && !a.ms_abi.text && !a.type_alias && !a.vector_at.text &&
      !a.gnu_effects && !a.leading_effect_at)return t;
   Type *anchor=fe_alloc(sizeof *anchor);*anchor=*t;
   unsigned h=attr_bucket(anchor);SpecAttr *r=fe_alloc(sizeof *r);*r=(SpecAttr){anchor,t,a,decl_attrs[h]};decl_attrs[h]=r;
@@ -308,6 +313,24 @@ static Type *apply_ms_abi(Type *t,Tok at) {
   Type *r=fe_alloc(sizeof(*r));*r=*t;
   if(r->kind==TY_FN)r->ms_abi=true;
   else r->base=apply_ms_abi(r->base,at);
+  return r;
+}
+static Type *apply_v4sf(Type *t,Tok at) {
+  if(t->kind==TY_VECTOR)return t;
+  Type *r=fe_alloc(sizeof(*r));*r=*t;
+  if(t->kind==TY_PTR||t->kind==TY_FN||t->kind==TY_ARRAY){
+    r->base=apply_v4sf(t->base,at);
+    if(t->kind==TY_ARRAY){
+      r->align=r->base->align;
+      if(t->count>UINT_MAX/r->base->size)fe_error(at.loc,"vector array size overflow");
+      r->size=(unsigned)(t->count*r->base->size);
+    }
+    return r;
+  }
+  if(t->kind!=TY_FLOAT||t->bits!=32||t->float_family||t->is_atomic)
+    fe_error(at.loc,"native vector_size currently supports only four float lanes (V4SF)");
+  r->kind=TY_VECTOR;r->base=fe_basic(TY_FLOAT,32);
+  r->align=r->size=16;r->bits=128;r->count=4;
   return r;
 }
 static Type *clone_final_type(Type *t);
@@ -343,6 +366,7 @@ static Type *apply_attrs(Type *t,Attrs a) {
     r->is_const=t->is_const;r->is_volatile=t->is_volatile;r->is_atomic=t->is_atomic;t=r;
     }
   }
+  if(a.vector_at.text)t=apply_v4sf(t,a.vector_at);
   if(a.alignment || a.packed || a.standard_align.text) {
     a.unaltered_alignment=t->align;
     /* C23 6.7.6 forbids reducing an object or member's alignment below its
@@ -535,6 +559,7 @@ static const char *type_spelling(Type *t,unsigned depth){
     default:return "integer type";
     }
   case TY_FLOAT:return t->bits==32?"float":t->bits==64?"double":"long double";
+  case TY_VECTOR:return "four-lane float vector";
   case TY_PTR:return type_join(qualifier_spelling(t->base,depth-1)," *");
   case TY_STRUCT:case TY_UNION:case TY_ENUM:{
     const char *k=t->kind==TY_STRUCT?"struct":t->kind==TY_UNION?"union":"enum";
@@ -584,6 +609,7 @@ static const char *qualifier_subject(Type *t,const char *alias){
    form composes with const/volatile/restrict on a valid object type. */
 static bool atomic_type_ok(Type *t,bool specifier,Tok at,const char *alias){
   const char *why=t->kind==TY_FN?"function":t->kind==TY_ARRAY?"array":
+    t->kind==TY_VECTOR?"vector":
     specifier&&t->is_atomic?"atomic":
     specifier&&(t->is_const||t->is_volatile||t->is_restrict)?"qualified":NULL;
   if(!why)return true;
@@ -1435,6 +1461,7 @@ static bool compare_types(Type *a,Type *b,bool skipq,bool strict,bool anon,Compa
   for(Comparing *p=stack;p;p=p->outer)if(p->left==a&&p->right==b)return true;
   Comparing item={a,b,stack};stack=&item;
   switch(a->kind) {
+  case TY_VECTOR:return a->count==b->count&&compare_types(a->base,b->base,false,strict,false,stack);
   case TY_COMPLEX:return compare_types(a->base,b->base,false,strict,false,stack);
   case TY_ARRAY:
     if(strict && (a->count!=b->count||a->incomplete!=b->incomplete))return false;

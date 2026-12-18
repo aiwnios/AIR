@@ -15,11 +15,14 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);
   if ((f->param_stack||f->sysv_ret_abi) && target!=AIR_TARGET_X64_SYSV)
     return air_compile_fail(error,"stack-by-value parameters or special return ABI requires x86-64 SysV",0);
-  for(unsigned j=0;j<f->ncall_args;j++)if(f->call_args[j].on_stack.size &&
-      target!=AIR_TARGET_X64_SYSV)
-    return air_compile_fail(error,"stack-by-value call ABI requires x86-64 SysV",0);
-  if(target!=AIR_TARGET_X64_SYSV)for(unsigned j=0;j<f->ncalls;j++)
-    if(f->calls[j].sysv_ret_abi)return air_compile_fail(error,"special call return ABI requires x86-64 SysV",0);
+  if(target!=AIR_TARGET_X64_SYSV){
+    for(unsigned j=0;j<f->argc;j++)if(f->param_f64[j]==AIR_ARG_XMM128)
+      return air_compile_fail(error,"XMM128 parameter requires x86-64 SysV",0);
+    for(unsigned j=0;j<f->ncall_args;j++)if(f->call_args[j].on_stack.size||f->call_args[j].is_f64==AIR_ARG_XMM128)
+      return air_compile_fail(error,"stack-by-value or XMM128 call ABI requires x86-64 SysV",0);
+    for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].sysv_ret_abi)
+      return air_compile_fail(error,"special call return ABI requires x86-64 SysV",0);
+  }
   if (!f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
   for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].x64_tls_gd &&
       (target!=AIR_TARGET_X64_SYSV || !relocs))

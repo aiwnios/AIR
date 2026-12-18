@@ -117,6 +117,7 @@ static unsigned alloc_regabi(AbiBank *b,CirType t){
   if(empty_abi(t))return 0;
   unsigned abi=reg_abi(t),gp=0,sse=0;
   if(air_x87_result_slots(abi))return 0; /* x87 values use memory on input. */
+  if(abi==AIR_ABI_SSE128){if(b->sse==8)return 0;b->sse++;return abi;}
   if(abi){
     for(unsigned a=abi;a;a>>=2){gp+=(a&3)==AIR_ABI_INTEGER;sse+=(a&3)==AIR_ABI_SSE;}
     if(b->gp+gp>6||b->sse+sse>8)return 0; /* rollback the complete object */
@@ -317,7 +318,9 @@ static unsigned call(Fn *s,const char *sym,unsigned addr,unsigned *args,CirType 
     /* Evaluation already happened in CIR; zero-sized values use no ABI slot. */
     if(empty_abi(types[i]))continue;
     (void)word(s,types[i]);unsigned a=alloc_regabi(&bank,types[i]);
-    if(a){
+    if(a==AIR_ABI_SSE128){
+      arg_push(s,(AirCallArg){.val=args[i],.is_f64=AIR_ARG_XMM128});
+    }else if(a){
       for(unsigned j=0;a;a>>=2,j++)if(a&3){
         unsigned x=read_abi_word(s,args[i],8*j,types[i].size-8*j,a&3);
         arg_push(s,(AirCallArg){.val=x,.is_f64=(a&3)==AIR_ABI_SSE});
@@ -425,7 +428,9 @@ static unsigned lower(Fn *s,const CirInst *i) {
   case CIR_VA_START:put(s,AIR_SYSV_VA_START,AIR_U64,a,0,0,0);return 0;
   case CIR_VA_COPY:put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,24);return 0;
   case CIR_VA_END:return 0;
-  case CIR_VA_ARG:return va_arg_address(s,a,i->va_type);
+  case CIR_VA_ARG:
+    if(reg_abi(i->va_type)==AIR_ABI_SSE128)fe_error(i->loc,"native V4SF va_arg is not implemented");
+    return va_arg_address(s,a,i->va_type);
   case CIR_PARAM:return awide(t)?widen_abi(s,s->args[i->imm],t):normalize_abi(s,s->args[i->imm],t);
   case CIR_STACK_SAVE:return put(s,AIR_STACK_SAVE,AIR_U64,0,0,0,0);
   case CIR_STACK_RESTORE:
@@ -648,7 +653,9 @@ static void prepare(Fn *s) {
     CirType t=c->params[p];if(empty_abi(t))continue;
     unsigned abi=alloc_regabi(&bank,t);
     s->param_slot[p]=f->argc;s->param_abi[p]=abi;
-    if(abi){
+    if(abi==AIR_ABI_SSE128){
+      f->param_f64[f->argc++]=AIR_ARG_XMM128;
+    }else if(abi){
       for(unsigned a=abi;a;a>>=2)if(a&3)f->param_f64[f->argc++]=(a&3)==AIR_ABI_SSE;
     }else{
       if(byref(t)){if(!mem)mem=fe_alloc(cap*sizeof *mem);mem[f->argc]=memory_arg(s,t);}
@@ -671,7 +678,9 @@ static void translate(Fn *s) {
       for(size_t p=0;p<c->nparams;p++){
         if(empty_abi(c->params[p]))continue;
         unsigned abi=s->param_abi[p],slot=s->param_slot[p];
-        if(abi){
+        if(abi==AIR_ABI_SSE128){
+          s->args[p]=put(s,AIR_ARG,AIR_U64,0,0,0,slot);
+        }else if(abi){
           for(unsigned a=abi;a;a>>=2)if(a&3){
             words[slot]=put(s,AIR_ARG,(a&3)==AIR_ABI_SSE?AIR_F64:AIR_U64,0,0,0,slot);slot++;
           }
@@ -679,7 +688,7 @@ static void translate(Fn *s) {
       }
       for(size_t p=0;p<c->nparams;p++)if(empty_abi(c->params[p])) {
         s->args[p]=frame(s,1,c->params[p].align);
-      }else if(s->param_abi[p]){
+      }else if(s->param_abi[p]&&s->param_abi[p]!=AIR_ABI_SSE128){
         unsigned abi=s->param_abi[p],slot=s->param_slot[p];
         unsigned home=frame(s,16,8);
         for(unsigned j=0;abi;abi>>=2,j++)if(abi&3){

@@ -136,7 +136,7 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
         return;
     }
     if(e->kind==X_INIT_LIST){
-        if(t->kind==TY_ARRAY){size_t i=0;for(Expr *x=e->a;x;x=x->next,i++){
+        if(t->kind==TY_ARRAY||t->kind==TY_VECTOR){size_t i=0;for(Expr *x=e->a;x;x=x->next,i++){
                 if(i>=t->count)fe_error(x->loc,"excess array elements");
                 object(im,off+i*t->base->size,t->base,x);}
         }else if(t->kind==TY_STRUCT||t->kind==TY_UNION){
@@ -163,7 +163,7 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
         }else if(e->a){if(e->a->next)fe_error(e->loc,"excess scalar initializer");object(im,off,t,e->a);}
         return;
     }
-    if(t->kind==TY_STRUCT||t->kind==TY_UNION||t->kind==TY_ARRAY){
+    if(t->kind==TY_STRUCT||t->kind==TY_UNION||t->kind==TY_ARRAY||t->kind==TY_VECTOR){
         while(e->kind==X_CAST)e=e->a;
         if(e->kind==X_VAR && e->var->initializer && (e->var->is_constexpr || !strncmp(e->var->name,".c23.compound.",14))){
             object(im,off,t,e->var->initializer);return;}

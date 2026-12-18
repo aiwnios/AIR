@@ -193,7 +193,7 @@ static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int a
 static int air_sysv_ret_valid(unsigned abi, int floating) {
   if(!abi)return 1;
   if(floating)return 0;
-  if(air_x87_result_slots(abi))return 1;
+  if(air_x87_result_slots(abi)||abi==AIR_ABI_SSE128)return 1;
   return abi<=15 && (abi&3) && (abi&3)!=3 && (abi>>2)!=3;
 }
 
@@ -226,6 +226,8 @@ static int air_valid(const AirFunction *f) {
       if (v->op == AIR_STACK_ALLOC &&
           (v->aux <= 0 || (v->aux & (v->aux-1)) || v->type != AIR_U64)) return 0;
       if (v->op == AIR_ARG && v->imm >= f->argc)
+        return 0;
+      if(v->op==AIR_ARG&&f->param_f64&&f->param_f64[v->imm]==AIR_ARG_XMM128&&v->type!=AIR_U64)
         return 0;
       if ((v->op == AIR_ICMP && (unsigned)v->aux > AIR_CC_UGE) ||
           (v->op == AIR_FCMP && (unsigned)v->aux >= AIR_CC_ULT))
@@ -295,6 +297,8 @@ static int air_valid(const AirFunction *f) {
             mem_args+=a.size+16;
           }
           if (!air_operand(b->start, i, arg->val))
+            return 0;
+          if(arg->is_f64==AIR_ARG_XMM128&&air_int_width(f->v[arg->val].type)!=64)
             return 0;
           if (f->v[arg->val].type == AIR_F32 &&
               (!arg->is_f64 || (c->is_vararg && j>=c->vararg_fixed)))

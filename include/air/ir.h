@@ -129,6 +129,9 @@ typedef struct {
 typedef struct {
   unsigned size, align; /* nonzero size supplies a SysV stack-by-value block */
 } AirStackArg;
+/* SysV XMM128 arguments are addresses of 16 bytes, not scalar FP values.
+ * AIR_ARG likewise yields an address to the callee's private register home. */
+enum { AIR_ARG_F64=1, AIR_ARG_XMM128=2 };
 typedef struct {
   unsigned val;
   uint8_t is_f64;
@@ -138,9 +141,10 @@ typedef struct {
 /* Two classes packed low-eightbyte first: 0 unused, 1 INTEGER, 2 SSE.
  * Register-class aggregate results use a private padded 16-byte home.
  * Whole marker 3 means scalar x87 ST0 (a 10-byte payload); 7 means
- * COMPLEX_X87, with ST0/ST1 at offsets 0/16 of a 32-byte home.
+ * COMPLEX_X87, with ST0/ST1 at offsets 0/16 of a 32-byte home. The whole
+ * marker SSE128 means SSE/SSEUP returned together in XMM0.
  * These are not eightbyte classes. All forms are x86-64 SysV only. */
-enum { AIR_ABI_INTEGER=1, AIR_ABI_SSE=2, AIR_ABI_X87=3, AIR_ABI_COMPLEX_X87=7 };
+enum { AIR_ABI_INTEGER=1, AIR_ABI_SSE=2, AIR_ABI_X87=3, AIR_ABI_COMPLEX_X87=7, AIR_ABI_SSE128=16 };
 static inline unsigned air_x87_result_slots(unsigned abi) {
   return abi==AIR_ABI_COMPLEX_X87?2u:abi==AIR_ABI_X87?1u:0u;
 }

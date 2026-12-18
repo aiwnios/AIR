@@ -1,5 +1,5 @@
 static bool cpointer(Type *t){return t->kind==TY_PTR||t->kind==TY_ARRAY||t->kind==TY_FN||t->kind==TY_NULLPTR;}
-static bool crecord(Type *t){return t->kind==TY_STRUCT||t->kind==TY_UNION||t->kind==TY_COMPLEX;}
+static bool crecord(Type *t){return t->kind==TY_STRUCT||t->kind==TY_UNION||t->kind==TY_COMPLEX||t->kind==TY_VECTOR;}
 static CV cexpr(CL *,const Expr *);
 static void cinit(CL *,Type *,CV,const Expr *);
 static void cstmt(CL *,const Stmt *);
@@ -41,6 +41,8 @@ static CV cfield_read(CL *c,const Expr *e,CV p){
   return ccast(c,u,v,e->type,e->loc);
 }
 static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
+  if(lhs->type->kind==TY_VECTOR&&lhs->type->is_volatile)
+    fe_error(lhs->loc,"native volatile V4SF accesses are not implemented");
   if(lhs->kind==X_FIELD&&lhs->field->bit_width){
     unsigned w=lhs->field->bit_width,off=lhs->field->bit_offset;
     if(w>64||off+w>64)fe_error(lhs->loc,"wide packed bit-field not yet implemented in C IR");
@@ -217,6 +219,8 @@ static void ceval_extent_operand(CL *c,const Expr *e){
   else (void)cexpr(c,e);
 }
 static CV cexpr(CL *c,const Expr *e){
+  if(e->type->kind==TY_VECTOR&&e->type->is_volatile)
+    fe_error(e->loc,"native volatile V4SF accesses are not implemented");
   Type *t=e->type;SrcLoc l=e->loc;CV a,b,p;switch(e->kind){
   case X_INT:if(t->bits>64&&e->bytes){uint64_t lo,hi;p_const_words(NULL,(Expr*)e,&lo,&hi);
     return ci(c,(CirInst){.op=CIR_CONST,.type=cir_type(t),.imm=lo,.hi=hi,.loc=l});}

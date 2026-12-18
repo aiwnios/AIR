@@ -128,7 +128,7 @@ static inline FeAttrKind fe_standard_attr(Tok t) {
   return ATTR_NONE;
 }
 
-typedef enum { TY_VOID, TY_BOOL, TY_INT, TY_FLOAT, TY_PTR, TY_ARRAY, TY_FN, TY_STRUCT, TY_UNION, TY_ENUM, TY_NULLPTR, TY_COMPLEX } TypeKind;
+typedef enum { TY_VOID, TY_BOOL, TY_INT, TY_FLOAT, TY_PTR, TY_ARRAY, TY_FN, TY_STRUCT, TY_UNION, TY_ENUM, TY_NULLPTR, TY_COMPLEX, TY_VECTOR } TypeKind;
 typedef struct Type Type;
 typedef struct Field Field;
 typedef struct FieldIndex FieldIndex;

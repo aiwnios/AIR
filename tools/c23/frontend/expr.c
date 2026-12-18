@@ -73,7 +73,8 @@ static Type *member_qualified(Type *record,Type *field){
     if(!record->is_const&&!record->is_volatile)return field;
     Type *q=fe_alloc(sizeof(*q));*q=*field;q->is_const|=record->is_const;q->is_volatile|=record->is_volatile;return q;
 }
-static bool lv(const Expr *e){return e->kind==X_INVALID_LITERAL || e->kind==X_VAR || e->kind==X_DEREF || e->kind==X_INDEX || e->kind==X_STRING || (e->kind==X_INIT_LIST&&!e->non_lvalue_initializer) || (e->kind==X_FIELD && lv(e->a));}
+static bool vector_lane(const Expr *e){return e->kind==X_INDEX&&e->a->type->kind==TY_VECTOR;}
+static bool lv(const Expr *e){return e->kind==X_INVALID_LITERAL || e->kind==X_VAR || e->kind==X_DEREF || (e->kind==X_INDEX&&(!vector_lane(e)||lv(e->a))) || e->kind==X_STRING || (e->kind==X_INIT_LIST&&!e->non_lvalue_initializer) || (e->kind==X_FIELD && lv(e->a));}
 bool p_expr_is_lvalue(const Expr *e){return lv(e);}
 static unsigned qual(Type *t){return t->is_const | (unsigned)t->is_volatile<<1 | (unsigned)t->is_atomic<<2 | (unsigned)t->is_restrict<<3;}
 static bool compatible(Type *a,Type *b){return fe_types_compatible(a,b,true);}
@@ -1249,6 +1250,12 @@ static Expr *postfix(Parser *p,Expr *a){
             fe_attr_call(a,fn);
         }else if(p_accept(p,"[")){
             Expr *i=p_expr(p);p_expect(p,"]");
+            if(a->type->kind==TY_VECTOR){
+                i=p_value(i);
+                if(!fe_is_integer(i->type))fe_error(t.loc,"vector index must be an integer");
+                a=mk(X_INDEX,member_qualified(a->type,a->type->base),t.loc,a,promote(i));
+                continue;
+            }
             bool a_reg=a->type->kind==TY_ARRAY&&register_compound_object(a);
             bool i_reg=i->type->kind==TY_ARRAY&&register_compound_object(i);
             /* C2Y permits direct indexing without an observable address
@@ -1499,6 +1506,7 @@ static Expr *unary(Parser *p){
         p_next(p);Expr *a=cast(p);
         if(fe_eq(t,"&")){
             if(p_nested_designator(a))fe_error(t.loc,"nested function '%s' can only be called directly",a->var->name);
+            if(vector_lane(a))fe_error(t.loc,"cannot take address of vector element");
             if(register_compound_object(a)){
                 fe_semantic_error(t.loc,"address of register compound literal requested");
                 return p_convert(integer(t.loc,sint(),0),fe_ptr(a->type));
@@ -1604,6 +1612,8 @@ static const Operator *operator_for(const Tok *t,bool compound){
 }
 static Expr *binary(Parser *p,ExprKind k,SrcLoc at,Expr *a,Expr *b){
     a=p_value(a);b=p_value(b);Type *l=a->type,*r=b->type;
+    if(l->kind==TY_VECTOR||r->kind==TY_VECTOR)
+        fe_error(at,"native V4SF binary operators are not implemented");
     if(k==X_LAND||k==X_LOR){
         if(!fe_has_truth(l)||!fe_has_truth(r))fe_error(at,"logical operator requires scalar operands");
         return mk(k,sint(),at,a,b);
@@ -2249,7 +2259,7 @@ bool p_try_integer_truth(Expr *e,bool *out){
 }
 static Expr *zero(Type *t,SrcLoc at){
     if(t->kind==TY_COMPLEX)return complex_from_real(mk(X_FLOAT,t->base,at,NULL,NULL),t);
-    if(aggregate(t)||t->kind==TY_ARRAY)return mk(X_INIT_LIST,t,at,NULL,NULL);
+    if(aggregate(t)||t->kind==TY_ARRAY||t->kind==TY_VECTOR)return mk(X_INIT_LIST,t,at,NULL,NULL);
     if(t->kind==TY_FLOAT){Expr *e=mk(X_FLOAT,t,at,NULL,NULL);e->real=0.0L;return e;}
     return integer(at,t,0);
 }
@@ -2534,6 +2544,15 @@ static Expr *initializer(Parser *p,Type *t,bool flex_allowed,bool exact,bool sta
         return init_assignment(p,e,t,exact,arithmetic_detail);
     }
     if(fe_eq(p_peek(p),"}"))p_c11_compat(p,tok.loc,"ISO C forbids empty initializer braces before C23");
+    if(t->kind==TY_VECTOR){
+        Expr *list=mk(X_INIT_LIST,t,tok.loc,NULL,NULL),**tail=&list->a;
+        for(size_t lane=0;!p_accept(p,"}");lane++){
+            if(lane==t->count)fe_error(p_peek(p).loc,"excess vector initializer lanes");
+            *tail=initializer(p,t->base,false,exact,static_duration,true);tail=&(*tail)->next;
+            if(!p_accept(p,",")){p_expect(p,"}");break;}
+        }
+        return list;
+    }
     if(!aggregate(t)&&t->kind!=TY_ARRAY){
         if(p_accept(p,"}"))return zero(t,tok.loc);
         Expr *e=initializer(p,t,false,exact,static_duration,arithmetic_detail);p_accept(p,",");p_expect(p,"}");return e;
@@ -2589,7 +2608,7 @@ static Expr *initializer(Parser *p,Type *t,bool flex_allowed,bool exact,bool sta
         }
         Expr *v=NULL;
         if(fe_eq(p_peek(p),"{")){
-            if(!aggregate(dst)&&dst->kind!=TY_ARRAY)
+            if(!aggregate(dst)&&dst->kind!=TY_ARRAY&&dst->kind!=TY_VECTOR)
                 fe_warn(at.loc,"braces around scalar initializer");
             v=initializer(p,dst,false,exact,static_duration,true);
         }

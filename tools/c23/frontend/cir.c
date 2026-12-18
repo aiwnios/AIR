@@ -28,16 +28,19 @@ static bool misaligned_field(const Type *t,size_t off) {
     /* Packed members can have reduced declared alignment. Their natural
        alignment still determines whether the aggregate is a register class. */
     if(t->kind==TY_INT && t->size>natural)natural=t->size>8 && !t->rank?8:t->size;
-    if((t->kind==TY_FLOAT||t->kind==TY_PTR) && t->size>natural)natural=t->size;
+    if((t->kind==TY_FLOAT||t->kind==TY_PTR||t->kind==TY_VECTOR) && t->size>natural)natural=t->size;
     return natural && off%natural!=0;
   }
   }
 }
 /* Neither target pointers nor front-end AST nodes survive this classification. */
-enum { ABI_GP=1, ABI_SSE=2, ABI_X87=3, ABI_X87UP=4 };
+enum { ABI_GP=1, ABI_SSE=2, ABI_X87=3, ABI_X87UP=4, ABI_SSEUP=5 };
 static bool merge_class(unsigned *lane,unsigned add){
   if(!*lane||*lane==add){*lane=add;return true;}
   if(*lane==ABI_GP||add==ABI_GP){*lane=ABI_GP;return true;}
+  if((*lane==ABI_SSE&&add==ABI_SSEUP)||(*lane==ABI_SSEUP&&add==ABI_SSE)){
+    *lane=ABI_SSE;return true;
+  }
   /* In an aggregate, an x87 lane conflicting with SSE or the other x87
      lane puts the complete object in memory (SysV psABI 3.2.3). */
   return false;
@@ -56,6 +59,8 @@ static bool record_parts(const Type *t,unsigned offset,unsigned *lanes) {
   case TY_ARRAY:
     for(size_t j=0;j<t->count;j++)if(!record_parts(t->base,offset+j*t->base->size,lanes))return false;
     return true;
+  case TY_VECTOR:
+    return !offset&&t->size==16&&merge_class(&lanes[0],ABI_SSE)&&merge_class(&lanes[1],ABI_SSEUP);
   default:{
     if(!t->size)return true;
     unsigned abi=t->kind==TY_FLOAT?ABI_SSE:ABI_GP;
@@ -83,6 +88,10 @@ CirType cir_type(const Type *t) {
   else k = CIR_AGG;
   unsigned lanes[2]={0};
   bool by_memory=k==CIR_AGG&&(t->size>16||misaligned_field(t,0)||!record_parts(t,0,lanes));
+  bool sse128=lanes[0]==ABI_SSE&&lanes[1]==ABI_SSEUP;
+  /* A union can merge the low eightbyte with an INTEGER alternative.
+     An orphan SSEUP then gets its own SSE slot (psABI post-merge cleanup). */
+  if(lanes[1]==ABI_SSEUP)lanes[1]=ABI_SSE;
   bool x87=lanes[0]==ABI_X87&&lanes[1]==ABI_X87UP;
   bool complex_x87=t->kind==TY_COMPLEX&&t->base->bits==80&&t->base->size==16;
   /* Only a top-level complex x87 value gets the two-register result.
@@ -90,7 +99,7 @@ CirType cir_type(const Type *t) {
   if(!x87&&(lanes[0]>=ABI_X87||lanes[1]>=ABI_X87))by_memory=true;
   /* A complete X87/X87UP pair is passed on the stack, but returned in ST0.
      CIR_ABI_X87 encodes that whole result, not a packed per-lane class. */
-  unsigned abi=complex_x87?CIR_ABI_COMPLEX_X87:by_memory?0:x87?CIR_ABI_X87:lanes[0]|(lanes[1]<<2);
+  unsigned abi=complex_x87?CIR_ABI_COMPLEX_X87:by_memory?0:x87?CIR_ABI_X87:sse128?CIR_ABI_SSE128:lanes[0]|(lanes[1]<<2);
   return (CirType){k, k == CIR_PTR ? 64 : t->bits,
     k == CIR_PTR ? 8 : t->size, k == CIR_PTR ? 8 : t->align,
     (t->uns ? CIR_UNSIGNED : 0) | (t->is_volatile ? CIR_VOLATILE : 0) |

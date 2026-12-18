@@ -93,6 +93,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_transparent_union COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/transparent-union-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_gnu_v4sf_sysv COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-v4sf-sysv/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_complex_float COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/complex-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
