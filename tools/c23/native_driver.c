@@ -1,0 +1,685 @@
+/* Native process driver. Only airc23-fe receives C source. The hosted link
+ * driver receives ELF inputs; the assembler receives native assembly. */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef AIRCC_LIBEXEC_REL
+#define AIRCC_LIBEXEC_REL "../libexec/air-c23"
+#endif
+
+typedef struct { char **v; size_t n, cap; } Args;
+typedef enum { C_SOURCE, ASM_INPUT, ASM_CPP, ELF_INPUT, LINK_OPTION } InputKind;
+typedef struct { InputKind kind; const char *path; } Input;
+typedef enum { LINK, OBJECT, ASSEMBLY, SYNTAX, PREPROCESS, DEPENDENCIES, DUMP_CIR } Stage;
+typedef struct {
+    Args frontend, assembler_flags, dep_targets;
+    Input *inputs;
+    size_t count, capacity;
+    const char *fe, *assembler, *linker, *runtime;
+    const char *output, *standard, *schedule, *dep, *depfile;
+    Stage stage;
+    bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
+    bool unroll_loops;
+    bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
+    int sibling_calls, shared_ssa, shared_licm;
+} Options;
+
+static const char *tempdir;
+static Args scratch;
+
+static _Noreturn void error(const char *msg, const char *detail) {
+    fprintf(stderr, "aircc: error: %s%s%s\n", msg, detail ? ": " : "", detail ? detail : "");
+    exit(1);
+}
+static void *resize(void *p, size_t *cap, size_t count, size_t width) {
+    if (count < *cap) return p;
+    if (*cap > SIZE_MAX / 2 || (*cap ? *cap * 2 : 16) > SIZE_MAX / width)
+        error("argument list too large", NULL);
+    *cap = *cap ? *cap * 2 : 16;
+    p = realloc(p, *cap * width);
+    if (!p) error("out of memory", NULL);
+    return p;
+}
+static void push(Args *a, const char *s) {
+    a->v = resize(a->v, &a->cap, a->n + 1, sizeof(*a->v));
+    a->v[a->n++] = (char *)s;
+    a->v[a->n] = NULL;
+}
+static void extend(Args *a, const Args *b) {
+    for (size_t i = 0; i < b->n; ++i) push(a, b->v[i]);
+}
+static bool eq(const char *a, const char *b) { return a && b && !strcmp(a,b); }
+static bool prefix(const char *a, const char *b) { return !strncmp(a,b,strlen(b)); }
+static bool among(const char *s, const char *const *values) {
+    for (; *values; ++values) if (eq(s, *values)) return true;
+    return false;
+}
+static const char *env_or(const char *name, const char *fallback) {
+    const char *s = getenv(name);
+    return s && *s ? s : fallback;
+}
+static const char *slice(const char *s, size_t n) {
+    char *p = malloc(n+1);
+    if (!p) error("out of memory", NULL);
+    memcpy(p,s,n);
+    p[n] = 0;
+    return p;
+}
+static char *cat(const char *a, const char *b) {
+    size_t n = strlen(a), m = strlen(b);
+    if (m >= SIZE_MAX - n) error("string too large", NULL);
+    char *p = malloc(n+m+1);
+    if (!p) error("out of memory", NULL);
+    memcpy(p,a,n);
+    memcpy(p+n,b,m+1);
+    return p;
+}
+static const char *joinpath(const char *a, const char *b) { return cat(cat(a,"/"),b); }
+static const char *basename_of(const char *p) {
+    const char *last = strrchr(p,'/');
+    return last ? last+1 : p;
+}
+static const char *dirname_of(const char *p) {
+    const char *last = strrchr(p,'/');
+    return !last ? "." : last == p ? "/" : slice(p,(size_t)(last-p));
+}
+static const char *with_suffix(const char *p, const char *suffix) {
+    const char *name = basename_of(p), *dot = strrchr(name,'.');
+    return cat(dot && dot != name ? slice(p,(size_t)(dot-p)) : p,suffix);
+}
+static const char *artifact(const char *p, const char *suffix) {
+    return with_suffix(eq(p,"-") ? "stdin" : basename_of(p),suffix);
+}
+static const char *absolute(const char *p) {
+    if (*p=='/') return p;
+    char *cwd = getcwd(NULL,0);
+    if (!cwd) error("getcwd",strerror(errno));
+    const char *result = joinpath(cwd,p);
+    free(cwd);
+    return result;
+}
+static const char *required(const Args *a, size_t *pos, const char *option) {
+    if (*pos + 1 >= a->n || !a->v[*pos+1][0]) error("missing argument to option",option);
+    return a->v[++*pos];
+}
+static void cleanup(void) {
+    if (!tempdir) return;
+    for (size_t i=0; i<scratch.n; ++i) unlink(scratch.v[i]);
+    rmdir(tempdir);
+}
+static const char *scratch_path(const char *stem, const char *suffix) {
+    const char *p = joinpath(tempdir,cat(stem,suffix));
+    push(&scratch,p);
+    return p;
+}
+
+/* Response files use shell-like quoting but never run a shell. Track inode
+ * identity so symlinks and alternate spellings cannot evade the cycle check. */
+static void expand(Args *out, const char *arg, struct stat *seen, unsigned depth) {
+    if (arg[0]!='@' || !arg[1]) { push(out,arg); return; }
+    if (depth == 32) error("response file nesting exceeds 32",arg+1);
+    FILE *f = fopen(arg+1,"rb");
+    if (!f || fstat(fileno(f),&seen[depth])) error("cannot read response file",arg+1);
+    for (unsigned i=0; i<depth; ++i)
+        if (seen[i].st_dev==seen[depth].st_dev && seen[i].st_ino==seen[depth].st_ino)
+            error("recursive response file",arg+1);
+    char *word = NULL;
+    size_t n=0, cap=0;
+    int quote=0;
+    bool started=false;
+    for (int c; (c=fgetc(f))!=EOF;) {
+        if (!c) error("NUL in response file",arg+1);
+        if (!quote && isspace((unsigned char)c)) {
+            if (started) expand(out,slice(word ? word : "",n),seen,depth+1);
+            n=0; started=false; continue;
+        }
+        started=true;
+        if (!quote && (c=='\'' || c=='"')) { quote=c; continue; }
+        if (c==quote) { quote=0; continue; }
+        if (c=='\\' && quote!='\'') {
+            c=fgetc(f);
+            if (c==EOF || !c) error("unfinished escape in response file",arg+1);
+            if (quote=='"' && c!='"' && c!='\\') {
+                word=resize(word,&cap,n,1); word[n++]='\\';
+            }
+        }
+        word=resize(word,&cap,n,1); word[n++]=(char)c;
+    }
+    if (ferror(f) || quote) error("unfinished or unreadable response file",arg+1);
+    if (started) expand(out,slice(word ? word : "",n),seen,depth+1);
+    free(word);
+    fclose(f);
+}
+static const char *make_target(const char *s) {
+    size_t m=strlen(s);
+    if (m > (SIZE_MAX-1)/2) error("target name too long",NULL);
+    char *out=malloc(m*2+1);
+    if (!out) error("out of memory",NULL);
+    size_t n=0, bs=0;
+    for (; *s; ++s) {
+        if (*s=='\\') { ++bs; continue; }
+        bool special=*s==' ' || *s=='\t' || *s=='#';
+        for (size_t i=0; i<(special ? 2*bs+1 : bs); ++i) out[n++]='\\';
+        if (*s=='$') out[n++]='$';
+        out[n++]=*s; bs=0;
+    }
+    for (size_t i=0; i<2*bs; ++i) out[n++]='\\';
+    out[n]=0;
+    return out;
+}
+static const char *join_args(const Args *a) {
+    size_t n=1;
+    for (size_t i=0;i<a->n;++i) {
+        size_t m=strlen(a->v[i]);
+        if (m>=SIZE_MAX-n) error("argument list too large",NULL);
+        n+=m+1;
+    }
+    char *s=malloc(n);
+    if (!s) error("out of memory",NULL);
+    size_t pos=0;
+    for (size_t i=0;i<a->n;++i) {
+        if (i) s[pos++]=' ';
+        size_t m=strlen(a->v[i]);
+        memcpy(s+pos,a->v[i],m); pos+=m;
+    }
+    s[pos]=0;
+    return s;
+}
+static void add_input(Options *o, InputKind kind, const char *path) {
+    o->inputs=resize(o->inputs,&o->capacity,o->count,sizeof(*o->inputs));
+    o->inputs[o->count].kind=kind;
+    o->inputs[o->count++].path=path;
+}
+static InputKind source_kind(const char *path, const char *language) {
+    if (eq(language,"c") || eq(language,"cpp-output")) return C_SOURCE;
+    if (eq(language,"assembler")) return ASM_INPUT;
+    if (eq(language,"assembler-with-cpp")) return ASM_CPP;
+    if (eq(path,"-")) error("standard input requires -x c or another explicit language",NULL);
+    const char *name=basename_of(path), *suffix=strrchr(name,'.');
+    if (eq(suffix,".c") || eq(suffix,".i")) return C_SOURCE;
+    if (eq(suffix,".s")) return ASM_INPUT;
+    if (eq(suffix,".S")) return ASM_CPP;
+    if (eq(suffix,".o") || eq(suffix,".a") || eq(suffix,".so") || strstr(name,".so.")) return ELF_INPUT;
+    error("unsupported input type (use -x c for C)",path);
+}
+static void gnu_profile(Options *o, const char *s) {
+    static const char *const names[]={"__GNUC__","__GNUC_MINOR__","__GNUC_PATCHLEVEL__"};
+    unsigned v[3]={0,0,0};
+    for (unsigned i=0;;++i) {
+        unsigned digits=0;
+        while (*s>='0' && *s<='9' && digits<3) {
+            v[i]=v[i]*10+(unsigned)(*s++-'0'); ++digits;
+        }
+        if (!digits || (*s && (*s!='.' || i==2)))
+            error("-fgnuc-version expects MAJOR[.MINOR[.PATCH]]",NULL);
+        if (!*s) break;
+        ++s;
+    }
+    for (unsigned i=0;i<3;++i) {
+        push(&o->frontend,v[0]?"-D":"-U");
+        if (v[0]) {
+            char num[5];
+            snprintf(num,sizeof(num),"=%u",v[i]);
+            push(&o->frontend,cat(names[i],num));
+        } else push(&o->frontend,names[i]);
+    }
+}
+static const char *const frontend_flags[]={
+    "-dM","-C","-fasm","-fno-asm","-fgnu89-inline","-fno-gnu89-inline","-fshort-wchar","-fno-short-wchar","-fshort-enums","-fno-short-enums","-nostdinc","-ffreestanding","-fhosted",
+    "-fsignaling-nans","-fno-signaling-nans",
+    "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
+    "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
+    "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-mno-sse2",
+    "-mno-red-zone","-mskip-rax-setup","-mno-skip-rax-setup","-mpreferred-stack-boundary=3","-mno-80387","-mno-fp-ret-in-387","-mno-mmx","-mno-avx","-mno-avx2",
+    "-mno-3dnow","-mtune=generic","-fasynchronous-unwind-tables","-fno-asynchronous-unwind-tables","-fno-unwind-tables",
+    "-fno-delete-null-pointer-checks","-fno-strict-overflow","-fstrict-flex-arrays=3","-fno-stack-clash-protection","-fno-allow-store-data-races","-ftrivial-auto-var-init=zero","-ftrivial-auto-var-init=uninitialized","-fno-stack-check","-fconserve-stack","-fpeel-loops","-fno-peel-loops","-ftracer","-fno-tracer",
+    "-falign-jumps=1","-fno-align-jumps","-falign-loops=1","-fno-align-loops",
+    "-falign-labels=1","-fno-align-labels",
+    "-falign-functions","-fno-align-functions","-fverbose-asm","-fcommon","-fno-common","-Werror","-Wno-error",
+    "-pedantic-errors","-pedantic","-Wpedantic","-Wno-pedantic","-Wc11-c23-compat","-Wno-c11-c23-compat",
+    "-Wc11-c2x-compat","-Wno-c11-c2x-compat","-Wc23-c2y-compat","-Wno-c23-c2y-compat","-Wpre-c2y-compat","-Wno-pre-c2y-compat","-fdiagnostics-plain-output","-P","-w","-fsigned-char","-funsigned-char",
+    "-Wundef","-Wstrict-prototypes","-Wold-style-definition","-Werror=old-style-definition","-Werror=date-time","-Werror=strict-prototypes","-Wmissing-declarations",
+    "-Wmissing-prototypes","-Wvla","-Wunused","-Werror=return-type","-Werror=implicit-int",
+    "-Werror=implicit-function-declaration","-Wunused-result","-Wno-unused-result","-Wdeprecated-declarations","-Wno-deprecated-declarations",
+    "-Wunused-variable","-Wno-unused-variable","-Wunused-parameter","-Wno-unused-parameter",
+    "-Wvarargs","-Wattributes","-Wunused-label","-Wno-unused-label","-Wall","-Wextra","-W","-fno-strict-aliasing",
+    "-fno-builtin","-fno-builtin-alloca","-fno-stack-protector","-fcf-protection=none",
+    "-fno-function-sections","-fno-data-sections",NULL};
+static const char *const frontend_params[]={
+    "-isystem","-include","-I","-D","-U","--embed-dir","--embed-directory",NULL};
+static const char *const linker_flags[]={
+    "-shared","-static","-static-pie","-pie","-no-pie","-nostdlib","-nodefaultlibs",
+    "-nostartfiles","-rdynamic","-s","-r","-static-libgcc","-shared-libgcc",NULL};
+static const char *const assembler_flags[]={
+    "--version","--noexecstack","-mrelax-relocations=no","-mrelax-relocations=yes",NULL};
+static const char *const opt_levels[]={"-O","-O0","-O1","-O2","-O3","-Og","-Os","-Oz",NULL};
+
+static void parse(Options *o, const Args *a) {
+    const char *language=NULL;
+    bool end=false;
+    for (size_t i=0;i<a->n;++i) {
+        const char *s=a->v[i];
+        if (!end && eq(s,"--")) { end=true; continue; }
+        if (end || eq(s,"-") || s[0]!='-') { add_input(o,source_kind(s,language),s); continue; }
+        if (prefix(s,"--air-fe=")) o->fe=s+9;
+        else if (prefix(s,"--air-linker=")) o->linker=s+13;
+        else if (prefix(s,"--air-as=")) o->assembler=s+9;
+        else if (prefix(s,"--air-runtime=")) o->runtime=s+14;
+        else if (prefix(s,"--air-schedule=")) {
+            o->schedule=s+15;
+            if (!eq(o->schedule,"fast") && !eq(o->schedule,"egraph"))
+                error("--air-schedule expects fast or egraph",NULL);
+        } else if (eq(s,"--air-global-ssa") || eq(s,"--no-air-global-ssa"))
+            o->shared_ssa=eq(s,"--air-global-ssa")?1:-1;
+        else if (eq(s,"--air-licm") || eq(s,"--no-air-licm"))
+            o->shared_licm=eq(s,"--air-licm")?1:-1;
+        else if (eq(s,"-c") || eq(s,"-S") || eq(s,"-fsyntax-only") || eq(s,"-E")) {
+            Stage next=eq(s,"-c")?OBJECT:eq(s,"-S")?ASSEMBLY:eq(s,"-E")?PREPROCESS:SYNTAX;
+            if (next>o->stage) o->stage=next;
+        } else if (eq(s,"-dumpbase") || eq(s,"--dumpbase")) {
+            /* This names GCC auxiliary/dump outputs, not the primary
+             * output. AIR emits no such secondary outputs. The empty
+             * string is a valid explicit base (used for multiple inputs). */
+            if (i+1==a->n) error("missing argument to option",s);
+            ++i;
+        } else if (eq(s,"--emit-cir")) o->cir=true;
+        else if (eq(s,"-emit-llvm")) error("LLVM IR is not supported; use --emit-cir",NULL);
+        else if (eq(s,"-###")) o->dry=true;
+        else if (eq(s,"-v")) o->verbose=true;
+        else if (prefix(s,"-o") && !prefix(s,"-object") && !prefix(s,"-opt"))
+            o->output=s[2]?s+2:required(a,&i,s);
+        else if (prefix(s,"-x")) {
+            language=s[2]?s+2:required(a,&i,s);
+            if (eq(language,"none")) language=NULL;
+            else if (!eq(language,"c") && !eq(language,"cpp-output") &&
+                     !eq(language,"assembler") && !eq(language,"assembler-with-cpp"))
+                error("unsupported input language",language);
+        } else if (prefix(s,"-std=")) o->standard=s;
+        else if (prefix(s,"-fgnuc-version=")) gnu_profile(o,s+15);
+        else if (eq(s,"-ansi")) o->standard="-std=c89";
+        else if (prefix(s,"-fmacro-prefix-map=")) {
+            if (!strchr(s+sizeof("-fmacro-prefix-map=")-1,'=')) error("invalid -fmacro-prefix-map; expected OLD=NEW",s);
+            push(&o->frontend,s);
+        }
+        else if (among(s,frontend_flags) || prefix(s,"-Wno-") || prefix(s,"-falign-functions=") ||
+                 prefix(s,"-fmin-function-alignment=") || prefix(s,"-Wframe-larger-than="))
+            push(&o->frontend,s);
+        else if (among(s,frontend_params)) { push(&o->frontend,s); push(&o->frontend,required(a,&i,s)); }
+        else if (prefix(s,"--embed-dir=") || prefix(s,"--embed-directory=")) {
+            const char *p=strchr(s,'=');
+            push(&o->frontend,slice(s,(size_t)(p-s))); push(&o->frontend,p+1);
+        } else if (prefix(s,"-I") || prefix(s,"-D") || prefix(s,"-U")) {
+            push(&o->frontend,slice(s,2)); push(&o->frontend,s+2);
+        } else if (prefix(s,"-Wa,")) {
+            const char *p=s+4;
+            for (;;) {
+                const char *comma=strchr(p,',');
+                const char *flag=comma?slice(p,(size_t)(comma-p)):p;
+                if (!among(flag,assembler_flags)) error("unsupported assembler option",flag);
+                push(&o->assembler_flags,flag);
+                if (!comma) break;
+                p=comma+1;
+            }
+        } else if (prefix(s,"-Wp,")) {
+            const char *p=s+4, *comma=strchr(p,',');
+            if (!comma || !comma[1] || strchr(comma+1,',')) error("unsupported preprocessor option",s);
+            o->dep=slice(p,(size_t)(comma-p));
+            if (!eq(o->dep,"-MD") && !eq(o->dep,"-MMD")) error("unsupported preprocessor option",s);
+            o->depfile=comma+1;
+        } else if (eq(s,"-M") || eq(s,"-MM") || eq(s,"-MD") || eq(s,"-MMD")) o->dep=s;
+        else if (prefix(s,"-MF") || prefix(s,"-MT") || prefix(s,"-MQ")) {
+            const char *v=s[3]?s+3:required(a,&i,s);
+            if (s[2]=='F') o->depfile=v;
+            else push(&o->dep_targets,s[2]=='Q'?make_target(v):v);
+        } else if (eq(s,"-MP")) o->phony=true;
+        else if (among(s,linker_flags) || prefix(s,"-Wl,")) add_input(o,LINK_OPTION,s);
+        else if (eq(s,"-L") || eq(s,"-l")) add_input(o,LINK_OPTION,cat(s,required(a,&i,s)));
+        else if (prefix(s,"-L") || prefix(s,"-l")) add_input(o,LINK_OPTION,s);
+        else if (eq(s,"-Xlinker")) { add_input(o,LINK_OPTION,s); add_input(o,LINK_OPTION,required(a,&i,s)); }
+        else if (eq(s,"-pthread")) {
+            push(&o->frontend,"-D"); push(&o->frontend,"_REENTRANT=1"); add_input(o,LINK_OPTION,s);
+        } else if (eq(s,"-fno-omit-frame-pointer") || eq(s,"-fomit-frame-pointer"))
+            o->frame=eq(s,"-fno-omit-frame-pointer");
+        else if (eq(s,"-foptimize-sibling-calls") || eq(s,"-fno-optimize-sibling-calls"))
+            o->sibling_calls=eq(s,"-foptimize-sibling-calls")?1:-1;
+        else if (eq(s,"-funroll-loops") || eq(s,"-fno-unroll-loops"))
+            o->unroll_loops=eq(s,"-funroll-loops");
+        else if (among(s,opt_levels)) {
+            o->optimize=eq(s,"-O2") || eq(s,"-O3");
+            o->basic_opt=eq(s,"-O") || eq(s,"-O1");
+            push(&o->frontend,s);
+            o->sibling_default=o->optimize || eq(s,"-Os") || eq(s,"-Oz");
+            o->sibling_at_level=!eq(s,"-O0") && !eq(s,"-Og");
+        }
+        else if (eq(s,"-g") || eq(s,"-g0")) o->debug=eq(s,"-g");
+        else if (eq(s,"-m16") || eq(s,"-m64")) o->mode16=eq(s,"-m16");
+        else if (eq(s,"-march=i386")) o->march_i386=true;
+        else if (eq(s,"-mregparm=3")) o->regparm3=true;
+        else if (eq(s,"-mpreferred-stack-boundary=2")) o->stack_boundary2=true;
+        /* Native assembly has no automatic compiler .ident record. */
+        else if (!eq(s,"-pipe") && !eq(s,"-fno-ident")) error("unsupported option",s);
+    }
+    if (!*o->fe || !*o->assembler || !*o->linker || (o->runtime && !*o->runtime))
+        error("empty tool or runtime path",NULL);
+    if (eq(o->dep,"-M") || eq(o->dep,"-MM")) o->stage=DEPENDENCIES;
+    if (o->cir) {
+        if (o->stage>ASSEMBLY) error("--emit-cir conflicts with the selected frontend mode",NULL);
+        o->stage=DUMP_CIR;
+    }
+    if (o->mode16) {
+        for (size_t j=0;j<o->count;++j) {
+            InputKind k=o->inputs[j].kind;
+            if(k!=ASM_CPP && k!=ASM_INPUT)
+                error("-m16 requires assembly-only input",o->inputs[j].path);
+        }
+    }
+    if(o->mode16 && o->stage==LINK) error("-m16 hosted linking is not supported",NULL);
+    /* These C backend options do not change assembler code or macro
+       expansion (except the explicitly modeled i386 tune metadata). */
+    if((o->march_i386||o->regparm3||o->stack_boundary2)&&!o->mode16)
+        error("i386 tuning, regparm and boundary=2 require assembler-only -m16",NULL);
+    if(o->sibling_at_level)push(&o->frontend,"--prune-orphan-statics");
+    if(o->optimize){
+        push(&o->frontend,"--optimize-switches");
+        push(&o->frontend,"--forward-local-stores");
+        push(&o->frontend,"--prefer-c-fallthrough");
+    }
+    if(o->optimize&&o->unroll_loops)push(&o->frontend,"-funroll-loops");
+    if(o->shared_ssa>0&&!o->basic_opt&&!o->optimize)
+        error("--air-global-ssa requires -O1, -O2 or -O3",NULL);
+    if(o->shared_licm>0&&!o->optimize)error("--air-licm requires -O2 or -O3",NULL);
+    if(o->shared_ssa)
+        push(&o->frontend,o->shared_ssa>0?"--air-global-ssa":"--no-air-global-ssa");
+    if(o->shared_licm)
+        push(&o->frontend,o->shared_licm>0?"--air-licm":"--no-air-licm");
+    if (!o->schedule) o->schedule=o->optimize?"egraph":"fast";
+    if(o->sibling_at_level && (o->sibling_calls>0 || (!o->sibling_calls && o->sibling_default)))
+        push(&o->frontend,"-foptimize-sibling-calls");
+}
+
+static void print_command(const Args *cmd) {
+    for (size_t i=0;i<cmd->n;++i) {
+        const char *s=cmd->v[i];
+        if (i) fputc(' ',stderr);
+        bool quote=!s[0] || strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-")!=strlen(s);
+        if (quote) fputc('\'',stderr);
+        for (; *s; ++s) {
+            if (quote && *s=='\'') fputs("'\\''",stderr);
+            else fputc(*s,stderr);
+        }
+        if (quote) fputc('\'',stderr);
+    }
+    fputc('\n',stderr);
+}
+static void run(const Options *o, const Args *cmd) {
+    if (o->dry || o->verbose) print_command(cmd);
+    if (o->dry) return;
+    pid_t pid=fork();
+    if (pid<0) error("fork",strerror(errno));
+    if (!pid) {
+        execvp(cmd->v[0],cmd->v);
+        fprintf(stderr,"aircc: error: cannot run %s: %s\n",cmd->v[0],strerror(errno));
+        _exit(127);
+    }
+    int status;
+    while (waitpid(pid,&status,0)<0) if (errno!=EINTR) error("waitpid",strerror(errno));
+    if (WIFEXITED(status)) {
+        int code=WEXITSTATUS(status);
+        if (code) exit(code);
+    } else if (WIFSIGNALED(status)) exit(128+WTERMSIG(status));
+    else error("unexpected subprocess state",cmd->v[0]);
+}
+static const char *prebuilt(const char *arg) {
+    const char *path=absolute(arg);
+    FILE *f=fopen(path,"rb");
+    if (!f) error("cannot read link input",path);
+    unsigned char h[20];
+    size_t n=fread(h,1,sizeof(h),f);
+    fclose(f);
+    if (n>=8 && (!memcmp(h,"!<arch>\n",8) || !memcmp(h,"!<thin>\n",8))) return path;
+    if (n==sizeof(h) && !memcmp(h,"\177ELF\2\1",6) &&
+        (h[16]==1 || h[16]==3) && !h[17] && h[18]==62 && !h[19]) return path;
+    error("not a Linux x86-64 ELF object, shared object, or archive",path);
+}
+static void publish(const char *src, const char *dst) {
+    bool to_stdout=eq(dst,"-");
+    if (!to_stdout) {
+        struct stat a,b;
+        if (!stat(src,&a) && !stat(dst,&b) && a.st_ino==b.st_ino && a.st_dev==b.st_dev)
+            return;
+    }
+    FILE *in=fopen(src,"rb");
+    if (!in) error("cannot read temporary output",src);
+    FILE *out=to_stdout?stdout:fopen(dst,"wb");
+    if (!out) error("cannot open output",dst);
+    unsigned char buf[16384];
+    size_t n;
+    while ((n=fread(buf,1,sizeof(buf),in))!=0)
+        if (fwrite(buf,1,n,out)!=n) error("write failed",dst);
+    if (ferror(in)) error("read failed",src);
+    fclose(in);
+    if ((to_stdout?fflush(out):fclose(out))) error("write failed",dst);
+}
+static void frontend(const Options *o, const Args *deps, const char *mode,
+                     const char *destination, const char *source) {
+    Args cmd={0};
+    push(&cmd,o->fe);
+    if (o->standard) push(&cmd,o->standard);
+    extend(&cmd,&o->frontend);
+    extend(&cmd,deps);
+    if (mode) push(&cmd,mode);
+    if (eq(mode,"--emit-air-asm")) {
+        push(&cmd,cat("--air-schedule=",o->schedule));
+        if(o->debug)push(&cmd,"-g");
+        if (o->frame) push(&cmd,"-fno-omit-frame-pointer");
+    }
+    push(&cmd,"-o"); push(&cmd,destination); push(&cmd,source);
+    run(o,&cmd);
+    free(cmd.v);
+}
+static void add_deps(const Options *o, Args *args, const char *raw, const char *output) {
+    if (!o->dep) return;
+    push(args,o->dep);
+    const char *obj=artifact(raw,".o");
+    const char *target=o->dep_targets.n?join_args(&o->dep_targets):NULL;
+    if (eq(o->dep,"-MD") || eq(o->dep,"-MMD")) {
+        const char *named=o->stage!=LINK && !eq(output,"-")?output:obj;
+        if (o->stage==LINK && o->output)
+            named=joinpath(dirname_of(o->output),cat(cat(basename_of(o->output),"-"),obj));
+        push(args,"-MF"); push(args,o->depfile?o->depfile:with_suffix(named,".d"));
+        if (!target) target=make_target(named);
+    } else if (!target) target=make_target(obj);
+    push(args,"-MT"); push(args,target);
+    if (o->phony) push(args,"-MP");
+}
+static void compile(const Options *o) {
+    for (size_t j=0;j<o->assembler_flags.n;++j) if (eq(o->assembler_flags.v[j],"--version")) {
+        if (o->stage!=OBJECT) error("assembler version probing requires assembly-only input with -c",NULL);
+        for (size_t i=0;i<o->count;++i)
+            if (o->inputs[i].kind!=ASM_INPUT && o->inputs[i].kind!=ASM_CPP)
+                error("assembler version probing requires assembly-only input with -c",NULL);
+        Args cmd={0};
+        push(&cmd,o->assembler); push(&cmd,"--version");
+        run(o,&cmd); free(cmd.v); return;
+    }
+    size_t sources=0, stdin_inputs=0;
+    for (size_t i=0;i<o->count;++i) if (o->inputs[i].kind<ELF_INPUT) {
+        ++sources;
+        if (eq(o->inputs[i].path,"-")) ++stdin_inputs;
+    }
+    bool linking=o->stage==LINK;
+    if (!o->count || (!linking && !sources)) error("no applicable source files",NULL);
+    if (o->output && !linking && sources>1) error("cannot specify -o with multiple sources outside link mode",NULL);
+    if (linking && eq(o->output,"-")) error("cannot link executable output to standard output",NULL);
+    if (o->depfile && sources>1) error("one -MF output cannot serve multiple translation units",NULL);
+    if ((o->depfile || o->dep_targets.n || o->phony) && !o->dep)
+        error("dependency options require -M, -MM, -MD or -MMD",NULL);
+    if (stdin_inputs>1) error("standard input can be used only once",NULL);
+    if (setenv("AIRCC_AS",o->assembler,1)) error("cannot configure assembler",strerror(errno));
+    if (o->dry) tempdir="<temporary>";
+    else {
+        char *path=cat(env_or("TMPDIR","/tmp"),"/aircc-native-XXXXXX");
+        tempdir=mkdtemp(path);
+        if (!tempdir) error("cannot create temporary directory",strerror(errno));
+        if (atexit(cleanup)) error("cannot register temporary cleanup",NULL);
+    }
+    Args link={0};
+    push(&link,o->linker);
+    bool use_runtime=true;
+    for (size_t i=0;i<o->count;++i) {
+        InputKind kind=o->inputs[i].kind;
+        const char *raw=o->inputs[i].path;
+        if (kind>=ELF_INPUT) {
+            if (linking) push(&link,kind==ELF_INPUT&&!o->dry?prebuilt(raw):raw);
+            if (kind==LINK_OPTION && (eq(raw,"-nostdlib") || eq(raw,"-nodefaultlibs") || eq(raw,"-r")))
+                use_runtime=false;
+            continue;
+        }
+        const char *path=raw[0]=='-'&&!eq(raw,"-")?absolute(raw):raw;
+        char stem[32];
+        snprintf(stem,sizeof(stem),"tu%zu",i);
+        const char *output=o->output;
+        if (o->stage==DEPENDENCIES && o->depfile) output=o->depfile;
+        if (!output) {
+            const char *suffix=o->stage==OBJECT?".o":o->stage==ASSEMBLY?".s":o->stage==DUMP_CIR?".cir":NULL;
+            output=suffix?artifact(raw,suffix):"-";
+        }
+        Args deps={0};
+        add_deps(o,&deps,raw,output);
+        if(kind==ASM_CPP){
+            push(&deps,"--assembler-cpp");
+            if(o->mode16)push(&deps,"--assembler-i386");
+            if(o->march_i386)push(&deps,"--assembler-tune-i386");
+            if(o->debug)push(&deps,"--assembler-source-lines");
+        }
+        if (o->stage==SYNTAX) {
+            if (kind!=C_SOURCE) error("-fsyntax-only requires C input",NULL);
+            frontend(o,&deps,"-fsyntax-only","-",path);
+        } else if (o->stage==PREPROCESS || o->stage==DEPENDENCIES) {
+            if (kind==ASM_INPUT && o->stage==PREPROCESS)
+                error("-E cannot preprocess raw assembly; use -x assembler-with-cpp",NULL);
+            const char *pp=scratch_path(stem,".pp");
+            frontend(o,&deps,o->stage==PREPROCESS?"-E":NULL,pp,path);
+            if (!o->dry) publish(pp,output);
+        } else if (o->stage==DUMP_CIR) {
+            if (kind!=C_SOURCE) error("--emit-cir requires C input",NULL);
+            const char *cir=scratch_path(stem,".cir");
+            frontend(o,&deps,"--emit-cir",cir,path);
+            if (!o->dry) publish(cir,output);
+        } else {
+            const char *as=kind==ASM_INPUT?path:scratch_path(stem,".s");
+            if (kind!=ASM_INPUT) frontend(o,&deps,kind==C_SOURCE?"--emit-air-asm":"-E",as,path);
+            if (o->stage==ASSEMBLY) {
+                if (!o->dry) publish(as,output);
+            } else {
+                const char *obj=scratch_path(stem,".o");
+                Args cmd={0};
+                push(&cmd,o->assembler);
+                if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))push(&cmd,"--gdwarf-5");
+                push(&cmd,o->mode16?"--32":"--64"); extend(&cmd,&o->assembler_flags);
+                push(&cmd,"-o"); push(&cmd,obj); push(&cmd,as);
+                run(o,&cmd); free(cmd.v);
+                if (linking) push(&link,obj);
+                else if (!o->dry) publish(obj,output);
+            }
+        }
+        free(deps.v);
+    }
+    if (linking) {
+        if (link.n==1) error("no link inputs",NULL);
+        if (o->runtime && use_runtime) {
+            push(&link,o->dry?o->runtime:prebuilt(o->runtime));
+            push(&link,"-lm");
+        }
+        push(&link,"-o"); push(&link,o->output?o->output:"a.out");
+        run(o,&link);
+    }
+    free(link.v);
+}
+static void help(void) {
+    puts("Usage: aircc [options] file...\n"
+         "  -E / -M / -MM       preprocess or emit Make dependencies\n"
+         "  -fsyntax-only       check syntax and types\n"
+         "  --emit-cir          dump typed C IR\n"
+         "  -S / -c             generate AIR assembly or a relocatable ELF object\n"
+         "  -### / -v           show commands without / with execution\n"
+         "  -I, -isystem, -D, -U, -include, -std=, -nostdinc, -ffreestanding\n"
+         "  -MD, -MMD, -MF, -MT, -MQ, -MP\n"
+         "  -L, -l, -Wl,..., -Xlinker, -shared, -static, -pthread\n"
+         "  --air-fe=PATH, --air-as=PATH, --air-linker=PATH, --air-runtime=PATH\n"
+         "  --air-schedule=fast|egraph\n"
+         "  --air-global-ssa / --no-air-global-ssa   Small leaves at -O1, guarded at -O2/-O3\n"
+         "  --air-licm / --no-air-licm               Guarded pure loop hoisting at -O2/-O3\n\n"
+         "Linux x86-64 SysV. Links use GNU binutils and the system GCC link driver.");
+}
+static bool version_requested(const Args *a) {
+    bool yes=a->n==1 && eq(a->v[0],"-v");
+    for (size_t i=0;i<a->n;++i) {
+        const char *s=a->v[i];
+        if (eq(s,"--version")) yes=true;
+        else if (!eq(s,"-v") && !prefix(s,"-fgnuc-version=") && !prefix(s,"-std=")) return false;
+    }
+    return yes;
+}
+static void default_tools(Options *o) {
+    const char *exe=realpath("/proc/self/exe",NULL);
+    if (!exe) error("cannot locate aircc executable",strerror(errno));
+    const char *dir=dirname_of(exe);
+    const char *installed=joinpath(dir,AIRCC_LIBEXEC_REL);
+    const char *frontend_path=joinpath(dir,"airc23-fe");
+    const char *include_path=joinpath(dir,"air-c23-include");
+    if (access(frontend_path,X_OK)) frontend_path=joinpath(installed,"airc23-fe");
+    if (access(include_path,R_OK)) include_path=joinpath(installed,"include");
+    if (!env_or("AIRC23_INCLUDE",NULL) && !access(include_path,R_OK))
+        if (setenv("AIRC23_INCLUDE",include_path,1)) error("cannot configure bundled headers",strerror(errno));
+    o->fe=env_or("AIRC23_FE",access(frontend_path,X_OK)?"airc23-fe":frontend_path);
+    o->assembler=env_or("AIRCC_AS","as");
+    o->linker=env_or("AIRCC_LINKER","gcc");
+    o->runtime=env_or("AIRCC_RUNTIME",NULL);
+}
+static bool plugin_query(const Args *a) {
+    bool found=false;
+    for(size_t j=0;j<a->n;j++) {
+        const char *s=a->v[j];
+        if(eq(s,"-print-file-name=plugin"))found=true;
+        else if(!prefix(s,"-std=")&&!prefix(s,"-fgnuc-version=")&&!eq(s,"-m64"))return false;
+    }
+    return found;
+}
+int main(int argc, char **argv) {
+    Args a={0};
+    struct stat seen[32];
+    for (int i=1;i<argc;++i) expand(&a,argv[i],seen,0);
+    const char *single=a.n==1?a.v[0]:NULL;
+    if (eq(single,"--help") || eq(single,"-help")) { help(); return 0; }
+    if (version_requested(&a)) { puts("aircc 0.2 (standalone C23 frontend; AIR x86-64 System V backend)"); return 0; }
+    if (eq(single,"-dumpmachine") || eq(single,"-print-target-triple")) {
+        puts("x86_64-unknown-linux-gnu"); return 0;
+    }
+    if (eq(single,"-dumpversion")) { puts("0.2"); return 0; }
+    /* AIR exposes one native LP64 multilib; it lives in the default directory. */
+    if (eq(single,"-print-multi-directory")) { puts("."); return 0; }
+    /* The lookup convention is to print the name unchanged for absent
+       files. A GNU compatibility profile must not advertise GCC plugins. */
+    if (plugin_query(&a)) { puts("plugin"); return 0; }
+    Options o={0};
+    default_tools(&o);
+    if (single && (eq(single,"-print-libgcc-file-name") || eq(single,"-print-search-dirs") ||
+                   prefix(single,"-print-file-name=") || prefix(single,"-print-prog-name="))) {
+        Args cmd={0};
+        push(&cmd,o.linker); push(&cmd,single); run(&o,&cmd); return 0;
+    }
+    parse(&o,&a);
+    compile(&o);
+    return 0;
+}

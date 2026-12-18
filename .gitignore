@@ -1,3 +1,7 @@
 /build*/
 /bazel-*
 /MODULE.bazel.lock
+
+/.git-build-c23/
+
+__pycache__/

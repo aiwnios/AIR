@@ -11,6 +11,7 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   set(AIR_TESTS_DEFAULT ${BUILD_TESTING})
 endif()
 option(AIR_BUILD_TOOLS "Build the airc command-line tool" ${AIR_TOP_LEVEL})
+option(AIR_BUILD_C23 "Build the experimental AIR C23 compiler" OFF)
 option(AIR_BUILD_TESTS "Build AIR tests" ${AIR_TESTS_DEFAULT})
 option(AIR_ENABLE_E2K_BACKEND "Build the experimental e2k code emitter" OFF)
 
@@ -38,6 +39,10 @@ if(AIR_BUILD_TOOLS)
   add_executable(airc tools/airc.c)
   target_link_libraries(airc PRIVATE AIR::air)
   install(TARGETS airc RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
+
+if(AIR_BUILD_C23)
+  include(cmake/AirC23.cmake)
 endif()
 
 set(AIR_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/AIR")

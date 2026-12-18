@@ -20,10 +20,12 @@ A separate JVM emitter writes a class file for a scalar AIR function.
   supports JIT when enabled. It uses Aiwnios's memory, table, and imports.
   The standalone Wasm32/64 modules use a separate ABI; an AIR Wasm32 target
   does not mean Aiwnios itself runs on Wasm32.
-- **Backend experiments.** The experimental LLVM IR bridge can send C code
-  through AIR for compiler comparisons, such as TinyCC. It is separate
-  from HolyC compilation. LLVM, MIR, and Cranelift are not dependencies
-  of the standalone AIR library. Aiwnios still retains other backend paths;
+- **C23.** The experimental [aircc driver](docs/c23.md) lowers its original C
+  frontend to typed C IR, then to AIR and x86-64 System V machine code. C23
+  conformance and ABI coverage are still in progress. See the [current validation,
+  known gaps and reproduction steps](docs/c23-status.md).
+- **Backend integration.** LLVM, MIR, and Cranelift are not dependencies
+  of the standalone AIR library. Aiwnios retains other backend paths;
   strict AIR mode fails instead of silently falling back.
 
 AIR uses block-local SSA internally. Virtual slots carry values across blocks.
