@@ -918,8 +918,12 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
     const AirValue *v = &f->v[win_lo + i];
     int arity = (v->op == AIR_CALL) ? 0 : air_arity(v->op);
     int all_in_win = 1;
-    if (arity >= 1 && (v->a < win_lo || v->a >= win_hi)) all_in_win = 0;
-    if (arity >= 2 && (v->b < win_lo || v->b >= win_hi)) all_in_win = 0;
+    if (arity >= 1 && (v->a < win_lo || v->a >= win_hi ||
+                       air_int_width(f->v[v->a].type) != 64))
+      all_in_win = 0;
+    if (arity >= 2 && (v->b < win_lo || v->b >= win_hi ||
+                       air_int_width(f->v[v->b].type) != 64))
+      all_in_win = 0;
     if (eg_is_pure_rewritable(v) && all_in_win && arity <= 2) {
       uint16_t ca = arity >= 1 ? local_to_cls[v->a - win_lo] : EG_NONE;
       uint16_t cb = arity >= 2 ? local_to_cls[v->b - win_lo] : EG_NONE;
@@ -1061,8 +1065,12 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
               uint16_t hx = eg->best_height[x], hy = eg->best_height[y];
               uint16_t deep = hx >= hy ? x : y;
               uint16_t shallow = hx >= hy ? y : x;
+              uint16_t hdeep = hx >= hy ? hx : hy;
+              uint16_t hshallow = hx >= hy ? hy : hx;
               cls = eg_find(eg, cls);
-              if (deep != cls && shallow != cls && light != cls) {
+              if (hdeep < UINT16_MAX && hshallow < UINT16_MAX &&
+                  hdeep > hshallow && hdeep > eg->best_height[light] &&
+                  deep != cls && shallow != cls && light != cls) {
                 uint16_t pair = eg_add_pure(eg, op, ty, shallow, light, 0, 0, line, 0);
                 if (pair != EG_NONE && eg_find(eg, pair) != cls) {
                   uint16_t bal = eg_add_pure(eg, op, ty, deep, pair, 0, 0, line, 0);
@@ -1617,7 +1625,7 @@ static int schedule_window_apter64(const AirFunction *f,
   MemAccess loads[SCHED_APTER_MAX];
   MemAccess stores[SCHED_APTER_MAX];
   unsigned nloads = 0, nstores = 0;
-  unsigned last_trap = SCHED_NONE;
+  unsigned last_trap = SCHED_NONE, last_arg = SCHED_NONE;
 
 #define APTER_ADD_EDGE(from_, to_, is_lat1_, is_war_) do { \
     unsigned f__ = (from_), t__ = (to_); \
@@ -1644,8 +1652,13 @@ static int schedule_window_apter64(const AirFunction *f,
       APTER_ADD_EDGE(op, i, 0, 0);
     }
     /* Only SSA edges consume registers. Snapshot them before adding
-     * variable, memory, and trap ordering constraints to this row. */
+     * variable, memory, trap, and ABI-arg ordering constraints to this row. */
     operands[i] = preds[i];
+
+    /* Incoming AIR_ARG reads live ABI parameter registers before any later
+     * fixed-register clobbers (div/shift/alloc); never sink AIR_ARG below them. */
+    if (last_arg != SCHED_NONE) APTER_ADD_EDGE(last_arg, i, 0, 0);
+    if (v->op == AIR_ARG) last_arg = i;
 
     if (v->op == AIR_VGET && f->nvars) {
       unsigned vid = (unsigned)v->imm;
@@ -2023,7 +2036,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   op_buf_init(&op_buf);
 
   MemAccess loads[SCHED_MEM_TRACK_MAX], stores[SCHED_MEM_TRACK_MAX];
-  unsigned nloads = 0, nstores = 0, last_trap = SCHED_NONE;
+  unsigned nloads = 0, nstores = 0, last_trap = SCHED_NONE, last_arg = SCHED_NONE;
   int ok = 1;
 
   for (unsigned i = 0; i < n && ok; i++) {
@@ -2035,6 +2048,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       nodes[op].rem_uses++;
       ok = dag_add_edge(&d, op, i, nodes[op].lat);
     }
+    if (ok && last_arg != SCHED_NONE) ok = dag_add_edge(&d, last_arg, i, 0);
+    if (v->op == AIR_ARG) last_arg = i;
     if (v->op == AIR_VGET && var_last_set) {
       unsigned vid = (unsigned)v->imm;
       if (var_last_set[vid] != SCHED_NONE) ok = dag_add_edge(&d, var_last_set[vid], i, 1);

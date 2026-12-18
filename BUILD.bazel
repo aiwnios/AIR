@@ -132,6 +132,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_sched_fuzz_test",
+    size = "small",
+    srcs = ["tests/test_air_sched_fuzz.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_tco_test",
     size = "small",
     srcs = ["tests/test_air_tco.c"],

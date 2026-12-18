@@ -956,6 +956,85 @@ static void test_egraph_semantic_noop_check(void) {
   assert(f.nv == 10);
 }
 
+/* 15. AIR_ARG must stay ordered before fixed-register clobbers (e.g. UDIV
+ * clobbering RDX, SHL clobbering RCX), and e-graph must not collapse an
+ * AIR_I64 op onto a narrower AIR_I32 child. */
+static void test_arg_pin_and_i32_width_guard(void) {
+  /* Case A: arg2 (RDX on SysV x64) used only at block end after UDIV */
+  {
+    AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 0},           /* 0: rdi */
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 1},           /* 1: rsi */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 2},           /* 2: rdx (ptr!) */
+      {.op = AIR_IMM, .type = AIR_I64, .imm = 7},           /* 3 */
+      {.op = AIR_UDIV, .type = AIR_I64, .a = 0, .b = 3},    /* 4: clobbers rdx */
+      {.op = AIR_ADD, .type = AIR_I64, .a = 4, .b = 1},     /* 5 */
+      {.op = AIR_LOAD, .type = AIR_I64, .a = 2, .aux = 8},  /* 6: reads *ptr */
+      {.op = AIR_ADD, .type = AIR_I64, .a = 5, .b = 6},     /* 7 */
+    };
+    AirBlock blk = {.start = 0, .end = AIR_ARRAY_COUNT(v), .exit = AIR_RET, .result = 7};
+    uint8_t pf64[3] = {0, 0, 0};
+    uint32_t counts[1] = {100};
+    AirFunction f = {
+      .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+      .block = &blk, .nb = 1, .bcap = 1,
+      .param_f64 = pf64, .argc = 3, .is_aot = 1, .block_counts = counts
+    };
+    for (int mode = AIR_SCHED_MODE_FAST; mode <= AIR_SCHED_MODE_EGRAPH; mode++) {
+      AirValue vc[AIR_ARRAY_COUNT(v)];
+      AirBlock bc = blk;
+      memcpy(vc, v, sizeof v);
+      AirFunction fc = f;
+      fc.v = vc; fc.block = &bc;
+      assert(air_valid(&fc));
+      assert(air_schedule(&fc, NULL, AIR_TARGET_X64_SYSV, (AirSchedMode)mode, NULL));
+      assert(air_valid(&fc));
+      int arg2_pos = -1, udiv_pos = -1;
+      for (unsigned i = 0; i < fc.nv; i++) {
+        if (fc.v[i].op == AIR_ARG && fc.v[i].imm == 2) arg2_pos = (int)i;
+        if (fc.v[i].op == AIR_UDIV) udiv_pos = (int)i;
+      }
+      assert(arg2_pos >= 0 && udiv_pos >= 0 && arg2_pos < udiv_pos);
+    }
+#if defined(__linux__) && defined(__x86_64__)
+    size_t sz_fast = 0, sz_eg = 0;
+    int64_t (*fn_fast)(int64_t, int64_t, const int64_t *) =
+        (int64_t (*)(int64_t, int64_t, const int64_t *))compile_x64_exec(&f, AIR_SCHED_MODE_FAST, &sz_fast, NULL);
+    int64_t (*fn_eg)(int64_t, int64_t, const int64_t *) =
+        (int64_t (*)(int64_t, int64_t, const int64_t *))compile_x64_exec(&f, AIR_SCHED_MODE_EGRAPH, &sz_eg, NULL);
+    int64_t cell = 12345;
+    assert(fn_fast(100, 5, &cell) == (100 / 7) + 5 + 12345);
+    assert(fn_eg(100, 5, &cell) == (100 / 7) + 5 + 12345);
+    assert(munmap((void *)fn_fast, sz_fast) == 0);
+    assert(munmap((void *)fn_eg, sz_eg) == 0);
+#endif
+  }
+
+  /* Case B: AIR_I32 child inside AIR_I64 op must not collapse to AIR_I32 */
+  {
+    AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_I32, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+      {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_I64, .imm = 1},
+      {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 2},
+      {.op = AIR_ADD, .type = AIR_I64, .a = 4, .b = 2},
+      {.op = AIR_ATOMIC_CAS, .type = AIR_U64, .a = 1, .b = 5, .c = 3, .aux = 8},
+    };
+    AirBlock blk = {.start = 0, .end = AIR_ARRAY_COUNT(v), .exit = AIR_RET, .result = 6};
+    uint8_t pf64[2] = {0, 0};
+    uint32_t counts[1] = {100};
+    AirFunction f = {
+      .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+      .block = &blk, .nb = 1, .bcap = 1,
+      .param_f64 = pf64, .argc = 2, .is_aot = 1, .block_counts = counts
+    };
+    assert(air_valid(&f));
+    assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, NULL));
+    assert(air_valid(&f));
+  }
+}
+
 int main(void) {
   test_apter64_repeated_operand();
   test_pressure_reduction_and_parity();
@@ -971,6 +1050,7 @@ int main(void) {
   test_egraph_real_compaction_multiblock();
   test_aux_guard_and_cyclic_acyclic_extraction();
   test_egraph_semantic_noop_check();
+  test_arg_pin_and_i32_width_guard();
   puts("test_air_sched: ALL PASSED");
   return 0;
 }
