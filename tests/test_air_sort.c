@@ -66,7 +66,7 @@ static void test_exhaustive_small5(void) {
     size_t total = 1;
     for (size_t i = 0; i < n; i++) total *= (n < 4 ? 4u : 3u);
     size_t base = (n < 4 ? 4u : 3u);
-    Pair buf[5];
+    Pair buf[5] = {{0, 0}};
     for (size_t code = 0; code < total; code++) {
       size_t x = code;
       for (size_t i = 0; i < n; i++) {

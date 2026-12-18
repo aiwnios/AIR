@@ -317,7 +317,10 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
       if (!param_seen[j]) {
         param_types[j] = at;
         param_seen[j] = 1;
-      } else if ((param_types[j] == AIR_F32) != (at == AIR_F32)) {
+      } else if (param_types[j] != at &&
+                 (param_types[j] == AIR_F32 || at == AIR_F32 ||
+                  air_is_float_type(param_types[j]) != air_is_float_type(at) ||
+                  air_int_width(param_types[j]) != air_int_width(at))) {
         type_conflict = 1;
         break;
       }

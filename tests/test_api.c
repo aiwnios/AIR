@@ -158,6 +158,9 @@ int main(void) {
       if (target == AIR_TARGET_WASM64 || target == AIR_TARGET_WASM32 ||
           target == AIR_TARGET_WASM64_AUX)
         continue;
+#if !defined(AIR_ENABLE_E2K_BACKEND) || !AIR_ENABLE_E2K_BACKEND
+      if (target == AIR_TARGET_E2K) continue;
+#endif
       AirMachineCode smc = {0};
       assert(air_compile_copy(target, &sf, &smc) && smc.size > 0);
       assert(sf.switches == sw && sf.switch_cases == sc && sf.param_f64 == pf);

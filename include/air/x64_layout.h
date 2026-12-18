@@ -1857,6 +1857,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
               unsigned src = x64_read_gpr(s, f, a, L, v->a, (unsigned)a->var_reg[vid]);
               x64_mov(s, (unsigned)a->var_reg[vid], src);
             }
+          } else if (air_is_float_type(f->v[v->a].type)) {
+            unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
+            x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
           } else {
             unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
             x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);

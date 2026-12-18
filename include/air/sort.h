@@ -54,6 +54,8 @@ static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
   uint64_t n2x = (uint64_t)n * 2u;
   unsigned power = 0u;
   while (power < 64u) {
+    l <<= 1;
+    r <<= 1;
     power++;
     if (l >= n2x) {
       l -= n2x;
@@ -61,8 +63,6 @@ static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
     } else if (r >= n2x) {
       break;
     }
-    l <<= 1;
-    r <<= 1;
   }
   return power;
 #endif
