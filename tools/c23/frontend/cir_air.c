@@ -20,7 +20,9 @@ typedef struct {
 
 /* Only definitions that this module emits with ELF local binding qualify.
  * Skip file-level assembler (it can change binding), weak declarations, TLS,
- * aliases and explicitly placed data. Never infer linkage from a spelling. */
+ * aliases and data with named sections. Like explicit sections, retain can
+ * put a local definition outside the usual signed RIP-relative range.
+ * Never infer linkage from a spelling. */
 static int cmp_local_name(const void *p,const void *q) {
   return strcmp(*(const char *const *)p,*(const char *const *)q);
 }
@@ -29,7 +31,7 @@ static void index_local_data(Names *s,const CirModule *m) {
   s->local_data=fe_alloc(m->ndata*sizeof *s->local_data);
   for(size_t j=0;j<m->ndata;j++){
     const CirData *d=&m->data[j];
-    if(!d->internal || d->weak || d->tls || d->section)continue;
+    if(!d->internal || d->weak || d->tls || d->section || d->retain)continue;
     bool bound=true;
     for(size_t k=0;k<m->nlinks;k++)
       if(!strcmp(d->name,m->links[k].name)){bound=false;break;}

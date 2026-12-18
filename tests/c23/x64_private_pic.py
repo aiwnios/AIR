@@ -44,6 +44,35 @@ int main(void) {
     run(cc,"-std=gnu11","-O2","-fPIC","-c","placed.c","-o","placed.o")
     rs=reltext("placed.o")
     assert ".data.rel.ro.local" in rs and not re.search(r"R_X86_64_PC32\s+\S+ (?:private_x|\.separate)(?:\s|$)",rs),rs
+    # Retain implicitly creates named sections even without section(...).
+    # They may be placed far from text by an ordinary linker script.
+    Path("retained.c").write_text("""
+static volatile long private_i __attribute__((retain)) = 7;
+static volatile long private_z __attribute__((retain));
+static const volatile long private_ro __attribute__((retain)) = 11;
+long retained(void) { return private_i + private_z + private_ro; }
+""")
+    run(cc,"-std=gnu11","-O2","-fPIC","-c","retained.c","-o","retained.o")
+    rs=reltext("retained.o")
+    assert len(re.findall(r"R_X86_64_PC32\s+\S+ \.data\.rel\.ro\.local(?:\s|$)",rs)) == 3,rs
+    assert not re.search(r"R_X86_64_PC32\s+\S+ (?:private_|\.(?:data|bss|rodata)\.private_)",rs),rs
+    sections=run("readelf","-SW","retained.o")
+    slots=run("readelf","-rW","retained.o").split("Relocation section '.rela.data.rel.ro.local'",1)[1]
+    for section in (".data.private_i", ".bss.private_z", ".rodata.private_ro"):
+        assert re.search(re.escape(section)+r"\s+.*\s+[AW]*R\s",sections),sections
+        assert re.search(r"R_X86_64_64\s+\S+ "+re.escape(section)+r"\s",slots),slots
+    Path("far-placement.ld").write_text("""
+SECTIONS {
+  .far_data 0x100000000 : {
+    *(.data.private_i) *(.bss.private_z) *(.rodata.private_ro)
+  }
+}
+INSERT AFTER .bss;
+""")
+    run(host,"-shared","-Wl,-z,text","-Wl,-T,far-placement.ld","retained.o","-o","retained.so")
+    assert re.search(r"\.far_data\s+\S+\s+0*100000000\b",
+                     run("readelf","-SW","retained.so"))
+    assert "TEXTREL" not in run("readelf","-dW","retained.so")
     # Opaque assembler can change a supposedly internal symbol's binding.
     for n, asm in enumerate(('__asm__(".text");','void assembly(void) { __asm__(".text"); }')):
         Path("fallback.c").write_text("static volatile long x=4; long f(void){return x;}\n"+asm)
