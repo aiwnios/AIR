@@ -172,11 +172,14 @@ void cir_verify(const CirModule *m);
 void cir_dump(FILE *out, const CirModule *m);
 /* Distinct production passes. */
 void fe_lower_cir(CirModule *m, Var *globals);
-void cir_lower_x87(CirModule *m);
+bool cir_lower_x87(CirModule *m); /* true if any CIR was rewritten */
 void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model);
 void cir_emit_links(FILE *out, const CirModule *m);
 void cir_emit_symbol_visibility(FILE *out, const CirModule *m, const char *name);
 bool cir_retains_section(const CirModule *m,const char *section);
+/* The direct emitter checks a caller-supplied CIR module before using it. */
 void cir_emit_air(FILE *out, const CirModule *m, const CirOptions *options);
+/* Frontend pipeline: verify raw CIR, legalize, then open and emit output. */
+FILE *cir_compile_air(CirModule *m, const CirOptions *options, const char *path);
 
 #endif

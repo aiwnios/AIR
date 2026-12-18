@@ -1,5 +1,4 @@
 #include "cir.h"
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -28,13 +27,6 @@ static void parse_gnuc_version(FeOptions *o, const char *s) {
   }
   o->gnuc_custom = true;
   for (unsigned i = 0; i < 3; ++i) o->gnuc_version[i] = v[i];
-}
-
-static FILE *output(const char *name) {
-  if (!strcmp(name,"-")) return stdout;
-  FILE *f=fopen(name,"w");
-  if (!f) fe_error((SrcLoc){0},"%s: %s",name,strerror(errno));
-  return f;
 }
 
 static void finish(FILE *f) {
@@ -379,7 +371,7 @@ int main(int argc,char **argv) {
   o.emit_pragmas=preprocess&&!dep_only&&!o.dump_macros&&!o.assembler_cpp;
   Tokens t=fe_pp(in,fe_read(in),&o);
   if (dep) {
-    FILE *f=output(depout ? depout : dep_only ? out : "-");
+    FILE *f=fe_open_output(depout ? depout : dep_only ? out : "-");
     fputs(target ? target : "input.o",f); fputc(':',f);
     if (strcmp(in,"-")) { fputc(' ',f); make_quote(f,in); }
     for (size_t i=0;i<o.dependencies.len;++i) {
@@ -398,7 +390,7 @@ int main(int argc,char **argv) {
   }
   if (dep_only) return fe_semantic_failed() ? 1 : 0;
   if (preprocess) {
-    FILE *f=output(out);
+    FILE *f=fe_open_output(out);
     if (o.dump_macros) fe_dump_macros(f);
     else if(asm_source_lines&&!no_line_markers)fe_print_asm_debug_tokens(f,&t);
     else fe_print_tokens(f,&t);
@@ -410,24 +402,9 @@ int main(int argc,char **argv) {
   if(debug)cir_options.debug_input=in;
   CirModule module={.prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
   fe_lower_cir(&module,program);
-  cir_verify(&module);
   if (dump_cir) {
-    FILE *f=output(out); cir_dump(f,&module); finish(f); return 0;
+    cir_verify(&module);
+    FILE *f=fe_open_output(out); cir_dump(f,&module); finish(f); return 0;
   }
-  if(cir_options.no_x87)for(size_t f=0;f<module.len;f++){
-    CirFn *fn=module.fns[f];
-    if(fn->result.kind==CIR_FLOAT&&fn->result.bits==80)
-      fe_error((SrcLoc){0},"x87 return disabled for %s",fn->name);
-    for(size_t p=0;p<fn->nparams;p++)if(fn->params[p].kind==CIR_FLOAT&&fn->params[p].bits==80)
-      fe_error((SrcLoc){0},"x87 argument disabled for %s",fn->name);
-    for(size_t b=0;b<fn->len;b++)for(size_t j=0;j<fn->blocks[b].len;j++){
-      const CirInst *i=&fn->blocks[b].inst[j];
-      if(i->type.kind==CIR_FLOAT&&i->type.bits==80)
-        fe_error(i->loc,"x87 operation requires a disabled register file");
-      if(i->arg_types)for(size_t n=0;n<i->nargs;n++)if(i->arg_types[n].kind==CIR_FLOAT&&i->arg_types[n].bits==80)
-        fe_error(i->loc,"x87 argument requires a disabled register file");
-    }
-  }
-  cir_lower_x87(&module);
-  FILE *f=output(out); cir_emit_air(f,&module,&cir_options); finish(f);
+  finish(cir_compile_air(&module,&cir_options,out));
 }

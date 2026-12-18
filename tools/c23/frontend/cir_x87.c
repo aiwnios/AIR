@@ -194,13 +194,15 @@ static void rewrite(XL *x,const CirInst *i){
   if(ext(t)||ext(a))fe_error(x->at,"unsupported x87 CIR operation %u",i->op);
   push(x,*i,i->id);
 }
-void cir_lower_x87(CirModule *m){
+bool cir_lower_x87(CirModule *m){
+  bool rewritten=false;
   unsigned serial=0;Strs helpers={0};
   for(size_t k=0;k<m->len;k++){
     CirFn *f=m->fns[k];bool need=ext(f->result);
     for(size_t j=0;j<f->nparams;j++)if(ext(f->params[j]))need=true;
     for(size_t j=0;j<f->len&&!need;j++)for(size_t n=0;n<f->blocks[j].len;n++)if(ext(f->blocks[j].inst[n].type))need=true;
     if(!need)continue;
+    rewritten=true;
     CirFn old=*f;CirType *types=fe_alloc(old.next_id*sizeof(*types));memset(types,0,old.next_id*sizeof(*types));
     for(size_t j=0;j<old.len;j++)for(size_t n=0;n<old.blocks[j].len;n++){
       CirInst *i=&old.blocks[j].inst[n];if(i->id)types[i->id]=i->type;
@@ -215,4 +217,5 @@ void cir_lower_x87(CirModule *m){
       for(size_t n=0;n<old.blocks[j].len;n++)rewrite(&x,&old.blocks[j].inst[n]);
     }
   }
+  return rewritten;
 }

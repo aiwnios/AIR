@@ -5,6 +5,13 @@
 #include <string.h>
 #include <sys/stat.h>
 
+FILE *fe_open_output(const char *name) {
+  if (!strcmp(name,"-")) return stdout;
+  FILE *f=fopen(name,"w");
+  if (!f) fe_error((SrcLoc){0},"%s: %s",name,strerror(errno));
+  return f;
+}
+
 static void *resize(void *p,size_t n,size_t width) {
   if (width && n > SIZE_MAX/width) fe_error((SrcLoc){0},"allocation exceeds target size");
   void *q = realloc(p,n*width);

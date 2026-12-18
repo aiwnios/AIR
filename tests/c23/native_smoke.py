@@ -47,6 +47,22 @@ def main():
         shared_ssa = str(Path(__file__).with_name("frontend") / "shared_air_ssa.c")
         shared_licm = str(Path(__file__).with_name("frontend") / "shared_air_licm.c")
         fe = env.get("AIRC23_FE", str(Path(cc).with_name("airc23-fe")))
+        # CIR dumps are raw and do not enforce codegen target restrictions.
+        # For actual emission, report the x87 restriction before trying to
+        # open an output path, and still legalize when x87 is enabled.
+        (root / "cir-gates.c").write_text(
+            "long double x87_add(long double x) { return x + 1.25L; }\n")
+        ir = run(fe, "--emit-cir", "-mno-80387", "cir-gates.c", "-o", "-",
+                 stdout=sp.PIPE).stdout
+        assert ir.startswith("c23-cir 1\n") and "f80" in ir, ir
+        rejected = sp.run([fe, "--emit-air-asm", "-mno-80387", "cir-gates.c",
+                           "-o", "missing/out.s"], cwd=root, env=env,
+                          text=True, capture_output=True)
+        assert rejected.returncode and "x87 return disabled for x87_add" in rejected.stderr, rejected.stderr
+        assert "missing/out.s" not in rejected.stderr, rejected.stderr
+        assembly = run(fe, "--emit-air-asm", "cir-gates.c", "-o", "-",
+                       stdout=sp.PIPE).stdout
+        assert ".Lc23_x87_add" in assembly, assembly
         def pass_listing(command, source, *flags):
             run(*command, "-std=gnu23", "-fverbose-asm", *flags,
                 source, "-o", "shared-passes.s")

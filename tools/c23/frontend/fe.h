@@ -68,6 +68,7 @@ static inline uint32_t fe_name_hash(const char *s) {
 void *fe_alloc(size_t bytes);
 char *fe_copy(const char *text,size_t bytes);
 char *fe_read(const char *filename);
+FILE *fe_open_output(const char *filename);
 Tok *fe_grow_tokens(Tokens *v);
 void fe_reserve_tokens(Tokens *v,size_t extra);
 /* Inline the common non-growing token append so hot lex/pp loops stay local. */

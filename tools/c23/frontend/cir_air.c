@@ -961,8 +961,7 @@ static bool c23_shared_passes_safe(const CirFn *f,const CirOptions *o){
   }
   return true;
 }
-void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
-  cir_verify(m);
+static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *options){
   AsmPlacement **placement=m->len?fe_alloc(m->len*sizeof(*placement)):NULL;
   bool verify_placement=false;
   for(size_t j=0;j<m->len;j++){
@@ -1066,4 +1065,34 @@ void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
       fe_error((SrcLoc){0},"cannot write verified assembly");
     free(verified_text);
   }else if(proof)fe_error(proof->loc,"inline assembler placement was not staged for verification");
+}
+
+void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
+  cir_verify(m);
+  emit_verified_air(out,m,options);
+}
+
+FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
+  cir_verify(m);
+  if(options->no_x87)for(size_t f=0;f<m->len;f++){
+    CirFn *fn=m->fns[f];
+    if(fn->result.kind==CIR_FLOAT&&fn->result.bits==80)
+      fe_error((SrcLoc){0},"x87 return disabled for %s",fn->name);
+    for(size_t p=0;p<fn->nparams;p++)if(fn->params[p].kind==CIR_FLOAT&&fn->params[p].bits==80)
+      fe_error((SrcLoc){0},"x87 argument disabled for %s",fn->name);
+    for(size_t b=0;b<fn->len;b++)for(size_t j=0;j<fn->blocks[b].len;j++){
+      const CirInst *i=&fn->blocks[b].inst[j];
+      if(i->type.kind==CIR_FLOAT&&i->type.bits==80)
+        fe_error(i->loc,"x87 operation requires a disabled register file");
+      if(i->arg_types)for(size_t n=0;n<i->nargs;n++)if(i->arg_types[n].kind==CIR_FLOAT&&i->arg_types[n].bits==80)
+        fe_error(i->loc,"x87 argument requires a disabled register file");
+    }
+  }
+  bool rewritten=cir_lower_x87(m);
+  FILE *out=fe_open_output(path);
+  /* A no-op legalization leaves the verified input unchanged. The x87
+     rewrite, when used, still gets the emitter's post-legalization gate. */
+  if(rewritten)cir_emit_air(out,m,options);
+  else emit_verified_air(out,m,options);
+  return out;
 }
