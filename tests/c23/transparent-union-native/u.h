@@ -2,3 +2,11 @@ typedef union { int *i; const void *v; char *c; } U __attribute__((__transparent
 union __attribute__((transparent_union)) N { int signed_value; unsigned unsigned_value; };
 int f(U v, int bound);
 int g(union N v);
+union __attribute__((transparent_union)) F { unsigned i; float f; };
+union __attribute__((transparent_union)) D { unsigned long i; double d; };
+union __attribute__((transparent_union)) B { unsigned char i; _Bool b; };
+union __attribute__((transparent_union)) W { __int128 s; unsigned __int128 u; };
+unsigned fb(union F);
+unsigned long db(union D);
+unsigned char bb(union B);
+unsigned long hi(union W);

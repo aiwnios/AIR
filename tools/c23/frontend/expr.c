@@ -1157,7 +1157,18 @@ static Expr *parameter_arg(Parser *p,Expr *x,const Var *param,Expr *callee,unsig
     }
     for(Field *f=first;f;f=f->next){
         Type *m=f->type,*s=x->type;
-        if(compatible(m,s))return p_convert(x,first->type);
+        if(compatible(m,s)){
+            if(f==first||m->kind!=TY_FLOAT)return p_convert(x,first->type);
+            /* The caller passes the union object's representation using the
+               first member's ABI. A numeric float-to-int conversion would
+               lose the sign bit of -0.0, for example. Construct the selected
+               member once, then read the first member for the ABI transfer. */
+            Expr *init=mk(X_INIT_LIST,t,x->loc,p_convert(x,m),NULL);
+            init->field=f;init->non_lvalue_initializer=true;
+            Expr *repr=mk(X_FIELD,first->type,x->loc,init,NULL);
+            repr->field=first;
+            return repr;
+        }
         if(!ptr(m))continue;
         if(!pointer)pointer=f;
         if(ptr(s)&&!(qual(s->base)&~qual(m->base))){

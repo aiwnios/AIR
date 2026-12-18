@@ -278,12 +278,14 @@ static void mark_transparent(Type *t,Tok attr) {
     fe_error(attr.loc,"transparent_union requires a complete union");
   Type *a=first->type;
   bool integer=fe_is_integer(a)||a->kind==TY_PTR;
-  if(!integer||!a->size||a->size>8||a->size!=t->size||a->bits!=a->size*8)
+  if(!integer||!a->size||a->size>16||a->size!=t->size||a->bits!=a->size*8)
     fe_error(attr.loc,"unsupported transparent_union first member representation");
   for(Field *f=first;f;f=f->next){
     Type *b=f->type;
-    if(f->bit_width||f->offset||b->size!=a->size||b->bits!=a->bits||
-       (!fe_is_integer(b)&&b->kind!=TY_PTR)||b->is_atomic)
+    bool whole=fe_is_bool(b)||b->bits==b->size*8;
+    bool scalar=fe_is_integer(b)||b->kind==TY_PTR||
+                (b->kind==TY_FLOAT&&(b->bits==32||b->bits==64));
+    if(f->bit_width||f->offset||b->size!=a->size||!whole||!scalar||b->is_atomic)
       fe_error(attr.loc,"incompatible transparent_union member representation");
   }
   t->transparent_union=true;
