@@ -23,7 +23,10 @@ I/O. `air_text_name(program)` borrows the declared name for the same lifetime.
 `airc` is a thin caller of this same API.
 
 AIR stores SSA values local to their block. Cross-block values go through
-virtual slots. `air_compile` borrows arrays and optimizes them in place
+virtual slots. On x86-64, a scalar `AIR_ARG` reads the value passed at function
+entry, including when evaluated in a later block or on a loop backedge. Put
+argument reads at the start of the entry block to avoid unnecessary stack
+homes. `air_compile` borrows arrays and optimizes them in place
 without copying the input IR; `air_compile_copy` preserves your original
 arrays, for example when comparing targets. This C API takes trusted compiler
 input, not serialized IR or untrusted binaries.

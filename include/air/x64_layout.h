@@ -211,9 +211,54 @@ typedef struct {
   int leaf_noframe;    /* 1 if no prologue/epilogue frame needed */
   /* Incoming parameter locations */
   int *arg_is_reg;
-  int *arg_loc;        /* phys reg (GPR or XMM) if is_reg, else +disp from rbp */
+  int *arg_loc;        /* phys reg (GPR or XMM) if is_reg, else signed disp from rbp */
+  unsigned scalar_home_mask; /* entry snapshots: GPR r, or XMM 16+r */
+  int scalar_home_base;
   int xmm_arg_home[8]; /* full-width SysV XMM argument homes, zero if unused */
 } X64Layout;
+
+/* AIR_ARG names an incoming parameter, not the current contents of its ABI
+ * register. Keep the zero-copy entry-argument fast path; protect later
+ * reads even across calls, fixed-register ops, and backedges. */
+static void x64_plan_scalar_arg_homes(const AirFunction *f, const AirAllocation *a,
+                                      X64Layout *l) {
+  if (!f->argc || !f->nb) return;
+  unsigned direct_end = f->block[0].end;
+  for (unsigned k = 0; k < f->nb && direct_end; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_JMPI ||
+        ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && !b->target))
+      direct_end = 0;
+    if (b->exit == AIR_SWITCH) {
+      const AirSwitch *sw = &f->switches[b->target];
+      if (!sw->default_block) direct_end = 0;
+      for (unsigned j = 0; j < sw->count && direct_end; j++)
+        if (!f->switch_cases[sw->start+j].block) direct_end = 0;
+    }
+  }
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (!a->last[i]) continue;
+    const AirValue *v = &f->v[i];
+    if (v->op != AIR_ARG) {
+      if (i < direct_end && v->op != AIR_IMM && v->op != AIR_NOP &&
+          v->op != AIR_VSET) direct_end = i;
+      continue;
+    }
+    unsigned arg = (unsigned)v->imm;
+    if (!l->arg_is_reg[arg] || f->param_f64[arg] == AIR_ARG_XMM128) continue;
+    unsigned reg = (unsigned)l->arg_loc[arg];
+    if (i < direct_end && (f->param_f64[arg] ||
+        (reg != l->tmp0 && reg != l->tmp1 && reg != l->tmp2))) continue;
+    unsigned bit = reg + (f->param_f64[arg] ? 16u : 0u);
+    l->scalar_home_mask |= 1u << bit;
+    l->arg_is_reg[arg] = 0;
+    l->arg_loc[arg] = ~(int)bit; /* filled with its frame displacement below */
+  }
+}
+
+static int x64_scalar_home_disp(const X64Layout *l, unsigned bit) {
+  return l->scalar_home_base + 8 * __builtin_popcount(l->scalar_home_mask & ((1u << bit)-1));
+}
 
 static void x64_pick_temps(const AirFunction *f, X64Layout *L) {
   L->pinned_mask = 0;
@@ -707,6 +752,7 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
   }
   L->va_gp=gi;L->va_sse=xi;L->va_stack=st;
 #endif
+  x64_plan_scalar_arg_homes(f, a, L);
   int have_va=0;
   for(unsigned i=0;i<f->nv;i++)if(f->v[i].op==AIR_SYSV_VA_START){have_va=1;break;}
 #if AIR_X64_WIN64
@@ -878,41 +924,17 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
   x64_plan_scaled_addresses(f, a);
   x64_plan_masked_branches(f, a);
 
-  int last_arg_blk_gpr[16], last_arg_blk_xmm[16];
-  for (int r = 0; r < 16; r++) last_arg_blk_gpr[r] = last_arg_blk_xmm[r] = -1;
-  for (unsigned blk = 1; blk < f->nb; blk++) {
-    for (unsigned i = f->block[blk].start; i < f->block[blk].end; i++) {
-      if (f->v[i].op == AIR_ARG && a->last[i] && L->arg_is_reg[f->v[i].imm]) {
-        int ar = L->arg_loc[f->v[i].imm];
-        if (ar >= 0 && ar < 16) {
-          if (air_is_float_type(f->v[i].type)) last_arg_blk_xmm[ar] = (int)blk;
-          else last_arg_blk_gpr[ar] = (int)blk;
-        }
-      }
-    }
-  }
-
   /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers). */
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     unsigned g_until[16] = {0}, x_until[16] = {0};
     unsigned slots = 0;
 
-    /* Find indices of calls/raw_asm/div/shift/arg-end in this block */
+    /* Only the entry prefix can still depend on uncaptured ABI registers. */
     unsigned last_arg_pos = b->start;
-    uint16_t blk_arg_gpr_mask = k == 0 ? incoming_gpr_mask : 0;
-    uint16_t blk_arg_xmm_mask = k == 0 ? incoming_xmm_mask : 0;
-    for (unsigned i = b->start; i < b->end; i++) {
-      if (f->v[i].op == AIR_ARG) {
-        last_arg_pos = i + 1;
-        if (k > 0 && a->last[i] && L->arg_is_reg[f->v[i].imm]) {
-          int ar = L->arg_loc[f->v[i].imm];
-          if (ar >= 0 && ar < 16) {
-            if (air_is_float_type(f->v[i].type)) blk_arg_xmm_mask |= (uint16_t)(1u << (unsigned)ar);
-            else blk_arg_gpr_mask |= (uint16_t)(1u << (unsigned)ar);
-          }
-        }
-      }
+    if (!k) for (unsigned i = b->start; i < b->end; i++) {
+      if (f->v[i].op == AIR_ARG && a->last[i] && L->arg_is_reg[f->v[i].imm] &&
+          f->param_f64[f->v[i].imm] != AIR_ARG_XMM128) last_arg_pos = i + 1;
     }
 
     /* Long blocks can have many overlapping live ranges. Record which
@@ -1106,8 +1128,7 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
           unsigned cand = v->a;
           int r = a->reg[cand];
           if (r >= 0 && a->last[cand] == i + 1 &&
-              (int)k >= last_arg_blk_xmm[r] &&
-              !(i < last_arg_pos && (blk_arg_xmm_mask & (1u << (unsigned)r)))) {
+              !(i < last_arg_pos && (incoming_xmm_mask & (1u << (unsigned)r)))) {
             for (int j = 0; j < nxmm; j++) {
               if (xmm_pool[j] == r && x_until[j] == i + 1) {
                 a->reg[i] = r;
@@ -1120,8 +1141,7 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
         }
         for (int j = 0; !coalesced && j < nxmm; j++) {
           int r = xmm_pool[j];
-          if ((int)k < last_arg_blk_xmm[r] ||
-              (i < last_arg_pos && (blk_arg_xmm_mask & (1u << (unsigned)r))))
+          if (i < last_arg_pos && (incoming_xmm_mask & (1u << (unsigned)r)))
             continue;
           if (x_until[j] <= i) {
             a->reg[i] = r;
@@ -1151,8 +1171,7 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
             int r = a->reg[cand];
             if (r < 0 || a->last[cand] != i + 1) continue;
             if (var_shift && r == 1) continue;
-            if ((int)k < last_arg_blk_gpr[r] ||
-                (i < last_arg_pos && (blk_arg_gpr_mask & (1u << (unsigned)r))))
+            if (i < last_arg_pos && (incoming_gpr_mask & (1u << (unsigned)r)))
               continue;
             if (crosses_div && (r == 0 || r == 2)) continue;
             if (crosses_sh && r == 1) continue;
@@ -1168,8 +1187,7 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
         }
         for (int j = 0; !coalesced && j < ngpr; j++) {
           int r = gpr_pool[j];
-          if ((int)k < last_arg_blk_gpr[r] ||
-              (i < last_arg_pos && (blk_arg_gpr_mask & (1u << (unsigned)r))))
+          if (i < last_arg_pos && (incoming_gpr_mask & (1u << (unsigned)r)))
             continue;
           if (crosses_div && (r == 0 || r == 2)) continue;
           if (crosses_sh && r == 1) continue;
@@ -1265,6 +1283,14 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
   off += h_neg;
   L->frame_base_disp = -off;
   off += h_pos;
+
+  if (L->scalar_home_mask) {
+    off += 8 * __builtin_popcount(L->scalar_home_mask);
+    L->scalar_home_base = -off;
+    for (unsigned j = 0; j < f->argc; j++)
+      if (L->arg_loc[j] < 0)
+        L->arg_loc[j] = x64_scalar_home_disp(L, (unsigned)~L->arg_loc[j]);
+  }
 
   int out_bytes = (int)max_stack_args * 8;
 #if AIR_X64_WIN64
@@ -1823,7 +1849,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   x64_cfi(f,SIZE_MAX,0,0);
   if(f->x64_debug)f->x64_debug(f->x64_debug_context,SIZE_MAX,0);
   /* ---- Prologue ---- */
-  if (!x64_ensure(s, 256)) { return 0; }
+  if (!x64_ensure(s, 256 + 9 * (unsigned)__builtin_popcount(L->scalar_home_mask))) return 0;
   if (!L->leaf_noframe) {
     x64_push(s, 5 /* rbp */);
     x64_cfi(f,s->len,-2,0);
@@ -1877,6 +1903,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
      alignment even when this function entered from an 8B-only caller. */
   if(!L->leaf_noframe&&f->x64_realign_rsp)x64_alu_imm32(s,4 /* and */,4,-16);
 #endif
+  for (unsigned bits = L->scalar_home_mask; bits; bits &= bits-1) {
+    unsigned bit = (unsigned)__builtin_ctz(bits);
+    int d = x64_scalar_home_disp(L, bit);
+    if (bit < 16) x64_store_mem(s, 5 /* rbp */, d, bit, 8);
+    else x64_movsd_store(s, 5 /* rbp */, d, bit-16);
+  }
   for (int p = 0; p < f->npins; p++) {
     x64_store_mem(s, 5 /* rbp */, x64_pin_disp(L, p), (unsigned)f->pin_regs[p], 8);
   }
