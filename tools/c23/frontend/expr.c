@@ -598,7 +598,23 @@ static bool builtin_constant_form(Expr *e){
 }
 /* Keep the order operands in the AST even when AIR strengthens a legal
    operation to sequential consistency: their side effects still happen. */
-static Expr *atomic_builtin(Parser *p,Tok op,const char *name,bool gnu_fetch){
+typedef enum { ATOMIC_C, ATOMIC_GNU_FETCH, ATOMIC_GNU_N } AtomicBuiltinFlavor;
+
+static int gnu_atomic_order(Parser *p,Expr *e){
+    if(!p_is_ice(e))return -1;
+    uint64_t lo,hi;p_const_words(p,e,&lo,&hi);
+    if(hi||lo>5)fe_error(e->loc,"GNU atomic memory order must be in [0, 5]");
+    return (int)lo;
+}
+static bool underaligned_field_address(Expr *e,unsigned width){
+    while(e->kind==X_CAST&&ptr(e->a->type))e=e->a;
+    if(e->kind!=X_ADDR)return false;
+    /* A nested member can inherit a reduced alignment from an outer field. */
+    for(e=e->a;e->kind==X_FIELD;e=e->a)
+        if(e->field->alignment<width)return true;
+    return false;
+}
+static Expr *atomic_builtin(Parser *p,Tok op,const char *name,AtomicBuiltinFlavor flavor){
     if(!strcmp(name,"is_lock_free")){
         p_expect(p,"(");Expr *arg=p_value(p_assignment(p));p_expect(p,")");
         if(!ptr(arg->type)||!arg->type->base->is_atomic)
@@ -613,22 +629,27 @@ static Expr *atomic_builtin(Parser *p,Tok op,const char *name,bool gnu_fetch){
     bool fence=!strcmp(name,"thread_fence")||!strcmp(name,"signal_fence");
     bool load=!strcmp(name,"load"),store=!strcmp(name,"store"),ex=!strcmp(name,"exchange"),cmp=!strcmp(name,"compare_exchange");
     bool fetch=!strcmp(name,"fetch_add")||!strcmp(name,"fetch_sub")||!strcmp(name,"fetch_and")||!strcmp(name,"fetch_or")||!strcmp(name,"fetch_xor");
+    bool gnu_fetch=flavor==ATOMIC_GNU_FETCH,gnu_n=flavor==ATOMIC_GNU_N;
     if((gnu_fetch&&!fetch)||(!fence&&!load&&!store&&!ex&&!cmp&&!fetch))return NULL;
-    unsigned n=fence?1:load?2:cmp?5:3;
-    Expr *args[5]={0};p_expect(p,"(");for(unsigned i=0;i<n;i++){if(i)p_expect(p,",");args[i]=p_value(p_assignment(p));}p_expect(p,")");
+    unsigned n=fence?1:load?2:cmp?(gnu_n?6u:5u):3;
+    Expr *args[6]={0};p_expect(p,"(");for(unsigned i=0;i<n;i++){if(i)p_expect(p,",");args[i]=p_value(p_assignment(p));}p_expect(p,")");
     Type *r=fe_basic(TY_VOID,0);
     if(!fence){
         Type *pt=args[0]->type;
-        if(!ptr(pt)||(!gnu_fetch&&!pt->base->is_atomic))fe_error(op.loc,"operation requires pointer to atomic object");
+        if(!ptr(pt)||(flavor==ATOMIC_C&&!pt->base->is_atomic))
+            fe_error(op.loc,gnu_n?"atomic operation requires an object pointer":"operation requires pointer to atomic object");
         Type *obj=pt->base;
         if(!load && obj->is_const)fe_error(op.loc,"atomic object is read-only");
-        bool floating=(load||store||ex)&&obj->kind==TY_FLOAT&&(obj->bits==32||obj->bits==64);
+        bool floating=flavor==ATOMIC_C&&(load||store||ex)&&obj->kind==TY_FLOAT&&(obj->bits==32||obj->bits==64);
         if(!(fe_is_integer(obj)||ptr(obj)||floating) || (obj->size!=1&&obj->size!=2&&obj->size!=4&&obj->size!=8) ||
            (!gnu_fetch&&obj->kind==TY_INT&&obj->bits!=8*obj->size))
             fe_error(op.loc,"unsupported atomic scalar type");
         if(gnu_fetch&&(!fe_is_integer(obj)||obj->kind==TY_BOOL||obj->align<obj->size))
             fe_error(op.loc,"GNU atomic fetch requires naturally aligned integer storage");
-        Type *base=fe_alloc(sizeof(*base));*base=*obj;base->is_atomic=base->is_volatile=base->is_const=false;
+        if(gnu_n&&(obj->incomplete||obj->align<obj->size||underaligned_field_address(args[0],obj->size)))
+            fe_error(op.loc,"GNU atomic operation requires naturally aligned scalar storage");
+        Type *base=fe_alloc(sizeof(*base));*base=*obj;
+        base->is_atomic=base->is_volatile=base->is_const=base->is_restrict=false;
         bool address_fetch=fetch&&ptr(base)&&(!strcmp(name,"fetch_add")||!strcmp(name,"fetch_sub"));
         if(fetch&&!address_fetch&&(!fe_is_integer(base)||base->kind==TY_BOOL))
             fe_error(op.loc,"atomic fetch requires an integer object or pointer for add/sub");
@@ -639,13 +660,30 @@ static Expr *atomic_builtin(Parser *p,Tok op,const char *name,bool gnu_fetch){
             if(!ptr(exp)||exp->base->is_const||exp->base->is_atomic||!compatible(exp->base,base))
                 fe_error(args[1]->loc,"compare-exchange expected operand must point to a compatible writable non-atomic value");
             args[2]=assign_in(p,args[2],base);r=fe_basic(TY_BOOL,1);
+            if(gnu_n)args[3]=assign_in(p,args[3],r);
         }else{if(!load&&!address_fetch)args[1]=assign_in(p,args[1],base);if(!store)r=base;}
     }
-    for(unsigned i=n-(cmp?2:1);i<n;i++){
+    int orders[2]={-1,-1};unsigned first_order=n-(cmp?2:1);
+    for(unsigned i=first_order;i<n;i++){
         if(!fe_is_integer(args[i]->type))fe_error(args[i]->loc,"atomic memory order must be integer");
-        if(gnu_fetch&&p_is_ice(args[i])&&p_const(p,args[i])>5)
-            fe_error(args[i]->loc,"GNU atomic memory order must be in [0, 5]");
+        if(flavor!=ATOMIC_C)orders[i-first_order]=gnu_atomic_order(p,args[i]);
         args[i]=p_convert(args[i],sint());
+    }
+    if(gnu_n){
+        if(load&&(orders[0]==3||orders[0]==4))
+            fe_error(args[first_order]->loc,"release and acq_rel memory orders are not valid for an atomic load");
+        if(store&&(orders[0]==1||orders[0]==2||orders[0]==4))
+            fe_error(args[first_order]->loc,"consume, acquire and acq_rel memory orders are not valid for an atomic store");
+        if(cmp&&(orders[1]==3||orders[1]==4))
+            fe_error(args[first_order+1]->loc,"release and acq_rel are not valid compare-exchange failure memory orders");
+        if(cmp&&orders[0]>=0&&orders[1]>=0){
+            /* Match GCC's accepted pairs, including RELEASE success with
+               CONSUME/ACQUIRE failure. Our locked CAS is strong enough for
+               both sides. Numeric ordering alone cannot check this table. */
+            static const unsigned failures[]={1u,3u,7u,7u,7u,39u};
+            if(!(failures[orders[0]]&(1u<<orders[1])))
+                fe_error(args[first_order+1]->loc,"compare-exchange failure memory order is stronger than success memory order");
+        }
     }
     for(unsigned i=1;i<n;i++)args[i-1]->next=args[i];
     Expr *e=mk(X_ATOMIC,r,op.loc,args[0],NULL);e->bytes=name;e->integer=gnu_fetch;return e;
@@ -956,8 +994,12 @@ static Expr *builtin(Parser *p,Tok t){
         return mk(X_ABORT,fe_basic(TY_VOID,0),t.loc,NULL,NULL);
     }
     if(fe_eq(t,"__builtin_unreachable")||fe_eq(t,"__builtin_trap")){p_expect(p,"(");p_expect(p,")");return mk(X_UNREACHABLE,fe_basic(TY_VOID,0),t.loc,NULL,NULL);}
-    if(!strncmp(t.text,"__air_atomic_",13))return atomic_builtin(p,t,t.text+13,false);
-    if(!strncmp(t.text,"__atomic_fetch_",15))return atomic_builtin(p,t,t.text+9,true);
+    if(!strncmp(t.text,"__air_atomic_",13))return atomic_builtin(p,t,t.text+13,ATOMIC_C);
+    if(!strncmp(t.text,"__atomic_fetch_",15))return atomic_builtin(p,t,t.text+9,ATOMIC_GNU_FETCH);
+    if(fe_eq(t,"__atomic_load_n"))return atomic_builtin(p,t,"load",ATOMIC_GNU_N);
+    if(fe_eq(t,"__atomic_store_n"))return atomic_builtin(p,t,"store",ATOMIC_GNU_N);
+    if(fe_eq(t,"__atomic_exchange_n"))return atomic_builtin(p,t,"exchange",ATOMIC_GNU_N);
+    if(fe_eq(t,"__atomic_compare_exchange_n"))return atomic_builtin(p,t,"compare_exchange",ATOMIC_GNU_N);
     if(fe_eq(t,"_Generic"))return generic(p,t);
     if(fe_eq(t,"__builtin_air_va_kind")){
         p_expect(p,"(");Type *ty=p_typename(p);p_expect(p,")");

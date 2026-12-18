@@ -81,6 +81,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_atomic COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/atomic-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_gnu_n_atomic COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-n-atomic/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_transparent_union COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/transparent-union-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")

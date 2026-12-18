@@ -26,7 +26,9 @@ static CV cgatomic_fetch_padded(CL *c,Type *t,Type *value_type,CV address,CV val
 }
 static CV catomic_expr(CL *c,const Expr *e){
   const char *name=e->bytes;SrcLoc l=e->loc;
-  CV a[5]={0};size_t n=0;
+  /* The GNU compare-exchange spelling also evaluates a weak flag. The
+     single x86 LOCK CMPXCHG implements the always-strong variation. */
+  CV a[6]={0};size_t n=0;
   for(const Expr *arg=e->a;arg;arg=arg->next)a[n++]=cexpr(c,arg);
   if(!strcmp(name,"thread_fence")||!strcmp(name,"signal_fence"))
     return catomic(c,*name=='t'?C_ATOMIC_THREAD_FENCE:C_ATOMIC_SIGNAL_FENCE,e->type,0,0,0,l);

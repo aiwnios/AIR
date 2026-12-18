@@ -704,6 +704,8 @@ static unsigned feature(PP *p, Tok op, Seq a) {
                            "__builtin_LINE", "__builtin_COLUMN",
                            "__atomic_fetch_add", "__atomic_fetch_sub", "__atomic_fetch_and",
                            "__atomic_fetch_or", "__atomic_fetch_xor",
+                           "__atomic_load_n", "__atomic_store_n", "__atomic_exchange_n",
+                           "__atomic_compare_exchange_n",
                            "__builtin_inff", "__builtin_nanf", "__builtin_isnan", "__builtin_signbit",
                            "__builtin_crealf", "__builtin_creal", "__builtin_creall",
                            "__builtin_cimagf", "__builtin_cimag", "__builtin_cimagl",
