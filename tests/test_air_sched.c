@@ -1058,7 +1058,85 @@ static void test_csr_repeated_operand(void) {
     assert(v[i].a == i - 1 && v[i].b == i - 1);
 }
 
+/* ARG is an ABI capture, not a pure constant. Keep even a late-used
+ * parameter ahead of an independent operation that clobbers its incoming
+ * register. Check both DAG representations and native execution. */
+static void test_argument_capture_before_clobbers(void) {
+  for (unsigned terms = 5; terms <= 35; terms += 30) {
+    enum { CAP = 80 };
+    AirValue original[CAP], v[CAP];
+    uint8_t param_f64[4] = {0};
+    uint32_t hot[1] = {64};
+    unsigned n = 0;
+    for (unsigned i = 0; i < 4; ++i)
+      original[n++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = i};
+    const unsigned rem = n;
+    original[n++] = (AirValue){.op = AIR_UMOD, .type = AIR_U64, .a = 0, .b = 1};
+    const unsigned shifted = n;
+    original[n++] = (AirValue){.op = AIR_SHL, .type = AIR_U64, .a = 0, .b = 1};
+    unsigned fold = rem;
+    for (unsigned i = 0; i < terms; ++i) {
+      unsigned constant = n;
+      original[n++] = (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = i * 7 + 11};
+      original[n] = (AirValue){.op = AIR_XOR, .type = AIR_U64, .a = fold, .b = constant};
+      fold = n++;
+    }
+    original[n] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = fold, .b = shifted};
+    ++n;
+    original[n] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = n - 1, .b = 2};
+    ++n;
+    original[n] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = n - 1, .b = 3};
+    ++n;
+    assert(n <= CAP);
+    AirBlock block = {.end = n, .exit = AIR_RET, .result = n - 1};
+    AirFunction f = {.v = original, .nv = n, .vcap = CAP, .block = &block, .nb = 1,
+                     .bcap = 1, .argc = 4, .param_f64 = param_f64, .is_aot = 1, .block_counts = hot};
+    for (int mode = AIR_SCHED_MODE_FAST; mode <= AIR_SCHED_MODE_EGRAPH; ++mode) {
+      const AirTarget targets[] = {AIR_TARGET_X64_SYSV, AIR_TARGET_X64_WIN64};
+      for (unsigned target = 0; target < sizeof targets / sizeof *targets; ++target) {
+        memcpy(v, original, n * sizeof *v);
+        AirBlock copy = block;
+        AirFunction scheduled = f;
+        scheduled.v = v;
+        scheduled.block = &copy;
+        AirSchedStats stats;
+        assert(air_valid(&scheduled));
+        assert(air_schedule(&scheduled, NULL, targets[target], (AirSchedMode)mode, &stats));
+        assert(air_valid(&scheduled));
+        unsigned captures = 0, clobbers = 0;
+        for (unsigned i = 0; i < scheduled.nv; ++i) {
+          if (v[i].op == AIR_ARG) {
+            assert(v[i].imm < 4 && !clobbers);
+            captures |= 1u << v[i].imm;
+          }
+          if (v[i].op == AIR_UMOD || v[i].op == AIR_SHL)
+            ++clobbers;
+        }
+        assert(captures == 0xf && clobbers == 2);
+        if (mode == AIR_SCHED_MODE_FULL)
+          assert(terms == 5 ? stats.apter64_regions == 1 : stats.csr_regions == 1);
+      }
+#if defined(__linux__) && defined(__x86_64__)
+      size_t size = 0;
+      uint64_t (*fn)(uint64_t, uint64_t, uint64_t, uint64_t) =
+          compile_x64_exec(&f, (AirSchedMode)mode, &size, NULL);
+      for (uint64_t rhs = 1; rhs <= 63; ++rhs) {
+        uint64_t lhs = rhs * UINT64_C(0x10203040506) + (rhs & 3);
+        uint64_t keep_rdx = UINT64_C(0xfe913068fe0a00cd) ^ rhs;
+        uint64_t keep_rcx = UINT64_C(0x1378c23eb1445afe) + rhs;
+        uint64_t expected = lhs % rhs;
+        for (unsigned i = 0; i < terms; ++i) expected ^= i * 7 + 11;
+        expected += (lhs << rhs) + keep_rdx + keep_rcx;
+        assert(fn(lhs, rhs, keep_rdx, keep_rcx) == expected);
+      }
+      assert(munmap((void *)fn, size) == 0);
+#endif
+    }
+  }
+}
+
 int main(void) {
+  test_argument_capture_before_clobbers();
   test_apter64_repeated_operand();
   test_csr_repeated_operand();
   test_pressure_reduction_and_parity();
