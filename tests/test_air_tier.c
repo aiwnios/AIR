@@ -17,6 +17,13 @@
 #  include <unistd.h>
 #endif
 
+#define TEST_CAST_FN(dst, src)                                                 \
+  do {                                                                         \
+    void *ptr_ = (src);                                                        \
+    assert(sizeof(dst) == sizeof ptr_);                                        \
+    memcpy(&(dst), &ptr_, sizeof(dst));                                        \
+  } while (0)
+
 typedef struct {
   void *ptr;
   size_t size;
@@ -35,6 +42,8 @@ typedef struct {
   AirTierPromoteStats promote_stats[8];
   unsigned reloc_attempts;
   int force_veneer_retry;
+  int fail_alloc_after;
+  size_t last_alloc_align;
   AirTarget target;
   int live_exec;
 } TestHostState;
@@ -51,8 +60,10 @@ static size_t round_up_page(size_t sz) {
 
 static void *test_alloc_code(void *ctx, size_t size, size_t align,
                              uint8_t **rw_out, void **exec_out) {
-  (void)align;
   TestHostState *st = (TestHostState *)ctx;
+  st->last_alloc_align = align;
+  if (st->fail_alloc_after > 0 && (int)st->alloc_count >= st->fail_alloc_after)
+    return NULL;
   TestAllocHandle *h = (TestAllocHandle *)calloc(1, sizeof *h);
   assert(h != NULL);
 #if defined(__linux__)
@@ -70,8 +81,9 @@ static void *test_alloc_code(void *ctx, size_t size, size_t align,
     return h;
   }
 #endif
+  size_t req_align = align > 16u ? align : 16u;
   void *buf = NULL;
-  assert(posix_memalign(&buf, 16, size ? size : 16) == 0);
+  assert(posix_memalign(&buf, req_align, size ? size : 16) == 0);
   memset(buf, 0, size ? size : 16);
   h->ptr = buf;
   h->size = size;
@@ -200,17 +212,20 @@ static void test_function_clone_and_free(void) {
   assert(dst.switches != src.switches && dst.switch_cases != src.switch_cases);
   assert(dst.vars != src.vars && dst.calls != src.calls && dst.call_args != src.call_args);
   assert(dst.asms != src.asms && dst.param_f64 != src.param_f64);
+  assert(dst.asms[0].bytes != src.asms[0].bytes);
   assert(dst.param_stack != src.param_stack);
   assert(dst.block_counts == NULL && dst.branch_prob == NULL && dst.x64_opt_stats == NULL);
 
   v[1].imm = 777;
   sc[0].key = 999;
   vars[0].uses = 888;
+  raw_bytes[0] = 0xcc;
   pf64[0] = 1;
   pstack[0].size = 64;
   assert(dst.v[1].imm == 9);
   assert(dst.switch_cases[0].key == 1);
   assert(dst.vars[0].uses == 2);
+  assert(dst.asms[0].bytes[0] == 0x90);
   assert(dst.param_f64[0] == 0);
   assert(dst.param_stack[0].size == 16);
 
@@ -335,7 +350,8 @@ static void test_live_exact_arg_preservation(void) {
 
   typedef int64_t (*Fn12I)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                            double, double, double, double, double, double);
-  Fn12I fn = (Fn12I)air_tier_entry_code(te);
+  Fn12I fn;
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
   for (int call = 1; call <= 12; call++) {
     int64_t g0 = 10 + call, g1 = -20 + call, g2 = 30 + call,
             g3 = 40 + call, g4 = -50 + call, g5 = 60 + call;
@@ -365,7 +381,8 @@ static void test_live_exact_arg_preservation(void) {
 
   typedef double (*Fn12F)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                           double, double, double, double, double, double);
-  Fn12F fnf = (Fn12F)air_tier_entry_code(te);
+  Fn12F fnf;
+  TEST_CAST_FN(fnf, air_tier_entry_code(te));
   for (int call = 1; call <= 12; call++) {
     int64_t g0 = 3 + call, g1 = 7 + call, g2 = -11 + call,
             g3 = 13 + call, g4 = 17 + call, g5 = -19 + call;
@@ -414,7 +431,8 @@ static void test_live_exact_arg_preservation(void) {
   assert(te != NULL);
   typedef int64_t (*Fn8I)(int64_t, int64_t, int64_t, int64_t,
                           int64_t, int64_t, int64_t, int64_t);
-  Fn8I fn8 = (Fn8I)air_tier_entry_code(te);
+  Fn8I fn8;
+  TEST_CAST_FN(fn8, air_tier_entry_code(te));
   for (int call = 1; call <= 8; call++) {
     int64_t got = fn8(call, 2, 3, 4, 5, 6, 100 + call, 200 + call);
     int64_t exp = call + 2*2 + 3*3 + 4*4 + 5*5 + 6*6 + (100 + call)*7 + (200 + call)*8;
@@ -500,7 +518,8 @@ static void test_live_loop_and_pgo(void) {
   assert(te != NULL);
 
   typedef int64_t (*LoopFn)(int64_t, int64_t);
-  LoopFn fn = (LoopFn)air_tier_entry_code(te);
+  LoopFn fn;
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
   for (int call = 1; call <= 10; call++) {
     int64_t n = 15 + call, k = 7;
     int64_t exp = 0;
@@ -602,9 +621,14 @@ static int test_patch_relocs_veneer(void *ctx, uint8_t *base_rw, const void *exe
 
 static void test_live_blobs_and_veneer_retry(void) {
   static const uint64_t magic_const = 0x1122334455ULL;
+  typedef int64_t (*Helper2Fn)(int64_t, int64_t);
+  Helper2Fn helper_ptr = external_callee_helper;
+  void *helper_user = NULL;
+  assert(sizeof helper_user == sizeof helper_ptr);
+  memcpy(&helper_user, &helper_ptr, sizeof helper_user);
   AirTierDataBlob blobs[2] = {
     {.kind = 1, .len = sizeof magic_const, .align = 8, .bytes = (const uint8_t *)&magic_const},
-    {.kind = 2, .len = 0, .align = 0, .bytes = NULL, .user = (void *)(uintptr_t)external_callee_helper},
+    {.kind = 2, .len = 0, .align = 0, .bytes = NULL, .user = helper_user},
   };
   AirValue v[6] = {
     {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
@@ -645,7 +669,8 @@ static void test_live_blobs_and_veneer_retry(void) {
   assert(st.reloc_attempts == 2);
 
   typedef int64_t (*Fn2)(int64_t, int64_t);
-  Fn2 fn = (Fn2)air_tier_entry_code(te);
+  Fn2 fn;
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
   for (int i = 1; i <= 8; i++) {
     assert(fn(i, i + 3) == external_callee_helper(i, i + 3) + (int64_t)magic_const);
   }
@@ -706,7 +731,8 @@ static void test_live_hooks_direct_patch_and_skip_t1(void) {
   assert(air_tier_entry_code(te) == air_tier_entry_stub(te));
 
   typedef int64_t (*Fn1)(int64_t);
-  Fn1 stub_fn = (Fn1)air_tier_entry_stub(te);
+  Fn1 stub_fn;
+  TEST_CAST_FN(stub_fn, air_tier_entry_stub(te));
   assert(stub_fn(5) == 15);
   assert(stub_fn(5) == 15); /* Triggers T0 -> T1! */
   assert(air_tier_entry_level(te) == 1);
@@ -720,7 +746,9 @@ static void test_live_hooks_direct_patch_and_skip_t1(void) {
   assert(direct_t2 != air_tier_entry_stub(te));
   assert(direct_t2 == air_tier_entry_target(te));
   assert(slot == direct_t2);
-  assert(((Fn1)direct_t2)(5) == 15);
+  Fn1 direct_fn;
+  TEST_CAST_FN(direct_fn, direct_t2);
+  assert(direct_fn(5) == 15);
   assert(stub_fn(5) == 15);
   air_tier_entry_free(te);
   assert(st.alloc_count == st.free_count);
@@ -736,7 +764,7 @@ static void test_live_hooks_direct_patch_and_skip_t1(void) {
   };
   te = air_tier_compile(host_air_target(), &f, NULL, 0, &skip_cfg, &host, NULL);
   assert(te != NULL);
-  stub_fn = (Fn1)air_tier_entry_code(te);
+  TEST_CAST_FN(stub_fn, air_tier_entry_code(te));
   assert(stub_fn(7) == 17);
   assert(air_tier_entry_level(te) == 0);
   assert(stub_fn(7) == 17);
@@ -757,7 +785,8 @@ static void *hammer_worker(void *arg) {
   ThreadHammerArg *ha = (ThreadHammerArg *)arg;
   typedef int64_t (*Fn12I)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                            double, double, double, double, double, double);
-  Fn12I fn = (Fn12I)air_tier_entry_stub(ha->te);
+  Fn12I fn;
+  TEST_CAST_FN(fn, air_tier_entry_stub(ha->te));
   for (int i = 0; i < ha->iters; i++) {
     int64_t base = (int64_t)ha->tid * 100 + i;
     int64_t g0 = base, g1 = base + 1, g2 = base - 2,
@@ -816,12 +845,13 @@ static int test_cross_inspect_relocs(void *ctx, uint8_t *base_rw, const void *ex
                                      AirTierDataBlob *blobs, size_t nblobs,
                                      size_t *extra_veneer_bytes, int *need_retry_out) {
   TestHostState *st = (TestHostState *)ctx;
-  (void)exec;
   st->reloc_attempts++;
   assert((veneer_off & 15u) == 0);
-  assert((data_off & 15u) == 0);
+  assert((data_off & 31u) == 0);
+  assert((((uintptr_t)exec + data_off) & 31u) == 0);
   assert(nblobs >= 1 && nrelocs >= 1);
   assert(blobs[0].off == 0 && blobs[0].len == 8);
+  assert((((uintptr_t)exec + data_off + blobs[0].off) & 31u) == 0);
 
   if (st->force_veneer_retry && (data_off - veneer_off) < 32) {
     *extra_veneer_bytes = 32;
@@ -860,9 +890,9 @@ static void test_cross_target_all_five(void) {
 
   for (size_t ti = 0; ti < 5; ti++) {
     AirTarget tgt = targets[ti];
-    /* Loop + AIR_DATA_ADDR + AirVar function compiled across T0 -> T1 -> T2 */
+    /* Loop + AIR_DATA_ADDR (align=32) + AirVar function compiled across T0 -> T1 -> T2 */
     AirTierDataBlob blobs[1] = {
-      {.kind = 1, .len = sizeof magic, .align = 8, .bytes = (const uint8_t *)&magic},
+      {.kind = 1, .len = sizeof magic, .align = 32, .bytes = (const uint8_t *)&magic},
     };
     AirValue v[32];
     unsigned nv = 0;
@@ -922,6 +952,7 @@ static void test_cross_target_all_five(void) {
     AirCompileError err = {0};
     AirTierEntry *te = air_tier_compile(tgt, &f, blobs, 1, &cfg, &host, &err);
     assert(te != NULL);
+    assert(st.last_alloc_align >= 32u);
     assert(air_tier_entry_level(te) == 0);
     assert(air_tier_entry_stub(te) != NULL);
     assert(air_tier_entry_target(te) != air_tier_entry_stub(te));
@@ -954,6 +985,76 @@ static void test_cross_target_all_five(void) {
   }
 }
 
+static void test_failed_promotion_active_tier(void) {
+  AirValue v[3] = {
+    {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 41},
+    {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 1},
+  };
+  AirBlock blk[1] = {{.start = 0, .end = 3, .exit = AIR_RET, .result = 2}};
+  uint8_t pf64[1] = {0};
+  AirFunction f = {
+    .v = v, .nv = 3, .vcap = 3,
+    .block = blk, .nb = 1, .bcap = 1,
+    .param_f64 = pf64, .argc = 1, .param_cap = 1,
+  };
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv) || defined(__s390x__))
+  AirTarget tgt = host_air_target();
+  int live = 1;
+#else
+  AirTarget tgt = AIR_TARGET_X64_SYSV;
+  int live = 0;
+#endif
+
+  /* 1. T0 -> T1 alloc_code fails: active tier remains 0, air_tier_promote returns 0 */
+  TestHostState st = {.target = tgt, .live_exec = live, .fail_alloc_after = 1};
+  AirTierHost host = {
+    .ctx = &st,
+    .alloc_code = test_alloc_code,
+    .free_code = test_free_code,
+    .flush_code = test_flush_code,
+    .on_promote = test_on_promote,
+  };
+  AirTierConfig cfg = {.t0_threshold = 2, .t1_threshold = 2, .name = "fail_t1"};
+  AirTierEntry *te = air_tier_compile(tgt, &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+  assert(air_tier_entry_level(te) == 0);
+  assert(air_tier_promote(te, 1) == 0);
+  assert(air_tier_entry_level(te) == 0);
+  assert(air_tier_promote(te, 2) == 0);
+  assert(air_tier_entry_level(te) == 0);
+  assert(st.promote_count == 0);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv) || defined(__s390x__))
+  typedef int64_t (*Fn1)(int64_t);
+  Fn1 fn;
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
+  assert(fn(1) == 42);
+#endif
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  /* 2. T0 -> T1 succeeds, T1 -> T2 fails: active tier remains 1, air_tier_promote(te, 2) returns 0 */
+  memset(&st, 0, sizeof st);
+  st.target = tgt;
+  st.live_exec = live;
+  st.fail_alloc_after = 2;
+  cfg.name = "fail_t2";
+  te = air_tier_compile(tgt, &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+  assert(air_tier_promote(te, 1) == 1);
+  assert(air_tier_entry_level(te) == 1);
+  assert(air_tier_promote(te, 2) == 0);
+  assert(air_tier_entry_level(te) == 1);
+  assert(st.promote_count == 1);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv) || defined(__s390x__))
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
+  assert(fn(2) == 43);
+#endif
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+}
+
 int main(void) {
   test_tier_supported_targets();
   test_function_clone_and_free();
@@ -965,6 +1066,7 @@ int main(void) {
   test_live_multithread_concurrent_hammer();
 #endif
   test_cross_target_all_five();
+  test_failed_promotion_active_tier();
   printf("test_air_tier: all checks passed.\n");
   return 0;
 }

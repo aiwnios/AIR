@@ -13,6 +13,7 @@ struct AirTierEntry {
   int32_t counter;              /* Tier-0 -> Tier-1 countdown. */
   int32_t t1_counter;           /* Tier-1 -> Tier-2 countdown. */
   int32_t state;                /* AIR_TIER_STATE_* (atomic CAS). */
+  uint8_t active_tier;          /* Actual published tier (0, 1, or 2; atomic). */
   uint32_t t0_calls;            /* Initial T0 threshold (used for PGO entry count). */
   uint32_t t1_calls;            /* Initial T1 threshold (used for PGO entry count). */
   AirTarget target_arch;
@@ -109,7 +110,11 @@ void air_function_free(AirFunction *f) {
   free(f->vars);
   free(f->calls);
   free(f->call_args);
-  free(f->asms);
+  if (f->asms) {
+    for (unsigned i = 0; i < f->nasms; i++)
+      free((void *)f->asms[i].bytes);
+    free(f->asms);
+  }
   free(f->param_f64);
   free((void *)f->param_stack);
   memset(f, 0, sizeof *f);
@@ -206,7 +211,21 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
     else {
       dst->asms = (AirRawAsm *)tier_dup_mem(src->asms, (size_t)src->nasms * sizeof *src->asms);
       dst->asmcap = src->nasms;
-      ok &= dst->asms != NULL;
+      if (!dst->asms) {
+        ok = 0;
+      } else {
+        /* Clear bytes first so partial-OOM cleanup via air_function_free never
+         * frees caller-owned pointers. */
+        for (unsigned i = 0; i < src->nasms; i++) dst->asms[i].bytes = NULL;
+        for (unsigned i = 0; i < src->nasms; i++) {
+          if (src->asms[i].len) {
+            if (!src->asms[i].bytes) { ok = 0; break; }
+            uint8_t *copy = (uint8_t *)tier_dup_mem(src->asms[i].bytes, src->asms[i].len);
+            if (!copy) { ok = 0; break; }
+            dst->asms[i].bytes = copy;
+          }
+        }
+      }
     }
   }
   if (ok && src->argc) {
@@ -278,13 +297,21 @@ static int tier_emit_stub_s390x(uint8_t *dst, size_t max_len, AirTierEntry *te) 
 static int tier_emit_prefix_x64(uint8_t *dst, size_t prefix_off, size_t max_len,
                                 size_t slow_off, int32_t *counter_ptr) {
   X64Stream s = {.bytes = dst + prefix_off, .cap = (unsigned)max_len};
+  /* Clamp negative values just like the RISC/s390x prefixes: if the counter is
+   * already <= 0, skip the decrement so concurrent callers while compiling
+   * cannot wrap INT32_MIN back to positive. */
   x64_imm(&s, 11, (uint64_t)(uintptr_t)counter_ptr);
+  x64_alu_mem_imm32(&s, 7 /* cmp */, 11, 0, 0, 4);
+  unsigned jle_pre = x64_jcc_rel32(&s, 0xe /* jle */);
   x64_alu_mem_imm32(&s, 5 /* sub */, 11, 0, 1, 4);
-  unsigned jle_site = x64_jcc_rel32(&s, 0xe /* jle */);
+  unsigned jle_post = x64_jcc_rel32(&s, 0xe /* jle */);
   if (s.failed || s.len > max_len) return 0;
-  int64_t disp = (int64_t)slow_off - (int64_t)(prefix_off + jle_site + 4);
-  if (disp < INT32_MIN || disp > INT32_MAX) return 0;
-  tier_write_le32(dst + prefix_off + jle_site, (int32_t)disp);
+  int64_t d1 = (int64_t)slow_off - (int64_t)(prefix_off + jle_pre + 4);
+  int64_t d2 = (int64_t)slow_off - (int64_t)(prefix_off + jle_post + 4);
+  if (d1 < INT32_MIN || d1 > INT32_MAX || d2 < INT32_MIN || d2 > INT32_MAX)
+    return 0;
+  tier_write_le32(dst + prefix_off + jle_pre, (int32_t)d1);
+  tier_write_le32(dst + prefix_off + jle_post, (int32_t)d2);
   while (s.len < max_len) x64_nop(&s);
   return !s.failed;
 }
@@ -515,12 +542,15 @@ static int tier_patch_internal_reloc(AirTarget target, uint8_t *base_rw,
                                      size_t code_off, size_t data_off,
                                      const AirReloc *r, const AirTierDataBlob *blobs,
                                      size_t nblobs) {
+  /* Raw inline-asm relocations and explicit short-symbol relocations do not
+   * index the data blob table and are delegated to host->patch_relocs. */
+  if (r->kind == AIR_RELOC_RAW || r->kind == AIR_RELOC_X64_SHORT_CALL ||
+      r->kind == AIR_RELOC_X64_SHORT_ADDR)
+    return 0;
+
   if (r->id >= nblobs) return -1;
   const AirTierDataBlob *b = &blobs[r->id];
-  /* Pure external/veneer targets (len == 0 && bytes == NULL) and explicit short
-   * call/addr symbols belong to host->patch_relocs. */
-  if (r->kind == AIR_RELOC_X64_SHORT_CALL || r->kind == AIR_RELOC_X64_SHORT_ADDR)
-    return 0;
+  /* Pure external/veneer targets (len == 0 && bytes == NULL) belong to host->patch_relocs. */
   if (!b->bytes && !b->len)
     return 0;
 
@@ -587,6 +617,7 @@ static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
   }
 
   size_t cur = 0;
+  size_t max_align = 16u;
   for (size_t i = 0; i < te->nblobs; i++) {
     if (!work_blobs[i].len && !work_blobs[i].bytes) {
       work_blobs[i].off = 0;
@@ -594,6 +625,13 @@ static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
     }
     size_t align = work_blobs[i].align ? work_blobs[i].align : 8u;
     if (te->target_arch == AIR_TARGET_S390X && align < 2u) align = 2u;
+    /* Normalize non-power-of-two alignments to a power of two for bitwise align. */
+    if (align & (align - 1u)) {
+      size_t p = 1u;
+      while (p < align && p <= (SIZE_MAX >> 1)) p <<= 1;
+      align = p;
+    }
+    if (align > max_align) max_align = align;
     cur = tier_align_up(cur, align);
     work_blobs[i].off = cur;
     cur += work_blobs[i].len;
@@ -601,7 +639,7 @@ static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
   size_t data_total = tier_align_up(cur, 16);
   size_t veneer_off = counter_ptr ? tier_align_up(slow_off + slow_len, 16)
                                   : tier_align_up(code_off + code->size, 16);
-  size_t data_off = veneer_off;
+  size_t data_off = tier_align_up(veneer_off, max_align);
 
   void *handle = NULL;
   uint8_t *base_rw = NULL;
@@ -611,7 +649,7 @@ static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
   for (int attempt = 0; attempt < 2; attempt++) {
     total = data_off + data_total;
     if (!total) total = 16;
-    handle = te->host.alloc_code(te->host.ctx, total, 16, &base_rw, &exec);
+    handle = te->host.alloc_code(te->host.ctx, total, max_align, &base_rw, &exec);
     if (!handle || !base_rw || !exec) {
       if (handle) te->host.free_code(te->host.ctx, handle);
       free(work_blobs);
@@ -686,7 +724,7 @@ static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
       if (!ok_rel) {
         te->host.free_code(te->host.ctx, handle);
         if (need_retry && attempt == 0 && extra_veneer > 0) {
-          data_off = tier_align_up(veneer_off + extra_veneer, 16);
+          data_off = tier_align_up(veneer_off + extra_veneer, max_align);
           continue;
         }
         free(work_blobs);
@@ -840,7 +878,10 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
   void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
   void *fallback = t1 ? t1 : te->tier0_code;
   void *final_target = published ? published : fallback;
-  if (published) __atomic_store_n(&te->tier2_code, published, __ATOMIC_RELEASE);
+  if (published) {
+    __atomic_store_n(&te->tier2_code, published, __ATOMIC_RELEASE);
+    __atomic_store_n(&te->active_tier, 2, __ATOMIC_RELEASE);
+  }
   tier_publish_target(te, final_target, AIR_TIER_STATE_T2);
 
   if (published && te->host.on_promote)
@@ -917,6 +958,7 @@ static void *tier_promote_t1(AirTierEntry *te) {
 
   if (published) {
     __atomic_store_n(&te->tier1_code, raw_t1, __ATOMIC_RELEASE);
+    __atomic_store_n(&te->active_tier, 1, __ATOMIC_RELEASE);
     tier_publish_target(te, published, AIR_TIER_STATE_T1);
     if (te->host.on_promote)
       te->host.on_promote(te->host.ctx, te->name ? te->name : "",
@@ -1057,6 +1099,7 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
   AirTierArchSizes sz = tier_arch_sizes(target);
   te->entry_stub = (uint8_t *)t0_prefix - sz.stub_bytes;
   te->tier0_code = raw_t0;
+  __atomic_store_n(&te->active_tier, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&te->target, t0_prefix, __ATOMIC_RELEASE);
   __atomic_store_n(&te->state, AIR_TIER_STATE_T0, __ATOMIC_RELEASE);
   if (te->direct_patch && te->dispatch_slot)
@@ -1067,7 +1110,7 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
 void *air_tier_entry_code(const AirTierEntry *te) {
   if (!te) return NULL;
   if (te->direct_patch &&
-      __atomic_load_n(&te->state, __ATOMIC_ACQUIRE) == AIR_TIER_STATE_T2) {
+      __atomic_load_n(&te->active_tier, __ATOMIC_ACQUIRE) == 2) {
     void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
     if (t2) return t2;
   }
@@ -1084,10 +1127,7 @@ void *air_tier_entry_target(const AirTierEntry *te) {
 
 uint8_t air_tier_entry_level(const AirTierEntry *te) {
   if (!te) return 0;
-  int32_t st = __atomic_load_n(&te->state, __ATOMIC_ACQUIRE);
-  if (st >= AIR_TIER_STATE_T2) return 2;
-  if (st >= AIR_TIER_STATE_T1) return 1;
-  return 0;
+  return __atomic_load_n(&te->active_tier, __ATOMIC_ACQUIRE);
 }
 
 uint8_t air_tier_entry_state(const AirTierEntry *te) {
