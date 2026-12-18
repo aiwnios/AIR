@@ -1562,14 +1562,17 @@ static int risc_float_value(RiscLayout *l, unsigned id) {
     }
     return 0;
   case AIR_VSET:
-    if (!single && l->a->var_reg && v->imm < l->f->nvars && l->a->var_reg[v->imm] >= 0 &&
+    if (l->a->var_reg && v->imm < l->f->nvars && l->a->var_reg[v->imm] >= 0 &&
         l->f->vars[v->imm].type == AIR_F64) {
       unsigned vreg = (unsigned)l->a->var_reg[v->imm];
-      if (l->f->v[v->a].type == AIR_F64) {
+      AirType srcty = l->f->v[v->a].type;
+      if (srcty == AIR_F64) {
         unsigned src = risc_float_operand(l, v->a, vreg);
         risc_fmov(s, vreg, src);
       } else {
-        risc_fp(s, AIR_BITCAST_I2F, vreg, risc_operand(l, v->a, l->t0), 0);
+        /* AIR_F32 operands reside in the low 32 bits of a GPR; bitcast by source width
+         * so we never fall through to the spilled stack-slot path when var_reg >= 0. */
+        risc_fp_width(s, AIR_BITCAST_I2F, vreg, risc_operand(l, v->a, l->t0), 0, srcty == AIR_F32);
       }
       return 1;
     }

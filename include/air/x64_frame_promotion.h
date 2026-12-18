@@ -16,7 +16,7 @@ static int x64_frame_slot(const AirFunction *f, int64_t off) {
  * It only ranks already-safe candidates; nothing relies on its precision. */
 static uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
                                   unsigned *weights) {
-  if (f->frame_size < 8 || f->extra_frame || f->nasms || f->npins || f->bc_fail_fn || !f->nb || f->nb > X64_FRAME_BLOCKS ||
+  if (f->has_setjmp || f->frame_size < 8 || f->extra_frame || f->nasms || f->npins || f->bc_fail_fn || !f->nb || f->nb > X64_FRAME_BLOCKS ||
       f->nv > X64_FRAME_VALUES || f->nswitches || f->is_vararg) return 0;
   int loop = 0;
   for (unsigned k = 0; k < f->nb; k++) {

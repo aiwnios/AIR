@@ -92,9 +92,11 @@ static inline void risc_imm(AirRiscCode *s, unsigned d, uint64_t val) {
   if (val) {
     unsigned tz = risc_ctz64(val);
     if (tz >= 12) {
-      int64_t sbase = sval >> tz;
+      uint64_t ubase = val >> tz;
+      if (val >> 63) ubase |= ~UINT64_C(0) << (64u - tz);
+      int64_t sbase = (int64_t)ubase;
       if (sbase >= -2147483648LL && sbase <= 2147481599LL) {
-        risc_imm(s, d, (uint64_t)sbase);
+        risc_imm(s, d, ubase);
         risc_word(s, rv_i(0x1013, d, d, tz));
         return;
       }
