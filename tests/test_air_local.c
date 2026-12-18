@@ -7,6 +7,7 @@
 #include <string.h>
 #if defined(__linux__) && defined(__x86_64__)
 #include <sys/mman.h>
+#include "air/air.h"
 #include "air/x64_layout.h"
 #else
 #include "air/block_ir.h"
@@ -1262,6 +1263,259 @@ static void fp_constant_folding_and_pow2_recip(void) {
 #endif
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+static double sysv_clobber_xmm_helper(double x) {
+  /* Clobber all SysV caller-saved XMMs (xmm0..xmm15) before returning x + 0.5. */
+  double res = x + 0.5;
+  __asm__ volatile(
+    "pxor %%xmm1, %%xmm1\n\t" "pxor %%xmm2, %%xmm2\n\t"
+    "pxor %%xmm3, %%xmm3\n\t" "pxor %%xmm4, %%xmm4\n\t"
+    "pxor %%xmm5, %%xmm5\n\t" "pxor %%xmm6, %%xmm6\n\t"
+    "pxor %%xmm7, %%xmm7\n\t" "pxor %%xmm8, %%xmm8\n\t"
+    "pxor %%xmm9, %%xmm9\n\t" "pxor %%xmm10, %%xmm10\n\t"
+    "pxor %%xmm11, %%xmm11\n\t" "pxor %%xmm12, %%xmm12\n\t"
+    "pxor %%xmm13, %%xmm13\n\t" "pxor %%xmm14, %%xmm14\n\t"
+    "pxor %%xmm15, %%xmm15\n\t"
+    : "+x"(res)
+    :
+    : "xmm1","xmm2","xmm3","xmm4","xmm5","xmm6","xmm7",
+      "xmm8","xmm9","xmm10","xmm11","xmm12","xmm13","xmm14","xmm15");
+  return res;
+}
+
+static double __attribute__((ms_abi)) win64_clobber_volatile_xmm(double x) {
+  /* Clobber Win64 volatile XMMs (xmm0..xmm5) while respecting callee-saved xmm6..15. */
+  double res = x + 0.25;
+  __asm__ volatile(
+    "pxor %%xmm1, %%xmm1\n\t" "pxor %%xmm2, %%xmm2\n\t"
+    "pxor %%xmm3, %%xmm3\n\t" "pxor %%xmm4, %%xmm4\n\t"
+    "pxor %%xmm5, %%xmm5\n\t"
+    : "+x"(res)
+    :
+    : "xmm1","xmm2","xmm3","xmm4","xmm5");
+  return res;
+}
+
+static void x64_f64_var_promotion(void) {
+  /* 1. Call-free SysV F64 loop accumulator: promotes both F64 AirVars to XMM regs. */
+  {
+    uint8_t pf[2] = {0, 1};
+    AirVar vars[3] = {
+      {.type = AIR_I64, .uses = 4},
+      {.type = AIR_F64, .uses = 4},
+      {.type = AIR_F64, .uses = 4},
+    };
+    AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_I64, .a = 0, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_F64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_F64, .a = 2, .imm = 1},
+      {.op = AIR_ARG, .type = AIR_F64, .imm = 1},
+      {.op = AIR_VSET, .type = AIR_F64, .a = 4, .imm = 2},
+      /* B1: header */
+      {.op = AIR_VGET, .type = AIR_I64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+      {.op = AIR_ICMP, .type = AIR_BOOL, .a = 6, .b = 7, .aux = AIR_CC_SLE},
+      /* B2: body */
+      {.op = AIR_VGET, .type = AIR_F64, .imm = 1},
+      {.op = AIR_VGET, .type = AIR_F64, .imm = 2},
+      {.op = AIR_FADD, .type = AIR_F64, .a = 9, .b = 10},
+      {.op = AIR_VSET, .type = AIR_F64, .a = 11, .imm = 1},
+      {.op = AIR_VGET, .type = AIR_I64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_I64, .imm = 1},
+      {.op = AIR_SUB, .type = AIR_I64, .a = 13, .b = 14},
+      {.op = AIR_VSET, .type = AIR_I64, .a = 15, .imm = 0},
+      /* B3: ret */
+      {.op = AIR_VGET, .type = AIR_F64, .imm = 1},
+    };
+    AirBlock b[] = {
+      BLOCK(0, 6, AIR_NEXT, 0, 0),
+      BLOCK(6, 9, AIR_JNZ, 8, 3),
+      BLOCK(9, 17, AIR_JMP, 0, 1),
+      BLOCK(17, 18, AIR_RET, 17, 0),
+    };
+    AirFunction f = {
+      .v = v, .nv = ARRAY_SIZE(v), .block = b, .nb = ARRAY_SIZE(b),
+      .vars = vars, .nvars = 3, .param_f64 = pf, .argc = 2, .ret_f64 = 1,
+    };
+    assert(air_valid(&f));
+    AirAllocation a = {0};
+    X64Layout L = {0};
+    X64Stream s = {0};
+    AirOffsets off = {0};
+    assert(air_optimize(&f, &a));
+    assert(x64_allocate(&f, &a, &L));
+    assert(a.var_reg[1] >= 4 && a.var_reg[1] <= 13);
+    assert(a.var_reg[2] >= 4 && a.var_reg[2] <= 13);
+    assert(a.var_reg[1] != a.var_reg[2]);
+    assert(a.var_slots == 0);
+    assert(x64_generate_mode(&f, &a, &L, &off, &s, 0) && !s.failed);
+
+    void *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(mem != MAP_FAILED);
+    memcpy(mem, s.bytes, s.len);
+    assert(mprotect(mem, 4096, PROT_READ | PROT_EXEC) == 0);
+    double (*fn)(int64_t, double) = (double (*)(int64_t, double))mem;
+    assert(fn(0, 0.25) == 0.0);
+    assert(fn(1000, 0.25) == 250.0);
+    assert(fn(4096, 1.5) == 6144.0);
+    assert(munmap(mem, 4096) == 0);
+
+    /* Guard checks: has_setjmp, x64_no_sse, and nasms must suppress XMM promotion. */
+    free(L.arg_is_reg); free(L.arg_loc);
+    AirFunction fg = f;
+    fg.has_setjmp = 1;
+    assert(x64_allocate(&fg, &a, &L));
+    assert(a.var_reg[1] == -1 && a.var_reg[2] == -1);
+    free(L.arg_is_reg); free(L.arg_loc);
+    fg = f; fg.x64_no_sse = 1;
+    assert(x64_allocate(&fg, &a, &L));
+    assert(a.var_reg[1] == -1 && a.var_reg[2] == -1);
+    free(L.arg_is_reg); free(L.arg_loc);
+    AirRawAsm dummy_asm = {0};
+    fg = f; fg.asms = &dummy_asm; fg.nasms = 1;
+    assert(x64_allocate(&fg, &a, &L));
+    assert(a.var_reg[1] == -1 && a.var_reg[2] == -1);
+
+    free(s.bytes); free(a.last); free(a.reg); free(a.spill);
+    free(a.var_reg); free(a.var_slot);
+    free(L.arg_is_reg); free(L.arg_loc);
+    free(off.value); free(off.end); free(off.block);
+    free(off.blob_refs); free(off.laddr_refs);
+  }
+
+  /* 2. Incoming FP arg reservation: with 6 FP args (xmm0..xmm5), promoted F64
+   * AirVar must skip xmm0..xmm5 and pick xmm6..xmm13. */
+  {
+    uint8_t pf[6] = {1, 1, 1, 1, 1, 1};
+    AirVar vars[1] = {{.type = AIR_F64, .uses = 4}};
+    AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_F64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_F64, .imm = 4},
+      {.op = AIR_ARG, .type = AIR_F64, .imm = 5},
+      {.op = AIR_FADD, .type = AIR_F64, .a = 0, .b = 1},
+      {.op = AIR_FADD, .type = AIR_F64, .a = 3, .b = 2},
+      {.op = AIR_VSET, .type = AIR_F64, .a = 4, .imm = 0},
+      {.op = AIR_VGET, .type = AIR_F64, .imm = 0},
+    };
+    AirBlock b[] = {
+      BLOCK(0, 6, AIR_NEXT, 0, 0),
+      BLOCK(6, 7, AIR_RET, 6, 0),
+    };
+    AirFunction f = {
+      .v = v, .nv = ARRAY_SIZE(v), .block = b, .nb = ARRAY_SIZE(b),
+      .vars = vars, .nvars = 1, .param_f64 = pf, .argc = 6, .ret_f64 = 1,
+    };
+    AirAllocation a = {0};
+    X64Layout L = {0};
+    assert(air_optimize(&f, &a));
+    assert(x64_allocate(&f, &a, &L));
+    assert(a.var_reg[0] >= 6 && a.var_reg[0] <= 13);
+    free(a.last); free(a.reg); free(a.spill); free(a.var_reg); free(a.var_slot);
+    free(L.arg_is_reg); free(L.arg_loc);
+  }
+
+  /* 3. Call-crossing SysV vs Win64 F64 loop accumulator:
+   * - SysV must NOT promote F64 AirVar across calls (var_reg == -1), surviving
+   *   a callee that clobbers all XMM0..XMM15.
+   * - Win64 DOES promote F64 AirVar to callee-saved XMM6..XMM15 (emitting 16B
+   *   movdqu save/restore in prologue/epilogue) and executes live under ms_abi! */
+  {
+    uint8_t pf[2] = {0, 1};
+    AirVar vars[3] = {
+      {.type = AIR_I64, .uses = 4},
+      {.type = AIR_F64, .uses = 6},
+      {.type = AIR_F64, .uses = 4},
+    };
+    AirCall calls[1] = {{.arg_start = 0, .nargs = 1, .ret_f64 = 1}};
+    AirCallArg cargs[1] = {{.val = 10, .is_f64 = 1}};
+    AirValue v[] = {
+      /* B0 */
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_I64, .a = 0, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_F64, .imm = 0},
+      {.op = AIR_VSET, .type = AIR_F64, .a = 2, .imm = 1},
+      {.op = AIR_ARG, .type = AIR_F64, .imm = 1},
+      {.op = AIR_VSET, .type = AIR_F64, .a = 4, .imm = 2},
+      /* B1: header */
+      {.op = AIR_VGET, .type = AIR_I64, .imm = 0},
+      {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+      {.op = AIR_ICMP, .type = AIR_BOOL, .a = 6, .b = 7, .aux = AIR_CC_SLE},
+      /* B2: body: acc += helper(step); n -= 1; */
+      {.op = AIR_VGET, .type = AIR_F64, .imm = 1},          /* 9: acc */
+      {.op = AIR_VGET, .type = AIR_F64, .imm = 2},          /* 10: step */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = (uint64_t)(uintptr_t)&sysv_clobber_xmm_helper}, /* 11 */
+      {.op = AIR_CALL, .type = AIR_F64, .a = 11, .aux = 0}, /* 12: helper(step) */
+      {.op = AIR_FADD, .type = AIR_F64, .a = 9, .b = 12},   /* 13: acc + helper(step) */
+      {.op = AIR_VSET, .type = AIR_F64, .a = 13, .imm = 1}, /* 14 */
+      {.op = AIR_VGET, .type = AIR_I64, .imm = 0},          /* 15 */
+      {.op = AIR_IMM, .type = AIR_I64, .imm = 1},           /* 16 */
+      {.op = AIR_SUB, .type = AIR_I64, .a = 15, .b = 16},   /* 17 */
+      {.op = AIR_VSET, .type = AIR_I64, .a = 17, .imm = 0}, /* 18 */
+      /* B3: ret */
+      {.op = AIR_VGET, .type = AIR_F64, .imm = 1},          /* 19 */
+    };
+    AirBlock b[] = {
+      BLOCK(0, 6, AIR_NEXT, 0, 0),
+      BLOCK(6, 9, AIR_JNZ, 8, 3),
+      BLOCK(9, 19, AIR_JMP, 0, 1),
+      BLOCK(19, 20, AIR_RET, 19, 0),
+    };
+    AirFunction f = {
+      .v = v, .nv = ARRAY_SIZE(v), .block = b, .nb = ARRAY_SIZE(b),
+      .vars = vars, .nvars = 3, .calls = calls, .ncalls = 1,
+      .call_args = cargs, .ncall_args = 1, .param_f64 = pf, .argc = 2, .ret_f64 = 1,
+    };
+    assert(air_valid(&f));
+
+    /* SysV check: var_reg[1] and var_reg[2] MUST stay on stack across calls. */
+    AirAllocation a = {0};
+    X64Layout L = {0};
+    assert(air_optimize(&f, &a));
+    assert(x64_allocate(&f, &a, &L));
+    assert(a.var_reg[1] == -1 && a.var_reg[2] == -1 && a.var_slots >= 2);
+    free(a.last); free(a.reg); free(a.spill); free(a.var_reg); free(a.var_slot);
+    free(L.arg_is_reg); free(L.arg_loc);
+
+    AirMachineCode mc_sysv = {0};
+    assert(air_compile_copy(AIR_TARGET_X64_SYSV, &f, &mc_sysv));
+    void *m_sysv = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(m_sysv != MAP_FAILED);
+    memcpy(m_sysv, mc_sysv.bytes, mc_sysv.size);
+    assert(mprotect(m_sysv, 4096, PROT_READ | PROT_EXEC) == 0);
+    double (*fn_sysv)(int64_t, double) = (double (*)(int64_t, double))m_sysv;
+    assert(fn_sysv(100, 1.0) == 150.0); /* 100 * (1.0 + 0.5) */
+    assert(munmap(m_sysv, 4096) == 0);
+    air_machine_code_dispose(&mc_sysv);
+
+    /* Win64 cross-target check: uses ms_abi callee, promotes F64 AirVars to xmm6..15,
+     * emits 16B movdqu save (f3 0f 7f) and restore (f3 0f 6f), and runs live! */
+    v[11].imm = (uint64_t)(uintptr_t)&win64_clobber_volatile_xmm;
+    AirMachineCode mc_win = {0};
+    assert(air_compile_copy(AIR_TARGET_X64_WIN64, &f, &mc_win));
+    int found_save = 0, found_restore = 0;
+    for (size_t i = 0; i + 3 <= mc_win.size; i++) {
+      if (mc_win.bytes[i] == 0xf3 && mc_win.bytes[i + 1] == 0x0f && mc_win.bytes[i + 2] == 0x7f)
+        found_save = 1;
+      if (mc_win.bytes[i] == 0xf3 && mc_win.bytes[i + 1] == 0x0f && mc_win.bytes[i + 2] == 0x6f)
+        found_restore = 1;
+    }
+    assert(found_save && found_restore);
+
+    void *m_win = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(m_win != MAP_FAILED);
+    memcpy(m_win, mc_win.bytes, mc_win.size);
+    assert(mprotect(m_win, 4096, PROT_READ | PROT_EXEC) == 0);
+    double (__attribute__((ms_abi)) *volatile fn_win)(int64_t, double) =
+        (double (__attribute__((ms_abi)) *)(int64_t, double))m_win;
+    assert(fn_win(100, 1.0) == 125.0); /* 100 * (1.0 + 0.25) */
+    assert(fn_win(0, 3.0) == 0.0);
+    assert(munmap(m_win, 4096) == 0);
+    air_machine_code_dispose(&mc_win);
+  }
+}
+#endif
+
 int main(void) {
   extend_load_shape(0); extend_load_shape(1);
   for(unsigned t=0;t<AIR_TYPE_COUNT;t++) if(air_int_width((AirType)t)) {
@@ -1346,6 +1600,7 @@ int main(void) {
   no_thread_side_effect_branch();
 #if defined(__linux__) && defined(__x86_64__)
   native_execution(0); native_execution(1);
+  x64_f64_var_promotion();
 #endif
   fp_constant_folding_and_pow2_recip();
   puts("AIR_LOCAL_PASS");

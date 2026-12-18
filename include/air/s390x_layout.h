@@ -765,23 +765,48 @@ static void s390x_bitop(S390xLayout *l, unsigned op, int lock) {
 static int s390x_copy_small(S390xLayout *l, unsigned size) {
   AirS390xCode *s = l->s;
   unsigned dst = l->t0, src = l->t1, tmp = l->tmp;
-  s390x_rre(s, 0xb921u, dst, src); /* clgr dst, src */
-  unsigned fwd_br = s->len;
-  s390x_brcl(s, 12u, 0); /* dst <= src -> forward copy */
-  for (unsigned i = size; i-- > 0;) {
-    s390x_mem(s, 1, l->r0, src, (int64_t)i, 1, 0, 0, tmp);
-    s390x_mem(s, 0, l->r0, dst, (int64_t)i, 1, 0, 0, tmp);
+  if (!size || size > 256u) return 0;
+  /* 1-byte copy cannot destructively overlap; single MVC suffices. */
+  if (size == 1u) {
+    s390x_mvc(s, 1u, dst, 0u, src, 0u);
+    return !s->failed;
   }
+  /* Overlap-safe memmove semantics using native IBM Z MVC on the fast path:
+   * MVC copies left-to-right byte-by-byte, which is exact whenever dst <= src
+   * or dst >= src + size (i.e. unsigned (dst - src - 1) >= size - 1).
+   * Only destructive forward overlap (0 < dst - src < size) takes the compact
+   * reverse byte loop. */
+  s390x_mov(s, tmp, dst);
+  s390x_rre(s, 0xb909u, tmp, src);               /* sgr tmp, src */
+  s390x_ri(s, 0xa7u, tmp, 0xbu, -1);             /* aghi tmp, -1 */
+  s390x_cmp_imm(s, tmp, (uint64_t)(size - 1u), AIR_CC_UGE); /* clgfi tmp, size-1 */
+  unsigned mvc_br = s->len;
+  s390x_brc(s, 10u, 0);                          /* brc 10 (UGE), .Lmvc */
+
+  /* Compact reverse loop for destructive forward overlap (src < dst < src+size):
+   * tmp counts size..1; llgc/stcy index with disp = -1 -> bytes size-1..0. */
+  s390x_imm(s, tmp, size);
+  unsigned rev_loop = s->len;
+  s390x_mem_reg(s, 1, l->r0, src, tmp, -1, 1, 0, 0, tmp); /* llgc r0, -1(tmp, src) */
+  s390x_mem_reg(s, 0, l->r0, dst, tmp, -1, 1, 0, 0, tmp); /* stcy r0, -1(tmp, dst) */
+  unsigned brctg_pos = s->len;
+  int16_t loop_half = (int16_t)(((int64_t)rev_loop - (int64_t)brctg_pos) >> 1);
+  s390x_brctg(s, tmp, loop_half);
   unsigned done_br = s->len;
-  s390x_brcl(s, 15u, 0);
-  unsigned fwd_start = s->len;
-  for (unsigned i = 0; i < size; i++) {
-    s390x_mem(s, 1, l->r0, src, (int64_t)i, 1, 0, 0, tmp);
-    s390x_mem(s, 0, l->r0, dst, (int64_t)i, 1, 0, 0, tmp);
-  }
-  return !s->failed &&
-         s390x_patch_relative(s->bytes + fwd_br, (int64_t)fwd_start - fwd_br) &&
-         s390x_patch_relative(s->bytes + done_br, (int64_t)s->len - done_br);
+  s390x_brc(s, 15u, 0);                          /* brc 15, .Ldone */
+
+  unsigned mvc_pos = s->len;
+  s390x_mvc(s, size, dst, 0u, src, 0u);          /* mvc 0(size, dst), 0(src) */
+  unsigned done_pos = s->len;
+
+  if (s->failed) return 0;
+  int16_t mvc_half = (int16_t)(((int64_t)mvc_pos - (int64_t)mvc_br) >> 1);
+  s->bytes[mvc_br + 2] = (uint8_t)((uint16_t)mvc_half >> 8);
+  s->bytes[mvc_br + 3] = (uint8_t)mvc_half;
+  int16_t done_half = (int16_t)(((int64_t)done_pos - (int64_t)done_br) >> 1);
+  s->bytes[done_br + 2] = (uint8_t)((uint16_t)done_half >> 8);
+  s->bytes[done_br + 3] = (uint8_t)done_half;
+  return 1;
 }
 
 static int s390x_float_value(S390xLayout *l, unsigned id) {
@@ -1126,23 +1151,26 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
   }
   case AIR_MEMCPY_SMALL:
     return s390x_copy_small(l, (unsigned)v->imm);
-  case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL: {
-    unsigned z = 2, w = 3;
-    if (v->op == AIR_MEMSET_SMALL) s390x_imm(s, z, (unsigned)v->aux);
-    if (v->op == AIR_MEMCMP_SMALL) s390x_imm(s, w, 0);
-    for (unsigned i = 0; i < v->imm; i++) {
-      if (v->op != AIR_MEMSET_SMALL)
-        s390x_mem(s, 1, z, y, (int64_t)i, 1, 0, 0, l->tmp);
-      if (v->op != AIR_MEMCMP_SMALL) {
-        s390x_mem(s, 0, z, x, (int64_t)i, 1, 0, 0, l->tmp);
-      } else {
-        s390x_mem(s, 1, l->tmp, x, (int64_t)i, 1, 0, 0, l->r0);
-        s390x_rre(s, 0xb982u, z, l->tmp);
-        s390x_rre(s, 0xb981u, w, z);
-      }
+  case AIR_MEMSET_SMALL: {
+    unsigned sz = (unsigned)v->imm;
+    uint8_t byte = (uint8_t)((unsigned)v->aux & 0xffu);
+    if (!sz || sz > 256u) return 0;
+    if (byte == 0u) {
+      /* Native IBM Z zero-clear: XC 0(sz, dst), 0(dst). */
+      s390x_xc(s, sz, x, 0u, x, 0u);
+    } else {
+      /* Native IBM Z constant fill: MVI 0(dst), byte + 1-byte overlapping MVC. */
+      s390x_mvi(s, x, 0u, byte);
+      if (sz > 1u) s390x_mvc(s, sz - 1u, x, 1u, x, 0u);
     }
-    if (v->op != AIR_MEMCMP_SMALL) return 1;
-    s390x_rre(s, 0xb902u, w, w); /* ltgr */
+    return !s->failed;
+  }
+  case AIR_MEMCMP_SMALL: {
+    unsigned sz = (unsigned)v->imm;
+    if (!sz || sz > 256u) return 0;
+    /* Native IBM Z byte comparison: CLC 0(sz, lhs), 0(rhs).
+     * CC 0 = equal; CC 1/2 (mask 6) = unequal -> returns 0 if equal, 1 if diff. */
+    s390x_clc(s, sz, x, 0u, y, 0u);
     s390x_setcc(s, x, 6u);
     break;
   }

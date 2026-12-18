@@ -96,7 +96,7 @@ cc_test(
     name = "air_local_test",
     size = "small",
     srcs = ["tests/test_air_local.c"],
-    deps = [":headers"],
+    deps = [":air"],
 )
 
 cc_test(

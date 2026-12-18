@@ -98,6 +98,48 @@ static inline void s390x_rsy(AirS390xCode *s, uint8_t op1, uint8_t op2, unsigned
   s390x_rxy(s, op1, op2, r1, r3, b2, disp20);
 }
 
+/* SI format: [op:8][i2:8][b1:4][d1:12] (e.g. MVI = 0x92). */
+static inline void s390x_si(AirS390xCode *s, uint8_t op, uint8_t imm8, unsigned b1, uint16_t d1) {
+  uint32_t w = ((uint32_t)op << 24) | ((uint32_t)imm8 << 16) |
+               ((uint32_t)(b1 & 15u) << 12) | ((uint32_t)(d1 & 0xfffu));
+  s390x_emit32(s, w);
+}
+
+/* SS-a format: [op:8][len-1:8][b1:4][d1:12][b2:4][d2:12] for 1..256 bytes.
+ * Used for MVC (0xd2), CLC (0xd5), XC (0xd7). b1/b2 must be non-zero base regs. */
+static inline void s390x_ss_a(AirS390xCode *s, uint8_t op, unsigned len,
+                              unsigned b1, uint16_t d1, unsigned b2, uint16_t d2) {
+  if (!len || len > 256u || !b1 || !b2) { s->failed = 1; return; }
+  uint64_t w = ((uint64_t)op << 40) | ((uint64_t)((len - 1u) & 0xffu) << 32) |
+               ((uint64_t)(b1 & 15u) << 28) | ((uint64_t)(d1 & 0xfffu) << 16) |
+               ((uint64_t)(b2 & 15u) << 12) | ((uint64_t)(d2 & 0xfffu));
+  s390x_emit48(s, w);
+}
+
+static inline void s390x_mvi(AirS390xCode *s, unsigned b1, uint16_t d1, uint8_t imm8) {
+  if (!b1) { s->failed = 1; return; }
+  s390x_si(s, 0x92u, imm8, b1, d1);
+}
+
+static inline void s390x_mvc(AirS390xCode *s, unsigned len,
+                             unsigned b1, uint16_t d1, unsigned b2, uint16_t d2) {
+  s390x_ss_a(s, 0xd2u, len, b1, d1, b2, d2);
+}
+
+static inline void s390x_clc(AirS390xCode *s, unsigned len,
+                             unsigned b1, uint16_t d1, unsigned b2, uint16_t d2) {
+  s390x_ss_a(s, 0xd5u, len, b1, d1, b2, d2);
+}
+
+static inline void s390x_xc(AirS390xCode *s, unsigned len,
+                            unsigned b1, uint16_t d1, unsigned b2, uint16_t d2) {
+  s390x_ss_a(s, 0xd7u, len, b1, d1, b2, d2);
+}
+
+static inline void s390x_brctg(AirS390xCode *s, unsigned r1, int16_t halfwords) {
+  s390x_ri(s, 0xa7u, r1, 0x7u, halfwords);
+}
+
 static inline int s390x_disp20_ok(int64_t disp) {
   return disp >= -524288 && disp <= 524287;
 }

@@ -1,3 +1,6 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #undef NDEBUG
 #include "air/air.h"
 #include "air/text.h"
@@ -739,8 +742,263 @@ static void test_raw_asm_and_pins(void) {
 }
 #endif
 
+static void test_memops_encoding_and_qemu(void) {
+  AirCompileError err = {0};
+  uint8_t pf2[2] = {0, 0};
+  uint8_t pf1[1] = {0};
+
+  /* 1. AIR_MEMCPY_SMALL (128B): emits MVC (0xd2 0x7f ...) and compact reverse loop. */
+  AirValue vc128[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 0, .b = 1, .imm = 128},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+  };
+  AirBlock bc128[] = {{.start = 0, .end = 4, .result = 3, .exit = AIR_RET}};
+  AirFunction fc128 = {AIR_LITERAL(vc128, bc128), .param_f64 = pf2, .argc = 2};
+  AirMachineCode mc_cpy128 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fc128, &mc_cpy128, NULL, &err));
+  const uint8_t mvc128_hdr[] = {0xd2, 0x7f};
+  assert(find_bytes(mc_cpy128.bytes, mc_cpy128.size, mvc128_hdr, 2));
+  assert(mc_cpy128.size < 200); /* Was >3000B before MVC! */
+
+  /* Also compile 1-byte and 32-byte MEMCPY_SMALL for live overlap tests. */
+  AirValue vc1[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 0, .b = 1, .imm = 1},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+  };
+  AirFunction fc1 = {AIR_LITERAL(vc1, bc128), .param_f64 = pf2, .argc = 2};
+  AirMachineCode mc_cpy1 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fc1, &mc_cpy1, NULL, &err));
+  const uint8_t mvc1_hdr[] = {0xd2, 0x00};
+  assert(find_bytes(mc_cpy1.bytes, mc_cpy1.size, mvc1_hdr, 2));
+
+  AirValue vc32[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_MEMCPY_SMALL, .type = AIR_U64, .a = 0, .b = 1, .imm = 32},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+  };
+  AirFunction fc32 = {AIR_LITERAL(vc32, bc128), .param_f64 = pf2, .argc = 2};
+  AirMachineCode mc_cpy32 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fc32, &mc_cpy32, NULL, &err));
+  const uint8_t mvc32_hdr[] = {0xd2, 0x1f};
+  assert(find_bytes(mc_cpy32.bytes, mc_cpy32.size, mvc32_hdr, 2));
+
+  /* 2. AIR_MEMSET_SMALL byte=0 (37B, 128B): emits XC (0xd7). */
+  AirValue vz37[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_MEMSET_SMALL, .type = AIR_U64, .a = 0, .aux = 0, .imm = 37},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+  };
+  AirBlock bz37[] = {{.start = 0, .end = 3, .result = 2, .exit = AIR_RET}};
+  AirFunction fz37 = {AIR_LITERAL(vz37, bz37), .param_f64 = pf1, .argc = 1};
+  AirMachineCode mc_zero37 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fz37, &mc_zero37, NULL, &err));
+  const uint8_t xc37_hdr[] = {0xd7, 0x24};
+  assert(find_bytes(mc_zero37.bytes, mc_zero37.size, xc37_hdr, 2));
+  assert(mc_zero37.size < 120);
+
+  /* 3. AIR_MEMSET_SMALL byte=0xa5 (37B and 1B): emits MVI (0x92 0xa5) + overlapping MVC (0xd2 0x23). */
+  AirValue vf37[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_MEMSET_SMALL, .type = AIR_U64, .a = 0, .aux = 0xa5, .imm = 37},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+  };
+  AirFunction ff37 = {AIR_LITERAL(vf37, bz37), .param_f64 = pf1, .argc = 1};
+  AirMachineCode mc_fill37 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &ff37, &mc_fill37, NULL, &err));
+  const uint8_t mvi_a5[] = {0x92, 0xa5};
+  const uint8_t mvc36_hdr[] = {0xd2, 0x23};
+  assert(find_bytes(mc_fill37.bytes, mc_fill37.size, mvi_a5, 2));
+  assert(find_bytes(mc_fill37.bytes, mc_fill37.size, mvc36_hdr, 2));
+  assert(mc_fill37.size < 120);
+
+  AirValue vf1[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_MEMSET_SMALL, .type = AIR_U64, .a = 0, .aux = 0x5a, .imm = 1},
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 0},
+  };
+  AirFunction ff1 = {AIR_LITERAL(vf1, bz37), .param_f64 = pf1, .argc = 1};
+  AirMachineCode mc_fill1 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &ff1, &mc_fill1, NULL, &err));
+  const uint8_t mvi_5a[] = {0x92, 0x5a};
+  assert(find_bytes(mc_fill1.bytes, mc_fill1.size, mvi_5a, 2));
+
+  /* 4. AIR_MEMCMP_SMALL (37B, 128B): emits CLC (0xd5). */
+  AirValue vm37[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_MEMCMP_SMALL, .type = AIR_I64, .a = 0, .b = 1, .imm = 37},
+  };
+  AirBlock bm37[] = {{.start = 0, .end = 3, .result = 2, .exit = AIR_RET}};
+  AirFunction fm37 = {AIR_LITERAL(vm37, bm37), .param_f64 = pf2, .argc = 2};
+  AirMachineCode mc_cmp37 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fm37, &mc_cmp37, NULL, &err));
+  const uint8_t clc37_hdr[] = {0xd5, 0x24};
+  assert(find_bytes(mc_cmp37.bytes, mc_cmp37.size, clc37_hdr, 2));
+  assert(mc_cmp37.size < 120);
+
+  AirValue vm128[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_MEMCMP_SMALL, .type = AIR_I64, .a = 0, .b = 1, .imm = 128},
+  };
+  AirFunction fm128 = {AIR_LITERAL(vm128, bm37), .param_f64 = pf2, .argc = 2};
+  AirMachineCode mc_cmp128 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fm128, &mc_cmp128, NULL, &err));
+  const uint8_t clc128_hdr[] = {0xd5, 0x7f};
+  assert(find_bytes(mc_cmp128.bytes, mc_cmp128.size, clc128_hdr, 2));
+  assert(mc_cmp128.size < 120);
+
+#if defined(__linux__)
+  const char *qemu = NULL;
+  if (access("/usr/sbin/qemu-s390x", X_OK) == 0) qemu = "/usr/sbin/qemu-s390x";
+  else if (access("/usr/bin/qemu-s390x", X_OK) == 0) qemu = "/usr/bin/qemu-s390x";
+  if (qemu && system("command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1") == 0) {
+    char dir_tmpl[] = "/tmp/air_s390x_mem_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir != NULL);
+    char spath[256], cpath[256], opath[256], copath[256], bpath[256];
+    snprintf(spath, sizeof spath, "%s/jits.s", dir);
+    snprintf(cpath, sizeof cpath, "%s/driver.c", dir);
+    snprintf(opath, sizeof opath, "%s/jits.o", dir);
+    snprintf(copath, sizeof copath, "%s/driver.o", dir);
+    snprintf(bpath, sizeof bpath, "%s/memops", dir);
+
+    FILE *fs = fopen(spath, "w");
+    assert(fs != NULL);
+    fprintf(fs, "  .text\n");
+    write_s_hex_bytes(fs, "jit_cpy1", mc_cpy1.bytes, mc_cpy1.size);
+    write_s_hex_bytes(fs, "jit_cpy32", mc_cpy32.bytes, mc_cpy32.size);
+    write_s_hex_bytes(fs, "jit_cpy128", mc_cpy128.bytes, mc_cpy128.size);
+    write_s_hex_bytes(fs, "jit_zero37", mc_zero37.bytes, mc_zero37.size);
+    write_s_hex_bytes(fs, "jit_fill37", mc_fill37.bytes, mc_fill37.size);
+    write_s_hex_bytes(fs, "jit_fill1", mc_fill1.bytes, mc_fill1.size);
+    write_s_hex_bytes(fs, "jit_cmp37", mc_cmp37.bytes, mc_cmp37.size);
+    write_s_hex_bytes(fs, "jit_cmp128", mc_cmp128.bytes, mc_cmp128.size);
+    fclose(fs);
+
+    /* Freestanding s390x C driver compiled with clang --target=s390x-linux-gnu
+     * invoking Linux exit(rc) syscall directly via svc 0. */
+    FILE *fc = fopen(cpath, "w");
+    assert(fc != NULL);
+    fprintf(fc,
+            "#include <stdint.h>\n"
+            "extern int64_t jit_cpy1(void *dst, const void *src);\n"
+            "extern int64_t jit_cpy32(void *dst, const void *src);\n"
+            "extern int64_t jit_cpy128(void *dst, const void *src);\n"
+            "extern int64_t jit_zero37(void *dst);\n"
+            "extern int64_t jit_fill37(void *dst);\n"
+            "extern int64_t jit_fill1(void *dst);\n"
+            "extern int64_t jit_cmp37(const void *a, const void *b);\n"
+            "extern int64_t jit_cmp128(const void *a, const void *b);\n"
+            "static void sys_exit(int code) {\n"
+            "  register long r1 __asm__(\"r1\") = 1;\n"
+            "  register long r2 __asm__(\"r2\") = code;\n"
+            "  __asm__ volatile(\"svc 0\" : : \"r\"(r1), \"r\"(r2) : \"memory\");\n"
+            "  for (;;) {}\n"
+            "}\n"
+            "void _start(void) {\n"
+            "  uint8_t a[256], b[256];\n"
+            "  /* 1. Non-overlapping MEMCPY_SMALL 128B and 1B */\n"
+            "  for (int i = 0; i < 256; i++) { a[i] = (uint8_t)(i * 7 + 3); b[i] = 0xee; }\n"
+            "  jit_cpy128(b + 1, a + 1);\n"
+            "  if (b[0] != 0xee || b[129] != 0xee) sys_exit(10);\n"
+            "  for (int i = 0; i < 128; i++) if (b[1 + i] != a[1 + i]) sys_exit(11);\n"
+            "  b[200] = 0x11; a[200] = 0x77; jit_cpy1(b + 200, a + 200);\n"
+            "  if (b[200] != 0x77) sys_exit(12);\n"
+            "\n"
+            "  /* 2. Backward overlap (dst < src): dst=a+2, src=a+5, size=32 */\n"
+            "  for (int i = 0; i < 64; i++) a[i] = (uint8_t)(i + 1);\n"
+            "  jit_cpy32(a + 2, a + 5);\n"
+            "  if (a[1] != 2 || a[34] != 35) sys_exit(20);\n"
+            "  for (int i = 0; i < 32; i++) if (a[2 + i] != (uint8_t)(i + 6)) sys_exit(21);\n"
+            "\n"
+            "  /* 3. Destructive forward overlap (src < dst < src+32): dst=a+5, src=a+2, size=32 */\n"
+            "  for (int i = 0; i < 64; i++) a[i] = (uint8_t)(i + 1);\n"
+            "  jit_cpy32(a + 5, a + 2);\n"
+            "  if (a[4] != 5 || a[37] != 38) sys_exit(30);\n"
+            "  for (int i = 0; i < 32; i++) if (a[5 + i] != (uint8_t)(i + 3)) sys_exit(31);\n"
+            "\n"
+            "  /* 4. Destructive 1-byte shift forward overlap: dst=a+1, src=a+0, size=32 */\n"
+            "  for (int i = 0; i < 64; i++) a[i] = (uint8_t)(0x40 + i);\n"
+            "  jit_cpy32(a + 1, a);\n"
+            "  if (a[0] != 0x40 || a[33] != 0x40 + 33) sys_exit(32);\n"
+            "  for (int i = 0; i < 32; i++) if (a[1 + i] != (uint8_t)(0x40 + i)) sys_exit(33);\n"
+            "\n"
+            "  /* 5. Self-copy (dst == src): size=32 */\n"
+            "  for (int i = 0; i < 64; i++) a[i] = (uint8_t)(0x80 + i);\n"
+            "  jit_cpy32(a + 4, a + 4);\n"
+            "  for (int i = 0; i < 32; i++) if (a[4 + i] != (uint8_t)(0x84 + i)) sys_exit(35);\n"
+            "\n"
+            "  /* 6. MEMSET_SMALL zero-fill (XC) 37B with canaries */\n"
+            "  for (int i = 0; i < 64; i++) a[i] = 0xcc;\n"
+            "  jit_zero37(a + 3);\n"
+            "  if (a[2] != 0xcc || a[40] != 0xcc) sys_exit(40);\n"
+            "  for (int i = 0; i < 37; i++) if (a[3 + i] != 0) sys_exit(41);\n"
+            "\n"
+            "  /* 7. MEMSET_SMALL non-zero fill (MVI + overlapping MVC) 37B and 1B with canaries */\n"
+            "  for (int i = 0; i < 64; i++) a[i] = 0x33;\n"
+            "  jit_fill37(a + 5);\n"
+            "  if (a[4] != 0x33 || a[42] != 0x33) sys_exit(50);\n"
+            "  for (int i = 0; i < 37; i++) if (a[5 + i] != 0xa5) sys_exit(51);\n"
+            "  jit_fill1(a + 50);\n"
+            "  if (a[49] != 0x33 || a[50] != 0x5a || a[51] != 0x33) sys_exit(52);\n"
+            "\n"
+            "  /* 8. MEMCMP_SMALL (CLC) 37B & 128B: equal, first-byte diff, last-byte diff, high-bit diff */\n"
+            "  for (int i = 0; i < 160; i++) { a[i] = (uint8_t)(i ^ 0x55); b[i] = a[i]; }\n"
+            "  if (jit_cmp37(a, b) != 0) sys_exit(60);\n"
+            "  if (jit_cmp128(a, b) != 0) sys_exit(61);\n"
+            "  b[0] ^= 1; if (jit_cmp37(a, b) != 1) sys_exit(62); b[0] ^= 1;\n"
+            "  b[36] ^= 0x80; if (jit_cmp37(a, b) != 1) sys_exit(63); b[36] ^= 0x80;\n"
+            "  b[37] ^= 1; if (jit_cmp37(a, b) != 0) sys_exit(64); b[37] ^= 1;\n"
+            "  b[127] = (uint8_t)(a[127] ^ 0x80); if (jit_cmp128(a, b) != 1) sys_exit(65);\n"
+            "  b[127] = a[127];\n"
+            "  if (jit_cmp128(a, b) != 0) sys_exit(66);\n"
+            "  sys_exit(0);\n"
+            "}\n");
+    fclose(fc);
+
+    char cmd[2048];
+    snprintf(cmd, sizeof cmd,
+             "clang --target=s390x-linux-gnu -march=z10 -O2 -ffreestanding -fno-builtin -c %s -o %s && "
+             "clang --target=s390x-linux-gnu -march=z10 -c %s -o %s && "
+             "ld.lld -static -e _start -o %s %s %s",
+             cpath, copath, spath, opath, bpath, copath, opath);
+    assert(system(cmd) == 0);
+
+    snprintf(cmd, sizeof cmd, "%s %s", qemu, bpath);
+    int status = system(cmd);
+    assert(WIFEXITED(status));
+    int rc = WEXITSTATUS(status);
+    printf("live qemu-s390x MVC/XC/MVI/CLC memops returned %d (expected 0)\n", rc);
+    assert(rc == 0);
+
+    remove(spath);
+    remove(cpath);
+    remove(opath);
+    remove(copath);
+    remove(bpath);
+    rmdir(dir);
+  }
+#endif
+
+  air_machine_code_dispose(&mc_cpy128);
+  air_machine_code_dispose(&mc_cpy1);
+  air_machine_code_dispose(&mc_cpy32);
+  air_machine_code_dispose(&mc_zero37);
+  air_machine_code_dispose(&mc_fill37);
+  air_machine_code_dispose(&mc_fill1);
+  air_machine_code_dispose(&mc_cmp37);
+  air_machine_code_dispose(&mc_cmp128);
+}
+
 int main(void) {
   test_codegen_and_encoding();
+  test_memops_encoding_and_qemu();
 #if defined(__linux__)
   test_live_qemu_execution();
   test_raw_asm_and_pins();

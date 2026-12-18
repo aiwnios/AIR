@@ -530,6 +530,9 @@ static uint16_t eg_add_pure(EGraph *eg, AirOp op, AirType type,
   if (op == AIR_IMM && aux == 0) {
     eg->has_const[id] = 1;
     eg->const_val[id] = imm;
+  } else {
+    eg->has_const[id] = 0;
+    eg->const_val[id] = 0;
   }
   eg->best_node[id] = id;
   eg->best_cost[id] = UINT32_MAX / 4;
@@ -891,6 +894,7 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
                                   unsigned win_lo, unsigned win_hi,
                                   const AirSchedTarget *t,
                                   const unsigned *block_last_use,
+                                  EGraph **eg_scratch,
                                   unsigned *saved_out,
                                   AirSchedStats *stats) {
   *saved_out = 0;
@@ -905,10 +909,15 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
   }
   if (pure_arith < 2) return 0;
 
-  EGraph *eg = (EGraph *)calloc(1, sizeof *eg);
-  if (!eg) return -1;
+  /* Reuse one EGraph scratch buffer across all windows of the function. */
+  EGraph *eg = *eg_scratch;
+  if (!eg) {
+    eg = (EGraph *)malloc(sizeof *eg);
+    if (!eg) return -1;
+    *eg_scratch = eg;
+  }
   eg->nnodes = 0;
-  for (unsigned i = 0; i < EG_HT_SIZE; i++) eg->ht[i] = EG_NONE;
+  memset(eg->ht, 0xff, sizeof eg->ht);
 
   uint16_t local_to_cls[SCHED_WINDOW_FULL];
   uint8_t is_opaque[SCHED_WINDOW_FULL];
@@ -929,11 +938,11 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
       uint16_t cb = arity >= 2 ? local_to_cls[v->b - win_lo] : EG_NONE;
       uint16_t cls = eg_add_pure(eg, v->op, v->type, ca, cb, v->aux, v->imm,
                                  v->line, v->debug_location);
-      if (cls == EG_NONE) { free(eg); return 0; }
+      if (cls == EG_NONE) return 0;
       local_to_cls[i] = cls;
       is_opaque[i] = 0;
     } else {
-      if (eg->nnodes >= EG_MAX_NODES) { free(eg); return 0; }
+      if (eg->nnodes >= EG_MAX_NODES) return 0;
       uint16_t id = eg->nnodes++;
       eg->nodes[id] = (EgNode){
         .op = v->op, .type = v->type, .a = EG_NONE, .b = EG_NONE, .c = EG_NONE,
@@ -944,6 +953,11 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
       };
       eg->uf[id] = id;
       eg->cls_head[id] = id;
+      eg->has_const[id] = 0;
+      eg->const_val[id] = 0;
+      eg->best_node[id] = id;
+      eg->best_cost[id] = UINT32_MAX / 4;
+      eg->best_height[id] = 0;
       local_to_cls[i] = id;
       is_opaque[i] = 1;
     }
@@ -1133,7 +1147,6 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
   }
 
   if (rewrites == 0) {
-    free(eg);
     return 0;
   }
 
@@ -1198,14 +1211,12 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
   }
 
   if (ctx.failed || ctx.nout > n) {
-    free(eg);
     return 0;
   }
 
   /* Verify every live-out value was materialized before committing. */
   for (unsigned i = 0; i < n; i++) {
     if (needed_out[i] && orig_to_out[i] == SCHED_NONE) {
-      free(eg);
       return 0;
     }
   }
@@ -1222,7 +1233,6 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
     }
   }
   if (!diff) {
-    free(eg);
     return 0;
   }
 
@@ -1273,7 +1283,6 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
     stats->egraph_rewrites += rewrites;
     stats->egraph_nodes_saved += saved;
   }
-  free(eg);
   return 1;
 }
 
@@ -2316,6 +2325,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
     return 0;
   }
 
+  EGraph *eg_scratch = NULL;
   int ok = 1;
   for (unsigned k = 0; k < f->nb && ok; k++) {
     AirBlock *b = &f->block[k];
@@ -2373,7 +2383,8 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
           if (we - ws >= 4) {
             int eg_rc = egraph_optimize_region(f, alloc, k,
                                                b->start + ws, b->start + we,
-                                               tgt, last_use, &saved, stats);
+                                               tgt, last_use, &eg_scratch,
+                                               &saved, stats);
             if (eg_rc < 0) { ok = 0; break; }
             if (eg_rc > 0) {
               egraph_changed = 1;
@@ -2509,6 +2520,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
     }
   }
 
+  free(eg_scratch);
   free(in_loop);
   free(old_to_new);
   free(tmp_v);
