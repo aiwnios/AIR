@@ -203,7 +203,21 @@ static void test_scalar_and_strings(void) {
   sort_pairs(NULL, 0);
 }
 
+/* Exercise the pure size arithmetic without constructing huge arrays.
+ * Compile with -U__SIZEOF_INT128__ to exercise the portable branch. */
+static void test_node_power_boundaries(void) {
+#if SIZE_MAX >= UINT64_MAX
+  const size_t h = (size_t)UINT64_C(1) << 62;
+  assert(air_sort_node_power(h, 0, h - 1, 1) == 1);
+  assert(air_sort_node_power(h + 1, 0, h, 1) == 1);
+  assert(air_sort_node_power(h + 1, h >> 1, 1, 1) == 63);
+  assert(air_sort_node_power(2 * h - 1, 0, 1, 1) == 63);
+  assert(air_sort_node_power(2 * h, 2 * h - 2, 1, 1) == 63);
+#endif
+}
+
 int main(void) {
+  test_node_power_boundaries();
   test_exhaustive_small5();
   test_distributions();
   test_inplace_merge_oom_fallback();

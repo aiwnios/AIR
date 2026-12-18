@@ -40,7 +40,8 @@ static inline unsigned air_sort_log2_size(size_t n) {
 }
 
 /* Munro & Wild (2018) Powersort node power for adjacent runs [s1, s1+n1) and
- * [s1+n1, s1+n1+n2) inside an array of length n. Uses __builtin_clzll. */
+ * [s1+n1, s1+n1+n2) inside an array of length n (both runs nonempty,
+ * n <= 2^63 so their doubled midpoints fit in uint64_t). */
 static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
                                            size_t n2) {
   uint64_t l = (uint64_t)s1 * 2u + (uint64_t)n1;
@@ -51,18 +52,19 @@ static inline unsigned air_sort_node_power(size_t n, size_t s1, size_t n1,
   uint64_t x = a ^ b;
   return x ? (unsigned)__builtin_clzll((unsigned long long)x) + 1u : 64u;
 #else
-  uint64_t n2x = (uint64_t)n * 2u;
   unsigned power = 0u;
   while (power < 64u) {
-    l <<= 1;
-    r <<= 1;
     power++;
-    if (l >= n2x) {
-      l -= n2x;
-      r -= n2x;
-    } else if (r >= n2x) {
+    /* The next bit of each midpoint / (2*n) splits at n. Compare
+     * first, then double the residues (< n) so the shifts cannot wrap. */
+    if (l >= n) {
+      l -= n;
+      r -= n;
+    } else if (r >= n) {
       break;
     }
+    l <<= 1;
+    r <<= 1;
   }
   return power;
 #endif
