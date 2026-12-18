@@ -230,6 +230,12 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-Wno-missing-parameter-type"))o.warn_missing_param_type=-1;
     else if(!strcmp(a,"-Werror=missing-parameter-type")){o.warn_missing_param_type=1;o.missing_param_type_severity=1;}
     else if(!strcmp(a,"-Wno-error=missing-parameter-type"))o.missing_param_type_severity=-1;
+    else if(!strcmp(a,"-Wexpansion-to-defined"))o.warn_expansion_to_defined=1;
+    else if(!strcmp(a,"-Wno-expansion-to-defined"))o.warn_expansion_to_defined=-1;
+    else if(!strcmp(a,"-Werror=expansion-to-defined")){
+      o.warn_expansion_to_defined=1;o.expansion_to_defined_severity=1;
+    }
+    else if(!strcmp(a,"-Wno-error=expansion-to-defined"))o.expansion_to_defined_severity=-1;
     else if(!strcmp(a,"-Wundef"))o.warn_undef=true;
     else if(!strcmp(a,"-Wno-undef"))o.warn_undef=false;
     else if(!strcmp(a,"-Werror=date-time"))o.error_date_time=true;

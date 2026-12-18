@@ -523,6 +523,54 @@ BEFORE "blocked"
         run('#embed "empty.bin" limit(1) limit(2)\n', "-E", diag="duplicate embed")
         run('#embed "empty.bin" limit(-1)\n', "-E", diag="embed limit")
         run('#embed "missing.bin"\n', "-E", diag="cannot open embed resource")
+        # Expanding to defined is a GNU-compatible extension, while a
+        # directly spelled operator must not trigger the portability warning.
+        expansion = ("#define X 1\n#define OP defined\n#define TEST defined X\n"
+                     "#define CAT(a,b) a##b\n"
+                     "#if defined(X) && OP(X) && TEST && CAT(de,fined) (X)\n"
+                     "recognized\n#endif\n")
+        for flags, kind in [
+            ([], None), (["-Wall"], None), (["-Wextra"], "warning"),
+            (["-Wexpansion-to-defined"], "warning"),
+            (["-Wpedantic"], "warning"), (["-pedantic-errors"], "error"),
+            (["-Werror=expansion-to-defined"], "error"),
+            (["-pedantic-errors", "-Wno-expansion-to-defined"], None),
+            (["-pedantic-errors", "-Wno-error=expansion-to-defined"], "warning"),
+            (["-Wno-expansion-to-defined", "-Wextra"], None),
+        ]:
+            result = run(expansion, "-E", "-P", *flags,
+                         diag="may not be portable" if kind == "error" else None)
+            # The driver discards preprocessed output on error; the raw
+            # frontend may already have emitted it. Only success promises it.
+            if kind != "error":
+                assert result.stdout.strip() == "recognized", (flags, result.stdout)
+            if kind:
+                assert result.stderr.count(f"{kind}:") == 3, (flags, result.stderr)
+            else:
+                assert not result.stderr, (flags, result.stderr)
+        reserved = run("#define defined invalid\n#undef defined\n" + expansion,
+                       "-E", "-P", "-std=gnu23", "-Wextra",
+                       diag="'defined' cannot be used as a macro name")
+        assert reserved.stderr.count("error:") == 2, reserved.stderr
+        assert reserved.stderr.count("warning:") == 3, reserved.stderr
+        for opt in ("-Ddefined", "-Udefined"):
+            run("int empty;\n", "-E", "-std=gnu23", opt,
+                diag="'defined' cannot be used as a macro name")
+        line_markers = run(
+            '#define OP defined O\n# 12 "generated.h" 1 3\n'
+            '#if OP\n#endif\n# 9 "source.c" 2\n#if OP\n#endif\n',
+            "-E", "-Wexpansion-to-defined")
+        assert line_markers.stderr.count("warning:") == 1, line_markers.stderr
+        assert "source.c:9:" in line_markers.stderr, line_markers.stderr
+
+        sysdir = p / "syshdr"
+        sysdir.mkdir()
+        (sysdir / "system-probe.h").write_text("#define OP defined O\n#if OP\n#endif\n")
+        syslib = run("#include <system-probe.h>\n#if OP\n#endif\n",
+                     "-E", "-Wexpansion-to-defined", "-isystem", str(sysdir))
+        assert syslib.stderr.count("warning:") == 1, syslib.stderr
+        assert "test.c:2:" in syslib.stderr, syslib.stderr
+
         # Failure in one conditional must neither activate a branch nor
         # prevent diagnostics from later independent conditionals.
         bad_queries = run(

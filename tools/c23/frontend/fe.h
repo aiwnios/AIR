@@ -27,6 +27,7 @@ typedef struct { const char **data; size_t len,cap; } Strs;
 typedef struct {
   bool c23,c2y,gnu,assembler_cpp,quiet,no_builtin_alloca,werror,hosted,plain_char_unsigned,short_wchar,short_enums,dump_macros,no_sse,keep_comments,auto_var_zero,strict_flex_arrays;
   bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
+  signed char warn_expansion_to_defined, expansion_to_defined_severity;
   bool warn_undef, error_date_time, pedantic_errors, warn_pedantic;
   int warn_c11_c23; /* zero pedantic default, positive enabled, negative disabled */
   bool warn_missing_declarations, warn_missing_prototypes, warn_vla, no_attributes;

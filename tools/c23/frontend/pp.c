@@ -79,7 +79,7 @@ typedef struct {
   unsigned counter, depth, prescan_depth;
   const char *byte_spellings[256];
   enum { TEST_NONE, TEST_IF, TEST_EMBED } testing;
-  bool invalid_if;
+  bool invalid_if, system_header;
   const char *include_path;
   int include_dir;
   const char *base;
@@ -887,6 +887,21 @@ static Tok printable_pragma(PP *p, Tok at, Tok *v, size_t n, unsigned depth) {
   return synth(at, T_PRAGMA, plain(v, n));
 }
 
+static void warn_expansion_to_defined(PP *p, Tok t) {
+  const FeOptions *o = p->opt;
+  /* Replacement tokens are marked even when a paste formed the operator.
+   * Source 'defined' inside a normal directive is not a macro expansion. */
+  if (!t.expansion_column || p->system_header || o->quiet || o->warn_expansion_to_defined < 0 ||
+      !(o->warn_expansion_to_defined || o->wextra || o->warn_pedantic ||
+        o->pedantic_errors))
+    return;
+  const char *msg = "this use of 'defined' may not be portable [-Wexpansion-to-defined]";
+  int severity = o->expansion_to_defined_severity;
+  if (severity > 0 || (!severity && (o->werror || o->pedantic_errors)))
+    fe_semantic_error(t.loc, "%s", msg);
+  else
+    fe_group_warn(t.loc, -1, "%s", msg);
+}
 static Seq expand(PP *p, Seq input, unsigned depth) {
   if (depth > 512)
     fe_error(input.first ? input.first->t.loc : (SrcLoc){0},
@@ -903,13 +918,15 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       if (!rest || rest->t.kind != T_IDENT)
         fe_error(t.loc, "defined requires an identifier");
       check_source_token(p, rest);
-      put_synth(p, &out, t, T_NUMBER, defined(p, rest->t) ? "1" : "0");
+      bool exists = defined(p, rest->t);
       rest = rest->next;
       if (paren) {
         if (!rest || !fe_eq(rest->t, ")"))
           fe_error(t.loc, "expected ')' after defined");
         rest = rest->next;
       }
+      warn_expansion_to_defined(p, t);
+      put_synth(p, &out, t, T_NUMBER, exists ? "1" : "0");
       n = rest;
       continue;
     }
@@ -1204,7 +1221,7 @@ static bool same_definition(Macro *a, Macro *b) {
 }
 static bool protected_macro(Tok t) {
   static const char *const names[] = {
-    "defined", "__has_include", "__has_embed", "__has_c_attribute",
+    "__has_include", "__has_embed", "__has_c_attribute",
     "__DATE__", "__TIME__", "__FILE__", "__LINE__", "__STDC__",
     "__STDC_EMBED_NOT_FOUND__", "__STDC_EMBED_FOUND__", "__STDC_EMBED_EMPTY__",
     "__STDC_HOSTED__", "__STDC_VERSION__", "__STDC_UTF_16__", "__STDC_UTF_32__",
@@ -1219,17 +1236,22 @@ static bool protected_macro(Tok t) {
       return true;
   return false;
 }
-static void check_macro_name(PP *p, Tok t) {
+static bool check_macro_name(PP *p, Tok t) {
+  if (fe_eq(t, "defined")) {
+    fe_semantic_error(t.loc, "'defined' cannot be used as a macro name");
+    return false;
+  }
   if (!p->opt->gnu && protected_macro(t))
     fe_error(t.loc, "predefined name '%s' cannot be defined or undefined", t.text);
   if (!p->opt->gnu && (fe_eq(t, "__VA_ARGS__") || fe_eq(t, "__VA_OPT__")))
     fe_error(t.loc, "%s requires a variadic macro replacement list", t.text);
+  return true;
 }
 static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
   if (!count || ts[0].kind != T_IDENT)
     fe_error(loc, "#define expects an identifier");
-  if (!internal)
-    check_macro_name(p, ts[0]);
+  if (!internal && !check_macro_name(p, ts[0]))
+    return;
   Macro *m = fe_alloc(sizeof *m);
   m->name = ts[0].text;
   m->definition = ts[0].loc;
@@ -2205,8 +2227,10 @@ static void process(PP *p, const char *path, const char *input, int idir,
   size_t first_output = out->len;
   p->active_key = key;
   const char *parent_path = p->physical_path, *parent_timestamp = p->timestamp;
+  bool parent_system_header = p->system_header;
   p->physical_path = path;
   p->timestamp = NULL;
+  p->system_header = idir >= 0 && (size_t)idir >= p->opt->include_dirs.len;
   Tokens lex = fe_lex_source(path,input ? input : fe_read(path),p->opt->assembler_cpp,p->opt->keep_comments);
   if (!g) {
     unsigned k = hashname(key);
@@ -2370,7 +2394,8 @@ static void process(PP *p, const char *path, const char *input, int idir,
     else if (fe_eq(op, "undef")) {
       if (n != 1 || d[0].kind != T_IDENT)
         fe_error(op.loc, "#undef expects an identifier");
-      check_macro_name(p, d[0]);
+      if (!check_macro_name(p, d[0]))
+        continue;
       Macro **r = findslot(p, d[0].text);
       if (*r)
         *r = (*r)->next;
@@ -2486,6 +2511,13 @@ static void process(PP *p, const char *path, const char *input, int idir,
         logical = decoded;
         if (!marker && name->next)
           fe_error(name->next->t.loc, "extra tokens after #line filename");
+        if (marker) {
+          /* A GNU linemarker's flags describe the destination, not the
+           * diagnostic locations on the preprocessor line itself. */
+          p->system_header = false;
+          for (PToken *flag = name->next; flag; flag = flag->next)
+            if (fe_eq(flag->t, "3")) p->system_header = true;
+        }
       }
 
     } else if(p->opt->assembler_cpp&&fe_eq(d[-2],"#")){
@@ -2514,6 +2546,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
   p->active_key = parent_key;
   p->physical_path = parent_path;
   p->timestamp = parent_timestamp;
+  p->system_header = parent_system_header;
   p->depth--;
 }
 static void from_string(PP *p, const char *s) {
@@ -2763,10 +2796,18 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   p->timestamp_macro = *findslot(p, "__TIMESTAMP__");
   for (size_t i = 0; i < options->defines.len; ++i) {
     const char *s = options->defines.data[i], *eq = strchr(s, '=');
+    if (!strncmp(s, "defined", 7) && (s[7] == '(' || s[7] == '=' || s[7] == 0)) {
+      fe_semantic_error((SrcLoc){"<command-line>", 1, 1}, "'defined' cannot be used as a macro name");
+      continue;
+    }
     from_string(p, eq ? join(join(fe_copy(s, (size_t)(eq - s)), " "), eq + 1)
                       : join(s, " 1"));
   }
   for (size_t i = 0; i < options->undefines.len; ++i) {
+    if (!strcmp(options->undefines.data[i], "defined")) {
+      fe_semantic_error((SrcLoc){"<command-line>", 1, 1}, "'defined' cannot be used as a macro name");
+      continue;
+    }
     Macro **r = findslot(p, options->undefines.data[i]);
     if (*r)
       *r = (*r)->next;

@@ -248,6 +248,7 @@ static const char *const frontend_flags[]={
     "-falign-functions","-fno-align-functions","-fverbose-asm","-fcommon","-fno-common","-Werror","-Wno-error",
     "-pedantic-errors","-pedantic","-Wpedantic","-Wno-pedantic","-Wc11-c23-compat","-Wno-c11-c23-compat",
     "-Wc11-c2x-compat","-Wno-c11-c2x-compat","-Wc23-c2y-compat","-Wno-c23-c2y-compat","-Wpre-c2y-compat","-Wno-pre-c2y-compat","-fdiagnostics-plain-output","-P","-w","-fsigned-char","-funsigned-char",
+    "-Wexpansion-to-defined","-Wno-expansion-to-defined","-Werror=expansion-to-defined","-Wno-error=expansion-to-defined",
     "-Wundef","-Wstrict-prototypes","-Wold-style-definition","-Werror=old-style-definition","-Werror=date-time","-Werror=strict-prototypes","-Wmissing-declarations",
     "-Wmissing-prototypes","-Wvla","-Wunused","-Wreturn-type","-Werror=return-type","-Wimplicit-int","-Werror=implicit-int",
     "-Wmissing-parameter-type","-Werror=missing-parameter-type",
