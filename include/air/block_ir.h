@@ -367,6 +367,128 @@ static int air_fold_un(AirOp op, int aux, uint64_t val, uint64_t *out) {
   }
 }
 
+/* Exact IEEE-754 power-of-two divisor reciprocal check for F32 and F64.
+ * Requires both d = +/-2^k and 1/d = +/-2^-k to be normal IEEE-754 floats
+ * (F64: 1 <= exp <= 2045 i.e. |k| <= 1022; F32: 1 <= exp <= 253 i.e. |k| <= 126).
+ * Excluding exp = 2046 (2^1023, whose reciprocal 2^-1023 is subnormal) keeps
+ * x / d == x * (1/d) bit-exact for all finite, subnormal, +/-0, +/-inf, and
+ * NaN inputs in all rounding modes and even under FTZ/DAZ. */
+static inline int air_fp_pow2_recip(AirType ty, uint64_t bits, uint64_t *recip_out) {
+  if (ty == AIR_F64) {
+    uint64_t sign = bits & (UINT64_C(1) << 63);
+    uint64_t exp = (bits >> 52) & 0x7ffu;
+    uint64_t mant = bits & ((UINT64_C(1) << 52) - 1u);
+    if (mant != 0 || exp < 1u || exp > 2045u) return 0;
+    *recip_out = sign | ((2046u - exp) << 52);
+    return 1;
+  }
+  if (ty == AIR_F32) {
+    uint32_t b32 = (uint32_t)bits;
+    uint32_t sign = b32 & (UINT32_C(1) << 31);
+    uint32_t exp = (b32 >> 23) & 0xffu;
+    uint32_t mant = b32 & ((UINT32_C(1) << 23) - 1u);
+    if (mant != 0 || exp < 1u || exp > 253u) return 0;
+    *recip_out = (uint64_t)(sign | ((254u - exp) << 23));
+    return 1;
+  }
+  return 0;
+}
+
+static int air_fold_fp_un(AirOp op, AirType dst_ty, AirType src_ty,
+                          uint64_t val, uint64_t *out) {
+  switch (op) {
+  case AIR_FABS:
+    if (!air_is_float_type(dst_ty) || src_ty != dst_ty) return 0;
+    *out = dst_ty == AIR_F32 ? (val & 0x7fffffffULL) : (val & 0x7fffffffffffffffULL);
+    return 1;
+  case AIR_FNEG:
+    if (!air_is_float_type(dst_ty) || src_ty != dst_ty) return 0;
+    *out = val ^ (dst_ty == AIR_F32 ? (UINT64_C(1) << 31) : (UINT64_C(1) << 63));
+    return 1;
+  case AIR_I2F:
+  case AIR_U2F: {
+    if (air_is_float_type(src_ty) || !air_is_float_type(dst_ty)) return 0;
+    unsigned w = air_int_width(src_ty);
+    if (!w) return 0;
+    if (w < 64) {
+      uint64_t mask = (UINT64_C(1) << w) - 1u;
+      val &= mask;
+      if (op == AIR_I2F && (val & (UINT64_C(1) << (w - 1u))))
+        val |= ~mask;
+    }
+    if (dst_ty == AIR_F64) {
+      double d = op == AIR_I2F ? (double)(int64_t)val : (double)val;
+      uint64_t bits = 0;
+      memcpy(&bits, &d, 8);
+      *out = bits;
+      return 1;
+    }
+    float flt = op == AIR_I2F ? (float)(int64_t)val : (float)val;
+    uint32_t bits = 0;
+    memcpy(&bits, &flt, 4);
+    *out = (uint64_t)bits;
+    return 1;
+  }
+  case AIR_F2I:
+  case AIR_F2U: {
+    if (!air_is_float_type(src_ty) || air_int_width(dst_ty) != 64) return 0;
+    double d = 0.0;
+    if (src_ty == AIR_F32) {
+      uint32_t b32 = (uint32_t)val;
+      float flt = 0.0f;
+      memcpy(&flt, &b32, 4);
+      d = (double)flt;
+    } else {
+      memcpy(&d, &val, 8);
+    }
+    if (op == AIR_F2I) {
+      if (!(d == d)) *out = 0;
+      else if (d >= 9223372036854775808.0) *out = (uint64_t)INT64_MAX;
+      else if (d <= -9223372036854775808.0) *out = (uint64_t)INT64_MIN;
+      else *out = (uint64_t)(int64_t)d;
+    } else {
+      if (!(d == d) || d < 0.0) *out = 0;
+      else if (d >= 18446744073709551616.0) *out = UINT64_MAX;
+      else *out = (uint64_t)d;
+    }
+    return 1;
+  }
+  case AIR_BITCAST_I2F:
+    if (air_is_float_type(src_ty) || !air_is_float_type(dst_ty)) return 0;
+    *out = dst_ty == AIR_F32 ? (val & 0xffffffffULL) : val;
+    return 1;
+  case AIR_BITCAST_F2I:
+    if (!air_is_float_type(src_ty) || air_is_float_type(dst_ty)) return 0;
+    *out = src_ty == AIR_F32 ? (val & 0xffffffffULL) : val;
+    return 1;
+  case AIR_FCONVERT:
+    if (src_ty == AIR_F32 && dst_ty == AIR_F64) {
+      uint32_t b32 = (uint32_t)val;
+      if ((b32 & 0x7fffffffu) > 0x7f800000u) return 0;
+      float flt = 0.0f;
+      memcpy(&flt, &b32, 4);
+      double d = (double)flt;
+      uint64_t bits = 0;
+      memcpy(&bits, &d, 8);
+      *out = bits;
+      return 1;
+    }
+    if (src_ty == AIR_F64 && dst_ty == AIR_F32) {
+      if ((val & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL) return 0;
+      double d = 0.0;
+      memcpy(&d, &val, 8);
+      float flt = (float)d;
+      uint32_t bits = 0;
+      memcpy(&bits, &flt, 4);
+      *out = (uint64_t)bits;
+      return 1;
+    }
+    return 0;
+  default:
+    return 0;
+  }
+}
+
 /*@ assigns \nothing;
     ensures op == AIR_ADD ==> \result == (uint64_t)(lhs + rhs);
     ensures op == AIR_SUB ==> \result == (uint64_t)(lhs - rhs);
@@ -1181,8 +1303,9 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
        * and the sign bit of zero. Numeric conversions are separate opcodes. */
       if (v->op == AIR_BITCAST_I2F || v->op == AIR_BITCAST_F2I) {
         if (a->op == AIR_IMM) {
+          v->imm = (v->op == AIR_BITCAST_I2F && v->type == AIR_F32)
+                       ? (a->imm & 0xffffffffULL) : a->imm;
           v->op = AIR_IMM;
-          v->imm = a->imm;
           continue;
         }
         if (((v->op == AIR_BITCAST_I2F && a->op == AIR_BITCAST_F2I) ||
@@ -1225,12 +1348,59 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
           continue;
         }
       }
+      if (v->op == AIR_FABS && a->op == AIR_FABS && f->v[a->a].type == v->type) {
+        source[i] = v->a;
+        continue;
+      }
       if (arity == 1 && a->op == AIR_IMM) {
         uint64_t folded = 0;
-        if (air_fold_un(v->op, v->aux, a->imm, &folded)) {
+        if (air_fold_un(v->op, v->aux, a->imm, &folded) ||
+            air_fold_fp_un(v->op, v->type, a->type, a->imm, &folded)) {
           v->op = AIR_IMM;
           v->imm = folded;
           continue;
+        }
+      }
+      if (v->op == AIR_FDIV && rhs->op == AIR_IMM && v->type == rhs->type &&
+          v->a != v->b) {
+        uint64_t recip_bits = 0;
+        if (air_fp_pow2_recip(v->type, rhs->imm, &recip_bits)) {
+          if (air_local_only_user(&local, f, b, v->b, i)) {
+            f->v[v->b].imm = recip_bits;
+            v->op = AIR_FMUL;
+            continue;
+          } else if (!(air_exit_has_value(b->exit) && b->result == v->b)) {
+            /* Safe when every consumer of this IMM in block b is FDIV(?, v->b). */
+            int all_fdiv = 1;
+            for (unsigned j = v->b + 1; j < b->end; j++) {
+              const AirValue *u = &f->v[j];
+              int uar = air_arity(u->op);
+              if (u->op == AIR_CALL) {
+                const AirCall *uc = &f->calls[u->aux];
+                if ((!uc->is_short && u->a == v->b) ||
+                    (uc->has_vargc_val && uc->vargc_val == v->b)) {
+                  all_fdiv = 0; break;
+                }
+                for (unsigned jj = 0; jj < uc->nargs; jj++)
+                  if (f->call_args[uc->arg_start + jj].val == v->b) { all_fdiv = 0; break; }
+                if (!all_fdiv) break;
+              } else if (uar >= 1) {
+                if (u->a == v->b || (uar == 3 && u->c == v->b)) { all_fdiv = 0; break; }
+                if (uar >= 2 && u->b == v->b &&
+                    !(u->op == AIR_FDIV && u->type == v->type && u->a != v->b)) {
+                  all_fdiv = 0; break;
+                }
+              }
+            }
+            if (all_fdiv) {
+              f->v[v->b].imm = recip_bits;
+              for (unsigned j = v->b + 1; j < b->end; j++) {
+                AirValue *u = &f->v[j];
+                if (u->op == AIR_FDIV && u->b == v->b) u->op = AIR_FMUL;
+              }
+              continue;
+            }
+          }
         }
       }
       if (arity == 2 && !air_is_float_type(v->type)) {

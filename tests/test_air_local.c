@@ -2,7 +2,9 @@
 /* Standalone: cc -std=c11 -O2 -Iinclude tests/test_air_local.c -o /tmp/test-air */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <float.h>
 #include <stdio.h>
+#include <string.h>
 #if defined(__linux__) && defined(__x86_64__)
 #include <sys/mman.h>
 #include "air/x64_layout.h"
@@ -1037,6 +1039,229 @@ static void equal_cancel_shape(AirType word, AirOp op, AirCc cc,
   release(a);
 }
 
+static uint64_t f64_bits(double d) {
+  uint64_t u = 0;
+  memcpy(&u, &d, 8);
+  return u;
+}
+
+static uint32_t f32_bits(float f) {
+  uint32_t u = 0;
+  memcpy(&u, &f, 4);
+  return u;
+}
+
+static double bits_to_f64(uint64_t u) {
+  double d = 0.0;
+  memcpy(&d, &u, 8);
+  return d;
+}
+
+static void fp_fold_unary_case(AirOp op, AirType dst_ty, AirType src_ty,
+                               uint64_t in_bits, uint64_t expected_bits) {
+  AirValue v[] = {
+    {.op=AIR_IMM, .type=src_ty, .imm=in_bits},
+    {.op=op, .type=dst_ty, .a=0},
+  };
+  AirBlock b[] = {BLOCK(0, 2, AIR_RET, 1, 0)};
+  AirFunction f = {
+    .v=v, .nv=2, .block=b, .nb=1,
+    .ret_f64=(uint8_t)air_is_float_type(dst_ty),
+  };
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f, &a) && air_valid(&f));
+  assert(v[1].op == AIR_IMM && v[1].type == dst_ty && v[1].imm == expected_bits);
+  release(a);
+}
+
+static void fp_fdiv_pow2_shape(AirType ty, uint64_t divisor_bits, int expect_fold,
+                               int shared_fdiv_only, int shared_mixed) {
+  AirValue v[] = {
+    {.op=AIR_ARG, .type=ty, .imm=0},
+    {.op=AIR_ARG, .type=ty, .imm=1},
+    {.op=AIR_IMM, .type=ty, .imm=divisor_bits},
+    {.op=AIR_FDIV, .type=ty, .a=0, .b=2},
+    {.op=AIR_NOP},
+    {.op=AIR_NOP},
+  };
+  unsigned nv = 4;
+  unsigned res = 3;
+  if (shared_fdiv_only) {
+    v[4] = (AirValue){.op=AIR_FDIV, .type=ty, .a=1, .b=2};
+    v[5] = (AirValue){.op=AIR_FADD, .type=ty, .a=3, .b=4};
+    nv = 6;
+    res = 5;
+  } else if (shared_mixed) {
+    v[4] = (AirValue){.op=AIR_FADD, .type=ty, .a=1, .b=2};
+    v[5] = (AirValue){.op=AIR_FADD, .type=ty, .a=3, .b=4};
+    nv = 6;
+    res = 5;
+  }
+  uint8_t abi[2] = {1, 1};
+  AirBlock b[] = {BLOCK(0, nv, AIR_RET, res, 0)};
+  AirFunction f = {
+    .v=v, .nv=nv, .block=b, .nb=1, .argc=2, .param_f64=abi, .ret_f64=1,
+  };
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f, &a) && air_valid(&f));
+  if (expect_fold && !shared_mixed) {
+    assert(v[3].op == AIR_FMUL);
+    if (shared_fdiv_only) assert(v[4].op == AIR_FMUL);
+  } else {
+    assert(v[3].op == AIR_FDIV);
+    assert(v[2].imm == divisor_bits);
+    if (shared_fdiv_only) assert(v[4].op == AIR_FDIV);
+  }
+  release(a);
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+static void fp_fdiv_pow2_native_exec(uint64_t divisor_bits) {
+  typedef double (*F64DivFn)(double);
+  AirValue v[] = {
+    {.op=AIR_ARG, .type=AIR_F64, .imm=0},
+    {.op=AIR_IMM, .type=AIR_F64, .imm=divisor_bits},
+    {.op=AIR_FDIV, .type=AIR_F64, .a=0, .b=1},
+  };
+  uint8_t abi[1] = {1};
+  AirBlock b[] = {BLOCK(0, 3, AIR_RET, 2, 0)};
+  AirFunction f = {.v=v, .nv=3, .block=b, .nb=1, .argc=1, .param_f64=abi, .ret_f64=1};
+  AirOffsets off = {0};
+  X64Layout layout = {0};
+  X64Stream code = {0};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f, &a) && air_valid(&f));
+  assert(v[2].op == AIR_FMUL);
+  assert(x64_allocate(&f, &a, &layout) && x64_generate(&f, &a, &layout, &off, &code));
+  void *buf = mmap(NULL, code.len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  assert(buf != MAP_FAILED);
+  memcpy(buf, code.bytes, code.len);
+  assert(!mprotect(buf, code.len, PROT_READ|PROT_EXEC));
+  F64DivFn fn = (F64DivFn)buf;
+
+  volatile double d = bits_to_f64(divisor_bits);
+  const uint64_t inputs[] = {
+    f64_bits(0.0),
+    f64_bits(-0.0),
+    f64_bits(1.0),
+    f64_bits(-3.25),
+    f64_bits(4294967295.0),
+    f64_bits(DBL_MIN),                 /* 2^-1022 smallest normal */
+    f64_bits(-DBL_MIN),
+    f64_bits(DBL_TRUE_MIN),            /* 2^-1074 smallest subnormal */
+    f64_bits(-DBL_TRUE_MIN),
+    UINT64_C(0x000fffffffffffff),      /* largest positive subnormal */
+    UINT64_C(0x800fffffffffffff),      /* largest negative subnormal */
+    f64_bits(DBL_MAX),
+    f64_bits(-DBL_MAX),
+    UINT64_C(0x7ff0000000000000),      /* +inf */
+    UINT64_C(0xfff0000000000000),      /* -inf */
+    UINT64_C(0x7ff8000000001234),      /* qNaN with payload */
+    UINT64_C(0xfff8000000005678),      /* negative qNaN with payload */
+  };
+  for (size_t i = 0; i < ARRAY_SIZE(inputs); i++) {
+    volatile double x = bits_to_f64(inputs[i]);
+    double got = fn(x);
+    double ref = x / d;
+    assert(f64_bits(got) == f64_bits(ref));
+  }
+  assert(!munmap(buf, code.len));
+  release(a);
+  free(a.var_reg); free(a.var_slot);
+  free(layout.arg_is_reg); free(layout.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+}
+#endif
+
+static void fp_constant_folding_and_pow2_recip(void) {
+  /* Integer <-> float conversions. */
+  fp_fold_unary_case(AIR_I2F, AIR_F64, AIR_I64, (uint64_t)-42, f64_bits(-42.0));
+  fp_fold_unary_case(AIR_I2F, AIR_F64, AIR_I32, (uint64_t)(uint32_t)-42, f64_bits(-42.0));
+  fp_fold_unary_case(AIR_I2F, AIR_F64, AIR_I64, UINT64_C(4294967296), f64_bits(4294967296.0));
+  fp_fold_unary_case(AIR_I2F, AIR_F32, AIR_I64, (uint64_t)-17, f32_bits(-17.0f));
+  fp_fold_unary_case(AIR_U2F, AIR_F64, AIR_U64, UINT64_C(4294967296), f64_bits(4294967296.0));
+  fp_fold_unary_case(AIR_U2F, AIR_F64, AIR_U32, UINT64_C(0xffffffff), f64_bits(4294967295.0));
+  fp_fold_unary_case(AIR_U2F, AIR_F32, AIR_U32, UINT64_C(0x80000000), f32_bits(2147483648.0f));
+
+  /* Float -> integer conversions including saturation & NaN -> 0. */
+  fp_fold_unary_case(AIR_F2I, AIR_I64, AIR_F64, f64_bits(-123.75), (uint64_t)(int64_t)-123);
+  fp_fold_unary_case(AIR_F2I, AIR_I64, AIR_F64, UINT64_C(0x7ff8000000000000), 0);
+  fp_fold_unary_case(AIR_F2I, AIR_I64, AIR_F64, f64_bits(1e30), (uint64_t)INT64_MAX);
+  fp_fold_unary_case(AIR_F2I, AIR_I64, AIR_F64, f64_bits(-1e30), (uint64_t)INT64_MIN);
+  fp_fold_unary_case(AIR_F2U, AIR_U64, AIR_F64, f64_bits(-5.0), 0);
+  fp_fold_unary_case(AIR_F2U, AIR_U64, AIR_F64, f64_bits(1e30), UINT64_MAX);
+  fp_fold_unary_case(AIR_F2U, AIR_U64, AIR_F32, f32_bits(65535.9f), 65535);
+
+  /* Bitcasts (verify F32 ignores upper 32 bits) and FCONVERT / FABS / FNEG. */
+  fp_fold_unary_case(AIR_BITCAST_I2F, AIR_F64, AIR_I64,
+                     UINT64_C(0x400921fb54442d18), UINT64_C(0x400921fb54442d18));
+  fp_fold_unary_case(AIR_BITCAST_I2F, AIR_F32, AIR_I64,
+                     UINT64_C(0xdeadbeef3f800000), UINT64_C(0x3f800000));
+  fp_fold_unary_case(AIR_BITCAST_F2I, AIR_I64, AIR_F64,
+                     UINT64_C(0x8000000000000000), UINT64_C(0x8000000000000000));
+  fp_fold_unary_case(AIR_FABS, AIR_F64, AIR_F64,
+                     f64_bits(-0.0), f64_bits(0.0));
+  fp_fold_unary_case(AIR_FNEG, AIR_F32, AIR_F32,
+                     f32_bits(1.5f), f32_bits(-1.5f));
+  fp_fold_unary_case(AIR_FCONVERT, AIR_F64, AIR_F32,
+                     f32_bits(-0.25f), f64_bits(-0.25));
+
+  /* Exact IEEE-754 power-of-2 FDIV -> FMUL folding and boundaries. */
+  static const uint64_t f64_valid_pow2[] = {
+    UINT64_C(0x0010000000000000), /* +2^-1022 */
+    UINT64_C(0x8010000000000000), /* -2^-1022 */
+    UINT64_C(0x3df0000000000000), /* +2^-32 */
+    UINT64_C(0xbfe0000000000000), /* -0.5 */
+    UINT64_C(0x3ff0000000000000), /* +1.0 */
+    UINT64_C(0xbff0000000000000), /* -1.0 */
+    UINT64_C(0x41f0000000000000), /* +2^32 (4294967296.0) */
+    UINT64_C(0xc1f0000000000000), /* -2^32 */
+    UINT64_C(0x7fd0000000000000), /* +2^1022 (recip = 2^-1022 normal) */
+    UINT64_C(0xffd0000000000000), /* -2^1022 */
+  };
+  for (size_t i = 0; i < ARRAY_SIZE(f64_valid_pow2); i++) {
+    fp_fdiv_pow2_shape(AIR_F64, f64_valid_pow2[i], 1, 0, 0);
+    fp_fdiv_pow2_shape(AIR_F64, f64_valid_pow2[i], 1, 1, 0);
+    fp_fdiv_pow2_shape(AIR_F64, f64_valid_pow2[i], 1, 0, 1);
+  }
+  static const uint64_t f64_invalid_pow2[] = {
+    UINT64_C(0x0000000000000000), /* +0.0 */
+    UINT64_C(0x8000000000000000), /* -0.0 */
+    UINT64_C(0x0008000000000000), /* +2^-1023 (subnormal) */
+    UINT64_C(0x0000000000000001), /* +2^-1074 (subnormal) */
+    UINT64_C(0x7fe0000000000000), /* +2^1023 (recip = subnormal -> NOT folded!) */
+    UINT64_C(0xffe0000000000000), /* -2^1023 */
+    UINT64_C(0x7ff0000000000000), /* +inf */
+    UINT64_C(0x7ff8000000000000), /* qNaN */
+    UINT64_C(0x4008000000000000), /* 3.0 (non-pow2) */
+  };
+  for (size_t i = 0; i < ARRAY_SIZE(f64_invalid_pow2); i++)
+    fp_fdiv_pow2_shape(AIR_F64, f64_invalid_pow2[i], 0, 0, 0);
+
+  static const uint64_t f32_valid_pow2[] = {
+    UINT64_C(0x00800000), /* +2^-126 */
+    UINT64_C(0xbf800000), /* -1.0f */
+    UINT64_C(0x4f800000), /* +2^32 */
+    UINT64_C(0xfe800000), /* -2^126 */
+  };
+  for (size_t i = 0; i < ARRAY_SIZE(f32_valid_pow2); i++)
+    fp_fdiv_pow2_shape(AIR_F32, f32_valid_pow2[i], 1, 0, 0);
+  static const uint64_t f32_invalid_pow2[] = {
+    UINT64_C(0x00400000), /* +2^-127 subnormal */
+    UINT64_C(0x7f000000), /* +2^127 (recip = subnormal -> NOT folded!) */
+    UINT64_C(0x40400000), /* 3.0f */
+    UINT64_C(0x7f800000), /* +inf */
+  };
+  for (size_t i = 0; i < ARRAY_SIZE(f32_invalid_pow2); i++)
+    fp_fdiv_pow2_shape(AIR_F32, f32_invalid_pow2[i], 0, 0, 0);
+
+#if defined(__linux__) && defined(__x86_64__)
+  for (size_t i = 0; i < ARRAY_SIZE(f64_valid_pow2); i++)
+    fp_fdiv_pow2_native_exec(f64_valid_pow2[i]);
+#endif
+}
+
 int main(void) {
   extend_load_shape(0); extend_load_shape(1);
   for(unsigned t=0;t<AIR_TYPE_COUNT;t++) if(air_int_width((AirType)t)) {
@@ -1122,5 +1347,6 @@ int main(void) {
 #if defined(__linux__) && defined(__x86_64__)
   native_execution(0); native_execution(1);
 #endif
+  fp_constant_folding_and_pow2_recip();
   puts("AIR_LOCAL_PASS");
 }
