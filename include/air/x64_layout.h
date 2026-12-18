@@ -555,6 +555,14 @@ static int x64_loop_slot_weights(const AirFunction *f, const AirAllocation *a,
   return 1;
 }
 
+static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
+                                  unsigned id) {
+  if (!L->registered_frame_slots || f->v[id].op != AIR_FRAME_ADDR) return -1;
+  int slot = x64_frame_slot(f, (int64_t)f->v[id].imm);
+  return slot >= 0 && (L->registered_frame_slots & (UINT64_C(1) << (unsigned)slot))
+      ? L->frame_regs[slot] : -1;
+}
+
 static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
                                   X64Layout *L, X64ArgScratch *scratch) {
   memset(L, 0, sizeof *L);
@@ -784,6 +792,17 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
           if (r >= 0) next_write[r] = i;
           break;
         }
+        case AIR_LOAD: {
+          int r = x64_promoted_frame_reg(f, L, f->v[i].a);
+          if (r >= 0 && (!next_write[r] || a->last[i] <= next_write[r]))
+            clobbers |= X64_STABLE_HOME;
+          break;
+        }
+        case AIR_STORE: {
+          int r = x64_promoted_frame_reg(f, L, f->v[i].a);
+          if (r >= 0) next_write[r] = i;
+          break;
+        }
         case AIR_CALL:
           call_at = i;
           call_parallel = x64_parallel_call_ok(f, &f->calls[f->v[i].aux]);
@@ -875,6 +894,25 @@ static int x64_allocate_with_args(const AirFunction *f, AirAllocation *a,
         if (stable) {
           a->reg[i] = a->var_reg[v->imm];
           continue;
+        }
+      }
+      if (!f->nasms && v->op == AIR_LOAD && !air_is_float_type(v->type)) {
+        int home = x64_promoted_frame_reg(f, L, v->a);
+        if (home >= 0) {
+          int stable = clobbers & X64_STABLE_HOME;
+          if (!precomputed) {
+            stable = 1;
+            for (unsigned u = i + 1; u < b->end && u < end_use; u++)
+              if (f->v[u].op == AIR_STORE &&
+                  x64_promoted_frame_reg(f, L, f->v[u].a) == home) {
+                stable = 0;
+                break;
+              }
+          }
+          if (stable) {
+            a->reg[i] = home;
+            continue;
+          }
         }
       }
 
@@ -1004,14 +1042,6 @@ static inline int32_t x64_var_disp(const X64Layout *L, int slot) {
 }
 static inline int32_t x64_pin_disp(const X64Layout *L, int idx) {
   return L->pin_base_disp + idx * 8;
-}
-
-static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
-                                  unsigned id) {
-  if (!L->registered_frame_slots || f->v[id].op != AIR_FRAME_ADDR) return -1;
-  int slot = x64_frame_slot(f, (int64_t)f->v[id].imm);
-  return slot >= 0 && (L->registered_frame_slots & (UINT64_C(1) << (unsigned)slot))
-      ? L->frame_regs[slot] : -1;
 }
 
 static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,

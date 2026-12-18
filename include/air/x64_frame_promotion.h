@@ -24,9 +24,9 @@ static uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
     if (b->exit == AIR_JMPI || b->exit == AIR_SWITCH) return 0;
     loop |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
   }
-  if (!loop) return 0;
   uint64_t defs[X64_FRAME_BLOCKS], needs[X64_FRAME_BLOCKS], in[X64_FRAME_BLOCKS];
-  uint64_t blocked = 0, hot_reads = 0, writes = 0;
+  uint64_t blocked = 0, hot_reads = 0, any_reads = 0, writes = 0;
+  uint8_t n_ops[X64_FRAME_WORDS] = {0};
   unsigned header = f->nb;
   for (unsigned k = f->nb; k-- > 0;) {
     const AirBlock *b = &f->block[k];
@@ -67,16 +67,25 @@ static uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
       }
       uint64_t bit = UINT64_C(1) << (unsigned)slot;
       weights[slot] = air_pgo_add_sat(weights[slot], block_w);
+      if (n_ops[slot] < 255u) n_ops[slot]++;
       if (v->op == AIR_STORE) defs[k] |= bit;
       else {
         needs[k] |= bit & ~defs[k];
+        any_reads |= bit;
         if (hot && (!f->block_counts || f->block_counts[k] > 0)) hot_reads |= bit;
       }
     }
     writes |= defs[k];
     if (k == header) header = f->nb;
   }
-  uint64_t mask = hot_reads & writes & ~blocked;
+  uint64_t read_cand = loop ? hot_reads : any_reads;
+  if (!loop) {
+    /* In loop-free functions, only promote non-escaping slots with >= 3
+     * accesses (e.g. 1 store + >= 2 loads) so callee-save push/pop pays off. */
+    for (unsigned s = 0; s < X64_FRAME_WORDS; s++)
+      if (n_ops[s] < 3u) read_cand &= ~(UINT64_C(1) << s);
+  }
+  uint64_t mask = read_cand & writes & ~blocked;
   if (!mask) return 0;
   /* Start must-def at top except at the only entry. Propagate intersection
    * of predecessor OUT sets (IN union local definitions). Failed convergence

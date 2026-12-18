@@ -2417,6 +2417,40 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
         unsigned we = ws + win_max < reg_end ? ws + win_max : reg_end;
         unsigned wlen = we - ws;
         if (wlen < 4) continue;
+        if (mode == AIR_SCHED_MODE_FAST && wlen <= SCHED_WINDOW_FAST) {
+          /* In Tier-1 FAST mode, skip scheduling windows that have no
+           * multi-cycle ops and comfortable register pressure (peak_live < limit - 3),
+           * since list scheduling cannot reduce latency stalls or spills there. */
+          int has_multi_cycle = 0;
+          uint8_t die_g[SCHED_WINDOW_FAST] = {0}, die_f[SCHED_WINDOW_FAST] = {0};
+          int live_g = 0, live_f = 0, peak_g = 0, peak_f = 0;
+          unsigned wlo = b->start + ws, whi = b->start + we;
+          for (unsigned idx = 0; idx < wlen; idx++) {
+            live_g -= die_g[idx];
+            live_f -= die_f[idx];
+            unsigned gid = wlo + idx;
+            const AirValue *wv = &f->v[gid];
+            if (op_latency(wv, tgt) > tgt->lat_alu) {
+              has_multi_cycle = 1;
+              break;
+            }
+            int live = !alloc || !alloc->last || alloc->last[gid] != 0;
+            uint8_t wrc = value_reg_class(wv, live);
+            if (wrc == RC_GPR) {
+              if (++live_g > peak_g) peak_g = live_g;
+              unsigned lu = last_use[(wlo - b->start) + idx];
+              if (lu > gid + 1 && lu - 1 < whi) die_g[lu - 1 - wlo]++;
+            } else if (wrc == RC_FPR) {
+              if (++live_f > peak_f) peak_f = live_f;
+              unsigned lu = last_use[(wlo - b->start) + idx];
+              if (lu > gid + 1 && lu - 1 < whi) die_f[lu - 1 - wlo]++;
+            }
+          }
+          if (!has_multi_cycle &&
+              peak_g + 3 < (int)tgt->gpr_limit &&
+              peak_f + 3 < (int)tgt->fpr_limit)
+            continue;
+        }
         if (wlen <= SCHED_APTER_MAX) {
           ok = schedule_window_apter64(f, alloc, k, b->start + ws, b->start + we,
                                        tgt, last_use, bidir, boost_exit,
