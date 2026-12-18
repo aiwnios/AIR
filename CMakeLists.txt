@@ -74,6 +74,9 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_driver COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/native_driver_test.py" "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    add_test(NAME air_c23_native_asm_side_sections COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/asm_side_sections.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc")
     add_test(NAME air_c23_native_gnuc_compat COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/gnuc_compat.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc")

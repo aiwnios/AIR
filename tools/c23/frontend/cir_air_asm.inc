@@ -173,7 +173,8 @@ static size_t emit_raw_text(FILE *out,Fn *s,const AirReloc *rel,const uint8_t *b
   AirReloc r=*rel;
   if(r.kind!=AIR_RELOC_RAW||r.id>=s->f.nasms||r.count!=1)fe_error(s->at,"invalid inline assembler relocation ID");
   const AirRawAsm *a=&s->f.asms[r.id];
-  if(r.site>size||a->len>size-r.site||memcmp(bytes+r.site,a->bytes,a->len))
+  /* Side-section-only templates can have no primary bytes to compare. */
+  if(r.site>size||a->len>size-r.site||(a->len&&memcmp(bytes+r.site,a->bytes,a->len)))
     fe_error(s->at,"inline assembler relocation differs from AIR machine bytes");
   PlacementMark *mark=s->placement_marks;
   while(mark&&mark->raw!=r.id)mark=mark->next;
