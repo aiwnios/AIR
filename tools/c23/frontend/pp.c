@@ -66,6 +66,7 @@ typedef struct PackEntry {
 enum { MACRO_FILTER_BITS = 16384 };
 typedef struct {
   TokenPool *pool;
+  TokenBlock *free_blocks;
   Macro *table[NBUCKET];
   /* A small, monotonic one-hash filter avoids touching the much larger
      macro table for typical non-macro identifiers. */
@@ -167,8 +168,20 @@ static void put(PP *p, Seq *s, const Tok *t, Hidden *h) {
   TokenPool *pool = p->pool;
   if (pool->next == pool->end) {
     TokenBlock **slot = pool->active ? &pool->active->next : &pool->first;
-    if (!*slot)
-      *slot = fe_alloc(sizeof **slot);
+    if (!*slot) {
+      /* Recycle blocks across #include scopes instead of calloc+free per file;
+         every PToken field is written below before use. */
+      if (p->free_blocks) {
+        *slot = p->free_blocks;
+        p->free_blocks = p->free_blocks->next;
+        (*slot)->next = NULL;
+      } else {
+        *slot = malloc(sizeof **slot);
+        if (!*slot)
+          fe_error((SrcLoc){0}, "out of memory");
+        (*slot)->next = NULL;
+      }
+    }
     pool->active = *slot;
     pool->next = (*slot)->nodes;
     pool->end = pool->next + PP_TOKENS_PER_BLOCK;
@@ -929,9 +942,22 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
              "excessive macro nesting");
   Seq out = {0};
   for (PToken *n = input.first; n;) {
+    PToken *rest = n->next;
+    /* Non-identifiers (punctuation, numbers, strings, newlines) cannot be
+       macros, poisoned names, or 'defined' operators; pass them through
+       without copying 48-byte Tok values or checking p->testing/lookup. */
+    if (n->t.kind != T_IDENT) {
+      n->source_token = false;
+      n->t.pack = p->pack;
+      n->next = NULL;
+      if (out.last) out.last->next = n;
+      else out.first = n;
+      out.last = n;
+      n = rest;
+      continue;
+    }
     check_source_token(p, n);
     Tok t = n->t;
-    PToken *rest = n->next;
     if (p->testing == TEST_IF && fe_eq(t, "defined")) {
       bool paren = rest && fe_eq(rest->t, "(");
       if (paren)
@@ -2110,21 +2136,23 @@ static void flush(PP *p, Seq *pending, Tokens *out) {
   if (!pending->first)
     return;
   Seq v = expand(p, *pending, 0);
+  bool asm_cpp = p->opt->assembler_cpp;
   bool asm_comment=false, bad_quote=false;
   for (PToken *n = v.first; n; n = n->next) {
-    Tok t = n->t;
-    if(p->opt->assembler_cpp&&fe_eq(t,"#"))asm_comment=true;
-    if (!asm_comment && t.kind == T_PUNCT && (strchr(t.text, '\'') || strchr(t.text, '"'))) {
+    const Tok *t = &n->t;
+    if(asm_cpp&&fe_token_eq(t,"#"))asm_comment=true;
+    /* Unterminated quote tokens from lex.c are always single-byte T_PUNCT. */
+    if (!asm_comment && t->kind == T_PUNCT && (t->text[0] == '\'' || t->text[0] == '"')) {
       /* A lone quote here is already a separate preprocessing token. Report
          the other active literals in this batch before rejecting the output. */
-      fe_semantic_error(t.loc, "missing terminating %c character", t.text[0]);
+      fe_semantic_error(t->loc, "missing terminating %c character", t->text[0]);
       bad_quote=true;
       continue;
     }
-    *fe_append_token(out) = t;
+    *fe_append_token(out) = *t;
   }
   if(bad_quote)exit(1);
-  if(p->opt->assembler_cpp)
+  if(asm_cpp)
     fe_push(out,(Tok){.kind=T_NL,.text="\n"});
   *pending = (Seq){0};
 }
@@ -2559,10 +2587,12 @@ static void process(PP *p, const char *path, const char *input, int idir,
    * Their spelling and path pointers refer to independent stable storage. */
   free(lex.data);
   p->pool = parent_pool;
-  while (local.first) {
-    TokenBlock *next = local.first->next;
-    free(local.first);
-    local.first = next;
+  if (local.first) {
+    TokenBlock *tail = local.first;
+    while (tail->next)
+      tail = tail->next;
+    tail->next = p->free_blocks;
+    p->free_blocks = local.first;
   }
   p->active_key = parent_key;
   p->physical_path = parent_path;
@@ -2863,6 +2893,11 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     process(p, f, fe_read(f), found, &out);
   }
   process(p, path, input, -1, &out);
+  while (p->free_blocks) {
+    TokenBlock *next = p->free_blocks->next;
+    free(p->free_blocks);
+    p->free_blocks = next;
+  }
   dump_state = options->dump_macros ? p : NULL;
   SrcLoc eof = out.len ? out.data[out.len - 1].loc : (SrcLoc){path, 1, 1};
   fe_push(&out, (Tok){.kind=T_EOF,.text="",.loc=eof});

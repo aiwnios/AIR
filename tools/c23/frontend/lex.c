@@ -153,13 +153,25 @@ static bool contextual_header(const Tokens *v, size_t bol) {
  * referenced by macros, diagnostic paths and the AST. Keep stable, packed
  * NUL-terminated bytes; reserve on demand, not proportional to huge comments.
  * A short synthetic input (e.g. ##) must not commit an entire page. */
+/* Single-byte ASCII tokens account for ~44% of all tokens; reuse immutable
+   2-byte strings in .rodata so they never touch SpellPool or memcpy. */
+#define FE_C4(x) {(char)(x),0},{(char)((x)+1),0},{(char)((x)+2),0},{(char)((x)+3),0}
+#define FE_C16(x) FE_C4(x),FE_C4((x)+4),FE_C4((x)+8),FE_C4((x)+12)
+static const char single_byte_text[128][2]={
+  FE_C16(0),FE_C16(16),FE_C16(32),FE_C16(48),
+  FE_C16(64),FE_C16(80),FE_C16(96),FE_C16(112)
+};
+#undef FE_C16
+#undef FE_C4
+
 typedef struct { char *next; size_t left, chunk; } SpellPool;
 static const char *save_spelling(SpellPool *pool,const char *s,size_t n) {
   if(n==SIZE_MAX)fe_error((SrcLoc){0},"token too large");
   size_t need=n+1;
   if(pool->left<need) {
     pool->left=need>pool->chunk?need:pool->chunk;
-    pool->next=fe_alloc(pool->left);
+    pool->next=malloc(pool->left);
+    if(!pool->next)fe_error((SrcLoc){0},"out of memory");
   }
   char *out=pool->next;
   memcpy(out,s,n); out[n]=0;
@@ -169,6 +181,8 @@ static const char *save_spelling(SpellPool *pool,const char *s,size_t n) {
 
 Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool keep_comments) {
   Source s=prepare(input); size_t i=0,line=0,bol=0; Tokens v={0}; bool spaced=false;
+  /* Token count is unknown: cap the estimate for large comments or strings. */
+  if(s.length>=64) fe_reserve_tokens(&v,(s.length<24576?s.length:24576)/6);
   SpellPool spell={.chunk=s.length<2048?2*s.length:4096};
   unsigned start=ID_LETTER|(assembler_cpp?0:ID_DOLLAR), more=start|ID_DIGIT;
   for(;;) {
@@ -179,7 +193,10 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
       if(v.len && v.data[v.len-1].kind!=T_NL) fe_push(&v,(Tok){.kind=T_NL,.text="\n",.loc=loc});
       fe_push(&v,(Tok){.kind=T_EOF,.text="",.loc=loc}); break;
     }
-    if(c==' '||c=='\t'||c=='\v'||c=='\f') { spaced=true; ++i; continue; }
+    if(c==' '||c=='\t'||c=='\v'||c=='\f') {
+      do { ++i; c=(unsigned char)s.text[i]; } while(c==' '||c=='\t'||c=='\v'||c=='\f');
+      spaced=true; continue;
+    }
     if(c=='\n') { fe_push(&v,(Tok){.kind=T_NL,.text="\n",.loc=loc}); ++i; bol=v.len; spaced=false; continue; }
     if(c=='/' && (p[1]=='/' || p[1]=='*')) {
       if(p[1]=='/') { while(*q && *q!='\n') ++q; }
@@ -202,8 +219,10 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
     }
     TokenKind kind;
     bool extended=false;
-    size_t n=quote_prefix(p);
-    if(n) {
+    size_t n=0;
+    /* Guard quote_prefix behind starting-byte checks so common tokens skip it. */
+    if(c=='"' || c=='\'' || ((c=='u'||c=='U'||c=='L') && (n=quote_prefix(p)))) {
+      if(!n) n=1;
       char delim=p[n-1]; kind=delim=='"'?T_STRING:T_CHARACTER;
       q=p+n;
       while(*q && *q!='\n' && *q!=delim) {
@@ -218,6 +237,21 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
            file before #if eliminates the group. Preserve prefix boundaries. */
         kind=n>1?T_IDENT:T_PUNCT; q=p+(n>1?n-1:1);
       }
+    } else if((id_class[c]&start) ||
+              ((c>=128 || c=='\\') && (n=extended_idunit(p,true,loc,assembler_cpp)))) {
+      kind=T_IDENT;
+      extended=c>=128 || c=='\\';
+      q=p+(extended?n:1);
+      while(id_class[(unsigned char)*q]&more)++q;
+      if((unsigned char)*q>=128 || *q=='\\') {
+        for(;;) {
+          while(id_class[(unsigned char)*q]&more)++q;
+          if((unsigned char)*q<128 && *q!='\\')break;
+          n=extended_idunit(q,false,loc,assembler_cpp);
+          if(!n)break;
+          q+=n; extended=true;
+        }
+      }
     } else if(digit(c) || (c=='.' && digit((unsigned char)p[1]))) {
       kind=T_NUMBER; q=p+1;
       while(*q) {
@@ -225,24 +259,12 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
         /* Each pp-number production consumes a whole unit: the e in 'e
            cannot also start an exponent-sign pair.  After an apostrophe
            only a digit or basic nondigit is allowed, not an arbitrary XID. */
-        if(strchr("eEpP",*q) && (q[1]=='+'||q[1]=='-')) { q+=2; continue; }
+        if((*q=='e'||*q=='E'||*q=='p'||*q=='P') && (q[1]=='+'||q[1]=='-')) { q+=2; continue; }
         if(*q=='\'' && (digit((unsigned char)q[1]) || letter((unsigned char)q[1]) ||
                          q[1]=='_')) { q+=2; continue; }
         if(id_class[(unsigned char)*q]&more){++q;continue;}
         if((unsigned char)*q<128 && *q!='\\')break;
         n=extended_idunit(q,false,loc,assembler_cpp); if(!n)break; q+=n;
-      }
-    } else if((id_class[c]&start) ||
-              ((c>=128 || c=='\\') && (n=extended_idunit(p,true,loc,assembler_cpp)))) {
-      kind=T_IDENT;
-      extended=c>=128 || c=='\\';
-      q=p+(extended?n:1);
-      for(;;) {
-        while(id_class[(unsigned char)*q]&more)++q;
-        if((unsigned char)*q<128 && *q!='\\')break;
-        n=extended_idunit(q,false,loc,assembler_cpp);
-        if(!n)break;
-        q+=n; extended=true;
       }
     } else {
       kind=T_PUNCT;
@@ -251,7 +273,7 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
     }
     size_t len=(size_t)(q-p);
     Tok *t=fe_append_token(&v);
-    *t=(Tok){.kind=kind,.text=save_spelling(&spell,p,len),.loc=loc,.spaced=spaced};
+    *t=(Tok){.kind=kind,.text=len==1 && c<128 ? single_byte_text[c] : save_spelling(&spell,p,len),.loc=loc,.spaced=spaced};
     if(extended)validate_name(t);
     i+=len; spaced=false;
   }
@@ -292,10 +314,18 @@ static bool must_separate(const Tok *a,const Tok *b,unsigned dots) {
     /* Two single dots do not form a punctuation token. They must stay
        adjacent in e.g. .data..percpu, unless a third would form "...". */
     if(!strcmp(x,".") && ((dots>=2 && *y=='.') || digit((unsigned char)*y)))return true;
-    size_t n=strlen(x);
-    for(size_t i=0;i<sizeof longpunct/sizeof *longpunct;i++) {
-      const char *p=longpunct[i]; size_t m=strlen(p);
-      if(n<m && !memcmp(p,x,n) && !strncmp(y,p+n,m-n))return true;
+    /* Common delimiters like ; ( ) , { } [ ] cannot start any multi-byte punctuator. */
+    switch(x[0]) {
+      case '%': case '.': case '<': case '>': case '-': case '+': case '=':
+      case '!': case '&': case '|': case '*': case '/': case '^': case '#': case ':': {
+        size_t n=strlen(x);
+        for(size_t i=0;i<sizeof longpunct/sizeof *longpunct;i++) {
+          const char *p=longpunct[i]; size_t m=strlen(p);
+          if(n<m && !memcmp(p,x,n) && !strncmp(y,p+n,m-n))return true;
+        }
+        break;
+      }
+      default: break;
     }
   }
   return false;

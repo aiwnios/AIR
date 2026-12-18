@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static void *resize(void *p,size_t n,size_t width) {
   if (width && n > SIZE_MAX/width) fe_error((SrcLoc){0},"allocation exceeds target size");
@@ -19,8 +20,11 @@ void *fe_alloc(size_t bytes) {
 
 char *fe_copy(const char *text,size_t bytes) {
   if (bytes == SIZE_MAX) fe_error((SrcLoc){0},"string too large");
-  char *p = fe_alloc(bytes+1);
+  /* Every byte up to bytes+1 is initialized below, so avoid calloc zeroing. */
+  char *p = malloc(bytes+1);
+  if (!p) fe_error((SrcLoc){0},"out of memory");
   memcpy(p,text,bytes);
+  p[bytes]=0;
   return p;
 }
 
@@ -33,7 +37,13 @@ char *fe_read(const char *filename) {
   FILE *in = !strcmp(filename,"-") ? stdin : fopen(filename,"rb");
   if (!in) fe_error((SrcLoc){filename,1,1},"%s",strerror(errno));
   size_t used=0, cap=4096;
-  char *p=fe_alloc(cap);
+  struct stat st;
+  if (in!=stdin && !fstat(fileno(in),&st) && S_ISREG(st.st_mode) && st.st_size>=0) {
+    uintmax_t sz=(uintmax_t)st.st_size;
+    if (sz <= SIZE_MAX-2) cap=(size_t)sz+2;
+  }
+  char *p=malloc(cap);
+  if (!p) fe_error((SrcLoc){0},"out of memory");
   while (true) {
     if (cap-used <= 1) { cap=grow(cap); p=resize(p,cap,1); }
     used+=fread(p+used,1,cap-used-1,in);
@@ -46,11 +56,19 @@ char *fe_read(const char *filename) {
   return p;
 }
 
-Tok *fe_append_token(Tokens *v) {
-  if (v->len==v->cap) {
-    v->cap=grow(v->cap);
-    v->data=resize(v->data,v->cap,sizeof *v->data);
-  }
+void fe_reserve_tokens(Tokens *v,size_t extra) {
+  if (extra > SIZE_MAX - v->len) fe_error((SrcLoc){0},"allocation exceeds target size");
+  size_t need = v->len + extra;
+  if (need <= v->cap) return;
+  size_t cap = v->cap ? v->cap : 16;
+  while (cap < need) cap = grow(cap);
+  v->cap = cap;
+  v->data = resize(v->data, cap, sizeof *v->data);
+}
+
+Tok *fe_grow_tokens(Tokens *v) {
+  v->cap=grow(v->cap);
+  v->data=resize(v->data,v->cap,sizeof *v->data);
   return &v->data[v->len++];
 }
 
