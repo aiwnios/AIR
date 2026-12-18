@@ -3,13 +3,13 @@
  * rest instead of producing an unconditional false (or claiming support). */
 typedef enum {
     HA_REPRODUCIBLE, HA_UNSEQUENCED, HA_NOINLINE, HA_NOIPA, HA_ALWAYS_INLINE,
-    HA_RETURNS_TWICE, HA_USED, HA_RETAIN, HA_WEAK, HA_SECTION, HA_ALIAS, HA_VISIBILITY
+    HA_RETURNS_TWICE, HA_PACKED, HA_USED, HA_RETAIN, HA_WEAK, HA_SECTION, HA_ALIAS, HA_VISIBILITY
 } HasAttr;
 
 static int query_attr_name(Tok t) {
     static const char *names[] = {
         "reproducible", "unsequenced", "noinline", "noipa", "always_inline",
-        "returns_twice", "used", "retain", "weak", "section", "alias", "visibility"
+        "returns_twice", "packed", "used", "retain", "weak", "section", "alias", "visibility"
     };
     const char *p=t.text;size_t len=strlen(p);
     if(len>4&&p[0]=='_'&&p[1]=='_'&&p[len-2]=='_'&&p[len-1]=='_'){
@@ -38,6 +38,7 @@ static bool query_attributes(const FeAttrs *a,HasAttr kind,const char *arg) {
     case HA_NOIPA:return a->noipa_at.path!=NULL;
     case HA_ALWAYS_INLINE:return a->always_inline;
     case HA_RETURNS_TWICE:return a->returns_twice;
+    case HA_PACKED:return a->packed;
     case HA_USED:return a->used;
     case HA_RETAIN:return a->retain;
     case HA_WEAK:return a->weak;

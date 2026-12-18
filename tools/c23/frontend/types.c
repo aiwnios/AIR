@@ -1034,7 +1034,7 @@ Type *fe_default_arg_type(Type *t){
   if(fe_is_bool(t)||(fe_is_integer(t)&&t->rank&&t->rank<3))return fe_integer(32,false,3);
   return t;
 }
-static bool legacy_parameter_name(Parser *p,Tok t) {
+bool p_legacy_identifier(Parser *p,Tok t) {
   static const char *const keywords[]={
     "break","case","continue","default","do","else","for","goto","if",
     "return","sizeof","switch","while","_Alignof","_Generic","_Static_assert",NULL
@@ -1047,13 +1047,13 @@ static void parameters(Parser *p,Shape *d) {
   d->prototype=true;
   if(p_accept(p,")")) { d->prototype=!p->options || p->options->c23; return; }
   Var **next=&d->params;
-  if(legacy_parameter_name(p,p_peek(p))){
+  if(p_legacy_identifier(p,p_peek(p))){
     /* Parse the extension here, then diagnose it as a definition (or a
        forbidden identifier-only declaration) when the context is known. */
     d->old_style=true;d->prototype=false;
     do{
       Tok id=p_peek(p);
-      if(!legacy_parameter_name(p,id))fe_error(id.loc,"expected a parameter identifier");
+      if(!p_legacy_identifier(p,id))fe_error(id.loc,"expected a parameter identifier");
       p_next(p);
       for(Var *v=d->params;v;v=v->next)
         if(!strcmp(v->name,id.text))fe_error(id.loc,"duplicate parameter name '%s'",id.text);
@@ -1618,6 +1618,10 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   for(Member *m=members;m;m=m->next) {
     Field *f=m->field;Type *ft=f->type;unsigned width=f->bit_width;
     Attrs fa=final_attrs(ft);
+    /* A field's own attribute is queryable. Neither a packed containing
+       record nor pragma pack decorates its individual field declarations. */
+    if((fa.packed&&!fa.type_alias)||m->post_packed)
+      fe_attr_merge(&f->attrs,&(FeAttrs){.loc=start.loc,.packed=true});
     bool packed=att.packed||fa.packed||m->post_packed;
     unsigned a=packed?1:ft->align,requested=fa.type_alias?0:fa.alignment;
     /* Alignment of the typedef is part of the member type. Unlike an
@@ -1665,6 +1669,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
     Field *one=tag->fields,*two=t->fields;
     for(;one&&two;one=one->next,two=two->next)fe_attr_merge(&one->attrs,two->attrs);
   }
+  if(att.packed)fe_attr_merge(&tag->tag_attrs,&(FeAttrs){.loc=start.loc,.packed=true});
   if(att.transparent.text)mark_transparent(tag,att.transparent);
   complete_qualifiers(tag);return tag;
 }
@@ -1935,6 +1940,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
       if(conflict_at.path||(nold!=nnew&&!recovering_range))
         fe_semantic_error(conflict_at.path?conflict_at:start.loc,"conflicting redefinition of enum '%s'",name);
     }
+    if(att.packed)fe_attr_merge(&t->tag_attrs,&(FeAttrs){.loc=start.loc,.packed=true});
     if(!fixed&&!old) {
       bool uns=!down.negative;
       bool narrow=att.packed||(p->options&&p->options->short_enums);

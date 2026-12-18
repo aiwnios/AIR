@@ -162,6 +162,13 @@ def main():
                 assert proc.returncode == 0, (proc.args, proc.stderr)
             return proc
 
+        # Diagnose both dangling delimiters, but not one inside an excluded group.
+        quotes = run("#if 0\n'\n#endif\n1'2'\n\"\n", "-E",
+                     diag="missing terminating ' character")
+        assert quotes.stderr.count("missing terminating") == 2, quotes.stderr
+        assert ':4:4:' in quotes.stderr and ':5:1:' in quotes.stderr, quotes.stderr
+        assert not quotes.stdout, quotes.stdout
+
         stamp = p / "stamp.c"
         header = p / "stamp.h"
         header.write_text("__TIMESTAMP__\n")

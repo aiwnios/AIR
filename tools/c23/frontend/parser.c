@@ -387,8 +387,16 @@ static void old_parameters(Parser *p,Type *t){
     }while(p_accept(p,","));
     p_expect(p,";");
   }
-  for(Var *param=t->params;param;param=param->next)
-    if(!param->type)fe_error(param->loc,"missing declaration of parameter '%s'",param->name);
+  for(Var *param=t->params;param;param=param->next){
+    if(param->type)continue;
+    if(!p->options || p->options->standard_year>=1999)
+      fe_error(param->loc,"missing declaration of parameter '%s'",param->name);
+    const FeOptions *o=p->options;
+    if(o->warn_missing_param_type>0||(!o->warn_missing_param_type&&o->wextra))
+      fe_group_warn(param->loc,o->missing_param_type_severity,
+                    "type of '%s' defaults to 'int' [-Wmissing-parameter-type]",param->name);
+    param->type=param->declared_param_type=fe_integer(32,false,3);
+  }
   p_leave(p);
 }
 static void old_style_definition_diagnostic(Parser *p,SrcLoc loc) {
@@ -575,7 +583,14 @@ typedef struct {
 static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selection) {
   Tok begin=p_peek(p); Stmt *out=statement(S_BLOCK,begin.loc); Stmt **tail=&out->body;
   if (is_assert(p)) { p_static_assertion(p); return out; }
-  unsigned sc=0; FeAttrs *leading=NULL; Type *base=p_typespec_attrs(p,&sc,&leading);
+  /* C90 permits a function definition without declaration-specifiers. Only
+     synthesize the return type here, never in the general type-name parser:
+     casts, prototype operands and modern dialects still need real types. */
+  const FeOptions *o=p->options;
+  bool implicit_result=file && o && o->standard_year<1999 &&
+    p->pos+1<p->len && fe_eq(p->toks[p->pos+1],"(") && p_legacy_identifier(p,begin);
+  unsigned sc=0; FeAttrs *leading=NULL;
+  Type *base=implicit_result?fe_integer(32,false,3):p_typespec_attrs(p,&sc,&leading);
   if (p_accept(p,";")) {
     if(selection)selection->separator=true;
     fe_attr_validate(p,leading,ATTR_TYPE_ONLY);
@@ -619,6 +634,14 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
     FeAttrs *attrs=NULL;fe_attr_merge(&attrs,leading);
     Type *t=p_declarator_attrs(p,base,&name,false,&attrs);
     if (!name) fe_error(loc,"missing declarator name");
+    if(implicit_result){
+      if(t->kind!=TY_FN || (!t->old_style&&!fe_eq(p_peek(p),"{")))
+        fe_error(loc,"omitted declaration specifiers require a function definition");
+      if(o->warn_implicit_int>0)
+        fe_group_warn(loc,o->implicit_int_severity,"return type defaults to 'int' [-Wimplicit-int]");
+      else if(o->warn_return_type>0||(!o->warn_return_type&&o->wall))
+        fe_group_warn(loc,o->return_type_severity,"return type defaults to 'int' [-Wreturn-type]");
+    }
     if(selection)++selection->count;
     if(file&&(sc&SC_AUTO)&&!(sc&SC_INFER)){
       fe_semantic_error(loc,"file-scope declaration of '%s' specifies 'auto'",name);

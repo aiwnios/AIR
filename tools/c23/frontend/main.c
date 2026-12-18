@@ -209,7 +209,23 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-Wno-overflow")) o.no_warn_overflow=true;
     else if (!strcmp(a,"-Wswitch-outside-range")) o.no_warn_switch_range=false;
     else if (!strcmp(a,"-Wno-switch-outside-range")) o.no_warn_switch_range=true;
+    else if(!strcmp(a,"-Wall")||!strcmp(a,"-Wextra")||!strcmp(a,"-W")){
+      if(!strcmp(a,"-Wall"))o.wall=true;else o.wextra=true;
+      (void)fe_attr_option(&o,a);
+    }
     else if(fe_attr_option(&o,a)) continue;
+    else if(!strcmp(a,"-Wimplicit-int"))o.warn_implicit_int=1;
+    else if(!strcmp(a,"-Wno-implicit-int"))o.warn_implicit_int=-1;
+    else if(!strcmp(a,"-Werror=implicit-int")){o.warn_implicit_int=1;o.implicit_int_severity=1;}
+    else if(!strcmp(a,"-Wno-error=implicit-int"))o.implicit_int_severity=-1;
+    else if(!strcmp(a,"-Wreturn-type"))o.warn_return_type=1;
+    else if(!strcmp(a,"-Wno-return-type"))o.warn_return_type=-1;
+    else if(!strcmp(a,"-Werror=return-type")){o.warn_return_type=1;o.return_type_severity=1;}
+    else if(!strcmp(a,"-Wno-error=return-type"))o.return_type_severity=-1;
+    else if(!strcmp(a,"-Wmissing-parameter-type"))o.warn_missing_param_type=1;
+    else if(!strcmp(a,"-Wno-missing-parameter-type"))o.warn_missing_param_type=-1;
+    else if(!strcmp(a,"-Werror=missing-parameter-type")){o.warn_missing_param_type=1;o.missing_param_type_severity=1;}
+    else if(!strcmp(a,"-Wno-error=missing-parameter-type"))o.missing_param_type_severity=-1;
     else if(!strcmp(a,"-Wundef"))o.warn_undef=true;
     else if(!strcmp(a,"-Wno-undef"))o.warn_undef=false;
     else if(!strcmp(a,"-Werror=date-time"))o.error_date_time=true;
@@ -228,9 +244,9 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-Wno-missing-prototypes"))o.warn_missing_prototypes=false;
     else if(!strcmp(a,"-Wvla"))o.warn_vla=true;
     else if(!strcmp(a,"-Wno-vla"))o.warn_vla=false;
-    else if(!strcmp(a,"-Wall")||!strcmp(a,"-Wextra")||!strcmp(a,"-W")||!strcmp(a,"-Wunused")||
-            !strcmp(a,"-Werror=implicit-function-declaration")||!strcmp(a,"-Werror=implicit-int")||
-            !strcmp(a,"-Werror=return-type")||(pref(a,"-Wno-")&&strcmp(a,"-Wno-error"))) {
+    else if(!strcmp(a,"-Wunused")||
+            !strcmp(a,"-Werror=implicit-function-declaration")||
+            (pref(a,"-Wno-")&&strcmp(a,"-Wno-error"))) {
       /* Implicit declarations/types and invalid explicit returns are
          always diagnosed. Groups enable only implemented diagnostic kinds;
          a disabled kind never affects generated code. */

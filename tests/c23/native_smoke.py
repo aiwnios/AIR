@@ -950,6 +950,20 @@ int main(void) <%
         run(cc, "-std=c17", "-Werror", "-Wstrict-prototypes", "-Wno-error=strict-prototypes",
             "-Wold-style-definition", "-Wno-error=old-style-definition",
             "-fsyntax-only", "prototype.c", stderr=sp.PIPE)
+        implicit = str(Path(__file__).with_name("frontend") / "c90_implicit_definition.c")
+        for dialect in ("c89", "gnu89"):
+            for opt in ("-O0", "-O2"):
+                run(cc, "-std="+dialect, "-pedantic-errors", opt, implicit, "-o", "legacy")
+                run(str(root / "legacy"))
+        for dialect in ("gnu99", "c17", "c23", "gnu23"):
+            bad = sp.run([cc, "-std="+dialect, "-fsyntax-only", implicit],
+                         cwd=root, env=env, capture_output=True, text=True)
+            assert bad.returncode and "expected a type specifier" in bad.stderr, bad
+        for flag, msg in (("-Werror=implicit-int", "return type defaults"),
+                          ("-Werror=missing-parameter-type", "defaults to 'int'")):
+            bad = sp.run([cc, "-std=gnu89", flag, "-fsyntax-only", implicit],
+                         cwd=root, env=env, capture_output=True, text=True)
+            assert bad.returncode and msg in bad.stderr, bad
         (root / "c23-legacy-def.c").write_text("""
 int f(double, int, int);
 int f(x,y,z) signed char z; float x; short y; {

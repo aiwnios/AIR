@@ -212,6 +212,7 @@ void fe_attr_merge(FeAttrs **out,FeAttrs *a) {
   if(a->nodiscard && (!d->nodiscard || !*d->nodiscard)){
     d->nodiscard=a->nodiscard;d->nodiscard_at=a->nodiscard_at;
   }
+  d->packed|=a->packed;
   d->maybe_unused|=a->maybe_unused;d->used|=a->used;d->retain|=a->retain;d->weak|=a->weak;d->always_inline|=a->always_inline;d->noinline|=a->noinline;d->gnu_inline|=a->gnu_inline;d->uninitialized|=a->uninitialized;d->returns_twice|=a->returns_twice;
   if(a->visibility){
     if(d->visibility&&d->visibility!=a->visibility)

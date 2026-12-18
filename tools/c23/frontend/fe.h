@@ -31,6 +31,9 @@ typedef struct {
   int warn_c11_c23; /* zero pedantic default, positive enabled, negative disabled */
   bool warn_missing_declarations, warn_missing_prototypes, warn_vla, no_attributes;
   bool warn_strict_prototypes;
+  bool wall, wextra;
+  int warn_implicit_int, implicit_int_severity, warn_return_type, return_type_severity;
+  int warn_missing_param_type, missing_param_type_severity;
   int warn_old_style_definition; /* -1 disabled, 0 dialect default, 1 enabled */
   int strict_proto_severity, old_style_severity; /* -1 warning, 0 inherit, 1 error */
   bool no_warn_overflow,no_warn_switch_range,no_warn_varargs;
@@ -103,7 +106,7 @@ enum { FE_DEPRECATED=1, FE_UNUSED_RESULT=2, FE_UNUSED_VARIABLE=4,
        FE_UNUSED_PARAMETER=8, FE_UNUSED_LABEL=16 };
 typedef struct FeAttrs FeAttrs;
 typedef enum { FE_VIS_NONE, FE_VIS_DEFAULT, FE_VIS_HIDDEN, FE_VIS_INTERNAL, FE_VIS_PROTECTED } FeVisibility;
-struct FeAttrs { Tok cleanup; SrcLoc loc,gnu_const,nodiscard_at,noreturn_at,noipa_at,fallthrough_at,deprecated_at,maybe_unused_at; const char *deprecated,*nodiscard,*section,*alias; FeVisibility visibility; bool maybe_unused,used,retain,weak,always_inline,noinline,gnu_inline,uninitialized,returns_twice; };
+struct FeAttrs { Tok cleanup; SrcLoc loc,gnu_const,nodiscard_at,noreturn_at,noipa_at,fallthrough_at,deprecated_at,maybe_unused_at; const char *deprecated,*nodiscard,*section,*alias; FeVisibility visibility; bool packed,maybe_unused,used,retain,weak,always_inline,noinline,gnu_inline,uninitialized,returns_twice; };
 typedef enum { ATTR_NONE, ATTR_DEPRECATED, ATTR_NODISCARD, ATTR_NORETURN, ATTR_FALLTHROUGH, ATTR_MAYBE_UNUSED, ATTR_SECTION, ATTR_USED, ATTR_RETAIN, ATTR_WEAK, ATTR_ALIAS, ATTR_ALWAYS_INLINE, ATTR_NOINLINE, ATTR_NOIPA, ATTR_GNU_INLINE, ATTR_UNINITIALIZED, ATTR_RETURNS_TWICE, ATTR_VISIBILITY, ATTR_GNU_CONST, ATTR_CLEANUP } FeAttrKind;
 /* Shared by parsing and __has_c_attribute: do not advertise ignored tokens. */
 static inline FeAttrKind fe_standard_attr(Tok t) {
@@ -262,6 +265,7 @@ Type *fe_restrict_type(Type *type,SrcLoc at,const char *alias);
 Type *fe_default_arg_type(Type *type);
 Type *p_typespec(Parser *p,unsigned *storage);
 Type *p_typespec_literal(Parser *p,unsigned *storage);
+bool p_legacy_identifier(Parser *p,Tok token);
 Type *p_typespec_attrs(Parser *p,unsigned *storage,FeAttrs **attrs);
 Type *p_declarator_attrs(Parser *p,Type *base,const char **name,bool abstract,FeAttrs **attrs);
 Type *p_parameter_declarator(Parser *p,Type *base,const char **name,bool abstract,FeAttrs **attrs);

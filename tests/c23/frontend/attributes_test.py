@@ -30,6 +30,42 @@ static_assert(0, "continues after malformed attributes");
         self.assertEqual(p.stderr.count("expected ')' before attribute argument"), 1)
         self.assertIn("continues after malformed attributes", p.stderr)
 
+    def test_packed_query_tracks_declaration_not_layout(self):
+        p = self.front("""
+#define PACKED __attribute__((packed))
+#define H(x) __builtin_has_attribute(x, __packed__)
+struct Forward;
+typedef const struct Forward CF;
+struct Forward { char c; int i; } __attribute__((aligned(8), packed));
+CF *ptr;
+struct Forward returns_packed(void);
+void returns_void(void);
+union PACKED U { char c; int i; };
+enum PACKED Small { small };
+struct Plain { char c; };
+#pragma pack(push,1)
+struct ByPragma { char c; int i; };
+#pragma pack(pop)
+struct Fields {
+    int a[2] PACKED;
+    int b:4 PACKED;
+    struct Forward rec;
+    int ordinary;
+} fields;
+static_assert(alignof(struct Forward)==8 && H(struct Forward));
+static_assert(H(CF) && H(*ptr) && H(returns_packed()) && !H(returns_packed));
+static_assert(!H(ptr) && !H(returns_void()) && !H(struct Forward[1]));
+static_assert(H(union U) && H(enum Small));
+static_assert(!H(struct Plain) && !H(struct ByPragma));
+static_assert(!H(ptr->i) && H(fields.rec));
+static_assert(H(fields.a) && !H(fields.a[0]) && H(fields.b) && !H(fields.ordinary));
+static_assert(!H(typeof(fields.a)));
+""")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        bad = self.front("static_assert(__builtin_has_attribute(int, packed(1)));")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("expected 0", bad.stderr)
+
     def test_feature_query(self):
         p = self.front("""
 #define NAME __deprecated__

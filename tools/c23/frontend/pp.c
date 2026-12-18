@@ -2037,14 +2037,20 @@ static void flush(PP *p, Seq *pending, Tokens *out) {
   if (!pending->first)
     return;
   Seq v = expand(p, *pending, 0);
-  bool asm_comment=false;
+  bool asm_comment=false, bad_quote=false;
   for (PToken *n = v.first; n; n = n->next) {
     Tok t = n->t;
     if(p->opt->assembler_cpp&&fe_eq(t,"#"))asm_comment=true;
-    if (!asm_comment && t.kind == T_PUNCT && (strchr(t.text, '\'') || strchr(t.text, '"')))
-      fe_error(t.loc, "unterminated quoted literal");
+    if (!asm_comment && t.kind == T_PUNCT && (strchr(t.text, '\'') || strchr(t.text, '"'))) {
+      /* A lone quote here is already a separate preprocessing token. Report
+         the other active literals in this batch before rejecting the output. */
+      fe_semantic_error(t.loc, "missing terminating %c character", t.text[0]);
+      bad_quote=true;
+      continue;
+    }
     *fe_append_token(out) = t;
   }
+  if(bad_quote)exit(1);
   if(p->opt->assembler_cpp)
     fe_push(out,(Tok){.kind=T_NL,.text="\n"});
   *pending = (Seq){0};
