@@ -41,11 +41,13 @@ typedef struct {
   bool no_warn_overflow,no_warn_switch_range,no_warn_varargs;
   int warn_c23_c2y; /* zero pedantic default, positive enabled, negative disabled */
   unsigned standard_year;
+  bool gnuc_custom;
+  unsigned gnuc_version[3];
   int warn_implicit_function, implicit_function_severity;
   int gnu89_inline; /* zero dialect default, positive GNU, negative ISO */
   int asm_words; /* zero dialect default; positive GNU spellings; negative ISO only */
   unsigned attr_warn_on, attr_warn_off, attr_warn_group;
-  Strs include_dirs, system_dirs, defines, undefines, forced_includes, dependencies, embed_dirs, macro_prefix_maps;
+  Strs include_dirs, system_dirs, defines, cli_macros, forced_includes, dependencies, embed_dirs, macro_prefix_maps;
 } FeOptions;
 /* -fno-asm drops GNU keywords but cannot unreserve standard keywords.
    Double-underscore aliases are available independently of this option. */

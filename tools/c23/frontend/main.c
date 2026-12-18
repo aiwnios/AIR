@@ -13,6 +13,23 @@ static const char *argument(int argc,char **argv,int *i) {
 
 static bool pref(const char *s,const char *p) { return !strncmp(s,p,strlen(p)); }
 
+static void parse_gnuc_version(FeOptions *o, const char *s) {
+  unsigned v[3] = {0, 0, 0};
+  for (unsigned i = 0;; ++i) {
+    unsigned digits = 0;
+    while (*s >= '0' && *s <= '9' && digits < 3) {
+      v[i] = v[i] * 10 + (unsigned)(*s++ - '0');
+      ++digits;
+    }
+    if (!digits || (*s && (*s != '.' || i == 2)))
+      fe_error((SrcLoc){0}, "-fgnuc-version expects MAJOR[.MINOR[.PATCH]]");
+    if (!*s) break;
+    ++s;
+  }
+  o->gnuc_custom = true;
+  for (unsigned i = 0; i < 3; ++i) o->gnuc_version[i] = v[i];
+}
+
 static FILE *output(const char *name) {
   if (!strcmp(name,"-")) return stdout;
   FILE *f=fopen(name,"w");
@@ -72,7 +89,8 @@ int main(int argc,char **argv) {
       else fe_error((SrcLoc){0},"unsupported dialect: %s",a);
       o.c2y=standard && !strcmp(standard,"202500L");
       o.c23=o.c2y || (standard && !strcmp(standard,"202311L"));
-    } else if (!strcmp(a,"-o")) out=argument(argc,argv,&i);
+    } else if (pref(a,"-fgnuc-version=")) parse_gnuc_version(&o,a+15);
+    else if (!strcmp(a,"-o")) out=argument(argc,argv,&i);
     else if(!strcmp(a,"-g"))debug=true;
     else if(!strcmp(a,"-g0"))debug=false;
     else if (!strcmp(a,"-E")) preprocess=true;
@@ -297,8 +315,11 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-funsigned-char")) is_signed_char=false;
     else if (!strcmp(a,"-P")) no_line_markers=true;
     else if (pref(a,"-I")) fe_strpush(&o.include_dirs,a[2]?a+2:argument(argc,argv,&i));
-    else if (pref(a,"-D")) fe_strpush(&o.defines,a[2]?a+2:argument(argc,argv,&i));
-    else if (pref(a,"-U")) fe_strpush(&o.undefines,a[2]?a+2:argument(argc,argv,&i));
+    else if (pref(a,"-D") || pref(a,"-U")) {
+      /* Keep user operations in command-line order, after target predefines. */
+      fe_strpush(&o.cli_macros,a[1]=='D'?"D":"U");
+      fe_strpush(&o.cli_macros,a[2]?a+2:argument(argc,argv,&i));
+    }
     else fe_error((SrcLoc){0},"unsupported frontend option: %s",a);
   }
   cir_options.scalar_mem2reg &= opt_tier>=2;

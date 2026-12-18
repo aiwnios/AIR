@@ -2789,6 +2789,25 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   from_string(p, options->hosted ? "__STDC_HOSTED__ 1" : "__STDC_HOSTED__ 0");
   if (!options->gnu)
     from_string(p, "__STRICT_ANSI__ 1");
+  /* Provide a baseline __GNUC__ identity unless explicitly disabled with
+     -fgnuc-version=0. Without __GNUC__, glibc's <sys/cdefs.h> defines
+     __attribute__(xyz) away to nothing, breaking packed/aligned/cleanup
+     declarations after standard headers. Using 3.0.0 also enables
+     __REDIRECT, __extension__, __restrict, and __builtin_expect while
+     keeping <math.h> on pure-C fallbacks instead of unimplemented GCC 3.1+
+     comparison builtins or GCC 4+ type-generic math builtins. */
+  unsigned gnuc_major = options->gnuc_custom ? options->gnuc_version[0] : 3;
+  unsigned gnuc_minor = options->gnuc_custom ? options->gnuc_version[1] : 0;
+  unsigned gnuc_patch = options->gnuc_custom ? options->gnuc_version[2] : 0;
+  if (gnuc_major) {
+    char buf[48];
+    snprintf(buf, sizeof buf, "__GNUC__ %u", gnuc_major);
+    from_string(p, buf);
+    snprintf(buf, sizeof buf, "__GNUC_MINOR__ %u", gnuc_minor);
+    from_string(p, buf);
+    snprintf(buf, sizeof buf, "__GNUC_PATCHLEVEL__ %u", gnuc_patch);
+    from_string(p, buf);
+  }
 #ifdef __x86_64__
   if (!options->no_sse&&!options->assembler_i386) {
     from_string(p, "__SSE__ 1");
@@ -2815,23 +2834,25 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   p->time_macro = *findslot(p, "__TIME__");
   from_string(p, "__TIMESTAMP__");
   p->timestamp_macro = *findslot(p, "__TIMESTAMP__");
-  for (size_t i = 0; i < options->defines.len; ++i) {
-    const char *s = options->defines.data[i], *eq = strchr(s, '=');
-    if (!strncmp(s, "defined", 7) && (s[7] == '(' || s[7] == '=' || s[7] == 0)) {
-      fe_semantic_error((SrcLoc){"<command-line>", 1, 1}, "'defined' cannot be used as a macro name");
-      continue;
+  /* Target predefines come before the user's interleaved -D/-U list. */
+  for (size_t pass = 0; pass < 2; ++pass) {
+    Strs *ops = pass ? &options->cli_macros : &options->defines;
+    for (size_t i = 0; i < ops->len; ++i) {
+      bool undef = pass && ops->data[i++][0] == 'U';
+      const char *s = ops->data[i];
+      if (!strncmp(s, "defined", 7) && (s[7] == '(' || s[7] == '=' || s[7] == 0)) {
+        fe_semantic_error((SrcLoc){"<command-line>", 1, 1}, "'defined' cannot be used as a macro name");
+        continue;
+      }
+      if (undef) {
+        Macro **slot = findslot(p, s);
+        if (*slot) *slot = (*slot)->next;
+      } else {
+        const char *eq = strchr(s, '=');
+        from_string(p, eq ? join(join(fe_copy(s, (size_t)(eq-s)), " "), eq+1)
+                          : join(s, " 1"));
+      }
     }
-    from_string(p, eq ? join(join(fe_copy(s, (size_t)(eq - s)), " "), eq + 1)
-                      : join(s, " 1"));
-  }
-  for (size_t i = 0; i < options->undefines.len; ++i) {
-    if (!strcmp(options->undefines.data[i], "defined")) {
-      fe_semantic_error((SrcLoc){"<command-line>", 1, 1}, "'defined' cannot be used as a macro name");
-      continue;
-    }
-    Macro **r = findslot(p, options->undefines.data[i]);
-    if (*r)
-      *r = (*r)->next;
   }
   for (size_t i = 0; i < options->forced_includes.len; ++i) {
     const char *s = options->forced_includes.data[i];

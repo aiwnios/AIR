@@ -28,10 +28,10 @@ int main(int argc, char **argv) {
       fe_strpush(&o.include_dirs, argv[++i]);
     else if (!strncmp(s, "-I", 2) && s[2])
       fe_strpush(&o.include_dirs, s + 2);
-    else if (!strncmp(s, "-D", 2) && s[2])
-      fe_strpush(&o.defines, s + 2);
-    else if (!strncmp(s, "-U", 2) && s[2])
-      fe_strpush(&o.undefines, s + 2);
+    else if (s[0] == '-' && (s[1] == 'D' || s[1] == 'U') && s[2]) {
+      fe_strpush(&o.cli_macros, s[1] == 'D' ? "D" : "U");
+      fe_strpush(&o.cli_macros, s + 2);
+    }
     else if (!strcmp(s, "-include") && i + 1 < argc)
       fe_strpush(&o.forced_includes, argv[++i]);
     else if (!strcmp(s, "--embed-dir") && i + 1 < argc)

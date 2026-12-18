@@ -3,6 +3,11 @@
 #if !defined(__LP64__) || __SIZEOF_LONG__ != 8 || __SIZEOF_POINTER__ != 8 || __CHAR_BIT__ != 8
 #error AIR integer headers require the LP64 target data model
 #endif
+/* Glibc's <limits.h> issues #include_next <limits.h> when __GNUC__ is defined
+   unless _GCC_LIMITS_H_ is already set; avert lookup past /usr/include. */
+#if defined(__GNUC__) && !defined(_GCC_LIMITS_H_)
+#define _GCC_LIMITS_H_
+#endif
 #if __STDC_HOSTED__ && __has_include_next(<limits.h>)
 #include_next <limits.h>
 #endif

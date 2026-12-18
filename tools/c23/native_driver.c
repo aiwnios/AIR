@@ -26,7 +26,7 @@ typedef struct {
     Input *inputs;
     size_t count, capacity;
     const char *fe, *assembler, *linker, *runtime;
-    const char *output, *standard, *schedule, *dep, *depfile;
+    const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile;
     Stage stage;
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
     bool unroll_loops, scalar_mem2reg;
@@ -212,27 +212,19 @@ static InputKind source_kind(const char *path, const char *language) {
     if (eq(suffix,".o") || eq(suffix,".a") || eq(suffix,".so") || strstr(name,".so.")) return ELF_INPUT;
     error("unsupported input type (use -x c for C)",path);
 }
-static void gnu_profile(Options *o, const char *s) {
-    static const char *const names[]={"__GNUC__","__GNUC_MINOR__","__GNUC_PATCHLEVEL__"};
-    unsigned v[3]={0,0,0};
+static void gnu_profile(Options *o, const char *flag) {
+    const char *s=flag+15;
     for (unsigned i=0;;++i) {
         unsigned digits=0;
-        while (*s>='0' && *s<='9' && digits<3) {
-            v[i]=v[i]*10+(unsigned)(*s++-'0'); ++digits;
-        }
+        while (*s>='0' && *s<='9' && digits<3) { ++s; ++digits; }
         if (!digits || (*s && (*s!='.' || i==2)))
             error("-fgnuc-version expects MAJOR[.MINOR[.PATCH]]",NULL);
         if (!*s) break;
         ++s;
     }
-    for (unsigned i=0;i<3;++i) {
-        push(&o->frontend,v[0]?"-D":"-U");
-        if (v[0]) {
-            char num[5];
-            snprintf(num,sizeof(num),"=%u",v[i]);
-            push(&o->frontend,cat(names[i],num));
-        } else push(&o->frontend,names[i]);
-    }
+    /* Forward the option rather than expanding it to -D/-U flags so the last
+       -fgnuc-version= wins and -fgnuc-version=0 does not clobber user -D. */
+    o->gnuc_version=flag;
 }
 static const char *const frontend_flags[]={
     "-dM","-C","-fasm","-fno-asm","-fgnu89-inline","-fno-gnu89-inline","-fshort-wchar","-fno-short-wchar","-fshort-enums","-fno-short-enums","-nostdinc","-ffreestanding","-fhosted",
@@ -310,7 +302,7 @@ static void parse(Options *o, const Args *a) {
                      !eq(language,"assembler") && !eq(language,"assembler-with-cpp"))
                 error("unsupported input language",language);
         } else if (prefix(s,"-std=")) o->standard=s;
-        else if (prefix(s,"-fgnuc-version=")) gnu_profile(o,s+15);
+        else if (prefix(s,"-fgnuc-version=")) gnu_profile(o,s);
         else if (eq(s,"-ansi")) o->standard="-std=c89";
         else if (prefix(s,"-fmacro-prefix-map=")) {
             if (!strchr(s+sizeof("-fmacro-prefix-map=")-1,'=')) error("invalid -fmacro-prefix-map; expected OLD=NEW",s);
@@ -481,6 +473,7 @@ static void frontend(const Options *o, const Args *deps, const char *mode,
     Args cmd={0};
     push(&cmd,o->fe);
     if (o->standard) push(&cmd,o->standard);
+    if (o->gnuc_version) push(&cmd,o->gnuc_version);
     extend(&cmd,&o->frontend);
     extend(&cmd,deps);
     if (mode) push(&cmd,mode);
