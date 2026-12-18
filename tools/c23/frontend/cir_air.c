@@ -587,6 +587,14 @@ static void prepare(Fn *s) {
          i->op==CIR_RETURN_ADDRESS||i->op==CIR_LABEL_MARK||
          i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP)
         s->rematerialize_frame=false;
+      /* AIR loads/stores do not currently retain the C volatile qualifier.
+         Re-exposing a slot as a direct frame operand can therefore let x64
+         promote its accesses into registers. Use the old address export
+         path for these functions: the qualifier may be on an access via a
+         cast or a member, not the declaration of the backing slot. */
+      if((i->type.flags&CIR_VOLATILE)&&
+         (i->op==CIR_LOAD||i->op==CIR_STORE||i->op==CIR_COPY))
+        s->rematerialize_frame=false;
       if(!s->forward_local_stores||i->op==CIR_ASM||i->op==CIR_RETURN_ADDRESS||
          i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP||
          i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||i->op==CIR_VLA_ALLOC||

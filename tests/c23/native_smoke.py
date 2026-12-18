@@ -450,6 +450,19 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
             addresses = [line.split("(%rbp),%rdi")[0].split()[-1]
                          for line in shape.splitlines() if "lea" in line and "(%rbp),%rdi" in line]
             assert any(addresses.count(addr) >= 2 for addr in addresses), shape
+            # Each true branch must retain its store, and the join must
+            # reload the same slot instead of just returning a saved GPR.
+            for variant in ("direct", "cast", "member"):
+                func = f"volatile_frame_{variant}"
+                shape = run("objdump", "-d", "--no-show-raw-insn",
+                            f"--disassemble={func}", "fixed-frame-remat", stdout=sp.PIPE).stdout
+                ops = [line.split("\t")[-1].split() for line in shape.splitlines() if "\t" in line]
+                moves = [op[1].split(",") for op in ops if len(op) == 2 and op[0].startswith("mov")]
+                stores = {dst for src, dst in (m for m in moves if len(m) == 2)
+                          if src.startswith("%") and dst.startswith("(")}
+                reloads = {src for src, dst in (m for m in moves if len(m) == 2)
+                           if dst.startswith("%") and src.startswith("(")}
+                assert stores & reloads, shape
         fallthrough = str(Path(__file__).with_name("frontend") / "branch_fallthrough.c")
         for opt in ("-O0", "-O2"):
             flags = ("-std=gnu23", opt, "-g", "-fasynchronous-unwind-tables", "-fPIC")

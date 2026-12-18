@@ -10,8 +10,9 @@ At the ordinary optimized C entry point, rematerialize only these addresses
 for locals up to eight bytes with at most eight-byte alignment. The local retains the same
 single frame allocation and C pointer identity. Each consuming block builds
 the address from the fixed frame offset once; the x64 address matcher can
-fold that address into ordinary memory accesses. The pass neither promotes
-the value of the object nor removes its loads or stores. Non-entry locals
+fold that address into ordinary memory accesses. Rematerialization itself
+changes where the address comes from; subsequent x64 frame promotion may
+keep eligible nonescaping values in registers. Non-entry locals
 and over-aligned objects retain normal lowering. Exclude opaque frame
 operations, indirect control flow, returns-twice calls, variadic/alloca
 functions, the kernel model, debug/unwind emission, and functions marked
@@ -24,3 +25,12 @@ exercises mutation through an escaped address and an indirect call in two
 different blocks, checks the disassembly rematerializes the same
 RBP-relative address in both, and retains an over-alignment/VLA runtime
 control.
+
+Functions containing volatile CIR memory accesses retain the previous
+address-export path. AIR currently drops the C volatile qualifier when
+lowering a load or store; a direct frame operand can therefore make a
+volatile access look eligible for x64 frame promotion. This fallback checks
+the access, not just the local declaration, so it covers qualified pointer
+casts and volatile struct members. It addresses this cross-block
+rematerialization regression only; it does not fix pre-existing elimination
+of straight-line volatile reloads in AIR.
