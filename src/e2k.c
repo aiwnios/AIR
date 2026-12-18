@@ -37,6 +37,11 @@ typedef struct {
   unsigned scratch_idx, pred_idx, active_guard, spill_greg_mask, promoted_vars, csave_mask;
   unsigned pred_val_id[8], pred_val_n;
   uint8_t pred_val_cond[8];
+  uint8_t *blk_prior_call;
+  unsigned *blk_first_call;
+  int64_t frame_reg_off[8];
+  int frame_reg_id[8];
+  unsigned nframe_regs;
   const AirBlock *cur_block;
   int private_frame;
   int prologue_fused;
@@ -276,6 +281,12 @@ static void issue(Emitter *e, AirE2kInsn i) {
     if (can_spec && e->f->nvars && e->a.var_reg) {
       for (unsigned v = 0; v < e->f->nvars; ++v) {
         if (e->a.var_reg[v] >= 0 && gpr((unsigned)e->a.var_reg[v]) == i.dst) {
+          writes_var = 1;
+          break;
+        }
+      }
+      for (unsigned r = 0; r < e->nframe_regs; ++r) {
+        if (gpr((unsigned)e->frame_reg_id[r]) == i.dst) {
           writes_var = 1;
           break;
         }
@@ -544,6 +555,10 @@ static int plan_frame(Emitter *e) {
     reentry |= ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && !b->target) ||
                 b->exit == AIR_SWITCH || b->exit == AIR_JMPI;
   }
+  e->blk_prior_call = f->nb ? calloc(f->nb, 1) : NULL;
+  e->blk_first_call = f->nb ? malloc(f->nb * sizeof *e->blk_first_call) : NULL;
+  if (f->nb && (!e->blk_prior_call || !e->blk_first_call))
+    return reject(e, "e2k call-reachability allocation failed");
   /* Fold frame displacements directly into memory operands. A dead
    * FRAME_ADDR is then free and consumes neither a GPR nor a spill. */
   air_fold_frame_addresses(f, &e->a);
@@ -594,48 +609,112 @@ static int plan_frame(Emitter *e) {
   }
   e->private_frame = !!(f->e2k_opt_flags & AIR_E2K_OPT_ADDR_FOLD) &&
                      !f->nasms && !f->npins && !f->bc_fail_fn;
-  for (unsigned i = 0; i < f->nv; ++i) {
-    if (!e->a.last[i]) continue;
-    const AirValue *v = &f->v[i];
-    if (v->op == AIR_CALL) {
-      const AirCall *c = &f->calls[v->aux];
-      if (c->nargs > max_args) max_args = c->nargs;
+  for (unsigned k = 0; k < f->nb; ++k) {
+    const AirBlock *b = &f->block[k];
+    e->blk_first_call[k] = b->end;
+    for (unsigned i = b->start; i < b->end; ++i) {
+      if (e->a.last[i] && air_e2k_call_site(f, &f->v[i])) {
+        e->blk_first_call[k] = i;
+        break;
+      }
     }
-    if (air_e2k_call_site(f, v) && i < first_call) first_call = i;
-    if (v->op == AIR_FRAME_ADDR) {
-      logical = 1;
-      if (e->a.spill[i] == AIR_FRAME_FOLDED) e->a.last[i] = 0;
-      else e->private_frame = 0;
-    }
-    if (e->a.spill[i] == AIR_ADDR_FOLDED) {
-      e->a.last[i] = 0;
-      e->a.spill[i] = -1;
-      continue;
-    }
-    if (e->private_frame && (v->op == AIR_LOAD || v->op == AIR_STORE) &&
-        f->v[v->a].op == AIR_FRAME_ADDR) {
-      unsigned w = (unsigned)v->aux & 15u;
-      int64_t off = (int64_t)f->v[v->a].imm;
-      if (w != 8 || (off & 7) != 0) e->private_frame = 0;
-    }
-    if (v->op == AIR_ARG && (reentry || i >= f->block[0].end || i > first_call))
-      saved |= 1u << (v->imm < 8 ? (unsigned)v->imm : AIR_E2K_TAIL);
-    if (v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS || v->op == AIR_BITOP ||
-        v->op == AIR_V128_BIN_MEM || v->op == AIR_MEMCMP_SMALL)
-      if (e->first < 20) e->first = 20;
-    if (v->op == AIR_MEMCPY_SMALL) e->first = 34;
-#if AIR_EXPERIMENTAL_E2K_PACKED
-    if (v->op == AIR_V128_ARITH_MEM) {
-      if (e->iset < 5
-         ) return reject(e, "quad-packed AIR requires independent E8C2 codegen");
-      unsigned banks = f->e2k_packed_banks ? f->e2k_packed_banks : 1;
-      if (banks != 1 && banks != 2 && banks != 4)
-        return reject(e, "invalid quad-packed scratch bank count");
-      e->packed_banks = banks;
-      if (e->first < 16+4*banks) e->first = 16+4*banks;
-    }
-#endif
   }
+  if (f->nb) {
+    uint8_t *reach = calloc(f->nb, 1);
+    if (!reach) return reject(e, "e2k reachability allocation failed");
+    reach[0] = 1;
+    int chg = 1;
+    while (chg) {
+      chg = 0;
+      for (unsigned k = 0; k < f->nb; ++k) {
+        if (!reach[k]) continue;
+        const AirBlock *b = &f->block[k];
+        uint8_t out_call = e->blk_prior_call[k] | (e->blk_first_call[k] < b->end);
+        unsigned succs[4], ns = 0;
+        if (b->exit == AIR_NEXT || b->exit == AIR_JNZ)
+          if (k + 1 < f->nb) succs[ns++] = k + 1;
+        if (b->exit == AIR_JMP || b->exit == AIR_JNZ)
+          if (b->target < f->nb) succs[ns++] = b->target;
+        for (unsigned s = 0; s < ns; ++s) {
+          unsigned dst = succs[s];
+          if (!reach[dst]) { reach[dst] = 1; chg = 1; }
+          if (out_call && !e->blk_prior_call[dst]) { e->blk_prior_call[dst] = 1; chg = 1; }
+        }
+        if (b->exit == AIR_SWITCH) {
+          const AirSwitch *sw = &f->switches[b->target];
+          unsigned db = sw->default_block;
+          if (db < f->nb) {
+            if (!reach[db]) { reach[db] = 1; chg = 1; }
+            if (out_call && !e->blk_prior_call[db]) { e->blk_prior_call[db] = 1; chg = 1; }
+          }
+          for (unsigned j = 0; j < sw->count; ++j) {
+            unsigned cb = f->switch_cases[sw->start + j].block;
+            if (cb < f->nb) {
+              if (!reach[cb]) { reach[cb] = 1; chg = 1; }
+              if (out_call && !e->blk_prior_call[cb]) { e->blk_prior_call[cb] = 1; chg = 1; }
+            }
+          }
+        }
+        if (b->exit == AIR_JMPI && f->ncalls) {
+          /* Indirect jump targets via AIR_LADDR conservatively inherit call state. */
+          for (unsigned i = 0; i < f->nv; ++i) {
+            if (e->a.last[i] && f->v[i].op == AIR_LADDR && (unsigned)f->v[i].aux < f->nb) {
+              unsigned lb = (unsigned)f->v[i].aux;
+              if (!reach[lb]) { reach[lb] = 1; chg = 1; }
+              if (out_call && !e->blk_prior_call[lb]) { e->blk_prior_call[lb] = 1; chg = 1; }
+            }
+          }
+        }
+      }
+    }
+    free(reach);
+  }
+  for (unsigned k = 0; k < f->nb; ++k) {
+    const AirBlock *b = &f->block[k];
+    for (unsigned i = b->start; i < b->end; ++i) {
+      if (!e->a.last[i]) continue;
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_CALL) {
+        const AirCall *c = &f->calls[v->aux];
+        if (c->nargs > max_args) max_args = c->nargs;
+      }
+      if (air_e2k_call_site(f, v) && i < first_call) first_call = i;
+      if (v->op == AIR_FRAME_ADDR) {
+        logical = 1;
+        if (e->a.spill[i] == AIR_FRAME_FOLDED) e->a.last[i] = 0;
+        else e->private_frame = 0;
+      }
+      if (e->a.spill[i] == AIR_ADDR_FOLDED) {
+        e->a.last[i] = 0;
+        e->a.spill[i] = -1;
+        continue;
+      }
+      if (e->private_frame && (v->op == AIR_LOAD || v->op == AIR_STORE) &&
+          f->v[v->a].op == AIR_FRAME_ADDR) {
+        unsigned w = (unsigned)v->aux & 15u;
+        int64_t off = (int64_t)f->v[v->a].imm;
+        if (w != 8 || (off & 7) != 0) e->private_frame = 0;
+      }
+      if (v->op == AIR_ARG && (e->blk_prior_call[k] || i > e->blk_first_call[k]))
+        saved |= 1u << (v->imm < 8 ? (unsigned)v->imm : AIR_E2K_TAIL);
+      if (v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS || v->op == AIR_BITOP ||
+          v->op == AIR_V128_BIN_MEM || v->op == AIR_MEMCMP_SMALL)
+        if (e->first < 20) e->first = 20;
+      if (v->op == AIR_MEMCPY_SMALL) e->first = 34;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+      if (v->op == AIR_V128_ARITH_MEM) {
+        if (e->iset < 5
+           ) return reject(e, "quad-packed AIR requires independent E8C2 codegen");
+        unsigned banks = f->e2k_packed_banks ? f->e2k_packed_banks : 1;
+        if (banks != 1 && banks != 2 && banks != 4)
+          return reject(e, "invalid quad-packed scratch bank count");
+        e->packed_banks = banks;
+        if (e->first < 16+4*banks) e->first = 16+4*banks;
+      }
+#endif
+    }
+  }
+  (void)reentry; (void)first_call;
   e->limit = (f->e2k_opt_flags & AIR_E2K_OPT_ALLOC_RR) ? AIR_E2K_GPRS : GPR_LIMIT;
 #if AIR_E2K_LINK_BYPASS
   /* Legacy r24/r25 bypass remaps relative to GPR_LIMIT. */
@@ -756,6 +835,181 @@ static int plan_frame(Emitter *e) {
     } else {
       /* Across a call variables have stable homes, separate from SSA spills. */
       for (unsigned i = 0; i < f->nvars; ++i) e->a.var_slot[i] = (int)e->a.var_slots++;
+    }
+  }
+  /* Promote cross-call block-local SSA values into remaining callee-saved
+   * %g26..%g31 slots when CALLEE_SAVED is enabled, avoiding repeated
+   * live_set/spill DRAM traffic across calls. */
+  if (e->plan.ncalls && (f->e2k_opt_flags & AIR_E2K_OPT_CALLEE_SAVED) &&
+      e->csave_mask != 0x3fu) {
+    unsigned var_csave_mask = e->csave_mask;
+    unsigned n_rets = 0;
+    uint8_t *in_loop = calloc(f->nb ? f->nb : 1, 1);
+    if (in_loop) {
+      for (unsigned k = 0; k < f->nb; ++k) {
+        const AirBlock *b = &f->block[k];
+        if (b->exit == AIR_RET) ++n_rets;
+        if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+          for (unsigned j = b->target; j <= k; ++j) in_loop[j] = 1;
+        }
+      }
+      for (unsigned k = 0; k < f->nb; ++k) {
+        const AirBlock *b = &f->block[k];
+        if (e->blk_first_call[k] >= b->end) continue;
+        unsigned g_until[AIR_E2K_CSAVE_COUNT] = {0};
+        for (;;) {
+          unsigned best = f->nv, best_score = 0, best_cslot = AIR_E2K_CSAVE_COUNT;
+          for (unsigned i = b->start; i < b->end; ++i) {
+            if (!e->a.last[i] || e->a.last[i] <= i + 1 ||
+                f->v[i].op == AIR_IMM || f->v[i].type == AIR_F32 ||
+                e->a.reg[i] >= (int)AIR_E2K_CSAVE_FIRST) continue;
+            unsigned end_lim = e->a.last[i] - 1;
+            unsigned crossed = 0;
+            for (unsigned j = i + 1; j < end_lim && j < b->end; ++j)
+              if (e->a.last[j] && air_e2k_call_site(f, &f->v[j])) ++crossed;
+            if (!crossed) continue;
+            unsigned uses = 0;
+            unsigned ulim = e->a.last[i] < b->end ? e->a.last[i] : b->end;
+            for (unsigned j = i + 1; j < ulim; ++j) {
+              if (!e->a.last[j]) continue;
+              const AirValue *uv = &f->v[j];
+              int n = air_arity(uv->op);
+              if ((n >= 1 && uv->a == i) || (n >= 2 && uv->b == i) || (n >= 3 && uv->c == i)) ++uses;
+              if (uv->op == AIR_CALL) {
+                const AirCall *c = &f->calls[uv->aux];
+                if (!c->is_short && uv->a == i) ++uses;
+                for (unsigned a = 0; a < c->nargs; ++a)
+                  if (f->call_args[c->arg_start + a].val == i) ++uses;
+                if (c->has_vargc_val && c->vargc_val == i) ++uses;
+              }
+            }
+            if (air_exit_has_value(b->exit) && b->result == i) ++uses;
+            unsigned body_mem = e->a.reg[i] >= 0 ? (2u * crossed) : (1u + uses);
+            if (body_mem < 2u) continue;
+            unsigned cand_cslot = AIR_E2K_CSAVE_COUNT;
+            for (unsigned c = 0; c < AIR_E2K_CSAVE_COUNT; ++c) {
+              if (var_csave_mask & (1u << c)) continue;
+              if (g_until[c] > i + 1) continue;
+              /* Prefer reusing a slot already saved by an earlier block. */
+              if ((e->csave_mask & (1u << c)) || cand_cslot == AIR_E2K_CSAVE_COUNT) {
+                cand_cslot = c;
+                if (e->csave_mask & (1u << c)) break;
+              }
+            }
+            if (cand_cslot == AIR_E2K_CSAVE_COUNT) continue;
+            int already_saved = !!(e->csave_mask & (1u << cand_cslot));
+            unsigned weight = in_loop[k] ? 8u : 1u;
+            unsigned save_cost = already_saved ? 0u : (1u + (n_rets ? n_rets : 1u));
+            if (body_mem * weight < save_cost) continue;
+            if (!already_saved && e->a.reg[i] >= 0 && crossed == 1 && !in_loop[k] && n_rets > 1)
+              continue;
+            unsigned score = body_mem * weight;
+            if (score > best_score) {
+              best_score = score;
+              best = i;
+              best_cslot = cand_cslot;
+            }
+          }
+          if (best == f->nv) break;
+          if (e->a.reg[best] >= 0) {
+            unsigned old_r = (unsigned)e->a.reg[best];
+            for (unsigned ci = 0; ci < e->plan.ncalls; ++ci) {
+              AirE2kCallLive *lv = &e->plan.calls[ci];
+              if (lv->at > best && lv->at + 1 < e->a.last[best] &&
+                  (lv->regs[old_r / 64] & (UINT64_C(1) << (old_r % 64)))) {
+                lv->regs[old_r / 64] &= ~(UINT64_C(1) << (old_r % 64));
+                if (lv->count) --lv->count;
+              }
+            }
+          }
+          e->a.reg[best] = (int)(AIR_E2K_CSAVE_FIRST + best_cslot);
+          e->a.spill[best] = -1;
+          g_until[best_cslot] = e->a.last[best];
+          e->csave_mask |= 1u << best_cslot;
+        }
+      }
+      free(in_loop);
+    }
+  }
+  /* Promote unescaped 8-byte private scalar frame slots (-8, -16, ...) into
+   * unused leaf window GPRs (%dr) or remaining non-leaf %g26..%g31 slots.
+   * Eliminates DRAM round-trips across calls and >16-op reload spans. */
+  e->nframe_regs = 0;
+  int exp_skip = 0;
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+  if (f->e2k_unroll_factor) exp_skip = 1;
+#endif
+#if AIR_EXPERIMENTAL_E2K_SSA
+  if (f->e2k_ssa_flags) exp_skip = 1;
+#endif
+  if (e->private_frame && logical && !exp_skip) {
+    AirScalarFrameSlot fslots[8];
+    unsigned cnt = air_collect_scalar_frame_slots(f, &e->a, fslots, 8, 0);
+    if (cnt > 0 && (!e->plan.ncalls || (f->e2k_opt_flags & AIR_E2K_OPT_CALLEE_SAVED))) {
+      unsigned fweight[8] = {0}, fuses[8] = {0};
+      uint8_t *in_loop = calloc(f->nb ? f->nb : 1, 1);
+      if (in_loop) {
+        for (unsigned k = 0; k < f->nb; ++k) {
+          const AirBlock *b = &f->block[k];
+          if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+            for (unsigned j = b->target; j <= k; ++j) in_loop[j] = 1;
+          }
+        }
+        for (unsigned k = 0; k < f->nb; ++k) {
+          const AirBlock *b = &f->block[k];
+          unsigned bw = f->block_counts ? f->block_counts[k] : (in_loop[k] ? 12u : 1u);
+          for (unsigned i = b->start; i < b->end; ++i) {
+            if (!e->a.last[i]) continue;
+            const AirValue *v = &f->v[i];
+            if ((v->op == AIR_LOAD || v->op == AIR_STORE) &&
+                f->v[v->a].op == AIR_FRAME_ADDR) {
+              int64_t off = (int64_t)f->v[v->a].imm;
+              for (unsigned s = 0; s < cnt; ++s) {
+                if (fslots[s].offset == off) {
+                  fweight[s] = air_pgo_add_sat(fweight[s], bw);
+                  ++fuses[s];
+                  break;
+                }
+              }
+            }
+          }
+        }
+        free(in_loop);
+        uint32_t picked = 0;
+        for (unsigned step = 0; step < cnt; ++step) {
+          unsigned best = cnt, best_w = 0;
+          for (unsigned s = 0; s < cnt; ++s) {
+            if (picked & (1u << s)) continue;
+            if (!e->plan.ncalls) {
+              if (fuses[s] < 2u) continue;
+            } else {
+              if (fuses[s] < 3u && fweight[s] < 12u) continue;
+            }
+            if (fweight[s] > best_w) { best_w = fweight[s]; best = s; }
+          }
+          if (best == cnt) break;
+          picked |= 1u << best;
+          if (!e->plan.ncalls) {
+            unsigned lim = e->limit;
+#if AIR_E2K_LINK_BYPASS
+            if (mirror(e) && e->high < GPR_LIMIT - 2) lim = GPR_LIMIT - 2;
+#endif
+            if (e->high >= lim) break;
+            e->frame_reg_off[e->nframe_regs] = fslots[best].offset;
+            e->frame_reg_id[e->nframe_regs] = (int)e->high++;
+            ++e->nframe_regs;
+          } else {
+            unsigned cslot = 0;
+            while (cslot < AIR_E2K_CSAVE_COUNT && (e->csave_mask & (1u << cslot))) ++cslot;
+            if (cslot >= AIR_E2K_CSAVE_COUNT) break;
+            e->frame_reg_off[e->nframe_regs] = fslots[best].offset;
+            e->frame_reg_id[e->nframe_regs] = (int)(AIR_E2K_CSAVE_FIRST + cslot);
+            e->csave_mask |= 1u << cslot;
+            ++e->nframe_regs;
+          }
+        }
+        if (e->nframe_regs == cnt) logical = 0;
+      }
     }
   }
   unsigned csave_cnt = 0;
@@ -1643,10 +1897,51 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
    * AirVar GPR when consumed by AIR_VSET(var, id) with no intervening read/write
    * of that AirVar. Eliminates redundant `addd 0, tmp, var_reg` copies. */
   if ((e->f->e2k_opt_flags & AIR_E2K_OPT_GREG_SPILL) &&
-      e->a.reg[id] >= 0 && v->type != AIR_F32 &&
+      e->a.reg[id] >= 0 && e->a.reg[id] < (int)AIR_E2K_CSAVE_FIRST &&
+      v->type != AIR_F32 &&
       e->a.last[id] > id + 1 && e->a.last[id] <= block_end) {
     unsigned u = e->a.last[id] - 1;
     const AirValue *nx = &e->f->v[u];
+    if (e->a.last[u] && nx->op == AIR_STORE && e->f->v[nx->a].op == AIR_FRAME_ADDR &&
+        nx->b == id && e->nframe_regs) {
+      int64_t foff = (int64_t)e->f->v[nx->a].imm;
+      int freg = -1;
+      for (unsigned fr = 0; fr < e->nframe_regs; ++fr)
+        if (e->frame_reg_off[fr] == foff) { freg = e->frame_reg_id[fr]; break; }
+      if (freg >= 0) {
+        int clear = 1;
+        for (unsigned j = id + 1; j < u; ++j) {
+          if (!e->a.last[j]) continue;
+          const AirValue *mv = &e->f->v[j];
+          if (air_e2k_call_site(e->f, mv) ||
+              ((mv->op == AIR_LOAD || mv->op == AIR_STORE) &&
+               e->f->v[mv->a].op == AIR_FRAME_ADDR &&
+               (int64_t)e->f->v[mv->a].imm == foff) ||
+              mv->a == id || mv->b == id || mv->c == id) {
+            clear = 0;
+            break;
+          }
+        }
+        if (clear) {
+          int ok_dst = 0;
+          switch (v->op) {
+          case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
+          case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
+          case AIR_NEG: case AIR_BNOT:
+          case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
+          case AIR_FNEG: case AIR_FABS: case AIR_FCONVERT: case AIR_I2F:
+          case AIR_SELECT:
+            ok_dst = 1;
+            break;
+          case AIR_LOAD:
+            ok_dst = ((unsigned)v->aux & 15u) == 8u;
+            break;
+          default: break;
+          }
+          if (ok_dst) e->a.reg[id] = freg;
+        }
+      }
+    }
     if (e->a.last[u] && nx->op == AIR_VSET && nx->a == id && e->a.var_reg[nx->imm] >= 0) {
       int clear = 1;
       for (unsigned j = id + 1; j < u; ++j) {
@@ -1683,15 +1978,23 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
   AirE2kOperand a;
   switch (v->op) {
   case AIR_NOP: case AIR_IMM: return 1;
-  case AIR_ARG:
+  case AIR_ARG: {
+    unsigned ck = e->cur_block ? (unsigned)(e->cur_block - e->f->block) : 0u;
+    int pre_call = !e->plan.ncalls ||
+                   (e->blk_prior_call && !e->blk_prior_call[ck] && id < e->blk_first_call[ck]);
     if (!e->plan.ncalls && v->imm < 8 && v->type != AIR_F32) {
       /* No instruction clobbers the argument bank until the final move
        * to r0. Aliasing a read-only argument needs no actual GPR copy. */
       e->a.reg[id] = (int)v->imm;
       return 1;
     }
+    if (pre_call && v->imm < 8) {
+      move(e, d, REG(gpr((unsigned)v->imm)));
+      break;
+    }
     if (!argument(e, d, (unsigned)v->imm)) return 0;
     break;
+  }
   case AIR_COPY: case AIR_BITCAST_F2I: case AIR_BITCAST_I2F:
     move(e, d, read_value(e, v->a, pick_tmp(e, X)));
     break;
@@ -1747,6 +2050,38 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
     else return reject(e, "e2k only exposes two TLS slot selectors (offsets 0 and 8)");
     break;
   case AIR_LOAD: case AIR_STORE:
+    if (e->nframe_regs && e->f->v[v->a].op == AIR_FRAME_ADDR) {
+      int64_t foff = (int64_t)e->f->v[v->a].imm;
+      int freg = -1;
+      for (unsigned fr = 0; fr < e->nframe_regs; ++fr)
+        if (e->frame_reg_off[fr] == foff) { freg = e->frame_reg_id[fr]; break; }
+      if (freg >= 0) {
+        if (v->op == AIR_STORE) {
+          move(e, gpr((unsigned)freg), read_value(e, v->b, pick_tmp(e, Z)));
+          return 1;
+        }
+        if (e->a.reg[id] >= 0 && v->type != AIR_F32) {
+          unsigned end = e->a.last[id] < block_end ? e->a.last[id] : block_end;
+          int stable = 1;
+          for (unsigned j = id + 1; j < end; ++j) {
+            if (!e->a.last[j]) continue;
+            const AirValue *u = &e->f->v[j];
+            if ((u->op == AIR_STORE && e->f->v[u->a].op == AIR_FRAME_ADDR &&
+                 (int64_t)e->f->v[u->a].imm == foff) ||
+                (freg < (int)AIR_E2K_CSAVE_FIRST && air_e2k_call_site(e->f, u))) {
+              stable = 0;
+              break;
+            }
+          }
+          if (stable) {
+            e->a.reg[id] = freg;
+            return 1;
+          }
+        }
+        move(e, d, REG(gpr((unsigned)freg)));
+        break;
+      }
+    }
     if (!memory(e, v, d)) return 0;
     if (v->op == AIR_STORE) return 1;
     break;
@@ -2385,8 +2720,9 @@ static int generate(Emitter *e) {
       }
     }
   }
-  int keep_pro_open = in_deg && (f->e2k_opt_flags & AIR_E2K_OPT_IPD_POLICY) &&
-                      f->nb >= 1 && in_deg[0] == 0 && !self_loop(e, 0);
+  int keep_pro_open = (f->e2k_opt_flags & AIR_E2K_OPT_IPD_POLICY) &&
+                      ((in_deg && f->nb >= 1 && in_deg[0] == 0) || f->nb == 1) &&
+                      !self_loop(e, 0);
   if (!plan_frame(e) || !prologue(e, keep_pro_open)) { free(in_deg); free(loop_hdr); return 0; }
   unsigned hw_loop_tail = UINT_MAX, hw_loop_exit = 0, hw_loop_skip_blk = UINT_MAX;
   for (unsigned k = 0; k < f->nb; ++k) {
@@ -2780,6 +3116,8 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
   }
   air_release_allocation(&e.a);
   air_e2k_plan_dispose(&e.plan);
+  free(e.blk_prior_call);
+  free(e.blk_first_call);
   free(e.block);
   free(e.fix);
 #if AIR_EXPERIMENTAL_E2K_SSA
