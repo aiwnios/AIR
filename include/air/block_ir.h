@@ -47,6 +47,7 @@ static inline int air_arity(AirOp op) {
   case AIR_ZERO:
   case AIR_NEG:
   case AIR_BNOT:
+  case AIR_X64_CTZ:
   case AIR_SEXT:
   case AIR_ZEXT:
   case AIR_FNEG:
@@ -239,6 +240,10 @@ static int air_valid(const AirFunction *f) {
         return 0;
       if (arity == 3 && !air_operand(b->start, i, v->c))
         return 0;
+      if (v->op == AIR_X64_CTZ &&
+          ((v->aux != 4 && v->aux != 8) || v->type != AIR_U64 ||
+           air_int_width(f->v[v->a].type) != 64))
+        return 0;
       if (v->op == AIR_V128_BIN_MEM &&
           ((unsigned)v->aux > AIR_VEC_XOR || v->type != AIR_U64 ||
            air_int_width(f->v[v->a].type) != 64 ||
@@ -345,6 +350,14 @@ static int air_fold_un(AirOp op, int aux, uint64_t val, uint64_t *out) {
   case AIR_ZERO: *out = !val; return 1;
   case AIR_NEG:  *out = 0ULL - val; return 1;
   case AIR_BNOT: *out = ~val; return 1;
+  case AIR_X64_CTZ: {
+    if (aux == 4) val &= UINT32_MAX;
+    unsigned n = 0;
+    if (!val) n = (unsigned)aux * 8;
+    else for (; !(val & 1); val >>= 1) ++n;
+    *out = n;
+    return 1;
+  }
   case AIR_SEXT:
     if (aux == 1) {
       uint64_t b = val & 0xffULL;

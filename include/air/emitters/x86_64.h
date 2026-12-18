@@ -261,6 +261,16 @@ static inline void x64_cmovcc(X64Stream *s, unsigned cc, unsigned dst, unsigned 
   x64_put(s, 0x40u | (cc & 15u), 1);
   x64_put(s, x64_modrm(dst, src), 1);
 }
+static inline void x64_ctz(X64Stream *s, unsigned dst, unsigned src,
+                           unsigned width, unsigned zero_count) {
+  /* BSF is baseline x86-64. Do not use REP (TZCNT) because on a BMI1
+     processor it changes which flags describe the input. */
+  x64_put_rex_opt(s, width == 8, dst, 0, src);
+  x64_put(s, 0xbc0f, 2);
+  x64_put(s, x64_modrm(dst, src), 1);
+  x64_imm(s, zero_count, width * 8); /* a nonzero MOV, not a flags write */
+  x64_cmovcc(s, 4 /* Z */, dst, zero_count);
+}
 static inline void x64_sext(X64Stream *s, unsigned dst, unsigned src, int width) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
   if (width == 1) {

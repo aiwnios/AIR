@@ -313,7 +313,7 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
       break;
     case AIR_NOP: case AIR_IMM: case AIR_COPY:
     case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
-    case AIR_NEG: case AIR_BNOT: case AIR_SEXT: case AIR_ZEXT:
+    case AIR_NEG: case AIR_BNOT: case AIR_X64_CTZ: case AIR_SEXT: case AIR_ZEXT:
     case AIR_ICMP: case AIR_SELECT: case AIR_ZERO:
       break;
     default: return 0;
@@ -1990,6 +1990,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         unsigned src = x64_read_gpr(s, f, a, L, v->a, dst);
         x64_mov(s, dst, src);
         x64_not(s, dst);
+        x64_store_result_gpr(s, a, L, i, dst);
+        break;
+      }
+      case AIR_X64_CTZ: {
+        unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+        unsigned src = x64_read_gpr(s, f, a, L, v->a, dst);
+        x64_ctz(s, dst, src, (unsigned)v->aux, L->tmp1);
         x64_store_result_gpr(s, a, L, i, dst);
         break;
       }

@@ -81,3 +81,6 @@ AIR_OPCODE(AIR_SYSV_VA_START, sysv_va_start)
 /* Direct x86-64 ELF symbol address; type U64 zero-extends the relocated
  * immediate, I64 sign-extends. aux is the symbol id, imm is its addend. */
 AIR_OPCODE(AIR_X64_ABS_ADDR32, x64_abs_addr32)
+/* x86-64 trailing zero count of the low aux bytes (4 or 8), U64 result.
+ * Zero input returns aux * 8; flags are not part of the AIR result. */
+AIR_OPCODE(AIR_X64_CTZ, x64_ctz)

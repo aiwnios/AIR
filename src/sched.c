@@ -188,6 +188,9 @@ static unsigned op_latency(const AirValue *v, const AirSchedTarget *t) {
   case AIR_SMOD:
   case AIR_UMOD:
     return t->lat_div;
+  case AIR_X64_CTZ:
+    /* BSF plus conditional zero repair in the baseline x86-64 lowering. */
+    return t->lat_alu + 3;
   case AIR_LOAD:
   case AIR_SEG_LOAD:
   case AIR_MEMCMP_SMALL:

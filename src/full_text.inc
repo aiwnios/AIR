@@ -193,6 +193,9 @@ static const char *full_validate(Program *p) {
       case AIR_SEXT: case AIR_ZEXT:
         if (v->aux != 1 && v->aux != 2 && v->aux != 4) return "invalid extension width";
         break;
+      case AIR_X64_CTZ:
+        if (v->aux != 4 && v->aux != 8) return "invalid x64 ctz width";
+        break;
       case AIR_ATOMIC_RMW:
         if (((v->aux >> 4) & 15) > 4 || (unsigned)v->aux > 0x148) return "invalid atomic operation";
         /* fall through */
