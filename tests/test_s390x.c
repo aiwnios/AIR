@@ -163,6 +163,29 @@ static void test_codegen_and_encoding(void) {
   assert(air_compile_detailed(AIR_TARGET_S390X, &f5, &mc5, NULL, &err));
   assert(be16(mc5.bytes + mc5.size - 2) == 0x07fe || mc5.size > 8);
   air_machine_code_dispose(&mc5);
+
+  /* 6. Regression: AIR_UDIV / AIR_UMOD must copy dividend r12 -> r13 BEFORE
+   * lghi r12, 0 (which zeroes the high 64 bits for dlgr r12, b). */
+  AirValue v6[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+    {.op = AIR_UDIV, .type = AIR_U64, .a = 0, .b = 1},
+    {.op = AIR_UMOD, .type = AIR_U64, .a = 0, .b = 1},
+    {.op = AIR_ADD, .type = AIR_U64, .a = 2, .b = 3},
+  };
+  AirBlock b6[] = {{.start = 0, .end = 5, .result = 4, .exit = AIR_RET}};
+  uint8_t pf6[2] = {0, 0};
+  AirFunction f6 = {AIR_LITERAL(v6, b6), .param_f64 = pf6, .argc = 2};
+  AirMachineCode mc6 = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f6, &mc6, NULL, &err));
+  /* Exact byte sequence: lgr r13,r12 (b9 04 00 dc) -> lghi r12,0 (a7 c9 00 00) -> dlgr r12,r1 (b9 87 00 c1) */
+  const uint8_t udiv_seq[] = {
+    0xb9, 0x04, 0x00, 0xdc,
+    0xa7, 0xc9, 0x00, 0x00,
+    0xb9, 0x87, 0x00, 0xc1,
+  };
+  assert(find_bytes(mc6.bytes, mc6.size, udiv_seq, sizeof udiv_seq));
+  air_machine_code_dispose(&mc6);
 }
 
 #if defined(__linux__)
@@ -202,7 +225,7 @@ static void test_live_qemu_execution(void) {
     return;
   }
 
-  /* Function 1: jit_fib_loop(n) -> iterative sum + bitwise + div/mod + stack local + atomic CAS */
+  /* Function 1: jit_fib_loop(n) -> iterative sum + bitwise + sdiv/smod + udiv/umod + stack local + atomic CAS */
   AirValue vf1[] = {
     /* 0 */ {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
     /* 1 */ {.op = AIR_FRAME_ADDR, .type = AIR_I64, .imm = -8},
@@ -214,16 +237,34 @@ static void test_live_qemu_execution(void) {
     /* 7 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 200},
     /* 8 */ {.op = AIR_ATOMIC_CAS, .type = AIR_U64, .a = 1, .b = 6, .c = 7, .aux = 8}, /* old=123, mem=200 */
     /* 9 */ {.op = AIR_LOAD, .type = AIR_I64, .a = 1, .aux = 8 | (1 << 4)}, /* 200 */
-    /* 10 */ {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 9}, /* n + 200 */
+    /* 10 */ {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 9}, /* n + 200 = 210 */
     /* 11 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 7},
-    /* 12 */ {.op = AIR_SDIV, .type = AIR_I64, .a = 10, .b = 11}, /* (n+200)/7 */
-    /* 13 */ {.op = AIR_SMOD, .type = AIR_I64, .a = 10, .b = 11}, /* (n+200)%7 */
-    /* 14 */ {.op = AIR_ADD, .type = AIR_I64, .a = 12, .b = 13},
-    /* 15 */ {.op = AIR_SUB, .type = AIR_I64, .a = 5, .b = 8}, /* 100 - 123 = -23 */
-    /* 16 */ {.op = AIR_ADD, .type = AIR_I64, .a = 14, .b = 15},
+    /* 12 */ {.op = AIR_SDIV, .type = AIR_I64, .a = 10, .b = 11}, /* 210/7 = 30 */
+    /* 13 */ {.op = AIR_SMOD, .type = AIR_I64, .a = 10, .b = 11}, /* 210%7 = 0 */
+    /* 14 */ {.op = AIR_ADD, .type = AIR_I64, .a = 12, .b = 13},  /* 30 */
+    /* 15 */ {.op = AIR_SUB, .type = AIR_I64, .a = 5, .b = 8},   /* 100 - 123 = -23 */
+    /* 16 */ {.op = AIR_ADD, .type = AIR_I64, .a = 14, .b = 15}, /* 7 */
+    /* Regression: AIR_UDIV / AIR_UMOD with dividend in r12 (including high-bit U64).
+     * 0x8000000000000005ULL / 0x1000000000000000ULL = 8, rem = 5; 215 / 10 = 21, 215 % 10 = 5.
+     * 8 + 5 + 21 + 5 - 39 = 0 so jit_fn1(10) stays 7 iff all 4 unsigned ops are exact. */
+    /* 17 */ {.op = AIR_IMM, .type = AIR_U64, .imm = 0x8000000000000005ULL},
+    /* 18 */ {.op = AIR_IMM, .type = AIR_U64, .imm = 0x1000000000000000ULL},
+    /* 19 */ {.op = AIR_UDIV, .type = AIR_U64, .a = 17, .b = 18}, /* 8 */
+    /* 20 */ {.op = AIR_UMOD, .type = AIR_U64, .a = 17, .b = 18}, /* 5 */
+    /* 21 */ {.op = AIR_IMM, .type = AIR_U64, .imm = 5},
+    /* 22 */ {.op = AIR_ADD, .type = AIR_U64, .a = 10, .b = 21},  /* 215 */
+    /* 23 */ {.op = AIR_IMM, .type = AIR_U64, .imm = 10},
+    /* 24 */ {.op = AIR_UDIV, .type = AIR_U64, .a = 22, .b = 23}, /* 21 */
+    /* 25 */ {.op = AIR_UMOD, .type = AIR_U64, .a = 22, .b = 23}, /* 5 */
+    /* 26 */ {.op = AIR_ADD, .type = AIR_I64, .a = 19, .b = 20},  /* 13 */
+    /* 27 */ {.op = AIR_ADD, .type = AIR_I64, .a = 24, .b = 25},  /* 26 */
+    /* 28 */ {.op = AIR_ADD, .type = AIR_I64, .a = 26, .b = 27},  /* 39 */
+    /* 29 */ {.op = AIR_IMM, .type = AIR_I64, .imm = 39},
+    /* 30 */ {.op = AIR_SUB, .type = AIR_I64, .a = 28, .b = 29},  /* 0 */
+    /* 31 */ {.op = AIR_ADD, .type = AIR_I64, .a = 16, .b = 30},  /* 7 */
   };
-  /* For n = 10: (10+200)/7 = 30, (10+200)%7 = 0, 30 + 0 + (-23) = 7 */
-  AirBlock bf1[] = {{.start = 0, .end = 17, .result = 16, .exit = AIR_RET}};
+  /* For n = 10: (10+200)/7 = 30, (10+200)%7 = 0, 30 + 0 + (-23) + 0 = 7 */
+  AirBlock bf1[] = {{.start = 0, .end = 32, .result = 31, .exit = AIR_RET}};
   uint8_t pff1[1] = {0};
   AirFunction fn1 = {AIR_LITERAL(vf1, bf1), .param_f64 = pff1, .argc = 1, .frame_size = 16};
   AirMachineCode mc1 = {0};

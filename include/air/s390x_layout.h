@@ -590,9 +590,12 @@ static void s390x_bin(AirS390xCode *s, AirOp op, unsigned dst, unsigned a, unsig
     s390x_mov(s, dst, op == AIR_SMOD ? 12u : 13u);
     break;
   case AIR_UDIV: case AIR_UMOD:
+    /* Move divisor out of r12/r13 and copy dividend a into r13 BEFORE zeroing
+     * r12 (the upper 64 bits of the 128-bit dividend), because s390x_value()
+     * passes a in l->t0 (r12). Zeroing r12 first clobbered the dividend. */
     if (b == 12 || b == 13) { s390x_mov(s, tmp, b); b = tmp; }
-    s390x_ri(s, 0xa7u, 12, 0x9u, 0); /* lghi r12, 0 */
     s390x_mov(s, 13, a);
+    s390x_ri(s, 0xa7u, 12, 0x9u, 0); /* lghi r12, 0 */
     s390x_rre(s, 0xb987u, 12, b); /* dlgr r12, b -> r12 = rem, r13 = quot */
     s390x_mov(s, dst, op == AIR_UMOD ? 12u : 13u);
     break;
