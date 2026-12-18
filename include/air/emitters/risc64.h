@@ -10,7 +10,7 @@ typedef struct {
   unsigned rejected_line;
 } AirRiscCode;
 
-static void risc_append(AirRiscCode *s, const void *data, unsigned len) {
+static inline void risc_append(AirRiscCode *s, const void *data, unsigned len) {
   if (s->failed || len > AIR_MAX_BYTES - s->len) {
     s->failed = 1;
     return;
@@ -27,39 +27,39 @@ static void risc_append(AirRiscCode *s, const void *data, unsigned len) {
   s->len += len;
 }
 
-static void risc_word(AirRiscCode *s, uint32_t word) {
+static inline void risc_word(AirRiscCode *s, uint32_t word) {
   uint8_t bytes[] = {word, word >> 8, word >> 16, word >> 24};
   risc_append(s, bytes, sizeof bytes);
 }
 
-static uint32_t risc_read_word(const uint8_t *p) {
+static inline uint32_t risc_read_word(const uint8_t *p) {
   return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-static void risc_write_word(uint8_t *p, uint32_t word) {
+static inline void risc_write_word(uint8_t *p, uint32_t word) {
   for (unsigned i = 0; i < 4; i++) p[i] = word >> (i * 8);
 }
 
-static uint32_t rv_r(uint32_t op, unsigned d, unsigned a, unsigned b) {
+static inline uint32_t rv_r(uint32_t op, unsigned d, unsigned a, unsigned b) {
   return op | d << 7 | a << 15 | b << 20;
 }
 
-static uint32_t rv_i(uint32_t op, unsigned d, unsigned a, int64_t imm) {
+static inline uint32_t rv_i(uint32_t op, unsigned d, unsigned a, int64_t imm) {
   return rv_r(op, d, a, 0) | ((uint32_t)imm & 4095) << 20;
 }
 
-static uint32_t arm_r(uint32_t op, unsigned d, unsigned a, unsigned b) {
+static inline uint32_t arm_r(uint32_t op, unsigned d, unsigned a, unsigned b) {
   return op | d | a << 5 | b << 16;
 }
 
-static unsigned risc_zero(const AirRiscCode *s) { return s->rv ? 0 : 31; }
+static inline unsigned risc_zero(const AirRiscCode *s) { return s->rv ? 0 : 31; }
 
-static void risc_mov(AirRiscCode *s, unsigned d, unsigned a) {
+static inline void risc_mov(AirRiscCode *s, unsigned d, unsigned a) {
   if (d != a)
     risc_word(s, s->rv ? rv_i(0x13, d, a, 0) : arm_r(0xaa000000, d, 31, a));
 }
 
-static void risc_imm(AirRiscCode *s, unsigned d, uint64_t val) {
+static inline void risc_imm(AirRiscCode *s, unsigned d, uint64_t val) {
   if (!s->rv) {
     risc_word(s, 0xd2800000 | ((uint32_t)val & 65535) << 5 | d);
     for (unsigned shift = 16; shift < 64; shift += 16) {
@@ -86,7 +86,7 @@ static void risc_imm(AirRiscCode *s, unsigned d, uint64_t val) {
   if (lo) risc_word(s, rv_i(0x13, d, d, lo));
 }
 
-static void risc_bin(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b) {
+static inline void risc_bin(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b) {
   static const uint32_t arm[] = {
     [AIR_ADD]=0x8b000000, [AIR_SUB]=0xcb000000, [AIR_MUL]=0x9b007c00, [AIR_UMULHI]=0x9bc07c00,
     [AIR_SDIV]=0x9ac00c00, [AIR_UDIV]=0x9ac00800,
@@ -114,8 +114,8 @@ static void risc_bin(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned 
   }
 }
 
-static void risc_addr(AirRiscCode *s, unsigned d, unsigned base, int64_t delta,
-                      unsigned scratch) {
+static inline void risc_addr(AirRiscCode *s, unsigned d, unsigned base, int64_t delta,
+                             unsigned scratch) {
   if (s->rv && delta >= -2048 && delta < 2048) {
     risc_word(s, rv_i(0x13, d, base, delta));
   } else if (!s->rv && delta > -4096 && delta < 4096) {
@@ -129,8 +129,8 @@ static void risc_addr(AirRiscCode *s, unsigned d, unsigned base, int64_t delta,
   }
 }
 
-static void risc_mem(AirRiscCode *s, int load, unsigned reg, unsigned base,
-                     int64_t off, unsigned width, int fp, int sign, unsigned scratch) {
+static inline void risc_mem(AirRiscCode *s, int load, unsigned reg, unsigned base,
+                            int64_t off, unsigned width, int fp, int sign, unsigned scratch) {
   unsigned w = width == 8 ? 3 : width == 4 ? 2 : width == 2 ? 1 : 0;
   if (s->rv) {
     if (off < -2048 || off >= 2048) {
@@ -160,7 +160,7 @@ static void risc_mem(AirRiscCode *s, int load, unsigned reg, unsigned base,
   }
 }
 
-static void risc_ext(AirRiscCode *s, unsigned d, unsigned a, unsigned width, int sign) {
+static inline void risc_ext(AirRiscCode *s, unsigned d, unsigned a, unsigned width, int sign) {
   unsigned n = width * 8;
   if (s->rv) {
     risc_word(s, rv_i(0x1013, d, a, 64 - n));
@@ -170,7 +170,7 @@ static void risc_ext(AirRiscCode *s, unsigned d, unsigned a, unsigned width, int
   }
 }
 
-static unsigned risc_ctz64(uint64_t x) {
+static inline unsigned risc_ctz64(uint64_t x) {
   unsigned n = 0;
   while (n < 64 && !(x & 1u)) { x >>= 1; n++; }
   return n;
@@ -178,7 +178,7 @@ static unsigned risc_ctz64(uint64_t x) {
 
 /* Encode a 64-bit AArch64 logical bitmask immediate as (N<<22)|(immr<<16)|(imms<<10).
  * Returns 1 if encodable, 0 otherwise (including 0 and UINT64_MAX). */
-static int arm_encode_bitmask(uint64_t val, uint32_t *out) {
+static inline int arm_encode_bitmask(uint64_t val, uint32_t *out) {
   if (!val || val == UINT64_MAX) return 0;
   unsigned size = 64;
   while (size > 2) {
@@ -207,11 +207,11 @@ static int arm_encode_bitmask(uint64_t val, uint32_t *out) {
   return 1;
 }
 
-static int arm_imm12_ok(uint64_t imm) {
+static inline int arm_imm12_ok(uint64_t imm) {
   return imm < 4096 || ((imm & 0xfff) == 0 && (imm >> 12) < 4096);
 }
 
-static int arm_cmp_imm_flags(AirRiscCode *s, unsigned a, uint64_t imm) {
+static inline int arm_cmp_imm_flags(AirRiscCode *s, unsigned a, uint64_t imm) {
   uint32_t insn;
   if (a == 31) return 0;
   if (imm < 4096) {
@@ -225,14 +225,14 @@ static int arm_cmp_imm_flags(AirRiscCode *s, unsigned a, uint64_t imm) {
   return 1;
 }
 
-static int arm_cmp_imm(AirRiscCode *s, unsigned d, unsigned a, uint64_t imm, AirCc cc) {
+static inline int arm_cmp_imm(AirRiscCode *s, unsigned d, unsigned a, uint64_t imm, AirCc cc) {
   static const unsigned cond[] = {0, 1, 11, 13, 12, 10, 3, 9, 8, 2};
   if (!arm_cmp_imm_flags(s, a, imm)) return 0;
   risc_word(s, 0x9a9f07e0 | (cond[cc] ^ 1) << 12 | d);
   return 1;
 }
 
-static void risc_icmp(AirRiscCode *s, unsigned d, unsigned a, unsigned b, AirCc cc) {
+static inline void risc_icmp(AirRiscCode *s, unsigned d, unsigned a, unsigned b, AirCc cc) {
   if (s->rv) {
     if (cc <= AIR_CC_NE) {
       if (b) {
@@ -255,7 +255,7 @@ static void risc_icmp(AirRiscCode *s, unsigned d, unsigned a, unsigned b, AirCc 
   }
 }
 
-static void risc_fp_width(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b, int single) {
+static inline void risc_fp_width(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b, int single) {
   static const uint32_t arm[] = {
     [AIR_FADD]=0x1e602800, [AIR_FSUB]=0x1e603800,
     [AIR_FMUL]=0x1e600800, [AIR_FDIV]=0x1e601800,
@@ -289,22 +289,22 @@ static void risc_fp_width(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsi
     risc_ext(s,d,d,4,0); /* fmv.x.w sign-extends; AIR returns the low 32 bits. */
 }
 
-static void risc_fp(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b) {
+static inline void risc_fp(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned b) {
   risc_fp_width(s,op,d,a,b,0);
 }
 
-static void risc_fconvert(AirRiscCode *s,unsigned dst,unsigned src,int to_single) {
+static inline void risc_fconvert(AirRiscCode *s,unsigned dst,unsigned src,int to_single) {
   risc_word(s,s->rv ? rv_r(to_single ? 0x40107053 : 0x42000053,dst,src,0)
                     : arm_r(to_single ? 0x1e624000 : 0x1e22c000,dst,src,0));
 }
 
-static void risc_fmov(AirRiscCode *s, unsigned dst, unsigned src) {
+static inline void risc_fmov(AirRiscCode *s, unsigned dst, unsigned src) {
   if (dst != src)
     risc_word(s, s->rv ? rv_r(0x22000053, dst, src, src)
                        : arm_r(0x1e604000, dst, src, 0));
 }
 
-static void risc_fcmp(AirRiscCode *s, unsigned d, unsigned a, unsigned b, AirCc cc, int single) {
+static inline void risc_fcmp(AirRiscCode *s, unsigned d, unsigned a, unsigned b, AirCc cc, int single) {
   if (s->rv) {
     if (cc == AIR_CC_SGT || cc == AIR_CC_SGE) {
       unsigned swap = a; a = b; b = swap;
@@ -319,7 +319,7 @@ static void risc_fcmp(AirRiscCode *s, unsigned d, unsigned a, unsigned b, AirCc 
   }
 }
 
-static void risc_shift(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned count) {
+static inline void risc_shift(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigned count) {
   if (s->rv) {
     uint32_t opcode = op == AIR_SHL ? 0x1013 : op == AIR_SHR ? 0x5013 : 0x40005013;
     risc_word(s, rv_i(opcode, d, a, count));
@@ -330,19 +330,19 @@ static void risc_shift(AirRiscCode *s, AirOp op, unsigned d, unsigned a, unsigne
   }
 }
 
-static uint32_t rv_branch_cmp(unsigned funct3, unsigned rs1, unsigned rs2, int delta) {
+static inline uint32_t rv_branch_cmp(unsigned funct3, unsigned rs1, unsigned rs2, int delta) {
   uint32_t bytes = (uint32_t)delta;
   uint32_t imm = ((bytes >> 12) & 1) << 31 | ((bytes >> 5) & 63) << 25 |
                  ((bytes >> 1) & 15) << 8 | ((bytes >> 11) & 1) << 7;
   return 0x63 | (funct3 << 12) | (rs1 << 15) | (rs2 << 20) | imm;
 }
 
-static uint32_t rv_branch(unsigned reg, int nonzero, int delta) {
+static inline uint32_t rv_branch(unsigned reg, int nonzero, int delta) {
   return rv_branch_cmp((unsigned)nonzero, reg, 0, delta);
 }
 
 /* Skip n words if (a <cc> b) is FALSE. */
-static void risc_skip_cmp(AirRiscCode *s, unsigned a, unsigned b, AirCc cc, unsigned n) {
+static inline void risc_skip_cmp(AirRiscCode *s, unsigned a, unsigned b, AirCc cc, unsigned n) {
   unsigned bytes = (n + 1) * 4;
   if (s->rv) {
     unsigned funct3;
@@ -367,7 +367,7 @@ static void risc_skip_cmp(AirRiscCode *s, unsigned a, unsigned b, AirCc cc, unsi
   }
 }
 
-static int arm_skip_cmp_imm(AirRiscCode *s, unsigned a, uint64_t imm, AirCc cc, unsigned n) {
+static inline int arm_skip_cmp_imm(AirRiscCode *s, unsigned a, uint64_t imm, AirCc cc, unsigned n) {
   static const unsigned cond[] = {0, 1, 11, 13, 12, 10, 3, 9, 8, 2};
   uint32_t insn;
   if (a == 31) return 0;
@@ -384,7 +384,7 @@ static int arm_skip_cmp_imm(AirRiscCode *s, unsigned a, uint64_t imm, AirCc cc, 
 }
 
 /* Skip a fixed instruction sequence of n words on zero/nonzero. */
-static void risc_skip(AirRiscCode *s, unsigned reg, int nonzero, unsigned n) {
+static inline void risc_skip(AirRiscCode *s, unsigned reg, int nonzero, unsigned n) {
   unsigned bytes = (n + 1) * 4;
   if (s->rv) {
     risc_word(s, rv_branch(reg, nonzero, (int)bytes));
@@ -393,12 +393,12 @@ static void risc_skip(AirRiscCode *s, unsigned reg, int nonzero, unsigned n) {
   }
 }
 
-static void risc_indirect(AirRiscCode *s, unsigned reg, int call) {
+static inline void risc_indirect(AirRiscCode *s, unsigned reg, int call) {
   risc_word(s, s->rv ? rv_i(0x67, call ? 1 : 0, reg, 0)
                      : arm_r(call ? 0xd63f0000 : 0xd61f0000, 0, reg, 0));
 }
 
-static void risc_relative(AirRiscCode *s, unsigned reg, int jump) {
+static inline void risc_relative(AirRiscCode *s, unsigned reg, int jump) {
   if (s->rv) {
     risc_word(s, 0x17 | reg << 7);
     risc_word(s, rv_i(jump ? 0x67 : 0x13, jump ? 0 : reg, reg, 0));
@@ -407,7 +407,7 @@ static void risc_relative(AirRiscCode *s, unsigned reg, int jump) {
   }
 }
 
-static int risc_patch_relative(uint8_t *p, int rv, int64_t delta) {
+static inline int risc_patch_relative(uint8_t *p, int rv, int64_t delta) {
   uint32_t first = risc_read_word(p);
   if (rv) {
     uint32_t next = risc_read_word(p + 4);
@@ -434,4 +434,39 @@ static int risc_patch_relative(uint8_t *p, int rv, int64_t delta) {
     risc_write_word(p, first | (imm & 3) << 29 | (imm >> 2) << 5);
   }
   return 1;
+}
+
+static inline void risc_nop(AirRiscCode *s) {
+  risc_word(s, s->rv ? 0x00000013u : 0xd503201fu);
+}
+
+static inline void arm_subs32_imm12(AirRiscCode *s, unsigned rd, unsigned rn, uint32_t imm12) {
+  if (s->rv || rd >= 32 || rn >= 32 || imm12 >= 4096) { s->failed = 1; return; }
+  risc_word(s, 0x71000000u | (imm12 << 10) | (rn << 5) | rd);
+}
+
+static inline void arm_b_cond(AirRiscCode *s, unsigned cond, int32_t bytes) {
+  if (s->rv || (bytes & 3) || cond >= 16) { s->failed = 1; return; }
+  int32_t words = bytes / 4;
+  if (words < -(1 << 18) || words >= (1 << 18)) { s->failed = 1; return; }
+  risc_word(s, 0x54000000u | (((uint32_t)words & 0x7ffffu) << 5) | cond);
+}
+
+static inline void arm_stp_ldp(AirRiscCode *s, int load, unsigned rt1, unsigned rt2,
+                               unsigned base, int64_t off) {
+  if (s->rv || rt1 >= 32 || rt2 >= 32 || base >= 32 || (off & 7) ||
+      off < -512 || off > 504) { s->failed = 1; return; }
+  uint32_t op = load ? 0xa9400000u : 0xa9000000u;
+  uint32_t imm7 = (uint32_t)((off / 8) & 0x7fu);
+  risc_word(s, op | (imm7 << 15) | (rt2 << 10) | (base << 5) | rt1);
+}
+
+static inline void arm_qreg_mem(AirRiscCode *s, int load, unsigned vt, unsigned base,
+                                int64_t off) {
+  if (s->rv || vt >= 32 || base >= 32 || off < 0 || (off & 15) || (off / 16) >= 4096) {
+    s->failed = 1;
+    return;
+  }
+  uint32_t op = load ? 0x3dc00000u : 0x3d800000u;
+  risc_word(s, op | ((uint32_t)(off / 16) << 10) | (base << 5) | vt);
 }

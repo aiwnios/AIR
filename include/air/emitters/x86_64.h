@@ -442,8 +442,41 @@ static inline unsigned x64_jcc_rel32(X64Stream *s, unsigned cc) {
 }
 static inline void x64_ud2(X64Stream *s) { x64_put(s, 0x0b0f, 2); }
 static inline void x64_ret(X64Stream *s) { x64_put(s, 0xc3, 1); }
+static inline void x64_nop(X64Stream *s) { x64_put(s, 0x90, 1); }
+
+static inline void x64_jmp_mem(X64Stream *s, unsigned base, int32_t disp) {
+  if (base >= 16) { s->failed = 1; return; }
+  x64_put_rex_opt(s, 0, 0, 0, base);
+  x64_put(s, 0xff, 1);
+  x64_mem_disp(s, 4, base, disp);
+}
+
+static inline void x64_alu_mem_imm32(X64Stream *s, unsigned ext, unsigned base,
+                                     int32_t disp, int32_t imm, int width) {
+  if (base >= 16 || ext >= 8 || (width != 4 && width != 8)) {
+    s->failed = 1;
+    return;
+  }
+  x64_put_rex_opt(s, width == 8, 0, 0, base);
+  if (imm >= -128 && imm <= 127) {
+    x64_put(s, 0x83, 1);
+    x64_mem_disp(s, ext, base, disp);
+    x64_put(s, (uint8_t)imm, 1);
+  } else {
+    x64_put(s, 0x81, 1);
+    x64_mem_disp(s, ext, base, disp);
+    x64_put(s, (uint32_t)imm, 4);
+  }
+}
 
 /* ---- SSE2 / AVX F64 operations ---- */
+static inline void x64_movups_ldst(X64Stream *s, unsigned xmm, unsigned base,
+                                   int32_t disp, int store) {
+  if (xmm >= 16 || base >= 16) { s->failed = 1; return; }
+  x64_put_rex_opt(s, 0, xmm, 0, base);
+  x64_put(s, store ? 0x110f : 0x100f, 2);
+  x64_mem_disp(s, xmm, base, disp);
+}
 static inline void x64_movapd(X64Stream *s, unsigned dst, unsigned src) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
   if (dst == src) return;

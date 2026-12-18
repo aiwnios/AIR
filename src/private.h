@@ -9,6 +9,12 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirC
 int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 int air_compile_s390x(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 
+/* Backend codegen entry points for pre-optimized/pre-scheduled IR (used by tiering). */
+int air_codegen_x64_sysv(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+int air_codegen_x64_win64(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+int air_codegen_risc(int rv, AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+int air_codegen_s390x(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
+
 int air_compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 
 static inline int air_compile_fail(AirCompileError *error,const char *message,unsigned line) {
