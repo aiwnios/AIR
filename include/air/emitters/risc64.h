@@ -59,6 +59,12 @@ static inline void risc_mov(AirRiscCode *s, unsigned d, unsigned a) {
     risc_word(s, s->rv ? rv_i(0x13, d, a, 0) : arm_r(0xaa000000, d, 31, a));
 }
 
+static inline unsigned risc_ctz64(uint64_t x) {
+  unsigned n = 0;
+  while (n < 64 && !(x & 1u)) { x >>= 1; n++; }
+  return n;
+}
+
 static inline void risc_imm(AirRiscCode *s, unsigned d, uint64_t val) {
   if (!s->rv) {
     risc_word(s, 0xd2800000 | ((uint32_t)val & 65535) << 5 | d);
@@ -79,6 +85,20 @@ static inline void risc_imm(AirRiscCode *s, unsigned d, uint64_t val) {
     risc_word(s, 0x37u | (d << 7) | hi);
     if (lo) risc_word(s, rv_i(0x13, d, d, lo));
     return;
+  }
+  /* Trailing-zero factoring collapses shifted FP constants (e.g. 0.5, 0.25,
+   * 2^-32) from 5-6 insns to ADDI/LUI + SLLI. Because val >> tz is odd,
+   * recursive risc_imm(sbase) cannot re-enter this path. */
+  if (val) {
+    unsigned tz = risc_ctz64(val);
+    if (tz >= 12) {
+      int64_t sbase = sval >> tz;
+      if (sbase >= -2147483648LL && sbase <= 2147481599LL) {
+        risc_imm(s, d, (uint64_t)sbase);
+        risc_word(s, rv_i(0x1013, d, d, tz));
+        return;
+      }
+    }
   }
   unsigned lo = val & 4095;
   risc_imm(s, d, (val >> 12) + (lo >= 2048));
@@ -170,11 +190,6 @@ static inline void risc_ext(AirRiscCode *s, unsigned d, unsigned a, unsigned wid
   }
 }
 
-static inline unsigned risc_ctz64(uint64_t x) {
-  unsigned n = 0;
-  while (n < 64 && !(x & 1u)) { x >>= 1; n++; }
-  return n;
-}
 
 /* Encode a 64-bit AArch64 logical bitmask immediate as (N<<22)|(immr<<16)|(imms<<10).
  * Returns 1 if encodable, 0 otherwise (including 0 and UINT64_MAX). */
@@ -341,6 +356,40 @@ static inline uint32_t rv_branch(unsigned reg, int nonzero, int delta) {
   return rv_branch_cmp((unsigned)nonzero, reg, 0, delta);
 }
 
+static inline uint32_t rv_jal_x0(int64_t delta) {
+  uint32_t imm = (uint32_t)delta;
+  return 0x6f | (imm & 0x100000) << 11 | (imm & 0x7fe) << 20 |
+         (imm & 0x800) << 9 | (imm & 0xff000);
+}
+
+static inline uint32_t rv_branch_cc_taken(unsigned a, unsigned b, AirCc cc, int delta) {
+  unsigned funct3;
+  switch (cc) {
+  case AIR_CC_EQ:  funct3 = 0; break;
+  case AIR_CC_NE:  funct3 = 1; break;
+  case AIR_CC_SLT: funct3 = 4; break;
+  case AIR_CC_SGE: funct3 = 5; break;
+  case AIR_CC_SGT: { unsigned t = a; a = b; b = t; funct3 = 4; break; }
+  case AIR_CC_SLE: { unsigned t = a; a = b; b = t; funct3 = 5; break; }
+  case AIR_CC_ULT: funct3 = 6; break;
+  case AIR_CC_UGE: funct3 = 7; break;
+  case AIR_CC_UGT: { unsigned t = a; a = b; b = t; funct3 = 6; break; }
+  case AIR_CC_ULE: { unsigned t = a; a = b; b = t; funct3 = 7; break; }
+  default: funct3 = 1; break;
+  }
+  return rv_branch_cmp(funct3, a, b, delta);
+}
+
+static inline int rv_patch_branch(uint8_t *p, int64_t delta) {
+  if ((delta & 1) || delta < -4096 || delta > 4094) return 0;
+  uint32_t w = risc_read_word(p);
+  uint32_t bytes = (uint32_t)delta;
+  uint32_t imm = ((bytes >> 12) & 1) << 31 | ((bytes >> 5) & 63) << 25 |
+                 ((bytes >> 1) & 15) << 8 | ((bytes >> 11) & 1) << 7;
+  risc_write_word(p, (w & 0x01fff07fu) | imm);
+  return 1;
+}
+
 /* Skip n words if (a <cc> b) is FALSE. */
 static inline void risc_skip_cmp(AirRiscCode *s, unsigned a, unsigned b, AirCc cc, unsigned n) {
   unsigned bytes = (n + 1) * 4;
@@ -414,9 +463,7 @@ static inline int risc_patch_relative(uint8_t *p, int rv, int64_t delta) {
     /* Keep the reserved second word so all recorded offsets stay valid. */
     if ((next & 0xfff) == 0x67 && delta % 2 == 0 &&
         delta >= -(1 << 20) && delta < (1 << 20)) {
-      uint32_t imm = (uint32_t)delta;
-      risc_write_word(p, 0x6f | (imm & 0x100000) << 11 |
-                      (imm & 0x7fe) << 20 | (imm & 0x800) << 9 | (imm & 0xff000));
+      risc_write_word(p, rv_jal_x0(delta));
       risc_write_word(p + 4, 0x13);
       return 1;
     }

@@ -93,9 +93,16 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   case AIR_TARGET_X64_WIN64: return air_compile_x64_win64(f,out,relocs,error);
   case AIR_TARGET_AARCH64: return air_compile_risc(0,f,out,relocs,error);
   case AIR_TARGET_RV64: return air_compile_risc(1,f,out,relocs,error);
+#if !defined(AIR_NO_WASM) || !AIR_NO_WASM
   case AIR_TARGET_WASM64: return air_compile_wasm(1,0,f,out,relocs,error);
   case AIR_TARGET_WASM32: return air_compile_wasm(0,0,f,out,relocs,error);
   case AIR_TARGET_WASM64_AUX: return air_compile_wasm(1,1,f,out,relocs,error);
+#else
+  case AIR_TARGET_WASM64:
+  case AIR_TARGET_WASM32:
+  case AIR_TARGET_WASM64_AUX:
+    return air_compile_fail(error,"wasm backend was not enabled in this build",0);
+#endif
   case AIR_TARGET_S390X: return air_compile_s390x(f,out,relocs,error);
 #endif
   case AIR_TARGET_E2K:
