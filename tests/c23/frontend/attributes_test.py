@@ -131,6 +131,52 @@ void f(struct Holder *p) {
         for label in ('"prefer fresh"', '"replace type"', '"replace field"', '"replace enum"'):
             self.assertIn(label, p.stderr)
 
+    def test_gnu_deprecated_reuses_entity_diagnostics(self):
+        src = """extern int canonical __attribute__((deprecated("GNU reason")));
+extern int shorthand __attribute((__deprecated__));
+extern int scoped [[gnu::deprecated("namespace reason")]];
+[[deprecated("standard reason")]] extern int standard;
+int __attribute__((deprecated("specifier reason"))) middle;
+int __attribute__((deprecated())) unused_old;
+extern int canonical;
+int call(void);
+int before(void) { return call(); }
+int call(void) __attribute__((deprecated("redeclared function")));
+int call(void) { return 7; }
+int after(void) {
+    return canonical + shorthand + scoped + standard + middle + call();
+}
+"""
+        p = self.front(src, "-pedantic-errors")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        warnings = p.stderr.splitlines()
+        self.assertEqual(len(warnings), 6, p.stderr)
+        for name in ("canonical", "shorthand", "scoped", "standard", "middle", "call"):
+            self.assertTrue(any(":13:" in w and f"'{name}' is deprecated" in w
+                                and "[-Wdeprecated-declarations]" in w
+                                for w in warnings), p.stderr)
+        for reason in ("GNU reason", "namespace reason", "standard reason",
+                       "specifier reason", "redeclared function"):
+            self.assertIn(f'"{reason}"', p.stderr)
+        self.assertTrue(any("'shorthand' is deprecated [" in w for w in warnings), p.stderr)
+        for flags in (("-Werror", "-Wno-deprecated-declarations"), ("-Werror", "-w")):
+            quiet = self.front(src, *flags)
+            self.assertEqual((quiet.returncode, quiet.stderr), (0, ""))
+        error = self.front(src, "-Werror")
+        self.assertNotEqual(error.returncode, 0)
+        self.assertIn("error: 'canonical' is deprecated", error.stderr)
+
+    def test_gnu_deprecated_feature_queries(self):
+        p = self.front("""
+#if !__has_attribute(__deprecated__) || !__has_c_attribute(gnu::deprecated)
+#error GNU deprecation implemented but not advertised
+#endif
+#if __has_c_attribute(other::deprecated)
+#error unexpected deprecation from an unrelated namespace
+#endif
+""")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+
     def test_maybe_unused_only_suppresses_marked_objects(self):
         p = self.front("""
 void g(void) {

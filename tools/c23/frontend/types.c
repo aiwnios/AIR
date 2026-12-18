@@ -121,7 +121,9 @@ static void expect_alignment(Attrs *a,Tok at,uint64_t n) {
   if(n>a->alignment)a->alignment=(unsigned)n;
 }
 static uint64_t constant(Parser *p);
-static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty) {
+/* Legacy GNU syntax may attach deprecation to the declaration from
+   specifier or suffix positions where bracket attributes name the type. */
+static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeAttrs **legacy) {
   while(gnu_only?gnu_attribute(p):attr_start(p)) {
     bool bracket=fe_has_brackets(p);
     if(bracket){
@@ -142,6 +144,8 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty) {
       }
       FeAttrKind standard=bracket&&!vendor&&!foreign?fe_standard_attr(w):ATTR_NONE;
       if(standard)fe_attr_parse(p,&a->diagnostics,standard,w);
+      else if(vendor && attr_name(w,"deprecated"))
+        fe_attr_parse(p,bracket?&a->diagnostics:legacy,bracket?ATTR_DEPRECATED:ATTR_LEGACY_DEPRECATED,w);
       else if(bracket&&!vendor&&!foreign&&attr_name(w,"fallthrough"))
         fe_attr_parse(p,&a->diagnostics,ATTR_FALLTHROUGH,w);
       else if(bracket && vendor && attr_name(w,"const"))fe_attr_parse(p,&a->diagnostics,ATTR_GNU_CONST,w);
@@ -229,12 +233,14 @@ static void reject_standard_effects(Parser *p,FunctionEffectAttr *attr,EffectCon
 static bool function_or_pointer(Type *t){
   return t->kind==TY_FN||(t->kind==TY_PTR&&t->base->kind==TY_FN);
 }
-static void attributes(Parser *p,Attrs *a) { parse_attributes(p,a,false,NULL); }
+static void attributes(Parser *p,Attrs *a) {
+  parse_attributes(p,a,false,NULL,&a->diagnostics);
+}
 /* GNU attribute lists after a named label belong to that label. A following
    standard attribute list starts the next declaration or statement instead. */
 FeAttrs *p_gnu_label_attrs(Parser *p,bool *nonempty) {
   Attrs a={0};
-  parse_attributes(p,&a,true,nonempty);
+  parse_attributes(p,&a,true,nonempty,&a.diagnostics);
   return a.diagnostics;
 }
 /* Statements and labels see the same attribute-token grammar as declarations;
@@ -728,8 +734,8 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
       } else {
         /* After a type specifier, a standard declaration attribute cannot
            migrate backward to an entity or its leading attribute list. */
-        FeAttrs *leading=attrs.diagnostics;attrs.diagnostics=NULL;
-        attributes(p,&attrs);
+        FeAttrs *leading=attrs.diagnostics,*legacy=NULL;attrs.diagnostics=NULL;
+        parse_attributes(p,&attrs,false,NULL,&legacy);
         FeAttrs *post=attrs.diagnostics;
         if(post&&(post->nodiscard||post->noreturn_at.path||post->deprecated||post->maybe_unused_at.path)){
           FeAttrs misplaced={.nodiscard=post->nodiscard,.nodiscard_at=post->nodiscard_at,
@@ -742,6 +748,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
           post->maybe_unused_at=(SrcLoc){0};
         }
         attrs.diagnostics=leading;fe_attr_merge(&attrs.diagnostics,post);
+        fe_attr_merge(&attrs.diagnostics,legacy);
       }
       continue;
     }
@@ -1128,8 +1135,9 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
   unsigned earlier_gnu=a->gnu_effects;
   Tok earlier_gnu_at=a->gnu_effect_at;
   a->gnu_effects=0;a->gnu_effect_at=(Tok){0};
+  FeAttrs *legacy=NULL;
   if(!entity)a->diagnostics=NULL;
-  attributes(p,a);
+  parse_attributes(p,a,false,NULL,entity?&a->diagnostics:&legacy);
   if(appertains&&appertains->k==TY_FN){
     appertains->effects|=a->standard_effects|a->gnu_effects;
     a->gnu_effects=0;a->gnu_effect_at=(Tok){0};
@@ -1158,6 +1166,7 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
       }
     }
     fe_attr_validate(p,a->diagnostics,ATTR_TYPE_ONLY);a->diagnostics=previous;
+    fe_attr_merge(&a->diagnostics,legacy);
   }
 }
 /* A GNU attribute can start either a parameter declaration or the

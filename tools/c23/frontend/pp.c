@@ -697,7 +697,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
         return 1;
   }
   if (fe_eq(op, "__has_attribute") || (gnu && cattribute)) {
-    return named(t,"cleanup") || named(t, "packed") || named(t, "aligned") || named(t, "mode") || named(t,"section") || named(t,"used") || named(t,"retain") || named(t,"weak") || named(t,"alias") || named(t,"uninitialized") || named(t,"gnu_inline") || named(t,"visibility") || named(t,"noipa") || named(t,"unused");
+    return named(t,"cleanup") || named(t,"deprecated") || named(t, "packed") || named(t, "aligned") || named(t, "mode") || named(t,"section") || named(t,"used") || named(t,"retain") || named(t,"weak") || named(t,"alias") || named(t,"uninitialized") || named(t,"gnu_inline") || named(t,"visibility") || named(t,"noipa") || named(t,"unused");
   }
   if (cattribute) {
     /* Recognition for argument/placement diagnostics does not by itself

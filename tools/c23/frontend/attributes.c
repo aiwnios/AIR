@@ -48,10 +48,11 @@ void p_skip_attr_args(Parser *p) {
     }
   }
 }
-static const char *reason(Parser *p,Tok name) {
+static const char *reason(Parser *p,Tok name,bool legacy) {
   Tok open=p_peek(p);
   if(!p_accept(p,"("))return "";
   if(p_accept(p,")")){
+    if(legacy)return "";
     fe_semantic_error(open.loc,"parentheses must be omitted if attribute argument list is empty");
     return NULL;
   }
@@ -188,9 +189,10 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
     if(fe_eq(name,"maybe_unused")||fe_eq(name,"__maybe_unused__"))a->maybe_unused_at=name.loc;
     return;
   }
-  const char *r=reason(p,name);
+  bool deprecated=kind==ATTR_DEPRECATED||kind==ATTR_LEGACY_DEPRECATED;
+  const char *r=reason(p,name,kind==ATTR_LEGACY_DEPRECATED);
   if(!r)return;
-  const char **slot=kind==ATTR_DEPRECATED?&a->deprecated:&a->nodiscard;
+  const char **slot=deprecated?&a->deprecated:&a->nodiscard;
   if(!*slot || (!**slot && *r)){
     *slot=r;
     if(kind==ATTR_NODISCARD)a->nodiscard_at=name.loc;
@@ -299,7 +301,7 @@ void fe_attr_validate(Parser *p,FeAttrs *a,FeAttrTarget target) {
 }
 void fe_attr_deprecated(Parser *p,FeAttrs *a,Tok use) {
   if(a && a->deprecated && fe_attr_enabled(p->options,FE_DEPRECATED))
-    fe_warn(use.loc,"'%s' is deprecated%s%s",use.text,
+    fe_warn(use.loc,"'%s' is deprecated%s%s [-Wdeprecated-declarations]",use.text,
             *a->deprecated?": ":"",a->deprecated);
 }
 FeAttrs *fe_tag_attrs(Type *t) {
