@@ -30,6 +30,7 @@ typedef struct {
   signed char warn_expansion_to_defined, expansion_to_defined_severity;
   bool warn_undef, error_date_time, pedantic_errors, warn_pedantic;
   int warn_c11_c23; /* zero pedantic default, positive enabled, negative disabled */
+  int warn_free_labels, free_label_severity; /* -1 disabled/warning, 0 inherit, 1 enabled/error */
   bool warn_missing_declarations, warn_missing_prototypes, warn_vla, no_attributes;
   bool warn_strict_prototypes;
   bool wall, wextra;

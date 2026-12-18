@@ -1288,6 +1288,39 @@ int main(void) {
         anonymous_fixed_enum = str(Path(__file__).with_name("frontend") / "anonymous_fixed_enum.c")
         run(cc, "-std=c23", "-pedantic-errors", anonymous_fixed_enum, "-o", "anonymous-fixed-enum")
         run(str(root / "anonymous-fixed-enum"))
+        free_labels = str(Path(__file__).with_name("frontend") / "free_labels.c")
+        for flags, result, severity in (
+            (["-std=c23", "-pedantic-errors"], 0, None),
+            (["-std=c23", "-pedantic-errors", "-Wc11-c23-compat"], 0, "warning"),
+            (["-std=c11", "-Wc11-c23-compat"], 0, "warning"),
+            (["-std=c11", "-pedantic"], 0, "warning"),
+            (["-std=c11", "-pedantic-errors"], 1, "error"),
+            (["-std=c11", "-pedantic-errors", "-Wno-c11-c23-compat"], 0, None),
+            (["-std=c11", "-pedantic-errors", "-Wno-free-labels"], 0, None),
+            (["-std=c11", "-pedantic-errors", "-Wno-error=free-labels"], 0, "warning"),
+            (["-std=c23", "-Wfree-labels", "-Werror", "-Wno-error=free-labels"], 0, "warning"),
+            (["-std=c23", "-Werror=free-labels"], 1, "error"),
+            (["-std=c23", "-Wc11-c23-compat", "-Werror", "-w"], 0, None),
+        ):
+            rc = sp.run([cc, *flags, "-fsyntax-only", free_labels], cwd=root,
+                        env=env, text=True, capture_output=True)
+            assert rc.returncode == result, (flags, rc.stderr)
+            if severity:
+                assert rc.stderr.count(f": {severity}: ") == 4, (flags, rc.stderr)
+                assert rc.stderr.count("[-Wfree-labels]") == 4, (flags, rc.stderr)
+                assert rc.stderr.count("a declaration is not a statement") == 2, rc.stderr
+                assert rc.stderr.count("label at end of compound statement") == 2, rc.stderr
+            else:
+                assert not rc.stderr, (flags, rc.stderr)
+        run(cc, "-std=c23", "-pedantic-errors", free_labels, "-o", "free-labels")
+        run(str(root / "free-labels"))
+        (root / "free-label-attribute.c").write_text(
+            "typedef int T; int f(void) { outer: [[maybe_unused]] T: "
+            "[[maybe_unused]] int x=4; return x; }\n")
+        attributed_label = run(cc, "-std=c23", "-Wfree-labels", "-fsyntax-only",
+                               "free-label-attribute.c", stderr=sp.PIPE)
+        assert attributed_label.stderr.count("[-Wfree-labels]") == 1, attributed_label.stderr
+        assert "a declaration is not a statement" in attributed_label.stderr, attributed_label.stderr
         label_attributes = str(Path(__file__).with_name("frontend") / "label_attributes.c")
         run(cc, "-std=c23", "-Wunused-label", "-Werror", label_attributes, "-o", "label-attributes")
         run(str(root / "label-attributes"))

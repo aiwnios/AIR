@@ -242,6 +242,10 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-Wno-undef"))o.warn_undef=false;
     else if(!strcmp(a,"-Werror=date-time"))o.error_date_time=true;
     else if(!strcmp(a,"-Wno-date-time")||!strcmp(a,"-Wno-error=date-time"))o.error_date_time=false;
+    else if(!strcmp(a,"-Wfree-labels"))o.warn_free_labels=1;
+    else if(!strcmp(a,"-Wno-free-labels"))o.warn_free_labels=-1;
+    else if(!strcmp(a,"-Werror=free-labels")){o.warn_free_labels=1;o.free_label_severity=1;}
+    else if(!strcmp(a,"-Wno-error=free-labels"))o.free_label_severity=-1;
     else if(!strcmp(a,"-Wstrict-prototypes"))o.warn_strict_prototypes=true;
     else if(!strcmp(a,"-Werror=strict-prototypes")){o.warn_strict_prototypes=true;o.strict_proto_severity=1;}
     else if(!strcmp(a,"-Wno-strict-prototypes"))o.warn_strict_prototypes=false;

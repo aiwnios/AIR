@@ -1202,7 +1202,7 @@ static void case_domain(Parser *p,Switch *sw,SrcLoc at,CaseNumber low,CaseNumber
     if(b>0)fe_warn(at,"upper value in case label range exceeds maximum value for type [-Wswitch-outside-range]");
   }
 }
-static Stmt *parse_stmt(Parser *p,Label *direct);
+static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label);
 /* The identifier after standard attributes can be a typedef in the ordinary
    namespace and still name a label. In contrast, 'enum :' is a type specifier. */
 static bool typedef_label_start(Parser *p) {
@@ -1210,6 +1210,26 @@ static bool typedef_label_start(Parser *p) {
   if(t.kind!=T_IDENT||p->pos+1>=p->len||!fe_eq(p->toks[p->pos+1],":"))return false;
   Var *v=p_lookup(p,t.text);
   return v&&v->kind==V_TYPEDEF;
+}
+/* These two positions are accepted as pre-C23 extensions. Diagnose
+   them without disrupting label binding, switch edges or declaration scope. */
+static void free_label_diagnostic(Parser *p,SrcLoc at,const char *message) {
+  const FeOptions *o=p->options;
+  if(!o||o->quiet||p->extension_expression)return;
+  bool pedantic=!o->c23&&(o->warn_pedantic||o->pedantic_errors);
+  bool implicit=o->warn_c11_c23>0||(o->warn_c11_c23==0&&pedantic);
+  if(o->warn_free_labels<0||(!o->warn_free_labels&&!implicit))return;
+  if(o->free_label_severity>0||
+     (!o->free_label_severity&&(o->werror||(!o->c23&&o->pedantic_errors))))
+    fe_semantic_error(at,"%s [-Wfree-labels]",message);
+  else fe_group_warn(at,-1,"%s [-Wfree-labels]",message);
+}
+static void labeled_declaration_diagnostic(Parser *p) {
+  Tok t=p_peek(p);
+  /* The declaration itself applies the GNU suppression after this point. */
+  if(!fe_eq(t,"__extension__"))
+    free_label_diagnostic(p,t.loc,
+      "a label can only be part of a statement and a declaration is not a statement");
 }
 static Stmt *after_label(Parser *p,Label *name,SrcLoc loc) {
   if(name&&(fe_eq(p_peek(p),"__attribute__")||fe_eq(p_peek(p),"__attribute"))){
@@ -1222,7 +1242,11 @@ static Stmt *after_label(Parser *p,Label *name,SrcLoc loc) {
        (is_assert(p)||(p_is_type(p)&&!typedef_label_start(p))))
       fe_warn(loc,"GNU-style attribute between label and declaration appertains to the label [-Wattributes]");
   }
-  return fe_eq(p_peek(p),"}") ? statement(S_EMPTY,p_peek(p).loc) : parse_stmt(p,name);
+  if(fe_eq(p_peek(p),"}")){
+    free_label_diagnostic(p,loc,"label at end of compound statement");
+    return statement(S_EMPTY,p_peek(p).loc);
+  }
+  return parse_stmt(p,name,true);
 }
 static bool bracket_attributes(Parser *p) {
   bool found=false;
@@ -1351,15 +1375,18 @@ static void check_fallthrough(Stmt *s,int after){
     }
   }
 }
-Stmt *p_stmt(Parser *p){return parse_stmt(p,NULL);}
-static Stmt *parse_stmt(Parser *p,Label *direct) {
+Stmt *p_stmt(Parser *p){return parse_stmt(p,NULL,false);}
+static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
   Tok t=p_peek(p); Context *c=p->scope->ctx;
   /* Rewind only for declarations so the type parser can apply attributes
    * such as gnu::aligned instead of discarding them as statement hints. */
   size_t attrs=p->pos;
   FeAttrs *label_attrs=NULL;
   if (bracket_attributes(p)) {
-    if (p_is_type(p)&&!typedef_label_start(p)) { p->pos=attrs; return declaration(p,false); }
+    if (p_is_type(p)&&!typedef_label_start(p)) {
+      if(follows_label)labeled_declaration_diagnostic(p);
+      p->pos=attrs; return declaration(p,false);
+    }
     p->pos=attrs; label_attrs=p_statement_attrs(p);
     t=p_peek(p);
     bool label=p->pos+1<p->len && t.kind==T_IDENT && fe_eq(p->toks[p->pos+1],":");
@@ -1534,7 +1561,10 @@ static Stmt *parse_stmt(Parser *p,Label *direct) {
     l->defined=true;l->target=p->scope->vm;l->expr=c->stmt_expr;l->definition=s;
     fe_attr_merge(&l->attrs,label_attrs); s->kind=S_LABEL; s->label=l->key; s->body=after_label(p,l,t.loc); return s;
   }
-  if (is_assert(p) || p_is_type(p)) return declaration(p,false);
+  if (is_assert(p) || p_is_type(p)) {
+    if(follows_label)labeled_declaration_diagnostic(p);
+    return declaration(p,false);
+  }
   s->kind=S_EXPR; s->expr=p_expr(p); p_require_complete_value(s->expr);
   p_expect(p,";"); return s;
 }

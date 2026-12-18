@@ -155,6 +155,27 @@ Priorities within the remaining original tests:
    recognizing an attribute name or by hiding unresolved references.
    Ensure C23's plain `typeof` dialect behavior remains distinct.
 
+### C23 label-position diagnostics
+
+The native parser accepts labels before declarations and at the end of
+compound statements in C23 and as extensions in earlier dialects.
+`-Wfree-labels`, `-Wc11-c23-compat` and pre-C23 pedantic mode now
+diagnose these positions. Pre-C23 `-pedantic-errors` and warning
+promotion retain subsequent diagnostics instead of stopping at the first
+label. A label on a real statement or another label, and a declaration
+marked `__extension__`, are not misdiagnosed. This change does not
+rewrite the AST or alter label or switch-target semantics.
+
+The original, pinned GCC 15.2 compile fixtures
+`c11-labels-{1,2,3}.c` and `c23-labels-{2,3}.c` went from 6 PASS
+and 9 FAIL to 15 PASS and no FAIL. The control `gnu23-stdarg-1.c`
+retained 2 PASS and 2 FAIL; its malformed-parameter-list recovery is
+separate. In particular AIR previously accepted `c11-labels-3.c`
+under `-pedantic-errors`; it now rejects it with all three messages.
+Run the labels via the existing `custom-compile` profile and exact
+`--case` basenames. The native frontend suite also checks warning
+suppression, severity, attributes and execution of a valid C23 example.
+
 ### Clang
 
 Of 511 replayed FAILs, **467** are diagnostic checks, **29** preprocessing

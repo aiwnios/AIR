@@ -254,6 +254,7 @@ static const char *const frontend_flags[]={
     "-Wmissing-parameter-type","-Werror=missing-parameter-type",
     "-Wimplicit-function-declaration","-Werror=implicit-function-declaration","-Wunused-result","-Wno-unused-result","-Wdeprecated-declarations","-Wno-deprecated-declarations",
     "-Wunused-variable","-Wno-unused-variable","-Wunused-parameter","-Wno-unused-parameter",
+    "-Wfree-labels","-Werror=free-labels",
     "-Wvarargs","-Wattributes","-Wunused-label","-Wno-unused-label","-Wall","-Wextra","-W","-fno-strict-aliasing",
     "-fno-builtin","-fno-builtin-alloca","-fno-stack-protector","-fcf-protection=none",
     "-fno-function-sections","-fno-data-sections",NULL};
