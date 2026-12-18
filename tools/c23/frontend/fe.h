@@ -39,6 +39,7 @@ typedef struct {
   bool no_warn_overflow,no_warn_switch_range,no_warn_varargs;
   int warn_c23_c2y; /* zero pedantic default, positive enabled, negative disabled */
   unsigned standard_year;
+  int warn_implicit_function, implicit_function_severity;
   int gnu89_inline; /* zero dialect default, positive GNU, negative ISO */
   int asm_words; /* zero dialect default; positive GNU spellings; negative ISO only */
   unsigned attr_warn_on, attr_warn_off, attr_warn_group;
@@ -253,6 +254,7 @@ void p_leave(Parser *p);
 Var *p_lookup(Parser *p, const char *name);
 Var *p_lookup_view(Parser *p,const char *name,Type **type);
 const char *p_use_label(Parser *p,Tok name);
+Var *p_implicit_function(Parser *p,Tok name,Type **view);
 void p_bind(Parser *p,Var *variable);
 void p_bind_enumerator(Parser *p,Var *variable);
 Type *p_tag(Parser *p,const char *name);

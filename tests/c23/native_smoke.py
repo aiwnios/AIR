@@ -959,6 +959,40 @@ int main(void) <%
         run(cc, "-std=c17", "-Werror", "-Wstrict-prototypes", "-Wno-error=strict-prototypes",
             "-Wold-style-definition", "-Wno-error=old-style-definition",
             "-fsyntax-only", "prototype.c", stderr=sp.PIPE)
+        (root / "implicit-call.c").write_text(
+            "int main(void) { unsigned char c = 9; float x = 1.5f; "
+            "return check_call(c, x) != 0; }\n"
+            "int check_call(int, double);\n")
+        (root / "implicit-provider.c").write_text(
+            "int check_call(int c, double x) { return c != 9 || x != 1.5; }\n")
+        for opt in ("-O0", "-O2"):
+            run(cc, "-std=gnu89", opt, "implicit-call.c", "implicit-provider.c",
+                "-o", "implicit-call")
+            run(str(root / "implicit-call"))
+        run(cc, "-std=gnu89", "-Wextra", "-Werror", "-fsyntax-only", "implicit-call.c")
+        run(cc, "-std=gnu89", "-Wall", "-Werror", "-Wno-implicit-function-declaration",
+            "-fsyntax-only", "implicit-call.c")
+        wall = sp.run([cc, "-std=gnu89", "-Wall", "-Werror", "-fsyntax-only", "implicit-call.c"],
+                      cwd=root, env=env, capture_output=True, text=True)
+        assert wall.returncode and "[-Wimplicit-function-declaration]" in wall.stderr, wall
+        for flag, msg in (("-std=gnu99", "undeclared expression identifier"),
+                          ("-std=c23", "undeclared expression identifier"),
+                          ("-Werror=implicit-function-declaration",
+                           "implicit declaration of function 'check_call'")):
+            bad = sp.run([cc, "-std=gnu89", flag, "-fsyntax-only", "implicit-call.c"],
+                         cwd=root, env=env, capture_output=True, text=True)
+            assert bad.returncode and msg in bad.stderr, bad
+        for source, msg in (
+            ("int f(void) { return gone(1); } double gone(int);",
+             "conflicting declaration"),
+            ("int f(void) { return gone; }", "undeclared expression identifier"),
+            ("int f(void) { return &gone != 0; }", "undeclared expression identifier"),
+            ("int gone; int f(void) { return gone(1); }", "called expression"),
+        ):
+            (root / "bad-implicit-call.c").write_text(source)
+            bad = sp.run([cc, "-std=gnu89", "-fsyntax-only", "bad-implicit-call.c"],
+                         cwd=root, env=env, capture_output=True, text=True)
+            assert bad.returncode and msg in bad.stderr, bad
         implicit = str(Path(__file__).with_name("frontend") / "c90_implicit_definition.c")
         for dialect in ("c89", "gnu89"):
             for opt in ("-O0", "-O2"):

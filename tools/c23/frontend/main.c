@@ -214,6 +214,10 @@ int main(int argc,char **argv) {
       (void)fe_attr_option(&o,a);
     }
     else if(fe_attr_option(&o,a)) continue;
+    else if(!strcmp(a,"-Wimplicit-function-declaration"))o.warn_implicit_function=1;
+    else if(!strcmp(a,"-Wno-implicit-function-declaration"))o.warn_implicit_function=-1;
+    else if(!strcmp(a,"-Werror=implicit-function-declaration")){o.warn_implicit_function=1;o.implicit_function_severity=1;}
+    else if(!strcmp(a,"-Wno-error=implicit-function-declaration"))o.implicit_function_severity=-1;
     else if(!strcmp(a,"-Wimplicit-int"))o.warn_implicit_int=1;
     else if(!strcmp(a,"-Wno-implicit-int"))o.warn_implicit_int=-1;
     else if(!strcmp(a,"-Werror=implicit-int")){o.warn_implicit_int=1;o.implicit_int_severity=1;}
@@ -245,7 +249,6 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-Wvla"))o.warn_vla=true;
     else if(!strcmp(a,"-Wno-vla"))o.warn_vla=false;
     else if(!strcmp(a,"-Wunused")||
-            !strcmp(a,"-Werror=implicit-function-declaration")||
             (pref(a,"-Wno-")&&strcmp(a,"-Wno-error"))) {
       /* Implicit declarations/types and invalid explicit returns are
          always diagnosed. Groups enable only implemented diagnostic kinds;

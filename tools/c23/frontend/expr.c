@@ -1075,6 +1075,9 @@ static Expr *primary(Parser *p){
             fe_semantic_error(t.loc,"underspecified '%s' referenced in its initializer",t.text);
             return integer(t.loc,sint(),0);
         }
+        if(!v&&p->options&&p->options->gnu&&p->options->standard_year<1999&&
+           fe_eq(p_peek(p),"("))
+            v=p_implicit_function(p,t,&view);
         if(!v||v->kind==V_TYPEDEF)fe_error(t.loc,"undeclared expression identifier '%s'",t.text);
         if(v->checking_constexpr_initializer)
             fe_semantic_error(t.loc,"underspecified '%s' referenced in its initializer",t.text);

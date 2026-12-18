@@ -239,6 +239,22 @@ static Var *global(Parser *p,VarKind k,const char *name,Type *t,SrcLoc loc,unsig
   if (p->scope==file) bind(&file->names,name)->var=v;
   append_global(p,v); return v;
 }
+/* GNU89 treats a call to an undeclared name as if the innermost
+   block had declared extern int name(). Keep that nonprototype view
+   even if the canonical linkage object already has a prototype. */
+Var *p_implicit_function(Parser *p,Tok name,Type **view) {
+  Type *t=fe_basic(TY_FN,0);
+  t->base=fe_integer(32,false,3);
+  Var *v=global(p,V_FUNCTION,name.text,t,name.loc,SC_EXTERN);
+  if(p->options->warn_implicit_function>0||
+     (!p->options->warn_implicit_function&&p->options->wall))
+    fe_group_warn(name.loc,p->options->implicit_function_severity,
+                  "implicit declaration of function '%s' [-Wimplicit-function-declaration]",name.text);
+  p_bind(p,v);
+  bind(&p->scope->names,name.text)->declaration_type=t;
+  *view=t;
+  return v;
+}
 static void bind_record_extern(Parser *p,Var *v,Type *t,SrcLoc loc) {
   Type *visible=NULL;Var *prior=p_lookup_view(p,v->name,&visible);
   Type *view=t;
