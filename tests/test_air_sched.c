@@ -8,6 +8,7 @@
  *      and live x86-64 execution parity against unscheduled baseline. */
 #define _GNU_SOURCE
 #undef NDEBUG
+#include <stdarg.h>
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1228,11 +1229,176 @@ static void test_csr_wide_frontier(void) {
   assert(air_valid(&f) && stats.csr_regions == 1 && stats.apter64_regions == 0);
 }
 
+/* For 173 vs 174 total nodes, 510 vs 513 unique per-node operand
+ * entries straddle the CSR cache's 512-byte inline storage. Calls remain
+ * barriers; only ordinary ternary values exercise this scheduler path. */
+static void fill_select_window(AirValue *v, unsigned n, unsigned seed) {
+  for (unsigned i = 0; i < 3; ++i)
+    v[i] = (AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=i,.line=(int)i + 1};
+  for (unsigned i = 3; i < n; ++i) {
+    unsigned a = ((i * 1103515245u + seed * 12345u) ^ (i >> 2u)) % i;
+    unsigned b = (a + 1u + seed % (i - 1u)) % i;
+    unsigned c = (b + 1u) % i;
+    if (c == a) c = (c + 1u) % i;
+    assert(a != b && b != c && c != a);
+    v[i] = (AirValue){.op=AIR_SELECT,.type=AIR_U64,.a=a,.b=b,.c=c,.line=(int)i + 1};
+  }
+}
+
+static void eval_select_window(const AirValue *v, unsigned n,
+                               const uint64_t *args, uint64_t *value) {
+  for (unsigned i = 0; i < n; ++i) {
+    if (v[i].op == AIR_ARG)
+      value[i] = args[v[i].imm];
+    else {
+      assert(v[i].op == AIR_SELECT && v[i].a < i && v[i].b < i && v[i].c < i);
+      value[i] = value[v[i].a] ? value[v[i].b] : value[v[i].c];
+    }
+  }
+}
+
+static void test_dense_select_operand_windows(void) {
+  static const unsigned sizes[] = {64,65,173,174,177,255,256};
+  static const uint64_t inputs[][3] = {
+    {0, 0, 17}, {1, 0, UINT64_MAX}, {0, 7, 0}, {0, 3, 5}, {11, 13, 17}
+  };
+  uint8_t param_f64[3] = {0};
+  uint32_t counts[1] = {100}; /* ensure FULL selects a single width-256 window */
+  AirSchedTarget target = air_sched_target_default(AIR_TARGET_X64_SYSV);
+  target.gpr_limit = 1; /* don't skip the boundary cases in FAST mode */
+  unsigned moved = 0, tested = 0;
+  for (unsigned s = 0; s < AIR_ARRAY_COUNT(sizes); ++s) {
+    unsigned n = sizes[s];
+    for (unsigned seed = 0; seed < 16; ++seed) {
+      AirValue src[256], work[256];
+      fill_select_window(src, n, seed);
+      for (int mode = AIR_SCHED_MODE_FAST; mode <= AIR_SCHED_MODE_FULL; ++mode) {
+        if (mode == AIR_SCHED_MODE_FAST && n > 65) continue;
+        memcpy(work, src, n * sizeof *work);
+        AirBlock block = {.end=n,.exit=AIR_RET,.result=n-1};
+        AirFunction f = {.v=work,.nv=n,.vcap=256,.block=&block,.nb=1,.bcap=1,
+          .argc=3,.param_f64=param_f64,.is_aot=1,.block_counts=counts};
+        AirSchedStats stats;
+        assert(air_valid(&f));
+        assert(air_schedule_with_target(&f,NULL,&target,(AirSchedMode)mode,&stats));
+        assert(air_valid(&f) && f.nv == n);
+        assert(stats.apter64_regions == (n == 64) && stats.csr_regions == (n > 64));
+        moved += stats.blocks_reordered;
+        tested++;
+        unsigned seen[256] = {0};
+        for (unsigned i = 0; i < n; ++i) {
+          unsigned old = (unsigned)work[i].line - 1u;
+          assert(old < n && seen[old]++ == 0);
+          assert(work[i].op == src[old].op);
+          if (work[i].op == AIR_ARG) {
+            assert(work[i].imm == src[old].imm);
+          } else {
+            assert((unsigned)work[work[i].a].line == src[old].a + 1u);
+            assert((unsigned)work[work[i].b].line == src[old].b + 1u);
+            assert((unsigned)work[work[i].c].line == src[old].c + 1u);
+          }
+        }
+        assert(work[block.result].line == (int)n);
+        for (unsigned q = 0; q < AIR_ARRAY_COUNT(inputs); ++q) {
+          uint64_t want[256], got[256];
+          eval_select_window(src, n, inputs[q], want);
+          eval_select_window(work, n, inputs[q], got);
+          for (unsigned i = 0; i < n; ++i)
+            assert(got[i] == want[(unsigned)work[i].line - 1u]);
+        }
+      }
+    }
+  }
+  assert(tested == 144 && moved > 0);
+  printf("dense scheduler windows: %u exact permutations, %u reordered\n", tested,moved);
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+static uint64_t push_checksum(uint64_t acc, uint64_t item) {
+  return (acc ^ item) * UINT64_C(0x100000001b3);
+}
+
+static uint64_t call_checksum(uint64_t n, ...) {
+  va_list ap;
+  va_start(ap, n);
+  uint64_t acc = UINT64_C(0xcbf29ce484222325);
+  for (uint64_t i = 0; i < n; ++i) acc = push_checksum(acc, va_arg(ap, uint64_t));
+  va_end(ap);
+  return acc;
+}
+#endif
+
+/* 48 ordinary positional variadic arguments with repeat edges and late
+ * operands. AIR_CALL stays at the end of the exactly 64/65-node producer
+ * region; a live base value is consumed after the call. */
+static void test_wide_call_across_window_boundaries(void) {
+  enum { CAP=67, ARGS=48 };
+  uint8_t param_f64[2] = {0};
+  uint32_t counts[1] = {100};
+  for (unsigned pre = 64; pre <= 65; ++pre) {
+    AirValue src[CAP], work[CAP];
+    AirCallArg args[ARGS+1], work_args[ARGS+1];
+    src[0] = (AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=0,.line=1};
+    src[1] = (AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=1,.line=2};
+    src[2] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=3,.line=3};
+    src[3] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=ARGS,.line=4};
+    src[4] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=0,.line=5};
+    for (unsigned i = 5; i < pre; ++i)
+      src[i] = (AirValue){.op=AIR_ADD,.type=AIR_U64,.a=i<7 ? 0u : (i-2),.b=2,.line=(int)i+1};
+    args[0] = (AirCallArg){.val=3};
+    for (unsigned j = 0; j < ARGS; ++j) {
+      unsigned index = j < 46 ? 5 + j : j == 46 ? pre - 1 : 9;
+      args[j + 1] = (AirCallArg){.val=index};
+    }
+    AirCall call = {.nargs=ARGS+1,.is_vararg=1,.has_vargc_val=1,.vargc_val=4,.vararg_fixed=1};
+    src[pre] = (AirValue){.op=AIR_CALL,.type=AIR_U64,.a=1,.aux=0,.line=(int)pre+1};
+    src[pre+1] = (AirValue){.op=AIR_XOR,.type=AIR_U64,.a=pre,.b=0,.line=(int)pre+2};
+    AirBlock block = {.end=pre+2,.exit=AIR_RET,.result=pre+1};
+    AirFunction f = {.v=src,.nv=pre+2,.vcap=CAP,.block=&block,.nb=1,.bcap=1,
+      .calls=&call,.ncalls=1,.callcap=1,.call_args=args,.ncall_args=ARGS+1,.call_argcap=ARGS+1,
+      .argc=2,.param_f64=param_f64,.is_aot=1,.block_counts=counts};
+    assert(air_valid(&f));
+    for (int mode = AIR_SCHED_MODE_FAST; mode <= AIR_SCHED_MODE_FULL; ++mode) {
+      AirBlock wblock = block;
+      AirCall wcall = call;
+      memcpy(work,src,f.nv * sizeof *work);
+      memcpy(work_args,args,sizeof args);
+      AirFunction wf = f;
+      wf.v=work; wf.block=&wblock; wf.calls=&wcall; wf.call_args=work_args;
+      AirSchedStats stats;
+      assert(air_schedule(&wf,NULL,AIR_TARGET_X64_SYSV,(AirSchedMode)mode,&stats));
+      assert(air_valid(&wf));
+      assert(stats.apter64_regions == (pre == 64) && stats.csr_regions == (pre == 65));
+      assert(stats.peak_gpr_before >= 32 && stats.peak_gpr_after >= 32);
+      assert(work[pre].op == AIR_CALL && work[work[pre].a].imm == 1);
+      assert(work[wcall.vargc_val].line == 5 && work[pre+1].a == pre);
+      for (unsigned j = 0; j <= ARGS; ++j)
+        assert(work[work_args[j].val].line == src[args[j].val].line);
+#if defined(__linux__) && defined(__x86_64__)
+      typedef uint64_t (*WideCallback)(uint64_t, ...);
+      typedef uint64_t (*GeneratedFn)(uint64_t, WideCallback);
+      size_t size = 0;
+      GeneratedFn fn = (GeneratedFn)compile_x64_exec(&f,(AirSchedMode)mode,&size,NULL);
+      for (uint64_t x = 0; x < 8; ++x) {
+        uint64_t base = x == 0 ? 0 : UINT64_MAX - x * UINT64_C(0x137);
+        uint64_t expected = UINT64_C(0xcbf29ce484222325);
+        for (unsigned j = 1; j <= ARGS; ++j)
+          expected = push_checksum(expected, base + 3u * ((args[j].val - 3u) / 2u));
+        assert(fn(base,call_checksum) == (expected ^ base));
+      }
+      assert(munmap((void *)fn,size) == 0);
+#endif
+    }
+  }
+}
+
 int main(void) {
   test_csr_wide_frontier();
   test_argument_capture_before_clobbers();
   test_apter64_repeated_operand();
   test_csr_repeated_operand();
+  test_dense_select_operand_windows();
+  test_wide_call_across_window_boundaries();
   test_pressure_reduction_and_parity();
   test_hazards_and_memory_barriers();
   test_pgo_gating();
