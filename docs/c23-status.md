@@ -304,3 +304,16 @@ for case in ["c2y-complex-1.c", *(
 raise SystemExit(api["main"]())
 PYTHON
 ```
+
+### Known callback targets in private C functions
+
+When small-function inlining is enabled, AIRcc can emit a direct call through
+a function-pointer parameter if every visible caller passes the same internal
+definition, directly or through other proven parameters. This changes neither
+the function signature nor linkage, and creates no function clones. Unknown or
+multiple incoming targets, an escaped owner or parameter, opaque assembly,
+unsupported ABIs, and exhausted analysis limits keep the indirect call.
+A discovered target is subject to the ordinary tiny-body inline budget, not
+forced expansion of a large function solely because its definition carries
+`always_inline`. See `tests/c23/native_callbacks.py` for direct, forwarded,
+escaped, overwritten, volatile, recursive, aliased and foreign-ABI examples.

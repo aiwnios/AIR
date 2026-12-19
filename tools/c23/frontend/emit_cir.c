@@ -25,6 +25,7 @@ typedef struct CNamedControl {
   const Stmt *stmt; CB br,cont; CRegion *scope; struct CNamedControl *outer;
 } CNamedControl;
 typedef struct CAsmLink CAsmLink;
+typedef struct CCallbacks CCallbacks;
 typedef struct CSwitch {struct CSwitch *prev;CCase *cases,*def;} CSwitch;
 typedef struct {
   CB end;
@@ -38,6 +39,7 @@ typedef struct {
   CNamedControl *named;
   const CInlineReturn *inline_return;
   const CInlineActive *inline_active;
+  CCallbacks *callbacks;
   unsigned inline_budget;
   CAsmLink *crossasm;CV cross_home[16];bool cross_named;
   unsigned unroll_budget,peel_budget,trace_budget;
@@ -180,6 +182,7 @@ static CV cunary(CL *c,ExprKind k,Type *src,CV a,Type *t,SrcLoc l){
   return cv(c,k==X_NEG?CIR_NEG:CIR_BNOT,t,a,0,l);
 }
 #include "emit_cir_inline.inc"
+#include "emit_cir_callbacks.inc"
 static CV calloca(CL *c,const Expr *n,SrcLoc at){
   c->f->has_alloca=true;
   CV bytes=ccast(c,n->type,cexpr(c,n),c->u64,at);
@@ -242,12 +245,20 @@ static CV ccall(CL *c,const Expr *e){
   for(const Expr *p=e->b;p;p=p->next)check_vector128_abi(p->type,ft,p->loc);
   const Expr *target=e->a;while(target->kind==X_CAST||target->kind==X_ADDR)target=target->a;
   const Var *direct=target->kind==X_VAR&&target->var->kind==V_FUNCTION?target->var:NULL;
+  bool callback=false;
+  if(!direct&&e->a->kind==X_VAR&&!c->inline_active&&ft->prototype&&!ft->vararg&&!ft->ms_abi){
+    CCallback *p=ccallback_slot(c->callbacks,e->a->var);
+    if(p&&p->target&&p->param->lexical_owner==c->fn&&
+       fe_types_compatible(ft,p->target->definition_type?p->target->definition_type:p->target->type,false)){
+      direct=p->target;callback=true;
+    }
+  }
   unsigned missing=direct?(direct->x64_isa&~c->fn->x64_isa):0;
   if(missing&&direct->body&&direct->attrs&&direct->attrs->always_inline)
     fe_error(e->loc,"cannot inline '%s' into a function without the %s target option",direct->name,
              (missing&FE_X64_CRC32)?"crc32":(missing&FE_X64_BMI)?"bmi":"bmi2");
   CInlinePlan inl;
-  if(!missing&&(cinline_plan(e,&inl)||cinline_native_plan(c,e,direct,&inl)||(c->m->kernel_image&&c->m->prune_orphan_statics&&
+  if(!missing&&(cinline_plan(e,&inl)||cinline_native_plan(c,e,direct,callback,&inl)||(c->m->kernel_image&&c->m->prune_orphan_statics&&
      c->f->section&&cinline_forward_plan(e,&inl))))return cinline_lower(c,e,&inl);
   CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=e->loc};
   if(ft->vararg||!ft->prototype)i.call_flags|=CIR_CALL_VARIADIC;
@@ -256,8 +267,8 @@ static CV ccall(CL *c,const Expr *e){
   size_t nfixed=0;
   if(cir_variadic(&i) && ft->prototype)
     for(const Var *param=ft->params;param;param=param->next)++nfixed;
-  if(target->kind==X_VAR && target->var->kind==V_FUNCTION){
-    Var *callee=target->var;
+  if(direct){
+    const Var *callee=direct;
     lexical_owner=callee->lexical_owner;
     if(!lexical_owner&&cempty_call(c,callee,ft,e->b))return 0;
     if(e->ordinary_alloca&&!callee->defined&&!callee->internal&&!callee->asm_name&&
@@ -721,6 +732,7 @@ static void cprune_unreachable(CirFn *f){
 #include "emit_cir_init_sections.inc"
 void fe_lower_cir(CirModule *m,Var *globals){
   live_definitions(globals);
+  CCallbacks *callbacks=m->inline_small?ccallbacks(globals):NULL;
   unsigned asmserial=0;cir_static_objects(m,globals);
   for(const Var *v=globals;v;v=v->next){
     if((v->kind==V_FUNCTION||v->kind==V_OBJECT)&&!v->internal&&v->attrs&&v->attrs->visibility)
@@ -746,7 +758,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
     if(v->lexical_owner)params[j++]=cir_type(pointer);
     for(Var *p=ft->params;p;p=p->next)params[j++]=cir_type(p->type->transparent_union?p->type->fields->type:
         ft->old_style?fe_default_arg_type(p->type):p->type);
-    CL c={.m=m,.fn=v,.inline_budget=512,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
+    CL c={.m=m,.fn=v,.callbacks=callbacks,.inline_budget=512,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
       .u8=fe_integer(8,true,1),.ptr=pointer,.boolean=fe_basic(TY_BOOL,1),.sint=fe_integer(32,false,3)};
     unsigned unroll_scan=4096;
     c.unroll_budget=m->unroll_loops&&cunroll_normal_function(v->body,&unroll_scan)?96:0;
@@ -800,6 +812,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
     cprune_unreachable(c.f);
     for(CLabel *l=c.labels;l;l=l->next)if(!l->defined)fe_error(v->loc,"undefined label %s",l->name);
   }
+  free(callbacks);
   cprivate_bool_branches(m);
   cprune_unused_private_definitions(m);
   cinherit_kernel_init_section(m);
