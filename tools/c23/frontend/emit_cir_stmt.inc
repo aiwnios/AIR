@@ -399,9 +399,10 @@ static void cstmt(CL *c,const Stmt *s){
       CV r=s->expr?cstatement_value(c,s->expr):0;
       if(c->inline_return){
         const CInlineReturn *result=c->inline_return;
-        if(result->slot){
+        if(result->slot||result->direct){
           r=ccast(c,s->expr->type,r,result->type,s->loc);
           r=ccast(c,result->type,r,result->call_type,s->loc);
+          if(result->direct){*result->direct=r;break;}
           cstore(c,result->call_type,result->slot,r,s->loc);
         }
         /* Admission excludes callee cleanup; do not unwind caller storage. */

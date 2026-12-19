@@ -31,6 +31,7 @@ typedef struct {
   CB end;
   CV slot;
   Type *type,*call_type;
+  CV *direct; /* sole trailing return, no result join */
 } CInlineReturn;
 typedef struct CInlineActive { const Var *fn; const struct CInlineActive *parent; } CInlineActive;
 typedef struct {

@@ -522,10 +522,38 @@ static CV cinline_goto(CL *c,const Expr *call,const CInlinePlan *p,CV which){
   cplace(c,end,call->loc);
   return returns_value?cload(c,call->type,result,call->loc):0;
 }
+static bool cinline_has_return(const Stmt *s){
+  for(;s;s=s->next)
+    if(s->kind==S_RETURN||cinline_has_return(s->initial)||
+       cinline_has_return(s->body)||cinline_has_return(s->other))return true;
+  return false;
+}
+/* Admission already excludes hidden entry/exit, cleanup and escaping
+   control flow. A sole scalar return at the outer body's tail dominates the
+   inline continuation: keep its converted CIR value, not a result slot and
+   jump. Retain the join for every early or nested return. */
+static bool cinline_single_tail_return(const Stmt *s){
+  for(;s;s=s->next){
+    if(s->kind==S_RETURN){
+      if(!s->expr)return false;
+      for(s=s->next;s;s=s->next)if(s->kind!=S_EMPTY)return false;
+      return true;
+    }
+    if(cinline_has_return(s->initial)||cinline_has_return(s->body)||
+       cinline_has_return(s->other))return false;
+  }
+  return false;
+}
 static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
   Type *ft=p->fn->definition_type?p->fn->definition_type:p->fn->type;
-  CInlineReturn result={cblock(c),0,ft->base,call->type};
-  if(result.type->kind!=TY_VOID)result.slot=ctmp(c,call->type,call->loc);
+  CV direct=0;
+  bool single=ft->base->kind!=TY_VOID&&cinline_single_tail_return(p->fn->body->body);
+  CInlineReturn result={.type=ft->base,.call_type=call->type};
+  if(single)result.direct=&direct;
+  else{
+    result.end=cblock(c);
+    if(result.type->kind!=TY_VOID)result.slot=ctmp(c,call->type,call->loc);
+  }
   const CInlineReturn *outer=c->inline_return;
   unsigned peel=c->peel_budget,trace=c->trace_budget;
   /* The caller's scan saw the call, not this body. Share its remaining
@@ -544,6 +572,7 @@ static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
   c->inline_return=outer;
   if(suspended)c->unroll_budget=suspended;
   c->peel_budget=peel;c->trace_budget=trace;
+  if(single)return direct;
   if(result.slot){
     /* A non-void inline body must end in an explicit value return. */
     if(!c->ended)fe_error(call->loc,"internal: inline value body falls through");
