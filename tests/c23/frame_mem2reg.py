@@ -112,7 +112,10 @@ def main():
         case=d/"kernels.c"; case.write_text(POSITIVE+PRIVATE)
         driver=d/"driver.c"; driver.write_text(DRIVER)
         outs=[]
-        modes=[("off",cc,["--no-air-c-mem2reg"]),("on",cc,["--air-c-mem2reg"]),("gcc",gcc,[])]
+        # Isolate the legacy opt-in pass from the newer scoped default.
+        scoped_off="--no-air-c-scoped-mem2reg"
+        modes=[("off",cc,[scoped_off,"--no-air-c-mem2reg"]),
+               ("on",cc,[scoped_off,"--air-c-mem2reg"]),("gcc",gcc,[])]
         for name,compiler,flag in modes:
             obj=d/(name+".o"); exe=d/(name+".bin")
             sp.run([compiler,"-std=gnu23","-O2",*flag,"-c",case,"-o",obj],check=True)
@@ -135,7 +138,7 @@ def main():
             results=[]
             for opt in ("--no-air-c-mem2reg","--air-c-mem2reg"):
                 asm=d/"kernel.s"
-                sp.run([cc,"-std=gnu23","-O2",*flags,opt,"-S",case,"-o",asm],check=True)
+                sp.run([cc,"-std=gnu23","-O2",scoped_off,*flags,opt,"-S",case,"-o",asm],check=True)
                 results.append(asm.read_text())
             if source in CONTROLS:
                 assert results[0]==results[1],source

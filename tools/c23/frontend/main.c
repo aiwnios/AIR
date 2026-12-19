@@ -54,7 +54,7 @@ int main(int argc,char **argv) {
   bool signaling_nans=false,optimize_switches=false;
   bool debug=false,dump_cir=false, kernel=false, pic=true, pie=false, conserve_stack=false, unroll_loops=false, peel_loops=false, trace_tails=false;
   unsigned pic_level=0, opt_tier=0;
-  int shared_ssa=0,shared_licm=0;
+  int shared_ssa=0,shared_licm=0,scoped_mem2reg=0;
   bool schedule_set=false;
   bool kernel_stack8=false,no_red_zone=false,prune_orphan_statics=false;
   CirOptions cir_options={0};
@@ -144,6 +144,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--prefer-c-fallthrough"))cir_options.prefer_c_fallthrough=true;
     else if(!strcmp(a,"--air-c-mem2reg"))cir_options.scalar_mem2reg=true;
     else if(!strcmp(a,"--no-air-c-mem2reg"))cir_options.scalar_mem2reg=false;
+    else if(!strcmp(a,"--air-c-scoped-mem2reg"))scoped_mem2reg=1;
+    else if(!strcmp(a,"--no-air-c-scoped-mem2reg"))scoped_mem2reg=-1;
     else if(!strcmp(a,"--air-global-ssa")||!strcmp(a,"--no-air-global-ssa"))
       shared_ssa=!strcmp(a,"--air-global-ssa")?1:-1;
     else if(!strcmp(a,"--air-licm")||!strcmp(a,"--no-air-licm"))
@@ -316,6 +318,10 @@ int main(int argc,char **argv) {
     else fe_error((SrcLoc){0},"unsupported frontend option: %s",a);
   }
   cir_options.scalar_mem2reg &= opt_tier>=2;
+  /* Keep the explicitly selected legacy pass available. An explicit scoped
+     setting takes precedence over the tier default. */
+  cir_options.scoped_mem2reg=opt_tier>=2 &&
+    (scoped_mem2reg>0 || (!scoped_mem2reg && !cir_options.scalar_mem2reg));
   if(shared_ssa>0&&!opt_tier)
     fe_error((SrcLoc){0},"--air-global-ssa requires -O1, -O2 or -O3");
   if(shared_licm>0&&opt_tier<2)

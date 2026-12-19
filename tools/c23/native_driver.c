@@ -31,7 +31,7 @@ typedef struct {
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
     bool unroll_loops, scalar_mem2reg;
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
-    int sibling_calls, shared_ssa, shared_licm;
+    int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
 } Options;
 
 static const char *tempdir;
@@ -278,6 +278,8 @@ static void parse(Options *o, const Args *a) {
             o->shared_ssa=eq(s,"--air-global-ssa")?1:-1;
         else if (eq(s,"--air-c-mem2reg") || eq(s,"--no-air-c-mem2reg"))
             o->scalar_mem2reg=eq(s,"--air-c-mem2reg");
+        else if (eq(s,"--air-c-scoped-mem2reg") || eq(s,"--no-air-c-scoped-mem2reg"))
+            o->scoped_mem2reg=eq(s,"--air-c-scoped-mem2reg")?1:-1;
         else if (eq(s,"--air-licm") || eq(s,"--no-air-licm"))
             o->shared_licm=eq(s,"--air-licm")?1:-1;
         else if (eq(s,"-c") || eq(s,"-S") || eq(s,"-fsyntax-only") || eq(s,"-E")) {
@@ -393,6 +395,8 @@ static void parse(Options *o, const Args *a) {
     }
     if(o->optimize&&o->unroll_loops)push(&o->frontend,"-funroll-loops");
     if(o->scalar_mem2reg&&o->optimize)push(&o->frontend,"--air-c-mem2reg");
+    if(o->scoped_mem2reg)
+        push(&o->frontend,o->scoped_mem2reg>0?"--air-c-scoped-mem2reg":"--no-air-c-scoped-mem2reg");
     if(o->shared_ssa>0&&!o->basic_opt&&!o->optimize)
         error("--air-global-ssa requires -O1, -O2 or -O3",NULL);
     if(o->shared_licm>0&&!o->optimize)error("--air-licm requires -O2 or -O3",NULL);

@@ -208,7 +208,7 @@ typedef struct {
   CirSchedule schedule;
   bool frame_pointer, no_sse, no_x87, verbose_asm, kernel_stack8, skip_rax_setup;
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
-  bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg;
+  bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */

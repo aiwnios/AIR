@@ -75,7 +75,7 @@ typedef struct {
   const struct AsmPlacement *placement;
   PlacementMark *placement_marks,**asm_proof;
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
-  bool forward_local_stores,promote_entry_locals,scalar_mem2reg;
+  bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg;
   unsigned promoted_locals;
   bool rematerialize_frame;
   CirId stored_local;
@@ -603,9 +603,11 @@ static bool invert_for_fallthrough(const Fn *s,const CirInst *term,CirId next){
   return s->prefer_c_fallthrough&&term->yes==next&&term->no!=next;
 }
 #include "cir_air_mem2reg.inc"
+#include "cir_air_scoped_mem2reg.inc"
 
 static void prepare(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;
+  bool private_frame_only=false;
   s->promote_entry_locals=s->forward_local_stores&&!f->extra_frame&&
     !f->x64_cfi&&!c->variadic&&!c->has_alloca;
   s->values=calloc(c->next_id,sizeof *s->values);s->blockmap=calloc(c->len+1,sizeof *s->blockmap);
@@ -633,14 +635,14 @@ static void prepare(Fn *s) {
          i->op==CIR_RETURN_ADDRESS||i->op==CIR_LABEL_MARK||
          i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP)
         s->rematerialize_frame=false;
-      /* AIR loads/stores do not currently retain the C volatile qualifier.
-         Re-exposing a slot as a direct frame operand can therefore let x64
-         promote its accesses into registers. Use the old address export
-         path for these functions: the qualifier may be on an access via a
-         cast or a member, not the declaration of the backing slot. */
+      /* AIR does not carry the C volatile qualifier to native frame
+         accesses. In a function with such accesses, only rematerialize
+         slots whose complete use scan below proves ordinary, full-width
+         loads/stores and no exposed address. Keep all other slots on
+         their old address-export path, even if a cast adds volatility. */
       if((i->type.flags&CIR_VOLATILE)&&
          (i->op==CIR_LOAD||i->op==CIR_STORE||i->op==CIR_COPY))
-        s->rematerialize_frame=false;
+        private_frame_only=true;
       if(!s->forward_local_stores||i->op==CIR_ASM||i->op==CIR_RETURN_ADDRESS||
          i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP||
          i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||i->op==CIR_VLA_ALLOC||
@@ -671,10 +673,14 @@ static void prepare(Fn *s) {
       }
     }
   }
-  if(s->scalar_mem2reg&&s->promote_entry_locals)plan_scalar_mem2reg(s);
+  if(s->promote_entry_locals){
+    if(s->scoped_mem2reg)plan_scoped_mem2reg(s);
+    else if(s->scalar_mem2reg)plan_scalar_mem2reg(s);
+  }
   for(unsigned n=1;n<c->next_id;n++){
     Value *v=&s->values[n];
-    if(!s->rematerialize_frame||!v->exported||v->virtual_local||v->entry_writer)v->fixed_frame=false;
+    if(!s->rematerialize_frame||!v->exported||v->virtual_local||v->entry_writer||
+       (private_frame_only&&!v->private_bytes))v->fixed_frame=false;
     if(v->fixed_frame)v->exported=false;
   }
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)s->values[n].var=f->nvars++;
@@ -988,12 +994,16 @@ static void c23_sibling_calls(Fn *s){
 /* These machine passes operate on compiler-owned virtual slots,
    never C storage. Keep the first use independent of opaque control paths
    and of debug/unwind emission until their individual oracles exist. */
-static bool c23_shared_passes_safe(const CirFn *f,const CirOptions *o){
+static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped){
   if(o->code_model==CIR_ABSOLUTE_KERNEL||o->debug_input||o->async_unwind||
      f->variadic||f->has_alloca||f->noipa)return false;
   for(size_t j=0;j<f->len;j++)for(size_t k=0;k<f->blocks[j].len;k++){
     const CirInst *i=&f->blocks[j].inst[k];
-    if(cir_returns_twice(i)||(i->type.flags&(CIR_VOLATILE|CIR_ATOMIC)))return false;
+    if(cir_returns_twice(i)||(i->type.flags&CIR_ATOMIC))return false;
+    /* Scoped C promotion can coexist with unrelated ordinary volatile memory
+       operations. Do not relax the checks for any x64 frame or SSA policy. */
+    if((i->type.flags&CIR_VOLATILE)&&(!scoped||(i->op!=CIR_LOAD&&i->op!=CIR_STORE)))return false;
+    if(scoped&&((i->op==CIR_CALL&&!i->sym)||i->op==CIR_TLS_ADDR))return false;
     switch(i->op){
     case CIR_ASM:case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
     case CIR_ATOMIC_OP:case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:
@@ -1044,7 +1054,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(options) {
       s.code_model=options->code_model;
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
-      s.scalar_mem2reg=options->scalar_mem2reg&&c23_shared_passes_safe(s.src,options);
+      s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,options,false);
+      s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true);
       s.rematerialize_frame=s.forward_local_stores&&!options->debug_input&&
         !options->async_unwind&&!s.src->variadic&&!s.src->has_alloca&&!s.src->noipa;
       s.prefer_c_fallthrough=options->prefer_c_fallthrough&&s.code_model!=CIR_ABSOLUTE_KERNEL;
@@ -1069,16 +1080,18 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(options && options->warn_frame_gt && (unsigned)s.f.frame_size>options->warn_frame_gt)
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
+    if(s.verbose_asm&&s.scoped_mem2reg)
+      fprintf(out,"\t# AIR scoped C mem2reg %s: locals=%u\n",s.src->name,s.promoted_locals);
     AirX64OptStats shared_stats={0};
     if(options&&(options->shared_ssa||options->shared_licm)&&s.f.nvars&&
-       c23_shared_passes_safe(s.src,options)){
+       c23_passes_safe(s.src,options,false)){
       /* -O1 limits the shared dataflow solve to small generated leaves.
          A call or an over-budget function still gets normal local optimization. */
       if(options->shared_ssa&&(!options->leaf_ssa||
          (!s.f.ncalls&&s.f.nb<=12&&s.f.nv<=192&&s.f.nvars<=24)))
         s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_SSA;
       if(options->shared_licm&&!s.f.nswitches) {
-        if(s.promoted_locals&&s.f.ncalls)
+        if(s.promoted_locals&&s.f.ncalls&&!s.scoped_mem2reg)
           s.f.x64_opt_flags|=AIR_X64_OPT_PRIVATE_SCALE_LICM;
         else if(!s.f.ncalls)
           s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_LICM;

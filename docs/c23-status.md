@@ -44,6 +44,11 @@ Optimization policy in the public driver:
   exclude applicable asm, volatile/atomic, variable-stack, returns-twice,
   `noipa`, debug/unwind and kernel cases. Each pass can be disabled
   independently using `--no-air-global-ssa` or `--no-air-licm`.
+- `-O2`/`-O3` also enable scoped promotion of proven private C locals.
+  This is separate from shared SSA. The pass preserves volatile accesses
+  and excludes locals live across calls. Disable it with
+  `--no-air-c-scoped-mem2reg`. Explicit `--air-c-mem2reg` selects the legacy
+  pass unless scoped promotion is explicitly requested.
 - Native x86-64 C retains e-graph rewriting and full bidirectional
   scheduling at `-O2`/`-O3`. Select `--air-schedule=full` to skip
   only e-graph rewriting, without reducing the scheduling window or
