@@ -232,12 +232,18 @@ def main():
         for variant in ((), ('--air-schedule=full',)):
             for opt in ('-O0','-O2'):
                 for name,cc in itertools.product(('receiver','jumper'),(air,gcc)):
+                    # Some GCC builds default to CET, which adds a saved shadow
+                    # stack pointer and moves RSP in the GNU jump buffer.
+                    # AIR implements the non-CET three-word layout tested here.
+                    flags = variant if cc == air else ('-fcf-protection=none',)
                     run(cc,'-std=gnu11',opt,'-fPIC','-g','-fasynchronous-unwind-tables',
-                        *(variant if cc==air else ()), '-c',p/(name+'.c'),
+                        *flags, '-c',p/(name+'.c'),
                         '-o',p/(name+('A' if cc==air else 'G')+'.o'))
                 for x,y in itertools.product('AG',repeat=2):
                     run(gcc,p/'host.o',p/'abi.o',p/('receiver'+x+'.o'),p/('jumper'+y+'.o'),
                         '-pthread','-o',p/'native')
+                    schedule = 'full' if variant else 'default'
+                    print(f"receiver={x}, jumper={y}, {opt}, scheduler={schedule}", flush=True)
                     run(p/'native')
         for i,(source,diag) in enumerate(NEGATIVE):
             (p/'invalid.c').write_text(source)

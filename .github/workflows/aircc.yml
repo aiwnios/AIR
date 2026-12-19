@@ -18,16 +18,19 @@ defaults:
 jobs:
   native-c23:
     name: AIRcc C23 tests and real-project correctness (Linux x86-64)
-    runs-on: ubuntu-24.04
+    # GCC 15 is the reference compiler for C23 and the mixed-compiler ABI tests.
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build strace tcl
+          sudo apt-get install -y --no-install-recommends clang ninja-build strace tcl
       - name: Build native AIRcc
         run: |
+          gcc --version
+          clang --version
           cmake -S . -B build-aircc -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DAIR_BUILD_C23=ON -DAIR_BUILD_TESTS=ON
           cmake --build build-aircc --parallel 2 --target aircc air_c23_asm_register_effects_test air_c23_pp_probe

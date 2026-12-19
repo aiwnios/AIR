@@ -116,6 +116,22 @@ def cases(shape, count, seed):
 
 def oracle(count, ref):
     source = ["#include <stdio.h>\n"]
+    if ref:
+        source.append(r"""
+/* Released GCC through 16.2 can miss overflow for (2^64-1) * 2^64
+   into signed _BitInt(65). Independently check this exact false negative
+   with an unsigned 128-bit product, which fits and needs no overflow builtin.
+   No exception applies to AIR, to other operands, or to the stored bits. */
+static int gcc_mixed_65_overflow(const unsigned long *in, const unsigned long *got,
+                                 const unsigned long *expected) {
+    if (in[0] != ~0ul || in[1] || in[2] || in[3] != 1 || got[0] != 0 ||
+        expected[0] != 1 || got[1] != expected[1] || got[2] != expected[2])
+        return 0;
+    unsigned __int128 product = (unsigned __int128)in[0] * ((unsigned __int128)in[3] << 64);
+    unsigned long hi = (unsigned long)(product >> 64);
+    return hi != 0 && (unsigned long)product == expected[1] && (hi & 1) == expected[2];
+}
+""")
     for prefix in ("air_","gcc_") if ref else ("air_",):
         for i in range(len(SHAPES)):
             source.append(f"void {prefix}f{i}(const unsigned long *,unsigned,unsigned long *);\n")
@@ -142,8 +158,15 @@ def oracle(count, ref):
                    *data, "};\nfor(unsigned n=0;n<sizeof(data)/sizeof(data[0]);n++){\n",
                    "for(unsigned op=0;op<3;op++){\n"]
         for prefix in funcs:
-            source += [f"{prefix}f{i}(data[n].in,op,r);\n",
-                       f'for(unsigned j=0;j<3;j++)if(r[j]!=data[n].out[op][j]){{fprintf(stderr,'
+            source.append(f"{prefix}f{i}(data[n].in,op,r);\n")
+            if prefix == "gcc_" and shape == (B65, U65, B65):
+                source.append(r"""
+if (op == 2 && r[0] != data[n].out[op][0] && gcc_mixed_65_overflow(data[n].in, r, data[n].out[op])) {
+    fputs("GCC mixed 65-bit multiply false negative: checked the exact 128-bit product instead\n", stderr);
+    r[0] = 1;
+}
+""")
+            source += [f'for(unsigned j=0;j<3;j++)if(r[j]!=data[n].out[op][j]){{fprintf(stderr,'
                        f'"{prefix} generic {i} case %u op %u word %u: got %lx expected %lx\\n",'
                        f'n,op,j,r[j],data[n].out[op][j]);return 1;}}\n']
         source.append("}}}\n")
