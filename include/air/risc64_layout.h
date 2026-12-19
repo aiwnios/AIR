@@ -807,16 +807,21 @@ static void risc_result(RiscLayout *l, unsigned id, unsigned src) {
     risc_stack(l, 0, src, l->spill + (unsigned)l->a->spill[id] * 8, 0);
 }
 
-static int risc_blob(RiscLayout *l, unsigned reg, int idx, int64_t extra) {
-  AirOffsets *o = l->off;
+static int risc_record_blob(AirOffsets *o, unsigned site, int idx, int64_t extra) {
   if (o->nblob_refs == o->blob_cap) {
     unsigned cap = o->blob_cap ? o->blob_cap * 2 : 16;
-    AirRiscBlobRef *refs = realloc(o->blob_refs, cap * sizeof *refs);
+    if (cap <= o->blob_cap || SIZE_MAX / cap < sizeof *o->blob_refs) return 0;
+    AirRiscBlobRef *refs = realloc(o->blob_refs, (size_t)cap * sizeof *refs);
     if (!refs) return 0;
     o->blob_refs = refs;
     o->blob_cap = cap;
   }
-  o->blob_refs[o->nblob_refs++] = (AirRiscBlobRef){l->s->len, idx, extra};
+  o->blob_refs[o->nblob_refs++] = (AirRiscBlobRef){site, idx, extra};
+  return 1;
+}
+
+static int risc_blob(RiscLayout *l, unsigned reg, int idx, int64_t extra) {
+  if (!risc_record_blob(l->off, l->s->len, idx, extra)) return 0;
   risc_relative(l->s, reg, 0);
   return 1;
 }
@@ -985,7 +990,8 @@ static int risc_tail_call_eligible(const RiscLayout *l, const AirValue *v) {
   const AirCall *call = &f->calls[v->aux];
   if (!call->is_sibling_tail || call->is_vararg || f->is_vararg ||
       f->has_setjmp || f->npins || f->nasms ||
-      call->ret_f64 != (uint8_t)(f->ret_f64 != 0) || call->is_short == 2)
+      call->ret_f64 != (uint8_t)(f->ret_f64 != 0) ||
+      (call->is_short == 2 && l->s->rv))
     return 0;
   RiscArgs used = {0};
   for (unsigned j = 0; j < call->nargs; j++) {
@@ -1009,6 +1015,15 @@ static int risc_tail_call(RiscLayout *l, const AirValue *v, int frameless) {
     } else {
       risc_read(l, arg->val, a.reg);
     }
+  }
+  /* AArch64 direct JIT entries are a PC-relative B/BL with a blob ref that
+   * AIR_RELOC_AARCH64_REL patches after placement. The tail path must emit B
+   * (not BL): the callee's RET returns to our caller, not to the epilogue. */
+  if (call->is_short == 2 && !s->rv) {
+    if (!frameless) risc_epilogue_body(l);
+    if (!risc_record_blob(l->off, s->len, call->short_data_idx, 0)) return 0;
+    risc_word(s, 0x14000000u); /* b +0; patched preserving the B opcode */
+    return 1;
   }
   /* Hold target in l->t1 (scratch reg untouched by risc_epilogue_body). */
   if (call->is_short) {
@@ -1041,12 +1056,13 @@ static int risc_call(RiscLayout *l, const AirValue *v) {
     }
   }
   if (call->is_short == 2 && !s->rv) {
-    /* Direct PC-relative AArch64 BL relocation (used for <2 GiB JIT entries;
-     * callers patch imm26 or fall back to a data-section veneer if >128 MiB). */
+    /* Direct PC-relative AArch64 BL relocation (used for <128 MiB JIT entries;
+     * callers patch imm26 or fall back to a data-section veneer if farther). */
     AirOffsets *o = l->off;
     if (o->nblob_refs == o->blob_cap) {
       unsigned cap = o->blob_cap ? o->blob_cap * 2 : 16;
-      AirRiscBlobRef *refs = realloc(o->blob_refs, cap * sizeof *refs);
+      if (cap <= o->blob_cap || SIZE_MAX / cap < sizeof *o->blob_refs) return 0;
+      AirRiscBlobRef *refs = realloc(o->blob_refs, (size_t)cap * sizeof *refs);
       if (!refs) return 0;
       o->blob_refs = refs;
       o->blob_cap = cap;

@@ -409,6 +409,43 @@ static void test_sibling_tail_call(void) {
   free_fn(&f);
 }
 
+/* 6b. Direct AArch64 short-call relocations (is_short == 2) must still take the
+ * tail-jump path when marked sibling-tail: a B instruction (not BL) so the
+ * callee's RET returns directly to our caller. */
+static void test_direct_short_sibling_tail(void) {
+  uint8_t pf64[] = {0};
+  AirCall calls[] = {{ .arg_start = 0, .nargs = 1, .ret_f64 = 0,
+                       .is_short = 2, .short_data_idx = 0 }};
+  AirCallArg cargs[] = {{ .val = 0, .is_f64 = 0 }};
+  AirValue v[] = {
+    { .op = AIR_ARG, .type = AIR_I64, .imm = 0 },
+    { .op = AIR_CALL, .type = AIR_I64, .aux = 0 },
+  };
+  AirBlock b[] = {{ .start = 0, .end = 2, .exit = AIR_RET, .result = 1 }};
+  AirFunction f = {
+    .v = v, .nv = 2, .block = b, .nb = 1,
+    .calls = calls, .ncalls = 1,
+    .call_args = cargs, .ncall_args = 1,
+    .param_f64 = pf64, .argc = 1,
+  };
+  assert(air_valid(&f));
+  assert(air_mark_sibling_tail_calls(&f) == 1);
+  assert(f.calls[0].is_sibling_tail == 1);
+  AirMachineCode code = {0};
+  AirRelocs relocs = {0};
+  assert(air_compile_relocatable(AIR_TARGET_AARCH64, &f, &code, &relocs));
+  assert(relocs.count == 1 && relocs.items[0].kind == AIR_RELOC_AARCH64_REL);
+  size_t site = relocs.items[0].site;
+  assert(site + 4 <= code.size);
+  uint32_t insn = (uint32_t)code.bytes[site] |
+                  (uint32_t)code.bytes[site + 1] << 8 |
+                  (uint32_t)code.bytes[site + 2] << 16 |
+                  (uint32_t)code.bytes[site + 3] << 24;
+  assert((insn & 0xfc000000u) == 0x14000000u); /* B, not BL */
+  air_machine_code_dispose(&code);
+  air_relocs_dispose(&relocs);
+}
+
 /* 7. Functions marked has_setjmp MUST NOT undergo self or sibling TCO. */
 static void test_setjmp_blocks_tco(void) {
   uint8_t pf64[] = {0};
@@ -523,6 +560,7 @@ int main(void) {
   test_non_tail_not_transformed();
   test_escaping_frame_not_transformed();
   test_sibling_tail_call();
+  test_direct_short_sibling_tail();
   test_setjmp_blocks_tco();
   test_f32_param_tco();
   puts("test_air_tco: PASS");
