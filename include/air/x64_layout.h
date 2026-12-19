@@ -2826,6 +2826,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_CALL: {
         const AirCall *c = &f->calls[v->aux];
+        /* The intrinsic side effect gives a dead-result call a last use of
+         * its own index plus one. Preserve all call/ABI side effects and
+         * avoid copying its unobserved scalar return value. */
+        int scalar_result_used = a->last[i] != i+1 || f->nasms || f->npins;
+
 #if !AIR_X64_WIN64
         if(c->x64_ms_abi){
           static const unsigned ms_gprs[4]={1,2,8,9};
@@ -2905,8 +2910,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         if (!is_tail && x64_parallel_call_ok(f, c)) {
           if (!x64_parallel_call(s, f, a, L, v, c, off)) return 0;
-          if (c->ret_f64) x64_store_result_xmm(s, a, L, i, 0);
-          else x64_store_result_gpr(s, a, L, i, 0);
+          if (scalar_result_used) {
+            if (c->ret_f64) x64_store_result_xmm(s, a, L, i, 0);
+            else x64_store_result_gpr(s, a, L, i, 0);
+          }
           break;
         }
         if (!x64_ensure(s, 256 + c->nargs * 32)) { return 0; }
@@ -3200,8 +3207,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             unsigned c1=abi&3;if(c1==AIR_ABI_INTEGER)x64_store_mem(s,5,d+(int32_t)j*8,regs[gi++],8);
             else if(c1==AIR_ABI_SSE)x64_movsd_store(s,5,d+(int32_t)j*8,xi++);
           }
-        } else if (c->ret_f64) x64_store_result_xmm(s, a, L, i, 0 /* xmm0 */);
-        else x64_store_result_gpr(s, a, L, i, 0 /* rax */);
+        } else if (scalar_result_used) {
+          if (c->ret_f64) x64_store_result_xmm(s, a, L, i, 0 /* xmm0 */);
+          else x64_store_result_gpr(s, a, L, i, 0 /* rax */);
+        }
         break;
       }
       case AIR_RAW_ASM: {
