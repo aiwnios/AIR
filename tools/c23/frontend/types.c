@@ -204,7 +204,7 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
           FunctionEffectAttr *at=fe_alloc(sizeof *at);
           /* Retain every spelling site for required diagnostics, even
              when duplicate valid attributes denote a single type effect. */
-          w.text=unsequenced?"unsequenced":"reproducible";
+          w.text=unsequenced?"unsequenced":"reproducible";w.has_spelling=false;
           *at=(FunctionEffectAttr){w,a->standard_effect_at};a->standard_effect_at=at;
         }
       } else if(vendor && (attr_name(w,"scalar_storage_order")||attr_name(w,"weakref")))

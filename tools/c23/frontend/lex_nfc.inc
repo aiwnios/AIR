@@ -163,11 +163,12 @@ static unsigned encode_utf8(char *out, uint32_t u) {
 }
 /* Called only for identifiers containing non-ASCII bytes or a UCN.
    Derive semantic UTF-8 once and retain the original spelling for #. */
-static void validate_name(Tok *t) {
-  const char *p = t->text;
+static void validate_name(Tok *t, const char *raw, size_t len) {
+  const char *p = raw, *end = raw + len;
+  size_t decoded_len = len;
   bool escaped = false;
   Codepoints cp = {0};
-  while (*p) {
+  while (p<end) {
     uint32_t u;
     unsigned n;
     if (*p == '\\') {
@@ -175,6 +176,9 @@ static void validate_name(Tok *t) {
       u = 0;
       for (unsigned i = 2; i < n; i++)
         u = (u << 4) | (unsigned)hexval(p[i]);
+      /* The escape occupies 6 or 10 source bytes, at least as many
+         as the 1..4 UTF-8 bytes for its scalar. */
+      decoded_len -= n - (u<0x80?1:u<0x800?2:u<0x10000?3:4);
       escaped = true;
     } else if ((unsigned char)*p >= 128)
       n = decode(p, &u);
@@ -188,12 +192,16 @@ static void validate_name(Tok *t) {
   if (!nfc(&cp))
     fe_error(t->loc, "identifier is not in Unicode normalization form NFC");
   if (escaped) {
-    char *word = fe_alloc(strlen(t->text) + 1), *w = word;
+    if (len>SIZE_MAX-2 || decoded_len>SIZE_MAX-2-len)
+      fe_error(t->loc, "token too large");
+    char *word = fe_alloc(decoded_len+len+2), *w = word;
     for (size_t i = 0; i < cp.n; i++) {
       w += encode_utf8(w, cp.p[i]);
     }
-    *w = 0;
-    t->spelling = t->text;
+    *w++ = 0;
+    memcpy(w,raw,len);
+    w[len]=0;
+    t->has_spelling = true;
     t->text = word;
   }
   free(cp.p);

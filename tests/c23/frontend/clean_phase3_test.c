@@ -20,4 +20,12 @@ int main(void) {
   assert(!strcmp(t.data[0].text,t.data[1].text));
   assert(!strcmp(fe_spelling(t.data[0]),"\\u03a9"));
   assert(!strcmp(fe_spelling(t.data[1]),"Ω"));
+  /* Two different-length escapes plus raw UTF-8 share one semantic name.
+     Access the original spelling after the token has been copied. */
+  t=fe_lex("mixed.c", "q\\u03a9µ\\U00010400z qΩµ𐐀z");
+  Tok copied=t.data[0];
+  assert(!strcmp(copied.text,"qΩµ𐐀z"));
+  assert(!strcmp(copied.text,t.data[1].text));
+  assert(!strcmp(fe_spelling(copied),"q\\u03a9µ\\U00010400z"));
+  assert(!strcmp(fe_spelling(t.data[1]),"qΩµ𐐀z"));
 }

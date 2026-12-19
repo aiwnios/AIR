@@ -99,7 +99,7 @@ static char *join(const char *a, const char *b) {
 static Tok synth(Tok source, TokenKind k, const char *s) {
   source.kind = k;
   source.text = s;
-  source.spelling = NULL;
+  source.has_spelling = false;
   return source;
 }
 static unsigned hashname(const char *s) {
@@ -494,7 +494,7 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
           continue;
         }
         l->t = synth(l->t, lex.data[0].kind, lex.data[0].text);
-        l->t.spelling=lex.data[0].spelling;
+        l->t.has_spelling=lex.data[0].has_spelling;
         free(lex.data);
         l->hide = common(l->hide, r->hide);
         reject_poison(p, l->t);

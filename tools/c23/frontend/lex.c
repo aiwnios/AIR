@@ -273,8 +273,9 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
     }
     size_t len=(size_t)(q-p);
     Tok *t=fe_append_token(&v);
-    *t=(Tok){.kind=kind,.text=len==1 && c<128 ? single_byte_text[c] : save_spelling(&spell,p,len),.loc=loc,.spaced=spaced};
-    if(extended)validate_name(t);
+    *t=(Tok){.kind=kind,.loc=loc,.spaced=spaced};
+    if(extended)validate_name(t,p,len);
+    if(!t->text)t->text=len==1 && c<128 ? single_byte_text[c] : save_spelling(&spell,p,len);
     i+=len; spaced=false;
   }
   free(s.text); free(s.off); return v;

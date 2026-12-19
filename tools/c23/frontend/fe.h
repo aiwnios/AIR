@@ -14,14 +14,17 @@ typedef struct {
   TokenKind kind;
   unsigned char pack; /* #pragma pack admits 0, 1, 2, 4, 8 or 16. */
   bool spaced,source_start; /* source_start marks a distinct source inclusion */
-  const char *text,*spelling;
+  /* Only UCN identifiers need a second string. If set, text is the
+     semantic UTF-8 name followed by NUL, the original spelling, and NUL. */
+  bool has_spelling;
+  const char *text;
   SrcLoc loc;
   /* Source-location builtins use the outermost macro invocation's end.
      Keep that separate from the token's spelling/diagnostic location. */
   unsigned expansion_line,expansion_column;
 } Tok;
 /* Semantic UTF-8 name may differ from its source spelling (a UCN). */
-static inline const char *fe_spelling(Tok t) { return t.spelling?t.spelling:t.text; }
+static inline const char *fe_spelling(Tok t) { return t.has_spelling?t.text+strlen(t.text)+1:t.text; }
 typedef struct { Tok *data; size_t len,cap; } Tokens;
 typedef struct { const char **data; size_t len,cap; } Strs;
 typedef struct {
