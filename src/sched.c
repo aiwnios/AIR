@@ -919,10 +919,11 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
           }
         } else if ((op == AIR_ADD && na->op == AIR_SUB) ||
                    (op == AIR_SUB && (na->op == AIR_ADD || na->op == AIR_SUB))) {
-          int64_t d1 = (na->op == AIR_SUB) ? -(int64_t)c1 : (int64_t)c1;
-          int64_t d2 = (op == AIR_SUB) ? -(int64_t)nb->const_val
-                                       : (int64_t)nb->const_val;
-          uint64_t sum = (uint64_t)(d1 + d2) & mask;
+          /* AIR integer offsets are bit patterns, including the sign bit alone.
+           * Do both operations modulo 2^64 before truncating to the AIR width. */
+          uint64_t delta = na->op == AIR_SUB ? UINT64_C(0) - c1 : c1;
+          uint64_t sum = (op == AIR_SUB ? delta - nb->const_val
+                                        : delta + nb->const_val) & mask;
           if (ty == AIR_I32 && (sum & 0x80000000ULL)) sum |= ~0xffffffffULL;
           uint16_t kc = ae_make_const(ae, ty, sum, line);
           if (kc != AE_NONE) {

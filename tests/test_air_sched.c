@@ -306,6 +306,44 @@ static void test_can_schedule_bypass(void) {
   assert(memcmp(v, snapshot, sizeof v) == 0);
 }
 
+/* These legal bit-vector offsets would overflow signed host negation or
+ * addition. Keep this test in sanitizer builds as well as native builds. */
+static void test_affine_offset_wraparound(void) {
+  const uint64_t hi = UINT64_C(1) << 63;
+  const struct { AirType ty; AirOp inner, outer; uint64_t c1, c2, offset; } cases[] = {
+    {AIR_U64, AIR_SUB, AIR_ADD, hi, 11, hi + 11},
+    {AIR_I64, AIR_ADD, AIR_SUB, 11, hi, hi + 11},
+    {AIR_U64, AIR_SUB, AIR_ADD, 1, hi, hi - 1},
+    {AIR_I64, AIR_SUB, AIR_SUB, hi - 1, 2, hi - 1},
+    {AIR_U32, AIR_ADD, AIR_SUB, UINT32_MAX, UINT32_C(0x80000000), INT32_MAX},
+    {AIR_I32, AIR_SUB, AIR_ADD, 1, UINT32_C(0x80000000)+1, UINT64_C(0xffffffff80000000)}
+  };
+  for (unsigned i = 0; i < AIR_ARRAY_COUNT(cases); ++i) {
+    AirType ty = cases[i].ty;
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=ty}, {.op=AIR_IMM,.type=ty,.imm=cases[i].c1},
+      {.op=cases[i].inner,.type=ty,.a=0,.b=1},
+      {.op=AIR_IMM,.type=ty,.imm=cases[i].c2},
+      {.op=cases[i].outer,.type=ty,.a=2,.b=3}
+    };
+    AirBlock b = {.end=5,.exit=AIR_RET,.result=4};
+    uint8_t pf[] = {0};
+    uint32_t counts[] = {100};
+    AirFunction f = {.v=v,.nv=5,.vcap=5,.block=&b,.nb=1,.bcap=1,
+                     .param_f64=pf,.argc=1,.is_aot=1,.block_counts=counts};
+    AirSchedStats stats = {0};
+    assert(air_valid(&f));
+    assert(air_schedule(&f,NULL,AIR_TARGET_X64_SYSV,AIR_SCHED_MODE_EGRAPH,&stats));
+    assert(stats.egraph_rewrites && air_valid(&f));
+    const AirValue *add = &f.v[b.result];
+    assert(add->op == AIR_ADD);
+    unsigned k = f.v[add->a].op == AIR_IMM ? add->a : add->b;
+    unsigned arg = k == add->a ? add->b : add->a;
+    assert(f.v[arg].op == AIR_ARG && f.v[k].op == AIR_IMM);
+    assert(f.v[k].imm == cases[i].offset);
+  }
+}
+
 /* 5. E-graph equality saturation: tree-height balancing, strength reduction
  * (mul by pow2 -> shl), constant reassociation, and distributive factoring
  * (a*c + b*c -> (a+b)*c), plus Apter-64 fast-path verification & x64 parity. */
@@ -1568,6 +1606,7 @@ int main(void) {
   test_wide_call_across_window_boundaries();
   test_pressure_reduction_and_parity();
   test_hazards_and_memory_barriers();
+  test_affine_offset_wraparound();
   test_pgo_gating();
   test_can_schedule_bypass();
   test_egraph_saturation_and_apter64();
