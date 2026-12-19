@@ -1,0 +1,66 @@
+name: AIRcc
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Explicit bash enables pipefail, including the ABI receipt tee.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  native-c23:
+    name: AIRcc C23 tests and real-project correctness (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build strace tcl
+      - name: Build native AIRcc
+        run: |
+          cmake -S . -B build-aircc -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DAIR_BUILD_C23=ON -DAIR_BUILD_TESTS=ON
+          cmake --build build-aircc --parallel 2 --target aircc air_c23_asm_register_effects_test air_c23_pp_probe
+      - name: Run C23 and ABI tests
+        run: |
+          mkdir -p aircc-ci-receipts
+          ctest --test-dir build-aircc -R '^air_c23_' --parallel 2 \
+            --output-on-failure --no-tests=error --output-junit aircc-ctest.xml
+          python3 tests/c23/test_abi_diff_stress.py --cc "$PWD/build-aircc/aircc" \
+            | tee aircc-ci-receipts/abi.log
+      - name: Strict native self-host
+        run: |
+          python3 tests/c23/realbuild/self_host_gate.py \
+            --repo "$PWD" --rev HEAD --out "$PWD/aircc-ci-receipts/bootstrap" -j2
+      - name: Build and verify pinned upstream projects
+        run: |
+          python3 tests/c23/realbuild/project_smoke.py \
+            --cc "$PWD/aircc-ci-receipts/bootstrap/stage3/aircc" \
+            --bootstrap-proof "$PWD/aircc-ci-receipts/bootstrap/report.json" \
+            --cache "$RUNNER_TEMP/aircc-project-sources" \
+            --out "$PWD/aircc-ci-receipts/projects" --jobs 2
+      - name: Upload correctness receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aircc-correctness-receipts
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            build-aircc/aircc-ctest.xml
+            aircc-ci-receipts/abi.log
+            aircc-ci-receipts/bootstrap/report.json
+            aircc-ci-receipts/bootstrap/*.log
+            aircc-ci-receipts/bootstrap/stage*/logs/*.log
+            aircc-ci-receipts/projects/report.json
+            aircc-ci-receipts/projects/**/*.log
