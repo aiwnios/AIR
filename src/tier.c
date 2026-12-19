@@ -1186,6 +1186,15 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
     ok = 0;
   AirFunction *opt_f = used_legalized ? &legalized : &t0_f;
   if (ok) ok = air_optimize_target(opt_f, &alloc, 0);
+  if (ok) {
+    /* Scoped mem2reg starts at the baseline tier. air_global_ssa is bounded
+     * (512 values, 64 blocks, 24 slots) and declines functions with inline
+     * asm or pinned reg/noreg variables itself, so T0 keeps its latency
+     * budget while private slots are promoted before the first emit. */
+    AirSsaStats t0_ssa = air_global_ssa(opt_f, &alloc);
+    if (t0_ssa.folds || t0_ssa.dead)
+      ok = air_optimize_target(opt_f, &alloc, 0);
+  }
   if (ok) ok = tier_codegen(target, opt_f, &alloc, &code, &relocs, error);
 
   void *raw_t0 = NULL;
