@@ -1483,18 +1483,24 @@ static bool file_exists(const char *s) {
   struct stat st;
   return !stat(s, &st) && S_ISREG(st.st_mode);
 }
+enum { INCLUDE_SOURCE_DIR = -1, INCLUDE_NO_ORIGIN = -2 };
 static const char *resolve(PP *p, const char *from, const char *name,
                            bool angle, bool next, int skip, int *found) {
   if (name[0] == '/') {
-    *found = -1;
+    *found = INCLUDE_NO_ORIGIN;
     return file_exists(name) ? name : NULL;
   }
+  /* A primary source or an absolute-path header has no search-list origin
+     to resume. Match the ordinary quote/angle lookup in that case, without
+     changing the existing behavior for headers found relative to a file. */
+  if (skip == INCLUDE_NO_ORIGIN)
+    next = false;
   if (!angle && !next) {
     const char *slash = strrchr(from, '/');
     const char *s =
         slash ? join(fe_copy(from, (size_t)(slash - from) + 1), name) : name;
     if (file_exists(s)) {
-      *found = -1;
+      *found = INCLUDE_SOURCE_DIR;
       return s;
     }
   }
@@ -2594,10 +2600,11 @@ static void process(PP *p, const char *path, const char *input, int idir,
       if (!name || (!isembed && cursor))
         fe_error(op.loc, "expected header name after macro expansion in #%s",
                  op.text);
-      const char *file =
-          isembed ? resource(p, path, name, angle)
-                  : resolve(p, path, name, angle,
-                            fe_eq(op, "include_next"), idir, &found);
+      bool next = fe_eq(op, "include_next");
+      if (next && primary)
+        fe_warn(op.loc, "#include_next in primary source file");
+      const char *file = isembed ? resource(p, path, name, angle)
+                                 : resolve(p, path, name, angle, next, idir, &found);
       if (isembed) {
         if(!embed_extension){
           if(!p->opt->c23&&p->opt->pedantic_errors)
@@ -3085,13 +3092,13 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   }
   for (size_t i = 0; i < options->forced_includes.len; ++i) {
     const char *s = options->forced_includes.data[i];
-    int found = -1;
-    const char *f = file_exists(s) ? s : resolve(p, path, s, false, false, -1, &found);
+    int found = s[0] == '/' ? INCLUDE_NO_ORIGIN : INCLUDE_SOURCE_DIR;
+    const char *f = file_exists(s) ? s : resolve(p, path, s, false, false, INCLUDE_NO_ORIGIN, &found);
     if (!f)
       fe_error((SrcLoc){path, 1, 1}, "cannot find forced include %s", s);
     process(p, f, fe_read(f), found, &out, false, false);
   }
-  process(p, path, input, -1, &out, true, false);
+  process(p, path, input, INCLUDE_NO_ORIGIN, &out, true, false);
   while (p->free_blocks) {
     TokenBlock *next = p->free_blocks->next;
     free(p->free_blocks);

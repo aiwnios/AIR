@@ -537,6 +537,30 @@ BEFORE "blocked"
         result = run('#include <same.h>\n', "-E", "-I", str(p / "wrapper"),
                      "-I", str(p / "vendor"), "-I", str(p / "nested")).stdout
         assert result.split() == ["inner_token", "next_token"], result
+        # Without a search-list origin, include_next behaves like an ordinary
+        # include: angle names skip -iquote; quoted names try the file's directory.
+        absolute_dir, quote_dir = p / "absolute", p / "quote-only"
+        absolute_dir.mkdir()
+        quote_dir.mkdir()
+        (quote_dir / "fallback.h").write_text("wrong_angle\n")
+        (quote_dir / "private.h").write_text("quote_only\n")
+        (quote_dir / "local.h").write_text("wrong_local\n")
+        (p / "vendor" / "fallback.h").write_text("from_angle\n")
+        (p / "local.h").write_text("from_primary_dir\n")
+        (absolute_dir / "local.h").write_text("from_absolute_dir\n")
+        probe = ('#if __has_include_next(<private.h>)\n'
+                 '#error angle probe must skip -iquote\n#endif\n')
+        includes = '#include_next <fallback.h>\n#include_next "local.h"\n'
+        entry = absolute_dir / "wrapper.h"
+        entry.write_text(probe + includes)
+        opts = ("-E", "-P", "-iquote", str(quote_dir), "-I", str(p / "vendor"))
+        absolute = run(f'#include "{entry}"\n', *opts)
+        assert absolute.stdout.split() == ["from_angle", "from_absolute_dir"], absolute
+        forced = run("", *opts, "-include", str(entry))
+        assert forced.stdout.split() == ["from_angle", "from_absolute_dir"], forced
+        primary = run(probe + includes, *opts)
+        assert primary.stdout.split() == ["from_angle", "from_primary_dir"], primary
+        assert primary.stderr.count("#include_next in primary source file") == 2, primary
         result = run('#embed <only-here.bin>\n', "-E", "--embed-dir", str(p / "resources"))
         assert result.stdout.split() == ["128"], result.stdout
         run("#include MISSING_NAME\n", "-E", diag="after macro expansion")
