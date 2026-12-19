@@ -705,11 +705,12 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     }
     if ((op == AIR_SEXT || op == AIR_ZEXT) && !na->is_opaque && na->type == ty) {
       if (na->op == op && na->a != AE_NONE) {
-        int nw = na->aux < aux ? na->aux : aux;
-        if (nw == aux) {
-          (*rewrites)++;
-          return ca;
-        }
+        (*rewrites)++;
+        /* An equal or wider outer extension keeps the bits of the inner
+         * result. A narrower one must instead extend the original low bits. */
+        if (aux >= na->aux) return ca;
+        return ae_simplify_and_intern(ae, op, ty, na->a, AE_NONE, AE_NONE,
+                                      aux, 0, line, debug_location, t, rewrites);
       }
       if (op == AIR_SEXT && na->op == AIR_ZEXT && na->aux < aux &&
           na->a != AE_NONE) {

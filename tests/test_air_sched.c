@@ -1048,6 +1048,66 @@ static void test_arg_pin_and_i32_width_guard(void) {
     assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, NULL));
     assert(air_valid(&f));
   }
+
+  /* Case C: SELECT's identical arms only become the same node after GVN.
+   * Check the resulting nested extensions through the public AOT path:
+   * an outer narrowing must still clamp the result after that late fold. */
+#if defined(__linux__) && defined(__x86_64__)
+  {
+    static const uint64_t inputs[] = {
+      0, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0x10000,
+      0x7fffffff, 0x80000000, 0x100000000, UINT64_MAX
+    };
+    uint8_t pf64[2] = {0, 0};
+    uint32_t counts[1] = {100};
+    for (unsigned sign = 0; sign < 2; ++sign) {
+      AirOp op = sign ? AIR_SEXT : AIR_ZEXT;
+      for (unsigned inner = 1; inner <= 4; inner *= 2) {
+        for (unsigned outer = 1; outer <= 4; outer *= 2) {
+          AirValue v[] = {
+            {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+            {.op = AIR_ARG, .type = AIR_U64, .imm = 1},
+            {.op = op, .type = AIR_U64, .a = 0, .aux = (int)inner},
+            {.op = op, .type = AIR_U64, .a = 0, .aux = (int)inner},
+            {.op = AIR_SELECT, .type = AIR_U64, .a = 1, .b = 2, .c = 3},
+            {.op = op, .type = AIR_U64, .a = 4, .aux = (int)outer},
+            {.op = AIR_IMM, .type = AIR_U64, .imm = 1},
+            {.op = AIR_ADD, .type = AIR_U64, .a = 5, .b = 6},
+          };
+          AirBlock b = {.end = AIR_ARRAY_COUNT(v), .exit = AIR_RET, .result = 7};
+          AirFunction f = {
+            .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+            .block = &b, .nb = 1, .bcap = 1, .argc = 2, .param_f64 = pf64,
+            .is_aot = 1, .block_counts = counts,
+          };
+          assert(air_valid(&f));
+          for (unsigned no_egraph = 0; no_egraph < 2; ++no_egraph) {
+            AirMachineCode code = {0};
+            f.x64_opt_flags = no_egraph ? AIR_X64_OPT_NO_EGRAPH : 0;
+            assert(air_compile_copy(AIR_TARGET_X64_SYSV, &f, &code));
+            void *mem = mmap(NULL, code.size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            assert(mem != MAP_FAILED);
+            memcpy(mem, code.bytes, code.size);
+            assert(mprotect(mem, code.size, PROT_READ | PROT_EXEC) == 0);
+            uint64_t (*fn)(uint64_t, uint64_t) = mem;
+            unsigned width = (inner < outer ? inner : outer) * 8;
+            uint64_t mask = (UINT64_C(1) << width) - 1;
+            uint64_t sign_bit = UINT64_C(1) << (width - 1);
+            for (unsigned i = 0; i < AIR_ARRAY_COUNT(inputs); ++i) {
+              uint64_t expect = inputs[i] & mask;
+              if (sign && (expect & sign_bit)) expect |= ~mask;
+              assert(fn(inputs[i], 0) == expect + 1);
+              assert(fn(inputs[i], 1) == expect + 1);
+            }
+            assert(munmap(mem, code.size) == 0);
+            air_machine_code_dispose(&code);
+          }
+        }
+      }
+    }
+  }
+#endif
 }
 
 /* A full CSR window reaches byte indices above 127 and sees duplicate
