@@ -710,6 +710,8 @@ static void test_call_remap_and_gt32_args(void) {
     v[nv++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = k};
     cargs[i] = (AirCallArg){.val = produced[i], .is_f64 = 0};
   }
+  /* Both call sites use the same vargc and argument side-table entries. */
+  v[nv++] = (AirValue){.op = AIR_CALL, .type = AIR_I64, .a = 1, .aux = 0};
   unsigned call_idx = nv;
   v[nv++] = (AirValue){.op = AIR_CALL, .type = AIR_I64, .a = 1, .aux = 0};
 
@@ -818,6 +820,37 @@ static void test_trap_vs_nonframe_load_ordering(void) {
     }
     assert(sdiv_pos >= 0 && load_pos >= 0 && load_pos < sdiv_pos);
   }
+}
+
+/* Extracting copies compacts the hot interval immediately before three calls.
+ * Two calls share one descriptor and the middle call shares the tail of its
+ * arg slice. Applying the same non-idempotent map twice silently changes arg2
+ * to arg1 even though both IDs are valid. */
+static void test_egraph_shared_call_suffix(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0}, {.op=AIR_IMM,.type=AIR_I64,.imm=0},
+    {.op=AIR_ARG,.type=AIR_I64,.imm=1}, {.op=AIR_ARG,.type=AIR_I64,.imm=2},
+    {.op=AIR_COPY,.type=AIR_I64,.a=2}, {.op=AIR_COPY,.type=AIR_I64,.a=3},
+    {.op=AIR_CALL,.type=AIR_I64,.a=0,.aux=0}, {.op=AIR_CALL,.type=AIR_I64,.a=0,.aux=1},
+    {.op=AIR_CALL,.type=AIR_I64,.a=0,.aux=0}
+  };
+  AirCall c[] = {
+    {.nargs=2,.has_vargc_val=1,.is_vararg=1,.vargc_val=5},
+    {.arg_start=1,.nargs=1,.has_vargc_val=1,.is_vararg=1,.vargc_val=5}
+  };
+  AirCallArg args[] = {{.val=4},{.val=5}};
+  AirBlock b = {.end=9,.result=8,.exit=AIR_RET};
+  uint8_t pf[3] = {0};
+  AirFunction f = {.v=v,.nv=9,.vcap=9,.block=&b,.nb=1,.bcap=1,
+    .calls=c,.ncalls=2,.callcap=2,.call_args=args,.ncall_args=2,.call_argcap=2,
+    .param_f64=pf,.argc=3,.is_aot=1};
+  assert(air_valid(&f));
+  AirSchedStats st;
+  assert(air_schedule(&f,NULL,AIR_TARGET_X64_SYSV,AIR_SCHED_MODE_EGRAPH,&st));
+  assert(air_valid(&f) && st.egraph_nodes_saved == 3);
+  assert(v[args[0].val].op == AIR_ARG && v[args[0].val].imm == 1);
+  assert(v[args[1].val].op == AIR_ARG && v[args[1].val].imm == 2);
+  assert(c[0].vargc_val == args[1].val && c[1].vargc_val == args[1].val);
 }
 
 /* Several earlier rewrites leave cumulative gaps. A later PGO-cold block
@@ -1669,6 +1702,7 @@ int main(void) {
   test_trap_vs_nonframe_load_ordering();
   test_egraph_real_compaction_multiblock();
   test_egraph_slide_cold_shared_calls();
+  test_egraph_shared_call_suffix();
   test_aux_guard_and_cyclic_acyclic_extraction();
   test_egraph_semantic_noop_check();
   test_arg_pin_and_i32_width_guard();

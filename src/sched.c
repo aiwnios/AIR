@@ -319,16 +319,6 @@ static int mem_may_alias(const MemAccess *a, const MemAccess *b) {
   return !(a_end <= b->off || b_end <= a->off);
 }
 
-/* Remap an operand index only when it lies inside [lo, hi).
- * AIR scalar SSA values are strictly block-local (air_valid enforces
- * b->start <= id < use), and explicit bounds checking prevents unsigned
- * underflow or out-of-bounds reads on out-of-window operands. */
-static inline unsigned remap_in_range(unsigned id, unsigned lo, unsigned hi,
-                                      const unsigned *map) {
-  if (id >= lo && id < hi) return map[id - lo];
-  return id;
-}
-
 /* Precompute block-local last_use[gid - b->start] once in O(len) so windows
  * never rescan [win_hi, b->end). Stores max(consumer_gid + 1), or b->end + 1
  * if consumed by b->result, or 0 if unused.
@@ -1063,73 +1053,59 @@ static int air_value_sem_equal(const AirFunction *f, const AirValue *x,
   return 1;
 }
 
-static inline unsigned eg_remap_idx(unsigned op, unsigned win_lo,
-                                    unsigned win_hi, unsigned saved,
-                                    const unsigned *orig_to_out) {
-  if (op < win_lo) return op;
-  if (op < win_hi) {
-    unsigned mapped = orig_to_out[op - win_lo];
-    return mapped != SCHED_NONE ? (win_lo + mapped) : op;
-  }
-  return op >= saved ? (op - saved) : op;
-}
-
-static void eg_remap_value_ops(AirFunction *f, AirValue *v,
-                               unsigned win_lo, unsigned win_hi,
-                               unsigned saved, const unsigned *orig_to_out) {
-  if (v->op == AIR_CALL) {
-    if ((unsigned)v->aux >= f->ncalls) return;
-    AirCall *c = &f->calls[v->aux];
-    if (!c->is_short)
-      v->a = eg_remap_idx(v->a, win_lo, win_hi, saved, orig_to_out);
-    if (c->arg_start <= f->ncall_args && c->nargs <= f->ncall_args - c->arg_start) {
-      for (unsigned j = 0; j < c->nargs; j++) {
-        unsigned op = f->call_args[c->arg_start + j].val;
-        f->call_args[c->arg_start + j].val =
-            eg_remap_idx(op, win_lo, win_hi, saved, orig_to_out);
-      }
-    }
-    if (c->has_vargc_val)
-      c->vargc_val = eg_remap_idx(c->vargc_val, win_lo, win_hi, saved, orig_to_out);
-    return;
-  }
-  int ar = air_arity(v->op);
-  if (ar >= 1) v->a = eg_remap_idx(v->a, win_lo, win_hi, saved, orig_to_out);
-  if (ar >= 2) v->b = eg_remap_idx(v->b, win_lo, win_hi, saved, orig_to_out);
-  if (ar == 3) v->c = eg_remap_idx(v->c, win_lo, win_hi, saved, orig_to_out);
+/* Entries in [lo,hi) map to absolute value IDs; entries beyond the
+ * replaced interval slide left by delta. A pure block slide uses lo=hi=0. */
+static inline unsigned sched_remap_id(unsigned id, unsigned lo, unsigned hi,
+                                      unsigned delta, const unsigned *map) {
+  if (id < lo) return id;
+  if (id < hi) return map[id - lo] != SCHED_NONE ? map[id - lo] : id;
+  return id >= delta ? id - delta : id;
 }
 
 /* AIR_CALL descriptors and argument ranges may be shared. Mark side-table
- * IDs while moving a block, then unmark them before scheduling that block.
+ * IDs while processing all their uses, then unmark them before returning.
  * Valid value IDs are strictly below AIR_MAX_VALUES (a power of two). */
-static unsigned eg_mark_shift(unsigned id, unsigned delta) {
-  return id < AIR_MAX_VALUES ? (id - delta) | AIR_MAX_VALUES : id;
+_Static_assert((AIR_MAX_VALUES & (AIR_MAX_VALUES - 1)) == 0,
+               "AIR_MAX_VALUES must leave a free operand mark bit");
+static inline void sched_remap_shared(unsigned *id, unsigned lo, unsigned hi,
+                                      unsigned delta, const unsigned *map) {
+  if (*id < AIR_MAX_VALUES)
+    *id = sched_remap_id(*id, lo, hi, delta, map) | AIR_MAX_VALUES;
 }
 
-static void eg_slide_call_args(AirFunction *f, AirCall *c, unsigned delta) {
-  if (c->arg_start <= f->ncall_args && c->nargs <= f->ncall_args - c->arg_start) {
-    for (unsigned j = 0; j < c->nargs; j++) {
-      unsigned *id = &f->call_args[c->arg_start + j].val;
-      *id = delta ? eg_mark_shift(*id, delta) : *id & ~AIR_MAX_VALUES;
+static void sched_remap_operands(AirFunction *f, unsigned begin, unsigned end,
+                                 unsigned lo, unsigned hi, unsigned delta,
+                                 const unsigned *map) {
+  int marked = 0;
+  for (unsigned gid = begin; gid < end; gid++) {
+    AirValue *v = &f->v[gid];
+    if (v->op == AIR_CALL) {
+      if ((unsigned)v->aux >= f->ncalls) continue;
+      AirCall *c = &f->calls[v->aux];
+      if (!c->is_short) v->a = sched_remap_id(v->a, lo, hi, delta, map);
+      if (c->arg_start <= f->ncall_args && c->nargs <= f->ncall_args - c->arg_start)
+        for (unsigned j = 0; j < c->nargs; j++)
+          sched_remap_shared(&f->call_args[c->arg_start + j].val, lo, hi, delta, map);
+      if (c->has_vargc_val)
+        sched_remap_shared(&c->vargc_val, lo, hi, delta, map);
+      marked |= c->has_vargc_val || c->nargs;
+      continue;
     }
+    int ar = air_arity(v->op);
+    if (ar >= 1) v->a = sched_remap_id(v->a, lo, hi, delta, map);
+    if (ar >= 2) v->b = sched_remap_id(v->b, lo, hi, delta, map);
+    if (ar == 3) v->c = sched_remap_id(v->c, lo, hi, delta, map);
   }
-  if (c->has_vargc_val)
-    c->vargc_val = delta ? eg_mark_shift(c->vargc_val, delta)
-                         : c->vargc_val & ~AIR_MAX_VALUES;
-}
-
-static void eg_shift_value_ops(AirFunction *f, AirValue *v, unsigned delta) {
-  if (v->op == AIR_CALL) {
-    if ((unsigned)v->aux >= f->ncalls) return;
+  if (!marked) return;
+  for (unsigned gid = begin; gid < end; gid++) {
+    const AirValue *v = &f->v[gid];
+    if (v->op != AIR_CALL || (unsigned)v->aux >= f->ncalls) continue;
     AirCall *c = &f->calls[v->aux];
-    if (!c->is_short && v->a >= delta) v->a -= delta;
-    eg_slide_call_args(f, c, delta);
-    return;
+    if (c->arg_start <= f->ncall_args && c->nargs <= f->ncall_args - c->arg_start)
+      for (unsigned j = 0; j < c->nargs; j++)
+        f->call_args[c->arg_start + j].val &= ~AIR_MAX_VALUES;
+    if (c->has_vargc_val) c->vargc_val &= ~AIR_MAX_VALUES;
   }
-  int ar = air_arity(v->op);
-  if (ar >= 1 && v->a >= delta) v->a -= delta;
-  if (ar >= 2 && v->b >= delta) v->b -= delta;
-  if (ar == 3 && v->c >= delta) v->c -= delta;
 }
 
 /* A rewrite only creates space at the end of its own block: AIR value IDs,
@@ -1143,15 +1119,7 @@ static void eg_slide_block(AirFunction *f, AirBlock *b, AirAllocation *alloc,
   b->end -= delta;
   memmove(f->v + b->start, f->v + start, (size_t)(end - start) * sizeof *f->v);
   if (air_exit_has_value(b->exit)) b->result -= delta;
-  for (unsigned gid = b->start; gid < b->end; gid++)
-    eg_shift_value_ops(f, &f->v[gid], delta);
-  if (f->ncalls) {
-    for (unsigned gid = b->start; gid < b->end; gid++) {
-      const AirValue *v = &f->v[gid];
-      if (v->op == AIR_CALL && (unsigned)v->aux < f->ncalls)
-        eg_slide_call_args(f, &f->calls[v->aux], 0);
-    }
-  }
+  sched_remap_operands(f, b->start, b->end, 0, 0, delta, NULL);
   if (alloc && alloc->last) {
     for (unsigned gid = start; gid < end; gid++) {
       unsigned lv = alloc->last[gid];
@@ -1354,10 +1322,11 @@ static int aegraph_optimize_region(AirFunction *f,
             (size_t)(b->end - win_hi) * sizeof *f->v);
     b->end -= saved;
   }
-  for (unsigned gid = win_hi - saved; gid < b->end; gid++)
-    eg_remap_value_ops(f, &f->v[gid], win_lo, win_hi, saved, orig_to_out);
+  for (unsigned i = 0; i < n; i++)
+    if (orig_to_out[i] != SCHED_NONE) orig_to_out[i] += win_lo;
+  sched_remap_operands(f, win_hi - saved, b->end, win_lo, win_hi, saved, orig_to_out);
   if (air_exit_has_value(b->exit))
-    b->result = eg_remap_idx(b->result, win_lo, win_hi, saved, orig_to_out);
+    b->result = sched_remap_id(b->result, win_lo, win_hi, saved, orig_to_out);
 
   *saved_out = saved;
   if (stats) {
@@ -2656,36 +2625,10 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
       if (stats) stats->blocks_reordered++;
       /* AirSwitch/AirSwitchCase and AirRawAsm carry no AirValue indices
        * (and air_can_schedule bypasses f->nasms != 0). */
-      for (unsigned i = 0; i < len; i++) {
-        AirValue v = tmp_v[i];
-        if (v.op == AIR_CALL) {
-          /* air_arity(AIR_CALL) == 0; AirCall tracks callee, args, and
-           * vargc_val, so v.a is remapped exclusively here when !is_short. */
-          if ((unsigned)v.aux < f->ncalls) {
-            AirCall *c = &f->calls[v.aux];
-            if (!c->is_short)
-              v.a = remap_in_range(v.a, b->start, b->end, old_to_new);
-            if (c->arg_start <= f->ncall_args &&
-                c->nargs <= f->ncall_args - c->arg_start) {
-              for (unsigned j = 0; j < c->nargs; j++) {
-                unsigned orig = f->call_args[c->arg_start + j].val;
-                f->call_args[c->arg_start + j].val =
-                    remap_in_range(orig, b->start, b->end, old_to_new);
-              }
-            }
-            if (c->has_vargc_val)
-              c->vargc_val = remap_in_range(c->vargc_val, b->start, b->end, old_to_new);
-          }
-        } else {
-          int arity = air_arity(v.op);
-          if (arity >= 1) v.a = remap_in_range(v.a, b->start, b->end, old_to_new);
-          if (arity >= 2) v.b = remap_in_range(v.b, b->start, b->end, old_to_new);
-          if (arity == 3) v.c = remap_in_range(v.c, b->start, b->end, old_to_new);
-        }
-        f->v[b->start + i] = v;
-      }
+      memcpy(f->v + b->start, tmp_v, len * sizeof *tmp_v);
+      sched_remap_operands(f, b->start, b->end, b->start, b->end, 0, old_to_new);
       if (air_exit_has_value(b->exit))
-        b->result = remap_in_range(b->result, b->start, b->end, old_to_new);
+        b->result = sched_remap_id(b->result, b->start, b->end, 0, old_to_new);
       if (alloc && alloc->last)
         air_liveness_block(f, alloc, b);
     }
