@@ -323,6 +323,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_overflow COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/overflow_native.py"
         --cc "${CMAKE_CURRENT_BINARY_DIR}/aircc" --gcc "${AIR_C23_GCC_REFERENCE}" --random 16)
+      add_test(NAME air_c23_native_inline COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_inline.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc")
       add_test(NAME air_c23_native_gnu_inline_immediate COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-inline-immediate/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")

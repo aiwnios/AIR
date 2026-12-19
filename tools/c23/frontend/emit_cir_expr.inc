@@ -442,6 +442,13 @@ static CV cexpr(CL *c,const Expr *e){
   case X_STRING:return cstring(c,e);
   case X_VAR:case X_DEREF:case X_FIELD:case X_INDEX:case X_INIT_LIST:
     if(e->kind==X_VAR&&e->var==c->unroll_index)return cint(c,t,(uint64_t)c->unroll_value,l);
+    if(e->kind==X_VAR&&e->var->local&&c->inline_active){
+      CHome *h=cfind_home(c,e->var);
+      if(h&&h->value_only){
+        if(!h->value)fe_error(l,"internal: use before inline value initialization");
+        return h->value;
+      }
+    }
     if(e->kind==X_VAR && e->var->kind==V_GLOBAL_RSP){
       /* Snapshot the actual physical stack pointer, with AIR's stack
          scheduling barrier; it is not the address of a synthetic object. */

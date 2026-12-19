@@ -198,6 +198,7 @@ typedef struct {
   Strs file_asm; /* source-authored GNU assembler blocks in lexical order */
   bool prune_orphan_statics;
   bool optimize_switches;
+  bool inline_small; /* bounded same-TU static C helpers */
   bool unroll_loops,peel_loops,trace_tails; /* enable bounded exact-trip C loop expansion */
   bool kernel_image; /* non-PIC, statically bound kernel definitions */
   bool conserve_stack; /* use ABI-owned parameter homes rather than duplicate */

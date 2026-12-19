@@ -367,6 +367,8 @@ static void parse(Options *o, const Args *a) {
             o->sibling_calls=eq(s,"-foptimize-sibling-calls")?1:-1;
         else if (eq(s,"-funroll-loops") || eq(s,"-fno-unroll-loops"))
             o->unroll_loops=eq(s,"-funroll-loops");
+        else if (eq(s,"-finline-small-functions") || eq(s,"-fno-inline-small-functions") || eq(s,"-fno-inline"))
+            push(&o->frontend,s);
         else if (among(s,opt_levels)) {
             o->optimize=eq(s,"-O2") || eq(s,"-O3");
             o->basic_opt=eq(s,"-O") || eq(s,"-O1");
