@@ -383,27 +383,68 @@ enum {
   AE_NONE = 0xffffu
 };
 
+/* Interning and rewrite probes gather children by node ID. Keep those
+ * fields in an eight-byte row; source locations and large constants are
+ * separate, as source is only read at extraction and immediates are conditional. */
+enum { AE_OP_MASK = 0x7f, AE_OPAQUE = 0x80, AE_EXT = AIR_MAX_VALUES };
+_Static_assert(AIR_OP_COUNT <= AE_OP_MASK + 1, "AEGraph opcode tag overflow");
+_Static_assert(AIR_TYPE_COUNT <= 16, "AEGraph node type overflow");
+_Static_assert(AIR_CC_UGE < 16, "AEGraph comparison aux overflow");
+
 typedef struct {
-  AirOp op;
-  AirType type;
-  uint16_t a, b, c;     /* child AeNode IDs (AE_NONE if unused) */
-  int aux;
-  uint64_t imm;
-  int line;
-  unsigned debug_location;
-  uint32_t ext_gid;     /* global f->v index when is_ext == 1 */
-  uint16_t orig_local;  /* local index in [0, n) if opaque, else AE_NONE */
-  uint8_t is_opaque;
-  uint8_t is_ext;
-  uint8_t is_const;
-  uint64_t const_val;
+  uint16_t a, b, c;
+  uint8_t op_tag;         /* opcode and opaque flag */
+  uint8_t type_aux;       /* low: type; high: pure aux (or 0 if opaque) */
 } AeNode;
+_Static_assert(sizeof(AeNode) == 8, "AEGraph node rows must remain dense");
+
+typedef struct {
+  uint64_t imm;
+  union {
+    struct { int line; unsigned debug_location; } code;
+    unsigned ref;        /* opaque local ID, or AE_EXT | external value ID */
+  } loc;
+} AePayload;
 
 typedef struct {
   AeNode nodes[AE_MAX_NODES];
+  AePayload payload[AE_MAX_NODES];
   uint16_t nnodes;
   uint16_t ht[AE_HT_SIZE];
 } AeGraph;
+
+static inline const AeNode *ae_node(const AeGraph *ae, uint16_t id) {
+  return &ae->nodes[id];
+}
+
+static inline const AePayload *ae_payload(const AeGraph *ae, uint16_t id) {
+  return &ae->payload[id];
+}
+
+static inline uint64_t ae_imm(const AeGraph *ae, uint16_t id) {
+  return ae_payload(ae, id)->imm;
+}
+
+static inline AirOp ae_op(const AeNode *n) { return (AirOp)(n->op_tag & AE_OP_MASK); }
+static inline AirType ae_type(const AeNode *n) { return (AirType)(n->type_aux & 15u); }
+static inline int ae_aux(const AeNode *n) { return n->type_aux >> 4; }
+static inline int ae_is_opaque(const AeNode *n) { return n->op_tag & AE_OPAQUE; }
+static inline int ae_is_const(const AeNode *n) { return n->op_tag == AIR_IMM; }
+
+static inline void ae_store_pure(AeGraph *ae, uint16_t id, AirOp op, AirType ty,
+                                  uint16_t a, uint16_t b, uint16_t c, int aux,
+                                  uint64_t imm, int line, unsigned debug_location) {
+  /* Pure aux is 0 for arithmetic, 1/2/4 for extends, or an AIR_ICMP code. */
+  ae->nodes[id] = (AeNode){a, b, c, (uint8_t)op, (uint8_t)(ty | (unsigned)aux << 4)};
+  ae->payload[id] = (AePayload){.imm = imm, .loc.code = {line, debug_location}};
+}
+
+static inline void ae_store_opaque(AeGraph *ae, uint16_t id,
+                                    const AirValue *v, unsigned ref) {
+  ae->nodes[id] = (AeNode){AE_NONE, AE_NONE, AE_NONE,
+                           (uint8_t)(v->op | AE_OPAQUE), (uint8_t)v->type};
+  ae->payload[id].loc.ref = ref;
+}
 
 static inline unsigned ae_type_width(AirType t) {
   switch (t) {
@@ -478,9 +519,9 @@ static int ae_is_pure_rewritable(const AirValue *v) {
 
 static inline uint32_t ae_child_key(const AeGraph *ae, uint16_t id) {
   if (id == AE_NONE) return 0xdeadbeefU;
-  const AeNode *n = &ae->nodes[id];
-  if (n->is_const) {
-    uint64_t x = n->const_val ^ ((uint64_t)n->type * 0x9e3779b97f4a7c15ULL);
+  const AeNode *n = ae_node(ae, id);
+  if (ae_is_const(n)) {
+    uint64_t x = ae_imm(ae, id) ^ ((uint64_t)ae_type(n) * 0x9e3779b97f4a7c15ULL);
     return (uint32_t)(x ^ (x >> 32)) | 0x80000000U;
   }
   return (uint32_t)id;
@@ -489,9 +530,9 @@ static inline uint32_t ae_child_key(const AeGraph *ae, uint16_t id) {
 static inline int ae_child_eq(const AeGraph *ae, uint16_t x, uint16_t y) {
   if (x == y) return 1;
   if (x == AE_NONE || y == AE_NONE) return 0;
-  const AeNode *nx = &ae->nodes[x], *ny = &ae->nodes[y];
-  return nx->is_const && ny->is_const &&
-         nx->type == ny->type && nx->const_val == ny->const_val;
+  const AeNode *nx = ae_node(ae, x), *ny = ae_node(ae, y);
+  return ae_is_const(nx) && ae_is_const(ny) &&
+         ae_type(nx) == ae_type(ny) && ae_imm(ae, x) == ae_imm(ae, y);
 }
 
 static uint32_t ae_hash(const AeGraph *ae, AirOp op, AirType type,
@@ -509,12 +550,7 @@ static uint32_t ae_hash(const AeGraph *ae, AirOp op, AirType type,
 static uint16_t ae_make_const(AeGraph *ae, AirType type, uint64_t val, int line) {
   if (ae->nnodes >= AE_MAX_NODES) return AE_NONE;
   uint16_t id = ae->nnodes++;
-  ae->nodes[id] = (AeNode){
-    .op = AIR_IMM, .type = type, .a = AE_NONE, .b = AE_NONE, .c = AE_NONE,
-    .aux = 0, .imm = val, .line = line, .debug_location = 0,
-    .ext_gid = 0, .orig_local = AE_NONE,
-    .is_opaque = 0, .is_ext = 0, .is_const = 1, .const_val = val
-  };
+  ae_store_pure(ae, id, AIR_IMM, type, AE_NONE, AE_NONE, AE_NONE, 0, val, line, 0);
   return id;
 }
 
@@ -526,16 +562,12 @@ static uint16_t ae_intern(AeGraph *ae, AirOp op, AirType type,
   if (op == AIR_IMM && aux == 0) {
     if (ae->nnodes >= AE_MAX_NODES) return AE_NONE;
     uint16_t id = ae->nnodes++;
-    ae->nodes[id] = (AeNode){
-      .op = AIR_IMM, .type = type, .a = AE_NONE, .b = AE_NONE, .c = AE_NONE,
-      .aux = 0, .imm = imm, .line = line, .debug_location = debug_location,
-      .ext_gid = 0, .orig_local = AE_NONE,
-      .is_opaque = 0, .is_ext = 0, .is_const = 1, .const_val = imm
-    };
+    ae_store_pure(ae, id, AIR_IMM, type, AE_NONE, AE_NONE, AE_NONE,
+                  0, imm, line, debug_location);
     return id;
   }
   if (ae_is_comm(op, aux) && a != AE_NONE && b != AE_NONE) {
-    int ac = ae->nodes[a].is_const, bc = ae->nodes[b].is_const;
+    int ac = ae_is_const(ae_node(ae, a)), bc = ae_is_const(ae_node(ae, b));
     if ((ac && !bc) || (ac == bc && a > b)) {
       uint16_t t = a; a = b; b = t;
     }
@@ -544,9 +576,9 @@ static uint16_t ae_intern(AeGraph *ae, AirOp op, AirType type,
   for (unsigned probe = 0; probe < AE_HT_SIZE; probe++) {
     uint16_t idx = ae->ht[slot];
     if (idx == AE_NONE) break;
-    const AeNode *n = &ae->nodes[idx];
-    if (!n->is_opaque && !n->is_const && n->op == op && n->type == type &&
-        n->aux == aux && n->imm == imm &&
+    const AeNode *n = ae_node(ae, idx);
+    if (!ae_is_opaque(n) && !ae_is_const(n) && ae_op(n) == op && ae_type(n) == type &&
+        ae_aux(n) == aux && ae_imm(ae, idx) == imm &&
         ae_child_eq(ae, n->a, a) && ae_child_eq(ae, n->b, b) &&
         ae_child_eq(ae, n->c, c)) {
       if (gvn_hit) *gvn_hit = 1;
@@ -556,12 +588,7 @@ static uint16_t ae_intern(AeGraph *ae, AirOp op, AirType type,
   }
   if (ae->nnodes >= AE_MAX_NODES) return AE_NONE;
   uint16_t id = ae->nnodes++;
-  ae->nodes[id] = (AeNode){
-    .op = op, .type = type, .a = a, .b = b, .c = c,
-    .aux = aux, .imm = imm, .line = line, .debug_location = debug_location,
-    .ext_gid = 0, .orig_local = AE_NONE,
-    .is_opaque = 0, .is_ext = 0, .is_const = 0, .const_val = 0
-  };
+  ae_store_pure(ae, id, op, type, a, b, c, aux, imm, line, debug_location);
   ae->ht[slot] = id;
   return id;
 }
@@ -628,8 +655,8 @@ static int ae_fold_icmp_typed(AirCc cc, AirType src_ty, uint64_t av, uint64_t bv
 }
 
 static inline int ae_is_boolean_node(const AeNode *n) {
-  return n->op == AIR_ICMP || n->op == AIR_FCMP || n->op == AIR_ZERO ||
-         n->type == AIR_BOOL;
+  return ae_op(n) == AIR_ICMP || ae_op(n) == AIR_FCMP || ae_op(n) == AIR_ZERO ||
+         ae_type(n) == AIR_BOOL;
 }
 
 static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
@@ -646,7 +673,7 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
                      debug_location, NULL);
 
   if (op == AIR_COPY) {
-    if (ca != AE_NONE && ae_type_width(ae->nodes[ca].type) == w) {
+    if (ca != AE_NONE && ae_type_width(ae_type(ae_node(ae, ca))) == w) {
       (*rewrites)++;
       return ca;
     }
@@ -659,50 +686,50 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
 
   /* Unary rules */
   if (cb == AE_NONE && cc == AE_NONE) {
-    const AeNode *na = &ae->nodes[ca];
-    if (na->is_const) {
+    const AeNode *na = ae_node(ae, ca);
+    if (ae_is_const(na)) {
       uint64_t folded = 0;
       if (op == AIR_NEG || op == AIR_BNOT) {
-        if (w == 64u && air_fold_un(op, 0, na->const_val, &folded)) {
+        if (w == 64u && air_fold_un(op, 0, ae_imm(ae, ca), &folded)) {
           (*rewrites)++;
           return ae_make_const(ae, ty, folded, line);
         }
-        if (w == 32u && ae_fits_i32_u32(ty, na->const_val)) {
-          uint32_t u = (uint32_t)na->const_val;
+        if (w == 32u && ae_fits_i32_u32(ty, ae_imm(ae, ca))) {
+          uint32_t u = (uint32_t)ae_imm(ae, ca);
           uint64_t r = op == AIR_NEG ? (uint32_t)(0u - u) : (uint32_t)(~u);
           if (ty == AIR_I32 && (r & 0x80000000ULL)) r |= ~0xffffffffULL;
           (*rewrites)++;
           return ae_make_const(ae, ty, r, line);
         }
       } else if (op == AIR_ZERO) {
-        unsigned sw = ae_type_width(na->type);
-        if (sw == 64u || (sw == 32u && ae_fits_i32_u32(na->type, na->const_val))) {
-          uint64_t v_masked = na->const_val & ae_width_mask(sw);
+        unsigned sw = ae_type_width(ae_type(na));
+        if (sw == 64u || (sw == 32u && ae_fits_i32_u32(ae_type(na), ae_imm(ae, ca)))) {
+          uint64_t v_masked = ae_imm(ae, ca) & ae_width_mask(sw);
           (*rewrites)++;
           return ae_make_const(ae, ty, v_masked == 0 ? 1ULL : 0ULL, line);
         }
       } else if ((op == AIR_SEXT || op == AIR_ZEXT) && w == 64u &&
-                 air_fold_un(op, aux, na->const_val, &folded)) {
+                 air_fold_un(op, aux, ae_imm(ae, ca), &folded)) {
         (*rewrites)++;
         return ae_make_const(ae, ty, folded, line);
       }
     }
-    if ((op == AIR_NEG || op == AIR_BNOT) && !na->is_opaque && na->op == op &&
-        na->type == ty && na->a != AE_NONE &&
-        ae_type_width(ae->nodes[na->a].type) == w) {
+    if ((op == AIR_NEG || op == AIR_BNOT) && !ae_is_opaque(na) && ae_op(na) == op &&
+        ae_type(na) == ty && na->a != AE_NONE &&
+        ae_type_width(ae_type(ae_node(ae, na->a))) == w) {
       (*rewrites)++;
       return na->a;
     }
-    if ((op == AIR_SEXT || op == AIR_ZEXT) && !na->is_opaque && na->type == ty) {
-      if (na->op == op && na->a != AE_NONE) {
+    if ((op == AIR_SEXT || op == AIR_ZEXT) && !ae_is_opaque(na) && ae_type(na) == ty) {
+      if (ae_op(na) == op && na->a != AE_NONE) {
         (*rewrites)++;
         /* An equal or wider outer extension keeps the bits of the inner
          * result. A narrower one must instead extend the original low bits. */
-        if (aux >= na->aux) return ca;
+        if (aux >= ae_aux(na)) return ca;
         return ae_simplify_and_intern(ae, op, ty, na->a, AE_NONE, AE_NONE,
                                       aux, 0, line, debug_location, t, rewrites);
       }
-      if (op == AIR_SEXT && na->op == AIR_ZEXT && na->aux < aux &&
+      if (op == AIR_SEXT && ae_op(na) == AIR_ZEXT && ae_aux(na) < aux &&
           na->a != AE_NONE) {
         (*rewrites)++;
         return ca;
@@ -721,27 +748,27 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
 
   /* Ternary SELECT rules */
   if (op == AIR_SELECT) {
-    const AeNode *nc = &ae->nodes[ca];
-    const AeNode *nt = &ae->nodes[cb];
-    const AeNode *nf = &ae->nodes[cc];
-    if (nc->is_const) {
-      uint16_t picked = nc->const_val ? cb : cc;
-      if (ae_type_width(ae->nodes[picked].type) == w) {
+    const AeNode *nc = ae_node(ae, ca);
+    const AeNode *nt = ae_node(ae, cb);
+    const AeNode *nf = ae_node(ae, cc);
+    if (ae_is_const(nc)) {
+      uint16_t picked = ae_imm(ae, ca) ? cb : cc;
+      if (ae_type_width(ae_type(ae_node(ae, picked))) == w) {
         (*rewrites)++;
         return picked;
       }
     }
-    if (ae_child_eq(ae, cb, cc) && ae_type_width(nt->type) == w) {
+    if (ae_child_eq(ae, cb, cc) && ae_type_width(ae_type(nt)) == w) {
       (*rewrites)++;
       return cb;
     }
-    if (nt->is_const && nf->is_const && nt->const_val == 1ULL &&
-        nf->const_val == 0ULL && ae_is_boolean_node(nc) && nc->type == ty) {
+    if (ae_is_const(nt) && ae_is_const(nf) && ae_imm(ae, cb) == 1ULL &&
+        ae_imm(ae, cc) == 0ULL && ae_is_boolean_node(nc) && ae_type(nc) == ty) {
       (*rewrites)++;
       return ca;
     }
-    if (!nc->is_opaque && nc->op == AIR_ZERO && nc->a != AE_NONE &&
-        ae_type_width(ae->nodes[nc->a].type) == ae_type_width(nc->type)) {
+    if (!ae_is_opaque(nc) && ae_op(nc) == AIR_ZERO && nc->a != AE_NONE &&
+        ae_type_width(ae_type(ae_node(ae, nc->a))) == ae_type_width(ae_type(nc))) {
       (*rewrites)++;
       return ae_simplify_and_intern(ae, AIR_SELECT, ty, nc->a, cc, cb, 0, 0,
                                     line, debug_location, t, rewrites);
@@ -754,21 +781,21 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
   }
 
   /* Binary rules */
-  const AeNode *na = &ae->nodes[ca], *nb = &ae->nodes[cb];
-  unsigned aw = ae_type_width(na->type), bw = ae_type_width(nb->type);
+  const AeNode *na = ae_node(ae, ca), *nb = ae_node(ae, cb);
+  unsigned aw = ae_type_width(ae_type(na)), bw = ae_type_width(ae_type(nb));
 
   /* Both constant */
-  if (na->is_const && nb->is_const) {
+  if (ae_is_const(na) && ae_is_const(nb)) {
     uint64_t folded = 0;
     if (op == AIR_ICMP) {
-      if (na->type == nb->type &&
-          ae_fold_icmp_typed((AirCc)aux, na->type, na->const_val, nb->const_val,
+      if (ae_type(na) == ae_type(nb) &&
+          ae_fold_icmp_typed((AirCc)aux, ae_type(na), ae_imm(ae, ca), ae_imm(ae, cb),
                              &folded)) {
         (*rewrites)++;
         return ae_make_const(ae, ty, folded, line);
       }
     } else if (aw == w && bw == w &&
-               ae_fold_bin_typed(op, ty, na->const_val, nb->const_val, &folded)) {
+               ae_fold_bin_typed(op, ty, ae_imm(ae, ca), ae_imm(ae, cb), &folded)) {
       (*rewrites)++;
       return ae_make_const(ae, ty, folded, line);
     }
@@ -795,20 +822,20 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
   }
 
   /* Canonicalize commutative constant to RHS (and ICMP constant LHS -> swap). */
-  if (op == AIR_ICMP && na->is_const && !nb->is_const) {
+  if (op == AIR_ICMP && ae_is_const(na) && !ae_is_const(nb)) {
     uint16_t tmp = ca; ca = cb; cb = tmp;
-    na = &ae->nodes[ca]; nb = &ae->nodes[cb];
-    aw = ae_type_width(na->type); bw = ae_type_width(nb->type);
+    na = ae_node(ae, ca); nb = ae_node(ae, cb);
+    aw = ae_type_width(ae_type(na)); bw = ae_type_width(ae_type(nb));
     aux = (int)ae_swap_icmp((AirCc)aux);
-  } else if (ae_is_comm(op, aux) && na->is_const && !nb->is_const) {
+  } else if (ae_is_comm(op, aux) && ae_is_const(na) && !ae_is_const(nb)) {
     uint16_t tmp = ca; ca = cb; cb = tmp;
-    na = &ae->nodes[ca]; nb = &ae->nodes[cb];
-    aw = ae_type_width(na->type); bw = ae_type_width(nb->type);
+    na = ae_node(ae, ca); nb = ae_node(ae, cb);
+    aw = ae_type_width(ae_type(na)); bw = ae_type_width(ae_type(nb));
   }
 
   /* LHS constant for non-commutative ops */
-  if (na->is_const && !nb->is_const && bw == w) {
-    uint64_t cv = na->const_val & mask;
+  if (ae_is_const(na) && !ae_is_const(nb) && bw == w) {
+    uint64_t cv = ae_imm(ae, ca) & mask;
     if (cv == 0 && (op == AIR_SHL || op == AIR_SHR || op == AIR_SAR)) {
       (*rewrites)++;
       return ae_make_const(ae, ty, 0, line);
@@ -821,20 +848,20 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
   }
 
   /* RHS constant identities, annihilators, strength reduction, and reassociation */
-  if (nb->is_const && aw == w) {
-    uint64_t cv = nb->const_val & mask;
+  if (ae_is_const(nb) && aw == w) {
+    uint64_t cv = ae_imm(ae, cb) & mask;
     if (op == AIR_ICMP) {
-      if (cv == 0 && ae_is_boolean_node(na) && na->type == ty) {
+      if (cv == 0 && ae_is_boolean_node(na) && ae_type(na) == ty) {
         if ((AirCc)aux == AIR_CC_NE) {
           (*rewrites)++;
           return ca;
         }
-        if ((AirCc)aux == AIR_CC_EQ && !na->is_opaque && na->op == AIR_ICMP &&
+        if ((AirCc)aux == AIR_CC_EQ && !ae_is_opaque(na) && ae_op(na) == AIR_ICMP &&
             na->a != AE_NONE && na->b != AE_NONE) {
           (*rewrites)++;
           return ae_simplify_and_intern(
               ae, AIR_ICMP, ty, na->a, na->b, AE_NONE,
-              (int)air_invert_icmp((AirCc)na->aux), 0, line, debug_location,
+              (int)air_invert_icmp((AirCc)ae_aux(na)), 0, line, debug_location,
               t, rewrites);
         }
       }
@@ -892,13 +919,13 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
         }
       }
       /* O(1) associative constant reassociation: OP(OP(x, c1), c2) -> OP(x, c1 op c2). */
-      if (!na->is_opaque && na->type == ty && na->a != AE_NONE &&
-          na->b != AE_NONE && ae->nodes[na->b].is_const &&
-          ae_type_width(ae->nodes[na->a].type) == w) {
-        uint64_t c1 = ae->nodes[na->b].const_val;
-        if (ae_is_assoc(op) && na->op == op) {
+      if (!ae_is_opaque(na) && ae_type(na) == ty && na->a != AE_NONE &&
+          na->b != AE_NONE && ae_is_const(ae_node(ae, na->b)) &&
+          ae_type_width(ae_type(ae_node(ae, na->a))) == w) {
+        uint64_t c1 = ae_imm(ae, na->b);
+        if (ae_is_assoc(op) && ae_op(na) == op) {
           uint64_t folded = 0;
-          if (ae_fold_bin_typed(op, ty, c1, nb->const_val, &folded)) {
+          if (ae_fold_bin_typed(op, ty, c1, ae_imm(ae, cb), &folded)) {
             uint16_t kc = ae_make_const(ae, ty, folded, line);
             if (kc != AE_NONE) {
               (*rewrites)++;
@@ -907,13 +934,13 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
                                             rewrites);
             }
           }
-        } else if ((op == AIR_ADD && na->op == AIR_SUB) ||
-                   (op == AIR_SUB && (na->op == AIR_ADD || na->op == AIR_SUB))) {
+        } else if ((op == AIR_ADD && ae_op(na) == AIR_SUB) ||
+                   (op == AIR_SUB && (ae_op(na) == AIR_ADD || ae_op(na) == AIR_SUB))) {
           /* AIR integer offsets are bit patterns, including the sign bit alone.
            * Do both operations modulo 2^64 before truncating to the AIR width. */
-          uint64_t delta = na->op == AIR_SUB ? UINT64_C(0) - c1 : c1;
-          uint64_t sum = (op == AIR_SUB ? delta - nb->const_val
-                                        : delta + nb->const_val) & mask;
+          uint64_t delta = ae_op(na) == AIR_SUB ? UINT64_C(0) - c1 : c1;
+          uint64_t sum = (op == AIR_SUB ? delta - ae_imm(ae, cb)
+                                        : delta + ae_imm(ae, cb)) & mask;
           if (ty == AIR_I32 && (sum & 0x80000000ULL)) sum |= ~0xffffffffULL;
           uint16_t kc = ae_make_const(ae, ty, sum, line);
           if (kc != AE_NONE) {
@@ -922,9 +949,9 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
                                           0, 0, line, debug_location, t,
                                           rewrites);
           }
-        } else if ((op == AIR_SHL || op == AIR_SHR) && na->op == op &&
-                   c1 < w && (nb->const_val & mask) < w) {
-          uint64_t tot = c1 + (nb->const_val & mask);
+        } else if ((op == AIR_SHL || op == AIR_SHR) && ae_op(na) == op &&
+                   c1 < w && (ae_imm(ae, cb) & mask) < w) {
+          uint64_t tot = c1 + (ae_imm(ae, cb) & mask);
           if (tot >= w) {
             (*rewrites)++;
             return ae_make_const(ae, ty, 0, line);
@@ -942,19 +969,19 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
   }
 
   /* O(1) distributive factoring: (a << k) + (b << k) -> (a + b) << k */
-  if (op == AIR_ADD && !na->is_opaque && !nb->is_opaque &&
-      na->op == AIR_SHL && nb->op == AIR_SHL &&
-      na->type == ty && nb->type == ty &&
+  if (op == AIR_ADD && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_SHL && ae_op(nb) == AIR_SHL &&
+      ae_type(na) == ty && ae_type(nb) == ty &&
       na->b != AE_NONE && nb->b != AE_NONE &&
-      ae->nodes[na->b].is_const && ae->nodes[nb->b].is_const &&
-      ae->nodes[na->b].const_val == ae->nodes[nb->b].const_val &&
-      ae_type_width(ae->nodes[na->a].type) == w &&
-      ae_type_width(ae->nodes[nb->a].type) == w) {
+      ae_is_const(ae_node(ae, na->b)) && ae_is_const(ae_node(ae, nb->b)) &&
+      ae_imm(ae, na->b) == ae_imm(ae, nb->b) &&
+      ae_type_width(ae_type(ae_node(ae, na->a))) == w &&
+      ae_type_width(ae_type(ae_node(ae, nb->a))) == w) {
     uint16_t sum = ae_simplify_and_intern(ae, AIR_ADD, ty, na->a, nb->a,
                                           AE_NONE, 0, 0, line, debug_location,
                                           t, rewrites);
     if (sum != AE_NONE) {
-      uint16_t kc = ae_make_const(ae, ty, ae->nodes[na->b].const_val, line);
+      uint16_t kc = ae_make_const(ae, ty, ae_imm(ae, na->b), line);
       if (kc != AE_NONE) {
         (*rewrites)++;
         return ae_simplify_and_intern(ae, AIR_SHL, ty, sum, kc, AE_NONE,
@@ -984,24 +1011,21 @@ static unsigned ae_emit_node(const AeGraph *ae, uint16_t id, unsigned win_lo,
     ctx->failed = 1;
     return 0;
   }
-  const AeNode *n = &ae->nodes[id];
-  if (n->is_ext) {
-    return n->ext_gid;
-  }
-  if (n->is_opaque) {
-    if (n->orig_local != AE_NONE && orig_to_out[n->orig_local] != SCHED_NONE) {
-      return win_lo + orig_to_out[n->orig_local];
-    }
+  const AeNode *n = ae_node(ae, id);
+  if (ae_is_opaque(n)) {
+    unsigned ref = ae_payload(ae, id)->loc.ref;
+    if (ref & AE_EXT) return ref & ~AE_EXT;
+    if (orig_to_out[ref] != SCHED_NONE) return win_lo + orig_to_out[ref];
     ctx->failed = 1;
     return 0;
   }
   /* Rematerialize AIR_IMM locally (unless emitted very recently or tight on space)
    * so constant live ranges stay short and never force extra spills. */
-  if (n->is_const && ctx->node_to_out[id] != AE_NONE) {
+  if (ae_is_const(n) && ctx->node_to_out[id] != AE_NONE) {
     unsigned prev_pos = ctx->node_to_out[id];
     if (ctx->nout - prev_pos <= 6u || ctx->nout + 2u >= ctx->cap)
       return win_lo + prev_pos;
-  } else if (!n->is_const && ctx->node_to_out[id] != AE_NONE) {
+  } else if (!ae_is_const(n) && ctx->node_to_out[id] != AE_NONE) {
     return win_lo + ctx->node_to_out[id];
   }
   if (ctx->visiting[id]) {
@@ -1021,14 +1045,15 @@ static unsigned ae_emit_node(const AeGraph *ae, uint16_t id, unsigned win_lo,
   }
 
   unsigned idx = ctx->nout++;
-  int ar = air_arity(n->op);
+  int ar = air_arity(ae_op(n));
+  const AePayload *p = ae_payload(ae, id);
   ctx->out_v[idx] = (AirValue){
-    .op = n->op, .type = n->type,
+    .op = ae_op(n), .type = ae_type(n),
     .a = ar >= 1 ? ea : 0,
     .b = ar >= 2 ? eb : 0,
     .c = ar >= 3 ? ec : 0,
-    .aux = n->aux, .imm = n->imm, .line = n->line,
-    .debug_location = n->debug_location
+    .aux = ae_aux(n), .imm = p->imm, .line = p->loc.code.line,
+    .debug_location = p->loc.code.debug_location
   };
   ctx->node_to_out[id] = (uint16_t)idx;
   ctx->visiting[id] = 0;
@@ -1141,14 +1166,7 @@ static uint16_t ae_resolve_operand(AeGraph *ae, const AirFunction *f,
   }
   if (ae->nnodes >= AE_MAX_NODES || *next >= 128u) return AE_NONE;
   uint16_t id = ae->nnodes++;
-  const AirValue *ov = &f->v[op_gid];
-  ae->nodes[id] = (AeNode){
-    .op = ov->op, .type = ov->type, .a = AE_NONE, .b = AE_NONE, .c = AE_NONE,
-    .aux = ov->aux, .imm = ov->imm, .line = ov->line,
-    .debug_location = ov->debug_location,
-    .ext_gid = op_gid, .orig_local = AE_NONE,
-    .is_opaque = 1, .is_ext = 1, .is_const = 0, .const_val = 0
-  };
+  ae_store_opaque(ae, id, &f->v[op_gid], op_gid | AE_EXT);
   ext_gids[*next] = op_gid;
   ext_nodes[*next] = id;
   (*next)++;
@@ -1237,13 +1255,7 @@ static int aegraph_optimize_region(AirFunction *f,
     } else {
       if (ae->nnodes >= AE_MAX_NODES) return 0;
       uint16_t id = ae->nnodes++;
-      ae->nodes[id] = (AeNode){
-        .op = v->op, .type = v->type, .a = AE_NONE, .b = AE_NONE, .c = AE_NONE,
-        .aux = v->aux, .imm = v->imm, .line = v->line,
-        .debug_location = v->debug_location,
-        .ext_gid = 0, .orig_local = (uint16_t)i,
-        .is_opaque = 1, .is_ext = 0, .is_const = 0, .const_val = 0
-      };
+      ae_store_opaque(ae, id, v, i);
       local_to_node[i] = id;
       is_opaque[i] = 1;
     }

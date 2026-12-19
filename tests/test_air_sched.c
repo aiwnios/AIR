@@ -905,6 +905,66 @@ static void test_egraph_slide_cold_shared_calls(void) {
   }
 }
 
+/* Packed fields must preserve the winning congruence node's compare kind,
+ * 64-bit literal and source metadata, not those of the duplicate use. */
+static void test_egraph_packed_metadata(void) {
+  AirValue v[] = {
+    {.op = AIR_ARG, .type = AIR_U64},
+    {.op = AIR_IMM, .type = AIR_U64, .imm = UINT64_C(0xfedcba9876543210),
+     .line = 31, .debug_location = 0x1234},
+    {.op = AIR_ICMP, .type = AIR_BOOL, .a = 0, .b = 1, .aux = AIR_CC_UGE,
+     .line = 32, .debug_location = 0x2345},
+    {.op = AIR_ICMP, .type = AIR_BOOL, .a = 0, .b = 1, .aux = AIR_CC_UGE,
+     .line = 92, .debug_location = 0x9234},
+  };
+  uint8_t pf = 0;
+  AirBlock b = {.end = AIR_ARRAY_COUNT(v), .exit = AIR_RET, .result = 3};
+  AirFunction f = {
+    .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+    .block = &b, .nb = 1, .bcap = 1, .param_f64 = &pf, .argc = 1, .is_aot = 1,
+  };
+  AirSchedStats st;
+  assert(air_valid(&f));
+  assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, &st));
+  assert(air_valid(&f) && f.nv == 3 && st.egraph_nodes_saved == 1);
+  const AirValue *cmp = &v[b.result];
+  assert(cmp->op == AIR_ICMP && cmp->type == AIR_BOOL && cmp->aux == AIR_CC_UGE);
+  assert(cmp->line == 32 && cmp->debug_location == 0x2345);
+  const AirValue *literal = &v[cmp->b];
+  assert(literal->op == AIR_IMM && literal->type == AIR_U64);
+  assert(literal->imm == UINT64_C(0xfedcba9876543210));
+  assert(literal->line == 31 && literal->debug_location == 0x1234);
+}
+
+/* An immediate outside of the window is an opaque reference, not a local
+ * folding constant. Keep the two original SSA operand identities intact. */
+static void test_egraph_external_immediate_tag(void) {
+  enum { W = 256, N = W + 4 };
+  AirValue v[N] = {
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 0},
+    {.op = AIR_ARG, .type = AIR_U64},
+  };
+  for (unsigned i = 2; i < W; i++) v[i].op = AIR_NOP;
+  v[W] = (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = 1, .b = 0};
+  for (unsigned i = W + 1; i < N; i++)
+    v[i] = (AirValue){.op = AIR_COPY, .type = AIR_U64, .a = i - 1};
+  uint8_t pf = 0;
+  AirBlock b = {.end = N, .exit = AIR_RET, .result = N - 1};
+  AirFunction f = {
+    .v = v, .nv = N, .vcap = N, .block = &b, .nb = 1, .bcap = 1,
+    .param_f64 = &pf, .argc = 1, .is_aot = 1,
+  };
+  AirSchedStats st;
+  assert(air_valid(&f));
+  assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, &st));
+  assert(air_valid(&f) && f.nv == W + 1 && st.egraph_nodes_saved == 3);
+  const AirValue *sum = &v[b.result];
+  assert(sum->op == AIR_ADD && sum->type == AIR_U64);
+  assert(sum->a < W && sum->b < W);
+  assert((v[sum->a].op == AIR_IMM && v[sum->b].op == AIR_ARG) ||
+         (v[sum->a].op == AIR_ARG && v[sum->b].op == AIR_IMM));
+}
+
 /* 12. Real NOP compaction across multi-block function:
  * Eliminated nodes shrink f->nv and block[0].end by exact egraph_nodes_saved,
  * shift block[1] cleanly, and leave zero AIR_NOP instructions. */
@@ -1701,6 +1761,8 @@ int main(void) {
   test_call_remap_and_gt32_args();
   test_trap_vs_nonframe_load_ordering();
   test_egraph_real_compaction_multiblock();
+  test_egraph_packed_metadata();
+  test_egraph_external_immediate_tag();
   test_egraph_slide_cold_shared_calls();
   test_egraph_shared_call_suffix();
   test_aux_guard_and_cyclic_acyclic_extraction();
