@@ -2,6 +2,7 @@
 typedef unsigned long usize;
 typedef unsigned int u32;
 typedef union { float fl; u32 bits; } F32;
+extern double air_frame_and_vars(double,double,double,double,usize);
 extern float air_math(float,float);
 extern float air_load_store(const float*,float*);
 #define FCMP_DECLS(S,T) \
@@ -40,6 +41,9 @@ static __attribute__((noinline)) float many(float a,float b,float c,float d,floa
                                            float f,float g,float h,float i,float j) {
   return a+b+c+d+e+f+g+h+i+j;
 }
+static unsigned remaining;
+static usize loop_callback(void) { return --remaining; }
+
 static u32 next(u32 *state) {
   *state^=*state<<13; *state^=*state>>17; *state^=*state<<5;
   return *state;
@@ -70,6 +74,8 @@ int test(void) {
   if (air_i32(2147483647,1)!=-2147483647-1 || air_u32(0x7fffffffu,2)!=0x80000001u) return 14;
   if (air_i8_ninth(1,2,3,4,5,6,7,8,-128)!=-128 || air_call_i8((usize)callback_i8,-100)!=-223)
     return 15;
+  remaining=3;
+  if (air_frame_and_vars(40.0,1.0,2.0,3.0,(usize)loop_callback)!=46.0 || remaining) return 17;
   u32 state=0x26ab5311u;
   for (unsigned i=0;i<10000;i++) {
     volatile float a=(float)(int)next(&state)*0.00006f;

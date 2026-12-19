@@ -94,6 +94,48 @@ AIR
     for i in 1 2 3 4 5 6 7 8 9 10; do printf '%s = arg f32 0 0 0 0 %s\n' "$i" "$i"; done
     printf '11 = call f32 0 0 0 0 0\nret 11\n'
 } > air_call_many.air
+# Hot loop: a promoted F64 frame word and three F64 AirVars are simultaneously live.
+# A call in the loop makes the variables eligible for callee-saved registers.
+cat > air_frame_and_vars.air <<'AIR'
+air 3
+fn f f64 f64 f64 f64 f64 u64
+frame 8 0 0
+slot f64
+slot f64
+slot f64
+slot u64
+slot f64
+call 0 0 0 0 0 0 0 -1 0 0
+block 0
+0 = arg f64 0 0 0 0 0
+1 = arg f64 0 0 0 0 1
+2 = arg f64 0 0 0 0 2
+3 = arg f64 0 0 0 0 3
+4 = arg u64 0 0 0 0 4
+5 = frame_addr u64 0 0 0 0 -8
+6 = store f64 5 0 0 40 0
+7 = vset f64 1 0 0 0 0
+8 = vset f64 2 0 0 0 1
+9 = vset f64 3 0 0 0 2
+10 = vset u64 4 0 0 0 3
+next
+block 1
+11 = vget u64 0 0 0 0 3
+12 = call u64 11 0 0 0 0
+13 = vget f64 0 0 0 0 0
+14 = vget f64 0 0 0 0 1
+15 = vget f64 0 0 0 0 2
+16 = fadd f64 13 14 0 0 0
+17 = fadd f64 16 15 0 0 0
+18 = vset f64 17 0 0 0 4
+jnz 12 1
+block 2
+19 = frame_addr u64 0 0 0 0 -8
+20 = load f64 19 0 0 40 0
+21 = vget f64 0 0 0 0 4
+22 = fadd f64 20 21 0 0 0
+ret 22
+AIR
 cat > air_to_int.air <<'AIR'
 air 3
 fn f i64 f32

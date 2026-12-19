@@ -483,7 +483,7 @@ static int risc_promote_vars(RiscLayout *l) {
 
     uint32_t frame_gpr_used = 0, frame_fpr_used = 0;
     for (unsigned i = 0; i < l->nframe_regs; i++) {
-      if (!l->s->rv && l->frame_regs[i].fp) frame_fpr_used |= 1u << l->frame_regs[i].reg;
+      if (l->frame_regs[i].fp) frame_fpr_used |= 1u << l->frame_regs[i].reg;
       else frame_gpr_used |= 1u << l->frame_regs[i].reg;
     }
     int leaf_free = (f->ncalls == 0 && !f->is_vararg && !f->npins);
@@ -517,8 +517,10 @@ static int risc_promote_vars(RiscLayout *l) {
         unsigned reg = rv_cs_g[i];
         if (!risc_pinned(f, reg) && !(frame_gpr_used & (1u << reg))) cs_gpr[ncs_gpr++] = reg;
       }
-      for (unsigned i = 0; i < sizeof rv_cs_f / sizeof *rv_cs_f; i++)
-        cs_fpr[ncs_fpr++] = rv_cs_f[i];
+      for (unsigned i = 0; i < sizeof rv_cs_f / sizeof *rv_cs_f; i++) {
+        unsigned reg = rv_cs_f[i];
+        if (!(frame_fpr_used & (1u << reg))) cs_fpr[ncs_fpr++] = reg;
+      }
     } else {
       /* x19..x27 (NEVER x28 TLS!); d8..d15. */
       for (unsigned reg = 19; reg <= 27; reg++) {
