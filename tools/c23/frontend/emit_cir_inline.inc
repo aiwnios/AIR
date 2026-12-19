@@ -366,12 +366,14 @@ static bool cinline_plan(const Expr *call,CInlinePlan *p){
 /* Ordinary C calls use a distinct admission path. The earlier GNU
  * inline-only/asm proof is also consulted by symbol liveness; it must not
  * assume that these budgeted call sites will all inline. */
-static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,CInlinePlan *p){
+static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callback,CInlinePlan *p){
   if(!fn||!fn->internal||!fn->body||fn==c->fn||fn->lexical_owner||fn->has_nested||
      fn->asm_name||fn->link_alias||fn->capture_count||cnoipa(fn)||cnoipa(c->fn)||
      (fn->attrs&&(fn->attrs->noinline||fn->attrs->returns_twice||fn->attrs->weak||
                   fn->attrs->section||fn->attrs->alias)))return false;
-  const bool forced=fn->attrs&&fn->attrs->always_inline;
+  /* A proven pointer call may inline a tiny helper. Reserve forced
+     expansion of larger bodies for source-level direct calls. */
+  const bool forced=!callback&&fn->attrs&&fn->attrs->always_inline;
   if(!forced&&!c->m->inline_small)return false;
   unsigned depth=0;
   for(const CInlineActive *a=c->inline_active;a;a=a->parent)
