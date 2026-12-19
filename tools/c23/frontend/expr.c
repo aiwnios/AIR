@@ -2873,6 +2873,10 @@ bool p_try_integer_truth(Expr *e,bool *out){
     FoldWord value;if(!bos_integer(e,&value))return false;
     *out=value!=0;return true;
 }
+bool p_try_integer_words(Expr *e,uint64_t *lo,uint64_t *hi){
+    FoldWord value;if(!bos_integer(e,&value))return false;
+    *lo=(uint64_t)value;*hi=(uint64_t)(value>>64);return true;
+}
 static Expr *zero(Type *t,SrcLoc at){
     if(t->kind==TY_COMPLEX)return complex_from_real(mk(X_FLOAT,t->base,at,NULL,NULL),t);
     if(aggregate(t)||t->kind==TY_ARRAY||t->kind==TY_VECTOR)return mk(X_INIT_LIST,t,at,NULL,NULL);

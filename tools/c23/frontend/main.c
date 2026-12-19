@@ -465,6 +465,9 @@ int main(int argc,char **argv) {
   if(debug)cir_options.debug_input=in;
   CirModule module={.prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
   module.lto=lto;
+  /* Native C emission is x86-64. Assembler preprocessing profiles have
+     already returned. Do not infer this from overridable source macros. */
+  if(opt_tier>=2&&!kernel&&!debug)module.constant_byte_order=CIR_BYTES_LITTLE;
   fe_lower_cir(&module,program);
   if(lto){
     cir_verify(&module);

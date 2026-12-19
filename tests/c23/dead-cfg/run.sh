@@ -98,3 +98,20 @@ int main(void){int a=5,b=1;return resident(&a,&b)!=35 || a!=6 || b!=2;}
 DRIVER
 "$ref" -no-pie "$tmp/forward-driver.c" "$tmp/forward.o" -o "$tmp/forward"
 "$tmp/forward"
+
+# Constant ?: must neither force a merge slot nor erase opaque assembler
+# in an unchosen GNU statement-expression; both arms are still type checked.
+for compiler in "$cc" "$ref"; do
+    "$compiler" -std=gnu11 -O2 "$base/constant-conditional.c" -o "$tmp/constant-conditional"
+    "$tmp/constant-conditional"
+done
+"$cc" -std=gnu11 -O2 -c "$base/constant-conditional.c" -o "$tmp/conditional.o"
+if nm -u "$tmp/conditional.o" | grep -qw unavailable; then exit 1; fi
+nm "$tmp/conditional.o" | grep -qw air_dead_arm_marker
+"$(dirname "$cc")/airc23-fe" -std=gnu11 -O2 --emit-cir "$base/constant-conditional.c" -o "$tmp/conditional.cir"
+sed -n '/^function @selected(/,/^}/p' "$tmp/conditional.cir" >"$tmp/conditional-body"
+grep -q 'call u32 @next' "$tmp/conditional-body"
+if grep -Eq 'local ptr|jump bb|branch ' "$tmp/conditional-body"; then exit 1; fi
+printf '%s\n' 'struct S {int a;}; int check(void){return 1?2:(struct S){3};}' >"$tmp/bad-conditional.c"
+if "$cc" -std=c23 -O2 -c "$tmp/bad-conditional.c" -o "$tmp/bad-conditional.o" 2>"$tmp/bad-conditional.err"; then exit 1; fi
+grep -q 'incompatible conditional arms' "$tmp/bad-conditional.err"

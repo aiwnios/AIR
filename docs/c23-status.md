@@ -49,6 +49,13 @@ Optimization policy in the public driver:
   and excludes locals live across calls. Disable it with
   `--no-air-c-scoped-mem2reg`. Explicit `--air-c-mem2reg` selects the legacy
   pass unless scoped promotion is explicitly requested.
+- At `-O2`/`-O3` on native x86-64, small automatic `const` aggregates
+  initialized at entry may have their byte reads folded before inlining.
+  The fold uses target byte order and exact integral member layout, not
+  source preprocessor flags. It leaves padding, unknown bytes, escapes,
+  writes and volatile/atomic storage alone, and is disabled in debug and
+  kernel modes. This handles ordinary object-representation tests without
+  special-casing the names of the source functions that contain them.
 - Native x86-64 C retains e-graph rewriting and full bidirectional
   scheduling at `-O2`/`-O3`. Select `--air-schedule=full` to skip
   only e-graph rewriting, without reducing the scheduling window or

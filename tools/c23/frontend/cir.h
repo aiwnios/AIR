@@ -188,6 +188,7 @@ typedef struct {
   FeVisibility visibility;
   bool weak_undefined;
 } CirVisibility;
+typedef enum { CIR_BYTES_UNKNOWN, CIR_BYTES_LITTLE, CIR_BYTES_BIG } CirByteOrder;
 typedef struct {
   CirFn **fns;
   size_t len, cap;
@@ -201,6 +202,7 @@ typedef struct {
   bool prune_orphan_statics;
   bool optimize_switches;
   bool inline_small; /* bounded same-TU static C helpers */
+  CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
   bool unroll_loops,peel_loops,trace_tails; /* enable bounded exact-trip C loop expansion */
   bool kernel_image; /* non-PIC, statically bound kernel definitions */
   bool conserve_stack; /* use ABI-owned parameter homes rather than duplicate */

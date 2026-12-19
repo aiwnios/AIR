@@ -64,6 +64,9 @@ if(AIR_BUILD_TESTS)
   if(AIR_BUILD_C23)
     add_test(NAME air_c23_native_frontend COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_smoke.py" "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    add_test(NAME air_c23_constant_aggregate_bytes COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/constant_aggregate_bytes.py"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc")
     add_test(NAME air_c23_native_decl_constraints COMMAND "${CMAKE_COMMAND}" -E env
       "AIR_C23_FRONTEND=${CMAKE_CURRENT_BINARY_DIR}/aircc" "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frontend/c23_decl_type_test.py")

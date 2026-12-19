@@ -187,6 +187,24 @@ static bool cplain_call(const Expr *e){
   }
   return true;
 }
+/* A constant conditional is often used as a portability switch (e.g.
+ * selecting an endian helper). Its live value needs no cross-block slot.
+ * Only omit expression trees with no possible incoming label, assembly
+ * fragment or variably-modified type. The parser already converted both
+ * operands to the common result type before reaching this point. */
+static bool cplain_dead_arm(const Expr *e,unsigned depth){
+  if(!e||!depth)return false;
+  switch(e->kind){
+  case X_INT:case X_FLOAT:case X_VAR:return true;
+  case X_CAST:return !e->of_type&&!p_is_vm(e->type)&&cplain_dead_arm(e->a,depth-1);
+  case X_ADDR:return e->a->kind==X_VAR;
+  case X_CALL:
+    if(!cplain_dead_arm(e->a,depth-1))return false;
+    for(const Expr *a=e->b;a;a=a->next)if(!cplain_dead_arm(a,depth-1))return false;
+    return true;
+  default:return false;
+  }
+}
 /* The same predicate drives AST liveness and emission. When it succeeds
    no part of the call expression is placed in the enclosing function. */
 static bool cshort_plain(const Expr *e){
@@ -596,6 +614,12 @@ static CV cexpr(CL *c,const Expr *e){
   }
   case X_LAND:case X_LOR:case X_COND:{
     bool logical=e->kind!=X_COND;
+    if(!logical&&!e->integer&&c->m->inline_small&&e->a->kind==X_INT&&
+       (fe_is_integer(t)||t->kind==TY_PTR)){
+      int truth=cstatic_truth(e->a);
+      if(truth>=0&&cplain_dead_arm(truth?e->c:e->b,12))
+        return cexpr(c,truth?e->b:e->c);
+    }
     if(cshort_plain(e)){
       (void)cexpr(c,e->a); /* left-side effects always execute */
       return cint(c,t,e->kind==X_LOR,l);

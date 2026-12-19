@@ -414,6 +414,7 @@ bool p_is_ice(Expr *e);
 bool p_expr_is_lvalue(const Expr *e);
 bool p_const_truth(Parser *p,Expr *e);
 bool p_try_integer_truth(Expr *e,bool *out);
+bool p_try_integer_words(Expr *e,uint64_t *lo,uint64_t *hi);
 long double p_const_real(Parser *p,Expr *e);
 bool p_raw_real(Expr *e,uint64_t *bits,uint16_t *exp);
 void p_const_words(Parser *p,Expr *e,uint64_t *lo,uint64_t *hi);

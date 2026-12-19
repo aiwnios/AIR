@@ -742,7 +742,11 @@ static void cprune_unreachable(CirFn *f){
 #include "emit_cir_link_live.inc"
 #include "emit_cir_private_bool.inc"
 #include "emit_cir_init_sections.inc"
+#include "emit_cir_const_bytes.inc"
 void fe_lower_cir(CirModule *m,Var *globals){
+  if(m->constant_byte_order!=CIR_BYTES_UNKNOWN)
+    for(Var *v=globals;v;v=v->next)
+      if(v->kind==V_FUNCTION)cfold_const_bytes(v,m->constant_byte_order);
   live_definitions(globals);
   CCallbacks *callbacks=m->inline_small?ccallbacks(globals):NULL;
   unsigned asmserial=0;cir_static_objects(m,globals);
