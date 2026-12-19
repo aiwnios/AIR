@@ -321,22 +321,30 @@ FeAttrs *fe_tag_attrs(Type *t) {
   if(t->kind!=TY_STRUCT && t->kind!=TY_UNION && t->kind!=TY_ENUM)return NULL;
   return (t->tag_identity?t->tag_identity:t)->tag_attrs;
 }
+/* Capture the diagnostic at the call site. A later redeclaration can
+   change the callee's attributes, but cannot change this snapshot. */
+struct FeNoDiscard {
+  const char *reason;
+  SrcLoc declaration;
+  bool from_type;
+};
 void fe_attr_call(Expr *call,const Expr *callee) {
   /* Direct designators survive ordinary function-to-pointer conversion,
      the explicit address operator and dereference of that same designator. */
   while(callee && (callee->kind==X_CAST || callee->kind==X_ADDR || callee->kind==X_DEREF))
     callee=callee->a;
   Var *direct=callee&&callee->kind==X_VAR&&callee->var->kind==V_FUNCTION?callee->var:NULL;
-  if(direct&&direct->attrs&&direct->attrs->nodiscard)
-    call->nodiscard_reason=direct->attrs->nodiscard;
-  else {
+  const char *reason=direct&&direct->attrs?direct->attrs->nodiscard:NULL;
+  bool from_type=!reason;
+  if(from_type){
     FeAttrs *a=fe_tag_attrs(call->type);
-    if(a&&a->nodiscard){
-      call->nodiscard_reason=a->nodiscard;
-      call->nodiscard_type=true;
-    }
+    if(a)reason=a->nodiscard;
   }
-  if(direct&&call->nodiscard_reason)call->nodiscard_decl=direct->loc;
+  if(reason){
+    FeNoDiscard *record=fe_alloc(sizeof *record);
+    *record=(FeNoDiscard){reason,direct?direct->loc:(SrcLoc){0},from_type};
+    call->nodiscard=record;
+  }
 }
 
 static void check_stmts(Stmt *s);
@@ -349,16 +357,16 @@ static void check_expr(Expr *e,bool discarded) {
   if(!e)return;
   switch(e->kind){
   case X_CALL:
-    if(discarded && e->type->kind!=TY_VOID && e->nodiscard_reason) {
-      const char *r=e->nodiscard_reason;
-      if(e->nodiscard_type){
+    if(discarded && e->type->kind!=TY_VOID && e->nodiscard) {
+      const char *r=e->nodiscard->reason;
+      if(e->nodiscard->from_type){
         const Type *t=e->type;
         const char *kind=t->kind==TY_STRUCT?"struct":t->kind==TY_UNION?"union":"enum";
         fe_warn(e->loc,"ignoring return value of type '%s %s' from nodiscard call%s%s",
                 t->tag_name?kind:"anonymous",t->tag_name?t->tag_name:kind,*r?": ":"",r);
       }else
         fe_warn(e->loc,"ignoring return value of nodiscard call%s%s",*r?": ":"",r);
-      if(e->nodiscard_decl.path)fe_note(e->nodiscard_decl,"declared here");
+      if(e->nodiscard->declaration.path)fe_note(e->nodiscard->declaration,"declared here");
     }
     check_expr(e->a,false);
     for(Expr *arg=e->b;arg;arg=arg->next)check_expr(arg,false);

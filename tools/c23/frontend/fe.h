@@ -206,6 +206,7 @@ typedef enum {
   X_LT,X_LE,X_GT,X_GE,X_EQ,X_NE,X_LAND,X_LOR,X_COMMA,X_ASSIGN,X_COND,
   X_PREINC,X_PREDEC,X_POSTINC,X_POSTDEC,X_INIT_LIST,X_STMT_EXPR,X_VLA_SIZE,X_VLA_COUNT,X_NESTED_TYPE_REF,X_ATOMIC,X_UNREACHABLE,X_LABEL_ADDR,X_BIT_INTRINSIC,X_OVERFLOW,X_VA_START,X_VA_COPY,X_VA_END,X_VA_ARG,X_MEM_BUILTIN,X_CLEAR_PADDING,X_PREFETCH,X_FRAME_ADDRESS,X_RETURN_ADDRESS,X_ALLOCA,X_ABORT,X_ISNAN,X_SIGNBIT,X_INVALID_LITERAL
 } ExprKind;
+typedef struct FeNoDiscard FeNoDiscard;
 struct Expr {
   bool ordinary_alloca, constexpr_literal;
   bool non_lvalue_initializer; /* GNU cast to union, not a compound literal. */
@@ -218,9 +219,7 @@ struct Expr {
   bool real_raw; uint16_t real_exponent; /* IEEE bits in integer; x87 sign/exponent separately */
   const char *bytes; size_t len; Stmt *statements;
   const Expr *range_init; /* shared immutable value recipe for a GNU range */
-  const char *nodiscard_reason; /* Captured at the call site, before later redeclarations. */
-  SrcLoc nodiscard_decl;
-  bool nodiscard_type;
+  const FeNoDiscard *nodiscard; /* Allocated only for qualifying call expressions. */
 };
 typedef struct FeAsmArg FeAsmArg;
 struct FeAsmArg { const char *name,*constraint; Expr *expr; FeAsmArg *next; };

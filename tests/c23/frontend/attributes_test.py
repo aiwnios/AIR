@@ -230,6 +230,27 @@ void after(int n) {
         self.assertEqual(p.stderr.count('"part " "two"'), 5, p.stderr)
         self.assertNotIn(":3:", p.stderr)
 
+    def test_nodiscard_metadata_is_specific_to_each_call(self):
+        p = self.front("""
+struct [[nodiscard("inspect type")]] Result { int value; };
+struct Result typed(void);
+[[nodiscard("inspect function")]] struct Result specific(void);
+int ordinary(void);
+void g(void) {
+    struct Result (*fp)(void) = typed;
+    fp();
+    specific();
+    ordinary();
+    (void)typed();
+}
+""")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr.count("warning:"), 2, p.stderr)
+        self.assertIn("return value of type 'struct Result'", p.stderr)
+        self.assertEqual(p.stderr.count('"inspect type"'), 1, p.stderr)
+        self.assertEqual(p.stderr.count('"inspect function"'), 1, p.stderr)
+        self.assertEqual(p.stderr.count("declared here"), 1, p.stderr)
+
     def test_canonical_tag_and_deprecation_spelling(self):
         p = self.front("""
 struct [[deprecated("replaced tag")]] Old;
