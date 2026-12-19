@@ -10,7 +10,7 @@ static bool bos_integer(Expr *e,FoldWord *out){
         return e->var->is_constexpr&&!e->type->is_volatile&&
                bos_integer(e->var->initializer,out);
     case X_CAST:case X_NEG:case X_BNOT:case X_NOT:
-        if(e->of_type||!bos_integer(e->a,&a))return false;
+        if(fe_expr_of_type(e)||!bos_integer(e->a,&a))return false;
         if(e->kind==X_NEG){
             FoldWord sign=fold_sign(e->type);
             if(sign&&a==truncate_to(sign,e->type))return false;

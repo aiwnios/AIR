@@ -66,7 +66,18 @@ static void cret(CL *c,CV v,SrcLoc l){ci(c,(CirInst){.op=CIR_RETURN,.a=v,.loc=l}
 static void ctrap(CL *c,SrcLoc l){ci(c,(CirInst){.op=CIR_UNREACHABLE,.loc=l});c->ended=true;}
 static CV cv(CL *c,CirOp op,Type *t,CV a,CV b,SrcLoc at){return ci(c,(CirInst){.op=op,.type=cir_type(t),.a=a,.b=b,.loc=at});}
 static CV cint(CL *c,Type *t,uint64_t n,SrcLoc at){return ci(c,(CirInst){.op=CIR_CONST,.type=cir_type(t),.imm=n,.loc=at});}
-static CV cfloat(CL *c,Type *t,long double x,SrcLoc at){return ci(c,(CirInst){.op=CIR_FCONST,.type=cir_type(t),.real=x,.loc=at});}
+static CV cfloat(CL *c,Type *t,long double x,SrcLoc at){
+  CirInst ins={.op=CIR_FCONST,.type=cir_type(t),.loc=at};
+  if(t->bits==32){
+    float v=(float)x;uint32_t u=0;memcpy(&u,&v,4);ins.imm=u;
+  }else if(t->bits==64){
+    double v=(double)x;memcpy(&ins.imm,&v,8);
+  }else{
+    memcpy(&ins.imm,&x,8);
+    uint16_t exp=0;memcpy(&exp,(const char *)&x+8,2);ins.hi=exp;
+  }
+  return ci(c,ins);
+}
 static CV ccast(CL *c,Type *s,CV v,Type *t,SrcLoc at){
   if(t->kind==TY_VOID)return 0;
   if(s->kind==TY_COMPLEX&&fe_is_bool(t))return ccomplex_truth(c,s,v,t,at);
@@ -108,7 +119,7 @@ static CV chome(CL *c,const Var *v){
     fe_error(v->loc,"use of undeclared C IR local '%s'",v->name?v->name:"<unnamed>");
   }
   return ci(c,(CirInst){.op=v->tls?CIR_TLS_ADDR:CIR_SYMBOL,.type=cir_type(c->ptr),
-                      .symbol=linkname(v),.loc=v->loc});
+                      .sym=linkname(v),.loc=v->loc});
 }
 static void cbind_at(CL *c,Var *v,CV ptr){
   CHome *h=fe_alloc(sizeof(*h));*h=(CHome){.var=v,.ptr=ptr,.next=c->homes};c->homes=h;
@@ -128,7 +139,7 @@ static void cbuild_frame(CL *c,const Type *ft){
 }
 
 static CV cstring(CL *c,const Expr *e){
-  return ci(c,(CirInst){.op=CIR_SYMBOL,.type=cir_type(c->ptr),.symbol=cir_string_literal(c->m,e),.loc=e->loc});
+  return ci(c,(CirInst){.op=CIR_SYMBOL,.type=cir_type(c->ptr),.sym=cir_string_literal(c->m,e),.loc=e->loc});
 }
 static CV cbinary(CL *c,ExprKind k,Type *t,CV a,CV b,SrcLoc at){
   static const CirOp ops[]={[X_ADD]=CIR_ADD,[X_SUB]=CIR_SUB,[X_MUL]=CIR_MUL,[X_DIV]=CIR_DIV,
@@ -212,10 +223,13 @@ static CV ccall(CL *c,const Expr *e){
   if(cinline_plan(e,&inl)||(c->m->kernel_image&&c->m->prune_orphan_statics&&
      c->f->section&&cinline_forward_plan(e,&inl)))return cinline_lower(c,e,&inl);
   const Expr *target=e->a;while(target->kind==X_CAST||target->kind==X_ADDR)target=target->a;
-  CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=e->loc,.variadic=ft->vararg||!ft->prototype,.ms_abi=ft->ms_abi};
+  CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=e->loc};
+  if(ft->vararg||!ft->prototype)i.call_flags|=CIR_CALL_VARIADIC;
+  if(ft->ms_abi)i.call_flags|=CIR_CALL_MS_ABI;
   const Var *lexical_owner=NULL;
-  if(i.variadic && ft->prototype)
-    for(const Var *param=ft->params;param;param=param->next)++i.nfixed;
+  size_t nfixed=0;
+  if(cir_variadic(&i) && ft->prototype)
+    for(const Var *param=ft->params;param;param=param->next)++nfixed;
   if(target->kind==X_VAR && target->var->kind==V_FUNCTION){
     Var *callee=target->var;
     lexical_owner=callee->lexical_owner;
@@ -223,27 +237,34 @@ static CV ccall(CL *c,const Expr *e){
     if(e->ordinary_alloca&&!callee->defined&&!callee->internal&&!callee->asm_name&&
        !(callee->attrs&&(callee->attrs->weak||callee->attrs->alias)))
       return calloca(c,e->b,e->loc);
-    i.symbol=linkname(callee);
-    i.returns_twice=(callee->attrs&&callee->attrs->returns_twice)||
-      !strcmp(i.symbol,"setjmp")||!strcmp(i.symbol,"_setjmp")||
-      !strcmp(i.symbol,"sigsetjmp")||!strcmp(i.symbol,"__sigsetjmp");
-    i.private_direct_call=!lexical_owner&&callee->internal&&callee->body&&!cnoipa(callee)&&
-      !(callee->attrs&&(callee->attrs->weak||callee->attrs->alias))&&
-      fe_types_compatible(ft,callee->type,true);
+    i.sym=linkname(callee);
+    if((callee->attrs&&callee->attrs->returns_twice)||
+       !strcmp(i.sym,"setjmp")||!strcmp(i.sym,"_setjmp")||
+       !strcmp(i.sym,"sigsetjmp")||!strcmp(i.sym,"__sigsetjmp"))
+      i.call_flags|=CIR_CALL_RETURNS_TWICE;
+    if(!lexical_owner&&callee->internal&&callee->body&&!cnoipa(callee)&&
+       !(callee->attrs&&(callee->attrs->weak||callee->attrs->alias))&&
+       fe_types_compatible(ft,callee->type,true))
+      i.call_flags|=CIR_CALL_PRIVATE_DIRECT;
   }
   else i.a=cexpr(c,e->a);
-  i.nargs=lexical_owner?1:0;
-  for(const Expr *p=e->b;p;p=p->next)++i.nargs;
-  if(i.nargs){i.args=fe_alloc(i.nargs*sizeof(*i.args));i.arg_types=fe_alloc(i.nargs*sizeof(*i.arg_types));}
-  size_t n=0;
-  if(lexical_owner){i.args[n]=cframe_for(c,lexical_owner,i.loc);i.arg_types[n++]=cir_type(c->ptr);}
-  for(const Expr *p=e->b;p;p=p->next){i.args[n]=cexpr(c,p);i.arg_types[n++]=cir_type(p->type);}
-  if(i.symbol && (!strcmp(i.symbol,"__air_va_start") || !strcmp(i.symbol,"__air_va_copy") || !strcmp(i.symbol,"__air_va_end"))){
-    CirOp op=!strcmp(i.symbol,"__air_va_start")?CIR_VA_START:
-             !strcmp(i.symbol,"__air_va_copy")?CIR_VA_COPY:CIR_VA_END;
-    if(i.nargs!=(op==CIR_VA_COPY?2u:1u))fe_error(i.loc,"invalid number of va_list operands");
-    return ci(c,(CirInst){.op=op,.loc=i.loc,.a=i.args[0],.b=op==CIR_VA_COPY?i.args[1]:0});
+  size_t nargs=lexical_owner?1:0;
+  for(const Expr *p=e->b;p;p=p->next)++nargs;
+  if(i.sym && (!strcmp(i.sym,"__air_va_start") || !strcmp(i.sym,"__air_va_copy") || !strcmp(i.sym,"__air_va_end"))){
+    CirOp op=!strcmp(i.sym,"__air_va_start")?CIR_VA_START:
+             !strcmp(i.sym,"__air_va_copy")?CIR_VA_COPY:CIR_VA_END;
+    if(nargs!=(op==CIR_VA_COPY?2u:1u))fe_error(i.loc,"invalid number of va_list operands");
+    /* Keep source argument evaluation order; CIR depends on the side effects. */
+    CV a0=cexpr(c,e->b);
+    CV b0=0;
+    if(op==CIR_VA_COPY)b0=cexpr(c,e->b->next);
+    return ci(c,(CirInst){.op=op,.loc=i.loc,.a=a0,.b=b0});
   }
+  CirCall *call=cir_call_alloc(nargs,nfixed,true);
+  size_t n=0;
+  if(lexical_owner){call->args[n]=cframe_for(c,lexical_owner,i.loc);call->arg_types[n++]=cir_type(c->ptr);}
+  for(const Expr *p=e->b;p;p=p->next){call->args[n]=cexpr(c,p);call->arg_types[n++]=cir_type(p->type);}
+  i.call=call;
   return ci(c,i);
 }
 /* A known truth value does not imply the expression can be discarded:
@@ -356,7 +377,7 @@ static void cinit_inner(CL *c,Type *t,CV p,const Expr *e,CInitOnce **cache){
      !e->a->next&&e->a->type==t)e=e->a;
   if(e->kind==X_STRING&&t->kind==TY_ARRAY){czero(c,t,p,e->loc);
     for(size_t j=0;j<t->size&&j<e->len;j++)cstore(c,c->u8,cptroff(c,p,cint(c,c->i64,j,e->loc),e->loc),
-      cint(c,c->u8,(unsigned char)e->bytes[j],e->loc),e->loc);return;}
+      cint(c,c->u8,(unsigned char)e->str_bytes[j],e->loc),e->loc);return;}
   if(e->kind!=X_INIT_LIST){cstore(c,t,p,cexpr(c,e),e->loc);return;}
   if(t->kind==TY_COMPLEX){
     if(e->a)cinit_inner(c,t,p,e->a,cache);
@@ -493,7 +514,7 @@ static CV casm_full(CL *c,const Stmt *s,const CInlinePlan *inl,const char *text,
       .type=cir_type(c->u64),.output=write,.address=c->cross_home[r]};
   }
   CirType selector=o->labels.len?cir_type(fe_integer(32,true,3)):(CirType){0};
-  return ci(c,(CirInst){.op=CIR_ASM,.type=selector,.assembly=o,.loc=s->loc});
+  return ci(c,(CirInst){.op=CIR_ASM,.type=selector,.asm_data=o,.loc=s->loc});
 }
 static CV casm_with_immediates(CL *c,const Stmt *s,const CInlinePlan *inl){
   return casm_full(c,s,inl,NULL,0,0,0);
@@ -568,18 +589,19 @@ static void ckeep_asm_components(CirFn *f,bool *live){
         for(size_t n=0;n<d->count;n++)cdead_join(parent,j,d->cases[n].target);
       }
       cdead_dep(parent,seed,producer,j,i->a);cdead_dep(parent,seed,producer,j,i->b);
-      for(size_t n=0;n<i->nargs;n++)cdead_dep(parent,seed,producer,j,i->args[n]);
+      for(size_t n=0;n<cir_nargs(i);n++)cdead_dep(parent,seed,producer,j,cir_arg(i,n));
       if(i->op==CIR_ASM){
-        if(!live[j]&&!cdiscardable_dead_asm(i->assembly))seed[j]=true;
-        for(size_t n=0;n<i->assembly->nops;n++){
-          cdead_dep(parent,seed,producer,j,i->assembly->ops[n].address);
-          cdead_dep(parent,seed,producer,j,i->assembly->ops[n].value);
+        if(!live[j]&&!cdiscardable_dead_asm(i->asm_data))seed[j]=true;
+        for(size_t n=0;n<i->asm_data->nops;n++){
+          cdead_dep(parent,seed,producer,j,i->asm_data->ops[n].address);
+          cdead_dep(parent,seed,producer,j,i->asm_data->ops[n].value);
         }
       }
     }
   }
   for(CB j=1;j<=f->len;j++)if(seed[j])seed[cdead_root(parent,j)]=true;
   for(CB j=1;j<=f->len;j++)if(parent[j]&&seed[cdead_root(parent,j)])live[j]=true;
+  free(parent);free(producer);free(seed);
 }
 static void cprune_unreachable(CirFn *f){
   bool *live=fe_alloc((f->len+1)*sizeof(*live));
@@ -592,7 +614,7 @@ static void cprune_unreachable(CirFn *f){
     cdead_mark(live,queue,&tail,(CB)j+1);
   while(head<tail){
     const CirBlock *b=&f->blocks[queue[head++]-1];
-    if(!b->len)return; /* malformed CIR diagnosed by its normal verifier */
+    if(!b->len){free(live);free(queue);return;} /* malformed CIR diagnosed by its normal verifier */
     const CirInst *term=&b->inst[b->len-1];
     if(term->op==CIR_JUMP||term->op==CIR_BRANCH)cdead_mark(live,queue,&tail,term->yes);
     if(term->op==CIR_BRANCH)cdead_mark(live,queue,&tail,term->no);
@@ -607,13 +629,14 @@ static void cprune_unreachable(CirFn *f){
   bool opaque=false;
   for(size_t j=0;j<f->len&&!opaque;j++)if(!live[j+1])for(size_t k=0;k<f->blocks[j].len;k++)
     if(f->blocks[j].inst[k].op==CIR_ASM&&
-       !cdiscardable_dead_asm(f->blocks[j].inst[k].assembly)){opaque=true;break;}
+       !cdiscardable_dead_asm(f->blocks[j].inst[k].asm_data)){opaque=true;break;}
   if(opaque)ckeep_asm_components(f,live);
   for(size_t j=0;j<f->len;j++)if(!live[j+1]){
     CirBlock *b=&f->blocks[j];
     if(!b->len)continue;
     b->inst[0]=(CirInst){.op=CIR_UNREACHABLE,.loc=b->inst[0].loc};b->len=1;
   }
+  free(live);free(queue);
 }
 #include "emit_cir_link_live.inc"
 #include "emit_cir_private_bool.inc"
@@ -627,7 +650,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
         v->attrs->weak&&!v->defined},v->loc);
   }
   for(const Var *v=globals;v;v=v->next){
-    if(v->kind==V_MODULE_ASM){fe_strpush(&m->file_asm,v->initializer->bytes);continue;}
+    if(v->kind==V_MODULE_ASM){fe_strpush(&m->file_asm,v->initializer->str_bytes);continue;}
     if(v->link_alias || (v->attrs&&v->attrs->weak&&!v->defined)){
       cir_add_link(m,(CirLink){.name=linkname(v),.target=v->link_alias?linkname(v->link_alias):NULL,
                              .internal=v->internal,.weak=v->attrs->weak});

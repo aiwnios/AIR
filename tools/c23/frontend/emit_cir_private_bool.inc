@@ -22,9 +22,9 @@ static CBoolValue *cbvalues(const CirFn *f){
       }
     }else cbescape(v,i->a);
     cbescape(v,i->b);
-    for(size_t j=0;j<i->nargs;j++)cbescape(v,i->args[j]);
-    if(i->op==CIR_ASM)for(size_t j=0;j<i->assembly->nops;j++){
-      cbescape(v,i->assembly->ops[j].address);cbescape(v,i->assembly->ops[j].value);
+    for(size_t j=0;j<cir_nargs(i);j++)cbescape(v,cir_arg(i,j));
+    if(i->op==CIR_ASM)for(size_t j=0;j<i->asm_data->nops;j++){
+      cbescape(v,i->asm_data->ops[j].address);cbescape(v,i->asm_data->ops[j].value);
     }
   }
   return v;
@@ -64,7 +64,7 @@ static void cprivate_bool_branches(CirModule *m){
     if(!candidate||!f->internal||f->weak||f->retain||f->section||f->variadic)continue;
     for(size_t b=0;b<f->len&&candidate;b++)for(size_t n=0;n<f->blocks[b].len;n++){
       const CirInst *i=&f->blocks[b].inst[n];
-      if(i->op==CIR_ASM||i->op==CIR_LABEL_MARK||i->op==CIR_INDIRECT_JUMP||i->returns_twice)candidate=false;
+      if(i->op==CIR_ASM||i->op==CIR_LABEL_MARK||i->op==CIR_INDIRECT_JUMP||cir_returns_twice(i))candidate=false;
     }
     if(!candidate)continue;
     escape.names[escape.count++]=(CLinkFn){f->name,j};
@@ -81,21 +81,25 @@ static void cprivate_bool_branches(CirModule *m){
     const CirFn *f=m->fns[j];CBoolValue *v=NULL;
     for(size_t b=0;b<f->len;b++)for(size_t n=0;n<f->blocks[b].len;n++){
       const CirInst *i=&f->blocks[b].inst[n];
-      if(i->op==CIR_CALL&&i->private_direct_call&&i->symbol){
-        size_t k=clink_index(&escape,i->symbol);
+      const char *sym=cir_symbol(i);
+      if(i->op==CIR_CALL&&cir_private_direct_call(i)&&sym){
+        size_t k=clink_index(&escape,sym);
         if(k!=(size_t)-1&&!escape.marked[k]){
           const CirFn *callee=m->fns[k];
-          if(i->nargs!=callee->nparams){clink_mark(&escape,k);continue;}
+          size_t nargs=cir_nargs(i);
+          if(nargs!=callee->nparams){clink_mark(&escape,k);continue;}
           if(!v)v=cbvalues(f);
-          for(size_t z=0;z<i->nargs;z++)if(callee->params[z].flags&CIR_BOOL){
-            int t=(i->arg_types[z].flags&CIR_BOOL)?cbtruth(v,i->args[z],NULL,0,20):-1;
+          const CirId *args=cir_args(i);
+          const CirType *at=cir_arg_types(i);
+          for(size_t z=0;z<nargs;z++)if(callee->params[z].flags&CIR_BOOL){
+            int t=(at[z].flags&CIR_BOOL)?cbtruth(v,args[z],NULL,0,20):-1;
             facts[k][z]|=t<0?3:1u<<t;
           }
         }
-      }else clink_symbol(&escape,i->symbol);
+      }else clink_symbol(&escape,sym);
       if(i->op==CIR_ASM){
-        clink_asm(&escape,i->assembly->text);
-        for(size_t k=0;k<i->assembly->nops;k++)clink_symbol(&escape,i->assembly->ops[k].symbol);
+        clink_asm(&escape,i->asm_data->text);
+        for(size_t k=0;k<i->asm_data->nops;k++)clink_symbol(&escape,i->asm_data->ops[k].symbol);
       }
     }
     free(v);

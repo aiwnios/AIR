@@ -145,21 +145,21 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
     p_expect(p,"(");Tok first=p_peek(p);
     if(first.kind!=T_STRING||first.text[0]!='"')fe_error(first.loc,"%s name requires an ordinary string literal",what);
     Expr *e=p_assignment(p);p_expect(p,")");
-    if(e->kind!=X_STRING||e->len<2||strlen(e->bytes)+1!=e->len)
+    if(e->kind!=X_STRING||e->len<2||strlen(e->str_bytes)+1!=e->len)
       fe_error(first.loc,"%s requires a nonempty string without embedded NUL",what);
-    for(size_t n=0;n+1<e->len;n++)if((unsigned char)e->bytes[n]<32||(unsigned char)e->bytes[n]==127)
+    for(size_t n=0;n+1<e->len;n++)if((unsigned char)e->str_bytes[n]<32||(unsigned char)e->str_bytes[n]==127)
       fe_error(first.loc,"control character in ELF %s name",what);
     if(kind==ATTR_VISIBILITY){
-      FeVisibility vis=!strcmp(e->bytes,"hidden")?FE_VIS_HIDDEN:
-        !strcmp(e->bytes,"internal")?FE_VIS_INTERNAL:!strcmp(e->bytes,"protected")?FE_VIS_PROTECTED:
-        !strcmp(e->bytes,"default")?FE_VIS_DEFAULT:FE_VIS_NONE;
-      if(vis==FE_VIS_NONE)fe_error(first.loc,"unknown ELF visibility '%s'",e->bytes);
+      FeVisibility vis=!strcmp(e->str_bytes,"hidden")?FE_VIS_HIDDEN:
+        !strcmp(e->str_bytes,"internal")?FE_VIS_INTERNAL:!strcmp(e->str_bytes,"protected")?FE_VIS_PROTECTED:
+        !strcmp(e->str_bytes,"default")?FE_VIS_DEFAULT:FE_VIS_NONE;
+      if(vis==FE_VIS_NONE)fe_error(first.loc,"unknown ELF visibility '%s'",e->str_bytes);
       if(a->visibility&&a->visibility!=vis)fe_error(first.loc,"conflicting ELF visibility attributes");
       a->visibility=vis;return;
     }
     const char **slot=kind==ATTR_SECTION?&a->section:&a->alias;
-    if(*slot&&strcmp(*slot,e->bytes))fe_error(first.loc,"conflicting %s attribute names",what);
-    *slot=e->bytes;return;
+    if(*slot&&strcmp(*slot,e->str_bytes))fe_error(first.loc,"conflicting %s attribute names",what);
+    *slot=e->str_bytes;return;
   }
   if(kind==ATTR_USED || kind==ATTR_RETAIN || kind==ATTR_WEAK){
     if(fe_eq(p_peek(p),"("))fe_error(name.loc,"%s takes no attribute arguments",name.text);
@@ -387,7 +387,7 @@ static void check_expr(Expr *e,bool discarded) {
   }
   /* Explicit (void) casts consume their direct operand for this warning.
      A comma nested in that operand may separately discard its left side. */
-  check_expr(e->a,false);check_expr(e->b,false);check_expr(e->c,false);
+  check_expr(e->a,false);check_expr(e->b,false);check_expr(fe_expr_c(e),false);
 }
 static void check_stmts(Stmt *s) {
   for(;s;s=s->next){

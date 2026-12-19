@@ -36,13 +36,14 @@ static void cinherit_kernel_init_section(CirModule *m){
     const CirFn *f=m->fns[j];
     for(size_t b=0;b<f->len;b++)for(size_t n=0;n<f->blocks[b].len;n++){
       const CirInst *i=&f->blocks[b].inst[n];
-      if(i->op==CIR_CALL&&i->private_direct_call&&i->symbol){
-        size_t k=clink_index(&pin,i->symbol);
+      const char *sym=cir_symbol(i);
+      if(i->op==CIR_CALL&&cir_private_direct_call(i)&&sym){
+        size_t k=clink_index(&pin,sym);
         if(k!=(size_t)-1){CInitEdge *e=fe_alloc(sizeof *e);*e=(CInitEdge){k,calls[j]};calls[j]=e;}
-      }else clink_symbol(&pin,i->symbol);
+      }else clink_symbol(&pin,sym);
       if(i->op==CIR_LABEL_MARK&&f->private_unplaced)clink_mark(&pin,j);
       if(i->op==CIR_ASM){
-        const CirAsm *a=i->assembly;clink_asm(&pin,a->text);
+        const CirAsm *a=i->asm_data;clink_asm(&pin,a->text);
         for(size_t k=0;k<a->nops;k++)clink_symbol(&pin,a->ops[k].symbol);
         /* Opaque templates can export another entry or side-section metadata
            referring to the containing function without spelling its name. */

@@ -1,6 +1,7 @@
 /* C expression parsing and scalar conversions, shared by initializers and statements. */
 #include "static_image.h"
 #include <ctype.h>
+#include <float.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,13 +27,46 @@ static Expr *mk(ExprKind k,Type *t,SrcLoc at,Expr *a,Expr *b) {
 static Type *sint(void){return fe_integer(32,false,3);}
 static Type *sword(void){return fe_integer(64,false,4);}
 static Type *usize(void){return fe_integer(64,true,4);}
+/* Store literal bits instead of a host long double so Expr stays 8-byte
+   aligned, preserves NaN payloads, and does not grow with x87 padding. */
+static void expr_set_real(Expr *e,long double x){
+#if LDBL_MANT_DIG == 64 && defined(__x86_64__)
+    e->integer=0;e->real_exponent=0;
+    if(e->type->bits==32){
+        float v=(float)x;uint32_t u=0;memcpy(&u,&v,4);e->integer=u;
+    }else if(e->type->bits==64){
+        double v=(double)x;memcpy(&e->integer,&v,8);
+    }else{
+        memcpy(&e->integer,&x,8);
+        memcpy(&e->real_exponent,(const char *)&x+8,2);
+    }
+#else
+    fe_error(e->loc,"native extended literal encoding needs the x87 host format");
+#endif
+}
+/* Reconstruct only the 10-byte x87 payload that expr_set_real stored. */
+static long double expr_get_real(const Expr *e){
+#if LDBL_MANT_DIG == 64 && defined(__x86_64__)
+    if(e->type->bits==32){
+        float f;uint32_t u=(uint32_t)e->integer;memcpy(&f,&u,4);return (long double)f;
+    }
+    if(e->type->bits==64){
+        double d;memcpy(&d,&e->integer,8);return (long double)d;
+    }
+    unsigned char raw[sizeof(long double)]={0};
+    memcpy(raw,&e->integer,8);memcpy(raw+8,&e->real_exponent,2);
+    long double x;memcpy(&x,raw,sizeof x);return x;
+#else
+    fe_error(e->loc,"native extended literal encoding needs the x87 host format");
+#endif
+}
 static Expr *integer(SrcLoc at,Type *t,uint64_t n){Expr *e=mk(X_INT,t,at,NULL,NULL);e->integer=n;return e;}
 static Expr *integer_wide(SrcLoc at,Type *t,FoldWord v){
     Expr *e=integer(at,t,(uint64_t)v);
     if(t->bits>64&&v>UINT64_MAX){
         char repr[42];size_t pos=sizeof(repr);repr[--pos]=0;
         do{repr[--pos]=(char)('0'+v%10);v/=10;}while(v);
-        e->bytes=fe_copy(repr+pos,sizeof(repr)-pos-1);
+        e->int_bytes=fe_copy(repr+pos,sizeof(repr)-pos-1);
     }
     return e;
 }
@@ -301,7 +335,7 @@ static Expr *number(Parser *p,Tok t){
         long double v=bits==32?(long double)strtof(clean,NULL):
                       bits==64?(long double)strtod(clean,NULL):strtold(clean,NULL);
         Type *component=fe_basic(TY_FLOAT,bits);component->float_family=family;
-        Expr *e=mk(X_FLOAT,component,t.loc,NULL,NULL);e->real=v;
+        Expr *e=mk(X_FLOAT,component,t.loc,NULL,NULL);expr_set_real(e,v);
         if(!imaginary)return e;
         Expr *zero=mk(X_FLOAT,component,t.loc,NULL,NULL);
         return mk(X_COMPLEX_VALUE,fe_complex(component),t.loc,zero,e);
@@ -422,7 +456,7 @@ static Expr *literal(Parser *p,Tok t){
         while(p_peek(p).kind==T_STRING)p_next(p);
         memset(buf,0,elem->size);
         Expr *e=mk(X_STRING,array(elem,1),start,NULL,NULL);
-        e->bytes=(const char *)buf;e->len=elem->size;return e;
+        e->str_bytes=(const char *)buf;e->len=elem->size;return e;
     }
     unsigned unit=elem->size;uint64_t v=0;
     bool utf8_char=!str&&enc==8;
@@ -476,7 +510,7 @@ static Expr *literal(Parser *p,Tok t){
         if(!enc && len==1 && !elem->uns && (v&128))v|=~UINT64_C(255);
         return integer(start,enc?elem:sint(),v);}
     for(unsigned j=0;j<unit;j++)putbyte(&buf,&len,&cap,0);
-    Expr *e=mk(X_STRING,array(elem,len/unit),start,NULL,NULL);e->bytes=(const char*)buf;e->len=len;return e;
+    Expr *e=mk(X_STRING,array(elem,len/unit),start,NULL,NULL);e->str_bytes=(const char*)buf;e->len=len;return e;
 }
 static Expr *cast(Parser *p);
 static Expr *conditional(Parser *p);
@@ -687,7 +721,7 @@ static Expr *atomic_builtin(Parser *p,Tok op,const char *name,AtomicBuiltinFlavo
         }
     }
     for(unsigned i=1;i<n;i++)args[i-1]->next=args[i];
-    Expr *e=mk(X_ATOMIC,r,op.loc,args[0],NULL);e->bytes=name;e->integer=gnu_fetch;return e;
+    Expr *e=mk(X_ATOMIC,r,op.loc,args[0],NULL);e->int_bytes=name;e->integer=gnu_fetch;return e;
 }
 #include "expr_bit_intrinsics.inc"
 #include "expr_overflow.inc"
@@ -780,7 +814,7 @@ static uint64_t nan_payload(Parser *p,Tok t){
     Expr *e=p_assignment(p);
     if(e->kind!=X_STRING||e->type->base->size!=1)
         fe_error(t.loc,"NaN builtin requires a narrow string literal payload");
-    const char *s=e->bytes,*end=s+e->len-1;
+    const char *s=e->str_bytes,*end=s+e->len-1;
     unsigned radix=10;
     if(end-s>=2&&s[0]=='0'&&(s[1]=='x'||s[1]=='X')){radix=16;s+=2;
         if(s==end)fe_error(t.loc,"invalid NaN payload");}
@@ -842,7 +876,7 @@ static Expr *source_builtin(Parser *p,Tok t){
     p_expect(p,"(");p_expect(p,")");
     size_t n=strlen(text)+1;
     Type *ch=fe_char(p->options&&p->options->plain_char_unsigned);
-    Expr *e=mk(X_STRING,array(ch,n),t.loc,NULL,NULL);e->bytes=text;e->len=n;
+    Expr *e=mk(X_STRING,array(ch,n),t.loc,NULL,NULL);e->str_bytes=text;e->len=n;
     /* These expressions have pointer type, unlike a spelled string
        literal used to infer and initialize a character array directly. */
     return p_value(e);
@@ -902,7 +936,7 @@ static Expr *builtin(Parser *p,Tok t){
                 (exponent&0x7fff)==0x7fff && (bits&UINT64_C(0x7fffffffffffffff));
             return integer(t.loc,sint(),nan);
         }
-        if(a->kind==X_FLOAT)return integer(t.loc,sint(),a->real!=a->real);
+        if(a->kind==X_FLOAT){long double r=expr_get_real(a);return integer(t.loc,sint(),r!=r);}
         return mk(X_ISNAN,sint(),t.loc,a,NULL);
     }
     unsigned width=0;
@@ -975,7 +1009,7 @@ static Expr *builtin(Parser *p,Tok t){
             bool vol=false;
             unsigned char *mask=fe_alloc(object->size);
             padding_mask(object,mask,0,&vol,t.loc);
-            e->bytes=(const char *)mask;e->integer=vol;
+            e->pad_mask=(const char *)mask;e->real_raw=vol;
         }else if(!fe_is_integer(object)&&object->kind!=TY_PTR&&object->kind!=TY_FLOAT)
             fe_error(t.loc,"clear_padding unsupported object representation");
         e->of_type=object;return e;
@@ -1083,7 +1117,7 @@ static Expr *builtin(Parser *p,Tok t){
     if(fe_eq(t,"__func__")||fe_eq(t,"__FUNCTION__")||fe_eq(t,"__PRETTY_FUNCTION__")){
         if(!p->function)fe_error(t.loc,"function name outside function");
         size_t n=strlen(p->function->name)+1;Type *ch=fe_char(p->options&&p->options->plain_char_unsigned);ch->is_const=true;
-        Expr *e=mk(X_STRING,array(ch,n),t.loc,NULL,NULL);e->bytes=p->function->name;e->len=n;return e;
+        Expr *e=mk(X_STRING,array(ch,n),t.loc,NULL,NULL);e->str_bytes=p->function->name;e->len=n;return e;
     }
     return NULL;
 }
@@ -1403,7 +1437,7 @@ static Expr *unary(Parser *p){
         p_pedantic(p,t.loc,"taking the address of a label is non-standard");
         Tok label=p_next(p);if(label.kind!=T_IDENT)fe_error(label.loc,"expected label name");
         Expr *e=mk(X_LABEL_ADDR,fe_ptr(fe_basic(TY_VOID,0)),t.loc,NULL,NULL);
-        e->bytes=p_use_label(p,label);e->var=p->function;return e;
+        e->label_name=p_use_label(p,label);e->var=p->function;return e;
     }
     if(fe_eq(t,"++")||fe_eq(t,"--")){
         p_next(p);size_t start=p->pos;
@@ -1451,7 +1485,7 @@ static Expr *unary(Parser *p){
             e->of_type=ty;return e;
         }
         bool size=fe_eq(t,"sizeof");
-        if(operand&&operand->field&&operand->field->bit_width)
+        if(operand&&fe_expr_field(operand)&&fe_expr_field(operand)->bit_width)
             fe_error(t.loc,"size or alignment of bit-field");
         if(!size&&operand){
             bool gnu_operator=fe_eq(t,"__alignof__")||fe_eq(t,"__alignof");
@@ -1463,7 +1497,7 @@ static Expr *unary(Parser *p){
                                 operand->var->kind==V_FUNCTION;
             if(named_function||ty->kind==TY_ARRAY||(!ty->incomplete&&ty->kind!=TY_VOID&&ty->kind!=TY_FN)){
                 unsigned alignment=ty->align;
-                if(operand->field&&operand->field->alignment)alignment=operand->field->alignment;
+                if(fe_expr_field(operand)&&fe_expr_field(operand)->alignment)alignment=fe_expr_field(operand)->alignment;
                 else if(operand->kind==X_VAR&&operand->var->link_alignment>alignment)
                     alignment=operand->var->link_alignment;
                 return integer(t.loc,usize(),alignment);
@@ -1511,7 +1545,7 @@ static Expr *unary(Parser *p){
                 fe_semantic_error(t.loc,"address of register compound literal requested");
                 return p_convert(integer(t.loc,sint(),0),fe_ptr(a->type));
             }
-            if(a->field&&a->field->bit_width){
+            if(fe_expr_field(a)&&fe_expr_field(a)->bit_width){
                 fe_semantic_error(t.loc,"cannot take address of bit-field");
                 return p_convert(integer(t.loc,sint(),0),fe_ptr(a->type));
             }
@@ -1911,7 +1945,7 @@ static Expr *constant_object(Expr *e){
         if(init->kind==X_STRING){
             size_t w=e->type->size,off=(size_t)i*w;uint64_t v=0;
             if(w>8)return NULL;
-            for(size_t j=0;j<w && off+j<init->len;j++)v|=(uint64_t)(unsigned char)init->bytes[off+j]<<(8*j);
+            for(size_t j=0;j<w && off+j<init->len;j++)v|=(uint64_t)(unsigned char)init->str_bytes[off+j]<<(8*j);
             return integer(e->loc,e->type,v);
         }
         if(init->kind!=X_INIT_LIST)return NULL;
@@ -2090,7 +2124,7 @@ long double p_const_real(Parser *p,Expr *e){
         return (e->type->uns||e->type->kind==TY_PTR)?(long double)u:(long double)(FoldSigned)u;}
     switch(e->kind){
     case X_FLOAT:
-        if(!e->real_raw)x=e->real;
+        if(!e->real_raw)x=expr_get_real(e);
         else if(e->type->bits==32){uint32_t u=(uint32_t)e->integer;
             if(u&0x7fffff)u|=0x400000;
             float f;memcpy(&f,&u,4);x=f;}
@@ -2171,7 +2205,7 @@ static FoldWord const_value(Parser *p,Expr *e){
     switch(e->kind){
     case X_ADDR:return constant_addr(p,e->a);
     case X_INT:{
-        FoldWord u=e->integer;if(e->bytes){u=0;for(const char *q=e->bytes;*q;q++)u=u*10+(*q-'0');}
+        FoldWord u=e->integer;if(e->int_bytes){u=0;for(const char *q=e->int_bytes;*q;q++)u=u*10+(*q-'0');}
         return truncate_to(u,e->type);
     }
     case X_VAR:case X_FIELD:case X_INDEX:case X_INIT_LIST:{Expr *x=constant_object(e);if(x)return const_value(p,x);break;}
@@ -2260,7 +2294,7 @@ bool p_try_integer_truth(Expr *e,bool *out){
 static Expr *zero(Type *t,SrcLoc at){
     if(t->kind==TY_COMPLEX)return complex_from_real(mk(X_FLOAT,t->base,at,NULL,NULL),t);
     if(aggregate(t)||t->kind==TY_ARRAY||t->kind==TY_VECTOR)return mk(X_INIT_LIST,t,at,NULL,NULL);
-    if(t->kind==TY_FLOAT){Expr *e=mk(X_FLOAT,t,at,NULL,NULL);e->real=0.0L;return e;}
+    if(t->kind==TY_FLOAT)return mk(X_FLOAT,t,at,NULL,NULL);
     return integer(at,t,0);
 }
 static void complete_array(Type *t,size_t n,SrcLoc at){
@@ -2347,7 +2381,7 @@ static void init_write(Expr *root,Cursor *c,Expr *item,SrcLoc at){
                         Expr **entry=&newlist->a;
                         for(size_t i=0;i<old->len;i+=width){
                             uint64_t word=0;
-                            for(unsigned j=0;j<width;j++)word|=(uint64_t)(unsigned char)old->bytes[i+j]<<(8*j);
+                            for(unsigned j=0;j<width;j++)word|=(uint64_t)(unsigned char)old->str_bytes[i+j]<<(8*j);
                             *entry=integer(old->loc,t->base,word);entry=&(*entry)->next;
                         }
                     }
@@ -2440,7 +2474,7 @@ static Expr *string_init(Type *t,Expr *e,bool exact){
            (including plain-char mode and C23's unsigned u8 type).
            Copying the representation is ordinarily permitted, but
            constexpr requires each destination value to be exact. */
-        for(size_t i=width-1;i<e->len;i+=width)if((unsigned char)e->bytes[i]&128){
+        for(size_t i=width-1;i<e->len;i+=width)if((unsigned char)e->str_bytes[i]&128){
             fe_semantic_error(e->loc,"%s",constexpr_representation);
             break;
         }

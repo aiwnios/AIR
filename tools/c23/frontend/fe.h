@@ -207,20 +207,49 @@ typedef enum {
   X_PREINC,X_PREDEC,X_POSTINC,X_POSTDEC,X_INIT_LIST,X_STMT_EXPR,X_VLA_SIZE,X_VLA_COUNT,X_NESTED_TYPE_REF,X_ATOMIC,X_UNREACHABLE,X_LABEL_ADDR,X_BIT_INTRINSIC,X_OVERFLOW,X_VA_START,X_VA_COPY,X_VA_END,X_VA_ARG,X_MEM_BUILTIN,X_CLEAR_PADDING,X_PREFETCH,X_FRAME_ADDRESS,X_RETURN_ADDRESS,X_ALLOCA,X_ABORT,X_ISNAN,X_SIGNBIT,X_INVALID_LITERAL
 } ExprKind;
 typedef struct FeNoDiscard FeNoDiscard;
+
+/* Keep Expr within 80 B (align 8, no long double padding): X_FLOAT stores raw
+   IEEE/10B x87 bits in integer/real_exponent, nodiscard metadata lives out-of-line
+   on X_CALL, and mutually exclusive AST payloads share a 16-byte union. */
 struct Expr {
+  uint8_t kind; /* ExprKind */
   bool ordinary_alloca, constexpr_literal;
   bool non_lvalue_initializer; /* GNU cast to union, not a compound literal. */
   bool register_compound; /* register compound literal or its indexed subobject. */
-  ExprKind kind; Type *type; SrcLoc loc;
-  Expr *a,*b,*c,*next; /* next is argument/initializer list; call a=callee,b=args */
-  Var *var; Field *field;
-  Type *of_type; /* VLA sizeof or explicit variably-modified cast type */
-  uint64_t integer; long double real;
-  bool real_raw; uint16_t real_exponent; /* IEEE bits in integer; x87 sign/exponent separately */
-  const char *bytes; size_t len; Stmt *statements;
+  bool real_raw; /* X_FLOAT: raw NaN payload bits; X_CLEAR_PADDING: volatile flag */
+  uint16_t real_exponent; /* X_FLOAT: x87 sign/exponent */
+  Type *type;
+  SrcLoc loc;
+  Expr *a,*b,*next; /* next is argument/initializer list; call a=callee,b=args */
   const Expr *range_init; /* shared immutable value recipe for a GNU range */
-  const FeNoDiscard *nodiscard; /* Allocated only for qualifying call expressions. */
+  union {
+    struct { uint64_t integer; union { Expr *c; const char *int_bytes; }; };
+    struct { const char *str_bytes; size_t len; };
+    struct { Var *var; const char *label_name; };
+    struct { union { Field *field; const char *pad_mask; }; Type *of_type; };
+    Stmt *statements;
+    FeNoDiscard *nodiscard;
+  };
 };
+/* Payload members overlap in the union; only these kinds own a third child. */
+static inline bool fe_expr_has_c(ExprKind k) {
+  return k==X_COND || k==X_ASSIGN || k==X_OVERFLOW || k==X_MEM_BUILTIN;
+}
+static inline Expr *fe_expr_c(const Expr *e) {
+  return fe_expr_has_c((ExprKind)e->kind) ? e->c : NULL;
+}
+/* Union payload accessors: return NULL unless the kind owns that member,
+   so traversal never interprets an overlapping payload as a child or type. */
+static inline Type *fe_expr_of_type(const Expr *e) {
+  return (e->kind==X_CAST || e->kind==X_VLA_SIZE || e->kind==X_VLA_COUNT ||
+          e->kind==X_INIT_LIST || e->kind==X_CLEAR_PADDING) ? e->of_type : NULL;
+}
+static inline Stmt *fe_expr_statements(const Expr *e) {
+  return e->kind==X_STMT_EXPR ? e->statements : NULL;
+}
+static inline Field *fe_expr_field(const Expr *e) {
+  return (e->kind==X_FIELD || e->kind==X_INIT_LIST) ? e->field : NULL;
+}
 typedef struct FeAsmArg FeAsmArg;
 struct FeAsmArg { const char *name,*constraint; Expr *expr; FeAsmArg *next; };
 typedef struct {

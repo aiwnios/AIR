@@ -73,10 +73,10 @@ static CV cstrlen(CL *c,CV source,SrcLoc at){
 }
 static CV cclear_padding(CL *c,const Expr *e){
   Type *t=e->of_type;SrcLoc l=e->loc;CV p=cexpr(c,e->a);
-  if(e->bytes){
-    const unsigned char *mask=(const unsigned char *)e->bytes;
+  if(e->pad_mask){
+    const unsigned char *mask=(const unsigned char *)e->pad_mask;
     Type *byte=c->u8;
-    if(e->integer){byte=fe_alloc(sizeof(*byte));*byte=*c->u8;byte->is_volatile=true;}
+    if(e->real_raw){byte=fe_alloc(sizeof(*byte));*byte=*c->u8;byte->is_volatile=true;}
     for(size_t j=0;j<t->size;){
       if(mask[j]==255){++j;continue;}
       CV offset=cint(c,c->u64,j,l);
@@ -90,7 +90,7 @@ static CV cclear_padding(CL *c,const Expr *e){
         CV zero=cint(c,byte,0,l);
         if(end-j>8){
           CB done=cblock(c);
-          cmemloop(c,cptroff(c,p,offset,l),zero,cint(c,c->u64,end-j,l),true,false,e->integer,l,done);
+          cmemloop(c,cptroff(c,p,offset,l),zero,cint(c,c->u64,end-j,l),true,false,e->real_raw,l,done);
           cplace(c,done,l);j=end;
         }else{
           for(;j<end;++j)cmemstore(c,byte,p,cint(c,c->u64,j,l),zero,l);

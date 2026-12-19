@@ -42,11 +42,11 @@ static void ctexpr(const Expr *e,bool escape,bool *jump){
     bool write=e->kind==X_ASSIGN,update=e->kind==X_PREINC||e->kind==X_POSTINC||
       e->kind==X_PREDEC||e->kind==X_POSTDEC;
     if(write&&e->a->kind==X_VAR)ctwrite(e->a->var,ctstored(e),false);
-    if(e->kind!=X_INT)cttype(e->of_type,jump);
+    if(fe_expr_of_type(e))cttype(fe_expr_of_type(e),jump);
     ctexpr(e->a,escape||e->kind==X_ADDR||update,jump);
     if(e->b!=e->a)ctexpr(e->b,escape,jump);
-    ctexpr(e->c,escape,jump);
-    ctstmt(e->statements,false,jump);
+    ctexpr(fe_expr_c(e),escape,jump);
+    ctstmt(fe_expr_statements(e),false,jump);
   }
 }
 static void ctstmt(const Stmt *s,bool top,bool *jump){

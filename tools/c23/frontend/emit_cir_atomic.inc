@@ -1,8 +1,7 @@
 /* Preserve source-side evaluation and keep non-atomic expected storage
    separate from the atomic object on either compare-exchange outcome. */
 static CV catomic(CL *c,CirAtomic op,Type *t,CV address,CV val,CV desired,SrcLoc at){
-  CirInst i={.op=CIR_ATOMIC_OP,.imm=op,.type=cir_type(t),.a=address,.b=val,.loc=at};
-  if(desired){i.args=fe_alloc(sizeof(*i.args));i.args[0]=desired;i.nargs=1;}
+  CirInst i={.op=CIR_ATOMIC_OP,.imm=op,.hi=desired,.type=cir_type(t),.a=address,.b=val,.loc=at};
   return ci(c,i);
 }
 static CV cgatomic_fetch_padded(CL *c,Type *t,Type *value_type,CV address,CV val,unsigned operation,SrcLoc at){
@@ -25,7 +24,7 @@ static CV cgatomic_fetch_padded(CL *c,Type *t,Type *value_type,CV address,CV val
   return ccast(c,raw,before,value_type,at);
 }
 static CV catomic_expr(CL *c,const Expr *e){
-  const char *name=e->bytes;SrcLoc l=e->loc;
+  const char *name=e->int_bytes;SrcLoc l=e->loc;
   /* The GNU compare-exchange spelling also evaluates a weak flag. The
      single x86 LOCK CMPXCHG implements the always-strong variation. */
   CV a[6]={0};size_t n=0;

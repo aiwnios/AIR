@@ -31,7 +31,7 @@ static bool cinline_expr(const Expr *e){
   case X_ADD:case X_SUB:case X_MUL:case X_DIV:case X_MOD:case X_SHL:case X_SHR:
   case X_AND:case X_XOR:case X_OR:case X_LT:case X_LE:case X_GT:case X_GE:case X_EQ:case X_NE:
   case X_LAND:case X_LOR:case X_COMMA:case X_COND:
-    return cinline_expr(e->a)&&cinline_expr(e->b)&&cinline_expr(e->c);
+    return cinline_expr(e->a)&&cinline_expr(e->b)&&cinline_expr(fe_expr_c(e));
   default:return false;
   }
 }
@@ -75,16 +75,19 @@ static Expr *cinline_operand(const Expr *e,const CInlinePlan *p,unsigned *used,b
      and dereferencing evaluate their pointer operands as values. */
   Expr *a=cinline_operand(e->a,p,used,e->kind==X_ADDR||(e->kind==X_FIELD&&lvalue));
   Expr *b=cinline_operand(e->b,p,used,false);
-  Expr *c=cinline_operand(e->c,p,used,false);
-  if(a==e->a&&b==e->b&&c==e->c)return (Expr*)e;
+  Expr *ec=fe_expr_c(e);
+  Expr *c=cinline_operand(ec,p,used,false);
+  if(a==e->a&&b==e->b&&c==ec)return (Expr*)e;
   Expr *copy=fe_alloc(sizeof(*copy));
-  *copy=*e;copy->a=a;copy->b=b;copy->c=c;copy->next=NULL;
+  *copy=*e;copy->a=a;copy->b=b;
+  if(fe_expr_has_c((ExprKind)copy->kind))copy->c=c;
+  copy->next=NULL;
   return copy;
 }
 static bool cinline_mentions(const Expr *e,const Var *v){
   if(!e)return false;
   if(e->kind==X_VAR&&e->var==v)return true;
-  return cinline_mentions(e->a,v)||cinline_mentions(e->b,v)||cinline_mentions(e->c,v);
+  return cinline_mentions(e->a,v)||cinline_mentions(e->b,v)||cinline_mentions(fe_expr_c(e),v);
 }
 static bool cinline_needs_initial(const CInlinePlan *p,const Var *v){
   const FeAsm *a=p->assembly->assembly;
@@ -248,7 +251,7 @@ static bool cinline_alias_type(const Type *t,const Var *v,bool *used){
 static bool cinline_alias_expr(const Expr *e,const Var *v,bool *used){
   for(;e;e=e->next){
     if(e->kind==X_VAR&&e->var==v)return false;
-    if(!cinline_alias_type(e->of_type,v,used)||!cinline_alias_uses(e->statements,v,used))return false;
+    if(!cinline_alias_type(fe_expr_of_type(e),v,used)||!cinline_alias_uses(fe_expr_statements(e),v,used))return false;
     if(e->kind==X_CALL){
       bool mentions=false;
       for(const Expr *a=e->b;a;a=a->next)
@@ -270,7 +273,7 @@ static bool cinline_alias_expr(const Expr *e,const Var *v,bool *used){
       }
     }
     if(!cinline_alias_expr(e->a,v,used)||!cinline_alias_expr(e->b,v,used)||
-       !cinline_alias_expr(e->c,v,used))return false;
+       !cinline_alias_expr(fe_expr_c(e),v,used))return false;
   }
   return true;
 }

@@ -12,7 +12,7 @@ static bool same(const Expr *a,const Expr *b){
     if(a==b)return true;
     if(!a||!b||a->kind!=b->kind)return false;
     if(a->kind==X_VAR)return a->var==b->var;
-    if(a->kind==X_LABEL_ADDR)return a->var==b->var && strcmp(a->bytes,b->bytes)==0;
+    if(a->kind==X_LABEL_ADDR)return a->var==b->var && strcmp(a->label_name,b->label_name)==0;
     return false;
 }
 static bool pointer(Type *t){return t->kind==TY_PTR||t->kind==TY_ARRAY||t->kind==TY_FN;}
@@ -124,7 +124,7 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
     if(off>im->len || t->size>im->len-off)fe_error(e->loc,"initializer exceeds object size");
     unsigned char *dst=im->bytes?im->bytes+off:NULL;
     if(e->kind==X_STRING&&t->kind==TY_ARRAY){if(e->len>t->size)fe_error(e->loc,"string exceeds static array size");
-        if(dst)memcpy(dst,e->bytes,e->len);
+        if(dst)memcpy(dst,e->str_bytes,e->len);
         return;}
     if(t->kind==TY_COMPLEX){
         if(e->kind==X_INIT_LIST&&!e->a)return; /* zeroed by the static image */
@@ -257,11 +257,11 @@ const char *cir_string_literal(CirModule *m,const Expr *e){
     for(size_t i=0;i<m->ndata;i++){
         const CirData *d=&m->data[i];
         if(d->readonly&&d->internal&&d->size==e->len&&d->align==e->type->align&&d->bytes&&
-           !strncmp(d->name,prefix,sizeof(prefix)-1)&&!memcmp(d->bytes,e->bytes,e->len))return d->name;
+           !strncmp(d->name,prefix,sizeof(prefix)-1)&&!memcmp(d->bytes,e->str_bytes,e->len))return d->name;
     }
     char n[64];snprintf(n,sizeof(n),"%s%zu",prefix,m->ndata);
     const char *name=fe_copy(n,strlen(n));
-    cir_add_data(m,(CirData){.name=name,.size=e->len,.align=e->type->align,.internal=true,.readonly=true,.bytes=(const unsigned char *)e->bytes});
+    cir_add_data(m,(CirData){.name=name,.size=e->len,.align=e->type->align,.internal=true,.readonly=true,.bytes=(const unsigned char *)e->str_bytes});
     return name;
 }
 static void validate_target(const Expr *e){
@@ -274,7 +274,7 @@ static const char *target(CirModule *m,const Expr *e){
     validate_target(e);
     if(e->kind==X_VAR)return fe_link_name(e->var);
     if(e->kind==X_STRING)return cir_string_literal(m,e);
-    return cir_c_label(m,e->var,e->bytes);
+    return cir_c_label(m,e->var,e->label_name);
 }
 /* Admit a constant ELF address only if its casts preserve the whole
    address. A cast through a narrow C integer needs runtime materialization. */

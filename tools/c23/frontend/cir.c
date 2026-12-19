@@ -79,7 +79,7 @@ static bool record_parts(const Type *t,unsigned offset,unsigned *lanes) {
   }
 }
 CirType cir_type(const Type *t) {
-  if (!t) return (CirType){CIR_VOID,0,0,1,0};
+  if (!t) return (CirType){.kind=CIR_VOID,.bits=0,.size=0,.align=1,.flags=0};
   CirKind k;
   if (t->kind == TY_VOID) k = CIR_VOID;
   else if (t->kind == TY_FLOAT) k = CIR_FLOAT;
@@ -100,11 +100,15 @@ CirType cir_type(const Type *t) {
   /* A complete X87/X87UP pair is passed on the stack, but returned in ST0.
      CIR_ABI_X87 encodes that whole result, not a packed per-lane class. */
   unsigned abi=complex_x87?CIR_ABI_COMPLEX_X87:by_memory?0:x87?CIR_ABI_X87:sse128?CIR_ABI_SSE128:lanes[0]|(lanes[1]<<2);
-  return (CirType){k, k == CIR_PTR ? 64 : t->bits,
-    k == CIR_PTR ? 8 : t->size, k == CIR_PTR ? 8 : t->align,
-    (t->uns ? CIR_UNSIGNED : 0) | (t->is_volatile ? CIR_VOLATILE : 0) |
-    (t->is_atomic ? CIR_ATOMIC : 0) | (fe_is_bool(t) ? CIR_BOOL : 0) |
-    (by_memory||x87?CIR_BY_MEMORY:0), abi};
+  return (CirType){
+    .kind = (uint8_t)k,
+    .flags = (uint8_t)((t->uns ? CIR_UNSIGNED : 0) | (t->is_volatile ? CIR_VOLATILE : 0) |
+                       (t->is_atomic ? CIR_ATOMIC : 0) | (fe_is_bool(t) ? CIR_BOOL : 0) |
+                       (by_memory||x87 ? CIR_BY_MEMORY : 0)),
+    .abi = (uint8_t)abi,
+    .bits = k == CIR_PTR ? 64 : t->bits,
+    .size = k == CIR_PTR ? 8 : t->size,
+    .align = k == CIR_PTR ? 8 : t->align};
 }
 CirFn *cir_function(CirModule *m, const char *name, CirType result,
                     const CirType *params, size_t nparams, bool internal, bool variadic) {
@@ -130,6 +134,29 @@ static bool terminator(CirOp op) {
   return (op>=CIR_JUMP&&op<=CIR_UNREACHABLE)||op==CIR_INDIRECT_JUMP||op==CIR_SWITCH;
 }
 
+CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types) {
+  if (nargs > UINT32_MAX || nfixed > nargs) fe_error((SrcLoc){0}, "CIR: too many call arguments");
+  if (!nargs) return NULL;
+  /* Pack CirCall header, optional CirType array, and CirId array into one allocation. */
+  if (with_types && nargs > SIZE_MAX / sizeof(CirType))
+    fe_error((SrcLoc){0}, "CIR: call argument table overflow");
+  size_t types_bytes = with_types ? nargs * sizeof(CirType) : 0;
+  if (types_bytes > SIZE_MAX - sizeof(CirCall) ||
+      nargs > (SIZE_MAX - sizeof(CirCall) - types_bytes) / sizeof(CirId))
+    fe_error((SrcLoc){0}, "CIR: call argument table overflow");
+  size_t total = sizeof(CirCall) + types_bytes + nargs * sizeof(CirId);
+  char *raw = fe_alloc(total);
+  CirCall *c = (CirCall *)raw;
+  char *p = raw + sizeof(CirCall);
+  if (with_types) {
+    c->arg_types = (CirType *)p;
+    p += types_bytes;
+  }
+  c->args = (CirId *)p;
+  c->nargs = (unsigned)nargs;
+  c->nfixed = (unsigned)nfixed;
+  return c;
+}
 CirId cir_push(CirFn *f, CirId block, CirInst inst) {
   if (!block || block>f->len) fe_error(inst.loc,"CIR: invalid block");
   CirBlock *b=&f->blocks[block-1];
@@ -138,7 +165,13 @@ CirId cir_push(CirFn *f, CirId block, CirInst inst) {
   bool value=inst.type.kind!=CIR_VOID && inst.op!=CIR_STORE && inst.op!=CIR_COPY && !terminator(inst.op);
   if (value && f->next_id==UINT_MAX) fe_error(inst.loc,"CIR: too many values");
   inst.id=value ? f->next_id++ : 0;
-  b->inst=grow(b->inst,&b->cap,b->len,sizeof *b->inst);
+  if(b->len==b->cap){
+    size_t n=b->cap?b->cap*2:4;
+    if(b->cap>SIZE_MAX/2||n>SIZE_MAX/sizeof *b->inst)fe_error(inst.loc,"CIR: vector size overflow");
+    void *p=realloc(b->inst,n*sizeof *b->inst);
+    if(!p)fe_error(inst.loc,"CIR: out of memory");
+    b->inst=p;b->cap=n;
+  }
   b->inst[b->len++]=inst;
   return inst.id;
 }
@@ -217,7 +250,7 @@ void cir_verify(const CirModule *m) {
         if (i->op==CIR_JUMP || i->op==CIR_BRANCH) check_target(f,i->yes,i);
         if (i->op==CIR_BRANCH) { check_value(f,i->a,i); check_target(f,i->no,i); }
         if(i->op==CIR_LABEL_MARK){
-          const char *sym=i->symbol;
+          const char *sym=i->sym;
           if(k||i->id||i->type.kind!=CIR_VOID||!sym||strncmp(sym,".Lc23_label.",12)||
              sym[strspn(sym,".Lc23_label0123456789abcdef")])
             fe_error(i->loc,"CIR: malformed assembler label marker");
@@ -230,7 +263,7 @@ void cir_verify(const CirModule *m) {
         if(i->op==CIR_SWITCH){
           check_value(f,i->a,i);
           const CirSwitch *d=i->dispatch;
-          if(!d||!d->cases||!d->count||i->b||i->yes||i->no||i->nargs)
+          if(!d||!d->cases||!d->count||i->b)
             fe_error(i->loc,"CIR: malformed switch");
           check_target(f,d->fallback,i);
           uint64_t prev=0;
@@ -249,8 +282,7 @@ void cir_verify(const CirModule *m) {
           fe_error(i->loc,"CIR: inconsistent return value");
         if (i->op==CIR_BIT_INTRINSIC) {
           check_value(f,i->a,i);
-          if(i->imm<FE_BIT_CTZ||i->imm>FE_BIT_CLRSB||i->type.kind!=CIR_INT||
-             i->b||i->yes||i->no||i->nargs)
+          if(i->imm<FE_BIT_CTZ||i->imm>FE_BIT_CLRSB||i->type.kind!=CIR_INT||i->b)
             fe_error(i->loc,"CIR: malformed bit intrinsic");
         }
         if(i->op==CIR_VA_ARG){
@@ -263,7 +295,7 @@ void cir_verify(const CirModule *m) {
           if(i->op==CIR_VA_COPY)check_value(f,i->b,i);
           if(i->op==CIR_VA_START&&!f->variadic)fe_error(i->loc,"va_start in non-variadic function");
         }
-        if (i->op==CIR_TLS_ADDR && (!i->symbol||i->type.kind!=CIR_PTR||i->a||i->b))
+        if (i->op==CIR_TLS_ADDR && (!i->sym||i->type.kind!=CIR_PTR||i->a||i->b))
           fe_error(i->loc,"CIR: malformed TLS address");
         if (i->op==CIR_STACK_SAVE && (i->type.kind!=CIR_PTR||i->a||i->b))
           fe_error(i->loc,"CIR: malformed dynamic stack mark");
@@ -275,22 +307,23 @@ void cir_verify(const CirModule *m) {
         if(i->op==CIR_ALLOCA&&(i->type.kind!=CIR_PTR||!i->a||i->b||!f->has_alloca))
           fe_error(i->loc,"CIR: malformed function-lifetime stack allocation");
         if(i->op==CIR_OVERFLOW){
-          if(!i->a||!i->b||i->nargs!=1||!i->args||!i->arg_types||
-             i->arg_types[0].kind!=CIR_INT||!i->arg_types[0].bits||i->arg_types[0].bits>128||
-             !(i->type.flags&CIR_BOOL)||i->imm>C_OV_MUL)
+          const CirCall *oc=i->call;
+          if(!i->a||!i->b||!oc||oc->nargs!=1||!oc->args||!oc->arg_types||
+             oc->arg_types[0].kind!=CIR_INT||!oc->arg_types[0].bits||oc->arg_types[0].bits>128||
+             !(i->type.flags&CIR_BOOL)||i->subop>C_OV_MUL)
             fe_error(i->loc,"CIR: malformed integer overflow operation");
-          check_value(f,i->args[0],i);
+          check_value(f,oc->args[0],i);
         }
         if (i->op==CIR_ATOMIC_OP) {
           bool fence=i->imm==C_ATOMIC_THREAD_FENCE||i->imm==C_ATOMIC_SIGNAL_FENCE;
-          if(i->imm>C_ATOMIC_SIGNAL_FENCE || (i->nargs!= (i->imm==C_ATOMIC_COMPARE?1u:0u)) ||
+          if(i->imm>C_ATOMIC_SIGNAL_FENCE || (!!i->hi != (i->imm==C_ATOMIC_COMPARE)) ||
              (!fence&&!i->a) || (fence&&(i->type.kind!=CIR_VOID||i->a||i->b)) ||
              (!fence&&((i->imm==C_ATOMIC_LOAD)==!!i->b)))
             fe_error(i->loc,"CIR: malformed atomic operation");
-          if(i->nargs)check_value(f,i->args[0],i);
+          if(i->hi)check_value(f,(CirId)i->hi,i);
         }
         if (i->op==CIR_ASM) {
-          const CirAsm *a=i->assembly;
+          const CirAsm *a=i->asm_data;
           if (!a || !a->text || a->nops>30 || (a->nops && !a->ops) ||
               a->labels.len>30 || a->label_spellings.len!=a->labels.len)
             fe_error(i->loc,"CIR: malformed inline assembler");
@@ -320,10 +353,11 @@ void cir_verify(const CirModule *m) {
           }
         }
         if (i->op==CIR_CALL) {
-          if(i->nfixed>i->nargs||(!i->variadic&&i->nfixed))
+          size_t nargs=cir_nargs(i), nfixed=cir_nfixed(i);
+          if(nfixed>nargs||(!cir_variadic(i)&&nfixed))
             fe_error(i->loc,"CIR: invalid fixed arguments on variadic call");
-          if (!i->symbol) check_value(f,i->a,i);
-          for (size_t a=0;a<i->nargs;++a) check_value(f,i->args[a],i);
+          if (!i->sym) check_value(f,i->a,i);
+          for (size_t a=0;a<nargs;++a) check_value(f,i->call->args[a],i);
         }
       }
     }
@@ -379,7 +413,7 @@ void cir_dump(FILE *out,const CirModule *m) {
         fputs(opname(i->op),out);
         if (i->type.kind!=CIR_VOID) { fputc(' ',out); print_type(out,i->type); }
         if(i->op==CIR_VA_ARG){fputs(" of ",out);print_type(out,*i->va_type);}
-        if (i->symbol) fprintf(out," @%s",i->symbol);
+        if (cir_symbol(i)) fprintf(out," @%s",cir_symbol(i));
         if (i->a) fprintf(out," %%%u",i->a);
         if (i->b) fprintf(out," %%%u",i->b);
         if(i->op==CIR_SWITCH){
@@ -403,7 +437,7 @@ void cir_dump(FILE *out,const CirModule *m) {
           if(i->op==CIR_VA_START&&!f->variadic)fe_error(i->loc,"va_start in non-variadic function");
         }
         if (i->op==CIR_ASM) {
-          const CirAsm *a=i->assembly;
+          const CirAsm *a=i->asm_data;
           fprintf(out," %s operands=%zu",a->is_volatile?"volatile":"ordinary",a->nops);
           for (size_t j=0;j<a->nops;j++) {
             const CirAsmOperand *op=a->ops+j;
@@ -421,14 +455,14 @@ void cir_dump(FILE *out,const CirModule *m) {
           fprintf(out," %s",names[i->imm]);
         }
         if (i->op==CIR_ATOMIC_OP) fprintf(out," kind=%llu",(unsigned long long)i->imm);
-        if (i->op==CIR_FCONST){
-          if(i->fconst_raw)fprintf(out," bits=0x%jx:0x%jx",(uintmax_t)i->hi,(uintmax_t)i->imm);
-          else fprintf(out," %La",i->real);
-        }
+        if (i->op==CIR_FCONST)
+          fprintf(out," bits=0x%jx:0x%jx",(uintmax_t)i->hi,(uintmax_t)i->imm);
         if (i->op==CIR_FRAME_ADDRESS||i->op==CIR_RETURN_ADDRESS)fprintf(out," depth=%u",(unsigned)i->imm);
-        for (size_t a=0;a<i->nargs;++a) fprintf(out," %%%u",i->args[a]);
-        if (i->yes) fprintf(out," bb%u",i->yes);
-        if (i->no) fprintf(out," bb%u",i->no);
+        for (size_t a=0;a<cir_nargs(i);++a) fprintf(out," %%%u",cir_arg(i,a));
+        if (i->op==CIR_JUMP||i->op==CIR_BRANCH||i->op==CIR_LABEL_ADDR) {
+          if (i->yes) fprintf(out," bb%u",i->yes);
+          if (i->op==CIR_BRANCH && i->no) fprintf(out," bb%u",i->no);
+        }
         fputc('\n',out);
       }
     }

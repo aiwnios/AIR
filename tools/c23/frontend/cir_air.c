@@ -275,10 +275,11 @@ static void local_use(Fn *s,const CirInst *i){
        !forwarded_type(i->type)||v->private_bytes!=i->type.size)v->private_bytes=0;
   }
   if(i->b)s->values[i->b].private_bytes=0;
-  for(size_t n=0;n<i->nargs;n++)s->values[i->args[n]].private_bytes=0;
-  if(i->assembly)for(size_t n=0;n<i->assembly->nops;n++){
-    s->values[i->assembly->ops[n].address].private_bytes=0;
-    s->values[i->assembly->ops[n].value].private_bytes=0;
+  for(size_t n=0;n<cir_nargs(i);n++)s->values[cir_arg(i,n)].private_bytes=0;
+  const CirAsm *ca=cir_assembly(i);
+  if(ca)for(size_t n=0;n<ca->nops;n++){
+    s->values[ca->ops[n].address].private_bytes=0;
+    s->values[ca->ops[n].value].private_bytes=0;
   }
 }
 static unsigned frame(Fn *s,uint64_t size,uint64_t align) {
@@ -441,7 +442,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
   AirOp op=AIR_NOP;
   switch(i->op) {
   case CIR_ASM:return lower_asm(s,i);
-  case CIR_LABEL_MARK:mark_elf_label(s,i->symbol);return 0;
+  case CIR_LABEL_MARK:mark_elf_label(s,i->sym);return 0;
   case CIR_LABEL_ADDR:return put(s,AIR_LADDR,AIR_U64,0,0,(int)s->blockmap[i->yes],0);
   case CIR_RETURN_ADDRESS:case CIR_FRAME_ADDRESS:{
     if(i->imm>=AIR_MAX_VALUES)fe_error(s->at,"frame address depth exceeds native instruction budget");
@@ -486,11 +487,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
   }
   case CIR_VLA_ALLOC:return put(s,AIR_STACK_ALLOC,AIR_U64,a,0,(int)i->hi,0);
   case CIR_CONST:return normalize(s,put(s,AIR_IMM,at,0,0,0,i->imm),t);
-  case CIR_FCONST:{
-    if(i->fconst_raw)return put(s,AIR_IMM,at,0,0,0,i->imm);
-    uint64_t bits=0;if(t.bits==32){float v=(float)i->real;uint32_t x;memcpy(&x,&v,4);bits=x;}
-    else {double v=(double)i->real;memcpy(&bits,&v,8);}return put(s,AIR_IMM,at,0,0,0,bits);
-  }
+  case CIR_FCONST:return put(s,AIR_IMM,at,0,0,0,i->imm);
   case CIR_LOCAL:{
     unsigned addr=frame(s,i->imm,i->hi);
     if(s->values[i->id].fixed_frame)
@@ -505,25 +502,25 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned idx=f->ncalls++;
     f->calls[idx]=(AirCall){.is_short=1,.x64_tls_gd=1,
       .short_data_idx=(int)symbol(s->symbols,"__tls_get_addr",false),
-      .tls_gd_data_idx=(int)symbol(s->symbols,i->symbol,false)};
+      .tls_gd_data_idx=(int)symbol(s->symbols,i->sym,false)};
     return put(s,AIR_CALL,AIR_U64,0,0,(int)idx,0);
   }
   case CIR_SYMBOL:{
     if(s->code_model!=CIR_PIC)
       return put(s,AIR_X64_ABS_ADDR32,s->code_model==CIR_ABSOLUTE_KERNEL?AIR_I64:AIR_U64,
-                 0,0,(int)symbol(s->symbols,i->symbol,false),i->imm);
-    const CirVisibility *vis=cir_symbol_visibility(s->module,i->symbol);
+                 0,0,(int)symbol(s->symbols,i->sym,false),i->sym_imm);
+    const CirVisibility *vis=cir_symbol_visibility(s->module,i->sym);
     /* A required hidden definition binds within the output ELF image.
        Address it at the use site, without an absolute pointer slot. An
        undefined weak reference can resolve to the absolute zero address
        and needs the ordinary ELF slot path even when it is hidden. */
     if((vis&&!vis->weak_undefined&&
         (vis->visibility==FE_VIS_HIDDEN||vis->visibility==FE_VIS_INTERNAL)) ||
-       (!vis&&is_local_data(s->symbols,i->symbol)))
-      return put(s,AIR_DATA_ADDR,AIR_U64,0,0,(int)symbol(s->symbols,i->symbol,false),i->imm);
+       (!vis&&is_local_data(s->symbols,i->sym)))
+      return put(s,AIR_DATA_ADDR,AIR_U64,0,0,(int)symbol(s->symbols,i->sym,false),i->sym_imm);
     /* An explicit read-only address slot gives the linker a PIC-compatible
        reference even for preemptible or undefined ELF objects/functions. */
-    unsigned addr=put(s,AIR_DATA_ADDR,AIR_U64,0,0,(int)symbol(s->symbols,i->symbol,true),0);
+    unsigned addr=put(s,AIR_DATA_ADDR,AIR_U64,0,0,(int)symbol(s->symbols,i->sym,true),0);
     return put(s,AIR_LOAD,AIR_U64,addr,0,8,0);
   }
   case CIR_ATOMIC_OP:return lower_atomic(s,i,a,b);
@@ -563,29 +560,38 @@ static unsigned lower(Fn *s,const CirInst *i) {
     return put(s,fp(l)?AIR_FCMP:AIR_ICMP,AIR_U64,a,b,cc,0);
   }
   case CIR_CALL:{
-    unsigned *args=i->nargs?fe_alloc(i->nargs*sizeof *args):NULL;CirType *types=i->nargs?fe_alloc(i->nargs*sizeof *types):NULL;
-    for(size_t n=0;n<i->nargs;n++){args[n]=get(s,i->args[n]);types[n]=i->arg_types?i->arg_types[n]:s->values[i->args[n]].type;}
-    if(i->ms_abi){
-      if(i->variadic||!(t.kind==CIR_VOID||t.kind==CIR_PTR||(t.kind==CIR_INT&&t.bits<=64)))
+    size_t nargs=cir_nargs(i);
+    const CirId *cargs=cir_args(i);
+    const CirType *ctypes=cir_arg_types(i);
+    unsigned args_buf[16];CirType types_buf[16];
+    unsigned *args=nargs>16?fe_alloc(nargs*sizeof *args):args_buf;
+    CirType *types=nargs>16?fe_alloc(nargs*sizeof *types):types_buf;
+    for(size_t n=0;n<nargs;n++){args[n]=get(s,cargs[n]);types[n]=ctypes?ctypes[n]:s->values[cargs[n]].type;}
+    unsigned out;
+    if(cir_ms_abi(i)){
+      if(cir_variadic(i)||!(t.kind==CIR_VOID||t.kind==CIR_PTR||(t.kind==CIR_INT&&t.bits<=64)))
         fe_error(i->loc,"ms_abi calls require a fixed prototype and scalar integer/pointer result");
       AirFunction *f=&s->f;unsigned start=f->ncall_args;
-      for(size_t n=0;n<i->nargs;n++){
+      for(size_t n=0;n<nargs;n++){
         if(!(types[n].kind==CIR_PTR||(types[n].kind==CIR_INT&&types[n].bits<=64)))
           fe_error(i->loc,"unsupported ms_abi argument: only scalar integers and pointers are implemented");
         arg_push(s,(AirCallArg){.val=args[n]});
       }
       f->calls=more(f->calls,&f->callcap,f->ncalls+1,sizeof *f->calls);
       unsigned ci=f->ncalls++;
-      f->calls[ci]=(AirCall){.arg_start=start,.nargs=f->ncall_args-start,.is_short=!!i->symbol,
-        .short_data_idx=i->symbol?(int)symbol(s->symbols,i->symbol,false):0,.x64_ms_abi=1};
+      f->calls[ci]=(AirCall){.arg_start=start,.nargs=f->ncall_args-start,.is_short=!!i->sym,
+        .short_data_idx=i->sym?(int)symbol(s->symbols,i->sym,false):0,.x64_ms_abi=1};
       unsigned result=put(s,AIR_CALL,word(s,t),a,0,(int)ci,0);
       if(t.flags&CIR_BOOL)result=put(s,AIR_ZEXT,AIR_U64,result,0,1,0);
-      return normalize(s,result,t);
+      out=normalize(s,result,t);
+    }else{
+      unsigned x=call(s,i->sym,a,args,types,nargs,t,cir_variadic(i),cir_nfixed(i));
+      if(s->f.x64_skip_rax_setup&&cir_variadic(i)&&cir_private_direct_call(i))
+        s->f.calls[s->f.ncalls-1].x64_skip_rax_setup=1;
+      out=awide(t)?widen_abi(s,x,t):x;
     }
-    unsigned x=call(s,i->symbol,a,args,types,i->nargs,t,i->variadic,i->nfixed);
-    if(s->f.x64_skip_rax_setup&&i->variadic&&i->private_direct_call)
-      s->f.calls[s->f.ncalls-1].x64_skip_rax_setup=1;
-    return awide(t)?widen_abi(s,x,t):x;
+    if(nargs>16){free(args);free(types);}
+    return out;
   }
   default:fe_error(s->at,"CIR backend: no value lowering for opcode %u",i->op);
   }
@@ -623,7 +629,7 @@ static void prepare(Fn *s) {
       }
       /* Physical frame introspection exposes addresses not expressed in CIR. */
       if(i->op==CIR_FRAME_ADDRESS)s->forward_local_stores=false;
-      if(i->returns_twice||i->op==CIR_ASM||i->op==CIR_FRAME_ADDRESS||
+      if(cir_returns_twice(i)||i->op==CIR_ASM||i->op==CIR_FRAME_ADDRESS||
          i->op==CIR_RETURN_ADDRESS||i->op==CIR_LABEL_MARK||
          i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP)
         s->rematerialize_frame=false;
@@ -638,7 +644,7 @@ static void prepare(Fn *s) {
       if(!s->forward_local_stores||i->op==CIR_ASM||i->op==CIR_RETURN_ADDRESS||
          i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP||
          i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||i->op==CIR_VLA_ALLOC||
-         (i->op==CIR_CALL&&(i->returns_twice||!i->symbol)))
+         (i->op==CIR_CALL&&(cir_returns_twice(i)||!i->sym)))
         s->promote_entry_locals=false;
     }
   }
@@ -648,9 +654,10 @@ static void prepare(Fn *s) {
     const CirInst *i=&c->blocks[j].inst[k];export_if(s,j+1,i->a);export_if(s,j+1,i->b);
     if(s->forward_local_stores)local_use(s,i);
     if(s->promote_entry_locals)entry_local_use(s,j+1,i);
-    for(size_t n=0;n<i->nargs;n++)export_if(s,j+1,i->args[n]);
-    if(i->assembly)for(size_t n=0;n<i->assembly->nops;n++){
-      export_if(s,j+1,i->assembly->ops[n].address);export_if(s,j+1,i->assembly->ops[n].value);
+    for(size_t n=0;n<cir_nargs(i);n++)export_if(s,j+1,cir_arg(i,n));
+    const CirAsm *ca=cir_assembly(i);
+    if(ca)for(size_t n=0;n<ca->nops;n++){
+      export_if(s,j+1,ca->ops[n].address);export_if(s,j+1,ca->ops[n].value);
     }
   }
   if(s->promote_entry_locals){
@@ -709,7 +716,8 @@ static void translate(Fn *s) {
       if(s->memret)s->retbuf=put(s,AIR_ARG,AIR_U64,0,0,0,0);
       /* Capture physical parameter registers before reconstructing any
          aggregate homes. All AIR_ARG instructions precede setters/loads. */
-      unsigned *words=fe_alloc((f->argc?f->argc:1)*sizeof *words);
+      unsigned words_buf[16];
+      unsigned *words=f->argc>16?fe_alloc(f->argc*sizeof *words):words_buf;
       for(size_t p=0;p<c->nparams;p++){
         if(empty_abi(c->params[p]))continue;
         unsigned abi=s->param_abi[p],slot=s->param_slot[p];
@@ -732,6 +740,7 @@ static void translate(Fn *s) {
         }
         s->args[p]=home;
       }
+      if(f->argc>16)free(words);
       if(s->memret && c->len>1){
         f->vars=more(f->vars,&f->varcap,f->nvars+1,sizeof *f->vars);
         unsigned id=f->nvars++;f->vars[id]=(AirVar){AIR_U64,1};
@@ -940,7 +949,7 @@ static void c23_sibling_calls(Fn *s){
   if(f->ret_f64||f->extra_frame||f->x64_realign_rsp)return;
   for(size_t j=0;j<s->src->len;++j)
     for(size_t k=0;k<s->src->blocks[j].len;++k)
-      if(s->src->blocks[j].inst[k].returns_twice)return;
+      if(cir_returns_twice(&s->src->blocks[j].inst[k]))return;
   for(unsigned j=0;j<f->ncalls;++j){
     const AirCall *c=&f->calls[j];
     if(!c->is_short||c->is_vararg||c->ret_f64||c->x64_ms_abi||c->x64_tls_gd)return;
@@ -984,7 +993,7 @@ static bool c23_shared_passes_safe(const CirFn *f,const CirOptions *o){
      f->variadic||f->has_alloca||f->noipa)return false;
   for(size_t j=0;j<f->len;j++)for(size_t k=0;k<f->blocks[j].len;k++){
     const CirInst *i=&f->blocks[j].inst[k];
-    if(i->returns_twice||(i->type.flags&(CIR_VOLATILE|CIR_ATOMIC)))return false;
+    if(cir_returns_twice(i)||(i->type.flags&(CIR_VOLATILE|CIR_ATOMIC)))return false;
     switch(i->op){
     case CIR_ASM:case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
     case CIR_ATOMIC_OP:case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:
@@ -1008,14 +1017,14 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       for(size_t i=0;(!verify_placement||local_pic)&&i<m->fns[j]->blocks[k].len;i++){
         const CirInst *in=&m->fns[j]->blocks[k].inst[i];
         if(in->op!=CIR_ASM)continue;
-        const char *p=in->assembly->text;
+        const char *p=in->asm_data->text;
         /* An assembler directive can change binding; plain instructions
            cannot. Fail closed even for a dot in a comment. */
         if(local_pic&&strchr(p,'.'))local_pic=false;
         if(verify_placement)continue;
         verify_placement=strstr(p,".align")||strstr(p,".balign")||strstr(p,".p2align");
-        for(size_t j=0;!verify_placement&&j<in->assembly->nops;j++)
-          verify_placement=fe_asm_flag_constraint(in->assembly->ops[j].constraint);
+        for(size_t j=0;!verify_placement&&j<in->asm_data->nops;j++)
+          verify_placement=fe_asm_flag_constraint(in->asm_data->ops[j].constraint);
       }
   }
   FILE *destination=out;
@@ -1089,7 +1098,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         fprintf(out,"\t# AIR LICM %s: hoists=%u\n",s.src->name,shared_stats.licm_hoists);
     }
     function_output(out,&s,&code,&rel);air_machine_code_dispose(&code);air_relocs_dispose(&rel);
-    free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);
+    free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free((void *)s.f.param_stack);
     free(s.f.switches);free(s.f.switch_cases);
     free(s.debug_locs);free(s.debug_rows);
     free(s.cfi);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);
@@ -1129,7 +1138,8 @@ FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
       const CirInst *i=&fn->blocks[b].inst[j];
       if(i->type.kind==CIR_FLOAT&&i->type.bits==80)
         fe_error(i->loc,"x87 operation requires a disabled register file");
-      if(i->arg_types)for(size_t n=0;n<i->nargs;n++)if(i->arg_types[n].kind==CIR_FLOAT&&i->arg_types[n].bits==80)
+      const CirType *at=cir_arg_types(i);
+      if(at)for(size_t n=0;n<cir_nargs(i);n++)if(at[n].kind==CIR_FLOAT&&at[n].bits==80)
         fe_error(i->loc,"x87 argument requires a disabled register file");
     }
   }

@@ -146,12 +146,11 @@ static CV ccomplex_multiply(CL *c,Type *t,CComplexPair a,CComplexPair b,SrcLoc l
   /* Use the target's compiler-runtime ABI, including NaN/Inf recovery
      rather than the incomplete four-multiply formula alone. No external
      frontend compiles these operands. The hosted link supplies libgcc. */
-  CirId *args=fe_alloc(4*sizeof(*args));
-  CirType *types=fe_alloc(4*sizeof(*types));
-  args[0]=a.real;args[1]=a.imag;args[2]=b.real;args[3]=b.imag;
-  for(unsigned n=0;n<4;n++)types[n]=cir_type(component);
+  CirCall *call=cir_call_alloc(4,0,true);
+  call->args[0]=a.real;call->args[1]=a.imag;call->args[2]=b.real;call->args[3]=b.imag;
+  for(unsigned n=0;n<4;n++)call->arg_types[n]=cir_type(component);
   return ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(t),.loc=l,
-    .symbol=symbol,.args=args,.arg_types=types,.nargs=4});
+    .sym=symbol,.call=call});
 }
 static CV ccomplex_compare(CL *c,const Expr *e){
   Type *x=e->a->type,*y=e->b->type;
@@ -225,7 +224,7 @@ static CV cexpr(CL *c,const Expr *e){
   if(e->type->kind==TY_VECTOR&&e->type->is_volatile)
     fe_error(e->loc,"native volatile V4SF accesses are not implemented");
   Type *t=e->type;SrcLoc l=e->loc;CV a,b,p;switch(e->kind){
-  case X_INT:if(t->bits>64&&e->bytes){uint64_t lo,hi;p_const_words(NULL,(Expr*)e,&lo,&hi);
+  case X_INT:if(t->bits>64&&e->int_bytes){uint64_t lo,hi;p_const_words(NULL,(Expr*)e,&lo,&hi);
     return ci(c,(CirInst){.op=CIR_CONST,.type=cir_type(t),.imm=lo,.hi=hi,.loc=l});}
     return cint(c,t,e->integer,l);
   case X_VLA_SIZE:
@@ -278,9 +277,8 @@ static CV cexpr(CL *c,const Expr *e){
     return cbinary(c,X_GT,u,magnitude,cint(c,u,inf,l),l);
   }
   case X_FLOAT:
-    if(e->real_raw)return ci(c,(CirInst){.op=CIR_FCONST,.type=cir_type(t),.imm=e->integer,
-        .hi=e->real_exponent,.fconst_raw=true,.loc=l});
-    return cfloat(c,t,e->real,l);
+    return ci(c,(CirInst){.op=CIR_FCONST,.type=cir_type(t),.imm=e->integer,
+        .hi=e->real_exponent,.loc=l});
   case X_ATOMIC:return catomic_expr(c,e);
   case X_VA_START:case X_VA_COPY:case X_VA_END:{
     a=cexpr(c,e->a);b=e->b?cexpr(c,e->b):0;
@@ -303,16 +301,16 @@ static CV cexpr(CL *c,const Expr *e){
     CirAsmOperand *op=fe_alloc(sizeof(*op));
     *op=(CirAsmOperand){.constraint="r",.type=cir_type(e->a->type),.value=cexpr(c,e->a)};
     *a=(CirAsm){.text=text[e->integer],.extended=true,.is_volatile=true,.ops=op,.nops=1,.serial=++*c->asmserial};
-    ci(c,(CirInst){.op=CIR_ASM,.assembly=a,.loc=l});return 0;
+    ci(c,(CirInst){.op=CIR_ASM,.asm_data=a,.loc=l});return 0;
   }
   case X_CLEAR_PADDING:return cclear_padding(c,e);
   case X_MEM_BUILTIN:return cmemory_builtin(c,e);
   case X_OVERFLOW:{
     a=cexpr(c,e->a);b=cexpr(c,e->b);p=cexpr(c,e->c);
-    CirId *destination=fe_alloc(sizeof(*destination));*destination=p;
-    CirType *stored=fe_alloc(sizeof(*stored));*stored=cir_type(e->c->type->base);
-    return ci(c,(CirInst){.op=CIR_OVERFLOW,.type=cir_type(t),.imm=e->integer,
-      .a=a,.b=b,.args=destination,.arg_types=stored,.nargs=1,.loc=l});
+    CirCall *oc=cir_call_alloc(1,0,true);
+    oc->args[0]=p;oc->arg_types[0]=cir_type(e->c->type->base);
+    return ci(c,(CirInst){.op=CIR_OVERFLOW,.type=cir_type(t),.subop=(uint8_t)e->integer,
+      .a=a,.b=b,.call=oc,.loc=l});
   }
   case X_STRING:return cstring(c,e);
   case X_VAR:case X_DEREF:case X_FIELD:case X_INDEX:case X_INIT_LIST:
@@ -339,7 +337,7 @@ static CV cexpr(CL *c,const Expr *e){
   case X_ADDR:return caddr(c,e->a);
   case X_NESTED_TYPE_REF:fe_error(l,"a nested function type reference has no materializable address");
   case X_LABEL_ADDR:return ci(c,(CirInst){.op=CIR_LABEL_ADDR,.type=cir_type(t),
-    .yes=cuser(c,e->bytes,0,l),.loc=l});
+    .yes=cuser(c,e->label_name,0,l),.loc=l});
   case X_FRAME_ADDRESS:case X_RETURN_ADDRESS:return ci(c,(CirInst){.op=e->kind==X_FRAME_ADDRESS?CIR_FRAME_ADDRESS:CIR_RETURN_ADDRESS,.type=cir_type(t),
     .imm=e->integer,.loc=l});
   case X_NEG:case X_NOT:case X_BNOT:return cunary(c,e->kind,e->a->type,cexpr(c,e->a),t,l);
@@ -473,7 +471,7 @@ static CV cexpr(CL *c,const Expr *e){
   case X_ABORT:
     /* Keep the true extern call: SIGABRT semantics and freestanding
        providers belong to the target runtime, not an AIR hardware trap. */
-    ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(t),.symbol="abort",.loc=l});
+    ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(t),.sym="abort",.loc=l});
     ctrap(c,l);cplace(c,cblock(c),l);return 0;
   case X_INVALID_LITERAL:fe_error(l,"invalid compound literal reached lowering");
   case X_UNREACHABLE:ctrap(c,l);cplace(c,cblock(c),l);return 0;

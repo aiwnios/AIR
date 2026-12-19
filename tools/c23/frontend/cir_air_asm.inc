@@ -25,7 +25,7 @@ static const char *raw_frame_symbol(Fn *s,unsigned serial,unsigned j,int64_t dis
   return r->symbol;
 }
 static unsigned lower_asm(Fn *s,const CirInst *i) {
-  const CirAsm *a=i->assembly;
+  const CirAsm *a=i->asm_data;
   if(!a || a->nops>AIR_ASM_MAX_OPS)fe_error(s->at,"malformed CIR inline assembler");
   AirCAsmOperand ops[AIR_ASM_MAX_OPS]={0};unsigned addr[AIR_ASM_MAX_OPS]={0};
   AirFunction *f=&s->f;

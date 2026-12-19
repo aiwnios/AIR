@@ -69,8 +69,8 @@ static void cross_scan(CrossScan *d,const Stmt *s,bool nested_expr){
 }
 static void cross_expr(CrossScan *d,const Expr *e){
   for(;e&&!d->unsafe;e=e->next){
-    if(e->statements)cross_scan(d,e->statements,true);
-    cross_expr(d,e->a);cross_expr(d,e->b);cross_expr(d,e->c);
+    if(fe_expr_statements(e))cross_scan(d,fe_expr_statements(e),true);
+    cross_expr(d,e->a);cross_expr(d,e->b);cross_expr(d,fe_expr_c(e));
   }
 }
 static bool cross_placeholders(const FeAsm *a){
@@ -198,8 +198,8 @@ static bool cross_other_use(const Stmt *s,const char *name){
 }
 static bool cross_other_expr(const Expr *e,const char *name){
   for(;e;e=e->next)
-    if(cross_other_use(e->statements,name)||cross_other_expr(e->a,name)||
-       cross_other_expr(e->b,name)||cross_other_expr(e->c,name))return true;
+    if(cross_other_use(fe_expr_statements(e),name)||cross_other_expr(e->a,name)||
+       cross_other_expr(e->b,name)||cross_other_expr(fe_expr_c(e),name))return true;
   return false;
 }
 static void cplan_cross_asm(CL *c,const Stmt *s,const Var *globals){
@@ -216,7 +216,7 @@ static void cplan_cross_asm(CL *c,const Stmt *s,const Var *globals){
        more exact recognized tail jumps, with no module-level reference. */
     bool valid=true;size_t incoming=0;
     for(const Var *v=globals;valid&&v;v=v->next){
-      if(v->kind==V_MODULE_ASM&&cross_refs(v->initializer->bytes,dest->anchor))valid=false;
+      if(v->kind==V_MODULE_ASM&&cross_refs(v->initializer->str_bytes,dest->anchor))valid=false;
       if(v!=c->fn&&v->kind==V_FUNCTION&&v->body&&cross_other_use(v->body,dest->anchor))valid=false;
     }
     for(CAsmLink *r=d.head;valid&&r;r=r->next){

@@ -13,9 +13,10 @@ typedef struct {
   CirModule *m; CirFn *f; CirId block; SrcLoc at; CirType *types;
   unsigned *serial; Strs *emitted;
 } XL;
-static const CirType pt={CIR_PTR,64,8,8,CIR_UNSIGNED},iv={CIR_INT,64,8,8,0},vo={CIR_VOID,0,0,1,0};
-static const CirType boolean={CIR_INT,1,1,1,CIR_BOOL|CIR_UNSIGNED};
-static const CirType blob={CIR_AGG,80,10,1,0};
+static const CirType pt={.kind=CIR_PTR,.bits=64,.size=8,.align=8,.flags=CIR_UNSIGNED};
+static const CirType vo={.kind=CIR_VOID,.align=1};
+static const CirType boolean={.kind=CIR_INT,.bits=1,.size=1,.align=1,.flags=CIR_BOOL|CIR_UNSIGNED};
+static const CirType blob={.kind=CIR_AGG,.bits=80,.size=10,.align=1};
 static bool ext(CirType t){return t.kind==CIR_FLOAT&&t.bits==80;}
 static char *format(const char *fmt,...){
   va_list a,b;va_start(a,fmt);va_copy(b,a);int n=vsnprintf(NULL,0,fmt,b);va_end(b);
@@ -46,11 +47,12 @@ static CirId local(XL *x,unsigned size,CirId id){return push(x,(CirInst){.op=CIR
 static void copy(XL *x,CirId dst,CirId src,uint16_t flags){CirType t=blob;t.flags|=(flags&CIR_VOLATILE);push(x,(CirInst){.op=CIR_COPY,.type=t,.a=dst,.b=src},0);}
 static CirId call_typed(XL *x,const char *s,CirType t,const CirId *args,
                         const CirType *arg_types,size_t count,CirId id){
-  CirId *data=count?fe_alloc(count*sizeof(*data)):NULL;
-  CirType *types=count?fe_alloc(count*sizeof(*types)):NULL;
-  if(count)memcpy(data,args,count*sizeof(*data));
-  for(size_t n=0;n<count;n++)types[n]=arg_types?arg_types[n]:pt;
-  return push(x,(CirInst){.op=CIR_CALL,.type=t,.symbol=s,.args=data,.arg_types=types,.nargs=count},id);
+  CirCall *c=cir_call_alloc(count,0,true);
+  if(c){
+    memcpy(c->args,args,count*sizeof(*c->args));
+    for(size_t n=0;n<count;n++)c->arg_types[n]=arg_types?arg_types[n]:pt;
+  }
+  return push(x,(CirInst){.op=CIR_CALL,.type=t,.sym=s,.call=c},id);
 }
 static CirId call(XL *x,const char *s,CirType t,const CirId *args,size_t count,CirId id){
   return call_typed(x,s,t,args,NULL,count,id);
@@ -118,11 +120,10 @@ static const char *comparison(XL *x,CirOp op){
 static void constant(XL *x,const CirInst *i){
 #if LDBL_MANT_DIG == 64 && defined(__x86_64__)
   unsigned char *b=fe_alloc(16);memset(b,0,16);
-  if(i->fconst_raw){memcpy(b,&i->imm,8);memcpy(b+8,&i->hi,2);}
-  else memcpy(b,&i->real,10);
+  memcpy(b,&i->imm,8);memcpy(b+8,&i->hi,2);
   const char *name=freshname(x,"literal");
   cir_add_data(x->m,(CirData){.name=name,.size=16,.align=16,.internal=true,.readonly=true,.bytes=b});
-  push(x,(CirInst){.op=CIR_SYMBOL,.type=pt,.symbol=name},i->id);
+  push(x,(CirInst){.op=CIR_SYMBOL,.type=pt,.sym=name},i->id);
 #else
   fe_error(i->loc,"native extended literal encoding needs the x87 host format");
 #endif
@@ -135,17 +136,22 @@ static const CirType x87_abi={.kind=CIR_AGG,.bits=80,.size=16,.align=16,
 
 static void boundary_call(XL *x,const CirInst *i){
   CirInst legal=*i;
+  size_t nargs=cir_nargs(i);
+  const CirId *args=cir_args(i);
+  const CirType *arg_types=cir_arg_types(i);
   bool any=false;
-  for(size_t n=0;n<i->nargs&&!any;n++){
-    CirType t=i->arg_types?i->arg_types[n]:x->types[i->args[n]];
+  for(size_t n=0;n<nargs&&!any;n++){
+    CirType t=arg_types?arg_types[n]:x->types[args[n]];
     any=ext(t);
   }
   if(any){
-    legal.arg_types=fe_alloc(i->nargs*sizeof(*legal.arg_types));
-    for(size_t n=0;n<i->nargs;n++){
-      CirType t=i->arg_types?i->arg_types[n]:x->types[i->args[n]];
-      legal.arg_types[n]=ext(t)?x87_abi:t;
+    CirCall *nc=cir_call_alloc(nargs,cir_nfixed(i),true);
+    memcpy(nc->args,args,nargs*sizeof(*nc->args));
+    for(size_t n=0;n<nargs;n++){
+      CirType t=arg_types?arg_types[n]:x->types[args[n]];
+      nc->arg_types[n]=ext(t)?x87_abi:t;
     }
+    legal.call=nc;
   }
   if(ext(i->type))legal.type=x87_abi;
   push(x,legal,i->id);
@@ -208,14 +214,18 @@ bool cir_lower_x87(CirModule *m){
       CirInst *i=&old.blocks[j].inst[n];if(i->id)types[i->id]=i->type;
     }
     XL x={.m=m,.f=f,.types=types,.serial=&serial,.emitted=&helpers,
-          .at=old.blocks[0].inst[0].loc};
+          .at=old.len&&old.blocks[0].len?old.blocks[0].inst[0].loc:(SrcLoc){0}};
     f->blocks=NULL;f->cap=f->len=0;for(size_t j=0;j<old.len;j++)cir_block(f);
     if(ext(f->result))f->result=x87_abi;
     for(size_t j=0;j<f->nparams;j++)if(ext(f->params[j]))f->params[j]=x87_abi;
     for(size_t j=0;j<old.len;j++){
       x.block=(CirId)j+1;
       for(size_t n=0;n<old.blocks[j].len;n++)rewrite(&x,&old.blocks[j].inst[n]);
+      free(old.blocks[j].inst);
     }
+    free(old.blocks);
+    free(types);
   }
+  free(helpers.data);
   return rewritten;
 }

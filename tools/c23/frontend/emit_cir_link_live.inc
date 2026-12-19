@@ -53,14 +53,14 @@ static void cprune_unused_private_definitions(CirModule *m){
     bool alternate_entry=false;
     for(size_t b=0;b<f->len&&!alternate_entry;b++)for(size_t i=0;i<f->blocks[b].len;i++){
       const CirInst *in=&f->blocks[b].inst[i];
-      if(in->op==CIR_LABEL_MARK||(in->op==CIR_ASM&&!cdiscardable_dead_asm(in->assembly))){
+      if(in->op==CIR_LABEL_MARK||(in->op==CIR_ASM&&!cdiscardable_dead_asm(in->asm_data))){
         alternate_entry=true;break;
       }
     }
     if(alternate_entry)clink_mark(&l,j);
     else l.names[l.count++]=(CLinkFn){f->name,j};
   }
-  if(!l.count)return;
+  if(!l.count){free(l.names);free(l.queue);free(l.marked);return;}
   qsort(l.names,l.count,sizeof *l.names,clink_name_order);
   for(size_t j=0;j<m->file_asm.len;j++)clink_asm(&l,m->file_asm.data[j]);
   for(size_t j=0;j<m->nlinks;j++)clink_symbol(&l,m->links[j].target);
@@ -72,9 +72,9 @@ static void cprune_unused_private_definitions(CirModule *m){
     const CirFn *f=m->fns[l.queue[head]];
     for(size_t b=0;b<f->len;b++)for(size_t i=0;i<f->blocks[b].len;i++){
       const CirInst *in=&f->blocks[b].inst[i];
-      clink_symbol(&l,in->symbol);
+      clink_symbol(&l,cir_symbol(in));
       if(in->op==CIR_ASM){
-        const CirAsm *a=in->assembly;
+        const CirAsm *a=in->asm_data;
         clink_asm(&l,a->text);
         for(size_t k=0;k<a->nops;k++)clink_symbol(&l,a->ops[k].symbol);
       }
@@ -83,4 +83,5 @@ static void cprune_unused_private_definitions(CirModule *m){
   size_t out=0;
   for(size_t j=0;j<m->len;j++)if(l.marked[j])m->fns[out++]=m->fns[j];
   m->len=out;
+  free(l.names);free(l.queue);free(l.marked);
 }

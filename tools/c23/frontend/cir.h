@@ -12,10 +12,10 @@ typedef unsigned CirId;
 typedef enum { CIR_VOID, CIR_INT, CIR_FLOAT, CIR_PTR, CIR_AGG } CirKind;
 enum { CIR_ABI_X87=3, CIR_ABI_COMPLEX_X87=7, CIR_ABI_SSE128=16 }; /* whole-object classes */
 enum { CIR_UNSIGNED=1, CIR_VOLATILE=2, CIR_ATOMIC=4, CIR_BOOL=8, CIR_BY_MEMORY=16 };
+/* Pack small enum/flag fields before 32-bit sizes so CirType fits in 16 bytes. */
 typedef struct {
-  CirKind kind;
-  unsigned bits, size, align, flags;
-  unsigned abi; /* packed SysV eightbytes or a whole-object CIR_ABI marker */
+  uint8_t kind, flags, abi; /* CirKind, CIR_* flags, packed SysV eightbytes or CIR_ABI marker */
+  unsigned bits, size, align;
 } CirType;
 
 typedef enum {
@@ -67,39 +67,93 @@ static inline uint64_t cir_switch_order(uint64_t key) {
   return key ^ (UINT64_C(1)<<63);
 }
 
+enum {
+  CIR_CALL_RETURNS_TWICE  = 1,
+  CIR_CALL_VARIADIC       = 2,
+  CIR_CALL_MS_ABI         = 4,
+  CIR_CALL_PRIVATE_DIRECT = 8,
+};
+
+/* Call operands are kept out of CirInst so the common instruction record stays
+   one 64-byte cacheline; zero-argument calls need no CirCall allocation. */
 typedef struct {
-  CirOp op;
-  CirType type; /* result type, or stored/copied type for STORE/COPY */
-  CirId id, a, b; /* inputs are value IDs; unused operands zero */
-  CirId yes, no;  /* branch target blocks */
-  SrcLoc loc;
-  uint64_t imm, hi;
-  long double real;
-  const char *symbol;
-  CirId *args; /* call argument IDs, source order; a = callee for indirect calls */
-  CirType *arg_types; /* source argument types; aggregate IDs carry addresses */
-  size_t nargs, nfixed; /* source-language fixed prefix for a variadic call */
-  bool fconst_raw; /* CIR_FCONST: imm/hi are raw target bits instead of host real. */
-  bool returns_twice;
-  bool variadic, ms_abi, private_direct_call; /* call ABI; private edge also permits IPA */
-  CirAsm *assembly; /* CIR_ASM only: no source AST survives */
-  const CirSwitch *dispatch; /* CIR_SWITCH uses a as the normalized word key. */
-  const CirType *va_type; /* CIR_VA_ARG only: shared immutable requested object type. */
+  CirId *args;         /* call argument IDs, source order; a = callee for indirect calls */
+  CirType *arg_types;  /* source argument types; aggregate IDs carry addresses */
+  unsigned nargs, nfixed; /* source-language fixed prefix for a variadic call */
+} CirCall;
+
+/* Keep CirInst within one 64-byte cacheline (align 8, no long double padding):
+   CIR_FCONST stores raw IEEE/10B x87 bits in imm/hi, and op-specific payloads
+   share the trailing 16-byte union. */
+typedef struct {
+  SrcLoc loc;         /* 16 B */
+  CirType type;       /* 16 B: result type, or stored/copied type for STORE/COPY */
+  CirId id, a, b;     /* 12 B: inputs are value IDs; unused operands zero */
+  uint8_t op;         /*  1 B: CirOp */
+  uint8_t subop;      /*  1 B: CIR_OVERFLOW sub-operation */
+  uint8_t call_flags; /*  1 B: CIR_CALL_* flags */
+  uint8_t _pad;       /*  1 B */
+  union {             /* 16 B op-specific payload */
+    struct { CirId yes, no; };                           /* JUMP, BRANCH, LABEL_ADDR */
+    struct { uint64_t imm, hi; };                        /* CONST, FCONST, LOCAL, PARAM, VLA_ALLOC, BIT_INTRINSIC, FRAME/RETURN_ADDRESS, ATOMIC_OP */
+    struct { const char *sym; union { const CirCall *call; uint64_t sym_imm; }; }; /* SYMBOL, TLS_ADDR, LABEL_MARK, CALL, OVERFLOW */
+    const CirType *va_type;                              /* VA_ARG: out-of-line requested object type */
+    CirAsm *asm_data;                                    /* ASM */
+    const CirSwitch *dispatch;                           /* SWITCH */
+  };
 } CirInst;
 
+static inline const char *cir_symbol(const CirInst *i) {
+  return (i->op==CIR_SYMBOL||i->op==CIR_TLS_ADDR||
+          i->op==CIR_LABEL_MARK||i->op==CIR_CALL) ? i->sym : NULL;
+}
+static inline CirAsm *cir_assembly(const CirInst *i) {
+  return i->op==CIR_ASM ? i->asm_data : NULL;
+}
+static inline size_t cir_nargs(const CirInst *i) {
+  if(i->op==CIR_CALL||i->op==CIR_OVERFLOW)return i->call?i->call->nargs:0;
+  if(i->op==CIR_ATOMIC_OP&&i->imm==C_ATOMIC_COMPARE&&i->hi)return 1;
+  return 0;
+}
+static inline CirId cir_arg(const CirInst *i,size_t n) {
+  return i->op==CIR_ATOMIC_OP ? (CirId)i->hi : i->call->args[n];
+}
+static inline const CirId *cir_args(const CirInst *i) {
+  return (i->op==CIR_CALL||i->op==CIR_OVERFLOW)&&i->call ? i->call->args : NULL;
+}
+static inline const CirType *cir_arg_types(const CirInst *i) {
+  return (i->op==CIR_CALL||i->op==CIR_OVERFLOW)&&i->call ? i->call->arg_types : NULL;
+}
+static inline size_t cir_nfixed(const CirInst *i) {
+  return i->op==CIR_CALL&&i->call ? i->call->nfixed : 0;
+}
+static inline bool cir_returns_twice(const CirInst *i) {
+  return (i->call_flags&CIR_CALL_RETURNS_TWICE)!=0;
+}
+static inline bool cir_variadic(const CirInst *i) {
+  return (i->call_flags&CIR_CALL_VARIADIC)!=0;
+}
+static inline bool cir_ms_abi(const CirInst *i) {
+  return (i->call_flags&CIR_CALL_MS_ABI)!=0;
+}
+static inline bool cir_private_direct_call(const CirInst *i) {
+  return (i->call_flags&CIR_CALL_PRIVATE_DIRECT)!=0;
+}
+
 typedef struct { CirInst *inst; size_t len, cap; } CirBlock;
+/* Place the tail flags after the pointer-sized fields to avoid internal padding. */
 typedef struct {
   const char *name;
   SrcLoc loc;
   CirType result;
   CirType *params;
   size_t nparams;
-  bool internal, variadic, weak, has_alloca;
   CirBlock *blocks;
   size_t len, cap;
-  CirId next_id;
   const char *section;
+  CirId next_id;
   unsigned alignment;
+  bool internal, variadic, weak, has_alloca;
   bool retain, maybe_unused_private, private_unplaced, noipa;
 } CirFn;
 
@@ -111,15 +165,15 @@ typedef struct {
   const char *subtract; /* optional second symbol for a same-section difference */
 } CirReloc;
 
+/* Pack all booleans into the single 8-byte tail word so CirData fits in 1 cacheline (64 B). */
 typedef struct {
   const char *name;
   size_t size, align;
-  bool internal, readonly, tls, weak;
   const unsigned char *bytes; /* NULL = zero-initialized storage */
   const CirReloc *relocs;
   size_t nrelocs;
   const char *section;
-  bool retain;
+  bool internal, readonly, tls, weak, retain;
 } CirData;
 
 typedef struct {
@@ -165,6 +219,7 @@ CirType cir_type(const Type *t);
 CirFn *cir_function(CirModule *m, const char *name, CirType result,
                     const CirType *params, size_t nparams, bool internal, bool variadic);
 CirId cir_block(CirFn *fn);
+CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types);
 CirId cir_push(CirFn *fn, CirId block, CirInst inst);
 void cir_add_data(CirModule *m, CirData data);
 void cir_add_link(CirModule *m, CirLink link);

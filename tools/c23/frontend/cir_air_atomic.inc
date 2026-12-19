@@ -51,7 +51,7 @@ static unsigned lower_atomic(Fn *s,const CirInst *i,unsigned a,unsigned b){
   if(i->imm==C_ATOMIC_EXCHANGE)return axchg(s,i->type,a,b);
   unsigned width=asize(s,i->type,false);
   if(i->imm==C_ATOMIC_COMPARE){
-    unsigned desired=get(s,i->args[0]);
+    unsigned desired=get(s,(CirId)i->hi);
     unsigned old=put(s,AIR_ATOMIC_CAS,AIR_U64,a,b,(int)width,0);
     s->f.v[old].c=desired;
     return normalize(s,old,i->type);

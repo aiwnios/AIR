@@ -71,9 +71,9 @@ static Expr *has_attribute_builtin(Parser *p,Tok op) {
             fe_error(attr.loc,"wrong number of arguments specified for '%s' attribute; expected 0",attr.text);
         Expr *value=p_assignment(p);
         if(value->kind!=X_STRING||value->type->base->kind!=TY_INT||
-           value->type->base->bits!=8||strlen(value->bytes)+1!=value->len)
+           value->type->base->bits!=8||strlen(value->str_bytes)+1!=value->len)
             fe_error(attr.loc,"'%s' attribute query requires an ordinary string literal",attr.text);
-        arg=value->bytes;p_expect(p,")");
+        arg=value->str_bytes;p_expect(p,")");
     }
     p_expect(p,")");
 

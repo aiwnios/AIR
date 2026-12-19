@@ -8,8 +8,8 @@ static Expr *memory_builtin(Parser *p,Tok token){
         Type *ch=fe_char(p->options&&p->options->plain_char_unsigned);ch->is_const=true;
         Expr *source=assign_in(p,arg,fe_ptr(ch));
         if(arg->kind==X_STRING){
-            const char *end=memchr(arg->bytes,0,arg->len);
-            if(end)return integer(token.loc,usize(),(uint64_t)(end-arg->bytes));
+            const char *end=memchr(arg->str_bytes,0,arg->len);
+            if(end)return integer(token.loc,usize(),(uint64_t)(end-arg->str_bytes));
         }
         Expr *e=mk(X_MEM_BUILTIN,usize(),token.loc,source,NULL);
         e->integer=BM_STRLEN;return e;

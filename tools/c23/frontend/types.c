@@ -1449,7 +1449,9 @@ Expr *p_size_expr(Type *t,SrcLoc at) {
   if(t->incomplete || t->kind==TY_FN)fe_error(at,"sizeof requires a complete object type");
   Expr *e=fe_alloc(sizeof *e);
   bool dynamic=false;for(Type *b=t;b->kind==TY_ARRAY;b=b->base)if(fe_vla_dimension(b))dynamic=true;
-  *e=(Expr){.kind=dynamic?X_VLA_SIZE:X_INT,.type=fe_integer(64,true,4),.loc=at,.of_type=t,.integer=t->size};
+  *e=(Expr){.kind=dynamic?X_VLA_SIZE:X_INT,.type=fe_integer(64,true,4),.loc=at};
+  if(dynamic)e->of_type=t;
+  else e->integer=t->size;
   return e;
 }
 Type *p_typename(Parser *p) {

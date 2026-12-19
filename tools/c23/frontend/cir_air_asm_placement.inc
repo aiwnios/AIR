@@ -297,7 +297,7 @@ static AsmPlacement *construct_placement(const CirFn *f){
   for(size_t k=0;k<f->len;k++)for(size_t j=0;j<f->blocks[k].len;j++){
     const CirInst *i=&f->blocks[k].inst[j];
     if(i->op!=CIR_ASM)continue;
-    nf++;candidate|=place_candidate(i->assembly,&forced);
+    nf++;candidate|=place_candidate(i->asm_data,&forced);
   }
   if(!candidate)return NULL;
   AsmPlacement *map=fe_alloc(sizeof(*map));
@@ -306,8 +306,8 @@ static AsmPlacement *construct_placement(const CirFn *f){
   for(size_t k=0;k<f->len;k++)for(size_t j=0;j<f->blocks[k].len;j++){
     const CirInst *i=&f->blocks[k].inst[j];
     if(i->op!=CIR_ASM)continue;
-    map->items[next++]=(PlacementFragment){.asm_info=i->assembly,.loc=i->loc};
-    for(const char *p=i->assembly->text;*p;){const char *e=place_end(p);nl++;p=*e?e+1:e;}
+    map->items[next++]=(PlacementFragment){.asm_info=i->asm_data,.loc=i->loc};
+    for(const char *p=i->asm_data->text;*p;){const char *e=place_end(p);nl++;p=*e?e+1:e;}
   }
   qsort(map->items,nf,sizeof(*map->items),place_fragment_order);
   PlacementLine *lines=fe_alloc(nl*sizeof(*lines));next=0;

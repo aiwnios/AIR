@@ -116,9 +116,9 @@ static void live_expr(CReach *r,const Expr *e) {
       }
     }
     if(e->kind==X_VAR||e->kind==X_LABEL_ADDR)live_ref(r,e->var);
-    if(e->of_type)live_type(r,e->of_type);
-    live_expr(r,e->a);live_expr(r,e->b);live_expr(r,e->c);
-    if(e->statements)live_stmt(r,e->statements);
+    if(fe_expr_of_type(e))live_type(r,fe_expr_of_type(e));
+    live_expr(r,e->a);live_expr(r,e->b);live_expr(r,fe_expr_c(e));
+    if(fe_expr_statements(e))live_stmt(r,fe_expr_statements(e));
   }
 }
 /* A dead arm can nevertheless be entered through a label or switch case
@@ -163,9 +163,9 @@ static bool live_may_emit_asm_expr(const Expr *e){
   for(;e;e=e->next){
     CInlinePlan plan;
     if(e->kind==X_PREFETCH||(e->kind==X_CALL&&cinline_plan(e,&plan))||
-       live_may_emit_asm_type(e->of_type)||live_may_emit_asm_stmt(e->statements)||
+       live_may_emit_asm_type(fe_expr_of_type(e))||live_may_emit_asm_stmt(fe_expr_statements(e))||
        live_may_emit_asm_expr(e->a)||(e->b!=e->a&&live_may_emit_asm_expr(e->b))||
-       live_may_emit_asm_expr(e->c))return true;
+       live_may_emit_asm_expr(fe_expr_c(e)))return true;
   }
   return false;
 }
@@ -190,7 +190,7 @@ static void live_definitions(Var *globals) {
     live_ref(&r,v->link_alias);
     if(v->kind==V_FUNCTION){
       if(!v->lexical_owner&&(!v->internal||!v->inline_hint||(v->attrs&&(v->attrs->used||v->attrs->retain))))live_fn(&r,v);
-    }else if(v->kind==V_MODULE_ASM)live_asm(&r,v->initializer->bytes);
+    }else if(v->kind==V_MODULE_ASM)live_asm(&r,v->initializer->str_bytes);
     else if(scoped_storage(v)){
       /* A chosen ELF section can itself be a linker-visible use. */
       if(v->attrs&&(v->attrs->used||v->attrs->retain||v->attrs->section))live_queue(&r,v);

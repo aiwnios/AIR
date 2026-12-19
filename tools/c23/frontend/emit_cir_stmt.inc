@@ -166,12 +166,12 @@ static bool cunroll_expr(const Expr *e,const Var *v,unsigned *budget){
     if(!*budget)return false;
     --*budget;
     if(e->kind==X_STMT_EXPR||e->kind==X_LABEL_ADDR||e->kind==X_FRAME_ADDRESS||
-       e->kind==X_ALLOCA||e->kind==X_UNREACHABLE||p_is_vm(e->of_type))return false;
+       e->kind==X_ALLOCA||e->kind==X_UNREACHABLE||p_is_vm(fe_expr_of_type(e)))return false;
     if((e->kind==X_ADDR||e->kind==X_ASSIGN||e->kind==X_PREINC||
         e->kind==X_POSTINC||e->kind==X_PREDEC||e->kind==X_POSTDEC)&&cunroll_var(e->a,v))
       return false;
     if(!cunroll_expr(e->a,v,budget)||!cunroll_expr(e->b,v,budget)||
-       !cunroll_expr(e->c,v,budget))return false;
+       !cunroll_expr(fe_expr_c(e),v,budget))return false;
   }
   return true;
 }
@@ -267,7 +267,7 @@ static bool cunroll_normal_expr(const Expr *e,unsigned *budget){
       if((fn->attrs&&fn->attrs->returns_twice)||strstr(name,"setjmp")||strstr(name,"longjmp"))return false;
     }
     if(!cunroll_normal_expr(e->a,budget)||!cunroll_normal_expr(e->b,budget)||
-       !cunroll_normal_expr(e->c,budget))return false;
+       !cunroll_normal_expr(fe_expr_c(e),budget))return false;
   }
   return true;
 }
@@ -290,7 +290,7 @@ static bool cunroll_normal_function(const Stmt *s,unsigned *budget){
 static bool cunroll_scalar_expr(const Expr *e,const Var *v){
   for(;e;e=e->next){
     Type *t=e->type;
-    if(!t||t->is_volatile||t->is_atomic||p_is_vm(e->of_type))return false;
+    if(!t||t->is_volatile||t->is_atomic||p_is_vm(fe_expr_of_type(e)))return false;
     if(!((fe_is_integer(t)&&t->bits<=64)||t->kind==TY_PTR||t->kind==TY_ARRAY))return false;
     switch(e->kind){
     case X_VAR:
@@ -307,7 +307,7 @@ static bool cunroll_scalar_expr(const Expr *e,const Var *v){
     default:return false;
     }
     if(!cunroll_scalar_expr(e->a,v)||!cunroll_scalar_expr(e->b,v)||
-       !cunroll_scalar_expr(e->c,v))return false;
+       !cunroll_scalar_expr(fe_expr_c(e),v))return false;
   }
   return true;
 }
@@ -345,7 +345,7 @@ static bool cunroll_for(CL *c,const Stmt *s){
    tail; each original arm still evaluates it exactly once. */
 static bool ctrace_leaf(const Expr *e,unsigned *cost){
   if(!e)return true;
-  if(!*cost||e->next||e->c||!fe_is_integer(e->type)||e->type->bits>64||
+  if(!*cost||e->next||fe_expr_c(e)||!fe_is_integer(e->type)||e->type->bits>64||
      e->type->is_volatile||e->type->is_atomic)return false;
   --*cost;
   switch(e->kind){
@@ -458,7 +458,7 @@ static void cstmt(CL *c,const Stmt *s){
     case S_LABEL:{
       CB b=cuser(c,s->label,1,s->loc);cjump(c,b,s->loc);cplace(c,b,s->loc);
       if(s->address_taken)ci(c,(CirInst){.op=CIR_LABEL_MARK,
-        .symbol=cir_c_label(c->m,c->fn,s->label),.loc=s->loc});
+        .sym=cir_c_label(c->m,c->fn,s->label),.loc=s->loc});
       cstmt(c,s->body);break;
     }
     case S_GOTO:{

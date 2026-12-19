@@ -586,9 +586,9 @@ static const char *asm_label(Parser *p) {
   p_expect(p,"("); Tok tok=p_peek(p);
   if (tok.kind!=T_STRING || tok.text[0]!='"') fe_error(tok.loc,"assembler name requires an ordinary string literal");
   Expr *e=p_assignment(p); p_expect(p,")");
-  if (e->kind!=X_STRING || !e->len || e->len!=strlen(e->bytes)+1 || e->len==1)
+  if (e->kind!=X_STRING || !e->len || e->len!=strlen(e->str_bytes)+1 || e->len==1)
     fe_error(tok.loc,"invalid assembler label string");
-  return e->bytes;
+  return e->str_bytes;
 }
 static void set_asm_name(Var *v,const char *label,SrcLoc loc) {
   if (!label) return;
@@ -1358,9 +1358,9 @@ static const char *asm_string(Parser *p) {
   }
   if (end==start) fe_error(tok.loc,"asm requires a string literal");
   p->len=end; Expr *e=p_assignment(p); p->len=len;
-  if (e->kind!=X_STRING || !e->len || e->len!=strlen(e->bytes)+1)
+  if (e->kind!=X_STRING || !e->len || e->len!=strlen(e->str_bytes)+1)
     fe_error(tok.loc,"invalid assembler string");
-  return e->bytes;
+  return e->str_bytes;
 }
 static bool asm_colon(Parser *p,unsigned *pending) {
   if (*pending) { --*pending; return true; }
@@ -1732,7 +1732,7 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
       Tok tok=p_peek(&p);
       if (tok.kind!=T_STRING || tok.text[0]!='"') fe_error(tok.loc,"file-scope asm requires ordinary string literal");
       Expr *e=p_assignment(&p);
-      if (e->kind!=X_STRING || !e->len || e->len!=strlen(e->bytes)+1)
+      if (e->kind!=X_STRING || !e->len || e->len!=strlen(e->str_bytes)+1)
         fe_error(tok.loc,"invalid file-scope assembler string");
       p_expect(&p,")"); p_expect(&p,";");
       Var *v=variable(V_MODULE_ASM,NULL,NULL,start.loc); v->initializer=e; append_global(&p,v);
