@@ -25,13 +25,22 @@ block 0
 4 = store u64 1 3 0 36 0
 ret 3
 AIR
-cat > air_ordered_lt.air <<'AIR'
+# C comparisons: unordered is true only for NE. Exercise all six predicates at both widths.
+for width in f32 f64; do
+    pred=0
+    for cc in eq ne lt le gt ge; do
+        cat > "air_${width}_${cc}.air" <<AIR
 air 3
-fn f bool f32 %a f32 %b
-    .reg .pred %out;
-    setp.lt.f32 %out, %a, %b;
-    ret %out;
+fn f bool $width $width
+block 0
+0 = arg $width 0 0 0 0 0
+1 = arg $width 0 0 0 0 1
+2 = fcmp bool 0 1 0 $pred 0
+ret 2
 AIR
+        pred=$((pred+1))
+    done
+done
 cat > air_round.air <<'AIR'
 air 3
 fn f f32 f64

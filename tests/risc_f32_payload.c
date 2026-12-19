@@ -4,7 +4,18 @@ typedef unsigned int u32;
 typedef union { float fl; u32 bits; } F32;
 extern float air_math(float,float);
 extern float air_load_store(const float*,float*);
-extern int air_ordered_lt(float,float);
+#define FCMP_DECLS(S,T) \
+  extern int air_##S##_eq(T,T), air_##S##_ne(T,T), air_##S##_lt(T,T), \
+             air_##S##_le(T,T), air_##S##_gt(T,T), air_##S##_ge(T,T)
+FCMP_DECLS(f32,float);
+FCMP_DECLS(f64,double);
+
+#define CHECK_FCMP(S,T,A,B) \
+  do { T a_=(A), b_=(B); \
+    if (air_##S##_eq(a_,b_)!=(a_==b_) || air_##S##_ne(a_,b_)!=(a_!=b_) || \
+        air_##S##_lt(a_,b_)!=(a_<b_) || air_##S##_le(a_,b_)!=(a_<=b_) || \
+        air_##S##_gt(a_,b_)!=(a_>b_) || air_##S##_ge(a_,b_)!=(a_>=b_)) return 3; \
+  } while (0)
 extern float air_round(double);
 extern double air_extend(float);
 extern usize air_bits(float);
@@ -38,7 +49,13 @@ int test(void) {
   if (air_math(16777216.0f,1.0f)!=0.0f) return 1;
   if (air_round(16777217.0)!=16777216.0f || air_extend(-0.25f)!=-0.25) return 2;
   F32 nan={.bits=0x7fc01234u}, negative_zero={.bits=0x80000000u};
-  if (air_ordered_lt(nan.fl,1.0f) || !air_ordered_lt(-1.0f,2.0f)) return 3;
+  const double values[]={-__builtin_inf(),-1.0,-0.0,0.0,1.0,__builtin_inf(),
+                         __builtin_nan("17"),-__builtin_nan("18")};
+  for (unsigned i=0;i<sizeof values/sizeof values[0];i++)
+    for (unsigned j=0;j<sizeof values/sizeof values[0];j++) {
+      CHECK_FCMP(f32,float,values[i],values[j]);
+      CHECK_FCMP(f64,double,values[i],values[j]);
+    }
   if (air_bits(negative_zero.fl)!=negative_zero.bits) return 4;
   if (air_call((usize)callback,1.25f,3.75f)!=-2.5f) return 5;
   if (air_many(1,2,3,4,5,6,7,8,9,10)!=19.0f) return 6;
