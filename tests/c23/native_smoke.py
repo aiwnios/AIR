@@ -476,6 +476,11 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
                 moves = [op[1].split(",") for op in ops if len(op) == 2 and op[0].startswith("mov")]
                 stores = {dst for src, dst in (m for m in moves if len(m) == 2)
                           if src.startswith("%") and dst.startswith("(")}
+                # The changing branch writes the long value 20. It may now
+                # use a qword immediate store instead of materializing a GPR.
+                stores.update(args.split(",", 1)[1] for op, args in
+                              (row for row in ops if len(row) == 2)
+                              if op == "movq" and args.startswith(("$0x14,(", "$20,(")))
                 reloads = {src for src, dst in (m for m in moves if len(m) == 2)
                            if dst.startswith("%") and src.startswith("(")}
                 assert stores & reloads, shape
