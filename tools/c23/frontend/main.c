@@ -53,6 +53,7 @@ int main(int argc,char **argv) {
   bool end=false,preprocess=false,syntax=false,dep=false,dep_only=false,no_system=false,phony=false;
   bool standard_dirs=true,is_signed_char=true,asm_source_lines=false,no_line_markers=false;
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
+  int inline_small=-1;
   bool debug=false,dump_cir=false, kernel=false, pic=true, pie=false, conserve_stack=false, unroll_loops=false, peel_loops=false, trace_tails=false;
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0;
@@ -206,6 +207,8 @@ int main(int argc,char **argv) {
       /* AIR's x86-64 backend does not instrument indirect branches or
          returns with CET, and does not advertise __CET__. */
     }
+    else if (!strcmp(a,"-finline-small-functions")) inline_small=1;
+    else if (!strcmp(a,"-fno-inline-small-functions")||!strcmp(a,"-fno-inline")) inline_small=0;
     else if (!strcmp(a,"--prune-orphan-statics")) prune_orphan_statics=true;
     else if (!strcmp(a,"--emit-cir")) dump_cir=true;
     else if (!strcmp(a,"--emit-air-asm")) dump_cir=false;
@@ -441,7 +444,7 @@ int main(int argc,char **argv) {
   if (fe_semantic_failed()) return 1;
   if (syntax) return 0;
   if(debug)cir_options.debug_input=in;
-  CirModule module={.prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
+  CirModule module={.prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
   fe_lower_cir(&module,program);
   if (dump_cir) {
     cir_verify(&module);

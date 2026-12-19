@@ -12,7 +12,7 @@ typedef struct {
   const Stmt *assembly,*ret,*effect,*edge[CINLINE_EDGES];
   Expr *constant[CINLINE_PARAMS];
   Expr *immediate[CINLINE_ASM_OPERANDS];
-  bool omit_initial[CINLINE_PARAMS],structured;
+  bool omit_initial[CINLINE_PARAMS],structured,native;
   size_t nparams;
 } CInlinePlan;
 
@@ -197,7 +197,8 @@ static bool cinline_native_return(const Expr *e){
    modified types, or callee cleanups are introduced into the caller. */
 static bool cinline_cfg_type(Type *t){
   if(!t||t->is_volatile||t->is_atomic||t->address_space||p_is_vm(t))return false;
-  return t->kind==TY_VOID||t->kind==TY_PTR||(fe_is_integer(t)&&t->bits<=64);
+  return t->kind==TY_VOID||t->kind==TY_PTR||(fe_is_integer(t)&&t->bits<=64)||
+    (t->kind==TY_FLOAT&&(t->bits==32||t->bits==64));
 }
 /* An ordinary unsigned __int128 intermediary can use the existing typed
  * wide-integer lowering. Do not extend the parameter or return ABI here. */
@@ -213,7 +214,7 @@ static bool cinline_cfg_local(const Var *v,const Var *fn){
     if(t->typeof_operand)return false;
   return true;
 }
-static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget){
+static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool native,bool tiny){
   if(!e)return true;
   bool wide=cinline_cfg_wide(e->type);
   if(!*budget||(!wide&&!cinline_cfg_type(e->type))||e->next||fe_expr_statements(e)||fe_expr_of_type(e))return false;
@@ -223,25 +224,52 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget){
   switch(e->kind){
   case X_VAR:return cinline_cfg_local(e->var,fn);
   case X_INT:return true;
+  case X_UNREACHABLE:return native&&!tiny;
+  case X_ADDR:return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny);
+  case X_FIELD:
+    /* Admit simple scalar fields through a record pointer without
+       admitting aggregate C locals or aggregate call/return ABI. */
+    return native&&e->a->kind==X_DEREF&&!e->a->type->is_volatile&&
+      !e->a->type->is_atomic&&!e->a->type->address_space&&!e->field->bit_width&&
+      cinline_cfg_expr(e->a->a,fn,budget,native,tiny);
+  case X_MEM_BUILTIN:
+    return native&&e->integer==BM_COPY&&p_is_ice(e->c)&&p_const(NULL,e->c)<=8&&
+      cinline_cfg_expr(e->a,fn,budget,native,tiny)&&cinline_cfg_expr(e->b,fn,budget,native,tiny);
+  case X_PREFETCH:return native&&!tiny&&cinline_cfg_expr(e->a,fn,budget,native,tiny);
+  case X_CALL:{
+    if(!native||tiny)return false;
+    const Expr *target=e->a;
+    while(target->kind==X_CAST||target->kind==X_ADDR)target=target->a;
+    if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION||!target->var->internal||
+       !target->var->body||target->var->lexical_owner||
+       (target->var->attrs&&target->var->attrs->returns_twice))return false;
+    for(const Expr *arg=e->b;arg;arg=arg->next){
+      Expr copy=*arg;copy.next=NULL;
+      if(!cinline_cfg_expr(&copy,fn,budget,native,tiny))return false;
+    }
+    return true;
+  }
   case X_CAST:case X_DEREF:case X_INDEX:case X_NEG:case X_BNOT:case X_NOT:
   case X_ADD:case X_SUB:case X_MUL:case X_DIV:case X_MOD:case X_SHL:case X_SHR:
   case X_AND:case X_XOR:case X_OR:case X_LT:case X_LE:case X_GT:case X_GE:
   case X_EQ:case X_NE:case X_LAND:case X_LOR:case X_COMMA:case X_COND:
   case X_ASSIGN:case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:
-    return cinline_cfg_expr(e->a,fn,budget)&&
-      (e->b==e->a||cinline_cfg_expr(e->b,fn,budget))&&cinline_cfg_expr(fe_expr_c(e),fn,budget);
+    return cinline_cfg_expr(e->a,fn,budget,native,tiny)&&
+      (e->b==e->a||cinline_cfg_expr(e->b,fn,budget,native,tiny))&&cinline_cfg_expr(fe_expr_c(e),fn,budget,native,tiny);
   default:return false;
   }
 }
-static bool cinline_cfg_body(const Stmt *s,const Var *fn,unsigned *budget){
+static bool cinline_cfg_body(const Stmt *s,const Var *fn,unsigned *budget,bool native,bool tiny){
   for(;s;s=s->next){
     if(!*budget||s->label||s->named_target)return false;
     --*budget;
     switch(s->kind){
-    case S_EMPTY:case S_BLOCK:case S_EXPR:case S_IF:case S_WHILE:case S_DO:
-    case S_FOR:case S_BREAK:case S_CONTINUE:break;
+    case S_EMPTY:case S_BLOCK:case S_EXPR:case S_IF:break;
+    case S_WHILE:case S_DO:case S_FOR:case S_BREAK:case S_CONTINUE:
+      if(tiny)return false;
+      break;
     case S_DECL:
-      if(!cinline_cfg_local(s->var,fn)||!cinline_cfg_expr(s->var->initializer,fn,budget))return false;
+      if(!cinline_cfg_local(s->var,fn)||!cinline_cfg_expr(s->var->initializer,fn,budget,native,tiny))return false;
       break;
     case S_RETURN:{
       const Type *ft=fn->definition_type?fn->definition_type:fn->type;
@@ -250,9 +278,9 @@ static bool cinline_cfg_body(const Stmt *s,const Var *fn,unsigned *budget){
     }
     default:return false;
     }
-    if(!cinline_cfg_expr(s->expr,fn,budget)||!cinline_cfg_expr(s->step,fn,budget)||
-       !cinline_cfg_body(s->initial,fn,budget)||!cinline_cfg_body(s->body,fn,budget)||
-       !cinline_cfg_body(s->other,fn,budget))return false;
+    if(!cinline_cfg_expr(s->expr,fn,budget,native,tiny)||!cinline_cfg_expr(s->step,fn,budget,native,tiny)||
+       !cinline_cfg_body(s->initial,fn,budget,native,tiny)||!cinline_cfg_body(s->body,fn,budget,native,tiny)||
+       !cinline_cfg_body(s->other,fn,budget,native,tiny))return false;
   }
   return true;
 }
@@ -266,7 +294,7 @@ static bool cinline_cfg_plan(const Var *fn,const Type *ft){
   const Stmt *s=fn->body->body,*tail=NULL;
   for(const Stmt *x=s;x;x=x->next)if(x->kind!=S_EMPTY)tail=x;
   if(ft->base->kind!=TY_VOID&&(!tail||tail->kind!=S_RETURN||!tail->expr))return false;
-  return cinline_cfg_body(s,fn,&nodes);
+  return cinline_cfg_body(s,fn,&nodes,false,false);
 }
 static bool cinline_plan(const Expr *call,CInlinePlan *p){
   const Expr *target=call->a;
@@ -334,6 +362,49 @@ static bool cinline_plan(const Expr *call,CInlinePlan *p){
   for(size_t n=0;n<p->nparams;n++)
     p->omit_initial[n]=(used&(1u<<n))&&!cinline_needs_initial(p,p->params[n]);
   return used!=0||fn->inline_only;
+}
+/* Ordinary C calls use a distinct admission path. The earlier GNU
+ * inline-only/asm proof is also consulted by symbol liveness; it must not
+ * assume that these budgeted call sites will all inline. */
+static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,CInlinePlan *p){
+  if(!fn||!fn->internal||!fn->body||fn==c->fn||fn->lexical_owner||fn->has_nested||
+     fn->asm_name||fn->link_alias||fn->capture_count||cnoipa(fn)||cnoipa(c->fn)||
+     (fn->attrs&&(fn->attrs->noinline||fn->attrs->returns_twice||fn->attrs->weak||
+                  fn->attrs->section||fn->attrs->alias)))return false;
+  const bool forced=fn->attrs&&fn->attrs->always_inline;
+  if(!forced&&!c->m->inline_small)return false;
+  unsigned depth=0;
+  for(const CInlineActive *a=c->inline_active;a;a=a->parent)
+    if(a->fn==fn||++depth==8)return false;
+  Type *ft=call->a->type;if(ft->kind==TY_PTR)ft=ft->base;
+  Type *definition=fn->definition_type?fn->definition_type:fn->type;
+  if(!ft->prototype||ft->vararg||ft->ms_abi||definition->old_style||
+     !fe_types_compatible(ft,definition,false)||!cinline_cfg_type(ft->base)||
+     fn->body->kind!=S_BLOCK)return false;
+  unsigned homes=forced?16:2;
+  for(const Var *v=fn->locals;v;v=v->next)
+    if(!homes--||!cinline_cfg_local(v,fn))return false;
+  *p=(CInlinePlan){.fn=fn,.structured=true,.native=true};
+  const Expr *arg=call->b;
+  for(const Var *v=definition->params;v;v=v->next){
+    if(!arg||p->nparams==CINLINE_PARAMS||!cinline_cfg_type(v->type)||
+       !cinline_cfg_local(v,fn)||p_is_vm(v->declared_param_type?v->declared_param_type:v->type))return false;
+    p->params[p->nparams]=v;p->args[p->nparams++]=arg;arg=arg->next;
+  }
+  if(arg)return false;
+  const Stmt *body=fn->body->body,*tail=NULL;
+  /* Small early inline: approximate the size of the saved call by a tiny
+   * typed AST budget. A separate caller budget bounds duplicated IR. */
+  unsigned max=forced?192:12;
+  unsigned left=max;
+  if(!cinline_cfg_body(body,fn,&left,true,!forced))return false;
+  for(const Stmt *s=body;s;s=s->next)if(s->kind!=S_EMPTY)tail=s;
+  if(ft->base->kind!=TY_VOID&&(!tail||tail->kind!=S_RETURN||!tail->expr))return false;
+  unsigned cost=max-left+2*(unsigned)p->nparams+2;
+  if(cost>c->inline_budget)return false;
+  c->inline_budget-=cost;
+  if(body&&body->kind==S_RETURN&&!body->next){p->ret=body;p->structured=false;}
+  return true;
 }
 static bool cinline_alias_uses(const Stmt *,const Var *,bool *);
 static bool cinline_alias_expr(const Expr *,const Var *,bool *);
@@ -467,6 +538,31 @@ static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
   cplace(c,result.end,call->loc);
   return result.slot?cload(c,call->type,result.slot,call->loc):0;
 }
+/* Read-only parameters and initialized locals do not need a stack home.
+ * This only visits shapes accepted by the native whitelist (no indirect
+ * entry or inline asm). Never promote an object whose address is taken.
+ * A dereference/index assignment modifies pointee storage, not the pointer. */
+static bool cinline_var_written(const Expr *e,const Var *v){
+  for(;e;e=e->next){
+    switch(e->kind){
+    case X_ADDR:if(cinline_mentions(e->a,v))return true;break;
+    case X_ASSIGN:case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:
+      if(e->a->kind==X_VAR&&e->a->var==v)return true;
+      break;
+    default:break;
+    }
+    if(cinline_var_written(e->a,v)||(e->b!=e->a&&cinline_var_written(e->b,v))||
+       cinline_var_written(fe_expr_c(e),v))return true;
+  }
+  return false;
+}
+static bool cinline_body_writes(const Stmt *s,const Var *v){
+  for(;s;s=s->next)if(cinline_var_written(s->expr,v)||cinline_var_written(s->step,v)||
+     (s->var&&cinline_var_written(s->var->initializer,v))||
+     cinline_body_writes(s->initial,v)||cinline_body_writes(s->body,v)||
+     cinline_body_writes(s->other,v))return true;
+  return false;
+}
 static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
   CV args[CINLINE_PARAMS];
   /* Evaluate each runtime argument once in caller scope, before installing new
@@ -474,19 +570,26 @@ static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
      separate ordinary C object, changed only by that asm's writeback. */
   for(size_t n=0;n<p->nparams;n++)if(!p->omit_initial[n])args[n]=cexpr(c,p->args[n]);
   CHome *outer=c->homes;
+  CInlineActive active={p->fn,c->inline_active};
+  c->inline_active=&active;
   for(size_t n=0;n<p->nparams;n++){
     Var *v=(Var*)p->params[n];SrcLoc at=call->loc;
-    cbind(c,v);
-    if(p->omit_initial[n])continue;
+    if(p->omit_initial[n]){cbind(c,v);continue;}
     CV val=ccast(c,p->args[n]->type,args[n],v->type,at);
-    cstore(c,v->type,chome(c,v),val,at);
+    if(p->native&&!cinline_body_writes(p->fn->body,v))cbind_value(c,v,val);
+    else {cbind(c,v);cstore(c,v->type,chome(c,v),val,at);}
   }
-  for(Var *v=p->fn->locals;v;v=v->next)cbind(c,v);
+  for(Var *v=p->fn->locals;v;v=v->next){
+    if(p->native&&v->initializer&&!cinline_mentions(v->initializer,v)&&
+       !cinline_body_writes(p->fn->body,v))cbind_value(c,v,0);
+    else cbind(c,v);
+  }
   if(p->effect)cexpr(c,p->effect->expr);
   CV which=p->assembly?casm_with_immediates(c,p->assembly,p):0;
   CV result=p->structured?cinline_cfg_lower(c,call,p):
     p->assembly&&p->assembly->assembly->labels.len?
     cinline_goto(c,call,p,which):cinline_result(c,call,p->ret);
   c->homes=outer;
+  c->inline_active=active.parent;
   return result;
 }

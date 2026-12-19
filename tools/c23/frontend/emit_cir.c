@@ -4,6 +4,7 @@
 #include "static_image.h"
 #include "asm_registers.h"
 #include "x64_builtin.h"
+#include "memory_builtin.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +18,7 @@ typedef struct CRegion {
 } CRegion;
 typedef struct CDim { const Expr *expr; CV bound; struct CDim *next; } CDim;
 typedef struct CTypeEval { const Expr *expr; struct CTypeEval *next; } CTypeEval;
-typedef struct CHome {const Var *var;CV ptr;struct CHome *next;} CHome;
+typedef struct CHome {const Var *var;CV ptr,value;bool value_only;struct CHome *next;} CHome;
 typedef struct CLabel {const char *name;CB block;bool defined;struct CLabel *next;} CLabel;
 typedef struct CCase {const Stmt *s;CB block;struct CCase *next;} CCase;
 typedef struct CNamedControl {
@@ -30,11 +31,14 @@ typedef struct {
   CV slot;
   Type *type,*call_type;
 } CInlineReturn;
+typedef struct CInlineActive { const Var *fn; const struct CInlineActive *parent; } CInlineActive;
 typedef struct {
   CirModule *m;CirFn *f;const Var *fn;CB block,brk,cont;bool ended;
   CRegion *regions,*active,*breakregion,*contregion;CDim *dims;CTypeEval *typeofs;
   CNamedControl *named;
   const CInlineReturn *inline_return;
+  const CInlineActive *inline_active;
+  unsigned inline_budget;
   CAsmLink *crossasm;CV cross_home[16];bool cross_named;
   unsigned unroll_budget,peel_budget,trace_budget;
   CV frame,parent_frame;
@@ -119,12 +123,17 @@ static CV cframe_for(CL *c,const Var *owner,SrcLoc at){
 static CV cframe_slot(CL *c,CV frame,unsigned slot,SrcLoc at){
   return cptroff(c,frame,cint(c,c->u64,(uint64_t)slot*c->ptr->size,at),at);
 }
+static CHome *cfind_home(CL *c,const Var *v){
+  for(CHome *h=c->homes;h;h=h->next)if(h->var==v)return h;
+  return NULL;
+}
 static CV chome(CL *c,const Var *v){
   if(v->kind==V_GLOBAL_RSP)fe_error(v->loc,"reserved stack register has no object address");
   if(v->kind==V_FUNCTION&&v->lexical_owner)
     fe_error(v->loc,"nested function '%s' can only be called directly",v->name);
   if(v->local){
-    for(CHome *h=c->homes;h;h=h->next)if(h->var==v)return h->ptr;
+    CHome *h=cfind_home(c,v);
+    if(h){if(h->value_only)fe_error(v->loc,"internal: address requested for inline value");return h->ptr;}
     if(v->capture_slot&&v->lexical_owner&&v->lexical_owner!=c->fn){
       CV frame=cframe_for(c,v->lexical_owner,v->loc);
       return cload(c,c->ptr,cframe_slot(c,frame,v->capture_slot,v->loc),v->loc);
@@ -136,6 +145,9 @@ static CV chome(CL *c,const Var *v){
 }
 static void cbind_at(CL *c,Var *v,CV ptr){
   CHome *h=fe_alloc(sizeof(*h));*h=(CHome){.var=v,.ptr=ptr,.next=c->homes};c->homes=h;
+}
+static void cbind_value(CL *c,Var *v,CV value){
+  cbind_at(c,v,0);c->homes->value_only=true;c->homes->value=value;
 }
 static void cbind(CL *c,Var *v){cbind_at(c,v,ctmp(c,v->type,v->loc));}
 static void cbuild_frame(CL *c,const Type *ft){
@@ -235,7 +247,7 @@ static CV ccall(CL *c,const Expr *e){
     fe_error(e->loc,"cannot inline '%s' into a function without the %s target option",direct->name,
              (missing&FE_X64_CRC32)?"crc32":(missing&FE_X64_BMI)?"bmi":"bmi2");
   CInlinePlan inl;
-  if(!missing&&(cinline_plan(e,&inl)||(c->m->kernel_image&&c->m->prune_orphan_statics&&
+  if(!missing&&(cinline_plan(e,&inl)||cinline_native_plan(c,e,direct,&inl)||(c->m->kernel_image&&c->m->prune_orphan_statics&&
      c->f->section&&cinline_forward_plan(e,&inl))))return cinline_lower(c,e,&inl);
   CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=e->loc};
   if(ft->vararg||!ft->prototype)i.call_flags|=CIR_CALL_VARIADIC;
@@ -442,6 +454,12 @@ static void cdecl(CL *c,const Stmt *s){
      declarations that compute and capture those bounds. */
   if(!v->inferred_vm)ccapture(c,v->type);
   if(!v->local||v->kind!=V_OBJECT)return;
+  CHome *home=c->inline_active?cfind_home(c,v):NULL;
+  if(home&&home->value_only){
+    CV value=cexpr(c,v->initializer);
+    home->value=ccast(c,v->initializer->type,value,v->type,v->loc);
+    return;
+  }
   if(cvla(v->type)){
     CV bytes,object=cvla_object(c,s,v->type,&bytes);
     cbind_at(c,v,object);
@@ -728,7 +746,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
     if(v->lexical_owner)params[j++]=cir_type(pointer);
     for(Var *p=ft->params;p;p=p->next)params[j++]=cir_type(p->type->transparent_union?p->type->fields->type:
         ft->old_style?fe_default_arg_type(p->type):p->type);
-    CL c={.m=m,.fn=v,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
+    CL c={.m=m,.fn=v,.inline_budget=512,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
       .u8=fe_integer(8,true,1),.ptr=pointer,.boolean=fe_basic(TY_BOOL,1),.sint=fe_integer(32,false,3)};
     unsigned unroll_scan=4096;
     c.unroll_budget=m->unroll_loops&&cunroll_normal_function(v->body,&unroll_scan)?96:0;
