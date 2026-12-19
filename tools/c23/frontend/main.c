@@ -1,5 +1,6 @@
 #include "cir.h"
 #include "../debug_flags.h"
+#include "../lto_protocol.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -50,6 +51,9 @@ static bool dir_prefix(const char *s,const char *dir) {
 int main(int argc,char **argv) {
   FeOptions o={.c23=true,.gnu=true,.hosted=true};
   const char *in=NULL,*out="-",*depout=NULL,*target=NULL,*ignored_debug=NULL;
+  const char *lto_own=NULL;
+  Strs lto_peers={0};
+  bool lto_export=false;
   bool end=false,preprocess=false,syntax=false,dep=false,dep_only=false,no_system=false,phony=false;
   bool standard_dirs=true,is_signed_char=true,asm_source_lines=false,no_line_markers=false;
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
@@ -212,6 +216,15 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"--prune-orphan-statics")) prune_orphan_statics=true;
     else if (!strcmp(a,"--emit-cir")) dump_cir=true;
     else if (!strcmp(a,"--emit-air-asm")) dump_cir=false;
+    else if (!strcmp(a,"--air-lto-export")) lto_export=true;
+    else if (pref(a,"--air-lto-own=")) {
+      if(lto_own||!a[14])fe_error((SrcLoc){0},"invalid AIR LTO own summary argument");
+      lto_own=a+14;
+    } else if (pref(a,"--air-lto-peer=")) {
+      if(!a[15]||lto_peers.len>=AIR_C23_LTO_MAX_UNITS-1)
+        fe_error((SrcLoc){0},"invalid AIR LTO peer summary argument");
+      fe_strpush(&lto_peers,a+15);
+    }
     else if (!strcmp(a,"-fno-omit-frame-pointer")) cir_options.frame_pointer=true;
     else if (pref(a,"--air-schedule=")) {
       const char *mode=a+15;schedule_set=true;
@@ -408,6 +421,12 @@ int main(int argc,char **argv) {
     fe_strpush(&o.system_dirs,"/usr/local/include");
     fe_strpush(&o.system_dirs,"/usr/include");
   }
+  bool lto=lto_export||lto_own;
+  if((lto_export&&(lto_own||lto_peers.len))||(!lto_export&&!!lto_own!=!!lto_peers.len))
+    fe_error((SrcLoc){0},"invalid AIR LTO summary mode");
+  if(lto&&(opt_tier<2||inline_small==0||dep||preprocess||syntax||dump_cir||debug||kernel||
+           o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted))
+    fe_error((SrcLoc){0},"AIR LTO requires hosted optimized x86-64 SysV C with inlining enabled");
   o.standard_year=standard?(unsigned)strtoul(standard,NULL,10)/100:1989;
   if(o.standard_year<1999&&o.gnu89_inline<0)fe_error((SrcLoc){0},"ISO inline rules require C99 or later");
   o.emit_pragmas=preprocess&&!dep_only&&!o.dump_macros&&!o.assembler_cpp;
@@ -445,7 +464,15 @@ int main(int argc,char **argv) {
   if (syntax) return 0;
   if(debug)cir_options.debug_input=in;
   CirModule module={.prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
+  module.lto=lto;
   fe_lower_cir(&module,program);
+  if(lto){
+    cir_verify(&module);
+    if(lto_export){
+      FILE *f=fe_open_output(out);cir_lto_export(f,&module);finish(f);return 0;
+    }
+    cir_lto_import(&module,lto_own,&lto_peers);
+  }
   if (dump_cir) {
     cir_verify(&module);
     FILE *f=fe_open_output(out); cir_dump(f,&module); finish(f); return 0;

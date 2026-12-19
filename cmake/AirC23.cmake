@@ -10,7 +10,7 @@ add_executable(airc23-fe
   "${AIRC23_SRC}/main.c" "${AIRC23_SRC}/common.c"
   "${AIRC23_SRC}/attributes.c" "${AIRC23_SRC}/lex.c" "${AIRC23_SRC}/pp.c" "${AIRC23_SRC}/types.c"
   "${AIRC23_SRC}/expr.c" "${AIRC23_SRC}/parser.c"
-  "${AIRC23_SRC}/cir.c" "${AIRC23_SRC}/cir_data.c"
+  "${AIRC23_SRC}/cir.c" "${AIRC23_SRC}/cir_data.c" "${AIRC23_SRC}/cir_lto.c"
   "${AIRC23_SRC}/static_image.c" "${AIRC23_SRC}/emit_cir.c"
   "${AIRC23_SRC}/cir_x87.c" "${AIRC23_SRC}/cir_air.c" "${AIRC23_SRC}/asm_air.c" "${AIRC23_SRC}/asm_registers.c")
 target_compile_features(airc23-fe PRIVATE c_std_11)

@@ -72,6 +72,7 @@ enum {
   CIR_CALL_VARIADIC       = 2,
   CIR_CALL_MS_ABI         = 4,
   CIR_CALL_PRIVATE_DIRECT = 8,
+  CIR_CALL_LTO_CANDIDATE  = 16,
 };
 
 /* Call operands are kept out of CirInst so the common instruction record stays
@@ -90,9 +91,9 @@ typedef struct {
   CirType type;       /* 16 B: result type, or stored/copied type for STORE/COPY */
   CirId id, a, b;     /* 12 B: inputs are value IDs; unused operands zero */
   uint8_t op;         /*  1 B: CirOp */
-  uint8_t subop;      /*  1 B: CIR_OVERFLOW sub-operation */
+  uint8_t subop;      /*  1 B: CIR_OVERFLOW sub-op or CIR_CALL LTO signature low byte */
   uint8_t call_flags; /*  1 B: CIR_CALL_* flags */
-  uint8_t _pad;       /*  1 B */
+  uint8_t lto_sig_hi; /*  1 B: CIR_CALL LTO signature high byte */
   union {             /* 16 B op-specific payload */
     struct { CirId yes, no; };                           /* JUMP, BRANCH, LABEL_ADDR */
     struct { uint64_t imm, hi; };                        /* CONST, FCONST, LOCAL, PARAM, VLA_ALLOC, BIT_INTRINSIC, FRAME/RETURN_ADDRESS, ATOMIC_OP */
@@ -153,6 +154,7 @@ typedef struct {
   const char *section;
   CirId next_id;
   unsigned alignment;
+  uint16_t lto_sig;
   bool internal, variadic, weak, has_alloca, ms_abi, gnu_setjmp;
   bool retain, maybe_unused_private, private_unplaced, noipa;
   unsigned char x64_isa;
@@ -202,6 +204,7 @@ typedef struct {
   bool unroll_loops,peel_loops,trace_tails; /* enable bounded exact-trip C loop expansion */
   bool kernel_image; /* non-PIC, statically bound kernel definitions */
   bool conserve_stack; /* use ABI-owned parameter homes rather than duplicate */
+  bool lto; /* carry source ABI signatures for the private cross-TU pass */
 } CirModule;
 
 typedef enum { CIR_PIC, CIR_ABSOLUTE_SMALL, CIR_ABSOLUTE_KERNEL } CirCodeModel;
@@ -232,6 +235,9 @@ void cir_verify(const CirModule *m);
 void cir_dump(FILE *out, const CirModule *m);
 /* Distinct production passes. */
 void fe_lower_cir(CirModule *m, Var *globals);
+unsigned cir_lto_signature(const Type *ft);
+void cir_lto_export(FILE *out,const CirModule *m);
+void cir_lto_import(CirModule *m,const char *own,const Strs *peers);
 bool cir_lower_x87(CirModule *m); /* true if any CIR was rewritten */
 void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections);
 void cir_emit_links(FILE *out, const CirModule *m);

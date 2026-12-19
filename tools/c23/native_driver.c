@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "debug_flags.h"
+#include "lto_protocol.h"
 
 #ifndef AIRCC_LIBEXEC_REL
 #define AIRCC_LIBEXEC_REL "../libexec/air-c23"
@@ -32,7 +33,7 @@ typedef struct {
     Stage stage;
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
     bool unroll_loops, scalar_mem2reg;
-    bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
+    bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt, lto;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
 } Options;
 
@@ -369,6 +370,7 @@ static void parse(Options *o, const Args *a) {
             o->unroll_loops=eq(s,"-funroll-loops");
         else if (eq(s,"-finline-small-functions") || eq(s,"-fno-inline-small-functions") || eq(s,"-fno-inline"))
             push(&o->frontend,s);
+        else if (eq(s,"-flto") || eq(s,"-fno-lto")) o->lto=eq(s,"-flto");
         else if (among(s,opt_levels)) {
             o->optimize=eq(s,"-O2") || eq(s,"-O3");
             o->basic_opt=eq(s,"-O") || eq(s,"-O1");
@@ -530,7 +532,25 @@ static void add_deps(const Options *o, Args *args, const char *raw, const char *
     push(args,"-MT"); push(args,target);
     if (o->phony) push(args,"-MP");
 }
+static void check_lto(const Options *o) {
+    if (o->stage!=LINK || !o->optimize || o->debug || o->dep || o->mode16 ||
+        (o->x64_abi&&!eq(o->x64_abi,"-mabi=sysv")))
+        error("AIR -flto requires an -O2 or -O3 x86-64 SysV executable link without -g or dependency-only modes",NULL);
+    if (!eq(o->linker,"gcc") || !eq(o->assembler,"as") || o->assembler_flags.n || o->runtime)
+        error("AIR -flto requires the default system assembler/linker and no custom runtime",NULL);
+    size_t units=0;
+    for (size_t i=0;i<o->count;++i) {
+        Input in=o->inputs[i];
+        if (in.kind==C_SOURCE && !eq(in.path,"-")) { ++units; continue; }
+        if (in.kind==LINK_OPTION && (eq(in.path,"-lm") || eq(in.path,"-ldl") ||
+                                     eq(in.path,"-pthread") || eq(in.path,"-pie") || eq(in.path,"-no-pie"))) continue;
+        error("AIR -flto does not support this input or link option",in.path);
+    }
+    if (units<2||units>AIR_C23_LTO_MAX_UNITS)
+        error("AIR -flto requires 2 to 32 C source files in one source-to-executable invocation",NULL);
+}
 static void compile(const Options *o) {
+    if (o->lto) check_lto(o);
     for (size_t j=0;j<o->assembler_flags.n;++j) if (eq(o->assembler_flags.v[j],"--version")) {
         if (o->stage!=OBJECT) error("assembler version probing requires assembly-only input with -c",NULL);
         for (size_t i=0;i<o->count;++i)
@@ -561,6 +581,23 @@ static void compile(const Options *o) {
         if (!tempdir) error("cannot create temporary directory",strerror(errno));
         if (atexit(cleanup)) error("cannot register temporary cleanup",NULL);
     }
+    Args summaries={0};
+    if (o->lto) {
+        /* Complete every donor summary before compiling consumers. Objects
+           and summary files have different types and never reach the same link. */
+        for (size_t i=0;i<o->count;++i) {
+            Input in=o->inputs[i];
+            if (in.kind!=C_SOURCE) continue;
+            const char *path=in.path[0]=='-'?absolute(in.path):in.path;
+            char stem[32];snprintf(stem,sizeof(stem),"tu%zu",i);
+            const char *summary=scratch_path(stem,".air-lto");
+            push(&summaries,summary);
+            Args flags={0};push(&flags,"--air-lto-export");
+            frontend(o,&flags,"--emit-air-asm",summary,path);
+            free(flags.v);
+        }
+    }
+    size_t unit=0;
     Args link={0};
     push(&link,o->linker);
     bool use_runtime=true;
@@ -584,6 +621,11 @@ static void compile(const Options *o) {
         }
         Args deps={0};
         add_deps(o,&deps,raw,output);
+        if (o->lto) {
+            for (size_t j=0;j<summaries.n;++j)
+                push(&deps,cat(j==unit?"--air-lto-own=":"--air-lto-peer=",summaries.v[j]));
+            ++unit;
+        }
         bool c_source=kind==C_SOURCE||kind==C_PREPROCESSED;
         if(kind==C_PREPROCESSED)push(&deps,"--preprocessed-linemarkers");
         if(kind==ASM_CPP){
@@ -634,6 +676,7 @@ static void compile(const Options *o) {
         push(&link,"-o"); push(&link,o->output?o->output:"a.out");
         run(o,&link);
     }
+    free(summaries.v);
     free(link.v);
 }
 static void help(void) {
@@ -641,6 +684,7 @@ static void help(void) {
          "  -E / -M / -MM       preprocess or emit Make dependencies\n"
          "  -fsyntax-only       check syntax and types\n"
          "  --emit-cir          dump typed C IR\n"
+         "  -flto               experimental cross-TU C optimization (source-to-executable)\n"
          "  -S / -c             generate AIR assembly or a relocatable ELF object\n"
          "  -g / -g0           enable / disable native debug information\n"
          "  -mabi=sysv|ms       default C function calling convention (ELF)\n"

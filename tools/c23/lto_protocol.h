@@ -1,0 +1,6 @@
+#ifndef AIR_C23_LTO_PROTOCOL_H
+#define AIR_C23_LTO_PROTOCOL_H
+
+enum { AIR_C23_LTO_MAX_UNITS = 32 };
+
+#endif

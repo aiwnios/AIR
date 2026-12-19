@@ -285,6 +285,16 @@ static CV ccall(CL *c,const Expr *e){
        !(callee->attrs&&(callee->attrs->weak||callee->attrs->alias))&&
        fe_types_compatible(ft,callee->type,true))
       i.call_flags|=CIR_CALL_PRIVATE_DIRECT;
+    if(c->m->lto&&!i.call_flags&&!missing&&!lexical_owner&&!callee->defined&&!callee->internal&&
+       !callee->asm_name&&!callee->link_alias&&!cnoipa(callee)&&
+       !(callee->attrs&&(callee->attrs->weak||callee->attrs->alias||callee->attrs->noinline))&&
+       fe_types_compatible(ft,callee->type,false)){
+      unsigned sig=cir_lto_signature(ft);
+      if(sig){
+        i.call_flags=CIR_CALL_LTO_CANDIDATE;
+        i.subop=(uint8_t)sig;i.lto_sig_hi=(uint8_t)(sig>>8);
+      }
+    }
   }
   else i.a=cexpr(c,e->a);
   size_t nargs=lexical_owner?1:0;
@@ -774,6 +784,9 @@ void fe_lower_cir(CirModule *m,Var *globals){
     /* Keep debug-visible ordinary functions unless optimized and the source
        actually referenced them. A prior caller may disappear after folding. */
     c.f->noipa=cnoipa(v);
+    if(m->lto&&!v->internal&&!v->lexical_owner&&!v->asm_name&&!v->link_alias&&!c.f->noipa&&
+       !(v->attrs&&(v->attrs->weak||v->attrs->alias||v->attrs->noinline||v->attrs->returns_twice)))
+      c.f->lto_sig=(uint16_t)cir_lto_signature(ft);
     c.f->private_unplaced=v->internal&&!v->asm_name&&!v->link_alias&&!c.f->noipa&&
       !(v->attrs&&(v->attrs->used||v->attrs->retain||v->attrs->weak||v->attrs->section||v->attrs->alias));
     c.f->maybe_unused_private=v->internal&&(v->inline_hint||
