@@ -109,12 +109,15 @@ def main(air, gcc):
         work = Path(name)
         (work / 'crc.c').write_text(SOURCE)
         (work / 'harness.c').write_text(HARNESS)
-        run(gcc, '-O2', '-c', 'harness.c', '-o', 'harness.o', cwd=work)
+        # CRC32 must be opt-in, and CPUID must run before any optional ISA.
+        # A GCC configured for x86-64-v3 would otherwise start with CRC32.
+        run(gcc, '-march=x86-64', '-O2', '-c', 'harness.c', '-o', 'harness.o', cwd=work)
         for f, source in BAD.items():
             (work / f).write_text(source)
         for compiler in (air, gcc):
+            target = ('-march=x86-64',) if compiler == gcc else ()
             for opt in ('-O0', '-O2'):
-                args = (compiler, '-std=gnu11', opt, '-fno-builtin')
+                args = (compiler, '-std=gnu11', opt, '-fno-builtin', *target)
                 run(*args, '-c', 'crc.c', '-o', 'crc.o', cwd=work)
                 dis = sp.check_output(['objdump', '-dr', 'crc.o'], cwd=work, text=True)
                 for name in ('c1','c2','c4','c8','c2again','retained','baseline'):

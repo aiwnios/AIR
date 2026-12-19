@@ -205,16 +205,17 @@ unsigned short f(unsigned short x) { return __builtin_ia32_tzcnt_u16(x); }
     cases=( (('-mbmi','-mno-bmi','-mbmi2'),0,1), (('-mbmi2','-mno-bmi2','-mbmi'),1,0),
             (('-mno-bmi','-mbmi','-mno-bmi2','-mbmi2'),1,1), (('-mbmi2','-mbmi','-mno-bmi2','-mno-bmi'),0,0) )
     for cc in (air,gcc):
+        target=('-march=x86-64',) if cc==gcc else ()
         for flags,bmi1,bmi2 in cases:
             args=(*flags,f'-DWANT_BMI={bmi1}',f'-DWANT_BMI2={bmi2}')
-            run(cc,'-O2',*args,'-c','cli.c','-o','cli.o',cwd=work)
+            run(cc,'-O2',*target,*args,'-c','cli.c','-o','cli.o',cwd=work)
             if cc==air:
                 run(frontend,*args,'-fsyntax-only','cli.c',cwd=work)
             dis=sp.check_output(['objdump','-dr','cli.o'],cwd=work,text=True)
             for name,op,want in [('from_cli_bmi','tzcnt',bmi1),('from_cli_bmi2','pdep',bmi2)]:
                 body=dis.split(f'<{name}>:',1)[1].split('\n\n',1)[0]
                 assert bool(re.search(r'\b'+op+r'\w*\s+',body))==bool(want),(cc,flags,body)
-        run(cc,'-mbmi','-U__BMI__','-c','cli-hide.c','-o','hidden.o',cwd=work)
+        run(cc,*target,'-mbmi','-U__BMI__','-c','cli-hide.c','-o','hidden.o',cwd=work)
     run(air,'-mbmi','-mno-bmi','-c','forged.c',cwd=work,ok=False)
 
 
@@ -225,10 +226,13 @@ def main(air, gcc):
         (work/'harness.c').write_text(HARNESS)
         for f, source in BAD.items():
             (work/f).write_text(source)
-        run(gcc, '-O2','-c','harness.c','-o','harness.o',cwd=work)
+        # Start from baseline x86-64 even if GCC defaults to x86-64-v3.
+        # Also keep the CPUID-guarded harness free of optional instructions.
+        run(gcc, '-march=x86-64','-O2','-c','harness.c','-o','harness.o',cwd=work)
         for cc in (air,gcc):
+            target=('-march=x86-64',) if cc==gcc else ()
             for opt in ('-O0','-O2'):
-                args=(cc,'-std=gnu11',opt,'-fno-builtin')
+                args=(cc,'-std=gnu11',opt,'-fno-builtin',*target)
                 run(*args,'-c','bmi.c','-o','bmi.o',cwd=work)
                 dis=sp.check_output(['objdump','-dr','bmi.o'],cwd=work,text=True)
                 for name,op in [('tz16','tzcnt'),('tz32','tzcnt'),('tz64','tzcnt'),('bx32','bextr'),('bx64','bextr'),

@@ -14,7 +14,9 @@ SOURCE = r"""
 #define BSR __builtin_ia32_bsrsi
 _Static_assert(_Generic(BSR(1), int: 1, default: 0), "int result");
 int bsr32(int x) { return BSR(x); }
+#ifdef AIR_CHECK_CONSTANT_ZERO
 int bsr_zero(void) { return BSR(0); } /* compiled but not executed */
+#endif
 int bsr_wide(unsigned long x) { return BSR(x); }
 #define BSR64 __builtin_ia32_bsrdi
 _Static_assert(_Generic(BSR64(1), long long: 1, default: 0), "long long result");
@@ -22,7 +24,9 @@ extern __inline __attribute__((gnu_inline,always_inline)) long long bsr64_inline
     return BSR64(x);
 }
 long long bsr64(long long x) { return bsr64_inline(x); }
+#ifdef AIR_CHECK_CONSTANT_ZERO
 long long bsr64_zero(void) { return BSR64(0); } /* compiled but not executed */
+#endif
 
 static int reference(unsigned x) {
     int n = 0;
@@ -53,13 +57,21 @@ def main(air, gcc):
         work = Path(temp)
         (work / "bsr.c").write_text(SOURCE)
         for cc in (air, gcc):
+            names = ("bsr32", "bsr_wide", "bsr64")
+            if cc == air:
+                # Guard AIR's deliberate lowering of literal zero without
+                # imposing an instruction on GCC for an undefined operand.
+                names += ("bsr_zero", "bsr64_zero")
+                target = "-DAIR_CHECK_CONSTANT_ZERO"
+            else:
+                target = "-march=x86-64"
             for opt in ("-O0", "-O2"):
-                args = [cc, "-std=gnu11", opt, "-fno-builtin", "-mno-sse2", "bsr.c"]
+                args = [cc, "-std=gnu11", opt, "-fno-builtin", target, "-mno-sse2", "bsr.c"]
                 sp.run([*args, "-o", "bsr"], cwd=work, check=True)
                 sp.run([work / "bsr"], cwd=work, check=True)
                 sp.run([*args, "-c", "-o", "bsr.o"], cwd=work, check=True)
                 dis = sp.check_output(["objdump", "-dr", "bsr.o"], cwd=work, text=True)
-                for name in ("bsr32", "bsr_zero", "bsr_wide", "bsr64", "bsr64_zero"):
+                for name in names:
                     regprefix="r" if name.startswith("bsr64") else "e"
                     body = dis.split(f"<{name}>:", 1)[1].split("\n\n", 1)[0]
                     assert re.search(r"\bbsr[lq]?\s+[^\n]*,%"+regprefix+r"\w+", body), (cc, opt, body)
