@@ -1,6 +1,6 @@
 # AIR backend notes
 
-See [architecture and target coverage](architecture.md) for the pipeline and opcode map.
+See [architecture and target coverage](opcode-map-and-target-coverage.md) for the pipeline and opcode map.
 
 ## Atomic compare-exchange
 

@@ -175,7 +175,7 @@ allocates executable memory.
 - [Inside AIR: Architecture deep-dive (IR, E-Graph/Apter-64 scheduler, PGO, VLIW E2K, backends, formal verification)](docs/ARCHITECTURE.md)
 - [Embedding and C API](docs/embedding.md)
 - [Assembly syntax](docs/text-format.md)
-- [Opcode map and target coverage](docs/architecture.md)
+- [Opcode map and target coverage](docs/opcode-map-and-target-coverage.md)
 - [Backend details and benchmarking](docs/backend-notes.md)
 
 Extracted from Aiwnios. See [LICENSE](LICENSE). Some instruction encoders

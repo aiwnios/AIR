@@ -6,7 +6,7 @@ Welcome to **AIR** (Aiwnios Intermediate Representation). If you have ever walke
 
 AIR is a zero-dependency C11 compiler library that takes typed, flat intermediate representation from a frontend (such as Aiwnios's HolyC compiler, or any C/text caller via `<air/air.h>` and `<air/text.h>`) and accelerates it into native machine code for x86-64, AArch64, RV64GC, Elbrus E2K, and IBM Z (`s390x`), as well as WebAssembly (`wasm32`/`wasm64`) and JVM `.class` bytecode. No LLVM megabytes. No garbage-collected runtime. Just clean C11, tight arrays, and ruthless attention to what real silicon and real JIT engines actually do.
 
-For the concise opcode vocabulary and target-gap table, see [architecture.md](architecture.md). This document is the physics tour: how the beamline actually works.
+For the concise opcode vocabulary and target-gap table, see [the opcode map and target coverage](opcode-map-and-target-coverage.md). This document is the physics tour: how the beamline actually works.
 
 ## 1. The Beamline at a Glance
 
