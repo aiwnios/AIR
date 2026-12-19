@@ -672,9 +672,14 @@ static void prepare(Fn *s) {
       /* Physical frame introspection exposes addresses not expressed in CIR. */
       if(i->op==CIR_FRAME_ADDRESS)s->forward_local_stores=false;
       if(cir_returns_twice(i)||i->op==CIR_ASM||i->op==CIR_FRAME_ADDRESS||
-         i->op==CIR_RETURN_ADDRESS||i->op==CIR_LABEL_MARK||
-         i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP)
+         i->op==CIR_RETURN_ADDRESS)
         s->rematerialize_frame=false;
+      /* A computed goto can change which store reaches a load, but the
+         address of a fixed entry slot is the same at every target.
+         Require private slots here and keep value promotion disabled
+         below: no successor or dominance information is needed. */
+      if(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP)
+        private_frame_only=true;
       /* AIR does not carry the C volatile qualifier to native frame
          accesses. In a function with such accesses, only rematerialize
          slots whose complete use scan below proves ordinary, full-width

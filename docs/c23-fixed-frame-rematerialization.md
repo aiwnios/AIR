@@ -14,7 +14,7 @@ fold that address into ordinary memory accesses. Rematerialization itself
 changes where the address comes from; subsequent x64 frame promotion may
 keep eligible nonescaping values in registers. Non-entry locals
 and over-aligned objects retain normal lowering. Exclude opaque frame
-operations, indirect control flow, returns-twice calls, variadic/alloca
+operations, returns-twice calls, variadic/alloca
 functions, the kernel model, debug/unwind emission, and functions marked
 noipa. Ordinary indirect calls are allowed: they preserve the caller's
 frame base; the pointed-to C object remains in memory.
@@ -26,8 +26,17 @@ different blocks, checks the disassembly rematerializes the same
 RBP-relative address in both, and retains an over-alignment/VLA runtime
 control.
 
-Functions containing volatile CIR memory accesses retain the previous
-address-export path. AIR currently drops the C volatile qualifier when
+Functions with GNU label addresses, computed gotos, or volatile CIR memory
+accesses restrict rematerialization to private slots. The complete use scan
+must prove that every use is an ordinary full-width integer or pointer load
+or store. Escaped addresses and volatile slots keep the address-export path.
+
+A computed goto can reach multiple targets with different stored values.
+The frame offset is constant at every target, so each block can form the
+same address without knowing its predecessors. The frontend keeps entry
+value promotion and mem2reg disabled across this control flow.
+
+AIR currently drops the C volatile qualifier when
 lowering a load or store; a direct frame operand can therefore make a
 volatile access look eligible for x64 frame promotion. This fallback checks
 the access, not just the local declaration, so it covers qualified pointer

@@ -1746,6 +1746,14 @@ int main(void) {
         for opt in ("-O0", "-O2"):
             run(cc, "-std=gnu23", opt, fixture, "-o", "gnu-computed-goto")
             run(str(root / "gnu-computed-goto"))
+            if opt == "-O2":
+                shape = run("objdump", "-d", "--no-show-raw-insn", "--disassemble=dispatch",
+                            "gnu-computed-goto", stdout=sp.PIPE).stdout
+                # Both locals are private. Do not export their addresses
+                # at function entry. Allow the frame teardown LEA into RSP.
+                assert "<dispatch>:" in shape, shape
+                assert not any("lea" in line and "(%rbp)," in line and ",%rsp" not in line
+                               for line in shape.splitlines()), shape
         computed_cir = run(cc, "--emit-cir", "-std=gnu23", "-o", "-", fixture, stdout=sp.PIPE)
         assert all(op in computed_cir.stdout for op in ("label_mark", "label_addr", "indirect_jump"))
         for standard, code, diagnostic in (
