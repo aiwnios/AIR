@@ -54,3 +54,45 @@ unsigned scoped(unsigned sel, unsigned a, volatile unsigned *v) {
         for tier in ("-O0", "-O1", "-Og", "-Os", "-Oz"):
             assert build(tier, compiler=compiler) == build(tier, enable, compiler=compiler)
             assert not promoted(build("-O2", tier, compiler=compiler))
+
+    # Keep a private cursor live across an indirect callback. An escaped
+    # cursor, a volatile cursor, and a cursor first written outside entry
+    # must each stay on the conservative path.
+    cases = "\n".join(f"case {n}: sum += {n}; break;" for n in range(1, 18))
+    source.write_text("""
+static void bump(unsigned *p) { *p += 1; }
+static __attribute__((noinline)) void skip(unsigned **p) { ++*p; }
+unsigned scoped(unsigned *start, void (*visit)(unsigned *)) {
+    unsigned *cursor = start;
+    unsigned *escaped = start;
+    unsigned *volatile observable = start;
+    unsigned *late;
+    unsigned sum = 0;
+    if (!start) return 0;
+    late = start;
+    skip(&escaped);
+    for (;;) {
+        switch (*cursor) {
+        case 0: return sum + *escaped + *observable + *late;
+        case 18: visit(cursor + 1); break;
+        """ + cases + """
+        default: return 999;
+        }
+        ++cursor;
+    }
+}
+int main(void) {
+    unsigned input[] = {18, 4, 17, 0};
+    return scoped(input, bump) != 63 || input[1] != 5;
+}
+""")
+    # Only cursor, start (read after the branch), and the callback
+    # parameter are eligible.
+    for tier in ("-O2", "-O3"):
+        text = build(tier)
+        assert promoted(text) == 3, text
+        assert not promoted(build(tier, disable))
+        for flags in ([], [disable]):
+            exe = root / "dispatch"
+            subprocess.run([cc, tier, *flags, source, "-o", exe], check=True)
+            subprocess.run([exe], check=True)

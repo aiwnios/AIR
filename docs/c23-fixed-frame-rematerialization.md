@@ -43,3 +43,21 @@ the access, not just the local declaration, so it covers qualified pointer
 casts and volatile struct members. It addresses this cross-block
 rematerialization regression only; it does not fix pre-existing elimination
 of straight-line volatile reloads in AIR.
+
+## Private pointers in large switches
+
+With scoped C mem2reg enabled, a switch above the x64 small-switch tree
+limit (16 cases) also enables a linear scan for frequently reloaded pointers.
+A fixed entry slot must have its first access as a pointer store in entry,
+so every read has a reaching definition even across a loop. Every access
+must be a full-width ordinary pointer access, and the slot address must
+never escape. The check uses the existing whole-function private-use scan.
+The entry definition makes a separate CFG solve unnecessary for these slots.
+
+Each subsequent write still updates an AIR virtual variable. The x64
+allocator can then put a frequently used cursor in a callee-saved register.
+A normal indirect call may modify the pointee but cannot write the private
+pointer slot. Indirect calls still exclude the ordinary entry and CFG
+planners. The existing scoped exclusions for opaque edges, returns-twice
+calls, assembly and frame inspection continue to apply. The option
+`--no-air-c-scoped-mem2reg` disables this path.

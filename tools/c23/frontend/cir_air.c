@@ -56,6 +56,7 @@ typedef struct {
   bool fixed_frame;
   bool exported,entry_candidate,entry_read,virtual_local;
   uint8_t private_bytes;
+  bool entry_pointer, reject_pointer;
   CirType type;
 } Value;
 struct AsmPlacement;
@@ -264,6 +265,20 @@ static void entry_local_use(Fn *s,unsigned block,const CirInst *i){
       v->entry_candidate=false;
     else v->entry_read=true;
   }
+}
+/* A private pointer initialized in the entry block has a reaching
+   definition on every path, even if later stores change it. Unlike the
+   single-writer entry optimization, keep those stores as AIR_VSETs.
+   local_use separately rejects every escape, partial or volatile use. */
+static void dispatch_pointer_use(Fn *s,bool entry,const CirInst *i){
+  if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)return;
+  Value *v=&s->values[i->a];
+  if(!v->fixed_frame||!v->private_bytes||v->reject_pointer)return;
+  if(i->type.kind!=CIR_PTR||!same_forwarded_type(v->type,i->type)||
+     (i->op==CIR_STORE&&!same_forwarded_type(i->type,s->values[i->b].type))||
+     (!v->entry_pointer&&(!entry||i->op!=CIR_STORE)))
+    v->reject_pointer=true;
+  else v->entry_pointer=true;
 }
 static void local_use(Fn *s,const CirInst *i){
   /* Slot identity is a CIR_LOCAL definition, not an address that happens
@@ -643,7 +658,7 @@ static bool invert_for_fallthrough(const Fn *s,const CirInst *term,CirId next){
 
 static void prepare(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;
-  bool private_frame_only=false;
+  bool private_frame_only=false,large_switch=false;
   if(c->gnu_setjmp){
     f->has_setjmp=f->x64_gnu_setjmp=1;
     s->forward_local_stores=s->rematerialize_frame=false;
@@ -654,9 +669,12 @@ static void prepare(Fn *s) {
   if(!s->values||!s->blockmap)fe_error(s->at,"out of memory");
   for(size_t j=0;j<c->len;j++){
     const CirBlock *b=&c->blocks[j];s->blockmap[j+1]=f->nb++;
+    const CirInst *term=&b->inst[b->len-1];
+    /* Above the x64 small-switch tree limit, keeping a cursor in a
+       callee-saved register can avoid a reload at each dispatch. */
+    if(term->op==CIR_SWITCH&&term->dispatch->count>16)large_switch=true;
     /* When neither CIR successor is the next physical block, AIR JNZ
        requires a private jump block for its false edge. */
-    const CirInst *term=&b->inst[b->len-1];
     if(term->op==CIR_BRANCH&&term->no!=j+2&&!invert_for_fallthrough(s,term,j+2))f->nb++;
     for(size_t k=0;k<b->len;k++){const CirInst *i=&b->inst[k];
       if(i->id){
@@ -700,6 +718,7 @@ static void prepare(Fn *s) {
   for(size_t j=0;j<c->len;j++)for(size_t k=0;k<c->blocks[j].len;k++){
     const CirInst *i=&c->blocks[j].inst[k];export_if(s,j+1,i->a);export_if(s,j+1,i->b);
     if(s->forward_local_stores)local_use(s,i);
+    if(large_switch&&s->scoped_mem2reg)dispatch_pointer_use(s,j==0,i);
     if(s->promote_entry_locals)entry_local_use(s,j+1,i);
     for(size_t n=0;n<cir_nargs(i);n++)export_if(s,j+1,cir_arg(i,n));
     const CirAsm *ca=cir_assembly(i);
@@ -726,7 +745,12 @@ static void prepare(Fn *s) {
     Value *v=&s->values[n];
     if(!s->rematerialize_frame||!v->exported||v->virtual_local||v->entry_writer||
        (private_frame_only&&!v->private_bytes))v->fixed_frame=false;
-    if(v->fixed_frame)v->exported=false;
+    if(v->fixed_frame){
+      v->exported=false;
+      if(v->private_bytes&&v->entry_pointer&&!v->reject_pointer){
+        v->virtual_local=true;v->fixed_frame=false;s->promoted_locals++;
+      }
+    }
   }
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)s->values[n].var=f->nvars++;
   f->vars=calloc(f->nvars?f->nvars:1,sizeof *f->vars); f->varcap=f->nvars;
@@ -1060,7 +1084,10 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped){
     /* Scoped C promotion can coexist with unrelated ordinary volatile memory
        operations. Do not relax the checks for any x64 frame or SSA policy. */
     if((i->type.flags&CIR_VOLATILE)&&(!scoped||(i->op!=CIR_LOAD&&i->op!=CIR_STORE)))return false;
-    if(scoped&&((i->op==CIR_CALL&&!i->sym)||i->op==CIR_TLS_ADDR))return false;
+    /* prepare still excludes indirect calls from the ordinary entry
+       and CFG planners. Only the private dispatch pointer path accepts
+       them: a call can mutate the pointee, never the unexposed slot. */
+    if(scoped&&i->op==CIR_TLS_ADDR)return false;
     switch(i->op){
     case CIR_ASM:case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
     case CIR_ATOMIC_OP:case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:
