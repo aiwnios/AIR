@@ -21,6 +21,13 @@ typedef struct Hidden {
   const char *name;
   struct Hidden *next;
 } Hidden;
+/* Hidden nodes are immutable for the TU, including nested #includes. A cache
+ * eviction must never invalidate a pointer already carried by a token. */
+enum { HIDE_BUCKETS = 256, HIDDEN_PER_BLOCK = 256 };
+typedef struct HiddenBlock {
+  struct HiddenBlock *previous;
+  Hidden nodes[HIDDEN_PER_BLOCK];
+} HiddenBlock;
 typedef struct PToken {
   Tok t;
   Hidden *hide;
@@ -74,6 +81,8 @@ enum { MACRO_FILTER_BITS = 16384 };
 typedef struct {
   TokenPool *pool;
   TokenBlock *free_blocks;
+  HiddenBlock *hidden_blocks;
+  Hidden *hidden_next, *hidden_end, *hidden_cache[HIDE_BUCKETS];
   Macro *table[NBUCKET];
   /* A small, monotonic one-hash filter avoids touching the much larger
      macro table for typical non-macro identifiers. */
@@ -149,28 +158,42 @@ static bool has(Hidden *h, const char *s) {
 }
 /* Hide sets are immutable. Prepend only names known to be absent so a
  * whole replacement list can share the invocation's disabled names. */
-static Hidden *hide(Hidden *h, const char *s) {
-  Hidden *n = fe_alloc(sizeof *n);
+static Hidden *hide(PP *p, Hidden *h, const char *s) {
+  /* Pointer identity is only a hit shortcut: equal spellings at different
+   * addresses may miss, but membership is always compared by spelling. */
+  uintptr_t a = (uintptr_t)s, b = (uintptr_t)h;
+  size_t slot = (a ^ (a >> 8) ^ (b >> 4) ^ (b >> 12)) & (HIDE_BUCKETS - 1);
+  Hidden *n = p->hidden_cache[slot];
+  if (n && n->next == h && n->name == s)
+    return n;
+  if (p->hidden_next == p->hidden_end) {
+    HiddenBlock *block = fe_alloc(sizeof *block);
+    block->previous = p->hidden_blocks;
+    p->hidden_blocks = block;
+    p->hidden_next = block->nodes;
+    p->hidden_end = block->nodes + HIDDEN_PER_BLOCK;
+  }
+  n = p->hidden_cache[slot] = p->hidden_next++;
   n->next = h;
   n->name = s;
   return n;
 }
-static Hidden *combine(Hidden *a, Hidden *b) {
+static Hidden *combine(PP *p, Hidden *a, Hidden *b) {
   if (!b || a == b)
     return a;
   /* a comes from argument prescan and is normally empty or a singleton. */
   for (; a; a = a->next)
     if (!has(b, a->name))
-      b = hide(b, a->name);
+      b = hide(p, b, a->name);
   return b;
 }
-static Hidden *common(Hidden *a, Hidden *b) {
+static Hidden *common(PP *p, Hidden *a, Hidden *b) {
   if (a == b || !b)
     return b;
   Hidden *h = NULL;
   for (; a; a = a->next)
     if (has(b, a->name))
-      h = hide(h, a->name);
+      h = hide(p, h, a->name);
   return h;
 }
 static void put(PP *p, Seq *s, const Tok *t, Hidden *h) {
@@ -319,7 +342,7 @@ static Seq prescan_arg(PP *p, Seq raw, unsigned depth) {
       if (n->t.kind != T_IDENT || !has(n->hide, n->t.text))
         n->hide = NULL;
       else if (n->hide->next)
-        n->hide = hide(NULL, n->t.text);
+        n->hide = hide(p, NULL, n->t.text);
     }
   return out;
 }
@@ -505,7 +528,7 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
         l->t = synth(l->t, lex.data[0].kind, lex.data[0].text);
         l->t.has_spelling=lex.data[0].has_spelling;
         free(lex.data);
-        l->hide = common(l->hide, r->hide);
+        l->hide = common(p, l->hide, r->hide);
         reject_poison(p, l->t);
         diagnose_variadic_spelling(p, l->t);
       }
@@ -1273,13 +1296,13 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
         omitted = true;
       if (given != slots && !(m->var && given + 1 == slots))
         fe_error(t.loc, "too few arguments to %s", t.text);
-      h = common(h, rest->hide);
+      h = common(p, h, rest->hide);
       expansion_end=rest->t;
       rest = rest->next;
     }
     /* The lookup above already excluded m from n->hide. Taking the
      * intersection with the closing parenthesis cannot add it back. */
-    h = hide(h, m->name);
+    h = hide(p, h, m->name);
     Seq replacement = repl(p, m, a, t, m->body.data, m->ops, m->body.len, depth, omitted);
     free(a);
     PToken *ready = NULL, **tail = &ready;
@@ -1293,7 +1316,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
         v->t.system_header=t.system_header;
         v->t.spaced |= space;
         space = false;
-        v->hide = combine(v->hide, h);
+        v->hide = combine(p, v->hide, h);
         *tail = v;
         tail = &v->next;
       } else
@@ -3073,6 +3096,13 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     TokenBlock *next = p->free_blocks->next;
     free(p->free_blocks);
     p->free_blocks = next;
+  }
+  /* Only PToken records reference the hide sets; output and macro
+   * replacement lists retain plain Tok records. */
+  while (p->hidden_blocks) {
+    HiddenBlock *previous = p->hidden_blocks->previous;
+    free(p->hidden_blocks);
+    p->hidden_blocks = previous;
   }
   dump_state = options->dump_macros ? p : NULL;
   SrcLoc eof = out.len ? out.data[out.len - 1].loc : (SrcLoc){path, 1, 1};

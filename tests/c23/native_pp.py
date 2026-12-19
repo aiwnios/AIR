@@ -440,6 +440,15 @@ E(E(CYCLE1))
         chain = "".join(f"#define M{i} M{i+1}\n" for i in range(512))
         chain += "#define M512 end M0 M511\n#define ID(a) a\nM0 ID(M0) M0\n"
         assert run(chain, "-E", "-P").stdout.split() == ["end", "M0", "M511"] * 3
+        # Keep equal-name cycles distinct across removals/restores, token
+        # pasting, unrelated expansions and replacement-list rescans.
+        variants = "".join(f"#define A{i} B{i}\n#define B{i} A{i}\n" for i in range(600))
+        variants += "#define CAT(a,b) a##b\n#define WRAP(x) x\n"
+        variants += " ".join(f"WRAP(CAT(A,{i}))" for i in range(600)) + "\n"
+        variants += '#pragma push_macro("A12")\n#undef A12\n#define A12 7\n'
+        variants += 'WRAP(B12)\n#pragma pop_macro("A12")\nWRAP(B12) WRAP(A12)\n'
+        assert run(variants, "-E", "-P").stdout.split() == [
+            *(f"A{i}" for i in range(600)), "7", "B12", "A12"]
         planned = r"""
 #define PLAN(x,y,...) y __VA_OPT__(x %:%: y %: x __VA_ARGS__) x
 PLAN(a,b,t) PLAN(c,d) PLAN(e,f,u)
