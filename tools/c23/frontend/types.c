@@ -1178,8 +1178,7 @@ bool p_legacy_identifier(Parser *p,Tok t) {
     "return","sizeof","switch","while","_Alignof","_Generic","_Static_assert",NULL
   };
   if(t.kind!=T_IDENT||p_is_type(p)||oneof(t,keywords))return false;
-  return !c23(p)||!(eq(t,"alignof")||eq(t,"static_assert")||
-                    eq(t,"true")||eq(t,"false")||eq(t,"nullptr"));
+  return !c23(p)||!(eq(t,"alignof")||eq(t,"static_assert")||p_c23_literal_name(p,t));
 }
 /* Inspect only balanced GNU attribute tokens, without attaching attributes
    or evaluating arguments. Callers restore the position for real parameters. */
@@ -1357,6 +1356,7 @@ static void shape(Parser *p,Chain *c,const char **name,bool abstr) {
       p_expect(p,")");
     }
   } else if(t.kind==T_IDENT && !type_keyword(p,t.text)) {
+    p_check_c23_identifier(p,t);
     *name=p_next(p).text;
     shape_attrs(p,c,true,NULL);
   }
@@ -1727,7 +1727,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   Attrs att={0};parse_attributes(p,&att,false,NULL,&att.diagnostics,ALIAS_TYPE);
   Tok start=p_peek(p);const char *name=NULL;
   reject_standard_effects(p,att.standard_effect_at,EFFECT_NON_FUNCTION);
-  if(start.kind==T_IDENT)name=p_next(p).text;
+  if(start.kind==T_IDENT){p_check_c23_identifier(p,start);name=p_next(p).text;}
   bool pre_used=att.diagnostics&&att.diagnostics->used,pre_retain=att.diagnostics&&att.diagnostics->retain;
   if(gnu_attribute(p))attributes(p,&att);
   bool defining=eq(p_peek(p),"{");
@@ -1922,7 +1922,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
   Attrs att={0};parse_attributes(p,&att,false,NULL,&att.diagnostics,ALIAS_TYPE);
   Tok start=p_peek(p);const char *name=NULL;
   reject_standard_effects(p,att.standard_effect_at,EFFECT_NON_FUNCTION);
-  if(start.kind==T_IDENT) name=p_next(p).text;
+  if(start.kind==T_IDENT){p_check_c23_identifier(p,start);name=p_next(p).text;}
   bool pre_used=att.diagnostics&&att.diagnostics->used,pre_retain=att.diagnostics&&att.diagnostics->retain;
   if(gnu_attribute(p))attributes(p,&att);
   Type *fixed=NULL;
@@ -2035,7 +2035,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
     do {
       if(eq(p_peek(p),"}"))break;
       Tok n=p_next(p);if(n.kind!=T_IDENT)fe_error(n.loc,"expected enumerator");
-      if(c23(p) && (eq(n,"false")||eq(n,"true"))) {
+      if(p_c23_literal_name(p,n)) {
         fe_semantic_error(n.loc,"cannot use keyword '%s' as enumeration constant",n.text);
         fe_note(n.loc,"'%s' is a keyword with '-std=c23' onwards",n.text);
         /* Skip a malformed enum body as a unit, preserving following declarations. */

@@ -372,6 +372,7 @@ static Tok ident(Parser *p) {
   Tok t=p_next(p); if (t.kind!=T_IDENT) fe_error(t.loc,"expected identifier, got '%s'",t.text); return t;
 }
 static Label *new_label(Parser *p,Tok t,bool local) {
+  p_check_c23_identifier(p,t);
   Context *c=p->scope->ctx;
   Label *l=fe_alloc(sizeof(*l));
   *l=(Label){.name=t.text,.key=t.text,.loc=t.loc,.local=local,.next=c->labels};

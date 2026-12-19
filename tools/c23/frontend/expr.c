@@ -100,6 +100,7 @@ static FieldPath *find_member(Type *t,const char *name,SrcLoc at){
 }
 static FieldPath *require_member(Parser *p,Type *t,Tok name){
     if(!aggregate(t)||name.kind!=T_IDENT)fe_error(name.loc,"invalid member lookup");
+    p_check_c23_identifier(p,name);
     FieldPath *path=find_member(t,name.text,name.loc);
     if(!path)fe_error(name.loc,"unknown field '%s'",name.text);
     for(FieldPath *q=path;q;q=q->next)fe_attr_deprecated(p,q->f->attrs,name);

@@ -18,6 +18,64 @@ class C23DeclTypeTests(unittest.TestCase):
             return sp.run([CC, std, "-fsyntax-only", *options, path],
                           capture_output=True, text=True, timeout=5)
 
+    def test_predefined_constants_are_not_declaration_or_label_names(self):
+        forms = (
+            "int {name};",
+            "#define NAME {name}\nint NAME;",
+            "int f(void) {{ int {name} = 4; return 0; }}",
+            "void {name}(void) {{}}",
+            "int (*{name})(int);",
+            "typedef int {name};",
+            "void f(int {name});",
+            "struct S {{ int {name}; }};",
+            "struct S {{ unsigned {name}:1; }};",
+            "struct {name} {{ int a; }};",
+            "union {name} {{ int a; }};",
+            "enum {name} {{ enumerator }};",
+            "enum E {{ {name} }};",
+            "void f(void) {{ {name}: return; }}",
+            "void f(void) {{ goto {name}; {name}: return; }}",
+        )
+        for form in forms:
+            for name in ("true", "false", "nullptr"):
+                src = form.format(name=name)
+                with self.subTest(src=src):
+                    legacy = self.front(src, "-std=c17", "-pedantic-errors")
+                    self.assertEqual(legacy.returncode, 0, legacy.stderr)
+                for std in ("-std=c23", "-std=gnu23", "-std=c2y"):
+                    with self.subTest(src=src, std=std):
+                        bad = self.front(src, std, "-pedantic-errors")
+                        self.assertNotEqual(bad.returncode, 0)
+                        self.assertIn(f"'{name}'", bad.stderr)
+
+    def test_predefined_constants_still_allow_preprocessing_and_attributes(self):
+        # C23 keywords can be masked while no standard header is included
+        # or its macros expanded (7.1.2); expansion happens before parsing.
+        src = """
+#define SUM(true, false, nullptr) ((true) + (false) + (nullptr))
+#define true flag
+#define false count
+#define nullptr pointer
+#if !defined(true) || !defined(false) || !defined(nullptr)
+#error expected macro names
+#endif
+int true = 17, false = 42, nullptr = 9;
+#undef true
+#undef false
+#undef nullptr
+#if !true || false || nullptr
+#error wrong predefined constant in a condition
+#endif
+static_assert(SUM(1, 2, 3) == 6);
+static_assert(_Generic(true, bool: 1, default: 0));
+static_assert(_Generic(false, bool: 1, default: 0));
+void *p = nullptr;
+int main(void) { return flag != 17 || count != 42 || pointer != 9 || p != nullptr; }
+[[custom::true, false::nullptr]] int attribute_names;
+"""
+        out = self.front(src, "-std=c23", "-pedantic-errors", "-Wno-attributes")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
     def test_auto_with_alignment_specifiers_and_underalign(self):
         ok = self.front("""
 alignas(16) auto g1 = 1;

@@ -303,6 +303,21 @@ static inline const Tok *p_current(const Parser *p) {
   return p->pos<p->len ? &p->toks[p->pos] : &p->eof;
 }
 #define p_peek(p) (*p_current(p))
+/* Preprocessing tokens (and attribute tokens) keep their own rules. Only
+   reject these spellings when a C identifier is required after expansion. */
+static inline bool p_c23_literal_name(const Parser *p, Tok t) {
+  if(t.kind!=T_IDENT||(p->options&&!p->options->c23))return false;
+  switch(t.text[0]){
+  case 't':return fe_eq(t,"true");
+  case 'f':return fe_eq(t,"false");
+  case 'n':return fe_eq(t,"nullptr");
+  default:return false;
+  }
+}
+static inline void p_check_c23_identifier(const Parser *p, Tok t) {
+  if(p_c23_literal_name(p,t))
+    fe_error(t.loc,"predefined constant '%s' cannot be used as an identifier",t.text);
+}
 Tok p_next(Parser *p);
 bool p_accept(Parser *p,const char *s);
 Tok p_expect(Parser *p,const char *s);
