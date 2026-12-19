@@ -378,69 +378,93 @@ static void compute_block_last_use(const AirFunction *f, const AirBlock *b,
 }
 
 /* ============================================================================
- * PART 1: E-Graph Equality Saturation & Monotonic Acyclic Cost Extraction
+ * PART 1: O(N) Cranelift-Style Acyclic E-Graph (AEGraph) + Algebraic Rewrite
  * ============================================================================
- * Operates on a pure-arithmetic sub-graph inside a scheduling region [win_lo,
- * win_hi) before DAG scheduling. Only pure 64-bit integer operations with
- * aux == 0 and exact two's-complement modulo-2^64 semantics are rewritten;
- * ops carrying metadata in aux (e.g. AIR_ADD_FIELD_HINT), floating-point ops,
- * memory ops, AirVars, and side effects are opaque e-classes so exact bit-for-
- * bit semantics, metadata, and side-effect ordering are strictly preserved.
- */
+ * Single-pass topological GVN + algebraic simplification over barrier-free
+ * regions [win_lo, win_hi). Supports 32-bit and 64-bit integers and AIR_BOOL:
+ *   - Constant folding (unary, binary, ICMP, SELECT, SEXT, ZEXT)
+ *   - Algebraic identities, annihilators, pow2 mul->shl, shift-add/factoring
+ *   - O(1) associative constant reassociation without tree-balance bloat
+ *   - Intra-region GVN without AIR_IMM live-range lengthening
+ *   - Strict width preservation (never collapses wider ops onto narrower kids) */
 enum {
-  EG_MAX_NODES = 512,
-  EG_HT_SIZE = 1024, /* power of 2 >= 2 * EG_MAX_NODES */
-  EG_NONE = 0xffffu,
-  EG_REASSOC_CLASS_BUDGET = 32,
-  EG_FACTOR_PAIR_BUDGET = 64,
-  EG_FACTOR_TOTAL_BUDGET = 512
+  AE_MAX_NODES = 256,
+  AE_HT_SIZE = 512,
+  AE_NONE = 0xffffu
 };
 
 typedef struct {
   AirOp op;
   AirType type;
-  uint16_t a, b, c;     /* child e-class IDs (EG_NONE if unused) */
+  uint16_t a, b, c;     /* child AeNode IDs (AE_NONE if unused) */
   int aux;
   uint64_t imm;
   int line;
   unsigned debug_location;
-  uint16_t orig_local;  /* original local index if opaque/pinned, else EG_NONE */
-  uint16_t eclass;      /* canonical e-class representative */
-  uint16_t next_in_cls; /* linked list of e-nodes in the same e-class */
-  uint8_t is_opaque;    /* 1 if side-effecting / external / non-rewritable */
-} EgNode;
+  uint32_t ext_gid;     /* global f->v index when is_ext == 1 */
+  uint16_t orig_local;  /* local index in [0, n) if opaque, else AE_NONE */
+  uint8_t is_opaque;
+  uint8_t is_ext;
+  uint8_t is_const;
+  uint64_t const_val;
+} AeNode;
 
 typedef struct {
-  EgNode nodes[EG_MAX_NODES];
+  AeNode nodes[AE_MAX_NODES];
   uint16_t nnodes;
-  uint16_t uf[EG_MAX_NODES];
-  uint16_t cls_head[EG_MAX_NODES];
-  uint8_t has_const[EG_MAX_NODES];
-  uint64_t const_val[EG_MAX_NODES];
-  uint16_t ht[EG_HT_SIZE];
-  uint32_t best_cost[EG_MAX_NODES];
-  uint16_t best_height[EG_MAX_NODES];
-  uint16_t best_node[EG_MAX_NODES];
-} EGraph;
+  uint16_t ht[AE_HT_SIZE];
+} AeGraph;
 
-static int eg_is_comm_int(AirOp op) {
+static inline unsigned ae_type_width(AirType t) {
+  switch (t) {
+  case AIR_I32: case AIR_U32: return 32u;
+  case AIR_I64: case AIR_U64: return 64u;
+  case AIR_BOOL: return 1u;
+  default: return 0u;
+  }
+}
+
+static inline uint64_t ae_width_mask(unsigned w) {
+  return w == 64u ? UINT64_MAX : (w == 32u ? 0xffffffffULL : 1ULL);
+}
+
+static inline int ae_is_comm(AirOp op, int aux) {
+  if (op == AIR_ADD || op == AIR_MUL || op == AIR_AND ||
+      op == AIR_OR || op == AIR_XOR)
+    return 1;
+  if (op == AIR_ICMP && (aux == AIR_CC_EQ || aux == AIR_CC_NE))
+    return 1;
+  return 0;
+}
+
+static inline int ae_is_assoc(AirOp op) {
   return op == AIR_ADD || op == AIR_MUL || op == AIR_AND ||
          op == AIR_OR || op == AIR_XOR;
 }
 
-static int eg_is_assoc_int(AirOp op) {
-  return op == AIR_ADD || op == AIR_MUL || op == AIR_AND ||
-         op == AIR_OR || op == AIR_XOR;
+static inline AirCc ae_swap_icmp(AirCc cc) {
+  switch (cc) {
+  case AIR_CC_SLT: return AIR_CC_SGT;
+  case AIR_CC_SLE: return AIR_CC_SGE;
+  case AIR_CC_SGT: return AIR_CC_SLT;
+  case AIR_CC_SGE: return AIR_CC_SLE;
+  case AIR_CC_ULT: return AIR_CC_UGT;
+  case AIR_CC_ULE: return AIR_CC_UGE;
+  case AIR_CC_UGT: return AIR_CC_ULT;
+  case AIR_CC_UGE: return AIR_CC_ULE;
+  default: return cc;
+  }
 }
 
-static int eg_is_pure_rewritable(const AirValue *v) {
-  /* Ops carrying flags/width/field hints in aux (such as AIR_ADD_FIELD_HINT)
-   * must remain opaque so rewrites never strip metadata via aux = 0. */
-  if (v->aux != 0) return 0;
+static int ae_is_pure_rewritable(const AirValue *v) {
   if (air_is_float_type(v->type)) return 0;
-  if (v->type != AIR_I64 && v->type != AIR_U64) return 0;
+  if (!ae_type_width(v->type)) return 0;
   switch (v->op) {
   case AIR_IMM:
+  case AIR_COPY:
+  case AIR_NEG:
+  case AIR_BNOT:
+  case AIR_ZERO:
   case AIR_ADD:
   case AIR_SUB:
   case AIR_MUL:
@@ -450,336 +474,585 @@ static int eg_is_pure_rewritable(const AirValue *v) {
   case AIR_SHL:
   case AIR_SHR:
   case AIR_SAR:
-  case AIR_NEG:
-  case AIR_BNOT:
-  case AIR_COPY:
-    return 1;
+  case AIR_SELECT:
+    return v->aux == 0;
+  case AIR_SEXT:
+  case AIR_ZEXT:
+    return v->aux == 1 || v->aux == 2 || v->aux == 4;
+  case AIR_ICMP:
+    return (unsigned)v->aux <= AIR_CC_UGE;
   default:
     return 0;
   }
 }
 
-static uint16_t eg_find(EGraph *eg, uint16_t id) {
-  if (id == EG_NONE) return EG_NONE;
-  while (eg->uf[id] != id) {
-    eg->uf[id] = eg->uf[eg->uf[id]];
-    id = eg->uf[id];
+static inline uint32_t ae_child_key(const AeGraph *ae, uint16_t id) {
+  if (id == AE_NONE) return 0xdeadbeefU;
+  const AeNode *n = &ae->nodes[id];
+  if (n->is_const) {
+    uint64_t x = n->const_val ^ ((uint64_t)n->type * 0x9e3779b97f4a7c15ULL);
+    return (uint32_t)(x ^ (x >> 32)) | 0x80000000U;
   }
-  return id;
+  return (uint32_t)id;
 }
 
-static int eg_find_const(EGraph *eg, uint16_t cls, uint64_t *val_out) {
-  cls = eg_find(eg, cls);
-  if (cls == EG_NONE || !eg->has_const[cls]) return 0;
-  *val_out = eg->const_val[cls];
-  return 1;
+static inline int ae_child_eq(const AeGraph *ae, uint16_t x, uint16_t y) {
+  if (x == y) return 1;
+  if (x == AE_NONE || y == AE_NONE) return 0;
+  const AeNode *nx = &ae->nodes[x], *ny = &ae->nodes[y];
+  return nx->is_const && ny->is_const &&
+         nx->type == ny->type && nx->const_val == ny->const_val;
 }
 
-/* Canonicalize commutative children so constants prefer operand b (RHS),
- * breaking ties by canonical e-class ID. */
-static void eg_canon_children(EGraph *eg, AirOp op, uint16_t *a, uint16_t *b) {
-  if (!eg_is_comm_int(op) || *a == EG_NONE || *b == EG_NONE) return;
-  uint64_t dummy;
-  int a_const = eg_find_const(eg, *a, &dummy);
-  int b_const = eg_find_const(eg, *b, &dummy);
-  if ((a_const && !b_const) || (a_const == b_const && *a > *b)) {
-    uint16_t t = *a;
-    *a = *b;
-    *b = t;
-  }
-}
-
-static uint32_t eg_hash(AirOp op, AirType type, uint16_t a, uint16_t b,
-                        int aux, uint64_t imm) {
+static uint32_t ae_hash(const AeGraph *ae, AirOp op, AirType type,
+                        uint16_t a, uint16_t b, uint16_t c, int aux) {
   uint64_t h = (uint64_t)op * 0x9e3779b97f4a7c15ULL;
   h ^= (uint64_t)type * 0xbf58476d1ce4e5b9ULL;
-  h ^= ((uint64_t)a << 16) | b;
-  h ^= (uint64_t)(uint32_t)aux * 0x94d049bb133111ebULL;
-  h ^= imm ^ (imm >> 32);
+  h ^= ((uint64_t)ae_child_key(ae, a) << 32) | ae_child_key(ae, b);
+  h ^= ((uint64_t)ae_child_key(ae, c) * 0x94d049bb133111ebULL) ^ (uint64_t)(uint32_t)aux;
   h ^= h >> 30;
   h *= 0xbf58476d1ce4e5b9ULL;
   h ^= h >> 27;
   return (uint32_t)h;
 }
 
-static uint16_t eg_add_pure(EGraph *eg, AirOp op, AirType type,
-                            uint16_t a, uint16_t b, int aux, uint64_t imm,
-                            int line, unsigned debug_location) {
-  a = eg_find(eg, a);
-  b = eg_find(eg, b);
-  eg_canon_children(eg, op, &a, &b);
-  uint32_t slot = eg_hash(op, type, a, b, aux, imm) & (EG_HT_SIZE - 1);
-  for (unsigned probe = 0; probe < EG_HT_SIZE; probe++) {
-    uint16_t idx = eg->ht[slot];
-    if (idx == EG_NONE) break;
-    const EgNode *n = &eg->nodes[idx];
-    if (!n->is_opaque && n->op == op && n->type == type &&
-        eg_find(eg, n->a) == a && eg_find(eg, n->b) == b &&
-        n->aux == aux && n->imm == imm) {
-      return eg_find(eg, n->eclass);
-    }
-    slot = (slot + 1) & (EG_HT_SIZE - 1);
-  }
-  if (eg->nnodes >= EG_MAX_NODES) return EG_NONE;
-  uint16_t id = eg->nnodes++;
-  eg->nodes[id] = (EgNode){
-    .op = op, .type = type, .a = a, .b = b, .c = EG_NONE,
-    .aux = aux, .imm = imm, .line = line, .debug_location = debug_location,
-    .orig_local = EG_NONE, .eclass = id, .next_in_cls = EG_NONE,
-    .is_opaque = 0
+static uint16_t ae_make_const(AeGraph *ae, AirType type, uint64_t val, int line) {
+  if (ae->nnodes >= AE_MAX_NODES) return AE_NONE;
+  uint16_t id = ae->nnodes++;
+  ae->nodes[id] = (AeNode){
+    .op = AIR_IMM, .type = type, .a = AE_NONE, .b = AE_NONE, .c = AE_NONE,
+    .aux = 0, .imm = val, .line = line, .debug_location = 0,
+    .ext_gid = 0, .orig_local = AE_NONE,
+    .is_opaque = 0, .is_ext = 0, .is_const = 1, .const_val = val
   };
-  eg->uf[id] = id;
-  eg->cls_head[id] = id;
-  if (op == AIR_IMM && aux == 0) {
-    eg->has_const[id] = 1;
-    eg->const_val[id] = imm;
-  } else {
-    eg->has_const[id] = 0;
-    eg->const_val[id] = 0;
-  }
-  eg->best_node[id] = id;
-  eg->best_cost[id] = UINT32_MAX / 4;
-  eg->best_height[id] = 0;
-  eg->ht[slot] = id;
   return id;
 }
 
-static uint16_t eg_union(EGraph *eg, uint16_t c1, uint16_t c2) {
-  c1 = eg_find(eg, c1);
-  c2 = eg_find(eg, c2);
-  if (c1 == EG_NONE || c2 == EG_NONE || c1 == c2) return c1;
-  if (c1 > c2) { uint16_t t = c1; c1 = c2; c2 = t; }
-  eg->uf[c2] = c1;
-  if (!eg->has_const[c1] && eg->has_const[c2]) {
-    eg->has_const[c1] = 1;
-    eg->const_val[c1] = eg->const_val[c2];
+static uint16_t ae_intern(AeGraph *ae, AirOp op, AirType type,
+                          uint16_t a, uint16_t b, uint16_t c,
+                          int aux, uint64_t imm, int line,
+                          unsigned debug_location, int *gvn_hit) {
+  if (gvn_hit) *gvn_hit = 0;
+  if (op == AIR_IMM && aux == 0) {
+    if (ae->nnodes >= AE_MAX_NODES) return AE_NONE;
+    uint16_t id = ae->nnodes++;
+    ae->nodes[id] = (AeNode){
+      .op = AIR_IMM, .type = type, .a = AE_NONE, .b = AE_NONE, .c = AE_NONE,
+      .aux = 0, .imm = imm, .line = line, .debug_location = debug_location,
+      .ext_gid = 0, .orig_local = AE_NONE,
+      .is_opaque = 0, .is_ext = 0, .is_const = 1, .const_val = imm
+    };
+    return id;
   }
-  /* Splice c2's e-node list into c1's e-node list. */
-  if (eg->cls_head[c2] != EG_NONE) {
-    if (eg->cls_head[c1] == EG_NONE) {
-      eg->cls_head[c1] = eg->cls_head[c2];
+  if (ae_is_comm(op, aux) && a != AE_NONE && b != AE_NONE) {
+    int ac = ae->nodes[a].is_const, bc = ae->nodes[b].is_const;
+    if ((ac && !bc) || (ac == bc && a > b)) {
+      uint16_t t = a; a = b; b = t;
+    }
+  }
+  uint32_t slot = ae_hash(ae, op, type, a, b, c, aux) & (AE_HT_SIZE - 1u);
+  for (unsigned probe = 0; probe < AE_HT_SIZE; probe++) {
+    uint16_t idx = ae->ht[slot];
+    if (idx == AE_NONE) break;
+    const AeNode *n = &ae->nodes[idx];
+    if (!n->is_opaque && !n->is_const && n->op == op && n->type == type &&
+        n->aux == aux && n->imm == imm &&
+        ae_child_eq(ae, n->a, a) && ae_child_eq(ae, n->b, b) &&
+        ae_child_eq(ae, n->c, c)) {
+      if (gvn_hit) *gvn_hit = 1;
+      return idx;
+    }
+    slot = (slot + 1u) & (AE_HT_SIZE - 1u);
+  }
+  if (ae->nnodes >= AE_MAX_NODES) return AE_NONE;
+  uint16_t id = ae->nnodes++;
+  ae->nodes[id] = (AeNode){
+    .op = op, .type = type, .a = a, .b = b, .c = c,
+    .aux = aux, .imm = imm, .line = line, .debug_location = debug_location,
+    .ext_gid = 0, .orig_local = AE_NONE,
+    .is_opaque = 0, .is_ext = 0, .is_const = 0, .const_val = 0
+  };
+  ae->ht[slot] = id;
+  return id;
+}
+
+static int ae_fits_i32_u32(AirType ty, uint64_t val) {
+  if (ty == AIR_U32) return (val & ~0xffffffffULL) == 0ULL;
+  if (ty == AIR_I32) {
+    uint64_t se = (uint64_t)(int64_t)(int32_t)(uint32_t)val;
+    return val == se || (val & ~0xffffffffULL) == 0ULL;
+  }
+  return 1;
+}
+
+static int ae_fold_bin_typed(AirOp op, AirType ty, uint64_t av, uint64_t bv,
+                             uint64_t *out) {
+  unsigned w = ae_type_width(ty);
+  if (w == 64u) {
+    if ((op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) && bv >= 64u)
+      return 0;
+    *out = air_fold_bin(op, av, bv);
+    return 1;
+  }
+  if (w == 32u) {
+    if (!ae_fits_i32_u32(ty, av) || !ae_fits_i32_u32(ty, bv)) return 0;
+    uint32_t ua = (uint32_t)av, ub = (uint32_t)bv;
+    if ((op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) && ub >= 32u)
+      return 0;
+    uint64_t r = 0;
+    switch (op) {
+    case AIR_ADD: r = (uint32_t)(ua + ub); break;
+    case AIR_SUB: r = (uint32_t)(ua - ub); break;
+    case AIR_MUL: r = (uint32_t)(ua * ub); break;
+    case AIR_AND: r = (uint32_t)(ua & ub); break;
+    case AIR_OR:  r = (uint32_t)(ua | ub); break;
+    case AIR_XOR: r = (uint32_t)(ua ^ ub); break;
+    case AIR_SHL: r = (uint32_t)(ua << ub); break;
+    case AIR_SHR: r = (uint32_t)(ua >> ub); break;
+    case AIR_SAR: r = (uint32_t)((int32_t)ua >> ub); break;
+    default: return 0;
+    }
+    if (ty == AIR_I32 && (r & 0x80000000ULL)) r |= ~0xffffffffULL;
+    *out = r;
+    return 1;
+  }
+  return 0;
+}
+
+static int ae_fold_icmp_typed(AirCc cc, AirType src_ty, uint64_t av, uint64_t bv,
+                              uint64_t *out) {
+  unsigned w = ae_type_width(src_ty);
+  if (w == 64u) {
+    *out = air_fold_icmp(cc, av, bv);
+    return 1;
+  }
+  if (w == 32u && ae_fits_i32_u32(src_ty, av) && ae_fits_i32_u32(src_ty, bv)) {
+    uint64_t ea = (cc >= AIR_CC_ULT) ? (uint64_t)(uint32_t)av
+                                     : (uint64_t)(int64_t)(int32_t)(uint32_t)av;
+    uint64_t eb = (cc >= AIR_CC_ULT) ? (uint64_t)(uint32_t)bv
+                                     : (uint64_t)(int64_t)(int32_t)(uint32_t)bv;
+    *out = air_fold_icmp(cc, ea, eb);
+    return 1;
+  }
+  return 0;
+}
+
+static inline int ae_is_boolean_node(const AeNode *n) {
+  return n->op == AIR_ICMP || n->op == AIR_FCMP || n->op == AIR_ZERO ||
+         n->type == AIR_BOOL;
+}
+
+static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
+                                       uint16_t ca, uint16_t cb, uint16_t cc,
+                                       int aux, uint64_t imm, int line,
+                                       unsigned debug_location,
+                                       const AirSchedTarget *t,
+                                       unsigned *rewrites) {
+  unsigned w = ae_type_width(ty);
+  uint64_t mask = ae_width_mask(w);
+
+  if (op == AIR_IMM)
+    return ae_intern(ae, AIR_IMM, ty, AE_NONE, AE_NONE, AE_NONE, 0, imm, line,
+                     debug_location, NULL);
+
+  if (op == AIR_COPY) {
+    if (ca != AE_NONE && ae_type_width(ae->nodes[ca].type) == w) {
+      (*rewrites)++;
+      return ca;
+    }
+    int hit = 0;
+    uint16_t id = ae_intern(ae, op, ty, ca, AE_NONE, AE_NONE, 0, 0, line,
+                            debug_location, &hit);
+    if (hit) (*rewrites)++;
+    return id;
+  }
+
+  /* Unary rules */
+  if (cb == AE_NONE && cc == AE_NONE) {
+    const AeNode *na = &ae->nodes[ca];
+    if (na->is_const) {
+      uint64_t folded = 0;
+      if (op == AIR_NEG || op == AIR_BNOT) {
+        if (w == 64u && air_fold_un(op, 0, na->const_val, &folded)) {
+          (*rewrites)++;
+          return ae_make_const(ae, ty, folded, line);
+        }
+        if (w == 32u && ae_fits_i32_u32(ty, na->const_val)) {
+          uint32_t u = (uint32_t)na->const_val;
+          uint64_t r = op == AIR_NEG ? (uint32_t)(0u - u) : (uint32_t)(~u);
+          if (ty == AIR_I32 && (r & 0x80000000ULL)) r |= ~0xffffffffULL;
+          (*rewrites)++;
+          return ae_make_const(ae, ty, r, line);
+        }
+      } else if (op == AIR_ZERO) {
+        unsigned sw = ae_type_width(na->type);
+        if (sw == 64u || (sw == 32u && ae_fits_i32_u32(na->type, na->const_val))) {
+          uint64_t v_masked = na->const_val & ae_width_mask(sw);
+          (*rewrites)++;
+          return ae_make_const(ae, ty, v_masked == 0 ? 1ULL : 0ULL, line);
+        }
+      } else if ((op == AIR_SEXT || op == AIR_ZEXT) && w == 64u &&
+                 air_fold_un(op, aux, na->const_val, &folded)) {
+        (*rewrites)++;
+        return ae_make_const(ae, ty, folded, line);
+      }
+    }
+    if ((op == AIR_NEG || op == AIR_BNOT) && !na->is_opaque && na->op == op &&
+        na->type == ty && na->a != AE_NONE &&
+        ae_type_width(ae->nodes[na->a].type) == w) {
+      (*rewrites)++;
+      return na->a;
+    }
+    if ((op == AIR_SEXT || op == AIR_ZEXT) && !na->is_opaque && na->type == ty) {
+      if (na->op == op && na->a != AE_NONE) {
+        int nw = na->aux < aux ? na->aux : aux;
+        if (nw == aux) {
+          (*rewrites)++;
+          return ca;
+        }
+      }
+      if (op == AIR_SEXT && na->op == AIR_ZEXT && na->aux < aux &&
+          na->a != AE_NONE) {
+        (*rewrites)++;
+        return ca;
+      }
+      if (op == AIR_ZEXT && ae_is_boolean_node(na)) {
+        (*rewrites)++;
+        return ca;
+      }
+    }
+    int hit = 0;
+    uint16_t id = ae_intern(ae, op, ty, ca, AE_NONE, AE_NONE, aux, 0, line,
+                            debug_location, &hit);
+    if (hit) (*rewrites)++;
+    return id;
+  }
+
+  /* Ternary SELECT rules */
+  if (op == AIR_SELECT) {
+    const AeNode *nc = &ae->nodes[ca];
+    const AeNode *nt = &ae->nodes[cb];
+    const AeNode *nf = &ae->nodes[cc];
+    if (nc->is_const) {
+      uint16_t picked = nc->const_val ? cb : cc;
+      if (ae_type_width(ae->nodes[picked].type) == w) {
+        (*rewrites)++;
+        return picked;
+      }
+    }
+    if (ae_child_eq(ae, cb, cc) && ae_type_width(nt->type) == w) {
+      (*rewrites)++;
+      return cb;
+    }
+    if (nt->is_const && nf->is_const && nt->const_val == 1ULL &&
+        nf->const_val == 0ULL && ae_is_boolean_node(nc) && nc->type == ty) {
+      (*rewrites)++;
+      return ca;
+    }
+    if (!nc->is_opaque && nc->op == AIR_ZERO && nc->a != AE_NONE &&
+        ae_type_width(ae->nodes[nc->a].type) == ae_type_width(nc->type)) {
+      (*rewrites)++;
+      return ae_simplify_and_intern(ae, AIR_SELECT, ty, nc->a, cc, cb, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+    int hit = 0;
+    uint16_t id = ae_intern(ae, op, ty, ca, cb, cc, aux, 0, line,
+                            debug_location, &hit);
+    if (hit) (*rewrites)++;
+    return id;
+  }
+
+  /* Binary rules */
+  const AeNode *na = &ae->nodes[ca], *nb = &ae->nodes[cb];
+  unsigned aw = ae_type_width(na->type), bw = ae_type_width(nb->type);
+
+  /* Both constant */
+  if (na->is_const && nb->is_const) {
+    uint64_t folded = 0;
+    if (op == AIR_ICMP) {
+      if (na->type == nb->type &&
+          ae_fold_icmp_typed((AirCc)aux, na->type, na->const_val, nb->const_val,
+                             &folded)) {
+        (*rewrites)++;
+        return ae_make_const(ae, ty, folded, line);
+      }
+    } else if (aw == w && bw == w &&
+               ae_fold_bin_typed(op, ty, na->const_val, nb->const_val, &folded)) {
+      (*rewrites)++;
+      return ae_make_const(ae, ty, folded, line);
+    }
+  }
+
+  /* Same-operand identities */
+  if (ae_child_eq(ae, ca, cb)) {
+    if ((op == AIR_AND || op == AIR_OR) && aw == w) {
+      (*rewrites)++;
+      return ca;
+    }
+    if (op == AIR_SUB || op == AIR_XOR) {
+      (*rewrites)++;
+      return ae_make_const(ae, ty, 0, line);
+    }
+    if (op == AIR_ICMP) {
+      AirCc acc = (AirCc)aux;
+      uint64_t res = (acc == AIR_CC_EQ || acc == AIR_CC_SLE ||
+                      acc == AIR_CC_SGE || acc == AIR_CC_ULE ||
+                      acc == AIR_CC_UGE) ? 1ULL : 0ULL;
+      (*rewrites)++;
+      return ae_make_const(ae, ty, res, line);
+    }
+  }
+
+  /* Canonicalize commutative constant to RHS (and ICMP constant LHS -> swap). */
+  if (op == AIR_ICMP && na->is_const && !nb->is_const) {
+    uint16_t tmp = ca; ca = cb; cb = tmp;
+    na = &ae->nodes[ca]; nb = &ae->nodes[cb];
+    aw = ae_type_width(na->type); bw = ae_type_width(nb->type);
+    aux = (int)ae_swap_icmp((AirCc)aux);
+  } else if (ae_is_comm(op, aux) && na->is_const && !nb->is_const) {
+    uint16_t tmp = ca; ca = cb; cb = tmp;
+    na = &ae->nodes[ca]; nb = &ae->nodes[cb];
+    aw = ae_type_width(na->type); bw = ae_type_width(nb->type);
+  }
+
+  /* LHS constant for non-commutative ops */
+  if (na->is_const && !nb->is_const && bw == w) {
+    uint64_t cv = na->const_val & mask;
+    if (cv == 0 && (op == AIR_SHL || op == AIR_SHR || op == AIR_SAR)) {
+      (*rewrites)++;
+      return ae_make_const(ae, ty, 0, line);
+    }
+    if (cv == 0 && op == AIR_SUB) {
+      (*rewrites)++;
+      return ae_simplify_and_intern(ae, AIR_NEG, ty, cb, AE_NONE, AE_NONE,
+                                    0, 0, line, debug_location, t, rewrites);
+    }
+  }
+
+  /* RHS constant identities, annihilators, strength reduction, and reassociation */
+  if (nb->is_const && aw == w) {
+    uint64_t cv = nb->const_val & mask;
+    if (op == AIR_ICMP) {
+      if (cv == 0 && ae_is_boolean_node(na) && na->type == ty) {
+        if ((AirCc)aux == AIR_CC_NE) {
+          (*rewrites)++;
+          return ca;
+        }
+        if ((AirCc)aux == AIR_CC_EQ && !na->is_opaque && na->op == AIR_ICMP &&
+            na->a != AE_NONE && na->b != AE_NONE) {
+          (*rewrites)++;
+          return ae_simplify_and_intern(
+              ae, AIR_ICMP, ty, na->a, na->b, AE_NONE,
+              (int)air_invert_icmp((AirCc)na->aux), 0, line, debug_location,
+              t, rewrites);
+        }
+      }
     } else {
-      uint16_t tail = eg->cls_head[c1];
-      while (eg->nodes[tail].next_in_cls != EG_NONE)
-        tail = eg->nodes[tail].next_in_cls;
-      eg->nodes[tail].next_in_cls = eg->cls_head[c2];
-    }
-    eg->cls_head[c2] = EG_NONE;
-  }
-  return c1;
-}
-
-/* Rebuild hashcons table and perform congruence closure until fixpoint:
- * canonicalizes all pure e-node children and commutative operand order, then
- * merges any e-classes whose canonicalized e-nodes become structurally equal. */
-static unsigned eg_rebuild(EGraph *eg) {
-  unsigned merges = 0;
-  int merged;
-  do {
-    merged = 0;
-    for (unsigned i = 0; i < EG_HT_SIZE; i++) eg->ht[i] = EG_NONE;
-    for (uint16_t i = 0; i < eg->nnodes; i++) {
-      EgNode *n = &eg->nodes[i];
-      n->eclass = eg_find(eg, n->eclass);
-      if (n->is_opaque) continue;
-      n->a = eg_find(eg, n->a);
-      n->b = eg_find(eg, n->b);
-      eg_canon_children(eg, n->op, &n->a, &n->b);
-      uint32_t slot = eg_hash(n->op, n->type, n->a, n->b, n->aux, n->imm) & (EG_HT_SIZE - 1);
-      uint16_t found = EG_NONE;
-      for (unsigned probe = 0; probe < EG_HT_SIZE; probe++) {
-        uint16_t idx = eg->ht[slot];
-        if (idx == EG_NONE) break;
-        const EgNode *e = &eg->nodes[idx];
-        if (!e->is_opaque && e->op == n->op && e->type == n->type &&
-            e->a == n->a && e->b == n->b &&
-            e->aux == n->aux && e->imm == n->imm) {
-          found = idx;
-          break;
+      if ((op == AIR_ADD || op == AIR_SUB || op == AIR_OR || op == AIR_XOR ||
+           op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) &&
+          cv == 0) {
+        (*rewrites)++;
+        return ca;
+      }
+      if (op == AIR_MUL && cv == 1ULL) {
+        (*rewrites)++;
+        return ca;
+      }
+      if ((op == AIR_MUL || op == AIR_AND) && cv == 0) {
+        (*rewrites)++;
+        return ae_make_const(ae, ty, 0, line);
+      }
+      if (op == AIR_AND && cv == mask) {
+        (*rewrites)++;
+        return ca;
+      }
+      if (op == AIR_OR && cv == mask) {
+        uint64_t ones = (ty == AIR_I32) ? UINT64_MAX : mask;
+        (*rewrites)++;
+        return ae_make_const(ae, ty, ones, line);
+      }
+      if (op == AIR_MUL && cv > 1ULL && (cv & (cv - 1ULL)) == 0ULL) {
+        unsigned sh = (unsigned)__builtin_ctzll(cv);
+        if (sh < w) {
+          uint16_t shc = ae_make_const(ae, ty, sh, line);
+          if (shc != AE_NONE) {
+            (*rewrites)++;
+            return ae_simplify_and_intern(ae, AIR_SHL, ty, ca, shc, AE_NONE,
+                                          0, 0, line, debug_location, t,
+                                          rewrites);
+          }
         }
-        slot = (slot + 1) & (EG_HT_SIZE - 1);
       }
-      if (found != EG_NONE) {
-        uint16_t c1 = eg_find(eg, eg->nodes[found].eclass);
-        uint16_t c2 = eg_find(eg, n->eclass);
-        if (c1 != c2) {
-          n->eclass = eg_union(eg, c1, c2);
-          merged = 1;
-          merges++;
+      /* Non-pow2 shift-add reduction for high-latency mul targets (e.g. RV64/E2K). */
+      if (op == AIR_MUL && (t->prefer_latency || t->lat_mul > 3u) &&
+          (cv == 3ULL || cv == 5ULL || cv == 9ULL)) {
+        unsigned sh = cv == 3ULL ? 1u : cv == 5ULL ? 2u : 3u;
+        uint16_t shc = ae_make_const(ae, ty, sh, line);
+        if (shc != AE_NONE) {
+          uint16_t shn = ae_simplify_and_intern(ae, AIR_SHL, ty, ca, shc,
+                                                AE_NONE, 0, 0, line,
+                                                debug_location, t, rewrites);
+          if (shn != AE_NONE) {
+            (*rewrites)++;
+            return ae_simplify_and_intern(ae, AIR_ADD, ty, shn, ca, AE_NONE,
+                                          0, 0, line, debug_location, t,
+                                          rewrites);
+          }
         }
-      } else {
-        eg->ht[slot] = i;
+      }
+      /* O(1) associative constant reassociation: OP(OP(x, c1), c2) -> OP(x, c1 op c2). */
+      if (!na->is_opaque && na->type == ty && na->a != AE_NONE &&
+          na->b != AE_NONE && ae->nodes[na->b].is_const &&
+          ae_type_width(ae->nodes[na->a].type) == w) {
+        uint64_t c1 = ae->nodes[na->b].const_val;
+        if (ae_is_assoc(op) && na->op == op) {
+          uint64_t folded = 0;
+          if (ae_fold_bin_typed(op, ty, c1, nb->const_val, &folded)) {
+            uint16_t kc = ae_make_const(ae, ty, folded, line);
+            if (kc != AE_NONE) {
+              (*rewrites)++;
+              return ae_simplify_and_intern(ae, op, ty, na->a, kc, AE_NONE,
+                                            0, 0, line, debug_location, t,
+                                            rewrites);
+            }
+          }
+        } else if ((op == AIR_ADD && na->op == AIR_SUB) ||
+                   (op == AIR_SUB && (na->op == AIR_ADD || na->op == AIR_SUB))) {
+          int64_t d1 = (na->op == AIR_SUB) ? -(int64_t)c1 : (int64_t)c1;
+          int64_t d2 = (op == AIR_SUB) ? -(int64_t)nb->const_val
+                                       : (int64_t)nb->const_val;
+          uint64_t sum = (uint64_t)(d1 + d2) & mask;
+          if (ty == AIR_I32 && (sum & 0x80000000ULL)) sum |= ~0xffffffffULL;
+          uint16_t kc = ae_make_const(ae, ty, sum, line);
+          if (kc != AE_NONE) {
+            (*rewrites)++;
+            return ae_simplify_and_intern(ae, AIR_ADD, ty, na->a, kc, AE_NONE,
+                                          0, 0, line, debug_location, t,
+                                          rewrites);
+          }
+        } else if ((op == AIR_SHL || op == AIR_SHR) && na->op == op &&
+                   c1 < w && (nb->const_val & mask) < w) {
+          uint64_t tot = c1 + (nb->const_val & mask);
+          if (tot >= w) {
+            (*rewrites)++;
+            return ae_make_const(ae, ty, 0, line);
+          }
+          uint16_t kc = ae_make_const(ae, ty, tot, line);
+          if (kc != AE_NONE) {
+            (*rewrites)++;
+            return ae_simplify_and_intern(ae, op, ty, na->a, kc, AE_NONE,
+                                          0, 0, line, debug_location, t,
+                                          rewrites);
+          }
+        }
       }
     }
-  } while (merged);
-  return merges;
+  }
+
+  /* O(1) distributive factoring: (a << k) + (b << k) -> (a + b) << k */
+  if (op == AIR_ADD && !na->is_opaque && !nb->is_opaque &&
+      na->op == AIR_SHL && nb->op == AIR_SHL &&
+      na->type == ty && nb->type == ty &&
+      na->b != AE_NONE && nb->b != AE_NONE &&
+      ae->nodes[na->b].is_const && ae->nodes[nb->b].is_const &&
+      ae->nodes[na->b].const_val == ae->nodes[nb->b].const_val &&
+      ae_type_width(ae->nodes[na->a].type) == w &&
+      ae_type_width(ae->nodes[nb->a].type) == w) {
+    uint16_t sum = ae_simplify_and_intern(ae, AIR_ADD, ty, na->a, nb->a,
+                                          AE_NONE, 0, 0, line, debug_location,
+                                          t, rewrites);
+    if (sum != AE_NONE) {
+      uint16_t kc = ae_make_const(ae, ty, ae->nodes[na->b].const_val, line);
+      if (kc != AE_NONE) {
+        (*rewrites)++;
+        return ae_simplify_and_intern(ae, AIR_SHL, ty, sum, kc, AE_NONE,
+                                      0, 0, line, debug_location, t, rewrites);
+      }
+    }
+  }
+
+  int hit = 0;
+  uint16_t id = ae_intern(ae, op, ty, ca, cb, AE_NONE, aux, 0, line,
+                          debug_location, &hit);
+  if (hit) (*rewrites)++;
+  return id;
 }
 
-/* Strictly monotonic Knuth-Dijkstra hypergraph shortest-path cost extraction:
- * Every non-leaf e-node satisfies cost(n) > max(cost[ca], cost[cb]) strictly,
- * and an e-node is evaluated only once all of its child e-classes are settled.
- * Settling the minimum-cost unsettled e-class on each step guarantees that
- * selected best_node edges always point to earlier-settled e-classes, so the
- * extracted DAG is strictly cycle-free without arbitrary pass or depth caps.
- * Complexity: O(|EClasses|^2 + |ENodes|) where |ENodes| <= EG_MAX_NODES (512). */
-static void eg_compute_costs(EGraph *eg, const AirSchedTarget *t) {
-  uint8_t settled[EG_MAX_NODES];
-  for (uint16_t i = 0; i < eg->nnodes; i++) {
-    eg->best_cost[i] = UINT32_MAX;
-    eg->best_height[i] = UINT16_MAX;
-    eg->best_node[i] = EG_NONE;
-    settled[i] = 0;
-  }
-
-  for (uint16_t i = 0; i < eg->nnodes; i++) {
-    const EgNode *n = &eg->nodes[i];
-    uint16_t cls = eg_find(eg, n->eclass);
-    if (n->is_opaque) {
-      AirValue tmp = {.op = n->op, .type = n->type};
-      uint16_t h = (uint16_t)op_latency(&tmp, t);
-      if (h < 1) h = 1;
-      uint32_t c = (uint32_t)h * 4u;
-      if (c < eg->best_cost[cls] ||
-          (c == eg->best_cost[cls] && h < eg->best_height[cls])) {
-        eg->best_cost[cls] = c;
-        eg->best_height[cls] = h;
-        eg->best_node[cls] = i;
-      }
-    } else if (n->op == AIR_IMM) {
-      if (1u < eg->best_cost[cls]) {
-        eg->best_cost[cls] = 1u;
-        eg->best_height[cls] = 0;
-        eg->best_node[cls] = i;
-      }
-    }
-  }
-
-  uint32_t h_weight = t->prefer_latency ? 6u : 4u;
-  for (uint16_t step = 0; step < eg->nnodes; step++) {
-    uint16_t u = EG_NONE;
-    uint32_t u_cost = UINT32_MAX;
-    for (uint16_t c = 0; c < eg->nnodes; c++) {
-      if (eg->uf[c] != c || settled[c] || eg->best_node[c] == EG_NONE) continue;
-      if (eg->best_cost[c] < u_cost) {
-        u_cost = eg->best_cost[c];
-        u = c;
-      }
-    }
-    if (u == EG_NONE) break;
-    settled[u] = 1;
-
-    for (uint16_t i = 0; i < eg->nnodes; i++) {
-      const EgNode *n = &eg->nodes[i];
-      if (n->is_opaque || n->op == AIR_IMM) continue;
-      uint16_t cls = eg_find(eg, n->eclass);
-      if (settled[cls]) continue;
-      uint16_t ca = eg_find(eg, n->a);
-      uint16_t cb = eg_find(eg, n->b);
-      if (ca != u && cb != u) continue;
-      if (ca != EG_NONE && !settled[ca]) continue;
-      if (cb != EG_NONE && !settled[cb]) continue;
-
-      uint32_t c;
-      uint16_t h;
-      if (n->op == AIR_COPY) {
-        if (ca == EG_NONE) continue;
-        c = eg->best_cost[ca] + 1u;
-        h = eg->best_height[ca];
-      } else {
-        AirValue tmp = {.op = n->op, .type = n->type};
-        uint16_t lat = (uint16_t)op_latency(&tmp, t);
-        if (lat < 1) lat = 1;
-        uint16_t ha = ca != EG_NONE ? eg->best_height[ca] : 0;
-        uint16_t hb = cb != EG_NONE ? eg->best_height[cb] : 0;
-        uint16_t max_ch = ha > hb ? ha : hb;
-        h = (uint16_t)(max_ch + lat);
-        uint32_t ca_cost = ca != EG_NONE ? eg->best_cost[ca] : 0;
-        uint32_t cb_cost = (cb != EG_NONE && cb != ca) ? eg->best_cost[cb] : 0;
-        uint32_t max_c = ca_cost > cb_cost ? ca_cost : cb_cost;
-        uint32_t min_c = ca_cost < cb_cost ? ca_cost : cb_cost;
-        uint32_t secondary = min_c / 2u;
-        if (secondary > 1000000u) secondary = 1000000u;
-        c = max_c + secondary + (uint32_t)h * h_weight + (uint32_t)lat * 2u;
-      }
-      if (c < eg->best_cost[cls] ||
-          (c == eg->best_cost[cls] && h < eg->best_height[cls])) {
-        eg->best_cost[cls] = c;
-        eg->best_height[cls] = h;
-        eg->best_node[cls] = i;
-      }
-    }
-  }
-}
-
-/* Recursively materialize the optimal e-node for e-class `cls` into `out_v[]`. */
 typedef struct {
   AirValue *out_v;
   unsigned nout, cap;
-  uint16_t cls_to_out[EG_MAX_NODES];
-  uint8_t visiting[EG_MAX_NODES];
+  uint16_t node_to_out[AE_MAX_NODES];
+  uint8_t visiting[AE_MAX_NODES];
   int failed;
-} EgExtractCtx;
+} AeExtractCtx;
 
-static unsigned eg_emit_class(EGraph *eg, uint16_t cls,
-                              unsigned win_lo, unsigned *orig_to_out,
-                              EgExtractCtx *ctx) {
-  cls = eg_find(eg, cls);
-  if (cls == EG_NONE || ctx->failed) { ctx->failed = 1; return 0; }
-  if (ctx->cls_to_out[cls] != EG_NONE) return ctx->cls_to_out[cls];
-  if (ctx->visiting[cls]) { ctx->failed = 1; return 0; }
-  ctx->visiting[cls] = 1;
-
-  uint16_t bn = eg->best_node[cls];
-  if (bn == EG_NONE) { ctx->visiting[cls] = 0; ctx->failed = 1; return 0; }
-  const EgNode *n = &eg->nodes[bn];
-
+static unsigned ae_emit_node(const AeGraph *ae, uint16_t id, unsigned win_lo,
+                             unsigned *orig_to_out, AeExtractCtx *ctx) {
+  if (id == AE_NONE || id >= ae->nnodes || ctx->failed) {
+    ctx->failed = 1;
+    return 0;
+  }
+  const AeNode *n = &ae->nodes[id];
+  if (n->is_ext) {
+    return n->ext_gid;
+  }
   if (n->is_opaque) {
-    /* Opaque nodes are emitted in original relative order by the caller. */
-    ctx->visiting[cls] = 0;
-    if (n->orig_local != EG_NONE && orig_to_out[n->orig_local] != SCHED_NONE) {
-      ctx->cls_to_out[cls] = (uint16_t)orig_to_out[n->orig_local];
-      return orig_to_out[n->orig_local];
+    if (n->orig_local != AE_NONE && orig_to_out[n->orig_local] != SCHED_NONE) {
+      return win_lo + orig_to_out[n->orig_local];
     }
     ctx->failed = 1;
     return 0;
   }
+  /* Rematerialize AIR_IMM locally (unless emitted very recently or tight on space)
+   * so constant live ranges stay short and never force extra spills. */
+  if (n->is_const && ctx->node_to_out[id] != AE_NONE) {
+    unsigned prev_pos = ctx->node_to_out[id];
+    if (ctx->nout - prev_pos <= 6u || ctx->nout + 2u >= ctx->cap)
+      return win_lo + prev_pos;
+  } else if (!n->is_const && ctx->node_to_out[id] != AE_NONE) {
+    return win_lo + ctx->node_to_out[id];
+  }
+  if (ctx->visiting[id]) {
+    ctx->failed = 1;
+    return 0;
+  }
+  ctx->visiting[id] = 1;
 
-  unsigned ea = 0, eb = 0;
-  if (n->a != EG_NONE) ea = eg_emit_class(eg, n->a, win_lo, orig_to_out, ctx);
-  if (n->b != EG_NONE) eb = eg_emit_class(eg, n->b, win_lo, orig_to_out, ctx);
-  if (ctx->failed) { ctx->visiting[cls] = 0; return 0; }
-
-  if (n->op == AIR_COPY) {
-    ctx->cls_to_out[cls] = (uint16_t)ea;
-    ctx->visiting[cls] = 0;
-    return ea;
+  unsigned ea = 0, eb = 0, ec = 0;
+  if (n->a != AE_NONE) ea = ae_emit_node(ae, n->a, win_lo, orig_to_out, ctx);
+  if (n->b != AE_NONE) eb = ae_emit_node(ae, n->b, win_lo, orig_to_out, ctx);
+  if (n->c != AE_NONE) ec = ae_emit_node(ae, n->c, win_lo, orig_to_out, ctx);
+  if (ctx->failed || ctx->nout >= ctx->cap) {
+    ctx->visiting[id] = 0;
+    ctx->failed = 1;
+    return 0;
   }
 
-  if (ctx->nout >= ctx->cap) { ctx->failed = 1; ctx->visiting[cls] = 0; return 0; }
   unsigned idx = ctx->nout++;
   int ar = air_arity(n->op);
   ctx->out_v[idx] = (AirValue){
     .op = n->op, .type = n->type,
-    .a = ar >= 1 ? (win_lo + ea) : 0,
-    .b = ar >= 2 ? (win_lo + eb) : 0,
-    .c = 0,
+    .a = ar >= 1 ? ea : 0,
+    .b = ar >= 2 ? eb : 0,
+    .c = ar >= 3 ? ec : 0,
     .aux = n->aux, .imm = n->imm, .line = n->line,
     .debug_location = n->debug_location
   };
-  ctx->cls_to_out[cls] = (uint16_t)idx;
-  ctx->visiting[cls] = 0;
-  return idx;
+  ctx->node_to_out[id] = (uint16_t)idx;
+  ctx->visiting[id] = 0;
+  return win_lo + idx;
 }
 
 static int air_value_sem_equal(const AirFunction *f, const AirValue *x,
                                const AirValue *y) {
-  if (x->op != y->op || x->type != y->type ||
-      x->aux != y->aux || x->imm != y->imm)
+  if (x->op != y->op || x->type != y->type || x->aux != y->aux ||
+      x->imm != y->imm || x->line != y->line ||
+      x->debug_location != y->debug_location)
     return 0;
   if (x->op == AIR_CALL) {
-    if ((unsigned)x->aux < f->ncalls && !f->calls[x->aux].is_short && x->a != y->a)
-      return 0;
-    return 1;
+    if ((unsigned)x->aux >= f->ncalls) return 1;
+    const AirCall *c = &f->calls[x->aux];
+    return c->is_short || x->a == y->a;
   }
   int ar = air_arity(x->op);
   if (ar >= 1 && x->a != y->a) return 0;
@@ -791,19 +1064,18 @@ static int air_value_sem_equal(const AirFunction *f, const AirValue *x,
 static inline unsigned eg_remap_idx(unsigned op, unsigned win_lo,
                                     unsigned win_hi, unsigned saved,
                                     const unsigned *orig_to_out) {
-  if (op >= win_lo && op < win_hi) {
+  if (op < win_lo) return op;
+  if (op < win_hi) {
     unsigned mapped = orig_to_out[op - win_lo];
     return mapped != SCHED_NONE ? (win_lo + mapped) : op;
   }
-  if (op >= win_hi) return op - saved;
-  return op;
+  return op >= saved ? (op - saved) : op;
 }
 
 static void eg_remap_value_ops(AirFunction *f, AirValue *v,
                                unsigned win_lo, unsigned win_hi,
                                unsigned saved, const unsigned *orig_to_out) {
   if (v->op == AIR_CALL) {
-    /* air_arity(AIR_CALL) == 0; AirCall holds callee, args, and vargc_val. */
     if ((unsigned)v->aux >= f->ncalls) return;
     AirCall *c = &f->calls[v->aux];
     if (!c->is_short)
@@ -845,317 +1117,128 @@ static void eg_shift_value_ops(AirFunction *f, AirValue *v, unsigned delta) {
   if (ar == 3 && v->c >= delta) v->c -= delta;
 }
 
-/* Apply algebraic identity/annihilator/strength-reduction for `op(other, cv)`.
- * When `const_on_lhs` is true, `op` is non-commutative unless eg_is_comm_int(op). */
-static unsigned eg_try_const_rule(EGraph *eg, uint16_t cls, AirOp op, AirType ty,
-                                  uint16_t other, uint64_t cv, int const_on_lhs,
-                                  int line) {
-  cls = eg_find(eg, cls);
-  other = eg_find(eg, other);
-  if (const_on_lhs && !eg_is_comm_int(op)) {
-    if (cv == 0 && (op == AIR_SHL || op == AIR_SHR || op == AIR_SAR)) {
-      uint16_t z = eg_add_pure(eg, AIR_IMM, ty, EG_NONE, EG_NONE, 0, 0, line, 0);
-      if (z != EG_NONE && eg_find(eg, z) != cls) { eg_union(eg, cls, z); return 1; }
-    } else if (cv == 0 && op == AIR_SUB) {
-      uint16_t neg = eg_add_pure(eg, AIR_NEG, ty, other, EG_NONE, 0, 0, line, 0);
-      if (neg != EG_NONE && eg_find(eg, neg) != cls) { eg_union(eg, cls, neg); return 1; }
-    }
-    return 0;
+static uint16_t ae_resolve_operand(AeGraph *ae, const AirFunction *f,
+                                   unsigned op_gid, unsigned win_lo,
+                                   unsigned win_hi,
+                                   const uint16_t *local_to_node,
+                                   uint32_t *ext_gids, uint16_t *ext_nodes,
+                                   unsigned *next) {
+  if (op_gid >= win_lo && op_gid < win_hi)
+    return local_to_node[op_gid - win_lo];
+  for (unsigned j = 0; j < *next; j++) {
+    if (ext_gids[j] == op_gid) return ext_nodes[j];
   }
-
-  if ((op == AIR_ADD || op == AIR_SUB || op == AIR_OR || op == AIR_XOR ||
-       op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) && cv == 0) {
-    if (other != cls) { eg_union(eg, cls, other); return 1; }
-  } else if (op == AIR_MUL && cv == 1) {
-    if (other != cls) { eg_union(eg, cls, other); return 1; }
-  } else if ((op == AIR_MUL || op == AIR_AND) && cv == 0) {
-    uint16_t z = eg_add_pure(eg, AIR_IMM, ty, EG_NONE, EG_NONE, 0, 0, line, 0);
-    if (z != EG_NONE && eg_find(eg, z) != cls) { eg_union(eg, cls, z); return 1; }
-  } else if (op == AIR_AND && cv == UINT64_MAX) {
-    if (other != cls) { eg_union(eg, cls, other); return 1; }
-  } else if (op == AIR_OR && cv == UINT64_MAX) {
-    uint16_t ones = eg_add_pure(eg, AIR_IMM, ty, EG_NONE, EG_NONE, 0, UINT64_MAX, line, 0);
-    if (ones != EG_NONE && eg_find(eg, ones) != cls) { eg_union(eg, cls, ones); return 1; }
-  } else if (op == AIR_MUL && cv > 1 && (cv & (cv - 1)) == 0) {
-    unsigned sh = (unsigned)__builtin_ctzll(cv);
-    uint16_t shc = eg_add_pure(eg, AIR_IMM, ty, EG_NONE, EG_NONE, 0, sh, line, 0);
-    if (shc != EG_NONE) {
-      uint16_t shn = eg_add_pure(eg, AIR_SHL, ty, other, shc, 0, 0, line, 0);
-      if (shn != EG_NONE && eg_find(eg, shn) != cls) { eg_union(eg, cls, shn); return 1; }
-    }
-  }
-  return 0;
+  if (ae->nnodes >= AE_MAX_NODES || *next >= 128u) return AE_NONE;
+  uint16_t id = ae->nnodes++;
+  const AirValue *ov = &f->v[op_gid];
+  ae->nodes[id] = (AeNode){
+    .op = ov->op, .type = ov->type, .a = AE_NONE, .b = AE_NONE, .c = AE_NONE,
+    .aux = ov->aux, .imm = ov->imm, .line = ov->line,
+    .debug_location = ov->debug_location,
+    .ext_gid = op_gid, .orig_local = AE_NONE,
+    .is_opaque = 1, .is_ext = 1, .is_const = 0, .const_val = 0
+  };
+  ext_gids[*next] = op_gid;
+  ext_nodes[*next] = id;
+  (*next)++;
+  return id;
 }
 
-/* Run bounded e-graph equality saturation on region [win_lo, win_hi) of
- * `block_idx`. Opaque/side-effecting ops stay in original relative order and
- * their operands are wired to the optimal extracted e-classes. Eliminated nodes
- * are compacted out of f->v[] and *saved_out reports the exact node reduction.
- * Returns 1 if rewritten, 0 if unchanged, -1 on allocation failure. */
-static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
-                                  unsigned block_idx,
-                                  unsigned win_lo, unsigned win_hi,
-                                  const AirSchedTarget *t,
-                                  const unsigned *block_last_use,
-                                  EGraph **eg_scratch,
-                                  unsigned *saved_out,
-                                  AirSchedStats *stats) {
+/* Single-pass O(N) Acyclic E-Graph (AEGraph) optimization on [win_lo, win_hi).
+ * Opaque/side-effecting ops remain in original relative order; pure integer
+ * ops are hashconsed and rewritten on construction. Returns 1 if rewritten,
+ * 0 if unchanged, -1 on allocation failure. */
+static int aegraph_optimize_region(AirFunction *f, AirAllocation *alloc,
+                                   unsigned block_idx,
+                                   unsigned win_lo, unsigned win_hi,
+                                   const AirSchedTarget *t,
+                                   const unsigned *block_last_use,
+                                   AeGraph **ae_scratch,
+                                   unsigned *saved_out,
+                                   AirSchedStats *stats) {
   *saved_out = 0;
   unsigned n = win_hi - win_lo;
   if (n < 4 || n > SCHED_WINDOW_FULL) return 0;
 
-  unsigned pure_arith = 0;
+  unsigned pure_non_imm = 0;
   for (unsigned i = 0; i < n; i++) {
     const AirValue *v = &f->v[win_lo + i];
-    if (eg_is_pure_rewritable(v) && v->op != AIR_IMM && v->op != AIR_COPY)
-      pure_arith++;
+    if (ae_is_pure_rewritable(v) && v->op != AIR_IMM) pure_non_imm++;
   }
-  if (pure_arith < 2) return 0;
-
-  /* Reuse one EGraph scratch buffer across all windows of the function. */
-  EGraph *eg = *eg_scratch;
-  if (!eg) {
-    eg = (EGraph *)malloc(sizeof *eg);
-    if (!eg) return -1;
-    *eg_scratch = eg;
+  if (pure_non_imm < 2 && !(pure_non_imm == 1 && f->v[win_lo].op == AIR_COPY)) {
+    int has_copy = 0;
+    for (unsigned i = 0; i < n; i++) {
+      if (f->v[win_lo + i].op == AIR_COPY) { has_copy = 1; break; }
+    }
+    if (!has_copy && pure_non_imm < 2) return 0;
   }
-  eg->nnodes = 0;
-  memset(eg->ht, 0xff, sizeof eg->ht);
 
-  uint16_t local_to_cls[SCHED_WINDOW_FULL];
+  AeGraph *ae = *ae_scratch;
+  if (!ae) {
+    ae = (AeGraph *)malloc(sizeof *ae);
+    if (!ae) return -1;
+    *ae_scratch = ae;
+  }
+  ae->nnodes = 0;
+  memset(ae->ht, 0xff, sizeof ae->ht);
+
+  uint16_t local_to_node[SCHED_WINDOW_FULL];
   uint8_t is_opaque[SCHED_WINDOW_FULL];
+  uint32_t ext_gids[128];
+  uint16_t ext_nodes[128];
+  unsigned next = 0;
+  unsigned rewrites = 0;
 
-  /* Step 1: Populate e-graph from [win_lo, win_hi). */
   for (unsigned i = 0; i < n; i++) {
     const AirValue *v = &f->v[win_lo + i];
-    int arity = (v->op == AIR_CALL) ? 0 : air_arity(v->op);
-    int all_in_win = 1;
-    if (arity >= 1 && (v->a < win_lo || v->a >= win_hi ||
-                       air_int_width(f->v[v->a].type) != 64))
-      all_in_win = 0;
-    if (arity >= 2 && (v->b < win_lo || v->b >= win_hi ||
-                       air_int_width(f->v[v->b].type) != 64))
-      all_in_win = 0;
-    if (eg_is_pure_rewritable(v) && all_in_win && arity <= 2) {
-      uint16_t ca = arity >= 1 ? local_to_cls[v->a - win_lo] : EG_NONE;
-      uint16_t cb = arity >= 2 ? local_to_cls[v->b - win_lo] : EG_NONE;
-      uint16_t cls = eg_add_pure(eg, v->op, v->type, ca, cb, v->aux, v->imm,
-                                 v->line, v->debug_location);
-      if (cls == EG_NONE) return 0;
-      local_to_cls[i] = cls;
+    int ar = (v->op == AIR_CALL) ? 0 : air_arity(v->op);
+    int pure = ae_is_pure_rewritable(v) && ar <= 3;
+    if (pure && ar >= 1 && (air_is_float_type(f->v[v->a].type) || !ae_type_width(f->v[v->a].type)))
+      pure = 0;
+    if (pure && ar >= 2 && (air_is_float_type(f->v[v->b].type) || !ae_type_width(f->v[v->b].type)))
+      pure = 0;
+    if (pure && ar >= 3 && (air_is_float_type(f->v[v->c].type) || !ae_type_width(f->v[v->c].type)))
+      pure = 0;
+
+    if (pure) {
+      uint16_t ca = AE_NONE, cb = AE_NONE, cc = AE_NONE;
+      if (ar >= 1) {
+        ca = ae_resolve_operand(ae, f, v->a, win_lo, win_hi, local_to_node,
+                                ext_gids, ext_nodes, &next);
+        if (ca == AE_NONE) return 0;
+      }
+      if (ar >= 2) {
+        cb = ae_resolve_operand(ae, f, v->b, win_lo, win_hi, local_to_node,
+                                ext_gids, ext_nodes, &next);
+        if (cb == AE_NONE) return 0;
+      }
+      if (ar >= 3) {
+        cc = ae_resolve_operand(ae, f, v->c, win_lo, win_hi, local_to_node,
+                                ext_gids, ext_nodes, &next);
+        if (cc == AE_NONE) return 0;
+      }
+      uint16_t cls = ae_simplify_and_intern(
+          ae, v->op, v->type, ca, cb, cc, v->aux, v->imm, v->line,
+          v->debug_location, t, &rewrites);
+      if (cls == AE_NONE) return 0;
+      local_to_node[i] = cls;
       is_opaque[i] = 0;
     } else {
-      if (eg->nnodes >= EG_MAX_NODES) return 0;
-      uint16_t id = eg->nnodes++;
-      eg->nodes[id] = (EgNode){
-        .op = v->op, .type = v->type, .a = EG_NONE, .b = EG_NONE, .c = EG_NONE,
+      if (ae->nnodes >= AE_MAX_NODES) return 0;
+      uint16_t id = ae->nnodes++;
+      ae->nodes[id] = (AeNode){
+        .op = v->op, .type = v->type, .a = AE_NONE, .b = AE_NONE, .c = AE_NONE,
         .aux = v->aux, .imm = v->imm, .line = v->line,
         .debug_location = v->debug_location,
-        .orig_local = (uint16_t)i, .eclass = id, .next_in_cls = EG_NONE,
-        .is_opaque = 1
+        .ext_gid = 0, .orig_local = (uint16_t)i,
+        .is_opaque = 1, .is_ext = 0, .is_const = 0, .const_val = 0
       };
-      eg->uf[id] = id;
-      eg->cls_head[id] = id;
-      eg->has_const[id] = 0;
-      eg->const_val[id] = 0;
-      eg->best_node[id] = id;
-      eg->best_cost[id] = UINT32_MAX / 4;
-      eg->best_height[id] = 0;
-      local_to_cls[i] = id;
+      local_to_node[i] = id;
       is_opaque[i] = 1;
     }
   }
 
-  /* Step 2: Bounded equality saturation (2 rounds of rewrites + rebuilds). */
-  unsigned rewrites = 0;
-  unsigned factor_budget = EG_FACTOR_TOTAL_BUDGET;
-  for (int round = 0; round < 2 && eg->nnodes < EG_MAX_NODES - 16; round++) {
-    eg_compute_costs(eg, t);
-    uint16_t snap_n = eg->nnodes;
-    for (uint16_t i = 0; i < snap_n && eg->nnodes < EG_MAX_NODES - 8; i++) {
-      const EgNode *node = &eg->nodes[i];
-      if (node->is_opaque || node->op == AIR_IMM || node->aux != 0) continue;
-      AirOp op = node->op;
-      AirType ty = node->type;
-      int line = node->line;
-      uint16_t cls = eg_find(eg, node->eclass);
-      uint16_t ca = eg_find(eg, node->a);
-      uint16_t cb = eg_find(eg, node->b);
-
-      if (op == AIR_COPY) {
-        if (ca != cls) { eg_union(eg, cls, ca); rewrites++; }
-        continue;
-      }
-
-      /* Constant folding for pure unary and binary constant expressions. */
-      uint64_t av = 0, bv = 0;
-      if (cb == EG_NONE && eg_find_const(eg, ca, &av)) {
-        uint64_t folded = 0;
-        if (air_fold_un(op, 0, av, &folded)) {
-          uint16_t kc = eg_add_pure(eg, AIR_IMM, ty, EG_NONE, EG_NONE, 0, folded, line, 0);
-          if (kc != EG_NONE && eg_find(eg, kc) != cls) {
-            eg_union(eg, cls, kc);
-            rewrites++;
-            continue;
-          }
-        }
-      }
-      if (cb != EG_NONE && eg_find_const(eg, ca, &av) && eg_find_const(eg, cb, &bv)) {
-        if ((op != AIR_SHL && op != AIR_SHR && op != AIR_SAR) || bv < 64) {
-          uint64_t folded = air_fold_bin(op, av, bv);
-          uint16_t kc = eg_add_pure(eg, AIR_IMM, ty, EG_NONE, EG_NONE, 0, folded, line, 0);
-          if (kc != EG_NONE && eg_find(eg, kc) != cls) {
-            eg_union(eg, cls, kc);
-            rewrites++;
-            continue;
-          }
-        }
-      }
-
-      /* Identities & annihilators with same-operand x op x. */
-      if (cb != EG_NONE && ca == cb) {
-        if (op == AIR_AND || op == AIR_OR) {
-          if (ca != cls) { eg_union(eg, cls, ca); rewrites++; }
-        } else if (op == AIR_SUB || op == AIR_XOR) {
-          uint16_t z = eg_add_pure(eg, AIR_IMM, ty, EG_NONE, EG_NONE, 0, 0, line, 0);
-          if (z != EG_NONE && eg_find(eg, z) != cls) { eg_union(eg, cls, z); rewrites++; }
-        }
-      }
-
-      cls = eg_find(eg, cls);
-      ca = eg_find(eg, ca);
-      cb = eg_find(eg, cb);
-
-      /* Identities, annihilators, and pow2 strength reduction in EITHER slot. */
-      uint64_t cv = 0;
-      if (cb != EG_NONE && eg_find_const(eg, cb, &cv))
-        rewrites += eg_try_const_rule(eg, cls, op, ty, ca, cv, 0, line);
-      cls = eg_find(eg, cls);
-      ca = eg_find(eg, ca);
-      cb = eg_find(eg, cb);
-      if (cb != EG_NONE && eg_find_const(eg, ca, &cv))
-        rewrites += eg_try_const_rule(eg, cls, op, ty, cb, cv, 1, line);
-
-      cls = eg_find(eg, cls);
-      ca = eg_find(eg, ca);
-      cb = eg_find(eg, cb);
-
-      /* Associative constant reassociation & tree-height balancing:
-       *   OP(OP(x, y), z) -> OP(x, OP(y, z)) when height(OP(x,y)) > height(z)
-       *   OP(OP(x, c1), c2) or OP(OP(c1, x), c2) -> OP(x, c1 op c2) */
-      if (eg_is_assoc_int(op) && ca != EG_NONE && cb != EG_NONE) {
-        uint16_t sides[2][2] = {{ca, cb}, {cb, ca}};
-        for (int s = 0; s < 2 && eg->nnodes < EG_MAX_NODES - 8; s++) {
-          uint16_t heavy = eg_find(eg, sides[s][0]);
-          uint16_t light = eg_find(eg, sides[s][1]);
-          uint64_t c2 = 0;
-          int light_is_const = eg_find_const(eg, light, &c2);
-          unsigned budget = EG_REASSOC_CLASS_BUDGET;
-          for (uint16_t ci = eg->cls_head[heavy];
-               ci != EG_NONE && budget > 0 && eg->nnodes < EG_MAX_NODES - 8;
-               ci = eg->nodes[ci].next_in_cls, budget--) {
-            const EgNode *cn = &eg->nodes[ci];
-            if (cn->is_opaque || cn->aux != 0 || cn->op != op || cn->type != ty) continue;
-            uint16_t x = eg_find(eg, cn->a), y = eg_find(eg, cn->b);
-            if (x == EG_NONE || y == EG_NONE) continue;
-            if (light_is_const) {
-              uint64_t c1 = 0;
-              uint16_t var_child = EG_NONE;
-              if (eg_find_const(eg, y, &c1)) var_child = x;
-              else if (eg_find_const(eg, x, &c1)) var_child = y;
-              if (var_child != EG_NONE) {
-                uint16_t kc = eg_add_pure(eg, AIR_IMM, ty, EG_NONE, EG_NONE, 0,
-                                          air_fold_bin(op, c1, c2), line, 0);
-                if (kc != EG_NONE) {
-                  uint16_t rn = eg_add_pure(eg, op, ty, var_child, kc, 0, 0, line, 0);
-                  if (rn != EG_NONE && eg_find(eg, rn) != eg_find(eg, cls)) {
-                    cls = eg_union(eg, cls, rn);
-                    rewrites++;
-                  }
-                }
-                continue;
-              }
-            }
-            if (eg->best_height[heavy] < UINT16_MAX &&
-                eg->best_height[light] < UINT16_MAX &&
-                eg->best_height[heavy] > eg->best_height[light] + 1) {
-              uint16_t hx = eg->best_height[x], hy = eg->best_height[y];
-              uint16_t deep = hx >= hy ? x : y;
-              uint16_t shallow = hx >= hy ? y : x;
-              uint16_t hdeep = hx >= hy ? hx : hy;
-              uint16_t hshallow = hx >= hy ? hy : hx;
-              cls = eg_find(eg, cls);
-              if (hdeep < UINT16_MAX && hshallow < UINT16_MAX &&
-                  hdeep > hshallow && hdeep > eg->best_height[light] &&
-                  deep != cls && shallow != cls && light != cls) {
-                uint16_t pair = eg_add_pure(eg, op, ty, shallow, light, 0, 0, line, 0);
-                if (pair != EG_NONE && eg_find(eg, pair) != cls) {
-                  uint16_t bal = eg_add_pure(eg, op, ty, deep, pair, 0, 0, line, 0);
-                  if (bal != EG_NONE && eg_find(eg, bal) != cls) {
-                    cls = eg_union(eg, cls, bal);
-                    rewrites++;
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      cls = eg_find(eg, cls);
-      ca = eg_find(eg, ca);
-      cb = eg_find(eg, cb);
-
-      /* Budgeted distributive factoring: ADD(MUL(a, c), MUL(b, c)) -> MUL(ADD(a, b), c). */
-      if (op == AIR_ADD && ca != EG_NONE && cb != EG_NONE && factor_budget > 0) {
-        unsigned pair_budget = EG_FACTOR_PAIR_BUDGET;
-        for (uint16_t li = eg->cls_head[ca];
-             li != EG_NONE && pair_budget > 0 && factor_budget > 0 &&
-             eg->nnodes < EG_MAX_NODES - 8;
-             li = eg->nodes[li].next_in_cls) {
-          const EgNode *ln = &eg->nodes[li];
-          if (ln->is_opaque || ln->aux != 0 || ln->op != AIR_MUL || ln->type != ty)
-            continue;
-          uint16_t la = eg_find(eg, ln->a), lb = eg_find(eg, ln->b);
-          for (uint16_t ri = eg->cls_head[cb];
-               ri != EG_NONE && pair_budget > 0 && factor_budget > 0 &&
-               eg->nnodes < EG_MAX_NODES - 8;
-               ri = eg->nodes[ri].next_in_cls) {
-            pair_budget--;
-            factor_budget--;
-            const EgNode *rn = &eg->nodes[ri];
-            if (rn->is_opaque || rn->aux != 0 || rn->op != AIR_MUL || rn->type != ty)
-              continue;
-            uint16_t ra = eg_find(eg, rn->a), rb = eg_find(eg, rn->b);
-            uint16_t common = EG_NONE, o1 = EG_NONE, o2 = EG_NONE;
-            if (la == ra) { common = la; o1 = lb; o2 = rb; }
-            else if (la == rb) { common = la; o1 = lb; o2 = ra; }
-            else if (lb == ra) { common = lb; o1 = la; o2 = rb; }
-            else if (lb == rb) { common = lb; o1 = la; o2 = ra; }
-            if (common != EG_NONE) {
-              uint16_t sum = eg_add_pure(eg, AIR_ADD, ty, o1, o2, 0, 0, line, 0);
-              if (sum != EG_NONE) {
-                uint16_t fac = eg_add_pure(eg, AIR_MUL, ty, sum, common, 0, 0, line, 0);
-                if (fac != EG_NONE && eg_find(eg, fac) != eg_find(eg, cls)) {
-                  cls = eg_union(eg, cls, fac);
-                  rewrites++;
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-    rewrites += eg_rebuild(eg);
-  }
-
-  if (rewrites == 0) {
-    return 0;
-  }
-
-  /* Step 3: Recompute monotonic acyclic costs after final rebuild and collect
-   * live-out values in O(n) via precomputed block_last_use[]. */
-  eg_compute_costs(eg, t);
+  if (rewrites == 0) return 0;
 
   AirBlock *b = &f->block[block_idx];
   uint8_t needed_out[SCHED_WINDOW_FULL];
@@ -1163,19 +1246,17 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
   for (unsigned i = 0; i < n; i++)
     needed_out[i] = block_last_use[win_blk_off + i] > win_hi;
 
-  /* Step 4: Materialize extracted region into out_v[0..nout-1] without NOP
-   * padding. Opaque ops stay in original order; live-out pure roots follow. */
   AirValue out_v[SCHED_WINDOW_FULL];
   unsigned orig_to_out[SCHED_WINDOW_FULL];
   for (unsigned i = 0; i < n; i++) orig_to_out[i] = SCHED_NONE;
 
-  EgExtractCtx ctx;
+  AeExtractCtx ctx;
   ctx.out_v = out_v;
   ctx.nout = 0;
   ctx.cap = n;
   ctx.failed = 0;
-  for (unsigned i = 0; i < EG_MAX_NODES; i++) {
-    ctx.cls_to_out[i] = EG_NONE;
+  for (unsigned i = 0; i < ae->nnodes; i++) {
+    ctx.node_to_out[i] = AE_NONE;
     ctx.visiting[i] = 0;
   }
 
@@ -1184,47 +1265,34 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
     AirValue v = f->v[win_lo + i];
     if (v.op != AIR_CALL) {
       int ar = air_arity(v.op);
-      if (ar >= 1 && v.a >= win_lo && v.a < win_hi) {
-        unsigned pos = eg_emit_class(eg, local_to_cls[v.a - win_lo],
-                                     win_lo, orig_to_out, &ctx);
-        v.a = win_lo + pos;
-      }
-      if (ar >= 2 && v.b >= win_lo && v.b < win_hi) {
-        unsigned pos = eg_emit_class(eg, local_to_cls[v.b - win_lo],
-                                     win_lo, orig_to_out, &ctx);
-        v.b = win_lo + pos;
-      }
-      if (ar == 3 && v.c >= win_lo && v.c < win_hi) {
-        unsigned pos = eg_emit_class(eg, local_to_cls[v.c - win_lo],
-                                     win_lo, orig_to_out, &ctx);
-        v.c = win_lo + pos;
-      }
+      if (ar >= 1 && v.a >= win_lo && v.a < win_hi)
+        v.a = ae_emit_node(ae, local_to_node[v.a - win_lo], win_lo, orig_to_out, &ctx);
+      if (ar >= 2 && v.b >= win_lo && v.b < win_hi)
+        v.b = ae_emit_node(ae, local_to_node[v.b - win_lo], win_lo, orig_to_out, &ctx);
+      if (ar == 3 && v.c >= win_lo && v.c < win_hi)
+        v.c = ae_emit_node(ae, local_to_node[v.c - win_lo], win_lo, orig_to_out, &ctx);
     }
     if (ctx.failed || ctx.nout >= ctx.cap) { ctx.failed = 1; break; }
     unsigned out_idx = ctx.nout++;
     ctx.out_v[out_idx] = v;
     orig_to_out[i] = out_idx;
-    ctx.cls_to_out[eg_find(eg, local_to_cls[i])] = (uint16_t)out_idx;
   }
 
   for (unsigned i = 0; i < n && !ctx.failed; i++) {
     if (!needed_out[i] || orig_to_out[i] != SCHED_NONE) continue;
-    unsigned pos = eg_emit_class(eg, local_to_cls[i], win_lo, orig_to_out, &ctx);
-    orig_to_out[i] = pos;
-  }
-
-  if (ctx.failed || ctx.nout > n) {
-    return 0;
-  }
-
-  /* Verify every live-out value was materialized before committing. */
-  for (unsigned i = 0; i < n; i++) {
-    if (needed_out[i] && orig_to_out[i] == SCHED_NONE) {
-      return 0;
+    unsigned gid = ae_emit_node(ae, local_to_node[i], win_lo, orig_to_out, &ctx);
+    if (ctx.failed || gid < win_lo || gid >= win_lo + ctx.nout) {
+      ctx.failed = 1;
+      break;
     }
+    orig_to_out[i] = gid - win_lo;
   }
 
-  /* Semantic equality check (no memcmp over struct padding bytes or unused fields). */
+  if (ctx.failed || ctx.nout > n) return 0;
+  for (unsigned i = 0; i < n; i++) {
+    if (needed_out[i] && orig_to_out[i] == SCHED_NONE) return 0;
+  }
+
   unsigned saved = n - ctx.nout;
   int diff = (saved != 0);
   if (!diff) {
@@ -1235,12 +1303,8 @@ static int egraph_optimize_region(AirFunction *f, AirAllocation *alloc,
       }
     }
   }
-  if (!diff) {
-    return 0;
-  }
+  if (!diff) return 0;
 
-  /* Step 5: Commit extracted region in-place, compact f->v[] if saved > 0, and
-   * remap all downstream references in block_idx and subsequent blocks. */
   memcpy(&f->v[win_lo], ctx.out_v, ctx.nout * sizeof(AirValue));
   if (saved > 0) {
     unsigned old_nv = f->nv;
@@ -2410,7 +2474,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
     return 0;
   }
 
-  EGraph *eg_scratch = NULL;
+  AeGraph *eg_scratch = NULL;
   int ok = 1;
   for (unsigned k = 0; k < f->nb && ok; k++) {
     AirBlock *b = &f->block[k];
@@ -2466,7 +2530,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
           unsigned we = ws + win_max < reg_end ? ws + win_max : reg_end;
           unsigned saved = 0;
           if (we - ws >= 4) {
-            int eg_rc = egraph_optimize_region(f, alloc, k,
+            int eg_rc = aegraph_optimize_region(f, alloc, k,
                                                b->start + ws, b->start + we,
                                                tgt, last_use, &eg_scratch,
                                                &saved, stats);
