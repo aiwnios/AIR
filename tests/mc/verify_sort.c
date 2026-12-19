@@ -157,6 +157,33 @@ static void verify_powersort_invariants(void) {
     }
   }
 
+#if SIZE_MAX > 0xffffffffu
+  /* Large-n boundary sweep: the wide branch shifts a < 2n numerator left by
+   * 63 before dividing, and the portable branch must compare before shifting.
+   * Kept below 2^62 so the doubled-numerator reference loop cannot wrap. */
+  {
+    const size_t big_ns[] = {((size_t)1 << 32) - 1u, (size_t)1 << 32,
+                             ((size_t)1 << 32) + 1u, (size_t)1 << 40,
+                             (size_t)1 << 61, ((size_t)1 << 62) - 1u};
+    for (size_t bi = 0; bi < sizeof big_ns / sizeof big_ns[0]; bi++) {
+      size_t n = big_ns[bi];
+      const size_t spots[] = {0u, 1u, n / 2u, n - 2u};
+      for (size_t si = 0; si < sizeof spots / sizeof spots[0]; si++) {
+        size_t s1 = spots[si];
+        for (size_t n1 = 1; n1 <= 2; n1++) {
+          for (size_t n2 = 1; n2 <= 2 && s1 + n1 + n2 <= n; n2++) {
+            unsigned p1 = air_sort_node_power(n, s1, n1, n2);
+            unsigned p2 = ref_node_power_loop(n, s1, n1, n2);
+            assert(p1 == p2);
+            assert(p1 >= 1u && p1 <= 64u);
+            checks++;
+          }
+        }
+      }
+    }
+  }
+#endif
+
   /* Verify stack depth invariant on a large multi-million-element virtual run stream. */
   const size_t N_VIRT = (size_t)1 << 40;
   typedef struct { size_t start, len; unsigned power; } SimRun;

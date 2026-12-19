@@ -38,51 +38,18 @@ strict-weak-order comparator contract, not an unbounded sort proof or a
 proof of any production allocator. It does not claim coverage of all
 portable targets, invalid comparators, or extreme object sizes.
 
-## Source-derived SMT checks
+## Removed Z3 transcription
 
-Run `python3 tests/mc/verify_sort_z3.py` with the `z3-solver` Python
-package installed (tested with 4.15.4). A counterexample or solver timeout
-fails the run. The obligations check the negation of the claimed property;
-`UNSAT` means no counterexample under that obligation's premises.
+An earlier `tests/mc/verify_sort_z3.py` restated selected `sort.h` kernels in
+Python/Z3. It was bound to the header only by SHA-256 digests of source spans,
+so it proved properties of the transcription, not of `sort.h`: refreshing a
+digest after a header change let a wrong node-power implementation pass Z3
+while `tests/mc/verify_sort.c` failed. The script and its invocation are
+removed. No SMT model of the sort remains, and none should be described as a
+proof of the implementation.
 
-The SMT models transcribe operations from `include/air/sort.h`; their source
-fingerprints require review if one of those C kernels changes. These are not
-an automatic translation of C. The proof assumptions are nonempty valid
-adjacent runs where required, a strict-weak-order comparator, representable
-object/copy sizes, and scratch storage of the required size disjoint from
-the input object. For the buffered merge the required scratch capacity is
-`min(n1, n2)` elements; for the partition it is the full input length.
-
-- **Powersort:** For adjacent nonempty runs and `2 <= n <= 2^63`, the
-  midpoint numerators and the wide branch's scaled intermediates fit.
-  The portable step compares before shifting the two equal-bit residues.
-  Each step preserves the remaining binary digits of the wide quotient;
-  the doubling gap forces a differing digit by bit 63, where the fast
-  branch's XOR/CLZ finds it. Separate checks cover the stack push/pop
-  indices, the increasing powers, and preservation of an adjacent pair's
-  extent when merged. The C boundary test also checks the portable helper
-  past the old pre-comparison shift limit (`n = 2^62 + 1`).
-- **Branchless partition:** The unrestricted-length step checks both
-  stores, including the discarded one, the unread input, the two ordered
-  prefixes and the join copy. Bounded replay checks the joined `<=` and
-  `>` regions and the strict-`<` peeling pass, including whole-record
-  membership and relative order, for every weak ordering at length 1–5.
-  The peeling check is conditional on executing that pass, not a proof of
-  the recursive caller's heuristics.
-- **Buffered merge:** Arbitrary run lengths are used for the non-clobbering
-  read/write geometry, exact tail extents and per-source-item consumption.
-  The comparison and tie direction select the extremal remaining record by
-  `(rank, original position)`. Bounded replay reads and writes the actual
-  shared-array layout in both directions, including early exit and tail
-  copies, for total length 2–6. It checks sortedness, stability and exact
-  permutation of tagged records across every weak ordering.
-- **Rotation fallback:** The local checks cover lower/upper-bound search
-  updates and progress, the three-reversal mapping, subrange shrinkage and
-  the strict cross-run tie boundary. The C harness tests the complete
-  recursive fallback; the SMT checks do not prove the recursive algorithm.
-
-The actual-header `tests/mc/verify_sort.c` harness is complementary. For
-example, compile and run it alongside `tests/test_air_sort.c` and
+The actual-header `tests/mc/verify_sort.c` harness is the sort verification.
+Compile and run it alongside `tests/test_air_sort.c` and
 `tests/test_air_sort_merge.c` with:
 
 ```sh
@@ -92,7 +59,8 @@ clang -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
 ```
 
 Repeat with `-U__SIZEOF_INT128__` to force the portable node-power branch
-with a compiler that would otherwise choose the wide implementation.
-Neither the bounded replays nor the local proofs establish an end-to-end
-proof of the public adaptive sort, C pointer provenance/allocator behavior,
-performance, or correctness on every target.
+with a compiler that would otherwise choose the wide implementation;
+`scripts/verify-models.sh` and CTest run both configurations.
+This bounded harness does not establish an end-to-end proof of the public
+adaptive sort, C pointer provenance/allocator behavior, performance, or
+correctness on every target.

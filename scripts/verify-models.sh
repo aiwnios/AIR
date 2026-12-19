@@ -3,7 +3,8 @@
 #
 # Runs out-of-tree under /tmp so the AIR source tree remains clean:
 #   1. TLA+ model checking (TLC2) on specs/*.tla (with pinned SHA-256 tla2tools.jar)
-#   2. Formal sorting verification (verify_sort.c ASan+UBSan + verify_sort_z3.py)
+#   2. Real-header sort verification (verify_sort.c ASan+UBSan; both the
+#      __int128 and the portable node-power branches)
 #   3. Real-code concurrent Tier JIT + PGO MC (mc_air_tier_pgo.c) under
 #      BOTH ASan+UBSan AND TSan (-fsanitize=thread)
 #   4. Optional Frama-C WP proofs (--frama-c) on tests/proof.c
@@ -151,22 +152,18 @@ if (( ! REAL_ONLY )); then
 
   echo ""
   echo "================================================================"
-  echo " [AIR-MC] 2. Formal Sorting Verification (Exhaustive C11 + Z3)"
+  echo " [AIR-MC] 2. Sort Verification (Real air/sort.h C11 Harness)"
   echo "================================================================"
   sort_build="$(mktemp -d "${TMPDIR:-/tmp}/air-sort-proof.XXXXXX")"
   "$CC" -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$AIR_ROOT/include" "$AIR_ROOT/tests/mc/verify_sort.c" -o "$sort_build/verify_sort"
   "$sort_build/verify_sort"
+  # Force the portable node-power loop on compilers that define __int128.
+  "$CC" -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
+    -U__SIZEOF_INT128__ \
+    -I"$AIR_ROOT/include" "$AIR_ROOT/tests/mc/verify_sort.c" -o "$sort_build/verify_sort_portable"
+  "$sort_build/verify_sort_portable"
   rm -rf "$sort_build"
-
-  if python3 -c 'import z3' >/dev/null 2>&1; then
-    python3 -u "$AIR_ROOT/tests/mc/verify_sort_z3.py"
-  elif [[ "${CI:-}" == "true" || "${AIR_REQUIRE_Z3:-0}" == "1" ]]; then
-    echo "[ERROR] python3 z3 module is required in CI / AIR_REQUIRE_Z3=1 mode." >&2
-    overall_fail=1
-  else
-    echo "[WARN] python3 z3 module not installed; skipping Z3 SMT proofs."
-  fi
 fi
 
 echo ""
