@@ -90,3 +90,34 @@ well as core kernel objects, and boots the ELF under QEMU to the same PID 1
 oracle as above. It is an alternative boot protocol, not legacy `bzImage`
 coverage. In particular it excludes the latter's 20 real-mode i386 C setup
 translation units. Neither gate accepts GCC-built target objects.
+
+## AIRcc CI: native tests and real-project correctness
+
+The AIRcc workflow runs on pushes to main, pull requests targeting main, and
+manual dispatch. It explicitly enables AIR_BUILD_C23, runs the native C23
+CTest suite and the mixed-compiler ABI checks, verifies a three-stage native
+fixed point, and uses that stage-3 AIRcc for the project gate.
+
+The project gate archives pinned, unmodified upstream sources (see
+project_smoke/SOURCES.tsv) and checks SQLite scans and indexed queries,
+portable xxHash, zlib, LZ4, Lua, KissFFT, QOI, stb image resizing, minimp3,
+and cJSON. Native and GCC outputs must match (a relative tolerance applies
+only to KissFFT); the native translation units use the same strace
+proof as the TinyCC gate. For TinyCC the unchanged upstream build and
+make test use the existing provenance gate; the host GCC control cannot
+count as an AIR pass. Only the shared system/link support comes from GCC
+on the AIR side.
+
+Run the project suite locally with a bootstrapped compiler:
+
+    python3 tests/c23/realbuild/project_smoke.py \
+      --cc /path/to/host-gate/stage3/aircc \
+      --bootstrap-proof /path/to/host-gate/report.json \
+      --cache /tmp/aircc-project-source-cache --out /tmp/aircc-project-results --jobs 2
+
+Omitting the proof is supported for local iteration with an absolute
+AIRcc path. The destination must be new. Source acquisition needs Git/network
+unless the pinned revisions already exist in the cache (a directory of Git
+repositories named by project). Also required: GCC, GNU binutils, Python 3.11+,
+Tcl and strace. This is native Linux x86-64 correctness coverage. It does not
+gate on timing or claim to replace the full upstream GCC/Clang test suites.
