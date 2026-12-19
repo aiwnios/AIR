@@ -1099,24 +1099,65 @@ static void eg_remap_value_ops(AirFunction *f, AirValue *v,
   if (ar == 3) v->c = eg_remap_idx(v->c, win_lo, win_hi, saved, orig_to_out);
 }
 
+/* AIR_CALL descriptors and argument ranges may be shared. Mark side-table
+ * IDs while moving a block, then unmark them before scheduling that block.
+ * Valid value IDs are strictly below AIR_MAX_VALUES (a power of two). */
+static unsigned eg_mark_shift(unsigned id, unsigned delta) {
+  return id < AIR_MAX_VALUES ? (id - delta) | AIR_MAX_VALUES : id;
+}
+
+static void eg_slide_call_args(AirFunction *f, AirCall *c, unsigned delta) {
+  if (c->arg_start <= f->ncall_args && c->nargs <= f->ncall_args - c->arg_start) {
+    for (unsigned j = 0; j < c->nargs; j++) {
+      unsigned *id = &f->call_args[c->arg_start + j].val;
+      *id = delta ? eg_mark_shift(*id, delta) : *id & ~AIR_MAX_VALUES;
+    }
+  }
+  if (c->has_vargc_val)
+    c->vargc_val = delta ? eg_mark_shift(c->vargc_val, delta)
+                         : c->vargc_val & ~AIR_MAX_VALUES;
+}
+
 static void eg_shift_value_ops(AirFunction *f, AirValue *v, unsigned delta) {
   if (v->op == AIR_CALL) {
     if ((unsigned)v->aux >= f->ncalls) return;
     AirCall *c = &f->calls[v->aux];
     if (!c->is_short && v->a >= delta) v->a -= delta;
-    if (c->arg_start <= f->ncall_args && c->nargs <= f->ncall_args - c->arg_start) {
-      for (unsigned j = 0; j < c->nargs; j++) {
-        if (f->call_args[c->arg_start + j].val >= delta)
-          f->call_args[c->arg_start + j].val -= delta;
-      }
-    }
-    if (c->has_vargc_val && c->vargc_val >= delta) c->vargc_val -= delta;
+    eg_slide_call_args(f, c, delta);
     return;
   }
   int ar = air_arity(v->op);
   if (ar >= 1 && v->a >= delta) v->a -= delta;
   if (ar >= 2 && v->b >= delta) v->b -= delta;
   if (ar == 3 && v->c >= delta) v->c -= delta;
+}
+
+/* A rewrite only creates space at the end of its own block: AIR value IDs,
+ * including call operands and exit results, are block-local. Move a later
+ * block into the accumulated gap once, just before it is visited. The suffix
+ * not yet visited remains in its original coordinates. */
+static void eg_slide_block(AirFunction *f, AirBlock *b, AirAllocation *alloc,
+                           unsigned delta) {
+  unsigned start = b->start, end = b->end;
+  b->start -= delta;
+  b->end -= delta;
+  memmove(f->v + b->start, f->v + start, (size_t)(end - start) * sizeof *f->v);
+  if (air_exit_has_value(b->exit)) b->result -= delta;
+  for (unsigned gid = b->start; gid < b->end; gid++)
+    eg_shift_value_ops(f, &f->v[gid], delta);
+  if (f->ncalls) {
+    for (unsigned gid = b->start; gid < b->end; gid++) {
+      const AirValue *v = &f->v[gid];
+      if (v->op == AIR_CALL && (unsigned)v->aux < f->ncalls)
+        eg_slide_call_args(f, &f->calls[v->aux], 0);
+    }
+  }
+  if (alloc && alloc->last) {
+    for (unsigned gid = start; gid < end; gid++) {
+      unsigned lv = alloc->last[gid];
+      alloc->last[gid - delta] = lv > delta ? lv - delta : 0;
+    }
+  }
 }
 
 static uint16_t ae_resolve_operand(AeGraph *ae, const AirFunction *f,
@@ -1150,7 +1191,7 @@ static uint16_t ae_resolve_operand(AeGraph *ae, const AirFunction *f,
  * Opaque/side-effecting ops remain in original relative order; pure integer
  * ops are hashconsed and rewritten on construction. Returns 1 if rewritten,
  * 0 if unchanged, -1 on allocation failure. */
-static int aegraph_optimize_region(AirFunction *f, AirAllocation *alloc,
+static int aegraph_optimize_region(AirFunction *f,
                                    unsigned block_idx,
                                    unsigned win_lo, unsigned win_hi,
                                    const AirSchedTarget *t,
@@ -1308,44 +1349,15 @@ static int aegraph_optimize_region(AirFunction *f, AirAllocation *alloc,
   if (!diff) return 0;
 
   memcpy(&f->v[win_lo], ctx.out_v, ctx.nout * sizeof(AirValue));
-  if (saved > 0) {
-    unsigned old_nv = f->nv;
-    unsigned b_old_end = b->end;
-    if (win_hi < old_nv) {
-      memmove(&f->v[win_hi - saved], &f->v[win_hi],
-              (size_t)(old_nv - win_hi) * sizeof(AirValue));
-    }
-    f->nv = old_nv - saved;
-    b->end = b_old_end - saved;
-    for (unsigned gid = win_hi - saved; gid < b->end; gid++)
-      eg_remap_value_ops(f, &f->v[gid], win_lo, win_hi, saved, orig_to_out);
-    if (air_exit_has_value(b->exit))
-      b->result = eg_remap_idx(b->result, win_lo, win_hi, saved, orig_to_out);
-
-    for (unsigned k2 = block_idx + 1; k2 < f->nb; k2++) {
-      AirBlock *b2 = &f->block[k2];
-      b2->start -= saved;
-      b2->end -= saved;
-      if (air_exit_has_value(b2->exit) && b2->result >= saved)
-        b2->result -= saved;
-      for (unsigned gid = b2->start; gid < b2->end; gid++)
-        eg_shift_value_ops(f, &f->v[gid], saved);
-    }
-
-    if (alloc && alloc->last) {
-      for (unsigned gid = b_old_end; gid < old_nv; gid++) {
-        unsigned lv = alloc->last[gid];
-        alloc->last[gid - saved] = lv > saved ? (lv - saved) : 0;
-      }
-      if (old_nv > f->nv)
-        memset(&alloc->last[f->nv], 0, (old_nv - f->nv) * sizeof *alloc->last);
-    }
-  } else {
-    for (unsigned gid = win_hi; gid < b->end; gid++)
-      eg_remap_value_ops(f, &f->v[gid], win_lo, win_hi, 0, orig_to_out);
-    if (air_exit_has_value(b->exit))
-      b->result = eg_remap_idx(b->result, win_lo, win_hi, 0, orig_to_out);
+  if (saved) {
+    memmove(f->v + win_hi - saved, f->v + win_hi,
+            (size_t)(b->end - win_hi) * sizeof *f->v);
+    b->end -= saved;
   }
+  for (unsigned gid = win_hi - saved; gid < b->end; gid++)
+    eg_remap_value_ops(f, &f->v[gid], win_lo, win_hi, saved, orig_to_out);
+  if (air_exit_has_value(b->exit))
+    b->result = eg_remap_idx(b->result, win_lo, win_hi, saved, orig_to_out);
 
   *saved_out = saved;
   if (stats) {
@@ -2478,8 +2490,15 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
 
   AeGraph *eg_scratch = NULL;
   int ok = 1;
-  for (unsigned k = 0; k < f->nb && ok; k++) {
+  unsigned compacted = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *b = &f->block[k];
+    if (compacted) eg_slide_block(f, b, alloc, compacted);
+    /* Finish closing earlier gaps even when later scratch allocation fails. */
+    if (!ok) {
+      if (!compacted) break;
+      continue;
+    }
     unsigned len = b->end - b->start;
     if (len < 4) continue;
     if (stats) stats->blocks_considered++;
@@ -2532,7 +2551,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
           unsigned we = ws + win_max < reg_end ? ws + win_max : reg_end;
           unsigned saved = 0;
           if (we - ws >= 4) {
-            int eg_rc = aegraph_optimize_region(f, alloc, k,
+            int eg_rc = aegraph_optimize_region(f, k,
                                                b->start + ws, b->start + we,
                                                tgt, last_use, &eg_scratch,
                                                &saved, stats);
@@ -2540,6 +2559,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
             if (eg_rc > 0) {
               egraph_changed = 1;
               if (saved > 0) {
+                compacted += saved;
                 len -= saved;
                 reg_end -= saved;
                 compute_block_last_use(f, b, last_use);
@@ -2550,7 +2570,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
         }
         pos_in_blk = reg_end;
       }
-      if (ok && egraph_changed) {
+      if (egraph_changed) {
         if (alloc && alloc->last) air_liveness_block(f, alloc, b);
         if (len >= 4) compute_block_last_use(f, b, last_use);
       }
@@ -2671,6 +2691,11 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
     }
   }
 
+  if (compacted) {
+    f->nv -= compacted;
+    if (alloc && alloc->last)
+      memset(alloc->last + f->nv, 0, (size_t)compacted * sizeof *alloc->last);
+  }
   free(eg_scratch);
   free(in_loop);
   free(old_to_new);

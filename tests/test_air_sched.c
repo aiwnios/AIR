@@ -820,6 +820,58 @@ static void test_trap_vs_nonframe_load_ordering(void) {
   }
 }
 
+/* Several earlier rewrites leave cumulative gaps. A later PGO-cold block
+ * still needs its call callee, shared arg range and shared vargc descriptor
+ * shifted exactly once, including when alloc->last is absent. */
+static void test_egraph_slide_cold_shared_calls(void) {
+  for (int with_alloc = 0; with_alloc <= 1; with_alloc++) {
+    AirValue v[32] = {0};
+    AirBlock b[5] = {0};
+    unsigned nv = 0;
+    for (unsigned k = 0; k < 3; k++) {
+      unsigned s = nv;
+      v[nv++] = (AirValue){.op=AIR_ARG, .type=AIR_I64, .imm=0};
+      v[nv++] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=0};
+      v[nv++] = (AirValue){.op=AIR_ADD, .type=AIR_I64, .a=s, .b=s+1};
+      v[nv++] = (AirValue){.op=AIR_COPY,.type=AIR_I64, .a=s+2};
+      b[k] = (AirBlock){.start=s, .end=nv, .exit=AIR_JNZ, .result=s+3, .target=4};
+    }
+    b[3] = (AirBlock){.start=nv,.end=nv,.exit=AIR_NEXT};
+    unsigned s = nv;
+    v[nv++] = (AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=0};
+    v[nv++] = (AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=17};
+    v[nv++] = (AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=0};
+    v[nv++] = (AirValue){.op=AIR_CALL,.type=AIR_I64,.a=s,.aux=0};
+    v[nv++] = (AirValue){.op=AIR_CALL,.type=AIR_I64,.a=s,.aux=0};
+    b[4] = (AirBlock){.start=s,.end=nv,.exit=AIR_RET,.result=nv-1};
+    AirCall c = {.nargs=1,.is_vararg=1,.vararg_fixed=1,
+                 .has_vargc_val=1,.vargc_val=s+2};
+    AirCallArg arg = {.val=s+1};
+    uint8_t pf[1] = {0};
+    uint32_t counts[5] = {100,100,100,0,0};
+    AirFunction f = {.v=v,.nv=nv,.vcap=32,.block=b,.nb=5,.bcap=5,
+      .calls=&c,.ncalls=1,.callcap=1,.call_args=&arg,.ncall_args=1,
+      .call_argcap=1,.param_f64=pf,.argc=1,.block_counts=counts,.is_aot=1};
+    unsigned last[32] = {0}, oracle[32] = {0};
+    AirAllocation a = {.last=last}, ref = {.last=oracle};
+    assert(air_valid(&f));
+    for (unsigned k=0;k<f.nb;k++) air_liveness_block(&f,&a,&b[k]);
+    AirSchedStats stats;
+    assert(air_schedule(&f,with_alloc ? &a : NULL,AIR_TARGET_X64_SYSV,
+                        AIR_SCHED_MODE_EGRAPH,&stats));
+    assert(stats.egraph_nodes_saved == 9 && f.nv == nv-9);
+    assert(air_valid(&f));
+    assert(b[3].start == b[3].end && b[3].end == b[4].start);
+    assert(b[4].start == s-9 && v[b[4].result].op == AIR_CALL);
+    assert(v[b[4].result].a == b[4].start && v[b[4].result-1].a == b[4].start);
+    assert(arg.val == b[4].start+1 && c.vargc_val == b[4].start+2);
+    if (with_alloc) {
+      for (unsigned k=0;k<f.nb;k++) air_liveness_block(&f,&ref,&b[k]);
+      assert(!memcmp(last,oracle,nv * sizeof *last));
+    }
+  }
+}
+
 /* 12. Real NOP compaction across multi-block function:
  * Eliminated nodes shrink f->nv and block[0].end by exact egraph_nodes_saved,
  * shift block[1] cleanly, and leave zero AIR_NOP instructions. */
@@ -1616,6 +1668,7 @@ int main(void) {
   test_call_remap_and_gt32_args();
   test_trap_vs_nonframe_load_ordering();
   test_egraph_real_compaction_multiblock();
+  test_egraph_slide_cold_shared_calls();
   test_aux_guard_and_cyclic_acyclic_extraction();
   test_egraph_semantic_noop_check();
   test_arg_pin_and_i32_width_guard();
