@@ -1203,6 +1203,65 @@ static void fp_fdiv_pow2_shape(AirType ty, uint64_t divisor_bits, int expect_fol
 }
 
 #if defined(__linux__) && defined(__x86_64__)
+static void fp_f2i_sat_native_exec(AirTarget target, AirType src, unsigned use_avx) {
+  typedef int64_t (*F32Fn)(float);
+  typedef int64_t (*F64Fn)(double);
+  typedef int64_t (__attribute__((ms_abi)) *WinF32Fn)(float);
+  typedef int64_t (__attribute__((ms_abi)) *WinF64Fn)(double);
+  static const struct { uint64_t bits; int64_t expected; } cases[2][15] = {
+    {
+      {0x0000000000000000, 0}, {0x8000000000000000, 0}, /* signed zeros */
+      {0x0000000000000001, 0}, {0x800fffffffffffff, 0}, /* subnormals */
+      {0x0010000000000000, 0},                          /* smallest normal */
+      {0x3fefffffffffffff, 0}, {0xc009000000000000, -3},
+      {0x43dfffffffffffff, INT64_MAX - 1023},
+      {0xc3dfffffffffffff, INT64_MIN + 1024},
+      {0x43e0000000000000, INT64_MAX}, {0xc3e0000000000000, INT64_MIN},
+      {0x7ff0000000000000, INT64_MAX}, {0xfff0000000000000, INT64_MIN},
+      {0x7ff8000000001234, 0}, {0x7ff0000000000001, 0},
+    },
+    {
+      {0x00000000, 0}, {0x80000000, 0},
+      {0x00000001, 0}, {0x807fffff, 0},
+      {0x00800000, 0},
+      {0x3f7fffff, 0}, {0xc0480000, -3},
+      {0x5effffff, INT64_MAX - (INT64_C(1) << 39) + 1},
+      {0xdeffffff, INT64_MIN + (INT64_C(1) << 39)},
+      {0x5f000000, INT64_MAX}, {0xdf000000, INT64_MIN},
+      {0x7f800000, INT64_MAX}, {0xff800000, INT64_MIN},
+      {0x7fc01234, 0}, {0x7f800001, 0},
+    },
+  };
+  AirValue v[] = {{.op=AIR_ARG, .type=src, .imm=0},
+                  {.op=AIR_F2I, .type=AIR_I64, .a=0}};
+  AirBlock b[] = {BLOCK(0, 2, AIR_RET, 1, 0)};
+  uint8_t abi[] = {1};
+  AirFunction f = {.v=v, .nv=2, .block=b, .nb=1, .argc=1,
+                   .param_f64=abi, .use_avx=use_avx};
+  AirMachineCode code = {0};
+  assert(air_compile_copy(target, &f, &code));
+  void *buf = mmap(NULL, code.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  assert(buf != MAP_FAILED);
+  memcpy(buf, code.bytes, code.size);
+  assert(!mprotect(buf, code.size, PROT_READ|PROT_EXEC));
+  unsigned single = src == AIR_F32;
+  for (size_t i = 0; i < ARRAY_SIZE(cases[0]); ++i) {
+    int64_t got;
+    if (single) {
+      uint32_t bits = (uint32_t)cases[single][i].bits;
+      float value;
+      memcpy(&value, &bits, sizeof value);
+      got = target == AIR_TARGET_X64_WIN64 ? ((WinF32Fn)buf)(value) : ((F32Fn)buf)(value);
+    } else {
+      double value = bits_to_f64(cases[single][i].bits);
+      got = target == AIR_TARGET_X64_WIN64 ? ((WinF64Fn)buf)(value) : ((F64Fn)buf)(value);
+    }
+    assert(got == cases[single][i].expected);
+  }
+  assert(!munmap(buf, code.size));
+  air_machine_code_dispose(&code);
+}
+
 static void fp_fdiv_pow2_native_exec(uint64_t divisor_bits) {
   typedef double (*F64DivFn)(double);
   AirValue v[] = {
@@ -1756,5 +1815,17 @@ int main(void) {
   x64_f64_var_promotion();
 #endif
   fp_constant_folding_and_pow2_recip();
+#if defined(__linux__) && defined(__x86_64__)
+  fp_f2i_sat_native_exec(AIR_TARGET_X64_SYSV, AIR_F64, 0);
+  fp_f2i_sat_native_exec(AIR_TARGET_X64_SYSV, AIR_F32, 0);
+  fp_f2i_sat_native_exec(AIR_TARGET_X64_WIN64, AIR_F64, 0);
+  fp_f2i_sat_native_exec(AIR_TARGET_X64_WIN64, AIR_F32, 0);
+  if (__builtin_cpu_supports("avx")) {
+    fp_f2i_sat_native_exec(AIR_TARGET_X64_SYSV, AIR_F64, 1);
+    fp_f2i_sat_native_exec(AIR_TARGET_X64_SYSV, AIR_F32, 1);
+    fp_f2i_sat_native_exec(AIR_TARGET_X64_WIN64, AIR_F64, 1);
+    fp_f2i_sat_native_exec(AIR_TARGET_X64_WIN64, AIR_F32, 1);
+  }
+#endif
   puts("AIR_LOCAL_PASS");
 }

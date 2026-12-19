@@ -1482,6 +1482,22 @@ static void x64_emit_fcmp(X64Stream *s, AirCc cc, unsigned dst, unsigned a_xmm,
 static void x64_emit_f2i_sat(X64Stream *s, unsigned dst, unsigned src_xmm,
                              unsigned tmp_gpr, unsigned tmp_xmm, int is_unsigned,
                              int use_avx) {
+  unsigned fast_done = 0;
+  if (!is_unsigned) {
+    /* Normal inputs with unbiased exponent below 63 fit in signed i64.
+     * Classify from the exponent bits so the usual case avoids three FP
+     * comparisons. Keep zero/subnormals and all exceptional values on the
+     * original path, including its floating-point exception behavior. */
+    x64_movq_f2i(s, tmp_gpr, src_xmm, use_avx);
+    x64_shift_imm(s, 5 /* shr */, tmp_gpr, 52);
+    x64_alu_imm32(s, 4 /* and */, tmp_gpr, 0x7ff);
+    x64_alu_imm32(s, 5 /* sub */, tmp_gpr, 1);
+    x64_alu_imm32(s, 7 /* cmp */, tmp_gpr, 1023 + 63 - 1);
+    unsigned slow = x64_jcc_rel32(s, 0x3u /* jae */);
+    x64_cvttsd2si(s, dst, src_xmm);
+    fast_done = x64_jmp_rel32(s);
+    x64_patch_rel32(s, slow, (int32_t)(s->len - (slow + 4)));
+  }
   /* Check NaN: ucomisd src, src; jp nan */
   x64_ucomisd(s, src_xmm, src_xmm);
   unsigned jp_nan = x64_jcc_rel32(s, 0xau);
@@ -1519,6 +1535,7 @@ static void x64_emit_f2i_sat(X64Stream *s, unsigned dst, unsigned src_xmm,
     x64_patch_rel32(s, jmp_end1, (int32_t)(end_pc - (jmp_end1 + 4)));
     x64_patch_rel32(s, jmp_end2, (int32_t)(end_pc - (jmp_end2 + 4)));
     x64_patch_rel32(s, jmp_end3, (int32_t)(end_pc - (jmp_end3 + 4)));
+    x64_patch_rel32(s, fast_done, (int32_t)(end_pc - (fast_done + 4)));
   } else {
     /* < 0.0 -> 0; >= 2^64 -> UINT64_MAX; >= 2^63 -> cvttsd2si(src - 2^63) + INT64_MIN */
     x64_pd_op(s, 0x57, tmp_xmm, tmp_xmm); /* xorpd tmp, tmp (0.0) */
