@@ -703,10 +703,11 @@ unsigned air_pgo_emit_value(AirFunction *f, AirValue v) {
   return id;
 }
 
-int air_pgo_instrument_cb(AirFunction *f,
-                          unsigned (*emit_counter_ptr)(void *ctx, AirFunction *f,
-                                                       unsigned block_idx),
-                          void *ctx) {
+static int pgo_instrument_cb(AirFunction *f,
+                             unsigned (*emit_counter_ptr)(void *ctx, AirFunction *f,
+                                                          unsigned block_idx),
+                             void *ctx, AirAllocation *alloc,
+                             AirOptimizerScratch *scratch) {
   if (!f || !f->block || !f->nb || !emit_counter_ptr) return 0;
   if (!f->skip_verify && !air_valid(f)) return 0;
   if (f->nv > AIR_MAX_VALUES || f->nb > (AIR_MAX_VALUES - f->nv) / 5u)
@@ -817,6 +818,9 @@ int air_pgo_instrument_cb(AirFunction *f,
   }
 
   if (!f->skip_verify && !air_valid(&out)) goto fail;
+  /* Compute liveness on private IR. An allocation failure must not publish
+     counter operations whose map reservation is about to be dropped. */
+  if (alloc && !air_optimize_target_scratch(&out, alloc, 0, scratch)) goto fail;
 
   if (f->vcap > 0) free(f->v);
   f->v = out.v;
@@ -840,6 +844,13 @@ fail:
   free(out.call_args);
   free(remap);
   return 0;
+}
+
+int air_pgo_instrument_cb(AirFunction *f,
+                          unsigned (*emit_counter_ptr)(void *ctx, AirFunction *f,
+                                                       unsigned block_idx),
+                          void *ctx) {
+  return pgo_instrument_cb(f, emit_counter_ptr, ctx, NULL, NULL);
 }
 
 typedef struct {
@@ -888,8 +899,9 @@ void air_pgo_map_free(AirPgoMap *map) {
   memset(map, 0, sizeof *map);
 }
 
-int air_pgo_map_alloc(AirPgoMap *map, const char *name, uint32_t nb,
-                      uint64_t cfg_hash, uint32_t *base_idx_out) {
+static int pgo_map_alloc(AirPgoMap *map, const char *name, uint32_t nb,
+                         uint64_t cfg_hash, uint32_t *base_idx_out,
+                         uint32_t pending) {
   if (!map || !name || !*name || !nb || nb > AIR_MAX_BLOCKS || !base_idx_out)
     return 0;
   size_t nlen = strlen(name);
@@ -927,28 +939,52 @@ int air_pgo_map_alloc(AirPgoMap *map, const char *name, uint32_t nb,
 
   uint32_t base = map->total_counters;
   map->total_counters += nb;
+  map->pending_count += pending;
   map->fns[map->count++] = (AirPgoMapFn){
       .name = ncopy,
       .cfg_hash = cfg_hash,
       .base_idx = base,
       .nb = nb,
+      .pending = pending,
   };
   pgo_unlock(&map->lock);
   *base_idx_out = base;
   return 1;
 }
 
-static void pgo_map_rollback(AirPgoMap *map, uint32_t base_idx, uint32_t nb) {
-  if (!map) return;
+int air_pgo_map_alloc(AirPgoMap *map, const char *name, uint32_t nb,
+                      uint64_t cfg_hash, uint32_t *base_idx_out) {
+  return pgo_map_alloc(map, name, nb, cfg_hash, base_idx_out, 0);
+}
+
+static void pgo_map_finish(AirPgoMap *map, uint32_t base_idx, uint32_t nb,
+                           int publish) {
   pgo_lock(&map->lock);
-  if (map->count > 0) {
-    AirPgoMapFn *last = &map->fns[map->count - 1u];
-    if (last->base_idx == base_idx && last->nb == nb &&
-        map->total_counters >= nb) {
-      free(last->name);
-      map->count--;
-      map->total_counters -= nb;
+  /* Common case: we are still last. Other callers can reserve while hooks
+     and IR work run outside the map lock. Match the actual pending range. */
+  for (uint32_t i = map->count; i != 0; --i) {
+    AirPgoMapFn *fn = &map->fns[i - 1u];
+    if (!fn->pending || fn->base_idx != base_idx || fn->nb != nb) continue;
+    map->pending_count--;
+    if (publish) {
+      fn->pending = 0;
+    } else {
+      free(fn->name);
+      memmove(fn, fn + 1, (size_t)(map->count - i) * sizeof *fn);
+      --map->count;
+      if (base_idx + nb == map->total_counters) {
+        /* Reclaim the tail (including any earlier holes at the tail), never
+           change a remaining instruction's allocated counter index. */
+        uint32_t end = 0;
+        for (uint32_t j = 0; j < map->count; ++j) {
+          const AirPgoMapFn *kept = &map->fns[j];
+          uint32_t limit = kept->base_idx + kept->nb;
+          if (end < limit) end = limit;
+        }
+        map->total_counters = end;
+      }
     }
+    break;
   }
   pgo_unlock(&map->lock);
 }
@@ -962,7 +998,7 @@ int air_pgo_map_serialize(const AirPgoMap *map, uint8_t **buf_out,
 
   AirPgoMap *mmap = (AirPgoMap *)(uintptr_t)map;
   pgo_lock(&mmap->lock);
-  if (!map->count) {
+  if (!map->count || map->pending_count) {
     pgo_unlock(&mmap->lock);
     return 0;
   }
@@ -1093,6 +1129,10 @@ int air_pgo_map_deserialize(AirPgoMap *map, const void *image, size_t size) {
   if (p != end) goto fail;
 
   pgo_lock(&map->lock);
+  if (map->pending_count) {
+    pgo_unlock(&map->lock);
+    goto fail;
+  }
   for (uint32_t i = 0; i < map->count; i++)
     free(map->fns[i].name);
   free(map->fns);
@@ -1235,7 +1275,7 @@ int air_pgo_session_flush(AirPgoSession *sess, const char *gen_path,
   if (!sess || !gen_path || !*gen_path || !sess->counters) return 0;
 
   pgo_lock(&sess->map.lock);
-  if (!sess->map.count) {
+  if (!sess->map.count || sess->map.pending_count) {
     pgo_unlock(&sess->map.lock);
     return 0;
   }
@@ -1339,30 +1379,22 @@ int air_pgo_instrument_fn(
   uint64_t hash = has_cfg_hash ? cfg_hash : air_pgo_cfg_hash(f);
   uint32_t nb = f->nb;
   uint32_t base_idx = 0;
-  if (!air_pgo_map_alloc(map, fn_name, nb, hash, &base_idx))
-    return 0;
+  if (!pgo_map_alloc(map, fn_name, nb, hash, &base_idx, 1)) return 0;
 
   int data_idx = -1;
   if (reserve_slot && !reserve_slot(ctx, base_idx, nb, &data_idx)) {
-    pgo_map_rollback(map, base_idx, nb);
+    pgo_map_finish(map, base_idx, nb, 0);
     return 0;
   }
 
   int inst_ok = 0;
   if (emit_counter_ptr) {
-    inst_ok = air_pgo_instrument_cb(f, emit_counter_ptr, ctx);
+    inst_ok = pgo_instrument_cb(f, emit_counter_ptr, ctx, alloc, opt_scratch);
   } else if (data_idx >= 0) {
     AirPgoCounterPtrCtx pctx = {.data_idx = data_idx};
-    inst_ok = air_pgo_instrument_cb(f, air_pgo_emit_counter_ptr, &pctx);
+    inst_ok = pgo_instrument_cb(f, air_pgo_emit_counter_ptr, &pctx,
+                              alloc, opt_scratch);
   }
-  if (!inst_ok) {
-    pgo_map_rollback(map, base_idx, nb);
-    return 0;
-  }
-
-  if (alloc && !air_optimize_target_scratch(f, alloc, 0, opt_scratch)) {
-    pgo_map_rollback(map, base_idx, nb);
-    return 0;
-  }
-  return 1;
+  pgo_map_finish(map, base_idx, nb, inst_ok);
+  return inst_ok;
 }

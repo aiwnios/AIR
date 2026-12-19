@@ -210,6 +210,110 @@ static unsigned test_failing_emit_ptr(void *ctx, AirFunction *f,
   return UINT32_MAX;
 }
 
+typedef struct {
+  AirPgoSession *sess;
+  const char *path;
+  const uint8_t *old_map;
+  size_t old_map_size;
+  uint32_t displaced_base;
+  int nested_fail;
+} TestOverlap;
+
+static int test_overlap_reserve(void *ctx, uint32_t base_idx, uint32_t nb,
+                                int *data_idx_out) {
+  TestOverlap *overlap = (TestOverlap *)ctx;
+  (void)data_idx_out;
+  assert(base_idx == 1u && nb == 4u);
+  /* Force the order reserve A, publish or roll back B, then roll back A.
+     No timing or platform threading tricks are needed to exercise the
+     same map interleave seen with independent compilation workers. */
+  if (overlap->nested_fail) {
+    AirFunction nested;
+    build_branch_fn(&nested);
+    TestSlotCtx bad = {.fail_reserve = 1};
+    assert(!air_pgo_instrument_fn(&nested, &overlap->sess->map, "nested", 0, 0,
+                                  NULL, NULL, test_reserve_slot, NULL, &bad));
+    assert(overlap->sess->map.total_counters == 5u);
+    free_fn(&nested);
+  } else {
+    assert(air_pgo_map_alloc(&overlap->sess->map, "kept", 1u, 3u,
+                             &overlap->displaced_base));
+    assert(overlap->displaced_base == 5u);
+    uint8_t *buf = NULL;
+    size_t size = 0;
+    assert(!air_pgo_map_serialize(&overlap->sess->map, &buf, &size));
+    assert(!buf && !size);
+    assert(!air_pgo_map_deserialize(&overlap->sess->map, overlap->old_map,
+                                    overlap->old_map_size));
+    /* Publication cannot see the uncommitted entry. An early flush must
+       not consume the session's once-only final flush. */
+    assert(!air_pgo_session_flush(overlap->sess, overlap->path, NULL));
+  }
+  return 0;
+}
+
+static void test_pgo_map_interleaved_rollback(void) {
+  char path[256];
+#if defined(__linux__)
+  snprintf(path, sizeof path, "/tmp/test_air_pgo_rollback_%lu.aipgo",
+           (unsigned long)getpid());
+#else
+  snprintf(path, sizeof path, "test_air_pgo_rollback.aipgo");
+#endif
+  remove(path);
+  uint64_t counters[8] = {7, 37, 37, 37, 37, 11, 13, 17};
+  AirPgoSession sess;
+  air_pgo_session_init(&sess, counters, 8);
+  uint32_t base = UINT32_MAX;
+  /* Distinguish reservations by slot, not by name: both the original and
+     failed reservations deliberately share the same name and hash. */
+  assert(air_pgo_map_alloc(&sess.map, "original", 1u, 2u, &base));
+  assert(base == 0u);
+  AirFunction f;
+  build_branch_fn(&f);
+  AirValue *original = f.v;
+  unsigned old_nv = f.nv;
+  uint8_t *old_map = NULL;
+  size_t old_map_size = 0;
+  assert(air_pgo_map_serialize(&sess.map, &old_map, &old_map_size));
+  TestOverlap overlap = {.sess = &sess, .path = path, .old_map = old_map,
+                         .old_map_size = old_map_size, .nested_fail = 1};
+  assert(!air_pgo_instrument_fn(&f, &sess.map, "original", 2, 1,
+                                NULL, NULL, test_overlap_reserve, NULL, &overlap));
+  assert(sess.map.count == 1u && sess.map.total_counters == 1u);
+  overlap.nested_fail = 0;
+  assert(!air_pgo_instrument_fn(&f, &sess.map, "original", 2, 1,
+                                NULL, NULL, test_overlap_reserve, NULL, &overlap));
+  free(old_map);
+  assert(f.v == original && f.nv == old_nv && air_valid(&f));
+  assert(sess.map.count == 2u && sess.map.total_counters == 6u);
+  assert(air_pgo_map_alloc(&sess.map, "next", 2u, 5u, &base) && base == 6u);
+  assert(!air_pgo_map_alloc(&sess.map, "overflow", 1u, 6u, &base));
+
+  uint8_t *buf = NULL;
+  size_t size = 0;
+  assert(air_pgo_map_serialize(&sess.map, &buf, &size));
+  AirPgoMap loaded;
+  air_pgo_map_init(&loaded, 8);
+  assert(air_pgo_map_deserialize(&loaded, buf, size));
+  assert(loaded.count == 3u && loaded.total_counters == 8u);
+  assert(!strcmp(loaded.fns[0].name, "original") && loaded.fns[0].base_idx == 0u);
+  assert(!strcmp(loaded.fns[1].name, "kept") && loaded.fns[1].base_idx == 5u);
+  assert(!strcmp(loaded.fns[2].name, "next") && loaded.fns[2].base_idx == 6u);
+  free(buf);
+  air_pgo_map_free(&loaded);
+
+  AirPgoFlushStats stats = {0};
+  assert(air_pgo_session_flush(&sess, path, &stats));
+  assert(stats.total_fns == 3u && stats.executed_fns == 3u);
+  /* 7 + 11 + 13 + 17; the nonzero sentinel values in the hole must not
+     be read or attributed to a function. */
+  assert(stats.run_execs == 48u);
+  remove(path);
+  free_fn(&f);
+  air_pgo_session_free(&sess);
+}
+
 static void test_instrument_fn_guards_and_roundtrip(void) {
   char prof_path[256];
 #if defined(__linux__)
@@ -402,6 +506,7 @@ static void test_instrument_fn_guards_and_roundtrip(void) {
 
 int main(void) {
   test_pgo_map_serialize_roundtrip();
+  test_pgo_map_interleaved_rollback();
   test_instrument_fn_guards_and_roundtrip();
   return 0;
 }

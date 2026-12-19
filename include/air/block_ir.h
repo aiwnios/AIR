@@ -1173,22 +1173,6 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   int reload=AIR_ENABLE_FRAME_RELOAD && allow_frame_reload && air_reload_frame_enabled(f);
   int reload_extended=reload && !air_reload_may_loop(f);
   if (reload && !reload_extended) reload=air_reload_private_frame(f);
-  if (f->nv > alloc->cap) {
-    unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
-    free(alloc->last);
-    free(alloc->reg);
-    free(alloc->spill);
-    alloc->last = (unsigned *)malloc(nc * sizeof *alloc->last);
-    alloc->reg = (int *)malloc(nc * sizeof *alloc->reg);
-    alloc->spill = (int *)malloc(nc * sizeof *alloc->spill);
-    if (!alloc->last || !alloc->reg || !alloc->spill) {
-      alloc->cap = 0;
-      return 0;
-    }
-    alloc->cap = nc;
-  }
-  if (f->nv) memset(alloc->last, 0, f->nv * sizeof *alloc->last);
-
   /* Reuse the now-dead copy/virtual maps for the jump-threading work
      after all blocks are processed; keep the exit facts separate. */
   size_t prefix = (size_t)f->nv + f->nvars;
@@ -1201,6 +1185,29 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     air_optimizer_scratch_dispose(&temporary);
     return 0;
   }
+  /* Complete preflight before modifying the caller's liveness/inputs.
+     In particular PGO may be optimizing a tentative IR splice. */
+  if (f->nv > alloc->cap) {
+    unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
+    unsigned *last = (unsigned *)malloc(nc * sizeof *last);
+    int *reg = (int *)malloc(nc * sizeof *reg);
+    int *spill = (int *)malloc(nc * sizeof *spill);
+    if (!last || !reg || !spill) {
+      free(last);
+      free(reg);
+      free(spill);
+      air_optimizer_scratch_dispose(&temporary);
+      return 0;
+    }
+    free(alloc->last);
+    free(alloc->reg);
+    free(alloc->spill);
+    alloc->last = last;
+    alloc->reg = reg;
+    alloc->spill = spill;
+    alloc->cap = nc;
+  }
+  if (f->nv) memset(alloc->last, 0, f->nv * sizeof *alloc->last);
   unsigned *source=buffer->source;
   uint64_t *exit_imm=buffer->exit_imm;
   unsigned *last_set = source + f->nv;

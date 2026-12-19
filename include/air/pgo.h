@@ -140,16 +140,19 @@ typedef struct {
   uint64_t cfg_hash;
   uint32_t base_idx;
   uint32_t nb;
+  uint32_t pending; /* Internal: a function is not yet ready to publish. */
 } AirPgoMapFn;
 
-/* Thread-safe AOT function-to-counter block map with deterministic
- * little-endian AIRPGO01 serialization/deserialization. */
+/* AOT function-to-counter block map with deterministic little-endian
+ * AIRPGO01 serialization. Reserve/finalize and serialize are synchronized.
+ * Inspect fields or free/replace the map only with other users quiescent. */
 typedef struct {
   AirPgoMapFn *fns;
-  uint32_t count;
+  uint32_t count; /* Includes in-flight instrumentation reservations. */
   uint32_t cap;
-  uint32_t total_counters;
+  uint32_t total_counters; /* Index high-water mark, including holes. */
   uint32_t max_counters; /* 0 = UINT32_MAX. */
+  uint32_t pending_count;
   uint32_t lock;
 } AirPgoMap;
 
@@ -162,7 +165,9 @@ int air_pgo_map_alloc(AirPgoMap *map, const char *name, uint32_t nb,
                       uint64_t cfg_hash, uint32_t *base_idx_out);
 
 /* Encode `map` in deterministic little-endian wire format followed by a
- * 24-byte AIRPGO01 footer into a newly malloc()d buffer. Returns 1 on success. */
+ * 24-byte AIRPGO01 footer into a newly malloc()d buffer. Returns 1 on success.
+ * Returns 0 (retry after instrumentation completes) while a reservation is
+ * in flight, so an incomplete training map cannot be published. */
 int air_pgo_map_serialize(const AirPgoMap *map, uint8_t **buf_out,
                           size_t *size_out);
 
@@ -172,7 +177,8 @@ int air_pgo_map_append_file(const AirPgoMap *map, const char *path,
                             size_t *bytes_written_out);
 
 /* Decode an AIRPGO01 block-map trailer from the tail of `image[0..size)`,
- * replacing `map->fns` on success and leaving `map` unchanged on failure. */
+ * replacing `map->fns` on success and leaving `map` unchanged on failure.
+ * Replace only when no code or worker is using the previous mapping. */
 int air_pgo_map_deserialize(AirPgoMap *map, const void *image, size_t size);
 
 typedef struct {
@@ -236,7 +242,8 @@ int air_pgo_session_attach(AirPgoSession *sess, AirFunction *f,
 void air_pgo_session_use_stats(const AirPgoSession *sess, AirPgoUseStats *out);
 
 /* Idempotently aggregate `sess->counters` using `sess->map` and merge-save to
- * `gen_path`. Returns 1 on merge-save success, 0 on skip/already-flushed/error. */
+ * `gen_path`. Returns 1 on merge-save success, 0 on skip/already-flushed/error.
+ * A flush attempted while reservations are in flight can be retried later. */
 int air_pgo_session_flush(AirPgoSession *sess, const char *gen_path,
                           AirPgoFlushStats *stats_out);
 
@@ -252,7 +259,8 @@ unsigned air_pgo_emit_counter_ptr(void *ctx, AirFunction *f,
                                   unsigned block_idx);
 
 /* Backend slot-reservation hook invoked by air_pgo_instrument_fn() after
- * allocating [base_idx, base_idx + nblocks) in `map`. */
+ * reserving [base_idx, base_idx + nblocks) in `map`. The caller owns any
+ * side effects of the hook; do not use that counter range on failure. */
 typedef int (*AirPgoReserveSlotFn)(void *ctx, uint32_t base_idx,
                                    uint32_t nblocks, int *data_idx_out);
 
@@ -265,7 +273,12 @@ typedef int (*AirPgoReserveSlotFn)(void *ctx, uint32_t base_idx,
  *      air_pgo_emit_counter_ptr(&slot_ctx) when `emit_counter_ptr` is NULL).
  *   5. Recomputes liveness (`alloc->last[]`) via air_optimize_target_scratch()
  *      when `alloc` is non-NULL.
- * Rolls back the reserved `map` entry and returns 0 on guard/callback/OOM failure. */
+ * Publishes the reservation only after the IR and liveness are ready. On
+ * guard/callback/OOM failure the IR and allocation are unchanged (optimizer
+ * scratch is workspace and may grow). The pending map
+ * entry is removed, without moving any other counter range. A failed interior
+ * range leaves a hole until all higher ranges are removed. Hooks may reserve
+ * other counters, but must not replace or free this map. */
 int air_pgo_instrument_fn(
     AirFunction *f, AirPgoMap *map, const char *fn_name,
     uint64_t cfg_hash, int has_cfg_hash,
