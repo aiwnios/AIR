@@ -50,6 +50,7 @@ typedef struct {
   uint8_t arg_live_reg[32];
   uint8_t arg_live_fp[32];
   uint8_t arg_home_slot[32];
+  unsigned homed_fpr_args[4]; /* incoming f0/f2/f4/f6 argument ordinals plus one */
 } S390xLayout;
 
 enum {
@@ -444,6 +445,7 @@ static void s390x_prologue(S390xLayout *l) {
       src_reg = l->t0;
     }
     unsigned slot = l->arg_live_mask ? (unsigned)l->arg_home_slot[i] : i;
+    if (a.fp) l->homed_fpr_args[a.reg / 2] = i + 1;
     s390x_stack(l, 0, src_reg, l->args + slot * 8, a.fp);
   }
 }
@@ -906,7 +908,7 @@ static int s390x_direct_value(S390xLayout *l, unsigned id) {
   case AIR_ARG:
     if (v->imm < 32 && (l->arg_live_mask & (1u << v->imm))) {
       if (l->arg_live_fp[v->imm])
-        s390x_bitcast_f2i(s, dst, l->arg_live_reg[v->imm], 0);
+        s390x_bitcast_f2i(s, dst, l->arg_live_reg[v->imm], v->type == AIR_F32);
       else
         s390x_mov(s, dst, l->arg_live_reg[v->imm]);
       break;
@@ -1007,8 +1009,17 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
   case AIR_ARG: {
     unsigned slot = (unsigned)v->imm;
     if (l->arg_live_mask) slot = (unsigned)l->arg_home_slot[slot];
-    s390x_stack(l, 1, x, l->args + slot * 8, 0);
-    if (v->type == AIR_F32) s390x_ext(s, x, x, 4, 0);
+    unsigned off = l->args + slot * 8;
+    if (v->type == AIR_F32) {
+      /* Short floats occupy the high FPR word, but are right-justified
+       * in incoming stack argument slots. Both homes preserve ABI bits. */
+      unsigned lane = 4;
+      for (unsigned j = 0; j < 4; j++)
+        if (l->homed_fpr_args[j] == v->imm + 1) { lane = 0; break; }
+      s390x_mem(s, 1, x, l->sp, (int64_t)off + lane, 4, 0, 0, l->tmp);
+    } else {
+      s390x_stack(l, 1, x, off, 0);
+    }
     break;
   }
   case AIR_VGET:
@@ -1084,8 +1095,8 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     s390x_rre(s, single ? 0xb309u : 0xb319u, fa, fzero);
     s390x_brc(s, 13u, 0); /* <= 0 or NaN (CC=0,1,3 -> mask 8|4|1 = 13) -> patch below */
     unsigned le_br = s->len - 4;
-    /* Load 2^63 into fzero (0x4f000000 for f32, 0x43e0000000000000 for f64). */
-    s390x_imm(s, l->tmp, single ? 0x4f000000ULL : 0x43e0000000000000ULL);
+    /* Load 2^63 into fzero (binary32 or binary64 encoding). */
+    s390x_imm(s, l->tmp, single ? 0x5f000000ULL : 0x43e0000000000000ULL);
     s390x_bitcast_i2f(s, fzero, l->tmp, single, l->tmp);
     s390x_rre(s, single ? 0xb309u : 0xb319u, fa, fzero);
     unsigned lt_br = s->len;

@@ -742,7 +742,7 @@ static void test_raw_asm_and_pins(void) {
 }
 #endif
 
-static void test_memops_encoding_and_qemu(void) {
+static void test_scalar_encoding_and_qemu(void) {
   AirCompileError err = {0};
   uint8_t pf2[2] = {0, 0};
   uint8_t pf1[1] = {0};
@@ -853,6 +853,34 @@ static void test_memops_encoding_and_qemu(void) {
   assert(find_bytes(mc_cmp128.bytes, mc_cmp128.size, clc128_hdr, 2));
   assert(mc_cmp128.size < 120);
 
+  /* Keep the F32 ABI cases distinct from the conversion threshold. */
+  AirValue cast_f32[] = {
+    {.op = AIR_ARG, .type = AIR_F32, .imm = 0},
+    {.op = AIR_F2U, .type = AIR_U64, .a = 0},
+  };
+  AirBlock cast_f32_b[] = {{.start = 0, .end = 2, .result = 1, .exit = AIR_RET}};
+  uint8_t float_args[5] = {1, 1, 1, 1, 1};
+  AirFunction fcast = {AIR_LITERAL(cast_f32, cast_f32_b), .param_f64 = float_args, .argc = 1};
+  AirMachineCode mc_f32 = {0}, mc_f32_homed = {0}, mc_f32_stack = {0}, mc_f32_bits = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fcast, &mc_f32, NULL, &err));
+  fcast.is_vararg = 1; /* Force the incoming FPR to be saved to a home. */
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fcast, &mc_f32_homed, NULL, &err));
+  fcast.is_vararg = 0;
+  fcast.argc = 5; /* The fifth short float arrives right-justified on the stack. */
+  cast_f32[0].imm = 4;
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fcast, &mc_f32_stack, NULL, &err));
+
+  AirValue cast_bits[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},
+    {.op = AIR_BITCAST_I2F, .type = AIR_F32, .a = 0},
+    {.op = AIR_F2U, .type = AIR_U64, .a = 1},
+  };
+  AirBlock cast_bits_b[] = {{.start = 0, .end = 3, .result = 2, .exit = AIR_RET}};
+  AirFunction fbits = {AIR_LITERAL(cast_bits, cast_bits_b), .param_f64 = pf1, .argc = 1};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &fbits, &mc_f32_bits, NULL, &err));
+  const uint8_t f32_split[] = {0x5f, 0x00, 0x00, 0x00}; /* 2^63 as binary32 */
+  assert(find_bytes(mc_f32_bits.bytes, mc_f32_bits.size, f32_split, sizeof f32_split));
+
 #if defined(__linux__)
   const char *qemu = NULL;
   if (access("/usr/sbin/qemu-s390x", X_OK) == 0) qemu = "/usr/sbin/qemu-s390x";
@@ -879,6 +907,10 @@ static void test_memops_encoding_and_qemu(void) {
     write_s_hex_bytes(fs, "jit_fill1", mc_fill1.bytes, mc_fill1.size);
     write_s_hex_bytes(fs, "jit_cmp37", mc_cmp37.bytes, mc_cmp37.size);
     write_s_hex_bytes(fs, "jit_cmp128", mc_cmp128.bytes, mc_cmp128.size);
+    write_s_hex_bytes(fs, "jit_f32", mc_f32.bytes, mc_f32.size);
+    write_s_hex_bytes(fs, "jit_f32_homed", mc_f32_homed.bytes, mc_f32_homed.size);
+    write_s_hex_bytes(fs, "jit_f32_stack", mc_f32_stack.bytes, mc_f32_stack.size);
+    write_s_hex_bytes(fs, "jit_f32_bits", mc_f32_bits.bytes, mc_f32_bits.size);
     fclose(fs);
 
     /* Freestanding s390x C driver compiled with clang --target=s390x-linux-gnu
@@ -895,6 +927,10 @@ static void test_memops_encoding_and_qemu(void) {
             "extern int64_t jit_fill1(void *dst);\n"
             "extern int64_t jit_cmp37(const void *a, const void *b);\n"
             "extern int64_t jit_cmp128(const void *a, const void *b);\n"
+            "extern uint64_t jit_f32(float);\n"
+            "extern uint64_t jit_f32_homed(float, ...);\n"
+            "extern uint64_t jit_f32_stack(float, float, float, float, float);\n"
+            "extern uint64_t jit_f32_bits(uint64_t);\n"
             "static void sys_exit(int code) {\n"
             "  register long r1 __asm__(\"r1\") = 1;\n"
             "  register long r2 __asm__(\"r2\") = code;\n"
@@ -958,6 +994,20 @@ static void test_memops_encoding_and_qemu(void) {
             "  b[127] = (uint8_t)(a[127] ^ 0x80); if (jit_cmp128(a, b) != 1) sys_exit(65);\n"
             "  b[127] = a[127];\n"
             "  if (jit_cmp128(a, b) != 0) sys_exit(66);\n"
+            "  /* 9. Use ordinary in-range C casts as the binary32 oracle. */\n"
+            "  static const volatile float in[]={0.0f,1.875f,0x1.fffffep30f,0x1p31f,\n"
+            "    0x1.000002p31f,0x1p62f,0x1.fffffep62f,0x1p63f,0x1.000002p63f,0x1.fffffep63f};\n"
+            "  for (unsigned i=0; i<sizeof in/sizeof in[0]; i++) {\n"
+            "    union { float f; uint32_t bits; } x={.f=in[i]};\n"
+            "    uint64_t want=(uint64_t)x.f;\n"
+            "    if (jit_f32(x.f)!=want) sys_exit(70);\n"
+            "    if (jit_f32_homed(x.f)!=want) sys_exit(71);\n"
+            "    if (jit_f32_stack(7.0f,8.0f,9.0f,10.0f,x.f)!=want) sys_exit(72);\n"
+            "    if (jit_f32_bits(x.bits)!=want) sys_exit(73);\n"
+            "  }\n"
+            "  /* AIR defines saturation and NaN results beyond the C cast domain. */\n"
+            "  if (jit_f32(-1.0f) || jit_f32(__builtin_nanf(\"\")) ||\n"
+            "      jit_f32(0x1p64f)!=UINT64_MAX || jit_f32(__builtin_inff())!=UINT64_MAX) sys_exit(74);\n"
             "  sys_exit(0);\n"
             "}\n");
     fclose(fc);
@@ -974,7 +1024,7 @@ static void test_memops_encoding_and_qemu(void) {
     int status = system(cmd);
     assert(WIFEXITED(status));
     int rc = WEXITSTATUS(status);
-    printf("live qemu-s390x MVC/XC/MVI/CLC memops returned %d (expected 0)\n", rc);
+    printf("live qemu-s390x small memory operations and F32 casts returned %d (expected 0)\n", rc);
     assert(rc == 0);
 
     remove(spath);
@@ -994,11 +1044,15 @@ static void test_memops_encoding_and_qemu(void) {
   air_machine_code_dispose(&mc_fill1);
   air_machine_code_dispose(&mc_cmp37);
   air_machine_code_dispose(&mc_cmp128);
+  air_machine_code_dispose(&mc_f32);
+  air_machine_code_dispose(&mc_f32_homed);
+  air_machine_code_dispose(&mc_f32_stack);
+  air_machine_code_dispose(&mc_f32_bits);
 }
 
 int main(void) {
   test_codegen_and_encoding();
-  test_memops_encoding_and_qemu();
+  test_scalar_encoding_and_qemu();
 #if defined(__linux__)
   test_live_qemu_execution();
   test_raw_asm_and_pins();
