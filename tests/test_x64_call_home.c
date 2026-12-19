@@ -44,8 +44,75 @@ static unsigned calls;
 static uint64_t callback(void) { assert(calls < 2); return replies[calls++]; }
 static uint64_t __attribute__((ms_abi)) callback_ms(void) { return callback(); }
 
+/* A late ARG still denotes the entry value. Test CL overwritten by a
+ * variable shift, and XMM0 overwritten by a call returning a double. */
+static double number(void) { return 6.25; }
+static double __attribute__((ms_abi)) number_ms(void) { return 6.25; }
+
+enum LateCase { LATE_SHIFT, LATE_FLOAT, ENTRY_BACKEDGE };
+static void late_arguments(AirTarget abi, enum LateCase kind) {
+  char text[1024];
+  int ms = abi == AIR_TARGET_X64_WIN64;
+  if (kind == LATE_FLOAT) {
+    snprintf(text,sizeof text,
+      "air 3\nfn f f64 f64 u64\nslot f64\ncall 0 0 0 0 0 0 0 -1 0 0\n"
+      "block 0\n0 = arg u64 0 0 0 0 1\n1 = call f64 0 0 0 0 0\n"
+      "2 = vset f64 1 0 0 0 0\nnext\nblock 1\n"
+      "3 = arg f64 0 0 0 0 0\n4 = vget f64 0 0 0 0 0\n"
+      "5 = fadd f64 3 4 0 0 0\nret 5\n");
+  } else if (kind == ENTRY_BACKEDGE) {
+    snprintf(text,sizeof text,
+      "air 3\nfn f u64 u64 u64 u64 u64\nslot u64\nblock 0\n"
+      "0 = arg u64 0 0 0 0 %d\n1 = arg u64 0 0 0 0 1\n"
+      "2 = load u64 1 0 0 8 0\n3 = imm u64 0 0 0 0 1\n"
+      "4 = add u64 2 3 0 0 0\n5 = store u64 1 4 0 8 0\n"
+      "6 = imm u64 0 0 0 0 3\n7 = shl u64 6 4 0 0 0\n"
+      "8 = add u64 7 0 0 0 0\n9 = vset u64 8 0 0 0 0\n"
+      "10 = zero u64 2 0 0 0 0\njnz 10 0\nblock 1\n"
+      "11 = vget u64 0 0 0 0 0\nret 11\n", ms ? 0 : 3);
+  } else {
+    snprintf(text,sizeof text,
+      "air 3\nfn f u64 u64 u64 u64 u64\nslot u64\n"
+      "block 0\n0 = arg u64 0 0 0 0 1\n1 = arg u64 0 0 0 0 2\n"
+      "2 = shl u64 0 1 0 0 0\n3 = vset u64 2 0 0 0 0\nnext\nblock 1\n"
+      "4 = arg u64 0 0 0 0 %d\n5 = vget u64 0 0 0 0 0\n"
+      "6 = add u64 4 5 0 0 0\nret 6\n", ms ? 0 : 3);
+  }
+  AirTextProgram *p = air_text_parse(text,strlen(text),NULL);
+  AirMachineCode code = {0};
+  assert(p && air_compile(abi,air_text_function(p),&code));
+  void *mem = mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(mem != MAP_FAILED);
+  memcpy(mem,code.bytes,code.size);
+  assert(mprotect(mem,code.size,PROT_READ|PROT_EXEC) == 0);
+  if (kind == LATE_FLOAT) {
+    double (*fn)(double,uintptr_t) = mem;
+    double (__attribute__((ms_abi)) *volatile win)(double,uintptr_t) = mem;
+    for (int j = -5; j < 5; j++) {
+      double arg = j + 0.125;
+      assert((ms ? win(arg,(uintptr_t)number_ms) : fn(arg,(uintptr_t)number)) == arg+6.25);
+    }
+  } else {
+    uint64_t (*fn)(uint64_t,uint64_t,uint64_t,uint64_t) = mem;
+    uint64_t (__attribute__((ms_abi)) *volatile win)(uint64_t,uint64_t,uint64_t,uint64_t) = mem;
+    if (kind == ENTRY_BACKEDGE) {
+      uint64_t count = 0;
+      uint64_t got = ms ? win(101,(uintptr_t)&count,0,179) : fn(101,(uintptr_t)&count,0,179);
+      assert(count == 2 && got == (ms ? 101u : 179u) + 12);
+    } else for (unsigned j = 0; j < 64; j++)
+      assert((ms ? win(101,3,j,179) : fn(101,3,j,179)) ==
+             (UINT64_C(3) << j) + (ms ? 101u : 179u));
+  }
+  assert(munmap(mem,code.size) == 0);
+  air_machine_code_dispose(&code);
+  air_text_free(p);
+}
+
 int main(void) {
   for (int abi = AIR_TARGET_X64_SYSV; abi <= AIR_TARGET_X64_WIN64; abi++) {
+    late_arguments((AirTarget)abi,LATE_SHIFT);
+    late_arguments((AirTarget)abi,LATE_FLOAT);
+    late_arguments((AirTarget)abi,ENTRY_BACKEDGE);
     for (int overwrite = 0; overwrite <= 1; overwrite++) {
       AirMachineCode short_code = compile(abi, 0, overwrite);
       /* Exercise the bounded forward scan and the reverse scan, including
