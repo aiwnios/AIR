@@ -399,6 +399,22 @@ static inline void x64_load_i8_idx(X64Stream *s, unsigned dst, unsigned base, un
   x64_put(s, 0xbe0f, 2);
   x64_mem_idx(s, dst, base, idx);
 }
+/* MOV r/m, imm. An index of -1 selects base+disp, including the special
+ * rsp/r12 and rbp/r13 cases handled by x64_mem_disp. For a qword the caller
+ * must prove that sign extending imm32 reproduces all 64 stored bits. */
+static inline void x64_store_mem_imm(X64Stream *s, unsigned base, int idx,
+                                     unsigned scale, int32_t disp, int width, uint64_t imm) {
+  if (base >= 16 || idx < -1 || idx >= 16 || idx == 4 || scale > 3 ||
+      (width != 1 && width != 2 && width != 4 && width != 8)) {
+    s->failed = 1; return;
+  }
+  if (width == 2) x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, width == 8, 0, idx < 0 ? 0u : (unsigned)idx, base);
+  x64_put(s, width == 1 ? 0xc6 : 0xc7, 1);
+  if (idx < 0) x64_mem_disp(s, 0, base, disp);
+  else x64_mem_scaled_disp(s, 0, base, (unsigned)idx, scale, disp);
+  x64_put(s, imm, width < 4 ? (unsigned)width : 4u);
+}
 static inline void x64_store_mem(X64Stream *s, unsigned base, int32_t disp,
                                  unsigned src, int width) {
   if (src >= 16 || base >= 16) { s->failed = 1; return; }

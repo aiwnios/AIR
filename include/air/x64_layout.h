@@ -1342,6 +1342,23 @@ static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
   return scratch;
 }
 
+/* The store consumes only its declared width. Do not truncate a wide
+ * constant to the sign-extended imm32 of MOVQ. Retain the smaller
+ * XOR-zero/register-store sequence for zero dwords and qwords. */
+static void x64_store_integer_value(X64Stream *s, const AirFunction *f, const AirAllocation *a,
+                                    const X64Layout *L, unsigned id, unsigned base, int idx,
+                                    unsigned scale, int32_t disp, int width) {
+  const AirValue *v = &f->v[id];
+  if (v->op == AIR_IMM && (width <= 2 || v->imm != 0) &&
+      (width != 8 || v->imm == (uint64_t)(int64_t)(int32_t)v->imm)) {
+    x64_store_mem_imm(s, base, idx, scale, disp, width, v->imm);
+  } else {
+    unsigned src = x64_read_gpr(s, f, a, L, id, L->tmp0);
+    if (idx < 0) x64_store_mem(s, base, disp, src, width);
+    else x64_store_scaled_disp(s, base, (unsigned)idx, scale, src, width, disp);
+  }
+}
+
 /* Read the select arms after CMP. In particular, zero must use MOV,
  * since the ordinary zero-idiom XOR would overwrite the comparison flags. */
 static unsigned x64_read_select_arm(X64Stream *s, const AirFunction *f,
@@ -2598,8 +2615,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned base = literal && base_end == s->len && base_literal == bits ?
               L->tmp1 : x64_read_gpr(s, f, a, L, d.base, L->tmp1);
           unsigned idx = x64_read_gpr(s, f, a, L, d.index, L->tmp2);
-          unsigned val = x64_read_gpr(s, f, a, L, v->b, L->tmp0);
-          x64_store_scaled_disp(s, base, idx, d.scale, val, width, disp);
+          x64_store_integer_value(s, f, a, L, v->b, base, (int)idx, d.scale, disp, width);
           base_end = literal ? s->len : UINT_MAX;
           base_literal = bits;
           break;
@@ -2611,8 +2627,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             unsigned val = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
             x64_scalar_store(s, 5 /* rbp */, (int32_t)fdisp, val, f->v[v->b].type == AIR_F32);
           } else {
-            unsigned val = x64_read_gpr(s, f, a, L, v->b, L->tmp0);
-            x64_store_mem(s, 5 /* rbp */, (int32_t)fdisp, val, width);
+            x64_store_integer_value(s, f, a, L, v->b, 5 /* rbp */, -1, 0, (int32_t)fdisp, width);
           }
         } else {
           unsigned addr = L->tmp1;
@@ -2629,8 +2644,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             unsigned val = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
             x64_scalar_store(s, addr, disp, val, f->v[v->b].type == AIR_F32);
           } else {
-            unsigned val = x64_read_gpr(s, f, a, L, v->b, L->tmp0);
-            x64_store_mem(s, addr, disp, val, width);
+            x64_store_integer_value(s, f, a, L, v->b, addr, -1, 0, disp, width);
           }
         }
         break;
