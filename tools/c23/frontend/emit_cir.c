@@ -56,6 +56,7 @@ static CV caddr(CL *,const Expr *);
 static void cinit(CL *,Type *,CV,const Expr *);
 static void cdecl(CL *,const Stmt *);
 static void cstmt(CL *,const Stmt *);
+static bool cunroll_eligible(const Stmt *);
 static CB cuser(CL *,const char *,int,SrcLoc);
 
 static const char *linkname(const Var *v){return v->asm_name?v->asm_name:v->name;}
@@ -748,8 +749,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
         ft->old_style?fe_default_arg_type(p->type):p->type);
     CL c={.m=m,.fn=v,.inline_budget=512,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
       .u8=fe_integer(8,true,1),.ptr=pointer,.boolean=fe_basic(TY_BOOL,1),.sint=fe_integer(32,false,3)};
-    unsigned unroll_scan=4096;
-    c.unroll_budget=m->unroll_loops&&cunroll_normal_function(v->body,&unroll_scan)?96:0;
+    c.unroll_budget=m->unroll_loops&&cunroll_eligible(v->body)?96:0;
     c.peel_budget=m->peel_loops?64:0;
     c.trace_budget=m->trace_tails?24:0;
     c.f=cir_function(m,linkname(v),cir_type(ft->base),params,n,v->internal,ft->vararg);

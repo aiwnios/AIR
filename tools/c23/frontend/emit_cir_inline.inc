@@ -525,12 +525,23 @@ static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
   CInlineReturn result={cblock(c),0,ft->base,call->type};
   if(result.type->kind!=TY_VOID)result.slot=ctmp(c,call->type,call->loc);
   const CInlineReturn *outer=c->inline_return;
-  unsigned unroll=c->unroll_budget,peel=c->peel_budget,trace=c->trace_budget;
+  unsigned peel=c->peel_budget,trace=c->trace_budget;
+  /* The caller's scan saw the call, not this body. Share its remaining
+     unroll budget across eligible copies, including nested calls. Only
+     restore a budget suspended for a body that failed the scan. */
+  unsigned suspended=0;
+  if(c->unroll_budget&&!cunroll_eligible(p->fn->body)){
+    suspended=c->unroll_budget;
+    c->unroll_budget=0;
+  }
   c->inline_return=&result;
-  c->unroll_budget=c->peel_budget=c->trace_budget=0;
+  /* Peeling can duplicate calls. Tracing duplicates the return path,
+     which here writes a result slot and jumps to an inline join. */
+  c->peel_budget=c->trace_budget=0;
   cstmt(c,p->fn->body);
   c->inline_return=outer;
-  c->unroll_budget=unroll;c->peel_budget=peel;c->trace_budget=trace;
+  if(suspended)c->unroll_budget=suspended;
+  c->peel_budget=peel;c->trace_budget=trace;
   if(result.slot){
     /* A non-void inline body must end in an explicit value return. */
     if(!c->ended)fe_error(call->loc,"internal: inline value body falls through");

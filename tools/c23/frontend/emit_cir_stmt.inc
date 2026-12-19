@@ -285,6 +285,10 @@ static bool cunroll_normal_function(const Stmt *s,unsigned *budget){
   }
   return true;
 }
+static bool cunroll_eligible(const Stmt *body){
+  unsigned scan=4096;
+  return cunroll_normal_function(body,&scan);
+}
 /* Only straight-line typed word expressions. Normal memory accesses keep
    their C evaluation order and exact execution count. Do not copy calls,
    special memory operations, address escapes, declarations, or control flow. */

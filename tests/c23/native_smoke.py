@@ -352,8 +352,23 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
         reset = unroll_cir("-O2","-funroll-loops","-fno-unroll-loops")
         def body(cir, name):
             return cir.split("function @" + name + "(",1)[1].split("\n}",1)[0]
-        for name in ("exact","descending_exact","indexed","near_upper","near_lower"):
+        for name in ("exact","descending_exact","indexed","near_upper","near_lower","copied","pinned"):
             assert "branch " in body(normal,name) and "branch " not in body(expanded,name), name
+        for cir in (normal,expanded):
+            assert "@pinned" in body(cir,"keep_call")
+            for name in ("copied","shared","live"):
+                assert "call " not in body(cir,name), name
+        assert body(expanded,"copied").count("ptradd ") == 4
+        # Only one indexed expansion fits across nested calls, a sibling
+        # and the caller. The small final loop still fits the remainder.
+        assert body(normal,"shared").count("branch ") == 5
+        assert body(expanded,"shared").count("branch ") == 3
+        assert body(expanded,"shared").count("ptradd ") == 7
+        # The early return keeps its loop. Only the nested tail call expands.
+        assert body(expanded,"live").count("ptradd ") == 5
+        assert body(expanded,"blocked").count("branch ") == 1
+        assert body(expanded,"resume").count("branch ") == 1
+        assert body(expanded,"resume").count("ptradd ") == 5
         for name in ("escape","dynamic","volatile_loop","atomic_loop","side_exit","calls_loop",
                      "asm_loop","returns_twice","cleanup_loop","overflow_shape","too_big"):
             assert "branch " in body(expanded,name), name

@@ -57,7 +57,8 @@ Optimization policy in the public driver:
 - These shared passes are not enabled by default at `-O0`, `-Og`, `-Os` or
   `-Oz`. `-funroll-loops` explicitly enables bounded exact-trip scalar
   specialization at `-O2`/`-O3`; `-fno-unroll-loops` cancels it. The small
-  unroller specializes 2–4 exact iterations and refuses unsupported control
+  unroller shares the caller's budget with eligible structured inline
+  bodies. It specializes 2–4 exact iterations and refuses unsupported control
   flow, frame observers, and memory semantics it cannot prove. It is **not**
   enabled by default and is not a general GCC unroll implementation.
 

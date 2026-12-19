@@ -93,7 +93,64 @@ int too_big(void){
   for(int i=0;i<5;++i) x+=i;
   return x;
 }
+#define FORCE static inline __attribute__((always_inline))
+FORCE int add_four(const int *p,int x){
+  for(int i=0;i<4;i++) x+=p[i];
+  return x;
+}
+int copied(const int *p,int x){return add_four(p,x);}
+FORCE int twice(const int *p,int x){
+  x=add_four(p,x);
+  return add_four(p,x);
+}
+int shared(const int *p,int x){
+  x=twice(p,x);
+  x=add_four(p,x);
+  for(int i=0;i<4;i++) x+=p[i];
+  for(int i=0;i<2;i++) x=x+i;
+  return x;
+}
+static __attribute__((noinline)) int pinned(const int *p,int x){
+  for(int i=0;i<4;i++) x+=p[i];
+  return x;
+}
+int keep_call(const int *p,int x){return pinned(p,x);}
+FORCE int until(const int *p,int stop){
+  int x=0;
+  for(int i=0;i<4;i++){
+    if(i==stop)return x;
+    x+=p[i];
+  }
+  return add_four(p,x);
+}
+int live(const int *p,int n){
+  int x=0;
+  for(int i=0;i<n;++i){
+    if(i==1)continue;
+    x+=until(p,i);
+    if(i==4)break;
+    x+=i;
+  }
+  return x;
+}
+/* Exercise the nonlocal-call name filter on each side of an inline site. */
+static __attribute__((noinline)) int setjmp_marker(int x){return x+1;}
+FORCE int guarded(const int *p,int x){
+  x=setjmp_marker(x);
+  return add_four(p,x);
+}
+int resume(const int *p,int x){
+  x=guarded(p,x);
+  return add_four(p,x);
+}
+int blocked(const int *p,int x){
+  x=setjmp_marker(x);
+  return add_four(p,x);
+}
 int main(void){
+  const int p[]={1,2,3,4};
+  if(copied(p,5)!=15||shared(p,5)!=46||keep_call(p,5)!=15||
+     live(p,7)!=34||resume(p,5)!=26||blocked(p,5)!=16)return 1;
   const unsigned arr[]={9,4,7,3};
   int e=0;for(int k=1;k<5;k++)e=e*9+k;
   int descending=e;for(int k=5;k>=2;--k)descending=descending*3+k;
