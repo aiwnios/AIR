@@ -2690,11 +2690,23 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           addr = L->tmp2;
         }
         unsigned val = x64_read_gpr(s, f, a, L, v->b, L->tmp1);
-        unsigned sc1 = (addr == L->tmp1) ? L->tmp2 : L->tmp1;
-        unsigned sc2 = (sc1 == L->tmp1) ? L->tmp2 : L->tmp1;
-        if (sc1 == 0 || sc1 == addr) sc1 = L->tmp1;
-        if (sc2 == 0 || sc2 == addr || sc2 == sc1) sc2 = L->tmp2;
-        /* Ensure sc1 != val when op >= 2? x64_atomic_rmw copies val -> sc2 first */
+        /* The locked cmpxchg loop keeps the expected value in rax, so the
+         * address and both scratch registers must be nonzero and mutually
+         * distinct. A spilled address lands in tmp2, which previously
+         * collided with the value scratch and clobbered the address before
+         * the loop even loaded it. The result register is never a scratch
+         * and is dead until the final store, so it can hold the address. */
+        if (rmw_op >= 2 && addr == L->tmp2 && dst != 0) {
+          x64_mov(s, dst, addr);
+          addr = dst;
+        }
+        unsigned sc1 = 0, sc2 = 0;
+        unsigned picks[4] = {L->tmp1, L->tmp2, dst, val};
+        for (unsigned j = 0; j < 3; ++j)
+          if (picks[j] && picks[j] != addr) { sc1 = picks[j]; break; }
+        for (unsigned j = 0; j < 4; ++j)
+          if (picks[j] && picks[j] != addr && picks[j] != sc1) { sc2 = picks[j]; break; }
+        if (!sc1 || !sc2) { s->failed = 1; break; }
         x64_atomic_rmw(s, dst, addr, val, sc1, sc2, rmw_op, width);
         if (width < 8) {
           if (is_signed) x64_sext(s, dst, dst, width);

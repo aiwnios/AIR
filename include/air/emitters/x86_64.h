@@ -683,6 +683,11 @@ static inline void x64_atomic_rmw(X64Stream *s, unsigned dst, unsigned addr,
   } else {
     unsigned logic = width == 1 ? (op == 2 ? 0x20u : op == 3 ? 0x08u : 0x30u)
                                 : (op == 2 ? 0x21u : op == 3 ? 0x09u : 0x31u);
+    if (addr == 0 || scratch1 == 0 || scratch2 == 0 || scratch1 == addr ||
+        scratch2 == addr || scratch1 == scratch2) {
+      s->failed = 1;
+      return;
+    }
     x64_mov(s, scratch2, val);
     if (addr == 0) {
       /* move addr out of rax? caller guarantees addr != 0 when op >= 2 */
