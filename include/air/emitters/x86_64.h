@@ -284,6 +284,46 @@ static inline void x64_ctz(X64Stream *s, unsigned dst, unsigned src,
   x64_imm(s, zero_count, width * 8); /* a nonzero MOV, not a flags write */
   x64_cmovcc(s, 4 /* Z */, dst, zero_count);
 }
+static inline void x64_tzcnt(X64Stream *s,unsigned dst,unsigned src,unsigned bytes){
+  if(bytes==2)x64_put(s,0x66,1);
+  x64_put(s,0xf3,1);
+  x64_put_rex_opt(s,bytes==8,dst,0,src);
+  x64_put(s,0xbc0f,2);
+  x64_put(s,x64_modrm(dst,src),1);
+  if(bytes==2){ /* 16-bit writes do not clear the high bits of the GPR. */
+    x64_put(s,x64_rex(dst,dst),1);
+    x64_put(s,0xb70f,2);
+    x64_put(s,x64_modrm(dst,dst),1);
+  }
+}
+static inline void x64_bmi(X64Stream *s,unsigned dst,unsigned data,unsigned ctl,unsigned mode){
+  unsigned op=air_x64_bmi_operation(mode),bytes=air_x64_bmi_width(mode);
+  /* VEX.LZ.0F38, register operands only. PDEP/PEXT place data in
+     inverted vvvv and the mask in ModRM.r/m, unlike BEXTR/BZHI. */
+  unsigned select=op==AIR_BMI_PDEP||op==AIR_BMI_PEXT;
+  unsigned v=select?data:ctl,rm=select?ctl:data;
+  unsigned pp=op==AIR_BMI_PDEP?3u:op==AIR_BMI_PEXT?2u:0u; /* F2 or F3 */
+  x64_put(s,0xc4,1);
+  x64_put(s,(dst<8?0x80u:0u)|0x40u|(rm<8?0x20u:0u)|2u,1);
+  x64_put(s,(bytes==8?0x80u:0u)|((~v&15u)<<3)|pp,1);
+  x64_put(s,op==AIR_BMI_BEXTR?0xf7u:0xf5u,1);
+  x64_put(s,x64_modrm(dst,rm),1);
+}
+static inline void x64_bsr(X64Stream *s, unsigned dst, unsigned src,int wide) {
+  x64_put_rex_opt(s, wide, dst, 0, src);
+  x64_put(s, 0xbd0f, 2);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
+static inline void x64_crc32(X64Stream *s,unsigned dst,unsigned src,unsigned bytes){
+  /* CRC32C: the 16-bit source selects 66, the 64-bit source selects REX.W.
+     Byte source GPRs 4..7 are SPL/BPL/SIL/DIL, never AH/CH/DH/BH. */
+  if(bytes==2)x64_put(s,0x66,1);
+  x64_put(s,0xf2,1);
+  unsigned rex=x64_rex_w(bytes==8,dst,0,src);
+  if(rex!=0x40||(bytes==1&&src>=4))x64_put(s,rex,1);
+  x64_put(s,bytes==1?0xf0380f:0xf1380f,3);
+  x64_put(s,x64_modrm(dst,src),1);
+}
 static inline void x64_sext(X64Stream *s, unsigned dst, unsigned src, int width) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
   if (width == 1) {
@@ -647,6 +687,17 @@ static inline void x64_atomic_bit(X64Stream *s, unsigned dst, unsigned addr,
   x64_put(s, op2, 1);
   x64_mem_disp(s, bit, addr, 0);
   x64_setcc(s, 0x2, dst); /* setc + movzx */
+}
+
+/* With a memory operand this XCHG is implicitly locked. */
+static inline void x64_atomic_exchange(X64Stream *s,unsigned addr,unsigned src,int width) {
+  if(addr>=16||src>=16||addr==src){s->failed=1;return;}
+  if(width==2)x64_put(s,0x66,1);
+  /* A REX byte selects SPL/BPL/SIL/DIL rather than AH/CH/DH/BH. */
+  if(width==1 && src>=4 && src<8 && addr<8)x64_put(s,0x40,1);
+  else x64_put_rex_opt(s,width==8,src,0,addr);
+  x64_put(s,width==1?0x86:0x87,1);
+  x64_mem_disp(s,src,addr,0);
 }
 
 /* Atomic RMW (0=ADD,1=SUB,2=AND,3=OR,4=XOR) of width 1/2/4/8.

@@ -5,6 +5,9 @@
 #include "bit_intrinsics.h"
 #include "overflow_builtin.h"
 #include "memory_builtin.h"
+#include "string_builtin.h"
+#include "atomic_builtin.h"
+#include "x64_builtin.h"
 #include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -62,6 +65,10 @@ typedef struct PackEntry {
   unsigned value;
   struct PackEntry *next;
 } PackEntry;
+typedef struct X64OptionEntry {
+  unsigned char isa;
+  struct X64OptionEntry *next;
+} X64OptionEntry;
 #define NBUCKET 8191
 enum { MACRO_FILTER_BITS = 16384 };
 typedef struct {
@@ -76,6 +83,7 @@ typedef struct {
   Strs once, poisoned;
   SavedMacro *saved;
   PackEntry *packs;
+  X64OptionEntry *x64_options;
   const char *active_key;
   const char *physical_path, *timestamp;
   Macro *timestamp_macro, *date_macro, *time_macro;
@@ -84,7 +92,8 @@ typedef struct {
   unsigned counter, depth, prescan_depth;
   const char *byte_spellings[256];
   enum { TEST_NONE, TEST_IF, TEST_EMBED } testing;
-  bool invalid_if, system_header;
+  bool invalid_if, system_header, primary_source;
+  unsigned char x64_isa;
   const char *include_path;
   int include_dir;
   const char *base;
@@ -532,6 +541,65 @@ static unsigned alignment(Tok t) {
       return i ? 1u << (i - 1) : 0;
   fe_error(t.loc, "invalid #pragma pack alignment: %s", s);
 }
+static void from_string(PP *,const char *);
+/* Track actual ISA permissions separately from predefines: a command-line
+ * macro alone must never turn on an instruction on a baseline function. */
+static const struct {const char *name,*macro;unsigned bit;} x64_options[]={
+  {"crc32","__CRC32__",FE_X64_CRC32},{"bmi","__BMI__",FE_X64_BMI},{"bmi2","__BMI2__",FE_X64_BMI2},
+};
+static void set_x64_isa(PP *p,unsigned isa) {
+  unsigned changed=p->x64_isa^isa;p->x64_isa=(unsigned char)isa;
+  for(size_t i=0;i<sizeof x64_options/sizeof *x64_options;i++){
+    unsigned bit=x64_options[i].bit;
+    if(!(changed&bit))continue;
+    const char *name=x64_options[i].macro;
+    if(isa&bit)from_string(p,join(name," 1"));
+    else {Macro **entry=findslot(p,name);if(*entry)*entry=(*entry)->next;}
+  }
+}
+/* Apply only a completely recognized option list; never enable a subset of
+ * a target string that names additional unimplemented features. */
+static bool x64_option_list(unsigned *isa,const char *s){
+  for(;;){
+    const char *end=strchr(s,',');
+    size_t n=end?(size_t)(end-s):strlen(s);
+    bool disable=n>3&&!strncmp(s,"no-",3);
+    if(disable){s+=3;n-=3;}
+    unsigned bit=0;
+    for(size_t i=0;i<sizeof x64_options/sizeof *x64_options;i++){
+      const char *name=x64_options[i].name;
+      if(strlen(name)==n&&!strncmp(s,name,n)){bit=x64_options[i].bit;break;}
+    }
+    if(!bit)return false;
+    *isa=disable?*isa&~bit:*isa|bit;
+    if(!end)return true;
+    s=end+1;
+  }
+}
+static bool x64_pragma(PP *p,Tok *v,size_t n,SrcLoc loc) {
+  if(p->opt->assembler_cpp||p->testing||n<2||!fe_eq(v[0],"GCC"))return false;
+  bool push=fe_eq(v[1],"push_options"),pop=fe_eq(v[1],"pop_options");
+  bool reset=fe_eq(v[1],"reset_options");
+  if(push||pop||reset){
+    if(n!=2)fe_error(loc,"unexpected arguments to #pragma GCC %s",v[1].text);
+    if(push){
+      X64OptionEntry *save=fe_alloc(sizeof(*save));
+      *save=(X64OptionEntry){.isa=p->x64_isa,.next=p->x64_options};p->x64_options=save;
+    }else if(pop){
+      if(!p->x64_options)fe_warn(loc,"#pragma GCC pop_options has no matching push_options");
+      else {set_x64_isa(p,p->x64_options->isa);p->x64_options=p->x64_options->next;}
+    }else set_x64_isa(p,p->opt->x64_isa);
+    return reset;
+  }
+  if(n<5||!fe_eq(v[1],"target")||!fe_eq(v[2],"(")||!fe_eq(v[n-1],")"))return false;
+  unsigned isa=p->x64_isa;
+  for(size_t i=3;i<n-1;i+=2){
+    if(v[i].kind!=T_STRING||!x64_option_list(&isa,destring(v[i])))return false;
+    if(i+1==n-1){set_x64_isa(p,isa);return true;}
+    if(!fe_eq(v[i+1],","))return false;
+  }
+  return false;
+}
 static void pragma(PP *p, Tok *v, size_t n, SrcLoc loc) {
   if (!n)
     return;
@@ -697,29 +765,40 @@ static unsigned feature(PP *p, Tok op, Seq a) {
   if (fe_eq(op, "__has_builtin")) {
     if (gnu)
       return 0;
-    if (fe_bit_intrinsic(t.text, NULL, NULL) || fe_overflow_builtin(t.text) || fe_memory_builtin(t.text))
+    if(fe_eq(t,"__builtin_ia32_movntdq"))return !p->opt->no_sse;
+    if(fe_x64_crc32(t.text))return (p->x64_isa&FE_X64_CRC32)!=0;
+    unsigned bmi=fe_x64_bmi(t.text);
+    if(bmi)return (p->x64_isa&(air_x64_bmi_operation(bmi)<=AIR_BMI_BEXTR?FE_X64_BMI:FE_X64_BMI2))!=0;
+    if(fe_x64_counter(t.text)||fe_x64_rotate(t.text)||fe_x64_flags(t.text)||fe_x64_carry(t.text))return 1;
+    if (fe_bit_intrinsic(t.text, NULL, NULL) || fe_overflow_builtin(t.text) ||
+        fe_memory_builtin(t.text) || fe_string_builtin(t.text) || fe_gnu_atomic_fetch(t.text,NULL) ||
+        fe_sync_builtin(t.text))
       return 1;
     const char *names[] = {"__builtin_offsetof",
                            "__builtin_types_compatible_p",
                            "__builtin_has_attribute",
                            "__builtin_choose_expr",
                            "__builtin_expect",
-                           "__builtin_alloca",
+                           "__builtin_expect_with_probability",
+                           "__builtin_alloca", "__builtin_setjmp", "__builtin_longjmp",
                            "__builtin_frame_address",
-                           "__builtin_prefetch",
+                           "__builtin_prefetch", "__builtin_ia32_pause",
                            "__builtin_return_address",
                            "__builtin_extract_return_addr",
                            "__builtin_constant_p",
                            "__builtin_object_size",
-                           "__builtin_clear_padding", "__builtin_malloc",
+                           "__builtin_clear_padding", "__builtin___clear_cache", "__builtin_malloc",
                            "__builtin_printf",
                            "__builtin_FILE", "__builtin_FILE_NAME", "__builtin_FUNCTION",
                            "__builtin_LINE", "__builtin_COLUMN",
-                           "__atomic_fetch_add", "__atomic_fetch_sub", "__atomic_fetch_and",
-                           "__atomic_fetch_or", "__atomic_fetch_xor",
                            "__atomic_load_n", "__atomic_store_n", "__atomic_exchange_n",
                            "__atomic_compare_exchange_n",
-                           "__builtin_inff", "__builtin_nanf", "__builtin_isnan", "__builtin_signbit",
+                           "__atomic_load", "__atomic_store", "__atomic_exchange",
+                           "__atomic_compare_exchange",
+                           "__atomic_always_lock_free", "__atomic_is_lock_free",
+                           "__atomic_test_and_set", "__atomic_clear",
+                           "__atomic_thread_fence", "__atomic_signal_fence",
+                           "__builtin_inff", "__builtin_nanf", "__builtin_isnan", "__builtin_isfinite", "__builtin_signbit",
                            "__builtin_crealf", "__builtin_creal", "__builtin_creall",
                            "__builtin_cimagf", "__builtin_cimag", "__builtin_cimagl",
                            "__builtin_unreachable",
@@ -921,6 +1000,16 @@ static Tok printable_pragma(PP *p, Tok at, Tok *v, size_t n, unsigned depth) {
   return synth(at, T_PRAGMA, plain(v, n));
 }
 
+static Tok handle_pragma(PP *p,Tok at,Tok *v,size_t n,unsigned depth) {
+  if(n==2&&fe_eq(v[0],"GCC")&&fe_eq(v[1],"system_header")){
+    if(!p->primary_source)p->system_header=true;
+    return printable_pragma(p,at,v,n,depth);
+  }
+  bool target=x64_pragma(p,v,n,at.loc);
+  if(target&&p->opt->parse_target_pragmas)return synth(at,T_X64_TARGET_PRAGMA,"GCC target option");
+  if(!target)pragma(p,v,n,at.loc);
+  return printable_pragma(p,at,v,n,depth);
+}
 static void warn_expansion_to_defined(PP *p, Tok t) {
   const FeOptions *o = p->opt;
   /* Replacement tokens are marked even when a paste formed the operator.
@@ -949,6 +1038,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
     if (n->t.kind != T_IDENT) {
       n->source_token = false;
       n->t.pack = p->pack;
+      n->t.x64_isa=p->x64_isa;
       n->next = NULL;
       if (out.last) out.last->next = n;
       else out.first = n;
@@ -1031,9 +1121,8 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       size_t k = 0;
       while (k < v.len && v.data[k].kind != T_NL && v.data[k].kind != T_EOF)
         k++;
-      pragma(p, v.data, k, t.loc);
-      Tok printed = printable_pragma(p, t, v.data, k, depth);
-      if (printed.kind == T_PRAGMA) put(p, &out, &printed, NULL);
+      Tok printed = handle_pragma(p,t,v.data,k,depth);
+      if(printed.kind==T_PRAGMA||printed.kind==T_X64_TARGET_PRAGMA)put(p,&out,&printed,NULL);
       free(v.data);
       n = rest->next;
       continue;
@@ -1108,6 +1197,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
     if (!m || has(n->hide, t.text) ||
         (m->fn && (!rest || !fe_eq(rest->t, "(")))) {
       n->t.pack = p->pack;
+      n->t.x64_isa=p->x64_isa;
       n->next = NULL;
       if (out.last) out.last->next = n;
       else out.first = n;
@@ -1124,6 +1214,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       t = synth(t, T_STRING, m == p->timestamp_macro ? source_timestamp(p)
                             : m == p->date_macro ? p->date_text : p->time_text);
       t.pack = p->pack;
+      t.x64_isa=p->x64_isa;
       put(p, &out, &t, n->hide);
       n = rest;
       continue;
@@ -1199,6 +1290,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       PToken *next = v->next;
       if (v->t.kind != T_EOF) {
         v->t.expansion_line=el;v->t.expansion_column=ec;
+        v->t.system_header=t.system_header;
         v->t.spaced |= space;
         space = false;
         v->hide = combine(v->hide, h);
@@ -1369,12 +1461,12 @@ static bool file_exists(const char *s) {
   return !stat(s, &st) && S_ISREG(st.st_mode);
 }
 static const char *resolve(PP *p, const char *from, const char *name,
-                           bool angle, int skip, int *found) {
+                           bool angle, bool next, int skip, int *found) {
   if (name[0] == '/') {
     *found = -1;
     return file_exists(name) ? name : NULL;
   }
-  if (!angle && skip < 0) {
+  if (!angle && !next) {
     const char *slash = strrchr(from, '/');
     const char *s =
         slash ? join(fe_copy(from, (size_t)(slash - from) + 1), name) : name;
@@ -1383,12 +1475,15 @@ static const char *resolve(PP *p, const char *from, const char *name,
       return s;
     }
   }
-  for (size_t i = (size_t)(skip + 1);
-       i < p->opt->include_dirs.len + p->opt->system_dirs.len; ++i) {
-    const char *dir =
-        i < p->opt->include_dirs.len
-            ? p->opt->include_dirs.data[i]
-            : p->opt->system_dirs.data[i - p->opt->include_dirs.len];
+  const size_t quote = p->opt->quote_dirs.len;
+  const size_t ordinary = quote + p->opt->include_dirs.len;
+  /* include_next resumes the chain that supplied the parent, including quote
+     directories if it came from one. Bracketed first lookups start at -I. */
+  for (size_t i = next ? (size_t)(skip + 1) : angle ? quote : 0;
+       i < ordinary + p->opt->system_dirs.len; ++i) {
+    const char *dir = i < quote ? p->opt->quote_dirs.data[i]
+                   : i < ordinary ? p->opt->include_dirs.data[i - quote]
+                   : p->opt->system_dirs.data[i - ordinary];
     const char *s = join(join(dir, "/"), name);
     if (file_exists(s)) {
       *found = (int)i;
@@ -2073,7 +2168,7 @@ static unsigned probe_header(PP *p, Tok op, Seq args, unsigned depth) {
   if (!isembed) {
     int found = -1;
     return resolve(p, p->include_path, name, angle,
-                   fe_eq(op, "__has_include_next") ? p->include_dir : -1,
+                   fe_eq(op, "__has_include_next"), p->include_dir,
                    &found) != NULL;
   }
   EmbedArgs r = embed_args(p, v, true);
@@ -2257,7 +2352,7 @@ static Guard *guarded(PP *p, const char *key) {
   return g;
 }
 static void process(PP *p, const char *path, const char *input, int idir,
-                    Tokens *out) {
+                    Tokens *out, bool primary, bool inherit_system) {
   const char *key = file_key(path);
   if (contains(&p->once, key))
     return;
@@ -2276,10 +2371,12 @@ static void process(PP *p, const char *path, const char *input, int idir,
   size_t first_output = out->len;
   p->active_key = key;
   const char *parent_path = p->physical_path, *parent_timestamp = p->timestamp;
-  bool parent_system_header = p->system_header;
+  bool parent_system_header = p->system_header, parent_primary = p->primary_source;
+  p->primary_source = primary;
   p->physical_path = path;
   p->timestamp = NULL;
-  p->system_header = idir >= 0 && (size_t)idir >= p->opt->include_dirs.len;
+  p->system_header = inherit_system || (idir >= 0 && (size_t)idir >=
+      p->opt->quote_dirs.len + p->opt->include_dirs.len);
   Tokens lex = fe_lex_source(path,input ? input : fe_read(path),p->opt->assembler_cpp,p->opt->keep_comments);
   if (!g) {
     unsigned k = hashname(key);
@@ -2310,6 +2407,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
     Tok *d = lex.data + start;
     for (size_t j = 0; j < n; ++j) {
       d[j].loc.path = logical;
+      d[j].system_header = p->system_header;
       d[j].loc.line = (unsigned)((int64_t)d[j].loc.line + delta);
     }
     if (i < lex.len && lex.data[i].kind == T_NL) {
@@ -2476,7 +2574,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
       const char *file =
           isembed ? resource(p, path, name, angle)
                   : resolve(p, path, name, angle,
-                            fe_eq(op, "include_next") ? idir : -1, &found);
+                            fe_eq(op, "include_next"), idir, &found);
       if (isembed) {
         if(!embed_extension){
           if(!p->opt->c23&&p->opt->pedantic_errors)
@@ -2503,14 +2601,13 @@ static void process(PP *p, const char *path, const char *input, int idir,
           fe_error(op.loc, "cannot find %s", name);
         const char *fk = file_key(file);
         if (!contains(&p->once, fk))
-          process(p, file, NULL, found, out);
+          process(p, file, NULL, found, out, false, p->system_header);
         if (fe_eq(op, "import") && !contains(&p->once, fk))
           fe_strpush(&p->once, fk);
       }
     } else if (fe_eq(op, "pragma")) {
-      pragma(p, d, n, op.loc);
-      Tok printed = printable_pragma(p, op, d, n, 0);
-      if (printed.kind == T_PRAGMA) fe_push(out, printed);
+      Tok printed = handle_pragma(p,op,d,n,0);
+      if(printed.kind==T_PRAGMA||printed.kind==T_X64_TARGET_PRAGMA)fe_push(out,printed);
     } else if (fe_eq(op, "error"))
       fe_error(op.loc, "#error %s", plain(d, n));
     else if (fe_eq(op, "warning"))
@@ -2558,6 +2655,10 @@ static void process(PP *p, const char *path, const char *input, int idir,
         }
         *w = 0;
         logical = decoded;
+        /* Preexpanded C starts with a GNU marker naming the original
+         * primary input. A #line cannot rename that persistent identity. */
+        if(marker&&primary&&physical==1&&!name->next&&p->opt->preprocessed_linemarkers)
+          p->opt->diagnostic_main_file=decoded;
         if (!marker && name->next)
           fe_error(name->next->t.loc, "extra tokens after #line filename");
         if (marker) {
@@ -2598,6 +2699,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
   p->physical_path = parent_path;
   p->timestamp = parent_timestamp;
   p->system_header = parent_system_header;
+  p->primary_source = parent_primary;
   p->depth--;
 }
 static void from_string(PP *p, const char *s) {
@@ -2664,6 +2766,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   PP *p = fe_alloc(sizeof *p);
   p->opt = options;
   p->base = path;
+  options->diagnostic_main_file=path;
   Tokens out = {0};
   static const char *const pre[] = {"__STDC__ 1",
                                     "__STDC_EMBED_NOT_FOUND__ 0",
@@ -2694,38 +2797,26 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
                                     "__FLT_RADIX__ 2",
                                     "__FLT_MANT_DIG__ 24",
                                     "__DBL_MANT_DIG__ 53",
-                                    "__LDBL_MANT_DIG__ 64",
                                     "__FLT_DIG__ 6",
                                     "__DBL_DIG__ 15",
-                                    "__LDBL_DIG__ 18",
                                     "__FLT_MIN_EXP__ (-125)",
                                     "__DBL_MIN_EXP__ (-1021)",
-                                    "__LDBL_MIN_EXP__ (-16381)",
                                     "__FLT_MAX_EXP__ 128",
                                     "__DBL_MAX_EXP__ 1024",
-                                    "__LDBL_MAX_EXP__ 16384",
                                     "__FLT_MIN_10_EXP__ (-37)",
                                     "__DBL_MIN_10_EXP__ (-307)",
-                                    "__LDBL_MIN_10_EXP__ (-4931)",
                                     "__FLT_MAX_10_EXP__ 38",
                                     "__DBL_MAX_10_EXP__ 308",
-                                    "__LDBL_MAX_10_EXP__ 4932",
                                     "__FLT_MIN__ 0x1p-126F",
                                     "__DBL_MIN__ 0x1p-1022",
-                                    "__LDBL_MIN__ 0x1p-16382L",
                                     "__FLT_MAX__ 0x1.fffffep127F",
                                     "__DBL_MAX__ 0x1.fffffffffffffp1023",
-                                    "__LDBL_MAX__ 0xf.fffffffffffffffp16380L",
                                     "__FLT_EPSILON__ 0x1p-23F",
                                     "__DBL_EPSILON__ 0x1p-52",
-                                    "__LDBL_EPSILON__ 0x1p-63L",
                                     "__FLT_TRUE_MIN__ 0x1p-149F",
                                     "__DBL_TRUE_MIN__ 0x1p-1074",
-                                    "__LDBL_TRUE_MIN__ 0x1p-16445L",
-                                    "__DECIMAL_DIG__ 21",
                                     "__FLT_DECIMAL_DIG__ 9",
                                     "__DBL_DECIMAL_DIG__ 17",
-                                    "__LDBL_DECIMAL_DIG__ 21",
                                     "__FLT_EVAL_METHOD__ 0",
                                     "__FLT_NORM_MAX__ __FLT_MAX__",
                                     "__FLT_HAS_DENORM__ 1",
@@ -2733,6 +2824,9 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
                                     "__DBL_HAS_DENORM__ 1",
                                     "__LDBL_NORM_MAX__ __LDBL_MAX__",
                                     "__LDBL_HAS_DENORM__ 1",
+                                    "__LDBL_DENORM_MIN__ __LDBL_TRUE_MIN__",
+                                    "__LDBL_HAS_INFINITY__ 1",
+                                    "__LDBL_HAS_QUIET_NAN__ 1",
                                     /* Storage formats, not the Annex F execution contract. */
                                     "__FLT_IS_IEC_60559__ 1",
                                     "__DBL_IS_IEC_60559__ 1",
@@ -2745,6 +2839,11 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
                                     "__UINT16_TYPE__ unsigned short",
                                     "__INT32_TYPE__ int",
                                     "__UINT32_TYPE__ unsigned int",
+                                    "__INT32_MAX__ 2147483647",
+                                    "__UINT32_MAX__ 4294967295U",
+#ifdef __ELF__
+                                    "__ELF__ 1",
+#endif
 
                                     "__WINT_TYPE__ unsigned int",
                                     "__CHAR16_TYPE__ unsigned short",
@@ -2761,19 +2860,40 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
                                     NULL};
   for (size_t i = 0; pre[i]; ++i)
     from_string(p, pre[i]);
+  static const char *const ldbl[][2]={
+    {"__LDBL_MANT_DIG__ 64","__LDBL_MANT_DIG__ 53"},
+    {"__LDBL_DIG__ 18","__LDBL_DIG__ 15"},
+    {"__LDBL_MIN_EXP__ (-16381)","__LDBL_MIN_EXP__ (-1021)"},
+    {"__LDBL_MAX_EXP__ 16384","__LDBL_MAX_EXP__ 1024"},
+    {"__LDBL_MIN_10_EXP__ (-4931)","__LDBL_MIN_10_EXP__ (-307)"},
+    {"__LDBL_MAX_10_EXP__ 4932","__LDBL_MAX_10_EXP__ 308"},
+    {"__LDBL_MIN__ 0x1p-16382L","__LDBL_MIN__ 0x1p-1022L"},
+    {"__LDBL_MAX__ 0xf.fffffffffffffffp16380L","__LDBL_MAX__ 0x1.fffffffffffffp1023L"},
+    {"__LDBL_EPSILON__ 0x1p-63L","__LDBL_EPSILON__ 0x1p-52L"},
+    {"__LDBL_TRUE_MIN__ 0x1p-16445L","__LDBL_TRUE_MIN__ 0x1p-1074L"},
+    {"__LDBL_DECIMAL_DIG__ 21","__LDBL_DECIMAL_DIG__ 17"},
+    {"__DECIMAL_DIG__ 21","__DECIMAL_DIG__ 17"},
+  };
+  for(size_t j=0;j<sizeof ldbl/sizeof *ldbl;j++)
+    from_string(p,ldbl[j][options->long_double_64]);
+  if(options->long_double_64)from_string(p,"__LONG_DOUBLE_64__ 1");
+  from_string(p,options->long_double_64?"__SIZEOF_LONG_DOUBLE__ 8":
+                options->assembler_i386?"__SIZEOF_LONG_DOUBLE__ 12":"__SIZEOF_LONG_DOUBLE__ 16");
   if(options->assembler_i386){
     static const char *const ilp32[]={
       "__i386__ 1","__i386 1","__ILP32__ 1","_ILP32 1",
       "__SIZEOF_POINTER__ 4","__SIZEOF_LONG__ 4","__LONG_WIDTH__ 32",
       "__LONG_MAX__ 2147483647L","__SIZE_MAX__ 4294967295U",
       "__INT64_TYPE__ long long int","__UINT64_TYPE__ long long unsigned int",
+      "__INT64_MAX__ 9223372036854775807LL","__UINT64_MAX__ 18446744073709551615ULL",
+      "__INT_FAST64_TYPE__ __INT64_TYPE__","__UINT_FAST64_TYPE__ __UINT64_TYPE__",
       "__INTMAX_TYPE__ long long int","__UINTMAX_TYPE__ long long unsigned int",
       "__INTPTR_TYPE__ int","__UINTPTR_TYPE__ unsigned int",
       "__PTRDIFF_TYPE__ int","__PTRDIFF_MAX__ 2147483647","__PTRDIFF_WIDTH__ 32",
       "__SIZE_TYPE__ unsigned int","__SIZE_WIDTH__ 32","__SIZEOF_SIZE_T__ 4",
       "__SIZEOF_PTRDIFF_T__ 4","__INTPTR_WIDTH__ 32",
       "__INTPTR_MAX__ 2147483647","__UINTPTR_MAX__ 4294967295U",
-      "__SIZEOF_LONG_DOUBLE__ 12","__FLT_EVAL_METHOD__ 2",NULL};
+      "__FLT_EVAL_METHOD__ 2",NULL};
     for(size_t j=0;ilp32[j];j++)from_string(p,ilp32[j]);
     if(options->gnu)from_string(p,"i386 1");
     if(options->assembler_tune_i386)from_string(p,"__tune_i386__ 1");
@@ -2785,6 +2905,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
                                     "__x86_64 1",
                                     "__amd64 1",
                                     "__GCC_ASM_FLAG_OUTPUTS__ 1",
+                                    "__SEG_FS 1", "__SEG_GS 1",
 #elif defined(__aarch64__)
                                     "__aarch64__ 1",
 #endif
@@ -2798,6 +2919,12 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
                                     "__LONG_MAX__ 9223372036854775807L",
                                     "__INT64_TYPE__ long int",
                                     "__UINT64_TYPE__ long unsigned int",
+                                    "__INT64_MAX__ 9223372036854775807L",
+                                    "__UINT64_MAX__ 18446744073709551615UL",
+                                    "__INT_FAST64_TYPE__ __INT64_TYPE__",
+                                    "__UINT_FAST64_TYPE__ __UINT64_TYPE__",
+                                    "__INTPTR_MAX__ __INT64_MAX__",
+                                    "__UINTPTR_MAX__ __UINT64_MAX__",
                                     "__PTRDIFF_TYPE__ long int",
                                     "__SIZE_TYPE__ long unsigned int",
                                     "__INTPTR_TYPE__ long int",
@@ -2809,6 +2936,54 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
 #endif
       NULL};
     for(size_t j=0;native_abi[j];j++)from_string(p,native_abi[j]);
+#if defined(__x86_64__) && defined(__LP64__)
+    /* GCC-compatible x86-64 LP64 stdint implementation types. */
+    static const char *const native_int_subtypes[]={
+      "__INT8_MAX__ 127",
+      "__UINT8_MAX__ 255",
+      "__INT16_MAX__ 32767",
+      "__UINT16_MAX__ 65535",
+      "__INT_LEAST8_TYPE__ __INT8_TYPE__",
+      "__INT_LEAST8_MAX__ __INT8_MAX__",
+      "__UINT_LEAST8_TYPE__ __UINT8_TYPE__",
+      "__UINT_LEAST8_MAX__ __UINT8_MAX__",
+      "__INT_LEAST8_WIDTH__ 8",
+      "__INT_LEAST16_TYPE__ __INT16_TYPE__",
+      "__INT_LEAST16_MAX__ __INT16_MAX__",
+      "__UINT_LEAST16_TYPE__ __UINT16_TYPE__",
+      "__UINT_LEAST16_MAX__ __UINT16_MAX__",
+      "__INT_LEAST16_WIDTH__ 16",
+      "__INT_LEAST32_TYPE__ __INT32_TYPE__",
+      "__INT_LEAST32_MAX__ __INT32_MAX__",
+      "__UINT_LEAST32_TYPE__ __UINT32_TYPE__",
+      "__UINT_LEAST32_MAX__ __UINT32_MAX__",
+      "__INT_LEAST32_WIDTH__ 32",
+      "__INT_LEAST64_TYPE__ __INT64_TYPE__",
+      "__INT_LEAST64_MAX__ __INT64_MAX__",
+      "__UINT_LEAST64_TYPE__ __UINT64_TYPE__",
+      "__UINT_LEAST64_MAX__ __UINT64_MAX__",
+      "__INT_LEAST64_WIDTH__ 64",
+      "__INT_FAST8_TYPE__ __INT8_TYPE__",
+      "__INT_FAST8_MAX__ __INT8_MAX__",
+      "__UINT_FAST8_TYPE__ __UINT8_TYPE__",
+      "__UINT_FAST8_MAX__ __UINT8_MAX__",
+      "__INT_FAST8_WIDTH__ 8",
+      "__INT_FAST16_TYPE__ __INT64_TYPE__",
+      "__INT_FAST16_MAX__ __INT64_MAX__",
+      "__UINT_FAST16_TYPE__ __UINT64_TYPE__",
+      "__UINT_FAST16_MAX__ __UINT64_MAX__",
+      "__INT_FAST16_WIDTH__ 64",
+      "__INT_FAST32_TYPE__ __INT64_TYPE__",
+      "__INT_FAST32_MAX__ __INT64_MAX__",
+      "__UINT_FAST32_TYPE__ __UINT64_TYPE__",
+      "__UINT_FAST32_MAX__ __UINT64_MAX__",
+      "__INT_FAST32_WIDTH__ 64",
+      "__INT_FAST64_MAX__ __INT64_MAX__",
+      "__UINT_FAST64_MAX__ __UINT64_MAX__",
+      "__INT_FAST64_WIDTH__ 64",
+      NULL};
+    for(size_t j=0;native_int_subtypes[j];j++)from_string(p,native_int_subtypes[j]);
+#endif
   }
   if (options->c23) {
     from_string(p, "__STDC_VERSION__ 202311L");
@@ -2864,6 +3039,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   p->time_macro = *findslot(p, "__TIME__");
   from_string(p, "__TIMESTAMP__");
   p->timestamp_macro = *findslot(p, "__TIMESTAMP__");
+  set_x64_isa(p,options->x64_isa);
   /* Target predefines come before the user's interleaved -D/-U list. */
   for (size_t pass = 0; pass < 2; ++pass) {
     Strs *ops = pass ? &options->cli_macros : &options->defines;
@@ -2887,12 +3063,12 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   for (size_t i = 0; i < options->forced_includes.len; ++i) {
     const char *s = options->forced_includes.data[i];
     int found = -1;
-    const char *f = file_exists(s) ? s : resolve(p, path, s, false, -1, &found);
+    const char *f = file_exists(s) ? s : resolve(p, path, s, false, false, -1, &found);
     if (!f)
       fe_error((SrcLoc){path, 1, 1}, "cannot find forced include %s", s);
-    process(p, f, fe_read(f), found, &out);
+    process(p, f, fe_read(f), found, &out, false, false);
   }
-  process(p, path, input, -1, &out);
+  process(p, path, input, -1, &out, true, false);
   while (p->free_blocks) {
     TokenBlock *next = p->free_blocks->next;
     free(p->free_blocks);

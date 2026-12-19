@@ -27,6 +27,17 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].x64_tls_gd &&
       (target!=AIR_TARGET_X64_SYSV || !relocs))
     return air_compile_fail(error,"ELF TLS access requires relocatable x86-64 SysV output",0);
+  if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64)
+    for (unsigned i=0;i<f->nv;++i) {
+      if (f->v[i].op==AIR_X64_SEG_LOAD || f->v[i].op==AIR_X64_SEG_STORE)
+        return air_compile_fail(error,"explicit segment access requires x86-64",(unsigned)f->v[i].line);
+      if (f->v[i].op==AIR_X64_ATOMIC_EXCHANGE)
+        return air_compile_fail(error,"x64 atomic exchange requires x86-64",(unsigned)f->v[i].line);
+      if (f->v[i].op==AIR_X64_ATOMIC_LOAD)
+        return air_compile_fail(error,"x64 atomic load requires x86-64",(unsigned)f->v[i].line);
+      if (f->v[i].op>=AIR_X64_V128_CMP && f->v[i].op<=AIR_X64_V128_MOVNTDQ)
+        return air_compile_fail(error,"x64 SSE2 vector operation requires x86-64",(unsigned)f->v[i].line);
+    }
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
 #if AIR_EXPERIMENTAL_E2K_PACKED

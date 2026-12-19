@@ -11,7 +11,7 @@
 typedef unsigned CirId;
 typedef enum { CIR_VOID, CIR_INT, CIR_FLOAT, CIR_PTR, CIR_AGG } CirKind;
 enum { CIR_ABI_X87=3, CIR_ABI_COMPLEX_X87=7, CIR_ABI_SSE128=16 }; /* whole-object classes */
-enum { CIR_UNSIGNED=1, CIR_VOLATILE=2, CIR_ATOMIC=4, CIR_BOOL=8, CIR_BY_MEMORY=16 };
+enum { CIR_UNSIGNED=1, CIR_VOLATILE=2, CIR_ATOMIC=4, CIR_BOOL=8, CIR_BY_MEMORY=16, CIR_SEG_FS=32, CIR_SEG_GS=64, CIR_SEG_MASK=96 };
 /* Pack small enum/flag fields before 32-bit sizes so CirType fits in 16 bytes. */
 typedef struct {
   uint8_t kind, flags, abi; /* CirKind, CIR_* flags, packed SysV eightbytes or CIR_ABI marker */
@@ -28,7 +28,7 @@ typedef enum {
   CIR_BIT_INTRINSIC, CIR_VA_START, CIR_VA_COPY, CIR_VA_END, CIR_VA_ARG,
   CIR_STACK_SAVE, CIR_STACK_RESTORE, CIR_VLA_ALLOC, CIR_ATOMIC_OP, CIR_TLS_ADDR, CIR_OVERFLOW,
   CIR_LABEL_MARK, CIR_LABEL_ADDR, CIR_INDIRECT_JUMP, CIR_FRAME_ADDRESS, CIR_RETURN_ADDRESS, CIR_ALLOCA,
-  CIR_SWITCH
+  CIR_SWITCH, CIR_VECTOR_CMP, CIR_VECTOR_MOVEMASK, CIR_VECTOR_SHR_BYTES, CIR_X64_CRC32, CIR_GNU_SETJMP, CIR_GNU_LONGJMP, CIR_VECTOR_BITWISE, CIR_X64_BMI, CIR_VECTOR_MOVNTDQ
 } CirOp;
 
 
@@ -153,8 +153,9 @@ typedef struct {
   const char *section;
   CirId next_id;
   unsigned alignment;
-  bool internal, variadic, weak, has_alloca;
+  bool internal, variadic, weak, has_alloca, ms_abi, gnu_setjmp;
   bool retain, maybe_unused_private, private_unplaced, noipa;
+  unsigned char x64_isa;
 } CirFn;
 
 typedef struct {
@@ -208,6 +209,7 @@ typedef struct {
   CirSchedule schedule;
   bool frame_pointer, no_sse, no_x87, verbose_asm, kernel_stack8, skip_rax_setup;
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
+  bool function_sections, data_sections;
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
@@ -230,7 +232,7 @@ void cir_dump(FILE *out, const CirModule *m);
 /* Distinct production passes. */
 void fe_lower_cir(CirModule *m, Var *globals);
 bool cir_lower_x87(CirModule *m); /* true if any CIR was rewritten */
-void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model);
+void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections);
 void cir_emit_links(FILE *out, const CirModule *m);
 void cir_emit_symbol_visibility(FILE *out, const CirModule *m, const char *name);
 bool cir_retains_section(const CirModule *m,const char *section);

@@ -166,7 +166,8 @@ static bool cunroll_expr(const Expr *e,const Var *v,unsigned *budget){
     if(!*budget)return false;
     --*budget;
     if(e->kind==X_STMT_EXPR||e->kind==X_LABEL_ADDR||e->kind==X_FRAME_ADDRESS||
-       e->kind==X_ALLOCA||e->kind==X_UNREACHABLE||p_is_vm(fe_expr_of_type(e)))return false;
+       e->kind==X_ALLOCA||e->kind==X_UNREACHABLE||e->kind==X_GNU_SETJMP||
+       e->kind==X_GNU_LONGJMP||p_is_vm(fe_expr_of_type(e)))return false;
     if((e->kind==X_ADDR||e->kind==X_ASSIGN||e->kind==X_PREINC||
         e->kind==X_POSTINC||e->kind==X_PREDEC||e->kind==X_POSTDEC)&&cunroll_var(e->a,v))
       return false;
@@ -367,7 +368,7 @@ static bool ctrace_return(CL *c,const Stmt *s){
   if(cost>c->trace_budget)return false;
   c->trace_budget-=cost;
   CB yes=cblock(c),no=cblock(c);
-  ccondition(c,s->expr,yes,no,s->loc);
+  cstatement_condition(c,s->expr,yes,no,s->loc);
   for(unsigned arm=0;arm<2;arm++){
     cplace(c,arm?no:yes,s->loc);
     cstmt(c,arm?s->other:s->body);
@@ -388,10 +389,20 @@ static void cstmt(CL *c,const Stmt *s){
       if(s->lexical_scope)cclose(c,outer,s->loc);
       break;
     }
-    case S_EXPR:if(s->expr)cexpr(c,s->expr);break;
+    case S_EXPR:if(s->expr)cstatement_value(c,s->expr);break;
     case S_DECL:cdecl(c,s);break;
     case S_RETURN:{
-      CV r=s->expr?cexpr(c,s->expr):0;
+      CV r=s->expr?cstatement_value(c,s->expr):0;
+      if(c->inline_return){
+        const CInlineReturn *result=c->inline_return;
+        if(result->slot){
+          r=ccast(c,s->expr->type,r,result->type,s->loc);
+          r=ccast(c,result->type,r,result->call_type,s->loc);
+          cstore(c,result->call_type,result->slot,r,s->loc);
+        }
+        /* Admission excludes callee cleanup; do not unwind caller storage. */
+        cjump(c,result->end,s->loc);break;
+      }
       if(s->expr)r=ccast(c,s->expr->type,r,c->fn->type->base,s->loc);
       if(chas_cleanup(c)){
         /* Scalar values are already captured in CIR. Aggregate values are
@@ -408,7 +419,7 @@ static void cstmt(CL *c,const Stmt *s){
     case S_IF:{
       if(ctrace_return(c,s)){s=s->next;break;}
       CB yes=cblock(c),end=cblock(c),no=s->other?cblock(c):end;
-      ccondition(c,s->expr,yes,no,s->loc);
+      cstatement_condition(c,s->expr,yes,no,s->loc);
       cplace(c,yes,s->loc);cstmt(c,s->body);cjump(c,end,s->loc);
       if(s->other){cplace(c,no,s->loc);cstmt(c,s->other);cjump(c,end,s->loc);}
       cplace(c,end,s->loc);break;
@@ -432,7 +443,7 @@ static void cstmt(CL *c,const Stmt *s){
         }
       }
       cjump(c,s->kind==S_DO?body:test,s->loc);
-      cplace(c,test,s->loc);if(s->expr)ccondition(c,s->expr,body,end,s->loc);else cjump(c,body,s->loc);
+      cplace(c,test,s->loc);if(s->expr)cstatement_condition(c,s->expr,body,end,s->loc);else cjump(c,body,s->loc);
       CNamedControl named={s,end,step,c->contregion,c->named};
       cplace(c,body,s->loc);
       if(s->label)c->named=&named;

@@ -11,6 +11,11 @@ static unsigned bit_word(Fn *s,FeBitOp op,unsigned x,CirType input) {
   /* cir_emit_air targets x86-64 SysV. The native operation also keeps our
      original count-for-zero behavior, including the 32-bit spelling. */
   if(op==FE_BIT_CTZ)return put(s,AIR_X64_CTZ,AIR_U64,x,0,(int)n/8,0);
+  if(op==FE_BIT_BSR32||op==FE_BIT_BSR64){
+    bool wide=op==FE_BIT_BSR64;
+    if(n!=(wide?64:32))fe_error(s->at,"CIR backend: mismatched x86 reverse-scan width");
+    return put(s,wide?AIR_X64_BSR64:AIR_X64_BSR32,AIR_U64,x,0,0,0);
+  }
   if(op==FE_BIT_BSWAP){
     /* Swap adjacent byte groups, then adjacent 16- and 32-bit groups. */
     const uint64_t masks[]={UINT64_C(0x00ff00ff00ff00ff),UINT64_C(0x0000ffff0000ffff),UINT64_C(0x00000000ffffffff)};

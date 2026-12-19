@@ -9,10 +9,10 @@ enum { CINLINE_PARAMS=8, CINLINE_ASM_OPERANDS=30, CINLINE_EDGES=8 };
 typedef struct {
   const Var *fn,*params[CINLINE_PARAMS];
   const Expr *args[CINLINE_PARAMS];
-  const Stmt *assembly,*ret,*edge[CINLINE_EDGES];
+  const Stmt *assembly,*ret,*effect,*edge[CINLINE_EDGES];
   Expr *constant[CINLINE_PARAMS];
   Expr *immediate[CINLINE_ASM_OPERANDS];
-  bool omit_initial[CINLINE_PARAMS];
+  bool omit_initial[CINLINE_PARAMS],structured;
   size_t nparams;
 } CInlinePlan;
 
@@ -26,11 +26,12 @@ static bool cinline_expr(const Expr *e){
   if(e->type->is_volatile||e->type->is_atomic)return false;
   switch(e->kind){
   case X_VAR:case X_INT:case X_FLOAT:case X_STRING:return true;
+  case X_BIT_INTRINSIC:return (e->integer==FE_BIT_BSR32||e->integer==FE_BIT_BSR64)&&cinline_expr(e->a);
   case X_CAST:case X_ADDR:case X_DEREF:case X_FIELD:case X_INDEX:
   case X_NEG:case X_BNOT:case X_NOT:
   case X_ADD:case X_SUB:case X_MUL:case X_DIV:case X_MOD:case X_SHL:case X_SHR:
   case X_AND:case X_XOR:case X_OR:case X_LT:case X_LE:case X_GT:case X_GE:case X_EQ:case X_NE:
-  case X_LAND:case X_LOR:case X_COMMA:case X_COND:
+  case X_LAND:case X_LOR:case X_COMMA:case X_COND:case X_X64_CRC32:case X_X64_ROTATE:case X_X64_BMI:
     return cinline_expr(e->a)&&cinline_expr(e->b)&&cinline_expr(fe_expr_c(e));
   default:return false;
   }
@@ -179,6 +180,94 @@ static bool cinline_forward_plan(const Expr *call,CInlinePlan *p){
   }
   return true;
 }
+/* Let an extern GNU inline wrapper return one native builtin operation
+ * (possibly with implicit conversions) without duplicating its effects. */
+static bool cinline_native_return(const Expr *e){
+  while(e&&e->kind==X_CAST&&(!e->of_type||!p_is_vm(e->of_type)))e=e->a;
+  if(e&&e->kind==X_X64_CARRY){
+    for(const Expr *arg=e->a;arg;arg=arg->next)if(!cinline_expr(arg))return false;
+    return true;
+  }
+  return e&&(e->kind==X_X64_COUNTER||(e->kind==X_X64_FLAGS&&!e->a))&&cinline_expr(e->a);
+}
+/* Bounded true inlining for GNU extern always_inline functions without an
+   external definition. Reuse typed C control lowering, not textual
+   substitution, and admit only local scalar state and structured control.
+   No observations of the caller frame, assembly, nested calls, variably
+   modified types, or callee cleanups are introduced into the caller. */
+static bool cinline_cfg_type(Type *t){
+  if(!t||t->is_volatile||t->is_atomic||t->address_space||p_is_vm(t))return false;
+  return t->kind==TY_VOID||t->kind==TY_PTR||(fe_is_integer(t)&&t->bits<=64);
+}
+/* An ordinary unsigned __int128 intermediary can use the existing typed
+ * wide-integer lowering. Do not extend the parameter or return ABI here. */
+static bool cinline_cfg_wide(Type *t){
+  return t&&t->kind==TY_INT&&t->bits==128&&t->rank==6&&t->uns&&
+    !t->is_volatile&&!t->is_atomic&&!t->address_space&&!p_is_vm(t);
+}
+static bool cinline_cfg_local(const Var *v,const Var *fn){
+  if(!v||!v->local||v->lexical_owner!=fn||v->kind!=V_OBJECT||v->register_name||
+     v->capture_slot||v->cleanup_fn||v->inferred_vm||
+     (!cinline_cfg_type(v->type)&&!cinline_cfg_wide(v->type)))return false;
+  for(const Type *t=v->type;t;t=t->kind==TY_PTR?t->base:NULL)
+    if(t->typeof_operand)return false;
+  return true;
+}
+static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget){
+  if(!e)return true;
+  bool wide=cinline_cfg_wide(e->type);
+  if(!*budget||(!wide&&!cinline_cfg_type(e->type))||e->next||fe_expr_statements(e)||fe_expr_of_type(e))return false;
+  if(wide&&e->kind!=X_VAR&&e->kind!=X_INT&&e->kind!=X_CAST&&
+     e->kind!=X_MUL&&e->kind!=X_SHR)return false;
+  --*budget;
+  switch(e->kind){
+  case X_VAR:return cinline_cfg_local(e->var,fn);
+  case X_INT:return true;
+  case X_CAST:case X_DEREF:case X_INDEX:case X_NEG:case X_BNOT:case X_NOT:
+  case X_ADD:case X_SUB:case X_MUL:case X_DIV:case X_MOD:case X_SHL:case X_SHR:
+  case X_AND:case X_XOR:case X_OR:case X_LT:case X_LE:case X_GT:case X_GE:
+  case X_EQ:case X_NE:case X_LAND:case X_LOR:case X_COMMA:case X_COND:
+  case X_ASSIGN:case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:
+    return cinline_cfg_expr(e->a,fn,budget)&&
+      (e->b==e->a||cinline_cfg_expr(e->b,fn,budget))&&cinline_cfg_expr(fe_expr_c(e),fn,budget);
+  default:return false;
+  }
+}
+static bool cinline_cfg_body(const Stmt *s,const Var *fn,unsigned *budget){
+  for(;s;s=s->next){
+    if(!*budget||s->label||s->named_target)return false;
+    --*budget;
+    switch(s->kind){
+    case S_EMPTY:case S_BLOCK:case S_EXPR:case S_IF:case S_WHILE:case S_DO:
+    case S_FOR:case S_BREAK:case S_CONTINUE:break;
+    case S_DECL:
+      if(!cinline_cfg_local(s->var,fn)||!cinline_cfg_expr(s->var->initializer,fn,budget))return false;
+      break;
+    case S_RETURN:{
+      const Type *ft=fn->definition_type?fn->definition_type:fn->type;
+      if(!s->expr&&ft->base->kind!=TY_VOID)return false;
+      break;
+    }
+    default:return false;
+    }
+    if(!cinline_cfg_expr(s->expr,fn,budget)||!cinline_cfg_expr(s->step,fn,budget)||
+       !cinline_cfg_body(s->initial,fn,budget)||!cinline_cfg_body(s->body,fn,budget)||
+       !cinline_cfg_body(s->other,fn,budget))return false;
+  }
+  return true;
+}
+static bool cinline_cfg_plan(const Var *fn,const Type *ft){
+  if(!fn->inline_only||!fn->inline_def_gnu||fn->attrs->noinline||fn->attrs->returns_twice||
+     fn->asm_name||!cinline_cfg_type(ft->base))return false;
+  unsigned home_budget=8,nodes=128;
+  for(const Var *v=fn->locals;v;v=v->next)
+    if(!home_budget--||!cinline_cfg_local(v,fn))return false;
+  for(const Var *v=ft->params;v;v=v->next)if(!cinline_cfg_type(v->type)||!cinline_cfg_local(v,fn))return false;
+  const Stmt *s=fn->body->body,*tail=NULL;
+  for(const Stmt *x=s;x;x=x->next)if(x->kind!=S_EMPTY)tail=x;
+  if(ft->base->kind!=TY_VOID&&(!tail||tail->kind!=S_RETURN||!tail->expr))return false;
+  return cinline_cfg_body(s,fn,&nodes);
+}
 static bool cinline_plan(const Expr *call,CInlinePlan *p){
   const Expr *target=call->a;
   Type *ft=target->type;
@@ -196,10 +285,15 @@ static bool cinline_plan(const Expr *call,CInlinePlan *p){
   if(fn->body->kind!=S_BLOCK)return false;
   *p=(CInlinePlan){.fn=fn};
   const Stmt *first=fn->body->body;
-  if(fn->inline_only&&first&&first->kind==S_RETURN&&!first->next&&cinline_expr(first->expr))
+  if(fn->inline_only&&first&&first->kind==S_RETURN&&!first->next&&
+     (cinline_expr(first->expr)||cinline_native_return(first->expr)))
     p->ret=first;
+  else if(fn->inline_only&&definition->base->kind==TY_VOID&&first&&first->kind==S_EXPR&&!first->next&&
+          first->expr&&first->expr->kind==X_X64_FLAGS&&first->expr->a&&cinline_expr(first->expr->a))
+    p->effect=first;
+  else if(cinline_cfg_plan(fn,definition))p->structured=true;
   else if(!cinline_body(first,p))return false;
-  if(definition->base->kind!=TY_VOID){
+  if(!p->structured&&definition->base->kind!=TY_VOID){
     if(!p->ret||!p->ret->expr)return false;
     for(size_t n=0;p->assembly&&n<p->assembly->assembly->labels.len;n++)if(!p->edge[n]->expr)return false;
   }
@@ -211,7 +305,7 @@ static bool cinline_plan(const Expr *call,CInlinePlan *p){
       return false;
     size_t n=p->nparams++;
     p->params[n]=v;p->args[n]=arg;
-    if(cinline_expr(arg)){
+    if(!p->structured&&cinline_expr(arg)){
       Expr *a=cinline_alias_value(arg);
       if(!a)a=(Expr*)arg;
       if(p_is_ice(a)||fe_static_asm_addressable(a))p->constant[n]=p_convert(a,v->type);
@@ -355,6 +449,24 @@ static CV cinline_goto(CL *c,const Expr *call,const CInlinePlan *p,CV which){
   cplace(c,end,call->loc);
   return returns_value?cload(c,call->type,result,call->loc):0;
 }
+static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
+  Type *ft=p->fn->definition_type?p->fn->definition_type:p->fn->type;
+  CInlineReturn result={cblock(c),0,ft->base,call->type};
+  if(result.type->kind!=TY_VOID)result.slot=ctmp(c,call->type,call->loc);
+  const CInlineReturn *outer=c->inline_return;
+  unsigned unroll=c->unroll_budget,peel=c->peel_budget,trace=c->trace_budget;
+  c->inline_return=&result;
+  c->unroll_budget=c->peel_budget=c->trace_budget=0;
+  cstmt(c,p->fn->body);
+  c->inline_return=outer;
+  c->unroll_budget=unroll;c->peel_budget=peel;c->trace_budget=trace;
+  if(result.slot){
+    /* A non-void inline body must end in an explicit value return. */
+    if(!c->ended)fe_error(call->loc,"internal: inline value body falls through");
+  }else cjump(c,result.end,call->loc);
+  cplace(c,result.end,call->loc);
+  return result.slot?cload(c,call->type,result.slot,call->loc):0;
+}
 static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
   CV args[CINLINE_PARAMS];
   /* Evaluate each runtime argument once in caller scope, before installing new
@@ -370,8 +482,10 @@ static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
     cstore(c,v->type,chome(c,v),val,at);
   }
   for(Var *v=p->fn->locals;v;v=v->next)cbind(c,v);
+  if(p->effect)cexpr(c,p->effect->expr);
   CV which=p->assembly?casm_with_immediates(c,p->assembly,p):0;
-  CV result=p->assembly&&p->assembly->assembly->labels.len?
+  CV result=p->structured?cinline_cfg_lower(c,call,p):
+    p->assembly&&p->assembly->assembly->labels.len?
     cinline_goto(c,call,p,which):cinline_result(c,call,p->ret);
   c->homes=outer;
   return result;

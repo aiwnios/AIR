@@ -43,6 +43,12 @@ Type *fe_basic(TypeKind k,unsigned bits) {
   default: return type_new(k,0,1);
   }
 }
+Type *fe_long_double(const FeOptions *options) {
+  bool binary64=options&&options->long_double_64;
+  Type *t=fe_basic(TY_FLOAT,binary64?64:80);
+  if(binary64)t->rank=FE_FLOAT_LDOUBLE64_RANK;
+  return t;
+}
 Type *fe_complex(Type *component) {
   Type *t=type_new(TY_COMPLEX,2*component->size,component->align);t->base=component;t->bits=2*component->bits;
   return t;
@@ -79,6 +85,12 @@ Type *fe_usual(Type *a,Type *b) {
   if (a->kind==TY_FLOAT || b->kind==TY_FLOAT) {
     if (a->kind!=TY_FLOAT) return b;
     if (b->kind!=TY_FLOAT) return a;
+    if(a->bits==b->bits&&(a->rank||b->rank)){
+      /* Explicit _Float64 ranks above a standard type of the same
+         format, while long double ranks above double and _Float32x. */
+      if(a->float_family==64||b->float_family==64)return a->float_family==64?a:b;
+      return a->rank>=b->rank?a:b;
+    }
     return a->bits >= b->bits?a:b;
   }
   a=promote(a); b=promote(b);
@@ -100,7 +112,7 @@ typedef struct FunctionEffectAttr FunctionEffectAttr;
 struct FunctionEffectAttr { Tok token; FunctionEffectAttr *next; };
 typedef struct {
   unsigned alignment,unaltered_alignment,standard_alignment; bool packed,type_alias;
-  Tok mode,transparent,ms_abi,standard_align,gnu_effect_at,vector_at;
+  Tok mode,transparent,call_abi,standard_align,gnu_effect_at,vector_at;
   FunctionEffectAttr *standard_effect_at,*leading_effect_at;
   unsigned standard_effects,gnu_effects;
   FeAttrs *diagnostics;
@@ -173,8 +185,16 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
       else if(vendor && attr_name(w,"noinline"))fe_attr_parse(p,&a->diagnostics,ATTR_NOINLINE,w);
       else if(vendor && attr_name(w,"noipa"))fe_attr_parse(p,&a->diagnostics,ATTR_NOIPA,w);
       else if(vendor && attr_name(w,"always_inline"))fe_attr_parse(p,&a->diagnostics,ATTR_ALWAYS_INLINE,w);
+      else if(vendor && attr_name(w,"address_space"))
+        fe_error(w.loc,"address_space attribute is unsupported; use __seg_fs or __seg_gs for x86 named address spaces");
       else if(vendor && attr_name(w,"transparent_union"))a->transparent=w;
-      else if(vendor && attr_name(w,"ms_abi"))a->ms_abi=w;
+      else if(vendor && (attr_name(w,"ms_abi")||attr_name(w,"sysv_abi"))){
+        if(p_accept(p,"("))
+          fe_error(w.loc,"'%s' calling convention attribute does not take arguments",w.text);
+        if(a->call_abi.text&&attr_name(a->call_abi,"ms_abi")!=attr_name(w,"ms_abi"))
+          fe_error(w.loc,"conflicting ms_abi and sysv_abi attributes");
+        a->call_abi=w;
+      }
       else if(vendor && attr_name(w,"packed"))a->packed=true;
       else if(vendor && attr_name(w,"aligned")) {
         uint64_t n=16;if(p_accept(p,"(")){n=constant(p);p_expect(p,")");}expect_alignment(a,w,n);
@@ -285,7 +305,7 @@ static Attrs final_attrs(Type *t) {
   return (Attrs){0};
 }
 static Type *record_attrs(Type *t,Attrs a) {
-  if(!a.alignment && !a.packed && !a.standard_align.text && !a.mode.text && !a.transparent.text && !a.ms_abi.text && !a.type_alias && !a.vector_at.text &&
+  if(!a.alignment && !a.packed && !a.standard_align.text && !a.mode.text && !a.transparent.text && !a.call_abi.text && !a.type_alias && !a.vector_at.text &&
      !a.gnu_effects && !a.leading_effect_at)return t;
   Type *anchor=fe_alloc(sizeof *anchor);*anchor=*t;
   unsigned h=attr_bucket(anchor);SpecAttr *r=fe_alloc(sizeof *r);*r=(SpecAttr){anchor,t,a,decl_attrs[h]};decl_attrs[h]=r;
@@ -311,19 +331,25 @@ static void mark_transparent(Type *t,Tok attr) {
   }
   t->transparent_union=true;
 }
-static Type *apply_ms_abi(Type *t,Tok at) {
+static Type *apply_call_abi(Type *t,Tok at) {
   if(t->kind!=TY_FN&&t->kind!=TY_PTR&&t->kind!=TY_ARRAY)
-    fe_error(at.loc,"ms_abi requires a function type");
+    fe_error(at.loc,"%s requires a function type",at.text);
+  bool ms=attr_name(at,"ms_abi");
+  if(t->kind==TY_FN&&t->explicit_x64_abi){
+    if(t->ms_abi!=ms)
+      fe_error(at.loc,"conflicting ms_abi and sysv_abi attributes");
+    return t;
+  }
   Type *r=fe_alloc(sizeof(*r));*r=*t;
-  if(r->kind==TY_FN)r->ms_abi=true;
-  else r->base=apply_ms_abi(r->base,at);
+  if(r->kind==TY_FN){r->ms_abi=ms;r->explicit_x64_abi=true;}
+  else r->base=apply_call_abi(r->base,at);
   return r;
 }
-static Type *apply_v4sf(Type *t,Tok at) {
+static Type *apply_vector128(Type *t,Tok at) {
   if(t->kind==TY_VECTOR)return t;
   Type *r=fe_alloc(sizeof(*r));*r=*t;
   if(t->kind==TY_PTR||t->kind==TY_FN||t->kind==TY_ARRAY){
-    r->base=apply_v4sf(t->base,at);
+    r->base=apply_vector128(t->base,at);
     if(t->kind==TY_ARRAY){
       r->align=r->base->align;
       if(t->count>UINT_MAX/r->base->size)fe_error(at.loc,"vector array size overflow");
@@ -331,10 +357,15 @@ static Type *apply_v4sf(Type *t,Tok at) {
     }
     return r;
   }
-  if(t->kind!=TY_FLOAT||t->bits!=32||t->float_family||t->is_atomic)
-    fe_error(at.loc,"native vector_size currently supports only four float lanes (V4SF)");
-  r->kind=TY_VECTOR;r->base=fe_basic(TY_FLOAT,32);
-  r->align=r->size=16;r->bits=128;r->count=4;
+  bool integer=t->kind==TY_INT&&t->rank&&
+    (t->bits==8||t->bits==16||t->bits==32||t->bits==64);
+  bool floating=t->kind==TY_FLOAT&&!t->float_family&&(t->bits==32||t->bits==64);
+  if(!(integer||floating)||t->is_atomic)
+    fe_error(at.loc,"native vector_size(16) requires plain 8/16/32/64-bit integer, float or double lanes");
+  Type *lane=fe_alloc(sizeof(*lane));*lane=*t;
+  lane->is_const=lane->is_volatile=lane->is_restrict=false;
+  r->kind=TY_VECTOR;r->base=lane;
+  r->align=r->size=16;r->bits=128;r->count=128/t->bits;
   return r;
 }
 static Type *clone_final_type(Type *t);
@@ -345,13 +376,15 @@ Type *fe_function_effects(Type *t,unsigned effects) {
   return r;
 }
 static Type *apply_attrs(Type *t,Attrs a) {
+  if(t->address_space&&(a.mode.text||a.vector_at.text))
+    fe_error(a.mode.text?a.mode.loc:a.vector_at.loc,"representation-changing attributes on x86 named address spaces are unsupported");
   if(a.gnu_effects){
     if(t->kind==TY_PTR&&t->base->kind==TY_FN){
       Type *base=fe_function_effects(t->base,a.gnu_effects);
       if(base!=t->base){t=clone_final_type(t);t->base=base;}
     } else t=fe_function_effects(t,a.gnu_effects);
   }
-  if(a.ms_abi.text)t=apply_ms_abi(t,a.ms_abi);
+  if(a.call_abi.text)t=apply_call_abi(t,a.call_abi);
   if(a.mode.text) {
     unsigned bits=attr_name(a.mode,"QI")?8:attr_name(a.mode,"HI")?16:attr_name(a.mode,"SI")?32:
         attr_name(a.mode,"DI")||attr_name(a.mode,"word")||attr_name(a.mode,"pointer")?64:attr_name(a.mode,"TI")?128:0;
@@ -370,7 +403,7 @@ static Type *apply_attrs(Type *t,Attrs a) {
     r->is_const=t->is_const;r->is_volatile=t->is_volatile;r->is_atomic=t->is_atomic;t=r;
     }
   }
-  if(a.vector_at.text)t=apply_v4sf(t,a.vector_at);
+  if(a.vector_at.text)t=apply_vector128(t,a.vector_at);
   if(a.alignment || a.packed || a.standard_align.text) {
     a.unaltered_alignment=t->align;
     /* C23 6.7.6 forbids reducing an object or member's alignment below its
@@ -418,7 +451,7 @@ Type *fe_reapply_decl_attrs(Type *t, Type *placeholder) {
 typedef enum {
   W_NONE,W_VA_LIST,W_COMPLEX,W_CHAR,W_SHORT,W_INT,W_LONG,W_SIGNED,W_UNSIGNED,
   W_VOID,W_BOOL,W_FLOAT,W_DOUBLE,W_INT128,W_BITINT,W_STRUCT,W_UNION,W_ENUM,
-  W_ATOMIC,W_TYPEOF,W_TYPEOF_UNQUAL,W_CONST,W_VOLATILE,W_RESTRICT,W_TYPEDEF,
+  W_ATOMIC,W_TYPEOF,W_TYPEOF_UNQUAL,W_CONST,W_VOLATILE,W_RESTRICT,W_TYPEDEF,W_SEG_FS,W_SEG_GS,
   W_STATIC,W_EXTERN,W_AUTO,W_AUTO_TYPE,W_REGISTER,W_TLS,W_CONSTEXPR,W_NORETURN,
   W_INLINE,W_ALIGNAS,W_EXTENSION
 } TypeWord;
@@ -438,6 +471,9 @@ static const struct { const char *name; TypeWord word; unsigned dialect; } type_
   {"typeof_unqual",W_TYPEOF_UNQUAL,C23_OR_LATER},{"__typeof_unqual",W_TYPEOF_UNQUAL,ALWAYS},
   {"__typeof_unqual__",W_TYPEOF_UNQUAL,ALWAYS},
   {"const",W_CONST,ALWAYS},{"__const",W_CONST,ALWAYS},{"__const__",W_CONST,ALWAYS},
+#ifdef __x86_64__
+  {"__seg_fs",W_SEG_FS,ALWAYS},{"__seg_gs",W_SEG_GS,ALWAYS},
+#endif
   {"volatile",W_VOLATILE,ALWAYS},{"__volatile",W_VOLATILE,ALWAYS},
   {"__volatile__",W_VOLATILE,ALWAYS},
   {"restrict",W_RESTRICT,C99_OR_LATER},{"__restrict",W_RESTRICT,ALWAYS},
@@ -502,13 +538,26 @@ bool p_is_type(Parser *p) {
   Var *v=p_lookup(p,t.text);
   return v && v->kind==V_TYPEDEF;
 }
-enum { Q_CONST=1,Q_VOLATILE=2,Q_ATOMIC=4,Q_RESTRICT=8 };
+enum { Q_CONST=1,Q_VOLATILE=2,Q_ATOMIC=4,Q_RESTRICT=8,Q_FS=16,Q_GS=32,Q_SEG=Q_FS|Q_GS };
+static void check_segment_qualifiers(Type *t,unsigned q,SrcLoc at){
+  if(!(q&Q_SEG) && !t->address_space)return;
+  if((q&Q_SEG)==Q_SEG || (t->address_space==FE_ADDR_FS && (q&Q_GS)) ||
+     (t->address_space==FE_ADDR_GS && (q&Q_FS)))
+    fe_error(at,"conflicting x86 named address spaces");
+  if(t->is_atomic || (q&Q_ATOMIC))fe_error(at,"atomic access to an x86 named address space is unsupported");
+  if(t->kind!=TY_VOID && t->kind!=TY_PTR &&
+     (!fe_is_integer(t)||t->bits>64) &&
+     (t->kind!=TY_FLOAT||(t->bits!=32&&t->bits!=64)))
+    fe_error(at,"only scalar integer, pointer, float and double x86 named address space targets are supported");
+}
 static unsigned word_qualifier(TypeWord word) {
   switch(word){
     case W_CONST:return Q_CONST;
     case W_VOLATILE:return Q_VOLATILE;
     case W_ATOMIC:return Q_ATOMIC;
     case W_RESTRICT:return Q_RESTRICT;
+    case W_SEG_FS:return Q_FS;
+    case W_SEG_GS:return Q_GS;
     default:return 0;
   }
 }
@@ -533,6 +582,7 @@ static Type *qualify(Type *t,unsigned q) {
   Type *r=clone_final_type(t);
   r->is_const |= !!(q&Q_CONST); r->is_volatile |= !!(q&Q_VOLATILE); r->is_atomic |= !!(q&Q_ATOMIC);
   r->is_restrict |= !!(q&Q_RESTRICT);
+  if(q&Q_SEG)r->address_space=q&Q_GS?FE_ADDR_GS:FE_ADDR_FS;
   if(t->incomplete && (t->kind==TY_STRUCT||t->kind==TY_UNION||t->kind==TY_ENUM)) {
     Type *root=t;
     for(QualRef *a=waiting;a;a=a->next)if(a->view==t){root=a->root;break;}
@@ -562,8 +612,8 @@ static const char *type_spelling(Type *t,unsigned depth){
     case 5:return t->uns?"unsigned long long":"long long";
     default:return "integer type";
     }
-  case TY_FLOAT:return t->bits==32?"float":t->bits==64?"double":"long double";
-  case TY_VECTOR:return "four-lane float vector";
+  case TY_FLOAT:return t->bits==32?"float":t->bits==64&&!t->rank?"double":"long double";
+  case TY_VECTOR:return "128-bit vector";
   case TY_PTR:return type_join(qualifier_spelling(t->base,depth-1)," *");
   case TY_STRUCT:case TY_UNION:case TY_ENUM:{
     const char *k=t->kind==TY_STRUCT?"struct":t->kind==TY_UNION?"union":"enum";
@@ -615,6 +665,7 @@ static bool atomic_type_ok(Type *t,bool specifier,Tok at,const char *alias){
   const char *why=t->kind==TY_FN?"function":t->kind==TY_ARRAY?"array":
     t->kind==TY_VECTOR?"vector":
     specifier&&t->is_atomic?"atomic":
+    t->address_space?"address-space-qualified":
     specifier&&(t->is_const||t->is_volatile||t->is_restrict)?"qualified":NULL;
   if(!why)return true;
   fe_semantic_error(at.loc,"_Atomic cannot be applied to %s type %s",why,qualifier_subject(t,alias));
@@ -889,6 +940,9 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     else if(!word && ext_float(t,NULL)) {
       if(seen)break;
       unsigned id;unsigned width=ext_float(t,&id);Var *existing=p_lookup(p,t.text);
+      /* On GCC x86 the next wider _Float64x format is IEEE binary128
+         when long double is binary64. Native binary128 remains unsupported. */
+      if(id==65&&p->options&&p->options->long_double_64)width=128;
       special=existing&&existing->kind==V_TYPEDEF?existing->type:fe_basic(TY_FLOAT,width);
       if(!existing){
         special->float_family=id;
@@ -1014,7 +1068,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     }
   } else if(fp||dbl) {
     if(chr||it||sh||big||sign||uns||(fp&&(dbl||longs))||longs>1) fe_error(start.loc,"invalid floating type specifiers");
-    r=fe_basic(TY_FLOAT,fp?32:longs?80:64);
+    r=longs?fe_long_double(p->options):fe_basic(TY_FLOAT,fp?32:64);
   } else {
     if((chr&&(it||sh||longs||big))||(sh&&(longs||big))||(big&&(it||longs))) fe_error(start.loc,"invalid integer type specifiers");
     r=chr&&!sign&&!uns?fe_char(p->options&&p->options->plain_char_unsigned):
@@ -1079,6 +1133,8 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     reject_standard_effects(p,attrs.leading_effect_at,EFFECT_IGNORED);
     attrs.leading_effect_at=NULL;
   }
+  check_segment_qualifiers(r,q,start.loc);
+  if(enum_base&&(q&Q_SEG))fe_error(start.loc,"named address space on an enum underlying type");
   return record_attrs(qualify_elements(r,q),attrs);
 }
 Type *p_typespec_attrs(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out) {
@@ -1177,6 +1233,7 @@ static void parameters(Parser *p,Shape *d) {
     FeAttrs *a=NULL;
     Type *base=p_typespec_attrs(p,&sc,&a);
     Type *pt=p_parameter_declarator(p,base,&name,true,&a);
+    if(pt->address_space)fe_error(start.loc,"address-space-qualified parameter storage is unsupported");
     fe_attr_validate(p,a,ATTR_OBJECT);
     if(a&&a->cleanup.text&&(!p->options||!p->options->no_attributes))
       fe_warn(a->cleanup.loc,"cleanup attribute ignored on parameter [-Wattributes]");
@@ -1291,9 +1348,9 @@ static void shape(Parser *p,Chain *c,const char **name,bool abstr) {
     else {
       Tok grouped={0};
       if(gnu_attribute(p)){
-        Tok prior=c->attrs.ms_abi;c->attrs.ms_abi=(Tok){0};
+        Tok prior=c->attrs.call_abi;c->attrs.call_abi=(Tok){0};
         shape_attrs(p,c,false,NULL);
-        grouped=c->attrs.ms_abi;c->attrs.ms_abi=prior;
+        grouped=c->attrs.call_abi;c->attrs.call_abi=prior;
       }
       shape(p,c,name,abstr);
       if(grouped.text)append(c,TY_FN,grouped.loc)->grouped_abi=grouped;
@@ -1358,21 +1415,25 @@ static void shape(Parser *p,Chain *c,const char **name,bool abstr) {
     else break;
   }
 }
-static Type *apply(Shape *s,Type *base) {
+static Type *apply(Shape *s,Type *base,bool default_ms_abi) {
   if(!s)return base;
-  Type *inner=apply(s->next,base);
-  if(s->grouped_abi.text)return apply_ms_abi(inner,s->grouped_abi);
+  Type *inner=apply(s->next,base,default_ms_abi);
+  if(s->grouped_abi.text)return apply_call_abi(inner,s->grouped_abi);
   if(s->k==TY_PTR){
     if(inner->kind==TY_FN&&inner->old_style)fe_error(s->loc,"pointer type cannot have an old-style parameter identifier list");
-    Type *ptr=qualify(fe_ptr(inner),s->q&~Q_RESTRICT);
+    Type *ptr=fe_ptr(inner);
+    check_segment_qualifiers(ptr,s->q,s->loc);
+    ptr=qualify(ptr,s->q&~Q_RESTRICT);
     return s->q&Q_RESTRICT?fe_restrict_type(ptr,s->loc,NULL):ptr;
   }
   if(s->k==TY_FN) {
+    if(inner->address_space)fe_error(s->loc,"function cannot return address-space-qualified storage by value");
     if(inner->kind==TY_FN||inner->kind==TY_ARRAY) fe_error(s->loc,"function cannot return array or function");
     Type *t=fe_basic(TY_FN,0);t->base=inner;t->params=s->params;t->prototype=s->prototype;
     t->vararg=s->vararg;t->old_style=s->old_style;t->prototype_vla_star=s->prototype_vla_star;
-    t->fn_effects=s->effects;return t;
+    t->fn_effects=s->effects;t->ms_abi=default_ms_abi;return t;
   }
+  if((s->q&Q_SEG)||inner->address_space)fe_error(s->loc,"x86 named address space arrays are unsupported; use a pointer to a qualified element");
   if(inner->incomplete||inner->kind==TY_FN) fe_error(s->loc,"array element must be a complete object type");
   if(inner->size && s->count>UINT_MAX/inner->size) fe_error(s->loc,"array object exceeds size limit");
   Type *t=type_new(TY_ARRAY,inner->size*s->count,inner->align);
@@ -1413,7 +1474,7 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
   if(attrs_out)fe_attr_merge(attrs_out,c.attrs.diagnostics);
   else fe_attr_validate(p,c.attrs.diagnostics,ATTR_TYPE_ONLY);
   c.attrs.diagnostics=NULL;
-  Type *t=apply(c.head,base);
+  Type *t=apply(c.head,base,p->options&&p->options->x64_default_ms_abi);
   /* The complete declarator distinguishes a function from an object which
      points to one. GNU aligned on a function is a separate extension. */
   if(t->kind==TY_FN&&c.attrs.standard_align.text)
@@ -1476,6 +1537,7 @@ struct Comparing {Type *left,*right; Comparing *outer;};
 static bool compare_types(Type *a,Type *b,bool skipq,bool strict,bool anon,Comparing *stack) {
   if(a==b)return true;
   if(!a||!b)return false;
+  if(a->address_space!=b->address_space)return false;
   if(!skipq && (a->is_const!=b->is_const||a->is_volatile!=b->is_volatile||a->is_atomic!=b->is_atomic||a->is_restrict!=b->is_restrict))return false;
   if(a->kind!=b->kind) {
     if(strict)return false;
@@ -1709,12 +1771,13 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       const char *fn=NULL; Type *ft=base;
       if(!eq(p_peek(p),";"))
         ft=p_declarator_attrs(p,base,&fn,eq(p_peek(p),":"),&member_attrs);
+      if(ft->address_space)fe_error(first.loc,"address-space-qualified record member storage is unsupported");
       bool bit=p_accept(p,":"); uint64_t width=bit?constant(p):0;
       Attrs post={0};
       if(bit){
         if(gnu_attribute(p))attributes(p,&post);
         fe_attr_merge(&member_attrs,post.diagnostics);
-        if(post.mode.text||post.ms_abi.text||post.transparent.text)
+        if(post.mode.text||post.call_abi.text||post.transparent.text)
           fe_error(first.loc,"invalid GNU type attribute after bit-field width");
         Attrs layout=final_attrs(ft);
         if(layout.standard_align.text)

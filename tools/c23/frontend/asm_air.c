@@ -124,6 +124,12 @@ typedef struct {
   uint64_t address,target;
   bool relocated;
 } LocalPush;
+typedef struct {
+  const char *symbol;
+  uint64_t addend;
+  unsigned reg;
+  bool verified;
+} WeakMovabs;
 enum {AUX_ENTRY,AUX_COND,AUX_JMP,AUX_END};
 typedef struct {
   size_t spelling[4];
@@ -141,6 +147,7 @@ typedef struct {
   CallSite *calls;size_t ncalls,call_cap;
   LocalJump *jumps;size_t njumps,jump_cap;
   LocalPush *pushes;size_t npushes,push_cap;
+  WeakMovabs movabs;
   AuxSite aux;
   unsigned site_id,goto_count;
   uint64_t successors[AIR_ASM_MAX_OPS];
@@ -260,6 +267,9 @@ static void render_operand(Text *t,const AirCAsmOperand *o,const AirCAsmBinding 
     if(!mod)append(t,"$",1);
     if(mod=='n')v=0-v;
     if(o->is_unsigned && mod!='n')print(t,"%" PRIu64,v);else print(t,"%" PRId64,(int64_t)v);
+  }else if(b->loc==ASM_XMM_VECTOR){
+    if(mod&&mod!='x')fe_error(t->loc,"unsupported 128-bit XMM operand modifier");
+    print(t,"%%xmm%u",b->xmm);
   }else if(b->loc==ASM_FRAME_MEMORY){
     if(mod)fe_error(t->loc,"unsupported asm frame memory modifier");
     print(t,"%s(%%rbp)",o->frame_symbol);
@@ -483,6 +493,50 @@ static const char *gas_identifier(const char *p){
   return p+strspn(p,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$");
 }
 
+static const char *horizontal(const char *p){
+  return p+strspn(p," \t");
+}
+/* APE uses one fixed-address instruction after declaring the very same
+   link-time symbol weak. Insist on the entire two-statement fragment:
+   no prefixes, local labels, macros, side sections, or data emitters.
+   The optional decimal addend comes from the real integer i operand. */
+static WeakMovabs weak_movabs(const char *text,unsigned reg,const AirCAsmOperand *immediate){
+  WeakMovabs no={0};
+  const char *p=horizontal(text);
+  if(strncmp(p,".weak",5)||(p[5]!=' '&&p[5]!='\t'))return no;
+  const char *symbol=horizontal(p+5);
+  if(!*symbol||!strchr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_",*symbol))return no;
+  const char *end=symbol+strspn(symbol,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+  size_t len=(size_t)(end-symbol);
+  p=horizontal(end);
+  if(*p!='\n')return no;
+  p=horizontal(p+1);
+  if(strncmp(p,"movabs",6)||(p[6]!=' '&&p[6]!='\t'))return no;
+  p=horizontal(p+6);
+  if(*p!='$')return no;
+  p++;
+  uint64_t addend=0;
+  if(immediate){
+    const char *digits=p+(*p=='-');
+    if(!isdigit((unsigned char)*digits))return no;
+    char *tail;
+    errno=0;
+    uintmax_t value=strtoumax(p,&tail,10);
+    if(errno||*tail!='+'||value!=immediate_bits(immediate))return no;
+    addend=(uint64_t)value;p=tail+1;
+  }
+  if(strncmp(p,symbol,len))return no;
+  p=horizontal(p+len);
+  if(*p!=',')return no;
+  p=horizontal(p+1);
+  if(*p!='%')return no;
+  size_t width=strlen(names[reg][3]);
+  if(strncmp(p+1,names[reg][3],width))return no;
+  p+=width+1;
+  if(p[strspn(p," \t\r\n")])return no;
+  return (WeakMovabs){.symbol=fe_copy(symbol,len),.addend=addend,.reg=reg};
+}
+
 static bool verify_template(SrcLoc l,Text *t,const char *active,bool *symbols,unsigned *alignment) {
   /* Standalone measure and final in-place reassembly must have the same
    * width in the caller's code section. Alignment needs the actual entry
@@ -700,6 +754,22 @@ static bool permitted_local_push(SrcLoc l,Text *t,const MeasuredSymbols *m,
   return false;
 }
 
+static void verify_weak_movabs(SrcLoc loc,WeakMovabs *m,const MeasuredSymbols *sym,
+                               const unsigned char *code,size_t length,Elf64_Rela r){
+  if(m->verified||length!=10||r.r_offset!=2||ELF64_R_TYPE(r.r_info)!=R_X86_64_64||
+     (uint64_t)r.r_addend!=m->addend||
+     code[0]!=(0x48|(m->reg>>3))||code[1]!=(0xb8|(m->reg&7))||
+     memcmp(code+2,"\0\0\0\0\0\0\0\0",8))
+    fe_error(loc,"invalid inline movabs instruction or immediate relocation");
+  Elf64_Sym dst;
+  const char *name=measured_symbol(loc,sym,ELF64_R_SYM(r.r_info),&dst);
+  if(strcmp(name,m->symbol)||dst.st_shndx!=SHN_UNDEF||dst.st_value||dst.st_size||
+     ELF64_ST_BIND(dst.st_info)!=STB_WEAK||ELF64_ST_TYPE(dst.st_info)!=STT_NOTYPE||
+     ELF64_ST_VISIBILITY(dst.st_other)!=STV_DEFAULT)
+    fe_error(loc,"inline movabs relocation must reference its exact undefined weak symbol");
+  m->verified=true;
+}
+
 /* Measure the RIP-relative displacement with GAS, then leave relocation
    to final textual assembly in the caller's actual ELF section. Only
    accept PC32 references introduced by explicit %a symbolic operands. */
@@ -768,7 +838,8 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
         fe_error(loc,"invalid name for inline assembler relocation target");
       const char *to=(const char*)buf+names.sh_offset+target.sh_name;
       if(!strcmp(to,".text")){
-        if((!t->ncalls&&!t->naddresses&&!t->njumps&&!t->npushes)||sh.sh_type!=SHT_RELA||sh.sh_entsize!=sizeof(Elf64_Rela)||
+        if((!t->ncalls&&!t->naddresses&&!t->njumps&&!t->npushes&&!t->movabs.symbol)||
+           sh.sh_type!=SHT_RELA||sh.sh_entsize!=sizeof(Elf64_Rela)||
            sh.sh_size%sizeof(Elf64_Rela)||!extent(sh.sh_offset,sh.sh_size,size)||
            !extent(target.sh_offset,target.sh_size,size))
           fe_error(loc,"relocations in measured inline assembler code require an exact direct call or verified local auxiliary jump");
@@ -777,8 +848,14 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
         memcpy(&link,buf+h.e_shoff+sh.sh_link*sizeof link,sizeof link);
         if(link.sh_type!=SHT_SYMTAB||link.sh_offset!=sym.table.sh_offset)
           fe_error(loc,"invalid inline assembler relocation symbol table");
+        if(t->movabs.symbol&&sh.sh_size!=sizeof(Elf64_Rela))
+          fe_error(loc,"inline movabs requires exactly one immediate relocation");
         for(size_t k=0;k<sh.sh_size;k+=sizeof(Elf64_Rela)){
           Elf64_Rela r;memcpy(&r,buf+sh.sh_offset+k,sizeof r);
+          if(t->movabs.symbol){
+            verify_weak_movabs(loc,&t->movabs,&sym,buf+target.sh_offset,target.sh_size,r);
+            continue;
+          }
           if(!permitted_call_reloc(loc,t,&sym,buf+target.sh_offset,target.sh_size,r)&&
              !permitted_local_jump(loc,t,&sym,size,&h,sh.sh_info,buf+target.sh_offset,target.sh_size,r)&&
              !permitted_local_push(loc,t,&sym,sh.sh_info,buf+target.sh_offset,target.sh_size,r)&&
@@ -791,11 +868,16 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
     if(!strcmp(name,".text")){
       if(sh.sh_size<phase||sh.sh_size-phase>32768||!extent(sh.sh_offset,sh.sh_size,size))
         fe_error(loc,"invalid asm text size");
+      if(t->movabs.symbol&&(found||phase||sh.sh_size!=10||sh.sh_type!=SHT_PROGBITS||
+         (sh.sh_flags&(SHF_ALLOC|SHF_EXECINSTR))!=(SHF_ALLOC|SHF_EXECINSTR)))
+        fe_error(loc,"inline movabs text must contain only one 10-byte instruction");
       found=true;plan->bytes=buf+sh.sh_offset+phase;plan->length=sh.sh_size-phase;
     }
     else if(!plan->has_side_section && (sh.sh_flags&SHF_ALLOC) && sh.sh_size && !(sh.sh_type==SHT_NOTE && !strcmp(name,".note.gnu.property")))fe_error(loc,"inline assembler generated another section");
   }
   if(!found)fe_error(loc,"inline assembler lacks .text");
+  if(t->movabs.symbol&&!t->movabs.verified)
+    fe_error(loc,"inline movabs is missing its verified weak-symbol relocation");
 }
 void fe_asm_measure_at(const AirCAsmPlan *plan,size_t function_offset,
   const unsigned char **bytes,unsigned *length){
@@ -861,13 +943,13 @@ static int choose_successor_pin(SrcLoc at,unsigned *used,unsigned avoid) {
   }
   return fresh(at,used,avoid);
 }
-AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCAsmOperand *ops,unsigned n,const Strs *clobbers,const Strs *labels,unsigned site_id,const char *active_section,bool spelling_only) {
+AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCAsmOperand *ops,unsigned n,const Strs *clobbers,const Strs *labels,unsigned site_id,const char *active_section,bool fixed_address,bool spelling_only) {
   AirCAsmPlan plan={.nops=n,.successor_pin=-1};
   unsigned hidden[AIR_ASM_MAX_OPS],nhidden=0;
   bool high[AIR_ASM_MAX_OPS]={0},mentioned[AIR_ASM_MAX_OPS]={0};
   if(labels->len>AIR_ASM_MAX_OPS)fe_error(loc,"too many asm goto successors");
   if(n>AIR_ASM_MAX_OPS)fe_error(loc,"too many asm operands");
-  unsigned avoid=0,clob=0,used=0;
+  unsigned avoid=0,clob=0,used=0,nxmm=0;
   int real[AIR_ASM_MAX_OPS],requested[AIR_ASM_MAX_OPS],swapped[16],owner[16],incoming[16];
   for(unsigned j=0;j<16;j++)swapped[j]=owner[j]=incoming[j]=-1;
   for(size_t j=0;j<clobbers->len;j++) {
@@ -940,6 +1022,16 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     if(o->symbol){
       if(strcmp(c,"i")||o->output||high[i])fe_error(loc,"unsupported symbolic asm constraint");
       b->loc=ASM_SYMBOL;continue;
+    }
+    if(o->vector_xmm){
+      /* Only the SysV backend's two reserved XMM scratch registers are
+         used here. Pass the object address in a regular asm pin; keep
+         all 16-byte moves inside the raw fragment's scheduling barrier. */
+      if(labels->len||requested[i]>=0||nxmm==2|| (o->output&&!o->addressable))
+        fe_error(loc,"unsupported 128-bit XMM inline asm operands");
+      b->loc=ASM_XMM_VECTOR;b->load_input=true;
+      b->xmm=14+nxmm++;b->pin=fresh(loc,&used,avoid);real[i]=b->pin;
+      continue;
     }
 
     if(o->output) {if(*c!='+' && *c!='=')fe_error(loc,"invalid asm output constraint");c++;}
@@ -1075,6 +1167,9 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     if(callee_in&bit)print(&t,"movq %%%s, %%%s\n",names[swapped[r]][3],names[r][3]);
     else if(!(callee_save&bit))print(&t,"xchgq %%%s, %%%s\n",names[swapped[r]][3],names[r][3]);
   }
+  for(unsigned j=0;j<n;j++)if(plan.operands[j].loc==ASM_XMM_VECTOR&&
+       (!ops[j].output||ops[j].constraint[0]=='+'))
+    print(&t,"movdqu (%%%s), %%xmm%u\n",names[real[j]][3],plan.operands[j].xmm);
   if(!extended)append(&t,pattern,strlen(pattern));
   else for(const char *p=pattern;*p;){
     if(*p!='%'){append(&t,p++,1);continue;}
@@ -1100,6 +1195,8 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     }
     print(&t,"\n.Lair_c23_asm_done_%u:\n",site_id);
   }
+  for(unsigned j=0;j<n;j++)if(plan.operands[j].loc==ASM_XMM_VECTOR&&ops[j].output)
+    print(&t,"\nmovdqu %%xmm%u, (%%%s)\n",plan.operands[j].xmm,names[real[j]][3]);
   for(unsigned j=0;j<n;j++)if(plan.operands[j].loc==ASM_FLAG){
     if(!plan.cfi_text)plan.cfi_text=t.s?fe_copy(t.s,t.len):"";
     /* The capture is independent of GPR allocation, and SETcc itself does
@@ -1115,6 +1212,15 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
   plan.text=t.s?t.s:"";
   if(*plan.text){
     plan.has_side_section=verify_template(loc,&t,active_section,&plan.has_symbol_directive,&plan.code_alignment);
+    if(extended&&(n==1||n==2)&&!clobbers->len&&!labels->len&&
+       ops[0].output&&!strcmp(ops[0].constraint,"=r")&&ops[0].bits==64&&
+       plan.operands[0].loc==ASM_REGISTER&&real[0]>=0&&real[0]!=4&&real[0]!=5&&
+       (n==1||(!ops[1].output&&!strcmp(ops[1].constraint,"i")&&
+               ops[1].integer_const&&plan.operands[1].loc==ASM_IMMEDIATE))){
+      t.movabs=weak_movabs(t.s,(unsigned)real[0],n==2?ops+1:NULL);
+      if(t.movabs.symbol&&!fixed_address)
+        fe_error(loc,"inline movabs weak address requires non-PIC fixed-address code");
+    }
     if(!spelling_only){
       if(plan.code_alignment>1){
         if(t.naddresses){

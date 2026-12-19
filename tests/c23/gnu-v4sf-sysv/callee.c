@@ -44,3 +44,52 @@ V4F named_variadic(V4F a, long n, ...) {
   a[3] += n;
   return a;
 }
+
+V2D unnamed_vectors(int n, ...) {
+  __builtin_va_list args;
+  __builtin_va_start(args,n);
+  V2D sum={0,0};
+  for(int i=0;i<n;i++){
+    long k=__builtin_va_arg(args,long);
+    V2D v=__builtin_va_arg(args,V2D);
+    sum[0]+=v[0]+k;
+    sum[1]+=v[1]-k;
+  }
+  __builtin_va_end(args);
+  return sum;
+}
+
+struct Single unnamed_single(int n, ...) {
+  __builtin_va_list args;
+  __builtin_va_start(args,n);
+  struct Single r=__builtin_va_arg(args,struct Single);
+  __builtin_va_end(args);
+  return r;
+}
+
+unsigned vector_ge(const V16C *a,const V16C *b) {
+  return __builtin_ia32_pmovmskb128((V16C)(*a>=*b));
+}
+unsigned vector_eq16(const V8U *a,const V8U *b) {
+  return __builtin_ia32_pmovmskb128((V16C)(*a==*b));
+}
+unsigned vector_eq32(const V4I *a,const V4I *b) {
+  return __builtin_ia32_pmovmskb128((V16C)(*a==*b));
+}
+unsigned vector_builtins(const V2I *a,const V8S *b) {
+  V2I x=__builtin_ia32_psrldqi128(*a,8);
+  V8S y=__builtin_ia32_pcmpeqw128((V8S)x,*b);
+  return __builtin_ia32_pmovmskb128((V16C)y);
+}
+V2I vector_asm(V2I x){
+  V2I out;
+  asm("pshufd $0x4e,%1,%0" : "=x"(out) : "x"(x));
+  asm("psrldq $1,%0" : "+x"(out));
+  asm("" : "+x"(out)); /* keep even the zero-byte authored barrier */
+  return out;
+}
+unsigned long vector_asm_mixed(V2I in,unsigned long mask){
+  unsigned long out;
+  asm("movq %1,%0\nxorq %2,%0" : "=&r"(out) : "x"(in),"r"(mask) : "cc");
+  return out;
+}

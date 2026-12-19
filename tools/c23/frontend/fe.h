@@ -1,6 +1,9 @@
 #ifndef AIR_CLEAN_C_FRONTEND_H
 #define AIR_CLEAN_C_FRONTEND_H
 
+/* Reserved x86-native runtime helper for direct/indirect clear-cache calls. */
+#define CIR_X64_CLEAR_CACHE "__air_c23_clear_cache_x64"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -9,11 +12,13 @@
 
 /* Original source infrastructure; tokens own immutable, NUL-terminated spelling. */
 typedef struct { const char *path; unsigned line,column; } SrcLoc;
-typedef enum { T_EOF, T_IDENT, T_NUMBER, T_STRING, T_CHARACTER, T_PUNCT, T_NL, T_HEADER, T_COMMENT, T_PRAGMA } TokenKind;
+enum { FE_X64_CRC32=1, FE_X64_BMI=2, FE_X64_BMI2=4 };
+typedef enum { T_EOF, T_IDENT, T_NUMBER, T_STRING, T_CHARACTER, T_PUNCT, T_NL, T_HEADER, T_COMMENT, T_PRAGMA, T_X64_TARGET_PRAGMA } TokenKind;
 typedef struct {
   TokenKind kind;
   unsigned char pack; /* #pragma pack admits 0, 1, 2, 4, 8 or 16. */
-  bool spaced,source_start; /* source_start marks a distinct source inclusion */
+  bool spaced,source_start,system_header;
+  unsigned char x64_isa; /* source_start marks a distinct source inclusion */
   /* Only UCN identifiers need a second string. If set, text is the
      semantic UTF-8 name followed by NUL, the original spelling, and NUL. */
   bool has_spelling;
@@ -30,13 +35,19 @@ typedef struct { const char **data; size_t len,cap; } Strs;
 typedef struct {
   bool c23,c2y,gnu,assembler_cpp,quiet,no_builtin_alloca,werror,hosted,plain_char_unsigned,short_wchar,short_enums,dump_macros,no_sse,keep_comments,auto_var_zero,strict_flex_arrays;
   bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
+  bool parse_target_pragmas;
+  unsigned char x64_isa; /* initial command-line target, before file-scope pragmas */
+  bool long_double_64; /* AMD64 SysV binary64 long double ABI */
+  bool x64_default_ms_abi; /* C declarators only, not the ELF/runtime ABI. */
   signed char warn_expansion_to_defined, expansion_to_defined_severity;
   bool warn_undef, error_date_time, pedantic_errors, warn_pedantic;
   int warn_c11_c23; /* zero pedantic default, positive enabled, negative disabled */
   int warn_free_labels, free_label_severity; /* -1 disabled/warning, 0 inherit, 1 enabled/error */
   bool warn_missing_declarations, warn_missing_prototypes, warn_vla, no_attributes;
   bool warn_strict_prototypes;
-  bool wall, wextra;
+  bool wall, wextra, preprocessed_linemarkers;
+  signed char unused_group, unused_const; /* negative off; zero default; positive level */
+  const char *diagnostic_main_file;
   int warn_implicit_int, implicit_int_severity, warn_return_type, return_type_severity;
   int warn_missing_param_type, missing_param_type_severity;
   int warn_old_style_definition; /* -1 disabled, 0 dialect default, 1 enabled */
@@ -50,7 +61,7 @@ typedef struct {
   int gnu89_inline; /* zero dialect default, positive GNU, negative ISO */
   int asm_words; /* zero dialect default; positive GNU spellings; negative ISO only */
   unsigned attr_warn_on, attr_warn_off, attr_warn_group;
-  Strs include_dirs, system_dirs, defines, cli_macros, forced_includes, dependencies, embed_dirs, macro_prefix_maps;
+  Strs quote_dirs, include_dirs, system_dirs, defines, cli_macros, forced_includes, dependencies, embed_dirs, macro_prefix_maps;
 } FeOptions;
 /* -fno-asm drops GNU keywords but cannot unreserve standard keywords.
    Double-underscore aliases are available independently of this option. */
@@ -141,6 +152,7 @@ typedef struct Var Var;
 typedef struct Expr Expr;
 typedef struct Stmt Stmt;
 enum { FE_FN_REPRODUCIBLE=1, FE_FN_UNSEQUENCED=2 };
+enum { FE_ADDR_FLAT, FE_ADDR_FS, FE_ADDR_GS };
 struct Type {
   TypeKind kind;
   unsigned size,align,bits,rank;
@@ -155,7 +167,8 @@ struct Type {
   Var *params; /* function parameter declarations, parameter order */
   bool explicit_int_sign; /* signed keyword provenance, inherited by typedefs only */
   bool transparent_union; /* GNU: fixed parameter ABI is the first member. */
-  bool ms_abi;
+  bool ms_abi, explicit_x64_abi;
+  unsigned char address_space; /* Object storage, not the value of a pointer. */
   unsigned char fn_effects; /* Observed attribute metadata, not optimization facts. */
   bool old_style; /* function definition uses default-promoted legacy ABI */
   bool enum_fixed; /* Explicit underlying type, including a forward declaration. */
@@ -187,6 +200,7 @@ struct Var {
   Var *lexical_owner; /* automatic object's function, or nested function's parent */
   unsigned capture_slot,capture_count; /* one-based object slot; count on its owning function */
   bool has_nested; /* this definition needs a private enclosing frame */
+  unsigned char x64_isa; /* function target ISA permissions, independent of macros */
   bool parameter_register; /* spelling on the definition, for va_start diagnostics */
   bool inferred_vm; /* capture the initializer's variable type after evaluating it */
   Type *declared_param_type; /* before array/function parameter adjustment */
@@ -204,8 +218,10 @@ typedef enum {
   X_INT,X_FLOAT,X_COMPLEX_VALUE,X_STRING,X_VAR,X_CAST,X_ADDR,X_DEREF,X_FIELD,X_CALL,X_INDEX,
   X_NEG,X_BNOT,X_NOT,X_ADD,X_SUB,X_MUL,X_DIV,X_MOD,X_SHL,X_SHR,X_AND,X_XOR,X_OR,
   X_LT,X_LE,X_GT,X_GE,X_EQ,X_NE,X_LAND,X_LOR,X_COMMA,X_ASSIGN,X_COND,
-  X_PREINC,X_PREDEC,X_POSTINC,X_POSTDEC,X_INIT_LIST,X_STMT_EXPR,X_VLA_SIZE,X_VLA_COUNT,X_NESTED_TYPE_REF,X_ATOMIC,X_UNREACHABLE,X_LABEL_ADDR,X_BIT_INTRINSIC,X_OVERFLOW,X_VA_START,X_VA_COPY,X_VA_END,X_VA_ARG,X_MEM_BUILTIN,X_CLEAR_PADDING,X_PREFETCH,X_FRAME_ADDRESS,X_RETURN_ADDRESS,X_ALLOCA,X_ABORT,X_ISNAN,X_SIGNBIT,X_INVALID_LITERAL
+  X_PREINC,X_PREDEC,X_POSTINC,X_POSTDEC,X_INIT_LIST,X_STMT_EXPR,X_VLA_SIZE,X_VLA_COUNT,X_NESTED_TYPE_REF,X_ATOMIC,X_UNREACHABLE,X_LABEL_ADDR,X_BIT_INTRINSIC,X_OVERFLOW,X_VA_START,X_VA_COPY,X_VA_END,X_VA_ARG,X_MEM_BUILTIN,X_CLEAR_PADDING,X_PREFETCH,X_FRAME_ADDRESS,X_RETURN_ADDRESS,X_ALLOCA,X_ABORT,X_X64_PAUSE,X_X64_COUNTER,X_X64_ROTATE,X_X64_FLAGS,X_X64_CARRY,X_X64_BMI,X_X64_CRC32,X_ISNAN,X_ISFINITE,X_SIGNBIT,X_INVALID_LITERAL,X_GNU_SETJMP,X_GNU_LONGJMP,
+  X_VECTOR_CMP, X_VECTOR_MOVEMASK, X_VECTOR_SHR_BYTES, X_VECTOR_BITWISE, X_VECTOR_MOVNTDQ
 } ExprKind;
+enum { FE_ATOMIC_GNU_FETCH=1, FE_ATOMIC_FETCH_NEW=2 };
 typedef struct FeNoDiscard FeNoDiscard;
 
 /* Keep Expr within 80 B (align 8, no long double padding): X_FLOAT stores raw
@@ -217,6 +233,7 @@ struct Expr {
   bool non_lvalue_initializer; /* GNU cast to union, not a compound literal. */
   bool register_compound; /* register compound literal or its indexed subobject. */
   bool real_raw; /* X_FLOAT: raw NaN payload bits; X_CLEAR_PADDING: volatile flag */
+  bool static_const_definition_seen; /* X_VAR: initialized definition visible at this use. */
   uint16_t real_exponent; /* X_FLOAT: x87 sign/exponent */
   Type *type;
   SrcLoc loc;
@@ -242,7 +259,7 @@ static inline Expr *fe_expr_c(const Expr *e) {
    so traversal never interprets an overlapping payload as a child or type. */
 static inline Type *fe_expr_of_type(const Expr *e) {
   return (e->kind==X_CAST || e->kind==X_VLA_SIZE || e->kind==X_VLA_COUNT ||
-          e->kind==X_INIT_LIST || e->kind==X_CLEAR_PADDING) ? e->of_type : NULL;
+          e->kind==X_INIT_LIST || e->kind==X_CLEAR_PADDING || e->kind==X_X64_CARRY) ? e->of_type : NULL;
 }
 static inline Stmt *fe_expr_statements(const Expr *e) {
   return e->kind==X_STMT_EXPR ? e->statements : NULL;
@@ -316,6 +333,7 @@ Type *p_parameter_declarator(Parser *p,Type *base,const char **name,bool abstrac
 Type *p_declarator(Parser *p,Type *base,const char **name, bool abstract);
 Type *p_typename(Parser *p);
 Type *p_post_attributes(Parser *p,Type *type,FeAttrs **attrs);
+int fe_unused_const_level(const FeOptions *o);
 bool fe_attr_option(FeOptions *options,const char *flag);
 bool fe_attr_enabled(const FeOptions *options,unsigned category);
 void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name);
@@ -349,6 +367,10 @@ Type *fe_char(bool unsigned_char);
 Type *fe_builtin_va_list(void);
 Type *fe_wchar(const FeOptions *options);
 Type *fe_integer(unsigned bits,bool uns,unsigned rank);
+/* Only the coincident binary64 representation needs a distinguishing
+   floating rank; ordinary float/double and default x87 retain their IDs. */
+enum { FE_FLOAT_LDOUBLE64_RANK=1 };
+Type *fe_long_double(const FeOptions *);
 Type *fe_basic(TypeKind kind,unsigned bits);
 Type *fe_complex(Type *component);
 bool fe_is_integer(Type *t);
@@ -380,6 +402,7 @@ bool p_try_integer_truth(Expr *e,bool *out);
 long double p_const_real(Parser *p,Expr *e);
 bool p_raw_real(Expr *e,uint64_t *bits,uint16_t *exp);
 void p_const_words(Parser *p,Expr *e,uint64_t *lo,uint64_t *hi);
+void p_static_init_words(Expr *e,uint64_t *lo,uint64_t *hi);
 const char *p_use_label(Parser *p,Tok name);
 void p_static_assertion(Parser *p);
 void p_record_inline_storage(Parser *p,Type *type,SrcLoc loc,const char *name);

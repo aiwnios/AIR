@@ -21,12 +21,14 @@ static unsigned va_regabi(CirType t) {
 static unsigned va_arg_address(Fn *s,unsigned cursor,CirType t) {
   if(!t.size)return frame(s,1,t.align);
   if(t.align>16)fe_error(s->at,"va_arg with stack alignment above 16 is not yet supported");
-  unsigned abi=va_regabi(t),ngp=0,nsse=0;
-  for(unsigned cls=abi;cls;cls>>=2){
+  unsigned abi=va_regabi(t),ngp=0;
+  bool whole_xmm=abi==AIR_ABI_SSE128;
+  unsigned nsse=whole_xmm;
+  for(unsigned cls=whole_xmm?0:abi;cls;cls>>=2){
     ngp+=(cls&3)==AIR_ABI_INTEGER;nsse+=(cls&3)==AIR_ABI_SSE;
   }
   unsigned stack_slot=byte_offset(s,cursor,8), old_stack=va_load(s,stack_slot,8), stack=old_stack;
-  unsigned align=t.align>8?t.align:8;
+  unsigned align=whole_xmm?16:t.align>8?t.align:8;
   if(align>8){
     unsigned add=rawimm(s,align-1);
     unsigned top=put(s,AIR_ADD,AIR_U64,stack,add,0,0);
@@ -54,7 +56,7 @@ static unsigned va_arg_address(Fn *s,unsigned cursor,CirType t) {
   if(nsse){unsigned advanced=byte_offset(s,sse,16*nsse);
     unsigned upd=va_pick(s,fit,advanced,sse);va_store(s,sse_slot,upd,4);}
   unsigned registers=byte_offset(s,cursor,16);registers=va_load(s,registers,8);
-  if(!(abi>>2)){
+  if(whole_xmm||!(abi>>2)){
     unsigned offset=(abi&3)==AIR_ABI_INTEGER?gp:sse;
     unsigned addr=put(s,AIR_ADD,AIR_U64,registers,offset,0,0);
     return va_pick(s,fit,addr,stack);

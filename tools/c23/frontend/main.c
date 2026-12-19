@@ -1,4 +1,5 @@
 #include "cir.h"
+#include "../debug_flags.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -48,10 +49,10 @@ static bool dir_prefix(const char *s,const char *dir) {
 
 int main(int argc,char **argv) {
   FeOptions o={.c23=true,.gnu=true,.hosted=true};
-  const char *in=NULL,*out="-",*depout=NULL,*target=NULL;
+  const char *in=NULL,*out="-",*depout=NULL,*target=NULL,*ignored_debug=NULL;
   bool end=false,preprocess=false,syntax=false,dep=false,dep_only=false,no_system=false,phony=false;
   bool standard_dirs=true,is_signed_char=true,asm_source_lines=false,no_line_markers=false;
-  bool signaling_nans=false,optimize_switches=false;
+  bool signaling_nans=false,optimize_switches=false,exceptions=false;
   bool debug=false,dump_cir=false, kernel=false, pic=true, pie=false, conserve_stack=false, unroll_loops=false, peel_loops=false, trace_tails=false;
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0;
@@ -85,6 +86,10 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-o")) out=argument(argc,argv,&i);
     else if(!strcmp(a,"-g"))debug=true;
     else if(!strcmp(a,"-g0"))debug=false;
+    else if(air_c23_ignored_debug_option(a)) {
+      if(!ignored_debug)ignored_debug=a;
+    } else if(!strcmp(a,"-fexceptions")||!strcmp(a,"-fno-exceptions"))
+      exceptions=!strcmp(a,"-fexceptions");
     else if (!strcmp(a,"-E")) preprocess=true;
     else if (!strcmp(a,"--assembler-cpp")) {
       o.assembler_cpp=true;
@@ -105,8 +110,20 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-fno-short-enums")) o.short_enums=false;
     else if (!strcmp(a,"-funsigned-bitfields") || !strcmp(a,"-fno-signed-bitfields")) o.unsigned_bitfields=true;
     else if (!strcmp(a,"-fsigned-bitfields") || !strcmp(a,"-fno-unsigned-bitfields")) o.unsigned_bitfields=false;
+    else if (pref(a,"-mabi=")) {
+      if (!strcmp(a+6,"sysv")) o.x64_default_ms_abi=false;
+      else if (!strcmp(a+6,"ms")) o.x64_default_ms_abi=true;
+      else fe_error((SrcLoc){0},"-mabi= expects sysv or ms");
+    }
+    else if(!strcmp(a,"-mbmi")||!strcmp(a,"-mno-bmi")||!strcmp(a,"-mbmi2")||!strcmp(a,"-mno-bmi2")){
+      unsigned char bit=a[strlen(a)-1]=='2'?FE_X64_BMI2:FE_X64_BMI;
+      if(!strncmp(a,"-mno-",5))o.x64_isa&=(unsigned char)~bit;
+      else o.x64_isa|=bit;
+    }
     else if (!strcmp(a,"-mno-sse") || !strcmp(a,"-mno-sse2")) cir_options.no_sse=true;
     else if (!strcmp(a,"-mno-80387") || !strcmp(a,"-mno-fp-ret-in-387")) cir_options.no_x87=true;
+    else if (!strcmp(a,"-mlong-double-64")) o.long_double_64=true;
+    else if (!strcmp(a,"-mlong-double-80")) o.long_double_64=false;
     else if(!strcmp(a,"-mgeneral-regs-only")) cir_options.no_sse=cir_options.no_x87=true;
     else if(!strcmp(a,"-mskip-rax-setup"))cir_options.skip_rax_setup=true;
     else if(!strcmp(a,"-mno-skip-rax-setup"))cir_options.skip_rax_setup=false;
@@ -117,6 +134,9 @@ int main(int argc,char **argv) {
       /* AIR's baseline pushes/allocates all local storage, and never
          enables MMX, 3DNow or AVX implicitly. */
     }
+    else if(!strcmp(a,"-fno-instrument-functions")) {
+      /* AIR never inserts implicit function entry/exit profiling hooks. */
+    }
     else if(!strcmp(a,"-fasynchronous-unwind-tables"))cir_options.async_unwind=true;
     else if(!strcmp(a,"-fno-asynchronous-unwind-tables"))cir_options.async_unwind=false;
     else if(!strcmp(a,"-mtune=generic")||
@@ -124,6 +144,11 @@ int main(int argc,char **argv) {
             !strcmp(a,"-fno-strict-overflow")||!strcmp(a,"-fno-stack-check")) {
       /* Generic scheduling, no unwind/stack-check table instrumentation,
          and no pointer/overflow UB assumptions are baseline AIR invariants. */
+    }
+    else if(!strcmp(a,"-fwrapv")||!strcmp(a,"-fno-wrapv")) {
+      /* AIR signed add/sub/mul are modular at the result width and the
+         optimizer does not assume these operations cannot overflow. Do
+         not change ICE rules, signed division, shifts or pointer math. */
     }
     else if(!strcmp(a,"-fstrict-flex-arrays=3"))o.strict_flex_arrays=true;
     else if(!strcmp(a,"-fno-stack-clash-protection")) {
@@ -200,6 +225,7 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-MP")) phony=true;
     else if (!strcmp(a,"-include")) fe_strpush(&o.forced_includes,argument(argc,argv,&i));
     else if (!strcmp(a,"-isystem")) fe_strpush(&o.system_dirs,argument(argc,argv,&i));
+    else if (pref(a,"-iquote")) fe_strpush(&o.quote_dirs,a[7]?a+7:argument(argc,argv,&i));
     else if (pref(a,"-fmacro-prefix-map=")) {
       const char *map=a+sizeof("-fmacro-prefix-map=")-1;
       if (!strchr(map,'=')) fe_error((SrcLoc){0},"invalid -fmacro-prefix-map; expected OLD=NEW");
@@ -228,6 +254,7 @@ int main(int argc,char **argv) {
       if(!strcmp(a,"-Wall"))o.wall=true;else o.wextra=true;
       (void)fe_attr_option(&o,a);
     }
+    else if(!strcmp(a,"--preprocessed-linemarkers"))o.preprocessed_linemarkers=true;
     else if(fe_attr_option(&o,a)) continue;
     else if(!strcmp(a,"-Wimplicit-function-declaration"))o.warn_implicit_function=1;
     else if(!strcmp(a,"-Wno-implicit-function-declaration"))o.warn_implicit_function=-1;
@@ -273,8 +300,7 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-Wno-missing-prototypes"))o.warn_missing_prototypes=false;
     else if(!strcmp(a,"-Wvla"))o.warn_vla=true;
     else if(!strcmp(a,"-Wno-vla"))o.warn_vla=false;
-    else if(!strcmp(a,"-Wunused")||
-            (pref(a,"-Wno-")&&strcmp(a,"-Wno-error"))) {
+    else if(pref(a,"-Wno-")&&strcmp(a,"-Wno-error")) {
       /* Implicit declarations/types and invalid explicit returns are
          always diagnosed. Groups enable only implemented diagnostic kinds;
          a disabled kind never affects generated code. */
@@ -299,9 +325,10 @@ int main(int argc,char **argv) {
     } else if(!strcmp(a,"-mcmodel=kernel"))kernel=true;
     else if(!strcmp(a,"-mcmodel=small"))kernel=false;
     else if (!strcmp(a,"-fno-common")) { /* Tentative storage is defined by this frontend. */ }
-    else if (!strcmp(a,"-fno-function-sections") || !strcmp(a,"-fno-data-sections")) {
-      /* Default emission groups symbols by section; explicit section attributes still apply. */
-    }
+    else if (!strcmp(a,"-ffunction-sections") || !strcmp(a,"-fno-function-sections"))
+      cir_options.function_sections=!strcmp(a,"-ffunction-sections");
+    else if (!strcmp(a,"-fdata-sections") || !strcmp(a,"-fno-data-sections"))
+      cir_options.data_sections=!strcmp(a,"-fdata-sections");
     /* Native x86 floating instructions preserve signaling exceptions; AIR
        does not use a fast-math mode that assumes signaling NaNs impossible. */
     else if (!strcmp(a,"-fsignaling-nans")) signaling_nans=true;
@@ -317,6 +344,8 @@ int main(int argc,char **argv) {
     }
     else fe_error((SrcLoc){0},"unsupported frontend option: %s",a);
   }
+  if(exceptions)fe_error((SrcLoc){0},"exception handling is unsupported: -fexceptions");
+  air_c23_warn_debug_options("airc23-fe",ignored_debug);
   cir_options.scalar_mem2reg &= opt_tier>=2;
   /* Keep the explicitly selected legacy pass available. An explicit scoped
      setting takes precedence over the tier default. */
@@ -331,6 +360,7 @@ int main(int argc,char **argv) {
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
   if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
   o.no_sse=cir_options.no_sse;
+  if(o.long_double_64)cir_options.no_x87=true;
   if(kernel&&pic)fe_error((SrcLoc){0},"kernel code model does not support PIC or PIE");
   if(kernel_stack8&&(!kernel||!no_red_zone||!cir_options.no_sse||!cir_options.no_x87))
     fe_error((SrcLoc){0},"8-byte incoming stack requires kernel code model, no red zone, no SSE and no x87");
@@ -363,6 +393,8 @@ int main(int argc,char **argv) {
   if((o.assembler_i386||o.assembler_tune_i386||asm_source_lines)&&
       (!o.assembler_cpp||(!preprocess&&!dep_only)))
     fe_error((SrcLoc){0},"this target profile is only for assembler preprocessing");
+  if(o.long_double_64&&o.assembler_i386)
+    fe_error((SrcLoc){0},"-mlong-double-64 is only supported for the x86-64 ELF target");
   if(o.assembler_tune_i386&&!o.assembler_i386)
     fe_error((SrcLoc){0},"i386 tune requires the assembler i386 target profile");
   if (standard_dirs) {
@@ -376,6 +408,7 @@ int main(int argc,char **argv) {
   o.standard_year=standard?(unsigned)strtoul(standard,NULL,10)/100:1989;
   if(o.standard_year<1999&&o.gnu89_inline<0)fe_error((SrcLoc){0},"ISO inline rules require C99 or later");
   o.emit_pragmas=preprocess&&!dep_only&&!o.dump_macros&&!o.assembler_cpp;
+  o.parse_target_pragmas=!preprocess&&!dep_only&&!o.assembler_cpp;
   Tokens t=fe_pp(in,fe_read(in),&o);
   if (dep) {
     FILE *f=fe_open_output(depout ? depout : dep_only ? out : "-");
@@ -403,6 +436,7 @@ int main(int argc,char **argv) {
     else fe_print_tokens(f,&t);
     finish(f); return fe_semantic_failed() ? 1 : 0;
   }
+  if(syntax)o.unused_const=-1; /* GCC diagnoses unused file objects when emitting. */
   Var *program=fe_parse(&t,&o);
   if (fe_semantic_failed()) return 1;
   if (syntax) return 0;

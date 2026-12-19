@@ -43,9 +43,13 @@ struct Switch {
   Switch *outer; VM *origin; ExprScope *expr;
 };
 typedef struct InlineStorage InlineStorage;
+typedef struct UnusedConst UnusedConst;
+struct UnusedConst { Var *var; SrcLoc loc; UnusedConst *next; };
+enum { UNUSED_CONST_RECORDED = 1u<<8 };
 typedef struct {
   Bindings linkage;
   InlineStorage *inline_storage;
+  UnusedConst *unused_consts;
   unsigned loop_depth, unique;
   Label *labels;
   Jump *indirect;
@@ -59,7 +63,11 @@ struct Scope {
   Label *labels; Var *pending_auto; bool function_entry;
 };
 
-Tok p_next(Parser *p) { Tok t=p_peek(p); if (p->pos<p->len) ++p->pos; return t; }
+Tok p_next(Parser *p) {
+  Tok t=p_peek(p); if (p->pos<p->len) ++p->pos;
+  if(t.kind==T_X64_TARGET_PRAGMA)fe_error(t.loc,"#pragma GCC target option must be between file-scope declarations");
+  return t;
+}
 bool p_accept(Parser *p,const char *s) {
   if (!fe_eq(p_peek(p),s)) return false;
   if(p->pos<p->len)++p->pos;
@@ -164,9 +172,35 @@ void p_enter(Parser *p) {
 bool p_file_scope(Parser *p) { return p->scope && !p->scope->parent; }
 static void warn_unused_binding(Parser *p,Binding *b) {
   Var *v=b->var;
-  if(v->unused_check && !v->referenced &&
+  if(v->unused_check && v->unused_check!=UNUSED_CONST_RECORDED && !v->referenced &&
      !(v->attrs && v->attrs->maybe_unused) && fe_attr_enabled(p->options,v->unused_check))
     fe_warn(v->loc,"unused %s '%s'",v->unused_check==FE_UNUSED_PARAMETER?"parameter":"variable",b->name);
+}
+/* File-scope read-only objects have their own GCC diagnostic. Level 1
+   uses the logical filename, as GCC does for #line and GNU linemarkers;
+   level 2 includes user headers but leaves system headers alone. */
+static void record_unused_const(Parser *p,Var *v,Type *t,Tok site){
+  while(t->kind==TY_ARRAY)t=t->base;
+  int level=fe_unused_const_level(p->options);
+  const char *main=p->options?p->options->diagnostic_main_file:NULL;
+  bool warn=level&&!t->is_volatile&&!site.system_header&&
+    (level==2||!main||!strcmp(site.loc.path,main));
+  if(v->unused_check==UNUSED_CONST_RECORDED){
+    /* The latest declaration represents a tentative definition until a
+       real initializer fixes its source location. */
+    for(UnusedConst *a=p->scope->ctx->unused_consts;a;a=a->next)if(a->var==v){
+      a->loc=warn?site.loc:(SrcLoc){0};break;
+    }
+  }else if(warn){
+    UnusedConst *a=fe_alloc(sizeof(*a));
+    *a=(UnusedConst){v,site.loc,p->scope->ctx->unused_consts};
+    p->scope->ctx->unused_consts=a;
+    v->unused_check=UNUSED_CONST_RECORDED;
+  }
+}
+static bool file_const_type(Type *t){
+  for(;t->kind==TY_ARRAY;t=t->base)if(t->is_const)return true;
+  return t->is_const;
 }
 void p_leave(Parser *p) {
   Scope *leaving=p->scope;
@@ -183,6 +217,14 @@ void p_leave(Parser *p) {
   p->scope=leaving->parent;
   free_binding_indexes(names);free_binding_indexes(&leaving->tags);
   if(!p->scope){
+    for(UnusedConst *a=leaving->ctx->unused_consts;a;){
+      UnusedConst *next=a->next;
+      Var *v=a->var;
+      if(a->loc.path&&!v->referenced&&
+         !(v->attrs&&(v->attrs->maybe_unused||v->attrs->used||v->attrs->retain)))
+        fe_warn(a->loc,"'%s' defined but not used [-Wunused-const-variable=]",v->name);
+      free(a);a=next;
+    }
     free_binding_indexes(&leaving->ctx->linkage);
     free(leaving->ctx);
   }
@@ -291,6 +333,7 @@ static Var *global(Parser *p,VarKind k,const char *name,Type *t,SrcLoc loc,unsig
    even if the canonical linkage object already has a prototype. */
 Var *p_implicit_function(Parser *p,Tok name,Type **view) {
   Type *t=fe_basic(TY_FN,0);
+  t->ms_abi=p->options->x64_default_ms_abi;
   t->base=fe_integer(32,false,3);
   Var *v=global(p,V_FUNCTION,name.text,t,name.loc,SC_EXTERN);
   if(p->options->warn_implicit_function>0||
@@ -471,8 +514,26 @@ static void old_style_definition_diagnostic(Parser *p,SrcLoc loc) {
   fe_group_warn(loc,severity,"old-style function definition [%s]",
                 promoted?"-Werror=old-style-definition":"-Wold-style-definition");
 }
+static bool ms_entry_source_scalar(Type *t,bool result){
+  if(t->kind==TY_VOID)return result;
+  if(t->kind==TY_PTR)return t->size==8;
+  if(t->kind==TY_FLOAT)return (t->bits==32&&t->size==4)||(t->bits==64&&t->size==8);
+  if(fe_is_bool(t))return t->size==1;
+  if(t->kind==TY_INT&&!t->rank)return false; /* _BitInt ABI is not verified. */
+  return fe_is_integer(t)&&t->bits==8*t->size&&
+    (t->size==1||t->size==2||t->size==4||t->size==8);
+}
 static void function_body(Parser *p,Var *v,Type *t,SrcLoc loc) {
-  if(t->ms_abi)fe_error(loc,"native ms_abi function definitions are not implemented");
+  if(t->ms_abi){
+    if(!t->prototype||t->old_style||t->vararg||v->lexical_owner)
+      fe_error(loc,"ms_abi definition requires a non-variadic fixed prototype");
+    if(!ms_entry_source_scalar(t->base,true))
+      fe_error(loc,"ms_abi definition requires a scalar or void result");
+    unsigned n=0;
+    for(Var *v=t->params;v;v=v->next)
+      if(++n>64||!ms_entry_source_scalar(v->type,false))
+        fe_error(v->loc,"ms_abi definition supports at most 64 scalar parameters");
+  }
   if (v->body) fe_error(loc,"redefinition of function '%s'",v->name);
   if(t->prototype_vla_star)
     fe_semantic_error(loc,"array [*] is only allowed in function prototype scope");
@@ -543,6 +604,7 @@ static Expr *infer_object(Parser *p,Type *placeholder,Type **result,const char *
   Type *u=fe_alloc(sizeof(*u)); *u=*t;
   u->is_const=placeholder->is_const; u->is_volatile=placeholder->is_volatile;
   u->is_atomic=placeholder->is_atomic; u->is_restrict=false;
+  u->address_space=placeholder->address_space;
   if(placeholder->is_restrict)u=fe_restrict_type(u,e->loc,NULL);
   /* Alignment specifiers and attributes on the auto/typeof declaration
      apply to the deduced object after its type is known. */
@@ -647,6 +709,7 @@ typedef struct {
   bool separator,initialized;
 } SelectionDeclaration;
 static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selection) {
+  unsigned char x64_isa=file?p_peek(p).x64_isa:0;
   Tok begin=p_peek(p); Stmt *out=statement(S_BLOCK,begin.loc); Stmt **tail=&out->body;
   if (is_assert(p)) { p_static_assertion(p); return out; }
   /* C90 permits a function definition without declaration-specifiers. Only
@@ -696,10 +759,12 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
   }
   bool first=true;
   do {
-    const char *name=NULL; SrcLoc loc=p_peek(p).loc;
+    const char *name=NULL; Tok decl=p_peek(p);SrcLoc loc=decl.loc;
     FeAttrs *attrs=NULL;fe_attr_merge(&attrs,leading);
     Type *t=p_declarator_attrs(p,base,&name,false,&attrs);
     if (!name) fe_error(loc,"missing declarator name");
+    if(t->address_space&&!(sc&SC_TYPEDEF))
+      fe_error(loc,"x86 named address space object declarations are unsupported; use a pointer to qualified storage");
     if(implicit_result){
       if(t->kind!=TY_FN || (!t->old_style&&!fe_eq(p_peek(p),"{")))
         fe_error(loc,"omitted declaration specifiers require a function definition");
@@ -834,7 +899,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
                    attrs->visibility||attrs->always_inline))
           fe_error(loc,"linkage or always-inline attributes on a nested function are not supported");
         Var *v=variable(V_FUNCTION,name,t,loc);
-        v->internal=true;v->lexical_owner=p->function;
+        v->internal=true;v->lexical_owner=p->function;v->x64_isa=p->function->x64_isa;
         size_t len=strlen(name)+64;
         char *symbol=fe_alloc(len);
         snprintf(symbol,len,".c23.nested.%u.%s",p->scope->ctx->unique++,name);
@@ -880,6 +945,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
       if(attrs&&attrs->alias&&!file)fe_error(attrs->loc,"alias declarations require file scope");
       Var *v=global(p,V_FUNCTION,name,t,loc,sc); set_asm_name(v,asm_name,loc);
       v->inline_hint|=!!(sc&SC_INLINE);
+      v->x64_isa|=x64_isa;
       if(file&&(!(sc&SC_INLINE)||(sc&SC_EXTERN)))v->inline_file_external=true;
       merge_link_attrs(v,attrs);
       if (!file) p_bind(p,v);
@@ -941,7 +1007,6 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
         unsigned link_storage=sc|((file&&(sc&SC_CONSTEXPR))?SC_STATIC:0);
         v=global(p,V_OBJECT,name,t,loc,link_storage); set_asm_name(v,asm_name,loc);
         merge_link_attrs(v,attrs);
-        if(file && v->internal)v->unused_check=FE_UNUSED_VARIABLE;
         if(!file){
           if(p->options&&p->options->c23&&(t->kind==TY_STRUCT||t->kind==TY_UNION)&&
              !t->incomplete&&!v->type->incomplete)bind_record_extern(p,v,t,loc);
@@ -949,6 +1014,12 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
         }
         v->is_constexpr=!!(sc&SC_CONSTEXPR) || v->is_constexpr;
         bool has_init=inferred||p_accept(p,"=");
+        if(file&&v->internal){
+          if(file_const_type(t)){
+            if(has_init||(!v->initializer&&(v->defined||!(sc&SC_EXTERN))))
+              record_unused_const(p,v,t,decl);
+          }else v->unused_check=FE_UNUSED_VARIABLE;
+        }
         /* C23: a file-scope TLS object without extern is a definition, even
            without an initializer. Unlike an ordinary tentative definition it
            must already have a complete composite type, and cannot be repeated. */
@@ -1386,6 +1457,8 @@ static FeAsmArg *asm_args(Parser *p,Strs *names,bool output,SrcLoc statement_loc
     if (!arg->constraint[0] || output != (arg->constraint[0]=='=' || arg->constraint[0]=='+'))
       fe_error(t.loc,"invalid %s asm constraint '%s'",output?"output":"input",arg->constraint);
     p_expect(p,"(");arg->expr=p_expr(p);p_expect(p,")");
+    if(arg->expr->type->address_space)
+      fe_error(t.loc,"inline assembly operands in x86 named address spaces are unsupported; use an explicit value temporary");
     if (p_nested_designator(arg->expr)) p_require_complete_value(arg->expr);
     if (output && (!asm_lv(arg->expr) || arg->expr->type->is_const))
       fe_error(t.loc,"asm output must be a modifiable lvalue");
@@ -1695,6 +1768,10 @@ static void link_aliases(Parser *p) {
     if(v->attrs->section&&(!target->attrs||!target->attrs->section||
                           strcmp(v->attrs->section,target->attrs->section)))
       fe_error(v->attrs->loc,"alias '%s' must use the same section as its target",v->name);
+    if(v->kind==V_FUNCTION&&(v->type->ms_abi||target->type->ms_abi)&&
+       (!v->type->prototype||!target->type->prototype||
+        !fe_types_compatible(v->type,target->type,true)))
+      fe_error(v->attrs->loc,"ms_abi alias '%s' requires the same calling convention and prototype as its target",v->name);
     if(v->kind==V_OBJECT){
       if(v->link_alignment>target->link_alignment)
         fe_error(v->attrs->loc,"alias '%s' requires greater alignment than its target",v->name);
@@ -1715,6 +1792,7 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
   p.eof=(Tok){.kind=T_EOF,.text="",.loc=p.len?p.toks[p.len-1].loc:(SrcLoc){0}};
   p_init_type_words(&p);
   while (p_peek(&p).kind!=T_EOF) {
+    if(p_peek(&p).kind==T_X64_TARGET_PRAGMA){++p.pos;continue;}
     if (p_accept(&p,";")) continue;
     size_t before=p.pos;
     if (bracket_attributes(&p)) {
@@ -1755,6 +1833,12 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
   }
   check_inline_storage(&p);
   link_aliases(&p);
+  if(options&&options->hosted&&options->x64_default_ms_abi){
+    for(const Var *v=p.globals;v;v=v->next)
+      if(v->kind==V_FUNCTION&&!v->internal&&(v->defined||v->link_alias)&&
+         v->type->ms_abi&&!strcmp(linked_name(v),"main"))
+        fe_error(v->loc,"hosted ELF main requires sysv_abi with -mabi=ms");
+  }
   p_leave(&p);
   return p.globals;
 }

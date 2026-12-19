@@ -8,13 +8,14 @@ typedef struct {
   const char *name,*constraint,*fixed_register;
   const char *symbol,*frame_symbol; int64_t addend;
   unsigned bits,object; /* CIR address identity for shared register operands */
-  bool output,addressable,integer_const,is_unsigned,stack_pointer,integer_type;
+  bool output,addressable,integer_const,is_unsigned,stack_pointer,integer_type,vector_xmm;
   uint64_t imm;
 } AirCAsmOperand;
-typedef enum { ASM_IMMEDIATE,ASM_REGISTER,ASM_MEMORY,ASM_FRAME_MEMORY,ASM_ADDRESS,ASM_SYMBOL,ASM_FLAG } AirCAsmLocation;
+typedef enum { ASM_IMMEDIATE,ASM_REGISTER,ASM_MEMORY,ASM_FRAME_MEMORY,ASM_ADDRESS,ASM_SYMBOL,ASM_FLAG,ASM_XMM_VECTOR } AirCAsmLocation;
 typedef struct {
   AirCAsmLocation loc;
   int pin; /* physical AIR register; load address for memory or value for register */
+  unsigned xmm; /* reserved native scratch XMM for a 128-bit vector operand */
   bool load_input,read_output;
   const char *setcc; /* generated mnemonic, not an authored text operand */
 } AirCAsmBinding;
@@ -36,7 +37,7 @@ bool fe_asm_flag_constraint(const char *constraint);
 void fe_asm_check_flag_output(SrcLoc loc,const char *constraint,Type *type);
 AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,
   const AirCAsmOperand *ops,unsigned nops,const Strs *clobbers,const Strs *labels,unsigned site_id,const char *active_section,
-  bool spelling_only);
+  bool fixed_address,bool spelling_only);
 void fe_asm_measure_at(const AirCAsmPlan *,size_t function_offset,
   const unsigned char **bytes,unsigned *length);
 #endif

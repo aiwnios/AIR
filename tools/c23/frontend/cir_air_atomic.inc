@@ -1,11 +1,7 @@
 /* C23 atomics strengthen legal C memory orders to seq_cst. AMD64 provides
    aligned non-tearing loads, and XCHG/locked RMW operations serialize stores.
-   Use an AIR opaque instruction for loads/exchange/fences, preserving the
-   compiler barriers and avoiding unintended read-modify-write on const data. */
-static void apin(Fn *s,unsigned r){
-  for(int j=0;j<s->f.npins;j++)if((unsigned)s->f.pin_regs[j]==r)return;
-  s->f.pin_regs[s->f.npins++]=(int)r;
-}
+   Use explicit memory barrier ops for loads and exchange, preserving widths
+   and avoiding unintended read-modify-write on const data. Fences are opaque. */
 static void araw(Fn *s,const uint8_t *bytes,unsigned n){
   AirFunction *f=&s->f;unsigned j=f->nasms;
   f->asms=more(f->asms,&f->asmcap,j+1,sizeof *f->asms);
@@ -20,24 +16,16 @@ static unsigned asize(Fn *s,CirType t,bool fp_ok){
   return mem_width(s,t);
 }
 static unsigned aload(Fn *s,CirType t,unsigned address){
-  static const uint8_t ops[4][4]={{0x45,0x0f,0xb6,0x12},{0x45,0x0f,0xb7,0x12},{0x45,0x8b,0x12},{0x4d,0x8b,0x12}};
-  unsigned n=asize(s,t,true),k=n==1?0:n==2?1:n==4?2:3;
-  apin(s,10);
-  put(s,AIR_PIN_SET,AIR_U64,address,0,10,0);
-  araw(s,ops[k],n<=2?4:3);
-  unsigned old=put(s,AIR_PIN_GET,AIR_U64,0,0,10,0);
+  unsigned n=asize(s,t,true);
+  unsigned old=put(s,AIR_X64_ATOMIC_LOAD,AIR_U64,address,0,(int)n,0);
   return fp(t)?put(s,AIR_BITCAST_I2F,word(s,t),old,0,0,0):normalize(s,old,t);
 }
 static unsigned axchg(Fn *s,CirType t,unsigned address,unsigned value){
-  /* xchg %r11{b,w,d},(%r10) is implicitly locked, without a LOCK prefix. */
-  static const uint8_t ops[4][4]={{0x45,0x86,0x1a},{0x66,0x45,0x87,0x1a},{0x45,0x87,0x1a},{0x4d,0x87,0x1a}};
-  unsigned n=asize(s,t,true),k=n==1?0:n==2?1:n==4?2:3;
-  apin(s,10);apin(s,11);
-  put(s,AIR_PIN_SET,AIR_U64,address,0,10,0);
+  unsigned n=asize(s,t,true);
   if(fp(t))value=put(s,AIR_BITCAST_F2I,AIR_U64,value,0,0,0);
-  put(s,AIR_PIN_SET,AIR_U64,value,0,11,0);
-  araw(s,ops[k],n==2?4:3);
-  unsigned old=put(s,AIR_PIN_GET,AIR_U64,0,0,11,0);
+  /* x86 instructions accept ordinary allocated operands: there is no need
+     to pin R10/R11 across other operations such as ELF TLS helper calls. */
+  unsigned old=put(s,AIR_X64_ATOMIC_EXCHANGE,AIR_U64,address,value,(int)n,0);
   return fp(t)?put(s,AIR_BITCAST_I2F,word(s,t),old,0,0,0):normalize(s,old,t);
 }
 static unsigned lower_atomic(Fn *s,const CirInst *i,unsigned a,unsigned b){

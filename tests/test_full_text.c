@@ -10,7 +10,8 @@ static void all_opcodes(void) {
     int aux=0, imm=0;
     switch (op) {
     case AIR_SEXT: case AIR_ZEXT: case AIR_LOAD: case AIR_STORE: case AIR_ATOMIC_RMW:
-    case AIR_BOUNDS_CHECK: aux=4; break;
+    case AIR_BOUNDS_CHECK: case AIR_X64_SEG_LOAD: case AIR_X64_SEG_STORE:
+    case AIR_X64_ATOMIC_EXCHANGE: case AIR_X64_ATOMIC_LOAD: case AIR_X64_CRC32: aux=4; break;
     case AIR_PIN_GET: case AIR_PIN_SET: aux=12; break;
     case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL: imm=8; break;
     default: break;
@@ -31,18 +32,32 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nflags 1 0 0 0\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
         "2 = sysv_va_start u64 0 0 0 0 0\nret 1\n");
-    if (op == AIR_X64_CTZ)
+    if (op==AIR_X64_TZCNT||op==AIR_X64_BMI)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
-        "2 = x64_ctz u64 0 0 0 8 0\nret 2\n");
+        "2 = %s u64 0 %d 0 %d 0\nret 2\n",name,op==AIR_X64_BMI?1:0,op==AIR_X64_BMI?36:4);
+    if (op == AIR_X64_CRC32)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
+        "2 = x64_crc32 u64 0 1 0 4 0\nret 2\n");
+    if (op == AIR_X64_CTZ || op == AIR_X64_BSR32 || op == AIR_X64_BSR64)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
+        "2 = %s u64 0 0 0 %d 0\nret 2\n",name,op==AIR_X64_CTZ?8:0);
     if (op == AIR_FCONVERT)
       n = snprintf(text,sizeof text,"air 3\nfn f f64 f32\nblock 0\n"
         "0 = arg f32 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"
         "2 = fconvert f64 0 0 0 0 0\nret 2\n");
-    if (op == AIR_V128_BIN_MEM)
+    if (op == AIR_X64_V128_MOVNTDQ)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+        "2 = x64_v128_movntdq u64 0 1 0 0 0\nret 0\n");
+    if (op == AIR_V128_BIN_MEM || op==AIR_X64_V128_CMP ||
+        op==AIR_X64_V128_MOVEMASK || op==AIR_X64_V128_SHR_BYTES)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
-        "2 = v128_bin_mem u64 0 1 1 2 0\nret 0\n");
+        "2 = %s u64 0 1 1 %d 0\nret 0\n",name,
+        op==AIR_X64_V128_MOVEMASK?0:2);
 #if AIR_EXPERIMENTAL_E2K_PACKED
     if (op == AIR_V128_ARITH_MEM)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nfeature e2k-qp\nblock 0\n"
@@ -121,6 +136,19 @@ static void diagnostics(void) {
   air_relocs_dispose(&r);
   air_text_free(p);
 
+  const char *stream="air 3\nfn f u64 u64 u64\nblock 0\n"
+    "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+    "2 = x64_v128_movntdq u64 0 1 0 0 0\nret 0\n";
+  p=air_text_parse(stream,strlen(stream),NULL);
+  assert(p);
+  AirFunction *stream_fn=air_text_function(p);
+  assert(!air_compile_detailed(AIR_TARGET_AARCH64,stream_fn,&code,&r,&error));
+  assert(!code.bytes && !r.items && strstr(error.message,"x64 SSE2 vector operation"));
+  stream_fn->x64_no_sse=1;
+  assert(!air_compile_detailed(AIR_TARGET_X64_SYSV,stream_fn,&code,&r,&error));
+  assert(!code.bytes && !r.items && strstr(error.message,"SSE instruction required but disabled"));
+  air_text_free(p);
+
   const char *odd_raw="air 3\nfn f u64\nraw 90 0 0\nblock 0\n"
     "0 = raw_asm u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 42\nret 1\n";
   p=air_text_parse(odd_raw,strlen(odd_raw),NULL);
@@ -128,6 +156,75 @@ static void diagnostics(void) {
   assert(!air_compile_detailed(AIR_TARGET_RV64,air_text_function(p),&code,&r,&error));
   assert(error.line==5 && strstr(error.message,"unaligned inline assembly"));
   assert(!code.bytes && !r.items);
+  air_text_free(p);
+}
+
+static void explicit_segments(void) {
+  const char *text="air 3\nfn f u64 u64 u64\nblock 0\n"
+    "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+    "2 = x64_seg_load u64 0 0 0 8 1\n3 = x64_seg_store u64 1 2 0 8 0\nret 2\n";
+  AirTextProgram *p=air_text_parse(text,strlen(text),NULL);
+  assert(p);
+  AirMachineCode mc={0}; AirCompileError error={0};
+  for(int target=AIR_TARGET_X64_SYSV;target<=AIR_TARGET_X64_WIN64;target++){
+    assert(air_compile_detailed((AirTarget)target,air_text_function(p),&mc,NULL,&error));
+    assert(mc.size && memchr(mc.bytes,0x64,mc.size) && memchr(mc.bytes,0x65,mc.size));
+    air_machine_code_dispose(&mc);
+  }
+  assert(!air_compile_detailed(AIR_TARGET_AARCH64,air_text_function(p),&mc,NULL,&error));
+  assert(!mc.bytes && error.line==6 && strstr(error.message,"explicit segment access requires x86-64"));
+  assert(!air_compile_copy(AIR_TARGET_RV64,air_text_function(p),&mc));
+  assert(!mc.bytes);
+  air_text_function(p)->v[2].imm=2;
+  assert(!air_compile(AIR_TARGET_X64_SYSV,air_text_function(p),&mc));
+  assert(!mc.bytes);
+  air_text_free(p);
+}
+
+static void explicit_atomic_exchange(void) {
+  const char *text="air 3\nfn f u64 u64 u64\nblock 0\n"
+    "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+    "2 = x64_atomic_exchange u64 0 1 0 2 0\nret 2\n";
+  AirTextProgram *p=air_text_parse(text,strlen(text),NULL);
+  assert(p);
+  AirFunction *f=air_text_function(p);
+  AirMachineCode mc={0}; AirCompileError error={0};
+  for(int target=AIR_TARGET_X64_SYSV;target<=AIR_TARGET_X64_WIN64;target++){
+    assert(air_compile_detailed((AirTarget)target,f,&mc,NULL,&error));
+    assert(mc.size && memchr(mc.bytes,0x87,mc.size));
+    air_machine_code_dispose(&mc);
+  }
+  assert(!air_compile_detailed(AIR_TARGET_AARCH64,f,&mc,NULL,&error));
+  assert(!mc.bytes && error.line==6 && strstr(error.message,"x64 atomic exchange requires x86-64"));
+  assert(!air_compile_copy(AIR_TARGET_RV64,f,&mc) && !mc.bytes);
+  f->v[2].aux=3;
+  assert(!air_compile_detailed(AIR_TARGET_X64_SYSV,f,&mc,NULL,&error) && !mc.bytes);
+  f->v[2].op=AIR_X64_ATOMIC_LOAD;
+  f->v[2].aux=2;
+  assert(!air_compile_detailed(AIR_TARGET_AARCH64,f,&mc,NULL,&error));
+  assert(!mc.bytes && error.line==6 && strstr(error.message,"x64 atomic load requires x86-64"));
+  assert(air_compile_detailed(AIR_TARGET_X64_SYSV,f,&mc,NULL,&error));
+  assert(mc.bytes && memchr(mc.bytes,0xb7,mc.size)); /* movzx of a word */
+  air_machine_code_dispose(&mc);
+  f->v[2].aux=3;
+  assert(!air_compile_detailed(AIR_TARGET_X64_SYSV,f,&mc,NULL,&error) && !mc.bytes);
+  air_text_free(p);
+
+  const char *tls="air 3\nfn f u64\ncall 0 0 0 0 1 0 0 0 0 0\nblock 0\n"
+    "0 = call u64 0 0 0 0 0\nret 0\n";
+  p=air_text_parse(tls,strlen(tls),NULL);
+  assert(p); f=air_text_function(p);
+  f->calls[0].x64_tls_gd=1;
+  f->calls[0].tls_gd_data_idx=1;
+  AirRelocs rel={0};
+  assert(air_compile_detailed(AIR_TARGET_X64_SYSV,f,&mc,&rel,&error));
+  assert(mc.bytes && rel.count==2);
+  air_machine_code_dispose(&mc);
+  air_relocs_dispose(&rel);
+  /* The new op avoids pins; explicit unsafe TLS+pins remains rejected. */
+  f->npins=1; f->pin_regs[0]=10;
+  assert(!air_compile_detailed(AIR_TARGET_X64_SYSV,f,&mc,&rel,&error));
+  assert(!mc.bytes && !rel.items && strstr(error.message,"invalid AIR function"));
   air_text_free(p);
 }
 
@@ -176,6 +273,8 @@ static void risc_leaf_frames(void) {
 
 int main(void) {
   all_opcodes();
+  explicit_segments();
+  explicit_atomic_exchange();
   relocs();
   diagnostics();
   risc_leaf_frames();

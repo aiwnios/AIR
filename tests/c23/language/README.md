@@ -23,3 +23,17 @@ The nested-VLA probe keeps a 256-byte-aligned array live across an 11-argument c
 | Clang 23.1.5 | 45/47 | 25/26 | 25/26 |
 
 Flags: `-std=c23 -pedantic-errors`; the optimized run additionally uses `-O2`. Clang accepted the negative enum case with no diagnostic. The explicitly unsigned-char enum cannot represent −1 ([WG14 N3220](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n3220.pdf), §6.7.3.3 constraints). Clang also rejected `(static int){9}`, a valid static-duration compound literal (§6.5.3.6), so its executable was not available. These host observations are not AIR backend measurements. Multi-declarator type inference is deliberately not a mandatory rejection: the draft makes underspecified declarations with multiple ordinary identifiers implementation-defined (§6.7.1 ¶12).
+
+
+The native x86-64 ELF GNU non-local-jump differential (`air_c23_x64_gnu_nonlocal`)
+uses the GCC five-word `__builtin_setjmp` buffer, not the libc `jmp_buf` ABI.
+AIR supports direct statement/return uses and controlling conditions (optionally
+negated or compared with an integer constant). `__builtin_longjmp` requires
+an integer constant `1`. The destination must be a live, older activation on the
+same thread; the builtins do not save signal masks. See the [GCC builtin
+contract](https://gcc.gnu.org/onlinedocs/gcc/Nonlocal-Gotos.html). Capturing in an `ms_abi` definition,
+combining a capture with a local VLA or nonvolatile inline-asm register state,
+and generating nonstandard stack layouts or CET shadow-stack code are not supported.
+The mixed GCC/AIR test covers both jump directions, two live pads from the same
+site, dynamic stack restoration, forced nonvolatile-register clobbers in skipped
+frames, ELF unwinding after the second return, and pthread termination.

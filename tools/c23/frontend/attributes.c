@@ -5,6 +5,15 @@
 #include <string.h>
 
 bool fe_attr_option(FeOptions *o,const char *s) {
+  if(!strcmp(s,"-Wunused")){o->unused_group=1;return true;}
+  if(!strcmp(s,"-Wno-unused")){o->unused_group=-1;return true;}
+  if(!strcmp(s,"-Wunused-const-variable")||!strcmp(s,"-Wunused-const-variable=2")){
+    o->unused_const=2;return true;
+  }
+  if(!strcmp(s,"-Wunused-const-variable=1")){o->unused_const=1;return true;}
+  if(!strcmp(s,"-Wno-unused-const-variable")||!strcmp(s,"-Wunused-const-variable=0")){
+    o->unused_const=-1;return true;
+  }
   if(!strcmp(s,"-Wattributes")){o->no_attributes=false;return true;}
   if(!strcmp(s,"-Wno-attributes")){o->no_attributes=true;return true;}
   if(!strcmp(s,"-Wall")) {o->attr_warn_group|=FE_UNUSED_VARIABLE|FE_UNUSED_LABEL;return true;}
@@ -24,8 +33,18 @@ bool fe_attr_option(FeOptions *o,const char *s) {
 }
 bool fe_attr_enabled(const FeOptions *o,unsigned category) {
   unsigned active=FE_DEPRECATED|FE_UNUSED_RESULT;
-  if(o)active=(active|o->attr_warn_group|o->attr_warn_on)&~o->attr_warn_off;
+  if(o){
+    const unsigned unused=FE_UNUSED_VARIABLE|FE_UNUSED_LABEL;
+    unsigned groups=o->attr_warn_group;
+    if(o->unused_group>0)groups|=unused;
+    if(o->unused_group<0)groups&=~unused;
+    active=(active|groups|o->attr_warn_on)&~o->attr_warn_off;
+  }
   return (active&category)!=0;
+}
+int fe_unused_const_level(const FeOptions *o) {
+  if(o&&o->unused_const)return o->unused_const>0?o->unused_const:0;
+  return fe_attr_enabled(o,FE_UNUSED_VARIABLE)?1:0;
 }
 bool fe_has_brackets(Parser *p) {
   return fe_eq(p_peek(p),"[") && p->pos+1<p->len && fe_eq(p->toks[p->pos+1],"[");
@@ -379,7 +398,7 @@ static void check_expr(Expr *e,bool discarded) {
     check_expr(e->c,discarded);return;
   case X_STMT_EXPR:
     check_stmts(e->statements);check_expr(e->a,discarded);return;
-  case X_INIT_LIST:
+  case X_X64_CARRY:case X_INIT_LIST:
     for(Expr *child=e->a;child;child=child->next)check_expr(child,false);
     return;
   case X_CAST: case X_VLA_SIZE: check_vm(e->of_type);break;

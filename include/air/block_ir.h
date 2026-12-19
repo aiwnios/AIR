@@ -1,6 +1,7 @@
 /* Shared optimizer and storage used by the target encoders. */
 #pragma once
 #include "ir.h"
+#include "x64_bmi.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -47,7 +48,8 @@ static inline int air_arity(AirOp op) {
   case AIR_ZERO:
   case AIR_NEG:
   case AIR_BNOT:
-  case AIR_X64_CTZ:
+  case AIR_X64_CTZ:case AIR_X64_TZCNT:
+  case AIR_X64_BSR32:case AIR_X64_BSR64:
   case AIR_SEXT:
   case AIR_ZEXT:
   case AIR_FNEG:
@@ -61,6 +63,9 @@ static inline int air_arity(AirOp op) {
   case AIR_BITCAST_I2F:
   case AIR_BITCAST_F2I:
   case AIR_LOAD:
+  case AIR_X64_SEG_LOAD:
+  case AIR_X64_ATOMIC_LOAD:
+  case AIR_X64_V128_MOVEMASK:
   case AIR_MEMSET_SMALL:
   case AIR_BOUNDS_CHECK:
   case AIR_WASM_TRY:
@@ -70,6 +75,7 @@ static inline int air_arity(AirOp op) {
   case AIR_SUB:
   case AIR_MUL:
   case AIR_UMULHI:
+  case AIR_X64_CRC32:case AIR_X64_BMI:
   case AIR_SDIV:
   case AIR_UDIV:
   case AIR_SMOD:
@@ -87,6 +93,10 @@ static inline int air_arity(AirOp op) {
   case AIR_FDIV:
   case AIR_FCMP:
   case AIR_STORE:
+  case AIR_X64_SEG_STORE:
+  case AIR_X64_ATOMIC_EXCHANGE:
+  case AIR_X64_V128_SHR_BYTES:
+  case AIR_X64_V128_MOVNTDQ:
   case AIR_ATOMIC_RMW:
   case AIR_BITOP:
   case AIR_MEMCPY_SMALL:
@@ -95,6 +105,7 @@ static inline int air_arity(AirOp op) {
     return 2;
   case AIR_SELECT:
   case AIR_V128_BIN_MEM:
+  case AIR_X64_V128_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
 #endif
@@ -122,12 +133,20 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_LOAD:
   case AIR_STORE:
   case AIR_SEG_LOAD:
+  case AIR_X64_SEG_LOAD:
+  case AIR_X64_SEG_STORE:
+  case AIR_X64_ATOMIC_EXCHANGE:
+  case AIR_X64_ATOMIC_LOAD:
   case AIR_ATOMIC_RMW:
   case AIR_ATOMIC_CAS:
   case AIR_BITOP:
   case AIR_MEMCPY_SMALL:
   case AIR_MEMSET_SMALL:
   case AIR_V128_BIN_MEM:
+  case AIR_X64_V128_CMP:
+  case AIR_X64_V128_MOVEMASK:
+  case AIR_X64_V128_SHR_BYTES:
+  case AIR_X64_V128_MOVNTDQ:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
 #endif
@@ -197,6 +216,22 @@ static int air_sysv_ret_valid(unsigned abi, int floating) {
   return abi<=15 && (abi&3) && (abi&3)!=3 && (abi>>2)!=3;
 }
 
+static inline int air_x64_segment_mode_valid(const AirValue *v) {
+  unsigned width=(unsigned)v->aux&15;
+  return (width==1||width==2||width==4||width==8) && v->imm<=1 &&
+         !((unsigned)v->aux&~(v->op==AIR_X64_SEG_STORE?15u:31u));
+}
+
+static inline int air_x64_atomic_mode_valid(const AirValue *v) {
+  return (v->aux==1||v->aux==2||v->aux==4||v->aux==8) && !v->imm;
+}
+
+static inline int air_x64_bmi_mode_valid(const AirValue *v) {
+  unsigned mode=(unsigned)v->aux,width=air_x64_bmi_width(mode),op=air_x64_bmi_operation(mode);
+  if(v->imm)return 0;
+  if(v->op==AIR_X64_TZCNT)return mode==width&&(width==2||width==4||width==8);
+  return (width==4||width==8)&&op>=AIR_BMI_BEXTR&&op<=AIR_BMI_PEXT;
+}
 static int air_valid(const AirFunction *f) {
   if (!f->nb || f->nb > AIR_MAX_BLOCKS || f->nv > AIR_MAX_VALUES)
     return 0;
@@ -242,16 +277,39 @@ static int air_valid(const AirFunction *f) {
         return 0;
       if (arity == 3 && !air_operand(b->start, i, v->c))
         return 0;
+      if (v->op == AIR_X64_SEG_LOAD || v->op == AIR_X64_SEG_STORE) {
+        if (!air_x64_segment_mode_valid(v) || air_int_width(v->type)!=64 ||
+            air_int_width(f->v[v->a].type)!=64 ||
+            (v->op==AIR_X64_SEG_STORE && air_int_width(f->v[v->b].type)!=64)) return 0;
+      }
+      if ((v->op==AIR_X64_ATOMIC_EXCHANGE || v->op==AIR_X64_ATOMIC_LOAD) &&
+          (!air_x64_atomic_mode_valid(v) || air_int_width(v->type)!=64 ||
+           air_int_width(f->v[v->a].type)!=64 ||
+           (v->op==AIR_X64_ATOMIC_EXCHANGE && air_int_width(f->v[v->b].type)!=64))) return 0;
       if (v->op == AIR_X64_CTZ &&
           ((v->aux != 4 && v->aux != 8) || v->type != AIR_U64 ||
            air_int_width(f->v[v->a].type) != 64))
         return 0;
+      if ((v->op == AIR_X64_BSR32 || v->op == AIR_X64_BSR64) && (v->aux || v->type != AIR_U64 ||
+          air_int_width(f->v[v->a].type) != 64)) return 0;
+      if (v->op == AIR_X64_CRC32 && (!air_x64_atomic_mode_valid(v) || v->type!=AIR_U64 ||
+          air_int_width(f->v[v->a].type)!=64 || air_int_width(f->v[v->b].type)!=64)) return 0;
+      if ((v->op==AIR_X64_BMI||v->op==AIR_X64_TZCNT) &&
+          (!air_x64_bmi_mode_valid(v)||v->type!=AIR_U64||air_int_width(f->v[v->a].type)!=64||
+           (v->op==AIR_X64_BMI&&air_int_width(f->v[v->b].type)!=64))) return 0;
       if (v->op == AIR_V128_BIN_MEM &&
           ((unsigned)v->aux > AIR_VEC_XOR || v->type != AIR_U64 ||
            air_int_width(f->v[v->a].type) != 64 ||
            air_int_width(f->v[v->b].type) != 64 ||
            air_int_width(f->v[v->c].type) != 64))
         return 0;
+      if (v->op>=AIR_X64_V128_CMP && v->op<=AIR_X64_V128_MOVNTDQ &&
+          (v->type!=AIR_U64 || air_int_width(f->v[v->a].type)!=64 ||
+           (arity>=2 && air_int_width(f->v[v->b].type)!=64) ||
+           (arity==3 && air_int_width(f->v[v->c].type)!=64) ||
+           (v->op==AIR_X64_V128_CMP && (unsigned)v->aux>5) ||
+           ((v->op==AIR_X64_V128_MOVEMASK||v->op==AIR_X64_V128_MOVNTDQ) && v->aux) ||
+           (v->op==AIR_X64_V128_SHR_BYTES && (unsigned)v->aux>255))) return 0;
 #if AIR_EXPERIMENTAL_E2K_PACKED
       if (v->op == AIR_V128_ARITH_MEM &&
           ((unsigned)v->aux > AIR_VEC_SUB64 ||
@@ -1611,6 +1669,13 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       edge_candidate = air_edge_test(f, b, &test);
     }
     air_liveness_block(f, alloc, b);
+  }
+  /* A GNU returns-twice receiver starts inside a raw block after arbitrary
+     intervening blocks and calls. Do not reuse interblock edge facts or
+     alias memory homes on the assumption every edge is an ordinary jump. */
+  if (f->x64_gnu_setjmp) {
+    air_optimizer_scratch_dispose(&temporary);
+    return 1;
   }
   if (edge_candidate && !opaque_edges) {
     for (unsigned i = 0; i < f->nv; i++) {

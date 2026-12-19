@@ -20,3 +20,13 @@ void keep_extended_contract(int value) {
                  ".byte 42\n"
                  ".popsection" : "+r"(value));
 }
+
+/* A trap as the first instruction cannot make following directives dead. */
+void trap_and_contract(void) {
+    if (0) {
+        asm("int3; .pushsection .rodata.air_trap_payload,\"a\"\n"
+            ".globl air_dead_trap_value\n"
+            "air_dead_trap_value: .byte 29\n"
+            ".popsection");
+    }
+}

@@ -80,6 +80,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_asm_side_sections COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/asm_side_sections.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    add_test(NAME air_c23_native_asm_weak_movabs COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-weak-movabs/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_gnuc_compat COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/gnuc_compat.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc")
@@ -89,6 +92,12 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_wide_float COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/wide_float_native.py"
       --cc "${CMAKE_CURRENT_BINARY_DIR}/aircc" --host-cc "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_static_const_init COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/static-const-native/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_long_double64 COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/long-double64-native/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_wide_x87 COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/wide_x87_native.py"
       --cc "${CMAKE_CURRENT_BINARY_DIR}/aircc" --host-cc "${CMAKE_C_COMPILER}")
@@ -98,20 +107,52 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_gnu_n_atomic COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-n-atomic/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_gnu_atomic_extra COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-atomic-extra/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_gnu_atomic_fetch COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-atomic-fetch/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_gnu_atomic_generic COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-atomic-generic/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_gnu_sync COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-sync-native/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_gnu_atomic_wide COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-atomic-wide/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_icall_pinned COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/icall-pinned-native/run.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_transparent_union COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/transparent-union-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_sse2_bitwise COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_sse2_bitwise.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_native_sse2_bitwise PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_native_sse2_movntdq COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_sse2_movntdq.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_native_sse2_movntdq PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_native_gnu_v4sf_sysv COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-v4sf-sysv/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_complex_float COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/complex-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_complex_real COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/complex-native/real.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}" "${Python3_EXECUTABLE}")
     add_test(NAME air_c23_native_memory_builtins COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/memory-native/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_string_builtins COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/string-native/check.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_clear_cache COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/clear-cache-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_object_size COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/object-size-native/check.sh"
@@ -133,6 +174,42 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_BINARY_DIR}/aircc")
     find_program(AIR_C23_GCC_REFERENCE gcc)
     if(AIR_C23_GCC_REFERENCE)
+      add_test(NAME air_c23_native_gnu_inline_u128 COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu_inline_u128.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_x64_bmi COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_bmi.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_x64_carry COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_carry.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_x64_flags COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_flags.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_unused_const COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/unused_const.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_x64_rotate COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_rotate.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_x64_counter COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_counter.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_x64_crc32 COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_crc32.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_isfinite COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/isfinite.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_x64_bsr COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_bsr.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_x64_pause COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_pause.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_expect_probability COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/expect_probability.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_gnu_packed_enum COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-packed-enum/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
@@ -160,6 +237,21 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_gnu_ms_abi COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-ms-abi/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_x64_ms_abi_entries COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_ms_abi_entries.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      set_tests_properties(air_c23_x64_ms_abi_entries PROPERTIES SKIP_RETURN_CODE 77)
+      add_test(NAME air_c23_x64_default_abi COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_default_abi.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      set_tests_properties(air_c23_x64_default_abi PROPERTIES SKIP_RETURN_CODE 77)
+      add_test(NAME air_c23_x64_gnu_nonlocal COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_gnu_nonlocal.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      set_tests_properties(air_c23_x64_gnu_nonlocal PROPERTIES SKIP_RETURN_CODE 77)
+      add_test(NAME air_c23_atomic_void_pointer COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/atomic_void_pointer.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_gnu_skip_rax COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-skip-rax/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
@@ -208,6 +300,14 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_private_pic COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_private_pic.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_x64_named_segments COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_named_segments.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      set_tests_properties(air_c23_x64_named_segments PROPERTIES SKIP_RETURN_CODE 77)
+      add_test(NAME air_c23_x64_tls_atomic_exchange COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_tls_atomic_exchange.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
+      set_tests_properties(air_c23_x64_tls_atomic_exchange PROPERTIES SKIP_RETURN_CODE 77)
       add_test(NAME air_c23_x64_add_immediate COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_add_immediate.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
@@ -267,6 +367,12 @@ if(AIR_BUILD_TESTS)
       tests/c23/frontend/asm_register_effects.c tools/c23/frontend/asm_registers.c)
     target_include_directories(air_c23_asm_register_effects_test PRIVATE tools/c23/frontend)
     add_test(NAME air_c23_asm_register_effects COMMAND air_c23_asm_register_effects_test)
+    if(AIR_C23_GCC_REFERENCE)
+      add_test(NAME air_c23_asm_record_input COMMAND "${CMAKE_COMMAND}" -E env
+        "AIR_C23_GCC_REFERENCE=${AIR_C23_GCC_REFERENCE}"
+        "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm_record_input.py"
+        "$<TARGET_FILE:aircc>")
+    endif()
     add_test(NAME air_c23_native_lexical COMMAND "${CMAKE_COMMAND}" -E env
       "AIR_C23_FRONTEND=$<TARGET_FILE:airc23-fe>"
       "AIRC23_INCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/frontend/include"
@@ -289,6 +395,7 @@ if(AIR_BUILD_TESTS)
     add_executable(air_c23_pp_probe tests/c23/frontend/pp_probe.c
       tools/c23/frontend/common.c tools/c23/frontend/lex.c tools/c23/frontend/pp.c)
     target_include_directories(air_c23_pp_probe PRIVATE tools/c23/frontend)
+    target_link_libraries(air_c23_pp_probe PRIVATE AIR::headers)
     target_compile_features(air_c23_pp_probe PRIVATE c_std_11)
     add_test(NAME air_c23_pp_conformance COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frontend/pp_conformance.py"

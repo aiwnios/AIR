@@ -18,6 +18,9 @@ static uint64_t fold_bits(FeBitOp op,uint64_t v,unsigned width) {
     case FE_BIT_POPCOUNT:case FE_BIT_PARITY:{
         unsigned n=0;for(;v;v&=v-1)n++;return op==FE_BIT_PARITY?n&1:n;
     }
+    case FE_BIT_BSR32:case FE_BIT_BSR64:{
+        unsigned n=0;for(;v>>=1;n++){}return n;
+    }
     case FE_BIT_BSWAP:{
         uint64_t out=0;for(unsigned i=0;i<width;i+=8){out=(out<<8)|(v&255);v>>=8;}
         return out;
@@ -44,11 +47,16 @@ static Expr *bit_intrinsic(Parser *p,Tok t) {
         }
         Expr *e=mk(X_BIT_INTRINSIC,res,t.loc,a,NULL);e->integer=op;return e;
     }
-    Type *arg=fe_integer(width,true,rank),*res=op==FE_BIT_BSWAP?arg:sint();
-    bool signed_arg=op==FE_BIT_FFS||op==FE_BIT_CLRSB;
+    Type *arg=fe_integer(width,true,rank),*res=op==FE_BIT_BSWAP?arg:op==FE_BIT_BSR64?fe_integer(64,false,5):sint();
+    bool signed_arg=op==FE_BIT_FFS||op==FE_BIT_CLRSB||op==FE_BIT_BSR32||op==FE_BIT_BSR64;
     p_expect(p,"(");
     Expr *e=assign_in(p,p_assignment(p),signed_arg?fe_integer(width,false,rank):arg);
     p_expect(p,")");e=p_convert(e,arg);
-    if (p_is_ice(e)) return integer(t.loc,res,fold_bits(op,p_const(p,e),width));
+    if(p_is_ice(e)){
+        uint64_t value=p_const(p,e);
+        /* GCC likewise leaves literal zero to the actual BSR instruction;
+           no portable bit index or required destination value exists. */
+        if((op!=FE_BIT_BSR32&&op!=FE_BIT_BSR64)||value)return integer(t.loc,res,fold_bits(op,value,width));
+    }
     Expr *eout=mk(X_BIT_INTRINSIC,res,t.loc,e,NULL);eout->integer=op;return eout;
 }

@@ -193,6 +193,12 @@ static const char *full_validate(Program *p) {
       case AIR_SEXT: case AIR_ZEXT:
         if (v->aux != 1 && v->aux != 2 && v->aux != 4) return "invalid extension width";
         break;
+      case AIR_X64_BSR32:case AIR_X64_BSR64:
+        if (v->aux) return "invalid x64 bsr operand mode";
+        break;
+      case AIR_X64_BMI:case AIR_X64_TZCNT:
+        if(!air_x64_bmi_mode_valid(v))return "invalid x64 bmi operand mode";
+        break;
       case AIR_X64_CTZ:
         if (v->aux != 4 && v->aux != 8) return "invalid x64 ctz width";
         break;
@@ -207,6 +213,13 @@ static const char *full_validate(Program *p) {
         /* fall through */
       case AIR_MEMCPY_SMALL: case AIR_MEMCMP_SMALL:
         if (!v->imm || v->imm > 128) return "small memory op needs a size from 1 to 128";
+        break;
+      case AIR_X64_ATOMIC_EXCHANGE: case AIR_X64_ATOMIC_LOAD: case AIR_X64_CRC32:
+        if (!air_x64_atomic_mode_valid(v)) return "invalid x64 atomic memory width";
+        break;
+      case AIR_X64_SEG_LOAD: case AIR_X64_SEG_STORE:
+        if (!air_x64_segment_mode_valid(v))
+          return "invalid x64 segment or memory width";
         break;
       case AIR_SEG_LOAD:
         /* Traditional manifests may encode an unsigned disp32. Native TLS

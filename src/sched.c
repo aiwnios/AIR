@@ -153,6 +153,14 @@ static MemKind classify_mem(AirOp op) {
   case AIR_BITOP:
   case AIR_BOUNDS_CHECK:
   case AIR_SEG_LOAD:
+  case AIR_X64_SEG_LOAD:
+  case AIR_X64_SEG_STORE:
+  case AIR_X64_ATOMIC_EXCHANGE:
+  case AIR_X64_ATOMIC_LOAD:
+  case AIR_X64_V128_CMP:
+  case AIR_X64_V128_MOVEMASK:
+  case AIR_X64_V128_SHR_BYTES:
+  case AIR_X64_V128_MOVNTDQ:
   case AIR_RAW_ASM:
   case AIR_SYSV_VA_START:
   case AIR_STACK_ALLOC:
@@ -188,11 +196,16 @@ static unsigned op_latency(const AirValue *v, const AirSchedTarget *t) {
   case AIR_SMOD:
   case AIR_UMOD:
     return t->lat_div;
+  case AIR_X64_CRC32:case AIR_X64_TZCNT:case AIR_X64_BMI:
+  case AIR_X64_BSR32:case AIR_X64_BSR64:
+    return t->lat_alu + 2;
   case AIR_X64_CTZ:
     /* BSF plus conditional zero repair in the baseline x86-64 lowering. */
     return t->lat_alu + 3;
   case AIR_LOAD:
   case AIR_SEG_LOAD:
+  case AIR_X64_SEG_LOAD:
+  case AIR_X64_ATOMIC_LOAD:
   case AIR_MEMCMP_SMALL:
     return t->lat_load;
   case AIR_FADD:
@@ -216,6 +229,7 @@ static unsigned op_latency(const AirValue *v, const AirSchedTarget *t) {
   case AIR_CALL:
   case AIR_ATOMIC_RMW:
   case AIR_ATOMIC_CAS:
+  case AIR_X64_ATOMIC_EXCHANGE:
   case AIR_BITOP:
     return t->lat_load + 2;
   default:
@@ -228,11 +242,15 @@ static unsigned op_unit(const AirValue *v) {
   case AIR_LOAD:
   case AIR_STORE:
   case AIR_SEG_LOAD:
+  case AIR_X64_SEG_LOAD:
+  case AIR_X64_SEG_STORE:
+  case AIR_X64_ATOMIC_LOAD:
   case AIR_MEMCPY_SMALL:
   case AIR_MEMSET_SMALL:
   case AIR_MEMCMP_SMALL:
   case AIR_ATOMIC_RMW:
   case AIR_ATOMIC_CAS:
+  case AIR_X64_ATOMIC_EXCHANGE:
   case AIR_BITOP:
   case AIR_V128_BIN_MEM:
 #if AIR_EXPERIMENTAL_E2K_PACKED

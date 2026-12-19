@@ -24,6 +24,55 @@ static const char *raw_frame_symbol(Fn *s,unsigned serial,unsigned j,int64_t dis
   s->frame_asm_refs=r;
   return r->symbol;
 }
+/* GCC native x86-64 uses only the first three words of its five-word
+   buffer: saved RBP, receiver PC, and exact RSP. A GCC longjmp does not
+   pass an integer result in a register; the receiver itself supplies 1.
+   These private, fixed encodings are not user asm and have zero placement
+   dependence. RAW_ASM plus the pin fence all memory/scheduling effects. */
+static unsigned lower_gnu_jump(Fn *s,const CirInst *i,unsigned buffer){
+  CirType ptr=s->values[i->a].type;
+  if(ptr.kind!=CIR_PTR||ptr.bits!=64||ptr.size!=8)
+    fe_error(i->loc,"CIR: GNU non-local jump requires a native pointer");
+  if(s->code_model==CIR_ABSOLUTE_KERNEL||s->f.x64_realign_rsp)
+    fe_error(i->loc,"GNU non-local jumps require standard native x86-64 ELF stack layout");
+  static const uint8_t capture[]={
+    0x49,0x89,0x2b,                /* mov %rbp,(%r11) */
+    0x48,0x8d,0x05,13,0,0,0,       /* lea receiver(%rip),%rax */
+    0x49,0x89,0x43,8,              /* mov %rax,8(%r11) */
+    0x49,0x89,0x63,16,             /* mov %rsp,16(%r11) */
+    0x45,0x31,0xdb,                /* xor %r11d,%r11d: initial 0 */
+    0xeb,10,                      /* jmp join */
+    0xf3,0x0f,0x1e,0xfa,           /* receiver: endbr64 (legacy NOP) */
+    0x41,0xbb,1,0,0,0              /* mov $1,%r11d: second return */
+  };                              /* join: common result */
+  static const uint8_t transfer[]={
+    0x4d,0x8b,0x53,8,             /* mov 8(%r11),%r10 */
+    0x49,0x8b,0x03,               /* mov (%r11),%rax */
+    0x49,0x8b,0x63,16,            /* mov 16(%r11),%rsp */
+    0x48,0x89,0xc5,               /* mov %rax,%rbp */
+    0x41,0xff,0xe2                /* jmp *%r10 */
+  };
+  AirFunction *f=&s->f;bool save=i->op==CIR_GNU_SETJMP;
+  bool pin=false;
+  for(int n=0;n<f->npins;n++)pin|=f->pin_regs[n]==11;
+  if(!pin)f->pin_regs[f->npins++]=11;
+  put(s,AIR_PIN_SET,AIR_U64,buffer,0,11,0);
+  unsigned idx=f->nasms++;
+  f->asms=more(f->asms,&f->asmcap,idx+1,sizeof *f->asms);
+  bool unwind=!save&&f->x64_cfi;
+  f->asms[idx]=(AirRawAsm){.bytes=save?capture:transfer,
+    .len=save?sizeof capture:sizeof transfer,.reloc_start=idx,.nrelocs=unwind};
+  s->raw_text=more(s->raw_text,&s->raw_cap,idx+1,sizeof *s->raw_text);
+  if(unwind){
+    /* Stop an async unwind in the final transition after RBP ceases to
+       describe this frame. The receiving PC has its own correct FDE state. */
+    s->raw_text[idx]="\tmovq 8(%r11),%r10\n\tmovq (%r11),%rax\n\tmovq 16(%r11),%rsp\n"
+      "\tmovq %rax,%rbp\n\t.cfi_remember_state\n\t.cfi_undefined 16\n"
+      "\tjmp *%r10\n\t.cfi_restore_state";
+  }
+  put(s,AIR_RAW_ASM,AIR_U64,0,0,(int)idx,0);
+  return save?put(s,AIR_PIN_GET,AIR_U64,0,0,11,0):0;
+}
 static unsigned lower_asm(Fn *s,const CirInst *i) {
   const CirAsm *a=i->asm_data;
   if(!a || a->nops>AIR_ASM_MAX_OPS)fe_error(s->at,"malformed CIR inline assembler");
@@ -39,6 +88,9 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
     const char *constraint=o->constraint;
     bool tied_aggregate=o->type.kind==CIR_AGG&&!o->output&&
       ((*constraint>='0'&&*constraint<='9')||*constraint=='[');
+    bool vector_xmm=o->type.kind==CIR_AGG&&o->type.size==16&&o->type.abi==AIR_ABI_SSE128&&
+      !(o->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK))&&!f->x64_no_sse&&
+      (o->output?(!strcmp(constraint,"=x")||!strcmp(constraint,"+x")):!strcmp(constraint,"x"));
     unsigned bits=o->type.kind==CIR_AGG?0:o->type.bits;
     if(tied_aggregate)bits=8*mem_width(s,o->type);
     ops[j]=(AirCAsmOperand){.name=o->name,.constraint=o->constraint,.bits=bits,
@@ -46,7 +98,7 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
       .symbol=o->symbol,.addend=o->addend,
       .output=o->output,.addressable=!!o->address,.integer_const=o->integer_const,
       .is_unsigned=!!(o->type.flags&CIR_UNSIGNED),.imm=o->imm,
-      .integer_type=o->type.kind==CIR_INT};
+      .integer_type=o->type.kind==CIR_INT,.vector_xmm=vector_xmm};
     unsigned home=o->address?s->values[o->address].av:0;
     if(fe_asm_flag_constraint(constraint)){
       /* One byte per result, even when the C destination is a wider
@@ -73,10 +125,10 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
   const char *pattern=placed?placed->text:a->text;
   const char *measure_pattern=placed&&placed->measurement?placed->measurement:pattern;
   AirCAsmPlan p=fe_asm_plan(s->at,measure_pattern,a->extended,ops,(unsigned)a->nops,
-    &a->clobbers,&a->label_spellings,a->serial,active,false);
+    &a->clobbers,&a->label_spellings,a->serial,active,s->code_model!=CIR_PIC,false);
   if(placed&&placed->measurement){
     AirCAsmPlan final=fe_asm_plan(s->at,pattern,a->extended,ops,(unsigned)a->nops,
-      &a->clobbers,&a->label_spellings,a->serial,active,true);
+      &a->clobbers,&a->label_spellings,a->serial,active,s->code_model!=CIR_PIC,true);
     if(final.pin_mask!=p.pin_mask||final.successor_pin!=p.successor_pin||
        final.has_side_section!=p.has_side_section||final.code_alignment!=p.code_alignment)
       fe_error(s->at,"inline asm placement changed its native operand binding");
@@ -128,6 +180,8 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
       }
     }
   }
+  if(f->x64_gnu_setjmp&&(p.pin_mask&((1u<<3)|(15u<<12))))
+    fe_error(s->at,"GNU __builtin_setjmp cannot preserve inline asm callee-saved register state");
   for(unsigned r=0;r<16;r++) if(p.pin_mask&(1u<<r)) {
     bool found=false;for(int k=0;k<f->npins;k++)if((unsigned)f->pin_regs[k]==r)found=true;
     if(!found)f->pin_regs[f->npins++]=(int)r;
@@ -140,6 +194,7 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
     const AirCAsmBinding *b=p.operands+j;const CirAsmOperand *o=a->ops+j;
     if(!b->load_input)continue;
     if(b->loc==ASM_MEMORY)inputs[j]=addr[j];
+    else if(b->loc==ASM_XMM_VECTOR)inputs[j]=o->address?addr[j]:get(s,o->value);
     else if(o->value){
       inputs[j]=get(s,o->value);
       /* An aggregate value in CIR denotes its storage. A matching GNU

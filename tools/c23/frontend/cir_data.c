@@ -71,7 +71,7 @@ void cir_emit_links(FILE *out,const CirModule *m) {
     }
   }
 }
-void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model) {
+void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections) {
   if (m->file_asm.len) {
     fputs("\t.text\n",out);
     for(size_t j=0;j<m->file_asm.len;j++)fprintf(out,"#APP\n%s\n#NO_APP\n",m->file_asm.data[j]);
@@ -92,12 +92,13 @@ void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model) {
              !strcmp(m->data[k].section,d->section)){dynamic_reloc=true;break;}
       nobits=specific_section(out,d,d->section,cir_retains_section(m,d->section),dynamic_reloc);
     }
-    else if(d->retain){
+    else if(d->retain||data_sections){
       const char *prefix=d->tls?(zero?".tbss.":".tdata."):
-                         zero?".bss.":d->readonly&&!dynamic_reloc?".rodata.":".data.";
+        d->readonly&&data_sections?(dynamic_reloc?".data.rel.ro.":".rodata."):
+        zero?".bss.":d->readonly&&!dynamic_reloc?".rodata.":".data.";
       size_t len=strlen(prefix)+strlen(d->name)+1;
       char *sec=fe_alloc(len);snprintf(sec,len,"%s%s",prefix,d->name);
-      nobits=specific_section(out,d,sec,true,dynamic_reloc);
+      nobits=specific_section(out,d,sec,d->retain,dynamic_reloc);
     }
     else if (d->tls) fputs(zero?"\t.section .tbss,\"awT\",@nobits\n":"\t.section .tdata,\"awT\",@progbits\n",out);
     else if (zero) fputs("\t.bss\n",out);

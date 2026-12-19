@@ -4,11 +4,12 @@
 #include <string.h>
 
 /* The input's converted unsigned type carries the width into CIR. */
-typedef enum { FE_BIT_NONE, FE_BIT_CTZ, FE_BIT_CLZ, FE_BIT_POPCOUNT, FE_BIT_BSWAP, FE_BIT_FFS, FE_BIT_PARITY, FE_BIT_CLRSB, FE_BIT_FIRST_LEADING_ONE } FeBitOp;
+typedef enum { FE_BIT_NONE, FE_BIT_CTZ, FE_BIT_CLZ, FE_BIT_POPCOUNT, FE_BIT_BSWAP, FE_BIT_FFS, FE_BIT_PARITY, FE_BIT_CLRSB, FE_BIT_BSR32, FE_BIT_BSR64, FE_BIT_FIRST_LEADING_ONE } FeBitOp;
 
 static inline FeBitOp fe_bit_intrinsic(const char *name,unsigned *bits,unsigned *rank) {
   static const struct { const char *name; FeBitOp op; unsigned bits,rank; } names[]={
     {"__builtin_stdc_first_leading_one",FE_BIT_FIRST_LEADING_ONE,0,0},
+    {"__builtin_ia32_bsrsi",FE_BIT_BSR32,32,3},{"__builtin_ia32_bsrdi",FE_BIT_BSR64,64,5},
     {"__builtin_ctz",FE_BIT_CTZ,32,3},{"__builtin_ctzl",FE_BIT_CTZ,64,4},{"__builtin_ctzll",FE_BIT_CTZ,64,5},
     {"__builtin_clz",FE_BIT_CLZ,32,3},{"__builtin_clzl",FE_BIT_CLZ,64,4},{"__builtin_clzll",FE_BIT_CLZ,64,5},
     {"__builtin_popcount",FE_BIT_POPCOUNT,32,3},{"__builtin_popcountl",FE_BIT_POPCOUNT,64,4},{"__builtin_popcountll",FE_BIT_POPCOUNT,64,5},

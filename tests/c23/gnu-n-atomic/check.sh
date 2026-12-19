@@ -26,7 +26,7 @@ done
 reject() {
     diagnostic=$1; source=$2
     printf '%s\n' "$source" > "$tmp/bad.c"
-    if "$air" -std=gnu11 -c "$tmp/bad.c" -o "$tmp/bad.o" >"$tmp/err" 2>&1; then
+    if "$air" -std=gnu11 -Werror -c "$tmp/bad.c" -o "$tmp/bad.o" >"$tmp/err" 2>&1; then
         echo "expected a compile-time atomic diagnostic: $source" >&2; exit 1
     fi
     grep -F "$diagnostic" "$tmp/err"
@@ -39,7 +39,24 @@ reject 'stronger than success' 'int x,e; int f(void){return __atomic_compare_exc
 reject 'must be in [0, 5]' 'int x; int f(void){return __atomic_load_n(&x, ((__int128)1 << 64));}'
 reject 'must be integer' 'int x; int f(void){return __atomic_load_n(&x, 0.0);}'
 reject 'unsupported atomic scalar type' 'float x; float f(void){return __atomic_load_n(&x,__ATOMIC_RELAXED);}'
-reject 'unsupported atomic scalar type' '__int128 x; __int128 f(void){return __atomic_load_n(&x,__ATOMIC_RELAXED);}'
+reject 'unsupported atomic scalar type' '_BitInt(120) x; _BitInt(120) f(void){return __atomic_load_n(&x,__ATOMIC_RELAXED);}'
 reject 'naturally aligned scalar storage' 'struct __attribute__((packed)) T {char c; int x;} t; int f(void){return __atomic_load_n(&t.x,__ATOMIC_RELAXED);}'
 reject 'read-only' 'const int x=0; void f(void){__atomic_store_n(&x,1,__ATOMIC_RELAXED);}'
 reject 'expected operand must point to a compatible writable non-atomic value' 'int x; const int e=0; int f(void){return __atomic_compare_exchange_n(&x,&e,1,0,0,0);}'
+reject 'expected operand must point to a compatible writable non-atomic value' 'unsigned x; _Atomic(int) e; int f(void){return __atomic_compare_exchange_n(&x,&e,1,0,0,0);}'
+reject 'expected operand must point to a compatible writable non-atomic value' 'unsigned x; float e; int f(void){return __atomic_compare_exchange_n(&x,&e,1,0,0,0);}'
+reject 'expected operand must point to a compatible writable non-atomic value' 'unsigned long x; long long e; int f(void){return __atomic_compare_exchange_n(&x,&e,1,0,0,0);}'
+reject 'expected operand must point to a compatible writable non-atomic value' 'unsigned x; short e; int f(void){return __atomic_compare_exchange_n(&x,&e,1,0,0,0);}'
+reject 'expected operand must point to a compatible writable non-atomic value' 'int *x; unsigned *e; int f(void){return __atomic_compare_exchange_n(&x,&e,0,0,0,0);}'
+reject 'expected operand must point to a compatible writable non-atomic value' '#include <stdatomic.h>
+atomic_uint x; int e; int f(void){return atomic_compare_exchange_strong(&x,&e,1);}'
+reject 'incompatible pointer conversion' 'int *x,e; void f(unsigned long d){ x=d; }'
+reject 'incompatible pointer conversion' 'int *x,*e; int f(unsigned d){return __atomic_compare_exchange_n(&x,&e,d,0,0,0);}'
+reject 'incompatible pointer conversion' 'int *x,*e; int f(unsigned __int128 d){return __atomic_compare_exchange_n(&x,&e,d,0,0,0);}'
+reject 'incompatible assignment' 'int *x,*e; int f(double d){return __atomic_compare_exchange_n(&x,&e,d,0,0,0);}'
+reject 'incompatible pointer conversion' 'void (*x)(void),(*e)(void); int f(unsigned long d){return __atomic_compare_exchange_n(&x,&e,d,0,0,0);}'
+reject 'named address space requires an explicit cast' '__seg_fs int *x,*e; int f(unsigned long d){return __atomic_compare_exchange_n(&x,&e,d,0,0,0);}'
+reject 'incompatible pointer conversion' 'int *x; void f(unsigned long d){__atomic_store_n(&x,d,0);}'
+reject 'incompatible pointer conversion' '#include <stdatomic.h>
+_Atomic(int*) x; int *e; int f(unsigned long d){return atomic_compare_exchange_strong(&x,&e,d);}'
+reject 'expected operand must point to a compatible writable non-atomic value' 'const int *x; int *e; int f(unsigned long d){return __atomic_compare_exchange_n(&x,&e,d,0,0,0);}'

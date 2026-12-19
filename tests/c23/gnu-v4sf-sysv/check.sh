@@ -25,13 +25,13 @@ reject() {
     grep -F "$check" "$TMP/err"
     test ! -f "$TMP/bad.o"
 }
-reject 'only four float lanes' 'typedef int V __attribute__((vector_size(16))); V x;'
+reject 'requires plain' 'typedef long double V __attribute__((vector_size(16))); V x;'
 reject 'requires 16 bytes' 'typedef float V __attribute__((vector_size(32))); V x;'
 reject 'requires 16 bytes and SSE' 'typedef float V __attribute__((vector_size(16))); V x;' -mno-sse
 reject 'cannot take address of vector element' 'typedef float V __attribute__((vector_size(16))); V x; float *f(void) { return &x[0]; }'
-reject 'V4SF binary operators are not implemented' 'typedef float V __attribute__((vector_size(16))); V f(V x,V y) { return x+y; }'
+reject 'unsupported native vector binary' 'typedef float V __attribute__((vector_size(16))); V f(V x,V y) { return x+y; }'
 reject '_Atomic cannot be applied to vector type' 'typedef float V __attribute__((vector_size(16))); _Atomic(V) x;'
 reject 'volatile V4SF accesses are not implemented' 'typedef float V __attribute__((vector_size(16))); volatile V x; V f(void) { return x; }'
-reject 'native V4SF requires a prototyped SysV' 'typedef float V __attribute__((vector_size(16))); extern V __attribute__((ms_abi)) f(V); V g(V a) { return f(a); }'
-reject 'native V4SF requires a prototyped SysV' 'typedef float V __attribute__((vector_size(16))); struct S { V v; }; extern void f(int tag, ...); void g(struct S a) { f(0, a); }'
-reject 'native V4SF va_arg is not implemented' 'typedef float V __attribute__((vector_size(16))); V f(int n, ...) { __builtin_va_list ap; __builtin_va_start(ap,n); return __builtin_va_arg(ap,V); }'
+reject 'native 128-bit vectors require a prototyped SysV' 'typedef float V __attribute__((vector_size(16))); extern V __attribute__((ms_abi)) f(V); V g(V a) { return f(a); }'
+reject 'psrldqi128 immediate' 'typedef long long V __attribute__((vector_size(16))); V f(V x){return __builtin_ia32_psrldqi128(x,7);}'
+reject 'unsupported 128-bit XMM inline asm operands' 'typedef int V __attribute__((vector_size(16))); void f(V a,V b,V c){asm("" : : "x"(a),"x"(b),"x"(c));}'

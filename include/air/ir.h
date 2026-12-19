@@ -275,6 +275,7 @@ typedef struct {
   void (*x64_place_raw)(void *,unsigned,size_t,AirRawAsm *);
   void *x64_place_raw_context;
   int x64_frame_base_disp; /* output: final frame-base offset in rbp-relative x64 layout */
+  uint8_t x64_gnu_setjmp; /* SysV raw receiver: restore all ABI saves, keep cross-block homes in memory. */
   uint8_t x64_realign_rsp; /* accept 8-byte incoming stack, keep outgoing stack 16-byte aligned */
   uint8_t x64_no_sse, x64_no_x87; /* prohibit compiler-generated FP/SIMD instructions */
   uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */

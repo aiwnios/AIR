@@ -32,10 +32,22 @@ for compiler in "$cc" "$ref"; do
     "$tmp/address"
 done
 
+# Exact operandless traps cannot root an otherwise CFG-dead basic or
+# extended asm block. Keep active traps and side effects/alternate entries.
+for compiler in "$cc" "$ref"; do
+    for opt in -O0 -Os; do
+        "$compiler" -std=gnu11 "$opt" -c "$base/asm-trap.c" -o "$tmp/trap.o"
+        if nm -u "$tmp/trap.o" | grep -qw missing_in_dead_trap; then exit 1; fi
+        objdump -d --disassemble=live_trap "$tmp/trap.o" | grep -qw int3
+        "$ref" "$tmp/trap.o" -o "$tmp/trap"
+        "$tmp/trap"
+    done
+done
+
 # AIR preserves opaque assembler contracts: a separate TU can read a global
 # object supplied by a measured side-section fragment after a return.
 "$cc" -std=gnu11 -O2 -c "$base/asm-contract.c" -o "$tmp/contract.o"
-printf '%s\n' 'extern const unsigned char air_dead_asm_value, air_dead_extended_value; int main(void){return air_dead_asm_value!=73||air_dead_extended_value!=42;}' > "$tmp/read.c"
+printf '%s\n' 'extern const unsigned char air_dead_asm_value, air_dead_extended_value, air_dead_trap_value; int main(void){return air_dead_asm_value!=73||air_dead_extended_value!=42||air_dead_trap_value!=29;}' > "$tmp/read.c"
 "$ref" "$tmp/read.c" "$tmp/contract.o" -o "$tmp/contract"
 "$tmp/contract"
 # Opaque assembler in otherwise unreachable code still publishes its marker,

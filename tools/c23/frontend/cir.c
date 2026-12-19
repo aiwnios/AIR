@@ -1,4 +1,5 @@
 #include "cir.h"
+#include "air/x64_bmi.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -202,7 +203,8 @@ static const char *opname(CirOp op) {
     "param","const","fconst","local","symbol","load","store","copy","cast",
     "add","sub","mul","div","mod","shl","shr","and","or","xor","neg","bnot",
     "eq","ne","lt","le","gt","ge","ptradd","call","jump","branch","return","unreachable","asm","bit_intrinsic","va_start","va_copy","va_end","va_arg",
-    "stack_save","stack_restore","vla_alloc","atomic","tls_addr","overflow","label_mark","label_addr","indirect_jump","frame_address","return_address","alloca","switch"};
+    "stack_save","stack_restore","vla_alloc","atomic","tls_addr","overflow","label_mark","label_addr","indirect_jump","frame_address","return_address","alloca","switch",
+    "vector_cmp","vector_movemask","vector_shr_bytes","x64_crc32","gnu_setjmp","gnu_longjmp","vector_bitwise","x64_bmi","vector_movntdq"};
   return (unsigned)op<sizeof names/sizeof *names ? names[op] : NULL;
 }
 static void check_value(const CirFn *f, CirId id, const CirInst *i) {
@@ -211,6 +213,15 @@ static void check_value(const CirFn *f, CirId id, const CirInst *i) {
 static void check_target(const CirFn *f, CirId id, const CirInst *i) {
   if (!id || id > f->len) fe_error(i->loc,"CIR: invalid branch target %u",id);
 }
+static bool ms_entry_cir_scalar(CirType t,bool result){
+  if(t.kind==CIR_VOID)return result;
+  if(t.kind==CIR_PTR)return t.bits==64&&t.size==8;
+  if(t.kind==CIR_FLOAT)return (t.bits==32&&t.size==4)||(t.bits==64&&t.size==8);
+  if(t.kind!=CIR_INT)return false;
+  if(t.flags&CIR_BOOL)return t.size==1;
+  return t.bits==8*t.size&&(t.size==1||t.size==2||t.size==4||t.size==8);
+}
+
 void cir_verify(const CirModule *m) {
   for(size_t j=0;j<m->nvisibility;j++){
     const CirVisibility *v=&m->visibility[j];
@@ -236,7 +247,14 @@ void cir_verify(const CirModule *m) {
   }
   for (size_t j=0;j<m->len;++j) {
     const CirFn *f=m->fns[j];
+    if(f->ms_abi){
+      if(f->variadic||f->nparams>64||!ms_entry_cir_scalar(f->result,true))
+        fe_error(f->loc,"unsupported ms_abi function signature");
+      for(size_t p=0;p<f->nparams;p++)if(!ms_entry_cir_scalar(f->params[p],false))
+        fe_error(f->loc,"unsupported ms_abi parameter ABI");
+    }
     if (!f->len) fe_error((SrcLoc){0},"CIR: missing entry block in %s",f->name);
+    bool gnu_setjmp=false;
     for (size_t n=0;n<f->len;++n) {
       const CirBlock *b=&f->blocks[n];
       if (!b->len || !terminator(b->inst[b->len-1].op))
@@ -244,8 +262,61 @@ void cir_verify(const CirModule *m) {
       for (size_t k=0;k<b->len;++k) {
         const CirInst *i=&b->inst[k];
         if (!opname(i->op)) fe_error(i->loc,"CIR: invalid opcode");
+        if(f->ms_abi&&(i->op==CIR_RETURN_ADDRESS||
+                       (i->op==CIR_FRAME_ADDRESS&&i->imm)||
+                       i->op==CIR_GNU_SETJMP||
+                       (i->op==CIR_CALL&&cir_returns_twice(i))))
+          fe_error(i->loc,"ms_abi definition does not support caller-frame, return-address or returns-twice introspection");
+        if(i->op==CIR_GNU_SETJMP||i->op==CIR_GNU_LONGJMP){
+          bool capture=i->op==CIR_GNU_SETJMP;
+          gnu_setjmp|=capture;
+          if(!i->a||i->b||i->imm||i->hi||
+             cir_returns_twice(i)!=capture||
+             (capture?(i->type.kind!=CIR_INT||i->type.bits!=32||k||n==0||
+                       b->len!=2||b->inst[1].op!=CIR_JUMP):
+                      (i->type.kind!=CIR_VOID||k+2!=b->len||
+                       b->inst[k+1].op!=CIR_UNREACHABLE)))
+            fe_error(i->loc,"CIR: malformed GNU non-local jump");
+        }
+        if(f->gnu_setjmp&&i->op==CIR_VLA_ALLOC)
+          fe_error(i->loc,"GNU __builtin_setjmp is not supported in a function with a VLA");
+        if(i->type.flags&CIR_SEG_MASK){
+          CirType t=i->type;
+          if((i->op!=CIR_LOAD&&i->op!=CIR_STORE) ||
+             (t.flags&CIR_SEG_MASK)==CIR_SEG_MASK || (t.flags&CIR_ATOMIC) ||
+             (t.kind!=CIR_INT&&t.kind!=CIR_PTR&&t.kind!=CIR_FLOAT) ||
+             (t.size!=1&&t.size!=2&&t.size!=4&&t.size!=8) ||
+             (t.kind==CIR_FLOAT&&t.size!=4&&t.size!=8) ||
+             !i->a || (i->op==CIR_STORE&&!i->b))
+            fe_error(i->loc,"CIR: malformed x86 named address space memory operation");
+        }
         if (i->a) check_value(f,i->a,i);
         if (i->b) check_value(f,i->b,i);
+        if(i->op==CIR_VECTOR_CMP||i->op==CIR_VECTOR_MOVEMASK||
+           i->op==CIR_VECTOR_SHR_BYTES||i->op==CIR_VECTOR_BITWISE){
+          bool mask=i->op==CIR_VECTOR_MOVEMASK,cmp=i->op==CIR_VECTOR_CMP;
+          bool bit=i->op==CIR_VECTOR_BITWISE;
+          if(!i->a||!!i->b!=(cmp||bit)||
+             (mask?(i->type.kind!=CIR_INT||i->type.bits!=32||i->imm):
+                   (i->type.kind!=CIR_AGG||i->type.size!=16||i->imm>(bit?2:cmp?5:255))))
+            fe_error(i->loc,"CIR: malformed native vector operation");
+        }
+        if(i->op==CIR_VECTOR_MOVNTDQ&&
+           (!i->a||!i->b||i->type.kind!=CIR_VOID||i->imm||i->hi))
+          fe_error(i->loc,"CIR: malformed native non-temporal vector store");
+        if(i->op==CIR_X64_CRC32&&(!(f->x64_isa&FE_X64_CRC32)||!i->a||!i->b||i->type.kind!=CIR_INT||
+            !(i->type.flags&CIR_UNSIGNED)||i->type.bits!=(i->imm==8?64:32)||
+            (i->imm!=1&&i->imm!=2&&i->imm!=4&&i->imm!=8)))
+          fe_error(i->loc,"CIR: malformed or unguarded x86 crc32 operation");
+        if(i->op==CIR_X64_BMI){
+          unsigned width=air_x64_bmi_width((unsigned)i->imm),op=air_x64_bmi_operation((unsigned)i->imm);
+          bool unary=op==AIR_BMI_TZCNT;
+          if(i->imm>255||op<AIR_BMI_TZCNT||op>AIR_BMI_PEXT||
+             !(f->x64_isa&(op<=AIR_BMI_BEXTR?FE_X64_BMI:FE_X64_BMI2))||
+             !i->a||!!i->b==unary||i->type.kind!=CIR_INT||!(i->type.flags&CIR_UNSIGNED)||
+             i->type.bits!=width*8||(width!=4&&width!=8&&!(unary&&width==2)))
+            fe_error(i->loc,"CIR: malformed or unguarded x86 bmi operation");
+        }
         if (i->op==CIR_PARAM && i->imm>=f->nparams) fe_error(i->loc,"CIR: invalid parameter");
         if (i->op==CIR_JUMP || i->op==CIR_BRANCH) check_target(f,i->yes,i);
         if (i->op==CIR_BRANCH) { check_value(f,i->a,i); check_target(f,i->no,i); }
@@ -282,7 +353,7 @@ void cir_verify(const CirModule *m) {
           fe_error(i->loc,"CIR: inconsistent return value");
         if (i->op==CIR_BIT_INTRINSIC) {
           check_value(f,i->a,i);
-          if(i->imm<FE_BIT_CTZ||i->imm>FE_BIT_CLRSB||i->type.kind!=CIR_INT||i->b)
+          if(i->imm<FE_BIT_CTZ||i->imm>FE_BIT_BSR64||i->type.kind!=CIR_INT||i->b)
             fe_error(i->loc,"CIR: malformed bit intrinsic");
         }
         if(i->op==CIR_VA_ARG){
@@ -361,6 +432,7 @@ void cir_verify(const CirModule *m) {
         }
       }
     }
+    if(gnu_setjmp!=f->gnu_setjmp)fe_error(f->loc,"CIR: inconsistent GNU setjmp metadata");
   }
 }
 static void print_type(FILE *out,CirType t) {
@@ -373,6 +445,8 @@ static void print_type(FILE *out,CirType t) {
   }
   if (t.flags&CIR_VOLATILE) fputs(" volatile",out);
   if (t.flags&CIR_ATOMIC) fputs(" atomic",out);
+  if (t.flags&CIR_SEG_FS) fputs(" __seg_fs",out);
+  if (t.flags&CIR_SEG_GS) fputs(" __seg_gs",out);
 }
 void cir_dump(FILE *out,const CirModule *m) {
   fputs("c23-cir 1\n",out);
@@ -451,9 +525,11 @@ void cir_dump(FILE *out,const CirModule *m) {
           }
         }
         if (i->op==CIR_BIT_INTRINSIC) {
-          static const char *const names[]={NULL,"ctz","clz","popcount","bswap","ffs","parity","clrsb"};
+          static const char *const names[]={NULL,"ctz","clz","popcount","bswap","ffs","parity","clrsb","bsr32","bsr64"};
           fprintf(out," %s",names[i->imm]);
         }
+        if(i->op==CIR_X64_BMI)fprintf(out," mode=%llu",(unsigned long long)i->imm);
+        if(i->op==CIR_X64_CRC32)fprintf(out," width=%llu",(unsigned long long)i->imm);
         if (i->op==CIR_ATOMIC_OP) fprintf(out," kind=%llu",(unsigned long long)i->imm);
         if (i->op==CIR_FCONST)
           fprintf(out," bits=0x%jx:0x%jx",(uintmax_t)i->hi,(uintmax_t)i->imm);

@@ -8,8 +8,9 @@ The assembler resolves those side-section records in the ordinary ELF
 link; changing their targets does not change the function's measured text.
 
 A nonzero relocation targeting the primary code section is rejected
-except for a verified direct `call` or `callq` to a literal symbol,
-optionally spelled with `@PLT`. Zero-byte markers are inserted before
+except for the explicitly verified forms below. A direct `call`
+or `callq` to a literal symbol may optionally use `@PLT`.
+Zero-byte markers are inserted before
 matching instructions only during the isolated GNU assembler measurement.
 Every accepted relocation must match its marked instruction and symbol,
 the five-byte x86-64 E8 encoding, zero displacement bytes, and
@@ -49,6 +50,35 @@ alignment and overwrites caller-saved GPRs. It compares exact primary code
 bytes when only relocation destinations change and checks the ELF
 relocation records separately. `tests/c23/direct/asm_side_sections.sh`
 independently checks balanced side-section emission.
+
+## Fixed-address weak movabs
+
+For explicitly non-PIC code, a complete two-statement fragment may name
+a literal weak symbol and load its eventual address into a 64-bit
+`"=r"` output with `movabs`. It can also add one literal `"i"` operand,
+as in Cosmopolitan's `GetStaticStackAddr`. The standalone GAS object
+must contain exactly one 10-byte MOVABS to the allocated register, with
+one `R_X86_64_64` relocation at the zeroed eight-byte immediate. The
+relocation must reference that exact undefined weak symbol and addend.
+No labels, other instructions, or data emitters are part of this form.
+
+PIC and PIE code generation reject it. This does not make the resulting
+non-PIC object appropriate for dynamic position-independent linking:
+the fixed-address linker resolves the symbol as a link-time constant.
+Use a strict linker policy such as `-z text` when testing dynamic links
+to reject text relocations; the compiler's linker policy is unchanged.
+
+## Small record register inputs
+
+The x86-64 native frontend accepts ordinary struct and union inputs of 1,
+2, 4, or 8 bytes with GPR-only constraints such as `"r"`, `"q"` and
+`"a"`. The operand carries the object's raw bits, not its address or a
+conversion of any member. The exact-width load also works on packed
+records, and applies even when the template doesn't print the operand.
+Aggregate register outputs and new volatile, atomic, or named-address-space
+record register operands are not supported. Existing memory constraints
+and tied operands retain their previous rules.
+
 ## In-place code alignment
 
 On x86-64, the native backend supports inline `.align`, `.balign` and

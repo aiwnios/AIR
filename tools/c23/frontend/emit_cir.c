@@ -3,6 +3,7 @@
  * generate AIR instructions, machine instructions or LLVM syntax. */
 #include "static_image.h"
 #include "asm_registers.h"
+#include "x64_builtin.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,12 +26,19 @@ typedef struct CNamedControl {
 typedef struct CAsmLink CAsmLink;
 typedef struct CSwitch {struct CSwitch *prev;CCase *cases,*def;} CSwitch;
 typedef struct {
+  CB end;
+  CV slot;
+  Type *type,*call_type;
+} CInlineReturn;
+typedef struct {
   CirModule *m;CirFn *f;const Var *fn;CB block,brk,cont;bool ended;
   CRegion *regions,*active,*breakregion,*contregion;CDim *dims;CTypeEval *typeofs;
   CNamedControl *named;
+  const CInlineReturn *inline_return;
   CAsmLink *crossasm;CV cross_home[16];bool cross_named;
   unsigned unroll_budget,peel_budget,trace_budget;
   CV frame,parent_frame;
+  const Expr *allowed_setjmp;
   const Var *unroll_index;
   int64_t unroll_value;
   unsigned *asmserial;Type *i64,*u64,*u8,*ptr,*boolean,*sint;CHome *homes;CLabel *labels;CSwitch *sw;
@@ -64,7 +72,12 @@ static void cjump(CL *c,CB b,SrcLoc l){if(!c->ended){ci(c,(CirInst){.op=CIR_JUMP
 static void cbranch(CL *c,CV v,CB yes,CB no,SrcLoc l){ci(c,(CirInst){.op=CIR_BRANCH,.a=v,.yes=yes,.no=no,.loc=l});c->ended=true;}
 static void cret(CL *c,CV v,SrcLoc l){ci(c,(CirInst){.op=CIR_RETURN,.a=v,.loc=l});c->ended=true;}
 static void ctrap(CL *c,SrcLoc l){ci(c,(CirInst){.op=CIR_UNREACHABLE,.loc=l});c->ended=true;}
-static CV cv(CL *c,CirOp op,Type *t,CV a,CV b,SrcLoc at){return ci(c,(CirInst){.op=op,.type=cir_type(t),.a=a,.b=b,.loc=at});}
+static CV cv(CL *c,CirOp op,Type *t,CV a,CV b,SrcLoc at){
+  CirType type=cir_type(t);
+  if((op==CIR_LOAD||op==CIR_STORE||op==CIR_COPY)&&t->address_space)
+    type.flags|=t->address_space==FE_ADDR_GS?CIR_SEG_GS:CIR_SEG_FS;
+  return ci(c,(CirInst){.op=op,.type=type,.a=a,.b=b,.loc=at});
+}
 static CV cint(CL *c,Type *t,uint64_t n,SrcLoc at){return ci(c,(CirInst){.op=CIR_CONST,.type=cir_type(t),.imm=n,.loc=at});}
 static CV cfloat(CL *c,Type *t,long double x,SrcLoc at){
   CirInst ins={.op=CIR_FCONST,.type=cir_type(t),.loc=at};
@@ -169,17 +182,17 @@ static bool complex_abi_supported(Type *t,Type *fn){
   return (base->bits==32&&base->size==4)||(base->bits==64&&base->size==8)||
          (base->bits==80&&base->size==16);
 }
-static bool contains_v4sf(const Type *t){
+static bool contains_vector128(const Type *t){
   if(t->kind==TY_VECTOR)return true;
-  if(t->kind==TY_ARRAY)return contains_v4sf(t->base);
+  if(t->kind==TY_ARRAY)return contains_vector128(t->base);
   if(t->kind==TY_STRUCT||t->kind==TY_UNION)
     for(const Field *f=t->fields;f;f=f->next)
-      if(contains_v4sf(f->type))return true;
+      if(contains_vector128(f->type))return true;
   return false;
 }
-static void check_v4sf_abi(const Type *t,const Type *fn,bool unnamed,SrcLoc at){
-  if((fn->ms_abi||!fn->prototype||unnamed)&&contains_v4sf(t))
-    fe_error(at,"native V4SF requires a prototyped SysV result or named parameter");
+static void check_vector128_abi(const Type *t,const Type *fn,SrcLoc at){
+  if((fn->ms_abi||!fn->prototype)&&contains_vector128(t))
+    fe_error(at,"native 128-bit vectors require a prototyped SysV function");
 }
 /* A same-TU no-op can be called with the addresses of linker symbols
    which only exist when its configured body uses them. Do not treat
@@ -213,16 +226,17 @@ static CV ccall(CL *c,const Expr *e){
   if(!complex_abi_supported(e->type,ft))fe_error(e->loc,"native complex function result ABI is not implemented");
   for(const Expr *p=e->b;p;p=p->next)if(!complex_abi_supported(p->type,ft))
     fe_error(p->loc,"native complex parameter ABI is not implemented");
-  check_v4sf_abi(e->type,ft,false,e->loc);
-  const Var *formal=ft->params;
-  for(const Expr *p=e->b;p;p=p->next){
-    check_v4sf_abi(p->type,ft,ft->vararg&&!formal,p->loc);
-    if(formal)formal=formal->next;
-  }
-  CInlinePlan inl;
-  if(cinline_plan(e,&inl)||(c->m->kernel_image&&c->m->prune_orphan_statics&&
-     c->f->section&&cinline_forward_plan(e,&inl)))return cinline_lower(c,e,&inl);
+  check_vector128_abi(e->type,ft,e->loc);
+  for(const Expr *p=e->b;p;p=p->next)check_vector128_abi(p->type,ft,p->loc);
   const Expr *target=e->a;while(target->kind==X_CAST||target->kind==X_ADDR)target=target->a;
+  const Var *direct=target->kind==X_VAR&&target->var->kind==V_FUNCTION?target->var:NULL;
+  unsigned missing=direct?(direct->x64_isa&~c->fn->x64_isa):0;
+  if(missing&&direct->body&&direct->attrs&&direct->attrs->always_inline)
+    fe_error(e->loc,"cannot inline '%s' into a function without the %s target option",direct->name,
+             (missing&FE_X64_CRC32)?"crc32":(missing&FE_X64_BMI)?"bmi":"bmi2");
+  CInlinePlan inl;
+  if(!missing&&(cinline_plan(e,&inl)||(c->m->kernel_image&&c->m->prune_orphan_statics&&
+     c->f->section&&cinline_forward_plan(e,&inl))))return cinline_lower(c,e,&inl);
   CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=e->loc};
   if(ft->vararg||!ft->prototype)i.call_flags|=CIR_CALL_VARIADIC;
   if(ft->ms_abi)i.call_flags|=CIR_CALL_MS_ABI;
@@ -454,6 +468,28 @@ static bool casm_decays_input(const char *constraint){
   return (*constraint>='0'&&*constraint<='9')||*constraint=='['||
          strpbrk(constraint,"rqQabcdSDpg")!=NULL;
 }
+static bool casm_gpr_only(const char *constraint){
+  return *constraint&&constraint[strspn(constraint,"rqQabcdSD")]=='\0';
+}
+static bool casm_ordinary_storage(const Type *t){
+  if(t->is_volatile||t->is_atomic||t->address_space)return false;
+  if(t->kind==TY_ARRAY)return casm_ordinary_storage(t->base);
+  if(t->kind==TY_STRUCT||t->kind==TY_UNION)
+    for(const Field *f=t->fields;f;f=f->next)
+      if(!casm_ordinary_storage(f->type))return false;
+  return true;
+}
+static bool casm_ordinary_record_value(const Expr *e){
+  if(!casm_ordinary_storage(e->type))return false;
+  /* A record rvalue can still denote its source storage in CIR even if
+     its result type no longer carries the source lvalue's qualifiers. */
+  switch(e->kind){
+  case X_FIELD:case X_CAST:case X_STMT_EXPR:return !e->a||casm_ordinary_record_value(e->a);
+  case X_ASSIGN:case X_COMMA:return casm_ordinary_record_value(e->b);
+  case X_COND:return casm_ordinary_record_value(e->b)&&casm_ordinary_record_value(e->c);
+  default:return true;
+  }
+}
 static const char *const cross_regs[]={
   "rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi",
   "r8","r9","r10","r11","r12","r13","r14","r15"
@@ -474,6 +510,21 @@ static CV casm_full(CL *c,const Stmt *s,const CInlinePlan *inl,const char *text,
     CirAsmOperand *item=&o->ops[j++];
     *item=(CirAsmOperand){.name=p->name,.constraint=p->constraint,.type=cir_type(e->type),.output=!!isout,
       .fixed_register=e->kind==X_VAR?e->var->register_name:NULL};
+    if(!isout&&casm_gpr_only(item->constraint)&&
+       (e->type->kind==TY_STRUCT||e->type->kind==TY_UNION)){
+      /* GCC's small record inputs use one integer register containing
+         the object's bytes, regardless of its SysV call classification.
+         CIR record expressions already yield their storage address, so
+         stage a single unsigned load of exactly the object size. */
+      unsigned n=e->type->size;
+      if(n!=1&&n!=2&&n!=4&&n!=8)
+        fe_error(e->loc,"asm register input record must be 1, 2, 4, or 8 bytes");
+      if(!casm_ordinary_record_value(p->expr))
+        fe_error(e->loc,"volatile, atomic, or named-address-space record asm register inputs are unsupported");
+      item->type=cir_type(fe_integer(n*8,true,n==8?4:n==4?3:n==2?2:1));
+      item->address=cexpr(c,e);
+      continue;
+    }
     if(e->kind==X_VAR&&e->var->kind==V_GLOBAL_RSP){
       item->fixed_register=NULL;
       item->stack_pointer=true;
@@ -533,7 +584,16 @@ static void cdead_mark(bool *live,CB *queue,size_t *tail,CB id){
    statement: never let one recognized mnemonic bless a following directive,
    label, assembler macro or branch. Only used for CFG-proven dead blocks. */
 static bool cdiscardable_dead_asm(const CirAsm *a){
-  if(!a||!a->extended||a->labels.len)return false;
+  if(!a||a->labels.len)return false;
+  /* A standalone x86 trap has no operands, labels or object-level side
+     effects. In particular, debug macros often use the basic asm spelling.
+     Match the entire fragment; "int3; .pushsection ..." is still opaque. */
+  if(!a->nops){
+    const char *p=a->text+strspn(a->text," \t\r\n");
+    size_t n=strcspn(p," \t\r\n"),end=n+strspn(p+n," \t\r\n");
+    if(!p[end]&&((n==4&&!memcmp(p,"int3",4))||(n==3&&!memcmp(p,"ud2",3))))return true;
+  }
+  if(!a->extended)return false;
   static const char *const ops[]={"lea","mov","add","sub","sbb","and","or","xor","cmp","test"};
   const char *p=a->text;
   for(;;){
@@ -660,8 +720,8 @@ void fe_lower_cir(CirModule *m,Var *globals){
     if(!complex_abi_supported(ft->base,ft))fe_error(v->loc,"native complex function result ABI is not implemented");
     for(Var *p=ft->params;p;p=p->next)if(!complex_abi_supported(p->type,ft))
       fe_error(p->loc,"native complex parameter ABI is not implemented");
-    check_v4sf_abi(ft->base,ft,false,v->loc);
-    for(const Var *p=ft->params;p;p=p->next)check_v4sf_abi(p->type,ft,false,p->loc);
+    check_vector128_abi(ft->base,ft,v->loc);
+    for(const Var *p=ft->params;p;p=p->next)check_vector128_abi(p->type,ft,p->loc);
     Type *pointer=fe_ptr(fe_basic(TY_VOID,0));
     size_t n=v->lexical_owner?1:0;for(Var *p=ft->params;p;p=p->next)++n;
     CirType *params=n?fe_alloc(n*sizeof(*params)):NULL;size_t j=0;
@@ -675,7 +735,9 @@ void fe_lower_cir(CirModule *m,Var *globals){
     c.peel_budget=m->peel_loops?64:0;
     c.trace_budget=m->trace_tails?24:0;
     c.f=cir_function(m,linkname(v),cir_type(ft->base),params,n,v->internal,ft->vararg);
+    c.f->x64_isa=v->x64_isa;
     c.f->loc=v->loc;
+    c.f->ms_abi=ft->ms_abi;
     c.f->section=v->attrs?v->attrs->section:NULL;
     c.f->retain=v->attrs&&v->attrs->retain;
     /* Keep debug-visible ordinary functions unless optimized and the source

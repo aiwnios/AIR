@@ -145,7 +145,7 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
                 if(!f)fe_error(x->loc,"excess record members");
                 if(fe_field_is_padding(f)){f=f->next;continue;}
                 if(f->bit_width){
-                    uint64_t lo,hi;p_const_words(NULL,x,&lo,&hi);
+                    uint64_t lo,hi;p_static_init_words(x,&lo,&hi);
                     for(unsigned j=0;j<f->bit_width;j++){
                         unsigned k=f->bit_offset+j,mask=1u<<(k%8);
                         size_t at=off+f->offset+k/8;if(at>=im->len)fe_error(x->loc,"invalid bit-field layout");
@@ -184,7 +184,7 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
         return;
     }
     if(t->size>16)fe_error(e->loc,"unsupported static scalar width");
-    uint64_t lo,hi;p_const_words(NULL,e,&lo,&hi);put(dst,t->size,lo,hi);
+    uint64_t lo,hi;p_static_init_words(e,&lo,&hi);put(dst,t->size,lo,hi);
 }
 size_t fe_static_storage_size(Type *t,const Expr *e){
     size_t size=t->size;

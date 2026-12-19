@@ -84,3 +84,27 @@ AIR_OPCODE(AIR_X64_ABS_ADDR32, x64_abs_addr32)
 /* x86-64 trailing zero count of the low aux bytes (4 or 8), U64 result.
  * Zero input returns aux * 8; flags are not part of the AIR result. */
 AIR_OPCODE(AIR_X64_CTZ, x64_ctz)
+
+/* Explicit x86 segment overrides, distinct from platform TLS seg_load.
+ * a = full-width offset, b = stored word, imm = 0 FS / 1 GS. */
+AIR_OPCODE(AIR_X64_SEG_LOAD, x64_seg_load)  /* aux = width | (is_signed << 4) */
+AIR_OPCODE(AIR_X64_SEG_STORE, x64_seg_store) /* aux = width */
+AIR_OPCODE(AIR_X64_ATOMIC_EXCHANGE, x64_atomic_exchange) /* a = addr, b = val, aux = width; returns old raw bits */
+AIR_OPCODE(AIR_X64_ATOMIC_LOAD, x64_atomic_load) /* a = addr, aux = width; returns raw bits */
+/* x86 BSR on the low 32 bits of a, U64 result. Zero has no defined result. */
+AIR_OPCODE(AIR_X64_BSR32, x64_bsr32)
+/* SSE2 128-bit memory forms; operands are unaligned-capable addresses. */
+AIR_OPCODE(AIR_X64_V128_CMP, x64_v128_cmp) /* a=dst, b=lhs, c=rhs, aux=eq8/16/32 or signed-ge8/16/32 (0..5) */
+AIR_OPCODE(AIR_X64_V128_MOVEMASK, x64_v128_movemask) /* a=src, result has one bit per byte */
+AIR_OPCODE(AIR_X64_V128_SHR_BYTES, x64_v128_shr_bytes) /* a=dst, b=src, aux=byte count */
+/* Aligned 16-byte non-temporal store from the unaligned-capable source. */
+AIR_OPCODE(AIR_X64_V128_MOVNTDQ, x64_v128_movntdq) /* a=dst, b=src; no result/fence */
+/* Explicit x86 CRC32C, a=accumulator, b=input, aux=input bytes (1/2/4/8).
+ * Unlike the C frontend, a raw AIR producer itself selects the ISA. */
+AIR_OPCODE(AIR_X64_CRC32, x64_crc32)
+/* x86 BSR on all 64 bits of a, U64 result. Zero has no defined result. */
+AIR_OPCODE(AIR_X64_BSR64, x64_bsr64)
+/* x86 BMI1 TZCNT, a=input, aux=input bytes (2/4/8). */
+AIR_OPCODE(AIR_X64_TZCNT, x64_tzcnt)
+/* x86 BMI1/BMI2, a=data, b=control/mask, aux=operation:width. */
+AIR_OPCODE(AIR_X64_BMI, x64_bmi)

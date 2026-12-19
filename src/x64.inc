@@ -11,6 +11,8 @@ static int no_fp_abi(const AirFunction *f, unsigned abi, int floating) {
   return 1;
 }
 static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
+  if(f->x64_gnu_setjmp&&(AIR_X64_WIN64||!f->has_setjmp||f->x64_realign_rsp))
+    return air_compile_fail(error,"GNU setjmp requires the standard x86-64 SysV stack layout",0);
   if(f->x64_no_sse || f->x64_no_x87) {
     if(!no_fp_abi(f,f->sysv_ret_abi,f->ret_f64))
       return air_compile_fail(error,"return value requires a disabled floating-point register",0);
@@ -18,7 +20,8 @@ static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
       if(f->param_f64[p])return air_compile_fail(error,"parameter requires a disabled SSE register",0);
     for(unsigned i=0;i<f->nv;i++){
       const AirValue *v=&f->v[i];
-      if(f->x64_no_sse && (air_is_float_type(v->type) || v->op==AIR_V128_BIN_MEM))
+      if(f->x64_no_sse && (air_is_float_type(v->type) || v->op==AIR_V128_BIN_MEM ||
+          (v->op>=AIR_X64_V128_CMP && v->op<=AIR_X64_V128_MOVNTDQ)))
         return air_compile_fail(error,"SSE instruction required but disabled",v->line);
       if(v->op==AIR_CALL){
         const AirCall *c=&f->calls[v->aux];

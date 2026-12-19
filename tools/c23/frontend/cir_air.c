@@ -82,7 +82,7 @@ typedef struct {
   unsigned stored_value;
   CirType stored_type;
   CirCodeModel code_model;
-  unsigned fn_align;bool verbose_asm;
+  unsigned fn_align;bool verbose_asm,function_sections;
   unsigned *param_slot,*param_abi;
   Cfi *cfi;unsigned ncfi,cficap;
   DebugFiles *debug;
@@ -307,7 +307,9 @@ static unsigned cast(Fn *s,unsigned a,CirType from,CirType to) {
 }
 static AirStackArg memory_arg(Fn *s,CirType t){
   if(t.align>16 || !t.size || t.size>INT_MAX/4)fe_error(s->at,"unsupported alignment or size for SysV memory argument");
-  return (AirStackArg){.size=t.size,.align=t.align};
+  /* Even typedefs with reduced object alignment need a full aligned
+     SSEUP carrier when no XMM register is available. */
+  return (AirStackArg){.size=t.size,.align=t.abi==AIR_ABI_SSE128?16:t.align};
 }
 static unsigned byte_offset(Fn *s,unsigned base,unsigned off){
   return off?put(s,AIR_ADD,AIR_U64,base,rawimm(s,off),0,0):base;
@@ -442,6 +444,32 @@ static unsigned lower(Fn *s,const CirInst *i) {
   AirOp op=AIR_NOP;
   switch(i->op) {
   case CIR_ASM:return lower_asm(s,i);
+  case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:return lower_gnu_jump(s,i,a);
+  case CIR_VECTOR_MOVEMASK:return put(s,AIR_X64_V128_MOVEMASK,AIR_U64,a,0,0,0);
+  case CIR_X64_BMI:
+    if(air_x64_bmi_operation((unsigned)i->imm)==AIR_BMI_TZCNT)
+      return put(s,AIR_X64_TZCNT,AIR_U64,a,0,(int)air_x64_bmi_width((unsigned)i->imm),0);
+    return put(s,AIR_X64_BMI,AIR_U64,a,b,(int)i->imm,0);
+  case CIR_X64_CRC32:return put(s,AIR_X64_CRC32,AIR_U64,a,b,(int)i->imm,0);
+  case CIR_VECTOR_MOVNTDQ:{
+    CirType src=s->values[i->b].type;
+    if(l.kind!=CIR_PTR||(src.kind!=CIR_PTR&&(src.kind!=CIR_AGG||src.abi!=AIR_ABI_SSE128)))
+      fe_error(i->loc,"CIR: invalid non-temporal vector store operands");
+    put(s,AIR_X64_V128_MOVNTDQ,AIR_U64,a,b,0,0);return 0;
+  }
+  case CIR_VECTOR_BITWISE:{
+    unsigned dst=frame(s,16,16);
+    unsigned out=put(s,AIR_V128_BIN_MEM,AIR_U64,dst,a,
+      i->imm==0?AIR_VEC_AND:i->imm==1?AIR_VEC_OR:AIR_VEC_XOR,0);
+    s->f.v[out].c=b;return out;
+  }
+  case CIR_VECTOR_CMP:case CIR_VECTOR_SHR_BYTES:{
+    unsigned dst=frame(s,16,16);
+    unsigned out=put(s,i->op==CIR_VECTOR_CMP?AIR_X64_V128_CMP:AIR_X64_V128_SHR_BYTES,
+                     AIR_U64,dst,a,(int)i->imm,0);
+    if(i->op==CIR_VECTOR_CMP)s->f.v[out].c=b;
+    return out;
+  }
   case CIR_LABEL_MARK:mark_elf_label(s,i->sym);return 0;
   case CIR_LABEL_ADDR:return put(s,AIR_LADDR,AIR_U64,0,0,(int)s->blockmap[i->yes],0);
   case CIR_RETURN_ADDRESS:case CIR_FRAME_ADDRESS:{
@@ -463,9 +491,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
   case CIR_VA_START:put(s,AIR_SYSV_VA_START,AIR_U64,a,0,0,0);return 0;
   case CIR_VA_COPY:put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,24);return 0;
   case CIR_VA_END:return 0;
-  case CIR_VA_ARG:
-    if(reg_abi(*i->va_type)==AIR_ABI_SSE128)fe_error(i->loc,"native V4SF va_arg is not implemented");
-    return va_arg_address(s,a,*i->va_type);
+  case CIR_VA_ARG:return va_arg_address(s,a,*i->va_type);
   case CIR_PARAM:return awide(t)?widen_abi(s,s->args[i->imm],t):normalize_abi(s,s->args[i->imm],t);
   case CIR_STACK_SAVE:return put(s,AIR_STACK_SAVE,AIR_U64,0,0,0,0);
   case CIR_STACK_RESTORE:
@@ -525,6 +551,11 @@ static unsigned lower(Fn *s,const CirInst *i) {
   }
   case CIR_ATOMIC_OP:return lower_atomic(s,i,a,b);
   case CIR_LOAD:{
+    if(t.flags&CIR_SEG_MASK){
+      unsigned n=mem_width(s,t);
+      unsigned bits=put(s,AIR_X64_SEG_LOAD,AIR_U64,a,0,(int)(n|(!fp(t)&&!uns(t)?16:0)),(t.flags&CIR_SEG_GS)!=0);
+      return fp(t)?put(s,AIR_BITCAST_I2F,at,bits,0,0,0):normalize(s,bits,t);
+    }
     if(t.flags&CIR_ATOMIC)return aload(s,t,a);
     unsigned n=mem_width(s,t);
     a=put(s,AIR_LOAD,at,a,0,(int)(n|(fp(t)?32:!uns(t)?16:0)),0);
@@ -532,6 +563,11 @@ static unsigned lower(Fn *s,const CirInst *i) {
   }
   case CIR_STORE:{
     unsigned n=mem_width(s,t);
+    if(t.flags&CIR_SEG_MASK){
+      if(fp(t))b=put(s,AIR_BITCAST_F2I,AIR_U64,b,0,0,0);
+      put(s,AIR_X64_SEG_STORE,AIR_U64,a,b,(int)n,(t.flags&CIR_SEG_GS)!=0);
+      return 0;
+    }
     if(t.flags&CIR_ATOMIC){axchg(s,t,a,b);return 0;}
     put(s,AIR_STORE,AIR_U64,a,b,(int)(n|(fp(t)?32:0)),0);
     if(s->forward_local_stores&&s->values[i->a].private_bytes&&
@@ -608,6 +644,10 @@ static bool invert_for_fallthrough(const Fn *s,const CirInst *term,CirId next){
 static void prepare(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;
   bool private_frame_only=false;
+  if(c->gnu_setjmp){
+    f->has_setjmp=f->x64_gnu_setjmp=1;
+    s->forward_local_stores=s->rematerialize_frame=false;
+  }
   s->promote_entry_locals=s->forward_local_stores&&!f->extra_frame&&
     !f->x64_cfi&&!c->variadic&&!c->has_alloca;
   s->values=calloc(c->next_id,sizeof *s->values);s->blockmap=calloc(c->len+1,sizeof *s->blockmap);
@@ -894,16 +934,19 @@ static void emit_marks_until(FILE *out,const Fn *s,const AirMachineCode *code,si
     }
   }
 }
-static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relocs) {
+#include "cir_air_ms_entry.inc"
+
+static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relocs,size_t serial) {
   const CirFn *c=s->src;Names *symbols=s->symbols;
   fputc('\n',out);
   if(c->section){
     fputs("\t.section ",out);quoted(out,c->section);
     fprintf(out,",\"ax%s\",@progbits\n",cir_retains_section(s->module,c->section)?"R":"");
-  }else if(c->retain){
+  }else if(c->retain||s->function_sections){
     size_t n=strlen(c->name)+7;char *name=fe_alloc(n);
     snprintf(name,n,".text.%s",c->name);
-    fputs("\t.section ",out);quoted(out,name);fputs(",\"axR\",@progbits\n",out);
+    fputs("\t.section ",out);quoted(out,name);
+    fputs(c->retain?",\"axR\",@progbits\n":",\"ax\",@progbits\n",out);
   }
   else fputs("\t.text\n",out);
   fprintf(out,"\t.p2align %u\n",s->fn_align);
@@ -914,6 +957,12 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
   quoted(out,c->name);fputc('\n',out);
   cir_emit_symbol_visibility(out,s->module,c->name);
   fputs("\t.type ",out);quoted(out,c->name);fputs(",@function\n",out);quoted(out,c->name);fputs(":\n",out);
+  if(c->ms_abi){
+    emit_ms_entry(out,c,serial,s->f.x64_cfi!=NULL,!s->f.x64_no_sse);
+    fputs("\t.size ",out);quoted(out,c->name);fputs(",.-",out);quoted(out,c->name);fputc('\n',out);
+    fprintf(out,"\t.p2align %u\n\t.type .Lair_ms_body_%zu,@function\n.Lair_ms_body_%zu:\n",
+            s->fn_align,serial,serial);
+  }
   if(relocs->count)qsort(relocs->items,relocs->count,sizeof *relocs->items,by_site);
   size_t used=0;unsigned next_cfi=0,next_debug=0;
   emit_debug_loc(s->debug,c->loc);
@@ -943,8 +992,11 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
   emit_marks_until(out,s,code,code->size,&used,&next_cfi,&next_debug);
   byte_run(out,code->bytes+used,code->size-used);
   if(s->f.x64_cfi)fputs("\t.cfi_endproc\n",out);
-  fputs("\t.size ",out);quoted(out,c->name);
-  fputs(",.-",out);quoted(out,c->name);fputc('\n',out);
+  if(c->ms_abi)fprintf(out,"\t.size .Lair_ms_body_%zu,.-.Lair_ms_body_%zu\n",serial,serial);
+  else{
+    fputs("\t.size ",out);quoted(out,c->name);
+    fputs(",.-",out);quoted(out,c->name);fputc('\n',out);
+  }
 }
 /* Start with unambiguous direct integer/pointer SysV edges. Do not select
  * jumps from users of alternate calling conventions, floating return homes,
@@ -1007,6 +1059,7 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped){
     switch(i->op){
     case CIR_ASM:case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
     case CIR_ATOMIC_OP:case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:
+    case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:
     case CIR_STACK_SAVE:case CIR_STACK_RESTORE:case CIR_VLA_ALLOC:case CIR_ALLOCA:
     case CIR_VA_START:case CIR_VA_ARG:case CIR_VA_COPY:case CIR_VA_END:
       return false;
@@ -1015,6 +1068,42 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped){
   }
   return true;
 }
+/* Keep the builtin an opaque, ordinary call so neither code stores nor
+   following execution can move across it. COMDAT gives all translation
+   units one callable implementation, including address-taken uses. */
+static bool clear_cache_symbol(const char *s){return s&&!strcmp(s,CIR_X64_CLEAR_CACHE);}
+static bool uses_clear_cache(const CirModule *m){
+  for(size_t j=0;j<m->ndata;j++)
+    for(size_t n=0;n<m->data[j].nrelocs;n++)
+      if(clear_cache_symbol(m->data[j].relocs[n].symbol))return true;
+  for(size_t j=0;j<m->len;j++)
+    for(size_t b=0;b<m->fns[j]->len;b++)
+      for(size_t n=0;n<m->fns[j]->blocks[b].len;n++)
+        if(clear_cache_symbol(cir_symbol(&m->fns[j]->blocks[b].inst[n])))return true;
+  return false;
+}
+static void emit_clear_cache(FILE *out){
+  fputs("\t.pushsection .text." CIR_X64_CLEAR_CACHE
+        ",\"axG\",@progbits," CIR_X64_CLEAR_CACHE ",comdat\n"
+        "\t.weak " CIR_X64_CLEAR_CACHE "\n"
+        "\t.hidden " CIR_X64_CLEAR_CACHE "\n"
+        "\t.type " CIR_X64_CLEAR_CACHE ",@function\n"
+        "\t.p2align 4\n"
+        CIR_X64_CLEAR_CACHE ":\n",out);
+  /* Keep the coalesced helper and its unwind description identical in all TUs. */
+  fputs("\t.cfi_startproc\n",out);
+  fputs("\tpushq %rbx\n",out);
+  fputs("\t.cfi_adjust_cfa_offset 8\n\t.cfi_offset %rbx,-16\n",out);
+  /* x86 instruction/data coherence does not require per-line eviction.
+     CPUID serializes this core after the stores (Intel SDM 10.1.3). */
+  fputs("\txorl %eax,%eax\n\txorl %ecx,%ecx\n\tcpuid\n\tpopq %rbx\n",out);
+  fputs("\t.cfi_restore %rbx\n\t.cfi_adjust_cfa_offset -8\n",out);
+  fputs("\tret\n",out);
+  fputs("\t.cfi_endproc\n",out);
+  fputs("\t.size " CIR_X64_CLEAR_CACHE ",.-" CIR_X64_CLEAR_CACHE "\n"
+        "\t.popsection\n",out);
+}
+
 static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *options,
                               bool no_source_file_asm){
   AsmPlacement **placement=m->len?fe_alloc(m->len*sizeof(*placement)):NULL;
@@ -1046,13 +1135,19 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   }
   DebugFiles debug_files={.out=out};
   if(options&&options->debug_input)debug_file(&debug_files,options->debug_input);
-  cir_emit_data(out,m,options?options->code_model:CIR_PIC);Names names={0};
+  cir_emit_data(out,m,options?options->code_model:CIR_PIC,options&&options->data_sections);
+  if(uses_clear_cache(m))emit_clear_cache(out);
+  Names names={0};
   if(local_pic)index_local_data(&names,m);
   for(size_t j=0;j<m->len;j++) {
     Fn s={.src=m->fns[j],.symbols=&names,.module=m,.fn_align=4,
       .placement=placement[j],.asm_proof=&proof};
     if(options) {
       s.code_model=options->code_model;
+      s.function_sections=options->function_sections;
+      if(s.src->ms_abi&&(options->kernel_stack8||s.code_model==CIR_ABSOLUTE_KERNEL))
+        fe_error(s.src->loc,"ms_abi definitions require standard x86-64 stack alignment");
+      if(s.src->ms_abi&&options->no_sse)require_ms_entry_gpr_body(s.src);
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,options,false);
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true);
@@ -1074,9 +1169,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->frame_pointer)s.f.extra_frame=8;
     }
     translate(&s);
+    if(s.src->ms_abi&&s.f.x64_no_sse)require_ms_entry_gpr_lowering(&s);
     /* Keep unwind-bearing functions as ordinary calls until the combined
        tail-edge and unwind transitions have an independent runtime oracle. */
-    if(options&&options->sibling_calls&&!options->async_unwind)c23_sibling_calls(&s);
+    if(options&&options->sibling_calls&&!options->async_unwind&&!s.src->ms_abi)c23_sibling_calls(&s);
     if(options && options->warn_frame_gt && (unsigned)s.f.frame_size>options->warn_frame_gt)
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
@@ -1110,7 +1206,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(s.f.x64_opt_flags&(AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))
         fprintf(out,"\t# AIR LICM %s: hoists=%u\n",s.src->name,shared_stats.licm_hoists);
     }
-    function_output(out,&s,&code,&rel);air_machine_code_dispose(&code);air_relocs_dispose(&rel);
+    function_output(out,&s,&code,&rel,j);air_machine_code_dispose(&code);air_relocs_dispose(&rel);
     free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free((void *)s.f.param_stack);
     free(s.f.switches);free(s.f.switch_cases);
     free(s.debug_locs);free(s.debug_rows);
@@ -1118,7 +1214,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   }
   for(unsigned i=0;i<names.len;i++)cir_emit_symbol_visibility(out,m,names.data[i].name);
   for(unsigned i=0;i<names.len;i++)if(names.data[i].cell) {
-    fprintf(out,"\t.section .data.rel.ro.local,\"aw\",@progbits\n\t.p2align 3\n.Lair_cir_slot_%u:\n\t.quad ",i);
+    if(options&&options->data_sections)
+      fprintf(out,"\t.section .data.rel.ro.local.air.%u,\"aw\",@progbits\n",i);
+    else fputs("\t.section .data.rel.ro.local,\"aw\",@progbits\n",out);
+    fprintf(out,"\t.p2align 3\n.Lair_cir_slot_%u:\n\t.quad ",i);
     quoted(out,names.data[i].name);fputc('\n',out);
   }
   cir_emit_links(out,m);

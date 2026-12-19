@@ -1,8 +1,10 @@
 /* C expression parsing and scalar conversions, shared by initializers and statements. */
 #include "static_image.h"
+#include "x64_builtin.h"
 #include <ctype.h>
 #include <float.h>
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -145,7 +147,14 @@ static Expr *decay(Expr *e){
 }
 Expr *p_value(Expr *e){
     p_require_complete_value(e);
-    return decay(e);
+    e=decay(e);
+    if(e->type->address_space){
+        /* The child is still the qualified storage access. Its value has
+           ordinary representation (including a pointer's own target type). */
+        Type *value=fe_alloc(sizeof(*value));*value=*e->type;value->address_space=FE_ADDR_FLAT;
+        return p_convert(e,value);
+    }
+    return e;
 }
 /* These operators produce values of the bit-field's range, not new
    full-width integer objects. Preserve that provenance at the promotion
@@ -171,9 +180,19 @@ static Expr *promote(Expr *e){
         return p_convert(e,base->uns&&width==32?fe_integer(32,true,3):sint());
     return (fe_is_bool(t) || (fe_is_integer(t)&&t->rank&&t->rank<3))?p_convert(e,sint()):e;
 }
+/* Named address spaces are disjoint from flat memory and each other.
+   Check recursively before GNU's ordinary incompatible-pointer warning
+   path, which must not silently change a future access's segment. */
+static bool pointer_space_conflict(Type *a,Type *b){
+    for(;;){
+        if(a->address_space!=b->address_space)return true;
+        if((a->kind!=TY_PTR&&a->kind!=TY_ARRAY)||(b->kind!=TY_PTR&&b->kind!=TY_ARRAY))return false;
+        a=a->base;b=b->base;
+    }
+}
 static bool nullvalue(Expr *e){
     if(e->type->kind==TY_NULLPTR)return true;
-    if(e->kind==X_CAST && ptr(e->type) && e->type->base->kind==TY_VOID&&!qual(e->type->base))e=e->a;
+    if(e->kind==X_CAST && ptr(e->type) && e->type->base->kind==TY_VOID&&!e->type->base->address_space&&!qual(e->type->base))e=e->a;
     return fe_is_integer(e->type)&&p_is_ice(e)&&const_value(NULL,e)==0;
 }
 static void modifiable(Expr *e){
@@ -218,10 +237,17 @@ static Expr *assign_context(Parser *p,Expr *e,Type *t,const char *action){
     if(ptr(t)&&nullvalue(e))return p_convert(e,t);
     if(ptr(t)&&ptr(s)){
         Type *dst=t->base,*src=s->base;
+        if(pointer_space_conflict(dst,src))fe_error(e->loc,"implicit conversion between disjoint address spaces requires an explicit cast");
         bool arrays=p&&p->options&&(p->options->c23||p->options->gnu);
         bool through_array=arrays&&dst->kind==TY_ARRAY&&src->kind==TY_ARRAY&&array_assignable(dst,src);
         unsigned discarded=target_qual(src,arrays)&~target_qual(dst,arrays);
-        if(compatible(dst,src)||through_array||dst->kind==TY_VOID||src->kind==TY_VOID){
+        /* An ordinary void pointer carries an atomic object's address without
+           authorizing a non-atomic access. Match GCC/Clang: preserve cv (and
+           nested pointee types), but do not require atomic-qualified void. */
+        if(dst->kind==TY_VOID&&!dst->is_atomic&&src->is_atomic)
+            discarded&=~(1u<<2);
+        bool object_compatible=dst->is_atomic==src->is_atomic&&compatible(dst,src);
+        if(object_compatible||through_array||dst->kind==TY_VOID||src->kind==TY_VOID){
             if(through_array&&array_cv(dst)!=array_cv(src))
                 p_c11_compat(p,e->loc,"pointers to arrays with different qualifiers before C23");
             if(discarded){
@@ -251,6 +277,8 @@ static Expr *assign_context(Parser *p,Expr *e,Type *t,const char *action){
     }
     /* GNU modes diagnose incompatible pointer conversions but continue.
        This matters for byte-buffer APIs whose callers use unsigned char *. */
+    if(ptr(t)&&t->base->address_space&&fe_is_integer(s))
+        fe_error(e->loc,"integer conversion to an x86 named address space requires an explicit cast");
     if(p&&p->options&&p->options->gnu && ((ptr(t)&&(ptr(s)||fe_is_integer(s)))||(fe_is_integer(t)&&ptr(s)))){
         fe_warn(e->loc,"incompatible pointer conversion");return p_convert(e,t);
     }
@@ -311,7 +339,7 @@ static Expr *number(Parser *p,Tok t){
             if(!exponent)fe_error(t.loc,"floating constant requires exponent digits");
         }else if(hex)fe_error(t.loc,"hexadecimal floating constant requires a binary exponent");
         const char *end_number=after;unsigned family=0;
-        bool imaginary=imaginary_suffix(*after);
+        bool imaginary=imaginary_suffix(*after),long_suffix=false;
         if(imaginary)++after;
         if(*after=='f'||*after=='F'){
             bits=32;++after;
@@ -322,7 +350,7 @@ static Expr *number(Parser *p,Tok t){
                 after+=2;family=64;bits=64;
                 if(*after=='x'||*after=='X'){++after;family=65;bits=80;}
             }
-        }else if(*after=='l'||*after=='L'){bits=80;++after;}
+        }else if(*after=='l'||*after=='L'){long_suffix=true;++after;}
         if(!imaginary&&imaginary_suffix(*after)){imaginary=true;++after;}
         if(*after)fe_error(t.loc,"invalid floating suffix in '%s'",t.text);
         if(imaginary)floating_imaginary_extension(p,t.loc);
@@ -330,11 +358,14 @@ static Expr *number(Parser *p,Tok t){
         char *clean=fe_alloc((size_t)(end_number-s)+1);size_t n=0;
         for(;s<end_number;++s)if(*s!='\'')clean[n++]=*s;
         clean[n]=0;
+        if(family==65&&p->options&&p->options->long_double_64)
+            fe_error(t.loc,"binary128 _Float64x literals are unsupported with -mlong-double-64");
+        Type *component=long_suffix?fe_long_double(p->options):fe_basic(TY_FLOAT,bits);
+        component->float_family=family;bits=component->bits;
         /* Convert directly to the chosen precision instead of double rounding
            a decimal token through the host's extended value representation. */
         long double v=bits==32?(long double)strtof(clean,NULL):
                       bits==64?(long double)strtod(clean,NULL):strtold(clean,NULL);
-        Type *component=fe_basic(TY_FLOAT,bits);component->float_family=family;
         Expr *e=mk(X_FLOAT,component,t.loc,NULL,NULL);expr_set_real(e,v);
         if(!imaginary)return e;
         Expr *zero=mk(X_FLOAT,component,t.loc,NULL,NULL);
@@ -633,7 +664,8 @@ static bool builtin_constant_form(Expr *e){
 }
 /* Keep the order operands in the AST even when AIR strengthens a legal
    operation to sequential consistency: their side effects still happen. */
-typedef enum { ATOMIC_C, ATOMIC_GNU_FETCH, ATOMIC_GNU_N } AtomicBuiltinFlavor;
+#include "atomic_builtin.h"
+typedef enum { ATOMIC_C, ATOMIC_GNU_FETCH, ATOMIC_GNU_FETCH_NEW, ATOMIC_GNU_N } AtomicBuiltinFlavor;
 
 static int gnu_atomic_order(Parser *p,Expr *e){
     if(!p_is_ice(e))return -1;
@@ -641,14 +673,172 @@ static int gnu_atomic_order(Parser *p,Expr *e){
     if(hi||lo>5)fe_error(e->loc,"GNU atomic memory order must be in [0, 5]");
     return (int)lo;
 }
-static bool underaligned_field_address(Expr *e,unsigned width){
-    while(e->kind==X_CAST&&ptr(e->a->type))e=e->a;
-    if(e->kind!=X_ADDR)return false;
-    /* A nested member can inherit a reduced alignment from an outer field. */
-    for(e=e->a;e->kind==X_FIELD;e=e->a)
+static bool atomic_underaligned_pointer(Expr *,unsigned,unsigned);
+static bool atomic_underaligned_object(Expr *e,unsigned width,unsigned depth){
+    if(depth>128)return true;
+    /* A nested member can inherit reduced alignment from an outer field.
+       Array decay and subscripting must not erase that field provenance. */
+    while(e->kind==X_FIELD){
         if(e->field->alignment<width)return true;
+        e=e->a;
+    }
+    if(e->kind==X_INDEX||e->kind==X_DEREF)
+        return atomic_underaligned_pointer(e->a,width,depth+1);
     return false;
 }
+static bool atomic_underaligned_pointer(Expr *e,unsigned width,unsigned depth){
+    if(depth>128)return true;
+    while(e->kind==X_CAST){
+        Expr *source=e->a;
+        if(source->type->kind==TY_ARRAY)
+            return atomic_underaligned_object(source,width,depth+1);
+        if(!ptr(source->type)){
+            if((width&(width-1u))==0&&fe_is_integer(source->type)&&p_is_ice(source))
+                return (p_const(NULL,source)&(width-1u))!=0;
+            return false;
+        }
+        e=source;
+    }
+    if(e->kind==X_ADDR)return atomic_underaligned_object(e->a,width,depth+1);
+    if((e->kind==X_ADD||e->kind==X_SUB)&&ptr(e->a->type)){
+        unsigned stride=e->a->type->base->size;
+        if(stride%width&&(!p_is_ice(e->b)||(p_const(NULL,e->b)%width)*stride%width))
+            return true;
+        return atomic_underaligned_pointer(e->a,width,depth+1);
+    }
+    return false;
+}
+static bool atomic_underaligned_address(Expr *e,unsigned width){
+    return width&&atomic_underaligned_pointer(e,width,0);
+}
+/* Only the x86-64 native target is accepted by the C23 compiler. The
+   null alignment hint means a naturally aligned object, not address zero
+   as a runtime access. Do not claim a lock-free width we cannot lower. */
+static bool gnu_lock_free(unsigned width,Expr *address){
+    if(width!=1&&width!=2&&width!=4&&width!=8)return false;
+    if(width==1||nullvalue(address))return true;
+    if(atomic_underaligned_address(address,width))return false;
+    while(address->kind==X_CAST){
+        Expr *source=address->a;
+        if(fe_is_integer(source->type)&&p_is_ice(source))
+            return !(p_const(NULL,source)&(width-1u));
+        if(!ptr(source->type))return false;
+        address=source;
+    }
+    return ptr(address->type)&&address->type->base->align>=width;
+}
+static Expr *gnu_atomic_lock_free(Parser *p,Tok op){
+    p_expect(p,"(");Expr *size=p_value(p_assignment(p));p_expect(p,",");
+    Expr *address=p_value(p_assignment(p));p_expect(p,")");
+    if(!ptr(address->type)&&!nullvalue(address))
+        fe_error(address->loc,"atomic lock-free alignment hint must be a pointer or null");
+    bool always=fe_eq(op,"__atomic_always_lock_free");
+    Type *r=fe_basic(TY_BOOL,1),*count=usize();
+    size=assign_in(p,size,count);
+    if(p_is_ice(size)){
+        uint64_t width=p_const(p,size);
+        if(width<=8&&gnu_lock_free((unsigned)width,address))
+            return integer(op.loc,r,1);
+        if(always)return integer(op.loc,r,0);
+    }
+    if(always)fe_error(size->loc,"atomic_always_lock_free requires a constant size");
+    /* An undecidable runtime query follows the libatomic size/address ABI.
+       Unlike the compile-time query, this evaluates both arguments. */
+    Type *pt=fe_ptr(fe_basic(TY_VOID,0)),*fn=fe_basic(TY_FN,0);
+    Var *a=fe_alloc(sizeof(*a)),*b=fe_alloc(sizeof(*b)),*callee=fe_alloc(sizeof(*callee));
+    *a=(Var){.kind=V_OBJECT,.type=count,.next=b,.loc=op.loc};
+    *b=(Var){.kind=V_OBJECT,.type=pt,.loc=op.loc};
+    fn->base=r;fn->prototype=true;fn->params=a;
+    *callee=(Var){.kind=V_FUNCTION,.name=op.text,.asm_name="__atomic_is_lock_free",
+                  .type=fn,.loc=op.loc,.external=true};
+    Expr *target=mk(X_VAR,fn,op.loc,NULL,NULL);target->var=callee;
+    size->next=p_convert(address,pt);
+    return mk(X_CALL,r,op.loc,target,size);
+}
+static Expr *gnu_atomic_flag(Parser *p,Tok op,bool clear){
+    p_expect(p,"(");Expr *object=p_value(p_assignment(p));p_expect(p,",");
+    Expr *order=p_value(p_assignment(p));p_expect(p,")");
+    if(!ptr(object->type)||object->type->base->kind==TY_FN)
+        fe_error(object->loc,"atomic flag operation requires an object pointer");
+    if(object->type->base->is_const)
+        fe_error(object->loc,"atomic object is read-only");
+    if(!fe_is_integer(order->type))fe_error(order->loc,"atomic memory order must be integer");
+    int kind=gnu_atomic_order(p,order);
+    if(clear&&(kind==1||kind==2||kind==4))
+        fe_error(order->loc,"consume, acquire and acq_rel memory orders are not valid for an atomic clear");
+    /* The pointer's C pointee is not the memory access width. GCC defines
+       these operations on the first byte even with a wider or void pointer. */
+    Type *r=clear?fe_basic(TY_VOID,0):fe_basic(TY_BOOL,1);
+    object->next=p_convert(order,sint());
+    Expr *e=mk(X_ATOMIC,r,op.loc,object,NULL);
+    e->int_bytes=clear?"flag_clear":"flag_test_and_set";
+    return e;
+}
+static void gnu_validate_atomic_orders(Expr **args,unsigned first_order,
+                                        const int orders[2],bool load,bool store,bool cmp){
+    if(load&&(orders[0]==3||orders[0]==4))
+        fe_error(args[first_order]->loc,"release and acq_rel memory orders are not valid for an atomic load");
+    if(store&&(orders[0]==1||orders[0]==2||orders[0]==4))
+        fe_error(args[first_order]->loc,"consume, acquire and acq_rel memory orders are not valid for an atomic store");
+    if(cmp&&(orders[1]==3||orders[1]==4))
+        fe_error(args[first_order+1]->loc,"release and acq_rel are not valid compare-exchange failure memory orders");
+    if(cmp&&orders[0]>=0&&orders[1]>=0){
+        /* Match GCC's accepted pairs, including RELEASE success with
+           CONSUME/ACQUIRE failure. Our locked CAS is strong enough for
+           both sides. Numeric ordering alone cannot check this table. */
+        static const unsigned failures[]={1u,3u,7u,7u,7u,39u};
+        if(!(failures[orders[0]]&(1u<<orders[1])))
+            fe_error(args[first_order+1]->loc,"compare-exchange failure memory order is stronger than success memory order");
+    }
+}
+static Expr *library_designator(Tok,const char *,Type *,Type *const *,size_t,bool);
+static Expr *gnu_atomic_wide_call(Tok op,const char *name,Type *result,
+                                  Expr **args,unsigned n,bool cmp){
+    /* GCC's size-suffixed libatomic ABI passes the 128-bit value directly.
+       As for the generic ABI, the runtime compare is strong and takes no
+       weak parameter. Its source argument still must be evaluated once. */
+    size_t len=strlen(name);
+    char *symbol=fe_alloc(len+13);
+    memcpy(symbol,"__atomic_",9);
+    memcpy(symbol+9,name,len);
+    memcpy(symbol+9+len,"_16",4);
+    Type *v=fe_basic(TY_VOID,0),*pt=fe_ptr(v),*types[6]={0};
+    Expr *list=NULL,**tail=&list;
+    unsigned count=0;
+    for(unsigned i=0;i<n;++i){
+        if(cmp&&i==3)continue;
+        Expr *e=args[i];
+        if(!i||(cmp&&i==1))e=p_convert(e,pt);
+        if(cmp&&i==2)e=mk(X_COMMA,e->type,e->loc,p_convert(args[3],v),e);
+        types[count++]=e->type;
+        *tail=e;tail=&e->next;
+    }
+    Expr *target=library_designator(op,symbol,result,types,count,false);
+    return mk(X_CALL,result,op.loc,target,list);
+}
+
+/* GCC's scalar compare-exchange accepts the corresponding signed or
+   unsigned integer as its expected buffer. These types share a complete
+   native object representation, and C permits the corresponding integer
+   type to access the object. Do not equate unrelated same-size types. */
+static bool gnu_cas_corresponding(const Type *expected,const Type *object){
+    return expected->kind==TY_INT&&object->kind==TY_INT&&
+           expected->rank&&expected->rank==object->rank&&
+           !expected->is_plain_char&&!object->is_plain_char&&
+           !expected->address_space&&expected->uns!=object->uns&&
+           expected->size==object->size&&object->size<=8&&
+           expected->bits==object->bits&&object->bits==8*object->size;
+}
+
+static bool gnu_cas_address_word(const Type *pointer,const Type *value){
+    /* GCC accepts integer desired operands as explicit conversions for
+       this builtin, unlike assignment to a pointer. Support the
+       representation-preserving native data/void pointer case only. */
+    return pointer->kind==TY_PTR&&pointer->base->kind!=TY_FN&&
+           !pointer->base->address_space&&value->kind==TY_INT&&value->rank&&
+           value->size==pointer->size&&value->bits==8*pointer->size;
+}
+
 static Expr *atomic_builtin(Parser *p,Tok op,const char *name,AtomicBuiltinFlavor flavor){
     if(!strcmp(name,"is_lock_free")){
         p_expect(p,"(");Expr *arg=p_value(p_assignment(p));p_expect(p,")");
@@ -663,38 +853,55 @@ static Expr *atomic_builtin(Parser *p,Tok op,const char *name,AtomicBuiltinFlavo
     }
     bool fence=!strcmp(name,"thread_fence")||!strcmp(name,"signal_fence");
     bool load=!strcmp(name,"load"),store=!strcmp(name,"store"),ex=!strcmp(name,"exchange"),cmp=!strcmp(name,"compare_exchange");
-    bool fetch=!strcmp(name,"fetch_add")||!strcmp(name,"fetch_sub")||!strcmp(name,"fetch_and")||!strcmp(name,"fetch_or")||!strcmp(name,"fetch_xor");
-    bool gnu_fetch=flavor==ATOMIC_GNU_FETCH,gnu_n=flavor==ATOMIC_GNU_N;
+    bool fetch=!strcmp(name,"fetch_add")||!strcmp(name,"fetch_sub")||!strcmp(name,"fetch_and")||
+        !strcmp(name,"fetch_or")||!strcmp(name,"fetch_xor")||!strcmp(name,"fetch_nand");
+    bool gnu_fetch=flavor==ATOMIC_GNU_FETCH||flavor==ATOMIC_GNU_FETCH_NEW,gnu_n=flavor==ATOMIC_GNU_N;
     if((gnu_fetch&&!fetch)||(!fence&&!load&&!store&&!ex&&!cmp&&!fetch))return NULL;
     unsigned n=fence?1:load?2:cmp?(gnu_n?6u:5u):3;
     Expr *args[6]={0};p_expect(p,"(");for(unsigned i=0;i<n;i++){if(i)p_expect(p,",");args[i]=p_value(p_assignment(p));}p_expect(p,")");
     Type *r=fe_basic(TY_VOID,0);
+    bool wide_runtime=false;
     if(!fence){
         Type *pt=args[0]->type;
         if(!ptr(pt)||(flavor==ATOMIC_C&&!pt->base->is_atomic))
             fe_error(op.loc,gnu_n?"atomic operation requires an object pointer":"operation requires pointer to atomic object");
         Type *obj=pt->base;
+        if(obj->address_space)fe_error(op.loc,"atomic access to an x86 named address space is unsupported");
         if(!load && obj->is_const)fe_error(op.loc,"atomic object is read-only");
         bool floating=flavor==ATOMIC_C&&(load||store||ex)&&obj->kind==TY_FLOAT&&(obj->bits==32||obj->bits==64);
-        if(!(fe_is_integer(obj)||ptr(obj)||floating) || (obj->size!=1&&obj->size!=2&&obj->size!=4&&obj->size!=8) ||
+        wide_runtime=(gnu_n||gnu_fetch)&&obj->kind==TY_INT&&obj->size==16&&obj->bits==128;
+        if(!(fe_is_integer(obj)||ptr(obj)||floating) ||
+           (!wide_runtime&&obj->size!=1&&obj->size!=2&&obj->size!=4&&obj->size!=8) ||
            (!gnu_fetch&&obj->kind==TY_INT&&obj->bits!=8*obj->size))
             fe_error(op.loc,"unsupported atomic scalar type");
-        if(gnu_fetch&&(!fe_is_integer(obj)||obj->kind==TY_BOOL||obj->align<obj->size))
-            fe_error(op.loc,"GNU atomic fetch requires naturally aligned integer storage");
-        if(gnu_n&&(obj->incomplete||obj->align<obj->size||underaligned_field_address(args[0],obj->size)))
+        if(gnu_fetch&&((!fe_is_integer(obj)&&!ptr(obj))||fe_is_bool(obj)||
+           obj->align<obj->size||atomic_underaligned_address(args[0],obj->size)))
+            fe_error(op.loc,"GNU atomic fetch requires naturally aligned integer or pointer storage");
+        if(gnu_n&&(obj->incomplete||obj->align<obj->size||atomic_underaligned_address(args[0],obj->size)))
             fe_error(op.loc,"GNU atomic operation requires naturally aligned scalar storage");
         Type *base=fe_alloc(sizeof(*base));*base=*obj;
         base->is_atomic=base->is_volatile=base->is_const=base->is_restrict=false;
-        bool address_fetch=fetch&&ptr(base)&&(!strcmp(name,"fetch_add")||!strcmp(name,"fetch_sub"));
-        if(fetch&&!address_fetch&&(!fe_is_integer(base)||base->kind==TY_BOOL))
-            fe_error(op.loc,"atomic fetch requires an integer object or pointer for add/sub");
-        if(address_fetch&&(!base->base->size||!fe_is_integer(args[1]->type)))
-            fe_error(op.loc,"atomic pointer fetch requires a complete pointed-to object and integer operand");
+        bool address_fetch=fetch&&ptr(base)&&(gnu_fetch||!strcmp(name,"fetch_add")||!strcmp(name,"fetch_sub"));
+        if(fetch&&!address_fetch&&(!fe_is_integer(base)||fe_is_bool(base)))
+            fe_error(op.loc,"atomic fetch requires integer storage or a supported pointer operation");
+        if(address_fetch){
+            if(gnu_fetch){
+                /* GNU pointer atomics operate on address bits with no
+                   pointed-to type scaling, even for void pointers. */
+                if(!fe_is_integer(args[1]->type)&&!ptr(args[1]->type)&&!nullvalue(args[1]))
+                    fe_error(args[1]->loc,"GNU atomic pointer fetch requires an integer or pointer operand");
+                args[1]=p_convert(args[1],usize());
+            }else if(!base->base->size||!fe_is_integer(args[1]->type))
+                fe_error(op.loc,"atomic pointer fetch requires a complete pointed-to object and integer operand");
+        }
         if(cmp){
             Type *exp=args[1]->type;
-            if(!ptr(exp)||exp->base->is_const||exp->base->is_atomic||!compatible(exp->base,base))
+            if(!ptr(exp)||exp->base->is_const||exp->base->is_atomic||
+               (!compatible(exp->base,base)&&!(gnu_n&&gnu_cas_corresponding(exp->base,base))))
                 fe_error(args[1]->loc,"compare-exchange expected operand must point to a compatible writable non-atomic value");
-            args[2]=assign_in(p,args[2],base);r=fe_basic(TY_BOOL,1);
+            args[2]=gnu_n&&gnu_cas_address_word(base,args[2]->type)?
+                p_convert(args[2],base):assign_in(p,args[2],base);
+            r=fe_basic(TY_BOOL,1);
             if(gnu_n)args[3]=assign_in(p,args[3],r);
         }else{if(!load&&!address_fetch)args[1]=assign_in(p,args[1],base);if(!store)r=base;}
     }
@@ -704,24 +911,110 @@ static Expr *atomic_builtin(Parser *p,Tok op,const char *name,AtomicBuiltinFlavo
         if(flavor!=ATOMIC_C)orders[i-first_order]=gnu_atomic_order(p,args[i]);
         args[i]=p_convert(args[i],sint());
     }
-    if(gnu_n){
-        if(load&&(orders[0]==3||orders[0]==4))
-            fe_error(args[first_order]->loc,"release and acq_rel memory orders are not valid for an atomic load");
-        if(store&&(orders[0]==1||orders[0]==2||orders[0]==4))
-            fe_error(args[first_order]->loc,"consume, acquire and acq_rel memory orders are not valid for an atomic store");
-        if(cmp&&(orders[1]==3||orders[1]==4))
-            fe_error(args[first_order+1]->loc,"release and acq_rel are not valid compare-exchange failure memory orders");
-        if(cmp&&orders[0]>=0&&orders[1]>=0){
-            /* Match GCC's accepted pairs, including RELEASE success with
-               CONSUME/ACQUIRE failure. Our locked CAS is strong enough for
-               both sides. Numeric ordering alone cannot check this table. */
-            static const unsigned failures[]={1u,3u,7u,7u,7u,39u};
-            if(!(failures[orders[0]]&(1u<<orders[1])))
-                fe_error(args[first_order+1]->loc,"compare-exchange failure memory order is stronger than success memory order");
-        }
-    }
+    if(gnu_n)gnu_validate_atomic_orders(args,first_order,orders,load,store,cmp);
+    if(wide_runtime)return gnu_atomic_wide_call(op,gnu_n?name:op.text+9,r,args,n,cmp);
     for(unsigned i=1;i<n;i++)args[i-1]->next=args[i];
-    Expr *e=mk(X_ATOMIC,r,op.loc,args[0],NULL);e->int_bytes=name;e->integer=gnu_fetch;return e;
+    Expr *e=mk(X_ATOMIC,r,op.loc,args[0],NULL);e->int_bytes=name;
+    e->integer=(gnu_fetch?FE_ATOMIC_GNU_FETCH:0)|(flavor==ATOMIC_GNU_FETCH_NEW?FE_ATOMIC_FETCH_NEW:0);
+    return e;
+}
+static Expr *gnu_sync_builtin(Parser *p,Tok op,const FeSyncBuiltin *builtin){
+    p_expect(p,"(");Expr *args[3]={0};
+    for(unsigned i=0;i<builtin->operands;++i){if(i)p_expect(p,",");args[i]=p_value(p_assignment(p));}
+    /* GCC accepts a historical optional list of protected variables but
+       ignores it without evaluation. __sync_synchronize takes no operands. */
+    if(builtin->operands)while(p_accept(p,","))(void)p_assignment(p);
+    p_expect(p,")");
+    FeSyncKind kind=builtin->kind;
+    Type *r=fe_basic(TY_VOID,0);
+    uint64_t flags=0;
+    if(kind!=FE_SYNC_FENCE){
+        Type *object=ptr(args[0]->type)?args[0]->type->base:NULL;
+        if(!object||object->is_const||object->incomplete||
+           (!fe_is_integer(object)&&!ptr(object))||fe_is_bool(object)||
+           (object->size!=1&&object->size!=2&&object->size!=4&&object->size!=8)||
+           (object->kind==TY_INT&&object->bits!=object->size*8)||
+           object->align<object->size||atomic_underaligned_address(args[0],object->size))
+            fe_error(args[0]->loc,"GNU sync requires naturally aligned writable integer or pointer storage");
+        Type *value=fe_alloc(sizeof(*value));*value=*object;
+        value->is_atomic=value->is_const=value->is_volatile=value->is_restrict=false;
+        bool fetch=kind==FE_SYNC_FETCH||kind==FE_SYNC_FETCH_NEW;
+        for(unsigned i=1;i<builtin->operands;++i){
+            if(ptr(value)){
+                if(!fe_is_integer(args[i]->type)&&!ptr(args[i]->type)&&!nullvalue(args[i]))
+                    fe_error(args[i]->loc,"GNU sync pointer operation requires an integer or pointer operand");
+                args[i]=p_convert(args[i],fetch?usize():value);
+            }else args[i]=assign_in(p,args[i],value);
+        }
+        if(kind==FE_SYNC_RELEASE)args[0]->next=p_convert(integer(op.loc,usize(),0),value);
+        else{
+            for(unsigned i=1;i<builtin->operands;++i)args[i-1]->next=args[i];
+            r=kind==FE_SYNC_BOOL_CAS?fe_basic(TY_BOOL,1):value;
+        }
+        if(fetch)flags=FE_ATOMIC_GNU_FETCH|(kind==FE_SYNC_FETCH_NEW?FE_ATOMIC_FETCH_NEW:0);
+    }
+    Expr *e=mk(X_ATOMIC,r,op.loc,args[0],NULL);e->int_bytes=builtin->op;e->integer=flags;
+    return e;
+}
+
+
+static Expr *gnu_atomic_generic(Parser *p,Tok op){
+    bool load=fe_eq(op,"__atomic_load"),store=fe_eq(op,"__atomic_store");
+    bool cmp=fe_eq(op,"__atomic_compare_exchange");
+    unsigned n=load||store?3:cmp?6:4,first_order=n-(cmp?2:1);
+    Expr *args[6]={0};
+    p_expect(p,"(");
+    for(unsigned i=0;i<n;++i){if(i)p_expect(p,",");args[i]=p_value(p_assignment(p));}
+    p_expect(p,")");
+    unsigned buffers=load||store?2:3;
+    unsigned width=0;
+    bool native=true;
+    for(unsigned i=0;i<buffers;++i){
+        Type *t=ptr(args[i]->type)?args[i]->type->base:NULL;
+        if(!t||t->kind==TY_VOID||t->kind==TY_FN||t->incomplete||p_is_vm(t)||!t->size)
+            fe_error(args[i]->loc,"generic atomic argument must point to a complete fixed-size object");
+        if((!i&&!load)||(i==1&&(load||cmp))||(i==2&&!cmp)){
+            if(t->is_const)fe_error(args[i]->loc,"generic atomic destination is read-only");
+        }
+        if(!i)width=t->size;
+        else if(t->size!=width)fe_error(args[i]->loc,"generic atomic buffer has the wrong size");
+        if(t->align<width||atomic_underaligned_address(args[i],width))native=false;
+    }
+    Type *r=fe_basic(cmp?TY_BOOL:TY_VOID,cmp?1:0);
+    if(cmp)args[3]=assign_in(p,args[3],r);
+    int orders[2]={-1,-1};
+    for(unsigned i=first_order;i<n;++i){
+        if(!fe_is_integer(args[i]->type))fe_error(args[i]->loc,"atomic memory order must be integer");
+        orders[i-first_order]=gnu_atomic_order(p,args[i]);
+        args[i]=p_convert(args[i],sint());
+    }
+    gnu_validate_atomic_orders(args,first_order,orders,load,store,cmp);
+    if(native&&(width==1||width==2||width==4||width==8)){
+        for(unsigned i=1;i<n;++i)args[i-1]->next=args[i];
+        Expr *e=mk(X_ATOMIC,r,op.loc,args[0],NULL);
+        e->int_bytes=load?"generic_load":store?"generic_store":cmp?"generic_compare_exchange":"generic_exchange";
+        e->integer=width;
+        return e;
+    }
+    /* GCC's libatomic fallback is a byte-size ABI, even for an aggregate
+       with internal padding. The fallback implements strong compare-and-
+       exchange and takes no weak parameter. Evaluate that argument once
+       anyway, as part of the desired pointer argument. */
+    Type *v=fe_basic(TY_VOID,0),*pt=fe_ptr(v),*count=usize();
+    Type *types[6]={count,pt,pt,NULL,NULL,NULL};
+    Expr *start=integer(op.loc,count,width),**tail=&start->next;
+    for(unsigned i=0,k=1;i<n;++i){
+        if(cmp&&i==3)continue;
+        Expr *e=args[i];
+        if(i<buffers){
+            types[k++]=pt;
+            e=p_convert(e,pt);
+            if(cmp&&i==2)e=mk(X_COMMA,pt,e->loc,p_convert(args[3],v),e);
+        }else types[k++]=sint();
+        *tail=e;tail=&e->next;
+    }
+    Expr *target=library_designator(op,op.text,r,types,n+1-cmp,false);
+    return mk(X_CALL,r,op.loc,target,start);
 }
 #include "expr_bit_intrinsics.inc"
 #include "expr_overflow.inc"
@@ -883,22 +1176,114 @@ static Expr *source_builtin(Parser *p,Tok t){
 }
 #include "expr_has_attribute.inc"
 
+#include "string_builtin.h"
+
+/* An explicit library builtin designates the ABI symbol without inserting
+ * a declaration in C scope. Normal postfix calls handle argument checks,
+ * conversions and (where applicable) promotions through the prototype. */
+static Expr *library_designator(Tok t,const char *symbol,Type *result,
+                                Type *const *args,size_t count,bool vararg){
+    Type *fn=fe_basic(TY_FN,0);
+    fn->base=result;fn->prototype=true;fn->vararg=vararg;
+    Var **link=&fn->params;
+    for(size_t i=0;i<count;++i){
+        Var *param=fe_alloc(sizeof(*param));
+        *param=(Var){.kind=V_OBJECT,.type=args[i],.loc=t.loc};
+        *link=param;link=&param->next;
+    }
+    Var *callee=fe_alloc(sizeof(*callee));
+    *callee=(Var){.kind=V_FUNCTION,.name=t.text,.asm_name=symbol,
+                  .type=fn,.loc=t.loc,.external=true};
+    Expr *e=mk(X_VAR,fn,t.loc,NULL,NULL);e->var=callee;return e;
+}
+
+static Expr *expect_builtin(Parser *p,Tok t,bool with_probability){
+    p_expect(p,"(");Expr *e=assign_in(p,p_assignment(p),sword());p_expect(p,",");
+    Expr *hint=assign_in(p,p_assignment(p),sword());
+    if(with_probability){
+        p_expect(p,",");Expr *prob=p_value(p_assignment(p));
+        if(!constexpr_arithmetic(prob))
+            fe_error(prob->loc,"__builtin_expect_with_probability requires a constant floating-point probability");
+        long double value=p_const_real(p,p_convert(prob,fe_basic(TY_FLOAT,64)));
+        if(!(value>=0 && value<=1))
+            fe_error(prob->loc,"__builtin_expect_with_probability probability is outside [0.0, 1.0]");
+    }
+    p_expect(p,")");
+    /* CIR does not carry branch weights from either builtin. A folded result
+       needs no prediction; for a runtime result, retain effects of evaluating
+       the expected value, as for the plain GCC and Clang builtin. */
+    return p_is_ice(e)||p_is_ice(hint)?e:mk(X_COMMA,sword(),t.loc,hint,e);
+}
+
+static bool integer_vector128(const Type *t){
+    return t->kind==TY_VECTOR&&t->size==16&&t->base->kind==TY_INT;
+}
+static Type *vector_mask_type(Type *vector){
+    unsigned n=vector->base->bits;
+    Type *r=fe_alloc(sizeof(*r));*r=*vector;
+    r->base=fe_integer(n,false,n==8?1:n==16?2:n==32?3:4);
+    r->align=16;r->uns=r->is_const=r->is_volatile=r->is_atomic=false;
+    return r;
+}
+static Expr *vector_builtin(Parser *p,Tok t,ExprKind kind){
+    p_expect(p,"(");Expr *a=p_value(p_assignment(p)),*b=NULL;
+    if(kind!=X_VECTOR_MOVEMASK){p_expect(p,",");b=p_value(p_assignment(p));}
+    p_expect(p,")");
+    if(!integer_vector128(a->type))
+        fe_error(a->loc,"x86 vector builtin requires a 128-bit integer vector");
+    if(kind==X_VECTOR_MOVEMASK)return mk(kind,sint(),t.loc,a,NULL);
+    if(kind==X_VECTOR_CMP){
+        if(!integer_vector128(b->type)||a->type->base->bits!=16||b->type->base->bits!=16)
+            fe_error(t.loc,"pcmpeqw128 requires two vectors of eight 16-bit integers");
+        Expr *e=mk(kind,vector_mask_type(a->type),t.loc,a,b);e->integer=1;return e;
+    }
+    if(a->type->base->bits!=64||!fe_is_integer(b->type)||!p_is_ice(b))
+        fe_error(t.loc,"psrldqi128 requires a 64-bit lane vector and an immediate");
+    uint64_t bits,hi;p_const_words(p,b,&bits,&hi);
+    if(hi||bits>2040||bits%8)fe_error(b->loc,"psrldqi128 immediate must encode an 8-bit byte count");
+    Expr *e=mk(kind,a->type,t.loc,a,NULL);e->integer=bits/8;return e;
+}
 static Expr *builtin(Parser *p,Tok t){
+    if(fe_eq(t,"__builtin_ia32_movntdq")){
+        if(!p->options||p->options->no_sse)
+            fe_error(t.loc,"__builtin_ia32_movntdq requires SSE2");
+        p_expect(p,"(");Expr *dst=p_value(p_assignment(p));p_expect(p,",");
+        Expr *source=p_value(p_assignment(p));p_expect(p,")");
+        if(nullvalue(dst))dst=p_convert(dst,fe_ptr(fe_basic(TY_VOID,0)));
+        Type *object=ptr(dst->type)?dst->type->base:NULL;
+        Type *lane=fe_integer(64,false,5); /* GCC's V2DI: signed long long lanes. */
+        if(!object||object->is_const||object->is_volatile||object->is_atomic||object->address_space||
+           (object->kind!=TY_VOID&&(!integer_vector128(object)||!compatible(object->base,lane)))||
+           !integer_vector128(source->type)||!compatible(source->type->base,lane))
+            fe_error(t.loc,"__builtin_ia32_movntdq requires a writable V2DI or void pointer and a V2DI value");
+        /* The caller must provide a 16-byte-aligned destination and issue
+           any fence needed for observing the streaming store. */
+        return mk(X_VECTOR_MOVNTDQ,fe_basic(TY_VOID,0),t.loc,dst,source);
+    }
+    if(fe_eq(t,"__builtin_ia32_pmovmskb128"))return vector_builtin(p,t,X_VECTOR_MOVEMASK);
+    if(fe_eq(t,"__builtin_ia32_pcmpeqw128"))return vector_builtin(p,t,X_VECTOR_CMP);
+    if(fe_eq(t,"__builtin_ia32_psrldqi128"))return vector_builtin(p,t,X_VECTOR_SHR_BYTES);
     if(fe_eq(t,"__builtin_has_attribute"))return has_attribute_builtin(p,t);
     if(fe_eq(t,"__builtin_printf")){
-        /* An explicit library builtin denotes the external ABI symbol even
-           without stdio.h or with -fno-builtin. Use the normal postfix call
-           path for the fixed format pointer and vararg promotions; a function
-           pointer to the explicit spelling has the same prototype. */
         Type *ch=fe_char(p->options&&p->options->plain_char_unsigned);
         ch->is_const=true;
-        Type *fn=fe_basic(TY_FN,0);
-        Var *param=fe_alloc(sizeof(*param)),*callee=fe_alloc(sizeof(*callee));
-        *param=(Var){.kind=V_OBJECT,.type=fe_ptr(ch),.loc=t.loc};
-        fn->base=sint();fn->prototype=true;fn->vararg=true;fn->params=param;
-        *callee=(Var){.kind=V_FUNCTION,.name=t.text,.asm_name="printf",
-                      .type=fn,.loc=t.loc,.external=true};
-        Expr *e=mk(X_VAR,fn,t.loc,NULL,NULL);e->var=callee;return e;
+        Type *args[]={fe_ptr(ch)};
+        return library_designator(t,"printf",sint(),args,1,true);
+    }
+    if(fe_eq(t,"__builtin___clear_cache")){
+        Type *v=fe_basic(TY_VOID,0),*address=fe_ptr(v);
+        Type *args[]={address,address};
+        return library_designator(t,CIR_X64_CLEAR_CACHE,v,args,2,false);
+    }
+    const FeStringBuiltin *string=fe_string_builtin(t.text);
+    if(string){
+        bool uns=p->options&&p->options->plain_char_unsigned;
+        /* strstr takes two const char pointers but returns char *. */
+        Type *result=string->pointer_result?fe_ptr(fe_char(uns)):sint();
+        Type *ch=fe_char(uns);ch->is_const=true;
+        Type *input=fe_ptr(ch);
+        Type *args[]={input,input,string->bounded?usize():NULL};
+        return library_designator(t,string->symbol,result,args,string->bounded?3:2,false);
     }
     if(t.text[0]=='_'&&t.text[1]=='_'){
         Expr *source=source_builtin(p,t);
@@ -916,6 +1301,78 @@ static Expr *builtin(Parser *p,Tok t){
         Expr *target=mk(X_VAR,fn,t.loc,NULL,NULL);target->var=callee;
         return mk(X_CALL,result,t.loc,target,n);
     }
+    unsigned carry=fe_x64_carry(t.text);
+    if(carry){
+        unsigned width=carry&15;
+        Type *byte=fe_integer(8,true,1),*word=fe_integer(width*8,true,width==4?3:5);
+        p_expect(p,"(");Expr *cf=assign_in(p,p_assignment(p),byte);p_expect(p,",");
+        Expr *lhs=assign_in(p,p_assignment(p),word);p_expect(p,",");
+        Expr *rhs=assign_in(p,p_assignment(p),word);p_expect(p,",");
+        Expr *dst=p_value(p_assignment(p));p_expect(p,")");
+        Type *output=word;
+        if(!nullvalue(dst)){
+            Type *base=ptr(dst->type)?dst->type->base:NULL;
+            if(!base||base->is_const||base->is_atomic||base->address_space||
+               (base->kind!=TY_VOID&&!compatible(base,word)))
+                fe_error(dst->loc,"%s output requires a pointer to a writable compatible unsigned integer",t.text);
+            if(base->is_volatile){output=fe_alloc(sizeof(*output));*output=*word;output->is_volatile=true;}
+        }
+        dst=assign_in(p,dst,fe_ptr(output));
+        cf->next=lhs;lhs->next=rhs;rhs->next=dst;
+        Expr *e=mk(X_X64_CARRY,byte,t.loc,cf,NULL);e->of_type=output;e->integer=carry;return e;
+    }
+    unsigned flags_mode=fe_x64_flags(t.text);
+    if(flags_mode){
+        p_expect(p,"(");Type *word=fe_integer(64,true,5);Expr *a=NULL;
+        if(flags_mode==2)a=assign_in(p,p_assignment(p),word);
+        p_expect(p,")");return mk(X_X64_FLAGS,a?fe_basic(TY_VOID,0):word,t.loc,a,NULL);
+    }
+    unsigned rotate=fe_x64_rotate(t.text);
+    if(rotate){
+        unsigned width=rotate&3;
+        Type *word=fe_integer(width*8,true,width);
+        p_expect(p,"(");Expr *a=assign_in(p,p_assignment(p),word);p_expect(p,",");
+        Expr *b=assign_in(p,p_assignment(p),sint());p_expect(p,")");
+        Expr *e=mk(X_X64_ROTATE,word,t.loc,a,b);e->integer=rotate;return e;
+    }
+    FeX64Counter counter=fe_x64_counter(t.text);
+    if(counter){
+        p_expect(p,"(");Expr *a=NULL;
+        if(counter==FE_X64_RDPMC)a=assign_in(p,p_assignment(p),sint());
+        if(counter==FE_X64_RDTSCP)a=assign_in(p,p_assignment(p),fe_ptr(fe_integer(32,true,3)));
+        p_expect(p,")");
+        Expr *e=mk(X_X64_COUNTER,fe_integer(64,true,5),t.loc,a,NULL);e->integer=counter;return e;
+    }
+    unsigned bmi=fe_x64_bmi(t.text);
+    if(bmi){
+        unsigned width=air_x64_bmi_width(bmi),op=air_x64_bmi_operation(bmi);
+        unsigned isa=op<=AIR_BMI_BEXTR?FE_X64_BMI:FE_X64_BMI2;
+        /* At file scope, typeof/sizeof/_Generic can inspect the signature
+           under the pragma without producing any machine instruction. */
+        unsigned available=p->function?p->function->x64_isa:t.x64_isa;
+        if(!(available&isa))
+            fe_error(t.loc,"%s requires a function with #pragma GCC target(\"%s\")",t.text,
+                     isa==FE_X64_BMI?"bmi":"bmi2");
+        Type *word=fe_integer(width*8,true,width==2?2:width==4?3:5);
+        p_expect(p,"(");Expr *a=assign_in(p,p_assignment(p),word),*b=NULL;
+        if(op!=AIR_BMI_TZCNT){p_expect(p,",");b=assign_in(p,p_assignment(p),word);}
+        p_expect(p,")");
+        Expr *e=mk(X_X64_BMI,word,t.loc,a,b);e->integer=bmi;return e;
+    }
+    unsigned crc_width=fe_x64_crc32(t.text);
+    if(crc_width){
+        if(!p->function||!(p->function->x64_isa&FE_X64_CRC32))
+            fe_error(t.loc,"%s requires a function with #pragma GCC target(\"crc32\")",t.text);
+        Type *state=fe_integer(crc_width==8?64:32,true,crc_width==8?5:3);
+        Type *input=fe_integer(crc_width*8,true,crc_width==8?5:crc_width==4?3:crc_width==2?2:1);
+        p_expect(p,"(");Expr *acc=assign_in(p,p_assignment(p),state);p_expect(p,",");
+        Expr *value=assign_in(p,p_assignment(p),input);p_expect(p,")");
+        Expr *e=mk(X_X64_CRC32,state,t.loc,acc,value);e->integer=crc_width;return e;
+    }
+    if(fe_eq(t,"__builtin_ia32_pause")){
+        p_expect(p,"(");p_expect(p,")");
+        return mk(X_X64_PAUSE,fe_basic(TY_VOID,0),t.loc,NULL,NULL);
+    }
     if(fe_eq(t,"__builtin_signbit")){
         p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
         if(a->type->kind!=TY_FLOAT)fe_error(t.loc,"__builtin_signbit requires a real floating argument");
@@ -923,6 +1380,21 @@ static Expr *builtin(Parser *p,Tok t){
             fe_error(t.loc,"unsupported floating format for __builtin_signbit");
         if(constexpr_arithmetic(a))return integer(t.loc,sint(),constant_signbit(a));
         return mk(X_SIGNBIT,sint(),t.loc,a,NULL);
+    }
+    if(fe_eq(t,"__builtin_isfinite")){
+        p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
+        if(a->type->kind!=TY_FLOAT)fe_error(t.loc,"__builtin_isfinite requires a real floating argument");
+        unsigned width=a->type->bits;
+        if(width!=32&&width!=64&&width!=80)
+            fe_error(t.loc,"unsupported floating format for __builtin_isfinite");
+        uint64_t bits;uint16_t exponent;
+        if(p_raw_real(a,&bits,&exponent)){
+            uint64_t mask=width==32?UINT32_C(0x7f800000):UINT64_C(0x7ff0000000000000);
+            bool finite=width==80?(exponent&0x7fff)!=0x7fff:(bits&mask)!=mask;
+            return integer(t.loc,sint(),finite);
+        }
+        if(constexpr_arithmetic(a))return integer(t.loc,sint(),isfinite(p_const_real(NULL,a)));
+        return mk(X_ISFINITE,sint(),t.loc,a,NULL);
     }
     if(fe_eq(t,"__builtin_isnan")){
         p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
@@ -943,7 +1415,7 @@ static Expr *builtin(Parser *p,Tok t){
     bool imag=float_builtin_name(t,"__builtin_cimag",&width);
     if(imag||float_builtin_name(t,"__builtin_creal",&width)){
         p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
-        Type *out=fe_basic(TY_FLOAT,width);
+        Type *out=width==80?fe_long_double(p->options):fe_basic(TY_FLOAT,width);
         if(a->type->kind==TY_COMPLEX){
             if(a->type->is_atomic)fe_error(t.loc,"native atomic complex projection is not implemented");
             /* Unlike GNU __real__/__imag__, builtins yield a value rather
@@ -961,12 +1433,14 @@ static Expr *builtin(Parser *p,Tok t){
         p_expect(p,"(");
         uint64_t payload=(signaling||quiet)?nan_payload(p,t):0;
         p_expect(p,")");
+        Type *out=width==80?fe_long_double(p->options):fe_basic(TY_FLOAT,width);
+        width=out->bits;
         unsigned fraction=width==32?23:width==64?52:63;
         uint64_t quiet_bit=UINT64_C(1)<<(fraction-1);
         payload&=quiet_bit-1;
         if(quiet)payload|=quiet_bit;
         if(signaling&&!payload)payload=quiet_bit>>1;
-        Expr *e=mk(X_FLOAT,fe_basic(TY_FLOAT,width),t.loc,NULL,NULL);
+        Expr *e=mk(X_FLOAT,out,t.loc,NULL,NULL);
         e->real_raw=true;
         e->integer=payload|(width==32?UINT64_C(0x7f800000):
                             width==64?UINT64_C(0x7ff0000000000000):UINT64_C(1)<<63);
@@ -993,6 +1467,8 @@ static Expr *builtin(Parser *p,Tok t){
             if(arg==2)locality=(unsigned)value;
         }
         p_expect(p,")");
+        if(ptr(address->type)&&address->type->base->address_space)
+            fe_error(t.loc,"prefetch in an x86 named address space is unsupported");
         Type *v=fe_basic(TY_VOID,0);
         Expr *e=mk(X_PREFETCH,v,t.loc,p_convert(address,fe_ptr(v)),NULL);
         e->integer=locality;return e;
@@ -1000,6 +1476,7 @@ static Expr *builtin(Parser *p,Tok t){
     if(fe_eq(t,"__builtin_clear_padding")){
         p_expect(p,"(");Expr *address=p_value(p_assignment(p));p_expect(p,")");
         Type *object=ptr(address->type)?address->type->base:NULL;
+        if(object&&object->address_space)fe_error(t.loc,"clear_padding in an x86 named address space is unsupported");
         if(!object||object->incomplete||object->is_const||object->is_atomic)
             fe_error(t.loc,"clear_padding requires a pointer to a writable complete object");
         Expr *e=mk(X_CLEAR_PADDING,fe_basic(TY_VOID,0),t.loc,address,NULL);
@@ -1030,7 +1507,21 @@ static Expr *builtin(Parser *p,Tok t){
     }
     if(fe_eq(t,"__builtin_unreachable")||fe_eq(t,"__builtin_trap")){p_expect(p,"(");p_expect(p,")");return mk(X_UNREACHABLE,fe_basic(TY_VOID,0),t.loc,NULL,NULL);}
     if(!strncmp(t.text,"__air_atomic_",13))return atomic_builtin(p,t,t.text+13,ATOMIC_C);
-    if(!strncmp(t.text,"__atomic_fetch_",15))return atomic_builtin(p,t,t.text+9,ATOMIC_GNU_FETCH);
+    if(fe_eq(t,"__atomic_always_lock_free")||fe_eq(t,"__atomic_is_lock_free"))
+        return gnu_atomic_lock_free(p,t);
+    if(fe_eq(t,"__atomic_test_and_set")||fe_eq(t,"__atomic_clear"))
+        return gnu_atomic_flag(p,t,fe_eq(t,"__atomic_clear"));
+    if(fe_eq(t,"__atomic_thread_fence")||fe_eq(t,"__atomic_signal_fence"))
+        return atomic_builtin(p,t,t.text+9,ATOMIC_GNU_N);
+    if(fe_eq(t,"__atomic_load")||fe_eq(t,"__atomic_store")||fe_eq(t,"__atomic_exchange")||
+       fe_eq(t,"__atomic_compare_exchange"))return gnu_atomic_generic(p,t);
+    const FeSyncBuiltin *sync=fe_sync_builtin(t.text);
+    if(sync)return gnu_sync_builtin(p,t,sync);
+    if(!strncmp(t.text,"__atomic_",9)){
+        bool return_new=false;
+        const char *fetch=fe_gnu_atomic_fetch(t.text,&return_new);
+        if(fetch)return atomic_builtin(p,t,fetch,return_new?ATOMIC_GNU_FETCH_NEW:ATOMIC_GNU_FETCH);
+    }
     if(fe_eq(t,"__atomic_load_n"))return atomic_builtin(p,t,"load",ATOMIC_GNU_N);
     if(fe_eq(t,"__atomic_store_n"))return atomic_builtin(p,t,"store",ATOMIC_GNU_N);
     if(fe_eq(t,"__atomic_exchange_n"))return atomic_builtin(p,t,"exchange",ATOMIC_GNU_N);
@@ -1060,6 +1551,24 @@ static Expr *builtin(Parser *p,Tok t){
     if(fe_eq(t,"__builtin_constant_p")){
         p_expect(p,"(");Expr *e=p_assignment(p);p_expect(p,")");return integer(t.loc,sint(),builtin_constant_form(e));
     }
+    if(fe_eq(t,"__builtin_setjmp")||fe_eq(t,"__builtin_longjmp")){
+        bool jump=fe_eq(t,"__builtin_longjmp");
+        if(!p->function)fe_error(t.loc,"%s is only available in a function",t.text);
+        p_expect(p,"(");
+        Expr *buffer=p_value(p_assignment(p));
+        if(buffer->type->kind!=TY_PTR||buffer->type->base->kind==TY_FN||
+           buffer->type->base->address_space||(!jump&&buffer->type->base->is_const))
+            fe_error(buffer->loc,"%s requires a%s generic object pointer",t.text,jump?"":" writable");
+        if(jump){
+            p_expect(p,",");Expr *value=p_assignment(p);uint64_t lo,hi;
+            if(!fe_is_integer(value->type)||!p_is_ice(value))
+                fe_error(value->loc,"__builtin_longjmp requires the integer constant 1");
+            p_const_words(p,value,&lo,&hi);
+            if(lo!=1||hi)fe_error(value->loc,"__builtin_longjmp requires the integer constant 1");
+        }
+        p_expect(p,")");
+        return mk(jump?X_GNU_LONGJMP:X_GNU_SETJMP,jump?fe_basic(TY_VOID,0):sint(),t.loc,buffer,NULL);
+    }
     if(fe_eq(t,"__builtin_alloca")){
         p_expect(p,"(");Expr *n=assign_in(p,p_assignment(p),usize());p_expect(p,")");
         return mk(X_ALLOCA,fe_ptr(fe_basic(TY_VOID,0)),t.loc,n,NULL);
@@ -1084,13 +1593,8 @@ static Expr *builtin(Parser *p,Tok t){
         Expr *e=mk(ret?X_RETURN_ADDRESS:X_FRAME_ADDRESS,fe_ptr(fe_basic(TY_VOID,0)),t.loc,NULL,NULL);
         e->integer=depth;return e;
     }
-    if(fe_eq(t,"__builtin_expect")){
-        p_expect(p,"(");Expr *e=assign_in(p,p_assignment(p),sword());p_expect(p,",");
-        Expr *hint=assign_in(p,p_assignment(p),sword());p_expect(p,")");
-        /* A folded result needs no prediction. For a runtime result, retain
-           effects of evaluating the hint, as GCC and Clang do. */
-        return p_is_ice(e)||p_is_ice(hint)?e:mk(X_COMMA,sword(),t.loc,hint,e);
-    }
+    if(fe_eq(t,"__builtin_expect"))return expect_builtin(p,t,false);
+    if(fe_eq(t,"__builtin_expect_with_probability"))return expect_builtin(p,t,true);
     if(fe_eq(t,"__builtin_offsetof")){
         p_expect(p,"(");Type *ty=p_typename(p);p_expect(p,",");uint64_t off=0;Expr *dynamic=NULL;
         for(;;){
@@ -1168,7 +1672,10 @@ static Expr *primary(Parser *p){
                 fe_error(t.loc,"variably modified or fixed-register nested function capture is not supported");
             if(!v->capture_slot)v->capture_slot=++v->lexical_owner->capture_count;
         }
-        Expr *e=mk(X_VAR,view?view:v->type,t.loc,NULL,NULL);e->var=v;return e;
+        Expr *e=mk(X_VAR,view?view:v->type,t.loc,NULL,NULL);e->var=v;
+        if(v->internal&&v->type->is_const)
+            e->static_const_definition_seen=v->defined&&v->initializer;
+        return e;
     }
     fe_error(t.loc,"expected expression, found '%s'",t.text);
 }
@@ -1213,7 +1720,7 @@ static Expr *parameter_arg(Parser *p,Expr *x,const Var *param,Expr *callee,unsig
         Type *src=x->type;
         if(t->kind==TY_NULLPTR&&!nullvalue(x)){
             fe_semantic_error(x->loc,"incompatible type for %s",context);
-            const char *actual=src->kind==TY_FLOAT?(src->bits==32?"float":src->bits==64?"double":"long double"):
+            const char *actual=src->kind==TY_FLOAT?(src->bits==32?"float":src->bits==64&&!src->rank?"double":"long double"):
                 fe_is_integer(src)?(src->bits==32&&!src->uns?"int":"integer type"):
                 ptr(src)?"pointer type":"non-null-pointer type";
             fe_note(param->loc,"expected 'nullptr_t' but argument is of type '%s'",actual);
@@ -1386,6 +1893,7 @@ static Expr *compound_literal(Parser *p,Type *t,unsigned sc,bool unevaluated){
         discard_initializer(p);
         return postfix(p,zero(t,at));
     }
+    if(t->address_space)fe_error(at,"address-space-qualified compound literal storage is unsupported");
     bool exact=(sc&SC_CONSTEXPR)!=0;
     if(exact){
         p_constexpr_qualifiers(t,at);
@@ -1586,9 +2094,17 @@ static Expr *cast(Parser *p){
         if(fe_eq(p_peek(p),"{"))return compound_literal(p,t,sc,false);
         if(sc)fe_semantic_error(p_peek(p).loc,"storage class specifier in cast");
         Expr *a=p_value(cast(p));
+        if(t->kind==TY_VECTOR&&a->type->kind==TY_VECTOR&&t->size==a->type->size)
+            return mk(X_CAST,t,a->loc,a,NULL); /* representation, not lane conversion */
         if(t->kind==TY_COMPLEX&&arith(a->type))return complex_from_real(a,t);
         if(t->kind==TY_COMPLEX&&a->type->kind==TY_COMPLEX)return complex_convert(a,t);
         if(fe_is_bool(t)&&a->type->kind==TY_COMPLEX)return p_convert(a,t);
+        if(arith(t)&&a->type->kind==TY_COMPLEX){
+            if(a->type->is_atomic)fe_error(a->loc,"native atomic complex projection is not implemented");
+            /* Value conversion selects the real component, not complex truth.
+               Keep the original object's cv access and evaluate a only once. */
+            return mk(X_CAST,t,a->loc,complex_projection(a,false,a->loc),NULL);
+        }
         if(aggregate(t)&&!t->incomplete&&p->options&&p->options->gnu){
             if(compatible(t,a->type)){
                 p_pedantic(p,a->loc,"ISO C forbids casts to the same aggregate type");
@@ -1646,8 +2162,25 @@ static const Operator *operator_for(const Tok *t,bool compound){
 }
 static Expr *binary(Parser *p,ExprKind k,SrcLoc at,Expr *a,Expr *b){
     a=p_value(a);b=p_value(b);Type *l=a->type,*r=b->type;
-    if(l->kind==TY_VECTOR||r->kind==TY_VECTOR)
-        fe_error(at,"native V4SF binary operators are not implemented");
+    if(l->kind==TY_VECTOR||r->kind==TY_VECTOR){
+        if(integer_vector128(l)&&integer_vector128(r)&&compatible(l,r)&&
+           (k==X_AND||k==X_OR||k==X_XOR)){
+            /* Bitwise operations are lane-independent but keep the original
+               GNU integer vector type, unlike compare results. */
+            Type *type=fe_alloc(sizeof(*type));*type=*l;
+            type->is_const=type->is_volatile=type->is_atomic=type->is_restrict=false;
+            Expr *e=mk(X_VECTOR_BITWISE,type,at,a,b);
+            e->integer=k==X_AND?0:k==X_OR?1:2;return e;
+        }
+        if(integer_vector128(l)&&integer_vector128(r)&&compatible(l,r)&&l->base->bits<=32&&
+           (k==X_EQ||(k==X_GE&&!l->base->uns))){
+            Expr *e=mk(X_VECTOR_CMP,vector_mask_type(l),at,a,b);
+            unsigned width=l->base->bits;
+            e->integer=(width==8?0:width==16?1:2)+(k==X_GE?3:0);
+            return e;
+        }
+        fe_error(at,"unsupported native vector binary operation or lane type");
+    }
     if(k==X_LAND||k==X_LOR){
         if(!fe_has_truth(l)||!fe_has_truth(r))fe_error(at,"logical operator requires scalar operands");
         return mk(k,sint(),at,a,b);
@@ -1667,6 +2200,7 @@ static Expr *binary(Parser *p,ExprKind k,SrcLoc at,Expr *a,Expr *b){
             Type *component=result->base;
             if(qual(component)){
                 Type *unqualified=fe_basic(TY_FLOAT,component->bits);
+                unqualified->rank=component->rank;
                 unqualified->float_family=component->float_family;
                 result->base=unqualified;
             }
@@ -1678,6 +2212,8 @@ static Expr *binary(Parser *p,ExprKind k,SrcLoc at,Expr *a,Expr *b){
         if(k==X_ADD&&!ptr(l)&&ptr(r))return binary(p,k,at,b,a);
         if((k==X_ADD||k==X_SUB)&&step_pointer(p,l)&&fe_is_integer(r))return mk(k,l,at,a,promote(b));
         bool both=ptr(l)&&ptr(r);
+        if(both&&pointer_space_conflict(l->base,r->base)&&!(eq&&(nullvalue(a)||nullvalue(b))))
+            fe_error(at,"operation between pointers to disjoint address spaces requires an explicit cast");
         bool arrays=both&&p->options&&(p->options->c23||p->options->gnu)&&
             l->base->kind==TY_ARRAY&&r->base->kind==TY_ARRAY&&array_assignable(l->base,r->base);
         if(arrays&&(cmp||k==X_SUB)&&array_cv(l->base)!=array_cv(r->base))
@@ -1828,6 +2364,8 @@ static Expr *conditional(Parser *p){
     if(arith(l)&&arith(r)){a=promote(a);b=promote(b);t=fe_usual(a->type,b->type);}
     else if(ptr(l)&&nullvalue(b))t=l;else if(ptr(r)&&nullvalue(a))t=r;
     else if(ptr(l)&&ptr(r)){
+        if(pointer_space_conflict(l->base,r->base))
+            fe_error(cond->loc,"conditional arms point to disjoint address spaces");
         bool array_quals=!p->options||p->options->gnu||p->options->c23;
         Type *base=conditional_pointee(l->base,r->base,array_quals);
         if(base){
@@ -1959,12 +2497,13 @@ static Expr *constant_object(Expr *e){
         return value;
     }
     if(e->kind==X_FIELD){
-        Expr *base=constant_object(e->a);
         if(e->a->type->kind==TY_COMPLEX){
-            if(e->a->kind==X_COMPLEX_VALUE)base=e->a;
-            while(base&&(base->kind==X_INIT_LIST||base->kind==X_CAST))base=base->a;
-            return base&&base->kind==X_COMPLEX_VALUE?(e->field->offset?base->b:base->a):NULL;
+            Expr *real,*imag;
+            if(e->type->is_volatile||e->a->type->is_volatile||
+               !p_constant_complex_parts(e->a,&real,&imag))return NULL;
+            return e->field->offset?imag:real;
         }
+        Expr *base=constant_object(e->a);
         if(!base||base->kind!=X_INIT_LIST)return NULL;
         Expr *x=base->a;
         if(e->a->type->kind==TY_UNION){
@@ -2150,9 +2689,20 @@ long double p_const_real(Parser *p,Expr *e){
     }
     return e->type->bits==32?(long double)(float)x:e->type->bits==64?(long double)(double)x:x;
 }
-static bool const_test(Parser *p,Expr *e){
+typedef struct StaticIntRead {
+    const Var *var;
+    const struct StaticIntRead *parent;
+} StaticIntRead;
+static FoldWord fold_integer(Parser *,Expr *,const StaticIntRead *);
+static bool const_test(Parser *p,Expr *e,const StaticIntRead *read){
     /* Static scalar initializers may fold addresses that are not integer
        constant expressions. Do not extend static assertion semantics. */
+    if(read){
+        bool truth;
+        if(fe_static_address_truth(e,&truth))return truth;
+        if(e->type->kind!=TY_FLOAT&&e->type->kind!=TY_COMPLEX)
+            return fold_integer(p,e,read)!=0;
+    }
     return p?const_value(p,e)!=0:p_const_truth(NULL,e);
 }
 /* Keep arithmetic in the unsigned 128-bit carrier so checking the
@@ -2200,7 +2750,7 @@ static const char *try_int_bin(Expr *e,FoldWord a,FoldWord b,FoldWord *out){
     default:return "not a constant expression";
     }*out=truncate_to(v,e->type);return NULL;
 }
-static FoldWord const_value(Parser *p,Expr *e){
+static FoldWord fold_integer(Parser *p,Expr *e,const StaticIntRead *read){
     FoldWord a,b;
     switch(e->kind){
     case X_ADDR:return constant_addr(p,e->a);
@@ -2208,7 +2758,27 @@ static FoldWord const_value(Parser *p,Expr *e){
         FoldWord u=e->integer;if(e->int_bytes){u=0;for(const char *q=e->int_bytes;*q;q++)u=u*10+(*q-'0');}
         return truncate_to(u,e->type);
     }
-    case X_VAR:case X_FIELD:case X_INDEX:case X_INIT_LIST:{Expr *x=constant_object(e);if(x)return const_value(p,x);break;}
+    case X_VAR:case X_FIELD:case X_INDEX:case X_INIT_LIST:{
+        Expr *x=constant_object(e);
+        if(x)return fold_integer(p,x,read);
+        if(read&&e->kind==X_VAR&&e->static_const_definition_seen){
+            const Var *v=e->var;
+            /* GCC accepts reads of initialized internal const arithmetic
+               objects in static data initializers. Limit this extension to
+               integral objects with stable, non-volatile static storage.
+               An ordinary const object is still not an ICE. */
+            if(v->kind==V_OBJECT&&v->internal&&v->defined&&!v->local&&!v->tls&&v->initializer&&
+               fe_is_integer(v->type)&&v->type->is_const&&!v->type->is_volatile&&!v->type->is_atomic&&
+               !v->type->address_space&&!e->type->is_volatile&&!e->type->is_atomic&&
+               !(v->attrs&&(v->attrs->weak||v->attrs->alias))){
+                for(const StaticIntRead *r=read;r;r=r->parent)
+                    if(r->var==v)fe_nonconstant(e->loc,"cyclic static const initializer");
+                StaticIntRead next={v,read};
+                return truncate_to(fold_integer(p,v->initializer,&next),e->type);
+            }
+        }
+        break;
+    }
     case X_CAST:
         if(e->a->type->kind==TY_COMPLEX&&fe_is_bool(e->type))return p_const_truth(p,e->a);
         if(e->a->type->kind==TY_FLOAT&&fe_is_integer(e->type)){
@@ -2224,17 +2794,17 @@ static FoldWord const_value(Parser *p,Expr *e){
             fe_error(e->loc,"floating constant is out of range for integer conversion");
         if(unsigned_type)return truncate_to((FoldWord)f,e->type);
         return truncate_to((FoldWord)(FoldSigned)f,e->type);}
-        return truncate_to(const_value(p,e->a),e->type);
-    case X_LAND:return const_test(p,e->a)&&const_test(p,e->b);
-    case X_LOR:return const_test(p,e->a)||const_test(p,e->b);
-    case X_COND:return const_value(p,const_test(p,e->a)?e->b:e->c);
+        return truncate_to(fold_integer(p,e->a,read),e->type);
+    case X_LAND:return const_test(p,e->a,read)&&const_test(p,e->b,read);
+    case X_LOR:return const_test(p,e->a,read)||const_test(p,e->b,read);
+    case X_COND:return fold_integer(p,const_test(p,e->a,read)?e->b:e->c,read);
     case X_NEG:{
-        FoldWord operand=const_value(p,e->a),sign=fold_sign(e->type);
+        FoldWord operand=fold_integer(p,e->a,read),sign=fold_sign(e->type);
         if(sign && operand==truncate_to(sign,e->type))fold_overflow(e);
         return truncate_to(0-operand,e->type);
     }
-    case X_NOT:return !const_test(p,e->a);
-    case X_BNOT:return truncate_to(~const_value(p,e->a),e->type);
+    case X_NOT:return !const_test(p,e->a,read);
+    case X_BNOT:return truncate_to(~fold_integer(p,e->a,read),e->type);
     default:break;
     }
     if(!e->a||!e->b||e->kind<X_ADD||e->kind>X_NE)fe_nonconstant(e->loc,"expected integer constant expression");
@@ -2247,11 +2817,14 @@ static FoldWord const_value(Parser *p,Expr *e){
         if(fe_static_address_truth(e->a,&l)&&fe_static_address_truth(e->b,&r)&&!(l&&r))
             return (e->kind==X_EQ)==(l==r);
     }
-    a=const_value(p,e->a);b=const_value(p,e->b);
+    a=fold_integer(p,e->a,read);b=fold_integer(p,e->b,read);
     FoldWord result;
     const char *error=try_int_bin(e,a,b,&result);
     if(error)fe_error(e->loc,"%s",error);
     return result;
+}
+static FoldWord const_value(Parser *p,Expr *e){
+    return fold_integer(p,e,NULL);
 }
 uint64_t p_const(Parser *p,Expr *e){return (uint64_t)const_value(p,e);}
 static bool const_complex_truth(Parser *p,Expr *e){
@@ -2285,6 +2858,10 @@ bool p_const_truth(Parser *p,Expr *e){
 }
 void p_const_words(Parser *p,Expr *e,uint64_t *lo,uint64_t *hi){
     FoldWord u=const_value(p,e);*lo=(uint64_t)u;*hi=(uint64_t)(u>>64);
+}
+void p_static_init_words(Expr *e,uint64_t *lo,uint64_t *hi){
+    StaticIntRead root={0};
+    FoldWord u=fold_integer(NULL,e,&root);*lo=(uint64_t)u;*hi=(uint64_t)(u>>64);
 }
 #include "expr_object_size.inc"
 bool p_try_integer_truth(Expr *e,bool *out){

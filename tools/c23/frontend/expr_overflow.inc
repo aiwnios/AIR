@@ -6,6 +6,7 @@ static Expr *overflow_builtin(Parser *p,Tok token){
     Expr *out=p_value(p_assignment(p));p_expect(p,")");
     if(!ptr(out->type))fe_error(out->loc,"overflow builtin requires a result pointer");
     Type *result=out->type->base;
+    if(result->address_space)fe_error(out->loc,"overflow result in an x86 named address space is unsupported");
     if(result->kind!=TY_INT||result->is_const||result->is_atomic||!result->bits||result->bits>128)
         fe_error(out->loc,"overflow result must point to a writable non-atomic non-enumeration non-boolean integer");
     if(rank){

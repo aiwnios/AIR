@@ -18,6 +18,80 @@ def native_plan_ok(plan, frontend, linker):
             Path(rows[2][0]).resolve() == Path(linker).resolve() and
             not any(Path(arg).suffix in (".ll", ".bc") for row in rows for arg in row[1:]))
 
+def check_debug_and_exception_flags(run, frontend, work, env):
+    def direct(*args, expect=True):
+        cmd = [str(frontend), *args]
+        p = sp.run(cmd, cwd=work, env=env, capture_output=True)
+        assert (p.returncode == 0) == expect, (cmd, p.stderr)
+        return p
+
+    def debug_warning(result, first):
+        lines = result.stderr.splitlines()
+        assert len(lines) == 1 and b"warning:" in lines[0] and first.encode() in lines[0], lines
+
+    for invoke, stage in ((run, "-S"), (direct, "--emit-air-asm")):
+        args = (stage, "-o", "-", "main.c")
+        plain = invoke(*args)
+        dbg = invoke("-g", *args)
+        assert not plain.stderr and not dbg.stderr and plain.stdout != dbg.stdout
+        for flags in (("-fno-instrument-functions",), ("-fno-exceptions",), ("-fexceptions", "-fno-exceptions"), ("-g", "-g0")):
+            quiet = invoke(*flags, *args)
+            assert not quiet.stderr and quiet.stdout == plain.stdout
+        assert b"unsupported" in invoke("-finstrument-functions", *args, expect=False).stderr
+        for flags in (("-fexceptions",), ("-fno-exceptions", "-fexceptions")):
+            fail = invoke(*flags, *args, expect=False)
+            assert not fail.stdout and b"exception handling is unsupported: -fexceptions" in fail.stderr
+        for flag in ("-g1", "-g2", "-g3", "-ggdb", "-ggdb0", "-ggdb1", "-ggdb2", "-ggdb3",
+                     "-gdwarf", "-gdwarf-2", "-gdwarf-3", "-gdwarf-4", "-gdwarf-5",
+                     "-gline-tables-only", "-gmlt"):
+            ignored = invoke(flag, *args)
+            debug_warning(ignored, flag)
+            assert ignored.stdout == plain.stdout
+        keep = invoke("-g", "-g1", "-g3", "-Werror", *args)
+        debug_warning(keep, "-g1")
+        assert keep.stdout == dbg.stdout
+        disable = invoke("-g", "-g3", "-g0", "-ggdb2", *args)
+        debug_warning(disable, "-g3")
+        assert disable.stdout == plain.stdout
+        assert b"unsupported" in invoke("-g4", *args, expect=False).stderr
+        macros = invoke("-fno-exceptions", "-E", "-dM", "main.c")
+        assert not macros.stderr and b"__EXCEPTIONS" not in macros.stdout
+
+    (work / "compat.rsp").write_text('-fexceptions -fno-exceptions -g3 -g3 "first file.c" main.c\n')
+    linked = run("@compat.rsp", "-o", "compat")
+    debug_warning(linked, "-g3")
+    sp.run([work / "compat"], cwd=work, check=True)
+    kept = work / "compat-kept.o"
+    kept.write_bytes(b"untouched")
+    failed = run("--air-fe=/no/such/frontend", "-fexceptions", "-c", "main.c", "-o", kept, expect=False)
+    assert b"exception handling is unsupported: -fexceptions" in failed.stderr
+    assert kept.read_bytes() == b"untouched"
+    assert "-fno-exceptions" not in run("-###", "-fno-exceptions", "main.c").stderr.decode()
+
+
+def check_quote_paths(run, work, gcc):
+    for name in ("q1", "q2", "i", "s", "source"):
+        (work/name).mkdir()
+    (work/"source"/"local.h").write_text("LocalFirst\n#include_next <local.h>\n")
+    (work/"q1"/"local.h").write_text("QuoteAfterLocal\n")
+    (work/"q1"/"ordered.h").write_text(
+        "QuoteFirst\n#if __has_include_next(<ordered.h>)\n#include_next <ordered.h>\n#endif\n")
+    (work/"q2"/"ordered.h").write_text("QuoteSecond\n#include_next <ordered.h>\n")
+    (work/"i"/"ordered.h").write_text("Ordinary\n#include_next <ordered.h>\n")
+    (work/"s"/"ordered.h").write_text("System\n")
+    (work/"q1"/"only.h").write_text("QuoteOnly\n")
+    (work/"source"/"q.c").write_text('#include "local.h"\n#if __has_include(<only.h>)\n#error quote directory is not an angle search path\n#endif\n#if !__has_include("only.h")\n#error quote directory missing\n#endif\n#include "only.h"\n#include "ordered.h"\n#include <ordered.h>\n')
+    opts=("-nostdinc", "-I", "i", "-isystem", "s", "-iquoteq1", "-iquote", "q2")
+    flags=("-E", "-P", *opts, "source/q.c")
+    observed=run(*flags).stdout.split()
+    oracle=sp.run([gcc,*flags],cwd=work,capture_output=True,check=True).stdout.split()
+    assert observed == oracle == [b"LocalFirst",b"QuoteAfterLocal",b"QuoteOnly",
+                                  b"QuoteFirst",b"QuoteSecond",b"Ordinary",b"System",
+                                  b"Ordinary",b"System"], observed
+    deps=run("-MM", *opts, "source/q.c").stdout
+    assert b"q1/ordered.h" in deps and b"q2/ordered.h" in deps and b"s/ordered.h" not in deps
+
+
 def main(compiler):
     compiler = str(Path(compiler).absolute())
     assert Path(compiler).read_bytes()[:4] == b"\x7fELF", "aircc must be a native ELF driver"
@@ -63,6 +137,37 @@ def main(compiler):
         run("-std=c23", "-fsyntax-only", "-x", "c", "-", src=b"int f(void) { return;\n",
             expect=False)
         assert b"offset = 2" in run("-E", "-P", "first file.c").stdout
+        target_source = b"""
+#if !defined(__ELF__) || !defined(__x86_64__) || defined(__GNUC__)
+#error wrong target or GNU compatibility override
+#endif
+#if __INT32_MAX__ != 2147483647 || __UINT32_MAX__ != 4294967295U
+#error incorrect 32-bit target limits
+#endif
+_Static_assert(__INTPTR_MAX__ == __INT64_MAX__);
+_Static_assert(__UINTPTR_MAX__ == __UINT64_MAX__);
+_Static_assert(_Generic(__INT64_MAX__, long:1));
+_Static_assert(_Generic(__UINT64_MAX__, unsigned long:1));
+_Static_assert(_Generic((__INT_FAST64_TYPE__)0, long:1));
+_Static_assert(_Generic((__UINT_FAST64_TYPE__)0, unsigned long:1));
+#define CHECK_TYPE(F,N,S,U) \
+  _Static_assert(_Generic((__INT_##F##N##_TYPE__)0, S:1)); \
+  _Static_assert(_Generic((__UINT_##F##N##_TYPE__)0, U:1))
+CHECK_TYPE(LEAST,8,signed char,unsigned char);
+CHECK_TYPE(LEAST,16,short,unsigned short);
+CHECK_TYPE(LEAST,32,int,unsigned int);
+CHECK_TYPE(LEAST,64,long,unsigned long);
+CHECK_TYPE(FAST,8,signed char,unsigned char);
+CHECK_TYPE(FAST,16,long,unsigned long);
+CHECK_TYPE(FAST,32,long,unsigned long);
+CHECK_TYPE(FAST,64,long,unsigned long);
+_Static_assert(__INT_FAST16_WIDTH__ == 64 && __INT_LEAST16_WIDTH__ == 16);
+_Static_assert(__INT_FAST16_MAX__ == __INT64_MAX__ && __UINT_FAST32_MAX__ == __UINT64_MAX__);
+_Static_assert(__INT_LEAST8_MAX__ == 127 && __UINT_LEAST16_MAX__ == 65535);
+"""
+        run("-fgnuc-version=0", "-nostdinc", "-fsyntax-only", "-x", "c", "-", src=target_source)
+        run("-fgnuc-version=0", "-U__ELF__", "-E", "-x", "c", "-", expect=False,
+            src=b"#ifndef __ELF__\n#error explicit override\n#endif\n")
         cet_source = b"#ifdef __CET__\n#error no CET expected\n#endif\nint f(void) { return 7; }\n"
         for stage in ("-E", "-S"):
             args = (stage, "-P", "-o", "-", "-x", "c", "-")
@@ -79,8 +184,53 @@ def main(compiler):
                                                      expect=False).stderr
         assert run("-fno-function-sections", "-fno-data-sections", *args,
                    src=section_source).stdout == grouped
-        for flag in ("-ffunction-sections", "-fdata-sections"):
-            assert b"unsupported" in run(flag, *args, src=section_source, expect=False).stderr
+        split = run("-ffunction-sections", "-fdata-sections", *args, src=section_source).stdout
+        for sec in (b".text.f", b".text.g", b".data.a", b".data.b"):
+            assert sec in split and sec not in grouped, (sec,split)
+        assert run("-ffunction-sections", "-fdata-sections", "-fno-function-sections",
+                   "-fno-data-sections", *args, src=section_source).stdout == grouped
+        explicit = b"""
+int use_data=42;
+int discard_data=99;
+int discard_fn(void) { return discard_data; }
+int custom_fn(void) __attribute__((section(".text.custom")));
+int custom_fn(void) { return use_data; }
+const int *const ptr __attribute__((used))=&use_data;
+_Thread_local int tls0, tls1=7;
+int main(void) { return custom_fn()!=42 || tls0+tls1!=7; }
+"""
+        run("-ffunction-sections", "-fdata-sections", "-c", "-o", "sections.o",
+            "-x", "c", "-", src=explicit)
+        shdr = sp.check_output(["readelf", "-SW", "sections.o"], cwd=work)
+        for sec in (b".text.custom", b".data.rel.ro.ptr", b".tbss.tls0", b".tdata.tls1"):
+            assert sec in shdr, (sec,shdr)
+        assert b".text.custom_fn" not in shdr
+        run("-Wl,--gc-sections", "sections.o", "-o", "sections")
+        sp.run([work/"sections"], check=True)
+        syms = sp.check_output(["nm", "sections"], cwd=work)
+        assert b"discard_fn" not in syms and b"discard_data" not in syms and b"custom_fn" in syms
+        wrap_source = b"""
+static int gt(int n) { return n+1 > n; }
+static long inc(long n) { return n+1; }
+static int sub(int n) { return n-1; }
+static int mul(int n) { return n*2; }
+static __int128 mulwide(__int128 n) { return n*2; }
+int main(void) {
+    volatile int hi=2147483647;
+    volatile int lo=-2147483647-1;
+    volatile long high=9223372036854775807L;
+    volatile __int128 wide=(((__int128)1)<<126)-1;
+    wide=wide*2+1;
+    return gt(hi) || sub(lo)!=hi || mul(hi)!=-2 ||
+      inc(high)!=(-9223372036854775807L-1) || mulwide(wide)!=-2;
+}
+"""
+        for opt in ("-O0", "-Os", "-O2"):
+            run(opt, "-fwrapv", "-x", "c", "-", "-o", "wrap", src=wrap_source)
+            sp.run([work/"wrap"], cwd=work, check=True)
+        run("-fwrapv", "-fsyntax-only", "-x", "c", "-", expect=False,
+            src=b"_Static_assert(2147483647+1==(-2147483647-1));\n")
+        check_quote_paths(run, work, gcc)
         assert b"value.h" in run("-M", "first file.c").stdout
         run("-MM", "-MF", "deps.d", "-MT", "wanted", "-MP", "first file.c")
         assert "wanted: " in (work/"deps.d").read_text()
@@ -146,6 +296,7 @@ foo 3, %eax
         plan = run("-###", "main.c").stderr
         frontend = Path(compiler).resolve().with_name("airc23-fe")
         assert native_plan_ok(plan, frontend, link), plan
+        check_debug_and_exception_flags(run, frontend, work, env)
         # Optimized C keeps its e-graph default; full skips only saturation.
         # Explicit modes win independently of -O argument order; last mode wins.
         for flags, mode in [

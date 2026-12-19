@@ -214,6 +214,28 @@ static void ccondition(CL *c,const Expr *e,CB yes,CB no,SrcLoc at){
   default:ctest_known(c,e,cexpr(c,e),yes,no,at);return;
   }
 }
+/* Only admit a statement/control expression with no previously computed
+   temporary that a second return could otherwise need to resurrect. */
+static const Expr *csetjmp_casts(const Expr *e){
+  while(e&&e->kind==X_CAST&&!e->of_type&&fe_is_integer(e->type))e=e->a;
+  return e&&e->kind==X_GNU_SETJMP?e:NULL;
+}
+static void cstatement_condition(CL *c,const Expr *e,CB yes,CB no,SrcLoc at){
+  const Expr *prior=c->allowed_setjmp,*root=e;
+  while(root->kind==X_NOT)root=root->a;
+  c->allowed_setjmp=csetjmp_casts(root);
+  if(!c->allowed_setjmp&&root->kind>=X_LT&&root->kind<=X_NE){
+    if(fe_is_integer(root->b->type)&&p_is_ice(root->b))c->allowed_setjmp=csetjmp_casts(root->a);
+    if(!c->allowed_setjmp&&fe_is_integer(root->a->type)&&p_is_ice(root->a))
+      c->allowed_setjmp=csetjmp_casts(root->b);
+  }
+  ccondition(c,e,yes,no,at);c->allowed_setjmp=prior;
+}
+static CV cstatement_value(CL *c,const Expr *e){
+  const Expr *prior=c->allowed_setjmp;
+  c->allowed_setjmp=csetjmp_casts(e);
+  CV value=cexpr(c,e);c->allowed_setjmp=prior;return value;
+}
 static void ceval_extent_operand(CL *c,const Expr *e){
   if(!e)return;
   /* Retain effects such as sizeof *p++ without reading array contents. */
@@ -255,6 +277,21 @@ static CV cexpr(CL *c,const Expr *e){
     }
     return ccast(c,word,cbinary(c,X_SHR,word,cload(c,word,p,l),cint(c,word,shift,l),l),t,l);
   }
+  case X_ISFINITE:{
+    /* Do not use a floating comparison: classifying an sNaN must not
+       signal an exception. Only the integer exponent bits are relevant. */
+    Type scalar=*e->a->type;scalar.is_volatile=scalar.is_atomic=false;
+    a=cexpr(c,e->a);p=ctmp(c,&scalar,l);cstore(c,&scalar,p,a,l);
+    Type *word=scalar.bits==32?fe_integer(32,true,3):c->u64;
+    uint64_t mask=scalar.bits==32?UINT32_C(0x7f800000):UINT64_C(0x7ff0000000000000);
+    if(scalar.bits==80){
+      word=fe_integer(16,true,2);mask=0x7fff;
+      p=cptroff(c,p,cint(c,c->i64,8,l),l);
+    }
+    CV all=cint(c,word,mask,l);
+    CV exp=cbinary(c,X_AND,word,cload(c,word,p,l),all,l);
+    return cbinary(c,X_NE,word,exp,all,l);
+  }
   case X_ISNAN:{
     /* Inspect the stored IEEE representation without comparing a signaling
        NaN in the FPU. The source expression is evaluated exactly once. */
@@ -280,6 +317,15 @@ static CV cexpr(CL *c,const Expr *e){
     return ci(c,(CirInst){.op=CIR_FCONST,.type=cir_type(t),.imm=e->integer,
         .hi=e->real_exponent,.loc=l});
   case X_ATOMIC:return catomic_expr(c,e);
+  case X_VECTOR_MOVNTDQ:
+    a=cexpr(c,e->a);b=cexpr(c,e->b);
+    ci(c,(CirInst){.op=CIR_VECTOR_MOVNTDQ,.a=a,.b=b,.loc=l});return 0;
+  case X_VECTOR_CMP:case X_VECTOR_MOVEMASK:case X_VECTOR_SHR_BYTES:case X_VECTOR_BITWISE:
+    a=cexpr(c,e->a);b=e->b?cexpr(c,e->b):0;
+    return ci(c,(CirInst){
+      .op=e->kind==X_VECTOR_CMP?CIR_VECTOR_CMP:e->kind==X_VECTOR_MOVEMASK?CIR_VECTOR_MOVEMASK:
+          e->kind==X_VECTOR_BITWISE?CIR_VECTOR_BITWISE:CIR_VECTOR_SHR_BYTES,
+      .type=cir_type(t),.a=a,.b=b,.imm=e->integer,.loc=l});
   case X_VA_START:case X_VA_COPY:case X_VA_END:{
     a=cexpr(c,e->a);b=e->b?cexpr(c,e->b):0;
     CirOp op=e->kind==X_VA_START?CIR_VA_START:e->kind==X_VA_COPY?CIR_VA_COPY:CIR_VA_END;
@@ -291,6 +337,87 @@ static CV cexpr(CL *c,const Expr *e){
     *requested=cir_type(t);
     p=ci(c,(CirInst){.op=CIR_VA_ARG,.type=cir_type(c->ptr),.va_type=requested,.a=a,.loc=l});
     return crecord(t)?p:cload(c,t,p,l);
+  }
+  case X_X64_CARRY:{
+    bool sub=(e->integer&16)!=0;
+    const Expr *carry=e->a,*lhs=carry->next,*rhs=lhs->next,*ptr=rhs->next;
+    Type *word=lhs->type;
+    CV cin=cexpr(c,carry),x=cexpr(c,lhs),y=cexpr(c,rhs),dst=cexpr(c,ptr);
+    CV inc=cbinary(c,X_NE,t,cin,cint(c,t,0,l),l);
+    inc=ccast(c,c->sint,inc,word,l);
+    CV base=cbinary(c,sub?X_SUB:X_ADD,word,x,y,l);
+    CV value=cbinary(c,sub?X_SUB:X_ADD,word,base,inc,l);
+    CV first=cbinary(c,X_LT,word,sub?x:base,sub?y:x,l);
+    CV second=cbinary(c,X_LT,word,sub?base:value,sub?value:base,l);
+    cstore(c,e->of_type,dst,value,l);
+    return ccast(c,c->sint,cbinary(c,X_OR,c->sint,first,second,l),t,l);
+  }
+  case X_X64_FLAGS:{
+    /* Both pairs restore the stack pointer before leaving the asm. Native
+       x86 C frames allocate storage explicitly; nothing lives in a red zone. */
+    bool write=e->a!=NULL;
+    Type *word=fe_integer(64,true,5);
+    CV value=write?cexpr(c,e->a):ctmp(c,word,l);
+    CirAsmOperand *op=fe_alloc(sizeof(*op));
+    *op=(CirAsmOperand){.constraint=write?"r":"=r",.type=cir_type(word),
+                         .output=!write,.address=write?0:value,.value=write?value:0};
+    CirAsm *a=fe_alloc(sizeof(*a));
+    *a=(CirAsm){.text=write?"pushq %0\n\tpopfq":"pushfq\n\tpopq %0",
+                .extended=true,.is_volatile=true,.ops=op,.nops=1,.serial=++*c->asmserial};
+    fe_strpush(&a->clobbers,"memory");
+    if(write)fe_strpush(&a->clobbers,"cc");
+    ci(c,(CirInst){.op=CIR_ASM,.asm_data=a,.loc=l});
+    return write?0:cload(c,word,value,l);
+  }
+  case X_X64_ROTATE:{
+    /* Mask both complementary counts so zero never shifts by the width.
+       Use unsigned arithmetic even when the incoming int count is negative. */
+    bool right=(e->integer&4)!=0;
+    Type *word=fe_integer(32,true,3);
+    a=ccast(c,e->a->type,cexpr(c,e->a),word,l);
+    b=ccast(c,e->b->type,cexpr(c,e->b),word,l);
+    CV mask=cint(c,word,t->bits-1,l);
+    CV left=cbinary(c,X_AND,word,b,mask,l);
+    CV other=cbinary(c,X_AND,word,cunary(c,X_NEG,word,b,word,l),mask,l);
+    left=cbinary(c,right?X_SHR:X_SHL,word,a,left,l);
+    other=cbinary(c,right?X_SHL:X_SHR,word,a,other,l);
+    return ccast(c,word,cbinary(c,X_OR,word,left,other,l),t,l);
+  }
+  case X_X64_COUNTER:{
+    /* The counter read itself is volatile. EDX:EAX is the result, while
+       ECX is the selector for RDPMC or an extra output for RDTSCP. */
+    FeX64Counter kind=(FeX64Counter)e->integer;
+    Type *word=fe_integer(32,true,3);
+    CV input=e->a?cexpr(c,e->a):0;
+    CV lo=ctmp(c,word,l),hi=ctmp(c,word,l);
+    CirAsmOperand *ops=fe_alloc(3*sizeof(*ops));
+    ops[0]=(CirAsmOperand){.constraint="=a",.type=cir_type(word),.output=true,.address=lo};
+    ops[1]=(CirAsmOperand){.constraint="=d",.type=cir_type(word),.output=true,.address=hi};
+    if(kind==FE_X64_RDPMC)ops[2]=(CirAsmOperand){.constraint="c",.type=cir_type(word),.value=input};
+    if(kind==FE_X64_RDTSCP)ops[2]=(CirAsmOperand){.constraint="=c",.type=cir_type(word),.output=true,.address=input};
+    CirAsm *a=fe_alloc(sizeof(*a));
+    *a=(CirAsm){.text=kind==FE_X64_RDPMC?"rdpmc":kind==FE_X64_RDTSCP?"rdtscp":"rdtsc",
+                .extended=true,.is_volatile=true,.ops=ops,.nops=kind==FE_X64_RDTSC?2:3,
+                .serial=++*c->asmserial};
+    ci(c,(CirInst){.op=CIR_ASM,.asm_data=a,.loc=l});
+    CV lower=ccast(c,word,cload(c,word,lo,l),t,l);
+    CV upper=ccast(c,word,cload(c,word,hi,l),t,l);
+    upper=cbinary(c,X_SHL,t,upper,cint(c,t,32,l),l);
+    return cbinary(c,X_OR,t,upper,lower,l);
+  }
+  case X_X64_BMI:
+    a=cexpr(c,e->a);b=e->b?cexpr(c,e->b):0;
+    return ci(c,(CirInst){.op=CIR_X64_BMI,.type=cir_type(t),.a=a,.b=b,.imm=e->integer,.loc=l});
+  case X_X64_CRC32:
+    a=cexpr(c,e->a);b=cexpr(c,e->b);
+    return ci(c,(CirInst){.op=CIR_X64_CRC32,.type=cir_type(t),.a=a,.b=b,.imm=e->integer,.loc=l});
+  case X_X64_PAUSE:{
+    /* x86 PAUSE is a hint, not a hardware fence. The source builtin also
+       acts as a compiler memory barrier, just like asm volatile w/ memory. */
+    CirAsm *a=fe_alloc(sizeof(*a));
+    *a=(CirAsm){.text="pause",.extended=true,.is_volatile=true,.serial=++*c->asmserial};
+    fe_strpush(&a->clobbers,"memory");
+    ci(c,(CirInst){.op=CIR_ASM,.asm_data=a,.loc=l});return 0;
   }
   case X_PREFETCH:{
     /* Baseline x86-64 uses the same SSE hint for read/write, like GCC
@@ -354,6 +481,22 @@ static CV cexpr(CL *c,const Expr *e){
   case X_LT:case X_LE:case X_GT:case X_GE:
     a=cexpr(c,e->a);b=cexpr(c,e->b);return cbinary_values(c,e->kind,e->a->type,e->b->type,a,b,t,l);
   case X_COMMA:cexpr(c,e->a);return cexpr(c,e->b);
+  case X_GNU_SETJMP:{
+    if(c->allowed_setjmp!=e)
+      fe_error(l,"__builtin_setjmp requires a direct statement or controlling expression");
+    CV buffer=cexpr(c,e->a);
+    CB capture=cblock(c),continue_at=cblock(c);
+    cjump(c,capture,l);cplace(c,capture,l);
+    c->f->gnu_setjmp=true;
+    CV result=ci(c,(CirInst){.op=CIR_GNU_SETJMP,.type=cir_type(t),.a=buffer,
+                            .loc=l,.call_flags=CIR_CALL_RETURNS_TWICE});
+    cjump(c,continue_at,l);cplace(c,continue_at,l);
+    return result;
+  }
+  case X_GNU_LONGJMP:
+    a=cexpr(c,e->a);
+    ci(c,(CirInst){.op=CIR_GNU_LONGJMP,.a=a,.loc=l});
+    ctrap(c,l);cplace(c,cblock(c),l);return 0;
   case X_ALLOCA:return calloca(c,e->a,l);
   case X_CALL:return ccall(c,e);
   case X_BIT_INTRINSIC:{

@@ -21,6 +21,18 @@
         value.left != 37 || value.right != 93) return (ERROR)+3; \
 } while (0)
 
+#define TEST_CORRESPONDING(T, E, HIGH_T, HIGH_E, ERROR) do { \
+    struct { unsigned char left; _Atomic(T) v; unsigned char right; } value={9,(T)(HIGH_T),43}; \
+    struct { unsigned char left; E v; unsigned char right; } expected={27,1,71}; \
+    if (__atomic_compare_exchange_n(&value.v,&expected.v,(T)7,0,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED) || \
+        expected.v!=(E)(HIGH_E) || __atomic_load_n(&value.v,__ATOMIC_RELAXED)!=(T)(HIGH_T)) \
+        return (ERROR); \
+    if (!__atomic_compare_exchange_n(&value.v,&expected.v,(T)7,0,__ATOMIC_RELEASE,__ATOMIC_RELAXED) || \
+        expected.v!=(E)(HIGH_E) || __atomic_load_n(&value.v,__ATOMIC_RELAXED)!=(T)7 || \
+        value.left!=9 || value.right!=43 || expected.left!=27 || expected.right!=71) \
+        return (ERROR)+1; \
+} while (0)
+
 static unsigned calls[6];
 static int target = 41, observed = 31;
 static int *target_address(void) { ++calls[0]; return &target; }
@@ -31,11 +43,49 @@ static int success_order(void) { ++calls[4]; return __ATOMIC_RELEASE; }
 static int failure_order(void) { ++calls[5]; return __ATOMIC_ACQUIRE; }
 static const unsigned long read_only = 0x1234feed98765432ul;
 
+struct TaggedNode { unsigned long payload[2]; };
+_Alignas(16) static struct TaggedNode tagged_nodes[2];
+static unsigned desired_calls;
+static uintptr_t tagged_desired(void){
+    ++desired_calls;
+    return (uintptr_t)&tagged_nodes[1] | 0xa500000000000005ul;
+}
+
+static int check_tagged_cas(void){
+    struct TaggedNode *volatile slot=&tagged_nodes[0];
+    struct TaggedNode *expected=&tagged_nodes[1];
+    if(__atomic_compare_exchange_n(&slot,&expected,tagged_desired(),0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE) ||
+       expected!=&tagged_nodes[0] || __atomic_load_n(&slot,__ATOMIC_RELAXED)!=&tagged_nodes[0] ||
+       desired_calls!=1)return 90;
+    if(!__atomic_compare_exchange_n(&slot,&expected,tagged_desired(),0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE) ||
+       expected!=&tagged_nodes[0] || desired_calls!=2)return 91;
+    uintptr_t raw=(uintptr_t)__atomic_load_n(&slot,__ATOMIC_RELAXED);
+    if(raw!=((uintptr_t)&tagged_nodes[1]|0xa500000000000005ul) ||
+       (raw&0x00fffffffffffff0ul)!=(uintptr_t)&tagged_nodes[1])return 92;
+
+    /* Preserve pointee const and the full signed integer representation. */
+    _Atomic(const struct TaggedNode *) qualified=&tagged_nodes[1];
+    const struct TaggedNode *qexpected=&tagged_nodes[1];
+    long signed_bits=(long)((uintptr_t)&tagged_nodes[0]|0x8000000000000000ul);
+    if(!__atomic_compare_exchange_n(&qualified,&qexpected,signed_bits,0,__ATOMIC_RELEASE,__ATOMIC_RELAXED) ||
+       qexpected!=&tagged_nodes[1] ||
+       (uintptr_t)__atomic_load_n(&qualified,__ATOMIC_RELAXED)!=(uintptr_t)signed_bits)return 93;
+    return 0;
+}
+
 int check_scalars(void) {
     TEST_WIDTH(signed char,-15,-19,10);
     TEST_WIDTH(unsigned short,0xa723,40000,20);
     TEST_WIDTH(unsigned int,0xf0000012u,0xa555001eu,30);
     TEST_WIDTH(long long,-0x120003ff40102ll,0x709786543210cba1ll,40);
+    TEST_CORRESPONDING(unsigned char,signed char,0x81u,-127,70);
+    TEST_CORRESPONDING(signed char,unsigned char,-127,0x81u,72);
+    TEST_CORRESPONDING(unsigned short,short,0x8001u,-32767,74);
+    TEST_CORRESPONDING(short,unsigned short,-32767,0x8001u,76);
+    TEST_CORRESPONDING(unsigned,int,0x80000001u,-2147483647,78);
+    TEST_CORRESPONDING(int,unsigned,-2147483647,0x80000001u,80);
+    TEST_CORRESPONDING(unsigned long,long,0x8000000000000001ul,-9223372036854775807l,82);
+    TEST_CORRESPONDING(long,unsigned long,-9223372036854775807l,0x8000000000000001ul,84);
     if (__atomic_load_n(&read_only,__ATOMIC_ACQUIRE) != 0x1234feed98765432ul) return 50;
 
     int values[3];
@@ -65,7 +115,7 @@ int check_scalars(void) {
     int std_expected = 12;
     if (atomic_compare_exchange_strong(&standard,&std_expected,14) || std_expected!=13 ||
         atomic_load(&standard)!=13 || atomic_exchange(&standard,17)!=13) return 60;
-    return 0;
+    return check_tagged_cas();
 }
 
 static unsigned long counter;
