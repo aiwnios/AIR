@@ -953,6 +953,17 @@ int main(void) <%
         for opt in ("-O0", "-O2"):
             run(cc, "-std=c23", "-pedantic-errors", opt, str(nullptr_conversions), "-o", "nullptr-conversions")
             run(str(root / "nullptr-conversions"))
+        literal_names = str(Path(__file__).with_name("frontend") / "dialect_literal_names.c")
+        for dialect in ("c89", "c99", "c11", "c17", "gnu17", "c23", "gnu23", "c2y"):
+            for opt in ("-O0", "-O2"):
+                run(cc, "-std=" + dialect, opt, "-pedantic-errors", literal_names,
+                    "-o", "dialect-literal-names")
+                run(str(root / "dialect-literal-names"))
+        for name in ("true", "false", "nullptr"):
+            (root / "undeclared-literal.c").write_text(f"void use(void) {{ (void){name}; }}\n")
+            legacy = sp.run([cc, "-std=c17", "-fsyntax-only", "undeclared-literal.c"],
+                            cwd=root, env=env, text=True, capture_output=True)
+            assert legacy.returncode and f"undeclared expression identifier '{name}'" in legacy.stderr, legacy
         snan = Path(__file__).with_name("frontend") / "signaling_nans.c"
         run(cc, "-std=c23", "-fsignaling-nans", "-fno-signaling-nans",
             "-fsyntax-only", str(snan))

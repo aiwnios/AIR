@@ -1646,10 +1646,14 @@ static Expr *primary(Parser *p){
         if(t.text[0]=='_'){
             Expr *intrinsic=builtin(p,t);if(intrinsic)return intrinsic;
         }
-        if(fe_eq(t,"true")||fe_eq(t,"false"))return integer(t.loc,fe_basic(TY_BOOL,8),fe_eq(t,"true"));
-        if(fe_eq(t,"nullptr")){
-            p_c11_compat(p,t.loc,"ISO C does not support 'nullptr' before C23");
-            return integer(t.loc,fe_basic(TY_NULLPTR,64),0);
+        /* In earlier dialects these spellings use ordinary name lookup. */
+        if(!p->options||p->options->c23){
+            if(fe_eq(t,"true")||fe_eq(t,"false"))
+                return integer(t.loc,fe_basic(TY_BOOL,8),fe_eq(t,"true"));
+            if(fe_eq(t,"nullptr")){
+                p_c11_compat(p,t.loc,"ISO C does not support 'nullptr' before C23");
+                return integer(t.loc,fe_basic(TY_NULLPTR,64),0);
+            }
         }
         Type *view=NULL;Var *v=p_lookup_view(p,t.text,&view);
         if(v&&v->kind==V_AUTO_PENDING){
