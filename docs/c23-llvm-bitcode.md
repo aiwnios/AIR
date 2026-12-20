@@ -26,19 +26,26 @@ linker still only sees machine code from those AIR objects.
 
 This first output profile targets hosted Linux x86-64 System V and supports
 a subset of integer, pointer, `float` and `double` CIR, scalar functions,
-basic control flow, fixed-prototype direct calls and scalar callbacks, and
-supported ELF globals. Floating-point emission uses ordinary (not fast-math)
+basic control flow, prototyped direct and indirect calls, and supported ELF
+globals. Floating-point emission uses ordinary (not fast-math)
 LLVM operations, preserving ordered comparisons, NaN truth tests, and signed
 zeros. There is no constrained floating-point environment mode. Active
 `STDC FENV_ACCESS ON` and `STDC FENV_ROUND` pragmas are rejected, including
-through `_Pragma`.
+through `_Pragma`. The exporter also rejects `-fsignaling-nans`.
+
+Variadic calls and definitions support promoted integer, pointer and
+`double` arguments, including mixtures that exhaust either register bank.
+Use the bundled `<stdarg.h>` for `va_start`, `va_arg`, `va_copy`, and
+`va_end`. Pass the original C source, not a preprocessed file that has
+already expanded the native backend’s `va_arg` macro.
+
 Addresses and global relocations for external functions use the actual C
 prototype, even when the translation unit never calls those functions
-directly. An address-only declaration without a fixed supported SysV ABI
+directly. An address-only declaration without a supported SysV C prototype
 is rejected rather than emitted as an untyped data symbol. Unsupported operations and
 ABI contracts are rejected; there is no fallback to compiling C with
 Clang. In particular, do not expect aggregate, x87 `long double`, complex
-or vector call ABIs, variadic calls, TLS, inline assembly, debug information,
+or vector call ABIs, aggregate variadic values, TLS, inline assembly, debug information,
 Microsoft ABI calls, or non-default native backend options here.
 
 AIR's own CIR Thin/Full modes and LLVM's bitcode modes are separate formats.

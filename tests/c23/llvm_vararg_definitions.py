@@ -124,6 +124,51 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-va-def-") as directory:
         run(clang, "-std=c23", "-O2", "-flto=thin", "-c", "peer.c", "-o", "peer.o")
         run(clang, "-flto=thin", "-fuse-ld=lld", "peer.o", "-Xlinker", "producer.bc", "-o", "mixed")
         run("./mixed")
+    # Check default float/integer promotions and both register-save banks,
+    # including va_copy after the GP bank has started using overflow slots.
+    (work / "fp-callee.c").write_text(r'''
+#include <stdarg.h>
+double mixed_sum(unsigned int n, ...) {
+    va_list a, b;
+    va_start(a, n);
+    double sum = 0.0;
+    for (unsigned int i = 0; i < n; ++i) {
+        if (i == 6) {
+            va_copy(b, a);
+            double f = va_arg(b, double);
+            int k = va_arg(b, int);
+            va_end(b);
+            sum += f + k;
+        }
+        double x = va_arg(a, double);
+        int y = va_arg(a, int);
+        sum += x * (double)y;
+    }
+    va_end(a);
+    return sum;
+}
+''')
+    (work / "fp-caller.c").write_text(r'''
+extern double mixed_sum(unsigned int, ...);
+int main(void) {
+    volatile float x = 1.25f;
+    volatile signed char y = 2;
+    double z = mixed_sum(12, x,y, 2.25,3, 3.25,4, 4.25,5, 5.25,6, 6.25,7,
+                         7.25,8, 8.25,9, 9.25,10, 10.25,11, 11.25,12, 12.25,13);
+    return z != 765.75;
+}
+''')
+    target = "--target=x86_64-unknown-linux-gnu"
+    for opt in ("-O0", "-O2"):
+        for air_side, clang_side in (("fp-caller.c", "fp-callee.c"), ("fp-callee.c", "fp-caller.c")):
+            run(aircc, opt, "-S", "-emit-llvm", air_side, "-o", "fp.ll")
+            run(clang, target, opt, "fp.ll", clang_side, "-o", "fp-native")
+            run("./fp-native")
+            if shutil.which("ld.lld"):
+                for mode in ("-flto=thin", "-flto=full"):
+                    run(aircc, opt, "-c", "-emit-llvm", mode, air_side, "-o", "fp.bc")
+                    run(clang, target, opt, mode, "-fuse-ld=lld", "fp.bc", clang_side, "-o", "fp-mixed")
+                    run("./fp-mixed")
     (work / "unsupported.c").write_text(
         "#include <stdarg.h>\nstruct Pair { int a,b; };\n"
         "int test(int x, ...) { va_list v; va_start(v,x); return va_arg(v,struct Pair).a; }\n")
