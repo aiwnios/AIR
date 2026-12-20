@@ -70,5 +70,12 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-fp-") as tmp:
                     "#pragma STDC FENV_ACCESS OFF\ndouble f(double x){return x+1;}")
     run(air,"-S","-emit-llvm",str(okay),"-o",ll)
     assert "fadd double" in pathlib.Path(ll).read_text()
+    for flags in (("-fsignaling-nans",), ("-fno-signaling-nans", "-fsignaling-nans")):
+        p = subprocess.run([air,"-S","-emit-llvm",*flags,str(okay),"-o",str(output)],
+                           text=True,capture_output=True,timeout=60)
+        assert p.returncode and not output.exists() and "default hosted" in p.stderr, p.stderr
+    for flags in (("-fno-signaling-nans",), ("-fsignaling-nans", "-fno-signaling-nans")):
+        run(air,"-S","-emit-llvm",*flags,str(okay),"-o",ll)
+        assert "fadd double" in pathlib.Path(ll).read_text()
 
 print("Verified LLVM float/double arithmetic, bit patterns, comparisons, casts and mixed SysV calls")

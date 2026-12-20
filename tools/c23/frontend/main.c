@@ -550,7 +550,7 @@ int main(int argc,char **argv) {
   if(emit_llvm_ir&&(lto||full_executable||full_save||dep||preprocess||syntax||
        dump_cir||debug||kernel||o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted||
        o.long_double_64||!pic||pic_level||no_red_zone||cir_options.frame_pointer||
-       cir_options.no_sse||cir_options.no_x87||cir_options.skip_rax_setup||
+       signaling_nans||cir_options.no_sse||cir_options.no_x87||cir_options.skip_rax_setup||
        cir_options.async_unwind||cir_options.function_sections||cir_options.data_sections||
        cir_options.fn_align_log2))
     fe_error((SrcLoc){0},"LLVM emission requires the default hosted x86-64 SysV backend policy");
