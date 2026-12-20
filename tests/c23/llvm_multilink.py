@@ -201,6 +201,12 @@ os.execv({clang!r}, [{clang!r}, *args])
                     assert re.search(r'(?m)^define[^\n]*@"?'+fn+r'"?\(', prelink), (obj, prelink)
                     assert re.search(r'(?m)^@"?'+data+r'"?\s*=(?![^\n]*\bexternal\b)[^\n]*\bglobal\b',
                                      prelink), (obj, prelink)
+                    # Inspect actual prelink bytes without assuming Clang and
+                    # AIR use the same textual spelling for this global.
+                    roundtrip = obj+".native"
+                    call(clang, "-O0", "-fno-lto", "-c", "-x", "ir", obj, "-o", roundtrip)
+                    marker = dead_words[0 if producer == "air" else 1]
+                    assert struct.pack("<Q",marker) in (wd/roundtrip).read_bytes(), obj
                 members.append(obj)
             library = mode+"-lib"+producer+".a"
             call(tools["llvm-ar"], "rcs", library, *members)
