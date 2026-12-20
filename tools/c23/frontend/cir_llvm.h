@@ -7,6 +7,10 @@
  * On failure discard the (possibly partial) output, never assemble it. */
 const char *cir_emit_llvm(FILE *out,const CirModule *m);
 
+/* Copy actual external prototypes while the C declaration graph is present.
+ * Unsupported prototypes can remain recorded, but must not be emitted. */
+void cir_llvm_collect_prototypes(CirModule *m,const Var *globals);
+
 /* Implementation hooks shared by the function and global emitters. */
 const char *cir_llvm_globals(FILE *out,const CirModule *m);
 void cir_llvm_print_symbol(FILE *out,const char *name);

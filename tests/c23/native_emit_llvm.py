@@ -189,3 +189,31 @@ os.execv({clang!r}, [{clang!r}, *args])
         x for argv in serialized for x in argv if x.startswith("-flto=")
     ], recorded
     print(linker+": LLVM text verified; genuine Full/ThinLTO cross-producer inlining both directions")
+
+    # Keep a private string reachable from a Clang module after Thin imports
+    # the AIR definition. Assembler-temporary .L names cannot be promoted.
+    write("air-message.c", '''
+__attribute__((visibility("hidden"))) const char *air_message(void) {
+    return "a string lowered by AIR";
+}
+''')
+    write("clang-message.c", '''
+__attribute__((visibility("hidden"))) const char *air_message(void);
+const char *clang_message(void) { return air_message(); }
+''')
+    write("native-message.c", '''
+#include <string.h>
+const char *clang_message(void);
+int main(void) {return strcmp(clang_message(),"a string lowered by AIR")!=0;}
+''')
+    call(aircc,"-O2","-S","-emit-llvm","air-message.c","-o","message.ll")
+    ir = (wd / "message.ll").read_text()
+    assert '@".air.llvm.local..Lc23_string.' in ir and '@".Lc23_string.' not in ir, ir
+    call(aircc,"-O2","-c","-emit-llvm","-flto=thin","air-message.c","-o","air-message.bc")
+    call(clang,"-O2","-c","-flto=thin","clang-message.c","-o","clang-message.bc")
+    call(clang,"-O2","-c","native-message.c","-o","native-message.o")
+    call(clang,"-O2","-flto=thin",fuse,"air-message.bc","clang-message.bc",
+         "native-message.o","-o","promoted-string")
+    call(str(wd / "promoted-string"))
+    bridge = call("objdump","-d","--disassemble=clang_message","promoted-string")
+    assert "<clang_message>:" in bridge and "<air_message>" not in bridge, bridge

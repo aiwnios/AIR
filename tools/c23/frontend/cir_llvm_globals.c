@@ -171,7 +171,11 @@ const char *cir_llvm_globals(FILE *out,const CirModule *m) {
     fputs(d->readonly?"constant ":"global ",out);
     if(d->nrelocs){packed(out,d,false);fputc(' ',out);packed(out,d,true);}
     else{byte_type(out,d->size);fputc(' ',out);byte_init(out,d->bytes,d->size);}
-    fprintf(out,", align %zu\n",d->align);
+    /* The SysV AMD64 ABI gives array variables of at least 16 bytes
+     * 16-byte alignment. The erased LLVM storage type cannot distinguish
+     * such arrays from packed structs or other naturally byte-aligned data. */
+    size_t align=d->array_object&&d->size>=16&&d->align<16?16:d->align;
+    fprintf(out,", align %zu\n",align);
   }
   if(m->ndata)fputc('\n',out);
   return ferror(out)?"cannot write AIR LLVM global definitions":NULL;

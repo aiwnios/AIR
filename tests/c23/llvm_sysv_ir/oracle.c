@@ -26,7 +26,17 @@ unsigned check(unsigned seed,unsigned count,volatile unsigned *p){
 }
 extern signed char callback(signed char(*)(signed char,unsigned short,_Bool),signed char,unsigned short,_Bool);
 static signed char cb(signed char a,unsigned short b,_Bool c){return (signed char)(a+b+c);}
+typedef signed char (*AddressOnly)(signed char,unsigned short,_Bool);
+extern AddressOnly external_function_address(void);
+extern AddressOnly external_relocated_pointer;
+signed char native_address_only(signed char a,unsigned short b,_Bool c){
+  return (signed char)(a+b+c+1);
+}
 int main(void){
+  AddressOnly returned=external_function_address(),relocated=external_relocated_pointer;
+  if(returned!=native_address_only||relocated!=native_address_only||
+     returned(-97,65500,1)!=native_address_only(-97,65500,1)||
+     relocated(-88,55555,0)!=native_address_only(-88,55555,0))return 6;
   for(int j=-127;j<128;j++)
     if(callback(cb,j,50000+j,(_Bool)(j&1))!=cb(j,50000+j,(_Bool)(j&1)))return 5;
   for(int j=-127;j<128;j++)if(narrow_s(j)!=native_s(j)||narrow_u(50000+j)!=native_u(50000+j)||

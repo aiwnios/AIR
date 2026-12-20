@@ -597,6 +597,7 @@ int main(int argc,char **argv) {
   CirModule initial=module;
   if(emit_llvm_ir) {
     module.llvm_source_name=o.diagnostic_main_file?o.diagnostic_main_file:in;
+    cir_llvm_collect_prototypes(&module,program);
     for(Var *v=program;v;v=v->next){
       if(v->kind==V_OBJECT&&!v->defined&&!v->internal&&!v->tls&&v->name)
         fe_strpush(&module.llvm_external_objects,v->asm_name?v->asm_name:v->name);

@@ -6,7 +6,12 @@
 /* A first strict CIR backend, not an LLVM ABI translator. Target-dependent
  * metadata absent from CIR must be guarded by the frontend mode. */
 enum { BLOCKS=256, IDS=32768, ARGS=256, SYMBOLS=8192, FRAME=1024*1024 };
-typedef struct { const char *name;const CirFn *def;const CirInst *decl; } Symbol;
+typedef struct {
+  const char *name;
+  const CirFn *def;
+  const CirInst *decl;
+  const CirLLVMPrototype *prototype;
+} Symbol;
 typedef struct { CirType type;unsigned block;size_t pos; } Value;
 typedef struct { uint64_t bits[BLOCKS/64]; } Set;
 typedef struct {
@@ -17,19 +22,39 @@ static const char *fail(const CirFn *fn,const char *fmt,...){
   if(fn&&fn->name)at=(size_t)snprintf(message,sizeof message,"LLVM IR in '%.*s': ",400,fn->name);
   va_list ap;va_start(ap,fmt);vsnprintf(message+at,sizeof message-at,fmt,ap);va_end(ap);return message;
 }
-static void llvm_quoted(FILE *out,const char *name){
+/* On ELF, .L symbols are assembler temporaries. ThinLTO may promote an
+ * internal CIR symbol into a hidden cross-object definition; once promoted,
+ * its spelling must not still cause the assembler to omit it. */
+#define AIR_LLVM_PROMOTABLE_PREFIX ".air.llvm.local."
+static bool gas_temporary(const char *name){return name&&!strncmp(name,".L",2);}
+static bool llvm_reserved_local(const char *name){
+  return name&&!strncmp(name,AIR_LLVM_PROMOTABLE_PREFIX,sizeof AIR_LLVM_PROMOTABLE_PREFIX-1);
+}
+static void llvm_quoted_prefixed(FILE *out,const char *name,const char *prefix){
   fputc(34,out);
+  if(prefix)fputs(prefix,out);
   for(const unsigned char *p=(const unsigned char *)name;*p;p++){
     if(*p<32||*p>126||*p=='"'||*p=='\\')fprintf(out,"\\%02X",(unsigned)*p);
     else fputc(*p,out);
   }
   fputc('"',out);
 }
+static void llvm_quoted(FILE *out,const char *name){llvm_quoted_prefixed(out,name,NULL);}
 void cir_llvm_print_symbol(FILE *out,const char *name){
-  fputc('@',out);llvm_quoted(out,name);
+  fputc('@',out);
+  llvm_quoted_prefixed(out,name,gas_temporary(name)?AIR_LLVM_PROMOTABLE_PREFIX:NULL);
+}
+static const CirLLVMPrototype *prototype(const CirModule *m,const char *name){
+  size_t lo=0,hi=m->llvm_nprototypes;
+  while(lo<hi){
+    size_t mid=lo+(hi-lo)/2;
+    if(strcmp(m->llvm_prototypes[mid].name,name)<0)lo=mid+1;else hi=mid;
+  }
+  return lo<m->llvm_nprototypes&&!strcmp(m->llvm_prototypes[lo].name,name)?m->llvm_prototypes+lo:NULL;
 }
 bool cir_llvm_function_name(const CirModule *m,const char *name){
   if(!name)return false;
+  if(prototype(m,name))return true;
   for(size_t j=0;j<m->len;j++)if(!strcmp(m->fns[j]->name,name))return true;
   for(size_t j=0;j<m->len;j++)for(size_t b=0;b<m->fns[j]->len;b++){
     const CirBlock *blk=&m->fns[j]->blocks[b];
@@ -41,7 +66,7 @@ bool cir_llvm_function_name(const CirModule *m,const char *name){
   return false;
 }
 static bool nameok(const char *n){
-  if(!n||!*n||!strncmp(n,"llvm.",5)||!strcmp(n,CIR_X64_CLEAR_CACHE))return false;
+  if(!n||!*n||!strncmp(n,"llvm.",5)||llvm_reserved_local(n)||!strcmp(n,CIR_X64_CLEAR_CACHE))return false;
   for(const unsigned char *p=(const unsigned char *)n;*p;p++)if(*p<32||*p==127)return false;
   return true;
 }
@@ -55,6 +80,45 @@ static bool valid_type(CirType t,bool voidok){
   if(t.kind!=CIR_INT||t.align!=t.size)return false;
   if(isbool(t))return t.bits==1&&t.size==1;
   return (t.bits==8||t.bits==16||t.bits==32||t.bits==64)&&t.bits==8*t.size;
+}
+static bool external_fn(const Var *v){
+  return v->kind==V_FUNCTION&&v->name&&!v->internal&&(!v->defined||v->inline_only);
+}
+static int proto_order(const void *p,const void *q){
+  return strcmp(((const CirLLVMPrototype *)p)->name,((const CirLLVMPrototype *)q)->name);
+}
+static const char *prototype_types(CirLLVMPrototype *p,const Var *v){
+  const Type *t=v->type;
+  if(!t||t->kind!=TY_FN||!t->prototype||t->old_style)return "requires a fixed C function prototype";
+  if(t->vararg)return "has a variadic function prototype";
+  if(t->ms_abi||v->x64_isa||v->lexical_owner)return "has an unsupported calling convention or target ABI";
+  if(v->link_alias||(v->attrs&&(v->attrs->alias||v->attrs->weak||v->attrs->returns_twice)))
+    return "has unsupported weak, alias or returns-twice linkage";
+  p->result=cir_type(t->base);
+  if(!valid_type(p->result,true)||t->base->address_space)return "has an unsupported function result type";
+  for(const Var *v=t->params;v;v=v->next)
+    if(++p->nparams>ARGS)return "exceeds the LLVM argument count limit";
+  if(!p->nparams)return NULL;
+  CirType *params=fe_alloc(p->nparams*sizeof *params);p->params=params;
+  size_t j=0;
+  for(const Var *v=t->params;v;v=v->next){
+    CirType t=cir_type(v->type);
+    if(v->type->transparent_union||v->type->address_space||!valid_type(t,false))
+      return "has an unsupported function argument type";
+    params[j++]=t;
+  }
+  return NULL;
+}
+void cir_llvm_collect_prototypes(CirModule *m,const Var *globals){
+  size_t n=0;
+  for(const Var *v=globals;v;v=v->next)if(external_fn(v))n++;
+  if(!n)return;
+  if(n>SIZE_MAX/sizeof(CirLLVMPrototype))fe_error((SrcLoc){0},"too many LLVM function declarations");
+  CirLLVMPrototype *p=fe_alloc(n*sizeof *p);m->llvm_prototypes=p;m->llvm_nprototypes=n;
+  for(const Var *v=globals;v;v=v->next)if(external_fn(v)){
+    p->name=v->asm_name?v->asm_name:v->name;p->unsupported=prototype_types(p,v);p++;
+  }
+  qsort(m->llvm_prototypes,n,sizeof *p,proto_order);
 }
 static bool sametype(CirType a,CirType b){return a.kind==b.kind&&a.bits==b.bits;}
 static bool small_int(CirType t){return t.kind==CIR_INT&&t.bits<32;}
@@ -80,7 +144,7 @@ static void put_visibility(FILE *o,FeVisibility v){
   if(v==FE_VIS_PROTECTED)fputs("protected ",o);
 }
 static const char *check_fn(const CirFn *f){
-  if(!nameok(f->name)||f->weak||f->noipa||f->section||f->retain||f->variadic||f->has_alloca||
+  if(!nameok(f->name)||(gas_temporary(f->name)&&!f->internal)||f->weak||f->noipa||f->section||f->retain||f->variadic||f->has_alloca||
      f->gnu_setjmp||f->ms_abi||f->x64_isa)
     return fail(f,"unsupported function linkage, attribute or ABI");
   if(f->alignment&&(!power2(f->alignment)||f->alignment>4096))return fail(f,"unsupported function alignment");
@@ -103,11 +167,53 @@ static const char *check_call(const CirFn *f,const CirInst *i){
   for(size_t j=0;j<n;j++)if(!valid_type(pt[j],false))return fail(f,"unsupported call argument type");
   return NULL;
 }
-static bool matches(CirType ret,const CirType *params,size_t n,const CirInst *i){
-  const CirType *p=cir_arg_types(i);
-  if(!sameabi(ret,i->type)||n!=cir_nargs(i))return false;
-  for(size_t j=0;j<n;j++)if(!sameabi(params[j],p[j]))return false;
+static bool same_signature(CirType a,const CirType *ap,size_t an,
+                           CirType b,const CirType *bp,size_t bn){
+  if(!sameabi(a,b)||an!=bn)return false;
+  for(size_t j=0;j<an;j++)if(!sameabi(ap[j],bp[j]))return false;
   return true;
+}
+static bool matches(const Symbol *s,const CirInst *i){
+  CirType result;const CirType *params;size_t n;
+  if(s->def){result=s->def->result;params=s->def->params;n=s->def->nparams;}
+  else if(s->prototype){result=s->prototype->result;params=s->prototype->params;n=s->prototype->nparams;}
+  else {result=s->decl->type;params=cir_arg_types(s->decl);n=cir_nargs(s->decl);}
+  return same_signature(result,params,n,i->type,cir_arg_types(i),cir_nargs(i));
+}
+static const char *check_prototype(const CirModule *m,const CirLLVMPrototype *p,const CirFn *f,const Symbol *s){
+  const CirLLVMPrototype *end=m->llvm_prototypes+m->llvm_nprototypes;
+  for(const CirLLVMPrototype *q=p;q<end&&!strcmp(q->name,p->name);q++){
+    if(q->unsupported)return fail(f,"external function '%s' %s",p->name,q->unsupported);
+    if(q!=p&&!same_signature(p->result,p->params,p->nparams,q->result,q->params,q->nparams))
+      return fail(f,"inconsistent C prototypes for '%s'",p->name);
+  }
+  if(s&&s->def&&(!same_signature(p->result,p->params,p->nparams,s->def->result,s->def->params,s->def->nparams)||s->def->internal))
+    return fail(f,"inconsistent function definition for '%s'",p->name);
+  return NULL;
+}
+/* A source prototype classifies an address-only symbol as a function. Do
+ * not create either a guessed function type or an i8 global for it. */
+static const char *reference(const CirModule *m,Symbol *names,size_t *count,
+                             const CirFn *f,const char *name,const CirInst *call){
+  if(!name)return NULL;
+  Symbol *s=find(names,*count,name);
+  const CirLLVMPrototype *p=prototype(m,name);
+  if(!call&&!p)return NULL; /* locals and data are classified by the globals pass */
+  if(!s&&gas_temporary(name))return fail(f,"external reference to ELF temporary symbol");
+  if(!s||(!s->prototype&&p)){
+    if(!nameok(name)||visibility(m,name)==FE_VIS_INTERNAL)return fail(f,"unsupported external function name or visibility: '%s'",name);
+    for(size_t j=0;j<m->ndata;j++)if(!strcmp(m->data[j].name,name))return fail(f,"function names a data object: '%s'",name);
+    for(size_t j=0;j<m->llvm_external_objects.len;j++)if(!strcmp(m->llvm_external_objects.data[j],name))
+      return fail(f,"function names an external data object: '%s'",name);
+    if(p){const char *why=check_prototype(m,p,f,s);if(why)return why;}
+    if(!s){
+      if(*count==SYMBOLS)return fail(f,"too many function symbols");
+      s=names+(*count)++;*s=(Symbol){.name=name,.decl=call};
+    }
+    s->prototype=p;
+  }
+  if(call&&!matches(s,call))return fail(f,"inconsistent function signature for '%s'",name);
+  return NULL;
 }
 static const char *symbols(const CirModule *m,Symbol *names,size_t *count){
   for(size_t j=0;j<m->len;j++){
@@ -116,24 +222,21 @@ static const char *symbols(const CirModule *m,Symbol *names,size_t *count){
     if(visibility(m,f->name)==FE_VIS_INTERNAL)return fail(f,"ELF internal visibility is unsupported");
     names[(*count)++]=(Symbol){.name=f->name,.def=f};
   }
+  for(size_t j=0;j<m->ndata;j++)for(size_t k=0;k<m->data[j].nrelocs;k++){
+    const char *why=reference(m,names,count,NULL,m->data[j].relocs[k].symbol,NULL);
+    if(why)return why;
+  }
   for(size_t j=0;j<m->len;j++){
     const CirFn *f=m->fns[j];
     for(size_t b=0;b<f->len;b++){
       const CirBlock *blk=&f->blocks[b];
       for(size_t k=0;k<blk->len;k++){
-        const CirInst *i=&blk->inst[k];if(i->op!=CIR_CALL)continue;
-        const char *why=check_call(f,i);if(why)return why;
-        if(!i->sym)continue;
-        Symbol *s=find(names,*count,i->sym);
-        if(!s){
-          if(*count==SYMBOLS)return fail(f,"too many function symbols");
-          if(visibility(m,i->sym)==FE_VIS_INTERNAL)return fail(f,"ELF internal visibility is unsupported");
-          for(size_t d=0;d<m->ndata;d++)if(!strcmp(m->data[d].name,i->sym))return fail(f,"call names a data object");
-          names[(*count)++]=(Symbol){.name=i->sym,.decl=i};
-        }else if(s->def?!matches(s->def->result,s->def->params,s->def->nparams,i):
-                          !matches(s->decl->type,cir_arg_types(s->decl),cir_nargs(s->decl),i)){
-          return fail(f,"inconsistent function signature for '%s'",i->sym);
-        }
+        const CirInst *i=&blk->inst[k];const char *why=NULL;
+        if(i->op==CIR_CALL){
+          why=check_call(f,i);if(why)return why;
+          why=reference(m,names,count,f,i->sym,i);
+        }else if(i->op==CIR_SYMBOL)why=reference(m,names,count,f,i->sym,NULL);
+        if(why)return why;
       }
     }
   }
@@ -384,6 +487,16 @@ const char *cir_emit_llvm(FILE *o,const CirModule *m){
   if(!o||!m||m->len>SYMBOLS)return "missing or oversized LLVM CIR module";
   if(m->kernel_image||m->file_asm.len||m->nlinks)
     return "LLVM CIR backend does not support kernel mode, file assembly, weak references or aliases";
+  for(size_t j=0;j<m->ndata;j++){
+    const CirData *d=&m->data[j];
+    if(llvm_reserved_local(d->name)||(gas_temporary(d->name)&&!d->internal))
+      return "LLVM CIR backend cannot preserve this ELF data symbol spelling";
+  }
+  for(size_t j=0;j<m->llvm_external_objects.len;j++){
+    const char *name=m->llvm_external_objects.data[j];
+    if(llvm_reserved_local(name)||gas_temporary(name))
+      return "LLVM CIR backend cannot preserve this external ELF symbol spelling";
+  }
   Symbol *ns=calloc(SYMBOLS,sizeof *ns);size_t n=0;
   if(!ns)return "out of memory collecting LLVM symbols";
   const char *why=symbols(m,ns,&n);
@@ -395,9 +508,12 @@ const char *cir_emit_llvm(FILE *o,const CirModule *m){
     why=cir_llvm_globals(o,m);
   }
   if(!why)for(size_t j=0;j<n;j++){
-    const Symbol *s=ns+j;const CirInst *i=s->decl;if(!i)continue;
-    fputs("declare ",o);put_visibility(o,visibility(m,s->name));result_ty(o,i->type);fputc(' ',o);cir_llvm_print_symbol(o,s->name);fputc('(',o);
-    for(size_t k=0;k<cir_nargs(i);k++){if(k)fputs(", ",o);param_ty(o,cir_arg_types(i)[k]);}
+    const Symbol *s=ns+j;if(s->def)continue;
+    const CirLLVMPrototype *p=s->prototype;const CirInst *i=s->decl;
+    CirType ret=p?p->result:i->type;
+    const CirType *params=p?p->params:cir_arg_types(i);size_t nparams=p?p->nparams:cir_nargs(i);
+    fputs("declare ",o);put_visibility(o,visibility(m,s->name));result_ty(o,ret);fputc(' ',o);cir_llvm_print_symbol(o,s->name);fputc('(',o);
+    for(size_t k=0;k<nparams;k++){if(k)fputs(", ",o);param_ty(o,params[k]);}
     fputs(")\n",o);
   }
   free(ns);

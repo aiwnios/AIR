@@ -26,7 +26,11 @@ linker still only sees machine code from those AIR objects.
 
 This first output profile targets hosted Linux x86-64 System V and supports
 a subset of integer and pointer CIR, scalar functions and direct calls,
-basic control flow, fixed-prototype scalar callbacks, and supported ELF globals. Unsupported operations and
+basic control flow, fixed-prototype scalar callbacks, and supported ELF globals.
+Addresses and global relocations for external functions use the actual C
+prototype, even when the translation unit never calls those functions
+directly. An address-only declaration without a fixed supported SysV ABI
+is rejected rather than emitted as an untyped data symbol. Unsupported operations and
 ABI contracts are rejected; there is no fallback to compiling C with
 Clang. In particular, do not expect aggregate and floating-point call ABIs,
 variadic calls, TLS, inline assembly, debug information,

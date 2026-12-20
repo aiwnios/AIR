@@ -177,6 +177,7 @@ typedef struct {
   size_t nrelocs;
   const char *section;
   bool internal, readonly, tls, weak, retain;
+  bool array_object; /* source array variable, not byte-backed struct or literal storage */
 } CirData;
 
 typedef struct {
@@ -188,6 +189,14 @@ typedef struct {
   FeVisibility visibility;
   bool weak_undefined;
 } CirVisibility;
+/* LLVM-only source declaration metadata. Native CIR and its object wire
+ * formats do not transport source prototypes. */
+typedef struct {
+  const char *name,*unsupported;
+  CirType result;
+  const CirType *params;
+  size_t nparams;
+} CirLLVMPrototype;
 typedef enum { CIR_BYTES_UNKNOWN, CIR_BYTES_LITTLE, CIR_BYTES_BIG } CirByteOrder;
 typedef struct {
   CirFn **fns;
@@ -201,6 +210,8 @@ typedef struct {
   Strs file_asm; /* source-authored GNU assembler blocks in lexical order */
   const char *llvm_source_name; /* original translation unit name, LLVM output only */
   Strs llvm_external_objects; /* named external non-TLS object declarations, LLVM output only */
+  CirLLVMPrototype *llvm_prototypes; /* external function declarations sorted by ELF name */
+  size_t llvm_nprototypes;
   bool prune_orphan_statics;
   bool optimize_switches;
   bool inline_small; /* bounded same-TU static C helpers */

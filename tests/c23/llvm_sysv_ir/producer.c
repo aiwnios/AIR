@@ -30,3 +30,8 @@ _Bool bmem(volatile _Bool *p, int x) { *p = x; return *p; }
 signed char callback(signed char (*p)(signed char, unsigned short, _Bool), signed char a, unsigned short b, _Bool c){
     return p(a,b,c);
 }
+
+typedef signed char (*AddressOnly)(signed char,unsigned short,_Bool);
+extern signed char native_address_only(signed char,unsigned short,_Bool);
+AddressOnly external_function_address(void){return native_address_only;}
+AddressOnly external_relocated_pointer=native_address_only;

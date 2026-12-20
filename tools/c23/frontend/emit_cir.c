@@ -111,7 +111,11 @@ static void cstore(CL *c,Type *t,CV p,CV v,SrcLoc at){cv(c,crecord(t)||t->kind==
 static CV cptroff(CL *c,CV p,CV n,SrcLoc l){return cv(c,CIR_PTRADD,c->ptr,p,n,l);}
 static CV ctmp(CL *c,Type *t,SrcLoc l){
   if(t->incomplete)fe_error(l,"incomplete type in fixed C IR local");
-  return ci(c,(CirInst){.op=CIR_LOCAL,.type=cir_type(c->ptr),.imm=t->size?t->size:1,.hi=t->align,.loc=l});
+  size_t align=t->align;
+  /* Apply the SysV array-variable minimum before the LLVM path erases
+     automatic storage to bytes. Other emitters retain their old layout. */
+  if(c->m->llvm_source_name&&t->kind==TY_ARRAY&&t->size>=16&&align<16)align=16;
+  return ci(c,(CirInst){.op=CIR_LOCAL,.type=cir_type(c->ptr),.imm=t->size?t->size:1,.hi=align,.loc=l});
 }
 /* A private frame contains its parent link followed by addresses, not
    copies, of the enclosing automatic objects a nested body can use. */

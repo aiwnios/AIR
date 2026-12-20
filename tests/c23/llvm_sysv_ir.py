@@ -30,6 +30,8 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-abi-") as directory:
     assert "signext i8" in text and "zeroext i16" in text and "zeroext i1" in text
     assert "switch i32" in text and "getelementptr i8" in text and "align 1" in text
     assert re.search(r"call signext i8 %v\d+\(", text), text
+    assert 'declare signext i8 @"native_address_only"(i8 signext, i16 zeroext, i1 zeroext)' in text
+    assert 'ptr @"native_address_only"' in text and 'global i8' not in text
     assert not re.search(r"\b(?:nsw|nuw)\b", text), text
 
     obj = d / "producer.o"
@@ -45,11 +47,27 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-abi-") as directory:
         run(clang, target, lto, "-fuse-ld=lld", str(host), str(bc), "-o", str(exe))
         assert "ABI and codegen checks passed" in run(str(exe))
 
-    src = d / "unsupported.c"
-    src.write_text("extern int variadic(int,...); int call(void){return variadic(0,42);}")
-    bad = d / "unsupported.bc"
-    p = subprocess.run([air,"-O2","-c","-emit-llvm",str(src),"-o",str(bad)],
-                       text=True,capture_output=True,timeout=60)
-    assert p.returncode and not bad.exists(), (p.stderr, p.returncode)
+    negatives = [
+        ("", "extern int variadic(int,...); int call(void){return variadic(0,42);}", ""),
+        ("", "extern int variadic(int,...); __typeof__(&variadic) get(void){return variadic;}",
+         "variadic function prototype"),
+        ("", "extern int alt(int) __attribute__((ms_abi)); __typeof__(&alt) get(void){return alt;}",
+         "unsupported calling convention or target ABI"),
+        ("-std=gnu17", "extern int old(); __typeof__(&old) get(void){return old;}",
+         "requires a fixed C function prototype"),
+        ("", "extern int weak(int) __attribute__((weak)); __typeof__(&weak) get(void){return weak;}", "weak"),
+        ("", 'extern signed char exact(signed char) __asm__("same_symbol"); '
+             'extern int other(int) __asm__("same_symbol"); '
+             '__typeof__(&exact) get(void){return exact;} int invoke(int n){return other(n);}',
+         "inconsistent C prototypes"),
+        ("", "extern signed char target(signed char); int call(int n){return ((int (*)(int))target)(n);}",
+         "inconsistent function signature"),
+    ]
+    for std,source_text,diagnostic in negatives:
+        src,bad = d / "unsupported.c", d / "unsupported.bc"
+        src.write_text(source_text)
+        cmd = [air,"-O2","-c","-emit-llvm",*([std] if std else []),str(src),"-o",str(bad)]
+        p = subprocess.run(cmd,text=True,capture_output=True,timeout=60)
+        assert p.returncode and not bad.exists() and diagnostic in p.stderr, (source_text,p.stderr,p.returncode)
 
-print("Verified LLVM scalar SysV ABI, stack arguments, callbacks, CFG, volatile and wrapping operations")
+print("Verified LLVM scalar SysV ABI, stack arguments, callbacks, external function addresses, CFG, volatile and wrapping operations")

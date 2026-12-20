@@ -320,6 +320,7 @@ void cir_static_objects(CirModule *m,const Var *globals){
             continue;
         }
         CirData d={.name=fe_link_name(v),.align=v->type->align,.size=v->type->size,.internal=v->internal,.tls=v->tls};
+        d.array_object=v->type->kind==TY_ARRAY;
         Type *t=v->type;while(t->kind==TY_ARRAY)t=t->base;
         d.readonly=t->is_const||v->is_constexpr;
         d.section=v->attrs?v->attrs->section:NULL;
