@@ -95,7 +95,10 @@ static bool valid_sig(unsigned sig,CirType ret,const CirType *p,size_t n){
 }
 static CirInst insn(IO *s,CirInst i,const CirFn *f,const CirType *val,unsigned *next,bool last){
   unsigned tag=0;
-  if(s->writing){for(;tag<sizeof ops&&ops[tag]!=i.op;tag++);if(tag==sizeof ops)bad(s,"unsupported full CIR v1 opcode");}
+  if(s->writing){
+    while(tag<sizeof ops&&ops[tag]!=i.op)tag++;
+    if(tag==sizeof ops)bad(s,"unsupported full CIR v1 opcode");
+  }
   tag=(unsigned)word(s,tag,1);if(tag>=sizeof ops){bad(s,"unknown full CIR v1 opcode");return i;}
   i.op=ops[tag];i.loc=(SrcLoc){.path="<full-lto-object>"};i.type=type(s,i.type);
   i.id=(unsigned)number(s,i.id,N_OP);i.a=(unsigned)number(s,i.a,N_OP);i.b=(unsigned)number(s,i.b,N_OP);
@@ -288,14 +291,55 @@ static void module(IO *s,CirModule *m){
     if(s->writing&&v.weak_undefined)bad(s,"unsupported full CIR undefined weak visibility");
     v.name=symbol(s,v.name,false);
     static const FeVisibility modes[]={FE_VIS_DEFAULT,FE_VIS_HIDDEN,FE_VIS_INTERNAL,FE_VIS_PROTECTED};
-    unsigned k=0;if(s->writing){for(;k<4&&v.visibility!=modes[k];k++);}
+    unsigned k=0;if(s->writing)while(k<4&&v.visibility!=modes[k])k++;
     k=(unsigned)word(s,k,1);if(k>=4)bad(s,"invalid full CIR ELF visibility");else v.visibility=modes[k];
     if(!s->writing)m->visibility[j]=v;
   }
 }
+typedef struct { const char *name;const CirFn *fn; } Def;
+static int defcmp(const void *p,const void *q){
+  return strcmp(((const Def *)p)->name,((const Def *)q)->name);
+}
+static const Def *getdef(const Def *defs,size_t n,const char *name){
+  Def key={.name=name};return bsearch(&key,defs,n,sizeof key,defcmp);
+}
+/* Private-direct calls permit backend lifetime assumptions. Do not trust
+ * their binding/prototype merely because an object claims the flag. */
+static const char *bindings(const CirModule *m){
+  size_t count=m->len+m->ndata+m->nlinks,used=0;
+  Def *defs=calloc(count?count:1,sizeof *defs);if(!defs)return "cannot verify full CIR symbols";
+  for(size_t n=0;n<m->len;n++)defs[used++]=(Def){m->fns[n]->name,m->fns[n]};
+  for(size_t n=0;n<m->ndata;n++)defs[used++]=(Def){.name=m->data[n].name};
+  for(size_t n=0;n<m->nlinks;n++)defs[used++]=(Def){.name=m->links[n].name};
+  qsort(defs,used,sizeof *defs,defcmp);const char *why=NULL;
+  for(size_t n=1;n<used;n++)if(!defcmp(defs+n-1,defs+n)){why="duplicate full CIR object definition";goto done;}
+  for(size_t n=0;n<m->nlinks;n++)if(!getdef(defs,used,m->links[n].target)){
+    why="undefined full CIR alias target";goto done;
+  }
+  for(size_t n=0;n<m->len;n++){
+    const CirFn *f=m->fns[n];
+    for(size_t j=0;j<f->blocks[0].len;j++){
+      const CirInst *i=f->blocks[0].inst+j;
+      if(i->op!=CIR_CALL||!i->call_flags)continue;
+      const Def *d=getdef(defs,used,i->sym);
+      if(i->call_flags==CIR_CALL_LTO_CANDIDATE&&d){why="full CIR external import names a local definition";goto done;}
+      if(i->call_flags!=CIR_CALL_PRIVATE_DIRECT)continue;
+      const CirFn *g=d?d->fn:NULL;
+      if(!g||!g->internal||g->noipa||g->nparams!=cir_nargs(i)||!same(g->result,i->type)){
+        why="invalid full CIR private-call binding";goto done;
+      }
+      for(size_t k=0;k<g->nparams;k++)if(!same(g->params[k],cir_arg_types(i)[k])){
+        why="invalid full CIR private-call argument type";goto done;
+      }
+    }
+  }
+done:
+  free(defs);return why;
+}
 const char *cir_full_artifact_write(FILE *dst,const CirModule *m){
   if(!dst||!m)return "missing full CIR artifact stream or module";
   IO io={.writing=true};CirModule view=*m;module(&io,&view);
+  if(!io.error)io.error=bindings(m);
   if(!io.error&&fwrite(io.buf,1,io.n,dst)!=io.n)bad(&io,"cannot write full CIR artifact");
   free(io.buf);return io.error;
 }
@@ -303,6 +347,7 @@ const char *cir_full_artifact_read(const void *src,size_t bytes,CirFullArtifact 
   if(!src||!out||bytes>CIR_FULL_ARTIFACT_MAX)return "missing or oversized full CIR artifact";
   IO io={.input=src,.cap=bytes};CirFullArtifact tmp={0};module(&io,&tmp.module);
   if(io.n!=bytes)bad(&io,"trailing bytes in full CIR artifact");
+  if(!io.error)io.error=bindings(&tmp.module);
   if(io.error){releaseslabs(io.slabs);return io.error;}
   tmp.storage=io.slabs;*out=tmp;return NULL;
 }
