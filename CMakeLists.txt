@@ -80,8 +80,27 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_driver COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/native_driver_test.py" "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    add_executable(air_c23_thin_cache_test tests/c23/thin_cache_cli.c tools/c23/thin_cache.c)
+    add_test(NAME air_c23_thin_cache COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/thin_cache.py" "$<TARGET_FILE:air_c23_thin_cache_test>"
+      "${CMAKE_C_COMPILER}")
+    add_executable(air_c23_thin_index_test tests/c23/thin_index_cli.c tools/c23/thin_index.c)
+    add_test(NAME air_c23_thin_index COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/thin_index.py" "$<TARGET_FILE:airc23-fe>"
+      "$<TARGET_FILE:air_c23_thin_index_test>" "${CMAKE_C_COMPILER}")
+    foreach(vendor_lto IN ITEMS gcc full thin)
+      add_test(NAME air_c23_foreign_lto_${vendor_lto} COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_foreign_lto.py" "$<TARGET_FILE:aircc>" "${vendor_lto}")
+      set_tests_properties(air_c23_foreign_lto_${vendor_lto} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
     add_test(NAME air_c23_native_lto COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_lto.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_lto_modes COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_lto_modes.py" "$<TARGET_FILE:aircc>")
+    add_test(NAME air_c23_native_lto_objects COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_lto_objects.py" "$<TARGET_FILE:aircc>")
+    add_test(NAME air_c23_native_full_lto COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_lto.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_asm_side_sections COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/asm_side_sections.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc")

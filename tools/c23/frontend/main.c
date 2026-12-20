@@ -1,4 +1,6 @@
 #include "cir.h"
+#include "cir_full_lto.h"
+#include "cir_full_artifact.h"
 #include "../debug_flags.h"
 #include "../lto_protocol.h"
 #include <stdlib.h>
@@ -48,12 +50,41 @@ static bool dir_prefix(const char *s,const char *dir) {
   return len && !strncmp(s,dir,len) && (dir[len-1]=='/' || s[len]=='/');
 }
 
+/* The native driver only requests this contract for a hosted executable,
+ * without unresolved object/archive inputs, wrapping or linker scripts.
+ * The CIR merger still checks that each merged definition is unique. */
+static bool full_exec_definition(const char *name,void *opaque) {
+  (void)name;(void)opaque;
+  return true;
+}
+
+static void read_full_artifact(const char *path,CirFullArtifact *artifact) {
+  FILE *f=fopen(path,"rb");
+  if(!f)fe_error((SrcLoc){0},"cannot open AIR Full LTO artifact: %s",path);
+  if(fseek(f,0,SEEK_END)!=0)
+    fe_error((SrcLoc){0},"cannot seek AIR Full LTO artifact: %s",path);
+  long len=ftell(f);
+  if(len<=0||len>CIR_FULL_ARTIFACT_MAX||fseek(f,0,SEEK_SET)!=0)
+    fe_error((SrcLoc){0},"invalid AIR Full LTO artifact size: %s",path);
+  unsigned char *bytes=malloc((size_t)len);
+  if(!bytes)fe_error((SrcLoc){0},"out of memory reading AIR Full LTO artifact");
+  if(fread(bytes,1,(size_t)len,f)!=(size_t)len||fclose(f))
+    fe_error((SrcLoc){0},"cannot read AIR Full LTO artifact: %s",path);
+  const char *why=cir_full_artifact_read(bytes,(size_t)len,artifact);
+  free(bytes);
+  if(why)fe_error((SrcLoc){0},"invalid AIR Full LTO artifact %s: %s",path,why);
+  if(!artifact->module.lto)
+    fe_error((SrcLoc){0},"artifact lacks Full LTO lowering metadata: %s",path);
+}
+
 int main(int argc,char **argv) {
   FeOptions o={.c23=true,.gnu=true,.hosted=true};
   const char *in=NULL,*out="-",*depout=NULL,*target=NULL,*ignored_debug=NULL;
   const char *lto_own=NULL;
-  Strs lto_peers={0};
-  bool lto_export=false;
+  Strs lto_peers={0}, full_units={0};
+  bool full_executable=false,full_object_input=false,thin_object_input=false;
+  const char *full_save=NULL;
+  bool lto_export=false,thin_export=false;
   bool end=false,preprocess=false,syntax=false,dep=false,dep_only=false,no_system=false,phony=false;
   bool standard_dirs=true,is_signed_char=true,asm_source_lines=false,no_line_markers=false;
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
@@ -216,6 +247,20 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"--prune-orphan-statics")) prune_orphan_statics=true;
     else if (!strcmp(a,"--emit-cir")) dump_cir=true;
     else if (!strcmp(a,"--emit-air-asm")) dump_cir=false;
+    else if (!strcmp(a,"--air-full-executable")) full_executable=true;
+    else if (!strcmp(a,"--air-full-object-input")) full_object_input=true;
+    else if (!strcmp(a,"--air-thin-object-input")) thin_object_input=true;
+    else if (pref(a,"--air-full-save=")) {
+      if(full_save||!a[16]||!strcmp(a+16,"-"))
+        fe_error((SrcLoc){0},"invalid AIR Full LTO artifact destination");
+      full_save=a+16;
+    }
+    else if (pref(a,"--air-full-unit=")) {
+      if(!a[16]||full_units.len>=AIR_C23_LTO_MAX_UNITS-1)
+        fe_error((SrcLoc){0},"invalid or too many Full LTO units");
+      fe_strpush(&full_units,a+16);
+    }
+    else if (!strcmp(a,"--air-thin-export")) {lto_export=true;thin_export=true;}
     else if (!strcmp(a,"--air-lto-export")) lto_export=true;
     else if (pref(a,"--air-lto-own=")) {
       if(lto_own||!a[14])fe_error((SrcLoc){0},"invalid AIR LTO own summary argument");
@@ -429,8 +474,65 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"AIR LTO requires hosted optimized x86-64 SysV C with inlining enabled");
   o.standard_year=standard?(unsigned)strtoul(standard,NULL,10)/100:1989;
   if(o.standard_year<1999&&o.gnu89_inline<0)fe_error((SrcLoc){0},"ISO inline rules require C99 or later");
+  if(full_executable!=!!full_units.len)
+    fe_error((SrcLoc){0},"AIR Full LTO needs a primary and at least one peer unit");
+  if((full_object_input&&!full_executable)||(full_save&&full_executable)||
+     (thin_object_input&&(full_executable||full_save||!lto||(lto_export&&!thin_export))))
+    fe_error((SrcLoc){0},"invalid AIR Full LTO artifact mode");
+  if((full_executable||full_save)&&(lto||opt_tier<2||dep||preprocess||syntax||dump_cir||debug||kernel||
+       inline_small==0||o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted))
+    fe_error((SrcLoc){0},"AIR Full LTO requires hosted optimized x86-64 SysV C");
+  if((full_object_input||full_save||thin_object_input)&&(cir_options.code_model!=CIR_PIC||
+       cir_options.function_sections||cir_options.data_sections))
+    fe_error((SrcLoc){0},"AIR Full LTO object transport requires default PIC and section policy");
+  if(thin_object_input){
+    CirFullArtifact unit={0};
+    read_full_artifact(in,&unit);
+    if(thin_export){
+      FILE *f=fe_open_output(out);
+      cir_thin_export(f,&unit.module);
+      finish(f);
+    }else{
+      /* The wire reader owns slabs; CIR inlining replaces and frees
+       * instruction arrays. Give the optimizer independently owned copies. */
+      CirModule m=unit.module;
+      m.fns=fe_alloc(m.len*sizeof(*m.fns));
+      m.cap=m.len;
+      for(size_t i=0;i<m.len;i++){
+        const CirFn *src=unit.module.fns[i];
+        CirFn *fn=fe_alloc(sizeof(*fn));*fn=*src;
+        fn->blocks=fe_alloc(fn->len*sizeof(*fn->blocks));fn->cap=fn->len;
+        for(size_t j=0;j<fn->len;j++){
+          CirBlock *b=&fn->blocks[j];*b=src->blocks[j];
+          b->inst=fe_alloc(b->len*sizeof(*b->inst));b->cap=b->len;
+          if(b->len)memcpy(b->inst,src->blocks[j].inst,b->len*sizeof(*b->inst));
+        }
+        m.fns[i]=fn;
+      }
+      cir_lto_import(&m,lto_own,&lto_peers);
+      finish(cir_compile_air(&m,&cir_options,out));
+    }
+    cir_full_artifact_dispose(&unit);
+    return 0;
+  }
+  if(full_object_input) {
+    CirFullArtifact artifacts[AIR_C23_LTO_MAX_UNITS]={0};
+    CirModule *modules[AIR_C23_LTO_MAX_UNITS]={0};
+    for(size_t i=0;i<=full_units.len;i++){
+      read_full_artifact(i?full_units.data[i-1]:in,&artifacts[i]);
+      modules[i]=&artifacts[i].module;
+    }
+    CirModule merged={0};
+    const char *why=cir_full_merge(&merged,modules,1+full_units.len,
+                                  full_exec_definition,NULL,NULL);
+    if(why)fe_error((SrcLoc){0},"AIR Full LTO cannot merge artifacts: %s",why);
+    finish(cir_compile_air(&merged,&cir_options,out));
+    for(size_t i=0;i<=full_units.len;i++)cir_full_artifact_dispose(&artifacts[i]);
+    return 0;
+  }
   o.emit_pragmas=preprocess&&!dep_only&&!o.dump_macros&&!o.assembler_cpp;
   o.parse_target_pragmas=!preprocess&&!dep_only&&!o.assembler_cpp;
+  FeOptions unit_options=o;
   Tokens t=fe_pp(in,fe_read(in),&o);
   if (dep) {
     FILE *f=fe_open_output(depout ? depout : dep_only ? out : "-");
@@ -464,15 +566,45 @@ int main(int argc,char **argv) {
   if (syntax) return 0;
   if(debug)cir_options.debug_input=in;
   CirModule module={.prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
-  module.lto=lto;
+  module.lto=lto||full_executable||full_save;
   /* Native C emission is x86-64. Assembler preprocessing profiles have
      already returned. Do not infer this from overridable source macros. */
   if(opt_tier>=2&&!kernel&&!debug)module.constant_byte_order=CIR_BYTES_LITTLE;
+  CirModule initial=module;
   fe_lower_cir(&module,program);
+  if(full_save){
+    cir_verify(&module);
+    FILE *f=fe_open_output(full_save);
+    const char *failure=cir_full_artifact_write(f,&module);
+    if(failure)fe_error((SrcLoc){0},"AIR Full LTO cannot write artifact: %s",failure);
+    finish(f);
+  }
+  if(full_executable){
+    CirModule *units[AIR_C23_LTO_MAX_UNITS]={&module};
+    for(size_t i=0;i<full_units.len;i++){
+      const char *path=full_units.data[i];
+      FeOptions *per=fe_alloc(sizeof(*per));*per=unit_options;
+      Tokens input=fe_pp(path,fe_read(path),per);
+      Var *declarations=fe_parse(&input,per);
+      if(fe_semantic_failed())return 1;
+      CirModule *next=fe_alloc(sizeof(*next));*next=initial;
+      fe_lower_cir(next,declarations);cir_verify(next);
+      units[i+1]=next;
+    }
+    cir_verify(&module);
+    CirModule merged={0};
+    const char *failure=cir_full_merge(&merged,units,1+full_units.len,
+                                       full_exec_definition,NULL,NULL);
+    if(failure)fe_error((SrcLoc){0},"AIR Full LTO cannot merge: %s",failure);
+    cir_verify(&merged);
+    finish(cir_compile_air(&merged,&cir_options,out));return 0;
+  }
   if(lto){
     cir_verify(&module);
     if(lto_export){
-      FILE *f=fe_open_output(out);cir_lto_export(f,&module);finish(f);return 0;
+      FILE *f=fe_open_output(out);
+      if(thin_export)cir_thin_export(f,&module);else cir_lto_export(f,&module);
+      finish(f);return 0;
     }
     cir_lto_import(&module,lto_own,&lto_peers);
   }

@@ -5,9 +5,9 @@
 
 /* Private summaries for one source-to-executable driver invocation. This is
  * deliberately not general CIR serialization, nor an object-file format. */
-static const unsigned char magic[] = "AIRCC-LTO-X64-SYSV\1";
-enum { LTO_STEPS=32, LTO_ARGS=4, LTO_NAME=127, LTO_RAW_IDS=128,
-       LTO_DEFS=4096, LTO_RECIPES=256, LTO_FILE=1024*1024 };
+static const unsigned char magic[] = AIR_C23_LTO_MAGIC, thin_magic[] = AIR_C23_THIN_MAGIC;
+enum { LTO_STEPS=AIR_C23_LTO_STEPS, LTO_ARGS=4, LTO_NAME=AIR_C23_LTO_NAME, LTO_RAW_IDS=128,
+       LTO_DEFS=AIR_C23_LTO_DEFS, LTO_RECIPES=AIR_C23_LTO_RECIPES, LTO_FILE=AIR_C23_LTO_FILE };
 enum { LTO_I32=1, LTO_U32, LTO_I64, LTO_U64 };
 typedef struct { uint8_t op, type, a, b; uint64_t imm; } Step;
 typedef struct { uint16_t sig; uint8_t nsteps, result; Step steps[LTO_STEPS]; } Recipe;
@@ -160,29 +160,30 @@ static void check_scope(const CirModule *m) {
         fe_error(f->blocks[b].inst[j].loc,"AIR LTO does not support inline assembly");
   }
 }
-static void record(FILE *out,const char *name,size_t n,const Recipe *r) {
+static size_t record(FILE *out,const char *name,size_t n,const Recipe *r) {
   fputc((int)n,out);fwrite(name,1,n,out);
   unsigned sig=r?r->sig:0;
   fputc(sig&255,out);fputc(sig>>8,out);
-  if(!sig)return;
+  if(!sig)return 3+n;
   fputc(r->nsteps,out);fputc(r->result,out);
   for(unsigned j=0;j<r->nsteps;++j){
     const Step *s=&r->steps[j];
     fputc(s->op,out);fputc(s->type,out);fputc(s->a,out);fputc(s->b,out);
     for(unsigned b=0;b<8;++b)fputc((int)((s->imm>>(8*b))&255),out);
   }
+  return 5+n+12u*r->nsteps;
 }
-void cir_lto_export(FILE *out,const CirModule *m) {
+static size_t export_defs(FILE *out,const CirModule *m,bool thin) {
   check_scope(m);
-  fwrite(magic,1,sizeof magic,out);
-  size_t defs=0,recipes=0;
+  fwrite(thin?thin_magic:magic,1,sizeof magic,out);
+  size_t defs=0,recipes=0,bytes=sizeof magic+1;
   for(size_t j=0;j<m->ndata;++j){
     const CirData *d=&m->data[j];
     if(d->internal)continue;
     size_t n=symbol_length(d->name);
     if(!n)continue; /* Exotic symbol names are never eligible call targets. */
     if(++defs>LTO_DEFS)fe_error((SrcLoc){0},"AIR LTO summary has too many definitions");
-    record(out,d->name,n,NULL);
+    bytes+=record(out,d->name,n,NULL);
   }
   for(size_t j=0;j<m->len;++j){
     const CirFn *f=m->fns[j];
@@ -192,9 +193,47 @@ void cir_lto_export(FILE *out,const CirModule *m) {
     Recipe r=default_visibility(m,f->name)&&!linker_name(f->name)?summarize(f):(Recipe){0};
     if(++defs>LTO_DEFS||(r.sig&&++recipes>LTO_RECIPES))
       fe_error(f->loc,"AIR LTO summary has too many definitions or recipes");
-    record(out,f->name,n,&r);
+    bytes+=record(out,f->name,n,&r);
   }
-  fputc(0,out);
+  fputc(0,out);return bytes;
+}
+
+void cir_lto_export(FILE *out,const CirModule *m) { export_defs(out,m,false); }
+
+static int compare_names(const void *a,const void *b) {
+  return strcmp(*(const char *const *)a,*(const char *const *)b);
+}
+void cir_thin_export(FILE *out,const CirModule *m) {
+  size_t bytes=export_defs(out,m,true)+1;
+  /* Record edges by symbol, not call-site count. Repeated calls to one symbol
+   * cost a single slot; sort once to give the same projection in every order. */
+  enum { SLOTS=2*AIR_C23_THIN_REFS };
+  const char **slots=NULL,**names=NULL;
+  size_t count=0;
+  for(size_t j=0;j<m->len;++j){
+    const CirFn *f=m->fns[j];
+    if(f->noipa)continue;
+    for(size_t k=0;k<f->len;++k)for(size_t h=0;h<f->blocks[k].len;++h){
+      const CirInst *i=&f->blocks[k].inst[h];
+      if(i->op!=CIR_CALL||i->call_flags!=CIR_CALL_LTO_CANDIDATE||!i->sym||
+         !default_visibility(m,i->sym)||linker_name(i->sym)||!symbol_length(i->sym))continue;
+      if(!slots){slots=fe_alloc(SLOTS*sizeof(*slots));names=fe_alloc(AIR_C23_THIN_REFS*sizeof(*names));}
+      uint32_t hash=2166136261u;
+      for(const unsigned char *p=(const unsigned char *)i->sym;*p;++p)hash=(hash^*p)*16777619u;
+      size_t pos=hash&(SLOTS-1);
+      while(slots[pos]&&strcmp(slots[pos],i->sym))pos=(pos+1)&(SLOTS-1);
+      if(slots[pos])continue;
+      if(count==AIR_C23_THIN_REFS)fe_error(f->loc,"AIR ThinLTO summary has too many referenced symbols");
+      slots[pos]=names[count++]=i->sym;
+    }
+  }
+  if(count>1)qsort(names,count,sizeof(*names),compare_names);
+  for(size_t j=0;j<count;++j){
+    size_t n=strlen(names[j]);bytes+=n+1;
+    if(bytes>LTO_FILE)fe_error((SrcLoc){0},"AIR ThinLTO summary exceeds the file limit");
+    fputc((int)n,out);fwrite(names[j],1,n,out);
+  }
+  fputc(0,out);free(names);free(slots);
 }
 
 static _Noreturn void invalid(const char *path) {
@@ -225,7 +264,8 @@ static void add(Definitions *defs,Definition d) {
   defs->data[defs->len++]=d;
 }
 static void read_summary(Definitions *defs,const char *path,const unsigned char *buf,size_t len) {
-  if(len<sizeof magic||memcmp(buf,magic,sizeof magic))invalid(path);
+  bool thin=len>=sizeof thin_magic&&!memcmp(buf,thin_magic,sizeof thin_magic);
+  if(!thin&&(len<sizeof magic||memcmp(buf,magic,sizeof magic)))invalid(path);
   Reader r={buf+sizeof magic,buf+len,path};
   size_t names=0,recipes=0;
   for(unsigned n;(n=byte(&r));){
@@ -258,6 +298,16 @@ static void read_summary(Definitions *defs,const char *path,const unsigned char 
       if(types[p->result]!=sig_type(sig,0))invalid(path);
     }
     add(defs,(Definition){name,p});
+  }
+  if(thin){
+    char prev[LTO_NAME+1]={0},name[LTO_NAME+1];
+    size_t refs=0;
+    for(unsigned n;(n=byte(&r));){
+      if(n>LTO_NAME||(size_t)(r.end-r.p)<n||++refs>AIR_C23_THIN_REFS)invalid(path);
+      memcpy(name,r.p,n);name[n]=0;r.p+=n;
+      if(symbol_length(name)!=n||strcmp(prev,name)>=0||linker_name(name))invalid(path);
+      memcpy(prev,name,n+1);
+    }
   }
   if(r.p!=r.end)invalid(path);
 }
@@ -331,7 +381,8 @@ void cir_lto_import(CirModule *m,const char *own,const Strs *peers) {
   char *self=NULL;
   FILE *mem=open_memstream(&self,&self_len);
   if(!mem)fe_error((SrcLoc){0},"cannot regenerate AIR LTO summary");
-  cir_lto_export(mem,m);
+  if(original_len>=sizeof thin_magic&&!memcmp(original,thin_magic,sizeof thin_magic))cir_thin_export(mem,m);
+  else cir_lto_export(mem,m);
   if(ferror(mem)||fclose(mem))fe_error((SrcLoc){0},"cannot finish AIR LTO summary");
   if(self_len!=original_len||memcmp(self,original,self_len))
     fe_error((SrcLoc){0},"AIR LTO summary changed between compilation passes: %s",own);

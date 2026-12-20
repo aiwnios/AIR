@@ -1,6 +1,6 @@
 # Link-time optimization in AIRcc
 
-## Available now: experimental source-to-executable LTO
+## Legacy bounded source-to-executable LTO
 
 Pass `-flto` with `-O2` or `-O3` and 2–32 C source files in one invocation to
 build a hosted Linux x86-64 SysV executable. Use the default ABI or specify
@@ -49,9 +49,8 @@ preprocessed or assembly inputs, prebuilt `.o` files, archives, shared or
 relocatable links, arbitrary linker options or linker scripts, custom assembler/linker
 or runtime selection, native debug information, dependency generation, weak
 symbols, aliases, raw assembly, explicit code/data sections, and alternate
-ABI/ISA on participating definitions. `-flto=thin` and `-flto=full` are not
-recognized. Ordinary non-LTO ELF compilation and linking, including native
-objects from other compilers, are unchanged.
+ABI/ISA on participating definitions. The explicit modes below are separate.
+Ordinary non-LTO ELF compilation and linking are unchanged.
 
 Run `ctest --test-dir build-c23 -R '^air_c23_native_lto$' --output-on-failure`
 from the source tree to exercise the shipped mode. The test verifies cross-file
@@ -59,36 +58,57 @@ call elimination, runtime parity, separate statics, exported symbols, ELF
 visibility, mixed-toolchain ordinary links, and error handling for unsupported
 inputs and missing, modified, or malformed summaries.
 
-## Roadmap: Thin and Full LTO (not implemented)
+## Indexed Thin and merged Full mode
 
-1. **Persistent per-TU artifacts.** Design a versioned, independently
-   validated AIR IR object format suitable for separate compilation, with
-   explicit target/data layout, ABI and calling convention, target features,
-   semantic flags, symbol/linkage metadata, and compatibility checks. Keep
-   each TU's private symbols distinct. Reject missing, corrupt, or
-   incompatible LTO data rather than relying on the diagnostic CIR dump or
-   silently dropping a compilation unit.
-2. **Linker resolution.** Consume the final linker's symbol decisions before
-   importing, internalizing, or discarding anything. Cover archive member
-   selection and ordering, strong/weak/common symbols, aliases and section
-   groups, visibility and interposition, symbol roots, and references to
-   and from ordinary native ELF objects. Leave native objects opaque, and
-   preserve their regular resolution behavior. Negotiate or explicitly
-   reject unsupported linker/ABI modes.
-3. **Thin LTO.** Build a link-wide summary index and import only profitable
-   eligible bodies into separate TUs. Compile the resulting TUs in parallel
-   and cache the native outputs using keys that include the relevant IR,
-   resolution/import decisions, compiler/target versions, and options.
-   Benchmark cold and warm or incremental links separately.
-4. **Full LTO.** After the same resolution step, merge the selected AIR IR
-   modules while preserving TU-local identity and externally observable
-   linkage. Run whole-program passes such as cross-module inlining and
-   dead-code elimination only with proven resolution and visibility, then
-   emit native objects for the system link.
-5. **Release gates and policy.** Keep both modes opt-in while establishing
-   runtime and ELF parity with non-LTO builds, checking that targeted calls
-   actually optimize, and testing archive order, mixed native objects,
-   ABI/target mismatches, interposition, TLS, and malformed artifacts.
-   Require repeatable output and cache invalidation tests, plus measurements
-   of runtime, code size, link time, and peak memory on real workloads.
-   Preserve the default non-LTO path unless separately changed.
+Use `-flto=thin` or `-flto=full` with `-O2` or `-O3` for direct,
+hosted Linux x86-64 SysV executable links from 2–32 C source files.
+`-fno-lto` cancels the last selected AIR mode.
+
+- Thin uses a link-wide index to project only each unit's eligible recipes.
+  Each unit emits its own ELF object. The index does not import arbitrary
+  CIR bodies. A validated, private cache API is covered by tests, but AIRcc
+  does not enable persistent cache reuse yet.
+- Full lowers units independently, namespaces private symbols, and merges
+  CIR before emitting one ELF object. It can import eligible leaf CIR
+  bodies, including bodies with global memory operations. The merger
+  rejects unsupported link semantics rather than treating every C input
+  as safe. For instance, weak resolution, opaque assembly, explicit
+  sections and some visibility interactions still require native linking.
+
+For separate compilation, the same versioned AIR CIR format can be consumed
+by either mode:
+
+```sh
+aircc -O2 -flto=full -c main.c -o main.o
+aircc -O2 -flto=thin -c step.c -o step.o
+aircc -O2 -flto=full main.o step.o -o full
+aircc -O2 -flto=thin main.o step.o -o thin
+gcc main.o step.o -o native-fallback
+```
+
+The version-1 artifact carries complete CIR for supported scalar integer
+and pointer single-block SysV functions and supported global data and
+relocations. A unit containing a non-representable function or construct
+is rejected as a whole; source-to-executable Full may handle broader
+function bodies than the on-disk format. AIRcc needs `objcopy` to append
+the non-allocatable, excluded `.air.full.cir` section. GCC and Clang can
+link the native ELF portion without AIR-specific tools; that does not
+perform AIR cross-object optimization. AIR's optimizing object path
+currently requires all direct inputs to be AIR LTO objects, not arbitrary
+ELF objects, archives, shared inputs, or foreign IR. It never silently
+uses an unrelated native fallback when explicitly asked to optimize.
+
+For GCC's GIMPLE plugin and Clang's LLVM Full/ThinLTO, see
+[linking native AIR objects with vendor LTO](c23-foreign-lto.md).
+The vendor can optimize across its own IR objects but not through AIR
+machine code, and AIR does not attempt to convert foreign IR dialects.
+
+## Remaining work
+
+- Extend the persistent CIR format to wider types and control-flow graphs.
+- Consume actual linker symbol resolution decisions before admitting archive
+  work, mixed AIR/native inputs to AIR optimization, and shared libraries.
+- Extend Thin import coverage and connect a hermetic backend cache with
+  toolchain identity, all effective options and exact module inputs.
+- Add broader project benchmarks and measure cold and warm links, object
+  size, peak memory, and resulting program runtime independently.

@@ -15,6 +15,9 @@
 
 #include "debug_flags.h"
 #include "lto_protocol.h"
+#include "thin_index.h"
+#include "native_foreign_link.h"
+#include "native_lto_elf.h"
 
 #ifndef AIRCC_LIBEXEC_REL
 #define AIRCC_LIBEXEC_REL "../libexec/air-c23"
@@ -24,6 +27,7 @@ typedef struct { char **v; size_t n, cap; } Args;
 typedef enum { C_SOURCE, C_PREPROCESSED, ASM_INPUT, ASM_CPP, ELF_INPUT, LINK_OPTION } InputKind;
 typedef struct { InputKind kind; const char *path; } Input;
 typedef enum { LINK, OBJECT, ASSEMBLY, SYNTAX, PREPROCESS, DEPENDENCIES, DUMP_CIR } Stage;
+typedef enum { LTO_OFF, LTO_BOUNDED, LTO_THIN, LTO_FULL } LtoMode;
 typedef struct {
     Args frontend, assembler_flags, dep_targets;
     Input *inputs;
@@ -31,9 +35,10 @@ typedef struct {
     const char *fe, *assembler, *linker, *runtime;
     const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi;
     Stage stage;
+    LtoMode lto;
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
     bool unroll_loops, scalar_mem2reg;
-    bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt, lto;
+    bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
 } Options;
 
@@ -214,7 +219,7 @@ static InputKind source_kind(const char *path, const char *language) {
     if (eq(suffix,".i")) return C_PREPROCESSED;
     if (eq(suffix,".s")) return ASM_INPUT;
     if (eq(suffix,".S")) return ASM_CPP;
-    if (eq(suffix,".o") || eq(suffix,".a") || eq(suffix,".so") || strstr(name,".so.")) return ELF_INPUT;
+    if (eq(suffix,".o") || eq(suffix,".bc") || eq(suffix,".a") || eq(suffix,".so") || strstr(name,".so.")) return ELF_INPUT;
     error("unsupported input type (use -x c for C)",path);
 }
 static void gnu_profile(Options *o, const char *flag) {
@@ -356,7 +361,7 @@ static void parse(Options *o, const Args *a) {
             if (s[2]=='F') o->depfile=v;
             else push(&o->dep_targets,s[2]=='Q'?make_target(v):v);
         } else if (eq(s,"-MP")) o->phony=true;
-        else if (among(s,linker_flags) || prefix(s,"-Wl,")) add_input(o,LINK_OPTION,s);
+        else if (aircc_foreign_linker_option(s) || among(s,linker_flags) || prefix(s,"-Wl,")) add_input(o,LINK_OPTION,s);
         else if (eq(s,"-L") || eq(s,"-l")) add_input(o,LINK_OPTION,cat(s,required(a,&i,s)));
         else if (prefix(s,"-L") || prefix(s,"-l")) add_input(o,LINK_OPTION,s);
         else if (eq(s,"-Xlinker")) { add_input(o,LINK_OPTION,s); add_input(o,LINK_OPTION,required(a,&i,s)); }
@@ -370,7 +375,9 @@ static void parse(Options *o, const Args *a) {
             o->unroll_loops=eq(s,"-funroll-loops");
         else if (eq(s,"-finline-small-functions") || eq(s,"-fno-inline-small-functions") || eq(s,"-fno-inline"))
             push(&o->frontend,s);
-        else if (eq(s,"-flto") || eq(s,"-fno-lto")) o->lto=eq(s,"-flto");
+        else if (eq(s,"-flto") || eq(s,"-flto=thin") || eq(s,"-flto=full") || eq(s,"-fno-lto"))
+            o->lto=eq(s,"-flto=full")?LTO_FULL:eq(s,"-flto=thin")?LTO_THIN:
+                   eq(s,"-flto")?LTO_BOUNDED:LTO_OFF;
         else if (among(s,opt_levels)) {
             o->optimize=eq(s,"-O2") || eq(s,"-O3");
             o->basic_opt=eq(s,"-O") || eq(s,"-O1");
@@ -467,13 +474,19 @@ static void run(const Options *o, const Args *cmd) {
     } else if (WIFSIGNALED(status)) exit(128+WTERMSIG(status));
     else error("unexpected subprocess state",cmd->v[0]);
 }
-static const char *prebuilt(const char *arg) {
+static const char *prebuilt(const char *arg, bool *bitcode) {
     const char *path=absolute(arg);
     FILE *f=fopen(path,"rb");
     if (!f) error("cannot read link input",path);
     unsigned char h[20];
     size_t n=fread(h,1,sizeof(h),f);
     fclose(f);
+    if (bitcode) {
+        *bitcode=aircc_bitcode_magic(h,n);
+        if (*bitcode) return path; /* the selected linker checks the IR and target */
+        if (eq(strrchr(basename_of(path),'.'),".bc"))
+            error("expected LLVM bitcode in .bc link input",path);
+    }
     if (n>=8 && (!memcmp(h,"!<arch>\n",8) || !memcmp(h,"!<thin>\n",8))) return path;
     if (n==sizeof(h) && !memcmp(h,"\177ELF\2\1",6) &&
         (h[16]==1 || h[16]==3) && !h[17] && h[18]==62 && !h[19]) return path;
@@ -532,22 +545,83 @@ static void add_deps(const Options *o, Args *args, const char *raw, const char *
     push(args,"-MT"); push(args,target);
     if (o->phony) push(args,"-MP");
 }
+static bool has_ir_objects(const Options *o) {
+    return o->lto==LTO_FULL||o->lto==LTO_THIN;
+}
 static void check_lto(const Options *o) {
-    if (o->stage!=LINK || !o->optimize || o->debug || o->dep || o->mode16 ||
+    bool fat_compile=has_ir_objects(o)&&o->stage==OBJECT;
+    if ((o->stage!=LINK&&!fat_compile) || !o->optimize || o->debug || o->dep || o->mode16 ||
         (o->x64_abi&&!eq(o->x64_abi,"-mabi=sysv")))
         error("AIR -flto requires an -O2 or -O3 x86-64 SysV executable link without -g or dependency-only modes",NULL);
     if (!eq(o->linker,"gcc") || !eq(o->assembler,"as") || o->assembler_flags.n || o->runtime)
         error("AIR -flto requires the default system assembler/linker and no custom runtime",NULL);
-    size_t units=0;
+    size_t units=0, objects=0;
+    bool library_seen=false;
     for (size_t i=0;i<o->count;++i) {
         Input in=o->inputs[i];
-        if (in.kind==C_SOURCE && !eq(in.path,"-")) { ++units; continue; }
-        if (in.kind==LINK_OPTION && (eq(in.path,"-lm") || eq(in.path,"-ldl") ||
-                                     eq(in.path,"-pthread") || eq(in.path,"-pie") || eq(in.path,"-no-pie"))) continue;
+        if (in.kind==C_SOURCE && !eq(in.path,"-")) {
+            if (o->lto==LTO_FULL && library_seen)
+                error("AIR Full LTO requires libraries after all source files",in.path);
+            ++units; continue;
+        }
+        if (!fat_compile&&has_ir_objects(o)&&in.kind==ELF_INPUT) {
+            if(o->lto==LTO_FULL&&library_seen)
+                error("AIR Full LTO requires libraries after all objects",in.path);
+            ++objects;continue;
+        }
+        if (!fat_compile&&in.kind==LINK_OPTION && (eq(in.path,"-lm") || eq(in.path,"-ldl"))) {
+            library_seen=true; continue;
+        }
+        if (!fat_compile&&in.kind==LINK_OPTION && (eq(in.path,"-pthread") || eq(in.path,"-pie") || eq(in.path,"-no-pie"))) continue;
         error("AIR -flto does not support this input or link option",in.path);
     }
-    if (units<2||units>AIR_C23_LTO_MAX_UNITS)
+    if (fat_compile) {
+        if(!units||units>AIR_C23_LTO_MAX_UNITS||eq(o->output,"-"))
+            error("AIR LTO compilation requires 1 to 32 C source files and file output",NULL);
+        return;
+    }
+    if (objects&&units) error("AIR LTO requires either all C sources or all AIR LTO objects",NULL);
+    if (objects) {
+        if(objects<2||objects>AIR_C23_LTO_MAX_UNITS)
+            error("AIR LTO requires 2 to 32 AIR LTO objects",NULL);
+    } else if (units<2||units>AIR_C23_LTO_MAX_UNITS)
         error("AIR -flto requires 2 to 32 C source files in one source-to-executable invocation",NULL);
+}
+static void full_link(const Options *o) {
+    Args flags={0},assemble={0},link={0};
+    const char *primary=NULL;
+    const char *assembly=scratch_path("full",".s"), *obj=scratch_path("full",".o");
+    push(&flags,"--air-full-executable");
+    for (size_t i=0;i<o->count;++i) {
+        Input in=o->inputs[i];
+        if(in.kind!=C_SOURCE&&in.kind!=ELF_INPUT)continue;
+        const char *path=in.path;
+        if(in.kind==ELF_INPUT) {
+            if(!primary)push(&flags,"--air-full-object-input");
+            char stem[32];snprintf(stem,sizeof(stem),"full%zu",i);
+            path=scratch_path(stem,".cirblob");
+            if(!o->dry) {
+                const char *why=air_full_elf_extract(absolute(in.path),path);
+                if(why)error(why,in.path);
+            }
+        } else if(path[0]=='-')path=absolute(path);
+        if(!primary) primary=path;
+        else push(&flags,cat("--air-full-unit=",path));
+    }
+    frontend(o,&flags,"--emit-air-asm",assembly,primary);
+    push(&assemble,o->assembler); push(&assemble,"--64");
+    push(&assemble,"-o"); push(&assemble,obj); push(&assemble,assembly);
+    run(o,&assemble);
+    push(&link,o->linker);
+    bool inserted=false;
+    for (size_t i=0;i<o->count;++i) {
+        if(o->inputs[i].kind==C_SOURCE||o->inputs[i].kind==ELF_INPUT) {
+            if(!inserted){push(&link,obj);inserted=true;}
+        } else push(&link,o->inputs[i].path);
+    }
+    push(&link,"-o");push(&link,o->output?o->output:"a.out");
+    run(o,&link);
+    free(flags.v);free(assemble.v);free(link.v);
 }
 static void compile(const Options *o) {
     if (o->lto) check_lto(o);
@@ -581,20 +655,48 @@ static void compile(const Options *o) {
         if (!tempdir) error("cannot create temporary directory",strerror(errno));
         if (atexit(cleanup)) error("cannot register temporary cleanup",NULL);
     }
+    bool fat_compile=has_ir_objects(o)&&o->stage==OBJECT;
+    if (o->lto==LTO_FULL&&!fat_compile) { full_link(o); return; }
     Args summaries={0};
-    if (o->lto) {
+    const char *thin_imports[AIR_C23_LTO_MAX_UNITS];
+    const char *thin_objects[AIR_C23_LTO_MAX_UNITS]={0};
+    if (o->lto&&!fat_compile) {
         /* Complete every donor summary before compiling consumers. Objects
            and summary files have different types and never reach the same link. */
         for (size_t i=0;i<o->count;++i) {
             Input in=o->inputs[i];
-            if (in.kind!=C_SOURCE) continue;
+            bool thin_object=o->lto==LTO_THIN&&in.kind==ELF_INPUT;
+            if (in.kind!=C_SOURCE&&!thin_object) continue;
             const char *path=in.path[0]=='-'?absolute(in.path):in.path;
             char stem[32];snprintf(stem,sizeof(stem),"tu%zu",i);
+            Args flags={0};
+            if(thin_object) {
+                const char *blob=scratch_path(stem,".cirblob");
+                if(!o->dry) {
+                    const char *why=air_full_elf_extract(absolute(in.path),blob);
+                    if(why)error(why,in.path);
+                }
+                thin_objects[summaries.n]=path=blob;
+                push(&flags,"--air-thin-object-input");
+            }
             const char *summary=scratch_path(stem,".air-lto");
             push(&summaries,summary);
-            Args flags={0};push(&flags,"--air-lto-export");
+            push(&flags,o->lto==LTO_THIN?"--air-thin-export":"--air-lto-export");
             frontend(o,&flags,"--emit-air-asm",summary,path);
             free(flags.v);
+        }
+    }
+    if (o->lto==LTO_THIN&&!fat_compile) {
+        for (size_t i=0;i<summaries.n;++i) {
+            char stem[32];snprintf(stem,sizeof(stem),"thin%zu",i);
+            thin_imports[i]=scratch_path(stem,".imports");
+        }
+        if (!o->dry) {
+            char diagnosis[512]={0};
+            unsigned counts[AIR_C23_LTO_MAX_UNITS]={0};
+            if (air_thin_plan(summaries.n,(const char *const *)summaries.v,thin_imports,
+                              counts,diagnosis,sizeof diagnosis))
+                error("AIR Thin LTO summary index failed",diagnosis[0]?diagnosis:NULL);
         }
     }
     size_t unit=0;
@@ -604,13 +706,26 @@ static void compile(const Options *o) {
     for (size_t i=0;i<o->count;++i) {
         InputKind kind=o->inputs[i].kind;
         const char *raw=o->inputs[i].path;
-        if (kind>=ELF_INPUT) {
-            if (linking) push(&link,kind==ELF_INPUT&&!o->dry?prebuilt(raw):raw);
+        bool thin_object=o->lto==LTO_THIN&&kind==ELF_INPUT;
+        if (kind>=ELF_INPUT&&!thin_object) {
+            if (linking) {
+                bool bitcode=false;
+                const char *path=kind==ELF_INPUT&&!o->dry?prebuilt(raw,&bitcode):raw;
+                /* In dry-run mode filenames need not exist. At least preserve
+                   the explicit .bc contract in the reported link command. */
+                if (kind==ELF_INPUT && o->dry && eq(strrchr(basename_of(raw),'.'),".bc"))
+                    bitcode=true;
+                /* clang interprets .bc as a compile input; hand raw modules to
+                   the linker without renaming, reordering or invoking clang -cc1. */
+                if (bitcode) push(&link,"-Xlinker");
+                push(&link,path);
+            }
             if (kind==LINK_OPTION && (eq(raw,"-nostdlib") || eq(raw,"-nodefaultlibs") || eq(raw,"-r")))
                 use_runtime=false;
             continue;
         }
-        const char *path=raw[0]=='-'&&!eq(raw,"-")?absolute(raw):raw;
+        const char *path=thin_object?thin_objects[unit]:
+            raw[0]=='-'&&!eq(raw,"-")?absolute(raw):raw;
         char stem[32];
         snprintf(stem,sizeof(stem),"tu%zu",i);
         const char *output=o->output;
@@ -621,12 +736,22 @@ static void compile(const Options *o) {
         }
         Args deps={0};
         add_deps(o,&deps,raw,output);
-        if (o->lto) {
+        const char *full_blob=NULL;
+        if(fat_compile) {
+            full_blob=scratch_path(stem,".cirblob");
+            push(&deps,cat("--air-full-save=",full_blob));
+        }
+        if (o->lto==LTO_THIN&&!fat_compile) {
+            if(thin_object)push(&deps,"--air-thin-object-input");
+            push(&deps,cat("--air-lto-own=",summaries.v[unit]));
+            push(&deps,cat("--air-lto-peer=",thin_imports[unit]));
+            ++unit;
+        } else if (o->lto==LTO_BOUNDED) {
             for (size_t j=0;j<summaries.n;++j)
                 push(&deps,cat(j==unit?"--air-lto-own=":"--air-lto-peer=",summaries.v[j]));
             ++unit;
         }
-        bool c_source=kind==C_SOURCE||kind==C_PREPROCESSED;
+        bool c_source=kind==C_SOURCE||kind==C_PREPROCESSED||thin_object;
         if(kind==C_PREPROCESSED)push(&deps,"--preprocessed-linemarkers");
         if(kind==ASM_CPP){
             push(&deps,"--assembler-cpp");
@@ -661,7 +786,18 @@ static void compile(const Options *o) {
                 push(&cmd,o->mode16?"--32":"--64"); extend(&cmd,&o->assembler_flags);
                 push(&cmd,"-o"); push(&cmd,obj); push(&cmd,as);
                 run(o,&cmd); free(cmd.v);
-                if (linking) push(&link,obj);
+                if (fat_compile) {
+                    const char *wrapped=scratch_path(stem,".fat.o");
+                    Args wrap={0};
+                    push(&wrap,"objcopy");
+                    push(&wrap,"--add-section");
+                    push(&wrap,cat(AIR_FULL_ELF_SECTION "=",full_blob));
+                    push(&wrap,"--set-section-flags");
+                    push(&wrap,AIR_FULL_ELF_SECTION "=readonly,exclude");
+                    push(&wrap,obj);push(&wrap,wrapped);
+                    run(o,&wrap);free(wrap.v);
+                    if(!o->dry)publish(wrapped,output);
+                } else if (linking) push(&link,obj);
                 else if (!o->dry) publish(obj,output);
             }
         }
@@ -670,7 +806,7 @@ static void compile(const Options *o) {
     if (linking) {
         if (link.n==1) error("no link inputs",NULL);
         if (o->runtime && use_runtime) {
-            push(&link,o->dry?o->runtime:prebuilt(o->runtime));
+            push(&link,o->dry?o->runtime:prebuilt(o->runtime,NULL));
             push(&link,"-lm");
         }
         push(&link,"-o"); push(&link,o->output?o->output:"a.out");
@@ -685,6 +821,8 @@ static void help(void) {
          "  -fsyntax-only       check syntax and types\n"
          "  --emit-cir          dump typed C IR\n"
          "  -flto               experimental cross-TU C optimization (source-to-executable)\n"
+         "  -flto=thin          experimental indexed imports (sources or AIR LTO objects)\n"
+         "  -flto=full          experimental merged CIR (sources or AIR Full LTO objects)\n"
          "  -S / -c             generate AIR assembly or a relocatable ELF object\n"
          "  -g / -g0           enable / disable native debug information\n"
          "  -mabi=sysv|ms       default C function calling convention (ELF)\n"
@@ -693,7 +831,7 @@ static void help(void) {
          "  -### / -v           show commands without / with execution\n"
          "  -I, -iquote, -isystem, -D, -U, -include, -std=, -nostdinc, -ffreestanding\n"
          "  -MD, -MMD, -MF, -MT, -MQ, -MP\n"
-         "  -L, -l, -Wl,..., -Xlinker, -shared, -static, -pthread\n"
+         "  -fuse-ld=bfd|gold|lld|mold, -L, -l, -Wl,..., -Xlinker, -shared, -static, -pthread\n"
          "  --air-fe=PATH, --air-as=PATH, --air-linker=PATH, --air-runtime=PATH\n"
          "  --air-schedule=fast|full|egraph   E-graph at -O2/-O3; full skips e-graph rewrites\n"
          "  --air-global-ssa / --no-air-global-ssa   Small leaves at -O1, guarded at -O2/-O3\n"
