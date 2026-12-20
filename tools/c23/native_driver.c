@@ -587,8 +587,21 @@ static void check_lto(const Options *o) {
     } else if (units<2||units>AIR_C23_LTO_MAX_UNITS)
         error("AIR -flto requires 2 to 32 C source files in one source-to-executable invocation",NULL);
 }
+/* Keep the assembler dispatch shared by ordinary, Thin and Full paths.
+ * A selected assembler backend must not be bypassed by an LTO mode. */
+static void assemble_native(const Options *o,InputKind kind,
+                            const char *assembly,const char *object) {
+    Args cmd={0};
+    push(&cmd,o->assembler);
+    if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))push(&cmd,"--gdwarf-5");
+    push(&cmd,o->mode16?"--32":"--64");
+    extend(&cmd,&o->assembler_flags);
+    push(&cmd,"-o");push(&cmd,object);push(&cmd,assembly);
+    run(o,&cmd);free(cmd.v);
+}
+
 static void full_link(const Options *o) {
-    Args flags={0},assemble={0},link={0};
+    Args flags={0},link={0};
     const char *primary=NULL;
     const char *assembly=scratch_path("full",".s"), *obj=scratch_path("full",".o");
     push(&flags,"--air-full-executable");
@@ -609,9 +622,7 @@ static void full_link(const Options *o) {
         else push(&flags,cat("--air-full-unit=",path));
     }
     frontend(o,&flags,"--emit-air-asm",assembly,primary);
-    push(&assemble,o->assembler); push(&assemble,"--64");
-    push(&assemble,"-o"); push(&assemble,obj); push(&assemble,assembly);
-    run(o,&assemble);
+    assemble_native(o,C_SOURCE,assembly,obj);
     push(&link,o->linker);
     bool inserted=false;
     for (size_t i=0;i<o->count;++i) {
@@ -621,7 +632,7 @@ static void full_link(const Options *o) {
     }
     push(&link,"-o");push(&link,o->output?o->output:"a.out");
     run(o,&link);
-    free(flags.v);free(assemble.v);free(link.v);
+    free(flags.v);free(link.v);
 }
 static void compile(const Options *o) {
     if (o->lto) check_lto(o);
@@ -780,12 +791,7 @@ static void compile(const Options *o) {
                 if (!o->dry) publish(as,output);
             } else {
                 const char *obj=scratch_path(stem,".o");
-                Args cmd={0};
-                push(&cmd,o->assembler);
-                if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))push(&cmd,"--gdwarf-5");
-                push(&cmd,o->mode16?"--32":"--64"); extend(&cmd,&o->assembler_flags);
-                push(&cmd,"-o"); push(&cmd,obj); push(&cmd,as);
-                run(o,&cmd); free(cmd.v);
+                assemble_native(o,kind,as,obj);
                 if (fat_compile) {
                     const char *wrapped=scratch_path(stem,".fat.o");
                     Args wrap={0};
