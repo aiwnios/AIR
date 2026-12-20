@@ -35,7 +35,7 @@ typedef struct { const char **data; size_t len,cap; } Strs;
 typedef struct {
   bool c23,c2y,gnu,assembler_cpp,quiet,no_builtin_alloca,werror,hosted,plain_char_unsigned,short_wchar,short_enums,dump_macros,no_sse,keep_comments,auto_var_zero,strict_flex_arrays;
   bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
-  bool parse_target_pragmas;
+  bool parse_target_pragmas, reject_fp_env_pragmas;
   unsigned char x64_isa; /* initial command-line target, before file-scope pragmas */
   bool long_double_64; /* AMD64 SysV binary64 long double ABI */
   bool x64_default_ms_abi; /* C declarators only, not the ELF/runtime ABI. */

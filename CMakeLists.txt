@@ -92,6 +92,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_llvm_sysv_ir COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_sysv_ir.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}" clang)
     set_tests_properties(air_c23_llvm_sysv_ir PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_llvm_sysv_fp COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_sysv_fp.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_sysv_fp PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_llvm_globals COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_globals_review.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_globals PROPERTIES SKIP_RETURN_CODE 77)

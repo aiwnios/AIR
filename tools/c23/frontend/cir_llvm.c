@@ -71,12 +71,15 @@ static bool nameok(const char *n){
   return true;
 }
 static bool power2(uint64_t a){return a&&!(a&(a-1));}
+static bool isfloat(CirType t){return t.kind==CIR_FLOAT;}
 static bool isbool(CirType t){return t.kind==CIR_INT&&(t.flags&CIR_BOOL);}
 static bool isunsigned(CirType t){return t.kind==CIR_PTR||isbool(t)||(t.flags&CIR_UNSIGNED);}
 static bool valid_type(CirType t,bool voidok){
   if(t.abi||(t.flags&~(CIR_UNSIGNED|CIR_VOLATILE|CIR_BOOL)))return false;
   if(t.kind==CIR_VOID)return voidok&&!t.flags&&!t.bits&&!t.size&&t.align<=1;
   if(t.kind==CIR_PTR)return t.bits==64&&t.size==8&&t.align==8&&!(t.flags&CIR_BOOL);
+  if(isfloat(t))return !(t.flags&(CIR_UNSIGNED|CIR_BOOL))&&
+    (t.bits==32||t.bits==64)&&t.size==t.bits/8&&t.align==t.size;
   if(t.kind!=CIR_INT||t.align!=t.size)return false;
   if(isbool(t))return t.bits==1&&t.size==1;
   return (t.bits==8||t.bits==16||t.bits==32||t.bits==64)&&t.bits==8*t.size;
@@ -126,6 +129,7 @@ static bool sameabi(CirType a,CirType b){return sametype(a,b)&&(!small_int(a)||i
 static void ty(FILE *o,CirType t){
   if(t.kind==CIR_VOID)fputs("void",o);
   else if(t.kind==CIR_PTR)fputs("ptr",o);
+  else if(isfloat(t))fputs(t.bits==32?"float":"double",o);
   else fprintf(o,"i%u",t.bits);
 }
 static const char *extension(CirType t){return !small_int(t)?"":isunsigned(t)||isbool(t)?"zeroext":"signext";}
@@ -314,24 +318,40 @@ static bool use(const Writer *w,CirId v,unsigned block,size_t pos){
 }
 static uint64_t mask(CirType t,uint64_t v){return t.bits==64?v:v&((UINT64_C(1)<<t.bits)-1);}
 static void prefix(FILE *o,CirId v){if(v)fprintf(o,"  %%v%u = ",v);else fputs("  ",o);}
-static void truth(Writer *w,CirId v,unsigned t){
-  FILE *o=w->out;CirType from=w->v[v].type;
-  fprintf(o,"  %%t%u = icmp ne ",t);ty(o,from);
-  fprintf(o," %%v%u, %s\n",v,from.kind==CIR_PTR?"null":"0");
+static void truth_value(FILE *o,CirId v,CirType from){
+  /* A NaN is true in a C conditional, and either signed zero is false. */
+  fputs(isfloat(from)?"fcmp une ":"icmp ne ",o);ty(o,from);
+  fprintf(o," %%v%u, %s\n",v,isfloat(from)?"0.0":from.kind==CIR_PTR?"null":"0");
 }
-static void cast(Writer *w,CirId id,CirType to,CirId a,CirType from){
+static void truth(Writer *w,CirId v,unsigned t){
+  fprintf(w->out,"  %%t%u = ",t);truth_value(w->out,v,w->v[v].type);
+}
+static void fp_identity(FILE *o,CirType t,char src,uint64_t idx){
+  /* Don't use fadd +0: that would change -0 and can quiet a NaN. */
+  fputs("select i1 true, ",o);ty(o,t);fprintf(o," %%%c%" PRIu64 ", ",src,idx);
+  ty(o,t);fputs(" poison\n",o);
+}
+static bool cast(Writer *w,CirId id,CirType to,CirId a,CirType from){
+  if(to.kind==CIR_VOID||from.kind==CIR_VOID||
+     (isfloat(to)&&from.kind==CIR_PTR)||(isfloat(from)&&to.kind==CIR_PTR))return false;
   FILE *o=w->out;prefix(o,id);
   if(isbool(to)&&!isbool(from)){
-    fputs("icmp ne ",o);ty(o,from);fprintf(o," %%v%u, %s\n",a,from.kind==CIR_PTR?"null":"0");return;
+    truth_value(o,a,from);return true;
   }
   if(sametype(to,from)){
-    if(to.kind==CIR_PTR)fprintf(o,"getelementptr i8, ptr %%v%u, i64 0\n",a);
+    if(isfloat(to))fp_identity(o,to,'v',a);
+    else if(to.kind==CIR_PTR)fprintf(o,"getelementptr i8, ptr %%v%u, i64 0\n",a);
     else fprintf(o,"add i%u %%v%u, 0\n",to.bits,a);
-    return;
+    return true;
   }
-  const char *op=from.kind==CIR_PTR?"ptrtoint":to.kind==CIR_PTR?"inttoptr":
+  const char *op;
+  if(isfloat(from)&&isfloat(to))op=to.bits<from.bits?"fptrunc":"fpext";
+  else if(isfloat(from))op=isunsigned(to)?"fptoui":"fptosi";
+  else if(isfloat(to))op=isunsigned(from)?"uitofp":"sitofp";
+  else op=from.kind==CIR_PTR?"ptrtoint":to.kind==CIR_PTR?"inttoptr":
     to.bits<from.bits?"trunc":isunsigned(from)?"zext":"sext";
   fprintf(o,"%s ",op);ty(o,from);fprintf(o," %%v%u to ",a);ty(o,to);fputc('\n',o);
+  return true;
 }
 static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
   FILE *o=w->out;const CirFn *f=w->f;CirType t=i->type;CirId a=i->a,c=i->b,id=i->id;
@@ -343,24 +363,31 @@ static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
       if(a||c||!id||i->imm>=f->nparams||!sameabi(t,f->params[i->imm]))break;
       prefix(o,id);
       if(t.kind==CIR_PTR)fprintf(o,"getelementptr i8, ptr %%p%" PRIu64 ", i64 0\n",i->imm);
+      else if(isfloat(t))fp_identity(o,t,'p',i->imm);
       else fprintf(o,"add i%u %%p%" PRIu64 ", 0\n",t.bits,i->imm);
       return NULL;
     case CIR_LOCAL:
       if(!a&&!c&&id&&t.kind==CIR_PTR)return NULL; /* allocated once in LLVM entry */
       break;
     case CIR_CONST:
-      if(a||c||!id)break;
+      if(a||c||!id||(t.kind!=CIR_INT&&t.kind!=CIR_PTR))break;
       prefix(o,id);
       if(t.kind==CIR_PTR)fprintf(o,"inttoptr i64 %" PRIu64 " to ptr\n",i->imm);
       else fprintf(o,"add i%u 0, %" PRIu64 "\n",t.bits,mask(t,i->imm));
       return NULL;
+    case CIR_FCONST:
+      if(a||c||!id||!isfloat(t)||i->hi||(t.bits==32&&i->imm>UINT32_MAX))break;
+      /* CIR carries the IEEE bit pattern. Avoid decimal parsing/rounding and
+         preserve negative zero and NaN bits without host FP conversion. */
+      prefix(o,id);fprintf(o,"bitcast i%u %" PRIu64 " to ",t.bits,i->imm);
+      ty(o,t);fputc('\n',o);return NULL;
     case CIR_SYMBOL:
       if(a||c||!id||t.kind!=CIR_PTR||!nameok(i->sym))break;
       prefix(o,id);fputs("getelementptr i8, ptr ",o);cir_llvm_print_symbol(o,i->sym);
       fprintf(o,", i64 %" PRIu64 "\n",i->sym_imm);return NULL;
     case CIR_CAST:
-      if(!a||c||!id)break;
-      cast(w,id,t,a,ta);return NULL;
+      if(!a||c||!id||!cast(w,id,t,a,ta))break;
+      return NULL;
     case CIR_LOAD:
       if(!a||c||!id||ta.kind!=CIR_PTR)break;
       if(isbool(t)){tmp=++w->tmp;fprintf(o,"  %%t%u = ",tmp);}
@@ -400,19 +427,26 @@ static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
       if(!a||!c||!id||!sametype(ta,tc)||t.kind!=CIR_INT)break;
       static const char *const cmp[][2]={{"eq","eq"},{"ne","ne"},{"slt","ult"},{"sle","ule"},{"sgt","ugt"},{"sge","uge"}};
       if(t.bits==1)prefix(o,id);else{tmp=++w->tmp;fprintf(o,"  %%t%u = ",tmp);}
-      fprintf(o,"icmp %s ",cmp[i->op-CIR_EQ][isunsigned(ta)]);ty(o,ta);fprintf(o," %%v%u, %%v%u\n",a,c);
+      static const char *const fcmp[]={"oeq","une","olt","ole","ogt","oge"};
+      if(isfloat(ta))fprintf(o,"fcmp %s ",fcmp[i->op-CIR_EQ]);
+      else fprintf(o,"icmp %s ",cmp[i->op-CIR_EQ][isunsigned(ta)]);
+      ty(o,ta);fprintf(o," %%v%u, %%v%u\n",a,c);
       if(tmp)fprintf(o,"  %%v%u = zext i1 %%t%u to i%u\n",id,tmp,t.bits);
       return NULL;
     }
     case CIR_NEG:case CIR_BNOT:
-      if(!a||c||!id||t.kind!=CIR_INT||!sametype(t,ta))break;
+      if(!a||c||!id||!sametype(t,ta))break;
+      if(isfloat(t)&&i->op==CIR_NEG){
+        prefix(o,id);fputs("fneg ",o);ty(o,t);fprintf(o," %%v%u\n",a);return NULL;
+      }
+      if(t.kind!=CIR_INT)break;
       if(i->op==CIR_NEG)fprintf(o,"  %%v%u = sub i%u 0, %%v%u\n",id,t.bits,a);
       else fprintf(o,"  %%v%u = xor i%u %%v%u, -1\n",id,t.bits,a);
       return NULL;
-    case CIR_ADD:op="add";goto binary;
-    case CIR_SUB:op="sub";goto binary;
-    case CIR_MUL:op="mul";goto binary;
-    case CIR_DIV:op=isunsigned(t)?"udiv":"sdiv";goto binary;
+    case CIR_ADD:op=isfloat(t)?"fadd":"add";goto binary;
+    case CIR_SUB:op=isfloat(t)?"fsub":"sub";goto binary;
+    case CIR_MUL:op=isfloat(t)?"fmul":"mul";goto binary;
+    case CIR_DIV:op=isfloat(t)?"fdiv":isunsigned(t)?"udiv":"sdiv";goto binary;
     case CIR_MOD:op=isunsigned(t)?"urem":"srem";goto binary;
     case CIR_AND:op="and";goto binary;
     case CIR_OR:op="or";goto binary;
@@ -426,8 +460,9 @@ static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
       }
       fprintf(o,"  %%v%u = %s i%u %%v%u, %%%c%u\n",id,op,t.bits,a,tmp?'t':'v',tmp?tmp:c);return NULL;
     binary:
-      if(!a||!c||!id||t.kind!=CIR_INT||!sametype(t,ta)||!sametype(ta,tc))break;
-      fprintf(o,"  %%v%u = %s i%u %%v%u, %%v%u\n",id,op,t.bits,a,c);return NULL;
+      if(!a||!c||!id||(t.kind!=CIR_INT&&(!isfloat(t)||*op!='f'))||
+         !sametype(t,ta)||!sametype(ta,tc))break;
+      prefix(o,id);fprintf(o,"%s ",op);ty(o,t);fprintf(o," %%v%u, %%v%u\n",a,c);return NULL;
     case CIR_JUMP:
       if(!a&&!c&&t.kind==CIR_VOID){fprintf(o,"  br label %%bb%u\n",i->yes);return NULL;}
       break;

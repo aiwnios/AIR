@@ -1024,6 +1024,11 @@ static Tok printable_pragma(PP *p, Tok at, Tok *v, size_t n, unsigned depth) {
 }
 
 static Tok handle_pragma(PP *p,Tok at,Tok *v,size_t n,unsigned depth) {
+  /* LLVM output uses ordinary FP instructions, not constrained intrinsics.
+     Both active #pragma and macro-expanded _Pragma enter here. */
+  if(p->opt->reject_fp_env_pragmas&&!p->testing&&n>=2&&fe_eq(v[0],"STDC")&&
+     ((fe_eq(v[1],"FENV_ACCESS")&&n>=3&&fe_eq(v[2],"ON"))||fe_eq(v[1],"FENV_ROUND")))
+    fe_error(at.loc,"LLVM emission does not support STDC floating-point environment pragmas");
   if(n==2&&fe_eq(v[0],"GCC")&&fe_eq(v[1],"system_header")){
     if(!p->primary_source)p->system_header=true;
     return printable_pragma(p,at,v,n,depth);

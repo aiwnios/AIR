@@ -556,6 +556,7 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"LLVM emission requires the default hosted x86-64 SysV backend policy");
   o.emit_pragmas=preprocess&&!dep_only&&!o.dump_macros&&!o.assembler_cpp;
   o.parse_target_pragmas=!preprocess&&!dep_only&&!o.assembler_cpp;
+  o.reject_fp_env_pragmas=emit_llvm_ir;
   FeOptions unit_options=o;
   Tokens t=fe_pp(in,fe_read(in),&o);
   if (dep) {
