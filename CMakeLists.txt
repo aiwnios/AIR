@@ -95,6 +95,8 @@ if(AIR_BUILD_TESTS)
     endforeach()
     add_test(NAME air_c23_native_lto COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_lto.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_thin_jobs COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_thin_jobs.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_native_lto_modes COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_lto_modes.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_native_lto_objects COMMAND "${Python3_EXECUTABLE}"
@@ -103,6 +105,8 @@ if(AIR_BUILD_TESTS)
     target_compile_features(air_c23_full_artifact_unit PRIVATE c_std_11)
     target_include_directories(air_c23_full_artifact_unit PRIVATE tools/c23/frontend)
     add_test(NAME air_c23_native_full_artifact_format COMMAND "$<TARGET_FILE:air_c23_full_artifact_unit>")
+    add_test(NAME air_c23_native_full_lto_cfg COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_lto_cfg.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_full_lto COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_lto.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_asm_side_sections COMMAND sh

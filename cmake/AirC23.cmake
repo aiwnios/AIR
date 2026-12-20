@@ -16,7 +16,7 @@ add_executable(airc23-fe
 target_compile_features(airc23-fe PRIVATE c_std_11)
 target_link_libraries(airc23-fe PRIVATE AIR::air m)
 file(RELATIVE_PATH AIRCC_RELDATA "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}/air-c23")
-add_executable(aircc tools/c23/native_driver.c tools/c23/thin_index.c)
+add_executable(aircc tools/c23/native_driver.c tools/c23/thin_index.c tools/c23/native_lto_elf.c)
 target_compile_features(aircc PRIVATE c_std_11)
 target_compile_definitions(aircc PRIVATE "AIRCC_LIBEXEC_REL=\"${AIRCC_RELDATA}\"")
 add_custom_target(aircc_headers

@@ -67,7 +67,13 @@ hosted Linux x86-64 SysV executable links from 2–32 C source files.
 - Thin uses a link-wide index to project only each unit's eligible recipes.
   Each unit emits its own ELF object. The index does not import arbitrary
   CIR bodies. A validated, private cache API is covered by tests, but AIRcc
-  does not enable persistent cache reuse yet.
+  does not enable persistent cache reuse yet. With `--air-thin-jobs=N`
+  (1–32, default 1), independent backend jobs can emit and assemble in
+  parallel after the serial summary/index phase. The system linker receives
+  objects in the original input order. On backend failure, AIRcc drains
+  started jobs, reports their diagnostics in input order, and does not link.
+  The setting applies only when linking with `-flto=thin`, not when creating
+  a single object or linking in Full or legacy mode.
 - Full lowers units independently, namespaces private symbols, and merges
   CIR before emitting one ELF object. It can import eligible leaf CIR
   bodies, including bodies with global memory operations. The merger
@@ -86,14 +92,23 @@ aircc -O2 -flto=thin main.o step.o -o thin
 gcc main.o step.o -o native-fallback
 ```
 
-The version-1 artifact carries complete CIR for supported scalar integer
-and pointer single-block SysV functions and supported global data and
-relocations. A unit containing a non-representable function or construct
-is rejected as a whole; source-to-executable Full may handle broader
-function bodies than the on-disk format. AIRcc needs `objcopy` to append
-the non-allocatable, excluded `.air.full.cir` section. GCC and Clang can
-link the native ELF portion without AIR-specific tools; that does not
-perform AIR cross-object optimization. AIR's optimizing object path
+The artifact carries complete CIR for supported scalar integer and pointer
+SysV functions and supported global data and relocations. Single-block
+objects still use version 1. [Version 2](c23-full-cir-v2.md) supports
+bounded direct control flow, including conditionals and loops; both versions
+can be linked together. A unit containing a non-representable function or
+construct is rejected as a whole; source-to-executable Full may handle
+broader function bodies than the on-disk format. The artifact also carries compile-time backend options, including frame
+pointers and unwind information. Thin keeps each unit's settings; Full
+preserves additive unwind/frame requirements and refuses incompatible
+non-additive settings because it emits a single object. AIRcc needs `objcopy` to append
+the non-allocatable, excluded `.air.full.cir` and `.air.full.stamp` sections.
+`sha256sum` records a checksum of the exact wrapper with the stamp zeroed;
+an optimizing AIR link verifies a private snapshot before replaying CIR.
+If a tool rewrites the object, recompile it before AIR optimization. This
+detects stale wrappers, not the authenticity of untrusted artifacts.
+GCC and Clang can link the native ELF portion without AIR-specific tools;
+that does not perform AIR cross-object optimization. AIR's optimizing object path
 currently requires all direct inputs to be AIR LTO objects, not arbitrary
 ELF objects, archives, shared inputs, or foreign IR. It never silently
 uses an unrelated native fallback when explicitly asked to optimize.
@@ -105,7 +120,7 @@ machine code, and AIR does not attempt to convert foreign IR dialects.
 
 ## Remaining work
 
-- Extend the persistent CIR format to wider types and control-flow graphs.
+- Extend the persistent CIR format to wider types, switches, and indirect control flow.
 - Consume actual linker symbol resolution decisions before admitting archive
   work, mixed AIR/native inputs to AIR optimization, and shared libraries.
 - Extend Thin import coverage and connect a hermetic backend cache with

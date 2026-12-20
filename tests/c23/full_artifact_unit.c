@@ -13,7 +13,58 @@ static bool rejects(const unsigned char *b,size_t n){
   CirFullArtifact previous={.storage=(void *)b,.module={.len=321}};
   return cir_full_artifact_read(b,n,&previous)!=NULL&&previous.module.len==321&&previous.storage==(void *)b;
 }
+static int cfg(void){
+  unsigned char b[4096],copy[4096],tmp[4096];
+  CirType i32={.kind=CIR_INT,.bits=32,.size=4,.align=4};
+  CirType p64={.kind=CIR_PTR,.bits=64,.size=8,.align=8};
+  CirInst entry[]={{.op=CIR_CONST,.type=i32,.id=8,.imm=9},
+                   {.op=CIR_LOCAL,.type=p64,.id=2,.imm=4,.hi=4},
+                   {.op=CIR_STORE,.type=i32,.a=2,.b=8},{.op=CIR_JUMP,.yes=3}};
+  CirInst join[]={{.op=CIR_RETURN,.a=1}}; /* bb3 dominates, despite physical order. */
+  CirInst head[]={{.op=CIR_LOAD,.type=i32,.id=1,.a=2},{.op=CIR_BRANCH,.a=1,.yes=4,.no=5}};
+  CirInst side[]={{.op=CIR_CONST,.type=i32,.id=4,.imm=1},{.op=CIR_STORE,.type=i32,.a=2,.b=4},
+                  {.op=CIR_BRANCH,.a=4,.yes=2,.no=3}}; /* Structural backedge. */
+  CirInst end[]={{.op=CIR_JUMP,.yes=2}};
+  CirInst dead[]={{.op=CIR_UNREACHABLE}};
+  CirBlock blocks[]={{.len=4,.inst=entry},{.len=1,.inst=join},{.len=2,.inst=head},
+                     {.len=3,.inst=side},{.len=1,.inst=end},{.len=1,.inst=dead}};
+  CirFn f={.name="cfg",.result=i32,.blocks=blocks,.len=6,.next_id=9,.lto_sig=1};
+  CirFn *funcs[]={&f};CirModule m={.fns=funcs,.len=1,.lto=true,.inline_small=true};
+  size_t n=encode(&m,b,sizeof b);CHECK(n>100&&b[8]==2&&b[9]==0);memcpy(copy,b,n);
+  for(size_t j=0;j<n;j++)CHECK(rejects(b,j));
+  memcpy(tmp,b,n);tmp[8]=1;CHECK(rejects(tmp,n)); /* Don't reinterpret v2 as old bytes. */
+  size_t meta=37+4+3+5+1+4+2+4;
+  CHECK(b[meta]==9&&b[meta+4]==6);
+  memcpy(tmp,b,n);tmp[meta+5]=1;CHECK(rejects(tmp,n)); /* >256 blocks. */
+  size_t jump=meta+8+4+26+34+18;
+  CHECK(b[jump]==28&&b[jump+18]==3);
+  memcpy(tmp,b,n);tmp[jump+18]=7;CHECK(rejects(tmp,n)); /* Out-of-range jump target. */
+  memcpy(tmp,b,n);tmp[jump+18]=0;CHECK(rejects(tmp,n));
+  memcpy(tmp,b,n);tmp[jump+18]=1;CHECK(rejects(tmp,n)); /* No backedge to prologue. */
+  size_t ret=jump+22+4;
+  CHECK(b[ret]==27&&b[ret+10]==1);
+  memcpy(tmp,b,n);tmp[ret+10]=4;CHECK(rejects(tmp,n)); /* Other predecessor skipped def. */
+  memcpy(tmp,b,n);tmp[ret+10]=3;CHECK(rejects(tmp,n)); /* No definition at all. */
+  size_t branch=ret+18+4+18;
+  CHECK(b[branch]==29&&b[branch+22]==5);
+  memcpy(tmp,b,n);tmp[branch+22]=7;CHECK(rejects(tmp,n));
+  memcpy(tmp,b,n);tmp[branch+10]=6;CHECK(rejects(tmp,n));
+  CirFullArtifact unit={0};CHECK(!cir_full_artifact_read(b,n,&unit));
+  CHECK(unit.module.fns[0]->len==6&&unit.module.fns[0]->next_id==9);
+  CHECK(encode(&unit.module,b,sizeof b)==n&&!memcmp(copy,b,n));
+  cir_full_artifact_dispose(&unit);
+  /* Validation is identical on the trusted writer and byte-level reader. */
+  FILE *bad=tmpfile();CHECK(bad);
+  join[0].a=4;CHECK(cir_full_artifact_write(bad,&m)&&ftell(bad)==0);
+  join[0].a=1;side[0].id=8;CHECK(cir_full_artifact_write(bad,&m)&&ftell(bad)==0);
+  side[0].id=4;head[0].a=1;CHECK(cir_full_artifact_write(bad,&m)&&ftell(bad)==0);
+  head[0].a=2;blocks[5].inst=end;CHECK(cir_full_artifact_write(bad,&m)&&ftell(bad)==0);
+  blocks[5].inst=dead;head[1].no=1;CHECK(cir_full_artifact_write(bad,&m)&&ftell(bad)==0);
+  fclose(bad);
+  return 0;
+}
 int main(void){
+  CHECK(!cfg());
   unsigned char b[4096],copy[4096],tmp[4096];
   CirType i32={.kind=CIR_INT,.bits=32,.size=4,.align=4};
   CirInst inst[]={{.op=CIR_CONST,.type=i32,.id=1,.imm=UINT64_C(0xa1b2c3d4)},

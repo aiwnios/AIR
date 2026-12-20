@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,6 +37,7 @@ typedef struct {
     const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi;
     Stage stage;
     LtoMode lto;
+    unsigned thin_jobs;
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
     bool unroll_loops, scalar_mem2reg;
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
@@ -75,6 +77,16 @@ static bool among(const char *s, const char *const *values) {
 static const char *env_or(const char *name, const char *fallback) {
     const char *s = getenv(name);
     return s && *s ? s : fallback;
+}
+static unsigned parse_thin_jobs(const char *s) {
+    unsigned n=0;
+    for (; *s; ++s) {
+        if (*s<'0' || *s>'9') break;
+        n=10*n+(unsigned)(*s-'0');
+        if (n>AIR_C23_LTO_MAX_UNITS) break;
+    }
+    if (*s || !n) error("--air-thin-jobs requires a count from 1 to 32",NULL);
+    return n;
 }
 static const char *slice(const char *s, size_t n) {
     char *p = malloc(n+1);
@@ -375,6 +387,7 @@ static void parse(Options *o, const Args *a) {
             o->unroll_loops=eq(s,"-funroll-loops");
         else if (eq(s,"-finline-small-functions") || eq(s,"-fno-inline-small-functions") || eq(s,"-fno-inline"))
             push(&o->frontend,s);
+        else if (prefix(s,"--air-thin-jobs=")) o->thin_jobs=parse_thin_jobs(s+sizeof("--air-thin-jobs=")-1);
         else if (eq(s,"-flto") || eq(s,"-flto=thin") || eq(s,"-flto=full") || eq(s,"-fno-lto"))
             o->lto=eq(s,"-flto=full")?LTO_FULL:eq(s,"-flto=thin")?LTO_THIN:
                    eq(s,"-flto")?LTO_BOUNDED:LTO_OFF;
@@ -600,6 +613,81 @@ static void assemble_native(const Options *o,InputKind kind,
     run(o,&cmd);free(cmd.v);
 }
 
+typedef struct {
+    Args flags;
+    const char *input, *assembly, *object, *out, *diag;
+    InputKind kind;
+    pid_t pid;
+    int status;
+} ThinJob;
+
+static void redirect_thin_log(const char *path,int dst) {
+    int fd=open(path,O_WRONLY|O_CREAT|O_EXCL,0600);
+    if (fd<0) error("cannot create ThinLTO worker log",path);
+    if (fd!=dst) {
+        if (dup2(fd,dst)<0) error("cannot redirect ThinLTO worker log",strerror(errno));
+        close(fd);
+    }
+}
+static void relay_thin_log(const char *path,FILE *dst) {
+    FILE *f=fopen(path,"rb");
+    if (!f && errno==ENOENT) return; /* worker could not initialize its log */
+    if (!f) error("cannot read ThinLTO worker log",path);
+    char buf[8192];
+    size_t n;
+    while ((n=fread(buf,1,sizeof buf,f))!=0)
+        if (fwrite(buf,1,n,dst)!=n) error("cannot replay ThinLTO worker log",path);
+    if (ferror(f)||fclose(f)||fflush(dst)) error("cannot replay ThinLTO worker log",path);
+}
+static void run_thin_jobs(const Options *o,ThinJob *jobs,size_t count) {
+    size_t started=0,active=0;
+    bool failed=false;
+    int start_error=0;
+    if (fflush(NULL)) error("cannot flush before starting ThinLTO workers",NULL);
+    while ((!failed&&started<count)||active) {
+        while (!failed&&started<count&&active<o->thin_jobs) {
+            ThinJob *job=&jobs[started];
+            pid_t pid=fork();
+            if (pid<0) { start_error=errno;failed=true;break; }
+            if (!pid) {
+                /* run() can exit on backend failure. Only the parent owns
+                 * scratch cleanup; another worker may still be using it. */
+                tempdir=NULL;
+                redirect_thin_log(job->diag,STDERR_FILENO);
+                redirect_thin_log(job->out,STDOUT_FILENO);
+                frontend(o,&job->flags,"--emit-air-asm",job->assembly,job->input);
+                assemble_native(o,job->kind,job->assembly,job->object);
+                _exit(0);
+            }
+            job->pid=pid;
+            ++started;++active;
+        }
+        if (!active) break;
+        int status;
+        pid_t pid;
+        do pid=waitpid(-1,&status,0); while (pid<0&&errno==EINTR);
+        if (pid<0) error("cannot wait for ThinLTO worker",strerror(errno));
+        for (size_t j=0;j<started;++j) if (jobs[j].pid==pid) {
+            jobs[j].pid=0;
+            jobs[j].status=WIFEXITED(status)?WEXITSTATUS(status):
+                           WIFSIGNALED(status)?128+WTERMSIG(status):1;
+            if (jobs[j].status) failed=true;
+            --active;
+            break;
+        }
+    }
+    int first_error=0;
+    /* Wait for every started worker before reading logs, deleting scratch
+     * paths or entering the final link. Report in input order. */
+    for (size_t j=0;j<started;++j) {
+        relay_thin_log(jobs[j].out,stdout);
+        relay_thin_log(jobs[j].diag,stderr);
+        if (!first_error) first_error=jobs[j].status;
+    }
+    if (first_error) exit(first_error);
+    if (start_error) error("cannot start ThinLTO worker",strerror(start_error));
+}
+
 static void full_link(const Options *o) {
     Args flags={0},link={0};
     const char *primary=NULL;
@@ -635,6 +723,8 @@ static void full_link(const Options *o) {
     free(flags.v);free(link.v);
 }
 static void compile(const Options *o) {
+    if (o->thin_jobs&&(o->lto!=LTO_THIN||o->stage!=LINK))
+        error("--air-thin-jobs requires a -flto=thin executable link",NULL);
     if (o->lto) check_lto(o);
     for (size_t j=0;j<o->assembler_flags.n;++j) if (eq(o->assembler_flags.v[j],"--version")) {
         if (o->stage!=OBJECT) error("assembler version probing requires assembly-only input with -c",NULL);
@@ -710,7 +800,9 @@ static void compile(const Options *o) {
                 error("AIR Thin LTO summary index failed",diagnosis[0]?diagnosis:NULL);
         }
     }
-    size_t unit=0;
+    ThinJob jobs[AIR_C23_LTO_MAX_UNITS]={0};
+    size_t queued=0,unit=0;
+    bool parallel=o->lto==LTO_THIN&&linking&&!o->dry&&o->thin_jobs>1;
     Args link={0};
     push(&link,o->linker);
     bool use_runtime=true;
@@ -770,6 +862,14 @@ static void compile(const Options *o) {
             if(o->march_i386)push(&deps,"--assembler-tune-i386");
             if(o->debug)push(&deps,"--assembler-source-lines");
         }
+        if (parallel) {
+            ThinJob *job=&jobs[queued++];
+            *job=(ThinJob){.flags=deps,.input=path,.kind=kind,
+                           .assembly=scratch_path(stem,".s"),.object=scratch_path(stem,".o"),
+                           .out=scratch_path(stem,".stdout"),.diag=scratch_path(stem,".stderr")};
+            push(&link,job->object);
+            continue;
+        }
         if (o->stage==SYNTAX) {
             if (!c_source) error("-fsyntax-only requires C input",NULL);
             frontend(o,&deps,"-fsyntax-only","-",path);
@@ -794,20 +894,37 @@ static void compile(const Options *o) {
                 assemble_native(o,kind,as,obj);
                 if (fat_compile) {
                     const char *wrapped=scratch_path(stem,".fat.o");
+                    const char *stamp=scratch_path(stem,".stamp");
+                    if(!o->dry) {
+                        const char *why=air_lto_elf_placeholder(stamp);
+                        if(why)error(why,raw);
+                    }
                     Args wrap={0};
                     push(&wrap,"objcopy");
                     push(&wrap,"--add-section");
                     push(&wrap,cat(AIR_FULL_ELF_SECTION "=",full_blob));
                     push(&wrap,"--set-section-flags");
                     push(&wrap,AIR_FULL_ELF_SECTION "=readonly,exclude");
+                    push(&wrap,"--add-section");
+                    push(&wrap,cat(AIR_FULL_ELF_STAMP_SECTION "=",stamp));
+                    push(&wrap,"--set-section-flags");
+                    push(&wrap,AIR_FULL_ELF_STAMP_SECTION "=readonly,exclude");
                     push(&wrap,obj);push(&wrap,wrapped);
                     run(o,&wrap);free(wrap.v);
-                    if(!o->dry)publish(wrapped,output);
+                    if(!o->dry) {
+                        const char *why=air_lto_elf_seal(wrapped);
+                        if(why)error(why,raw);
+                        publish(wrapped,output);
+                    }
                 } else if (linking) push(&link,obj);
                 else if (!o->dry) publish(obj,output);
             }
         }
         free(deps.v);
+    }
+    if (queued) {
+        run_thin_jobs(o,jobs,queued);
+        for (size_t i=0;i<queued;++i) free(jobs[i].flags.v);
     }
     if (linking) {
         if (link.n==1) error("no link inputs",NULL);
@@ -828,6 +945,7 @@ static void help(void) {
          "  --emit-cir          dump typed C IR\n"
          "  -flto               experimental cross-TU C optimization (source-to-executable)\n"
          "  -flto=thin          experimental indexed imports (sources or AIR LTO objects)\n"
+         "  --air-thin-jobs=N   ThinLTO backend workers (1 to 32; default 1)\n"
          "  -flto=full          experimental merged CIR (sources or AIR Full LTO objects)\n"
          "  -S / -c             generate AIR assembly or a relocatable ELF object\n"
          "  -g / -g0           enable / disable native debug information\n"

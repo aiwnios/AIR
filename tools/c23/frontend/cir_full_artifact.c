@@ -4,9 +4,9 @@
 /* Filename/debug attribution is intentionally not an ABI feature. The driver
  * must reject debug/instrumented builds before creating this profile. */
 enum { N_FN=4096, N_DATA=4096, N_OP=8192, N_ARG=32, N_RELOC=16384,
-       N_SYM=512, DATA_SIZE=1024*1024, N_ARENA=64*1024*1024 };
+       N_SYM=512, N_BLOCK=256, DATA_SIZE=1024*1024, N_ARENA=64*1024*1024 };
 typedef struct Slab { struct Slab *next;size_t used,cap;max_align_t pad;unsigned char data[]; } Slab;
-typedef struct { bool writing;const unsigned char *input;unsigned char *buf;size_t n,cap;
+typedef struct { bool writing;const unsigned char *input;unsigned char *buf;size_t n,cap;unsigned version;
   const char *error;Slab *slabs;size_t allocated; } IO;
 static void bad(IO *s,const char *why){if(!s->error)s->error=why;}
 static void releaseslabs(Slab *p){while(p){Slab *next=p->next;free(p);p=next;}}
@@ -45,8 +45,8 @@ static uint64_t word(IO *s,uint64_t v,unsigned w){
   uint64_t r=0;for(unsigned j=0;j<w;j++)r|=(uint64_t)p[j]<<(j*8);return r;
 }
 static size_t number(IO *s,size_t v,size_t lim){
-  if(s->writing&&v>lim){bad(s,"full CIR v1 count exceeds profile");return 0;}
-  size_t z=(size_t)word(s,v,4);if(z>lim){bad(s,"invalid full CIR v1 count");return 0;}return z;
+  if(s->writing&&v>lim){bad(s,"full CIR count exceeds profile");return 0;}
+  size_t z=(size_t)word(s,v,4);if(z>lim){bad(s,"invalid full CIR count");return 0;}return z;
 }
 static const char *symbol(IO *s,const char *name,bool optional){
   size_t n=number(s,s->writing&&name?strlen(name):0,N_SYM);if(s->error)return NULL;
@@ -82,7 +82,9 @@ static bool same(CirType a,CirType b){return a.kind==b.kind&&a.bits==b.bits&&a.s
   a.align==b.align&&a.flags==b.flags;}
 static const unsigned char ops[]={CIR_PARAM,CIR_CONST,CIR_LOCAL,CIR_SYMBOL,CIR_LOAD,CIR_STORE,CIR_CAST,
   CIR_ADD,CIR_SUB,CIR_MUL,CIR_DIV,CIR_MOD,CIR_SHL,CIR_SHR,CIR_AND,CIR_OR,CIR_XOR,CIR_NEG,CIR_BNOT,
-  CIR_EQ,CIR_NE,CIR_LT,CIR_LE,CIR_GT,CIR_GE,CIR_PTRADD,CIR_CALL,CIR_RETURN};
+  CIR_EQ,CIR_NE,CIR_LT,CIR_LE,CIR_GT,CIR_GE,CIR_PTRADD,CIR_CALL,CIR_RETURN,
+  CIR_JUMP,CIR_BRANCH,CIR_UNREACHABLE};
+enum { V1_OPS=28 };
 static bool valid_sig(unsigned sig,CirType ret,const CirType *p,size_t n){
   if(!sig)return true;
   if(n>4)return false;
@@ -93,22 +95,62 @@ static bool valid_sig(unsigned sig,CirType ret,const CirType *p,size_t n){
   }
   return !sig;
 }
-static CirInst insn(IO *s,CirInst i,const CirFn *f,const CirType *val,unsigned *next,bool last){
-  unsigned tag=0;
-  if(s->writing){
-    while(tag<sizeof ops&&ops[tag]!=i.op)tag++;
-    if(tag==sizeof ops)bad(s,"unsupported full CIR v1 opcode");
+static bool edge(CirOp op){return op==CIR_JUMP||op==CIR_BRANCH;}
+static bool exit_op(CirOp op){return edge(op)||op==CIR_RETURN||op==CIR_UNREACHABLE;}
+static void operands(IO *s,const CirInst *i,const CirFn *f,const CirType *val){
+  CirType a=val[i->a],b=val[i->b],t=i->type;bool result=i->id!=0;
+  switch(i->op){
+    case CIR_LOAD:case CIR_STORE:
+      if(!i->a||a.kind!=CIR_PTR||t.kind==CIR_VOID||
+         (i->op==CIR_LOAD?!!i->b:(!i->b||b.kind!=t.kind||b.size!=t.size)))
+        bad(s,"invalid full CIR memory operands");
+      break;
+    case CIR_RETURN:
+      if(i->b||t.kind!=CIR_VOID||!!i->a!=(f->result.kind!=CIR_VOID)||
+         (i->a&&(a.kind!=f->result.kind||a.size!=f->result.size)))
+        bad(s,"invalid full CIR return operand");
+      break;
+    case CIR_CALL:
+      for(size_t j=0;j<cir_nargs(i);j++)if(!same(cir_arg_types(i)[j],val[cir_arg(i,j)]))
+        bad(s,"invalid full CIR call argument type");
+      break;
+    case CIR_CAST:case CIR_NEG:case CIR_BNOT:
+      if(!i->a||i->b||!result||(i->op!=CIR_CAST&&(t.kind!=CIR_INT||a.kind!=CIR_INT)))
+        bad(s,"invalid full CIR unary operands");
+      break;
+    case CIR_ADD:case CIR_SUB:case CIR_MUL:case CIR_DIV:case CIR_MOD:case CIR_SHL:
+    case CIR_SHR:case CIR_AND:case CIR_OR:case CIR_XOR:case CIR_EQ:case CIR_NE:
+    case CIR_LT:case CIR_LE:case CIR_GT:case CIR_GE:case CIR_PTRADD:
+      if(!i->a||!i->b||!result||
+         (i->op==CIR_PTRADD?(t.kind!=CIR_PTR||a.kind!=CIR_PTR||b.kind!=CIR_INT):
+          (t.kind!=CIR_INT||a.kind!=b.kind||
+           (a.kind!=CIR_INT&&!(i->op>=CIR_EQ&&i->op<=CIR_GE)))))
+        bad(s,"invalid full CIR binary operands");
+      break;
+    case CIR_BRANCH:
+      if(!i->a||(a.kind!=CIR_INT&&a.kind!=CIR_PTR))bad(s,"invalid full CIR branch condition");
+      break;
+    default:break;
   }
-  tag=(unsigned)word(s,tag,1);if(tag>=sizeof ops){bad(s,"unknown full CIR v1 opcode");return i;}
+}
+static CirInst insn(IO *s,CirInst i,const CirFn *f,const CirType *val,unsigned *next,bool last){
+  unsigned tag=0,limit=s->version==1?V1_OPS:sizeof ops;
+  if(s->writing){
+    while(tag<limit&&ops[tag]!=i.op)tag++;
+    if(tag==limit)bad(s,"unsupported full CIR opcode");
+  }
+  tag=(unsigned)word(s,tag,1);if(tag>=limit){bad(s,"unknown full CIR opcode");return i;}
   i.op=ops[tag];i.loc=(SrcLoc){.path="<full-lto-object>"};i.type=type(s,i.type);
   i.id=(unsigned)number(s,i.id,N_OP);i.a=(unsigned)number(s,i.a,N_OP);i.b=(unsigned)number(s,i.b,N_OP);
   if(s->error)return i;
-  if(i.a>=*next||i.b>=*next){bad(s,"full CIR operand used before definition");return i;}
-  bool result=i.op!=CIR_STORE&&i.op!=CIR_RETURN&&i.type.kind!=CIR_VOID;
-  if((result&&i.id!=*next)||(!result&&i.id)||last!=(i.op==CIR_RETURN)){
+  unsigned previous=next?*next:f->next_id;
+  if(i.a>=previous||i.b>=previous){bad(s,"full CIR operand out of bounds");return i;}
+  bool term=exit_op(i.op),result=i.op!=CIR_STORE&&!term&&i.type.kind!=CIR_VOID;
+  if((result&&(!i.id||(next?i.id!=previous:i.id>=previous)))||
+     (!result&&i.id)||last!=term||(term&&i.type.kind!=CIR_VOID)){
     bad(s,"invalid full CIR result ID or terminator");return i;
   }
-  if(result)(*next)++;
+  if(result&&next)(*next)++;
   if(i.op!=CIR_CALL&&(i.call_flags||i.subop||i.lto_sig_hi))bad(s,"unexpected full CIR instruction flags");
   switch(i.op){
     case CIR_PARAM:
@@ -128,16 +170,6 @@ static CirInst insn(IO *s,CirInst i,const CirFn *f,const CirType *val,unsigned *
       i.sym=symbol(s,i.sym,false);i.sym_imm=word(s,i.sym_imm,8);
       if(i.type.kind!=CIR_PTR||i.a||i.b)bad(s,"invalid full CIR symbol address");
       break;
-    case CIR_LOAD:case CIR_STORE:
-      if(!i.a||val[i.a].kind!=CIR_PTR||i.type.kind==CIR_VOID||
-         (i.op==CIR_LOAD?!!i.b:(!i.b||val[i.b].kind!=i.type.kind||val[i.b].size!=i.type.size)))
-        bad(s,"invalid full CIR memory operands");
-      break;
-    case CIR_RETURN:
-      if(i.b||i.type.kind!=CIR_VOID||!!i.a!=(f->result.kind!=CIR_VOID)||
-         (i.a&&(val[i.a].kind!=f->result.kind||val[i.a].size!=f->result.size)))
-        bad(s,"invalid full CIR return operand");
-      break;
     case CIR_CALL:{
       i.sym=symbol(s,i.sym,false);
       unsigned flags=(unsigned)word(s,i.call_flags,1),sig=(unsigned)word(s,(unsigned)i.subop|(i.lto_sig_hi<<8),2);
@@ -152,30 +184,32 @@ static CirInst insn(IO *s,CirInst i,const CirFn *f,const CirType *val,unsigned *
       for(size_t j=0;j<n&&!s->error;j++){
         unsigned a=(unsigned)number(s,old?old->args[j]:0,N_OP);
         CirType t=type(s,old?old->arg_types[j]:(CirType){0});
-        if(!a||a>=*next-(result?1u:0u)||!same(t,val[a]))bad(s,"invalid full CIR call argument");
+        if(!a||a>=previous)bad(s,"invalid full CIR call argument");
         if(c&&!s->error){c->args[j]=a;c->arg_types[j]=t;}
       }
       if(!s->writing)i.call=c;
       if(!s->error&&!valid_sig(sig,i.type,cir_arg_types(&i),n))bad(s,"invalid full CIR checked call signature");
       break;
     }
-    case CIR_CAST:case CIR_NEG:case CIR_BNOT:
-      if(!i.a||i.b||!result||(i.op!=CIR_CAST&&(i.type.kind!=CIR_INT||val[i.a].kind!=CIR_INT)))
-        bad(s,"invalid full CIR unary operands");
+    case CIR_BRANCH:case CIR_JUMP:
+      i.yes=(CirId)number(s,i.yes,f->len);
+      if(i.op==CIR_BRANCH)i.no=(CirId)number(s,i.no,f->len);
+      /* Entry is the parameter-binding/prologue block, not a jump target. */
+      if(i.yes<2||(i.op==CIR_BRANCH?(i.no<2||!i.a):!!i.a)||i.b)
+        bad(s,"invalid full CIR branch target or operand");
       break;
-    default:
-      if(!i.a||!i.b||!result||
-         (i.op==CIR_PTRADD?(i.type.kind!=CIR_PTR||val[i.a].kind!=CIR_PTR||val[i.b].kind!=CIR_INT):
-          (i.type.kind!=CIR_INT||val[i.a].kind!=val[i.b].kind||
-           (val[i.a].kind!=CIR_INT&&!(i.op>=CIR_EQ&&i.op<=CIR_GE)))))
-        bad(s,"invalid full CIR binary operands");
+    case CIR_UNREACHABLE:
+      if(i.a||i.b)bad(s,"invalid full CIR unreachable operands");
       break;
+    default:break;
   }
+  if(val&&!s->error)operands(s,&i,f,val);
   return i;
 }
+#include "cir_full_cfg.inc"
 static void function(IO *s,CirFn *f){
-  if(s->writing&&(f->len!=1||f->weak||f->ms_abi||f->variadic||f->section||
-     f->gnu_setjmp||f->x64_isa||f->has_alloca))bad(s,"full CIR v1 supports single-block fixed SysV scalar functions only");
+  if(s->writing&&((s->version==1&&f->len!=1)||f->weak||f->ms_abi||f->variadic||f->section||
+     f->gnu_setjmp||f->x64_isa||f->has_alloca))bad(s,"unsupported full CIR function linkage or ABI");
   if(s->error)return;
   f->name=symbol(s,f->name,false);f->result=type(s,f->result);f->loc=(SrcLoc){.path="<full-lto-object>"};
   unsigned flags=(f->internal?1:0)|(f->retain?2:0)|(f->maybe_unused_private?4:0)|
@@ -193,6 +227,7 @@ static void function(IO *s,CirFn *f){
   if(s->error)return;
   if(!valid_sig(f->lto_sig,f->result,f->params,f->nparams)||
      (f->lto_sig&&(f->internal||f->noipa)))bad(s,"invalid full CIR function signature");
+  if(s->version==2){function_cfg(s,f);return;}
   size_t len=number(s,s->writing?f->blocks[0].len:0,N_OP);
   if(!len){bad(s,"empty full CIR function");return;}
   if(!s->writing){f->len=f->cap=1;f->blocks=take(s,1,sizeof *f->blocks);if(s->error)return;
@@ -246,9 +281,10 @@ static void module(IO *s,CirModule *m){
   if(!h||memcmp(h,magic,sizeof magic)){bad(s,"bad full CIR artifact magic");return;}
   /* Version, CPU/ELF ABI, language data model and data byte order are
    * independent fields. Never guess a target from the host or section name. */
-  unsigned version=(unsigned)word(s,1,2),cpu=(unsigned)word(s,62,2),abi=(unsigned)word(s,1,1);
+  s->version=(unsigned)word(s,s->version,2);
+  unsigned cpu=(unsigned)word(s,62,2),abi=(unsigned)word(s,1,1);
   unsigned ptr=(unsigned)word(s,8,1),lng=(unsigned)word(s,8,1),endian=(unsigned)word(s,1,1);
-  if(version!=1||cpu!=62||abi!=1||ptr!=8||lng!=8||endian!=1){bad(s,"unsupported full CIR artifact version, target or ABI");return;}
+  if((s->version!=1&&s->version!=2)||cpu!=62||abi!=1||ptr!=8||lng!=8||endian!=1){bad(s,"unsupported full CIR artifact version, target or ABI");return;}
   if(s->writing&&(m->kernel_image||m->conserve_stack||m->file_asm.len||!m->lto)){
     bad(s,"unsupported full CIR module mode or file assembly");return;
   }
@@ -318,8 +354,8 @@ static const char *bindings(const CirModule *m){
   }
   for(size_t n=0;n<m->len;n++){
     const CirFn *f=m->fns[n];
-    for(size_t j=0;j<f->blocks[0].len;j++){
-      const CirInst *i=f->blocks[0].inst+j;
+    for(size_t b=0;b<f->len;b++)for(size_t j=0;j<f->blocks[b].len;j++){
+      const CirInst *i=f->blocks[b].inst+j;
       if(i->op!=CIR_CALL||!i->call_flags)continue;
       const Def *d=getdef(defs,used,i->sym);
       if(i->call_flags==CIR_CALL_LTO_CANDIDATE&&d){why="full CIR external import names a local definition";goto done;}
@@ -338,7 +374,16 @@ done:
 }
 const char *cir_full_artifact_write(FILE *dst,const CirModule *m){
   if(!dst||!m)return "missing full CIR artifact stream or module";
-  IO io={.writing=true};CirModule view=*m;module(&io,&view);
+  IO io={.writing=true,.version=1};
+  /* Preserve the original encoder output whenever the whole module uses v1.
+   * In v2 every function uses the block-table encoding, even singleton ones. */
+  for(size_t j=0;j<m->len;j++){
+    const CirFn *f=m->fns[j];
+    if(f->len!=1||(f->blocks[0].len&&f->blocks[0].inst[f->blocks[0].len-1].op!=CIR_RETURN)){
+      io.version=2;break;
+    }
+  }
+  CirModule view=*m;module(&io,&view);
   if(!io.error)io.error=bindings(m);
   if(!io.error&&fwrite(io.buf,1,io.n,dst)!=io.n)bad(&io,"cannot write full CIR artifact");
   free(io.buf);return io.error;

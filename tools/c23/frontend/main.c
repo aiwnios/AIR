@@ -1,6 +1,7 @@
 #include "cir.h"
 #include "cir_full_lto.h"
 #include "cir_full_artifact.h"
+#include "lto_backend_options.h"
 #include "../debug_flags.h"
 #include "../lto_protocol.h"
 #include <stdlib.h>
@@ -58,19 +59,22 @@ static bool full_exec_definition(const char *name,void *opaque) {
   return true;
 }
 
-static void read_full_artifact(const char *path,CirFullArtifact *artifact) {
+static void read_full_artifact(const char *path,CirFullArtifact *artifact,CirOptions *compiled) {
   FILE *f=fopen(path,"rb");
   if(!f)fe_error((SrcLoc){0},"cannot open AIR Full LTO artifact: %s",path);
   if(fseek(f,0,SEEK_END)!=0)
     fe_error((SrcLoc){0},"cannot seek AIR Full LTO artifact: %s",path);
   long len=ftell(f);
-  if(len<=0||len>CIR_FULL_ARTIFACT_MAX||fseek(f,0,SEEK_SET)!=0)
+  if(len<=AIR_LTO_OPTION_BYTES||len>CIR_FULL_ARTIFACT_MAX+AIR_LTO_OPTION_BYTES||fseek(f,0,SEEK_SET)!=0)
     fe_error((SrcLoc){0},"invalid AIR Full LTO artifact size: %s",path);
   unsigned char *bytes=malloc((size_t)len);
   if(!bytes)fe_error((SrcLoc){0},"out of memory reading AIR Full LTO artifact");
   if(fread(bytes,1,(size_t)len,f)!=(size_t)len||fclose(f))
     fe_error((SrcLoc){0},"cannot read AIR Full LTO artifact: %s",path);
-  const char *why=cir_full_artifact_read(bytes,(size_t)len,artifact);
+  if(!air_lto_options_read(bytes,(size_t)len,compiled))
+    fe_error((SrcLoc){0},"invalid AIR Full LTO artifact backend options: %s",path);
+  const char *why=cir_full_artifact_read(bytes+AIR_LTO_OPTION_BYTES,
+                                       (size_t)len-AIR_LTO_OPTION_BYTES,artifact);
   free(bytes);
   if(why)fe_error((SrcLoc){0},"invalid AIR Full LTO artifact %s: %s",path,why);
   if(!artifact->module.lto)
@@ -487,7 +491,10 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"AIR Full LTO object transport requires default PIC and section policy");
   if(thin_object_input){
     CirFullArtifact unit={0};
-    read_full_artifact(in,&unit);
+    CirOptions compiled;
+    read_full_artifact(in,&unit,&compiled);
+    compiled.frame_pointer|=cir_options.frame_pointer;
+    compiled.async_unwind|=cir_options.async_unwind;
     if(thin_export){
       FILE *f=fe_open_output(out);
       cir_thin_export(f,&unit.module);
@@ -510,7 +517,7 @@ int main(int argc,char **argv) {
         m.fns[i]=fn;
       }
       cir_lto_import(&m,lto_own,&lto_peers);
-      finish(cir_compile_air(&m,&cir_options,out));
+      finish(cir_compile_air(&m,&compiled,out));
     }
     cir_full_artifact_dispose(&unit);
     return 0;
@@ -518,15 +525,23 @@ int main(int argc,char **argv) {
   if(full_object_input) {
     CirFullArtifact artifacts[AIR_C23_LTO_MAX_UNITS]={0};
     CirModule *modules[AIR_C23_LTO_MAX_UNITS]={0};
+    CirOptions combined={0};
     for(size_t i=0;i<=full_units.len;i++){
-      read_full_artifact(i?full_units.data[i-1]:in,&artifacts[i]);
+      const char *path=i?full_units.data[i-1]:in;
+      CirOptions compiled;
+      read_full_artifact(path,&artifacts[i],&compiled);
+      if(!i)combined=compiled;
+      else if(!air_lto_options_join(&combined,&compiled))
+        fe_error((SrcLoc){0},"conflicting AIR Full LTO artifact backend options: %s",path);
       modules[i]=&artifacts[i].module;
     }
+    combined.frame_pointer|=cir_options.frame_pointer;
+    combined.async_unwind|=cir_options.async_unwind;
     CirModule merged={0};
     const char *why=cir_full_merge(&merged,modules,1+full_units.len,
                                   full_exec_definition,NULL,NULL);
     if(why)fe_error((SrcLoc){0},"AIR Full LTO cannot merge artifacts: %s",why);
-    finish(cir_compile_air(&merged,&cir_options,out));
+    finish(cir_compile_air(&merged,&combined,out));
     for(size_t i=0;i<=full_units.len;i++)cir_full_artifact_dispose(&artifacts[i]);
     return 0;
   }
@@ -575,6 +590,8 @@ int main(int argc,char **argv) {
   if(full_save){
     cir_verify(&module);
     FILE *f=fe_open_output(full_save);
+    if(!air_lto_options_write(f,&cir_options))
+      fe_error((SrcLoc){0},"cannot write AIR LTO backend options");
     const char *failure=cir_full_artifact_write(f,&module);
     if(failure)fe_error((SrcLoc){0},"AIR Full LTO cannot write artifact: %s",failure);
     finish(f);
