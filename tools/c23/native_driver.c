@@ -19,9 +19,13 @@
 #include "thin_index.h"
 #include "native_foreign_link.h"
 #include "native_lto_elf.h"
+#include "ias/ias.h"
 
 #ifndef AIRCC_LIBEXEC_REL
 #define AIRCC_LIBEXEC_REL "../libexec/air-c23"
+#endif
+#ifndef AIR_C23_DEFAULT_INTEGRATED_AS
+#define AIR_C23_DEFAULT_INTEGRATED_AS 0
 #endif
 
 typedef struct { char **v; size_t n, cap; } Args;
@@ -39,7 +43,7 @@ typedef struct {
     LtoMode lto;
     unsigned thin_jobs;
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
-    bool unroll_loops, scalar_mem2reg, emit_llvm;
+    bool unroll_loops, scalar_mem2reg, emit_llvm, integrated_as;
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
 } Options;
@@ -295,6 +299,8 @@ static void parse(Options *o, const Args *a) {
         else if (prefix(s,"--air-linker=")) o->linker=s+13;
         else if (prefix(s,"--air-llvm-clang=")) o->llvm_clang=s+17;
         else if (prefix(s,"--air-as=")) o->assembler=s+9;
+        else if (eq(s,"-fintegrated-as") || eq(s,"-fno-integrated-as"))
+            o->integrated_as=eq(s,"-fintegrated-as");
         else if (prefix(s,"--air-runtime=")) o->runtime=s+14;
         else if (prefix(s,"--air-schedule=")) {
             o->schedule=s+15;
@@ -603,10 +609,33 @@ static void check_lto(const Options *o) {
     } else if (units<2||units>AIR_C23_LTO_MAX_UNITS)
         error("AIR -flto requires 2 to 32 C source files in one source-to-executable invocation",NULL);
 }
+static void assemble_internal(const Options *o, const char *input, const char *output,
+                              const char *source_name) {
+    if (o->verbose || o->dry)
+        fprintf(stderr, "aircc (integrated assembler): %s -> %s\n", input, output);
+    if (o->dry) return;
+    FILE *in=eq(input,"-")?stdin:fopen(input,"rb");
+    if (!in) error("cannot read assembly input",input);
+    FILE *out=fopen(output,"wb");
+    if (!out) error("cannot create assembler object",output);
+    char reason[512]={0};
+    int status=air_ias_assemble(in,out,source_name,0,reason,sizeof reason);
+    if (in!=stdin) fclose(in);
+    int flush=fclose(out);
+    if (status || flush)
+        error(status==1?"unsupported by the integrated assembler":
+              "integrated assembly failed",*reason?reason:source_name);
+}
 /* Keep the assembler dispatch shared by ordinary, Thin and Full paths.
  * A selected assembler backend must not be bypassed by an LTO mode. */
 static void assemble_native(const Options *o,InputKind kind,
                             const char *assembly,const char *object) {
+    if(o->integrated_as) {
+        if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))
+            error("integrated assembly does not generate source-level DWARF for raw assembly",assembly);
+        assemble_internal(o,assembly,object,assembly);
+        return;
+    }
     Args cmd={0};
     push(&cmd,o->assembler);
     if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))push(&cmd,"--gdwarf-5");
@@ -766,7 +795,13 @@ static void compile(const Options *o) {
     if (o->thin_jobs&&(o->lto!=LTO_THIN||o->stage!=LINK))
         error("--air-thin-jobs requires a -flto=thin executable link",NULL);
     if (o->emit_llvm) check_llvm(o);
-    else if (o->lto) check_lto(o);
+    else {
+        if (o->lto) check_lto(o);
+        if (o->integrated_as && o->mode16)
+            error("integrated assembly only supports x86-64 ELF", "-m16");
+        if (o->integrated_as && o->assembler_flags.n)
+            error("integrated assembly does not support assembler passthrough flags", NULL);
+    }
     for (size_t j=0;j<o->assembler_flags.n;++j) if (eq(o->assembler_flags.v[j],"--version")) {
         if (o->stage!=OBJECT) error("assembler version probing requires assembly-only input with -c",NULL);
         for (size_t i=0;i<o->count;++i)
@@ -789,7 +824,9 @@ static void compile(const Options *o) {
     if ((o->depfile || o->dep_targets.n || o->phony) && !o->dep)
         error("dependency options require -M, -MM, -MD or -MMD",NULL);
     if (stdin_inputs>1) error("standard input can be used only once",NULL);
-    if (setenv("AIRCC_AS",o->assembler,1)) error("cannot configure assembler",strerror(errno));
+    if (setenv("AIRCC_AS",o->assembler,1)||
+        (o->integrated_as?setenv("AIRCC_INTERNAL_AS","1",1):unsetenv("AIRCC_INTERNAL_AS")))
+        error("cannot configure assembler",strerror(errno));
     if (o->dry) tempdir="<temporary>";
     else {
         char *path=cat(env_or("TMPDIR","/tmp"),"/aircc-native-XXXXXX");
@@ -1057,7 +1094,7 @@ int main(int argc, char **argv) {
     /* The lookup convention is to print the name unchanged for absent
        files. A GNU compatibility profile must not advertise GCC plugins. */
     if (plugin_query(&a)) { puts("plugin"); return 0; }
-    Options o={0};
+    Options o={.integrated_as=AIR_C23_DEFAULT_INTEGRATED_AS!=0};
     default_tools(&o);
     if (single && (eq(single,"-print-libgcc-file-name") || eq(single,"-print-search-dirs") ||
                    prefix(single,"-print-file-name=") || prefix(single,"-print-prog-name="))) {

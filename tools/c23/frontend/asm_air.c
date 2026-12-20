@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "asm_air.h"
+#include "../ias/ias.h"
 #include <ctype.h>
 #include <elf.h>
 #include <errno.h>
@@ -798,21 +799,38 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
   /* Match the final forward .set so GAS reserves a stable disp32. */
   for(unsigned j=0;j<t->nframe;j++)fprintf(in,".set %s,-4096\n",t->frame_symbols[j]);
   fflush(in);rewind(in);
-  pid_t pid=fork();
-  if(pid==0){
-    if(dup2(fileno(in),STDIN_FILENO)<0)_exit(126);
-    close(fd);const char *as=getenv("AIRCC_AS");if(!as||!*as)as="as";
-    /* Capture the generated successor stubs as local ELF symbols only
-       for a candidate auxiliary excursion. Marker bytes are never emitted. */
-    if(t->aux.present&&!t->aux.ambiguous&&t->njumps)
-      execlp(as,as,"--64","-L","-o",path,"-",(char*)NULL);
-    else execlp(as,as,"--64","-o",path,"-",(char*)NULL);
-    _exit(127);
+  const char *internal=getenv("AIRCC_INTERNAL_AS");
+  if(internal&&!strcmp(internal,"1")){
+    int outfd=dup(fd);
+    FILE *out=outfd>=0?fdopen(outfd,"wb"):NULL;
+    if(!out){if(outfd>=0)close(outfd);fclose(in);close(fd);unlink(path);fe_error(loc,"cannot stage internal inline assembler");}
+    char reason[512]={0};
+    unsigned flags=t->aux.present&&!t->aux.ambiguous&&t->njumps?AIR_IAS_KEEP_LOCALS:0;
+    /* The isolated measurement does not contain the enclosing TU's pooled
+       literals. Preserve permitted side-section references for final
+       resolution; ordinary assembly always requires defined local names. */
+    if(plan->has_side_section) flags|=AIR_IAS_MEASURE_SIDE_DATA;
+    int status=air_ias_assemble(in,out,loc.path?loc.path:"<inline assembly>",flags,reason,sizeof reason);
+    int flush=fclose(out);
+    fclose(in);unlink(path);
+    if(status||flush){close(fd);fe_error(loc,"internal assembler rejected inline statement%s%s",*reason?": ":"",reason);}
+  }else{
+    pid_t pid=fork();
+    if(pid==0){
+      if(dup2(fileno(in),STDIN_FILENO)<0)_exit(126);
+      close(fd);const char *as=getenv("AIRCC_AS");if(!as||!*as)as="as";
+      /* Capture the generated successor stubs as local ELF symbols only
+         for a candidate auxiliary excursion. Marker bytes are never emitted. */
+      if(t->aux.present&&!t->aux.ambiguous&&t->njumps)
+        execlp(as,as,"--64","-L","-o",path,"-",(char*)NULL);
+      else execlp(as,as,"--64","-o",path,"-",(char*)NULL);
+      _exit(127);
+    }
+    int st=0;pid_t done;
+    do{done=pid<0?-1:waitpid(pid,&st,0);}while(pid>=0 && done<0 && errno==EINTR);
+    fclose(in);unlink(path);
+    if(done<0||!WIFEXITED(st)||WEXITSTATUS(st)){close(fd);fe_error(loc,"GNU assembler rejected inline statement");}
   }
-  int st=0;pid_t done;
-  do{done=pid<0?-1:waitpid(pid,&st,0);}while(pid>=0 && done<0 && errno==EINTR);
-  fclose(in);unlink(path);
-  if(done<0||!WIFEXITED(st)||WEXITSTATUS(st)){close(fd);fe_error(loc,"GNU assembler rejected inline statement");}
   FILE *f=fdopen(fd,"rb");if(!f)fe_error(loc,"cannot read assembler object");
   if(fseek(f,0,SEEK_END))fe_error(loc,"cannot seek assembler object");
   long end=ftell(f);if(end<0||end>16*1024*1024)fe_error(loc,"invalid inline asm object size");

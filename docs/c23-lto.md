@@ -95,8 +95,9 @@ gcc main.o step.o -o native-fallback
 The artifact carries complete CIR for supported scalar integer and pointer
 SysV functions and supported global data and relocations. Single-block
 objects still use version 1. [Version 2](c23-full-cir-v2.md) supports
-bounded direct control flow, including conditionals and loops; both versions
-can be linked together. A unit containing a non-representable function or
+bounded direct control flow, including conditionals and loops. Version 3
+adds fixed scalar SysV indirect calls and small aggregate copies.
+All versions can be linked together. A unit containing a non-representable function or
 construct is rejected as a whole; source-to-executable Full may handle
 broader function bodies than the on-disk format. The artifact also carries compile-time backend options, including frame
 pointers and unwind information. Thin keeps each unit's settings; Full

@@ -4,11 +4,23 @@
 /* Filename/debug attribution is intentionally not an ABI feature. The driver
  * must reject debug/instrumented builds before creating this profile. */
 enum { N_FN=4096, N_DATA=4096, N_OP=8192, N_ARG=32, N_RELOC=16384,
-       N_SYM=512, N_BLOCK=256, DATA_SIZE=1024*1024, N_ARENA=64*1024*1024 };
+       N_SYM=512, N_BLOCK=256, N_COPY=128, DATA_SIZE=1024*1024, N_ARENA=64*1024*1024 };
 typedef struct Slab { struct Slab *next;size_t used,cap;max_align_t pad;unsigned char data[]; } Slab;
 typedef struct { bool writing;const unsigned char *input;unsigned char *buf;size_t n,cap;unsigned version;
-  const char *error;Slab *slabs;size_t allocated; } IO;
-static void bad(IO *s,const char *why){if(!s->error)s->error=why;}
+  const char *error,*function;char detail[768];Slab *slabs;size_t allocated; } IO;
+static void bad(IO *s,const char *why){
+  if(s->error)return;
+  if(s->function){
+    snprintf(s->detail,sizeof s->detail,"%s in function '%s'",why,s->function);
+    s->error=s->detail;
+  }else s->error=why;
+}
+static const char *diagnostic(const IO *s){
+  /* The caller can report a contextual failure without owning heap memory. */
+  static _Thread_local char result[sizeof s->detail];
+  if(s->error!=s->detail)return s->error;
+  memcpy(result,s->detail,sizeof result);return result;
+}
 static void releaseslabs(Slab *p){while(p){Slab *next=p->next;free(p);p=next;}}
 static void *take(IO *s,size_t count,size_t width){
   if(!count||s->error)return NULL;
@@ -44,12 +56,20 @@ static uint64_t word(IO *s,uint64_t v,unsigned w){
   const unsigned char *p=span(s,tmp,w);if(!p)return 0;
   uint64_t r=0;for(unsigned j=0;j<w;j++)r|=(uint64_t)p[j]<<(j*8);return r;
 }
-static size_t number(IO *s,size_t v,size_t lim){
-  if(s->writing&&v>lim){bad(s,"full CIR count exceeds profile");return 0;}
-  size_t z=(size_t)word(s,v,4);if(z>lim){bad(s,"invalid full CIR count");return 0;}return z;
+static size_t number(IO *s,size_t v,size_t lim,const char *what){
+  size_t z=s->writing?v:(size_t)word(s,0,4);
+  if(z>lim){
+    char msg[160];snprintf(msg,sizeof msg,"full CIR %s %zu exceeds profile limit %zu",what,z,lim);
+    if(!s->function&&!s->error){
+      snprintf(s->detail,sizeof s->detail,"%s",msg);s->error=s->detail;
+    }else bad(s,msg);
+    return 0;
+  }
+  if(s->writing)word(s,z,4);
+  return z;
 }
 static const char *symbol(IO *s,const char *name,bool optional){
-  size_t n=number(s,s->writing&&name?strlen(name):0,N_SYM);if(s->error)return NULL;
+  size_t n=number(s,s->writing&&name?strlen(name):0,N_SYM,"symbol length");if(s->error)return NULL;
   if(!n){if(!optional)bad(s,"empty full CIR symbol");return NULL;}
   const unsigned char *b=span(s,name,n);if(!b)return NULL;
   for(size_t j=0;j<n;j++){
@@ -78,13 +98,30 @@ static CirType type(IO *s,CirType t){
     bad(s,"invalid or unsupported full CIR scalar type");
   return t;
 }
+/* An aggregate is admitted only as a memory-copy descriptor, not as
+ * a value, argument or result. Preserve its layout/ABI metadata even
+ * though the backend uses only its size for this operation. */
+static CirType copy_type(IO *s,CirType t){
+  if(s->writing&&(t.kind!=CIR_AGG||t.size>N_COPY||t.bits!=8*t.size||t.align>16))
+    bad(s,"unsupported full CIR aggregate copy layout");
+  t.kind=CIR_AGG;
+  t.size=(unsigned)word(s,t.size,1);t.bits=8*t.size;t.align=(unsigned)word(s,t.align,1);
+  t.flags=(uint8_t)word(s,t.flags,1);t.abi=(uint8_t)word(s,t.abi,1);
+  bool valid_abi=t.abi==CIR_ABI_SSE128?t.size==16:
+    ((t.abi&3)<=2&&(t.abi>>2)<=(t.size>8?2:0));
+  bool memory=(t.flags&CIR_BY_MEMORY)!=0;
+  if(!t.size||t.size>N_COPY||!pow2(t.align)||t.align>16||t.size%t.align||
+     (t.flags&~CIR_BY_MEMORY)||!valid_abi||(t.abi&&memory)||(!memory&&t.size>16))
+    bad(s,"invalid or unsupported full CIR aggregate copy layout");
+  return t;
+}
 static bool same(CirType a,CirType b){return a.kind==b.kind&&a.bits==b.bits&&a.size==b.size&&
   a.align==b.align&&a.flags==b.flags;}
 static const unsigned char ops[]={CIR_PARAM,CIR_CONST,CIR_LOCAL,CIR_SYMBOL,CIR_LOAD,CIR_STORE,CIR_CAST,
   CIR_ADD,CIR_SUB,CIR_MUL,CIR_DIV,CIR_MOD,CIR_SHL,CIR_SHR,CIR_AND,CIR_OR,CIR_XOR,CIR_NEG,CIR_BNOT,
   CIR_EQ,CIR_NE,CIR_LT,CIR_LE,CIR_GT,CIR_GE,CIR_PTRADD,CIR_CALL,CIR_RETURN,
-  CIR_JUMP,CIR_BRANCH,CIR_UNREACHABLE};
-enum { V1_OPS=28 };
+  CIR_JUMP,CIR_BRANCH,CIR_UNREACHABLE,CIR_COPY};
+enum { V1_OPS=28, V2_OPS=31 };
 static bool valid_sig(unsigned sig,CirType ret,const CirType *p,size_t n){
   if(!sig)return true;
   if(n>4)return false;
@@ -105,12 +142,17 @@ static void operands(IO *s,const CirInst *i,const CirFn *f,const CirType *val){
          (i->op==CIR_LOAD?!!i->b:(!i->b||b.kind!=t.kind||b.size!=t.size)))
         bad(s,"invalid full CIR memory operands");
       break;
+    case CIR_COPY:
+      if(!i->a||!i->b||a.kind!=CIR_PTR||b.kind!=CIR_PTR)
+        bad(s,"invalid full CIR aggregate copy operands");
+      break;
     case CIR_RETURN:
       if(i->b||t.kind!=CIR_VOID||!!i->a!=(f->result.kind!=CIR_VOID)||
          (i->a&&(a.kind!=f->result.kind||a.size!=f->result.size)))
         bad(s,"invalid full CIR return operand");
       break;
     case CIR_CALL:
+      if(!i->sym&&(!i->a||a.kind!=CIR_PTR))bad(s,"invalid full CIR indirect callee type");
       for(size_t j=0;j<cir_nargs(i);j++)if(!same(cir_arg_types(i)[j],val[cir_arg(i,j)]))
         bad(s,"invalid full CIR call argument type");
       break;
@@ -134,18 +176,19 @@ static void operands(IO *s,const CirInst *i,const CirFn *f,const CirType *val){
   }
 }
 static CirInst insn(IO *s,CirInst i,const CirFn *f,const CirType *val,unsigned *next,bool last){
-  unsigned tag=0,limit=s->version==1?V1_OPS:sizeof ops;
+  unsigned tag=0,limit=s->version==1?V1_OPS:s->version==2?V2_OPS:sizeof ops;
   if(s->writing){
     while(tag<limit&&ops[tag]!=i.op)tag++;
     if(tag==limit)bad(s,"unsupported full CIR opcode");
   }
   tag=(unsigned)word(s,tag,1);if(tag>=limit){bad(s,"unknown full CIR opcode");return i;}
-  i.op=ops[tag];i.loc=(SrcLoc){.path="<full-lto-object>"};i.type=type(s,i.type);
-  i.id=(unsigned)number(s,i.id,N_OP);i.a=(unsigned)number(s,i.a,N_OP);i.b=(unsigned)number(s,i.b,N_OP);
+  i.op=ops[tag];i.loc=(SrcLoc){.path="<full-lto-object>"};
+  i.type=i.op==CIR_COPY?copy_type(s,i.type):type(s,i.type);
+  i.id=(unsigned)number(s,i.id,N_OP,"result ID");i.a=(unsigned)number(s,i.a,N_OP,"operand ID");i.b=(unsigned)number(s,i.b,N_OP,"operand ID");
   if(s->error)return i;
   unsigned previous=next?*next:f->next_id;
   if(i.a>=previous||i.b>=previous){bad(s,"full CIR operand out of bounds");return i;}
-  bool term=exit_op(i.op),result=i.op!=CIR_STORE&&!term&&i.type.kind!=CIR_VOID;
+  bool term=exit_op(i.op),result=i.op!=CIR_STORE&&i.op!=CIR_COPY&&!term&&i.type.kind!=CIR_VOID;
   if((result&&(!i.id||(next?i.id!=previous:i.id>=previous)))||
      (!result&&i.id)||last!=term||(term&&i.type.kind!=CIR_VOID)){
     bad(s,"invalid full CIR result ID or terminator");return i;
@@ -171,18 +214,24 @@ static CirInst insn(IO *s,CirInst i,const CirFn *f,const CirType *val,unsigned *
       if(i.type.kind!=CIR_PTR||i.a||i.b)bad(s,"invalid full CIR symbol address");
       break;
     case CIR_CALL:{
-      i.sym=symbol(s,i.sym,false);
+      i.sym=symbol(s,i.sym,s->version>=3);
       unsigned flags=(unsigned)word(s,i.call_flags,1),sig=(unsigned)word(s,(unsigned)i.subop|(i.lto_sig_hi<<8),2);
-      if(i.a||i.b||(flags!=0&&flags!=CIR_CALL_PRIVATE_DIRECT&&flags!=CIR_CALL_LTO_CANDIDATE)||
-         !!sig!=(flags==CIR_CALL_LTO_CANDIDATE)){bad(s,"unsupported full CIR call ABI");break;}
+      if(s->error)break;
+      if(flags&CIR_CALL_VARIADIC){bad(s,"unsupported full CIR variadic call ABI");break;}
+      if(flags&CIR_CALL_MS_ABI){bad(s,"unsupported full CIR Microsoft x64 call ABI");break;}
+      if(flags&CIR_CALL_RETURNS_TWICE){bad(s,"unsupported full CIR returns-twice call");break;}
+      if(!!i.sym==!!i.a||i.b){bad(s,"invalid full CIR direct/indirect call operands");break;}
+      if((!i.sym&&(flags||sig))||
+         (flags!=0&&flags!=CIR_CALL_PRIVATE_DIRECT&&flags!=CIR_CALL_LTO_CANDIDATE)||
+         !!sig!=(flags==CIR_CALL_LTO_CANDIDATE)){bad(s,"invalid full CIR call metadata");break;}
       i.call_flags=(uint8_t)flags;i.subop=(uint8_t)sig;i.lto_sig_hi=(uint8_t)(sig>>8);
-      size_t n=number(s,s->writing?cir_nargs(&i):0,N_ARG);
+      size_t n=number(s,s->writing?cir_nargs(&i):0,N_ARG,"call argument count");
       if(s->writing&&(cir_nfixed(&i)||(n&&!cir_arg_types(&i)))){bad(s,"unsupported full CIR call argument metadata");break;}
       const CirCall *old=s->writing?i.call:NULL;CirCall *c=NULL;
       if(!s->writing&&n){c=take(s,1,sizeof *c);if(!c)return i;
         c->args=take(s,n,sizeof *c->args);c->arg_types=take(s,n,sizeof *c->arg_types);c->nargs=(unsigned)n;}
       for(size_t j=0;j<n&&!s->error;j++){
-        unsigned a=(unsigned)number(s,old?old->args[j]:0,N_OP);
+        unsigned a=(unsigned)number(s,old?old->args[j]:0,N_OP,"call argument ID");
         CirType t=type(s,old?old->arg_types[j]:(CirType){0});
         if(!a||a>=previous)bad(s,"invalid full CIR call argument");
         if(c&&!s->error){c->args[j]=a;c->arg_types[j]=t;}
@@ -192,8 +241,8 @@ static CirInst insn(IO *s,CirInst i,const CirFn *f,const CirType *val,unsigned *
       break;
     }
     case CIR_BRANCH:case CIR_JUMP:
-      i.yes=(CirId)number(s,i.yes,f->len);
-      if(i.op==CIR_BRANCH)i.no=(CirId)number(s,i.no,f->len);
+      i.yes=(CirId)number(s,i.yes,f->len,"true branch target");
+      if(i.op==CIR_BRANCH)i.no=(CirId)number(s,i.no,f->len,"false branch target");
       /* Entry is the parameter-binding/prologue block, not a jump target. */
       if(i.yes<2||(i.op==CIR_BRANCH?(i.no<2||!i.a):!!i.a)||i.b)
         bad(s,"invalid full CIR branch target or operand");
@@ -211,13 +260,13 @@ static void function(IO *s,CirFn *f){
   if(s->writing&&((s->version==1&&f->len!=1)||f->weak||f->ms_abi||f->variadic||f->section||
      f->gnu_setjmp||f->x64_isa||f->has_alloca))bad(s,"unsupported full CIR function linkage or ABI");
   if(s->error)return;
-  f->name=symbol(s,f->name,false);f->result=type(s,f->result);f->loc=(SrcLoc){.path="<full-lto-object>"};
+  f->name=symbol(s,f->name,false);s->function=f->name;f->result=type(s,f->result);f->loc=(SrcLoc){.path="<full-lto-object>"};
   unsigned flags=(f->internal?1:0)|(f->retain?2:0)|(f->maybe_unused_private?4:0)|
     (f->private_unplaced?8:0)|(f->noipa?16:0);
   flags=(unsigned)word(s,flags,1);if(flags&~31u)bad(s,"unknown full CIR function flags");
   f->internal=flags&1;f->retain=flags&2;f->maybe_unused_private=flags&4;f->private_unplaced=flags&8;f->noipa=flags&16;
-  f->alignment=(unsigned)number(s,f->alignment,4096);if(f->alignment&&!pow2(f->alignment))bad(s,"invalid full CIR function alignment");
-  f->lto_sig=(uint16_t)word(s,f->lto_sig,2);f->nparams=number(s,f->nparams,N_ARG);
+  f->alignment=(unsigned)number(s,f->alignment,4096,"function alignment");if(f->alignment&&!pow2(f->alignment))bad(s,"invalid full CIR function alignment");
+  f->lto_sig=(uint16_t)word(s,f->lto_sig,2);f->nparams=number(s,f->nparams,N_ARG,"parameter count");
   if(!s->writing)f->params=take(s,f->nparams,sizeof *f->params);
   for(size_t p=0;p<f->nparams&&!s->error;p++){
     CirType t=type(s,s->writing?f->params[p]:(CirType){0});
@@ -227,8 +276,8 @@ static void function(IO *s,CirFn *f){
   if(s->error)return;
   if(!valid_sig(f->lto_sig,f->result,f->params,f->nparams)||
      (f->lto_sig&&(f->internal||f->noipa)))bad(s,"invalid full CIR function signature");
-  if(s->version==2){function_cfg(s,f);return;}
-  size_t len=number(s,s->writing?f->blocks[0].len:0,N_OP);
+  if(s->version>=2){function_cfg(s,f);return;}
+  size_t len=number(s,s->writing?f->blocks[0].len:0,N_OP,"instruction count");
   if(!len){bad(s,"empty full CIR function");return;}
   if(!s->writing){f->len=f->cap=1;f->blocks=take(s,1,sizeof *f->blocks);if(s->error)return;
     f->blocks->len=f->blocks->cap=len;f->blocks->inst=take(s,len,sizeof *f->blocks->inst);}
@@ -248,7 +297,7 @@ static void function(IO *s,CirFn *f){
 }
 static void data(IO *s,CirData *d){
   if(s->writing&&(d->weak||d->tls||d->section)){bad(s,"unsupported full CIR data linkage");return;}
-  d->name=symbol(s,d->name,false);d->size=number(s,d->size,DATA_SIZE);d->align=number(s,d->align,4096);
+  d->name=symbol(s,d->name,false);d->size=number(s,d->size,DATA_SIZE,"data object size");d->align=number(s,d->align,4096,"data alignment");
   if(!pow2(d->align))bad(s,"invalid full CIR data alignment");
   unsigned fl=(d->internal?1:0)|(d->readonly?2:0)|(d->retain?4:0)|(d->bytes?8:0);
   fl=(unsigned)word(s,fl,1);if(fl&~15u)bad(s,"unknown full CIR data flags");
@@ -260,12 +309,12 @@ static void data(IO *s,CirData *d){
       if(!s->error){if(d->size)memcpy(image,p,d->size);d->bytes=image;}
     }
   }
-  d->nrelocs=number(s,d->nrelocs,N_RELOC);CirReloc *rel=NULL;
+  d->nrelocs=number(s,d->nrelocs,N_RELOC,"relocation count");CirReloc *rel=NULL;
   if(!s->writing)d->relocs=rel=take(s,d->nrelocs,sizeof *rel);
   size_t end=0;
   for(size_t j=0;j<d->nrelocs&&!s->error;j++){
     CirReloc r=s->writing?d->relocs[j]:(CirReloc){0};
-    r.offset=number(s,r.offset,d->size);r.width=(unsigned)word(s,r.width,1);
+    r.offset=number(s,r.offset,d->size,"relocation offset");r.width=(unsigned)word(s,r.width,1);
     if(!pow2(r.width)||r.width>8||r.offset<end||r.width>d->size-r.offset){bad(s,"invalid full CIR relocation range");break;}
     end=r.offset+r.width;r.symbol=symbol(s,r.symbol,false);r.subtract=symbol(s,r.subtract,true);
     /* Preserve signed values without converting an out-of-range unsigned
@@ -284,7 +333,7 @@ static void module(IO *s,CirModule *m){
   s->version=(unsigned)word(s,s->version,2);
   unsigned cpu=(unsigned)word(s,62,2),abi=(unsigned)word(s,1,1);
   unsigned ptr=(unsigned)word(s,8,1),lng=(unsigned)word(s,8,1),endian=(unsigned)word(s,1,1);
-  if((s->version!=1&&s->version!=2)||cpu!=62||abi!=1||ptr!=8||lng!=8||endian!=1){bad(s,"unsupported full CIR artifact version, target or ABI");return;}
+  if((s->version<1||s->version>3)||cpu!=62||abi!=1||ptr!=8||lng!=8||endian!=1){bad(s,"unsupported full CIR artifact version, target or ABI");return;}
   if(s->writing&&(m->kernel_image||m->conserve_stack||m->file_asm.len||!m->lto)){
     bad(s,"unsupported full CIR module mode or file assembly");return;
   }
@@ -296,8 +345,8 @@ static void module(IO *s,CirModule *m){
   unsigned bo=(unsigned)word(s,m->constant_byte_order==CIR_BYTES_LITTLE?1:m->constant_byte_order==CIR_BYTES_UNKNOWN?0:255,1);
   if(bo>1)bad(s,"unsupported full CIR constant byte order");
   m->constant_byte_order=bo?CIR_BYTES_LITTLE:CIR_BYTES_UNKNOWN;
-  m->len=number(s,m->len,N_FN);m->ndata=number(s,m->ndata,N_DATA);
-  m->nlinks=number(s,m->nlinks,N_DATA);m->nvisibility=number(s,m->nvisibility,N_DATA);
+  m->len=number(s,m->len,N_FN,"function count");m->ndata=number(s,m->ndata,N_DATA,"data object count");
+  m->nlinks=number(s,m->nlinks,N_DATA,"alias count");m->nvisibility=number(s,m->nvisibility,N_DATA,"visibility count");
   if(!s->writing){
     m->cap=m->len;m->fns=take(s,m->len,sizeof *m->fns);
     m->datacap=m->ndata;m->data=take(s,m->ndata,sizeof *m->data);
@@ -305,7 +354,8 @@ static void module(IO *s,CirModule *m){
     m->visibilitycap=m->nvisibility;m->visibility=take(s,m->nvisibility,sizeof *m->visibility);
   }
   for(size_t j=0;j<m->len&&!s->error;j++){
-    CirFn f=s->writing?*m->fns[j]:(CirFn){0};function(s,&f);
+    CirFn f=s->writing?*m->fns[j]:(CirFn){0};
+    s->function=f.name;function(s,&f);s->function=NULL;
     if(!s->writing&&!s->error){m->fns[j]=take(s,1,sizeof f);if(!s->error)*m->fns[j]=f;}
   }
   size_t total_data=0;
@@ -375,25 +425,29 @@ done:
 const char *cir_full_artifact_write(FILE *dst,const CirModule *m){
   if(!dst||!m)return "missing full CIR artifact stream or module";
   IO io={.writing=true,.version=1};
-  /* Preserve the original encoder output whenever the whole module uses v1.
-   * In v2 every function uses the block-table encoding, even singleton ones. */
-  for(size_t j=0;j<m->len;j++){
+  /* Use the oldest version sufficient for the whole module. In v2+ every
+   * function uses the block-table encoding, even singleton ones. */
+  for(size_t j=0;j<m->len&&io.version<3;j++){
     const CirFn *f=m->fns[j];
-    if(f->len!=1||(f->blocks[0].len&&f->blocks[0].inst[f->blocks[0].len-1].op!=CIR_RETURN)){
-      io.version=2;break;
-    }
+    if(f->len!=1||(f->blocks[0].len&&f->blocks[0].inst[f->blocks[0].len-1].op!=CIR_RETURN))
+      io.version=2;
+    for(size_t b=0;b<f->len&&io.version<3;b++)
+      for(size_t k=0;k<f->blocks[b].len;k++){
+        const CirInst *i=f->blocks[b].inst+k;
+        if(i->op==CIR_COPY||(i->op==CIR_CALL&&!i->sym&&i->a)){io.version=3;break;}
+      }
   }
   CirModule view=*m;module(&io,&view);
   if(!io.error)io.error=bindings(m);
   if(!io.error&&fwrite(io.buf,1,io.n,dst)!=io.n)bad(&io,"cannot write full CIR artifact");
-  free(io.buf);return io.error;
+  free(io.buf);return diagnostic(&io);
 }
 const char *cir_full_artifact_read(const void *src,size_t bytes,CirFullArtifact *out){
   if(!src||!out||bytes>CIR_FULL_ARTIFACT_MAX)return "missing or oversized full CIR artifact";
   IO io={.input=src,.cap=bytes};CirFullArtifact tmp={0};module(&io,&tmp.module);
   if(io.n!=bytes)bad(&io,"trailing bytes in full CIR artifact");
   if(!io.error)io.error=bindings(&tmp.module);
-  if(io.error){releaseslabs(io.slabs);return io.error;}
+  if(io.error){releaseslabs(io.slabs);return diagnostic(&io);}
   tmp.storage=io.slabs;*out=tmp;return NULL;
 }
 void cir_full_artifact_dispose(CirFullArtifact *unit){

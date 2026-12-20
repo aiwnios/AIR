@@ -43,10 +43,19 @@ jobs:
           ld.lld --version
           ctest --test-dir build-aircc -R '^air_c23_llvm_multilink$' \
             --output-on-failure --no-tests=error --output-junit aircc-llvm-lto.xml
+      - name: Verify native CIR v3 and integrated assembler routing
+        env:
+          AIR_REQUIRE_IAS_LTO: '1'
+          AIR_REQUIRE_IAS_TRACE: '1'
+        run: |
+          ctest --test-dir build-aircc -R '^air_c23_ias_lto_routes$' \
+            --output-on-failure --no-tests=error --output-junit aircc-ias-lto.xml
+          ctest --test-dir build-aircc -R '^air_c23_ias_llvm_bypass$' \
+            --output-on-failure --no-tests=error --output-junit aircc-ias-llvm.xml
       - name: Run C23 and ABI tests
         run: |
           mkdir -p aircc-ci-receipts
-          ctest --test-dir build-aircc -R '^air_c23_' -E '^air_c23_llvm_multilink$' --parallel 2 \
+          ctest --test-dir build-aircc -R '^air_c23_' -E '^air_c23_(llvm_multilink|ias_lto_routes|ias_llvm_bypass)$' --parallel 2 \
             --output-on-failure --no-tests=error --output-junit aircc-ctest.xml
           python3 tests/c23/test_abi_diff_stress.py --cc "$PWD/build-aircc/aircc" \
             | tee aircc-ci-receipts/abi.log
@@ -71,6 +80,8 @@ jobs:
           path: |
             build-aircc/aircc-ctest.xml
             build-aircc/aircc-llvm-lto.xml
+            build-aircc/aircc-ias-lto.xml
+            build-aircc/aircc-ias-llvm.xml
             aircc-ci-receipts/abi.log
             aircc-ci-receipts/bootstrap/report.json
             aircc-ci-receipts/bootstrap/*.log

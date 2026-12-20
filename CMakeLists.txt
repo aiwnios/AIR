@@ -95,6 +95,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_llvm_multilink COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_multilink.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_multilink PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
+    add_test(NAME air_c23_ias_llvm_bypass COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/ias/llvm_bypass.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_ias_llvm_bypass PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     add_test(NAME air_c23_llvm_local_alignment COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_local_alignment.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_local_alignment PROPERTIES SKIP_RETURN_CODE 77)
@@ -137,6 +140,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_full_artifact_format COMMAND "$<TARGET_FILE:air_c23_full_artifact_unit>")
     add_test(NAME air_c23_native_full_lto_cfg COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_lto_cfg.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_ias_lto_routes COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_lto_cfg.py" "$<TARGET_FILE:aircc>"
+      "${CMAKE_C_COMPILER}" --integrated-as)
     add_test(NAME air_c23_native_full_lto COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_lto.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_asm_side_sections COMMAND sh

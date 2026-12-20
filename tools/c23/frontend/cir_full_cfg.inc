@@ -75,13 +75,13 @@ done:
   free(defs);free(types);
 }
 static void function_cfg(IO *s,CirFn *f){
-  f->next_id=(unsigned)number(s,f->next_id,N_OP+1);
-  f->len=number(s,f->len,N_BLOCK);
+  f->next_id=(unsigned)number(s,f->next_id,N_OP+1,"next value ID");
+  f->len=number(s,f->len,N_BLOCK,"block count");
   if(!f->len||!f->next_id){bad(s,"empty full CIR CFG");return;}
   if(!s->writing){f->cap=f->len;f->blocks=take(s,f->len,sizeof *f->blocks);}
   size_t total=0,frame=0;
   for(size_t b=0;b<f->len&&!s->error;b++){
-    CirBlock *blk=f->blocks+b;size_t len=number(s,blk->len,N_OP-total);
+    CirBlock *blk=f->blocks+b;size_t len=number(s,blk->len,N_OP-total,"block instruction count");
     if(!len){bad(s,"empty full CIR CFG block");return;}
     total+=len;
     if(!s->writing){blk->len=blk->cap=len;blk->inst=take(s,len,sizeof *blk->inst);}

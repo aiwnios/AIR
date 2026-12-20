@@ -160,7 +160,11 @@ def wrapper(conf_path, args):
         gnu_ld = False
         assembly_products = set()
         assembled_inputs = set()
+        internal_inputs = set()
+        internal_driver = False
+        external_assembler = False
         for fn in prefix.parent.glob(prefix.name + ".*"):
+            this_process_internal = False
             for ln in fn.read_text(errors="replace").splitlines():
                 if not ln.startswith(("execve(", "execveat(")):
                     if ln.startswith(("open(", "openat(", "openat2(", "creat(")):
@@ -172,6 +176,8 @@ def wrapper(conf_path, args):
                             bad.append("unreadable file trace: " + ln[:160])
                             continue
                         touched = ast.literal_eval(path_match[1])
+                        if this_process_internal and "O_RDONLY" in ln:
+                            internal_inputs.add(touched)
                         if llvm_path(touched):
                             bad.append("opened LLVM intermediate/tool: " + touched)
                     continue
@@ -192,20 +198,31 @@ def wrapper(conf_path, args):
                         link_driver = True
                 if re.search(r"(^|-)ld(\.bfd|\.gold)?$", Path(exe).name):
                     gnu_ld = True
+                this_process_internal = False
                 if Path(exe).name == "aircc":
                     driver_paths.add(exe)
+                    mode = [flag for flag in av[1:] if flag in
+                            ("-fintegrated-as", "-fno-integrated-as")]
+                    this_process_internal = bool(mode and mode[-1] == "-fintegrated-as")
+                    internal_driver |= this_process_internal
                 if Path(exe).name == "airc23-fe":
                     frontend_paths.add(exe)
                     if "--emit-air-asm" in av and "-o" in av:
                         assembly_products.add(av[av.index("-o") + 1])
                 if assembler(Path(exe).name):
                     assembled_inputs.update(av[1:])
+                    external_assembler = True
                 if forbidden(exe, av[1:]):
                     bad.append(exe + " " + shlex.join(av[1:]))
         r["native_frontends"] = {p: digest(p) for p in frontend_paths}
         r["air_driver_programs"] = {p: digest(p) for p in driver_paths}
         r["direct_air_assembly"] = sorted(assembly_products)
-        r["assembled_air_outputs"] = sorted(assembly_products & assembled_inputs)
+        if internal_driver and external_assembler:
+            bad.append("external assembler executed in integrated-assembler mode")
+        r["assembler_mode"] = "integrated" if internal_driver else "external"
+        r["assembled_air_outputs"] = sorted(
+            assembly_products & (internal_inputs if internal_driver else assembled_inputs)
+        )
         # Distinguish "the driver ran" from "the independent frontend and the
         # AIR machine-code emitter handled this translation unit". Headers and
         # globals-only units may yield objects with no executable sections.
@@ -218,7 +235,7 @@ def wrapper(conf_path, args):
             if generating and not assembly_products:
                 bad.append("no direct airc23-fe --emit-air-asm -o assembly output")
             if generating and "-S" not in args and not r["assembled_air_outputs"]:
-                bad.append("no GNU as consumption of the direct AIR assembly")
+                bad.append("no assembler consumption of the direct AIR assembly")
             if (
                 "-c" in args
                 and "-o" in args

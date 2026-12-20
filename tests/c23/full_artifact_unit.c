@@ -63,7 +63,82 @@ static int cfg(void){
   fclose(bad);
   return 0;
 }
+static int callback(void){
+  unsigned char b[4096],copy[4096],tmp[4096];
+  CirType i32={.kind=CIR_INT,.bits=32,.size=4,.align=4};
+  CirType p64={.kind=CIR_PTR,.bits=64,.size=8,.align=8};
+  CirId args[]={2};CirCall c={.args=args,.arg_types=&i32,.nargs=1};
+  CirInst i[]={{.op=CIR_PARAM,.type=p64,.id=1},
+               {.op=CIR_PARAM,.type=i32,.id=2,.imm=1},
+               {.op=CIR_CALL,.type=i32,.id=3,.a=1,.call=&c},
+               {.op=CIR_RETURN,.a=3}};
+  CirType params[]={p64,i32};CirBlock blk={.len=4,.inst=i};
+  CirFn f={.name="call",.result=i32,.nparams=2,.params=params,.blocks=&blk,.len=1,.next_id=4};
+  CirFn *funcs[]={&f};CirModule m={.fns=funcs,.len=1,.lto=true,.inline_small=true};
+  size_t n=encode(&m,b,sizeof b);CHECK(n>130&&b[8]==3&&b[9]==0);memcpy(copy,b,n);
+  for(size_t j=0;j<n;j++)CHECK(rejects(b,j));
+  memcpy(tmp,b,n);tmp[8]=2;CHECK(rejects(tmp,n)); /* Empty symbol remains invalid in v2. */
+  size_t start=37+4+4+5+1+4+2+4+10+4+4+4+2*22;
+  CHECK(b[start]==26&&b[start+10]==1&&b[start+18]==0);
+  memcpy(tmp,b,n);tmp[start+10]=2;CHECK(rejects(tmp,n)); /* Callee must be a pointer. */
+  memcpy(tmp,b,n);tmp[start+10]=3;CHECK(rejects(tmp,n)); /* Result can't be its own callee. */
+  memcpy(tmp,b,n);tmp[start+10]=0;CHECK(rejects(tmp,n)); /* No target of any kind. */
+  memcpy(tmp,b,n);tmp[start+22]=CIR_CALL_LTO_CANDIDATE;CHECK(rejects(tmp,n));
+  CirFullArtifact unit={0};CHECK(!cir_full_artifact_read(b,n,&unit));
+  const CirInst *call=unit.module.fns[0]->blocks[0].inst+2;
+  CHECK(call->op==CIR_CALL&&!call->sym&&call->a==1&&cir_arg(call,0)==2);
+  CHECK(encode(&unit.module,b,sizeof b)==n&&!memcmp(copy,b,n));cir_full_artifact_dispose(&unit);
+  FILE *bad=tmpfile();CHECK(bad);
+  i[2].a=2;const char *why=cir_full_artifact_write(bad,&m);
+  CHECK(why&&strstr(why,"indirect callee type in function 'call'")&&ftell(bad)==0);
+  fclose(bad);
+  return 0;
+}
+static int aggregate_copy(void){
+  unsigned char b[4096],copy[4096],tmp[4096];
+  CirType i32={.kind=CIR_INT,.bits=32,.size=4,.align=4};
+  CirType p64={.kind=CIR_PTR,.bits=64,.size=8,.align=8};
+  CirType aggregate={.kind=CIR_AGG,.bits=32,.size=4,.align=2,.abi=1};
+  CirInst i[]={{.op=CIR_PARAM,.type=p64,.id=1},
+               {.op=CIR_PARAM,.type=p64,.id=2,.imm=1},
+               {.op=CIR_CONST,.type=i32,.id=3,.imm=1},
+               {.op=CIR_COPY,.type=aggregate,.a=1,.b=2},
+               {.op=CIR_RETURN}};
+  CirType params[]={p64,p64};CirBlock blk={.len=5,.inst=i};
+  CirFn f={.name="copy",.nparams=2,.params=params,.blocks=&blk,.len=1,.next_id=4};
+  CirFn *funcs[]={&f};CirModule m={.fns=funcs,.len=1,.lto=true,.inline_small=true};
+  size_t n=encode(&m,b,sizeof b);CHECK(n>130&&b[8]==3&&b[9]==0);memcpy(copy,b,n);
+  for(size_t j=0;j<n;j++)CHECK(rejects(b,j));
+  memcpy(tmp,b,n);tmp[8]=2;CHECK(rejects(tmp,n)); /* Copy has no v2 tag. */
+  size_t start=37+4+4+5+1+4+2+4+10+4+4+4+2*22+26;
+  CHECK(b[start]==31&&b[start+1]==4&&b[start+2]==2&&b[start+4]==1);
+  memcpy(tmp,b,n);tmp[start+1]=0;CHECK(rejects(tmp,n));
+  memcpy(tmp,b,n);tmp[start+1]=129;CHECK(rejects(tmp,n));
+  memcpy(tmp,b,n);tmp[start+1]=3;CHECK(rejects(tmp,n)); /* Size must match alignment. */
+  memcpy(tmp,b,n);tmp[start+2]=3;CHECK(rejects(tmp,n)); /* Non-power-of-two. */
+  memcpy(tmp,b,n);tmp[start+2]=32;CHECK(rejects(tmp,n));
+  memcpy(tmp,b,n);tmp[start+3]=CIR_VOLATILE;CHECK(rejects(tmp,n));
+  memcpy(tmp,b,n);tmp[start+3]=CIR_BY_MEMORY;CHECK(rejects(tmp,n)); /* Contradictory register ABI. */
+  memcpy(tmp,b,n);tmp[start+4]=CIR_ABI_X87;CHECK(rejects(tmp,n));
+  memcpy(tmp,b,n);tmp[start+5]=3;CHECK(rejects(tmp,n)); /* No result ID. */
+  memcpy(tmp,b,n);tmp[start+9]=0;CHECK(rejects(tmp,n)); /* Destination is required. */
+  memcpy(tmp,b,n);tmp[start+13]=3;CHECK(rejects(tmp,n)); /* Source must be a pointer. */
+  memcpy(tmp,b,n);tmp[start+13]=4;CHECK(rejects(tmp,n)); /* Source must exist. */
+  CirFullArtifact unit={0};CHECK(!cir_full_artifact_read(b,n,&unit));
+  const CirInst *op=unit.module.fns[0]->blocks[0].inst+3;
+  CHECK(op->op==CIR_COPY&&!op->id&&op->type.kind==CIR_AGG&&op->type.bits==32);
+  CHECK(op->a==1&&op->b==2&&op->type.size==4&&op->type.align==2&&op->type.abi==1);
+  CHECK(encode(&unit.module,b,sizeof b)==n&&!memcmp(copy,b,n));cir_full_artifact_dispose(&unit);
+  FILE *bad=tmpfile();CHECK(bad);
+  i[3].a=3;const char *why=cir_full_artifact_write(bad,&m);
+  CHECK(why&&strstr(why,"aggregate copy operands in function 'copy'")&&ftell(bad)==0);
+  i[3].a=1;i[3].type.size=129;CHECK(cir_full_artifact_write(bad,&m)&&ftell(bad)==0);
+  fclose(bad);
+  return 0;
+}
 int main(void){
+  CHECK(!aggregate_copy());
+  CHECK(!callback());
   CHECK(!cfg());
   unsigned char b[4096],copy[4096],tmp[4096];
   CirType i32={.kind=CIR_INT,.bits=32,.size=4,.align=4};
