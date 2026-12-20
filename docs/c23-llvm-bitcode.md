@@ -1,0 +1,36 @@
+# Experimental LLVM output from AIRcc
+
+Ordinary AIRcc compilation still uses the AIR native backend. To opt in to
+LLVM output, first use AIRcc's normal hosted C frontend and then emit LLVM
+text or bitcode:
+
+```sh
+aircc -O2 -S -emit-llvm air_source.c -o air_source.ll
+aircc -O2 -c -emit-llvm -flto=thin air_source.c -o air_source.bc
+clang -O2 -c -flto=thin clang_source.c -o clang_source.o
+clang -O2 -flto=thin -fuse-ld=lld air_source.bc clang_source.o -o app
+```
+
+With `-S`, AIRcc outputs the LLVM IR directly. With `-c`, AIRcc invokes
+Clang on the generated LLVM IR, not on the original C source. The wrapper
+defaults to `clang` on PATH; use `--air-llvm-clang=PATH` or `AIRCC_CLANG` to
+choose a matching LLVM installation. `-flto=thin` writes an LLVM ThinLTO
+summary; `-flto=full` or plain `-flto` uses LLVM Full LTO. Omit LTO flags to
+write ordinary LLVM bitcode. Use a linker and plugin that support the same
+LLVM bitcode version.
+
+LLVM LTO can inline across these AIRcc- and Clang-generated files because
+it receives LLVM IR for both callers and callees. That is different from
+linking an ordinary AIR native object or an AIR CIR fat object: a vendor
+linker still only sees machine code from those AIR objects.
+
+This first output profile targets hosted Linux x86-64 System V and supports
+a subset of integer and pointer CIR, scalar functions and direct calls,
+basic control flow, fixed-prototype scalar callbacks, and supported ELF globals. Unsupported operations and
+ABI contracts are rejected; there is no fallback to compiling C with
+Clang. In particular, do not expect aggregate and floating-point call ABIs,
+variadic calls, TLS, inline assembly, debug information,
+Microsoft ABI calls, or non-default native backend options here.
+
+AIR's own CIR Thin/Full modes and LLVM's bitcode modes are separate formats.
+See [AIRcc LTO](c23-lto.md) and [mixed native and vendor LTO linking](c23-foreign-lto.md).

@@ -13,6 +13,7 @@ add_executable(airc23-fe
   "${AIRC23_SRC}/cir.c" "${AIRC23_SRC}/cir_data.c" "${AIRC23_SRC}/cir_lto.c" "${AIRC23_SRC}/cir_full_lto.c" "${AIRC23_SRC}/cir_full_artifact.c"
   "${AIRC23_SRC}/static_image.c" "${AIRC23_SRC}/emit_cir.c"
   "${AIRC23_SRC}/cir_x87.c" "${AIRC23_SRC}/cir_air.c" "${AIRC23_SRC}/asm_air.c" "${AIRC23_SRC}/asm_registers.c")
+target_sources(airc23-fe PRIVATE "${AIRC23_SRC}/cir_llvm.c" "${AIRC23_SRC}/cir_llvm_globals.c")
 target_compile_features(airc23-fe PRIVATE c_std_11)
 target_link_libraries(airc23-fe PRIVATE AIR::air m)
 file(RELATIVE_PATH AIRCC_RELDATA "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}/air-c23")

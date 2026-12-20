@@ -33,13 +33,13 @@ typedef struct {
     Args frontend, assembler_flags, dep_targets;
     Input *inputs;
     size_t count, capacity;
-    const char *fe, *assembler, *linker, *runtime;
+    const char *fe, *assembler, *linker, *runtime, *llvm_clang, *llvm_opt;
     const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi;
     Stage stage;
     LtoMode lto;
     unsigned thin_jobs;
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
-    bool unroll_loops, scalar_mem2reg;
+    bool unroll_loops, scalar_mem2reg, emit_llvm;
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
 } Options;
@@ -293,6 +293,7 @@ static void parse(Options *o, const Args *a) {
         if (end || eq(s,"-") || s[0]!='-') { add_input(o,source_kind(s,language),s); continue; }
         if (prefix(s,"--air-fe=")) o->fe=s+9;
         else if (prefix(s,"--air-linker=")) o->linker=s+13;
+        else if (prefix(s,"--air-llvm-clang=")) o->llvm_clang=s+17;
         else if (prefix(s,"--air-as=")) o->assembler=s+9;
         else if (prefix(s,"--air-runtime=")) o->runtime=s+14;
         else if (prefix(s,"--air-schedule=")) {
@@ -317,7 +318,7 @@ static void parse(Options *o, const Args *a) {
             if (i+1==a->n) error("missing argument to option",s);
             ++i;
         } else if (eq(s,"--emit-cir")) o->cir=true;
-        else if (eq(s,"-emit-llvm")) error("LLVM IR is not supported; use --emit-cir",NULL);
+        else if (eq(s,"-emit-llvm")) o->emit_llvm=true;
         else if (eq(s,"-###")) o->dry=true;
         else if (eq(s,"-v")) o->verbose=true;
         else if (prefix(s,"-o") && !prefix(s,"-object") && !prefix(s,"-opt"))
@@ -392,6 +393,7 @@ static void parse(Options *o, const Args *a) {
             o->lto=eq(s,"-flto=full")?LTO_FULL:eq(s,"-flto=thin")?LTO_THIN:
                    eq(s,"-flto")?LTO_BOUNDED:LTO_OFF;
         else if (among(s,opt_levels)) {
+            o->llvm_opt=s;
             o->optimize=eq(s,"-O2") || eq(s,"-O3");
             o->basic_opt=eq(s,"-O") || eq(s,"-O1");
             push(&o->frontend,s);
@@ -413,7 +415,8 @@ static void parse(Options *o, const Args *a) {
     }
     if (exceptions) error("exception handling is unsupported", "-fexceptions");
     air_c23_warn_debug_options("aircc",ignored_debug);
-    if (!*o->fe || !*o->assembler || !*o->linker || (o->runtime && !*o->runtime))
+    if (!*o->fe || !*o->assembler || !*o->linker || !*o->llvm_clang ||
+        (o->runtime && !*o->runtime))
         error("empty tool or runtime path",NULL);
     if (eq(o->dep,"-M") || eq(o->dep,"-MM")) o->stage=DEPENDENCIES;
     if (o->cir) {
@@ -722,10 +725,48 @@ static void full_link(const Options *o) {
     run(o,&link);
     free(flags.v);free(link.v);
 }
+static void check_llvm(const Options *o) {
+    if (o->stage!=ASSEMBLY && o->stage!=OBJECT)
+        error("-emit-llvm requires -S (LLVM IR) or -c (LLVM bitcode)",NULL);
+    if (o->stage==ASSEMBLY&&o->lto)
+        error("LLVM LTO needs bitcode output (-emit-llvm -c), not textual -S output",NULL);
+    if (o->dep||o->debug||o->frame||o->mode16||o->assembler_flags.n||
+        o->runtime||(o->x64_abi&&!eq(o->x64_abi,"-mabi=sysv")))
+        error("LLVM emission requires hosted x86-64 SysV C without native backend options",NULL);
+    for(size_t i=0;i<o->count;++i)
+        if(o->inputs[i].kind!=C_SOURCE&&o->inputs[i].kind!=C_PREPROCESSED)
+            error("LLVM emission requires C input",o->inputs[i].path);
+}
+static void emit_llvm_units(const Options *o) {
+    for(size_t i=0;i<o->count;++i) {
+        const Input in=o->inputs[i];const char *raw=in.path;
+        const char *source=raw[0]=='-'&&!eq(raw,"-")?absolute(raw):raw;
+        char stem[32];snprintf(stem,sizeof(stem),"llvm%zu",i);
+        const char *ir=scratch_path(stem,".ll");
+        const char *output=o->output?o->output:
+            artifact(raw,o->stage==ASSEMBLY?".ll":".bc");
+        Args fe_flags={0};
+        if(in.kind==C_PREPROCESSED)push(&fe_flags,"--preprocessed-linemarkers");
+        frontend(o,&fe_flags,"--emit-llvm-ir",ir,source);
+        free(fe_flags.v);
+        if(o->stage==ASSEMBLY){if(!o->dry)publish(ir,output);continue;}
+        const char *bc=scratch_path(stem,".bc");
+        Args cmd={0};
+        push(&cmd,o->llvm_clang);push(&cmd,"--target=x86_64-unknown-linux-gnu");
+        push(&cmd,o->llvm_opt?o->llvm_opt:"-O0");
+        push(&cmd,"-x");push(&cmd,"ir");
+        push(&cmd,"-c");push(&cmd,"-emit-llvm");
+        if(o->lto)push(&cmd,o->lto==LTO_THIN?"-flto=thin":"-flto=full");
+        push(&cmd,ir);push(&cmd,"-o");push(&cmd,bc);
+        run(o,&cmd);free(cmd.v);
+        if(!o->dry)publish(bc,output);
+    }
+}
 static void compile(const Options *o) {
     if (o->thin_jobs&&(o->lto!=LTO_THIN||o->stage!=LINK))
         error("--air-thin-jobs requires a -flto=thin executable link",NULL);
-    if (o->lto) check_lto(o);
+    if (o->emit_llvm) check_llvm(o);
+    else if (o->lto) check_lto(o);
     for (size_t j=0;j<o->assembler_flags.n;++j) if (eq(o->assembler_flags.v[j],"--version")) {
         if (o->stage!=OBJECT) error("assembler version probing requires assembly-only input with -c",NULL);
         for (size_t i=0;i<o->count;++i)
@@ -756,6 +797,7 @@ static void compile(const Options *o) {
         if (!tempdir) error("cannot create temporary directory",strerror(errno));
         if (atexit(cleanup)) error("cannot register temporary cleanup",NULL);
     }
+    if(o->emit_llvm){emit_llvm_units(o);return;}
     bool fat_compile=has_ir_objects(o)&&o->stage==OBJECT;
     if (o->lto==LTO_FULL&&!fat_compile) { full_link(o); return; }
     Args summaries={0};
@@ -943,6 +985,8 @@ static void help(void) {
          "  -E / -M / -MM       preprocess or emit Make dependencies\n"
          "  -fsyntax-only       check syntax and types\n"
          "  --emit-cir          dump typed C IR\n"
+         "  -emit-llvm -S       write AIR-generated LLVM IR (experimental)\n"
+         "  -emit-llvm -c       write LLVM bitcode via Clang (LTO mode optional)\n"
          "  -flto               experimental cross-TU C optimization (source-to-executable)\n"
          "  -flto=thin          experimental indexed imports (sources or AIR LTO objects)\n"
          "  --air-thin-jobs=N   ThinLTO backend workers (1 to 32; default 1)\n"
@@ -984,6 +1028,7 @@ static void default_tools(Options *o) {
         if (setenv("AIRC23_INCLUDE",include_path,1)) error("cannot configure bundled headers",strerror(errno));
     o->fe=env_or("AIRC23_FE",access(frontend_path,X_OK)?"airc23-fe":frontend_path);
     o->assembler=env_or("AIRCC_AS","as");
+    o->llvm_clang=env_or("AIRCC_CLANG","clang");
     o->linker=env_or("AIRCC_LINKER","gcc");
     o->runtime=env_or("AIRCC_RUNTIME",NULL);
 }

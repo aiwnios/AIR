@@ -199,6 +199,8 @@ typedef struct {
   CirVisibility *visibility;
   size_t nvisibility, visibilitycap;
   Strs file_asm; /* source-authored GNU assembler blocks in lexical order */
+  const char *llvm_source_name; /* original translation unit name, LLVM output only */
+  Strs llvm_external_objects; /* named external non-TLS object declarations, LLVM output only */
   bool prune_orphan_statics;
   bool optimize_switches;
   bool inline_small; /* bounded same-TU static C helpers */

@@ -80,6 +80,12 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_driver COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/native_driver_test.py" "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    add_test(NAME air_c23_native_emit_llvm COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_emit_llvm.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_native_emit_llvm PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_llvm_sysv_ir COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_sysv_ir.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}" clang)
+    set_tests_properties(air_c23_llvm_sysv_ir PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(air_c23_thin_cache_test tests/c23/thin_cache_cli.c tools/c23/thin_cache.c)
     add_test(NAME air_c23_thin_cache COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/thin_cache.py" "$<TARGET_FILE:air_c23_thin_cache_test>"

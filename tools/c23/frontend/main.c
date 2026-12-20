@@ -1,4 +1,5 @@
 #include "cir.h"
+#include "cir_llvm.h"
 #include "cir_full_lto.h"
 #include "cir_full_artifact.h"
 #include "lto_backend_options.h"
@@ -88,7 +89,7 @@ int main(int argc,char **argv) {
   Strs lto_peers={0}, full_units={0};
   bool full_executable=false,full_object_input=false,thin_object_input=false;
   const char *full_save=NULL;
-  bool lto_export=false,thin_export=false;
+  bool lto_export=false,thin_export=false,emit_llvm_ir=false;
   bool end=false,preprocess=false,syntax=false,dep=false,dep_only=false,no_system=false,phony=false;
   bool standard_dirs=true,is_signed_char=true,asm_source_lines=false,no_line_markers=false;
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
@@ -250,6 +251,7 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-fno-inline-small-functions")||!strcmp(a,"-fno-inline")) inline_small=0;
     else if (!strcmp(a,"--prune-orphan-statics")) prune_orphan_statics=true;
     else if (!strcmp(a,"--emit-cir")) dump_cir=true;
+    else if (!strcmp(a,"--emit-llvm-ir")) emit_llvm_ir=true;
     else if (!strcmp(a,"--emit-air-asm")) dump_cir=false;
     else if (!strcmp(a,"--air-full-executable")) full_executable=true;
     else if (!strcmp(a,"--air-full-object-input")) full_object_input=true;
@@ -545,6 +547,13 @@ int main(int argc,char **argv) {
     for(size_t i=0;i<=full_units.len;i++)cir_full_artifact_dispose(&artifacts[i]);
     return 0;
   }
+  if(emit_llvm_ir&&(lto||full_executable||full_save||dep||preprocess||syntax||
+       dump_cir||debug||kernel||o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted||
+       o.long_double_64||!pic||pic_level||no_red_zone||cir_options.frame_pointer||
+       cir_options.no_sse||cir_options.no_x87||cir_options.skip_rax_setup||
+       cir_options.async_unwind||cir_options.function_sections||cir_options.data_sections||
+       cir_options.fn_align_log2))
+    fe_error((SrcLoc){0},"LLVM emission requires the default hosted x86-64 SysV backend policy");
   o.emit_pragmas=preprocess&&!dep_only&&!o.dump_macros&&!o.assembler_cpp;
   o.parse_target_pragmas=!preprocess&&!dep_only&&!o.assembler_cpp;
   FeOptions unit_options=o;
@@ -586,7 +595,26 @@ int main(int argc,char **argv) {
      already returned. Do not infer this from overridable source macros. */
   if(opt_tier>=2&&!kernel&&!debug)module.constant_byte_order=CIR_BYTES_LITTLE;
   CirModule initial=module;
+  if(emit_llvm_ir) {
+    module.llvm_source_name=o.diagnostic_main_file?o.diagnostic_main_file:in;
+    for(Var *v=program;v;v=v->next){
+      if(v->kind==V_OBJECT&&!v->defined&&!v->internal&&!v->tls&&v->name)
+        fe_strpush(&module.llvm_external_objects,v->asm_name?v->asm_name:v->name);
+      if(v->attrs&&(v->attrs->used||v->attrs->retain||
+         (v->kind==V_FUNCTION&&(v->attrs->always_inline||v->attrs->noinline||
+          v->attrs->noipa_at.path||v->attrs->returns_twice))))
+        fe_error(v->loc,"LLVM emission does not support this symbol attribute: %s",
+                 v->name?v->name:"<anonymous>");
+    }
+  }
   fe_lower_cir(&module,program);
+  if(emit_llvm_ir){
+    cir_verify(&module);
+    FILE *f=fe_open_output(out);
+    const char *why=cir_emit_llvm(f,&module);
+    if(why)fe_error((SrcLoc){0},"LLVM emission: %s",why);
+    finish(f);return 0;
+  }
   if(full_save){
     cir_verify(&module);
     FILE *f=fe_open_output(full_save);

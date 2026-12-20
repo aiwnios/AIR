@@ -41,3 +41,6 @@ The `air_c23_foreign_lto_{gcc,full,thin}` tests verify direct and archive links
 with either driver as owner. In addition to executing a callback through AIR
 and checking stack and floating-point arguments, they compare disassembly
 against a native-only control for the cross-vendor-TU call.
+
+To allow LLVM LTO across AIRcc and Clang modules rather than linking AIR
+as opaque machine code, see [opt-in LLVM emission](c23-llvm-bitcode.md).
