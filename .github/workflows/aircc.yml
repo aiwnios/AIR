@@ -33,7 +33,9 @@ jobs:
           clang --version
           cmake -S . -B build-aircc -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DAIR_BUILD_C23=ON -DAIR_BUILD_TESTS=ON
-          cmake --build build-aircc --parallel 2 --target aircc air_c23_asm_register_effects_test air_c23_pp_probe
+          cmake --build build-aircc --parallel 2 --target \
+            aircc air_c23_asm_register_effects_test air_c23_pp_probe \
+            air_c23_thin_cache_test air_c23_thin_index_test air_c23_full_artifact_unit
       - name: Verify LLVM Thin and Full LTO across translation units
         env:
           AIR_REQUIRE_LLVM_LTO: '1'
