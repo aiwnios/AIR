@@ -1,5 +1,6 @@
-/* Final placement proof: compile only the authored assembly and AIR's own
-   native bytes with GNU as, then compare the actual span offsets in ELF. */
+/* Final placement proof: assemble only the authored assembly and AIR's
+   own native bytes, then compare the actual span offsets in ELF. */
+#include "../ias/ias.h"
 #include <elf.h>
 #include <errno.h>
 #include <sys/types.h>
@@ -27,18 +28,31 @@ static void verify_placement_stream(const char *text,size_t n,const PlacementMar
   if(fwrite(text,1,n,input)!=n||fflush(input)||fseek(input,0,SEEK_SET)){
     fclose(input);close(fd);unlink(path);fe_error(at,"cannot stage final inline asm verification");
   }
-  pid_t pid=fork();
-  if(!pid){
-    if(dup2(fileno(input),STDIN_FILENO)<0)_exit(126);
-    close(fd);
-    const char *as=getenv("AIRCC_AS");if(!as||!*as)as="as";
-    execlp(as,as,"--64","-L","-o",path,"-",(char*)NULL);_exit(127);
-  }
-  int status=0;pid_t done;
-  do{done=pid<0?-1:waitpid(pid,&status,0);}while(pid>=0&&done<0&&errno==EINTR);
-  fclose(input);unlink(path);
-  if(done<0||!WIFEXITED(status)||WEXITSTATUS(status)){
-    close(fd);fe_error(at,"GNU assembler rejected finalized inline asm placement");
+  const char *internal=getenv("AIRCC_INTERNAL_AS");
+  if(internal&&!strcmp(internal,"1")){
+    int outfd=dup(fd);
+    FILE *out=outfd>=0?fdopen(outfd,"wb"):NULL;
+    if(!out){if(outfd>=0)close(outfd);fclose(input);close(fd);unlink(path);fe_error(at,"cannot stage internal inline asm placement proof");}
+    char reason[512]={0};
+    int status=air_ias_assemble(input,out,at.path?at.path:"<inline assembly>",
+                                AIR_IAS_KEEP_LOCALS,reason,sizeof reason);
+    int flush=fclose(out);
+    fclose(input);unlink(path);
+    if(status||flush){close(fd);fe_error(at,"internal assembler rejected finalized inline asm placement%s%s",*reason?": ":"",reason);}
+  }else{
+    pid_t pid=fork();
+    if(!pid){
+      if(dup2(fileno(input),STDIN_FILENO)<0)_exit(126);
+      close(fd);
+      const char *as=getenv("AIRCC_AS");if(!as||!*as)as="as";
+      execlp(as,as,"--64","-L","-o",path,"-",(char*)NULL);_exit(127);
+    }
+    int status=0;pid_t done;
+    do{done=pid<0?-1:waitpid(pid,&status,0);}while(pid>=0&&done<0&&errno==EINTR);
+    fclose(input);unlink(path);
+    if(done<0||!WIFEXITED(status)||WEXITSTATUS(status)){
+      close(fd);fe_error(at,"GNU assembler rejected finalized inline asm placement");
+    }
   }
   FILE *object=fdopen(fd,"rb");
   if(!object||fseek(object,0,SEEK_END))fe_error(at,"cannot read inline asm placement object");
