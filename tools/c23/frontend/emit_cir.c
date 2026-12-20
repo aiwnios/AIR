@@ -268,6 +268,7 @@ static CV ccall(CL *c,const Expr *e){
      c->f->section&&cinline_forward_plan(e,&inl))))return cinline_lower(c,e,&inl);
   CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=e->loc};
   if(ft->vararg||!ft->prototype)i.call_flags|=CIR_CALL_VARIADIC;
+  if(c->m->llvm_source_name&&!ft->prototype)i.call_flags|=CIR_CALL_NO_PROTOTYPE;
   if(ft->ms_abi)i.call_flags|=CIR_CALL_MS_ABI;
   const Var *lexical_owner=NULL;
   size_t nfixed=0;

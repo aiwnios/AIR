@@ -73,6 +73,7 @@ enum {
   CIR_CALL_MS_ABI         = 4,
   CIR_CALL_PRIVATE_DIRECT = 8,
   CIR_CALL_LTO_CANDIDATE  = 16,
+  CIR_CALL_NO_PROTOTYPE   = 32, /* LLVM validation: not a C23 (...) prototype */
 };
 
 /* Call operands are kept out of CirInst so the common instruction record stays
@@ -196,6 +197,7 @@ typedef struct {
   CirType result;
   const CirType *params;
   size_t nparams;
+  bool variadic;
 } CirLLVMPrototype;
 typedef enum { CIR_BYTES_UNKNOWN, CIR_BYTES_LITTLE, CIR_BYTES_BIG } CirByteOrder;
 typedef struct {

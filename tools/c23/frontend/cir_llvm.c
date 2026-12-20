@@ -92,8 +92,8 @@ static int proto_order(const void *p,const void *q){
 }
 static const char *prototype_types(CirLLVMPrototype *p,const Var *v){
   const Type *t=v->type;
-  if(!t||t->kind!=TY_FN||!t->prototype||t->old_style)return "requires a fixed C function prototype";
-  if(t->vararg)return "has a variadic function prototype";
+  if(!t||t->kind!=TY_FN||!t->prototype||t->old_style)return "requires a C function prototype";
+  p->variadic=t->vararg;
   if(t->ms_abi||v->x64_isa||v->lexical_owner)return "has an unsupported calling convention or target ABI";
   if(v->link_alias||(v->attrs&&(v->attrs->alias||v->attrs->weak||v->attrs->returns_twice)))
     return "has unsupported weak, alias or returns-twice linkage";
@@ -162,13 +162,28 @@ static Symbol *find(Symbol *names,size_t n,const char *name){
   for(size_t j=0;j<n;j++)if(!strcmp(names[j].name,name))return names+j;
   return NULL;
 }
+/* C lowering has already performed the default argument promotions. Do
+ * not guess or silently reclassify aggregates, extended FP, or unpromoted
+ * narrow values in the unnamed tail. Named arguments keep their C ABI. */
+static bool va_scalar(CirType t){
+  return valid_type(t,false)&&(t.kind==CIR_PTR||
+         (t.kind==CIR_INT&&(t.bits==32||t.bits==64))||
+         (t.kind==CIR_FLOAT&&t.bits==64));
+}
+static size_t call_fixed(const CirInst *i){return cir_variadic(i)?cir_nfixed(i):cir_nargs(i);}
 static const char *check_call(const CirFn *f,const CirInst *i){
-  if((i->sym?(!nameok(i->sym)||i->a||i->call_flags&~CIR_CALL_PRIVATE_DIRECT):
-              (!i->a||i->call_flags))||i->b||!valid_type(i->type,true))
+  if(i->call_flags&CIR_CALL_NO_PROTOTYPE)return fail(f,"LLVM calls require a C function prototype");
+  unsigned allowed=CIR_CALL_VARIADIC|(i->sym?CIR_CALL_PRIVATE_DIRECT:0);
+  if((i->call_flags&~allowed)||(i->sym?(!nameok(i->sym)||i->a):!i->a)||
+     i->b||!valid_type(i->type,true))
     return fail(f,"unsupported LLVM call ABI");
-  size_t n=cir_nargs(i);const CirType *pt=cir_arg_types(i);
-  if(n>ARGS||(n&&(!pt||!cir_args(i)))||cir_nfixed(i))return fail(f,"unsupported call argument table");
-  for(size_t j=0;j<n;j++)if(!valid_type(pt[j],false))return fail(f,"unsupported call argument type");
+  size_t n=cir_nargs(i),fixed=call_fixed(i);const CirType *pt=cir_arg_types(i);
+  if(n>ARGS||fixed>n||(n&&(!pt||!cir_args(i)))||(!cir_variadic(i)&&cir_nfixed(i)))
+    return fail(f,"unsupported call argument table");
+  for(size_t j=0;j<n;++j){
+    if(j>=fixed&&!va_scalar(pt[j]))return fail(f,"unsupported promoted LLVM variadic argument type");
+    if(j<fixed&&!valid_type(pt[j],false))return fail(f,"unsupported call argument type");
+  }
   return NULL;
 }
 static bool same_signature(CirType a,const CirType *ap,size_t an,
@@ -178,20 +193,26 @@ static bool same_signature(CirType a,const CirType *ap,size_t an,
   return true;
 }
 static bool matches(const Symbol *s,const CirInst *i){
-  CirType result;const CirType *params;size_t n;
-  if(s->def){result=s->def->result;params=s->def->params;n=s->def->nparams;}
-  else if(s->prototype){result=s->prototype->result;params=s->prototype->params;n=s->prototype->nparams;}
-  else {result=s->decl->type;params=cir_arg_types(s->decl);n=cir_nargs(s->decl);}
-  return same_signature(result,params,n,i->type,cir_arg_types(i),cir_nargs(i));
+  CirType result;const CirType *params;size_t n;bool variadic;
+  if(s->def){
+    result=s->def->result;params=s->def->params;n=s->def->nparams;variadic=s->def->variadic;
+  }else if(s->prototype){
+    result=s->prototype->result;params=s->prototype->params;n=s->prototype->nparams;variadic=s->prototype->variadic;
+  }else{
+    result=s->decl->type;params=cir_arg_types(s->decl);n=call_fixed(s->decl);variadic=cir_variadic(s->decl);
+  }
+  return variadic==cir_variadic(i)&&same_signature(result,params,n,i->type,cir_arg_types(i),call_fixed(i));
 }
 static const char *check_prototype(const CirModule *m,const CirLLVMPrototype *p,const CirFn *f,const Symbol *s){
   const CirLLVMPrototype *end=m->llvm_prototypes+m->llvm_nprototypes;
   for(const CirLLVMPrototype *q=p;q<end&&!strcmp(q->name,p->name);q++){
     if(q->unsupported)return fail(f,"external function '%s' %s",p->name,q->unsupported);
-    if(q!=p&&!same_signature(p->result,p->params,p->nparams,q->result,q->params,q->nparams))
+    if(q!=p&&(p->variadic!=q->variadic||
+       !same_signature(p->result,p->params,p->nparams,q->result,q->params,q->nparams)))
       return fail(f,"inconsistent C prototypes for '%s'",p->name);
   }
-  if(s&&s->def&&(!same_signature(p->result,p->params,p->nparams,s->def->result,s->def->params,s->def->nparams)||s->def->internal))
+  if(s&&s->def&&(p->variadic!=s->def->variadic||s->def->internal||
+     !same_signature(p->result,p->params,p->nparams,s->def->result,s->def->params,s->def->nparams)))
     return fail(f,"inconsistent function definition for '%s'",p->name);
   return NULL;
 }
@@ -411,6 +432,13 @@ static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
       }
       if(!i->sym&&ta.kind!=CIR_PTR)return fail(f,"indirect callee must be a pointer");
       prefix(o,id);fputs("call ",o);result_ty(o,t);fputc(' ',o);
+      if(cir_variadic(i)){
+        /* The IR call-site function type is significant, even for an
+         * indirect call through an opaque ptr: x86-64 uses AL for SSE args. */
+        fputc('(',o);
+        for(size_t j=0;j<cir_nfixed(i);j++){ty(o,p[j]);fputs(", ",o);}
+        fputs("...) ",o);
+      }
       if(i->sym)cir_llvm_print_symbol(o,i->sym);else fprintf(o,"%%v%u",a);
       fputc('(',o);
       for(size_t j=0;j<n;j++){
@@ -546,9 +574,11 @@ const char *cir_emit_llvm(FILE *o,const CirModule *m){
     const Symbol *s=ns+j;if(s->def)continue;
     const CirLLVMPrototype *p=s->prototype;const CirInst *i=s->decl;
     CirType ret=p?p->result:i->type;
-    const CirType *params=p?p->params:cir_arg_types(i);size_t nparams=p?p->nparams:cir_nargs(i);
+    const CirType *params=p?p->params:cir_arg_types(i);size_t nparams=p?p->nparams:call_fixed(i);
+    bool variadic=p?p->variadic:cir_variadic(i);
     fputs("declare ",o);put_visibility(o,visibility(m,s->name));result_ty(o,ret);fputc(' ',o);cir_llvm_print_symbol(o,s->name);fputc('(',o);
     for(size_t k=0;k<nparams;k++){if(k)fputs(", ",o);param_ty(o,params[k]);}
+    if(variadic)fputs(nparams?", ...":"...",o);
     fputs(")\n",o);
   }
   free(ns);
