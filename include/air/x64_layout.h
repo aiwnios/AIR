@@ -317,15 +317,24 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
                              int *homes, unsigned *used_out, unsigned *reserved_out) {
   int small_switch = air_small_switch_leaf(f);
   if (!small_switch) {
-    if (f->nb > AIR_COPY_BLOCKS || f->nv > AIR_COPY_VALUES || f->nvars > AIR_COPY_SLOTS ||
+    const int small = f->nb <= AIR_COPY_BLOCKS && f->nv <= AIR_COPY_VALUES;
+    /* In bounded acyclic SysV leaves, several returns can run before most
+       locals become live. Keep eligible values in caller-owned registers so
+       these paths need fewer callee-save pushes/pops. Leave the existing
+       three-register allowance for block-local computations intact. */
+    const int early = !AIR_X64_WIN64 && !f->has_setjmp &&
+                      f->nb <= 48 && f->nv <= 512;
+    if ((!small && !early) || f->nvars > AIR_COPY_SLOTS ||
         f->ncalls || f->nasms || f->npins || f->nswitches || f->bc_fail_fn || f->is_vararg)
       return 0;
     int loop = 0;
+    unsigned returns = 0;
     for (unsigned k = 0; k < f->nb; k++) {
       const AirBlock *b = &f->block[k];
       loop |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
+      returns += b->exit == AIR_RET;
     }
-    if (!loop) return 0;
+    if (loop ? !small : (!early || returns < 3)) return 0;
   }
   if (!f->nvars || f->ret_f64 || f->argc > 4 ||
       f->frame_size || f->extra_frame || f->neg_span) return 0;
