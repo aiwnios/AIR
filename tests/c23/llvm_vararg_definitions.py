@@ -170,11 +170,11 @@ int main(void) {
                     run(clang, target, opt, mode, "-fuse-ld=lld", "fp.bc", clang_side, "-o", "fp-mixed")
                     run("./fp-mixed")
     (work / "unsupported.c").write_text(
-        "#include <stdarg.h>\nstruct Pair { int a,b; };\n"
+        "#include <stdarg.h>\nstruct Pair { _Alignas(32) int a,b; };\n"
         "int test(int x, ...) { va_list v; va_start(v,x); return va_arg(v,struct Pair).a; }\n")
     (work / "untouched.ll").write_bytes(b"untouched")
     run(aircc, "-std=c23", "-O2", "-S", "-emit-llvm", "unsupported.c", "-o", "untouched.ll",
-        error="unsupported LLVM va_arg type")
+        error="unsupported LLVM va_arg aggregate layout")
     assert (work / "untouched.ll").read_bytes() == b"untouched"
     run(aircc, "-std=c23", "-E", "producer.c", "-o", "preexpanded.i")
     run(aircc, "-std=c23", "-O2", "-S", "-emit-llvm", "preexpanded.i", "-o", "untouched.ll",

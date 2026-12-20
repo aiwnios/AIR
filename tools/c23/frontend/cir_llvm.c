@@ -162,13 +162,52 @@ static Symbol *find(Symbol *names,size_t n,const char *name){
   for(size_t j=0;j<n;j++)if(!strcmp(names[j].name,name))return names+j;
   return NULL;
 }
-/* C lowering has already performed the default argument promotions. Do
- * not guess or silently reclassify aggregates, extended FP, or unpromoted
- * narrow values in the unnamed tail. Named arguments keep their C ABI. */
+/* C lowering has already performed the default argument promotions.
+ * Fixed arguments keep their scalar C ABI. An unnamed argument may also
+ * use the CIR record's preclassified SysV INTEGER/SSE/MEMORY layout. */
 static bool va_scalar(CirType t){
   return valid_type(t,false)&&(t.kind==CIR_PTR||
          (t.kind==CIR_INT&&(t.bits==32||t.bits==64))||
          (t.kind==CIR_FLOAT&&t.bits==64));
+}
+enum { VA_GP=1, VA_SSE=2, VA_GP_REGS=6, VA_SSE_REGS=8, VA_GP_END=48, VA_SSE_END=176 };
+typedef struct { unsigned cls[2], n_gp, n_sse, stack_align; } VaRecord;
+static bool copy_type(CirType t){
+  return t.kind==CIR_AGG&&!(t.flags&~(CIR_BY_MEMORY|CIR_VOLATILE))&&
+         t.size<=FRAME&&power2(t.align)&&t.align<=4096;
+}
+static bool va_record(CirType t,VaRecord *r){
+  *r=(VaRecord){0};
+  if(!copy_type(t)||!t.size||t.align>16||(t.flags&CIR_VOLATILE))return false;
+  r->stack_align=t.align>8?t.align:8;
+  if(t.flags&CIR_BY_MEMORY)return t.abi==0; /* Not x87 or complex x87. */
+  if(!t.abi||t.abi>15||t.size>16)return false; /* Excludes SSEUP vectors. */
+  for(unsigned n=0;n<2;++n){
+    unsigned c=(t.abi>>(2*n))&3;
+    if(c>VA_SSE||(c&&t.size<=8*n))return false;
+    r->cls[n]=c;r->n_gp+=c==VA_GP;r->n_sse+=c==VA_SSE;
+  }
+  return r->n_gp||r->n_sse;
+}
+static unsigned lane_bytes(CirType t,unsigned lane){
+  unsigned n=t.size-8*lane;return n>8?8:n;
+}
+typedef struct { unsigned gp,sse; } VaBanks;
+/* LLVM sees only the lowered carriers. Make the SysV all-or-stack choice
+ * here so two scalar carriers never get split by LLVM's argument assignment
+ * and the bank that did fit remains available to later arguments. */
+static bool va_stack(CirType t,VaRecord r,VaBanks *left){
+  if(t.kind!=CIR_AGG){
+    if(isfloat(t)){if(left->sse)--left->sse;}
+    else if(left->gp)--left->gp;
+    return false;
+  }
+  if((!r.n_gp&&!r.n_sse)||r.n_gp>left->gp||r.n_sse>left->sse)return true;
+  left->gp-=r.n_gp;left->sse-=r.n_sse;return false;
+}
+static bool frame_reserve(size_t *frame,unsigned size){
+  if(size>FRAME-*frame)return false;
+  *frame+=size;return true;
 }
 static size_t call_fixed(const CirInst *i){return cir_variadic(i)?cir_nfixed(i):cir_nargs(i);}
 static const char *check_call(const CirFn *f,const CirInst *i){
@@ -181,7 +220,9 @@ static const char *check_call(const CirFn *f,const CirInst *i){
   if(n>ARGS||fixed>n||(n&&(!pt||!cir_args(i)))||(!cir_variadic(i)&&cir_nfixed(i)))
     return fail(f,"unsupported call argument table");
   for(size_t j=0;j<n;++j){
-    if(j>=fixed&&!va_scalar(pt[j]))return fail(f,"unsupported promoted LLVM variadic argument type");
+    VaRecord r;
+    if(j>=fixed&&!va_scalar(pt[j])&&!va_record(pt[j],&r))
+      return fail(f,"unsupported promoted LLVM variadic argument type");
     if(j<fixed&&!valid_type(pt[j],false))return fail(f,"unsupported call argument type");
   }
   return NULL;
@@ -287,14 +328,38 @@ static const char *prepare(Writer *w){
     total+=bl->len;
     for(size_t k=0;k<bl->len;k++){
       const CirInst *i=&bl->inst[k];bool end=terminal(i->op);
-      if(end!=(k+1==bl->len)||!valid_type(i->type,true))return fail(f,"unsupported instruction type or terminator");
-      bool result=!end&&i->op!=CIR_STORE&&i->type.kind!=CIR_VOID;
+      CirType value_type=i->type;
+      /* Alignment is a property of the C object, not the LLVM scalar value.
+       * Loads/stores already avoid promising alignment for packed addresses.
+       * Function ABI types are independently checked in check_fn/check_call. */
+      if(value_type.kind==CIR_INT||value_type.kind==CIR_FLOAT)value_type.align=value_type.size;
+      if(end!=(k+1==bl->len)||(i->op==CIR_COPY?!copy_type(i->type):!valid_type(value_type,true)))
+        return fail(f,"unsupported instruction type or terminator (op %u, type %u/%u/%u, align %u, flags %u)",
+                    i->op,i->type.kind,i->type.bits,i->type.size,i->type.align,i->type.flags);
+      bool result=!end&&i->op!=CIR_STORE&&i->op!=CIR_COPY&&i->type.kind!=CIR_VOID;
       if(result!=!!i->id||i->id>=f->next_id||(i->id&&w->v[i->id].block))return fail(f,"invalid or duplicate CIR definition");
       if(i->id)w->v[i->id]=(Value){i->type,(unsigned)b+1,k};
       if(i->op==CIR_PARAM&&b)return fail(f,"parameter binding not in the CIR entry");
       if(i->op==CIR_LOCAL){
         if(!i->imm||i->imm>FRAME-frame||!power2(i->hi)||i->hi>4096)return fail(f,"unsupported local frame size/alignment");
         frame+=(size_t)i->imm;
+      }
+      if(i->op==CIR_CALL&&cir_variadic(i)){
+        VaBanks left={VA_GP_REGS,VA_SSE_REGS};
+        const CirType *types=cir_arg_types(i);
+        for(size_t a=0;a<cir_nargs(i);++a){
+          VaRecord r={0};
+          if(types[a].kind==CIR_AGG&&!va_record(types[a],&r))
+            return fail(f,"unsupported LLVM variadic aggregate");
+          if(va_stack(types[a],r,&left)&&!frame_reserve(&frame,types[a].size))
+            return fail(f,"variadic stack copies exceed LLVM frame bounds");
+        }
+      }
+      if(i->op==CIR_VA_ARG&&i->va_type&&i->va_type->kind==CIR_AGG){
+        VaRecord r;
+        if(!va_record(*i->va_type,&r))return fail(f,"unsupported LLVM va_arg aggregate layout");
+        if((r.n_gp||r.n_sse)&&!frame_reserve(&frame,i->va_type->size))
+          return fail(f,"variadic register copies exceed LLVM frame bounds");
       }
     }
   }
@@ -402,6 +467,101 @@ static void va_address(Writer *w,CirId id,CirId list,CirType arg){
   fprintf(o,"  store ptr %%t%u, ptr %%t%u, align 1\n",keepstack,stackslot);
   fprintf(o,"  %%v%u = select i1 %%t%u, ptr %%t%u, ptr %%t%u\n",id,hasreg,regarg,stack);
 }
+static unsigned va_overflow(Writer *w,CirId list,CirType arg,VaRecord r){
+  FILE *o=w->out;
+  unsigned field=++w->tmp,stack=++w->tmp;
+  fprintf(o,"  %%t%u = getelementptr i8, ptr %%v%u, i64 8\n",field,list);
+  fprintf(o,"  %%t%u = load ptr, ptr %%t%u, align 1\n",stack,field);
+  if(r.stack_align>8){
+    unsigned raw=++w->tmp,top=++w->tmp,aligned=++w->tmp;
+    fprintf(o,"  %%t%u = ptrtoint ptr %%t%u to i64\n",raw,stack);
+    fprintf(o,"  %%t%u = add i64 %%t%u, %u\n",top,raw,r.stack_align-1);
+    fprintf(o,"  %%t%u = and i64 %%t%u, -%u\n",aligned,top,r.stack_align);
+    stack=++w->tmp;
+    fprintf(o,"  %%t%u = inttoptr i64 %%t%u to ptr\n",stack,aligned);
+  }
+  unsigned next=++w->tmp;
+  fprintf(o,"  %%t%u = getelementptr i8, ptr %%t%u, i64 %u\n",next,stack,(arg.size+7)&~7u);
+  fprintf(o,"  store ptr %%t%u, ptr %%t%u, align 1\n",next,field);
+  return stack;
+}
+static void va_record_address(Writer *w,CirId id,CirId list,CirType arg,VaRecord r){
+  FILE *o=w->out;
+  if(!r.n_gp&&!r.n_sse){
+    unsigned stack=va_overflow(w,list,arg,r);
+    fprintf(o,"  %%v%u = getelementptr i8, ptr %%t%u, i64 0\n",id,stack);
+    return;
+  }
+  unsigned bank[3]={0},offset[3]={0},fit[3]={0};
+  for(unsigned c=VA_GP;c<=VA_SSE;++c){
+    unsigned n=c==VA_GP?r.n_gp:r.n_sse, stride=c==VA_GP?8:16;
+    if(!n)continue;
+    bank[c]=++w->tmp;offset[c]=++w->tmp;fit[c]=++w->tmp;
+    fprintf(o,"  %%t%u = getelementptr i8, ptr %%v%u, i64 %u\n",bank[c],list,c==VA_GP?0:4);
+    fprintf(o,"  %%t%u = load i32, ptr %%t%u, align 1\n",offset[c],bank[c]);
+    fprintf(o,"  %%t%u = icmp ule i32 %%t%u, %u\n",fit[c],offset[c],
+            (c==VA_GP?VA_GP_END:VA_SSE_END)-n*stride);
+  }
+  unsigned fits=fit[VA_GP]?fit[VA_GP]:fit[VA_SSE];
+  if(fit[VA_GP]&&fit[VA_SSE]){
+    fits=++w->tmp;
+    fprintf(o,"  %%t%u = and i1 %%t%u, %%t%u\n",fits,fit[VA_GP],fit[VA_SSE]);
+  }
+  /* Do not even derive register lane addresses on the overflow path.
+   * In particular, if one bank was exhausted the other cursor is untouched. */
+  fprintf(o,"  br i1 %%t%u, label %%va.reg.%u, label %%va.stack.%u\nva.reg.%u:\n",fits,id,id,id);
+  unsigned save_field=++w->tmp,save=++w->tmp;
+  fprintf(o,"  %%t%u = getelementptr i8, ptr %%v%u, i64 16\n",save_field,list);
+  fprintf(o,"  %%t%u = load ptr, ptr %%t%u, align 1\n",save,save_field);
+  unsigned seen[3]={0};
+  for(unsigned n=0;n<2;++n){
+    unsigned c=r.cls[n];
+    if(!c)continue; /* An ABI NO_CLASS eightbyte is only padding. */
+    unsigned stride=c==VA_GP?8:16;
+    unsigned adjusted=++w->tmp,index=++w->tmp,from=++w->tmp,to=++w->tmp;
+    fprintf(o,"  %%t%u = add i32 %%t%u, %u\n",adjusted,offset[c],seen[c]++*stride);
+    fprintf(o,"  %%t%u = zext i32 %%t%u to i64\n",index,adjusted);
+    fprintf(o,"  %%t%u = getelementptr i8, ptr %%t%u, i64 %%t%u\n",from,save,index);
+    fprintf(o,"  %%t%u = getelementptr i8, ptr %%va.home.%u, i64 %u\n",to,id,n*8);
+    fprintf(o,"  call void @llvm.memmove.p0.p0.i64(ptr %%t%u, ptr %%t%u, i64 %u, i1 false)\n",
+            to,from,lane_bytes(arg,n));
+  }
+  for(unsigned c=VA_GP;c<=VA_SSE;++c)if(seen[c]){
+    unsigned next=++w->tmp;
+    fprintf(o,"  %%t%u = add i32 %%t%u, %u\n",next,offset[c],seen[c]*(c==VA_GP?8:16));
+    fprintf(o,"  store i32 %%t%u, ptr %%t%u, align 1\n",next,bank[c]);
+  }
+  fprintf(o,"  br label %%va.done.%u\nva.stack.%u:\n",id,id);
+  unsigned stack=va_overflow(w,list,arg,r);
+  fprintf(o,"  br label %%va.done.%u\nva.done.%u:\n",id,id);
+  fprintf(o,"  %%v%u = phi ptr [ %%va.home.%u, %%va.reg.%u ], [ %%t%u, %%va.stack.%u ]\n",
+          id,id,id,stack,id);
+}
+static unsigned va_carrier(Writer *w,CirId addr,CirType arg,unsigned lane,unsigned cls){
+  FILE *o=w->out;
+  unsigned n=lane_bytes(arg,lane),p=++w->tmp,v=++w->tmp;
+  fprintf(o,"  %%t%u = getelementptr i8, ptr %%v%u, i64 %u\n",p,addr,lane*8);
+  if(cls==VA_GP){
+    fprintf(o,"  %%t%u = load i%u, ptr %%t%u, align 1\n",v,8*n,p);
+    return v;
+  }
+  /* LLVM's float and double carriers place the same low bits in an XMM
+   * register as Clang's scalar/vector coercions. Do no FP arithmetic. */
+  unsigned width=n<=4?32:64;
+  if(n*8==width){
+    fprintf(o,"  %%t%u = load %s, ptr %%t%u, align 1\n",v,width==32?"float":"double",p);
+    return v;
+  }
+  unsigned ext=++w->tmp,fp=++w->tmp;
+  fprintf(o,"  %%t%u = load i%u, ptr %%t%u, align 1\n",v,n*8,p);
+  fprintf(o,"  %%t%u = zext i%u %%t%u to i%u\n",ext,n*8,v,width);
+  fprintf(o,"  %%t%u = bitcast i%u %%t%u to %s\n",fp,width,ext,width==32?"float":"double");
+  return fp;
+}
+static void va_carrier_ty(FILE *o,CirType arg,unsigned lane,unsigned cls){
+  unsigned n=lane_bytes(arg,lane);
+  if(cls==VA_GP)fprintf(o,"i%u",n*8);else fputs(n<=4?"float":"double",o);
+}
 static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
   FILE *o=w->out;const CirFn *f=w->f;CirType t=i->type;CirId a=i->a,c=i->b,id=i->id;
   if(!use(w,a,b,at)||!use(w,c,b,at))return fail(f,"operand does not dominate its use");
@@ -452,6 +612,11 @@ static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
       fprintf(o,"  store %s",t.flags&CIR_VOLATILE?"volatile ":"");
       if(tmp)fprintf(o,"i8 %%t%u",tmp);else{ty(o,t);fprintf(o," %%v%u",c);}
       fprintf(o,", ptr %%v%u, align 1\n",a);return NULL;
+    case CIR_COPY:
+      if(id||!a||!c||ta.kind!=CIR_PTR||tc.kind!=CIR_PTR)break;
+      if(t.size)fprintf(o,"  call void @llvm.memmove.p0.p0.i64(ptr %%v%u, ptr %%v%u, i64 %u, i1 %s)\n",
+                        a,c,t.size,t.flags&CIR_VOLATILE?"true":"false");
+      return NULL;
     case CIR_VA_START:case CIR_VA_COPY:case CIR_VA_END:{
       bool copy=i->op==CIR_VA_COPY;
       if(id||t.kind!=CIR_VOID||!a||ta.kind!=CIR_PTR||copy!=!!c||
@@ -461,18 +626,41 @@ static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
       if(copy)fprintf(o,", ptr %%v%u",c);
       fputs(")\n",o);return NULL;
     }
-    case CIR_VA_ARG:
+    case CIR_VA_ARG:{
       if(!id||t.kind!=CIR_PTR||!a||ta.kind!=CIR_PTR||c||!i->va_type)break;
-      if(!va_scalar(*i->va_type))return fail(f,"unsupported LLVM va_arg type (requires a promoted scalar)");
-      va_address(w,id,a,*i->va_type);
+      CirType arg=*i->va_type;VaRecord r;
+      if(va_scalar(arg))va_address(w,id,a,arg);
+      else if(va_record(arg,&r))va_record_address(w,id,a,arg,r);
+      else return fail(f,"unsupported LLVM va_arg type or aggregate layout");
       return NULL;
+    }
     case CIR_CALL:{
       size_t n=cir_nargs(i);const CirType *p=cir_arg_types(i);
       for(size_t j=0;j<n;j++){
         CirId v=cir_arg(i,j);
-        if(!v||!use(w,v,b,at)||!sameabi(w->v[v].type,p[j]))return fail(f,"invalid LLVM call argument");
+        if(!v||!use(w,v,b,at)||(p[j].kind==CIR_AGG?w->v[v].type.kind!=CIR_PTR:
+           !sameabi(w->v[v].type,p[j])))return fail(f,"invalid LLVM call argument");
       }
       if(!i->sym&&ta.kind!=CIR_PTR)return fail(f,"indirect callee must be a pointer");
+      unsigned carrier[ARGS][2]={0};
+      VaRecord records[ARGS]={0};bool stack[ARGS]={0};
+      if(cir_variadic(i)){
+        VaBanks left={VA_GP_REGS,VA_SSE_REGS};
+        for(size_t j=0;j<n;++j){
+          VaRecord *r=records+j;
+          if(p[j].kind==CIR_AGG&&!va_record(p[j],r))return fail(f,"invalid LLVM variadic aggregate");
+          stack[j]=va_stack(p[j],*r,&left);
+          if(stack[j]){
+            /* byval align describes the source pointer as well as the outgoing
+             * copy. A packed/borrowed object need not have that alignment. */
+            fprintf(o,"  call void @llvm.memmove.p0.p0.i64(ptr %%va.arg.%u.%zu.%zu, ptr %%v%u, i64 %u, i1 false)\n",
+                    b,at,j,cir_arg(i,j),p[j].size);
+          }else if(p[j].kind==CIR_AGG){
+            for(unsigned lane=0;lane<2;++lane)if(r->cls[lane])
+              carrier[j][lane]=va_carrier(w,cir_arg(i,j),p[j],lane,r->cls[lane]);
+          }
+        }
+      }
       prefix(o,id);fputs("call ",o);result_ty(o,t);fputc(' ',o);
       if(cir_variadic(i)){
         /* The IR call-site function type is significant, even for an
@@ -483,9 +671,20 @@ static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
       }
       if(i->sym)cir_llvm_print_symbol(o,i->sym);else fprintf(o,"%%v%u",a);
       fputc('(',o);
+      bool comma=false;
       for(size_t j=0;j<n;j++){
-        if(j)fputs(", ",o);
-        param_ty(o,p[j]);fprintf(o," %%v%u",cir_arg(i,j));
+        if(p[j].kind!=CIR_AGG){
+          if(comma)fputs(", ",o);
+          param_ty(o,p[j]);fprintf(o," %%v%u",cir_arg(i,j));comma=true;
+        }else if(stack[j]){
+          if(comma)fputs(", ",o);
+          fprintf(o,"ptr byval([%u x i8]) align %u %%va.arg.%u.%zu.%zu",
+                  p[j].size,records[j].stack_align,b,at,j);comma=true;
+        }else for(unsigned lane=0;lane<2;++lane)if(carrier[j][lane]){
+          if(comma)fputs(", ",o);
+          va_carrier_ty(o,p[j],lane,records[j].cls[lane]);
+          fprintf(o," %%t%u",carrier[j][lane]);comma=true;
+        }
       }
       fputs(")\n",o);return NULL;
     }
@@ -580,6 +779,21 @@ static const char *function(FILE *o,const CirModule *m,const CirFn *f){
   for(size_t b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
     const CirInst *i=&f->blocks[b].inst[k];
     if(i->op==CIR_LOCAL)fprintf(o,"  %%v%u = alloca i8, i64 %" PRIu64 ", align %" PRIu64 "\n",i->id,i->imm,i->hi);
+    if(i->op==CIR_VA_ARG&&i->va_type&&i->va_type->kind==CIR_AGG){
+      VaRecord r;CirType t=*i->va_type;
+      if(va_record(t,&r)&&(r.n_gp||r.n_sse))
+        fprintf(o,"  %%va.home.%u = alloca i8, i64 %u, align %u\n",i->id,t.size,t.align);
+    }
+    if(i->op==CIR_CALL&&cir_variadic(i)){
+      VaBanks left={VA_GP_REGS,VA_SSE_REGS};const CirType *pt=cir_arg_types(i);
+      for(size_t a=0;a<cir_nargs(i);++a){
+        VaRecord r={0};
+        if(pt[a].kind==CIR_AGG)va_record(pt[a],&r);
+        if(va_stack(pt[a],r,&left))
+          fprintf(o,"  %%va.arg.%zu.%zu.%zu = alloca i8, i64 %u, align %u\n",b+1,k,a,
+                  pt[a].size,r.stack_align);
+      }
+    }
   }
   fputs("  br label %bb1\n",o);
   for(size_t b=0;b<f->len&&!why;b++){
@@ -590,18 +804,24 @@ static const char *function(FILE *o,const CirModule *m,const CirFn *f){
   fputs("}\n\n",o);return NULL;
 }
 static void va_declarations(FILE *o,const CirModule *m){
-  bool start=false,copy=false,end=false;
+  bool start=false,copy=false,end=false,move=false;
   for(size_t j=0;j<m->len;++j){
     const CirFn *f=m->fns[j];
     for(size_t b=0;b<f->len;++b)for(size_t k=0;k<f->blocks[b].len;++k){
-      unsigned op=f->blocks[b].inst[k].op;
+      const CirInst *i=&f->blocks[b].inst[k]; unsigned op=i->op;
       start|=op==CIR_VA_START;copy|=op==CIR_VA_COPY;end|=op==CIR_VA_END;
+      move|=op==CIR_COPY||(op==CIR_VA_ARG&&i->va_type&&i->va_type->kind==CIR_AGG);
+      if(op==CIR_CALL&&!move){
+        const CirType *pt=cir_arg_types(i);
+        for(size_t a=0;a<cir_nargs(i);++a)if(pt[a].kind==CIR_AGG){move=true;break;}
+      }
     }
   }
   if(start)fputs("declare void @llvm.va_start.p0(ptr)\n",o);
   if(copy)fputs("declare void @llvm.va_copy.p0(ptr, ptr)\n",o);
   if(end)fputs("declare void @llvm.va_end.p0(ptr)\n",o);
-  if(start||copy||end)fputc('\n',o);
+  if(move)fputs("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)\n",o);
+  if(start||copy||end||move)fputc('\n',o);
 }
 const char *cir_emit_llvm(FILE *o,const CirModule *m){
   if(!o||!m||m->len>SYMBOLS)return "missing or oversized LLVM CIR module";

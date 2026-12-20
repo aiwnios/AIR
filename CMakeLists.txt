@@ -86,6 +86,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_llvm_vararg_calls COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_vararg_calls.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_vararg_calls PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_llvm_aggregate_va COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_aggregate_va.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_aggregate_va PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_native_emit_llvm COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_emit_llvm.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_emit_llvm PROPERTIES SKIP_RETURN_CODE 77)

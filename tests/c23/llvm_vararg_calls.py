@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-va-call-") as directory:
         error="require a C function prototype")
     assert (work / "untouched.ll").read_bytes() == b"untouched"
     (work / "unsupported.c").write_text(
-        "extern void f(int,...); void wrap(void){struct X{int a,b;}x={1,2}; f(0,x);}")
+        "extern void f(int,...); void wrap(void){struct X{_Alignas(32) int a,b;}x={1,2}; f(0,x);}")
     run(aircc, "-std=c23", "-O2", "-S", "-emit-llvm", "unsupported.c", "-o", "untouched.ll",
         error="unsupported promoted LLVM variadic argument type")
     assert (work / "untouched.ll").read_bytes() == b"untouched"

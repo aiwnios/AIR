@@ -33,8 +33,15 @@ zeros. There is no constrained floating-point environment mode. Active
 `STDC FENV_ACCESS ON` and `STDC FENV_ROUND` pragmas are rejected, including
 through `_Pragma`. The exporter also rejects `-fsignaling-nans`.
 
-Variadic calls and definitions support promoted integer, pointer and
-`double` arguments, including mixtures that exhaust either register bank.
+Variadic calls and definitions support promoted integer, pointer, `double`,
+and selected aggregate arguments. Unnamed aggregates may occupy one or two
+INTEGER/SSE eightbytes, including mixed classes in either order. If either
+register bank lacks space for the whole argument, the entire aggregate goes
+on the stack without consuming registers in either bank. Larger or unaligned
+packed MEMORY-class aggregates are stack-passed, with up to 16-byte alignment.
+Empty and over-aligned records, x87 and SSEUP/vector aggregate classes are
+outside this profile.
+
 Use the bundled `<stdarg.h>` for `va_start`, `va_arg`, `va_copy`, and
 `va_end`. Pass the original C source, not a preprocessed file that has
 already expanded the native backend’s `va_arg` macro.
@@ -44,9 +51,9 @@ prototype, even when the translation unit never calls those functions
 directly. An address-only declaration without a supported SysV C prototype
 is rejected rather than emitted as an untyped data symbol. Unsupported operations and
 ABI contracts are rejected; there is no fallback to compiling C with
-Clang. In particular, do not expect aggregate, x87 `long double`, complex
-or vector call ABIs, aggregate variadic values, TLS, inline assembly, debug information,
-Microsoft ABI calls, or non-default native backend options here.
+Clang. In particular, named aggregate parameters and aggregate return values,
+x87 `long double`, vector call ABIs, TLS, inline assembly, debug information,
+Microsoft ABI calls, and non-default native backend options are unsupported.
 
 AIR's own CIR Thin/Full modes and LLVM's bitcode modes are separate formats.
 See [AIRcc LTO](c23-lto.md) and [mixed native and vendor LTO linking](c23-foreign-lto.md).
