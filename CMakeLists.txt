@@ -92,6 +92,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_emit_llvm COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_emit_llvm.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_emit_llvm PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_llvm_multilink COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_multilink.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_multilink PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
     add_test(NAME air_c23_llvm_local_alignment COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_local_alignment.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_local_alignment PROPERTIES SKIP_RETURN_CODE 77)
