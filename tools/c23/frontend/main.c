@@ -558,6 +558,7 @@ int main(int argc,char **argv) {
   o.parse_target_pragmas=!preprocess&&!dep_only&&!o.assembler_cpp;
   o.reject_fp_env_pragmas=emit_llvm_ir;
   FeOptions unit_options=o;
+  o.llvm_ir=emit_llvm_ir;
   Tokens t=fe_pp(in,fe_read(in),&o);
   if (dep) {
     FILE *f=fe_open_output(depout ? depout : dep_only ? out : "-");
@@ -600,6 +601,9 @@ int main(int argc,char **argv) {
     module.llvm_source_name=o.diagnostic_main_file?o.diagnostic_main_file:in;
     cir_llvm_collect_prototypes(&module,program);
     for(Var *v=program;v;v=v->next){
+      if(v->kind==V_FUNCTION&&v->internal&&v->defined&&v->referenced&&
+         v->name&&!strcmp(v->name,"__air_va_take"))
+        fe_error(v->loc,"LLVM emission cannot reuse preexpanded native va_arg; compile the C source directly");
       if(v->kind==V_OBJECT&&!v->defined&&!v->internal&&!v->tls&&v->name)
         fe_strpush(&module.llvm_external_objects,v->asm_name?v->asm_name:v->name);
       if(v->attrs&&(v->attrs->used||v->attrs->retain||

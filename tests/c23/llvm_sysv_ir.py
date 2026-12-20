@@ -48,13 +48,12 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-abi-") as directory:
         assert "ABI and codegen checks passed" in run(str(exe))
 
     negatives = [
-        ("", "extern int variadic(int,...); int call(void){return variadic(0,42);}", ""),
-        ("", "extern int variadic(int,...); __typeof__(&variadic) get(void){return variadic;}",
-         "variadic function prototype"),
+        ("", "extern int variadic(int,...); int call(void){return variadic(0,42.0L);}",
+         "unsupported promoted LLVM variadic argument type"),
         ("", "extern int alt(int) __attribute__((ms_abi)); __typeof__(&alt) get(void){return alt;}",
          "unsupported calling convention or target ABI"),
         ("-std=gnu17", "extern int old(); __typeof__(&old) get(void){return old;}",
-         "requires a fixed C function prototype"),
+         "requires a C function prototype"),
         ("", "extern int weak(int) __attribute__((weak)); __typeof__(&weak) get(void){return weak;}", "weak"),
         ("", 'extern signed char exact(signed char) __asm__("same_symbol"); '
              'extern int other(int) __asm__("same_symbol"); '

@@ -788,6 +788,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
   if (fe_eq(op, "__has_builtin")) {
     if (gnu)
       return 0;
+    if(fe_eq(t,"__builtin_air_llvm_va_arg"))return p->opt->llvm_ir;
     if(fe_eq(t,"__builtin_ia32_movntdq"))return !p->opt->no_sse;
     if(fe_x64_crc32(t.text))return (p->x64_isa&FE_X64_CRC32)!=0;
     unsigned bmi=fe_x64_bmi(t.text);

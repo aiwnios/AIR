@@ -1496,6 +1496,10 @@ static Expr *builtin(Parser *p,Tok t){
     if(fe_eq(t,"__builtin_va_start")||fe_eq(t,"__builtin_c23_va_start"))return va_builtin(p,t,X_VA_START);
     if(fe_eq(t,"__builtin_va_copy"))return va_builtin(p,t,X_VA_COPY);
     if(fe_eq(t,"__builtin_va_end"))return va_builtin(p,t,X_VA_END);
+    if(fe_eq(t,"__builtin_air_llvm_va_arg")){
+        if(!p->options||!p->options->llvm_ir)fe_error(t.loc,"LLVM va_arg builtin requires LLVM emission");
+        return va_builtin(p,t,X_VA_ARG);
+    }
     if(fe_eq(t,"__builtin_va_arg"))return va_builtin(p,t,X_VA_ARG);
     Expr *memory=memory_builtin(p,t);if(memory)return memory;
     Expr *overflow=overflow_builtin(p,t);if(overflow)return overflow;

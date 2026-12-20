@@ -80,6 +80,9 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_driver COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/native_driver_test.py" "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    add_test(NAME air_c23_llvm_vararg_definitions COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_vararg_definitions.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_vararg_definitions PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_llvm_vararg_calls COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_vararg_calls.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_vararg_calls PROPERTIES SKIP_RETURN_CODE 77)

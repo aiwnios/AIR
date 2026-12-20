@@ -148,7 +148,7 @@ static void put_visibility(FILE *o,FeVisibility v){
   if(v==FE_VIS_PROTECTED)fputs("protected ",o);
 }
 static const char *check_fn(const CirFn *f){
-  if(!nameok(f->name)||(gas_temporary(f->name)&&!f->internal)||f->weak||f->noipa||f->section||f->retain||f->variadic||f->has_alloca||
+  if(!nameok(f->name)||(gas_temporary(f->name)&&!f->internal)||f->weak||f->noipa||f->section||f->retain||f->has_alloca||
      f->gnu_setjmp||f->ms_abi||f->x64_isa)
     return fail(f,"unsupported function linkage, attribute or ABI");
   if(f->alignment&&(!power2(f->alignment)||f->alignment>4096))return fail(f,"unsupported function alignment");
@@ -374,6 +374,34 @@ static bool cast(Writer *w,CirId id,CirType to,CirId a,CirType from){
   fprintf(o,"%s ",op);ty(o,from);fprintf(o," %%v%u to ",a);ty(o,to);fputc('\n',o);
   return true;
 }
+/* An X86-64 SysV va_list has two independent register cursors. CIR's
+ * VA_ARG returns an address rather than a loaded value. Select that address
+ * before the caller loads it, so exhausting a register bank never causes
+ * a discarded read from its register-save area. All supported overflow
+ * arguments occupy one naturally aligned 8-byte stack slot. */
+static void va_address(Writer *w,CirId id,CirId list,CirType arg){
+  FILE *o=w->out;bool fp=arg.kind==CIR_FLOAT;
+  unsigned bank=++w->tmp,offset=++w->tmp,hasreg=++w->tmp;
+  unsigned area=++w->tmp,registers=++w->tmp,wideoffset=++w->tmp,regarg=++w->tmp;
+  unsigned stackslot=++w->tmp,stack=++w->tmp,newbank=++w->tmp,keepbank=++w->tmp;
+  unsigned newstack=++w->tmp,keepstack=++w->tmp;
+  fprintf(o,"  %%t%u = getelementptr i8, ptr %%v%u, i64 %u\n",bank,list,fp?4:0);
+  fprintf(o,"  %%t%u = load i32, ptr %%t%u, align 1\n",offset,bank);
+  fprintf(o,"  %%t%u = icmp ule i32 %%t%u, %u\n",hasreg,offset,fp?160:40);
+  fprintf(o,"  %%t%u = getelementptr i8, ptr %%v%u, i64 16\n",area,list);
+  fprintf(o,"  %%t%u = load ptr, ptr %%t%u, align 1\n",registers,area);
+  fprintf(o,"  %%t%u = zext i32 %%t%u to i64\n",wideoffset,offset);
+  fprintf(o,"  %%t%u = getelementptr i8, ptr %%t%u, i64 %%t%u\n",regarg,registers,wideoffset);
+  fprintf(o,"  %%t%u = getelementptr i8, ptr %%v%u, i64 8\n",stackslot,list);
+  fprintf(o,"  %%t%u = load ptr, ptr %%t%u, align 1\n",stack,stackslot);
+  fprintf(o,"  %%t%u = add i32 %%t%u, %u\n",newbank,offset,fp?16:8);
+  fprintf(o,"  %%t%u = select i1 %%t%u, i32 %%t%u, i32 %%t%u\n",keepbank,hasreg,newbank,offset);
+  fprintf(o,"  store i32 %%t%u, ptr %%t%u, align 1\n",keepbank,bank);
+  fprintf(o,"  %%t%u = getelementptr i8, ptr %%t%u, i64 8\n",newstack,stack);
+  fprintf(o,"  %%t%u = select i1 %%t%u, ptr %%t%u, ptr %%t%u\n",keepstack,hasreg,stack,newstack);
+  fprintf(o,"  store ptr %%t%u, ptr %%t%u, align 1\n",keepstack,stackslot);
+  fprintf(o,"  %%v%u = select i1 %%t%u, ptr %%t%u, ptr %%t%u\n",id,hasreg,regarg,stack);
+}
 static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
   FILE *o=w->out;const CirFn *f=w->f;CirType t=i->type;CirId a=i->a,c=i->b,id=i->id;
   if(!use(w,a,b,at)||!use(w,c,b,at))return fail(f,"operand does not dominate its use");
@@ -424,6 +452,20 @@ static const char *inst(Writer *w,const CirInst *i,unsigned b,size_t at){
       fprintf(o,"  store %s",t.flags&CIR_VOLATILE?"volatile ":"");
       if(tmp)fprintf(o,"i8 %%t%u",tmp);else{ty(o,t);fprintf(o," %%v%u",c);}
       fprintf(o,", ptr %%v%u, align 1\n",a);return NULL;
+    case CIR_VA_START:case CIR_VA_COPY:case CIR_VA_END:{
+      bool copy=i->op==CIR_VA_COPY;
+      if(id||t.kind!=CIR_VOID||!a||ta.kind!=CIR_PTR||copy!=!!c||
+         (copy&&tc.kind!=CIR_PTR)||(i->op==CIR_VA_START&&!f->variadic))break;
+      const char *action=i->op==CIR_VA_START?"start":copy?"copy":"end";
+      fprintf(o,"  call void @llvm.va_%s.p0(ptr %%v%u",action,a);
+      if(copy)fprintf(o,", ptr %%v%u",c);
+      fputs(")\n",o);return NULL;
+    }
+    case CIR_VA_ARG:
+      if(!id||t.kind!=CIR_PTR||!a||ta.kind!=CIR_PTR||c||!i->va_type)break;
+      if(!va_scalar(*i->va_type))return fail(f,"unsupported LLVM va_arg type (requires a promoted scalar)");
+      va_address(w,id,a,*i->va_type);
+      return NULL;
     case CIR_CALL:{
       size_t n=cir_nargs(i);const CirType *p=cir_arg_types(i);
       for(size_t j=0;j<n;j++){
@@ -532,6 +574,7 @@ static const char *function(FILE *o,const CirModule *m,const CirFn *f){
     if(p)fputs(", ",o);
     param_ty(o,f->params[p]);fprintf(o," %%p%zu",p);
   }
+  if(f->variadic)fputs(f->nparams?", ...":"...",o);
   fputc(')',o);if(f->alignment>1)fprintf(o," align %u",f->alignment);
   fputs(" {\nentry:\n",o);
   for(size_t b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
@@ -545,6 +588,20 @@ static const char *function(FILE *o,const CirModule *m,const CirFn *f){
   }
   free(w.v);if(why)return why;
   fputs("}\n\n",o);return NULL;
+}
+static void va_declarations(FILE *o,const CirModule *m){
+  bool start=false,copy=false,end=false;
+  for(size_t j=0;j<m->len;++j){
+    const CirFn *f=m->fns[j];
+    for(size_t b=0;b<f->len;++b)for(size_t k=0;k<f->blocks[b].len;++k){
+      unsigned op=f->blocks[b].inst[k].op;
+      start|=op==CIR_VA_START;copy|=op==CIR_VA_COPY;end|=op==CIR_VA_END;
+    }
+  }
+  if(start)fputs("declare void @llvm.va_start.p0(ptr)\n",o);
+  if(copy)fputs("declare void @llvm.va_copy.p0(ptr, ptr)\n",o);
+  if(end)fputs("declare void @llvm.va_end.p0(ptr)\n",o);
+  if(start||copy||end)fputc('\n',o);
 }
 const char *cir_emit_llvm(FILE *o,const CirModule *m){
   if(!o||!m||m->len>SYMBOLS)return "missing or oversized LLVM CIR module";
@@ -582,6 +639,7 @@ const char *cir_emit_llvm(FILE *o,const CirModule *m){
     fputs(")\n",o);
   }
   free(ns);
+  if(!why)va_declarations(o,m);
   if(!why)for(size_t j=0;j<m->len&&!why;j++)why=function(o,m,m->fns[j]);
   return why?why:ferror(o)?"cannot write LLVM IR":NULL;
 }

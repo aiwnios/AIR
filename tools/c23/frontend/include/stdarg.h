@@ -23,6 +23,9 @@ void __air_va_copy(void *,const void *);
 #define va_copy(dst, src) __air_va_copy(dst, src)
 #define __va_copy(dst, src) __air_va_copy(dst, src)
 
+#if __has_builtin(__builtin_air_llvm_va_arg)
+#define va_arg(list,type) __builtin_air_llvm_va_arg((list),type)
+#else
 /* SysV AMD64: six 8-byte integer slots followed by eight 16-byte SSE
    slots. Long double and exhausted register classes are stack values. */
 static inline void *__air_va_take(__air_va_cursor *c,int cls,
@@ -64,4 +67,5 @@ static inline void *__air_va_take(__air_va_cursor *c,int cls,
 }
 #define va_arg(list,type) (*(type *)__air_va_take((list), \
    __builtin_air_va_kind(type), sizeof(type), _Alignof(type), &(__typeof_unqual__(type)){}))
+#endif
 #endif
