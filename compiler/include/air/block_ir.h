@@ -305,6 +305,15 @@ static int air_valid(const AirFunction *f) {
        mem_params>(1u<<24)-16 || a.size>(1u<<24)-16-mem_params) return 0;
     mem_params+=a.size+16;
   }
+  /* air_f32_operands_valid() rejects only values whose result, operands or
+   * accessed variable is F32.  Scan for any F32 once (sequential, cheap)
+   * instead of loading three operand types per value in the common
+   * all-integer function. */
+  int has_f32 = 0;
+  for (unsigned i = 0; i < f->nv && !has_f32; i++)
+    has_f32 = f->v[i].type == AIR_F32;
+  for (unsigned j = 0; j < f->nvars && !has_f32; j++)
+    has_f32 = f->vars[j].type == AIR_F32;
   unsigned end = 0, switch_budget = AIR_MAX_VALUES;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
@@ -464,7 +473,7 @@ static int air_valid(const AirFunction *f) {
                                         v->aux || v->imm)) return 0;
       if (v->op == AIR_RAW_ASM && (unsigned)v->aux >= f->nasms)
         return 0;
-      if (!air_f32_operands_valid(f,v,arity))
+      if (has_f32 && !air_f32_operands_valid(f,v,arity))
         return 0;
     }
     if ((unsigned)b->exit >= AIR_EXIT_COUNT)
