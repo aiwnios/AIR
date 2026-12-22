@@ -66,6 +66,9 @@ static void vm_cond_signal(AirVmCond *c) { cnd_signal(c); }
 static void vm_cond_broadcast(AirVmCond *c) { cnd_broadcast(c); }
 static void vm_thread_yield(void) { thrd_yield(); }
 #  endif
+#else
+/* No host thread to yield in the single-threaded VM. */
+static void vm_thread_yield(void) {}
 #endif
 
 /* A small mutex wrapper: a real mutex with threads, a no-op otherwise. */
@@ -595,7 +598,7 @@ static AirInterpretStatus shared_register_import(AirVmShared *sh,
   return AIR_INTERPRET_OK;
 }
 
-/* Find (or create) the host mutex/condition pair for a guest address. */
+#if AIR_VM_HAVE_THREADS
 /* Record that this thread uses a blocking object; the reference is dropped
  * when the thread handle is freed. Called with sync_lock held. */
 static void vm_sync_ref_locked(AirBcVm *vm, AirVmSync *sync) {
@@ -613,7 +616,9 @@ static void vm_sync_ref_locked(AirBcVm *vm, AirVmSync *sync) {
   refs[vm->nsync_refs++] = sync;
   ++sync->users;
 }
+#endif
 
+/* Find (or create) the host mutex/condition pair for a guest address. */
 static AirVmSync *vm_sync_find(AirBcVm *vm, uint64_t addr, int create) {
 #if !AIR_VM_HAVE_THREADS
   (void)vm; (void)addr; (void)create;
@@ -844,9 +849,7 @@ static AirInterpretStatus host_thread_yield(AirBcVm *vm, void *ctx,
                                             const uint64_t *args, size_t argc,
                                             uint64_t *result) {
   (void)vm; (void)ctx; (void)args; (void)argc;
-#if AIR_VM_HAVE_THREADS
   vm_thread_yield();
-#endif
   *result = 0;
   return AIR_INTERPRET_OK;
 }
@@ -2560,6 +2563,25 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
           goto cleanup;
         }
         x = fr->slots[v->imm].word;
+        /* Fuse a local, adjacent scalar compare only when at least one
+         * operand is this VGET and both operands have been produced. Keep
+         * the actual operand order (not slot value first) and charge each
+         * original instruction before computing its result. */
+        if (i + 1u < bend && i + 1u < f->nv) {
+          const AirValue *cmp = &vals[i + 1u];
+          if (cmp->op == AIR_ICMP && (cmp->a == i || cmp->b == i) &&
+              cmp->a >= bstart && cmp->a <= i &&
+              cmp->b >= bstart && cmp->b <= i) {
+            scratch[i - bstart] = x;
+            status = vm_consume_fuel(vm, bounded);
+            if (status != AIR_INTERPRET_OK) goto cleanup;
+            scratch[i + 1u - bstart] =
+                vm_eval_icmp((AirCc)cmp->aux, scratch[cmp->a - bstart],
+                             scratch[cmp->b - bstart]);
+            ++i;
+            continue;
+          }
+        }
         break;
       case AIR_VSET:
         if (v->imm >= fr->nslots) { status = AIR_INTERPRET_INVALID; goto cleanup; }
@@ -3118,8 +3140,8 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
       }
       case AIR_WASM_AOT_YIELD: {
         /* Bounded coroutine model: a registered __aiwn_yield host import owns
-         * the park/wake decision; otherwise yield the host thread once and
-         * resume with the next-task operand. The SSA value is unused by the
+         * the park/wake decision; otherwise yield the host thread when available
+         * and resume with the next-task operand. The SSA value is unused by the
          * HolyC lowering (AiwnWasmYield returns U0). */
         int yield_import = air_vm_find_import(vm, "__aiwn_yield");
         if (yield_import >= 0) {
