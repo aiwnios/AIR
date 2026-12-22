@@ -95,6 +95,7 @@ int main(int argc,char **argv) {
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
+  int indirect_mem2reg=0;
   bool schedule_set=false;
   bool kernel_stack8=false,no_red_zone=false,prune_orphan_statics=false;
   CirOptions cir_options={0};
@@ -265,7 +266,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--air-cmov"))cir_options.air_cmov=true;
     else if(!strcmp(a,"--air-local-slots"))cir_options.air_local_slots=true;
     else if(!strcmp(a,"--air-shared-epilogue"))cir_options.air_shared_epilogue=true;
-    else if(!strcmp(a,"--air-indirect-mem2reg"))cir_options.indirect_mem2reg=true;
+    else if(!strcmp(a,"--air-indirect-mem2reg"))indirect_mem2reg=1;
+    else if(!strcmp(a,"--no-air-indirect-mem2reg"))indirect_mem2reg=-1;
     else if(!strcmp(a,"--air-opt-stats"))cir_options.opt_stats=true;
     else if(!strcmp(a,"-O")||!strcmp(a,"-O1")){opt_tier=1;heavy=false;}
     else if(!strcmp(a,"-O2")){opt_tier=2;heavy=false;}
@@ -511,6 +513,10 @@ int main(int argc,char **argv) {
   }
   if(exceptions)fe_error((SrcLoc){0},"exception handling is unsupported: -fexceptions");
   air_c23_warn_debug_options("airc23-fe",ignored_debug);
+  /* Computed-goto mem2reg is guarded by the private/address-not-taken scan
+     and the must-def closure over every indirect source. On by default at
+     -O2; the explicit flag still wins in both directions. */
+  cir_options.indirect_mem2reg=indirect_mem2reg>0||(indirect_mem2reg==0&&opt_tier>=2);
   cir_options.scalar_mem2reg &= opt_tier>=2;
   /* Cheap Tier-1+ transforms: bounded known-trip unroll and guarded SLP.
      An explicit -f(no-)unroll-loops / -f(no-)slp-vectorize wins; otherwise
