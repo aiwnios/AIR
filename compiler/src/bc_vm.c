@@ -935,25 +935,36 @@ AirVmShared *air_vm_shared_create(const AirVmConfig *config, AirInterpretStatus 
   sh->jit_free = config ? config->jit_free : NULL;
   sh->jit_ctx = config ? config->jit_ctx : NULL;
 
-  /* Pre-register exact posit32/posit64 arithmetic intrinsics as host imports. */
-  shared_register_import(sh, "__air_posit32_add", host_posit32_add, NULL, NULL);
-  shared_register_import(sh, "__air_posit32_sub", host_posit32_sub, NULL, NULL);
-  shared_register_import(sh, "__air_posit32_mul", host_posit32_mul, NULL, NULL);
-  shared_register_import(sh, "__air_posit32_div", host_posit32_div, NULL, NULL);
-  shared_register_import(sh, "__air_posit64_add", host_posit64_add, NULL, NULL);
-  shared_register_import(sh, "__air_posit64_sub", host_posit64_sub, NULL, NULL);
-  shared_register_import(sh, "__air_posit64_mul", host_posit64_mul, NULL, NULL);
-  shared_register_import(sh, "__air_posit64_div", host_posit64_div, NULL, NULL);
-
-  /* Blocking primitives available to multi-threaded guests. */
-  shared_register_import(sh, "__air_futex_wait", host_futex_wait, NULL, NULL);
-  shared_register_import(sh, "__air_futex_wake", host_futex_wake, NULL, NULL);
-  shared_register_import(sh, "__air_mutex_lock", host_mutex_lock, NULL, NULL);
-  shared_register_import(sh, "__air_mutex_unlock", host_mutex_unlock, NULL, NULL);
-  shared_register_import(sh, "__air_cond_wait", host_cond_wait, NULL, NULL);
-  shared_register_import(sh, "__air_cond_signal", host_cond_signal_fn, NULL, NULL);
-  shared_register_import(sh, "__air_cond_broadcast", host_cond_broadcast_fn, NULL, NULL);
-  shared_register_import(sh, "__air_thread_yield", host_thread_yield, NULL, NULL);
+  /* Pre-register exact posit32/posit64 arithmetic intrinsics and the
+   * blocking primitives available to multi-threaded guests. A failed
+   * registration leaves the address space incomplete, so propagate it. */
+  static const struct { const char *name; AirVmHostFn fn; } builtin_imports[] = {
+    {"__air_posit32_add", host_posit32_add},
+    {"__air_posit32_sub", host_posit32_sub},
+    {"__air_posit32_mul", host_posit32_mul},
+    {"__air_posit32_div", host_posit32_div},
+    {"__air_posit64_add", host_posit64_add},
+    {"__air_posit64_sub", host_posit64_sub},
+    {"__air_posit64_mul", host_posit64_mul},
+    {"__air_posit64_div", host_posit64_div},
+    {"__air_futex_wait", host_futex_wait},
+    {"__air_futex_wake", host_futex_wake},
+    {"__air_mutex_lock", host_mutex_lock},
+    {"__air_mutex_unlock", host_mutex_unlock},
+    {"__air_cond_wait", host_cond_wait},
+    {"__air_cond_signal", host_cond_signal_fn},
+    {"__air_cond_broadcast", host_cond_broadcast_fn},
+    {"__air_thread_yield", host_thread_yield},
+  };
+  for (size_t i = 0; i < sizeof builtin_imports / sizeof builtin_imports[0]; ++i) {
+    AirInterpretStatus st = shared_register_import(
+        sh, builtin_imports[i].name, builtin_imports[i].fn, NULL, NULL);
+    if (st != AIR_INTERPRET_OK) {
+      air_vm_shared_release(sh);
+      if (error) *error = st;
+      return NULL;
+    }
+  }
   return sh;
 }
 

@@ -1161,6 +1161,16 @@ if(AIR_BUILD_TESTS)
   add_executable(test_bc_vm tests/test_bc_vm.c)
   target_link_libraries(test_bc_vm PRIVATE AIR::air)
   add_test(NAME air_bc_vm COMMAND test_bc_vm)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+    # Fault-inject every allocation in air_vm_create: a partial host-import
+    # table must never be published as a successful address space.
+    add_executable(test_vm_import_oom tests/test_vm_import_oom.c)
+    target_link_libraries(test_vm_import_oom PRIVATE AIR::air)
+    target_link_options(test_vm_import_oom PRIVATE
+      "-Wl,--wrap=malloc" "-Wl,--wrap=calloc"
+      "-Wl,--wrap=realloc" "-Wl,--wrap=free")
+    add_test(NAME air_vm_import_oom COMMAND test_vm_import_oom)
+  endif()
   # Measurement executables for guest heap allocation and VM dispatch cost.
   add_executable(bench_air_vm_heap tests/bench_air_vm_heap.c)
   target_link_libraries(bench_air_vm_heap PRIVATE AIR::air)
