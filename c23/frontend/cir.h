@@ -280,6 +280,7 @@ typedef struct {
   bool call_affinity; /* Experimental outgoing SysV GPR hints; off by default. */
   bool inner_mem2reg; /* Private initialized scalar homes defined after entry. */
   bool graph_regalloc; /* Selected native x64 allocation policy (default at -O3 only). */
+  bool global_regalloc; /* Whole-function linear scan in the x64 allocator. */
   bool loop_idioms; /* Opt-in AIR counted-loop recognition (cfg_loop_idiom.h). */
   bool loop_vectorize; /* Opt-in AIR counted-loop vectorization (block_vectorize_counted.h). */
   bool vector_ssa; /* Opt-in V128 memory-home SSA (block_ssa.h). */

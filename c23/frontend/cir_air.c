@@ -2869,6 +2869,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        the same borrowed stats block so its counters are reported below. */
     if(s.target==CIR_TARGET_X86_64&&options&&options->vector_ssa&&
        (s.verbose_asm||options->opt_stats))s.f.x64_opt_stats=&shared_stats;
+    if(s.target==CIR_TARGET_X86_64&&options&&options->global_regalloc)
+      s.f.x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
     if(s.target==CIR_TARGET_X86_64&&options&&(options->shared_ssa||options->shared_licm)&&s.f.nvars&&
        c23_passes_safe(s.src,options,false,true)){
       /* -O1 limits the shared dataflow solve to small generated leaves.

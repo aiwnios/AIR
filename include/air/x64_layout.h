@@ -207,6 +207,7 @@ enum { X64_INLINE_GPR_ARGS=AIR_X64_SYSV_GPR_ARGS };
  * division and variable shifts feed gpr_fixed. */
 typedef struct {
   uint32_t gpr_call, fpr_call, gpr_fixed;
+  unsigned call_at;        /* nearest call-class barrier after this value */
   uint8_t stable_home;      /* no conflicting write before the last use */
   uint8_t precise_asm_only; /* every call-class barrier in range is contract asm */
   uint8_t call_barrier;     /* the historical call/raw-asm summary bit */
@@ -1477,6 +1478,21 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       xmm_pool[nxmm++] = r;
   }
 
+  /* Callee-saved GPRs still free after AirVar/frame promotion. A block-local
+   * value that has to survive a call can use one instead of spilling; the
+   * prologue already saves every register named by saved_gprs. Raw asm can
+   * name arbitrary registers, so it keeps the historical spill policy. */
+  int cs_ssa[16], n_cs_ssa = 0;
+  unsigned cs_until[16] = {0};
+  uint16_t cs_ssa_used = 0;
+  if (!f->nasms && (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC)) {
+    for (int ci = 0; ci < n_cs; ci++) {
+      int r = avail_cs[ci];
+      if (a->saved_gprs & (1u << (unsigned)r)) continue;
+      cs_ssa[n_cs_ssa++] = r;
+    }
+  }
+
 #if defined(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH) && AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
   if ((f->x64_select & AIR_X64_SELECT_LABEL_DISPATCH) &&
       !AIR_X64_WIN64 && !classic && !L->abi.explicit_profile && !f->npins && !f->has_setjmp &&
@@ -1558,6 +1574,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         }
         X64ClobberRecord *rec = &clobber_records[i - b->start];
         *rec = (X64ClobberRecord){0};
+        rec->call_at = call_at;
         for (unsigned r = 0; r < 16; r++) {
           if (next_call_gpr[r] < end) rec->gpr_call |= 1u << r;
           if (next_call_xmm[r] < end) rec->fpr_call |= 1u << r;
@@ -1686,12 +1703,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                            : (clobbers & 4) != 0;
       assert(!rec || (crosses_div == !!(clobbers & 2) && crosses_sh == !!(clobbers & 4)));
       unsigned end_use = a->last[i];
+      unsigned call_pos = rec ? rec->call_at : b->end;
       for (unsigned u = i + 1; !precomputed && u < b->end && u < end_use; u++) {
         AirOp uop = f->v[u].op;
         if (uop == AIR_CALL || uop == AIR_RAW_ASM || uop == AIR_BOUNDS_CHECK) {
           if (!(uop == AIR_CALL && u + 1 == end_use &&
                 x64_parallel_call_ok(f, L, &f->calls[f->v[u].aux]))) {
             crosses_call = 1;
+            call_pos = u;
             break;
           }
         }
@@ -1778,6 +1797,27 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
        * decide GPRs and XMMs separately. */
       int precise_asm = rec && rec->precise_asm_only;
       if (crosses_call && !precise_asm) {
+        /* A value that is still needed after the call can stay in a free
+         * callee-saved register: calls preserve it, so no spill/reload is
+         * needed at either side. Values that die at the call are not worth
+         * a prologue save. */
+        if (!air_is_float_type(v->type) && end_use > call_pos + 1) {
+          int pick = -1, spare = -1;
+          for (int ci = 0; ci < n_cs_ssa; ci++) {
+            int cs = cs_ssa[ci];
+            if (cs_until[cs] > i) continue;
+            if (cs_ssa_used & (1u << cs)) { pick = cs; break; }
+            if (spare < 0) spare = cs;
+          }
+          if (pick < 0) pick = spare;
+          if (pick >= 0) {
+            a->reg[i] = pick;
+            cs_until[pick] = end_use;
+            cs_ssa_used |= (uint16_t)(1u << pick);
+            a->saved_gprs |= (uint16_t)(1u << pick);
+            continue;
+          }
+        }
         if (x64_remat_eligible(f, a, i)) {
           a->spill[i] = X64_REMAT;
           L->remat_values++;

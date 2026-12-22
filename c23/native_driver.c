@@ -81,7 +81,7 @@ typedef struct {
     int unroll_loops, slp; /* -1 unset, 0 off, 1 on */
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
     bool memory_profile, freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
-    int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
+    int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg, global_regalloc;
     bool air_cmov, air_local_slots, air_shared_epilogue, air_strict_aliasing, opt_stats;
     int air_cfg_cleanup;
     int indirect_mem2reg;
@@ -435,6 +435,8 @@ static void parse(Options *o, const Args *a) {
             o->scoped_mem2reg=eq(s,"--air-c-scoped-mem2reg")?1:-1;
         else if (eq(s,"--air-licm") || eq(s,"--no-air-licm"))
             o->shared_licm=eq(s,"--air-licm")?1:-1;
+        else if (eq(s,"--air-global-regalloc") || eq(s,"--no-air-global-regalloc"))
+            o->global_regalloc=eq(s,"--air-global-regalloc")?1:-1;
         else if (eq(s,"-c") || eq(s,"-S") || eq(s,"-fsyntax-only") || eq(s,"-E")) {
             Stage next=eq(s,"-c")?OBJECT:eq(s,"-S")?ASSEMBLY:eq(s,"-E")?PREPROCESS:SYNTAX;
             if (next>o->stage) o->stage=next;
@@ -748,6 +750,8 @@ static void parse(Options *o, const Args *a) {
     if(o->indirect_mem2reg)
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
     if(o->opt_stats) push(&o->frontend,"--air-opt-stats");
+    if(o->global_regalloc)
+        push(&o->frontend,o->global_regalloc>0?"--air-global-regalloc":"--no-air-global-regalloc");
     if (!o->schedule) o->schedule=o->optimize?"egraph":"fast";
     if(o->sibling_calls>0 ||
        (o->sibling_at_level && !o->sibling_calls && o->sibling_default))
@@ -1537,7 +1541,8 @@ static void help(void) {
          "  --air-shared-epilogue                  Share one x64 return epilogue\n"
          "  --air-strict-aliasing                  Use restrict-root alias facts and redundant load elimination (off by default)\n"
          "  --air-indirect-mem2reg / --no-air-...   CIR mem2reg across computed gotos (-O2 default)\n"
-         "  --air-opt-stats                         Print per-function x64 spill statistics\n\n"
+         "  --air-opt-stats                         Print per-function x64 spill statistics\n"
+         "  --air-global-regalloc / --no-air-global-regalloc  Whole-function register allocation\n\n"
          "Linux x86-64 SysV. Links use GNU binutils and the system GCC link driver.");
 }
 #endif /* !AIR_C23_WASI_HOST */

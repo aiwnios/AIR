@@ -6,6 +6,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* One contiguous piece of a value's live interval with a single home.
+ * Values without segment records have exactly one implicit segment: the
+ * whole-reg/spill entry in AirAllocation. */
+typedef struct {
+  unsigned start, end; /* value positions [start, end) covered by the home */
+  int reg;             /* physical register, -1 when spilled */
+  int spill;           /* spill slot when reg < 0 */
+} AirSegment;
+
+/* A home change at a position: save a register into its slot or reload it.
+ * Saves run before reloads at the same position. */
+typedef struct {
+  unsigned value;
+  int reg, slot;
+  uint8_t load;
+} AirSegMove;
+
 typedef struct {
   unsigned *last;   /* 0 denotes dead definition */
   int *reg;         /* physical target register, -1 if spilled/imm */
@@ -18,6 +35,15 @@ typedef struct {
   uint16_t saved_gprs;  /* bitmask of callee-saved GPRs used by this function */
   uint16_t saved_xmms;  /* bitmask of callee-saved XMMs used (Win64 XMM6..15) */
   int has_calls;
+  /* Whole-function allocation records. seg_off has nv+1 entries; value i
+   * owns segments[seg_off[i]..seg_off[i+1]). move_off likewise groups the
+   * home changes by value position. Both are NULL for the per-block scan. */
+  AirSegment *segments;
+  unsigned *seg_off;
+  unsigned seg_count, seg_cap;
+  AirSegMove *seg_moves;
+  unsigned *move_off;
+  unsigned nmoves, move_cap;
 } AirAllocation;
 
 /*@ assigns \nothing;

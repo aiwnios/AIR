@@ -423,7 +423,10 @@ enum {
 ,
   /* Opt-in strict-alias facts: restrict-root disambiguation and redundant
    * load elimination. Off keeps the historical conservative behavior. */
-  AIR_X64_OPT_STRICT_ALIAS = 65536u
+  AIR_X64_OPT_STRICT_ALIAS = 65536u,
+  /* AOT/hot tiers: whole-function linear scan with lifetime holes in place
+   * of the per-block register scan. JIT/fast tiers keep the per-block scan. */
+  AIR_X64_OPT_GLOBAL_REGALLOC = 131072u
 };
 /* Every AIR_X64_OPT_* bit is a distinct bit at or below the last one. */
 #define AIR_X64_OPT_KNOWN_MASK \

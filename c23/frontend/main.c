@@ -116,7 +116,7 @@ int main(int argc,char **argv) {
   int slp=-1; /* -1 default: guarded SLP from -O1 when the SLP lane is linked */
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
-  int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0;
+  int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0,global_regalloc=0;
   bool call_affinity=false;
   int var_home_reuse=0;
   unsigned select_enable=0, select_disable=0;
@@ -322,6 +322,8 @@ int main(int argc,char **argv) {
       shared_ssa=!strcmp(a,"--air-global-ssa")?1:-1;
     else if(!strcmp(a,"--air-licm")||!strcmp(a,"--no-air-licm"))
       shared_licm=!strcmp(a,"--air-licm")?1:-1;
+    else if(!strcmp(a,"--air-global-regalloc")||!strcmp(a,"--no-air-global-regalloc"))
+      global_regalloc=!strcmp(a,"--air-global-regalloc")?1:-1;
     else if(x64_selector_option(a,&select_enable,&select_disable)) { /* consumed */ }
     else if(!strcmp(a,"--air-c-block-provenance")) block_provenance=1;
     else if(!strcmp(a,"--no-air-c-block-provenance")) block_provenance=-1;
@@ -648,6 +650,8 @@ int main(int argc,char **argv) {
   cir_options.graph_labels=graph_labels;
   cir_options.graph_regalloc=graph_regalloc<0 ? opt_tier==3 : graph_regalloc!=0;
   cir_options.air_cfg_cleanup=air_cfg_cleanup<0 ? opt_tier>=2 : air_cfg_cleanup!=0;
+  /* Explicit opt-in; the default path stays byte-identical. */
+  cir_options.global_regalloc=global_regalloc>0;
   if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
   /* Tier 1/2 and AOT get the bounded allocator extras by default; an
      explicit air-remat or air-cfg-thread flag wins. */
