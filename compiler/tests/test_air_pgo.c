@@ -657,6 +657,39 @@ static void test_pgo_derive_hints_and_attach(void) {
   air_pgo_profile_free(&prof);
 }
 
+/* A CFG hash used as a profile key must distinguish exits that the block
+ * struct encodes outside target/fallthrough (RET vs JMPI vs SWITCH) and the
+ * switch case/default topology. */
+static void test_pgo_cfg_hash_exits(void) {
+  AirValue v[2] = {{.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+                   {.op = AIR_ARG, .type = AIR_I64, .imm = 0}};
+  AirBlock ret = {.start = 0, .end = 2, .exit = AIR_RET, .result = 0};
+  AirBlock jmpi = {.start = 0, .end = 2, .exit = AIR_JMPI, .result = 0};
+  AirSwitch sw_a = {.start = 0, .count = 1, .default_block = 0};
+  AirSwitch sw_b = {.start = 0, .count = 1, .default_block = 1};
+  AirSwitchCase cases_a[1] = {{.key = 7, .block = 0, .span = 0}};
+  AirSwitchCase cases_c[1] = {{.key = 7, .block = 1, .span = 0}};
+  AirBlock sw = {.start = 0, .end = 2, .exit = AIR_SWITCH, .target = 0};
+  AirFunction f_ret = {.v = v, .nv = 2, .block = &ret, .nb = 1};
+  AirFunction f_jmpi = {.v = v, .nv = 2, .block = &jmpi, .nb = 1};
+  AirFunction f_sw = {.v = v, .nv = 2, .block = &sw, .nb = 1,
+                      .switches = &sw_a, .nswitches = 1,
+                      .switch_cases = cases_a, .nswitch_cases = 1};
+  AirFunction f_sw_b = {.v = v, .nv = 2, .block = &sw, .nb = 1,
+                        .switches = &sw_b, .nswitches = 1,
+                        .switch_cases = cases_a, .nswitch_cases = 1};
+  AirFunction f_sw_c = {.v = v, .nv = 2, .block = &sw, .nb = 1,
+                        .switches = &sw_a, .nswitches = 1,
+                        .switch_cases = cases_c, .nswitch_cases = 1};
+  uint64_t h_ret = air_pgo_cfg_hash(&f_ret);
+  uint64_t h_jmpi = air_pgo_cfg_hash(&f_jmpi);
+  uint64_t h_sw = air_pgo_cfg_hash(&f_sw);
+  assert(h_ret != h_jmpi && h_ret != h_sw && h_jmpi != h_sw);
+  assert(h_sw != air_pgo_cfg_hash(&f_sw_b));           /* default edge */
+  assert(h_sw != air_pgo_cfg_hash(&f_sw_c));           /* case edge */
+  assert(h_ret == air_pgo_cfg_hash(&f_ret));           /* deterministic */
+}
+
 /* 4-block diamond whose only source-dependent constant is v[1].imm.
  * Changing it leaves the CFG topology (and thus air_pgo_cfg_hash) identical. */
 static AirFunction make_diamond_fn(AirValue v[4], AirBlock b[4], uint8_t abi[1],
@@ -1213,6 +1246,7 @@ int main(void) {
   test_pgo_merge_identity();
   test_pgo_derive_hints_and_attach();
   test_pgo_stale_profile_rejected();
+  test_pgo_cfg_hash_exits();
   test_pgo_instrument_direct_and_cb();
 #if defined(__linux__) && defined(__x86_64__)
   test_pgo_block_layout();

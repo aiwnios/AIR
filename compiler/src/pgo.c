@@ -704,19 +704,40 @@ uint64_t air_pgo_cfg_hash(const AirFunction *f) {
   h = fnv1a_bytes(tmp, 4, h);
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
+    /* Normalize each exit to (kind, target, fallthrough). The kind must be
+       distinct per exit opcode: RET, JMPI and SWITCH have no explicit target
+       but are different topology. */
     uint8_t norm_exit = 0;
     uint32_t target = 0;
     uint32_t fall = (k + 1u < f->nb) ? (uint32_t)(k + 1u) : UINT32_MAX;
-    if (b->exit == AIR_JMP) {
+    switch (b->exit) {
+    case AIR_JMP:
       norm_exit = 1u;
       target = b->target;
       fall = UINT32_MAX;
-    } else if (b->exit == AIR_JNZ) {
+      break;
+    case AIR_JNZ:
       norm_exit = 2u;
       target = b->target;
-    } else if (b->exit == AIR_RET || b->exit == AIR_JMPI ||
-               b->exit == AIR_SWITCH) {
+      break;
+    case AIR_NEXT:
+      norm_exit = 3u;
+      break;
+    case AIR_RET:
+      norm_exit = 4u;
       fall = UINT32_MAX;
+      break;
+    case AIR_JMPI:
+      norm_exit = 5u;
+      fall = UINT32_MAX;
+      break;
+    case AIR_SWITCH:
+      norm_exit = 6u;
+      fall = UINT32_MAX;
+      break;
+    default:
+      norm_exit = 7u;
+      break;
     }
     tmp[0] = norm_exit;
     tmp[1] = 0;
@@ -725,6 +746,20 @@ uint64_t air_pgo_cfg_hash(const AirFunction *f) {
     put_le32(tmp + 4, target);
     put_le32(tmp + 8, fall);
     h = fnv1a_bytes(tmp, sizeof tmp, h);
+    /* A switch's successors live in the switch tables, not in target/fall. */
+    if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      put_le32(tmp, sw->default_block);
+      put_le32(tmp + 4, sw->count);
+      h = fnv1a_bytes(tmp, 8, h);
+      if (f->switch_cases && sw->start <= f->nswitch_cases &&
+          sw->count <= f->nswitch_cases - sw->start) {
+        for (unsigned j = 0; j < sw->count; j++) {
+          put_le32(tmp, f->switch_cases[sw->start + j].block);
+          h = fnv1a_bytes(tmp, 4, h);
+        }
+      }
+    }
   }
   return h;
 }
