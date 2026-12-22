@@ -510,6 +510,72 @@ static void test_pgo_profile_container_and_merge(void) {
   air_pgo_profile_free(&empty);
 }
 
+/* A merged profile header must keep describing exactly the build its counts
+ * came from: anonymous counts are not spliced into an identified file, and an
+ * anonymous destination is not stamped with the incoming identity. */
+static void test_pgo_merge_identity(void) {
+  char path[256], path_anon[256];
+#if defined(__linux__)
+  snprintf(path, sizeof path, "/tmp/test_air_pgo_ident_%lu.aipgo", (unsigned long)getpid());
+  snprintf(path_anon, sizeof path_anon, "/tmp/test_air_pgo_anon_%lu.aipgo", (unsigned long)getpid());
+#else
+  snprintf(path, sizeof path, "test_air_pgo_ident.aipgo");
+  snprintf(path_anon, sizeof path_anon, "test_air_pgo_anon.aipgo");
+#endif
+  remove(path); remove(path_anon);
+  const uint64_t c_a[2] = {5, 6}, c_b[2] = {1, 2}, c_c[2] = {7, 8};
+
+  /* A fresh destination adopts the incoming identity. */
+  AirPgoProfile id;
+  air_pgo_profile_init(&id);
+  air_pgo_profile_set_build_id(&id, 0xABCDu);
+  assert(air_pgo_profile_add_ex(&id, "f", 0x11u, c_a, 2, NULL));
+  assert(air_pgo_profile_merge_save(&id, path));
+
+  /* Anonymous counts must not join an identified profile. */
+  AirPgoProfile anon;
+  air_pgo_profile_init(&anon);
+  assert(air_pgo_profile_add(&anon, "f", c_b, 2));
+  assert(!air_pgo_profile_merge_save(&anon, path));
+
+  /* Nor may a different identity, as before. */
+  AirPgoProfile other;
+  air_pgo_profile_init(&other);
+  air_pgo_profile_set_build_id(&other, 0xBEEFu);
+  assert(air_pgo_profile_add_ex(&other, "f", 0x11u, c_c, 2, NULL));
+  assert(!air_pgo_profile_merge_save(&other, path));
+
+  /* The rejected merges left the destination untouched. */
+  AirPgoProfile loaded;
+  air_pgo_profile_init(&loaded);
+  assert(air_pgo_profile_load(&loaded, path));
+  assert(air_pgo_profile_get_build_id(&loaded) == 0xABCDu);
+  uint64_t got[2] = {0};
+  assert(air_pgo_profile_find_ex(&loaded, "f", 0x11u, 2, got, NULL, NULL));
+  assert(got[0] == 5 && got[1] == 6);
+
+  /* Anonymous files still merge with each other. */
+  assert(air_pgo_profile_merge_save(&anon, path_anon));
+  AirPgoProfile anon2;
+  air_pgo_profile_init(&anon2);
+  assert(air_pgo_profile_add(&anon2, "f", c_b, 2));
+  assert(air_pgo_profile_merge_save(&anon2, path_anon));
+  AirPgoProfile anon_loaded;
+  air_pgo_profile_init(&anon_loaded);
+  assert(air_pgo_profile_load(&anon_loaded, path_anon));
+  assert(air_pgo_profile_get_build_id(&anon_loaded) == 0u);
+  assert(air_pgo_profile_find(&anon_loaded, "f", 2, got));
+  assert(got[0] == 2 && got[1] == 4);
+
+  air_pgo_profile_free(&id);
+  air_pgo_profile_free(&anon);
+  air_pgo_profile_free(&anon2);
+  air_pgo_profile_free(&other);
+  air_pgo_profile_free(&loaded);
+  air_pgo_profile_free(&anon_loaded);
+  remove(path); remove(path_anon);
+}
+
 static void test_pgo_derive_hints_and_attach(void) {
   /* Diamond CFG: b0 (JNZ -> b2) -> b1 (JMP b3) / b2 (NEXT b3) -> b3 (RET). */
   AirValue v[] = {
@@ -1144,6 +1210,7 @@ int main(void) {
   test_f64_inline_and_pgo();
   test_wasm_runtime_profile();
   test_pgo_profile_container_and_merge();
+  test_pgo_merge_identity();
   test_pgo_derive_hints_and_attach();
   test_pgo_stale_profile_rejected();
   test_pgo_instrument_direct_and_cb();

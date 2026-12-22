@@ -103,7 +103,10 @@ int air_pgo_profile_load(AirPgoProfile *prof, const char *path);
 
 /* Losslessly merge `prof` with any existing AIPGO001 file at `path` (saturating
  * uint64 accumulation) and atomically replace `path` (POSIX rename / Windows
- * atomic replace). */
+ * atomic replace). When a destination profile already exists its build
+ * identity must equal `prof`'s; a fresh destination adopts it. Mixing an
+ * anonymous profile with an identified one returns 0 instead of making the
+ * header describe counts of unknown origin. */
 int air_pgo_profile_merge_save(const AirPgoProfile *prof, const char *path);
 
 /* ---- CFG-aware hint derivation & attachment ---- */

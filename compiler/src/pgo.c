@@ -641,15 +641,19 @@ int air_pgo_profile_merge_save(const AirPgoProfile *prof, const char *path) {
   air_pgo_profile_init(&merged);
 
   /* If destination exists and is non-empty, load it first for lossless merge. */
+  int have_existing = 0;
   FILE *probe = fopen(path, "rb");
   if (probe) {
     int first = fgetc(probe);
     fclose(probe);
-    if (first != EOF && !pgo_load_into_unlocked(&merged, path)) {
-      air_pgo_profile_free(&merged);
-      pgo_file_unlock(&flock_state);
-      pgo_unlock(&g_pgo_save_lock);
-      return 0;
+    if (first != EOF) {
+      have_existing = 1;
+      if (!pgo_load_into_unlocked(&merged, path)) {
+        air_pgo_profile_free(&merged);
+        pgo_file_unlock(&flock_state);
+        pgo_unlock(&g_pgo_save_lock);
+        return 0;
+      }
     }
   }
 
@@ -657,11 +661,18 @@ int air_pgo_profile_merge_save(const AirPgoProfile *prof, const char *path) {
   pgo_lock(&mprof->lock);
   int ok = 1;
   uint64_t prof_build_id = prof->build_id;
-  /* Never splice counts from two different instrumented builds into one
-   * profile: the header identity could only describe one of them. */
-  if (prof_build_id && merged.build_id && prof_build_id != merged.build_id)
-    ok = 0;
-  if (ok && prof_build_id) merged.build_id = prof_build_id;
+  /* An entry never carries its own identity, only the file header does.
+   * Merging counts of unknown provenance into an identified profile (or
+   * stamping an anonymous file with the incoming identity) would make the
+   * header describe data it was not trained on. Require equal identities
+   * once a destination profile exists; a fresh destination adopts the
+   * incoming identity. Callers that know better can relabel explicitly
+   * with air_pgo_profile_set_build_id() before merging. */
+  if (have_existing) {
+    if (merged.build_id != prof_build_id) ok = 0;
+  } else {
+    merged.build_id = prof_build_id;
+  }
   for (unsigned i = 0; ok && i < prof->count; i++) {
     const AirPgoEntry *e = &prof->entries[i];
     if (!pgo_add_unlocked(&merged, e->name, e->cfg_hash, e->counts,
