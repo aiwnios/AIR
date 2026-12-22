@@ -39,3 +39,20 @@ traffic and redundant joins, not constant-heavy branches).  It is therefore
 not proposed for enabling; it stays opt-in.  Re-check when the corpus grows
 (EDG output, larger control-flow spaghetti) or when a branch-folding-capable
 CFG simplify lands.
+
+## Why the O0 arm cannot accept AIR-level passes (yet)
+
+The `-O0` arm measures the *frontend* at -O0, not sloppy AIR through the
+optimizer: the C23 driver maps `-O0` to `optimize=false, basic_opt=false`
+(`tools/c23/native_driver.c`) and there is no separate AIR optimization
+level, so a new AIR canonicalization pass (GVN, DSE, ...) does not run on
+that arm and cannot shrink this table.  There is also no tool that consumes
+CIR text - `aircc --emit-cir` writes it, `airc` reads only AIR text - so the
+"hold the incoming CIR fixed" measurement needs a new input path.
+
+Until then, acceptance for an AIR pass has to come from an -O2 workload
+(SQLite/Lua/TinyCC instructions and object hashes) rather than from this
+table, and the table tracks frontend slop only.  A separate `--air-opt`
+knob on the C23 driver that feeds the -O0 CIR into the full AIR pipeline
+would restore the intended acceptance test; real EDG output would make the
+corpus representative once it is available.
