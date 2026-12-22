@@ -1487,6 +1487,9 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   unsigned ncall_types=0;
   unsigned *try_depth=NULL;
   WasmRegion *regions=NULL;
+  /* Diagnostic exits can run before relayout is attempted. */
+  AirBlock *original_blocks=NULL;
+  unsigned *wasm_fall=NULL;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI && !scratch_count) scratch_count=1;
@@ -1733,8 +1736,6 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   }
   int dispatch=has_try;
   for (unsigned k=0;k<f->nb && !dispatch;k++) dispatch=backedge(f,k);
-  AirBlock *original_blocks=NULL;
-  unsigned *wasm_fall=NULL;
   if (dispatch && !has_try && poll && poll->plain_indirect_calls) wasm_fall=wasm_relayout(f,&original_blocks);
   if (dispatch && !has_try && (regions=structured_loops(f))) dispatch=0;
   const int jit_calls=poll && f->ncalls && !standard_calls;
