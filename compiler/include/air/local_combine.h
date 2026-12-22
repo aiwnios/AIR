@@ -2336,8 +2336,7 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
   if (a->op!=AIR_ADD && a->op!=AIR_SUB && a->op!=AIR_AND && a->op!=AIR_OR &&
       a->op!=AIR_XOR && a->op!=AIR_SHL && a->op!=AIR_SHR && a->op!=AIR_SAR)
     return i;
-  if (f->v[a->b].op!=AIR_IMM || air_int_width(f->v[a->a].type)!=width ||
-      (shifts && width!=64))
+  if (f->v[a->b].op!=AIR_IMM || air_int_width(f->v[a->a].type)!=width)
     return i;
   uint64_t c1=f->v[a->b].imm, c2=b->imm, c;
   if (shifts) {
@@ -2347,6 +2346,8 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
                : air_local_combine_sar(width,(unsigned)c1,(unsigned)c2,&total);
     if (proved) c=total;
     else {
+      /* Do not use the legacy 64-bit masked-count fold on narrow values. */
+      if (width!=64) return i;
       c=(c1&63u)+(c2&63u);
       if (c>=64 && op!=AIR_SAR) {
         air_local_imm(v,0);

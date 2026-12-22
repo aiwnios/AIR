@@ -509,6 +509,30 @@ static void local_combine_width(AirType type) {
   release(a);
 }
 
+/* Narrow shift chains use the width proof in both rule embeddings. */
+static void local_combine_narrow_shift(AirType type, AirOp op, int in_range) {
+  const unsigned width=air_int_width(type);
+  const unsigned step=in_range ? width/4 : width/2;
+  AirValue v[]={
+      {.op=AIR_ARG,.type=type},
+      {.op=AIR_IMM,.type=type,.imm=step},
+      {.op=op,.type=type,.a=0,.b=1},
+      {.op=AIR_IMM,.type=type,.imm=step},
+      {.op=op,.type=type,.a=2,.b=3}
+  };
+  AirBlock b[]={BLOCK(0,5,AIR_RET,4,0)};
+  AirFunction f={.v=v,.nv=5,.block=b,.nb=1,.argc=1};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  if (in_range) {
+    assert(v[2].op==AIR_IMM && v[2].type==type && v[2].imm==2*step);
+    assert(v[4].op==op && v[4].a==0 && v[4].b==2);
+  } else {
+    assert(v[2].op==op && v[4].op==op && v[4].a==2);
+  }
+  release(a);
+}
+
 /* Each permutation leaves b defined after the first product. Reusing the
  * earlier row would introduce a forward reference in valid straight-line IR. */
 static void local_product_permutations(AirType t) {
@@ -2431,6 +2455,13 @@ int main(void) {
   for (unsigned i=0;i<7;i++) frame_forward_with_escape(i);
   frame_reload(0,0,0);
   for (int i=0;i<6;i++) local_combine_chain(i);
+  static const AirType narrow_unsigned[]={AIR_U8,AIR_U16,AIR_U32};
+  static const AirType narrow_signed[]={AIR_I8,AIR_I16,AIR_I32};
+  for (unsigned i=0;i<3;i++) for (int in_range=0;in_range<=1;in_range++) {
+    local_combine_narrow_shift(narrow_unsigned[i],AIR_SHL,in_range);
+    local_combine_narrow_shift(narrow_unsigned[i],AIR_SHR,in_range);
+    local_combine_narrow_shift(narrow_signed[i],AIR_SAR,in_range);
+  }
   for (unsigned i=0;i<AIR_TYPE_COUNT;i++)
     if (air_int_width((AirType)i)) local_combine_width((AirType)i);
   for (unsigned i=0;i<10;i++) local_combine_predicates(i);
