@@ -73,7 +73,7 @@ void *air_memset(void *d, int c, size_t n) {
 }
 
 int air_memcmp(const void *a, const void *b, size_t n) {
-  if (n < 16) return air_scalar_memcmp(a, b, n);
+  if (n < 64) return air_scalar_memcmp(a, b, n);
   unsigned features = air_cpu_features();
   if ((features & AIR_CPU_AVX2) && air_mem_avx2_available())
     return air_memcmp_avx2(a, b, n);
@@ -92,7 +92,7 @@ size_t air_strlen(const char *s) {
 }
 
 void *air_memchr(const void *s, int c, size_t n) {
-  if (n < 16) return air_scalar_memchr(s, c, n);
+  if (n < 64) return air_scalar_memchr(s, c, n);
   unsigned features = air_cpu_features();
   if ((features & AIR_CPU_AVX2) && air_mem_avx2_available())
     return air_memchr_avx2(s, c, n);
