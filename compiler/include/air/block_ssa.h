@@ -336,7 +336,7 @@ static inline AirSsaStats air_global_ssa(AirFunction *f, AirAllocation *a) {
 enum { AIR_VSSA_HOMES = 8 };
 
 typedef struct {
-  unsigned homes, forwards, copies_dead, phi_copies, split_blocks;
+  unsigned homes, forwards, copies_dead, phi_copies, split_blocks, reg_phis;
 } AirVSsaStats;
 
 static int air_vssa_is_vector(AirOp op) {
@@ -418,7 +418,7 @@ static void air_vssa_transfer(AirFunction *f, unsigned block, uint8_t *state,
 static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
   AirVSsaStats stats = {0};
   if (!f || !a || f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_SSA_LIMIT || f->npins || f->nasms || f->ncalls)
+      f->nv > AIR_SSA_LIMIT || f->npins || f->nasms)
     return stats;
   int64_t homes[AIR_VSSA_HOMES];
   unsigned nh = 0;
@@ -496,6 +496,7 @@ static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
    * Blocks are appended, so existing indices stay valid; this needs spare
    * bcap/vcap and is skipped otherwise. */
   unsigned pending_merge = UINT_MAX, pending_home = UINT_MAX;
+  int skip_live = 0;
   uint64_t pending_preds = 0;
   int64_t pending_phi_off = 0;
   {
@@ -538,7 +539,43 @@ static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
       if (valid && read != UINT_MAX)
         for (unsigned i = f->block[merge].start; i < read; ++i)
           if (f->v[i].op == AIR_NOP && !a->last[i]) { nop = i; break; }
-      if (valid && nop != UINT_MAX) {
+      int did_reg = 0;
+      if (valid && nop != UINT_MAX && f->varcap > f->nvars &&
+          f->v[read].op == AIR_V128_BIN_MEM && (unsigned)f->v[read].aux <= AIR_VEC_XOR) {
+        /* Keep the phi in an XMM-homed AirVar across the edge; the allocator
+         * spills it to its slot when no XMM is free or it crosses a call. */
+        unsigned slot = f->nvars;
+        f->vars[slot] = (AirVar){.type = AIR_F64};
+        f->nvars++;
+        f->v[nop] = (AirValue){.op = AIR_VGET, .type = AIR_F64, .imm = slot};
+        AirValue *rv = &f->v[read];
+        rv->op = AIR_V128_BIN_RR;
+        if (air_vssa_home(f, rv->b, homes, nh) == (int)phi_home) rv->b = nop;
+        if (air_vssa_home(f, rv->c, homes, nh) == (int)phi_home) rv->c = nop;
+        for (uint64_t q = g.pred[merge]; q;) {
+          unsigned pr = air_cfg_take(&q);
+          int64_t src = homes[out[pr][phi_home] - 1];
+          unsigned start = f->nv;
+          unsigned psrc = f->nv;
+          f->v[f->nv++] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+                                     .imm = (uint64_t)src};
+          unsigned pval = f->nv;
+          f->v[f->nv++] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_F64,
+                                     .a = psrc};
+          f->v[f->nv++] = (AirValue){.op = AIR_VSET, .type = AIR_F64,
+                                     .a = pval, .imm = slot};
+          unsigned blk = f->nb++;
+          f->block[blk] = (AirBlock){start, f->nv, 0, merge, AIR_JMP, 0};
+          if ((f->block[pr].exit == AIR_JMP || f->block[pr].exit == AIR_JNZ) &&
+              f->block[pr].target == merge)
+            f->block[pr].target = blk;
+          stats.split_blocks++;
+        }
+        stats.reg_phis++;
+        skip_live = 1;
+        did_reg = 1;
+      }
+      if (!did_reg && valid && nop != UINT_MAX) {
         int64_t phi = -((int64_t)(f->frame_size + 15) & ~(int64_t)15) - 16;
         f->frame_size = (int)-phi;
         f->v[nop] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
@@ -552,6 +589,7 @@ static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
         pending_home = phi_home;
         pending_preds = g.pred[merge];
         pending_phi_off = phi;
+        skip_live = 1;
         stats.phi_copies++;
       }
     }
@@ -561,7 +599,7 @@ static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
    * destination is dead on that path, even if another path reads it. Skip it
    * after phi materialization: the appended copies are not in AirAllocation
    * and the surviving source definitions must not be removed. */
-  if (pending_merge == UINT_MAX) {
+  if (!skip_live) {
   uint8_t live_in[AIR_CFG_MAX_BLOCKS] = {0};
   int changed2 = 1;
   unsigned budget2 = (nh + 2) * f->nb + 8;

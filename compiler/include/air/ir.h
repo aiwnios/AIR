@@ -366,7 +366,7 @@ typedef struct {
   unsigned graph_merges, graph_home_defs, graph_call_splits, graph_max_degree;
   unsigned remat_values, spill_slots, cfg_threads, cfg_blocks;
   /* Vector memory-home SSA: homes found, forwarded reads, dead copies. */
-  unsigned vssa_homes, vssa_forwards, vssa_copies_dead;
+  unsigned vssa_homes, vssa_forwards, vssa_copies_dead, vssa_reg_phis;
 } AirX64OptStats;
 
 typedef struct AirFunction {

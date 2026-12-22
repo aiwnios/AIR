@@ -135,3 +135,9 @@ AIR_OPCODE(AIR_V256_LANE_MEM, v256_lane_mem)
  * bytes (a=src) and returns one bit per byte. */
 AIR_OPCODE(AIR_X64_V256_CMP, x64_v256_cmp)
 AIR_OPCODE(AIR_X64_V256_MOVEMASK, x64_v256_movemask)
+/* Register-carried 128-bit values for vector SSA: load a 16-byte home into an
+ * XMM value, store it back, or combine two XMM values into a memory home
+ * (a=dst, b/c=values, aux=AirVecBitOp). */
+AIR_OPCODE(AIR_V128_LOAD, v128_load)
+AIR_OPCODE(AIR_V128_STORE, v128_store)
+AIR_OPCODE(AIR_V128_BIN_RR, v128_bin_rr)

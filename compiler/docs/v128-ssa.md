@@ -63,9 +63,14 @@ splitting or global register allocation is needed.
   targets phi-home normalization plus liveness-driven cleanup, and the full
   value-phi needs stage 3. Implemented so far: cross-block fact meet,
   same-block and NOP-rematerialized forwarding, and per-path liveness DSE.
-- **Stage 3 (design).** A first-class V128 value class in `AirValue`, XMM
-  home allocation, spill/reload rules, and register-form `AIR_V128_*`
-  operations. Then vector phis can stay in registers instead of memory.
+- **Stage 3 (design, first subset implemented).** A first-class V128 value
+  class in `AirValue`, XMM home allocation, spill/reload rules, and
+  register-form `AIR_V128_*` operations. Then vector phis can stay in
+  registers instead of memory. Implemented subset: the phi home is an
+  `AirVar` of type `AIR_F64` carrying a raw 128-bit XMM payload, with
+  `AIR_V128_LOAD/STORE/BIN_RR` register-form ops. The existing allocator
+  gives it an XMM home when one is free and spills it to its frame slot
+  across a call or under pressure; tests cover both.
   Design sketch:
   1. *Value class.* Add `AIR_V128` to `AirType` (16 bytes, no scalar
      arithmetic), and `AirVar.type = AIR_V128` for slot homes. Value

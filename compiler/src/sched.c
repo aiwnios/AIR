@@ -138,15 +138,18 @@ static MemKind classify_mem(const AirFunction *f, const AirValue *v) {
   if (v->op == AIR_RAW_ASM && !air_value_memory_barrier(f, v)) return MEM_NONE;
   switch (v->op) {
   case AIR_LOAD:
+  case AIR_V128_LOAD:
   case AIR_MEMCMP_SMALL:
   case AIR_MEMCHR:
   case AIR_STRLEN:
     return MEM_LOAD;
   case AIR_STORE:
+  case AIR_V128_STORE:
   case AIR_MEMSET_SMALL:
     return MEM_STORE;
   case AIR_MEMCPY_SMALL:
   case AIR_V128_BIN_MEM:
+  case AIR_V128_BIN_RR:
   case AIR_V128_LANE_MEM:
   case AIR_V256_LANE_MEM:
   case AIR_X64_V256_CMP:

@@ -4100,6 +4100,29 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_store_result_gpr(s,a,L,i,dst);
         break;
       }
+      case AIR_V128_LOAD: {
+        unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
+        unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        x64_movdqu_ldst(s,dst,addr,0,0);
+        x64_store_result_xmm(s,a,L,i,dst);
+        break;
+      }
+      case AIR_V128_STORE: {
+        unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned val=x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp0);
+        x64_movdqu_ldst(s,val,addr,0,1);
+        break;
+      }
+      case AIR_V128_BIN_RR: {
+        unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned x=x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp0);
+        unsigned y=x64_read_xmm(s,f,a,L,v->c,x64_xmm_tmp1);
+        static const uint8_t code[]={0xdb,0xeb,0xef};
+        x64_pd_op(s,code[v->aux],x,y);
+        x64_movdqu_ldst(s,x,addr,0,1);
+        x64_store_result_gpr(s,a,L,i,addr);
+        break;
+      }
       case AIR_X64_V128_CMP: {
         unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);

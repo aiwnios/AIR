@@ -69,6 +69,18 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
         "2 = strlen u64 0 0 0 0 0\nret 2\n");
+    if (op == AIR_V128_LOAD)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = imm u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
+        "2 = v128_load f64 0 0 0 0 0\nret 0\n");
+    if (op == AIR_V128_STORE)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 f64\nblock 0\n"
+        "0 = imm u64 0 0 0 0 0\n1 = arg f64 0 0 0 0 0\n"
+        "2 = v128_store f64 0 1 0 0 0\nret 0\n");
+    if (op == AIR_V128_BIN_RR)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 f64\nblock 0\n"
+        "0 = imm u64 0 0 0 0 0\n1 = arg f64 0 0 0 0 0\n"
+        "2 = v128_bin_rr u64 0 1 1 0 0\nret 0\n");
     if (op == AIR_X64_PAUSE)
       n = snprintf(text,sizeof text,"air 3\nfn f u64\nblock 0\n"
         "0 = imm u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"

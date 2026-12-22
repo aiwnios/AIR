@@ -120,8 +120,9 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
       f->x64_opt_stats->vssa_homes = vs.homes;
       f->x64_opt_stats->vssa_forwards = vs.forwards;
       f->x64_opt_stats->vssa_copies_dead = vs.copies_dead;
+      f->x64_opt_stats->vssa_reg_phis = vs.reg_phis;
     }
-    if (vs.forwards || vs.copies_dead) ok = air_valid(f) && air_optimize(f, &a);
+    if (vs.forwards || vs.copies_dead || vs.reg_phis) ok = air_valid(f) && air_optimize(f, &a);
   }
   if (ok && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_LICM)) {
     /* One bounded hoist, and no speculation of C memory (even private
