@@ -21,6 +21,7 @@
 typedef struct {
   int pos, neg;
   uint64_t k;
+  int64_t dot; /* coefficient of the current-location offset folded into k */
 } Expr;
 typedef struct {
   struct IasElfSection s;
@@ -46,6 +47,8 @@ typedef struct {
   Expr ex;
   unsigned line;
   int pushed_side, absolute_only;
+  int64_t dot;      /* coefficient of '.' in ex.k, 0 when absent */
+  uint64_t dot_off; /* '.' value when the expression was parsed */
 } Fix;
 typedef struct { int sec; uint64_t off; } CfiSite;
 typedef struct { int sec; uint64_t start, pad, align; unsigned fill; int code, explicit_fill; } AlignSite;
@@ -87,6 +90,8 @@ typedef struct {
   int current, previous, stack[64], depth;
   unsigned line, flags;
   int dot_seen;   /* an expression in this line used '.' */
+  int dot_count;  /* '.' occurrences in the current expression */
+  uint64_t dot_off; /* location of the last '.' in the current expression */
   int no_relax;   /* '.' was baked into data or .set: offsets must not move */
   /* GNU property note state, accumulated from textual instructions only
      (machine-code .byte runs are data to the assembler, as they are to GAS). */
@@ -320,19 +325,19 @@ static Expr ex_add(As *a, Expr x, Expr y, int sub) {
   if (x.neg >= 0 && y.neg >= 0)
     die(a, 1, "unsupported symbol sum");
   return (Expr){x.pos >= 0 ? x.pos : y.pos, x.neg >= 0 ? x.neg : y.neg,
-                x.k + y.k};
+                x.k + y.k, x.dot + y.dot};
 }
 static int absolute_expr(const Expr *e) { return e->pos < 0 && e->neg < 0; }
 static Expr ex_mul(As *a, Expr x, Expr y) {
   if (absolute_expr(&x))
-    return (Expr){y.pos, y.neg, y.k * x.k};
+    return (Expr){y.pos, y.neg, y.k * x.k, y.dot * (int64_t)x.k};
   if (absolute_expr(&y))
-    return (Expr){x.pos, x.neg, x.k * y.k};
+    return (Expr){x.pos, x.neg, x.k * y.k, x.dot * (int64_t)y.k};
   die(a, 1, "unsupported symbol product");
-  return (Expr){-1, -1, 0};
+  return (Expr){-1, -1, 0, 0};
 }
 static Expr ex_abs_op(As *a, Expr x, Expr y, int op) {
-  if (!absolute_expr(&x) || !absolute_expr(&y))
+  if (!absolute_expr(&x) || !absolute_expr(&y) || x.dot || y.dot)
     die(a, 1, "operator requires absolute operands");
   switch (op) {
     case '/': if (!y.k) die(a, -1, "division by zero"); x.k /= y.k; break;
@@ -356,23 +361,26 @@ static Expr primary(As *a, char **p) {
     return e;
   }
   if (isnum(*p))
-    return (Expr){-1, -1, number(a, p)};
+    return (Expr){-1, -1, number(a, p), 0};
   int id;
   if (**p == '.' && !ident((*p)[1])) {
     (*p)++;
     id = secbase(a);
     a->dot_seen = 1;
-    return (Expr){id, -1, a->sec[a->current].s.size};
+    a->dot_count++;
+    a->dot_off = a->sec[a->current].s.size;
+    return (Expr){id, -1, a->dot_off, 1};
   }
   id = nameref(a, p);
   a->sym[id].referenced = 1;
-  return (Expr){id, -1, 0};
+  return (Expr){id, -1, 0, 0};
 }
 static Expr unary(As *a, char **p) {
   space(p);
   if (take(p, '-')) {
     Expr e = unary(a, p);
     e.k = 0 - e.k;
+    e.dot = -e.dot;
     int t = e.pos;
     e.pos = e.neg;
     e.neg = t;
@@ -447,7 +455,11 @@ static Expr ex_or(As *a, char **p) {
     else return e;
   }
 }
-static Expr expr(As *a, char **p) { return ex_or(a, p); }
+static Expr expr(As *a, char **p) {
+  a->dot_count = 0;
+  a->dot_off = 0;
+  return ex_or(a, p);
+}
 static void append(As *a, const unsigned char *p, size_t n, unsigned fill) {
   Section *t = a->sec + a->current;
   uint64_t off = t->s.size;
@@ -492,8 +504,17 @@ static void fixup(As *a, Expr e, int type, int width, uint64_t offset,
   EXTEND(a, fix, nf, cf);
   int side = a->depth && a->current != a->stack[0] &&
              !(a->sec[a->current].s.flags & SHF_EXECINSTR);
-  a->fix[a->nf++] =
-      (Fix){a->current, width, type, raw, offset, e, a->line, side, 0};
+  Fix *z = a->fix + a->nf++;
+  *z = (Fix){a->current, width, type, raw, offset, e, a->line, side, 0, 0, 0};
+  z->dot = e.dot;
+  z->dot_off = a->dot_off;
+  if (e.dot) {
+    /* One dot per relocation can be tracked through later shrinks. */
+    if (a->dot_count > 1)
+      a->no_relax = 1;
+    else
+      a->dot_seen = 0;
+  }
 }
 static int startsec(As *a, const char *n, uint32_t ty, uint64_t fl,
                     uint64_t entsize, int explicit) {
@@ -1278,7 +1299,7 @@ static void statement(As *a, char *s) {
       if (ins.reloc_offset > ins.size ||
           (unsigned)width > ins.size - ins.reloc_offset)
         die(a, -1, "invalid encoder fixup");
-      fixup(a, (Expr){id, -1, addend}, elf_kind, width,
+      fixup(a, (Expr){id, -1, addend, 0}, elf_kind, width,
             a->sec[a->current].s.size + ins.reloc_offset, 0);
     }
     append_code(a, ins.bytes, ins.size);
@@ -1548,7 +1569,7 @@ static void emit_cfi(As *a) {
     a->current = (int)rel[i].code_section;
     int sym = secbase(a);
     a->current = eh;
-    fixup(a, (Expr){sym, -1, (uint64_t)rel[i].addend}, R_X86_64_PC32, 4,
+    fixup(a, (Expr){sym, -1, (uint64_t)rel[i].addend, 0}, R_X86_64_PC32, 4,
           rel[i].offset, 1);
   }
 }
@@ -1591,7 +1612,7 @@ static void emit_debug(As *a) {
     a->current = r->to_debug ? ids[r->section] : (int)r->section;
     int sym = secbase(a);
     a->current = ids[r->from];
-    fixup(a, (Expr){sym, -1, r->addend},
+    fixup(a, (Expr){sym, -1, r->addend, 0},
           r->width == 8 ? R_X86_64_64 : R_X86_64_32, (int)r->width, r->site, 1);
   }
 }
@@ -1659,9 +1680,15 @@ static void drop_range(As *a, int sec, uint64_t from, uint64_t to) {
     else if (y->s.size && y->s.value + y->s.size > from)
       y->s.size -= remove; /* a .size range spanning the removed bytes */
   }
-  for (size_t i = 0; i < a->nf; i++)
+  for (size_t i = 0; i < a->nf; i++) {
     if (a->fix[i].sec == sec && a->fix[i].off >= to)
       a->fix[i].off -= remove;
+    if (a->fix[i].dot && a->fix[i].dot_off >= to) {
+      a->fix[i].dot_off -= remove;
+      /* k contains dot * dot_off; the dot term follows the moved location. */
+      a->fix[i].ex.k -= (uint64_t)(a->fix[i].dot * (int64_t)remove);
+    }
+  }
   for (size_t i = 0; i < a->nrows; i++)
     if (a->rows[i].section == (uint32_t)sec && a->rows[i].address >= to)
       a->rows[i].address -= remove;
