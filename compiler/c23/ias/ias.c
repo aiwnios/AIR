@@ -33,7 +33,8 @@ typedef struct {
 typedef struct {
   struct IasElfSymbol s;
   Expr alias;
-  int aliased, resolving, bound, needed, defined;
+  Expr size_expr;
+  int aliased, resolving, bound, needed, defined, pending_size;
   unsigned numeric_occurrence;
   int referenced, discarded_alias;
 } Symbol;
@@ -583,9 +584,11 @@ static void section(As *a, char *p) {
   if (*p++ != '"')
     die(a, 1, "expected quoted section flags");
   uint64_t fl = 0, default_flags;
+  bool explicit_flags = false;
   unsigned t;
   section_defaults(n, &t, &default_flags);
   for (; *p && *p != '"'; p++) {
+    explicit_flags = true;
     switch (*p) {
     case 'a':
       fl |= SHF_ALLOC;
@@ -642,7 +645,15 @@ static void section(As *a, char *p) {
       die(a, -1, "zero merge entry size");
   }
   end(a, p);
-  selectsec(a, startsec(a, n, t, fl | default_flags, ent, 1));
+  /* GAS keeps the name-derived defaults when the quoted flags are a subset of
+     them; a flag outside the defaults is used exactly as written. An empty or
+     omitted flag string always means the defaults. */
+  uint64_t out_flags = default_flags;
+  if (explicit_flags && (fl & ~default_flags))
+    out_flags = fl;
+  else
+    out_flags = fl | default_flags;
+  selectsec(a, startsec(a, n, t, out_flags, ent, 1));
 }
 static int width_type(int w) {
   return w == 1   ? R_X86_64_8
@@ -1048,8 +1059,19 @@ static void directive(As *a, char *d, char *p) {
     expect(a, &p, ',');
     Expr e = expr(a, &p);
     end(a, p);
-    uint64_t sz = absolute(a, e);
-    a->sym[id].s.size = sz;
+    Symbol *y = a->sym + id;
+    bool ready = true;
+    if (e.pos >= 0 && (!a->sym[e.pos].defined || a->sym[e.pos].aliased))
+      ready = false;
+    if (e.neg >= 0 && (!a->sym[e.neg].defined || a->sym[e.neg].aliased))
+      ready = false;
+    if (ready)
+      y->s.size = absolute(a, e);
+    else {
+      /* Forward label or unresolved alias: evaluate once symbols settle. */
+      y->size_expr = e;
+      y->pending_size = 1;
+    }
     a->dot_seen = 0; /* .size ranges are adjusted when a branch shrinks */
   } else if (IS(".set") || IS(".equ")) {
     int id = nameref(a, &p);
@@ -1058,12 +1080,16 @@ static void directive(As *a, char *d, char *p) {
     end(a, p);
     Symbol *y = a->sym + id;
     if (y->defined) {
-      /* Repeating an identical alias is a no-op. Other .set mutations can
-       * affect which expression earlier uses bind to, and need a versioned
-       * symbol model rather than last assignment wins. */
+      /* Repeating an identical alias is a no-op. An unreferenced alias may be
+       * reassigned; references before a reassignment would need a versioned
+       * symbol model. */
       if (y->aliased && y->alias.pos == e.pos && y->alias.neg == e.neg &&
           y->alias.k == e.k)
         return;
+      if (!y->referenced && y->aliased) {
+        y->alias = e;
+        return;
+      }
       die(a, 1, "redefinition with .set");
     }
     y->alias = e;
@@ -1795,6 +1821,11 @@ static void finish(As *a, FILE *out) {
   emit_note(a);
   for (size_t i = 0; i < a->ny; i++)
     resolve_alias(a, (int)i, 0);
+  for (size_t i = 0; i < a->ny; i++)
+    if (a->sym[i].pending_size) {
+      a->sym[i].s.size = absolute(a, a->sym[i].size_expr);
+      a->sym[i].pending_size = 0;
+    }
   if (a->nf)
     a->rels = resize(a, NULL, a->nf, sizeof *a->rels);
   size_t nr = resolve_fixes(a);
@@ -1812,7 +1843,7 @@ static void finish(As *a, FILE *out) {
     const char *n = s->s.name;
     int temp = temporary_symbol(s);
     int keep =
-        s->needed ||
+        s->needed || s->s.size ||
         (!temp && (s->defined || s->bound || s->s.visibility || s->s.type)) ||
         ((a->flags & AIR_IAS_KEEP_LOCALS) && s->defined && n[0] != '\001');
     /* GNU as omits an unreferenced undefined weak declaration: nothing can
