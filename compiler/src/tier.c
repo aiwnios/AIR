@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <time.h>
 #include "air/tier.h"
+#include "air/tier_observe.h"
 #include "tier_prepare.h"
 #if defined(AIR_TIER_OWNER_QUEUE_TEST) && defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
 #include "scalar_profile.h"
@@ -49,6 +50,7 @@ struct AirTierEntry {
   void *tier2_code;             /* Raw Tier-2 body (no countdown prefix). */
   void *tier3_code;             /* Raw Tier-3 body (no countdown prefix). */
   void *handles[4];             /* Host alloc_code handles for T0..T3. */
+  AirTierObserver observer;
   AirTierHost host;
   AirFunction f;                /* Deep-cloned pre-opt IR snapshot for T1/T2. */
   AirTierDataBlob *blobs;       /* Deep-cloned data/external descriptors. */
@@ -629,6 +631,25 @@ static int tier_codegen(AirTarget target, AirFunction *f, AirAllocation *alloc,
   }
 }
 
+static int tier_emit(const AirTierObserver *obs, unsigned tier, AirTarget target,
+    AirFunction *f, AirAllocation *a, AirMachineCode *code, AirRelocs *relocs,
+    AirCompileError *error) {
+  if (!obs || !obs->begin) return tier_codegen(target,f,a,code,relocs,error);
+  AirTierSinks sinks={0};
+  obs->begin(obs->ctx,tier,&sinks);
+  /* Only AIR-owned, exclusive snapshots reach this path. All callback fields
+   * on them were cleared by air_function_clone. */
+  f->x64_cfi=sinks.cfi; f->x64_cfi_context=sinks.ctx;
+  f->x64_debug=sinks.debug; f->x64_debug_context=sinks.ctx;
+  extern int air_x64_emit_observed(AirTarget,AirFunction *,AirAllocation *,
+      AirMachineCode *,AirRelocs *,AirCompileError *,AirX64LayoutObserver,void *);
+  int ok=sinks.layout ? air_x64_emit_observed(target,f,a,code,relocs,error,sinks.layout,sinks.ctx)
+                      : tier_codegen(target,f,a,code,relocs,error);
+  f->x64_cfi=NULL; f->x64_cfi_context=NULL;
+  f->x64_debug=NULL; f->x64_debug_context=NULL;
+  return ok;
+}
+
 static int tier_patch_internal_reloc(AirTarget target, uint8_t *base_rw,
                                      size_t code_off, size_t data_off,
                                      const AirReloc *r, const AirTierDataBlob *blobs,
@@ -835,6 +856,12 @@ static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
   }
 
   free(work_blobs);
+  if (te->observer.accept && !te->observer.accept(te->observer.ctx, (unsigned)slot_idx,
+      handle, (uint8_t *)exec + code_off, code->size)) {
+    te->host.free_code(te->host.ctx,handle);
+    air_compile_fail(error,"host rejected final tier allocation",0);
+    return NULL;
+  }
   te->handles[slot_idx] = handle;
   if (raw_body_out) *raw_body_out = (uint8_t *)exec + code_off;
   if (total_out) *total_out = total;
@@ -1090,7 +1117,7 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
       ok = air_schedule(opt_f, &alloc, te->target_arch, sm, &stats.sched);
   }
   if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
-  if (ok) ok = tier_codegen(te->target_arch, opt_f, &alloc, &code, &relocs, NULL);
+  if (ok) ok = tier_emit(&te->observer,2,te->target_arch, opt_f, &alloc, &code, &relocs, NULL);
 
   void *published = NULL;
   void *raw_t2 = NULL;
@@ -1311,7 +1338,7 @@ void air_tier1_body_dispose(AirTier1Body *body) {
   *body = (AirTier1Body){0};
 }
 
-int air_tier1_prepare_body(AirTarget target, int sched_mode,
+static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int sched_mode,
                            AirFunction *snapshot, AirTier1Body *out) {
   AirFunction legalized = {0};
   int used_legalized = 0;
@@ -1331,7 +1358,7 @@ int air_tier1_prepare_body(AirTarget target, int sched_mode,
       ok = air_schedule(opt_f, &alloc, target, sm, &body.stats.sched);
   }
   if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
-  if (ok) ok = tier_codegen(target, opt_f, &alloc, &body.code, &body.relocs, NULL);
+  if (ok) ok = tier_emit(obs,1,target, opt_f, &alloc, &body.code, &body.relocs, NULL);
 
   air_release_allocation(&alloc);
   if (used_legalized) air_free_integer_copy(&legalized);
@@ -1342,6 +1369,11 @@ int air_tier1_prepare_body(AirTarget target, int sched_mode,
   body.stats.code_bytes = body.code.size;
   *out = body;
   return 1;
+}
+
+int air_tier1_prepare_body(AirTarget target, int sched_mode,
+                           AirFunction *snapshot, AirTier1Body *out) {
+  return tier_prepare_body(NULL,target,sched_mode,snapshot,out);
 }
 
 /* Keep host-owned code publication, telemetry and failure recovery here.
@@ -1407,7 +1439,10 @@ static int tier_owner_profile(const AirTierEntry *te) {
   /* No live/external PGO, runtime inlining, direct dispatch mutation, or
    * non-word ABI until the owner can freeze these policies explicitly. */
   const AirFunction *f = &te->f;
-  return te->target_arch == AIR_TARGET_X64_SYSV && !te->skip_t1 &&
+  /* Detached generation preparation carries no synchronous host observer.
+   * Keep the experimental owner queue off for explicitly observed entries. */
+  return !te->observer.begin && !te->observer.accept && !te->observer.retire &&
+         te->target_arch == AIR_TARGET_X64_SYSV && !te->skip_t1 &&
          te->enable_live_pgo < 0 && !te->pgo_profile && !te->pgo_counters &&
          !te->host.inline_fn && !te->direct_patch && !te->dispatch_slot &&
          !te->nblobs && !f->nvars && !f->is_aot && !f->use_avx &&
@@ -1514,7 +1549,7 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
    * prepare-body helper does not take; run it on the cloned function just
    * before the helper's optimize/schedule/codegen. */
   if (ok) tier_slp_function(te, &f, &pre_stats, NULL, NULL);
-  if (ok) (void)air_tier1_prepare_body(te->target_arch, te->t1_sched_mode, &f, &body);
+  if (ok) (void)tier_prepare_body(&te->observer,te->target_arch, te->t1_sched_mode, &f, &body);
   body.stats.inlined_calls = inlined_calls;
   body.stats.slp_widenings += pre_stats.slp_widenings;
   body.stats.unrolled_loops += pre_stats.unrolled_loops;
@@ -1641,7 +1676,8 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
                              host, host ? AIR_TIER_HOST_ABI_OFFSET : 0, error);
 }
 
-AirTierEntry *air_tier_compile_ex(AirTarget target, const AirFunction *f,
+static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
+                                  AirTarget target, const AirFunction *f,
                                   const AirTierDataBlob *blobs, size_t nblobs,
                                   const AirTierConfig *cfg, size_t cfg_size,
                                   const AirTierHost *host, size_t host_size,
@@ -1675,6 +1711,7 @@ AirTierEntry *air_tier_compile_ex(AirTarget target, const AirFunction *f,
   }
   te->target_arch = target;
   te->host = *host;
+  if (obs) te->observer=*obs;
   te->has_loop = (uint8_t)tier_has_backedge(f);
   if (cfg) {
     te->t1_sched_mode = cfg->t1_sched_mode;
@@ -1781,7 +1818,7 @@ AirTierEntry *air_tier_compile_ex(AirTarget target, const AirFunction *f,
   /* Tier-0 stays the baseline: no SSA/mem2reg here. Scoped mem2reg runs only
    * on the T1/T2 promotion paths (tier_promote_t1_impl/tier_promote_t2_impl)
    * after inlining, where it is bounded and profitable. */
-  if (ok) ok = tier_codegen(target, opt_f, &alloc, &code, &relocs, error);
+  if (ok) ok = tier_emit(obs,0,target, opt_f, &alloc, &code, &relocs, error);
 
   void *raw_t0 = NULL;
   void *t0_prefix = NULL;
@@ -1814,6 +1851,25 @@ AirTierEntry *air_tier_compile_ex(AirTarget target, const AirFunction *f,
   if (te->direct_patch && te->dispatch_slot)
     __atomic_store_n(te->dispatch_slot, t0_prefix, __ATOMIC_RELEASE);
   return te;
+}
+
+AirTierEntry *air_tier_compile_ex(AirTarget target, const AirFunction *f,
+                                  const AirTierDataBlob *blobs, size_t nblobs,
+                                  const AirTierConfig *cfg, size_t cfg_size,
+                                  const AirTierHost *host, size_t host_size,
+                                  AirCompileError *error) {
+  return tier_compile_ex(NULL, target, f, blobs, nblobs, cfg, cfg_size,
+                         host, host_size, error);
+}
+AirTierEntry *air_tier_compile_x64_observed(AirTarget t,const AirFunction *f,
+    const AirTierDataBlob *b,size_t n,const AirTierConfig *c,const AirTierHost *h,
+    AirCompileError *e,const AirTierObserver *obs) {
+  if (!obs || (t!=AIR_TARGET_X64_SYSV && t!=AIR_TARGET_X64_WIN64)) {
+    air_compile_fail(e,"x64 tier observer requires x64 target and observer",0);
+    return NULL;
+  }
+  return tier_compile_ex(obs,t,f,b,n,c,c?AIR_TIER_CONFIG_ABI_OFFSET:0,
+                         h,h?AIR_TIER_HOST_ABI_OFFSET:0,e);
 }
 
 #if defined(AIWN_EXPERIMENTAL_TIER_LIFECYCLE)
@@ -1952,6 +2008,8 @@ int air_tier_promote(AirTierEntry *te, uint8_t target_tier) {
 void air_tier_entry_free(AirTierEntry *te) {
   if (!te) return;
   for (int i = 0; i < 4; i++) {
+    if (te->handles[i] && te->observer.retire)
+      te->observer.retire(te->observer.ctx,(unsigned)i,te->handles[i]);
     if (te->handles[i] && te->host.free_code)
       te->host.free_code(te->host.ctx, te->handles[i]);
     te->handles[i] = NULL;

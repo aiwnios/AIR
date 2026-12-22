@@ -322,3 +322,50 @@ void air_machine_code_dispose(AirMachineCode *out) {
   free(out->bytes);
   *out = (AirMachineCode){0};
 }
+
+/* An observer is scoped to one synchronous compile, not retained on the IR.
+ * The matching stats pointer follows AIR-owned IR clones. Saving the previous
+ * observer also permits nested compilations in the callback. */
+#include "air/x64_observe.h"
+typedef struct { AirX64OptStats *owner; AirX64LayoutObserver fn; void *ctx; } LayoutObserver;
+static _Thread_local LayoutObserver current_layout_observer;
+void air_x64_notify_layout(const AirFunction *f, const AirAllocation *a, int32_t var_base,
+    const unsigned *blocks, const unsigned *terms, const uint8_t *code, size_t size) {
+  LayoutObserver current=current_layout_observer;
+  if (current.fn && current.owner==f->x64_opt_stats) {
+    current_layout_observer=(LayoutObserver){0};
+    current.fn(current.ctx,f,a,var_base,blocks,terms,code,size);
+    current_layout_observer=current;
+  }
+}
+int air_compile_x64_observed(AirTarget target, AirFunction *f, AirMachineCode *code,
+    AirRelocs *relocs, AirCompileError *error, AirX64LayoutObserver observer, void *ctx) {
+  if (!f || !observer || (target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64))
+    return air_compile_fail(error, "x64 layout observer requires an x64 target, function and observer", 0);
+  AirX64OptStats *saved=f->x64_opt_stats;
+  AirX64OptStats temporary={0};
+  if (!saved) f->x64_opt_stats=&temporary;
+  LayoutObserver previous=current_layout_observer;
+  current_layout_observer=(LayoutObserver){f->x64_opt_stats,observer,ctx};
+  int ok=air_compile_detailed(target,f,code,relocs,error);
+  current_layout_observer=previous;
+  f->x64_opt_stats=saved;
+  return ok;
+}
+
+/* Private allocated-codegen entry used by tier.c. Do not rerun optimizers
+ * while collecting the exact generation's offsets. */
+int air_x64_emit_observed(AirTarget target, AirFunction *f, AirAllocation *a,
+    AirMachineCode *code, AirRelocs *relocs, AirCompileError *error,
+    AirX64LayoutObserver observer, void *ctx) {
+  AirX64OptStats *saved=f->x64_opt_stats;
+  AirX64OptStats temporary={0};
+  if (!saved) f->x64_opt_stats=&temporary;
+  LayoutObserver previous=current_layout_observer;
+  current_layout_observer=(LayoutObserver){f->x64_opt_stats,observer,ctx};
+  int ok=target==AIR_TARGET_X64_SYSV ? air_codegen_x64_sysv(f,a,code,relocs,error)
+      : air_codegen_x64_win64(f,a,code,relocs,error);
+  current_layout_observer=previous;
+  f->x64_opt_stats=saved;
+  return ok;
+}

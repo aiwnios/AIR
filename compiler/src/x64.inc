@@ -70,6 +70,11 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRe
       relocs->items[relocs->count++] = (AirReloc){k,r->site,(unsigned)r->data_idx,r->extra,0};
     }
   }
+  if (ok && f->x64_opt_stats) {
+    extern void air_x64_notify_layout(const AirFunction *,const AirAllocation *,int32_t,
+                                      const unsigned *,const unsigned *,const uint8_t *,size_t);
+    air_x64_notify_layout(f,a,layout.var_base_disp,off.block,off.end,code.bytes,code.len);
+  }
   free(layout.arg_is_reg);
   free(layout.arg_loc);
   free(off.value);
