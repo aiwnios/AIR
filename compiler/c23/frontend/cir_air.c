@@ -862,6 +862,11 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned mode=scalar_mem_aux(t,n,true);
     if(t.flags&CIR_VOLATILE)mode|=AIR_MEM_VOLATILE;
     a=put(s,AIR_LOAD,at,a,0,(int)mode,0);
+    /* The native x64 load already extends its entire integer storage.
+       Keep the explicit normalize for padded _BitInt, _Bool, special
+       address spaces and accesses with observable memory effects. */
+    if(s->target==CIR_TARGET_X86_64&&t.kind==CIR_INT&&!(t.flags&~CIR_UNSIGNED)&&
+       (n==1||n==2||n==4)&&t.bits==8*n)return a;
     return normalize(s,a,t);
   }
   case CIR_STORE:{
@@ -2311,6 +2316,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.f.is_aot=options->schedule!=CIR_SCHEDULE_FAST;
     }
     translate(&s);
+    if(s.verbose_asm&&s.target==CIR_TARGET_X86_64)
+      fprintf(out,"\t# AIR lowered %s: values=%u\n",s.src->name,s.f.nv);
     if(s.src->ms_abi&&s.f.x64_no_sse)require_ms_entry_gpr_body(s.src);
     /* Project the shared hazard graph onto AIR value ids for the pre-RA
        scheduler (used by RISC targets; x86-64 never runs it). */
