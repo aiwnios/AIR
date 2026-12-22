@@ -464,7 +464,7 @@ static int s390x_can_omit_frame(const S390xLayout *l) {
 
 static void s390x_prologue(S390xLayout *l) {
   AirS390xCode *s = l->s;
-  /* Save caller-preserved r6..r15 in caller's 160-byte save area (48..120). */
+  /* Save caller-preserved r6..r15 in caller's 160-byte save area (48..128). */
   s390x_rsy(s, 0xebu, 0x24u, 6, 15, l->sp, 48); /* stmg r6,r15,48(r15) */
   if (l->f->is_vararg) {
     s390x_rsy(s, 0xebu, 0x24u, 2, 5, l->sp, 16); /* stmg r2,r5,16(r15) */
