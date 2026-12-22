@@ -573,14 +573,15 @@ static char *dup_cstr(const char *s) {
 #define VM_ATOMIC_LOAD(p) (*(p))
 #endif
 
-static int vm_multithreaded(const AirBcVm *vm) {
-  return vm && vm->shared && VM_ATOMIC_LOAD(&vm->shared->nthreads) > 1;
-}
 static void vm_heap_lock(AirBcVm *vm) {
-  if (vm_multithreaded(vm)) vm_lock((AirVmLock *)vm->shared->alloc_lock);
+  /* Unconditional: the number of attached threads can change while a heap
+   * operation is in flight.  Keying the lock on a live count let a 2 -> 1
+   * transition skip the unlock (leaking a held mutex) and a 1 -> 2
+   * transition run unlocked against a locked peer. */
+  vm_lock((AirVmLock *)vm->shared->alloc_lock);
 }
 static void vm_heap_unlock(AirBcVm *vm) {
-  if (vm_multithreaded(vm)) vm_unlock((AirVmLock *)vm->shared->alloc_lock);
+  vm_unlock((AirVmLock *)vm->shared->alloc_lock);
 }
 
 static void vm_refresh_shared(AirBcVm *vm) {
@@ -838,8 +839,12 @@ static AirInterpretStatus host_cond_wait(AirBcVm *vm, void *ctx,
   vm_mutex_lock(&cond->mutex);
   vm_mutex_unlock(&mutex->mutex);
   vm_cond_wait(&cond->cond, &cond->mutex);
-  vm_mutex_lock(&mutex->mutex);
+  /* Release the condition mutex before re-acquiring the guest mutex.
+   * host_cond_signal() takes cond->mutex while its caller holds the guest
+   * mutex; holding both in the opposite order here deadlocks.  The predicate
+   * is re-checked by the caller under the guest mutex, so no wakeup is lost. */
   vm_mutex_unlock(&cond->mutex);
+  vm_mutex_lock(&mutex->mutex);
   return AIR_INTERPRET_OK;
 #endif
 }
@@ -1748,7 +1753,10 @@ static AirVmLock *vm_stripe(AirBcVm *vm, uint64_t addr) {
 
 static uint64_t vm_mem_load(const AirBcVm *vm, size_t addr, unsigned width) {
   const uint8_t *p = vm->mem_base + addr;
-  if (!vm_multithreaded(vm) || (addr % width) != 0) return read_le(p, width);
+  /* Naturally aligned guest words always use real atomics: the thread count
+   * is dynamic, so "currently single-threaded" is not a stable property and
+   * must never downgrade an atomic to a plain access. */
+  if ((addr % width) != 0) return read_le(p, width);
 #if defined(__GNUC__) || defined(__clang__)
   switch (width) {
   case 1: return __atomic_load_n((const uint8_t *)p, __ATOMIC_RELAXED);
@@ -1763,7 +1771,7 @@ static uint64_t vm_mem_load(const AirBcVm *vm, size_t addr, unsigned width) {
 
 static void vm_mem_store(const AirBcVm *vm, size_t addr, unsigned width, uint64_t val) {
   uint8_t *p = vm->mem_base + addr;
-  if (!vm_multithreaded(vm) || (addr % width) != 0) { write_le(p, width, val); return; }
+  if ((addr % width) != 0) { write_le(p, width, val); return; }
 #if defined(__GNUC__) || defined(__clang__)
   switch (width) {
   case 1: __atomic_store_n((uint8_t *)p, (uint8_t)val, __ATOMIC_RELAXED); break;
@@ -1797,19 +1805,6 @@ static AirInterpretStatus vm_atomic_rmw(AirBcVm *vm, uint64_t addr, unsigned wid
     return AIR_INTERPRET_INVALID;
   if (!range_ok(vm->mem_size, addr, width)) return AIR_INTERPRET_MEMORY_BOUNDS;
   uint8_t *p = vm->mem_base + (size_t)addr;
-  if (!vm_multithreaded(vm)) {
-    uint64_t old = read_le(p, width), next = old;
-    switch (op) {
-    case AIR_RMW_ADD: next = old + operand; break;
-    case AIR_RMW_SUB: next = old - operand; break;
-    case AIR_RMW_AND: next = old & operand; break;
-    case AIR_RMW_OR:  next = old | operand; break;
-    default:          next = old ^ operand; break;
-    }
-    write_le(p, width, mask_width(next, width));
-    *old_out = old;
-    return AIR_INTERPRET_OK;
-  }
 #if defined(__GNUC__) || defined(__clang__)
   if ((addr % width) == 0) {
     atomic_thread_fence(memory_order_seq_cst);
@@ -1846,12 +1841,6 @@ static AirInterpretStatus vm_atomic_cas(AirBcVm *vm, uint64_t addr, unsigned wid
     return AIR_INTERPRET_INVALID;
   if (!range_ok(vm->mem_size, addr, width)) return AIR_INTERPRET_MEMORY_BOUNDS;
   uint8_t *p = vm->mem_base + (size_t)addr;
-  if (!vm_multithreaded(vm)) {
-    uint64_t cur = read_le(p, width);
-    if (cur == mask_width(expected, width)) write_le(p, width, mask_width(replacement, width));
-    *old_out = cur;
-    return AIR_INTERPRET_OK;
-  }
 #if defined(__GNUC__) || defined(__clang__)
   if ((addr % width) == 0) {
     atomic_thread_fence(memory_order_seq_cst);
@@ -1880,11 +1869,6 @@ static AirInterpretStatus vm_atomic_exchange(AirBcVm *vm, uint64_t addr, unsigne
     return AIR_INTERPRET_INVALID;
   if (!range_ok(vm->mem_size, addr, width)) return AIR_INTERPRET_MEMORY_BOUNDS;
   uint8_t *p = vm->mem_base + (size_t)addr;
-  if (!vm_multithreaded(vm)) {
-    *old_out = read_le(p, width);
-    write_le(p, width, value);
-    return AIR_INTERPRET_OK;
-  }
 #if defined(__GNUC__) || defined(__clang__)
   if ((addr % width) == 0) {
     switch (width) {
@@ -1910,7 +1894,7 @@ static AirInterpretStatus vm_atomic_load(AirBcVm *vm, uint64_t addr, unsigned wi
     return AIR_INTERPRET_INVALID;
   if (!range_ok(vm->mem_size, addr, width)) return AIR_INTERPRET_MEMORY_BOUNDS;
   const uint8_t *p = vm->mem_base + (size_t)addr;
-  if (!vm_multithreaded(vm) || (addr % width) != 0) {
+  if ((addr % width) != 0) {
     *value_out = read_le(p, width);
     return AIR_INTERPRET_OK;
   }
@@ -2361,25 +2345,11 @@ static int maybe_try_jit(AirBcVm *vm, unsigned fn_idx) {
   if (e->import_idx != AIR_VM_IMPORT_NONE || !e->fn) return 0;
   if (!vm->jit_compile || !air_vm_host_supports_jit()) return 0;
 
-  if (!vm_multithreaded(vm)) {
-    if (e->jit_attempted) return 0;
-    if (vm->mode == AIR_VM_MODE_AUTO && e->exec_count < e->hot_threshold) return 0;
-    e->jit_attempted = 1;
-    AirVmCompiledFn compiled = NULL;
-    void *handle = NULL;
-    AirInterpretStatus st = vm->jit_compile(vm->jit_ctx, e->fn, fn_idx, &compiled, &handle);
-    if (st == AIR_INTERPRET_OK && compiled) {
-      e->jit_handle = handle;
-      vm_entry_store(e, compiled);
-      return 1;
-    }
-    return 0;
-  }
-
-  /* Multi-threaded: exactly one compiler per function, then an atomic
-   * publish. Other threads either reuse the published entry or stay in the
-   * interpreter for this call. The compiler runs under jit_lock, so a JIT
-   * callback must not re-enter the same VM's tiering APIs. */
+  /* Always serialize compilation/publication through jit_lock: the number of
+   * attached threads is dynamic, so "currently single-threaded" cannot justify
+   * bypassing the lock. Exactly one compiler per function, then an atomic
+   * publish; other threads reuse the published entry or stay interpreted.
+   * A JIT callback must not re-enter the same VM's tiering APIs. */
   if (vm->mode == AIR_VM_MODE_AUTO &&
       VM_ATOMIC_LOAD(&e->exec_count) < e->hot_threshold)
     return 0;
@@ -2882,28 +2852,13 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         break;
       case AIR_BITOP: {
         unsigned op = ((unsigned)v->aux >> 1) & 3u;
-        int lock = (v->aux & 1) != 0;
         int64_t bit = (int64_t)rhs;
         int64_t byte_off = bit >> 3;
         unsigned bit_idx = (unsigned)(bit & 7);
         uint64_t target = (uint64_t)((int64_t)a + byte_off);
         unsigned mask = 1u << bit_idx;
-        if (!lock && !vm_multithreaded(vm)) {
-          uint64_t byte_val = 0;
-          status = air_vm_load_scalar(vm, target, 1u, 0, 0, &byte_val);
-          if (status != AIR_INTERPRET_OK) goto cleanup;
-          x = (byte_val & mask) ? 1u : 0u;
-          if (op == 1) byte_val |= mask;      /* BTS */
-          else if (op == 2) byte_val &= ~mask;/* BTR */
-          else if (op == 3) byte_val ^= mask; /* BTC */
-          if (op) {
-            status = air_vm_store_scalar(vm, target, 1u, 0, byte_val);
-            if (status != AIR_INTERPRET_OK) goto cleanup;
-          }
-          break;
-        }
-        /* Byte atomics are always naturally aligned, so a byte-wide
-         * fetch operation is atomic even in multi-threaded mode. */
+        /* Byte atomics are always naturally aligned, so a byte-wide fetch
+         * operation is atomic regardless of the live thread count. */
         if (!range_ok(vm->mem_size, target, 1u)) {
           status = AIR_INTERPRET_MEMORY_BOUNDS;
           goto cleanup;

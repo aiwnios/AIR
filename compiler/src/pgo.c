@@ -1524,16 +1524,34 @@ int air_pgo_session_set_use_path(AirPgoSession *sess, const char *path) {
   sess->use_path = copy;
   __atomic_store_n(&sess->use_loaded, 0, __ATOMIC_RELEASE);
   sess->use_has_data = 0;
-  air_pgo_profile_free(&sess->use_prof);
-  air_pgo_profile_init(&sess->use_prof);
+  /* Detach the lazy profile under its own lock: attach() walks entries/ht
+   * while holding it, so freeing them with only use_lock held is a UAF. */
+  pgo_lock(&sess->use_prof.lock);
+  AirPgoEntry *old_entries = sess->use_prof.entries;
+  unsigned old_count = sess->use_prof.count;
+  unsigned *old_ht = sess->use_prof.ht;
+  sess->use_prof.entries = NULL;
+  sess->use_prof.count = 0;
+  sess->use_prof.cap = 0;
+  sess->use_prof.total_execs = 0;
+  sess->use_prof.build_id = 0;
+  sess->use_prof.ht = NULL;
+  sess->use_prof.ht_cap = 0;
+  pgo_unlock(&sess->use_prof.lock);
   pgo_unlock(&sess->use_lock);
+  pgo_entries_free(old_entries, old_count);
+  free(old_ht);
   return 1;
 }
 
 AirPgoProfile *air_pgo_session_use_profile(AirPgoSession *sess) {
   if (!sess) return NULL;
-  if (__atomic_load_n(&sess->use_loaded, __ATOMIC_ACQUIRE))
-    return sess->use_has_data ? &sess->use_prof : NULL;
+  if (__atomic_load_n(&sess->use_loaded, __ATOMIC_ACQUIRE)) {
+    pgo_lock(&sess->use_lock);
+    int has_data = sess->use_has_data;
+    pgo_unlock(&sess->use_lock);
+    return has_data ? &sess->use_prof : NULL;
+  }
 
   pgo_lock(&sess->use_lock);
   if (!sess->use_loaded) {
@@ -1590,11 +1608,17 @@ void air_pgo_session_use_stats(const AirPgoSession *sess, AirPgoUseStats *out) {
   out->hot = __atomic_load_n(&sess->stat_hot, __ATOMIC_RELAXED);
   out->cold = __atomic_load_n(&sess->stat_cold, __ATOMIC_RELAXED);
   out->missed = __atomic_load_n(&sess->stat_missed, __ATOMIC_RELAXED);
-  if (__atomic_load_n(&sess->use_loaded, __ATOMIC_ACQUIRE) && sess->use_has_data) {
-    AirPgoProfile *mprof = (AirPgoProfile *)(uintptr_t)&sess->use_prof;
-    pgo_lock(&mprof->lock);
-    out->total_execs = mprof->total_execs;
-    pgo_unlock(&mprof->lock);
+  if (__atomic_load_n(&sess->use_loaded, __ATOMIC_ACQUIRE)) {
+    AirPgoSession *msess = (AirPgoSession *)(uintptr_t)sess;
+    pgo_lock(&msess->use_lock);
+    int has_data = msess->use_has_data;
+    pgo_unlock(&msess->use_lock);
+    if (has_data) {
+      AirPgoProfile *mprof = (AirPgoProfile *)(uintptr_t)&sess->use_prof;
+      pgo_lock(&mprof->lock);
+      out->total_execs = mprof->total_execs;
+      pgo_unlock(&mprof->lock);
+    }
   }
 }
 
@@ -1672,6 +1696,9 @@ int air_pgo_session_flush(AirPgoSession *sess, const char *gen_path,
   pgo_unlock(&sess->map.lock);
 
   int ok = snapshot_ok && air_pgo_profile_merge_save(&run_prof, gen_path);
+  /* The claim above is one-shot only for a successful save: merge_save is an
+   * atomic rename, so on failure nothing was persisted and a retry is safe. */
+  if (!ok) __atomic_store_n(&sess->flushed, 0u, __ATOMIC_RELEASE);
   if (stats_out) {
     stats_out->executed_fns = executed_fns;
     stats_out->total_fns = total_fns;

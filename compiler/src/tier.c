@@ -163,6 +163,13 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
   dst->e2k_blocks = NULL;
   dst->block_counts = NULL;
   dst->branch_prob = NULL;
+  /* Certificate storage is caller-owned host memory that RISC scheduling
+   * dereferences; a deferred Tier-1/Tier-2 compile must not reach it after
+   * the frontend context is gone.  (bc_base/bc_span/bc_shadow/bc_fail_fn are
+   * guest addresses embedded in generated code, not host pointers, so they
+   * are copied and remain the caller's responsibility.) */
+  dst->cir_hazard_certs = NULL;
+  dst->ncir_hazard_certs = 0;
 
   int ok = 1;
   if (src->nv) {
