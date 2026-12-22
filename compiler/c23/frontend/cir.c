@@ -100,6 +100,7 @@ CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types) {
   c->nargs = (unsigned)nargs;
   c->nfixed = (unsigned)nfixed;
   c->native_ieee_fma = false;
+  c->contracted_expression = false;
   return c;
 }
 CirId cir_push(CirFn *f, CirId block, CirInst inst) {

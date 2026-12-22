@@ -122,7 +122,9 @@ Expr *p_convert(Expr *e,Type *t){
     if(e->type==t)return e;
     if(t->kind!=TY_VOID&&(t->kind==TY_POSIT||e->type->kind==TY_POSIT)&&!compatible(e->type,t))
         fe_error(e->loc,"implicit posit conversion is not supported");
-    return mk(X_CAST,t,e->loc,e,NULL);
+    Expr *cast=mk(X_CAST,t,e->loc,e,NULL);
+    cast->fp_implicit_cast=t->kind==TY_FLOAT&&e->type->kind==TY_FLOAT&&t->bits==e->type->bits;
+    return cast;
 }
 bool p_nested_designator(const Expr *e){
     return e->kind==X_VAR&&e->var->kind==V_FUNCTION&&e->var->lexical_owner;

@@ -449,7 +449,7 @@ static void parse(Options *o, const Args *a) {
             if (!strchr(s+sizeof("-fmacro-prefix-map=")-1,'=')) error("invalid -fmacro-prefix-map; expected OLD=NEW",s);
             push(&o->frontend,s);
         }
-        else if (among(s,frontend_flags) || eq(s,"-Wunused-const-variable") ||
+        else if (among(s,frontend_flags) || prefix(s,"-ffp-contract=") || eq(s,"-Wunused-const-variable") ||
                  prefix(s,"-Wunused-const-variable=") || prefix(s,"-Wno-") || prefix(s,"-falign-functions=") ||
                  prefix(s,"-fmin-function-alignment=") || prefix(s,"-Wframe-larger-than=")) {
             if (eq(s,"-ffreestanding")) o->freestanding=true;

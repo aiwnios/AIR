@@ -44,6 +44,8 @@ typedef struct {
   bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
   bool parse_target_pragmas, reject_fp_env_pragmas;
   bool llvm_ir; /* frontend mode, never a user preprocessor define */
+  bool fp_contract; /* native single-expression contraction opt-in */
+  bool x64_no_avx; /* prohibit descending to any AVX-state target option */
   bool no_math_errno; /* never implies permission to contract ordinary FP */
   bool posit_types; /* native C23 source types with a private by-value ABI */
   bool holyc; /* -std=holyc dialect mode; defaults to aiwnios-sysv on x86-64 */
@@ -264,6 +266,7 @@ typedef struct FeNoDiscard FeNoDiscard;
 struct Expr {
   uint8_t kind; /* ExprKind */
   bool ordinary_alloca, constexpr_literal;
+  bool fp_implicit_cast; /* same-precision arithmetic conversion, no cast boundary */
   bool posit_bits; /* X_CAST: bit-preserving posit representation boundary. */
   bool non_lvalue_initializer; /* GNU cast to union, not a compound literal. */
   bool register_compound; /* register compound literal or its indexed subobject. */

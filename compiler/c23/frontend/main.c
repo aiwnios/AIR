@@ -192,7 +192,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-mno-skip-rax-setup"))cir_options.skip_rax_setup=false;
     else if(!strcmp(a,"-mpreferred-stack-boundary=3"))kernel_stack8=true;
     else if(!strcmp(a,"-mno-red-zone"))no_red_zone=true;
-    else if(!strcmp(a,"-mno-mmx")||!strcmp(a,"-mno-avx")||
+    else if(!strcmp(a,"-mno-avx"))o.x64_no_avx=true;
+    else if(!strcmp(a,"-mno-mmx")||
             !strcmp(a,"-mno-avx2")||!strcmp(a,"-mno-3dnow")) {
       /* AIR's baseline pushes/allocates all local storage, and never
          enables MMX, 3DNow or AVX implicitly. */
@@ -466,6 +467,12 @@ int main(int argc,char **argv) {
       cir_options.data_sections=!strcmp(a,"-fdata-sections");
     /* Native x86 floating instructions preserve signaling exceptions; AIR
        does not use a fast-math mode that assumes signaling NaNs impossible. */
+    else if (pref(a,"-ffp-contract=")) {
+      const char *mode=a+strlen("-ffp-contract=");
+      if(!strcmp(mode,"on"))o.fp_contract=true;
+      else if(!strcmp(mode,"off"))o.fp_contract=false;
+      else fe_error((SrcLoc){0},"unsupported -ffp-contract mode '%s' (use on or off)",mode);
+    }
     else if (!strcmp(a,"-fsignaling-nans")) signaling_nans=true;
     else if (!strcmp(a,"-fno-signaling-nans")) signaling_nans=false;
     else if (!strcmp(a,"-fsigned-char")) signed_char_opt=1;
@@ -664,6 +671,9 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"LLVM emission requires the default hosted x86-64 SysV backend policy");
   o.emit_pragmas=preprocess&&!dep_only&&!o.dump_macros&&!o.assembler_cpp;
   o.parse_target_pragmas=!preprocess&&!dep_only&&!o.assembler_cpp;
+  if(o.fp_contract&&(signaling_nans||kernel||emit_llvm_ir||emit_air_bc||dump_cir||
+     (o.target!=FE_TARGET_X86_64&&o.target!=FE_TARGET_AARCH64&&o.target!=FE_TARGET_RV64)))
+    fe_error((SrcLoc){0},"-ffp-contract=on requires native x64/AArch64/RV64 without -fsignaling-nans");
   o.reject_fp_env_pragmas=emit_llvm_ir;
   o.llvm_ir=emit_llvm_ir;
 #if defined(AIR_ENABLE_REFLECTION)
@@ -708,7 +718,9 @@ int main(int argc,char **argv) {
   if (syntax) return 0;
   if(debug)cir_options.debug_input=in;
   fe_static_set_big_endian(o.target==FE_TARGET_S390X);
-  CirModule module={.prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
+  CirModule module={.fp_contract=o.fp_contract&&!cir_options.no_sse&&o.target==FE_TARGET_X86_64,
+                    .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
+                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
   /* Native C emission is x86-64. Assembler preprocessing profiles have
      already returned. Do not infer this from overridable source macros. */
   if(opt_tier>=2&&!kernel&&!debug)

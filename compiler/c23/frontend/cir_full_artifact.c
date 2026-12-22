@@ -230,6 +230,9 @@ static CirInst insn(IO *s,CirInst i,const CirFn *f,const CirType *val,unsigned *
       if(i.type.kind!=CIR_PTR||i.a||i.b)bad(s,"invalid full CIR symbol address");
       break;
     case CIR_CALL:{
+      if(s->writing&&i.call&&i.call->contracted_expression){
+        bad(s,"native contracted expression cannot be serialized as a CIR call");break;
+      }
       i.sym=symbol(s,i.sym,s->version>=3);
       unsigned flags=(unsigned)word(s,i.call_flags,1),sig=(unsigned)word(s,(unsigned)i.subop|(i.lto_sig_hi<<8),2);
       if(s->error)break;

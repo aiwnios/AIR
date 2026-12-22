@@ -959,6 +959,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
       s->f.v[fused].c=args[2];
       return fused;
     }
+    if(i->call&&i->call->contracted_expression)
+      fe_error(i->loc,"CIR backend lost the required native FMA target");
     unsigned out;
     if(cir_ms_abi(i)){
       if(s->target!=CIR_TARGET_X86_64)

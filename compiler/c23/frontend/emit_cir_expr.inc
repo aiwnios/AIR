@@ -423,6 +423,52 @@ static void ceval_extent_operand(CL *c,const Expr *e){
   if(p_expr_is_lvalue(e))(void)caddr(c,e);
   else (void)cexpr(c,e);
 }
+/* Contract only a direct typed floating expression. Never chase assignments,
+   casts or calls, or change the evaluation of observable accesses. */
+static const Expr *cfma_unwrap(const Expr *e) {
+  while(e->kind==X_CAST&&e->fp_implicit_cast)e=e->a;
+  return e;
+}
+static bool cfma_leaf(const Expr *e, unsigned width) {
+  e=cfma_unwrap(e);
+  const Type *t=e->type;
+  if(t->kind!=TY_FLOAT||t->bits!=width||t->is_volatile||t->is_atomic||t->address_space)
+    return false;
+  if(e->kind==X_FLOAT)return true;
+  if(e->kind!=X_VAR)return false;
+  const Var *v=e->var;
+  return v->kind==V_OBJECT&&v->local&&!v->external&&!v->block_static&&!v->tls&&
+         !v->register_name&&!v->type->is_volatile&&!v->type->is_atomic;
+}
+static CV ccontract_fma(CL *c,const Expr *e) {
+  if(c->inline_active||
+     !(c->m->fp_contract_risc||(c->m->fp_contract&&(c->fn->x64_isa&FE_X64_FMA))))return 0;
+  if(e->kind!=X_ADD&&e->kind!=X_SUB)return 0;
+  Type *t=e->type;
+  if(t->kind!=TY_FLOAT||(t->bits!=32&&t->bits!=64))return 0;
+  const Expr *mul=cfma_unwrap(e->a),*add=cfma_unwrap(e->b);
+  if(mul->kind!=X_MUL||mul->type->kind!=TY_FLOAT||mul->type->bits!=t->bits||
+     !cfma_leaf(mul->a,t->bits)||!cfma_leaf(mul->b,t->bits))return 0;
+  bool negate=e->kind==X_SUB;
+  if(add->kind==X_NEG){
+    if(add->type->kind!=TY_FLOAT||add->type->bits!=t->bits)return 0;
+    negate=!negate;add=add->a;
+  }
+  if(!cfma_leaf(add,t->bits))return 0;
+  CirType fp=cir_type(t);
+  CirCall *call=cir_call_alloc(3,0,true);
+  call->native_ieee_fma=true;
+  call->contracted_expression=true;
+  call->args[0]=cexpr(c,mul->a);
+  call->args[1]=cexpr(c,mul->b);
+  call->args[2]=cexpr(c,add);
+  if(negate)call->args[2]=cv(c,CIR_NEG,t,call->args[2],0,e->loc);
+  for(unsigned j=0;j<3;j++)call->arg_types[j]=fp;
+  /* Reuse the effectful CIR call representation for the native ternary
+     operation. It is an error to lower it into an actual library call. */
+  return ci(c,(CirInst){.op=CIR_CALL,.type=fp,.loc=e->loc,
+                        .sym=t->bits==32?"fmaf":"fma",.call=call});
+}
 static CV cexpr(CL *c,const Expr *e){
   if(e->type->kind==TY_VECTOR&&e->type->is_volatile)
     fe_error(e->loc,"native volatile V4SF accesses are not implemented");
@@ -711,6 +757,10 @@ static CV cexpr(CL *c,const Expr *e){
     /* fall through */
   case X_ADD:case X_SUB:case X_DIV:case X_MOD:case X_SHL:case X_SHR:case X_AND:case X_XOR:case X_OR:
   case X_LT:case X_LE:case X_GT:case X_GE:
+    if(e->kind==X_ADD||e->kind==X_SUB){
+      CV fused=ccontract_fma(c,e);
+      if(fused)return fused;
+    }
     a=cexpr(c,e->a);b=cexpr(c,e->b);return cbinary_values(c,e->kind,e->a->type,e->b->type,a,b,t,l);
   case X_COMMA:cexpr(c,e->a);return cexpr(c,e->b);
   case X_GNU_SETJMP:{

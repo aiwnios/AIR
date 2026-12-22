@@ -572,6 +572,8 @@ static const struct {const char *name,*macro;unsigned bit;} x64_options[]={
   {"fma","__FMA__",FE_X64_FMA},
 };
 static void set_x64_isa(PP *p,unsigned isa) {
+  /* FMA3 requires AVX state even though AIR otherwise defaults to SSE. */
+  if(p->opt->x64_no_avx)isa&=~(unsigned)FE_X64_FMA;
   unsigned changed=p->x64_isa^isa;p->x64_isa=(unsigned char)isa;
   for(size_t i=0;i<sizeof x64_options/sizeof *x64_options;i++){
     unsigned bit=x64_options[i].bit;
@@ -1029,6 +1031,10 @@ static Tok printable_pragma(PP *p, Tok at, Tok *v, size_t n, unsigned depth) {
 static Tok handle_pragma(PP *p,Tok at,Tok *v,size_t n,unsigned depth) {
   /* LLVM output uses ordinary FP instructions, not constrained intrinsics.
      Both active #pragma and macro-expanded _Pragma enter here. */
+  if(p->opt->fp_contract&&!p->testing&&n>=2&&fe_eq(v[0],"STDC")&&
+     (fe_eq(v[1],"FP_CONTRACT")||fe_eq(v[1],"FENV_ROUND")||
+      (fe_eq(v[1],"FENV_ACCESS")&&n>=3&&fe_eq(v[2],"ON"))))
+    fe_error(at.loc,"-ffp-contract=on cannot be combined with STDC FP_CONTRACT or floating environment pragmas");
   if(p->opt->reject_fp_env_pragmas&&!p->testing&&n>=2&&fe_eq(v[0],"STDC")&&
      ((fe_eq(v[1],"FENV_ACCESS")&&n>=3&&fe_eq(v[2],"ON"))||fe_eq(v[1],"FENV_ROUND")))
     fe_error(at.loc,"LLVM emission does not support STDC floating-point environment pragmas");

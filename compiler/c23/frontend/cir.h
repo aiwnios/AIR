@@ -90,7 +90,8 @@ typedef struct {
   CirId *args;         /* call argument IDs, source order; a = callee for indirect calls */
   CirType *arg_types;  /* source argument types; aggregate IDs carry addresses */
   unsigned nargs, nfixed; /* source-language fixed prefix for a variadic call */
-  bool native_ieee_fma; /* transient opt-in; serialized as the original libm call */
+  bool native_ieee_fma; /* transient opt-in; explicit builtin serializes as libm */
+  bool contracted_expression; /* ordinary expression; requires native FMA, never libm */
 } CirCall;
 
 /* Keep CirInst within one 64-byte cacheline (align 8, no long double padding):
@@ -229,6 +230,7 @@ typedef struct {
   CirLLVMPrototype *llvm_prototypes; /* external function declarations sorted by ELF name */
   size_t llvm_nprototypes;
   bool prune_orphan_statics;
+  bool fp_contract, fp_contract_risc; /* native source AOT only */
   bool optimize_switches;
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
