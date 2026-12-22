@@ -3191,6 +3191,7 @@ typedef struct {
     MemberPos *data;size_t n,cap;
     Field *flex_field;
     Type *flex_array; /* object-only incomplete view, never a record member type */
+    Expr **next_slot;size_t next_index; /* root array only; invalidated on every other write */
 } Cursor;
 static Type *copy_type(Type *t){
     Type *copy=fe_alloc(sizeof(*copy));*copy=*t;return copy;
@@ -3234,6 +3235,12 @@ static void cursor_next(Cursor *c){
 }
 static void init_write(Expr *root,Cursor *c,Expr *item,SrcLoc at){
     Expr *list=root;
+    /* A Cursor belongs to one pair of braces. A sequential root-array write
+       can start at the link we just left, rather than rewalking its prefix.
+       Invalidate before any replacement or nested write. */
+    bool flat_array=c->n==1 && c->data[0].parent->kind==TY_ARRAY;
+    Expr **next=flat_array && c->data[0].index==c->next_index ? c->next_slot : NULL;
+    c->next_slot=NULL;
     for(size_t level=0;level<c->n;level++){
         MemberPos m=c->data[level];Type *t=member_type(c,m,at);
         if(m.parent->kind==TY_UNION){
@@ -3241,11 +3248,16 @@ static void init_write(Expr *root,Cursor *c,Expr *item,SrcLoc at){
             list->field=m.field;
         }
         Expr **slot=&list->a;Field *pad=m.parent->fields;
-        for(size_t k=0;k<m.index;k++){
+        if(next)slot=next;
+        else for(size_t k=0;k<m.index;k++){
             if(!*slot)*slot=zero(m.parent->kind==TY_ARRAY?m.parent->base:pad->type,at);
             slot=&(*slot)->next;if(pad)pad=pad->next;
         }
-        if(level+1==c->n){if(*slot)item->next=(*slot)->next;*slot=item;}
+        if(level+1==c->n){
+            if(*slot)item->next=(*slot)->next;
+            *slot=item;
+            if(flat_array){c->next_slot=&item->next;c->next_index=m.index+1;}
+        }
         else {
             if(!*slot||(*slot)->kind!=X_INIT_LIST||(*slot)->range_init){
                 Expr *newlist=mk(X_INIT_LIST,t,at,NULL,NULL);
