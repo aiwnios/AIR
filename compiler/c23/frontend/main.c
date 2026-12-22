@@ -91,6 +91,7 @@ int main(int argc,char **argv) {
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, unroll_loops=false, peel_loops=false, trace_tails=false;
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0;
+  int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   bool schedule_set=false;
   bool kernel_stack8=false,no_red_zone=false,prune_orphan_statics=false;
   CirOptions cir_options={0};
@@ -247,8 +248,11 @@ int main(int argc,char **argv) {
       shared_ssa=!strcmp(a,"--air-global-ssa")?1:-1;
     else if(!strcmp(a,"--air-licm")||!strcmp(a,"--no-air-licm"))
       shared_licm=!strcmp(a,"--air-licm")?1:-1;
+    else if(!strcmp(a,"--air-graph-regalloc")) graph_regalloc=1;
+    else if(!strcmp(a,"--no-air-graph-regalloc")) graph_regalloc=0;
     else if(!strcmp(a,"-O")||!strcmp(a,"-O1"))opt_tier=1;
-    else if(!strcmp(a,"-O2")||!strcmp(a,"-O3"))opt_tier=2;
+    else if(!strcmp(a,"-O2"))opt_tier=2;
+    else if(!strcmp(a,"-O3"))opt_tier=3;
     else if(!strcmp(a,"-O0")||!strcmp(a,"-Og")||!strcmp(a,"-Os")||!strcmp(a,"-Oz"))opt_tier=0;
     else if(!strcmp(a,"-ftracer"))trace_tails=true;
     else if(!strcmp(a,"-fno-tracer"))trace_tails=false;
@@ -505,6 +509,7 @@ int main(int argc,char **argv) {
   cir_options.shared_ssa=opt_tier>=1&&shared_ssa>=0;
   cir_options.leaf_ssa=opt_tier==1;
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
+  cir_options.graph_regalloc=graph_regalloc<0 ? opt_tier==3 : graph_regalloc!=0;
   if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
   o.no_sse=cir_options.no_sse;
   if(o.long_double_64)cir_options.no_x87=true;

@@ -2427,6 +2427,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
       if(s.verbose_asm&&s.f.x64_opt_flags)s.f.x64_opt_stats=&shared_stats;
     }
+    if(s.target==CIR_TARGET_X86_64&&options&&options->graph_regalloc&&!s.src->ms_abi){
+      s.f.x64_opt_flags|=AIR_X64_OPT_GRAPH_REGALLOC;
+      if(!s.f.is_aot)s.f.x64_opt_flags|=AIR_X64_OPT_GRAPH_FAST_AOT;
+      if(s.verbose_asm)s.f.x64_opt_stats=&shared_stats;
+    }
     if(s.target==CIR_TARGET_X86_64&&options&&options->frame_slp){
       /* The typed C producer must certify plain private-frame accesses.
        * Require ordinary frame semantics and decline observable effects;
@@ -2483,6 +2488,13 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 s.src->name,shared_stats.ssa_slots,shared_stats.ssa_folds,shared_stats.ssa_dead);
       if(s.f.x64_opt_flags&(AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))
         fprintf(out,"\t# AIR LICM %s: hoists=%u\n",s.src->name,shared_stats.licm_hoists);
+      if(s.f.x64_opt_flags&AIR_X64_OPT_GRAPH_REGALLOC)
+        fprintf(out,"\t# AIR graph-regalloc %s: %s (%u of %u functions) merges=%u home-defs=%u call-splits=%u max-degree=%u\n",
+                s.src->name,
+                shared_stats.graph_regalloc_done?"colored":"declined",
+                shared_stats.graph_regalloc_done,shared_stats.graph_regalloc_tried,
+                shared_stats.graph_merges,shared_stats.graph_home_defs,
+                shared_stats.graph_call_splits,shared_stats.graph_max_degree);
     }
     function_output(out,&s,&code,&rel,j);air_machine_code_dispose(&code);air_relocs_dispose(&rel);
     }

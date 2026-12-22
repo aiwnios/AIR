@@ -290,6 +290,7 @@ typedef struct {
   int frame_base_disp; /* negative disp from rbp for HolyC frame_base */
   int out_arg_bytes;   /* outgoing stack arg + Win64 shadow space at [rsp] */
   int frame_sub;       /* total sub rsp, frame_sub after callee-saved pushes */
+  unsigned graph_splits; /* opt-in call-boundary spill/reload segments */
   int leaf_noframe;    /* 1 if no prologue/epilogue frame needed */
   /* Incoming parameter locations */
   int *arg_is_reg;
@@ -792,6 +793,8 @@ static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
       ? L->frame_regs[slot] : -1;
 }
 
+#include "x64_graph_alloc.h"
+
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic) {
   memset(L, 0, sizeof *L);
@@ -1090,6 +1093,15 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   x64_plan_scaled_addresses(f, a);
   x64_plan_masked_branches(f, a);
 
+  /* Opt-in whole-function graph coloring. It fills the same reg/spill/
+   * saved_gprs/slots fields as the scan below and declines (returning 0)
+   * without touching them when the function does not fit the model. */
+  int graph_done = 0;
+  if (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC)
+    graph_done = x64_graph_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
+                                    avail_cs, n_cs, incoming_gpr_mask,
+                                    incoming_xmm_mask, leaf_reserved);
+
   /* Per-value clobbers for the precomputed scan. One buffer sized by the
      longest block keeps the sweep allocation-free. */
   unsigned max_block_values = 0;
@@ -1103,8 +1115,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     if (!clobber_records) return 0;
   }
 
-  /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers). */
-  for (unsigned k = 0; k < f->nb; k++) {
+  /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers).
+     Skipped when the graph allocator above committed a whole-function plan. */
+  for (unsigned k = 0; k < f->nb && !graph_done; k++) {
     const AirBlock *b = &f->block[k];
     unsigned g_until[16] = {0}, x_until[16] = {0};
     unsigned slots = 0;
@@ -1601,6 +1614,34 @@ static inline int x64_allocate(const AirFunction *f, AirAllocation *a, X64Layout
 
 static inline int32_t x64_spill_disp(const X64Layout *L, int slot) {
   return L->spill_base_disp + slot * 8;
+}
+
+/* Ordinary allocations have exactly one home. A split range has both a
+ * register and a spill slot, but uses the slot only while the call owns
+ * that register. Split ranges have a bounded distance to that one call,
+ * avoiding side arrays or whole-block rescans in the common emitter. */
+static int x64_graph_call_bridge(X64Stream *s, const AirFunction *f, const AirAllocation *a,
+                                 const X64Layout *l, const AirBlock *b, unsigned pos, int load) {
+  unsigned start = pos > X64G_SPLIT_DISTANCE ? pos - X64G_SPLIT_DISTANCE : 0;
+  if (start < b->start) start = b->start;
+  for (unsigned i = start; i < pos; i++) {
+    if (a->last[i] <= pos + 1 || a->reg[i] < 0 || a->spill[i] < 0) continue;
+    unsigned r = (unsigned)a->reg[i];
+    int d = x64_spill_disp(l, a->spill[i]);
+    if (!x64_ensure(s, 16)) return 0;
+    if (air_is_float_type(f->v[i].type)) {
+      if (load)
+        x64_movsd_load(s, r, 5, d);
+      else
+        x64_movsd_store(s, 5, d, r);
+    } else {
+      if (load)
+        x64_load_mem(s, r, 5, d, 8, 0);
+      else
+        x64_store_mem(s, 5, d, r, 8);
+    }
+  }
+  return 1;
 }
 static inline int32_t x64_var_disp(const X64Layout *L, int slot) {
   return L->var_base_disp + slot * 8;
@@ -2500,6 +2541,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       if ((int)i == fused_cmp) continue;
 
       unsigned debug_start=s->len;
+      if(L->graph_splits && v->op==AIR_CALL && !x64_graph_call_bridge(s,f,a,L,b,i,0)) return 0;
       switch (v->op) {
       case AIR_ARG: {
         unsigned idx = (unsigned)v->imm;
@@ -4023,6 +4065,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         s->rejected_line=(unsigned)v->line;
         return 0;
       }
+      if(L->graph_splits && v->op==AIR_CALL && !x64_graph_call_bridge(s,f,a,L,b,i,1)) return 0;
       if(f->x64_debug&&v->debug_location&&s->len>debug_start)
         f->x64_debug(f->x64_debug_context,debug_start,v->debug_location);
     }

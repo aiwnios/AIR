@@ -143,6 +143,10 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_volatile COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_volatile.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_volatile PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_graph_regalloc COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/graph_regalloc_diff.py"
+      --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_graph_regalloc PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_native_volatile_record COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_volatile_record.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_volatile_record PROPERTIES SKIP_RETURN_CODE 77)
@@ -1229,6 +1233,9 @@ if(AIR_BUILD_TESTS)
     add_executable(test_x64_call_home tests/test_x64_call_home.c)
     target_link_libraries(test_x64_call_home PRIVATE AIR::air)
     add_test(NAME air_x64_call_home COMMAND test_x64_call_home)
+    add_executable(test_x64_graph_alloc tests/test_x64_graph_alloc.c)
+    target_link_libraries(test_x64_graph_alloc PRIVATE AIR::air)
+    add_test(NAME air_x64_graph_alloc COMMAND test_x64_graph_alloc)
     add_executable(test_x64_asm_clobbers tests/test_x64_asm_clobbers.c)
     target_link_libraries(test_x64_asm_clobbers PRIVATE AIR::air)
     add_test(NAME air_x64_asm_clobbers COMMAND test_x64_asm_clobbers)
