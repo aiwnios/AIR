@@ -2714,13 +2714,14 @@ static void process(PP *p, const char *path, const char *input, int idir,
           p->opt->diagnostic_main_file=decoded;
         if (!marker && name->next)
           fe_error(name->next->t.loc, "extra tokens after #line filename");
-        if (marker) {
-          /* A GNU linemarker's flags describe the destination, not the
-           * diagnostic locations on the preprocessor line itself. */
-          p->system_header = false;
-          for (PToken *flag = name->next; flag; flag = flag->next)
-            if (fe_eq(flag->t, "3")) p->system_header = true;
-        }
+      }
+      if (marker) {
+        /* A GNU linemarker's flags describe the destination, not the
+         * diagnostic locations on the preprocessor line itself. A marker
+         * without a filename still changes the header kind. */
+        p->system_header = false;
+        for (PToken *flag = name ? name->next : NULL; flag; flag = flag->next)
+          if (fe_eq(flag->t, "3")) p->system_header = true;
       }
 
     } else if(p->opt->assembler_cpp&&fe_eq(d[-2],"#")){
