@@ -2302,7 +2302,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(wasm_wasi)air_wasm_module_enable_wasi(&wasm_module);
   }
   if(!wasm_target)
-    cir_emit_data(out,m,options?options->code_model:CIR_PIC,options&&options->data_sections);
+    cir_emit_data(out,m,options?options->code_model:CIR_PIC,options&&options->data_sections,
+                  mod_target==CIR_TARGET_S390X?2u:1u);
   if(uses_clear_cache(m)){
     if(mod_target!=CIR_TARGET_X86_64)
       fe_error((SrcLoc){0},"__builtin___clear_cache is only supported on x86-64");

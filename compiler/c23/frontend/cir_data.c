@@ -71,7 +71,8 @@ void cir_emit_links(FILE *out,const CirModule *m) {
     }
   }
 }
-void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections) {
+void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections,
+                   unsigned min_align) {
   if (m->file_asm.len) {
     fputs("\t.text\n",out);
     for(size_t j=0;j<m->file_asm.len;j++)fprintf(out,"#APP\n%s\n#NO_APP\n",m->file_asm.data[j]);
@@ -108,7 +109,10 @@ void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_
     if (!d->internal) { fputs(d->weak?"\t.weak ":"\t.globl ",out); symbol(out,d->name); fputc('\n',out); }
     cir_emit_symbol_visibility(out,m,d->name);
     fputs("\t.type ",out); symbol(out,d->name); fputs(d->tls?", @tls_object\n":", @object\n",out);
-    fprintf(out,"\t.balign %zu\n", d->align);
+    /* Some targets cannot form every symbol address: s390x larl encodes only
+       even targets, so every addressable object starts on a 2-byte boundary. */
+    size_t align = d->align < min_align ? min_align : d->align;
+    fprintf(out,"\t.balign %zu\n", align);
     symbol(out,d->name); fputs(":\n",out);
     size_t cursor=0;
     for (size_t k=0;k<d->nrelocs;++k) {

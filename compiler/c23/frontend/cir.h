@@ -300,7 +300,8 @@ void cir_lto_export(FILE *out,const CirModule *m);
 void cir_thin_export(FILE *out,const CirModule *m);
 void cir_lto_import(CirModule *m,const char *own,const Strs *peers);
 bool cir_lower_x87(CirModule *m); /* true if any CIR was rewritten */
-void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections);
+void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections,
+                   unsigned min_align);
 void cir_emit_links(FILE *out, const CirModule *m);
 void cir_emit_symbol_visibility(FILE *out, const CirModule *m, const char *name);
 bool cir_retains_section(const CirModule *m,const char *section);
