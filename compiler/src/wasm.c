@@ -1468,6 +1468,17 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       (!aux && f->ncalls && !direct && !(poll && poll->call_signature)) ||
       f->nasms || f->npins || f->bc_fail_fn)
     return air_compile_fail(error,"wasm does not support native ABI, calls, raw code or host bounds callbacks",0);
+  /* Wasm is a stack machine: arguments are locals and call operands are
+   * pushed. A client profile may describe that model (push_all_args) but
+   * cannot request a register argument file. Stack alignment is not consumed
+   * because the linear-memory stack is guest-managed. */
+  {
+    AirAbiProfile abi;
+    if (air_abi_resolve_for_function(f, &abi)) {
+      const char *why_abi = air_abi_stack_machine_reject(&abi);
+      if (why_abi) return air_compile_fail(error, why_abi, 0);
+    }
+  }
   if ((aux && prof.fixed_word_argc>1000u) ||
       f->argc>(aux?prof.fixed_word_argc:1000u) ||
       (uint64_t)f->argc+f->nv+f->nvars>=50000 || f->nb>4096 || f->ncalls>4096)

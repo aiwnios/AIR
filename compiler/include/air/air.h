@@ -88,6 +88,12 @@ int air_compile_relocatable(AirTarget target, AirFunction *f,
  * Unsupported lowering returns zero and never publishes partial code. */
 int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *code,
                          AirRelocs *relocs, AirCompileError *error);
+/* Resolve the client ABI profile for one function without a target-specific
+ * register view: per-function attachment, then the embedder resolver, then the
+ * top of the thread-local scope. Returns 1 and fills `out` when a client
+ * profile is active, or 0 when the target's native descriptor applies.
+ * Stack-machine backends use this to validate what a profile can express. */
+int air_abi_resolve_for_function(const AirFunction *f, AirAbiProfile *out);
 /* Optional host-runtime binding names and ABI constants for Wasm AUX/JIT/AOT
  * emission. Zero/NULL fields select the default runtime bindings cleanly so
  * embedders can decouple import names and word-ABI width from any single host. */

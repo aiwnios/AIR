@@ -135,6 +135,13 @@ void air_abi_set_function_resolver(AirAbiFunctionResolver resolver, void *contex
 /* Run the installed resolver, if any. Returns 1 when it produced a profile. */
 int air_abi_resolve_function(const struct AirFunction *f, AirAbiProfile *out);
 
+/* Check a profile against a stack-machine backend (Wasm, JVM). Such a backend
+ * passes every argument as a local/operand-stack word, so push_all_args
+ * describes the only passing model and is accepted either way, while a
+ * register argument file cannot be expressed. Returns NULL when usable, or a
+ * static reason string. */
+const char *air_abi_stack_machine_reject(const AirAbiProfile *p);
+
 /* Initialize `out` from one of the built-in presets. */
 void air_abi_profile_init_preset(AirAbiPreset preset, AirAbiProfile *out);
 

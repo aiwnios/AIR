@@ -942,6 +942,13 @@ int air_abi_resolve_function(const struct AirFunction *f, AirAbiProfile *out) {
   return g_abi_resolver(f, out, g_abi_resolver_context) != 0;
 }
 
+const char *air_abi_stack_machine_reject(const AirAbiProfile *p) {
+  if (!p) return NULL;
+  if (p->n_int_arg_regs || p->n_fp_arg_regs)
+    return "stack-machine backend has no register argument file";
+  return NULL;
+}
+
 int air_abi_push_profile(const AirAbiProfile *profile) {
   if (!profile || g_abi_stack_depth >= AIR_ABI_PROFILE_STACK_DEPTH) return -1;
   g_abi_stack[g_abi_stack_depth++] = *profile;

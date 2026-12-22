@@ -365,6 +365,41 @@ the argument in the custom register, reads the result from the custom result
 register, and verifies a callee-saved sentinel. Both witnesses exit 0 on this
 host.
 
+## Per-arch support matrix
+
+| Backend | Argument files | Result regs | Saved masks | Stack metadata | What is rejected | Evidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| x64 SysV/Win64 | yes | yes | GPR + FP | alignment, shadow space; `argv` argc policy | none (the native descriptor is the profile) | digests, permuted witness, argc test |
+| s390x | yes | yes | GPR (FP carried) | native | none | digests, QEMU witness |
+| AArch64 | yes | yes | GPR + FP filter | native | `x18`, `x28` as arg/result, scratch | digests, QEMU witness |
+| RV64 | yes | yes | GPR + FP filter | native | `x4`, scratch | digests, QEMU witness |
+| Wasm32/64 | rejected | not consumed | not consumed | `stack_align` not consumed (guest-managed) | any register argument file | `test_stack_machine_abi` |
+| JVM | rejected | not consumed | not consumed | `stack_align` drives private-frame padding | any register argument file | `test_stack_machine_abi` |
+| E2K | native only | native | native | native | - | not started (windowed register file) |
+
+## Wasm and JVM: stack-machine metadata
+
+Both stack-machine backends resolve the client profile with the same
+precedence (`air_abi_resolve_for_function`). What they can express is small:
+
+* `push_all_args` describes the only passing model - arguments are locals and
+  call operands are pushed on the operand stack - so it is accepted either way
+  and never changes codegen.
+* A profile with a register argument file is rejected with
+  `stack-machine backend has no register argument file`; this is the only
+  codegen-affecting validation.
+* JVM: `stack_align` drives the private-frame padding arithmetic (`align_to`
+  in `frame_validate`); the default 16 keeps class bytes identical.
+* Wasm: stack alignment is not consumed because the linear-memory stack is
+  guest-managed. Wasm has no architectural stack-alignment requirement AIR
+  could enforce.
+* Result registers, saved masks, argc register, TLS model and cleanup owner
+  are not consumed by either backend.
+
+`test_stack_machine_abi` asserts that `push-args=1` leaves both outputs
+unchanged, that `stack-align=32` changes the JVM class but not the Wasm
+module, and that a register argument file is rejected on both.
+
 ## Caller/callee witness
 
 `tests/test_abi_profile.c` compiles real AIR functions with the native x64
@@ -506,3 +541,37 @@ also brought over.
   infrastructure of the monorepo, not library behavior.
 * The HolyC/Aiwnios-specific ABI presets and `%ah` argc handling as AIR
   defaults. Keep them as presets in a client-owned profile instead.
+
+## Lane handoff
+
+Branch `abi/custom` in the standalone AIR checkout, based on `origin/main`
+34966bc, never pushed. Commits in order:
+
+| Commit | Subject |
+| --- | --- |
+| `d3ffe50` | abi: add customizable ABI profile descriptor, parser and scope stack |
+| `1f916a6` | x64: drive argument, result, saved-register and stack policy from ABI profiles |
+| `8d3eb80` | abi: attach profiles per function and consume the argc-register policy |
+| `96e8ca9` | abi: add --air-abi driver flag and per-function resolver hook |
+| `15d2db7` | s390x: consume ABI profiles for argument, result and saved-register placement |
+| `8d27a7b` | risc: consume ABI profiles for AArch64 and RV64 placement and saved sets |
+| this commit | wasm/jvm stack-machine mapping, support matrix and handoff |
+
+Configurable per arch: x64 is the full case (argument/FP files, result
+registers, saved GPR/FP sets, stack alignment with dynamic realignment,
+shadow space, argc-register policy); s390x honors argument/FP files, result
+registers and the saved GPR set; AArch64/RV64 honor argument/FP files, result
+registers and saved GPR/FP masks with fixed-role rejection; Wasm/JVM only
+reject register files and (JVM) consume stack alignment.
+
+Stays native: E2K entirely; the FP SSA pooling on s390x; RV64's incumbent
+FP/integer ordinal coupling; stack shape on s390x/risc; TLS, stack-cleanup
+owner and variadic flags on every backend; the x64 scratch XMM choice,
+x87/SSE128 returns and Win64 probing.
+
+Tests: `air_abi_profile` (parser, presets, scope stack, resolver, x64 and
+custom witnesses), `air_abi_driver_flag` (airc `--air-abi`), `air_s390x`
+(including a QEMU witness), `air_risc_abi_profile` (including QEMU AArch64 and
+RV64 witnesses), `air_stack_machine_abi`. Standalone suite: 72/72 in this
+worktree on x86-64 Linux; cross witnesses run under qemu-s390x, qemu-aarch64
+and qemu-riscv64 when installed.

@@ -12,6 +12,17 @@ static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out,
     (low_level ? !f->nasms || f->asms : !f->nasms && !f->bc_fail_fn);
 }
 
+int air_abi_resolve_for_function(const AirFunction *f, AirAbiProfile *out) {
+  if (!out) return 0;
+  if (f && f->abi_profile) { *out = *f->abi_profile; return 1; }
+  if (f && air_abi_resolve_function(f, out)) return 1;
+  if (air_abi_profile_depth()) {
+    *out = *air_abi_current_profile();
+    return 1;
+  }
+  return 0;
+}
+
 static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize) {
   if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);

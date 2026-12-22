@@ -1155,7 +1155,9 @@ static const char *unsupported(AirOp x,int native_memory,int module) {
 
 typedef struct { unsigned dst, next; } FrameEdge;
 
-static uint64_t align16(uint64_t n) { return (n+15u)&~UINT64_C(15); }
+static uint64_t align_to(uint64_t n, unsigned align) {
+  return (n + align - 1u) & ~(uint64_t)(align - 1u);
+}
 static void frame_edge(unsigned *head,FrameEdge *edge,unsigned *count,unsigned src,unsigned dst) {
   edge[*count]=(FrameEdge){dst,head[src]};
   head[src]=(*count)++;
@@ -1175,9 +1177,16 @@ static const char *frame_validate(Jvm *j,unsigned *line) {
   if (f->frame_size<0 || f->neg_span<0 || f->extra_frame<0)
     return "invalid JVM private frame size";
   unsigned lower=(unsigned)f->frame_size;
-  uint64_t upper=align16((uint64_t)f->neg_span+16)+align16((uint64_t)f->extra_frame);
-  if (align16(lower)+upper+15>FRAME_LIMIT) return "oversized JVM private frame";
-  j->frame_padding=(unsigned)align16(lower)-lower;
+  unsigned frame_align = 16;
+  {
+    AirAbiProfile abi;
+    if (air_abi_resolve_for_function(f, &abi) &&
+        abi.stack_align >= 8 && abi.stack_align <= 256)
+      frame_align = abi.stack_align;
+  }
+  uint64_t upper=align_to((uint64_t)f->neg_span+16, frame_align)+align_to((uint64_t)f->extra_frame, frame_align);
+  if (align_to(lower, frame_align)+upper+15>FRAME_LIMIT) return "oversized JVM private frame";
+  j->frame_padding=(unsigned)align_to(lower, frame_align)-lower;
   j->frame_size=lower+(unsigned)upper;
   unsigned n=f->nv+f->nvars, added=0, done=0, count=0;
   unsigned *head=malloc((size_t)n*sizeof *head), *queue=malloc((size_t)n*sizeof *queue);
@@ -1264,6 +1273,13 @@ static const char *validate_function(const AirFunction *f,int native_memory,int 
   if (!f || !f->block || (!f->v && f->nv) || (!f->vars && f->nvars) ||
       (!f->param_f64 && f->argc) || (!f->calls && f->ncalls) || (!f->call_args && f->ncall_args))
     return "invalid JVM compile inputs";
+  {
+    AirAbiProfile abi;
+    if (air_abi_resolve_for_function(f, &abi)) {
+      const char *why_abi = air_abi_stack_machine_reject(&abi);
+      if (why_abi) return why_abi;
+    }
+  }
   if (f->nv>AIR_MAX_VALUES || !f->nb || f->nb>AIR_MAX_BLOCKS ||
       f->nvars>65535 || f->argc>255)
     return "AIR function exceeds JVM limits";
