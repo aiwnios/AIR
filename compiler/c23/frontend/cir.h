@@ -236,6 +236,7 @@ typedef struct {
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
   bool unroll_loops,peel_loops,trace_tails; /* enable bounded exact-trip C loop expansion */
+  unsigned unroll_max_trip, unroll_budget; /* 0 = defaults (8 trips / 96 nodes) */
   bool kernel_image; /* non-PIC, statically bound kernel definitions */
   bool conserve_stack; /* use ABI-owned parameter homes rather than duplicate */
   bool lto; /* carry source ABI signatures for the private cross-TU pass */
@@ -267,6 +268,10 @@ typedef struct {
   bool loop_idioms; /* Opt-in AIR counted-loop recognition (cfg_loop_idiom.h). */
   bool loop_vectorize; /* Opt-in AIR counted-loop vectorization (block_vectorize_counted.h). */
   bool wasm_object; /* emit a relocatable Wasm object instead of a module */
+  bool air_unroll; /* bounded known-trip loop unroll before AIR codegen */
+  bool slp; /* select guarded SLP when the AIRcc SLP pass is linked */
+  bool heavy; /* AOT heavy mode: aggressive unroll caps and Tier-3 bucket */
+  const struct AirSlpCertificate *slp_certificate; /* typed-CIR provenance; NULL = no-op */
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */

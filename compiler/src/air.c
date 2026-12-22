@@ -73,7 +73,8 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
    * is unrolled at most once per compile. */
   if (vectorize && f->enable_unroll) {
     AirFunction unrolled;
-    AirUnrollCaps caps = air_unroll_caps_default();
+    AirUnrollCaps caps = f->heavy_opt ? air_unroll_caps_aggressive()
+                                      : air_unroll_caps_default();
     AirUnrollStats stats;
     if (air_unroll_loop(f, &unrolled, &caps, &stats)) {
       int ok = compile_impl(target, &unrolled, out, relocs, error, legalize, 0);

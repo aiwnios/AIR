@@ -88,7 +88,10 @@ int main(int argc,char **argv) {
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
   int loop_vectorize=0; /* Opt-in counted-loop vectorization. */
   int inline_small=-1;
-  bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, unroll_loops=false, peel_loops=false, trace_tails=false;
+  bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
+  int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
+  int slp=-1; /* -1 default: guarded SLP from -O1 when the SLP lane is linked */
+  bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
@@ -225,8 +228,13 @@ int main(int argc,char **argv) {
     }
     else if(!strcmp(a,"-ftrivial-auto-var-init=zero"))o.auto_var_zero=true;
     else if(!strcmp(a,"-ftrivial-auto-var-init=uninitialized"))o.auto_var_zero=false;
-    else if(!strcmp(a,"-funroll-loops"))unroll_loops=true;
-    else if(!strcmp(a,"-fno-unroll-loops"))unroll_loops=false;
+    else if(!strcmp(a,"-funroll-loops"))unroll_loops=1;
+    else if(!strcmp(a,"-fno-unroll-loops"))unroll_loops=0;
+    else if(!strcmp(a,"-fslp-vectorize"))slp=1;
+    else if(!strcmp(a,"-fno-slp-vectorize"))slp=0;
+    else if(!strcmp(a,"--air-tier3")||!strcmp(a,"-O3-aggressive")){
+      heavy=true;opt_tier=3;
+    }
     else if(!strcmp(a,"-fpeel-loops"))peel_loops=true;
     else if(!strcmp(a,"-fno-peel-loops"))peel_loops=false;
     else if(!strcmp(a,"--optimize-switches"))optimize_switches=true;
@@ -250,10 +258,10 @@ int main(int argc,char **argv) {
       shared_licm=!strcmp(a,"--air-licm")?1:-1;
     else if(!strcmp(a,"--air-graph-regalloc")) graph_regalloc=1;
     else if(!strcmp(a,"--no-air-graph-regalloc")) graph_regalloc=0;
-    else if(!strcmp(a,"-O")||!strcmp(a,"-O1"))opt_tier=1;
-    else if(!strcmp(a,"-O2"))opt_tier=2;
-    else if(!strcmp(a,"-O3"))opt_tier=3;
-    else if(!strcmp(a,"-O0")||!strcmp(a,"-Og")||!strcmp(a,"-Os")||!strcmp(a,"-Oz"))opt_tier=0;
+    else if(!strcmp(a,"-O")||!strcmp(a,"-O1")){opt_tier=1;heavy=false;}
+    else if(!strcmp(a,"-O2")){opt_tier=2;heavy=false;}
+    else if(!strcmp(a,"-O3")){opt_tier=3;heavy=false;}
+    else if(!strcmp(a,"-O0")||!strcmp(a,"-Og")||!strcmp(a,"-Os")||!strcmp(a,"-Oz")){opt_tier=0;heavy=false;}
     else if(!strcmp(a,"-ftracer"))trace_tails=true;
     else if(!strcmp(a,"-fno-tracer"))trace_tails=false;
     else if(!strcmp(a,"-fconserve-stack"))conserve_stack=true;
@@ -495,6 +503,14 @@ int main(int argc,char **argv) {
   if(exceptions)fe_error((SrcLoc){0},"exception handling is unsupported: -fexceptions");
   air_c23_warn_debug_options("airc23-fe",ignored_debug);
   cir_options.scalar_mem2reg &= opt_tier>=2;
+  /* Cheap Tier-1+ transforms: bounded known-trip unroll and guarded SLP.
+     An explicit -f(no-)unroll-loops / -f(no-)slp-vectorize wins; otherwise
+     both are selected from -O1 upward. SLP stays a no-op until a client
+     supplies a typed-CIR provenance certificate. */
+  cir_options.air_unroll=(unroll_loops>0||(unroll_loops<0&&(opt_tier>=1||heavy)))&&
+    !kernel&&!cir_options.async_unwind;
+  cir_options.slp=(slp>0||(slp<0&&(opt_tier>=1||heavy)))&&!kernel;
+  cir_options.heavy=heavy&&!kernel;
   /* Keep the explicitly selected legacy pass available. An explicit scoped
      setting takes precedence over the tier default. */
   cir_options.scoped_mem2reg=opt_tier>=2 &&
@@ -729,7 +745,7 @@ int main(int argc,char **argv) {
   CirModule module={.fp_contract=o.fp_contract&&!cir_options.no_sse&&o.target==FE_TARGET_X86_64,
                     .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
                     .fp_contract_private_array=o.fp_contract&&o.target==FE_TARGET_X86_64,
-                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
+                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=96,.peel_loops=peel_loops,.trace_tails=trace_tails};
   /* Native C emission is x86-64. Assembler preprocessing profiles have
      already returned. Do not infer this from overridable source macros. */
   if(opt_tier>=2&&!kernel&&!debug)

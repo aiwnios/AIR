@@ -90,7 +90,8 @@ int overflow_shape(void){
 }
 int too_big(void){
   int x=0;
-  for(int i=0;i<5;++i) x+=i;
+  /* Past the documented trip cap (8), so the loop must remain. */
+  for(int i=0;i<9;++i) x+=i;
   return x;
 }
 #define FORCE static inline __attribute__((always_inline))
@@ -158,5 +159,5 @@ int main(void){
   return exact()!=e||descending_exact(e)!=descending||indexed(arr,17)!=f||near_upper()!=6||near_lower()!=6||
       escape()!=9||dynamic(8)!=28||
       volatile_loop()!=6||atomic_loop()!=6||side_exit(3)!=3||calls_loop()!=6||asm_loop()!=6||
-      returns_twice()!=6||cleanup_loop()!=4||too_big()!=10;
+      returns_twice()!=6||cleanup_loop()!=4||too_big()!=36;
 }

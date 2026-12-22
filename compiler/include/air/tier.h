@@ -1,4 +1,4 @@
-/* Multi-architecture 3-tier JIT compilation subsystem for AIR.
+/* Multi-architecture tiered JIT compilation subsystem for AIR.
  *
  * Lifecycle:
  *   Tier 0 (Baseline):
@@ -15,8 +15,16 @@
  *     Synthesizes runtime PGO block execution counts from observed call counts
  *     and loop backedges, runs global SSA, bounded multi-pass LICM, e-graph
  *     saturation + bidirectional scheduling (`AIR_SCHED_MODE_EGRAPH`), and
- *     sibling TCO. Atomically updates `te->target` directly to the Tier-2 body
- *     (zero counter overhead forever after) and frees the cloned IR snapshot.
+ *     sibling TCO. Atomically updates `te->target` to the Tier-2 body (zero
+ *     counter overhead) or, when Tier 3 is enabled, a Tier-2 countdown prefix
+ *     whose slowpath promotes to Tier 3.
+ *
+ *   Tier 3 (Super-Aggressive, opt-in):
+ *     Disabled by default (`AirTierConfig.enable_t3 == 0`). When enabled it
+ *     runs the aggressive bucket: bounded unroll (larger caps remain parked), certified SLP,
+ *     optional jump-threading / rematerialization host hooks, another
+ *     inlining round, deeper LICM, and e-graph scheduling. Publishes the final
+ *     body and frees the IR snapshot.
  *
  * Supported targets:
  *   AIR_TARGET_X64_SYSV, AIR_TARGET_X64_WIN64, AIR_TARGET_AARCH64,
@@ -42,6 +50,8 @@ typedef enum {
   AIR_TIER_STATE_T1 = 2,
   AIR_TIER_STATE_COMPILING_T2 = 3,
   AIR_TIER_STATE_T2 = 4,
+  AIR_TIER_STATE_COMPILING_T3 = 5,
+  AIR_TIER_STATE_T3 = 6,
 } AirTierState;
 
 /* Host-supplied static data or external symbol/veneer descriptor. */
@@ -60,6 +70,43 @@ enum {
   AIR_TIER_PGO_PROFILE = 2, /* Derived from pre-seeded AirPgoProfile. */
 };
 
+/* Why a tier transition happened. */
+typedef enum {
+  AIR_TIER_REASON_NONE = 0,     /* Tier never promoted. */
+  AIR_TIER_REASON_COUNTDOWN = 1,/* Countdown prefix expired. */
+  AIR_TIER_REASON_EXPLICIT = 2, /* air_tier_promote() request. */
+  AIR_TIER_REASON_SKIP_T1 = 3,  /* Direct T0->T2 due to skip_t1. */
+  AIR_TIER_REASON_FALLBACK = 4, /* Target tier failed; best published tier kept. */
+} AirTierPromoteReason;
+
+/* Optional per-function tier telemetry (TP-2). Caller-owned; pass through
+ * AirTierConfig.telemetry. NULL means disabled and no counters are touched.
+ * One record per entry: read/export only after its promotion writers quiesce. */
+typedef struct {
+  uint64_t compile_ns;    /* Wall time spent compiling this tier. */
+  uint64_t entry_count;   /* Calls consumed by this tier's countdown. */
+  uint64_t backedge_count;/* PGO-weighted backedges observed at promotion. */
+  uint32_t threshold;     /* Countdown threshold for this tier (0 for T3 final). */
+  int32_t counter_left;   /* Counter value when the transition was recorded. */
+  uint8_t published;      /* Tier body was successfully published. */
+  uint8_t reason;         /* AirTierPromoteReason. */
+} AirTierTelemetryTier;
+
+typedef struct {
+  AirTierTelemetryTier tier[4];
+  uint64_t promotions;     /* Successful tier transitions (T1..T3). */
+  uint32_t t3_threshold;   /* Initial T2->T3 countdown (0 when T3 disabled). */
+  int32_t t3_counter_left; /* T2 counter when T3 was published. */
+  uint8_t t3_enabled;
+} AirTierTelemetry;
+
+/* Zero a telemetry record before passing it to air_tier_compile(). */
+void air_tier_telemetry_init(AirTierTelemetry *t);
+/* Render a CSV header+rows. Returns the total length excluding the NUL; a
+ * return value >= cap means the output was truncated. */
+size_t air_tier_telemetry_csv(const AirTierTelemetry *t, const char *name,
+                              char *buf, size_t cap);
+
 typedef struct {
   AirSchedStats sched;
   AirSsaStats ssa;
@@ -68,6 +115,8 @@ typedef struct {
   unsigned unrolled_loops;
   unsigned unroll_added_values;
   unsigned slp_widenings;
+  unsigned jump_threads;
+  unsigned remats;
   size_t code_bytes;
   size_t total_bytes;
   uint8_t pgo_source; /* AIR_TIER_PGO_* used for this promotion. */
@@ -113,7 +162,12 @@ typedef struct {
    * typed-CIR provenance certificate are supplied. Must respect AirSlpCaps. */
   unsigned (*slp_fn)(void *ctx, AirFunction *f, const AirSlpCaps *caps,
                      const AirSlpCertificate *cert);
-  /* Optional telemetry hook invoked after atomic publication of Tier 1 or Tier 2. */
+  /* Optional Tier-3 hooks (jump threading / rematerialization). Invoked only
+   * when Tier 3 is explicitly enabled and the corresponding disable bit is 0.
+   * Each returns the number of rewrites it performed. */
+  unsigned (*jump_thread_fn)(void *ctx, AirFunction *f);
+  unsigned (*remat_fn)(void *ctx, AirFunction *f);
+  /* Optional telemetry hook invoked after atomic publication of Tier 1/2/3. */
   void (*on_promote)(void *ctx, const char *name, uint8_t from_tier,
                      uint8_t to_tier, void *exec,
                      const AirTierPromoteStats *stats);
@@ -122,11 +176,15 @@ typedef struct {
 typedef struct {
   uint32_t t0_threshold; /* Calls at T0 before T0->T1 (0 = default: 4 if loop else 16). */
   uint32_t t1_threshold; /* Calls at T1 before T1->T2 (0 = default: t0*2 if loop else t0*8). */
+  uint32_t t2_threshold; /* Calls at T2 before T2->T3 (0 = default: t1*2). Tier 3 only. */
   int t1_sched_mode;     /* 0 = default (AIR_SCHED_MODE_FAST), 1..3 = AirSchedMode, -1 = OFF. */
   int t2_sched_mode;     /* 0 = default (AIR_SCHED_MODE_EGRAPH), 1..3 = AirSchedMode, -1 = OFF. */
+  int t3_sched_mode;     /* 0 = default (AIR_SCHED_MODE_EGRAPH), 1..3 = AirSchedMode, -1 = OFF. */
   const char *name;      /* Optional function name for diagnostics / on_promote. */
+  uint8_t enable_t3;     /* 0 = Tier 3 disabled (default); 1 = allow T2->T3 promotion. */
   uint8_t direct_patch;  /* W^X-safe low-overhead mode: updates optional dispatch_slot and
-                          * returns Tier-2 code directly from air_tier_entry_code once T2 publishes. */
+                          * returns the highest published tier body directly once it
+                          * stabilizes (Tier 2 when Tier 3 is disabled, Tier 3 otherwise). */
   void *volatile *dispatch_slot; /* Optional RW function-pointer slot updated atomically on promotion. */
   uint8_t skip_t1;       /* Promote directly T0 -> T2 once t0_threshold expires. */
   int enable_live_pgo;   /* 0 = default (enabled), > 0 = enabled, < 0 = disabled. */
@@ -136,11 +194,17 @@ typedef struct {
   uint8_t disable_slp;    /* 0 = run the host SLP hook when certified (default). */
   AirSlpCaps slp_caps;    /* Zero fields = air_slp_caps_default(). */
   const AirSlpCertificate *slp_certificate; /* NULL = SLP is a no-op. */
+  AirUnrollCaps t3_unroll_caps; /* Tier 3 unroll caps; zero = large defaults. */
+  AirSlpCaps t3_slp_caps;       /* Tier 3 SLP caps; zero = air_slp_caps_default(). */
+  const AirSlpCertificate *t3_slp_certificate; /* Falls back to slp_certificate. */
+  uint8_t disable_jump_thread; /* 0 = run host jump_thread_fn in Tier 3 if present. */
+  uint8_t disable_remat;       /* 0 = run host remat_fn in Tier 3 if present. */
+  AirTierTelemetry *telemetry; /* Optional TP-2 output; NULL keeps telemetry off. */
 } AirTierConfig;
 
 typedef struct AirTierEntry AirTierEntry;
 
-/* Return 1 if `target` supports multi-arch 3-tier JIT emission, 0 otherwise. */
+/* Return 1 if `target` supports multi-arch tiered JIT emission, 0 otherwise. */
 int air_tier_supported(AirTarget target);
 
 /* Deep-clone all owned arrays of `src` into `dst`. Non-owning callbacks and PGO
@@ -168,7 +232,7 @@ void *air_tier_entry_stub(const AirTierEntry *te);
 /* Atomically load the current dispatch target (T0 prefix, T1 prefix, or T2 body). */
 void *air_tier_entry_target(const AirTierEntry *te);
 
-/* Return the current published tier level (0, 1, or 2). */
+/* Return the current published tier level (0, 1, 2, or 3). */
 uint8_t air_tier_entry_level(const AirTierEntry *te);
 
 /* Return the raw atomic state (`AIR_TIER_STATE_*`). */
@@ -182,8 +246,9 @@ const uint64_t *air_tier_entry_pgo_counters(const AirTierEntry *te,
  * has not yet promoted). */
 const AirPgoHints *air_tier_entry_pgo_hints(const AirTierEntry *te);
 
-/* Explicitly trigger promotion to `target_tier` (1 or 2). Returns 1 if promoted
- * or already at/above `target_tier`, 0 on error or concurrent compilation conflict. */
+/* Explicitly trigger promotion to `target_tier` (1, 2, or 3). Tier 3 requires
+ * `enable_t3`. Returns 1 if promoted or already at/above `target_tier`, 0 on
+ * error, disabled Tier 3, or concurrent compilation conflict. */
 int air_tier_promote(AirTierEntry *te, uint8_t target_tier);
 
 /* Release all code buffers (via host->free_code), retained snapshot, and entry. */

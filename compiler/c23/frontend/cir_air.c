@@ -9,6 +9,7 @@
 #include "air/posit.h"
 #include "air/word_intrinsic.h"
 #include "air/small_copy.h"
+#include "air/block_slp.h"
 #include "air/block_tco.h"
 #include "air/cir_scalar_columns.h"
 #include "air/cir_cfg_diamond.h"
@@ -27,6 +28,13 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__GNUC__)
+/* Supplied by the AIRcc SLP lane when that patch is linked. An undefined
+ * weak symbol reads as NULL, so this file keeps building without it. */
+extern unsigned aircc_slp(AirFunction *, const AirSlpCaps *,
+                          const AirSlpCertificate *) __attribute__((weak));
+#endif
 
 typedef struct { const char *name; uint32_t hash; bool cell; } Sym;
 typedef struct {size_t at;int reg,offset;} Cfi;
@@ -2372,6 +2380,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->schedule==CIR_SCHEDULE_FULL&&(s.target==CIR_TARGET_X86_64||
          s.target==CIR_TARGET_AARCH64||s.target==CIR_TARGET_RV64||s.target==CIR_TARGET_S390X))
         s.f.native_schedule_full=1;
+      s.f.enable_unroll=options->air_unroll;
+      s.f.heavy_opt=options->heavy;
+      if(s.verbose_asm)
+        fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u\n",
+                s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,
+                (unsigned)s.f.heavy_opt);
     }
     translate(&s);
     if(s.verbose_asm&&s.target==CIR_TARGET_X86_64)
@@ -2452,6 +2466,16 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                        AIR_SLP_PLAIN_FRAME|AIR_SLP_LANE_ARITH|
                        (options->fma_frame_slp?AIR_SLP_FMA_NONTRAPPING:0)):0;
       if(s.verbose_asm)fprintf(out,"\t# AIR frame SLP %s: packs=%u\n",s.src->name,packs);
+    }
+    if(options&&options->slp&&options->slp_certificate){
+#if defined(__GNUC__)
+      if(aircc_slp){
+        AirSlpCaps caps=air_slp_caps_default();
+        unsigned widened=aircc_slp(&s.f,&caps,options->slp_certificate);
+        if(s.verbose_asm&&widened)
+          fprintf(out,"\t# AIR SLP %s: widenings=%u\n",s.src->name,widened);
+      }
+#endif
     }
     if(wasm_target){
       /* Two-pass lowering: retain the AirFunction so every signature in the

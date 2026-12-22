@@ -330,7 +330,9 @@ static bool cunroll_for(CL *c,const Stmt *s){
   if(!c->unroll_budget||c->active)return false;
   CExactIndex iv;
   int64_t n=cexact_loop(s,&cost,&iv);
-  if(n<2||n>4||(uint64_t)n*cost>c->unroll_budget||
+  /* The node budget is the code-growth cap; the trip cap keeps one loop from
+     consuming all of it even when each iteration is tiny. */
+  if(n<2||n>(int64_t)c->unroll_max_trip||(uint64_t)n*cost>c->unroll_budget||
      iv.index->cleanup_fn||iv.index->native_immediate_alias||iv.index->block_static||
      iv.index->is_constexpr||iv.index->inferred_vm||!cunroll_scalar_body(s->body,iv.index))return false;
   c->unroll_budget-=(unsigned)n*cost;

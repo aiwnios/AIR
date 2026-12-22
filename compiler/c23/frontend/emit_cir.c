@@ -48,7 +48,7 @@ typedef struct {
   CCallbacks *callbacks;
   unsigned inline_budget;
   CAsmLink *crossasm;CV cross_home[16];bool cross_named;
-  unsigned unroll_budget,peel_budget,trace_budget;
+  unsigned unroll_budget,unroll_max_trip,peel_budget,trace_budget;
   CV frame,parent_frame;
   const Expr *allowed_setjmp;
   const Var *unroll_index;
@@ -845,7 +845,9 @@ void fe_lower_cir(CirModule *m,Var *globals){
         ft->old_style?fe_default_arg_type(p->type):p->type);
     CL c={.m=m,.fn=v,.callbacks=callbacks,.inline_budget=512,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
       .u8=fe_integer(8,true,1),.ptr=pointer,.boolean=fe_basic(TY_BOOL,1),.sint=fe_integer(32,false,3)};
-    c.unroll_budget=m->unroll_loops&&cunroll_eligible(v->body)?96:0;
+    c.unroll_budget=m->unroll_loops&&cunroll_eligible(v->body)?
+      (m->unroll_budget?m->unroll_budget:96):0;
+    c.unroll_max_trip=m->unroll_max_trip?m->unroll_max_trip:8;
     c.peel_budget=m->peel_loops?64:0;
     c.trace_budget=m->trace_tails?24:0;
     c.f=cir_function(m,linkname(v),cir_type(ft->base),params,n,v->internal,ft->vararg);

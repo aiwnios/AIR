@@ -1,4 +1,6 @@
 #include "private.h"
+#include <stdio.h>
+#include <time.h>
 #include "air/tier.h"
 #include "tier_prepare.h"
 #if defined(AIR_TIER_OWNER_QUEUE_TEST) && defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
@@ -16,27 +18,37 @@ struct AirTierEntry {
   void *volatile target;        /* Atomic dispatch target read by entry stub. */
   int32_t counter;              /* Tier-0 -> Tier-1 countdown. */
   int32_t t1_counter;           /* Tier-1 -> Tier-2 countdown. */
+  int32_t t2_counter;           /* Tier-2 -> Tier-3 countdown (Tier 3 only). */
   int32_t state;                /* AIR_TIER_STATE_* (atomic CAS). */
-  uint8_t active_tier;          /* Actual published tier (0, 1, or 2; atomic). */
+  uint8_t active_tier;          /* Actual published tier (0..3; atomic). */
   uint32_t t0_calls;            /* Initial T0 threshold (used for PGO entry count). */
   uint32_t t1_calls;            /* Initial T1 threshold (used for PGO entry count). */
+  uint32_t t2_calls;            /* Initial T2 threshold (Tier 3 only). */
   AirTarget target_arch;
   int t1_sched_mode;
   int t2_sched_mode;
+  int t3_sched_mode;
   uint8_t direct_patch;
   uint8_t skip_t1;
   uint8_t has_loop;
+  uint8_t enable_t3;
   uint8_t disable_unroll;
   AirUnrollCaps unroll_caps;
   uint8_t disable_slp;
   AirSlpCaps slp_caps;
   const AirSlpCertificate *slp_certificate;
+  AirUnrollCaps t3_unroll_caps;
+  AirSlpCaps t3_slp_caps;
+  const AirSlpCertificate *t3_slp_certificate;
+  uint8_t disable_jump_thread;
+  uint8_t disable_remat;
   void *volatile *dispatch_slot;
   void *entry_stub;             /* Immutable RX entry trampoline address. */
   void *tier0_code;             /* Raw Tier-0 body (no countdown prefix). */
   void *tier1_code;             /* Raw Tier-1 body (no countdown prefix). */
   void *tier2_code;             /* Raw Tier-2 body (no countdown prefix). */
-  void *handles[3];             /* Host alloc_code handles for T0, T1, T2. */
+  void *tier3_code;             /* Raw Tier-3 body (no countdown prefix). */
+  void *handles[4];             /* Host alloc_code handles for T0..T3. */
   AirTierHost host;
   AirFunction f;                /* Deep-cloned pre-opt IR snapshot for T1/T2. */
   AirTierDataBlob *blobs;       /* Deep-cloned data/external descriptors. */
@@ -49,9 +61,66 @@ struct AirTierEntry {
   unsigned pgo_nblocks;         /* Number of blocks matching te->pgo_counters. */
   AirPgoHints pgo_hints;        /* Measured Tier-2 hints (freed at entry_free). */
   uint8_t pgo_hints_ready;      /* Atomic release/acquire guard for pgo_hints. */
+  AirTierTelemetry *telemetry;  /* Optional caller-owned TP-2 record. */
+  uint64_t tier_start_ns;       /* Internal timing mark for the current tier. */
 };
 
 typedef void *(*AirTierHelperFn)(AirTierEntry *te);
+
+static void *tier_promote_t3(AirTierEntry *te);
+
+/* ---- Optional TP-2 telemetry ------------------------------------------------
+ * All recording is behind a NULL check on the caller-owned record. When it is
+ * NULL no counters or clocks are touched, and no AIR IR is changed either way,
+ * so generated code is identical with telemetry on or off. */
+static uint64_t tier_now_ns(void) {
+  struct timespec ts;
+  if (timespec_get(&ts, TIME_UTC) != TIME_UTC) return 0;
+  return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static void tier_tel_begin(AirTierEntry *te) {
+  if (te->telemetry) te->tier_start_ns = tier_now_ns();
+}
+
+static uint64_t tier_tel_entries(uint32_t threshold, int32_t left) {
+  if (left < 0) return (uint64_t)threshold + (uint64_t)(-(int64_t)left);
+  if ((uint32_t)left <= threshold) return (uint64_t)threshold - (uint32_t)left;
+  return 0;
+}
+
+static uint64_t tier_tel_backedges(const AirTierEntry *te) {
+  const AirPgoHints *h = &te->pgo_hints;
+  if (!te->pgo_hints_ready || !h->block_counts || h->nb != te->f.nb) return 0;
+  uint64_t sum = 0;
+  for (unsigned k = 0; k < te->f.nb; k++) {
+    const AirBlock *b = &te->f.block[k];
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+      uint32_t c = h->block_counts[k];
+      sum = sum > UINT64_MAX - c ? UINT64_MAX : sum + c;
+    }
+  }
+  return sum;
+}
+
+static void tier_tel_record(AirTierEntry *te, unsigned tier, uint32_t threshold,
+                            int32_t counter_left, int published,
+                            AirTierPromoteReason reason) {
+  AirTierTelemetry *tel = te->telemetry;
+  if (!tel || tier > 3) return;
+  uint64_t now = tier_now_ns();
+  AirTierTelemetryTier *row = &tel->tier[tier];
+  if (te->tier_start_ns && now > te->tier_start_ns)
+    row->compile_ns += now - te->tier_start_ns;
+  te->tier_start_ns = 0;
+  row->threshold = threshold;
+  row->counter_left = counter_left;
+  row->entry_count = tier_tel_entries(threshold, counter_left);
+  row->backedge_count = tier_tel_backedges(te);
+  row->published = (uint8_t)(published != 0);
+  row->reason = (uint8_t)reason;
+  if (published && tier) tel->promotions++;
+}
 
 typedef struct {
   size_t stub_bytes;
@@ -820,9 +889,10 @@ static void tier_publish_target(AirTierEntry *te, void *final_target, uint8_t ne
  * lets the static backedge synthesis below rebuild scheduling hints. */
 static void tier_unroll_function(AirTierEntry *te, AirFunction *f,
                                  AirTierPromoteStats *stats,
-                                 int *have_real_pgo, AirPgoHints *live_hints) {
+                                 int *have_real_pgo, AirPgoHints *live_hints,
+                                 const AirUnrollCaps *caps_override) {
   if (te->disable_unroll || !f->nb) return;
-  AirUnrollCaps caps = te->unroll_caps;
+  AirUnrollCaps caps = caps_override ? *caps_override : te->unroll_caps;
   if (!caps.max_trip) caps = air_unroll_caps_default();
   AirFunction unrolled;
   AirUnrollStats us;
@@ -837,6 +907,8 @@ static void tier_unroll_function(AirTierEntry *te, AirFunction *f,
   f->bcap = unrolled.bcap;
   f->block_counts = NULL;
   f->branch_prob = NULL;
+  f->cir_hazard_certs = NULL;
+  f->ncir_hazard_certs = 0;
   stats->unrolled_loops += us.loops;
   stats->unroll_added_values += us.values_added;
   if (have_real_pgo && *have_real_pgo) {
@@ -848,27 +920,50 @@ static void tier_unroll_function(AirTierEntry *te, AirFunction *f,
 /* Guarded SLP widening. A client must supply both the hook and the typed-CIR
  * provenance certificate; without the certificate this is a strict no-op. */
 static void tier_slp_function(AirTierEntry *te, AirFunction *f,
-                              AirTierPromoteStats *stats) {
-  if (te->disable_slp || !te->host.slp_fn || !te->slp_certificate || !f->nb)
-    return;
-  AirSlpCaps caps = te->slp_caps;
+                              AirTierPromoteStats *stats,
+                              const AirSlpCaps *caps_override,
+                              const AirSlpCertificate *cert_override) {
+  const AirSlpCertificate *cert =
+      cert_override ? cert_override : te->slp_certificate;
+  if (te->disable_slp || !te->host.slp_fn || !cert || !f->nb) return;
+  AirSlpCaps caps = caps_override ? *caps_override : te->slp_caps;
   if (!caps.max_growth_values && !caps.max_growth_blocks && !caps.max_widenings)
     caps = air_slp_caps_default();
-  stats->slp_widenings += te->host.slp_fn(te->host.ctx, f, &caps,
-                                         te->slp_certificate);
+  stats->slp_widenings += te->host.slp_fn(te->host.ctx, f, &caps, cert);
 }
 
-static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
+static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteReason reason) {
   int expected = from_t0 ? AIR_TIER_STATE_T0 : AIR_TIER_STATE_T1;
   if (!__atomic_compare_exchange_n(&te->state, &expected, AIR_TIER_STATE_COMPILING_T2,
                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-    if (expected == AIR_TIER_STATE_T2)
+    if (expected == AIR_TIER_STATE_T2 || expected == AIR_TIER_STATE_T3)
       return __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
+    if (expected == AIR_TIER_STATE_COMPILING_T3) {
+      void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
+      return t2 ? t2 : te->tier0_code;
+    }
     void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
     return t1 ? t1 : te->tier0_code;
   }
 
+  tier_tel_begin(te);
+
+  AirFunction t2_work = {0};
+  int t2_work_cloned = 0;
   AirFunction *f = &te->f;
+  /* Tier 3 still needs the pristine snapshot, so Tier 2 must not consume it. */
+  if (te->enable_t3) {
+    if (!air_function_clone(&te->f, &t2_work)) {
+      void *fallback = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
+      if (!fallback) fallback = te->tier0_code;
+      tier_tel_record(te, 2, te->t1_calls, 0, 0, AIR_TIER_REASON_FALLBACK);
+      tier_release_snapshot(te);
+      tier_publish_target(te, fallback, AIR_TIER_STATE_T2);
+      return fallback;
+    }
+    f = &t2_work;
+    t2_work_cloned = 1;
+  }
   AirFunction legalized = {0};
   int used_legalized = 0;
   AirAllocation alloc = {0};
@@ -953,7 +1048,7 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
    * induction slot beyond recognition. Live hints describe the old block
    * numbering, so unrolling drops them; the static synthesis below rebuilds
    * scheduling weights for the unrolled CFG. */
-  if (ok) tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints);
+  if (ok) tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints, NULL);
   if (ok) {
     opt_f->use_cfg_analysis = 1;
     ok = air_optimize_target(opt_f, &alloc, 1);
@@ -969,7 +1064,7 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
       if (!air_optimize_target(opt_f, &alloc, 1)) { ok = 0; break; }
     }
   }
-  if (ok) tier_slp_function(te, opt_f, &stats);
+  if (ok) tier_slp_function(te, opt_f, &stats, NULL, NULL);
   /* Fall back to static backedge synthesis ONLY when neither live Tier-1
    * counters nor an external AirPgoProfile supplied observed block counts. */
   if (ok && !have_real_pgo && opt_f->nb > 0) {
@@ -998,9 +1093,182 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
   if (ok) ok = tier_codegen(te->target_arch, opt_f, &alloc, &code, &relocs, NULL);
 
   void *published = NULL;
+  void *raw_t2 = NULL;
   if (ok && code.bytes && code.size) {
     stats.code_bytes = code.size;
-    published = tier_publish(te, &code, &relocs, 0, NULL, NULL, 2,
+    published = tier_publish(te, &code, &relocs, 0,
+                             te->enable_t3 ? &te->t2_counter : NULL,
+                             te->enable_t3 ? tier_promote_t3 : NULL, 2,
+                             te->enable_t3 ? &raw_t2 : NULL,
+                             &stats.total_bytes, NULL);
+  }
+
+  opt_f->block_counts = NULL;
+  opt_f->branch_prob = NULL;
+  f->block_counts = NULL;
+  f->branch_prob = NULL;
+  free(static_pgo_counts);
+  air_relocs_dispose(&relocs);
+  air_machine_code_dispose(&code);
+  air_release_allocation(&alloc);
+  if (used_legalized) air_free_integer_copy(&legalized);
+  if (t2_work_cloned) air_function_free(&t2_work);
+  /* Keep the snapshot when a Tier-2 countdown can still promote to Tier 3. */
+
+  void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
+  void *fallback = t1 ? t1 : te->tier0_code;
+  void *final_target = published ? published : fallback;
+  if (published) {
+    if (have_real_pgo) {
+      te->pgo_hints = live_hints;
+      __atomic_store_n(&te->pgo_hints_ready, 1u, __ATOMIC_RELEASE);
+    } else {
+      air_pgo_hints_free(&live_hints);
+    }
+    __atomic_store_n(&te->tier2_code,
+                     te->enable_t3 && raw_t2 ? raw_t2 : published,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&te->active_tier, 2, __ATOMIC_RELEASE);
+  } else {
+    air_pgo_hints_free(&live_hints);
+  }
+  /* Why te->pgo_counters is NOT freed here:
+   * A concurrent thread that entered Tier 1 before te->target switched to Tier 2
+   * may still be inside the Tier-1 body executing stores to te->pgo_counters[b].
+   * Keeping te->pgo_counters alive until air_tier_entry_free(te) prevents UAF. */
+  tier_tel_record(te, 2, te->t1_calls,
+                  __atomic_load_n(&te->t1_counter, __ATOMIC_RELAXED),
+                  published != NULL, published ? reason : AIR_TIER_REASON_FALLBACK);
+  if (!published || !te->enable_t3) tier_release_snapshot(te);
+  tier_publish_target(te, final_target, AIR_TIER_STATE_T2);
+  if (published && te->host.on_promote)
+    te->host.on_promote(te->host.ctx, te->name ? te->name : "",
+                        from_t0 ? 0 : 1, 2, published, &stats);
+  return final_target;
+}
+
+static void *tier_promote_t2(AirTierEntry *te) {
+  return tier_promote_t2_impl(te, 0, AIR_TIER_REASON_COUNTDOWN);
+}
+
+static AirUnrollCaps tier_t3_unroll_caps(const AirTierEntry *te) {
+  AirUnrollCaps caps = te->t3_unroll_caps;
+  if (!caps.max_trip) caps = air_unroll_caps_aggressive();
+  return caps;
+}
+
+/* Super-aggressive bucket. Only reachable when enable_t3 was requested. */
+static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reason);
+static void *tier_promote_t3(AirTierEntry *te) {
+  return tier_promote_t3_reason(te, AIR_TIER_REASON_COUNTDOWN);
+}
+
+static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reason) {
+  int expected = AIR_TIER_STATE_T2;
+  if (!__atomic_compare_exchange_n(&te->state, &expected,
+                                   AIR_TIER_STATE_COMPILING_T3, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    if (expected == AIR_TIER_STATE_T3)
+      return __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
+    void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
+    return t2 ? t2 : te->tier0_code;
+  }
+
+  tier_tel_begin(te);
+
+  AirFunction *f = &te->f;
+  if (!f->nb) {
+    /* The snapshot was already released (for example after a failed Tier-2
+     * publish). Stay at the best published code instead of compiling junk. */
+    void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
+    void *fallback = t2 ? t2 : te->tier0_code;
+    tier_tel_record(te, 3, te->t2_calls,
+                    __atomic_load_n(&te->t2_counter, __ATOMIC_RELAXED), 0,
+                    AIR_TIER_REASON_FALLBACK);
+    tier_publish_target(te, fallback, AIR_TIER_STATE_T2);
+    return fallback;
+  }
+  AirFunction legalized = {0};
+  int used_legalized = 0;
+  AirAllocation alloc = {0};
+  AirMachineCode code = {0};
+  AirRelocs relocs = {0};
+  AirTierPromoteStats stats = {0};
+  uint32_t *static_pgo_counts = NULL;
+  int ok = 1;
+
+  /* Aggressive inlining round: the host inline_fn owns the actual policy. */
+  if (te->host.inline_fn && f->ncalls)
+    stats.inlined_calls += te->host.inline_fn(te->host.ctx, f);
+  if (!tier_legalize_if_needed(te->target_arch, f, &legalized, &used_legalized))
+    ok = 0;
+  AirFunction *opt_f = used_legalized ? &legalized : f;
+  /* Unroll before the first simplify: loop rotation can move the preheader
+   * edge away from the header and defeat the canonical-shape proof. */
+  if (ok) {
+    AirUnrollCaps caps = tier_t3_unroll_caps(te);
+    tier_unroll_function(te, opt_f, &stats, NULL, NULL, &caps);
+  }
+  if (ok) {
+    opt_f->use_cfg_analysis = 1;
+    ok = air_optimize_target(opt_f, &alloc, 1);
+  }
+  if (ok) {
+    stats.ssa = air_global_ssa(opt_f, &alloc);
+    if (stats.ssa.folds || stats.ssa.dead)
+      ok = air_optimize_target(opt_f, &alloc, 1);
+  }
+  if (ok) {
+    unsigned rounds = 0;
+    while (rounds < 8 && air_licm(opt_f, &alloc, 2)) {
+      stats.licm_hoists++;
+      rounds++;
+      if (!air_optimize_target(opt_f, &alloc, 1)) { ok = 0; break; }
+    }
+  }
+  if (ok) {
+    AirSlpCaps caps = te->t3_slp_caps;
+    const AirSlpCertificate *cert = te->t3_slp_certificate
+                                        ? te->t3_slp_certificate
+                                        : te->slp_certificate;
+    tier_slp_function(te, opt_f, &stats, &caps, cert);
+  }
+  if (ok && te->host.jump_thread_fn && !te->disable_jump_thread)
+    stats.jump_threads += te->host.jump_thread_fn(te->host.ctx, opt_f);
+  if (ok && te->host.remat_fn && !te->disable_remat)
+    stats.remats += te->host.remat_fn(te->host.ctx, opt_f);
+  if (ok) ok = air_optimize_target(opt_f, &alloc, 1);
+  if (ok && opt_f->nb > 0) {
+    /* No live profile is carried into Tier 3 yet: synthesize static weights
+     * from call counts and loop backedges, as Tier 2 does on a profile miss. */
+    static_pgo_counts = (uint32_t *)malloc(opt_f->nb * sizeof *static_pgo_counts);
+    if (static_pgo_counts) {
+      uint32_t base_cnt = air_pgo_add_sat(te->t0_calls, te->t1_calls);
+      base_cnt = air_pgo_add_sat(base_cnt, te->t2_calls);
+      if (base_cnt < 32u) base_cnt = 32u;
+      uint32_t loop_boost = base_cnt > (UINT32_MAX / 8u) ? UINT32_MAX : base_cnt * 8u;
+      for (unsigned k = 0; k < opt_f->nb; k++) static_pgo_counts[k] = base_cnt;
+      for (unsigned k = 0; k < opt_f->nb; k++) {
+        const AirBlock *b = &opt_f->block[k];
+        if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k)
+          for (unsigned j = b->target; j <= k; j++)
+            static_pgo_counts[j] = air_pgo_add_sat(static_pgo_counts[j], loop_boost);
+      }
+      opt_f->block_counts = static_pgo_counts;
+    }
+  }
+  if (ok) {
+    AirSchedMode sm = tier_resolve_sched_mode(te->t3_sched_mode, AIR_SCHED_MODE_EGRAPH);
+    if (sm != AIR_SCHED_MODE_OFF)
+      ok = air_schedule(opt_f, &alloc, te->target_arch, sm, &stats.sched);
+  }
+  if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
+  if (ok) ok = tier_codegen(te->target_arch, opt_f, &alloc, &code, &relocs, NULL);
+
+  void *published = NULL;
+  if (ok && code.bytes && code.size) {
+    stats.code_bytes = code.size;
+    published = tier_publish(te, &code, &relocs, 0, NULL, NULL, 3,
                              NULL, &stats.total_bytes, NULL);
   }
 
@@ -1013,37 +1281,28 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
   air_machine_code_dispose(&code);
   air_release_allocation(&alloc);
   if (used_legalized) air_free_integer_copy(&legalized);
-  tier_release_snapshot(te);
 
-  void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
-  void *fallback = t1 ? t1 : te->tier0_code;
+  void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
+  void *fallback = t2 ? t2 : te->tier0_code;
   void *final_target = published ? published : fallback;
   if (published) {
-    if (have_real_pgo) {
-      te->pgo_hints = live_hints;
-      __atomic_store_n(&te->pgo_hints_ready, 1u, __ATOMIC_RELEASE);
-    } else {
-      air_pgo_hints_free(&live_hints);
-    }
-    __atomic_store_n(&te->tier2_code, published, __ATOMIC_RELEASE);
-    __atomic_store_n(&te->active_tier, 2, __ATOMIC_RELEASE);
-  } else {
-    air_pgo_hints_free(&live_hints);
+    __atomic_store_n(&te->tier3_code, published, __ATOMIC_RELEASE);
+    __atomic_store_n(&te->active_tier, 3, __ATOMIC_RELEASE);
   }
-  /* Why te->pgo_counters is NOT freed here:
-   * A concurrent thread that entered Tier 1 before te->target switched to Tier 2
-   * may still be inside the Tier-1 body executing stores to te->pgo_counters[b].
-   * Keeping te->pgo_counters alive until air_tier_entry_free(te) prevents UAF. */
-  tier_publish_target(te, final_target, AIR_TIER_STATE_T2);
-
+  if (te->telemetry) {
+    te->telemetry->t3_counter_left = __atomic_load_n(&te->t2_counter, __ATOMIC_RELAXED);
+  }
+  tier_tel_record(te, 3, te->t2_calls,
+                  __atomic_load_n(&te->t2_counter, __ATOMIC_RELAXED),
+                  published != NULL,
+                  published ? reason : AIR_TIER_REASON_FALLBACK);
+  tier_release_snapshot(te);
+  tier_publish_target(te, final_target,
+                      published ? AIR_TIER_STATE_T3 : AIR_TIER_STATE_T2);
   if (published && te->host.on_promote)
-    te->host.on_promote(te->host.ctx, te->name ? te->name : "",
-                        from_t0 ? 0 : 1, 2, published, &stats);
+    te->host.on_promote(te->host.ctx, te->name ? te->name : "", 2, 3,
+                        published, &stats);
   return final_target;
-}
-
-static void *tier_promote_t2(AirTierEntry *te) {
-  return tier_promote_t2_impl(te, 0);
 }
 
 void air_tier1_body_dispose(AirTier1Body *body) {
@@ -1088,7 +1347,8 @@ int air_tier1_prepare_body(AirTarget target, int sched_mode,
 /* Keep host-owned code publication, telemetry and failure recovery here.
  * Preparing bytes never acquires an entry lifetime or visits host W^X state. */
 static void *tier_finish_t1(AirTierEntry *te, AirFunction *snapshot, AirTier1Body *body,
-                            uint64_t *ctrs, unsigned ctrs_nb, int retryable) {
+                            uint64_t *ctrs, unsigned ctrs_nb, int retryable,
+                            AirTierPromoteReason reason) {
   void *raw_t1 = NULL;
   void *published = NULL;
   AirTierPromoteStats stats = body->stats;
@@ -1099,6 +1359,11 @@ static void *tier_finish_t1(AirTierEntry *te, AirFunction *snapshot, AirTier1Bod
 
   air_tier1_body_dispose(body);
   air_function_free(snapshot);
+
+  tier_tel_record(te, 1, te->t0_calls,
+                  __atomic_load_n(&te->counter, __ATOMIC_RELAXED),
+                  published != NULL,
+                  published ? reason : AIR_TIER_REASON_FALLBACK);
 
   if (published) {
     if (ctrs) {
@@ -1179,13 +1444,20 @@ AirTier1OwnerPublish air_tier1_owner_publish(AirTierEntry *te, AirTier1Body *bod
   /* COMPILING only covers synchronous owner-side installation, never a
    * parked worker or queued result. The ordinary T1 finish path owns W^X. */
   void *baseline = te->tier0_code;
-  return tier_finish_t1(te, NULL, body, NULL, 0, 1) != baseline
+  return tier_finish_t1(te, NULL, body, NULL, 0, 1, AIR_TIER_REASON_COUNTDOWN) != baseline
          ? AIR_TIER1_OWNER_PUBLISHED : AIR_TIER1_OWNER_FAILED;
 }
 #endif
 
+static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reason);
 static void *tier_promote_t1(AirTierEntry *te) {
-  if (te->skip_t1) return tier_promote_t2_impl(te, 1);
+  return tier_promote_t1_reason(te, AIR_TIER_REASON_COUNTDOWN);
+}
+
+static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reason) {
+  if (te->skip_t1) {
+    return tier_promote_t2_impl(te, 1, reason == AIR_TIER_REASON_COUNTDOWN ? AIR_TIER_REASON_SKIP_T1 : reason);
+  }
 
   int expected = AIR_TIER_STATE_T0;
   if (!__atomic_compare_exchange_n(&te->state, &expected, AIR_TIER_STATE_COMPILING_T1,
@@ -1198,10 +1470,16 @@ static void *tier_promote_t1(AirTierEntry *te) {
       void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
       return t1 ? t1 : te->tier0_code;
     }
-    if (expected == AIR_TIER_STATE_T2)
+    if (expected == AIR_TIER_STATE_T2 || expected == AIR_TIER_STATE_T3)
       return __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
+    if (expected == AIR_TIER_STATE_COMPILING_T3) {
+      void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
+      return t2 ? t2 : te->tier0_code;
+    }
     return te->tier0_code;
   }
+
+  tier_tel_begin(te);
 
   /* Clone snapshot so Tier 2 still receives clean pre-opt IR if function stays hot. */
   AirFunction f = {0};
@@ -1214,7 +1492,7 @@ static void *tier_promote_t1(AirTierEntry *te) {
 
   /* Unroll before counter instrumentation so pgo_nblocks and the counter
    * array continue to describe the published Tier-1 code 1:1. */
-  if (ok) tier_unroll_function(te, &f, &pre_stats, NULL, NULL);
+  if (ok) tier_unroll_function(te, &f, &pre_stats, NULL, NULL, NULL);
 
   if (ok && te->enable_live_pgo >= 0 && f.nb > 0) {
     ctrs = (uint64_t *)calloc(f.nb, sizeof *ctrs);
@@ -1235,13 +1513,13 @@ static void *tier_promote_t1(AirTierEntry *te) {
   /* SLP needs the tier entry (hook, caps, certificate), which the shared
    * prepare-body helper does not take; run it on the cloned function just
    * before the helper's optimize/schedule/codegen. */
-  if (ok) tier_slp_function(te, &f, &pre_stats);
+  if (ok) tier_slp_function(te, &f, &pre_stats, NULL, NULL);
   if (ok) (void)air_tier1_prepare_body(te->target_arch, te->t1_sched_mode, &f, &body);
   body.stats.inlined_calls = inlined_calls;
   body.stats.slp_widenings += pre_stats.slp_widenings;
   body.stats.unrolled_loops += pre_stats.unrolled_loops;
   body.stats.unroll_added_values += pre_stats.unroll_added_values;
-  return tier_finish_t1(te, &f, &body, ctrs, ctrs_nb, 0);
+  return tier_finish_t1(te, &f, &body, ctrs, ctrs_nb, 0, reason);
 }
 
 AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
@@ -1276,6 +1554,7 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
   if (cfg) {
     te->t1_sched_mode = cfg->t1_sched_mode;
     te->t2_sched_mode = cfg->t2_sched_mode;
+    te->t3_sched_mode = cfg->t3_sched_mode;
     te->direct_patch = cfg->direct_patch;
     te->dispatch_slot = cfg->dispatch_slot;
     te->skip_t1 = cfg->skip_t1;
@@ -1286,6 +1565,14 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
     te->disable_slp = cfg->disable_slp;
     te->slp_caps = cfg->slp_caps;
     te->slp_certificate = cfg->slp_certificate;
+    te->enable_t3 = cfg->enable_t3;
+    te->t3_unroll_caps = cfg->t3_unroll_caps;
+    te->t3_slp_caps = cfg->t3_slp_caps;
+    te->t3_slp_certificate = cfg->t3_slp_certificate;
+    te->disable_jump_thread = cfg->disable_jump_thread;
+    te->disable_remat = cfg->disable_remat;
+    te->telemetry = cfg->telemetry;
+    if (te->telemetry) air_tier_telemetry_init(te->telemetry);
     if (cfg->name) {
       size_t nlen = strlen(cfg->name) + 1u;
       te->name = (char *)tier_dup_mem(cfg->name, nlen);
@@ -1305,11 +1592,22 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
                       : (uint64_t)t0_lim * (te->has_loop ? 2u : 8u);
   if (t1_raw > (uint64_t)INT32_MAX) t1_raw = (uint64_t)INT32_MAX;
   uint32_t t1_lim = (uint32_t)t1_raw;
+  uint64_t t2_raw = (cfg && cfg->t2_threshold)
+                      ? (uint64_t)cfg->t2_threshold
+                      : (uint64_t)t1_lim * 2u;
+  if (t2_raw > (uint64_t)INT32_MAX) t2_raw = (uint64_t)INT32_MAX;
+  uint32_t t2_lim = (uint32_t)t2_raw;
 
   te->counter = (int32_t)t0_lim;
   te->t1_counter = (int32_t)t1_lim;
+  te->t2_counter = (int32_t)t2_lim;
+  if (te->telemetry) {
+    te->telemetry->t3_enabled = te->enable_t3;
+    te->telemetry->t3_threshold = te->enable_t3 ? t2_lim : 0;
+  }
   te->t0_calls = t0_lim;
   te->t1_calls = t1_lim;
+  te->t2_calls = t2_lim;
 
   if (!air_function_clone(f, &te->f)) {
     air_tier_entry_free(te);
@@ -1343,6 +1641,7 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
   }
 
   /* Compile Tier-0 baseline from a clone so te->f stays clean for T1/T2. */
+  tier_tel_begin(te);
   AirFunction t0_f = {0};
   AirFunction legalized = {0};
   int used_legalized = 0;
@@ -1367,6 +1666,8 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
   } else if (ok) {
     air_compile_fail(error, "tier 0 codegen produced empty output", 0);
   }
+  tier_tel_record(te, 0, t0_lim, __atomic_load_n(&te->counter, __ATOMIC_RELAXED),
+                  t0_prefix != NULL, AIR_TIER_REASON_NONE);
 
   air_relocs_dispose(&relocs);
   air_machine_code_dispose(&code);
@@ -1398,10 +1699,18 @@ void *air_tier_initial_allocation(const AirTierEntry *te) {
 
 void *air_tier_entry_code(const AirTierEntry *te) {
   if (!te) return NULL;
-  if (te->direct_patch &&
-      __atomic_load_n(&te->active_tier, __ATOMIC_ACQUIRE) == 2) {
-    void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
-    if (t2) return t2;
+  if (te->direct_patch) {
+    uint8_t level = __atomic_load_n(&te->active_tier, __ATOMIC_ACQUIRE);
+    /* While a Tier-2 prefix counts down to Tier 3, keep returning the stub so
+     * callers still enter through the counter. Once Tier 3 publishes, patch
+     * directly to its final body. */
+    if (level == 3) {
+      void *t3 = __atomic_load_n(&te->tier3_code, __ATOMIC_ACQUIRE);
+      if (t3) return t3;
+    } else if (level == 2 && !te->enable_t3) {
+      void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
+      if (t2) return t2;
+    }
   }
   return te->entry_stub;
 }
@@ -1440,28 +1749,84 @@ const AirPgoHints *air_tier_entry_pgo_hints(const AirTierEntry *te) {
   return &te->pgo_hints;
 }
 
+static const char *tier_reason_name(uint8_t reason) {
+  switch (reason) {
+  case AIR_TIER_REASON_COUNTDOWN: return "countdown";
+  case AIR_TIER_REASON_EXPLICIT: return "explicit";
+  case AIR_TIER_REASON_SKIP_T1: return "skip_t1";
+  case AIR_TIER_REASON_FALLBACK: return "fallback";
+  default: return "none";
+  }
+}
+
+void air_tier_telemetry_init(AirTierTelemetry *t) {
+  if (t) memset(t, 0, sizeof *t);
+}
+
+size_t air_tier_telemetry_csv(const AirTierTelemetry *t, const char *name,
+                              char *buf, size_t cap) {
+  if (!t) return 0;
+  char safe[128];
+  size_t j = 0;
+  for (const char *p = name ? name : ""; *p && j + 1 < sizeof safe; p++) {
+    char c = *p;
+    safe[j++] = (c == ',' || c == '"' || c == '\n' || c == '\r') ? '_' : c;
+  }
+  safe[j] = '\0';
+  size_t used = 0;
+  int n;
+#define TEL_EMIT(...)                                                          \
+  do {                                                                         \
+    n = (buf && used < cap) ? snprintf(buf + used, cap - used, __VA_ARGS__)     \
+                           : snprintf(NULL, 0, __VA_ARGS__);                    \
+    if (n < 0) return used;                                                     \
+    used += (size_t)n;                                                         \
+  } while (0)
+  TEL_EMIT("name,tier,compile_ns,entry_count,backedge_count,threshold,"
+           "counter_left,published,reason,t3_enabled,t3_threshold,"
+           "t3_counter_left\n");
+  for (unsigned k = 0; k < 4; k++) {
+    const AirTierTelemetryTier *row = &t->tier[k];
+    TEL_EMIT("%s,%u,%llu,%llu,%llu,%u,%d,%u,%s", safe, k,
+             (unsigned long long)row->compile_ns,
+             (unsigned long long)row->entry_count,
+             (unsigned long long)row->backedge_count,
+             (unsigned)row->threshold, (int)row->counter_left,
+             (unsigned)row->published, tier_reason_name(row->reason));
+    if (k == 3)
+      TEL_EMIT(",%u,%u,%d", (unsigned)t->t3_enabled, (unsigned)t->t3_threshold,
+               (int)t->t3_counter_left);
+    else
+      TEL_EMIT(",,,");
+    TEL_EMIT("\n");
+  }
+#undef TEL_EMIT
+  return used;
+}
+
 int air_tier_promote(AirTierEntry *te, uint8_t target_tier) {
-  if (!te || target_tier == 0 || target_tier > 2) return 0;
+  if (!te || target_tier == 0 || target_tier > 3) return 0;
+  if (target_tier >= 3 && !te->enable_t3) return 0;
   if (air_tier_entry_level(te) >= target_tier) return 1;
-  if (target_tier == 1) {
-    (void)tier_promote_t1(te);
-    return air_tier_entry_level(te) >= 1;
-  }
-  if (__atomic_load_n(&te->state, __ATOMIC_ACQUIRE) == AIR_TIER_STATE_T0) {
-    if (te->skip_t1) {
-      (void)tier_promote_t2_impl(te, 1);
-      return air_tier_entry_level(te) >= 2;
+  if (air_tier_entry_level(te) == 0) {
+    if (target_tier >= 2 && te->skip_t1) {
+      (void)tier_promote_t2_impl(te, 1, AIR_TIER_REASON_EXPLICIT);
+    } else {
+      (void)tier_promote_t1_reason(te, AIR_TIER_REASON_EXPLICIT);
     }
-    (void)tier_promote_t1(te);
   }
-  if (__atomic_load_n(&te->state, __ATOMIC_ACQUIRE) == AIR_TIER_STATE_T1)
-    (void)tier_promote_t2(te);
-  return air_tier_entry_level(te) >= 2;
+  if (target_tier >= 2 && air_tier_entry_level(te) == 1) {
+    (void)tier_promote_t2_impl(te, 0, AIR_TIER_REASON_EXPLICIT);
+  }
+  if (target_tier >= 3 && air_tier_entry_level(te) == 2) {
+    (void)tier_promote_t3_reason(te, AIR_TIER_REASON_EXPLICIT);
+  }
+  return air_tier_entry_level(te) >= target_tier;
 }
 
 void air_tier_entry_free(AirTierEntry *te) {
   if (!te) return;
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 4; i++) {
     if (te->handles[i] && te->host.free_code)
       te->host.free_code(te->host.ctx, te->handles[i]);
     te->handles[i] = NULL;

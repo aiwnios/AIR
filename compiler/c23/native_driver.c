@@ -76,7 +76,8 @@ typedef struct {
     TargetKind target;
     AirAbiProfile abi_profile;
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
-    bool unroll_loops, scalar_mem2reg, emit_llvm, integrated_as, explicit_integrated_as;
+    bool scalar_mem2reg, emit_llvm, integrated_as, explicit_integrated_as;
+    int unroll_loops, slp; /* -1 unset, 0 off, 1 on */
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
     bool freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
@@ -503,6 +504,8 @@ static void parse(Options *o, const Args *a) {
             o->sibling_calls=eq(s,"-foptimize-sibling-calls")?1:-1;
         else if (eq(s,"-funroll-loops") || eq(s,"-fno-unroll-loops"))
             o->unroll_loops=eq(s,"-funroll-loops");
+        else if (eq(s,"-fslp-vectorize") || eq(s,"-fno-slp-vectorize"))
+            o->slp=eq(s,"-fslp-vectorize");
         else if (eq(s,"-finline-small-functions") || eq(s,"-fno-inline-small-functions") || eq(s,"-fno-inline"))
             push(&o->frontend,s);
         else if (prefix(s,"--air-thin-jobs=") || prefix(s,"--air-full-") ||
@@ -510,9 +513,10 @@ static void parse(Options *o, const Args *a) {
             error("native AIR LTO is not supported",s);
         else if (eq(s,"-flto") || eq(s,"-flto=thin") || eq(s,"-flto=full") || eq(s,"-fno-lto"))
             o->lto=eq(s,"-fno-lto")?LTO_OFF:eq(s,"-flto=thin")?LLVM_LTO_THIN:LLVM_LTO_FULL;
-        else if (among(s,opt_levels)) {
-            o->llvm_opt=s;
-            o->optimize=eq(s,"-O2") || eq(s,"-O3");
+        else if (among(s,opt_levels) || eq(s,"--air-tier3") || eq(s,"-O3-aggressive")) {
+            bool heavy=eq(s,"--air-tier3") || eq(s,"-O3-aggressive");
+            o->llvm_opt=heavy?"-O3":s;
+            o->optimize=heavy || eq(s,"-O2") || eq(s,"-O3");
             o->basic_opt=eq(s,"-O") || eq(s,"-O1");
             push(&o->frontend,s);
             o->sibling_default=o->optimize || eq(s,"-Os") || eq(s,"-Oz");
@@ -645,7 +649,10 @@ static void parse(Options *o, const Args *a) {
         push(&o->frontend,"--forward-local-stores");
         push(&o->frontend,"--prefer-c-fallthrough");
     }
-    if(o->optimize&&o->unroll_loops)push(&o->frontend,"-funroll-loops");
+    if(o->unroll_loops==0)push(&o->frontend,"-fno-unroll-loops");
+    else if(o->unroll_loops>0)push(&o->frontend,"-funroll-loops");
+    if(o->slp==0)push(&o->frontend,"-fno-slp-vectorize");
+    else if(o->slp>0)push(&o->frontend,"-fslp-vectorize");
     if(o->scalar_mem2reg&&o->optimize)push(&o->frontend,"--air-c-mem2reg");
     if(o->scoped_mem2reg)
         push(&o->frontend,o->scoped_mem2reg>0?"--air-c-scoped-mem2reg":"--no-air-c-scoped-mem2reg");
@@ -1398,6 +1405,7 @@ static void help(void) {
          "  --air-fe=PATH, --air-as=PATH, --air-linker=PATH, --air-runtime=PATH\n"
          "  --[no-]air-graph-regalloc                Native x86-64 graph allocator (default at -O3 only)\n"
          "  --air-schedule=fast|full|egraph   E-graph at -O2/-O3; full skips e-graph rewrites\n"
+         "  --air-tier3, -O3-aggressive      AOT heavy mode: Tier-3 unroll/SLP caps\n"
          "  --air-global-ssa / --no-air-global-ssa   Small leaves at -O1, guarded at -O2/-O3\n"
          "  --air-licm / --no-air-licm               Guarded pure loop hoisting at -O2/-O3\n\n"
          "Linux x86-64 SysV. Links use GNU binutils and the system GCC link driver.");
@@ -1502,13 +1510,13 @@ int main(int argc, char **argv) {
        files. A GNU compatibility profile must not advertise GCC plugins. */
     if (plugin_query(&a)) { puts("plugin"); return 0; }
 #ifdef AIR_C23_WASI_HOST
-    Options o={.integrated_as=true};
+    Options o={.integrated_as=true,.unroll_loops=-1,.slp=-1};
     default_tools(&o);
     if (single && (eq(single,"-print-libgcc-file-name") || eq(single,"-print-search-dirs") ||
                    prefix(single,"-print-file-name=") || prefix(single,"-print-prog-name=")))
         error("host linker queries are not supported in WASI aircc",single);
 #else
-    Options o={.integrated_as=AIR_C23_DEFAULT_INTEGRATED_AS!=0};
+    Options o={.integrated_as=AIR_C23_DEFAULT_INTEGRATED_AS!=0,.unroll_loops=-1,.slp=-1};
     default_tools(&o);
     if (single && (eq(single,"-print-libgcc-file-name") || eq(single,"-print-search-dirs") ||
                    prefix(single,"-print-file-name=") || prefix(single,"-print-prog-name="))) {

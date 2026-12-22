@@ -356,6 +356,7 @@ typedef struct {
   int is_vararg;
   int is_aot;
   uint8_t enable_unroll; /* Run bounded known-trip loop unroll before codegen. */
+  uint8_t heavy_opt;     /* Select the aggressive AOT bucket (Tier-3 caps). */
   int use_avx;
   uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
   uint8_t loop_vectorize; /* Opt-in counted-loop vectorization (block_vectorize_counted.h). */

@@ -373,7 +373,14 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
                      "asm_loop","returns_twice","cleanup_loop","overflow_shape","too_big"):
             assert "branch " in body(expanded,name), name
         assert normal == reset
-        assert unroll_cir("-O0","-funroll-loops") == unroll_cir("-O0","-fno-unroll-loops")
+        # Plain -O0 still disables bounded unrolling. An explicit override
+        # opts in at any level, and the final positive/negative flag wins.
+        o0_off = unroll_cir("-O0","-fno-unroll-loops")
+        o0_on = unroll_cir("-O0","-funroll-loops")
+        assert unroll_cir("-O0") == o0_off
+        assert "branch " in body(o0_off,"exact") and "branch " not in body(o0_on,"exact")
+        assert unroll_cir("-O0","-funroll-loops","-fno-unroll-loops") == o0_off
+        assert unroll_cir("-O0","-fno-unroll-loops","-funroll-loops") == o0_on
         assert "branch " in body(unroll_cir("-O2","-funroll-loops","-fasynchronous-unwind-tables"),"exact")
         peel_fixture = Path(__file__).with_name("frontend") / "gnu_peel_loops.c"
         for driver in ("gcc",cc):
