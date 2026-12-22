@@ -5,6 +5,9 @@ import sys
 import tempfile
 
 aircc, hostcc = sys.argv[1:3]
+# Bazel passes a runfiles-relative executable; preserve the runfiles path
+# while making it independent of the test's per-fixture working directory.
+aircc = str(Path(aircc).absolute())
 ops = [('&', 'pand'), ('|', 'por'), ('^', 'pxor'), ('+', 'padd'), ('-', 'psub')]
 types = [('unsigned char', 1), ('unsigned short', 2), ('unsigned', 4), ('unsigned long long', 8)]
 names = []
