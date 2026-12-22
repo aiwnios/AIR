@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(air VERSION 0.1.0 LANGUAGES C)
+enable_language(ASM)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -42,6 +43,26 @@ target_compile_definitions(air_headers INTERFACE
   AIR_EXPERIMENTAL_LOOP_PHI_BRANCH=$<BOOL:${AIR_EXPERIMENTAL_LOOP_PHI_BRANCH}>
   AIR_EXPERIMENTAL_LOOP_TEST=$<BOOL:${AIR_EXPERIMENTAL_LOOP_TEST}>)
 add_library(AIR::headers ALIAS air_headers)
+
+# Freestanding memory primitives: musl scalar baseline, musl x86-64 asm and
+# our AVX2 path behind one air_cpu_features() dispatcher.
+add_library(air_freestanding_mem STATIC
+  runtime/mem/dispatcher.c
+  runtime/mem/scalar/memcpy.c
+  runtime/mem/scalar/memmove.c
+  runtime/mem/scalar/memset.c
+  runtime/mem/scalar/memcmp.c
+  runtime/mem/_sse2/memcpy.s
+  runtime/mem/_sse2/memset.s
+  runtime/mem/_sse2/available.c
+  runtime/mem/_avx2/mem.c)
+target_link_libraries(air_freestanding_mem PUBLIC AIR::headers)
+set_property(SOURCE
+  runtime/mem/scalar/memcpy.c runtime/mem/scalar/memmove.c
+  runtime/mem/scalar/memset.c runtime/mem/scalar/memcmp.c
+  PROPERTY COMPILE_DEFINITIONS
+  "memcpy=air_scalar_memcpy;memmove=air_scalar_memmove;memset=air_scalar_memset;memcmp=air_scalar_memcmp")
+add_library(AIR::mem ALIAS air_freestanding_mem)
 
 include(cmake/AirRewriteRules.cmake)
 air_add_optimizer_rule_adapter("${CMAKE_CURRENT_SOURCE_DIR}")
@@ -973,6 +994,8 @@ if(AIR_BUILD_TESTS)
   target_link_libraries(bench_air_vectorize_counted PRIVATE AIR::air)
   add_executable(bench_air_jit_vectorize tests/bench_air_jit_vectorize.c)
   target_link_libraries(bench_air_jit_vectorize PRIVATE AIR::air)
+  add_executable(bench_air_mem tests/bench_air_mem.c)
+  target_link_libraries(bench_air_mem PRIVATE air_freestanding_mem AIR::air)
   add_executable(test_narrow tests/test_narrow.c)
   target_link_libraries(test_narrow PRIVATE AIR::air)
   add_test(NAME air_narrow COMMAND test_narrow)
