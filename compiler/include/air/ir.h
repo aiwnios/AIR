@@ -1,0 +1,431 @@
+/* Typed block IR. Scalar SSA values are local to a block. Explicit virtual
+ * variables carry mutable state across blocks. */
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include "air/hazard_certificate.h"
+
+#ifndef AIR_EXPERIMENTAL_E2K_UNROLL
+#define AIR_EXPERIMENTAL_E2K_UNROLL 0
+#endif
+#ifndef AIR_EXPERIMENTAL_E2K_PACKED
+#define AIR_EXPERIMENTAL_E2K_PACKED 0
+#endif
+
+enum {
+  AIR_VALUES = 128,
+  AIR_BLOCKS = 32,
+  AIR_BYTES = 8192,
+  AIR_MAX_VALUES = 1u << 20,
+  AIR_MAX_BLOCKS = 1u << 16,
+  AIR_MAX_BYTES = 1u << 22
+};
+
+typedef enum {
+  AIR_I64 = 0,
+  AIR_U64 = 1,
+  AIR_F64 = 2,
+  AIR_BOOL = 3,
+  AIR_F32 = 4,
+  AIR_I8, AIR_U8, AIR_I16, AIR_U16, AIR_I32, AIR_U32,
+  AIR_TYPE_COUNT
+} AirType;
+
+static inline unsigned air_int_width(AirType t) {
+  switch (t) {
+  case AIR_I8: case AIR_U8: return 8;
+  case AIR_I16: case AIR_U16: return 16;
+  case AIR_I32: case AIR_U32: return 32;
+  case AIR_I64: case AIR_U64: return 64;
+  default: return 0;
+  }
+}
+
+static inline int air_int_signed(AirType t) {
+  return t == AIR_I8 || t == AIR_I16 || t == AIR_I32 || t == AIR_I64;
+}
+
+typedef enum {
+  AIR_CC_EQ = 0,
+  AIR_CC_NE = 1,
+  AIR_CC_SLT = 2,
+  AIR_CC_SLE = 3,
+  AIR_CC_SGT = 4,
+  AIR_CC_SGE = 5,
+  AIR_CC_ULT = 6,
+  AIR_CC_ULE = 7,
+  AIR_CC_UGT = 8,
+  AIR_CC_UGE = 9
+} AirCc;
+
+typedef enum {
+#define AIR_OPCODE(symbol, name) symbol,
+#include "opcodes.def"
+#undef AIR_OPCODE
+  AIR_OP_COUNT
+} AirOp;
+
+typedef enum {
+#define AIR_EXITCODE(symbol, name) symbol,
+#include "exitcodes.def"
+#undef AIR_EXITCODE
+  AIR_EXIT_COUNT
+} AirExit;
+
+/* Two complete 16-byte reads then one write; alignment and overlap allowed. */
+typedef enum { AIR_VEC_AND=0, AIR_VEC_OR=1, AIR_VEC_XOR=2 } AirVecBitOp;
+#if AIR_EXPERIMENTAL_E2K_PACKED
+/* Modulo arithmetic within each lane, never carries across lanes. The
+ * memory op snapshots both 16-byte inputs before writing any destination
+ * byte, including with overlap. imm=0 permits unaligned addresses; 16 is
+ * a caller promise all three addresses are aligned to 16. Returns dst. */
+typedef enum {
+  AIR_VEC_ADD8, AIR_VEC_ADD16, AIR_VEC_ADD32, AIR_VEC_ADD64,
+  AIR_VEC_SUB8, AIR_VEC_SUB16, AIR_VEC_SUB32, AIR_VEC_SUB64
+} AirVecArithOp;
+#endif
+
+typedef struct {
+  AirOp op;
+  AirType type;
+  unsigned a, b, c;
+  int aux;
+  uint64_t imm;
+  int line;
+  unsigned debug_location; /* opaque optional source location ID, zero means none */
+} AirValue;
+
+/* Identity fingerprint used to revalidate hazard certificates: a scheduled or
+ * optimized AIR value must still be the one the certificate proved about. */
+static inline uint64_t air_value_fingerprint(const AirValue *v) {
+  return air_hazard_fingerprint((unsigned)v->op, (unsigned)v->type, v->a, v->b,
+                                v->c, v->aux, v->imm);
+}
+
+/* AIR_LOAD/AIR_STORE aux: low nibble = width in bytes, bit 4 = sign
+ * extension (load only), bit 5 = floating access, bit 6 = volatile.
+ * Volatile accesses must happen exactly once if executed, in AIR memory/trap
+ * order, at the given width. They neither expose nor clobber AirVar slots.
+ * This is a compiler ordering constraint, not a CPU fence or atomic access.
+ * The current executor contract is native x86-64, AArch64, RV64 and s390x.
+ * This does not promise CPU ordering for MMIO or synchronization. */
+enum { AIR_MEM_VOLATILE = 64 };
+static inline int air_is_scalar_memory(AirOp op) {
+  return op == AIR_LOAD || op == AIR_STORE;
+}
+static inline int air_mem_is_volatile(const AirValue *v) {
+  return air_is_scalar_memory(v->op) && (v->aux & AIR_MEM_VOLATILE) != 0;
+}
+static inline int air_mem_has_unknown_mode(const AirValue *v) {
+  return air_is_scalar_memory(v->op) && ((unsigned)v->aux & ~(63u | AIR_MEM_VOLATILE)) != 0;
+}
+
+/* Optional, semantics-free frontend hint on a full-width ADD: the constant
+   operand is a source member displacement. Targets must validate the operands. */
+#define AIR_ADD_FIELD_HINT 0x415302
+
+static inline int air_exit_has_value(AirExit exit) {
+  return exit == AIR_RET || exit == AIR_JNZ || exit == AIR_JMPI || exit == AIR_SWITCH;
+}
+
+typedef struct {
+  unsigned start, end, result, target; /* SWITCH target indexes switches. */
+  AirExit exit;
+  int line;
+} AirBlock;
+
+/* Disjoint inclusive intervals in signed 64-bit key order. A singleton
+ * has span == 0; span is the unsigned distance from key to the last key.
+ * Holes and misses go to default_block. */
+typedef struct {
+  uint64_t key;
+  unsigned block;
+  uint64_t span;
+} AirSwitchCase;
+
+typedef struct {
+  unsigned start, count, default_block;
+} AirSwitch;
+
+typedef struct {
+  AirType type;
+  unsigned uses;
+} AirVar;
+
+typedef struct {
+  unsigned size, align; /* nonzero size supplies a SysV stack-by-value block */
+} AirStackArg;
+/* SysV XMM128 arguments are addresses of 16 bytes, not scalar FP values.
+ * AIR_ARG likewise yields an address to the callee's private register home. */
+enum { AIR_ARG_F64=1, AIR_ARG_XMM128=2 };
+typedef struct {
+  unsigned val;
+  uint8_t is_f64;
+  AirStackArg on_stack;
+} AirCallArg;
+
+/* Two classes packed low-eightbyte first: 0 unused, 1 INTEGER, 2 SSE.
+ * Register-class aggregate results use a private padded 16-byte home.
+ * Whole marker 3 means scalar x87 ST0 (a 10-byte payload); 7 means
+ * COMPLEX_X87, with ST0/ST1 at offsets 0/16 of a 32-byte home. The whole
+ * marker SSE128 means SSE/SSEUP returned together in XMM0.
+ * These are not eightbyte classes. All forms are x86-64 SysV only. */
+enum { AIR_ABI_INTEGER=1, AIR_ABI_SSE=2, AIR_ABI_X87=3, AIR_ABI_COMPLEX_X87=7, AIR_ABI_SSE128=16 };
+static inline unsigned air_x87_result_slots(unsigned abi) {
+  return abi==AIR_ABI_COMPLEX_X87?2u:abi==AIR_ABI_X87?1u:0u;
+}
+typedef struct {
+  unsigned arg_start;
+  unsigned nargs;
+  uint8_t ret_f64;
+  uint8_t is_vararg;
+  uint8_t is_short;
+  uint8_t has_vargc_val;
+  uint8_t frame_read_only;  /* Frontend guarantees no writes to private frame slots. */
+  uint8_t is_self_tail;     /* Frontend marks direct recursive call to current function. */
+  uint8_t is_sibling_tail;  /* TCO pass marks tail-position call eligible for tail-jump. */
+  int short_data_idx;
+  int vargc_imm;
+  unsigned vargc_val;
+  uint8_t sysv_ret_abi;
+  int32_t sysv_ret_offset; /* logical frame offset of padded result home */
+  /* Relocatable x86-64 ELF TLS access. A zero-argument AIR_CALL reserves a
+     normal ABI call boundary; the ELF sequence supplies the TLS index in RDI.
+     short_data_idx identifies __tls_get_addr, tls_gd_data_idx the TLS symbol. */
+  uint8_t x64_skip_rax_setup; /* private no-SSE variadic callee does not read AL */
+  uint8_t x64_ms_abi; /* outbound fixed-prototype integer/pointer Microsoft x64 edge */
+  uint8_t x64_tls_gd;
+  int tls_gd_data_idx;
+  unsigned vararg_fixed; /* ABI slots before the default-promoted tail, including hidden sret */
+} AirCall;
+
+/* Compiler-owned native fragments use the same opaque scheduling barrier as
+ * authored assembly, but carry a kind rather than input bytes. The ELF
+ * label marker publishes a relocation without emitting an instruction.
+ * These fragments are x86-64 SysV-only. */
+typedef enum {
+  AIR_X64_FRAGMENT_NONE, AIR_X64_FRAGMENT_THREAD_FENCE,
+  AIR_X64_FRAGMENT_SIGNAL_FENCE, AIR_X64_FRAGMENT_GNU_SETJMP,
+  AIR_X64_FRAGMENT_GNU_LONGJMP, AIR_X64_FRAGMENT_ELF_LABEL
+} AirX64Fragment;
+typedef struct {
+  const uint8_t *bytes;
+  unsigned len;
+  unsigned reloc_start;
+  unsigned nrelocs;
+  unsigned emit_off;
+  uint8_t x64_fragment; /* AirX64Fragment; nonzero requires no raw bytes. */
+  /* Declared or inferred effect contract. contract == 0 keeps the legacy
+   * opaque treatment; consumers must stay conservative in that case. */
+  uint8_t contract;
+  uint8_t memory;        /* AIR_ASM_MEMORY_* */
+  uint8_t flags_read;
+  uint8_t flags_written;
+  uint16_t gpr_inputs;
+  uint16_t gpr_outputs;
+  uint16_t gpr_clobbers;
+  uint32_t fpr_clobbers;
+  /* Unified operand classes: registers an operand is pinned to. A register
+   * that is pinned or clobbered is never handed to another live value across
+   * the asm; every other register stays free for the allocator. Zero keeps
+   * the legacy treatment for frontends that do not describe operands. */
+  uint16_t gpr_pinned;
+  uint16_t fpr_pinned;
+} AirRawAsm;
+enum { AIR_ASM_MEMORY_READ = 1, AIR_ASM_MEMORY_WRITE = 2 };
+
+static inline int air_x64_elf_label(const AirRawAsm *a) {
+  return a->x64_fragment == AIR_X64_FRAGMENT_ELF_LABEL && !a->bytes &&
+         !a->len && a->nrelocs == 1;
+}
+enum {
+  AIR_X64_CFI_REMEMBER = -4,
+  AIR_X64_CFI_UNDEFINED_RETURN = -5,
+  AIR_X64_CFI_RESTORE_STATE = -6
+};
+
+/* Optional ISA features promised by the target, never inferred from the
+ * compiler host. AVX2 includes OS support for saving the YMM state;
+ * E2K_QP is the E8C2/v5 quad-packed instruction set. */
+enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u, AIR_FEATURE_E2K_QP = 4u };
+#if AIR_EXPERIMENTAL_E2K_SSA
+enum { AIR_E2K_SSA_FRAME = 1u };
+#endif
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+enum { AIR_E2K_UNROLL_EXACT2 = 1u, AIR_E2K_UNROLL_EXACT4 = 3u };
+#endif
+#if AIR_EXPERIMENTAL_E2K_PACKED
+enum {
+  AIR_E2K_UNROLL_HARD = 128u, /* OR with a requested 2/4/8/16/32. */
+  AIR_E2K_UNROLL_JIT_SMALL = 64u /* Bounded, exact2 and no ordinary memory. */
+};
+/* A packed burst extends the private, aligned frame operation only. Its
+ * byte extent is a power of two from 32 to 512; 0/16 retain the original
+ * single-snapshot access contracts. */
+static inline int air_e2k_qp_burst(uint64_t bytes) {
+  return bytes>=32 && bytes<=512 && !(bytes&(bytes-1));
+}
+#endif
+
+/* Cover a comparison with whole vector reads. The last vector may overlap
+ * its predecessor; repeated bits do not affect OR-of-differences. */
+/*@ requires width == 16 || width == 32;
+    requires width <= size <= 128;
+    requires (integer)chunk * width < size;
+    assigns \nothing;
+    ensures 0 <= \result <= size - width;
+    ensures \result == \min((integer)chunk * width,size - width);
+    ensures (integer)(chunk+1) * width >= size ==> \result + width == size;
+    ensures \forall integer byte; (integer)chunk * width <= byte < (integer)(chunk+1) * width &&
+             byte < size ==> \result <= byte < \result + width;
+*/
+static inline unsigned air_cmp_chunk(unsigned chunk, unsigned size, unsigned width) {
+  unsigned offset = chunk * width;
+  return offset < size - width ? offset : size - width;
+}
+
+struct AirE2kStats;
+struct AirE2kBlockMap;
+
+enum {
+  AIR_X64_OPT_VIRTUAL_SSA = 1u, AIR_X64_OPT_VIRTUAL_LICM = 2u,
+  AIR_X64_OPT_PRIVATE_SCALE_LICM = 4u,
+  /* AOT: keep full bidirectional scheduling but skip e-graph rewriting.
+   * Zero retains the existing AOT and JIT defaults for library callers. */
+  AIR_X64_OPT_NO_EGRAPH = 8u
+};
+typedef struct {
+  unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;
+  /* Allocation decisions taken with PGO block weights (zero without a
+   * profile): variables/frame slots promoted and whether the loop-weighted
+   * path ran. Used to compare profiled vs unprofiled builds. */
+  unsigned pgo_var_promoted, pgo_frame_promoted, pgo_loop_weighted;
+  /* Promotions where the weighted choice disagreed with the unweighted
+   * (frontend `uses`) ranking: the actual decisions the profile changed. */
+  unsigned pgo_var_choice_changed;
+  /* PGO block-layout effects: blocks whose physical position changed,
+   * extra jumps inserted for broken fallthroughs, and branches inverted to
+   * put a hot successor on the fallthrough path. */
+  unsigned pgo_blocks_moved, pgo_extra_jmps, pgo_branch_inverted;
+} AirX64OptStats;
+
+typedef struct {
+  AirValue *v;
+  unsigned nv, vcap;
+  AirBlock *block;
+  unsigned nb, bcap;
+  AirSwitch *switches;
+  unsigned nswitches, switchcap;
+  AirSwitchCase *switch_cases;
+  unsigned nswitch_cases, switch_casecap;
+  AirVar *vars;
+  unsigned nvars, varcap;
+  AirCall *calls;
+  unsigned ncalls, callcap;
+  AirCallArg *call_args;
+  unsigned ncall_args, call_argcap;
+  AirRawAsm *asms;
+  unsigned nasms, asmcap;
+  uint8_t *param_f64;
+  const AirStackArg *param_stack; /* optional array with argc entries */
+  unsigned argc, param_cap;
+  int ret_f64;
+  uint8_t sysv_ret_abi; /* AIR_RET consumes the padded result's address */
+  int is_vararg;
+  int is_aot;
+  int use_avx;
+  uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
+  uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
+  uint8_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
+  AirX64OptStats *x64_opt_stats; /* Optional borrowed pre-scheduler statistics. */
+  /* Optional x64 encoder-native DWARF state stream. A negative register
+     sets CFA (rsp-entry= -1, rsp-after-push= -2, rbp= -3) or is one of
+     AIR_X64_CFI_* above. Zero offset for an ordinary register restores
+     its initial rule. SIZE_MAX resets. */
+  void (*x64_cfi)(void *,size_t,int,int);
+  void *x64_cfi_context;
+  void (*x64_debug)(void *,size_t,unsigned); /* emitted PC offset + source ID; SIZE_MAX resets */
+  void *x64_debug_context;
+  /* Optional placement-time bytes for a raw fragment. Called before copying
+     the fragment, with its offset from the final function entry. */
+  void (*x64_place_raw)(void *,unsigned,size_t,AirRawAsm *);
+  void *x64_place_raw_context;
+  int x64_frame_base_disp; /* output: final frame-base offset in rbp-relative x64 layout */
+  uint8_t x64_gnu_setjmp; /* SysV raw receiver: restore all ABI saves, keep cross-block homes in memory. */
+  uint8_t x64_realign_rsp; /* accept 8-byte incoming stack, keep outgoing stack 16-byte aligned */
+  uint8_t x64_no_sse, x64_no_x87; /* prohibit compiler-generated FP/SIMD instructions */
+  uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
+  uint8_t target_features;   /* AIR_FEATURE_*; zero keeps baseline ISA. */
+  uint8_t has_setjmp;        /* Calls setjmp/getcontext: frame must outlive tail calls. */
+  uint16_t e2k_code_page_offset; /* RX entry mod 4096; keep congruent at load. */
+  /* Logical frame-home bounds relative to the function's frame base:
+   * - frame_size: bytes of negative-offset local frame storage [-frame_size, 0).
+   * - neg_span:   bytes of positive-offset incoming/caller-home slots [16, 16 + neg_span).
+   * - extra_frame: static scratch frame bytes (varargs, foreign calls, jump tables). */
+  int frame_size;
+  int neg_span;
+  int extra_frame;
+  int npins;
+  int pin_regs[32];
+  uint64_t bc_base;
+  uint64_t bc_span;
+  uint64_t bc_shadow;
+  /* Like AIR_CALL, the reporter takes (address, width) in the target ABI.
+   * On e2k this is a guest entry, not a native C function pointer. */
+  uint64_t bc_fail_fn;
+  /* Optional borrowed output for AIR_TARGET_E2K; NULL disables profiling.
+   * See air/e2k.h. No ownership transfer, including when copying the IR. */
+  struct AirE2kStats *e2k_stats;
+  /* Optional borrowed map for materialized e2k block entries (air/e2k.h). */
+  struct AirE2kBlockMap *e2k_blocks;
+  /* Bitmask of AIR_E2K_OPT_* backend optimization switches (air/e2k.h). */
+  uint32_t e2k_opt_flags;
+  /* When non-zero, skip redundant air_valid() checks in hot compile paths.
+   * Default 0 keeps full validation. */
+  uint8_t skip_verify;
+  /* Optional caller-owned PGO inputs (nb entries each; NULL = static heuristic
+   * at zero cost). No ownership transfer, including when copying the IR.
+   * branch_prob[k] is the Q16 taken probability [0..65535] of block k's exit. */
+  const uint32_t *block_counts;
+  const uint16_t *branch_prob;
+  /* Optional caller-owned shared-CIR hazard certificates, one per block
+   * (air/hazard_certificate.h). Lets the pre-RA scheduler drop a
+   * conservative memory edge the typed CIR proved unnecessary. No ownership
+   * transfer; NULL keeps the existing conservative behavior. */
+  const AirCirHazardCertificate *cir_hazard_certs;
+  unsigned ncir_hazard_certs;
+#if AIR_EXPERIMENTAL_E2K_SSA
+  /* Experimental AIR_E2K_SSA_* policy. Never an ownership assertion. */
+  uint8_t e2k_ssa_flags;
+#endif
+#if AIR_EXPERIMENTAL_E2K_UNROLL
+  /* 1/3 select strict exact2/exact4, 2/4 use the original bounded group
+   * trial. The packed study also has separately encoded hard factors. */
+  uint8_t e2k_unroll_factor;
+#endif
+#if AIR_EXPERIMENTAL_E2K_PACKED
+  uint8_t e2k_packed_banks; /* 0/1, 2, 4 scratch banks (each up to four GPRs). */
+  uint8_t e2k_packed_bulk; /* Source request: 0/1, 2/4/8/16/32 independent QP. */
+  uint8_t e2k_packed_private; /* Internal result of the AOT private-frame proof. */
+#endif
+} AirFunction;
+
+/* Inline assembly blobs and pinned physical registers act as opaque scheduling
+ * barriers: instruction schedulers cannot track implicit register, flag, or
+ * memory dependencies across raw bytes or fixed register pins, so callers must
+ * preserve original order whenever nasms or npins is non-zero. */
+static inline int air_can_schedule(const AirFunction *f) {
+  return f && !f->nasms && !f->npins;
+}
+
+static inline uint32_t air_pgo_add_sat(uint32_t acc, uint32_t w) {
+  return acc > UINT32_MAX - w ? UINT32_MAX : acc + w;
+}
+
+/* Return 1 when block k's branch is strongly biased (> 95% or < 5% taken in
+ * Q16 fixed point), indicating hardware branch prediction beats predication. */
+static inline int air_pgo_branch_biased(const AirFunction *f, unsigned k) {
+  if (!f || !f->branch_prob || k >= f->nb) return 0;
+  uint16_t p = f->branch_prob[k];
+  return p > 62258u || p < 3277u;
+}

@@ -1,0 +1,1236 @@
+# Existing scheduler scalar dispatch. SUB precedes XOR as before; neither
+# rule removes the producer of a matched value or widens its result.
+rule cancel_self_difference
+  match expr| sub(width:int_type, lhs:value, rhs:value)
+  require same_value(lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule cancel_self_xor
+  match expr| xor(width:int_type, lhs:value, rhs:value)
+  require same_value(lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+# A materialized complement shares no bit with its source.
+rule cancel_complement_and
+  match expr| and_complement(width:int_type, lhs:value, rhs:value)
+  require complement_pair(width, lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule fill_complement_or
+  match expr| or_complement(width:int_type, lhs:value, rhs:value)
+  require complement_pair(width, lhs, rhs)
+  rewrite expr| all_bits(width)
+end
+
+rule fill_complement_xor
+  match expr| xor_complement(width:int_type, lhs:value, rhs:value)
+  require complement_pair(width, lhs, rhs)
+  rewrite expr| all_bits(width)
+end
+
+# XOR of one operand pair's union and intersection is exactly their XOR.
+rule xor_union_intersection
+  match expr| or_and_xor(width:int_type, lhs:value, rhs:value)
+  require union_intersection_pair(width, lhs, rhs)
+  rewrite expr| xor_operands(width, lhs, rhs)
+end
+
+# A repeated XOR operand cancels.
+rule cancel_nested_xor
+  match expr| nested_xor(width:int_type, inner:value, rhs:value)
+  require xor_rhs_pair(width, inner, rhs, source:value)
+  rewrite expr| xor_cancelled(width, source)
+end
+
+# Absorption: x | (x & y) = x and x & (x | y) = x.
+rule absorb_or_over_and
+  match expr| or_absorbed(width:int_type, survivor:value, inner:value)
+  require and_contains_operand(width, inner, survivor)
+  rewrite expr| keep_lhs(width, survivor)
+end
+
+rule absorb_and_over_or
+  match expr| and_absorbed(width:int_type, survivor:value, inner:value)
+  require or_contains_operand(width, inner, survivor)
+  rewrite expr| keep_lhs(width, survivor)
+end
+
+# The scheduler has proved the constant RHS and matching result/operand width.
+rule scale_by_bit
+  match expr| mul(width:int_type, operand:value, factor:immediate)
+  require pow2_exponent(width, factor, exponent:shift_amount)
+  rewrite expr| shift_left(width, operand, exponent)
+end
+
+# Both ordinary nested adds are pure and have the same proven result width.
+rule fold_nested_offset
+  match expr| nested_add(width:int_type, operand:value, base:immediate, offset:immediate)
+  require sum_immediates(width, base, offset, total:immediate)
+  rewrite expr| add_immediate(width, operand, total)
+end
+
+# Arithmetic reassociation, cancellation and factoring on evaluated words.
+
+# x + x -> x << 1 (match.pd's x*2 is already a shift in AIR).
+rule add_self_shift
+  match expr| add_self(width:int_type, lhs:value, rhs:value)
+  require self_add_shift(width, lhs, rhs) as shift
+  rewrite expr| shift_left(width, lhs, shift)
+end
+
+# x - (x + y) -> -y. The inner ADD may carry x on either side.
+rule cancel_sub_self_add
+  match expr| sub_self_add(width:int_type, lhs:value, inner:value)
+  require add_contains_operand(width, inner, lhs) as offset
+  rewrite expr| negate_rhs(width, offset)
+end
+
+# x - (x - y) -> y. Only the inner left operand cancels.
+rule cancel_sub_self_sub
+  match expr| sub_self_sub(width:int_type, lhs:value, inner:value)
+  require sub_left_operand(width, inner, lhs) as offset
+  rewrite expr| keep_lhs(width, offset)
+end
+
+# x + (-y) -> x - y, with the NEG on either side.
+rule add_neg_to_sub
+  match expr| add_neg(width:int_type, lhs:value, rhs:value)
+  require negated_operand_pair(width, lhs, rhs) as (other, negand)
+  rewrite expr| subtract_operands(width, other, negand)
+end
+
+# x - (-y) -> x + y.
+rule sub_neg_to_add
+  match expr| sub_neg(width:int_type, lhs:value, rhs:value)
+  require negated_operand(width, rhs) as negand
+  rewrite expr| add_operands(width, lhs, negand)
+end
+
+# x*c1 + x*c2 -> x*(c1+c2), for one shared SSA operand.
+rule factor_mul_add
+  match expr| factored_mul_add(width:int_type, shared:value, first:immediate, second:immediate)
+  require sum_immediates(width, first, second) as total
+  rewrite expr| multiply_immediate(width, shared, total)
+end
+
+# x*c1 - x*c2 -> x*(c1-c2), in the matched word's modular arithmetic.
+rule factor_mul_sub
+  match expr| factored_mul_sub(width:int_type, shared:value, first:immediate, second:immediate)
+  require difference_immediates(width, first, second) as total
+  rewrite expr| multiply_immediate(width, shared, total)
+end
+
+# x*c + x -> x*(c+1), with the bare x on either side.
+rule mul_plus_self
+  match expr| mul_plus_self(width:int_type, shared:value, factor:immediate)
+  require successor_immediate(width, factor) as total
+  rewrite expr| multiply_immediate(width, shared, total)
+end
+
+# (-x) * (-y) -> x * y; a single materialized negation does not cancel.
+rule multiply_double_negation
+  match expr| mul_double_neg(width:int_type, lhs:value, rhs:value)
+  require double_negated_pair(width, lhs, rhs) as (first, second)
+  rewrite expr| multiply_operands(width, first, second)
+end
+
+# (x << k) - (y << k) -> (x - y) << k: a left shift distributes over SUB.
+rule factor_shifted_difference
+  match expr| shl_sub_factor(width:int_type, lhs:value, rhs:value)
+  require shared_shift_operands(width, lhs, rhs) as (first, second, count)
+  rewrite expr| shift_left_difference(width, first, second, count)
+end
+
+# Integer equality only. The local adapter owns the one-use XOR proof.
+rule adjust_xor_literal_equality
+  match expr| xor_literal_compare(width:int_type, comparison:predicate, operand:value, key:immediate, literal:immediate)
+  require xor_compare_eligible(width, comparison) as domain
+  require compact_xor_compare(domain, key, literal) as adjusted
+  rewrite expr| compare_immediate(width, comparison, operand, adjusted)
+end
+
+# Both already-evaluated checks use the same materialized scalar value.
+rule compatible_mask_equalities
+  match expr| and_mask_equalities(width:int_type, operand:value, lhs_mask:immediate, lhs_value:immediate, rhs_mask:immediate, rhs_value:immediate)
+  require merge_compact_masks(width, lhs_mask, lhs_value, rhs_mask, rhs_value, mask:immediate, expected:immediate)
+  rewrite expr| masked_equal(width, operand, mask, expected)
+end
+
+# The unchanged outer OR supplies all bits hidden by the inner AND.
+rule absorb_covered_mask
+  match expr| or_masked_word(width:int_type, operand:value, keep:immediate, forced:immediate)
+  require covers_word(width, keep, forced)
+  rewrite expr| or_immediate(width, operand, forced)
+end
+
+# Two masked views of one materialized word can share a compact union.
+rule combine_common_word_masks
+  match expr| union_masked_words(width:int_type, operand:value, lhs_mask:immediate, rhs_mask:immediate)
+  require compact_mask_union(width, lhs_mask, rhs_mask) as combined
+  rewrite expr| and_immediate(width, operand, combined)
+end
+
+# Bits selected twice from the same materialized word cancel under XOR.
+rule xor_common_word_masks
+  match expr| xor_masked_words(width:int_type, operand:value, lhs_mask:immediate, rhs_mask:immediate)
+  require compact_mask_difference(width, lhs_mask, rhs_mask) as combined
+  rewrite expr| and_immediate(width, operand, combined)
+end
+
+# Both already-evaluated selected divisors must be in-width powers of two.
+rule divide_by_selected_powers
+  match expr| udiv_selected_literals(width:int_type, dividend:value, truth:value, yes:immediate, no:immediate)
+  require selected_power_shifts(width, yes, no, yes_count:shift_amount, no_count:shift_amount)
+  rewrite expr| shift_right_selected(width, dividend, truth, yes_count, no_count)
+end
+
+# Comparing a one-hot masked word against its sole bit is a zero test.
+rule normalize_one_hot_equality
+  match expr| one_hot_literal_compare(width:int_type, comparison:predicate, masked:value, mask:immediate, literal:immediate)
+  require one_hot_compare_predicate(width, comparison, mask, literal, normalized:predicate)
+  rewrite expr| compare_masked_zero(width, normalized, masked)
+end
+
+# Translate the observed logical-shift bits, not a numeric shifted result.
+rule move_logical_shift_mask_compare
+  match expr| logical_shift_mask_compare(width:int_type, comparison:predicate, operand:value, count:immediate, mask:immediate, literal:immediate)
+  require compact_shifted_mask(width, comparison, count, mask, literal, shifted_mask:immediate, shifted_literal:immediate)
+  rewrite expr| compare_shifted_mask(width, comparison, operand, shifted_mask, shifted_literal)
+end
+
+# A branch consumes only the truth of a masked logical shift. Move the shift
+# into the mask; this is not an integer-value identity.
+rule move_logical_shift_mask_truth
+  match expr| truth_masked_shift(width:int_type, operand:value, count:immediate, mask:immediate)
+  require compact_truth_shifted_mask(width, count, mask) as shifted_mask
+  rewrite expr| truth_shifted_mask(width, operand, shifted_mask)
+end
+
+# In a legalized 64-bit word the highest bit is precisely its signed sign.
+rule fold_sign_bit_zero
+  match expr| masked_zero_compare(width:int_type, comparison:predicate, operand:value, mask:immediate, zero:immediate)
+  require top_bit_zero_predicate(width, comparison, mask, zero) as normalized
+  rewrite expr| signed_compare_zero(width, normalized, operand, zero)
+end
+
+# An explicit 32-bit zero extension makes a right shift yield exactly one bit.
+rule fold_zero_extended_bit31
+  match expr| zero32_mask_compare(width:int_type, comparison:predicate, operand:value, origin_bytes:immediate, mask:immediate, zero:immediate)
+  require zero32_bit_shift(width, comparison, origin_bytes, mask, zero) as count
+  rewrite expr| shift_right(width, operand, count)
+end
+
+# Only ordinary explicit jumps. The pass prepares an immutable empty-block
+# table, and its original forward relation follows at most 16 cached hops.
+rule forward_empty_jump
+  match cfg| jump(src:block, via:block)
+  require follow_empty(via, dest:block)
+  rewrite cfg| jump_or_next(src, dest)
+end
+
+# Explicit, non-default probe. No default optimizer path calls this rule.
+rule natural_taken_bypass
+  match cfg| taken(src:block, edge:edge, via:block, condition:value)
+  require transparent_loop_edges(edge, via, condition, incoming:taken_predecessor, latch:natural_backedge)
+  rewrite cfg| retarget_loop(edge, incoming, latch)
+end
+
+# Explicit, C23 source-native pilot; typed local identities are proven by CIR.
+rule private_byte_loop_copy
+  match cfg| byte_loop(head:block, src:local, dst:local, index:local)
+  require private_copy(head, src, dst, index, range:copy_range)
+  rewrite cfg| bulk_copy(head, range)
+end
+
+# Source-verified restrict parameters; prove the complete 8/16-byte loop CFG.
+rule restrict_byte_loop_copy
+  match cfg| restrict_byte_loop(head:block)
+  require restrict_copy(head, range:copy_range)
+  rewrite cfg| bulk_copy(head, range)
+end
+
+# One unchanged flat destination, fixed 8/16-byte extent, constant byte.
+rule fixed_byte_loop_fill
+  match cfg| byte_fill_loop(head:block)
+  require fixed_byte_fill(head, range:fill_range)
+  rewrite cfg| write_fill(head, range)
+end
+
+# AIR counted-loop memory idiom. The C proof owns the exact CFG shape, the
+# address form, the trip count and the copy direction; the adapter re-runs it
+# immediately before the edit.
+rule lower_memory_loop
+  match cfg| memory_loop(head:block)
+  require counted_memory_idiom(head) as idiom
+  rewrite cfg| lower_memory_idiom(head, idiom)
+end
+
+# C23 source-native terminal diamond; the proof returns the signed-int truth.
+rule return_terminal_truth
+  match cfg| terminal_branch(source:block, taken:block, otherwise:block, truth:value)
+  require boolean_return_arms(source, taken, otherwise, truth, result:checked_return)
+  rewrite cfg| return_truth(source, result)
+end
+
+# Keep the already-evaluated predicate; negate its 0/1 result, not its IR comparison.
+rule return_terminal_falsehood
+  match cfg| terminal_branch(source:block, taken:block, otherwise:block, truth:value)
+  require inverted_boolean_return_arms(source, taken, otherwise, truth, result:checked_return)
+  rewrite cfg| return_falsehood(source, result)
+end
+
+# Explicit AIR join adapter: meet branch outcomes, never speculate a load.
+rule repeated_test_join
+  match cfg| repeated_test(head:block, condition:value)
+  require all_incoming_test(head, condition) as proof
+  rewrite cfg| resolve_test(head, proof)
+end
+
+# One selected source arm, one real slot-writing bridge, one resolved JNZ.
+rule bridge_slot_branch
+  match cfg| bridge_branch(source:block, arm:branch_arm, via:block, later:block)
+  require single_entry_bridge(source, arm, via, later) as proof
+  rewrite cfg| resolve_bridge(later, proof)
+end
+
+# Bind all predecessor value identities; this adapter observes, never edits.
+rule match_phi_operands
+  match cfg| phi_slot_read(head:block, read:value)
+  require incoming_edge_operands(head, read) as operands
+  rewrite cfg| report_incoming(head, read, operands)
+end
+
+# One result only if every actual incoming operand implies it.
+rule phi_literal_branch
+  match cfg| phi_literal_branch(head:block, read:value, bound:value, predicate:value)
+  require incoming_edge_operands(head, read) as operands
+  require all_phi_outcomes(operands, bound, predicate) as proof
+  rewrite cfg| resolve_phi_branch(head, proof)
+end
+
+# Each named predecessor binds its own incoming value. The proof requires the
+# names to be the complete predecessor set, so a join with an extra path, or a
+# name repeated twice, is rejected instead of silently reading an array prefix.
+rule match_named_phi_pair
+  match cfg| phi_named_pair(head:block, read:value, first:block, second:block)
+  require incoming_edge_operands(head, read) as operands
+  require named_phi_operands(operands, first, second) as (first_value, second_value)
+  rewrite cfg| report_named_pair(head, read, first_value, second_value)
+end
+
+rule match_named_phi_triple
+  match cfg| phi_named_triple(head:block, read:value, first:block, second:block, third:block)
+  require incoming_edge_operands(head, read) as operands
+  require named_phi_operands3(operands, first, second, third) as (first_value, second_value, third_value)
+  rewrite cfg| report_named_triple(head, read, first_value, second_value, third_value)
+end
+
+# A loop header's test is redundant when the preheader and every backedge
+# independently imply the same outcome. The proof walks each exact incoming
+# edge through at most 16 single-predecessor blocks, binds the closest local
+# slot test and the closest local write, and never accepts a stale test.
+rule fold_repeated_loop_test
+  match cfg| loop_test(head:block, read:value, bound:value, predicate:value)
+  require loop_incoming_outcomes(head, read, bound, predicate) as proof
+  rewrite cfg| resolve_loop_test(head, proof)
+end
+
+# One checked edge split: append an empty bridge block on one explicit arm
+# into a real join. Existing block IDs, values and all other edges stay.
+rule split_named_edge
+  match cfg| split_edge(src:block, dst:block)
+  require splittable_edge(src, dst) as proof
+  rewrite cfg| insert_edge_block(src, dst, proof)
+end
+
+# Merge one redundant PHI incoming into an empty bridge. The retargeted arm
+# and every path through the bridge must deliver the same exact value.
+rule merge_identical_phi_edges
+  match cfg| phi_edge_merge(head:block, read:value, from:block, bridge:block)
+  require mergeable_phi_edges(head, read, from, bridge) as proof
+  rewrite cfg| merge_phi_edge(head, from, bridge, proof)
+end
+
+# Fixed integer identities use the same validated source as other rules.
+
+rule keep_same_and
+  match expr| and_same(width:int_type, lhs:value, rhs:value)
+  require same_width_value(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule keep_same_or
+  match expr| or_same(width:int_type, lhs:value, rhs:value)
+  require same_width_value(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule zero_left_shl_identity
+  match expr| zero_left_shl(width:int_type, lhs:immediate, rhs:value)
+  require zero_left_at_width(width, lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule zero_left_shr_identity
+  match expr| zero_left_shr(width:int_type, lhs:immediate, rhs:value)
+  require zero_left_at_width(width, lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule zero_left_sar_identity
+  match expr| zero_left_sar(width:int_type, lhs:immediate, rhs:value)
+  require zero_left_at_width(width, lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule zero_left_sub_identity
+  match expr| zero_left_sub(width:int_type, lhs:immediate, rhs:value)
+  require zero_left_at_width(width, lhs, rhs)
+  rewrite expr| negate_rhs(width, rhs)
+end
+
+rule add_with_zero_rhs
+  match expr| add_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_zero(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule sub_with_zero_rhs
+  match expr| sub_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_zero(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule or_with_zero_rhs
+  match expr| or_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_zero(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule xor_with_zero_rhs
+  match expr| xor_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_zero(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule shl_with_zero_rhs
+  match expr| shl_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_zero(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule shr_with_zero_rhs
+  match expr| shr_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_zero(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule sar_with_zero_rhs
+  match expr| sar_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_zero(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule mul_with_zero_rhs
+  match expr| mul_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_zero(width, lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule and_with_zero_rhs
+  match expr| and_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_zero(width, lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule multiply_by_one
+  match expr| mul_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_one(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+# Division and remainder by one, and high-multiply by zero/one: the same
+# already-masked RHS dispatch, with the quotient/remainder/product high half
+# fully determined by the divisor.
+rule divide_by_one
+  match expr| udiv_one(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_one(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule signed_divide_by_one
+  match expr| sdiv_one(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_one(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule modulo_by_one
+  match expr| umod_one(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_one(width, lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule signed_modulo_by_one
+  match expr| smod_one(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_one(width, lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule high_multiply_by_one
+  match expr| umulhi_one(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_one(width, lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule high_multiply_by_zero
+  match expr| umulhi_zero(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_zero(width, lhs, rhs)
+  rewrite expr| zero(width)
+end
+
+rule and_with_all_bits_rhs
+  match expr| and_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_all_bits(width, lhs, rhs)
+  rewrite expr| keep_lhs(width, lhs)
+end
+
+rule or_with_all_bits_rhs
+  match expr| or_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_all_bits(width, lhs, rhs)
+  rewrite expr| all_bits(width)
+end
+
+# The unary carrier emitters agree with their binary counterparts at 64 bits.
+# Do not infer a 32-bit origin from a 64-bit carrier holding 0xffffffff.
+rule complement_with_all_bits_rhs
+  match expr| xor_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_all_bits(width, lhs, rhs)
+  rewrite expr| bit_not_lhs(width, lhs)
+end
+
+rule negate_with_all_bits_rhs
+  match expr| mul_rhs(width:int_type, lhs:value, rhs:immediate)
+  require rhs_is_all_bits(width, lhs, rhs)
+  rewrite expr| negate_lhs(width, lhs)
+end
+
+# Posit NaR is the minimum encoding, so a signed comparison against it is
+# decided (section 5.3). AIR_FCMP stays out: IEEE NaN is unordered, not minimum.
+rule compare_nar
+  match expr| compare_nar(width:int_type, comparison:predicate, operand:value, nar:immediate)
+  require nar_compare_result(width, comparison, nar) as result
+  rewrite expr| const(width, result)
+end
+
+# ISLE/match.pd bitwise, extension, shift-combine, strength-reduction, and
+# comparison-folding identities. Each lowers to a guarded section in
+# rewrite_expr.inc so callers opt in without affecting unrelated passes.
+
+rule select_bits_by_mask
+  match expr| bit_select(width:int_type, lhs:value, rhs:value, mask:immediate)
+  require bit_select_mask_pair(width, lhs, rhs, mask)
+  rewrite expr| blend_by_mask(width, lhs, rhs, mask)
+end
+
+rule cancel_double_neg
+  match expr| double_neg(width:int_type, operand:value)
+  require double_unary_self(width, operand)
+  rewrite expr| keep_lhs(width, operand)
+end
+
+rule cancel_double_not
+  match expr| double_not(width:int_type, operand:value)
+  require double_unary_self(width, operand)
+  rewrite expr| keep_lhs(width, operand)
+end
+
+rule demorgan_and_to_nor
+  match expr| demorgan_and(width:int_type, lhs:value, rhs:value)
+  require demorgan_pair(width, lhs, rhs)
+  rewrite expr| not_or(width, lhs, rhs)
+end
+
+rule demorgan_or_to_nand
+  match expr| demorgan_or(width:int_type, lhs:value, rhs:value)
+  require demorgan_pair(width, lhs, rhs)
+  rewrite expr| not_and(width, lhs, rhs)
+end
+
+rule drop_redundant_zext
+  match expr| nested_zext(width:int_type, operand:value, inner_bytes:immediate, outer_bytes:immediate)
+  require redundant_extension(width, operand, inner_bytes, outer_bytes)
+  rewrite expr| zext_once(width, operand, outer_bytes)
+end
+
+rule drop_redundant_sext
+  match expr| nested_sext(width:int_type, operand:value, inner_bytes:immediate, outer_bytes:immediate)
+  require redundant_extension(width, operand, inner_bytes, outer_bytes)
+  rewrite expr| sext_once(width, operand, outer_bytes)
+end
+
+# Truncation composition: when the outer extension is no wider than the
+# inner one, it only observes bytes the inner extension already fixed, so
+# the inner extension is redundant even across kinds.
+rule zext_of_sext_truncates
+  match expr| nested_zext_sext(width:int_type, operand:value, inner_bytes:immediate, outer_bytes:immediate)
+  require truncating_extension(width, inner_bytes, outer_bytes)
+  rewrite expr| zext_once(width, operand, outer_bytes)
+end
+
+rule sext_of_zext_truncates
+  match expr| nested_sext_zext(width:int_type, operand:value, inner_bytes:immediate, outer_bytes:immediate)
+  require truncating_extension(width, inner_bytes, outer_bytes)
+  rewrite expr| sext_once(width, operand, outer_bytes)
+end
+
+# A boolean is 0 or 1, so extending it by whole bytes changes nothing.
+rule drop_boolean_extension
+  match expr| boolean_ext(width:int_type, operand:value, ext_bytes:immediate)
+  require boolean_extension(width, ext_bytes)
+  rewrite expr| keep_lhs(width, operand)
+end
+
+# A comparison of two same-kind, same-width extensions is the comparison of
+# their canonical sources. The proof returns both source value ids and the
+# predicate to use on them (signed order normalizes to unsigned when both
+# sources are known nonnegative); the wrapper applies the edit.
+rule narrow_compare_extensions
+  match expr| icmp_extension_pair(width:int_type, comparison:predicate, lhs:value, rhs:value)
+  require icmp_extension_sources(width, comparison, lhs, rhs) as (lhs_source, rhs_source, adjusted)
+  rewrite expr| compare_values(width, adjusted, lhs_source, rhs_source)
+end
+
+# Compare through an extension pair. The proof carries the narrow AIR type of
+# the pair (a `type` fact, not just a width) and returns both source value ids
+# and the predicate to use on them: signed order becomes unsigned only when the
+# operands are proved nonnegative. When each source is already canonical at the
+# byte width the extensions are redundant and are dropped; otherwise the
+# comparison keeps its operands and only the predicate is normalized.
+rule narrow_zext_compare
+  match expr| zext_pair_compare(width:int_type, comparison:predicate, lhs:value, rhs:value, ext_bytes:immediate)
+  require zext_compare_sources(width, ext_bytes, comparison) as (lhs_source, rhs_source, adjusted, narrow)
+  rewrite expr| compare_narrow(width, adjusted, lhs_source, rhs_source, narrow)
+end
+
+rule narrow_sext_compare
+  match expr| sext_pair_compare(width:int_type, comparison:predicate, lhs:value, rhs:value, ext_bytes:immediate)
+  require sext_compare_sources(width, ext_bytes, comparison) as (lhs_source, rhs_source, adjusted, narrow)
+  rewrite expr| compare_narrow(width, adjusted, lhs_source, rhs_source, narrow)
+end
+
+# A comparison of two equal truncations is an unsigned narrow comparison:
+# both operands are masked by one full n-byte mask, so a signed ordered
+# predicate is the unsigned one. The proof reports the narrow type.
+rule narrow_masked_compare
+  match expr| masked_pair_compare(width:int_type, comparison:predicate, lhs:value, rhs:value, mask:immediate)
+  require masked_compare_type(width, mask, comparison) as (narrow, adjusted)
+  rewrite expr| compare_narrow(width, adjusted, lhs, rhs, narrow)
+end
+
+# Equality through a mixed sign/zero extension pair. When both sources are
+# canonical at the shared byte width, both extensions are no-ops; the narrow
+# type says which domain the sources live in.
+rule narrow_mixed_extension_compare
+  match expr| mixed_extension_pair_compare(width:int_type, comparison:predicate, lhs:value, rhs:value, ext_bytes:immediate)
+  require mixed_extension_sources(width, ext_bytes, comparison) as (lhs_source, rhs_source, narrow)
+  rewrite expr| compare_narrow(width, comparison, lhs_source, rhs_source, narrow)
+end
+
+# A comparison of two logical right shifts by one count: both results are
+# nonnegative, and a count that leaves at most n bytes makes the narrow type
+# U8/U16/U32. A signed ordered predicate is then the unsigned one.
+rule narrow_shift_compare
+  match expr| shr_pair_compare(width:int_type, comparison:predicate, lhs:value, rhs:value, shift:immediate)
+  require shr_compare_type(width, shift, comparison) as (narrow, adjusted)
+  rewrite expr| compare_narrow(width, adjusted, lhs, rhs, narrow)
+end
+
+# Compare through a canonicalizing cast chain: a sign-extension of a narrower
+# zero-extension is the zero-extension itself. Both sides must use the same
+# chain widths; the narrow type is the inner unsigned type.
+rule narrow_cast_chain_compare
+  match expr| sext_zext_chain_pair(width:int_type, comparison:predicate, lhs:value, rhs:value, inner_bytes:immediate, outer_bytes:immediate)
+  require cast_chain_compare_sources(width, inner_bytes, outer_bytes, comparison) as (lhs_source, rhs_source, adjusted, narrow)
+  rewrite expr| compare_narrow(width, adjusted, lhs_source, rhs_source, narrow)
+end
+
+# (x & M) cmp C  <->  (x | ~M) cmp (C | ~M) for cmp EQ/NE at full width. The
+# OR restores exactly the bits the AND removed, and the literal follows; the
+# masked value's narrow type is a typed-result fact of the proof.
+rule mask_compare_to_or
+  match expr| and_mask_compare(word:type, comparison:predicate, operand:value, mask:immediate, literal:immediate)
+  require mask_compare_or(word, comparison, mask, literal) as (or_mask, or_literal, narrow)
+  rewrite expr| or_mask_compare(word, comparison, operand, or_mask, or_literal, narrow)
+end
+
+# Dual form: (x | M) cmp C <-> (x & ~M) cmp (C & ~M) for cmp EQ/NE. Exact
+# when the literal already contains M; the AND result's narrow type is a
+# typed-result fact of the proof.
+rule or_mask_compare_to_and
+  match expr| or_mask_literal_compare(word:type, comparison:predicate, operand:value, mask:immediate, literal:immediate)
+  require mask_compare_and(word, comparison, mask, literal) as (and_mask, and_literal, narrow)
+  rewrite expr| and_mask_compare_fold(word, comparison, operand, and_mask, and_literal, narrow)
+end
+
+# ((x << k) & M) cmp C  <->  (x & (M >> k)) cmp (C >> k) when M and C have no
+# bits in the shifted-out low range and C is already inside M: the shift and
+# the mask commute exactly. The proof reports the folded mask type.
+rule shl_and_mask_compare
+  match expr| shl_masked_compare(word:type, comparison:predicate, operand:value, shift:immediate, mask:immediate, literal:immediate)
+  require shl_and_commutes(word, comparison, shift, mask, literal) as (narrow, folded_mask, folded_literal)
+  rewrite expr| commuted_and_compare(word, comparison, operand, folded_mask, folded_literal, narrow)
+end
+
+# ((x >> k) & M) cmp C: a logical right shift has zeros above 64-k, so mask
+# bits above that range can never be set and are dropped. One-way: the
+# narrowed mask has no such bits, so the proof declines on its own result.
+rule shr_mask_narrow
+  match expr| shr_mask_compare(word:type, comparison:predicate, shifted:value, mask:immediate, shift:immediate)
+  require shr_mask_narrow(word, shift, mask) as (narrow, folded_mask)
+  rewrite expr| shr_mask_narrowed(word, comparison, shifted, folded_mask, narrow)
+end
+
+# Mask-shift chains. A logical right shift followed by a left shift clears the
+# low bits; a left shift followed by a logical right shift clears the high
+# bits; and a masked left shift followed by the same right shift is just the
+# mask. Each proof reports the folded mask type.
+rule roundtrip_shr_shl
+  match expr| shr_shl_pair(width:int_type, operand:value, shift:immediate)
+  require shr_shl_roundtrip_mask(width, shift) as (narrow, mask)
+  rewrite expr| and_immediate(width, operand, mask)
+end
+
+rule roundtrip_shl_shr
+  match expr| shl_shr_pair(width:int_type, operand:value, shift:immediate)
+  require shl_shr_roundtrip_mask(width, shift) as (narrow, mask)
+  rewrite expr| and_immediate(width, operand, mask)
+end
+
+rule mask_shift_chain
+  match expr| shl_and_shr_chain(width:int_type, operand:value, mask:immediate, shift:immediate)
+  require mask_shift_chain_mask(width, mask, shift) as (narrow, folded)
+  rewrite expr| and_immediate(width, operand, folded)
+end
+
+# (x + C) cmp D <-> x cmp (D - C), (x - C) cmp D <-> x cmp (D + C) for EQ/NE:
+# adding or subtracting a constant is a bijection at the matched width.
+rule add_literal_compare_commute
+  match expr| add_literal_compare(width:int_type, comparison:predicate, operand:value, addend:immediate, literal:immediate)
+  require add_compare_commutes(width, comparison, addend, literal) as adjusted
+  rewrite expr| compare_immediate(width, comparison, operand, adjusted)
+end
+
+rule sub_literal_compare_commute
+  match expr| sub_literal_compare(width:int_type, comparison:predicate, operand:value, subtrahend:immediate, literal:immediate)
+  require sub_compare_commutes(width, comparison, subtrahend, literal) as adjusted
+  rewrite expr| compare_immediate(width, comparison, operand, adjusted)
+end
+
+# Extension is a bitwise homomorphism. When both operands of one bitwise op
+# are the same extension at the same byte width, the op commutes with the
+# extension and only one extension remains. The outer opcode is preserved by
+# the consumer; each arm names its exact op and extension kind.
+rule hoist_zext_and
+  match expr| zext_and_pair(width:int_type, lhs:value, rhs:value, lhs_bytes:immediate, rhs_bytes:immediate)
+  require matching_extension_pair(width, lhs_bytes, rhs_bytes) as bytes
+  rewrite expr| zext_bitwise_and(width, lhs, rhs, bytes)
+end
+
+rule hoist_zext_or
+  match expr| zext_or_pair(width:int_type, lhs:value, rhs:value, lhs_bytes:immediate, rhs_bytes:immediate)
+  require matching_extension_pair(width, lhs_bytes, rhs_bytes) as bytes
+  rewrite expr| zext_bitwise_or(width, lhs, rhs, bytes)
+end
+
+rule hoist_zext_xor
+  match expr| zext_xor_pair(width:int_type, lhs:value, rhs:value, lhs_bytes:immediate, rhs_bytes:immediate)
+  require matching_extension_pair(width, lhs_bytes, rhs_bytes) as bytes
+  rewrite expr| zext_bitwise_xor(width, lhs, rhs, bytes)
+end
+
+rule hoist_sext_and
+  match expr| sext_and_pair(width:int_type, lhs:value, rhs:value, lhs_bytes:immediate, rhs_bytes:immediate)
+  require matching_extension_pair(width, lhs_bytes, rhs_bytes) as bytes
+  rewrite expr| sext_bitwise_and(width, lhs, rhs, bytes)
+end
+
+rule hoist_sext_or
+  match expr| sext_or_pair(width:int_type, lhs:value, rhs:value, lhs_bytes:immediate, rhs_bytes:immediate)
+  require matching_extension_pair(width, lhs_bytes, rhs_bytes) as bytes
+  rewrite expr| sext_bitwise_or(width, lhs, rhs, bytes)
+end
+
+rule hoist_sext_xor
+  match expr| sext_xor_pair(width:int_type, lhs:value, rhs:value, lhs_bytes:immediate, rhs_bytes:immediate)
+  require matching_extension_pair(width, lhs_bytes, rhs_bytes) as bytes
+  rewrite expr| sext_bitwise_xor(width, lhs, rhs, bytes)
+end
+
+rule combine_shl_shl
+  match expr| nested_shl(width:int_type, operand:value, first:immediate, second:immediate)
+  require combined_shift_amount(width, first, second) as total
+  rewrite expr| shift_left(width, operand, total)
+end
+
+rule combine_shr_shr
+  match expr| nested_shr(width:int_type, operand:value, first:immediate, second:immediate)
+  require combined_shift_amount(width, first, second) as total
+  rewrite expr| shift_right(width, operand, total)
+end
+
+rule combine_sar_sar
+  match expr| nested_sar(width:int_type, operand:value, first:immediate, second:immediate)
+  require combined_shift_amount(width, first, second) as total
+  rewrite expr| shift_arith_right(width, operand, total)
+end
+
+rule udiv_pow2_shift
+  match expr| udiv_pow2(width:int_type, dividend:value, divisor:immediate)
+  require udiv_pow2_shift_amount(width, divisor) as count
+  rewrite expr| shift_right(width, dividend, count)
+end
+
+rule umod_pow2_mask
+  match expr| umod_pow2(width:int_type, dividend:value, divisor:immediate)
+  require umod_pow2_mask_value(width, divisor) as mask
+  rewrite expr| and_immediate(width, dividend, mask)
+end
+
+rule fold_self_compare
+  match expr| self_compare(width:int_type, comparison:predicate, lhs:value, rhs:value)
+  require self_compare_result(width, comparison, lhs, rhs) as result
+  rewrite expr| const(width, result)
+end
+
+# Min/max pair algebra. AIR has no MIN/MAX opcode: one ordered comparison
+# feeding two arm-swapped SELECTs is the min/max pair. These identities hold
+# for every selector, so the proof never needs to classify the comparison;
+# only the shared condition and the exact arm swap are required.
+rule minmax_pair_add
+  match expr| minmax_pair_add(width:int_type, lhs:value, rhs:value)
+  require minmax_select_pair(width, lhs, rhs) as (x, y)
+  rewrite expr| minmax_pair_result(width, x, y)
+end
+
+rule minmax_pair_and
+  match expr| minmax_pair_and(width:int_type, lhs:value, rhs:value)
+  require minmax_select_pair(width, lhs, rhs) as (x, y)
+  rewrite expr| minmax_pair_result(width, x, y)
+end
+
+rule minmax_pair_or
+  match expr| minmax_pair_or(width:int_type, lhs:value, rhs:value)
+  require minmax_select_pair(width, lhs, rhs) as (x, y)
+  rewrite expr| minmax_pair_result(width, x, y)
+end
+
+rule minmax_pair_xor
+  match expr| minmax_pair_xor(width:int_type, lhs:value, rhs:value)
+  require minmax_select_pair(width, lhs, rhs) as (x, y)
+  rewrite expr| minmax_pair_result(width, x, y)
+end
+
+rule minmax_pair_mul
+  match expr| minmax_pair_mul(width:int_type, lhs:value, rhs:value)
+  require minmax_select_pair(width, lhs, rhs) as (x, y)
+  rewrite expr| minmax_pair_result(width, x, y)
+end
+
+rule minmax_pair_eq
+  match expr| minmax_pair_eq(width:int_type, lhs:value, rhs:value)
+  require minmax_select_pair(width, lhs, rhs) as (x, y)
+  rewrite expr| minmax_pair_result(width, x, y)
+end
+
+rule minmax_pair_ne
+  match expr| minmax_pair_ne(width:int_type, lhs:value, rhs:value)
+  require minmax_select_pair(width, lhs, rhs) as (x, y)
+  rewrite expr| minmax_pair_result(width, x, y)
+end
+
+# ABS/sign-bit comparison form: select(c, x, -x) compared equal (or not equal)
+# with zero is the same test on x, for every selector c.
+rule minmax_neg_zero_compare
+  match expr| select_neg_zero(width:int_type, comparison:predicate, selected:value, zero:immediate)
+  require select_neg_zero(width, comparison, selected, zero) as value
+  rewrite expr| compare_values(width, comparison, value, zero)
+end
+
+# Truth-only and select/compare canonicalization. Each rule edits only the
+# matched consumer; every evaluated producer keeps its value and other users.
+
+rule negate_literal_compare
+  match expr| negate_literal_compare(width:int_type, comparison:predicate, operand:value, literal:immediate)
+  require negate_compare_literal(width, comparison, literal) as adjusted
+  rewrite expr| compare_immediate(width, comparison, operand, adjusted)
+end
+
+rule not_zero_compare
+  match expr| not_zero_compare(width:int_type, comparison:predicate, operand:value, zero:immediate)
+  require complement_zero_compare(width, comparison, zero) as all_bits
+  rewrite expr| compare_immediate(width, comparison, operand, all_bits)
+end
+
+rule boolean_one_equality
+  match expr| boolean_one_equality(width:int_type, comparison:predicate, operand:value, literal:immediate)
+  require boolean_one_predicate(width, comparison, literal)
+  rewrite expr| keep_lhs(width, operand)
+end
+
+rule select_zero_one
+  match expr| select_zero_one(width:int_type, condition:value, yes:immediate, no:immediate)
+  require select_zero_one_pair(width, yes, no)
+  rewrite expr| logical_not_lhs(width, condition)
+end
+
+rule select_one_zero
+  match expr| select_one_zero(width:int_type, condition:value, yes:immediate, no:immediate)
+  require select_one_zero_pair(width, yes, no) as normalized
+  rewrite expr| compare_immediate(width, normalized, condition, no)
+end
+
+rule boolean_xor_one
+  match expr| boolean_xor_one(width:int_type, operand:value, mask:immediate)
+  require boolean_xor_mask(width, mask)
+  rewrite expr| logical_not_lhs(width, operand)
+end
+
+rule mask_one_nonzero_compare
+  match expr| mask_one_nonzero_compare(width:int_type, comparison:predicate, masked:value, mask:immediate)
+  require mask_one_nonzero_predicate(width, comparison, mask)
+  rewrite expr| keep_lhs(width, masked)
+end
+
+# Nested min/max absorption: min(min(x,y),z) and max(max(x,y),z) keep the inner
+# select when z is one of its inputs; the mixed forms keep z. The proof
+# classifies each select from its ordering compare, never from a name.
+rule minmax_absorb
+  match expr| minmax_absorb(width:int_type, inner:value, survivor:value)
+  require minmax_absorbed(width, inner, survivor) as kept
+  rewrite expr| keep_lhs(width, kept)
+end
+
+# Literal clamp combination not handled by air_local_fold_bounds: both arms
+# are same-direction bounds on one word, so the stricter existing bound wins.
+rule minmax_bound_dominance
+  match expr| minmax_bound_pair(width:int_type, first:value, second:value)
+  require minmax_bound_dominance(width, first, second) as survivor
+  rewrite expr| keep_lhs(width, survivor)
+end
+
+# Ordered compare of a genuine min/max pair: min<max is x!=y, min>=max is
+# x==y, and the non-strict forms become decided self-comparisons.
+rule minmax_ordered_compare
+  match expr| minmax_order_pair(width:int_type, comparison:predicate, first:value, second:value)
+  require minmax_order_compare(width, comparison, first, second) as (normalized, x, y)
+  rewrite expr| compare_values(width, normalized, x, y)
+end
+
+# Sign form: select(c,x,-x) + select(c,-x,x) cancels to zero for every c.
+rule minmax_neg_sum
+  match expr| minmax_neg_pair(width:int_type, first:value, second:value)
+  require neg_pair_cancels(width, first, second)
+  rewrite expr| zero(width)
+end
+
+# A truth-valued word and its logical inverse: AND annihilates while OR and
+# XOR fill. The pair may appear in either operand order; bitwise ~x is not a
+# logical inverse in a W-bit carrier and stays with the complement trio.
+rule cancel_logical_inverse_and
+  match expr| logical_inverse_and(width:int_type, lhs:value, rhs:value)
+  require truth_valued(lhs) as truth
+  require logical_inverse_pair(truth, rhs)
+  rewrite expr| zero(width)
+end
+
+rule fill_logical_inverse_or
+  match expr| logical_inverse_or(width:int_type, lhs:value, rhs:value)
+  require truth_valued(lhs) as truth
+  require logical_inverse_pair(truth, rhs)
+  rewrite expr| one(width)
+end
+
+rule fill_logical_inverse_xor
+  match expr| logical_inverse_xor(width:int_type, lhs:value, rhs:value)
+  require truth_valued(lhs) as truth
+  require logical_inverse_pair(truth, rhs)
+  rewrite expr| one(width)
+end
+
+# A general 0/1 value class: comparisons against zero/one and the product of
+# two 0/1 values. This is wider than truth_value, which stays dedicated to the
+# logical-inversion family above.
+
+rule zero_one_compare_equal
+  match expr| zero_one_compare_equal(width:int_type, comparison:predicate, operand:value, literal:immediate)
+  require zero_one_valued(operand) as zero_one
+  require zero_one_is_one(comparison, literal)
+  rewrite expr| keep_zero_one(width, zero_one)
+end
+
+rule zero_one_compare_not
+  match expr| zero_one_compare_not(width:int_type, comparison:predicate, operand:value, literal:immediate)
+  require zero_one_valued(operand) as zero_one
+  require zero_one_is_not_one(comparison, literal)
+  rewrite expr| zero_one_not(width, zero_one)
+end
+
+rule zero_one_multiply
+  match expr| zero_one_multiply(width:int_type, lhs:value, rhs:value)
+  require zero_one_valued(lhs) as left
+  require zero_one_valued(rhs) as right
+  rewrite expr| and_zero_one(width, left, right)
+end
+
+# select z, 1, 0 is z when z is already 0/1; the earlier select rule keeps the
+# ordinary c != 0 form for every other integer.
+rule select_zero_one_value
+  match expr| select_zero_one_value(width:int_type, condition:value, yes:immediate, no:immediate)
+  require zero_one_valued(condition) as zero_one
+  require select_zero_one_class_pair(width, yes, no)
+  rewrite expr| keep_zero_one(width, zero_one)
+end
+
+# z + 1 is 1 or 2 for a 0/1 z, so comparing it decides the truth of z.
+rule zero_one_add_one_keep
+  match expr| zero_one_add_one_keep(width:int_type, base:value, comparison:predicate, literal:immediate)
+  require zero_one_valued(base) as zero_one
+  require add_one_compare_keep(width, comparison, literal)
+  rewrite expr| keep_zero_one(width, zero_one)
+end
+
+rule zero_one_add_one_negate
+  match expr| zero_one_add_one_negate(width:int_type, base:value, comparison:predicate, literal:immediate)
+  require zero_one_valued(base) as zero_one
+  require add_one_compare_negate(width, comparison, literal)
+  rewrite expr| zero_one_not(width, zero_one)
+end
+
+# z1 + z2 - z1*z2 is exactly z1 | z2 for 0/1 values, at every word width.
+rule fold_zero_one_sum_to_or
+  match expr| zero_one_or_sum(width:int_type, lhs:value, rhs:value)
+  require zero_one_valued(lhs) as left
+  require zero_one_valued(rhs) as right
+  rewrite expr| or_zero_one(width, left, right)
+end
+
+# Truth-only forms of one: z ^ 1 and 1 - z are !z, and z | 1 is 1.
+rule zero_one_xor_one
+  match expr| zero_one_xor_one(width:int_type, operand:value, mask:immediate)
+  require zero_one_valued(operand) as zero_one
+  require boolean_xor_mask(width, mask)
+  rewrite expr| zero_one_not(width, zero_one)
+end
+
+rule zero_one_one_minus
+  match expr| zero_one_one_minus(width:int_type, operand:value, one:immediate)
+  require zero_one_valued(operand) as zero_one
+  require one_minus_zero_one(width, one)
+  rewrite expr| zero_one_not(width, zero_one)
+end
+
+rule zero_one_or_one
+  match expr| zero_one_or_one(width:int_type, operand:value, mask:immediate)
+  require zero_one_valued(operand) as zero_one
+  require zero_one_or_one_mask(width, mask)
+  rewrite expr| one(width)
+end
+
+# Target-owned lowering decisions. The semantic shape and immediate domain
+# are proved here; the backend keeps availability and profitability hooks.
+rule x64_add_imm_lea
+  match target| add_immediate(width:int_type, lhs:value, imm:immediate)
+  require lea_immediate(imm)
+  rewrite target| form_lea_displacement(width, lhs, imm)
+end
+
+rule x64_sub_imm_lea
+  match target| sub_immediate(width:int_type, lhs:value, imm:immediate)
+  require lea_negative_immediate(imm)
+  rewrite target| form_lea_negative_displacement(width, lhs, imm)
+end
+
+rule x64_add_reg_lea
+  match target| add_registers(width:int_type, lhs:value, rhs:value)
+  require word_width(width)
+  rewrite target| form_lea_sum(width, lhs, rhs)
+end
+
+rule x64_cmp_zero_test
+  match target| compare_immediate(width:int_type, lhs:value, rhs:immediate)
+  require zero_immediate(rhs)
+  rewrite target| compare_as_test(width, lhs, rhs)
+end
+
+rule x64_store_immediate
+  match target| store_immediate(width:immediate, value:immediate)
+  require store_immediate_legal(width, value)
+  rewrite target| store_immediate_direct(width, value)
+end
+
+# AArch64 and RV64 target decisions. Same category and generator; the
+# backend chooses the actual instruction and keeps its cost hooks.
+rule a64_shift_imm
+  match target| a64_shift(width:int_type, lhs:value, imm:immediate)
+  require shift_immediate(imm)
+  rewrite target| shift_by_immediate(width, lhs, imm)
+end
+
+rule a64_add_sub_imm
+  match target| a64_add_sub(width:int_type, lhs:value, imm:immediate)
+  require arm_imm12(imm)
+  rewrite target| add_sub_immediate(width, lhs, imm)
+end
+
+rule a64_logic_imm
+  match target| a64_logic(width:int_type, lhs:value, imm:immediate)
+  require arm_bitmask(imm)
+  rewrite target| logic_immediate(width, lhs, imm)
+end
+
+rule a64_test_bit
+  match target| a64_test_bit(width:int_type, value:value, mask:immediate)
+  require single_bit(mask)
+  rewrite target| test_bit(width, value, mask)
+end
+
+rule rv64_shift_imm
+  match target| rv64_shift(width:int_type, lhs:value, imm:immediate)
+  require shift_immediate(imm)
+  rewrite target| shift_by_immediate(width, lhs, imm)
+end
+
+rule rv64_andi_mask
+  match target| rv64_andi(width:int_type, lhs:value, imm:immediate)
+  require signed_imm12(imm)
+  rewrite target| and_immediate(width, lhs, imm)
+end
+
+rule rv64_addi_offset
+  match target| rv64_addi(width:int_type, lhs:value, imm:immediate)
+  require signed_imm12(imm)
+  rewrite target| add_immediate(width, lhs, imm)
+end
+
+rule rv64_mul_short
+  match target| rv64_mul_short(width:int_type, lhs:value, imm:immediate)
+  require mul_short_factor(imm)
+  rewrite target| multiply_shift_add(width, lhs, imm)
+end
+
+rule a64_cmp_imm
+  match target| a64_cmp(width:int_type, lhs:value, imm:immediate)
+  require arm_imm12(imm)
+  rewrite target| compare_immediate(width, lhs, imm)
+end
+
+# s390x selection: shift immediate, AGHI/AGFI offsets and LAY displacement.
+rule s390x_shift_imm
+  match target| s390x_shift(width:int_type, lhs:value, imm:immediate)
+  require shift_immediate(imm)
+  rewrite target| shift_by_immediate(width, lhs, imm)
+end
+
+rule s390x_add_imm16
+  match target| s390x_add16(width:int_type, lhs:value, imm:immediate)
+  require signed_imm16(imm)
+  rewrite target| add_immediate_16(width, lhs, imm)
+end
+
+rule s390x_add_imm32
+  match target| s390x_add32(width:int_type, lhs:value, imm:immediate)
+  require signed_imm32(imm)
+  rewrite target| add_immediate_32(width, lhs, imm)
+end
+
+rule s390x_address_disp20
+  match target| s390x_disp20(width:int_type, lhs:value, imm:immediate)
+  require signed_disp20(imm)
+  rewrite target| address_immediate(width, lhs, imm)
+end
+
+# E2K selection: five-bit src1 constants, commutative order, compare
+# inversion and exact power-of-two strength reduction.
+rule e2k_commute_immediate
+  match target| e2k_swap(width:int_type, lhs:value, imm:immediate)
+  require large_immediate(imm)
+  rewrite target| commute_immediate(width, lhs, imm)
+end
+
+rule e2k_invert_compare
+  match target| e2k_invert(width:int_type, lhs:value, imm:immediate)
+  require large_immediate(imm)
+  rewrite target| invert_compare(width, lhs, imm)
+end
+
+rule e2k_strength_reduce_power
+  match target| e2k_pow2(width:int_type, lhs:value, imm:immediate)
+  require power_of_two(imm)
+  rewrite target| strength_reduce_power(width, lhs, imm)
+end
+
+# Check an entire closed private-cell while-loop before using popcount.
+# Keep the original zero edge and use the portable typed AIR bit lowering.
+rule cir_private_popcount_loop
+  match cfg| popcount_loop(head:block, word:local, count:local)
+  require private_popcount(head, word, count, loop:checked_popcount)
+  rewrite cfg| replace_popcount_body(head, loop)
+end
+
+# XOR/AND/OR lattice identities from GCC match.pd (1505, 1525, 1594, 1876,
+# 1884). Each proof inspects the operand structure of the already-evaluated
+# inner values; the wrapper owns the edit and no producer is deleted.
+
+rule or_xor_absorb
+  match expr| or_xor(width:int_type, lhs:value, inner:value)
+  require xor_shared_pair(width, lhs, inner) as other
+  rewrite expr| or_operands(width, lhs, other)
+end
+
+rule and_not_xor
+  match expr| and_not_xor(width:int_type, union:value, complement:value)
+  require not_xor_shared_pair(width, union, complement) as (x, y)
+  rewrite expr| and_operands(width, x, y)
+end
+
+rule or_decomposed_redundant
+  match expr| or_decomposed(width:int_type, outer:value, inner:value)
+  require decomposition_redundant(width, outer, inner) as kept
+  rewrite expr| keep_lhs(width, kept)
+end
+
+rule xor_xor_or_intersection
+  match expr| xor_xor_or(width:int_type, lhs:value, rhs:value)
+  require shared_lattice_pair(width, lhs, rhs) as (x, y)
+  rewrite expr| and_operands(width, x, y)
+end
+
+rule or_and_xor_union
+  match expr| or_of_and_xor(width:int_type, lhs:value, rhs:value)
+  require shared_lattice_pair(width, lhs, rhs) as (x, y)
+  rewrite expr| or_operands(width, x, y)
+end
+
+rule xor_and_xor_union
+  match expr| xor_and_xor(width:int_type, lhs:value, rhs:value)
+  require shared_lattice_pair(width, lhs, rhs) as (x, y)
+  rewrite expr| or_operands(width, x, y)
+end
+
+# match.pd 1508: (a & ~b) | (a ^ b) = a ^ b. The XOR stays as the result.
+rule or_and_complement_xor
+  match expr| or_and_not_xor(width:int_type, conjunction:value, xor_value:value)
+  require and_complement_xor_pair(width, conjunction, xor_value) as kept
+  rewrite expr| keep_lhs(width, kept)
+end
+
+# Bitfield extract normalization: ((x >> c) & m) << c = x & (m << c).
+# The dead mask immediate is recycled; the wrapper rechecks ownership.
+rule bitfield_extract_shift_mask
+  match expr| bitfield_extract(width:int_type, shifted:value, mask:immediate, count:immediate)
+  require bitfield_extract_pair(width, shifted, mask, count) as (source, slot, new_mask)
+  rewrite expr| and_recycled(width, source, slot)
+end

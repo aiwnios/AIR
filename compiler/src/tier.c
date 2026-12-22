@@ -1,0 +1,1397 @@
+#include "private.h"
+#include "air/tier.h"
+#include "tier_prepare.h"
+#if defined(AIR_TIER_OWNER_QUEUE_TEST) && defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
+#include "scalar_profile.h"
+#endif
+#include "air/block_ssa.h"
+#include "air/block_licm.h"
+#include "air/block_tco.h"
+#include "air/integer_lowering.h"
+#include "air/emitters/x86_64.h"
+#include "air/emitters/risc64.h"
+#include "air/emitters/s390x.h"
+
+struct AirTierEntry {
+  void *volatile target;        /* Atomic dispatch target read by entry stub. */
+  int32_t counter;              /* Tier-0 -> Tier-1 countdown. */
+  int32_t t1_counter;           /* Tier-1 -> Tier-2 countdown. */
+  int32_t state;                /* AIR_TIER_STATE_* (atomic CAS). */
+  uint8_t active_tier;          /* Actual published tier (0, 1, or 2; atomic). */
+  uint32_t t0_calls;            /* Initial T0 threshold (used for PGO entry count). */
+  uint32_t t1_calls;            /* Initial T1 threshold (used for PGO entry count). */
+  AirTarget target_arch;
+  int t1_sched_mode;
+  int t2_sched_mode;
+  uint8_t direct_patch;
+  uint8_t skip_t1;
+  uint8_t has_loop;
+  void *volatile *dispatch_slot;
+  void *entry_stub;             /* Immutable RX entry trampoline address. */
+  void *tier0_code;             /* Raw Tier-0 body (no countdown prefix). */
+  void *tier1_code;             /* Raw Tier-1 body (no countdown prefix). */
+  void *tier2_code;             /* Raw Tier-2 body (no countdown prefix). */
+  void *handles[3];             /* Host alloc_code handles for T0, T1, T2. */
+  AirTierHost host;
+  AirFunction f;                /* Deep-cloned pre-opt IR snapshot for T1/T2. */
+  AirTierDataBlob *blobs;       /* Deep-cloned data/external descriptors. */
+  uint8_t **blob_owned;         /* Owned payload copies for blobs[i].bytes. */
+  size_t nblobs;
+  char *name;
+  int enable_live_pgo;          /* >= 0 enables Tier-1 counter instrumentation. */
+  AirPgoProfile *pgo_profile;   /* Optional external profile (seed &/or record). */
+  uint64_t *pgo_counters;       /* Live Tier-1 counters (freed at entry_free only). */
+  unsigned pgo_nblocks;         /* Number of blocks matching te->pgo_counters. */
+  AirPgoHints pgo_hints;        /* Measured Tier-2 hints (freed at entry_free). */
+  uint8_t pgo_hints_ready;      /* Atomic release/acquire guard for pgo_hints. */
+};
+
+typedef void *(*AirTierHelperFn)(AirTierEntry *te);
+
+typedef struct {
+  size_t stub_bytes;
+  size_t prefix_bytes;
+} AirTierArchSizes;
+
+int air_tier_supported(AirTarget target) {
+  switch (target) {
+  case AIR_TARGET_X64_SYSV:
+  case AIR_TARGET_X64_WIN64:
+  case AIR_TARGET_AARCH64:
+  case AIR_TARGET_RV64:
+  case AIR_TARGET_S390X:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static size_t tier_align_up(size_t v, size_t align) {
+  if (!align) align = 1;
+  return (v + align - 1u) & ~(align - 1u);
+}
+
+static void *tier_dup_mem(const void *src, size_t n) {
+  if (!n) return NULL;
+  void *p = malloc(n);
+  if (p) memcpy(p, src, n);
+  return p;
+}
+
+static void tier_write_le32(uint8_t *dst, int32_t v) {
+  uint32_t u = (uint32_t)v;
+  dst[0] = (uint8_t)u;
+  dst[1] = (uint8_t)(u >> 8);
+  dst[2] = (uint8_t)(u >> 16);
+  dst[3] = (uint8_t)(u >> 24);
+}
+
+static int tier_has_backedge(const AirFunction *f) {
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k)
+      return 1;
+  }
+  return 0;
+}
+
+static AirTierArchSizes tier_arch_sizes(AirTarget target) {
+  switch (target) {
+  case AIR_TARGET_X64_SYSV:
+  case AIR_TARGET_X64_WIN64:
+    return (AirTierArchSizes){16, 32};
+  case AIR_TARGET_AARCH64:
+    return (AirTierArchSizes){32, 48};
+  case AIR_TARGET_RV64:
+    return (AirTierArchSizes){48, 64};
+  case AIR_TARGET_S390X:
+    return (AirTierArchSizes){32, 48};
+  default:
+    return (AirTierArchSizes){0, 0};
+  }
+}
+
+void air_function_free(AirFunction *f) {
+  if (!f) return;
+  free(f->v);
+  free(f->block);
+  free(f->switches);
+  free(f->switch_cases);
+  free(f->vars);
+  free(f->calls);
+  free(f->call_args);
+  if (f->asms) {
+    for (unsigned i = 0; i < f->nasms; i++)
+      free((void *)f->asms[i].bytes);
+    free(f->asms);
+  }
+  free(f->param_f64);
+  free((void *)f->param_stack);
+  memset(f, 0, sizeof *f);
+}
+
+int air_function_clone(const AirFunction *src, AirFunction *dst) {
+  if (!src || !dst) return 0;
+  *dst = *src;
+  /* Zero all pointer/capacity fields first so failure cleanup never frees
+   * caller-owned arrays or stale borrowed pointers. */
+  dst->v = NULL; dst->vcap = 0;
+  dst->block = NULL; dst->bcap = 0;
+  dst->switches = NULL; dst->switchcap = 0;
+  dst->switch_cases = NULL; dst->switch_casecap = 0;
+  dst->vars = NULL; dst->varcap = 0;
+  dst->calls = NULL; dst->callcap = 0;
+  dst->call_args = NULL; dst->call_argcap = 0;
+  dst->asms = NULL; dst->asmcap = 0;
+  dst->param_f64 = NULL; dst->param_cap = 0;
+  dst->param_stack = NULL;
+  /* Non-owning frontend callbacks, stats, and PGO pointers must not outlive
+   * the initial compilation frame across deferred Tier 1 / Tier 2 compiles. */
+  dst->x64_opt_stats = NULL;
+  dst->x64_cfi = NULL;
+  dst->x64_cfi_context = NULL;
+  dst->x64_debug = NULL;
+  dst->x64_debug_context = NULL;
+  dst->x64_place_raw = NULL;
+  dst->x64_place_raw_context = NULL;
+  dst->e2k_stats = NULL;
+  dst->e2k_blocks = NULL;
+  dst->block_counts = NULL;
+  dst->branch_prob = NULL;
+
+  int ok = 1;
+  if (src->nv) {
+    if (!src->v) ok = 0;
+    else {
+      dst->v = (AirValue *)tier_dup_mem(src->v, (size_t)src->nv * sizeof *src->v);
+      dst->vcap = src->nv;
+      ok &= dst->v != NULL;
+    }
+  }
+  if (ok && src->nb) {
+    if (!src->block) ok = 0;
+    else {
+      dst->block = (AirBlock *)tier_dup_mem(src->block, (size_t)src->nb * sizeof *src->block);
+      dst->bcap = src->nb;
+      ok &= dst->block != NULL;
+    }
+  }
+  if (ok && src->nswitches) {
+    if (!src->switches) ok = 0;
+    else {
+      dst->switches = (AirSwitch *)tier_dup_mem(src->switches, (size_t)src->nswitches * sizeof *src->switches);
+      dst->switchcap = src->nswitches;
+      ok &= dst->switches != NULL;
+    }
+  }
+  if (ok && src->nswitch_cases) {
+    if (!src->switch_cases) ok = 0;
+    else {
+      dst->switch_cases = (AirSwitchCase *)tier_dup_mem(src->switch_cases, (size_t)src->nswitch_cases * sizeof *src->switch_cases);
+      dst->switch_casecap = src->nswitch_cases;
+      ok &= dst->switch_cases != NULL;
+    }
+  }
+  if (ok && src->nvars) {
+    if (!src->vars) ok = 0;
+    else {
+      dst->vars = (AirVar *)tier_dup_mem(src->vars, (size_t)src->nvars * sizeof *src->vars);
+      dst->varcap = src->nvars;
+      ok &= dst->vars != NULL;
+    }
+  }
+  if (ok && src->ncalls) {
+    if (!src->calls) ok = 0;
+    else {
+      dst->calls = (AirCall *)tier_dup_mem(src->calls, (size_t)src->ncalls * sizeof *src->calls);
+      dst->callcap = src->ncalls;
+      ok &= dst->calls != NULL;
+    }
+  }
+  if (ok && src->ncall_args) {
+    if (!src->call_args) ok = 0;
+    else {
+      dst->call_args = (AirCallArg *)tier_dup_mem(src->call_args, (size_t)src->ncall_args * sizeof *src->call_args);
+      dst->call_argcap = src->ncall_args;
+      ok &= dst->call_args != NULL;
+    }
+  }
+  if (ok && src->nasms) {
+    if (!src->asms) ok = 0;
+    else {
+      dst->asms = (AirRawAsm *)tier_dup_mem(src->asms, (size_t)src->nasms * sizeof *src->asms);
+      dst->asmcap = src->nasms;
+      if (!dst->asms) {
+        ok = 0;
+      } else {
+        /* Clear bytes first so partial-OOM cleanup via air_function_free never
+         * frees caller-owned pointers. */
+        for (unsigned i = 0; i < src->nasms; i++) dst->asms[i].bytes = NULL;
+        for (unsigned i = 0; i < src->nasms; i++) {
+          if (src->asms[i].len) {
+            if (!src->asms[i].bytes) { ok = 0; break; }
+            uint8_t *copy = (uint8_t *)tier_dup_mem(src->asms[i].bytes, src->asms[i].len);
+            if (!copy) { ok = 0; break; }
+            dst->asms[i].bytes = copy;
+          }
+        }
+      }
+    }
+  }
+  if (ok && src->argc) {
+    if (src->param_f64) {
+      dst->param_f64 = (uint8_t *)tier_dup_mem(src->param_f64, src->argc);
+      dst->param_cap = src->argc;
+      ok &= dst->param_f64 != NULL;
+    }
+    if (ok && src->param_stack) {
+      dst->param_stack = (const AirStackArg *)tier_dup_mem(src->param_stack, (size_t)src->argc * sizeof *src->param_stack);
+      ok &= dst->param_stack != NULL;
+    }
+  }
+  if (!ok) air_function_free(dst);
+  return ok;
+}
+
+/* ---- Structured multi-arch stub, countdown prefix, and slowpath emission ---- */
+
+/* Emit the immutable entry trampoline (at offset 0 of Tier 0).
+ * Why: Callers hold a stable function pointer to offset 0. Loading te->target
+ * through a non-argument scratch register and tail-jumping preserves every
+ * incoming ABI argument register, stack argument, and return address without
+ * ever modifying RX code pages. */
+static int tier_emit_stub_x64(uint8_t *dst, size_t max_len, AirTierEntry *te) {
+  X64Stream s = {.bytes = dst, .cap = (unsigned)max_len};
+  /* r11 is caller-saved and never an argument register in SysV or Win64. */
+  x64_imm(&s, 11, (uint64_t)(uintptr_t)&te->target);
+  x64_jmp_mem(&s, 11, 0);
+  if (s.failed || s.len > max_len) return 0;
+  while (s.len < max_len) x64_nop(&s);
+  return !s.failed;
+}
+
+static int tier_emit_stub_risc(uint8_t *dst, size_t max_len, int rv, AirTierEntry *te) {
+  AirRiscCode s = {.bytes = dst, .cap = (unsigned)max_len, .rv = rv};
+  /* AArch64: x16 (IP0) is the AAPCS64 intra-procedure scratch register, leaving
+   * x0..x8 and callee-saved/fixed x28 untouched.
+   * RV64: t0 (x5) is volatile scratch outside a0..a7. */
+  unsigned scratch = rv ? 5u : 16u;
+  unsigned tmp = rv ? 6u : 17u;
+  risc_imm(&s, scratch, (uint64_t)(uintptr_t)&te->target);
+  risc_mem(&s, 1, scratch, scratch, 0, 8, 0, 0, tmp);
+  risc_indirect(&s, scratch, 0);
+  if (s.failed || s.len > max_len) return 0;
+  while (s.len < max_len) risc_nop(&s);
+  return !s.failed;
+}
+
+static int tier_emit_stub_s390x(uint8_t *dst, size_t max_len, AirTierEntry *te) {
+  AirS390xCode s = {.bytes = dst, .cap = (unsigned)max_len};
+  /* %r1 is volatile scratch outside %r2..%r6 argument registers and %r14/%r15.
+   * Unlike %r0, %r1 is valid as a base register in RXY instructions. */
+  s390x_imm(&s, 1, (uint64_t)(uintptr_t)&te->target);
+  s390x_mem(&s, 1, 1, 1, 0, 8, 0, 0, 0);
+  s390x_rr(&s, 0x07u, 15, 1); /* br %r1 */
+  if (s.failed || s.len > max_len) return 0;
+  while (s.len < max_len) s390x_nop(&s);
+  return !s.failed;
+}
+
+/* Emit the hot-path countdown prefix immediately preceding Tier-0 or Tier-1 code.
+ * Why: Decrements *counter_ptr in a non-argument scratch register and branches
+ * to slow_off once it reaches <= 0. On RISC/s390x, the store is skipped once
+ * negative so heavy concurrent callers during compilation cannot underflow the
+ * 32-bit counter back to positive, and the final slowpath jump uses a full-range
+ * PC-relative branch (+-128 MiB ARM64 / +-2 GiB RV64 / +-4 GiB s390x) so large
+ * functions never overflow a short conditional displacement. */
+static int tier_emit_prefix_x64(uint8_t *dst, size_t prefix_off, size_t max_len,
+                                size_t slow_off, int32_t *counter_ptr) {
+  X64Stream s = {.bytes = dst + prefix_off, .cap = (unsigned)max_len};
+  /* Clamp negative values just like the RISC/s390x prefixes: if the counter is
+   * already <= 0, skip the decrement so concurrent callers while compiling
+   * cannot wrap INT32_MIN back to positive. */
+  x64_imm(&s, 11, (uint64_t)(uintptr_t)counter_ptr);
+  x64_alu_mem_imm32(&s, 7 /* cmp */, 11, 0, 0, 4);
+  unsigned jle_pre = x64_jcc_rel32(&s, 0xe /* jle */);
+  x64_alu_mem_imm32(&s, 5 /* sub */, 11, 0, 1, 4);
+  unsigned jle_post = x64_jcc_rel32(&s, 0xe /* jle */);
+  if (s.failed || s.len > max_len) return 0;
+  int64_t d1 = (int64_t)slow_off - (int64_t)(prefix_off + jle_pre + 4);
+  int64_t d2 = (int64_t)slow_off - (int64_t)(prefix_off + jle_post + 4);
+  if (d1 < INT32_MIN || d1 > INT32_MAX || d2 < INT32_MIN || d2 > INT32_MAX)
+    return 0;
+  tier_write_le32(dst + prefix_off + jle_pre, (int32_t)d1);
+  tier_write_le32(dst + prefix_off + jle_post, (int32_t)d2);
+  while (s.len < max_len) x64_nop(&s);
+  return !s.failed;
+}
+
+static int tier_emit_prefix_risc(uint8_t *dst, size_t prefix_off, size_t max_len,
+                                 size_t slow_off, int rv, int32_t *counter_ptr) {
+  AirRiscCode s = {.bytes = dst + prefix_off, .cap = (unsigned)max_len, .rv = rv};
+  if (!rv) {
+    /* x16 = &counter; ldr w17, [x16]; subs w17, w17, #1;
+     * b.lt +12 (skip str+b.gt -> b slow_off); str w17, [x16]; b.gt +8; b slow_off. */
+    risc_imm(&s, 16, (uint64_t)(uintptr_t)counter_ptr);
+    risc_mem(&s, 1, 17, 16, 0, 4, 0, 0, 17);
+    arm_subs32_imm12(&s, 17, 17, 1);
+    arm_b_cond(&s, 11 /* LT */, 12);
+    risc_mem(&s, 0, 17, 16, 0, 4, 0, 0, 17);
+    arm_b_cond(&s, 12 /* GT */, 8);
+    unsigned br_site = s.len;
+    risc_relative(&s, 16, 1);
+    if (s.failed || s.len > max_len) return 0;
+    if (!risc_patch_relative(dst + prefix_off + br_site, 0,
+                             (int64_t)slow_off - (int64_t)(prefix_off + br_site)))
+      return 0;
+  } else {
+    /* t0(5) = &counter; lw t1(6), 0(t0); addi t1, t1, -1;
+     * blt t1, zero, +12 (skip sw+blt -> auipc+jr slow_off); sw t1, 0(t0);
+     * blt zero, t1, +12 (skip 8-byte auipc+jalr); auipc+jalr slow_off. */
+    risc_imm(&s, 5, (uint64_t)(uintptr_t)counter_ptr);
+    risc_mem(&s, 1, 6, 5, 0, 4, 0, 1, 6);
+    risc_word(&s, rv_i(0x13, 6, 6, -1));
+    risc_word(&s, rv_branch_cmp(4 /* blt */, 6, 0, 12));
+    risc_mem(&s, 0, 6, 5, 0, 4, 0, 0, 6);
+    risc_word(&s, rv_branch_cmp(4 /* blt */, 0, 6, 12));
+    unsigned br_site = s.len;
+    risc_relative(&s, 5, 1);
+    if (s.failed || s.len > max_len) return 0;
+    if (!risc_patch_relative(dst + prefix_off + br_site, 1,
+                             (int64_t)slow_off - (int64_t)(prefix_off + br_site)))
+      return 0;
+  }
+  while (s.len < max_len) risc_nop(&s);
+  return !s.failed;
+}
+
+static int tier_emit_prefix_s390x(uint8_t *dst, size_t prefix_off, size_t max_len,
+                                  size_t slow_off, int32_t *counter_ptr) {
+  AirS390xCode s = {.bytes = dst + prefix_off, .cap = (unsigned)max_len};
+  /* %r1 = &counter; lgf %r0, 0(%r1); aghi %r0, -1 (sets CC);
+   * brc 4, 7 (+14 bytes past sty+brc -> brcl slow_off); sty %r0, 0(%r1);
+   * brc 2, 5 (+10 bytes past brcl -> body); brcl 15, slow_off.
+   * Note sty and brc preserve CC set by aghi. */
+  s390x_imm(&s, 1, (uint64_t)(uintptr_t)counter_ptr);
+  s390x_mem(&s, 1, 0, 1, 0, 4, 0, 1, 1);
+  s390x_ri(&s, 0xa7u, 0, 0xbu, -1);
+  s390x_brc(&s, 4u, 7);
+  s390x_mem(&s, 0, 0, 1, 0, 4, 0, 0, 1);
+  s390x_brc(&s, 2u, 5);
+  unsigned br_site = s.len;
+  s390x_brcl(&s, 15u, 0);
+  if (s.failed || s.len > max_len) return 0;
+  if (!s390x_patch_relative(dst + prefix_off + br_site,
+                            (int64_t)slow_off - (int64_t)(prefix_off + br_site)))
+    return 0;
+  while (s.len < max_len) s390x_nop(&s);
+  return !s.failed;
+}
+
+/* Emit the out-of-line ABI-preserving promotion slowpath.
+ * Why: The slowpath executes only when the countdown triggers, saves every ABI
+ * argument register (GPR + FP/SIMD, plus SysV AL/AX vararg count and ARM64 x8
+ * indirect result register), guarantees 16-byte stack alignment + ABI-required
+ * frame/shadow/save areas across the C helper call, restores all argument and
+ * frame state verbatim, and tail-jumps directly to the compiled target body
+ * returned by helper(te) so incoming stack arguments remain at their original
+ * caller offsets. */
+static size_t tier_emit_slowpath(AirTarget target, uint8_t *dst, size_t cap,
+                                 AirTierEntry *te, AirTierHelperFn helper) {
+  switch (target) {
+  case AIR_TARGET_X64_SYSV: {
+    static const unsigned gprs[7] = {7, 6, 2, 1, 8, 9, 0}; /* rdi,rsi,rdx,rcx,r8,r9,rax */
+    X64Stream s = {.bytes = dst, .cap = (unsigned)cap};
+    x64_push(&s, 5);                      /* push rbp */
+    x64_mov(&s, 5, 4);                    /* mov rbp, rsp */
+    x64_alu_imm32(&s, 4 /* and */, 4, -16);
+    /* 128B (xmm0..7) + 56B (7 GPRs) = 184B -> 192B keeps rsp 16-byte aligned. */
+    x64_alu_imm32(&s, 5 /* sub */, 4, 192);
+    for (unsigned r = 0; r < 8; r++)
+      x64_movups_ldst(&s, r, 4, (int32_t)(r * 16u), 1);
+    for (unsigned i = 0; i < 7; i++)
+      x64_store_mem(&s, 4, (int32_t)(128u + i * 8u), gprs[i], 8);
+    x64_imm(&s, 7 /* rdi */, (uint64_t)(uintptr_t)te);
+    x64_imm(&s, 0 /* rax */, (uint64_t)(uintptr_t)helper);
+    x64_call_reg(&s, 0);
+    x64_mov(&s, 11 /* r11 */, 0 /* rax */);
+    for (unsigned i = 0; i < 7; i++)
+      x64_load_mem(&s, gprs[i], 4, (int32_t)(128u + i * 8u), 8, 0);
+    for (unsigned r = 0; r < 8; r++)
+      x64_movups_ldst(&s, r, 4, (int32_t)(r * 16u), 0);
+    x64_mov(&s, 4, 5);
+    x64_pop(&s, 5);
+    x64_jmp_reg(&s, 11);
+    return s.failed ? 0 : s.len;
+  }
+  case AIR_TARGET_X64_WIN64: {
+    static const unsigned gprs[5] = {1, 2, 8, 9, 0}; /* rcx,rdx,r8,r9,rax */
+    X64Stream s = {.bytes = dst, .cap = (unsigned)cap};
+    x64_push(&s, 5);
+    x64_mov(&s, 5, 4);
+    x64_alu_imm32(&s, 4 /* and */, 4, -16);
+    /* Reserve [rsp+0..31] as Win64 home/shadow space required by helper(te);
+     * xmm0..3 sit at [rsp+32..80], and 5 GPRs sit at [rsp+96..128] -> 160B. */
+    x64_alu_imm32(&s, 5 /* sub */, 4, 160);
+    for (unsigned r = 0; r < 4; r++)
+      x64_movups_ldst(&s, r, 4, (int32_t)(32u + r * 16u), 1);
+    for (unsigned i = 0; i < 5; i++)
+      x64_store_mem(&s, 4, (int32_t)(96u + i * 8u), gprs[i], 8);
+    x64_imm(&s, 1 /* rcx */, (uint64_t)(uintptr_t)te);
+    x64_imm(&s, 0 /* rax */, (uint64_t)(uintptr_t)helper);
+    x64_call_reg(&s, 0);
+    x64_mov(&s, 11 /* r11 */, 0 /* rax */);
+    for (unsigned i = 0; i < 5; i++)
+      x64_load_mem(&s, gprs[i], 4, (int32_t)(96u + i * 8u), 8, 0);
+    for (unsigned r = 0; r < 4; r++)
+      x64_movups_ldst(&s, r, 4, (int32_t)(32u + r * 16u), 0);
+    x64_mov(&s, 4, 5);
+    x64_pop(&s, 5);
+    x64_jmp_reg(&s, 11);
+    return s.failed ? 0 : s.len;
+  }
+  case AIR_TARGET_AARCH64: {
+    AirRiscCode s = {.bytes = dst, .cap = (unsigned)cap, .rv = 0};
+    /* 16B (x29,x30) + 72B (x0..x8) + 8B pad + 128B (q0..q7) = 224B (16B aligned).
+     * Callee-saved x19..x28 (including fixed x28) are preserved by C helper. */
+    risc_addr(&s, 31, 31, -224, 16);
+    arm_stp_ldp(&s, 0, 29, 30, 31, 0);
+    /* Use ADD x29, sp, #0 (not ORR) because register 31 encodes XZR in ORR. */
+    risc_addr(&s, 29, 31, 0, 16);
+    for (unsigned r = 0; r < 9; r++)
+      risc_mem(&s, 0, r, 31, (int64_t)(16u + r * 8u), 8, 0, 0, 16);
+    for (unsigned r = 0; r < 8; r++)
+      arm_qreg_mem(&s, 0, r, 31, (int64_t)(96u + r * 16u));
+    risc_imm(&s, 0, (uint64_t)(uintptr_t)te);
+    risc_imm(&s, 16, (uint64_t)(uintptr_t)helper);
+    risc_indirect(&s, 16, 1); /* blr x16 */
+    risc_mov(&s, 16, 0);      /* x16 = returned target */
+    for (unsigned r = 0; r < 8; r++)
+      arm_qreg_mem(&s, 1, r, 31, (int64_t)(96u + r * 16u));
+    for (unsigned r = 0; r < 9; r++)
+      risc_mem(&s, 1, r, 31, (int64_t)(16u + r * 8u), 8, 0, 0, 17);
+    arm_stp_ldp(&s, 1, 29, 30, 31, 0);
+    risc_addr(&s, 31, 31, 224, 17);
+    risc_indirect(&s, 16, 0); /* br x16 */
+    return s.failed ? 0 : s.len;
+  }
+  case AIR_TARGET_RV64: {
+    AirRiscCode s = {.bytes = dst, .cap = (unsigned)cap, .rv = 1};
+    /* 16B (ra,s0) + 64B (a0..a7) + 64B (fa0..fa7) = 144B (16B aligned). */
+    risc_addr(&s, 2, 2, -144, 5);
+    risc_mem(&s, 0, 1, 2, 0, 8, 0, 0, 5);
+    risc_mem(&s, 0, 8, 2, 8, 8, 0, 0, 5);
+    risc_addr(&s, 8, 2, 144, 5);
+    for (unsigned r = 0; r < 8; r++)
+      risc_mem(&s, 0, 10u + r, 2, (int64_t)(16u + r * 8u), 8, 0, 0, 5);
+    for (unsigned r = 0; r < 8; r++)
+      risc_mem(&s, 0, 10u + r, 2, (int64_t)(80u + r * 8u), 8, 1, 0, 5);
+    risc_imm(&s, 10, (uint64_t)(uintptr_t)te);
+    risc_imm(&s, 5, (uint64_t)(uintptr_t)helper);
+    risc_indirect(&s, 5, 1); /* jalr ra, 0(t0) */
+    risc_mov(&s, 5, 10);     /* t0 = returned target */
+    for (unsigned r = 0; r < 8; r++)
+      risc_mem(&s, 1, 10u + r, 2, (int64_t)(80u + r * 8u), 8, 1, 0, 6);
+    for (unsigned r = 0; r < 8; r++)
+      risc_mem(&s, 1, 10u + r, 2, (int64_t)(16u + r * 8u), 8, 0, 0, 6);
+    risc_mem(&s, 1, 1, 2, 0, 8, 0, 0, 6);
+    risc_mem(&s, 1, 8, 2, 8, 8, 0, 0, 6);
+    risc_addr(&s, 2, 2, 144, 6);
+    risc_indirect(&s, 5, 0); /* jr t0 */
+    return s.failed ? 0 : s.len;
+  }
+  case AIR_TARGET_S390X: {
+    AirS390xCode s = {.bytes = dst, .cap = (unsigned)cap};
+    /* Linux-on-Z ELF ABI: save caller-preserved r6..r15 in caller's 160-byte
+     * save area (48..120, which also preserves incoming 5th int arg r6 and r14/r15),
+     * allocate 224B frame (160B outgoing save area + 32B r2..r5 + 32B f0/f2/f4/f6)
+     * with backchain [r15+0] = caller_sp, call helper(te), restore FP + r2..r5,
+     * atomically restore r6..r15 from caller's save area, and tail-jump via br r1. */
+    s390x_rsy(&s, 0xebu, 0x24u, 6, 15, 15, 48); /* stmg r6,r15,48(r15) */
+    s390x_mov(&s, 0, 15);
+    s390x_addr(&s, 15, 15, -224, 1);
+    s390x_mem(&s, 0, 0, 15, 0, 8, 0, 0, 1);
+    s390x_rsy(&s, 0xebu, 0x24u, 2, 5, 15, 160); /* stmg r2,r5,160(r15) */
+    for (unsigned i = 0; i < 4; i++)
+      s390x_mem(&s, 0, i * 2u, 15, (int64_t)(192u + i * 8u), 8, 1, 0, 1);
+    s390x_imm(&s, 2, (uint64_t)(uintptr_t)te);
+    s390x_imm(&s, 1, (uint64_t)(uintptr_t)helper);
+    s390x_rr(&s, 0x0du, 14, 1); /* basr r14, r1 */
+    s390x_mov(&s, 1, 2);        /* r1 = returned target */
+    for (unsigned i = 0; i < 4; i++)
+      s390x_mem(&s, 1, i * 2u, 15, (int64_t)(192u + i * 8u), 8, 1, 0, 0);
+    s390x_rsy(&s, 0xebu, 0x04u, 2, 5, 15, 160);       /* lmg r2,r5,160(r15) */
+    s390x_rsy(&s, 0xebu, 0x04u, 6, 15, 15, 224 + 48);  /* lmg r6,r15,272(r15) */
+    s390x_rr(&s, 0x07u, 15, 1);                        /* br r1 */
+    return s.failed ? 0 : s.len;
+  }
+  default:
+    return 0;
+  }
+}
+
+static int tier_codegen(AirTarget target, AirFunction *f, AirAllocation *alloc,
+                        AirMachineCode *code, AirRelocs *relocs, AirCompileError *error) {
+  switch (target) {
+  case AIR_TARGET_X64_SYSV:
+    return air_codegen_x64_sysv(f, alloc, code, relocs, error);
+  case AIR_TARGET_X64_WIN64:
+    return air_codegen_x64_win64(f, alloc, code, relocs, error);
+  case AIR_TARGET_AARCH64:
+    return air_codegen_risc(0, f, alloc, code, relocs, error);
+  case AIR_TARGET_RV64:
+    return air_codegen_risc(1, f, alloc, code, relocs, error);
+  case AIR_TARGET_S390X:
+    return air_codegen_s390x(f, alloc, code, relocs, error);
+  default:
+    return air_compile_fail(error, "unsupported tiering target", 0);
+  }
+}
+
+static int tier_patch_internal_reloc(AirTarget target, uint8_t *base_rw,
+                                     size_t code_off, size_t data_off,
+                                     const AirReloc *r, const AirTierDataBlob *blobs,
+                                     size_t nblobs) {
+  /* Raw inline-asm relocations and explicit short-symbol relocations do not
+   * index the data blob table and are delegated to host->patch_relocs. */
+  if (r->kind == AIR_RELOC_RAW || r->kind == AIR_RELOC_X64_SHORT_CALL ||
+      r->kind == AIR_RELOC_X64_SHORT_ADDR)
+    return 0;
+
+  if (r->id >= nblobs) return -1;
+  const AirTierDataBlob *b = &blobs[r->id];
+  /* Pure external/veneer targets (len == 0 && bytes == NULL) belong to host->patch_relocs. */
+  if (!b->bytes && !b->len)
+    return 0;
+
+  size_t site = code_off + r->site;
+  int64_t tgt = (int64_t)data_off + (int64_t)b->off + r->addend;
+  switch (target) {
+  case AIR_TARGET_X64_SYSV:
+  case AIR_TARGET_X64_WIN64: {
+    if (r->kind != AIR_RELOC_X64_DATA) return 0;
+    int64_t disp = tgt - ((int64_t)site + 4);
+    if (disp < INT32_MIN || disp > INT32_MAX) return -1;
+    tier_write_le32(base_rw + site, (int32_t)disp);
+    return 1;
+  }
+  case AIR_TARGET_AARCH64:
+  case AIR_TARGET_RV64: {
+    int rv = (target == AIR_TARGET_RV64);
+    if (r->kind != (rv ? AIR_RELOC_RV64_REL : AIR_RELOC_AARCH64_REL)) return 0;
+    if (!risc_patch_relative(base_rw + site, rv, tgt - (int64_t)site)) return -1;
+    return 1;
+  }
+  case AIR_TARGET_S390X: {
+    if (r->kind != AIR_RELOC_S390X_REL) return 0;
+    if (!s390x_patch_relative(base_rw + site, tgt - (int64_t)site)) return -1;
+    return 1;
+  }
+  default:
+    return -1;
+  }
+}
+
+/* Lay out stub/prefix/body/slowpath/veneers/data, allocate W^X code memory via
+ * host->alloc_code, patch internal + external relocations (with veneer retry),
+ * and flush before publication. */
+static void *tier_publish(AirTierEntry *te, const AirMachineCode *code,
+                          const AirRelocs *relocs, int with_stub,
+                          int32_t *counter_ptr, AirTierHelperFn helper,
+                          int slot_idx, void **raw_body_out, size_t *total_out,
+                          AirCompileError *error) {
+  AirTierArchSizes sz = tier_arch_sizes(te->target_arch);
+  size_t stub_bytes = with_stub ? sz.stub_bytes : 0;
+  size_t prefix_bytes = counter_ptr ? sz.prefix_bytes : 0;
+  size_t prefix_off = stub_bytes;
+  size_t code_off = stub_bytes + prefix_bytes;
+
+  uint8_t slow_buf[512];
+  size_t slow_off = 0, slow_len = 0;
+  if (counter_ptr) {
+    slow_off = tier_align_up(code_off + code->size, 16);
+    slow_len = tier_emit_slowpath(te->target_arch, slow_buf, sizeof slow_buf, te, helper);
+    if (!slow_len) {
+      air_compile_fail(error, "failed to emit tier slowpath", 0);
+      return NULL;
+    }
+  }
+
+  AirTierDataBlob *work_blobs = NULL;
+  if (te->nblobs) {
+    work_blobs = (AirTierDataBlob *)tier_dup_mem(te->blobs, te->nblobs * sizeof *work_blobs);
+    if (!work_blobs) {
+      air_compile_fail(error, "out of memory for tier data blobs", 0);
+      return NULL;
+    }
+  }
+
+  size_t cur = 0;
+  size_t max_align = 16u;
+  for (size_t i = 0; i < te->nblobs; i++) {
+    if (!work_blobs[i].len && !work_blobs[i].bytes) {
+      work_blobs[i].off = 0;
+      continue;
+    }
+    size_t align = work_blobs[i].align ? work_blobs[i].align : 8u;
+    if (te->target_arch == AIR_TARGET_S390X && align < 2u) align = 2u;
+    /* Normalize non-power-of-two alignments to a power of two for bitwise align. */
+    if (align & (align - 1u)) {
+      size_t p = 1u;
+      while (p < align && p <= (SIZE_MAX >> 1)) p <<= 1;
+      align = p;
+    }
+    if (align > max_align) max_align = align;
+    cur = tier_align_up(cur, align);
+    work_blobs[i].off = cur;
+    cur += work_blobs[i].len;
+  }
+  size_t data_total = tier_align_up(cur, 16);
+  size_t veneer_off = counter_ptr ? tier_align_up(slow_off + slow_len, 16)
+                                  : tier_align_up(code_off + code->size, 16);
+  size_t data_off = tier_align_up(veneer_off, max_align);
+
+  void *handle = NULL;
+  uint8_t *base_rw = NULL;
+  void *exec = NULL;
+  size_t total = 0;
+
+  for (int attempt = 0; attempt < 2; attempt++) {
+    total = data_off + data_total;
+    if (!total) total = 16;
+    handle = te->host.alloc_code(te->host.ctx, total, max_align, &base_rw, &exec);
+    if (!handle || !base_rw || !exec) {
+      if (handle) te->host.free_code(te->host.ctx, handle);
+      free(work_blobs);
+      air_compile_fail(error, "host code allocation failed", 0);
+      return NULL;
+    }
+
+    memset(base_rw, 0, total);
+    if (with_stub) {
+      int ok_stub = 0;
+      if (te->target_arch == AIR_TARGET_X64_SYSV || te->target_arch == AIR_TARGET_X64_WIN64)
+        ok_stub = tier_emit_stub_x64(base_rw, stub_bytes, te);
+      else if (te->target_arch == AIR_TARGET_AARCH64 || te->target_arch == AIR_TARGET_RV64)
+        ok_stub = tier_emit_stub_risc(base_rw, stub_bytes, te->target_arch == AIR_TARGET_RV64, te);
+      else if (te->target_arch == AIR_TARGET_S390X)
+        ok_stub = tier_emit_stub_s390x(base_rw, stub_bytes, te);
+      if (!ok_stub) {
+        te->host.free_code(te->host.ctx, handle);
+        free(work_blobs);
+        air_compile_fail(error, "failed to emit tier entry stub", 0);
+        return NULL;
+      }
+    }
+
+    if (counter_ptr) {
+      int ok_pfx = 0;
+      if (te->target_arch == AIR_TARGET_X64_SYSV || te->target_arch == AIR_TARGET_X64_WIN64)
+        ok_pfx = tier_emit_prefix_x64(base_rw, prefix_off, prefix_bytes, slow_off, counter_ptr);
+      else if (te->target_arch == AIR_TARGET_AARCH64 || te->target_arch == AIR_TARGET_RV64)
+        ok_pfx = tier_emit_prefix_risc(base_rw, prefix_off, prefix_bytes, slow_off,
+                                       te->target_arch == AIR_TARGET_RV64, counter_ptr);
+      else if (te->target_arch == AIR_TARGET_S390X)
+        ok_pfx = tier_emit_prefix_s390x(base_rw, prefix_off, prefix_bytes, slow_off, counter_ptr);
+      if (!ok_pfx) {
+        te->host.free_code(te->host.ctx, handle);
+        free(work_blobs);
+        air_compile_fail(error, "failed to emit tier countdown prefix", 0);
+        return NULL;
+      }
+    }
+
+    if (code->size) memcpy(base_rw + code_off, code->bytes, code->size);
+    if (slow_len) memcpy(base_rw + slow_off, slow_buf, slow_len);
+
+    uint8_t *data_blob = base_rw + data_off;
+    for (size_t i = 0; i < te->nblobs; i++) {
+      if (work_blobs[i].bytes && work_blobs[i].len)
+        memcpy(data_blob + work_blobs[i].off, work_blobs[i].bytes, work_blobs[i].len);
+    }
+
+    int unhandled_external = 0;
+    for (size_t i = 0; i < relocs->count; i++) {
+      int st = tier_patch_internal_reloc(te->target_arch, base_rw, code_off, data_off,
+                                         &relocs->items[i], work_blobs, te->nblobs);
+      if (st < 0) {
+        te->host.free_code(te->host.ctx, handle);
+        free(work_blobs);
+        air_compile_fail(error, "tier internal relocation overflow", 0);
+        return NULL;
+      }
+      if (st == 0) unhandled_external = 1;
+    }
+
+    if (te->host.patch_relocs) {
+      size_t extra_veneer = 0;
+      int need_retry = 0;
+      int ok_rel = te->host.patch_relocs(te->host.ctx, base_rw, exec,
+                                         code_off, veneer_off, data_off,
+                                         relocs->items, relocs->count,
+                                         work_blobs, te->nblobs,
+                                         &extra_veneer, &need_retry);
+      if (!ok_rel) {
+        te->host.free_code(te->host.ctx, handle);
+        if (need_retry && attempt == 0 && extra_veneer > 0) {
+          data_off = tier_align_up(veneer_off + extra_veneer, max_align);
+          continue;
+        }
+        free(work_blobs);
+        air_compile_fail(error, "host relocation patching failed", 0);
+        return NULL;
+      }
+    } else if (unhandled_external) {
+      te->host.free_code(te->host.ctx, handle);
+      free(work_blobs);
+      air_compile_fail(error, "unhandled external relocation with NULL patch_relocs", 0);
+      return NULL;
+    }
+
+    if (te->host.flush_code)
+      te->host.flush_code(te->host.ctx, base_rw, exec, total);
+    break;
+  }
+
+  free(work_blobs);
+  te->handles[slot_idx] = handle;
+  if (raw_body_out) *raw_body_out = (uint8_t *)exec + code_off;
+  if (total_out) *total_out = total;
+  return with_stub ? (uint8_t *)exec + prefix_off : exec;
+}
+
+static void tier_release_snapshot(AirTierEntry *te) {
+  air_function_free(&te->f);
+  if (te->blob_owned) {
+    for (size_t i = 0; i < te->nblobs; i++)
+      free(te->blob_owned[i]);
+    free(te->blob_owned);
+    te->blob_owned = NULL;
+  }
+  free(te->blobs);
+  te->blobs = NULL;
+  te->nblobs = 0;
+}
+
+static int tier_legalize_if_needed(AirTarget target, AirFunction *f,
+                                   AirFunction *legalized_out, int *used_legalized) {
+  *used_legalized = 0;
+  if (!air_needs_integer_lowering(f)) return 1;
+  if (air_lower_integer_copy(target, f, legalized_out)) {
+    *used_legalized = 1;
+    return 1;
+  }
+  air_free_integer_copy(legalized_out);
+  return !air_has_narrow_integers(f);
+}
+
+static AirSchedMode tier_resolve_sched_mode(int cfg_mode, AirSchedMode def_mode) {
+  if (cfg_mode == 0) return def_mode;
+  if (cfg_mode < 0) return AIR_SCHED_MODE_OFF;
+  if (cfg_mode <= AIR_SCHED_MODE_EGRAPH) return (AirSchedMode)cfg_mode;
+  return def_mode;
+}
+
+static void tier_publish_target(AirTierEntry *te, void *final_target, uint8_t new_state) {
+  /* Publish target before state with release semantics so any caller observing
+   * the new state or target sees a completely initialized and flushed code page. */
+  __atomic_store_n(&te->target, final_target, __ATOMIC_RELEASE);
+  __atomic_store_n(&te->state, (int32_t)new_state, __ATOMIC_RELEASE);
+  if (te->direct_patch && te->dispatch_slot)
+    __atomic_store_n(te->dispatch_slot, final_target, __ATOMIC_RELEASE);
+}
+
+static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
+  int expected = from_t0 ? AIR_TIER_STATE_T0 : AIR_TIER_STATE_T1;
+  if (!__atomic_compare_exchange_n(&te->state, &expected, AIR_TIER_STATE_COMPILING_T2,
+                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    if (expected == AIR_TIER_STATE_T2)
+      return __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
+    void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
+    return t1 ? t1 : te->tier0_code;
+  }
+
+  AirFunction *f = &te->f;
+  AirFunction legalized = {0};
+  int used_legalized = 0;
+  AirAllocation alloc = {0};
+  AirMachineCode code = {0};
+  AirRelocs relocs = {0};
+  AirTierPromoteStats stats = {0};
+  AirPgoHints live_hints = {0};
+  uint32_t *static_pgo_counts = NULL;
+  int have_real_pgo = 0;
+  int ok = 1;
+
+  /* Derive real measured PGO hints before inline_fn / optimization passes so
+   * PGO-gated inlining (air_inline_pgo_budget), frame promotion, regalloc,
+   * and e-graph scheduling all observe real block_counts and branch_prob. */
+  uint64_t *live_ctrs = __atomic_load_n(&te->pgo_counters, __ATOMIC_ACQUIRE);
+  if (live_ctrs && te->pgo_nblocks == f->nb && f->nb > 0) {
+    uint64_t *snap = (uint64_t *)malloc((size_t)f->nb * sizeof *snap);
+    if (snap) {
+      int has_nonzero = 0;
+      for (unsigned k = 0; k < f->nb; k++) {
+        /* Relaxed atomic load avoids C load tearing if a lagging Tier-1
+         * thread is still executing counter stores concurrently. */
+        snap[k] = __atomic_load_n(&live_ctrs[k], __ATOMIC_RELAXED);
+        if (snap[k] > 0) has_nonzero = 1;
+      }
+      if (has_nonzero) {
+        if (te->pgo_profile && te->name && *te->name) {
+          uint64_t cfg_hash = air_pgo_fn_fingerprint(
+              f, te->name, air_pgo_profile_get_build_id(te->pgo_profile));
+          (void)air_pgo_profile_add_ex(te->pgo_profile, te->name, cfg_hash,
+                                       snap, f->nb, NULL);
+          if (air_pgo_attach(f, te->pgo_profile, te->name, &live_hints)) {
+            have_real_pgo = 1;
+            stats.pgo_source = AIR_TIER_PGO_LIVE;
+          }
+        }
+        if (!have_real_pgo && air_pgo_derive_hints(f, snap, f->nb, &live_hints)) {
+          f->block_counts = live_hints.block_counts;
+          f->branch_prob = live_hints.branch_prob;
+          have_real_pgo = 1;
+          stats.pgo_source = AIR_TIER_PGO_LIVE;
+        }
+      }
+      free(snap);
+    }
+  }
+  if (!have_real_pgo && te->pgo_profile && te->name && *te->name) {
+    if (air_pgo_attach(f, te->pgo_profile, te->name, &live_hints)) {
+      int any_nz = 0;
+      for (unsigned k = 0; k < live_hints.nb; k++) {
+        if (live_hints.block_counts[k] > 0) { any_nz = 1; break; }
+      }
+      if (any_nz) {
+        have_real_pgo = 1;
+        stats.pgo_source = AIR_TIER_PGO_PROFILE;
+      } else {
+        air_pgo_hints_free(&live_hints);
+        f->block_counts = NULL;
+        f->branch_prob = NULL;
+      }
+    }
+  }
+
+  if (te->host.inline_fn && f->ncalls) {
+    stats.inlined_calls = te->host.inline_fn(te->host.ctx, f);
+    if (have_real_pgo && f->nb != live_hints.nb) {
+      /* inline_fn altered basic-block count, invalidating 1-to-1 block indices
+       * in live_hints; drop real PGO hints so downstream passes never read past
+       * live_hints.nb and static_pgo_counts sizes to post-inline opt_f->nb. */
+      f->block_counts = NULL;
+      f->branch_prob = NULL;
+      air_pgo_hints_free(&live_hints);
+      have_real_pgo = 0;
+      stats.pgo_source = AIR_TIER_PGO_STATIC;
+    }
+  }
+
+  if (!tier_legalize_if_needed(te->target_arch, f, &legalized, &used_legalized))
+    ok = 0;
+  AirFunction *opt_f = used_legalized ? &legalized : f;
+  if (ok) {
+    opt_f->use_cfg_analysis = 1;
+    ok = air_optimize_target(opt_f, &alloc, 1);
+  }
+  if (ok) {
+    stats.ssa = air_global_ssa(opt_f, &alloc);
+    if (stats.ssa.folds || stats.ssa.dead)
+      ok = air_optimize_target(opt_f, &alloc, 1);
+  }
+  if (ok) {
+    while (stats.licm_hoists < 4 && air_licm(opt_f, &alloc, 2)) {
+      stats.licm_hoists++;
+      if (!air_optimize_target(opt_f, &alloc, 1)) { ok = 0; break; }
+    }
+  }
+  /* Fall back to static backedge synthesis ONLY when neither live Tier-1
+   * counters nor an external AirPgoProfile supplied observed block counts. */
+  if (ok && !have_real_pgo && opt_f->nb > 0) {
+    static_pgo_counts = (uint32_t *)malloc(opt_f->nb * sizeof *static_pgo_counts);
+    if (static_pgo_counts) {
+      uint32_t base_cnt = air_pgo_add_sat(te->t0_calls, te->t1_calls);
+      if (base_cnt < 16u) base_cnt = 16u;
+      uint32_t loop_boost = base_cnt > (UINT32_MAX / 8u) ? UINT32_MAX : base_cnt * 8u;
+      for (unsigned k = 0; k < opt_f->nb; k++) static_pgo_counts[k] = base_cnt;
+      for (unsigned k = 0; k < opt_f->nb; k++) {
+        const AirBlock *b = &opt_f->block[k];
+        if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+          for (unsigned j = b->target; j <= k; j++)
+            static_pgo_counts[j] = air_pgo_add_sat(static_pgo_counts[j], loop_boost);
+        }
+      }
+      opt_f->block_counts = static_pgo_counts;
+    }
+  }
+  if (ok) {
+    AirSchedMode sm = tier_resolve_sched_mode(te->t2_sched_mode, AIR_SCHED_MODE_EGRAPH);
+    if (sm != AIR_SCHED_MODE_OFF)
+      ok = air_schedule(opt_f, &alloc, te->target_arch, sm, &stats.sched);
+  }
+  if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
+  if (ok) ok = tier_codegen(te->target_arch, opt_f, &alloc, &code, &relocs, NULL);
+
+  void *published = NULL;
+  if (ok && code.bytes && code.size) {
+    stats.code_bytes = code.size;
+    published = tier_publish(te, &code, &relocs, 0, NULL, NULL, 2,
+                             NULL, &stats.total_bytes, NULL);
+  }
+
+  opt_f->block_counts = NULL;
+  opt_f->branch_prob = NULL;
+  f->block_counts = NULL;
+  f->branch_prob = NULL;
+  free(static_pgo_counts);
+  air_relocs_dispose(&relocs);
+  air_machine_code_dispose(&code);
+  air_release_allocation(&alloc);
+  if (used_legalized) air_free_integer_copy(&legalized);
+  tier_release_snapshot(te);
+
+  void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
+  void *fallback = t1 ? t1 : te->tier0_code;
+  void *final_target = published ? published : fallback;
+  if (published) {
+    if (have_real_pgo) {
+      te->pgo_hints = live_hints;
+      __atomic_store_n(&te->pgo_hints_ready, 1u, __ATOMIC_RELEASE);
+    } else {
+      air_pgo_hints_free(&live_hints);
+    }
+    __atomic_store_n(&te->tier2_code, published, __ATOMIC_RELEASE);
+    __atomic_store_n(&te->active_tier, 2, __ATOMIC_RELEASE);
+  } else {
+    air_pgo_hints_free(&live_hints);
+  }
+  /* Why te->pgo_counters is NOT freed here:
+   * A concurrent thread that entered Tier 1 before te->target switched to Tier 2
+   * may still be inside the Tier-1 body executing stores to te->pgo_counters[b].
+   * Keeping te->pgo_counters alive until air_tier_entry_free(te) prevents UAF. */
+  tier_publish_target(te, final_target, AIR_TIER_STATE_T2);
+
+  if (published && te->host.on_promote)
+    te->host.on_promote(te->host.ctx, te->name ? te->name : "",
+                        from_t0 ? 0 : 1, 2, published, &stats);
+  return final_target;
+}
+
+static void *tier_promote_t2(AirTierEntry *te) {
+  return tier_promote_t2_impl(te, 0);
+}
+
+void air_tier1_body_dispose(AirTier1Body *body) {
+  air_relocs_dispose(&body->relocs);
+  air_machine_code_dispose(&body->code);
+  *body = (AirTier1Body){0};
+}
+
+int air_tier1_prepare_body(AirTarget target, int sched_mode,
+                           AirFunction *snapshot, AirTier1Body *out) {
+  AirFunction legalized = {0};
+  int used_legalized = 0;
+  AirAllocation alloc = {0};
+  AirTier1Body body = {0};
+  int ok = tier_legalize_if_needed(target, snapshot, &legalized, &used_legalized);
+  AirFunction *opt_f = used_legalized ? &legalized : snapshot;
+  if (ok) ok = air_optimize_target(opt_f, &alloc, 1);
+  if (ok) {
+    body.stats.ssa = air_global_ssa(opt_f, &alloc);
+    if (body.stats.ssa.folds || body.stats.ssa.dead)
+      ok = air_optimize_target(opt_f, &alloc, 1);
+  }
+  if (ok) {
+    AirSchedMode sm = tier_resolve_sched_mode(sched_mode, AIR_SCHED_MODE_FAST);
+    if (sm != AIR_SCHED_MODE_OFF)
+      ok = air_schedule(opt_f, &alloc, target, sm, &body.stats.sched);
+  }
+  if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
+  if (ok) ok = tier_codegen(target, opt_f, &alloc, &body.code, &body.relocs, NULL);
+
+  air_release_allocation(&alloc);
+  if (used_legalized) air_free_integer_copy(&legalized);
+  if (!ok || !body.code.bytes || !body.code.size) {
+    air_tier1_body_dispose(&body);
+    return 0;
+  }
+  body.stats.code_bytes = body.code.size;
+  *out = body;
+  return 1;
+}
+
+/* Keep host-owned code publication, telemetry and failure recovery here.
+ * Preparing bytes never acquires an entry lifetime or visits host W^X state. */
+static void *tier_finish_t1(AirTierEntry *te, AirFunction *snapshot, AirTier1Body *body,
+                            uint64_t *ctrs, unsigned ctrs_nb, int retryable) {
+  void *raw_t1 = NULL;
+  void *published = NULL;
+  AirTierPromoteStats stats = body->stats;
+  if (body->code.bytes) {
+    published = tier_publish(te, &body->code, &body->relocs, 0, &te->t1_counter,
+                             tier_promote_t2, 1, &raw_t1, &stats.total_bytes, NULL);
+  }
+
+  air_tier1_body_dispose(body);
+  air_function_free(snapshot);
+
+  if (published) {
+    if (ctrs) {
+      /* Publish counter array pointer only once Tier-1 code is ready so
+       * concurrent air_tier_entry_pgo_counters callers never observe a pointer
+       * that gets freed on Tier-1 publication failure. */
+      te->pgo_nblocks = ctrs_nb;
+      __atomic_store_n(&te->pgo_counters, ctrs, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&te->tier1_code, raw_t1, __ATOMIC_RELEASE);
+    __atomic_store_n(&te->active_tier, 1, __ATOMIC_RELEASE);
+    tier_publish_target(te, published, AIR_TIER_STATE_T1);
+    if (te->host.on_promote)
+      te->host.on_promote(te->host.ctx, te->name ? te->name : "",
+                          0, 1, published, &stats);
+    return raw_t1;
+  }
+
+  /* Tier-1 code was never published, so no thread can ever execute it and
+   * te->pgo_counters was never exposed; safe to free local ctrs directly. */
+  free(ctrs);
+
+#ifdef AIR_TIER_OWNER_QUEUE_TEST
+  if (retryable) {
+    /* The cooperative owner tried to publish a detached body. Failure
+     * has not changed the original snapshot, target or countdown. */
+    __atomic_store_n(&te->state, AIR_TIER_STATE_T0, __ATOMIC_RELEASE);
+    return te->tier0_code;
+  }
+#else
+  (void)retryable;
+#endif
+
+  tier_release_snapshot(te);
+  tier_publish_target(te, te->tier0_code, AIR_TIER_STATE_T2);
+  return te->tier0_code;
+}
+
+#if defined(AIR_TIER_OWNER_QUEUE_TEST) && defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
+static int tier_owner_profile(const AirTierEntry *te) {
+  /* No live/external PGO, runtime inlining, direct dispatch mutation, or
+   * non-word ABI until the owner can freeze these policies explicitly. */
+  const AirFunction *f = &te->f;
+  return te->target_arch == AIR_TARGET_X64_SYSV && !te->skip_t1 &&
+         te->enable_live_pgo < 0 && !te->pgo_profile && !te->pgo_counters &&
+         !te->host.inline_fn && !te->direct_patch && !te->dispatch_slot &&
+         !te->nblobs && !f->nvars && !f->is_aot && !f->use_avx &&
+         !f->target_features && !f->x64_realign_rsp &&
+         !f->bc_base && !f->bc_span && !f->bc_shadow && !f->bc_fail_fn &&
+         f->argc <= 6 && f->nb <= 32 && f->nv <= 256 &&
+         air_scalar_validate(f) == AIR_INTERPRET_OK;
+}
+
+int air_tier1_owner_snapshot(const AirTierEntry *te, AirFunction *snapshot,
+                              int *sched_mode) {
+  /* The caller owns a real safe point: no concurrent publication, free or
+   * legacy promotion may touch the entry during this short snapshot copy. */
+  if (!te || !snapshot || !sched_mode ||
+      air_tier_entry_state(te) != AIR_TIER_STATE_T0 || !tier_owner_profile(te))
+    return 0;
+  if (!air_function_clone(&te->f, snapshot)) return -1;
+  *sched_mode = te->t1_sched_mode;
+  return 1;
+}
+
+AirTier1OwnerPublish air_tier1_owner_publish(AirTierEntry *te, AirTier1Body *body) {
+  int expected = AIR_TIER_STATE_T0;
+  if (!te || !body || !body->code.bytes || !body->code.size || body->relocs.count ||
+      body->code.size > 32768)
+    return AIR_TIER1_OWNER_FAILED;
+  if (!__atomic_compare_exchange_n(&te->state, &expected, AIR_TIER_STATE_COMPILING_T1,
+                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return AIR_TIER1_OWNER_SUPERSEDED;
+  if (!tier_owner_profile(te)) {
+    __atomic_store_n(&te->state, AIR_TIER_STATE_T0, __ATOMIC_RELEASE);
+    return AIR_TIER1_OWNER_FAILED;
+  }
+  /* COMPILING only covers synchronous owner-side installation, never a
+   * parked worker or queued result. The ordinary T1 finish path owns W^X. */
+  void *baseline = te->tier0_code;
+  return tier_finish_t1(te, NULL, body, NULL, 0, 1) != baseline
+         ? AIR_TIER1_OWNER_PUBLISHED : AIR_TIER1_OWNER_FAILED;
+}
+#endif
+
+static void *tier_promote_t1(AirTierEntry *te) {
+  if (te->skip_t1) return tier_promote_t2_impl(te, 1);
+
+  int expected = AIR_TIER_STATE_T0;
+  if (!__atomic_compare_exchange_n(&te->state, &expected, AIR_TIER_STATE_COMPILING_T1,
+                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    if (expected == AIR_TIER_STATE_T1) {
+      void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
+      return t1 ? t1 : __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
+    }
+    if (expected == AIR_TIER_STATE_COMPILING_T2) {
+      void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
+      return t1 ? t1 : te->tier0_code;
+    }
+    if (expected == AIR_TIER_STATE_T2)
+      return __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
+    return te->tier0_code;
+  }
+
+  /* Clone snapshot so Tier 2 still receives clean pre-opt IR if function stays hot. */
+  AirFunction f = {0};
+  AirTier1Body body = {0};
+  unsigned inlined_calls = 0;
+  int ok = air_function_clone(&te->f, &f);
+  uint64_t *ctrs = NULL;
+  unsigned ctrs_nb = 0;
+
+  if (ok && te->enable_live_pgo >= 0 && f.nb > 0) {
+    ctrs = (uint64_t *)calloc(f.nb, sizeof *ctrs);
+    if (ctrs) {
+      unsigned used = 0;
+      if (air_pgo_instrument_direct(&f, ctrs, f.nb, &used) && used == f.nb) {
+        ctrs_nb = f.nb;
+      } else {
+        free(ctrs);
+        ctrs = NULL;
+      }
+    }
+  }
+
+  if (ok && te->host.inline_fn && f.ncalls)
+    inlined_calls = te->host.inline_fn(te->host.ctx, &f);
+
+  if (ok) (void)air_tier1_prepare_body(te->target_arch, te->t1_sched_mode, &f, &body);
+  body.stats.inlined_calls = inlined_calls;
+  return tier_finish_t1(te, &f, &body, ctrs, ctrs_nb, 0);
+}
+
+AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
+                               const AirTierDataBlob *blobs, size_t nblobs,
+                               const AirTierConfig *cfg,
+                               const AirTierHost *host,
+                               AirCompileError *error) {
+  if (error) *error = (AirCompileError){0};
+  if (!air_tier_supported(target)) {
+    air_compile_fail(error, "target does not support multi-arch tiered JIT", 0);
+    return NULL;
+  }
+  if (!f || !host || !host->alloc_code || !host->free_code ||
+      !f->block || (!f->nv && !f->nb) || (f->argc && !f->param_f64) ||
+      (nblobs && !blobs)) {
+    air_compile_fail(error, "invalid tier compile inputs", 0);
+    return NULL;
+  }
+  if (!f->skip_verify && !air_valid(f)) {
+    air_compile_fail(error, "invalid AIR function", 0);
+    return NULL;
+  }
+
+  AirTierEntry *te = (AirTierEntry *)calloc(1, sizeof *te);
+  if (!te) {
+    air_compile_fail(error, "out of memory for AirTierEntry", 0);
+    return NULL;
+  }
+  te->target_arch = target;
+  te->host = *host;
+  te->has_loop = (uint8_t)tier_has_backedge(f);
+  if (cfg) {
+    te->t1_sched_mode = cfg->t1_sched_mode;
+    te->t2_sched_mode = cfg->t2_sched_mode;
+    te->direct_patch = cfg->direct_patch;
+    te->dispatch_slot = cfg->dispatch_slot;
+    te->skip_t1 = cfg->skip_t1;
+    te->enable_live_pgo = cfg->enable_live_pgo;
+    te->pgo_profile = cfg->pgo_profile;
+    if (cfg->name) {
+      size_t nlen = strlen(cfg->name) + 1u;
+      te->name = (char *)tier_dup_mem(cfg->name, nlen);
+      if (!te->name) {
+        air_tier_entry_free(te);
+        air_compile_fail(error, "out of memory for tier entry name", 0);
+        return NULL;
+      }
+    }
+  }
+
+  uint32_t t0_lim = (cfg && cfg->t0_threshold) ? cfg->t0_threshold
+                                               : (te->has_loop ? 4u : 16u);
+  if (t0_lim > (uint32_t)INT32_MAX) t0_lim = (uint32_t)INT32_MAX;
+  uint64_t t1_raw = (cfg && cfg->t1_threshold)
+                      ? (uint64_t)cfg->t1_threshold
+                      : (uint64_t)t0_lim * (te->has_loop ? 2u : 8u);
+  if (t1_raw > (uint64_t)INT32_MAX) t1_raw = (uint64_t)INT32_MAX;
+  uint32_t t1_lim = (uint32_t)t1_raw;
+
+  te->counter = (int32_t)t0_lim;
+  te->t1_counter = (int32_t)t1_lim;
+  te->t0_calls = t0_lim;
+  te->t1_calls = t1_lim;
+
+  if (!air_function_clone(f, &te->f)) {
+    air_tier_entry_free(te);
+    air_compile_fail(error, "failed to snapshot AIR function", 0);
+    return NULL;
+  }
+
+  if (nblobs) {
+    te->blobs = (AirTierDataBlob *)calloc(nblobs, sizeof *te->blobs);
+    te->blob_owned = (uint8_t **)calloc(nblobs, sizeof *te->blob_owned);
+    if (!te->blobs || !te->blob_owned) {
+      air_tier_entry_free(te);
+      air_compile_fail(error, "out of memory for tier data blob table", 0);
+      return NULL;
+    }
+    te->nblobs = nblobs;
+    for (size_t i = 0; i < nblobs; i++) {
+      te->blobs[i] = blobs[i];
+      if (blobs[i].bytes && blobs[i].len) {
+        te->blob_owned[i] = (uint8_t *)tier_dup_mem(blobs[i].bytes, blobs[i].len);
+        if (!te->blob_owned[i]) {
+          air_tier_entry_free(te);
+          air_compile_fail(error, "out of memory copying tier data blob", 0);
+          return NULL;
+        }
+        te->blobs[i].bytes = te->blob_owned[i];
+      } else {
+        te->blobs[i].bytes = NULL;
+      }
+    }
+  }
+
+  /* Compile Tier-0 baseline from a clone so te->f stays clean for T1/T2. */
+  AirFunction t0_f = {0};
+  AirFunction legalized = {0};
+  int used_legalized = 0;
+  AirAllocation alloc = {0};
+  AirMachineCode code = {0};
+  AirRelocs relocs = {0};
+  int ok = air_function_clone(&te->f, &t0_f);
+  if (ok && !tier_legalize_if_needed(target, &t0_f, &legalized, &used_legalized))
+    ok = 0;
+  AirFunction *opt_f = used_legalized ? &legalized : &t0_f;
+  if (ok) ok = air_optimize_target(opt_f, &alloc, 0);
+  /* Tier-0 stays the baseline: no SSA/mem2reg here. Scoped mem2reg runs only
+   * on the T1/T2 promotion paths (tier_promote_t1_impl/tier_promote_t2_impl)
+   * after inlining, where it is bounded and profitable. */
+  if (ok) ok = tier_codegen(target, opt_f, &alloc, &code, &relocs, error);
+
+  void *raw_t0 = NULL;
+  void *t0_prefix = NULL;
+  if (ok && code.bytes && code.size) {
+    t0_prefix = tier_publish(te, &code, &relocs, 1, &te->counter,
+                             tier_promote_t1, 0, &raw_t0, NULL, error);
+  } else if (ok) {
+    air_compile_fail(error, "tier 0 codegen produced empty output", 0);
+  }
+
+  air_relocs_dispose(&relocs);
+  air_machine_code_dispose(&code);
+  air_release_allocation(&alloc);
+  if (used_legalized) air_free_integer_copy(&legalized);
+  air_function_free(&t0_f);
+
+  if (!t0_prefix) {
+    air_tier_entry_free(te);
+    return NULL;
+  }
+
+  AirTierArchSizes sz = tier_arch_sizes(target);
+  te->entry_stub = (uint8_t *)t0_prefix - sz.stub_bytes;
+  te->tier0_code = raw_t0;
+  __atomic_store_n(&te->active_tier, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&te->target, t0_prefix, __ATOMIC_RELEASE);
+  __atomic_store_n(&te->state, AIR_TIER_STATE_T0, __ATOMIC_RELEASE);
+  if (te->direct_patch && te->dispatch_slot)
+    __atomic_store_n(te->dispatch_slot, t0_prefix, __ATOMIC_RELEASE);
+  return te;
+}
+
+#if defined(AIWN_EXPERIMENTAL_TIER_LIFECYCLE)
+void *air_tier_initial_allocation(const AirTierEntry *te) {
+  return te ? te->handles[0] : NULL;
+}
+#endif
+
+void *air_tier_entry_code(const AirTierEntry *te) {
+  if (!te) return NULL;
+  if (te->direct_patch &&
+      __atomic_load_n(&te->active_tier, __ATOMIC_ACQUIRE) == 2) {
+    void *t2 = __atomic_load_n(&te->tier2_code, __ATOMIC_ACQUIRE);
+    if (t2) return t2;
+  }
+  return te->entry_stub;
+}
+
+void *air_tier_entry_stub(const AirTierEntry *te) {
+  return te ? te->entry_stub : NULL;
+}
+
+void *air_tier_entry_target(const AirTierEntry *te) {
+  return te ? __atomic_load_n(&te->target, __ATOMIC_ACQUIRE) : NULL;
+}
+
+uint8_t air_tier_entry_level(const AirTierEntry *te) {
+  if (!te) return 0;
+  return __atomic_load_n(&te->active_tier, __ATOMIC_ACQUIRE);
+}
+
+uint8_t air_tier_entry_state(const AirTierEntry *te) {
+  if (!te) return 0;
+  return (uint8_t)__atomic_load_n(&te->state, __ATOMIC_ACQUIRE);
+}
+
+const uint64_t *air_tier_entry_pgo_counters(const AirTierEntry *te,
+                                            unsigned *nblocks_out) {
+  if (nblocks_out) *nblocks_out = 0;
+  if (!te) return NULL;
+  const uint64_t *ctrs = __atomic_load_n(&te->pgo_counters, __ATOMIC_ACQUIRE);
+  if (ctrs && nblocks_out) *nblocks_out = te->pgo_nblocks;
+  return ctrs;
+}
+
+const AirPgoHints *air_tier_entry_pgo_hints(const AirTierEntry *te) {
+  if (!te) return NULL;
+  if (!__atomic_load_n(&te->pgo_hints_ready, __ATOMIC_ACQUIRE))
+    return NULL;
+  return &te->pgo_hints;
+}
+
+int air_tier_promote(AirTierEntry *te, uint8_t target_tier) {
+  if (!te || target_tier == 0 || target_tier > 2) return 0;
+  if (air_tier_entry_level(te) >= target_tier) return 1;
+  if (target_tier == 1) {
+    (void)tier_promote_t1(te);
+    return air_tier_entry_level(te) >= 1;
+  }
+  if (__atomic_load_n(&te->state, __ATOMIC_ACQUIRE) == AIR_TIER_STATE_T0) {
+    if (te->skip_t1) {
+      (void)tier_promote_t2_impl(te, 1);
+      return air_tier_entry_level(te) >= 2;
+    }
+    (void)tier_promote_t1(te);
+  }
+  if (__atomic_load_n(&te->state, __ATOMIC_ACQUIRE) == AIR_TIER_STATE_T1)
+    (void)tier_promote_t2(te);
+  return air_tier_entry_level(te) >= 2;
+}
+
+void air_tier_entry_free(AirTierEntry *te) {
+  if (!te) return;
+  for (int i = 0; i < 3; i++) {
+    if (te->handles[i] && te->host.free_code)
+      te->host.free_code(te->host.ctx, te->handles[i]);
+    te->handles[i] = NULL;
+  }
+  tier_release_snapshot(te);
+  /* Safe to free live Tier-1 PGO counters here once all entry callers are done. */
+  free(te->pgo_counters);
+  te->pgo_counters = NULL;
+  te->pgo_nblocks = 0;
+  air_pgo_hints_free(&te->pgo_hints);
+  free(te->name);
+  free(te);
+}

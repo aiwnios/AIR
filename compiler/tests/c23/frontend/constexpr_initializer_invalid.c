@@ -1,0 +1,13 @@
+int runtime_int;
+double runtime_double(void);
+constexpr int nonconstant = runtime_int;
+constexpr double call = runtime_double();
+constexpr int cast_chain = (int)(double)3.0;
+constexpr void *nonnull_literal = (void *)64;
+constexpr int *nonnull_address = &runtime_int;
+constexpr double complex_to_real = __builtin_complex(1.0, 0.0);
+constexpr int *null0 = nullptr;
+constexpr int *null1 = null0;
+constexpr int *null2 = 0 ? (int *)64 : (int *)0;
+constexpr double valid_cast_chain = (int)(double)3.0;
+constexpr int exact = 5;

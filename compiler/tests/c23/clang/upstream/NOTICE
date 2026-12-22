@@ -1,0 +1,7 @@
+These unmodified regression tests and fixtures come from the LLVM Project,
+clang/test/C/C23, at llvmorg-23.1.5 (392dfff97d29b59d77e5cac6d4b6ef2585fe7117).
+https://github.com/llvm/llvm-project/tree/392dfff97d29b59d77e5cac6d4b6ef2585fe7117/clang/test/C/C23
+
+Distributed under the Apache License, Version 2.0, with LLVM exceptions.
+The unmodified upstream license accompanies the sources at clang/LICENSE.TXT.
+This directory is a test dependency, not part of the AIR runtime or compiler.

@@ -1,0 +1,901 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("@rules_python//python:defs.bzl", "py_binary", "py_test")
+
+package(default_visibility = ["//visibility:public"])
+
+# Shared with the root Aiwnios backend fuzz adapter.
+exports_files(["tests/fuzz_block_backend.c"])
+
+py_binary(
+    name = "air_rule_generator",
+    srcs = ["tools/gen_optimizer_rules.py"],
+    main = "tools/gen_optimizer_rules.py",
+)
+
+genrule(
+    name = "air_generate_rewrite_rules",
+    srcs = [
+        "src/rules/drafts/private-frame-load-reuse.airrule",
+        "src/rules/drafts/x64-register-cohort.airrule",
+        "src/rules/drafts/x64-registers.airrule",
+        "src/rules/optimizer.airrule",
+    ],
+    outs = [
+        "generated/air/rules/rewrite_expr.inc",
+        "generated/air/rules/rewrite_cfg.h",
+        "generated/air/rules/rewrite_cfg_optin.h",
+        "generated/air/rules/rewrite_cir_copy.h",
+        "generated/air/rules/rewrite_cir_return.h",
+        "generated/air/rules/rewrite_cir_popcount.h",
+        "generated/air/rules/rewrite_target.h",
+        "generated/air/rules/rewrite_stats.h",
+        "generated/air/rules/rewrite_x64_div_roles.h",
+        "generated/air/rules/rewrite_frame_reload.h",
+    ],
+    tools = [":air_rule_generator"],
+    cmd = "$(execpath :air_rule_generator) $(location src/rules/optimizer.airrule) " +
+          "$(@D)/generated/air/rules --x64-div-packets " +
+          "$(location src/rules/drafts/x64-registers.airrule) " +
+          "$(location src/rules/drafts/x64-register-cohort.airrule) --frame-reload-draft " +
+          "$(location src/rules/drafts/private-frame-load-reuse.airrule)",
+)
+
+filegroup(
+    name = "holyc_asm",
+    srcs = glob(["holyc/asm/**"]),
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "holyc_bootstrap_frontend",
+    srcs = glob(["holyc/frontend/*.c"]),
+    visibility = ["//runtime:__pkg__"],
+)
+
+filegroup(
+    name = "holyc_frontend_headers",
+    # lex_operators.def is textually included, not a standalone compile input.
+    srcs = glob(["holyc/frontend/*.h", "holyc/frontend/*.def"]),
+    visibility = ["//runtime:__pkg__"],
+)
+
+filegroup(
+    name = "holyc_backend",
+    srcs = ["holyc/backend/backend.c"],
+    visibility = ["//runtime:__pkg__"],
+)
+
+filegroup(
+    name = "holyc_backend_headers",
+    srcs = glob(["holyc/backend/*.h", "holyc/backend/*.inc"]),
+    visibility = ["//runtime:__pkg__"],
+)
+
+cc_library(
+    name = "headers",
+    hdrs = glob(["include/air/**/*.h", "include/air/**/*.def"]),
+    textual_hdrs = [":air_generate_rewrite_rules", "include/air/bootstrap/rewrite_expr.inc"],
+    # One catalog, one generator, two embeddings: the build-tree C by default
+    # or the checked-in snapshot for the Python-free C bootstrap.
+    defines = select({
+        "//bazel:air_bootstrap_rules_enabled": [],
+        "//conditions:default": ["AIR_USE_GENERATED_REWRITE_RULES=1"],
+    }),
+    includes = ["include", "generated"],
+)
+
+cc_library(
+    name = "integer_rewrite_rules",
+    hdrs = ["src/rules/integer_identity.h", "src/rules/integer_rhs.h"],
+    deps = [":headers"],
+    visibility = ["//visibility:private"],
+)
+
+# Only an explicit dependency exposes the registry header and implementation.
+cc_library(
+    name = "reflection",
+    srcs = ["src/reflect.c"],
+    hdrs = ["reflection/include/air/reflect.h"],
+    includes = ["reflection/include"],
+    defines = ["AIR_ENABLE_REFLECTION=1"],
+    deps = [":headers"],
+)
+
+AIR_SRCS = glob(["src/*.c", "src/*.h", "src/*.inc"], exclude = ["src/reflect.c"])
+
+cc_library(
+    name = "air",
+    srcs = AIR_SRCS,
+    deps = [":headers", ":integer_rewrite_rules"],
+)
+
+config_setting(name = "is_wasm32", constraint_values = ["@platforms//cpu:wasm32"])
+config_setting(name = "is_wasm64", constraint_values = ["@platforms//cpu:wasm64"])
+
+# The Emscripten transition can select a wasm32 toolchain even when a
+# consumer emits a memory64 executable. Match its object ABI explicitly.
+cc_library(
+    name = "air_wasm64",
+    srcs = AIR_SRCS,
+    copts = ["--target=wasm64", "-pthread"],
+    target_compatible_with = select({
+        ":is_wasm32": [],
+        ":is_wasm64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [":headers", ":integer_rewrite_rules"],
+)
+
+cc_binary(
+    name = "air_emit",
+    srcs = ["examples/emit.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_emit_test",
+    size = "small",
+    srcs = ["examples/emit.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_e2k_alloc_test",
+    size = "small",
+    srcs = ["tests/test_e2k_alloc.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_e2k_encode_test",
+    size = "small",
+    srcs = ["tests/test_e2k_encode.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_e2k_sched_test",
+    size = "small",
+    srcs = ["tests/test_e2k_sched.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_e2k_bridge_test",
+    size = "small",
+    srcs = ["tests/test_e2k_bridge.c"],
+    copts = ["-UNDEBUG"],
+    linkopts = ["-pthread"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_cfg_test",
+    size = "small",
+    srcs = ["tests/test_air_cfg.c"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "air_cfg_bootstrap_test",
+    size = "small",
+    srcs = ["tests/test_air_cfg.c"],
+    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "air_inline_test",
+    size = "small",
+    srcs = ["tests/test_air_inline.c"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "air_local_test",
+    size = "small",
+    srcs = ["tests/test_air_local.c"],
+    deps = [":air"],
+)
+
+# The same oracle over the checked-in snapshot the C bootstrap consumes.
+cc_test(
+    name = "air_local_bootstrap_test",
+    size = "small",
+    srcs = ["tests/test_air_local.c"],
+    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_rule_differential_test",
+    size = "small",
+    srcs = ["tests/test_air_rule_differential.c"],
+    defines = ["AIR_RULES_STATS=1"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_rule_differential_bootstrap_test",
+    size = "small",
+    srcs = ["tests/test_air_rule_differential.c"],
+    defines = ["AIR_RULES_STATS=1"],
+    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_rule_embedding_differential_test",
+    size = "small",
+    srcs = ["tests/compare_rule_decisions.py"],
+    main = "tests/compare_rule_decisions.py",
+    args = [
+        "$(rootpath :air_rule_differential_test)",
+        "$(rootpath :air_rule_differential_bootstrap_test)",
+    ],
+    data = [
+        ":air_rule_differential_bootstrap_test",
+        ":air_rule_differential_test",
+    ],
+)
+
+cc_test(
+    name = "bc_vm_test",
+    size = "small",
+    srcs = ["tests/test_bc_vm.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "hcrt_lto_test",
+    size = "small",
+    srcs = ["tests/test_hcrt_lto.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_sort_test",
+    size = "small",
+    srcs = ["tests/test_air_sort.c"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "air_sort_merge_test",
+    size = "small",
+    srcs = ["tests/test_air_sort_merge.c"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "air_ssa_test",
+    size = "small",
+    srcs = ["tests/test_air_ssa.c"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "air_placement_test",
+    size = "small",
+    srcs = ["tests/test_air_placement.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_pgo_test",
+    size = "small",
+    srcs = ["tests/test_air_pgo.c"],
+    linkopts = select({
+        "@platforms//os:windows": [],
+        "//conditions:default": ["-pthread"],
+    }),
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_pgo_session_test",
+    size = "small",
+    srcs = ["tests/test_air_pgo_session.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_sched_test",
+    size = "small",
+    srcs = ["tests/test_air_sched.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_sched_fuzz_test",
+    size = "small",
+    srcs = ["tests/test_air_sched_fuzz.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_tco_test",
+    size = "small",
+    srcs = ["tests/test_air_tco.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_bytecode_memory_test",
+    size = "small",
+    srcs = ["tests/test_air_bytecode_memory.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_bytecode_run_test",
+    size = "small",
+    srcs = ["tests/test_air_bytecode_run.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_interpret_test",
+    size = "small",
+    srcs = ["tests/test_air_interpret.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_interpret_calls_test",
+    size = "small",
+    srcs = ["tests/test_air_interpret_calls.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_tier_test",
+    size = "small",
+    srcs = ["tests/test_air_tier.c"],
+    linkopts = select({
+        "@platforms//os:windows": [],
+        "//conditions:default": ["-pthread"],
+    }),
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_tier_prepare_test",
+    size = "small",
+    srcs = ["tests/test_air_tier_prepare.c", "src/tier_prepare.h"],
+    linkopts = ["-pthread"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_tier_owner_queue_test",
+    size = "small",
+    srcs = [
+        "tests/test_air_tier_owner_queue.c",
+        "tools/tier_owner_queue.c",
+        "tools/tier_owner_queue.h",
+        "src/private.h",
+        "src/scalar_profile.h",
+        "src/tier.c",
+        "src/tier_prepare.h",
+    ],
+    linkopts = ["-pthread"],
+    local_defines = ["AIR_TIER_OWNER_QUEUE_TEST=1"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    deps = [":air"],
+)
+
+exports_files(["tests/fuzz_block_backend.c"])
+
+filegroup(
+    name = "jvm_runtime_src",
+    srcs = ["runtime/java/air/runtime/NativeMemory.java"],
+)
+
+filegroup(
+    name = "jvm_static_data_src",
+    srcs = [":jvm_runtime_src", "runtime/java/air/runtime/StaticData.java"],
+)
+
+cc_test(
+    name = "air_api_test",
+    size = "small",
+    srcs = ["tests/test_api.c"],
+    deps = [":air"],
+)
+
+cc_binary(
+    name = "airc",
+    srcs = ["tools/airc.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "airc_bytecode_test",
+    size = "small",
+    srcs = ["tests/test_airc_bytecode.py"],
+    main = "tests/test_airc_bytecode.py",
+    args = ["$(rootpath :airc)", "compiler/examples"],
+    data = [
+        ":airc",
+        "examples/gcd_u64.air",
+        "examples/sum.air",
+        "examples/volatile_guarded.air",
+    ],
+)
+
+# The host JDK is needed only for this execution/oracle test, not to emit classes.
+py_test(
+    name = "air_jvm_test",
+    size = "medium",
+    srcs = ["tests/test_jvm.py"],
+    main = "tests/test_jvm.py",
+    args = ["$(rootpath :airc)"],
+    data = [":airc", "tests/JvmOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+py_test(
+    name = "air_jvm_word_class_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_word_class.py"],
+    main = "tests/test_jvm_word_class.py",
+    args = ["--skip-is-success"],
+    data = [
+        "runtime/java24/air/runtime/AirWordClass.java",
+        "tests/JvmPredicateBranchOracle.java",
+        "tests/JvmWordClassOracle.java",
+    ],
+    tags = ["manual", "requires-jdk"],
+)
+
+py_test(
+    name = "air_jvm_unsafe_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_unsafe.py"],
+    main = "tests/test_jvm_unsafe.py",
+    args = ["$(rootpath :airc)", "$(rootpath :jvm_runtime_src)"],
+    data = [":airc", ":jvm_runtime_src", "tests/JvmUnsafeOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+py_test(
+    name = "air_jvm_context_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_context.py"],
+    main = "tests/test_jvm_context.py",
+    args = ["$(rootpath :airc)", "$(rootpath runtime/java/air/runtime/TaskContext.java)"],
+    data = [":airc", "runtime/java/air/runtime/TaskContext.java", "tests/JvmContextOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+py_test(
+    name = "air_jvm_static_data_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_static_data.py"],
+    main = "tests/test_jvm_static_data.py",
+    args = [
+        "$(rootpath :airc)",
+        "$(rootpath :jvm_runtime_src)",
+        "$(rootpath runtime/java/air/runtime/StaticData.java)",
+    ],
+    data = [
+        ":airc",
+        ":jvm_runtime_src",
+        "runtime/java/air/runtime/StaticData.java",
+        "tests/JvmStaticDataOracle.java",
+    ],
+    tags = ["manual", "requires-jdk"],
+)
+
+py_test(
+    name = "air_jvm_frame_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_frame.py"],
+    main = "tests/test_jvm_frame.py",
+    args = ["$(rootpath :airc)", "$(rootpath :jvm_runtime_src)"],
+    data = [":airc", ":jvm_runtime_src", "tests/JvmFrameOracle.java", "tests/JvmLiveFrameOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+filegroup(
+    name = "jvm_foreign_calls_src",
+    srcs = ["runtime/java22/air/runtime/NativeCalls.java"],
+)
+
+# All Java runtime sources read by the consumer's standalone JAR builder.
+filegroup(
+    name = "jvm_guest_runtime_src",
+    srcs = [
+        ":jvm_foreign_calls_src",
+        ":jvm_static_data_src",
+        "runtime/java/air/runtime/ModuleBlobs.java",
+        "runtime/java/air/runtime/TaskContext.java",
+        "runtime/java24/air/runtime/AirWordClass.java",
+    ],
+)
+
+cc_binary(
+    name = "air_emit_jvm_module",
+    srcs = ["tests/emit_jvm_module.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_module_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_module.py"],
+    main = "tests/test_jvm_module.py",
+    args = ["$(rootpath :air_emit_jvm_module)"],
+    data = [":air_emit_jvm_module", "tests/JvmModuleOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+cc_binary(
+    name = "air_emit_jvm_initializers",
+    srcs = ["tests/emit_jvm_initializers.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_initializers_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_initializers.py"],
+    main = "tests/test_jvm_initializers.py",
+    args = ["$(rootpath :air_emit_jvm_initializers)"],
+    data = [":air_emit_jvm_initializers", "tests/JvmInitializerOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+cc_binary(
+    name = "air_emit_jvm_packed_args",
+    srcs = ["tests/emit_jvm_packed_args.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_packed_args_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_packed_args.py"],
+    main = "tests/test_jvm_packed_args.py",
+    args = ["$(rootpath :air_emit_jvm_packed_args)"],
+    data = [":air_emit_jvm_packed_args", "tests/PackedArgsOracle.java", "runtime/java/air/runtime/NativeMemory.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+cc_binary(
+    name = "air_emit_jvm_imports",
+    srcs = ["tests/emit_jvm_imports.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_imports_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_imports.py"],
+    main = "tests/test_jvm_imports.py",
+    args = ["$(rootpath :air_emit_jvm_imports)"],
+    data = [":air_emit_jvm_imports", "tests/JvmImportOracle.java", "tests/TaskHooks.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+cc_binary(
+    name = "air_emit_jvm_address_providers",
+    srcs = ["tests/emit_jvm_address_providers.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_address_providers_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_address_providers.py"],
+    main = "tests/test_jvm_address_providers.py",
+    args = [
+        "$(rootpath :air_emit_jvm_address_providers)",
+        "$(rootpath runtime/java/air/runtime/NativeMemory.java)",
+        "$(rootpath runtime/java/air/runtime/StaticData.java)",
+    ],
+    data = [
+        ":air_emit_jvm_address_providers",
+        "runtime/java/air/runtime/NativeMemory.java",
+        "runtime/java/air/runtime/StaticData.java",
+        "tests/JvmAddressOracle.java",
+    ],
+    tags = ["manual", "requires-jdk"],
+)
+
+py_test(
+    name = "air_jvm_bitop_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_bitop.py"],
+    main = "tests/test_jvm_bitop.py",
+    args = ["$(rootpath :airc)", "$(rootpath :jvm_runtime_src)"],
+    data = [":airc", ":jvm_runtime_src", "tests/JvmBitOpOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+cc_binary(
+    name = "air_emit_jvm_managed_module",
+    srcs = ["tests/emit_jvm_managed_module.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_managed_module_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_managed_module.py"],
+    main = "tests/test_jvm_managed_module.py",
+    args = [
+        "$(rootpath :air_emit_jvm_managed_module)",
+        "$(rootpath :jvm_foreign_calls_src)",
+        "--skip-is-success",
+    ],
+    data = [":air_emit_jvm_managed_module", ":jvm_foreign_calls_src", "tests/JvmManagedModuleOracle.java"],
+    tags = ["manual", "requires-jdk"],
+)
+
+cc_test(
+    name = "air_text_api_test",
+    size = "small",
+    srcs = ["tests/test_text_api.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_full_text_test",
+    size = "small",
+    srcs = ["tests/test_full_text.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_f32_test",
+    size = "small",
+    srcs = ["tests/test_f32.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_narrow_test",
+    size = "small",
+    srcs = ["tests/test_narrow.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_s390x_test",
+    size = "small",
+    srcs = ["tests/test_s390x.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_switch_test",
+    size = "small",
+    srcs = ["tests/test_switch.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_loop_test",
+    size = "small",
+    srcs = ["tests/test_air_loop.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "risc_offsets_test",
+    size = "small",
+    srcs = ["tests/test_risc_offsets.c"],
+    deps = [":headers"],
+)
+
+cc_test(
+    name = "arm_index_test",
+    size = "small",
+    srcs = ["tests/test_arm_index.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "x64_field_address_test",
+    size = "small",
+    srcs = ["tests/test_x64_field_address.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "x64_call_home_test",
+    size = "small",
+    srcs = ["tests/test_x64_call_home.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:x86_64"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "rv64_ssa_pool_test",
+    size = "small",
+    srcs = ["tests/test_rv64_ssa_pool.c"],
+    target_compatible_with = ["@platforms//os:linux", "@platforms//cpu:riscv64"],
+    deps = [":headers"],
+)
+
+cc_binary(
+    name = "air_emit_jvm_blobs",
+    srcs = ["tests/emit_jvm_blobs.c"],
+    deps = [":air"],
+)
+
+py_test(
+    name = "air_jvm_blobs_test",
+    size = "medium",
+    srcs = ["tests/test_jvm_blobs.py"],
+    main = "tests/test_jvm_blobs.py",
+    args = [
+        "$(rootpath :air_emit_jvm_blobs)",
+        "$(rootpath runtime/java/air/runtime/NativeMemory.java)",
+        "$(rootpath runtime/java/air/runtime/StaticData.java)",
+        "$(rootpath runtime/java/air/runtime/ModuleBlobs.java)",
+    ],
+    data = [
+        ":air_emit_jvm_blobs",
+        "runtime/java/air/runtime/NativeMemory.java",
+        "runtime/java/air/runtime/StaticData.java",
+        "runtime/java/air/runtime/ModuleBlobs.java",
+        "tests/JvmBlobsOracle.java",
+    ],
+    tags = ["manual", "requires-jdk"],
+)
+
+
+cc_test(
+    name = "air_integer_rhs_rules_test",
+    size = "small",
+    srcs = ["tests/test_integer_rhs_rules.c"],
+    defines = ["AIR_RULES_STATS=1"],
+    deps = [":integer_rewrite_rules"],
+)
+
+cc_test(
+    name = "air_integer_rhs_rules_bootstrap_test",
+    size = "small",
+    srcs = ["tests/test_integer_rhs_rules.c"],
+    defines = ["AIR_RULES_STATS=1"],
+    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
+    deps = [":integer_rewrite_rules"],
+)
+
+
+py_test(
+    name = "air_rewrite_generator_test",
+    size = "small",
+    srcs = ["tests/test_optimizer_rule_generator.py", "tools/gen_optimizer_rules.py"],
+    main = "tests/test_optimizer_rule_generator.py",
+    args = [
+        "$(rootpath tools/gen_optimizer_rules.py)",
+        "$(rootpath src/rules/optimizer.airrule)",
+        "$(rootpath include/air/bootstrap/rewrite_cfg.h)",
+        "$(rootpath generated/air/rules/rewrite_cfg.h)",
+    ],
+    data = [
+        "generated/air/rules/rewrite_expr.inc",
+        "generated/air/rules/rewrite_cfg.h",
+        "generated/air/rules/rewrite_cfg_optin.h",
+        "generated/air/rules/rewrite_cir_copy.h",
+        "generated/air/rules/rewrite_cir_return.h",
+        "generated/air/rules/rewrite_cir_popcount.h",
+        "generated/air/rules/rewrite_target.h",
+        "generated/air/rules/rewrite_stats.h",
+        "generated/air/rules/rewrite_x64_div_roles.h",
+        "generated/air/rules/rewrite_frame_reload.h",
+        "src/rules/drafts/private-frame-load-reuse.airrule",
+        "src/rules/drafts/private-frame-overwrite.airrule",
+        "src/rules/drafts/x64-register-cohort.airrule",
+        "src/rules/drafts/x64-registers.airrule",
+        "src/rules/optimizer.airrule",
+        "include/air/bootstrap/rewrite_expr.inc",
+        "include/air/bootstrap/rewrite_cfg.h",
+        "include/air/bootstrap/rewrite_cfg_optin.h",
+        "include/air/bootstrap/rewrite_cir_copy.h",
+        "include/air/bootstrap/rewrite_cir_return.h",
+        "include/air/bootstrap/rewrite_cir_popcount.h",
+        "include/air/bootstrap/rewrite_target.h",
+        "include/air/bootstrap/rewrite_stats.h",
+        "include/air/bootstrap/rewrite_x64_div_roles.h",
+        "include/air/bootstrap/rewrite_frame_reload.h",
+    ],
+)
+
+py_test(
+    name = "air_rewrite_inspector_test",
+    size = "small",
+    srcs = ["tests/test_optimizer_rule_inspector.py", "tools/gen_optimizer_rules.py"],
+    main = "tests/test_optimizer_rule_inspector.py",
+    args = [
+        "$(rootpath tools/gen_optimizer_rules.py)",
+        "$(rootpath src/rules/optimizer.airrule)",
+    ],
+    data = [
+        "src/rules/drafts/private-frame-load-reuse.airrule",
+        "src/rules/drafts/private-frame-overwrite.airrule",
+        "src/rules/drafts/x64-register-cohort.airrule",
+        "src/rules/drafts/x64-registers.airrule",
+        "src/rules/optimizer.airrule",
+    ],
+)
+
+cc_test(
+    name = "air_cfg_optin_test",
+    size = "small",
+    srcs = ["tests/test_air_cfg_optin.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_cfg_optin_bootstrap_test",
+    size = "small",
+    srcs = ["tests/test_air_cfg_optin.c"],
+    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
+    deps = [":air"],
+)
+
+# Target selection: x64, the shared AArch64/RV64 layout and s390x.
+cc_test(
+    name = "air_x64_target_rules_test",
+    size = "small",
+    srcs = ["tests/test_x64_target_rules.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_risc_target_rules_test",
+    size = "small",
+    srcs = ["tests/test_risc_target_rules.c"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_s390x_target_rules_test",
+    size = "small",
+    srcs = ["tests/test_s390x_target_rules.c"],
+    deps = [":air"],
+)
+
+# Remaining CFG adapters, each in both embeddings like the CMake suite.
+[
+    cc_test(
+        name = "air_cfg_" + name + suffix + "_test",
+        size = "small",
+        srcs = ["tests/test_air_cfg_" + name + ".c"],
+        local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"] if suffix else [],
+        deps = [":air"],
+    )
+    for name in [
+        "effects",
+        "repeated_join",
+        "deep_oracle",
+        "transfer",
+        "slot_join",
+        "bridge_branch",
+    ]
+    for suffix in ["", "_bootstrap"]
+]
+
+cc_test(
+    name = "air_integer_identity_rules_test",
+    size = "small",
+    srcs = ["tests/test_integer_identity_rules.c"],
+    deps = [":air", ":integer_rewrite_rules"],
+)
+
+cc_test(
+    name = "air_integer_identity_rules_bootstrap_test",
+    size = "small",
+    srcs = ["tests/test_integer_identity_rules.c"],
+    local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
+    deps = [":air", ":integer_rewrite_rules"],
+)

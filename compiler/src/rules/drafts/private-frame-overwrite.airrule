@@ -1,0 +1,13 @@
+# Contract draft only. A successful validation executes no memory proof.
+memory_rules 1
+
+rule elide_private_frame_overwrite
+  match mem| same_block_stores(region:block, earlier:air_store, later:air_store)
+  require private_frame_slot8(region, earlier, later) as slot
+  require full_unobserved_overwrite(slot, earlier, later) as dead
+  rewrite mem| nop_earlier_store(earlier, dead)
+end
+
+# The only permitted edit is to change the earlier AIR_STORE opcode to
+# AIR_NOP after rechecking the certificate on the current AIR function.
+# In particular, both address records and both RHS producer records survive.

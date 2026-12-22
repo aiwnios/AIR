@@ -1,0 +1,431 @@
+/* C23 declaration attributes and diagnostic policy. Attribute metadata is
+ * not part of C type compatibility or of run-time lowering. WG14 N3220
+ * 6.7.13.3-.5 specifies applicability, redeclarations and the warnings. */
+#include "fe.h"
+#include <string.h>
+
+bool fe_attr_option(FeOptions *o,const char *s) {
+  if(!strcmp(s,"-Wunused")){o->unused_group=1;return true;}
+  if(!strcmp(s,"-Wno-unused")){o->unused_group=-1;return true;}
+  if(!strcmp(s,"-Wunused-const-variable")||!strcmp(s,"-Wunused-const-variable=2")){
+    o->unused_const=2;return true;
+  }
+  if(!strcmp(s,"-Wunused-const-variable=1")){o->unused_const=1;return true;}
+  if(!strcmp(s,"-Wno-unused-const-variable")||!strcmp(s,"-Wunused-const-variable=0")){
+    o->unused_const=-1;return true;
+  }
+  if(!strcmp(s,"-Wattributes")){o->no_attributes=false;return true;}
+  if(!strcmp(s,"-Wno-attributes")){o->no_attributes=true;return true;}
+  if(!strcmp(s,"-Wall")) {o->attr_warn_group|=FE_UNUSED_VARIABLE|FE_UNUSED_LABEL;return true;}
+  if(!strcmp(s,"-Wextra")) {o->attr_warn_group|=FE_UNUSED_PARAMETER;return true;}
+  if(strncmp(s,"-W",2))return false;
+  s+=2;bool off=!strncmp(s,"no-",3);
+  if(off)s+=3;
+  unsigned bit=!strcmp(s,"deprecated-declarations")?FE_DEPRECATED:
+      !strcmp(s,"unused-result")?FE_UNUSED_RESULT:
+      !strcmp(s,"unused-variable")?FE_UNUSED_VARIABLE:
+      !strcmp(s,"unused-parameter")?FE_UNUSED_PARAMETER:
+      !strcmp(s,"unused-label")?FE_UNUSED_LABEL:0;
+  if(!bit)return false;
+  if(off){o->attr_warn_off|=bit;o->attr_warn_on&=~bit;}
+  else{o->attr_warn_on|=bit;o->attr_warn_off&=~bit;}
+  return true;
+}
+bool fe_attr_enabled(const FeOptions *o,unsigned category) {
+  unsigned active=FE_DEPRECATED|FE_UNUSED_RESULT;
+  if(o){
+    const unsigned unused=FE_UNUSED_VARIABLE|FE_UNUSED_LABEL;
+    unsigned groups=o->attr_warn_group;
+    if(o->unused_group>0)groups|=unused;
+    if(o->unused_group<0)groups&=~unused;
+    active=(active|groups|o->attr_warn_on)&~o->attr_warn_off;
+  }
+  return (active&category)!=0;
+}
+int fe_unused_const_level(const FeOptions *o) {
+  if(o&&o->unused_const)return o->unused_const>0?o->unused_const:0;
+  return fe_attr_enabled(o,FE_UNUSED_VARIABLE)?1:0;
+}
+bool fe_has_brackets(Parser *p) {
+  return fe_eq(p_peek(p),"[") && p->pos+1<p->len && fe_eq(p->toks[p->pos+1],"[");
+}
+static unsigned skip_attr_args(Parser *p,bool count) {
+  /* Called after accepting the opening parenthesis. Braces and brackets
+     in ignored vendor arguments still participate in the grammar. */
+  unsigned depth=1,args=count&&!fe_eq(p_peek(p),")");char closes[256]={')'};
+  for(;;){
+    Tok t=p_next(p);
+    if(t.kind==T_EOF)fe_error(t.loc,"unterminated attribute arguments");
+    char open=fe_eq(t,"(")?')':fe_eq(t,"[")?']':fe_eq(t,"{")?'}':0;
+    char close=fe_eq(t,")")?')':fe_eq(t,"]")?']':fe_eq(t,"}")?'}':0;
+    if(open){
+      if(depth==sizeof closes)fe_error(t.loc,"attribute nesting exceeds implementation limit");
+      closes[depth++]=open;
+    }else if(close){
+      if(close!=closes[depth-1])fe_error(t.loc,"unbalanced delimiter in attribute argument");
+      if(!--depth)return args;
+    }else if(count&&depth==1&&fe_eq(t,","))++args;
+  }
+}
+void p_skip_attr_args(Parser *p) { (void)skip_attr_args(p,false); }
+void fe_attr_type_alias(Parser *p,Tok name) {
+  /* No target is resolved in a type position. Count arguments in the
+     balanced token group, without interpreting a discarded target as a
+     declaration attribute or evaluating it as a C expression. */
+  unsigned argc=p_accept(p,"(")?skip_attr_args(p,true):0;
+  if(argc!=1)fe_semantic_error(name.loc,"wrong number of arguments specified for 'alias' attribute");
+  else if(!p->options||!p->options->no_attributes){
+    const char *msg="'alias' attribute does not apply to types [-Wattributes]";
+    if(p->options&&p->options->werror&&!p->options->quiet)fe_semantic_error(name.loc,"%s",msg);
+    else fe_warn(name.loc,"%s",msg);
+  }
+}
+static const char *reason(Parser *p,Tok name,bool legacy) {
+  Tok open=p_peek(p);
+  if(!p_accept(p,"("))return "";
+  if(p_accept(p,")")){
+    if(legacy)return "";
+    fe_semantic_error(open.loc,"parentheses must be omitted if attribute argument list is empty");
+    return NULL;
+  }
+  size_t first=p->pos,size=1;
+  for(Tok t=p_peek(p);t.kind==T_STRING;t=p_peek(p)){
+    size+=strlen(t.text)+1;
+    p_next(p);
+  }
+  if(first==p->pos||!fe_eq(p_peek(p),")")){
+    fe_semantic_error(p_peek(p).loc,first==p->pos?"expected a string literal for '%s' attribute":
+                      "expected ')' after the string literal for '%s' attribute",name.text);
+    p_skip_attr_args(p);return NULL;
+  }
+  /* Keep the token spelling for one-line diagnostic display, including
+     escapes and adjacent quoted fragments. Parse the literal as well to
+     reject malformed escapes rather than merely skipping a balanced group. */
+  size_t end=p->pos,n=p->len;
+  p->pos=first;p->len=end; (void)p_assignment(p); p->len=n;
+  p_expect(p,")");
+  char *out=fe_alloc(size),*w=out;
+  for(size_t i=first;i<end;++i){
+    if(i>first)*w++=' ';
+    size_t m=strlen(p->toks[i].text);memcpy(w,p->toks[i].text,m);w+=m;
+  }
+  *w=0; return out;
+}
+static FeAttrs *attrs_at(FeAttrs **p,SrcLoc loc) {
+  if(!*p){*p=fe_alloc(sizeof **p);(*p)->loc=loc;}
+  return *p;
+}
+void fe_attr_ignored(Parser *p,Tok scope,Tok name) {
+  const FeOptions *o=p->options;
+  if(o&&o->no_attributes)return;
+  bool error=o&&((o->pedantic_errors&&!scope.text) || (o->werror&&!o->quiet));
+  if(scope.text){
+    if(error)fe_semantic_error(name.loc,"'%s::%s' scoped attribute directive ignored [-Wattributes]",scope.text,name.text);
+    else fe_warn(name.loc,"'%s::%s' scoped attribute directive ignored [-Wattributes]",scope.text,name.text);
+  }else{
+    if(error)fe_semantic_error(name.loc,"'%s' attribute ignored [-Wattributes]",name.text);
+    else fe_warn(name.loc,"'%s' attribute ignored [-Wattributes]",name.text);
+  }
+}
+void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
+  FeAttrs *a=attrs_at(attrs,name.loc);
+  if(kind==ATTR_NORETURN){
+    Tok open=p_peek(p);
+    if(p_accept(p,"(")){
+      fe_semantic_error(open.loc,"'%s' attribute does not take any arguments",name.text);
+      p_skip_attr_args(p);
+    }
+    a->noreturn_at=name.loc;return;
+  }
+  if(kind==ATTR_FALLTHROUGH){
+    Tok open=p_peek(p);
+    if(p_accept(p,"(")){
+      fe_semantic_error(open.loc,"'fallthrough' attribute does not take any arguments");
+      p_skip_attr_args(p);return;
+    }
+    if(a->fallthrough_at.path)fe_warn(name.loc,"'fallthrough' attribute specified multiple times [-Wattributes]");
+    else a->fallthrough_at=name.loc;
+    return;
+  }
+  if(kind==ATTR_CLEANUP){
+    p_expect(p,"(");Tok callback=p_next(p);
+    if(callback.kind!=T_IDENT)fe_error(callback.loc,"cleanup argument must name a function");
+    p_expect(p,")");a->cleanup=callback;return;
+  }
+  if(kind==ATTR_GNU_CONST){
+    /* GCC's const call promise need not change generated code. Keep its
+       application separate from genuinely unrecognized scoped attributes. */
+    if(p_accept(p,"("))p_skip_attr_args(p);
+    if(!p->options||!p->options->no_attributes)a->gnu_const=name.loc;
+    return;
+  }
+  if(kind==ATTR_SECTION||kind==ATTR_ALIAS||kind==ATTR_VISIBILITY){
+    const char *what=kind==ATTR_SECTION?"section":kind==ATTR_ALIAS?"alias":"visibility";
+    p_expect(p,"(");Tok first=p_peek(p);
+    if(first.kind!=T_STRING||first.text[0]!='"')fe_error(first.loc,"%s name requires an ordinary string literal",what);
+    Expr *e=p_assignment(p);p_expect(p,")");
+    if(e->kind!=X_STRING||e->len<2||strlen(e->str_bytes)+1!=e->len)
+      fe_error(first.loc,"%s requires a nonempty string without embedded NUL",what);
+    for(size_t n=0;n+1<e->len;n++)if((unsigned char)e->str_bytes[n]<32||(unsigned char)e->str_bytes[n]==127)
+      fe_error(first.loc,"control character in ELF %s name",what);
+    if(kind==ATTR_VISIBILITY){
+      FeVisibility vis=!strcmp(e->str_bytes,"hidden")?FE_VIS_HIDDEN:
+        !strcmp(e->str_bytes,"internal")?FE_VIS_INTERNAL:!strcmp(e->str_bytes,"protected")?FE_VIS_PROTECTED:
+        !strcmp(e->str_bytes,"default")?FE_VIS_DEFAULT:FE_VIS_NONE;
+      if(vis==FE_VIS_NONE)fe_error(first.loc,"unknown ELF visibility '%s'",e->str_bytes);
+      if(a->visibility&&a->visibility!=vis)fe_error(first.loc,"conflicting ELF visibility attributes");
+      a->visibility=vis;return;
+    }
+    const char **slot=kind==ATTR_SECTION?&a->section:&a->alias;
+    if(*slot&&strcmp(*slot,e->str_bytes))fe_error(first.loc,"conflicting %s attribute names",what);
+    *slot=e->str_bytes;return;
+  }
+  if(kind==ATTR_USED || kind==ATTR_RETAIN || kind==ATTR_WEAK){
+    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"%s takes no attribute arguments",name.text);
+    if(kind==ATTR_USED)a->used=true;else if(kind==ATTR_RETAIN)a->retain=true;else a->weak=true;
+    return;
+  }
+  if(kind==ATTR_UNINITIALIZED){
+    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"uninitialized takes no attribute arguments");
+    a->uninitialized=true;return;
+  }
+  if(kind==ATTR_RETURNS_TWICE){
+    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"returns_twice takes no attribute arguments");
+    a->returns_twice=true;return;
+  }
+  if(kind==ATTR_GNU_INLINE){
+    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"gnu_inline takes no attribute arguments");
+    a->gnu_inline=true;return;
+  }
+  if(kind==ATTR_NOIPA){
+    if(p_accept(p,"(")){
+      fe_semantic_error(name.loc,"'%s' attribute does not take any arguments",name.text);
+      p_skip_attr_args(p);return;
+    }
+    a->noipa_at=name.loc;return;
+  }
+  if(kind==ATTR_NOINLINE){
+    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"noinline takes no attribute arguments");
+    a->noinline=true;return;
+  }
+  if(kind==ATTR_ALWAYS_INLINE){
+    if(fe_eq(p_peek(p),"("))fe_error(name.loc,"always_inline takes no attribute arguments");
+    a->always_inline=true;return;
+  }
+  if(kind==ATTR_MAYBE_UNUSED){
+    if(p_accept(p,"(")){
+      fe_semantic_error(name.loc,"'%s' attribute does not take any arguments",name.text);
+      p_skip_attr_args(p);return;
+    }
+    a->maybe_unused=true;
+    if(fe_eq(name,"maybe_unused")||fe_eq(name,"__maybe_unused__"))a->maybe_unused_at=name.loc;
+    return;
+  }
+  bool deprecated=kind==ATTR_DEPRECATED||kind==ATTR_LEGACY_DEPRECATED;
+  const char *r=reason(p,name,kind==ATTR_LEGACY_DEPRECATED);
+  if(!r)return;
+  const char **slot=deprecated?&a->deprecated:&a->nodiscard;
+  if(!*slot || (!**slot && *r)){
+    *slot=r;
+    if(kind==ATTR_NODISCARD)a->nodiscard_at=name.loc;
+    else a->deprecated_at=name.loc;
+  }
+}
+void fe_attr_merge(FeAttrs **out,FeAttrs *a) {
+  if(!a)return;
+  FeAttrs *d=attrs_at(out,a->loc);
+  if(a->gnu_const.path)d->gnu_const=a->gnu_const;
+  if(a->noreturn_at.path)d->noreturn_at=a->noreturn_at;
+  if(a->noipa_at.path)d->noipa_at=a->noipa_at;
+  if(a->fallthrough_at.path)d->fallthrough_at=a->fallthrough_at;
+  if(a->cleanup.text)d->cleanup=a->cleanup;
+  if(a->deprecated && (!d->deprecated || !*d->deprecated)){
+    d->deprecated=a->deprecated;d->deprecated_at=a->deprecated_at;
+  }
+  if(a->maybe_unused_at.path)d->maybe_unused_at=a->maybe_unused_at;
+  if(a->nodiscard && (!d->nodiscard || !*d->nodiscard)){
+    d->nodiscard=a->nodiscard;d->nodiscard_at=a->nodiscard_at;
+  }
+  d->packed|=a->packed;
+  d->maybe_unused|=a->maybe_unused;d->used|=a->used;d->retain|=a->retain;d->weak|=a->weak;d->always_inline|=a->always_inline;d->noinline|=a->noinline;d->gnu_inline|=a->gnu_inline;d->uninitialized|=a->uninitialized;d->returns_twice|=a->returns_twice;
+  if(a->visibility){
+    if(d->visibility&&d->visibility!=a->visibility)
+      fe_error(a->loc,"conflicting ELF visibility attributes");
+    d->visibility=a->visibility;
+  }
+  if(a->alias){
+    if(d->alias&&strcmp(d->alias,a->alias))fe_error(a->loc,"conflicting alias targets '%s' and '%s'",d->alias,a->alias);
+    d->alias=a->alias;
+  }
+  if(a->section){
+    if(d->section&&strcmp(d->section,a->section))fe_error(a->loc,"conflicting section attribute names '%s' and '%s'",d->section,a->section);
+    d->section=a->section;
+  }
+}
+static void attr_appertainment(Parser *p,SrcLoc at,const char *name,const char *rule,FeAttrTarget target) {
+  const FeOptions *o=p->options;
+  if(o&&o->no_attributes)return;
+  if(target==ATTR_TYPE_ONLY||target==ATTR_STATEMENT){
+    fe_attr_ignored(p,(Tok){0},(Tok){.text=name,.loc=at});
+    return;
+  }
+  if(o&&(o->pedantic_errors||(o->werror&&!o->quiet)))
+    fe_semantic_error(at,"'%s' attribute %s [-Wattributes]",name,rule);
+  else fe_warn(at,"'%s' attribute %s [-Wattributes]",name,rule);
+}
+void fe_attr_validate(Parser *p,FeAttrs *a,FeAttrTarget target) {
+  if(!a)return;
+  if(a->fallthrough_at.path&&target!=ATTR_NULL_STATEMENT){
+    SrcLoc at=a->fallthrough_at;
+    if(target==ATTR_FILE_ATTR_DECL){
+      const FeOptions *o=p->options;
+      if(!o||!o->no_attributes){
+        if(o&&(o->pedantic_errors||(o->werror&&!o->quiet)))
+          fe_semantic_error(at,"'fallthrough' attribute at top level [-Wattributes]");
+        else fe_warn(at,"'fallthrough' attribute at top level [-Wattributes]");
+      }
+    }else fe_attr_ignored(p,(Tok){0},(Tok){.text="fallthrough",.loc=at});
+    a->fallthrough_at=(SrcLoc){0};
+  }
+  if(target==ATTR_FILE_ATTR_DECL||target==ATTR_NULL_STATEMENT)target=ATTR_STATEMENT;
+  if(a->noipa_at.path&&target!=ATTR_FUNCTION){
+    if(!p->options||!p->options->no_attributes)
+      fe_warn(a->noipa_at,"'noipa' attribute ignored [-Wattributes]");
+    a->noipa_at=(SrcLoc){0};
+  }
+  if(a->gnu_const.path&&target!=ATTR_FUNCTION)
+    fe_warn(a->gnu_const,"'const' attribute ignored [-Wattributes]");
+  if(a->gnu_inline && target!=ATTR_FUNCTION)
+    fe_error(a->loc,"gnu_inline requires a function declaration");
+  if(a->returns_twice && target!=ATTR_FUNCTION)
+    fe_error(a->loc,"returns_twice requires a function declaration");
+  if(a->cleanup.text&&target!=ATTR_OBJECT)fe_warn(a->cleanup.loc,"cleanup attribute ignored on non-object declaration [-Wattributes]");
+  if(a->uninitialized && target!=ATTR_OBJECT)
+    fe_error(a->loc,"uninitialized attribute requires an automatic object");
+  if((a->used||a->retain) && target!=ATTR_FUNCTION && target!=ATTR_OBJECT)
+    fe_error(a->loc,"used and retain require a function or static-storage object declaration");
+  if((a->weak||a->alias) && target!=ATTR_FUNCTION && target!=ATTR_OBJECT)
+    fe_error(a->loc,"weak and alias require a function or object declaration");
+  /* The ELF visibility of the named data/function declaration is not
+     a property of its C-compatible type. */
+  if(a->visibility && target!=ATTR_FUNCTION && target!=ATTR_OBJECT)
+    fe_error(a->loc,"visibility requires a function or object declaration");
+  if(a->section && target!=ATTR_FUNCTION && target!=ATTR_OBJECT)
+    fe_error(a->loc,"section requires a function or static-storage object declaration");
+  if(a->nodiscard && target!=ATTR_FUNCTION && target!=ATTR_TAG_DEF){
+    attr_appertainment(p,a->nodiscard_at,"nodiscard",
+      "can only be applied to functions or to structure, union or enumeration types",target);
+    a->nodiscard=NULL;
+  }
+  if(a->noreturn_at.path&&target!=ATTR_FUNCTION){
+    attr_appertainment(p,a->noreturn_at,"noreturn","can only be applied to functions",target);
+    a->noreturn_at=(SrcLoc){0};
+  }
+  if(a->deprecated && (target==ATTR_LABEL || target==ATTR_TYPE_ONLY || target==ATTR_STATEMENT)){
+    fe_attr_ignored(p,(Tok){0},(Tok){.text="deprecated",.loc=a->deprecated_at});
+    a->deprecated=NULL;a->deprecated_at=(SrcLoc){0};
+  }
+  if(a->maybe_unused && (target==ATTR_TYPE_ONLY || target==ATTR_STATEMENT)){
+    SrcLoc where=a->maybe_unused_at.path?a->maybe_unused_at:a->loc;
+    fe_attr_ignored(p,(Tok){0},(Tok){.text="maybe_unused",.loc=where});
+    a->maybe_unused=false;a->maybe_unused_at=(SrcLoc){0};
+  }
+}
+void fe_attr_deprecated(Parser *p,FeAttrs *a,Tok use) {
+  if(a && a->deprecated && fe_attr_enabled(p->options,FE_DEPRECATED))
+    fe_warn(use.loc,"'%s' is deprecated%s%s [-Wdeprecated-declarations]",use.text,
+            *a->deprecated?": ":"",a->deprecated);
+}
+FeAttrs *fe_tag_attrs(Type *t) {
+  if(t->kind!=TY_STRUCT && t->kind!=TY_UNION && t->kind!=TY_ENUM)return NULL;
+  return (t->tag_identity?t->tag_identity:t)->tag_attrs;
+}
+/* Capture the diagnostic at the call site. A later redeclaration can
+   change the callee's attributes, but cannot change this snapshot. */
+struct FeNoDiscard {
+  const char *reason;
+  SrcLoc declaration;
+  bool from_type;
+};
+void fe_attr_call(Expr *call,const Expr *callee) {
+  /* Direct designators survive ordinary function-to-pointer conversion,
+     the explicit address operator and dereference of that same designator. */
+  while(callee && (callee->kind==X_CAST || callee->kind==X_ADDR || callee->kind==X_DEREF))
+    callee=callee->a;
+  Var *direct=callee&&callee->kind==X_VAR&&callee->var->kind==V_FUNCTION?callee->var:NULL;
+  const char *reason=direct&&direct->attrs?direct->attrs->nodiscard:NULL;
+  bool from_type=!reason;
+  if(from_type){
+    FeAttrs *a=fe_tag_attrs(call->type);
+    if(a)reason=a->nodiscard;
+  }
+  if(reason){
+    FeNoDiscard *record=fe_alloc(sizeof *record);
+    *record=(FeNoDiscard){reason,direct?direct->loc:(SrcLoc){0},from_type};
+    call->nodiscard=record;
+  }
+}
+
+static void check_stmts(Stmt *s);
+static void check_expr(Expr *e,bool discarded);
+static void check_vm(Type *t) {
+  for(;t && (t->kind==TY_ARRAY || t->kind==TY_PTR);t=t->base)
+    check_expr(t->vla_count,false);
+}
+static void check_expr(Expr *e,bool discarded) {
+  if(!e)return;
+  switch(e->kind){
+  case X_CALL:
+    if(discarded && e->type->kind!=TY_VOID && e->nodiscard) {
+      const char *r=e->nodiscard->reason;
+      if(e->nodiscard->from_type){
+        const Type *t=e->type;
+        const char *kind=t->kind==TY_STRUCT?"struct":t->kind==TY_UNION?"union":"enum";
+        fe_warn(e->loc,"ignoring return value of type '%s %s' from nodiscard call%s%s",
+                t->tag_name?kind:"anonymous",t->tag_name?t->tag_name:kind,*r?": ":"",r);
+      }else
+        fe_warn(e->loc,"ignoring return value of nodiscard call%s%s",*r?": ":"",r);
+      if(e->nodiscard->declaration.path)fe_note(e->nodiscard->declaration,"declared here");
+    }
+    check_expr(e->a,false);
+    for(Expr *arg=e->b;arg;arg=arg->next)check_expr(arg,false);
+    return;
+  case X_COMMA:
+    check_expr(e->a,true);check_expr(e->b,discarded);return;
+  case X_COND:
+    check_expr(e->a,false);
+    if(e->b!=e->a)check_expr(e->b,discarded);
+    check_expr(e->c,discarded);return;
+  case X_STMT_EXPR:
+    check_stmts(e->statements);check_expr(e->a,discarded);return;
+  case X_X64_CARRY:case X_INIT_LIST:
+    for(Expr *child=e->a;child;child=child->next)check_expr(child,false);
+    return;
+  case X_CAST: case X_VLA_SIZE: check_vm(e->of_type);break;
+  default:break;
+  }
+  /* Explicit (void) casts consume their direct operand for this warning.
+     A comma nested in that operand may separately discard its left side. */
+  check_expr(e->a,false);check_expr(e->b,false);check_expr(fe_expr_c(e),false);
+}
+static void check_stmts(Stmt *s) {
+  for(;s;s=s->next){
+    if(s->kind==S_DECL && s->var) {
+      check_vm(s->var->type);
+      check_expr(s->var->initializer,false);
+    }
+    if(s->assembly){
+      for(FeAsmArg *a=s->assembly->inputs;a;a=a->next)check_expr(a->expr,false);
+      for(FeAsmArg *a=s->assembly->outputs;a;a=a->next)check_expr(a->expr,false);
+    }
+    check_expr(s->expr,s->kind==S_EXPR);
+    check_expr(s->step,s->kind==S_FOR);
+    check_stmts(s->initial);check_stmts(s->body);check_stmts(s->other);
+  }
+}
+void fe_attr_discarded(Parser *p,Stmt *s) {
+  if((!p->options||!p->options->quiet)&&fe_attr_enabled(p->options,FE_UNUSED_RESULT))check_stmts(s);
+}
+void fe_attr_value(Parser *p,Expr *e) {
+  if((!p->options||!p->options->quiet)&&fe_attr_enabled(p->options,FE_UNUSED_RESULT))check_expr(e,false);
+}

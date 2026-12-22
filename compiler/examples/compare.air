@@ -1,0 +1,7 @@
+fn compare i64 u64 %memcmp u64 %lhs u64 %rhs u64 %len
+    .reg .s32 %result;
+    .reg .s64 %wide;
+
+    call.s32 %result, %memcmp, %lhs, %rhs, %len;
+    cvt.s64.s32 %wide, %result;
+    ret %wide;

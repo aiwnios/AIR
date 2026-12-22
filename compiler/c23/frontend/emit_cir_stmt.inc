@@ -1,0 +1,511 @@
+/* Source control flow is dispatched using C-specific values. The native
+ * adapter alone decides how CIR's two successors map to machine branches. */
+static void cstmt(CL *c,const Stmt *s);
+static CB cuser(CL *c,const char *name,int def,SrcLoc at){
+  CLabel *l=c->labels;
+  while(l&&strcmp(l->name,name))l=l->next;
+  if(!l){l=fe_alloc(sizeof(*l));*l=(CLabel){.name=name,.block=cblock(c),.next=c->labels};c->labels=l;}
+  if(def){if(l->defined)fe_error(at,"duplicate label %s",name);l->defined=true;}return l->block;
+}
+static void cgoto_label(CL *c,const char *label,SrcLoc at){
+  CRegion *dest=c->regions;
+  for(;dest&&(!dest->label||strcmp(dest->label,label));dest=dest->next){}
+  if(!dest)fe_error(at,"undefined label %s",label);
+  cunwind(c,dest->parent,at);
+  cjump(c,cuser(c,label,0,at),at);
+}
+static void casm_statement(CL *c,const Stmt *s){
+  if(cross_asm_statement(c,s))return;
+  CV which=casm(c,s);
+  const Strs *labels=&s->assembly->labels;
+  /* Introduce ordinary CIR blocks instead of letting opaque machine code
+     jump past output writeback, scope teardown, or AIR's allocator state. */
+  for(size_t n=0;n<labels->len;n++){
+    CB taken=cblock(c),next=cblock(c);
+    CV index=cint(c,fe_integer(32,true,3),n+1,s->loc);
+    cbranch(c,cequal(c,c->sint,which,index,s->loc),taken,next,s->loc);
+    cplace(c,taken,s->loc);
+    cgoto_label(c,labels->data[n],s->loc);
+    cplace(c,next,s->loc);
+  }
+}
+static void ccases(CL *c,const Stmt *s,CSwitch *w){
+  for(;s;s=s->next){if(s->kind==S_SWITCH)continue;
+    if(s->kind==S_CASE||s->kind==S_DEFAULT){
+      CCase *x=fe_alloc(sizeof(*x));*x=(CCase){.s=s,.block=cblock(c),.next=w->cases};w->cases=x;
+      if(s->kind==S_DEFAULT){if(w->def)fe_error(s->loc,"duplicate default");w->def=x;}
+    }
+    ccases(c,s->body,w);ccases(c,s->other,w);
+  }
+}
+/* Match AIR's signed word order. AIR already normalizes narrow integer
+ * values; unsigned 64-bit selectors need a sign-bit bias on both sides.
+ * The bias preserves modular distances, including a range across bit 63. */
+static uint64_t cdispatch_key(Expr *e,Type *t){
+  uint64_t key=p_const(NULL,e);
+  if(t->bits==64)return t->uns?cir_switch_order(key):key;
+  uint64_t mask=(UINT64_C(1)<<t->bits)-1;
+  key&=mask;
+  if(!t->uns&&(key&(UINT64_C(1)<<(t->bits-1))))key|=~mask;
+  return key;
+}
+static int ccase_compare(const void *p,const void *q){
+  uint64_t a=cir_switch_order(((const CirSwitchCase *)p)->key);
+  uint64_t b=cir_switch_order(((const CirSwitchCase *)q)->key);
+  return (a>b)-(a<b);
+}
+static bool cdispatch_switch(CL *c,CSwitch *w,CV v,Type *t,CB fallback,SrcLoc loc){
+  /* Small switches already have short direct branches. A >64-bit selector
+     stays on the limb-aware comparison path, and kernel code avoids new
+     indirect branches and inline jump-table data. */
+  if(!c->m->optimize_switches||c->m->kernel_image||!t->bits||t->bits>64)return false;
+  size_t count=0;
+  for(CCase *x=w->cases;x;x=x->next)if(x!=w->def&&!x->s->case_empty)count++;
+  if(count<4)return false;
+  CirSwitchCase *cases=fe_alloc(count*sizeof *cases);
+  size_t n=0;
+  for(CCase *x=w->cases;x;x=x->next)if(x!=w->def&&!x->s->case_empty){
+    uint64_t lo=cdispatch_key(x->s->expr,t);
+    uint64_t span=x->s->step?cdispatch_key(x->s->step,t)-lo:0;
+    cases[n++]=(CirSwitchCase){lo,span,x->block};
+  }
+  qsort(cases,count,sizeof *cases,ccase_compare);
+  if(t->bits==64&&t->uns)v=cv(c,CIR_XOR,t,v,cint(c,t,UINT64_C(1)<<63,loc),loc);
+  CirSwitch *d=fe_alloc(sizeof *d);
+  *d=(CirSwitch){fallback,count,cases};
+  ci(c,(CirInst){.op=CIR_SWITCH,.a=v,.loc=loc,.dispatch=d});
+  c->ended=true;
+  return true;
+}
+static void cdispatch_chain(CL *c,CSwitch *w,CV v,Type *t){
+  for(CCase *x=w->cases;x;x=x->next)if(x!=w->def&&!x->s->case_empty){
+    const Stmt *k=x->s;CB next=cblock(c);
+    uint64_t lo,lohi;p_const_words(NULL,k->expr,&lo,&lohi);
+    CV low=ci(c,(CirInst){.op=CIR_CONST,.type=cir_type(t),.imm=lo,.hi=lohi,.loc=k->loc});
+    CV q;
+    if(k->step){
+      uint64_t hi,hihi;p_const_words(NULL,k->step,&hi,&hihi);
+      /* Modular unsigned subtraction tests the inclusive interval without
+         overflowing a signed endpoint or enumerating its values. */
+      Type *u=fe_integer(t->bits,true,t->rank);
+      CV key=ccast(c,t,v,u,k->loc),base=ccast(c,t,low,u,k->loc);
+      CV span=ci(c,(CirInst){.op=CIR_CONST,.type=cir_type(u),.imm=hi-lo,.hi=hihi-lohi-(hi<lo),.loc=k->loc});
+      CV dist=cminus(c,u,key,base,k->loc);
+      q=cbinary(c,X_LE,u,dist,span,k->loc);
+    } else q=cequal(c,t,v,low,k->loc);
+    cbranch(c,q,x->block,next,k->loc);cplace(c,next,k->loc);
+  }
+}
+/* Flat constant switches can prune before assembly. gcc does this even at
+ * -O0: an unselected sizeof-dispatch arm may deliberately pair a memory
+ * width with a different-width operand ("movw" and an unsigned long).
+ * A user label or a case nested in another statement can be entered
+ * independently; leave those switches to the ordinary CFG lowering. */
+static bool cflat_no_entry(const Stmt *s){
+  for(;s;s=s->next){
+    if(s->kind==S_LABEL||s->kind==S_CASE||s->kind==S_DEFAULT||s->kind==S_SWITCH)return false;
+    if(s->kind==S_DECL&&s->var&&(cvla(s->var->type)||s->var->cleanup_fn))return false;
+    if(!cflat_no_entry(s->body)||!cflat_no_entry(s->other)||!cflat_no_entry(s->initial))return false;
+  }
+  return true;
+}
+static bool ccase_label(const Stmt *s){return s&&(s->kind==S_CASE||s->kind==S_DEFAULT);}
+static uint64_t ccase_order(Expr *e,Type *t){
+  uint64_t v=p_const(NULL,e);
+  if(t->bits<64)v&=(UINT64_C(1)<<t->bits)-1;
+  return t->uns?v:v^(UINT64_C(1)<<(t->bits-1));
+}
+static bool cconstant_switch(CL *c,const Stmt *s){
+  Type *t=s->expr->type;
+  if(c->cross_named||!s->body||s->body->kind!=S_BLOCK||!t->bits||t->bits>64)return false;
+  bool ice=p_is_ice(s->expr);
+  if(!ice&&cstatic_truth(s->expr)!=0)return false;
+  uint64_t zero=t->uns?0:UINT64_C(1)<<(t->bits-1);
+  uint64_t value=ice?ccase_order(s->expr,t):zero;
+  const Stmt *chosen=NULL,*fallback=NULL;
+  for(const Stmt *q=s->body->body;q;q=q->next){
+    const Stmt *k=q;
+    for(;ccase_label(k);k=k->body){
+      if(k->kind==S_DEFAULT) fallback=q;
+      else if(!k->case_empty) {
+        uint64_t lo=ccase_order(k->expr,t),hi=k->step?ccase_order(k->step,t):lo;
+        if(lo<=value&&value<=hi)chosen=q;
+      }
+    }
+    if(ccase_label(q)){if(!cflat_no_entry(k))return false;}
+    else {
+      Stmt single=*q;single.next=NULL;
+      if(!cflat_no_entry(&single))return false;
+    }
+  }
+  if(!ice)(void)cexpr(c,s->expr); /* Preserve calls, arguments and volatile reads. */
+  if(!chosen)chosen=fallback;
+  if(!chosen)return true;
+  CB end=cblock(c),oldb=c->brk;
+  CRegion *outer=c->active,*oldbr=c->breakregion;
+  c->brk=end;c->breakregion=outer;
+  for(const Stmt *q=chosen;q&&!c->ended;q=q->next){
+    const Stmt *k=q;
+    while(ccase_label(k))k=k->body;
+    if(k){Stmt single=*k;single.next=NULL;cstmt(c,&single);}
+  }
+  if(!c->ended&&s->body->lexical_scope)cclose(c,outer,s->loc);
+  c->active=outer;
+  cjump(c,end,s->loc);cplace(c,end,s->loc);
+  c->brk=oldb;c->breakregion=oldbr;
+  return true;
+}
+/* Small exact-trip loops may be expanded at the typed boundary. The fresh
+   induction object cannot be named by the caller unless its address escapes;
+   inspect the full body before deleting any condition. */
+static bool cunroll_var(const Expr *e,const Var *v){
+  return e&&e->kind==X_VAR&&e->var==v;
+}
+static bool cunroll_expr(const Expr *e,const Var *v,unsigned *budget){
+  for(;e;e=e->next){
+    if(!*budget)return false;
+    --*budget;
+    if(e->kind==X_STMT_EXPR||e->kind==X_LABEL_ADDR||e->kind==X_FRAME_ADDRESS||
+       e->kind==X_ALLOCA||e->kind==X_UNREACHABLE||e->kind==X_GNU_SETJMP||
+       e->kind==X_GNU_LONGJMP||p_is_vm(fe_expr_of_type(e)))return false;
+    if((e->kind==X_ADDR||e->kind==X_ASSIGN||e->kind==X_PREINC||
+        e->kind==X_POSTINC||e->kind==X_PREDEC||e->kind==X_POSTDEC)&&cunroll_var(e->a,v))
+      return false;
+    if(!cunroll_expr(e->a,v,budget)||!cunroll_expr(e->b,v,budget)||
+       !cunroll_expr(fe_expr_c(e),v,budget))return false;
+  }
+  return true;
+}
+static bool cunroll_body(const Stmt *s,const Var *v,unsigned *budget){
+  for(;s;s=s->next){
+    if(!*budget)return false;
+    --*budget;
+    switch(s->kind){
+    case S_EMPTY:break;
+    case S_BLOCK:if(!cunroll_body(s->body,v,budget))return false;break;
+    case S_EXPR:if(!cunroll_expr(s->expr,v,budget))return false;break;
+    default:return false;
+    }
+  }
+  return true;
+}
+static bool cunroll_int(Type *t){
+  return t->kind==TY_INT&&t->rank==3&&t->bits==32&&!t->uns&&
+         !t->is_const&&!t->is_volatile&&!t->is_atomic;
+}
+static const Expr *cunroll_literal(const Expr *e){
+  while(e&&cunroll_int(e->type)&&e->kind==X_CAST)e=e->a;
+  return e&&cunroll_int(e->type)&&e->kind==X_INT?e:NULL;
+}
+/* Narrow, non-evaluating recognizer for signed int literals, including
+   the simple arithmetic found in INT_MIN/INT_MAX test bounds. */
+static bool cunroll_bound(const Expr *e,int64_t *out,unsigned depth){
+  if(!e||!depth||!cunroll_int(e->type))return false;
+  int64_t a,b;
+  switch(e->kind){
+  case X_INT:*out=(int32_t)e->integer;return true;
+  case X_CAST:return cunroll_bound(e->a,out,depth-1);
+  case X_NEG:
+    if(!cunroll_bound(e->a,&a,depth-1))return false;
+    *out=-a;
+    break;
+  case X_ADD:case X_SUB:
+    if(!cunroll_bound(e->a,&a,depth-1)||!cunroll_bound(e->b,&b,depth-1))return false;
+    *out=e->kind==X_ADD?a+b:a-b;
+    break;
+  default:return false;
+  }
+  return *out>=INT32_MIN&&*out<=INT32_MAX;
+}
+typedef struct { const Var *index; int64_t start; int step; } CExactIndex;
+static int64_t cexact_loop(const Stmt *s,unsigned *cost,CExactIndex *index){
+  if(s->kind!=S_FOR||s->label)return 0;
+  const Stmt *d=s->initial;
+  if(d&&d->kind==S_BLOCK&&!d->next)d=d->body;
+  if(!d||d->kind!=S_DECL||d->next||!d->var||!d->var->initializer)return 0;
+  Var *v=d->var;
+  const Expr *test=s->expr,*step=s->step;
+  if(v->kind!=V_OBJECT||!v->local||v->tls||v->register_name||!cunroll_int(v->type)||
+     !test||!cunroll_var(test->a,v)||!step||!cunroll_var(step->a,v))return 0;
+  int64_t lo,hi,n=0;
+  if(index){
+    if(!cunroll_bound(v->initializer,&lo,8)||!cunroll_bound(test->b,&hi,8))return 0;
+  }else{
+    const Expr *start=cunroll_literal(v->initializer),*limit=cunroll_literal(test->b);
+    if(!start||!limit)return 0;
+    lo=(int32_t)start->integer;hi=(int32_t)limit->integer;
+  }
+  bool up=step->kind==X_PREINC||step->kind==X_POSTINC;
+  bool down=step->kind==X_PREDEC||step->kind==X_POSTDEC;
+  if(up&&(test->kind==X_LT||test->kind==X_LE)){
+    n=hi-lo+(test->kind==X_LE);
+    if(n>0&&lo+n>INT32_MAX)return 0;
+  }else if(down&&(test->kind==X_GT||test->kind==X_GE)){
+    n=lo-hi+(test->kind==X_GE);
+    if(n>0&&lo-n<INT32_MIN)return 0;
+  }else return 0;
+  if(n<2)return 0;
+  unsigned nodes=64;
+  if(!cunroll_body(s->body,v,&nodes))return 0;
+  *cost=68-nodes;
+  if(index)*index=(CExactIndex){v,lo,up?1:-1};
+  return n;
+}
+/* Filter nonlocal entry and frame observers before considering a loop.
+   Direct calls outside a loop are unmodified; no calls are admitted inside. */
+static bool cunroll_normal_expr(const Expr *e,unsigned *budget){
+  for(;e;e=e->next){
+    if(!*budget)return false;
+    --*budget;
+    if(e->kind==X_STMT_EXPR||e->kind==X_LABEL_ADDR||e->kind==X_FRAME_ADDRESS||
+       e->kind==X_RETURN_ADDRESS||e->kind==X_ALLOCA||e->ordinary_alloca)return false;
+    if(e->kind==X_CALL){
+      const Expr *target=e->a;
+      while(target&&(target->kind==X_CAST||target->kind==X_ADDR))target=target->a;
+      if(!target||target->kind!=X_VAR||target->var->kind!=V_FUNCTION)return false;
+      const Var *fn=target->var;
+      const char *name=linkname(fn);
+      if((fn->attrs&&fn->attrs->returns_twice)||strstr(name,"setjmp")||strstr(name,"longjmp"))return false;
+    }
+    if(!cunroll_normal_expr(e->a,budget)||!cunroll_normal_expr(e->b,budget)||
+       !cunroll_normal_expr(fe_expr_c(e),budget))return false;
+  }
+  return true;
+}
+static bool cunroll_normal_function(const Stmt *s,unsigned *budget){
+  for(;s;s=s->next){
+    if(!*budget)return false;
+    --*budget;
+    if(s->kind==S_ASM||s->kind==S_GOTO||
+       (s->var&&(s->var->cleanup_fn||p_is_vm(s->var->type)||
+                 !cunroll_normal_expr(s->var->initializer,budget))))return false;
+    if(!cunroll_normal_expr(s->expr,budget)||!cunroll_normal_expr(s->step,budget)||
+       !cunroll_normal_function(s->initial,budget)||!cunroll_normal_function(s->body,budget)||
+       !cunroll_normal_function(s->other,budget))return false;
+  }
+  return true;
+}
+static bool cunroll_eligible(const Stmt *body){
+  unsigned scan=4096;
+  return cunroll_normal_function(body,&scan);
+}
+/* Only straight-line typed word expressions. Normal memory accesses keep
+   their C evaluation order and exact execution count. Do not copy calls,
+   special memory operations, address escapes, declarations, or control flow. */
+static bool cunroll_scalar_expr(const Expr *e,const Var *v){
+  for(;e;e=e->next){
+    Type *t=e->type;
+    if(!t||t->is_volatile||t->is_atomic||p_is_vm(fe_expr_of_type(e)))return false;
+    if(!((fe_is_integer(t)&&t->bits<=64)||t->kind==TY_PTR||t->kind==TY_ARRAY))return false;
+    switch(e->kind){
+    case X_VAR:
+      if(e->var->kind!=V_OBJECT||e->var->register_name)return false;
+      break;
+    case X_INT:case X_DEREF:case X_FIELD:case X_INDEX:case X_CAST:
+    case X_NEG:case X_BNOT:case X_NOT:case X_ADD:case X_SUB:case X_MUL:
+    case X_SHL:case X_SHR:case X_AND:case X_XOR:case X_OR:
+    case X_LT:case X_LE:case X_GT:case X_GE:case X_EQ:case X_NE:
+      break;
+    case X_ASSIGN:
+      if(!e->a||cunroll_var(e->a,v)||e->integer==X_DIV||e->integer==X_MOD)return false;
+      break;
+    default:return false;
+    }
+    if(!cunroll_scalar_expr(e->a,v)||!cunroll_scalar_expr(e->b,v)||
+       !cunroll_scalar_expr(fe_expr_c(e),v))return false;
+  }
+  return true;
+}
+static bool cunroll_scalar_body(const Stmt *s,const Var *v){
+  for(;s;s=s->next)switch(s->kind){
+    case S_EMPTY:break;
+    case S_BLOCK:if(!cunroll_scalar_body(s->body,v))return false;break;
+    case S_EXPR:if(!cunroll_scalar_expr(s->expr,v))return false;break;
+    default:return false;
+  }
+  return true;
+}
+static bool cunroll_for(CL *c,const Stmt *s){
+  unsigned cost=0;
+  if(!c->unroll_budget||c->active)return false;
+  CExactIndex iv;
+  int64_t n=cexact_loop(s,&cost,&iv);
+  if(n<2||n>4||(uint64_t)n*cost>c->unroll_budget||
+     iv.index->cleanup_fn||iv.index->native_immediate_alias||iv.index->block_static||
+     iv.index->is_constexpr||iv.index->inferred_vm||!cunroll_scalar_body(s->body,iv.index))return false;
+  c->unroll_budget-=(unsigned)n*cost;
+  /* The exact analysis proved the initial and final values fit signed int.
+     The loop-declared object has no observable identity or writes from the
+     body; no need to materialize its initializer or step after cloning. */
+  c->unroll_index=iv.index;
+  for(unsigned k=0;k<(unsigned)n;k++){
+    c->unroll_value=iv.start+(int64_t)k*iv.step;
+    cstmt(c,s->body);
+  }
+  c->unroll_index=NULL;
+  return true;
+}
+/* Form two straight-line traces by duplicating a cheap return tail at
+   an adjacent if/return join. No labels or computed entries can name the
+   tail; each original arm still evaluates it exactly once. */
+static bool ctrace_leaf(const Expr *e,unsigned *cost){
+  if(!e)return true;
+  if(!*cost||e->next||fe_expr_c(e)||!fe_is_integer(e->type)||e->type->bits>64||
+     e->type->is_volatile||e->type->is_atomic)return false;
+  --*cost;
+  switch(e->kind){
+  case X_INT:case X_VAR:return true;
+  case X_CAST:case X_NEG:case X_BNOT:case X_NOT:
+    return ctrace_leaf(e->a,cost);
+  case X_ADD:case X_SUB:case X_AND:case X_OR:case X_XOR:
+    return ctrace_leaf(e->a,cost)&&ctrace_leaf(e->b,cost);
+  default:return false;
+  }
+}
+static bool ctrace_return(CL *c,const Stmt *s){
+  if(!c->trace_budget||!s->next||s->next->kind!=S_RETURN||p_is_ice(s->expr))
+    return false;
+  const Stmt *tail=s->next;unsigned cost=5,arm_budget=32;
+  if(!ctrace_leaf(tail->expr,&cost)||!cunroll_body(s->body,NULL,&arm_budget)||
+     !cunroll_body(s->other,NULL,&arm_budget))return false;
+  cost=9-cost; /* duplicated scalar ops + estimated native return machinery */
+  if(cost>c->trace_budget)return false;
+  c->trace_budget-=cost;
+  CB yes=cblock(c),no=cblock(c);
+  cstatement_condition(c,s->expr,yes,no,s->loc);
+  for(unsigned arm=0;arm<2;arm++){
+    cplace(c,arm?no:yes,s->loc);
+    cstmt(c,arm?s->other:s->body);
+    /* cstmt must not follow the original return's source successor. */
+    Stmt once=*tail;once.next=NULL;
+    cstmt(c,&once);
+  }
+  return true;
+}
+static void cstmt(CL *c,const Stmt *s){
+  for(;s;s=s->next){
+    if(c->ended && s->kind!=S_CASE&&s->kind!=S_DEFAULT&&s->kind!=S_LABEL)cplace(c,cblock(c),s->loc);
+    switch(s->kind){
+    case S_EMPTY:break;
+    case S_ASM:casm_statement(c,s);break;
+    case S_BLOCK:{
+      CRegion *outer=c->active;cstmt(c,s->body);
+      if(s->lexical_scope)cclose(c,outer,s->loc);
+      break;
+    }
+    case S_EXPR:if(s->expr)cstatement_value(c,s->expr);break;
+    case S_DECL:cdecl(c,s);break;
+    case S_RETURN:{
+      CV r=s->expr?cstatement_value(c,s->expr):0;
+      if(c->inline_return){
+        const CInlineReturn *result=c->inline_return;
+        if(result->slot||result->direct){
+          r=ccast(c,s->expr->type,r,result->type,s->loc);
+          r=ccast(c,result->type,r,result->call_type,s->loc);
+          if(result->direct){*result->direct=r;break;}
+          cstore(c,result->call_type,result->slot,r,s->loc);
+        }
+        /* Admission excludes callee cleanup; do not unwind caller storage. */
+        cjump(c,result->end,s->loc);break;
+      }
+      if(s->expr)r=ccast(c,s->expr->type,r,c->fn->type->base,s->loc);
+      if(chas_cleanup(c)){
+        /* Scalar values are already captured in CIR. Aggregate values are
+           represented by an address, so save the return object before a
+           callback can mutate its storage or restore an older VLA mark. */
+        if(r&&crecord(c->fn->type->base)){
+          Type *t=c->fn->type->base;CV copy=ctmp(c,t,s->loc);
+          cstore(c,t,copy,r,s->loc);r=copy;
+        }
+        cunwind(c,NULL,s->loc);
+      }
+      cret(c,r,s->loc);break;
+    }
+    case S_IF:{
+      if(ctrace_return(c,s)){s=s->next;break;}
+      CB yes=cblock(c),end=cblock(c),no=s->other?cblock(c):end;
+      cstatement_condition(c,s->expr,yes,no,s->loc);
+      cplace(c,yes,s->loc);cstmt(c,s->body);cjump(c,end,s->loc);
+      if(s->other){cplace(c,no,s->loc);cstmt(c,s->other);cjump(c,end,s->loc);}
+      cplace(c,end,s->loc);break;
+    }
+    case S_WHILE:case S_FOR:case S_DO:{
+      if(cunroll_for(c,s))break;
+      CB oldb=c->brk,oldc=c->cont,body=cblock(c),test=cblock(c),end=cblock(c);
+      CRegion *outer=c->active,*oldbr=c->breakregion,*oldcr=c->contregion;
+      CB step=s->kind==S_FOR?cblock(c):test;c->brk=end;c->cont=step;
+      cstmt(c,s->initial);
+      c->breakregion=c->contregion=c->active;
+      if(c->peel_budget){
+        unsigned cost=0;
+        if(cexact_loop(s,&cost,NULL)&&cost<=c->peel_budget){
+          /* The initial condition is provably true. Place the first
+             iteration before the loop header; retain the ordinary guard,
+             body, and step for all subsequent iterations. */
+          c->peel_budget-=cost;
+          cstmt(c,s->body);
+          (void)cexpr(c,s->step);
+        }
+      }
+      cjump(c,s->kind==S_DO?body:test,s->loc);
+      cplace(c,test,s->loc);if(s->expr)cstatement_condition(c,s->expr,body,end,s->loc);else cjump(c,body,s->loc);
+      CNamedControl named={s,end,step,c->contregion,c->named};
+      cplace(c,body,s->loc);
+      if(s->label)c->named=&named;
+      cstmt(c,s->body);c->named=named.outer;
+      cjump(c,step,s->loc);
+      if(s->kind==S_FOR){cplace(c,step,s->loc);if(s->step)cexpr(c,s->step);cjump(c,test,s->loc);}
+      cplace(c,end,s->loc);cclose(c,outer,s->loc);
+      c->brk=oldb;c->cont=oldc;c->breakregion=oldbr;c->contregion=oldcr;break;
+    }
+    case S_BREAK:case S_CONTINUE:{
+      bool br=s->kind==S_BREAK;
+      CB dest=br?c->brk:c->cont;CRegion *scope=br?c->breakregion:c->contregion;
+      if(s->named_target){
+        CNamedControl *f=c->named;
+        while(f&&f->stmt!=s->named_target)f=f->outer;
+        if(!f)fe_error(s->loc,"named control target was not lowered");
+        dest=br?f->br:f->cont;scope=f->scope;
+      }
+      if(dest==CNO)fe_error(s->loc,"jump outside enclosing construct");
+      cunwind(c,scope,s->loc);
+      cjump(c,dest,s->loc);break;
+    }
+    case S_LABEL:{
+      CB b=cuser(c,s->label,1,s->loc);cjump(c,b,s->loc);cplace(c,b,s->loc);
+      if(s->address_taken)ci(c,(CirInst){.op=CIR_LABEL_MARK,
+        .sym=cir_c_label(c->m,c->fn,s->label),.loc=s->loc});
+      cstmt(c,s->body);break;
+    }
+    case S_GOTO:{
+      if(s->expr){
+        CV addr=cexpr(c,s->expr);
+        ci(c,(CirInst){.op=CIR_INDIRECT_JUMP,.a=addr,.loc=s->loc});c->ended=true;break;
+      }
+      if(!s->label)fe_error(s->loc,"C IR goto lacks a target");
+      cgoto_label(c,s->label,s->loc);break;
+    }
+    case S_CASE:case S_DEFAULT:{
+      CCase *x=c->sw?c->sw->cases:NULL;while(x&&x->s!=s)x=x->next;
+      if(!x)fe_error(s->loc,"case outside switch");
+      cjump(c,x->block,s->loc);cplace(c,x->block,s->loc);cstmt(c,s->body);break;
+    }
+    case S_SWITCH:{
+      if(!s->label&&cconstant_switch(c,s))break;
+      CV v=cexpr(c,s->expr);CB end=cblock(c),oldb=c->brk;CSwitch w={.prev=c->sw};ccases(c,s->body,&w);c->sw=&w;c->brk=end;
+      CRegion *oldbr=c->breakregion;c->breakregion=c->active;
+      Type *t=s->expr->type;
+      CB fallback=w.def?w.def->block:end;
+      if(!cdispatch_switch(c,&w,v,t,fallback,s->loc))
+        cdispatch_chain(c,&w,v,t);
+      CNamedControl named={s,end,CNO,c->breakregion,c->named};
+      cjump(c,fallback,s->loc);
+      if(s->label)c->named=&named;
+      cstmt(c,s->body);c->named=named.outer;
+      cjump(c,end,s->loc);cplace(c,end,s->loc);
+      c->sw=w.prev;c->brk=oldb;c->breakregion=oldbr;break;
+    }
+    default:fe_error(s->loc,"unsupported statement kind %d in direct C IR",s->kind);
+    }
+  }
+}

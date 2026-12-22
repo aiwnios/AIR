@@ -1,0 +1,67 @@
+# Shared by standalone AIR and the in-tree Aiwnios/AIR toolchain build.
+function(air_add_shared_cir_unit_test air_dir)
+  add_executable(test_air_shared_cir "${air_dir}/tests/shared_cir/test_scalar.c")
+  target_include_directories(test_air_shared_cir PRIVATE "${air_dir}/include")
+  target_compile_features(test_air_shared_cir PRIVATE c_std_11)
+  add_test(NAME air_shared_cir_descriptor COMMAND test_air_shared_cir)
+  add_executable(test_air_shared_cir_columns "${air_dir}/tests/shared_cir/test_columns.c")
+  target_include_directories(test_air_shared_cir_columns PRIVATE "${air_dir}/include")
+  target_compile_features(test_air_shared_cir_columns PRIVATE c_std_11)
+  add_test(NAME air_shared_cir_columns_descriptor COMMAND test_air_shared_cir_columns)
+  add_executable(test_air_shared_cir_cfg "${air_dir}/tests/shared_cir/test_cfg_diamond.c")
+  target_include_directories(test_air_shared_cir_cfg PRIVATE "${air_dir}/include")
+  target_compile_features(test_air_shared_cir_cfg PRIVATE c_std_11)
+  add_test(NAME air_shared_cir_cfg_descriptor COMMAND test_air_shared_cir_cfg)
+  add_executable(test_air_shared_cir_phi "${air_dir}/tests/shared_cir/test_cfg_phi.c")
+  target_include_directories(test_air_shared_cir_phi PRIVATE "${air_dir}/include")
+  target_compile_features(test_air_shared_cir_phi PRIVATE c_std_11)
+  add_test(NAME air_shared_cir_phi_descriptor COMMAND test_air_shared_cir_phi)
+  if(EXISTS "${air_dir}/tests/shared_cir/test_loop_slot.c")
+    add_executable(test_air_shared_cir_loop "${air_dir}/tests/shared_cir/test_loop_slot.c")
+    target_include_directories(test_air_shared_cir_loop PRIVATE "${air_dir}/include")
+    target_compile_features(test_air_shared_cir_loop PRIVATE c_std_11)
+    add_test(NAME air_shared_cir_loop_descriptor COMMAND test_air_shared_cir_loop)
+  endif()
+  if(EXISTS "${air_dir}/tests/shared_cir/test_shared_cir_core.c")
+    add_executable(test_air_shared_cir_core
+      "${air_dir}/tests/shared_cir/test_shared_cir_core.c"
+      "${air_dir}/src/cir.c" "${air_dir}/src/abi_profile.c")
+    target_include_directories(test_air_shared_cir_core PRIVATE "${air_dir}/include")
+    target_compile_features(test_air_shared_cir_core PRIVATE c_std_11)
+    add_test(NAME air_shared_cir_core COMMAND test_air_shared_cir_core)
+  endif()
+  if(EXISTS "${air_dir}/tests/shared_cir/test_shared_cir_equivalence.c")
+    add_executable(test_air_shared_cir_equivalence
+      "${air_dir}/tests/shared_cir/test_shared_cir_equivalence.c"
+      "${air_dir}/src/cir.c" "${air_dir}/src/abi_profile.c")
+    target_include_directories(test_air_shared_cir_equivalence PRIVATE "${air_dir}/include")
+    target_compile_features(test_air_shared_cir_equivalence PRIVATE c_std_11)
+    add_test(NAME air_shared_cir_equivalence COMMAND test_air_shared_cir_equivalence)
+  endif()
+  if(EXISTS "${air_dir}/tests/shared_cir/test_call_clobber_abi.c")
+    add_executable(test_air_shared_cir_call_clobber
+      "${air_dir}/tests/shared_cir/test_call_clobber_abi.c"
+      "${air_dir}/src/cir.c" "${air_dir}/src/abi_profile.c")
+    target_include_directories(test_air_shared_cir_call_clobber PRIVATE "${air_dir}/include")
+    target_compile_features(test_air_shared_cir_call_clobber PRIVATE c_std_11)
+    add_test(NAME air_shared_cir_call_clobber_abi COMMAND test_air_shared_cir_call_clobber)
+  endif()
+endfunction()
+
+function(air_add_shared_cir_c23_test air_dir)
+  set(trace_arg)
+  if(AIR_TEST_SHARED_CIR_TRACE)
+    target_compile_definitions(airc23-fe PRIVATE AIR_EXPERIMENTAL_SHARED_CIR_SCALAR=2)
+    set(trace_arg --require-trace)
+  endif()
+  add_test(NAME air_c23_shared_cir
+    COMMAND "${Python3_EXECUTABLE}" "${air_dir}/tests/shared_cir/check.py"
+      --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}" ${trace_arg})
+  set_tests_properties(air_c23_shared_cir PROPERTIES TIMEOUT 90)
+  if(EXISTS "${air_dir}/tests/shared_cir/check_shared_cir_migration.py")
+    add_test(NAME air_c23_shared_cir_migration
+      COMMAND "${Python3_EXECUTABLE}" "${air_dir}/tests/shared_cir/check_shared_cir_migration.py"
+        --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_shared_cir_migration PROPERTIES TIMEOUT 90)
+  endif()
+endfunction()
