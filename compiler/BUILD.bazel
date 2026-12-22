@@ -942,7 +942,11 @@ cc_library(
 
 cc_binary(
     name = "airc23-fe",
-    srcs = glob(["c23/frontend/*.c"]) + AIRCC_ASM,
+    srcs = glob(["c23/frontend/*.c"], exclude = [
+        "c23/frontend/cir_full_artifact.c",
+        "c23/frontend/cir_full_lto.c",
+        "c23/frontend/cir_lto.c",
+    ]) + AIRCC_ASM,
     linkopts = ["-lm", "-pthread"],
     target_compatible_with = AIRCC_NATIVE,
     deps = [":air", ":aircc_internal_headers"],
@@ -992,8 +996,6 @@ cc_binary(
     srcs = [
         "c23/e2k_pack.c",
         "c23/native_driver.c",
-        "c23/native_lto_elf.c",
-        "c23/thin_index.c",
     ] + AIRCC_ASM,
     data = [":airc23-fe", ":aircc_headers", ":aircc-posit"],
     linkopts = ["-lm", "-pthread"],
@@ -1028,5 +1030,15 @@ py_test(
     main = "tests/c23/loop-idioms/check.py",
     args = ["--aircc", "$(rootpath :aircc)", "--cc", "gcc"],
     data = [":aircc"] + glob(["tests/c23/loop-idioms/*.c"]),
+    target_compatible_with = AIRCC_NATIVE,
+)
+
+py_test(
+    name = "aircc_lto_policy_test",
+    size = "small",
+    srcs = ["tests/c23/lto_policy.py"],
+    main = "tests/c23/lto_policy.py",
+    args = ["$(rootpath :aircc)", "$(rootpath :airc23-fe)"],
+    data = [":aircc", ":airc23-fe"],
     target_compatible_with = AIRCC_NATIVE,
 )

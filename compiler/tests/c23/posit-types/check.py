@@ -91,7 +91,7 @@ def main():
             must(result.returncode == 1 and expected in result.stderr and not out.exists(),
                  f"{name}: expected {expected!r}, got {result.returncode} {result.stderr!r}")
         src.write_text("void f(void){_Posit32 a={};}\n")
-        for flags in (("-std=gnu17",), ("-emit-llvm", "-S"), ("-flto=thin", "-O2"), ("-flto=full", "-O2"),
+        for flags in (("-std=gnu17",), ("-emit-llvm", "-S"),
                       ("-mabi=ms",), ("-mcmodel=kernel", "-fno-pic")):
             result = run(cc, *flags, "-c", src, "-o", out)
             must(result.returncode == 1 and "posit types require native" in result.stderr and not out.exists(),
@@ -99,7 +99,7 @@ def main():
         src.write_text("#if __has_builtin(__builtin_air_posit32_from_bits)\n#error bad feature claim\n#endif\nint x;\n")
         result = run(cc, "-std=gnu17", "-E", src, "-o", os.devnull)
         must(result.returncode == 0, result.stderr)
-    print(f"POSIT_SOURCE_TYPES_PASS: O0/O2 x 4096 patterns, {len(cases)} source rejections, 6 mode rejections")
+    print(f"POSIT_SOURCE_TYPES_PASS: O0/O2 x 4096 patterns, {len(cases)} source rejections, 4 mode rejections")
 
 
 if __name__ == "__main__":

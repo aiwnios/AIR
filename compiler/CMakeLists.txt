@@ -307,39 +307,16 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_llvm_globals COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_globals_review.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_globals PROPERTIES SKIP_RETURN_CODE 77)
-    add_executable(air_c23_thin_cache_test tests/c23/thin_cache_cli.c c23/thin_cache.c)
-    add_test(NAME air_c23_thin_cache COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/thin_cache.py" "$<TARGET_FILE:air_c23_thin_cache_test>"
-      "${CMAKE_C_COMPILER}")
-    add_executable(air_c23_thin_index_test tests/c23/thin_index_cli.c c23/thin_index.c)
-    add_test(NAME air_c23_thin_index COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/thin_index.py" "$<TARGET_FILE:airc23-fe>"
-      "$<TARGET_FILE:air_c23_thin_index_test>" "${CMAKE_C_COMPILER}")
     foreach(vendor_lto IN ITEMS gcc full thin)
       add_test(NAME air_c23_foreign_lto_${vendor_lto} COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_foreign_lto.py" "$<TARGET_FILE:aircc>" "${vendor_lto}")
       set_tests_properties(air_c23_foreign_lto_${vendor_lto} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
-    add_test(NAME air_c23_native_lto COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_lto.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
-    add_test(NAME air_c23_native_thin_jobs COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_thin_jobs.py" "$<TARGET_FILE:aircc>")
-    add_test(NAME air_c23_native_lto_modes COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_lto_modes.py" "$<TARGET_FILE:aircc>")
-    add_test(NAME air_c23_native_lto_objects COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_lto_objects.py" "$<TARGET_FILE:aircc>")
-    add_executable(air_c23_full_artifact_unit tests/c23/full_artifact_unit.c c23/frontend/cir_full_artifact.c)
-    target_compile_features(air_c23_full_artifact_unit PRIVATE c_std_11)
-    target_include_directories(air_c23_full_artifact_unit PRIVATE c23/frontend
-      "${CMAKE_CURRENT_SOURCE_DIR}/include")
-    add_test(NAME air_c23_native_full_artifact_format COMMAND "$<TARGET_FILE:air_c23_full_artifact_unit>")
-    add_test(NAME air_c23_native_full_lto_cfg COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_lto_cfg.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
-    add_test(NAME air_c23_ias_lto_routes COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_lto_cfg.py" "$<TARGET_FILE:aircc>"
-      "${CMAKE_C_COMPILER}" --integrated-as)
-    add_test(NAME air_c23_native_full_lto COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_lto.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    # Native AIR LTO transport/optimizer tests no longer describe an active
+    # compiler mode. LLVM/foreign-link tests remain independently registered.
+    add_test(NAME air_c23_lto_policy COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/lto_policy.py"
+      "$<TARGET_FILE:aircc>" "$<TARGET_FILE:airc23-fe>")
     add_test(NAME air_c23_native_asm_side_sections COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/asm_side_sections.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc")

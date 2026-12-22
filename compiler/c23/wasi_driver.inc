@@ -58,7 +58,7 @@ static void compile(const Options *o) {
         error("integrated assembly does not support assembler passthrough flags", NULL);
     if (o->emit_llvm)
         error("-emit-llvm is not supported in WASI aircc", NULL);
-    if (o->lto != LTO_OFF || o->thin_jobs)
+    if (o->lto != LTO_OFF)
         error("LTO is not supported in WASI aircc", NULL);
     if (o->mode16 || o->march_i386 || o->regparm3 || o->stack_boundary2)
         error("-m16 / i386 assembly mode is not supported in WASI aircc", NULL);

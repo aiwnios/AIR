@@ -17,10 +17,7 @@
 #include <unistd.h>
 
 #include "debug_flags.h"
-#include "lto_protocol.h"
 #ifndef AIR_C23_WASI_HOST
-#include "thin_index.h"
-#include "native_lto_elf.h"
 #include "e2k_pack.h"
 #include "ias/ias.h"
 #endif
@@ -40,7 +37,7 @@ typedef struct { char **v; size_t n, cap; } Args;
 typedef enum { C_SOURCE, C_PREPROCESSED, ASM_INPUT, ASM_CPP, ELF_INPUT, LINK_OPTION } InputKind;
 typedef struct { InputKind kind; const char *path; } Input;
 typedef enum { LINK, OBJECT, ASSEMBLY, SYNTAX, PREPROCESS, DEPENDENCIES, DUMP_CIR } Stage;
-typedef enum { LTO_OFF, LTO_BOUNDED, LTO_THIN, LTO_FULL } LtoMode;
+typedef enum { LTO_OFF, LLVM_LTO_THIN, LLVM_LTO_FULL } LtoMode;
 typedef enum {
     TARGET_X86_64 = 0,
     TARGET_AARCH64 = 1,
@@ -78,7 +75,6 @@ typedef struct {
     LtoMode lto;
     TargetKind target;
     AirAbiProfile abi_profile;
-    unsigned thin_jobs;
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
     bool unroll_loops, scalar_mem2reg, emit_llvm, integrated_as;
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
@@ -121,16 +117,6 @@ static bool among(const char *s, const char *const *values) {
 static const char *env_or(const char *name, const char *fallback) {
     const char *s = getenv(name);
     return s && *s ? s : fallback;
-}
-static unsigned parse_thin_jobs(const char *s) {
-    unsigned n=0;
-    for (; *s; ++s) {
-        if (*s<'0' || *s>'9') break;
-        n=10*n+(unsigned)(*s-'0');
-        if (n>AIR_C23_LTO_MAX_UNITS) break;
-    }
-    if (*s || !n) error("--air-thin-jobs requires a count from 1 to 32",NULL);
-    return n;
 }
 static const char *slice(const char *s, size_t n) {
     char *p = malloc(n+1);
@@ -514,10 +500,11 @@ static void parse(Options *o, const Args *a) {
             o->unroll_loops=eq(s,"-funroll-loops");
         else if (eq(s,"-finline-small-functions") || eq(s,"-fno-inline-small-functions") || eq(s,"-fno-inline"))
             push(&o->frontend,s);
-        else if (prefix(s,"--air-thin-jobs=")) o->thin_jobs=parse_thin_jobs(s+sizeof("--air-thin-jobs=")-1);
+        else if (prefix(s,"--air-thin-jobs=") || prefix(s,"--air-full-") ||
+                 prefix(s,"--air-thin-") || prefix(s,"--air-lto-"))
+            error("native AIR LTO is not supported",s);
         else if (eq(s,"-flto") || eq(s,"-flto=thin") || eq(s,"-flto=full") || eq(s,"-fno-lto"))
-            o->lto=eq(s,"-flto=full")?LTO_FULL:eq(s,"-flto=thin")?LTO_THIN:
-                   eq(s,"-flto")?LTO_BOUNDED:LTO_OFF;
+            o->lto=eq(s,"-fno-lto")?LTO_OFF:eq(s,"-flto=thin")?LLVM_LTO_THIN:LLVM_LTO_FULL;
         else if (among(s,opt_levels)) {
             o->llvm_opt=s;
             o->optimize=eq(s,"-O2") || eq(s,"-O3");
@@ -918,48 +905,6 @@ static void add_deps(const Options *o, Args *args, const char *raw, const char *
     push(args,"-MT"); push(args,target);
     if (o->phony) push(args,"-MP");
 }
-static bool has_ir_objects(const Options *o) {
-    return o->lto==LTO_FULL||o->lto==LTO_THIN;
-}
-static void check_lto(const Options *o) {
-    bool fat_compile=has_ir_objects(o)&&o->stage==OBJECT;
-    if ((o->stage!=LINK&&!fat_compile) || !o->optimize || o->debug || o->dep || o->mode16 ||
-        (o->x64_abi&&!eq(o->x64_abi,"-mabi=sysv")))
-        error("AIR -flto requires an -O2 or -O3 x86-64 SysV executable link without -g or dependency-only modes",NULL);
-    if (!eq(o->linker,"gcc") || !eq(o->assembler,"as") || o->assembler_flags.n || o->runtime)
-        error("AIR -flto requires the default system assembler/linker and no custom runtime",NULL);
-    size_t units=0, objects=0;
-    bool library_seen=false;
-    for (size_t i=0;i<o->count;++i) {
-        Input in=o->inputs[i];
-        if (in.kind==C_SOURCE && !eq(in.path,"-")) {
-            if (o->lto==LTO_FULL && library_seen)
-                error("AIR Full LTO requires libraries after all source files",in.path);
-            ++units; continue;
-        }
-        if (!fat_compile&&has_ir_objects(o)&&in.kind==ELF_INPUT) {
-            if(o->lto==LTO_FULL&&library_seen)
-                error("AIR Full LTO requires libraries after all objects",in.path);
-            ++objects;continue;
-        }
-        if (!fat_compile&&in.kind==LINK_OPTION && (eq(in.path,"-lm") || eq(in.path,"-ldl"))) {
-            library_seen=true; continue;
-        }
-        if (!fat_compile&&in.kind==LINK_OPTION && (eq(in.path,"-pthread") || eq(in.path,"-pie") || eq(in.path,"-no-pie"))) continue;
-        error("AIR -flto does not support this input or link option",in.path);
-    }
-    if (fat_compile) {
-        if(!units||units>AIR_C23_LTO_MAX_UNITS||eq(o->output,"-"))
-            error("AIR LTO compilation requires 1 to 32 C source files and file output",NULL);
-        return;
-    }
-    if (objects&&units) error("AIR LTO requires either all C sources or all AIR LTO objects",NULL);
-    if (objects) {
-        if(objects<2||objects>AIR_C23_LTO_MAX_UNITS)
-            error("AIR LTO requires 2 to 32 AIR LTO objects",NULL);
-    } else if (units<2||units>AIR_C23_LTO_MAX_UNITS)
-        error("AIR -flto requires 2 to 32 C source files in one source-to-executable invocation",NULL);
-}
 static void assemble_internal(const Options *o, const char *input, const char *output,
                               const char *source_name) {
     if (o->verbose || o->dry)
@@ -977,8 +922,7 @@ static void assemble_internal(const Options *o, const char *input, const char *o
         error(status==1?"unsupported by the integrated assembler":
               "integrated assembly failed",*reason?reason:source_name);
 }
-/* Keep the assembler dispatch shared by ordinary, Thin and Full paths.
- * A selected assembler backend must not be bypassed by an LTO mode. */
+/* Dispatch AIR native assembly without conflating it with LLVM emission. */
 static void assemble_native(const Options *o,InputKind kind,
                             const char *assembly,const char *object) {
     if(o->integrated_as) {
@@ -997,115 +941,6 @@ static void assemble_native(const Options *o,InputKind kind,
     run(o,&cmd);free(cmd.v);
 }
 
-typedef struct {
-    Args flags;
-    const char *input, *assembly, *object, *out, *diag;
-    InputKind kind;
-    pid_t pid;
-    int status;
-} ThinJob;
-
-static void redirect_thin_log(const char *path,int dst) {
-    int fd=open(path,O_WRONLY|O_CREAT|O_EXCL,0600);
-    if (fd<0) error("cannot create ThinLTO worker log",path);
-    if (fd!=dst) {
-        if (dup2(fd,dst)<0) error("cannot redirect ThinLTO worker log",strerror(errno));
-        close(fd);
-    }
-}
-static void relay_thin_log(const char *path,FILE *dst) {
-    FILE *f=fopen(path,"rb");
-    if (!f && errno==ENOENT) return; /* worker could not initialize its log */
-    if (!f) error("cannot read ThinLTO worker log",path);
-    char buf[8192];
-    size_t n;
-    while ((n=fread(buf,1,sizeof buf,f))!=0)
-        if (fwrite(buf,1,n,dst)!=n) error("cannot replay ThinLTO worker log",path);
-    if (ferror(f)||fclose(f)||fflush(dst)) error("cannot replay ThinLTO worker log",path);
-}
-static void run_thin_jobs(const Options *o,ThinJob *jobs,size_t count) {
-    size_t started=0,active=0;
-    bool failed=false;
-    int start_error=0;
-    if (fflush(NULL)) error("cannot flush before starting ThinLTO workers",NULL);
-    while ((!failed&&started<count)||active) {
-        while (!failed&&started<count&&active<o->thin_jobs) {
-            ThinJob *job=&jobs[started];
-            pid_t pid=fork();
-            if (pid<0) { start_error=errno;failed=true;break; }
-            if (!pid) {
-                /* run() can exit on backend failure. Only the parent owns
-                 * scratch cleanup; another worker may still be using it. */
-                tempdir=NULL;
-                redirect_thin_log(job->diag,STDERR_FILENO);
-                redirect_thin_log(job->out,STDOUT_FILENO);
-                frontend(o,&job->flags,"--emit-air-asm",job->assembly,job->input);
-                assemble_native(o,job->kind,job->assembly,job->object);
-                _exit(0);
-            }
-            job->pid=pid;
-            ++started;++active;
-        }
-        if (!active) break;
-        int status;
-        pid_t pid;
-        do pid=waitpid(-1,&status,0); while (pid<0&&errno==EINTR);
-        if (pid<0) error("cannot wait for ThinLTO worker",strerror(errno));
-        for (size_t j=0;j<started;++j) if (jobs[j].pid==pid) {
-            jobs[j].pid=0;
-            jobs[j].status=WIFEXITED(status)?WEXITSTATUS(status):
-                           WIFSIGNALED(status)?128+WTERMSIG(status):1;
-            if (jobs[j].status) failed=true;
-            --active;
-            break;
-        }
-    }
-    int first_error=0;
-    /* Wait for every started worker before reading logs, deleting scratch
-     * paths or entering the final link. Report in input order. */
-    for (size_t j=0;j<started;++j) {
-        relay_thin_log(jobs[j].out,stdout);
-        relay_thin_log(jobs[j].diag,stderr);
-        if (!first_error) first_error=jobs[j].status;
-    }
-    if (first_error) exit(first_error);
-    if (start_error) error("cannot start ThinLTO worker",strerror(start_error));
-}
-
-static void full_link(const Options *o) {
-    Args flags={0},link={0};
-    const char *primary=NULL;
-    const char *assembly=scratch_path("full",".s"), *obj=scratch_path("full",".o");
-    push(&flags,"--air-full-executable");
-    for (size_t i=0;i<o->count;++i) {
-        Input in=o->inputs[i];
-        if(in.kind!=C_SOURCE&&in.kind!=ELF_INPUT)continue;
-        const char *path=in.path;
-        if(in.kind==ELF_INPUT) {
-            if(!primary)push(&flags,"--air-full-object-input");
-            char stem[32];snprintf(stem,sizeof(stem),"full%zu",i);
-            path=scratch_path(stem,".cirblob");
-            if(!o->dry) {
-                const char *why=air_full_elf_extract(absolute(in.path),path);
-                if(why)error(why,in.path);
-            }
-        } else if(path[0]=='-')path=absolute(path);
-        if(!primary) primary=path;
-        else push(&flags,cat("--air-full-unit=",path));
-    }
-    frontend(o,&flags,"--emit-air-asm",assembly,primary);
-    assemble_native(o,C_SOURCE,assembly,obj);
-    push(&link,o->linker);
-    bool inserted=false;
-    for (size_t i=0;i<o->count;++i) {
-        if(o->inputs[i].kind==C_SOURCE||o->inputs[i].kind==ELF_INPUT) {
-            if(!inserted){push(&link,obj);inserted=true;}
-        } else push(&link,o->inputs[i].path);
-    }
-    push(&link,"-o");push(&link,o->output?o->output:"a.out");
-    run(o,&link);
-    free(flags.v);free(link.v);
-}
 static void check_llvm(const Options *o) {
     if (o->stage!=ASSEMBLY && o->stage!=OBJECT)
         error("-emit-llvm requires -S (LLVM IR) or -c (LLVM bitcode)",NULL);
@@ -1137,7 +972,7 @@ static void emit_llvm_units(const Options *o) {
         push(&cmd,o->llvm_opt?o->llvm_opt:"-O0");
         push(&cmd,"-x");push(&cmd,"ir");
         push(&cmd,"-c");push(&cmd,"-emit-llvm");
-        if(o->lto)push(&cmd,o->lto==LTO_THIN?"-flto=thin":"-flto=full");
+        if(o->lto)push(&cmd,o->lto==LLVM_LTO_THIN?"-flto=thin":"-flto=full");
         push(&cmd,ir);push(&cmd,"-o");push(&cmd,bc);
         run(o,&cmd);free(cmd.v);
         if(!o->dry)publish(bc,output);
@@ -1162,11 +997,9 @@ static void compile(const Options *o) {
         }
     }
 #endif
-    if (o->thin_jobs&&(o->lto!=LTO_THIN||o->stage!=LINK))
-        error("--air-thin-jobs requires a -flto=thin executable link",NULL);
     if (o->emit_llvm) check_llvm(o);
     else {
-        if (o->lto) check_lto(o);
+        if (o->lto) error("native AIR LTO is not supported; use -emit-llvm -c for hosted x86-64 LLVM LTO bitcode",NULL);
         if (o->integrated_as && o->mode16)
             error("integrated assembly only supports x86-64 ELF", "-m16");
         if (o->integrated_as && o->assembler_flags.n)
@@ -1222,53 +1055,6 @@ static void compile(const Options *o) {
         if (atexit(cleanup)) error("cannot register temporary cleanup",NULL);
     }
     if(o->emit_llvm){emit_llvm_units(o);return;}
-    bool fat_compile=has_ir_objects(o)&&o->stage==OBJECT;
-    if (o->lto==LTO_FULL&&!fat_compile) { full_link(o); return; }
-    Args summaries={0};
-    const char *thin_imports[AIR_C23_LTO_MAX_UNITS];
-    const char *thin_objects[AIR_C23_LTO_MAX_UNITS]={0};
-    if (o->lto&&!fat_compile) {
-        /* Complete every donor summary before compiling consumers. Objects
-           and summary files have different types and never reach the same link. */
-        for (size_t i=0;i<o->count;++i) {
-            Input in=o->inputs[i];
-            bool thin_object=o->lto==LTO_THIN&&in.kind==ELF_INPUT;
-            if (in.kind!=C_SOURCE&&!thin_object) continue;
-            const char *path=in.path[0]=='-'?absolute(in.path):in.path;
-            char stem[32];snprintf(stem,sizeof(stem),"tu%zu",i);
-            Args flags={0};
-            if(thin_object) {
-                const char *blob=scratch_path(stem,".cirblob");
-                if(!o->dry) {
-                    const char *why=air_full_elf_extract(absolute(in.path),blob);
-                    if(why)error(why,in.path);
-                }
-                thin_objects[summaries.n]=path=blob;
-                push(&flags,"--air-thin-object-input");
-            }
-            const char *summary=scratch_path(stem,".air-lto");
-            push(&summaries,summary);
-            push(&flags,o->lto==LTO_THIN?"--air-thin-export":"--air-lto-export");
-            frontend(o,&flags,"--emit-air-asm",summary,path);
-            free(flags.v);
-        }
-    }
-    if (o->lto==LTO_THIN&&!fat_compile) {
-        for (size_t i=0;i<summaries.n;++i) {
-            char stem[32];snprintf(stem,sizeof(stem),"thin%zu",i);
-            thin_imports[i]=scratch_path(stem,".imports");
-        }
-        if (!o->dry) {
-            char diagnosis[512]={0};
-            unsigned counts[AIR_C23_LTO_MAX_UNITS]={0};
-            if (air_thin_plan(summaries.n,(const char *const *)summaries.v,thin_imports,
-                              counts,diagnosis,sizeof diagnosis))
-                error("AIR Thin LTO summary index failed",diagnosis[0]?diagnosis:NULL);
-        }
-    }
-    ThinJob jobs[AIR_C23_LTO_MAX_UNITS]={0};
-    size_t queued=0,unit=0;
-    bool parallel=o->lto==LTO_THIN&&linking&&!o->dry&&o->thin_jobs>1;
     Args link={0};
     push(&link,o->linker);
     if (o->target != TARGET_X86_64 && o->sysroot) push(&link,cat("--sysroot=",o->sysroot));
@@ -1276,8 +1062,7 @@ static void compile(const Options *o) {
     for (size_t i=0;i<o->count;++i) {
         InputKind kind=o->inputs[i].kind;
         const char *raw=o->inputs[i].path;
-        bool thin_object=o->lto==LTO_THIN&&kind==ELF_INPUT;
-        if (kind>=ELF_INPUT&&!thin_object) {
+        if (kind>=ELF_INPUT) {
             if (linking) {
                 bool bitcode=false;
                 const char *path=kind==ELF_INPUT&&!o->dry?prebuilt(o,raw,&bitcode):raw;
@@ -1294,8 +1079,7 @@ static void compile(const Options *o) {
                 use_runtime=false;
             continue;
         }
-        const char *path=thin_object?thin_objects[unit]:
-            raw[0]=='-'&&!eq(raw,"-")?absolute(raw):raw;
+        const char *path=raw[0]=='-'&&!eq(raw,"-")?absolute(raw):raw;
         char stem[32];
         snprintf(stem,sizeof(stem),"tu%zu",i);
         const char *output=o->output;
@@ -1314,36 +1098,13 @@ static void compile(const Options *o) {
             push(&deps,cat("--air-reflection-output=",reflection));
         }
 #endif
-        const char *full_blob=NULL;
-        if(fat_compile) {
-            full_blob=scratch_path(stem,".cirblob");
-            push(&deps,cat("--air-full-save=",full_blob));
-        }
-        if (o->lto==LTO_THIN&&!fat_compile) {
-            if(thin_object)push(&deps,"--air-thin-object-input");
-            push(&deps,cat("--air-lto-own=",summaries.v[unit]));
-            push(&deps,cat("--air-lto-peer=",thin_imports[unit]));
-            ++unit;
-        } else if (o->lto==LTO_BOUNDED) {
-            for (size_t j=0;j<summaries.n;++j)
-                push(&deps,cat(j==unit?"--air-lto-own=":"--air-lto-peer=",summaries.v[j]));
-            ++unit;
-        }
-        bool c_source=kind==C_SOURCE||kind==C_PREPROCESSED||thin_object;
+        bool c_source=kind==C_SOURCE||kind==C_PREPROCESSED;
         if(kind==C_PREPROCESSED)push(&deps,"--preprocessed-linemarkers");
         if(kind==ASM_CPP){
             push(&deps,"--assembler-cpp");
             if(o->mode16)push(&deps,"--assembler-i386");
             if(o->march_i386)push(&deps,"--assembler-tune-i386");
             if(o->debug)push(&deps,"--assembler-source-lines");
-        }
-        if (parallel) {
-            ThinJob *job=&jobs[queued++];
-            *job=(ThinJob){.flags=deps,.input=path,.kind=kind,
-                           .assembly=scratch_path(stem,".s"),.object=scratch_path(stem,".o"),
-                           .out=scratch_path(stem,".stdout"),.diag=scratch_path(stem,".stderr")};
-            push(&link,job->object);
-            continue;
         }
         if (o->stage==SYNTAX) {
             if (!c_source) error("-fsyntax-only requires C input",NULL);
@@ -1391,31 +1152,7 @@ static void compile(const Options *o) {
             } else {
                 const char *obj=scratch_path(stem,".o");
                 assemble_native(o,kind,as,obj);
-                if (fat_compile) {
-                    const char *wrapped=scratch_path(stem,".fat.o");
-                    const char *stamp=scratch_path(stem,".stamp");
-                    if(!o->dry) {
-                        const char *why=air_lto_elf_placeholder(stamp);
-                        if(why)error(why,raw);
-                    }
-                    Args wrap={0};
-                    push(&wrap,"objcopy");
-                    push(&wrap,"--add-section");
-                    push(&wrap,cat(AIR_FULL_ELF_SECTION "=",full_blob));
-                    push(&wrap,"--set-section-flags");
-                    push(&wrap,AIR_FULL_ELF_SECTION "=readonly,exclude");
-                    push(&wrap,"--add-section");
-                    push(&wrap,cat(AIR_FULL_ELF_STAMP_SECTION "=",stamp));
-                    push(&wrap,"--set-section-flags");
-                    push(&wrap,AIR_FULL_ELF_STAMP_SECTION "=readonly,exclude");
-                    push(&wrap,obj);push(&wrap,wrapped);
-                    run(o,&wrap);free(wrap.v);
-                    if(!o->dry) {
-                        const char *why=air_lto_elf_seal(wrapped);
-                        if(why)error(why,raw);
-                        publish(wrapped,output);
-                    }
-                } else if (linking) push(&link,obj);
+                if (linking) push(&link,obj);
                 else if (!o->dry) {
                     publish(obj,output);
 #if defined(AIR_ENABLE_REFLECTION)
@@ -1428,10 +1165,6 @@ static void compile(const Options *o) {
             }
         }
         free(deps.v);
-    }
-    if (queued) {
-        run_thin_jobs(o,jobs,queued);
-        for (size_t i=0;i<queued;++i) free(jobs[i].flags.v);
     }
     if (linking && (o->target==TARGET_WASM64||o->target==TARGET_WASM32)) {
         if (o->wasm_object) {
@@ -1457,7 +1190,7 @@ static void compile(const Options *o) {
                       "(wasm-ld rejects finished modules)",o->target_triple);
             if (!o->dry) publish(link.v[1],o->output?o->output:"a.out");
         }
-        free(summaries.v); free(link.v); return;
+        free(link.v); return;
     }
     if (linking) {
         if (link.n==1) error("no link inputs",NULL);
@@ -1489,7 +1222,6 @@ static void compile(const Options *o) {
         push(&link,"-o"); push(&link,o->output?o->output:"a.out");
         run(o,&link);
     }
-    free(summaries.v);
     free(link.v);
 }
 static void help(void) {
@@ -1513,10 +1245,8 @@ static void help(void) {
          "  --airbc-entry=NAME  select C symbol as entry 0 of an AIRBC bundle\n"
          "  -emit-llvm -S       write AIR-generated LLVM IR (experimental)\n"
          "  -emit-llvm -c       write LLVM bitcode via Clang (LTO mode optional)\n"
-         "  -flto               experimental cross-TU C optimization (source-to-executable)\n"
-         "  -flto=thin          experimental indexed imports (sources or AIR LTO objects)\n"
-         "  --air-thin-jobs=N   ThinLTO backend workers (1 to 32; default 1)\n"
-         "  -flto=full          experimental merged CIR (sources or AIR Full LTO objects)\n"
+         "  -flto[=thin|full]   LLVM bitcode only: requires -emit-llvm -c on hosted x86-64\n"
+         "                    native AIR LTO is not supported\n"
          "  -S / -c             generate AIR assembly or a relocatable ELF object\n"
          "  -g / -g0           enable / disable native debug information\n"
          "  -mabi=PRESET[,k=v]  select ABI/TLS profile (aiwnios-sysv, templeos-peephole, templeos-native, sysv, ms, aapcs64, lp64d, s390x, e2k, airbc, wasm64)\n"

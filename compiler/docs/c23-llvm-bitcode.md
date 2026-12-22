@@ -21,8 +21,7 @@ LLVM bitcode version.
 
 LLVM LTO can inline across these AIRcc- and Clang-generated files because
 it receives LLVM IR for both callers and callees. That is different from
-linking an ordinary AIR native object or an AIR CIR fat object: a vendor
-linker still only sees machine code from those AIR objects.
+linking an ordinary AIR native object a vendor linker sees only the machine code from an AIR object.
 
 This first output profile targets hosted Linux x86-64 System V and supports
 a subset of integer, pointer, `float` and `double` CIR, scalar functions,
@@ -55,5 +54,5 @@ Clang. In particular, named aggregate parameters and aggregate return values,
 x87 `long double`, vector call ABIs, TLS, inline assembly, debug information,
 Microsoft ABI calls, and non-default native backend options are unsupported.
 
-AIR's own CIR Thin/Full modes and LLVM's bitcode modes are separate formats.
+The standalone compiler has no native CIR LTO driver mode.
 See [AIRcc LTO](c23-lto.md) and [mixed native and vendor LTO linking](c23-foreign-lto.md).

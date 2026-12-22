@@ -34,8 +34,7 @@ jobs:
           cmake -S . -B build-aircc -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DAIR_BUILD_C23=ON -DAIR_BUILD_TESTS=ON
           cmake --build build-aircc --parallel 2 --target \
-            aircc air_c23_asm_register_effects_test air_c23_pp_probe \
-            air_c23_thin_cache_test air_c23_thin_index_test air_c23_full_artifact_unit
+            aircc air_c23_asm_register_effects_test air_c23_pp_probe
       - name: Verify LLVM Thin and Full LTO across translation units
         env:
           AIR_REQUIRE_LLVM_LTO: '1'
@@ -43,19 +42,16 @@ jobs:
           ld.lld --version
           ctest --test-dir build-aircc -R '^air_c23_llvm_multilink$' \
             --output-on-failure --no-tests=error --output-junit aircc-llvm-lto.xml
-      - name: Verify native CIR v3 and integrated assembler routing
+      - name: Verify the integrated assembler does not intercept LLVM output
         env:
-          AIR_REQUIRE_IAS_LTO: '1'
           AIR_REQUIRE_IAS_TRACE: '1'
         run: |
-          ctest --test-dir build-aircc -R '^air_c23_ias_lto_routes$' \
-            --output-on-failure --no-tests=error --output-junit aircc-ias-lto.xml
           ctest --test-dir build-aircc -R '^air_c23_ias_llvm_bypass$' \
             --output-on-failure --no-tests=error --output-junit aircc-ias-llvm.xml
       - name: Run C23 and ABI tests
         run: |
           mkdir -p aircc-ci-receipts
-          ctest --test-dir build-aircc -R '^air_c23_' -E '^air_c23_(llvm_multilink|ias_lto_routes|ias_llvm_bypass)$' --parallel 2 \
+          ctest --test-dir build-aircc -R '^air_c23_' -E '^air_c23_(llvm_multilink|ias_llvm_bypass)$' --parallel 2 \
             --output-on-failure --no-tests=error --output-junit aircc-ctest.xml
           python3 compiler/tests/c23/test_abi_diff_stress.py --cc "$PWD/build-aircc/compiler/aircc" \
             | tee aircc-ci-receipts/abi.log
@@ -80,7 +76,6 @@ jobs:
           path: |
             build-aircc/aircc-ctest.xml
             build-aircc/aircc-llvm-lto.xml
-            build-aircc/aircc-ias-lto.xml
             build-aircc/aircc-ias-llvm.xml
             aircc-ci-receipts/abi.log
             aircc-ci-receipts/bootstrap/report.json
