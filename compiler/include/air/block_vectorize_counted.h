@@ -54,6 +54,7 @@ typedef struct {
   int red_signed;
   int mask_any, mask_ne; /* any/all and inverted compare */
   int widen_sum;          /* 32-bit elements accumulated in 64-bit lanes */
+  int hreduce;            /* Vector horizontal fold is supported (x86-64). */
   unsigned search_flip;   /* XOR applied to the movemask before ctz */
   int needs_scratch;
   unsigned scratch_bytes;  /* Unroll accumulators, or one broadcast block. */
@@ -396,6 +397,7 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
   p->index_frame = 0;
   p->limit_id = cmp->b;
   p->lane = -1; p->red_signed = 0; p->mask_any = p->mask_ne = 0; p->widen_sum = 0;
+  p->hreduce = 0;
   p->search_flip = 0;
   p->needs_scratch = 0; p->scratch_bytes = 0; p->scratch = 0; p->acc_slot = UINT_MAX;
   p->dst = p->lhs = p->rhs = p->broadcast = UINT_MAX;
@@ -1024,11 +1026,12 @@ static unsigned air_cv_emit_search_chunk(AirFunction *w, const AirFunction *f,
   return next;
 }
 
-static void air_cv_emit_fold(AirFunction *w, const AirCvPlan *p) {
+static void air_cv_emit_fold_scalar(AirFunction *w, const AirCvPlan *p) {
   unsigned acc = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
                                             .imm = p->acc_slot});
   if (p->widen_sum) {
-    for (unsigned off = air_cv_zero_bytes(p); off < p->scratch_bytes; off += 8) {
+    unsigned end = p->scratch_bytes;
+    for (unsigned off = p->wide ? 32 : 16; off < end; off += 8) {
       unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
           .type = AIR_U64, .imm = (uint64_t)(p->scratch + (int64_t)off)});
       unsigned lane = air_vec_emit(w, (AirValue){.op = AIR_LOAD, .type = AIR_U64,
@@ -1036,30 +1039,104 @@ static void air_cv_emit_fold(AirFunction *w, const AirCvPlan *p) {
       acc = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64,
                                        .a = acc, .b = lane});
     }
-    air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = acc,
-                               .imm = p->acc_slot});
+  } else {
+    for (unsigned j = 0; j < p->lanes * p->unroll; ++j) {
+      unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
+          .type = AIR_U64, .imm = (uint64_t)(p->scratch + (int64_t)j * p->width)});
+      int aux = (int)p->width | (p->red_signed ? 16 : 0);
+      unsigned lane = air_vec_emit(w, (AirValue){.op = AIR_LOAD, .type = AIR_U64,
+                                                 .a = addr, .aux = aux});
+      if (p->lane == AIR_LANE_XOR) {
+        acc = air_vec_emit(w, (AirValue){.op = AIR_XOR, .type = AIR_U64,
+                                         .a = acc, .b = lane});
+      } else if (p->lane == AIR_LANE_ADD) {
+        acc = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64,
+                                         .a = acc, .b = lane});
+      } else {
+        int cc = p->lane == AIR_LANE_MIN_S ? AIR_CC_SLT :
+                 p->lane == AIR_LANE_MAX_S ? AIR_CC_SGT :
+                 p->lane == AIR_LANE_MIN_U ? AIR_CC_ULT : AIR_CC_UGT;
+        unsigned cmp = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+                                                  .a = acc, .b = lane, .aux = cc});
+        acc = air_vec_emit(w, (AirValue){.op = AIR_SELECT, .type = AIR_U64,
+                                         .a = cmp, .b = acc, .c = lane});
+      }
+    }
+  }
+  air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = acc,
+                             .imm = p->acc_slot});
+}
+
+static void air_cv_emit_fold(AirFunction *w, const AirCvPlan *p) {
+  if (!p->hreduce || p->kind == AIR_CV_MASK || p->kind == AIR_CV_SEARCH) {
+    air_cv_emit_fold_scalar(w, p);
     return;
   }
-  for (unsigned j = 0; j < p->lanes * p->unroll; ++j) {
+  unsigned acc = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
+                                            .imm = p->acc_slot});
+  int64_t fold = (int64_t)p->scratch + (int64_t)p->scratch_bytes - 32;
+  unsigned identity = air_cv_identity(p);
+  uint64_t repeated = 0;
+  for (unsigned k = 0; k < 8; k += p->width) repeated |= (uint64_t)identity << (k * 8);
+  for (unsigned j = 0; j < 2; ++j) {
     unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
-        .imm = (uint64_t)(p->scratch + (int64_t)j * p->width)});
-    int aux = (int)p->width | (p->red_signed ? 16 : 0);
-    unsigned lane = air_vec_emit(w, (AirValue){.op = AIR_LOAD, .type = AIR_U64,
-                                               .a = addr, .aux = aux});
-    if (p->lane == AIR_LANE_XOR) {
-      acc = air_vec_emit(w, (AirValue){.op = AIR_XOR, .type = AIR_U64,
-                                       .a = acc, .b = lane});
-    } else if (p->lane == AIR_LANE_ADD) {
-      acc = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64,
-                                       .a = acc, .b = lane});
+        .imm = (uint64_t)(fold + 16 + j * 8)});
+    air_vec_emit(w, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = addr,
+        .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                                        .imm = repeated}), .aux = 8});
+  }
+  /* Block list: each 16-byte vector accumulator to fold. */
+  int64_t blocks[64];
+  unsigned nblocks = 0;
+  if (p->widen_sum) {
+    unsigned zero = p->wide ? 32 : 16, ab = p->wide ? 32 : 16;
+    for (unsigned u = 0; u < p->unroll; ++u)
+      for (unsigned half = 0; half < 2; ++half)
+        for (unsigned sub = 0; sub < ab / 16; ++sub)
+          blocks[nblocks++] = (int64_t)p->scratch + (int64_t)zero +
+              (int64_t)u * 2 * ab + (int64_t)half * ab + (int64_t)sub * 16;
+  } else {
+    for (unsigned u = 0; u < p->unroll; ++u)
+      for (unsigned sub = 0; sub < p->vector_bytes / 16; ++sub)
+        blocks[nblocks++] = (int64_t)p->scratch + (int64_t)u * p->vector_bytes +
+                            (int64_t)sub * 16;
+  }
+  unsigned width = p->widen_sum ? 8 : p->width;
+  unsigned lane = p->widen_sum ? AIR_LANE_ADD : (unsigned)p->lane;
+  for (unsigned j = 0; j < nblocks; ++j) {
+    unsigned fold_addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
+        .type = AIR_U64, .imm = (uint64_t)fold});
+    unsigned acc_addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
+        .type = AIR_U64, .imm = (uint64_t)blocks[j]});
+    air_vec_emit(w, (AirValue){.op = AIR_V128_BIN_MEM, .type = AIR_U64,
+                               .a = fold_addr, .b = acc_addr, .c = acc_addr,
+                               .aux = AIR_VEC_OR});
+    for (unsigned step = 8; step >= width; step /= 2) {
+      unsigned other = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
+          .type = AIR_U64, .imm = (uint64_t)(fold + (int64_t)step)});
+      unsigned dst = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
+          .type = AIR_U64, .imm = (uint64_t)fold});
+      air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
+                                 .a = dst, .b = dst, .c = other, .aux = (int)lane,
+                                 .imm = width});
+      if (step == width) break;
+    }
+    unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
+        .type = AIR_U64, .imm = (uint64_t)fold});
+    unsigned v = air_vec_emit(w, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = addr,
+        .aux = (int)width | (p->red_signed ? 16 : 0)});
+    if (lane == AIR_LANE_XOR) {
+      acc = air_vec_emit(w, (AirValue){.op = AIR_XOR, .type = AIR_U64, .a = acc, .b = v});
+    } else if (lane == AIR_LANE_ADD) {
+      acc = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = acc, .b = v});
     } else {
-      int cc = p->lane == AIR_LANE_MIN_S ? AIR_CC_SLT :
-               p->lane == AIR_LANE_MAX_S ? AIR_CC_SGT :
-               p->lane == AIR_LANE_MIN_U ? AIR_CC_ULT : AIR_CC_UGT;
+      int cc = lane == AIR_LANE_MIN_S ? AIR_CC_SLT :
+               lane == AIR_LANE_MAX_S ? AIR_CC_SGT :
+               lane == AIR_LANE_MIN_U ? AIR_CC_ULT : AIR_CC_UGT;
       unsigned cmp = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-                                                .a = acc, .b = lane, .aux = cc});
+                                                .a = acc, .b = v, .aux = cc});
       acc = air_vec_emit(w, (AirValue){.op = AIR_SELECT, .type = AIR_U64,
-                                       .a = cmp, .b = acc, .c = lane});
+                                       .a = cmp, .b = acc, .c = v});
     }
   }
   air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = acc,
@@ -1203,6 +1280,7 @@ static inline int air_vectorize_counted_loop_policy(const AirFunction *f,
     if (!air_cv_match(f, &cfg, pred, h, &p)) continue;
     /* 32-byte chunks only on x86-64 with OS-enabled AVX2; SSE2 stays the
      * always-safe fallback. */
+    p.hreduce = target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
     p.wide = (target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64) &&
              (features & AIR_CPU_AVX2) &&
              p.kind != AIR_CV_MASK && p.kind != AIR_CV_SEARCH;
@@ -1220,6 +1298,7 @@ static inline int air_vectorize_counted_loop_policy(const AirFunction *f,
         } else {
           p.scratch_bytes = p.vector_bytes * p.unroll;
         }
+        if (p.hreduce) p.scratch_bytes += 32; /* horizontal fold buffer */
       }
       else if (p.kind == AIR_CV_MASK) p.scratch_bytes = 16 + 16 * p.unroll;
       else if (p.kind == AIR_CV_SEARCH) p.scratch_bytes = 32;
