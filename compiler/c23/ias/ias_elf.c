@@ -116,7 +116,7 @@ static int reloc_info(const struct IasElfTarget *target, uint32_t type,
 
 static int validate_target(const struct IasElfTarget *t, const char **msg) {
     if (!t) { *msg = "missing ELF target"; return -1; }
-    if (t->osabi != ELFOSABI_NONE || t->abi_version != 0) {
+    if ((t->osabi != ELFOSABI_NONE && t->osabi != ELFOSABI_GNU) || t->abi_version != 0) {
         *msg = "unsupported ELF OS/ABI";
         return -1;
     }

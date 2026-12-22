@@ -18,6 +18,16 @@ def native_plan_ok(plan, frontend, linker):
             Path(rows[2][0]).resolve() == Path(linker).resolve() and
             not any(Path(arg).suffix in (".ll", ".bc") for row in rows for arg in row[1:]))
 
+def direct_plan_ok(plan, frontend, linker):
+    # The default path hands C to the frontend once and gets an ELF object
+    # back: no textual assembly and no external assembler row.
+    rows = [shlex.split(line) for line in plan.decode().splitlines() if line.strip()]
+    return (len(rows) == 2 and all(rows) and
+            Path(rows[0][0]).resolve() == Path(frontend).resolve() and
+            "--emit-air-obj" in rows[0][1:] and "--emit-air-asm" not in rows[0][1:] and
+            Path(rows[1][0]).resolve() == Path(linker).resolve() and
+            not any(Path(arg).suffix in (".ll", ".bc", ".s") for row in rows for arg in row[1:]))
+
 def check_debug_and_exception_flags(run, frontend, work, env):
     def direct(*args, expect=True):
         cmd = [str(frontend), *args]
@@ -300,6 +310,8 @@ foo 3, %eax
         run("-m32", "-c", "main.c", expect=False)
         plan = run("-###", "main.c").stderr
         frontend = Path(compiler).resolve().with_name("airc23-fe")
+        assert direct_plan_ok(plan, frontend, link), plan
+        plan = run("-###", "-fno-integrated-as", "main.c").stderr
         assert native_plan_ok(plan, frontend, link), plan
         check_debug_and_exception_flags(run, frontend, work, env)
         # Optimized C keeps its e-graph default; full skips only saturation.

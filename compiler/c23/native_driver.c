@@ -30,7 +30,7 @@
 #define AIRCC_LIBEXEC_REL "../libexec/air-c23"
 #endif
 #ifndef AIR_C23_DEFAULT_INTEGRATED_AS
-#define AIR_C23_DEFAULT_INTEGRATED_AS 0
+#define AIR_C23_DEFAULT_INTEGRATED_AS 1
 #endif
 
 typedef struct { char **v; size_t n, cap; } Args;
@@ -76,7 +76,7 @@ typedef struct {
     TargetKind target;
     AirAbiProfile abi_profile;
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
-    bool unroll_loops, scalar_mem2reg, emit_llvm, integrated_as;
+    bool unroll_loops, scalar_mem2reg, emit_llvm, integrated_as, explicit_integrated_as;
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
     bool freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
@@ -377,8 +377,10 @@ static void parse(Options *o, const Args *a) {
         else if (prefix(s,"--sysroot=") || eq(s,"--sysroot")) {
             o->sysroot=prefix(s,"--sysroot=")?s+10:required(a,&i,s);
         }
-        else if (eq(s,"-fintegrated-as") || eq(s,"-fno-integrated-as"))
+        else if (eq(s,"-fintegrated-as") || eq(s,"-fno-integrated-as")) {
             o->integrated_as=eq(s,"-fintegrated-as");
+            o->explicit_integrated_as=true;
+        }
         else if (prefix(s,"--air-runtime=")) o->runtime=s+14;
         else if (prefix(s,"--air-schedule=")) {
             o->schedule=s+15;
@@ -607,7 +609,13 @@ static void parse(Options *o, const Args *a) {
            host x86-64 headers, assembler, linker, or runtime archives. */
         if (o->lto!=LTO_OFF) error("LTO is not supported for this target",tname);
         if (o->emit_llvm) error("-emit-llvm is not supported for this target",tname);
-        if (o->integrated_as) error("-fintegrated-as is not supported for this target",tname);
+        if (o->integrated_as) {
+            if (o->explicit_integrated_as)
+                error("-fintegrated-as is not supported for this target",tname);
+            /* The integrated assembler is an x86-64 ELF component; cross
+               targets keep their external assembler by default. */
+            o->integrated_as=false;
+        }
         if (o->debug) error("DWARF debug emission (-g) is not yet supported for this target",tname);
         if (o->mode16 || (o->x64_abi && o->abi_profile.arch != target_to_abi_arch(o->target)))
             error("x86-specific mode/ABI option is not supported for this target",tname);
@@ -650,6 +658,14 @@ static void parse(Options *o, const Args *a) {
     if (!o->schedule) o->schedule=o->optimize?"egraph":"fast";
     if(o->sibling_at_level && (o->sibling_calls>0 || (!o->sibling_calls && o->sibling_default)))
         push(&o->frontend,"-foptimize-sibling-calls");
+    /* The integrated assembler is the default on its x86-64 ELF target.
+       An explicitly requested external assembler, raw i386 assembly,
+       assembler passthrough flags and cross targets keep the external path
+       unless -fintegrated-as itself was given. */
+    if (o->explicit_as && !o->explicit_integrated_as) o->integrated_as=false;
+    if (o->integrated_as && !o->explicit_integrated_as &&
+        (o->target != TARGET_X86_64 || o->mode16 || o->assembler_flags.n || o->debug))
+        o->integrated_as=false;
 }
 
 static void print_command(const Args *cmd) {
@@ -684,6 +700,44 @@ static void run(const Options *o, const Args *cmd) {
         if (code) exit(code);
     } else if (WIFSIGNALED(status)) exit(128+WTERMSIG(status));
     else error("unexpected subprocess state",cmd->v[0]);
+}
+/* Like run(), but returns the child's status so the caller can fall back.
+ * Standard error is captured instead of printed: a rejected attempt must not
+ * look like a compiler diagnostic when the retry succeeds. */
+static int run_capture(const Options *o, const Args *cmd, char **diagnostic) {
+    *diagnostic=NULL;
+    if (o->dry || o->verbose) print_command(cmd);
+    if (o->dry) return 0;
+    const char *log=joinpath(tempdir,"child-stderr.log");
+    int fd=open(log,O_WRONLY|O_CREAT|O_TRUNC,0600);
+    if (fd<0) error("cannot create diagnostic capture",strerror(errno));
+    pid_t pid=fork();
+    if (pid<0) error("fork",strerror(errno));
+    if (!pid) {
+        if (dup2(fd,STDERR_FILENO)<0) _exit(127);
+        close(fd);
+        execvp(cmd->v[0],cmd->v);
+        fprintf(stderr,"aircc: error: cannot run %s: %s\n",cmd->v[0],strerror(errno));
+        _exit(127);
+    }
+    close(fd);
+    int status;
+    while (waitpid(pid,&status,0)<0) if (errno!=EINTR) error("waitpid",strerror(errno));
+    int code;
+    if (WIFEXITED(status)) code=WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) code=128+WTERMSIG(status);
+    else error("unexpected subprocess state",cmd->v[0]);
+    /* Warnings on a successful compile are part of the compiler's output;
+       only the failed-attempt diagnostic is held back for a retry. */
+    FILE *f=fopen(log,"rb");
+    if (f) {
+        char text[4096];size_t n=fread(text,1,sizeof text-1,f);text[n]=0;
+        fclose(f);
+        while (n && (text[n-1]=='\n' || text[n-1]=='\r')) text[--n]=0;
+        if (n) *diagnostic=cat("",text);
+    }
+    unlink(log);
+    return code;
 }
 static const char *prebuilt(const Options *o, const char *arg, bool *bitcode) {
     const char *path=absolute(arg);
@@ -778,8 +832,8 @@ static void publish_reflection(const char *src, const char *dst) {
     if(link(template,dst)) error("cannot publish new AIR reflection output",dst);
 }
 #endif
-static void frontend(const Options *o, const Args *deps, const char *mode,
-                     const char *destination, const char *source) {
+static Args frontend_args(const Options *o, const Args *deps, const char *mode,
+                          const char *destination, const char *source) {
     Args cmd={0};
     push(&cmd,o->fe);
     if (o->standard) push(&cmd,o->standard);
@@ -788,14 +842,44 @@ static void frontend(const Options *o, const Args *deps, const char *mode,
     extend(&cmd,&o->frontend);
     extend(&cmd,deps);
     if (mode) push(&cmd,mode);
-    if (eq(mode,"--emit-air-asm")) {
+    if (eq(mode,"--emit-air-asm") || eq(mode,"--emit-air-obj")) {
         push(&cmd,cat("--air-schedule=",o->schedule));
         if(o->debug)push(&cmd,"-g");
         if (o->frame) push(&cmd,"-fno-omit-frame-pointer");
     }
     push(&cmd,"-o"); push(&cmd,destination); push(&cmd,source);
+    return cmd;
+}
+static void frontend(const Options *o, const Args *deps, const char *mode,
+                     const char *destination, const char *source) {
+    Args cmd=frontend_args(o,deps,mode,destination,source);
     run(o,&cmd);
     free(cmd.v);
+}
+/* The frontend's single-process AIR + integrated-assembler object path.
+ * Returns false with a captured diagnostic when the input is outside the
+ * assembler's subset, so the caller can retry as textual assembly. */
+static bool frontend_object(const Options *o, const Args *deps,
+                            const char *destination, const char *source,
+                            char **diagnostic) {
+    Args cmd=frontend_args(o,deps,"--emit-air-obj",destination,source);
+    int code=run_capture(o,&cmd,diagnostic);
+    free(cmd.v);
+    if (!code) {
+        if (*diagnostic) { fprintf(stderr,"%s\n",*diagnostic); free(*diagnostic); *diagnostic=NULL; }
+        return true;
+    }
+    /* Only an assembler-subset rejection is retryable. A C diagnostic is
+       reported once, exactly as the textual path would report it. */
+    bool unsupported=*diagnostic&&
+        (strstr(*diagnostic,"unsupported by the integrated assembler")||
+         strstr(*diagnostic,"internal assembler rejected inline statement")||
+         strstr(*diagnostic,"relocations in measured inline assembler code")||
+         strstr(*diagnostic,"unsupported instruction")||
+         strstr(*diagnostic,"unsupported assembler directive"));
+    if (code==1&&unsupported&&!o->explicit_integrated_as) return false;
+    if (*diagnostic) { fprintf(stderr,"%s\n",*diagnostic); free(*diagnostic); *diagnostic=NULL; }
+    exit(code);
 }
 static bool no_default_runtime(const char *option) {
     const char *const modes[]={"-nostdlib","-nodefaultlibs","-r","--relocatable",NULL};
@@ -907,32 +991,24 @@ static void add_deps(const Options *o, Args *args, const char *raw, const char *
     push(args,"-MT"); push(args,target);
     if (o->phony) push(args,"-MP");
 }
-static void assemble_internal(const Options *o, const char *input, const char *output,
-                              const char *source_name) {
+static int assemble_internal(const Options *o, const char *input, const char *output,
+                             const char *source_name, char *reason, size_t reason_cap) {
     if (o->verbose || o->dry)
         fprintf(stderr, "aircc (integrated assembler): %s -> %s\n", input, output);
-    if (o->dry) return;
+    if (o->dry) return 0;
+    if (reason_cap) *reason=0;
     FILE *in=eq(input,"-")?stdin:fopen(input,"rb");
     if (!in) error("cannot read assembly input",input);
     FILE *out=fopen(output,"wb");
     if (!out) error("cannot create assembler object",output);
-    char reason[512]={0};
-    int status=air_ias_assemble(in,out,source_name,0,reason,sizeof reason);
+    int status=air_ias_assemble(in,out,source_name,0,reason,reason_cap);
     if (in!=stdin) fclose(in);
     int flush=fclose(out);
-    if (status || flush)
-        error(status==1?"unsupported by the integrated assembler":
-              "integrated assembly failed",*reason?reason:source_name);
+    if (!status && flush) status=-1;
+    return status;
 }
-/* Dispatch AIR native assembly without conflating it with LLVM emission. */
-static void assemble_native(const Options *o,InputKind kind,
-                            const char *assembly,const char *object) {
-    if(o->integrated_as) {
-        if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))
-            error("integrated assembly does not generate source-level DWARF for raw assembly",assembly);
-        assemble_internal(o,assembly,object,assembly);
-        return;
-    }
+static void assemble_external(const Options *o,InputKind kind,
+                              const char *assembly,const char *object) {
     Args cmd={0};
     push(&cmd,o->assembler);
     if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))push(&cmd,"--gdwarf-5");
@@ -941,6 +1017,26 @@ static void assemble_native(const Options *o,InputKind kind,
     extend(&cmd,&o->assembler_flags);
     push(&cmd,"-o");push(&cmd,object);push(&cmd,assembly);
     run(o,&cmd);free(cmd.v);
+}
+/* Dispatch AIR native assembly without conflating it with LLVM emission. */
+static void assemble_native(const Options *o,InputKind kind,
+                            const char *assembly,const char *object) {
+    if(o->integrated_as) {
+        if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))
+            error("integrated assembly does not generate source-level DWARF for raw assembly",assembly);
+        char reason[512]={0};
+        int status=assemble_internal(o,assembly,object,assembly,reason,sizeof reason);
+        if(!status) return;
+        if(status<0||o->explicit_integrated_as)
+            error(status==1?"unsupported by the integrated assembler":
+                  "integrated assembly failed",*reason?reason:assembly);
+        /* The integrated assembler deliberately reports constructs outside
+           its subset instead of approximating them. GNU as remains the
+           compatibility path for those constructs. */
+        fprintf(stderr,"aircc: warning: integrated assembler cannot assemble %s; "
+                       "falling back to %s\n",*reason?reason:assembly,o->assembler);
+    }
+    assemble_external(o,kind,assembly,object);
 }
 
 static void check_llvm(const Options *o) {
@@ -1047,7 +1143,7 @@ static void compile(const Options *o) {
               "(supported: x86_64, aarch64, riscv64, s390x, e2k, wasm64)",o->target_triple);
     validate_cross_contract(o,linking);
     if (setenv("AIRCC_AS",o->assembler,1)||
-        (o->integrated_as?setenv("AIRCC_INTERNAL_AS","1",1):unsetenv("AIRCC_INTERNAL_AS")))
+        (o->integrated_as&&o->stage!=ASSEMBLY?setenv("AIRCC_INTERNAL_AS","1",1):unsetenv("AIRCC_INTERNAL_AS")))
         error("cannot configure assembler",strerror(errno));
     if (o->dry) tempdir="<temporary>";
     else {
@@ -1131,7 +1227,14 @@ static void compile(const Options *o) {
             /* Wasm64 C input is emitted as a finished binary module, not as
                assembly for wasm-as. */
             bool wasm_module=c_source&&(o->target==TARGET_WASM64||o->target==TARGET_WASM32)&&o->stage!=PREPROCESS;
-            if (kind!=ASM_INPUT)
+            /* Ordinary C goes straight to an ELF object in one frontend
+               process when the integrated assembler is selected for its
+               native x86-64 ELF target. Raw assembly and other targets keep
+               the text path below. */
+            bool direct_object=c_source&&!wasm_module&&o->stage!=ASSEMBLY&&
+                o->integrated_as&&o->target==TARGET_X86_64&&
+                (linking||!eq(output,"-"));
+            if (kind!=ASM_INPUT && !direct_object)
                 frontend(o,&deps,wasm_module?(o->wasm_object?"--emit-wasm-object":"--emit-wasm-module")
                                    :(c_source?"--emit-air-asm":"-E"),as,path);
             if (o->stage==ASSEMBLY) {
@@ -1153,7 +1256,36 @@ static void compile(const Options *o) {
                 else if (!o->dry) publish(as,output);
             } else {
                 const char *obj=scratch_path(stem,".o");
-                assemble_native(o,kind,as,obj);
+                bool object_ready=false;
+                if (direct_object) {
+                    char *diagnostic=NULL;
+                    object_ready=frontend_object(o,&deps,obj,path,&diagnostic);
+                    if (!object_ready) {
+                        const char *why=diagnostic?diagnostic:"unsupported input";
+                        const char *detail=strstr(why,"error: ");
+                        if (detail) why=detail+7;
+                        if (o->verbose)
+                            fprintf(stderr,"aircc: integrated assembler rejected this "
+                                           "translation unit (%s); retrying with textual "
+                                           "assembly and %s\n",why,o->assembler);
+                        free(diagnostic);
+                    }
+                }
+                if (!object_ready) {
+                    if (direct_object) {
+                        /* The retry must measure inline asm with the same
+                           external assembler that will assemble the text. */
+                        bool internal=o->integrated_as;
+                        if (internal && unsetenv("AIRCC_INTERNAL_AS"))
+                            error("cannot configure assembler",strerror(errno));
+                        frontend(o,&deps,"--emit-air-asm",as,path);
+                        assemble_external(o,kind,as,obj);
+                        if (internal && setenv("AIRCC_INTERNAL_AS","1",1))
+                            error("cannot configure assembler",strerror(errno));
+                    } else {
+                        assemble_native(o,kind,as,obj);
+                    }
+                }
                 if (linking) push(&link,obj);
                 else if (!o->dry) {
                     publish(obj,output);

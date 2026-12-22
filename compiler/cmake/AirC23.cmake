@@ -96,9 +96,11 @@ if(AIR_ENABLE_E2K_BACKEND)
   # The C23 E2K ELF packer reuses AIR's VLIW encoder for the entry trampoline.
   target_compile_definitions(aircc PRIVATE AIR_ENABLE_E2K_BACKEND=1)
 endif()
-option(AIR_C23_DEFAULT_INTEGRATED_AS "Select AIRcc's experimental assembler by default" OFF)
+option(AIR_C23_DEFAULT_INTEGRATED_AS "Use AIR's integrated assembler by default on x86-64 ELF" ON)
 if(AIR_C23_DEFAULT_INTEGRATED_AS)
   target_compile_definitions(aircc PRIVATE AIR_C23_DEFAULT_INTEGRATED_AS=1)
+else()
+  target_compile_definitions(aircc PRIVATE AIR_C23_DEFAULT_INTEGRATED_AS=0)
 endif()
 target_compile_definitions(aircc PRIVATE "AIRCC_LIBEXEC_REL=\"${AIRCC_RELDATA}\"")
 add_custom_target(aircc_headers

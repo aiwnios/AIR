@@ -26,6 +26,9 @@ typedef struct {
   struct IasElfSection s;
   size_t cap;
   int base;
+  /* Last content fragment was an instruction (not data). GNU as chooses
+     different NOP padding after code than after data. */
+  int code;
 } Section;
 typedef struct {
   struct IasElfSymbol s;
@@ -345,6 +348,14 @@ static void append(As *a, const unsigned char *p, size_t n, unsigned fill) {
   }
   t->s.size = sz;
 }
+static void append_data(As *a, const unsigned char *p, size_t n, unsigned fill) {
+  a->sec[a->current].code = 0;
+  append(a, p, n, fill);
+}
+static void append_code(As *a, const unsigned char *p, size_t n) {
+  a->sec[a->current].code = 1;
+  append(a, p, n, 0);
+}
 static void fixup(As *a, Expr e, int type, int width, uint64_t offset,
                   int raw) {
   if (a->sec[a->current].s.type == SHT_NOBITS)
@@ -525,7 +536,7 @@ static void emit_data(As *a, char *p, int w) {
       little(b, e.k, w);
     else
       fixup(a, e, width_type(w), w, a->sec[a->current].s.size, 0);
-    append(a, b, (size_t)w, 0);
+    append_data(a, b, (size_t)w, 0);
   } while (take(&p, ','));
   end(a, p);
 }
@@ -572,14 +583,47 @@ static void emit_string(As *a, char *p, int zero) {
           c = (unsigned char)v;
         }
       }
-      append(a, &c, 1, 0);
+      append_data(a, &c, 1, 0);
     }
     if (*p++ != '"')
       die(a, -1, "unterminated string");
     if (zero)
-      append(a, NULL, 1, 0);
+      append_data(a, NULL, 1, 0);
   } while (take(&p, ','));
   end(a, p);
+}
+static const unsigned char nop_forms[11][11] = {
+  {0x90},
+  {0x66,0x90},
+  {0x0f,0x1f,0x00},
+  {0x0f,0x1f,0x40,0x00},
+  {0x0f,0x1f,0x44,0x00,0x00},
+  {0x66,0x0f,0x1f,0x44,0x00,0x00},
+  {0x0f,0x1f,0x80,0x00,0x00,0x00,0x00},
+  {0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00},
+  {0x66,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00},
+  {0x66,0x2e,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00},
+  {0x66,0x66,0x2e,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00},
+};
+/* GNU as pads executable sections with its optimal multi-byte NOP forms.
+   After data it emits one single-byte NOP, then the remainder modulo the
+   longest form, then as many 11-byte NOPs as fit; after instructions it
+   uses one NOP for 1..11 bytes and otherwise the remainder first. Reproduce
+   that selection so AIRcc and the system assembler agree byte for byte. */
+static void append_nops_data(As *a, uint64_t n) {
+  if (!n) return;
+  append_code(a, nop_forms[0], 1);
+  if (!--n) return;
+  uint64_t rest = n % 11;
+  if (rest) append_code(a, nop_forms[rest - 1], (size_t)rest);
+  for (uint64_t i = 0; i < n / 11; i++) append_code(a, nop_forms[10], 11);
+}
+static void append_nops_code(As *a, uint64_t n) {
+  if (!n) return;
+  uint64_t rest = n % 11;
+  if (!rest) rest = 11;
+  append_code(a, nop_forms[rest - 1], (size_t)rest);
+  for (uint64_t i = 0; i < (n - rest) / 11; i++) append_code(a, nop_forms[10], 11);
 }
 static void align_to(As *a, char *p, int log2) {
   uint64_t n = number(a, &p);
@@ -595,6 +639,7 @@ static void align_to(As *a, char *p, int log2) {
   Section *s = a->sec + a->current;
   uint64_t pad = (0 - s->s.size) & (n - 1), maximum = UINT64_MAX;
   unsigned fill = (s->s.flags & SHF_EXECINSTR) ? 0x90 : 0;
+  bool explicit_fill = false;
   if (take(&p, ',')) {
     space(&p);
     if (*p && *p != ',') {
@@ -602,6 +647,7 @@ static void align_to(As *a, char *p, int log2) {
       if (v > 255)
         die(a, -1, "fill byte out of range");
       fill = (unsigned)v;
+      explicit_fill = true;
     }
     if (take(&p, ',')) {
       maximum = number(a, &p);
@@ -612,8 +658,15 @@ static void align_to(As *a, char *p, int log2) {
   end(a, p);
   if (s->s.align < n)
     s->s.align = n;
-  if (pad <= maximum)
-    append(a, NULL, (size_t)pad, fill);
+  if (pad <= maximum) {
+    if (!explicit_fill && (s->s.flags & SHF_EXECINSTR)) {
+      if (s->code)
+        append_nops_code(a, pad);
+      else
+        append_nops_data(a, pad);
+    } else
+      append_data(a, NULL, (size_t)pad, fill);
+  }
 }
 static void rawrel(As *a, char *p) {
   expect(a, &p, '.');
@@ -794,7 +847,7 @@ static void directive(As *a, char *d, char *p) {
     if (fill > 255 || n > SIZE_MAX)
       die(a, -1, "fill out of range");
     end(a, p);
-    append(a, NULL, (size_t)n, (unsigned)fill);
+    append_data(a, NULL, (size_t)n, (unsigned)fill);
   } else if (IS(".p2align") || IS(".balign") || IS(".align"))
     align_to(a, p, IS(".p2align"));
   else if (IS(".globl") || IS(".global") || IS(".weak") || IS(".local") ||
@@ -1006,7 +1059,7 @@ static void statement(As *a, char *s) {
       fixup(a, (Expr){id, -1, addend}, elf_kind, width,
             a->sec[a->current].s.size + ins.reloc_offset, 0);
     }
-    append(a, ins.bytes, ins.size, 0);
+    append_code(a, ins.bytes, ins.size);
     return;
   }
 }
@@ -1046,7 +1099,7 @@ static int byte_line(As *a, char *p) {
   space(&p);
   if (*p)
     return 0;
-  append(a, block, n, 0);
+  append_data(a, block, n, 0);
   return 1;
 }
 static void line(As *a, char *s) {
@@ -1200,13 +1253,17 @@ static size_t resolve_fixes(As *a) {
         !deferred_measurement_literal(a, f, ty, plus, minus))
       die(a, -1, "undefined local symbol: %s",
           plus->s.name[0] == '\001' ? "<numeric label>" : plus->s.name);
-    /* ELF keeps external/global target identity for interposition. Named local
-     * symbols are legal relocation targets, but temporary labels are private;
-     * relocate against their section base plus the exact symbol value. */
+    /* ELF keeps external/global target identity for interposition. A local
+     * definition is private to the object, so relocate against its section
+     * base plus the exact symbol value. GNU as does this for temporary labels
+     * and for absolute data relocations; TLS symbols keep their identity
+     * because the linker derives the thread-pointer offset from them. */
     int reloc_sym = e.pos;
+    bool absolute_reloc = ty == R_X86_64_64 || ty == R_X86_64_32 || ty == R_X86_64_32S;
     if (!(a->flags & AIR_IAS_KEEP_LOCALS) && plus->s.section >= 0 &&
         plus->s.bind == STB_LOCAL && plus->s.type != STT_SECTION &&
-        temporary_symbol(plus)) {
+        !(a->sec[plus->s.section].s.flags & SHF_TLS) &&
+        (temporary_symbol(plus) || absolute_reloc)) {
       k += plus->s.value;
       a->current = plus->s.section;
       reloc_sym = secbase(a);
@@ -1321,6 +1378,11 @@ static void finish(As *a, FILE *out) {
         s->needed ||
         (!temp && (s->defined || s->bound || s->s.visibility || s->s.type)) ||
         ((a->flags & AIR_IAS_KEEP_LOCALS) && s->defined && n[0] != '\001');
+    /* GNU as omits an unreferenced undefined weak declaration: nothing can
+       observe it and the linker would only discard it again. */
+    if (keep && !s->defined && !s->needed && s->s.bind == STB_WEAK &&
+        s->s.section == -1)
+      keep = 0;
     if (!keep)
       continue;
     struct IasElfSymbol y = s->s;
@@ -1335,8 +1397,17 @@ static void finish(As *a, FILE *out) {
   }
   for (size_t j = 0; j < nr; j++)
     a->rels[j].symbol = (uint32_t)a->hash[a->rels[j].symbol];
-  if (ias_elf_write(out, a->secs, a->ns, a->syms, ny, a->rels, nr, a->error,
-                    a->errcap) != 0)
+  /* GNU as marks the file ELFOSABI_GNU when it carries GNU extensions, and
+     readelf only decodes SHF_GNU_RETAIN as 'R' under that OS/ABI. Match it. */
+  bool gnu_osabi = false;
+  for (size_t i = 0; i < a->ns; i++)
+    if (a->secs[i].flags & SHF_GNU_RETAIN) gnu_osabi = true;
+  for (size_t i = 0; i < ny; i++)
+    if (a->syms[i].bind == STB_GNU_UNIQUE || a->syms[i].type == STT_GNU_IFUNC)
+      gnu_osabi = true;
+  struct IasElfTarget target = { EM_X86_64, gnu_osabi ? ELFOSABI_GNU : ELFOSABI_NONE, 0, 0 };
+  if (ias_elf_write_ex(out, &target, a->secs, a->ns, a->syms, ny, a->rels, nr,
+                       a->error, a->errcap) != 0)
     a->status = -1;
 }
 /* MinGW has no POSIX getline. Preserve its counted binary input contract:
