@@ -12,6 +12,8 @@ import tempfile
 
 ON = "--air-loop-idioms"
 OFF = "--no-air-loop-idioms"
+# This gate isolates loop idioms; the counted-loop vectorizer has its own suite.
+NOVEC = "--no-air-loop-vectorize"
 POSITIVE = {"fill8", "fill17", "fill32", "fill64", "fill128",
             "local_copy", "local_word_copy", "eq8", "eq64", "eqw",
             "dw_fill", "ptr_fill", "dw_local_copy", "rfill", "rlocal_copy",
@@ -59,18 +61,18 @@ def main():
         work = Path(tmp)
         outputs = {}
         for mode, compiler, extra in (("host", args.cc, []),
-                                     ("stock", aircc, [OFF]),
-                                     ("rule", aircc, [])):
+                                     ("stock", aircc, [OFF, NOVEC]),
+                                     ("rule", aircc, [NOVEC])):
             exe = work / mode
             run([compiler, "-O2", *extra, source, oracle, "-o", exe])
             outputs[mode] = run([exe]).stdout
         check(outputs["stock"] == outputs["host"], "stock AIRcc differs from the host oracle")
         check(outputs["rule"] == outputs["host"], "loop-idiom AIRcc differs from the host oracle")
 
-        stock_asm = run([aircc, "-O2", OFF, "-S", source, "-o", "-"]).stdout
-        rule_asm = run([aircc, "-O2", "-S", source, "-o", "-"]).stdout
-        explicit = run([aircc, "-O2", ON, "-S", source, "-o", "-"]).stdout
-        disabled = run([aircc, "-O2", ON, OFF, "-S", source, "-o", "-"]).stdout
+        stock_asm = run([aircc, "-O2", OFF, NOVEC, "-S", source, "-o", "-"]).stdout
+        rule_asm = run([aircc, "-O2", NOVEC, "-S", source, "-o", "-"]).stdout
+        explicit = run([aircc, "-O2", ON, NOVEC, "-S", source, "-o", "-"]).stdout
+        disabled = run([aircc, "-O2", ON, OFF, NOVEC, "-S", source, "-o", "-"]).stdout
         check(explicit == rule_asm, "the default is not the explicit opt-in")
         check(run([aircc, "-O0", "-c", source, "-o", str(work / "zero.o")]).returncode == 0,
               "the implicit default must quietly disable at -O0")

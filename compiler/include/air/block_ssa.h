@@ -368,21 +368,27 @@ static int air_vssa_copy(const AirFunction *f, const AirValue *v,
   return 1;
 }
 
+/* Find an existing address for home, or an unused NOP before the use that
+ * can be rematerialized into one. Reusing a NOP materializes a cross-block
+ * fact without growing the caller-owned value array. */
 static unsigned air_vssa_materialized(const AirFunction *f, unsigned block,
-                                      unsigned use, int64_t home) {
+                                      unsigned use, int64_t home,
+                                      const AirAllocation *a) {
   const AirBlock *b = &f->block[block];
+  unsigned nop = UINT_MAX;
   for (unsigned i = b->start; i < use; ++i) {
     const AirValue *v = &f->v[i];
     if (v->op == AIR_FRAME_ADDR &&
         -(int64_t)(UINT64_C(0) - v->imm) == home) return i;
+    if (nop == UINT_MAX && v->op == AIR_NOP && (!a || !a->last[i])) nop = i;
   }
-  return UINT_MAX;
+  return nop;
 }
 
 /* State is one byte per home: 0 unknown, otherwise source home + 1. */
 static void air_vssa_transfer(AirFunction *f, unsigned block, uint8_t *state,
                              const int64_t *homes, unsigned nh, int rewrite,
-                             AirVSsaStats *stats) {
+                             const AirAllocation *a, AirVSsaStats *stats) {
   const AirBlock *b = &f->block[block];
   for (unsigned i = b->start; i < b->end; ++i) {
     AirValue *v = &f->v[i];
@@ -391,8 +397,11 @@ static void air_vssa_transfer(AirFunction *f, unsigned block, uint8_t *state,
     for (unsigned j = 0; j < 2; ++j) {
       int r = air_vssa_home(f, *reads[j], homes, nh);
       if (r < 0 || !state[r] || state[r] == (unsigned)r + 1) continue;
-      unsigned src = air_vssa_materialized(f, block, i, homes[state[r] - 1]);
+      unsigned src = air_vssa_materialized(f, block, i, homes[state[r] - 1], a);
       if (rewrite && src != UINT_MAX) {
+        if (f->v[src].op == AIR_NOP)
+          f->v[src] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+                                 .imm = (uint64_t)homes[state[r] - 1]};
         *reads[j] = src;
         stats->forwards++;
       }
@@ -463,7 +472,7 @@ static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
       }
       uint8_t state[AIR_VSSA_HOMES];
       memcpy(state, next, nh);
-      air_vssa_transfer(f, k, state, homes, nh, 0, &stats);
+      air_vssa_transfer(f, k, state, homes, nh, 0, a, &stats);
       if (memcmp(next, in[k], nh)) {
         memcpy(in[k], next, nh);
         changed = 1;
@@ -479,7 +488,7 @@ static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
   for (unsigned k = 0; k < f->nb; ++k) {
     uint8_t state[AIR_VSSA_HOMES];
     memcpy(state, in[k], nh);
-    air_vssa_transfer(f, k, state, homes, nh, 1, &stats);
+    air_vssa_transfer(f, k, state, homes, nh, 1, a, &stats);
   }
   /* Drop copy writes whose home is no longer read anywhere. */
   unsigned reads[AIR_VSSA_HOMES] = {0};

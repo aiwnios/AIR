@@ -50,8 +50,9 @@ splitting or global register allocation is needed.
   runs a forward meet over the CFG, treats `BIN_MEM(dst,src,src,OR)` (and the
   lane-OR equivalent) as `dst = src`, and forwards reads of a home that holds
   a copy. A read is only rewritten when the source `FRAME_ADDR` already
-  exists earlier in the same block, so no values are inserted and the default
-  output is byte-identical. Copy writes whose home has no remaining reads are
+  exists earlier in the same block, or when an unused `AIR_NOP` there can be
+  rematerialized into it. No values are inserted and the default output is
+  byte-identical. Copy writes whose home has no remaining reads are
   removed when their result is unused. Enabled by
   `AIR_X64_OPT_VECTOR_SSA`, off by default; stats land in `AirX64OptStats`.
 - **Stage 2.** Vector phis with parallel copies on predecessor edges, and
@@ -63,6 +64,7 @@ splitting or global register allocation is needed.
 ## Tests
 
 `tests/test_air_vector_ssa.c` covers cross-block forwarding of a copied home,
+rematerialization into a NOP when the source address is not yet present,
 a diamond merge with equal and differing copy sources, and a scalar access
 that disqualifies the home. The counted-loop tests keep the default path
 unchanged.

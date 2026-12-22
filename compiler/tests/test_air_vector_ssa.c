@@ -91,10 +91,38 @@ static void check_scalar_use(void) {
   free(a.last); free(a.reg); free(a.spill);
 }
 
+/* Cross-block fact with no source address yet in the reading block: an
+ * unused NOP is rematerialized into the source FRAME_ADDR. */
+static void check_rematerialize(void) {
+  AirValue v[] = {
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48}, /* 0 H2 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64}, /* 1 H1 */
+    {.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=0,.b=1,.c=1,.aux=AIR_VEC_OR}, /* 2 */
+    {.op=AIR_NOP,.type=AIR_U64},                           /* 3 free slot */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-32}, /* 4 H3 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48}, /* 5 H2 */
+    {.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=4,.b=4,.c=5,.aux=AIR_VEC_XOR}, /* 6 */
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0},                    /* 7 */
+  };
+  AirBlock b[] = {
+    {.start=0,.end=3,.exit=AIR_JMP,.target=1},
+    {.start=3,.end=8,.exit=AIR_RET,.result=7},
+  };
+  AirFunction f = {.v=v,.nv=8,.block=b,.nb=2,.frame_size=64};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f,&a));
+  AirVSsaStats r = air_vector_ssa_policy(&f,&a);
+  assert(r.homes == 3 && r.forwards == 1 && r.copies_dead == 1);
+  assert(v[3].op == AIR_FRAME_ADDR && v[3].imm == (uint64_t)-64);
+  assert(v[6].c == 3 && air_valid(&f));
+  free(a.last); free(a.reg); free(a.spill);
+}
+
 int main(void) {
   check_forward();
   check_merge(0);
   check_merge(1);
+  check_rematerialize();
   check_scalar_use();
   return 0;
 }
