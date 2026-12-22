@@ -2438,6 +2438,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.f.heavy_opt=options->heavy;
       if(options->air_remat)s.f.x64_opt_flags|=AIR_X64_OPT_REMAT;
       if(options->air_cfg_thread)s.f.x64_opt_flags|=AIR_X64_OPT_CFG_THREAD;
+      if(options->air_cmov)s.f.x64_opt_flags|=AIR_X64_OPT_CMOV_COST;
       if(s.verbose_asm)
         fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,

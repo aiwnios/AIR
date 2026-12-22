@@ -330,7 +330,10 @@ enum {
   AIR_X64_OPT_REMAT = 64u,
   /* Thread CFG edges through transparent forwarder chains beyond the
    * always-on local forwarding, with a bounded number of rewrites. */
-  AIR_X64_OPT_CFG_THREAD = 128u
+  AIR_X64_OPT_CFG_THREAD = 128u,
+  /* Apply the documented x64 cost table to SELECT: branch when cheaper,
+   * and never speculate a call or memory-reading arm behind a cmov. */
+  AIR_X64_OPT_CMOV_COST = 256u
 };
 typedef struct {
   unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;

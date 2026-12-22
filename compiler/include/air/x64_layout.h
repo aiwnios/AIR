@@ -2140,6 +2140,93 @@ static void x64_emit_epilogue_body(X64Stream *s, const AirFunction *f, const X64
   }
 }
 
+/* ---------------------------------------------------------------------
+ * x64 SELECT branch-vs-cmov cost table.
+ *
+ * These are static, target-class estimates in cycles for a modern OoO
+ * x86-64 core (Intel Skylake through Golden Cove, AMD Zen through Zen 4).
+ * They are only compared against each other, never used as a schedule or
+ * a promise about a specific machine.
+ *
+ *   operation            latency  throughput  source
+ *   cmov r32/r64            1       1-2/cycle  Intel SDM Vol.4 table,
+ *   cmov r16                1       1/cycle    Agner Fog, uops.info
+ *   taken/not-taken jcc     1       -          (fused compare+branch)
+ *   branch mispredict       -       ~15        Intel/AMD pipeline depth
+ *   L1 load                 4-5     -          (same tables)
+ *   integer multiply        3       -
+ *   integer divide         20       -
+ *   call/return             8-10    -
+ *
+ * A cmov executes both arms and adds a data dependency to the condition;
+ * a branch executes one arm but pays misprediction on an unbiased
+ * condition. The cost model uses the PGO taken probability (Q16) when
+ * present and an unbiased 50% otherwise. */
+enum {
+  X64_COST_CMOV_LAT = 1,      /* cmov latency, all integer widths */
+  X64_COST_CMOV_DEP = 1,      /* wait for the condition + flags */
+  X64_COST_BRANCH = 1,        /* fused test/jcc or cmp/jcc */
+  X64_COST_MISPREDICT = 15,   /* average pipeline flush */
+  X64_COST_ARM_BASE = 1,
+  X64_COST_ARM_MUL = 3,
+  X64_COST_ARM_LOAD = 5,      /* never speculated; used only when comparing */
+  X64_COST_ARM_DIV = 20,
+  X64_COST_ARM_CALL = 10
+};
+
+static unsigned x64_arm_cycles(const AirFunction *f, unsigned id) {
+  switch (f->v[id].op) {
+  case AIR_MUL: return X64_COST_ARM_MUL;
+  case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD: case AIR_UMULHI:
+    return X64_COST_ARM_DIV;
+  case AIR_LOAD: case AIR_X64_ATOMIC_LOAD: case AIR_X64_SEG_LOAD:
+    return X64_COST_ARM_LOAD;
+  case AIR_CALL: return X64_COST_ARM_CALL;
+  default: return X64_COST_ARM_BASE;
+  }
+}
+
+/* An arm whose materialization has a side effect or can fault must not run
+ * unconditionally behind a cmov. At AIR level both arms are already values,
+ * but the emitter still declines to turn a skipped call or memory read into
+ * an eagerly executed one. */
+static int x64_select_arm_speculative(const AirFunction *f, unsigned id) {
+  switch (f->v[id].op) {
+  case AIR_LOAD:
+  case AIR_CALL:
+  case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD: case AIR_UMULHI:
+  case AIR_BOUNDS_CHECK:
+  case AIR_RAW_ASM:
+  case AIR_STACK_ALLOC:
+  case AIR_WASM_TRY: case AIR_WASM_LONGJMP:
+  case AIR_X64_ATOMIC_LOAD: case AIR_X64_ATOMIC_EXCHANGE:
+  case AIR_ATOMIC_CAS: case AIR_ATOMIC_RMW:
+  case AIR_X64_SEG_LOAD: case AIR_SEG_LOAD:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* Choose a branch when its expected cycles are below the cmov's. Costs are
+ * kept in Q16 cycles so the PGO probability participates exactly. */
+static int x64_select_use_branch(const AirFunction *f, unsigned block,
+                                 const AirValue *v) {
+  if (x64_select_arm_speculative(f, v->b) || x64_select_arm_speculative(f, v->c))
+    return 1;
+  unsigned p = f->branch_prob && block < f->nb ? f->branch_prob[block] : 32768u;
+  if (p > 65535u) p = 65535u;
+  unsigned other = 65535u - p;
+  unsigned mispredict = p < other ? p : other;
+  unsigned arm_t = x64_arm_cycles(f, v->b), arm_f = x64_arm_cycles(f, v->c);
+  uint64_t branch = ((uint64_t)X64_COST_BRANCH << 16) +
+                    (uint64_t)mispredict * X64_COST_MISPREDICT +
+                    (uint64_t)arm_t * p + (uint64_t)arm_f * other;
+  uint64_t cmov = ((uint64_t)(X64_COST_CMOV_LAT + X64_COST_CMOV_DEP) << 16) +
+                  ((uint64_t)(arm_t + arm_f) << 16);
+  return branch < cmov;
+}
+
 static void x64_emit_epilogue(X64Stream *s, const AirFunction *f, const X64Layout *L) {
   x64_emit_epilogue_body(s, f, L);
   if (L->classic_pop) x64_ret_imm16(s,L->classic_pop);
@@ -3345,14 +3432,27 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_cmp_value(s, f, a, L, cmp);
             cc = x64_cc_from_air((AirCc)cmp->aux);
           }
-          unsigned tv = x64_read_select_arm(s, f, a, L, v->b, L->tmp0, fused);
-          unsigned fv = x64_read_select_arm(s, f, a, L, v->c, L->tmp1, fused);
-          if (!fused) x64_test_rr(s, cond, cond);
-          if (dst == tv && dst != fv) {
-            x64_cmovcc(s, cc ^ 1, dst, fv);
+          if ((f->x64_opt_flags & AIR_X64_OPT_CMOV_COST) &&
+              x64_select_use_branch(f, k, v)) {
+            if (!fused) x64_test_rr(s, cond, cond);
+            unsigned jskip = x64_jcc_rel32(s, cc ^ 1);
+            unsigned tv = x64_read_select_arm(s, f, a, L, v->b, L->tmp0, 0);
+            if (dst != tv) x64_mov(s, dst, tv);
+            unsigned jend = x64_jmp_rel32(s);
+            x64_patch_rel32(s, jskip, (int32_t)(s->len - (jskip + 4)));
+            unsigned fv = x64_read_select_arm(s, f, a, L, v->c, L->tmp1, 0);
+            if (dst != fv) x64_mov(s, dst, fv);
+            x64_patch_rel32(s, jend, (int32_t)(s->len - (jend + 4)));
           } else {
-            x64_mov(s, dst, fv);
-            x64_cmovcc(s, cc, dst, tv);
+            unsigned tv = x64_read_select_arm(s, f, a, L, v->b, L->tmp0, fused);
+            unsigned fv = x64_read_select_arm(s, f, a, L, v->c, L->tmp1, fused);
+            if (!fused) x64_test_rr(s, cond, cond);
+            if (dst == tv && dst != fv) {
+              x64_cmovcc(s, cc ^ 1, dst, fv);
+            } else {
+              x64_mov(s, dst, fv);
+              x64_cmovcc(s, cc, dst, tv);
+            }
           }
           x64_store_result_gpr(s, a, L, i, dst);
         }
