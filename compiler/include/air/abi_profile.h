@@ -182,6 +182,10 @@ int air_abi_profile_validate(const AirAbiProfile *p, char *err, size_t err_cap);
 int air_abi_push_profile(const AirAbiProfile *profile);
 int air_abi_pop_profile(void);
 const AirAbiProfile *air_abi_current_profile(void);
+/* Number of explicitly pushed profiles. Zero means the fallback profile is
+ * active; a target can use this to keep its native descriptor on the empty
+ * stack and honor a client profile only when one is pushed. */
+unsigned air_abi_profile_depth(void);
 void air_abi_reset_profile_stack(void);
 /* Replace the profile returned by an empty stack. Passing NULL restores the
  * built-in AIR_ABI_SYSV fallback. */

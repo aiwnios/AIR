@@ -936,6 +936,10 @@ int air_abi_push_profile(const AirAbiProfile *profile) {
   return 0;
 }
 
+unsigned air_abi_profile_depth(void) {
+  return g_abi_stack_depth;
+}
+
 int air_abi_pop_profile(void) {
   if (!g_abi_stack_depth) return -1;
   --g_abi_stack_depth;

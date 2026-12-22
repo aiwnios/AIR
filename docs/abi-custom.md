@@ -19,6 +19,7 @@ standalone AIR. It has no Aiwnios or HolyC header dependencies: only
 | --- | --- |
 | Public descriptor and API | `include/air/abi_profile.h` |
 | Presets, parser, validation, scope stack | `src/abi_profile.c` |
+| x64 emission view | `include/air/x64_layout.h` (`X64AbiView`) |
 | Build integration | `CMakeLists.txt`: `src/abi_profile.c` in the `air` target |
 | Tests | `tests/test_abi_profile.c` (`air_abi_profile` CTest, `air_abi_profile_test` Bazel) |
 
@@ -184,21 +185,73 @@ accident.
 | `wasm32`, `wasm64` | Wasm | No register args, emulated TLS |
 | `custom` | x86-64 | Starts from SysV with an empty registration |
 
+## x64 emission integration
+
+`include/air/x64_layout.h` builds an `X64AbiView` for every allocation:
+
+* If the profile stack is empty, the view is the compile-time native
+  descriptor (SysV on Linux, Win64 on Windows), so the default path is
+  byte-identical by construction.
+* If a client profile is pushed, the view takes its integer and FP argument
+  files, integer and FP result files, callee-saved GPR/FP lists (ascending
+  mask bits), stack alignment, and shadow space. A non-x86-64 profile is
+  ignored and the native view stays.
+
+The allocator, prologue/epilogue, and call lowering consume the view:
+incoming parameters, outgoing call arguments, callee-save pushes/pops,
+XMM variable promotion, return-value stores, outgoing stack area and frame
+padding. When a profile asks for more than 16-byte stack alignment, the
+prologue adds a dynamic `and rsp, -align` after the frame allocation and the
+epilogue restores RSP from RBP.
+
+Byte-identity evidence (FNV-1a 64 of every emitted byte, four functions:
+two-int add, FP add, seven-argument sum, frame load/store):
+
+| Build | add2 | f64add1 | sum7 | frame |
+| --- | --- | --- | --- | --- |
+| SysV before/after | `38207e2bb8ce5fad` | `1f2d40b3f95fbb22` | `6416cdc934581909` | `4d0cdd1d94f4573c` |
+| Win64 before/after | `9fe7882dd9106f6b` | `a644984b5f3a7153` | `73a36eb838e5a062` | `4d0cdd1d94f4573c` |
+
+The same digests are produced by building the base commit and the changed
+tree and diffing their output. `tests/test_abi_profile.c` additionally
+asserts that an explicitly pushed `sysv` profile emits exactly the same bytes
+as the empty-stack default.
+
+### Truly configurable vs still compile-time
+
+| Configurable from `AirAbiProfile` | Still compile-time |
+| --- | --- |
+| Integer/FP argument register files (incoming and outgoing calls) | `AIR_X64_WIN64` target selection and platform-only paths |
+| Integer/FP result register files (scalar, and the multi-register SysV return path) | Scratch XMM registers (`x64_xmm_tmp0/1`) |
+| Callee-saved GPR list (allocator, pushes, pops) | x87 and SSE128 return conventions |
+| Callee-saved FP list (XMM variable promotion and save area) | Fixed `%rax:%rdx` staging for div/mod and `%cl` shifts |
+| Stack alignment, including dynamic realignment above 16 | Win64 4 KiB guard-page probing |
+| Shadow space in the outgoing area | Red zone: carried in the descriptor, never used by the emitter |
+| `arch`/`name`/`holyc-mode` and all descriptor-only fields | `%ah` vararg-count mirroring in `x64_sysv_varg_rax` |
+| | Win64 positional argument window and its shadow layout |
+| | TLS model, stack cleanup, variadic flags: descriptor-only for x64 |
+
 ## Caller/callee witness
 
-`tests/test_abi_profile.c` compiles a real AIR function with the native x64
-emitter (`return arg0 + arg1`), executes it from a C caller, and asserts the
-result. It also parses a fully custom profile whose integer and FP register
-files are the SysV ones and checks the descriptor names the same registers
-(`rdi rsi rdx rcx r8 r9`, `xmm0`..`xmm7`) that the host caller and the AIR
-callee actually use. A permuted descriptor is the negative control: it no
+`tests/test_abi_profile.c` compiles real AIR functions with the native x64
+emitter, executes them from a C caller, and asserts the result. It checks a
+two-integer callee and an FP callee (`arg0 + 1.0`) against the SysV register
+files (`rdi rsi rdx rcx r8 r9`, `xmm0`..`xmm7`) that the host caller and the
+AIR callee actually use. A permuted descriptor is the negative control: it no
 longer matches the machine's first two argument homes.
 
-The profile is a description, not a code generator. Standalone AIR's x64
-emitter still selects its own `AirX64AbiProfile` at compile time
-(`x64_abi_profile.h`), so the witness proves agreement for the native
-convention; it does not claim that an arbitrary profile drives emission.
-That mapping is a client responsibility.
+A second witness uses a fully custom preset that differs from SysV:
+`int-args=rsi+rdi+...`, `callee-saved-gpr=r12+r13`, `callee-saved-fp=xmm8`,
+`stack-align=32`, `shadow-space=64`. It proves:
+
+* the compiled callee reads `arg0` from `%rsi` and `arg1` from `%rdi`: an
+  assembly caller that honors the preset gets `100 - 7 == 93`, while an
+  ordinary C call is permuted;
+* the prologue pushes `%r12`/`%r13` (not `%rbx`), the saved mask is exactly
+  the preset's, and the frame is 32-byte aligned with an `and rsp, -32`;
+* a calling function reserves the 64-byte shadow space, while the native
+  control reserves none;
+* an explicitly pushed `sysv` preset reproduces the empty-stack bytes.
 
 ## Known gaps and divergences
 
@@ -210,7 +263,15 @@ That mapping is a client responsibility.
 * The parser exposes no aggregate classification, no argument *type* rules,
   and no unwind tables. Those stay in the client.
 * `AirAbiProfile` carries no reserved-register set, no pins, and no frame
-  layout. `AirX64AbiProfile` and `AirFunction` own those.
+  layout. `AirFunction` and the target layout own those.
+* Only the x64 emitter consumes the profile. AArch64, RV64, s390x, E2K, Wasm,
+  JVM and AIRBC keep their compile-time ABI descriptors.
+* On x64, the red zone is descriptive (the emitter never allocates in it),
+  the TLS model and stack-cleanup owner are not consumed, and the `%ah`
+  variadic-count mirror is still hardcoded.
+* The profile is a thread-local scope, not a field of `AirFunction`. Code
+  compiled later on another thread (tiered promotion) must push the profile
+  again; `src/tier.c` never reads it.
 * The empty-stack fallback differs from the monorepo source (SysV here,
   Aiwnios SysV there) as described above.
 

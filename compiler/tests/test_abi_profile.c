@@ -186,6 +186,7 @@ static void test_format(void) {
 #define BLOCK(s, e, x, r, t) { .start = (s), .end = (e), .exit = (x), .result = (r), .target = (t) }
 
 typedef uint64_t (*Add2Fn)(uint64_t, uint64_t);
+typedef uint64_t (*Sub2Fn)(uint64_t, uint64_t);
 typedef double (*Add1F64Fn)(double);
 
 static uint64_t f64_to_bits(double d) {
@@ -310,6 +311,172 @@ static void test_caller_callee_witness(void) {
   assert(p.fp_arg_regs[0] == 0);
   assert(p.int_ret_regs[0] == 0 && p.int_ret_regs[1] == 2);
 }
+
+/* ---- Custom preset drives emission ------------------------------------- */
+
+static AirAbiProfile custom_profile(void) {
+  AirAbiProfile p;
+  char err[256] = "";
+  assert(air_abi_profile_parse(
+             "custom,arch=x86_64,"
+             "int-args=rsi+rdi+rdx+rcx+r8+r9,"
+             "fp-args=xmm0+xmm1+xmm2+xmm3+xmm4+xmm5+xmm6+xmm7,"
+             "int-rets=rax+rdx,fp-rets=xmm0+xmm1,"
+             "callee-saved-gpr=r12+r13,callee-saved-fp=xmm8,"
+             "stack-align=32,red-zone=0,shadow-space=64,"
+             "stack-cleanup=caller,argc-reg=none,tls=host",
+             AIR_ARCH_X86_64, 0, &p, err, sizeof err) == 0);
+  return p;
+}
+
+/* Compile `arg0 - arg1` and return executable bytes. The active profile is
+ * read during x64_allocate, so the caller pushes it before calling. */
+static void *compile_sub2(size_t *len_out) {
+  AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
+      {.op = AIR_ARG, .type = AIR_I64, .imm = 1},
+      {.op = AIR_SUB, .type = AIR_I64, .a = 0, .b = 1},
+  };
+  AirBlock b[] = {BLOCK(0, 3, AIR_RET, 2, 0)};
+  uint8_t abi[2] = {0, 0};
+  AirFunction f = {.v = v, .nv = 3, .block = b, .nb = 1, .argc = 2,
+                   .param_f64 = abi};
+  AirAllocation a = {0};
+  X64Layout l = {0};
+  X64Stream s = {0};
+  AirOffsets off = {0};
+  assert(air_valid(&f));
+  assert(air_optimize(&f, &a));
+  assert(x64_allocate(&f, &a, &l) && x64_generate(&f, &a, &l, &off, &s));
+  void *buf = mmap(NULL, s.len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(buf != MAP_FAILED);
+  memcpy(buf, s.bytes, s.len);
+  assert(!mprotect(buf, s.len, PROT_READ | PROT_EXEC));
+  *len_out = s.len;
+  free(a.var_reg);
+  free(a.var_slot);
+  free(l.arg_is_reg);
+  free(l.arg_loc);
+  free(off.value);
+  free(off.end);
+  free(off.block);
+  free(off.blob_refs);
+  free(off.laddr_refs);
+  free(s.bytes);
+  return buf;
+}
+
+/* Pass a in %rsi and b in %rdi, matching the reversed custom argument file. */
+static uint64_t call_reversed(Sub2Fn fn, uint64_t a, uint64_t b) {
+  register uint64_t ra __asm__("rsi") = a;
+  register uint64_t rb __asm__("rdi") = b;
+  register Sub2Fn rf __asm__("r11") = fn;
+  uint64_t ret;
+  __asm__ volatile("call *%[fn]"
+                   : "=a"(ret), "+r"(ra), "+r"(rb)
+                   : [fn] "r"(rf)
+                   : "rdx", "rcx", "r8", "r9", "r10", "cc", "memory");
+  return ret;
+}
+
+static void test_custom_preset_drives_codegen(void) {
+  AirAbiProfile custom = custom_profile();
+  size_t len = 0;
+
+  /* Negative control: with the empty stack the SysV default is used and an
+   * ordinary C call returns a - b. */
+  void *native = compile_sub2(&len);
+  size_t native_len = len;
+  Sub2Fn native_fn = (Sub2Fn)native;
+  assert(native_fn(100, 7) == 93);
+
+  /* An explicitly pushed SysV profile must reproduce the empty-stack bytes
+   * exactly: the default path and the profile path share one lowering. */
+  AirAbiProfile sysv;
+  air_abi_profile_init_preset(AIR_ABI_SYSV, &sysv);
+  assert(air_abi_push_profile(&sysv) == 0);
+  void *explicit_sysv = compile_sub2(&len);
+  assert(air_abi_pop_profile() == 0);
+  assert(len == native_len && memcmp(explicit_sysv, native, len) == 0);
+  assert(!munmap(explicit_sysv, len));
+  assert(!munmap(native, native_len));
+
+  /* Custom preset: arguments are read from %rsi/%rdi, so the same C call is
+   * permuted while a caller that honors the preset gets a - b back. */
+  assert(air_abi_push_profile(&custom) == 0);
+  void *reversed = compile_sub2(&len);
+  assert(air_abi_pop_profile() == 0);
+  Sub2Fn reversed_fn = (Sub2Fn)reversed;
+  assert(call_reversed(reversed_fn, 100, 7) == 93);
+  assert(reversed_fn(100, 7) != 93); /* caller ignored the preset */
+  assert(!munmap(reversed, len));
+}
+
+/* Inspect the layout and prologue produced under the custom preset. */
+static void test_custom_preset_layout(void) {
+  AirAbiProfile custom = custom_profile();
+  assert(air_abi_push_profile(&custom) == 0);
+
+  AirValue v[] = {IMM(1), IMM(2), {.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 1}};
+  AirBlock b[] = {BLOCK(0, 3, AIR_RET, 2, 0)};
+  AirFunction f = {.v = v, .nv = 3, .block = b, .nb = 1, .x64_gnu_setjmp = 1};
+  AirAllocation a = {0};
+  X64Layout l = {0};
+  X64Stream s = {0};
+  AirOffsets off = {0};
+  assert(air_valid(&f) && air_optimize(&f, &a));
+  assert(x64_allocate(&f, &a, &l));
+  /* Callee-saved GPR/FP lists follow the preset, not the native SysV set. */
+  assert(l.abi.explicit_profile == 1);
+  assert(l.abi.n_callee_gprs == 2 && l.abi.callee_gprs[0] == 12 &&
+         l.abi.callee_gprs[1] == 13);
+  assert(l.abi.n_callee_xmms == 1 && l.abi.callee_xmms[0] == 8);
+  assert(l.n_saved_gprs == 2 && l.saved_gpr_list[0] == 12 &&
+         l.saved_gpr_list[1] == 13);
+  /* Stack alignment 32 is honored by the frame arithmetic. */
+  assert(l.abi.stack_align == 32);
+  assert((l.saved_gpr_bytes + l.frame_sub) % 32 == 0);
+  assert(l.out_arg_bytes % 32 == 0);
+
+  assert(x64_generate(&f, &a, &l, &off, &s));
+  /* push %r12 = 41 54, push %r13 = 41 55; no push %rbx (53). */
+  int saw_r12 = 0, saw_r13 = 0, saw_rbx = 0, saw_align = 0;
+  for (unsigned i = 0; i + 1 < s.len; i++) {
+    if (s.bytes[i] == 0x41 && s.bytes[i + 1] == 0x54) saw_r12 = 1;
+    if (s.bytes[i] == 0x41 && s.bytes[i + 1] == 0x55) saw_r13 = 1;
+    if (s.bytes[i] == 0x53) saw_rbx = 1;
+    if (i + 3 < s.len && s.bytes[i] == 0x48 && s.bytes[i + 1] == 0x83 &&
+        s.bytes[i + 2] == 0xe4 && s.bytes[i + 3] == 0xe0)
+      saw_align = 1; /* and rsp, -32 */
+  }
+  assert(saw_r12 && saw_r13 && !saw_rbx);
+  assert(saw_align);
+
+  free(a.var_reg); free(a.var_slot);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(s.bytes);
+  assert(air_abi_pop_profile() == 0);
+
+  /* Shadow space is part of the outgoing area only when the function calls. */
+  AirCall call = {.nargs = 0, .is_short = 1};
+  AirValue cv[] = {{.op = AIR_CALL, .type = AIR_I64}};
+  AirBlock cb[] = {BLOCK(0, 1, AIR_RET, 0, 0)};
+  AirFunction cf = {.v = cv, .nv = 1, .block = cb, .nb = 1,
+                    .calls = &call, .ncalls = 1};
+  AirAllocation ca = {0};
+  X64Layout cl = {0};
+  assert(air_valid(&cf) && air_optimize(&cf, &ca) && x64_allocate(&cf, &ca, &cl));
+  assert(cl.abi.shadow_space == 0 && cl.out_arg_bytes == 0); /* native control */
+  assert(air_abi_push_profile(&custom) == 0);
+  assert(x64_allocate(&cf, &ca, &cl));
+  assert(cl.abi.shadow_space == 64 && cl.out_arg_bytes >= 64);
+  assert(air_abi_pop_profile() == 0);
+  free(ca.var_reg); free(ca.var_slot);
+  free(cl.arg_is_reg); free(cl.arg_loc);
+}
+
 #endif
 
 int main(void) {
@@ -322,6 +489,8 @@ int main(void) {
   test_format();
 #if defined(__linux__) && defined(__x86_64__)
   test_caller_callee_witness();
+  test_custom_preset_drives_codegen();
+  test_custom_preset_layout();
 #endif
   puts("abi_profile: ok");
   return 0;
