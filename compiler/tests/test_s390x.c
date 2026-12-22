@@ -3,6 +3,7 @@
 #endif
 #undef NDEBUG
 #include "air/air.h"
+#include "air/emitters/s390x.h"
 #include "air/text.h"
 #include <assert.h>
 #include <stdint.h>
@@ -1050,9 +1051,145 @@ static void test_scalar_encoding_and_qemu(void) {
   air_machine_code_dispose(&mc_f32_bits);
 }
 
+/* The ABI profile view drives s390x argument/result placement and the
+ * callee-saved GPR set. Default output stays identical; a custom preset
+ * moves the first argument from r2 to r3, the result to r8, and saves only
+ * r12/r13. */
+static void witness_fill(AirValue v[6], AirBlock b[1], AirFunction *f,
+                         uint8_t pf[1]) {
+  v[0] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 0};
+  v[1] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_I64, .imm = (uint64_t)-8};
+  v[2] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 5};
+  v[3] = (AirValue){.op = AIR_STORE, .type = AIR_I64, .a = 1, .b = 2, .aux = 8};
+  v[4] = (AirValue){.op = AIR_LOAD, .type = AIR_I64, .a = 1, .aux = 8};
+  v[5] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = 0, .b = 4};
+  b[0] = (AirBlock){.start = 0, .end = 6, .result = 5, .exit = AIR_RET};
+  pf[0] = 0;
+  *f = (AirFunction){.v = v, .nv = 6, .block = b, .nb = 1,
+                     .param_f64 = pf, .argc = 1, .frame_size = 16};
+}
+
+static void test_abi_profile_consumption(void) {
+  AirAbiProfile custom;
+  char err[256];
+  assert(air_abi_profile_parse(
+             "s390x,int-args=r3+r4+r5+r6+r7,int-rets=r8,fp-rets=f0,"
+             "callee-saved-gpr=r12+r13,callee-saved-fp=f8+f9",
+             AIR_ARCH_S390X, 0, &custom, err, sizeof err) == 0);
+
+  AirValue v[6];
+  AirBlock b[1];
+  uint8_t pf[1];
+  AirFunction f;
+  AirCompileError e = {0};
+
+  witness_fill(v, b, &f, pf);
+  AirMachineCode native = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f, &native, NULL, &e));
+
+  /* An explicit s390x preset reproduces the native object exactly. */
+  AirAbiProfile z;
+  air_abi_profile_init_preset(AIR_ABI_S390X, &z);
+  witness_fill(v, b, &f, pf);
+  f.abi_profile = &z;
+  AirMachineCode explicit_z = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f, &explicit_z, NULL, &e));
+  assert(explicit_z.size == native.size &&
+         !memcmp(explicit_z.bytes, native.bytes, native.size));
+  air_machine_code_dispose(&explicit_z);
+
+  /* Custom preset: r3 argument, r8 result, r12/r13 saved instead of r6..r15. */
+  witness_fill(v, b, &f, pf);
+  f.abi_profile = &custom;
+  AirMachineCode custom_mc = {0};
+  assert(air_compile_detailed(AIR_TARGET_S390X, &f, &custom_mc, NULL, &e));
+  assert(custom_mc.size != native.size ||
+         memcmp(custom_mc.bytes, native.bytes, native.size));
+
+  AirS390xCode want = {0};
+  s390x_rsy(&want, 0xebu, 0x24u, 12, 13, 15, 96); /* stmg r12,r13,96(r15) */
+  assert(find_bytes(custom_mc.bytes, custom_mc.size, want.bytes, want.len));
+  assert(!find_bytes(native.bytes, native.size, want.bytes, want.len));
+  free(want.bytes);
+  want = (AirS390xCode){0};
+  s390x_rsy(&want, 0xebu, 0x04u, 12, 13, 15, 96); /* lmg r12,r13,96(r15) */
+  assert(find_bytes(custom_mc.bytes, custom_mc.size, want.bytes, want.len));
+  free(want.bytes);
+
+#if defined(__linux__)
+  const char *qemu = NULL;
+  if (access("/usr/sbin/qemu-s390x", X_OK) == 0) qemu = "/usr/sbin/qemu-s390x";
+  else if (access("/usr/bin/qemu-s390x", X_OK) == 0) qemu = "/usr/bin/qemu-s390x";
+  if (qemu && system("command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1") == 0) {
+    char dir_tmpl[] = "/tmp/air_s390x_abi_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    assert(dir != NULL);
+    char spath[256], opath[256], bpath[256];
+    snprintf(spath, sizeof spath, "%s/abi.s", dir);
+    snprintf(opath, sizeof opath, "%s/abi.o", dir);
+    snprintf(bpath, sizeof bpath, "%s/abi", dir);
+    FILE *fp = fopen(spath, "w");
+    assert(fp != NULL);
+    fprintf(fp,
+            "  .text\n"
+            "  .globl _start\n"
+            "_start:\n"
+            "  aghi %%r15, -200\n"
+            "  # native witness: argument in %%r2, result in %%r2\n"
+            "  lghi %%r2, 37\n"
+            "  brasl %%r14, jit_native\n"
+            "  cghi %%r2, 42\n"
+            "  jne .Lfail\n"
+            "  # custom witness: argument in %%r3, result in %%r8\n"
+            "  lghi %%r12, 111\n"
+            "  lghi %%r13, 222\n"
+            "  lghi %%r3, 37\n"
+            "  brasl %%r14, jit_custom\n"
+            "  cghi %%r8, 42\n"
+            "  jne .Lfail\n"
+            "  cghi %%r12, 111\n"
+            "  jne .Lfail\n"
+            "  cghi %%r13, 222\n"
+            "  jne .Lfail\n"
+            "  lghi %%r2, 0\n"
+            "  lghi %%r1, 1\n"
+            "  svc 0\n"
+            ".Lfail:\n"
+            "  lghi %%r2, 1\n"
+            "  lghi %%r1, 1\n"
+            "  svc 0\n");
+    write_s_hex_bytes(fp, "jit_native", native.bytes, native.size);
+    write_s_hex_bytes(fp, "jit_custom", custom_mc.bytes, custom_mc.size);
+    fclose(fp);
+    char cmd[2048];
+    snprintf(cmd, sizeof cmd,
+             "clang --target=s390x-linux-gnu -march=z10 -c %s -o %s && "
+             "ld.lld -static -o %s %s",
+             spath, opath, bpath, opath);
+    assert(system(cmd) == 0);
+    snprintf(cmd, sizeof cmd, "%s %s", qemu, bpath);
+    int status = system(cmd);
+    assert(WIFEXITED(status));
+    int rc = WEXITSTATUS(status);
+    printf("live qemu-s390x abi_profile execution returned %d (expected 0)\n", rc);
+    assert(rc == 0);
+    remove(spath);
+    remove(opath);
+    remove(bpath);
+    rmdir(dir);
+  } else {
+    printf("qemu-s390x/clang/ld.lld not found; skipping s390x ABI execution check\n");
+  }
+#endif
+
+  air_machine_code_dispose(&custom_mc);
+  air_machine_code_dispose(&native);
+}
+
 int main(void) {
   test_codegen_and_encoding();
   test_scalar_encoding_and_qemu();
+  test_abi_profile_consumption();
 #if defined(__linux__)
   test_live_qemu_execution();
   test_raw_asm_and_pins();

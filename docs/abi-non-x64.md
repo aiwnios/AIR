@@ -1,8 +1,8 @@
 # Non-x64 ABI profile consumption: design
 
-The x64 backend consumes `AirAbiProfile` through `X64AbiView`
-(`x64_layout.h`). This note scopes the same step for the other backends and
-recommends an order. Nothing here is implemented yet.
+The x64 and s390x backends consume `AirAbiProfile` today (see
+`abi-custom.md`). This note scopes the remaining backends and recommends an
+order. Nothing here beyond s390x is implemented yet.
 
 ## Model
 
@@ -26,13 +26,19 @@ trick), which is what keeps the default byte-identical.
 | --- | --- | --- | --- | --- |
 | Wasm (`wasm.c`) | 1,643 | Stack machine; no register file | Trivial: map `push_args`, stack alignment | Low: almost nothing to configure |
 | JVM (`jvm.c`) | 2,337 | Bytecode locals; no native register file | Trivial: metadata only | Low |
-| s390x (`s390x_layout.h`) | 1,551 | `s390x_arg_loc()` assigns `r2..r6` / `f0,f2,f4,f6`; one ret pair `r2/f0`; header 160B | Small: one placement function plus saved-mask fields | Medium-high: a real register ABI in one file |
+| s390x (`s390x_layout.h`) | 1,551 | `s390x_arg_loc()` assigns `r2..r6` / `f0,f2,f4,f6`; one ret pair `r2/f0`; header 160B | Done: `S390xAbiView` drives placement, results and the saved-GPR set | Real register ABI in one file |
 | AArch64 + RV64 (`risc64_layout.h`) | 2,338 | Shared layout selected by `l->s->rv`; `x0..x7`/`v0..v7`, `sp/fp/ra`, callee-saved banks, TLS x28, platform x18 | Medium: two presets at once, many fixed register roles | High: covers two backends |
 | E2K (`e2k.c`, `e2k_sched.c`) | 3,218+ | Hardware register windows, rotating file | Large: the profile model does not map cleanly | Low until the window model is expressed |
 
-## Recommendation: s390x first
+## s390x (implemented)
 
-`s390x_arg_loc()` is the single place that decides which argument goes where:
+`s390x_arg_loc()` was the single place that decided which argument goes
+where. The `S390xAbiView` conversion is landed: argument/result placement and
+the callee-saved GPR set now come from the profile with native byte identity,
+and the QEMU witness covers a moved argument register, a moved result
+register and a reduced saved set. The remaining s390x gaps are the FP
+callee-saved mask (carried, FP pooling still native), fixed stack alignment
+and header, and descriptor-only TLS/cleanup/variadic fields.
 
 ```c
 static S390xArg s390x_arg_loc(S390xArgs *used, int fp) {
@@ -44,24 +50,21 @@ static S390xArg s390x_arg_loc(S390xArgs *used, int fp) {
 }
 ```
 
-The layout already stores the result of that decision per argument
+The layout stores the result of that decision per argument
 (`arg_live_reg[]`, `arg_live_fp[]`, `arg_home_slot[]`), and the prologue
-consumes those arrays. So the conversion is:
+consumes those arrays, so the conversion stayed local:
 
-1. Add `S390xAbiView { uint8_t int_args[5], n_int; uint8_t fp_args[4], n_fp;
-   unsigned int_ret, fp_ret; uint64_t saved_gpr_mask, saved_fp_mask;
-   unsigned stack_align, header_bytes; }` to `S390xLayout`.
-2. Initialize it from the profile precedence at layout entry, with a native
-   descriptor exactly matching today's `r2..r6`, `f0..f6`, `r2/f0`, 8-byte
-   stack alignment and 160-byte header.
-3. Make `s390x_arg_loc()` walk `int_args[]` / `fp_args[]` instead of the
-   literals.
-4. Replace `.int_ret = 2, .fp_ret = 0` (line ~1403) and the fixed SSA-pool
-   assumptions (`r7..r10`, `f5/f7`) with view-derived checks, or fail
-   validation when a profile asks for a register the fixed pool needs.
-5. Add an s390x object digest (same FNV corpus idea as x64) before/after to
-   prove the native path is unchanged, plus a permuted-argument execution
-   test under QEMU if available, or a layout-level witness otherwise.
+1. `S390xAbiView` lives in `S390xLayout` with the int/FP argument and result
+   files, `saved_gpr_mask` and `saved_fp_mask`.
+2. It is initialized with the profile precedence at allocation entry; the
+   native descriptor matches `r2..r6`, `f0..f6`, `r2/f0` and `r6..r13`.
+3. `s390x_arg_loc()` walks the view lists.
+4. The prologue/epilogue select the saved set from the mask; the native
+   `stmg/lmg r6,r15` pair is kept verbatim. The fixed SSA pool (`r7..r10`,
+   `f5/f7`) is still native, so a profile that wants those registers must
+   account for it.
+5. The FNV object digest confirms the native path is unchanged, and the QEMU
+   witness exercises the custom placement.
 
 ## Second: AArch64 + RV64
 

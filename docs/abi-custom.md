@@ -20,6 +20,7 @@ standalone AIR. It has no Aiwnios or HolyC header dependencies: only
 | Public descriptor and API | `include/air/abi_profile.h` |
 | Presets, parser, validation, scope stack | `src/abi_profile.c` |
 | x64 emission view | `include/air/x64_layout.h` (`X64AbiView`) |
+| s390x emission view | `include/air/s390x_layout.h` (`S390xAbiView`) |
 | Build integration | `CMakeLists.txt`: `src/abi_profile.c` in the `air` target |
 | Tests | `tests/test_abi_profile.c` (`air_abi_profile` CTest, `air_abi_profile_test` Bazel) |
 
@@ -258,7 +259,7 @@ tree and diffing their output. `tests/test_abi_profile.c` additionally
 asserts that an explicitly pushed `sysv` profile emits exactly the same bytes
 as the empty-stack default.
 
-### Truly configurable vs still compile-time
+### x64: truly configurable vs still compile-time
 
 | Configurable from `AirAbiProfile` | Still compile-time |
 | --- | --- |
@@ -270,6 +271,45 @@ as the empty-stack default.
 | Shadow space in the outgoing area | Red zone: carried in the descriptor, never used by the emitter |
 | Argc register policy: `%ah` mirror when `argc-reg=ah`, `%al`-only when `none`, a free GPR when one exists | Win64 positional argument window and its shadow layout |
 | `arch`/`name`/`holyc-mode` and all descriptor-only fields | TLS model, stack cleanup, variadic flags: descriptor-only for x64 |
+
+## s390x emission integration
+
+`include/air/s390x_layout.h` builds an `S390xAbiView` with the same
+precedence: per-function attachment, embedder resolver, thread-local scope,
+native descriptor. The native descriptor is the Linux-on-Z ABI: integer
+arguments in `r2..r6`, FP arguments in `f0/f2/f4/f6`, results in `r2`/`f0`,
+callee-saved `r6..r13` (FP `f8..f15`), an 8-byte stack unit and the 160-byte
+register save area.
+
+Consumed by the s390x backend:
+
+* integer and FP argument placement, for incoming parameters, outgoing calls
+  and tail calls (`s390x_arg_loc`);
+* integer and FP result registers;
+* the callee-saved GPR set: prologue/epilogue saves, pin preservation and
+  frame-omission checks. The native set keeps the exact incumbent
+  `stmg r6,r15,48(r15)` / `lmg r6,r15,disp(r11)` pair; a custom set saves runs
+  into the ABI save area and always preserves the link register.
+
+Byte-identity evidence (FNV-1a 64 of machine code plus relocation records;
+five functions: two-int add, seven-argument sum, FP add, frame load/store,
+call with a cross-call variable):
+
+| Build | add2 | sum7 | fp | frame | call |
+| --- | --- | --- | --- | --- | --- |
+| s390x before/after | `8aab8d5a38859771` | `af537f7948411a23` | `611168c037abd289` | `fb04bb4d7450c01e` | `d5265c464ae5ba64` |
+
+Still native-only on s390x: the FP callee-saved mask is carried but the FP
+SSA pool (`f1/f3`) is unchanged, stack alignment and the 160-byte header are
+fixed, and TLS/cleanup/variadic flags are descriptor-only.
+
+The s390x witness uses `int-args=r3+...`, `int-rets=r8`,
+`callee-saved-gpr=r12+r13`: an assembly `_start` passes the argument in `%r3`,
+checks the result in `%r8`, and verifies `%r12`/`%r13` sentinels survive. It
+executes under `qemu-s390x` when available (it is exercised on this host),
+and the test also asserts that an explicit `s390x` preset reproduces the
+native object exactly and that the custom prologue saves `r12/r13` rather
+than the native `r6..r15` range.
 
 ## Caller/callee witness
 
