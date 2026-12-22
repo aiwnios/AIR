@@ -162,6 +162,50 @@ static void check_path_dse(void) {
   free(a.last); free(a.reg); free(a.spill);
 }
 
+/* A merge with two different incoming vector sources gets a fresh phi home
+ * and one split predecessor block per edge carrying the parallel copy. */
+static void check_phi_split(void) {
+  AirValue v[64] = {
+    /* 0 entry */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64}, /* H1 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48}, /* H2 */
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    /* 1 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-32}, /* H */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64},
+    {.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=3,.b=4,.c=4,.aux=AIR_VEC_OR},
+    /* 2 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-32},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48},
+    {.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=6,.b=7,.c=7,.aux=AIR_VEC_OR},
+    /* 3 merge */
+    {.op=AIR_NOP,.type=AIR_U64},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-32},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64},
+    {.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=11,.b=10,.c=10,.aux=AIR_VEC_XOR},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0},
+  };
+  AirBlock b[16] = {
+    {.start=0,.end=3,.exit=AIR_JNZ,.result=2,.target=2},
+    {.start=3,.end=6,.exit=AIR_JMP,.target=4},
+    {.start=6,.end=9,.exit=AIR_JMP,.target=4},
+    /* A dead block keeps block 2 and the merge from being fallthrough
+     * neighbours, so both predecessor edges stay explicit jumps. */
+    {.start=9,.end=9,.exit=AIR_JMP,.target=0},
+    {.start=9,.end=14,.exit=AIR_RET,.result=13},
+  };
+  AirFunction f = {.v=v,.nv=14,.block=b,.nb=5,.vcap=64,.bcap=16,.frame_size=64,.argc=1};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f,&a));
+  AirVSsaStats r = air_vector_ssa_policy(&f,&a);
+  assert(r.phi_copies == 1 && r.split_blocks == 2 && f.nb == 7);
+  assert(v[9].op == AIR_FRAME_ADDR && v[12].b == 9 && v[12].c == 9);
+  assert(f.block[1].target == 5 && f.block[2].target == 6);
+  assert(f.block[5].target == 4 && f.block[6].target == 4);
+  assert(air_valid(&f));
+  free(a.last); free(a.reg); free(a.spill);
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 typedef uint64_t (*Call2)(void *, void *);
 
@@ -233,6 +277,7 @@ int main(void) {
   check_merge(1);
   check_rematerialize();
   check_path_dse();
+  check_phi_split();
   check_scalar_use();
   return 0;
 }
