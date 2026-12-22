@@ -154,7 +154,10 @@ typedef struct {
 } AirWasmJitOptions;
 int air_compile_wasm_jit_runtime(AirFunction *f, AirMachineCode *code, AirRelocs *relocs,
                                  AirCompileError *error, const AirWasmJitOptions *options);
-/* Standard-ABI Wasm module with optional per-call signature resolution. */
+/* Standard-ABI Wasm module. Functions with table calls require a signature
+ * resolver; a zero return uses the caller's own signature. Such modules
+ * import the configured table as a table32 of funcref regardless of memory
+ * width and do not import the HolyC JIT call bridge. */
 int air_compile_wasm_module(AirFunction *f, int memory64, AirMachineCode *code,
                            AirRelocs *relocs, AirCompileError *error,
                            const AirWasmJitOptions *options);

@@ -906,6 +906,13 @@ cc_test(
     deps = [":air", ":integer_rewrite_rules"],
 )
 
+cc_test(
+    name = "air_wasm_types_test",
+    size = "small",
+    srcs = ["tests/test_air_wasm_types.c"],
+    deps = [":air"],
+)
+
 # Native hosted C23 (same C driver, frontend and IAS as the CMake build).
 AIRCC_NATIVE = ["@platforms//cpu:x86_64", "@platforms//os:linux"]
 AIRCC_ASM = [

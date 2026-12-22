@@ -830,6 +830,14 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_wasm_types tests/test_air_wasm_types.c)
   target_link_libraries(test_air_wasm_types PRIVATE AIR::air)
   add_test(NAME air_wasm_types COMMAND test_air_wasm_types)
+  find_program(AIR_WASM_TYPES_NODE NAMES node nodejs)
+  if(AIR_WASM_TYPES_NODE AND TARGET airc AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME air_wasm_standard_calls
+      COMMAND "${AIR_WASM_TYPES_NODE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wasm_standard_calls.mjs"
+        "$<TARGET_FILE:test_air_wasm_types>" "$<TARGET_FILE:airc>")
+    set_tests_properties(air_wasm_standard_calls PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   add_executable(test_air_wasm_relocs tests/test_air_wasm_relocs.c)
   target_link_libraries(test_air_wasm_relocs PRIVATE AIR::air)
   add_test(NAME air_wasm_relocs COMMAND test_air_wasm_relocs)

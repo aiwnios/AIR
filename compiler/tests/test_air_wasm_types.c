@@ -12,11 +12,11 @@ static AirType sig_two[] = {AIR_I64, AIR_I64};
 
 static int resolve(void *ctx, const AirFunction *f, unsigned vid,
                    const AirCall *call, AirWasmCallSig *out) {
-  (void)ctx;
   (void)call;
   const AirValue *callee = &f->v[f->v[vid].a];
   if (callee->op != AIR_IMM) return 0;
   if (callee->imm == 100) {
+    if (ctx) return 0; /* The caller signature is type zero. */
     out->nparams = 1; out->params = sig_one; out->ret = AIR_I64; return 1;
   }
   if (callee->imm == 200) {
@@ -98,7 +98,8 @@ static unsigned parse_call_types(const uint8_t *p, size_t size,
         out[n++] = type;
         break;
       }
-      case 0x0b: case 0x0f: case 0x05: case 0x1a:
+      case 0x04: at++; break; /* if with a one-byte block type */
+      case 0x00: case 0x5a: case 0x0b: case 0x0f: case 0x05: case 0x1a:
       case 0x7c: case 0x7d: case 0x7e: case 0x7f: case 0x80:
       case 0x50: case 0x45: case 0x1b: case 0xa7: case 0xad:
         break;
@@ -113,7 +114,7 @@ static unsigned parse_call_types(const uint8_t *p, size_t size,
   return 0;
 }
 
-static void check(int with_resolver) {
+static void check(int with_resolver, const char *path) {
   AirValue v[] = {
     V(ARG, 0, 0, 0, 0),   /* 0: arg0 */
     V(IMM, 0, 0, 100, 0), /* 1: callee address */
@@ -137,10 +138,17 @@ static void check(int with_resolver) {
                    .call_args = args, .ncall_args = 5};
   AirWasmJitOptions opt = {0};
   if (with_resolver) opt.call_signature = resolve;
+  if (with_resolver == 2) opt.call_signature_ctx = &opt;
   AirMachineCode code = {0};
   AirRelocs rel = {0};
   AirCompileError err = {0};
-  if (!air_compile_wasm_module(&f, 1, &code, &rel, &err, &opt)) {
+  int ok=air_compile_wasm_module(&f, 1, &code, &rel, &err, &opt);
+  if (!with_resolver) {
+    /* Ordinary modules never use the HolyC call-table default implicitly. */
+    assert(!ok && !rel.count && !rel.items && !code.bytes && !code.size);
+    return;
+  }
+  if (!ok) {
     fprintf(stderr, "compile failed: %s\n", err.message ? err.message : "?");
     assert(0);
   }
@@ -149,27 +157,21 @@ static void check(int with_resolver) {
   unsigned ntypes = parse_types(code.bytes, code.size, types, 8);
   unsigned calltypes[8] = {0};
   unsigned ncalls = parse_call_types(code.bytes, code.size, calltypes, 8);
-  assert(ncalls == 3);
-  if (!with_resolver) {
-    /* Legacy single signature: everything references type 0. */
-    assert(ntypes == 1);
-    assert(calltypes[0] == 0 && calltypes[1] == 0 && calltypes[2] == 0);
-  } else {
-    /* Type 0 is the caller's own signature; the second callee signature is
-     * new and deduped across calls 1 and 2. */
-    assert(ntypes == 2);
-    assert(types[0].params == 1 && types[0].ret == 1);
-    assert(types[1].params == 2 && types[1].ret == 1);
-    assert(calltypes[0] == 0);
-    assert(calltypes[1] == 1);
-    assert(calltypes[2] == 1);
+  assert(ncalls == 3 && ntypes == 2);
+  assert(types[0].params == 1 && types[0].ret == 1);
+  assert(types[1].params == 2 && types[1].ret == 1);
+  assert(calltypes[0] == 0 && calltypes[1] == 1 && calltypes[2] == 1);
+  if (path) {
+    FILE *out=fopen(path,"wb");
+    assert(out && fwrite(code.bytes,1,code.size,out)==code.size && fclose(out)==0);
   }
   air_machine_code_dispose(&code);
 }
 
-int main(void) {
-  check(0);
-  check(1);
+int main(int argc, char **argv) {
+  check(0, NULL);
+  check(1, argc>1?argv[1]:NULL);
+  check(2, NULL);
   puts("AIR_WASM_TYPES_PASS");
   return 0;
 }
