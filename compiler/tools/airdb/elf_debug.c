@@ -1829,8 +1829,10 @@ ElfDbg *elf_dbg_open(const char *path, const char **why) {
   }
 
   if (!symtab || !dline) {
+    /* elf_dbg_close frees db: keep the compression diagnostic before closing. */
+    int compressed_unsupported = db->compressed_unsupported;
     elf_dbg_close(db);
-    switch (db->compressed_unsupported) {
+    switch (compressed_unsupported) {
     case 1: *why = "compressed ELF debug sections (SHF_COMPRESSED/.zdebug) need zlib support in airdb"; break;
     case 2: *why = "ELF debug sections use zstd compression, which airdb does not support"; break;
     case 3: *why = "ELF debug sections use an unsupported compression type"; break;

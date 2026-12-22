@@ -79,3 +79,10 @@ endif()
 add_executable(test_airdb_cfi test_dwarf_unwind.c dwarf_unwind.c)
 target_include_directories(test_airdb_cfi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME air_airdb_cfi COMMAND test_airdb_cfi)
+
+add_executable(test_airdb_elf_errors test_elf_errors.c elf_debug.c)
+target_include_directories(test_airdb_elf_errors PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+set_target_properties(test_airdb_elf_errors PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+add_test(NAME air_airdb_elf_errors COMMAND test_airdb_elf_errors)
