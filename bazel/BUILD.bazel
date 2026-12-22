@@ -1,0 +1,9 @@
+# Standalone-AIR compatibility shim for the imported compiler subtree.
+# The monorepo defines a bool_flag here; standalone AIR does not ship skylib,
+# so expose the same config_setting name with a define-based default-off key.
+package(default_visibility = ["//visibility:public"])
+
+config_setting(
+    name = "air_bootstrap_rules_enabled",
+    define_values = {"air_bootstrap_rules": "1"},
+)

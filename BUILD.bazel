@@ -5,11 +5,12 @@ package(default_visibility = ["//visibility:public"])
 
 cc_library(
     name = "headers",
-    hdrs = glob(["include/air/**/*.h", "include/air/**/*.def"]),
+    hdrs = glob(["include/air/**/*.h", "include/air/**/*.def", "include/air/**/*.inc"]),
     includes = ["include"],
 )
 
-AIR_SRCS = glob(["src/*.c", "src/*.h", "src/*.inc"])
+AIR_SRCS = glob(["src/*.c", "src/*.h", "src/*.inc", "src/rules/*.h"],
+               exclude = ["src/reflect.c"])
 
 cc_library(
     name = "air",
