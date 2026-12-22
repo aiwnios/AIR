@@ -1576,6 +1576,22 @@ enum { AIR_VM_FREE_PROBES = 64, AIR_VM_MIN_PAYLOAD = 16 };
 static void heap_hdr_load(const AirBcVm *vm, size_t off, GuestAllocHdr *h) {
   memcpy(h, vm->mem_base + off, sizeof *h);
 }
+/* The block headers, footers and free-list links all live in guest-writable
+ * linear memory, so every field read back must be re-bounded before it is
+ * used as an offset. want_free=0 checks an in-use block (free), 1 a free one. */
+static int heap_block_ok(const AirBcVm *vm, size_t off, int want_free,
+                         GuestAllocHdr *out) {
+  size_t hdr = sizeof(GuestAllocHdr);
+  size_t top = vm->shared->heap_top;
+  if (off < vm->heap_base || off > top || hdr > top - off) return 0;
+  GuestAllocHdr h;
+  heap_hdr_load(vm, off, &h);
+  if (h.magic != AIR_VM_ALLOC_MAGIC || h.in_use != (want_free ? 0u : 1u) ||
+      h.size < AIR_VM_MIN_PAYLOAD || h.size > top - off - hdr)
+    return 0;
+  if (out) *out = h;
+  return 1;
+}
 static void heap_hdr_store(AirBcVm *vm, size_t off, const GuestAllocHdr *h) {
   memcpy(vm->mem_base + off, h, sizeof *h);
 }
@@ -1606,9 +1622,14 @@ static void free_list_insert(AirBcVm *vm, size_t off) {
   }
   vm->shared->free_head = off;
 }
-static void free_list_remove(AirBcVm *vm, size_t off) {
+static int free_list_remove(AirBcVm *vm, size_t off) {
   size_t prev = SIZE_MAX, next = SIZE_MAX;
+  if (!heap_block_ok(vm, off, 1, NULL)) return 0;
   free_links_load(vm, off, &prev, &next);
+  /* The links are guest-writable: never dereference an unvalidated node. */
+  if ((prev != SIZE_MAX && !heap_block_ok(vm, prev, 1, NULL)) ||
+      (next != SIZE_MAX && !heap_block_ok(vm, next, 1, NULL)))
+    return 0;
   if (prev == SIZE_MAX) {
     vm->shared->free_head = next;
   } else {
@@ -1621,15 +1642,15 @@ static void free_list_remove(AirBcVm *vm, size_t off) {
     free_links_load(vm, next, &pp, &nn);
     free_links_store(vm, next, prev, nn);
   }
+  return 1;
 }
 
 /* Carve `payload` bytes out of a free block, splitting the tail when it can
- * still hold the minimum free block. */
-static void heap_take_free(AirBcVm *vm, size_t off, size_t payload,
-                           uint64_t *guest_addr_out) {
+ * still hold the minimum free block. The caller already bounded the block. */
+static int heap_take_free(AirBcVm *vm, size_t off, size_t payload,
+                          uint64_t *guest_addr_out) {
   GuestAllocHdr h;
-  heap_hdr_load(vm, off, &h);
-  free_list_remove(vm, off);
+  if (!heap_block_ok(vm, off, 1, &h) || !free_list_remove(vm, off)) return 0;
   size_t pay = off + sizeof(GuestAllocHdr);
   size_t tail_min = sizeof(GuestAllocHdr) + sizeof(uint64_t) + AIR_VM_MIN_PAYLOAD;
   if (h.size >= payload + tail_min) {
@@ -1651,6 +1672,7 @@ static void heap_take_free(AirBcVm *vm, size_t off, size_t payload,
     memset(vm->mem_base + pay, 0, (size_t)h.size);
   }
   *guest_addr_out = (uint64_t)pay;
+  return 1;
 }
 
 
@@ -1675,14 +1697,14 @@ static AirInterpretStatus vm_alloc_locked(AirBcVm *vm,
   size_t cursor = vm->shared->free_head;
   for (unsigned probes = 0; cursor != SIZE_MAX && probes < AIR_VM_FREE_PROBES; ++probes) {
     GuestAllocHdr h;
-    heap_hdr_load(vm, cursor, &h);
+    size_t prev, next;
+    if (!heap_block_ok(vm, cursor, 1, &h)) return AIR_INTERPRET_INVALID;
     size_t pay = cursor + hdr_size;
-    if (h.magic == AIR_VM_ALLOC_MAGIC && !h.in_use &&
-        h.size >= payload && pay % align == 0u) {
-      heap_take_free(vm, cursor, payload, guest_addr_out);
+    if (h.size >= payload && pay % align == 0u) {
+      if (!heap_take_free(vm, cursor, payload, guest_addr_out))
+        return AIR_INTERPRET_INVALID;
       return AIR_INTERPRET_OK;
     }
-    size_t prev, next;
     free_links_load(vm, cursor, &prev, &next);
     cursor = next;
   }
@@ -1708,14 +1730,14 @@ static AirInterpretStatus vm_alloc_locked(AirBcVm *vm,
   cursor = vm->shared->free_head;
   while (cursor != SIZE_MAX) {
     GuestAllocHdr h;
-    heap_hdr_load(vm, cursor, &h);
+    size_t prev, next;
+    if (!heap_block_ok(vm, cursor, 1, &h)) return AIR_INTERPRET_INVALID;
     size_t pay = cursor + hdr_size;
-    if (h.magic == AIR_VM_ALLOC_MAGIC && !h.in_use &&
-        h.size >= payload && pay % align == 0u) {
-      heap_take_free(vm, cursor, payload, guest_addr_out);
+    if (h.size >= payload && pay % align == 0u) {
+      if (!heap_take_free(vm, cursor, payload, guest_addr_out))
+        return AIR_INTERPRET_INVALID;
       return AIR_INTERPRET_OK;
     }
-    size_t prev, next;
     free_links_load(vm, cursor, &prev, &next);
     cursor = next;
   }
@@ -1730,9 +1752,8 @@ static AirInterpretStatus vm_free_locked(AirBcVm *vm, uint64_t guest_addr) {
     return AIR_INTERPRET_MEMORY_BOUNDS;
   size_t off = (size_t)guest_addr - hdr_size;
   GuestAllocHdr h;
-  heap_hdr_load(vm, off, &h);
-  if (h.magic != AIR_VM_ALLOC_MAGIC) return AIR_INTERPRET_INVALID;
-  if (!h.in_use) return AIR_INTERPRET_INVALID; /* double free */
+  /* The header is in guest-writable memory: re-bound its size before use. */
+  if (!heap_block_ok(vm, off, 0, &h)) return AIR_INTERPRET_INVALID;
   h.in_use = 0;
 
   /* Coalesce with the following free block: unlink is O(1). */
@@ -1741,21 +1762,22 @@ static AirInterpretStatus vm_free_locked(AirBcVm *vm, uint64_t guest_addr) {
     GuestAllocHdr next;
     heap_hdr_load(vm, next_off, &next);
     if (next.magic == AIR_VM_ALLOC_MAGIC && !next.in_use) {
-      free_list_remove(vm, next_off);
+      if (!heap_block_ok(vm, next_off, 1, &next) || !free_list_remove(vm, next_off))
+        return AIR_INTERPRET_INVALID;
       h.size += hdr_size + sizeof(uint64_t) + next.size;
     }
   }
-  /* Coalesce backward using the previous block's trailing size. */
+  /* Coalesce backward using the previous block's trailing size. Both the
+   * footer and the merged size are derived from bounded values, never from
+   * the possibly stale previous header size. */
   if (off > vm->heap_base && off - vm->heap_base >= hdr_size + sizeof(uint64_t)) {
     size_t psize = heap_footer_load(vm, off - sizeof(uint64_t));
     if (psize <= off - vm->heap_base - hdr_size - sizeof(uint64_t)) {
       size_t prev_off = off - sizeof(uint64_t) - psize - hdr_size;
       GuestAllocHdr prev;
-      heap_hdr_load(vm, prev_off, &prev);
-      if (prev.magic == AIR_VM_ALLOC_MAGIC && !prev.in_use) {
-        free_list_remove(vm, prev_off);
-        prev.size += hdr_size + sizeof(uint64_t) + h.size;
-        h = prev;
+      if (heap_block_ok(vm, prev_off, 1, &prev)) {
+        if (!free_list_remove(vm, prev_off)) return AIR_INTERPRET_INVALID;
+        h.size = psize + hdr_size + sizeof(uint64_t) + h.size;
         off = prev_off;
       }
     }
