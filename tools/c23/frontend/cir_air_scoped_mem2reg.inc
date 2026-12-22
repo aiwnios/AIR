@@ -106,20 +106,33 @@ static void plan_scoped_mem2reg(Fn *s) {
   for(unsigned w=0;w<words;++w)candidates[w]&=reads[w];
   /* Least liveness solution. Only original candidates are analyzed; a
    * store kills liveness for the previous value, not for the new value. */
-  changed=true;
-  for(unsigned pass=0;changed&&pass<MAX_PASSES;++pass){
-    changed=false;
-    for(unsigned q=nqueue;q--;){
-      BlockInfo *g=&blocks[queue[q]];
+  /* Worklist fixpoint: a block is revisited only when one of its successors
+   * changed. It computes the same least fixed point as sweeping the whole
+   * queue up to MAX_PASSES times, but skips unchanged blocks. */
+  {
+    bool *queued=calloc(c->len,sizeof *queued);
+    unsigned *wq=calloc(c->len,sizeof *wq);
+    if(!queued||!wq){free(queued);free(wq);goto done;}
+    unsigned nw=c->len;
+    for(unsigned b=0;b<nw;++b)wq[b]=b,queued[b]=true;
+    while(nw){
+      unsigned b=wq[--nw];queued[b]=false;
+      BlockInfo *g=&blocks[b];
+      bool gch=false;
       for(unsigned w=0;w<words;++w){
         uint64_t out=0;
         for(unsigned e=g->succ;e;e=edges[e].next_out)out|=blocks[edges[e].to].live[w];
         uint64_t live=(g->needs[w]|(out&~g->defs[w]))&candidates[w];
-        changed|=live!=g->live[w];g->live[w]=live;
+        gch|=live!=g->live[w];g->live[w]=live;
       }
+      if(gch)
+        for(unsigned e=g->pred;e;e=edges[e].next_in){
+          unsigned p=edges[e].from;
+          if(!queued[p])queued[p]=true,wq[nw++]=p;
+        }
     }
+    free(queued);free(wq);
   }
-  if(changed)goto done;
   Bits call_live={0};
   for(unsigned q=0;q<nqueue;++q){
     unsigned b=queue[q]; const CirBlock *cb=&c->blocks[b]; Bits live={0};
