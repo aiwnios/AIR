@@ -57,6 +57,23 @@ const char *air_abi_arch_name(AirAbiArch arch) {
   }
 }
 
+int air_abi_arch_parse(const char *spec, AirAbiArch *out) {
+  if (!spec || !out) return -1;
+  if (eq_ci(spec, "x86_64") || eq_ci(spec, "x86-64") || eq_ci(spec, "amd64"))
+    *out = AIR_ARCH_X86_64;
+  else if (eq_ci(spec, "aarch64") || eq_ci(spec, "arm64"))
+    *out = AIR_ARCH_AARCH64;
+  else if (eq_ci(spec, "riscv64") || eq_ci(spec, "rv64"))
+    *out = AIR_ARCH_RV64;
+  else if (eq_ci(spec, "s390x")) *out = AIR_ARCH_S390X;
+  else if (eq_ci(spec, "e2k")) *out = AIR_ARCH_E2K;
+  else if (eq_ci(spec, "airbc")) *out = AIR_ARCH_AIRBC;
+  else if (eq_ci(spec, "wasm32")) *out = AIR_ARCH_WASM32;
+  else if (eq_ci(spec, "wasm64")) *out = AIR_ARCH_WASM64;
+  else return -1;
+  return 0;
+}
+
 const char *air_abi_preset_name(AirAbiPreset preset) {
   switch (preset) {
     case AIR_ABI_AIWNIOS_SYSV: return "aiwnios-sysv";
@@ -437,6 +454,10 @@ static int parse_preset_token(const char *tok, AirAbiArch arch, int is_holyc,
     *out = AIR_ABI_MS;
     return 0;
   }
+  if (eq_ci(tok, "custom")) {
+    *out = AIR_ABI_CUSTOM;
+    return 0;
+  }
   if (eq_ci(tok, "aapcs64")) {
     *out = AIR_ABI_AAPCS64;
     return 0;
@@ -468,20 +489,150 @@ static int parse_preset_token(const char *tok, AirAbiArch arch, int is_holyc,
   return -1;
 }
 
+/* x86-64 GPR ids in architectural encoding order. Aliases are accepted for
+ * convenience; the stored id is always the canonical 0..15 number. */
+static const char *const gpr_names[16] = {
+  "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+  "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"
+};
+static const char *const gpr_alias32[16] = {
+  "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+  "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"
+};
+
+/* Parse one integer register name or decimal id. Returns 0 on success. */
+static int parse_gpr(const char *tok, uint8_t *out) {
+  for (unsigned i = 0; i < 16; i++) {
+    if (eq_ci(tok, gpr_names[i]) || eq_ci(tok, gpr_alias32[i])) {
+      *out = (uint8_t)i;
+      return 0;
+    }
+  }
+  if (eq_ci(tok, "al")) { *out = 0; return 0; }
+  char *end = NULL;
+  unsigned long n = strtoul(tok, &end, 10);
+  if (end != tok && !*end && n < 64) { *out = (uint8_t)n; return 0; }
+  /* Generic target spellings: xN/rN/wN are raw ids, aN is the RV64
+   * argument register at x(10+N) (a0 == x10 == fa0's GPR bank). */
+  if ((tok[0] == 'x' || tok[0] == 'X' || tok[0] == 'r' || tok[0] == 'R' ||
+       tok[0] == 'w' || tok[0] == 'W') && tok[1]) {
+    n = strtoul(tok + 1, &end, 10);
+    if (!*end && n < 64) { *out = (uint8_t)n; return 0; }
+  }
+  if ((tok[0] == 'a' || tok[0] == 'A') && tok[1]) {
+    n = strtoul(tok + 1, &end, 10);
+    if (!*end && n + 10 < 64) { *out = (uint8_t)(n + 10); return 0; }
+  }
+  return -1;
+}
+
+/* Parse one floating-point register name or decimal id. */
+static int parse_fpr(const char *tok, uint8_t *out) {
+  char *end = NULL;
+  unsigned long n = strtoul(tok, &end, 10);
+  if (end != tok && !*end && n < 64) { *out = (uint8_t)n; return 0; }
+  const char *digits = NULL;
+  if ((tok[0] == 'v' || tok[0] == 'V' || tok[0] == 'f' || tok[0] == 'F') && tok[1])
+    digits = tok + 1;
+  else if ((tok[0] == 'x' || tok[0] == 'X') &&
+           (tok[1] == 'm' || tok[1] == 'M') &&
+           (tok[2] == 'm' || tok[2] == 'M') && tok[3])
+    digits = tok + 3;
+  if (!digits) return -1;
+  n = strtoul(digits, &end, 10);
+  if (!*end && n < 64) { *out = (uint8_t)n; return 0; }
+  return -1;
+}
+
+/* Split the next token from `cursor` on '+', '|', ':' or whitespace. The
+ * token buffer must be at least as large as the value string. */
+static char *list_next(char **cursor, char *token) {
+  char *p = *cursor;
+  while (*p == ' ' || *p == '\t') p++;
+  if (!*p) { *cursor = p; return NULL; }
+  char *start = p;
+  while (*p && *p != '+' && *p != '|' && *p != ':' && *p != ' ' && *p != '\t') p++;
+  size_t n = (size_t)(p - start);
+  memcpy(token, start, n);
+  token[n] = '\0';
+  while (*p == ' ' || *p == '\t') p++;
+  if (*p == '+' || *p == '|' || *p == ':') p++;
+  *cursor = p;
+  return token;
+}
+
+/* Parse a register list into regs[]. A lone decimal token is a count that
+ * keeps the preset's first N registers. */
+static int parse_reg_list(const char *val, uint8_t *regs, uint8_t max,
+                          uint8_t *n_out, int fp, char *err, size_t err_cap) {
+  if (!val || !*val) { set_err(err, err_cap, "empty register list"); return -1; }
+  char *end = NULL;
+  unsigned long count = strtoul(val, &end, 10);
+  if (end != val && !*end) {
+    if (count > max) {
+      set_err(err, err_cap, "argument register count exceeds AIR_ABI_MAX_ARG_REGS");
+      return -1;
+    }
+    if (count > *n_out) {
+      set_err(err, err_cap, "count exceeds the preset register file; use an explicit list");
+      return -1;
+    }
+    *n_out = (uint8_t)count;
+    return 0;
+  }
+  char buf[512];
+  if (strlen(val) >= sizeof buf) { set_err(err, err_cap, "register list too long"); return -1; }
+  memcpy(buf, val, strlen(val) + 1);
+  uint8_t n = 0;
+  char token[128];
+  char *cursor = buf;
+  while (list_next(&cursor, token)) {
+    uint8_t reg = 0;
+    int ok = fp ? parse_fpr(token, &reg) : parse_gpr(token, &reg);
+    if (ok != 0) { set_err(err, err_cap, fp ? "unknown FP register" : "unknown integer register"); return -1; }
+    if (n >= max) { set_err(err, err_cap, "too many registers in list"); return -1; }
+    for (uint8_t i = 0; i < n; i++)
+      if (regs[i] == reg) { set_err(err, err_cap, "duplicate register in list"); return -1; }
+    regs[n++] = reg;
+  }
+  if (!n) { set_err(err, err_cap, "empty register list"); return -1; }
+  *n_out = n;
+  return 0;
+}
+
+/* Parse a list of register names/ids into a bit mask. 0x-prefixed entries
+ * are OR-ed literally. */
+static int parse_reg_mask(const char *val, uint64_t *mask, int fp,
+                          char *err, size_t err_cap) {
+  if (!val || !*val) { set_err(err, err_cap, "empty register mask list"); return -1; }
+  char buf[512];
+  if (strlen(val) >= sizeof buf) { set_err(err, err_cap, "mask list too long"); return -1; }
+  memcpy(buf, val, strlen(val) + 1);
+  uint64_t m = 0;
+  char token[128];
+  char *cursor = buf;
+  while (list_next(&cursor, token)) {
+    if (token[0] == '0' && (token[1] == 'x' || token[1] == 'X')) {
+      char *end = NULL;
+      unsigned long long bits = strtoull(token, &end, 16);
+      if (!*end) { m |= (uint64_t)bits; continue; }
+    }
+    uint8_t reg = 0;
+    int ok = fp ? parse_fpr(token, &reg) : parse_gpr(token, &reg);
+    if (ok != 0) { set_err(err, err_cap, fp ? "unknown FP register" : "unknown integer register"); return -1; }
+    m |= UINT64_C(1) << reg;
+  }
+  *mask = m;
+  return 0;
+}
+
 static int parse_argc_reg(const char *val, int8_t *out) {
   if (eq_ci(val, "none") || eq_ci(val, "off")) { *out = AIR_ABI_REG_NONE; return 0; }
   if (eq_ci(val, "ah")) { *out = AIR_ABI_REG_AH; return 0; }
-  if (eq_ci(val, "rax") || eq_ci(val, "al")) { *out = 0; return 0; }
-  if (eq_ci(val, "rcx")) { *out = 1; return 0; }
-  if (eq_ci(val, "rdx")) { *out = 2; return 0; }
-  if (eq_ci(val, "rbx")) { *out = 3; return 0; }
-  if (eq_ci(val, "rsi")) { *out = 6; return 0; }
-  if (eq_ci(val, "rdi")) { *out = 7; return 0; }
-  if (eq_ci(val, "r8")) { *out = 8; return 0; }
-  if (eq_ci(val, "r9")) { *out = 9; return 0; }
-  if (eq_ci(val, "r10")) { *out = 10; return 0; }
-  if (eq_ci(val, "r11")) { *out = 11; return 0; }
-  return -1;
+  uint8_t reg = 0;
+  if (parse_gpr(val, &reg) != 0) return -1;
+  *out = (int8_t)reg;
+  return 0;
 }
 
 static int parse_bool(const char *val, bool *out) {
@@ -567,21 +718,59 @@ static int apply_kv_override(AirAbiProfile *p, const char *key, const char *val,
     return 0;
   }
   if (eq_ci(key, "int-args")) {
-    uint16_t n = 0;
-    if (parse_u16(val, AIR_ABI_MAX_ARG_REGS, &n) != 0) {
-      set_err(err, err_cap, "int-args must be in 0..8");
+    if (parse_reg_list(val, p->int_arg_regs, AIR_ABI_MAX_ARG_REGS,
+                       &p->n_int_arg_regs, 0, err, err_cap) != 0)
       return -1;
-    }
-    p->n_int_arg_regs = (uint8_t)n;
     return 0;
   }
   if (eq_ci(key, "fp-args")) {
-    uint16_t n = 0;
-    if (parse_u16(val, AIR_ABI_MAX_ARG_REGS, &n) != 0) {
-      set_err(err, err_cap, "fp-args must be in 0..8");
+    if (parse_reg_list(val, p->fp_arg_regs, AIR_ABI_MAX_ARG_REGS,
+                       &p->n_fp_arg_regs, 1, err, err_cap) != 0)
+      return -1;
+    return 0;
+  }
+  if (eq_ci(key, "int-rets")) {
+    if (parse_reg_list(val, p->int_ret_regs, AIR_ABI_MAX_RET_REGS,
+                       &p->n_int_ret_regs, 0, err, err_cap) != 0)
+      return -1;
+    return 0;
+  }
+  if (eq_ci(key, "fp-rets")) {
+    if (parse_reg_list(val, p->fp_ret_regs, AIR_ABI_MAX_RET_REGS,
+                       &p->n_fp_ret_regs, 1, err, err_cap) != 0)
+      return -1;
+    return 0;
+  }
+  if (eq_ci(key, "callee-saved-gpr")) {
+    if (parse_reg_mask(val, &p->callee_saved_gpr_mask, 0, err, err_cap) != 0)
+      return -1;
+    return 0;
+  }
+  if (eq_ci(key, "callee-saved-fp")) {
+    if (parse_reg_mask(val, &p->callee_saved_fp_mask, 1, err, err_cap) != 0)
+      return -1;
+    return 0;
+  }
+  if (eq_ci(key, "arch")) {
+    if (air_abi_arch_parse(val, &p->arch) != 0) {
+      set_err(err, err_cap, "unknown target architecture");
       return -1;
     }
-    p->n_fp_arg_regs = (uint8_t)n;
+    return 0;
+  }
+  if (eq_ci(key, "name")) {
+    if (!*val || strlen(val) >= AIR_ABI_NAME_CAP) {
+      set_err(err, err_cap, "ABI name is empty or too long");
+      return -1;
+    }
+    copy_name(p->name, val);
+    return 0;
+  }
+  if (eq_ci(key, "holyc-mode") || eq_ci(key, "guest-mode")) {
+    if (parse_bool(val, &p->is_holyc) != 0) {
+      set_err(err, err_cap, "holyc-mode expects 0/1 or true/false");
+      return -1;
+    }
     return 0;
   }
   set_err(err, err_cap, "unknown ABI override key");
@@ -601,7 +790,7 @@ int air_abi_profile_parse(const char *spec, AirAbiArch arch, int is_holyc,
   out->is_holyc = is_holyc != 0;
 
   if (!spec || !*spec || eq_ci(spec, "default")) {
-    return 0;
+    return air_abi_profile_validate(out, err, err_cap);
   }
 
   size_t len = strlen(spec);
@@ -645,13 +834,95 @@ int air_abi_profile_parse(const char *spec, AirAbiArch arch, int is_holyc,
     cursor = comma ? comma + 1 : NULL;
   }
 
-  if (saw_override && out->preset != AIR_ABI_CUSTOM) {
+  if (saw_override && out->preset != AIR_ABI_CUSTOM &&
+      !strcmp(out->name, air_abi_preset_name(out->preset))) {
     char custom_name[AIR_ABI_NAME_CAP];
     snprintf(custom_name, sizeof(custom_name), "%.40s+custom", out->name);
     copy_name(out->name, custom_name);
     out->preset = AIR_ABI_CUSTOM;
+  } else if (saw_override && out->preset != AIR_ABI_CUSTOM) {
+    out->preset = AIR_ABI_CUSTOM;
   }
+  return air_abi_profile_validate(out, err, err_cap);
+}
+
+static int reg_list_unique(const uint8_t *regs, uint8_t n) {
+  for (uint8_t i = 0; i < n; i++)
+    for (uint8_t j = (uint8_t)(i + 1); j < n; j++)
+      if (regs[i] == regs[j]) return 0;
+  return 1;
+}
+
+int air_abi_profile_validate(const AirAbiProfile *p, char *err, size_t err_cap) {
+  if (!p) { set_err(err, err_cap, "null ABI profile"); return -1; }
+  if ((unsigned)p->arch > (unsigned)AIR_ARCH_WASM64) {
+    set_err(err, err_cap, "invalid target architecture");
+    return -1;
+  }
+  if ((unsigned)p->preset > (unsigned)AIR_ABI_CUSTOM) {
+    set_err(err, err_cap, "invalid ABI preset");
+    return -1;
+  }
+  if ((unsigned)p->tls_model > (unsigned)AIR_TLS_EMULATED) {
+    set_err(err, err_cap, "invalid TLS model");
+    return -1;
+  }
+  if (p->stack_cleanup != AIR_STACK_CLEANUP_CALLER &&
+      p->stack_cleanup != AIR_STACK_CLEANUP_CALLEE) {
+    set_err(err, err_cap, "invalid stack cleanup owner");
+    return -1;
+  }
+  if (!p->name[0]) { set_err(err, err_cap, "empty ABI name"); return -1; }
+  if (p->n_int_arg_regs > AIR_ABI_MAX_ARG_REGS || p->n_fp_arg_regs > AIR_ABI_MAX_ARG_REGS) {
+    set_err(err, err_cap, "argument register count exceeds AIR_ABI_MAX_ARG_REGS");
+    return -1;
+  }
+  if (p->n_int_ret_regs > AIR_ABI_MAX_RET_REGS || p->n_fp_ret_regs > AIR_ABI_MAX_RET_REGS) {
+    set_err(err, err_cap, "result register count exceeds AIR_ABI_MAX_RET_REGS");
+    return -1;
+  }
+  if (!reg_list_unique(p->int_arg_regs, p->n_int_arg_regs) ||
+      !reg_list_unique(p->fp_arg_regs, p->n_fp_arg_regs) ||
+      !reg_list_unique(p->int_ret_regs, p->n_int_ret_regs) ||
+      !reg_list_unique(p->fp_ret_regs, p->n_fp_ret_regs)) {
+    set_err(err, err_cap, "duplicate register in an ABI register file");
+    return -1;
+  }
+  for (uint8_t i = 0; i < p->n_int_arg_regs; i++)
+    if (p->int_arg_regs[i] >= 64) { set_err(err, err_cap, "integer argument register id >= 64"); return -1; }
+  for (uint8_t i = 0; i < p->n_fp_arg_regs; i++)
+    if (p->fp_arg_regs[i] >= 64) { set_err(err, err_cap, "FP argument register id >= 64"); return -1; }
+  for (uint8_t i = 0; i < p->n_int_ret_regs; i++)
+    if (p->int_ret_regs[i] >= 64) { set_err(err, err_cap, "integer result register id >= 64"); return -1; }
+  for (uint8_t i = 0; i < p->n_fp_ret_regs; i++)
+    if (p->fp_ret_regs[i] >= 64) { set_err(err, err_cap, "FP result register id >= 64"); return -1; }
+  if (p->argc_reg != AIR_ABI_REG_NONE && p->argc_reg != AIR_ABI_REG_AH &&
+      (p->argc_reg < 0 || p->argc_reg >= 16)) {
+    set_err(err, err_cap, "argc register must be none, ah, or a GPR id 0..15");
+    return -1;
+  }
+  if (!p->stack_align || (p->stack_align & (p->stack_align - 1))) {
+    set_err(err, err_cap, "stack alignment must be a power of two");
+    return -1;
+  }
+  for (uint8_t i = 0; i < p->n_int_ret_regs; i++)
+    if (p->callee_saved_gpr_mask & (UINT64_C(1) << p->int_ret_regs[i])) {
+      set_err(err, err_cap, "integer result register is callee-saved");
+      return -1;
+    }
+  for (uint8_t i = 0; i < p->n_fp_ret_regs; i++)
+    if (p->callee_saved_fp_mask & (UINT64_C(1) << p->fp_ret_regs[i])) {
+      set_err(err, err_cap, "FP result register is callee-saved");
+      return -1;
+    }
   return 0;
+}
+
+int air_abi_push_spec(const char *spec, AirAbiArch arch, int is_holyc,
+                      char *err, size_t err_cap) {
+  AirAbiProfile p;
+  if (air_abi_profile_parse(spec, arch, is_holyc, &p, err, err_cap) != 0) return -1;
+  return air_abi_push_profile(&p);
 }
 
 static _Thread_local AirAbiProfile g_abi_stack[AIR_ABI_PROFILE_STACK_DEPTH];
@@ -674,7 +945,12 @@ int air_abi_pop_profile(void) {
 const AirAbiProfile *air_abi_current_profile(void) {
   if (g_abi_stack_depth) return &g_abi_stack[g_abi_stack_depth - 1];
   if (!g_abi_fallback_init) {
-    air_abi_profile_init_preset(AIR_ABI_AIWNIOS_SYSV, &g_abi_fallback);
+    /* Standalone AIR is vendor-neutral: the empty-stack fallback is the
+     * ordinary SysV descriptor. The Aiwnios monorepo defaulted to
+     * AIR_ABI_AIWNIOS_SYSV; a guest client must install that (or its own)
+     * profile explicitly with air_abi_set_fallback_profile() or by pushing
+     * it on this stack. */
+    air_abi_profile_init_preset(AIR_ABI_SYSV, &g_abi_fallback);
     g_abi_fallback_init = true;
   }
   return &g_abi_fallback;
@@ -682,6 +958,17 @@ const AirAbiProfile *air_abi_current_profile(void) {
 
 void air_abi_reset_profile_stack(void) {
   g_abi_stack_depth = 0;
+}
+
+int air_abi_set_fallback_profile(const AirAbiProfile *profile) {
+  if (!profile) {
+    g_abi_fallback_init = false;
+    return 0;
+  }
+  if (air_abi_profile_validate(profile, NULL, 0) != 0) return -1;
+  g_abi_fallback = *profile;
+  g_abi_fallback_init = true;
+  return 0;
 }
 
 int air_abi_profile_format(const AirAbiProfile *p, char *buf, size_t cap) {

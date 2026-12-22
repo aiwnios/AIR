@@ -1,0 +1,296 @@
+# Custom ABI profiles in AIR
+
+`air/abi_profile.h` describes a calling convention as a value: argument and
+result register files, callee-saved register sets, stack shape, cleanup
+ownership, variadic policy, an optional argc register, and the TLS model.
+A client can start from a built-in preset and override any field from a
+textual specification, then install the profile on a thread-local stack for
+the scope that compiles a function.
+
+The subsystem was ported from the Aiwnios monorepo's AIR tree
+(`compiler/include/air/abi_profile.h`, `compiler/src/abi_profile.c`) into
+standalone AIR. It has no Aiwnios or HolyC header dependencies: only
+`<stdbool.h>`, `<stddef.h>`, `<stdint.h>`, `<ctype.h>`, `<stdio.h>`,
+`<stdlib.h>`, and `<string.h>`.
+
+## What landed
+
+| Piece | Location |
+| --- | --- |
+| Public descriptor and API | `include/air/abi_profile.h` |
+| Presets, parser, validation, scope stack | `src/abi_profile.c` |
+| Build integration | `CMakeLists.txt`: `src/abi_profile.c` in the `air` target |
+| Tests | `tests/test_abi_profile.c` (`air_abi_profile` CTest, `air_abi_profile_test` Bazel) |
+
+## Build and test
+
+From the standalone AIR checkout:
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DAIR_BUILD_TESTS=ON
+cmake --build build -j16
+ctest --test-dir build --output-on-failure -j16
+```
+
+Result on this worktree (`abi/custom`, base `origin/main` 34966bc):
+
+```
+100% tests passed out of 69
+Total Test time (real) = 5.94 sec
+```
+
+The focused witness:
+
+```sh
+./build/test_abi_profile
+# abi_profile: ok
+```
+
+The C23 frontend is intentionally off in this configuration. The profile
+subsystem is a C11 library component and does not depend on AIRcc.
+
+## The descriptor
+
+`AirAbiProfile` carries every policy field the ABI layer can express:
+
+| Field | Meaning |
+| --- | --- |
+| `preset`, `arch`, `name` | Provenance and target identity |
+| `n_int_arg_regs`, `int_arg_regs[]` | Integer argument register file (up to 8) |
+| `n_fp_arg_regs`, `fp_arg_regs[]` | FP/SIMD argument register file (up to 8) |
+| `n_int_ret_regs`, `int_ret_regs[]` | Integer result registers (up to 2) |
+| `n_fp_ret_regs`, `fp_ret_regs[]` | FP result registers (up to 2) |
+| `callee_saved_gpr_mask` | Callee-saved GPRs as a 64-bit architectural mask |
+| `callee_saved_fp_mask` | Callee-saved FP registers as a 64-bit mask |
+| `stack_align` | Required stack alignment in bytes |
+| `red_zone_size` | Leaf red-zone bytes |
+| `shadow_space_bytes` | Caller-owned home space before stack arguments |
+| `stack_cleanup` | `caller` or `callee` pops arguments |
+| `argc_reg` | `none`, `ah`, or a GPR id carrying a variadic count |
+| `variadic_fp_in_gpr` | Variadic FP arguments travel in GPRs |
+| `push_all_args` | Every argument is passed on the stack |
+| `is_holyc` | Guest language mode flag |
+| `tls_model` | Host, guest peephole, real FS/GS, ELF global/local, emulated |
+
+`air_abi_profile_validate()` checks counts and caps, duplicate registers in a
+file, ids below 64, `argc_reg` range, power-of-two stack alignment, and that a
+result register is never also callee-saved (the epilogue would clobber it).
+`air_abi_profile_parse()` validates its result before returning.
+
+## Textual grammar
+
+```
+[preset][,key=value...]
+```
+
+The first token may be a preset name, or the whole string can start with a
+`key=value` override (the base is then `default`). An absent or empty
+specification, or `default`, selects `air_abi_default_preset(arch,
+is_holyc)`.
+
+| Key | Values |
+| --- | --- |
+| `arch` | `x86_64`, `aarch64`, `riscv64`, `s390x`, `e2k`, `airbc`, `wasm32`, `wasm64` |
+| `name` | Any non-comma text shorter than `AIR_ABI_NAME_CAP` |
+| `tls` / `tls-model` | `host`, `fs-peephole`, `fs-gs-real`, `global-exec`, `local-exec`, `emulated` |
+| `argc-reg` | `none`, `ah`, or any GPR (`rax`..`r15`, `r10`, ...) |
+| `stack-cleanup` | `caller`, `callee` |
+| `stack-align` | Power of two, 1..256 |
+| `red-zone` | 0..4096 |
+| `shadow-space` | 0..4096 |
+| `variadic-fp-in-gpr` | `0`/`1` |
+| `push-args` | `0`/`1` |
+| `holyc-mode` / `guest-mode` | `0`/`1` |
+| `int-args`, `fp-args` | A register list, or a count that truncates the preset's list |
+| `int-rets`, `fp-rets` | A register list |
+| `callee-saved-gpr`, `callee-saved-fp` | A register list; replaces the preset mask |
+
+Lists are separated by `+`, `|`, or `:` because `,` separates keys. Entries
+are register names, decimal register ids, or (for masks) `0x`-prefixed bit
+literals. Integer names accept `rax`..`r15`, their 32-bit aliases, `al`, and
+generic `xN`/`rN`/`wN`/`aN` spellings; FP names accept `xmmN`, `vN`, and `fN`.
+For example:
+
+```text
+sysv,arch=aarch64,name=VendorTest,int-args=x0+x1+x2+x3,fp-args=v0|v1,\
+int-rets=x0,fp-rets=v0,callee-saved-gpr=x19:x20,callee-saved-fp=v8,\
+stack-align=32,red-zone=256,shadow-space=64,stack-cleanup=callee,\
+argc-reg=r10,variadic-fp-in-gpr=0,push-args=1,tls=global-exec,holyc-mode=1
+```
+
+(The backslashes are shell continuation only; the specification itself is a
+single line.)
+
+## Client API: per-function presets
+
+The mechanism is a thread-local stack of profiles, `AIR_ABI_PROFILE_STACK_DEPTH`
+(32) entries deep:
+
+```c
+#include "air/abi_profile.h"
+
+AirAbiProfile guest;
+char err[256];
+if (air_abi_profile_parse("templeos-native", AIR_ARCH_X86_64, 1,
+                          &guest, err, sizeof err) != 0) {
+  /* err describes the bad field */
+}
+if (air_abi_push_profile(&guest) == 0) {
+  /* Compile one function or one directive scope here.
+   * air_abi_current_profile() returns &guest. */
+  air_abi_pop_profile();
+}
+```
+
+`air_abi_push_spec()` is the one-call form. `air_abi_current_profile()`
+returns the top of the stack, or a fallback profile when the stack is empty.
+`air_abi_set_fallback_profile()` replaces that fallback (`NULL` restores the
+built-in default), and `air_abi_reset_profile_stack()` empties the stack.
+
+For Aiwnios, the intended pattern is: build the profile from the driver's
+`-mabi`/`#exe` options once, push it around each function compilation (or each
+directive scope), and pop afterwards. Pushes nest, so a `#exe{}` block can
+push a temporary `templeos-native` contract and restore the outer one.
+
+Two properties matter for concurrency:
+
+* The stack is `_Thread_local`. Profiles do not leak between compiler
+  threads, and a pushed profile is invisible to another thread.
+* Eager compilation happens on the pushing thread and sees the profile.
+  Tiered promotion may compile a function later or on another thread; that
+  thread must push the same profile again before compiling, or it will see
+  the fallback. `src/tier.c` does not read the profile stack itself, so no
+  promotion decision changes because of a profile.
+
+The empty-stack fallback in standalone AIR is `AIR_ABI_SYSV`. The Aiwnios
+monorepo source defaulted to `AIR_ABI_AIWNIOS_SYSV`; a guest client must
+install its profile explicitly. This is a deliberate decoupling, not an
+accident.
+
+## Presets
+
+| Preset | Arch | Notable policy |
+| --- | --- | --- |
+| `aiwnios-sysv` | x86-64 | SysV register file, `%ah` argc, peephole TLS |
+| `templeos-peephole` | x86-64 | All args on stack, callee cleanup, 8-byte align, peephole TLS |
+| `templeos-native` | x86-64 | `templeos-peephole` with real `%fs:`/`%gs:` TLS |
+| `sysv` | x86-64 | Standard SysV, host TLS |
+| `ms` | x86-64 | Win64, 32-byte shadow space, variadic FP in GPRs |
+| `aapcs64` | AArch64 | x0..x7 / v0..v7, x19..x28 and v8..v15 saved |
+| `lp64d` | RV64 | a0..a7 / fa0..fa7, LP64D saved sets |
+| `s390x` | s390x | r2..r6 / f0,f2,f4,f6, 160-byte register save area |
+| `e2k` | E2K | Windowed parameter registers, no software saved mask |
+| `airbc` | AIRBC | No register args, push all args, emulated TLS |
+| `wasm32`, `wasm64` | Wasm | No register args, emulated TLS |
+| `custom` | x86-64 | Starts from SysV with an empty registration |
+
+## Caller/callee witness
+
+`tests/test_abi_profile.c` compiles a real AIR function with the native x64
+emitter (`return arg0 + arg1`), executes it from a C caller, and asserts the
+result. It also parses a fully custom profile whose integer and FP register
+files are the SysV ones and checks the descriptor names the same registers
+(`rdi rsi rdx rcx r8 r9`, `xmm0`..`xmm7`) that the host caller and the AIR
+callee actually use. A permuted descriptor is the negative control: it no
+longer matches the machine's first two argument homes.
+
+The profile is a description, not a code generator. Standalone AIR's x64
+emitter still selects its own `AirX64AbiProfile` at compile time
+(`x64_abi_profile.h`), so the witness proves agreement for the native
+convention; it does not claim that an arbitrary profile drives emission.
+That mapping is a client responsibility.
+
+## Known gaps and divergences
+
+* The standalone `air` target now compiles `abi_profile.c`; the old standalone
+  export did not, so linking `air_abi_*` from a pure standalone build used to
+  fail. That is fixed here.
+* `int-args`/`fp-args` used to accept only counts. They now accept full
+  register lists as well; a count keeps the preset's first N registers.
+* The parser exposes no aggregate classification, no argument *type* rules,
+  and no unwind tables. Those stay in the client.
+* `AirAbiProfile` carries no reserved-register set, no pins, and no frame
+  layout. `AirX64AbiProfile` and `AirFunction` own those.
+* The empty-stack fallback differs from the monorepo source (SysV here,
+  Aiwnios SysV there) as described above.
+
+## Salvage list from the monorepo branch
+
+The Aiwnios monorepo AIR tree (`compiler/` at `retard-air-decouple-1222`)
+contains many changes that standalone AIR `origin/main` (34966bc) does not.
+This is a curated list of what is worth porting, not a merge plan. Files are
+grouped by value.
+
+### Correctness fixes (port first)
+
+| Fix | Where | Why |
+| --- | --- | --- |
+| RV64 variadic FP arguments count as integer arguments | `risc64_layout.h` | The LP64D psABI passes variadic float/double in a0-a7/stack, never fa0-fa7; `printf("%f")`/`va_arg` otherwise reads garbage |
+| Cross-block operand guard in the TCO frame-escape scan | `block_tco.h` | `derived[v->a-start]` underflows for an operand defined in another block: OOB read, and it can miss an escape and wrongly enable TCO |
+| Atomic PGO block counters | `src/pgo.c` | Plain LOAD/ADD/STORE loses counts when threads update the same block |
+| Cross-process lock around PGO merge-save | `src/pgo.c` | Two processes merging one profile path lose updates |
+| Width-aware shift-chain combining | `local_combine.h` | 64-bit-only masking can fold a u32 SHR chain to a nonzero shift where the true result is zero |
+| Treat volatile/unknown memory as a scheduler barrier | `src/sched.c` | The scheduler could move loads/stores across a volatile access |
+| Reject volatile/unknown frame-promotion candidates | `x64_frame_promotion.h` | Promoting a volatile access into a register would drop the mandatory load/store |
+| Require a full-width, non-degenerate ADD for addressing modes | `x64_layout.h` | A 32-bit or degenerate add folded into one 64-bit address loses the upper half or the offset hint |
+| Validate memory modes even with `skip_verify` | `src/x64.inc` | `skip_verify` bypassed the only rejection, then lowered at the wrong width |
+| Reject volatile/unknown memory on unsupported targets | `src/air.c` | Otherwise silently lowered as an ordinary access |
+| Consume dynamic vargc in RAX before parallel argument moves | `x64_layout.h`, `src/x64.inc` | An argument move reading RAX can clobber the variadic count |
+| Validate memory modes at layout entry | `risc64_layout.h`, `s390x_layout.h` | Unknown aux bits were masked to a width and emitted as ordinary memory |
+| Reject volatile in JVM/direct emitters | `src/jvm.c`, `src/private.h` | A marked access would be emitted as a normal load/store |
+| Skip volatile frame slots in promotion | `risc64_layout.h` | A volatile local could be cached in a register |
+| Wrap memory32 addresses in Wasm | `src/wasm.c` | Wasm address arithmetic is modulo 2^32; sign-extended i32 pointers hit the `unreachable` guard |
+| Guard `wasm_get` against `UINT32_MAX` | `src/wasm.c` | A dead-but-consumed value encodes `local.get 0xffffffff`, invalid Wasm |
+| Attach PGO with the full function fingerprint | `src/tier.c` | A same-CFG profile from another function or build could attach |
+
+Most of the volatile rows are one shared model: the `AIR_MEM_VOLATILE` aux bit
+and the `air_mem_is_volatile` / `air_mem_has_unknown_mode` helpers in `ir.h`
+and `block_ir.h`, plus emitter support. Port that cluster as one unit; the
+individual guards are only correct once the model and every emitter agree.
+
+### Features worth porting
+
+| Feature | Where | Why |
+| --- | --- | --- |
+| PGO v2 format: build-id header, full-IR function fingerprint, AIRPGO02 trailer | `pgo.h`, `src/pgo.c` | Rejects stale or cross-build profiles; breaks the on-disk format, so do it once |
+| Raw-asm effect contracts (`contract`, memory, clobbers) | `ir.h`, `block_ir.h`, `frame_reload.h` | Lets reload and verification reason across declared-pure asm instead of treating every blob as opaque |
+| Per-register clobber records for x64 asm | `x64_layout.h`, `block_sched.h` | Keeps values in registers the asm does not destroy instead of spilling at every asm; biggest codegen-quality win |
+| PGO block ordering, hot-edge inversion, counters | `x64_layout.h` | Profile-guided layout; byte-identical without block counts |
+| 32-bit IMUL/ALU forms when only the low half feeds a ZEXT | `x64_layout.h` | Shorter encodings with last-use and evaluation-order guards |
+| SEXT straight from the ABI result register | `x64_layout.h` | Removes a copy home when the extension is the call result's only use |
+| Parallel-call path for SysV varargs and label-only asm | `x64_layout.h`, `emitters/x86_64.h` | Avoids push/pop argument shuffles |
+| `AIR_MEMCHR` / `AIR_STRLEN` opcodes and lowering | `block_ir.h`, `x64_layout.h`, `risc64_layout.h`, `register_text.inc` | Implements two library ops that have no AIR lowering today |
+| `AIR_X64_PAUSE` | `block_ir.h`, `x64_layout.h`, `emitters/x86_64.h` | Spin-loop hint plus barrier modelling |
+| Wasm standalone module mode | `src/wasm.c` | In-module frame arena, relocations, linked output; large, port only if standalone Wasm is a goal |
+| Wasm copy propagation, loop-aware relayout, frame-var SSA | `src/wasm.c` | Better Wasm output with no correctness dependency |
+| RV64 short call pair (`auipc ra,0; jalr ra,0(ra)`) | `risc64_layout.h` | Removes blob load plus indirect jump; AArch64 already has the equivalent |
+| AArch64 switch bit test via TBZ | `risc64_layout.h` | One-word peephole, same branch target |
+| E2K volatile ordering token | `src/e2k.c`, `src/e2k_sched.c` | Correct volatile semantics on E2K; depends on the marker model |
+| Loop-idiom and slot-branch rewrites | `src/risc.c`, `src/s390x.c`, `src/x64.inc` | Optimization; the slot-branch pass lives in `src/cfg_slot_branches.inc` |
+| Text format 3.1, `.volatile.` syntax, memory-record formatter | `text.h`, `src/text.c`, `full_text.inc` | Round-trips the newer IR records |
+| Scheduler: SEXT/ZEXT through COPY, contracted-asm transparency | `src/sched.c` | Lets the copy die and treats declared no-memory asm as transparent |
+| `AirAbiProfile` descriptor, full parser, scope stack | `abi_profile.h`, `src/abi_profile.c` | Ported by this change |
+
+Shared-CIR hazard certificates and the scheduler support for them are inert
+without a certificate producer; skip them unless the shared CIR frontend is
+also brought over.
+
+### Not worth porting
+
+* The classic TempleOS ABI mode in `x64_layout.h` (`x64_allocate_mode`,
+  `classic_pop`, `ret imm16`, extra saved GPRs). Only the HolyC/TempleOS
+  frontend uses it; a standalone client should express it with an ABI
+  profile instead.
+* `holyc_abi.h`, `holyc_batch.h`, `cir_holyc.h`, and the HolyC frontend glue:
+  these bind AIR to the Aiwnios runtime and the AIRcc driver.
+* HCRT `.BIN`/`AIWNIOS_IMPORT_SYMS` LTO support and the reflection bridge
+  that reaches into `../runtime/bootstrap`: runtime concerns, not AIR library
+  concerns.
+* `AIWN_EXPERIMENTAL_TIER_LIFECYCLE` owner-queue plumbing: Aiwnios tier
+  lifecycle.
+* Generated bootstrap rewrite tables as a porting target. Port the proven
+  arithmetic or the rule source, not the checked-in snapshots.
+* The `x64_abi_profile.h`/generated-rule includes in `x64_layout.h`: build
+  infrastructure of the monorepo, not library behavior.
+* The HolyC/Aiwnios-specific ABI presets and `%ah` argc handling as AIR
+  defaults. Keep them as presets in a client-owned profile instead.

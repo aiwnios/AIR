@@ -195,6 +195,7 @@ allocates executable memory.
 
 - [Inside AIR: Architecture deep-dive (IR, E-Graph/Apter-64 scheduler, PGO, VLIW E2K, backends, formal verification)](docs/ARCHITECTURE.md)
 - [Embedding and C API](docs/embedding.md)
+- [Custom ABI profiles](docs/abi-custom.md)
 - [Assembly syntax](docs/text-format.md)
 - [Opcode map and target coverage](docs/opcode-map-and-target-coverage.md)
 - [Backend details and benchmarking](docs/backend-notes.md)

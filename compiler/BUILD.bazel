@@ -242,6 +242,13 @@ cc_test(
 # HCRT runtime adapters and their tests belong to Aiwnios, not AIR.
 
 cc_test(
+    name = "air_abi_profile_test",
+    size = "small",
+    srcs = ["tests/test_abi_profile.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_sort_test",
     size = "small",
     srcs = ["tests/test_air_sort.c"],
