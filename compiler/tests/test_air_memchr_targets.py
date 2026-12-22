@@ -31,7 +31,7 @@ ret 1
 """,
 }
 
-HARNESS = """static unsigned char buf[64];
+HARNESS = """_Alignas(16) static unsigned char buf[192];
 unsigned long m(unsigned long, unsigned long, unsigned long);
 unsigned long l(unsigned long);
 int test(void) {
@@ -48,6 +48,25 @@ int test(void) {
   text[17] = 0;
   if (l((unsigned long)text) != 17) return 6;
   if (l((unsigned long)(text + 20)) != 19) return 7;
+
+  /* Exercise every alignment, every first match/terminator position and
+     short tails after several full words. All accesses stay in buf. */
+  for (unsigned offset = 0; offset < 16; offset++) {
+    unsigned char *p = buf + offset;
+    for (unsigned n = 0; n < 96; n++) {
+      for (unsigned i = 0; i < 160; i++) p[i] = (unsigned char)(0x77 ^ (1 + i % 2));
+      p[n] = 0x77;
+      p[n + 8] = 0x77;
+      if (m((unsigned long)p, 0x177, n) != 0) return 8;
+      if (m((unsigned long)p, 0x177, n + 1) != (unsigned long)(p + n)) return 9;
+      if (m((unsigned long)p, 0x177, n + 16) != (unsigned long)(p + n)) return 10;
+
+      for (unsigned i = 0; i < 160; i++) p[i] = (unsigned char)(i % 3 == 0 ? 1 : 255);
+      p[n] = 0;
+      p[n + 8] = 0;
+      if (l((unsigned long)p) != n) return 11;
+    }
+  }
   return 0;
 }
 """

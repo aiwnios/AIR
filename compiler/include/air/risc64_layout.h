@@ -1733,6 +1733,218 @@ static void risc_select_cmp(RiscLayout *l, unsigned id) {
   risc_result(l, id, dst);
 }
 
+/* Page-safe word-at-a-time scans for AIR_STRLEN and AIR_MEMCHR on AArch64
+ * and RV64. Constants and the start address live in a small stack scratch,
+ * so only the five layout scratch registers are needed. A word is read only
+ * when it stays inside one page; MEMCHR also requires eight bytes left. */
+static void risc_scan_strlen(RiscLayout *l) {
+  AirRiscCode *s = l->s;
+  unsigned A = l->t0, W = l->t1, T = l->t2, X = l->t3, Y = l->tmp;
+  unsigned rel = s->rv ? 2u : 1u;
+  /* Three words of scratch, rounded up to keep SP 16-byte aligned. */
+  risc_addr(s, l->sp, l->sp, -32, X);
+  risc_mem(s, 0, A, l->sp, 0, 8, 0, 0, X);
+  risc_imm(s, X, UINT64_C(0x0101010101010101));
+  risc_mem(s, 0, X, l->sp, 8, 8, 0, 0, Y);
+  risc_imm(s, X, UINT64_C(0x8080808080808080));
+  risc_mem(s, 0, X, l->sp, 16, 8, 0, 0, Y);
+  unsigned jw[24];
+  unsigned njw = 0, align, words, page, found, done;
+
+  align = s->len;
+  risc_bin_imm(s, AIR_AND, T, A, 7, X);
+  risc_skip(s, T, 1, rel);
+  jw[njw++] = s->len; risc_relative(s, X, 1);        /* -> words */
+  risc_mem(s, 1, W, A, 0, 1, 0, 0, X);
+  risc_skip(s, W, 1, rel);
+  jw[njw++] = s->len; risc_relative(s, X, 1);        /* -> done */
+  risc_bin_imm(s, AIR_ADD, A, A, 1, X);
+  jw[njw++] = s->len; risc_relative(s, X, 1);        /* -> align */
+
+  words = s->len;
+  risc_bin_imm(s, AIR_AND, T, A, 4095, X);
+  risc_imm(s, X, 4088);
+  risc_skip_cmp(s, T, X, AIR_CC_UGT, rel);
+  jw[njw++] = s->len; risc_relative(s, X, 1);        /* -> page */
+  risc_mem(s, 1, W, A, 0, 8, 0, 0, X);
+  risc_mem(s, 1, X, l->sp, 8, 8, 0, 0, Y);
+  risc_bin(s, AIR_SUB, T, W, X);
+  risc_mem(s, 1, X, l->sp, 16, 8, 0, 0, Y);
+  risc_bin(s, AIR_AND, W, W, X);
+  risc_bin(s, AIR_XOR, W, W, X);
+  risc_bin(s, AIR_AND, T, T, W);
+  risc_skip(s, T, 0, rel);
+  jw[njw++] = s->len; risc_relative(s, X, 1);        /* -> found */
+  risc_bin_imm(s, AIR_ADD, A, A, 8, X);
+  jw[njw++] = s->len; risc_relative(s, X, 1);        /* -> words */
+
+  page = s->len;
+  risc_mem(s, 1, W, A, 0, 1, 0, 0, X);
+  risc_skip(s, W, 1, rel);
+  jw[njw++] = s->len; risc_relative(s, X, 1);        /* -> done */
+  risc_bin_imm(s, AIR_ADD, A, A, 1, X);
+  risc_bin_imm(s, AIR_AND, T, A, 4095, X);
+  risc_skip(s, T, 0, rel);
+  jw[njw++] = s->len; risc_relative(s, X, 1);        /* -> page */
+  jw[njw++] = s->len; risc_relative(s, X, 1);        /* -> words */
+
+  found = s->len;
+  for (unsigned j = 0; j < 8; j++) {
+    risc_mem(s, 1, W, A, (int)j, 1, 0, 0, X);
+    risc_skip(s, W, 1, 1 + rel);
+    risc_bin_imm(s, AIR_ADD, A, A, (int)j, X);
+    jw[njw++] = s->len; risc_relative(s, X, 1);      /* -> done */
+  }
+
+  done = s->len;
+  risc_mem(s, 1, T, l->sp, 0, 8, 0, 0, X);
+  risc_bin(s, AIR_SUB, A, A, T);
+  risc_addr(s, l->sp, l->sp, 32, X);
+
+  if (s->failed) return; /* No fixup may read a partially emitted branch. */
+  unsigned target[9] = {words, done, align, page, found, words, done, page, words};
+  for (unsigned j = 0; j < njw; j++) {
+    unsigned to = j < 9 ? target[j] : done;
+    if (!risc_patch_relative(s->bytes + jw[j], s->rv, (int64_t)to - (int64_t)jw[j]))
+      s->failed = 1;
+  }
+}
+
+/* Page-safe word-at-a-time MEMCHR for AArch64/RV64. A word is read only when
+ * it stays inside one page and eight bytes remain in the count. A possibly
+ * false-positive mask is always resolved byte by byte, so no high-bit
+ * constant and no extra register are needed. */
+static void risc_scan_memchr(RiscLayout *l) {
+  AirRiscCode *s = l->s;
+  unsigned A = l->t0, N = l->t1, C = l->t2, W = l->t3, T = l->tmp;
+  unsigned rel = s->rv ? 2u : 1u;
+  risc_addr(s, l->sp, l->sp, -16, W);
+  risc_imm(s, W, UINT64_C(0x0101010101010101));
+  risc_mem(s, 0, W, l->sp, 0, 8, 0, 0, T);
+
+  risc_bin_imm(s, AIR_AND, N, N, 0xff, T);
+  for (unsigned sh = 8; sh <= 32; sh *= 2) {
+    risc_mov(s, W, N);
+    risc_bin_imm(s, AIR_SHL, W, W, sh, T);
+    risc_bin(s, AIR_OR, N, N, W);
+  }
+
+  unsigned align, words, page, tail, found_word, found_byte, notfound, done;
+  risc_skip(s, C, 1, rel);
+  unsigned j_nf0 = s->len; risc_relative(s, T, 1);   /* -> notfound */
+
+  align = s->len;
+  risc_skip(s, C, 1, rel);
+  unsigned j_nf_align = s->len; risc_relative(s, T, 1); /* -> notfound */
+  risc_bin_imm(s, AIR_AND, T, A, 7, W);
+  risc_skip(s, T, 1, rel);
+  unsigned j_a_words = s->len; risc_relative(s, T, 1); /* -> words */
+  risc_mem(s, 1, W, A, 0, 1, 0, 0, T);
+  risc_bin(s, AIR_XOR, W, W, N);
+  risc_bin_imm(s, AIR_AND, W, W, 0xff, T);
+  risc_skip(s, W, 1, rel);
+  unsigned j_a_found = s->len; risc_relative(s, T, 1); /* -> found_byte */
+  risc_bin_imm(s, AIR_ADD, A, A, 1, W);
+  risc_bin_imm(s, AIR_SUB, C, C, 1, W);
+  unsigned j_a_back = s->len; risc_relative(s, T, 1); /* -> align */
+
+  words = s->len;
+  risc_imm(s, W, 8);
+  risc_skip_cmp(s, C, W, AIR_CC_ULT, rel);
+  unsigned j_tail = s->len; risc_relative(s, T, 1);  /* -> tail */
+  risc_bin_imm(s, AIR_AND, T, A, 4095, W);
+  risc_imm(s, W, 4088);
+  risc_skip_cmp(s, T, W, AIR_CC_UGT, rel);
+  unsigned j_page = s->len; risc_relative(s, T, 1);  /* -> page */
+
+  risc_mem(s, 1, W, A, 0, 8, 0, 0, T);
+  risc_bin(s, AIR_XOR, W, W, N);
+  risc_mem(s, 1, T, l->sp, 0, 8, 0, 0, W); /* ones; offset 0 needs no scratch */
+  risc_bin(s, AIR_SUB, T, W, T);
+  risc_bin(s, AIR_SUB, W, risc_zero(s), W);
+  risc_bin_imm(s, AIR_SUB, W, W, 1, T);
+  risc_bin(s, AIR_AND, T, T, W);
+  risc_skip(s, T, 0, rel);
+  unsigned j_fw = s->len; risc_relative(s, T, 1);    /* -> found_word */
+  risc_bin_imm(s, AIR_ADD, A, A, 8, W);
+  risc_bin_imm(s, AIR_SUB, C, C, 8, W);
+  unsigned j_w_back = s->len; risc_relative(s, T, 1); /* -> words */
+
+  page = s->len;
+  risc_skip(s, C, 1, rel);
+  unsigned j_nf_p = s->len; risc_relative(s, T, 1);  /* -> notfound */
+  risc_mem(s, 1, W, A, 0, 1, 0, 0, T);
+  risc_bin(s, AIR_XOR, W, W, N);
+  risc_bin_imm(s, AIR_AND, W, W, 0xff, T);
+  risc_skip(s, W, 1, rel);
+  unsigned j_p_found = s->len; risc_relative(s, T, 1); /* -> found_byte */
+  risc_bin_imm(s, AIR_ADD, A, A, 1, W);
+  risc_bin_imm(s, AIR_SUB, C, C, 1, W);
+  risc_bin_imm(s, AIR_AND, T, A, 4095, W);
+  risc_skip(s, T, 0, rel);
+  unsigned j_p_back = s->len; risc_relative(s, T, 1);  /* -> page */
+  unsigned j_p_words = s->len; risc_relative(s, T, 1); /* -> words */
+
+  tail = s->len;
+  risc_skip(s, C, 1, rel);
+  unsigned j_nf_t = s->len; risc_relative(s, T, 1);  /* -> notfound */
+  risc_mem(s, 1, W, A, 0, 1, 0, 0, T);
+  risc_bin(s, AIR_XOR, W, W, N);
+  risc_bin_imm(s, AIR_AND, W, W, 0xff, T);
+  risc_skip(s, W, 1, rel);
+  unsigned j_t_found = s->len; risc_relative(s, T, 1); /* -> found_byte */
+  risc_bin_imm(s, AIR_ADD, A, A, 1, W);
+  risc_bin_imm(s, AIR_SUB, C, C, 1, W);
+  unsigned j_t_back = s->len; risc_relative(s, T, 1); /* -> tail */
+
+  found_word = s->len;
+  unsigned jw[8];
+  for (unsigned j = 0; j < 8; j++) {
+    risc_mem(s, 1, W, A, (int)j, 1, 0, 0, T);
+    risc_bin(s, AIR_XOR, W, W, N);
+    risc_bin_imm(s, AIR_AND, W, W, 0xff, T);
+    risc_skip(s, W, 1, 1 + rel);
+    risc_bin_imm(s, AIR_ADD, A, A, (int)j, T);
+    jw[j] = s->len; risc_relative(s, T, 1);           /* -> done */
+  }
+  risc_bin_imm(s, AIR_ADD, A, A, 8, T);
+  risc_bin_imm(s, AIR_SUB, C, C, 8, T);
+  unsigned j_fw_back = s->len; risc_relative(s, T, 1); /* -> words */
+
+  found_byte = s->len;
+  unsigned j_fb_done = s->len; risc_relative(s, T, 1); /* -> done */
+
+  notfound = s->len;
+  risc_mov(s, A, risc_zero(s));
+
+  done = s->len;
+  risc_addr(s, l->sp, l->sp, 16, T);
+
+  if (s->failed) return;
+  if (!risc_patch_relative(s->bytes + j_nf0, s->rv, (int64_t)notfound - j_nf0) ||
+      !risc_patch_relative(s->bytes + j_nf_align, s->rv, (int64_t)notfound - j_nf_align) ||
+      !risc_patch_relative(s->bytes + j_a_words, s->rv, (int64_t)words - j_a_words) ||
+      !risc_patch_relative(s->bytes + j_a_found, s->rv, (int64_t)found_byte - j_a_found) ||
+      !risc_patch_relative(s->bytes + j_a_back, s->rv, (int64_t)align - j_a_back) ||
+      !risc_patch_relative(s->bytes + j_tail, s->rv, (int64_t)tail - j_tail) ||
+      !risc_patch_relative(s->bytes + j_page, s->rv, (int64_t)page - j_page) ||
+      !risc_patch_relative(s->bytes + j_fw, s->rv, (int64_t)found_word - j_fw) ||
+      !risc_patch_relative(s->bytes + j_w_back, s->rv, (int64_t)words - j_w_back) ||
+      !risc_patch_relative(s->bytes + j_nf_p, s->rv, (int64_t)notfound - j_nf_p) ||
+      !risc_patch_relative(s->bytes + j_p_found, s->rv, (int64_t)found_byte - j_p_found) ||
+      !risc_patch_relative(s->bytes + j_p_back, s->rv, (int64_t)page - j_p_back) ||
+      !risc_patch_relative(s->bytes + j_p_words, s->rv, (int64_t)words - j_p_words) ||
+      !risc_patch_relative(s->bytes + j_nf_t, s->rv, (int64_t)notfound - j_nf_t) ||
+      !risc_patch_relative(s->bytes + j_t_found, s->rv, (int64_t)found_byte - j_t_found) ||
+      !risc_patch_relative(s->bytes + j_t_back, s->rv, (int64_t)tail - j_t_back) ||
+      !risc_patch_relative(s->bytes + j_fw_back, s->rv, (int64_t)words - j_fw_back) ||
+      !risc_patch_relative(s->bytes + j_fb_done, s->rv, (int64_t)done - j_fb_done))
+    s->failed = 1;
+  for (unsigned j = 0; j < 8; j++)
+    if (!risc_patch_relative(s->bytes + jw[j], s->rv, (int64_t)done - jw[j]))
+      s->failed = 1;
+}
+
 static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
   const AirValue *v = &l->f->v[id];
   AirRiscCode *s = l->s;
@@ -1905,50 +2117,12 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     if (v->op != AIR_MEMCMP_SMALL) return 1;
     risc_icmp(s, x, w, risc_zero(s), AIR_CC_NE);
     break;
-  case AIR_MEMCHR: {
-    /* Byte-at-a-time first-match scan: x advances, z counts down, w is the
-       loaded byte and then the result. Every jump is patched in place. */
-    unsigned rel = s->rv ? 2u : 1u;
-    unsigned top = s->len;
-    risc_skip(s, z, 1, rel);
-    unsigned j_nf = s->len; risc_relative(s, x, 1);
-    risc_mem(s, 1, w, x, 0, 1, 0, 0, l->tmp);
-    risc_skip_cmp(s, w, y, AIR_CC_EQ, rel);
-    unsigned j_found = s->len; risc_relative(s, x, 1);
-    risc_bin_imm(s, AIR_ADD, x, x, 1, w);
-    risc_bin_imm(s, AIR_SUB, z, z, 1, w);
-    unsigned j_top = s->len; risc_relative(s, x, 1);
-    unsigned found = s->len;
-    risc_mov(s, w, x);
-    unsigned j_done = s->len; risc_relative(s, x, 1);
-    unsigned notfound = s->len;
-    risc_imm(s, w, 0);
-    unsigned done = s->len;
-    risc_mov(s, x, w);
-    if (s->failed ||
-        !risc_patch_relative(s->bytes + j_nf, s->rv, (int64_t)notfound - j_nf) ||
-        !risc_patch_relative(s->bytes + j_found, s->rv, (int64_t)found - j_found) ||
-        !risc_patch_relative(s->bytes + j_top, s->rv, (int64_t)top - j_top) ||
-        !risc_patch_relative(s->bytes + j_done, s->rv, (int64_t)done - j_done))
-      return 0;
+  case AIR_STRLEN:
+    risc_scan_strlen(l);
     break;
-  }
-  case AIR_STRLEN: {
-    /* x = start. Scan bytes until NUL (w keeps the start), then x = length. */
-    unsigned rel = s->rv ? 2u : 1u;
-    risc_mov(s, w, x);
-    unsigned top = s->len;
-    risc_mem(s, 1, y, x, 0, 1, 0, 0, l->tmp);
-    risc_skip(s, y, 0, rel + 1);
-    risc_bin_imm(s, AIR_ADD, x, x, 1, y);
-    unsigned j_back = s->len;
-    risc_relative(s, z, 1);
-    if (s->failed ||
-        !risc_patch_relative(s->bytes + j_back, s->rv, (int64_t)top - j_back))
-      return 0;
-    risc_bin(s, AIR_SUB, x, x, w);
+  case AIR_MEMCHR:
+    risc_scan_memchr(l);
     break;
-  }
   case AIR_CALL:
     if (!risc_call(l, v)) return 0;
     if (l->f->calls[v->aux].ret_f64) risc_fp_width(s, AIR_BITCAST_F2I, x, l->fp_ret, 0, v->type==AIR_F32);

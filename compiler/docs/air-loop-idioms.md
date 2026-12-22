@@ -24,7 +24,7 @@ optimizer in the x86-64, AArch64/RV64 and s390x entry points.
 and every target lowers them. `AIR_MEMCHR` and `AIR_STRLEN` are new in this
 lane: text, bytecode, the scalar interpreter, the bytecode VM and the
 x86-64 lowering are implemented, and both opcodes also lower on AArch64 and
-RV64 (byte loops). `AIR_MEMCHR` is `a` = source address, `b` = needle word,
+RV64 with page-safe word scans. `AIR_MEMCHR` is `a` = source address, `b` = needle word,
 `c` = byte count, returning the first matching address or 0. `AIR_STRLEN` is
 `a` = source address, returning the bytes before the first NUL. The pass adds
 no runtime call. `AIR_MEMCMP_SMALL` returns 0 for equal spans and 1 for
@@ -210,11 +210,11 @@ Unchanged controls: `ptr_copy` (two argument bases, unproven direction),
 `overlap`, `fill_dynamic`, `fill_volatile`, `fill_wide`, `fill129`,
 `live_index`, `ne8` (inverted result convention), `eqv` (volatile compare).
 
-The x86-64 MEMCHR and STRLEN lowerings are now page-safe word scans: align
+The x86-64, AArch64 and RV64 MEMCHR and STRLEN lowerings are page-safe word scans: align
 to 8, then test 8-byte words with the haszero/hasbyte masks while the word
 stays inside one page and (for memchr) inside the remaining count, and fall
-back to byte reads at a page edge or in the tail. Search is 6.58x and strlen
-2.31x. The intrinsics are not always shorter: a 128-byte fill or a vectorized
+back to byte reads at a page edge or in the tail. On x86-64, search is 6.58x
+and strlen 2.31x. The intrinsics are not always shorter: a 128-byte fill or a vectorized
 64-byte compare grows the encoding while replacing many loop trips with a
 handful of vector operations. The pass is a throughput idiom, not a size-only
 peephole.
