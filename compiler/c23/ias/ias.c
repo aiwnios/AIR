@@ -44,6 +44,10 @@ typedef struct {
   unsigned line;
   int pushed_side, absolute_only;
 } Fix;
+typedef struct { int sec; uint64_t off; } CfiSite;
+typedef struct { int sec; uint64_t start, pad, align; unsigned fill; int code, explicit_fill; } AlignSite;
+typedef struct { int sec; uint64_t rel8, target; } ShortBranch;
+typedef struct { int sec, begin_sym, end_sym; } Span;
 typedef struct {
   struct IasCfi *cfi;
   struct IasDwarfFile *files;
@@ -60,11 +64,30 @@ typedef struct {
   size_t nh;
   Fix *fix;
   size_t nf, cf;
+  /* Every .cfi_* application site: relaxation must not move bytes across a
+     recorded unwind row. */
+  CfiSite *cfi_sites;
+  size_t ncfi_sites, ccfi_sites;
+  /* Alignment padding already written; branch relaxation can make it stale. */
+  AlignSite *aligns;
+  size_t naligns, caligns;
+  /* Already-shortened branches: a later shrink moves their target or site. */
+  ShortBranch *shorts;
+  size_t nshorts, cshorts;
+  /* Inline-asm span markers: branches outside them must not move their
+     measured start phase. */
+  Span *spans;
+  size_t nspans, cspans;
   struct IasElfSection *secs;
   struct IasElfSymbol *syms;
   struct IasElfReloc *rels;
   int current, previous, stack[64], depth;
   unsigned line, flags;
+  int dot_seen;   /* an expression in this line used '.' */
+  int no_relax;   /* '.' was baked into data or .set: offsets must not move */
+  /* GNU property note state, accumulated from textual instructions only
+     (machine-code .byte runs are data to the assembler, as they are to GAS). */
+  uint32_t note_isa, note_feat;
   char *buf, *error;
   size_t bufcap, errcap;
   const char *file;
@@ -301,6 +324,7 @@ static Expr expr(As *a, char **p) {
         (*p)++;
         id = secbase(a);
         uint64_t k = a->sec[a->current].s.size;
+        a->dot_seen = 1;
         e.k += sign > 0 ? k : 0 - k;
       } else
         id = nameref(a, p);
@@ -625,6 +649,26 @@ static void append_nops_code(As *a, uint64_t n) {
   append_code(a, nop_forms[rest - 1], (size_t)rest);
   for (uint64_t i = 0; i < (n - rest) / 11; i++) append_code(a, nop_forms[10], 11);
 }
+/* Same selection into an existing buffer of at least n bytes. */
+static void write_nops(unsigned char *dst, uint64_t n, int code) {
+  size_t at = 0;
+  if (!n) return;
+  if (code) {
+    uint64_t rest = n % 11;
+    if (!rest) rest = 11;
+    memcpy(dst + at, nop_forms[rest - 1], (size_t)rest); at += rest;
+    for (uint64_t i = 0; i < (n - rest) / 11; i++) {
+      memcpy(dst + at, nop_forms[10], 11); at += 11;
+    }
+  } else {
+    memcpy(dst + at, nop_forms[0], 1); at++; n--;
+    uint64_t rest = n % 11;
+    if (rest) { memcpy(dst + at, nop_forms[rest - 1], (size_t)rest); at += rest; }
+    for (uint64_t i = 0; i < n / 11; i++) {
+      memcpy(dst + at, nop_forms[10], 11); at += 11;
+    }
+  }
+}
 static void align_to(As *a, char *p, int log2) {
   uint64_t n = number(a, &p);
   if (log2) {
@@ -659,6 +703,7 @@ static void align_to(As *a, char *p, int log2) {
   if (s->s.align < n)
     s->s.align = n;
   if (pad <= maximum) {
+    uint64_t start = s->s.size;
     if (!explicit_fill && (s->s.flags & SHF_EXECINSTR)) {
       if (s->code)
         append_nops_code(a, pad);
@@ -666,6 +711,11 @@ static void align_to(As *a, char *p, int log2) {
         append_nops_data(a, pad);
     } else
       append_data(a, NULL, (size_t)pad, fill);
+    /* Record the boundary even for a zero pad: a branch across it depends on
+       the alignment phase and must not be relaxed from either side. */
+    EXTEND(a, aligns, naligns, caligns);
+    a->aligns[a->naligns++] = (AlignSite){a->current, start, pad, n, fill,
+                                         s->code, explicit_fill};
   }
 }
 static void rawrel(As *a, char *p) {
@@ -808,6 +858,9 @@ static void directive(As *a, char *d, char *p) {
     if (rc)
       die(a, rc > 0 ? 1 : -1, "%s: %s", d,
           why ? why : "CFI directive rejected");
+    EXTEND(a, cfi_sites, ncfi_sites, ccfi_sites);
+    a->cfi_sites[a->ncfi_sites].sec = a->current;
+    a->cfi_sites[a->ncfi_sites++].off = a->sec[a->current].s.size;
     return;
   }
   if (IS(".text") || IS(".data") || IS(".bss")) {
@@ -894,6 +947,7 @@ static void directive(As *a, char *d, char *p) {
     end(a, p);
     uint64_t sz = absolute(a, e);
     a->sym[id].s.size = sz;
+    a->dot_seen = 0; /* .size ranges are adjusted when a branch shrinks */
   } else if (IS(".set") || IS(".equ")) {
     int id = nameref(a, &p);
     expect(a, &p, ',');
@@ -964,6 +1018,33 @@ static int mov_absolute_immediate(As *a, char *s, AirIasX64Insn *ins) {
   a->fix[a->nf - 1].absolute_only = 1;
   return 1;
 }
+static void note_instruction(As *a, const char *s) {
+  char mnem[16];
+  size_t n = 0;
+  while (s[n] && !isspace((unsigned char)s[n]) && n + 1 < sizeof mnem) {
+    mnem[n] = s[n];
+    n++;
+  }
+  mnem[n] = 0;
+  a->note_isa |= 1; /* every parsed instruction is x86-64 baseline */
+  if (strstr(s, "%xmm")) a->note_feat |= 8;
+  if (strstr(s, "%ymm")) a->note_feat |= 8 | 16;
+  if (strstr(s, "%zmm")) a->note_feat |= 8 | 16 | 32;
+  if (mnem[0] == 'v' && mnem[1])
+    a->note_isa |= strstr(s, "%zmm") ? 8 : 4;
+  static const char *const x87_flags[] = {"fcomi", "fcomip", "fucomi", "fucomip", "fucompp"};
+  for (size_t i = 0; i < sizeof x87_flags / sizeof *x87_flags; i++)
+    if (!strncmp(mnem, x87_flags[i], strlen(x87_flags[i]))) {
+      a->note_feat |= 2;
+      break;
+    }
+  static const char *const v2[] = {"popcnt", "crc32"};
+  static const char *const v3[] = {"lzcnt", "movbe"};
+  for (size_t i = 0; i < sizeof v2 / sizeof *v2; i++)
+    if (!strcmp(mnem, v2[i])) a->note_isa |= 2;
+  for (size_t i = 0; i < sizeof v3 / sizeof *v3; i++)
+    if (!strcmp(mnem, v3[i])) a->note_isa |= 4;
+}
 static void statement(As *a, char *s) {
   for (;;) {
     space(&s);
@@ -1031,6 +1112,7 @@ static void statement(As *a, char *s) {
     if (k != 1)
       die(a, k ? -1 : 1, "%s instruction: %.120s",
           k ? "invalid" : "unsupported", s);
+    note_instruction(a, s);
     if (!ins.size || ins.size > sizeof ins.bytes)
       die(a, -1, "invalid encoder instruction length");
     if (ins.fixup_kind) {
@@ -1121,6 +1203,12 @@ static void line(As *a, char *s) {
       while (e > start && isspace((unsigned char)e[-1]))
         *--e = 0;
       statement(a, start);
+      if (a->dot_seen) {
+        /* '.' was folded into a stored value; moving bytes would make it
+           stale. Relaxation is skipped for this input. */
+        a->no_relax = 1;
+        a->dot_seen = 0;
+      }
       if (c != ';')
         return;
       start = s + 1;
@@ -1353,9 +1441,246 @@ static void emit_debug(As *a) {
           r->width == 8 ? R_X86_64_64 : R_X86_64_32, (int)r->width, r->site, 1);
   }
 }
+/* GNU as relaxes a branch to a defined local label to the short form once
+ * the final distance is known. IAS emits the near form in a single pass, so
+ * settle the same choice here: shrink the encoded instruction and move
+ * everything after it. Only executable bytes with no later unwind row are
+ * touched, and all recorded offsets are adjusted together. */
+static int short_branch(As *a, const Fix *f, int *shrink, int64_t *delta,
+                        int64_t *final_target) {
+  Symbol *plus = f->ex.pos < 0 ? NULL : a->sym + f->ex.pos;
+  if (!plus || !plus->defined || f->ex.neg >= 0 || f->size != 4 ||
+      f->explicit_reloc ||
+      (f->type != R_X86_64_PC32 && f->type != R_X86_64_PLT32))
+    return 0;
+  Section *s = a->sec + f->sec;
+  if (!(s->s.flags & SHF_EXECINSTR) || plus->s.section != f->sec ||
+      plus->s.bind != STB_LOCAL)
+    return 0;
+  if (f->off < 1 || f->off + 4 > s->s.size)
+    return 0;
+  const unsigned char *p = s->s.data;
+  int64_t target = (int64_t)plus->s.value + (int64_t)f->ex.k + 4;
+  uint64_t end = f->off + 4;
+  if (f->off >= 2 && p[f->off - 2] == 0x0f && (p[f->off - 1] & 0xf0) == 0x80) {
+    /* A forward target moves with this shrink; compute its final address. */
+    if (target >= (int64_t)end)
+      target -= 4;
+    int64_t d = target - (int64_t)f->off;
+    if (d < INT8_MIN || d > INT8_MAX)
+      return 0;
+    *shrink = 4;
+    *delta = d;
+    *final_target = target;
+    return 1;
+  }
+  if (p[f->off - 1] == 0xe9) {
+    if (target >= (int64_t)end)
+      target -= 3;
+    int64_t d = target - (int64_t)(f->off + 1);
+    if (d < INT8_MIN || d > INT8_MAX)
+      return 0;
+    *shrink = 3;
+    *delta = d;
+    *final_target = target;
+    return 2;
+  }
+  return 0;
+}
+/* Drop [from, to) from one section and move every recorded offset after it
+ * by the same amount. Symbols, fixups, line rows and pending alignment sites
+ * are the complete set of offset owners at this stage. */
+static void drop_range(As *a, int sec, uint64_t from, uint64_t to) {
+  Section *s = a->sec + sec;
+  uint64_t remove = to - from;
+  unsigned char *p = (unsigned char *)s->s.data;
+  memmove(p + from, p + to, (size_t)(s->s.size - to));
+  s->s.size -= remove;
+  for (size_t i = 0; i < a->ny; i++) {
+    Symbol *y = a->sym + i;
+    if (!y->defined || y->s.section != sec)
+      continue;
+    if (y->s.value >= to)
+      y->s.value -= remove;
+    else if (y->s.size && y->s.value + y->s.size > from)
+      y->s.size -= remove; /* a .size range spanning the removed bytes */
+  }
+  for (size_t i = 0; i < a->nf; i++)
+    if (a->fix[i].sec == sec && a->fix[i].off >= to)
+      a->fix[i].off -= remove;
+  for (size_t i = 0; i < a->nrows; i++)
+    if (a->rows[i].section == (uint32_t)sec && a->rows[i].address >= to)
+      a->rows[i].address -= remove;
+  for (size_t i = 0; i < a->naligns; i++)
+    if (a->aligns[i].sec == sec && a->aligns[i].start >= to)
+      a->aligns[i].start -= remove;
+  /* Short branches are already final bytes: keep their displacement in
+     step with a later shrink of either the site or the target. */
+  unsigned char *q = (unsigned char *)s->s.data;
+  for (size_t i = 0; i < a->nshorts; i++) {
+    if (a->shorts[i].sec != sec)
+      continue;
+    if (a->shorts[i].rel8 >= to)
+      a->shorts[i].rel8 -= remove;
+    if (a->shorts[i].target >= to)
+      a->shorts[i].target -= remove;
+    if (a->shorts[i].rel8 < s->s.size)
+      q[a->shorts[i].rel8] =
+          (unsigned char)(int8_t)((int64_t)a->shorts[i].target -
+                                 (int64_t)(a->shorts[i].rel8 + 1));
+  }
+}
+static int relax_one(As *a, size_t index) {
+  Fix *f = a->fix + index;
+  int shrink = 0;
+  int64_t delta = 0, target = 0;
+  int kind = short_branch(a, f, &shrink, &delta, &target);
+  if (!kind)
+    return 0;
+  uint64_t start = kind == 1 ? f->off - 2 : f->off - 1, end = f->off + 4;
+  /* An alignment between the branch and its target makes the distance
+     depend on the absolute placement: the frontend measures inline asm in a
+     different context than the final assembly. Leave those branches near. */
+  uint64_t lo = (uint64_t)target < start ? (uint64_t)target : start;
+  uint64_t hi = (uint64_t)target < start ? start : (uint64_t)target;
+  for (size_t i = 0; i < a->naligns; i++)
+    if (a->aligns[i].sec == f->sec && a->aligns[i].start > lo &&
+        a->aligns[i].start < hi)
+      return 0;
+  /* Do not move an inline-asm span's measured start phase. Branches fully
+     inside a span are fine: measurement and final assembly see the same span
+     internals, so their sizes agree. Outside branches are only safe after the
+     last span. */
+  bool inside = false;
+  for (size_t i = 0; i < a->nspans; i++) {
+    Span *sp = a->spans + i;
+    if (sp->sec != f->sec)
+      continue;
+    uint64_t b = a->sym[sp->begin_sym].s.value, e = a->sym[sp->end_sym].s.value;
+    if (start >= b && end <= e)
+      inside = true;
+  }
+  if (!inside)
+    for (size_t i = 0; i < a->nspans; i++) {
+      Span *sp = a->spans + i;
+      if (sp->sec != f->sec)
+        continue;
+      uint64_t b = a->sym[sp->begin_sym].s.value, e = a->sym[sp->end_sym].s.value;
+      if ((start < e && end > b) || b > start)
+        return 0;
+    }
+  for (size_t i = 0; i < a->nf; i++)
+    if (i != index && a->fix[i].sec == f->sec && a->fix[i].off > start &&
+        a->fix[i].off < end)
+      return 0;
+  for (size_t i = 0; i < a->ncfi_sites; i++)
+    if (a->cfi_sites[i].sec == f->sec && a->cfi_sites[i].off > start)
+      return 0; /* the CFI writer's recorded rows cannot be remapped */
+  for (size_t i = 0; i < a->nrows; i++)
+    if (a->rows[i].section == (uint32_t)f->sec && a->rows[i].address > start &&
+        a->rows[i].address < end)
+      return 0;
+  Section *s = a->sec + f->sec;
+  unsigned char *p = (unsigned char *)s->s.data;
+  p[start] = kind == 1 ? (unsigned char)(0x70 | (p[f->off - 1] & 0x0f)) : 0xeb;
+  p[start + 1] = (unsigned char)(int8_t)delta;
+  drop_range(a, f->sec, start + 2, end);
+  /* The target is final now (drop_range moved it if it was forward). */
+  Symbol *plus = a->sym + f->ex.pos;
+  EXTEND(a, shorts, nshorts, cshorts);
+  a->shorts[a->nshorts++] =
+      (ShortBranch){f->sec, start + 1,
+                    (uint64_t)((int64_t)plus->s.value + (int64_t)f->ex.k + 4)};
+  memmove(a->fix + index, a->fix + index + 1,
+          (a->nf - index - 1) * sizeof *a->fix);
+  a->nf--;
+  return 1;
+}
+static void relax_branches(As *a) {
+  if (a->no_relax)
+    return;
+  /* Pair .Lair_c23_asm_span_<serial>_{b,e} labels. */
+  for (size_t i = 0; i < a->ny; i++) {
+    unsigned serial;
+    char which;
+    if (sscanf(a->sym[i].s.name, ".Lair_c23_asm_span_%u_%c", &serial, &which) != 2 ||
+        which != 'b')
+      continue;
+    char want[64];
+    snprintf(want, sizeof want, ".Lair_c23_asm_span_%u_e", serial);
+    for (size_t j = 0; j < a->ny; j++)
+      if (!strcmp(a->sym[j].s.name, want) &&
+          a->sym[j].s.section == a->sym[i].s.section) {
+        EXTEND(a, spans, nspans, cspans);
+        a->spans[a->nspans++] =
+            (Span){a->sym[i].s.section, (int)i, (int)j};
+        break;
+      }
+  }
+  int changed;
+  do {
+    changed = 0;
+    for (size_t i = a->nf; i-- > 0;)
+      changed |= relax_one(a, i);
+  } while (changed);
+}
+/* Relaxation shrinks code, so padding written for the old offsets can become
+ * longer than the alignment requires. Trim the excess tail (never grow: a
+ * shortfall still satisfies the alignment and is left for the next site). */
+static void repair_alignments(As *a) {
+  for (size_t i = 0; i < a->naligns; i++) {
+    AlignSite *t = a->aligns + i;
+    uint64_t desired = (0 - t->start) & (t->align - 1);
+    if (!t->pad || desired >= t->pad)
+      continue;
+    uint64_t from = t->start + desired, to = t->start + t->pad;
+    Section *s = a->sec + t->sec;
+    if (!(s->s.flags & SHF_EXECINSTR) || to > s->s.size)
+      continue;
+    int blocked = 0;
+    for (size_t j = 0; j < a->nf && !blocked; j++)
+      blocked = a->fix[j].sec == t->sec && a->fix[j].off > from && a->fix[j].off < to;
+    for (size_t j = 0; j < a->ncfi_sites && !blocked; j++)
+      blocked = a->cfi_sites[j].sec == t->sec && a->cfi_sites[j].off > t->start;
+    for (size_t j = 0; j < a->nrows && !blocked; j++)
+      blocked = a->rows[j].section == (uint32_t)t->sec &&
+                a->rows[j].address > from && a->rows[j].address < to;
+    if (blocked)
+      continue;
+    if (t->explicit_fill)
+      memset((unsigned char *)s->s.data + t->start, t->fill, (size_t)desired);
+    else
+      write_nops((unsigned char *)s->s.data + t->start, desired, t->code);
+    drop_range(a, t->sec, from, to);
+    t->pad = desired;
+  }
+}
+/* GNU as publishes the ISA levels and register classes touched by parsed
+ * instructions in an allocated property note. AIRcc emits one with the same
+ * shape so its objects describe themselves the same way. */
+static void emit_note(As *a) {
+  for (size_t i = 0; i < a->ns; i++)
+    if (!strcmp(a->sec[i].s.name, ".note.gnu.property") && a->sec[i].s.size)
+      return;
+  int id = startsec(a, ".note.gnu.property", SHT_NOTE, SHF_ALLOC, 0, 0);
+  a->sec[id].s.align = 8;
+  a->current = id;
+  unsigned char b[48] = {0};
+  memcpy(b, "\004\0\0\0\040\0\0\0\005\0\0\0GNU\0", 16);
+  little(b + 16, UINT64_C(0xc0010002), 4); /* GNU_PROPERTY_X86_ISA_1_USED */
+  little(b + 20, 4, 4);
+  little(b + 24, a->note_isa, 4);
+  little(b + 32, UINT64_C(0xc0010001), 4); /* GNU_PROPERTY_X86_FEATURE_2_USED */
+  little(b + 36, 4, 4);
+  little(b + 40, a->note_feat | 1, 4); /* the x86 feature is always present */
+  append_data(a, b, sizeof b, 0);
+}
 static void finish(As *a, FILE *out) {
+  relax_branches(a);
+  repair_alignments(a);
   emit_cfi(a);
   emit_debug(a);
+  emit_note(a);
   for (size_t i = 0; i < a->ny; i++)
     resolve_alias(a, (int)i, 0);
   if (a->nf)
@@ -1397,6 +1722,28 @@ static void finish(As *a, FILE *out) {
   }
   for (size_t j = 0; j < nr; j++)
     a->rels[j].symbol = (uint32_t)a->hash[a->rels[j].symbol];
+  /* GNU as lists STT_SECTION symbols first, ordered by section, then the
+     remaining locals in definition order. Match that layout so symbol
+     indices and relocation bytes agree with the system assembler. */
+  if (ny > 1) {
+    size_t *pos = resize(a, NULL, ny, sizeof *pos);
+    size_t out = 0;
+    for (size_t sec = 0; sec < a->ns; sec++)
+      for (size_t i = 0; i < ny; i++)
+        if (a->syms[i].type == STT_SECTION && a->syms[i].section == (int32_t)sec)
+          pos[i] = out++;
+    for (size_t i = 0; i < ny; i++)
+      if (a->syms[i].type != STT_SECTION)
+        pos[i] = out++;
+    struct IasElfSymbol *tmp = resize(a, NULL, ny, sizeof *tmp);
+    for (size_t i = 0; i < ny; i++)
+      tmp[pos[i]] = a->syms[i];
+    memcpy(a->syms, tmp, ny * sizeof *tmp);
+    free(tmp);
+    for (size_t j = 0; j < nr; j++)
+      a->rels[j].symbol = (uint32_t)pos[a->rels[j].symbol];
+    free(pos);
+  }
   /* GNU as marks the file ELFOSABI_GNU when it carries GNU extensions, and
      readelf only decodes SHF_GNU_RETAIN as 'R' under that OS/ABI. Match it. */
   bool gnu_osabi = false;
@@ -1488,6 +1835,10 @@ int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
   free(a->sym);
   free(a->hash);
   free(a->fix);
+  free(a->cfi_sites);
+  free(a->aligns);
+  free(a->shorts);
+  free(a->spans);
   free(a->secs);
   free(a->syms);
   free(a->rels);

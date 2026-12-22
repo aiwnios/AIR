@@ -875,6 +875,8 @@ static bool frontend_object(const Options *o, const Args *deps,
         (strstr(*diagnostic,"unsupported by the integrated assembler")||
          strstr(*diagnostic,"internal assembler rejected inline statement")||
          strstr(*diagnostic,"relocations in measured inline assembler code")||
+         strstr(*diagnostic,"final inline assembler changed its measured instruction span")||
+         strstr(*diagnostic,"final inline assembler starts at a different alignment phase")||
          strstr(*diagnostic,"unsupported instruction")||
          strstr(*diagnostic,"unsupported assembler directive"));
     if (code==1&&unsupported&&!o->explicit_integrated_as) return false;
