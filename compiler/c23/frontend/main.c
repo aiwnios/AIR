@@ -93,7 +93,7 @@ int main(int argc,char **argv) {
   int slp=-1; /* -1 default: guarded SLP from -O1 when the SLP lane is linked */
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
-  int shared_ssa=0,shared_licm=0,scoped_mem2reg=0;
+  int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   bool schedule_set=false;
   bool kernel_stack8=false,no_red_zone=false,prune_orphan_statics=false;
@@ -258,8 +258,10 @@ int main(int argc,char **argv) {
       shared_licm=!strcmp(a,"--air-licm")?1:-1;
     else if(!strcmp(a,"--air-graph-regalloc")) graph_regalloc=1;
     else if(!strcmp(a,"--no-air-graph-regalloc")) graph_regalloc=0;
-    else if(!strcmp(a,"--air-remat"))cir_options.air_remat=true;
-    else if(!strcmp(a,"--air-cfg-thread"))cir_options.air_cfg_thread=true;
+    else if(!strcmp(a,"--air-remat"))air_remat=1;
+    else if(!strcmp(a,"--no-air-remat"))air_remat=-1;
+    else if(!strcmp(a,"--air-cfg-thread"))air_cfg_thread=1;
+    else if(!strcmp(a,"--no-air-cfg-thread"))air_cfg_thread=-1;
     else if(!strcmp(a,"--air-cmov"))cir_options.air_cmov=true;
     else if(!strcmp(a,"--air-opt-stats"))cir_options.opt_stats=true;
     else if(!strcmp(a,"-O")||!strcmp(a,"-O1")){opt_tier=1;heavy=false;}
@@ -531,6 +533,11 @@ int main(int argc,char **argv) {
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
   cir_options.graph_regalloc=graph_regalloc<0 ? opt_tier==3 : graph_regalloc!=0;
   if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
+  /* Tier 1/2 and AOT get the bounded allocator extras by default; an
+     explicit air-remat or air-cfg-thread flag wins. */
+  int allocator_tier=opt_tier>=1||cir_options.schedule!=CIR_SCHEDULE_FAST;
+  cir_options.air_remat=air_remat>0||(air_remat==0&&allocator_tier);
+  cir_options.air_cfg_thread=air_cfg_thread>0||(air_cfg_thread==0&&allocator_tier);
   o.no_sse=cir_options.no_sse;
   if(o.long_double_64)cir_options.no_x87=true;
   if(kernel&&pic)fe_error((SrcLoc){0},"kernel code model does not support PIC or PIE");
