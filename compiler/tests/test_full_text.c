@@ -53,6 +53,14 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f f64 f32\nblock 0\n"
         "0 = arg f32 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"
         "2 = fconvert f64 0 0 0 0 0\nret 2\n");
+    if (op == AIR_FMA)
+      n = snprintf(text,sizeof text,"air 3\nfn f f64 f64 f64\nblock 0\n"
+        "0 = arg f64 0 0 0 0 0\n1 = arg f64 0 0 0 0 1\n"
+        "2 = fma f64 0 1 1 0 0\nret 2\n");
+    if (op == AIR_V128_FMA_ACCUM_MEM)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+        "2 = v128_fma_accum_mem u64 0 1 1 4 0\nret 0\n");
     if (op == AIR_MEMCHR)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
@@ -94,6 +102,11 @@ static void all_opcodes(void) {
     assert(p);
     AirFunction *f=air_text_function(p);
     assert(f->nv == 3 && f->v[2].op == (AirOp)op);
+    if (op == AIR_FMA || op == AIR_V128_FMA_ACCUM_MEM) {
+      assert(f->v[2].type == (op == AIR_FMA ? AIR_F64 : AIR_U64));
+      assert(f->v[2].a == 0 && f->v[2].b == 1 && f->v[2].c == 1 &&
+             f->v[2].aux == (op == AIR_FMA ? 0 : 4));
+    }
 #if AIR_EXPERIMENTAL_E2K_PACKED
     if (op == AIR_V128_ARITH_MEM)
       assert((f->target_features & AIR_FEATURE_E2K_QP) &&
