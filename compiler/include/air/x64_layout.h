@@ -3903,6 +3903,18 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V128_LANE_MEM: {
         unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+        if(lane==AIR_LANE_ADDW32_LO||lane==AIR_LANE_ADDW32_HI){
+          unsigned zero=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+          unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+          unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,0);
+          x64_movdqu_ldst(s,x64_xmm_tmp1,src,0,0);
+          x64_pd_op_mem(s,lane==AIR_LANE_ADDW32_LO?0x62:0x6a,x64_xmm_tmp1,zero,0);
+          x64_pd_op(s,0xd4,x64_xmm_tmp0,x64_xmm_tmp1);
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
         int accumulate=((unsigned)v->aux&AIR_LANE_ACCUMULATE)!=0;
         unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         unsigned lhs=x64_read_gpr(s,f,a,L,accumulate?v->a:v->b,L->tmp1);
@@ -3974,6 +3986,19 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V256_LANE_MEM: {
         unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+        if(lane==AIR_LANE_ADDW32_LO||lane==AIR_LANE_ADDW32_HI){
+          unsigned zero=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+          unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+          unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          x64_ymm_load(s,x64_xmm_tmp0,dst,0);
+          x64_ymm_load(s,x64_xmm_tmp1,src,0);
+          x64_ymm_op_mem(s,x64_xmm_tmp1,x64_xmm_tmp1,zero,1,
+                         lane==AIR_LANE_ADDW32_LO?0x62:0x6a);
+          x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xd4);
+          x64_ymm_store(s,x64_xmm_tmp0,dst,0);
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
         int accumulate=((unsigned)v->aux&AIR_LANE_ACCUMULATE)!=0;
         unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         unsigned lhs=x64_read_gpr(s,f,a,L,accumulate?v->a:v->b,L->tmp1);

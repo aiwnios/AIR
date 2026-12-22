@@ -399,7 +399,7 @@ static int air_valid(const AirFunction *f) {
            air_int_width(f->v[v->c].type)!=64)) return 0;
       if (v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM) {
         unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
-        if (lane > AIR_LANE_SAR || v->type != AIR_U64 ||
+        if (lane > AIR_LANE_ADDW32_HI || v->type != AIR_U64 ||
             (v->imm != 1 && v->imm != 2 && v->imm != 4 && v->imm != 8) ||
             ((unsigned)v->aux & AIR_LANE_ACCUMULATE &&
              lane != AIR_LANE_AND && lane != AIR_LANE_OR && lane != AIR_LANE_XOR &&
@@ -407,6 +407,9 @@ static int air_valid(const AirFunction *f) {
             air_int_width(f->v[v->a].type) != 64 ||
             air_int_width(f->v[v->b].type) != 64 ||
             air_int_width(f->v[v->c].type) != 64)
+          return 0;
+        if ((lane == AIR_LANE_ADDW32_LO || lane == AIR_LANE_ADDW32_HI) &&
+            (!((unsigned)v->aux & AIR_LANE_ACCUMULATE) || v->imm != 4))
           return 0;
       }
       if (v->op>=AIR_X64_V128_CMP && v->op<=AIR_X64_V128_MOVNTDQ &&

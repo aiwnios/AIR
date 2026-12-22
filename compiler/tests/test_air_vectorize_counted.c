@@ -418,8 +418,11 @@ static void negative_cases(void) {
   for (unsigned k=x.b[3].start;k<x.b[3].end;k++)
     if (x.v[k].op==AIR_SHL) { x.v[x.v[k].b].imm=3; break; }
   assert(!air_vectorize_counted_loop(&x.f,&w,AIR_TARGET_X64_SYSV));
-  /* Sum of 32-bit elements is not exact modulo 2^64. */
+  /* Zero-extended 32-bit sums use 64-bit lanes; signed sums are not exact. */
   build_reduce(&x,4,0,1);
+  assert(air_vectorize_counted_loop(&x.f,&w,AIR_TARGET_X64_SYSV));
+  free(w.v); free(w.block); w=(AirFunction){0};
+  build_reduce(&x,4,1,1);
   assert(!air_vectorize_counted_loop(&x.f,&w,AIR_TARGET_X64_SYSV));
   /* 32-bit signed min/max are supported; 64-bit lanes are not yet. */
   build_reduce(&x,4,1,2);
@@ -561,6 +564,8 @@ int main(void) {
   for (uint64_t n=0;n<=64;n+=7) differential(&x,4,n,0,64,128,0,n>=8);
   build_reduce(&x,8,0,1);
   for (uint64_t n=0;n<=64;n+=7) differential(&x,8,n,0,64,128,0,n>=4);
+  build_reduce(&x,4,0,1);
+  for (uint64_t n=0;n<=64;n+=7) differential(&x,4,n,0,64,128,0,n>=8);
   build_map(&x,4,AIR_XOR,1,0);
   differential(&x,4,64,0,0,128,0,1);
   build_map(&x,4,AIR_AND,0,1);
@@ -616,6 +621,7 @@ int main(void) {
     build_reduce(&x,8,0,1); differential(&x,8,64,0,64,128,0,1);
     build_reduce(&x,4,1,2); differential(&x,4,64,0,64,128,0,1);
     build_reduce(&x,4,1,3); differential(&x,4,64,0,64,128,0,1);
+    build_reduce(&x,4,0,1); differential(&x,4,64,0,64,128,0,1);
   }
 #endif
   air_cpu_features_override(real);
