@@ -646,7 +646,7 @@ static bool x64_pragma(PP *p,Tok *v,size_t n,SrcLoc loc) {
       if(!p->x64_options)fe_warn(loc,"#pragma GCC pop_options has no matching push_options");
       else {set_x64_isa(p,p->x64_options->isa);p->x64_options=p->x64_options->next;}
     }else set_x64_isa(p,p->opt->x64_isa);
-    return reset;
+    return false; /* the option stack was updated here; no target token */
   }
   if(n<5||!fe_eq(v[1],"target")||!fe_eq(v[2],"(")||!fe_eq(v[n-1],")"))return false;
   unsigned isa=p->x64_isa;
