@@ -51,8 +51,10 @@ lunch at the current 4-chunk unroll.
 
 - Enable by default for **AOT -O2/-O3** only, keeping the per-function cap
   (one loop, 4 chunks) and the explicit `--no-air-loop-vectorize` opt-out.
-- Keep **Tier 1 JIT** opt-in until JIT latency and code-cache footprint are
-  measured on the integrated build; the owner's "free lunch" Tier 1 rule
-  does not hold for loop-dense translation units yet.
+- **Tier 1 JIT** is enabled with the capped policy: unroll 2 and at most 48
+  new IR values (1.15x code, +36% JIT compile CPU in the synthetic worst
+  case). `AirTierConfig.vectorize_loops < 0` opts out; `vectorize_unroll`
+  and `vectorize_max_values` override the caps. Cap 64 measured ~2.06x JIT
+  latency, so it is not the default.
 - Next lever: lower the unroll for cold loops or add a size budget so the
   3x code growth is paid only when the runtime win is likely.

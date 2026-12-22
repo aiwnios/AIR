@@ -225,6 +225,11 @@ typedef struct {
   AirTierTelemetry *telemetry; /* Optional TP-2 output; NULL keeps telemetry off. */
   /* Fixed-offset ABI descriptor; later fields are appended after it. */
   AirTierAbi abi;
+  /* Counted-loop vectorization on the Tier-1/Tier-2 optimized IR.
+   * 0 = default (enabled), > 0 = enabled, < 0 = disabled. */
+  int vectorize_loops;
+  uint8_t vectorize_unroll;      /* 0 = default 2 chunks. */
+  uint16_t vectorize_max_values; /* 0 = default 48 new IR values. */
 } AirTierConfig;
 
 /* Frozen offsets of the ABI descriptors. Never move these: a caller built

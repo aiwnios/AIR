@@ -59,6 +59,9 @@ struct AirTierEntry {
   char *name;
   int enable_live_pgo;          /* >= 0 enables Tier-1 counter instrumentation. */
   AirPgoProfile *pgo_profile;   /* Optional external profile (seed &/or record). */
+  int vectorize_loops;          /* >= 0 enables counted-loop vectorization. */
+  uint8_t vectorize_unroll;
+  uint16_t vectorize_max_values;
   uint64_t *pgo_counters;       /* Live Tier-1 counters (freed at entry_free only). */
   unsigned pgo_nblocks;         /* Number of blocks matching te->pgo_counters. */
   AirPgoHints pgo_hints;        /* Measured Tier-2 hints (freed at entry_free). */
@@ -1078,6 +1081,15 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
   if (ok) tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints, NULL);
   if (ok) {
     opt_f->use_cfg_analysis = 1;
+    /* Owner policy: counted-loop vectorization is on at Tier 1/2 with the
+       capped JIT shape (unroll 2, at most 48 new values by default). */
+    if (te->vectorize_loops >= 0) {
+      opt_f->loop_vectorize = 1;
+      opt_f->loop_vectorize_unroll =
+          te->vectorize_unroll ? te->vectorize_unroll : 2;
+      opt_f->loop_vectorize_max_values =
+          te->vectorize_max_values ? te->vectorize_max_values : 48;
+    }
     ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {
@@ -1749,6 +1761,9 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
     te->disable_remat = cfg->disable_remat;
     te->telemetry = cfg->telemetry;
     if (te->telemetry) air_tier_telemetry_init(te->telemetry);
+    te->vectorize_loops = cfg->vectorize_loops;
+    te->vectorize_unroll = cfg->vectorize_unroll;
+    te->vectorize_max_values = cfg->vectorize_max_values;
     if (cfg->name) {
       size_t nlen = strlen(cfg->name) + 1u;
       te->name = (char *)tier_dup_mem(cfg->name, nlen);
