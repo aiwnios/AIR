@@ -86,7 +86,7 @@ int main(int argc,char **argv) {
   bool private_copy_loop=false;
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
-  int loop_vectorize=0; /* Opt-in counted-loop vectorization. */
+  int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
   int inline_small=-1;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
@@ -703,7 +703,13 @@ int main(int argc,char **argv) {
     if(loop_idioms>0&&!eligible)
       fe_error((SrcLoc){0},"--air-loop-idioms requires native source AIR without debug or LTO");
     cir_options.loop_idioms=loop_idioms!=0&&eligible;
-    cir_options.loop_vectorize=loop_vectorize!=0;
+    /* Counted-loop vectorization is a throughput pass: on by default for
+       AOT -O2/-O3, opt-out with --no-air-loop-vectorize. The JIT/Tier 1
+       paths do not set AirFunction.loop_vectorize yet. */
+    bool vector_eligible=!(opt_tier<2||debug||kernel||emit_llvm_ir);
+    if(loop_vectorize>0&&!vector_eligible)
+      fe_error((SrcLoc){0},"--air-loop-vectorize requires native source AIR without debug or LTO");
+    cir_options.loop_vectorize=loop_vectorize!=0&&vector_eligible;
   }
   if(emit_llvm_ir&&(dep||preprocess||syntax||
        dump_cir||debug||kernel||o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted||
