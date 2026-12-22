@@ -42,7 +42,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure --no-tests=error
 
       - name: Run AIR orphan verifiers
-        run: CC=clang ./scripts/verify-orphans.sh
+        run: CC=clang ./compiler/scripts/verify-orphans.sh
 
 
   aiwnios-desktop:

@@ -1,10 +1,8 @@
+load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 
 package(default_visibility = ["//visibility:public"])
-
-# Shared with the root Aiwnios backend fuzz adapter.
-exports_files(["tests/fuzz_block_backend.c"])
 
 py_binary(
     name = "air_rule_generator",
@@ -247,12 +245,7 @@ cc_test(
     deps = [":air"],
 )
 
-cc_test(
-    name = "hcrt_lto_test",
-    size = "small",
-    srcs = ["tests/test_hcrt_lto.c"],
-    deps = [":air"],
-)
+# HCRT runtime adapters and their tests belong to Aiwnios, not AIR.
 
 cc_test(
     name = "air_sort_test",
@@ -898,4 +891,122 @@ cc_test(
     srcs = ["tests/test_integer_identity_rules.c"],
     local_defines = ["AIR_FORCE_BOOTSTRAP_RULES=1"],
     deps = [":air", ":integer_rewrite_rules"],
+)
+
+# Native hosted C23 (same C driver, frontend and IAS as the CMake build).
+AIRCC_NATIVE = ["@platforms//cpu:x86_64", "@platforms//os:linux"]
+AIRCC_ASM = [
+    "c23/ias/ias.c",
+    "c23/ias/ias_cfi.c",
+    "c23/ias/ias_dwarf.c",
+    "c23/ias/ias_elf.c",
+    "c23/ias/ias_x64.c",
+]
+AIRCC_ASM_TABLES = ["c23/ias/x64_legacy_forms.c", "c23/ias/x64_vex_forms.c"]
+
+cc_library(
+    name = "aircc_internal_headers",
+    hdrs = glob([
+        "c23/*.h",
+        "c23/abi/**/*.h",
+        "c23/frontend/*.h",
+        "c23/ias/*.h",
+        "tools/assemblair/*.h",
+    ]),
+    textual_hdrs = AIRCC_ASM_TABLES + ["src/abi_profile.c"] + glob([
+        "c23/*.inc",
+        "c23/frontend/*.inc",
+    ]),
+    visibility = ["//visibility:private"],
+)
+
+cc_binary(
+    name = "airc23-fe",
+    srcs = glob(["c23/frontend/*.c"]) + AIRCC_ASM,
+    linkopts = ["-lm", "-pthread"],
+    target_compatible_with = AIRCC_NATIVE,
+    deps = [":air", ":aircc_internal_headers"],
+)
+
+# The driver finds these next to itself. Do not put builtin C23 headers on
+# the *host* C compiler include path while building AIRcc.
+AIRCC_BUILTINS = glob(["c23/frontend/include/*.h"])
+
+genrule(
+    name = "aircc_headers",
+    srcs = AIRCC_BUILTINS,
+    outs = ["air-c23-include/" + f.rsplit("/", 1)[1] for f in AIRCC_BUILTINS],
+    cmd = "mkdir -p $(@D)/air-c23-include && cp $(SRCS) $(@D)/air-c23-include/",
+)
+
+AIRCC_POSIT_OPS = [
+    "add", "sub", "mul", "div",
+    "from_i64", "from_u64", "from_f64", "from_ld",
+    "to_i64", "to_u64", "to_f64", "to_ld", "truth", "string",
+    "from_posit32", "from_posit64",
+    "fabs", "sqrt", "trunc", "floor", "ceil", "round", "fma", "pow", "fmod",
+]
+cc_library(
+    name = "aircc_posit_objects",
+    srcs = ["src/posit.c", "src/posit_math.c", "src/posit_internal.h"],
+    copts = ["-fPIC", "-fvisibility=hidden"],
+    linkstatic = True,
+    local_defines = [
+        "air_posit" + n + "_" + op + "=__aircc_posit" + n + "_" + op + "_v1"
+        for n in ["32", "64"]
+        for op in AIRCC_POSIT_OPS
+    ] + ["air_posit64_to_f32=__aircc_posit64_to_f32_v1"],
+    target_compatible_with = AIRCC_NATIVE,
+    visibility = ["//visibility:private"],
+    deps = [":headers"],
+)
+
+cc_static_library(
+    name = "aircc-posit",
+    target_compatible_with = AIRCC_NATIVE,
+    deps = [":aircc_posit_objects"],
+)
+
+cc_binary(
+    name = "aircc",
+    srcs = [
+        "c23/e2k_pack.c",
+        "c23/native_driver.c",
+        "c23/native_lto_elf.c",
+        "c23/thin_index.c",
+    ] + AIRCC_ASM,
+    data = [":airc23-fe", ":aircc_headers", ":aircc-posit"],
+    linkopts = ["-lm", "-pthread"],
+    target_compatible_with = AIRCC_NATIVE,
+    deps = [":air", ":aircc_internal_headers"],
+)
+
+py_test(
+    name = "aircc_native_volatile_test",
+    size = "small",
+    srcs = ["tests/c23/native_volatile.py"],
+    main = "tests/c23/native_volatile.py",
+    args = ["$(rootpath :aircc)"],
+    data = [":aircc"],
+    target_compatible_with = AIRCC_NATIVE,
+)
+
+py_test(
+    name = "aircc_posit_types_test",
+    size = "small",
+    srcs = ["tests/c23/posit-types/check.py"],
+    main = "tests/c23/posit-types/check.py",
+    args = ["$(rootpath :aircc)"],
+    data = [":aircc", "tests/c23/posit-types/storage.c"],
+    target_compatible_with = AIRCC_NATIVE,
+)
+
+py_test(
+    name = "aircc_loop_idioms_test",
+    size = "small",
+    srcs = ["tests/c23/loop-idioms/check.py"],
+    main = "tests/c23/loop-idioms/check.py",
+    args = ["--aircc", "$(rootpath :aircc)", "--cc", "gcc"],
+    data = [":aircc"] + glob(["tests/c23/loop-idioms/*.c"]),
+    target_compatible_with = AIRCC_NATIVE,
 )

@@ -20,10 +20,10 @@ A separate JVM emitter writes a class file for a scalar AIR function.
   supports JIT when enabled. It uses Aiwnios's memory, table, and imports.
   The standalone Wasm32/64 modules use a separate ABI; an AIR Wasm32 target
   does not mean Aiwnios itself runs on Wasm32.
-- **C23.** The experimental [aircc driver](docs/c23.md) lowers its original C
+- **C23.** The experimental [aircc driver](compiler/docs/c23.md) lowers its original C
   frontend to typed C IR, then to AIR and x86-64 System V machine code. C23
   conformance and ABI coverage are still in progress. See the [current validation,
-  known gaps and reproduction steps](docs/c23-status.md).
+  known gaps and reproduction steps](compiler/docs/c23-status.md).
 - **Backend integration.** LLVM, MIR, and Cranelift are not dependencies
   of the standalone AIR library. Aiwnios retains other backend paths;
   strict AIR mode fails instead of silently falling back.
@@ -35,23 +35,33 @@ is optional for compatibility.
 
 ## Build and run
 
-The Aiwnios repository owns these AIR sources in `compiler/`. From the
-repository root, use `bazel build //compiler:airc` or configure both language
-frontends as described in the [compiler layout](../docs/COMPILER_LAYOUT.md).
-
-For a standalone AIR library/tools build, use a C11 compiler and CMake 3.16
-or newer. Run the following from the `compiler/` directory. Node runs the Wasm tests; a memory64-capable engine is needed
-for Wasm64. QEMU is useful for cross-target tests and is not required to build
-AIR.
+The standalone build uses the Aiwnios compiler extraction under `compiler/`.
+Run these commands from the repository root with a C11 compiler and CMake
+3.16 or newer. The native AIRcc frontend additionally requires Linux x86-64.
+Node runs the Wasm tests; a memory64-capable engine is needed for Wasm64.
+QEMU is useful for cross-target tests and is not required to build AIR.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DAIR_BUILD_TESTS=ON -DAIR_BUILD_C23=ON
+cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure
 
-./build/airc check examples/ascii_upper.air
-./build/airc emit wasm32 examples/ascii_upper.air upper.wasm
+./build/compiler/airc check compiler/examples/ascii_upper.air
+./build/compiler/airc emit wasm32 compiler/examples/ascii_upper.air upper.wasm
+./build/compiler/aircc --version
 ```
+
+Omit `-DAIR_BUILD_C23=ON` for a library/tools-only build. Bazel builds the
+same source tree:
+
+```sh
+bazel build //compiler:airc //compiler:aircc
+bazel test //compiler:...
+./bazel-bin/compiler/aircc --version
+```
+
+The extracted standalone tree does not include Aiwnios's HCRT runtime
+adapters or TempleOS product ABI test harness. Those remain in Aiwnios.
 
 Run the resulting module in the same directory:
 
@@ -74,7 +84,7 @@ Here, `0n` is an offset into Wasm linear memory. Native callers pass addresses
 instead. Native `airc emit` writes raw function bytes, not a linked executable.
 Use `emit-reloc` if the host needs relocation records.
 
-More [runnable examples](examples/README.md) include a byte-buffer hash, an
+More [runnable examples](compiler/examples/README.md) include a byte-buffer hash, an
 audio-sample clipper, a switch, and a call through a C function pointer.
 
 ### Call an AIR function from Java
@@ -85,16 +95,16 @@ to build and install them. To collect C type metadata explicitly in that build,
 pass `-freflection=FILE` for a single native x86-64 C object compilation.
 See [airdb's reflection usage](../docs/AIRDB_HOLYC_LIVE.md#interactive-debugger-repl-and-airreflect-integration).
 
-[Backend guide: C and JVM emitters, memory profiles, and current limits](docs/jvm-backend.md).
+[Backend guide: C and JVM emitters, memory profiles, and current limits](compiler/docs/jvm-backend.md).
 
 `airc emit jvm` writes a real `.class` file directly, without running
 `javac`. The output basename names a class in the default package; the
 AIR function name becomes its public static method. For example, compile
-the [sum loop](examples/sum.air), then call it from an ordinary Java program:
+the [sum loop](compiler/examples/sum.air), then call it from an ordinary Java program:
 
 ```sh
 out=$(mktemp -d)
-./build/airc emit jvm examples/sum.air "$out/Sum.class"
+./build/compiler/airc emit jvm compiler/examples/sum.air "$out/Sum.class"
 javap -classpath "$out" -c -s Sum
 cat > "$out/Run.java" <<'JAVA'
 class Run {
@@ -128,9 +138,9 @@ and XOR. Copy supports overlapping ranges, like `memmove`; equality returns
 
 ```sh
 out=$(mktemp -d)
-./build/airc emit jvm-unsafe examples/native_bump.air "$out/NativeBump.class"
+./build/compiler/airc emit jvm-unsafe compiler/examples/native_bump.air "$out/NativeBump.class"
 javac -classpath "$out" -d "$out" \
-  runtime/java/air/runtime/NativeMemory.java examples/RunNativeBump.java
+  compiler/runtime/java/air/runtime/NativeMemory.java compiler/examples/RunNativeBump.java
 java -Xverify:all -classpath "$out" RunNativeBump
 # 42
 ```
@@ -158,7 +168,7 @@ terminal zero for C strings. The Bazel sources are available as
 and must not be used after close.
 
 For fixed 64-bit integer and floating-point C calls, see the
-[Java 22+ registered native calls example](docs/jvm-native-calls.md). It
+[Java 22+ registered native calls example](compiler/docs/jvm-native-calls.md). It
 requires the matching native library in the same Java process. A raw address
 from a different process is not a valid native call target.
 

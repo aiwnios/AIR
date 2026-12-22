@@ -1,8 +1,9 @@
 # Integration receipts
 
 Branch `integrate/compiler-subtree-1222` in `~/workspace/AIR` (never pushed).
-The final stage SHA is the commit containing this file; reproduce with
-`git log -1 --format=%H`.
+This is a historical record of the first import at `c052284`. Its CMake
+result and benchmark used the old root sources, and the Bazel run did not
+build AIRcc. Neither is validation of the authoritative compiler extraction.
 
 ## Stage SHAs
 
@@ -12,7 +13,7 @@ The final stage SHA is the commit containing this file; reproduce with
 | Replay `air-eff-patches-1222` | `d37de44` |
 | Import `compiler/` subtree + manifest | `e34f723` |
 | Pause receipt | `8506481` |
-| Final build/test receipt | this commit |
+| Historical wrapper/build receipt | `c052284` |
 
 ## Import manifest
 

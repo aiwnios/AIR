@@ -137,14 +137,6 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/int128/check.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_int128 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
-    add_test(NAME air_c23_templeos_abi_reference
-      COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/templeos-abi/check.py"
-        --cc "${CMAKE_C_COMPILER}")
-    add_test(NAME air_c23_templeos_abi_reference_aircc
-      COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/templeos-abi/check.py"
-        --cc "$<TARGET_FILE:aircc>")
   endif()
   add_executable(air_assemblair_effects tools/assemblair/check_effects.c
     tools/assemblair/effects.c tools/assemblair/assemblair.c c23/ias/ias_x64.c)

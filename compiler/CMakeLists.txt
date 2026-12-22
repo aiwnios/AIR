@@ -5,7 +5,7 @@ include(CMakePackageConfigHelpers)
 
 set(AIR_TOP_LEVEL OFF)
 set(AIR_TESTS_DEFAULT OFF)
-if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR OR AIR_STANDALONE_REPO_ROOT)
   set(AIR_TOP_LEVEL ON)
   include(CTest)
   set(AIR_TESTS_DEFAULT ${BUILD_TESTING})
@@ -48,7 +48,8 @@ air_add_optimizer_rule_adapter("${CMAKE_CURRENT_SOURCE_DIR}")
 # Installed headers use the checked bootstrap snapshots instead.
 target_link_libraries(air_headers INTERFACE "$<BUILD_INTERFACE:air_optimizer_rule_adapter>")
 
-add_library(air STATIC src/abi_profile.c src/air.c src/bc_vm.c src/cir.c src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/hcrt_lto.c src/interpret.c src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c src/s390x.c src/text.c src/wasm.c src/jvm.c)
+# The extracted standalone tree has no Aiwnios HCRT runtime adapters.
+add_library(air STATIC src/abi_profile.c src/air.c src/bc_vm.c src/cir.c src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/interpret.c src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c src/s390x.c src/text.c src/wasm.c src/jvm.c)
 if(AIR_ENABLE_REFLECTION)
   target_sources(air PRIVATE src/reflect.c)
   # The guest layout bridge is only present in the Aiwnios monorepo.
@@ -124,15 +125,6 @@ if(AIR_BUILD_TESTS)
   endif()
   include(cmake/AirSharedCirTests.cmake)
   air_add_shared_cir_unit_test("${CMAKE_CURRENT_SOURCE_DIR}")
-  if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
-     AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    find_package(Python3 QUIET COMPONENTS Interpreter)
-    if(Python3_Interpreter_FOUND AND Python3_VERSION VERSION_GREATER_EQUAL "3.10")
-      add_test(NAME air_templeos_classic_abi
-        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/templeos-abi/diff_check.py")
-      set_tests_properties(air_templeos_classic_abi PROPERTIES TIMEOUT 120)
-    endif()
-  endif()
   # Bounded robustness fuzz of the AIRRules generator against malformed
   # .airrule sources; it must always end in a clean diagnostic.
   find_package(Python3 QUIET COMPONENTS Interpreter)
@@ -1110,23 +1102,8 @@ if(AIR_BUILD_TESTS)
   target_link_libraries(bench_air_vm_workload PRIVATE AIR::air)
   add_executable(bench_air_vm_memory tests/bench_air_vm_memory.c)
   target_link_libraries(bench_air_vm_memory PRIVATE AIR::air)
-  add_executable(bench_air_vm_hcrt tests/bench_air_vm_hcrt.c)
-  target_link_libraries(bench_air_vm_hcrt PRIVATE AIR::air)
   add_executable(bench_air_vm_atomics tests/bench_air_vm_atomics.c)
   target_link_libraries(bench_air_vm_atomics PRIVATE AIR::air)
-  add_executable(test_hcrt_lto tests/test_hcrt_lto.c)
-  target_link_libraries(test_hcrt_lto PRIVATE AIR::air)
-  add_test(NAME air_hcrt_lto COMMAND test_hcrt_lto)
-  find_program(AIR_HCRT_WASM_NODE NAMES node nodejs)
-  if(AIR_HCRT_WASM_NODE AND NOT CMAKE_CROSSCOMPILING)
-    add_test(NAME air_hcrt_lto_wasm
-      COMMAND ${AIR_HCRT_WASM_NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hcrt_lto_wasm.js
-              $<TARGET_FILE:test_hcrt_lto>)
-  endif()
-  add_executable(bench_air_hcrt_lto tests/bench_air_hcrt_lto.c)
-  target_link_libraries(bench_air_hcrt_lto PRIVATE AIR::air)
-  add_executable(bench_air_hcrt_emit tests/bench_air_hcrt_emit.c)
-  target_link_libraries(bench_air_hcrt_emit PRIVATE AIR::air)
   if(TARGET airc AND Python3_Interpreter_FOUND)
     add_test(NAME air_vm_run_cli COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_airc_vm_run.py"
