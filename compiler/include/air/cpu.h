@@ -12,7 +12,9 @@ enum {
   AIR_CPU_AVX512BW = 1u << 6,
   AIR_CPU_AVX512VL = 1u << 7,
   AIR_CPU_ASIMD = 1u << 8,
-  AIR_CPU_SVE = 1u << 9
+  AIR_CPU_SVE = 1u << 9,
+  /* Not a host probe: a target/backend contract bit (Wasm SIMD128). */
+  AIR_CPU_SIMD128 = 1u << 10
 };
 
 /* The mask is detected once and cached. AVX-family bits are only set when

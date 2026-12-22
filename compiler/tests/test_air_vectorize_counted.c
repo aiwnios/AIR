@@ -161,7 +161,8 @@ static int widened_on(const Fx *x, AirTarget t, AirFunction *w) {
   unsigned vec=0;
   for (unsigned i=0;i<w->nv;i++)
     vec += w->v[i].op==AIR_V128_BIN_MEM || w->v[i].op==AIR_V128_LANE_MEM ||
-           w->v[i].op==AIR_V256_LANE_MEM;
+           w->v[i].op==AIR_V256_LANE_MEM || w->v[i].op==AIR_X64_V128_CMP ||
+           w->v[i].op==AIR_X64_V128_MOVEMASK;
   assert(vec && air_valid(w) && w->vars==x->f.vars);
   free(w->v); free(w->block);
   *w=(AirFunction){0};
@@ -280,6 +281,42 @@ static void ordinary_signed_bounds(void) {
 #endif
   }
 }
+/* any/all: acc = acc OR/AND (a[i] EQ/NE k), canonical while shape. */
+static void build_any_all(Fx *x, unsigned w, int any, int ne) {
+  begin(x,1);
+  SET(x,0,IMM(x,0));
+  SET(x,1,IMM(x,any?0:1));
+  seal(x,AIR_NEXT,0,0);
+  unsigned i=GET(x,0), n=ARG(x,3), c=CMP(x,AIR_CC_ULT,i,n);
+  seal(x,AIR_JNZ,c,3);
+  seal(x,AIR_RET,GET(x,1),0);
+  i=GET(x,0);
+  unsigned off=OFF(x,i,w), a=ADDR(x,ARG(x,0),off), v=LD(x,a,w,0);
+  unsigned cond=CMP(x,ne?AIR_CC_NE:AIR_CC_EQ,v,ARG(x,1));
+  unsigned acc=GET(x,1);
+  SET(x,1,BIN(x,any?AIR_OR:AIR_AND,acc,cond));
+  SET(x,0,BIN(x,AIR_ADD,i,IMM(x,1)));
+  seal(x,AIR_JMP,0,1);
+  assert(air_valid(&x->f));
+}
+
+/* Early-exit search: return the first i with a[i] EQ/NE k, else n. */
+static void build_search(Fx *x, unsigned w, int ne) {
+  begin(x,1);
+  SET(x,0,IMM(x,0));
+  seal(x,AIR_NEXT,0,0);
+  unsigned i=GET(x,0), n=ARG(x,2), c=CMP(x,AIR_CC_ULT,i,n);
+  seal(x,AIR_JNZ,c,3);
+  seal(x,AIR_RET,GET(x,0),0);
+  i=GET(x,0);
+  unsigned off=OFF(x,i,w), a=ADDR(x,ARG(x,0),off), v=LD(x,a,w,0);
+  unsigned hit=CMP(x,ne?AIR_CC_NE:AIR_CC_EQ,v,ARG(x,1));
+  seal(x,AIR_JNZ,hit,2);
+  SET(x,0,BIN(x,AIR_ADD,GET(x,0),IMM(x,1)));
+  seal(x,AIR_JMP,0,1);
+  assert(air_valid(&x->f));
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 static void differential_rotated_fill(Fx *x, unsigned width, uint64_t n,
                                       unsigned value, unsigned dstoff) {
@@ -300,6 +337,33 @@ static void differential_rotated_fill(Fx *x, unsigned width, uint64_t n,
   air_machine_code_dispose(&vec); air_machine_code_dispose(&scalar);
 }
 #endif
+
+static void differential_mask(Fx *x, unsigned w, uint64_t n, uint64_t key,
+                              unsigned offset, uint64_t plant, int uniform,
+                              int expect_vec) {
+  AirMachineCode vec={0}, scalar={0};
+  x->f.loop_vectorize=0; x->f.use_cfg_analysis=0;
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x->f,&scalar));
+  x->f.loop_vectorize=1; x->f.use_cfg_analysis=1;
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x->f,&vec));
+  if (expect_vec) assert(widened(x,&(AirFunction){0}));
+  void *v=exec_code(&vec), *s=exec_code(&scalar);
+  uint8_t in[GBUF], want[GBUF], got[GBUF];
+  uint64_t seed=7;
+  for (unsigned i=0;i<GBUF;i++) { seed=seed*UINT64_C(6364136223846793005)+1; in[i]=(uint8_t)(seed>>56); }
+  if (uniform) {
+    for (uint64_t j=0;j<n;j++) memcpy(in+offset+j*w,&key,w);
+  } else if (plant<n) {
+    memcpy(in+offset+plant*w,&key,w);
+  }
+  memcpy(want,in,GBUF); memcpy(got,in,GBUF);
+  CallMix cs=(CallMix)s, cv=(CallMix)v;
+  uint64_t rs=cs(want+offset,key,n,0,0), rv=cv(got+offset,key,n,0,0);
+  assert(rs==rv && !memcmp(want,got,GBUF));
+  assert(!munmap(v,vec.size) && !munmap(s,scalar.size));
+  air_machine_code_dispose(&vec); air_machine_code_dispose(&scalar);
+  (void)w;
+}
 
 static void negative_cases(void) {
   Fx x;
@@ -365,6 +429,12 @@ int main(void) {
   /* The main suite always exercises the SSE2 fallback. */
   air_cpu_features_override(AIR_CPU_SSE2);
   negative_cases();
+  build_any_all(&x,4,1,0); assert(widened(&x,&(AirFunction){0}));
+  build_any_all(&x,4,0,0); assert(widened(&x,&(AirFunction){0}));
+  build_any_all(&x,4,1,1); assert(widened(&x,&(AirFunction){0}));
+  build_search(&x,4,0); assert(widened(&x,&(AirFunction){0}));
+  build_search(&x,4,1); assert(widened(&x,&(AirFunction){0}));
+  build_any_all(&x,8,1,0); assert(!widened(&x,&(AirFunction){0})); /* no eq64 */
   build_rotated_fill(&x,4);
   assert(widened(&x,&(AirFunction){0}));
   {
@@ -373,6 +443,24 @@ int main(void) {
     air_machine_code_dispose(&code);
   }
 #if defined(__linux__) && defined(__x86_64__)
+  for (unsigned w=1;w<=4;w*=2) {
+    for (int any=0;any<2;any++)
+      for (int ne=0;ne<2;ne++) {
+        build_any_all(&x,w,any,ne);
+        for (uint64_t n=0;n<=40;n++) {
+          differential_mask(&x,w,n,0x41,0,UINT64_MAX,1,1);
+          differential_mask(&x,w,n,0x41,0,n/2,0,1);
+        }
+      }
+    build_search(&x,w,0);
+    for (uint64_t n=0;n<=40;n++) {
+      differential_mask(&x,w,n,0x41,0,UINT64_MAX,0,1);
+      differential_mask(&x,w,n,0x41,0,n?n-1:0,0,1);
+      differential_mask(&x,w,n,0x41,0,n/2,0,1);
+    }
+    build_search(&x,w,1);
+    for (uint64_t n=0;n<=40;n++) differential_mask(&x,w,n,0x41,0,n/3,0,1);
+  }
   for (unsigned w=4;w<=8;w*=2) {
     build_rotated_fill(&x,w);
     for (uint64_t n=0;n<=40;n++) differential_rotated_fill(&x,w,n,0x5a,0);
@@ -473,6 +561,15 @@ int main(void) {
     air_machine_code_dispose(&code);
     build_map(&x,8,AIR_ADD,0,0);
     assert(!air_vectorize_counted_loop(&x.f,&(AirFunction){0},AIR_TARGET_AARCH64));
+    /* Wasm reports SIMD128 as a target contract, never from host probing. */
+    build_fill(&x,4,0,0x5a);
+    air_cpu_features_override(0);
+    AirFunction ww={0};
+    assert(air_vectorize_counted_loop(&x.f,&ww,AIR_TARGET_WASM64));
+    free(ww.v); free(ww.block);
+    AirMachineCode wcode={0};
+    assert(air_compile_copy(AIR_TARGET_WASM64,&x.f,&wcode));
+    air_machine_code_dispose(&wcode);
   }
   /* Constant trip counts go through the static cost model. */
   build_map(&x,4,AIR_XOR,0,0); set_limit_imm(&x,8);

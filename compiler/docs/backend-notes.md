@@ -54,7 +54,9 @@ widening above to counted loops over contiguous memory whose addresses are
 
 * map: `a[i] = b[i] OP c[i]`, `a[i] = b[i] OP k`, or `a[i] = b[i]`;
 * fill: `a[i] = k`;
-* reduce: `acc = acc OP a[i]` for xor, 64-bit sum, and min/max.
+* reduce: `acc = acc OP a[i]` for xor, 64-bit sum, and min/max;
+* mask: `acc |= / &= (a[i] EQ/NE k)` any/all, and early-exit search for the
+  first matching element (the index is handed back to the scalar header).
 
 The loop must be natural with one preheader, `i` initialized to zero and
 incremented by one, and a loop-invariant limit. Both the canonical while shape
@@ -74,6 +76,12 @@ native to the vector op, so no alignment prologue is needed.
 Bitwise shapes use `AIR_V128_BIN_MEM` and stay target independent (x64 SSE2,
 AArch64 NEON). Lane add/sub and min/max use `AIR_V128_LANE_MEM`, lowered to
 SSE2 on x86-64.
+
+Mask shapes use `AIR_X64_V128_CMP` (`pcmpeqb/pcmpeqw/pcmpeqd`) followed by
+`AIR_X64_V128_MOVEMASK` (`pmovmskb`); the early-exit search uses `tzcnt` on the
+mask to hand the exact first index to the unchanged scalar loop. Wasm V128 is
+part of the backend contract, so `air_cv_target_features()` reports
+`AIR_CPU_SIMD128` for Wasm targets without probing the host.
 
 Chunk width is selected from `air_cpu_features()` (`air/cpu.h`, cached once):
 x86-64 probes CPUID leaf 1 for SSE2/OSXSAVE/AVX and leaf 7 for AVX2/BMI/
