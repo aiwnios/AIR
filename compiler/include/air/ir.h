@@ -336,7 +336,10 @@ enum {
   AIR_X64_OPT_CMOV_COST = 256u,
   /* Promote private block-local frame slots to SSA values inside their
    * block. Zero keeps every local as ordinary frame memory. */
-  AIR_X64_OPT_LOCAL_SLOTS = 512u
+  AIR_X64_OPT_LOCAL_SLOTS = 512u,
+  /* Emit one out-of-line function epilogue shared by all ordinary returns
+   * instead of repeating the callee-save pops in every return block. */
+  AIR_X64_OPT_SHARED_EPILOGUE = 1024u
 };
 typedef struct {
   unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;
@@ -388,7 +391,7 @@ typedef struct AirFunction {
   uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
   uint8_t loop_vectorize; /* Opt-in counted-loop vectorization (block_vectorize_counted.h). */
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
-  uint8_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
+  uint16_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
   uint8_t native_schedule_full; /* AOT only: full native scheduler without e-graph. */
   AirX64OptStats *x64_opt_stats; /* Optional borrowed pre-scheduler statistics. */
   /* Optional x64 encoder-native DWARF state stream. A negative register

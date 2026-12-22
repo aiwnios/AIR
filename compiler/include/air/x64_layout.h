@@ -2934,6 +2934,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
 
   int cmp_copy_pins_ok = -1;
   /* ---- Blocks ---- */
+  /* First ordinary return emits the epilogue; later ones jump to it. */
+  unsigned shared_epilogue = UINT32_MAX;
   for (unsigned pos = 0; pos < f->nb; pos++) {
     unsigned k = pgo_order ? pgo_order[pos] : pos;
     unsigned next_k = pgo_order ? (pos + 1 < f->nb ? pgo_order[pos + 1] : UINT32_MAX)
@@ -4610,7 +4612,15 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned gr = x64_read_gpr(s, f, a, L, b->result, ret_g);
           x64_mov(s, ret_g, gr);
         }
-        x64_emit_epilogue(s, f, L);
+        if ((f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) &&
+            !L->leaf_noframe && shared_epilogue != UINT32_MAX) {
+          unsigned site = x64_jmp_rel32(s);
+          x64_patch_rel32(s, site, (int32_t)(shared_epilogue - (site + 4)));
+        } else {
+          if ((f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) && !L->leaf_noframe)
+            shared_epilogue = s->len;
+          x64_emit_epilogue(s, f, L);
+        }
       }
     } else if (b->exit == AIR_JMP) {
       if (pgo_order) {
