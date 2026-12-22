@@ -21,6 +21,8 @@ function leaf(name, source) {
 try {
   const mainPath = join(work, 'caller.wasm');
   execFileSync(encoder, [mainPath]);
+  assert(readFileSync(mainPath).length > 0,
+         `encoder wrote no module: ${encoder} ${mainPath}`);
   // The caller uses memory64 but has a normal table32 import.
   // Older engines without memory64 coverage are optional on this build.
   const memory64 = Uint8Array.of(0,97,115,109,1,0,0,0,5,3,1,4,0);
