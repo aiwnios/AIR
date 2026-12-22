@@ -411,8 +411,11 @@ static void negative_cases(void) {
   /* Sum of 32-bit elements is not exact modulo 2^64. */
   build_reduce(&x,4,0,1);
   assert(!air_vectorize_counted_loop(&x.f,&w,AIR_TARGET_X64_SYSV));
-  /* 32-bit min has no SSE2 lowering in this first bounded version. */
+  /* 32-bit signed min/max are supported; 64-bit lanes are not yet. */
   build_reduce(&x,4,1,2);
+  assert(air_vectorize_counted_loop(&x.f,&w,AIR_TARGET_X64_SYSV));
+  free(w.v); free(w.block); w=(AirFunction){0};
+  build_reduce(&x,8,1,2);
   assert(!air_vectorize_counted_loop(&x.f,&w,AIR_TARGET_X64_SYSV));
   /* Signed byte min is unsupported; unsigned byte min is supported. */
   build_reduce(&x,1,1,2);
@@ -490,7 +493,7 @@ int main(void) {
     build_reduce(&x,w,0,2);
     assert(widened(&x,&(AirFunction){0}) == (w==1));
     build_reduce(&x,w,1,2);
-    assert(widened(&x,&(AirFunction){0}) == (w==2));
+    assert(widened(&x,&(AirFunction){0}) == (w==2||w==4));
   }
   build_reduce(&x,8,0,1);
   assert(widened(&x,&(AirFunction){0}));
@@ -533,6 +536,10 @@ int main(void) {
   for (uint64_t n=0;n<=64;n+=7) differential(&x,1,n,0,64,128,0,n>=32);
   build_reduce(&x,2,1,2);
   for (uint64_t n=0;n<=64;n+=7) differential(&x,2,n,0,64,128,0,n>=16);
+  build_reduce(&x,4,1,2);
+  for (uint64_t n=0;n<=64;n+=7) differential(&x,4,n,0,64,128,0,n>=8);
+  build_reduce(&x,4,1,3);
+  for (uint64_t n=0;n<=64;n+=7) differential(&x,4,n,0,64,128,0,n>=8);
   build_reduce(&x,8,0,1);
   for (uint64_t n=0;n<=64;n+=7) differential(&x,8,n,0,64,128,0,n>=4);
   build_map(&x,4,AIR_XOR,1,0);
@@ -588,6 +595,8 @@ int main(void) {
     build_fill(&x,4,0,0x5a); differential(&x,4,64,0,64,128,0,1);
     build_map(&x,4,AIR_XOR,0,0); differential(&x,4,64,0,256,512,0,1);
     build_reduce(&x,8,0,1); differential(&x,8,64,0,64,128,0,1);
+    build_reduce(&x,4,1,2); differential(&x,4,64,0,64,128,0,1);
+    build_reduce(&x,4,1,3); differential(&x,4,64,0,64,128,0,1);
   }
 #endif
   air_cpu_features_override(real);

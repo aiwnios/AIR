@@ -861,6 +861,24 @@ static inline void x64_ymm_op(X64Stream *s, unsigned dst, unsigned src1,
   x64_put(s, (uint8_t)(0xc0u | ((dst & 7u) << 3) | (src2 & 7u)), 1);
 }
 
+/* Memory form: dst = src1 OP [base]. */
+static inline void x64_ymm_op_mem(X64Stream *s, unsigned dst, unsigned src1,
+                                unsigned base, unsigned pp, unsigned opcode) {
+  x64_vex256(s, dst, src1, base, pp);
+  x64_put(s, (uint8_t)opcode, 1);
+  x64_mem_disp(s, dst, base, 0);
+}
+
+/* Legacy SSE memory form: xmm = xmm OP [base]. */
+static inline void x64_pd_op_mem(X64Stream *s, unsigned opcode, unsigned xmm,
+                               unsigned base, int32_t disp) {
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, xmm, 0, base);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, (uint8_t)opcode, 1);
+  x64_mem_disp(s, xmm, base, disp);
+}
+
 static inline void x64_copy_run(X64Stream *s, unsigned dst, unsigned src,
                                 unsigned tmp, unsigned xmm, size_t size, int backward,int use_sse) {
   int32_t off = backward ? (int32_t)size : 0;

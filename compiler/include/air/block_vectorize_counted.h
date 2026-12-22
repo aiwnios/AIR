@@ -587,7 +587,7 @@ static int air_cv_lane_supported(AirTarget target, const AirCvPlan *p) {
     case AIR_LANE_MIN_U: case AIR_LANE_MAX_U:
       return p->width == 1;
     case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:
-      return p->width == 2;
+      return p->width == 2 || p->width == 4;
     default:
       return 0;
     }
@@ -601,7 +601,7 @@ static int air_cv_lane_supported(AirTarget target, const AirCvPlan *p) {
   case AIR_LANE_MIN_U: case AIR_LANE_MAX_U:
     return p->width == 1;
   case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:
-    return p->width == 2;
+    return p->width == 2 || p->width == 4;
   default:
     return 0;
   }
@@ -1086,8 +1086,7 @@ static inline int air_vectorize_counted_loop_features(const AirFunction *f,
                                                       AirFunction *w,
                                                       AirTarget target,
                                                       unsigned features) {
-  if (!f || !w || !f->loop_vectorize || !f->is_aot)
-    return 0;
+  if (!f || !w || !f->loop_vectorize) return 0;
   if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64 &&
       target != AIR_TARGET_AARCH64 && target != AIR_TARGET_WASM32 &&
       target != AIR_TARGET_WASM64) return 0;

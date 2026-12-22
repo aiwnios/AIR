@@ -3927,8 +3927,29 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         case AIR_LANE_MIN_U: if(v->imm==1) x64_pd_op(s,0xda,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1; break;
         case AIR_LANE_MAX_U: if(v->imm==1) x64_pd_op(s,0xde,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1; break;
-        case AIR_LANE_MIN_S: if(v->imm==2) x64_pd_op(s,0xea,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1; break;
-        case AIR_LANE_MAX_S: if(v->imm==2) x64_pd_op(s,0xee,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1; break;
+        case AIR_LANE_MIN_S:
+          if(v->imm==2) x64_pd_op(s,0xea,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==4) {
+            /* min = (a>b) ? b : a, with only two XMM scratch registers. */
+            x64_pd_op(s,0x66,x64_xmm_tmp0,x64_xmm_tmp1);      /* mask=a>b */
+            x64_pd_op_mem(s,0xdb,x64_xmm_tmp0,rhs,0);         /* mask&b */
+            x64_movdqu_ldst(s,x64_xmm_tmp1,lhs,0,0);
+            x64_pd_op_mem(s,0x66,x64_xmm_tmp1,rhs,0);         /* mask=a>b */
+            x64_pd_op_mem(s,0xdf,x64_xmm_tmp1,lhs,0);         /* ~mask&a */
+            x64_pd_op(s,0xeb,x64_xmm_tmp0,x64_xmm_tmp1);
+          } else s->failed=1;
+          break;
+        case AIR_LANE_MAX_S:
+          if(v->imm==2) x64_pd_op(s,0xee,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==4) {
+            x64_pd_op(s,0x66,x64_xmm_tmp0,x64_xmm_tmp1);
+            x64_pd_op_mem(s,0xdf,x64_xmm_tmp0,rhs,0);         /* ~mask&b */
+            x64_movdqu_ldst(s,x64_xmm_tmp1,lhs,0,0);
+            x64_pd_op_mem(s,0x66,x64_xmm_tmp1,rhs,0);
+            x64_pd_op_mem(s,0xdb,x64_xmm_tmp1,lhs,0);
+            x64_pd_op(s,0xeb,x64_xmm_tmp0,x64_xmm_tmp1);
+          } else s->failed=1;
+          break;
         default: s->failed=1; break;
         }
         if(s->failed) break;
@@ -3960,8 +3981,28 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         case AIR_LANE_MIN_U: if(v->imm==1) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xda); else s->failed=1; break;
         case AIR_LANE_MAX_U: if(v->imm==1) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xde); else s->failed=1; break;
-        case AIR_LANE_MIN_S: if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xea); else s->failed=1; break;
-        case AIR_LANE_MAX_S: if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xee); else s->failed=1; break;
+        case AIR_LANE_MIN_S:
+          if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xea);
+          else if(v->imm==4) {
+            x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x66);
+            x64_ymm_op_mem(s,x64_xmm_tmp0,x64_xmm_tmp0,rhs,1,0xdb);
+            x64_ymm_load(s,x64_xmm_tmp1,lhs,0);
+            x64_ymm_op_mem(s,x64_xmm_tmp1,x64_xmm_tmp1,rhs,1,0x66);
+            x64_ymm_op_mem(s,x64_xmm_tmp1,x64_xmm_tmp1,lhs,1,0xdf);
+            x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xeb);
+          } else s->failed=1;
+          break;
+        case AIR_LANE_MAX_S:
+          if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xee);
+          else if(v->imm==4) {
+            x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x66);
+            x64_ymm_op_mem(s,x64_xmm_tmp0,x64_xmm_tmp0,rhs,1,0xdf);
+            x64_ymm_load(s,x64_xmm_tmp1,lhs,0);
+            x64_ymm_op_mem(s,x64_xmm_tmp1,x64_xmm_tmp1,rhs,1,0x66);
+            x64_ymm_op_mem(s,x64_xmm_tmp1,x64_xmm_tmp1,lhs,1,0xdb);
+            x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xeb);
+          } else s->failed=1;
+          break;
         default: s->failed=1; break;
         }
         if(s->failed) break;
