@@ -156,8 +156,7 @@ static int num(const char *s,uint64_t *v){
   else *v=strtoull(s,&end,0);
   return *end==0&&!errno;
 }
-static int named(const char *p,const char *prefix,int min,int max) {
-  unsigned n=0; size_t k=strlen(prefix);
+static int named(const char *p,const char *prefix,int min,int max) {  unsigned n=0; size_t k=strlen(prefix);
   if(strncmp(p,prefix,k)||!isdigit((unsigned char)p[k]))return -1;
   p+=k;
   if(*p=='0'&&p[1])return -1;
@@ -181,6 +180,13 @@ static int reg(const char *s, int *width){
     for(int w=0;w<4;w++){rn[i]="bwd"[w]; if(!strcmp(rn,s)){*width=1<<w;return n;}}
   }return -1;
 }
+/* GNU suffix spellings are case-insensitive; the symbol before them is not. */
+static int at_suffix(const char *p, const char *s) {
+  for (; *s; s++, p++)
+    if (!*p || tolower((unsigned char)*p) != tolower((unsigned char)*s))
+      return 0;
+  return 1;
+}
 static int symbol(char *s,Operand *o){
   o->val=0; /* A preceding numeric-literal probe may have consumed the numeric label prefix. */
   int numeric=isdigit((unsigned char)*s);
@@ -192,7 +198,7 @@ static int symbol(char *s,Operand *o){
   while(isalnum((unsigned char)*p)||*p=='.'||*p=='_'||*p=='$')++p;
   size_t len=(size_t)(p-s); if(len>=sizeof o->sym)return 0;
   memcpy(o->sym,s,len);o->sym[len]=0;
-  if(!strncmp(p,"@PLT",4)){o->plt=1;p+=4;}
+  if(at_suffix(p,"@PLT")){o->plt=1;p+=4;}
   if(*p && ((*p!='+'&&*p!='-')||!num(p,&o->val)))return 0;
   return (int64_t)o->val>=INT32_MIN&&(int64_t)o->val<=INT32_MAX;
 }
