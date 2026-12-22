@@ -193,6 +193,9 @@ typedef struct {
   uint32_t cap;
   uint32_t total_counters; /* Index high-water mark, including holes. */
   uint32_t max_counters; /* 0 = UINT32_MAX. */
+  /* Bound of the counter buffer currently bound to a session, if known.
+   * pgo_map_alloc() reserves nothing past it; 0 means no extra bound. */
+  uint32_t counter_limit;
   uint32_t pending_count;
   uint32_t lock;
   uint64_t build_id; /* Embedded in the AIRPGO02 trailer for training runs. */
