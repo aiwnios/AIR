@@ -99,6 +99,23 @@ splitting or global register allocation is needed.
      XOR/OR/AND plus a two-predecessor phi test, default-off, while every
      existing memory vector op keeps its current contract.
 
+## Measured payoff
+
+`AIR_X64_OPT_VECTOR_SSA` was measured on the loop-dense C fixture (120
+fill/map/sum functions) and the SQLite amalgamation. Both objects were
+byte-identical with the flag on and off (SQLite
+`cf12520cd0d116388e0224e71b74472163221f52f8d6aacc14d0c8dbf537c604`,
+loop fixture `f63f743a0c08c9544a5dee8f07ecfe119934cf9b355bb2b6907f3eab4f4742a1`),
+so runtime is unchanged (1.00x). Compile instructions were within A/A
+noise (SQLite ~5.31B, loop fixture ~572.6M in every configuration). The
+AIR microbenchmark also produced identical code sizes and vector times
+with the flag on and off.
+
+The pass does rewrite the crafted vector copy/phi tests, but counted-loop
+output keeps accumulators in frame scratch rather than copy chains, so the
+real workloads never trigger it. Keep it off by default; the measured
+numbers do not justify extending the value class to 256-bit.
+
 ## Tests
 
 `tests/test_air_vector_ssa.c` covers cross-block forwarding of a copied home,

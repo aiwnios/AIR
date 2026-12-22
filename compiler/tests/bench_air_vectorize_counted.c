@@ -59,11 +59,12 @@ static void *exec_code(const AirMachineCode*c){
 }
 static double now(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+1e-9*t.tv_nsec;}
 
-static void bench(const char *name, const char *isa, Fx *x, unsigned w) {
+static void bench(const char *name, const char *isa, int ssa, Fx *x, unsigned w) {
   AirMachineCode vec={0},scalar={0};
-  x->f.loop_vectorize=0;x->f.use_cfg_analysis=0;
+  x->f.loop_vectorize=0;x->f.use_cfg_analysis=0;x->f.x64_opt_flags=0;
   assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x->f,&scalar));
   x->f.loop_vectorize=1;x->f.use_cfg_analysis=1;
+  x->f.x64_opt_flags=ssa?AIR_X64_OPT_VECTOR_SSA:0;
   assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x->f,&vec));
   void *pv=exec_code(&vec),*ps=exec_code(&scalar);
   void *d,*s,*q; assert(!posix_memalign(&d,64,8ull*N)&&!posix_memalign(&s,64,8ull*N)&&!posix_memalign(&q,64,8ull*N));
@@ -78,8 +79,8 @@ static void bench(const char *name, const char *isa, Fx *x, unsigned w) {
     t0=now(); for(unsigned r=0;r<REPS;r++)fv(d,s,q,N,0); t0=now()-t0;
     if(t0<tv)tv=t0;
   }
-  printf("%-5s %-10s width=%u n=%d: scalar %7.3f ms  vector %7.3f ms  %5.2fx\n",
-         isa,name,w,N,1e3*ts/REPS,1e3*tv/REPS,ts/tv);
+  printf("%-5s %-10s vssa=%d width=%u n=%d: scalar %7.3f ms  vector %7.3f ms  %5.2fx  code %zu\n",
+         isa,name,ssa,w,N,1e3*ts/REPS,1e3*tv/REPS,ts/tv,vec.size);
   free(d);free(s);free(q);
   assert(!munmap(pv,vec.size)&&!munmap(ps,scalar.size));
   air_machine_code_dispose(&vec);air_machine_code_dispose(&scalar);
@@ -94,9 +95,11 @@ int main(void) {
     air_cpu_features_override(avx2 ? (AIR_CPU_SSE2 | AIR_CPU_AVX | AIR_CPU_AVX2)
                                    : AIR_CPU_SSE2);
     const char *isa = avx2 ? "avx2" : "sse2";
-    build_fill(&x,4); bench("fill", isa, &x, 4);
-    build_map(&x,4);  bench("map-xor", isa, &x, 4);
-    build_sum(&x,8);  bench("sum", isa, &x, 8);
+    for (int ssa=0; ssa<2; ssa++) {
+      build_fill(&x,4); bench("fill", isa, ssa, &x, 4);
+      build_map(&x,4);  bench("map-xor", isa, ssa, &x, 4);
+      build_sum(&x,8);  bench("sum", isa, ssa, &x, 8);
+    }
   }
   air_cpu_features_override(real);
   return 0;

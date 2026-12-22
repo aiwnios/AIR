@@ -293,6 +293,7 @@ static const char *const frontend_flags[]={
     "--air-loop-vectorize","--no-air-loop-vectorize",
     "--air-frame-slp","--no-air-frame-slp",
     "--air-graph-regalloc","--no-air-graph-regalloc",
+    "--air-vector-ssa","--no-air-vector-ssa",
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
     "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
     "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-mno-sse2",

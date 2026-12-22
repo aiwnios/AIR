@@ -87,6 +87,7 @@ int main(int argc,char **argv) {
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
+  int vector_ssa=0; /* Opt-in V128 memory-home SSA. */
   int inline_small=-1;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
@@ -247,6 +248,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-frame-slp")) frame_slp=-1;
     else if(!strcmp(a,"--air-loop-vectorize")) loop_vectorize=1;
     else if(!strcmp(a,"--no-air-loop-vectorize")) loop_vectorize=0;
+    else if(!strcmp(a,"--air-vector-ssa")) vector_ssa=1;
+    else if(!strcmp(a,"--no-air-vector-ssa")) vector_ssa=0;
     else if(!strcmp(a,"--forward-local-stores"))cir_options.forward_local_stores=true;
     else if(!strcmp(a,"--prefer-c-fallthrough"))cir_options.prefer_c_fallthrough=true;
     else if(!strcmp(a,"--air-c-mem2reg"))cir_options.scalar_mem2reg=true;
@@ -710,6 +713,7 @@ int main(int argc,char **argv) {
     if(loop_vectorize>0&&!vector_eligible)
       fe_error((SrcLoc){0},"--air-loop-vectorize requires native source AIR without debug or LTO");
     cir_options.loop_vectorize=loop_vectorize!=0&&vector_eligible;
+    cir_options.vector_ssa=vector_ssa!=0;
   }
   if(emit_llvm_ir&&(dep||preprocess||syntax||
        dump_cir||debug||kernel||o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted||
