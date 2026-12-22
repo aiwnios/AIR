@@ -25,6 +25,11 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       return air_compile_fail(error,"special call return ABI requires x86-64 SysV",0);
   }
   if (!f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
+  for (unsigned i=0;i<f->nv;++i)
+    if (f->v[i].op==AIR_FMA &&
+        target!=AIR_TARGET_AARCH64 && target!=AIR_TARGET_RV64)
+      return air_compile_fail(error,"explicit IEEE FMA requires AArch64 or RV64GC native target",
+                              (unsigned)f->v[i].line);
   for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].x64_tls_gd &&
       (target!=AIR_TARGET_X64_SYSV || !relocs))
     return air_compile_fail(error,"ELF TLS access requires relocatable x86-64 SysV output",0);

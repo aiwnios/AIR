@@ -119,3 +119,7 @@ AIR_OPCODE(AIR_X64_PAUSE, x64_pause)
  * the write, so unaligned and exactly-overlapping addresses are allowed.
  * Returns dst. */
 AIR_OPCODE(AIR_V128_LANE_MEM, v128_lane_mem)
+
+/* Explicit, single-rounding IEEE a*b+c at F32/F64. This is a native IR
+ * operation, not a contraction hint and not an AIRBC opcode. */
+AIR_OPCODE(AIR_FMA, fma)

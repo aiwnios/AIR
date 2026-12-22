@@ -946,6 +946,18 @@ static unsigned lower(Fn *s,const CirInst *i) {
     unsigned *args=nargs>16?fe_alloc(nargs*sizeof *args):args_buf;
     CirType *types=nargs>16?fe_alloc(nargs*sizeof *types):types_buf;
     for(size_t n=0;n<nargs;n++){args[n]=get(s,cargs[n]);types[n]=ctypes?ctypes[n]:s->values[cargs[n]].type;}
+    if(i->call&&i->call->native_ieee_fma&&
+       (s->target==CIR_TARGET_AARCH64||s->target==CIR_TARGET_RV64)&&
+       i->sym&&!i->a&&!i->call_flags&&nargs==3&&
+       t.kind==CIR_FLOAT&&(t.bits==32||t.bits==64)&&
+       !strcmp(i->sym,t.bits==32?"fmaf":"fma")&&
+       types[0].kind==CIR_FLOAT&&types[0].bits==t.bits&&
+       types[1].kind==CIR_FLOAT&&types[1].bits==t.bits&&
+       types[2].kind==CIR_FLOAT&&types[2].bits==t.bits) {
+      unsigned fused=put(s,AIR_FMA,word(s,t),args[0],args[1],0,0);
+      s->f.v[fused].c=args[2];
+      return fused;
+    }
     unsigned out;
     if(cir_ms_abi(i)){
       if(s->target!=CIR_TARGET_X86_64)

@@ -90,6 +90,7 @@ typedef struct {
   CirId *args;         /* call argument IDs, source order; a = callee for indirect calls */
   CirType *arg_types;  /* source argument types; aggregate IDs carry addresses */
   unsigned nargs, nfixed; /* source-language fixed prefix for a variadic call */
+  bool native_ieee_fma; /* transient opt-in; serialized as the original libm call */
 } CirCall;
 
 /* Keep CirInst within one 64-byte cacheline (align 8, no long double padding):

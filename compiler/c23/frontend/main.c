@@ -150,6 +150,8 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"--assembler-source-lines")) asm_source_lines=true;
     else if (!strcmp(a,"-C")) o.keep_comments=true;
     else if (!strcmp(a,"-dM")) o.dump_macros=true;
+    else if (!strcmp(a,"-fno-math-errno")) o.no_math_errno=true;
+    else if (!strcmp(a,"-fmath-errno")) o.no_math_errno=false;
     else if (!strcmp(a,"-fasm")) o.asm_words=1;
     else if (!strcmp(a,"-fno-asm")) o.asm_words=-1;
     else if (!strcmp(a,"-fgnu89-inline")) o.gnu89_inline=1;

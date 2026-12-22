@@ -44,6 +44,7 @@ typedef struct {
   bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
   bool parse_target_pragmas, reject_fp_env_pragmas;
   bool llvm_ir; /* frontend mode, never a user preprocessor define */
+  bool no_math_errno; /* never implies permission to contract ordinary FP */
   bool posit_types; /* native C23 source types with a private by-value ABI */
   bool holyc; /* -std=holyc dialect mode; defaults to aiwnios-sysv on x86-64 */
   bool jit; /* --jit execution intent passed through driver/frontend */
@@ -234,6 +235,7 @@ struct Var {
   Stmt *body; Expr *initializer;
   unsigned char native_truth,truth_writes; /* uniform integer truth after a dominating write */
   bool truth_seen,truth_dominated;
+  bool ieee_fma_builtin; /* explicit primitive, only when errno is not required */
   bool native_immediate_alias; /* entry local used only as a proven asm immediate */
   const char *asm_name; /* optional linkage spelling, independent of C lookup */
   const char *register_name; /* GNU block-scope asm register, or canonical RSP spelling for V_GLOBAL_RSP */

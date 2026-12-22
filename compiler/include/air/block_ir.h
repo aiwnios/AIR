@@ -106,6 +106,7 @@ static inline int air_arity(AirOp op) {
   case AIR_WASM_AOT_YIELD:
     return 2;
   case AIR_SELECT:
+  case AIR_FMA:
   case AIR_MEMCHR:
   case AIR_V128_BIN_MEM:
   case AIR_V128_LANE_MEM:
@@ -127,6 +128,7 @@ static inline int air_arity(AirOp op) {
 */
 static inline int air_has_side_effect(AirOp op) {
   switch (op) {
+  case AIR_FMA: /* May update the floating-point environment. */
   case AIR_STACK_ALLOC:
   case AIR_SYSV_VA_START:
   case AIR_STACK_SAVE:
@@ -211,6 +213,9 @@ static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int a
   AirType b = arity >= 2 ? f->v[v->b].type : AIR_U64;
   AirType c = arity >= 3 ? f->v[v->c].type : AIR_U64;
   int single = v->type == AIR_F32;
+  if (v->op == AIR_FMA)
+    return air_is_float_type(v->type) && a == v->type && b == v->type &&
+           c == v->type && !v->aux && !v->imm;
   if (v->op == AIR_FCONVERT)
     return (a == AIR_F32 && v->type == AIR_F64) || (a == AIR_F64 && single);
   if ((v->op == AIR_VSET || v->op == AIR_VGET) &&

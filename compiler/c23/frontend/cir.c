@@ -99,6 +99,7 @@ CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types) {
   c->args = (CirId *)p;
   c->nargs = (unsigned)nargs;
   c->nfixed = (unsigned)nfixed;
+  c->native_ieee_fma = false;
   return c;
 }
 CirId cir_push(CirFn *f, CirId block, CirInst inst) {

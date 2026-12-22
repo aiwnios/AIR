@@ -282,7 +282,7 @@ static void gnu_profile(Options *o, const char *flag) {
 }
 static const char *const frontend_flags[]={
     "-dM","-C","-fasm","-fno-asm","-fgnu89-inline","-fno-gnu89-inline","-fshort-wchar","-fno-short-wchar","-fshort-enums","-fno-short-enums","-nostdinc","-ffreestanding","-fhosted",
-    "-fsignaling-nans","-fno-signaling-nans",
+    "-fsignaling-nans","-fno-signaling-nans","-fmath-errno","-fno-math-errno",
     "--air-c-private-copy-loop","--no-air-c-private-copy-loop",
     "--air-loop-idioms","--no-air-loop-idioms",
     "--air-loop-vectorize","--no-air-loop-vectorize",

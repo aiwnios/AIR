@@ -157,6 +157,7 @@ static MemKind classify_mem(const AirFunction *f, const AirValue *v) {
   case AIR_SMOD:
   case AIR_UMOD:
     return MEM_TRAP;
+  case AIR_FMA: /* Do not move round/status changes across calls or effects. */
   case AIR_CALL:
   case AIR_ATOMIC_RMW:
   case AIR_ATOMIC_CAS:

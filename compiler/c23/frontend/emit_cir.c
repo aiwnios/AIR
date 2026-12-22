@@ -324,6 +324,7 @@ static CV ccall(CL *c,const Expr *e){
   size_t n=0;
   if(lexical_owner){call->args[n]=cframe_for(c,lexical_owner,i.loc);call->arg_types[n++]=cir_type(c->ptr);}
   for(const Expr *p=e->b;p;p=p->next){call->args[n]=cexpr(c,p);call->arg_types[n++]=cir_type(p->type);}
+  if(call)call->native_ieee_fma=direct&&direct->ieee_fma_builtin&&!callback&&ft==direct->type;
   i.call=call;
   return ci(c,i);
 }

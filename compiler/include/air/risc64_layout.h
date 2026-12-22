@@ -1664,6 +1664,20 @@ static int risc_float_value(RiscLayout *l, unsigned id) {
     risc_fp_width(s, v->op, dst, a, b, single);
     break;
   }
+  case AIR_FMA: {
+    unsigned a = risc_float_operand(l, v->a, 28);
+    unsigned b = risc_float_operand(l, v->b, 29);
+    unsigned c = risc_float_operand(l, v->c, 30);
+    /* f/v28..30 are scratch, disjoint from the allocator's live bank.
+       AArch64 uses FPCR; RV64 uses the dynamic rounding field (111). */
+    if (s->rv)
+      risc_word(s, (c << 27) | (single ? 0u : (1u << 25)) |
+                   (b << 20) | (a << 15) | (7u << 12) | (dst << 7) | 0x43u);
+    else
+      risc_word(s, (single ? 0x1f000000u : 0x1f400000u) |
+                   (b << 16) | (c << 10) | (a << 5) | dst);
+    break;
+  }
   case AIR_FCONVERT:
     risc_fconvert(s,dst,risc_float_operand(l,v->a,28),single);
     break;

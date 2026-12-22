@@ -978,6 +978,16 @@ if(AIR_BUILD_TESTS)
               $<TARGET_FILE:air_target_rule_qemu_gen>
               ${CMAKE_CURRENT_BINARY_DIR}/target-qemu)
     set_tests_properties(air_target_rules_qemu PROPERTIES SKIP_RETURN_CODE 77)
+    if(TARGET airc AND Python3_Interpreter_FOUND)
+      set(AIR_RISC_FMA_AIRCC_ARG)
+      if(TARGET aircc)
+        set(AIR_RISC_FMA_AIRCC_ARG $<TARGET_FILE:aircc>)
+      endif()
+      add_test(NAME air_risc_fma
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_risc_fma.py
+                $<TARGET_FILE:airc> ${AIR_RISC_FMA_AIRCC_ARG})
+      set_tests_properties(air_risc_fma PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
   endif()
   add_executable(test_air_cfg_optin tests/test_air_cfg_optin.c)
   target_link_libraries(test_air_cfg_optin PRIVATE AIR::air)
