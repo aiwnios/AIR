@@ -2800,6 +2800,40 @@ static void check_shl_sub_factor(AirType ty, int shared) {
   assert(f.v[diff->b].op==AIR_ARG && f.v[diff->b].imm==1);
 }
 
+static void check_shared_difference(AirType ty, AirOp op, int flip, int distinct) {
+  /* Loads remain distinct SSA identities even at the same address.
+   * Neither can disappear merely because their result is cancelled. */
+  unsigned share = distinct ? 2 : 1;
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_LOAD,.type=ty,.a=0,.aux=(ty==AIR_U64?8:4)|AIR_MEM_VOLATILE,.line=320},
+    {.op=AIR_LOAD,.type=ty,.a=0,.aux=(ty==AIR_U64?8:4)|AIR_MEM_VOLATILE,.line=321},
+    {.op=AIR_ARG,.type=ty,.imm=1},
+    {.op=AIR_ARG,.type=ty,.imm=2},
+    {.op=op,.type=ty,.a=flip&1?3:1,.b=flip&1?1:3},
+    {.op=op,.type=ty,.a=flip&2?4:share,.b=flip&2?share:4},
+    {.op=AIR_SUB,.type=ty,.a=5,.b=6,.line=324}
+  };
+  AirBlock b; uint8_t pf[3]={0}; AirFunction f;
+  unsigned r=run_egraph(v,8,&b,3,pf,&f,7);
+  unsigned loads=0, seen=0;
+  for (unsigned i=0;i<f.nv;i++) if (f.v[i].op==AIR_LOAD) {
+    assert(f.v[i].aux&AIR_MEM_VOLATILE);
+    assert(f.v[i].line==320 || f.v[i].line==321);
+    seen |= 1u << (f.v[i].line-320);
+    loads++;
+  }
+  assert(loads==2 && seen==3);
+  assert(f.v[r].op==AIR_SUB && f.v[r].line==324 && f.v[r].type==ty);
+  AirValue *lhs=&f.v[f.v[r].a], *rhs=&f.v[f.v[r].b];
+  if (distinct || (op==AIR_SUB && flip)) {
+    assert(lhs->op==op && rhs->op==op);
+  } else {
+    assert(lhs->op==AIR_ARG && lhs->imm==(op==AIR_ADD?1:2));
+    assert(rhs->op==AIR_ARG && rhs->imm==(op==AIR_ADD?2:1));
+  }
+}
+
 static void check_arith_identities(void) {
   check_add_self_shift(AIR_U64,0);  check_add_self_shift(AIR_U32,0);
   check_add_self_shift(AIR_U64,1);
@@ -2831,6 +2865,16 @@ static void check_arith_identities(void) {
   check_shl_sub_factor(AIR_U64,1);
   check_shl_sub_factor(AIR_U32,1);
   check_shl_sub_factor(AIR_U64,0);
+  for (int flip=0;flip<4;flip++) {
+    check_shared_difference(AIR_U64,AIR_ADD,flip,0);
+    check_shared_difference(AIR_U32,AIR_ADD,flip,0);
+  }
+  check_shared_difference(AIR_U64,AIR_ADD,0,1);
+  check_shared_difference(AIR_U64,AIR_SUB,0,0);
+  check_shared_difference(AIR_U32,AIR_SUB,0,0);
+  check_shared_difference(AIR_U64,AIR_SUB,0,1);
+  check_shared_difference(AIR_U64,AIR_SUB,3,0);
+
 }
 
 /* One truth-valued word and its logical inverse: AND annihilates while OR

@@ -16,25 +16,25 @@ and [the verification guide](airrules-verification.md).
 
 ### 1.1 One source, five families
 
-The production catalog in `optimizer.airrule` currently holds **176 rules**:
-**137 `expr|`**, **21 `target|`** and **18 `cfg|`**. Two further catalogs are
+The production catalog in `optimizer.airrule` currently holds **178 rules**:
+**139 `expr|`**, **21 `target|`** and **18 `cfg|`**. Two further catalogs are
 inspection-only drafts: the memory rules and the register packets. `--coverage`
-reports all 176 production rules as live, with no dead rules, unused proofs or
+reports all 178 production rules as live, with no dead rules, unused proofs or
 unused constructors. Every generated expression section now has an include
 site: the block-local pass and the e-graph both consume the fragments. The
-differential harness covers 114 entries (105 positive shapes and 9 near
+differential harness covers 122 entries (110 positive shapes and 12 near
 misses); every positive shape fires in at least one pass and every near miss
 is rejected.
 
 | Family | Source | Rules | What it decides | Runtime consumer | Generated output |
 |---|---|---|---|---|---|
-| Expression (`expr\|`) | `optimizer.airrule` | 137 | Scalar integer identities, constant folding, mask motion, extensions, min/max, arithmetic reassociation | Pre-RA e-graph (`src/sched.c`), block-local combine (`include/air/local_combine.h`), RHS/identity dispatch (`src/rules/integer_identity.h`, `src/rules/integer_rhs.h`) | `rewrite_expr.inc`, `rewrite_stats.h` |
+| Expression (`expr\|`) | `optimizer.airrule` | 139 | Scalar integer identities, constant folding, mask motion, extensions, min/max, arithmetic reassociation | Pre-RA e-graph (`src/sched.c`), block-local combine (`include/air/local_combine.h`), RHS/identity dispatch (`src/rules/integer_identity.h`, `src/rules/integer_rhs.h`) | `rewrite_expr.inc`, `rewrite_stats.h` |
 | Target (`target\|`) | `optimizer.airrule` | 21 | Legal instruction folding, immediate domains, addressing decisions | `x64_layout.h`, `risc64_layout.h`, `s390x_layout.h`, `src/e2k.c` | `rewrite_target.h` |
 | Control flow (`cfg\|`) | `optimizer.airrule` | 18 | Jump threading, loop tests, PHI joins, edge splits, CIR byte-copy/fill/popcount/terminal-return adapters | `include/air/block_ir.h`, `cfg_*.h`, C23 and HolyC frontends | `rewrite_cfg.h`, `rewrite_cfg_optin.h`, `rewrite_cir_copy.h`, `rewrite_cir_return.h`, `rewrite_cir_popcount.h` |
 | Memory (`mem`, draft) | `src/rules/drafts/private-frame-*.airrule` | 3 | Private frame overwrite elision, load reuse, store forwarding | Inspection only; no runtime proof or edit | None |
 | Register (`reg`, draft) | `src/rules/drafts/x64-register*.airrule` | 3 packets | Native x64 divide, legacy CL shift, signed quotient machine operands | Validation input for native quotient roles | `rewrite_x64_div_roles.h` (quotient packets) |
 
-Across the production catalog there are **170 distinct match constructors**
+Across the production catalog there are **172 distinct match constructors**
 and **87 distinct rewrite constructors**. The target family has one sealed C
 template per rule; the backend keeps availability and profitability hooks.
 
@@ -52,7 +52,8 @@ and_complement_xor_pair, and_contains_operand, bit_select_mask_pair,
 bitfield_extract_pair, boolean_extension, boolean_one_predicate,
 boolean_xor_mask, combined_shift_amount, compact_mask_difference,
 compact_mask_union, compact_shifted_mask, compact_truth_shifted_mask,
-compact_xor_compare, complement_pair, complement_zero_compare, covers_word,
+compact_xor_compare, common_addend_residuals, common_minuend_residuals,
+complement_pair, complement_zero_compare, covers_word,
 decomposition_redundant, demorgan_pair, difference_immediates,
 double_negated_pair, double_unary_self, icmp_extension_sources,
 logical_inverse_pair, mask_one_nonzero_predicate, matching_extension_pair,

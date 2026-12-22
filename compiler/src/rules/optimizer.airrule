@@ -95,6 +95,20 @@ rule cancel_sub_self_sub
   rewrite expr| keep_lhs(width, offset)
 end
 
+# (x+y) - (x+z) -> y-z, in the wrapping word and for any ADD order.
+rule cancel_shared_addend
+  match expr| sub_sums_common(width:int_type, lhs:value, rhs:value)
+  require common_addend_residuals(width, lhs, rhs) as (first, second)
+  rewrite expr| subtract_operands(width, first, second)
+end
+
+# (x-y) - (x-z) -> z-y; the ordered proof returns z before y.
+rule cancel_shared_minuend
+  match expr| sub_diffs_common(width:int_type, lhs:value, rhs:value)
+  require common_minuend_residuals(width, lhs, rhs) as (first, second)
+  rewrite expr| subtract_operands(width, first, second)
+end
+
 # x + (-y) -> x - y, with the NEG on either side.
 rule add_neg_to_sub
   match expr| add_neg(width:int_type, lhs:value, rhs:value)
