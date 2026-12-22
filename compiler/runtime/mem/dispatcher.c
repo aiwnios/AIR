@@ -49,6 +49,7 @@ void *air_memmove(void *d, const void *s, size_t n) {
   if (dst == src || !n) return d;
   if ((uintptr_t)dst < (uintptr_t)src || (uintptr_t)dst >= (uintptr_t)src + n)
     return air_memcpy(d, s, n);
+  if (air_cosmo_available()) return air_cosmo_memmove(d, s, n);
   air_copy_backward(dst, src, n);
   return d;
 }

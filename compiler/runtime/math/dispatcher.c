@@ -45,3 +45,8 @@ double air_u64_to_f64(uint64_t x) {
   if (SSE2_OK) return air_sse2_u64_to_f64(x);
   return air_scalar_u64_to_f64(x);
 }
+void air_sqrt_array(double *dst, const double *src, size_t n) {
+  if (AVX2_OK) { air_sqrt_array_avx2(dst, src, n); return; }
+  if (SSE2_OK) { air_sqrt_array_sse2(dst, src, n); return; }
+  air_sqrt_array_scalar(dst, src, n);
+}

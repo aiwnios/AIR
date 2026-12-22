@@ -60,3 +60,7 @@ uint64_t air_scalar_f64_to_u64(double x) {
 
 double air_scalar_i64_to_f64(int64_t x) { return (double)x; }
 double air_scalar_u64_to_f64(uint64_t x) { return (double)x; }
+
+void air_sqrt_array_scalar(double *dst, const double *src, size_t n) {
+  for (size_t i = 0; i < n; ++i) dst[i] = air_scalar_sqrt(src[i]);
+}

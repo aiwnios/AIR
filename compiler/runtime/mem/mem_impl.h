@@ -32,6 +32,11 @@ size_t air_strlen_avx2(const char *s);
 void *air_memchr_avx2(const void *s, int c, size_t n);
 int air_memcmp_avx2(const void *a, const void *b, size_t n);
 
+/* Cosmopolitan-derived SWAR path (ISC, see scalar/cosmo). */
+void *air_cosmo_memmove(void *dst, const void *src, size_t n);
+void *air_cosmo_memcpy(void *dst, const void *src, size_t n);
+int air_cosmo_available(void);
+
 /* Public dispatcher API. */
 void *air_memcpy(void *dst, const void *src, size_t n);
 void *air_memmove(void *dst, const void *src, size_t n);

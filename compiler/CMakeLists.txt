@@ -56,6 +56,7 @@ add_library(air_freestanding_mem STATIC
   runtime/mem/scalar/strcmp.c
   runtime/mem/scalar/strncmp.c
   runtime/mem/scalar/memchr.c
+  runtime/mem/scalar/cosmo/memmove.c
   runtime/mem/_sse2/memcpy.s
   runtime/mem/_sse2/memset.s
   runtime/mem/_sse2/available.c
@@ -82,6 +83,13 @@ target_link_libraries(air_freestanding_math PUBLIC AIR::headers)
 if(UNIX)
   target_link_libraries(air_freestanding_math PUBLIC m)
 endif()
+
+# Crypto: portable AES/SHA-256/CRC32C plus x86 hardware paths.
+add_library(air_freestanding_crypto STATIC
+  runtime/crypto/dispatcher.c
+  runtime/crypto/scalar/crypto.c
+  runtime/crypto/_x86/crypto.c)
+target_link_libraries(air_freestanding_crypto PUBLIC AIR::headers)
 
 # Bit primitives: portable baseline plus x86 POPCNT/LZCNT/TZCNT/BSR.
 add_library(air_freestanding_bit STATIC
@@ -1030,6 +1038,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_math tests/test_air_math.c)
   target_link_libraries(test_air_math PRIVATE air_freestanding_math AIR::air m)
   add_test(NAME air_math COMMAND test_air_math)
+  add_executable(test_air_crypto tests/test_air_crypto.c)
+  target_link_libraries(test_air_crypto PRIVATE air_freestanding_crypto AIR::air)
+  add_test(NAME air_crypto COMMAND test_air_crypto)
   add_executable(test_narrow tests/test_narrow.c)
   target_link_libraries(test_narrow PRIVATE AIR::air)
   add_test(NAME air_narrow COMMAND test_narrow)

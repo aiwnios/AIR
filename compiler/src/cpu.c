@@ -36,6 +36,9 @@ static unsigned air_cpu_detect(void) {
     if (r[3] & (1u << 26)) features |= AIR_CPU_SSE2; /* EDX.SSE2 */
     if (r[2] & (1u << 19)) features |= AIR_CPU_SSE4_1; /* ECX.SSE4.1 */
     if (r[2] & (1u << 23)) features |= AIR_CPU_POPCNT; /* ECX.POPCNT */
+    if (r[2] & (1u << 20)) features |= AIR_CPU_SSE4_2; /* ECX.SSE4.2 */
+    if (r[2] & (1u << 25)) features |= AIR_CPU_AES;    /* ECX.AES */
+    if (r[2] & (1u << 1)) features |= AIR_CPU_PCLMUL;  /* ECX.PCLMULQDQ */
     osxsave = (r[2] & (1u << 27)) != 0;             /* ECX.OSXSAVE */
     avx_hw = (r[2] & (1u << 28)) != 0;              /* ECX.AVX */
   }
@@ -49,6 +52,7 @@ static unsigned air_cpu_detect(void) {
     air_cpuid(7, 0, r);
     if (r[1] & (1u << 3)) features |= AIR_CPU_BMI1;  /* EBX.BMI1 */
     if (r[1] & (1u << 8)) features |= AIR_CPU_BMI2;  /* EBX.BMI2 */
+    if (r[1] & (1u << 29)) features |= AIR_CPU_SHA;  /* EBX.SHA */
     if ((features & AIR_CPU_AVX) && (r[1] & (1u << 5)))
       features |= AIR_CPU_AVX2;                      /* EBX.AVX2 */
     /* ZMM state additionally needs opmask, ZMM_Hi256 and Hi16_ZMM. */

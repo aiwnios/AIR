@@ -1,5 +1,6 @@
 /* Per-ISA double-precision math/conversion entry points. */
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 double air_scalar_fabs(double x);
@@ -55,3 +56,9 @@ int64_t air_f64_to_i64(double x);
 uint64_t air_f64_to_u64(double x);
 double air_i64_to_f64(int64_t x);
 double air_u64_to_f64(uint64_t x);
+
+/* Batched form: the vector payoff case. */
+void air_sqrt_array(double *dst, const double *src, size_t n);
+void air_sqrt_array_scalar(double *dst, const double *src, size_t n);
+void air_sqrt_array_sse2(double *dst, const double *src, size_t n);
+void air_sqrt_array_avx2(double *dst, const double *src, size_t n);

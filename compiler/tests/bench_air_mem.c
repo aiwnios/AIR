@@ -19,7 +19,9 @@ static uint64_t run_copy(int air, void *dst, const void *src, size_t n,
                          unsigned reps) {
   uint64_t sink = 0;
   for (unsigned r = 0; r < reps; ++r) {
-    void *out = air ? air_memcpy(dst, src, n) : air_scalar_memcpy(dst, src, n);
+    void *out = air == 2 ? air_cosmo_memcpy(dst, src, n)
+               : air == 1 ? air_memcpy(dst, src, n)
+                          : air_scalar_memcpy(dst, src, n);
     sink += (uintptr_t)out;
   }
   return sink;
@@ -35,9 +37,10 @@ static uint64_t run_set(int air, void *dst, int c, size_t n, unsigned reps) {
 }
 
 int main(int argc, char **argv) {
-  int do_scalar = 1, do_air = 1;
+  int do_scalar = 1, do_air = 1, cosmo = 0;
   if (argc > 1 && !strcmp(argv[1], "scalar")) do_air = 0;
   if (argc > 1 && !strcmp(argv[1], "air")) do_scalar = 0;
+  if (argc > 1 && !strcmp(argv[1], "cosmo")) { do_scalar = 1; do_air = 1; cosmo = 2; }
   static const size_t sizes[] = {0,1,4,7,15,16,17,31,32,33,63,64,128,256,
                                  1024,4096,65536,262144,1048576};
   unsigned char *base, *src;
@@ -58,7 +61,7 @@ int main(int argc, char **argv) {
         double t0 = now();
         uint64_t s1 = run_copy(0, dst, in, n, reps);
         double t1 = now();
-        uint64_t s2 = do_air ? run_copy(1, dst, in, n, reps) : 0;
+        uint64_t s2 = do_air ? run_copy(cosmo ? 2 : 1, dst, in, n, reps) : 0;
         double t2 = now();
         (void)s1; (void)s2;
         if (!round || t1 - t0 < ts) ts = t1 - t0;

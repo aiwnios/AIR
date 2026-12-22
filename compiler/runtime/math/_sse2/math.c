@@ -40,6 +40,15 @@ double air_sse2_i64_to_f64(int64_t x) {
 }
 double air_sse2_u64_to_f64(uint64_t x) { return air_scalar_u64_to_f64(x); }
 
+void air_sqrt_array_sse2(double *dst, const double *src, size_t n) {
+  size_t i = 0;
+  for (; i + 2 <= n; i += 2) {
+    __m128d x = _mm_loadu_pd(src + i);
+    _mm_storeu_pd(dst + i, _mm_sqrt_pd(x));
+  }
+  for (; i < n; ++i) dst[i] = air_scalar_sqrt(src[i]);
+}
+
 #else
 int air_math_sse2_available(void) { return 0; }
 #define STUB(name) double air_sse2_##name(double x) { return air_scalar_##name(x); }
@@ -50,4 +59,13 @@ int64_t air_sse2_f64_to_i64(double x) { return air_scalar_f64_to_i64(x); }
 uint64_t air_sse2_f64_to_u64(double x) { return air_scalar_f64_to_u64(x); }
 double air_sse2_i64_to_f64(int64_t x) { return air_scalar_i64_to_f64(x); }
 double air_sse2_u64_to_f64(uint64_t x) { return air_scalar_u64_to_f64(x); }
+
+void air_sqrt_array_sse2(double *dst, const double *src, size_t n) {
+  size_t i = 0;
+  for (; i + 2 <= n; i += 2) {
+    __m128d x = _mm_loadu_pd(src + i);
+    _mm_storeu_pd(dst + i, _mm_sqrt_pd(x));
+  }
+  for (; i < n; ++i) dst[i] = air_scalar_sqrt(src[i]);
+}
 #endif
