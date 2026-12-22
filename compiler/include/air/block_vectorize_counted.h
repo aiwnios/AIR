@@ -718,6 +718,16 @@ static void air_cv_emit_guard(AirFunction *w, const AirFunction *f,
     else break;
     CV_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
         .a = base, .b = hi, .aux = AIR_CC_UGT}));
+    /* 32-bit min/max lowering uses aligned SSE2 memory operands. */
+    if ((p->lane == AIR_LANE_MIN_S || p->lane == AIR_LANE_MAX_S) &&
+        p->width == 4) {
+      unsigned low = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64,
+          .a = base, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                                                     .imm = 15})});
+      CV_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+          .a = low, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
+          .aux = AIR_CC_NE}));
+    }
   }
   /* Overlap of every write range with every read range (writes are the first
    * base for map/fill and the scratch for reductions). */
@@ -1068,7 +1078,12 @@ static void air_cv_emit_fold_scalar(AirFunction *w, const AirCvPlan *p) {
 }
 
 static void air_cv_emit_fold(AirFunction *w, const AirCvPlan *p) {
-  if (!p->hreduce || p->kind == AIR_CV_MASK || p->kind == AIR_CV_SEARCH) {
+  /* The 32-bit min/max SSE2 sequence uses memory operands, which require
+   * 16-byte alignment; the halving buffer is deliberately unaligned. */
+  int aligned_mem_ops = (p->lane == AIR_LANE_MIN_S || p->lane == AIR_LANE_MAX_S) &&
+                        p->width == 4;
+  if (!p->hreduce || aligned_mem_ops || p->kind == AIR_CV_MASK ||
+      p->kind == AIR_CV_SEARCH) {
     air_cv_emit_fold_scalar(w, p);
     return;
   }

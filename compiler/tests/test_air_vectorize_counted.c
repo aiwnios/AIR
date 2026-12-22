@@ -562,6 +562,10 @@ int main(void) {
   for (uint64_t n=0;n<=64;n+=7) differential(&x,4,n,0,64,128,0,n>=8);
   build_reduce(&x,4,1,3);
   for (uint64_t n=0;n<=64;n+=7) differential(&x,4,n,0,64,128,0,n>=8);
+  /* The 32-bit min/max lowering needs aligned operands; unaligned spans must
+   * take the scalar guard and still produce the scalar answer. */
+  build_reduce(&x,4,1,2);
+  differential(&x,4,33,1,65,129,0,1);
   build_reduce(&x,8,0,1);
   for (uint64_t n=0;n<=64;n+=7) differential(&x,8,n,0,64,128,0,n>=4);
   build_reduce(&x,4,0,1);
