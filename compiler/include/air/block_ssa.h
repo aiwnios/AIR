@@ -4,6 +4,7 @@
  * paths, so they require neither critical-edge splitting nor global regalloc. */
 #pragma once
 #include "block_cfg.h"
+#include <limits.h>
 
 enum { AIR_SSA_LIMIT = 512, AIR_SSA_SLOTS = 24, AIR_SSA_SLOT_BUDGET = AIR_SSA_LIMIT, AIR_SSA_BUDGET = 2048 };
 enum { AIR_SSA_UNSEEN, AIR_SSA_UNDEF, AIR_SSA_DEF_BASE };
@@ -321,4 +322,184 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
 /* Embedded callers with stronger frame-ownership proofs retain this policy. */
 static inline AirSsaStats air_global_ssa(AirFunction *f, AirAllocation *a) {
   return air_global_ssa_policy(f, a, 1);
+}
+
+/* ---- Vector (V128) memory-home SSA -------------------------------------
+ * AIR has no first-class 128-bit value type; a vector value lives in a
+ * 16-byte home. This increment gives those homes SSA names: a block-local
+ * copy BIN_MEM(dst,src,src,OR) defines dst as src, the fact is merged over
+ * predecessors, and reads are forwarded to an already-materialized source
+ * address. A read is only rewritten when the source FRAME_ADDR already
+ * exists earlier in the same block, so no value is inserted and default
+ * output stays byte-identical. Homes must be 16-byte aligned private frame
+ * spans touched exclusively by full-width AIR_V128_* memory operations. */
+enum { AIR_VSSA_HOMES = 8 };
+
+typedef struct {
+  unsigned homes, forwards, copies_dead;
+} AirVSsaStats;
+
+static int air_vssa_is_vector(AirOp op) {
+  return op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM;
+}
+
+static int air_vssa_home(const AirFunction *f, unsigned id,
+                         const int64_t *homes, unsigned nh) {
+  const AirValue *v = &f->v[id];
+  if (v->op != AIR_FRAME_ADDR) return -1;
+  int64_t off = -(int64_t)(UINT64_C(0) - v->imm);
+  for (unsigned i = 0; i < nh; ++i)
+    if (homes[i] == off) return (int)i;
+  return -1;
+}
+
+static int air_vssa_copy(const AirFunction *f, const AirValue *v,
+                         const int64_t *homes, unsigned nh, unsigned *src) {
+  if (v->op == AIR_V128_BIN_MEM) {
+    if (v->aux != AIR_VEC_OR) return 0;
+  } else if (v->op == AIR_V128_LANE_MEM) {
+    if ((v->aux & AIR_LANE_ACCUMULATE) ||
+        ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) != AIR_LANE_OR) return 0;
+  } else return 0;
+  int lhs = air_vssa_home(f, v->b, homes, nh);
+  int rhs = air_vssa_home(f, v->c, homes, nh);
+  if (lhs < 0 || lhs != rhs) return 0;
+  *src = (unsigned)lhs;
+  return 1;
+}
+
+static unsigned air_vssa_materialized(const AirFunction *f, unsigned block,
+                                      unsigned use, int64_t home) {
+  const AirBlock *b = &f->block[block];
+  for (unsigned i = b->start; i < use; ++i) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_FRAME_ADDR &&
+        -(int64_t)(UINT64_C(0) - v->imm) == home) return i;
+  }
+  return UINT_MAX;
+}
+
+/* State is one byte per home: 0 unknown, otherwise source home + 1. */
+static void air_vssa_transfer(AirFunction *f, unsigned block, uint8_t *state,
+                             const int64_t *homes, unsigned nh, int rewrite,
+                             AirVSsaStats *stats) {
+  const AirBlock *b = &f->block[block];
+  for (unsigned i = b->start; i < b->end; ++i) {
+    AirValue *v = &f->v[i];
+    if (!air_vssa_is_vector(v->op)) continue;
+    unsigned *reads[2] = {&v->b, &v->c};
+    for (unsigned j = 0; j < 2; ++j) {
+      int r = air_vssa_home(f, *reads[j], homes, nh);
+      if (r < 0 || !state[r] || state[r] == (unsigned)r + 1) continue;
+      unsigned src = air_vssa_materialized(f, block, i, homes[state[r] - 1]);
+      if (rewrite && src != UINT_MAX) {
+        *reads[j] = src;
+        stats->forwards++;
+      }
+    }
+    int d = air_vssa_home(f, v->a, homes, nh);
+    if (d >= 0) {
+      unsigned src;
+      if (air_vssa_copy(f, v, homes, nh, &src)) state[d] = (uint8_t)(src + 1);
+      else state[d] = 0;
+    }
+  }
+}
+
+static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
+  AirVSsaStats stats = {0};
+  if (!f || !a || f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS ||
+      f->nv > AIR_SSA_LIMIT || f->npins || f->nasms || f->ncalls)
+    return stats;
+  int64_t homes[AIR_VSSA_HOMES];
+  unsigned nh = 0;
+  for (unsigned i = 0; i < f->nv; ++i) {
+    AirValue *v = &f->v[i];
+    if (v->op == AIR_V256_LANE_MEM) return stats; /* 16-byte home model */
+    if (!air_vssa_is_vector(v->op)) continue;
+    unsigned operands[3] = {v->a, v->b, v->c};
+    for (unsigned j = 0; j < 3; ++j) {
+      const AirValue *o = &f->v[operands[j]];
+      if (o->op != AIR_FRAME_ADDR) continue;
+      int64_t off = -(int64_t)(UINT64_C(0) - o->imm);
+      if (!off || (off & 15) || off > -16 || off < -(int64_t)f->frame_size) continue;
+      unsigned k;
+      for (k = 0; k < nh && homes[k] != off; ++k) {}
+      if (k == nh && nh < AIR_VSSA_HOMES) homes[nh++] = off;
+    }
+  }
+  if (!nh) return stats;
+  /* Every use of a home address must be a full-width vector memory operand. */
+  for (unsigned i = 0; i < f->nv; ++i) {
+    AirValue *v = &f->v[i];
+    int arity = air_arity(v->op);
+    unsigned operands[3] = {v->a, v->b, v->c};
+    for (int j = 0; j < arity; ++j) {
+      int h = air_vssa_home(f, operands[j], homes, nh);
+      if (h < 0) continue;
+      if (!air_vssa_is_vector(v->op)) return stats;
+    }
+  }
+  for (unsigned k = 0; k < f->nb; ++k)
+    if (air_exit_has_value(f->block[k].exit) &&
+        air_vssa_home(f, f->block[k].result, homes, nh) >= 0) return stats;
+  AirSsaEdges g;
+  if (!air_ssa_edges(f, &g)) return stats;
+  uint8_t in[AIR_CFG_MAX_BLOCKS][AIR_VSSA_HOMES] = {{0}};
+  uint8_t out[AIR_CFG_MAX_BLOCKS][AIR_VSSA_HOMES] = {{0}};
+  unsigned budget = (nh + 2) * f->nb + 8;
+  int changed = 1;
+  while (changed && budget--) {
+    changed = 0;
+    for (unsigned k = 0; k < f->nb; ++k) {
+      if (!(g.reachable & air_cfg_bit(k))) continue;
+      uint8_t next[AIR_VSSA_HOMES] = {0};
+      int first = 1;
+      for (uint64_t pred = k ? g.pred[k] : 0; pred;) {
+        unsigned q = air_cfg_take(&pred);
+        if (first) { memcpy(next, out[q], nh); first = 0; }
+        else for (unsigned h = 0; h < nh; ++h)
+          if (next[h] != out[q][h]) next[h] = 0;
+      }
+      uint8_t state[AIR_VSSA_HOMES];
+      memcpy(state, next, nh);
+      air_vssa_transfer(f, k, state, homes, nh, 0, &stats);
+      if (memcmp(next, in[k], nh)) {
+        memcpy(in[k], next, nh);
+        changed = 1;
+      }
+      if (memcmp(state, out[k], nh)) {
+        memcpy(out[k], state, nh);
+        changed = 1;
+      }
+    }
+  }
+  if (changed) return (AirVSsaStats){0}; /* did not converge; no rewrite */
+  stats.homes = nh;
+  for (unsigned k = 0; k < f->nb; ++k) {
+    uint8_t state[AIR_VSSA_HOMES];
+    memcpy(state, in[k], nh);
+    air_vssa_transfer(f, k, state, homes, nh, 1, &stats);
+  }
+  /* Drop copy writes whose home is no longer read anywhere. */
+  unsigned reads[AIR_VSSA_HOMES] = {0};
+  for (unsigned i = 0; i < f->nv; ++i) {
+    const AirValue *v = &f->v[i];
+    if (!air_vssa_is_vector(v->op)) continue;
+    int r;
+    if ((r = air_vssa_home(f, v->b, homes, nh)) >= 0) reads[r]++;
+    if ((r = air_vssa_home(f, v->c, homes, nh)) >= 0) reads[r]++;
+  }
+  for (unsigned i = 0; i < f->nv; ++i) {
+    AirValue *v = &f->v[i];
+    unsigned src;
+    int d;
+    if (!air_vssa_copy(f, v, homes, nh, &src)) continue;
+    d = air_vssa_home(f, v->a, homes, nh);
+    if (d >= 0 && !reads[d] && a->last[i] == i + 1) {
+      v->op = AIR_NOP;
+      stats.copies_dead++;
+    }
+  }
+  return stats;
 }

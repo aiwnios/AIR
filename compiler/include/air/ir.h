@@ -339,7 +339,9 @@ enum {
   AIR_X64_OPT_LOCAL_SLOTS = 512u,
   /* Emit one out-of-line function epilogue shared by all ordinary returns
    * instead of repeating the callee-save pops in every return block. */
-  AIR_X64_OPT_SHARED_EPILOGUE = 1024u
+  AIR_X64_OPT_SHARED_EPILOGUE = 1024u,
+  /* Opt-in V128 memory-home SSA (block_ssa.h). */
+  AIR_X64_OPT_VECTOR_SSA = 2048u
 };
 typedef struct {
   unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;
@@ -359,6 +361,8 @@ typedef struct {
   unsigned graph_regalloc_tried, graph_regalloc_done;
   unsigned graph_merges, graph_home_defs, graph_call_splits, graph_max_degree;
   unsigned remat_values, spill_slots, cfg_threads, cfg_blocks;
+  /* Vector memory-home SSA: homes found, forwarded reads, dead copies. */
+  unsigned vssa_homes, vssa_forwards, vssa_copies_dead;
 } AirX64OptStats;
 
 typedef struct AirFunction {

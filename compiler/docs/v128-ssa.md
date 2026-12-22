@@ -1,0 +1,68 @@
+# V128 in AIR SSA
+
+Status: design plus first memory-home increment.
+
+## Where we are
+
+AIR values are scalar: `AirValue.type` is a 64-bit integer, `f64`, or a
+`bool`. Vector work is expressed by memory operations whose operands are
+addresses: `AIR_V128_BIN_MEM` (two 16-byte reads, bitwise op, one write) and
+`AIR_V128_LANE_MEM`/`AIR_V256_LANE_MEM` (lane add/sub/min/max, optionally
+accumulating into the destination). A "vector value" therefore lives in a
+16-byte memory home, usually private frame scratch.
+
+`block_ssa.h` currently promotes compiler-owned `AirVar` slots and 8-byte
+scalar frame homes. Its facts are scalar (`imm`, `type`, `root`, `aux`), its
+phis meet equal facts or become `VARYING`, and surviving phis lower through
+the existing `AirVar` stores on predecessor paths, so no critical-edge
+splitting or global register allocation is needed.
+
+## What block_ssa needs for V128
+
+1. **Value class.** A vector SSA name denotes one 16-byte home definition.
+   The compact representation is an identity, not the 16 bytes themselves:
+   `{kind, home, source}` where `source` is the defining vector value or the
+   copied-from home. Two vector names are equal only when the identity is
+   equal. (A full constant representation would need two `uint64_t` words and
+   is only worth it once vector constants exist in the IR.)
+2. **Phi meet.** Meet is identity equality: equal definitions stay `KNOWN`,
+   anything else is `VARYING`. Vector min/max/add are not lattice joins of
+   values, so merging different definitions must not invent one.
+3. **Home and spill rules.** Until AIR has a first-class vector type, a home
+   is a 16-byte aligned private frame span. It must be fully inside the
+   logical frame, touched only by full-width vector memory operations, never
+   volatile, never escaping (no `ADD`, store-as-data, call, pin or block
+   result), and never overlapped by a scalar access. If those fail, the home
+   is not an SSA candidate. A vector phi is materialized as a copy on each
+   predecessor path into the merged home; no XMM home is required.
+4. **Interaction with the counted-loop pass.** The counted-loop vectorizer
+   creates private frame scratch for the broadcast block and for the unrolled
+   reduction accumulators. The broadcast is written by scalar stores at width
+   `1/2/4/8` and the accumulators are read by the scalar fold, so neither is a
+   pure vector home today. Once the fold can consume a vector SSA name, the
+   scratch can become an SSA home and the accumulator round-trip can be
+   elided. Until then the vector SSA pass leaves counted-loop scratch alone.
+
+## Staged plan
+
+- **Stage 1 (implemented).** Memory-home copy SSA for pure V128 homes.
+  `air_vector_ssa_policy()` in `block_ssa.h` discovers private 16-byte homes,
+  runs a forward meet over the CFG, treats `BIN_MEM(dst,src,src,OR)` (and the
+  lane-OR equivalent) as `dst = src`, and forwards reads of a home that holds
+  a copy. A read is only rewritten when the source `FRAME_ADDR` already
+  exists earlier in the same block, so no values are inserted and the default
+  output is byte-identical. Copy writes whose home has no remaining reads are
+  removed when their result is unused. Enabled by
+  `AIR_X64_OPT_VECTOR_SSA`, off by default; stats land in `AirX64OptStats`.
+- **Stage 2.** Vector phis with parallel copies on predecessor edges, and
+  dead vector store elimination driven by vector liveness.
+- **Stage 3.** A first-class V128 value class in `AirValue`, XMM home
+  allocation, spill/reload rules, and register-form `AIR_V128_*` operations.
+  Then vector phis can stay in registers instead of memory.
+
+## Tests
+
+`tests/test_air_vector_ssa.c` covers cross-block forwarding of a copied home,
+a diamond merge with equal and differing copy sources, and a scalar access
+that disqualifies the home. The counted-loop tests keep the default path
+unchanged.

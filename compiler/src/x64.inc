@@ -114,6 +114,15 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
     }
     if (ssa.folds || ssa.dead) ok = air_valid(f) && air_optimize(f, &a);
   }
+  if (ok && (f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA)) {
+    AirVSsaStats vs = air_vector_ssa_policy(f, &a);
+    if (f->x64_opt_stats) {
+      f->x64_opt_stats->vssa_homes = vs.homes;
+      f->x64_opt_stats->vssa_forwards = vs.forwards;
+      f->x64_opt_stats->vssa_copies_dead = vs.copies_dead;
+    }
+    if (vs.forwards || vs.copies_dead) ok = air_valid(f) && air_optimize(f, &a);
+  }
   if (ok && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_LICM)) {
     /* One bounded hoist, and no speculation of C memory (even private
        frame storage). Level 1 also excludes call/switch-bearing functions. */

@@ -701,6 +701,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_vector_ssa_test",
+    size = "small",
+    srcs = ["tests/test_air_vector_ssa.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_cpu_test",
     size = "small",
     srcs = ["tests/test_air_cpu.c"],
