@@ -54,6 +54,18 @@ static void release(Compiled *c) {
   *c = (Compiled){0};
 }
 
+/* Count complete callee-save epilogues. With five pinned callee-saved GPRs
+ * the emitter always restores r15,r14,r13,r12,rbx,rbp then returns, so this
+ * exact 11-byte suffix is unambiguous and gives pops = 6 per epilogue. */
+static unsigned count_epilogues(const X64Stream *s) {
+  static const unsigned char epi[] = {0x41,0x5f, 0x41,0x5e, 0x41,0x5d,
+                                      0x41,0x5c, 0x5b, 0x5d, 0xc3};
+  unsigned n = 0;
+  for (unsigned i = 0; i + sizeof epi <= s->len; i++)
+    if (!memcmp(s->bytes + i, epi, sizeof epi)) n++;
+  return n;
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 #include <sys/mman.h>
 
@@ -76,6 +88,8 @@ int main(void) {
   Compiled off = {0};
   compile(&f, 0, &off);
   len_off = off.code.len;
+  assert(off.l.n_saved_gprs == 5);
+  assert(count_epilogues(&off.code) == 2); /* two inline epilogues = 12 pops */
 #if defined(__linux__) && defined(__x86_64__)
   assert(execute(&off, 0) == 11 && execute(&off, 1) == 22);
 #endif
@@ -85,6 +99,7 @@ int main(void) {
   Compiled on = {0};
   compile(&f, AIR_X64_OPT_SHARED_EPILOGUE, &on);
   len_on = on.code.len;
+  assert(count_epilogues(&on.code) == 1); /* one shared epilogue = 6 pops */
 #if defined(__linux__) && defined(__x86_64__)
   assert(execute(&on, 0) == 11 && execute(&on, 1) == 22);
 #endif
