@@ -66,11 +66,13 @@ splitting or global register allocation is needed.
 - **Stage 3 (design, first subset implemented).** A first-class V128 value
   class in `AirValue`, XMM home allocation, spill/reload rules, and
   register-form `AIR_V128_*` operations. Then vector phis can stay in
-  registers instead of memory. Implemented subset: the phi home is an
-  `AirVar` of type `AIR_F64` carrying a raw 128-bit XMM payload, with
-  `AIR_V128_LOAD/STORE/BIN_RR` register-form ops. The existing allocator
-  gives it an XMM home when one is free and spills it to its frame slot
-  across a call or under pressure; tests cover both.
+  registers instead of memory. Implemented subset: `AIR_V128` is registered
+  as a first-class `AirType` and `air_is_xmm_type()` gives it the XMM
+  register class, so an `AirVar` of that type gets an XMM home when one is
+  free and is spilled to its frame slot across a call or under pressure.
+  `AIR_V128_LOAD/STORE/BIN_RR` move the opaque 128-bit payload; the older
+  `AIR_F64` carrier is still accepted by validation and lowering as a
+  fallback. Tests cover XMM residence, call spill and native execution.
   Design sketch:
   1. *Value class.* Add `AIR_V128` to `AirType` (16 bytes, no scalar
      arithmetic), and `AirVar.type = AIR_V128` for slot homes. Value

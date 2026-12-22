@@ -206,7 +206,7 @@ static void check_phi_split(int reg) {
   assert(f.block[5].target == 4 && f.block[6].target == 4);
   if (reg) {
     assert(r.reg_phis == 1 && r.phi_copies == 0 && f.nvars == 1);
-    assert(f.vars[0].type == AIR_F64 && v[9].op == AIR_VGET && v[9].imm == 0);
+    assert(f.vars[0].type == AIR_V128 && v[9].op == AIR_VGET && v[9].imm == 0);
     assert(v[12].op == AIR_V128_BIN_RR && v[12].b == 9 && v[12].c == 9);
     assert(v[14].op == AIR_FRAME_ADDR && v[15].op == AIR_V128_LOAD &&
            v[16].op == AIR_VSET && v[16].imm == 0);

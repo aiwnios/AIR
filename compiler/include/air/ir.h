@@ -29,6 +29,7 @@ typedef enum {
   AIR_BOOL = 3,
   AIR_F32 = 4,
   AIR_I8, AIR_U8, AIR_I16, AIR_U16, AIR_I32, AIR_U32,
+  AIR_V128, /* opaque 128-bit SIMD payload carried in an XMM home */
   AIR_TYPE_COUNT
 } AirType;
 

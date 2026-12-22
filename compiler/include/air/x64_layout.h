@@ -615,7 +615,7 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
   for (unsigned i = 0; i < f->nv; i++) {
     if (!a->last[i]) continue;
     const AirValue *v = &f->v[i];
-    if (air_is_float_type(v->type)) return 0;
+    if (air_is_xmm_type(v->type)) return 0;
     switch (v->op) {
     case AIR_ARG:
       if (i >= f->block[0].end || !l->arg_is_reg[v->imm] || f->param_f64[v->imm])
@@ -1222,7 +1222,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
 
   unsigned n_f64_vars = 0;
   for (unsigned v = 0; v < f->nvars; v++)
-    if (f->vars[v].type == AIR_F64) n_f64_vars++;
+    if (air_is_xmm_type(f->vars[v].type)) n_f64_vars++;
 
   int weighted = !leaf_vars &&
       (frame_candidates || f->nvars > (unsigned)n_cs ||
@@ -1241,7 +1241,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     int best = -1;
     unsigned best_uses = 0;
     for (unsigned v = 0; v < f->nvars; v++) {
-      if (a->var_reg[v] >= 0 || air_is_float_type(f->vars[v].type) ||
+      if (a->var_reg[v] >= 0 || air_is_xmm_type(f->vars[v].type) ||
           (leaf_vars && !(used & (1u << v)))) continue;
       unsigned count = leaf_vars ? loop_uses[v] : weighted ?
           (unsigned)a->var_slot[v] : f->vars[v].uses;
@@ -1256,7 +1256,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     unsigned best_unweighted_uses = 0;
     if (weighted && f->x64_opt_stats) {
       for (unsigned v = 0; v < f->nvars; v++) {
-        if (a->var_reg[v] >= 0 || air_is_float_type(f->vars[v].type)) continue;
+        if (a->var_reg[v] >= 0 || air_is_xmm_type(f->vars[v].type)) continue;
         if (f->vars[v].uses > best_unweighted_uses) {
           best_unweighted_uses = f->vars[v].uses;
           best_unweighted = (int)v;
@@ -1295,7 +1295,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     int best = -1;
     unsigned best_uses = 0;
     for (unsigned v = 0; v < f->nvars; v++) {
-      if (a->var_reg[v] >= 0 || f->vars[v].type != AIR_F64 ||
+      if (a->var_reg[v] >= 0 || !air_is_xmm_type(f->vars[v].type) ||
           (leaf_vars && !(used & (1u << v)))) continue;
       unsigned count = weighted ? (unsigned)a->var_slot[v] : f->vars[v].uses;
       if (count > best_uses) {
@@ -1429,8 +1429,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         case AIR_VGET: {
           unsigned vid = (unsigned)f->v[i].imm;
           int r = a->var_reg[vid];
-          int vf = air_is_float_type(f->vars[vid].type);
-          if (r >= 0 && vf == air_is_float_type(f->v[i].type)) {
+          int vf = air_is_xmm_type(f->vars[vid].type);
+          if (r >= 0 && vf == air_is_xmm_type(f->v[i].type)) {
             unsigned nw = vf ? next_write_xmm[r] : next_write_gpr[r];
             if (!nw || a->last[i] <= nw)
               rec->stable_home = 1;
@@ -1441,7 +1441,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           unsigned vid = (unsigned)f->v[i].imm;
           int r = a->var_reg[vid];
           if (r >= 0) {
-            if (air_is_float_type(f->vars[vid].type)) next_write_xmm[r] = i;
+            if (air_is_xmm_type(f->vars[vid].type)) next_write_xmm[r] = i;
             else next_write_gpr[r] = i;
           }
           break;
@@ -1561,7 +1561,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           f->param_f64[v->imm]!=AIR_ARG_XMM128) {
         /* Can read incoming arg directly if not clobbered before end_use */
         int ar = L->arg_loc[v->imm];
-        int is_f = air_is_float_type(v->type);
+        int is_f = air_is_xmm_type(v->type);
         if (!is_f && !crosses_div && !crosses_sh &&
             !((L->pinned_mask | leaf_reserved) & (1u << (unsigned)ar)) &&
             ar != (int)L->tmp0 && ar != (int)L->tmp1 && ar != (int)L->tmp2) {
@@ -1581,8 +1581,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       /* A stable home can supply uses directly without a copy or spill
        * (across calls only if the home is callee-saved). */
       if (!f->nasms && v->op == AIR_VGET && a->var_reg[v->imm] >= 0 &&
-          air_is_float_type(v->type) == air_is_float_type(f->vars[v->imm].type)) {
-        int is_f = air_is_float_type(v->type);
+          air_is_xmm_type(v->type) == air_is_xmm_type(f->vars[v->imm].type)) {
+        int is_f = air_is_xmm_type(v->type);
         int home = a->var_reg[v->imm];
         int home_callee_saved = is_f
             ? ((a->saved_xmms & (1u << (unsigned)home)) != 0)
@@ -1594,7 +1594,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
             stable = 1;
             for (unsigned u = i + 1; u < b->end && u < end_use; u++)
               if (f->v[u].op == AIR_VSET &&
-                  air_is_float_type(f->vars[f->v[u].imm].type) == is_f &&
+                  air_is_xmm_type(f->vars[f->v[u].imm].type) == is_f &&
                   a->var_reg[f->v[u].imm] == home) {
                 stable = 0;
                 break;
@@ -1606,7 +1606,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           }
         }
       }
-      if (!f->nasms && v->op == AIR_LOAD && !air_is_float_type(v->type)) {
+      if (!f->nasms && v->op == AIR_LOAD && !air_is_xmm_type(v->type)) {
         int home = x64_promoted_frame_reg(f, L, v->a);
         if (home >= 0) {
           int stable = precomputed ? rec->stable_home : (clobbers & X64_STABLE_HOME);
@@ -1642,7 +1642,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         continue;
       }
 
-      if (air_is_float_type(v->type)) {
+      if (air_is_xmm_type(v->type)) {
         /* Reuse a dead operand register in-place to eliminate redundant moves. */
         int coalesced = 0;
         if (v->op == AIR_COPY || v->op == AIR_FNEG || v->op == AIR_FABS ||
@@ -3000,7 +3000,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           int d=L->arg_loc[idx];
           if(f->param_f64[idx]==AIR_ARG_XMM128&&L->arg_is_reg[idx])d=L->xmm_arg_home[d];
           x64_lea_disp(s,dst,5,d);x64_store_result_gpr(s,a,L,i,dst);
-        } else if (air_is_float_type(v->type)) {
+        } else if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           if (L->arg_is_reg[idx]) {
             if (dst != (unsigned)L->arg_loc[idx])
@@ -3029,7 +3029,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_COPY: {
-        if (air_is_float_type(v->type)) {
+        if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned src = x64_read_xmm(s, f, a, L, v->a, dst);
           x64_movapd(s, dst, src);
@@ -3044,10 +3044,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_VGET: {
         unsigned vid = (unsigned)v->imm;
-        if (air_is_float_type(v->type)) {
+        if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           if (a->var_reg[vid] >= 0) {
-            if (air_is_float_type(f->vars[vid].type))
+            if (air_is_xmm_type(f->vars[vid].type))
               x64_movapd(s, dst, (unsigned)a->var_reg[vid]);
             else
               x64_movq_i2f(s, dst, (unsigned)a->var_reg[vid], f->use_avx);
@@ -3058,7 +3058,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         } else {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
           if (a->var_reg[vid] >= 0) {
-            if (air_is_float_type(f->vars[vid].type))
+            if (air_is_xmm_type(f->vars[vid].type))
               x64_movq_f2i(s, dst, (unsigned)a->var_reg[vid], f->use_avx);
             else
               x64_mov(s, dst, (unsigned)a->var_reg[vid]);
@@ -3077,16 +3077,16 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           else x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);
           break;
         }
-        if (air_is_float_type(f->vars[vid].type)) {
+        if (air_is_xmm_type(f->vars[vid].type)) {
           if (a->var_reg[vid] >= 0) {
-            if (air_is_float_type(f->v[v->a].type)) {
+            if (air_is_xmm_type(f->v[v->a].type)) {
               unsigned src = x64_read_xmm(s, f, a, L, v->a, (unsigned)a->var_reg[vid]);
               x64_movapd(s, (unsigned)a->var_reg[vid], src);
             } else {
               unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
               x64_movq_i2f(s, (unsigned)a->var_reg[vid], src, f->use_avx);
             }
-          } else if (air_is_float_type(f->v[v->a].type)) {
+          } else if (air_is_xmm_type(f->v[v->a].type)) {
             unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
             x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
           } else {
@@ -3095,14 +3095,14 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           }
         } else {
           if (a->var_reg[vid] >= 0) {
-            if (air_is_float_type(f->v[v->a].type)) {
+            if (air_is_xmm_type(f->v[v->a].type)) {
               unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
               x64_movq_f2i(s, (unsigned)a->var_reg[vid], src, f->use_avx);
             } else {
               unsigned src = x64_read_gpr(s, f, a, L, v->a, (unsigned)a->var_reg[vid]);
               x64_mov(s, (unsigned)a->var_reg[vid], src);
             }
-          } else if (air_is_float_type(f->v[v->a].type)) {
+          } else if (air_is_xmm_type(f->v[v->a].type)) {
             unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
             x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
           } else {
@@ -3423,7 +3423,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_SELECT: {
         int fused = a->spill[v->a] == AIR_CMP_SELECT_FUSED;
         unsigned cond = fused ? 0 : x64_read_gpr(s, f, a, L, v->a, L->tmp2);
-        if (air_is_float_type(v->type)) {
+        if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned tv = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
           unsigned fv = x64_read_xmm(s, f, a, L, v->c, x64_xmm_tmp1);
@@ -4795,7 +4795,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
               x64_movsd_load(s,x64_ret_xmm(L,xi++),src,(int32_t)j*8);
           }
         } else if (f->ret_f64) {
-          if (air_is_float_type(f->v[b->result].type)) {
+          if (air_is_xmm_type(f->v[b->result].type)) {
             unsigned xr = x64_read_xmm(s, f, a, L, b->result, ret_x);
             x64_movapd(s, ret_x, xr);
             x64_movq_f2i(s, ret_g, ret_x, f->use_avx);

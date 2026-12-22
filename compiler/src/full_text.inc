@@ -20,6 +20,7 @@ const char *air_exit_name(AirExit exit) {
 static int full_type(const char *s, AirType *t) {
   if (word(s,"f32")) { *t = AIR_F32; return 1; }
   if (word(s,"f64")) { *t = AIR_F64; return 1; }
+  if (word(s,"v128")) { *t = AIR_V128; return 1; }
   static const char *names[] = {"i8","u8","i16","u16","i32","u32"};
   for (unsigned j=0;j<sizeof names/sizeof names[0];j++)
     if (word(s,names[j])) { *t=(AirType)(AIR_I8+j); return 1; }
@@ -174,7 +175,7 @@ size_t air_text_format_memory_record(char *out, size_t cap, AirTextVersion versi
   static const char *const types[AIR_TYPE_COUNT] = {
     [AIR_I64]="i64", [AIR_U64]="u64", [AIR_BOOL]="bool", [AIR_F64]="f64", [AIR_F32]="f32",
     [AIR_I8]="i8", [AIR_U8]="u8", [AIR_I16]="i16", [AIR_U16]="u16",
-    [AIR_I32]="i32", [AIR_U32]="u32"
+    [AIR_I32]="i32", [AIR_U32]="u32", [AIR_V128]="v128"
   };
   if (!air_text_version_header(version) || !f || !f->v || !f->block ||
       f->nv>FULL_MAX_VALUES || f->nb>FULL_MAX_BLOCKS || block>=f->nb) return 0;

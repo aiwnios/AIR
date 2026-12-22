@@ -211,6 +211,7 @@ static inline int air_function_asm_memory_transparent(const AirFunction *f) {
 
 static inline int air_is_f64_type(AirType t) { return t == AIR_F64; }
 static inline int air_is_float_type(AirType t) { return t == AIR_F64 || t == AIR_F32; }
+static inline int air_is_xmm_type(AirType t) { return air_is_float_type(t) || t == AIR_V128; }
 
 /*@ assigns \nothing;
     ensures \result != 0 ==> lo <= id < use <= AIR_MAX_VALUES;
@@ -428,14 +429,17 @@ static int air_valid(const AirFunction *f) {
            air_int_width(f->v[v->c].type) != 64))
         return 0;
       if (v->op == AIR_V128_LOAD &&
-          (v->type != AIR_F64 || air_int_width(f->v[v->a].type) != 64))
+          (!air_is_xmm_type(v->type) || air_int_width(f->v[v->a].type) != 64))
         return 0;
       if (v->op == AIR_V128_STORE &&
-          (air_int_width(f->v[v->a].type) != 64 || f->v[v->b].type != AIR_F64))
+          (air_int_width(f->v[v->a].type) != 64 ||
+           !air_is_xmm_type(f->v[v->b].type)))
         return 0;
       if (v->op == AIR_V128_BIN_RR &&
-          ((unsigned)v->aux > AIR_VEC_XOR || f->v[v->b].type != AIR_F64 ||
-           f->v[v->c].type != AIR_F64 || air_int_width(f->v[v->a].type) != 64))
+          ((unsigned)v->aux > AIR_VEC_XOR ||
+           !air_is_xmm_type(f->v[v->b].type) ||
+           !air_is_xmm_type(f->v[v->c].type) ||
+           air_int_width(f->v[v->a].type) != 64))
         return 0;
       if (v->op == AIR_X64_V256_MOVEMASK &&
           (v->type != AIR_U64 || v->aux ||

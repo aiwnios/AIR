@@ -545,7 +545,7 @@ static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
         /* Keep the phi in an XMM-homed AirVar across the edge; the allocator
          * spills it to its slot when no XMM is free or it crosses a call. */
         unsigned slot = f->nvars;
-        f->vars[slot] = (AirVar){.type = AIR_F64};
+        f->vars[slot] = (AirVar){.type = AIR_V128};
         f->nvars++;
         f->v[nop] = (AirValue){.op = AIR_VGET, .type = AIR_F64, .imm = slot};
         AirValue *rv = &f->v[read];
@@ -560,9 +560,9 @@ static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
           f->v[f->nv++] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
                                      .imm = (uint64_t)src};
           unsigned pval = f->nv;
-          f->v[f->nv++] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_F64,
+          f->v[f->nv++] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128,
                                      .a = psrc};
-          f->v[f->nv++] = (AirValue){.op = AIR_VSET, .type = AIR_F64,
+          f->v[f->nv++] = (AirValue){.op = AIR_VSET, .type = AIR_V128,
                                      .a = pval, .imm = slot};
           unsigned blk = f->nb++;
           f->block[blk] = (AirBlock){start, f->nv, 0, merge, AIR_JMP, 0};
