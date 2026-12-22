@@ -722,6 +722,12 @@ cc_test(
 )
 
 cc_binary(
+    name = "bench_air_jit_vectorize",
+    srcs = ["tests/bench_air_jit_vectorize.c"],
+    deps = [":air"],
+)
+
+cc_binary(
     name = "bench_air_vectorize_counted",
     srcs = ["tests/bench_air_vectorize_counted.c"],
     deps = [":air"],

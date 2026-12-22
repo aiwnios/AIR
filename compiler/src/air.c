@@ -112,7 +112,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
   }
 #endif
-  if (vectorize && f->loop_vectorize && f->is_aot && !f->x64_no_sse) {
+  if (vectorize && f->loop_vectorize && !f->x64_no_sse) {
     AirFunction widened;
     if (air_vectorize_counted_loop(f,&widened,target)) {
       int ok=compile_impl(target,&widened,out,relocs,error,legalize,0);
