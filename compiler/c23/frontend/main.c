@@ -85,6 +85,7 @@ int main(int argc,char **argv) {
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
   bool private_copy_loop=false;
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
+  int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
   int loop_vectorize=0; /* Opt-in counted-loop vectorization. */
   int inline_small=-1;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, unroll_loops=false, peel_loops=false, trace_tails=false;
@@ -224,6 +225,8 @@ int main(int argc,char **argv) {
       private_copy_loop=!strcmp(a,"--air-c-private-copy-loop");
     else if(!strcmp(a,"--air-loop-idioms")) loop_idioms=1;
     else if(!strcmp(a,"--no-air-loop-idioms")) loop_idioms=0;
+    else if(!strcmp(a,"--air-frame-slp")) frame_slp=1;
+    else if(!strcmp(a,"--no-air-frame-slp")) frame_slp=-1;
     else if(!strcmp(a,"--air-loop-vectorize")) loop_vectorize=1;
     else if(!strcmp(a,"--no-air-loop-vectorize")) loop_vectorize=0;
     else if(!strcmp(a,"--forward-local-stores"))cir_options.forward_local_stores=true;
@@ -480,6 +483,9 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"--air-global-ssa requires -O1, -O2 or -O3");
   if(shared_licm>0&&opt_tier<2)
     fe_error((SrcLoc){0},"--air-licm requires -O2 or -O3");
+  /* Native-only policy. The emitter still certifies each C function. */
+  cir_options.frame_slp=!cir_options.no_sse &&
+    (frame_slp>0 || (!frame_slp && opt_tier>=1));
   cir_options.shared_ssa=opt_tier>=1&&shared_ssa>=0;
   cir_options.leaf_ssa=opt_tier==1;
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;

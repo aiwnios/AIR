@@ -286,6 +286,7 @@ static const char *const frontend_flags[]={
     "--air-c-private-copy-loop","--no-air-c-private-copy-loop",
     "--air-loop-idioms","--no-air-loop-idioms",
     "--air-loop-vectorize","--no-air-loop-vectorize",
+    "--air-frame-slp","--no-air-frame-slp",
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
     "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
     "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-mno-sse2",

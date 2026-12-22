@@ -49,7 +49,7 @@ air_add_optimizer_rule_adapter("${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(air_headers INTERFACE "$<BUILD_INTERFACE:air_optimizer_rule_adapter>")
 
 # The extracted standalone tree has no Aiwnios HCRT runtime adapters.
-add_library(air STATIC src/abi_profile.c src/air.c src/bc_vm.c src/cir.c src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/interpret.c src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c src/s390x.c src/text.c src/wasm.c src/jvm.c)
+add_library(air STATIC src/abi_profile.c src/air.c src/slp.c src/bc_vm.c src/cir.c src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/interpret.c src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c src/s390x.c src/text.c src/wasm.c src/jvm.c)
 if(AIR_ENABLE_REFLECTION)
   target_sources(air PRIVATE src/reflect.c)
   # The guest layout bridge is only present in the Aiwnios monorepo.
@@ -314,6 +314,8 @@ if(AIR_BUILD_TESTS)
     endforeach()
     # Native AIR LTO transport/optimizer tests no longer describe an active
     # compiler mode. LLVM/foreign-link tests remain independently registered.
+    add_test(NAME air_c23_frame_slp COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frame_slp.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_canonical_scalar_load COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/canonical_scalar_load.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_product_factor COMMAND sh
@@ -876,6 +878,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_vectorize tests/test_air_vectorize.c)
   target_link_libraries(test_air_vectorize PRIVATE AIR::air)
   add_test(NAME air_vectorize COMMAND test_air_vectorize)
+  add_executable(test_air_slp tests/test_air_slp.c)
+  target_link_libraries(test_air_slp PRIVATE AIR::air)
+  add_test(NAME air_slp COMMAND test_air_slp)
   add_executable(test_air_vectorize_counted tests/test_air_vectorize_counted.c)
   target_link_libraries(test_air_vectorize_counted PRIVATE AIR::air)
   add_test(NAME air_vectorize_counted COMMAND test_air_vectorize_counted)

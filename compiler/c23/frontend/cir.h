@@ -252,6 +252,7 @@ typedef enum { CIR_SCHEDULE_FAST, CIR_SCHEDULE_FULL, CIR_SCHEDULE_EGRAPH } CirSc
 typedef struct {
   CirTarget target;
   CirSchedule schedule;
+  bool frame_slp; /* Native C23 leaf private-frame SLP policy. */
   bool frame_pointer, no_sse, no_x87, verbose_asm, kernel_stack8, skip_rax_setup;
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
   bool function_sections, data_sections;

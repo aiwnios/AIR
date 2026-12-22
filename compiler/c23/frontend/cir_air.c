@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 /* Translate the C frontend's storage-and-CFG IR directly into AIR. No AST,
    external IR, or external C frontend participates in this pass. */
+#include "air/slp.h"
 #include "cir.h"
 #include "wasm_module.h"
 #include "air/air.h"
@@ -2366,6 +2367,26 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_LICM;
       }
       if(s.verbose_asm&&s.f.x64_opt_flags)s.f.x64_opt_stats=&shared_stats;
+    }
+    if(s.target==CIR_TARGET_X86_64&&options&&options->frame_slp){
+      /* The typed C producer must certify plain private-frame accesses.
+       * Require ordinary frame semantics and decline observable effects;
+       * the shared pass independently proves addresses, ranges and uses. */
+      bool plain=s.f.nv<=4096&&s.f.nb<=128&&!s.src->variadic&&!s.src->has_alloca&&
+        !s.src->ms_abi&&!s.f.x64_no_sse&&!options->async_unwind&&!options->debug_input&&
+        !s.src->noipa&&s.code_model!=CIR_ABSOLUTE_KERNEL;
+      for(size_t bi=0;plain&&bi<s.src->len;++bi)
+        for(size_t vi=0;vi<s.src->blocks[bi].len;++vi){
+          const CirInst *n=&s.src->blocks[bi].inst[vi];
+          if((n->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK))||
+             n->op==CIR_ATOMIC_OP||n->op==CIR_ASM||n->op==CIR_FRAME_ADDRESS||
+             n->op==CIR_RETURN_ADDRESS||n->op==CIR_GNU_SETJMP||n->op==CIR_GNU_LONGJMP){
+            plain=false;break;
+          }
+        }
+      unsigned packs=plain?air_slp_pack_frame(AIR_TARGET_X64_SYSV,&s.f,
+                       AIR_SLP_PLAIN_FRAME|AIR_SLP_LANE_ARITH):0;
+      if(s.verbose_asm)fprintf(out,"\t# AIR frame SLP %s: packs=%u\n",s.src->name,packs);
     }
     if(wasm_target){
       /* Two-pass lowering: retain the AirFunction so every signature in the

@@ -21,7 +21,7 @@ LLVM bitcode version.
 
 LLVM LTO can inline across these AIRcc- and Clang-generated files because
 it receives LLVM IR for both callers and callees. That is different from
-linking an ordinary AIR native object a vendor linker sees only the machine code from an AIR object.
+linking an ordinary AIR native object: the vendor linker sees only its machine code.
 
 This first output profile targets hosted Linux x86-64 System V and supports
 a subset of integer, pointer, `float` and `double` CIR, scalar functions,
