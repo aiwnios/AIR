@@ -3475,8 +3475,35 @@ static void check_inverted_truth_volatile(void) {
   assert(v[6].op==AIR_ZERO && v[6].a==5 && b[0].result==6 && b[0].target==2);
 }
 
+/* Constant extension folds at 32 bits too: ZEXT(4) of a u32 literal is that
+ * literal, so the e-graph sees an immediate instead of an opaque node. */
+static void check_extension_fold_u32(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U32,.imm=0},
+    {.op=AIR_ARG,.type=AIR_U32,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U32,.imm=0xffffffffu},
+    {.op=AIR_ZEXT,.type=AIR_U32,.a=2,.aux=4},
+    {.op=AIR_XOR,.type=AIR_U32,.a=0,.b=3},
+    {.op=AIR_ADD,.type=AIR_U32,.a=4,.b=1}
+  };
+  AirBlock b = {.end=AIR_ARRAY_COUNT(v), .exit=AIR_RET, .result=5};
+  uint8_t param_f64[] = {0, 0};
+  uint32_t counts[] = {100};
+  AirFunction f = {
+    .v=v, .nv=AIR_ARRAY_COUNT(v), .vcap=AIR_ARRAY_COUNT(v),
+    .block=&b, .nb=1, .bcap=1, .param_f64=param_f64, .argc=2, .is_aot=1,
+    .block_counts=counts
+  };
+  AirSchedStats stats = {0};
+  assert(air_valid(&f));
+  assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, &stats));
+  assert(stats.egraph_rewrites && air_valid(&f));
+  for (unsigned i = 0; i < f.nv; i++) assert(f.v[i].op != AIR_ZEXT);
+}
+
 int main(void) {
   check_canonical_boolean_result();
+  check_extension_fold_u32();
   const uint64_t high32=UINT32_C(0x80000000);
   check_arith_identities();
   check_structural_identities();

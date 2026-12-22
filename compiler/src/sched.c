@@ -1335,10 +1335,24 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
           (*rewrites)++;
           return ae_make_const(ae, ty, v_masked == 0 ? 1ULL : 0ULL, line);
         }
-      } else if ((op == AIR_SEXT || op == AIR_ZEXT) && w == 64u &&
+      } else if ((op == AIR_SEXT || op == AIR_ZEXT) &&
                  air_fold_un(op, aux, ae_imm(ae, ca), &folded)) {
-        (*rewrites)++;
-        return ae_make_const(ae, ty, folded, line);
+        /* Same typed-constant discipline as NEG/BNOT above: a folded
+         * extension is only a constant of this type when the result is
+         * canonical for its width. */
+        if (w == 64u) {
+          (*rewrites)++;
+          return ae_make_const(ae, ty, folded, line);
+        }
+        if (w == 32u) {
+          uint32_t u = (uint32_t)folded;
+          uint64_t r = u;
+          if (ty == AIR_I32 && (u & 0x80000000u)) r |= ~0xffffffffULL;
+          if (ae_fits_i32_u32(ty, r)) {
+            (*rewrites)++;
+            return ae_make_const(ae, ty, r, line);
+          }
+        }
       }
     }
     if ((op == AIR_NEG || op == AIR_BNOT) && !ae_is_opaque(na) && ae_op(na) == op &&
