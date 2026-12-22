@@ -1890,7 +1890,12 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
     if(finish>((uint64_t)UINT_MAX)*8)fe_error(start.loc,"record too large");
   }
   if(att.alignment>maxalign)maxalign=att.alignment;
-  t->size=(unsigned)roundup((endbits+7)/8,maxalign);t->bits=t->size*8;t->align=maxalign;t->incomplete=false;
+  /* Keep the layout arithmetic in 64 bits: rounding the last 4 GiB record up
+     to its alignment used to wrap the 32-bit size to zero. Type.size is an
+     unsigned field, so a larger object cannot be represented at all. */
+  uint64_t object_bytes=roundup((endbits+7)/8,maxalign);
+  if(object_bytes>UINT_MAX)fe_error(start.loc,"record too large");
+  t->size=(unsigned)object_bytes;t->bits=t->size*8;t->align=maxalign;t->incomplete=false;
   active_tags=active.outer;
   if(repeated) {
     if(!same_member_type(tag,t,true)){
