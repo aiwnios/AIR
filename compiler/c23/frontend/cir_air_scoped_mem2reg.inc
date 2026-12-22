@@ -153,6 +153,10 @@ static void plan_scoped_mem2reg(Fn *s) {
     free(queued);free(wq);
     if(nw)goto done;
   }
+  /* With computed gotos the must-def closure above already proves a value
+     is defined at every possible target, so call-crossing candidates stay
+     eligible: the x64 allocator gives them callee-saved homes or slots. */
+  int relax_calls=nindirect&&s->indirect_mem2reg;
   Bits call_live={0};
   for(unsigned q=0;q<nqueue;++q){
     unsigned b=queue[q]; const CirBlock *cb=&c->blocks[b]; Bits live={0};
@@ -162,7 +166,7 @@ static void plan_scoped_mem2reg(Fn *s) {
       const CirInst *i=&cb->inst[j];
       /* Large aggregate copies lower to memmove, an ordinary ABI call. */
       if(i->op==CIR_CALL||(i->op==CIR_COPY&&i->type.size>128)){
-        for(unsigned w=0;w<words;++w)call_live[w]|=live[w];
+        if(!relax_calls)for(unsigned w=0;w<words;++w)call_live[w]|=live[w];
         continue;
       }
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
