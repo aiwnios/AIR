@@ -30,3 +30,12 @@ condition contexts branch directly instead of merging through locals.
 
 A corpus entry is added when a pass claims to recover quality: the pass must
 shrink the O0-to-O2 gap on this table, not just pass its unit tests.
+
+## SCCP on the slop corpus
+
+With `AIWN_SCCP=1` the table above is unchanged, entry for entry: SCCP does
+not close the O0-vs-O2 gap on this corpus (the slop is dominated by memory
+traffic and redundant joins, not constant-heavy branches).  It is therefore
+not proposed for enabling; it stays opt-in.  Re-check when the corpus grows
+(EDG output, larger control-flow spaghetti) or when a branch-folding-capable
+CFG simplify lands.
