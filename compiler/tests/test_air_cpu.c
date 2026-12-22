@@ -31,6 +31,11 @@ int main(void) {
     assert(!air_isa_features("x86-64-v3", AIR_CPU_SSE2, &isa));
     assert(air_isa_features("x86-64-v3", v3, &isa));
     assert((isa.target_features & AIR_FEATURE_AVX2) && isa.use_avx);
+    /* Named levels never pull in a higher level's features. */
+    assert(!(isa.target_features & AIR_FEATURE_AVX512F));
+    assert(air_isa_features("x86-64-v2", v3 | AIR_CPU_AVX512F, &isa));
+    assert(!(isa.target_features & (AIR_FEATURE_AVX2 | AIR_FEATURE_AVX512F)));
+    assert(!isa.use_avx);
     assert(air_isa_features("native", v3 | AIR_CPU_AVX512F, &isa));
     assert(isa.target_features & AIR_FEATURE_AVX512F);
     assert(!air_isa_features("not-a-cpu", v3, &isa));

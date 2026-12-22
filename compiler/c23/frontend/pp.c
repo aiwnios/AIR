@@ -3341,6 +3341,12 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   if (!options->no_sse&&!options->assembler_i386&&options->target==FE_TARGET_X86_64) {
     from_string(p, "__SSE__ 1");
     from_string(p, "__SSE2__ 1");
+    if (options->march_avx) from_string(p, "__AVX__ 1");
+    if (options->march_avx2) from_string(p, "__AVX2__ 1");
+    if (options->march_fma) from_string(p, "__FMA__ 1");
+    if (options->march_bmi) from_string(p, "__BMI__ 1");
+    if (options->march_bmi2) from_string(p, "__BMI2__ 1");
+    if (options->march_avx512) from_string(p, "__AVX512F__ 1");
   }
 #endif
   if (options->short_wchar) {

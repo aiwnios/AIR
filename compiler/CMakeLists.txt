@@ -312,6 +312,13 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_march_unknown COMMAND "${CMAKE_CURRENT_BINARY_DIR}/aircc"
       -march=not-a-cpu -fsyntax-only "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/march_smoke.c")
     set_tests_properties(air_c23_march_unknown PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME air_c23_march_predef COMMAND "${CMAKE_CURRENT_BINARY_DIR}/aircc"
+      -march=native -fsyntax-only "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/march_predef.c")
+    add_test(NAME air_c23_march_noavx COMMAND "${CMAKE_CURRENT_BINARY_DIR}/aircc"
+      -march=native -mno-avx -DNO_AVX -fsyntax-only "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/march_predef.c")
+    add_test(NAME air_c23_march_cross COMMAND "${CMAKE_CURRENT_BINARY_DIR}/aircc"
+      --target=aarch64-linux-gnu -march=native -fsyntax-only "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/march_smoke.c")
+    set_tests_properties(air_c23_march_cross PROPERTIES WILL_FAIL TRUE)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/backend/check_aircc_rv64.py")
       add_test(NAME air_c23_cross_rv64 COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/backend/check_aircc_rv64.py"
