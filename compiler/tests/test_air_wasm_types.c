@@ -2,6 +2,7 @@
  * and call_indirect references the callee's type, not the caller's. */
 #include "air/air.h"
 #include <assert.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -162,8 +163,16 @@ static void check(int with_resolver, const char *path) {
   assert(types[1].params == 2 && types[1].ret == 1);
   assert(calltypes[0] == 0 && calltypes[1] == 1 && calltypes[2] == 1);
   if (path) {
+    /* Not inside assert(): a Release build (NDEBUG) would remove the write
+     * and leave an empty file that still "passes". */
     FILE *out=fopen(path,"wb");
-    assert(out && fwrite(code.bytes,1,code.size,out)==code.size && fclose(out)==0);
+    if (!out) { fprintf(stderr, "cannot open %s\n", path); exit(1); }
+    if (fwrite(code.bytes,1,code.size,out)!=code.size) {
+      fprintf(stderr, "short write to %s\n", path);
+      fclose(out);
+      exit(1);
+    }
+    if (fclose(out)) { fprintf(stderr, "cannot close %s\n", path); exit(1); }
   }
   air_machine_code_dispose(&code);
 }
