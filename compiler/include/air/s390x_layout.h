@@ -800,8 +800,7 @@ static void s390x_bitop(S390xLayout *l, unsigned op, int lock) {
     }
     s390x_rre(s, 0xb980u, byte_v, bit); /* ngr */
   } else {
-    s390x_mov(s, mask_r, bit);          /* preserve bit mask in r3? Wait: s390x_rmw uses r2..r5! */
-    /* Save bit mask in stack scratch l->saved while s390x_rmw executes. */
+    /* s390x_rmw uses r2..r5, so keep the bit mask only in stack scratch. */
     s390x_stack(l, 0, bit, l->saved, 0);
     if (op == 2) {
       s390x_imm(s, tmp, UINT64_MAX);
