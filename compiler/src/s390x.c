@@ -14,7 +14,8 @@ int air_codegen_s390x(AirFunction *f, AirAllocation *a, AirMachineCode *out,
     for (unsigned i = 0; i < off.nblob_refs; i++) {
       const AirS390xBlobRef *r = &off.blob_refs[i];
       relocs->items[relocs->count++] = (AirReloc){
-        AIR_RELOC_S390X_REL, r->site, (unsigned)r->data_idx, r->extra, 6
+        r->plt ? AIR_RELOC_S390X_PLT : AIR_RELOC_S390X_REL,
+        r->site, (unsigned)r->data_idx, r->extra, 6
       };
     }
   }

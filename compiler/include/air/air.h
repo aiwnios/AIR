@@ -43,6 +43,7 @@ typedef enum {
   AIR_RELOC_WASM_TYPE,  /* Wasm object: call_indirect type index at `site`. */
   AIR_RELOC_E2K_LITERAL64, /* 8 bytes: LE high word followed by LE low word. */
   AIR_RELOC_S390X_REL, /* 6-byte larl with 32-bit signed halfword disp at +2. */
+  AIR_RELOC_S390X_PLT, /* Same field, but a brasl/jg call target (R_390_PLT32DBL). */
   AIR_RELOC_X64_ABS32, AIR_RELOC_X64_ABS32S, /* ELF absolute 32-bit address */
   AIR_RELOC_X64_TLSGD /* ELF general-dynamic TLS index */
 } AirRelocKind;

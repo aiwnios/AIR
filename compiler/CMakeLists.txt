@@ -452,6 +452,10 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_gnu_no_stack_clash COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-stack-clash-default/run.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    add_test(NAME air_c23_s390x_direct_call COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/s390x-direct-call/run.sh"
+      "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    set_tests_properties(air_c23_s390x_direct_call PROPERTIES SKIP_RETURN_CODE 77)
     find_program(AIR_C23_GCC_REFERENCE gcc)
     if(AIR_C23_GCC_REFERENCE)
       # Direct-mode smoke tests that predate this test list and were not

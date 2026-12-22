@@ -1716,15 +1716,18 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
     emit_marks_until(out,s,code,r.site,&used,&next_cfi,&next_debug);
     byte_run(out,code->bytes+used,r.site-used);
     if(r.kind==AIR_RELOC_RAW){used=r.site+emit_raw_text(out,s,&r,code->bytes,code->size);continue;}
-    if(r.kind==AIR_RELOC_S390X_REL){
-      /* 6-byte larl: 2-byte opcode then a 32-bit signed halfword displacement.
-         R_390_PC32DBL is defined against the displacement field, so the linker
-         applies S + A - P and halves it. */
+    if(r.kind==AIR_RELOC_S390X_REL||r.kind==AIR_RELOC_S390X_PLT){
+      /* 6-byte larl/brasl/jg: 2-byte opcode then a 32-bit signed halfword
+         displacement. The relocation is defined against the displacement
+         field, so the linker applies S + A - P and halves it. Calls name a
+         function target and use the PLT relocation so a preemptible callee
+         can be redirected. */
       if(r.id>=symbols->len||code->size-r.site<6)
         fe_error((SrcLoc){0},"CIR backend: invalid s390x relocation");
       const Sym *sym=&symbols->data[r.id];
       byte_run(out,code->bytes+r.site,2);
-      fprintf(out,"\t.reloc ., R_390_PC32DBL, ");
+      fprintf(out,"\t.reloc ., %s, ",
+              r.kind==AIR_RELOC_S390X_PLT?"R_390_PLT32DBL":"R_390_PC32DBL");
       if(sym->cell)fprintf(out,".Lair_cir_slot_%u",r.id);else quoted(out,sym->name);
       /* R_390_PC32DBL is defined against the field address (instruction+2)
          while larl adds 2*halfwords to the instruction address, so the

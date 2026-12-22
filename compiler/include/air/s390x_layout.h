@@ -31,6 +31,7 @@ typedef struct {
   unsigned site;
   int data_idx;
   int64_t extra;
+  uint8_t plt; /* relocation is a call target (R_390_PLT32DBL), not larl data */
 } AirS390xBlobRef;
 
 typedef struct {
@@ -339,7 +340,7 @@ static void s390x_float_result(S390xLayout *l, unsigned id, unsigned fsrc) {
     s390x_stack(l, 0, fsrc, l->spill + (unsigned)l->a->spill[id] * 8, 1);
 }
 
-static int s390x_blob(S390xLayout *l, unsigned reg, int idx, int64_t extra) {
+static int s390x_record_blob(S390xLayout *l, int idx, int64_t extra, int plt) {
   AirS390xOffsets *o = l->off;
   if (o->nblob_refs == o->blob_cap) {
     unsigned cap = o->blob_cap ? o->blob_cap * 2 : 16;
@@ -348,14 +349,35 @@ static int s390x_blob(S390xLayout *l, unsigned reg, int idx, int64_t extra) {
     o->blob_refs = refs;
     o->blob_cap = cap;
   }
+  o->blob_refs[o->nblob_refs++] =
+      (AirS390xBlobRef){l->s->len, idx, extra, (uint8_t)(plt != 0)};
+  return 1;
+}
+
+static int s390x_blob(S390xLayout *l, unsigned reg, int idx, int64_t extra) {
   /* larl requires a 2-byte aligned target. Keep any odd byte addend out of the
    * larl relocation and adjust afterwards with lay/aghi if needed. */
   int64_t even_extra = extra & ~1LL;
   int64_t odd_fix = extra - even_extra;
-  o->blob_refs[o->nblob_refs++] = (AirS390xBlobRef){l->s->len, idx, even_extra};
+  if (!s390x_record_blob(l, idx, even_extra, 0)) return 0;
   s390x_larl(l->s, reg, 0);
   if (odd_fix)
     s390x_addr(l->s, reg, reg, odd_fix, l->tmp);
+  return 1;
+}
+
+/* Direct PC-relative call/jump. The 6-byte RIL form has the same
+ * opcode+halfword-displacement shape as larl, so it reuses the S390X_REL
+ * relocation record (with the PLT relocation kind). */
+static int s390x_direct_call(S390xLayout *l, int idx) {
+  if (!s390x_record_blob(l, idx, 0, 1)) return 0;
+  s390x_ril(l->s, 0xc0u, 14u, 0x5u, 0); /* brasl %r14, target */
+  return 1;
+}
+
+static int s390x_direct_jump(S390xLayout *l, int idx) {
+  if (!s390x_record_blob(l, idx, 0, 1)) return 0;
+  s390x_ril(l->s, 0xc0u, 15u, 0x4u, 0); /* jg target (brcl 15) */
   return 1;
 }
 
@@ -528,6 +550,11 @@ static int s390x_tail_call(S390xLayout *l, const AirValue *v, int frameless) {
       s390x_read(l, arg->val, a.reg);
     }
   }
+  if (call->is_short == 2) {
+    /* Direct sibling tail call: a real branch, not a load from a JIT cell. */
+    if (!frameless) s390x_epilogue_body(l);
+    return s390x_direct_jump(l, call->short_data_idx);
+  }
   if (call->is_short) {
     if (!s390x_blob(l, l->tmp, call->short_data_idx, 0)) return 0;
     s390x_mem(s, 1, l->tmp, l->tmp, 0, 8, 0, 0, l->t0);
@@ -560,6 +587,11 @@ static int s390x_call(S390xLayout *l, const AirValue *v) {
     } else {
       s390x_read(l, arg->val, a.reg);
     }
+  }
+  if (call->is_short == 2) {
+    /* Direct call: the symbol is the callee, not a pointer cell holding its
+     * address. is_short==1 keeps the JIT-cell indirection below. */
+    return s390x_direct_call(l, call->short_data_idx);
   }
   if (call->is_short) {
     if (!s390x_blob(l, l->tmp, call->short_data_idx, 0)) return 0;

@@ -664,7 +664,7 @@ static int tier_patch_internal_reloc(AirTarget target, uint8_t *base_rw,
     return 1;
   }
   case AIR_TARGET_S390X: {
-    if (r->kind != AIR_RELOC_S390X_REL) return 0;
+    if (r->kind != AIR_RELOC_S390X_REL && r->kind != AIR_RELOC_S390X_PLT) return 0;
     if (!s390x_patch_relative(base_rw + site, tgt - (int64_t)site)) return -1;
     return 1;
   }
