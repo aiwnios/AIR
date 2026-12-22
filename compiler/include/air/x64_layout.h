@@ -2233,6 +2233,15 @@ static void x64_emit_epilogue(X64Stream *s, const AirFunction *f, const X64Layou
   else x64_ret(s);
 }
 
+/* A return is cold when PGO says the block never ran, or without a profile
+ * when it sits outside every lexical loop interval. Only cold exits pay for
+ * an extra jump to a shared epilogue. */
+static int x64_cold_return(const AirFunction *f, unsigned k) {
+  /* Without block frequency there is no proof an exit is cold, and adding a
+     jump to a hot return costs more than the saved epilogue bytes. */
+  return f->block_counts && f->block_counts[k] == 0;
+}
+
 static void x64_emit_fcmp(X64Stream *s, AirCc cc, unsigned dst, unsigned a_xmm,
                           unsigned b_xmm, unsigned tmp, int single) {
   /* ucomisd sets ZF=1,PF=1,CF=1 on NaN. */
@@ -2935,7 +2944,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   int cmp_copy_pins_ok = -1;
   /* ---- Blocks ---- */
   /* First ordinary return emits the epilogue; later ones jump to it. */
-  unsigned shared_epilogue = UINT32_MAX;
+  unsigned shared_epilogue = UINT32_MAX, shared_epilogue_bytes = 0;
   for (unsigned pos = 0; pos < f->nb; pos++) {
     unsigned k = pgo_order ? pgo_order[pos] : pos;
     unsigned next_k = pgo_order ? (pos + 1 < f->nb ? pgo_order[pos + 1] : UINT32_MAX)
@@ -4612,14 +4621,20 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned gr = x64_read_gpr(s, f, a, L, b->result, ret_g);
           x64_mov(s, ret_g, gr);
         }
-        if ((f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) &&
-            !L->leaf_noframe && shared_epilogue != UINT32_MAX) {
+        int share = (f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) &&
+                    !L->leaf_noframe && shared_epilogue != UINT32_MAX &&
+                    shared_epilogue_bytes > 5 && x64_cold_return(f, k);
+        if (share) {
           unsigned site = x64_jmp_rel32(s);
           x64_patch_rel32(s, site, (int32_t)(shared_epilogue - (site + 4)));
         } else {
-          if ((f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) && !L->leaf_noframe)
-            shared_epilogue = s->len;
+          unsigned start = s->len;
           x64_emit_epilogue(s, f, L);
+          if ((f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) &&
+              !L->leaf_noframe && shared_epilogue == UINT32_MAX) {
+            shared_epilogue = start;
+            shared_epilogue_bytes = s->len - start;
+          }
         }
       }
     } else if (b->exit == AIR_JMP) {

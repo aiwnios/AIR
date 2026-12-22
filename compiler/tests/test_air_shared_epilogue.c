@@ -28,8 +28,9 @@ static void fixture(AirValue *v, AirBlock *b, AirFunction *f) {
   b[0] = (AirBlock){.start=0, .end=1, .exit=AIR_JNZ, .result=0, .target=2};
   b[1] = (AirBlock){.start=1, .end=2, .exit=AIR_RET, .result=1};
   b[2] = (AirBlock){.start=2, .end=3, .exit=AIR_RET, .result=2};
+  static uint32_t counts[3] = {100, 0, 0};
   *f = (AirFunction){.v=v, .nv=3, .block=b, .nb=3, .argc=1, .param_f64=abi,
-                     .npins=5};
+                     .npins=5, .block_counts=counts};
   for (int i = 0; i < 5; i++) f->pin_regs[i] = pins[i];
 }
 
@@ -90,5 +91,18 @@ int main(void) {
   assert(len_on < len_off);
   printf("air_shared_epilogue: ok (%u -> %u bytes)\n", len_off, len_on);
   release(&on);
+
+  /* No block frequency: the flag must not add a jump. */
+  fixture(v, b, &f);
+  f.block_counts = NULL;
+  Compiled noprof = {0};
+  compile(&f, AIR_X64_OPT_SHARED_EPILOGUE, &noprof);
+  fixture(v, b, &f);
+  f.block_counts = NULL;
+  Compiled plain = {0};
+  compile(&f, 0, &plain);
+  assert(noprof.code.len == plain.code.len);
+  release(&noprof);
+  release(&plain);
   return 0;
 }
