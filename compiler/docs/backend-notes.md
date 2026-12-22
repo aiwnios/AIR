@@ -57,7 +57,11 @@ widening above to counted loops over contiguous memory whose addresses are
 * reduce: `acc = acc OP a[i]` for xor, 64-bit sum, and min/max.
 
 The loop must be natural with one preheader, `i` initialized to zero and
-incremented by one, and a loop-invariant limit. Every write range is checked
+incremented by one, and a loop-invariant limit. Both the canonical while shape
+(body jumps to header) and the rotated C23 shape (header, body, separate latch
+that increments `i` and jumps back) are recognized, including the `sext`/
+`zext`/`copy` wrappers the C frontend puts around the induction variable,
+limit and stored values. Every write range is checked
 against every read range: statically disjoint frame spans are accepted
 directly, exact element-wise in-place is safe, and otherwise a one-time
 runtime overlap guard branches back to the untouched scalar header. The same

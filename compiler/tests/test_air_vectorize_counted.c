@@ -122,6 +122,39 @@ static void build_reduce(Fx *x, unsigned w, int sign, int kind) {
   assert(air_valid(&x->f));
 }
 
+/* Mirror the AIR the C23 frontend emits for a simple counted loop:
+ * rotated CFG (entry -> header -> body -> latch -> header) with the
+ * induction, limit and values living in AirVar slots wrapped in sexts. */
+static void build_rotated_fill(Fx *x, unsigned width) {
+  begin(x,1);
+  unsigned a=ARG(x,0), n=ARG(x,1), k=ARG(x,2), zero=IMM(x,0);
+  SET(x,0,a);
+  SET(x,1,E(x,AIR_SEXT,AIR_U64,n,0,0,4,0));
+  SET(x,2,E(x,AIR_SEXT,AIR_U64,k,0,0,4,0));
+  SET(x,3,E(x,AIR_SEXT,AIR_U64,E(x,AIR_SEXT,AIR_U64,zero,0,0,4,0),0,0,4,0));
+  seal(x,AIR_JMP,0,2);
+  /* body (block 1) */
+  unsigned i=GET(x,3), off=BIN(x,AIR_MUL,i,IMM(x,width));
+  unsigned addr=ADDR(x,GET(x,0),off);
+  unsigned val=E(x,AIR_SEXT,AIR_U64,GET(x,2),0,0,4,0);
+  ST(x,addr,val,width);
+  seal(x,AIR_JMP,0,4);
+  /* header/test (block 2) */
+  unsigned ci=GET(x,3), cn=GET(x,1), cext=E(x,AIR_SEXT,AIR_U64,cn,0,0,4,0);
+  unsigned rel=CMP(x,AIR_CC_SLT,ci,cext), z=IMM(x,0);
+  unsigned j=E(x,AIR_ICMP,AIR_BOOL,rel,z,0,AIR_CC_NE,0);
+  seal(x,AIR_JNZ,j,1);
+  /* exit (block 3) */
+  seal(x,AIR_RET,IMM(x,0),0);
+  /* latch (block 4) */
+  unsigned one=IMM(x,1), s1=E(x,AIR_SEXT,AIR_U64,one,0,0,4,0);
+  unsigned add=BIN(x,AIR_ADD,GET(x,3),s1);
+  unsigned s2=E(x,AIR_SEXT,AIR_U64,add,0,0,4,0);
+  SET(x,3,E(x,AIR_SEXT,AIR_U64,s2,0,0,4,0));
+  seal(x,AIR_JMP,0,2);
+  assert(air_valid(&x->f));
+}
+
 static int widened_on(const Fx *x, AirTarget t, AirFunction *w) {
   if (!air_vectorize_counted_loop(&x->f,w,t)) return 0;
   unsigned vec=0;
@@ -147,6 +180,7 @@ static void set_limit_imm(Fx *x, uint64_t n) {
 
 #if defined(__linux__) && defined(__x86_64__)
 typedef uint64_t (*Call5)(void *, void *, void *, uint64_t, uint64_t);
+typedef uint64_t (*CallMix)(void *, uint64_t, uint64_t, uint64_t, uint64_t);
 
 static void *exec_code(const AirMachineCode *c) {
   void *p=mmap(NULL,c->size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -229,6 +263,26 @@ static void ordinary_signed_bounds(void) {
 #endif
   }
 }
+#if defined(__linux__) && defined(__x86_64__)
+static void differential_rotated_fill(Fx *x, unsigned width, uint64_t n,
+                                      unsigned value, unsigned dstoff) {
+  AirMachineCode vec={0}, scalar={0};
+  x->f.loop_vectorize=0; x->f.use_cfg_analysis=0;
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x->f,&scalar));
+  x->f.loop_vectorize=1; x->f.use_cfg_analysis=1;
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x->f,&vec));
+  void *v=exec_code(&vec), *s=exec_code(&scalar);
+  uint8_t in[GBUF], want[GBUF], got[GBUF];
+  uint64_t seed=99;
+  for (unsigned i=0;i<GBUF;i++) { seed=seed*UINT64_C(6364136223846793005)+1; in[i]=(uint8_t)(seed>>56); }
+  memcpy(want,in,GBUF); memcpy(got,in,GBUF);
+  CallMix cs=(CallMix)s, cv=(CallMix)v;
+  uint64_t rs=cs(want+dstoff,n,value,0,0), rv=cv(got+dstoff,n,value,0,0);
+  assert(rs==rv && !memcmp(want,got,GBUF));
+  assert(!munmap(v,vec.size) && !munmap(s,scalar.size));
+  air_machine_code_dispose(&vec); air_machine_code_dispose(&scalar);
+}
+#endif
 
 static void negative_cases(void) {
   Fx x;
@@ -291,6 +345,21 @@ int main(void) {
   Fx x;
   ordinary_signed_bounds();
   negative_cases();
+  build_rotated_fill(&x,4);
+  assert(widened(&x,&(AirFunction){0}));
+  {
+    AirMachineCode code={0};
+    assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&code));
+    air_machine_code_dispose(&code);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  for (unsigned w=4;w<=8;w*=2) {
+    build_rotated_fill(&x,w);
+    for (uint64_t n=0;n<=40;n++) differential_rotated_fill(&x,w,n,0x5a,0);
+    build_rotated_fill(&x,w);
+    differential_rotated_fill(&x,w,64,0x1234,w); /* unaligned */
+  }
+#endif
   for (unsigned w=1;w<=8;w*=2) {
     build_fill(&x,w,0,0x5a);
     assert(widened(&x,&(AirFunction){0}));
