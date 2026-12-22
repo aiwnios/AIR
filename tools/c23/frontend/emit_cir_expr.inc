@@ -56,13 +56,22 @@ static CV cfield_read(CL *c,const Expr *e,CV p){
   Type byte=*c->u8;
   if(e->type->is_volatile)byte.is_volatile=true;
   CV v=ccarrier_bits(c,u,0,0,e->loc);
-  for(unsigned i=0;i<(off+width+7)/8;i++){
+  unsigned bytes=(off+width+7)/8;
+  for(unsigned i=0;i<bytes&&i<16;i++){
     CV q=cptroff(c,p,cint(c,c->i64,i,e->loc),e->loc);
     CV b=ccast(c,&byte,cload(c,&byte,q,e->loc),u,e->loc);
     if(i)b=cbinary(c,X_SHL,u,b,ccarrier_bits(c,u,i*8,0,e->loc),e->loc);
     v=cbinary(c,X_OR,u,v,b,e->loc);
   }
   if(off)v=cbinary(c,X_SHR,u,v,ccarrier_bits(c,u,off,0,e->loc),e->loc);
+  if(bytes>16){
+    /* A packed field can start inside a byte and continue past the 128-bit
+       carrier. Since width<=128 and off<8, only the next byte contributes. */
+    CV q=cptroff(c,p,cint(c,c->i64,16,e->loc),e->loc);
+    CV hi=ccast(c,&byte,cload(c,&byte,q,e->loc),u,e->loc);
+    v=cbinary(c,X_OR,u,v,
+      cbinary(c,X_SHL,u,hi,ccarrier_bits(c,u,128-off,0,e->loc),e->loc),e->loc);
+  }
   if(width<u->bits){
     uint64_t lo,hi;cwidth_mask(width,&lo,&hi);
     v=cbinary(c,X_AND,u,v,ccarrier_bits(c,u,lo,hi,e->loc),e->loc);
@@ -82,17 +91,31 @@ static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
     bool wide=w>64||off+w>64;
     Type *u=wide?fe_integer(128,true,6):c->u64;
     uint64_t mlo,mhi;cwidth_mask(w,&mlo,&mhi);cbits_shift_left(&mlo,&mhi,off);
-    Type byte=*c->u8;SrcLoc l=lhs->loc;CV bits=ccast(c,lhs->type,v,u,l);
+    Type byte=*c->u8;SrcLoc l=lhs->loc;CV raw=ccast(c,lhs->type,v,u,l);
     if(lhs->type->is_volatile)byte.is_volatile=true;
-    if(off)bits=cbinary(c,X_SHL,u,bits,ccarrier_bits(c,u,off,0,l),l);
+    CV bits=off?cbinary(c,X_SHL,u,raw,ccarrier_bits(c,u,off,0,l),l):raw;
     CV truncated=cbinary(c,X_AND,u,bits,ccarrier_bits(c,u,mlo,mhi,l),l);
-    for(unsigned i=0;i<(off+w+7)/8;i++){
+    unsigned bytes=(off+w+7)/8;
+    for(unsigned i=0;i<bytes&&i<16;i++){
       uint8_t m=(uint8_t)(i<8?mlo>>(i*8):mhi>>((i-8)*8));
       CV q=cptroff(c,p,cint(c,c->i64,i,l),l);
       CV tmp=i?cbinary(c,X_SHR,u,truncated,ccarrier_bits(c,u,8*i,0,l),l):truncated;
       CV b=ccast(c,u,tmp,&byte,l);
       if(m!=255)b=cbinary(c,X_OR,&byte,b,cbinary(c,X_AND,&byte,cload(c,&byte,q,l),cint(c,&byte,(unsigned char)~m,l),l),l);
       cstore(c,&byte,q,b,l);
+    }
+    if(bytes>16){
+      /* Bits 128.. of (value << off) belong to the byte after the carrier. */
+      uint64_t elo,ehi;cwidth_mask(off+w-128,&elo,&ehi);
+      unsigned char em=(unsigned char)elo;
+      CV q=cptroff(c,p,cint(c,c->i64,16,l),l);
+      CV src=ccast(c,u,cbinary(c,X_SHR,u,raw,ccarrier_bits(c,u,128-off,0,l),l),&byte,l);
+      CV b=cbinary(c,X_AND,&byte,src,cint(c,&byte,em,l),l);
+      if(em!=255)
+        b=cbinary(c,X_OR,&byte,b,cbinary(c,X_AND,&byte,cload(c,&byte,q,l),cint(c,&byte,(unsigned char)~em,l),l),l);
+      cstore(c,&byte,q,b,l);
+      truncated=cbinary(c,X_OR,u,truncated,
+        cbinary(c,X_SHL,u,ccast(c,&byte,src,u,l),ccarrier_bits(c,u,128-off,0,l),l),l);
     }
     if(off)truncated=cbinary(c,X_SHR,u,truncated,ccarrier_bits(c,u,off,0,l),l);
     if(w<u->bits&&!lhs->type->uns){
