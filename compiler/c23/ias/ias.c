@@ -305,44 +305,146 @@ static int secbase(As *a) {
   }
   return s->base;
 }
-static Expr expr(As *a, char **p) {
-  Expr e = {-1, -1, 0};
-  int sign = 1;
+static Expr ex_add(As *a, Expr x, Expr y, int sub) {
+  if (sub) {
+    int t = y.pos;
+    y.pos = y.neg;
+    y.neg = t;
+    y.k = 0 - y.k;
+  }
+  if (x.pos >= 0 && y.pos >= 0)
+    die(a, 1, "unsupported symbol sum");
+  if (x.neg >= 0 && y.neg >= 0)
+    die(a, 1, "unsupported symbol sum");
+  return (Expr){x.pos >= 0 ? x.pos : y.pos, x.neg >= 0 ? x.neg : y.neg,
+                x.k + y.k};
+}
+static int absolute_expr(const Expr *e) { return e->pos < 0 && e->neg < 0; }
+static Expr ex_mul(As *a, Expr x, Expr y) {
+  if (absolute_expr(&x))
+    return (Expr){y.pos, y.neg, y.k * x.k};
+  if (absolute_expr(&y))
+    return (Expr){x.pos, x.neg, x.k * y.k};
+  die(a, 1, "unsupported symbol product");
+  return (Expr){-1, -1, 0};
+}
+static Expr ex_abs_op(As *a, Expr x, Expr y, int op) {
+  if (!absolute_expr(&x) || !absolute_expr(&y))
+    die(a, 1, "operator requires absolute operands");
+  switch (op) {
+    case '/': if (!y.k) die(a, -1, "division by zero"); x.k /= y.k; break;
+    case '%': if (!y.k) die(a, -1, "division by zero"); x.k %= y.k; break;
+    case 1: x.k <<= y.k; break;
+    case 2: x.k >>= y.k; break;
+    case '&': x.k &= y.k; break;
+    case '^': x.k ^= y.k; break;
+    case '|': x.k |= y.k; break;
+  }
+  return x;
+}
+static Expr ex_or(As *a, char **p);
+static Expr primary(As *a, char **p) {
   space(p);
-  if (take(p, '-'))
-    sign = -1;
-  else
-    (void)take(p, '+');
+  if (take(p, '(')) {
+    Expr e = ex_or(a, p);
+    space(p);
+    if (!take(p, ')'))
+      die(a, -1, "missing ')'");
+    return e;
+  }
+  if (isnum(*p))
+    return (Expr){-1, -1, number(a, p)};
+  int id;
+  if (**p == '.' && !ident((*p)[1])) {
+    (*p)++;
+    id = secbase(a);
+    a->dot_seen = 1;
+    return (Expr){id, -1, a->sec[a->current].s.size};
+  }
+  id = nameref(a, p);
+  a->sym[id].referenced = 1;
+  return (Expr){id, -1, 0};
+}
+static Expr unary(As *a, char **p) {
+  space(p);
+  if (take(p, '-')) {
+    Expr e = unary(a, p);
+    e.k = 0 - e.k;
+    int t = e.pos;
+    e.pos = e.neg;
+    e.neg = t;
+    return e;
+  }
+  if (take(p, '+'))
+    return unary(a, p);
+  if (take(p, '~')) {
+    Expr e = unary(a, p);
+    if (!absolute_expr(&e))
+      die(a, 1, "'~' requires an absolute operand");
+    e.k = ~e.k;
+    return e;
+  }
+  return primary(a, p);
+}
+static Expr mul_expr(As *a, char **p) {
+  Expr e = unary(a, p);
   for (;;) {
     space(p);
-    if (isnum(*p)) {
-      uint64_t k = number(a, p);
-      e.k += sign > 0 ? k : 0 - k;
-    } else {
-      int id;
-      if (**p == '.' && !ident((*p)[1])) {
-        (*p)++;
-        id = secbase(a);
-        uint64_t k = a->sec[a->current].s.size;
-        a->dot_seen = 1;
-        e.k += sign > 0 ? k : 0 - k;
-      } else
-        id = nameref(a, p);
-      a->sym[id].referenced = 1;
-      int *slot = sign > 0 ? &e.pos : &e.neg;
-      if (*slot >= 0)
-        die(a, 1, "unsupported symbol sum");
-      *slot = id;
-    }
-    if (take(p, '+'))
-      sign = 1;
-    else if (take(p, '-'))
-      sign = -1;
-    else
-      break;
+    if (take(p, '*'))
+      e = ex_mul(a, e, unary(a, p));
+    else if (**p == '/' || **p == '%') {
+      int op = *(*p)++;
+      e = ex_abs_op(a, e, unary(a, p), op);
+    } else
+      return e;
   }
-  return e;
 }
+static Expr add_expr(As *a, char **p) {
+  Expr e = mul_expr(a, p);
+  for (;;) {
+    space(p);
+    if (take(p, '+'))
+      e = ex_add(a, e, mul_expr(a, p), 0);
+    else if (take(p, '-'))
+      e = ex_add(a, e, mul_expr(a, p), 1);
+    else
+      return e;
+  }
+}
+static Expr shift_expr(As *a, char **p) {
+  Expr e = add_expr(a, p);
+  for (;;) {
+    space(p);
+    if (p[0][0] == '<' && p[0][1] == '<') { *p += 2; e = ex_abs_op(a, e, add_expr(a, p), 1); }
+    else if (p[0][0] == '>' && p[0][1] == '>') { *p += 2; e = ex_abs_op(a, e, add_expr(a, p), 2); }
+    else return e;
+  }
+}
+static Expr and_expr(As *a, char **p) {
+  Expr e = shift_expr(a, p);
+  for (;;) {
+    space(p);
+    if (take(p, '&')) { if ((*p)[0] == '&') die(a, 1, "unsupported logical operator"); e = ex_abs_op(a, e, shift_expr(a, p), '&'); }
+    else return e;
+  }
+}
+static Expr xor_expr(As *a, char **p) {
+  Expr e = and_expr(a, p);
+  for (;;) {
+    space(p);
+    if (take(p, '^')) e = ex_abs_op(a, e, and_expr(a, p), '^');
+    else return e;
+  }
+}
+static Expr ex_or(As *a, char **p) {
+  Expr e = xor_expr(a, p);
+  for (;;) {
+    space(p);
+    if (take(p, '|')) { if ((*p)[0] == '|') die(a, 1, "unsupported logical operator"); e = ex_abs_op(a, e, xor_expr(a, p), '|'); }
+    else return e;
+  }
+}
+static Expr expr(As *a, char **p) { return ex_or(a, p); }
 static void append(As *a, const unsigned char *p, size_t n, unsigned fill) {
   Section *t = a->sec + a->current;
   uint64_t off = t->s.size;
@@ -894,9 +996,10 @@ static void directive(As *a, char *d, char *p) {
   else if (IS(".ascii") || IS(".asciz") || IS(".string"))
     emit_string(a, p, !IS(".ascii"));
   else if (IS(".zero") || IS(".space") || IS(".skip")) {
-    uint64_t n = number(a, &p), fill = 0;
+    Expr n_expr = expr(a, &p);
+    uint64_t n = absolute(a, n_expr), fill = 0;
     if (take(&p, ','))
-      fill = number(a, &p);
+      fill = absolute(a, expr(a, &p));
     if (fill > 255 || n > SIZE_MAX)
       die(a, -1, "fill out of range");
     end(a, p);
