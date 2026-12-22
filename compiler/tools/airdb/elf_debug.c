@@ -49,6 +49,10 @@ struct ElfDbg {
   const unsigned char *eh_frame;
   size_t eh_frame_sz;
   uint64_t eh_frame_addr;
+  const unsigned char *loclists;
+  size_t loclists_sz;
+  const unsigned char *debug_addr;
+  size_t debug_addr_sz;
   char **files;
   size_t nfiles, cfiles;
   LineRow *rows;
@@ -569,6 +573,7 @@ enum {
   DW_AT_linkage_name = 0x6e, DW_AT_specification = 0x47,
   DW_AT_abstract_origin = 0x31, DW_AT_MIPS_linkage_name = 0x2007,
   DW_AT_str_offsets_base = 0x72, DW_AT_addr_base = 0x73,
+  DW_AT_loclists_base = 0x8c, DW_AT_frame_base = 0x40,
 };
 enum {
   DW_FORM_addr = 0x01, DW_FORM_block2 = 0x03, DW_FORM_block4 = 0x04,
@@ -599,13 +604,19 @@ typedef struct {
   uint64_t bit_size, bit_offset, data_bit_offset, data_member_location;
   uint64_t encoding, count, upper_bound;
   uint64_t location_list;
+  uint64_t location_listx;
+  size_t cu_root;
+  uint64_t cu_loclists_base, cu_addr_base, cu_low_pc;
   const unsigned char *location_expr;
   uint16_t location_len;
+  const unsigned char *frame_base_expr;
+  uint16_t frame_base_len;
   unsigned addr_size;
   unsigned has_low_pc:1, has_high_pc:1, has_byte_size:1, has_bit_size:1;
   unsigned has_bit_offset:1, has_data_bit_offset:1, has_data_member_location:1;
   unsigned has_encoding:1, has_count:1, has_upper_bound:1;
-  unsigned has_location_list:1, has_location_expr:1, has_declaration:1;
+  unsigned has_location_list:1, has_location_listx:1, location_v5:1,
+           has_location_expr:1, has_frame_base_expr:1, has_declaration:1;
 } Die;
 
 typedef struct {
@@ -662,8 +673,10 @@ typedef struct {
   /* DWARF5 index forms: .debug_str_offsets/.debug_addr plus the bases that
    * DW_AT_str_offsets_base / DW_AT_addr_base publish on the CU DIE. */
   const unsigned char *str_offsets; size_t str_offsets_size;
-  const unsigned char *addr; size_t addr_size;
+  const unsigned char *addr; size_t addr_len;
   uint64_t str_offsets_base, addr_base;
+  uint64_t loclists_base;
+  uint64_t cu_low_pc;
 } DwarfStrings;
 typedef struct {
   uint64_t u;
@@ -686,11 +699,24 @@ static const char *resolve_strx(const DwarfStrings *strings, uint64_t index) {
   uint32_t off = rd32(strings->str_offsets + at);
   return off < strings->str_size ? (const char *)strings->str + off : "";
 }
+static int debug_addr_at(const ElfDbg *db, uint64_t base, uint64_t index,
+                         uint64_t *out) {
+  /* DWARF32, version 5, 64-bit addresses and no segment selector. */
+  if (!db->debug_addr || base < 8 || base > db->debug_addr_sz) return 0;
+  const unsigned char *head = db->debug_addr + base - 8;
+  uint32_t length = rd32(head);
+  uint64_t available = db->debug_addr_sz - (base - 4);
+  if (length == UINT32_MAX || length < 4 || length > available ||
+      rd16(head + 4) != 5 || head[6] != 8 || head[7] != 0 ||
+      index >= (length - 4) / 8u) return 0;
+  *out = rd64(db->debug_addr + base + index * 8u);
+  return 1;
+}
 static uint64_t resolve_addrx(const DwarfStrings *strings, uint64_t index,
                               unsigned addr_size) {
   if (!strings->addr || (addr_size != 4 && addr_size != 8)) return 0;
   size_t at = (size_t)strings->addr_base + (size_t)index * addr_size;
-  if (index > SIZE_MAX / addr_size || at + addr_size > strings->addr_size) return 0;
+  if (index > SIZE_MAX / addr_size || at + addr_size > strings->addr_len) return 0;
   return addr_size == 8 ? rd64(strings->addr + at) : rd32(strings->addr + at);
 }
 
@@ -865,7 +891,7 @@ static size_t die_index_at(const Dies *dies, uint64_t off) {
 
 static int collect_dies(Dies *dies, const unsigned char *info, size_t size,
                         const unsigned char *abbrev, size_t abbrev_size,
-                        DwarfStrings *strings) {
+                        const DwarfStrings *strings) {
   size_t pos = 0;
   while (pos + 11 <= size) {
     const size_t cu_base = pos;
@@ -916,7 +942,8 @@ static int collect_dies(Dies *dies, const unsigned char *info, size_t size,
      * on the CU DIE, so scan that DIE once just to publish the bases. */
     {
       DwarfReader pr = {info + pos, info + unit_end, addr_size};
-      uint64_t code2 = 0;
+      uint64_t code2 = 0, low_pc_index = 0;
+      int low_pc_is_index = 0;
       if (read_uleb(pr.p, pr.end, &pr.p, &code2)) {
         const Abbrev *a2 = (by_code && code2 <= max_code) ? by_code[code2]
                                                          : find_abbrev(&table, code2);
@@ -926,9 +953,17 @@ static int collect_dies(Dies *dies, const unsigned char *info, size_t size,
           if (!dwarf_form(&pr, a2->form[i2], &cu_strings, &fv2)) break;
           if (a2->attr[i2] == DW_AT_str_offsets_base) cu_strings.str_offsets_base = fv2.u;
           else if (a2->attr[i2] == DW_AT_addr_base) cu_strings.addr_base = fv2.u;
+          else if (a2->attr[i2] == DW_AT_loclists_base) cu_strings.loclists_base = fv2.u;
+          else if (a2->attr[i2] == DW_AT_low_pc) {
+            if (form_is_addrx(a2->form[i2])) { low_pc_index = fv2.u; low_pc_is_index = 1; }
+            else cu_strings.cu_low_pc = fv2.u;
+          }
         }
+        if (low_pc_is_index)
+          cu_strings.cu_low_pc = resolve_addrx(&cu_strings, low_pc_index, addr_size);
       }
     }
+    const size_t cu_root = dies->n;
     uint64_t parent = UINT64_MAX;
     uint64_t depth = 0;
     while (pos < unit_end) {
@@ -948,7 +983,12 @@ static int collect_dies(Dies *dies, const unsigned char *info, size_t size,
                                                      : find_abbrev(&table, code);
       if (!a) { free(by_code); free(table.v); return 0; }
       Die d = {.off = die_off, .parent = parent, .tag = (uint16_t)a->tag,
-               .addr_size = addr_size};
+               .addr_size = addr_size, .cu_root = cu_root};
+      if (dies->n == cu_root) {
+        d.cu_loclists_base = cu_strings.loclists_base;
+        d.cu_addr_base = cu_strings.addr_base;
+        d.cu_low_pc = cu_strings.cu_low_pc;
+      }
       DwarfReader r = {info + pos, info + unit_end, addr_size};
       for (unsigned i = 0; i < a->nattrs; ++i) {
         FormValue fv;
@@ -992,12 +1032,21 @@ static int collect_dies(Dies *dies, const unsigned char *info, size_t size,
         case DW_AT_count: d.count = fv.u; d.has_count = 1; break;
         case DW_AT_upper_bound: d.upper_bound = fv.u; d.has_upper_bound = 1; break;
         case DW_AT_declaration: d.has_declaration = 1; break;
+        case DW_AT_frame_base:
+          if (fv.is_block) {
+            d.frame_base_expr = fv.block; d.frame_base_len = (uint16_t)fv.len;
+            d.has_frame_base_expr = 1;
+          }
+          break;
         case DW_AT_location:
           if (fv.is_block) {
             d.location_expr = fv.block; d.location_len = (uint16_t)fv.len;
             d.has_location_expr = 1;
+          } else if (a->form[i] == DW_FORM_loclistx) {
+            d.location_listx = fv.u; d.has_location_listx = 1;
           } else {
             d.location_list = fv.u; d.has_location_list = 1;
+            d.location_v5 = version >= 5;
           }
           break;
         default: break;
@@ -1350,7 +1399,8 @@ static int build_function_index(ElfDbg *db) {
   return 1;
 }
 
-static const ElfDbgFunction *function_named_indexed(const ElfDbg *db, const char *name) {
+static const ElfDbgFunction *function_named_at(const ElfDbg *db, const char *name,
+                                                const uint64_t *addr) {
   if (!db || !name || !*name) return NULL;
   if (!db->func_name_index || !db->func_name_cap) return NULL;
   size_t cap = db->func_name_cap;
@@ -1359,9 +1409,94 @@ static const ElfDbgFunction *function_named_indexed(const ElfDbg *db, const char
     size_t slot = db->func_name_index[(pos + probe) & (cap - 1)];
     if (!slot) return NULL;
     const ElfDbgFunction *fn = &db->funcs[slot - 1];
-    if (!strcmp(fn->name, name)) return fn;
+    if ((!addr || fn->addr == *addr) && !strcmp(fn->name, name)) return fn;
   }
   return NULL;
+}
+
+/* Find the DWARF5 .debug_loclists expression covering pc.  Handles the
+ * standard DW_LLE encodings; startx forms resolve through .debug_addr. */
+static int loclists_expr_at(const ElfDbg *db, uint64_t off, uint64_t size,
+                            uint64_t addr_base,
+                            uint64_t base_addr, uint64_t pc, const uint8_t **expr,
+                            uint16_t *len) {
+  const unsigned char *sec = db->loclists;
+  if (size > db->loclists_sz) return 0;
+  const uint8_t *default_expr = NULL;
+  uint16_t default_len = 0;
+  uint64_t base = base_addr;
+  while (sec && off < size) {
+    uint8_t kind = sec[off++];
+    const unsigned char *q = sec + off, *end = sec + size;
+    uint64_t x = 0, y = 0, begin = 0, stop = 0;
+    int have_range = 0;
+    switch (kind) {
+    case 0x00: /* end_of_list */
+      *expr = default_expr; *len = default_len;
+      return default_expr != NULL;
+    case 0x01: /* base_addressx */
+      if (!read_uleb(q, end, &q, &x)) return 0;
+      if (!debug_addr_at(db, addr_base, x, &base)) return 0;
+      off = (size_t)(q - sec);
+      break;
+    case 0x02: /* startx_endx */
+      if (!read_uleb(q, end, &q, &x) || !read_uleb(q, end, &q, &y)) return 0;
+      if (!debug_addr_at(db, addr_base, x, &begin) ||
+          !debug_addr_at(db, addr_base, y, &stop)) return 0;
+      off = (size_t)(q - sec);
+      have_range = 1;
+      break;
+    case 0x03: /* startx_length */
+      if (!read_uleb(q, end, &q, &x) || !read_uleb(q, end, &q, &y)) return 0;
+      if (!debug_addr_at(db, addr_base, x, &begin) || y > UINT64_MAX - begin) return 0;
+      stop = begin + y;
+      off = (size_t)(q - sec);
+      have_range = 1;
+      break;
+    case 0x04: /* offset_pair */
+      if (!read_uleb(q, end, &q, &x) || !read_uleb(q, end, &q, &y)) return 0;
+      if (x > UINT64_MAX - base || y > UINT64_MAX - base) return 0;
+      begin = base + x; stop = base + y;
+      off = (size_t)(q - sec);
+      have_range = 1;
+      break;
+    case 0x05: { /* default_location */
+      uint64_t n = 0;
+      if (!read_uleb(q, end, &q, &n) || n > (uint64_t)(end - q) || n > UINT16_MAX) return 0;
+      default_expr = q; default_len = (uint16_t)n;
+      off = (size_t)(q - sec) + n;
+      break;
+    }
+    case 0x06: /* base_address */
+      if (size - off < 8) return 0;
+      base = rd64(sec + off); off += 8;
+      break;
+    case 0x07: /* start_end */
+      if (size - off < 16) return 0;
+      begin = rd64(sec + off); stop = rd64(sec + off + 8); off += 16;
+      have_range = 1;
+      break;
+    case 0x08: /* start_length */
+      if (size - off < 8) return 0;
+      begin = rd64(q); q += 8;
+      if (!read_uleb(q, end, &q, &y) || y > UINT64_MAX - begin) return 0;
+      stop = begin + y;
+      off = (size_t)(q - sec);
+      have_range = 1;
+      break;
+    default:
+      return 0;
+    }
+    if (have_range) {
+      uint64_t n = 0;
+      q = sec + off;
+      if (!read_uleb(q, end, &q, &n) || n > (uint64_t)(end - q) || n > UINT16_MAX) return 0;
+      off = (size_t)(q - sec);
+      if (pc >= begin && pc < stop) { *expr = q; *len = (uint16_t)n; return 1; }
+      off += (size_t)n;
+    }
+  }
+  return 0;
 }
 
 static void attach_locals(ElfDbg *db, const Dies *dies,
@@ -1376,11 +1511,12 @@ static void attach_locals(ElfDbg *db, const Dies *dies,
       owner = dies->v[owner].parent;
     if (owner == UINT64_MAX) continue;
     const Die *sp = &dies->v[owner];
-    ElfDbgFunction *fn = (ElfDbgFunction *)function_named_indexed(
-        db, sp->name ? sp->name : sp->linkage_name);
+    ElfDbgFunction *fn = (ElfDbgFunction *)function_named_at(
+        db, sp->linkage_name ? sp->linkage_name : sp->name,
+        sp->has_low_pc ? &sp->low_pc : NULL);
     if (!fn) continue;
-    if (fn->frame_base.kind == ELF_LOC_NONE && sp->has_location_expr)
-      location_expression(sp->location_expr, sp->location_len, &fn->frame_base);
+    if (fn->frame_base.kind == ELF_LOC_NONE && sp->has_frame_base_expr)
+      location_expression(sp->frame_base_expr, sp->frame_base_len, &fn->frame_base);
     const Die *decl = decl_die(dies, d, 0);
     if (!decl || !decl->name || !*decl->name) continue;
     int duplicate = 0;
@@ -1396,13 +1532,46 @@ static void attach_locals(ElfDbg *db, const Dies *dies,
     int reg = -1;
     int64_t frame = 0;
     ElfDbgLocalLoc loc_desc = {0};
-    if (decl->has_location_expr) {
-      location_expression(decl->location_expr, decl->location_len, &loc_desc);
-    } else if (decl->has_location_list) {
-      const unsigned char *expr = NULL;
-      uint16_t len = 0;
-      if (loclist_first(loc, loc_size, decl->location_list, &expr, &len))
-        location_expression(expr, len, &loc_desc);
+    const Die *placed = (d->has_location_expr || d->has_location_listx ||
+                         d->has_location_list) ? d : decl;
+    const Die *cu = &dies->v[placed->cu_root];
+    if (placed->has_location_expr) {
+      location_expression(placed->location_expr, placed->location_len, &loc_desc);
+    } else if (placed->addr_size == 8 && placed->has_location_listx) {
+      /* DWARF32 lists: offsets are relative to the owning CU's table base. */
+      uint64_t base = cu->cu_loclists_base;
+      if (db->loclists && base >= 12 && base <= db->loclists_sz) {
+        const unsigned char *head = db->loclists + base - 12;
+        uint64_t end = base - 8 + rd32(head);
+        uint64_t count = rd32(head + 8);
+        if (rd32(head) != UINT32_MAX && end >= base && end <= db->loclists_sz &&
+            rd16(head + 4) == 5 && head[6] == 8 && head[7] == 0 &&
+            count <= (end - base) / 4 && placed->location_listx < count) {
+          uint64_t off = rd32(db->loclists + base + placed->location_listx * 4);
+          if (off >= count * 4 && off < end - base) {
+            loc_desc.kind = ELF_LOC_LOCLIST;
+            loc_desc.list_offset = base + off;
+            loc_desc.list_end = end;
+          }
+        }
+      }
+    } else if (placed->has_location_list) {
+      if (placed->location_v5) {
+        if (placed->addr_size == 8 && placed->location_list < db->loclists_sz) {
+          loc_desc.kind = ELF_LOC_LOCLIST;
+          loc_desc.list_offset = placed->location_list;
+          loc_desc.list_end = db->loclists_sz;
+        }
+      } else {
+        const unsigned char *expr = NULL;
+        uint16_t len = 0;
+        if (loclist_first(loc, loc_size, placed->location_list, &expr, &len))
+          location_expression(expr, len, &loc_desc);
+      }
+    }
+    if (loc_desc.kind == ELF_LOC_LOCLIST) {
+      loc_desc.addr_base = cu->cu_addr_base;
+      loc_desc.base_addr = cu->cu_low_pc;
     }
     loc_desc.size = type.size;
     loc_desc.is_signed = type.storage == AIR_STORAGE_SIGNED_INTEGER;
@@ -1451,7 +1620,7 @@ static void parse_debug_info(ElfDbg *db, const unsigned char *info, size_t info_
   if (!info || !abbrev) return;
   Dies dies = {0};
   DwarfStrings strings = {str, str_size, line_str, line_str_size,
-                          str_offsets, str_offsets_size, addr, addr_size, 0, 0};
+                          str_offsets, str_offsets_size, addr, addr_size, 0, 0, 0, 0};
   if (collect_dies(&dies, info, info_size, abbrev, abbrev_size, &strings)) {
     if (build_child_index(&dies))
       attach_locals(db, &dies, loc, loc_size);
@@ -1585,10 +1754,10 @@ ElfDbg *elf_dbg_open(const char *path, const char **why) {
   size_t symtab_sz = 0, sym_entsize = 24, strtab_sz = 0;
   const unsigned char *dline = NULL, *dline_str = NULL, *dstr = NULL;
   const unsigned char *dinfo = NULL, *dabbrev = NULL, *dloc = NULL;
-  const unsigned char *dstr_offsets = NULL, *daddr = NULL;
+  const unsigned char *dstr_offsets = NULL, *daddr = NULL, *dloclists = NULL;
   size_t dline_sz = 0, dline_str_sz = 0, dstr_sz = 0;
   size_t dinfo_sz = 0, dabbrev_sz = 0, dloc_sz = 0;
-  size_t dstr_offsets_sz = 0, daddr_sz = 0;
+  size_t dstr_offsets_sz = 0, daddr_sz = 0, dloclists_sz = 0;
 #if defined(AIR_ENABLE_REFLECTION)
   const unsigned char *areflect = NULL;
   size_t areflect_sz = 0;
@@ -1646,6 +1815,8 @@ ElfDbg *elf_dbg_open(const char *path, const char **why) {
       dstr_offsets = data; dstr_offsets_sz = dsize;
     } else if (!strcmp(logical, ".debug_addr")) {
       daddr = data; daddr_sz = dsize;
+    } else if (!strcmp(logical, ".debug_loclists")) {
+      dloclists = data; dloclists_sz = dsize;
 #if defined(AIR_ENABLE_REFLECTION)
     } else if (!strcmp(logical, AIR_REFLECT_SECTION_NAME)) {
       areflect = data; areflect_sz = dsize;
@@ -1740,6 +1911,10 @@ ElfDbg *elf_dbg_open(const char *path, const char **why) {
   /* .debug_info is optional: C23 line-only objects and older toolchains
    * simply have no declarations. A malformed info section never discards
    * the already decoded line table. */
+  db->loclists = dloclists;
+  db->loclists_sz = dloclists_sz;
+  db->debug_addr = daddr;
+  db->debug_addr_sz = daddr_sz;
   parse_debug_info(db, dinfo, dinfo_sz, dabbrev, dabbrev_sz,
                    dstr, dstr_sz, dline_str, dline_str_sz, dloc, dloc_sz,
                    dstr_offsets, dstr_offsets_sz, daddr, daddr_sz);
@@ -1801,7 +1976,7 @@ const AirReflectRegistry *elf_dbg_reflect(const ElfDbg *db) {
 #endif
 
 const ElfDbgFunction *elf_dbg_function(const ElfDbg *db, const char *name) {
-  return function_named_indexed(db, name);
+  return function_named_at(db, name, NULL);
 }
 
 int elf_dbg_exact_line(const ElfDbg *db, const char *source_opt,
@@ -1878,4 +2053,21 @@ int elf_dbg_eh_frame(const ElfDbg *db, const uint8_t **data, size_t *size,
   if (size) *size = db->eh_frame_sz;
   if (addr) *addr = db->eh_frame_addr;
   return 1;
+}
+
+int elf_dbg_local_at(const ElfDbg *db, const ElfDbgLocalLoc *base, uint64_t pc,
+                     ElfDbgLocalLoc *out) {
+  if (!db || !base || !out) return 0;
+  *out = *base;
+  if (base->kind != ELF_LOC_LOCLIST) return 1;
+  const uint8_t *expr = NULL;
+  uint16_t len = 0;
+  if (!loclists_expr_at(db, base->list_offset, base->list_end,
+                        base->addr_base, base->base_addr,
+                        pc, &expr, &len))
+    return 0;
+  location_expression(expr, len, out);
+  out->size = base->size;
+  out->is_signed = base->is_signed;
+  return out->kind != ELF_LOC_NONE;
 }

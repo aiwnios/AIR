@@ -71,6 +71,9 @@ if(Python3_Interpreter_FOUND)
     "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_locals.py" --airdb "$<TARGET_FILE:airdb>"
     --cc "${CMAKE_C_COMPILER}")
   set_tests_properties(air_airdb_locals PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_test(NAME air_airdb_dwarf5_loclists COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_dwarf5_loclists.py" --cc "${CMAKE_C_COMPILER}")
+  set_tests_properties(air_airdb_dwarf5_loclists PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
 add_executable(test_airdb_cfi test_dwarf_unwind.c dwarf_unwind.c)
