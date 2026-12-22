@@ -509,6 +509,101 @@ static void local_combine_width(AirType type) {
   release(a);
 }
 
+/* Each permutation leaves b defined after the first product. Reusing the
+ * earlier row would introduce a forward reference in valid straight-line IR. */
+static void local_product_permutations(AirType t) {
+  for (unsigned k=0;k<16;k++) {
+    AirOp op=k&8?AIR_SUB:AIR_ADD;
+    AirValue v[]={
+      {.op=AIR_ARG,.type=t}, {.op=AIR_ARG,.type=t,.imm=1},
+      {.op=AIR_MUL,.type=t,.a=k&1?1u:0u,.b=k&1?0u:1u},
+      {.op=AIR_ARG,.type=t,.imm=2},
+      {.op=AIR_MUL,.type=t,.a=k&2?3u:0u,.b=k&2?0u:3u},
+      {.op=op,.type=t,.a=k&4?4u:2u,.b=k&4?2u:4u},
+    };
+    AirBlock b[]={BLOCK(0,6,AIR_RET,5,0)};
+    AirFunction f={.v=v,.nv=6,.block=b,.nb=1,.argc=3};
+    AirAllocation a={0};
+    assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+    assert(!a.last[2] && v[5].op==AIR_MUL && v[5].a==0 && v[5].b==4);
+    assert(v[4].op==op && v[4].type==t);
+    /* ADD may canonicalize its operand order. SUB never may. */
+    unsigned lhs=k&4?3u:1u,rhs=k&4?1u:3u;
+    assert((v[4].a==lhs && v[4].b==rhs) ||
+           (op==AIR_ADD && v[4].a==rhs && v[4].b==lhs));
+    release(a);
+  }
+}
+
+/* Keep costly or semantically different shapes out of this combine. The
+ * shared-product guard includes non-arithmetic users, e.g. a call argument. */
+static void local_product_declines(void) {
+  for(unsigned k=0;k<8;k++) {
+    unsigned root=k==0?21:6;
+    AirValue v[23]={0};
+    v[0]=(AirValue){.op=AIR_ARG,.type=AIR_U64};
+    v[1]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=1};
+    v[2]=(AirValue){.op=AIR_MUL,.type=AIR_U64,.a=0,.b=1};
+    v[3]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=2};
+    v[4]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=3};
+    v[5]=(AirValue){.op=AIR_MUL,.type=AIR_U64,.a=0,.b=3};
+    for(unsigned j=6;j<root;j++)v[j]=(AirValue){.op=AIR_NOP};
+    v[root]=(AirValue){.op=AIR_SUB,.type=AIR_U64,.a=2,.b=5};
+    unsigned last=root;
+    switch(k) {
+    case 0: break;                                      /* Live-range cap. */
+    case 1: v[2].op=AIR_UMULHI; break;                  /* High half. */
+    case 2: v[3]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=19};break;
+    case 3: v[3].type=AIR_I64;break;                    /* Different type. */
+    case 4: v[5].a=4;break;                             /* Different IDs. */
+    case 5: v[2].aux=7;break;                           /* Nonplain product. */
+    case 6: v[root].aux=1;break;                        /* Nonplain join. */
+    case 7: v[++last]=(AirValue){.op=AIR_CALL,.type=AIR_U64};break;
+    }
+    AirCall call={.is_short=1,.nargs=1};
+    AirCallArg arg={.val=2};
+    AirBlock b[]={BLOCK(0,last+1,AIR_RET,root,0)};
+    AirFunction f={.v=v,.nv=last+1,.block=b,.nb=1,.argc=4,
+                   .calls=&call,.ncalls=1,.call_args=&arg,.ncall_args=1};
+    AirAllocation a={0};
+    assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+    assert(v[root].op!=AIR_MUL);
+    release(a);
+  }
+}
+
+/* Narrow inputs may use different sign extensions: the final sign and all
+ * observable low bits must stay untouched. Wider or shared observers veto. */
+static void local_product_extensions(void) {
+  for (unsigned l=1;l<=4;l*=2) for (unsigned r=1;r<=4;r*=2)
+  for (unsigned outer=1;outer<=4;outer*=2) for (unsigned k=0;k<16;k++)
+  for (unsigned use=0;use<4;use++) {
+    AirOp op=k&8?AIR_SUB:AIR_ADD;
+    AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_U64}, {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+      {.op=AIR_MUL,.type=AIR_U64,.a=0,.b=1},
+      {.op=k&1?AIR_SEXT:AIR_ZEXT,.type=AIR_U64,.aux=(int)l,.a=2},
+      {.op=AIR_ARG,.type=AIR_U64,.imm=2},
+      {.op=AIR_MUL,.type=AIR_U64,.a=4,.b=0},
+      {.op=k&2?AIR_SEXT:AIR_ZEXT,.type=AIR_U64,.aux=(int)r,.a=5},
+      {.op=op,.type=AIR_U64,.a=6,.b=3},
+      {.op=k&4?AIR_SEXT:AIR_ZEXT,.type=AIR_U64,.aux=(int)outer,.a=7},
+      {.op=AIR_XOR,.type=AIR_U64,.a=8,.b=use==1?7u:use==2?3u:2u}
+    };
+    unsigned end=use?10:9;
+    AirBlock b[]={BLOCK(0,end,AIR_RET,end-1,0)};
+    AirFunction f={.v=v,.nv=end,.block=b,.nb=1,.argc=3};
+    AirAllocation a={0};
+    assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+    if (!use && l>=outer && r>=outer) {
+      assert(!a.last[2] && !a.last[5] && v[7].op==AIR_MUL);
+      assert(v[6].op==op && v[7].a==0 && v[7].b==6);
+      assert(v[8].op==(k&4?AIR_SEXT:AIR_ZEXT) && v[8].aux==(int)outer);
+    } else assert(v[7].op==op && a.last[2] && a.last[5]);
+    release(a);
+  }
+}
+
 static void local_combine_predicates(unsigned variant) {
   AirValue v[]={
       {.op=AIR_ARG,.type=AIR_I64,.imm=0},
@@ -2347,6 +2442,10 @@ int main(void) {
   posit_nar_extended(AIR_SEXT,1);
   posit_nar_extended(AIR_ZEXT,-1);
   local_combine_random();
+  for (unsigned i=0;i<AIR_TYPE_COUNT;i++)
+    if (air_int_width((AirType)i)) local_product_permutations((AirType)i);
+  local_product_extensions();
+  local_product_declines();
   reusable_optimizer_scratch();
 #if defined(__linux__) && defined(__x86_64__)
   reusable_x64_arguments();

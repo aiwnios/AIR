@@ -115,6 +115,58 @@ static AirLocalBits air_local_bits(const AirFunction *f, const AirValue *v) {
   return air_local_bits_depth(f,v,4);
 }
 
+/* x*a (+/-) x*b -> x*(a (+/-) b) in the ring modulo 2^width.
+ * Match the same evaluated value ID, not equal source expressions. Both
+ * products must become dead. Reuse the LATER input row so late operands
+ * dominate their new use; don't move, retry, or remove operand evaluations.
+ * Narrow legalization interposes SEXT/ZEXT on each product. Look past
+ * those only when the root feeds a single final extension of no more bits.
+ * That outer extension still supplies the exact signed/unsigned result.
+ * This rule excludes literal, checked, high-half, and floating products. */
+static inline int air_local_factor_products(AirFunction *f, const AirBlock *blk,
+                                            AirLocalUses *uses, unsigned i,
+                                            unsigned observed_bytes, unsigned observer) {
+  AirValue *v=&f->v[i];
+  unsigned l=v->a, r=v->b, lp=l, rp=r;
+  if (l==r || l<blk->start || r<blk->start || l>=i || r>=i || v->aux) return 0;
+  if (observed_bytes) {
+    const AirValue *le=&f->v[l], *re=&f->v[r];
+    if ((le->op!=AIR_ZEXT && le->op!=AIR_SEXT) ||
+        (re->op!=AIR_ZEXT && re->op!=AIR_SEXT) ||
+        le->type!=v->type || re->type!=v->type ||
+        (le->aux!=1 && le->aux!=2 && le->aux!=4) ||
+        (re->aux!=1 && re->aux!=2 && re->aux!=4) ||
+        (unsigned)le->aux<observed_bytes || (unsigned)re->aux<observed_bytes) return 0;
+    lp=le->a; rp=re->a;
+  }
+  /* Avoid stretching live ranges through long unrelated computations. */
+  if (lp==rp || lp<blk->start || rp<blk->start || lp>=i || rp>=i ||
+      i-(lp<rp?lp:rp)>16u) return 0;
+  const AirValue *p=&f->v[lp], *q=&f->v[rp];
+  if (p->op!=AIR_MUL || q->op!=AIR_MUL || p->aux || q->aux ||
+      p->type!=v->type || q->type!=v->type) return 0;
+  unsigned x, a, b;
+  if (p->a==q->a)      { x=p->a; a=p->b; b=q->b; }
+  else if (p->a==q->b) { x=p->a; a=p->b; b=q->a; }
+  else if (p->b==q->a) { x=p->b; a=p->a; b=q->b; }
+  else if (p->b==q->b) { x=p->b; a=p->a; b=q->a; }
+  else return 0;
+  if (a==b || f->v[x].type!=v->type || f->v[a].type!=v->type ||
+      f->v[b].type!=v->type || f->v[x].op==AIR_IMM ||
+      f->v[a].op==AIR_IMM || f->v[b].op==AIR_IMM ||
+      !air_local_only_user(uses,f,blk,l,i) || !air_local_only_user(uses,f,blk,r,i) ||
+      (observed_bytes && (!air_local_only_user(uses,f,blk,i,observer) ||
+                          !air_local_only_user(uses,f,blk,lp,l) ||
+                          !air_local_only_user(uses,f,blk,rp,r)))) return 0;
+  unsigned sum=l>r?l:r;
+  if (x>=i || a>=sum || b>=sum) return 0;
+  f->v[sum]=(AirValue){.op=v->op,.type=v->type,.a=a,.b=b,
+                        .line=v->line,.debug_location=v->debug_location};
+  v->op=AIR_MUL; v->a=x; v->b=sum;
+  air_local_new_use(uses,x); air_local_new_use(uses,a); air_local_new_use(uses,b);
+  return 1;
+}
+
 /* Saturating upper bound for a nonnegative signed-32 candidate. Use
  * only full-width modular ADD/MUL whose two recursively bounded operands
  * cannot overflow even unsigned 64-bit arithmetic. Any unknown, negative,
@@ -149,6 +201,10 @@ static inline unsigned air_local_extend(AirFunction *f, const AirBlock *b,
   if (air_int_width(ext->type)!=64 || air_is_float_type(v->type)) return i;
   unsigned width=(unsigned)ext->aux;
   if (width!=1 && width!=2 && width!=4) return i;
+  if ((v->op==AIR_ADD || v->op==AIR_SUB) && air_int_width(v->type)==64 &&
+      (f->v[v->a].op==AIR_ZEXT || f->v[v->a].op==AIR_SEXT) &&
+      (f->v[v->b].op==AIR_ZEXT || f->v[v->b].op==AIR_SEXT))
+    air_local_factor_products(f,b,uses,ext->a,width,i);
   if (air_is_boolean(v) && air_int_width(v->type)==64) return ext->a;
   if (air_int_width(v->type)==64) {
     AirLocalBits bits=air_local_bits(f,v);
@@ -233,8 +289,8 @@ static inline int air_local_candidate(AirOp op, AirOp lhs, AirOp rhs) {
                   OPBIT(XOR)|OPBIT(BNOT)|OPBIT(ZEXT)|OPBIT(SHR)|OPBIT(SHL)|\
                   OPBIT(SELECT)|OPBIT(IMM))
   static const uint64_t shape[AIR_OP_COUNT]={
-    [AIR_ADD]=OPBIT(ADD)|OPBIT(SUB)|OPBIT(SELECT),
-    [AIR_SUB]=OPBIT(ADD)|OPBIT(SUB)|ZERO_ONE,
+    [AIR_ADD]=OPBIT(ADD)|OPBIT(SUB)|OPBIT(SELECT)|OPBIT(MUL),
+    [AIR_SUB]=OPBIT(ADD)|OPBIT(SUB)|ZERO_ONE|OPBIT(MUL),
     [AIR_MUL]=ZERO_ONE,
     [AIR_AND]=BITS|OPBIT(SHR)|OPBIT(BNOT)|OPBIT(XOR)|OPBIT(SELECT),
     [AIR_OR]=BITS|OPBIT(BNOT)|OPBIT(XOR)|OPBIT(SELECT),
@@ -2262,6 +2318,8 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
   }
 
   if (op==AIR_ADD || op==AIR_SUB) {
+    if (a->op==AIR_MUL && b->op==AIR_MUL && air_local_factor_products(f,blk,uses,i,0,0))
+      return i;
     unsigned other=UINT32_MAX;
     if (op==AIR_SUB && a->op==AIR_ADD)
       other=air_local_other(a,v->b,1);

@@ -314,6 +314,9 @@ if(AIR_BUILD_TESTS)
     endforeach()
     # Native AIR LTO transport/optimizer tests no longer describe an active
     # compiler mode. LLVM/foreign-link tests remain independently registered.
+    add_test(NAME air_c23_product_factor COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/product-factor/check.sh"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_lto_policy COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/lto_policy.py"
       "$<TARGET_FILE:aircc>" "$<TARGET_FILE:airc23-fe>")
