@@ -68,4 +68,5 @@ static inline void air_release_allocation(AirAllocation *a) {
   free(a->spill);
   free(a->var_reg);
   free(a->var_slot);
+  air_allocation_segments_dispose(a);
 }

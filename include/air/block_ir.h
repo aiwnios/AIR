@@ -46,6 +46,51 @@ typedef struct {
   unsigned nmoves, move_cap;
 } AirAllocation;
 
+static inline void air_allocation_segments_dispose(AirAllocation *a) {
+  free(a->segments);
+  free(a->seg_off);
+  free(a->seg_moves);
+  free(a->move_off);
+  a->segments = NULL;
+  a->seg_off = NULL;
+  a->seg_moves = NULL;
+  a->move_off = NULL;
+  a->seg_count = a->seg_cap = a->nmoves = a->move_cap = 0;
+}
+
+/* Home of value id at value position pos. Without segment records this is
+ * the classic single reg/spill entry. Returns 1 when a segment matched. */
+static inline int air_home_at(const AirAllocation *a, unsigned id, unsigned pos,
+                              int *reg, int *spill) {
+  if (a->seg_off && a->seg_off[id] < a->seg_off[id + 1]) {
+    unsigned lo = a->seg_off[id], hi = a->seg_off[id + 1];
+    while (lo < hi) {
+      unsigned mid = (lo + hi) / 2;
+      const AirSegment *sg = &a->segments[mid];
+      if (pos < sg->start) {
+        hi = mid;
+      } else if (pos >= sg->end) {
+        lo = mid + 1;
+      } else {
+        *reg = sg->reg;
+        *spill = sg->spill;
+        return 1;
+      }
+    }
+    /* Positions outside every segment have no use; clamp to the nearest
+       home so a lookup during prologue/exit bookkeeping stays defined. */
+    const AirSegment *first = &a->segments[a->seg_off[id]];
+    const AirSegment *last = &a->segments[a->seg_off[id + 1] - 1];
+    const AirSegment *sg = pos < first->start ? first : last;
+    *reg = sg->reg;
+    *spill = sg->spill;
+    return 0;
+  }
+  *reg = a->reg[id];
+  *spill = a->spill[id];
+  return 0;
+}
+
 /*@ assigns \nothing;
     ensures -1 <= \result <= 3;
 */

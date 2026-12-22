@@ -88,7 +88,25 @@ Consumption contract:
 
 ## Current stage
 
-- Worktree: `/home/chuddie/scratch-regalloc` (disk-backed, never pushed).
-- Stage 0 (this checkpoint): `--air-global-regalloc` flag plumbing plus an
-  optional callee-saved home for SSA values that survive calls; default off,
-  so ordinary output is byte-identical. Segments/global scan follow.
+- Worktree: `/home/chuddie/scratch-regalloc` (disk-backed, never pushed),
+  rebased on the authoritative pin `3e5b5261c5aab2bfdf7a868ea437167baa4d63f9`.
+- Stage 0: `--air-global-regalloc` flag plumbing plus an optional
+  callee-saved home for SSA values that survive calls; default off, so
+  ordinary output is byte-identical.
+- Stage 1 (WIP, handed off): per-value segment records in `AirAllocation`
+  (`AirSegment`, `AirSegMove`, `seg_off`/`move_off`), `air_home_at()`, a
+  segment-aware `x64_read_gpr`/`x64_read_xmm`/`x64_store_result_*`, a move
+  hook at each value position, and `compiler/include/air/x64_global_alloc.h`:
+  cross-block liveness bitsets, live ranges with holes, loop/PGO-weighted
+  linear scan, call splitting with save/reload moves, and callee-saved
+  preference for call-spanning ranges. It builds and runs on small inputs
+  but its generated code has NOT been differentially validated, and the
+  remaining direct `a->reg`/`a->spill` operand reads in the emitter are not
+  yet converted. Fallback to the per-block scan covers raw asm, pins,
+  indirect jumps, setjmp and `va_start`.
+
+## Handoff
+
+The allocator lane moves to Bibisi's team. My allocator internals stay as the
+base; Astra adds the typed edge/copy metadata above, then PRE; Sol integrates.
+No duplicate writes to `x64_layout.h`.

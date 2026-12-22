@@ -1170,6 +1170,8 @@ static int x64_remat_eligible(const AirFunction *f, const AirAllocation *a,
          x64_remat_cost(f, i) && !x64_remat_blocked(f, i);
 }
 
+#include "x64_global_alloc.h"
+
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic) {
   memset(L, 0, sizeof *L);
@@ -1504,15 +1506,24 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     x64_plan_scaled_addresses(f, a);
   x64_plan_masked_branches(f, a);
 
+  /* Opt-in whole-function linear scan. It fills the same reg/spill/
+   * saved_gprs/slots fields as the scan below and declines (returning 0)
+   * without touching them when the function does not fit the model. */
+  int global_alloc = (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) != 0 &&
+      x64_global_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
+                          cs_ssa, n_cs_ssa, incoming_gpr_mask, incoming_xmm_mask);
+
   /* Opt-in whole-function graph coloring. It fills the same reg/spill/
    * saved_gprs/slots fields as the scan below and declines (returning 0)
    * without touching them when the function does not fit the model. */
   int graph_done = 0;
-  if (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC)
+  if (!global_alloc && (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC))
     graph_done = x64_graph_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
                                     avail_cs, n_cs, incoming_gpr_mask,
                                     incoming_xmm_mask, leaf_reserved);
 
+  X64ClobberRecord *clobber_records = NULL;
+  if (!global_alloc) {
   /* Per-value clobbers for the precomputed scan. One buffer sized by the
      longest block keeps the sweep allocation-free. */
   unsigned max_block_values = 0;
@@ -1520,7 +1531,6 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     unsigned n = f->block[k].end - f->block[k].start;
     if (n > max_block_values) max_block_values = n;
   }
-  X64ClobberRecord *clobber_records = NULL;
   if (max_block_values >= 24) {
     clobber_records = (X64ClobberRecord *)calloc(max_block_values, sizeof *clobber_records);
     if (!clobber_records) return 0;
@@ -1532,8 +1542,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
 #endif
 
   /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers).
-     Skipped when the graph allocator above committed a whole-function plan. */
-  for (unsigned k = 0; k < f->nb && !graph_done; k++) {
+     Skipped when the graph or global allocator above committed a whole-function plan. */
+  for (unsigned k = 0; k < f->nb && !graph_done && !global_alloc; k++) {
     const AirBlock *b = &f->block[k];
     unsigned g_until[16] = {0}, x_until[16] = {0};
     unsigned slots = 0;
@@ -1942,6 +1952,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     }
     if (slots > a->slots) a->slots = slots;
   }
+  } /* !global_alloc */
 
   /* 5. Compute outgoing call stack-argument space & final stack frame layout. */
   unsigned max_stack_args = 0;
@@ -2089,6 +2100,24 @@ static inline int32_t x64_spill_disp(const X64Layout *L, int slot) {
   return L->spill_base_disp + slot * 8;
 }
 
+/* Home changes scheduled for one value position: saves run before reloads. */
+static inline void x64_run_seg_moves(X64Stream *s, const AirFunction *f,
+                                     const AirAllocation *a, const X64Layout *L,
+                                     unsigned pos) {
+  if (!a->move_off || pos >= f->nv) return;
+  for (unsigned j = a->move_off[pos]; j < a->move_off[pos + 1]; j++) {
+    const AirSegMove *m = &a->seg_moves[j];
+    int fpr = air_is_float_type(f->v[m->value].type);
+    if (m->load) {
+      if (fpr) x64_movsd_load(s, (unsigned)m->reg, 5 /* rbp */, x64_spill_disp(L, m->slot));
+      else x64_load_mem(s, (unsigned)m->reg, 5 /* rbp */, x64_spill_disp(L, m->slot), 8, 0);
+    } else {
+      if (fpr) x64_movsd_store(s, 5 /* rbp */, x64_spill_disp(L, m->slot), (unsigned)m->reg);
+      else x64_store_mem(s, 5 /* rbp */, x64_spill_disp(L, m->slot), (unsigned)m->reg, 8);
+    }
+  }
+}
+
 /* Ordinary allocations have exactly one home. A split range has both a
  * register and a spill slot, but uses the slot only while the call owns
  * that register. Split ranges have a bounded distance to that one call,
@@ -2177,13 +2206,15 @@ static unsigned x64_remat_gpr(X64Stream *s, const AirFunction *f,
 static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
                              const AirAllocation *a, const X64Layout *L,
                              unsigned id, unsigned scratch) {
-  if (a->reg[id] >= 0) return (unsigned)a->reg[id];
+  int reg, spill;
+  air_home_at(a, id, s->value_pos, &reg, &spill);
+  if (reg >= 0) return (unsigned)reg;
   if (f->v[id].op == AIR_IMM) {
     x64_imm(s, scratch, f->v[id].imm);
     return scratch;
   }
-  if (a->spill[id] == X64_REMAT) return x64_remat_gpr(s, f, L, id, scratch);
-  x64_load_mem(s, scratch, 5 /* rbp */, x64_spill_disp(L, a->spill[id]), 8, 0);
+  if (spill == X64_REMAT) return x64_remat_gpr(s, f, L, id, scratch);
+  x64_load_mem(s, scratch, 5 /* rbp */, x64_spill_disp(L, spill), 8, 0);
   return scratch;
 }
 
@@ -2252,31 +2283,37 @@ static void x64_cmp_value(X64Stream *s, const AirFunction *f,
 static unsigned x64_read_xmm(X64Stream *s, const AirFunction *f,
                              const AirAllocation *a, const X64Layout *L,
                              unsigned id, unsigned scratch_xmm) {
-  if (a->reg[id] >= 0) return (unsigned)a->reg[id];
+  int reg, spill;
+  air_home_at(a, id, s->value_pos, &reg, &spill);
+  if (reg >= 0) return (unsigned)reg;
   if (f->v[id].op == AIR_IMM) {
     x64_imm(s, L->tmp0, f->v[id].imm);
     x64_movq_i2f(s, scratch_xmm, L->tmp0, f->use_avx);
     return scratch_xmm;
   }
-  x64_movsd_load(s, scratch_xmm, 5 /* rbp */, x64_spill_disp(L, a->spill[id]));
+  x64_movsd_load(s, scratch_xmm, 5 /* rbp */, x64_spill_disp(L, spill));
   return scratch_xmm;
 }
 
 static inline void x64_store_result_gpr(X64Stream *s, const AirAllocation *a,
                                         const X64Layout *L, unsigned id, unsigned reg) {
-  if (a->reg[id] >= 0) {
-    x64_mov(s, (unsigned)a->reg[id], reg);
-  } else if (a->spill[id] >= 0) {
-    x64_store_mem(s, 5 /* rbp */, x64_spill_disp(L, a->spill[id]), reg, 8);
+  int home, spill;
+  air_home_at(a, id, s->value_pos, &home, &spill);
+  if (home >= 0) {
+    x64_mov(s, (unsigned)home, reg);
+  } else if (spill >= 0) {
+    x64_store_mem(s, 5 /* rbp */, x64_spill_disp(L, spill), reg, 8);
   }
 }
 
 static inline void x64_store_result_xmm(X64Stream *s, const AirAllocation *a,
                                         const X64Layout *L, unsigned id, unsigned xmm) {
-  if (a->reg[id] >= 0) {
-    x64_movapd(s, (unsigned)a->reg[id], xmm);
-  } else if (a->spill[id] >= 0) {
-    x64_movsd_store(s, 5 /* rbp */, x64_spill_disp(L, a->spill[id]), xmm);
+  int home, spill;
+  air_home_at(a, id, s->value_pos, &home, &spill);
+  if (home >= 0) {
+    x64_movapd(s, (unsigned)home, xmm);
+  } else if (spill >= 0) {
+    x64_movsd_store(s, 5 /* rbp */, x64_spill_disp(L, spill), xmm);
   }
 }
 
@@ -3342,6 +3379,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     X64StoreLiteral store_literal = {.end=UINT_MAX};
     for (unsigned i = b->start; i < b->end; i++) {
       if (!x64_ensure(s, 512)) { return 0; }
+      s->value_pos = i;
+      x64_run_seg_moves(s, f, a, L, i);
       const AirValue *v = &f->v[i];
       if (keep_value_offsets) off->value[i] = s->len;
       if (!a->last[i] || v->op == AIR_NOP || v->op == AIR_IMM ||
@@ -5411,6 +5450,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
 
     /* ---- Block Terminator ---- */
     if (!x64_ensure(s, 128)) { return 0; }
+    s->value_pos = b->end; /* the exit consumes b->result at the block end */
     off->end[k] = s->len;
     if (b->exit == AIR_RET) {
       if (!tail_returned) {
