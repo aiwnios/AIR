@@ -39,11 +39,18 @@ static void verify_placement_stream(const char *text,size_t n,const PlacementMar
   memcpy(data,obj_text,total);
   free(obj_text);
 #else
-  char path[]="/tmp/air-c23-placement-XXXXXX";
+  const char *tdir=getenv("TMPDIR");if(!tdir||!*tdir)tdir="/tmp";
+  size_t plen=strlen(tdir)+32;char *path=fe_alloc(plen);
+  snprintf(path,plen,"%s/air-c23-placement-XXXXXX",tdir);
   int fd=mkstemp(path);
-  if(fd<0)fe_error(at,"cannot create inline asm placement verification object");
-  FILE *input=tmpfile();
-  if(!input){close(fd);unlink(path);fe_error(at,"cannot stage final inline asm verification");}
+  if(fd<0)fe_error(at,"cannot create inline asm placement verification object in %s",tdir);
+  size_t ilen=strlen(tdir)+40;char *ipath=fe_alloc(ilen);
+  snprintf(ipath,ilen,"%s/air-c23-placement-input-XXXXXX",tdir);
+  int ifd=mkstemp(ipath);
+  if(ifd<0){close(fd);unlink(path);fe_error(at,"cannot create temporary file in %s",tdir);}
+  unlink(ipath);
+  FILE *input=fdopen(ifd,"w+b");
+  if(!input){close(ifd);close(fd);unlink(path);fe_error(at,"cannot stage final inline asm verification");}
   if(fwrite(text,1,n,input)!=n||fflush(input)||fseek(input,0,SEEK_SET)){
     fclose(input);close(fd);unlink(path);fe_error(at,"cannot stage final inline asm verification");
   }

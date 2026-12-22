@@ -191,6 +191,28 @@ static int fresh(SrcLoc l,unsigned *used,unsigned avoid) {
   for(unsigned j=0;j<MAX_SCRATCH;j++){int r=homes[j];if(!((*used|avoid)&(1u<<r))){*used|=1u<<r;return r;}}
   fe_error(l,"asm needs more simultaneously independent register homes than supported");
 }
+/* Hosted staging files follow the driver's TMPDIR contract. A sandbox or a
+   read-only/full /tmp must not break inline assembly. */
+static const char *staging_dir(void) {
+  const char *dir = getenv("TMPDIR");
+  return dir && *dir ? dir : "/tmp";
+}
+static char *staging_path(const char *stem) {
+  const char *dir = staging_dir();
+  size_t n = strlen(dir) + strlen(stem) + 16;
+  char *path = fe_alloc(n);
+  snprintf(path, n, "%s/%s-XXXXXX", dir, stem);
+  return path;
+}
+static FILE *staging_file(SrcLoc loc) {
+  char *path = staging_path("air-c23-input");
+  int fd = mkstemp(path);
+  if (fd < 0) fe_error(loc, "cannot create temporary file in %s", staging_dir());
+  unlink(path);
+  FILE *f = fdopen(fd, "w+b");
+  if (!f) { close(fd); fe_error(loc, "cannot open temporary file"); }
+  return f;
+}
 static unsigned width_index(SrcLoc l,unsigned n) {
   if(n<=8)return 0;
   if(n<=16)return 1;
@@ -828,9 +850,9 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
   if(size)memcpy(buf,obj_text,size);
   free(obj_text);
 #else
-  char path[]="/tmp/air-c23-inline-XXXXXX";int fd=mkstemp(path);
-  if(fd<0)fe_error(loc,"cannot create assembler object");
-  FILE *in=tmpfile();if(!in){close(fd);unlink(path);fe_error(loc,"cannot stage inline assembler");}
+  char *path=staging_path("air-c23-inline");int fd=mkstemp(path);
+  if(fd<0)fe_error(loc,"cannot create assembler object in %s",staging_dir());
+  FILE *in=staging_file(loc);if(!in){close(fd);unlink(path);fe_error(loc,"cannot stage inline assembler");}
   write_measurement(in,t,phase);
   /* Match the final forward .set so GAS reserves a stable disp32. */
   for(unsigned j=0;j<t->nframe;j++)fprintf(in,".set %s,-4096\n",t->frame_symbols[j]);
