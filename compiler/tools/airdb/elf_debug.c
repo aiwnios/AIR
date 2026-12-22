@@ -1066,6 +1066,35 @@ static int collect_dies(Dies *dies, const unsigned char *info, size_t size,
 
 typedef struct { unsigned char state; AirReflectType type; } TypeMemo;
 
+/* Owns every heap object reachable from a TypeMemo entry. Entries share
+ * sub-objects through shallow copies (a typedef memo copies its target's
+ * pointers), so ownership cannot be attached to individual memo slots: each
+ * allocation is registered exactly once here and released once at the end. */
+typedef struct {
+  void **items;
+  size_t n, cap;
+} TypeArena;
+
+static int type_arena_track(TypeArena *ar, void *ptr) {
+  if (!ptr) return 0;
+  if (ar->n == ar->cap) {
+    size_t ncap = ar->cap ? ar->cap * 2u : 64u;
+    if (ncap <= ar->cap) return 0;
+    void **grown = (void **)realloc(ar->items, ncap * sizeof *grown);
+    if (!grown) return 0;
+    ar->items = grown;
+    ar->cap = ncap;
+  }
+  ar->items[ar->n++] = ptr;
+  return 1;
+}
+
+static void type_arena_release(TypeArena *ar) {
+  for (size_t i = 0; i < ar->n; i++) free(ar->items[i]);
+  free(ar->items);
+  memset(ar, 0, sizeof *ar);
+}
+
 static AirReflectType *copy_type(const AirReflectType *t) {
   AirReflectType *c = calloc(1, sizeof *c);
   if (c) *c = *t;
@@ -1086,13 +1115,13 @@ static uint64_t die_array_count(const Dies *dies, size_t idx) {
   return count;
 }
 
-static int resolve_type(const Dies *dies, TypeMemo *memo, size_t idx,
-                        unsigned depth, AirReflectType *out);
+static int resolve_type(const Dies *dies, TypeMemo *memo, TypeArena *ar,
+                        size_t idx, unsigned depth, AirReflectType *out);
 
-static int resolve_type_at(const Dies *dies, TypeMemo *memo, uint64_t target,
-                           unsigned depth, AirReflectType *out) {
+static int resolve_type_at(const Dies *dies, TypeMemo *memo, TypeArena *ar,
+                           uint64_t target, unsigned depth, AirReflectType *out) {
   size_t idx = die_index_at(dies, target);
-  return idx != SIZE_MAX && resolve_type(dies, memo, idx, depth, out);
+  return idx != SIZE_MAX && resolve_type(dies, memo, ar, idx, depth, out);
 }
 
 static unsigned pow2_floor(unsigned n) {
@@ -1101,8 +1130,8 @@ static unsigned pow2_floor(unsigned n) {
   return n ? a : 1;
 }
 
-static int resolve_type(const Dies *dies, TypeMemo *memo, size_t idx,
-                        unsigned depth, AirReflectType *out) {
+static int resolve_type(const Dies *dies, TypeMemo *memo, TypeArena *ar,
+                        size_t idx, unsigned depth, AirReflectType *out) {
   if (!out || idx >= dies->n || depth > 32) return 0;
   if (memo[idx].state == 2) { *out = memo[idx].type; return 1; }
   if (memo[idx].state == 1) {
@@ -1159,7 +1188,7 @@ static int resolve_type(const Dies *dies, TypeMemo *memo, size_t idx,
     AirReflectType *chain = NULL;
     for (unsigned i = 0; i < n; ++i) {
       AirReflectType *p = calloc(1, sizeof *p);
-      if (!p) { ok = 0; break; }
+      if (!p || !type_arena_track(ar, p)) { free(p); ok = 0; break; }
       p->kind = AIR_REFLECT_POINTER;
       p->storage = AIR_STORAGE_POINTER;
       p->size = d->addr_size ? d->addr_size : 8;
@@ -1173,12 +1202,13 @@ static int resolve_type(const Dies *dies, TypeMemo *memo, size_t idx,
   }
   case DW_TAG_array_type: {
     AirReflectType element;
-    if (!d->type_target || !resolve_type_at(dies, memo, d->type_target, depth + 1, &element)) {
+    if (!d->type_target ||
+        !resolve_type_at(dies, memo, ar, d->type_target, depth + 1, &element)) {
       ok = 0; break;
     }
     uint64_t count = die_array_count(dies, idx);
     AirReflectType *copy = copy_type(&element);
-    if (!copy) { ok = 0; break; }
+    if (!copy || !type_arena_track(ar, copy)) { free(copy); ok = 0; break; }
     out->kind = AIR_REFLECT_ARRAY;
     out->storage = AIR_STORAGE_AGGREGATE;
     out->element = copy;
@@ -1209,7 +1239,8 @@ static int resolve_type(const Dies *dies, TypeMemo *memo, size_t idx,
       const Die *m = &dies->v[ci];
       if (m->tag != DW_TAG_member) continue;
       AirReflectType mt;
-      if (!m->type_target || !resolve_type_at(dies, memo, m->type_target, depth + 1, &mt))
+      if (!m->type_target ||
+          !resolve_type_at(dies, memo, ar, m->type_target, depth + 1, &mt))
         continue;
       if (!grow_buf((void **)&fields, &cap, n + 1, sizeof *fields)) { ok = 0; break; }
       AirReflectField f = {.name = m->name, .type = mt,
@@ -1230,6 +1261,12 @@ static int resolve_type(const Dies *dies, TypeMemo *memo, size_t idx,
       if (mt.align > max_align) max_align = mt.align;
       fields[n++] = f;
     }
+    if (fields && !type_arena_track(ar, fields)) {
+      free(fields);
+      fields = NULL;
+      ok = 0;
+      break;
+    }
     out->fields = fields;
     out->nfields = (unsigned)n;
     out->natural_align = max_align;
@@ -1247,7 +1284,8 @@ static int resolve_type(const Dies *dies, TypeMemo *memo, size_t idx,
     break;
   case DW_TAG_typedef: case DW_TAG_const_type: case DW_TAG_volatile_type:
   case DW_TAG_restrict_type: case DW_TAG_atomic_type:
-    if (!d->type_target || !resolve_type_at(dies, memo, d->type_target, depth + 1, out)) ok = 0;
+    if (!d->type_target ||
+        !resolve_type_at(dies, memo, ar, d->type_target, depth + 1, out)) ok = 0;
     break;
   case DW_TAG_subroutine_type:
     out->kind = AIR_REFLECT_FUNCTION;
@@ -1503,6 +1541,7 @@ static int loclists_expr_at(const ElfDbg *db, uint64_t off, uint64_t size,
 static void attach_locals(ElfDbg *db, const Dies *dies,
                           const unsigned char *loc, size_t loc_size) {
   TypeMemo *memo = calloc(dies->n ? dies->n : 1, sizeof *memo);
+  TypeArena arena = {0};
   if (!memo) return;
   for (size_t i = 0; i < dies->n; ++i) {
     const Die *d = &dies->v[i];
@@ -1525,7 +1564,8 @@ static void attach_locals(ElfDbg *db, const Dies *dies,
       if (!strcmp(fn->locals[j].name, decl->name)) { duplicate = 1; break; }
     if (duplicate) continue;
     AirReflectType type = {.kind = AIR_REFLECT_INTEGER, .align = 1};
-    if (decl->type_target) (void)resolve_type_at(dies, memo, decl->type_target, 0, &type);
+    if (decl->type_target)
+      (void)resolve_type_at(dies, memo, &arena, decl->type_target, 0, &type);
     const Die *type_die = decl->type_target ? die_at(dies, decl->type_target) : NULL;
     const unsigned stars = pointer_stars(dies, type_die, 0);
     const uint64_t elements = total_elements(dies, type_die, 0);
@@ -1609,6 +1649,7 @@ static void attach_locals(ElfDbg *db, const Dies *dies,
     ++fn->nlocals;
   }
   free(memo);
+  type_arena_release(&arena);
 }
 
 static void parse_debug_info(ElfDbg *db, const unsigned char *info, size_t info_size,
