@@ -223,11 +223,18 @@ int main(void){return cell!=71||typed!=23||inferred_alias!=71;}
             syms=sp.check_output(['readelf','-Ws',obj],text=True)
             assert 'missing_alias' not in syms
             assert 'GLOBAL' in next(l for l in syms.splitlines() if l.endswith(' unmeasured_target'))
+        # A referenced alias of an undefined target is redirected to it.
+        asm.write_text('.set ext_alias,external_target\n.quad ext_alias\n')
+        for variant in ('gas','ias'):
+            obj=wd/'extalias.o'
+            run(['as','--64',asm,'-o',obj] if variant=='gas' else [wd/'ias',asm,obj])
+            rel=sp.check_output(['readelf','-Wr',obj],text=True)
+            assert 'external_target' in rel and 'ext_alias' not in rel
         for src in ('.foo\n','.byte 8junk','.bss\n.byte 1','q:q:', 'jmp 1f',
                     '.cfi_startproc', '.ascii "oops', '.set a,b\n.set b,a',
                     '.reloc ., R_X86_64_PC32, f-4\n.byte 0', '.byte 0,;', '.file 1 "xx"\n.loc 1 4 5 view 2', '.loc 2 3 4 view -0',
                     '.text\nx: mov $y-x,%eax\n.data\ny: .quad 0',
-                    '.set al,ext\n.quad al', '.set al,.Lmissing'):
+                    '.set al,.Lmissing'):
             asm.write_text(src)
             obj=wd/'bad.o'
             proc=sp.run([wd/'ias',asm,obj],capture_output=True)

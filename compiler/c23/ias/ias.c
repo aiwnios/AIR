@@ -35,6 +35,8 @@ typedef struct {
   Expr alias;
   Expr size_expr;
   int aliased, resolving, bound, needed, defined, pending_size;
+  int alias_of;      /* undefined alias target, redirected at relocation */
+  uint64_t alias_add;
   unsigned numeric_occurrence;
   int referenced, discarded_alias;
 } Symbol;
@@ -172,7 +174,7 @@ static int symbol(As *a, const char *name) {
   }
   EXTEND(a, sym, ny, cy);
   int id = (int)a->ny++;
-  a->sym[id] = (Symbol){.s = {.section = -1}};
+  a->sym[id] = (Symbol){.s = {.section = -1}, .alias_of = -1};
   a->sym[id].s.name = dupstr(a, name);
   a->hash[j] = id + 1;
   return id;
@@ -1374,13 +1376,16 @@ static void resolve_alias(As *a, int id, unsigned hops) {
     if (!src->defined) {
       /* A plain ELF symbol alias cannot encode an undefined target.
        * GAS drops unreferenced aliases entirely, retaining only the target.
-       * Referenced aliases require expression substitution, not an UND alias.
-       */
-      if (s->referenced || temporary_symbol(src) ||
-          (src->bound && src->s.bind == STB_LOCAL))
+       * A referenced alias redirects its uses to the target. */
+      if (temporary_symbol(src) || (src->bound && src->s.bind == STB_LOCAL))
         die(a, 1, "alias to undefined symbol: %s", src->s.name);
       src->needed = 1;
-      s->discarded_alias = 1;
+      if (s->referenced) {
+        s->alias_of = e.pos;
+        s->alias_add = e.k;
+        s->defined = 0; /* no ELF definition of its own */
+      } else
+        s->discarded_alias = 1;
       s->aliased = s->resolving = 0;
       return;
     }
@@ -1427,6 +1432,17 @@ static size_t resolve_fixes(As *a) {
         (uint64_t)f->size > a->sec[f->sec].s.size - f->off)
       die(a, -1, "relocation exceeds section");
     Expr e = f->ex;
+    /* Undefined .set aliases resolve to their target, as in GAS. */
+    if (e.pos >= 0) {
+      Symbol *t = a->sym + e.pos;
+      while (t->alias_of >= 0) { e.k += t->alias_add; t = a->sym + t->alias_of; }
+      e.pos = (int)(t - a->sym);
+    }
+    if (e.neg >= 0) {
+      Symbol *t = a->sym + e.neg;
+      while (t->alias_of >= 0) { e.k -= t->alias_add; t = a->sym + t->alias_of; }
+      e.neg = (int)(t - a->sym);
+    }
     uint64_t k = e.k;
     int ty = f->type;
     Symbol *plus = e.pos < 0 ? NULL : a->sym + e.pos,
