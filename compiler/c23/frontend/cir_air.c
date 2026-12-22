@@ -1553,9 +1553,24 @@ static void quoted(FILE *out,const char *sym){
   }fputc('"',out);
 }
 static void byte_run(FILE *out,const uint8_t *p,size_t n) {
-  for(size_t j=0;j<n;j++){
-    if(!(j%16))fputs("\t.byte ",out);
-    fprintf(out,"0x%02x",p[j]);fputc((j%16==15||j+1==n)?'\n':',',out);
+  static const char hex[]="0123456789abcdef";
+  /* GAS rows have at most 16 bytes. Format a whole row before writing so
+     emitting raw instructions doesn't call the printf machinery per byte. */
+  char line[sizeof "\t.byte "-1 + 16*5]="\t.byte ";
+  while(n){
+    size_t count=n<16?n:16;
+    char *dst=line+(sizeof "\t.byte "-1);
+    for(size_t i=0;i<count;i++){
+      unsigned byte=p[i];
+      *dst++='0';*dst++='x';
+      *dst++=hex[byte>>4];*dst++=hex[byte&15];
+      *dst++=',';
+    }
+    dst[-1]='\n';
+    size_t len=(size_t)(dst-line);
+    if(fwrite(line,1,len,out)!=len)fe_error((SrcLoc){0},"output write failed");
+    p+=count;
+    n-=count;
   }
 }
 static int by_site(const void *p,const void *q) {
