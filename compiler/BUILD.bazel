@@ -1065,6 +1065,16 @@ py_test(
 )
 
 py_test(
+    name = "aircc_native_schedule_modes_test",
+    size = "small",
+    srcs = ["tests/c23/native_schedule_modes.py"],
+    main = "tests/c23/native_schedule_modes.py",
+    args = ["$(rootpath :aircc)"],
+    data = [":aircc"],
+    target_compatible_with = AIRCC_NATIVE,
+)
+
+py_test(
     name = "aircc_frame_slp_test",
     size = "small",
     srcs = ["tests/c23/frame_slp.py"],

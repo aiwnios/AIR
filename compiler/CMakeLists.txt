@@ -318,6 +318,8 @@ if(AIR_BUILD_TESTS)
     endforeach()
     # Native AIR LTO transport/optimizer tests no longer describe an active
     # compiler mode. LLVM/foreign-link tests remain independently registered.
+    add_test(NAME air_c23_native_schedule_modes COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_schedule_modes.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_frame_slp COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frame_slp.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_canonical_scalar_load COMMAND "${Python3_EXECUTABLE}" -B

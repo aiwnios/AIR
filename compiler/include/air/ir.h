@@ -348,6 +348,7 @@ typedef struct {
   uint8_t loop_vectorize; /* Opt-in counted-loop vectorization (block_vectorize_counted.h). */
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
   uint8_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
+  uint8_t native_schedule_full; /* AOT only: full native scheduler without e-graph. */
   AirX64OptStats *x64_opt_stats; /* Optional borrowed pre-scheduler statistics. */
   /* Optional x64 encoder-native DWARF state stream. A negative register
      sets CFA (rsp-entry= -1, rsp-after-push= -2, rbp= -3) or is one of

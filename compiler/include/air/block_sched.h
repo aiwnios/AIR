@@ -55,6 +55,16 @@ typedef enum {
   AIR_SCHED_MODE_EGRAPH = 3, /* Tier 2 / AOT: e-graph saturation + bidir sched. */
 } AirSchedMode;
 
+/* Shared native entry-point policy. Keep non-AOT FAST even if the caller
+ * supplied an AOT selector. The original x64 bit never selects a RISC mode. */
+static inline AirSchedMode air_native_sched_mode(const AirFunction *f, AirTarget target) {
+  if (!f->is_aot) return AIR_SCHED_MODE_FAST;
+  int legacy_x64_full = (target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64)
+      && (f->x64_opt_flags & AIR_X64_OPT_NO_EGRAPH);
+  return f->native_schedule_full || legacy_x64_full
+      ? AIR_SCHED_MODE_FULL : AIR_SCHED_MODE_EGRAPH;
+}
+
 typedef struct {
   unsigned blocks_considered;
   unsigned blocks_scheduled;

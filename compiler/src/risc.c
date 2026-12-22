@@ -34,7 +34,7 @@ int air_codegen_risc(int rv, AirFunction *f, AirAllocation *a, AirMachineCode *o
 int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
   AirAllocation a = {0};
   AirTarget sched_target = rv ? AIR_TARGET_RV64 : AIR_TARGET_AARCH64;
-  AirSchedMode sched_mode = f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST;
+  AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
   (void)air_rewrite_loop_idioms(f);
   int ok = air_optimize(f, &a);
   if (ok) air_rewrite_slot_branches(f, &a);

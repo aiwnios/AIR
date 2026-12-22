@@ -93,9 +93,7 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
   (void)air_rewrite_loop_idioms(f);
   AirAllocation a = {0};
   AirTarget sched_target = AIR_X64_WIN64 ? AIR_TARGET_X64_WIN64 : AIR_TARGET_X64_SYSV;
-  AirSchedMode sched_mode = f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST;
-  if (f->is_aot && (f->x64_opt_flags & AIR_X64_OPT_NO_EGRAPH))
-    sched_mode = AIR_SCHED_MODE_FULL;
+  AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
   int ok = air_optimize(f, &a);
   if (f->x64_opt_stats) *f->x64_opt_stats = (AirX64OptStats){0};
   if (ok && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) {
