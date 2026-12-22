@@ -1816,7 +1816,7 @@ static inline int air_lid_match_search_copy(const AirFunction *f, unsigned heade
   /* Body: address = src + copy, saved to an address slot, byte compared to
      the needle slot. */
   AirLoopIdiomUsed bused = {{0}};
-  unsigned load = UINT_MAX, addr_slot = UINT_MAX, addr_set = UINT_MAX;
+  unsigned load = UINT_MAX, addr_set = UINT_MAX;
   unsigned base_slot = UINT_MAX, base_value = UINT_MAX, needle_slot = UINT_MAX;
   for (unsigned i = bb->start; i < bb->end; i++) {
     const AirValue *v = &f->v[i];
@@ -1833,7 +1833,7 @@ static inline int air_lid_match_search_copy(const AirFunction *f, unsigned heade
       load = i; base_slot = slot; base_value = base;
     } else if (v->op == AIR_VSET) {
       if (addr_set != UINT_MAX) return 0;
-      addr_set = i; addr_slot = v->imm;
+      addr_set = i;
       air_lid_use(&bused, i);
     }
   }
