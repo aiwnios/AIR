@@ -534,7 +534,7 @@ static uint32_t escape(const char **pp,SrcLoc at){
     *pp=q;return val;
 }
 static void putbyte(unsigned char **buf,size_t *len,size_t *cap,unsigned val){
-    if(*len+1>=*cap){*cap*=2;*buf=realloc(*buf,*cap);if(!*buf)abort();}
+    if(*len+1>=*cap){*cap*=2;unsigned char *grown=realloc(*buf,*cap);if(!grown)fe_error((SrcLoc){0},"out of memory");*buf=grown;}
     (*buf)[(*len)++]=(unsigned char)val;
 }
 static void utf8(unsigned char **buf,size_t *len,size_t *cap,uint32_t x){
@@ -561,7 +561,7 @@ static uint32_t source_char(const char **pp,SrcLoc at){
 }
 static Expr *literal(Parser *p,Tok t){
     bool str=t.kind==T_STRING; char delim=str?'"':'\'';size_t cap=32,len=0;unsigned char *buf=malloc(cap);
-    if(!buf)abort();
+    if(!buf)fe_error(t.loc,"out of memory");
     SrcLoc start=t.loc;unsigned enc=encoding(t,delim);
     /* Concatenation determines the encoding for all components, even an
        ordinary string preceding its first wide neighbor. */
@@ -682,7 +682,7 @@ static Expr *generic(Parser *p,Tok op){
             else if(key->kind==TY_VOID||key->incomplete)
                 generic_c2y(p,at,"'_Generic' association with incomplete type");
             for(size_t i=0;i<n;i++)if(fe_types_compatible(key,seen[i],false))fe_error(op.loc,"duplicate compatible generic association");
-            Type **tmp=realloc(seen,(n+1)*sizeof(*seen));if(!tmp)abort();seen=tmp;seen[n++]=key;
+            Type **tmp=realloc(seen,(n+1)*sizeof(*seen));if(!tmp)fe_error(op.loc,"out of memory");seen=tmp;seen[n++]=key;
         }else if(fallback)fe_error(op.loc,"duplicate default generic association");
         p_expect(p,":");Expr *arm=p_assignment(p);
         if(!key)fallback=arm;
@@ -3510,7 +3510,7 @@ static Field *next_init_field(Field *f,size_t *i){
 static void cursor_push(Cursor *c,Type *t,size_t i,Field *f){
     f=next_init_field(f,&i);
     if(t->kind==TY_UNION)i=0;
-    if(c->n==c->cap){c->cap=c->cap?2*c->cap:8;c->data=realloc(c->data,c->cap*sizeof(*c->data));if(!c->data)abort();}
+    if(c->n==c->cap){c->cap=c->cap?2*c->cap:8;MemberPos *grown=realloc(c->data,c->cap*sizeof *grown);if(!grown)fe_error((SrcLoc){0},"out of memory");c->data=grown;}
     c->data[c->n++]=(MemberPos){.parent=t,.index=i,.field=f};
 }
 static Type *member_type(const Cursor *c,MemberPos m,SrcLoc at){

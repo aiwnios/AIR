@@ -28,7 +28,7 @@ static Source prepare(const char *src) {
   if (!memchr(src+i,'\r',n-i) && !strstr(src+i,"\\\n"))
     return (Source){.borrowed=src+i,.length=n-i};
   Source s={.off=malloc(cap*sizeof(size_t)),.text=malloc(n+1)};
-  if (!s.off || !s.text) abort();
+  if (!s.off || !s.text) fe_error((SrcLoc){0},"out of memory");
   s.off[s.count++]=0;
   while (i<n) {
     /* Only the last byte before a physical line ending can splice. */
@@ -40,7 +40,7 @@ static Source prepare(const char *src) {
     if(i==n) break;
     if(src[i++]=='\r' && src[i]=='\n') ++i;
     if(!splice) s.text[k++]='\n';
-    if(s.count==cap) { cap*=2; s.off=realloc(s.off,cap*sizeof(size_t)); if(!s.off) abort(); }
+    if(s.count==cap) { cap*=2; size_t *grown=realloc(s.off,cap*sizeof(size_t)); if(!grown) fe_error((SrcLoc){0},"out of memory"); s.off=grown; }
     s.off[s.count++]=k;
   }
   s.text[k]='\0'; s.length=k; return s;

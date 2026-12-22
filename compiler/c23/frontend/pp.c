@@ -2183,7 +2183,7 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
     size_t cap = 16, level = 1;
     char *stack = malloc(cap);
     if (!stack)
-      abort();
+      fe_error(key.loc,"out of memory");
     stack[0] = ')';
     for (; v; v = v->next) {
       Tok t = v->t;
@@ -2196,9 +2196,10 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
       if (open) {
         if (level == cap) {
           cap *= 2;
-          stack = realloc(stack, cap);
-          if (!stack)
-            abort();
+          char *grown = realloc(stack, cap);
+          if (!grown)
+            fe_error(t.loc,"out of memory");
+          stack = grown;
         }
         stack[level++] = open;
       } else if (close) {

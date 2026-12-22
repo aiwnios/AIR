@@ -130,6 +130,12 @@ if(AIR_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/host_allocator.py"
     "$<TARGET_FILE:aircc>" "$<TARGET_FILE:airc23-fe>" "$<BOOL:${AIR_USE_MIMALLOC}>")
   set_tests_properties(air_c23_host_allocator PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  if(Python3_Interpreter_FOUND)
+    # OOM (RLIMIT_AS) in the frontend must diagnose, not abort/core.
+    add_test(NAME air_c23_oom_no_abort COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/oom_no_abort.py" "$<TARGET_FILE:airc23-fe>")
+    set_tests_properties(air_c23_oom_no_abort PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   add_test(NAME air_c23_private_copy_rule COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private-copy/check.py"
     --aircc "$<TARGET_FILE:aircc>" --frontend "$<TARGET_FILE:airc23-fe>" --cc "${CMAKE_C_COMPILER}")
