@@ -327,7 +327,10 @@ enum {
   AIR_X64_OPT_GRAPH_FAST_AOT = 32u,
   /* Recompute cheap spilled values (address constants) at each use instead
    * of reserving a spill slot. Zero keeps the ordinary spill path. */
-  AIR_X64_OPT_REMAT = 64u
+  AIR_X64_OPT_REMAT = 64u,
+  /* Thread CFG edges through transparent forwarder chains beyond the
+   * always-on local forwarding, with a bounded number of rewrites. */
+  AIR_X64_OPT_CFG_THREAD = 128u
 };
 typedef struct {
   unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;
@@ -346,7 +349,7 @@ typedef struct {
    * functions where it committed (the rest stayed on the per-block scan). */
   unsigned graph_regalloc_tried, graph_regalloc_done;
   unsigned graph_merges, graph_home_defs, graph_call_splits, graph_max_degree;
-  unsigned remat_values, spill_slots;
+  unsigned remat_values, spill_slots, cfg_threads, cfg_blocks;
 } AirX64OptStats;
 
 typedef struct AirFunction {

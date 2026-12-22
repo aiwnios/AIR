@@ -133,6 +133,17 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
     if(f->x64_opt_stats)f->x64_opt_stats->licm_hoists=hoisted;
   }
   if (ok) air_rewrite_slot_branches(f, &a);
+  if (ok && (f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD)) {
+    /* Bounded extra threading after all IR rewrites: retarget forwarder
+       edges (including switch case maps) and drop emptied trampolines. */
+    unsigned pruned = 0;
+    unsigned threaded = air_cfg_thread_jumps(f, 64, &pruned);
+    if (f->x64_opt_stats) {
+      f->x64_opt_stats->cfg_threads = threaded;
+      f->x64_opt_stats->cfg_blocks = pruned;
+    }
+    if (threaded && !air_valid(f)) ok = 0;
+  }
   ok = ok && air_schedule(f, &a, sched_target, sched_mode, NULL);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);

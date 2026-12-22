@@ -81,7 +81,7 @@ typedef struct {
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
     bool freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
-    bool air_remat, opt_stats;
+    bool air_remat, air_cfg_thread, opt_stats;
 } Options;
 
 #ifndef AIR_C23_WASI_HOST
@@ -394,6 +394,7 @@ static void parse(Options *o, const Args *a) {
         else if (eq(s,"--air-global-ssa") || eq(s,"--no-air-global-ssa"))
             o->shared_ssa=eq(s,"--air-global-ssa")?1:-1;
         else if (eq(s,"--air-remat")) o->air_remat=true;
+        else if (eq(s,"--air-cfg-thread")) o->air_cfg_thread=true;
         else if (eq(s,"--air-opt-stats")) o->opt_stats=true;
         else if (eq(s,"--air-c-mem2reg") || eq(s,"--no-air-c-mem2reg"))
             o->scalar_mem2reg=eq(s,"--air-c-mem2reg");
@@ -667,6 +668,7 @@ static void parse(Options *o, const Args *a) {
     if(o->shared_licm)
         push(&o->frontend,o->shared_licm>0?"--air-licm":"--no-air-licm");
     if(o->air_remat) push(&o->frontend,"--air-remat");
+    if(o->air_cfg_thread) push(&o->frontend,"--air-cfg-thread");
     if(o->opt_stats) push(&o->frontend,"--air-opt-stats");
     if (!o->schedule) o->schedule=o->optimize?"egraph":"fast";
     if(o->sibling_at_level && (o->sibling_calls>0 || (!o->sibling_calls && o->sibling_default)))
@@ -1414,6 +1416,7 @@ static void help(void) {
          "  --air-global-ssa / --no-air-global-ssa   Small leaves at -O1, guarded at -O2/-O3\n"
          "  --air-licm / --no-air-licm               Guarded pure loop hoisting at -O2/-O3\n"
          "  --air-remat                             Rematerialize cheap spilled address constants\n"
+         "  --air-cfg-thread                        Extra bounded CFG jump threading\n"
          "  --air-opt-stats                         Print per-function x64 spill statistics\n\n"
          "Linux x86-64 SysV. Links use GNU binutils and the system GCC link driver.");
 }

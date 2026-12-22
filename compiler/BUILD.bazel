@@ -893,6 +893,13 @@ cc_test(
     deps = [":air"],
 )
 
+cc_test(
+    name = "air_cfg_thread_test",
+    size = "small",
+    srcs = ["tests/test_air_cfg_thread.c"],
+    deps = [":air"],
+)
+
 # Target selection: x64, the shared AArch64/RV64 layout and s390x.
 cc_test(
     name = "air_x64_target_rules_test",

@@ -2437,6 +2437,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.f.enable_unroll=options->air_unroll;
       s.f.heavy_opt=options->heavy;
       if(options->air_remat)s.f.x64_opt_flags|=AIR_X64_OPT_REMAT;
+      if(options->air_cfg_thread)s.f.x64_opt_flags|=AIR_X64_OPT_CFG_THREAD;
       if(s.verbose_asm)
         fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,
@@ -2577,6 +2578,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(s.f.x64_opt_flags&AIR_X64_OPT_REMAT)
         fprintf(out,"\t# AIR remat %s: values=%u spill_slots=%u\n",s.src->name,
                 shared_stats.remat_values,shared_stats.spill_slots);
+      if(s.f.x64_opt_flags&AIR_X64_OPT_CFG_THREAD)
+        fprintf(out,"\t# AIR cfg-thread %s: edges=%u blocks=%u\n",s.src->name,
+                shared_stats.cfg_threads,shared_stats.cfg_blocks);
       if(options->opt_stats)
         fprintf(out,"\t# AIR x64 %s: spill_slots=%u remat_values=%u\n",s.src->name,
                 shared_stats.spill_slots,shared_stats.remat_values);
