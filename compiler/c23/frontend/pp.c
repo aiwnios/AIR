@@ -860,7 +860,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
                            "__builtin_inff", "__builtin_nanf", "__builtin_huge_val", "__builtin_huge_valf", "__builtin_huge_vall", "__builtin_isnan", "__builtin_isfinite", "__builtin_signbit", "__builtin_fabsf", "__builtin_fabs", "__builtin_fabsl",
                            "__builtin_isinf", "__builtin_isinf_sign", "__builtin_fpclassify",
                            "__builtin_abs", "__builtin_labs", "__builtin_llabs", "__builtin_assume_aligned",
-                           "__builtin_memchr", "__builtin_memrchr", "__builtin_rawmemchr",
+                           "__builtin_memrchr", "__builtin_rawmemchr",
                            "__builtin_crealf", "__builtin_creal", "__builtin_creall",
                            "__builtin_cimagf", "__builtin_cimag", "__builtin_cimagl",
                            "__builtin_unreachable",

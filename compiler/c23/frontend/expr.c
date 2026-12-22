@@ -1424,8 +1424,9 @@ static Expr *builtin(Parser *p,Tok t){
         if(math_width==80&&f->bits==64)symbol=fe_copy(symbol,strlen(symbol)-1);
         Type *args[]={f,f};return library_designator(t,symbol,f,args,math_arity,false);
     }
-    if(fe_eq(t,"__builtin_memchr")||fe_eq(t,"__builtin_memrchr")||
-       fe_eq(t,"__builtin_rawmemchr")){
+    /* Plain memchr uses the standalone's native first-match lowering below.
+       Keep the hosted library fallback only for the two new GNU spellings. */
+    if(fe_eq(t,"__builtin_memrchr")||fe_eq(t,"__builtin_rawmemchr")){
         Type *v=fe_basic(TY_VOID,0),*cv=fe_basic(TY_VOID,0);cv->is_const=true;
         Type *args[]={fe_ptr(cv),sint(),usize()};
         return library_designator(t,t.text+10,fe_ptr(v),args,
