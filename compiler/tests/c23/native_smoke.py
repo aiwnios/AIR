@@ -923,6 +923,10 @@ int main(void) <%
         for opt in ("-O0", "-O2"):
             run(cc, "-std=c23", opt, bit_intrinsics, "-o", "bit-intrinsics")
             run(str(root / "bit-intrinsics"))
+        ternary_cond = str(Path(__file__).with_name("frontend") / "ternary_cond.c")
+        for opt in ("-O0", "-O2"):
+            run(cc, "-std=gnu23", opt, ternary_cond, "-o", "ternary-cond")
+            run(str(root / "ternary-cond"))
         constexpr_quals = str(Path(__file__).with_name("frontend") / "constexpr_quals.c")
         for opt in ("-O0", "-O2"):
             run(cc, "-std=c23", "-pedantic-errors", opt, constexpr_quals, "-o", "constexpr-quals")

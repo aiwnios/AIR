@@ -379,6 +379,19 @@ static void ccondition(CL *c,const Expr *e,CB yes,CB no,SrcLoc at){
   }
   case X_NOT:ccondition(c,e->a,no,yes,at);return;
   case X_COMMA:(void)cexpr(c,e->a);ccondition(c,e->b,yes,no,at);return;
+  case X_COND:{
+    /* Consume the ternary as control flow instead of materializing its
+       value: each arm is tested only on its own path.  The GNU ?: form keeps
+       the generic path because its true arm refers to the evaluated a. */
+    if(e->integer){ctest_known(c,e,cexpr(c,e),yes,no,at);return;}
+    CB mid=cblock(c),other=cblock(c);
+    ccondition(c,e->a,mid,other,at);
+    cplace(c,mid,at);
+    ccondition(c,e->b,yes,no,at);
+    cplace(c,other,at);
+    ccondition(c,e->c,yes,no,at);
+    return;
+  }
   default:ctest_known(c,e,cexpr(c,e),yes,no,at);return;
   }
 }
