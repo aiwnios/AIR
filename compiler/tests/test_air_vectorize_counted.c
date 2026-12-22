@@ -105,6 +105,16 @@ static void build_map(Fx *x, unsigned w, AirOp op, int dst_same, int rhs_imm) {
   assert(air_valid(&x->f));
 }
 
+static void build_map_signed(Fx *x, unsigned w, AirOp op) {
+  begin(x,1);
+  entry_blocks(x,0);
+  unsigned i=GET(x,0), off=OFF(x,i,w);
+  unsigned dst=ADDR(x,ARG(x,0),off), src=ADDR(x,ARG(x,1),off);
+  ST(x,dst,BIN(x,op,LD(x,src,w,1),IMM(x,w+3)),w);
+  body_end(x);
+  assert(air_valid(&x->f));
+}
+
 /* kind: 0 xor, 1 add, 2 min, 3 max. */
 static void build_reduce(Fx *x, unsigned w, int sign, int kind) {
   begin(x,1);
@@ -526,6 +536,15 @@ int main(void) {
   }
   build_map(&x,8,AIR_ADD,0,0);
   for (uint64_t n=0;n<=40;n++) differential(&x,8,n,0,256,512,0,n>=4);
+  for (unsigned w=2;w<=8;w*=2) {
+    const AirOp shifts[]={AIR_SHL,AIR_SHR,AIR_SAR};
+    for (unsigned o=0;o<3;o++) {
+      if (shifts[o]==AIR_SAR) build_map_signed(&x,w,shifts[o]);
+      else build_map(&x,w,shifts[o],0,1);
+      if (w==8&&shifts[o]==AIR_SAR) assert(!widened(&x,&(AirFunction){0}));
+      else for (uint64_t n=0;n<=40;n+=5) differential(&x,w,n,0,256,512,0,n>=32/w);
+    }
+  }
   for (unsigned w=1;w<=8;w*=2) {
     build_reduce(&x,w,0,0);
     for (uint64_t n=0;n<=40;n+=3) differential(&x,w,n,0,64,128,0,n>=32/w);

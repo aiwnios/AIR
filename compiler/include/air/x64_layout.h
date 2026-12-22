@@ -3925,6 +3925,21 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           x64_pd_op(s,code[w],x64_xmm_tmp0,x64_xmm_tmp1);
           break;
         }
+        case AIR_LANE_SHL: {
+          static const uint8_t code[4]={0,0xf1,0xf2,0xf3};
+          if(v->imm==1) s->failed=1; else x64_pd_op(s,code[__builtin_ctz((unsigned)v->imm)],x64_xmm_tmp0,x64_xmm_tmp1);
+          break;
+        }
+        case AIR_LANE_SHR: {
+          static const uint8_t code[4]={0,0xd1,0xd2,0xd3};
+          if(v->imm==1) s->failed=1; else x64_pd_op(s,code[__builtin_ctz((unsigned)v->imm)],x64_xmm_tmp0,x64_xmm_tmp1);
+          break;
+        }
+        case AIR_LANE_SAR: {
+          static const uint8_t code[4]={0,0xe1,0xe2,0};
+          if(v->imm==1||v->imm==8) s->failed=1; else x64_pd_op(s,code[__builtin_ctz((unsigned)v->imm)],x64_xmm_tmp0,x64_xmm_tmp1);
+          break;
+        }
         case AIR_LANE_MIN_U: if(v->imm==1) x64_pd_op(s,0xda,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1; break;
         case AIR_LANE_MAX_U: if(v->imm==1) x64_pd_op(s,0xde,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1; break;
         case AIR_LANE_MIN_S:
@@ -3977,6 +3992,21 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         case AIR_LANE_SUB: {
           static const uint8_t code[4]={0xf8,0xf9,0xfa,0xfb};
           x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_SHL: {
+          static const uint8_t code[4]={0,0xf1,0xf2,0xf3};
+          if(v->imm==1) s->failed=1; else x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp1,x64_xmm_tmp0,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_SHR: {
+          static const uint8_t code[4]={0,0xd1,0xd2,0xd3};
+          if(v->imm==1) s->failed=1; else x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp1,x64_xmm_tmp0,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_SAR: {
+          static const uint8_t code[4]={0,0xe1,0xe2,0};
+          if(v->imm==1||v->imm==8) s->failed=1; else x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp1,x64_xmm_tmp0,1,code[__builtin_ctz((unsigned)v->imm)]);
           break;
         }
         case AIR_LANE_MIN_U: if(v->imm==1) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xda); else s->failed=1; break;

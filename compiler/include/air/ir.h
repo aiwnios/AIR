@@ -81,7 +81,8 @@ typedef enum {
   AIR_LANE_AND=0, AIR_LANE_OR=1, AIR_LANE_XOR=2,
   AIR_LANE_ADD=3, AIR_LANE_SUB=4,
   AIR_LANE_MIN_S=5, AIR_LANE_MIN_U=6,
-  AIR_LANE_MAX_S=7, AIR_LANE_MAX_U=8
+  AIR_LANE_MAX_S=7, AIR_LANE_MAX_U=8,
+  AIR_LANE_SHL=9, AIR_LANE_SHR=10, AIR_LANE_SAR=11
 } AirVecLaneOp;
 enum { AIR_LANE_ACCUMULATE = 32 };
 #if AIR_EXPERIMENTAL_E2K_PACKED
@@ -394,6 +395,8 @@ typedef struct AirFunction {
   int use_avx;
   uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
   uint8_t loop_vectorize; /* Opt-in counted-loop vectorization (block_vectorize_counted.h). */
+  uint8_t loop_vectorize_unroll; /* Chunks per vector iteration; 0 keeps the AOT default. */
+  uint16_t loop_vectorize_max_values; /* Per-function code-growth cap; 0 keeps the default. */
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
   uint16_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
   uint8_t native_schedule_full; /* AOT only: full native scheduler without e-graph. */

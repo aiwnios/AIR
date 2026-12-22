@@ -52,9 +52,10 @@ static void build(Fx*x,unsigned shape,unsigned w,uint64_t limit){
     if(x->v[k].op==AIR_ARG&&x->v[k].imm==3){x->v[k].op=AIR_IMM;x->v[k].imm=limit;break;}
 }
 
-static double now(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+1e-9*t.tv_nsec;}
+static double now(void){struct timespec t;clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&t);return t.tv_sec+1e-9*t.tv_nsec;}
 
-static double measure(int vectorize, size_t *bytes_out, unsigned *compiled) {
+static double measure(int vectorize, unsigned unroll, unsigned cap,
+                      size_t *bytes_out, unsigned *compiled) {
   double best=1e30; size_t bytes=0; unsigned count=0;
   for(unsigned round=0;round<5;round++){
     size_t total=0; unsigned ok=0;
@@ -64,6 +65,8 @@ static double measure(int vectorize, size_t *bytes_out, unsigned *compiled) {
         for(unsigned rep=0;rep<16;rep++){
           Fx x; build(&x,shape,w,256u+rep*64u);
           x.f.loop_vectorize=(uint8_t)vectorize;
+          x.f.loop_vectorize_unroll=(uint8_t)unroll;
+          x.f.loop_vectorize_max_values=(uint16_t)cap;
           AirMachineCode code={0};
           assert(air_compile(AIR_TARGET_X64_SYSV,&x.f,&code));
           total+=code.size; ok++; air_machine_code_dispose(&code);
@@ -77,15 +80,18 @@ static double measure(int vectorize, size_t *bytes_out, unsigned *compiled) {
 
 int main(void){
   size_t off_bytes,on_bytes,aoff_bytes; unsigned n;
-  double off=measure(0,&off_bytes,&n);
-  double on=measure(1,&on_bytes,&n);
-  double aoff=measure(0,&aoff_bytes,&n);
+  double off=measure(0,0,0,&off_bytes,&n);
+  double aoff=measure(0,0,0,&aoff_bytes,&n);
   printf("JIT corpus: %u functions (synthetic; Monty corpus absent)\n",n);
   printf("A/A control off/off: %.3f ms -> %.3f ms (%+.2f%%), code %zu -> %zu B\n",
          1e3*off,1e3*aoff,100.0*(aoff/off-1.0),off_bytes,aoff_bytes);
-  printf("vectorize off: %.3f ms, code-cache %zu B\n",1e3*off,off_bytes);
-  printf("vectorize on : %.3f ms, code-cache %zu B\n",1e3*on,on_bytes);
-  printf("delta: %+.2f%% compile time, %+.2f%% code size\n",
-         100.0*(on/off-1.0),100.0*((double)on_bytes/(double)off_bytes-1.0));
+  printf("vectorize off              : %7.3f ms, code-cache %8zu B\n",1e3*off,off_bytes);
+  struct { unsigned unroll, cap; } rows[] = {{4,4096},{2,128},{2,64},{2,56},{2,48},{1,64},{1,48},{1,40}};
+  for (unsigned j=0;j<sizeof rows/sizeof *rows;j++) {
+    double on=measure(1,rows[j].unroll,rows[j].cap,&on_bytes,&n);
+    printf("on unroll=%u cap=%3u values: %7.3f ms (%+6.1f%%), code-cache %8zu B (%5.2fx)\n",
+           rows[j].unroll,rows[j].cap,1e3*on,100.0*(on/off-1.0),on_bytes,
+           (double)on_bytes/(double)off_bytes);
+  }
   return 0;
 }
