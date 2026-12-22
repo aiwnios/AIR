@@ -27,8 +27,9 @@ typedef struct {
   size_t size;
 } AirMachineCode;
 
-/* Internal marker: an AIR_IMM in this range carries a symbol id for a Wasm
- * object's table-index relocation (base + symbol id). */
+/* Legacy numeric placeholder for a Wasm object table identity
+ * (base + symbol id). Provenance is carried by AirValue.symbol_kind; the
+ * magnitude alone never means "symbol". */
 #define AIR_WASM_TABLE_ADDR_BASE UINT64_C(0x7FFF000000000000)
 
 typedef enum {

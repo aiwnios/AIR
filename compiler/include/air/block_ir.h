@@ -330,6 +330,11 @@ static int air_valid(const AirFunction *f) {
         return 0;
       if (v->op == AIR_LADDR && (unsigned)v->aux >= f->nb)
         return 0;
+      /* Symbol provenance is an AIR_IMM property only. A pass that turns a
+       * tagged value into another opcode must not keep the identity. */
+      if (v->symbol_kind != AIR_SYMBOL_NONE &&
+          (v->op != AIR_IMM || (v->type != AIR_I64 && v->type != AIR_U64)))
+        return 0;
       if (arity >= 1 && !air_operand(b->start, i, v->a))
         return 0;
       if (arity >= 2 && !air_operand(b->start, i, v->b))

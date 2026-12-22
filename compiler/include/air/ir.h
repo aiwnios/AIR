@@ -94,6 +94,17 @@ typedef enum {
 } AirVecArithOp;
 #endif
 
+/* Provenance of an AIR_IMM. The numeric immediate alone never identifies a
+ * symbol: a value is a symbol identity only when this tag says so. Keep the
+ * tag disjoint from the value so no integer range can alias a symbol. */
+typedef enum {
+  AIR_SYMBOL_NONE = 0,
+  /* Wasm object function-table identity. symbol_id is the Wasm module symbol
+   * index; imm keeps the legacy encoded placeholder for consumers that do not
+   * interpret the tag. Only the Wasm object emitter reads this kind. */
+  AIR_SYMBOL_WASM_TABLE = 1
+} AirSymbolKind;
+
 typedef struct {
   AirOp op;
   AirType type;
@@ -102,6 +113,8 @@ typedef struct {
   uint64_t imm;
   int line;
   unsigned debug_location; /* opaque optional source location ID, zero means none */
+  AirSymbolKind symbol_kind; /* zero: imm is an ordinary number */
+  unsigned symbol_id;        /* symbol table index when symbol_kind != 0 */
 } AirValue;
 
 /* Identity fingerprint used to revalidate hazard certificates: a scheduled or

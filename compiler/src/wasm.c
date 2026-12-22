@@ -339,15 +339,17 @@ static unsigned memop(int store,unsigned aux,unsigned t) {
 
 static void wasm_emit_imm(Wasm *w,const AirValue *v) {
   unsigned t=wt(v->type);
-  if (t==W_I64 && w->relocs && v->imm>=AIR_WASM_TABLE_ADDR_BASE) {
+  if (v->symbol_kind==AIR_SYMBOL_WASM_TABLE) {
     /* Function address: a 10-byte padded LEB placeholder (lld rewrites
-       table indices as full-width i64 LEBs) for the table-index reloc. */
+       table indices as full-width i64 LEBs) for the table-index reloc.
+       The tag, not the numeric magnitude, decides this is a symbol. A
+       tagged value outside object emission has no relocation channel. */
+    if (t!=W_I64 || !w->relocs) { w->failed=1; return; }
     put(w,0x42);
     unsigned site=(unsigned)w->len;
     for (unsigned j=0;j<9;j++) put(w,0x80);
     put(w,0);
-    wasm_record_reloc(w,AIR_RELOC_WASM_TABLE,site,
-                      (unsigned)(v->imm-AIR_WASM_TABLE_ADDR_BASE));
+    wasm_record_reloc(w,AIR_RELOC_WASM_TABLE,site,v->symbol_id);
     return;
   }
   if (t==W_I64) iconst(w,0x42,v->imm);

@@ -98,6 +98,9 @@ static unsigned air_local_other(const AirValue *v, unsigned id, int commutes) {
 static void air_local_imm(AirValue *v, uint64_t bits) {
   v->op=AIR_IMM;
   v->imm=bits;
+  /* A folded number is not the symbol identity the old value may have had. */
+  v->symbol_kind=AIR_SYMBOL_NONE;
+  v->symbol_id=0;
 }
 
 typedef struct { uint64_t zero, one; } AirLocalBits;

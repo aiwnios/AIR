@@ -282,6 +282,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/wasm/check_object.py" "$<TARGET_FILE:aircc>"
       "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_wasm_object PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_wasm_symbol_immediates COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/wasm/check_symbol_immediates.py" "$<TARGET_FILE:aircc>"
+      "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_wasm_symbol_immediates PROPERTIES TIMEOUT 180)
     add_test(NAME air_c23_llvm_vararg_definitions COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_vararg_definitions.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_vararg_definitions PROPERTIES SKIP_RETURN_CODE 77)

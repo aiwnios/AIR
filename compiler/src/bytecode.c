@@ -118,6 +118,13 @@ static AirBytecodeStatus encode(const AirFunction *f, size_t guest_bytes, AirByt
   for (unsigned i = 0; i < f->nv; ++i)
     features |= air_bytecode_op_feature(f->v[i].op);
 
+  /* The AIRBC record has no provenance field. Refuse a symbolic immediate
+   * rather than silently round-tripping it as an ordinary integer. */
+  for (unsigned i = 0; i < f->nv; ++i)
+    if (f->v[i].symbol_kind != AIR_SYMBOL_NONE)
+      return fail(error, AIR_BYTECODE_UNSUPPORTED, SIZE_MAX,
+                  "symbolic immediate is outside the AIRBC profile");
+
   uint8_t *bytes = calloc(size, 1);
   if (!bytes) return fail(error, AIR_BYTECODE_NO_MEMORY, SIZE_MAX, "cannot allocate encoded bytes");
   memcpy(bytes, magic, sizeof magic);

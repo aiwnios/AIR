@@ -857,9 +857,15 @@ static unsigned lower(Fn *s,const CirInst *i) {
       for(size_t j=0;j<s->module->len;j++)
         if(!strcmp(s->module->fns[j]->name,i->sym)){
           s->wasm_table=true;
-          if(s->wasm_object)
-            return put(s,AIR_IMM,AIR_U64,0,0,0,
-                       AIR_WASM_TABLE_ADDR_BASE+(uint64_t)sid);
+          if(s->wasm_object){
+            /* Tag the provenance instead of letting the numeric encoding
+               alone mean "symbol": any i64 immediate may be large. */
+            unsigned v=put(s,AIR_IMM,AIR_U64,0,0,0,
+                           AIR_WASM_TABLE_ADDR_BASE+(uint64_t)sid);
+            s->f.v[v].symbol_kind=AIR_SYMBOL_WASM_TABLE;
+            s->f.v[v].symbol_id=sid;
+            return v;
+          }
           return put(s,AIR_IMM,AIR_U64,0,0,0,(uint64_t)AIR_WASM_TABLE_BASE+(uint64_t)sid);
         }
       return put(s,AIR_DATA_ADDR,AIR_U64,0,0,(int)sid,i->sym_imm);
@@ -2594,8 +2600,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       for(unsigned u=0;u<wasm_nfns;u++){
         AirFunction *f=&wasm_fns[u].f;
         for(unsigned q=0;q<f->nv;q++)
-          if(f->v[q].op==AIR_IMM&&f->v[q].imm>=AIR_WASM_TABLE_ADDR_BASE){
-            unsigned sid=(unsigned)(f->v[q].imm-AIR_WASM_TABLE_ADDR_BASE);
+          if(f->v[q].op==AIR_IMM&&f->v[q].symbol_kind==AIR_SYMBOL_WASM_TABLE){
+            unsigned sid=f->v[q].symbol_id;
             if(!air_wasm_module_add_table_func(&wasm_module,leading+1u+sid))
               fe_error((SrcLoc){0},"C23 to Wasm: cannot retain table function");
           }
