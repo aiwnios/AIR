@@ -270,6 +270,7 @@ typedef struct {
   uint64_t registered_frame_slots;
   uint8_t frame_regs[X64_FRAME_WORDS];
   uint16_t pinned_mask;
+  uint16_t temp_saved_mask; /* fallback temps in the callee-saved set */
   int opaque_asm; /* non-label raw assembly still vetoes parallel call setup */
   unsigned tmp0, tmp1, tmp2; /* 3 non-pinned scratch GPRs */
   int saved_gpr_list[AIR_X64_MAX_SAVED_GPRS+4]; /* classic saves four more than native SysV */
@@ -343,21 +344,35 @@ static int x64_scalar_home_disp(const X64Layout *l, unsigned bit) {
   return l->scalar_home_base + 8 * __builtin_popcount(l->scalar_home_mask & ((1u << bit)-1));
 }
 
-static void x64_pick_temps(const AirFunction *f, X64Layout *L) {
+/* Pick three scratch GPRs that no pin reserves. Prefer the caller-saved set;
+ * when pins exhaust it, fall back to callee-saved r12..r15 and record them in
+ * temp_saved_mask so the prologue/epilogue preserves the ABI value. Returns
+ * 0 when fewer than three GPRs remain free. */
+static int x64_pick_temps(const AirFunction *f, X64Layout *L) {
   L->pinned_mask = 0;
+  L->temp_saved_mask = 0;
   for (int i = 0; i < f->npins; i++)
     if (f->pin_regs[i] >= 0 && f->pin_regs[i] < 16)
       L->pinned_mask |= (uint16_t)(1u << (unsigned)f->pin_regs[i]);
   static const unsigned pref[10] = {0, 11, 10, 1, 2, 9, 8, 6, 7, 3};
-  unsigned picked[3] = {0, 11, 10};
+  static const unsigned fallback[4] = {12, 13, 14, 15};
+  unsigned picked[3] = {0, 0, 0};
   int np = 0;
   for (int i = 0; i < 10 && np < 3; i++) {
     if (!(L->pinned_mask & (1u << pref[i])))
       picked[np++] = pref[i];
   }
+  for (int i = 0; i < 4 && np < 3; i++) {
+    unsigned reg = fallback[i];
+    if (L->pinned_mask & (1u << reg)) continue;
+    picked[np++] = reg;
+    L->temp_saved_mask |= (uint16_t)(1u << reg);
+  }
+  if (np < 3) return 0;
   L->tmp0 = picked[0];
   L->tmp1 = picked[1];
   L->tmp2 = picked[2];
+  return 1;
 }
 
 /* Pick a non-pinned volatile GPR outside busy_mask for staging an indirect
@@ -813,7 +828,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       if (f->param_f64[i]) return 0;
     L->classic_pop = pop.callee_bytes;
   }
-  x64_pick_temps(f, L);
+  if (!x64_pick_temps(f, L)) return 0;
   /* Keep labels as local scheduling barriers. Only their function-wide
    * veto of register-only call setup is unnecessary. */
   for (unsigned i = 0; i < f->nasms; i++)
@@ -1511,7 +1526,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   L->n_saved_gprs = 0;
   for (int i = 0; i < x64_abi.n_saved_gprs; i++) {
     int r = x64_abi.saved_gprs[i];
-    if (f->x64_gnu_setjmp || ((a->saved_gprs | L->pinned_mask) & (1u << (unsigned)r)))
+    if (f->x64_gnu_setjmp || ((a->saved_gprs | L->pinned_mask | L->temp_saved_mask) & (1u << (unsigned)r)))
       L->saved_gpr_list[L->n_saved_gprs++] = r;
   }
   if (classic) {
