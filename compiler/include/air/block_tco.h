@@ -122,6 +122,7 @@ static int air_tco_frame_escapes(const AirFunction *f) {
       case AIR_V128_LANE_MEM:
       case AIR_V128_FMA_ACCUM_MEM:
       case AIR_V256_LANE_MEM:
+      case AIR_X64_V256_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
       case AIR_V128_ARITH_MEM:
 #endif

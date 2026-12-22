@@ -4065,6 +4065,27 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_store_result_gpr(s,a,L,i,dst);
         break;
       }
+      case AIR_X64_V256_CMP: {
+        unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+        unsigned rhs=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+        x64_ymm_load(s,x64_xmm_tmp0,lhs,0);
+        x64_ymm_load(s,x64_xmm_tmp1,rhs,0);
+        x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x74u+(unsigned)v->aux);
+        x64_ymm_store(s,x64_xmm_tmp0,dst,0);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
+      case AIR_X64_V256_MOVEMASK: {
+        unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:L->tmp0;
+        unsigned src=x64_read_gpr(s,f,a,L,v->a,L->tmp1);
+        x64_ymm_load(s,x64_xmm_tmp0,src,0);
+        x64_vex256(s,dst,0,x64_xmm_tmp0,1);
+        x64_put(s,0xd7,1);
+        x64_put(s,(uint8_t)(0xc0u|((dst&7u)<<3)|(x64_xmm_tmp0&7u)),1);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
       case AIR_X64_V128_CMP: {
         unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);

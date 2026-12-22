@@ -130,3 +130,8 @@ AIR_OPCODE(AIR_V128_FMA_ACCUM_MEM, v128_fma_accum_mem)
  * encoding as v128_lane_mem but 32 bytes wide; requires OS-enabled YMM
  * state. Returns dst. */
 AIR_OPCODE(AIR_V256_LANE_MEM, v256_lane_mem)
+/* 256-bit AVX2 compare/movemask pair for mask-producing loops. cmp writes a
+ * 32-byte lane mask (a=dst, b=lhs, c=rhs, aux=eq8/16/32); movemask reads 32
+ * bytes (a=src) and returns one bit per byte. */
+AIR_OPCODE(AIR_X64_V256_CMP, x64_v256_cmp)
+AIR_OPCODE(AIR_X64_V256_MOVEMASK, x64_v256_movemask)

@@ -510,8 +510,7 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
       int exit_false = (members & air_cfg_bit(b->target)) != 0;
       p->kind = AIR_CV_SEARCH; p->width = width; p->lhs = base;
       p->broadcast = other;
-      p->search_flip = (sc->aux == AIR_CC_NE ? 0xffffu : 0u) ^
-                       ((inv ^ exit_false) ? 0xffffu : 0u);
+      p->search_flip = (unsigned)((sc->aux == AIR_CC_NE) ^ (inv ^ exit_false));
       p->needs_scratch = 1;
       return 1;
     }
@@ -600,7 +599,7 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
 static int air_cv_lane_supported(AirTarget target, const AirCvPlan *p) {
   int x64 = target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
   if (p->kind == AIR_CV_MASK || p->kind == AIR_CV_SEARCH)
-    return x64 && !p->wide; /* V128 compare + PMOVMSKB are x86-64 only */
+    return x64; /* V128/V256 compare + PMOVMSKB are x86-64 only */
   if (p->wide) { /* 32-byte path needs OS-enabled AVX2 on x86-64 */
     if (!x64) return 0;
     switch (p->lane) {
@@ -882,19 +881,22 @@ static unsigned air_cv_emit_chunk(AirFunction *w, const AirFunction *f,
       if (src == UINT_MAX) return UINT_MAX;
       unsigned broadcast = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
           .type = AIR_U64, .imm = (uint64_t)p->scratch});
+      unsigned full = p->wide ? 0xffffffffu : 0xffffu;
       unsigned maskaddr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
-          .type = AIR_U64, .imm = (uint64_t)(p->scratch + 16 + (int64_t)u * 16)});
+          .type = AIR_U64, .imm = (uint64_t)(p->scratch + p->vector_bytes +
+                                            (int64_t)u * p->vector_bytes)});
       unsigned aux = (unsigned)__builtin_ctz(p->width);
-      air_vec_emit(w, (AirValue){.op = AIR_X64_V128_CMP, .type = AIR_U64,
-                                 .a = maskaddr, .b = src, .c = broadcast,
-                                 .aux = (int)aux});
-      unsigned mm = air_vec_emit(w, (AirValue){.op = AIR_X64_V128_MOVEMASK,
-                                               .type = AIR_U64, .a = maskaddr});
+      air_vec_emit(w, (AirValue){.op = p->wide ? AIR_X64_V256_CMP : AIR_X64_V128_CMP,
+                                 .type = AIR_U64, .a = maskaddr, .b = src,
+                                 .c = broadcast, .aux = (int)aux});
+      unsigned mm = air_vec_emit(w, (AirValue){
+          .op = p->wide ? AIR_X64_V256_MOVEMASK : AIR_X64_V128_MOVEMASK,
+          .type = AIR_U64, .a = maskaddr});
       if (p->mask_ne)
         mm = air_vec_emit(w, (AirValue){.op = AIR_XOR, .type = AIR_U64,
                                         .a = mm, .b = air_vec_emit(w, (AirValue){
                                             .op = AIR_IMM, .type = AIR_U64,
-                                            .imm = 0xffff})});
+                                            .imm = full})});
       unsigned zero = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64});
       unsigned cond = p->mask_any
           ? air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
@@ -902,7 +904,7 @@ static unsigned air_cv_emit_chunk(AirFunction *w, const AirFunction *f,
           : air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
                                        .a = mm, .b = air_vec_emit(w, (AirValue){
                                            .op = AIR_IMM, .type = AIR_U64,
-                                           .imm = 0xffff}), .aux = AIR_CC_EQ});
+                                           .imm = full}), .aux = AIR_CC_EQ});
       unsigned acc = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
                                                 .imm = p->acc_slot});
       unsigned merged = air_vec_emit(w, (AirValue){
@@ -1003,17 +1005,18 @@ static unsigned air_cv_emit_search_chunk(AirFunction *w, const AirFunction *f,
   unsigned broadcast = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
       .type = AIR_U64, .imm = (uint64_t)p->scratch});
   unsigned maskaddr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
-      .type = AIR_U64, .imm = (uint64_t)(p->scratch + 16)});
-  air_vec_emit(w, (AirValue){.op = AIR_X64_V128_CMP, .type = AIR_U64,
-                             .a = maskaddr, .b = src, .c = broadcast,
-                             .aux = (int)__builtin_ctz(p->width)});
-  unsigned mm = air_vec_emit(w, (AirValue){.op = AIR_X64_V128_MOVEMASK,
-                                           .type = AIR_U64, .a = maskaddr});
+      .type = AIR_U64, .imm = (uint64_t)(p->scratch + p->vector_bytes)});
+  air_vec_emit(w, (AirValue){.op = p->wide ? AIR_X64_V256_CMP : AIR_X64_V128_CMP,
+                             .type = AIR_U64, .a = maskaddr, .b = src,
+                             .c = broadcast, .aux = (int)__builtin_ctz(p->width)});
+  unsigned mm = air_vec_emit(w, (AirValue){
+      .op = p->wide ? AIR_X64_V256_MOVEMASK : AIR_X64_V128_MOVEMASK,
+      .type = AIR_U64, .a = maskaddr});
   unsigned bits = mm;
   if (p->search_flip)
     bits = air_vec_emit(w, (AirValue){.op = AIR_XOR, .type = AIR_U64, .a = mm,
         .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
-                                        .imm = p->search_flip})});
+            .imm = p->wide ? 0xffffffffu : 0xffffu})});
   *has = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL, .a = bits,
       .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
       .aux = AIR_CC_NE});
@@ -1297,8 +1300,7 @@ static inline int air_vectorize_counted_loop_policy(const AirFunction *f,
      * always-safe fallback. */
     p.hreduce = target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
     p.wide = (target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64) &&
-             (features & AIR_CPU_AVX2) &&
-             p.kind != AIR_CV_MASK && p.kind != AIR_CV_SEARCH;
+             (features & AIR_CPU_AVX2);
     p.vector_bytes = p.wide ? 32 : 16;
     p.lanes = p.vector_bytes / p.width;
     p.unroll = p.kind == AIR_CV_SEARCH ? 1 : policy->unroll;
@@ -1315,8 +1317,8 @@ static inline int air_vectorize_counted_loop_policy(const AirFunction *f,
         }
         if (p.hreduce) p.scratch_bytes += 32; /* horizontal fold buffer */
       }
-      else if (p.kind == AIR_CV_MASK) p.scratch_bytes = 16 + 16 * p.unroll;
-      else if (p.kind == AIR_CV_SEARCH) p.scratch_bytes = 32;
+      else if (p.kind == AIR_CV_MASK) p.scratch_bytes = p.vector_bytes * (p.unroll + 1);
+      else if (p.kind == AIR_CV_SEARCH) p.scratch_bytes = 2 * p.vector_bytes;
       else p.scratch_bytes = p.vector_bytes;
     }
     if (f->v[p.limit_id].op == AIR_IMM &&

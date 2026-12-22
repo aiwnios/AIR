@@ -69,6 +69,7 @@ static inline int air_arity(AirOp op) {
   case AIR_X64_V128_MOVEMASK:
   case AIR_MEMSET_SMALL:
   case AIR_STRLEN:
+  case AIR_X64_V256_MOVEMASK:
   case AIR_BOUNDS_CHECK:
   case AIR_WASM_TRY:
   case AIR_WASM_LONGJMP:
@@ -112,6 +113,7 @@ static inline int air_arity(AirOp op) {
   case AIR_V128_LANE_MEM:
   case AIR_V128_FMA_ACCUM_MEM:
   case AIR_V256_LANE_MEM:
+  case AIR_X64_V256_CMP:
   case AIR_X64_V128_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
@@ -154,6 +156,7 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_V128_LANE_MEM:
   case AIR_V128_FMA_ACCUM_MEM:
   case AIR_V256_LANE_MEM:
+  case AIR_X64_V256_CMP:
   case AIR_X64_V128_CMP:
   case AIR_X64_V128_MOVEMASK:
   case AIR_X64_V128_SHR_BYTES:
@@ -412,6 +415,16 @@ static int air_valid(const AirFunction *f) {
             (!((unsigned)v->aux & AIR_LANE_ACCUMULATE) || v->imm != 4))
           return 0;
       }
+      if (v->op == AIR_X64_V256_CMP &&
+          (v->type != AIR_U64 || (unsigned)v->aux > 2 ||
+           air_int_width(f->v[v->a].type) != 64 ||
+           air_int_width(f->v[v->b].type) != 64 ||
+           air_int_width(f->v[v->c].type) != 64))
+        return 0;
+      if (v->op == AIR_X64_V256_MOVEMASK &&
+          (v->type != AIR_U64 || v->aux ||
+           air_int_width(f->v[v->a].type) != 64))
+        return 0;
       if (v->op>=AIR_X64_V128_CMP && v->op<=AIR_X64_V128_MOVNTDQ &&
           (v->type!=AIR_U64 || air_int_width(f->v[v->a].type)!=64 ||
            (arity>=2 && air_int_width(f->v[v->b].type)!=64) ||

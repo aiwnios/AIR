@@ -172,7 +172,8 @@ static int widened_on(const Fx *x, AirTarget t, AirFunction *w) {
   for (unsigned i=0;i<w->nv;i++)
     vec += w->v[i].op==AIR_V128_BIN_MEM || w->v[i].op==AIR_V128_LANE_MEM ||
            w->v[i].op==AIR_V256_LANE_MEM || w->v[i].op==AIR_X64_V128_CMP ||
-           w->v[i].op==AIR_X64_V128_MOVEMASK;
+           w->v[i].op==AIR_X64_V128_MOVEMASK || w->v[i].op==AIR_X64_V256_CMP ||
+           w->v[i].op==AIR_X64_V256_MOVEMASK;
   assert(vec && air_valid(w) && w->vars==x->f.vars);
   free(w->v); free(w->block);
   *w=(AirFunction){0};
@@ -626,6 +627,9 @@ int main(void) {
     build_reduce(&x,4,1,2); differential(&x,4,64,0,64,128,0,1);
     build_reduce(&x,4,1,3); differential(&x,4,64,0,64,128,0,1);
     build_reduce(&x,4,0,1); differential(&x,4,64,0,64,128,0,1);
+    build_any_all(&x,4,1,0); differential_mask(&x,4,64,0x41,0,UINT64_MAX,1,1);
+    build_any_all(&x,4,0,0); differential_mask(&x,4,64,0x41,0,UINT64_MAX,1,1);
+    build_search(&x,4,0); differential_mask(&x,4,64,0x41,0,17,0,1);
   }
 #endif
   air_cpu_features_override(real);

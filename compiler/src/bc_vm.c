@@ -2831,6 +2831,26 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         x = a;
         break;
       }
+      case AIR_X64_V256_CMP: {
+        uint8_t lhs[32], rvec[32], out[32];
+        status = air_vm_read(vm, rhs, lhs, sizeof lhs);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        status = air_vm_read(vm, c, rvec, sizeof rvec);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        vm_v128_cmp((unsigned)v->aux, lhs, rvec, out);
+        vm_v128_cmp((unsigned)v->aux, lhs + 16, rvec + 16, out + 16);
+        status = air_vm_write(vm, a, out, sizeof out);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        x = a;
+        break;
+      }
+      case AIR_X64_V256_MOVEMASK: {
+        uint8_t src[32];
+        status = air_vm_read(vm, a, src, sizeof src);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        x = vm_v128_movemask(src) | (vm_v128_movemask(src + 16) << 16);
+        break;
+      }
       case AIR_X64_V128_CMP: {
         uint8_t lhs[16], rvec[16], out[16];
         status = air_vm_read(vm, rhs, lhs, sizeof lhs);
