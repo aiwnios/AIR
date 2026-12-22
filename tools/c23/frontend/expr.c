@@ -457,6 +457,14 @@ static Expr *number(Parser *p,Tok t){
         return integer_wide(t.loc,fe_integer(bits,u,0),v);
     }
     if(v>UINT64_MAX)fe_error(t.loc,"integer literal exceeds standard integer range");
+    if(!u&&radix==10&&v>INT64_MAX){
+        /* GCC's extension: an unsuffixed decimal too large for intmax_t is
+           treated as unsigned with a warning. -pedantic-errors rejects it. */
+        if(p->options&&p->options->pedantic_errors)
+            fe_error(t.loc,"integer constant is so large that it is unsigned");
+        fe_warn(t.loc,"integer constant is so large that it is unsigned");
+        u=true;
+    }
     for(unsigned rank=3+l;rank<=5;rank++){
         unsigned bits=rank==3?32:64;uint64_t sm=bits==32?INT32_MAX:INT64_MAX;
         if(!u && v<=sm)return integer(t.loc,fe_integer(bits,false,rank),v);
