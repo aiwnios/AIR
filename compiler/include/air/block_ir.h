@@ -948,17 +948,54 @@ static int air_optimizer_reserve(AirOptimizerScratch *s, size_t words,
   return 1;
 }
 
-static inline int air_literal_diamond_shape(const AirFunction *f, unsigned k) {
+static inline int air_slot_diamond_shape(const AirFunction *f, unsigned k) {
   const AirBlock *b = &f->block[k];
   return f->nvars && b->exit == AIR_JNZ && k + 3 < f->nb && b->target == k + 2 &&
          f->block[k + 1].end - f->block[k + 1].start == 2 &&
          f->block[k + 2].end - f->block[k + 2].start == 2;
 }
 
-/* Convert a private, forward diamond with two literal assignments to one
+/* Recover an already evaluated SSA value, not a speculative slot read. A
+ * VSET/VGET slot has no address in AIR. Only accept a nearby reaching
+ * definition with an exact full-width integer type and an effect-free suffix.
+ * Do not read through calls, frame memory, raw/pinned state, or other effects. */
+static unsigned air_diamond_saved_value(const AirFunction *f, const AirBlock *head,
+                                        const AirValue *read) {
+  if (read->op != AIR_VGET || read->aux || read->imm >= f->nvars || f->vars[read->imm].type != read->type)
+    return UINT32_MAX;
+  for (unsigned j=head->end, n=0; j>head->start && n<16; n++) {
+    const AirValue *v=&f->v[--j];
+    switch (v->op) {
+    case AIR_VSET:
+      if (v->imm != read->imm) break;
+      if (v->aux || v->type != read->type || v->a < head->start || v->a >= j ||
+          f->v[v->a].type != read->type)
+        return UINT32_MAX;
+      /* Reuse a plain, nontrapping scalar definition in place. Never
+       * introduce a use of an effectful, constrained or memory definition. */
+      const AirValue *def = &f->v[v->a];
+      if (def->aux) return UINT32_MAX;
+      switch (def->op) {
+      case AIR_ARG: case AIR_IMM: case AIR_COPY: case AIR_ADD: case AIR_SUB:
+      case AIR_AND: case AIR_OR: case AIR_XOR:
+        return v->a;
+      default:
+        return UINT32_MAX;
+      }
+    case AIR_NOP: case AIR_ARG: case AIR_IMM: case AIR_COPY: case AIR_ICMP:
+    case AIR_ADD: case AIR_SUB: case AIR_AND: case AIR_OR: case AIR_XOR:
+      break;
+    default:
+      return UINT32_MAX;
+    }
+  }
+  return UINT32_MAX;
+}
+
+/* Convert a private, forward diamond with two simple assignments to one
  * virtual slot. Reuse its four instruction positions; do not grow the IR
  * or renumber blocks. Exact incoming edge counts exclude alternate entry. */
-static void air_convert_literal_diamonds(AirFunction *f, AirAllocation *a,
+static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
                                          unsigned *pred, unsigned *exit_var) {
   if (f->nasms) return;
   for (unsigned i = 0; i < f->nv; i++)
@@ -972,7 +1009,7 @@ static void air_convert_literal_diamonds(AirFunction *f, AirAllocation *a,
     if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) pred[k + 1]++;
   }
   for (unsigned k = 0; k + 3 < f->nb; k++) {
-    if (!air_literal_diamond_shape(f, k) || pred[k + 1] != 1 || pred[k + 2] != 1)
+    if (!air_slot_diamond_shape(f, k) || pred[k + 1] != 1 || pred[k + 2] != 1)
       continue;
     AirBlock *head = &f->block[k], *no = &f->block[k + 1], *yes = &f->block[k + 2];
     if (no->exit != AIR_JMP || no->target != k + 3 ||
@@ -981,12 +1018,29 @@ static void air_convert_literal_diamonds(AirFunction *f, AirAllocation *a,
       continue; /* Leave constant-arm jump threading opportunities alone. */
     unsigned p = no->start;
     AirValue *v = f->v + p;
-    if (v[0].op != AIR_IMM || v[2].op != AIR_IMM || v[1].op != AIR_VSET ||
+    if (v[1].op != AIR_VSET ||
         v[3].op != AIR_VSET || v[1].a != p || v[3].a != p + 2 ||
         v[1].imm != v[3].imm || v[0].type != v[2].type ||
         v[0].type != f->vars[v[1].imm].type || air_is_float_type(v[0].type))
       continue;
-    if (v[0].imm == v[2].imm) {
+    if (v[0].op != AIR_IMM || v[2].op != AIR_IMM) {
+      /* Unlike literal selection, never lengthen live ranges for profiled
+       * branches or constrained functions. No arm instructions are hoisted. */
+      if (f->npins || f->block_counts || f->branch_prob || v[1].aux || v[3].aux ||
+          (v[0].type != AIR_I64 && v[0].type != AIR_U64) ||
+          v[1].type != v[0].type || v[3].type != v[0].type)
+        continue;
+      unsigned lhs = v[0].op == AIR_IMM && !v[0].aux ? p :
+                     air_diamond_saved_value(f, head, &v[0]);
+      unsigned rhs = v[2].op == AIR_IMM && !v[2].aux ? p+1 :
+                     air_diamond_saved_value(f, head, &v[2]);
+      if (lhs == UINT32_MAX || rhs == UINT32_MAX) continue;
+      if (lhs != p) v[0].op = AIR_NOP;
+      if (rhs == p+1) v[1] = v[2]; else v[1].op = AIR_NOP;
+      v[2] = (AirValue){.op=AIR_SELECT, .type=v[3].type, .a=head->result,
+                        .b=rhs, .c=lhs, .line=head->line};
+      v[3].a = p+2;
+    } else if (v[0].imm == v[2].imm) {
       v[1].op = v[2].op = AIR_NOP;
       v[3].a = p;
     } else {
@@ -1383,7 +1437,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     }
   }
   alloc->has_calls = 0;
-  int literal_diamond = 0, edge_candidate = 0;
+  int slot_diamond = 0, edge_candidate = 0;
   int opaque_edges = f->nasms != 0;
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *b = &f->block[k];
@@ -1713,7 +1767,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       }
     }
 
-    if (!literal_diamond && air_literal_diamond_shape(f, k)) literal_diamond = 1;
+    if (!slot_diamond && air_slot_diamond_shape(f, k)) slot_diamond = 1;
     opaque_edges |= b->exit == AIR_JMPI;
     if (!edge_candidate && !opaque_edges && f->nvars && b->exit == AIR_JNZ &&
         (f->block[k + 1].exit == AIR_JNZ ||
@@ -1738,7 +1792,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     }
     if (!opaque_edges) air_fold_edge_branches(f, alloc, source);
   }
-  if (literal_diamond) air_convert_literal_diamonds(f, alloc, source, exit_var);
+  if (slot_diamond) air_convert_slot_diamonds(f, alloc, source, exit_var);
   if (f->nb > 1)
     air_thread_jumps(f, alloc, exit_var, exit_imm, source);
   if (air_coalesce_slot_copies(f, alloc)) {

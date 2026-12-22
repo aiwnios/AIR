@@ -846,6 +846,90 @@ static void literal_diamond(int extra_edge, int zero) {
   free(alloc.last); free(alloc.reg); free(alloc.spill);
 }
 
+/* Each branch reads a separate virtual slot, but the exact values stored
+ * there were computed in the head. Check the optimized IR and execute it
+ * against an independent unsigned C expression, including high-bit values. */
+static void saved_slot_diamond(unsigned mode) {
+  enum { TWO_SLOTS, FALSE_IMM, TRUE_IMM, EXTRA_PRED, PROFILE, PROBABILITY,
+         PRIOR_BLOCK_DEF, UNSUPPORTED_DEF, MEMORY_SOURCE, SIGNED_PAIR };
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0}, {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=2},
+    {.op=AIR_VSET,.type=AIR_U64,.a=1,.imm=1},
+    {.op=AIR_ADD,.type=AIR_U64,.a=1,.b=2},
+    {.op=AIR_VSET,.type=AIR_U64,.a=4,.imm=1}, /* overwrite: last writer wins */
+    {.op=AIR_VSET,.type=AIR_U64,.a=2,.imm=2},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=1}, {.op=AIR_VSET,.type=AIR_U64,.a=7},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=2}, {.op=AIR_VSET,.type=AIR_U64,.a=9},
+    {.op=AIR_VGET,.type=AIR_U64},
+  };
+  if (mode == FALSE_IMM) v[7] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=0};
+  if (mode == TRUE_IMM) v[9] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=UINT64_MAX};
+  if (mode == UNSUPPORTED_DEF) v[4].op=AIR_MUL; /* valid, not on this rule's list */
+  AirBlock b[]={BLOCK(0,7,AIR_JNZ,0,2),BLOCK(7,9,AIR_JMP,0,3),
+                BLOCK(9,11,AIR_NEXT,0,0),BLOCK(11,12,AIR_RET,11,0),
+                BLOCK(12,12,AIR_JMP,0,1)};
+  AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
+  uint8_t abi[3]={0};
+  const uint32_t counts[]={100,40,60,100};
+  const uint16_t prob[]={39321,0,0,0};
+  AirFunction f={.v=v,.nv=12,.block=b,.nb=mode==EXTRA_PRED?5:4,.vars=vars,
+                 .nvars=4,.argc=3,.param_f64=abi,.block_counts=mode==PROFILE?counts:NULL,
+                 .branch_prob=mode==PROBABILITY?prob:NULL};
+  unsigned head=0;
+  if (mode == PRIOR_BLOCK_DEF) {
+    /* The false-arm slot is valid, but its reaching store is not in the head. */
+    memmove(b+1,b,4*sizeof *b); f.nb=5; head=1;
+    b[0]=(AirBlock)BLOCK(0,3,AIR_NEXT,0,0);
+    b[1]=(AirBlock)BLOCK(3,7,AIR_JNZ,3,3); b[2].target=4;
+    v[2]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=1,.imm=3};
+    v[3]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=0};
+    v[4]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=2};
+    v[6].a=4; v[7].imm=3;
+  }
+  if (mode == MEMORY_SOURCE)
+    v[4]=(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=1,.aux=8};
+  if (mode == SIGNED_PAIR) {
+    for(unsigned i=0;i<ARRAY_SIZE(v);i++) v[i].type=AIR_I64;
+    for(unsigned i=0;i<ARRAY_SIZE(vars);i++) vars[i].type=AIR_I64;
+  }
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  int converted = b[head].exit == AIR_NEXT && b[head].end == 11 && v[9].op == AIR_SELECT;
+  assert(converted == (mode <= TRUE_IMM || mode == SIGNED_PAIR));
+  if (converted) {
+    assert(v[9].a==0 && v[9].b==(mode==TRUE_IMM?8u:2u) && v[9].c==(mode==FALSE_IMM?7u:4u));
+  } else {
+    assert(b[head].exit==AIR_JNZ);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  {
+    AirOffsets off={0}; X64Layout layout={0}; X64Stream code={0};
+    assert(x64_allocate(&f,&a,&layout) && x64_generate(&f,&a,&layout,&off,&code));
+    void *buf=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(buf!=MAP_FAILED);
+    memcpy(buf,code.bytes,code.len);
+    assert(!mprotect(buf,code.len,PROT_READ|PROT_EXEC));
+    typedef uint64_t (*Fn)(uint64_t,uint64_t,uint64_t);
+    Fn fn=(Fn)buf;
+    const uint64_t values[]={0,1,7,UINT64_MAX,UINT64_C(0x8000000000000000)};
+    for(unsigned i=0;i<ARRAY_SIZE(values);i++) for(unsigned j=0;j<ARRAY_SIZE(values);j++)
+      for(unsigned k=0;k<ARRAY_SIZE(values);k++) {
+        uint64_t cond=values[i], x=values[j], y=values[k];
+        uint64_t no = mode==FALSE_IMM?0:mode==UNSUPPORTED_DEF?x*y:
+                      (mode==MEMORY_SOURCE || mode==PRIOR_BLOCK_DEF)?x:x+y;
+        uint64_t arg = mode==MEMORY_SOURCE?(uintptr_t)&x:x;
+        uint64_t yes=mode==TRUE_IMM?UINT64_MAX:y;
+        assert(fn(cond,arg,y)==(cond?yes:no));
+      }
+    assert(!munmap(buf, code.len)); free(a.var_reg); free(a.var_slot);
+    free(layout.arg_is_reg); free(layout.arg_loc); free(off.value); free(off.end);
+    free(off.block); free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+  }
+#endif
+  release(a);
+}
+
 static void nested_bounds(int outer_max, int unsigned_order, uint64_t inner,
                           uint64_t outer, int expect) {
   AirValue v[] = {
@@ -2191,6 +2275,7 @@ int main(void) {
   interval_fold(0,0,0);
   interval_fold(1,1,1);
 
+  for (unsigned m=0;m<10;m++) saved_slot_diamond(m);
   literal_diamond(0,0);
   literal_diamond(0,1);
   literal_diamond(1,0);
