@@ -7,7 +7,6 @@
 #include <string.h>
 
 static bool digit(int c) { return c >= '0' && c <= '9'; }
-static bool letter(int c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 static int hexval(int c) {
   if (digit(c)) return c-'0';
   if (c >= 'a' && c <= 'f') return c-'a'+10;

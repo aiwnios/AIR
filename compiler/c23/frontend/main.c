@@ -330,8 +330,6 @@ int main(int argc,char **argv) {
       if(airbc_entry||!*name)fe_error((SrcLoc){0},"--airbc-entry expects one nonempty function name");
       airbc_entry=name;
     }
-    else if (!strcmp(a,"--emit-air-asm")) { dump_cir=false; emit_air_obj=false; }
-    else if (!strcmp(a,"--emit-air-obj")) { dump_cir=false; emit_air_obj=true; }
     else if (!strcmp(a,"--emit-air-asm")) { dump_cir=false; emit_air_obj=false; emit_wasm=false; }
     else if (!strcmp(a,"--emit-air-obj")) { dump_cir=false; emit_air_obj=true; emit_wasm=false; }
     else if (!strcmp(a,"--emit-wasm-module")) { dump_cir=false; emit_air_obj=false; emit_wasm=true; cir_options.wasm_object=false; }
