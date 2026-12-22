@@ -91,6 +91,7 @@ struct RawPhase;
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
+  unsigned direct_frame_offsets;
   unsigned *blockmap,*args,cur; SrcLoc at; const CirModule *module;
   const char **raw_text;unsigned raw_cap;FrameAsmRef *frame_asm_refs;
   struct RawPhase *raw_phases;
@@ -691,6 +692,28 @@ static unsigned lower(Fn *s,const CirInst *i) {
   unsigned wide_result=0;if(wlower(s,i,&wide_result))return wide_result;
   CirType t=i->type,l=i->a?s->values[i->a].type:(CirType){0};
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0;
+  /* Retain a direct frame operand for constant interior offsets. Otherwise
+   * the native allocator sees a general pointer expression and cannot fold
+   * the load/store into a single frame-relative access. The original memory
+   * op, with its width, volatility and ordering, is untouched. */
+  if(i->op==CIR_PTRADD&&s->target==CIR_TARGET_X86_64&&
+     t.kind==CIR_PTR&&t.size==8&&!(t.flags&CIR_SEG_MASK)&&
+     s->f.v[a].op==AIR_FRAME_ADDR&&s->f.v[a].type==AIR_U64&&
+     s->f.v[b].op==AIR_IMM&&air_int_width(s->f.v[b].type)==64){
+    uint64_t limit=(unsigned)s->f.frame_size,min=UINT64_C(0)-limit;
+    uint64_t base=s->f.v[a].imm,off=s->f.v[b].imm;
+    if(base&&base>=min&&(off<=limit||off>=min)){
+      /* Unsigned carrier arithmetic preserves a negative displacement
+       * without host signed overflow. Leave one-past/base-exterior forms
+       * and all unknown or nonlocal bases on the original pointer path. */
+      uint64_t sum=base+off;
+      if(sum&&sum>=min){
+        if(!off)return a;
+        if(s->verbose_asm)s->direct_frame_offsets++;
+        return put(s,AIR_FRAME_ADDR,AIR_U64,0,0,0,sum);
+      }
+    }
+  }
 #if AIR_EXPERIMENTAL_SHARED_CIR_SCALAR
   unsigned shared_result;
   if(cir_try_shared_binary(s,i,a,b,&shared_result))return shared_result;
@@ -2353,6 +2376,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     translate(&s);
     if(s.verbose_asm&&s.target==CIR_TARGET_X86_64)
       fprintf(out,"\t# AIR lowered %s: values=%u\n",s.src->name,s.f.nv);
+    if(s.direct_frame_offsets)
+      fprintf(out,"\t# AIR direct frame offsets %s: %u\n",s.src->name,s.direct_frame_offsets);
     if(s.src->ms_abi&&s.f.x64_no_sse)require_ms_entry_gpr_body(s.src);
     /* Project the shared hazard graph onto AIR value ids for the pre-RA
        scheduler (used by RISC targets; x86-64 never runs it). */
