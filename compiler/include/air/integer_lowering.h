@@ -45,6 +45,21 @@ static int air_integer_literal_walk(const AirFunction *f, unsigned id,
         !air_integer_literal_walk(f, v->b, width, fuel, &b)) return 0;
     *bits = air_fold_bin(v->op, a, b);
     return 1;
+  case AIR_ZEXT: case AIR_SEXT: {
+    /* An extension observes only the low aux bytes of its operand, so it is
+     * a literal whenever the operand is one: ZEXT masks, SEXT replicates the
+     * top observed bit. The operand may carry its own (narrower) type. */
+    if (v->aux != 1 && v->aux != 2 && v->aux != 4) return 0;
+    unsigned inner = air_int_width(f->v[v->a].type);
+    if (!inner || !air_integer_literal_walk(f, v->a, inner, fuel, &a)) return 0;
+    unsigned nbits = (unsigned)v->aux * 8u;
+    uint64_t mask = nbits == 64 ? UINT64_MAX : ((UINT64_C(1) << nbits) - 1);
+    a &= mask;
+    if (v->op == AIR_SEXT && nbits < 64 && ((a >> (nbits - 1)) & 1))
+      a |= ~mask;
+    *bits = a;
+    return 1;
+  }
   default:
     return 0;
   }
@@ -60,7 +75,8 @@ static inline int air_integer_literal(const AirFunction *f, unsigned id,
     switch (v->op) {
     case AIR_COPY: case AIR_NEG: case AIR_BNOT:
     case AIR_ADD: case AIR_SUB: case AIR_MUL:
-    case AIR_AND: case AIR_OR: case AIR_XOR: break;
+    case AIR_AND: case AIR_OR: case AIR_XOR:
+    case AIR_ZEXT: case AIR_SEXT: break;
     default: return 0;
     }
     unsigned fuel = 6;

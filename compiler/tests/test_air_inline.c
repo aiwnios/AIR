@@ -645,6 +645,32 @@ static void test_native(void) {
 }
 #endif
 
+/* A divisor hidden behind a value-preserving ZEXT/SEXT is still a literal:
+ * the lowering walk sees through extensions before selecting the opcode. */
+static void test_extended_divisor(void) {
+  const AirOp ext[] = {AIR_ZEXT, AIR_SEXT};
+  for (unsigned k = 0; k < AIR_ARRAY_COUNT(ext); k++) {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U64},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=2},
+      {.op=ext[k],.type=AIR_U64,.a=1,.aux=1},
+      {.op=AIR_UDIV,.type=AIR_U64,.a=0,.b=2},
+    };
+    AirBlock b = {.end=4,.exit=AIR_RET,.result=3};
+    AirFunction f = {.v=malloc(sizeof v),.nv=4,.vcap=4,
+                     .block=malloc(sizeof(AirBlock)),.nb=1,.bcap=1,.argc=1};
+    assert(f.v && f.block);
+    memcpy(f.v,v,sizeof v);
+    f.block[0]=b;
+    int changed;
+    assert(air_valid(&f));
+    assert(air_lower_integers_owned_report(AIR_TARGET_X64_SYSV,&f,&changed) && changed);
+    assert(air_valid(&f));
+    assert(f.v[f.block[0].result].op==AIR_SHR);
+    air_free_integer_copy(&f);
+  }
+}
+
 int main(void) {
   AirInlineLeaf leaf;
   test_leaf_proof(&leaf);
@@ -657,6 +683,7 @@ int main(void) {
   test_splice(&leaf);
   test_spliced_leaf(&leaf);
   test_late_divisor();
+  test_extended_divisor();
   test_early_divisor_and_predicate();
 #if defined(__linux__) && defined(__x86_64__)
   test_native();
