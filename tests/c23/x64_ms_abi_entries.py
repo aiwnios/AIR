@@ -219,6 +219,39 @@ NEG = [
 ]
 
 
+def test_lowered_helpers(air,gcc,d,probe):
+    # Keep TLSGD dynamic: the test function is in a DSO, the TLS variable in
+    # the executable. AIR also emits a SysV memmove for the aggregate copy.
+    # Its implementation may overwrite XMM6; the MS entry must preserve it.
+    unit=d/'tls_unit.c'; host=d/'tls_host.c'; wrapper=d/'tls_wrap.s'
+    obj=d/'tls_unit.o'; lib=d/'libtls_entry.so'; exe=d/'tls_host'
+    unit.write_text(
+        "struct S{char x[256];}; extern struct S src,dst; extern _Thread_local long tls;"
+        "__attribute__((ms_abi)) "
+        "long tls_entry(long a,long b,long c,long d,long e,long z)"
+        "{dst=src;return tls+dst.x[10]+a+2*b+3*c+4*d+5*e+6*z;}\n")
+    wrapper.write_text(
+        ".text\n.globl __wrap_memmove\n.hidden __wrap_memmove\n"
+        "__wrap_memmove:\npxor %xmm6,%xmm6\njmp __real_memmove@PLT\n"
+        '.section .note.GNU-stack,"",@progbits\n')
+    host.write_text(
+        "struct S{char x[256];}; struct S src,dst; _Thread_local long tls=400; typedef long (__attribute__((ms_abi)) "
+        "*F)(long,long,long,long,long,long); extern __typeof__(*(F)0) tls_entry;"
+        "extern long abi_probe(F); int main(void){if(abi_probe(tls_entry)!=491)return 1;"
+        "tls=-100;src.x[10]=42;return abi_probe(tls_entry)!=33 || dst.x[10]!=42;}\n")
+    sp.run([air,'-O2','-fPIC','-c',unit,'-o',obj],check=True)
+    sp.run([gcc,'-fPIC','-shared','-Wl,--wrap=memmove',obj,wrapper,'-o',lib],check=True)
+    sp.run([gcc,'-rdynamic',host,probe,'-L'+str(d),'-ltls_entry','-Wl,-rpath,$ORIGIN','-o',exe],check=True)
+    sp.run([exe],check=True,timeout=10)
+    # The GPR-only entry cannot spill XMM registers. Refuse the helper rather
+    # than emitting this DSO with a broken preservation contract.
+    obj.unlink()
+    for opt in ('-O0','-O2'):
+        bad=sp.run([air,opt,'-fPIC','-mgeneral-regs-only','-c',unit,'-o',obj],
+                   capture_output=True,text=True)
+        assert bad.returncode and 'lowered SysV helper' in bad.stderr and not obj.exists(),bad.stderr
+
+
 def main():
     if platform.machine() != 'x86_64' or sys.platform != 'linux': return 77
     air=Path(sys.argv[1]).resolve(); gcc=sys.argv[2]
@@ -236,6 +269,7 @@ def main():
             sp.run([gcc,'-O2','-fno-optimize-sibling-calls','-rdynamic',*guards,host,probe,obj,'-o',exe],check=True)
             outputs.append(sp.check_output([exe],timeout=10))
         assert len(set(outputs))==1,outputs
+        test_lowered_helpers(air,gcc,d,probe)
         for source,label in NEG:
             unit.write_text(source)
             bad=sp.run([air,'-std=gnu11','-O2','-c',unit,'-o',obj],capture_output=True,text=True)

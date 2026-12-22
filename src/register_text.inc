@@ -180,6 +180,8 @@ static const char *literal_register_op(Program *p, RegisterText *r, int n, char 
   AirValue v={.op=(AirOp)op,.type=t};
   if (!signed_aux(w[9],&v.aux) || !literal(w[11], *w[11]=='-'?AIR_I64:AIR_U64,&v.imm))
     return "invalid AUX or IMM";
+  if (v.op==AIR_STORE && air_mem_is_volatile(&v) && d!=NO_VALUE)
+    return "volatile store has no result";
   if ((v.op==AIR_VSET || v.op==AIR_VGET) && v.imm<MAX_SLOTS && (r->named&(UINT64_C(1)<<v.imm)))
     return "numeric slot access requires an anonymous slot";
   int arity=air_arity(v.op);
@@ -250,7 +252,7 @@ static const char *named_call(Program *p, RegisterText *r, int n, char **w) {
     AirType ty=f->vars[slot].type;
     unsigned arg=reg_read(p,r,src,ty);
     if (arg==NO_VALUE) return "too many values";
-    args[j]=(AirCallArg){arg,(uint8_t)air_is_float_type(ty)};
+    args[j]=(AirCallArg){.val=arg,.is_f64=(uint8_t)air_is_float_type(ty)};
   }
   if (!f->calls) {
     f->calls=calloc(FULL_MAX_VALUES,sizeof *f->calls);
@@ -287,12 +289,20 @@ static const char *named_convert(Program *p, RegisterText *r, int n, char **w) {
 
 static const char *named_memory(Program *p, RegisterText *r, int n, char **w, int store) {
   AirType t;
-  if (!register_type(w[0]+2,&t) || n!=5 || !word(w[2],",") || t==AIR_BOOL)
-    return "expected ld.TYPE DST, ADDR; or st.TYPE ADDR, SRC;";
+  const char *suffix = w[0]+2;
+  int marked = !strncmp(suffix,".volatile.",10);
+  if (marked) {
+    if (p->version != AIR_TEXT_V3_1)
+      return "volatile memory mode requires explicit 'air 3.1'";
+    suffix += 9; /* Keep the leading dot of the remaining type suffix. */
+  }
+  if (!register_type(suffix,&t) || n!=5 || !word(w[2],",") || t==AIR_BOOL)
+    return "expected ld.TYPE DST, ADDR; or st.TYPE ADDR, SRC; (optional .volatile in AIR 3.1)";
   unsigned bits=air_is_float_type(t) ? (t==AIR_F32 ? 32 : 64) : air_int_width(t);
   unsigned addr=reg_read(p,r,w[store ? 1 : 3],AIR_U64);
   if (addr==NO_VALUE) return "memory address must be .u64";
-  int mode=(int)(bits/8) | (air_is_float_type(t) ? 32 : 0);
+  int mode=(int)(bits/8) | (air_is_float_type(t) ? 32 : 0) |
+           (marked ? AIR_MEM_VOLATILE : 0);
   if (store) {
     unsigned src=reg_read(p,r,w[3],t);
     if (src==NO_VALUE) return "store source type mismatch";
@@ -300,7 +310,8 @@ static const char *named_memory(Program *p, RegisterText *r, int n, char **w, in
                                                 .a=addr,.b=src,.aux=mode});
   }
   unsigned dst=reg_id(p,r,w[1]);
-  if (dst==NO_VALUE || p->f.vars[dst].type!=t) return "load destination type mismatch";
+  if (!(marked && word(w[1],"_")) &&
+      (dst==NO_VALUE || p->f.vars[dst].type!=t)) return "load destination type mismatch";
   if (air_int_signed(t)) mode|=16;
   return write_register(p,r,dst,(AirValue){.op=AIR_LOAD,.type=t,.a=addr,.aux=mode});
 }
@@ -356,10 +367,11 @@ static const char *named_switch(Program *p, RegisterText *r, int n, char **w) {
 static const char *register_statement(Program *p, RegisterText *a, int n, char **w) {
   /* Older producers still emit the optional version marker. Hand-written
    * assembly starts at fn, which is also the only function declaration. */
-  if (!p->signature && !p->legacy_header && word(w[0],"air")) {
-    if (n!=2 || !word(w[1],"3"))
-      return "invalid version marker; expected optional 'air 3'";
-    p->legacy_header=1;
+  if (!p->signature && !p->version && word(w[0],"air")) {
+    if (n != 2) return "invalid version marker; expected 'air 3' or 'air 3.1'";
+    if (word(w[1],"3")) p->version = AIR_TEXT_V3;
+    else if (word(w[1],"3.1")) p->version = AIR_TEXT_V3_1;
+    else return "invalid version marker; expected 'air 3' or 'air 3.1'";
     return NULL;
   }
   if (!p->signature) return func_decl(p,a,n,w);
@@ -460,6 +472,23 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
     return write_register(p,a,NO_VALUE,(AirValue){.op=AIR_MEMCPY_SMALL,.type=AIR_I64,
                                                 .a=dst,.b=src,.imm=bytes});
   }
+  if (word(w[0],"memchr.u64")) {
+    if (n!=9 || !word(w[2],",") || !word(w[4],",") || !word(w[6],","))
+      return "expected memchr.u64 DST, SRC, NEEDLE, COUNT;";
+    unsigned d=reg_id(p,a,w[1]);
+    unsigned src=reg_read(p,a,w[3],AIR_U64), needle=reg_read(p,a,w[5],AIR_U64);
+    unsigned cnt=reg_read(p,a,w[7],AIR_U64);
+    if (d==NO_VALUE || src==NO_VALUE || needle==NO_VALUE || cnt==NO_VALUE)
+      return "memchr needs .u64 operands";
+    return write_register(p,a,d,(AirValue){.op=AIR_MEMCHR,.type=AIR_U64,
+                                          .a=src,.b=needle,.c=cnt});
+  }
+  if (word(w[0],"strlen.u64")) {
+    if (n!=5 || !word(w[2],",")) return "expected strlen.u64 DST, SRC;";
+    unsigned d=reg_id(p,a,w[1]), src=reg_read(p,a,w[3],AIR_U64);
+    if (d==NO_VALUE || src==NO_VALUE) return "strlen needs .u64 operands";
+    return write_register(p,a,d,(AirValue){.op=AIR_STRLEN,.type=AIR_U64,.a=src});
+  }
   if (!strncmp(w[0],"ir.",3)) return literal_register_op(p,a,n,w);
   int vec_op = word(w[0],"and.v128.mem") ? AIR_VEC_AND :
                word(w[0],"or.v128.mem") ? AIR_VEC_OR :
@@ -509,12 +538,23 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
         {"add",AIR_ADD,AIR_FADD},{"sub",AIR_SUB,AIR_FSUB},{"mul",AIR_MUL,AIR_FMUL},
         {"and",AIR_AND,AIR_OP_COUNT},{"or",AIR_OR,AIR_OP_COUNT},{"xor",AIR_XOR,AIR_OP_COUNT},
       };
-      unsigned i = 0;
-      while (i < AIR_ARRAY_COUNT(ops) && !word(w[0],ops[i].s)) i++;
-      if (i == AIR_ARRAY_COUNT(ops)) return "unknown instruction";
-      if (t == AIR_BOOL && i < 3) return "predicates support only bitwise operations";
-      v.op = air_is_float_type(t) ? ops[i].fp : ops[i].integer;
-      if (v.op == AIR_OP_COUNT) return "instruction does not accept floating operands";
+      if (word(w[0],"div")) {
+        if (t == AIR_U64) v.op = AIR_UDIV;
+        else if (t == AIR_I64) v.op = AIR_SDIV;
+        else if (air_is_float_type(t)) v.op = AIR_FDIV;
+        else return "div requires .s64, .u64, .f32, or .f64";
+      } else if (word(w[0],"rem")) {
+        if (t == AIR_U64) v.op = AIR_UMOD;
+        else if (t == AIR_I64) v.op = AIR_SMOD;
+        else return "rem requires .s64 or .u64";
+      } else {
+        unsigned i = 0;
+        while (i < AIR_ARRAY_COUNT(ops) && !word(w[0],ops[i].s)) i++;
+        if (i == AIR_ARRAY_COUNT(ops)) return "unknown instruction";
+        if (t == AIR_BOOL && i < 3) return "predicates support only bitwise operations";
+        v.op = air_is_float_type(t) ? ops[i].fp : ops[i].integer;
+        if (v.op == AIR_OP_COUNT) return "instruction does not accept floating operands";
+      }
     }
     result = add_value(p,v);
     if (result == NO_VALUE) return "too many values";

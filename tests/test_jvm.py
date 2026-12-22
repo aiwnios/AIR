@@ -171,6 +171,36 @@ block 0
 8 = sub i64 3 5 0 0 0
 ret 8
 """
+    # 128-bit integers are two i64 limbs. Exercise the op mix the shared C
+    # frontend lowering emits: add with carry, a cross-limb shift and the
+    # 64x64->128 high product.
+    yield "Limb128", """fn calc i64 i64 i64 i64 i64
+block 0
+0 = arg i64 0 0 0 0 0
+1 = arg i64 0 0 0 0 1
+2 = arg i64 0 0 0 0 2
+3 = arg i64 0 0 0 0 3
+4 = imm i64 0 0 0 0 1
+5 = imm i64 0 0 0 0 63
+6 = imm i64 0 0 0 0 0
+7 = add i64 0 2 0 0 0
+8 = icmp bool 7 0 0 6 0
+9 = select i64 8 4 6 0 0
+10 = add i64 1 3 0 0 0
+11 = add i64 10 9 0 0 0
+12 = shl i64 11 4 0 0 0
+13 = shr i64 7 5 0 0 0
+14 = or i64 12 13 0 0 0
+15 = shl i64 7 4 0 0 0
+16 = umulhi i64 0 2 0 0 0
+17 = mul i64 1 2 0 0 0
+18 = mul i64 0 3 0 0 0
+19 = add i64 17 18 0 0 0
+20 = add i64 16 19 0 0 0
+21 = xor i64 15 14 0 0 0
+22 = xor i64 21 20 0 0 0
+ret 22
+"""
     for typ, suffix in (("i8", "s8"), ("u8", "u8"), ("i16", "s16"),
                         ("u16", "u16"), ("i32", "s32"), ("u32", "u32"),
                         ("i64", "s64"), ("u64", "u64"), ("f32", "f32"),

@@ -35,8 +35,12 @@ is optional for compatibility.
 
 ## Build and run
 
-For a standalone build, use a C11 compiler and CMake 3.16 or newer. Bazel is
-also supported. Node runs the Wasm tests; a memory64-capable engine is needed
+The Aiwnios repository owns these AIR sources in `compiler/`. From the
+repository root, use `bazel build //compiler:airc` or configure both language
+frontends as described in the [compiler layout](../docs/COMPILER_LAYOUT.md).
+
+For a standalone AIR library/tools build, use a C11 compiler and CMake 3.16
+or newer. Run the following from the `compiler/` directory. Node runs the Wasm tests; a memory64-capable engine is needed
 for Wasm64. QEMU is useful for cross-target tests and is not required to build
 AIR.
 
@@ -49,7 +53,7 @@ ctest --test-dir build --output-on-failure
 ./build/airc emit wasm32 examples/ascii_upper.air upper.wasm
 ```
 
-Run the resulting module from the repository root:
+Run the resulting module in the same directory:
 
 ```sh
 node --input-type=module <<'JS'
@@ -74,6 +78,12 @@ More [runnable examples](examples/README.md) include a byte-buffer hash, an
 audio-sample clipper, a switch, and a call through a C function pointer.
 
 ### Call an AIR function from Java
+
+The optional reflection registry and its SDK header `<air/reflect.h>` are
+excluded from the default build. Configure with `-DAIR_ENABLE_REFLECTION=ON`
+to build and install them. To collect C type metadata explicitly in that build,
+pass `-freflection=FILE` for a single native x86-64 C object compilation.
+See [airdb's reflection usage](../docs/AIRDB_HOLYC_LIVE.md#interactive-debugger-repl-and-airreflect-integration).
 
 [Backend guide: C and JVM emitters, memory profiles, and current limits](docs/jvm-backend.md).
 
@@ -144,7 +154,7 @@ blobs, zeroed data, and writable relocation cells at stable addresses in the
 current JVM. Keep the owner open for every generated use and close it once
 those users stop. Blobs copy exactly the supplied bytes, so include the
 terminal zero for C strings. The Bazel sources are available as
-`@air//:jvm_static_data_src`. Raw addresses are not portable across runs
+`//compiler:jvm_static_data_src`. Raw addresses are not portable across runs
 and must not be used after close.
 
 For fixed 64-bit integer and floating-point C calls, see the
@@ -166,7 +176,7 @@ This is available with `jvm-unsafe`, not the standalone scalar target.
 
 ## Embed AIR
 
-Use `AIR::air` from CMake or `@air//:air` from Bazel. A frontend can construct
+Use `AIR::air` from CMake or `//compiler:air` from Bazel. A frontend can construct
 an `AirFunction` in C or parse text using `<air/text.h>`. Use
 `air_compile_copy` when you need to preserve the input IR; the regular
 compile path can modify it. AIR takes trusted compiler input and never

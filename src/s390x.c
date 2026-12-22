@@ -1,6 +1,7 @@
 #include "private.h"
 #include "air/block_sched.h"
 #include "air/s390x_layout.h"
+#include "air/cfg_loop_idiom.h"
 
 int air_codegen_s390x(AirFunction *f, AirAllocation *a, AirMachineCode *out,
                       AirRelocs *relocs, AirCompileError *error) {
@@ -36,6 +37,7 @@ int air_compile_s390x(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                       AirCompileError *error) {
   AirAllocation a = {0};
   AirSchedMode sched_mode = f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST;
+  (void)air_rewrite_loop_idioms(f);
   int ok = air_optimize(f, &a) &&
            air_schedule(f, &a, AIR_TARGET_S390X, sched_mode, NULL);
   if (ok) ok = air_codegen_s390x(f, &a, out, relocs, error);

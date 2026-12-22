@@ -127,6 +127,12 @@ int main(void) {
   if (__builtin_expect(42, hint++) != 42 || hint != 10) return 33;
   x = 0;
   if (__builtin_ffs(x++) != 0 || x != 1) return 34;
+  volatile unsigned long long ffs_arg = 1ULL << 63;
+  if (__builtin_ffs(ffs_arg) != 0 || __builtin_ffsl(ffs_arg) != 64 ||
+      __builtin_ffsll(ffs_arg >> 1) != 63) return 37;
+  ffs_arg = 0;
+  if (__builtin_ffsl(ffs_arg++) != 0 || ffs_arg != 1 ||
+      __builtin_ffsll(ffs_arg++) != 1 || ffs_arg != 2) return 38;
   if (__builtin_parity(x++) != 1 || x != 2) return 35;
   if (__builtin_clrsb(x++) != 29 || x != 3) return 36;
   return check_leading();

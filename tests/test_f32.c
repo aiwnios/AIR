@@ -23,7 +23,6 @@ static void *load(const char *text, AirTarget target, size_t *size) {
 
 static float plus(float x, float y) { return x+y; }
 static float __attribute__((ms_abi)) ms_plus(float x, float y) { return x+y; }
-
 int main(void) {
   const char *test = "air 3\nfn f f32 f32 f32\nslot f32\nslot f32\nblock 0\n"
     "0 = arg f32 0 0 0 0 0\n1 = arg f32 0 0 0 0 1\n"
@@ -46,6 +45,22 @@ int main(void) {
     "call 0 2 1 0 0 0 0 -1 0 0\nblock 0\n"
     "0 = arg u64 0 0 0 0 0\n1 = arg f32 0 0 0 0 1\n2 = arg f32 0 0 0 0 2\n"
     "3 = call f32 0 0 0 0 0\nret 3\n";
+  /* F32 values carried as same-width signed integers (the HolyC ABI). */
+  const char *int_abi = "air 3\nfn f u64 i64\nblock 0\n"
+    "0 = arg i64 0 0 0 0 0\n1 = bitcast_i2f f32 0 0 0 0 0\n"
+    "2 = fneg f32 1 0 0 0 0\n3 = bitcast_f2i u64 2 0 0 0 0\nret 3\n";
+  const char *i2f_abi = "air 3\nfn f u64 i64\nblock 0\n"
+    "0 = arg i64 0 0 0 0 0\n1 = i2f f32 0 0 0 0 0\n"
+    "2 = bitcast_f2i u64 1 0 0 0 0\nret 2\n";
+  const char *f2i_abi = "air 3\nfn f i64 i64\nblock 0\n"
+    "0 = arg i64 0 0 0 0 0\n1 = bitcast_i2f f32 0 0 0 0 0\n"
+    "2 = f2i i64 1 0 0 0 0\nret 2\n";
+  const char *f2d_abi = "air 3\nfn f f64 i64\nblock 0\n"
+    "0 = arg i64 0 0 0 0 0\n1 = bitcast_i2f f32 0 0 0 0 0\n"
+    "2 = fconvert f64 1 0 0 0 0\nret 2\n";
+  const char *d2f_abi = "air 3\nfn f u64 f64\nblock 0\n"
+    "0 = arg f64 0 0 0 0 0\n1 = fconvert f32 0 0 0 0 0\n"
+    "2 = bitcast_f2i u64 1 0 0 0 0\nret 2\n";
   const char *bad = "air 3\nfn f f32 f32 f64\nblock 0\n"
     "0 = arg f32 0 0 0 0 0\n1 = arg f64 0 0 0 0 1\n"
     "2 = fadd f32 0 1 0 0 0\nret 2\n";
@@ -111,6 +126,36 @@ int main(void) {
     float (*invoke)(uintptr_t,float,float)=entry;
     float (__attribute__((ms_abi)) *volatile minvoke)(uintptr_t,float,float)=entry;
     assert((ms?minvoke((uintptr_t)ms_plus,2.5f,4.0f):invoke((uintptr_t)plus,2.5f,4.0f))==6.5f);
+    munmap(entry,n);
+    entry=load(int_abi,abi,&n);
+    uint64_t (*iabi)(int64_t)=entry;
+    uint64_t (__attribute__((ms_abi)) *volatile miabi)(int64_t)=entry;
+    assert((ms?miabi(0x3fc00000):iabi(0x3fc00000))==UINT64_C(0xbfc00000));
+    assert((ms?miabi((int64_t)UINT64_C(0x80000000)):iabi((int64_t)UINT64_C(0x80000000)))==0);
+    munmap(entry,n);
+    entry=load(i2f_abi,abi,&n);
+    uint64_t (*i2f)(int64_t)=entry;
+    uint64_t (__attribute__((ms_abi)) *volatile mi2f)(int64_t)=entry;
+    for (int64_t v=-1000;v<=1000;v+=37) {
+      float fv=(float)v; uint32_t u; memcpy(&u,&fv,4);
+      assert((ms?mi2f(v):i2f(v))==u);
+    }
+    munmap(entry,n);
+    entry=load(f2i_abi,abi,&n);
+    int64_t (*f2i)(int64_t)=entry;
+    int64_t (__attribute__((ms_abi)) *volatile mf2i)(int64_t)=entry;
+    assert((ms?mf2i(0x3fc00000):f2i(0x3fc00000))==1);
+    assert((ms?mf2i((int64_t)UINT64_C(0xc0200000)):f2i((int64_t)UINT64_C(0xc0200000)))==-2);
+    munmap(entry,n);
+    entry=load(f2d_abi,abi,&n);
+    double (*f2d)(int64_t)=entry;
+    double (__attribute__((ms_abi)) *volatile mf2d)(int64_t)=entry;
+    assert((ms?mf2d(0x3fc00000):f2d(0x3fc00000))==1.5);
+    munmap(entry,n);
+    entry=load(d2f_abi,abi,&n);
+    uint64_t (*d2f)(double)=entry;
+    uint64_t (__attribute__((ms_abi)) *volatile md2f)(double)=entry;
+    assert((ms?md2f(2.25):d2f(2.25))==UINT64_C(0x40100000));
     munmap(entry,n);
   }
   return 0;

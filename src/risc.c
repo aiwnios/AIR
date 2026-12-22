@@ -1,6 +1,8 @@
 #include "private.h"
+#include <stdio.h>
 #include "air/block_sched.h"
 #include "air/risc64_layout.h"
+#include "cfg_slot_branches.inc"
 
 int air_codegen_risc(int rv, AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
   AirOffsets off = {0};
@@ -33,8 +35,17 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   AirAllocation a = {0};
   AirTarget sched_target = rv ? AIR_TARGET_RV64 : AIR_TARGET_AARCH64;
   AirSchedMode sched_mode = f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST;
-  int ok = air_optimize(f, &a) &&
-           air_schedule(f, &a, sched_target, sched_mode, NULL);
+  (void)air_rewrite_loop_idioms(f);
+  int ok = air_optimize(f, &a);
+  if (ok) air_rewrite_slot_branches(f, &a);
+  AirSchedTarget tgt = air_sched_target_default(sched_target);
+  tgt.hazard_certs = f->cir_hazard_certs;
+  tgt.nhazard_certs = f->ncir_hazard_certs;
+  AirSchedStats stats = {0};
+  ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode, &stats);
+  if (getenv("AIR_SHARED_CIR_TRACE"))
+    fprintf(stderr, "risc-sched: cert_edges_skipped=%u blocks=%u reordered=%u\n",
+            stats.cert_edges_skipped, stats.blocks_scheduled, stats.blocks_reordered);
   if (ok) ok = air_codegen_risc(rv, f, &a, out, relocs, error);
   else air_compile_fail(error, "RISC optimization or scheduling failed", 0);
   air_release_allocation(&a);

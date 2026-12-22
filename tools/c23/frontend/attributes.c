@@ -118,7 +118,7 @@ static FeAttrs *attrs_at(FeAttrs **p,SrcLoc loc) {
 void fe_attr_ignored(Parser *p,Tok scope,Tok name) {
   const FeOptions *o=p->options;
   if(o&&o->no_attributes)return;
-  bool error=o&&(o->pedantic_errors&&!scope.text || o->werror&&!o->quiet);
+  bool error=o&&((o->pedantic_errors&&!scope.text) || (o->werror&&!o->quiet));
   if(scope.text){
     if(error)fe_semantic_error(name.loc,"'%s::%s' scoped attribute directive ignored [-Wattributes]",scope.text,name.text);
     else fe_warn(name.loc,"'%s::%s' scoped attribute directive ignored [-Wattributes]",scope.text,name.text);

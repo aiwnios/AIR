@@ -1,6 +1,9 @@
 /* C expression parsing and scalar conversions, shared by initializers and statements. */
 #include "static_image.h"
 #include "x64_builtin.h"
+#include "../posit_runtime.h"
+#include "air/posit_math.h"
+#include "air/expr.h"
 #include <ctype.h>
 #include <float.h>
 #include <limits.h>
@@ -27,8 +30,8 @@ static Expr *mk(ExprKind k,Type *t,SrcLoc at,Expr *a,Expr *b) {
     return e;
 }
 static Type *sint(void){return fe_integer(32,false,3);}
-static Type *sword(void){return fe_integer(64,false,4);}
-static Type *usize(void){return fe_integer(64,true,4);}
+static Type *sword(void){unsigned b=fe_pointer_width();return fe_integer(b,false,b==32?3:4);}
+static Type *usize(void){unsigned b=fe_pointer_width();return fe_integer(b,true,b==32?3:4);}
 /* Store literal bits instead of a host long double so Expr stays 8-byte
    aligned, preserves NaN payloads, and does not grow with x87 padding. */
 static void expr_set_real(Expr *e,long double x){
@@ -115,7 +118,12 @@ static bool lv(const Expr *e){return e->kind==X_INVALID_LITERAL || e->kind==X_VA
 bool p_expr_is_lvalue(const Expr *e){return lv(e);}
 static unsigned qual(Type *t){return t->is_const | (unsigned)t->is_volatile<<1 | (unsigned)t->is_atomic<<2 | (unsigned)t->is_restrict<<3;}
 static bool compatible(Type *a,Type *b){return fe_types_compatible(a,b,true);}
-Expr *p_convert(Expr *e,Type *t){if(e->type==t)return e;return mk(X_CAST,t,e->loc,e,NULL);}
+Expr *p_convert(Expr *e,Type *t){
+    if(e->type==t)return e;
+    if(t->kind!=TY_VOID&&(t->kind==TY_POSIT||e->type->kind==TY_POSIT)&&!compatible(e->type,t))
+        fe_error(e->loc,"implicit posit conversion is not supported");
+    return mk(X_CAST,t,e->loc,e,NULL);
+}
 bool p_nested_designator(const Expr *e){
     return e->kind==X_VAR&&e->var->kind==V_FUNCTION&&e->var->lexical_owner;
 }
@@ -143,7 +151,11 @@ static Expr *decay(Expr *e){
             fe_semantic_error(e->loc,"address of register compound literal requested");
         return p_convert(e,fe_ptr(e->type->base));
     }
-    if(e->type->kind==TY_FN)return p_convert(e,fe_ptr(e->type));
+    if(e->type->kind==TY_FN){
+        if(fe_posit_signature(e->type))
+            fe_error(e->loc,"posit functions can only be called directly");
+        return p_convert(e,fe_ptr(e->type));
+    }
     return e;
 }
 Expr *p_value(Expr *e){
@@ -339,10 +351,14 @@ static Expr *number(Parser *p,Tok t){
             after=number_digits(after,10,c23,t,&exponent);
             if(!exponent)fe_error(t.loc,"floating constant requires exponent digits");
         }else if(hex)fe_error(t.loc,"hexadecimal floating constant requires a binary exponent");
-        const char *end_number=after;unsigned family=0;
+        const char *end_number=after;unsigned family=0,posit_bits=0;
         bool imaginary=imaginary_suffix(*after),long_suffix=false;
         if(imaginary)++after;
-        if(*after=='f'||*after=='F'){
+        if(*after=='p'||*after=='P'){
+            if(after[1]=='3'&&after[2]=='2'){posit_bits=32;after+=3;}
+            else if(after[1]=='6'&&after[2]=='4'){posit_bits=64;after+=3;}
+            else fe_error(t.loc,"invalid posit suffix in '%s'",t.text);
+        }else if(*after=='f'||*after=='F'){
             bits=32;++after;
             if(!strncmp(after,"32",2)){
                 after+=2;family=32;
@@ -361,6 +377,21 @@ static Expr *number(Parser *p,Tok t){
         clean[n]=0;
         if(family==65&&p->options&&p->options->long_double_64)
             fe_error(t.loc,"binary128 _Float64x literals are unsupported with -mlong-double-64");
+        if(posit_bits){
+            uint64_t word=0;
+            bool exact;
+            if(posit_bits==32){uint32_t w=0;exact=air_posit32_from_text(clean,&w);word=w;}
+            else exact=air_posit64_from_text(clean,&word);
+            if(!exact){
+                /* Only literals beyond the bounded exact accumulator reach
+                   the host conversion, which may carry a shorter significand. */
+                long double value=strtold(clean,NULL);
+                word=posit_bits==32?air_posit32_from_ld(value):air_posit64_from_ld(value);
+            }
+            Expr *e=mk(X_INT,fe_basic(TY_POSIT,posit_bits),t.loc,NULL,NULL);
+            e->integer=word;
+            return e;
+        }
         Type *component=long_suffix?fe_long_double(p->options):fe_basic(TY_FLOAT,bits);
         component->float_family=family;bits=component->bits;
         /* Convert directly to the chosen precision instead of double rounding
@@ -403,6 +434,18 @@ static Expr *number(Parser *p,Tok t){
         char c=*q++;l=1;if(*q==c){++l;++q;}
     }
     if(!u&&(*q=='u'||*q=='U')){u=true;++q;}
+    if(*q=='p'||*q=='P'){
+        unsigned posit_bits=0;
+        if(q[1]=='3'&&q[2]=='2'){posit_bits=32;q+=3;}
+        else if(q[1]=='6'&&q[2]=='4'){posit_bits=64;q+=3;}
+        else fe_error(t.loc,"invalid posit suffix in '%s'",t.text);
+        if(u||wb||l)fe_error(t.loc,"posit suffix cannot be combined with integer suffixes in '%s'",t.text);
+        if(v>UINT64_MAX)fe_error(t.loc,"integer posit literal exceeds 64 bits");
+        Expr *e=mk(X_INT,fe_basic(TY_POSIT,posit_bits),t.loc,NULL,NULL);
+        e->integer=posit_bits==32?air_posit32_from_u64((uint64_t)v):
+                                 air_posit64_from_u64((uint64_t)v);
+        return e;
+    }
     if(oct&&*q){
         fe_semantic_error(t.loc,"invalid suffix on integer constant '%s'",s);
         return integer(t.loc,sint(),0);
@@ -1072,6 +1115,7 @@ static Expr *va_builtin(Parser *p,Tok t,ExprKind k) {
     }else if(k==X_VA_COPY){p_expect(p,",");b=cursor_operand(p);}
     else if(k==X_VA_ARG){
         p_expect(p,",");result=p_typename(p);
+        if(result->kind==TY_POSIT)fe_error(t.loc,"posit is not supported in variadic arguments");
         if(result->incomplete||result->kind==TY_VOID||result->kind==TY_FN||result->kind==TY_ARRAY)
             fe_error(t.loc,"va_arg requires a complete, non-array object type");
     }
@@ -1370,6 +1414,20 @@ static Expr *builtin(Parser *p,Tok t){
         Expr *value=assign_in(p,p_assignment(p),input);p_expect(p,")");
         Expr *e=mk(X_X64_CRC32,state,t.loc,acc,value);e->integer=crc_width;return e;
     }
+    bool into_posit=false;
+    unsigned posit_bits=p->options&&p->options->posit_types?fe_posit_repr_builtin(t,&into_posit):0;
+    if(posit_bits){
+        p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
+        Type *type=into_posit?fe_basic(TY_POSIT,posit_bits):fe_integer(posit_bits,true,posit_bits==32?3:4);
+        if(a->type->bits!=posit_bits||(into_posit?
+             a->type->kind!=TY_INT||!a->type->uns:a->type->kind!=TY_POSIT))
+            fe_error(a->loc,"posit representation builtin expects the matching %s",
+                     into_posit?"unsigned integer word":"posit type");
+        /* This conversion is a bit-preserving CIR identity, not a C cast. */
+        Expr *e=mk(X_CAST,type,t.loc,a,NULL);
+        e->posit_bits=true;
+        return e;
+    }
     if(fe_eq(t,"__builtin_ia32_pause")){
         p_expect(p,"(");p_expect(p,")");
         return mk(X_X64_PAUSE,fe_basic(TY_VOID,0),t.loc,NULL,NULL);
@@ -1635,7 +1693,8 @@ static Expr *primary(Parser *p){
     if(fe_eq(t,"(")){
         if(fe_eq(p_peek(p),"{")){
             if(!p->function)fe_error(t.loc,"statement expression at file scope");
-            p_pedantic(p,t.loc,"ISO C forbids braced-groups within expressions");
+            if(!t.system_header)
+                p_pedantic(p,t.loc,"ISO C forbids braced-groups within expressions");
             Stmt *block=p_stmt_expr_block(p);Stmt **tail=&block->body;
             while(*tail&&(*tail)->next)tail=&(*tail)->next;
             /* A label does not stop the final expression statement from
@@ -1648,6 +1707,7 @@ static Expr *primary(Parser *p){
     if(t.kind==T_NUMBER)return number(p,t);
     if(t.kind==T_STRING||t.kind==T_CHARACTER)return literal(p,t);
     if(t.kind==T_IDENT){
+        if(aircc_posit_runtime_name(t.text))fe_error(t.loc,"identifier is reserved for the AIRcc posit runtime");
         if(t.text[0]=='_'){
             Expr *intrinsic=builtin(p,t);if(intrinsic)return intrinsic;
         }
@@ -1773,22 +1833,161 @@ static Expr *parameter_arg(Parser *p,Expr *x,const Var *param,Expr *callee,unsig
     if(fallback||(pointer&&nullvalue(x)))return p_convert(x,first->type);
     fe_error(x->loc,"argument does not match a transparent_union member");
 }
+/* Rewrite printf("...%r...", ...) by spelling each posit conversion as %s
+   and wrapping its argument in the runtime decimal-text helper. The C
+   library keeps ownership of every ordinary directive; only the Posit
+   conversion needs AIRcc's runtime. */
+static Expr *posit_printf_args(Parser *p, Expr *raw) {
+    if (!raw) return NULL;
+    const Expr *literal = raw;
+    /* Arguments are value-converted, so a string literal normally arrives
+       as an array-to-pointer cast around the X_STRING node. */
+    if (literal->kind == X_CAST && !literal->of_type && literal->a &&
+        literal->a->kind == X_STRING)
+        literal = literal->a;
+    if (literal->kind != X_STRING || !literal->str_bytes) return NULL;
+    const char *text = literal->str_bytes;
+    size_t len = literal->len;
+    if (len < 2 || text[len - 1] != '\0') return NULL;
+    enum { POSIT_PRINTF_MAX_ARGS = 64 };
+    unsigned char conversion[POSIT_PRINTF_MAX_ARGS] = {0};
+    size_t arg = 0;
+    bool any = false;
+    for (size_t i = 0; text[i];) {
+        if (text[i] != '%') { ++i; continue; }
+        if (text[i + 1] == '%') { i += 2; continue; }
+        size_t j = i + 1;
+        while (text[j] && strchr("-+ #0'", text[j])) ++j;
+        bool width_star = false, precision_star = false;
+        if (text[j] == '*') { width_star = true; ++j; }
+        else while (text[j] >= '0' && text[j] <= '9') ++j;
+        if (text[j] == '.') {
+            ++j;
+            if (text[j] == '*') { precision_star = true; ++j; }
+            else while (text[j] >= '0' && text[j] <= '9') ++j;
+        }
+        while (text[j] && strchr("hljztL", text[j])) ++j;
+        char conv = text[j];
+        if (!conv) break;
+        size_t value = arg + (width_star ? 1 : 0) + (precision_star ? 1 : 0);
+        arg = value + 1;
+        if (conv == 'r' || conv == 'R') {
+            if (width_star || precision_star || value >= POSIT_PRINTF_MAX_ARGS) return NULL;
+            conversion[value] = (unsigned char)conv;
+            any = true;
+        }
+        i = j + 1;
+    }
+    if (!any) return NULL;
+
+    char *rewritten = fe_alloc(len);
+    memcpy(rewritten, text, len);
+    for (size_t i = 0; rewritten[i];) {
+        if (rewritten[i] != '%') { ++i; continue; }
+        if (rewritten[i + 1] == '%') { i += 2; continue; }
+        size_t j = i + 1;
+        while (rewritten[j] && strchr("-+ #0'", rewritten[j])) ++j;
+        if (rewritten[j] == '*') ++j;
+        else while (rewritten[j] >= '0' && rewritten[j] <= '9') ++j;
+        if (rewritten[j] == '.') {
+            ++j;
+            if (rewritten[j] == '*') ++j;
+            else while (rewritten[j] >= '0' && rewritten[j] <= '9') ++j;
+        }
+        while (rewritten[j] && strchr("hljztL", rewritten[j])) ++j;
+        if (rewritten[j] == 'r' || rewritten[j] == 'R') rewritten[j] = 's';
+        i = j + 1;
+    }
+    Expr *format = mk(X_STRING, literal->type, literal->loc, NULL, NULL);
+    format->str_bytes = rewritten;
+    format->len = len;
+
+    Type *string_type = fe_ptr(fe_char(p->options && p->options->plain_char_unsigned));
+    Expr *head = NULL, **tail = &head;
+    size_t index = 0;
+    for (Expr *x = raw; x; ++index) {
+        Expr *next = x->next;
+        Expr *y = x;
+        if (index == 0) {
+            if (raw->kind == X_CAST && raw->a == literal) { raw->a = format; y = raw; }
+            else y = format;
+        }
+        else if (conversion[index - 1]) {
+            if (x->type->kind != TY_POSIT ||
+                (conversion[index - 1] == 'r') != (x->type->bits == 32))
+                return NULL;
+            x->next = NULL;
+            y = mk(X_POSIT_STRING, string_type, x->loc, x, NULL);
+            y->posit_op = conversion[index - 1] == 'R';
+        }
+        y->next = NULL;
+        *tail = y;
+        tail = &y->next;
+        x = next;
+    }
+    return head;
+}
+
 static Expr *postfix(Parser *p,Expr *a){
     for(;;){Tok t=p_peek(p);
         if(p_accept(p,"(")){
             bool nested=p_nested_designator(a);
-            Expr *fn=nested?decay(a):p_value(a);
+            bool posit_direct=a->kind==X_VAR&&a->var->kind==V_FUNCTION&&fe_posit_signature(a->type);
+            Expr *fn=posit_direct?p_convert(a,fe_ptr(a->type)):nested?decay(a):p_value(a);
             Type *ft=fn->type;if(ptr(ft))ft=ft->base;
             if(ft->kind!=TY_FN)fe_error(t.loc,"called expression is not a function");
             if(nested&&p_is_vm(ft->base)&&p->function!=a->var->lexical_owner)
                 fe_error(t.loc,"variably modified nested function result requires its declaring function");
-            Var *param=ft->prototype?ft->params:NULL;Expr *args=NULL,**tail=&args;unsigned arg_number=1;
+            Expr *raw=NULL,**raw_tail=&raw;unsigned raw_count=0;
             if(!p_accept(p,")")){do{Expr *x=p_value(p_assignment(p));
+                x->next=NULL;
+                *raw_tail=x;raw_tail=&x->next;++raw_count;
+            }while(p_accept(p,","));p_expect(p,")");}
+            const char *callee=p->options&&p->options->posit_types&&
+                a->kind==X_VAR&&a->var->kind==V_FUNCTION?a->var->name:NULL;
+            if(callee&&!strcmp(callee,"printf")){
+                Expr *rewritten=posit_printf_args(p,raw);
+                if(rewritten)raw=rewritten;
+            }
+            unsigned posit_op=0,posit_arity=0;
+            if(callee){
+                static const struct {const char *name;unsigned op,arity;} math[]={
+                    {"fabs",1,1},{"sqrt",2,1},{"trunc",3,1},{"floor",4,1},
+                    {"ceil",5,1},{"round",6,1},{"fma",7,3}};
+                for(unsigned i=0;i<sizeof math/sizeof math[0];++i)
+                    if(!strcmp(callee,math[i].name)){posit_op=math[i].op;posit_arity=math[i].arity;}
+            }
+            bool posit_math=posit_op&&raw_count==posit_arity;
+            Type *posit_type=NULL;
+            for(Expr *x=raw;posit_math&&x;x=x->next){
+                if(x->type->kind!=TY_POSIT)posit_math=false;
+                else if(!posit_type)posit_type=x->type;
+                else if(posit_type->bits!=x->type->bits)posit_math=false;
+            }
+            if(posit_math){
+                Expr *x=raw,*y=x?x->next:NULL,*z=y?y->next:NULL;
+                Expr *e=mk(X_POSIT_MATH,posit_type,t.loc,x,y);
+                e->posit_op=(uint16_t)posit_op;
+                if(z){e->c=z;z->next=NULL;}
+                else if(y)y->next=NULL;
+                else x->next=NULL;
+                a=e;
+                fe_attr_call(e,fn);
+                continue;
+            }
+            Var *param=ft->prototype?ft->params:NULL;Expr *args=NULL,**tail=&args;unsigned arg_number=1;
+            for(Expr *x=raw;x;){
+                Expr *next=x->next;
+                x->next=NULL;
                 if(param){x=parameter_arg(p,x,param,a,arg_number++);param=param->next;}
                 else if(ft->prototype&&!ft->vararg)fe_error(t.loc,"too many function arguments");
-                else {x=promote(x);x=p_convert(x,fe_default_arg_type(x->type));}
+                else {
+                    if(x->type->kind==TY_POSIT)fe_error(x->loc,"posit is not supported in variadic arguments");
+                    x=promote(x);x=p_convert(x,fe_default_arg_type(x->type));
+                }
                 *tail=x;tail=&x->next;
-            }while(p_accept(p,","));p_expect(p,")");}
+                x=next;
+            }
             if(param)fe_error(t.loc,"too few function arguments");
             bool ordinary_alloca=p->options&&p->options->gnu&&p->options->hosted&&
                 !p->options->no_builtin_alloca&&a->kind==X_VAR&&
@@ -1863,6 +2062,8 @@ static void discard_initializer(Parser *p){
 }
 static Expr *compound_literal(Parser *p,Type *t,unsigned sc,bool unevaluated){
     SrcLoc at=p_peek(p).loc;
+    if(t->kind==TY_POSIT&&(p_file_scope(p)||(sc&(SC_STATIC|SC_TLS|SC_CONSTEXPR))))
+        fe_error(at,"posit objects require non-atomic automatic storage in this experiment");
     if(sc){
         if(!p->options||!p->options->c23)
             p_pedantic(p,at,"ISO C forbids storage class specifiers in compound literals before C23");
@@ -2056,6 +2257,8 @@ static Expr *unary(Parser *p){
     if(fe_eq(t,"+")||fe_eq(t,"-")||fe_eq(t,"~")||fe_eq(t,"!")||fe_eq(t,"&")||fe_eq(t,"*")){
         p_next(p);Expr *a=cast(p);
         if(fe_eq(t,"&")){
+            if(a->type->kind==TY_POSIT||fe_posit_signature(a->type))
+                fe_error(t.loc,"address-taking of posit objects and functions is not supported");
             if(p_nested_designator(a))fe_error(t.loc,"nested function '%s' can only be called directly",a->var->name);
             if(vector_lane(a))fe_error(t.loc,"cannot take address of vector element");
             if(register_compound_object(a)){
@@ -2073,6 +2276,14 @@ static Expr *unary(Parser *p){
         a=p_value(a);
         if(fe_eq(t,"*")){if(!ptr(a->type))fe_error(t.loc,"dereference requires pointer");return mk(X_DEREF,a->type->base,t.loc,a,NULL);}
         if(fe_eq(t,"!")){if(!fe_has_truth(a->type))fe_error(t.loc,"logical not requires scalar");return mk(X_NOT,sint(),t.loc,a,NULL);}
+        if(a->type->kind==TY_POSIT){
+            if(fe_eq(t,"~"))fe_error(t.loc,"invalid unary operand");
+            Type *type=fe_basic(TY_POSIT,a->type->bits);
+            /* Unary + is an unqualified rvalue identity, not an lvalue
+               or promotion. Keep the operand's actual qualified load. */
+            if(fe_eq(t,"+"))return mk(X_CAST,type,t.loc,a,NULL);
+            return mk(X_POSIT_NEG,type,t.loc,a,NULL);
+        }
         if(a->type->kind==TY_NULLPTR){
             fe_semantic_error(t.loc,"wrong type argument to unary %s",fe_eq(t,"+")?"plus":fe_eq(t,"-")?"minus":"complement");
             return integer(t.loc,sint(),0);
@@ -2134,7 +2345,13 @@ static Expr *cast(Parser *p){
             fe_semantic_error(a->loc,"invalid conversion involving nullptr_t");
             return p_convert(a,t);
         }
-        if(t->kind!=TY_VOID&&(!direct_cast_scalar(t)||!direct_cast_scalar(a->type)))fe_error(a->loc,"invalid cast");
+        if(t->kind==TY_POSIT||a->type->kind==TY_POSIT){
+            bool ok=t->kind==TY_VOID||(t->kind==TY_POSIT&&(a->type->kind==TY_POSIT||arith(a->type)))||
+                (a->type->kind==TY_POSIT&&(fe_is_integer(t)||t->kind==TY_FLOAT));
+            if(!ok)
+                fe_error(a->loc,"invalid posit cast");
+        }else if(t->kind!=TY_VOID&&(!direct_cast_scalar(t)||!direct_cast_scalar(a->type)))
+            fe_error(a->loc,"invalid cast");
         /* Even a same-type cast is an rvalue, not the original object or
            a bit-field subject to the field's narrow integer promotion. */
         Expr *e=mk(X_CAST,t,a->loc,a,NULL);
@@ -2171,6 +2388,24 @@ static const Operator *operator_for(const Tok *t,bool compound){
 }
 static Expr *binary(Parser *p,ExprKind k,SrcLoc at,Expr *a,Expr *b){
     a=p_value(a);b=p_value(b);Type *l=a->type,*r=b->type;
+    if(l->kind==TY_POSIT||r->kind==TY_POSIT){
+        if(k==X_EQ||k==X_NE||k==X_LT||k==X_LE||k==X_GT||k==X_GE){
+            if(l->kind!=TY_POSIT||r->kind!=TY_POSIT||l->bits!=r->bits)
+                fe_error(at,"posit comparison requires two operands of the same posit type");
+            Expr *e=mk(X_POSIT_CMP,sint(),at,a,b);
+            e->integer=k;
+            return e;
+        }
+        if(k!=X_ADD&&k!=X_SUB&&k!=X_MUL&&k!=X_DIV)
+            fe_error(at,"unsupported posit operator; only +, -, *, /, and comparisons are implemented");
+        if(l->kind!=TY_POSIT||r->kind!=TY_POSIT||l->bits!=r->bits)
+            fe_error(at,"posit arithmetic requires two operands of the same posit type");
+        /* Neither the ordinary arithmetic conversions nor integer folding
+           may observe the opaque representation. */
+        Expr *e=mk(X_POSIT_ARITH,fe_basic(TY_POSIT,l->bits),at,a,b);
+        e->integer=k;
+        return e;
+    }
     if(l->kind==TY_VECTOR||r->kind==TY_VECTOR){
         if(integer_vector128(l)&&integer_vector128(r)&&compatible(l,r)&&
            (k==X_AND||k==X_OR||k==X_XOR)){
@@ -2261,13 +2496,51 @@ static Expr *binary(Parser *p,ExprKind k,SrcLoc at,Expr *a,Expr *b){
     Type *common=fe_usual(a->type,b->type);
     return mk(k,cmp?sint():common,at,p_convert(a,common),p_convert(b,common));
 }
+/* The shared expression core owns the precedence-climbing control flow;
+   this dialect supplies C operator classification and Expr construction. */
+static const AirToken *c_expr_current(void *ctx) {
+    Parser *p=ctx; const Tok *t=p_current(p);
+    return t->kind==T_EOF?NULL:t;
+}
+static void c_expr_advance(void *ctx,const AirToken *t) {
+    (void)t; p_next((Parser *)ctx);
+}
+static int c_expr_prefix(void *ctx,const AirToken *t,AirExprOp *out) {
+    (void)ctx;(void)t;(void)out;return 0;
+}
+static int c_expr_infix(void *ctx,const AirToken *t,AirExprOp *out) {
+    (void)ctx;
+    const Operator *op=operator_for(t,false);
+    if(!op)return 0;
+    *out=(AirExprOp){.prec=op->prec,.id=op->k};
+    return 1;
+}
+static int c_expr_primary(void *ctx,AirExprId *out) {
+    *out=(AirExprId)(intptr_t)cast((Parser *)ctx);return 1;
+}
+static int c_expr_prefix_apply(void *ctx,const AirExprOp *op,const AirToken *at,
+                              AirExprId operand,AirExprId *out) {
+    (void)ctx;(void)op;(void)at;(void)operand;(void)out;return 0;
+}
+static int c_expr_infix_apply(void *ctx,const AirExprOp *op,const AirToken *at,
+                             AirExprId lhs,AirExprId rhs,AirExprId *out) {
+    Parser *p=ctx;
+    *out=(AirExprId)(intptr_t)binary(p,(ExprKind)op->id,at->loc,
+                                    (Expr *)(intptr_t)lhs,(Expr *)(intptr_t)rhs);
+    return 1;
+}
+static int c_expr_postfix_apply(void *ctx,const AirExprOp *op,const AirToken *at,
+                               AirExprId operand,AirExprId *out) {
+    (void)ctx;(void)op;(void)at;(void)operand;(void)out;return 0;
+}
 static Expr *binparse(Parser *p,unsigned min){
-    Expr *e=cast(p);
-    for(;;){const Operator *op=operator_for(p_current(p),false);
-        if(!op||op->prec<min)break;
-        SrcLoc at=p_next(p).loc;
-        Expr *rhs=binparse(p,op->prec+1);e=binary(p,op->k,at,e,rhs);
-    }return e;
+    AirExprDialect d={.ctx=p,.current=c_expr_current,.advance=c_expr_advance,
+                      .prefix=c_expr_prefix,.infix=c_expr_infix};
+    AirExprHooks h={.primary=c_expr_primary,.prefix=c_expr_prefix_apply,
+                    .infix=c_expr_infix_apply,.postfix=c_expr_postfix_apply};
+    AirExprId out=0;
+    if(!air_expr_parse(&d,&h,min,&out))fe_error(p_current(p)->loc,"invalid expression");
+    return (Expr *)(intptr_t)out;
 }
 /* Compatible C23 record declarations in distinct scopes can disagree on
    whether a member's pointed-to array has a known bound. Construct a

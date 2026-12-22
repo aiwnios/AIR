@@ -11,33 +11,47 @@
 #include <string.h>
 
 /* Original source infrastructure; tokens own immutable, NUL-terminated spelling. */
-typedef struct { const char *path; unsigned line,column; } SrcLoc;
+#include "air/token.h"
+typedef AirSourceLoc SrcLoc;
 enum { FE_X64_CRC32=1, FE_X64_BMI=2, FE_X64_BMI2=4 };
-typedef enum { T_EOF, T_IDENT, T_NUMBER, T_STRING, T_CHARACTER, T_PUNCT, T_NL, T_HEADER, T_COMMENT, T_PRAGMA, T_X64_TARGET_PRAGMA } TokenKind;
-typedef struct {
-  TokenKind kind;
-  unsigned char pack; /* #pragma pack admits 0, 1, 2, 4, 8 or 16. */
-  bool spaced,source_start,system_header;
-  unsigned char x64_isa; /* source_start marks a distinct source inclusion */
-  /* Only UCN identifiers need a second string. If set, text is the
-     semantic UTF-8 name followed by NUL, the original spelling, and NUL. */
-  bool has_spelling;
-  const char *text;
-  SrcLoc loc;
-  /* Source-location builtins use the outermost macro invocation's end.
-     Keep that separate from the token's spelling/diagnostic location. */
-  unsigned expansion_line,expansion_column;
-} Tok;
+typedef AirTokenKind TokenKind;
+/* C frontend names for the shared token kinds. */
+enum {
+  T_EOF = AIR_TOKEN_EOF, T_IDENT = AIR_TOKEN_IDENT, T_NUMBER = AIR_TOKEN_NUMBER,
+  T_STRING = AIR_TOKEN_STRING, T_CHARACTER = AIR_TOKEN_CHARACTER,
+  T_PUNCT = AIR_TOKEN_PUNCT, T_NL = AIR_TOKEN_NL, T_HEADER = AIR_TOKEN_HEADER,
+  T_COMMENT = AIR_TOKEN_COMMENT, T_PRAGMA = AIR_TOKEN_PRAGMA,
+  T_X64_TARGET_PRAGMA = AIR_TOKEN_X64_TARGET_PRAGMA, T_ERR = AIR_TOKEN_ERR,
+  T_OTHER = AIR_TOKEN_OTHER
+};
+typedef AirToken Tok;
+typedef struct { Tok *data; size_t len,cap; } Tokens;
 /* Semantic UTF-8 name may differ from its source spelling (a UCN). */
 static inline const char *fe_spelling(Tok t) { return t.has_spelling?t.text+strlen(t.text)+1:t.text; }
-typedef struct { Tok *data; size_t len,cap; } Tokens;
 typedef struct { const char **data; size_t len,cap; } Strs;
+typedef enum {
+  FE_TARGET_X86_64 = 0,
+  FE_TARGET_AARCH64 = 1,
+  FE_TARGET_RV64 = 2,
+  FE_TARGET_S390X = 3,
+  FE_TARGET_E2K = 4,
+  FE_TARGET_AIRBC = 5,
+  FE_TARGET_WASM32 = 6,
+  FE_TARGET_WASM64 = 7
+} FeTarget;
 typedef struct {
   bool c23,c2y,gnu,assembler_cpp,quiet,no_builtin_alloca,werror,hosted,plain_char_unsigned,short_wchar,short_enums,dump_macros,no_sse,keep_comments,auto_var_zero,strict_flex_arrays;
   bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
   bool parse_target_pragmas, reject_fp_env_pragmas;
   bool llvm_ir; /* frontend mode, never a user preprocessor define */
+  bool posit_types; /* native C23 source types with a private by-value ABI */
+  bool holyc; /* -std=holyc dialect mode; defaults to aiwnios-sysv on x86-64 */
+  bool jit; /* --jit execution intent passed through driver/frontend */
   unsigned char x64_isa; /* initial command-line target, before file-scope pragmas */
+  FeTarget target; /* target architecture: x86-64 (default), AArch64, RV64, s390x, E2K, AIRBC, Wasm32/64 */
+  const char *sysroot; /* optional target sysroot for cross-target headers */
+  const char *abi_spec; /* optional -mabi=<preset|custom> descriptor string */
+  const char *tls_model_spec; /* optional -mtls-model=<model> override string */
   bool long_double_64; /* AMD64 SysV binary64 long double ABI */
   bool x64_default_ms_abi; /* C declarators only, not the ELF/runtime ABI. */
   signed char warn_expansion_to_defined, expansion_to_defined_severity;
@@ -56,6 +70,7 @@ typedef struct {
   bool no_warn_overflow,no_warn_switch_range,no_warn_varargs;
   int warn_c23_c2y; /* zero pedantic default, positive enabled, negative disabled */
   unsigned standard_year;
+  unsigned pointer_bits; /* 0/64 = LP64, 32 = ILP32 (wasm32) */
   bool gnuc_custom;
   unsigned gnuc_version[3];
   int warn_implicit_function, implicit_function_severity;
@@ -119,6 +134,15 @@ static inline bool fe_token_eq(const Tok *t,const char *s) {
 }
 /* Borrow the token once, even for calls such as fe_eq(ts[i++], ","). */
 #define fe_eq(t,s) fe_token_eq(&(t),(s))
+static inline unsigned fe_posit_repr_builtin(Tok t,bool *into) {
+  if(strncmp(t.text,"__builtin_air_posit",19))return 0;
+  bool from=fe_eq(t,"__builtin_air_posit32_from_bits")||
+            fe_eq(t,"__builtin_air_posit64_from_bits");
+  if(!from&&!fe_eq(t,"__builtin_air_posit32_to_bits")&&
+            !fe_eq(t,"__builtin_air_posit64_to_bits"))return 0;
+  if(into)*into=from;
+  return t.text[19]=='3'?32:64;
+}
 /* Lex has significant newlines and appends exactly one EOF. PP output no NL. */
 Tokens fe_lex(const char *path,const char *input);
 Tokens fe_lex_mode(const char *path,const char *input,bool assembler_cpp);
@@ -144,7 +168,7 @@ static inline FeAttrKind fe_standard_attr(Tok t) {
   return ATTR_NONE;
 }
 
-typedef enum { TY_VOID, TY_BOOL, TY_INT, TY_FLOAT, TY_PTR, TY_ARRAY, TY_FN, TY_STRUCT, TY_UNION, TY_ENUM, TY_NULLPTR, TY_COMPLEX, TY_VECTOR } TypeKind;
+typedef enum { TY_VOID, TY_BOOL, TY_INT, TY_FLOAT, TY_PTR, TY_ARRAY, TY_FN, TY_STRUCT, TY_UNION, TY_ENUM, TY_NULLPTR, TY_COMPLEX, TY_VECTOR, TY_POSIT } TypeKind;
 typedef struct Type Type;
 typedef struct Field Field;
 typedef struct FieldIndex FieldIndex;
@@ -173,6 +197,7 @@ struct Type {
   unsigned char fn_effects; /* Observed attribute metadata, not optimization facts. */
   bool old_style; /* function definition uses default-promoted legacy ABI */
   bool enum_fixed; /* Explicit underlying type, including a forward declaration. */
+  bool posit_signature; /* private ABI: scalar posit return or parameter */
   Field *fields;
   FieldIndex *field_index; /* Direct lookup for wide records without promoted names. */
   Type *tag_identity; const char *tag_name; bool structural_tag;
@@ -215,12 +240,18 @@ struct Var {
   Var *cleanup_fn; /* GNU cleanup: direct function taking this automatic object's address */
   Var *link_alias; /* validated GNU alias target (no storage or body on the alias) */
 };
+/* Derived posit object types are not admitted yet. A function can carry
+   a posit only in its immediate result and fixed by-value parameters. */
+static inline bool fe_posit_signature(const Type *t) {
+  return t&&t->kind==TY_FN&&t->posit_signature;
+}
 typedef enum {
   X_INT,X_FLOAT,X_COMPLEX_VALUE,X_STRING,X_VAR,X_CAST,X_ADDR,X_DEREF,X_FIELD,X_CALL,X_INDEX,
   X_NEG,X_BNOT,X_NOT,X_ADD,X_SUB,X_MUL,X_DIV,X_MOD,X_SHL,X_SHR,X_AND,X_XOR,X_OR,
   X_LT,X_LE,X_GT,X_GE,X_EQ,X_NE,X_LAND,X_LOR,X_COMMA,X_ASSIGN,X_COND,
   X_PREINC,X_PREDEC,X_POSTINC,X_POSTDEC,X_INIT_LIST,X_STMT_EXPR,X_VLA_SIZE,X_VLA_COUNT,X_NESTED_TYPE_REF,X_ATOMIC,X_UNREACHABLE,X_LABEL_ADDR,X_BIT_INTRINSIC,X_OVERFLOW,X_VA_START,X_VA_COPY,X_VA_END,X_VA_ARG,X_MEM_BUILTIN,X_CLEAR_PADDING,X_PREFETCH,X_FRAME_ADDRESS,X_RETURN_ADDRESS,X_ALLOCA,X_ABORT,X_X64_PAUSE,X_X64_COUNTER,X_X64_ROTATE,X_X64_FLAGS,X_X64_CARRY,X_X64_BMI,X_X64_CRC32,X_ISNAN,X_ISFINITE,X_SIGNBIT,X_INVALID_LITERAL,X_GNU_SETJMP,X_GNU_LONGJMP,
-  X_VECTOR_CMP, X_VECTOR_MOVEMASK, X_VECTOR_SHR_BYTES, X_VECTOR_BITWISE, X_VECTOR_MOVNTDQ
+  X_VECTOR_CMP, X_VECTOR_MOVEMASK, X_VECTOR_SHR_BYTES, X_VECTOR_BITWISE, X_VECTOR_MOVNTDQ,
+  X_POSIT_ARITH, X_POSIT_NEG, X_POSIT_CMP, X_POSIT_MATH, X_POSIT_STRING
 } ExprKind;
 enum { FE_ATOMIC_GNU_FETCH=1, FE_ATOMIC_FETCH_NEW=2 };
 typedef struct FeNoDiscard FeNoDiscard;
@@ -231,11 +262,13 @@ typedef struct FeNoDiscard FeNoDiscard;
 struct Expr {
   uint8_t kind; /* ExprKind */
   bool ordinary_alloca, constexpr_literal;
+  bool posit_bits; /* X_CAST: bit-preserving posit representation boundary. */
   bool non_lvalue_initializer; /* GNU cast to union, not a compound literal. */
   bool register_compound; /* register compound literal or its indexed subobject. */
   bool real_raw; /* X_FLOAT: raw NaN payload bits; X_CLEAR_PADDING: volatile flag */
   bool static_const_definition_seen; /* X_VAR: initialized definition visible at this use. */
   uint16_t real_exponent; /* X_FLOAT: x87 sign/exponent */
+  uint16_t posit_op; /* X_POSIT_MATH: elementary function selector */
   Type *type;
   SrcLoc loc;
   Expr *a,*b,*next; /* next is argument/initializer list; call a=callee,b=args */
@@ -376,6 +409,9 @@ bool fe_types_compatible(Type *a,Type *b,bool ignore_top_qualifiers);
 Type *fe_composite_types(Type *a,Type *b); /* compatible operands only */
 Expr *p_size_expr(Type *t, SrcLoc at);
 Type *fe_ptr(Type *base);
+/* Data-model width used by pointer types and pointer-sized builtins. */
+void fe_set_pointer_width(unsigned bits);
+unsigned fe_pointer_width(void);
 Type *fe_function_effects(Type *type,unsigned effects);
 Type *fe_constexpr_object_type(Type *t);
 void p_constexpr_qualifiers(Type *t,SrcLoc loc);
@@ -395,7 +431,7 @@ static inline bool fe_is_bool(const Type *t) {
 }
 static inline bool fe_has_truth(Type *t) {
   return fe_is_integer(t)||t->kind==TY_FLOAT||t->kind==TY_COMPLEX||
-    t->kind==TY_PTR||t->kind==TY_NULLPTR;
+    t->kind==TY_POSIT||t->kind==TY_PTR||t->kind==TY_NULLPTR;
 }
 Type *fe_usual(Type *a,Type *b);
 Expr *p_expr(Parser *p);
@@ -427,4 +463,14 @@ Stmt *p_stmt(Parser *p);
 Stmt *p_stmt_expr_block(Parser *p);
 Var *fe_parse(const Tokens *tokens,const FeOptions *options);
 enum { SC_TYPEDEF=1, SC_EXTERN=2, SC_STATIC=4, SC_TLS=8, SC_CONSTEXPR=16, SC_AUTO=32, SC_INFER=64, SC_INLINE=128, SC_REGISTER=256, SC_GNU_AUTO=512 };
+/* Shared reflection adapter (reflect.c): validates the resolved layout the
+ * frontend already computed and exposes the psABI classification. */
+#if defined(AIR_ENABLE_REFLECTION)
+void fe_reflect_start(void);
+int fe_reflect_encode_section(uint8_t **out_buf, size_t *out_len);
+#endif
+void fe_reflect_record(const Type *t,SrcLoc loc);
+void fe_reflect_declaration(const Var *v);
+int fe_reflect_abi(const Type *t,unsigned lanes[2]);
+int fe_reflect_abi_memory(const Type *t);
 #endif

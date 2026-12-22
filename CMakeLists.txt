@@ -27,12 +27,23 @@ if(AIR_EXPERIMENTAL_EDGE_PLACEMENT)
 endif()
 add_library(AIR::headers ALIAS air_headers)
 
-add_library(air STATIC src/air.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/risc.c src/s390x.c src/text.c src/wasm.c src/jvm.c)
+add_library(air STATIC src/abi_profile.c src/air.c src/bc_vm.c src/cir.c
+  src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/interpret.c
+  src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c
+  src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c
+  src/s390x.c src/text.c src/wasm.c src/jvm.c)
 if(AIR_ENABLE_E2K_BACKEND)
   include(cmake/E2kBackend.cmake)
   air_attach_e2k_backend(air)
 endif()
 target_link_libraries(air PUBLIC AIR::headers)
+if(UNIX)
+  target_link_libraries(air PUBLIC m)
+endif()
+find_package(Threads QUIET)
+if(Threads_FOUND)
+  target_link_libraries(air PUBLIC Threads::Threads)
+endif()
 add_library(AIR::air ALIAS air)
 
 if(AIR_BUILD_TOOLS)
@@ -136,7 +147,7 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_lto_objects.py" "$<TARGET_FILE:aircc>")
     add_executable(air_c23_full_artifact_unit tests/c23/full_artifact_unit.c tools/c23/frontend/cir_full_artifact.c)
     target_compile_features(air_c23_full_artifact_unit PRIVATE c_std_11)
-    target_include_directories(air_c23_full_artifact_unit PRIVATE tools/c23/frontend)
+    target_include_directories(air_c23_full_artifact_unit PRIVATE tools/c23/frontend ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME air_c23_native_full_artifact_format COMMAND "$<TARGET_FILE:air_c23_full_artifact_unit>")
     add_test(NAME air_c23_native_full_lto_cfg COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/full_lto_cfg.py" "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")

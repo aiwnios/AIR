@@ -5,7 +5,7 @@ C semantic analysis. `emit_cir.c` lowers the typed AST to the independent C IR
 specified in `cir.h`. `cir_air.c` lowers CIR to the AIR C API, which emits
 native machine code. The backend does not consume C AST nodes.
 
-See [the compiler guide](../../../docs/c23.md) for commands, scope and
+See [the compiler guide](../../docs/c23.md) for commands, scope and
 qualification. External C compilers are references in tests, not frontend
 dependencies.
 

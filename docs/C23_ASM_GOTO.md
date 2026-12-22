@@ -39,3 +39,24 @@ asm, cross-section/extern relocations inside asm, special kernel operand
 forms and alternatives, jump-label, or exception-table metadata still
 require separate native support. Unsupported directives fail; the build
 does not patch kernel probes or claim a Linux boot.
+
+## Computed goto and register-only calls
+
+For GNU C's separate labels-as-values extension (`&&label` and `goto *addr`),
+AIRcc can publish an ELF symbol at an exact machine-code offset. On x86-64
+these compiler-owned labels have a distinct zero-byte fragment kind. They
+still form local scheduling barriers and publish the same fixups in order,
+but don't disable the existing parallel register move setup for ordinary
+calls elsewhere in the function. Authored assembly, including an empty
+`asm volatile` with clobbers, still vetoes that setup; the restrictions on
+pins, variadic calls, stack/FP arguments, and special returns are unchanged.
+
+The native `air_c23_x64_label_calls` CTest executes a computed-goto dispatch
+with direct and indirect calls, eight-argument calls, a live value and
+volatile memory. For an exact object comparison against a compiler built
+before this change, run:
+
+```sh
+python3 tests/c23/test_x64_label_calls.py \
+  --cc build/aircc --baseline baseline/aircc
+```

@@ -46,7 +46,7 @@ static void make_call(AirFunction *f, AirValue *v, AirBlock *b,
     .calls=call,.ncalls=1,.callcap=1,.call_args=args,.ncall_args=call->nargs,.call_argcap=ARGS,
     .argc=1,.param_f64=abi,.is_aot=1};
   assert(air_valid(f));
-  assert(classify_mem(v[VALS-1].op) == MEM_BARRIER);
+  assert(classify_mem(f, &v[VALS-1]) == MEM_BARRIER);
 }
 
 static unsigned expect_operand(unsigned *out, unsigned n, unsigned id,

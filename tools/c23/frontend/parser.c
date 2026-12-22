@@ -1,5 +1,6 @@
 /* Original translation-unit and statement parser for the AIR C frontend. */
 #include "asm_air.h"
+#include "../posit_runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -488,6 +489,8 @@ static void old_parameters(Parser *p,Type *t){
       if(param->type)fe_error(start,"duplicate declaration of parameter '%s'",name);
       if(declared->kind==TY_VOID||(declared->kind==TY_FN&&declared->old_style))
         fe_error(start,"invalid type for old-style parameter '%s'",name);
+      if(declared->kind==TY_POSIT||fe_posit_signature(declared))
+        fe_error(start,"posit functions require a fixed prototype");
       param->declared_param_type=declared;param->type=fe_adjust_parameter(declared);
       if(param->type->incomplete)fe_error(start,"incomplete type for old-style parameter '%s'",name);
       p_bind(p,param);
@@ -798,6 +801,9 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
       return out;
     }
     const char *asm_name=asm_label(p),*register_name=NULL;
+    if(aircc_posit_runtime_name(name)||aircc_posit_runtime_name(asm_name)||
+       (attrs&&aircc_posit_runtime_name(attrs->alias)))
+      fe_error(loc,"symbol is reserved for the AIRcc posit runtime");
     if(sc&SC_REGISTER){
       if(t->kind==TY_FN||(sc&(SC_STATIC|SC_EXTERN|SC_TLS|SC_TYPEDEF)))
         fe_error(loc,"invalid register storage class");
@@ -865,6 +871,9 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
         fe_error(loc,"variably modified declaration '%s' has invalid scope or storage",name);
       VM *vm=fe_alloc(sizeof(*vm)); vm->previous=p->scope->vm; p->scope->vm=vm;
     }
+    if(t->kind==TY_POSIT&&!(sc&SC_TYPEDEF)&&
+       (file||(sc&(SC_STATIC|SC_EXTERN|SC_TLS|SC_CONSTEXPR))||t->is_atomic||(attrs&&attrs->cleanup.text)))
+      fe_error(loc,"posit objects require non-atomic automatic storage in this experiment");
     if(file && register_name){
       bind_global_rsp(p,name,t,attrs,loc);
     }else if (sc&SC_TYPEDEF) {
@@ -879,6 +888,10 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
         *tail=item; tail=&item->next;
       }
     } else if (t->kind==TY_FN) {
+      if(fe_posit_signature(t)&&(!file||!(sc&SC_STATIC)||!t->prototype||t->vararg||t->old_style||
+          t->ms_abi||t->explicit_x64_abi||asm_name||
+          (attrs&&(attrs->alias||attrs->weak||attrs->retain||attrs->visibility))))
+        fe_error(loc,"posit functions require a static, fixed SysV prototype and no ABI or linkage override");
       if(!file&&fe_eq(p_peek(p),"{")){
         if(!p->function||!p->options||!p->options->gnu)
           fe_error(loc,"nested function definitions require GNU C mode");
@@ -1458,6 +1471,8 @@ static FeAsmArg *asm_args(Parser *p,Strs *names,bool output,SrcLoc statement_loc
     if (!arg->constraint[0] || output != (arg->constraint[0]=='=' || arg->constraint[0]=='+'))
       fe_error(t.loc,"invalid %s asm constraint '%s'",output?"output":"input",arg->constraint);
     p_expect(p,"(");arg->expr=p_expr(p);p_expect(p,")");
+    if(arg->expr->type->kind==TY_POSIT||fe_posit_signature(arg->expr->type))
+      fe_error(t.loc,"posit inline assembly operands require an explicit bit representation");
     if(arg->expr->type->address_space)
       fe_error(t.loc,"inline assembly operands in x86 named address spaces are unsupported; use an explicit value temporary");
     if (p_nested_designator(arg->expr)) p_require_complete_value(arg->expr);
@@ -1747,6 +1762,8 @@ static void link_aliases(Parser *p) {
     if(!target)for(Var *x=p->globals;x;x=x->next)
       if(is_alias_target(x)&&!strcmp(linked_name(x),name)){target=x;break;}
     if(!target)fe_error(v->attrs->loc,"alias '%s' names undefined symbol '%s'",v->name,name);
+    if(fe_posit_signature(target->type))
+      fe_error(v->attrs->loc,"posit function cannot be exposed through an ELF alias");
     if(!strcmp(linked_name(v),name))
       fe_error(v->attrs->loc,"alias '%s' names its own assembler symbol",v->name);
     if(v->kind!=target->kind || v->tls!=target->tls)
@@ -1792,6 +1809,12 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
   Parser p={.toks=tokens->data,.len=tokens->len,.options=options}; p_enter(&p);
   p.eof=(Tok){.kind=T_EOF,.text="",.loc=p.len?p.toks[p.len-1].loc:(SrcLoc){0}};
   p_init_type_words(&p);
+  /* Match the GNU x86-64 builtin typedefs, not keywords or predefines:
+     a matching typedef in a system header can redeclare either name. */
+  if(!options||(options->target==FE_TARGET_X86_64&&!options->assembler_i386)){
+    type_alias(&p,"__int128_t",fe_integer(128,false,6),(SrcLoc){0});
+    type_alias(&p,"__uint128_t",fe_integer(128,true,6),(SrcLoc){0});
+  }
   while (p_peek(&p).kind!=T_EOF) {
     if(p_peek(&p).kind==T_X64_TARGET_PRAGMA){++p.pos;continue;}
     if (p_accept(&p,";")) continue;
@@ -1821,6 +1844,8 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
   }
   for (Var *v=p.globals;v;v=v->next) {
     fe_attr_value(&p,v->initializer);
+    if(fe_posit_signature(v->type)&&v->referenced&&!v->body)
+      fe_error(v->loc,"referenced posit function must be defined in this translation unit");
     if(v->kind==V_FUNCTION&&v->body&&!v->internal&&v->inline_definition){
       v->inline_only=v->inline_def_gnu?v->inline_def_extern:!v->inline_file_external;
       if(v->inline_only){v->defined=false;v->external=true;}

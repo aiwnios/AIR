@@ -68,15 +68,65 @@ static inline uint64_t air_cfg_dominator_chain(const AirCfg *cfg, unsigned k) {
   return chain;
 }
 
+typedef enum {
+  AIR_CFG_EDGE_NEXT, AIR_CFG_EDGE_JUMP, AIR_CFG_EDGE_TAKEN, AIR_CFG_EDGE_NOT_TAKEN,
+} AirCfgEdgeKind;
+
+typedef struct {
+  unsigned from,to;
+  AirCfgEdgeKind kind;
+  unsigned backedge; /* The destination dominates the source. */
+} AirCfgEdgeFact;
+
+/* Query an exact reachable predecessor edge in the same unmodified function
+ * on which air_cfg_analyze succeeded. A successor bitmap alone cannot name
+ * one arm when both JNZ routes reach the same block. Switch and indirect
+ * routes need a different identity and decline here. This structural fact
+ * proves no value, alias or effect properties. Failure leaves out untouched. */
+static inline int air_cfg_query_edge(const AirFunction *f, const AirCfg *cfg,
+                                     unsigned from,unsigned to,AirCfgEdgeFact *out) {
+  if (!f || !f->block || !cfg || !out || f->nb>AIR_CFG_MAX_BLOCKS ||
+      from>=f->nb || to>=f->nb || f->nasms ||
+      !(cfg->reachable&air_cfg_bit(from)) || !(cfg->reachable&air_cfg_bit(to)))
+    return 0;
+  const AirBlock *b=&f->block[from];
+  AirCfgEdgeKind kind;
+  switch (b->exit) {
+  case AIR_NEXT:
+    if (to!=from+1) return 0;
+    kind=AIR_CFG_EDGE_NEXT;
+    break;
+  case AIR_JMP:
+    if (to!=b->target) return 0;
+    kind=AIR_CFG_EDGE_JUMP;
+    break;
+  case AIR_JNZ:
+    if (from+1>=f->nb || b->target>=f->nb || b->target==from+1) return 0;
+    if (to==b->target) kind=AIR_CFG_EDGE_TAKEN;
+    else if (to==from+1) kind=AIR_CFG_EDGE_NOT_TAKEN;
+    else return 0;
+    break;
+  default:return 0;
+  }
+  *out=(AirCfgEdgeFact){from,to,kind,(air_cfg_dominator_chain(cfg,from)&air_cfg_bit(to))!=0};
+  return 1;
+}
+
 /* A cheap gate for clients that only need to rule out reachable loops.
  * Like the conservative full-analysis policy, unknown control flow means
- * "maybe cyclic". Bail out on the first edge to an active DFS ancestor. */
-static inline int air_cfg_maybe_has_loop(const AirFunction *f) {
-  if (!f->nb || f->nb > AIR_CFG_MAX_BLOCKS || f->nasms) return 1;
+ * "maybe cyclic". Bail out on the first edge to an active DFS ancestor.
+ * Optionally report all reachable predecessor blocks of one join, including
+ * edges to previously visited nodes. Leaves the result untouched on failure.
+ * Clients still distinguish physical arms on a same-destination branch.
+ * If provided, pred is zeroed scratch and is usable only on success. */
+static inline int air_cfg_walk_acyclic_impl(const AirFunction *f, unsigned join,
+                                             uint64_t *incoming, uint64_t *pred) {
+  if (!f->nb || f->nb > AIR_CFG_MAX_BLOCKS || f->nasms) return 0;
   uint64_t pending[AIR_CFG_MAX_BLOCKS], active=1, seen=1;
   uint8_t node[AIR_CFG_MAX_BLOCKS]={0};
   unsigned depth=1;
-  if (!air_cfg_successors(f,0,&pending[0])) return 1;
+  uint64_t join_pred=0;
+  if (!air_cfg_successors(f,0,&pending[0])) return 0;
   while (depth) {
     unsigned top=depth-1;
     if (!pending[top]) {
@@ -86,20 +136,34 @@ static inline int air_cfg_maybe_has_loop(const AirFunction *f) {
     }
     unsigned dst=air_cfg_take(&pending[top]);
     uint64_t bit=air_cfg_bit(dst);
-    if (active&bit) return 1;
+    if (active&bit) return 0;
+    if (pred) pred[dst]|=air_cfg_bit(node[top]);
+    if (incoming && dst==join) join_pred|=air_cfg_bit(node[top]);
     if (seen&bit) continue;
-    if (!air_cfg_successors(f,dst,&pending[depth])) return 1;
+    if (!air_cfg_successors(f,dst,&pending[depth])) return 0;
     seen |= bit;
     active |= bit;
     node[depth++]=dst;
   }
-  return 0;
+  if (incoming) *incoming=join_pred;
+  return 1;
+}
+
+static inline int air_cfg_walk_acyclic(const AirFunction *f, unsigned join,
+                                        uint64_t *incoming) {
+  return air_cfg_walk_acyclic_impl(f,join,incoming,NULL);
+}
+
+static inline int air_cfg_maybe_has_loop(const AirFunction *f) {
+  return !air_cfg_walk_acyclic(f, AIR_CFG_NO_BLOCK, NULL);
 }
 
 /* Return true only when all facts are available. Unreachable blocks have no
  * idom and never contribute predecessors or loop members. Raw assembly can
- * contain control flow outside AIR, so decline any function containing it. */
-static inline int air_cfg_analyze(const AirFunction *f, AirCfg *cfg) {
+ * contain control flow outside AIR, so decline any function containing it.
+ * Optional predecessor output is copied only on success. */
+static inline int air_cfg_analyze_predecessors(const AirFunction *f,AirCfg *cfg,
+                                               uint64_t out[AIR_CFG_MAX_BLOCKS]) {
   cfg->reachable = cfg->headers = 0;
   if (!f->nb || f->nb > AIR_CFG_MAX_BLOCKS || f->nasms) return 0;
 
@@ -199,5 +263,12 @@ static inline int air_cfg_analyze(const AirFunction *f, AirCfg *cfg) {
   }
   cfg->headers = headers;
   cfg->reachable = seen;
+  if (out) memcpy(out,pred,sizeof pred);
   return 1;
+}
+
+/* Existing callers keep the same transient predecessor scratch. Callers
+ * that need those masks after a successful analysis use the same DFS above. */
+static inline int air_cfg_analyze(const AirFunction *f,AirCfg *cfg) {
+  return air_cfg_analyze_predecessors(f,cfg,NULL);
 }

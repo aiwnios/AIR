@@ -34,6 +34,7 @@ static int air_licm_frame_is_private(const AirFunction *f, const AirAllocation *
   for (unsigned i = 0; i < f->nv; ++i) {
     if (!a->last[i]) continue;
     const AirValue *v = &f->v[i];
+    if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) return 0;
     int n = air_arity(v->op);
     if (v->op == AIR_CALL) {
       const AirCall *c = &f->calls[v->aux];
@@ -96,7 +97,8 @@ static unsigned air_licm_slots(const AirFunction *f, AirAllocation *a,
 static inline int air_licm_cost(const AirFunction *f, const AirValue *v,
                                 unsigned level) {
   switch (v->op) {
-  case AIR_IMM: case AIR_VGET: case AIR_LOAD: case AIR_FRAME_ADDR: return 0;
+  case AIR_LOAD: return air_mem_is_volatile(v) || air_mem_has_unknown_mode(v) ? -1 : 0;
+  case AIR_IMM: case AIR_VGET: case AIR_FRAME_ADDR: return 0;
   case AIR_ADD: case AIR_SUB: case AIR_AND: case AIR_OR: case AIR_XOR:
   case AIR_SHL: case AIR_SHR: case AIR_SAR: case AIR_NEG: case AIR_BNOT:
   case AIR_SEXT: case AIR_ZEXT: case AIR_ZERO: case AIR_ICMP: return 1;

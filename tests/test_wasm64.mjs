@@ -205,7 +205,9 @@ fn f f32 u64 %src u64 %dst
   assert.equal(mem.run(9n, 20n), -3.25);
   assert.equal(bytes.getFloat32(20, true), -3.25);
   assert.equal(bytes.getUint8(24), 203);
-  assert.throws(() => mem.run(0x100000009n, 20n), WebAssembly.RuntimeError);
+  // memory64 keeps the full address and traps; wasm32 truncates to 32 bits.
+  if (wide) assert.throws(() => mem.run(0x100000009n, 20n), WebAssembly.RuntimeError);
+  else assert.equal(mem.run(0x100000009n, 20n), -3.25);
   const bulk = emit(`air 3
 fn f u64 u64 u64
 block 0
@@ -218,7 +220,8 @@ ret 1
   assert.equal(bulk.run(5n,13n),13n);
   const bytesBulk = new Uint8Array(bulk.memory.buffer);
   assert.deepEqual([...bytesBulk.slice(4,45)], [0,...Array(39).fill(166),0]);
-  assert.throws(() => bulk.run(5n,0x10000000dn), WebAssembly.RuntimeError);
+  if (wide) assert.throws(() => bulk.run(5n,0x10000000dn), WebAssembly.RuntimeError);
+  else assert.equal(bulk.run(5n,0x10000000dn), 0x10000000dn);
   for (let op = 0; op < 3; op++) {
     const vec = emit(`air 3
 fn f u64 u64 u64 u64
@@ -441,6 +444,52 @@ ret 13
 `).run;
   assert.equal(sunkCmp(7n, 4n), (7n ^ 12345n) + 200n);
   assert.equal(sunkCmp(7n, 2n), (7n ^ 12345n) + 100n);
+  // 128-bit integers are two i64 limbs in the shared frontend lowering. Run
+  // the same op mix on Wasm: limb add with a carry, a cross-limb shift, and
+  // the 64x64->128 high product. Compare against a BigInt oracle.
+  {
+    const run=emit(`air 3
+fn f u64 u64 u64 u64 u64
+block 0
+0 = arg u64 0 0 0 0 0
+1 = arg u64 0 0 0 0 1
+2 = arg u64 0 0 0 0 2
+3 = arg u64 0 0 0 0 3
+4 = imm u64 0 0 0 0 1
+5 = imm u64 0 0 0 0 63
+6 = imm u64 0 0 0 0 0
+7 = add u64 0 2 0 0 0
+8 = icmp bool 7 0 0 6 0
+9 = select u64 8 4 6 0 0
+10 = add u64 1 3 0 0 0
+11 = add u64 10 9 0 0 0
+12 = shl u64 11 4 0 0 0
+13 = shr u64 7 5 0 0 0
+14 = or u64 12 13 0 0 0
+15 = shl u64 7 4 0 0 0
+16 = mul u64 0 2 0 0 0
+17 = umulhi u64 0 2 0 0 0
+18 = mul u64 1 2 0 0 0
+19 = mul u64 0 3 0 0 0
+20 = add u64 18 19 0 0 0
+21 = add u64 17 20 0 0 0
+22 = xor u64 15 14 0 0 0
+23 = xor u64 22 21 0 0 0
+ret 23
+`).run;
+    const M=(1n<<64n)-1n,M128=(1n<<128n)-1n;
+    for (const [alo,ahi,blo,bhi] of [
+        [0n,0n,0n,0n],[1n,0n,2n,0n],[M,M,M,M],
+        [0x123456789abcdef0n,0x0fedcba987654321n,0xfedcba9876543210n,0x123456789abcdef0n],
+        [1n<<63n,(1n<<64n)-1n,1n,1n],[7n,0n,M,42n]]) {
+      const A=(ahi<<64n)|alo,B=(bhi<<64n)|blo;
+      const sum=(A+B)&M128;
+      const hi=(sum>>64n)&M,lo=sum&M;
+      const shi=((hi<<1n)|(lo>>63n))&M,slo=(lo<<1n)&M;
+      const mhi=((A*B)>>64n)&M;
+      assert.equal(BigInt.asUintN(64,run(alo,ahi,blo,bhi)),(slo^shi^mhi)&M);
+    }
+  }
   const bad = join(scratch,'unsupported.air');
   writeFileSync(bad, `air 3
 fn f u64

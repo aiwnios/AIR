@@ -99,8 +99,15 @@ sys.exit(status)
     run([*base, "--air-thin-jobs=1", objects[0], "-lm", *objects[1:], "-o", "obj-serial"])
     v = run([*base, "--air-thin-jobs=4", "-v", objects[0], "-lm", *objects[1:],
              "-o", "obj-parallel"])
-    assert re.search(r"^gcc .*tu0\.o -lm .*tu2\.o .*tu3\.o .*tu4\.o -o obj-parallel$",
-                     v.stderr, re.MULTILINE), v.stderr
+    # Private compiler support follows all ordered user inputs, outside
+    # their whole-archive state. It must not move any unit or -lm.
+    support = re.escape(str(aircc.with_name("libaircc-posit.a")))
+    assert re.search(
+        r"^gcc .*tu0\.o -lm .*tu2\.o .*tu3\.o .*tu4\.o "
+        r"-Wl,--push-state,--no-whole-archive,--as-needed " + support +
+        r" -lm -Wl,--pop-state "
+        r"-Wl,--push-state,--as-needed -latomic -Wl,--pop-state -o obj-parallel$",
+        v.stderr, re.MULTILINE), v.stderr
     assert (work / "obj-serial").read_bytes() == (work / "obj-parallel").read_bytes()
     run([work / "obj-parallel"])
 

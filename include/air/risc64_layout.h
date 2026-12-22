@@ -4,7 +4,45 @@
  * 1ae442151fabef32d3ca43604ecb6470d6da9e23. See emitters/LICENSE.mir. */
 #pragma once
 #include "block_cfg.h"
+#include "atomic_rmw.h"
 #include "emitters/risc64.h"
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#  include <air/rules/rewrite_target.h>
+#else
+#  include "bootstrap/rewrite_target.h"
+#endif
+
+/* Cost and availability hooks stay in the backends. The generated target
+ * rules decide the semantic form; these helpers decide whether the actual
+ * operand shape can use it. */
+static inline int risc_shift_immediate(AirRiscCode *s, uint64_t imm) {
+  return s->rv ? air_rv64_target_rv64_shift_imm(imm)
+               : air_a64_target_a64_shift_imm(imm);
+}
+static inline int risc_a64_add_sub_immediate(uint64_t imm) {
+  return arm_imm12_ok(imm) && air_a64_target_a64_add_sub_imm(imm);
+}
+static inline int risc_a64_logic_immediate(uint64_t imm) {
+  return air_a64_target_a64_logic_imm(imm);
+}
+static inline int risc_a64_cmp_imm(uint64_t imm) {
+  return arm_imm12_ok(imm) && air_a64_target_a64_cmp_imm(imm);
+}
+static inline int risc_a64_test_bit(uint64_t mask) {
+  return air_a64_target_a64_test_bit(mask);
+}
+static inline int risc_rv64_shift_immediate(uint64_t imm) {
+  return air_rv64_target_rv64_shift_imm(imm);
+}
+static inline int risc_rv64_andi_mask(uint64_t imm) {
+  return air_rv64_target_rv64_andi_mask(imm);
+}
+static inline int risc_rv64_addi_offset(uint64_t imm) {
+  return air_rv64_target_rv64_addi_offset(imm);
+}
+static inline int risc_rv64_mul_short(uint64_t imm) {
+  return air_rv64_target_rv64_mul_short(imm);
+}
 
 #ifndef AIR_RV64_SSA_REGS
 #  define AIR_RV64_SSA_REGS 4
@@ -317,6 +355,8 @@ static void risc_plan_disp_addrs(const AirFunction *f, AirAllocation *a, int rv)
       const AirValue *mem = &f->v[i];
       if (mem->op != AIR_LOAD && mem->op != AIR_STORE) continue;
       unsigned width = (unsigned)mem->aux & 15;
+      /* Keep volatile accessed through its explicit scalar address for now.
+       * The register-offset planner also excludes the marker. */
       if ((mem->aux & ~63) || (width != 1 && width != 2 && width != 4 && width != 8))
         continue;
       if (mem->op == AIR_STORE && mem->a == mem->b) continue;
@@ -693,8 +733,11 @@ static int risc_allocate(RiscLayout *l) {
   for (unsigned c = 0; c < f->ncalls; c++) {
     const AirCall *call = &f->calls[c];
     RiscArgs positions = {0};
-    for (unsigned j = 0; j < call->nargs; j++)
-      risc_arg(l->s->rv, &positions, f->call_args[call->arg_start + j].is_f64);
+    for (unsigned j = 0; j < call->nargs; j++) {
+      int is_fp = f->call_args[call->arg_start + j].is_f64 &&
+                  !(l->s->rv && call->is_vararg && j >= call->vararg_fixed);
+      risc_arg(l->s->rv, &positions, is_fp);
+    }
     if ((unsigned)positions.stack > out) out = positions.stack;
   }
   if (f->frame_size < 0 || f->neg_span < 0 || f->extra_frame < 0)
@@ -1046,7 +1089,10 @@ static int risc_call(RiscLayout *l, const AirValue *v) {
   RiscArgs used = {0};
   for (unsigned j = 0; j < call->nargs; j++) {
     const AirCallArg *arg = &l->f->call_args[call->arg_start + j];
-    RiscArg a = risc_arg(s->rv, &used, arg->is_f64);
+    /* RV64 LP64D psABI passes floating-point variadic arguments in integer
+       argument registers (a0..a7) or on the stack, never in fa0..fa7. */
+    int is_fp = arg->is_f64 && !(s->rv && call->is_vararg && j >= call->vararg_fixed);
+    RiscArg a = risc_arg(s->rv, &used, is_fp);
     if (a.stack >= 0) {
       risc_read(l, arg->val, l->t0);
       risc_stack(l, 0, l->t0, (unsigned)a.stack, 0);
@@ -1056,6 +1102,14 @@ static int risc_call(RiscLayout *l, const AirValue *v) {
     } else {
       risc_read(l, arg->val, a.reg);
     }
+  }
+  if (call->is_short == 2 && s->rv) {
+    /* Direct PC-relative RV64 call pair (auipc ra, 0; jalr ra, 0(ra)),
+       paired with R_RISCV_CALL_PLT in ELF objects. */
+    if (!risc_record_blob(l->off, s->len, call->short_data_idx, 0)) return 0;
+    risc_word(s, 0x00000097u); /* auipc ra, 0 */
+    risc_word(s, 0x000080e7u); /* jalr ra, 0(ra) */
+    return 1;
   }
   if (call->is_short == 2 && !s->rv) {
     /* Direct PC-relative AArch64 BL relocation (used for <128 MiB JIT entries;
@@ -1262,11 +1316,11 @@ static int risc_bin_imm(AirRiscCode *s, AirOp op, unsigned dst, unsigned src,
                         uint64_t imm, unsigned scratch) {
   if (op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) {
     unsigned count = imm & 63;
-    if (count) risc_shift(s, op, dst, src, count);
+    if (risc_shift_immediate(s, imm)) risc_shift(s, op, dst, src, count);
     else risc_mov(s, dst, src);
     return 1;
   }
-  if (s->rv && op == AIR_MUL && (imm == 3 || imm == 5 || imm == 9)) {
+  if (s->rv && op == AIR_MUL && risc_rv64_mul_short(imm)) {
     unsigned sh = imm == 3 ? 1 : imm == 5 ? 2 : 3;
     if (dst != src) {
       risc_shift(s, AIR_SHL, dst, src, sh);
@@ -1289,19 +1343,18 @@ static int risc_bin_imm(AirRiscCode *s, AirOp op, unsigned dst, unsigned src,
         mag = 0 - imm;
       }
       uint32_t base = sub ? 0xd1000000 : 0x91000000;
+      if (!risc_a64_add_sub_immediate(mag)) return 0;
       if (mag < 4096) {
         risc_word(s, base | ((uint32_t)mag << 10) | (src << 5) | dst);
         return 1;
       }
-      if ((mag & 0xfff) == 0 && (mag >> 12) < 4096) {
-        risc_word(s, (base | 0x00400000) | ((uint32_t)(mag >> 12) << 10) | (src << 5) | dst);
-        return 1;
-      }
-      return 0;
+      risc_word(s, (base | 0x00400000) | ((uint32_t)(mag >> 12) << 10) | (src << 5) | dst);
+      return 1;
     }
     if (op == AIR_AND || op == AIR_OR || op == AIR_XOR) {
       uint32_t enc = 0;
-      if (!arm_encode_bitmask(imm, &enc)) return 0;
+      if (!risc_a64_logic_immediate(imm)) return 0;
+      (void)arm_encode_bitmask(imm, &enc);
       uint32_t base = op == AIR_AND ? 0x92000000 : op == AIR_OR ? 0xb2000000 : 0xd2000000;
       risc_word(s, base | enc | (src << 5) | dst);
       return 1;
@@ -1309,7 +1362,11 @@ static int risc_bin_imm(AirRiscCode *s, AirOp op, unsigned dst, unsigned src,
     return 0;
   }
   if (op == AIR_SUB) imm = 0 - imm;
-  if (imm >= 2048 && imm < UINT64_MAX - 2047) return 0;
+  if (op == AIR_ADD || op == AIR_SUB) {
+    if (!risc_rv64_addi_offset(imm)) return 0;
+  } else if (op == AIR_AND) {
+    if (!risc_rv64_andi_mask(imm)) return 0;
+  } else if (imm >= 2048 && imm < UINT64_MAX - 2047) return 0;
   uint32_t opcode;
   switch (op) {
   case AIR_ADD: case AIR_SUB: opcode = 0x13; break;
@@ -1363,7 +1420,9 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
     const AirValue *address = &l->f->v[v->a];
     int frame = address->op == AIR_FRAME_ADDR;
     int load = v->op == AIR_LOAD;
-    if (frame) {
+    /* This remains a real memory access even if a future frame-slot
+     * analysis can promote other non-overlapping slots in this function. */
+    if (frame && !air_mem_is_volatile(v)) {
       for (unsigned i = 0; i < l->nframe_regs; i++) {
         const RiscFrameReg *slot = &l->frame_regs[i];
         if (slot->offset != (int64_t)address->imm) continue;
@@ -1457,7 +1516,7 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
     if (s->rv)
       risc_word(s, rv_i(0x4013, dst, a, 0xfffu)); /* xori dst, a, -1 */
     else
-      risc_word(s, 0xaa2003e0u | (a << 16) | dst); /* orn dst, xzr, a */
+      risc_word(s, arm_shifted_reg(0xaa200000u,dst,31,a,0,0)); /* orn dst, xzr, a */
     break;
   case AIR_SEXT: case AIR_ZEXT:
     a = risc_operand(l, v->a, l->t0);
@@ -1489,7 +1548,7 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
     break;
   case AIR_ICMP: {
     const AirValue *left = &l->f->v[v->a], *right = &l->f->v[v->b];
-    if (!s->rv && left->op == AIR_IMM && right->op != AIR_IMM && arm_imm12_ok(left->imm)) {
+    if (!s->rv && left->op == AIR_IMM && right->op != AIR_IMM && risc_a64_cmp_imm(left->imm)) {
       unsigned rb = risc_operand(l, v->b, l->t1);
       if (arm_cmp_imm(s, dst, rb, left->imm, risc_swap_cc((AirCc)v->aux)))
         break;
@@ -1498,7 +1557,7 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
     if (v->aux == AIR_CC_NE && right->op == AIR_IMM && !right->imm &&
         (left->op == AIR_ICMP || left->op == AIR_FCMP || left->op == AIR_ZERO))
       risc_mov(s, dst, a);
-    else if (!s->rv && right->op == AIR_IMM &&
+    else if (!s->rv && right->op == AIR_IMM && risc_a64_cmp_imm(right->imm) &&
              arm_cmp_imm(s, dst, a, right->imm, (AirCc)v->aux))
       ;
     else
@@ -1664,7 +1723,8 @@ static void risc_select_cmp(RiscLayout *l, unsigned id) {
   } else {
     static const unsigned cond[] = {0, 1, 11, 13, 12, 10, 3, 9, 8, 2};
     const AirValue *rhs = &l->f->v[cmp->b];
-    if (rhs->op != AIR_IMM || !arm_cmp_imm_flags(l->s, lhs, rhs->imm))
+    if (rhs->op != AIR_IMM || !risc_a64_cmp_imm(rhs->imm) ||
+        !arm_cmp_imm_flags(l->s, lhs, rhs->imm))
       risc_word(l->s, arm_r(0xeb000000, 31, lhs,
                             risc_operand(l, cmp->b, l->t1)));
     risc_word(l->s, 0x9a800000 | (fv << 16) | (cond[cc] << 12) |
@@ -1772,12 +1832,11 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     break;
   }
   case AIR_ATOMIC_RMW: {
-    static const AirOp ops[] = {AIR_ADD, AIR_SUB, AIR_AND, AIR_OR, AIR_XOR};
-    unsigned width = v->aux & 15;
-    unsigned op = ((unsigned)v->aux >> 4) & 15;
-    if (op >= sizeof ops / sizeof *ops) return 0;
-    risc_rmw(l, ops[op], width);
-    if (width < 8) risc_ext(s, x, x, width, v->aux & 256);
+    AirRmw rmw = air_rmw_decode(v->aux);
+    AirOp op = air_rmw_binary_op(rmw.op);
+    if (op == AIR_NOP) return 0;
+    risc_rmw(l, op, rmw.bytes);
+    if (rmw.bytes < 8) risc_ext(s, x, x, rmw.bytes, rmw.signed_old);
     break;
   }
   case AIR_ATOMIC_CAS: risc_cas(l,(unsigned)v->aux); break;
@@ -1846,6 +1905,50 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     if (v->op != AIR_MEMCMP_SMALL) return 1;
     risc_icmp(s, x, w, risc_zero(s), AIR_CC_NE);
     break;
+  case AIR_MEMCHR: {
+    /* Byte-at-a-time first-match scan: x advances, z counts down, w is the
+       loaded byte and then the result. Every jump is patched in place. */
+    unsigned rel = s->rv ? 2u : 1u;
+    unsigned top = s->len;
+    risc_skip(s, z, 1, rel);
+    unsigned j_nf = s->len; risc_relative(s, x, 1);
+    risc_mem(s, 1, w, x, 0, 1, 0, 0, l->tmp);
+    risc_skip_cmp(s, w, y, AIR_CC_EQ, rel);
+    unsigned j_found = s->len; risc_relative(s, x, 1);
+    risc_bin_imm(s, AIR_ADD, x, x, 1, w);
+    risc_bin_imm(s, AIR_SUB, z, z, 1, w);
+    unsigned j_top = s->len; risc_relative(s, x, 1);
+    unsigned found = s->len;
+    risc_mov(s, w, x);
+    unsigned j_done = s->len; risc_relative(s, x, 1);
+    unsigned notfound = s->len;
+    risc_imm(s, w, 0);
+    unsigned done = s->len;
+    risc_mov(s, x, w);
+    if (s->failed ||
+        !risc_patch_relative(s->bytes + j_nf, s->rv, (int64_t)notfound - j_nf) ||
+        !risc_patch_relative(s->bytes + j_found, s->rv, (int64_t)found - j_found) ||
+        !risc_patch_relative(s->bytes + j_top, s->rv, (int64_t)top - j_top) ||
+        !risc_patch_relative(s->bytes + j_done, s->rv, (int64_t)done - j_done))
+      return 0;
+    break;
+  }
+  case AIR_STRLEN: {
+    /* x = start. Scan bytes until NUL (w keeps the start), then x = length. */
+    unsigned rel = s->rv ? 2u : 1u;
+    risc_mov(s, w, x);
+    unsigned top = s->len;
+    risc_mem(s, 1, y, x, 0, 1, 0, 0, l->tmp);
+    risc_skip(s, y, 0, rel + 1);
+    risc_bin_imm(s, AIR_ADD, x, x, 1, y);
+    unsigned j_back = s->len;
+    risc_relative(s, z, 1);
+    if (s->failed ||
+        !risc_patch_relative(s->bytes + j_back, s->rv, (int64_t)top - j_back))
+      return 0;
+    risc_bin(s, AIR_SUB, x, x, w);
+    break;
+  }
   case AIR_CALL:
     if (!risc_call(l, v)) return 0;
     if (l->f->calls[v->aux].ret_f64) risc_fp_width(s, AIR_BITCAST_F2I, x, l->fp_ret, 0, v->type==AIR_F32);
@@ -1968,11 +2071,14 @@ static int risc_switch_compact(RiscLayout *l, AirSwitchKind kind,
     }
     risc_imm(s, l->t1, p->mask);
     risc_bin(s, AIR_SHR, l->t1, l->t1, l->t2);
-    if (s->rv)
+    if (s->rv) {
       risc_word(s, rv_i(0x7013, l->t1, l->t1, 1)); /* andi */
-    else
-      risc_word(s, 0x92400000 | l->t1 << 5 | l->t1); /* and #1 */
-    risc_skip(s, l->t1, 0, s->rv ? 2 : 1);
+      risc_skip(s, l->t1, 0, 2);
+    } else {
+      /* Only bit zero of the shifted case mask determines membership.
+       * Keep the same range guard and full-reach jump to the hit body. */
+      arm_skip_bit(s, l->t1, 0, 0);
+    }
     if (!risc_switch_jump(l, r->target, offs)) return 0;
   } else if (!p->guarded) {
     dft = r->target;
@@ -2014,7 +2120,7 @@ static int risc_emit_switch(RiscLayout *l, const AirBlock *b, const unsigned *of
     risc_mem(s, 1, l->t0, l->t0, 0, 4, 0, 1, l->tmp);
   } else {
     /* ldrsw Xt, [Xn, Xm, lsl #2] */
-    risc_word(s, arm_r(0xb8a07800, l->t0, l->t1, l->t0));
+    risc_word(s, arm_reg_offset(0xb8a00800, l->t0, l->t1, l->t0, 3, 1));
   }
   risc_bin(s, AIR_ADD, l->t0, l->t1, l->t0);
   risc_indirect(s, l->t0, 0);
@@ -2059,10 +2165,8 @@ static void arm_emit_masked_branch(RiscLayout *l, const AirBlock *b) {
   AirMaskedBranch p = air_selected_masked_branch(l->f, b);
   unsigned lhs = risc_operand(l, p.a, l->t0);
   uint32_t enc;
-  if (p.literal && p.mask && !(p.mask & (p.mask - 1))) {
-    unsigned bit = risc_ctz64(p.mask);
-    risc_word(s, (p.equal ? 0x37000000u : 0x36000000u) |
-        ((bit & 32u) << 26) | ((bit & 31u) << 19) | (2u << 5) | lhs);
+  if (p.literal && risc_a64_test_bit(p.mask)) {
+    arm_skip_bit(s, lhs, risc_ctz64(p.mask), p.equal);
     return;
   }
   if (p.literal && arm_encode_bitmask(p.mask, &enc)) {
@@ -2146,7 +2250,7 @@ static int risc_emit_blocks(RiscLayout *l, int frameless, int keep_value_offsets
       } else if (a->spill[b->result] == AIR_CMP_JNZ_FUSED) {
         const AirValue *cv = &f->v[b->result];
         const AirValue *left = &f->v[cv->a], *right = &f->v[cv->b];
-        if (!s->rv && left->op == AIR_IMM && right->op != AIR_IMM && arm_imm12_ok(left->imm)) {
+        if (!s->rv && left->op == AIR_IMM && right->op != AIR_IMM && risc_a64_cmp_imm(left->imm)) {
           unsigned rb = risc_operand(l, cv->b, l->t1);
           if (!arm_skip_cmp_imm(s, rb, left->imm, risc_swap_cc((AirCc)cv->aux), skip_n))
             risc_skip_cmp(s, risc_operand(l, cv->a, l->t0), rb, (AirCc)cv->aux, skip_n);
@@ -2198,6 +2302,15 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
   RiscLayout l = {.s=s, .f=f, .a=a, .off=off};
   s->failed = 0;
   s->len = 0;
+  /* Covers both the public compiler and the trusted layout/tier callers.
+   * Neither can hand unknown metadata to an emitter that masks aux bits. */
+  for (unsigned i = 0; i < f->nv; ++i) {
+    if (!air_native_mem_mode_valid(f, i)) {
+      *reason = "invalid AIR memory mode";
+      s->rejected_line = (unsigned)f->v[i].line;
+      return 0;
+    }
+  }
   if (s->rv) {
     l.sp = 2; l.fp = 8; l.link = 1;
     l.t0 = 28; l.t1 = 29; l.t2 = 30; l.t3 = 31; l.tmp = 7;

@@ -3,6 +3,7 @@
 #include "cir_full_lto.h"
 #include "cir_full_artifact.h"
 #include "lto_backend_options.h"
+#include "static_image.h"
 #include "../debug_flags.h"
 #include "../lto_protocol.h"
 #include <stdlib.h>
@@ -10,6 +11,26 @@
 #include <unistd.h>
 
 extern void fe_diagnostics(bool quiet,bool werror);
+
+#include "cir_private_copy.inc"
+#include "bit_intrinsics.h"
+#include "cir_popcount_loop.inc"
+#include "../../../include/air/abi_profile.h"
+#include "../../../src/abi_profile.c"
+
+static AirAbiArch fe_target_to_abi_arch(FeTarget t) {
+  switch (t) {
+    case FE_TARGET_AARCH64: return AIR_ARCH_AARCH64;
+    case FE_TARGET_RV64: return AIR_ARCH_RV64;
+    case FE_TARGET_S390X: return AIR_ARCH_S390X;
+    case FE_TARGET_E2K: return AIR_ARCH_E2K;
+    case FE_TARGET_AIRBC: return AIR_ARCH_AIRBC;
+    case FE_TARGET_WASM32: return AIR_ARCH_WASM32;
+    case FE_TARGET_WASM64: return AIR_ARCH_WASM64;
+    case FE_TARGET_X86_64:
+    default: return AIR_ARCH_X86_64;
+  }
+}
 
 static const char *argument(int argc,char **argv,int *i) {
   if (*i+1 == argc) fe_error((SrcLoc){0},"%s needs an argument",argv[*i]);
@@ -82,26 +103,38 @@ static void read_full_artifact(const char *path,CirFullArtifact *artifact,CirOpt
     fe_error((SrcLoc){0},"artifact lacks Full LTO lowering metadata: %s",path);
 }
 
+#ifdef AIRC23_FE_EMBEDDED_MAIN
+int airc23_fe_main(int argc,char **argv) {
+#else
 int main(int argc,char **argv) {
+#endif
   FeOptions o={.c23=true,.gnu=true,.hosted=true};
   const char *in=NULL,*out="-",*depout=NULL,*target=NULL,*ignored_debug=NULL;
-  const char *lto_own=NULL;
+  const char *lto_own=NULL,*airbc_entry=NULL;
   Strs lto_peers={0}, full_units={0};
   bool full_executable=false,full_object_input=false,thin_object_input=false;
   const char *full_save=NULL;
-  bool lto_export=false,thin_export=false,emit_llvm_ir=false;
+  bool lto_export=false,thin_export=false,emit_llvm_ir=false,emit_air_bc=false;
   bool end=false,preprocess=false,syntax=false,dep=false,dep_only=false,no_system=false,phony=false;
-  bool standard_dirs=true,is_signed_char=true,asm_source_lines=false,no_line_markers=false;
+  bool standard_dirs=true,asm_source_lines=false,no_line_markers=false;
+  int signed_char_opt=0;
+  bool explicit_long_double=false,explicit_x64_isa=false,explicit_mabi=false;
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
+  bool private_copy_loop=false;
+  int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
   int inline_small=-1;
-  bool debug=false,dump_cir=false, kernel=false, pic=true, pie=false, conserve_stack=false, unroll_loops=false, peel_loops=false, trace_tails=false;
+  bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, unroll_loops=false, peel_loops=false, trace_tails=false;
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0;
   bool schedule_set=false;
   bool kernel_stack8=false,no_red_zone=false,prune_orphan_statics=false;
   CirOptions cir_options={0};
+#if defined(AIR_ENABLE_REFLECTION)
+  const char *reflect_output=NULL;
+#endif
   const char *standard="202311L";
   fe_strpush(&o.defines,"__AIRCC__=1");
+  fe_strpush(&o.defines,"_AIRCC=1");
   for (int i=1;i<argc;++i) {
     const char *a=argv[i];
     if (end || a[0]!='-' || !a[1]) {
@@ -109,8 +142,19 @@ int main(int argc,char **argv) {
       in=a; continue;
     }
     if (!strcmp(a,"--")) { end=true; continue; }
-    if (pref(a,"-std=")) {
+    if (!strcmp(a,"--jit")) {
+      o.jit=true;
+    } else if (pref(a,"-std=")) {
       const char *s=a+5;
+      if (!strcmp(s,"holyc")) {
+        o.holyc=true;
+        o.gnu=true;
+        o.c23=true;
+        o.c2y=false;
+        standard="202311L";
+        fe_strpush(&o.defines,"__HOLYC__=1");
+        continue;
+      }
       if (!strcmp(s,"iso9899:2024")) s="c23";
       if (!strcmp(s,"iso9899:1999")) s="c99";
       o.gnu=pref(s,"gnu"); s+=o.gnu?3:(*s=='c'?1:0);
@@ -152,19 +196,25 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-funsigned-bitfields") || !strcmp(a,"-fno-signed-bitfields")) o.unsigned_bitfields=true;
     else if (!strcmp(a,"-fsigned-bitfields") || !strcmp(a,"-fno-unsigned-bitfields")) o.unsigned_bitfields=false;
     else if (pref(a,"-mabi=")) {
-      if (!strcmp(a+6,"sysv")) o.x64_default_ms_abi=false;
-      else if (!strcmp(a+6,"ms")) o.x64_default_ms_abi=true;
-      else fe_error((SrcLoc){0},"-mabi= expects sysv or ms");
+      o.abi_spec=a+6;
+      explicit_mabi=true;
+    }
+    else if (pref(a,"-mtls-model=")) {
+      AirTlsModel tm;
+      if (air_tls_model_parse(a+12,&tm)!=0)
+        fe_error((SrcLoc){0},"invalid -mtls-model=: %s",a+12);
+      o.tls_model_spec=a+12;
     }
     else if(!strcmp(a,"-mbmi")||!strcmp(a,"-mno-bmi")||!strcmp(a,"-mbmi2")||!strcmp(a,"-mno-bmi2")){
       unsigned char bit=a[strlen(a)-1]=='2'?FE_X64_BMI2:FE_X64_BMI;
       if(!strncmp(a,"-mno-",5))o.x64_isa&=(unsigned char)~bit;
       else o.x64_isa|=bit;
+      explicit_x64_isa=true;
     }
     else if (!strcmp(a,"-mno-sse") || !strcmp(a,"-mno-sse2")) cir_options.no_sse=true;
     else if (!strcmp(a,"-mno-80387") || !strcmp(a,"-mno-fp-ret-in-387")) cir_options.no_x87=true;
-    else if (!strcmp(a,"-mlong-double-64")) o.long_double_64=true;
-    else if (!strcmp(a,"-mlong-double-80")) o.long_double_64=false;
+    else if (!strcmp(a,"-mlong-double-64")) { o.long_double_64=true; explicit_long_double=true; }
+    else if (!strcmp(a,"-mlong-double-80")) { o.long_double_64=false; explicit_long_double=true; }
     else if(!strcmp(a,"-mgeneral-regs-only")) cir_options.no_sse=cir_options.no_x87=true;
     else if(!strcmp(a,"-mskip-rax-setup"))cir_options.skip_rax_setup=true;
     else if(!strcmp(a,"-mno-skip-rax-setup"))cir_options.skip_rax_setup=false;
@@ -206,6 +256,10 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-fpeel-loops"))peel_loops=true;
     else if(!strcmp(a,"-fno-peel-loops"))peel_loops=false;
     else if(!strcmp(a,"--optimize-switches"))optimize_switches=true;
+    else if(!strcmp(a,"--air-c-private-copy-loop")||!strcmp(a,"--no-air-c-private-copy-loop"))
+      private_copy_loop=!strcmp(a,"--air-c-private-copy-loop");
+    else if(!strcmp(a,"--air-loop-idioms")) loop_idioms=1;
+    else if(!strcmp(a,"--no-air-loop-idioms")) loop_idioms=0;
     else if(!strcmp(a,"--forward-local-stores"))cir_options.forward_local_stores=true;
     else if(!strcmp(a,"--prefer-c-fallthrough"))cir_options.prefer_c_fallthrough=true;
     else if(!strcmp(a,"--air-c-mem2reg"))cir_options.scalar_mem2reg=true;
@@ -250,9 +304,30 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-finline-small-functions")) inline_small=1;
     else if (!strcmp(a,"-fno-inline-small-functions")||!strcmp(a,"-fno-inline")) inline_small=0;
     else if (!strcmp(a,"--prune-orphan-statics")) prune_orphan_statics=true;
-    else if (!strcmp(a,"--emit-cir")) dump_cir=true;
+    else if (pref(a,"--air-reflection-output=")) {
+#if defined(AIR_ENABLE_REFLECTION)
+      const char *path=a+sizeof("--air-reflection-output=")-1;
+      if(reflect_output||!*path||!strcmp(path,"-"))
+        fe_error((SrcLoc){0},"invalid AIR reflection output path");
+      reflect_output=path;
+#else
+      fe_error((SrcLoc){0},"AIR reflection requires a build with AIR_ENABLE_REFLECTION=ON");
+#endif
+    }
+    else if (!strcmp(a,"--emit-cir")) { dump_cir=true; emit_air_obj=false; }
     else if (!strcmp(a,"--emit-llvm-ir")) emit_llvm_ir=true;
-    else if (!strcmp(a,"--emit-air-asm")) dump_cir=false;
+    else if (!strcmp(a,"--emit-air-bc")) emit_air_bc=true;
+    else if (pref(a,"--airbc-entry=")) {
+      const char *name=a+sizeof("--airbc-entry=")-1;
+      if(airbc_entry||!*name)fe_error((SrcLoc){0},"--airbc-entry expects one nonempty function name");
+      airbc_entry=name;
+    }
+    else if (!strcmp(a,"--emit-air-asm")) { dump_cir=false; emit_air_obj=false; }
+    else if (!strcmp(a,"--emit-air-obj")) { dump_cir=false; emit_air_obj=true; }
+    else if (!strcmp(a,"--emit-air-asm")) { dump_cir=false; emit_air_obj=false; emit_wasm=false; }
+    else if (!strcmp(a,"--emit-air-obj")) { dump_cir=false; emit_air_obj=true; emit_wasm=false; }
+    else if (!strcmp(a,"--emit-wasm-module")) { dump_cir=false; emit_air_obj=false; emit_wasm=true; cir_options.wasm_object=false; }
+    else if (!strcmp(a,"--emit-wasm-object")) { dump_cir=false; emit_air_obj=false; emit_wasm=true; cir_options.wasm_object=true; }
     else if (!strcmp(a,"--air-full-executable")) full_executable=true;
     else if (!strcmp(a,"--air-full-object-input")) full_object_input=true;
     else if (!strcmp(a,"--air-thin-object-input")) thin_object_input=true;
@@ -301,6 +376,44 @@ int main(int argc,char **argv) {
     else if (!strcmp(a,"-nostdinc")) standard_dirs=false;
     else if (!strcmp(a,"-ffreestanding")) o.hosted=false;
     else if (!strcmp(a,"-fhosted")) o.hosted=true;
+    else if (pref(a,"--target=") || !strcmp(a,"-target")) {
+      const char *triple=pref(a,"--target=")?a+9:argument(argc,argv,&i);
+      if (!strcmp(triple,"x86_64-unknown-linux-gnu") || !strcmp(triple,"x86_64-linux-gnu") || !strcmp(triple,"x86_64")) {
+        o.target=FE_TARGET_X86_64;
+        cir_options.target=CIR_TARGET_X86_64;
+      } else if (!strcmp(triple,"aarch64-linux-gnu") || !strcmp(triple,"aarch64-unknown-linux-gnu") ||
+                 !strcmp(triple,"aarch64-none-elf") || !strcmp(triple,"aarch64")) {
+        o.target=FE_TARGET_AARCH64;
+        cir_options.target=CIR_TARGET_AARCH64;
+      } else if (!strcmp(triple,"riscv64-linux-gnu") || !strcmp(triple,"riscv64-unknown-linux-gnu") ||
+                 !strcmp(triple,"riscv64-none-elf") || !strcmp(triple,"riscv64")) {
+        o.target=FE_TARGET_RV64;
+        cir_options.target=CIR_TARGET_RV64;
+      } else if (!strcmp(triple,"s390x-linux-gnu") || !strcmp(triple,"s390x-unknown-linux-gnu") ||
+                 !strcmp(triple,"s390x")) {
+        o.target=FE_TARGET_S390X;
+        cir_options.target=CIR_TARGET_S390X;
+      } else if (!strcmp(triple,"e2k-linux-gnu") || !strcmp(triple,"e2k-unknown-linux-gnu") ||
+                 !strcmp(triple,"e2k")) {
+        o.target=FE_TARGET_E2K;
+        cir_options.target=CIR_TARGET_E2K;
+      } else if (!strcmp(triple,"airbc") || !strcmp(triple,"airbc-none")) {
+        o.target=FE_TARGET_AIRBC;
+      } else if (!strcmp(triple,"wasm32-wasi") || !strcmp(triple,"wasm32-unknown-wasi") ||
+                 !strcmp(triple,"wasm32")) {
+        o.target=FE_TARGET_WASM32;
+        cir_options.target=CIR_TARGET_WASM32;
+      } else if (!strcmp(triple,"wasm64-wasi") || !strcmp(triple,"wasm64-unknown-wasi") ||
+                 !strcmp(triple,"wasm64")) {
+        o.target=FE_TARGET_WASM64;
+        cir_options.target=CIR_TARGET_WASM64;
+      } else {
+        fe_error((SrcLoc){0},"unsupported target triple: %s (supported: x86_64-unknown-linux-gnu, aarch64-linux-gnu, riscv64-linux-gnu, s390x-linux-gnu, e2k-linux-gnu, airbc, wasm32-wasi, wasm64-wasi)",triple);
+      }
+    }
+    else if (pref(a,"--sysroot=") || !strcmp(a,"--sysroot")) {
+      o.sysroot=pref(a,"--sysroot=")?a+10:argument(argc,argv,&i);
+    }
     else if (!strcmp(a,"--embed-dir") || !strcmp(a,"--embed-directory"))
       fe_strpush(&o.embed_dirs,argument(argc,argv,&i));
     else if (pref(a,"--embed-dir=") || pref(a,"--embed-directory="))
@@ -400,8 +513,8 @@ int main(int argc,char **argv) {
        does not use a fast-math mode that assumes signaling NaNs impossible. */
     else if (!strcmp(a,"-fsignaling-nans")) signaling_nans=true;
     else if (!strcmp(a,"-fno-signaling-nans")) signaling_nans=false;
-    else if (!strcmp(a,"-fsigned-char")) is_signed_char=true;
-    else if (!strcmp(a,"-funsigned-char")) is_signed_char=false;
+    else if (!strcmp(a,"-fsigned-char")) signed_char_opt=1;
+    else if (!strcmp(a,"-funsigned-char")) signed_char_opt=-1;
     else if (!strcmp(a,"-P")) no_line_markers=true;
     else if (pref(a,"-I")) fe_strpush(&o.include_dirs,a[2]?a+2:argument(argc,argv,&i));
     else if (pref(a,"-D") || pref(a,"-U")) {
@@ -445,6 +558,14 @@ int main(int argc,char **argv) {
   }
   fe_strpush(&o.defines,kernel?"__code_model_kernel__=1":"__code_model_small__=1");
   if (!in) fe_error((SrcLoc){0},"missing input translation unit");
+  if (o.abi_spec && !*o.abi_spec) fe_error((SrcLoc){0},"empty -mabi= value");
+  if(emit_air_bc&&(o.target!=FE_TARGET_AIRBC||o.hosted||o.holyc||o.jit||
+     o.assembler_cpp||preprocess||syntax||dep||dump_cir||emit_llvm_ir||emit_air_obj||
+     lto_export||lto_own||full_executable||full_save||full_object_input||thin_object_input))
+    fe_error((SrcLoc){0},"--emit-air-bc requires freestanding AIRBC C output");
+  if(airbc_entry&&!emit_air_bc)fe_error((SrcLoc){0},"--airbc-entry requires AIRBC compilation");
+  if(o.target==FE_TARGET_AIRBC&&!emit_air_bc&&!preprocess&&!syntax&&!dep_only&&!dump_cir)
+    fe_error((SrcLoc){0},"AIRBC C code generation requires --emit-air-bc");
   if (o.keep_comments && !preprocess) fe_error((SrcLoc){0},"-C requires -E");
   if (o.dump_macros && !preprocess) fe_error((SrcLoc){0},"-dM requires -E");
   fe_diagnostics(o.quiet,o.werror);
@@ -453,6 +574,7 @@ int main(int argc,char **argv) {
     snprintf(v,sizeof v,"__STDC_VERSION__=%s",standard);
     fe_strpush(&o.defines,fe_copy(v,strlen(v)));
   }
+  bool is_signed_char = signed_char_opt ? (signed_char_opt > 0) : (o.target == FE_TARGET_X86_64);
   o.plain_char_unsigned = !is_signed_char;
   if (!is_signed_char) fe_strpush(&o.defines,"__CHAR_UNSIGNED__=1");
   if (signaling_nans && !o.assembler_cpp) fe_strpush(&o.defines,"__SUPPORT_SNAN__=1");
@@ -464,15 +586,107 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"-mlong-double-64 is only supported for the x86-64 ELF target");
   if(o.assembler_tune_i386&&!o.assembler_i386)
     fe_error((SrcLoc){0},"i386 tune requires the assembler i386 target profile");
+  AirAbiProfile active_abi;
+  char abi_err[128]={0};
+  if (explicit_mabi && !*o.abi_spec) fe_error((SrcLoc){0},"empty -mabi= value");
+  if (air_abi_profile_parse(o.abi_spec, fe_target_to_abi_arch(o.target), o.holyc?1:0,
+                            &active_abi, abi_err, sizeof(abi_err)) != 0) {
+    fe_error((SrcLoc){0},"invalid -mabi=: %s",abi_err[0]?abi_err:o.abi_spec);
+  }
+  if (explicit_mabi && o.target == FE_TARGET_X86_64 &&
+      active_abi.preset != AIR_ABI_SYSV && active_abi.preset != AIR_ABI_MS)
+    fe_error((SrcLoc){0},"-mabi= expects sysv or ms for x86-64 C");
+  o.x64_default_ms_abi=active_abi.preset==AIR_ABI_MS;
+  if (o.tls_model_spec && air_tls_model_parse(o.tls_model_spec,&active_abi.tls_model)!=0) {
+    fe_error((SrcLoc){0},"invalid -mtls-model=: %s",o.tls_model_spec);
+  }
+  air_abi_push_profile(&active_abi);
+  /* One data model drives pointer types, long and the predefines: wasm32 is
+     ILP32, every other target is LP64. */
+  o.pointer_bits = o.target == FE_TARGET_WASM32 ? 32 : 64;
+  fe_set_pointer_width(o.pointer_bits);
+  if (o.target != FE_TARGET_X86_64) {
+    const char *tname =
+      o.target == FE_TARGET_RV64 ? "RV64" :
+      o.target == FE_TARGET_S390X ? "s390x" :
+      o.target == FE_TARGET_E2K ? "E2K" :
+      o.target == FE_TARGET_AIRBC ? "AIRBC" :
+      o.target == FE_TARGET_WASM32 ? "wasm32" :
+      o.target == FE_TARGET_WASM64 ? "wasm64" : "AArch64";
+    if (debug)
+      fe_error((SrcLoc){0},"DWARF debug emission (-g) is not yet supported for %s",tname);
+    if (emit_llvm_ir)
+      fe_error((SrcLoc){0},"-emit-llvm is not supported for %s",tname);
+    if (emit_air_obj)
+      fe_error((SrcLoc){0},"--emit-air-obj (integrated assembler) is not supported for %s",tname);
+    if ((explicit_mabi && active_abi.arch != fe_target_to_abi_arch(o.target)) ||
+        o.x64_default_ms_abi || explicit_long_double || explicit_x64_isa ||
+        kernel || cir_options.async_unwind || o.assembler_i386 ||
+        cir_options.skip_rax_setup || kernel_stack8)
+      fe_error((SrcLoc){0},"x86-64-only ABI/ISA/unwind/code-model option is unsupported for %s",tname);
+    o.no_sse=true;
+    cir_options.no_sse=true;
+    cir_options.no_x87=true;
+    cir_options.shared_ssa=false;
+    cir_options.shared_licm=false;
+  }
   if (standard_dirs) {
     const char *bundled=getenv("AIRC23_INCLUDE");
     if (!o.assembler_i386&&bundled&&*bundled) fe_strpush(&o.system_dirs,bundled);
-    const char *target_headers=o.assembler_i386?"/usr/include/i386-linux-gnu":"/usr/include/x86_64-linux-gnu";
-    if(!access(target_headers,R_OK))fe_strpush(&o.system_dirs,target_headers);
-    fe_strpush(&o.system_dirs,"/usr/local/include");
-    fe_strpush(&o.system_dirs,"/usr/include");
+    if (o.target != FE_TARGET_X86_64) {
+      const char *triple =
+        o.target == FE_TARGET_RV64 ? "riscv64-linux-gnu" :
+        o.target == FE_TARGET_S390X ? "s390x-linux-gnu" :
+        o.target == FE_TARGET_E2K ? "e2k-linux-gnu" :
+        o.target == FE_TARGET_AIRBC ? "airbc" :
+        o.target == FE_TARGET_WASM32 ? "wasm32-wasi" :
+        o.target == FE_TARGET_WASM64 ? "wasm64-wasi" : "aarch64-linux-gnu";
+      bool found_hosted_headers = false;
+      if (o.sysroot && *o.sysroot) {
+        if (access(o.sysroot, R_OK) != 0)
+          fe_error((SrcLoc){0},"target sysroot does not exist: %s",o.sysroot);
+        size_t n=strlen(o.sysroot)+strlen(triple)+48;
+        const char *rels[3]={"/usr/include/%s","/usr/include","/include"};
+        for (int ri=0;ri<3;++ri) {
+          char *dir=fe_alloc(n);
+          if (ri==0) snprintf(dir,n,"%s/usr/include/%s",o.sysroot,triple);
+          else snprintf(dir,n,"%s%s",o.sysroot,rels[ri]);
+          if (!access(dir,R_OK)) {
+            fe_strpush(&o.system_dirs,dir);
+            char *probe=fe_alloc(strlen(dir)+16);
+            snprintf(probe,strlen(dir)+16,"%s/stdio.h",dir);
+            if (!access(probe,R_OK)) found_hosted_headers=true;
+            free(probe);
+          }
+        }
+      } else {
+        const char *fmts[3]={"/usr/%s/usr/include","/usr/%s/include","/usr/include/%s"};
+        for (int ri=0;ri<3;++ri) {
+          char buf[160], probe[192];
+          snprintf(buf,sizeof buf,fmts[ri],triple);
+          if (!access(buf,R_OK)) {
+            fe_strpush(&o.system_dirs,fe_copy(buf,strlen(buf)));
+            snprintf(probe,sizeof probe,"%s/stdio.h",buf);
+            if (!access(probe,R_OK)) found_hosted_headers=true;
+          }
+        }
+      }
+      if (o.hosted && !found_hosted_headers)
+        fe_error((SrcLoc){0},"hosted %s compilation requires a target sysroot with C headers (--sysroot=<path> or /usr/%s), or pass -ffreestanding",triple,triple);
+    } else {
+      const char *target_headers=o.assembler_i386?"/usr/include/i386-linux-gnu":"/usr/include/x86_64-linux-gnu";
+      if(!access(target_headers,R_OK))fe_strpush(&o.system_dirs,target_headers);
+      fe_strpush(&o.system_dirs,"/usr/local/include");
+      fe_strpush(&o.system_dirs,"/usr/include");
+    }
   }
   bool lto=lto_export||lto_own;
+#if defined(__linux__) && defined(__x86_64__)
+  /* The reserved type spelling is the source opt-in. Neither serialized
+     LTO nor the LLVM emitter has a posit type/ABI contract. */
+  o.posit_types=o.c23&&o.target==FE_TARGET_X86_64&&!o.assembler_cpp&&!o.x64_default_ms_abi&&!emit_llvm_ir&&!lto&&
+    !full_executable&&!full_save&&!full_object_input&&!thin_object_input&&!kernel;
+#endif
   if((lto_export&&(lto_own||lto_peers.len))||(!lto_export&&!!lto_own!=!!lto_peers.len))
     fe_error((SrcLoc){0},"invalid AIR LTO summary mode");
   if(lto&&(opt_tier<2||inline_small==0||dep||preprocess||syntax||dump_cir||debug||kernel||
@@ -491,6 +705,19 @@ int main(int argc,char **argv) {
   if((full_object_input||full_save||thin_object_input)&&(cir_options.code_model!=CIR_PIC||
        cir_options.function_sections||cir_options.data_sections))
     fe_error((SrcLoc){0},"AIR Full LTO object transport requires default PIC and section policy");
+  if(private_copy_loop&&(opt_tier<2||debug||kernel||emit_llvm_ir||lto||full_executable||
+                         full_save||full_object_input||thin_object_input))
+    fe_error((SrcLoc){0},"--air-c-private-copy-loop requires optimized native source CIR without debug or LTO");
+  {
+    /* The experimental branch enables loop idioms by default, but only in a
+       mode that can carry the AirFunction option. An explicit request in an
+       unsupported mode is an error; the implicit default quietly disables. */
+    bool eligible=!(opt_tier<1||debug||kernel||emit_llvm_ir||lto||full_executable||
+                    full_save||full_object_input||thin_object_input);
+    if(loop_idioms>0&&!eligible)
+      fe_error((SrcLoc){0},"--air-loop-idioms requires native source AIR without debug or LTO");
+    cir_options.loop_idioms=loop_idioms!=0&&eligible;
+  }
   if(thin_object_input){
     CirFullArtifact unit={0};
     CirOptions compiled;
@@ -559,6 +786,16 @@ int main(int argc,char **argv) {
   o.reject_fp_env_pragmas=emit_llvm_ir;
   FeOptions unit_options=o;
   o.llvm_ir=emit_llvm_ir;
+#if defined(AIR_ENABLE_REFLECTION)
+  if(reflect_output) {
+    if(o.target!=FE_TARGET_X86_64||o.holyc||o.jit||o.assembler_cpp||kernel||
+       dep||preprocess||syntax||dump_cir||emit_llvm_ir||lto||full_executable||
+       full_save||full_object_input||thin_object_input||
+       !strcmp(reflect_output,in)||!strcmp(reflect_output,out))
+      fe_error((SrcLoc){0},"AIR reflection needs one native x86-64 C compilation with distinct outputs");
+    fe_reflect_start();
+  }
+#endif
   Tokens t=fe_pp(in,fe_read(in),&o);
   if (dep) {
     FILE *f=fe_open_output(depout ? depout : dep_only ? out : "-");
@@ -591,11 +828,13 @@ int main(int argc,char **argv) {
   if (fe_semantic_failed()) return 1;
   if (syntax) return 0;
   if(debug)cir_options.debug_input=in;
+  fe_static_set_big_endian(o.target==FE_TARGET_S390X);
   CirModule module={.prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=unroll_loops&&!kernel&&!cir_options.async_unwind,.peel_loops=peel_loops,.trace_tails=trace_tails};
   module.lto=lto||full_executable||full_save;
   /* Native C emission is x86-64. Assembler preprocessing profiles have
      already returned. Do not infer this from overridable source macros. */
-  if(opt_tier>=2&&!kernel&&!debug)module.constant_byte_order=CIR_BYTES_LITTLE;
+  if(opt_tier>=2&&!kernel&&!debug)
+    module.constant_byte_order=o.target==FE_TARGET_S390X?CIR_BYTES_BIG:CIR_BYTES_LITTLE;
   CirModule initial=module;
   if(emit_llvm_ir) {
     module.llvm_source_name=o.diagnostic_main_file?o.diagnostic_main_file:in;
@@ -614,6 +853,31 @@ int main(int argc,char **argv) {
     }
   }
   fe_lower_cir(&module,program);
+  if(opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir&&!module.lto&&!emit_air_bc&&
+     o.target!=FE_TARGET_WASM32&&o.target!=FE_TARGET_WASM64&&!module.file_asm.len){
+    bool changed=false;
+    for(size_t j=0;j<module.len;j++)changed|=cir_popcount_loop(module.fns[j]);
+    if(changed)cir_verify(&module);
+  }
+  if(opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir&&!module.lto)
+    cir_optimize_terminal_returns(&module);
+  /* cir_options.target is the native backend selector, and remains x86
+     for targets that use a separate frontend or serialized output path. */
+  bool native_byte_loops=opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir&&!module.lto&&
+                         o.target==FE_TARGET_X86_64;
+  if((private_copy_loop||native_byte_loops)&&!module.file_asm.len){
+    bool verified=false;
+    for(size_t j=0;j<module.len;j++){
+      CirFn *f=module.fns[j];
+      bool pair=native_byte_loops&&f->source_restrict_byte_pair&&f->len==5;
+      CirId fill=native_byte_loops?cir_fixed_byte_fill_head(f):0;
+      if(!private_copy_loop&&!pair&&!fill)continue;
+      if(!verified){cir_verify(&module);verified=true;}
+      if(private_copy_loop)(void)cir_private_copy_loop(f);
+      if(pair)(void)cir_restrict_byte_copy_loop(f);
+      if(fill)(void)cir_rewrite_fixed_byte_fill(f,fill);
+    }
+  }
   if(emit_llvm_ir){
     cir_verify(&module);
     FILE *f=fe_open_output(out);
@@ -663,5 +927,26 @@ int main(int argc,char **argv) {
     cir_verify(&module);
     FILE *f=fe_open_output(out); cir_dump(f,&module); finish(f); return 0;
   }
-  finish(cir_compile_air(&module,&cir_options,out));
+  if (emit_wasm) finish(cir_compile_wasm_module(&module,&cir_options,out));
+  else if (emit_air_bc) finish(cir_compile_airbc(&module,airbc_entry,out));
+  else if (emit_air_obj) finish(cir_compile_air_object(&module,&cir_options,in,out));
+  else finish(cir_compile_air(&module,&cir_options,out));
+#if defined(AIR_ENABLE_REFLECTION)
+  if(reflect_output) {
+    uint8_t *bytes=NULL;
+    size_t size=0;
+    if(!fe_reflect_encode_section(&bytes,&size))
+      fe_error((SrcLoc){0},"cannot serialize AIR reflection metadata");
+    FILE *f=fopen(reflect_output,"wbx");
+    if(!f) fe_error((SrcLoc){0},"cannot open AIR reflection output: %s",reflect_output);
+    bool wrote=fwrite(bytes,1,size,f)==size;
+    int closed=fclose(f);
+    free(bytes);
+    if(!wrote||closed) {
+      unlink(reflect_output);
+      fe_error((SrcLoc){0},"cannot write AIR reflection output: %s",reflect_output);
+    }
+  }
+#endif
+  return 0;
 }

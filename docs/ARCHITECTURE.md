@@ -133,7 +133,7 @@ If x86-64 is an out-of-order engine that forgives messy instruction streams in s
 | Target | Source | Signature Engineering Highlights |
 |---|---|---|
 | **x86-64** (SysV & Win64) | `x64_layout.h`, `x64_frame_promotion.h` | ABI-specific register pools, fused SIB addressing and mask tests, stable register homes across calls, SSE2 (and gated AVX2) 128-bit frame-loop vectorization. |
-| **AArch64** | `risc64_layout.h`, `src/risc.c` | Single-use scaled register offsets (`LSL`, `UXTW`, `SXTW`), `TST`/`TBZ`/`TBNZ` fused mask branches, NEON fixed-size bit ops, link-register leaf lowering. |
+| **AArch64** | `risc64_layout.h`, `src/risc.c` | Single-use scaled register offsets (`LSL`, `UXTW`, `SXTW`), `TST`/`TBZ`/`TBNZ` fused mask branches, `TBZ` bitset-switch membership, NEON fixed-size bit ops, link-register leaf lowering. |
 | **RV64GC** (`LP64D`) | `risc64_layout.h`, `src/risc.c` | Call-aware SSA allocator (`t0`/`t1`, `s10`/`s11`, borrowing unused `a6`/`a7` for pre-call live ranges), `AMO`/`LR-SC` atomics, large-TLS addressing, latency-preferring scheduler profile. |
 | **IBM Z (`s390x`)** | `s390x_layout.h`, `src/s390x.c` | Big-endian z10+ ELF ABI (`r2..r6` args, 160-byte save area, `a0:a1` TLS), 6-byte `larl`/`brcl`/`brasl` PC-relative relocations with `lay` odd-byte fixups, `iihf`/`iilf` 64-bit immediates, `csy` big-endian lane-shifted subword atomics. |
 | **WebAssembly (`wasm32`/`wasm64`)** | `src/wasm.c`, `wasm_loop_fill.inc` | V8 Liftoff/Turboshaft-guided codegen: native `AIR_SWITCH` inside `structured_loops()` (no outer `br_table` flattening), sound `< 1024`/frame `memarg.offset` folding on `memory64`, direct AOT `call`, fused `i32` cmp+branch, native `exnref` `try_table`, SIMD128 & shared-memory atomics. |
@@ -143,7 +143,7 @@ If x86-64 is an out-of-order engine that forgives messy instruction streams in s
 
 In high-energy physics, you never trust a magnet quench detector that was only tested on a whiteboard. You test the real hardware against every boundary condition until the interlock trips on purpose.
 
-AIR follows the exact same rule. Alongside unit tests (`ctest`) and cross-target QEMU suites (`qemu-aarch64`, `qemu-riscv64`, `qemu-s390x`), Aiwnios's formal verification harness (`tests/mc/mc_air_real.c` and `specs/AirInvariants.tla`) directly `#include`s the **real production `vendor/air/src/wasm.c`** under `clang -Wall -Wextra -Werror -fsanitize=address,undefined` and exhaustively checks:
+AIR follows the exact same rule. Alongside unit tests (`ctest`) and cross-target QEMU suites (`qemu-aarch64`, `qemu-riscv64`, `qemu-s390x`), Aiwnios's formal verification harness (`tests/mc/mc_air_real.c` and `specs/AirInvariants.tla`) directly `#include`s the **real production `compiler/src/wasm.c`** under `clang -Wall -Wextra -Werror -fsanitize=address,undefined` and exhaustively checks:
 
 - **2.62 million CFGs** (`N = 1..5` blocks, including empty forwarding blocks exercising `air_switch_case_body()`): verifies zero crossing loop intervals, zero side entries, exact `branch_depth()`, and constructive WebAssembly `block`/`loop` label-stack equivalence.
 - **33.66 million `(base, imm)` `memory64` pairs**: exhaustively proves that every displacement folded by `wasm_match_mem_offset()` is 64-bit wrap-free (and confirms the exact counterexample at `imm = 1025, base = UINT64_MAX` that justifies the `< 1024` guard-page bound).

@@ -11,7 +11,9 @@
  * Pure instruction encoding only: ABI lowering, register allocation, stack
  * layout, and relocation fixups live in x64_layout.h. */
 #pragma once
+#include "../small_fill.h"
 #include "../block_ir.h"
+#include "../atomic_rmw.h"
 
 typedef struct {
   uint8_t *bytes;
@@ -133,11 +135,15 @@ static inline void x64_mem_idx(X64Stream *s, unsigned reg, unsigned base, unsign
 }
 
 /* ---- GPR register-register & immediate operations ---- */
-static inline void x64_rr(X64Stream *s, unsigned opcode, unsigned dst, unsigned src) {
+static inline void x64_rr_width(X64Stream *s, unsigned opcode, unsigned dst,
+                                 unsigned src, int wide) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
-  x64_put(s, x64_rex(dst, src), 1);
+  x64_put_rex_opt(s, wide, dst, 0, src);
   x64_put(s, opcode, opcode > 255 ? 2 : 1);
   x64_put(s, x64_modrm(dst, src), 1);
+}
+static inline void x64_rr(X64Stream *s, unsigned opcode, unsigned dst, unsigned src) {
+  x64_rr_width(s, opcode, dst, src, 1);
 }
 static inline void x64_mov(X64Stream *s, unsigned dst, unsigned src) {
   if (dst != src) x64_rr(s, 0x8b, dst, src);
@@ -205,9 +211,10 @@ static inline void x64_neg(X64Stream *s, unsigned dst) {
   x64_put(s, 0xf7, 1);
   x64_put(s, 0xd8u | (dst & 7u), 1);
 }
-static inline void x64_imul_imm(X64Stream *s, unsigned dst, unsigned src, int32_t imm) {
+static inline void x64_imul_imm(X64Stream *s, unsigned dst, unsigned src, int32_t imm,
+                                 int wide) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
-  x64_put(s, x64_rex(dst, src), 1);
+  x64_put_rex_opt(s, wide, dst, 0, src);
   if (imm >= -128 && imm <= 127) {
     x64_put(s, 0x6b, 1);
     x64_put(s, x64_modrm(dst, src), 1);
@@ -365,6 +372,16 @@ static inline void x64_lea_disp(X64Stream *s, unsigned dst, unsigned base, int32
   x64_put(s, 0x8d, 1);
   x64_mem_disp(s, dst, base, disp);
 }
+/* LEA dst, [base + index]. The caller excludes index rsp/r12 (SIB no-index). */
+static inline void x64_lea_sum(X64Stream *s, unsigned dst, unsigned base, unsigned index) {
+  if (dst >= 16 || base >= 16 || index >= 16 || (index & 7u) == 4u) {
+    s->failed = 1;
+    return;
+  }
+  x64_put_rex_opt(s, 1, dst, index, base);
+  x64_put(s, 0x8d, 1);
+  x64_mem_idx(s, dst, base, index);
+}
 static inline unsigned x64_lea_rip(X64Stream *s, unsigned dst) {
   if (dst >= 16) { s->failed = 1; return 0; }
   x64_put(s, x64_rex(dst, 0), 1);
@@ -521,7 +538,14 @@ static inline unsigned x64_jcc_rel32(X64Stream *s, unsigned cc) {
 }
 static inline void x64_ud2(X64Stream *s) { x64_put(s, 0x0b0f, 2); }
 static inline void x64_ret(X64Stream *s) { x64_put(s, 0xc3, 1); }
+static inline void x64_ret_imm16(X64Stream *s, uint16_t bytes) {
+  x64_put(s, 0xc2, 1);
+  x64_put(s, bytes, 2);
+}
 static inline void x64_nop(X64Stream *s) { x64_put(s, 0x90, 1); }
+static inline void x64_pause(X64Stream *s) { x64_put(s, 0x90f3, 2); }
+static inline void x64_mfence(X64Stream *s) { x64_put(s, 0xf0ae0f, 3); }
+static inline void x64_endbr64(X64Stream *s) { x64_put(s, 0xfa1e0ff3, 4); }
 
 static inline void x64_jmp_mem(X64Stream *s, unsigned base, int32_t disp) {
   if (base >= 16) { s->failed = 1; return; }
@@ -700,13 +724,16 @@ static inline void x64_atomic_exchange(X64Stream *s,unsigned addr,unsigned src,i
   x64_mem_disp(s,src,addr,0);
 }
 
-/* Atomic RMW (0=ADD,1=SUB,2=AND,3=OR,4=XOR) of width 1/2/4/8.
- * Caller supplies scratch1, scratch2 distinct from addr/val (and rax if op>=2). */
+/* Atomic RMW of width 1/2/4/8. For the logical-op cmpxchg loop the
+ * caller supplies scratch1 and scratch2 distinct from addr and rax. */
 /* Locked memory-destination ALU operation; no register result or clobber. */
 static inline void x64_atomic_rmw_discard(X64Stream *s, unsigned addr,
-                                          unsigned val, unsigned op, int width) {
-  static const uint8_t bytes[] = {0x00, 0x28, 0x20, 0x08, 0x30};
-  if (addr >= 16 || val >= 16 || op >= sizeof bytes ||
+                                          unsigned val, AirRmwOp op, int width) {
+  static const uint8_t bytes[] = {
+    [AIR_RMW_ADD] = 0x00, [AIR_RMW_SUB] = 0x28, [AIR_RMW_AND] = 0x20,
+    [AIR_RMW_OR] = 0x08, [AIR_RMW_XOR] = 0x30,
+  };
+  if (addr >= 16 || val >= 16 || !air_rmw_op_valid(op) ||
       (width != 0 && width != 1 && width != 2 && width != 4 && width != 8)) {
     s->failed = 1;
     return;
@@ -723,16 +750,16 @@ static inline void x64_atomic_rmw_discard(X64Stream *s, unsigned addr,
 
 static inline void x64_atomic_rmw(X64Stream *s, unsigned dst, unsigned addr,
                                   unsigned val, unsigned scratch1, unsigned scratch2,
-                                  int op, int width) {
+                                  AirRmwOp op, int width) {
   if (dst >= 16 || addr >= 16 || val >= 16 || scratch1 >= 16 || scratch2 >= 16) {
     s->failed = 1;
     return;
   }
   if (width == 0) width = 8;
   int w = width == 8;
-  if (op <= 1) {
+  if (op <= AIR_RMW_SUB) {
     x64_mov(s, scratch1, val);
-    if (op == 1) {
+    if (op == AIR_RMW_SUB) {
       if (width == 2) x64_put(s, 0x66, 1);
       if (width == 1 && scratch1 >= 4 && scratch1 < 8) x64_put(s, 0x40, 1);
       else x64_put_rex_opt(s, w, 0, 0, scratch1);
@@ -748,8 +775,8 @@ static inline void x64_atomic_rmw(X64Stream *s, unsigned dst, unsigned addr,
     x64_mem_disp(s, scratch1, addr, 0);
     x64_mov(s, dst, scratch1);
   } else {
-    unsigned logic = width == 1 ? (op == 2 ? 0x20u : op == 3 ? 0x08u : 0x30u)
-                                : (op == 2 ? 0x21u : op == 3 ? 0x09u : 0x31u);
+    unsigned logic = (op == AIR_RMW_AND ? 0x20u : op == AIR_RMW_OR ? 0x08u : 0x30u)
+                   + (width != 1);
     if (addr == 0 || scratch1 == 0 || scratch2 == 0 || scratch1 == addr ||
         scratch2 == addr || scratch1 == scratch2) {
       s->failed = 1;
@@ -824,6 +851,12 @@ static inline void x64_copy_run(X64Stream *s, unsigned dst, unsigned src,
 
 static inline void x64_memcpy_small(X64Stream *s, unsigned dst, unsigned src,
                                     unsigned tmp, unsigned xmm, size_t size,int use_sse) {
+  /* A single chunk loads every source byte before its only store. Even
+   * overlapping and identical addresses need no direction check. */
+  if (size == 1 || size == 2 || size == 4 || size == 8 || (size == 16 && use_sse)) {
+    x64_copy_run(s, dst, src, tmp, xmm, size, 0,use_sse);
+    return;
+  }
   x64_cmp_rr(s, dst, src);
   unsigned jbe_site = x64_jcc_rel32(s, 0x6); /* jbe fwd */
   x64_copy_run(s, dst, src, tmp, xmm, size, 1,use_sse);
@@ -839,25 +872,32 @@ static inline void x64_memcpy_small(X64Stream *s, unsigned dst, unsigned src,
 
 static inline void x64_memset_small(X64Stream *s, unsigned dst, unsigned tmp,
                                     unsigned xmm, size_t size, unsigned byte,int use_sse) {
-  uint64_t magic = (uint64_t)(byte & 0xffu) * 0x0101010101010101ULL;
-  x64_imm(s, tmp, magic);
+  uint64_t magic = air_small_fill_word(byte);
   int32_t off = 0, rem = (int32_t)size;
-  if (use_sse && rem >= 16) {
-    x64_movq_i2f(s, xmm, tmp, 0);
-    /* punpcklqdq xmm, xmm -> 66 [rex] 0f 6c modrm */
-    x64_pd_op(s, 0x6c, xmm, xmm);
+  const int vectors = use_sse && rem >= 16;
+  /* Zero and all-ones vectors need no GPR broadcast. Only materialize
+   * the scalar word if no vector is emitted or a scalar tail uses it. */
+  const int uniform = !magic || magic == UINT64_MAX;
+  if (!vectors || !uniform || (rem & 15)) x64_imm(s, tmp, magic);
+  if (vectors) {
+    if (uniform) {
+      /* Comparing each dword with itself makes all 128 bits one. */
+      x64_pd_op(s, magic ? 0x76 : 0xef, xmm, xmm); /* pcmpeqd or pxor */
+    } else {
+      x64_movq_i2f(s, xmm, tmp, 0);
+      x64_pd_op(s, 0x6c, xmm, xmm); /* punpcklqdq xmm, xmm */
+    }
     while (rem >= 16) {
       x64_movdqu_ldst(s, xmm, dst, off, 1);
       off += 16;
       rem -= 16;
     }
   }
-  for (int w = 8; w >= 1; w >>= 1) {
-    while (rem >= w) {
-      x64_store_mem(s, dst, off, tmp, w);
-      off += w;
-      rem -= w;
-    }
+  while (rem > 0) {
+    int w = (int)air_small_fill_scalar_chunk((unsigned)rem);
+    x64_store_mem(s, dst, off, tmp, w);
+    off += w;
+    rem -= w;
   }
 }
 
@@ -882,6 +922,208 @@ static inline void x64_memcmp_avx2(X64Stream *s, unsigned out, unsigned lhs,
   x64_vex_ymm(s,2,1,acc,0,acc); x64_put(s,0x17,1); x64_put(s,x64_modrm(acc,acc),1); /* vptest */
   x64_setcc(s,5,out);
   x64_put(s,0x77f8c5,3); /* vzeroupper: only scalar XMM values can live across this op. */
+}
+
+/* Patch a rel32 site once its target is known. */
+static inline void x64_patch_jump(X64Stream *s, unsigned site, unsigned target) {
+  uint32_t delta = target - (site + 4);
+  if (!s->failed && site + 4 <= s->len) memcpy(s->bytes + site, &delta, 4);
+}
+
+/* TZCNT encoding; on CPUs without BMI1 the F3 prefix is ignored and BSF
+ * runs, which is exact for a nonzero input (both loops only use it on a
+ * nonzero mask). */
+static inline void x64_tzcnt64(X64Stream *s, unsigned dst, unsigned src) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  x64_put(s, 0xf3, 1);
+  x64_put(s, x64_rex(dst, src), 1);
+  x64_put(s, 0xbc0f, 2);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
+
+/* Bytes before the first NUL, page-safe and word-at-a-time after aligning.
+ * A=address (advances), S=start, W=word, T=temp, R1=0x0101.., R2=0x8080...
+ * All eight registers (including out) are distinct. The final length is in
+ * out; A is clobbered. */
+static inline void x64_strlen(X64Stream *s, unsigned out, unsigned A,
+                                   unsigned S, unsigned W, unsigned T,
+                                   unsigned R1, unsigned R2) {
+  x64_mov(s, S, A);
+  unsigned align = s->len;
+  x64_mov(s, T, A);
+  x64_alu_imm32(s, 4, T, 7);          /* and T, 7 */
+  unsigned to_words = x64_jcc_rel32(s, 0x4); /* jz words */
+  x64_load_mem(s, W, A, 0, 1, 0);
+  x64_test_rr(s, W, W);
+  unsigned to_done_probe = x64_jcc_rel32(s, 0x4);
+  x64_alu_imm32(s, 0, A, 1);
+  unsigned back_align = x64_jmp_rel32(s);
+  x64_patch_jump(s, back_align, align);
+
+  unsigned words = s->len;
+  x64_patch_jump(s, to_words, words);
+  x64_imm(s, R1, UINT64_C(0x0101010101010101));
+  x64_imm(s, R2, UINT64_C(0x8080808080808080));
+
+  unsigned setup_page = s->len;
+  x64_mov(s, T, A);
+  x64_alu_imm32(s, 4, T, 4095);
+  x64_alu_imm32(s, 7, T, 4088);       /* cmp T, 4088 */
+  unsigned to_page = x64_jcc_rel32(s, 0x7); /* ja page (unsigned above) */
+
+  x64_load_mem(s, W, A, 0, 8, 0);
+  x64_mov(s, T, W);
+  x64_rr(s, 0x2b, T, R1);             /* sub T, ones */
+  x64_not(s, W);
+  x64_rr(s, 0x23, T, W);              /* and T, ~x */
+  x64_rr(s, 0x23, T, R2);             /* and T, high */
+  unsigned no_zero = x64_jcc_rel32(s, 0x4); /* jz next */
+
+  x64_tzcnt64(s, T, T);
+  x64_shift_imm(s, 5, T, 3);          /* shr T, 3 */
+  x64_rr(s, 0x03, A, T);              /* add A, T */
+  unsigned to_done_word = x64_jmp_rel32(s);
+
+  unsigned next = s->len;
+  x64_patch_jump(s, no_zero, next);
+  x64_alu_imm32(s, 0, A, 8);
+  unsigned back_words = x64_jmp_rel32(s);
+  x64_patch_jump(s, back_words, setup_page);
+
+  unsigned page = s->len;
+  x64_patch_jump(s, to_page, page);
+  x64_load_mem(s, W, A, 0, 1, 0);
+  x64_test_rr(s, W, W);
+  unsigned to_done_page = x64_jcc_rel32(s, 0x4);
+  x64_alu_imm32(s, 0, A, 1);
+  x64_mov(s, T, A);
+  x64_alu_imm32(s, 4, T, 4095);
+  unsigned back_page = x64_jcc_rel32(s, 0x5); /* jnz page */
+  x64_patch_jump(s, back_page, page);
+  unsigned back_words2 = x64_jmp_rel32(s);
+  x64_patch_jump(s, back_words2, setup_page);
+
+  unsigned done = s->len;
+  x64_patch_jump(s, to_done_probe, done);
+  x64_patch_jump(s, to_done_word, done);
+  x64_patch_jump(s, to_done_page, done);
+  x64_rr(s, 0x2b, A, S);              /* sub A, S */
+  x64_mov(s, out, A);
+}
+
+/* First needle match or zero, page-safe and word-at-a-time after aligning.
+ * A=address (advances), C=count (advances down), N=needle (broadcast),
+ * W=word, T=temp, R1/R2 the haszero constants, out=result. The scan never
+ * reads past A+C: words require at least 8 remaining bytes. */
+static inline void x64_memchr(X64Stream *s, unsigned out, unsigned A,
+                                   unsigned C, unsigned N, unsigned W,
+                                   unsigned T, unsigned R1, unsigned R2) {
+  x64_zero(s, out);
+  x64_test_rr(s, C, C);
+  unsigned to_notfound0 = x64_jcc_rel32(s, 0x4);
+  x64_alu_imm32(s, 4, N, 0xff);
+  x64_mov(s, R1, N);                  /* needle byte for the byte paths */
+  x64_mov(s, T, N);
+  x64_shift_imm(s, 4, T, 8);
+  x64_rr(s, 0x09, T, N);              /* or N, T */
+  x64_mov(s, T, N);
+  x64_shift_imm(s, 4, T, 16);
+  x64_rr(s, 0x09, T, N);
+  x64_mov(s, T, N);
+  x64_shift_imm(s, 4, T, 32);
+  x64_rr(s, 0x09, T, N);
+
+  unsigned align = s->len;
+  x64_test_rr(s, C, C);
+  unsigned to_notfound_align = x64_jcc_rel32(s, 0x4);
+  x64_mov(s, T, A);
+  x64_alu_imm32(s, 4, T, 7);
+  unsigned to_words = x64_jcc_rel32(s, 0x4);
+  x64_load_mem(s, W, A, 0, 1, 0);
+  x64_rr(s, 0x33, W, N);
+  x64_alu_imm32(s, 4, W, 0xff);
+  unsigned to_found_b = x64_jcc_rel32(s, 0x4);
+  x64_alu_imm32(s, 0, A, 1);
+  x64_alu_imm32(s, 5, C, 1);
+  unsigned back_align = x64_jmp_rel32(s);
+  x64_patch_jump(s, back_align, align);
+
+  unsigned words = s->len;
+  x64_patch_jump(s, to_words, words);
+  x64_imm(s, R1, UINT64_C(0x0101010101010101));
+  x64_imm(s, R2, UINT64_C(0x8080808080808080));
+
+  unsigned setup = s->len;
+  x64_alu_imm32(s, 7, C, 8);          /* cmp C, 8 */
+  unsigned short_count = x64_jcc_rel32(s, 0x2); /* jb tail */
+  x64_mov(s, T, A);
+  x64_alu_imm32(s, 4, T, 4095);
+  x64_alu_imm32(s, 7, T, 4088);
+  unsigned to_page = x64_jcc_rel32(s, 0x7); /* ja page */
+
+  x64_load_mem(s, W, A, 0, 8, 0);
+  x64_rr(s, 0x33, W, N);              /* xor W, N */
+  x64_mov(s, T, W);
+  x64_rr(s, 0x2b, T, R1);
+  x64_not(s, W);
+  x64_rr(s, 0x23, T, W);
+  x64_rr(s, 0x23, T, R2);
+  unsigned no_match = x64_jcc_rel32(s, 0x4);
+
+  x64_tzcnt64(s, T, T);
+  x64_shift_imm(s, 5, T, 3);
+  x64_rr(s, 0x03, A, T);              /* add A, T */
+  x64_mov(s, out, A);
+  unsigned to_done_word = x64_jmp_rel32(s);
+
+  unsigned next = s->len;
+  x64_patch_jump(s, no_match, next);
+  x64_alu_imm32(s, 0, A, 8);
+  x64_alu_imm32(s, 5, C, 8);
+  unsigned back_setup = x64_jmp_rel32(s);
+  x64_patch_jump(s, back_setup, setup);
+
+  unsigned page = s->len;
+  x64_patch_jump(s, to_page, page);
+  x64_test_rr(s, C, C);
+  unsigned to_notfound_p = x64_jcc_rel32(s, 0x4);
+  x64_load_mem(s, W, A, 0, 1, 0);
+  x64_rr(s, 0x33, W, N);
+  x64_alu_imm32(s, 4, W, 0xff);
+  unsigned to_found_p = x64_jcc_rel32(s, 0x4);
+  x64_alu_imm32(s, 0, A, 1);
+  x64_alu_imm32(s, 5, C, 1);
+  x64_mov(s, T, A);
+  x64_alu_imm32(s, 4, T, 4095);
+  unsigned back_page = x64_jcc_rel32(s, 0x5); /* jnz page */
+  x64_patch_jump(s, back_page, page);
+  unsigned back_setup2 = x64_jmp_rel32(s);
+  x64_patch_jump(s, back_setup2, setup);
+
+  unsigned tail = s->len;
+  x64_patch_jump(s, short_count, tail);
+  x64_test_rr(s, C, C);
+  unsigned to_notfound_t = x64_jcc_rel32(s, 0x4);
+  x64_load_mem(s, W, A, 0, 1, 0);
+  x64_rr(s, 0x33, W, N);
+  x64_alu_imm32(s, 4, W, 0xff);
+  unsigned to_found_t = x64_jcc_rel32(s, 0x4);
+  x64_alu_imm32(s, 0, A, 1);
+  x64_alu_imm32(s, 5, C, 1);
+  unsigned back_tail = x64_jmp_rel32(s);
+  x64_patch_jump(s, back_tail, tail);
+
+  unsigned found = s->len;
+  x64_mov(s, out, A);
+  unsigned done = s->len;
+  x64_patch_jump(s, to_notfound0, done);
+  x64_patch_jump(s, to_notfound_align, done);
+  x64_patch_jump(s, to_notfound_p, done);
+  x64_patch_jump(s, to_notfound_t, done);
+  x64_patch_jump(s, to_found_b, found);
+  x64_patch_jump(s, to_found_p, found);
+  x64_patch_jump(s, to_found_t, found);
+  x64_patch_jump(s, to_done_word, done);
 }
 
 static inline void x64_memcmp_small(X64Stream *s, unsigned out, unsigned lhs,

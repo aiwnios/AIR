@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check that PAUSE is a real instruction and a compiler memory barrier."""
+import os
 from pathlib import Path
 import re
 import subprocess as sp
@@ -34,6 +35,17 @@ def main(air, gcc):
     with tempfile.TemporaryDirectory(prefix="air-c23-pause-") as temp:
         work = Path(temp)
         (work / "pause.c").write_text(SOURCE)
+        # -S doesn't need GNU as for the final object at all. Make any
+        # implicit GAS subprocess fail, including inline asm measurement.
+        reject_as = {**os.environ, "AIRCC_AS": "/bin/false"}
+        for opt in ("-O0", "-O2"):
+            sp.run([air, opt, "-fno-integrated-as", "-S", "pause.c", "-o", "pause.s"],
+                   cwd=work, env=reject_as, check=True)
+            assembly = (work / "pause.s").read_text()
+            assert "0xf3,0x90" in assembly, assembly
+        rejected = sp.run([air, "-S", "-emit-llvm", "pause.c", "-o", "pause.ll"],
+                          cwd=work, text=True, capture_output=True)
+        assert rejected.returncode and not (work / "pause.ll").exists(), rejected.stderr
         for cc in (air, gcc):
             for opt in ("-O0", "-O2"):
                 args = [cc, "-std=gnu11", opt, "-fno-builtin", "pause.c"]

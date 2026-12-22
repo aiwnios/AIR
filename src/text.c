@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 enum { MAX_LABELS = 256, MAX_SLOTS = 64, MAX_ARGS = 32 };
@@ -15,7 +16,8 @@ typedef struct AirTextProgram {
   char *name;
   AirType params[MAX_ARGS], ret;
   unsigned line;
-  int legacy_header, signature, sealed;
+  AirTextVersion version; /* zero is the legacy headerless form */
+  int signature, sealed;
 } Program;
 
 static int word(const char *s, const char *expected) { return !strcmp(s, expected); }

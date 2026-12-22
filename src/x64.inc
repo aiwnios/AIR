@@ -3,6 +3,7 @@
 #include "air/x64_layout.h"
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
+#include "cfg_slot_branches.inc"
 
 static int no_fp_abi(const AirFunction *f, unsigned abi, int floating) {
   if(f->x64_no_x87 && air_x87_result_slots(abi))return 0;
@@ -13,6 +14,11 @@ static int no_fp_abi(const AirFunction *f, unsigned abi, int floating) {
 static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
   if(f->x64_gnu_setjmp&&(AIR_X64_WIN64||!f->has_setjmp||f->x64_realign_rsp))
     return air_compile_fail(error,"GNU setjmp requires the standard x86-64 SysV stack layout",0);
+  if (f->skip_verify) for (unsigned i=0; i<f->nv; ++i) {
+    const AirValue *v=&f->v[i];
+    if (!air_native_mem_mode_valid(f,i))
+      return air_compile_fail(error,"invalid AIR memory mode",(unsigned)v->line);
+  }
   if(f->x64_no_sse || f->x64_no_x87) {
     if(!no_fp_abi(f,f->sysv_ret_abi,f->ret_f64))
       return air_compile_fail(error,"return value requires a disabled floating-point register",0);
@@ -34,7 +40,7 @@ static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
     }
   }
   for (int i=0;i<f->npins;i++)
-    if ((unsigned)f->pin_regs[i] >= 16 || f->pin_regs[i] == 4 || f->pin_regs[i] == 5)
+    if ((unsigned)f->pin_regs[i] >= 16 || air_x64_abi_reserved_gpr(&x64_abi,(unsigned)f->pin_regs[i]))
       return air_compile_fail(error,"invalid x86-64 register pin",0);
   if (AIR_X64_WIN64) {
     for (unsigned i=0;i<f->nv;i++)
@@ -83,6 +89,7 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRe
 
 int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
   if (!x64_validate_fn(f, error)) return 0;
+  (void)air_rewrite_loop_idioms(f);
   AirAllocation a = {0};
   AirTarget sched_target = AIR_X64_WIN64 ? AIR_TARGET_X64_WIN64 : AIR_TARGET_X64_SYSV;
   AirSchedMode sched_mode = f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST;
@@ -117,6 +124,7 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
     }
     if(f->x64_opt_stats)f->x64_opt_stats->licm_hoists=hoisted;
   }
+  if (ok) air_rewrite_slot_branches(f, &a);
   ok = ok && air_schedule(f, &a, sched_target, sched_mode, NULL);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);

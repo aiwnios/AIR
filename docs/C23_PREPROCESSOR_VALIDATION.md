@@ -14,8 +14,8 @@ python3 tests/c23/frontend/upstream_pp.py \
   --tinycc /path/to/tinycc --gcc-src /path/to/gcc \
   --clang-src tests/c23/clang/upstream --linux /path/to/linux \
   --json /tmp/air-pp-upstream.json
-cc -std=gnu11 -O2 -Itools/c23/frontend \
-   tools/c23/frontend/{common,lex,pp}.c tests/c23/frontend/pp_probe.c \
+cc -std=gnu11 -O2 -Ic23/frontend \
+   c23/frontend/{common,lex,pp}.c tests/c23/frontend/pp_probe.c \
    -o /tmp/air-pp-probe
 ```
 
@@ -69,7 +69,7 @@ Reference preparation is done by the host toolchain, not by AIR.
 ## Remaining coverage
 
 * No assembler CPP mode. Build checks that invoke the assembler (such as
-  scripts/as-version.sh) must be implemented and measured separately.
+  a planned `scripts/as-version.sh`) must be implemented and measured separately.
 * No full GCC/Clang diagnostic compatibility or `-fdirectives-only` gate.
 * Cross-target predefines have not been verified. The numeric headers model
   the supported LP64 ABI; probes must not advertise GCC/Clang or unsupported

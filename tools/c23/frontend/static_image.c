@@ -93,9 +93,14 @@ static bool address(Expr *e,bool object,Address *v){
     default:return false;
     }
 }
+static bool static_big_endian;
+void fe_static_set_big_endian(bool big){static_big_endian=big;}
 static void put(unsigned char *dst,size_t bytes,uint64_t lo,uint64_t hi){
     if(!dst)return;
-    for(size_t i=0;i<bytes;i++)dst[i]=(unsigned char)((i<8?lo:hi)>>(8*(i%8)));
+    for(size_t i=0;i<bytes;i++){
+        unsigned char v=(unsigned char)((i<8?lo:hi)>>(8*(i%8)));
+        dst[static_big_endian?bytes-1-i:i]=v;
+    }
 }
 static void floating(unsigned char *dst,Type *t,Expr *e){
     uint64_t bits;uint16_t raw_exp;

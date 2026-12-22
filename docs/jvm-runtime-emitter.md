@@ -19,7 +19,7 @@ java -Xverify:all --illegal-native-access=deny -cp /tmp/air-word-classes JvmWord
 
 With the AIR CMake test configuration, run `ctest -R '^air_jvm_word_class$'`
 to check the emitter and predicate oracles on JDK 24 or newer. The Bazel
-equivalent is the manual target `//:air_jvm_word_class_test`.
+equivalent is the manual target `//compiler:air_jvm_word_class_test`.
 
 Use `emitModule` for several linked methods. AIR call records refer to
 functions by index in the supplied method table and to arguments by

@@ -19,14 +19,23 @@ unsigned long without_addend(void) {
       "movabs\t$ape_stack_vaddr,%0" : "=r"(value));
   return value;
 }
+/* An unfixed AIR output uses a high scratch register; also check the low
+   register REX/opcode and weak relocation using standard GNU binding. */
+unsigned long fixed_rsi(void) {
+  register unsigned long value asm("rsi");
+  asm(".weak\tape_stack_vaddr\n\t"
+      "movabs\t$ape_stack_vaddr,%0" : "=r"(value));
+  return value;
+}
 unsigned long zero(void) { return GET_STACK_ADDR(0); }
 unsigned long plus(void) { return GET_STACK_ADDR(0x200000004L); }
 unsigned long minus(void) { return GET_STACK_ADDR(-71L); }
 C
 cat >harness.c <<'C'
-unsigned long without_addend(void), zero(void), plus(void), minus(void);
+unsigned long without_addend(void), fixed_rsi(void), zero(void), plus(void), minus(void);
 int main(void) {
-  return without_addend()!=0x700000000000ul || zero()!=0x700000000000ul ||
+  return without_addend()!=0x700000000000ul || fixed_rsi()!=0x700000000000ul ||
+    zero()!=0x700000000000ul ||
     plus()!=0x700200000004ul || minus()!=0x6fffffffffb9ul;
 }
 C
@@ -45,7 +54,8 @@ ASM
 for opt in -O0 -O2; do
   for CC in "$AIR" "$HOST"; do
     "$CC" -std=gnu11 "$opt" -fno-pie -c addr.c -o addr.o
-    test "$(readelf -rW addr.o | grep -c 'R_X86_64_64.*ape_stack_vaddr')" -eq 4
+    test "$(readelf -rW addr.o | grep -c 'R_X86_64_64.*ape_stack_vaddr')" -eq 5
+    objdump -d addr.o | grep -Eq 'movabs[[:space:]].*,%rsi$'
     "$HOST" -static -no-pie -nostdlib start.o harness.o addr.o \
       -Wl,-z,text,--defsym,ape_stack_vaddr=0x700000000000 -o static.exe
     ./static.exe

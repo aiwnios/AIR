@@ -16,6 +16,7 @@
 
 #if defined(__linux__)
 #  include <pthread.h>
+#  include <sys/wait.h>
 #  include <unistd.h>
 #endif
 
@@ -385,6 +386,24 @@ static void test_pgo_profile_container_and_merge(void) {
   assert(!air_pgo_profile_find(&prof, "alpha", 4, NULL));
   assert(!air_pgo_profile_find(&prof, "missing", 3, NULL));
 
+  /* Cached branch probabilities merge weighted by block execution count,
+   * not last-writer-wins: (100*10000 + 300*50000) / 400 == 40000. */
+  const uint64_t w_a[1] = {100}, w_b[1] = {300};
+  const uint16_t p_a[1] = {10000}, p_b[1] = {50000};
+  assert(air_pgo_profile_add_ex(&prof, "weighted", 0, w_a, 1, p_a));
+  assert(air_pgo_profile_add_ex(&prof, "weighted", 0, w_b, 1, p_b));
+  uint64_t w_got[1] = {0};
+  uint16_t p_got[1] = {0};
+  int has_prob = 0;
+  assert(air_pgo_profile_find_ex(&prof, "weighted", 0, 1, w_got, p_got, &has_prob));
+  assert(has_prob && w_got[0] == 400u && p_got[0] == 40000u);
+  /* A zero-weight sample never overrides a measured one. */
+  const uint64_t w_zero[1] = {0};
+  const uint16_t p_zero[1] = {65535};
+  assert(air_pgo_profile_add_ex(&prof, "weighted", 0, w_zero, 1, p_zero));
+  assert(air_pgo_profile_find_ex(&prof, "weighted", 0, 1, w_got, p_got, &has_prob));
+  assert(p_got[0] == 40000u);
+
   char path1[256], path2[256];
 #if defined(__linux__)
   unsigned long pid = (unsigned long)getpid();
@@ -435,16 +454,40 @@ static void test_pgo_profile_container_and_merge(void) {
   assert(memcmp(buf1, AIR_PGO_MAGIC, AIR_PGO_MAGIC_LEN) == 0);
   assert(memcmp(buf1, buf2, n1) == 0);
 
-  /* Corrupt AIPGO001 record with embedded NUL in function name must be rejected. */
+  /* Legacy v1 profiles carry no build identity and must be rejected. */
   char path_bad[256];
   snprintf(path_bad, sizeof path_bad, "/tmp/test_air_pgo_bad_%lu.aipgo", pid);
   FILE *fbad = fopen(path_bad, "wb");
   assert(fbad != NULL);
-  unsigned char bad_rec[24 + 16 + 4 + 8 + 2] = {
+  unsigned char v1_rec[24 + 16 + 4 + 8 + 2] = {
     'A', 'I', 'P', 'G', 'O', '0', '0', '1',
     1, 0, 0, 0, /* version = 1 */
     1, 0, 0, 0, /* nfuncs = 1 */
     1, 0, 0, 0, 0, 0, 0, 0, /* total_execs = 1 */
+    0, 0, 0, 0, 0, 0, 0, 0, /* cfg_hash = 0 */
+    1, 0, 0, 0, /* nb = 1 */
+    4, 0,       /* name_len = 4 */
+    0, 0,       /* flags = 0 */
+    'a', 'b', 'c', 'd',
+    1, 0, 0, 0, 0, 0, 0, 0, /* raw_counts[0] */
+    0, 0x80, /* branch_prob[0] */
+  };
+  assert(fwrite(v1_rec, 1, sizeof v1_rec, fbad) == sizeof v1_rec);
+  fclose(fbad);
+  AirPgoProfile bad_prof;
+  air_pgo_profile_init(&bad_prof);
+  assert(!air_pgo_profile_load(&bad_prof, path_bad));
+
+  /* Corrupt v2 record with embedded NUL in function name must be rejected. */
+  fbad = fopen(path_bad, "wb");
+  assert(fbad != NULL);
+  unsigned char bad_rec[AIR_PGO_HEADER_SIZE + 16 + 4 + 8 + 2] = {
+    'A', 'I', 'P', 'G', 'O', '0', '0', '1',
+    2, 0, 0, 0, /* version = 2 */
+    1, 0, 0, 0, /* nfuncs = 1 */
+    1, 0, 0, 0, 0, 0, 0, 0, /* total_execs = 1 */
+    0, 0, 0, 0, 0, 0, 0, 0, /* build_id = 0 */
+    0, 0, 0, 0, 0, 0, 0, 0, /* reserved = 0 */
     0, 0, 0, 0, 0, 0, 0, 0, /* cfg_hash = 0 */
     1, 0, 0, 0, /* nb = 1 */
     4, 0,       /* name_len = 4 */
@@ -455,8 +498,6 @@ static void test_pgo_profile_container_and_merge(void) {
   };
   assert(fwrite(bad_rec, 1, sizeof bad_rec, fbad) == sizeof bad_rec);
   fclose(fbad);
-  AirPgoProfile bad_prof;
-  air_pgo_profile_init(&bad_prof);
   assert(!air_pgo_profile_load(&bad_prof, path_bad));
   air_pgo_profile_free(&bad_prof);
   remove(path_bad);
@@ -534,12 +575,12 @@ static void test_pgo_derive_hints_and_attach(void) {
   f.branch_prob = NULL;
   air_pgo_hints_free(&hints);
 
-  /* Non-zero mismatched cfg_hash must NOT attach via wildcard fallback. */
-  uint64_t f_hash = air_pgo_cfg_hash(&f);
-  assert(air_pgo_profile_add_ex(&prof, "other", f_hash ^ 0x1234u, hot_raw, 4, NULL));
+  /* Non-zero mismatched fingerprint must NOT attach via wildcard fallback. */
+  uint64_t f_fp = air_pgo_fn_fingerprint(&f, "other", 0);
+  assert(air_pgo_profile_add_ex(&prof, "other", f_fp ^ 0x1234u, hot_raw, 4, NULL));
   assert(!air_pgo_attach(&f, &prof, "other", &hints));
   assert(f.block_counts == NULL && f.branch_prob == NULL);
-  assert(air_pgo_profile_add_ex(&prof, "other", f_hash, hot_raw, 4, NULL));
+  assert(air_pgo_profile_add_ex(&prof, "other", f_fp, hot_raw, 4, NULL));
   assert(air_pgo_attach(&f, &prof, "other", &hints));
   f.block_counts = NULL;
   f.branch_prob = NULL;
@@ -548,6 +589,132 @@ static void test_pgo_derive_hints_and_attach(void) {
   /* nblocks > AIR_MAX_BLOCKS rejected cleanly */
   assert(!air_pgo_profile_add(&prof, "too_big", hot_raw, AIR_MAX_BLOCKS + 1u));
   air_pgo_profile_free(&prof);
+}
+
+/* 4-block diamond whose only source-dependent constant is v[1].imm.
+ * Changing it leaves the CFG topology (and thus air_pgo_cfg_hash) identical. */
+static AirFunction make_diamond_fn(AirValue v[4], AirBlock b[4], uint8_t abi[1],
+                                   uint64_t imm1) {
+  v[0] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 0};
+  v[1] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = imm1};
+  v[2] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 2};
+  v[3] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 3};
+  b[0] = (AirBlock){.start = 0, .end = 1, .exit = AIR_JNZ, .result = 0, .target = 2};
+  b[1] = (AirBlock){.start = 1, .end = 2, .exit = AIR_JMP, .target = 3};
+  b[2] = (AirBlock){.start = 2, .end = 3, .exit = AIR_NEXT};
+  b[3] = (AirBlock){.start = 3, .end = 4, .exit = AIR_RET, .result = 3};
+  *abi = 0;
+  return (AirFunction){
+      .v = v, .nv = 4, .block = b, .nb = 4, .argc = 1, .param_f64 = abi};
+}
+
+/* Train on one source, then refuse the profile for a changed source (same CFG)
+ * and for a different build identity; verify the matching profile still works. */
+static void test_pgo_stale_profile_rejected(void) {
+  AirValue v[4];
+  AirBlock b[4];
+  uint8_t abi[1];
+  AirFunction f = make_diamond_fn(v, b, abi, 1);
+  assert(air_valid(&f));
+
+  const uint64_t build_id = air_pgo_build_id(0x1234u);
+  const uint64_t fp = air_pgo_fn_fingerprint(&f, "train_me", build_id);
+  assert(fp != 0u);
+  assert(air_pgo_fn_fingerprint(&f, "other_name", build_id) != fp);
+  assert(air_pgo_fn_fingerprint(&f, "train_me", build_id ^ 1u) != fp);
+
+  AirPgoProfile prof;
+  air_pgo_profile_init(&prof);
+  air_pgo_profile_set_build_id(&prof, build_id);
+  const uint64_t raw[4] = {1000, 10, 990, 1000};
+  assert(air_pgo_profile_add_ex(&prof, "train_me", fp, raw, 4, NULL));
+
+  AirPgoHints hints = {0};
+  assert(air_pgo_attach(&f, &prof, "train_me", &hints));
+  assert(hints.block_counts[0] == 1000u);
+  f.block_counts = NULL;
+  f.branch_prob = NULL;
+  air_pgo_hints_free(&hints);
+
+  /* Source change: one constant differs, topology is byte-for-byte identical. */
+  AirValue v2[4];
+  AirBlock b2[4];
+  uint8_t abi2[1];
+  AirFunction f_changed = make_diamond_fn(v2, b2, abi2, 7);
+  assert(air_valid(&f_changed));
+  assert(air_pgo_cfg_hash(&f_changed) == air_pgo_cfg_hash(&f));
+  assert(air_pgo_fn_fingerprint(&f_changed, "train_me", build_id) != fp);
+  hints = (AirPgoHints){0};
+  assert(!air_pgo_attach(&f_changed, &prof, "train_me", &hints));
+  assert(f_changed.block_counts == NULL && f_changed.branch_prob == NULL);
+
+  /* Per-function attribution: same name/nblocks, distinct fingerprints. */
+  const uint64_t dup_a[2] = {1, 2}, dup_b[2] = {3, 4};
+  assert(air_pgo_profile_add_ex(&prof, "dup", fp ^ 0xAAu, dup_a, 2, NULL));
+  assert(air_pgo_profile_add_ex(&prof, "dup", fp ^ 0xBBu, dup_b, 2, NULL));
+  uint64_t got[2] = {0};
+  assert(air_pgo_profile_find_ex(&prof, "dup", fp ^ 0xAAu, 2, got, NULL, NULL));
+  assert(got[0] == 1u && got[1] == 2u);
+  assert(air_pgo_profile_find_ex(&prof, "dup", fp ^ 0xBBu, 2, got, NULL, NULL));
+  assert(got[0] == 3u && got[1] == 4u);
+
+  /* Round-trip preserves the build id; a session with a different identity
+   * rejects the profile instead of silently applying it. */
+  char path[256];
+#if defined(__linux__)
+  snprintf(path, sizeof path, "/tmp/test_air_pgo_stale_%lu.aipgo",
+           (unsigned long)getpid());
+#else
+  snprintf(path, sizeof path, "test_air_pgo_stale.aipgo");
+#endif
+  remove(path);
+  assert(air_pgo_profile_merge_save(&prof, path));
+
+  AirPgoProfile loaded;
+  air_pgo_profile_init(&loaded);
+  assert(air_pgo_profile_load(&loaded, path));
+  assert(air_pgo_profile_get_build_id(&loaded) == build_id);
+  air_pgo_profile_free(&loaded);
+
+  AirPgoSession sess;
+  air_pgo_session_init(&sess, NULL, 1024u);
+  air_pgo_session_set_build_id(&sess, build_id ^ 0x55u);
+  assert(air_pgo_session_set_use_path(&sess, path));
+  assert(air_pgo_session_use_profile(&sess) != NULL); /* file itself is valid */
+  hints = (AirPgoHints){0};
+  assert(!air_pgo_session_attach(&sess, &f, "train_me", &hints));
+  assert(f.block_counts == NULL && f.branch_prob == NULL);
+
+  air_pgo_session_set_build_id(&sess, build_id);
+  assert(air_pgo_session_attach(&sess, &f, "train_me", &hints));
+  assert(hints.block_counts[0] == 1000u);
+  f.block_counts = NULL;
+  f.branch_prob = NULL;
+  air_pgo_hints_free(&hints);
+  air_pgo_session_free(&sess);
+
+  /* Merging a profile from another build into the same path is refused and
+   * leaves the original file intact. */
+  AirPgoProfile other;
+  air_pgo_profile_init(&other);
+  air_pgo_profile_set_build_id(&other, build_id ^ 0x99u);
+  const uint64_t one[1] = {1};
+  assert(air_pgo_profile_add_ex(&other, "train_me", fp, one, 1, NULL));
+  assert(!air_pgo_profile_merge_save(&other, path));
+  AirPgoProfile verify;
+  air_pgo_profile_init(&verify);
+  assert(air_pgo_profile_load(&verify, path));
+  assert(air_pgo_profile_get_build_id(&verify) == build_id);
+  air_pgo_profile_free(&verify);
+
+  air_pgo_profile_free(&other);
+  air_pgo_profile_free(&prof);
+  remove(path);
+  {
+    char lock_path[288];
+    snprintf(lock_path, sizeof lock_path, "%s.lock", path);
+    remove(lock_path);
+  }
 }
 
 static int64_t pgo_test_callee(int64_t x) {
@@ -689,6 +856,58 @@ static void free_test_air_fn(AirFunction *f) {
   memset(f, 0, sizeof *f);
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+/* PGO block layout: cold blocks are sunk out of line, hot fallthroughs stay
+ * adjacent, execution is unchanged, and an unprofiled compile emits identical
+ * bytes whether or not the layout machinery is present. */
+static void test_pgo_block_layout(void) {
+  AirFunction f;
+  build_branch_loop_call_fn(&f);
+  AirX64OptStats st = {0};
+  f.x64_opt_stats = &st;
+  /* Hot loop b1/b2/b4/b5, cold error/alt block b3 and the exit are kept warm. */
+  uint32_t counts[6] = {100, 600, 500, 0, 500, 100};
+  f.block_counts = counts;
+
+  size_t sz = 0;
+  void *mem = compile_x64_mmap(&f, &sz);
+  assert(st.pgo_blocks_moved > 0);
+  int64_t (*fn)(int64_t, int64_t);
+  memcpy(&fn, &mem, sizeof fn);
+  assert(fn(5, 1) == 30);
+  assert(fn(8, 1) == 84);
+  assert(!munmap(mem, sz));
+
+  f.block_counts = NULL;
+  AirX64OptStats st_static = {0};
+  f.x64_opt_stats = &st_static;
+  size_t sz_a = 0, sz_b = 0;
+  void *mem_a = compile_x64_mmap(&f, &sz_a);
+  void *mem_b = compile_x64_mmap(&f, &sz_b);
+  assert(st_static.pgo_blocks_moved == 0);
+  assert(sz_a == sz_b && memcmp(mem_a, mem_b, sz_a) == 0);
+  int64_t (*fn_a)(int64_t, int64_t), (*fn_b)(int64_t, int64_t);
+  memcpy(&fn_a, &mem_a, sizeof fn_a);
+  memcpy(&fn_b, &mem_b, sizeof fn_b);
+  assert(fn_a(5, 1) == 30 && fn_b(5, 1) == 30);
+  assert(!munmap(mem_a, sz_a));
+  assert(!munmap(mem_b, sz_b));
+  free_test_air_fn(&f);
+}
+
+typedef struct {
+  int64_t (*fn)(int64_t, int64_t);
+  long iters;
+} CounterThreadArg;
+
+static void *counter_thread(void *p) {
+  CounterThreadArg *a = (CounterThreadArg *)p;
+  for (long i = 0; i < a->iters; i++)
+    assert(a->fn(5, 1) == 30);
+  return NULL;
+}
+#endif
+
 static void test_pgo_instrument_direct_and_cb(void) {
   /* 1. Transactional failure leaves IR untouched */
   AirFunction f_fail;
@@ -757,6 +976,21 @@ static void test_pgo_instrument_direct_and_cb(void) {
     assert(cb_ctrs[k] == expected[k]);
   }
 
+  /* Concurrent counter updates are atomic: N threads x I calls must add
+   * exactly N*I * {1,6,5,0,5,1}, never a lost update. */
+  {
+    enum { NTH = 4, ITERS = 20000 };
+    uint64_t before[6];
+    memcpy(before, dir_ctrs, sizeof before);
+    pthread_t th[NTH];
+    CounterThreadArg arg = {.fn = fn_dir, .iters = ITERS};
+    for (int t = 0; t < NTH; t++) assert(pthread_create(&th[t], NULL, counter_thread, &arg) == 0);
+    for (int t = 0; t < NTH; t++) assert(pthread_join(th[t], NULL) == 0);
+    const uint64_t per_call[6] = {1, 6, 5, 0, 5, 1};
+    for (unsigned k = 0; k < 6; k++)
+      assert(dir_ctrs[k] - before[k] == (uint64_t)(NTH * ITERS) * per_call[k]);
+  }
+
   AirPgoHints hints = {0};
   assert(air_pgo_derive_hints(&f_dir, dir_ctrs, 6, &hints));
   assert(hints.branch_prob[2] > 60000u); /* 45/49 = 91.8% */
@@ -805,6 +1039,72 @@ static void *pgo_writer_thread(void *arg) {
   return NULL;
 }
 
+/* Concurrent merge_save from independent processes must not lose entries:
+ * the advisory <profile>.lock serializes load-merge-rename across processes. */
+static void test_pgo_cross_process_merge(void) {
+  char path[256], lock_path[288];
+  snprintf(path, sizeof path, "/tmp/test_air_pgo_xproc_%lu.aipgo",
+           (unsigned long)getpid());
+  snprintf(lock_path, sizeof lock_path, "%s.lock", path);
+  remove(path);
+  remove(lock_path);
+
+  enum { NPROC = 6, NENT = 20, NB = 512 };
+  uint64_t counts[NB];
+  for (unsigned k = 0; k < NB; k++) counts[k] = 1;
+  int start_pipe[2];
+  assert(pipe(start_pipe) == 0);
+  for (int p = 0; p < NPROC; p++) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      close(start_pipe[1]);
+      char go;
+      /* Synchronize the start so every child competes for the same file. */
+      if (read(start_pipe[0], &go, 1) != 1) _exit(4);
+      char name[64];
+      for (int i = 0; i < NENT; i++) {
+        /* One fresh entry per merge keeps the expected count exactly 1; a
+         * lost cross-process update shows up as a missing entry. */
+        AirPgoProfile prof;
+        air_pgo_profile_init(&prof);
+        snprintf(name, sizeof name, "proc%d_fn%d", p, i);
+        if (!air_pgo_profile_add(&prof, name, counts, NB)) _exit(2);
+        if (!air_pgo_profile_merge_save(&prof, path)) _exit(3);
+        air_pgo_profile_free(&prof);
+      }
+      _exit(0);
+    }
+  }
+  close(start_pipe[0]);
+  char go[NPROC];
+  memset(go, 1, sizeof go);
+  assert(write(start_pipe[1], go, sizeof go) == (ssize_t)sizeof go);
+  close(start_pipe[1]);
+  for (int p = 0; p < NPROC; p++) {
+    int st = 0;
+    assert(waitpid(-1, &st, 0) > 0);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+
+  AirPgoProfile loaded;
+  air_pgo_profile_init(&loaded);
+  assert(air_pgo_profile_load(&loaded, path));
+  char name[64];
+  for (int p = 0; p < NPROC; p++)
+    for (int i = 0; i < NENT; i++) {
+      snprintf(name, sizeof name, "proc%d_fn%d", p, i);
+      uint64_t *got = (uint64_t *)calloc(NB, sizeof *got);
+      assert(got);
+      assert(air_pgo_profile_find(&loaded, name, NB, got));
+      assert(got[0] == 1u && got[NB - 1] == 1u);
+      free(got);
+    }
+  air_pgo_profile_free(&loaded);
+  remove(path);
+  remove(lock_path);
+}
+
 static void test_pgo_concurrent_find_load_add(void) {
   char path[256];
   snprintf(path, sizeof path, "/tmp/test_air_pgo_conc_%lu.aipgo", (unsigned long)getpid());
@@ -845,8 +1145,13 @@ int main(void) {
   test_wasm_runtime_profile();
   test_pgo_profile_container_and_merge();
   test_pgo_derive_hints_and_attach();
+  test_pgo_stale_profile_rejected();
   test_pgo_instrument_direct_and_cb();
+#if defined(__linux__) && defined(__x86_64__)
+  test_pgo_block_layout();
+#endif
 #if defined(__linux__)
+  test_pgo_cross_process_merge();
   test_pgo_concurrent_find_load_add();
 #endif
   return 0;

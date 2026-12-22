@@ -6,7 +6,7 @@ import subprocess as sp
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-SRC = ROOT / "tools/c23/frontend"
+SRC = ROOT / "c23/frontend"
 MAIN = r'''
 #include "fe.h"
 int main(int argc, char **argv) {

@@ -4,8 +4,28 @@
  * cleanly on z10, z196+, and QEMU user-mode emulation. */
 #pragma once
 #include "block_cfg.h"
+#include "atomic_rmw.h"
 #include "emitters/s390x.h"
 #include "masked_branch.h"
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#  include <air/rules/rewrite_target.h>
+#else
+#  include "bootstrap/rewrite_target.h"
+#endif
+
+/* Cost/availability hooks stay here; the target rules hold the decision. */
+static inline int risc_s390x_shift_immediate(uint64_t imm) {
+  return air_s390x_target_s390x_shift_imm(imm);
+}
+static inline int risc_s390x_add_imm16(int64_t imm) {
+  return air_s390x_target_s390x_add_imm16((uint64_t)imm);
+}
+static inline int risc_s390x_add_imm32(int64_t imm) {
+  return air_s390x_target_s390x_add_imm32((uint64_t)imm);
+}
+static inline int risc_s390x_disp20(int64_t imm) {
+  return s390x_disp20_ok(imm) && air_s390x_target_s390x_address_disp20((uint64_t)imm);
+}
 
 typedef struct {
   unsigned site;
@@ -608,23 +628,23 @@ static void s390x_bin(AirS390xCode *s, AirOp op, unsigned dst, unsigned a, unsig
 
 static int s390x_bin_imm(AirS390xCode *s, AirOp op, unsigned dst, unsigned src, uint64_t imm) {
   if (op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) {
+    if (!risc_s390x_shift_immediate(imm)) { s390x_mov(s, dst, src); return 1; }
     unsigned cnt = (unsigned)(imm & 63u);
-    if (!cnt) { s390x_mov(s, dst, src); return 1; }
     uint8_t op2 = op == AIR_SHL ? 0x0du : op == AIR_SHR ? 0x0cu : 0x0au;
     s390x_rsy(s, 0xebu, op2, dst, src, 0, (int32_t)cnt);
     return 1;
   }
   if (op == AIR_ADD || op == AIR_SUB) {
     int64_t si = (int64_t)(op == AIR_SUB ? (0ULL - imm) : imm);
-    if (dst == src && si >= -32768 && si <= 32767) {
+    if (dst == src && risc_s390x_add_imm16(si)) {
       s390x_ri(s, 0xa7u, dst, 0xbu, (int16_t)si); /* aghi */
       return 1;
     }
-    if (dst == src && si >= INT32_MIN && si <= INT32_MAX) {
+    if (dst == src && risc_s390x_add_imm32(si)) {
       s390x_ril(s, 0xc2u, dst, 0x8u, (uint32_t)(int32_t)si); /* agfi */
       return 1;
     }
-    if (s390x_disp20_ok(si)) {
+    if (risc_s390x_disp20(si)) {
       s390x_rxy(s, 0xe3u, 0x71u, dst, 0, src, (int32_t)si); /* lay */
       return 1;
     }
@@ -1129,12 +1149,11 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     break;
   }
   case AIR_ATOMIC_RMW: {
-    static const AirOp ops[] = {AIR_ADD, AIR_SUB, AIR_AND, AIR_OR, AIR_XOR};
-    unsigned width = (unsigned)v->aux & 15u;
-    unsigned op = ((unsigned)v->aux >> 4) & 15u;
-    if (op >= sizeof ops / sizeof *ops) return 0;
-    s390x_rmw(l, ops[op], width);
-    if (width < 8) s390x_ext(s, x, x, width, v->aux & 256);
+    AirRmw rmw = air_rmw_decode(v->aux);
+    AirOp op = air_rmw_binary_op(rmw.op);
+    if (op == AIR_NOP) return 0;
+    s390x_rmw(l, op, rmw.bytes);
+    if (rmw.bytes < 8) s390x_ext(s, x, x, rmw.bytes, rmw.signed_old);
     break;
   }
   case AIR_ATOMIC_CAS:
@@ -1405,6 +1424,16 @@ static int s390x_generate_mode(const AirFunction *f, AirAllocation *a, AirS390xO
   };
   s->failed = 0;
   s->len = 0;
+  /* Covers the direct layout/tier as well as regular compile entry. A
+   * marked scalar access uses one native load/store of its original width;
+   * never interpret an invalid or unknown mode after masking aux bits. */
+  for (unsigned i = 0; i < f->nv; ++i) {
+    if (!air_native_mem_mode_valid(f,i)) {
+      *reason = "invalid AIR memory mode";
+      s->rejected_line = (unsigned)f->v[i].line;
+      return 0;
+    }
+  }
   for (int i = 0; i < f->npins; i++) {
     unsigned p = (unsigned)f->pin_regs[i];
     if (p >= 16 || p == l.sp || p == l.fp || p == l.link ||

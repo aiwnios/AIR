@@ -4,6 +4,11 @@
 #include "private.h"
 #include "air/block_sched.h"
 #include "air/e2k.h"
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_target.h>
+#else
+#include "air/bootstrap/rewrite_target.h"
+#endif
 #include "e2k_alloc.h"
 #include "e2k_bridge.h"
 #include "e2k_sched.h"
@@ -1243,7 +1248,8 @@ static int extend(Emitter *e, unsigned dst, AirE2kOperand value, unsigned width,
 static int memory(Emitter *e, const AirValue *v, unsigned d) {
   unsigned width = (unsigned)v->aux & 15;
   int store = v->op == AIR_STORE;
-  if (width_code(width) < 0 || ((unsigned)v->aux & ~63u))
+  int ordered = air_mem_is_volatile(v);
+  if (width_code(width) < 0 || air_mem_has_unknown_mode(v))
     return reject(e, "invalid e2k memory access width");
   unsigned base, mem_bucket = 0;
   AirE2kOperand displacement;
@@ -1285,13 +1291,14 @@ static int memory(Emitter *e, const AirValue *v, unsigned d) {
    * private_frame proved no frame address escapes and all accesses are
    * aligned 8-byte words. */
 #if AIR_EXPERIMENTAL_E2K_UNROLL
-  if (e->ordered_guest_memory)
+  if (e->ordered_guest_memory && !ordered)
     issue(e, (AirE2kInsn){.op=memory_op(width, store), .dst=d, .src1=base,
         .src2=displacement, .ordered_memory=1});
   else
 #endif
     issue(e, (AirE2kInsn){.op=memory_op(width, store), .dst=d, .src1=base,
-        .src2=displacement, .memory=mem_bucket});
+        .src2=displacement, .memory=ordered ? 0u : mem_bucket,
+        .volatile_memory=(uint8_t)ordered});
   if (!store && width < 8 && (v->aux & 16)) return extend(e, d, REG(d), width, 1);
   return !e->reason;
 }
@@ -1482,7 +1489,7 @@ static unsigned compare(Emitter *e, const AirValue *v) {
    * would otherwise force an extra addd + 2-cycle stall on every loop test). */
   if (!fp && swap && (e->f->e2k_opt_flags & AIR_E2K_OPT_FP_OPT) &&
       e->f->v[b].op == AIR_IMM && e->f->v[a].op != AIR_IMM &&
-      e->f->v[b].imm >= 32) {
+      air_e2k_target_e2k_invert_compare(e->f->v[b].imm)) {
     swap = 0;
     invert = 1;
     switch (cc) {
@@ -1544,7 +1551,7 @@ static int binary(Emitter *e, const AirValue *v, unsigned d) {
   default: return reject(e, "unsupported e2k binary operation");
   }
   unsigned a = v->a, b = v->b;
-  if (e->f->v[a].op == AIR_IMM && e->f->v[a].imm >= 32 &&
+  if (e->f->v[a].op == AIR_IMM && air_e2k_target_e2k_commute_immediate(e->f->v[a].imm) &&
       (v->op == AIR_ADD || v->op == AIR_MUL || v->op == AIR_UMULHI ||
        v->op == AIR_AND || v->op == AIR_OR || v->op == AIR_XOR)) {
     a = v->b; b = v->a;
@@ -1578,7 +1585,7 @@ static int binary(Emitter *e, const AirValue *v, unsigned d) {
         alu(e, single ? AIR_E2K_FMULS : AIR_E2K_FMULD, d, lhs, IMM(inv_bits));
         return !e->reason;
       }
-    } else if (imm && (imm & (imm - 1u)) == 0 &&
+    } else if (air_e2k_target_e2k_strength_reduce_power(imm) &&
                (v->op == AIR_MUL || v->op == AIR_UDIV || v->op == AIR_UMOD)) {
       unsigned shift = 0;
       for (uint64_t t = imm; t > 1u; t >>= 1) ++shift;
@@ -2364,7 +2371,7 @@ static int ifconv_arm_ok(const Emitter *e, unsigned k) {
   unsigned live = 0;
   for (unsigned i = b->start; i < b->end; ++i) {
     if (!e->a.last[i]) continue;
-    if (++live > 20) return 0;
+    if (++live > 20 || air_mem_is_volatile(&f->v[i])) return 0;
     switch (f->v[i].op) {
     case AIR_NOP: case AIR_IMM: case AIR_COPY: case AIR_BITCAST_F2I: case AIR_BITCAST_I2F:
     case AIR_VGET: case AIR_VSET: case AIR_FRAME_ADDR: case AIR_LOAD: case AIR_STORE:
@@ -2459,7 +2466,8 @@ static int match_hw_loop(const Emitter *e, unsigned k, HwLoopInfo *out) {
   for (unsigned i = b->start; i < b->end; ++i) {
     if (!e->a.last[i]) continue;
     const AirValue *v = &f->v[i];
-    if (air_e2k_call_site(f, v) || v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
+    if (air_mem_is_volatile(v) || air_e2k_call_site(f, v) ||
+        v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
         v->op == AIR_BITOP || v->op == AIR_UDIV || v->op == AIR_SDIV ||
         v->op == AIR_UMOD || v->op == AIR_SMOD || v->op == AIR_MEMCPY_SMALL ||
         v->op == AIR_MEMCMP_SMALL || v->op == AIR_V128_BIN_MEM)
@@ -2611,7 +2619,8 @@ static int match_hw_loop_2blk(const Emitter *e, const uint8_t *in_deg,
     for (unsigned i = bm->start; i < bm->end; ++i) {
       if (!e->a.last[i]) continue;
       const AirValue *v = &f->v[i];
-      if (air_e2k_call_site(f, v) || v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
+      if (air_mem_is_volatile(v) || air_e2k_call_site(f, v) ||
+          v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
           v->op == AIR_BITOP || v->op == AIR_UDIV || v->op == AIR_SDIV ||
           v->op == AIR_UMOD || v->op == AIR_SMOD || v->op == AIR_MEMCPY_SMALL ||
           v->op == AIR_MEMCMP_SMALL || v->op == AIR_V128_BIN_MEM)
@@ -3080,13 +3089,35 @@ static int publish_blocks(Emitter *e) {
   return 1;
 }
 
+/* Keep direct calls fail-closed and stop optional frame SSA/loop cloning
+ * before either sees a marked function. The regular AIR optimizer still
+ * sees and can optimize its pure values. */
+static int memory_modes(const AirFunction *f, int *ordered, AirCompileError *error) {
+  *ordered = 0;
+  for (unsigned i = 0; i < f->nv; ++i) {
+    if (!air_native_mem_mode_valid(f, i))
+      return air_compile_fail(error, "invalid AIR memory mode", (unsigned)f->v[i].line);
+    if (air_mem_is_volatile(&f->v[i])) {
+      if (!AIR_EXPERIMENTAL_E2K_VOLATILE)
+        return air_compile_fail(error, "volatile AIR memory is unsupported on this target",
+                                (unsigned)f->v[i].line);
+      *ordered = 1;
+    }
+  }
+  return 1;
+}
+
 #if AIR_EXPERIMENTAL_E2K_UNROLL
 static int compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
-                        AirCompileError *error, unsigned unroll_body, unsigned exact) {
+                        AirCompileError *error, unsigned unroll_body, unsigned exact,
+                        int ordered) {
 #else
 int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                     AirCompileError *error) {
+  int ordered;
+  if (!memory_modes(f, &ordered, error)) return 0;
 #endif
+  (void)ordered;
   Emitter e = {.f=f, .iset=(f->e2k_opt_flags & AIR_E2K_OPT_V5_PIPES) ? 5u : 3u,
                .region_cap=(f->e2k_opt_flags & AIR_E2K_OPT_SCHED_L2) ? REGION : REGION_BASE,
                .relocatable=relocs != NULL};
@@ -3097,7 +3128,7 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
     return air_compile_fail(error, "invalid e2k block map capacity", 0);
 #if AIR_EXPERIMENTAL_E2K_SSA
   E2kSsaCopy *ssa = NULL;
-  if (f->is_aot && (f->e2k_ssa_flags & AIR_E2K_SSA_FRAME))
+  if (!ordered && f->is_aot && (f->e2k_ssa_flags & AIR_E2K_SSA_FRAME))
     ssa = e2k_ssa_copy(f);
   if (ssa) {
     e.f = &ssa->f;
@@ -3159,6 +3190,9 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
 #if AIR_EXPERIMENTAL_E2K_UNROLL
 int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                     AirCompileError *error) {
+  int ordered;
+  if (!memory_modes(f, &ordered, error)) return 0;
+  if (ordered) return compile_e2k(f, out, relocs, error, 0, 0, 1);
   if (f->e2k_blocks && (!f->e2k_blocks->offsets || f->e2k_blocks->capacity < f->nb))
     return air_compile_fail(error, "invalid e2k block map capacity", 0);
   unsigned factor = f->e2k_unroll_factor;
@@ -3193,7 +3227,7 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
     uint64_t first;
     unsigned exact = e2k_loop_exact_trip(f, &loop, factor, &first);
     if (lean && (exact != factor || !e2k_loop_lean(f, &loop)))
-      return compile_e2k(f, out, relocs, error, 0, 0);
+      return compile_e2k(f, out, relocs, error, 0, 0, 0);
     int copied = exact ? e2k_loop_copy_exact(f, &loop, exact, first, &wider) :
                          e2k_loop_copy(f, &loop, factor, &wider
 #if AIR_EXPERIMENTAL_E2K_PACKED
@@ -3204,7 +3238,7 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
       uint32_t offsets[E2K_UNROLL_MAX_BLOCKS + E2K_UNROLL_EXTRA_BLOCKS];
       AirE2kBlockMap map = {offsets, wider.nb};
       if (f->e2k_blocks) wider.e2k_blocks = &map;
-      int ok = compile_e2k(&wider, out, relocs, error, exact ? loop.body : f->nb+2, exact);
+      int ok = compile_e2k(&wider, out, relocs, error, exact ? loop.body : f->nb+2, exact, 0);
       e2k_loop_dispose(&wider);
       if (ok) {
         if (f->e2k_blocks) memcpy(f->e2k_blocks->offsets, offsets, f->nb*sizeof *offsets);
@@ -3213,6 +3247,6 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
       if (error) *error = (AirCompileError){0};
     }
   }
-  return compile_e2k(f, out, relocs, error, 0, 0);
+  return compile_e2k(f, out, relocs, error, 0, 0, 0);
 }
 #endif

@@ -14,8 +14,11 @@ static int clink_name_order(const void *a,const void *b){
 }
 static size_t clink_index(const CLinkLive *l,const char *name){
   size_t lo=0,hi=l->count;
-  while(lo<hi){size_t i=lo+(hi-lo)/2;int c=strcmp(name,l->names[i].name);
-    if(!c)return l->names[i].index;if(c>0)lo=i+1;else hi=i;
+  while(lo<hi){
+    size_t i=lo+(hi-lo)/2;
+    int c=strcmp(name,l->names[i].name);
+    if(!c)return l->names[i].index;
+    if(c>0)lo=i+1;else hi=i;
   }
   return (size_t)-1;
 }

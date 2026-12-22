@@ -1,9 +1,14 @@
+#define _GNU_SOURCE
 #undef NDEBUG
 #include "air/air.h"
 #include "air/text.h"
+#include "air/x64_abi_profile.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(__linux__) && defined(__x86_64__)
+#include <sys/mman.h>
+#endif
 
 static void all_opcodes(void) {
   for (int op=0;op<AIR_OP_COUNT;op++) {
@@ -48,6 +53,18 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f f64 f32\nblock 0\n"
         "0 = arg f32 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"
         "2 = fconvert f64 0 0 0 0 0\nret 2\n");
+    if (op == AIR_MEMCHR)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
+        "2 = memchr u64 0 1 1 0 0\nret 2\n");
+    if (op == AIR_STRLEN)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
+        "2 = strlen u64 0 0 0 0 0\nret 2\n");
+    if (op == AIR_X64_PAUSE)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64\nblock 0\n"
+        "0 = imm u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
+        "2 = x64_pause u64 0 0 0 0 0\nret 1\n");
     if (op == AIR_X64_V128_MOVNTDQ)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
@@ -271,10 +288,263 @@ static void risc_leaf_frames(void) {
   }
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+static void run_pause(AirTarget target,const AirMachineCode *code) {
+  void *page=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page!=MAP_FAILED && code->size<=4096);
+  memcpy(page,code->bytes,code->size);
+  assert(mprotect(page,4096,PROT_READ|PROT_EXEC)==0);
+  uint64_t value=0;
+  if(target==AIR_TARGET_X64_WIN64){
+    uint64_t (__attribute__((ms_abi)) *fn)(uint64_t *)=page;
+    assert(fn(&value)==17 && value==17);
+  }else{
+    uint64_t (*fn)(uint64_t *)=page;
+    assert(fn(&value)==17 && value==17);
+  }
+  assert(munmap(page,4096)==0);
+}
+#endif
+
+static void explicit_x64_pause(void) {
+  const char *text="air 3\nfn spin u64 u64\nblock 0\n"
+    "0 = arg u64 0 0 0 0 0\n"
+    "1 = imm u64 0 0 0 0 17\n"
+    "2 = store u64 0 1 0 8 0\n"
+    "3 = x64_pause u64 0 0 0 0 0\n"
+    "4 = load u64 0 0 0 8 0\n"
+    "ret 4\n";
+  const char *bad="air 3\nfn spin u64\nblock 0\n"
+    "0 = imm u64 0 0 0 0 0\n"
+    "1 = x64_pause u64 0 0 0 1 0\nret 0\n";
+  const AirTarget targets[]={AIR_TARGET_X64_SYSV,AIR_TARGET_X64_WIN64,
+                            AIR_TARGET_AARCH64,AIR_TARGET_RV64};
+  assert(!air_text_parse(bad,strlen(bad),NULL));
+  for (size_t t=0;t<sizeof targets/sizeof *targets;t++) {
+    AirTextProgram *p=air_text_parse(text,strlen(text),NULL);
+    assert(p && !air_text_function(p)->nasms);
+    AirMachineCode code={0};
+    AirCompileError error={0};
+    AirRelocs relocs={0};
+    int ok=air_compile_detailed(targets[t],air_text_function(p),&code,&relocs,&error);
+    if(t>=2)assert(!ok && error.message);
+    else {
+      assert(ok && !relocs.count);
+      unsigned pauses=0;
+      for(size_t n=1;n<code.size;n++)
+        if(code.bytes[n-1]==0xf3 && code.bytes[n]==0x90)pauses++;
+      assert(pauses==1);
+#if defined(__linux__) && defined(__x86_64__)
+      run_pause(targets[t],&code);
+#endif
+    }
+    air_relocs_dispose(&relocs);
+    air_machine_code_dispose(&code);
+    air_text_free(p);
+  }
+}
+
+static void x64_abi_register_roles(void) {
+  const AirX64AbiProfile *s=&air_x64_sysv_profile,*w=&air_x64_win64_profile;
+  static const uint8_t s_args[]={7,6,2,1,8,9},w_args[]={1,2,8,9};
+  static const uint8_t s_saved[]={3,12,13,14,15},w_saved[]={3,6,7,12,13,14,15};
+  assert(air_x64_abi_profile_valid(s) && air_x64_abi_profile_valid(w));
+  assert(s->n_arg_gprs==sizeof s_args && w->n_arg_gprs==sizeof w_args);
+  assert(!memcmp(s->arg_gprs,s_args,sizeof s_args) && !memcmp(w->arg_gprs,w_args,sizeof w_args));
+  assert(s->n_arg_xmms==8 && w->n_arg_xmms==4);
+  assert(s->n_saved_gprs==sizeof s_saved && w->n_saved_gprs==sizeof w_saved);
+  assert(!memcmp(s->saved_gprs,s_saved,sizeof s_saved) && !memcmp(w->saved_gprs,w_saved,sizeof w_saved));
+  assert(s->n_saved_xmms==0 && w->n_saved_xmms==10);
+  for(unsigned i=0;i<w->n_saved_xmms;i++)assert(w->saved_xmms[i]==i+6);
+  assert(s->scratch_xmms[0]==14 && s->scratch_xmms[1]==15 &&
+         w->scratch_xmms[0]==4 && w->scratch_xmms[1]==5);
+  assert(air_x64_abi_saved_gpr(w,6) && !air_x64_abi_saved_gpr(s,6));
+  assert(air_x64_abi_saved_gpr(s,15) && air_x64_abi_saved_gpr(w,15));
+  assert(air_x64_abi_reserved_gpr(s,4) && air_x64_abi_reserved_gpr(w,5));
+  assert(!air_x64_abi_reserved_gpr(s,16) && !air_x64_abi_reserved_gpr(w,3));
+
+  /* SysV deliberately reuses RDX and XMM0 across the argument/result
+     boundary. Win64 scalar results also use RAX/XMM0. */
+  assert(s->n_result_gprs==2 && s->result_gprs[0]==0 && s->result_gprs[1]==2);
+  assert(s->n_result_xmms==2 && s->result_xmms[0]==0 && s->result_xmms[1]==1);
+  assert(w->n_result_gprs==1 && w->result_gprs[0]==0);
+  assert(w->n_result_xmms==1 && w->result_xmms[0]==0);
+
+  AirX64AbiProfile bad=*w;
+  assert(!air_x64_abi_profile_valid(NULL));
+  bad.n_arg_gprs=AIR_X64_MAX_GPR_ARGS+1;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.n_saved_xmms=AIR_X64_MAX_SAVED_XMMS+1;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.n_arg_xmms=16;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.arg_gprs[1]=bad.arg_gprs[0];assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.arg_gprs[0]=16;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.arg_gprs[0]=4;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.saved_gprs[0]=bad.arg_gprs[0];assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.saved_xmms[1]=bad.saved_xmms[0];assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.scratch_xmms[0]=bad.scratch_xmms[1];assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.scratch_xmms[0]=bad.saved_xmms[0];assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.scratch_xmms[0]=0;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.reserved_gprs=0;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.saved_gprs[bad.n_saved_gprs++]=0;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*s;bad.result_gprs[1]=bad.saved_gprs[0];assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.result_xmms[0]=6;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.result_gprs[0]=4;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.result_gprs[0]=5;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.result_gprs[0]=16;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.result_xmms[0]=16;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*s;bad.result_gprs[1]=bad.result_gprs[0];assert(!air_x64_abi_profile_valid(&bad));
+  bad=*s;bad.result_xmms[1]=bad.result_xmms[0];assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.n_result_gprs=0;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.n_result_gprs=3;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.n_result_xmms=3;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.stack.entry_residue=0;assert(!air_x64_abi_profile_valid(&bad));
+  bad=*w;bad.stack.home_bytes=24;assert(!air_x64_abi_profile_valid(&bad));
+}
+
+static void x64_abi_stack_contract(void) {
+  const AirX64StackPolicy *s=&air_x64_sysv_profile.stack,*w=&air_x64_win64_profile.stack;
+  /* A model-only example of the original fixed arity 32760-byte bound.
+     The existing TempleOS signature planner owns its fallback to callers. */
+  static const AirX64StackPolicy fixed={
+    .slot_bytes=8,.call_alignment=8,.entry_residue=0,
+    .max_callee_pop=32760,.cleanup=AIR_X64_STACK_CALLEE_FIXED,
+  };
+  assert(s->slot_bytes==8 && w->slot_bytes==8);
+  assert(s->call_alignment==16 && w->call_alignment==16);
+  assert(s->entry_residue==8 && w->entry_residue==8);
+  assert(s->home_bytes==0 && w->home_bytes==32);
+  assert(s->cleanup==AIR_X64_STACK_CALLER && w->cleanup==AIR_X64_STACK_CALLER);
+  assert(air_x64_stack_policy_valid(&fixed));
+  AirX64StackPolicy bad=*w;
+  assert(!air_x64_stack_policy_valid(NULL));
+  bad.slot_bytes=4;assert(!air_x64_stack_policy_valid(&bad));
+  bad=*w;bad.call_alignment=0;assert(!air_x64_stack_policy_valid(&bad));
+  bad=*w;bad.call_alignment=12;assert(!air_x64_stack_policy_valid(&bad));
+  bad=*w;bad.call_alignment=32;bad.entry_residue=24;assert(!air_x64_stack_policy_valid(&bad));
+  bad=*w;bad.home_bytes=31;assert(!air_x64_stack_policy_valid(&bad));
+  bad=*w;bad.home_bytes=UINT32_MAX-7;assert(!air_x64_stack_policy_valid(&bad));
+  bad=*w;bad.max_callee_pop=32;assert(!air_x64_stack_policy_valid(&bad));
+  bad=*w;bad.cleanup=(AirX64StackCleanup)2;assert(!air_x64_stack_policy_valid(&bad));
+  bad=fixed;bad.home_bytes=32;assert(!air_x64_stack_policy_valid(&bad));
+  bad=fixed;bad.max_callee_pop=0;assert(!air_x64_stack_policy_valid(&bad));
+  bad=fixed;bad.max_callee_pop=65535;assert(!air_x64_stack_policy_valid(&bad));
+  bad=fixed;bad.max_callee_pop=65536;assert(!air_x64_stack_policy_valid(&bad));
+
+  AirX64StackPop out={7,7};
+  assert(!air_x64_stack_pop(s,8,false,NULL));
+  assert(!air_x64_stack_pop(NULL,8,false,&out));
+  assert(!air_x64_stack_pop(&bad,8,false,&out));
+  assert(!air_x64_stack_pop(w,UINT64_MAX,false,&out));
+  assert(!air_x64_stack_pop(w,UINT64_C(1)<<63,false,&out));
+  assert(out.caller_bytes==7 && out.callee_bytes==7);
+  assert(air_x64_stack_pop(w,UINT64_C(2147483584),true,&out));
+  assert(out.caller_bytes==UINT32_C(2147483616) && out.callee_bytes==0);
+  assert(!air_x64_stack_pop(w,UINT64_C(2147483592),true,&out));
+  assert(out.caller_bytes==UINT32_C(2147483616) && out.callee_bytes==0);
+  bad=fixed;bad.max_callee_pop=65528;
+  assert(air_x64_stack_pop(&bad,65528,false,&out) && out.callee_bytes==65528);
+  assert(!air_x64_stack_pop(&bad,65536,false,&out) && out.callee_bytes==65528);
+
+  /* Check all byte counts around the policy and encoding boundaries.
+     Calls that fail must not leave a partial cleanup plan in the output. */
+  const AirX64StackPolicy *policies[]={s,w,&fixed};
+  for(unsigned p=0;p<sizeof policies/sizeof *policies;p++)
+    for(unsigned va=0;va<2;va++)
+      for(unsigned bytes=0;bytes<=65536;bytes++){
+        out=(AirX64StackPop){13,23};
+        bool valid=bytes%8==0 && (p<2 || (!va && bytes<=32760));
+        assert(air_x64_stack_pop(policies[p],bytes,va!=0,&out)==valid);
+        if(!valid)assert(out.caller_bytes==13 && out.callee_bytes==23);
+        else if(p==2)assert(out.caller_bytes==0 && out.callee_bytes==bytes);
+        else assert(out.caller_bytes==bytes+(p==1?32:0) && out.callee_bytes==0);
+      }
+}
+
+static void x64_abi_register_homes(void) {
+  /* Keep one GP and one XMM virtual home live across a callback, using
+     the public AIR producer API to supply visible use counts. */
+  static const char text[]="air 3\nfn preserve f64 u64 f64 i64\n"
+    "slot f64\nslot i64\ncall 0 0 0 0 0 0 0 -1 0 0\nblock 0\n"
+    "0 = arg u64 0 0 0 0 0\n1 = arg f64 0 0 0 0 1\n2 = arg i64 0 0 0 0 2\n"
+    "3 = vset f64 1 0 0 0 0\n4 = vset i64 2 0 0 0 1\n5 = call u64 0 0 0 0 0\n"
+    "6 = vget f64 0 0 0 0 0\n7 = vget i64 0 0 0 0 1\n"
+    "8 = i2f f64 7 0 0 0 0\n9 = fadd f64 6 8 0 0 0\nret 9\n";
+  const AirTarget targets[]={AIR_TARGET_X64_SYSV,AIR_TARGET_X64_WIN64};
+  for(unsigned t=0;t<sizeof targets/sizeof *targets;t++){
+    AirTextProgram *p=air_text_parse(text,sizeof text-1,NULL);
+    assert(p);
+    AirFunction *f=air_text_function(p);
+    assert(f->nvars==2);
+    f->vars[0].uses=f->vars[1].uses=4;
+    AirMachineCode code={0};
+    assert(air_compile_detailed(targets[t],f,&code,NULL,NULL));
+    unsigned push=0,pop=0,save=0,restore=0;
+    for(size_t n=0;n<code.size;n++){
+      push+=code.bytes[n]==0x53; /* push rbx */
+      pop+=code.bytes[n]==0x5b; /* pop rbx */
+      if(n+3>=code.size||code.bytes[n]!=0xf3||code.bytes[n+1]!=0x0f||
+         ((code.bytes[n+3]>>3)&7)!=6)continue;
+      save+=code.bytes[n+2]==0x7f; /* movdqu xmm6 -> save slot */
+      restore+=code.bytes[n+2]==0x6f;
+    }
+    assert(push&&pop&&save==t&&restore==t);
+    air_machine_code_dispose(&code);
+    air_text_free(p);
+  }
+}
+
+static void x64_native_fragments(void) {
+  /* No caller-provided bytes. Exercise the low-level AIR contract without
+     the C23 frontend or either assembler. */
+  AirRawAsm fragments[]={
+    {.x64_fragment=AIR_X64_FRAGMENT_THREAD_FENCE},
+    {.x64_fragment=AIR_X64_FRAGMENT_SIGNAL_FENCE}
+  };
+  AirValue values[]={
+    {.op=AIR_IMM,.type=AIR_U64,.imm=42},
+    {.op=AIR_RAW_ASM,.type=AIR_U64,.aux=0},
+    {.op=AIR_RAW_ASM,.type=AIR_U64,.aux=1}
+  };
+  AirBlock blocks[]={{.start=0,.end=3,.exit=AIR_RET,.result=0}};
+  AirFunction f={AIR_LITERAL(values,blocks),.asms=fragments,.nasms=2};
+  AirMachineCode code={0};
+  AirRelocs rel={0};
+  AirCompileError error={0};
+  static const uint8_t expected[]={0x0f,0xae,0xf0,0x90};
+  for(unsigned pass=0;pass<2;pass++){
+    assert(air_compile_detailed(AIR_TARGET_X64_SYSV,&f,&code,&rel,&error));
+    assert(!rel.count);
+    unsigned found=0;
+    for(size_t i=0;i+sizeof expected<=code.size;i++)
+      found+=!memcmp(code.bytes+i,expected,sizeof expected);
+    assert(found==1);
+    assert(!fragments[0].bytes&&!fragments[0].len&&!fragments[1].bytes&&!fragments[1].len);
+    air_machine_code_dispose(&code);
+    air_relocs_dispose(&rel);
+  }
+  assert(!air_compile_detailed(AIR_TARGET_X64_WIN64,&f,&code,&rel,&error));
+  assert(error.message&&strstr(error.message,"x86-64 SysV"));
+  assert(!code.bytes&&!rel.count);
+  fragments[0].bytes=expected;
+  fragments[0].len=sizeof expected;
+  assert(!air_compile_detailed(AIR_TARGET_X64_SYSV,&f,&code,&rel,&error));
+  assert(error.message&&strstr(error.message,"cannot carry raw bytes"));
+  assert(!code.bytes&&!rel.count);
+  fragments[0].bytes=NULL;
+  fragments[0].len=0;
+  fragments[0].x64_fragment=255;
+  assert(!air_compile_detailed(AIR_TARGET_X64_SYSV,&f,&code,&rel,&error));
+  assert(!code.bytes&&!rel.count);
+}
+
 int main(void) {
+  x64_native_fragments();
+  x64_abi_register_roles();
+  x64_abi_stack_contract();
+  x64_abi_register_homes();
   all_opcodes();
   explicit_segments();
   explicit_atomic_exchange();
+  explicit_x64_pause();
   relocs();
   diagnostics();
   risc_leaf_frames();

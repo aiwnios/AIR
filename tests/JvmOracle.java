@@ -71,6 +71,21 @@ public final class JvmOracle {
         }
     }
 
+    private static final BigInteger U64 = BigInteger.ONE.shiftLeft(64);
+    private static final BigInteger U128 = U64.shiftLeft(64).subtract(BigInteger.ONE);
+
+    private static void limbs(long alo, long ahi, long blo, long bhi) {
+        BigInteger a = unsigned(ahi).shiftLeft(64).or(unsigned(alo));
+        BigInteger b = unsigned(bhi).shiftLeft(64).or(unsigned(blo));
+        BigInteger sum = a.add(b).and(U128);
+        BigInteger lo = sum.and(U64.subtract(BigInteger.ONE)), hi = sum.shiftRight(64);
+        BigInteger shiftedHi = hi.shiftLeft(1).or(lo.shiftRight(63)).and(U64.subtract(BigInteger.ONE));
+        BigInteger shiftedLo = lo.shiftLeft(1).and(U64.subtract(BigInteger.ONE));
+        BigInteger mulHi = a.multiply(b).shiftRight(64).and(U64.subtract(BigInteger.ONE));
+        eq("128-bit limb mix", Limb128.calc(alo, ahi, blo, bhi),
+                shiftedLo.xor(shiftedHi).xor(mulHi).longValue());
+    }
+
     public static void main(String[] args) {
         long[] edges = {Long.MIN_VALUE, Long.MIN_VALUE + 1, -0x100000001L, -0x80000000L, -32768, -129, -128,
                 -1, 0, 1, 2, 7, 63, 127, 128, 255, 32767, 65535, 0x7fffffffL, 0xffffffffL, 0x100000000L,
@@ -87,6 +102,11 @@ public final class JvmOracle {
             for (long b : edges)
                 integers(a, b);
         }
+        limbs(0, 0, 0, 0);
+        limbs(1, 0, 2, 0);
+        limbs(-1, -1, -1, -1);
+        limbs(0x123456789abcdef0L, 0x0fedcba987654321L,
+                0xfedcba9876543210L, 0x123456789abcdef0L);
         Random random = new Random(0x4149524aL);
         for (int i = 0; i < 256; i++)
             integers(random.nextLong(), random.nextLong());

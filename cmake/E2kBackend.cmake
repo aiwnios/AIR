@@ -1,6 +1,9 @@
 # Shared by standalone AIR and by embedders building the C sources into their
 # own target. No native gateway is needed to emit e2k code on another host.
 set(_AIR_E2K_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../src")
+# This option changes only an already enabled E2K backend. It does not
+# turn on E2K for any standalone or embedding build.
+option(AIR_EXPERIMENTAL_E2K_VOLATILE "Preserve scalar volatile memory effects in native E2K AIR" ON)
 option(AIR_E2K_PROFILE "Count bridge calls and nested native entry depths" OFF)
 option(AIR_E2K_LINK_BYPASS "Enable experimental E2K guest link bypass" OFF)
 option(AIR_EXPERIMENTAL_E2K_SSA "Build bounded experimental E2K frame SSA" OFF)
@@ -35,6 +38,7 @@ function(air_attach_e2k_backend target)
     "${_AIR_E2K_SOURCE_DIR}/e2k_alloc.c"
     "${_AIR_E2K_SOURCE_DIR}/e2k_encode.c"
     "${_AIR_E2K_SOURCE_DIR}/e2k_sched.c")
-  target_compile_definitions(${target} PRIVATE AIR_ENABLE_E2K_BACKEND=1)
+  target_compile_definitions(${target} PRIVATE AIR_ENABLE_E2K_BACKEND=1
+    AIR_EXPERIMENTAL_E2K_VOLATILE=$<BOOL:${AIR_EXPERIMENTAL_E2K_VOLATILE}>)
   air_apply_e2k_options(${target})
 endfunction()

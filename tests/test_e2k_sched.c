@@ -244,6 +244,37 @@ static void memory(void) {
   air_e2k_schedule_dispose(&s);
 }
 
+static void volatile_memory(void) {
+  AirE2kInsn code[] = {
+    OP(LDD,R(4),R(1),IMM(0)), OP(LDD,R(5),R(2),IMM(0)),
+    OP(SDIVD,R(7),R(8),REG(R(9))), OP(STD,R(5),R(3),IMM(0)),
+    OP(LDW,R(6),R(1),IMM(0)), OP(ADDD,R(10),R(11),IMM(1))
+  };
+  code[0].memory = 7; /* An ordinarily independent frame bucket. */
+  code[3].volatile_memory = code[1].volatile_memory = 1;
+  for (unsigned isa = 3; isa <= 5; isa += 2) {
+    for (unsigned mode = 0; mode < 3; ++mode) {
+      unsigned flags = mode == 0 ? 0 : mode == 1 ? AIR_E2K_OPT_SCHED_L1 : AIR_E2K_OPT_SCHED_L2;
+      AirE2kSchedule s = {0};
+      assert(air_e2k_schedule_ex(code, LEN(code), isa, flags, &s));
+      check(code, LEN(code), isa, &s);
+      for (unsigned j = 0; j < 4; ++j) assert(cycleof(&s, j) < cycleof(&s, j+1));
+      assert(cycleof(&s, 5) <= cycleof(&s, 1)); /* Pure ALU still packs. */
+      air_e2k_schedule_dispose(&s);
+    }
+  }
+  AirE2kSchedule s = {0};
+  AirE2kInsn marked = code[1];
+  marked.speculative = 1;
+  assert(!air_e2k_schedule(&marked, 1, 3, &s));
+  marked = code[1]; marked.condition = P(0, 0);
+  assert(!air_e2k_schedule(&marked, 1, 3, &s));
+  marked = code[1]; marked.memory = 7;
+  assert(!air_e2k_schedule(&marked, 1, 3, &s));
+  marked = code[5]; marked.volatile_memory = 1;
+  assert(!air_e2k_schedule(&marked, 1, 3, &s));
+}
+
 static void controls(void) {
   AirE2kInsn code[] = {OP(CMPEDB,2,R(1),REG(R(2))), OP(MERGED,R(3),R(1),REG(R(2))),
                       {.control=AIR_E2K_IBRANCH,.condition=P(2,1),.src2=IMM(16)}};
@@ -446,6 +477,7 @@ int main(void) {
   width_and_literals();
   inputs_and_timing();
   memory();
+  volatile_memory();
   controls();
   reject();
   differential();

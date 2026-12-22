@@ -1,14 +1,77 @@
 #ifndef AIR_C23_IAS_X64_H
 #define AIR_C23_IAS_X64_H
+#include <stdbool.h>
+#include <stdint.h>
+#include "../../../include/air/x64_addr16.h"
+#include "../../../include/air/x64_mem_fields.h"
+struct AssemblairInsn;
 /* Encodes one AT&T instruction. The caller handles labels, comments, sections,
  * and numeric-local reference scoping. Offsets are relative to bytes[0].
  * Return: 1 success, 0 outside implemented subset, -1 malformed input.
  * Do not consume any output unless the return value is 1. */
+/* Target fixups, not host or object-format constants. The ELF sink translates
+ * them to its relocation numbers; raw/JIT tools do not require ELF headers. */
+typedef enum { AIR_X64_NO_FIXUP, AIR_X64_PC32, AIR_X64_PLT32,
+               AIR_X64_ABS32S } AirX64FixupKind;
 typedef struct {
   unsigned char bytes[15];
-  unsigned size, reloc_type, reloc_offset;
+  unsigned size;
+  AirX64FixupKind fixup_kind;
+  unsigned reloc_offset;
   long long addend;
   char symbol[256];
 } AirIasX64Insn;
+/* The eight resolved USE16 address forms supported by the HolyC assembler.
+ * Returns length 1..3, including the ModR/M; -1 leaves both outputs intact.
+ * dst and disp_size may independently be NULL (sizing-only). No opcode,
+ * prefix or relocation is emitted; the instruction caller owns those. */
+int air_ias_x86_addr16(const AirX86Addr16 *addr, unsigned char *dst, int64_t *disp_size);
+unsigned air_ias_x86_encode_address(const AirX86ResolvedAddr *addr, unsigned char dst[6]);
 int air_ias_x64_encode(const char *insn, AirIasX64Insn *out);
+/* Look up only verified vector encodings. Width 0 probes for a known mnemonic;
+ * use its exact XMM/YMM/ZMM width before building a typed instruction. The token
+ * register probe is dialect-neutral: callers strip any required '%' sigil. */
+unsigned air_ias_x64_vector_form(const char *mnemonic,unsigned width,bool fold);
+/* After parsing, select by exact register/memory roles, not just mnemonic and width. */
+unsigned air_ias_x64_select_vector_form(const char *mnemonic,bool fold,const struct AssemblairInsn *insn);
+/* Native HolyC admission for VEX-only multi-operand forms. Bit N denotes
+ * a generated VEX arity N with a possible memory or immediate operand. */
+unsigned air_ias_x64_vex_operand_arities(const char *mnemonic);
+unsigned air_ias_x64_select_vex_form(const char *mnemonic,const struct AssemblairInsn *insn);
+bool air_ias_x64_vector_register(const char *token,bool fold,unsigned *num,unsigned *width);
+/* Strip only a valid EVEX operand decoration; its index is checked against the
+ * generated vector descriptor after all operands have been parsed. */
+bool air_ias_x64_vector_decorate(char *token,bool att,unsigned arg,struct AssemblairInsn *insn);
+
+/* Typed subset, sharing the same encoding kernels and relocation finalizer.
+ * No text parser is used. Validation checks shape/name, not immediate fit.
+ * The typed encoder leaves *out unchanged unless it returns 1. */
+bool air_ias_x64_typed_shape(const struct AssemblairInsn *insn);
+int air_ias_x64_encode_typed(const struct AssemblairInsn *insn, AirIasX64Insn *out);
+/* The native HolyC adapter accepts only verified, three-register VEX forms.
+ * A width of zero with NULL output queries membership by mnemonic instead.
+ * Otherwise registers is the packed three-nibble Intel-order operand list. */
+int air_ias_x64_encode_vex_rrr(const char *mnemonic, unsigned width,
+                               unsigned registers, AirIasX64Insn *out);
+/* Cross-check the selected guest row against an admitted native form, then
+ * use the common emitter. GPR numbers 4..7 may carry bit 4 for AH..BH.
+ * Return 1 on success, 0 to retain legacy selection, -1 for high8/REX.
+ * Non-high8 byte rows optionally retain the guest's redundant REX.W. */
+int air_ias_x64_encode_plain_rr(const char *mnemonic, unsigned opcode,
+                               bool reg_is_dst, unsigned width,
+                               unsigned dst, unsigned src, bool guest_byte_rex_w,
+                               AirIasX64Insn *out);
+/* Emit a selected plain legacy group RI row through its checked generated
+ * fields. This accepts the signed fixed-operand contract, not symbols,
+ * accumulator aliases, memory, or low-byte/immediate-size guessing. */
+int air_ias_x64_encode_group_ri(const char *mnemonic, unsigned opcode,
+                               unsigned group, unsigned width, unsigned dst,
+                               int64_t value, AirIasX64Insn *out);
+/* Forced-near symbolic branch: condition codes 0..15, or JMP/CALL.
+ * The optional REX.W is a compatibility constraint. The shared encoder
+ * reports its effect on size/fixup offset; default clients stay canonical. */
+struct AssemblairSymbol;
+enum { AIR_X64_BRANCH_JMP=16, AIR_X64_BRANCH_CALL=17 };
+int air_ias_x64_encode_symbol_branch(const struct AssemblairSymbol *target,
+                                    unsigned branch, bool rex_w, AirIasX64Insn *out);
 #endif

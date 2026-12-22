@@ -40,6 +40,12 @@ typedef struct {
   uint8_t lat_fmul;       /* FP multiply latency. */
   uint8_t lat_fdiv;       /* FP divide/sqrt latency. */
   uint8_t prefer_latency; /* Non-zero for in-order/VLIW targets (RV64, E2K). */
+  /* Optional shared-CIR hazard certificates indexed by block number
+   * (air/hazard_certificate.h). When present, a conservative memory edge
+   * between two values the typed CIR proved independent is not added. NULL
+   * keeps the existing behavior. */
+  const AirCirHazardCertificate *hazard_certs;
+  unsigned nhazard_certs;
 } AirSchedTarget;
 
 typedef enum {
@@ -65,6 +71,7 @@ typedef struct {
   unsigned peak_fpr_after;
   unsigned crit_cycles_before;
   unsigned crit_cycles_after;
+  unsigned cert_edges_skipped; /* conservative alias edges dropped by proof */
 } AirSchedStats;
 
 /* Return the scheduling model for a target architecture. */

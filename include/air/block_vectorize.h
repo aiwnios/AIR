@@ -213,11 +213,13 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
     case AIR_SUB: if (e2k_arith) break; return 0;
 #endif
     case AIR_LOAD:
+      if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) return 0;
 #if AIR_EXPERIMENTAL_E2K_PACKED
       if (frame_iv && air_vec_frame_word(f,v)==frame_iv) break;
 #endif
       loads++; break;
     case AIR_STORE:
+      if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) return 0;
 #if AIR_EXPERIMENTAL_E2K_PACKED
       if (frame_iv && air_vec_frame_word(f,v)==frame_iv) {
         if (set) return 0;
@@ -455,7 +457,7 @@ static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w)
   for (unsigned i=0;i<f->nv;i++)
     switch (f->v[i].op) {
     case AIR_WASM_TRY: case AIR_WASM_LONGJMP: case AIR_WASM_AOT_YIELD:
-    case AIR_RAW_ASM: case AIR_BOUNDS_CHECK: case AIR_LADDR:
+    case AIR_RAW_ASM: case AIR_X64_PAUSE: case AIR_BOUNDS_CHECK: case AIR_LADDR:
       return 0;
     default: break;
     }

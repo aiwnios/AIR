@@ -51,6 +51,7 @@ static uint64_t x64_frame_weights(const AirFunction *f, const AirAllocation *a,
           off > (int64_t)f->neg_span + 16 - width) return 0;
       int slot = x64_frame_slot(f, off);
       if (slot < 0 || width != 8 || (v->aux & 32) ||
+          air_mem_is_volatile(v) || air_mem_has_unknown_mode(v) ||
           air_int_width(v->op == AIR_LOAD ? v->type : f->v[v->b].type) != 64) {
         /* Mark exactly the words overlapped by this non-candidate access. */
         if (off < 0 && off >= -8 * X64_FRAME_WORDS - 7) {

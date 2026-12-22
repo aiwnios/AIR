@@ -139,21 +139,87 @@ static WPair wdivide(Fn *s,WPair n,WPair d,bool sign,bool remainder,unsigned bit
   if(sign)out=wpsel(s,remainder?sn:wop(s,AIR_XOR,sn,sd),wneg(s,out),out);
   return out;
 }
+/* 16-byte atomics have no AIR instruction. Use the same libatomic entry
+   points GCC calls when the target has no inline 16-byte primitive; the AIR
+   call ABI already passes a two-eightbyte integer as a register pair and
+   captures a two-eightbyte result in a frame slot. */
+static CirType wscalar_type(unsigned bits){
+  return (CirType){.kind=CIR_INT,.bits=bits,.size=bits/8,.align=bits/8,.flags=CIR_UNSIGNED};
+}
+static WPair watomic_wpair(Fn *s,const char *name,unsigned *args,CirType *types,
+                           size_t argc,CirType ret){
+  unsigned slot=call(s,name,0,args,types,argc,ret,false,0);
+  return wread(s,slot);
+}
 /* Returns true when all instruction effects and the result are handled. */
 static bool wlower(Fn *s,const CirInst *i,unsigned *result){
   CirType t=i->type,l=i->a?s->values[i->a].type:(CirType){0},r=i->b?s->values[i->b].type:(CirType){0};
   if(i->op==CIR_CALL||i->op==CIR_PARAM)return false; /* ABI adapter owns both boundaries */
   if(!awide(t)&&!awide(l)&&!awide(r))return false;
+#if AIWN_BLOCK_WASM
+  /* The 16-byte atomic lowering calls libatomic, which WebAssembly does
+     not provide. Diagnose instead of emitting an unresolved import. */
+  if(i->op==CIR_ATOMIC_OP||
+     ((i->op==CIR_LOAD||i->op==CIR_STORE)&&(t.flags&CIR_ATOMIC)))
+    fe_error(i->loc,"16-byte atomics are not supported on WebAssembly");
+#endif
+#if defined(AIWN_JVM_HCRT_PROBE)
+  /* The JVM image has no libatomic binding either; its native atomics stop
+     at the scalar widths the JVM backend implements. */
+  if(i->op==CIR_ATOMIC_OP||
+     ((i->op==CIR_LOAD||i->op==CIR_STORE)&&(t.flags&CIR_ATOMIC)))
+    fe_error(i->loc,"16-byte atomics are not supported by the JVM image");
+#endif
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0,z=rawimm(s,0);
   WPair x={0},y={0},out={z,z};
   if(awide(l))x=wread(s,a);
   if(awide(r))y=wread(s,b);
   switch(i->op){
   case CIR_CONST:out=(WPair){rawimm(s,i->imm),rawimm(s,i->hi)};break;
-  case CIR_LOAD:out=wread(s,a);break;
+  case CIR_LOAD:
+    if(t.flags&CIR_ATOMIC){
+      CirType types[]={ptr_type(),wscalar_type(32)};
+      unsigned args[]={a,rawimm(s,5)}; /* __ATOMIC_SEQ_CST */
+      out=watomic_wpair(s,"__atomic_load_16",args,types,2,t);
+    }else out=wread(s,a);
+    break;
   case CIR_STORE:
-    if(t.flags&CIR_ATOMIC)fe_error(s->at,"wide atomic store requires an atomic implementation");
+    if(t.flags&CIR_ATOMIC){
+      CirType types[]={ptr_type(),t,wscalar_type(32)};
+      unsigned args[]={a,b,rawimm(s,5)};
+      (void)call(s,"__atomic_store_16",0,args,types,3,(CirType){.kind=CIR_VOID},false,0);
+      *result=0;return true;
+    }
     wwrite(s,a,wnorm(s,y,t));*result=0;return true;
+  case CIR_ATOMIC_OP:{
+    CirType ord=wscalar_type(32);unsigned order=rawimm(s,5);
+    if(i->imm==C_ATOMIC_LOAD){
+      CirType types[]={ptr_type(),ord};unsigned args[]={a,order};
+      out=watomic_wpair(s,"__atomic_load_16",args,types,2,t);
+    }else if(i->imm==C_ATOMIC_EXCHANGE){
+      CirType types[]={ptr_type(),t,ord};unsigned args[]={a,b,order};
+      out=watomic_wpair(s,"__atomic_exchange_16",args,types,3,t);
+    }else if(i->imm==C_ATOMIC_COMPARE){
+      /* libatomic's CAS takes the expected value by pointer and leaves the
+         actual value there on failure; the CIR result is that old value. */
+      unsigned exp=frame(s,16,16),desired=get(s,(CirId)i->hi);
+      wwrite(s,exp,wread(s,b));
+      CirType types[]={ptr_type(),ptr_type(),t,ord,ord};
+      unsigned args[]={a,exp,desired,order,order};
+      (void)call(s,"__atomic_compare_exchange_16",0,args,types,5,ord,false,0);
+      out=wread(s,exp);
+    }else{
+      const char *name=i->imm==C_ATOMIC_ADD?"__atomic_fetch_add_16":
+                       i->imm==C_ATOMIC_SUB?"__atomic_fetch_sub_16":
+                       i->imm==C_ATOMIC_AND?"__atomic_fetch_and_16":
+                       i->imm==C_ATOMIC_OR ?"__atomic_fetch_or_16":
+                       i->imm==C_ATOMIC_XOR?"__atomic_fetch_xor_16":NULL;
+      if(!name)fe_error(s->at,"unsupported wide atomic operation");
+      CirType types[]={ptr_type(),t,ord};unsigned args[]={a,b,order};
+      out=watomic_wpair(s,name,args,types,3,t);
+    }
+    break;
+  }
   case CIR_CAST:
     if(fp(t)){*result=wtofp(s,x,l,t);return true;}
     if(fp(l)){out=wfromfp(s,a,l);break;}
@@ -183,6 +249,5 @@ static bool wlower(Fn *s,const CirInst *i,unsigned *result){
   case CIR_PARAM:fe_error(s->at,"wide integer parameter requires SysV two-eightbyte ABI lowering");
   default:fe_error(s->at,"unhandled wide integer instruction %d",i->op);
   }
-  if(t.flags&CIR_ATOMIC && i->op==CIR_LOAD)fe_error(s->at,"wide atomic load requires an atomic implementation");
   *result=whome(s,out,t);return true;
 }

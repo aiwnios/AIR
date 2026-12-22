@@ -17,7 +17,7 @@ import subprocess as sp
 import tempfile
 
 ROOT=Path(__file__).resolve().parents[3]
-SRC=ROOT/'tools/c23/frontend'
+SRC=ROOT/'c23/frontend'
 GCC_RUN=["va-opt.c",*(f"va-opt-{n}.c" for n in (2,3,4,5,7,8,9,10)),
          *(f"embed-{n}.c" for n in (1,2,13,15,17,20,21,22,23,24,25,28,29))]
 GCC_FAIL=["va-opt-6.c","va-opt-error.c",*(f"embed-{n}.c" for n in (3,4,7,8,9,16,18,27))]

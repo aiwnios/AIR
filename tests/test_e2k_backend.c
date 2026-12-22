@@ -9,6 +9,7 @@
 #include "../src/e2k_encode.h"
 #include "../src/e2k_decode.h"
 #include "../src/e2k_bridge.h"
+#include "../src/private.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -919,7 +920,52 @@ static void ifconv_promoted_frame_reg(void) {
   release(callee);
 }
 
+static void volatile_backend_option(void) {
+  for (unsigned direct = 0; direct < 2; ++direct) {
+    AirValue v[] = {ARG(0), {.op=AIR_LOAD,.a=0,.aux=8 | AIR_MEM_VOLATILE,.line=17}, IMM(42)};
+    AirBlock b[] = {RET(0, COUNT(v), 2)};
+    AirFunction f = FN(v, b, 1);
+    AirMachineCode mc = {0};
+    AirCompileError err = {0};
+    int ok = direct ? air_compile_e2k(&f, &mc, NULL, &err) :
+                      air_compile_detailed(AIR_TARGET_E2K, &f, &mc, NULL, &err);
+    if (AIR_EXPERIMENTAL_E2K_VOLATILE) {
+      CHECK(ok && mc.bytes && mc.size);
+      air_machine_code_dispose(&mc);
+    } else {
+      CHECK(!ok && !mc.bytes && !mc.size && err.line == 17 && err.message &&
+            !strcmp(err.message, "volatile AIR memory is unsupported on this target"));
+    }
+  }
+}
+
+static void invalid_memory_modes(void) {
+  AirValue v[] = {ARG(0), {.op=AIR_LOAD,.a=0,.aux=8,.line=17}};
+  AirBlock b[] = {RET(0, COUNT(v), 1)};
+  AirFunction f = FN(v, b, 1);
+  f.skip_verify = 1;
+  for (unsigned mode = 0; mode < 2; ++mode) {
+    f.is_aot = mode;
+    for (unsigned j = 0; j < 5; ++j) {
+      v[1].aux = j == 0 ? 8 | (2 * AIR_MEM_VOLATILE) :
+                 (j == 1 ? 0 : j == 2 ? 8 | 32 : 8) | AIR_MEM_VOLATILE;
+      v[1].imm = j == 3;
+      v[1].a = j == 4;
+      AirMachineCode mc = {0};
+      AirRelocs rs = {0};
+      AirCompileError err = {0};
+      CHECK(!air_compile_detailed(AIR_TARGET_E2K, &f, &mc, &rs, &err));
+      CHECK(!mc.bytes && !mc.size && !rs.items && !rs.count && err.line == 17);
+      CHECK(!air_compile_e2k(&f, &mc, &rs, &err));
+      CHECK(!mc.bytes && !mc.size && !rs.items && !rs.count && err.line == 17 &&
+            err.message && !strcmp(err.message, "invalid AIR memory mode"));
+    }
+  }
+}
+
 int main(void) {
+  volatile_backend_option();
+  invalid_memory_modes();
   leaves();
   control_flow();
   loop_entries();

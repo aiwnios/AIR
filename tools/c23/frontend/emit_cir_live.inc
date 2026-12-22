@@ -8,6 +8,9 @@ typedef struct {
   Var **work,**named_data;
   size_t used,cap,nnamed;
   bool conservative;
+  /* A dead arm was skipped but may emit assembler, so the conservative walk
+   * has to be replayed for this function. */
+  bool need_conservative;
 } CReach;
 static bool scoped_storage(const Var *v){
   return v&&v->kind==V_OBJECT&&v->block_static&&v->defined&&!v->external;
@@ -80,10 +83,15 @@ static void live_asm(CReach *r,const char *text) {
 }
 static void live_stmt(CReach *r,const Stmt *s);
 static void live_expr(CReach *r,const Expr *e);
+static bool live_may_emit_asm_stmt(const Stmt *s);
+static bool live_may_emit_asm_expr(const Expr *e);
 static void live_type(CReach *r,const Type *t) {
   for(;t&&(t->kind==TY_PTR||t->kind==TY_ARRAY||t->kind==TY_FN);t=t->base){
     if(t->typeof_operand)live_expr(r,t->typeof_operand);
-    if(t->vla_count)live_expr(r,t->vla_count);
+    if(t->vla_count){
+      if(!r->conservative&&live_may_emit_asm_expr(t->vla_count))r->need_conservative=true;
+      live_expr(r,t->vla_count);
+    }
   }
 }
 static void live_expr(CReach *r,const Expr *e) {
@@ -101,13 +109,18 @@ static void live_expr(CReach *r,const Expr *e) {
       live_expr(r,e->a);
       if(e->kind==X_COND){
         if(a!=0&&e->b!=e->a)live_expr(r,e->b);
+        else if(live_may_emit_asm_expr(e->b))r->need_conservative=true;
         if(a!=1)live_expr(r,e->c);
+        else if(live_may_emit_asm_expr(e->c))r->need_conservative=true;
       }else if(a!=(e->kind==X_LOR))live_expr(r,e->b);
+      else if(live_may_emit_asm_expr(e->b))r->need_conservative=true;
       continue;
     }
+    if(e->kind==X_PREFETCH)r->need_conservative=true;
     if(e->kind==X_CALL){
       CInlinePlan plan;
       if(cinline_plan(e,&plan)){
+        r->need_conservative=true;
         live_expr(r,e->b);
         /* A direct, proven inlined call does not need an ELF function,
            but its asm/return still refer to ordinary source objects. */
@@ -142,6 +155,7 @@ static void live_stmt(CReach *r,const Stmt *s) {
       if(!s->var->block_static)live_expr(r,s->var->initializer);
     }
     if(s->assembly){
+      r->need_conservative=true;
       live_asm(r,s->assembly->text);
       for(FeAsmArg *a=s->assembly->inputs;a;a=a->next)live_expr(r,a->expr);
       for(FeAsmArg *a=s->assembly->outputs;a;a=a->next)live_expr(r,a->expr);
@@ -149,7 +163,9 @@ static void live_stmt(CReach *r,const Stmt *s) {
     int truth=!r->conservative&&s->kind==S_IF?cstatic_truth(s->expr):-1;
     live_stmt(r,s->initial);
     if(truth!=0||live_alternate_entry(s->body,false))live_stmt(r,s->body);
+    else if(live_may_emit_asm_stmt(s->body))r->need_conservative=true;
     if(truth!=1||live_alternate_entry(s->other,false))live_stmt(r,s->other);
+    else if(live_may_emit_asm_stmt(s->other))r->need_conservative=true;
   }
 }
 static bool live_may_emit_asm_stmt(const Stmt *s);
@@ -205,8 +221,12 @@ static void live_definitions(Var *globals) {
     }
     Type *ft=v->definition_type?v->definition_type:v->type;
     /* If CIR lowering must retain unreachable assembler fragments, that
-       function's AST liveness must also retain otherwise dead references. */
-    r.conservative=live_may_emit_asm_stmt(v->body);
+       function's AST liveness must also retain otherwise dead references.
+       Rather than pre-scanning the whole body, walk once and replay the walk
+       conservatively only if a skipped arm turned out to contain assembler
+       (the replay marks a superset, so the final reachability is identical). */
+    r.conservative=false;
+    r.need_conservative=false;
     for(Var *p=ft->params;p&&!r.conservative;p=p->next)
       r.conservative=live_may_emit_asm_type(p->declared_param_type?p->declared_param_type:p->type);
     for(Var *p=ft->params;p;p=p->next)
@@ -214,5 +234,11 @@ static void live_definitions(Var *globals) {
     clocal_truth(v);
     cinline_aliases(v);
     live_stmt(&r,v->body);
+    if(r.need_conservative&&!r.conservative){
+      r.conservative=true;
+      for(Var *p=ft->params;p;p=p->next)
+        live_type(&r,p->declared_param_type?p->declared_param_type:p->type);
+      live_stmt(&r,v->body);
+    }
   }
 }

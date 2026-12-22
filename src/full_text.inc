@@ -97,7 +97,7 @@ static const char *full_meta(Program *p, int n, char **w) {
     if (!f->call_args) f->call_args = calloc(FULL_MAX_VALUES,sizeof *f->call_args);
     if (!f->call_args) return "out of memory";
     f->call_argcap = FULL_MAX_VALUES;
-    f->call_args[f->ncall_args++] = (AirCallArg){a[0],(uint8_t)a[1]};
+    f->call_args[f->ncall_args++] = (AirCallArg){.val=a[0],.is_f64=(uint8_t)a[1]};
   } else if (word(w[0],"call")) {
     int idx, imm;
     if (n != 11 || f->ncalls == FULL_MAX_VALUES) return "wrong call metadata field count or limit";
@@ -153,8 +153,87 @@ static const char *full_value(Program *p, int n, char **w) {
   return NULL;
 }
 
+static int text_memory_operand(const AirFunction *f, unsigned start, unsigned i, unsigned id) {
+  if (!air_operand(start,i,id)) return 0;
+  const AirValue *v=&f->v[id];
+  AirOp op=v->op;
+  return (unsigned)v->type < AIR_TYPE_COUNT && (unsigned)op < AIR_OP_COUNT &&
+         op!=AIR_NOP && op!=AIR_VSET && op!=AIR_STORE;
+}
+
+const char *air_text_version_header(AirTextVersion version) {
+  switch (version) {
+  case AIR_TEXT_V3: return "air 3\n";
+  case AIR_TEXT_V3_1: return "air 3.1\n";
+  default: return NULL;
+  }
+}
+
+size_t air_text_format_memory_record(char *out, size_t cap, AirTextVersion version,
+                                     const AirFunction *f, unsigned block, unsigned id) {
+  static const char *const types[AIR_TYPE_COUNT] = {
+    [AIR_I64]="i64", [AIR_U64]="u64", [AIR_BOOL]="bool", [AIR_F64]="f64", [AIR_F32]="f32",
+    [AIR_I8]="i8", [AIR_U8]="u8", [AIR_I16]="i16", [AIR_U16]="u16",
+    [AIR_I32]="i32", [AIR_U32]="u32"
+  };
+  if (!air_text_version_header(version) || !f || !f->v || !f->block ||
+      f->nv>FULL_MAX_VALUES || f->nb>FULL_MAX_BLOCKS || block>=f->nb) return 0;
+  const AirBlock *b=&f->block[block];
+  if (id<b->start || id>=b->end || b->end>f->nv) return 0;
+  const AirValue *v=&f->v[id];
+  if (!air_is_scalar_memory(v->op) || (unsigned)v->type>=AIR_TYPE_COUNT || !types[v->type] ||
+      air_mem_has_unknown_mode(v) || (air_mem_is_volatile(v) && version!=AIR_TEXT_V3_1) ||
+      v->c || (v->op==AIR_LOAD && v->b) || !text_memory_operand(f,b->start,id,v->a) ||
+      (v->op==AIR_STORE && !text_memory_operand(f,b->start,id,v->b)) ||
+      !air_volatile_mode_valid(f,v)) return 0;
+  char record[96];
+  int n=snprintf(record,sizeof record,"%u = %s %s %u %u 0 %d 0\n",
+                  id,air_opcode_name(v->op),types[v->type],v->a,v->b,v->aux);
+  if (n<=0 || (size_t)n>=sizeof record) return 0;
+  if (out && cap>(size_t)n) memcpy(out,record,(size_t)n+1);
+  return (size_t)n;
+}
+
+static int text_is_volatile_store(const AirFunction *f, unsigned id) {
+  return f->v[id].op == AIR_STORE && air_mem_is_volatile(&f->v[id]);
+}
+
+/* The generic native validator accepts trusted legacy records and checks
+ * index ranges. The versioned text extension does not expose a store's
+ * placeholder ID as a produced value, including through call metadata. */
+static const char *full_validate_volatile_results(Program *p) {
+  const AirFunction *f = &p->f;
+  for (unsigned k=0;k<f->nb;++k) {
+    const AirBlock *b=&f->block[k];
+    if (air_exit_has_value(b->exit) && text_is_volatile_store(f,b->result)) {
+      p->line=(unsigned)b->line;
+      return "volatile store has no result";
+    }
+    for (unsigned i=b->start;i<b->end;++i) {
+      const AirValue *v=&f->v[i];
+      int n=air_arity(v->op);
+      int bad=(n>=1 && text_is_volatile_store(f,v->a)) ||
+              (n>=2 && text_is_volatile_store(f,v->b)) ||
+              (n>=3 && text_is_volatile_store(f,v->c));
+      if (v->op==AIR_CALL) {
+        const AirCall *call=&f->calls[v->aux];
+        bad=(!call->is_short && text_is_volatile_store(f,v->a)) ||
+            (call->has_vargc_val && text_is_volatile_store(f,call->vargc_val));
+        for (unsigned j=0;!bad && j<call->nargs;++j)
+          bad=text_is_volatile_store(f,f->call_args[call->arg_start+j].val);
+      }
+      if (bad) {
+        p->line=(unsigned)v->line;
+        return "volatile store has no result";
+      }
+    }
+  }
+  return NULL;
+}
+
 static const char *full_validate(Program *p) {
   AirFunction *f = &p->f;
+  int volatile_store = 0;
   if (!f->nb || !p->sealed) return "missing block or final terminator";
   for (unsigned j=0;j<f->ncalls;j++) {
     const AirCall *c = &f->calls[j];
@@ -202,10 +281,23 @@ static const char *full_validate(Program *p) {
       case AIR_X64_CTZ:
         if (v->aux != 4 && v->aux != 8) return "invalid x64 ctz width";
         break;
+      case AIR_LOAD: case AIR_STORE:
+        if (air_mem_has_unknown_mode(v)) return "unknown AIR memory mode bits";
+        if (air_mem_is_volatile(v)) {
+          if (p->version != AIR_TEXT_V3_1)
+            return "volatile memory mode requires explicit 'air 3.1'";
+          if (v->c || (v->op==AIR_LOAD && v->b) || !text_memory_operand(f,b->start,i,v->a) ||
+              (v->op==AIR_STORE && !text_memory_operand(f,b->start,i,v->b)) ||
+              !air_volatile_mode_valid(f,v)) return "invalid volatile memory operands or mode";
+          volatile_store |= v->op == AIR_STORE;
+        } else if (width!=1 && width!=2 && width!=4 && width!=8) {
+          return "invalid memory width";
+        }
+        break;
       case AIR_ATOMIC_RMW:
         if (((v->aux >> 4) & 15) > 4 || (unsigned)v->aux > 0x148) return "invalid atomic operation";
         /* fall through */
-      case AIR_LOAD: case AIR_STORE: case AIR_BOUNDS_CHECK: case AIR_ATOMIC_CAS:
+      case AIR_BOUNDS_CHECK: case AIR_ATOMIC_CAS:
         if (width!=1 && width!=2 && width!=4 && width!=8) return "invalid memory width";
         break;
       case AIR_MEMSET_SMALL:
@@ -235,5 +327,5 @@ static const char *full_validate(Program *p) {
     }
   }
   if (!air_valid(f)) return "invalid AIR block, operand, or metadata reference";
-  return NULL;
+  return volatile_store ? full_validate_volatile_results(p) : NULL;
 }

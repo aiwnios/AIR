@@ -5,8 +5,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Borrowed inputs; all section and symbol indices are zero-based. Use ELF
-   constants from <elf.h>. Pass NULL data for NOBITS. Sizes are bytes. */
+/* Borrowed inputs; all section and symbol indices are zero-based. Use the
+   AMD64 ELF constants. Pass NULL data for NOBITS. Sizes are bytes. */
 struct IasElfSection {
     const char *name;
     uint32_t type;
@@ -26,6 +26,24 @@ struct IasElfReloc {
     uint64_t offset;
     int64_t addend;
 };
+struct IasElfTarget {
+    uint16_t machine;     /* EM_X86_64, EM_AARCH64, or EM_RISCV */
+    uint8_t osabi;        /* ELFOSABI_NONE (0) */
+    uint8_t abi_version;  /* 0 */
+    uint32_t flags;       /* 0 for x86-64/AArch64; EF_RISCV_* ABI flags for RV64 */
+};
+/* Write one little-endian ELF64 ET_REL for the requested target to a fresh
+   binary stream; no seeking. 0 on success, -1 + diagnostic on failure. Caller
+   must check fclose as usual. Supported relocation types per target:
+     - EM_X86_64: static AMD64 relocation set (unchanged)
+     - EM_AARCH64: R_AARCH64_JUMP26, R_AARCH64_CALL26
+     - EM_RISCV: R_RISCV_JAL
+   All other relocation types and targets are rejected. */
+int ias_elf_write_ex(FILE *out, const struct IasElfTarget *target,
+                     const struct IasElfSection *secs, size_t ns,
+                     const struct IasElfSymbol *syms, size_t ny,
+                     const struct IasElfReloc *rels, size_t nr,
+                     char *error, size_t cap);
 /* Write one AMD64 ELF64 ET_REL to a fresh binary stream; no seeking. 0 on
    success, -1 + diagnostic on failure. Caller must check fclose as usual.
    Emit .note.GNU-stack and any STT_SECTION relocation targets explicitly.

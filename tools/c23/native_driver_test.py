@@ -57,6 +57,11 @@ def check_debug_and_exception_flags(run, frontend, work, env):
         macros = invoke("-fno-exceptions", "-E", "-dM", "main.c")
         assert not macros.stderr and b"__EXCEPTIONS" not in macros.stdout
 
+    # The driver accepts an explicit reflection opt-out; it is the default and
+    # must not change the emitted code.
+    plain = run("-S", "-o", "-", "main.c")
+    quiet = run("-fno-reflection", "-S", "-o", "-", "main.c")
+    assert not quiet.stderr and quiet.stdout == plain.stdout
     (work / "compat.rsp").write_text('-fexceptions -fno-exceptions -g3 -g3 "first file.c" main.c\n')
     linked = run("@compat.rsp", "-o", "compat")
     debug_warning(linked, "-g3")

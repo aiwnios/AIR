@@ -39,7 +39,8 @@ static void place_both(PlacementText *out,PlacementText *measure,const char *p,s
   place_write(out,p,n);place_write(measure,p,n);
 }
 static const char *place_space(const char *p,const char *end){
-  while(p<end&&(*p==' '||*p=='\t'||*p=='\r'))p++;return p;
+  while(p<end&&(*p==' '||*p=='\t'||*p=='\r'))p++;
+  return p;
 }
 static bool place_eq(const char *p,size_t n,const char *name){
   return strlen(name)==n&&!memcmp(name,p,n);

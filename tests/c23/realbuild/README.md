@@ -121,3 +121,35 @@ unless the pinned revisions already exist in the cache (a directory of Git
 repositories named by project). Also required: GCC, GNU binutils, Python 3.11+,
 Tcl and strace. This is native Linux x86-64 correctness coverage. It does not
 gate on timing or claim to replace the full upstream GCC/Clang test suites.
+
+### SQLite compile memory regression
+
+The Linux x86-64 memory gate compiles the official SQLite 3.46.1 amalgamation
+with native AIRcc, `-O2`, and the same feature flags as the correctness gate
+above. The archive is verified against a pinned SHA-256 before extraction.
+The compiler and its descendants inherit a per-process 768 MiB address-space
+limit. A successful compile must also peak at or below 512 MiB RSS, measured
+by Linux child accounting, and finish within 90 seconds. This runs as one
+serial compile, not a timing benchmark or a budget for all SQLite builds.
+These limits leave headroom over the measured ~199 MiB and reject the
+pre-fix ~1.34 GiB recursive type-registration regression.
+
+From the monorepo root, using the standalone AIRcc build:
+
+```sh
+curl -fL https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip \
+  -o /tmp/sqlite-amalgamation-3460100.zip
+python3 compiler/tests/c23/realbuild/sqlite_memory_gate.py \
+  --aircc build-aircc/aircc --sqlite-zip /tmp/sqlite-amalgamation-3460100.zip
+```
+
+With a predownloaded archive the gate runs offline. It links the generated
+object with a small hosted C probe and checks a query result. The host compiler
+never compiles the SQLite source. The quick `air_reflect_recursive_graph`
+CTest separately guards recursive descriptor identity without any download.
+
+For an AIRcc build configured with `-DAIR_ENABLE_REFLECTION=ON`, repeat the
+same command with `--reflection` to test whole-translation-unit descriptor
+collection under the same budgets. CI runs both commands serially, in
+separate processes for independent peak RSS, and requires the explicit mode
+to produce a valid ARRF reflection registry as well as a working SQLite object.

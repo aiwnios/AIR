@@ -8,7 +8,7 @@
 static const unsigned char magic[] = AIR_C23_LTO_MAGIC, thin_magic[] = AIR_C23_THIN_MAGIC;
 enum { LTO_STEPS=AIR_C23_LTO_STEPS, LTO_ARGS=4, LTO_NAME=AIR_C23_LTO_NAME, LTO_RAW_IDS=128,
        LTO_DEFS=AIR_C23_LTO_DEFS, LTO_RECIPES=AIR_C23_LTO_RECIPES, LTO_FILE=AIR_C23_LTO_FILE };
-enum { LTO_I32=1, LTO_U32, LTO_I64, LTO_U64 };
+enum { LTO_I32=1, LTO_U32, LTO_I64, LTO_U64, LTO_AGG=7 };
 typedef struct { uint8_t op, type, a, b; uint64_t imm; } Step;
 typedef struct { uint16_t sig; uint8_t nsteps, result; Step steps[LTO_STEPS]; } Recipe;
 typedef struct { const char *name; Recipe *recipe; } Definition;
@@ -16,6 +16,13 @@ typedef struct { Definition *data; size_t len, cap; } Definitions;
 typedef struct { const unsigned char *p, *end; const char *path; } Reader;
 
 static unsigned c_int_code(const Type *t) {
+  /* One coarse aggregate code: Full LTO compares exact CIR types before
+   * importing, and Thin LTO declines aggregate signatures below. */
+  if(t&&(t->kind==TY_STRUCT||t->kind==TY_UNION))return LTO_AGG;
+  /* Pointers share the AIR 64-bit word class, so calls that pass or return
+   * them can use the same summary signature as u64. */
+  if(t&&t->kind==TY_PTR&&t->size==8&&t->align==8&&!t->is_atomic&&!t->is_volatile&&
+     !t->address_space)return LTO_U64;
   if(!t||t->kind!=TY_INT||t->rank<3||t->rank>5||t->is_atomic||t->is_volatile||
      t->address_space||t->bits!=(t->rank==3?32u:64u)||t->size!=t->bits/8||t->align!=t->size)return 0;
   return 1+2*(t->rank-3)+t->uns;
@@ -33,6 +40,7 @@ unsigned cir_lto_signature(const Type *ft) {
 }
 static unsigned sig_type(unsigned sig,unsigned n) {
   unsigned code=(sig>>(3*n))&7;
+  if(code==LTO_AGG)return LTO_AGG;
   return code>2 ? 3+((code-1)&1) : code;
 }
 static unsigned sig_params(unsigned sig) {
@@ -41,11 +49,26 @@ static unsigned sig_params(unsigned sig) {
   return n;
 }
 static unsigned cir_code(CirType t) {
+  if(t.kind==CIR_AGG)return LTO_AGG;
+  /* A pointer is an AIR word; the signature model treats it as u64. */
+  if(t.kind==CIR_PTR&&!t.flags&&!t.abi&&t.bits==64&&t.size==8&&t.align==8)return LTO_U64;
   if(t.kind!=CIR_INT||(t.flags&~CIR_UNSIGNED)||t.abi||
      (t.bits!=32&&t.bits!=64)||t.size!=t.bits/8||t.align!=t.size)return 0;
   return (t.bits==32?LTO_I32:LTO_I64)+!!(t.flags&CIR_UNSIGNED);
 }
+unsigned cir_lto_word_signature(CirType ret,const CirType *args,size_t nargs) {
+  unsigned sig=cir_code(ret);
+  if(!sig)return 0;
+  for(size_t n=0;n<nargs;n++){
+    unsigned code=args?cir_code(args[n]):0;
+    if(!code||n>=4)return 0;
+    sig|=code<<(3*(n+1));
+  }
+  return sig;
+}
+
 static CirType code_type(unsigned code) {
+  if(code==LTO_AGG)return (CirType){.kind=CIR_AGG,.bits=64,.size=8,.align=8};
   unsigned size=code<=LTO_U32?4:8;
   return (CirType){.kind=CIR_INT,.flags=(code&1)?0:CIR_UNSIGNED,.bits=size*8,.size=size,.align=size};
 }
@@ -86,7 +109,7 @@ static unsigned arity(unsigned op) {
 }
 static bool valid_step(const Step *s,const uint8_t *types,unsigned used) {
   unsigned n=arity(s->op);
-  if(n>2||!s->type||s->type>LTO_U64)return false;
+  if(n>2||!s->type||s->type>LTO_AGG)return false;
   if(n==0)return !s->a&&!s->b;
   if(!s->a||s->a>used||s->imm)return false;
   if(n==1)return !s->b&&(s->op==CIR_CAST||types[s->a]==s->type);
@@ -156,7 +179,7 @@ static void check_scope(const CirModule *m) {
     if(f->section)fe_error(f->loc,"AIR LTO does not support explicit function sections: %s",f->name);
     if(f->ms_abi||f->x64_isa)fe_error(f->loc,"AIR LTO supports only the base x86-64 SysV target");
     for(size_t b=0;b<f->len;++b)for(size_t j=0;j<f->blocks[b].len;++j)
-      if(f->blocks[b].inst[j].op==CIR_ASM)
+      if(cir_opaque_memory_barrier(&f->blocks[b].inst[j]))
         fe_error(f->blocks[b].inst[j].loc,"AIR LTO does not support inline assembly");
   }
 }
@@ -323,6 +346,8 @@ static const Recipe *candidate(const CirModule *m,const Definitions *defs,const 
   if(!d||!d->recipe||!default_visibility(m,i->sym))return NULL;
   const Recipe *r=d->recipe;
   unsigned sig=i->subop|((unsigned)i->lto_sig_hi<<8);
+  for(unsigned q=0;q<=sig_params(sig);q++)
+    if(sig_type(sig,q)==LTO_AGG)return NULL; /* exact aggregate ABI is Full-only */
   if(sig!=r->sig||cir_code(i->type)!=sig_type(sig,0)||cir_nargs(i)!=sig_params(sig))
     fe_error(i->loc,"AIR LTO incompatible declaration for '%s'",i->sym);
   const CirType *at=cir_arg_types(i);

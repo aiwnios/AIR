@@ -13,7 +13,7 @@ checkout; do not commit its source or a generated report to AIR.
     test "$(git -C "$llvm" rev-parse HEAD)" = 392dfff97d29b59d77e5cac6d4b6ef2585fe7117
 
     python3 tests/c23/clang/full.py --source-dir "$llvm" \
-      --aircc /path/to/build/aircc --air-include "$PWD/tools/c23/frontend/include" \
+      --aircc /path/to/build/aircc --air-include "$PWD/c23/frontend/include" \
       --clang /usr/bin/clang --filecheck /usr/bin/FileCheck \
       --jobs 8 --json /tmp/air-clang-full.json
 

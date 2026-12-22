@@ -1,4 +1,9 @@
 #undef NDEBUG
+/* The bootstrap variant runs this same oracle against the checked-in
+ * AIRRules snapshot instead of the build-tree generated C. */
+#if defined(AIR_FORCE_BOOTSTRAP_RULES) && AIR_FORCE_BOOTSTRAP_RULES
+#undef AIR_USE_GENERATED_REWRITE_RULES
+#endif
 #include <assert.h>
 
 #include "air/block_licm.h"
@@ -24,6 +29,57 @@ static void check_diamond(void) {
   assert(!air_cfg_dominator_chain(&cfg, 6));
 }
 
+static void check_acyclic_predecessors(void) {
+  AirBlock blocks[] = {
+    TARGET(AIR_JNZ, 3), TARGET(AIR_JMP, 2), END(AIR_RET),
+    TARGET(AIR_JMP, 2), TARGET(AIR_JMP, 2),
+  };
+  AirFunction f = {.block=blocks,.nb=5};
+  uint64_t incoming=UINT64_MAX, full[AIR_CFG_MAX_BLOCKS];
+  AirCfg cfg;
+  /* The higher numbered B3 enters an already visited return. B4 is
+   * unreachable and must not enter the proof despite the same target. */
+  assert(air_cfg_walk_acyclic(&f,2,&incoming));
+  assert(air_cfg_analyze_predecessors(&f,&cfg,full) && !cfg.headers);
+  assert(incoming==full[2] && incoming==(BIT(1)|BIT(3)));
+  blocks[3].target=0;
+  assert(!air_cfg_walk_acyclic(&f,2,&incoming));
+  assert(air_cfg_maybe_has_loop(&f) && incoming==(BIT(1)|BIT(3)));
+}
+
+static void check_exact_edges(void) {
+  AirBlock blocks[] = {
+    END(AIR_NEXT), TARGET(AIR_JNZ,3), TARGET(AIR_JMP,4),
+    TARGET(AIR_JMP,4), TARGET(AIR_JNZ,1), END(AIR_RET), TARGET(AIR_JMP,4),
+  };
+  AirFunction f = {.block=blocks,.nb=7};
+  AirCfg cfg;
+  AirCfgEdgeFact edge;
+  assert(air_cfg_analyze(&f,&cfg));
+  assert(air_cfg_query_edge(&f,&cfg,0,1,&edge)&&edge.kind==AIR_CFG_EDGE_NEXT&&!edge.backedge);
+  assert(air_cfg_query_edge(&f,&cfg,1,2,&edge)&&edge.kind==AIR_CFG_EDGE_NOT_TAKEN&&!edge.backedge);
+  assert(air_cfg_query_edge(&f,&cfg,1,3,&edge)&&edge.kind==AIR_CFG_EDGE_TAKEN&&!edge.backedge);
+  assert(air_cfg_query_edge(&f,&cfg,2,4,&edge)&&edge.kind==AIR_CFG_EDGE_JUMP&&!edge.backedge);
+  assert(air_cfg_query_edge(&f,&cfg,3,4,&edge)&&edge.kind==AIR_CFG_EDGE_JUMP&&!edge.backedge);
+  assert(air_cfg_query_edge(&f,&cfg,4,1,&edge)&&edge.kind==AIR_CFG_EDGE_TAKEN&&edge.backedge);
+  assert(edge.from==4&&edge.to==1);
+  assert(!air_cfg_query_edge(&f,&cfg,6,4,&edge)); /* Unreachable predecessor. */
+  assert(!air_cfg_query_edge(&f,&cfg,4,3,&edge)); /* Reachable but not an edge. */
+  blocks[1].target=2;
+  assert(air_cfg_analyze(&f,&cfg));
+  assert(!air_cfg_query_edge(&f,&cfg,1,2,&edge)); /* Two arms, one destination. */
+  AirSwitchCase cases[]={{.key=123,.block=2}};
+  AirSwitch table[]={{.count=1,.default_block=2}};
+  f.switches=table; f.nswitches=1; f.switch_cases=cases; f.nswitch_cases=1;
+  blocks[1].exit=AIR_SWITCH; blocks[1].target=0;
+  assert(air_cfg_analyze(&f,&cfg)); /* A case and the default share a target. */
+  assert(!air_cfg_query_edge(&f,&cfg,1,2,&edge));
+  blocks[1].exit=AIR_JNZ; blocks[1].target=UINT32_MAX;
+  assert(!air_cfg_analyze(&f,&cfg));
+  assert(!air_cfg_query_edge(&f,&cfg,1,2,&edge));
+  assert(edge.from==4&&edge.to==1&&edge.kind==AIR_CFG_EDGE_TAKEN&&edge.backedge);
+}
+
 static void check_nested_loops(void) {
   AirBlock blocks[] = {
     END(AIR_NEXT), TARGET(AIR_JNZ, 7),
@@ -42,6 +98,46 @@ static void check_nested_loops(void) {
   assert(cfg.dedicated_preheaders == BIT(1)); /* Inner entry is conditional. */
   const uint8_t dom[] = {0, 0, 1, 2, 3, 2, 5, 1};
   assert(!memcmp(cfg.idom, dom, sizeof dom));
+}
+
+/* The generated rule owns an ordinary jump's target/next edit only.
+ * A live effect stops the frozen chain; an address-taken block is not
+ * renumbered, and the old conditional edit alone clears its result. */
+static void check_generated_forwarding(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=19},
+    {.op=AIR_X64_PAUSE,.type=AIR_U64,.line=701,.debug_location=81},
+    {.op=AIR_LADDR,.type=AIR_U64,.aux=3,.line=703,.debug_location=83},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=37},
+  };
+  AirBlock b[] = {
+    {.end=1,.exit=AIR_JNZ,.target=3,.result=0,.line=200},
+    {.start=1,.end=1,.exit=AIR_JMP,.target=3,.line=201},
+    {.start=1,.end=2,.exit=AIR_RET,.result=1,.line=202},
+    {.start=2,.end=2,.exit=AIR_JMP,.target=4,.line=203},
+    {.start=2,.end=3,.exit=AIR_JMP,.target=6,.line=204},
+    {.start=3,.end=4,.exit=AIR_JMPI,.result=3,.line=205},
+    {.start=4,.end=5,.exit=AIR_RET,.result=4,.line=206},
+  };
+  unsigned last[5], empty_next[7];
+  unsigned exit_var[7]={UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,
+                       UINT32_MAX,UINT32_MAX,UINT32_MAX};
+  uint64_t exit_imm[7]={0};
+  AirFunction f={.v=v,.nv=5,.block=b,.nb=7,.argc=1};
+  AirAllocation a={.last=last};
+  assert(air_valid(&f));
+  for(unsigned k=0;k<f.nb;k++)air_liveness_block(&f,&a,&b[k]);
+  air_thread_jumps(&f,&a,exit_var,exit_imm,empty_next);
+  assert(air_valid(&f) && f.nb==7 && f.nv==5);
+  assert(b[0].exit==AIR_JMP && b[0].target==4 && !last[0]);
+  assert(b[1].exit==AIR_JMP && b[1].target==4);
+  assert(b[3].exit==AIR_NEXT && !b[3].target);
+  assert(empty_next[1]==3 && empty_next[3]==4 && empty_next[4]==UINT32_MAX);
+  assert(last[2] && v[2].op==AIR_X64_PAUSE && v[2].debug_location==81);
+  assert(b[5].exit==AIR_JMPI && b[5].result==3 && v[3].aux==3 &&
+         v[3].debug_location==83);
+  for(unsigned k=0;k<f.nb;k++)assert(b[k].line==200+(int)k);
 }
 
 static void check_layout_order(void) {
@@ -322,12 +418,34 @@ static void check_cfg_against_oracle(const AirFunction *f) {
       }
   } while (changed);
   AirCfg cfg;
-  assert(air_cfg_analyze(f,&cfg)==!dag);
+  uint64_t actual_pred[64];
+  memset(actual_pred,0xff,sizeof actual_pred);
+  assert(air_cfg_analyze_predecessors(f,&cfg,actual_pred)==!dag);
   assert(air_cfg_maybe_has_loop(f)==(dag!=0 || headers!=0));
-  if (dag) return;
+  if (dag) {
+    for (unsigned k=0;k<64;k++) assert(actual_pred[k]==UINT64_MAX);
+    return;
+  }
+  assert(!memcmp(actual_pred,pred,sizeof pred));
   assert(cfg.headers==headers && cfg.reachable==seen);
   for (unsigned k=0;k<f->nb;k++) {
     assert(air_cfg_dominator_chain(&cfg,k)==((seen&BIT(k))?dom[k]:0));
+    if (seen&BIT(k)) {
+      const AirBlock *b=&f->block[k];
+      uint64_t edges=succ[k];
+      while (edges) {
+        unsigned dst=air_cfg_take(&edges);
+        AirCfgEdgeFact edge;
+        int duplicate=b->exit==AIR_JNZ&&b->target==k+1;
+        assert(air_cfg_query_edge(f,&cfg,k,dst,&edge)==!duplicate);
+        if (!duplicate) {
+          assert(edge.from==k&&edge.to==dst&&edge.backedge==!!(dom[k]&BIT(dst)));
+          assert(edge.kind==(b->exit==AIR_NEXT?AIR_CFG_EDGE_NEXT:
+                            b->exit==AIR_JMP?AIR_CFG_EDGE_JUMP:
+                            dst==k+1?AIR_CFG_EDGE_NOT_TAKEN:AIR_CFG_EDGE_TAKEN));
+        }
+      }
+    }
     if (k && (seen&BIT(k))) {
       unsigned p=cfg.idom[k];
       assert(p<f->nb && (dom[k]&~BIT(k))==dom[p]);
@@ -417,8 +535,11 @@ static void check_licm_memory_guards(void) {
 int main(void) {
   check_licm_memory_guards();
   check_diamond();
+  check_acyclic_predecessors();
+  check_exact_edges();
   check_nested_loops();
   check_layout_order();
+  check_generated_forwarding();
   check_unsupported();
   check_bound();
   check_random_cfgs();

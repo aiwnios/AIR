@@ -45,9 +45,16 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-aggregate-va-") as work:
                 run(clang, target, "-O2", mode, "-fuse-ld=lld", bc, peer_bc, host, "-o", exe)
                 run(exe)
 
+    # A fixed aggregate before '...' is supported: it is classified like any
+    # other aggregate argument (here one INTEGER eightbyte).
+    named = d / "named.c"
+    named.write_text("struct S{int a,b;}; int named(struct S x,...){return x.a;}")
+    named_ll = d / "named.ll"
+    run(aircc, "-S", "-emit-llvm", str(named), "-o", str(named_ll))
+    assert 'define i32 @"named"(i64 %p0.0, ...)' in Path(named_ll).read_text()
+
     rejected = (
         "struct S{int a,b;}; struct S by_value(struct S x){return x;}",
-        "struct S{int a,b;}; int named(struct S x,...){return x.a;}",
         "extern void target(int,...); void f(void){struct S{_Alignas(32) int a;} x={1}; target(0,x);}",
         "extern void target(int,...); void f(void){typedef float V __attribute__((vector_size(16)));"
         " struct S{V x;} s={{1,2,3,4}}; target(0,s);}",

@@ -5,9 +5,11 @@ python3 tests/c23/realbuild/self_host_gate.py \
   --repo "$PWD" --rev HEAD --out /tmp/air-self-host -j6
 ```
 
-The repository is exported at the exact requested commit, outside the original
-checkout. The output directory must not already exist. Build prerequisites are
-Python 3.11+, CMake, GCC, GNU binutils, strace and a Linux x86-64 C sysroot.
+Run these commands from the compiler source directory (`cd compiler` in the
+Aiwnios checkout). A Git archive of that subtree is exported at the exact
+requested commit, outside the original checkout. The output directory must not
+already exist. Build prerequisites are Python 3.11+, CMake, GCC, GNU binutils,
+strace and a Linux x86-64 C sysroot.
 
 1. A stock host compiler builds production AIR with CMake in **stage 0**. It is
    the only C compiler used before the original AIR compiler runs. Read the

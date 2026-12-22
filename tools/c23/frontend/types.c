@@ -31,7 +31,16 @@ Type *fe_integer(unsigned bits, bool uns, unsigned rank) {
 
 Type *fe_char(bool uns) { Type *t=fe_integer(8,uns,1);t->is_plain_char=true;return t; }
 
-Type *fe_wchar(const FeOptions *o) { return o&&o->short_wchar?fe_integer(16,true,2):fe_integer(32,false,3); }
+Type *fe_wchar(const FeOptions *o) {
+  if (o && o->short_wchar) return fe_integer(16, true, 2);
+  /* Linux AAPCS64 defines wchar_t as unsigned int; x86-64 and RV64 use int. */
+  return fe_integer(32, o && o->target == FE_TARGET_AARCH64, 3);
+}
+
+static unsigned fe_pointer_bits = 64;
+
+void fe_set_pointer_width(unsigned bits) { fe_pointer_bits = bits == 32 ? 32 : 64; }
+unsigned fe_pointer_width(void) { return fe_pointer_bits; }
 
 Type *fe_basic(TypeKind k,unsigned bits) {
   switch(k) {
@@ -39,7 +48,12 @@ Type *fe_basic(TypeKind k,unsigned bits) {
   case TY_BOOL: { Type *t=type_new(k,1,1); t->bits=1; t->uns=true; return t; }
   case TY_FLOAT: { unsigned n=bits<=16?2:bits<=32?4:bits<=64?8:16; Type *t=type_new(k,n,n); t->bits=bits; return t; }
   case TY_VOID: case TY_FN: { Type *t=type_new(k,0,1); t->incomplete=k==TY_VOID; return t; }
-  case TY_NULLPTR: case TY_PTR: return type_new(k,8,8);
+  case TY_NULLPTR: case TY_PTR:
+    return type_new(k, fe_pointer_bits / 8, fe_pointer_bits / 8);
+  case TY_POSIT: {
+    if(bits!=32&&bits!=64)fe_error((SrcLoc){0},"invalid internal posit width");
+    return type_new(k,bits/8,bits/8);
+  }
   default: return type_new(k,0,1);
   }
 }
@@ -53,7 +67,7 @@ Type *fe_complex(Type *component) {
   Type *t=type_new(TY_COMPLEX,2*component->size,component->align);t->base=component;t->bits=2*component->bits;
   return t;
 }
-Type *fe_ptr(Type *base) { Type *t=fe_basic(TY_PTR,64); t->base=base; return t; }
+Type *fe_ptr(Type *base) { Type *t=fe_basic(TY_PTR,fe_pointer_bits); t->base=base; return t; }
 Type *fe_builtin_va_list(void) {
   /* SysV AMD64 psABI, as an array (not pointer or bare record). The array
      reliably adjusts to a cursor pointer at a function parameter. */
@@ -453,11 +467,12 @@ typedef enum {
   W_VOID,W_BOOL,W_FLOAT,W_DOUBLE,W_INT128,W_BITINT,W_STRUCT,W_UNION,W_ENUM,
   W_ATOMIC,W_TYPEOF,W_TYPEOF_UNQUAL,W_CONST,W_VOLATILE,W_RESTRICT,W_TYPEDEF,W_SEG_FS,W_SEG_GS,
   W_STATIC,W_EXTERN,W_AUTO,W_AUTO_TYPE,W_REGISTER,W_TLS,W_CONSTEXPR,W_NORETURN,
-  W_INLINE,W_ALIGNAS,W_EXTENSION
+  W_INLINE,W_ALIGNAS,W_EXTENSION,W_POSIT32,W_POSIT64
 } TypeWord;
 enum { ALWAYS, C23_OR_LATER, C99_OR_LATER, BARE_TYPEOF, BARE_INLINE };
 static const struct { const char *name; TypeWord word; unsigned dialect; } type_words[]={
   {"__builtin_va_list",W_VA_LIST,ALWAYS},{"_Complex",W_COMPLEX,ALWAYS},
+  {"_Posit32",W_POSIT32,ALWAYS},{"_Posit64",W_POSIT64,ALWAYS},
   {"__complex",W_COMPLEX,ALWAYS},{"__complex__",W_COMPLEX,ALWAYS},
   {"char",W_CHAR,ALWAYS},{"short",W_SHORT,ALWAYS},{"int",W_INT,ALWAYS},{"long",W_LONG,ALWAYS},
   {"signed",W_SIGNED,ALWAYS},{"__signed",W_SIGNED,ALWAYS},
@@ -471,7 +486,7 @@ static const struct { const char *name; TypeWord word; unsigned dialect; } type_
   {"typeof_unqual",W_TYPEOF_UNQUAL,C23_OR_LATER},{"__typeof_unqual",W_TYPEOF_UNQUAL,ALWAYS},
   {"__typeof_unqual__",W_TYPEOF_UNQUAL,ALWAYS},
   {"const",W_CONST,ALWAYS},{"__const",W_CONST,ALWAYS},{"__const__",W_CONST,ALWAYS},
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(AIR_C23_TARGET_X86_64_LINUX_ELF)
   {"__seg_fs",W_SEG_FS,ALWAYS},{"__seg_gs",W_SEG_GS,ALWAYS},
 #endif
   {"volatile",W_VOLATILE,ALWAYS},{"__volatile",W_VOLATILE,ALWAYS},
@@ -614,6 +629,7 @@ static const char *type_spelling(Type *t,unsigned depth){
     }
   case TY_FLOAT:return t->bits==32?"float":t->bits==64&&!t->rank?"double":"long double";
   case TY_VECTOR:return "128-bit vector";
+  case TY_POSIT:return t->bits==32?"_Posit32":"_Posit64";
   case TY_PTR:return type_join(qualifier_spelling(t->base,depth-1)," *");
   case TY_STRUCT:case TY_UNION:case TY_ENUM:{
     const char *k=t->kind==TY_STRUCT?"struct":t->kind==TY_UNION?"union":"enum";
@@ -662,6 +678,7 @@ static const char *qualifier_subject(Type *t,const char *alias){
 /* _Atomic(T) forbids qualification already present on T. The qualifier
    form composes with const/volatile/restrict on a valid object type. */
 static bool atomic_type_ok(Type *t,bool specifier,Tok at,const char *alias){
+  if(t->kind==TY_POSIT)fe_error(at.loc,"atomic posit objects are not supported");
   const char *why=t->kind==TY_FN?"function":t->kind==TY_ARRAY?"array":
     t->kind==TY_VECTOR?"vector":
     specifier&&t->is_atomic?"atomic":
@@ -933,6 +950,12 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
       if(cmplx)fe_error(t.loc,"duplicate complex specifier");
       cmplx=true;
     }
+    else if(word==W_POSIT32||word==W_POSIT64){
+      if(!p->options||!p->options->posit_types)
+        fe_error(t.loc,"posit types require native x86-64 Linux C23 without LLVM, LTO, or alternate ABI");
+      if(seen)fe_error(t.loc,"posit type cannot be combined with another type specifier");
+      special=fe_basic(TY_POSIT,word==W_POSIT32?32:64);seen=true;
+    }
     else if(word==W_VA_LIST){
       if(seen)break;
       special=fe_builtin_va_list();seen=true;
@@ -1072,7 +1095,8 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
   } else {
     if((chr&&(it||sh||longs||big))||(sh&&(longs||big))||(big&&(it||longs))) fe_error(start.loc,"invalid integer type specifiers");
     r=chr&&!sign&&!uns?fe_char(p->options&&p->options->plain_char_unsigned):
-      fe_integer(big?128:chr?8:sh?16:longs?64:32,uns,big?6:chr?1:sh?2:longs==2?5:longs?4:3);
+      fe_integer(big?128:chr?8:sh?16:longs==2?64u:longs?(fe_pointer_bits==32?32u:64u):32,uns,
+                 big?6:chr?1:sh?2:longs==2?5:longs?4:3);
     r->explicit_int_sign=sign;
   }
   if(cmplx){if(r->kind!=TY_FLOAT)fe_error(start.loc,"unsupported non-floating complex component");r=fe_complex(r);}
@@ -1111,6 +1135,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
     fe_error(attrs.standard_align.loc,"standard alignment specifier is not allowed on a typedef");
   attrs.introduced_tag=NULL;
   if((q&Q_ATOMIC)&&!(sc&SC_INFER)&&!atomic_type_ok(r,false,atomic_token,type_alias.text))q&=~Q_ATOMIC;
+  if(r->kind==TY_POSIT&&(q&Q_SEG))fe_error(start.loc,"named address spaces for posit are not supported");
   if(r->kind==TY_FN){
     if(q&Q_CONST)ignored_function_cv(p,r,const_token,"const",type_alias.text);
     if(q&Q_VOLATILE)ignored_function_cv(p,r,volatile_token,"volatile",type_alias.text);
@@ -1150,7 +1175,7 @@ Type *p_typespec(Parser *p,unsigned *storage) {
 typedef struct Shape Shape;
 struct Shape {
   TypeKind k; unsigned q, effects;
-  bool unspecified,vararg,prototype,old_style,vla_star,prototype_vla_star,has_static;
+  bool unspecified,vararg,prototype,old_style,vla_star,prototype_vla_star,has_static,posit_params;
   size_t count; Expr *bound; Var *params; SrcLoc loc; Tok grouped_abi; Shape *next;
 };
 typedef struct {
@@ -1232,6 +1257,7 @@ static void parameters(Parser *p,Shape *d) {
     FeAttrs *a=NULL;
     Type *base=p_typespec_attrs(p,&sc,&a);
     Type *pt=p_parameter_declarator(p,base,&name,true,&a);
+    if(fe_posit_signature(pt))fe_error(start.loc,"posit functions cannot be used as callback parameters");
     if(pt->address_space)fe_error(start.loc,"address-space-qualified parameter storage is unsupported");
     fe_attr_validate(p,a,ATTR_OBJECT);
     if(a&&a->cleanup.text&&(!p->options||!p->options->no_attributes))
@@ -1268,6 +1294,7 @@ static void parameters(Parser *p,Shape *d) {
     Type *declared=pt;
     if(pt->kind==TY_FN&&pt->old_style)fe_error(start.loc,"parameter function type cannot have an identifier list");
     pt=fe_adjust_parameter(pt);
+    if(pt->kind==TY_POSIT)d->posit_params=true;
     Var *v=fe_alloc(sizeof *v);
     *v=(Var){.kind=V_OBJECT,.name=name,.type=pt,.loc=start.loc,.local=true,.declared_param_type=declared,.parameter_register=(sc&SC_REGISTER)!=0,.attrs=a};
     *next=v; next=&v->next; if(name) p_bind(p,v);
@@ -1420,6 +1447,8 @@ static Type *apply(Shape *s,Type *base,bool default_ms_abi) {
   Type *inner=apply(s->next,base,default_ms_abi);
   if(s->grouped_abi.text)return apply_call_abi(inner,s->grouped_abi);
   if(s->k==TY_PTR){
+    if(inner->kind==TY_POSIT||fe_posit_signature(inner))
+      fe_error(s->loc,"pointer to posit or posit function is not supported");
     if(inner->kind==TY_FN&&inner->old_style)fe_error(s->loc,"pointer type cannot have an old-style parameter identifier list");
     Type *ptr=fe_ptr(inner);
     check_segment_qualifiers(ptr,s->q,s->loc);
@@ -1431,9 +1460,11 @@ static Type *apply(Shape *s,Type *base,bool default_ms_abi) {
     if(inner->kind==TY_FN||inner->kind==TY_ARRAY) fe_error(s->loc,"function cannot return array or function");
     Type *t=fe_basic(TY_FN,0);t->base=inner;t->params=s->params;t->prototype=s->prototype;
     t->vararg=s->vararg;t->old_style=s->old_style;t->prototype_vla_star=s->prototype_vla_star;
-    t->fn_effects=s->effects;t->ms_abi=default_ms_abi;return t;
+    t->fn_effects=s->effects;t->ms_abi=default_ms_abi;
+    t->posit_signature=s->posit_params||inner->kind==TY_POSIT;return t;
   }
   if((s->q&Q_SEG)||inner->address_space)fe_error(s->loc,"x86 named address space arrays are unsupported; use a pointer to a qualified element");
+  if(inner->kind==TY_POSIT)fe_error(s->loc,"arrays of posit are not supported");
   if(inner->incomplete||inner->kind==TY_FN) fe_error(s->loc,"array element must be a complete object type");
   if(inner->size && s->count>UINT_MAX/inner->size) fe_error(s->loc,"array object exceeds size limit");
   Type *t=type_new(TY_ARRAY,inner->size*s->count,inner->align);
@@ -1771,6 +1802,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       const char *fn=NULL; Type *ft=base;
       if(!eq(p_peek(p),";"))
         ft=p_declarator_attrs(p,base,&fn,eq(p_peek(p),":"),&member_attrs);
+      if(ft->kind==TY_POSIT)fe_error(first.loc,"posit record members are not supported");
       if(ft->address_space)fe_error(first.loc,"address-space-qualified record member storage is unsupported");
       bool bit=p_accept(p,":"); uint64_t width=bit?constant(p):0;
       Attrs post={0};
@@ -1871,6 +1903,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   }
   if(att.packed)fe_attr_merge(&tag->tag_attrs,&(FeAttrs){.loc=start.loc,.packed=true});
   if(att.transparent.text)mark_transparent(tag,att.transparent);
+  fe_reflect_record(tag,start.loc);
   complete_qualifiers(tag);return tag;
 }
 /* Keep the mathematical sign separate from the magnitude. An unsigned

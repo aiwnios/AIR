@@ -3,6 +3,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "air/hazard_certificate.h"
 
 #ifndef AIR_EXPERIMENTAL_E2K_UNROLL
 #define AIR_EXPERIMENTAL_E2K_UNROLL 0
@@ -94,6 +95,31 @@ typedef struct {
   unsigned debug_location; /* opaque optional source location ID, zero means none */
 } AirValue;
 
+/* Identity fingerprint used to revalidate hazard certificates: a scheduled or
+ * optimized AIR value must still be the one the certificate proved about. */
+static inline uint64_t air_value_fingerprint(const AirValue *v) {
+  return air_hazard_fingerprint((unsigned)v->op, (unsigned)v->type, v->a, v->b,
+                                v->c, v->aux, v->imm);
+}
+
+/* AIR_LOAD/AIR_STORE aux: low nibble = width in bytes, bit 4 = sign
+ * extension (load only), bit 5 = floating access, bit 6 = volatile.
+ * Volatile accesses must happen exactly once if executed, in AIR memory/trap
+ * order, at the given width. They neither expose nor clobber AirVar slots.
+ * This is a compiler ordering constraint, not a CPU fence or atomic access.
+ * The current executor contract is native x86-64, AArch64, RV64 and s390x.
+ * This does not promise CPU ordering for MMIO or synchronization. */
+enum { AIR_MEM_VOLATILE = 64 };
+static inline int air_is_scalar_memory(AirOp op) {
+  return op == AIR_LOAD || op == AIR_STORE;
+}
+static inline int air_mem_is_volatile(const AirValue *v) {
+  return air_is_scalar_memory(v->op) && (v->aux & AIR_MEM_VOLATILE) != 0;
+}
+static inline int air_mem_has_unknown_mode(const AirValue *v) {
+  return air_is_scalar_memory(v->op) && ((unsigned)v->aux & ~(63u | AIR_MEM_VOLATILE)) != 0;
+}
+
 /* Optional, semantics-free frontend hint on a full-width ADD: the constant
    operand is a source member displacement. Targets must validate the operands. */
 #define AIR_ADD_FIELD_HINT 0x415302
@@ -173,13 +199,50 @@ typedef struct {
   unsigned vararg_fixed; /* ABI slots before the default-promoted tail, including hidden sret */
 } AirCall;
 
+/* Compiler-owned native fragments use the same opaque scheduling barrier as
+ * authored assembly, but carry a kind rather than input bytes. The ELF
+ * label marker publishes a relocation without emitting an instruction.
+ * These fragments are x86-64 SysV-only. */
+typedef enum {
+  AIR_X64_FRAGMENT_NONE, AIR_X64_FRAGMENT_THREAD_FENCE,
+  AIR_X64_FRAGMENT_SIGNAL_FENCE, AIR_X64_FRAGMENT_GNU_SETJMP,
+  AIR_X64_FRAGMENT_GNU_LONGJMP, AIR_X64_FRAGMENT_ELF_LABEL
+} AirX64Fragment;
 typedef struct {
   const uint8_t *bytes;
   unsigned len;
   unsigned reloc_start;
   unsigned nrelocs;
   unsigned emit_off;
+  uint8_t x64_fragment; /* AirX64Fragment; nonzero requires no raw bytes. */
+  /* Declared or inferred effect contract. contract == 0 keeps the legacy
+   * opaque treatment; consumers must stay conservative in that case. */
+  uint8_t contract;
+  uint8_t memory;        /* AIR_ASM_MEMORY_* */
+  uint8_t flags_read;
+  uint8_t flags_written;
+  uint16_t gpr_inputs;
+  uint16_t gpr_outputs;
+  uint16_t gpr_clobbers;
+  uint32_t fpr_clobbers;
+  /* Unified operand classes: registers an operand is pinned to. A register
+   * that is pinned or clobbered is never handed to another live value across
+   * the asm; every other register stays free for the allocator. Zero keeps
+   * the legacy treatment for frontends that do not describe operands. */
+  uint16_t gpr_pinned;
+  uint16_t fpr_pinned;
 } AirRawAsm;
+enum { AIR_ASM_MEMORY_READ = 1, AIR_ASM_MEMORY_WRITE = 2 };
+
+static inline int air_x64_elf_label(const AirRawAsm *a) {
+  return a->x64_fragment == AIR_X64_FRAGMENT_ELF_LABEL && !a->bytes &&
+         !a->len && a->nrelocs == 1;
+}
+enum {
+  AIR_X64_CFI_REMEMBER = -4,
+  AIR_X64_CFI_UNDEFINED_RETURN = -5,
+  AIR_X64_CFI_RESTORE_STATE = -6
+};
 
 /* Optional ISA features promised by the target, never inferred from the
  * compiler host. AVX2 includes OS support for saving the YMM state;
@@ -233,6 +296,17 @@ enum {
 };
 typedef struct {
   unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;
+  /* Allocation decisions taken with PGO block weights (zero without a
+   * profile): variables/frame slots promoted and whether the loop-weighted
+   * path ran. Used to compare profiled vs unprofiled builds. */
+  unsigned pgo_var_promoted, pgo_frame_promoted, pgo_loop_weighted;
+  /* Promotions where the weighted choice disagreed with the unweighted
+   * (frontend `uses`) ranking: the actual decisions the profile changed. */
+  unsigned pgo_var_choice_changed;
+  /* PGO block-layout effects: blocks whose physical position changed,
+   * extra jumps inserted for broken fallthroughs, and branches inverted to
+   * put a hot successor on the fallthrough path. */
+  unsigned pgo_blocks_moved, pgo_extra_jmps, pgo_branch_inverted;
 } AirX64OptStats;
 
 typedef struct {
@@ -260,12 +334,14 @@ typedef struct {
   int is_vararg;
   int is_aot;
   int use_avx;
+  uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
   uint8_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
   AirX64OptStats *x64_opt_stats; /* Optional borrowed pre-scheduler statistics. */
   /* Optional x64 encoder-native DWARF state stream. A negative register
-     sets CFA (rsp-entry= -1, rsp-after-push= -2, rbp= -3); zero offset for
-     an ordinary register restores its initial rule. SIZE_MAX resets. */
+     sets CFA (rsp-entry= -1, rsp-after-push= -2, rbp= -3) or is one of
+     AIR_X64_CFI_* above. Zero offset for an ordinary register restores
+     its initial rule. SIZE_MAX resets. */
   void (*x64_cfi)(void *,size_t,int,int);
   void *x64_cfi_context;
   void (*x64_debug)(void *,size_t,unsigned); /* emitted PC offset + source ID; SIZE_MAX resets */
@@ -312,6 +388,12 @@ typedef struct {
    * branch_prob[k] is the Q16 taken probability [0..65535] of block k's exit. */
   const uint32_t *block_counts;
   const uint16_t *branch_prob;
+  /* Optional caller-owned shared-CIR hazard certificates, one per block
+   * (air/hazard_certificate.h). Lets the pre-RA scheduler drop a
+   * conservative memory edge the typed CIR proved unnecessary. No ownership
+   * transfer; NULL keeps the existing conservative behavior. */
+  const AirCirHazardCertificate *cir_hazard_certs;
+  unsigned ncir_hazard_certs;
 #if AIR_EXPERIMENTAL_E2K_SSA
   /* Experimental AIR_E2K_SSA_* policy. Never an ownership assertion. */
   uint8_t e2k_ssa_flags;

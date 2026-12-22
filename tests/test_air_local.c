@@ -1,6 +1,11 @@
 #undef NDEBUG
 /* Standalone: cc -std=c11 -O2 -Iinclude tests/test_air_local.c -o /tmp/test-air */
 #define _GNU_SOURCE
+/* The bootstrap variant runs this same oracle against the checked-in
+ * AIRRules snapshot instead of the build-tree generated C. */
+#if defined(AIR_FORCE_BOOTSTRAP_RULES) && AIR_FORCE_BOOTSTRAP_RULES
+#undef AIR_USE_GENERATED_REWRITE_RULES
+#endif
 #include <assert.h>
 #include <float.h>
 #include <stdio.h>
@@ -290,14 +295,19 @@ static void frame_reload(unsigned variant, int enabled, int cyclic) {
   if (variant==7) v[0].imm=v[5].imm=(uint64_t)16; /* Incoming area. */
   if (variant==8) v[4]=(AirValue){.op=AIR_NOP};
   if (variant==9) v[0].imm=v[5].imm=(uint64_t)16; /* Declared home. */
+  AirRawAsm raw={0};
+  if (variant>=10) v[4]=(AirValue){.op=AIR_RAW_ASM,.aux=0};
+  if (variant==10) { raw.contract=1; raw.memory=0; } /* no memory effect */
+  if (variant==11) { raw.contract=1; raw.memory=AIR_ASM_MEMORY_WRITE; }
   AirBlock b[]={BLOCK(0,9,AIR_RET,7,0),BLOCK(9,10,AIR_RET,9,0)};
   if (cyclic) b[0].exit=AIR_JNZ; /* Backedge to block 0 with a fallthrough. */
   AirFunction f={.v=v,.nv=9+(unsigned)cyclic,.block=b,.nb=1+(unsigned)cyclic,
                  .frame_size=32,
-                 .calls=&call,.ncalls=variant==2,.neg_span=variant==9?16:0};
+                 .calls=&call,.ncalls=variant==2,.neg_span=variant==9?16:0,
+                 .asms=variant>=10?&raw:NULL,.nasms=variant>=10};
   AirAllocation a={0};
   assert(air_valid(&f) && air_optimize_target(&f,&a,enabled) && air_valid(&f));
-  int reuse=enabled && (variant==0 || variant==8 ||
+  int reuse=enabled && (variant==0 || variant==8 || variant==10 ||
                        (!cyclic && (variant==4 || variant==9)));
   assert(v[6].op==(reuse?AIR_COPY:AIR_LOAD));
   if (reuse) assert(v[7].b==1 && a.last[1] && !a.last[6]);
@@ -331,6 +341,8 @@ static void frame_forward_with_escape(unsigned variant) {
                  .argc=1,.param_f64=&param};
   AirAllocation a={0};
   assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  if (v[5].op!=((variant==0 || variant==3 || variant==6)?AIR_COPY:AIR_LOAD))
+    fprintf(stderr,"forward escape variant %d\n",variant);
   assert(v[5].op==((variant==0 || variant==3 || variant==6)?AIR_COPY:AIR_LOAD));
   assert(v[7].op==AIR_LOAD);
   release(a);
@@ -356,6 +368,95 @@ static void frame_reload_distance_and_block(int split) {
   release(a);
 }
 
+
+/* The generated cached-LOAD predicate keeps the incumbent exact-width
+ * reuse, but a 4-byte pair also has to be the draft's zero-extending
+ * U32-to-U64 shape. Volatile accesses, aliasing writes and an intervening
+ * same-slot write keep both loads. */
+static void frame_reload_proof_controls(int variant) {
+  AirValue v[]={
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=4},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=7},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},
+    {.op=AIR_NOP},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=4},
+    {.op=AIR_ADD,.type=AIR_U64,.a=1,.b=5},
+    {.op=AIR_NOP}
+  };
+  switch (variant) {
+  case 0: break;                                  /* zero-extended 4-byte pair */
+  case 1: v[1].type=v[5].type=AIR_I64; break;      /* sign-extended 4-byte pair */
+  case 2: v[1].aux=v[5].aux=8; break;              /* incumbent 8-byte pair */
+  case 3: v[5].aux=4|AIR_MEM_VOLATILE; break;      /* volatile later load */
+  case 4: v[1].aux=4|AIR_MEM_VOLATILE; break;      /* volatile earlier load */
+  case 5: v[4]=(AirValue){.op=AIR_STORE,.a=3,.b=2,.aux=8}; break;
+  case 6: v[3]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=123};
+          v[4]=(AirValue){.op=AIR_STORE,.a=3,.b=2,.aux=8}; break;
+  case 7: v[7]=(AirValue){.op=AIR_COPY,.a=0}; break; /* frame address escapes */
+  case 8: v[0].imm=v[3].imm=(uint64_t)-9; break;     /* unaligned private slot */
+  case 9: v[0].imm=v[3].imm=(uint64_t)16; break;     /* incoming home, not private */
+  default: assert(0);
+  }
+  AirBlock b[]={BLOCK(0,8,AIR_RET,6,0)};
+  AirFunction f={.v=v,.nv=8,.block=b,.nb=1,.frame_size=8,.neg_span=16};
+  AirAllocation a={0};
+  if (!air_valid(&f)) { fprintf(stderr,"proof control invalid variant %d\n",variant); abort(); }
+  /* The generated ownership predicate is the draft's private-frame proof:
+   * exact 4-byte U64 pair, aligned negative slot, no escape. Intervening
+   * effects are the separate availability certificate. */
+  int64_t pair_offset=0;
+  int owned = variant==0 || variant==5 || variant==6;
+  assert(air_rule_frame_private_load_pair(&f,1,5,&pair_offset)==owned);
+  if (owned) assert(pair_offset==-8);
+  assert(air_optimize_target(&f,&a,1) && air_valid(&f));
+  int reuse = variant==0 || variant==2;
+  assert(v[5].op==(reuse?AIR_COPY:AIR_LOAD));
+  if (reuse) assert(v[6].b==1 && a.last[1] && !a.last[5]);
+  else assert(v[6].b==5 && a.last[5]);
+  release(a);
+}
+
+/* Store-to-load forwarding consumes the generated private store/load
+ * predicate: exact slot, width and type, no intervening write that may
+ * alias, no volatile or opaque operation, no frame escape. */
+static void frame_store_forward_controls(int variant) {
+  AirValue v[]={
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=42},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-16},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=9},
+    {.op=AIR_STORE,.a=0,.b=1,.aux=8},
+    {.op=AIR_NOP},
+    {.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=8},
+    {.op=AIR_ADD,.type=AIR_U64,.a=6,.b=1}
+  };
+  switch (variant) {
+  case 0: break;                                   /* exact pair */
+  case 1: v[5]=(AirValue){.op=AIR_STORE,.a=0,.b=3,.aux=8}; break; /* intervening write */
+  case 2: v[5]=(AirValue){.op=AIR_STORE,.a=1,.b=3,.aux=8}; break; /* possible alias */
+  case 3: v[5]=(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=0,
+                         .aux=8|AIR_MEM_VOLATILE}; break;        /* volatile between */
+  case 4: v[5]=(AirValue){.op=AIR_COPY,.a=0}; break;             /* frame address escapes */
+  case 5: v[6].aux=4; break;                       /* width mismatch */
+  case 6: v[6].type=AIR_U32; break;                /* type mismatch */
+  case 7: v[5]=(AirValue){.op=AIR_STORE,.a=2,.b=3,.aux=8}; break; /* disjoint store */
+  default: assert(0);
+  }
+  AirBlock b[]={BLOCK(0,8,AIR_RET,7,0)};
+  AirFunction f={.v=v,.nv=8,.block=b,.nb=1,.frame_size=16};
+  AirAllocation a={0};
+  if (!air_valid(&f)) { fprintf(stderr,"forward control invalid variant %d\n",variant); abort(); }
+  int64_t pair_offset=0;
+  int admitted = variant==0 || variant==7;
+  assert(air_rule_frame_private_store_load(&f,4,6,&pair_offset)==admitted);
+  if (admitted) assert(pair_offset==-8);
+  assert(air_optimize_target(&f,&a,1) && air_valid(&f));
+  if (variant==1) assert(v[6].op==AIR_COPY && v[6].a==3 && !a.last[6]);
+  else if (admitted) assert(v[6].op==AIR_COPY && v[6].a==1 && !a.last[6]);
+  else assert(v[6].op==AIR_LOAD && v[7].a==6 && a.last[6]);
+  release(a);
+}
 
 static void local_combine_chain(int variant) {
   AirValue v[]={
@@ -478,8 +579,42 @@ static void local_combine_predicates(unsigned variant) {
   release(a);
 }
 
-static uint64_t local_rand(uint64_t *s) {
-  *s^=*s<<13; *s^=*s>>7; *s^=*s<<17;
+/* NaR is the minimum posit encoding, so signed compares against it are
+ * decided. The rule must not touch the non-constant predicates or any
+ * unsigned bit test. */
+static void posit_nar_compare(AirCc cc, int nar_lhs, int expect) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_I32,.imm=0},
+    {.op=AIR_IMM,.type=AIR_I32,.imm=UINT32_C(0x80000000)},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=nar_lhs?1:0,.b=nar_lhs?0:1,.aux=cc}
+  };
+  AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
+  AirFunction f={.v=v,.nv=3,.block=b,.nb=1,.argc=1};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  if (expect>=0) assert(v[2].op==AIR_IMM && v[2].imm==(uint64_t)expect);
+  else assert(v[2].op==AIR_ICMP);
+  release(a);
+}
+
+/* Only a sign extension preserves the source signed order. */
+static void posit_nar_extended(AirOp ext, int expect) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_I64,.imm=0},
+    {.op=ext,.type=AIR_I64,.a=0,.aux=4},
+    {.op=AIR_IMM,.type=AIR_I64,.imm=UINT64_C(0xffffffff80000000)},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=1,.b=2,.aux=AIR_CC_SGE}
+  };
+  AirBlock b[]={BLOCK(0,4,AIR_RET,3,0)};
+  AirFunction f={.v=v,.nv=4,.block=b,.nb=1,.argc=1};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  if (expect>=0) assert(v[3].op==AIR_IMM && v[3].imm==(uint64_t)expect);
+  else assert(v[3].op==AIR_ICMP);
+  release(a);
+}
+
+static uint64_t local_rand(uint64_t *s) {  *s^=*s<<13; *s^=*s>>7; *s^=*s<<17;
   return *s;
 }
 
@@ -623,6 +758,10 @@ static void x64_private_frame_loop(unsigned mode) {
   if (mode==1) b[0]=(AirBlock)BLOCK(0,1,AIR_JNZ,0,2); /* skips initialization */
   if (mode==2) v[6].imm=(uint64_t)-7; /* partial overlap */
   if (mode==3) ca.val=4; /* escapes through call */
+  /* mode 4 is the private-frame-overwrite probe from optimizer-rule-dsl.md:
+   * deleting the earlier of two full 8-byte writes must not disable slot
+   * promotion, but it does, so the elision draft stays inspection-only. */
+  if (mode==4) v[3]=(AirValue){.op=AIR_NOP};
   AirAllocation a={0};
   X64Layout l={0};
   assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
@@ -725,6 +864,159 @@ static void nested_bounds(int outer_max, int unsigned_order, uint64_t inner,
   AirAllocation alloc={0};
   assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
   assert(b.result==(unsigned)expect);
+  free(alloc.last); free(alloc.reg); free(alloc.spill);
+}
+
+/* select(c,x,y) OP select(c,y,x) is x OP y for a commutative OP. The pair is
+ * a min/max pair when c orders x and y, but the proof never inspects c.
+ * negative: 1 = arms not swapped, 2 = different condition values. */
+static void minmax_pair(AirOp op, int negative) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},        /* 0 x */
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1}, /* 1 y */
+    {.op=AIR_ICMP,.type=AIR_U64,.aux=AIR_CC_ULT,.a=0,.b=1}, /* 2 cond */
+    {.op=AIR_ICMP,.type=AIR_U64,.aux=AIR_CC_ULT,.a=1,.b=0}, /* 3 other cond */
+    {.op=AIR_SELECT,.type=AIR_U64,.a=2,.b=0,.c=1},          /* 4 min */
+    {.op=AIR_SELECT,.type=AIR_U64,.a=negative==2?3:2,
+     .b=negative==1?0:1,.c=negative==1?2:0},                /* 5 max or near miss */
+    {.op=op,.type=AIR_U64,.a=4,.b=5,.aux=op==AIR_ICMP?AIR_CC_EQ:0}, /* 6 */
+  };
+  AirBlock b={.end=7,.exit=AIR_RET,.result=6};
+  AirFunction f={.v=v,.nv=7,.block=&b,.nb=1,.argc=2};
+  AirAllocation alloc={0};
+  assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+  if (negative) assert(v[6].a==4 && v[6].b==5);
+  else assert(v[6].a==0 && v[6].b==1);
+  free(alloc.last); free(alloc.reg); free(alloc.spill);
+}
+
+/* A non-commutative operation over the same pair must keep both selects. */
+static void minmax_pair_noncommutative(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_ICMP,.type=AIR_U64,.aux=AIR_CC_ULT,.a=0,.b=1},
+    {.op=AIR_SELECT,.type=AIR_U64,.a=2,.b=0,.c=1},
+    {.op=AIR_SELECT,.type=AIR_U64,.a=2,.b=1,.c=0},
+    {.op=AIR_SUB,.type=AIR_U64,.a=3,.b=4},
+  };
+  AirBlock b={.end=6,.exit=AIR_RET,.result=5};
+  AirFunction f={.v=v,.nv=6,.block=&b,.nb=1,.argc=2};
+  AirAllocation alloc={0};
+  assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+  assert(v[5].op==AIR_SUB && v[5].a==3 && v[5].b==4);
+  free(alloc.last); free(alloc.reg); free(alloc.spill);
+}
+
+/* select(c, x, -x) == 0 is x == 0 for every selector c. */
+static void select_neg_zero(int negative) {  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},       /* 0 x */
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},/* 1 z */
+    {.op=AIR_NEG,.type=AIR_U64,.a=0},  /* 2 -x */
+    {.op=AIR_ICMP,.type=AIR_U64,.aux=AIR_CC_ULT,.a=0,.b=1}, /* 3 any condition */
+    {.op=AIR_SELECT,.type=AIR_U64,.a=3,.b=negative==2?0:2,
+     .c=negative==2?1:0},             /* 4 select(c,-x,x), or unrelated arms */
+    {.op=AIR_IMM,.type=AIR_U64,.imm=negative==1?1:0}, /* 5 zero, or nonzero */
+    {.op=AIR_ICMP,.type=AIR_U64,.aux=AIR_CC_EQ,.a=4,.b=5}, /* 6 */
+  };
+  AirBlock b={.end=7,.exit=AIR_RET,.result=6};
+  AirFunction f={.v=v,.nv=7,.block=&b,.nb=1,.argc=2};
+  AirAllocation alloc={0};
+  assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+  if (negative) assert(v[6].a==4 && v[6].b==5);
+  else assert(v[6].a==0 && v[6].b==5 && v[6].aux==AIR_CC_EQ);
+  free(alloc.last); free(alloc.reg); free(alloc.spill);
+}
+
+/* min(min(x,y),z) / max(max(x,y),z) keep the inner select when z is one of
+ * its inputs; the mixed min(max(x,y),z) / max(min(x,y),z) keep z. */
+static void minmax_absorb(int inner_max, int survivor_is_input, int outer_max,
+                          int expect) {
+  unsigned survivor = survivor_is_input ? 0u : 2u;
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_I64},
+    {.op=AIR_ARG,.type=AIR_I64,.imm=1},
+    {.op=AIR_ARG,.type=AIR_I64,.imm=2},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_SLT,.a=0,.b=1},
+    {.op=AIR_SELECT,.type=AIR_I64,.a=3,.b=inner_max?1:0,.c=inner_max?0:1},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=outer_max?AIR_CC_SGT:AIR_CC_SLT,.a=4,.b=survivor},
+    {.op=AIR_SELECT,.type=AIR_I64,.a=5,.b=4,.c=survivor},
+  };
+  AirBlock b={.end=7,.exit=AIR_RET,.result=6};
+  AirFunction f={.v=v,.nv=7,.block=&b,.nb=1,.argc=3};
+  AirAllocation alloc={0};
+  assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+  assert(b.result==(unsigned)expect);
+  free(alloc.last); free(alloc.reg); free(alloc.spill);
+}
+
+/* min(max(x,a),max(x,b)) and friends: the dominating existing select wins.
+ * outer_max picks the larger literal, otherwise the smaller one. */
+static void minmax_bound(int outer_max, int same_input, int same_direction,
+                         uint64_t a, uint64_t b, int expect_second) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_I64},        /* 0 x */
+    {.op=AIR_ARG,.type=AIR_I64,.imm=1}, /* 1 y */
+    {.op=AIR_IMM,.type=AIR_I64,.imm=(uint64_t)a}, /* 2 */
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_SGT,.a=0,.b=2},
+    {.op=AIR_SELECT,.type=AIR_I64,.a=3,.b=0,.c=2}, /* 4 max(x,a) */
+    {.op=AIR_IMM,.type=AIR_I64,.imm=(uint64_t)b}, /* 5 */
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=same_direction?AIR_CC_SGT:AIR_CC_SLT,
+     .a=same_input?0:1,.b=5},
+    {.op=AIR_SELECT,.type=AIR_I64,.a=6,.b=same_input?0:1,.c=5}, /* 7 bound */
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=outer_max?AIR_CC_SGT:AIR_CC_SLT,.a=4,.b=7},
+    {.op=AIR_SELECT,.type=AIR_I64,.a=8,.b=4,.c=7}, /* 9 */
+  };
+  AirBlock blk={.end=10,.exit=AIR_RET,.result=9};
+  AirFunction f={.v=v,.nv=10,.block=&blk,.nb=1,.argc=2};
+  AirAllocation alloc={0};
+  assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+  assert(blk.result==(expect_second==-1?9u:expect_second?7u:4u));
+  free(alloc.last); free(alloc.reg); free(alloc.spill);
+}
+
+/* min(x,y) < max(x,y) is x != y; the other ordered predicates normalize to a
+ * self-comparison (true/false) or x == y. Mismatched signedness or a selector
+ * that is not an ordering compare must not fire. */
+static void minmax_ordered(AirCc inner, AirCc outer, int swapped, int expect) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_I64},
+    {.op=AIR_ARG,.type=AIR_I64,.imm=1},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=inner,.a=0,.b=1},
+    {.op=AIR_SELECT,.type=AIR_I64,.a=2,.b=0,.c=1}, /* min under inner */
+    {.op=AIR_SELECT,.type=AIR_I64,.a=2,.b=swapped?1:0,.c=swapped?0:1},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=outer,.a=3,.b=4},
+  };
+  AirBlock b={.end=6,.exit=AIR_RET,.result=5};
+  AirFunction f={.v=v,.nv=6,.block=&b,.nb=1,.argc=2};
+  AirAllocation alloc={0};
+  assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+  if (expect==-1) assert(v[5].aux==outer && v[5].a==3 && v[5].b==4);
+  else switch (expect) {
+  case 0: assert(v[5].aux==AIR_CC_NE && v[5].a==0 && v[5].b==1); break;
+  case 1: assert(v[5].aux==AIR_CC_SLE && v[5].a==0 && v[5].b==0); break;
+  case 2: assert(v[5].aux==AIR_CC_SGT && v[5].a==0 && v[5].b==0); break;
+  case 3: assert(v[5].aux==AIR_CC_EQ && v[5].a==0 && v[5].b==1); break;
+  }
+  free(alloc.last); free(alloc.reg); free(alloc.spill);
+}
+
+/* select(c,x,-x) + select(c,-x,x) is zero for every selector c. */
+static void minmax_neg_sum(int negative) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},       /* 0 x */
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},/* 1 z */
+    {.op=AIR_NEG,.type=AIR_U64,.a=negative?1:0}, /* 2 -x (or -z) */
+    {.op=AIR_SELECT,.type=AIR_U64,.a=0,.b=0,.c=2}, /* 3 select(c,x,-x) */
+    {.op=AIR_SELECT,.type=AIR_U64,.a=0,.b=negative?2:2,.c=negative?0:0}, /* 4 */
+    {.op=AIR_ADD,.type=AIR_U64,.a=3,.b=4}, /* 5 */
+  };
+  AirBlock b={.end=6,.exit=AIR_RET,.result=5};
+  AirFunction f={.v=v,.nv=6,.block=&b,.nb=1,.argc=2};
+  AirAllocation alloc={0};
+  assert(air_valid(&f) && air_optimize(&f,&alloc) && air_valid(&f));
+  if (negative) assert(v[5].op==AIR_ADD);
+  else assert(v[5].op==AIR_IMM && v[5].imm==0);
   free(alloc.last); free(alloc.reg); free(alloc.spill);
 }
 
@@ -1723,6 +2015,163 @@ static void redundant_ext_bits_and_var(void) {
   release(ca);
 }
 
+/* One block through the production local optimizer. */
+static AirAllocation local_run(AirValue *v, unsigned nv, AirBlock *b) {
+  AirFunction f = {.v=v, .nv=nv, .block=b, .nb=1, .argc=2};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f, &a) && air_valid(&f));
+  return a;
+}
+
+/* Positive shape and near miss for every generated block-local rule that
+ * previously had no include site. */
+static void local_generated_folds(void) {
+  { /* NEG(NEG(x)) is x; a mixed pair does not cancel. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},
+                  {.op=AIR_NEG,.type=AIR_U64,.a=0},
+                  {.op=AIR_NEG,.type=AIR_U64,.a=1}};
+    AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
+    AirAllocation a=local_run(v,3,b);
+    assert(b[0].result==0 && !a.last[1] && !a.last[2]);
+    release(a);
+  }
+  { AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},
+                  {.op=AIR_BNOT,.type=AIR_U64,.a=0},
+                  {.op=AIR_NEG,.type=AIR_U64,.a=1}};
+    AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
+    AirAllocation a=local_run(v,3,b);
+    assert(b[0].result==2 && a.last[2]);
+    release(a);
+  }
+  { /* ZEXT_4(ZEXT_1(x)) keeps only the inner extension. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},
+                  {.op=AIR_ZEXT,.type=AIR_U64,.a=0,.aux=1},
+                  {.op=AIR_ZEXT,.type=AIR_U64,.a=1,.aux=4}};
+    AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
+    AirAllocation a=local_run(v,3,b);
+    assert(b[0].result==1);
+    release(a);
+  }
+  { /* The truncating direction keeps the outer op but reads the source. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},
+                  {.op=AIR_SEXT,.type=AIR_U64,.a=0,.aux=4},
+                  {.op=AIR_SEXT,.type=AIR_U64,.a=1,.aux=1}};
+    AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
+    AirAllocation a=local_run(v,3,b);
+    assert(b[0].result==2 && v[2].op==AIR_SEXT && v[2].a==0 && v[2].aux==1);
+    release(a);
+  }
+  { /* (x << 3) << 5 combines to one shift by 8. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},IMM(3),
+                  {.op=AIR_SHL,.type=AIR_U64,.a=0,.b=1},
+                  IMM(5),{.op=AIR_SHL,.type=AIR_U64,.a=2,.b=3}};
+    AirBlock b[]={BLOCK(0,5,AIR_RET,4,0)};
+    AirAllocation a=local_run(v,5,b);
+    assert(v[4].op==AIR_SHL && v[4].a==0 && v[4].b==2 && v[2].op==AIR_IMM && v[2].imm==8);
+    release(a);
+  }
+  { /* Overshift sum is outside the generated proof and keeps the old
+     fallback: a logical left shift by the full width is zero. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},IMM(40),
+                  {.op=AIR_SHL,.type=AIR_U64,.a=0,.b=1},
+                  IMM(30),{.op=AIR_SHL,.type=AIR_U64,.a=2,.b=3}};
+    AirBlock b[]={BLOCK(0,5,AIR_RET,4,0)};
+    AirAllocation a=local_run(v,5,b);
+    assert(v[4].op==AIR_IMM && v[4].imm==0);
+    release(a);
+  }
+  { /* x /u 8 is x >> 3, x %u 8 is x & 7. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},IMM(8),
+                  {.op=AIR_UDIV,.type=AIR_U64,.a=0,.b=1}};
+    AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
+    AirAllocation a=local_run(v,3,b);
+    assert(v[2].op==AIR_SHR && v[1].imm==3);
+    release(a);
+  }
+  { AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},IMM(8),
+                  {.op=AIR_UMOD,.type=AIR_U64,.a=0,.b=1}};
+    AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
+    AirAllocation a=local_run(v,3,b);
+    assert(v[2].op==AIR_AND && v[1].imm==7);
+    release(a);
+  }
+  { /* A non-power of two divisor is unchanged. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},IMM(6),
+                  {.op=AIR_UMOD,.type=AIR_U64,.a=0,.b=1}};
+    AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
+    AirAllocation a=local_run(v,3,b);
+    assert(v[2].op==AIR_UMOD && v[1].imm==6);
+    release(a);
+  }
+  { /* Remainder by one, high multiply by zero and one are zero. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},IMM(1),
+                  {.op=AIR_UMOD,.type=AIR_U64,.a=0,.b=1},
+                  {.op=AIR_SMOD,.type=AIR_U64,.a=0,.b=1},
+                  {.op=AIR_UMULHI,.type=AIR_U64,.a=0,.b=1}};
+    AirBlock b[]={BLOCK(0,5,AIR_RET,2,0)};
+    AirAllocation a=local_run(v,5,b);
+    assert(v[2].op==AIR_IMM && !v[2].imm);
+    assert(v[3].op==AIR_IMM && !v[3].imm);
+    assert(v[4].op==AIR_IMM && !v[4].imm);
+    release(a);
+  }
+  { /* Refexive compares use every predicate's reflexivity. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},
+                  {.op=AIR_ICMP,.type=AIR_U64,.a=0,.b=0,.aux=AIR_CC_SLT},
+                  {.op=AIR_ICMP,.type=AIR_U64,.a=0,.b=1,.aux=AIR_CC_NE}};
+    AirBlock b[]={BLOCK(0,3,AIR_RET,1,0)};
+    AirAllocation a=local_run(v,3,b);
+    assert(v[1].op==AIR_IMM && !v[1].imm);
+    assert(v[2].op==AIR_ICMP); /* two distinct values are not decided */
+    release(a);
+  }
+  { /* (~x) & (~y) becomes ~(x | y) when both complements are private. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_ARG,.type=AIR_U64},
+                  {.op=AIR_BNOT,.type=AIR_U64,.a=0},
+                  {.op=AIR_BNOT,.type=AIR_U64,.a=1},
+                  {.op=AIR_AND,.type=AIR_U64,.a=2,.b=3}};
+    AirBlock b[]={BLOCK(0,5,AIR_RET,4,0)};
+    AirAllocation a=local_run(v,5,b);
+    assert(v[4].op==AIR_BNOT && v[4].a==2 && v[2].op==AIR_OR && v[2].a==0 && v[2].b==1);
+    release(a);
+  }
+  { /* A shared complement is left alone. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_ARG,.type=AIR_U64},
+                  {.op=AIR_BNOT,.type=AIR_U64,.a=0},
+                  {.op=AIR_BNOT,.type=AIR_U64,.a=1},
+                  {.op=AIR_AND,.type=AIR_U64,.a=2,.b=3},
+                  {.op=AIR_XOR,.type=AIR_U64,.a=2,.b=1}};
+    AirBlock b[]={BLOCK(0,6,AIR_RET,4,0)};
+    AirAllocation a=local_run(v,6,b);
+    assert(v[4].op==AIR_AND && v[2].op==AIR_BNOT);
+    release(a);
+  }
+  { /* (x & ~0xf0) | (y & 0xf0) canonicalizes the operand order. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_ARG,.type=AIR_U64,.imm=1},
+                  {.op=AIR_IMM,.type=AIR_U64,.imm=~UINT64_C(0xf0)},
+                  {.op=AIR_AND,.type=AIR_U64,.a=0,.b=2},
+                  {.op=AIR_IMM,.type=AIR_U64,.imm=0xf0},
+                  {.op=AIR_AND,.type=AIR_U64,.a=1,.b=4},
+                  {.op=AIR_OR,.type=AIR_U64,.a=3,.b=5}};
+    AirBlock b[]={BLOCK(0,7,AIR_RET,6,0)};
+    AirAllocation a=local_run(v,7,b);
+    assert(v[6].op==AIR_OR && v[6].a==5 && v[6].b==3);
+    release(a);
+  }
+  { /* Non-complementary masks are not a bit select. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_ARG,.type=AIR_U64},
+                  {.op=AIR_IMM,.type=AIR_U64,.imm=0xf0},
+                  {.op=AIR_AND,.type=AIR_U64,.a=0,.b=2},
+                  {.op=AIR_IMM,.type=AIR_U64,.imm=0x30},
+                  {.op=AIR_AND,.type=AIR_U64,.a=1,.b=4},
+                  {.op=AIR_OR,.type=AIR_U64,.a=3,.b=5}};
+    AirBlock b[]={BLOCK(0,7,AIR_RET,6,0)};
+    AirAllocation a=local_run(v,7,b);
+    assert(v[6].op==AIR_OR && v[6].a==3 && v[6].b==5);
+    release(a);
+  }
+}
+
 int main(void) {
   extend_load_shape(0); extend_load_shape(1);
   for(unsigned t=0;t<AIR_TYPE_COUNT;t++) if(air_int_width((AirType)t)) {
@@ -1751,6 +2200,37 @@ int main(void) {
   nested_bounds(1,0,10,20,6); /* Outer lower bound stricter. */
   nested_bounds(0,1,UINT64_MAX,1,4);
   nested_bounds(0,0,UINT64_MAX,1,6); /* -1, not UINT64_MAX. */
+  static const AirOp pair_ops[]={AIR_ADD,AIR_AND,AIR_OR,AIR_XOR,AIR_MUL,AIR_ICMP};
+  for (unsigned p=0;p<AIR_ARRAY_COUNT(pair_ops);p++) {
+    minmax_pair(pair_ops[p],0);
+    minmax_pair(pair_ops[p],1);
+    minmax_pair(pair_ops[p],2);
+  }
+  minmax_pair_noncommutative();
+  select_neg_zero(0);
+  select_neg_zero(1);
+  select_neg_zero(2);
+  minmax_absorb(0,1,0,4);
+  minmax_absorb(0,1,1,0);
+  minmax_absorb(1,1,0,0);
+  minmax_absorb(1,1,1,4);
+  minmax_absorb(0,0,0,6);
+  minmax_absorb(1,0,1,6);
+  minmax_bound(0,1,1,3,7,0);
+  minmax_bound(1,1,1,3,7,1);
+  minmax_bound(0,1,1,7,3,1);
+  minmax_bound(0,0,1,3,7,-1);
+  minmax_bound(0,1,0,3,7,-1);
+  minmax_ordered(AIR_CC_SLT,AIR_CC_SLT,1,0);
+  minmax_ordered(AIR_CC_SLT,AIR_CC_SLE,1,1);
+  minmax_ordered(AIR_CC_SLT,AIR_CC_SGT,1,2);
+  minmax_ordered(AIR_CC_SLT,AIR_CC_SGE,1,3);
+  minmax_ordered(AIR_CC_SGT,AIR_CC_SLT,1,2);
+  minmax_ordered(AIR_CC_EQ,AIR_CC_SLT,1,-1);
+  minmax_ordered(AIR_CC_SLT,AIR_CC_ULT,1,-1);
+  minmax_ordered(AIR_CC_SLT,AIR_CC_SLT,0,-1);
+  minmax_neg_sum(0);
+  minmax_neg_sum(1);
 
   for (int swap = 0; swap < 2; swap++) {
     bitwise_fold(AIR_OR, AIR_AND, swap, 0, 0);
@@ -1760,7 +2240,7 @@ int main(void) {
     bitwise_fold(AIR_OR, AIR_BNOT, swap, 0, UINT64_MAX);
     bitwise_fold(AIR_XOR, AIR_XOR, swap, 1, UINT64_MAX);
   }
-  for (unsigned i=0;i<10;i++) {
+  for (unsigned i=0;i<13;i++) {
     frame_reload(i,1,0);
     frame_reload(i,1,1);
   }
@@ -1770,12 +2250,23 @@ int main(void) {
   for (unsigned i=0;i<AIR_TYPE_COUNT;i++)
     if (air_int_width((AirType)i)) local_combine_width((AirType)i);
   for (unsigned i=0;i<10;i++) local_combine_predicates(i);
+  local_generated_folds();
+  posit_nar_compare(AIR_CC_SGE,0,1);
+  posit_nar_compare(AIR_CC_SLT,0,0);
+  posit_nar_compare(AIR_CC_SLE,1,1); /* swapped to x >= NaR */
+  posit_nar_compare(AIR_CC_SGT,1,0); /* swapped to x < NaR */
+  posit_nar_compare(AIR_CC_SGT,0,-1);
+  posit_nar_compare(AIR_CC_SLE,0,-1);
+  posit_nar_compare(AIR_CC_UGE,0,-1);
+  posit_nar_compare(AIR_CC_EQ,0,-1);
+  posit_nar_extended(AIR_SEXT,1);
+  posit_nar_extended(AIR_ZEXT,-1);
   local_combine_random();
   reusable_optimizer_scratch();
 #if defined(__linux__) && defined(__x86_64__)
   reusable_x64_arguments();
   x64_loop_weights();
-  for (unsigned mode=0;mode<4;mode++) x64_private_frame_loop(mode);
+  for (unsigned mode=0;mode<5;mode++) x64_private_frame_loop(mode);
   x64_call_clobber_boundaries(31);
   x64_call_clobber_boundaries(32);
   x64_call_clobber_boundaries(64);
@@ -1801,6 +2292,8 @@ int main(void) {
   redundant_ext_bits_and_var();
   frame_reload_distance_and_block(0);
   frame_reload_distance_and_block(1);
+  for (int variant=0;variant<10;variant++) frame_reload_proof_controls(variant);
+  for (int variant=0;variant<8;variant++) frame_store_forward_controls(variant);
   local_and_successor();
   false_and_fallthrough();
   barrier(AIR_CALL); barrier(AIR_RAW_ASM);

@@ -472,6 +472,17 @@ def audit_kbuild(out, build, target, host, boot="bzimage"):
     return sorted(audited), sorted(host_objects)
 
 
+def air_source_dirs(export):
+    """Find the compiler module in a monorepo or an archived standalone AIR."""
+    for air in (export / "compiler", export):
+        if not (air / "CMakeLists.txt").is_file():
+            continue
+        for c23 in (air / "c23", air / "tools" / "c23"):
+            if (c23 / "frontend/main.c").is_file():
+                return air, c23
+    raise RuntimeError("exported AIR tree has no native C23 frontend")
+
+
 def bind_bootstrap(proof, cc, env):
     report = json.loads(proof.read_text())
     if (
@@ -492,7 +503,8 @@ def bind_bootstrap(proof, cc, env):
         "airc23-fe"
     ):
         raise RuntimeError("compiler files do not match the fixed-point stage")
-    bundle = proof.parent / "source/tools/c23/frontend/include"
+    _, c23 = air_source_dirs(proof.parent / "source")
+    bundle = c23 / "frontend/include"
     if not bundle.is_dir():
         raise RuntimeError("fixed-point compiler's bundled headers not found")
     for key in list(env):

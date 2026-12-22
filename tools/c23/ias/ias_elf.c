@@ -1,7 +1,7 @@
 /* Native object boundary: independent of instruction selection and of host
    ABI struct layout/byte order. ELF64/AMD64 uses RELA (explicit addends). */
 #include "ias_elf.h"
-#include <elf.h>
+#include "ias_elf_wire.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -84,10 +84,64 @@ static int reloc_width(uint32_t t) {
     }
 }
 
-int ias_elf_write(FILE *out, const struct IasElfSection *secs, size_t ns,
-                  const struct IasElfSymbol *syms, size_t ny,
-                  const struct IasElfReloc *rels, size_t nr,
-                  char *error, size_t cap) {
+static int reloc_info(const struct IasElfTarget *target, uint32_t type,
+                      int *out_width, uint64_t *out_align, const char **out_msg) {
+    switch (target->machine) {
+    case EM_X86_64: {
+        int w = reloc_width(type);
+        if (w < 0) { *out_msg = "unsupported AMD64 relocation"; return -1; }
+        *out_width = w; *out_align = 1;
+        return 0;
+    }
+    case EM_AARCH64:
+        if (type == R_AARCH64_JUMP26 || type == R_AARCH64_CALL26) {
+            *out_width = 4; *out_align = 4;
+            return 0;
+        }
+        *out_msg = "unsupported AArch64 relocation";
+        return -1;
+    case EM_RISCV:
+        if (type == R_RISCV_JAL) {
+            *out_width = 4;
+            *out_align = (target->flags & EF_RISCV_RVC) ? 2 : 4;
+            return 0;
+        }
+        *out_msg = "unsupported RISC-V relocation";
+        return -1;
+    default:
+        *out_msg = "ELF relocations unsupported for target machine";
+        return -1;
+    }
+}
+
+static int validate_target(const struct IasElfTarget *t, const char **msg) {
+    if (!t) { *msg = "missing ELF target"; return -1; }
+    if (t->osabi != ELFOSABI_NONE || t->abi_version != 0) {
+        *msg = "unsupported ELF OS/ABI";
+        return -1;
+    }
+    switch (t->machine) {
+    case EM_X86_64:
+    case EM_AARCH64:
+        if (t->flags != 0) { *msg = "unsupported ELF header flags"; return -1; }
+        return 0;
+    case EM_RISCV:
+        if ((t->flags & ~(uint32_t)(EF_RISCV_RVC | EF_RISCV_FLOAT_ABI)) != 0) {
+            *msg = "unsupported ELF header flags";
+            return -1;
+        }
+        return 0;
+    default:
+        *msg = "unsupported ELF machine";
+        return -1;
+    }
+}
+
+int ias_elf_write_ex(FILE *out, const struct IasElfTarget *target,
+                     const struct IasElfSection *secs, size_t ns,
+                     const struct IasElfSymbol *syms, size_t ny,
+                     const struct IasElfReloc *rels, size_t nr,
+                     char *error, size_t cap) {
     Section *sh = NULL;
     uint32_t *map = NULL;
     size_t *count = NULL;
@@ -101,6 +155,7 @@ int ias_elf_write(FILE *out, const struct IasElfSection *secs, size_t ns,
 #define FAIL(m) do { msg = (m); goto done; } while (0)
     if (!out || (ns && !secs) || (ny && !syms) || (nr && !rels))
         FAIL("missing ELF input");
+    if (validate_target(target, &msg) != 0) goto done;
     if (ns >= SHN_LORESERVE - 3 || ny >= UINT32_MAX || ny >= SIZE_MAX / SY ||
         nr > SIZE_MAX / RE) FAIL("ELF input too large");
     map = calloc(ny ? ny : 1, sizeof *map);
@@ -113,10 +168,13 @@ int ias_elf_write(FILE *out, const struct IasElfSection *secs, size_t ns,
         const struct IasElfReloc *r = rels + i;
         if (r->section >= ns || r->symbol >= ny) FAIL("invalid ELF relocation index");
         const struct IasElfSection *s = secs + r->section;
-        int w = reloc_width(r->type);
-        if (w < 0) FAIL("unsupported AMD64 relocation");
+        int w = 0;
+        uint64_t ralign = 1;
+        const char *rmsg = NULL;
+        if (reloc_info(target, r->type, &w, &ralign, &rmsg) != 0) FAIL(rmsg);
         if (s->type == SHT_NOBITS || r->offset > s->size ||
             (uint64_t)w > s->size - r->offset) FAIL("ELF relocation outside section");
+        if (ralign > 1 && (r->offset % ralign) != 0) FAIL("misaligned ELF relocation");
         if (!count[r->section]++) ++nsec;
     }
     nsec += ns + 3;
@@ -200,8 +258,10 @@ int ias_elf_write(FILE *out, const struct IasElfSection *secs, size_t ns,
     shtab = at;
     memcpy(eh, ELFMAG, SELFMAG);
     eh[EI_CLASS] = ELFCLASS64; eh[EI_DATA] = ELFDATA2LSB; eh[EI_VERSION] = EV_CURRENT;
-    put16(eh + 16, ET_REL); put16(eh + 18, EM_X86_64); put32(eh + 20, EV_CURRENT);
-    put64(eh + 40, shtab); put16(eh + 52, EH); put16(eh + 58, SH);
+    eh[EI_OSABI] = target->osabi; eh[EI_ABIVERSION] = target->abi_version;
+    put16(eh + 16, ET_REL); put16(eh + 18, target->machine); put32(eh + 20, EV_CURRENT);
+    put64(eh + 40, shtab); put32(eh + 48, target->flags);
+    put16(eh + 52, EH); put16(eh + 58, SH);
     put16(eh + 60, (uint16_t)nsec); put16(eh + 62, (uint16_t)ni);
     if (fwrite(eh, 1, EH, out) != EH) FAIL("ELF write failed");
     at = EH;
@@ -228,4 +288,12 @@ done:
     free(st.p); free(names.p);
     return msg ? -1 : 0;
 #undef FAIL
+}
+
+int ias_elf_write(FILE *out, const struct IasElfSection *secs, size_t ns,
+                  const struct IasElfSymbol *syms, size_t ny,
+                  const struct IasElfReloc *rels, size_t nr,
+                  char *error, size_t cap) {
+    static const struct IasElfTarget x64 = { EM_X86_64, ELFOSABI_NONE, 0, 0 };
+    return ias_elf_write_ex(out, &x64, secs, ns, syms, ny, rels, nr, error, cap);
 }

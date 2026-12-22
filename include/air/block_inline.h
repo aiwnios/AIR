@@ -3,6 +3,8 @@
 #pragma once
 #include "block_ir.h"
 
+#define AIR_HAVE_INLINE_CALL_FREE 1
+
 #ifdef __e2k__
 /* E2K-v5 has 128 KiB L1I (256-byte lines), 6-wide VLIW, and ~20-cycle guest
  * call/return overhead, so aggressive leaf inlining pays off far more than
@@ -76,7 +78,7 @@ typedef struct {
   unsigned ids[AIR_INLINE_SOURCE_VALUES];
   struct { int64_t off; unsigned value; } homes[AIR_INLINE_ARGS];
   struct { uint64_t var; unsigned value; } vhomes[AIR_INLINE_ARGS];
-  unsigned nhome, nvhome, visited, branches;
+  unsigned nhome, nvhome, visited, branches, post_splice;
 } AirInlineExtract;
 
 /* AIR has block-local SSA and this extractor admits at most AIR_INLINE_SOURCE_VALUES
@@ -107,12 +109,20 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
   AirInlineLeaf *leaf = &ctx->leaf;
   unsigned *ids = ctx->ids;
   const AirBlock *b = &f->block[k];
-  uint64_t live = f->block[0].exit == AIR_RET ? ~UINT64_C(0) : air_inline_block_live(f, b);
+  uint64_t needed = ctx->post_splice || f->block[0].exit != AIR_RET
+                      ? air_inline_block_live(f, b) : 0;
+  uint64_t live = f->block[0].exit == AIR_RET ? ~UINT64_C(0) : needed;
   for (unsigned i = b->start; i < b->end; i++) {
     AirValue v = f->v[i];
     ids[i] = UINT32_MAX;
     if (v.op == AIR_NOP || v.op == AIR_FRAME_ADDR) continue;
-    if (v.type == AIR_F32) return UINT32_MAX;
+    /* A direct-call target may remain in AIR as an unused address literal
+     * after the call is replaced. This excludes live addresses and does
+     * not discard any actual relocation from the original function. */
+    if (ctx->post_splice && v.op == AIR_SHORT_ADDR &&
+        !(needed & (UINT64_C(1) << i))) continue;
+    if (v.type == AIR_F32 || (ctx->post_splice && !air_int_width(v.type)))
+      return UINT32_MAX;
     if (v.op == AIR_ARG && f->param_f64 && !!f->param_f64[v.imm] != (v.type == AIR_F64))
       return UINT32_MAX;
     /* Support read-only VALUE_ARGS AirVars (VSET of AIR_ARG in entry block,
@@ -134,7 +144,7 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
       continue;
     }
     int ref_read = v.op == AIR_LOAD && f->v[v.a].op != AIR_FRAME_ADDR;
-    if (ref_read && (k || b->exit != AIR_RET)) return UINT32_MAX;
+    if (ref_read && (ctx->post_splice || k || b->exit != AIR_RET)) return UINT32_MAX;
     if (v.op == AIR_STORE || (v.op == AIR_LOAD && !ref_read)) {
       const AirValue *addr = &f->v[v.a];
       int64_t off = (int64_t)addr->imm;
@@ -218,23 +228,37 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
 /* Only entry-block stores of incoming arguments to distinct aligned frame
  * slots are permitted. Loads may read those same private homes; straight-line
  * leaves may also read through pointer arguments. Frame addresses themselves
- * cannot escape into the flattened template. */
-static inline int air_inline_extract(const AirFunction *f, AirInlineLeaf *out) {
+ * cannot escape into the flattened template. Call descriptors left behind
+ * after a splice do not make a body call-bearing: reject every actual
+ * CALL, including an unreachable one, rather than pruning that effect. */
+static inline int air_inline_extract_impl(const AirFunction *f, AirInlineLeaf *out,
+                                          unsigned post_splice) {
   if (!f->nb || f->nb > AIR_INLINE_BLOCKS || f->nv > AIR_INLINE_SOURCE_VALUES ||
       f->argc > AIR_INLINE_ARGS || f->is_vararg ||
-      f->ncalls || f->npins || f->nasms || f->extra_frame || f->bc_fail_fn ||
-      (!f->skip_verify && !air_valid(f)))
+      f->npins || f->nasms || f->extra_frame || f->bc_fail_fn ||
+      ((post_splice || !f->skip_verify) && !air_valid(f)))
     return 0;
-  AirInlineExtract ctx = {.leaf = {.argc = f->argc}};
+  AirInlineExtract ctx = {.leaf = {.argc = f->argc}, .post_splice = post_splice};
   /* A frontend may leave unreachable epilogue blocks after returns.
    * Reject label-address exposure rather than assuming no alternate entry. */
   for (unsigned i = 0; i < f->nv; i++)
-    if (f->v[i].op == AIR_LADDR) return 0;
+    if (f->v[i].op == AIR_CALL || f->v[i].op == AIR_LADDR || air_mem_is_volatile(&f->v[i]) ||
+        air_mem_has_unknown_mode(&f->v[i])) return 0;
   unsigned result = air_inline_extract_block(f, &ctx, 0, 0);
   if (result == UINT32_MAX) return 0;
   ctx.leaf.result = result;
   *out = ctx.leaf;
   return 1;
+}
+
+/* Preserve the ordinary leaf policy for existing users. Only a client
+ * whose own binding proof accounts for prior call splices may opt in. */
+static inline int air_inline_extract(const AirFunction *f, AirInlineLeaf *out) {
+  return !f->ncalls && air_inline_extract_impl(f, out, 0);
+}
+
+static inline int air_inline_extract_call_free(const AirFunction *f, AirInlineLeaf *out) {
+  return air_inline_extract_impl(f, out, 1);
 }
 
 /* Structural equality for already-proven templates, including their types
@@ -288,6 +312,50 @@ static inline unsigned air_inline_pgo_budget(const AirFunction *f,
   return base_limit;
 }
 
+/* Insert already-validated values immediately before at, keeping block
+ * boundaries and the otherwise non-arity call metadata in sync. Inserted
+ * operands refer to the final IDs; the client replaces the old value. */
+static inline int air_inline_insert_values(AirFunction *f,unsigned block,
+    unsigned at,const AirValue *add,unsigned count) {
+  if (!count) return 1;
+  if (f->vcap < f->nv + count) {
+    unsigned cap = (f->nv + count) * 2;
+    AirValue *v = (AirValue *)realloc(f->v, cap * sizeof *v);
+    if (!v) return 0;
+    f->v = v;
+    f->vcap = cap;
+  }
+  memmove(f->v + at + count, f->v + at, (f->nv - at) * sizeof *f->v);
+  f->nv += count;
+  memcpy(f->v + at, add, count * sizeof *add);
+  f->block[block].end += count;
+  for (unsigned k = block; k < f->nb; k++) {
+    AirBlock *b = &f->block[k];
+    if (k != block) { b->start += count; b->end += count; }
+    if (air_exit_has_value(b->exit) &&
+        b->result >= at) b->result += count;
+  }
+  for (unsigned i = at + count + 1; i < f->nv; i++) {
+    AirValue *v = &f->v[i];
+    int n = air_arity(v->op);
+    if (n >= 1 && v->a >= at) v->a += count;
+    if (n >= 2 && v->b >= at) v->b += count;
+    if (n == 3 && v->c >= at) v->c += count;
+    if (v->op == AIR_CALL) {
+      const AirCall *c = &f->calls[v->aux];
+      if (!c->is_short && v->a >= at) v->a += count;
+    }
+  }
+  /* Update shared metadata once, even if a descriptor is referenced more
+   * than once. Values before the insertion point retain their IDs. */
+  for (unsigned i = 0; i < f->ncall_args; i++)
+    if (f->call_args[i].val >= at) f->call_args[i].val += count;
+  for (unsigned i = 0; i < f->ncalls; i++)
+    if (f->calls[i].has_vargc_val && f->calls[i].vargc_val >= at)
+      f->calls[i].vargc_val += count;
+  return 1;
+}
+
 /* Insert the explicit template just before the old call and leave a typed
  * COPY in its former result slot. Existing emitters require no new opcode.
  * The caller must rerun AIR's local optimizer/liveness afterward. */
@@ -338,43 +406,7 @@ static inline int air_inline_splice_bounded(AirFunction *f, unsigned block,
   }
   if (!air_inline_types_fit(leaf->value[leaf->result].type, f->v[at].type))
     return 0;
-  if (count) {
-    if (f->vcap < f->nv + count) {
-      unsigned cap = (f->nv + count) * 2;
-      AirValue *v = (AirValue *)realloc(f->v, cap * sizeof *v);
-      if (!v) return 0;
-      f->v = v;
-      f->vcap = cap;
-    }
-    memmove(f->v + at + count, f->v + at, (f->nv - at) * sizeof *f->v);
-    f->nv += count;
-    memcpy(f->v + at, add, count * sizeof *add);
-    f->block[block].end += count;
-    for (unsigned k = block; k < f->nb; k++) {
-      AirBlock *b = &f->block[k];
-      if (k != block) { b->start += count; b->end += count; }
-      if (air_exit_has_value(b->exit) &&
-          b->result >= at) b->result += count;
-    }
-    for (unsigned i = at + count + 1; i < f->nv; i++) {
-      AirValue *v = &f->v[i];
-      int n = air_arity(v->op);
-      if (n >= 1 && v->a >= at) v->a += count;
-      if (n >= 2 && v->b >= at) v->b += count;
-      if (n == 3 && v->c >= at) v->c += count;
-      if (v->op == AIR_CALL) {
-        const AirCall *c = &f->calls[v->aux];
-        if (!c->is_short && v->a >= at) v->a += count;
-      }
-    }
-    /* Update shared metadata once, even if a descriptor is referenced more
-     * than once. Values before the insertion point retain their IDs. */
-    for (unsigned i = 0; i < f->ncall_args; i++)
-      if (f->call_args[i].val >= at) f->call_args[i].val += count;
-    for (unsigned i = 0; i < f->ncalls; i++)
-      if (f->calls[i].has_vargc_val && f->calls[i].vargc_val >= at)
-        f->calls[i].vargc_val += count;
-  }
+  if (!air_inline_insert_values(f,block,at,add,count)) return 0;
   AirValue *old = &f->v[at + count];
   *old = (AirValue){.op = AIR_COPY, .type = old->type,
                     .a = ids[leaf->result], .line = old->line};

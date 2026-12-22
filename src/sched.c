@@ -30,6 +30,8 @@
  *   4. Always respects air_can_schedule(f) (bypassing inline asm / register
  *      pins) and gates scheduling budget by PGO block_counts / branch_prob.
  */
+#include "rules/integer_identity.h"
+#include "rules/integer_rhs.h"
 #include "air/block_sched.h"
 
 #include <limits.h>
@@ -128,10 +130,17 @@ typedef enum {
   MEM_BARRIER
 } MemKind;
 
-static MemKind classify_mem(AirOp op) {
-  switch (op) {
+static MemKind classify_mem(const AirFunction *f, const AirValue *v) {
+  if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) return MEM_BARRIER;
+  /* Contracted raw asm that declares no memory effects is transparent to
+   * memory motion. Its remaining register opacity is why air_can_schedule
+   * still bypasses scheduling for any function with asm. */
+  if (v->op == AIR_RAW_ASM && !air_value_memory_barrier(f, v)) return MEM_NONE;
+  switch (v->op) {
   case AIR_LOAD:
   case AIR_MEMCMP_SMALL:
+  case AIR_MEMCHR:
+  case AIR_STRLEN:
     return MEM_LOAD;
   case AIR_STORE:
   case AIR_MEMSET_SMALL:
@@ -162,6 +171,7 @@ static MemKind classify_mem(AirOp op) {
   case AIR_X64_V128_SHR_BYTES:
   case AIR_X64_V128_MOVNTDQ:
   case AIR_RAW_ASM:
+  case AIR_X64_PAUSE:
   case AIR_SYSV_VA_START:
   case AIR_STACK_ALLOC:
   case AIR_STACK_SAVE:
@@ -429,6 +439,10 @@ typedef struct {
   AePayload payload[AE_MAX_NODES];
   uint16_t nnodes;
   uint16_t ht[AE_HT_SIZE];
+  /* Slots actually written since the last reset, so a region clears only
+   * those instead of all AE_HT_SIZE entries. */
+  uint16_t ht_used[AE_MAX_NODES];
+  uint16_t nht_used;
 } AeGraph;
 
 static inline const AeNode *ae_node(const AeGraph *ae, uint16_t id) {
@@ -608,6 +622,7 @@ static uint16_t ae_intern(AeGraph *ae, AirOp op, AirType type,
   uint16_t id = ae->nnodes++;
   ae_store_pure(ae, id, op, type, a, b, c, aux, imm, line, debug_location);
   ae->ht[slot] = id;
+  ae->ht_used[ae->nht_used++] = (uint16_t)slot;
   return id;
 }
 
@@ -651,6 +666,531 @@ static int ae_fold_bin_typed(AirOp op, AirType ty, uint64_t av, uint64_t bv,
     *out = r;
     return 1;
   }
+  return 0;
+}
+
+/* Only called once the scheduler has matched nested adds with constant
+ * RHS terms and checked the shared value width. Other associative ops
+ * keep their existing dispatch. */
+static inline int ae_fold_nested_add(AirType ty, uint64_t first, uint64_t second,
+                                     uint64_t *result) {
+  (void)ty; (void)first; (void)second; (void)result;
+#define AIR_INTEGER_ADD_CONST_REASSOC
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ADD_CONST_REASSOC
+  return 0;
+}
+
+/* Extension hoisting. Each generated proof admits only a common nonzero
+ * byte width that fits in the matched word; the e-graph consumer matches
+ * the two same-kind extensions and rebuilds one extension of the bitwise
+ * op on their sources. */
+static inline int ae_zext_and_pair(unsigned width, unsigned lhs_bytes,
+                                   unsigned rhs_bytes, unsigned *bytes) {
+  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+#define AIR_INTEGER_ZEXT_AND_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ZEXT_AND_PAIR
+  return 0;
+}
+
+static inline int ae_zext_or_pair(unsigned width, unsigned lhs_bytes,
+                                  unsigned rhs_bytes, unsigned *bytes) {
+  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+#define AIR_INTEGER_ZEXT_OR_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ZEXT_OR_PAIR
+  return 0;
+}
+
+static inline int ae_zext_xor_pair(unsigned width, unsigned lhs_bytes,
+                                   unsigned rhs_bytes, unsigned *bytes) {
+  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+#define AIR_INTEGER_ZEXT_XOR_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ZEXT_XOR_PAIR
+  return 0;
+}
+
+static inline int ae_sext_and_pair(unsigned width, unsigned lhs_bytes,
+                                   unsigned rhs_bytes, unsigned *bytes) {
+  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+#define AIR_INTEGER_SEXT_AND_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SEXT_AND_PAIR
+  return 0;
+}
+
+static inline int ae_sext_or_pair(unsigned width, unsigned lhs_bytes,
+                                  unsigned rhs_bytes, unsigned *bytes) {
+  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+#define AIR_INTEGER_SEXT_OR_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SEXT_OR_PAIR
+  return 0;
+}
+
+static inline int ae_sext_xor_pair(unsigned width, unsigned lhs_bytes,
+                                   unsigned rhs_bytes, unsigned *bytes) {
+  (void)width; (void)lhs_bytes; (void)rhs_bytes; (void)bytes;
+#define AIR_INTEGER_SEXT_XOR_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SEXT_XOR_PAIR
+  return 0;
+}
+
+static inline int ae_truncating_zext_sext(unsigned width, unsigned inner_bytes,
+                                          unsigned outer_bytes) {
+  (void)width; (void)inner_bytes; (void)outer_bytes;
+#define AIR_INTEGER_TRUNCATING_ZEXT_SEXT
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_TRUNCATING_ZEXT_SEXT
+  return 0;
+}
+
+static inline int ae_truncating_sext_zext(unsigned width, unsigned inner_bytes,
+                                          unsigned outer_bytes) {
+  (void)width; (void)inner_bytes; (void)outer_bytes;
+#define AIR_INTEGER_TRUNCATING_SEXT_ZEXT
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_TRUNCATING_SEXT_ZEXT
+  return 0;
+}
+
+static inline int ae_boolean_extension(unsigned width, unsigned ext_bytes) {
+  (void)width; (void)ext_bytes;
+#define AIR_INTEGER_BOOLEAN_EXT
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_BOOLEAN_EXT
+  return 0;
+}
+
+/* Canonical narrow facts for the structural comparison proof. A node is
+ * canonical at `bytes` bytes when extending it to that width changes
+ * nothing: a zero fill above the width for ZEXT, or a full sign fill with
+ * the sign bit itself set for SEXT. Bounded producer walk; a miss is
+ * conservative. */
+static int ae_known_nonnegative(const AeGraph *ae, uint16_t id, unsigned depth);
+
+static int ae_extension_canonical(const AeGraph *ae, uint16_t id, unsigned bytes,
+                                  int sign, unsigned depth) {
+  if (id == AE_NONE || !bytes || bytes > 8) return 0;
+  uint64_t mask = bytes == 8 ? UINT64_MAX : (UINT64_C(1) << (bytes * 8)) - 1;
+  uint64_t upper = ~mask, sign_bit = mask ^ (mask >> 1);
+  const AeNode *n = ae_node(ae, id);
+  if (ae_is_const(n)) {
+    uint64_t imm = ae_imm(ae, id), narrow = imm & mask;
+    if (sign && (narrow & sign_bit)) narrow |= upper;
+    return narrow == imm;
+  }
+  AirOp op = ae_op(n);
+  if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO) return 1; /* 0/1 */
+  if (!depth) return 0;
+  if ((op == AIR_SEXT || op == AIR_ZEXT) && n->a != AE_NONE) {
+    unsigned k = (unsigned)ae_aux(n);
+    if (!k || k > 4) return 0;
+    if (op == AIR_SEXT) {
+      if (sign && k <= bytes) return 1;
+      if (k <= bytes) return 0;
+    } else {
+      if (!sign && k <= bytes) return 1;
+      if (sign && k < bytes) return 1;
+      if (sign && k >= bytes)
+        return ae_known_nonnegative(ae, n->a, depth - 1) &&
+               ae_extension_canonical(ae, n->a, bytes, 0, depth - 1);
+    }
+    return ae_extension_canonical(ae, n->a, bytes, sign, depth - 1);
+  }
+  if ((op == AIR_SAR || op == AIR_SHR) && ae_is_const(ae_node(ae, n->b))) {
+    uint64_t sh = ae_imm(ae, n->b) & 63u;
+    if (op == AIR_SAR) return sign && sh >= 64u - bytes * 8u;
+    return sh >= bytes * 8u; /* result is zero: canonical either way */
+  }
+  if (op == AIR_AND && n->a != AE_NONE && n->b != AE_NONE) {
+    uint16_t mask_id = ae_is_const(ae_node(ae, n->a)) ? n->a
+                     : ae_is_const(ae_node(ae, n->b)) ? n->b : AE_NONE;
+    if (mask_id != AE_NONE) {
+      uint64_t m = ae_imm(ae, mask_id);
+      if ((m & upper) == 0) return !sign || !(m & sign_bit);
+    }
+  }
+  return 0;
+}
+
+/* One bit of the node is known zero, with the same bounded producer walk. */
+static int ae_known_bit_zero(const AeGraph *ae, uint16_t id, unsigned bit,
+                             unsigned depth) {
+  if (id == AE_NONE || bit > 63) return 0;
+  uint64_t mask = UINT64_C(1) << bit;
+  const AeNode *n = ae_node(ae, id);
+  if (ae_is_const(n)) return (ae_imm(ae, id) & mask) == 0;
+  AirOp op = ae_op(n);
+  if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO) return bit != 0;
+  if (op == AIR_ZEXT) return bit >= (unsigned)ae_aux(n) * 8u;
+  if (op == AIR_SHR && ae_is_const(ae_node(ae, n->b)))
+    return bit + (ae_imm(ae, n->b) & 63u) >= 64u;
+  if (!depth) return 0;
+  if (op == AIR_AND && n->a != AE_NONE && n->b != AE_NONE) {
+    uint16_t mask_id = ae_is_const(ae_node(ae, n->a)) ? n->a
+                     : ae_is_const(ae_node(ae, n->b)) ? n->b : AE_NONE;
+    if (mask_id != AE_NONE) return (ae_imm(ae, mask_id) & mask) == 0;
+    return ae_known_bit_zero(ae, n->a, bit, depth - 1) ||
+           ae_known_bit_zero(ae, n->b, bit, depth - 1);
+  }
+  if (op == AIR_SAR && ae_is_const(ae_node(ae, n->b)))
+    return bit + (ae_imm(ae, n->b) & 63u) < 64u &&
+           ae_known_bit_zero(ae, n->a, bit + (unsigned)(ae_imm(ae, n->b) & 63u),
+                             depth - 1);
+  return 0;
+}
+
+/* Mask operand of an AND with a constant, or AE_NONE. */
+static uint16_t ae_and_mask(const AeGraph *ae, uint16_t id) {
+  if (id == AE_NONE) return AE_NONE;
+  const AeNode *n = ae_node(ae, id);
+  if (ae_is_opaque(n) || ae_op(n) != AIR_AND) return AE_NONE;
+  if (n->a != AE_NONE && ae_is_const(ae_node(ae, n->a))) return n->a;
+  if (n->b != AE_NONE && ae_is_const(ae_node(ae, n->b))) return n->b;
+  return AE_NONE;
+}
+
+/* Constant count operand of a shift, or AE_NONE. */
+static uint16_t ae_shift_count(const AeGraph *ae, uint16_t id, AirOp op) {
+  if (id == AE_NONE) return AE_NONE;
+  const AeNode *n = ae_node(ae, id);
+  if (ae_is_opaque(n) || ae_op(n) != op || n->b == AE_NONE ||
+      !ae_is_const(ae_node(ae, n->b))) return AE_NONE;
+  return n->b;
+}
+
+/* Sign bit of the 64-bit word is known zero. */
+static int ae_known_nonnegative(const AeGraph *ae, uint16_t id, unsigned depth) {
+  if (id == AE_NONE) return 0;
+  const AeNode *n = ae_node(ae, id);
+  if (ae_is_const(n)) return (ae_imm(ae, id) >> 63) == 0;
+  AirOp op = ae_op(n);
+  if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO || op == AIR_ZEXT)
+    return 1;
+  if (op == AIR_SHR && ae_is_const(ae_node(ae, n->b))) return 1;
+  if (!depth) return 0;
+  if (op == AIR_AND && n->a != AE_NONE && n->b != AE_NONE) {
+    if (ae_is_const(ae_node(ae, n->a))) return (ae_imm(ae, n->a) >> 63) == 0;
+    if (ae_is_const(ae_node(ae, n->b))) return (ae_imm(ae, n->b) >> 63) == 0;
+    return ae_known_nonnegative(ae, n->a, depth - 1) &&
+           ae_known_nonnegative(ae, n->b, depth - 1);
+  }
+  return 0;
+}
+
+/* Structural comparison fragment (e-graph context). The fragment fills both
+ * source ids, the predicate to use on them and the admission decision; the
+ * caller applies the edit and keeps the comparison's result type. */
+static inline int ae_icmp_extension_sources(AeGraph *ae, uint16_t ca, uint16_t cb,
+                                            int aux, uint16_t *lhs_source_out,
+                                            uint16_t *rhs_source_out,
+                                            AirCc *predicate_out) {
+  uint16_t lhs_source = AE_NONE, rhs_source = AE_NONE;
+  AirCc predicate = AIR_CC_EQ;
+  unsigned matched = 0;
+  (void)lhs_source; (void)rhs_source; (void)predicate; (void)matched;
+#define AIR_INTEGER_ICMP_EXTENSION_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ICMP_EXTENSION_PAIR
+  if (!matched) return 0;
+  *lhs_source_out = lhs_source;
+  *rhs_source_out = rhs_source;
+  *predicate_out = predicate;
+  return 1;
+}
+
+/* Structural comparison through an extension pair. Each fragment returns both
+ * source ids, the predicate to use on them and the narrow AIR type it proved;
+ * the caller applies the edit and keeps the comparison's result type. */
+static inline int ae_zext_compare_sources(AeGraph *ae, uint16_t ca, uint16_t cb,
+                                          int aux, uint16_t *lhs_source_out,
+                                          uint16_t *rhs_source_out,
+                                          AirCc *predicate_out,
+                                          AirType *narrow_out) {
+  uint16_t lhs_source = AE_NONE, rhs_source = AE_NONE;
+  AirCc predicate = AIR_CC_EQ;
+  AirType narrow = AIR_I64;
+  unsigned matched = 0;
+  (void)lhs_source; (void)rhs_source; (void)predicate; (void)narrow; (void)matched;
+#define AIR_INTEGER_ZEXT_COMPARE_SOURCES
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ZEXT_COMPARE_SOURCES
+  if (!matched) return 0;
+  *lhs_source_out = lhs_source;
+  *rhs_source_out = rhs_source;
+  *predicate_out = predicate;
+  *narrow_out = narrow;
+  return 1;
+}
+
+static inline int ae_sext_compare_sources(AeGraph *ae, uint16_t ca, uint16_t cb,
+                                          int aux, uint16_t *lhs_source_out,
+                                          uint16_t *rhs_source_out,
+                                          AirCc *predicate_out,
+                                          AirType *narrow_out) {
+  uint16_t lhs_source = AE_NONE, rhs_source = AE_NONE;
+  AirCc predicate = AIR_CC_EQ;
+  AirType narrow = AIR_I64;
+  unsigned matched = 0;
+  (void)lhs_source; (void)rhs_source; (void)predicate; (void)narrow; (void)matched;
+#define AIR_INTEGER_SEXT_COMPARE_SOURCES
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SEXT_COMPARE_SOURCES
+  if (!matched) return 0;
+  *lhs_source_out = lhs_source;
+  *rhs_source_out = rhs_source;
+  *predicate_out = predicate;
+  *narrow_out = narrow;
+  return 1;
+}
+
+static inline int ae_masked_compare_type(unsigned width, uint64_t mask, AirCc cc,
+                                         AirType *narrow, AirCc *adjusted) {
+  (void)narrow; (void)adjusted;
+#define AIR_INTEGER_MASKED_COMPARE_TYPE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MASKED_COMPARE_TYPE
+  return 0;
+}
+
+static inline int ae_mixed_extension_sources(AeGraph *ae, uint16_t ca, uint16_t cb,
+                                             int aux, uint16_t *lhs_source_out,
+                                             uint16_t *rhs_source_out,
+                                             AirType *narrow_out) {
+  uint16_t lhs_source = AE_NONE, rhs_source = AE_NONE;
+  AirType narrow = AIR_I64;
+  unsigned matched = 0;
+  (void)lhs_source; (void)rhs_source; (void)narrow; (void)matched;
+#define AIR_INTEGER_MIXED_EXTENSION_SOURCES
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MIXED_EXTENSION_SOURCES
+  if (!matched) return 0;
+  *lhs_source_out = lhs_source;
+  *rhs_source_out = rhs_source;
+  *narrow_out = narrow;
+  return 1;
+}
+
+static inline int ae_shr_compare_type(unsigned width, uint64_t shift, AirCc cc,
+                                      AirType *narrow, AirCc *adjusted) {
+  (void)narrow; (void)adjusted;
+#define AIR_INTEGER_SHR_COMPARE_TYPE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SHR_COMPARE_TYPE
+  return 0;
+}
+
+static inline int ae_sext_zext_chain_sources(AeGraph *ae, uint16_t ca, uint16_t cb,
+                                             int aux, uint16_t *lhs_source_out,
+                                             uint16_t *rhs_source_out,
+                                             AirCc *predicate_out,
+                                             AirType *narrow_out) {
+  uint16_t lhs_source = AE_NONE, rhs_source = AE_NONE;
+  AirCc predicate = AIR_CC_EQ;
+  AirType narrow = AIR_I64;
+  unsigned matched = 0;
+  (void)lhs_source; (void)rhs_source; (void)predicate; (void)narrow; (void)matched;
+#define AIR_INTEGER_SEXT_ZEXT_CHAIN_SOURCES
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SEXT_ZEXT_CHAIN_SOURCES
+  if (!matched) return 0;
+  *lhs_source_out = lhs_source;
+  *rhs_source_out = rhs_source;
+  *predicate_out = predicate;
+  *narrow_out = narrow;
+  return 1;
+}
+
+static inline int ae_mask_compare_or(AirType word, AirCc cc, uint64_t mask,
+                                     uint64_t literal, uint64_t *or_mask,
+                                     uint64_t *or_literal, AirType *narrow) {
+  (void)word; (void)or_mask; (void)or_literal; (void)narrow;
+#define AIR_INTEGER_MASK_COMPARE_OR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MASK_COMPARE_OR
+  return 0;
+}
+
+static inline int ae_mask_compare_and(AirType word, AirCc cc, uint64_t mask,
+                                      uint64_t literal, uint64_t *and_mask,
+                                      uint64_t *and_literal, AirType *narrow) {
+  (void)word; (void)and_mask; (void)and_literal; (void)narrow;
+#define AIR_INTEGER_MASK_COMPARE_AND
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MASK_COMPARE_AND
+  return 0;
+}
+
+static inline int ae_shl_and_commutes(AirType word, unsigned shift, uint64_t mask,
+                                       uint64_t literal, uint64_t *folded_mask,
+                                       uint64_t *folded_literal, AirType *narrow) {
+  (void)word; (void)folded_mask; (void)folded_literal; (void)narrow;
+#define AIR_INTEGER_SHL_AND_MASK_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SHL_AND_MASK_COMPARE
+  return 0;
+}
+
+static inline int ae_shr_mask_narrow(AirType word, unsigned shift, uint64_t mask,
+                                     AirType *narrow, uint64_t *folded_mask) {
+  (void)word; (void)narrow; (void)folded_mask;
+#define AIR_INTEGER_SHR_MASK_NARROW
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SHR_MASK_NARROW
+  return 0;
+}
+
+static inline int ae_shr_shl_roundtrip(unsigned width, unsigned shift,
+                                      AirType *narrow, uint64_t *mask) {
+  (void)narrow; (void)mask;
+#define AIR_INTEGER_SHR_SHL_ROUNDTRIP
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SHR_SHL_ROUNDTRIP
+  return 0;
+}
+
+static inline int ae_shl_shr_roundtrip(unsigned width, unsigned shift,
+                                      AirType *narrow, uint64_t *mask) {
+  (void)narrow; (void)mask;
+#define AIR_INTEGER_SHL_SHR_ROUNDTRIP
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SHL_SHR_ROUNDTRIP
+  return 0;
+}
+
+static inline int ae_mask_shift_chain(unsigned width, unsigned shift,
+                                     uint64_t mask, AirType *narrow,
+                                     uint64_t *folded) {
+  (void)narrow; (void)folded;
+#define AIR_INTEGER_MASK_SHIFT_CHAIN
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MASK_SHIFT_CHAIN
+  return 0;
+}
+
+static inline int ae_add_compare_commutes(unsigned width, AirCc cc, uint64_t amount,
+                                          uint64_t literal, uint64_t *adjusted) {
+  (void)adjusted;
+#define AIR_INTEGER_ADD_COMPARE_COMMUTE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ADD_COMPARE_COMMUTE
+  return 0;
+}
+
+static inline int ae_sub_compare_commutes(unsigned width, AirCc cc, uint64_t amount,
+                                          uint64_t literal, uint64_t *adjusted) {
+  (void)adjusted;
+#define AIR_INTEGER_SUB_COMPARE_COMMUTE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SUB_COMPARE_COMMUTE
   return 0;
 }
 
@@ -752,7 +1292,24 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
         (*rewrites)++;
         return ca;
       }
+      /* Truncation composition across kinds: a narrower outer extension
+       * only observes bytes the inner one already fixed. */
+      if (((op == AIR_ZEXT && ae_op(na) == AIR_SEXT) ||
+           (op == AIR_SEXT && ae_op(na) == AIR_ZEXT)) && na->a != AE_NONE) {
+        unsigned inner = (unsigned)ae_aux(na), outer = (unsigned)aux;
+        int truncating = op == AIR_ZEXT ? ae_truncating_zext_sext(w, inner, outer)
+                                        : ae_truncating_sext_zext(w, inner, outer);
+        if (truncating) {
+          (*rewrites)++;
+          return ae_simplify_and_intern(ae, op, ty, na->a, AE_NONE, AE_NONE,
+                                        aux, 0, line, debug_location, t, rewrites);
+        }
+      }
       if (op == AIR_ZEXT && ae_is_boolean_node(na)) {
+        (*rewrites)++;
+        return ca;
+      }
+      if (op == AIR_SEXT && ae_is_boolean_node(na) && ae_boolean_extension(w, (unsigned)aux)) {
         (*rewrites)++;
         return ca;
       }
@@ -821,13 +1378,14 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
 
   /* Same-operand identities */
   if (ae_child_eq(ae, ca, cb)) {
-    if ((op == AIR_AND || op == AIR_OR) && aw == w) {
+    switch (air_integer_equal_rewrite(op, aw, w)) {
+    case AIR_EQUAL_LHS:
       (*rewrites)++;
       return ca;
-    }
-    if (op == AIR_SUB || op == AIR_XOR) {
+    case AIR_EQUAL_ZERO:
       (*rewrites)++;
       return ae_make_const(ae, ty, 0, line);
+    case AIR_EQUAL_NO_RULE: break;
     }
     if (op == AIR_ICMP) {
       AirCc acc = (AirCc)aux;
@@ -836,6 +1394,414 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
                       acc == AIR_CC_UGE) ? 1ULL : 0ULL;
       (*rewrites)++;
       return ae_make_const(ae, ty, res, line);
+    }
+  }
+
+  /* Extension is a bitwise homomorphism: two same-kind extensions at one
+   * byte width under a bitwise op become one extension of the op on the
+   * already-evaluated sources. Mixed kinds or widths are different fills
+   * and are declined by the generated proof. */
+  if ((op == AIR_AND || op == AIR_OR || op == AIR_XOR) &&
+      !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      (ae_op(na) == AIR_ZEXT || ae_op(na) == AIR_SEXT) &&
+      ae_op(nb) == ae_op(na) && ae_type(na) == ty && ae_type(nb) == ty &&
+      na->a != AE_NONE && nb->a != AE_NONE &&
+      ae_type(ae_node(ae, na->a)) == ae_type(ae_node(ae, nb->a))) {
+    unsigned bytes = 0;
+    int admitted;
+    if (ae_op(na) == AIR_ZEXT)
+      admitted = op == AIR_AND
+                     ? ae_zext_and_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
+                 : op == AIR_OR
+                     ? ae_zext_or_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
+                     : ae_zext_xor_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes);
+    else
+      admitted = op == AIR_AND
+                     ? ae_sext_and_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
+                 : op == AIR_OR
+                     ? ae_sext_or_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes)
+                     : ae_sext_xor_pair(w, (unsigned)ae_aux(na), (unsigned)ae_aux(nb), &bytes);
+    if (admitted) {
+      AirType source_ty = ae_type(ae_node(ae, na->a));
+      uint16_t inner = ae_simplify_and_intern(ae, op, source_ty, na->a, nb->a,
+                                             AE_NONE, 0, 0, line, debug_location,
+                                             t, rewrites);
+      if (inner != AE_NONE) {
+        (*rewrites)++;
+        return ae_simplify_and_intern(ae, ae_op(na), ty, inner, AE_NONE, AE_NONE,
+                                      (int)bytes, 0, line, debug_location, t,
+                                      rewrites);
+      }
+    }
+  }
+
+  /* ((x >> k) & M) cmp C -> ((x >> k) & (M & (all >> k))) cmp C: mask bits
+   * above the shifted range are always zero. The narrowed mask cannot match
+   * again, so the rule is one-way. */
+  if (op == AIR_ICMP && !ae_is_opaque(na) && ae_op(na) == AIR_AND &&
+      ae_is_const(nb)) {
+    const AeNode *an = ae_node(ae, ca);
+    uint16_t a0 = an->a, a1 = an->b;
+    uint16_t shr_id = (a0 != AE_NONE && ae_op(ae_node(ae, a0)) == AIR_SHR) ? a0
+                    : (a1 != AE_NONE && ae_op(ae_node(ae, a1)) == AIR_SHR) ? a1
+                    : AE_NONE;
+    uint16_t mask_id = shr_id == a0 ? a1 : a0;
+    if (shr_id != AE_NONE && mask_id != AE_NONE &&
+        ae_is_const(ae_node(ae, mask_id))) {
+      const AeNode *sh = ae_node(ae, shr_id);
+      uint16_t count_id = sh->b;
+      if (count_id != AE_NONE && ae_is_const(ae_node(ae, count_id))) {
+        AirType narrow;
+        uint64_t folded_mask;
+        AirType word = ae_type(an);
+        if (ae_shr_mask_narrow(word, (unsigned)ae_imm(ae, count_id),
+                               ae_imm(ae, mask_id), &narrow, &folded_mask)) {
+          (void)narrow; /* typed-result fact; the ICMP keeps its result type */
+          AirType word_ty = word;
+          uint16_t fm = ae_make_const(ae, word_ty, folded_mask, line);
+          if (fm != AE_NONE) {
+            uint16_t newand = ae_simplify_and_intern(ae, AIR_AND, word_ty,
+                                                    shr_id, fm, AE_NONE, 0, 0,
+                                                    line, debug_location, t,
+                                                    rewrites);
+            if (newand != AE_NONE) {
+              (*rewrites)++;
+              return ae_simplify_and_intern(ae, AIR_ICMP, ty, newand, cb,
+                                            AE_NONE, aux, 0, line,
+                                            debug_location, t, rewrites);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Mask-shift chains: (x >>u k) << k and (x << k) >>u k are single masks,
+   * and ((x << k) & M) >>u k drops the shift when M avoids the low bits.
+   * Restrict emission to legalized word shifts: narrow type annotations do
+   * not themselves add a truncation on targets that use a 64-bit shift. */
+  if (w == 64u && !ae_is_opaque(na) &&
+      ((op == AIR_SHL && ae_op(na) == AIR_SHR) ||
+       (op == AIR_SHR && ae_op(na) == AIR_SHL))) {
+    const AeNode *inner = ae_node(ae, ca);
+    uint16_t count_in = inner->b, count_out = cb;
+    if (w == ae_type_width(ae_type(na)) &&
+        inner->a != AE_NONE && count_in != AE_NONE && count_out != AE_NONE &&
+        ae_is_const(ae_node(ae, count_in)) &&
+        ae_is_const(ae_node(ae, count_out)) &&
+        ae_imm(ae, count_in) == ae_imm(ae, count_out) &&
+        ae_imm(ae, count_in) < w) {
+      AirType narrow;
+      uint64_t mask;
+      int proved = op == AIR_SHL
+          ? ae_shr_shl_roundtrip(w, (unsigned)ae_imm(ae, count_in), &narrow, &mask)
+          : ae_shl_shr_roundtrip(w, (unsigned)ae_imm(ae, count_in), &narrow, &mask);
+      if (proved) {
+        uint16_t mc = ae_make_const(ae, ty, mask, line);
+        if (mc != AE_NONE) {
+          (*rewrites)++;
+          return ae_simplify_and_intern(ae, AIR_AND, ty, inner->a, mc, AE_NONE,
+                                        0, 0, line, debug_location, t, rewrites);
+        }
+      }
+    }
+  }
+  if (w == 64u && op == AIR_SHR && !ae_is_opaque(na) && ae_op(na) == AIR_AND &&
+      w == ae_type_width(ae_type(na)) && ae_is_const(nb) && ae_imm(ae, cb) < w) {
+    const AeNode *an = ae_node(ae, ca);
+    uint16_t p0 = an->a, p1 = an->b;
+    uint16_t shl_id = (p0 != AE_NONE && ae_op(ae_node(ae, p0)) == AIR_SHL) ? p0
+                    : (p1 != AE_NONE && ae_op(ae_node(ae, p1)) == AIR_SHL) ? p1
+                    : AE_NONE;
+    uint16_t mask_id = shl_id == p0 ? p1 : p0;
+    if (shl_id != AE_NONE && mask_id != AE_NONE &&
+        ae_is_const(ae_node(ae, mask_id))) {
+      const AeNode *sh = ae_node(ae, shl_id);
+      if (w == ae_type_width(ae_type(sh)) &&
+          sh->a != AE_NONE && sh->b != AE_NONE &&
+          ae_is_const(ae_node(ae, sh->b)) &&
+          ae_imm(ae, sh->b) == ae_imm(ae, cb)) {
+        AirType narrow;
+        uint64_t folded;
+        if (ae_mask_shift_chain(w, (unsigned)ae_imm(ae, cb), ae_imm(ae, mask_id),
+                                &narrow, &folded)) {
+          uint16_t fc = ae_make_const(ae, ty, folded, line);
+          if (fc != AE_NONE) {
+            (*rewrites)++;
+            return ae_simplify_and_intern(ae, AIR_AND, ty, sh->a, fc, AE_NONE,
+                                          0, 0, line, debug_location, t, rewrites);
+          }
+        }
+      }
+    }
+  }
+
+  /* ((x << k) &| M) cmp C -> (x &| (M >> k)) cmp (C >> k) when M and C avoid
+   * the shifted-out low bits. The output has no left shift, so this rule
+   * cannot re-match its own result. */
+  if (op == AIR_ICMP && (ae_op(na) == AIR_AND || ae_op(na) == AIR_OR) &&
+      ae_is_const(nb)) {
+    const AeNode *an = ae_node(ae, ca);
+    uint16_t a0 = an->a, a1 = an->b;
+    uint16_t shl_id = (a0 != AE_NONE && ae_op(ae_node(ae, a0)) == AIR_SHL) ? a0
+                    : (a1 != AE_NONE && ae_op(ae_node(ae, a1)) == AIR_SHL) ? a1
+                    : AE_NONE;
+    uint16_t mask_id = shl_id == a0 ? a1 : a0;
+    if (shl_id != AE_NONE && mask_id != AE_NONE &&
+        ae_is_const(ae_node(ae, mask_id))) {
+      const AeNode *sh = ae_node(ae, shl_id);
+      uint16_t count_id = sh->b;
+      if (sh->a != AE_NONE && count_id != AE_NONE &&
+          ae_is_const(ae_node(ae, count_id))) {
+        uint64_t folded_mask, folded_literal;
+        AirType narrow;
+        AirType word = ae_type(an);
+        int proved = ae_op(an) == AIR_AND &&
+                     ae_shl_and_commutes(word, (unsigned)ae_imm(ae, count_id),
+                                         ae_imm(ae, mask_id), ae_imm(ae, cb),
+                                         &folded_mask, &folded_literal, &narrow);
+        if (proved) {
+          (void)narrow; /* typed-result fact; the ICMP keeps its result type */
+          AirType word_ty = word;
+          uint16_t fm = ae_make_const(ae, word_ty, folded_mask, line);
+          uint16_t fl = ae_make_const(ae, word_ty, folded_literal, line);
+          if (fm != AE_NONE && fl != AE_NONE) {
+            uint16_t inner = ae_simplify_and_intern(ae, ae_op(an), word_ty,
+                                                   sh->a, fm, AE_NONE, 0, 0,
+                                                   line, debug_location, t,
+                                                   rewrites);
+            if (inner != AE_NONE) {
+              (*rewrites)++;
+              return ae_simplify_and_intern(ae, AIR_ICMP, ty, inner, fl,
+                                            AE_NONE, aux, 0, line,
+                                            debug_location, t, rewrites);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* (x +- C) cmp D -> x cmp (D -+ C) for EQ/NE. The constant step is a
+   * bijection at the operand width, which is not the Boolean result width.
+   * Select only equal-width legalized word operands. */
+  if (op == AIR_ICMP && (aux == AIR_CC_EQ || aux == AIR_CC_NE) &&
+      ae_is_const(nb) && !ae_is_opaque(na) &&
+      ae_type_width(ae_type(na)) == 64u && ae_type_width(ae_type(nb)) == 64u &&
+      (ae_op(na) == AIR_ADD || ae_op(na) == AIR_SUB)) {
+    const AeNode *an = ae_node(ae, ca);
+    uint16_t arg0 = an->a, arg1 = an->b;
+    uint16_t const_id = AE_NONE, value_id = AE_NONE;
+    if (ae_op(an) == AIR_SUB) {
+      if (arg1 != AE_NONE && ae_is_const(ae_node(ae, arg1))) {
+        const_id = arg1;
+        value_id = arg0;
+      }
+    } else {
+      if (arg0 != AE_NONE && ae_is_const(ae_node(ae, arg0))) {
+        const_id = arg0;
+        value_id = arg1;
+      } else if (arg1 != AE_NONE && ae_is_const(ae_node(ae, arg1))) {
+        const_id = arg1;
+        value_id = arg0;
+      }
+    }
+    if (const_id != AE_NONE && value_id != AE_NONE &&
+        ae_type_width(ae_type(ae_node(ae, const_id))) == 64u &&
+        ae_type_width(ae_type(ae_node(ae, value_id))) == 64u) {
+      uint64_t adjusted;
+      int proved = ae_op(an) == AIR_ADD
+          ? ae_add_compare_commutes(64u, (AirCc)aux, ae_imm(ae, const_id),
+                                    ae_imm(ae, cb), &adjusted)
+          : ae_sub_compare_commutes(64u, (AirCc)aux, ae_imm(ae, const_id),
+                                    ae_imm(ae, cb), &adjusted);
+      if (proved) {
+        uint16_t ac = ae_make_const(ae, ae_type(nb), adjusted, line);
+        if (ac != AE_NONE) {
+          (*rewrites)++;
+          return ae_simplify_and_intern(ae, AIR_ICMP, ty, value_id, ac,
+                                        AE_NONE, aux, 0, line,
+                                        debug_location, t, rewrites);
+        }
+      }
+    }
+  }
+
+  /* (x & M) cmp C -> (x | ~M) cmp (C | ~M) for EQ/NE. The OR restores the
+   * bits the AND removed, so the whole-value comparison is preserved. */
+  if (op == AIR_ICMP && (aux == AIR_CC_EQ || aux == AIR_CC_NE)) {
+    uint16_t and_id = AE_NONE, literal_id = AE_NONE;
+    if (!ae_is_opaque(na) && ae_op(na) == AIR_AND && ae_is_const(nb)) {
+      and_id = ca; literal_id = cb;
+    } else if (!ae_is_opaque(nb) && ae_op(nb) == AIR_AND && ae_is_const(na)) {
+      and_id = cb; literal_id = ca;
+    }
+    if (and_id != AE_NONE) {
+      const AeNode *an = ae_node(ae, and_id);
+      uint16_t mask_id = ae_is_const(ae_node(ae, an->a)) ? an->a
+                       : ae_is_const(ae_node(ae, an->b)) ? an->b : AE_NONE;
+      uint16_t source_id = mask_id == an->a ? an->b : an->a;
+      uint64_t or_mask, or_literal;
+      AirType narrow;
+      /* The typed word comes from the AND operand, never from the ICMP
+       * result (bool, one bit in the e-graph). */
+      AirType word = ae_type(an);
+      if (mask_id != AE_NONE && source_id != AE_NONE &&
+          ae_mask_compare_or(word, (AirCc)aux, ae_imm(ae, mask_id),
+                             ae_imm(ae, literal_id), &or_mask, &or_literal, &narrow)) {
+        (void)narrow; /* typed-result fact; the ICMP keeps its result type */
+        AirType word_ty = word;
+        uint16_t om = ae_make_const(ae, word_ty, or_mask, line);
+        uint16_t ol = ae_make_const(ae, word_ty, or_literal, line);
+        if (om != AE_NONE && ol != AE_NONE) {
+          uint16_t orn = ae_simplify_and_intern(ae, AIR_OR, word_ty, source_id, om,
+                                               AE_NONE, 0, 0, line,
+                                               debug_location, t, rewrites);
+          if (orn != AE_NONE) {
+            (*rewrites)++;
+            return ae_simplify_and_intern(ae, AIR_ICMP, ty, orn, ol, AE_NONE,
+                                          aux, 0, line, debug_location, t,
+                                          rewrites);
+          }
+        }
+      }
+    }
+  }
+
+  /* (x | M) cmp C -> (x & ~M) cmp (C & ~M) for EQ/NE, exact when M is
+   * already contained in C. */
+  if (op == AIR_ICMP && (aux == AIR_CC_EQ || aux == AIR_CC_NE)) {
+    uint16_t or_id = AE_NONE, literal_id = AE_NONE;
+    if (!ae_is_opaque(na) && ae_op(na) == AIR_OR && ae_is_const(nb)) {
+      or_id = ca; literal_id = cb;
+    } else if (!ae_is_opaque(nb) && ae_op(nb) == AIR_OR && ae_is_const(na)) {
+      or_id = cb; literal_id = ca;
+    }
+    if (or_id != AE_NONE) {
+      const AeNode *on = ae_node(ae, or_id);
+      uint16_t mask_id = ae_is_const(ae_node(ae, on->a)) ? on->a
+                       : ae_is_const(ae_node(ae, on->b)) ? on->b : AE_NONE;
+      uint16_t source_id = mask_id == on->a ? on->b : on->a;
+      uint64_t and_mask, and_literal;
+      AirType narrow;
+      AirType word = ae_type(on);
+      if (mask_id != AE_NONE && source_id != AE_NONE &&
+          ae_mask_compare_and(word, (AirCc)aux, ae_imm(ae, mask_id),
+                              ae_imm(ae, literal_id), &and_mask, &and_literal,
+                              &narrow)) {
+        (void)narrow; /* typed-result fact; the ICMP keeps its result type */
+        AirType word_ty = word;
+        uint16_t am = ae_make_const(ae, word_ty, and_mask, line);
+        uint16_t al = ae_make_const(ae, word_ty, and_literal, line);
+        if (am != AE_NONE && al != AE_NONE) {
+          uint16_t andn = ae_simplify_and_intern(ae, AIR_AND, word_ty, source_id,
+                                                am, AE_NONE, 0, 0, line,
+                                                debug_location, t, rewrites);
+          if (andn != AE_NONE) {
+            (*rewrites)++;
+            return ae_simplify_and_intern(ae, AIR_ICMP, ty, andn, al, AE_NONE,
+                                          aux, 0, line, debug_location, t,
+                                          rewrites);
+          }
+        }
+      }
+    }
+  }
+
+  /* Typed comparison through an extension pair. The fragment proves the
+   * narrow AIR type of the pair, returns both sources (or the original
+   * operands when only the predicate normalizes) and the predicate. */
+  if (op == AIR_ICMP) {
+    uint16_t lhs_source, rhs_source;
+    AirCc predicate;
+    AirType narrow;
+    if (ae_zext_compare_sources(ae, ca, cb, aux, &lhs_source, &rhs_source,
+                                &predicate, &narrow) ||
+        ae_sext_compare_sources(ae, ca, cb, aux, &lhs_source, &rhs_source,
+                                 &predicate, &narrow)) {
+      (void)narrow; /* typed-result fact; the ICMP keeps its result type */
+      (*rewrites)++;
+      return ae_simplify_and_intern(ae, AIR_ICMP, ty, lhs_source, rhs_source,
+                                    AE_NONE, (int)predicate, 0, line,
+                                    debug_location, t, rewrites);
+    }
+  }
+
+  /* Comparison folding across extensions: when both operands are the same
+   * extension at one byte width and their sources are canonical at that
+   * width, compare the sources. The fragment also normalizes signed order to
+   * unsigned when both sources are nonnegative. */
+  if (op == AIR_ICMP) {
+    uint16_t lhs_source, rhs_source;
+    AirCc predicate;
+    if (ae_icmp_extension_sources(ae, ca, cb, aux, &lhs_source, &rhs_source,
+                                  &predicate)) {
+      (*rewrites)++;
+      return ae_simplify_and_intern(ae, AIR_ICMP, ty, lhs_source, rhs_source,
+                                    AE_NONE, (int)predicate, 0, line,
+                                    debug_location, t, rewrites);
+    }
+  }
+
+  /* Compare of equal truncations: both operands masked by one full n-byte
+   * mask, so the comparison is unsigned at the narrow type. */
+  if (op == AIR_ICMP) {
+    uint16_t lm = ae_and_mask(ae, ca), rm = ae_and_mask(ae, cb);
+    AirType narrow;
+    AirCc adjusted;
+    if (lm != AE_NONE && lm == rm &&
+        ae_masked_compare_type(ae_type_width(ae_type(ae_node(ae, ca))),
+                               ae_imm(ae, lm), (AirCc)aux, &narrow, &adjusted)) {
+      (void)narrow; /* typed-result fact; the ICMP keeps its result type */
+      (*rewrites)++;
+      return ae_simplify_and_intern(ae, AIR_ICMP, ty, ca, cb, AE_NONE,
+                                    (int)adjusted, 0, line, debug_location, t,
+                                    rewrites);
+    }
+  }
+
+  /* Compare of two logical right shifts by one count. */
+  if (op == AIR_ICMP) {
+    uint16_t lk = ae_shift_count(ae, ca, AIR_SHR), rk = ae_shift_count(ae, cb, AIR_SHR);
+    AirType narrow;
+    AirCc adjusted;
+    if (lk != AE_NONE && lk == rk &&
+        ae_shr_compare_type(ae_type_width(ae_type(ae_node(ae, ca))),
+                            ae_imm(ae, lk), (AirCc)aux, &narrow, &adjusted)) {
+      (void)narrow; /* typed-result fact; the ICMP keeps its result type */
+      (*rewrites)++;
+      return ae_simplify_and_intern(ae, AIR_ICMP, ty, ca, cb, AE_NONE,
+                                    (int)adjusted, 0, line, debug_location, t,
+                                    rewrites);
+    }
+  }
+
+  /* Compare through a canonicalizing SEXT of a narrower ZEXT chain. */
+  if (op == AIR_ICMP) {
+    uint16_t lhs_source, rhs_source;
+    AirCc predicate;
+    AirType narrow;
+    if (ae_sext_zext_chain_sources(ae, ca, cb, aux, &lhs_source, &rhs_source,
+                                   &predicate, &narrow)) {
+      (void)narrow; /* typed-result fact; the ICMP keeps its result type */
+      (*rewrites)++;
+      return ae_simplify_and_intern(ae, AIR_ICMP, ty, lhs_source, rhs_source,
+                                    AE_NONE, (int)predicate, 0, line,
+                                    debug_location, t, rewrites);
+    }
+  }
+
+  /* Equality through a mixed sign/zero extension pair at one byte width. */
+  if (op == AIR_ICMP) {
+    uint16_t lhs_source, rhs_source;
+    AirType narrow;
+    if (ae_mixed_extension_sources(ae, ca, cb, aux, &lhs_source, &rhs_source,
+                                   &narrow)) {
+      (void)narrow; /* typed-result fact; the ICMP keeps its result type */
+      (*rewrites)++;
+      return ae_simplify_and_intern(ae, AIR_ICMP, ty, lhs_source, rhs_source,
+                                    AE_NONE, aux, 0, line, debug_location, t,
+                                    rewrites);
     }
   }
 
@@ -851,17 +1817,31 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
     aw = ae_type_width(ae_type(na)); bw = ae_type_width(ae_type(nb));
   }
 
+  /* Sealed arithmetic reassociation/cancellation/factoring. Each generated
+   * block proves one identity on the canonicalized operands above and builds
+   * exactly one replacement through this same simplifier. */
+#define AIR_INTEGER_ARITH_FOLD
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ARITH_FOLD
+
   /* LHS constant for non-commutative ops */
   if (ae_is_const(na) && !ae_is_const(nb) && bw == w) {
     uint64_t cv = ae_imm(ae, ca) & mask;
-    if (cv == 0 && (op == AIR_SHL || op == AIR_SHR || op == AIR_SAR)) {
-      (*rewrites)++;
-      return ae_make_const(ae, ty, 0, line);
-    }
-    if (cv == 0 && op == AIR_SUB) {
-      (*rewrites)++;
-      return ae_simplify_and_intern(ae, AIR_NEG, ty, cb, AE_NONE, AE_NONE,
-                                    0, 0, line, debug_location, t, rewrites);
+    if (cv == 0) {
+      switch (air_integer_zero_lhs_rewrite(op, bw, w)) {
+      case AIR_ZERO_LHS_ZERO:
+        (*rewrites)++;
+        return ae_make_const(ae, ty, 0, line);
+      case AIR_ZERO_LHS_NEG_RHS:
+        (*rewrites)++;
+        return ae_simplify_and_intern(ae, AIR_NEG, ty, cb, AE_NONE, AE_NONE,
+                                      0, 0, line, debug_location, t, rewrites);
+      case AIR_ZERO_LHS_NO_RULE: break;
+      }
     }
   }
 
@@ -884,38 +1864,40 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
         }
       }
     } else {
-      if ((op == AIR_ADD || op == AIR_SUB || op == AIR_OR || op == AIR_XOR ||
-           op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) &&
-          cv == 0) {
+      AirIntegerRhsRewrite rhs_rule = air_integer_rhs_rewrite(op, cv, mask);
+      switch (rhs_rule) {
+      case AIR_RHS_LHS:
         (*rewrites)++;
         return ca;
-      }
-      if (op == AIR_MUL && cv == 1ULL) {
-        (*rewrites)++;
-        return ca;
-      }
-      if ((op == AIR_MUL || op == AIR_AND) && cv == 0) {
+      case AIR_RHS_ZERO:
         (*rewrites)++;
         return ae_make_const(ae, ty, 0, line);
-      }
-      if (op == AIR_AND && cv == mask) {
-        (*rewrites)++;
-        return ca;
-      }
-      if (op == AIR_OR && cv == mask) {
+      case AIR_RHS_ALL_BITS: {
         uint64_t ones = (ty == AIR_I32) ? UINT64_MAX : mask;
         (*rewrites)++;
         return ae_make_const(ae, ty, ones, line);
       }
-      if (op == AIR_MUL && cv > 1ULL && (cv & (cv - 1ULL)) == 0ULL) {
-        unsigned sh = (unsigned)__builtin_ctzll(cv);
-        if (sh < w) {
+      case AIR_RHS_NOT_LHS: case AIR_RHS_NEG_LHS:
+        /* Retain the evaluated value and result type. Signed/unsigned
+         * 64-bit operands carry identical bits, but a narrower immediate
+         * must not be interpreted as a full word. */
+        if (bw == w) {
+          (*rewrites)++;
+          return ae_simplify_and_intern(
+              ae, rhs_rule == AIR_RHS_NOT_LHS ? AIR_BNOT : AIR_NEG, ty,
+              ca, AE_NONE, AE_NONE, 0, 0, line, debug_location, t, rewrites);
+        }
+        break;
+      case AIR_RHS_NO_RULE: break;
+      }
+      if (op == AIR_MUL) {
+        unsigned sh = air_integer_mul_pow2_shift(cv, w);
+        if (sh != 0) {
           uint16_t shc = ae_make_const(ae, ty, sh, line);
           if (shc != AE_NONE) {
             (*rewrites)++;
             return ae_simplify_and_intern(ae, AIR_SHL, ty, ca, shc, AE_NONE,
-                                          0, 0, line, debug_location, t,
-                                          rewrites);
+                                          0, 0, line, debug_location, t, rewrites);
           }
         }
       }
@@ -943,7 +1925,10 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
         uint64_t c1 = ae_imm(ae, na->b);
         if (ae_is_assoc(op) && ae_op(na) == op) {
           uint64_t folded = 0;
-          if (ae_fold_bin_typed(op, ty, c1, ae_imm(ae, cb), &folded)) {
+          uint64_t c2 = ae_imm(ae, cb);
+          int combined = op == AIR_ADD ? ae_fold_nested_add(ty, c1, c2, &folded)
+                                      : ae_fold_bin_typed(op, ty, c1, c2, &folded);
+          if (combined) {
             uint16_t kc = ae_make_const(ae, ty, folded, line);
             if (kc != AE_NONE) {
               (*rewrites)++;
@@ -1224,10 +2209,13 @@ static int aegraph_optimize_region(AirFunction *f,
   if (!ae) {
     ae = (AeGraph *)malloc(sizeof *ae);
     if (!ae) return -1;
+    memset(ae->ht, 0xff, sizeof ae->ht);
+    ae->nht_used = 0;
     *ae_scratch = ae;
   }
   ae->nnodes = 0;
-  memset(ae->ht, 0xff, sizeof ae->ht);
+  for (unsigned i = 0; i < ae->nht_used; i++) ae->ht[ae->ht_used[i]] = 0xffffu;
+  ae->nht_used = 0;
 
   uint16_t local_to_node[SCHED_WINDOW_FULL];
   uint8_t is_opaque[SCHED_WINDOW_FULL];
@@ -1456,6 +2444,7 @@ static int collect_window_ops(const AirFunction *f, unsigned gid,
 }
 
 typedef struct {
+  int64_t key; /* packed excess_delta then critical_delta */
   unsigned node;
   int at_top;
   int valid;
@@ -1521,12 +2510,15 @@ static inline SchedCand make_sched_cand(unsigned u, int at_top,
   int crit_f = rp_critical_limit(t->fpr_limit);
   int pressure = new_gpr > crit_g || new_fpr > crit_f ||
                  cur_gpr > crit_g || cur_fpr > crit_f;
+  int excess = pressure ? rp_excess(new_gpr, new_fpr, t) -
+                           rp_excess(cur_gpr, cur_fpr, t) : 0;
+  int critical = pressure ? rp_critical(new_gpr, new_fpr, t) -
+                             rp_critical(cur_gpr, cur_fpr, t) : 0;
   return (SchedCand){
+    .key = ((int64_t)excess << 32) + critical,
     .node = u, .at_top = at_top, .valid = 1,
-    .excess_delta = pressure ? rp_excess(new_gpr, new_fpr, t) -
-                               rp_excess(cur_gpr, cur_fpr, t) : 0,
-    .critical_delta = pressure ? rp_critical(new_gpr, new_fpr, t) -
-                                 rp_critical(cur_gpr, cur_fpr, t) : 0,
+    .excess_delta = excess,
+    .critical_delta = critical,
     .max_delta = (new_gpr > max_gpr ? new_gpr - max_gpr : 0) +
                  (new_fpr > max_fpr ? new_fpr - max_fpr : 0),
     .stall = ready_cyc > cur_cyc ? ready_cyc - cur_cyc : 0,
@@ -1536,12 +2528,7 @@ static inline SchedCand make_sched_cand(unsigned u, int at_top,
   };
 }
 
-static int cand_better(const SchedCand *try_c, const SchedCand *best) {
-  if (!best->valid) return 1;
-  if (try_c->excess_delta != best->excess_delta)
-    return try_c->excess_delta < best->excess_delta;
-  if (try_c->critical_delta != best->critical_delta)
-    return try_c->critical_delta < best->critical_delta;
+static int cand_better_tail(const SchedCand *try_c, const SchedCand *best) {
   int same_boundary = (try_c->at_top == best->at_top);
   if (same_boundary && try_c->stall != best->stall)
     return try_c->stall < best->stall;
@@ -1562,6 +2549,12 @@ static int cand_better(const SchedCand *try_c, const SchedCand *best) {
   if (try_c->crit_path != best->crit_path)
     return try_c->crit_path > best->crit_path;
   return try_c->at_top && !best->at_top;
+}
+/* The two leading keys reject most candidates without a call. */
+static inline int cand_better(const SchedCand *try_c, const SchedCand *best) {
+  if (!best->valid) return 1;
+  if (try_c->key != best->key) return try_c->key < best->key;
+  return cand_better_tail(try_c, best);
 }
 
 static void sched_accept_or_revert(unsigned *order_out, unsigned n,
@@ -1591,6 +2584,30 @@ static void sched_accept_or_revert(unsigned *order_out, unsigned n,
     stats->crit_cycles_before += before_cyc;
     stats->crit_cycles_after += after_cyc;
   }
+}
+
+/* Keep a conservative alias edge unless a shared-CIR certificate proves the
+ * two AIR values independent; count each released edge once. */
+static inline int sched_keep_alias_edge(const AirCirHazardCertificate *cert,
+                                        const AirFunction *f,
+                                        unsigned from, unsigned to,
+                                        AirSchedStats *stats) {
+  if (!cert || from >= f->nv || to >= f->nv ||
+      !air_cir_certificate_proves_independent(cert, from, to))
+    return 1;
+  /* Revalidate: the values must still be the ones the certificate proved
+   * about after any AIR optimization between production and scheduling. */
+  int sf = -1, st = -1;
+  for (uint32_t i = 0; i < cert->count; ++i) {
+    if (cert->air_ids[i] == from) sf = (int)i;
+    if (cert->air_ids[i] == to) st = (int)i;
+  }
+  if (sf < 0 || st < 0 ||
+      cert->air_fps[sf] != air_value_fingerprint(&f->v[from]) ||
+      cert->air_fps[st] != air_value_fingerprint(&f->v[to]))
+    return 1;
+  if (stats) stats->cert_edges_skipped++;
+  return 0;
 }
 
 /* ---- Apter-64 Columnar Bitmask Fast Path (N <= 64, L1d-resident) ---- */
@@ -1658,28 +2675,41 @@ static int schedule_window_apter64(const AirFunction *f,
                                    unsigned win_hi, const AirSchedTarget *t,
                                    const unsigned *block_last_use,
                                    int bidirectional, int boost_exit,
-                                   unsigned *order_out, AirSchedStats *stats) {
+                                   unsigned *order_out, AirSchedStats *stats,
+                                   unsigned *cycles_out) {
   unsigned n = win_hi - win_lo;
-  uint64_t preds[SCHED_APTER_MAX] = {0};
-  uint64_t succs[SCHED_APTER_MAX] = {0};
-  uint64_t lat1_succs[SCHED_APTER_MAX] = {0};
+  /* Only [0,n) is used; clearing that prefix instead of the whole
+   * SCHED_APTER_MAX arrays matters because most windows are small. */
+  uint64_t preds[SCHED_APTER_MAX];
+  uint64_t succs[SCHED_APTER_MAX];
+  uint64_t lat1_succs[SCHED_APTER_MAX];
   uint64_t operands[SCHED_APTER_MAX];
-  uint16_t depth[SCHED_APTER_MAX] = {0};
-  uint16_t height[SCHED_APTER_MAX] = {0};
-  uint16_t slack[SCHED_APTER_MAX] = {0};
-  unsigned top_ready_cyc[SCHED_APTER_MAX] = {0};
-  unsigned bot_ready_cyc[SCHED_APTER_MAX] = {0};
-  unsigned init_rem[SCHED_APTER_MAX] = {0};
+  uint16_t depth[SCHED_APTER_MAX];
+  uint16_t height[SCHED_APTER_MAX];
+  uint16_t slack[SCHED_APTER_MAX];
+  unsigned top_ready_cyc[SCHED_APTER_MAX];
+  unsigned bot_ready_cyc[SCHED_APTER_MAX];
+  unsigned init_rem[SCHED_APTER_MAX];
   uint8_t rc[SCHED_APTER_MAX];
   uint8_t unit[SCHED_APTER_MAX];
   uint8_t lat[SCHED_APTER_MAX];
-  uint8_t live_out[SCHED_APTER_MAX] = {0};
+  uint8_t live_out[SCHED_APTER_MAX];
   const AirBlock *b = &f->block[block_idx];
   unsigned win_blk_off = win_lo - b->start;
+  /* Optional shared-CIR certificate for this block: memory pairs it proves
+   * independent skip the conservative alias edge below. */
+  const AirCirHazardCertificate *cert =
+      (t->hazard_certs && block_idx < t->nhazard_certs)
+          ? &t->hazard_certs[block_idx] : NULL;
 
   for (unsigned i = 0; i < n; i++) {
     unsigned gid = win_lo + i;
     const AirValue *v = &f->v[gid];
+    preds[i] = succs[i] = lat1_succs[i] = 0;
+    depth[i] = height[i] = slack[i] = 0;
+    top_ready_cyc[i] = bot_ready_cyc[i] = 0;
+    init_rem[i] = 0;
+    live_out[i] = 0;
     int live = !alloc || !alloc->last || alloc->last[gid] != 0;
     rc[i] = value_reg_class(v, live);
     unit[i] = (uint8_t)op_unit(v);
@@ -1766,22 +2796,28 @@ static int schedule_window_apter64(const AirFunction *f,
       var_last[vid] = i;
     }
 
-    MemKind mk = classify_mem(v->op);
+    MemKind mk = classify_mem(f, v);
     if (mk == MEM_LOAD) {
       MemAccess ma = make_mem_access(f, gid, i);
       /* Arbitrary pointer loads may fault and must stay ordered after prior
        * traps; direct frame-slot loads are guaranteed non-faulting. */
       if (!ma.is_frame) APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++)
-        if (mem_may_alias(&ma, &stores[s])) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
+        if (mem_may_alias(&ma, &stores[s]) &&
+            sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
+          APTER_ADD_EDGE(stores[s].node, i, 1, 0);
       if (nloads < SCHED_APTER_MAX) loads[nloads++] = ma;
     } else if (mk == MEM_STORE) {
       MemAccess ma = make_mem_access(f, gid, i);
       APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++)
-        if (mem_may_alias(&ma, &stores[s])) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
+        if (mem_may_alias(&ma, &stores[s]) &&
+            sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
+          APTER_ADD_EDGE(stores[s].node, i, 1, 0);
       for (unsigned l = 0; l < nloads; l++)
-        if (mem_may_alias(&ma, &loads[l])) APTER_ADD_EDGE(loads[l].node, i, 0, 1);
+        if (mem_may_alias(&ma, &loads[l]) &&
+            sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
+          APTER_ADD_EDGE(loads[l].node, i, 0, 1);
       if (nstores < SCHED_APTER_MAX) stores[nstores++] = ma;
     } else if (mk == MEM_RMW) {
       MemAccess ma = {i, 0, 0, 0};
@@ -1865,6 +2901,12 @@ static int schedule_window_apter64(const AirFunction *f,
   SchedIssueState top_iss = {0, 0, {0, 0, 0}};
   SchedIssueState bot_iss = {0, 0, {0, 0, 0}};
   unsigned unit_cap[3] = {t->alu_units, t->fp_units, t->mem_units};
+  /* A candidate depends only on its own side's state, so the side that was
+   * not just scheduled keeps every candidate unchanged. Cache them and only
+   * recompute a side when it is dirty; the comparison fold is replayed in
+   * the same ready order, so the chosen order is identical. */
+  SchedCand top_cache[SCHED_APTER_MAX], bot_cache[SCHED_APTER_MAX];
+  int top_dirty = 1, bot_dirty = 1;
 
   while (top_pos < bot_pos) {
     SchedCand best = {.valid = 0};
@@ -1872,50 +2914,64 @@ static int schedule_window_apter64(const AirFunction *f,
     while (tr) {
       unsigned u = (unsigned)__builtin_ctzll(tr);
       tr &= tr - 1;
-      int dg = 0, df = 0;
-      if (rc[u] == RC_GPR && rem_top[u] > 0) dg++;
-      else if (rc[u] == RC_FPR && rem_top[u] > 0) df++;
-      uint64_t inputs = operands[u];
-      while (inputs) {
-        unsigned op = (unsigned)__builtin_ctzll(inputs);
-        inputs &= inputs - 1;
-        if (rem_top[op] == 1) {
-          if (rc[op] == RC_GPR) dg--;
-          else if (rc[op] == RC_FPR) df--;
+      SchedCand c;
+      if (top_dirty) {
+        int dg = 0, df = 0;
+        if (rc[u] == RC_GPR && rem_top[u] > 0) dg++;
+        else if (rc[u] == RC_FPR && rem_top[u] > 0) df++;
+        uint64_t inputs = operands[u];
+        while (inputs) {
+          unsigned op = (unsigned)__builtin_ctzll(inputs);
+          inputs &= inputs - 1;
+          if (rem_top[op] == 1) {
+            if (rc[op] == RC_GPR) dg--;
+            else if (rc[op] == RC_FPR) df--;
+          }
         }
+        c = make_sched_cand(u, 1, top_gpr, top_fpr, top_gpr + dg, top_fpr + df,
+                            top_max_g, top_max_f, top_ready_cyc[u], top_iss.cyc,
+                            top_iss.unit[unit[u]], unit_cap[unit[u]],
+                            height[u], slack[u], t);
+        top_cache[u] = c;
+      } else {
+        c = top_cache[u];
       }
-      SchedCand c = make_sched_cand(u, 1, top_gpr, top_fpr, top_gpr + dg, top_fpr + df,
-                                    top_max_g, top_max_f, top_ready_cyc[u], top_iss.cyc,
-                                    top_iss.unit[unit[u]], unit_cap[unit[u]],
-                                    height[u], slack[u], t);
       if (cand_better(&c, &best)) best = c;
     }
+    top_dirty = 0;
 
     if (bidirectional) {
       uint64_t br = bot_ready & ~sched_mask;
       while (br) {
         unsigned u = (unsigned)__builtin_ctzll(br);
         br &= br - 1;
-        int dg = 0, df = 0;
-        if (live_bot[u]) {
-          if (rc[u] == RC_GPR) dg--;
-          else if (rc[u] == RC_FPR) df--;
-        }
-        uint64_t inputs = operands[u];
-        while (inputs) {
-          unsigned op = (unsigned)__builtin_ctzll(inputs);
-          inputs &= inputs - 1;
-          if (!live_bot[op]) {
-            if (rc[op] == RC_GPR) dg++;
-            else if (rc[op] == RC_FPR) df++;
+        SchedCand c;
+        if (bot_dirty) {
+          int dg = 0, df = 0;
+          if (live_bot[u]) {
+            if (rc[u] == RC_GPR) dg--;
+            else if (rc[u] == RC_FPR) df--;
           }
+          uint64_t inputs = operands[u];
+          while (inputs) {
+            unsigned op = (unsigned)__builtin_ctzll(inputs);
+            inputs &= inputs - 1;
+            if (!live_bot[op]) {
+              if (rc[op] == RC_GPR) dg++;
+              else if (rc[op] == RC_FPR) df++;
+            }
+          }
+          c = make_sched_cand(u, 0, bot_gpr, bot_fpr, bot_gpr + dg, bot_fpr + df,
+                              bot_max_g, bot_max_f, bot_ready_cyc[u], bot_iss.cyc,
+                              bot_iss.unit[unit[u]], unit_cap[unit[u]],
+                              depth[u], slack[u], t);
+          bot_cache[u] = c;
+        } else {
+          c = bot_cache[u];
         }
-        SchedCand c = make_sched_cand(u, 0, bot_gpr, bot_fpr, bot_gpr + dg, bot_fpr + df,
-                                      bot_max_g, bot_max_f, bot_ready_cyc[u], bot_iss.cyc,
-                                      bot_iss.unit[unit[u]], unit_cap[unit[u]],
-                                      depth[u], slack[u], t);
         if (cand_better(&c, &best)) best = c;
       }
+      bot_dirty = 0;
     }
 
     if (!best.valid) {
@@ -1929,6 +2985,7 @@ static int schedule_window_apter64(const AirFunction *f,
 
     if (best.at_top) {
       order_out[top_pos++] = u;
+      top_dirty = 1;
       top_done |= ubit;
       sched_issue_advance(&top_iss, top_ready_cyc[u], unit[u], t);
       if (rc[u] == RC_GPR && rem_top[u] > 0) top_gpr++;
@@ -1954,6 +3011,7 @@ static int schedule_window_apter64(const AirFunction *f,
       }
     } else {
       order_out[--bot_pos] = u;
+      bot_dirty = 1;
       bot_done |= ubit;
       sched_issue_advance(&bot_iss, bot_ready_cyc[u], unit[u], t);
       if (live_bot[u]) {
@@ -1984,11 +3042,22 @@ static int schedule_window_apter64(const AirFunction *f,
     }
   }
 
-  unsigned after_gpr = 0, after_fpr = 0, after_cyc = 0;
-  eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, init_rem,
-                     order_out, n, t, &after_gpr, &after_fpr, &after_cyc);
+  unsigned after_gpr = before_gpr, after_fpr = before_fpr, after_cyc = before_cyc;
+  int identity = 1;
+  for (unsigned i = 0; i < n; i++)
+    if (order_out[i] != i) { identity = 0; break; }
+  /* The before metrics already replayed this exact order when nothing moved. */
+  if (!identity)
+    eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, init_rem,
+                       order_out, n, t, &after_gpr, &after_fpr, &after_cyc);
   sched_accept_or_revert(order_out, n, before_gpr, before_fpr, before_cyc,
                          after_gpr, after_fpr, after_cyc, t, 1, stats);
+  if (cycles_out) {
+    unsigned g = 0, fr = 0, cyc = 0;
+    eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, init_rem,
+                       order_out, n, t, &g, &fr, &cyc);
+    *cycles_out = cyc;
+  }
   return 1;
 }
 
@@ -2169,12 +3238,18 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
                                unsigned win_hi, const AirSchedTarget *t,
                                const unsigned *block_last_use,
                                int bidirectional, int boost_exit,
-                               unsigned *order_out, AirSchedStats *stats) {
+                               unsigned *order_out, AirSchedStats *stats,
+                               unsigned *cycles_out) {
   unsigned n = win_hi - win_lo;
   SchedNode nodes[SCHED_WINDOW_FULL];
   SchedDag d = {n, nodes, NULL, NULL, 0, 0};
   const AirBlock *b = &f->block[block_idx];
   unsigned win_blk_off = win_lo - b->start;
+  /* Optional shared-CIR certificate for this block: memory pairs it proves
+   * independent skip the conservative alias edge below. */
+  const AirCirHazardCertificate *cert =
+      (t->hazard_certs && block_idx < t->nhazard_certs)
+          ? &t->hazard_certs[block_idx] : NULL;
 
   for (unsigned i = 0; i < n; i++) {
     unsigned gid = win_lo + i;
@@ -2236,21 +3311,27 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       var_reader_head[vid] = SCHED_NONE;
       var_last_set[vid] = i;
     }
-    MemKind mk = classify_mem(v->op);
+    MemKind mk = classify_mem(f, v);
     if (mk == MEM_LOAD) {
       MemAccess ma = make_mem_access(f, gid, i);
       if (!ma.is_frame && last_trap != SCHED_NONE)
         ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++)
-        if (mem_may_alias(&ma, &stores[s])) ok = dag_add_edge(&d, stores[s].node, i, 1);
+        if (mem_may_alias(&ma, &stores[s]) &&
+            sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
+          ok = dag_add_edge(&d, stores[s].node, i, 1);
       if (nloads < SCHED_MEM_TRACK_MAX) loads[nloads++] = ma;
     } else if (mk == MEM_STORE) {
       MemAccess ma = make_mem_access(f, gid, i);
       if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++)
-        if (mem_may_alias(&ma, &stores[s])) ok = dag_add_edge(&d, stores[s].node, i, 1);
+        if (mem_may_alias(&ma, &stores[s]) &&
+            sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
+          ok = dag_add_edge(&d, stores[s].node, i, 1);
       for (unsigned l = 0; l < nloads && ok; l++)
-        if (mem_may_alias(&ma, &loads[l])) ok = dag_add_edge(&d, loads[l].node, i, 0);
+        if (mem_may_alias(&ma, &loads[l]) &&
+            sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
+          ok = dag_add_edge(&d, loads[l].node, i, 0);
       if (nstores < SCHED_MEM_TRACK_MAX) stores[nstores++] = ma;
     } else if (mk == MEM_RMW) {
       MemAccess ma = {i, 0, 0, 0};
@@ -2450,6 +3531,11 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
                  &after_gpr, &after_fpr, &after_cyc);
   sched_accept_or_revert(order_out, n, before_gpr, before_fpr, before_cyc,
                          after_gpr, after_fpr, after_cyc, t, 0, stats);
+  if (cycles_out) {
+    unsigned g = 0, fr = 0, cyc = 0;
+    eval_order_csr(&d, &win_ops, order_out, n, t, &g, &fr, &cyc);
+    *cycles_out = cyc;
+  }
   win_ops_free(&win_ops);
   free(d.out_edges); free(d.in_edges);
   return 1;
@@ -2463,19 +3549,29 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   if (!air_can_schedule(f)) return 1;
   if (!f->nb || !f->nv) return 1;
 
-  uint8_t *in_loop = (uint8_t *)calloc(f->nb, 1);
-  if (!in_loop) return 0;
-  for (unsigned k = 0; k < f->nb; k++) {
+  /* An extension only observes the low `aux` bytes, so a preceding copy is
+     transparent. Folding it here (not just inside a window) lets the copy
+     become dead and be compacted instead of emitting mov+movsx pairs. */
+  for (unsigned k = 0; k < f->nb; ++k) {
     const AirBlock *b = &f->block[k];
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
-      for (unsigned j = b->target; j <= k; j++) in_loop[j] = 1;
+    for (unsigned i = b->start; i < b->end; ++i) {
+      AirValue *v = &f->v[i];
+      if ((v->op == AIR_SEXT || v->op == AIR_ZEXT) && v->a < i &&
+          f->v[v->a].op == AIR_COPY && f->v[v->a].a < i)
+        v->a = f->v[v->a].a;
     }
   }
 
+  uint8_t *in_loop = (uint8_t *)calloc(f->nb, 1);
+  if (!in_loop) return 0;
   unsigned max_blk_len = 0;
   for (unsigned k = 0; k < f->nb; k++) {
-    unsigned len = f->block[k].end - f->block[k].start;
+    const AirBlock *b = &f->block[k];
+    unsigned len = b->end - b->start;
     if (len > max_blk_len) max_blk_len = len;
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+      for (unsigned j = b->target; j <= k; j++) in_loop[j] = 1;
+    }
   }
   if (max_blk_len < 4) { free(in_loop); return 1; }
 
@@ -2533,18 +3629,19 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
     compute_block_last_use(f, b, last_use);
 
     int egraph_changed = 0;
-    /* Partition each block at MEM_BARRIER instructions (calls, atomics, bounds
-     * checks) so instructions never cross a call or barrier boundary. */
+    /* Partition at MEM_BARRIER instructions (calls, atomics, volatile
+     * accesses, bounds checks). E-graph and scheduling still optimize the
+     * surrounding regions independently. Never move an access or trap across. */
     if (use_egraph) {
       unsigned pos_in_blk = 0;
       while (pos_in_blk < len && ok) {
-        if (classify_mem(f->v[b->start + pos_in_blk].op) == MEM_BARRIER) {
+        if (classify_mem(f, &f->v[b->start + pos_in_blk]) == MEM_BARRIER) {
           pos_in_blk++;
           continue;
         }
         unsigned reg_end = pos_in_blk + 1;
         while (reg_end < len &&
-               classify_mem(f->v[b->start + reg_end].op) != MEM_BARRIER)
+               classify_mem(f, &f->v[b->start + reg_end]) != MEM_BARRIER)
           reg_end++;
         for (unsigned ws = pos_in_blk; ws < reg_end && ok; ) {
           unsigned we = ws + win_max < reg_end ? ws + win_max : reg_end;
@@ -2577,22 +3674,21 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
 
     if (!ok || len < 4) continue;
 
-    for (unsigned i = 0; i < len; i++) {
-      old_to_new[i] = b->start + i;
-      tmp_v[i] = f->v[b->start + i];
-    }
-
+    /* The identity copies are only needed once some window actually
+     * reorders; most blocks keep their order and would pay a full
+     * AirValue copy for nothing. */
+    int tmp_ready = 0;
     int changed = 0;
     unsigned order[SCHED_WINDOW_FULL];
     unsigned pos_in_blk = 0;
     while (pos_in_blk < len && ok) {
-      if (classify_mem(f->v[b->start + pos_in_blk].op) == MEM_BARRIER) {
+      if (classify_mem(f, &f->v[b->start + pos_in_blk]) == MEM_BARRIER) {
         pos_in_blk++;
         continue;
       }
       unsigned reg_end = pos_in_blk + 1;
       while (reg_end < len &&
-             classify_mem(f->v[b->start + reg_end].op) != MEM_BARRIER)
+             classify_mem(f, &f->v[b->start + reg_end]) != MEM_BARRIER)
         reg_end++;
       for (unsigned ws = pos_in_blk; ws < reg_end && ok; ws += win_max) {
         unsigned we = ws + win_max < reg_end ? ws + win_max : reg_end;
@@ -2632,20 +3728,53 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
               peak_f + 3 < (int)tgt->fpr_limit)
             continue;
         }
+        unsigned skipped_before = stats ? stats->cert_edges_skipped : 0;
+        unsigned cyc = 0;
         if (wlen <= SCHED_APTER_MAX) {
           ok = schedule_window_apter64(f, alloc, k, b->start + ws, b->start + we,
                                        tgt, last_use, bidir, boost_exit,
-                                       order, stats);
+                                       order, stats, &cyc);
         } else {
           ok = schedule_window_csr(f, alloc, k, b->start + ws, b->start + we,
                                    tgt, last_use, bidir, boost_exit,
-                                   order, stats);
+                                   order, stats, &cyc);
+        }
+        /* A released edge is only kept when the final evaluated schedule is
+         * strictly better than the one the conservative DAG would produce. */
+        if (ok && tgt->hazard_certs && k < tgt->nhazard_certs &&
+            (!stats || stats->cert_edges_skipped > skipped_before)) {
+          unsigned order_alt[SCHED_WINDOW_FULL], cyc_alt = 0;
+          AirSchedTarget base = *tgt;
+          base.hazard_certs = NULL;
+          base.nhazard_certs = 0;
+          if (wlen <= SCHED_APTER_MAX)
+            ok = schedule_window_apter64(f, alloc, k, b->start + ws, b->start + we,
+                                         &base, last_use, bidir, boost_exit,
+                                         order_alt, NULL, &cyc_alt);
+          else
+            ok = schedule_window_csr(f, alloc, k, b->start + ws, b->start + we,
+                                     &base, last_use, bidir, boost_exit,
+                                     order_alt, NULL, &cyc_alt);
+          if (ok && cyc_alt <= cyc)
+            memcpy(order, order_alt, wlen * sizeof *order);
         }
         if (!ok) break;
-        for (unsigned pos = 0; pos < wlen; pos++) {
-          if (order[pos] != pos) changed = 1;
-          old_to_new[ws + order[pos]] = b->start + ws + pos;
-          tmp_v[ws + pos] = f->v[b->start + ws + order[pos]];
+        int ident = 1;
+        for (unsigned pos = 0; pos < wlen; pos++)
+          if (order[pos] != pos) { ident = 0; break; }
+        if (!ident) {
+          if (!tmp_ready) {
+            for (unsigned i = 0; i < len; i++) {
+              old_to_new[i] = b->start + i;
+              tmp_v[i] = f->v[b->start + i];
+            }
+            tmp_ready = 1;
+          }
+          changed = 1;
+          for (unsigned pos = 0; pos < wlen; pos++) {
+            old_to_new[ws + order[pos]] = b->start + ws + pos;
+            tmp_v[ws + pos] = f->v[b->start + ws + order[pos]];
+          }
         }
       }
       pos_in_blk = reg_end;

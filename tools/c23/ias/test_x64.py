@@ -9,7 +9,7 @@ import tempfile
 SRC = Path(__file__).resolve().parent
 class Insn(C.Structure):
     _fields_ = [('bytes', C.c_ubyte * 15), ('size', C.c_uint),
-                ('reloc_type', C.c_uint), ('reloc_offset', C.c_uint),
+                ('fixup_kind', C.c_int), ('reloc_offset', C.c_uint),
                 ('addend', C.c_longlong), ('symbol', C.c_char * 256)]
 
 def run(*cmd, **kw):
@@ -47,7 +47,8 @@ def main():
         def emit(s):
             x=Insn()
             assert enc(s.encode(),C.byref(x)) == 1, s
-            fix=[] if not x.reloc_type else [(x.reloc_offset,x.reloc_type,x.addend,x.symbol.decode())]
+            # Reference ELF maps the target's PC32/PLT32/absolute-S32 kinds.
+            fix=[] if not x.fixup_kind else [(x.reloc_offset,{1:2,2:4,3:11}[x.fixup_kind],x.addend,x.symbol.decode())]
             return bytes(x.bytes[:x.size]),fix
         corpus = """
 ret; retq; leave; nop; pause; ud2; endbr64; cld; std; pushfq; popfq; cltq; cqto; cltd;
@@ -55,7 +56,7 @@ fldz; fld1; fchs; faddp; fmulp; fsubrp; fdivrp; faddp %st,%st(1); fsubrp %st,%st
 fucomip %st(1),%st; fstp %st(0); fldt ext+5(%rip); fildq 8(%rsp); fstps (%r13);
 flds (%rdi); fldl (%rsp); fstpt (%rdi); fstpl 0(%rbp); fistpq 8(%rsp); fldcw 10(%rsp);
 fnstcw 8(%rsp); movss %xmm0,(%rsp); movsd 24(%rsp),%xmm8; movaps %xmm9,256(%r12);
-movups %xmm10,%xmm12; movsbq %sil,%r10; movzwq 8(%r13),%r11; movslq %eax,%r13;
+movups %xmm10,%xmm12; vmovdqa64 %zmm4,%zmm9; movsbq %sil,%r10; movzwq 8(%r13),%r11; movslq %eax,%r13;
 movzwl 8(%rsi),%r8d; movzbl %al,%eax; setne %al; setp %dl; setnp %r11b; setnz 21(%rsp);
 push %r13; pop %r10; pushq 8(%r9); popq (%rsp); or %rdx,%rax; or $0x0c00,%eax;
 movabs $0x8000000000000000,%rdx; movq $0x80000000,%rax; movl $0x80000000,%r8d;
@@ -104,7 +105,7 @@ mov %eax,ext(%rbp); mov ext+31(%r12,%rcx,8),%r13; mov ext-11(,%r12,2),%eax; movl
         struct.pack_into('<i',fixed,fixups[0][0],-104)
         run('as','--64','-o',obj,input=(insn+'\n.set .Lslot,-104\n').encode())
         assert (fixed,[])==fields(obj),(fixed,fields(obj))
-        for s in ['movq (%rax),(%rbx)','movb %ah,%r8b','vmovdqa64 %zmm4,%zmm9',
+        for s in ['movq (%rax),(%rbx)','movb %ah,%r8b','vmovdqa64 %zmm4,%ymm9',
                   'mov %xmm2,%rcx','movq $0x80000000,(%rsp)','andq $0xffffffff,%rdi',
                   'jmp *ext','jne *%rcx','leaq (%rax,%rsp,2),%rax',
                   'movq 0x80000000(%rax),%rcx','ret whatever','movq %r8,%ecx',

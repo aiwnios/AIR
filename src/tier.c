@@ -1,5 +1,9 @@
 #include "private.h"
 #include "air/tier.h"
+#include "tier_prepare.h"
+#if defined(AIR_TIER_OWNER_QUEUE_TEST) && defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
+#include "scalar_profile.h"
+#endif
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
 #include "air/block_tco.h"
@@ -835,7 +839,8 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
       }
       if (has_nonzero) {
         if (te->pgo_profile && te->name && *te->name) {
-          uint64_t cfg_hash = air_pgo_cfg_hash(f);
+          uint64_t cfg_hash = air_pgo_fn_fingerprint(
+              f, te->name, air_pgo_profile_get_build_id(te->pgo_profile));
           (void)air_pgo_profile_add_ex(te->pgo_profile, te->name, cfg_hash,
                                        snap, f->nb, NULL);
           if (air_pgo_attach(f, te->pgo_profile, te->name, &live_hints)) {
@@ -978,82 +983,59 @@ static void *tier_promote_t2(AirTierEntry *te) {
   return tier_promote_t2_impl(te, 0);
 }
 
-static void *tier_promote_t1(AirTierEntry *te) {
-  if (te->skip_t1) return tier_promote_t2_impl(te, 1);
+void air_tier1_body_dispose(AirTier1Body *body) {
+  air_relocs_dispose(&body->relocs);
+  air_machine_code_dispose(&body->code);
+  *body = (AirTier1Body){0};
+}
 
-  int expected = AIR_TIER_STATE_T0;
-  if (!__atomic_compare_exchange_n(&te->state, &expected, AIR_TIER_STATE_COMPILING_T1,
-                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-    if (expected == AIR_TIER_STATE_T1) {
-      void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
-      return t1 ? t1 : __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
-    }
-    if (expected == AIR_TIER_STATE_COMPILING_T2) {
-      void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
-      return t1 ? t1 : te->tier0_code;
-    }
-    if (expected == AIR_TIER_STATE_T2)
-      return __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
-    return te->tier0_code;
-  }
-
-  /* Clone snapshot so Tier 2 still receives clean pre-opt IR if function stays hot. */
-  AirFunction f = {0};
+int air_tier1_prepare_body(AirTarget target, int sched_mode,
+                           AirFunction *snapshot, AirTier1Body *out) {
   AirFunction legalized = {0};
   int used_legalized = 0;
   AirAllocation alloc = {0};
-  AirMachineCode code = {0};
-  AirRelocs relocs = {0};
-  AirTierPromoteStats stats = {0};
-  int ok = air_function_clone(&te->f, &f);
-  uint64_t *ctrs = NULL;
-  unsigned ctrs_nb = 0;
-
-  if (ok && te->enable_live_pgo >= 0 && f.nb > 0) {
-    ctrs = (uint64_t *)calloc(f.nb, sizeof *ctrs);
-    if (ctrs) {
-      unsigned used = 0;
-      if (air_pgo_instrument_direct(&f, ctrs, f.nb, &used) && used == f.nb) {
-        ctrs_nb = f.nb;
-      } else {
-        free(ctrs);
-        ctrs = NULL;
-      }
-    }
-  }
-
-  if (ok && te->host.inline_fn && f.ncalls)
-    stats.inlined_calls = te->host.inline_fn(te->host.ctx, &f);
-  if (ok && !tier_legalize_if_needed(te->target_arch, &f, &legalized, &used_legalized))
-    ok = 0;
-  AirFunction *opt_f = used_legalized ? &legalized : &f;
+  AirTier1Body body = {0};
+  int ok = tier_legalize_if_needed(target, snapshot, &legalized, &used_legalized);
+  AirFunction *opt_f = used_legalized ? &legalized : snapshot;
   if (ok) ok = air_optimize_target(opt_f, &alloc, 1);
   if (ok) {
-    stats.ssa = air_global_ssa(opt_f, &alloc);
-    if (stats.ssa.folds || stats.ssa.dead)
+    body.stats.ssa = air_global_ssa(opt_f, &alloc);
+    if (body.stats.ssa.folds || body.stats.ssa.dead)
       ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {
-    AirSchedMode sm = tier_resolve_sched_mode(te->t1_sched_mode, AIR_SCHED_MODE_FAST);
+    AirSchedMode sm = tier_resolve_sched_mode(sched_mode, AIR_SCHED_MODE_FAST);
     if (sm != AIR_SCHED_MODE_OFF)
-      ok = air_schedule(opt_f, &alloc, te->target_arch, sm, &stats.sched);
+      ok = air_schedule(opt_f, &alloc, target, sm, &body.stats.sched);
   }
   if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
-  if (ok) ok = tier_codegen(te->target_arch, opt_f, &alloc, &code, &relocs, NULL);
+  if (ok) ok = tier_codegen(target, opt_f, &alloc, &body.code, &body.relocs, NULL);
 
+  air_release_allocation(&alloc);
+  if (used_legalized) air_free_integer_copy(&legalized);
+  if (!ok || !body.code.bytes || !body.code.size) {
+    air_tier1_body_dispose(&body);
+    return 0;
+  }
+  body.stats.code_bytes = body.code.size;
+  *out = body;
+  return 1;
+}
+
+/* Keep host-owned code publication, telemetry and failure recovery here.
+ * Preparing bytes never acquires an entry lifetime or visits host W^X state. */
+static void *tier_finish_t1(AirTierEntry *te, AirFunction *snapshot, AirTier1Body *body,
+                            uint64_t *ctrs, unsigned ctrs_nb, int retryable) {
   void *raw_t1 = NULL;
   void *published = NULL;
-  if (ok && code.bytes && code.size) {
-    stats.code_bytes = code.size;
-    published = tier_publish(te, &code, &relocs, 0, &te->t1_counter,
+  AirTierPromoteStats stats = body->stats;
+  if (body->code.bytes) {
+    published = tier_publish(te, &body->code, &body->relocs, 0, &te->t1_counter,
                              tier_promote_t2, 1, &raw_t1, &stats.total_bytes, NULL);
   }
 
-  air_relocs_dispose(&relocs);
-  air_machine_code_dispose(&code);
-  air_release_allocation(&alloc);
-  if (used_legalized) air_free_integer_copy(&legalized);
-  air_function_free(&f);
+  air_tier1_body_dispose(body);
+  air_function_free(snapshot);
 
   if (published) {
     if (ctrs) {
@@ -1076,9 +1058,115 @@ static void *tier_promote_t1(AirTierEntry *te) {
    * te->pgo_counters was never exposed; safe to free local ctrs directly. */
   free(ctrs);
 
+#ifdef AIR_TIER_OWNER_QUEUE_TEST
+  if (retryable) {
+    /* The cooperative owner tried to publish a detached body. Failure
+     * has not changed the original snapshot, target or countdown. */
+    __atomic_store_n(&te->state, AIR_TIER_STATE_T0, __ATOMIC_RELEASE);
+    return te->tier0_code;
+  }
+#else
+  (void)retryable;
+#endif
+
   tier_release_snapshot(te);
   tier_publish_target(te, te->tier0_code, AIR_TIER_STATE_T2);
   return te->tier0_code;
+}
+
+#if defined(AIR_TIER_OWNER_QUEUE_TEST) && defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
+static int tier_owner_profile(const AirTierEntry *te) {
+  /* No live/external PGO, runtime inlining, direct dispatch mutation, or
+   * non-word ABI until the owner can freeze these policies explicitly. */
+  const AirFunction *f = &te->f;
+  return te->target_arch == AIR_TARGET_X64_SYSV && !te->skip_t1 &&
+         te->enable_live_pgo < 0 && !te->pgo_profile && !te->pgo_counters &&
+         !te->host.inline_fn && !te->direct_patch && !te->dispatch_slot &&
+         !te->nblobs && !f->nvars && !f->is_aot && !f->use_avx &&
+         !f->target_features && !f->x64_realign_rsp &&
+         !f->bc_base && !f->bc_span && !f->bc_shadow && !f->bc_fail_fn &&
+         f->argc <= 6 && f->nb <= 32 && f->nv <= 256 &&
+         air_scalar_validate(f) == AIR_INTERPRET_OK;
+}
+
+int air_tier1_owner_snapshot(const AirTierEntry *te, AirFunction *snapshot,
+                              int *sched_mode) {
+  /* The caller owns a real safe point: no concurrent publication, free or
+   * legacy promotion may touch the entry during this short snapshot copy. */
+  if (!te || !snapshot || !sched_mode ||
+      air_tier_entry_state(te) != AIR_TIER_STATE_T0 || !tier_owner_profile(te))
+    return 0;
+  if (!air_function_clone(&te->f, snapshot)) return -1;
+  *sched_mode = te->t1_sched_mode;
+  return 1;
+}
+
+AirTier1OwnerPublish air_tier1_owner_publish(AirTierEntry *te, AirTier1Body *body) {
+  int expected = AIR_TIER_STATE_T0;
+  if (!te || !body || !body->code.bytes || !body->code.size || body->relocs.count ||
+      body->code.size > 32768)
+    return AIR_TIER1_OWNER_FAILED;
+  if (!__atomic_compare_exchange_n(&te->state, &expected, AIR_TIER_STATE_COMPILING_T1,
+                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return AIR_TIER1_OWNER_SUPERSEDED;
+  if (!tier_owner_profile(te)) {
+    __atomic_store_n(&te->state, AIR_TIER_STATE_T0, __ATOMIC_RELEASE);
+    return AIR_TIER1_OWNER_FAILED;
+  }
+  /* COMPILING only covers synchronous owner-side installation, never a
+   * parked worker or queued result. The ordinary T1 finish path owns W^X. */
+  void *baseline = te->tier0_code;
+  return tier_finish_t1(te, NULL, body, NULL, 0, 1) != baseline
+         ? AIR_TIER1_OWNER_PUBLISHED : AIR_TIER1_OWNER_FAILED;
+}
+#endif
+
+static void *tier_promote_t1(AirTierEntry *te) {
+  if (te->skip_t1) return tier_promote_t2_impl(te, 1);
+
+  int expected = AIR_TIER_STATE_T0;
+  if (!__atomic_compare_exchange_n(&te->state, &expected, AIR_TIER_STATE_COMPILING_T1,
+                                   0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    if (expected == AIR_TIER_STATE_T1) {
+      void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
+      return t1 ? t1 : __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
+    }
+    if (expected == AIR_TIER_STATE_COMPILING_T2) {
+      void *t1 = __atomic_load_n(&te->tier1_code, __ATOMIC_ACQUIRE);
+      return t1 ? t1 : te->tier0_code;
+    }
+    if (expected == AIR_TIER_STATE_T2)
+      return __atomic_load_n(&te->target, __ATOMIC_ACQUIRE);
+    return te->tier0_code;
+  }
+
+  /* Clone snapshot so Tier 2 still receives clean pre-opt IR if function stays hot. */
+  AirFunction f = {0};
+  AirTier1Body body = {0};
+  unsigned inlined_calls = 0;
+  int ok = air_function_clone(&te->f, &f);
+  uint64_t *ctrs = NULL;
+  unsigned ctrs_nb = 0;
+
+  if (ok && te->enable_live_pgo >= 0 && f.nb > 0) {
+    ctrs = (uint64_t *)calloc(f.nb, sizeof *ctrs);
+    if (ctrs) {
+      unsigned used = 0;
+      if (air_pgo_instrument_direct(&f, ctrs, f.nb, &used) && used == f.nb) {
+        ctrs_nb = f.nb;
+      } else {
+        free(ctrs);
+        ctrs = NULL;
+      }
+    }
+  }
+
+  if (ok && te->host.inline_fn && f.ncalls)
+    inlined_calls = te->host.inline_fn(te->host.ctx, &f);
+
+  if (ok) (void)air_tier1_prepare_body(te->target_arch, te->t1_sched_mode, &f, &body);
+  body.stats.inlined_calls = inlined_calls;
+  return tier_finish_t1(te, &f, &body, ctrs, ctrs_nb, 0);
 }
 
 AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
@@ -1221,6 +1309,12 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
     __atomic_store_n(te->dispatch_slot, t0_prefix, __ATOMIC_RELEASE);
   return te;
 }
+
+#if defined(AIWN_EXPERIMENTAL_TIER_LIFECYCLE)
+void *air_tier_initial_allocation(const AirTierEntry *te) {
+  return te ? te->handles[0] : NULL;
+}
+#endif
 
 void *air_tier_entry_code(const AirTierEntry *te) {
   if (!te) return NULL;

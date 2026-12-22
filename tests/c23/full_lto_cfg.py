@@ -139,7 +139,12 @@ void copy_entry(struct Entry *dest,const struct Entry *src) { *dest = *src; }
     for mode in ("full","thin"):
         air_run("-O2",f"-flto={mode}",*objects,"-o",str(exe)); run(str(exe))
         body = run("objdump","-d","--disassemble=main",str(exe))
-        assert "<step>" in body and "<tweak>" not in body, body
+        if mode == "full":
+            # Full LTO imports multi-block integer bodies too; Thin recipes
+            # stay straight-line only, so step remains a call there.
+            assert "<step>" not in body and "<tweak>" not in body, body
+        else:
+            assert "<step>" in body and "<tweak>" not in body, body
         assert " T tweak" in run("nm","-g",str(exe))
     if args.integrated_as:
         print("Integrated assembler replay: external GNU as trapped; " +

@@ -361,7 +361,7 @@ static void test_instrument_fn_guards_and_roundtrip(void) {
    *    air_pgo_emit_counter_ptr() + AirAllocation liveness recompute. */
   AirFunction f_hot;
   build_branch_fn(&f_hot);
-  uint64_t hot_hash = air_pgo_cfg_hash(&f_hot);
+  uint64_t hot_hash = air_pgo_fn_fingerprint(&f_hot, "hot_branch", 0);
   AirAllocation alloc = {0};
   AirOptimizerScratch scratch = {0};
   assert(air_optimize_target_scratch(&f_hot, &alloc, 0, &scratch));
@@ -479,7 +479,9 @@ static void test_instrument_fn_guards_and_roundtrip(void) {
   AirPgoProfile *uprof = air_pgo_session_use_profile(&use_sess);
   assert(uprof != NULL);
   const uint64_t zero_cnt[4] = {0, 0, 0, 0};
-  assert(air_pgo_profile_add_ex(uprof, "cold_branch", hot_hash, zero_cnt, 4u, NULL));
+  assert(air_pgo_profile_add_ex(
+      uprof, "cold_branch", air_pgo_fn_fingerprint(&f_use, "cold_branch", 0),
+      zero_cnt, 4u, NULL));
   assert(air_pgo_session_attach(&use_sess, &f_use, "cold_branch", &hints));
   assert(hints.block_counts[0] == 0u);
   f_use.block_counts = NULL;

@@ -132,15 +132,16 @@ def bootstrap_plan(stage0, source):
 
 
 def launcher(source, previous, dst, native_driver):
+    _, c23 = audit.air_source_dirs(source)
     frontend = previous / "airc23-fe"
     program = (
         [previous / "aircc"]
         if native_driver
-        else [sys.executable, source / "tools/c23/native_driver.py"]
+        else [sys.executable, c23 / "native_driver.py"]
     )
     dst.write_text(
         "#!/bin/sh\nexport AIRC23_INCLUDE="
-        + shlex.quote(str(source / "tools/c23/frontend/include"))
+        + shlex.quote(str(c23 / "frontend/include"))
         + "\nexec "
         + shlex.join([*map(str, program), f"--air-fe={frontend}"])
         + ' "$@"\n'
@@ -156,11 +157,12 @@ def new_stage(dir):
 
 
 def tests(stage, source, env, timeout, native_driver):
+    _, c23 = audit.air_source_dirs(source)
     # The driver smoke explicitly checks its executable is native ELF. Preserve
     # that check by passing the actual binary, not the bootstrap shell wrapper.
     if native_driver:
         test_cc = stage / "aircc"
-        env = dict(env, AIRC23_INCLUDE=str(source / "tools/c23/frontend/include"))
+        env = dict(env, AIRC23_INCLUDE=str(c23 / "frontend/include"))
     else:
         test_cc = launcher(source, stage, stage / "compiler-under-test", False)
     suite = [
@@ -170,7 +172,7 @@ def tests(stage, source, env, timeout, native_driver):
         ),
         (
             "native-driver",
-            [sys.executable, source / "tools/c23/native_driver_test.py", test_cc],
+            [sys.executable, c23 / "native_driver_test.py", test_cc],
         ),
         (
             "native-pp",
@@ -322,6 +324,7 @@ def main():
         ).strip()
         report["revision"] = rev
         freeze(repo, rev, source, env)
+        source, _ = audit.air_source_dirs(source)
         cc = shutil.which(a.hostcc)
         if not cc:
             raise RuntimeError("stage0 host compiler not found")

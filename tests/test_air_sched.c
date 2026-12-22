@@ -22,8 +22,9 @@
 
 #if defined(__linux__) && defined(__x86_64__)
 #  include <sys/mman.h>
-static void *compile_x64_exec(AirFunction *f, AirSchedMode mode, size_t *sz_out,
-                              unsigned *spill_slots_out) {
+static void *compile_x64_exec_impl(AirFunction *f, AirSchedMode mode, size_t *sz_out,
+                                  unsigned *spill_slots_out,
+                                  const AirCirHazardCertificate *cert) {
   AirFunction w = *f;
   w.v = (AirValue *)malloc(f->nv * sizeof *f->v);
   w.block = (AirBlock *)malloc(f->nb * sizeof *f->block);
@@ -48,7 +49,10 @@ static void *compile_x64_exec(AirFunction *f, AirSchedMode mode, size_t *sz_out,
   X64Stream code = {0};
   assert(air_valid(&w));
   assert(air_optimize(&w, &a));
-  assert(air_schedule(&w, &a, AIR_TARGET_X64_SYSV, mode, NULL));
+  AirSchedTarget st = air_sched_target_default(AIR_TARGET_X64_SYSV);
+  st.hazard_certs = cert;
+  st.nhazard_certs = cert ? 1u : 0u;
+  assert(air_schedule_with_target(&w, &a, &st, mode, NULL));
   assert(air_valid(&w));
   assert(x64_allocate(&w, &a, &layout));
   assert(x64_generate_mode(&w, &a, &layout, &off, &code, 0));
@@ -72,6 +76,11 @@ static void *compile_x64_exec(AirFunction *f, AirSchedMode mode, size_t *sz_out,
   if (f->ncalls) free(w.calls);
   if (f->ncall_args) free(w.call_args);
   return mem;
+}
+
+static void *compile_x64_exec(AirFunction *f, AirSchedMode mode, size_t *sz_out,
+                              unsigned *spill_slots_out) {
+  return compile_x64_exec_impl(f, mode, sz_out, spill_slots_out, NULL);
 }
 #endif
 
@@ -304,6 +313,255 @@ static void test_can_schedule_bypass(void) {
   assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_FULL, &st));
   assert(st.blocks_scheduled == 0 && st.blocks_reordered == 0);
   assert(memcmp(v, snapshot, sizeof v) == 0);
+}
+
+/* Heap-backed certificate storage for tests (variable-sized in production). */
+typedef struct {
+  AirCirHazardCertificate cert;
+  uint64_t preds[AIR_CERT_MAX_NODES];
+  uint64_t reach[AIR_CERT_MAX_NODES];
+  uint32_t ids[AIR_CERT_MAX_NODES];
+  uint64_t fps[AIR_CERT_MAX_NODES];
+} TestCert;
+
+static void test_cert_init(TestCert *tc, const AirValue *v,
+                           const unsigned *ids, unsigned count) {
+  memset(tc, 0, sizeof *tc);
+  tc->cert.preds = tc->preds;
+  tc->cert.reach = tc->reach;
+  tc->cert.air_ids = tc->ids;
+  tc->cert.air_fps = tc->fps;
+  tc->cert.count = count;
+  for (unsigned i = 0; i < count; ++i) {
+    tc->ids[i] = ids[i];
+    tc->fps[i] = air_value_fingerprint(&v[ids[i]]);
+  }
+}
+
+/* 5b. Shared CIR hazard certificate: a conservative memory edge is dropped
+ * only when the certificate proves the AIR values independent. */
+static void test_cir_hazard_certificate(void) {
+  AirValue v[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},                    /* 0: ptr p */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 5},                    /* 1 */
+    {.op = AIR_STORE, .type = AIR_I64, .a = 0, .b = 1, .aux = 8},   /* 2: *p = 5 */
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},                    /* 3: ptr q */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 9},                    /* 4 */
+    {.op = AIR_STORE, .type = AIR_I64, .a = 3, .b = 4, .aux = 8},   /* 5: *q = 9 */
+    {.op = AIR_LOAD, .type = AIR_I64, .a = 3, .aux = 8},           /* 6: load *q */
+    {.op = AIR_IMM, .type = AIR_I64, .imm = 3},                    /* 7 */
+    {.op = AIR_MUL, .type = AIR_I64, .a = 6, .b = 7},              /* 8 */
+    {.op = AIR_ADD, .type = AIR_I64, .a = 8, .b = 6},              /* 9 */
+  };
+  AirBlock blk = {.start = 0, .end = AIR_ARRAY_COUNT(v), .exit = AIR_RET, .result = 9};
+  uint8_t pf64[2] = {0, 0};
+  AirFunction base = {
+    .v = v, .nv = AIR_ARRAY_COUNT(v), .vcap = AIR_ARRAY_COUNT(v),
+    .block = &blk, .nb = 1, .bcap = 1,
+    .param_f64 = pf64, .argc = 2, .is_aot = 1,
+  };
+  AirSchedTarget t = air_sched_target_default(AIR_TARGET_RV64);
+  AirValue work[AIR_ARRAY_COUNT(v)];
+  uint32_t counts[1] = {100};
+
+  /* Without a certificate the *p store and the *q load are conservatively
+   * ordered (two non-frame memory operations that may alias). */
+  AirSchedStats st_off = {0};
+  memcpy(work, v, sizeof v);
+  AirFunction f1 = base;
+  f1.v = work;
+  f1.block_counts = counts;
+  assert(air_schedule_with_target(&f1, NULL, &t, AIR_SCHED_MODE_FULL, &st_off));
+  assert(st_off.cert_edges_skipped == 0);
+
+  /* The certificate maps store (AIR 2) and load (AIR 6) with no path between
+   * them, so that one conservative edge is dropped. */
+  unsigned cert_ids[2] = {2, 6}; /* store through p, load through q */
+  TestCert tc;
+  test_cert_init(&tc, v, cert_ids, 2);
+  AirSchedStats st_on = {0};
+  memcpy(work, v, sizeof v);
+  AirFunction f2 = base;
+  f2.v = work;
+  f2.block_counts = counts;
+  t.hazard_certs = &tc.cert;
+  t.nhazard_certs = 1;
+  assert(air_schedule_with_target(&f2, NULL, &t, AIR_SCHED_MODE_FULL, &st_on));
+  assert(st_on.cert_edges_skipped >= 1);
+
+  /* A certificate that keeps a path between the values must not release the
+   * edge (slot 0 must precede slot 1). */
+  TestCert dep;
+  test_cert_init(&dep, v, cert_ids, 2);
+  dep.reach[1] = 1u;
+  AirSchedStats st_dep = {0};
+  memcpy(work, v, sizeof v);
+  AirFunction f3 = base;
+  f3.v = work;
+  f3.block_counts = counts;
+  t.hazard_certs = &dep.cert;
+  assert(air_schedule_with_target(&f3, NULL, &t, AIR_SCHED_MODE_FULL, &st_dep));
+  assert(st_dep.cert_edges_skipped == 0);
+
+  /* Revalidation: if the AIR value changed after the certificate was built,
+   * the proof is rejected and the edge is kept. */
+  TestCert stale;
+  test_cert_init(&stale, v, cert_ids, 2);
+  memcpy(work, v, sizeof v);
+  work[6].a = 0; /* load address rewritten */
+  AirFunction f4 = base;
+  f4.v = work;
+  f4.block_counts = counts;
+  AirSchedStats st_stale = {0};
+  t.hazard_certs = &stale.cert;
+  assert(air_schedule_with_target(&f4, NULL, &t, AIR_SCHED_MODE_FULL, &st_stale));
+  assert(st_stale.cert_edges_skipped == 0);
+
+#if defined(__linux__) && defined(__x86_64__)
+  /* Oracle check: scheduled code with and without the certificate must
+   * compute the same result and leave the same memory behind. */
+  size_t sz_a = 0, sz_b = 0;
+  unsigned sp_a = 0, sp_b = 0;
+  int64_t (*fn_a)(int64_t *, int64_t *) =
+      (int64_t (*)(int64_t *, int64_t *))compile_x64_exec(&base, AIR_SCHED_MODE_FULL, &sz_a, &sp_a);
+  int64_t (*fn_b)(int64_t *, int64_t *) =
+      (int64_t (*)(int64_t *, int64_t *))compile_x64_exec_impl(&base, AIR_SCHED_MODE_FULL, &sz_b, &sp_b, &tc.cert);
+  int64_t cell_a = 0, cell_b = 0, q_a = 0, q_b = 0;
+  int64_t r_a = fn_a(&cell_a, &q_a), r_b = fn_b(&cell_b, &q_b);
+  assert(r_a == 36 && r_b == 36);
+  assert(cell_a == 5 && cell_b == 5);
+  assert(q_a == 9 && q_b == 9);
+  /* Here the released edge does not change the chosen order, so the emitted
+   * machine code stays identical: no pessimization from the certificate. */
+  assert(sz_a == sz_b);
+  assert(memcmp((void *)fn_a, (void *)fn_b, sz_a) == 0);
+  assert(munmap((void *)fn_a, sz_a) == 0);
+  assert(munmap((void *)fn_b, sz_b) == 0);
+#endif
+}
+
+/* 5c. Measured win: many ready candidates plus one false alias. The store
+ * through p is conservatively ordered before every load through q; the
+ * certificate proves the pairs independent, the chosen order changes and the
+ * estimated critical path shrinks. AIR_SCHED_HAZARD_CERT_OFF=1 is the same
+ * control at the C frontend (no certificate is attached there). */
+typedef struct {
+  AirValue v[80];
+  AirBlock blk;
+  AirFunction f;
+  uint32_t counts[1];
+  uint8_t pf64[2];
+  unsigned store, loads[20], nv;
+} CertWinFixture;
+
+static void cert_win_build(CertWinFixture *fx, int nchain) {
+  AirValue *v = fx->v;
+  unsigned n = 0;
+  v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0}; /* p */
+  v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 1}; /* q */
+  v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 7};
+  fx->store = n;
+  v[n++] = (AirValue){.op = AIR_STORE, .type = AIR_I64, .a = 0, .b = 2, .aux = 8};
+  for (int i = 0; i < nchain; i++) {
+    unsigned ld = n, mul;
+    fx->loads[i] = ld;
+    v[n++] = (AirValue){.op = AIR_LOAD, .type = AIR_I64, .a = 1, .aux = 8};
+    mul = n;
+    v[n++] = (AirValue){.op = AIR_MUL, .type = AIR_I64, .a = ld, .b = 2};
+    v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = mul, .b = ld};
+  }
+  unsigned acc = fx->loads[0] + 2;
+  for (int i = 1; i < nchain; i++) {
+    v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = acc, .b = fx->loads[i] + 2};
+    acc = n - 1;
+  }
+  fx->nv = n;
+  fx->blk = (AirBlock){.start = 0, .end = n, .exit = AIR_RET, .result = acc};
+  fx->counts[0] = 100;
+  fx->f = (AirFunction){.v = fx->v, .nv = n, .vcap = 80, .block = &fx->blk,
+                        .nb = 1, .bcap = 1, .param_f64 = fx->pf64, .argc = 2,
+                        .is_aot = 1};
+}
+
+static unsigned cert_win_position(const AirFunction *f, unsigned op) {
+  for (unsigned i = 0; i < f->nv; i++)
+    if (f->v[i].op == op) return i;
+  return UINT32_MAX;
+}
+
+static void test_cir_hazard_certificate_win(void) {
+  CertWinFixture fx;
+  cert_win_build(&fx, 12);
+  unsigned win_ids[1 + 12];
+  win_ids[0] = fx.store;
+  for (int i = 0; i < 12; i++) win_ids[1 + i] = fx.loads[i];
+  TestCert win;
+  test_cert_init(&win, fx.v, win_ids, 1 + 12);
+
+  AirSchedTarget t = air_sched_target_default(AIR_TARGET_RV64);
+  AirSchedStats st_ctrl = {0}, st_cert = {0};
+  AirValue work_c[80], work_w[80];
+
+  AirBlock blk_c = fx.blk, blk_w = fx.blk;
+  memcpy(work_c, fx.v, fx.nv * sizeof *work_c);
+  AirFunction fc = fx.f;
+  fc.v = work_c;
+  fc.block = &blk_c;
+  assert(air_schedule_with_target(&fc, NULL, &t, AIR_SCHED_MODE_FAST, &st_ctrl));
+  assert(st_ctrl.cert_edges_skipped == 0 && st_ctrl.apter64_regions == 1);
+
+  memcpy(work_w, fx.v, fx.nv * sizeof *work_w);
+  AirFunction fw = fx.f;
+  fw.v = work_w;
+  fw.block = &blk_w;
+  t.hazard_certs = &win.cert;
+  t.nhazard_certs = 1;
+  assert(air_schedule_with_target(&fw, NULL, &t, AIR_SCHED_MODE_FAST, &st_cert));
+  assert(st_cert.cert_edges_skipped >= 12 && st_cert.apter64_regions == 1);
+  /* Measured effect: the false-alias edge no longer constrains the order. */
+  /* CSR window (> 64 values) consumes the same certificate. */
+  CertWinFixture big;
+  cert_win_build(&big, 16);
+  big.f.block_counts = big.counts; /* hot block: bidirectional, CSR window */
+  unsigned big_ids[1 + 16];
+  big_ids[0] = big.store;
+  for (int i = 0; i < 16; i++) big_ids[1 + i] = big.loads[i];
+  TestCert bcert;
+  test_cert_init(&bcert, big.v, big_ids, 1 + 16);
+  AirSchedStats b_ctrl = {0}, b_cert = {0};
+  AirBlock bblk_c = big.blk, bblk_w = big.blk;
+  memcpy(work_c, big.v, big.nv * sizeof *work_c);
+  AirFunction bc = big.f;
+  bc.v = work_c;
+  bc.block = &bblk_c;
+  t.hazard_certs = NULL;
+  t.nhazard_certs = 0;
+  assert(air_schedule_with_target(&bc, NULL, &t, AIR_SCHED_MODE_FULL, &b_ctrl));
+  assert(b_ctrl.csr_regions == 1 && b_ctrl.cert_edges_skipped == 0);
+  memcpy(work_w, big.v, big.nv * sizeof *work_w);
+  AirFunction bw = big.f;
+  bw.v = work_w;
+  bw.block = &bblk_w;
+  t.hazard_certs = &bcert.cert;
+  t.nhazard_certs = 1;
+  assert(air_schedule_with_target(&bw, NULL, &t, AIR_SCHED_MODE_FULL, &b_cert));
+  assert(b_cert.csr_regions == 1 && b_cert.cert_edges_skipped >= 16);
+  assert(b_cert.crit_cycles_after < b_ctrl.crit_cycles_after);
+
+#if defined(__linux__) && defined(__x86_64__)
+  /* Oracle: both schedules execute and compute the same value and memory. */
+  size_t sz_a = 0, sz_b = 0;
+  unsigned sp_a = 0, sp_b = 0;
+  int64_t (*fn_a)(int64_t *, int64_t *) =
+      (int64_t (*)(int64_t *, int64_t *))compile_x64_exec(&fx.f, AIR_SCHED_MODE_FAST, &sz_a, &sp_a);
+  int64_t (*fn_b)(int64_t *, int64_t *) =
+      (int64_t (*)(int64_t *, int64_t *))compile_x64_exec_impl(&fx.f, AIR_SCHED_MODE_FAST, &sz_b, &sp_b, &win.cert);
+  int64_t p_a = 0, p_b = 0, q_a = 5, q_b = 5;
+  assert(fn_a(&p_a, &q_a) == fn_b(&p_b, &q_b));
+  assert(p_a == 7 && p_b == 7);
+  assert(munmap((void *)fn_a, sz_a) == 0);
+  assert(munmap((void *)fn_b, sz_b) == 0);
+#endif
 }
 
 /* These legal bit-vector offsets would overflow signed host negation or
@@ -1751,6 +2009,8 @@ int main(void) {
   test_wide_call_across_window_boundaries();
   test_pressure_reduction_and_parity();
   test_hazards_and_memory_barriers();
+  test_cir_hazard_certificate();
+  test_cir_hazard_certificate_win();
   test_affine_offset_wraparound();
   test_pgo_gating();
   test_can_schedule_bypass();

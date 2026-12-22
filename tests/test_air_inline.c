@@ -276,6 +276,39 @@ static void test_splice(const AirInlineLeaf *leaf) {
   free(a.last); free(a.reg); free(a.spill); free(f.v);
 }
 
+/* Splicing can eliminate every CALL instruction without pruning the
+ * descriptor array. Only the explicitly call-free extraction admits that
+ * shape, and even an unreachable actual call still vetoes it. */
+static void test_spliced_leaf(const AirInlineLeaf *callee) {
+  AirCall call = {.nargs=1,.is_short=1};
+  AirCallArg arg = {.val=0};
+  AirValue *v = calloc(8, sizeof *v);
+  assert(v);
+  v[0] = (AirValue){.op=AIR_ARG};
+  v[1] = (AirValue){.op=AIR_SHORT_ADDR};
+  v[2] = (AirValue){.op=AIR_CALL};
+  AirBlock b[2] = {{.end=3,.exit=AIR_RET,.result=2}};
+  AirFunction f = {.v=v,.nv=3,.vcap=8,.block=b,.nb=1,.argc=1,
+                   .calls=&call,.ncalls=1,.call_args=&arg,.ncall_args=1};
+  AirInlineLeaf wrapper;
+  assert(!air_inline_extract_call_free(&f, &wrapper));
+  assert(air_inline_splice(&f, 0, 2, callee) && f.ncalls == 1);
+  assert(!air_inline_extract(&f, &wrapper));
+  assert(air_inline_extract_call_free(&f, &wrapper));
+  unsigned result = b[0].result;
+  b[0].result = 1;   /* A visible relocation is not a portable template. */
+  assert(air_valid(&f) && !air_inline_extract_call_free(&f, &wrapper));
+  b[0].result = result;
+  assert(f.nv+2 <= f.vcap);
+  b[1] = (AirBlock){.start=f.nv,.end=f.nv+2,.exit=AIR_TRAP};
+  arg.val = f.nv;
+  f.v[f.nv++] = (AirValue){.op=AIR_ARG};
+  f.v[f.nv++] = (AirValue){.op=AIR_CALL};
+  f.nb = 2;
+  assert(air_valid(&f) && !air_inline_extract_call_free(&f, &wrapper));
+  free(f.v);
+}
+
 /* A constant argument to a tiny leaf becomes a literal only after inlining
  * and local folding. The bounded late revisit must see that new divisor. */
 static void test_late_divisor(void) {
@@ -527,6 +560,7 @@ int main(void) {
   test_narrow_return_tree();
   test_dead_template_values();
   test_splice(&leaf);
+  test_spliced_leaf(&leaf);
   test_late_divisor();
   test_early_divisor_and_predicate();
 #if defined(__linux__) && defined(__x86_64__)

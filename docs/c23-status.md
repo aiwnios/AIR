@@ -1,7 +1,8 @@
 # AIR C compiler: validation status and remaining work
 
 This is a Linux x86-64 snapshot, not a release or a claim of ISO C23/C2Y
-conformance. The frozen, tested **code** commit is
+conformance. The frozen, tested **code** commit (in the upstream AIR
+repository; it is not in this monorepo's history) is
 `b17b7837535a1517c47c38d104cd4570b3b0f007`. Documentation may be a
 subsequent commit. See [the compiler guide](c23.md) for the normal development
 workflow and [the measured performance note](c23-performance.md) for benchmarks.
@@ -251,7 +252,7 @@ python3 tests/c23/realbuild/self_host_gate.py \
   --repo "$PWD" --rev "$rev" --out "$work/bootstrap" -j4
 src="$work/bootstrap/source"
 cc="$work/bootstrap/stage3/aircc"
-inc="$src/tools/c23/frontend/include"
+inc="$src/c23/frontend/include"
 
 cmake -S "$src" -B "$work/build" -DAIR_BUILD_C23=ON -DAIR_BUILD_TESTS=ON
 cmake --build "$work/build" -j4
@@ -312,6 +313,40 @@ for case in ["c2y-complex-1.c", *(
 raise SystemExit(api["main"]())
 PYTHON
 ```
+
+### Cross-target status (`riscv64-linux-gnu` and `aarch64-linux-gnu`)
+
+Beyond the default Linux x86-64 SysV snapshot above, `aircc` includes
+cross-target lowering, ELF object/relocation emission, and a fail-closed
+sysroot/linker contract for RV64GC Linux LP64D and AArch64 Linux LP64
+(registered in CTest as `air_c23_cross_rv64` and `air_c23_cross_aarch64`):
+
+- **RV64 Linux LP64D (`--target=riscv64-linux-gnu`) — verified end-to-end:**
+  - Freestanding compilation (`-O0`/`-O1`/`-O2`), ELF64 `EM_RISCV` +
+    `EF_RISCV_FLOAT_ABI_DOUBLE`, and relocations (`R_RISCV_CALL_PLT`,
+    `R_RISCV_PCREL_HI20`, `R_RISCV_PCREL_LO12_I`) verified with
+    `riscv64-linux-gnu-as` and `riscv64-linux-gnu-readelf`.
+  - Bidirectional scalar integer/FP/pointer/indirect-call/outbound-variadic
+    ABI (including RV64 `uint32_t` `sext.w` sign-extension, >8 int and >8 FP
+    overflow, `float` NaN-boxing, callbacks, and bit intrinsics) verified
+    against both `riscv64-linux-gnu-gcc` and `clang --target=riscv64-linux-gnu`
+    under `qemu-riscv64`.
+  - Separate `.o` objects, `.a` archives (`riscv64-linux-gnu-ar`), standalone
+    freestanding `-nostdlib -static` executables, and **hosted glibc
+    executables** (both dynamic via `qemu-riscv64 -L /usr/riscv64-linux-gnu`
+    and `-static` via `qemu-riscv64`, using `<stdio.h>`, `<stdlib.h>`,
+    `<string.h>`, `<math.h>`, `malloc`/`free`, `qsort` callback, `snprintf`,
+    and `-lm`) verified end-to-end.
+- **AArch64 Linux LP64 (`--target=aarch64-linux-gnu`) — freestanding & contract verified; hosted glibc blocked on hosts without an AArch64 sysroot:**
+  - Freestanding compilation (`-O0`/`-O1`/`-O2`), ELF64 `EM_AARCH64` +
+    `R_AARCH64_CALL26` / `R_AARCH64_ADR_PREL_LO21`, bidirectional scalar ABI
+    against `clang --target=aarch64-linux-gnu`, separate `.o`/`.a` archives,
+    and standalone `-nostdlib -static` executables verified via `clang` +
+    `ld.lld` + `qemu-aarch64`.
+  - Hosted `--sysroot=` header/CRT/linker fail-closed checks and `-###`
+    forwarding are verified; full hosted AArch64 glibc execution and
+    `aarch64-linux-gnu-gcc` ABI comparison require an installed AArch64 cross
+    GCC/glibc sysroot (not present on this host).
 
 ### Known callback targets in private C functions
 

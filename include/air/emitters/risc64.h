@@ -1,6 +1,8 @@
 /* Scalar instruction encoders for little-endian AArch64 and RV64GC. */
 #pragma once
 #include "../block_ir.h"
+#include "../risc64_bits.h"
+#include "../rv64_asm_upper.h"
 
 typedef struct {
   uint8_t *bytes;
@@ -40,18 +42,6 @@ static inline void risc_write_word(uint8_t *p, uint32_t word) {
   for (unsigned i = 0; i < 4; i++) p[i] = word >> (i * 8);
 }
 
-static inline uint32_t rv_r(uint32_t op, unsigned d, unsigned a, unsigned b) {
-  return op | d << 7 | a << 15 | b << 20;
-}
-
-static inline uint32_t rv_i(uint32_t op, unsigned d, unsigned a, int64_t imm) {
-  return rv_r(op, d, a, 0) | ((uint32_t)imm & 4095) << 20;
-}
-
-static inline uint32_t arm_r(uint32_t op, unsigned d, unsigned a, unsigned b) {
-  return op | d | a << 5 | b << 16;
-}
-
 static inline unsigned risc_zero(const AirRiscCode *s) { return s->rv ? 0 : 31; }
 
 static inline void risc_mov(AirRiscCode *s, unsigned d, unsigned a) {
@@ -59,18 +49,12 @@ static inline void risc_mov(AirRiscCode *s, unsigned d, unsigned a) {
     risc_word(s, s->rv ? rv_i(0x13, d, a, 0) : arm_r(0xaa000000, d, 31, a));
 }
 
-static inline unsigned risc_ctz64(uint64_t x) {
-  unsigned n = 0;
-  while (n < 64 && !(x & 1u)) { x >>= 1; n++; }
-  return n;
-}
-
 static inline void risc_imm(AirRiscCode *s, unsigned d, uint64_t val) {
   if (!s->rv) {
-    risc_word(s, 0xd2800000 | ((uint32_t)val & 65535) << 5 | d);
+    risc_word(s, arm_wide16(0xd2800000, d, (unsigned)val, 0));
     for (unsigned shift = 16; shift < 64; shift += 16) {
       unsigned part = (val >> shift) & 65535;
-      if (part) risc_word(s, 0xf2800000 | (shift / 16) << 21 | part << 5 | d);
+      if (part) risc_word(s, arm_wide16(0xf2800000, d, part, shift / 16));
     }
     return;
   }
@@ -82,7 +66,7 @@ static inline void risc_imm(AirRiscCode *s, unsigned d, uint64_t val) {
   if (sval >= -2147483648LL && sval <= 2147481599LL) {
     uint32_t hi = ((uint32_t)val + 0x800u) & 0xfffff000u;
     int32_t lo = (int32_t)((uint32_t)val - hi);
-    risc_word(s, 0x37u | (d << 7) | hi);
+    risc_word(s, rv_u(0x37,d,hi>>12));
     if (lo) risc_word(s, rv_i(0x13, d, d, lo));
     return;
   }
@@ -142,7 +126,7 @@ static inline void risc_addr(AirRiscCode *s, unsigned d, unsigned base, int64_t 
     risc_word(s, rv_i(0x13, d, base, delta));
   } else if (!s->rv && delta > -4096 && delta < 4096) {
     uint32_t op = delta < 0 ? 0xd1000000 : 0x91000000;
-    risc_word(s, op | (uint32_t)(delta < 0 ? -delta : delta) << 10 | base << 5 | d);
+    risc_word(s, arm_i12(op,d,base,(unsigned)(delta < 0 ? -delta : delta)));
   } else {
     risc_imm(s, scratch, (uint64_t)delta);
     /* Extended-register ADD permits SP as either base or destination. */
@@ -164,17 +148,15 @@ static inline void risc_mem(AirRiscCode *s, int load, unsigned reg, unsigned bas
       unsigned funct = fp ? 3 : w + (!sign && w < 3 ? 4 : 0);
       risc_word(s, rv_i((fp ? 7 : 3) | funct << 12, reg, base, off));
     } else {
-      uint32_t imm = (uint32_t)off & 4095;
-      risc_word(s, rv_r((fp ? 0x27 : 0x23) | w << 12, imm & 31, base, reg) |
-                   (imm >> 5) << 25);
+      risc_word(s, rv_s((fp ? 0x27 : 0x23) | w << 12, base, reg, off));
     }
   } else {
     uint32_t op = (uint32_t)w << 30 | (fp ? 0x3d000000 : 0x39000000);
     if (load) op |= sign && w < 3 ? 0x00800000 : 0x00400000;
     if (off >= 0 && off % width == 0 && off / width < 4096) {
-      risc_word(s, op | (uint32_t)(off / width) << 10 | base << 5 | reg);
+      risc_word(s, arm_i12(op,reg,base,(unsigned)(off / width)));
     } else if (off >= -256 && off < 256) {
-      risc_word(s, (op ^ 0x01000000) | ((uint32_t)off & 511) << 12 | base << 5 | reg);
+      risc_word(s, arm_i9(op ^ 0x01000000,reg,base,off));
     } else {
       risc_addr(s, scratch, base, off, scratch);
       risc_word(s, op | scratch << 5 | reg);
@@ -192,37 +174,6 @@ static inline void risc_ext(AirRiscCode *s, unsigned d, unsigned a, unsigned wid
   }
 }
 
-
-/* Encode a 64-bit AArch64 logical bitmask immediate as (N<<22)|(immr<<16)|(imms<<10).
- * Returns 1 if encodable, 0 otherwise (including 0 and UINT64_MAX). */
-static inline int arm_encode_bitmask(uint64_t val, uint32_t *out) {
-  if (!val || val == UINT64_MAX) return 0;
-  unsigned size = 64;
-  while (size > 2) {
-    unsigned half = size / 2;
-    uint64_t mask = (1ULL << half) - 1;
-    if ((val & mask) != ((val >> half) & mask)) break;
-    size = half;
-    val &= mask;
-  }
-  uint64_t mask = size == 64 ? UINT64_MAX : ((1ULL << size) - 1);
-  unsigned lrot;
-  if (!(val & 1u)) {
-    lrot = risc_ctz64(val);
-  } else {
-    unsigned tz0 = risc_ctz64((~val) & mask);
-    uint64_t shifted = (val >> tz0) | ((val << (size - tz0)) & mask);
-    lrot = (tz0 + risc_ctz64(shifted)) % size;
-  }
-  uint64_t norm = lrot ? ((val >> lrot) | ((val << (size - lrot)) & mask)) : val;
-  if (!norm || (norm & (norm + 1u))) return 0;
-  unsigned ones = risc_ctz64(~norm);
-  unsigned immr = (size - lrot) % size;
-  unsigned nbit = size == 64 ? 1u : 0u;
-  unsigned imms = ((~(size * 2u - 1u)) & 0x3fu) | (ones - 1u);
-  *out = (nbit << 22) | (immr << 16) | (imms << 10);
-  return 1;
-}
 
 static inline int arm_imm12_ok(uint64_t imm) {
   return imm < 4096 || ((imm & 0xfff) == 0 && (imm >> 12) < 4096);
@@ -347,23 +298,6 @@ static inline void risc_shift(AirRiscCode *s, AirOp op, unsigned d, unsigned a, 
   }
 }
 
-static inline uint32_t rv_branch_cmp(unsigned funct3, unsigned rs1, unsigned rs2, int delta) {
-  uint32_t bytes = (uint32_t)delta;
-  uint32_t imm = ((bytes >> 12) & 1) << 31 | ((bytes >> 5) & 63) << 25 |
-                 ((bytes >> 1) & 15) << 8 | ((bytes >> 11) & 1) << 7;
-  return 0x63 | (funct3 << 12) | (rs1 << 15) | (rs2 << 20) | imm;
-}
-
-static inline uint32_t rv_branch(unsigned reg, int nonzero, int delta) {
-  return rv_branch_cmp((unsigned)nonzero, reg, 0, delta);
-}
-
-static inline uint32_t rv_jal_x0(int64_t delta) {
-  uint32_t imm = (uint32_t)delta;
-  return 0x6f | (imm & 0x100000) << 11 | (imm & 0x7fe) << 20 |
-         (imm & 0x800) << 9 | (imm & 0xff000);
-}
-
 static inline uint32_t rv_branch_cc_taken(unsigned a, unsigned b, AirCc cc, int delta) {
   unsigned funct3;
   switch (cc) {
@@ -385,10 +319,7 @@ static inline uint32_t rv_branch_cc_taken(unsigned a, unsigned b, AirCc cc, int 
 static inline int rv_patch_branch(uint8_t *p, int64_t delta) {
   if ((delta & 1) || delta < -4096 || delta > 4094) return 0;
   uint32_t w = risc_read_word(p);
-  uint32_t bytes = (uint32_t)delta;
-  uint32_t imm = ((bytes >> 12) & 1) << 31 | ((bytes >> 5) & 63) << 25 |
-                 ((bytes >> 1) & 15) << 8 | ((bytes >> 11) & 1) << 7;
-  risc_write_word(p, (w & 0x01fff07fu) | imm);
+  risc_write_word(p, (w & 0x01fff07fu) | rv_b_imm(delta));
   return 1;
 }
 
@@ -444,6 +375,14 @@ static inline void risc_skip(AirRiscCode *s, unsigned reg, int nonzero, unsigned
   }
 }
 
+/* TBZ/TBNZ skip one AArch64 word without reading or writing NZCV.
+ * The fixed +8 destination is the fallthrough after a long B slot. */
+static inline void arm_skip_bit(AirRiscCode *s, unsigned reg, unsigned bit, int nonzero) {
+  if (s->rv || reg >= 32 || bit >= 64) { s->failed = 1; return; }
+  risc_word(s, (nonzero ? 0x37000000u : 0x36000000u) |
+      ((bit & 32u) << 26) | ((bit & 31u) << 19) | (2u << 5) | reg);
+}
+
 static inline void risc_indirect(AirRiscCode *s, unsigned reg, int call) {
   risc_word(s, s->rv ? rv_i(0x67, call ? 1 : 0, reg, 0)
                      : arm_r(call ? 0xd63f0000 : 0xd61f0000, 0, reg, 0));
@@ -451,7 +390,9 @@ static inline void risc_indirect(AirRiscCode *s, unsigned reg, int call) {
 
 static inline void risc_relative(AirRiscCode *s, unsigned reg, int jump) {
   if (s->rv) {
-    risc_word(s, 0x17 | reg << 7);
+    AirRv64Upper upper;
+    if (!air_rv64_upper_emit(AIR_RV64_UPPER_AUIPC,reg,0,&upper)) { s->failed=1; return; }
+    risc_word(s, upper.word);
     risc_word(s, rv_i(jump ? 0x67 : 0x13, jump ? 0 : reg, reg, 0));
   } else {
     risc_word(s, jump ? 0x14000000 : 0x10000000 | reg);
@@ -469,14 +410,13 @@ static inline int risc_patch_relative(uint8_t *p, int rv, int64_t delta) {
       risc_write_word(p + 4, 0x13);
       return 1;
     }
-    if (delta < INT32_MIN || delta > INT32_MAX - 2048) return 0;
-    unsigned lo = (unsigned)delta & 4095;
-    uint32_t hi = (uint32_t)delta + 2048;
-    risc_write_word(p, first | (hi & 0xfffff000));
-    risc_write_word(p + 4, risc_read_word(p + 4) | lo << 20);
+    AirRv64PcrelI12 imm;
+    if (!air_rv64_pcrel_split_i12(delta,&imm)) return 0;
+    risc_write_word(p, first | imm.hi20 << 12);
+    risc_write_word(p + 4, next | ((uint32_t)imm.lo12&4095u) << 20);
   } else if (first == 0x14000000 || first == 0x94000000) {
     if (delta % 4 || delta < -(1 << 27) || delta >= (1 << 27)) return 0;
-    risc_write_word(p, first | ((uint32_t)(delta / 4) & 0x3ffffff));
+    risc_write_word(p, arm_branch26(first,delta/4));
   } else {
     if (delta < -(1 << 20) || delta >= (1 << 20)) return 0;
     uint32_t imm = (uint32_t)delta & 0x1fffff;

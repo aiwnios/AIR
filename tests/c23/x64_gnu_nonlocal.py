@@ -229,7 +229,14 @@ def main():
             (p/file).write_text(text)
         run(gcc, '-O2', '-g', '-c', p/'host.c', '-o', p/'host.o')
         run(gcc, '-c', p/'abi.S', '-o', p/'abi.o')
-        for variant in ((), ('--air-schedule=full',)):
+        # Compiler-owned nonlocal transfers must not re-enter user asm
+        # through #APP. AIR emits their bytes and unwind boundary itself.
+        run(air, '-O2', '-g', '-fasynchronous-unwind-tables', '-S',
+            p/'jumper.c', '-o', p/'jumper-air.s')
+        assembly = (p/'jumper-air.s').read_text()
+        if '#APP' in assembly or assembly.count('.cfi_undefined 16') != 2:
+            raise RuntimeError("GNU nonlocal transfer lost native AIR bytes or CFI")
+        for variant in (('-fno-integrated-as',), ('--air-schedule=full','-fintegrated-as')):
             for opt in ('-O0','-O2'):
                 for name,cc in itertools.product(('receiver','jumper'),(air,gcc)):
                     # Some GCC builds default to CET, which adds a saved shadow
@@ -242,7 +249,7 @@ def main():
                 for x,y in itertools.product('AG',repeat=2):
                     run(gcc,p/'host.o',p/'abi.o',p/('receiver'+x+'.o'),p/('jumper'+y+'.o'),
                         '-pthread','-o',p/'native')
-                    schedule = 'full' if variant else 'default'
+                    schedule = 'full' if '--air-schedule=full' in variant else 'default'
                     print(f"receiver={x}, jumper={y}, {opt}, scheduler={schedule}", flush=True)
                     run(p/'native')
         for i,(source,diag) in enumerate(NEGATIVE):

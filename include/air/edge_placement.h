@@ -28,7 +28,7 @@ static int air_edge_ignores_slot(const AirFunction *f, unsigned k, uint64_t slot
       const AirValue *v=&f->v[i];
       if (v->op==AIR_VSET && v->imm==slot) return 1;
       if ((v->op==AIR_VGET && v->imm==slot) || v->op==AIR_CALL ||
-          v->op==AIR_RAW_ASM || v->op==AIR_WASM_TRY ||
+          v->op==AIR_RAW_ASM || v->op==AIR_X64_PAUSE || v->op==AIR_WASM_TRY ||
           v->op==AIR_WASM_LONGJMP || v->op==AIR_WASM_AOT_YIELD) return 0;
     }
     if (b->exit==AIR_RET || b->exit==AIR_TRAP) return 1;

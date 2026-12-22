@@ -108,7 +108,35 @@ static void late_arguments(AirTarget abi, enum LateCase kind) {
   air_text_free(p);
 }
 
+/* Check the native tag's shape independently of the C producer. A plain
+ * zero-byte asm record has no tag and does not qualify as a label. */
+static void elf_label_contract(void) {
+  for (unsigned variant=0;variant<5;variant++) {
+    AirValue v[]={{.op=AIR_RAW_ASM,.type=AIR_U64},
+                  {.op=AIR_IMM,.type=AIR_U64,.imm=5}};
+    AirBlock block={.start=0,.end=2,.exit=AIR_RET,.result=1};
+    AirRawAsm mark={.nrelocs=1,.x64_fragment=AIR_X64_FRAGMENT_ELF_LABEL};
+    if(variant==1) mark.bytes=(const uint8_t *)"";
+    if(variant==2) mark.nrelocs=0;
+    if(variant==3) mark.reloc_start=1;
+    AirFunction f={.v=v,.nv=2,.vcap=2,.block=&block,.nb=1,.bcap=1,
+                   .asms=&mark,.nasms=1,.asmcap=1};
+    AirRelocs rel={0}; AirMachineCode code={0}; AirCompileError error={0};
+    int ok=air_compile_detailed(variant==4 ? AIR_TARGET_X64_WIN64 : AIR_TARGET_X64_SYSV,
+                                &f,&code,&rel,&error);
+    if(variant) {
+      assert(!ok && error.message);
+    } else {
+      assert(ok && rel.count==1 && rel.items[0].kind==AIR_RELOC_RAW &&
+             rel.items[0].id==0 && rel.items[0].count==1 && rel.items[0].site<code.size);
+    }
+    air_machine_code_dispose(&code);
+    air_relocs_dispose(&rel);
+  }
+}
+
 int main(void) {
+  elf_label_contract();
   for (int abi = AIR_TARGET_X64_SYSV; abi <= AIR_TARGET_X64_WIN64; abi++) {
     late_arguments((AirTarget)abi,LATE_SHIFT);
     late_arguments((AirTarget)abi,LATE_FLOAT);

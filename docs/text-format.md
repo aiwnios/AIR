@@ -21,8 +21,9 @@ done:
     ret %sum;
 ```
 
-Start the file with `fn NAME RETURN_TYPE [TYPE [%param] ...]`, with no
-version header or braces.
+Start ordinary files with `fn NAME RETURN_TYPE [TYPE [%param] ...]`,
+without braces. Volatile memory needs the explicit `air 3.1` header,
+on its own line before `fn`.
 Named parameters are mutable registers initialized by the caller. Declare
 other registers with `.reg .TYPE %name;` (comma-separated names are allowed).
 Signatures use `i8/u8`, `i16/u16`, `i32/u32`, `i64/u64`, `f32/f64`,
@@ -36,6 +37,8 @@ per line. Use `//` for line comments in the function body.
 |---|---|
 | `mov.TYPE` | destination, source |
 | `add.TYPE`, `sub.TYPE`, `mul.TYPE` | destination, two sources; integers only |
+| `div.TYPE` | destination, two sources; `.s64`, `.u64`, `.f32`, or `.f64` |
+| `rem.TYPE` | destination, two sources; `.s64` or `.u64` |
 | `and.TYPE`, `or.TYPE`, `xor.TYPE` | destination, two sources |
 | `setp.CC.TYPE` | predicate destination, two sources; `eq`, `ne`, `lt`, `le` |
 | `bra` | label, including forward references |
@@ -78,10 +81,34 @@ fn compare i64 u64 %memcmp u64 %lhs u64 %rhs u64 %len
 | `cvt.DST.SRC` | destination, source; integer widening follows source signedness |
 | `ld.TYPE` | destination, `.u64` address |
 | `st.TYPE` | `.u64` address, source |
+| `ld.volatile.TYPE` | destination or `_`, `.u64` address (AIR 3.1 only) |
+| `st.volatile.TYPE` | `.u64` address, source (AIR 3.1 only) |
 | `memcpy.u64` | destination address, source address, byte count (1–128); overlaps are safe |
 | `atom.cas.UWIDTH` | `.u64` destination, address, expected, replacement |
 | `switch.TYPE` | selector, default label, comma-separated `key: label` or `low..high: label` |
 | `trap` | no operands |
+
+For example, this function performs one read and discards its result:
+
+```text
+air 3.1
+fn read_once u64 u64 %ptr
+    ld.volatile.u32 _, %ptr;
+    ret 0;
+```
+
+[Volatile accesses](air-volatile-memory.md) are scalar, width-preserving
+and ordered at the compiler level; they do not imply atomics or hardware
+fences. Native x86-64, AArch64, RV64, s390x and optional E2K implement the
+qualifier. E2K enables it by default only when its backend is enabled and
+allows an explicit `-DAIR_EXPERIMENTAL_E2K_VOLATILE=OFF`. Native targets
+without that contract, WebAssembly, JVM, and AIRBC reject it.
+
+[`volatile_guarded.air`](../examples/volatile_guarded.air) is a numbered
+AIR 3.1 example produced with the same memory-record formatter. It takes
+`(address, skip)`, reads one 8-byte volatile word only if `skip` is zero,
+and returns 42 on both paths. The E2K live runner checks the actual bytes
+from `airc emit e2k` in QEMU, including `skip=1` with a null address.
 
 CAS returns the zero-extended prior value, on success or failure.
 The suffix gives the atomic access width, not the result width.

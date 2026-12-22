@@ -1,6 +1,8 @@
 /* The tokenizer handles preprocessing tokens, not C constants. In particular,
    0x1e+v is a single pp-number; its interpretation belongs to a later phase. */
 #include "fe.h"
+#include "air/lex.h"
+#include "air/lex_class_span.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -62,19 +64,8 @@ static unsigned decode(const char *p, uint32_t *value) {
 static bool in_ranges(uint32_t c,const XidRange *r,size_t n) {
   size_t lo=0; while(lo<n) { size_t m=lo+(n-lo)/2; if(c<r[m].lo)n=m; else if(c>r[m].hi)lo=m+1; else return true; } return false;
 }
-/* Select the ASCII identifier alphabet once per input. Only backslashes
+/* The shared lexer owns the ASCII identifier alphabet. Only backslashes
    and high bytes require the Unicode decoder and XID range searches. */
-enum { ID_LETTER=1, ID_DIGIT=2, ID_DOLLAR=4 };
-static const unsigned char id_class[256]={
-  ['_']=ID_LETTER, ['$']=ID_DOLLAR,
-  ['a']=1,['b']=1,['c']=1,['d']=1,['e']=1,['f']=1,['g']=1,['h']=1,['i']=1,
-  ['j']=1,['k']=1,['l']=1,['m']=1,['n']=1,['o']=1,['p']=1,['q']=1,['r']=1,
-  ['s']=1,['t']=1,['u']=1,['v']=1,['w']=1,['x']=1,['y']=1,['z']=1,
-  ['A']=1,['B']=1,['C']=1,['D']=1,['E']=1,['F']=1,['G']=1,['H']=1,['I']=1,
-  ['J']=1,['K']=1,['L']=1,['M']=1,['N']=1,['O']=1,['P']=1,['Q']=1,['R']=1,
-  ['S']=1,['T']=1,['U']=1,['V']=1,['W']=1,['X']=1,['Y']=1,['Z']=1,
-  ['0']=2,['1']=2,['2']=2,['3']=2,['4']=2,['5']=2,['6']=2,['7']=2,['8']=2,['9']=2
-};
 static size_t extended_idunit(const char *p,bool initial,SrcLoc loc,bool assembler_cpp) {
   unsigned c=(unsigned char)*p; uint32_t value=0; size_t len=0;
   if(!assembler_cpp && c=='\\' && (p[1]=='u' || p[1]=='U')) {
@@ -92,34 +83,12 @@ static size_t extended_idunit(const char *p,bool initial,SrcLoc loc,bool assembl
   return valid?len:0;
 }
 
-static unsigned quote_prefix(const char *p) {
-  unsigned n = p[0]=='u' && p[1]=='8' ? 2 : (*p=='L' || *p=='U' || *p=='u');
-  return p[n]=='\'' || p[n]=='"' ? n+1:0;
-}
-/* Phase-3 longest match. Dispatch by the starting byte so the common
-   one-byte punctuation need not search every multi-byte spelling. Keep
-   lookahead within the terminating NUL, including incomplete digraphs. */
-static size_t punctlen(const char *p) {
-  if(!p[0]||!p[1])return 1;
-  char second=p[1];
-  switch(p[0]){
-    case '%':
-      if(second==':')return p[2]=='%'&&p[3]==':'?4:2;
-      return second=='='||second=='>'?2:1;
-    case '<':
-      if(second=='<')return p[2]=='='?3:2;
-      return second=='='||second==':'||second=='%'?2:1;
-    case '>':
-      if(second=='>')return p[2]=='='?3:2;
-      return second=='='?2:1;
-    case '.': return second=='.'&&p[2]=='.'?3:1;
-    case '-': return second=='-'||second=='='||second=='>'?2:1;
-    case '+': case '&': case '|': return second==p[0]||second=='='?2:1;
-    case ':': return second==':'||second=='>'?2:1;
-    case '#': return second=='#'?2:1;
-    case '*': case '/': case '=': case '!': case '^': return second=='='?2:1;
-    default: return 1;
-  }
+/* Adapter from the shared lexer's extended-unit hook to this frontend's
+   Unicode/UCN validation. */
+typedef struct { SrcLoc loc; bool assembler_cpp; } ExtIdCtx;
+static size_t ext_idunit_cb(const char *p, int initial, void *ctx) {
+  ExtIdCtx *c = ctx;
+  return extended_idunit(p, initial, c->loc, c->assembler_cpp);
 }
 
 /* A literal header is one phase-3 preprocessing token; its contents are
@@ -184,29 +153,42 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
   /* Token count is unknown: cap the estimate for large comments or strings. */
   if(s.length>=64) fe_reserve_tokens(&v,(s.length<24576?s.length:24576)/6);
   SpellPool spell={.chunk=s.length<2048?2*s.length:4096};
-  unsigned start=ID_LETTER|(assembler_cpp?0:ID_DOLLAR), more=start|ID_DIGIT;
+#if AIR_EXPERIMENTAL_SHARED_LEX_SPAN
+  static _Thread_local int span_trace_state;
+  if(!span_trace_state)span_trace_state=getenv("AIWN_SHARED_LEX_TRACE")?1:-1;
+  bool trace_span=span_trace_state==1;
+#endif
+  size_t next_line=s.count>1?s.off[1]:SIZE_MAX;
+  size_t line_start=0;
+  /* The config only depends on the dialect; extctx.loc is refreshed per
+   * token instead of rebuilding both structs in the loop. */
+  ExtIdCtx extctx={{path,0,0},assembler_cpp};
+  AirLexConfig cfg={.dialect=AIR_LEX_DIALECT_C23,.dollar_ident=!assembler_cpp,
+                    .ext_id=ext_idunit_cb,.ext_ctx=&extctx};
   for(;;) {
-    while(line+1<s.count && s.off[line+1]<=i) ++line;
-    SrcLoc loc={path,(unsigned)line+1,(unsigned)(i-s.off[line])+1};
+    while(next_line<=i) {
+      ++line;
+      line_start=s.off[line];
+      next_line=line+1<s.count?s.off[line+1]:SIZE_MAX;
+    }
+    SrcLoc loc={path,(unsigned)line+1,(unsigned)(i-line_start)+1};
     const char *p=s.text+i,*q=p; unsigned char c=(unsigned char)*p;
     if(!c) {
       if(v.len && v.data[v.len-1].kind!=T_NL) fe_push(&v,(Tok){.kind=T_NL,.text="\n",.loc=loc});
       fe_push(&v,(Tok){.kind=T_EOF,.text="",.loc=loc}); break;
     }
-    if(c==' '||c=='\t'||c=='\v'||c=='\f') {
-      do { ++i; c=(unsigned char)s.text[i]; } while(c==' '||c=='\t'||c=='\v'||c=='\f');
-      spaced=true; continue;
+    extctx.loc=loc;
+    AirLexToken tk;
+    air_lex_scan(p,&cfg,&tk);
+    if(tk.kind==AIR_LEX_SPACE) { i+=tk.len; spaced=true; continue; }
+    if(tk.kind==AIR_LEX_NEWLINE) {
+      fe_push(&v,(Tok){.kind=T_NL,.text="\n",.loc=loc});
+      ++i; bol=v.len; spaced=false; continue;
     }
-    if(c=='\n') { fe_push(&v,(Tok){.kind=T_NL,.text="\n",.loc=loc}); ++i; bol=v.len; spaced=false; continue; }
-    if(c=='/' && (p[1]=='/' || p[1]=='*')) {
-      if(p[1]=='/') { while(*q && *q!='\n') ++q; }
-      else {
-        q=strstr(p+2,"*/"); if(!q)fe_error(loc,"unterminated block comment");
-        q+=2;
-      }
-      size_t len=(size_t)(q-p);
-      if(keep_comments) fe_push(&v,(Tok){.kind=T_COMMENT,.text=save_spelling(&spell,p,len),.loc=loc,.spaced=spaced});
-      i+=len; spaced=!keep_comments; continue;
+    if(tk.kind==AIR_LEX_COMMENT) {
+      if(tk.flags&AIR_LEX_F_UNTERMINATED)fe_error(loc,"unterminated block comment");
+      if(keep_comments) fe_push(&v,(Tok){.kind=T_COMMENT,.text=save_spelling(&spell,p,tk.len),.loc=loc,.spaced=spaced});
+      i+=tk.len; spaced=!keep_comments; continue;
     }
     if ((c=='<' || c=='"') && contextual_header(&v,bol)) {
       unsigned char closer=c=='<'?'>':'"';
@@ -220,56 +202,29 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
     TokenKind kind;
     bool extended=false;
     size_t n=0;
-    /* Guard quote_prefix behind starting-byte checks so common tokens skip it. */
-    if(c=='"' || c=='\'' || ((c=='u'||c=='U'||c=='L') && (n=quote_prefix(p)))) {
-      if(!n) n=1;
-      char delim=p[n-1]; kind=delim=='"'?T_STRING:T_CHARACTER;
-      q=p+n;
-      while(*q && *q!='\n' && *q!=delim) {
-        if(*q=='\\') { ++q; if(!*q || *q=='\n')break; }
-        ++q;
-      }
-      if(*q==delim) ++q;
-      else {
-        /* An excluded group may intentionally contain syntax that cannot be
-           converted to C tokens (e.g. LF inside an extension string). Defer
-           a lone quote to directive processing instead of rejecting an entire
-           file before #if eliminates the group. Preserve prefix boundaries. */
-        kind=n>1?T_IDENT:T_PUNCT; q=p+(n>1?n-1:1);
-      }
-    } else if((id_class[c]&start) ||
-              ((c>=128 || c=='\\') && (n=extended_idunit(p,true,loc,assembler_cpp)))) {
+    q=p+tk.len;
+    switch(tk.kind) {
+    case AIR_LEX_IDENT:
       kind=T_IDENT;
-      extended=c>=128 || c=='\\';
-      q=p+(extended?n:1);
-      while(id_class[(unsigned char)*q]&more)++q;
-      if((unsigned char)*q>=128 || *q=='\\') {
-        for(;;) {
-          while(id_class[(unsigned char)*q]&more)++q;
-          if((unsigned char)*q<128 && *q!='\\')break;
-          n=extended_idunit(q,false,loc,assembler_cpp);
-          if(!n)break;
-          q+=n; extended=true;
-        }
+      extended=(tk.flags&AIR_LEX_F_EXTENDED_IDENT)!=0;
+#if AIR_EXPERIMENTAL_SHARED_LEX_SPAN
+      if(__builtin_expect(trace_span,0)&&tk.len>1) {
+        span_trace_state=-1;trace_span=false;
+        fputs("shared-lex-span: C23 identifier continuation\n",stderr);
       }
-    } else if(digit(c) || (c=='.' && digit((unsigned char)p[1]))) {
-      kind=T_NUMBER; q=p+1;
-      while(*q) {
-        if(*q=='.') { ++q; continue; }
-        /* Each pp-number production consumes a whole unit: the e in 'e
-           cannot also start an exponent-sign pair.  After an apostrophe
-           only a digit or basic nondigit is allowed, not an arbitrary XID. */
-        if((*q=='e'||*q=='E'||*q=='p'||*q=='P') && (q[1]=='+'||q[1]=='-')) { q+=2; continue; }
-        if(*q=='\'' && (digit((unsigned char)q[1]) || letter((unsigned char)q[1]) ||
-                         q[1]=='_')) { q+=2; continue; }
-        if(id_class[(unsigned char)*q]&more){++q;continue;}
-        if((unsigned char)*q<128 && *q!='\\')break;
-        n=extended_idunit(q,false,loc,assembler_cpp); if(!n)break; q+=n;
-      }
-    } else {
+#endif
+      break;
+    case AIR_LEX_NUMBER: kind=T_NUMBER; break;
+    case AIR_LEX_STRING: kind=T_STRING; break;
+    case AIR_LEX_CHARACTER: kind=T_CHARACTER; break;
+    case AIR_LEX_PUNCT: kind=T_PUNCT; break;
+    case AIR_LEX_OTHER:
+      /* A non-ASCII byte that is not an identifier unit: keep the original
+         behavior of consuming one decoded UTF-8 character as punctuation. */
       kind=T_PUNCT;
-      if(c>=128) { uint32_t u; n=decode(p,&u); if(!n)fe_error(loc,"invalid UTF-8 sequence"); q=p+n; }
-      else q=p+punctlen(p);
+      { uint32_t u; n=decode(p,&u); if(!n)fe_error(loc,"invalid UTF-8 sequence"); q=p+n; }
+      break;
+    default: kind=T_PUNCT; break; /* EOF was handled above. */
     }
     size_t len=(size_t)(q-p);
     Tok *t=fe_append_token(&v);
@@ -343,9 +298,16 @@ static void asm_source_marker(FILE *out,SrcLoc at){
 static void print_tokens(FILE *out,const Tokens *tokens,bool asm_debug) {
   const Tok *prev=NULL; bool explicit_nl=false; unsigned dots=0;
   const char *path=NULL;unsigned line=0;
-  for(size_t i=0;i<tokens->len;i++) if(tokens->data[i].kind==T_NL) { explicit_nl=true; break; }
-  for(size_t i=0;i<tokens->len;i++) {
-    const Tok *t=&tokens->data[i]; if(t->kind==T_EOF)break;
+  AirTokenVectorState state;
+  AirTokenStream stream=air_token_stream_vector(&state,tokens->data,tokens->len);
+  const Tok *t;
+  while((t=air_token_stream_peek(&stream))!=NULL) {
+    if(t->kind==T_NL) { explicit_nl=true; break; }
+    air_token_stream_next(&stream);
+  }
+  stream=air_token_stream_vector(&state,tokens->data,tokens->len);
+  while((t=air_token_stream_next(&stream))!=NULL) {
+    if(t->kind==T_EOF)break;
     if(t->kind==T_PRAGMA) {
       if(prev)fputc('\n',out);
       fprintf(out,"#pragma %s\n",t->text);

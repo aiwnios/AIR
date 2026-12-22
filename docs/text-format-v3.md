@@ -3,7 +3,10 @@
 For hand-written assembly, use the [typed register syntax](text-format.md).
 This page describes the numbered compatibility records still read by
 `airc` for existing compiler-generated inputs such as the LLVM bridge. These producers can
-continue emitting the optional `air 3` marker.
+continue emitting the optional `air 3` marker for unmarked code.
+When serializing a volatile access, use the explicit `air 3.1` marker
+before `fn`. Older readers reject that header rather than silently accepting
+an unsupported memory mode.
 
 Run `airc opcodes` to print the complete list. Each value is written as
 `ID = OPCODE TYPE A B C AUX IMM`. All fields are explicit; put 0 in unused
@@ -14,6 +17,23 @@ a floating `imm`, use the IEEE-754 bit pattern, not a decimal float. `IMM` accep
 bits, or signed decimal; `AUX` is a signed integer. Values are numbered
 from zero in function order; operands reference earlier values in the
 same block except where an instruction specifically uses metadata.
+For an AIR 3.1 `load` or `store`, AUX bit 6 (64) is volatile. The low
+four bits give the width in bytes (1/2/4/8); bit 4 is sign extension for
+integer loads and bit 5 marks floating memory. Unused operands and IMM must
+be 0 for volatile memory records. For example, `load u64` with AUX 68 is
+a volatile unsigned four-byte read. A volatile store is effect-only and
+must not be referenced as a value. The same AUX works in the explicit
+`ir.load`/`ir.store` named escape. Unknown memory flags and volatile AUX
+in headerless or AIR 3 input are rejected.
+
+A producer with existing value IDs can ask `air_text_version_header`
+for the version line and `air_text_format_memory_record` to write one
+canonical scalar memory record. The latter preserves exactly the
+representable AUX and rejects a marked access if the producer requests AIR
+3. The writer does not serialize the enclosing function or CFG. Its return
+value is the required byte length excluding NUL; do not emit the buffer
+unless the length is nonzero and smaller than its capacity.
+
 Block terminators are `next`, `ret VALUE`, `jmp BLOCK`,
 `jnz VALUE TRUE_BLOCK`, `jmpi VALUE`, `switch VALUE MAP`, and `trap`.
 
@@ -40,8 +60,10 @@ by declaration order, starting at zero.
 Comparison conditions are `eq ne slt sle sgt sge ult ule ugt uge`
 in that numeric order (0–9) in `AUX`; floating comparisons only use 0–5.
 `memcpy_small` uses AIR's overlap-safe small-copy path, `memset_small`
-takes a literal byte, and `memcmp_small` returns 0 for equal and 1 for
-different. For runtime lengths or signed libc ordering, use `call` with
+takes a literal byte, `memcmp_small` returns 0 for equal and 1 for
+different, and `memchr` takes a source address, needle word and byte count
+and returns the first matching address or 0; `strlen` takes a source address
+and returns the bytes before the first NUL. For runtime lengths or signed libc ordering, use `call` with
 a caller-supplied function pointer; [compare.air](../examples/compare.air)
 shows the call and sign-extension for libc's 32-bit result.
 

@@ -29,6 +29,19 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     return air_compile_fail(error,"ELF TLS access requires relocatable x86-64 SysV output",0);
   if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64)
     for (unsigned i=0;i<f->nv;++i) {
+      if (air_mem_is_volatile(&f->v[i])) {
+        if (target != AIR_TARGET_AARCH64 && target != AIR_TARGET_RV64 && target != AIR_TARGET_S390X
+#if defined(AIR_ENABLE_E2K_BACKEND) && AIR_ENABLE_E2K_BACKEND && AIR_EXPERIMENTAL_E2K_VOLATILE
+            && target != AIR_TARGET_E2K
+#endif
+           )
+          return air_compile_fail(error,"volatile AIR memory is unsupported on this target",
+                                  (unsigned)f->v[i].line);
+        if (f->skip_verify && !air_native_mem_mode_valid(f,i))
+          return air_compile_fail(error,"invalid AIR memory mode",(unsigned)f->v[i].line);
+      }
+      if (air_mem_has_unknown_mode(&f->v[i]))
+        return air_compile_fail(error,"unknown AIR memory mode",(unsigned)f->v[i].line);
       if (f->v[i].op==AIR_X64_SEG_LOAD || f->v[i].op==AIR_X64_SEG_STORE)
         return air_compile_fail(error,"explicit segment access requires x86-64",(unsigned)f->v[i].line);
       if (f->v[i].op==AIR_X64_ATOMIC_EXCHANGE)
@@ -87,7 +100,15 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (f->nasms) {
     for (unsigned i=0;i<f->nasms;i++) {
       AirRawAsm *a = &f->asms[i];
-      if (a->len && !a->bytes) return air_compile_fail(error,"missing raw assembly bytes",0);
+      if (a->x64_fragment){
+        if(target!=AIR_TARGET_X64_SYSV || a->x64_fragment>AIR_X64_FRAGMENT_ELF_LABEL)
+          return air_compile_fail(error,"native fragment requires supported x86-64 SysV lowering",0);
+        if(a->x64_fragment==AIR_X64_FRAGMENT_ELF_LABEL){
+          if(!air_x64_elf_label(a) || a->reloc_start!=i)
+            return air_compile_fail(error,"native ELF label requires its own relocation and no bytes",0);
+        }else if(a->bytes || a->len || a->reloc_start || a->nrelocs)
+          return air_compile_fail(error,"native fragment cannot carry raw bytes or relocations",0);
+      }else if(a->len && !a->bytes) return air_compile_fail(error,"missing raw assembly bytes",0);
       a->emit_off = UINT_MAX;
     }
     for (unsigned i=0;i<f->nv;i++) {

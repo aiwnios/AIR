@@ -17,6 +17,14 @@ typedef struct {
   uint8_t kind, flags, abi; /* CirKind, CIR_* flags, packed SysV eightbytes or CIR_ABI marker */
   unsigned bits, size, align;
 } CirType;
+/* Aggregate convention: a CIR_AGG value is the *address* of an object of
+ * that type (a home), not the object itself. Aggregate parameters carry the
+ * address of the caller's object, aggregate call results and returns carry
+ * the address of the result home (the hidden sret pointer, owned by the
+ * callee's frame and valid until it returns), and CIR_COPY, aggregate
+ * CIR_LOAD/CIR_STORE use these values as their address operands. The AGG
+ * CirType describes the pointee (size/align/abi), so consumers must treat it
+ * as an address wherever an address is expected. */
 
 typedef enum {
   CIR_PARAM, CIR_CONST, CIR_FCONST, CIR_LOCAL, CIR_SYMBOL,
@@ -28,7 +36,7 @@ typedef enum {
   CIR_BIT_INTRINSIC, CIR_VA_START, CIR_VA_COPY, CIR_VA_END, CIR_VA_ARG,
   CIR_STACK_SAVE, CIR_STACK_RESTORE, CIR_VLA_ALLOC, CIR_ATOMIC_OP, CIR_TLS_ADDR, CIR_OVERFLOW,
   CIR_LABEL_MARK, CIR_LABEL_ADDR, CIR_INDIRECT_JUMP, CIR_FRAME_ADDRESS, CIR_RETURN_ADDRESS, CIR_ALLOCA,
-  CIR_SWITCH, CIR_VECTOR_CMP, CIR_VECTOR_MOVEMASK, CIR_VECTOR_SHR_BYTES, CIR_X64_CRC32, CIR_GNU_SETJMP, CIR_GNU_LONGJMP, CIR_VECTOR_BITWISE, CIR_X64_BMI, CIR_VECTOR_MOVNTDQ
+  CIR_SWITCH, CIR_VECTOR_CMP, CIR_VECTOR_MOVEMASK, CIR_VECTOR_SHR_BYTES, CIR_X64_CRC32, CIR_GNU_SETJMP, CIR_GNU_LONGJMP, CIR_VECTOR_BITWISE, CIR_X64_BMI, CIR_VECTOR_MOVNTDQ, CIR_X64_PAUSE
 } CirOp;
 
 
@@ -109,6 +117,9 @@ static inline const char *cir_symbol(const CirInst *i) {
   return (i->op==CIR_SYMBOL||i->op==CIR_TLS_ADDR||
           i->op==CIR_LABEL_MARK||i->op==CIR_CALL) ? i->sym : NULL;
 }
+static inline bool cir_opaque_memory_barrier(const CirInst *i) {
+  return i->op==CIR_ASM||i->op==CIR_X64_PAUSE;
+}
 static inline CirAsm *cir_assembly(const CirInst *i) {
   return i->op==CIR_ASM ? i->asm_data : NULL;
 }
@@ -159,6 +170,8 @@ typedef struct {
   bool internal, variadic, weak, has_alloca, ms_abi, gnu_setjmp;
   bool retain, maybe_unused_private, private_unplaced, noipa;
   unsigned char x64_isa;
+  /* Set only on this source definition. No type/ABI or CIR wire meaning. */
+  bool source_restrict_byte_pair;
 } CirFn;
 
 typedef struct {
@@ -224,14 +237,27 @@ typedef struct {
   bool lto; /* carry source ABI signatures for the private cross-TU pass */
 } CirModule;
 
+typedef enum {
+  CIR_TARGET_X86_64 = 0,
+  CIR_TARGET_AARCH64 = 1,
+  CIR_TARGET_RV64 = 2,
+  CIR_TARGET_AIRBC = 3,
+  CIR_TARGET_WASM32 = 4,
+  CIR_TARGET_WASM64 = 5,
+  CIR_TARGET_S390X = 6,
+  CIR_TARGET_E2K = 7
+} CirTarget;
 typedef enum { CIR_PIC, CIR_ABSOLUTE_SMALL, CIR_ABSOLUTE_KERNEL } CirCodeModel;
 typedef enum { CIR_SCHEDULE_FAST, CIR_SCHEDULE_FULL, CIR_SCHEDULE_EGRAPH } CirSchedule;
 typedef struct {
+  CirTarget target;
   CirSchedule schedule;
   bool frame_pointer, no_sse, no_x87, verbose_asm, kernel_stack8, skip_rax_setup;
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
   bool function_sections, data_sections;
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
+  bool loop_idioms; /* Opt-in AIR counted-loop recognition (cfg_loop_idiom.h). */
+  bool wasm_object; /* emit a relocatable Wasm object instead of a module */
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */
@@ -243,12 +269,15 @@ CirFn *cir_function(CirModule *m, const char *name, CirType result,
                     const CirType *params, size_t nparams, bool internal, bool variadic);
 CirId cir_block(CirFn *fn);
 CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types);
+/* LTO word signature from lowered types (0 when a type has no exact code). */
+unsigned cir_lto_word_signature(CirType ret, const CirType *args, size_t nargs);
 CirId cir_push(CirFn *fn, CirId block, CirInst inst);
 void cir_add_data(CirModule *m, CirData data);
 void cir_add_link(CirModule *m, CirLink link);
 void cir_add_visibility(CirModule *m, CirVisibility visibility, SrcLoc loc);
 const CirVisibility *cir_symbol_visibility(const CirModule *m, const char *name);
 void cir_verify(const CirModule *m);
+void cir_optimize_terminal_returns(CirModule *m);
 void cir_dump(FILE *out, const CirModule *m);
 /* Distinct production passes. */
 void fe_lower_cir(CirModule *m, Var *globals);
@@ -265,5 +294,13 @@ bool cir_retains_section(const CirModule *m,const char *section);
 void cir_emit_air(FILE *out, const CirModule *m, const CirOptions *options);
 /* Frontend pipeline: verify raw CIR, legalize, then open and emit output. */
 FILE *cir_compile_air(CirModule *m, const CirOptions *options, const char *path);
+/* Single-process AIR + integrated assembler pipeline: emit x86-64 ELF object. */
+FILE *cir_compile_airbc(const CirModule *m, const char *entry, const char *path);
+FILE *cir_compile_air_object(CirModule *m, const CirOptions *options,
+                             const char *input_name, const char *path);
+/* Wasm64 module pipeline: emit one binary .wasm module for the translation
+ * unit (freestanding subset; no libc imports). */
+FILE *cir_compile_wasm_module(CirModule *m, const CirOptions *options,
+                             const char *path);
 
 #endif

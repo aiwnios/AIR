@@ -74,6 +74,21 @@ static void test_bitmask_encoder(void) {
   }
 }
 
+static void test_not_shifted_reg(void) {
+  AirValue v[] = {ARG(0), {.op=AIR_BNOT,.type=AIR_I64,.a=0}};
+  AirBlock b = {.start=0, .end=2, .exit=AIR_RET, .result=1};
+  uint8_t pf[] = {0};
+  AirFunction f = {.v=v,.nv=2,.block=&b,.nb=1,.argc=1,.param_f64=pf};
+  AirAllocation a = {0};
+  AirRiscCode code = {.rv=0};
+  uint64_t (*fn)(uint64_t) = emit_exec(&f,&a,&code,NULL);
+  /* ORN with Rn=ZR and explicit width-correct LSL #0 fields. */
+  assert(has_insn_mask(&code,0xffe0ffe0u,0xaa2003e0u));
+  assert(fn(0)==UINT64_MAX && fn(UINT64_MAX)==0);
+  assert(fn(UINT64_C(0x8123456789abcdef))==UINT64_C(0x7edcba9876543210));
+  release_exec((void *)fn,&a,&code);
+}
+
 static void test_and_imm_and_fallback(uint64_t mask, int expect_imm,
                                       const char *dump_path) {
   AirValue v[] = {ARG(0), IMM(mask), BIN(AIR_AND, 0, 1)};
@@ -209,6 +224,7 @@ int main(int argc, char **argv) {
   const char *dir = argc > 1 ? argv[1] : NULL;
   char p1[256], p2[256], p3[256], p4[256];
   test_bitmask_encoder();
+  test_not_shifted_reg();
   if (dir) {
     snprintf(p1, sizeof p1, "%s/and_imm.bin", dir);
     snprintf(p2, sizeof p2, "%s/cmp_imm.bin", dir);

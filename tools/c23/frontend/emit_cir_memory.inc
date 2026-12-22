@@ -1,4 +1,4 @@
-/* Explicit memcpy/memmove/memset/memcmp builtins never depend on libc,
+/* Explicit memcpy/memmove/memset/memcmp/memchr builtins never depend on libc,
    including in freestanding translation units. Dynamic bulk copy/set uses
    exact 8-byte chunks at unaligned AMD64 addresses and then byte tails. */
 #include "memory_builtin.h"
@@ -54,6 +54,25 @@ static CV cmemcompare(CL *c,CV a,CV b,CV n,SrcLoc at){
   CV d=cbinary(c,X_SUB,c->sint,x,y,at);
   cstore(c,c->sint,result,d,at);cjump(c,done,at);cplace(c,done,at);
   return cload(c,c->sint,result,at);
+}
+/* Match memchr's sequential, first-match access semantics. A wide load
+   here could read past a match into a different object or a guard page. */
+static CV cmemsearch(CL *c,CV source,CV needle,CV n,SrcLoc at){
+  CV index=ctmp(c,c->u64,at),result=ctmp(c,c->ptr,at);
+  CV zero=cint(c,c->u64,0,at);
+  cstore(c,c->u64,index,zero,at);
+  cstore(c,c->ptr,result,ccast(c,c->u64,zero,c->ptr,at),at);
+  CB test=cblock(c),body=cblock(c),advance=cblock(c),found=cblock(c),done=cblock(c);
+  cjump(c,test,at);cplace(c,test,at);
+  CV pos=cload(c,c->u64,index,at),remains=cbinary(c,X_LT,c->u64,pos,n,at);
+  cbranch(c,remains,body,done,at);cplace(c,body,at);
+  CV address=cptroff(c,source,pos,at),byte=cload(c,c->u8,address,at);
+  cbranch(c,cequal(c,c->u8,byte,needle,at),found,advance,at);
+  cplace(c,advance,at);
+  CV next=cbinary(c,X_ADD,c->u64,pos,cint(c,c->u64,1,at),at);
+  cstore(c,c->u64,index,next,at);cjump(c,test,at);
+  cplace(c,found,at);cstore(c,c->ptr,result,address,at);cjump(c,done,at);
+  cplace(c,done,at);return cload(c,c->ptr,result,at);
 }
 /* Byte-at-a-time loads stop at the first NUL without reading beyond the
    source object or crossing an inaccessible page after the terminator. */
@@ -122,18 +141,21 @@ static CV cmemory_builtin(CL *c,const Expr *e){
   CV b=cexpr(c,e->b),n=cexpr(c,e->c);
   bool is_void=e->type->kind==TY_VOID, known=p_is_ice(e->c);
   uint64_t size=known?p_const(NULL,e->c):0;
+  if(op==BM_CHR){
+    if(known&&!size)return ccast(c,c->u64,cint(c,c->u64,0,at),c->ptr,at);
+    return cmemsearch(c,a,ccast(c,e->b->type,b,c->u8,at),n,at);
+  }
   if(known&&!size)return op==BM_CMP?cint(c,c->sint,0,at):is_void?0:a;
   if(op==BM_CMP)return cmemcompare(c,a,b,n,at);
-  if((op==BM_COPY||op==BM_COPY_INLINE)&&known&&size<=128){
+  if((op==BM_COPY||op==BM_COPY_INLINE)&&known&&size<=AIR_SMALL_COPY_MAX){
     CirType bytes={.kind=CIR_AGG,.size=(unsigned)size,.align=1};
     ci(c,(CirInst){.op=CIR_COPY,.type=bytes,.a=a,.b=b,.loc=at});
     return is_void?0:a;
   }
-  if((op==BM_SET||op==BM_SET_INLINE)&&known&&size<=128&&p_is_ice(e->b)){
-    uint64_t byte=p_const(NULL,e->b)&255,pattern=byte*UINT64_C(0x0101010101010101);
-    for(uint64_t at_byte=0;at_byte<size;){
-      uint64_t left=size-at_byte;
-      unsigned chunk=left>=8?8:left>=4?4:left>=2?2:1;
+  if((op==BM_SET||op==BM_SET_INLINE)&&known&&size<=AIR_SMALL_FILL_MAX&&p_is_ice(e->b)){
+    uint64_t pattern=air_small_fill_word(p_const(NULL,e->b));
+    for(unsigned at_byte=0;at_byte<size;){
+      unsigned chunk=air_small_fill_scalar_chunk((unsigned)size-at_byte);
       Type *word=fe_integer(chunk*8,true,3);word->align=1;
       CV off=cint(c,c->u64,at_byte,at),value=cint(c,word,pattern,at);
       cmemstore(c,word,a,off,value,at);at_byte+=chunk;

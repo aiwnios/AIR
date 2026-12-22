@@ -789,6 +789,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
     if (gnu)
       return 0;
     if(fe_eq(t,"__builtin_air_llvm_va_arg"))return p->opt->llvm_ir;
+    if(p->opt->posit_types&&fe_posit_repr_builtin(t,NULL))return 1;
     if(fe_eq(t,"__builtin_ia32_movntdq"))return !p->opt->no_sse;
     if(fe_x64_crc32(t.text))return (p->x64_isa&FE_X64_CRC32)!=0;
     unsigned bmi=fe_x64_bmi(t.text);
@@ -1076,27 +1077,27 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       continue;
     }
     check_source_token(p, n);
-    Tok t = n->t;
-    if (p->testing == TEST_IF && fe_eq(t, "defined")) {
+    Tok *tp = &n->t;
+    if (p->testing == TEST_IF && fe_eq(*tp, "defined")) {
       bool paren = rest && fe_eq(rest->t, "(");
       if (paren)
         rest = rest->next;
       if (!rest || rest->t.kind != T_IDENT)
-        fe_error(t.loc, "defined requires an identifier");
+        fe_error(tp->loc, "defined requires an identifier");
       check_source_token(p, rest);
       bool exists = defined(p, rest->t);
       rest = rest->next;
       if (paren) {
         if (!rest || !fe_eq(rest->t, ")"))
-          fe_error(t.loc, "expected ')' after defined");
+          fe_error(tp->loc, "expected ')' after defined");
         rest = rest->next;
       }
-      warn_expansion_to_defined(p, t);
-      put_synth(p, &out, t, T_NUMBER, exists ? "1" : "0");
+      warn_expansion_to_defined(p, *tp);
+      put_synth(p, &out, *tp, T_NUMBER, exists ? "1" : "0");
       n = rest;
       continue;
     }
-    if (p->testing == TEST_EMBED && fe_eq(t, "defined")) {
+    if (p->testing == TEST_EMBED && fe_eq(*tp, "defined")) {
       PToken *arg = rest;
       bool paren = arg && fe_eq(arg->t, "(");
       if (paren)
@@ -1109,10 +1110,23 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
         continue;
       }
     }
-    Macro *m = t.kind == T_IDENT ? lookup(p, t.text) : NULL;
+    Macro *m = tp->kind == T_IDENT ? lookup(p, tp->text) : NULL;
     /* All special identifiers below start with '_'. A user macro of
        the same name still takes precedence, even when hidden. */
-    bool special = !m && t.kind == T_IDENT && t.text[0] == '_';
+    bool special = !m && tp->kind == T_IDENT && tp->text[0] == '_';
+    /* The overwhelmingly common identifier is neither a macro nor a
+       special name. Link it through before copying the 40-byte token. */
+    if (!m && !special) {
+      n->t.pack = p->pack;
+      n->t.x64_isa=p->x64_isa;
+      n->next = NULL;
+      if (out.last) out.last->next = n;
+      else out.first = n;
+      out.last = n;
+      n = rest;
+      continue;
+    }
+    Tok t = *tp;
     if (special && p->prescan_depth && fe_eq(t, "_Pragma") &&
         rest && fe_eq(rest->t, "(")) {
       unsigned level = 0;
@@ -1319,7 +1333,10 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       PToken *next = v->next;
       if (v->t.kind != T_EOF) {
         v->t.expansion_line=el;v->t.expansion_column=ec;
-        v->t.system_header=t.system_header;
+        /* A token keeps its system-header diagnosis status when it comes
+         * from a macro body defined in one, even if the macro is expanded
+         * in ordinary source (as GCC does). */
+        v->t.system_header|=t.system_header;
         v->t.spaced |= space;
         space = false;
         v->hide = combine(p, v->hide, h);
@@ -1721,7 +1738,7 @@ static Val character(Tok t, const ExprCursor *c) {
   const char *q = strchr(t.text, '\'');
   unsigned pfx = (unsigned)(q - t.text);
   bool u8 = pfx == 2, u16 = pfx == 1 && *t.text == 'u',
-       u32 = pfx == 1 && *t.text == 'U', wide = pfx == 1 && *t.text == 'L';
+       wide = pfx == 1 && *t.text == 'L';
   uint32_t max = !pfx || u8 ? UINT8_MAX :
                  (u16 || (wide && c->short_wchar)) ? UINT16_MAX : UINT32_MAX;
   unsigned count = 0, bytes = 0;
@@ -2877,14 +2894,14 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
                                     "__UINT32_TYPE__ unsigned int",
                                     "__INT32_MAX__ 2147483647",
                                     "__UINT32_MAX__ 4294967295U",
-#ifdef __ELF__
+#if defined(__ELF__) || defined(AIR_C23_TARGET_X86_64_LINUX_ELF)
                                     "__ELF__ 1",
 #endif
 
                                     "__WINT_TYPE__ unsigned int",
                                     "__CHAR16_TYPE__ unsigned short",
                                     "__CHAR32_TYPE__ unsigned int",
-#ifdef __linux__
+#if defined(__linux__) || defined(AIR_C23_TARGET_X86_64_LINUX_ELF)
                                     "__linux__ 1",
                                     "__linux 1",
                                     "__unix__ 1",
@@ -2934,45 +2951,262 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     if(options->gnu)from_string(p,"i386 1");
     if(options->assembler_tune_i386)from_string(p,"__tune_i386__ 1");
   }else{
-    static const char *const native_abi[]={
-#ifdef __x86_64__
-                                    "__x86_64__ 1",
-                                    "__amd64__ 1",
-                                    "__x86_64 1",
-                                    "__amd64 1",
-                                    "__GCC_ASM_FLAG_OUTPUTS__ 1",
-                                    "__SEG_FS 1", "__SEG_GS 1",
+    if(options->target==FE_TARGET_AARCH64){
+      /* Cross-target AArch64 Linux LP64 ELF predefines; keep x86-64 and SSE
+         macros absent so target headers select AArch64 paths. */
+      static const char *const aarch64_abi[]={
+        "__aarch64__ 1",
+        "__AARCH64EL__ 1",
+        "__ARM_64BIT_STATE 1",
+        "__ARM_ARCH 8",
+        "__ARM_ARCH_ISA_A64 1",
+        "__ARM_PCS_AAPCS64 1",
+        "__LP64__ 1",
+        "_LP64 1",
+        "__SIZEOF_POINTER__ 8",
+        "__SIZEOF_INT128__ 16",
+        "__SIZEOF_LONG__ 8",
+        "__LONG_WIDTH__ 64",
+        "__LONG_MAX__ 9223372036854775807L",
+        "__INT64_TYPE__ long int",
+        "__UINT64_TYPE__ long unsigned int",
+        "__INT64_MAX__ 9223372036854775807L",
+        "__UINT64_MAX__ 18446744073709551615UL",
+        "__INT_FAST64_TYPE__ __INT64_TYPE__",
+        "__UINT_FAST64_TYPE__ __UINT64_TYPE__",
+        "__INTPTR_MAX__ __INT64_MAX__",
+        "__UINTPTR_MAX__ __UINT64_MAX__",
+        "__PTRDIFF_TYPE__ long int",
+        "__SIZE_TYPE__ long unsigned int",
+        "__INTPTR_TYPE__ long int",
+        "__UINTPTR_TYPE__ long unsigned int",
+        "__INTMAX_TYPE__ long int",
+        "__UINTMAX_TYPE__ long unsigned int",
+        "__SIZE_MAX__ 18446744073709551615UL",
+        "__PTRDIFF_MAX__ 9223372036854775807L",
+        NULL};
+      for(size_t j=0;aarch64_abi[j];j++)from_string(p,aarch64_abi[j]);
+    }else if(options->target==FE_TARGET_RV64){
+      /* Cross-target RV64GC Linux LP64D ELF predefines; keep x86-64, SSE,
+         and AArch64 macros absent so glibc/target headers select RV64 LP64D. */
+      static const char *const rv64_abi[]={
+        "__riscv 1",
+        "__riscv_xlen 64",
+        "__riscv_flen 64",
+        "__riscv_float_abi_double 1",
+        "__riscv_cmodel_medany 1",
+        "__riscv_arch_test 1",
+        "__riscv_i 2001000",
+        "__riscv_m 2000000",
+        "__riscv_mul 1",
+        "__riscv_div 1",
+        "__riscv_muldiv 1",
+        "__riscv_a 2001000",
+        "__riscv_atomic 1",
+        "__riscv_f 2002000",
+        "__riscv_fdiv 1",
+        "__riscv_fsqrt 1",
+        "__riscv_d 2002000",
+        "__riscv_c 2000000",
+        "__riscv_compressed 1",
+        "__LP64__ 1",
+        "_LP64 1",
+        "__SIZEOF_POINTER__ 8",
+        "__SIZEOF_INT128__ 16",
+        "__SIZEOF_LONG__ 8",
+        "__LONG_WIDTH__ 64",
+        "__LONG_MAX__ 9223372036854775807L",
+        "__INT64_TYPE__ long int",
+        "__UINT64_TYPE__ long unsigned int",
+        "__INT64_MAX__ 9223372036854775807L",
+        "__UINT64_MAX__ 18446744073709551615UL",
+        "__INT_FAST64_TYPE__ __INT64_TYPE__",
+        "__UINT_FAST64_TYPE__ __UINT64_TYPE__",
+        "__INTPTR_MAX__ __INT64_MAX__",
+        "__UINTPTR_MAX__ __UINT64_MAX__",
+        "__PTRDIFF_TYPE__ long int",
+        "__SIZE_TYPE__ long unsigned int",
+        "__INTPTR_TYPE__ long int",
+        "__UINTPTR_TYPE__ long unsigned int",
+        "__INTMAX_TYPE__ long int",
+        "__UINTMAX_TYPE__ long unsigned int",
+        "__SIZE_MAX__ 18446744073709551615UL",
+        "__PTRDIFF_MAX__ 9223372036854775807L",
+        NULL};
+      for(size_t j=0;rv64_abi[j];j++)from_string(p,rv64_abi[j]);
+    }else if(options->target==FE_TARGET_S390X){
+      /* Linux s390x ELF is big-endian LP64. */
+      static const char *const s390x_abi[]={
+        "__s390x__ 1",
+        "__s390__ 1",
+        "__BIG_ENDIAN__ 1",
+        "__BYTE_ORDER__ 4321",
+        "__LP64__ 1",
+        "_LP64 1",
+        "__SIZEOF_POINTER__ 8",
+        "__SIZEOF_INT128__ 16",
+        "__SIZEOF_LONG__ 8",
+        "__LONG_WIDTH__ 64",
+        "__LONG_MAX__ 9223372036854775807L",
+        "__INT64_TYPE__ long int",
+        "__UINT64_TYPE__ long unsigned int",
+        "__INT64_MAX__ 9223372036854775807L",
+        "__UINT64_MAX__ 18446744073709551615UL",
+        "__PTRDIFF_TYPE__ long int",
+        "__SIZE_TYPE__ long unsigned int",
+        "__INTPTR_TYPE__ long int",
+        "__UINTPTR_TYPE__ long unsigned int",
+        "__INTMAX_TYPE__ long int",
+        "__UINTMAX_TYPE__ long unsigned int",
+        "__SIZE_MAX__ 18446744073709551615UL",
+        "__PTRDIFF_MAX__ 9223372036854775807L",
+        NULL};
+      for(size_t j=0;s390x_abi[j];j++)from_string(p,s390x_abi[j]);
+    }else if(options->target==FE_TARGET_E2K){
+      /* Elbrus E2K Linux is little-endian LP64 with native windowed ABI. */
+      static const char *const e2k_abi[]={
+        "__e2k__ 1",
+        "__elbrus__ 1",
+        "__LITTLE_ENDIAN__ 1",
+        "__BYTE_ORDER__ 1234",
+        "__LP64__ 1",
+        "_LP64 1",
+        "__SIZEOF_POINTER__ 8",
+        "__SIZEOF_LONG__ 8",
+        "__LONG_WIDTH__ 64",
+        "__LONG_MAX__ 9223372036854775807L",
+        "__INT64_TYPE__ long int",
+        "__UINT64_TYPE__ long unsigned int",
+        "__INT64_MAX__ 9223372036854775807L",
+        "__UINT64_MAX__ 18446744073709551615UL",
+        "__PTRDIFF_TYPE__ long int",
+        "__SIZE_TYPE__ long unsigned int",
+        "__INTPTR_TYPE__ long int",
+        "__UINTPTR_TYPE__ long unsigned int",
+        "__INTMAX_TYPE__ long int",
+        "__UINTMAX_TYPE__ long unsigned int",
+        "__SIZE_MAX__ 18446744073709551615UL",
+        "__PTRDIFF_MAX__ 9223372036854775807L",
+        NULL};
+      for(size_t j=0;e2k_abi[j];j++)from_string(p,e2k_abi[j]);
+    }else if(options->target==FE_TARGET_AIRBC){
+      /* Portable 64-bit AIR bytecode target. */
+      static const char *const airbc_abi[]={
+        "__AIRBC__ 1",
+        "__LP64__ 1",
+        "_LP64 1",
+        "__SIZEOF_POINTER__ 8",
+        "__SIZEOF_LONG__ 8",
+        "__LONG_WIDTH__ 64",
+        "__LONG_MAX__ 9223372036854775807L",
+        "__INT64_TYPE__ long int",
+        "__UINT64_TYPE__ long unsigned int",
+        "__INT64_MAX__ 9223372036854775807L",
+        "__UINT64_MAX__ 18446744073709551615UL",
+        "__PTRDIFF_TYPE__ long int",
+        "__SIZE_TYPE__ long unsigned int",
+        "__INTPTR_TYPE__ long int",
+        "__UINTPTR_TYPE__ long unsigned int",
+        "__INTMAX_TYPE__ long int",
+        "__UINTMAX_TYPE__ long unsigned int",
+        "__SIZE_MAX__ 18446744073709551615UL",
+        "__PTRDIFF_MAX__ 9223372036854775807L",
+        NULL};
+      for(size_t j=0;airbc_abi[j];j++)from_string(p,airbc_abi[j]);
+    }else if(options->target==FE_TARGET_WASM32){
+      /* WASI WebAssembly 32-bit ILP32 target. */
+      static const char *const wasm32_abi[]={
+        "__wasm__ 1",
+        "__wasm32__ 1",
+        "__wasi__ 1",
+        "__LITTLE_ENDIAN__ 1",
+        "__BYTE_ORDER__ 1234",
+        "__ILP32__ 1",
+        "_ILP32 1",
+        "__SIZEOF_POINTER__ 4",
+        "__SIZEOF_LONG__ 4",
+        "__LONG_WIDTH__ 32",
+        "__LONG_MAX__ 2147483647L",
+        "__SIZE_MAX__ 4294967295U",
+        "__INT64_TYPE__ long long int",
+        "__UINT64_TYPE__ long long unsigned int",
+        "__PTRDIFF_TYPE__ int",
+        "__SIZE_TYPE__ unsigned int",
+        "__INTPTR_TYPE__ int",
+        "__UINTPTR_TYPE__ unsigned int",
+        "__INTMAX_TYPE__ long long int",
+        "__UINTMAX_TYPE__ long long unsigned int",
+        NULL};
+      for(size_t j=0;wasm32_abi[j];j++)from_string(p,wasm32_abi[j]);
+    }else if(options->target==FE_TARGET_WASM64){
+      /* WASI WebAssembly 64-bit LP64 target (Memory64). */
+      static const char *const wasm64_abi[]={
+        "__wasm__ 1",
+        "__wasm64__ 1",
+        "__wasi__ 1",
+        "__LITTLE_ENDIAN__ 1",
+        "__BYTE_ORDER__ 1234",
+        "__LP64__ 1",
+        "_LP64 1",
+        "__SIZEOF_POINTER__ 8",
+        "__SIZEOF_LONG__ 8",
+        "__LONG_WIDTH__ 64",
+        "__LONG_MAX__ 9223372036854775807L",
+        "__INT64_TYPE__ long int",
+        "__UINT64_TYPE__ long unsigned int",
+        "__INT64_MAX__ 9223372036854775807L",
+        "__UINT64_MAX__ 18446744073709551615UL",
+        "__PTRDIFF_TYPE__ long int",
+        "__SIZE_TYPE__ long unsigned int",
+        "__INTPTR_TYPE__ long int",
+        "__UINTPTR_TYPE__ long unsigned int",
+        "__INTMAX_TYPE__ long int",
+        "__UINTMAX_TYPE__ long unsigned int",
+        "__SIZE_MAX__ 18446744073709551615UL",
+        "__PTRDIFF_MAX__ 9223372036854775807L",
+        NULL};
+      for(size_t j=0;wasm64_abi[j];j++)from_string(p,wasm64_abi[j]);
+    }else{
+      static const char *const native_abi[]={
+#if defined(__x86_64__) || defined(AIR_C23_TARGET_X86_64_LINUX_ELF)
+                                      "__x86_64__ 1",
+                                      "__amd64__ 1",
+                                      "__x86_64 1",
+                                      "__amd64 1",
+                                      "__GCC_ASM_FLAG_OUTPUTS__ 1",
+                                      "__SEG_FS 1", "__SEG_GS 1",
 #elif defined(__aarch64__)
-                                    "__aarch64__ 1",
+                                      "__aarch64__ 1",
 #endif
-#if defined(__LP64__)
-                                    "__LP64__ 1",
-                                    "_LP64 1",
-                                    "__SIZEOF_POINTER__ 8",
-                                    "__SIZEOF_INT128__ 16",
-                                    "__SIZEOF_LONG__ 8",
-                                    "__LONG_WIDTH__ 64",
-                                    "__LONG_MAX__ 9223372036854775807L",
-                                    "__INT64_TYPE__ long int",
-                                    "__UINT64_TYPE__ long unsigned int",
-                                    "__INT64_MAX__ 9223372036854775807L",
-                                    "__UINT64_MAX__ 18446744073709551615UL",
-                                    "__INT_FAST64_TYPE__ __INT64_TYPE__",
-                                    "__UINT_FAST64_TYPE__ __UINT64_TYPE__",
-                                    "__INTPTR_MAX__ __INT64_MAX__",
-                                    "__UINTPTR_MAX__ __UINT64_MAX__",
-                                    "__PTRDIFF_TYPE__ long int",
-                                    "__SIZE_TYPE__ long unsigned int",
-                                    "__INTPTR_TYPE__ long int",
-                                    "__UINTPTR_TYPE__ long unsigned int",
-                                    "__INTMAX_TYPE__ long int",
-                                    "__UINTMAX_TYPE__ long unsigned int",
-                                    "__SIZE_MAX__ 18446744073709551615UL",
-                                    "__PTRDIFF_MAX__ 9223372036854775807L",
+#if defined(__LP64__) || defined(AIR_C23_TARGET_X86_64_LINUX_ELF)
+                                      "__LP64__ 1",
+                                      "_LP64 1",
+                                      "__SIZEOF_POINTER__ 8",
+                                      "__SIZEOF_INT128__ 16",
+                                      "__SIZEOF_LONG__ 8",
+                                      "__LONG_WIDTH__ 64",
+                                      "__LONG_MAX__ 9223372036854775807L",
+                                      "__INT64_TYPE__ long int",
+                                      "__UINT64_TYPE__ long unsigned int",
+                                      "__INT64_MAX__ 9223372036854775807L",
+                                      "__UINT64_MAX__ 18446744073709551615UL",
+                                      "__INT_FAST64_TYPE__ __INT64_TYPE__",
+                                      "__UINT_FAST64_TYPE__ __UINT64_TYPE__",
+                                      "__INTPTR_MAX__ __INT64_MAX__",
+                                      "__UINTPTR_MAX__ __UINT64_MAX__",
+                                      "__PTRDIFF_TYPE__ long int",
+                                      "__SIZE_TYPE__ long unsigned int",
+                                      "__INTPTR_TYPE__ long int",
+                                      "__UINTPTR_TYPE__ long unsigned int",
+                                      "__INTMAX_TYPE__ long int",
+                                      "__UINTMAX_TYPE__ long unsigned int",
+                                      "__SIZE_MAX__ 18446744073709551615UL",
+                                      "__PTRDIFF_MAX__ 9223372036854775807L",
 #endif
-      NULL};
-    for(size_t j=0;native_abi[j];j++)from_string(p,native_abi[j]);
-#if defined(__x86_64__) && defined(__LP64__)
+        NULL};
+      for(size_t j=0;native_abi[j];j++)from_string(p,native_abi[j]);
+    }
+#if (defined(__x86_64__) && defined(__LP64__)) || defined(AIR_C23_TARGET_X86_64_LINUX_ELF)
     /* GCC-compatible x86-64 LP64 stdint implementation types. */
     static const char *const native_int_subtypes[]={
       "__INT8_MAX__ 127",
@@ -3049,8 +3283,8 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     snprintf(buf, sizeof buf, "__GNUC_PATCHLEVEL__ %u", gnuc_patch);
     from_string(p, buf);
   }
-#ifdef __x86_64__
-  if (!options->no_sse&&!options->assembler_i386) {
+#if defined(__x86_64__) || defined(AIR_C23_TARGET_X86_64_LINUX_ELF)
+  if (!options->no_sse&&!options->assembler_i386&&options->target==FE_TARGET_X86_64) {
     from_string(p, "__SSE__ 1");
     from_string(p, "__SSE2__ 1");
   }
@@ -3062,6 +3296,13 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     from_string(p, "__WCHAR_MIN__ 0");
     from_string(p, "__WCHAR_UNSIGNED__ 1");
     from_string(p, "__SIZEOF_WCHAR_T__ 2");
+  } else if (options->target == FE_TARGET_AARCH64) {
+    from_string(p, "__WCHAR_TYPE__ unsigned int");
+    from_string(p, "__WCHAR_WIDTH__ 32");
+    from_string(p, "__WCHAR_MAX__ 4294967295U");
+    from_string(p, "__WCHAR_MIN__ 0U");
+    from_string(p, "__WCHAR_UNSIGNED__ 1");
+    from_string(p, "__SIZEOF_WCHAR_T__ 4");
   } else {
     from_string(p, "__WCHAR_TYPE__ int");
     from_string(p, "__WCHAR_WIDTH__ 32");

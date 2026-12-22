@@ -58,6 +58,8 @@ AIR_OPCODE(AIR_BITOP, bitop)  /* a = addr, b = signed bit offset; aux = (op << 1
 AIR_OPCODE(AIR_MEMCPY_SMALL, memcpy_small)  /* a = dst, b = src, imm = size (1..128) */
 AIR_OPCODE(AIR_MEMSET_SMALL, memset_small)  /* a = dst, aux = byte (0..255), imm = size (1..128) */
 AIR_OPCODE(AIR_MEMCMP_SMALL, memcmp_small)  /* a = lhs, b = rhs, imm = size (1..128) -> 0/1 */
+AIR_OPCODE(AIR_MEMCHR, memchr)  /* a = addr, b = needle, c = count -> first match addr or 0 */
+AIR_OPCODE(AIR_STRLEN, strlen)  /* a = addr -> bytes before the first NUL */
 AIR_OPCODE(AIR_BOUNDS_CHECK, bounds_check)  /* a = addr, aux = width */
 /* Calls & inline raw asm */
 AIR_OPCODE(AIR_CALL, call)  /* aux = call_id, a = callee (if !is_short) */
@@ -108,3 +110,6 @@ AIR_OPCODE(AIR_X64_BSR64, x64_bsr64)
 AIR_OPCODE(AIR_X64_TZCNT, x64_tzcnt)
 /* x86 BMI1/BMI2, a=data, b=control/mask, aux=operation:width. */
 AIR_OPCODE(AIR_X64_BMI, x64_bmi)
+/* x86 spin-loop hint with compiler memory ordering, no hardware fence,
+ * operands, result, or architectural register clobber. */
+AIR_OPCODE(AIR_X64_PAUSE, x64_pause)

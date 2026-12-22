@@ -24,53 +24,26 @@ static const char *raw_frame_symbol(Fn *s,unsigned serial,unsigned j,int64_t dis
   s->frame_asm_refs=r;
   return r->symbol;
 }
-/* GCC native x86-64 uses only the first three words of its five-word
-   buffer: saved RBP, receiver PC, and exact RSP. A GCC longjmp does not
-   pass an integer result in a register; the receiver itself supplies 1.
-   These private, fixed encodings are not user asm and have zero placement
-   dependence. RAW_ASM plus the pin fence all memory/scheduling effects. */
+/* Typed native fragments retain the opaque raw-asm scheduling barrier.
+   Only the AIR target emits the instructions. */
+static void native_fragment(Fn *s,AirX64Fragment fragment){
+  AirFunction *f=&s->f;unsigned idx=f->nasms++;
+  f->asms=more(f->asms,&f->asmcap,idx+1,sizeof *f->asms);
+  f->asms[idx]=(AirRawAsm){.x64_fragment=fragment};
+  put(s,AIR_RAW_ASM,AIR_U64,0,0,(int)idx,0);
+}
 static unsigned lower_gnu_jump(Fn *s,const CirInst *i,unsigned buffer){
   CirType ptr=s->values[i->a].type;
   if(ptr.kind!=CIR_PTR||ptr.bits!=64||ptr.size!=8)
     fe_error(i->loc,"CIR: GNU non-local jump requires a native pointer");
   if(s->code_model==CIR_ABSOLUTE_KERNEL||s->f.x64_realign_rsp)
     fe_error(i->loc,"GNU non-local jumps require standard native x86-64 ELF stack layout");
-  static const uint8_t capture[]={
-    0x49,0x89,0x2b,                /* mov %rbp,(%r11) */
-    0x48,0x8d,0x05,13,0,0,0,       /* lea receiver(%rip),%rax */
-    0x49,0x89,0x43,8,              /* mov %rax,8(%r11) */
-    0x49,0x89,0x63,16,             /* mov %rsp,16(%r11) */
-    0x45,0x31,0xdb,                /* xor %r11d,%r11d: initial 0 */
-    0xeb,10,                      /* jmp join */
-    0xf3,0x0f,0x1e,0xfa,           /* receiver: endbr64 (legacy NOP) */
-    0x41,0xbb,1,0,0,0              /* mov $1,%r11d: second return */
-  };                              /* join: common result */
-  static const uint8_t transfer[]={
-    0x4d,0x8b,0x53,8,             /* mov 8(%r11),%r10 */
-    0x49,0x8b,0x03,               /* mov (%r11),%rax */
-    0x49,0x8b,0x63,16,            /* mov 16(%r11),%rsp */
-    0x48,0x89,0xc5,               /* mov %rax,%rbp */
-    0x41,0xff,0xe2                /* jmp *%r10 */
-  };
   AirFunction *f=&s->f;bool save=i->op==CIR_GNU_SETJMP;
   bool pin=false;
   for(int n=0;n<f->npins;n++)pin|=f->pin_regs[n]==11;
   if(!pin)f->pin_regs[f->npins++]=11;
   put(s,AIR_PIN_SET,AIR_U64,buffer,0,11,0);
-  unsigned idx=f->nasms++;
-  f->asms=more(f->asms,&f->asmcap,idx+1,sizeof *f->asms);
-  bool unwind=!save&&f->x64_cfi;
-  f->asms[idx]=(AirRawAsm){.bytes=save?capture:transfer,
-    .len=save?sizeof capture:sizeof transfer,.reloc_start=idx,.nrelocs=unwind};
-  s->raw_text=more(s->raw_text,&s->raw_cap,idx+1,sizeof *s->raw_text);
-  if(unwind){
-    /* Stop an async unwind in the final transition after RBP ceases to
-       describe this frame. The receiving PC has its own correct FDE state. */
-    s->raw_text[idx]="\tmovq 8(%r11),%r10\n\tmovq (%r11),%rax\n\tmovq 16(%r11),%rsp\n"
-      "\tmovq %rax,%rbp\n\t.cfi_remember_state\n\t.cfi_undefined 16\n"
-      "\tjmp *%r10\n\t.cfi_restore_state";
-  }
-  put(s,AIR_RAW_ASM,AIR_U64,0,0,(int)idx,0);
+  native_fragment(s,save?AIR_X64_FRAGMENT_GNU_SETJMP:AIR_X64_FRAGMENT_GNU_LONGJMP);
   return save?put(s,AIR_PIN_GET,AIR_U64,0,0,11,0):0;
 }
 static unsigned lower_asm(Fn *s,const CirInst *i) {

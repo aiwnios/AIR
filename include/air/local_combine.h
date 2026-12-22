@@ -2,6 +2,8 @@
  * GCC's match.pd. No CFG queries, extra allocation, or fixpoint sweep. */
 #pragma once
 
+#include "rule_stats.h"
+
 typedef struct {
   int *user;
   unsigned start, end;
@@ -113,6 +115,27 @@ static AirLocalBits air_local_bits(const AirFunction *f, const AirValue *v) {
   return air_local_bits_depth(f,v,4);
 }
 
+/* Saturating upper bound for a nonnegative signed-32 candidate. Use
+ * only full-width modular ADD/MUL whose two recursively bounded operands
+ * cannot overflow even unsigned 64-bit arithmetic. Any unknown, negative,
+ * wrapped or too-large result returns the sentinel; no source UB assumption. */
+static uint64_t air_local_s32_ceiling(const AirFunction *f, const AirValue *v,
+                                     unsigned depth) {
+  const uint64_t limit = UINT64_C(1) << 31;
+  if (air_int_width(v->type) != 64) return limit;
+  uint64_t ceiling;
+  if (depth && (v->op == AIR_ADD || v->op == AIR_MUL)) {
+    uint64_t a = air_local_s32_ceiling(f, &f->v[v->a], depth - 1);
+    if (a == limit) return limit;
+    uint64_t b = air_local_s32_ceiling(f, &f->v[v->b], depth - 1);
+    if (b == limit) return limit;
+    ceiling = v->op == AIR_ADD ? a + b : a * b;
+  } else {
+    ceiling = ~air_local_bits_depth(f, v, 2).zero;
+  }
+  return ceiling < limit ? ceiling : limit;
+}
+
 /* A same-width integer load followed by a sign/zero extension can
  * perform that extension at the load. Never change the access size or
  * position (a wider read can touch a different page). For an unsigned
@@ -132,6 +155,10 @@ static inline unsigned air_local_extend(AirFunction *f, const AirBlock *b,
     uint64_t need=ext->op==AIR_ZEXT?(UINT64_MAX<<(width*8))
                                    :(UINT64_MAX<<(width*8-1));
     if ((bits.zero&need)==need) return ext->a;
+    if (ext->op == AIR_SEXT && width == 4 &&
+        (v->op == AIR_ADD || v->op == AIR_MUL) &&
+        air_local_s32_ceiling(f, v, 4) < (UINT64_C(1) << 31))
+      return ext->a;
     if (ext->op==AIR_SEXT && v->op==AIR_SAR && f->v[v->b].op==AIR_IMM &&
         (f->v[v->b].imm&63u)>=64u-width*8u)
       return ext->a;
@@ -176,6 +203,21 @@ static int air_local_cc_family(int cc) {
   return cc<=AIR_CC_NE?0:cc<=AIR_CC_SGE?1:2;
 }
 
+/* Swapping the operands of a comparison swaps its ordered predicate. */
+static inline AirCc air_local_cc_swapped(AirCc cc) {
+  switch (cc) {
+  case AIR_CC_SLT: return AIR_CC_SGT;
+  case AIR_CC_SGT: return AIR_CC_SLT;
+  case AIR_CC_SLE: return AIR_CC_SGE;
+  case AIR_CC_SGE: return AIR_CC_SLE;
+  case AIR_CC_ULT: return AIR_CC_UGT;
+  case AIR_CC_UGT: return AIR_CC_ULT;
+  case AIR_CC_ULE: return AIR_CC_UGE;
+  case AIR_CC_UGE: return AIR_CC_ULE;
+  default: return cc;
+  }
+}
+
 static int air_local_cc_mask(int cc) {
   static const unsigned masks[]={2,5,1,3,4,6,1,3,4,6};
   return (int)masks[cc];
@@ -186,19 +228,31 @@ static inline int air_local_candidate(AirOp op, AirOp lhs, AirOp rhs) {
    * producers cannot match and must not become out-of-range shifts. */
 #define OPBIT(x) (UINT64_C(1) << AIR_##x)
 #define BITS (OPBIT(ZEXT)|OPBIT(LOAD)|OPBIT(AND)|OPBIT(OR)|OPBIT(ICMP)|OPBIT(FCMP)|OPBIT(ZERO))
+/* Producers whose known bits can prove a general 0/1 value. */
+#define ZERO_ONE (OPBIT(ICMP)|OPBIT(FCMP)|OPBIT(ZERO)|OPBIT(AND)|OPBIT(OR)|\
+                  OPBIT(XOR)|OPBIT(BNOT)|OPBIT(ZEXT)|OPBIT(SHR)|OPBIT(SHL)|\
+                  OPBIT(SELECT)|OPBIT(IMM))
   static const uint64_t shape[AIR_OP_COUNT]={
-    [AIR_ADD]=OPBIT(ADD)|OPBIT(SUB),
-    [AIR_SUB]=OPBIT(ADD)|OPBIT(SUB),
-    [AIR_AND]=BITS, [AIR_OR]=BITS, [AIR_XOR]=OPBIT(XOR)|OPBIT(ICMP),
-    [AIR_ICMP]=BITS|OPBIT(SUB)|OPBIT(ADD)|OPBIT(XOR),
-    [AIR_SHL]=OPBIT(SHL), [AIR_SHR]=OPBIT(SHR), [AIR_SAR]=OPBIT(SAR)
+    [AIR_ADD]=OPBIT(ADD)|OPBIT(SUB)|OPBIT(SELECT),
+    [AIR_SUB]=OPBIT(ADD)|OPBIT(SUB)|ZERO_ONE,
+    [AIR_MUL]=ZERO_ONE,
+    [AIR_AND]=BITS|OPBIT(SHR)|OPBIT(BNOT)|OPBIT(XOR)|OPBIT(SELECT),
+    [AIR_OR]=BITS|OPBIT(BNOT)|OPBIT(XOR)|OPBIT(SELECT),
+    [AIR_XOR]=OPBIT(XOR)|ZERO_ONE,
+    [AIR_ICMP]=BITS|OPBIT(SUB)|OPBIT(ADD)|OPBIT(XOR)|OPBIT(IMM)|OPBIT(SELECT),
+    [AIR_UDIV]=OPBIT(SELECT)|OPBIT(IMM),
+    [AIR_UMOD]=OPBIT(IMM), [AIR_SMOD]=OPBIT(IMM), [AIR_UMULHI]=OPBIT(IMM),
+    [AIR_SHL]=OPBIT(SHL)|OPBIT(SHR)|OPBIT(AND), [AIR_SHR]=OPBIT(SHR), [AIR_SAR]=OPBIT(SAR)
   };
-  _Static_assert(AIR_SAR<64 && AIR_LOAD<64 && AIR_SELECT<64,
+  _Static_assert(AIR_SAR<64 && AIR_LOAD<64 && AIR_SELECT<64 && AIR_UMOD<64 &&
+                 AIR_SMOD<64 && AIR_UMULHI<64,
                  "extend local combine producer opcode mask");
+#undef ZERO_ONE
 #undef BITS
 #undef OPBIT
   unsigned a=(unsigned)lhs, b=(unsigned)rhs;
-  return ((a<64 ? shape[op]>>a : 0)|(b<64 ? shape[op]>>b : 0))&1u;
+  return (((a<64 ? shape[op]>>a : 0)|(b<64 ? shape[op]>>b : 0))&1u) ||
+         (op==AIR_XOR && lhs==AIR_AND && rhs==AIR_AND);
 }
 
 /* Recover min/max from operands, not a symbol name. Only compare-and-
@@ -244,6 +298,222 @@ static inline unsigned air_local_fold_bounds(const AirFunction *f, unsigned i) {
                     : (outer.max ? AIR_CC_UGE : AIR_CC_ULE);
   return air_fold_icmp(opposite, f->v[outer.literal].imm,
                       f->v[inner.literal].imm) ? outer.literal : i;
+}
+
+/* Recover a genuine ordered min/max select: SELECT(ICMP(p, x, y), arms) where
+ * the arms are exactly x and y in either order and p is an ordering predicate.
+ * Unlike the pair rules this does inspect the selector, so callers that need a
+ * real min/max (not just an arm-swapped pair) use it. */
+typedef struct {
+  unsigned x, y;
+  int max, family;
+} AirLocalMinMax;
+
+static inline int air_local_minmax(const AirFunction *f, const AirValue *v,
+                                   AirLocalMinMax *out) {
+  if (v->op != AIR_SELECT || !air_int_width(v->type)) return 0;
+  const AirValue *p = &f->v[v->a];
+  if (p->op != AIR_ICMP || p->aux < AIR_CC_SLT || p->aux > AIR_CC_UGE)
+    return 0;
+  int direct = p->a == v->b && p->b == v->c;
+  if (!direct && (p->a != v->c || p->b != v->b)) return 0;
+  if (f->v[v->b].type != v->type || f->v[v->c].type != v->type) return 0;
+  int family = air_local_cc_family(p->aux);
+  if (!family) return 0;
+  int less = p->aux == AIR_CC_SLT || p->aux == AIR_CC_SLE ||
+             p->aux == AIR_CC_ULT || p->aux == AIR_CC_ULE;
+  *out = (AirLocalMinMax){p->a, p->b, less == direct ? 0 : 1, family};
+  return 1;
+}
+
+/* Min/max pair algebra: select(c, x, y) OP select(c, y, x) = x OP y for a
+ * commutative OP, whatever c computes. The generated fragments only check the
+ * shared condition and the exact arm swap; this wrapper commits the edit and
+ * keeps both operands' uses. */
+static inline int air_local_minmax_pair(AirFunction *f, AirLocalUses *uses,
+                                        unsigned i) {  if (!air_can_schedule(f)) return 0;
+  unsigned outer = i;
+  unsigned x = UINT32_MAX, y = UINT32_MAX;
+  (void)x;
+  (void)y;
+  switch (f->v[i].op) {
+  case AIR_ADD: {
+#define AIR_INTEGER_MINMAX_PAIR_ADD
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_PAIR_ADD
+    break;
+  }
+  case AIR_AND: {
+#define AIR_INTEGER_MINMAX_PAIR_AND
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_PAIR_AND
+    break;
+  }
+  case AIR_OR: {
+#define AIR_INTEGER_MINMAX_PAIR_OR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_PAIR_OR
+    break;
+  }
+  case AIR_XOR: {
+#define AIR_INTEGER_MINMAX_PAIR_XOR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_PAIR_XOR
+    break;
+  }
+  case AIR_MUL: {
+#define AIR_INTEGER_MINMAX_PAIR_MUL
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_PAIR_MUL
+    break;
+  }
+  case AIR_ICMP: {
+    if (f->v[i].aux == AIR_CC_EQ) {
+#define AIR_INTEGER_MINMAX_PAIR_EQ
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_PAIR_EQ
+    } else if (f->v[i].aux == AIR_CC_NE) {
+#define AIR_INTEGER_MINMAX_PAIR_NE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_PAIR_NE
+    }
+    break;
+  }
+  default: return 0;
+  }
+  if (x == UINT32_MAX || y == UINT32_MAX) return 0;
+  AirValue *v = &f->v[i];
+  v->a = x;
+  v->b = y;
+  air_local_new_use(uses, x);
+  air_local_new_use(uses, y);
+  return 1;
+}
+
+/* ABS/sign-bit comparison form: select(c, x, -x) == 0 is x == 0 (and the NE
+ * form is x != 0) for every selector c. Only the selected operand changes. */
+static inline int air_local_select_neg_zero(AirFunction *f, AirLocalUses *uses,
+                                            unsigned i) {
+  if (!air_can_schedule(f) || f->v[i].op != AIR_ICMP) return 0;
+  unsigned outer = i;
+  unsigned value = UINT32_MAX;
+  (void)value;
+#define AIR_INTEGER_SELECT_NEG_ZERO
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SELECT_NEG_ZERO
+  if (value == UINT32_MAX) return 0;
+  AirValue *v = &f->v[i];
+  unsigned other = f->v[v->a].op == AIR_SELECT ? v->b : v->a;
+  v->a = value;
+  v->b = other;
+  air_local_new_use(uses, value);
+  return 1;
+}
+
+/* Nested min/max absorption: return the surviving value id, or UINT32_MAX. */
+static inline unsigned air_local_minmax_absorb(const AirFunction *f, unsigned i) {
+  unsigned outer = i;
+  unsigned kept = UINT32_MAX;
+  (void)outer;
+  (void)kept;
+#define AIR_INTEGER_MINMAX_ABSORB
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_ABSORB
+  return kept;
+}
+
+/* Dominant bound of two same-direction literal bounds: survivor or UINT32_MAX. */
+static inline unsigned air_local_minmax_bound(const AirFunction *f, unsigned i) {
+  unsigned outer = i;
+  unsigned survivor = UINT32_MAX;
+  (void)outer;
+  (void)survivor;
+#define AIR_INTEGER_MINMAX_BOUND_DOMINANCE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_BOUND_DOMINANCE
+  return survivor;
+}
+
+/* Normalize an ordered compare of a genuine min/max pair. */
+static inline int air_local_minmax_order(AirFunction *f, AirLocalUses *uses,
+                                         unsigned i) {
+  unsigned outer = i;
+  AirCc normalized = AIR_CC_EQ;
+  unsigned first = UINT32_MAX, second = UINT32_MAX;
+  (void)outer; (void)normalized; (void)first; (void)second;
+#define AIR_INTEGER_MINMAX_ORDER_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_ORDER_COMPARE
+  if (first == UINT32_MAX || second == UINT32_MAX) return 0;
+  AirValue *v = &f->v[i];
+  v->aux = normalized;
+  v->a = first;
+  v->b = second;
+  air_local_new_use(uses, first);
+  air_local_new_use(uses, second);
+  return 1;
+}
+
+/* select(c,x,-x) + select(c,-x,x) is zero; return whether it was committed. */
+static inline int air_local_minmax_neg_sum(AirFunction *f, unsigned i) {
+  unsigned outer = i;
+  int cancelled = 0;
+  (void)outer;
+  (void)cancelled;
+#define AIR_INTEGER_MINMAX_NEG_SUM
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MINMAX_NEG_SUM
+  if (!cancelled) return 0;
+  air_local_imm(&f->v[i], 0);
+  return 1;
 }
 
 /* Interpret an inclusive integer comparison as x >= bound or x <= bound,
@@ -296,10 +566,1214 @@ static inline int air_local_fold_interval(AirFunction *f, const AirBlock *blk,
   return 1;
 }
 
+static inline int air_local_xor_literal_compare(unsigned width, AirCc cc,
+                                                uint64_t key, uint64_t literal,
+                                                uint64_t *adjusted) {
+  (void)width; (void)cc; (void)key; (void)literal; (void)adjusted;
+#define AIR_INTEGER_XOR_LITERAL_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_XOR_LITERAL_COMPARE
+  return 0;
+}
+
+/* -x CMP C is x CMP -C for equality; ordering needs no-wrap arithmetic. */
+static inline int air_local_negate_literal_compare(unsigned width, AirCc cc,
+                                                    uint64_t literal,
+                                                    uint64_t *adjusted) {
+  (void)width; (void)cc; (void)literal; (void)adjusted;
+#define AIR_INTEGER_NEGATE_LITERAL_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_NEGATE_LITERAL_COMPARE
+  return 0;
+}
+
+/* ~x CMP 0 is x CMP all-ones at the same width. */
+static inline int air_local_not_zero_compare(unsigned width, AirCc cc,
+                                             uint64_t zero, uint64_t *all_bits) {
+  (void)width; (void)cc; (void)zero; (void)all_bits;
+#define AIR_INTEGER_NOT_ZERO_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_NOT_ZERO_COMPARE
+  return 0;
+}
+
+/* A 0/1 producer compared EQ with one is the producer itself. */
+static inline int air_local_boolean_one_predicate(unsigned width, AirCc cc,
+                                                   uint64_t literal) {
+  (void)width; (void)cc; (void)literal;
+#define AIR_INTEGER_BOOLEAN_ONE_EQUALITY
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_BOOLEAN_ONE_EQUALITY
+  return 0;
+}
+
+/* select c, 0, 1 is the logical not of c. */
+static inline int air_local_select_zero_one(unsigned width, uint64_t yes,
+                                             uint64_t no) {
+  (void)width; (void)yes; (void)no;
+#define AIR_INTEGER_SELECT_ZERO_ONE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SELECT_ZERO_ONE
+  return 0;
+}
+
+/* select c, 1, 0 is the 0/1 predicate c != 0. */
+static inline int air_local_select_one_zero(unsigned width, uint64_t yes,
+                                             uint64_t no, AirCc *normalized) {
+  (void)width; (void)yes; (void)no; (void)normalized;
+#define AIR_INTEGER_SELECT_ONE_ZERO
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SELECT_ONE_ZERO
+  return 0;
+}
+
+/* A 0/1 word XOR 1 is its logical complement. */
+static inline int air_local_boolean_xor_mask(unsigned width, uint64_t mask) {
+  (void)width; (void)mask;
+#define AIR_INTEGER_BOOLEAN_XOR_ONE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_BOOLEAN_XOR_ONE
+  return 0;
+}
+
+/* x & 1 is 0/1, so its NE-zero comparison is the masked value. */
+static inline int air_local_mask_one_nonzero_predicate(unsigned width, AirCc cc,
+                                                        uint64_t mask) {
+  (void)width; (void)cc; (void)mask;
+#define AIR_INTEGER_MASK_ONE_NONZERO_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MASK_ONE_NONZERO_COMPARE
+  return 0;
+}
+
+/* Known bits prove a word is 0/1; the capture is its value id. */
+static inline unsigned air_local_truth_valued(const AirFunction *f, unsigned value) {
+  unsigned truth=UINT32_MAX;
+  (void)truth;
+#define AIR_INTEGER_TRUTH_VALUED
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_TRUTH_VALUED
+  return truth;
+}
+
+/* One value is a logical inverse of a proven 0/1 truth. */
+static inline int air_local_logical_inverse_pair(const AirFunction *f, unsigned truth,
+                                                 unsigned inverse) {
+  (void)truth; (void)inverse;
+#define AIR_INTEGER_LOGICAL_INVERSE_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_LOGICAL_INVERSE_PAIR
+  return 0;
+}
+
+/* AND of a truth and its inverse annihilates; OR and XOR fill. The pair may
+ * be in either operand order, so both orientations are tried. */
+static inline int air_local_logical_inverse(AirFunction *f, unsigned i) {
+  AirValue *v=&f->v[i];
+  AirOp outer=v->op;
+  unsigned lhs=v->a, rhs=v->b;
+  for (unsigned order=0; order<2; ++order) {
+    unsigned truth=air_local_truth_valued(f, order?rhs:lhs);
+    if (truth==UINT32_MAX) continue;
+    if (!air_local_logical_inverse_pair(f, truth, order?lhs:rhs)) continue;
+    air_local_imm(v, outer==AIR_AND?0:1);
+    v->b=0; v->aux=0;
+    return 1;
+  }
+  return 0;
+}
+
+/* General 0/1 value class: known bits leave at most bit zero set. Kept as a
+ * separate proof and kind from truth_value, which serves the logical-inverse
+ * family above. */
+static inline unsigned air_local_zero_one_valued(const AirFunction *f, unsigned value) {
+  unsigned zero_one=UINT32_MAX;
+  (void)zero_one;
+#define AIR_INTEGER_ZERO_ONE_VALUED
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ZERO_ONE_VALUED
+  return zero_one;
+}
+
+/* A 0/1 value compared EQ with one (or NE with zero) is the value. */
+static inline int air_local_zero_one_is_one(AirCc cc, uint64_t literal) {
+  (void)cc; (void)literal;
+#define AIR_INTEGER_ZERO_ONE_IS_ONE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ZERO_ONE_IS_ONE
+  return 0;
+}
+
+/* A 0/1 value compared EQ with zero (or NE with one) is its negation. */
+static inline int air_local_zero_one_is_not_one(AirCc cc, uint64_t literal) {
+  (void)cc; (void)literal;
+#define AIR_INTEGER_ZERO_ONE_IS_NOT_ONE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ZERO_ONE_IS_NOT_ONE
+  return 0;
+}
+
+/* The product of two 0/1 values is their AND. */
+static inline void air_local_zero_one_multiply(AirFunction *f, unsigned i) {
+  AirValue *v=&f->v[i];
+  if (!air_int_width(v->type)) return;
+  unsigned left=air_local_zero_one_valued(f, v->a);
+  if (left==UINT32_MAX || f->v[left].type!=v->type) return;
+  unsigned right=air_local_zero_one_valued(f, v->b);
+  if (right==UINT32_MAX || f->v[right].type!=v->type) return;
+  v->op=AIR_AND; v->a=left; v->b=right; v->aux=0;
+}
+
+/* select z, 1, 0 is z when z is already 0/1. */
+static inline int air_local_select_zero_one_class(unsigned width, uint64_t yes,
+                                                   uint64_t no) {
+  (void)width; (void)yes; (void)no;
+#define AIR_INTEGER_SELECT_ZERO_ONE_CLASS
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SELECT_ZERO_ONE_CLASS
+  return 0;
+}
+
+/* z + 1 is 1 or 2, so comparing it with those literals decides z. */
+static inline int air_local_add_one_compare_keep(unsigned width, AirCc cc,
+                                                 uint64_t literal) {
+  (void)width; (void)cc; (void)literal;
+#define AIR_INTEGER_ADD_ONE_COMPARE_KEEP
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ADD_ONE_COMPARE_KEEP
+  return 0;
+}
+
+static inline int air_local_add_one_compare_negate(unsigned width, AirCc cc,
+                                                   uint64_t literal) {
+  (void)width; (void)cc; (void)literal;
+#define AIR_INTEGER_ADD_ONE_COMPARE_NEGATE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ADD_ONE_COMPARE_NEGATE
+  return 0;
+}
+
+/* 1 - z is !z for a 0/1 z; only the exact left literal one is admitted. */
+static inline int air_local_one_minus_zero_one(unsigned width, uint64_t one) {
+  (void)width; (void)one;
+#define AIR_INTEGER_ONE_MINUS_ZERO_ONE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ONE_MINUS_ZERO_ONE
+  return 0;
+}
+
+/* A 0/1 value OR-ed with one is one. */
+static inline int air_local_zero_one_or_one_mask(unsigned width, uint64_t mask) {
+  (void)width; (void)mask;
+#define AIR_INTEGER_ZERO_ONE_OR_ONE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ZERO_ONE_OR_ONE
+  return 0;
+}
+
+/* z1 + z2 - z1*z2 (or z1*z2 already canonicalized to z1 & z2) is z1 | z2
+ * for 0/1 values. Only the outer SUB changes; the inner views stay live. */
+static inline int air_local_zero_one_or_sum(AirFunction *f, AirLocalUses *uses,
+                                            unsigned i) {
+  AirValue *v=&f->v[i];
+  if (v->op!=AIR_SUB || !air_int_width(v->type)) return 0;
+  AirValue *add=&f->v[v->a], *product=&f->v[v->b];
+  if (add->op!=AIR_ADD || (product->op!=AIR_MUL && product->op!=AIR_AND) ||
+      add->type!=v->type || product->type!=v->type) return 0;
+  unsigned x, y;
+  if (add->a==product->a && add->b==product->b) { x=add->a; y=add->b; }
+  else if (add->a==product->b && add->b==product->a) { x=add->a; y=add->b; }
+  else return 0;
+  unsigned left=air_local_zero_one_valued(f, x);
+  if (left==UINT32_MAX) return 0;
+  unsigned right=air_local_zero_one_valued(f, y);
+  if (right==UINT32_MAX || f->v[x].type!=v->type || f->v[y].type!=v->type) return 0;
+  v->op=AIR_OR; v->a=x; v->b=y; v->aux=0;
+  air_local_new_use(uses,x); air_local_new_use(uses,y);
+  return 1;
+}
+
+/* 1 - z is !z for a 0/1 z. Only the exact left literal one is admitted:
+ * 0 - z is negation, which is all ones for z=1, not zero. */
+static inline int air_local_one_minus_zero_one_rule(AirFunction *f, unsigned i) {
+  AirValue *v=&f->v[i];
+  if (v->op!=AIR_SUB || !air_int_width(v->type)) return 0;
+  AirValue *lhs=&f->v[v->a], *rhs=&f->v[v->b];
+  if (lhs->op!=AIR_IMM || rhs->type!=v->type) return 0;
+  unsigned z=air_local_zero_one_valued(f, v->b);
+  if (z==UINT32_MAX) return 0;
+  if (!air_local_one_minus_zero_one(air_int_width(v->type), lhs->imm)) return 0;
+  v->op=AIR_ZERO; v->a=z; v->b=0; v->aux=0;
+  return 1;
+}
+
+typedef struct {
+  unsigned input, filter;
+  uint64_t mask, expected;
+} AirLocalMaskEq;
+
+static inline int air_local_mask_eq(const AirFunction *f, unsigned cmp,
+                                    AirLocalMaskEq *out) {
+  const AirValue *test=&f->v[cmp];
+  if (test->op!=AIR_ICMP || test->aux!=AIR_CC_EQ) return 0;
+  unsigned filter=test->a, literal=test->b;
+  if (f->v[filter].op==AIR_IMM) { unsigned tmp=filter; filter=literal; literal=tmp; }
+  const AirValue *bits=&f->v[filter], *expect=&f->v[literal];
+  if (bits->op!=AIR_AND || expect->op!=AIR_IMM || expect->type!=bits->type)
+    return 0;
+  unsigned input=bits->a, mask=bits->b;
+  if (f->v[input].op==AIR_IMM) { unsigned tmp=input; input=mask; mask=tmp; }
+  const AirValue *m=&f->v[mask], *x=&f->v[input];
+  if (m->op!=AIR_IMM || x->op==AIR_IMM || m->type!=bits->type || x->type!=bits->type)
+    return 0;
+  *out=(AirLocalMaskEq){input,filter,m->imm,expect->imm};
+  return 1;
+}
+
+static inline int air_local_merge_mask_equalities(unsigned width, uint64_t lm,
+                                                  uint64_t lv, uint64_t rm,
+                                                  uint64_t rv, uint64_t *mask,
+                                                  uint64_t *expected) {
+  (void)width; (void)lm; (void)lv; (void)rm; (void)rv; (void)mask; (void)expected;
+#define AIR_INTEGER_MERGE_MASK_EQUALITIES
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_MERGE_MASK_EQUALITIES
+  return 0;
+}
+
+static inline int air_local_fold_mask_equalities(AirFunction *f, const AirBlock *blk,
+                                                 AirLocalUses *uses, unsigned i) {
+  AirValue *v=&f->v[i];
+  unsigned first=v->a, second=v->b;
+  if (first>second) { unsigned tmp=first; first=second; second=tmp; }
+  if (first==second || first<blk->start || f->v[first].type!=v->type ||
+      f->v[second].type!=v->type) return 0;
+  AirLocalMaskEq a,b;
+  uint64_t mask,expected;
+  if (!air_local_mask_eq(f,first,&a) || !air_local_mask_eq(f,second,&b) ||
+      a.input!=b.input || a.filter<blk->start || b.filter<blk->start ||
+      !air_local_merge_mask_equalities(air_int_width(f->v[a.input].type),
+                                       a.mask,a.expected,b.mask,b.expected,
+                                       &mask,&expected) ||
+      !air_local_only_user(uses,f,blk,first,i) ||
+      !air_local_only_user(uses,f,blk,second,i) ||
+      !air_local_only_user(uses,f,blk,a.filter,first) ||
+      !air_local_only_user(uses,f,blk,b.filter,second))
+    return 0;
+
+  /* The first filter precedes both comparisons, and the original source
+   * precedes that filter. Reuse three now-dead pure definitions; do not
+   * touch the source or any other, possibly observable, evaluation. */
+  AirType type=f->v[a.input].type;
+  air_local_imm(&f->v[a.filter],mask);
+  f->v[a.filter].a=f->v[a.filter].b=0;
+  air_local_imm(&f->v[first],expected);
+  f->v[first].type=type;
+  f->v[first].a=f->v[first].b=f->v[first].aux=0;
+  f->v[second].op=AIR_AND;
+  f->v[second].type=type;
+  f->v[second].a=a.input;
+  f->v[second].b=a.filter;
+  f->v[second].aux=0;
+  v->op=AIR_ICMP; v->aux=AIR_CC_EQ; v->a=second; v->b=first;
+  air_local_new_use(uses,a.input);
+  air_local_new_use(uses,a.filter);
+  air_local_new_use(uses,first);
+  air_local_new_use(uses,second);
+  return 1;
+}
+
+static inline int air_local_or_covers_word(unsigned width, uint64_t keep,
+                                           uint64_t forced) {
+  (void)width; (void)keep; (void)forced;
+#define AIR_INTEGER_OR_COVERED_MASK
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_OR_COVERED_MASK
+  return 0;
+}
+
+static inline int air_local_fold_covered_mask(AirFunction *f, const AirBlock *blk,
+                                              AirLocalUses *uses, unsigned i) {
+  AirValue *v=&f->v[i];
+  unsigned filter=v->a, outer=v->b;
+  if (f->v[filter].op==AIR_IMM) { unsigned tmp=filter; filter=outer; outer=tmp; }
+  const AirValue *bits=&f->v[filter], *force=&f->v[outer];
+  if (filter<blk->start || bits->op!=AIR_AND || force->op!=AIR_IMM ||
+      bits->type!=v->type || force->type!=v->type) return 0;
+  unsigned input=bits->a, mask=bits->b;
+  if (f->v[input].op==AIR_IMM) { unsigned tmp=input; input=mask; mask=tmp; }
+  const AirValue *keep=&f->v[mask], *x=&f->v[input];
+  if (keep->op!=AIR_IMM || x->op==AIR_IMM || keep->type!=v->type || x->type!=v->type ||
+      !air_local_or_covers_word(air_int_width(v->type),keep->imm,force->imm) ||
+      !air_local_only_user(uses,f,blk,filter,i))
+    return 0;
+
+  /* Drop only a pure, dead intermediate; OR still consumes the original
+   * input and literal. This does not materialize a new constant. */
+  v->a=input; v->b=outer;
+  air_local_new_use(uses,input);
+  return 1;
+}
+
+static inline int air_local_compact_mask_union(unsigned width, uint64_t lhs_mask,
+                                                uint64_t rhs_mask, uint64_t *combined) {
+  (void)width; (void)lhs_mask; (void)rhs_mask; (void)combined;
+#define AIR_INTEGER_COMMON_MASK_UNION
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_COMMON_MASK_UNION
+  return 0;
+}
+
+static inline int air_local_compact_mask_xor(unsigned width, uint64_t lhs_mask,
+                                             uint64_t rhs_mask, uint64_t *combined) {
+  (void)width; (void)lhs_mask; (void)rhs_mask; (void)combined;
+#define AIR_INTEGER_COMMON_MASK_XOR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_COMMON_MASK_XOR
+  return 0;
+}
+
+static inline int air_local_fold_common_word_masks(AirFunction *f, const AirBlock *blk,
+                                                   AirLocalUses *uses, unsigned i) {
+  AirValue *v=&f->v[i], *l=&f->v[v->a], *r=&f->v[v->b];
+  if (v->a<blk->start || v->b<blk->start || l->type!=v->type || r->type!=v->type ||
+      !air_can_schedule(f)) return 0;
+  unsigned x=l->a, y=r->a, lm=l->b, rm=r->b;
+  if (f->v[x].op==AIR_IMM) { unsigned t=x; x=lm; lm=t; }
+  if (f->v[y].op==AIR_IMM) { unsigned t=y; y=rm; rm=t; }
+  if (x!=y || f->v[x].type!=v->type || f->v[lm].type!=v->type || f->v[rm].type!=v->type ||
+      f->v[lm].op!=AIR_IMM || f->v[rm].op!=AIR_IMM) return 0;
+  unsigned width=air_int_width(v->type);
+  uint64_t combined, lm_value=f->v[lm].imm, rm_value=f->v[rm].imm;
+  int admitted=v->op==AIR_OR ? air_local_compact_mask_union(width,lm_value,rm_value,&combined)
+                            : air_local_compact_mask_xor(width,lm_value,rm_value,&combined);
+  if (!admitted || !air_local_only_user(uses,f,blk,v->a,i) || !air_local_only_user(uses,f,blk,v->b,i))
+    return 0;
+
+  /* Do not change the original source or a shared mask. The discarded
+   * AND provides a same-block definition for the compact constant. */
+  unsigned slot=v->a>v->b?v->a:v->b;
+  AirValue *constant=&f->v[slot];
+  air_local_imm(constant,combined);
+  constant->a=constant->b=0;
+  v->op=AIR_AND;
+  v->a=x;
+  v->b=slot;
+  air_local_new_use(uses,x);
+  return 1;
+}
+
+static inline int air_local_selected_power_shifts(unsigned width, uint64_t yes,
+                                                   uint64_t no, unsigned *yes_count,
+                                                   unsigned *no_count) {
+  (void)width; (void)yes; (void)no; (void)yes_count; (void)no_count;
+#define AIR_INTEGER_SELECTED_POWER_SHIFTS
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SELECTED_POWER_SHIFTS
+  return 0;
+}
+
+static inline void air_local_fold_selected_udiv(AirFunction *f, const AirBlock *blk,
+                                                AirLocalUses *uses, unsigned i) {
+  AirValue *v=&f->v[i], *sel=&f->v[v->b];
+  if (!air_can_schedule(f) || v->aux || !air_int_width(v->type) ||
+      air_int_signed(v->type) ||
+      f->v[v->a].type!=v->type || v->b<blk->start || sel->op!=AIR_SELECT ||
+      sel->type!=v->type || sel->b<blk->start || sel->c<blk->start ||
+      sel->b==sel->c || !air_int_width(f->v[sel->a].type)) return;
+  AirValue *yes=&f->v[sel->b], *no=&f->v[sel->c];
+  unsigned y,n;
+  if (yes->op!=AIR_IMM || no->op!=AIR_IMM || yes->type!=v->type || no->type!=v->type ||
+      !air_local_selected_power_shifts(air_int_width(v->type),yes->imm,no->imm,&y,&n) ||
+      !air_local_only_user(uses,f,blk,v->b,i) ||
+      !air_local_only_user(uses,f,blk,sel->b,v->b) ||
+      !air_local_only_user(uses,f,blk,sel->c,v->b)) return;
+  /* Retain the selector and dividend edges without moving or copying
+   * either evaluation, and replace only exclusively-owned literals. */
+  yes->imm=y; no->imm=n; v->op=AIR_SHR;
+}
+
+static inline int air_local_one_hot_predicate(unsigned width, AirCc cc, uint64_t mask,
+                                              uint64_t literal, AirCc *normalized) {
+  (void)width; (void)cc; (void)mask; (void)literal; (void)normalized;
+#define AIR_INTEGER_ONE_HOT_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ONE_HOT_COMPARE
+  return 0;
+}
+
+static inline int air_local_fold_one_hot_compare(AirFunction *f, const AirBlock *blk,
+                                                AirLocalUses *uses, unsigned i) {
+  AirValue *v=&f->v[i], *rhs=&f->v[v->b];
+  const AirValue *masked=&f->v[v->a];
+  if (!air_can_schedule(f) || masked->op!=AIR_AND || rhs->op!=AIR_IMM ||
+      masked->type!=rhs->type) return 0;
+  const AirValue *x=&f->v[masked->a], *mask=&f->v[masked->b];
+  if (x->op==AIR_IMM) { const AirValue *t=x; x=mask; mask=t; }
+  AirCc normalized;
+  if (mask->op!=AIR_IMM || mask->type!=masked->type || x->type!=masked->type ||
+      !air_local_one_hot_predicate(air_int_width(masked->type), (AirCc)v->aux,
+                                   mask->imm, rhs->imm, &normalized))
+    return 0;
+  /* Retain the already-evaluated masked word. EQ-zero is unary; NE-zero
+   * can reuse only a dead local literal, not a shared mask or constant. */
+  if (normalized==AIR_CC_EQ) {
+    v->op=AIR_ZERO;
+    v->b=0; v->aux=0;
+  } else {
+    if (v->b<blk->start || !air_local_only_user(uses,f,blk,v->b,i)) return 0;
+    rhs->imm=0;
+    v->aux=normalized;
+  }
+  return 1;
+}
+
+static inline int air_local_compact_shifted_mask(unsigned width, AirCc cc,
+                                                 uint64_t count, uint64_t mask,
+                                                 uint64_t literal, uint64_t *shifted_mask,
+                                                 uint64_t *shifted_literal) {
+  (void)width; (void)cc; (void)count; (void)mask; (void)literal;
+  (void)shifted_mask; (void)shifted_literal;
+#define AIR_INTEGER_LOGICAL_SHIFT_MASK_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_LOGICAL_SHIFT_MASK_COMPARE
+  return 0;
+}
+
+static inline int air_local_fold_shifted_mask_compare(AirFunction *f, const AirBlock *blk,
+                                                      AirLocalUses *uses, unsigned i) {
+  AirValue *v=&f->v[i], *bits=&f->v[v->a], *rhs=&f->v[v->b];
+  if (!air_can_schedule(f) || bits->op!=AIR_AND || rhs->op!=AIR_IMM ||
+      bits->type!=rhs->type || v->a<blk->start) return 0;
+  unsigned shift=bits->a, mask=bits->b;
+  if (f->v[shift].op==AIR_IMM) { unsigned t=shift; shift=mask; mask=t; }
+  AirValue *sh=&f->v[shift];
+  const AirValue *m=&f->v[mask];
+  if (sh->op!=AIR_SHR || sh->aux || shift<blk->start ||
+      m->op!=AIR_IMM || m->type!=bits->type || sh->type!=bits->type) return 0;
+  unsigned input=sh->a;
+  const AirValue *x=&f->v[input], *n=&f->v[sh->b];
+  uint64_t shifted_mask, shifted_literal;
+  if (x->type!=bits->type || n->type!=bits->type || n->op!=AIR_IMM ||
+      !air_local_compact_shifted_mask(air_int_width(bits->type), (AirCc)v->aux,
+                                      n->imm,m->imm,rhs->imm,&shifted_mask,&shifted_literal) ||
+      !air_local_only_user(uses,f,blk,shift,v->a) ||
+      !air_local_only_user(uses,f,blk,v->a,i))
+    return 0;
+  int share=shifted_literal==shifted_mask;
+  if (!share && shifted_literal!=rhs->imm &&
+      (v->b<blk->start || !air_local_only_user(uses,f,blk,v->b,i)))
+    return 0;
+
+  /* The old shift is dead and its source already precedes it. Recycle
+   * its definition as the new mask; the predicate and its users stay. */
+  air_local_imm(sh,shifted_mask);
+  sh->a=sh->b=0;
+  bits->a=input; bits->b=shift;
+  if (share) {
+    v->b=shift;
+    air_local_new_use(uses,shift);
+  } else if (shifted_literal!=rhs->imm) {
+    rhs->imm=shifted_literal;
+  }
+  air_local_new_use(uses,input);
+  return 1;
+}
+
+static inline int air_local_compact_truth_shifted_mask(unsigned width, uint64_t count,
+                                                        uint64_t mask,
+                                                        uint64_t *shifted_mask) {
+  (void)width; (void)count; (void)mask; (void)shifted_mask;
+#define AIR_INTEGER_TRUTH_SHIFT_MASK
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_TRUTH_SHIFT_MASK
+  return 0;
+}
+
+static inline int air_local_fold_truth_shift_mask(AirFunction *f, const AirBlock *blk,
+                                                  AirLocalUses *uses, unsigned i) {
+  AirValue *v=&f->v[i];
+  /* Only a branch sees this AND, and it sees only zero versus nonzero. */
+  if (blk->exit!=AIR_JNZ || blk->result!=i || !air_can_schedule(f)) return 0;
+  unsigned shift=v->a, constant=v->b;
+  if (f->v[shift].op==AIR_IMM) { unsigned t=shift; shift=constant; constant=t; }
+  AirValue *sh=&f->v[shift];
+  const AirValue *m=&f->v[constant];
+  if (shift<blk->start || sh->op!=AIR_SHR || sh->aux || sh->type!=v->type ||
+      m->op!=AIR_IMM || m->type!=v->type) return 0;
+  unsigned input=sh->a;
+  const AirValue *x=&f->v[input], *n=&f->v[sh->b];
+  uint64_t shifted_mask;
+  if (x->type!=v->type || n->type!=v->type || n->op!=AIR_IMM ||
+      !air_local_compact_truth_shifted_mask(air_int_width(v->type), n->imm, m->imm,
+                                            &shifted_mask) ||
+      !air_local_only_user(uses,f,blk,shift,i) ||
+      !air_local_only_user(uses,f,blk,i,blk->end)) return 0;
+
+  /* Recycle only the dead shift's definition as the moved mask. The source
+   * and any effect of producing it stay; the branch condition stays nonzero
+   * exactly when the old masked shift was. */
+  air_local_imm(sh,shifted_mask);
+  sh->a=sh->b=0;
+  v->a=input; v->b=shift;
+  air_local_new_use(uses,input);
+  return 1;
+}
+
+/* complement_pair: one operand is the other's complement. The generated
+ * structural fragment proves the pair and decides the fold; the wrapper only
+ * materializes the constant. */
+static inline int air_local_complement_value(const AirFunction *f, unsigned outer,
+                                             uint64_t *folded) {
+  unsigned edit=0;
+  (void)edit;
+#define AIR_INTEGER_COMPLEMENT_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_COMPLEMENT_PAIR
+  if (!edit) return 0;
+  unsigned word_width=air_int_width(f->v[outer].type);
+  *folded=edit==1?0:(word_width==64?UINT64_MAX:(UINT64_C(1)<<word_width)-1);
+  return 1;
+}
+
+/* (x|y) ^ (x&y) = x^y. Both masked views must be dead so the edit does not
+ * strand an observable use; the generated structural fragment proves the
+ * common operand pair, the wrapper keeps the deadness guard and the edit. */
+static inline int air_local_union_intersection(AirFunction *f, const AirBlock *blk,
+                                               AirLocalUses *uses, unsigned outer) {
+  AirValue *v=&f->v[outer];
+  unsigned pair_a=UINT32_MAX, pair_b=UINT32_MAX;
+  (void)pair_a; (void)pair_b;
+#define AIR_INTEGER_UNION_INTERSECTION_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_UNION_INTERSECTION_PAIR
+  if (pair_a == UINT32_MAX) return 0;
+  if (!air_local_only_user(uses,f,blk,v->a,outer) ||
+      !air_local_only_user(uses,f,blk,v->b,outer)) return 0;
+  if (pair_a == pair_b) air_local_imm(v,0);
+  else { v->op=AIR_XOR; v->a=pair_a; v->b=pair_b; v->aux=0; }
+  air_local_new_use(uses,pair_a); air_local_new_use(uses,pair_b);
+  return 1;
+}
+
+/* xor_rhs_pair: (x ^ y) ^ y = x. The generated structural fragment proves the
+ * pair and returns the surviving value id; the wrapper owns the edit and the
+ * inner XOR keeps every other user. */
+static inline unsigned air_local_nested_xor(const AirFunction *f, unsigned outer) {
+  unsigned source=UINT32_MAX;
+  (void)source;
+#define AIR_INTEGER_XOR_RHS_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_XOR_RHS_PAIR
+  return source;
+}
+
+/* Absorption: the inner view already contains the surviving operand. The
+ * generated structural fragment proves it and returns the survivor id; only
+ * the outer result is replaced, so the inner value keeps its exact value. */
+static inline unsigned air_local_absorbed(const AirFunction *f, unsigned outer) {
+  unsigned survivor=UINT32_MAX;
+  (void)survivor;
+#define AIR_INTEGER_CONTAINS_OPERAND
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_CONTAINS_OPERAND
+  return survivor;
+}
+
+/* Proof primitives for the structural lattice fragments, which read AIR
+ * value operands but never edit. Shared operand pairs must be binary bitwise
+ * values of one integer type; a complement is BNOT(x) or x XOR the width
+ * mask. */
+static inline int air_local_shared_pair(const AirFunction *f, unsigned p,
+                                        unsigned q, unsigned *x, unsigned *y) {
+  const AirValue *a=&f->v[p], *b=&f->v[q];
+  if (a->type!=b->type || !air_int_width(a->type)) return 0;
+  if (a->a==b->a && a->b==b->b) { *x=a->a; *y=a->b; }
+  else if (a->a==b->b && a->b==b->a) { *x=a->a; *y=a->b; }
+  else return 0;
+  return f->v[*x].type==a->type && f->v[*y].type==a->type;
+}
+
+static inline int air_local_is_complement(const AirFunction *f, unsigned id,
+                                          unsigned other, uint64_t all) {
+  const AirValue *v=&f->v[id];
+  if (v->type!=f->v[other].type) return 0;
+  if (v->op==AIR_BNOT) return v->a==other;
+  if (v->op!=AIR_XOR) return 0;
+  unsigned constant;
+  if (v->a==other) constant=v->b;
+  else if (v->b==other) constant=v->a;
+  else return 0;
+  const AirValue *c=&f->v[constant];
+  return c->type==v->type && c->op==AIR_IMM && (c->imm&all)==all;
+}
+
+/* (x ^ y) | x -> x | y: the outer OR takes the XOR's other operand. */
+static inline unsigned air_local_or_xor(AirFunction *f, AirLocalUses *uses,
+                                        unsigned outer) {
+  unsigned other=UINT32_MAX;
+  unsigned shared=f->v[outer].a;
+  if (f->v[shared].op==AIR_XOR) shared=f->v[outer].b;
+  (void)other;
+#define AIR_INTEGER_OR_XOR_PAIR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_OR_XOR_PAIR
+  if (other==UINT32_MAX) return UINT32_MAX;
+  AirValue *v=&f->v[outer];
+  v->a=shared; v->b=other;
+  air_local_new_use(uses,shared); air_local_new_use(uses,other);
+  return outer;
+}
+
+/* (x | y) & ~(x ^ y) -> x & y. */
+static inline unsigned air_local_and_not_xor(AirFunction *f, AirLocalUses *uses,
+                                             unsigned outer) {
+  unsigned first=UINT32_MAX, second=UINT32_MAX;
+  (void)first; (void)second;
+#define AIR_INTEGER_AND_NOT_XOR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_AND_NOT_XOR
+  if (first==UINT32_MAX) return UINT32_MAX;
+  AirValue *v=&f->v[outer];
+  v->op=AIR_AND; v->a=first; v->b=second;
+  air_local_new_use(uses,first); air_local_new_use(uses,second);
+  return outer;
+}
+
+/* (x | y) | (x & y) -> x | y and (x | y) | (x ^ y) -> x | y. */
+static inline unsigned air_local_or_decomposed(AirFunction *f, AirLocalUses *uses,
+                                               unsigned outer) {
+  unsigned kept=UINT32_MAX;
+  (void)kept;
+#define AIR_INTEGER_OR_DECOMPOSED
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_OR_DECOMPOSED
+  (void)f; (void)uses; (void)outer;
+  return kept;
+}
+
+/* (x ^ y) ^ (x | y) -> x & y. */
+static inline unsigned air_local_xor_xor_or(AirFunction *f, AirLocalUses *uses,
+                                            unsigned outer) {
+  unsigned first=UINT32_MAX, second=UINT32_MAX;
+  (void)first; (void)second;
+#define AIR_INTEGER_XOR_XOR_OR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_XOR_XOR_OR
+  if (first==UINT32_MAX) return UINT32_MAX;
+  AirValue *v=&f->v[outer];
+  v->op=AIR_AND; v->a=first; v->b=second;
+  air_local_new_use(uses,first); air_local_new_use(uses,second);
+  return outer;
+}
+
+/* (x & y) | (x ^ y) -> x | y. */
+static inline unsigned air_local_or_and_xor(AirFunction *f, AirLocalUses *uses,
+                                            unsigned outer) {
+  unsigned first=UINT32_MAX, second=UINT32_MAX;
+  (void)first; (void)second;
+#define AIR_INTEGER_OR_AND_XOR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_OR_AND_XOR
+  if (first==UINT32_MAX) return UINT32_MAX;
+  AirValue *v=&f->v[outer];
+  v->op=AIR_OR; v->a=first; v->b=second;
+  air_local_new_use(uses,first); air_local_new_use(uses,second);
+  return outer;
+}
+
+/* (x & y) ^ (x ^ y) -> x | y. */
+static inline unsigned air_local_xor_and_xor(AirFunction *f, AirLocalUses *uses,
+                                             unsigned outer) {
+  unsigned first=UINT32_MAX, second=UINT32_MAX;
+  (void)first; (void)second;
+#define AIR_INTEGER_XOR_AND_XOR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_XOR_AND_XOR
+  if (first==UINT32_MAX) return UINT32_MAX;
+  AirValue *v=&f->v[outer];
+  v->op=AIR_OR; v->a=first; v->b=second;
+  air_local_new_use(uses,first); air_local_new_use(uses,second);
+  return outer;
+}
+
+/* (a & ~b) | (a ^ b) -> a ^ b: the XOR operand is already the result. */
+static inline unsigned air_local_or_and_not_xor(const AirFunction *f, unsigned outer) {
+  unsigned kept=UINT32_MAX;
+  (void)kept;
+#define AIR_INTEGER_OR_AND_NOT_XOR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_OR_AND_NOT_XOR
+  return kept;
+}
+
+/* ((x >> c) & m) << c -> x & (m << c). The mask immediate slot is reused
+ * only when no other value observes it or the AND it feeds. */
+static inline unsigned air_local_bitfield_extract(AirFunction *f, const AirBlock *blk,
+                                                  AirLocalUses *uses, unsigned outer) {
+  unsigned source=UINT32_MAX, slot=UINT32_MAX;
+  uint64_t new_mask=0;
+  (void)source; (void)slot; (void)new_mask;
+#define AIR_INTEGER_BITFIELD_EXTRACT
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_BITFIELD_EXTRACT
+  if (source==UINT32_MAX) return UINT32_MAX;
+  unsigned masked=f->v[outer].a;
+  if (f->v[masked].op!=AIR_AND) masked=f->v[outer].b;
+  if (!air_local_only_user(uses,f,blk,slot,masked) ||
+      !air_local_only_user(uses,f,blk,masked,outer))
+    return UINT32_MAX;
+  air_local_imm(&f->v[slot],new_mask);
+  AirValue *v=&f->v[outer];
+  v->op=AIR_AND; v->a=source; v->b=slot;
+  air_local_new_use(uses,source);
+  return outer;
+}
+
+/* Generated scalar proofs consumed by the block-local pass. Each wrapper
+ * defines exactly one section macro, so rewrite_expr.inc stays the single
+ * implementation and the section is no longer compiled out. */
+static inline int air_local_double_neg(unsigned width) {
+  (void)width;
+#define AIR_INTEGER_DOUBLE_NEG
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_DOUBLE_NEG
+  return 0;
+}
+
+static inline int air_local_double_not(unsigned width) {
+  (void)width;
+#define AIR_INTEGER_DOUBLE_NOT
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_DOUBLE_NOT
+  return 0;
+}
+
+static inline int air_local_redundant_zext(unsigned width, unsigned inner_bytes,
+                                           unsigned outer_bytes) {
+  (void)width; (void)inner_bytes; (void)outer_bytes;
+#define AIR_INTEGER_REDUNDANT_ZEXT
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_REDUNDANT_ZEXT
+  return 0;
+}
+
+static inline int air_local_redundant_sext(unsigned width, unsigned inner_bytes,
+                                           unsigned outer_bytes) {
+  (void)width; (void)inner_bytes; (void)outer_bytes;
+#define AIR_INTEGER_REDUNDANT_SEXT
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_REDUNDANT_SEXT
+  return 0;
+}
+
+static inline int air_local_combine_shl(unsigned width, unsigned first,
+                                        unsigned second, unsigned *total) {
+  (void)width; (void)first; (void)second; (void)total;
+#define AIR_INTEGER_COMBINE_SHL
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_COMBINE_SHL
+  return 0;
+}
+
+static inline int air_local_combine_shr(unsigned width, unsigned first,
+                                        unsigned second, unsigned *total) {
+  (void)width; (void)first; (void)second; (void)total;
+#define AIR_INTEGER_COMBINE_SHR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_COMBINE_SHR
+  return 0;
+}
+
+static inline int air_local_combine_sar(unsigned width, unsigned first,
+                                        unsigned second, unsigned *total) {
+  (void)width; (void)first; (void)second; (void)total;
+#define AIR_INTEGER_COMBINE_SAR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_COMBINE_SAR
+  return 0;
+}
+
+static inline int air_local_udiv_pow2(unsigned width, uint64_t divisor,
+                                      unsigned *count) {
+  (void)width; (void)divisor; (void)count;
+#define AIR_INTEGER_UDIV_POW2
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_UDIV_POW2
+  return 0;
+}
+
+static inline int air_local_umod_pow2(unsigned width, uint64_t divisor,
+                                      uint64_t *mask) {
+  (void)width; (void)divisor; (void)mask;
+#define AIR_INTEGER_UMOD_POW2
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_UMOD_POW2
+  return 0;
+}
+
+static inline int air_local_self_compare(unsigned width, AirCc cc, unsigned lhs,
+                                         unsigned rhs, uint64_t *result) {
+  (void)width; (void)cc; (void)lhs; (void)rhs; (void)result;
+#define AIR_INTEGER_SELF_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SELF_COMPARE
+  return 0;
+}
+
+static inline int air_local_bit_select(unsigned width, uint64_t mask) {
+  (void)width; (void)mask;
+#define AIR_INTEGER_BIT_SELECT_MASK
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_BIT_SELECT_MASK
+  return 0;
+}
+
+static inline int air_local_demorgan_and(unsigned width) {
+  (void)width;
+#define AIR_INTEGER_DEMORGAN_AND
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_DEMORGAN_AND
+  return 0;
+}
+
+static inline int air_local_demorgan_or(unsigned width) {
+  (void)width;
+#define AIR_INTEGER_DEMORGAN_OR
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_DEMORGAN_OR
+  return 0;
+}
+
+static inline int air_local_sign_bit_zero_predicate(unsigned width, AirCc cc,
+                                                    uint64_t mask, uint64_t literal,
+                                                    AirCc *normalized) {
+  (void)width; (void)cc; (void)mask; (void)literal; (void)normalized;
+#define AIR_INTEGER_SIGN_BIT_ZERO_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_SIGN_BIT_ZERO_COMPARE
+  return 0;
+}
+
+static inline int air_local_fold_sign_bit_zero(AirFunction *f, const AirBlock *blk,
+                                              AirLocalUses *uses, unsigned i) {
+  AirValue *cmp=&f->v[i];
+  const AirValue *word=&f->v[cmp->a], *zero=&f->v[cmp->b];
+  /* Zero has the same 64-bit carrier in signed and unsigned AIR; C
+   * lowering may elide an integral cast and expose a signed zero here. */
+  if (cmp->a<blk->start || air_int_width(zero->type)!=64 || !air_can_schedule(f)) return 0;
+  unsigned operand=word->a, mask=word->b;
+  if (f->v[operand].op==AIR_IMM) { unsigned t=operand; operand=mask; mask=t; }
+  const AirValue *m=&f->v[mask], *x=&f->v[operand];
+  AirCc normalized;
+  if (m->op!=AIR_IMM || m->type!=word->type || x->type!=word->type ||
+      !air_local_sign_bit_zero_predicate(air_int_width(word->type), (AirCc)cmp->aux,
+                                         m->imm, zero->imm, &normalized) ||
+      !air_local_only_user(uses,f,blk,cmp->a,i))
+    return 0;
+
+  /* Bypass the now-dead AND. Do not edit the source or either literal;
+   * the already-evaluated operand may come from an effectful read. */
+  cmp->a=operand;
+  cmp->aux=normalized;
+  air_local_new_use(uses,operand);
+  return 1;
+}
+
+static inline int air_local_zero32_bit_shift(unsigned width, AirCc cc,
+                                             unsigned extent, uint64_t mask,
+                                             uint64_t literal, unsigned *count) {
+  (void)width; (void)cc; (void)extent; (void)mask; (void)literal; (void)count;
+#define AIR_INTEGER_ZERO32_BIT_SHIFT
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_INTEGER_ZERO32_BIT_SHIFT
+  return 0;
+}
+
+/* NaR is the minimum posit encoding, so a signed comparison against it is
+ * decided. The adapter never sees AIR_FCMP: IEEE NaN is unordered. */
+static inline int air_local_nar_compare(unsigned width, AirCc cc, uint64_t literal,
+                                        uint64_t *result) {
+  (void)width; (void)cc; (void)literal; (void)result;
+#define AIR_POSIT_NAR_COMPARE
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#include <air/rules/rewrite_expr.inc>
+#else
+#include "air/bootstrap/rewrite_expr.inc"
+#endif
+#undef AIR_POSIT_NAR_COMPARE
+  return 0;
+}
+
+static inline int air_local_fold_zero32_bit(AirFunction *f, const AirBlock *blk,
+                                            AirLocalUses *uses, unsigned i) {
+  AirValue *cmp=&f->v[i], *word=&f->v[cmp->a];
+  const AirValue *zero=&f->v[cmp->b];
+  /* Keep the native masked-branch fusion opportunities. */
+  if (blk->exit==AIR_JNZ || cmp->a<blk->start || air_int_width(zero->type)!=64 ||
+      !air_can_schedule(f)) return 0;
+  unsigned operand=word->a, mask=word->b;
+  if (f->v[operand].op==AIR_IMM) { unsigned t=operand; operand=mask; mask=t; }
+  const AirValue *m=&f->v[mask], *x=&f->v[operand];
+  unsigned count;
+  if (x->op!=AIR_ZEXT || m->op!=AIR_IMM || m->type!=word->type || x->type!=word->type ||
+      cmp->type!=word->type ||
+      !air_local_zero32_bit_shift(air_int_width(word->type),(AirCc)cmp->aux,
+                                  (unsigned)x->aux,m->imm,zero->imm,&count) ||
+      !air_local_only_user(uses,f,blk,cmp->a,i))
+    return 0;
+
+  /* The 32-bit range comes only from the actual ZEXT, not from the
+   * mask. Reuse the now-dead AND's slot for the proven shift count. */
+  unsigned slot=cmp->a;
+  air_local_imm(word,count);
+  word->a=word->b=0;
+  cmp->op=AIR_SHR;
+  cmp->a=operand;
+  cmp->b=slot;
+  cmp->aux=0;
+  air_local_new_use(uses,operand);
+  return 1;
+}
+
 static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
                                          AirLocalUses *uses, unsigned i) {
   AirValue *v=&f->v[i];
   AirOp op=v->op;
+  if (op==AIR_UDIV) {
+    air_local_fold_selected_udiv(f,blk,uses,i);
+    AirValue *rhs=&f->v[v->b];
+    if (rhs->op==AIR_IMM && air_is_identity_rhs(AIR_UDIV,rhs->imm)) return v->a;
+    /* Unsigned division by a power of two is a logical shift. */
+    unsigned width=air_int_width(v->type);
+    if (!air_int_signed(v->type) && width && rhs->op==AIR_IMM &&
+        air_local_only_user(uses,f,blk,v->b,i)) {
+      unsigned count=0;
+      if (air_local_udiv_pow2(width,rhs->imm,&count)) {
+        rhs->imm=count;
+        v->op=AIR_SHR;
+      }
+    }
+    return i;
+  }
+  if (op==AIR_MUL) {
+    /* Try the 0/1 product first; an ordinary multiply still reaches the
+     * min/max pair and the remaining shared rules below. */
+    air_local_zero_one_multiply(f,i);
+    if (v->op!=AIR_MUL) return i;
+  }
   if (op==AIR_SELECT) {
     const AirValue *c=&f->v[v->a], *yes=&f->v[v->b], *no=&f->v[v->c];
     if (air_is_float_type(v->type)) return i;
@@ -307,6 +1781,12 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     if (v->b==v->c) return v->b;
     if (c->op==AIR_IMM && !air_is_float_type(c->type))
       return c->imm?v->b:v->c;
+    if (yes->op==AIR_IMM && no->op==AIR_IMM && !air_is_float_type(c->type) &&
+        air_local_select_zero_one(air_int_width(v->type),yes->imm,no->imm)) {
+      unsigned condition=v->a;
+      v->op=AIR_ZERO; v->a=condition; v->b=v->c=0; v->aux=0;
+      return i;
+    }
     if (yes->op==AIR_SELECT && yes->a==v->a && f->v[yes->b].type==v->type) {
       v->b=yes->b;
       air_local_new_use(uses,v->b);
@@ -319,22 +1799,93 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     yes=&f->v[v->b]; no=&f->v[v->c];
     if (air_is_boolean(c) && c->type==v->type && yes->op==AIR_IMM &&
         no->op==AIR_IMM && yes->imm==1 && !no->imm) return v->a;
+    if (yes->op==AIR_IMM && no->op==AIR_IMM) {
+      unsigned z=air_local_zero_one_valued(f,v->a);
+      if (z!=UINT32_MAX && f->v[z].type==v->type &&
+          air_local_select_zero_one_class(air_int_width(v->type),yes->imm,no->imm))
+        return z;
+    }
+    if (!air_is_boolean(c) && !air_is_float_type(c->type) &&
+        yes->op==AIR_IMM && no->op==AIR_IMM) {
+      AirCc normalized;
+      if (air_local_select_one_zero(air_int_width(v->type),yes->imm,no->imm,
+                                    &normalized)) {
+        unsigned condition=v->a, zero_arm=v->c;
+        v->op=AIR_ICMP; v->aux=normalized; v->a=condition; v->b=zero_arm; v->c=0;
+        return i;
+      }
+    }
+    unsigned kept=air_local_minmax_absorb(f,i);
+    if (kept!=UINT32_MAX) return kept;
+    unsigned survivor=air_local_minmax_bound(f,i);
+    if (survivor!=UINT32_MAX) return survivor;
     return air_local_fold_bounds(f, i);
   }
 
+  /* Arm-swapped selects under one shared condition are a min/max pair; a
+   * commutative operation over the pair reduces to its two inputs. The
+   * selector itself is never inspected, so any already-evaluated condition
+   * (and any signedness) is admitted. */
+  if (op==AIR_ADD && air_local_minmax_neg_sum(f,i)) return i;
+  if ((op==AIR_ADD || op==AIR_MUL || op==AIR_AND || op==AIR_OR ||
+       op==AIR_XOR || op==AIR_ICMP) && air_local_minmax_pair(f,uses,i)) return i;
+  if (op==AIR_ICMP && air_local_select_neg_zero(f,uses,i)) return i;
+  if (op==AIR_ICMP && air_local_minmax_order(f,uses,i)) return i;
+
   if (op!=AIR_ADD && op!=AIR_SUB && op!=AIR_AND && op!=AIR_OR && op!=AIR_XOR &&
-      op!=AIR_ICMP && op!=AIR_SHL && op!=AIR_SHR && op!=AIR_SAR) return i;
+      op!=AIR_ICMP && op!=AIR_SHL && op!=AIR_SHR && op!=AIR_SAR &&
+      op!=AIR_UMOD && op!=AIR_SMOD && op!=AIR_UMULHI) return i;
   AirValue *a=&f->v[v->a], *b=&f->v[v->b];
   if (air_is_float_type(v->type) || air_is_float_type(a->type) ||
       air_is_float_type(b->type)) return i;
+  if (op==AIR_SUB) {
+    if (air_local_one_minus_zero_one_rule(f,i)) return i;
+    if (air_local_zero_one_or_sum(f,uses,i)) return i;
+  }
+
+  if (op==AIR_UMOD) {
+    /* Unsigned remainder by a power of two is a mask; remainder by one is
+     * zero and stays with the generic zero-RHS check below. */
+    unsigned width=air_int_width(v->type);
+    if (!air_int_signed(v->type) && width && b->op==AIR_IMM &&
+        air_local_only_user(uses,f,blk,v->b,i)) {
+      uint64_t mask=0;
+      if (air_local_umod_pow2(width,b->imm,&mask)) {
+        b->imm=mask;
+        v->op=AIR_AND;
+        return i;
+      }
+    }
+    if (b->op==AIR_IMM && air_is_zero_rhs(AIR_UMOD,b->imm)) {
+      air_local_imm(v,0);
+    }
+    return i;
+  }
+  if (op==AIR_SMOD || op==AIR_UMULHI) {
+    /* Remainder by one and the high half of a multiply by zero/one are
+     * zero. Other divisors keep their existing lowering. */
+    if (b->op==AIR_IMM && air_is_zero_rhs(op,b->imm)) air_local_imm(v,0);
+    return i;
+  }
 
   if ((op==AIR_ADD || op==AIR_AND || op==AIR_OR || op==AIR_XOR) &&
       a->op==AIR_IMM && (b->op==op || (op==AIR_ADD && b->op==AIR_SUB))) {
     unsigned t=v->a; v->a=v->b; v->b=t; a=&f->v[v->a]; b=&f->v[v->b];
   }
   if (op==AIR_ICMP) {
-    if (a->op==AIR_IMM && b->op!=AIR_IMM && v->aux<=AIR_CC_NE) {
-      unsigned t=v->a; v->a=v->b; v->b=t; a=&f->v[v->a]; b=&f->v[v->b];
+    if (a->op==AIR_IMM && b->op!=AIR_IMM) {
+      unsigned t=v->a; v->a=v->b; v->b=t;
+      a=&f->v[v->a]; b=&f->v[v->b];
+      v->aux=(int)air_local_cc_swapped((AirCc)v->aux);
+    }
+    if (v->a==v->b) {
+      /* Reflexivity decides every integer predicate on one value. */
+      uint64_t result=0;
+      if (air_local_self_compare(air_int_width(v->type),(AirCc)v->aux,
+                                 v->a,v->b,&result)) {
+        air_local_imm(v,result);
+        return i;
+      }
     }
     if (b->op!=AIR_IMM) {
       unsigned x,y;
@@ -348,12 +1899,110 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
       return i;
     }
     uint64_t c=b->imm;
+    /* A sign-extended 32-bit value keeps signed order, so the compare can
+     * be judged at its source width; the upper half of the NaR literal is
+     * then just the extension. Zero extension does not preserve order. */
+    unsigned nar_width=air_int_width(a->type);
+    uint64_t nar_literal=c;
+    if (nar_width==64 && a->op==AIR_SEXT && a->aux==4 && (c>>32)==UINT32_MAX) {
+      nar_width=32;
+      nar_literal=(uint32_t)c;
+    }
+    uint64_t nar;
+    if (air_local_nar_compare(nar_width, (AirCc)v->aux, nar_literal, &nar)) {
+      air_local_imm(v,nar);
+      return i;
+    }
     if (v->aux<=AIR_CC_NE && c==0 && (a->op==AIR_SUB || a->op==AIR_XOR) &&
         air_int_width(a->type)==64 && air_int_width(f->v[a->a].type)==64 &&
         air_int_width(f->v[a->b].type)==64) {
       v->a=a->a; v->b=a->b;
       air_local_new_use(uses,v->a); air_local_new_use(uses,v->b);
       return i;
+    }
+    /* Negation and complement are bijections for equality. Move the
+     * comparison through them instead of keeping the extra operation. */
+    if (b->op==AIR_IMM && v->aux<=AIR_CC_NE && a->type==b->type &&
+        f->v[a->a].type==a->type) {
+      uint64_t adjusted=0;
+      int proved = a->op==AIR_NEG
+          ? air_local_negate_literal_compare(air_int_width(a->type),(AirCc)v->aux,
+                                             b->imm,&adjusted)
+          : a->op==AIR_BNOT
+          ? air_local_not_zero_compare(air_int_width(a->type),(AirCc)v->aux,
+                                       b->imm,&adjusted)
+          : 0;
+      if (proved) {
+        unsigned slot=UINT32_MAX;
+        if (air_local_only_user(uses,f,blk,v->a,i)) slot=v->a;
+        else if (air_local_only_user(uses,f,blk,v->b,i)) slot=v->b;
+        if (slot!=UINT32_MAX) {
+          AirType ty=a->type;
+          unsigned x=a->a;
+          f->v[slot]=(AirValue){.op=AIR_IMM,.type=ty,.imm=adjusted,
+                                .line=f->v[slot].line};
+          v->a=x; v->b=slot;
+          air_local_new_use(uses,x);
+          return i;
+        }
+      }
+    }
+    if (a->op==AIR_XOR && (v->aux==AIR_CC_EQ || v->aux==AIR_CC_NE) &&
+        v->a>=blk->start && a->type==b->type) {
+      unsigned in=a->a, lit=a->b;
+      if (f->v[in].op==AIR_IMM) { unsigned t=in; in=lit; lit=t; }
+      uint64_t adjusted;
+      if (f->v[in].op!=AIR_IMM && f->v[lit].op==AIR_IMM &&
+          f->v[in].type==a->type && f->v[lit].type==a->type &&
+          air_local_xor_literal_compare(air_int_width(a->type), (AirCc)v->aux,
+                                        f->v[lit].imm, c, &adjusted) &&
+          air_local_only_user(uses,f,blk,v->a,i)) {
+        /* Recycle only the dead scalar XOR's definition. Its input, any
+         * effect of producing it and the original literals stay intact. */
+        unsigned slot=v->a;
+        air_local_imm(a,adjusted);
+        a->a=a->b=0;
+        v->a=in; v->b=slot;
+        air_local_new_use(uses,in);
+        return i;
+      }
+    }
+    /* A 0/1 producer compared EQ with one is the producer itself. */
+    if (b->op==AIR_IMM && air_is_boolean(a) && a->type==v->type &&
+        air_local_boolean_one_predicate(air_int_width(v->type),(AirCc)v->aux,b->imm))
+      return v->a;
+    /* The general 0/1 class: z == 1 or z != 0 is z; z == 0 or z != 1 is !z. */
+    if (b->op==AIR_IMM) {
+      unsigned zero_one=air_local_zero_one_valued(f,v->a);
+      if (zero_one!=UINT32_MAX) {
+        if (f->v[zero_one].type==v->type &&
+            air_local_zero_one_is_one((AirCc)v->aux,b->imm))
+          return zero_one;
+        if (air_local_zero_one_is_not_one((AirCc)v->aux,b->imm)) {
+          v->op=AIR_ZERO; v->a=zero_one; v->b=0; v->aux=0;
+          return i;
+        }
+      }
+    }
+    /* z + 1 is 1 or 2, so a compare with those literals decides z. The ADD
+     * must be at least two bits wide or 1 + 1 would wrap. */
+    if (b->op==AIR_IMM && a->op==AIR_ADD) {
+      unsigned x=a->a, one=a->b;
+      if (f->v[x].op==AIR_IMM) { unsigned t=x; x=one; one=t; }
+      if (f->v[one].op==AIR_IMM && f->v[one].imm==1 &&
+          f->v[x].type==a->type && air_int_width(a->type)>=2) {
+        unsigned z=air_local_zero_one_valued(f,x);
+        if (z!=UINT32_MAX) {
+          unsigned width=air_int_width(a->type);
+          if (f->v[z].type==v->type &&
+              air_local_add_one_compare_keep(width,(AirCc)v->aux,b->imm))
+            return z;
+          if (air_local_add_one_compare_negate(width,(AirCc)v->aux,b->imm)) {
+            v->op=AIR_ZERO; v->a=z; v->b=0; v->aux=0;
+            return i;
+          }
+        }
+      }
     }
     AirLocalBits k=air_local_bits(f,a);
     int eq=v->aux==AIR_CC_EQ, ne=v->aux==AIR_CC_NE;
@@ -378,6 +2027,21 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
         break;
       }
     }
+    if (v->op==AIR_ICMP && (eq || ne) && a->op==AIR_AND &&
+        (c==0 ? (air_local_fold_sign_bit_zero(f,blk,uses,i) ||
+                 (ne && air_local_fold_zero32_bit(f,blk,uses,i)))
+              : air_local_fold_one_hot_compare(f,blk,uses,i))) return i;
+    if (v->op==AIR_ICMP && (eq || ne) && a->op==AIR_AND &&
+        air_local_fold_shifted_mask_compare(f,blk,uses,i)) return i;
+    /* x & 1 is already 0/1: its NE-zero comparison is the value itself. */
+    if ((eq || ne) && a->op==AIR_AND && !c && a->type==v->type) {
+      unsigned x=a->a, mask=a->b;
+      if (f->v[x].op==AIR_IMM) { unsigned t=x; x=mask; mask=t; }
+      if (f->v[mask].op==AIR_IMM && f->v[mask].type==a->type &&
+          air_local_mask_one_nonzero_predicate(air_int_width(a->type),
+                                               (AirCc)v->aux,f->v[mask].imm))
+        return v->a;
+    }
     if (v->op!=AIR_ICMP || !(eq || ne) || a->op!=AIR_AND ||
         air_int_width(a->type)!=64) return i;
     AirValue *mask=&f->v[a->b], *add=&f->v[a->a];
@@ -399,8 +2063,144 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
   }
 
   if (op==AIR_AND || op==AIR_OR || op==AIR_XOR) {
+    uint64_t folded;
+    if (air_local_complement_value(f,i,&folded)) { air_local_imm(v,folded); return i; }
+    /* De Morgan: (~x) & (~y) = ~(x | y), (~x) | (~y) = ~(x & y). Recycle
+     * the first complement as the inner operation when both are private. */
+    if ((op==AIR_AND || op==AIR_OR) && a->op==AIR_BNOT && b->op==AIR_BNOT &&
+        a->type==v->type && b->type==v->type &&
+        f->v[a->a].type==v->type && f->v[b->a].type==v->type &&
+        air_local_only_user(uses,f,blk,v->a,i) &&
+        air_local_only_user(uses,f,blk,v->b,i)) {
+      unsigned width=air_int_width(v->type);
+      int proved = op==AIR_AND ? air_local_demorgan_and(width)
+                               : air_local_demorgan_or(width);
+      if (proved) {
+        a->op = op==AIR_AND ? AIR_OR : AIR_AND;
+        a->b = b->a;
+        a->aux = 0;
+        v->op = AIR_BNOT;
+        v->b = 0;
+        air_local_new_use(uses,a->a);
+        air_local_new_use(uses,a->b);
+        return i;
+      }
+    }
+    /* (x & ~m) | (y & m) is the same blend as (y & m) | (x & ~m). Keep one
+     * canonical order so later selection sees a single shape. */
+    if (op==AIR_OR && a->op==AIR_AND && b->op==AIR_AND &&
+        f->v[a->b].op==AIR_IMM && f->v[b->b].op==AIR_IMM &&
+        a->type==v->type && b->type==v->type) {
+      unsigned width=air_int_width(v->type);
+      uint64_t all=width==64?UINT64_MAX:width?(UINT64_C(1)<<width)-1:0;
+      uint64_t lm=f->v[a->b].imm&all, rm=f->v[b->b].imm&all;
+      if (width && lm && rm && (lm^rm)==all &&
+          air_local_bit_select(width,lm<rm?lm:rm)) {
+        if (lm>rm) {
+          unsigned t=v->a; v->a=v->b; v->b=t;
+          air_local_new_use(uses,v->a);
+          air_local_new_use(uses,v->b);
+        }
+        return i;
+      }
+    }
+    if (air_local_logical_inverse(f, i)) return i;
+    /* A 0/1 word XOR 1 is its logical complement. */
+    if (op==AIR_XOR && air_int_width(v->type)) {
+      unsigned word=v->a, mask=v->b;
+      if (f->v[word].op==AIR_IMM) { unsigned t=word; word=mask; mask=t; }
+      if (f->v[word].op!=AIR_IMM && air_is_boolean(&f->v[word]) &&
+          f->v[word].type==v->type && f->v[mask].op==AIR_IMM &&
+          air_local_boolean_xor_mask(air_int_width(v->type),f->v[mask].imm)) {
+        v->op=AIR_ZERO; v->a=word; v->b=0; v->aux=0;
+        return i;
+      }
+    }
+    /* The general 0/1 class extends the same complement to masked words. */
+    if (op==AIR_XOR && air_int_width(v->type)) {
+      unsigned word=v->a, mask=v->b;
+      if (f->v[word].op==AIR_IMM) { unsigned t=word; word=mask; mask=t; }
+      if (f->v[word].op!=AIR_IMM && f->v[mask].op==AIR_IMM &&
+          air_local_boolean_xor_mask(air_int_width(v->type),f->v[mask].imm)) {
+        unsigned z=air_local_zero_one_valued(f,word);
+        if (z!=UINT32_MAX) {
+          v->op=AIR_ZERO; v->a=z; v->b=0; v->aux=0;
+          return i;
+        }
+      }
+    }
+    /* A 0/1 value OR-ed with one is one. */
+    if (op==AIR_OR && air_int_width(v->type)) {
+      unsigned word=v->a, mask=v->b;
+      if (f->v[word].op==AIR_IMM) { unsigned t=word; word=mask; mask=t; }
+      if (f->v[word].op!=AIR_IMM && f->v[mask].op==AIR_IMM &&
+          air_local_zero_one_or_one_mask(air_int_width(v->type),f->v[mask].imm)) {
+        unsigned z=air_local_zero_one_valued(f,word);
+        if (z!=UINT32_MAX) {
+          air_local_imm(v,1); v->b=0; v->aux=0;
+          return i;
+        }
+      }
+    }
+    if (op==AIR_AND && air_local_fold_truth_shift_mask(f,blk,uses,i)) return i;
+    if (op==AIR_XOR) {
+      unsigned keep=air_local_nested_xor(f,i);
+      if (keep!=UINT32_MAX) return keep;
+      if (air_local_union_intersection(f,blk,uses,i)) return i;
+    }
+    if (op==AIR_OR) {
+      unsigned keep=air_local_absorbed(f,i);
+      if (keep!=UINT32_MAX) return keep;
+    }
+    if (op==AIR_AND) {
+      unsigned keep=air_local_absorbed(f,i);
+      if (keep!=UINT32_MAX) return keep;
+    }
+    /* Structural XOR/AND/OR lattice identities. Each wrapper's generated
+     * proof decides; these guards only avoid the include on other shapes. */
+    if (op==AIR_OR && (a->op==AIR_XOR || b->op==AIR_XOR)) {
+      unsigned r=air_local_or_xor(f,uses,i);
+      if (r!=UINT32_MAX) return r;
+    }
+    if (op==AIR_OR && ((a->op==AIR_AND && b->op==AIR_XOR) ||
+                       (a->op==AIR_XOR && b->op==AIR_AND))) {
+      unsigned r=air_local_or_and_xor(f,uses,i);
+      if (r!=UINT32_MAX) return r;
+    }
+    if (op==AIR_OR && (((a->op==AIR_AND || a->op==AIR_XOR) && b->op==AIR_OR) ||
+                       ((b->op==AIR_AND || b->op==AIR_XOR) && a->op==AIR_OR))) {
+      unsigned r=air_local_or_decomposed(f,uses,i);
+      if (r!=UINT32_MAX) return r;
+    }
+    if (op==AIR_AND && (a->op==AIR_OR || b->op==AIR_OR) &&
+        (a->op==AIR_BNOT || b->op==AIR_BNOT ||
+         a->op==AIR_XOR || b->op==AIR_XOR)) {
+      unsigned r=air_local_and_not_xor(f,uses,i);
+      if (r!=UINT32_MAX) return r;
+    }
+    if (op==AIR_XOR && ((a->op==AIR_XOR && b->op==AIR_OR) ||
+                        (a->op==AIR_OR && b->op==AIR_XOR))) {
+      unsigned r=air_local_xor_xor_or(f,uses,i);
+      if (r!=UINT32_MAX) return r;
+    }
+    if (op==AIR_XOR && ((a->op==AIR_AND && b->op==AIR_XOR) ||
+                        (a->op==AIR_XOR && b->op==AIR_AND))) {
+      unsigned r=air_local_xor_and_xor(f,uses,i);
+      if (r!=UINT32_MAX) return r;
+    }
+    if (op==AIR_OR && ((a->op==AIR_AND && b->op==AIR_XOR) ||
+                       (a->op==AIR_XOR && b->op==AIR_AND))) {
+      unsigned r=air_local_or_and_not_xor(f,i);
+      if (r!=UINT32_MAX) return r;
+    }
+    if (op!=AIR_AND && a->op==AIR_AND && b->op==AIR_AND) {
+      if (air_local_fold_common_word_masks(f,blk,uses,i)) return i;
+    } else if (op==AIR_OR && (a->op==AIR_AND || b->op==AIR_AND) &&
+               air_local_fold_covered_mask(f,blk,uses,i)) return i;
     if (op==AIR_AND && a->op==AIR_ICMP && b->op==AIR_ICMP &&
-        air_local_fold_interval(f,blk,uses,i)) return i;
+        (air_local_fold_interval(f,blk,uses,i) ||
+         (a->aux==AIR_CC_EQ && b->aux==AIR_CC_EQ &&
+          air_local_fold_mask_equalities(f,blk,uses,i)))) return i;
     if (a->op==AIR_ICMP && b->op==AIR_ICMP &&
         a->a==b->a && a->b==b->b &&
         !air_is_float_type(f->v[a->a].type) &&
@@ -451,6 +2251,16 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
   unsigned width=air_int_width(v->type);
   if (!width || air_int_width(a->type)!=width || air_int_width(b->type)!=width)
     return i;
+
+  /* Bitfield extract: ((x >> c) & m) << c -> x & (m << c). */
+  if (op==AIR_SHL) {
+    AirValue *anded = a->op==AIR_AND ? a : b->op==AIR_AND ? b : NULL;
+    if (anded && (f->v[anded->a].op==AIR_SHR || f->v[anded->b].op==AIR_SHR)) {
+      unsigned r=air_local_bitfield_extract(f,blk,uses,i);
+      if (r!=UINT32_MAX) return r;
+    }
+  }
+
   if (op==AIR_ADD || op==AIR_SUB) {
     unsigned other=UINT32_MAX;
     if (op==AIR_SUB && a->op==AIR_ADD)
@@ -473,12 +2283,19 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     return i;
   uint64_t c1=f->v[a->b].imm, c2=b->imm, c;
   if (shifts) {
-    c=(c1&63u)+(c2&63u);
-    if (c>=64 && op!=AIR_SAR) {
-      air_local_imm(v,0);
-      return i;
+    unsigned total=0;
+    int proved = op==AIR_SHL ? air_local_combine_shl(width,(unsigned)c1,(unsigned)c2,&total)
+               : op==AIR_SHR ? air_local_combine_shr(width,(unsigned)c1,(unsigned)c2,&total)
+               : air_local_combine_sar(width,(unsigned)c1,(unsigned)c2,&total);
+    if (proved) c=total;
+    else {
+      c=(c1&63u)+(c2&63u);
+      if (c>=64 && op!=AIR_SAR) {
+        air_local_imm(v,0);
+        return i;
+      }
+      if (c>=64) c=63;
     }
-    if (c>=64) c=63;
   } else if (additive) {
     c=(a->op==AIR_SUB?UINT64_C(0)-c1:c1)+(op==AIR_SUB?UINT64_C(0)-c2:c2);
     op=AIR_ADD;

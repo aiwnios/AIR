@@ -11,15 +11,23 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifndef AIR_C23_WASI_HOST
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 
 #include "debug_flags.h"
 #include "lto_protocol.h"
+#ifndef AIR_C23_WASI_HOST
 #include "thin_index.h"
-#include "native_foreign_link.h"
 #include "native_lto_elf.h"
+#include "e2k_pack.h"
 #include "ias/ias.h"
+#endif
+#include "native_foreign_link.h"
+#include "posit_runtime.h"
+#include "../include/air/abi_profile.h"
+#include "../src/abi_profile.c"
 
 #ifndef AIRCC_LIBEXEC_REL
 #define AIRCC_LIBEXEC_REL "../libexec/air-c23"
@@ -33,23 +41,55 @@ typedef enum { C_SOURCE, C_PREPROCESSED, ASM_INPUT, ASM_CPP, ELF_INPUT, LINK_OPT
 typedef struct { InputKind kind; const char *path; } Input;
 typedef enum { LINK, OBJECT, ASSEMBLY, SYNTAX, PREPROCESS, DEPENDENCIES, DUMP_CIR } Stage;
 typedef enum { LTO_OFF, LTO_BOUNDED, LTO_THIN, LTO_FULL } LtoMode;
+typedef enum {
+    TARGET_X86_64 = 0,
+    TARGET_AARCH64 = 1,
+    TARGET_RV64 = 2,
+    TARGET_S390X = 3,
+    TARGET_E2K = 4,
+    TARGET_AIRBC = 5,
+    TARGET_WASM32 = 6,
+    TARGET_WASM64 = 7
+} TargetKind;
+static AirAbiArch target_to_abi_arch(TargetKind t) {
+    switch (t) {
+        case TARGET_AARCH64: return AIR_ARCH_AARCH64;
+        case TARGET_RV64: return AIR_ARCH_RV64;
+        case TARGET_S390X: return AIR_ARCH_S390X;
+        case TARGET_E2K: return AIR_ARCH_E2K;
+        case TARGET_AIRBC: return AIR_ARCH_AIRBC;
+        case TARGET_WASM32: return AIR_ARCH_WASM32;
+        case TARGET_WASM64: return AIR_ARCH_WASM64;
+        case TARGET_X86_64:
+        default: return AIR_ARCH_X86_64;
+    }
+}
 typedef struct {
     Args frontend, assembler_flags, dep_targets;
     Input *inputs;
     size_t count, capacity;
-    const char *fe, *assembler, *linker, *runtime, *llvm_clang, *llvm_opt;
-    const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi;
+    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *llvm_clang, *llvm_opt;
+    const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi, *tls_model;
+    const char *target_triple, *sysroot, *airbc_entry;
+#if defined(AIR_ENABLE_REFLECTION) && !defined(AIR_C23_WASI_HOST)
+    const char *reflect_output;
+#endif
     Stage stage;
     LtoMode lto;
+    TargetKind target;
+    AirAbiProfile abi_profile;
     unsigned thin_jobs;
     bool verbose, dry, cir, frame, phony, optimize, sibling_default, sibling_at_level;
     bool unroll_loops, scalar_mem2reg, emit_llvm, integrated_as;
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
+    bool freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
 } Options;
 
+#ifndef AIR_C23_WASI_HOST
 static const char *tempdir;
 static Args scratch;
+#endif
 
 static _Noreturn void error(const char *msg, const char *detail) {
     fprintf(stderr, "aircc: error: %s%s%s\n", msg, detail ? ": " : "", detail ? detail : "");
@@ -136,6 +176,7 @@ static const char *required(const Args *a, size_t *pos, const char *option) {
     if (*pos + 1 >= a->n || !a->v[*pos+1][0]) error("missing argument to option",option);
     return a->v[++*pos];
 }
+#ifndef AIR_C23_WASI_HOST
 static void cleanup(void) {
     if (!tempdir) return;
     for (size_t i=0; i<scratch.n; ++i) unlink(scratch.v[i]);
@@ -146,6 +187,7 @@ static const char *scratch_path(const char *stem, const char *suffix) {
     push(&scratch,p);
     return p;
 }
+#endif
 
 /* Response files use shell-like quoting but never run a shell. Track inode
  * identity so symlinks and alternate spellings cannot evade the cycle check. */
@@ -255,6 +297,8 @@ static void gnu_profile(Options *o, const char *flag) {
 static const char *const frontend_flags[]={
     "-dM","-C","-fasm","-fno-asm","-fgnu89-inline","-fno-gnu89-inline","-fshort-wchar","-fno-short-wchar","-fshort-enums","-fno-short-enums","-nostdinc","-ffreestanding","-fhosted",
     "-fsignaling-nans","-fno-signaling-nans",
+    "--air-c-private-copy-loop","--no-air-c-private-copy-loop",
+    "--air-loop-idioms","--no-air-loop-idioms",
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
     "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
     "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-mno-sse2",
@@ -296,9 +340,54 @@ static void parse(Options *o, const Args *a) {
         if (!end && eq(s,"--")) { end=true; continue; }
         if (end || eq(s,"-") || s[0]!='-') { add_input(o,source_kind(s,language),s); continue; }
         if (prefix(s,"--air-fe=")) o->fe=s+9;
-        else if (prefix(s,"--air-linker=")) o->linker=s+13;
         else if (prefix(s,"--air-llvm-clang=")) o->llvm_clang=s+17;
-        else if (prefix(s,"--air-as=")) o->assembler=s+9;
+        else if (prefix(s,"--air-as=")) { o->assembler=s+9; o->explicit_as=true; }
+        else if (prefix(s,"--air-linker=")) { o->linker=s+13; o->explicit_linker=true; }
+        else if (prefix(s,"--target=") || eq(s,"-target")) {
+            const char *triple=prefix(s,"--target=")?s+9:required(a,&i,s);
+            if (eq(triple,"x86_64-unknown-linux-gnu") || eq(triple,"x86_64-linux-gnu") || eq(triple,"x86_64")) {
+                o->target_triple="x86_64-unknown-linux-gnu";
+                o->target=TARGET_X86_64;
+            } else if (eq(triple,"aarch64-linux-gnu") || eq(triple,"aarch64-unknown-linux-gnu") ||
+                       eq(triple,"aarch64-none-elf") || eq(triple,"aarch64")) {
+                o->target_triple="aarch64-linux-gnu";
+                o->target=TARGET_AARCH64;
+            } else if (eq(triple,"riscv64-linux-gnu") || eq(triple,"riscv64-unknown-linux-gnu") ||
+                       eq(triple,"riscv64-none-elf") || eq(triple,"riscv64")) {
+                o->target_triple="riscv64-linux-gnu";
+                o->target=TARGET_RV64;
+            } else if (eq(triple,"s390x-linux-gnu") || eq(triple,"s390x-unknown-linux-gnu") ||
+                       eq(triple,"s390x")) {
+                o->target_triple="s390x-linux-gnu";
+                o->target=TARGET_S390X;
+            } else if (eq(triple,"e2k-linux-gnu") || eq(triple,"e2k-unknown-linux-gnu") ||
+                       eq(triple,"e2k")) {
+                o->target_triple="e2k-linux-gnu";
+                o->target=TARGET_E2K;
+            } else if (eq(triple,"airbc") || eq(triple,"airbc-none")) {
+                o->target_triple="airbc";
+                o->target=TARGET_AIRBC;
+            } else if (eq(triple,"wasm32-wasi") || eq(triple,"wasm32-unknown-wasi") ||
+                       eq(triple,"wasm32")) {
+                o->target_triple="wasm32-wasi";
+                o->target=TARGET_WASM32;
+            } else if (eq(triple,"wasm64-wasi") || eq(triple,"wasm64-unknown-wasi") ||
+                       eq(triple,"wasm64")) {
+                o->target_triple="wasm64-wasi";
+                o->target=TARGET_WASM64;
+            } else {
+                error("unsupported target triple (supported: x86_64-unknown-linux-gnu, aarch64-linux-gnu, riscv64-linux-gnu, s390x-linux-gnu, e2k-linux-gnu, airbc, wasm32-wasi, wasm64-wasi)",triple);
+            }
+        }
+        else if (prefix(s,"--airbc-entry=")) {
+            const char *name=s+sizeof("--airbc-entry=")-1;
+            if(o->airbc_entry||!*name)error("--airbc-entry expects one nonempty function name",NULL);
+            o->airbc_entry=name;
+            push(&o->frontend,s);
+        }
+        else if (prefix(s,"--sysroot=") || eq(s,"--sysroot")) {
+            o->sysroot=prefix(s,"--sysroot=")?s+10:required(a,&i,s);
+        }
         else if (eq(s,"-fintegrated-as") || eq(s,"-fno-integrated-as"))
             o->integrated_as=eq(s,"-fintegrated-as");
         else if (prefix(s,"--air-runtime=")) o->runtime=s+14;
@@ -306,7 +395,9 @@ static void parse(Options *o, const Args *a) {
             o->schedule=s+15;
             if (!eq(o->schedule,"fast") && !eq(o->schedule,"full") && !eq(o->schedule,"egraph"))
                 error("--air-schedule expects fast, full or egraph",NULL);
-        } else if (eq(s,"--air-global-ssa") || eq(s,"--no-air-global-ssa"))
+        } else if (eq(s,"--wasm-object"))
+            o->wasm_object=true;
+        else if (eq(s,"--air-global-ssa") || eq(s,"--no-air-global-ssa"))
             o->shared_ssa=eq(s,"--air-global-ssa")?1:-1;
         else if (eq(s,"--air-c-mem2reg") || eq(s,"--no-air-c-mem2reg"))
             o->scalar_mem2reg=eq(s,"--air-c-mem2reg");
@@ -323,6 +414,21 @@ static void parse(Options *o, const Args *a) {
              * string is a valid explicit base (used for multiple inputs). */
             if (i+1==a->n) error("missing argument to option",s);
             ++i;
+        } else if (eq(s,"-freflection") || prefix(s,"-freflection=")) {
+#if defined(AIR_ENABLE_REFLECTION) && !defined(AIR_C23_WASI_HOST)
+            const char *path=prefix(s,"-freflection=")?s+sizeof("-freflection=")-1:"";
+            if(o->reflect_output||!*path||eq(path,"-"))
+                error("use -freflection=FILE once with a new output file",NULL);
+            o->reflect_output=path;
+#else
+            error("AIR reflection requires a native build with AIR_ENABLE_REFLECTION=ON",s);
+#endif
+        } else if (eq(s,"-fno-reflection")) {
+            /* Reflection is opt-in; the explicit off form is the default and
+             * the last switch wins over an earlier -freflection=FILE. */
+#if defined(AIR_ENABLE_REFLECTION) && !defined(AIR_C23_WASI_HOST)
+            o->reflect_output=NULL;
+#endif
         } else if (eq(s,"--emit-cir")) o->cir=true;
         else if (eq(s,"-emit-llvm")) o->emit_llvm=true;
         else if (eq(s,"-###")) o->dry=true;
@@ -335,11 +441,20 @@ static void parse(Options *o, const Args *a) {
             else if (!eq(language,"c") && !eq(language,"cpp-output") &&
                      !eq(language,"assembler") && !eq(language,"assembler-with-cpp"))
                 error("unsupported input language",language);
-        } else if (prefix(s,"-std=")) o->standard=s;
+        } else if (eq(s,"--jit")) {
+            o->jit=true;
+            push(&o->frontend,s);
+        } else if (prefix(s,"-std=")) {
+            o->standard=s;
+            if (eq(s,"-std=holyc")) o->holyc=true;
+        }
         else if (prefix(s,"-fgnuc-version=")) gnu_profile(o,s);
         else if (prefix(s,"-mabi=")) {
-            if (!eq(s+6,"sysv") && !eq(s+6,"ms")) error("-mabi= expects sysv or ms",s);
             o->x64_abi=s;
+        }
+        else if (prefix(s,"-mtls-model=")) {
+            o->tls_model=s;
+            push(&o->frontend,s);
         }
         else if (eq(s,"-ansi")) o->standard="-std=c89";
         else if (prefix(s,"-fmacro-prefix-map=")) {
@@ -348,8 +463,12 @@ static void parse(Options *o, const Args *a) {
         }
         else if (among(s,frontend_flags) || eq(s,"-Wunused-const-variable") ||
                  prefix(s,"-Wunused-const-variable=") || prefix(s,"-Wno-") || prefix(s,"-falign-functions=") ||
-                 prefix(s,"-fmin-function-alignment=") || prefix(s,"-Wframe-larger-than="))
+                 prefix(s,"-fmin-function-alignment=") || prefix(s,"-Wframe-larger-than=")) {
+            if (eq(s,"-ffreestanding")) o->freestanding=true;
+            else if (eq(s,"-fhosted")) o->freestanding=false;
+            else if (eq(s,"-nostdinc")) o->nostdinc=true;
             push(&o->frontend,s);
+        }
         else if (among(s,frontend_params)) { push(&o->frontend,s); push(&o->frontend,required(a,&i,s)); }
         else if (prefix(s,"--embed-dir=") || prefix(s,"--embed-directory=")) {
             const char *p=strchr(s,'=');
@@ -429,6 +548,50 @@ static void parse(Options *o, const Args *a) {
         if (o->stage>ASSEMBLY) error("--emit-cir conflicts with the selected frontend mode",NULL);
         o->stage=DUMP_CIR;
     }
+    if(o->airbc_entry&&(o->target!=TARGET_AIRBC||o->stage!=OBJECT))
+        error("--airbc-entry requires --target=airbc -c",NULL);
+    {
+        char abi_err[128]={0};
+        const char *abi_spec = o->x64_abi ? o->x64_abi+6 : NULL;
+        if (abi_spec && !*abi_spec) error("empty -mabi= value",NULL);
+        /* Name the one supported RV64 ABI instead of the generic unknown-preset
+           error for the soft-float LP64 spelling. */
+        if (o->target == TARGET_RV64 && abi_spec &&
+            !strncmp(abi_spec, "lp64", 4) && strncmp(abi_spec, "lp64d", 5))
+            error("RV64 target only supports -mabi=lp64d", o->x64_abi);
+        if (air_abi_profile_parse(abi_spec, target_to_abi_arch(o->target), o->holyc?1:0,
+                                  &o->abi_profile, abi_err, sizeof(abi_err)) != 0) {
+            error(abi_err[0]?abi_err:"invalid -mabi= specification", o->x64_abi);
+        }
+        /* Real HolyC JIT is dispatched separately. This path emits native
+           C, so even a late -std=holyc must not bypass its ABI checks. */
+        if (o->x64_abi && o->target == TARGET_X86_64 &&
+            o->abi_profile.preset != AIR_ABI_SYSV && o->abi_profile.preset != AIR_ABI_MS)
+            error("-mabi= expects sysv or ms", o->x64_abi);
+        if (o->tls_model && air_tls_model_parse(o->tls_model+12, &o->abi_profile.tls_model) != 0) {
+            error("invalid -mtls-model= specification", o->tls_model);
+        }
+        air_abi_push_profile(&o->abi_profile);
+    }
+    if (o->target == TARGET_RV64 && o->x64_abi) {
+        if (o->abi_profile.preset != AIR_ABI_LP64D)
+            error("RV64 target only supports -mabi=lp64d",o->x64_abi);
+        o->x64_abi=NULL; /* LP64D is the sole RV64 ABI; do not forward x86 -mabi= to frontend */
+    } else if (o->target == TARGET_AARCH64 && o->x64_abi) {
+        if (o->abi_profile.preset != AIR_ABI_AAPCS64)
+            error("unsupported -mabi= option for AArch64",o->x64_abi);
+        o->x64_abi=NULL;
+    } else if (o->target == TARGET_E2K && o->x64_abi) {
+        if (o->abi_profile.arch != AIR_ARCH_E2K)
+            error("unsupported -mabi= option for E2K",o->x64_abi);
+        o->x64_abi=NULL;
+    } else if (o->target == TARGET_S390X && o->x64_abi) {
+        if (o->abi_profile.arch != AIR_ARCH_S390X)
+            error("unsupported -mabi= option for s390x",o->x64_abi);
+        o->x64_abi=NULL;
+    } else if (o->x64_abi && o->abi_profile.arch != target_to_abi_arch(o->target)) {
+        error("unsupported -mabi= option for this target",o->x64_abi);
+    }
     if(o->mode16 && o->x64_abi) error("-mabi= requires the x86-64 C target",NULL);
     if (o->mode16) {
         for (size_t j=0;j<o->count;++j) {
@@ -442,6 +605,41 @@ static void parse(Options *o, const Args *a) {
        expansion (except the explicitly modeled i386 tune metadata). */
     if((o->march_i386||o->regparm3||o->stack_boundary2)&&!o->mode16)
         error("i386 tuning, regparm and boundary=2 require assembler-only -m16",NULL);
+    if (o->target != TARGET_X86_64) {
+        const char *tname =
+            o->target == TARGET_RV64 ? "RV64" :
+            o->target == TARGET_S390X ? "s390x" :
+            o->target == TARGET_E2K ? "E2K" :
+            o->target == TARGET_AIRBC ? "AIRBC" :
+            o->target == TARGET_WASM32 ? "wasm32" :
+            o->target == TARGET_WASM64 ? "wasm64" : "AArch64";
+        /* Cross targets fail closed on unsupported modes and never inherit
+           host x86-64 headers, assembler, linker, or runtime archives. */
+        if (o->lto!=LTO_OFF) error("LTO is not supported for this target",tname);
+        if (o->emit_llvm) error("-emit-llvm is not supported for this target",tname);
+        if (o->integrated_as) error("-fintegrated-as is not supported for this target",tname);
+        if (o->debug) error("DWARF debug emission (-g) is not yet supported for this target",tname);
+        if (o->mode16 || (o->x64_abi && o->abi_profile.arch != target_to_abi_arch(o->target)))
+            error("x86-specific mode/ABI option is not supported for this target",tname);
+        if (!o->explicit_as) {
+            o->assembler =
+                o->target == TARGET_RV64 ? "riscv64-linux-gnu-as" :
+                o->target == TARGET_S390X ? "s390x-linux-gnu-as" :
+                o->target == TARGET_E2K ? "e2k-linux-gnu-as" :
+                o->target == TARGET_WASM32 || o->target == TARGET_WASM64 ? "wasm-as" :
+                o->target == TARGET_AIRBC ? "airbc-as" : "aarch64-linux-gnu-as";
+        }
+        if (!o->explicit_linker) {
+            o->linker =
+                o->target == TARGET_RV64 ? "riscv64-linux-gnu-gcc" :
+                o->target == TARGET_S390X ? "s390x-linux-gnu-gcc" :
+                o->target == TARGET_E2K ? "e2k-linux-gnu-gcc" :
+                o->target == TARGET_WASM32 || o->target == TARGET_WASM64 ? "wasm-ld" :
+                o->target == TARGET_AIRBC ? "airbc-ld" : "aarch64-linux-gnu-gcc";
+        }
+        push(&o->frontend,cat("--target=",o->target_triple));
+        if (o->sysroot) push(&o->frontend,cat("--sysroot=",o->sysroot));
+    }
     if(o->sibling_at_level)push(&o->frontend,"--prune-orphan-statics");
     if(o->optimize){
         push(&o->frontend,"--optimize-switches");
@@ -478,6 +676,7 @@ static void print_command(const Args *cmd) {
     }
     fputc('\n',stderr);
 }
+#ifndef AIR_C23_WASI_HOST
 static void run(const Options *o, const Args *cmd) {
     if (o->dry || o->verbose) print_command(cmd);
     if (o->dry) return;
@@ -496,11 +695,13 @@ static void run(const Options *o, const Args *cmd) {
     } else if (WIFSIGNALED(status)) exit(128+WTERMSIG(status));
     else error("unexpected subprocess state",cmd->v[0]);
 }
-static const char *prebuilt(const char *arg, bool *bitcode) {
+static const char *prebuilt(const Options *o, const char *arg, bool *bitcode) {
     const char *path=absolute(arg);
+    /* Wasm objects are not ELF; wasm-ld validates them. */
+    if ((o->target==TARGET_WASM64||o->target==TARGET_WASM32)&&o->wasm_object) return path;
     FILE *f=fopen(path,"rb");
     if (!f) error("cannot read link input",path);
-    unsigned char h[20];
+    unsigned char h[52];
     size_t n=fread(h,1,sizeof(h),f);
     fclose(f);
     if (bitcode) {
@@ -510,9 +711,28 @@ static const char *prebuilt(const char *arg, bool *bitcode) {
             error("expected LLVM bitcode in .bc link input",path);
     }
     if (n>=8 && (!memcmp(h,"!<arch>\n",8) || !memcmp(h,"!<thin>\n",8))) return path;
-    if (n==sizeof(h) && !memcmp(h,"\177ELF\2\1",6) &&
-        (h[16]==1 || h[16]==3) && !h[17] && h[18]==62 && !h[19]) return path;
-    error("not a Linux x86-64 ELF object, shared object, or archive",path);
+    uint16_t want_machine = o->target == TARGET_RV64 ? 243 :
+                            o->target == TARGET_AARCH64 ? 183 : 62;
+    if (n>=20 && !memcmp(h,"\177ELF\2\1",6) &&
+        (h[16]==1 || h[16]==3) && !h[17]) {
+        uint16_t machine = (uint16_t)h[18] | ((uint16_t)h[19] << 8);
+        if (machine == want_machine) {
+            if (o->target == TARGET_RV64 && n >= 52) {
+                uint32_t e_flags = (uint32_t)h[48] | ((uint32_t)h[49] << 8) |
+                                   ((uint32_t)h[50] << 16) | ((uint32_t)h[51] << 24);
+                /* EF_RISCV_FLOAT_ABI mask is 0x6; EF_RISCV_FLOAT_ABI_DOUBLE is 0x4. */
+                if ((e_flags & 0x6u) != 0x4u)
+                    error("RV64 ELF input does not use the LP64D double-float ABI", path);
+            }
+            return path;
+        }
+    }
+    const char *expected = o->target == TARGET_RV64
+        ? "not a Linux RV64 LP64D ELF object, shared object, or archive"
+        : o->target == TARGET_AARCH64
+        ? "not a Linux AArch64 ELF object, shared object, or archive"
+        : "not a Linux x86-64 ELF object, shared object, or archive";
+    error(expected,path);
 }
 static void publish(const char *src, const char *dst) {
     bool to_stdout=eq(dst,"-");
@@ -533,6 +753,41 @@ static void publish(const char *src, const char *dst) {
     fclose(in);
     if ((to_stdout?fflush(out):fclose(out))) error("write failed",dst);
 }
+#if defined(AIR_ENABLE_REFLECTION)
+/* Attach the encoded registry to the object the assembler just produced so
+ * airdb can read .air.reflect from a real compiled object, not only from a
+ * manually attached sidecar.  objcopy ships with the assembler toolchain. */
+static void embed_reflection(const Options *o, const char *src, const char *dst) {
+    Args cmd={0};
+    push(&cmd,"objcopy");
+    push(&cmd,"--add-section");
+    push(&cmd,cat(".air.reflect=",src));
+    push(&cmd,dst);
+    run(o,&cmd);
+    free(cmd.v);
+}
+/* The frontend's artifact is private scratch. Commit a complete sidecar
+ * only after successful assembly and primary output, without clobbering
+ * an old artifact or aliasing that output (even through another spelling). */
+static void publish_reflection(const char *src, const char *dst) {
+    FILE *in=fopen(src,"rb");
+    if(!in) error("cannot read temporary AIR reflection output",src);
+    const char *template=cat(dst,".tmp.XXXXXX");
+    int fd=mkstemp((char *)template);
+    if(fd<0) error("cannot create temporary AIR reflection output",dst);
+    push(&scratch,template);
+    FILE *out=fdopen(fd,"wb");
+    if(!out) error("cannot open temporary AIR reflection output",dst);
+    char buf[16384];
+    size_t n;
+    while ((n=fread(buf,1,sizeof buf,in))!=0)
+        if(fwrite(buf,1,n,out)!=n) error("cannot write AIR reflection output",dst);
+    if(ferror(in)) error("cannot read AIR reflection output",src);
+    fclose(in);
+    if(fclose(out)) error("cannot write AIR reflection output",dst);
+    if(link(template,dst)) error("cannot publish new AIR reflection output",dst);
+}
+#endif
 static void frontend(const Options *o, const Args *deps, const char *mode,
                      const char *destination, const char *source) {
     Args cmd={0};
@@ -551,6 +806,101 @@ static void frontend(const Options *o, const Args *deps, const char *mode,
     push(&cmd,"-o"); push(&cmd,destination); push(&cmd,source);
     run(o,&cmd);
     free(cmd.v);
+}
+static bool no_default_runtime(const char *option) {
+    const char *const modes[]={"-nostdlib","-nodefaultlibs","-r","--relocatable",NULL};
+    if (among(option,modes)) return true;
+    if (!prefix(option,"-Wl,")) return false;
+    /* Forwarded linker flags can request a relocatable/explicit-runtime
+       link just as direct driver switches can. */
+    for (const char *p=option+4;;) {
+        size_t n=strcspn(p,",");
+        for (const char *const *m=modes;*m;++m)
+            if (strlen(*m)==n&&!memcmp(p,*m,n)) return true;
+        if (!p[n]) return false;
+        p+=n+1;
+    }
+}
+static bool tool_on_path(const char *prog) {
+    if (!prog || !*prog) return false;
+    if (strchr(prog,'/')) return access(prog,X_OK)==0;
+    const char *path=getenv("PATH");
+    if (!path) return false;
+    size_t plen=strlen(prog);
+    for (const char *p=path;;) {
+        const char *sep=strchr(p,':');
+        size_t dlen=sep?(size_t)(sep-p):strlen(p);
+        char *cand=malloc(dlen+plen+2);
+        if (!cand) error("out of memory",NULL);
+        if (dlen) { memcpy(cand,p,dlen); cand[dlen]='/'; memcpy(cand+dlen+1,prog,plen+1); }
+        else memcpy(cand,prog,plen+1);
+        bool ok=access(cand,X_OK)==0;
+        free(cand);
+        if (ok) return true;
+        if (!sep) return false;
+        p=sep+1;
+    }
+}
+static bool probe_sysroot_file(const char *root, const char *rel) {
+    char *p=cat(root,rel);
+    bool ok=access(p,R_OK)==0;
+    free(p);
+    return ok;
+}
+static bool has_hosted_headers(const char *root, const char *triple) {
+    char *arch=cat(cat("/usr/include/",triple),"/stdio.h");
+    bool ok=probe_sysroot_file(root,arch) ||
+            probe_sysroot_file(root,"/usr/include/stdio.h") ||
+            probe_sysroot_file(root,"/include/stdio.h");
+    free(arch);
+    return ok;
+}
+static bool has_hosted_crt(const char *root, const char *triple, bool shared_lib) {
+    const char *crt=shared_lib?"crti.o":"crt1.o";
+    const char *dirs[]={"/usr/lib/","/usr/lib64/","/usr/lib/","/lib/","/lib64/","/lib/"};
+    for (size_t i=0;i<6;++i) {
+        char *rel=(i==0||i==3)?cat(cat(cat(dirs[i],triple),"/"),crt):cat(dirs[i],crt);
+        bool ok=probe_sysroot_file(root,rel);
+        free(rel);
+        if (ok) return true;
+    }
+    return false;
+}
+static void validate_cross_contract(const Options *o, bool linking) {
+    if (o->target==TARGET_X86_64 || o->dry) return;
+    bool has_c=false, hosted_link=linking, shared_lib=false;
+    for (size_t i=0;i<o->count;++i) {
+        InputKind k=o->inputs[i].kind;
+        const char *p=o->inputs[i].path;
+        if (k==C_SOURCE || k==C_PREPROCESSED || k==ASM_CPP) has_c=true;
+        if (k==LINK_OPTION) {
+            if (no_default_runtime(p) || eq(p,"-nostartfiles")) hosted_link=false;
+            if (eq(p,"-shared")) shared_lib=true;
+        }
+    }
+    if (o->sysroot && access(o->sysroot,R_OK)!=0)
+        error("target sysroot does not exist",o->sysroot);
+    if (!o->freestanding) {
+        bool need_headers=has_c && !o->nostdinc;
+        bool need_crt=hosted_link;
+        if (o->sysroot) {
+            if (need_headers && !has_hosted_headers(o->sysroot,o->target_triple))
+                error("hosted target sysroot is missing C headers (stdio.h); provide a valid --sysroot or pass -ffreestanding",o->sysroot);
+            if (need_crt && !has_hosted_crt(o->sysroot,o->target_triple,shared_lib))
+                error("hosted target sysroot is missing CRT startup objects; provide a valid --sysroot or pass -ffreestanding -nostdlib",o->sysroot);
+        } else {
+            char *defroot=cat("/usr/",o->target_triple);
+            char *multi_hdr=cat(cat("/usr/include/",o->target_triple),"/stdio.h");
+            bool ok_hdr=!need_headers || has_hosted_headers(defroot,o->target_triple) || access(multi_hdr,R_OK)==0;
+            bool ok_crt=!need_crt || has_hosted_crt(defroot,o->target_triple,shared_lib);
+            free(defroot);
+            free(multi_hdr);
+            if (!ok_hdr || !ok_crt)
+                error("hosted cross-target mode requires a target sysroot (--sysroot=<path> or /usr/<triple>) or -ffreestanding",o->target_triple);
+        }
+    }
+    if (linking && o->target!=TARGET_WASM64 && !tool_on_path(o->linker))
+        error("cross-target linker driver not found in PATH (install it or pass --air-linker=)",o->linker);
 }
 static void add_deps(const Options *o, Args *args, const char *raw, const char *output) {
     if (!o->dep) return;
@@ -639,7 +989,8 @@ static void assemble_native(const Options *o,InputKind kind,
     Args cmd={0};
     push(&cmd,o->assembler);
     if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))push(&cmd,"--gdwarf-5");
-    push(&cmd,o->mode16?"--32":"--64");
+    if(o->target==TARGET_X86_64) push(&cmd,o->mode16?"--32":"--64");
+    else if(o->target==TARGET_RV64) { push(&cmd,"-march=rv64gc"); push(&cmd,"-mabi=lp64d"); }
     extend(&cmd,&o->assembler_flags);
     push(&cmd,"-o");push(&cmd,object);push(&cmd,assembly);
     run(o,&cmd);free(cmd.v);
@@ -792,6 +1143,24 @@ static void emit_llvm_units(const Options *o) {
     }
 }
 static void compile(const Options *o) {
+#if defined(AIR_ENABLE_REFLECTION)
+    if(o->reflect_output) {
+        if(o->stage!=OBJECT||o->lto||o->emit_llvm||o->dep||o->holyc||o->jit||
+           o->target!=TARGET_X86_64||o->count!=1||
+           (o->inputs[0].kind!=C_SOURCE&&o->inputs[0].kind!=C_PREPROCESSED))
+            error("-freflection=FILE requires one native x86-64 C input with -c, without LTO or dependency output",NULL);
+        const char *primary=o->output?o->output:artifact(o->inputs[0].path,".o");
+        if(eq(primary,"-"))
+            error("AIR reflection requires a named object output",NULL);
+        if(eq(primary,o->reflect_output))
+            error("AIR reflection output must differ from the object output",primary);
+        if(!o->dry) {
+            struct stat st;
+            if(!lstat(o->reflect_output,&st)||errno!=ENOENT)
+                error("AIR reflection output must be a new file",o->reflect_output);
+        }
+    }
+#endif
     if (o->thin_jobs&&(o->lto!=LTO_THIN||o->stage!=LINK))
         error("--air-thin-jobs requires a -flto=thin executable link",NULL);
     if (o->emit_llvm) check_llvm(o);
@@ -812,8 +1181,11 @@ static void compile(const Options *o) {
         run(o,&cmd); free(cmd.v); return;
     }
     size_t sources=0, stdin_inputs=0;
+    bool has_c23_input=false;
     for (size_t i=0;i<o->count;++i) if (o->inputs[i].kind<ELF_INPUT) {
         ++sources;
+        if (o->inputs[i].kind==C_SOURCE||o->inputs[i].kind==C_PREPROCESSED)
+            has_c23_input=true;
         if (eq(o->inputs[i].path,"-")) ++stdin_inputs;
     }
     bool linking=o->stage==LINK;
@@ -824,6 +1196,20 @@ static void compile(const Options *o) {
     if ((o->depfile || o->dep_targets.n || o->phony) && !o->dep)
         error("dependency options require -M, -MM, -MD or -MMD",NULL);
     if (stdin_inputs>1) error("standard input can be used only once",NULL);
+    /* AIRBC is a single freestanding C translation unit written directly
+       as bytecode. It cannot be assembled or linked as a native object. */
+    bool emit_airbc=o->target==TARGET_AIRBC&&o->stage<=ASSEMBLY;
+    if(emit_airbc&&(o->stage!=OBJECT||!o->freestanding||o->count!=1||
+       !has_c23_input||o->holyc||o->jit||o->dep))
+        error("AIRBC code generation requires -c -ffreestanding and one C input",NULL);
+    /* Other unsupported C targets must not fall through to native x86-64. */
+    if (has_c23_input&&o->stage<=ASSEMBLY && !emit_airbc &&
+        o->target!=TARGET_X86_64&&o->target!=TARGET_AARCH64&&o->target!=TARGET_RV64&&
+        o->target!=TARGET_WASM64&&o->target!=TARGET_WASM32&&o->target!=TARGET_S390X&&
+        o->target!=TARGET_E2K)
+        error("C23 code generation is not implemented for this target "
+              "(supported: x86_64, aarch64, riscv64, s390x, e2k, wasm64)",o->target_triple);
+    validate_cross_contract(o,linking);
     if (setenv("AIRCC_AS",o->assembler,1)||
         (o->integrated_as?setenv("AIRCC_INTERNAL_AS","1",1):unsetenv("AIRCC_INTERNAL_AS")))
         error("cannot configure assembler",strerror(errno));
@@ -884,7 +1270,8 @@ static void compile(const Options *o) {
     bool parallel=o->lto==LTO_THIN&&linking&&!o->dry&&o->thin_jobs>1;
     Args link={0};
     push(&link,o->linker);
-    bool use_runtime=true;
+    if (o->target != TARGET_X86_64 && o->sysroot) push(&link,cat("--sysroot=",o->sysroot));
+    bool use_runtime = o->target == TARGET_X86_64;
     for (size_t i=0;i<o->count;++i) {
         InputKind kind=o->inputs[i].kind;
         const char *raw=o->inputs[i].path;
@@ -892,7 +1279,7 @@ static void compile(const Options *o) {
         if (kind>=ELF_INPUT&&!thin_object) {
             if (linking) {
                 bool bitcode=false;
-                const char *path=kind==ELF_INPUT&&!o->dry?prebuilt(raw,&bitcode):raw;
+                const char *path=kind==ELF_INPUT&&!o->dry?prebuilt(o,raw,&bitcode):raw;
                 /* In dry-run mode filenames need not exist. At least preserve
                    the explicit .bc contract in the reported link command. */
                 if (kind==ELF_INPUT && o->dry && eq(strrchr(basename_of(raw),'.'),".bc"))
@@ -902,7 +1289,7 @@ static void compile(const Options *o) {
                 if (bitcode) push(&link,"-Xlinker");
                 push(&link,path);
             }
-            if (kind==LINK_OPTION && (eq(raw,"-nostdlib") || eq(raw,"-nodefaultlibs") || eq(raw,"-r")))
+            if (kind==LINK_OPTION && no_default_runtime(raw))
                 use_runtime=false;
             continue;
         }
@@ -913,11 +1300,19 @@ static void compile(const Options *o) {
         const char *output=o->output;
         if (o->stage==DEPENDENCIES && o->depfile) output=o->depfile;
         if (!output) {
-            const char *suffix=o->stage==OBJECT?".o":o->stage==ASSEMBLY?".s":o->stage==DUMP_CIR?".cir":NULL;
+            const char *suffix=o->stage==OBJECT?(emit_airbc?".airbc":".o"):
+                o->stage==ASSEMBLY?".s":o->stage==DUMP_CIR?".cir":NULL;
             output=suffix?artifact(raw,suffix):"-";
         }
         Args deps={0};
         add_deps(o,&deps,raw,output);
+#if defined(AIR_ENABLE_REFLECTION)
+        const char *reflection=NULL;
+        if(o->reflect_output) {
+            reflection=scratch_path(stem,".air-reflect");
+            push(&deps,cat("--air-reflection-output=",reflection));
+        }
+#endif
         const char *full_blob=NULL;
         if(fat_compile) {
             full_blob=scratch_path(stem,".cirblob");
@@ -963,11 +1358,35 @@ static void compile(const Options *o) {
             const char *cir=scratch_path(stem,".cir");
             frontend(o,&deps,"--emit-cir",cir,path);
             if (!o->dry) publish(cir,output);
+        } else if (emit_airbc) {
+            const char *bc=scratch_path(stem,".airbc");
+            frontend(o,&deps,"--emit-air-bc",bc,path);
+            if(!o->dry) publish(bc,output);
         } else {
             const char *as=kind==ASM_INPUT?path:scratch_path(stem,".s");
-            if (kind!=ASM_INPUT) frontend(o,&deps,c_source?"--emit-air-asm":"-E",as,path);
+            /* Wasm64 C input is emitted as a finished binary module, not as
+               assembly for wasm-as. */
+            bool wasm_module=c_source&&(o->target==TARGET_WASM64||o->target==TARGET_WASM32)&&o->stage!=PREPROCESS;
+            if (kind!=ASM_INPUT)
+                frontend(o,&deps,wasm_module?(o->wasm_object?"--emit-wasm-object":"--emit-wasm-module")
+                                   :(c_source?"--emit-air-asm":"-E"),as,path);
             if (o->stage==ASSEMBLY) {
                 if (!o->dry) publish(as,output);
+            } else if (o->target==TARGET_E2K && kind!=ASM_INPUT) {
+                /* E2K has no external assembler/linker in this toolchain: the
+                   driver packs the AIR text into a self-contained ELF64
+                   executable (entry trampoline included). */
+                if (linking)
+                    error("E2K C23 output is a self-contained executable; compile with -c and run it under qemu-e2k",NULL);
+                const char *elf=scratch_path(stem,".e2k.elf");
+                if (!o->dry) {
+                    const char *why=aircc_e2k_pack_file(as,elf,"main");
+                    if (why) error(why,NULL);
+                    publish(elf,output);
+                }
+            } else if (wasm_module) {
+                if (linking) push(&link,as);
+                else if (!o->dry) publish(as,output);
             } else {
                 const char *obj=scratch_path(stem,".o");
                 assemble_native(o,kind,as,obj);
@@ -996,7 +1415,15 @@ static void compile(const Options *o) {
                         publish(wrapped,output);
                     }
                 } else if (linking) push(&link,obj);
-                else if (!o->dry) publish(obj,output);
+                else if (!o->dry) {
+                    publish(obj,output);
+#if defined(AIR_ENABLE_REFLECTION)
+                    if(reflection) {
+                        embed_reflection(o,reflection,output);
+                        publish_reflection(reflection,o->reflect_output);
+                    }
+#endif
+                }
             }
         }
         free(deps.v);
@@ -1005,11 +1432,58 @@ static void compile(const Options *o) {
         run_thin_jobs(o,jobs,queued);
         for (size_t i=0;i<queued;++i) free(jobs[i].flags.v);
     }
+    if (linking && (o->target==TARGET_WASM64||o->target==TARGET_WASM32)) {
+        if (o->wasm_object) {
+            /* Relocatable objects: let wasm-ld lay out memory and resolve
+               cross-object symbols. The initial memory must cover the frame
+               arena (the linker cannot see the frontend's frame addresses). */
+            if (!tool_on_path(o->linker))
+                error("Wasm linker not found in PATH (install wasm-ld or pass --air-linker=)",o->linker);
+            Args cmd={0};
+            push(&cmd,o->linker);
+            push(&cmd,o->target==TARGET_WASM64?"-mwasm64":"-mwasm32");
+            push(&cmd,"--no-entry"); push(&cmd,"--allow-undefined");
+            push(&cmd,"--initial-memory=1114112");
+            for(size_t i=1;i<link.n;i++)push(&cmd,link.v[i]);
+            push(&cmd,"-o"); push(&cmd,o->output?o->output:"a.out");
+            run(o,&cmd); free(cmd.v);
+        } else {
+            /* aircc emits a finished Wasm module, not a relocatable object, so
+               wasm-ld (which requires objects with a linking section) cannot
+               relink it. A single translation unit is already linked. */
+            if (link.n!=2)
+                error("Wasm linking of multiple objects needs relocatable Wasm objects "
+                      "(wasm-ld rejects finished modules)",o->target_triple);
+            if (!o->dry) publish(link.v[1],o->output?o->output:"a.out");
+        }
+        free(summaries.v); free(link.v); return;
+    }
     if (linking) {
         if (link.n==1) error("no link inputs",NULL);
         if (o->runtime && use_runtime) {
-            push(&link,o->dry?o->runtime:prebuilt(o->runtime,NULL));
+            push(&link,o->dry?o->runtime:prebuilt(o,o->runtime,NULL));
             push(&link,"-lm");
+        }
+        /* A support archive is pulled only for undefined posit operators.
+           This also covers .o and .a inputs without scanning their symbols.
+           Do not inherit a preceding --whole-archive from the user. The
+           archive's math helpers (powl, fmodl) resolve from libm, which is
+           a separate library on ELF targets. */
+        if (o->posit_runtime && use_runtime) {
+            push(&link,"-Wl,--push-state,--no-whole-archive,--as-needed");
+            push(&link,o->posit_runtime);
+            /* Extracted posit math can require libm (e.g. powl). Keep
+               it after the archive, and out of unused programs' DT_NEEDED. */
+            push(&link,"-lm");
+            push(&link,"-Wl,--pop-state");
+        }
+        /* 16-byte atomics call libatomic. Keep it after the objects that may
+           reference it and under --as-needed so programs that never do are
+           byte-identical; a freestanding link has to name the library. */
+        if (use_runtime) {
+            push(&link,"-Wl,--push-state,--as-needed");
+            push(&link,"-latomic");
+            push(&link,"-Wl,--pop-state");
         }
         push(&link,"-o"); push(&link,o->output?o->output:"a.out");
         run(o,&link);
@@ -1019,9 +1493,23 @@ static void compile(const Options *o) {
 }
 static void help(void) {
     puts("Usage: aircc [options] file...\n"
+#ifdef AIRCC_PAIRED_ENTRYPOINTS
+         "  --aiwnios ARG...    run the paired runtime with literal arguments\n"
+         "  -std=holyc --jit SOURCE.HC    compile and run one HolyC project entry\n"
+#endif
+#ifdef AIRCC_HOLYC_CLASSIC_ABI
+         "  -std=holyc --jit -mabi=native|legacy-aiwn|templeos-bridge [-mholytls-model=hosted] SOURCE.HC\n"
+#ifdef AIRCC_HOLYC_REGVA
+         "  -std=holyc --jit -mabi=aiwn-sysv SOURCE.HC  (private register variadic entries)\n"
+#endif
+#endif
          "  -E / -M / -MM       preprocess or emit Make dependencies\n"
+#if defined(AIR_ENABLE_REFLECTION) && !defined(AIR_C23_WASI_HOST)
+         "  -freflection=FILE   save optional .air.reflect data for one x86-64 C -c input\n"
+#endif
          "  -fsyntax-only       check syntax and types\n"
          "  --emit-cir          dump typed C IR\n"
+         "  --airbc-entry=NAME  select C symbol as entry 0 of an AIRBC bundle\n"
          "  -emit-llvm -S       write AIR-generated LLVM IR (experimental)\n"
          "  -emit-llvm -c       write LLVM bitcode via Clang (LTO mode optional)\n"
          "  -flto               experimental cross-TU C optimization (source-to-executable)\n"
@@ -1030,7 +1518,9 @@ static void help(void) {
          "  -flto=full          experimental merged CIR (sources or AIR Full LTO objects)\n"
          "  -S / -c             generate AIR assembly or a relocatable ELF object\n"
          "  -g / -g0           enable / disable native debug information\n"
-         "  -mabi=sysv|ms       default C function calling convention (ELF)\n"
+         "  -mabi=PRESET[,k=v]  select ABI/TLS profile (aiwnios-sysv, templeos-peephole, templeos-native, sysv, ms, aapcs64, lp64d, s390x, e2k, airbc, wasm64)\n"
+         "  -mtls-model=MODEL   host, fs-peephole, fs-gs-real, global-exec, local-exec, emulated\n"
+         "  --target=TRIPLE     x86_64-unknown-linux-gnu, aarch64-linux-gnu, riscv64-linux-gnu, s390x-linux-gnu, e2k-linux-gnu, airbc, wasm32-wasi, wasm64-wasi\n"
          "  -mlong-double-64 / -mlong-double-80    select the x86-64 long double ABI\n"
          "  -fno-exceptions    accepted (exception handling is unsupported)\n"
          "  -### / -v           show commands without / with execution\n"
@@ -1043,6 +1533,7 @@ static void help(void) {
          "  --air-licm / --no-air-licm               Guarded pure loop hoisting at -O2/-O3\n\n"
          "Linux x86-64 SysV. Links use GNU binutils and the system GCC link driver.");
 }
+#endif /* !AIR_C23_WASI_HOST */
 static bool version_requested(const Args *a) {
     bool yes=a->n==1 && eq(a->v[0],"-v");
     for (size_t i=0;i<a->n;++i) {
@@ -1052,6 +1543,7 @@ static bool version_requested(const Args *a) {
     }
     return yes;
 }
+#ifndef AIR_C23_WASI_HOST
 static void default_tools(Options *o) {
     const char *exe=realpath("/proc/self/exe",NULL);
     if (!exe) error("cannot locate aircc executable",strerror(errno));
@@ -1065,10 +1557,16 @@ static void default_tools(Options *o) {
         if (setenv("AIRC23_INCLUDE",include_path,1)) error("cannot configure bundled headers",strerror(errno));
     o->fe=env_or("AIRC23_FE",access(frontend_path,X_OK)?"airc23-fe":frontend_path);
     o->assembler=env_or("AIRCC_AS","as");
+    o->explicit_as=env_or("AIRCC_AS",NULL)!=NULL;
     o->llvm_clang=env_or("AIRCC_CLANG","clang");
     o->linker=env_or("AIRCC_LINKER","gcc");
+    o->explicit_linker=env_or("AIRCC_LINKER",NULL)!=NULL;
     o->runtime=env_or("AIRCC_RUNTIME",NULL);
+    const char *posit_archive=joinpath(dir,C23_POSIT_RT_ARCHIVE);
+    if(access(posit_archive,R_OK))posit_archive=joinpath(installed,C23_POSIT_RT_ARCHIVE);
+    if(!access(posit_archive,R_OK))o->posit_runtime=posit_archive;
 }
+#endif
 static bool plugin_query(const Args *a) {
     bool found=false;
     for(size_t j=0;j<a->n;j++) {
@@ -1078,15 +1576,57 @@ static bool plugin_query(const Args *a) {
     }
     return found;
 }
+#ifdef AIR_C23_WASI_HOST
+#include "wasi_driver.inc"
+#else
+/* Standalone AIR has no HolyC runtime; keep the driver's call site but make
+ * the HolyC personality unavailable. */
+static void dispatch_holyc(const Args *a) { (void)a; }
+#endif
+
 int main(int argc, char **argv) {
+#ifdef AIRCC_PAIRED_ENTRYPOINTS
+    /* The legacy shell owns its argument grammar, including literal @files.
+     * Choose the personality on raw argv, never on a response expansion or
+     * an option operand. The runtime binary is not this multicall driver. */
+    bool legacy=argc>0 && eq(basename_of(argv[0]),"aiwnios");
+    if (legacy && argc>1 && eq(argv[1],"--aircc")) {
+        ++argv; --argc; legacy=false;
+    } else if (legacy && argc>1 && (eq(argv[1],"-std=holyc") || eq(argv[1],"--jit"))) {
+        legacy=false;
+    } else if (!legacy && argc>1 && eq(argv[1],"--aiwnios")) {
+        ++argv; --argc; legacy=true;
+    }
+    if (legacy) {
+        check_paired_runtime();
+        argv[0]=(char *)AIRCC_HOLYC_EXECUTABLE;
+        execv(argv[0],argv);
+        error("cannot run Aiwnios companion",strerror(errno));
+    }
+#endif
     Args a={0};
     struct stat seen[32];
     for (int i=1;i<argc;++i) expand(&a,argv[i],seen,0);
+    dispatch_holyc(&a);
     const char *single=a.n==1?a.v[0]:NULL;
     if (eq(single,"--help") || eq(single,"-help")) { help(); return 0; }
     if (version_requested(&a)) { puts("aircc 0.2 (standalone C23 frontend; AIR x86-64 System V backend)"); return 0; }
     if (eq(single,"-dumpmachine") || eq(single,"-print-target-triple")) {
         puts("x86_64-unknown-linux-gnu"); return 0;
+    }
+    if (((a.n==2 && prefix(a.v[0],"--target=") && (eq(a.v[1],"-dumpmachine") || eq(a.v[1],"-print-target-triple"))) ||
+         (a.n==3 && eq(a.v[0],"-target") && (eq(a.v[2],"-dumpmachine") || eq(a.v[2],"-print-target-triple"))))) {
+        const char *t = a.n==2 ? a.v[0]+9 : a.v[1];
+        if (eq(t,"aarch64") || eq(t,"aarch64-linux-gnu") || eq(t,"aarch64-unknown-linux-gnu") || eq(t,"aarch64-none-elf")) {
+            puts("aarch64-linux-gnu"); return 0;
+        }
+        if (eq(t,"riscv64") || eq(t,"riscv64-linux-gnu") || eq(t,"riscv64-unknown-linux-gnu") || eq(t,"riscv64-none-elf")) {
+            puts("riscv64-linux-gnu"); return 0;
+        }
+        if (eq(t,"x86_64") || eq(t,"x86_64-linux-gnu") || eq(t,"x86_64-unknown-linux-gnu")) {
+            puts("x86_64-unknown-linux-gnu"); return 0;
+        }
+        error("unsupported target triple (supported: x86_64-unknown-linux-gnu, aarch64-linux-gnu, riscv64-linux-gnu)", t);
     }
     if (eq(single,"-dumpversion")) { puts("0.2"); return 0; }
     /* AIR exposes one native LP64 multilib; it lives in the default directory. */
@@ -1094,6 +1634,13 @@ int main(int argc, char **argv) {
     /* The lookup convention is to print the name unchanged for absent
        files. A GNU compatibility profile must not advertise GCC plugins. */
     if (plugin_query(&a)) { puts("plugin"); return 0; }
+#ifdef AIR_C23_WASI_HOST
+    Options o={.integrated_as=true};
+    default_tools(&o);
+    if (single && (eq(single,"-print-libgcc-file-name") || eq(single,"-print-search-dirs") ||
+                   prefix(single,"-print-file-name=") || prefix(single,"-print-prog-name=")))
+        error("host linker queries are not supported in WASI aircc",single);
+#else
     Options o={.integrated_as=AIR_C23_DEFAULT_INTEGRATED_AS!=0};
     default_tools(&o);
     if (single && (eq(single,"-print-libgcc-file-name") || eq(single,"-print-search-dirs") ||
@@ -1101,6 +1648,7 @@ int main(int argc, char **argv) {
         Args cmd={0};
         push(&cmd,o.linker); push(&cmd,single); run(&o,&cmd); return 0;
     }
+#endif
     parse(&o,&a);
     compile(&o);
     return 0;

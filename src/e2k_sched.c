@@ -9,7 +9,7 @@
  * chains without building the quadratic pairwise conflict graph. */
 enum {
   PRED = 224, CTPR = PRED + 32, TRAP = CTPR + 3, MEM = TRAP + 1,
-  MEM_BUCKETS = 256, TOKENS = MEM + 1 + MEM_BUCKETS,
+  MEM_BUCKETS = 256, VOL_ORDER = MEM + 1 + MEM_BUCKETS, TOKENS = VOL_ORDER + 1,
   MAX_READS = 8, LOOKAHEAD_BASE = 32, LOOKAHEAD_MAX = 64, CALENDAR = 32,
   PREP_CHANNEL = 6, PREP_MASK = 1u << PREP_CHANNEL,
   PLS_CHANNEL = 7, PLS_MASK = 1u << PLS_CHANNEL
@@ -30,7 +30,7 @@ typedef struct {
 
 typedef struct {
   const AirE2kInsn *insn;
-  unsigned iset, n, serial;
+  unsigned iset, n, serial, has_volatile;
   Node *node;
   Edge *edges;
   unsigned nedge, capacity;
@@ -168,7 +168,9 @@ static int data_edge(Graph *g, unsigned from, unsigned to, unsigned token, int s
   const AirE2kInsn *a = &g->insn[from], *b = &g->insn[to];
   AirE2kOpcode op = a->op;
   unsigned own = 1, other = 1;
-  if (token >= MEM) {
+  if (token == VOL_ORDER) {
+    /* Adjacent bundles at minimum; this token is not an ISA fence. */
+  } else if (token >= MEM) {
     if (load_op(b->op)) own = other = 2;
   } else if (token == TRAP) {
     /* Order potentially trapping integer division against guest memory. */
@@ -247,6 +249,9 @@ static int build_node(Graph *g, unsigned id) {
   Node *node = &g->node[id];
   const AirE2kInsn *i = &g->insn[id];
   unsigned k = 0, dst = NONE;
+  if (i->volatile_memory && (i->control != AIR_E2K_ALS || conditional(i) ||
+      i->speculative || i->memory || (!load_op(i->op) && !store_op(i->op))))
+    return 0;
 #if AIR_EXPERIMENTAL_E2K_UNROLL
   if (i->ordered_memory && (i->memory || i->control != AIR_E2K_ALS ||
       (!load_op(i->op) && !store_op(i->op)))) return 0;
@@ -303,6 +308,17 @@ static int build_node(Graph *g, unsigned id) {
   if (!unary(i->op) && !read_token(g, id, reg_id(i->src1), &k, 0)) return 0;
   if (!i->src2.kind && !read_token(g, id, reg_id((unsigned)i->src2.value), &k, 0))
     return 0;
+  if (g->has_volatile && (load_op(i->op) || store_op(i->op) || divider(i->op) ||
+      i->op == AIR_E2K_RWD)) {
+    /* Every earlier memory/trap operation must emit before a volatile
+     * access, and every later one after it. Pure arithmetic can still pack
+     * alongside a volatile instruction. */
+    if (i->volatile_memory) {
+      if (!write_token(g, id, VOL_ORDER)) return 0;
+    } else if (!read_token(g, id, VOL_ORDER, &k, 0)) {
+      return 0;
+    }
+  }
   if (load_op(i->op) || store_op(i->op)) {
     /* Only backend-owned slots may use a private alias id. A collision
      * only serializes unrelated slots; it cannot conceal a dependency. */
@@ -642,6 +658,9 @@ static int schedule_internal(const AirE2kInsn *insn, unsigned n, unsigned iset,
   g->iset = iset;
   g->n = n;
   g->serial = serial;
+  g->has_volatile = 0;
+  for (unsigned id = 0; id < n && !g->has_volatile; ++id)
+    g->has_volatile |= insn[id].volatile_memory;
   g->nedge = 0;
   s.size = 0;
   s.cycle = 0;

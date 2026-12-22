@@ -1,0 +1,45 @@
+#ifndef AIR_C23_IAS_ELF_WIRE_H
+#define AIR_C23_IAS_ELF_WIRE_H
+
+/* Private gABI and target psABI constants used by the assembler's ELF64
+   serializer. They describe the output format, not host structs or byte
+   order. Keep this out of public headers and TUs using a host <elf.h>. */
+enum {
+    EI_CLASS = 4, EI_DATA = 5, EI_VERSION = 6, EI_OSABI = 7, EI_ABIVERSION = 8,
+    ELFCLASS64 = 2, ELFDATA2LSB = 1, EV_CURRENT = 1, ELFOSABI_NONE = 0,
+    ET_REL = 1, EM_X86_64 = 62, EM_AARCH64 = 183, EM_RISCV = 243,
+    EF_RISCV_RVC = 0x1u, EF_RISCV_FLOAT_ABI = 0x6u, EF_RISCV_FLOAT_ABI_DOUBLE = 0x4u,
+    SHT_PROGBITS = 1, SHT_SYMTAB = 2, SHT_STRTAB = 3, SHT_RELA = 4,
+    SHT_NOTE = 7, SHT_NOBITS = 8, SHT_INIT_ARRAY = 14, SHT_FINI_ARRAY = 15,
+    SHT_PREINIT_ARRAY = 16,
+    SHF_WRITE = 1u << 0, SHF_ALLOC = 1u << 1, SHF_EXECINSTR = 1u << 2,
+    SHF_MERGE = 1u << 4, SHF_STRINGS = 1u << 5, SHF_INFO_LINK = 1u << 6,
+    SHF_LINK_ORDER = 1u << 7, SHF_GROUP = 1u << 9, SHF_TLS = 1u << 10,
+    SHF_COMPRESSED = 1u << 11, SHF_GNU_RETAIN = 1u << 21,
+    SHN_UNDEF = 0, SHN_LORESERVE = 0xff00, SHN_ABS = 0xfff1, SHN_COMMON = 0xfff2,
+    STB_LOCAL = 0, STB_GLOBAL = 1, STB_WEAK = 2,
+    STT_NOTYPE = 0, STT_OBJECT = 1, STT_FUNC = 2, STT_SECTION = 3, STT_TLS = 6,
+    STV_DEFAULT = 0, STV_INTERNAL = 1, STV_HIDDEN = 2, STV_PROTECTED = 3
+};
+enum {
+    R_X86_64_NONE = 0, R_X86_64_64 = 1, R_X86_64_PC32 = 2,
+    R_X86_64_GOT32 = 3, R_X86_64_PLT32 = 4, R_X86_64_GOTPCREL = 9,
+    R_X86_64_32 = 10, R_X86_64_32S = 11, R_X86_64_16 = 12, R_X86_64_PC16 = 13,
+    R_X86_64_8 = 14, R_X86_64_PC8 = 15,
+    R_X86_64_DTPMOD64 = 16, R_X86_64_DTPOFF64 = 17, R_X86_64_TPOFF64 = 18,
+    R_X86_64_TLSGD = 19, R_X86_64_TLSLD = 20, R_X86_64_DTPOFF32 = 21,
+    R_X86_64_GOTTPOFF = 22, R_X86_64_TPOFF32 = 23, R_X86_64_PC64 = 24,
+    R_X86_64_GOTOFF64 = 25, R_X86_64_GOTPC32 = 26, R_X86_64_GOT64 = 27,
+    R_X86_64_GOTPCREL64 = 28, R_X86_64_GOTPC64 = 29, R_X86_64_GOTPLT64 = 30,
+    R_X86_64_PLTOFF64 = 31, R_X86_64_SIZE32 = 32, R_X86_64_SIZE64 = 33,
+    R_X86_64_GOTPC32_TLSDESC = 34, R_X86_64_TLSDESC_CALL = 35,
+    R_X86_64_GOTPCRELX = 41, R_X86_64_REX_GOTPCRELX = 42
+};
+enum {
+    R_AARCH64_JUMP26 = 282, R_AARCH64_CALL26 = 283,
+    R_RISCV_JAL = 17
+};
+#define ELFMAG "\177ELF"
+#define SELFMAG 4
+#define ELF64_ST_INFO(bind, type) (((bind) << 4) + ((type) & 0x0f))
+#endif

@@ -3,9 +3,9 @@
 #include "ias_cfi.h"
 #include "ias_dwarf.h"
 #include "ias_elf.h"
+#include "ias_elf_wire.h"
 #include "ias_x64.h"
 #include <ctype.h>
-#include <elf.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -14,9 +14,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef SHF_GNU_RETAIN
-#define SHF_GNU_RETAIN (1u << 21)
-#endif
 
 /* AIR emits much of its native code as .byte plus explicit ELF relocations.
  * Intern symbols while reading, then settle aliases, references and differences
@@ -110,10 +107,8 @@ static size_t grow(As *a, size_t need, size_t old) {
     }                                                                          \
   } while (0)
 static char *dupstr(As *a, const char *s) {
-  char *p = strdup(s);
-  if (!p)
-    die(a, -1, "out of memory");
-  return p;
+  size_t len = strlen(s)+1;
+  return memcpy(resize(a, NULL, len, 1), s, len);
 }
 static uint32_t hashname(const char *p) {
   uint32_t h = 2166136261u;
@@ -897,7 +892,7 @@ static int mov_absolute_immediate(As *a, char *s, AirIasX64Insn *ins) {
   char replace[128];
   int n = snprintf(replace, sizeof replace, "%s $0%s", m, comma);
   if (n < 0 || (size_t)n >= sizeof replace ||
-      air_ias_x64_encode(replace, ins) != 1 || ins->reloc_type ||
+      air_ias_x64_encode(replace, ins) != 1 || ins->fixup_kind ||
       (ins->size != 5 && ins->size != 6) ||
       (ins->bytes[ins->size - 5] & 0xf8) != 0xb8)
     return 0;
@@ -985,7 +980,7 @@ static void statement(As *a, char *s) {
           k ? "invalid" : "unsupported", s);
     if (!ins.size || ins.size > sizeof ins.bytes)
       die(a, -1, "invalid encoder instruction length");
-    if (ins.reloc_type) {
+    if (ins.fixup_kind) {
       char *p = ins.symbol;
       /* Dot in an instruction means the instruction's site, before its
        * encoded bytes, represented as section-relative just like dot data. */
@@ -997,11 +992,18 @@ static void statement(As *a, char *s) {
       uint64_t addend = (uint64_t)ins.addend;
       if (dot)
         addend += a->sec[a->current].s.size;
-      int width = ins.reloc_type == R_X86_64_64 ? 8 : 4;
+      int width = 4;
+      int elf_kind;
+      switch (ins.fixup_kind) {
+      case AIR_X64_PC32: elf_kind=R_X86_64_PC32; break;
+      case AIR_X64_PLT32: elf_kind=R_X86_64_PLT32; break;
+      case AIR_X64_ABS32S: elf_kind=R_X86_64_32S; break;
+      default: die(a, -1, "invalid encoder fixup kind"); return;
+      }
       if (ins.reloc_offset > ins.size ||
           (unsigned)width > ins.size - ins.reloc_offset)
         die(a, -1, "invalid encoder fixup");
-      fixup(a, (Expr){id, -1, addend}, (int)ins.reloc_type, width,
+      fixup(a, (Expr){id, -1, addend}, elf_kind, width,
             a->sec[a->current].s.size + ins.reloc_offset, 0);
     }
     append(a, ins.bytes, ins.size, 0);
@@ -1337,6 +1339,33 @@ static void finish(As *a, FILE *out) {
                     a->errcap) != 0)
     a->status = -1;
 }
+/* MinGW has no POSIX getline. Preserve its counted binary input contract:
+ * CRLF and an unterminated final line reach the parser, including any NUL. */
+static int read_assembly_line(As *a, FILE *in, size_t *len) {
+#ifdef _WIN32
+  size_t count = 0;
+  int ch;
+  while ((ch = fgetc(in)) != EOF) {
+    if (count > SIZE_MAX - 2)
+      die(a, -1, "assembly line too large");
+    if (count + 2 > a->bufcap) {
+      size_t cap = grow(a, count + 2, a->bufcap);
+      a->buf = resize(a, a->buf, cap, 1);
+      a->bufcap = cap;
+    }
+    a->buf[count++] = (char)ch;
+    if (ch == '\n') break;
+  }
+  if (!count) return 0;
+  a->buf[count] = 0;
+  *len = count;
+#else
+  ssize_t count = getline(&a->buf, &a->bufcap, in);
+  if (count < 0) return 0;
+  *len = (size_t)count;
+#endif
+  return 1;
+}
 int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
                      unsigned flags, char *error, size_t error_cap) {
   if (!in || !out || (error_cap && !error))
@@ -1358,10 +1387,10 @@ int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
     a->current = simple_section(a, ".text");
     simple_section(a, ".data");
     simple_section(a, ".bss");
-    ssize_t n;
-    while ((n = getline(&a->buf, &a->bufcap, in)) >= 0) {
+    size_t n;
+    while (read_assembly_line(a, in, &n)) {
       ++a->line;
-      if (memchr(a->buf, 0, (size_t)n))
+      if (memchr(a->buf, 0, n))
         die(a, -1, "NUL in assembly input");
       if (!byte_line(a, a->buf))
         line(a, a->buf);

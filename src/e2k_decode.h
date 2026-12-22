@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /* Internal read-only disassembly bridge. The flat word layout is shared with
- * Aiwnios Src/UAsmE2K.HC, not the C compiler's bitfield/struct ABI. No address
+ * Aiwnios compiler/holyc/asm/UAsmE2K.HC, not the C compiler's bitfield/struct ABI. No address
  * obtained from the instruction is dereferenced, including literal pointers. */
 enum {
   AIR_E2K_DEC_HS, AIR_E2K_DEC_SS, AIR_E2K_DEC_CS0, AIR_E2K_DEC_CS1,

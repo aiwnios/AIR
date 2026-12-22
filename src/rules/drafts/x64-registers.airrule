@@ -1,0 +1,21 @@
+# Contract draft only. No generated C and no allocator or emitter consumer.
+register_rules 1
+
+packet x64_unsigned_word_divide
+  phase native_allocation
+  match reg| x64_udiv64(dividend:gpr64, divisor:gpr64, quotient:gpr64, high:gpr64)
+  require fixed(dividend, rax)
+  require tied(quotient, dividend)
+  require early_clobber(high, rdx)
+  require excludes(divisor, rax, rdx)
+end
+
+# Only the existing x64 64-bit unsigned divide expansion is modeled:
+# look up and, if needed, move divisor to a safe register, set RAX from the
+# dividend, clear RDX, divide, copy out the RAX quotient. RAX/RDX are canonical
+# GPR alias groups. These roles apply to short-lived machine operands after
+# any preparatory copies, not the homes of the input SSA values or the AIR
+# result. The source dividend and divisor may be the same SSA value.
+# Early-clobber refers to the packet's RDX setup before the divisor is read by
+# DIV, not a new annotation on the DIV instruction. The draft says nothing
+# about flag liveness, motion, traps, wider divides, or assigning a spill.

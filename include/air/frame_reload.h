@@ -10,7 +10,14 @@ typedef struct {
   int64_t offset;
   unsigned value, width, aux;
   AirType type;
+  unsigned origin; /* defining value for a store-forward entry */
 } AirReloadEntry;
+
+#if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
+#  include <air/rules/rewrite_frame_reload.h>
+#else
+#  include "bootstrap/rewrite_frame_reload.h"
+#endif
 
 typedef struct {
   AirReloadEntry entries[AIR_RELOAD_SLOTS];
@@ -19,7 +26,7 @@ typedef struct {
 
 static int air_reload_frame_enabled(const AirFunction *f) {
   return (f->frame_size > 0 || f->neg_span >= 16) &&
-         !f->nasms && !f->npins && !f->bc_fail_fn;
+         air_function_asm_memory_transparent(f) && !f->npins && !f->bc_fail_fn;
 }
 
 /* Keep the existing reload policy in cyclic functions. Reusing an
@@ -42,7 +49,8 @@ static int air_reload_may_loop(const AirFunction *f) {
 }
 
 static int air_reload_private_frame(const AirFunction *f) {
-  if (f->frame_size <= 0 || f->nasms || f->npins || f->bc_fail_fn) return 0;
+  if (f->frame_size <= 0 || !air_function_asm_memory_transparent(f) ||
+      f->npins || f->bc_fail_fn) return 0;
   unsigned loads=0;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
@@ -115,17 +123,62 @@ static unsigned air_reload_step(AirReloadCache *cache, const AirFunction *f,
                                 unsigned i, int extended) {
   const AirValue *v=&f->v[i];
   int64_t off;
+  if (air_mem_has_unknown_mode(v)) {
+    cache->count=0;
+    return i;
+  }
+  if (air_mem_is_volatile(v)) {
+    /* An unrelated volatile access cannot alias a private non-escaping
+     * frame slot, so only entries that fail the generated effect-ordering
+     * predicate are invalidated. The volatile access itself is never cached
+     * or forwarded across. */
+    if (!cache->count) return i;
+    int is_private=air_reload_private_frame(f);
+    unsigned width=air_reload_range(f,v,&off,extended);
+    int is_store=v->op==AIR_STORE;
+    unsigned kept=0;
+    for (unsigned j=0;j<cache->count;j++) {
+      const AirReloadEntry *entry=&cache->entries[j];
+      int entry_private=is_private && entry->offset<0;
+      int overlaps=width && !(off+width<=entry->offset || entry->offset+entry->width<=off);
+      if (air_rule_frame_effect_preserves_entry(
+              entry_private, width!=0, overlaps, is_store, 1, 0, 0))
+        cache->entries[kept++]=*entry;
+    }
+    cache->count=kept;
+    if (!kept) cache->next=0;
+    return i;
+  }
   if (v->op==AIR_LOAD) {
     unsigned width=air_reload_range(f,v,&off,extended);
     if (!width || !air_int_width(v->type)) return i;
     for (unsigned j=0;j<cache->count;j++) {
       const AirReloadEntry *entry=&cache->entries[j];
-      if (entry->offset==off && entry->width==width &&
-          (entry->aux==(unsigned)v->aux || entry->aux==UINT32_MAX) &&
-          entry->type==v->type && i-entry->value<=AIR_RELOAD_DISTANCE)
-        return entry->value;
+      if (entry->offset!=off || entry->width!=width || entry->type!=v->type) continue;
+      unsigned distance=i-entry->value;
+      if (entry->aux==UINT32_MAX) {
+        /* Store-to-load forwarding re-proves the exact store/load pair:
+           same private slot, width and type, with nothing between that
+           could write, order against or escape it. This is not a LOAD
+           entry. */
+        int64_t pair_offset;
+        if (distance<=AIR_RELOAD_DISTANCE &&
+            air_rule_frame_private_store_load(f,entry->origin,i,&pair_offset) &&
+            pair_offset==off) return entry->value;
+      } else if (air_rule_frame_cached_load_available(
+                     entry->aux, (unsigned)v->aux, width,
+                     entry->type == AIR_U64, v->type == AIR_U64, distance)) {
+        /* The 4-byte U64 pair also needs the draft's private-frame
+           ownership proof; every other exact width keeps the incumbent
+           policy. */
+        if (width != 4u) return entry->value;
+        int64_t pair_offset;
+        if (air_rule_frame_private_load_pair(f, entry->value, i, &pair_offset) &&
+            pair_offset == off)
+          return entry->value;
+      }
     }
-    air_reload_remember(cache,(AirReloadEntry){off,i,width,(unsigned)v->aux,v->type});
+    air_reload_remember(cache,(AirReloadEntry){off,i,width,(unsigned)v->aux,v->type,UINT32_MAX});
   } else if (v->op==AIR_STORE) {
     unsigned width=air_reload_range(f,v,&off,extended);
     if (!width) {
@@ -134,7 +187,9 @@ static unsigned air_reload_step(AirReloadCache *cache, const AirFunction *f,
       unsigned kept=0;
       for (unsigned j=0;j<cache->count;j++) {
         const AirReloadEntry *entry=&cache->entries[j];
-        if (off+width<=entry->offset || entry->offset+entry->width<=off)
+        int overlaps=!(off+width<=entry->offset || entry->offset+entry->width<=off);
+        if (air_rule_frame_effect_preserves_entry(
+                entry->offset<0, 1, overlaps, 1, 0, 0, 0))
           cache->entries[kept++]=*entry;
       }
       cache->count=kept;
@@ -144,10 +199,12 @@ static unsigned air_reload_step(AirReloadCache *cache, const AirFunction *f,
       const AirValue *value=&f->v[v->b];
       if (extended && !(v->aux&32) && air_int_width(value->type)==width*8 &&
           i-v->b<=AIR_RELOAD_DISTANCE)
-        air_reload_remember(cache,(AirReloadEntry){off,v->b,width,UINT32_MAX,value->type});
+        air_reload_remember(cache,(AirReloadEntry){off,v->b,width,UINT32_MAX,value->type,i});
     }
-  } else if (cache->count && v->op!=AIR_VSET && air_has_side_effect(v->op)) {
-    cache->count=0;
+  } else if (cache->count && v->op!=AIR_VSET && air_has_side_effect(v->op) &&
+             air_value_memory_barrier(f, v)) {
+    if (!air_rule_frame_effect_preserves_entry(0, 0, 0, 0, 0, 0, 1))
+      cache->count=0;
   }
   return i;
 }

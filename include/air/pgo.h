@@ -11,15 +11,27 @@
 extern "C" {
 #endif
 
+/* AIPGO001 profile file, version 2:
+ *   header: magic[8] | version u32 | nfuncs u32 | total_execs u64 | build_id u64 | reserved u64
+ *   record: cfg_hash u64 | nblocks u32 | name_len u16 | flags u16 | name | counts u64[n] | branch_prob u16[n]
+ * Version 1 (no build_id) profiles are rejected: they carry no build identity
+ * and could silently apply counts collected from a different source/flags
+ * configuration. `cfg_hash` stores a full air_pgo_fn_fingerprint(). */
 #define AIR_PGO_MAGIC "AIPGO001"
 #define AIR_PGO_MAGIC_LEN 8u
-#define AIR_PGO_VERSION 1u
+#define AIR_PGO_VERSION 2u
+#define AIR_PGO_HEADER_SIZE 40u
 #define AIR_PGO_PROB_NEUTRAL 32768u
 
-#define AIR_PGO_MAP_MAGIC "AIRPGO01"
+/* AIRPGO02 block-map trailer, version 2 (appended to HCRT2.BIN):
+ *   entries... | magic[8] | nfuncs u32 | total_counters u32 |
+ *   payload_bytes u64 | build_id u64
+ * The build id identifies the instrumented image so a training run records it
+ * in the profile header and a later use run can reject a stale profile. */
+#define AIR_PGO_MAP_MAGIC "AIRPGO02"
 #define AIR_PGO_MAP_MAGIC_LEN 8u
 #define AIR_PGO_MAP_ENTRY_HDR_SIZE 20u
-#define AIR_PGO_MAP_FOOTER_SIZE 24u
+#define AIR_PGO_MAP_FOOTER_SIZE 32u
 #define AIR_PGO_MAX_INSTRUMENT_BLOCKS 4096u
 
 /* Consumer-agnostic binary profile entry mapping (name, cfg_hash, nblocks)
@@ -39,6 +51,7 @@ typedef struct {
   unsigned count;
   unsigned cap;
   uint64_t total_execs;
+  uint64_t build_id; /* Identity of the instrumented build these counts came from. */
   unsigned *ht;
   unsigned ht_cap;
   uint32_t lock;
@@ -61,8 +74,9 @@ void air_pgo_profile_free(AirPgoProfile *prof);
 int air_pgo_profile_add(AirPgoProfile *prof, const char *name,
                         const uint64_t *counts, unsigned nblocks);
 
-/* Extended accumulation supporting a structural cfg_hash and optional cached
- * Q16 branch probabilities (may be NULL). */
+/* Extended accumulation supporting a function fingerprint (see
+ * air_pgo_fn_fingerprint(); 0 means an unhashed legacy entry) and optional
+ * cached Q16 branch probabilities (may be NULL). */
 int air_pgo_profile_add_ex(AirPgoProfile *prof, const char *name,
                            uint64_t cfg_hash, const uint64_t *counts,
                            unsigned nblocks, const uint16_t *branch_prob);
@@ -97,6 +111,26 @@ int air_pgo_profile_merge_save(const AirPgoProfile *prof, const char *path);
 /* Deterministic 64-bit FNV-1a structural CFG hash of f's block exit topology. */
 uint64_t air_pgo_cfg_hash(const AirFunction *f);
 
+/* Derive the build identity stored in profile/map headers from a caller
+ * configuration word (target ABI, optimization level, inline/tier switches...).
+ * Both the instrumented and the profile-consuming build must pass the same
+ * configuration word; the PGO environment variables themselves are excluded. */
+uint64_t air_pgo_build_id(uint64_t config_bits);
+
+/* Strong per-function identity: version tag, build id, function name, ABI
+ * parameters, variables, block topology and every IR operand (opcode, type,
+ * a/b/c, aux and non-address immediates). Two functions with identical block
+ * topology but different constants, operators or call targets get different
+ * fingerprints, so a profile trained on one source cannot be silently reused
+ * for a changed source. Address-like AIR_IMM operands consumed as direct call
+ * targets are excluded so ASLR/JIT layout does not destabilize the hash. */
+uint64_t air_pgo_fn_fingerprint(const AirFunction *f, const char *name,
+                               uint64_t build_id);
+
+/* Set/query the build identity expected/produced by a profile. */
+void air_pgo_profile_set_build_id(AirPgoProfile *prof, uint64_t build_id);
+uint64_t air_pgo_profile_get_build_id(const AirPgoProfile *prof);
+
 /* Derive saturated uint32_t block_counts[] and Q16 branch_prob[] from
  * raw_counts[0..ncounts-1]. Requires ncounts == f->nb. Returns 1 on success. */
 int air_pgo_derive_hints(const AirFunction *f, const uint64_t *raw_counts,
@@ -104,9 +138,12 @@ int air_pgo_derive_hints(const AirFunction *f, const uint64_t *raw_counts,
 
 void air_pgo_hints_free(AirPgoHints *h);
 
-/* Look up `name` in `prof` (preferring an exact cfg_hash match and falling back
- * to cfg_hash == 0 entries with matching nblocks), derive CFG-aware hints into
- * `out`, and attach `f->block_counts` and `f->branch_prob`. Returns 1 on match. */
+/* Look up `name` in `prof` by exact air_pgo_fn_fingerprint(f, name,
+ * prof->build_id) match. Only when the profile carries no build identity
+ * (build_id == 0) does it fall back to unhashed cfg_hash == 0 entries with
+ * matching nblocks, preserving legacy tests; a fingerprinted profile never
+ * wildcard-matches a changed function. Derives hints into `out` and attaches
+ * `f->block_counts` and `f->branch_prob`. Returns 1 on match. */
 int air_pgo_attach(AirFunction *f, const AirPgoProfile *prof,
                    const char *name, AirPgoHints *out);
 
@@ -116,8 +153,9 @@ int air_pgo_attach(AirFunction *f, const AirPgoProfile *prof,
  * callbacks). Returns the new value ID, or UINT32_MAX on OOM / overflow. */
 unsigned air_pgo_emit_value(AirFunction *f, AirValue v);
 
-/* Splice lightweight 64-bit block-entry counter increments (`cur = LOAD64(ptr);
- * next = ADD(cur, 1); STORE64(ptr, next)`) at the top of every basic block in `f`.
+/* Splice lightweight 64-bit block-entry counter increments
+ * (`lock xadd [ptr], 1` via AIR_ATOMIC_RMW) at the top of every basic block in
+ * `f`, so concurrently executing threads never lose counter updates.
  * `emit_counter_ptr(ctx, builder_f, block_idx)` emits IR value(s) producing the
  * uint64_t* address of block_idx's counter and returns that value ID (or
  * UINT32_MAX on failure). Leading AIR_ARG values stay at block entry; block
@@ -144,7 +182,7 @@ typedef struct {
 } AirPgoMapFn;
 
 /* AOT function-to-counter block map with deterministic little-endian
- * AIRPGO01 serialization. Reserve/finalize and serialize are synchronized.
+ * AIRPGO02 serialization. Reserve/finalize and serialize are synchronized.
  * Inspect fields or free/replace the map only with other users quiescent. */
 typedef struct {
   AirPgoMapFn *fns;
@@ -154,10 +192,14 @@ typedef struct {
   uint32_t max_counters; /* 0 = UINT32_MAX. */
   uint32_t pending_count;
   uint32_t lock;
+  uint64_t build_id; /* Embedded in the AIRPGO02 trailer for training runs. */
 } AirPgoMap;
 
 void air_pgo_map_init(AirPgoMap *map, uint32_t max_counters);
 void air_pgo_map_free(AirPgoMap *map);
+
+/* Set the build identity carried by the block map into HCRT2.BIN. */
+void air_pgo_map_set_build_id(AirPgoMap *map, uint64_t build_id);
 
 /* Reserve `nb` contiguous counters for `(name, cfg_hash)`. Returns 1 on success
  * and writes the starting counter index to `*base_idx_out`. */
@@ -165,18 +207,18 @@ int air_pgo_map_alloc(AirPgoMap *map, const char *name, uint32_t nb,
                       uint64_t cfg_hash, uint32_t *base_idx_out);
 
 /* Encode `map` in deterministic little-endian wire format followed by a
- * 24-byte AIRPGO01 footer into a newly malloc()d buffer. Returns 1 on success.
+ * 32-byte AIRPGO02 footer into a newly malloc()d buffer. Returns 1 on success.
  * Returns 0 (retry after instrumentation completes) while a reservation is
  * in flight, so an incomplete training map cannot be published. */
 int air_pgo_map_serialize(const AirPgoMap *map, uint8_t **buf_out,
                           size_t *size_out);
 
-/* Append the serialized AIRPGO01 block-map trailer to `path`. Writes total
+/* Append the serialized AIRPGO02 block-map trailer to `path`. Writes total
  * trailer byte count to `*bytes_written_out` if non-NULL. Returns 1 on ok. */
 int air_pgo_map_append_file(const AirPgoMap *map, const char *path,
                             size_t *bytes_written_out);
 
-/* Decode an AIRPGO01 block-map trailer from the tail of `image[0..size)`,
+/* Decode an AIRPGO02 block-map trailer from the tail of `image[0..size)`,
  * replacing `map->fns` on success and leaving `map` unchanged on failure.
  * Replace only when no code or worker is using the previous mapping. */
 int air_pgo_map_deserialize(AirPgoMap *map, const void *image, size_t size);
@@ -208,6 +250,7 @@ typedef struct {
   uint32_t use_lock;
   int use_loaded;
   int use_has_data;
+  uint64_t build_id; /* Expected build identity for loaded profiles. */
   uint32_t stat_matched;
   uint32_t stat_hot;
   uint32_t stat_cold;
@@ -217,6 +260,11 @@ typedef struct {
 void air_pgo_session_init(AirPgoSession *sess, uint64_t *counters,
                           uint32_t max_counters);
 void air_pgo_session_free(AirPgoSession *sess);
+
+/* Set the expected build identity (and the identity written by map/flush).
+ * A loaded profile whose header identity differs is rejected when hints are
+ * attached, never silently reused. */
+void air_pgo_session_set_build_id(AirPgoSession *sess, uint64_t build_id);
 
 /* Bind an external counter buffer (or pass NULL to unbind). */
 int air_pgo_session_bind_counters(AirPgoSession *sess, uint64_t *counters,

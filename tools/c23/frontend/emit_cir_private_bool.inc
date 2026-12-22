@@ -64,7 +64,7 @@ static void cprivate_bool_branches(CirModule *m){
     if(!candidate||!f->internal||f->weak||f->retain||f->section||f->variadic)continue;
     for(size_t b=0;b<f->len&&candidate;b++)for(size_t n=0;n<f->blocks[b].len;n++){
       const CirInst *i=&f->blocks[b].inst[n];
-      if(i->op==CIR_ASM||i->op==CIR_LABEL_MARK||i->op==CIR_INDIRECT_JUMP||cir_returns_twice(i))candidate=false;
+      if(cir_opaque_memory_barrier(i)||i->op==CIR_LABEL_MARK||i->op==CIR_INDIRECT_JUMP||cir_returns_twice(i))candidate=false;
     }
     if(!candidate)continue;
     escape.names[escape.count++]=(CLinkFn){f->name,j};

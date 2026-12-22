@@ -15,7 +15,15 @@ static CV caddr(CL *c,const Expr *e){
   case X_STRING:return cstring(c,e);
   case X_DEREF:return cexpr(c,e->a);
   case X_INDEX:{CV a=cexpr(c,e->a),b=cexpr(c,e->b);return cptroff(c,a,cscale(c,b,e->b->type,e->type,e->loc),e->loc);}
-  case X_FIELD:return cptroff(c,cexpr(c,e->a),cint(c,c->i64,e->field->offset,e->loc),e->loc);
+  case X_FIELD:{
+    const Expr *owner=e->a;
+    /* Selecting a member uses the containing lvalue's address, not a
+       value read of the whole aggregate. The member carries its inherited
+       volatile qualification and is accessed separately, if required. */
+    CV base=cvolatile_record(owner->type)&&p_expr_is_lvalue(owner)?
+            caddr(c,owner):cexpr(c,owner);
+    return cptroff(c,base,cint(c,c->i64,e->field->offset,e->loc),e->loc);
+  }
   case X_INIT_LIST:{
     if(e->of_type)ccapture(c,e->of_type);
     CV p=ctmp(c,e->type,e->loc);cinit(c,e->type,p,e);return p;
@@ -23,23 +31,47 @@ static CV caddr(CL *c,const Expr *e){
   default:fe_error(e->loc,"C IR: expression kind %d has no address",e->kind);
   }
 }
+/* Bit-field lowering works on a 64-bit carrier, or on a 128-bit carrier
+   when a field exceeds or crosses one word. */
+static CV ccarrier_bits(CL *c,Type *t,uint64_t lo,uint64_t hi,SrcLoc at){
+  if(t->bits<=64)return cint(c,t,lo,at);
+  return ci(c,(CirInst){.op=CIR_CONST,.type=cir_type(t),.imm=lo,.hi=hi,.loc=at});
+}
+static void cwidth_mask(unsigned n,uint64_t *lo,uint64_t *hi){
+  if(n>=128){*lo=*hi=~UINT64_C(0);}
+  else if(n>=64){*lo=~UINT64_C(0);*hi=n==64?0:(UINT64_C(1)<<(n-64))-1;}
+  else {*lo=(UINT64_C(1)<<n)-1;*hi=0;}
+}
+static void cbits_shift_left(uint64_t *lo,uint64_t *hi,unsigned n){
+  if(!n)return;
+  if(n>=128){*lo=*hi=0;}
+  else if(n>=64){*hi=*lo<<(n-64);*lo=0;}
+  else {*hi=(*hi<<n)|(*lo>>(64-n));*lo<<=n;}
+}
 static CV cfield_read(CL *c,const Expr *e,CV p){
   if(e->kind!=X_FIELD||!e->field->bit_width)return cload(c,e->type,p,e->loc);
   unsigned width=e->field->bit_width,off=e->field->bit_offset;
-  if(width>64||off+width>64)fe_error(e->loc,"wide packed bit-field not yet implemented in C IR");
-  Type *u=c->u64;
+  bool wide=width>64||off+width>64;
+  Type *u=wide?fe_integer(128,true,6):c->u64;
   Type byte=*c->u8;
   if(e->type->is_volatile)byte.is_volatile=true;
-  CV v=cint(c,u,0,e->loc);
+  CV v=ccarrier_bits(c,u,0,0,e->loc);
   for(unsigned i=0;i<(off+width+7)/8;i++){
     CV q=cptroff(c,p,cint(c,c->i64,i,e->loc),e->loc);
     CV b=ccast(c,&byte,cload(c,&byte,q,e->loc),u,e->loc);
-    if(i)b=cbinary(c,X_SHL,u,b,cint(c,u,i*8,e->loc),e->loc);
+    if(i)b=cbinary(c,X_SHL,u,b,ccarrier_bits(c,u,i*8,0,e->loc),e->loc);
     v=cbinary(c,X_OR,u,v,b,e->loc);
   }
-  if(off)v=cbinary(c,X_SHR,u,v,cint(c,u,off,e->loc),e->loc);
-  if(width<64){CV mask=cint(c,u,UINT64_MAX>>(64-width),e->loc);v=cbinary(c,X_AND,u,v,mask,e->loc);
-    if(!e->type->uns){CV sign=cint(c,u,UINT64_C(1)<<(width-1),e->loc);v=cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,v,sign,e->loc),sign,e->loc);}}
+  if(off)v=cbinary(c,X_SHR,u,v,ccarrier_bits(c,u,off,0,e->loc),e->loc);
+  if(width<u->bits){
+    uint64_t lo,hi;cwidth_mask(width,&lo,&hi);
+    v=cbinary(c,X_AND,u,v,ccarrier_bits(c,u,lo,hi,e->loc),e->loc);
+    if(!e->type->uns){
+      lo=0;hi=0;cwidth_mask(1,&lo,&hi);cbits_shift_left(&lo,&hi,width-1);
+      CV sign=ccarrier_bits(c,u,lo,hi,e->loc);
+      v=cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,v,sign,e->loc),sign,e->loc);
+    }
+  }
   return ccast(c,u,v,e->type,e->loc);
 }
 static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
@@ -47,21 +79,27 @@ static CV cwrite(CL *c,const Expr *lhs,CV p,CV v){
     fe_error(lhs->loc,"native volatile V4SF accesses are not implemented");
   if(lhs->kind==X_FIELD&&lhs->field->bit_width){
     unsigned w=lhs->field->bit_width,off=lhs->field->bit_offset;
-    if(w>64||off+w>64)fe_error(lhs->loc,"wide packed bit-field not yet implemented in C IR");
-    uint64_t mask=(UINT64_MAX>>(64-w))<<off;
-    Type *u=c->u64;Type byte=*c->u8;SrcLoc l=lhs->loc;CV bits=ccast(c,lhs->type,v,u,l);
+    bool wide=w>64||off+w>64;
+    Type *u=wide?fe_integer(128,true,6):c->u64;
+    uint64_t mlo,mhi;cwidth_mask(w,&mlo,&mhi);cbits_shift_left(&mlo,&mhi,off);
+    Type byte=*c->u8;SrcLoc l=lhs->loc;CV bits=ccast(c,lhs->type,v,u,l);
     if(lhs->type->is_volatile)byte.is_volatile=true;
-    if(off)bits=cbinary(c,X_SHL,u,bits,cint(c,u,off,l),l);
-    CV truncated=cbinary(c,X_AND,u,bits,cint(c,u,mask,l),l);
+    if(off)bits=cbinary(c,X_SHL,u,bits,ccarrier_bits(c,u,off,0,l),l);
+    CV truncated=cbinary(c,X_AND,u,bits,ccarrier_bits(c,u,mlo,mhi,l),l);
     for(unsigned i=0;i<(off+w+7)/8;i++){
-      uint8_t m=mask>>(i*8);CV q=cptroff(c,p,cint(c,c->i64,i,l),l);
-      CV tmp=i?cbinary(c,X_SHR,u,truncated,cint(c,u,8*i,l),l):truncated;
+      uint8_t m=(uint8_t)(i<8?mlo>>(i*8):mhi>>((i-8)*8));
+      CV q=cptroff(c,p,cint(c,c->i64,i,l),l);
+      CV tmp=i?cbinary(c,X_SHR,u,truncated,ccarrier_bits(c,u,8*i,0,l),l):truncated;
       CV b=ccast(c,u,tmp,&byte,l);
       if(m!=255)b=cbinary(c,X_OR,&byte,b,cbinary(c,X_AND,&byte,cload(c,&byte,q,l),cint(c,&byte,(unsigned char)~m,l),l),l);
       cstore(c,&byte,q,b,l);
     }
-    if(off)truncated=cbinary(c,X_SHR,u,truncated,cint(c,u,off,l),l);
-    if(w<64&&!lhs->type->uns){CV sign=cint(c,u,UINT64_C(1)<<(w-1),l);truncated=cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,truncated,sign,l),sign,l);}
+    if(off)truncated=cbinary(c,X_SHR,u,truncated,ccarrier_bits(c,u,off,0,l),l);
+    if(w<u->bits&&!lhs->type->uns){
+      uint64_t lo,hi;lo=0;hi=0;cwidth_mask(1,&lo,&hi);cbits_shift_left(&lo,&hi,w-1);
+      CV sign=ccarrier_bits(c,u,lo,hi,l);
+      truncated=cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,truncated,sign,l),sign,l);
+    }
     return ccast(c,u,truncated,lhs->type,l);
   }
   cstore(c,lhs->type,p,v,lhs->loc);return v;
@@ -151,6 +189,118 @@ static CV ccomplex_multiply(CL *c,Type *t,CComplexPair a,CComplexPair b,SrcLoc l
   for(unsigned n=0;n<4;n++)call->arg_types[n]=cir_type(component);
   return ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(t),.loc=l,
     .sym=symbol,.call=call});
+}
+static CV cposit_call(CL *c,const char *symbol,Type *result,CV *args,
+                      Type **types,unsigned n,SrcLoc at){
+  CirCall *call=cir_call_alloc(n,0,true);
+  for(unsigned i=0;i<n;i++){call->args[i]=args[i];call->arg_types[i]=cir_type(types[i]);}
+  cir_add_visibility(c->m,(CirVisibility){symbol,FE_VIS_HIDDEN,false},at);
+  return ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(result),.loc=at,.sym=symbol,.call=call});
+}
+static CV cposit_truth(CL *c,Type *s,CV v,SrcLoc at){
+  CV zero=cint(c,s,0,at), nar=cint(c,s,UINT64_C(1)<<(s->bits-1),at);
+  CV nonzero=cbinary(c,X_NE,c->sint,v,zero,at);
+  CV not_nar=cbinary(c,X_NE,c->sint,v,nar,at);
+  return cbinary(c,X_AND,c->sint,nonzero,not_nar,at);
+}
+/* Keep the wide helper's exact conversion, then clip to the actual
+ * destination range before narrowing. Blend using a full-width 0/-1 mask
+ * so the extra bounds do not introduce new control-flow edges. */
+static CV cposit_bound_int(CL *c,Type *wide,CV v,uint64_t limit,
+                           ExprKind cmp,SrcLoc at){
+  CV bound=cint(c,wide,limit,at);
+  CV outside=cbinary(c,cmp,c->sint,v,bound,at);
+  CV bit=ccast(c,c->sint,outside,wide,at);
+  CV mask=cbinary(c,X_SUB,wide,cint(c,wide,0,at),bit,at);
+  CV delta=cbinary(c,X_XOR,wide,v,bound,at);
+  return cbinary(c,X_XOR,wide,v,cbinary(c,X_AND,wide,delta,mask,at),at);
+}
+#define CPOSIT_SYM(op) (s->bits==32?C23_POSIT_RT_SYMBOL(32,op):C23_POSIT_RT_SYMBOL(64,op))
+#define CPOSIT_TSYM(op) (t->bits==32?C23_POSIT_RT_SYMBOL(32,op):C23_POSIT_RT_SYMBOL(64,op))
+static CV cposit_cast(CL *c,Type *s,CV v,Type *t,SrcLoc at){
+  if(s==t)return v;
+  if(s->kind==TY_POSIT&&t->kind==TY_POSIT&&s->bits==t->bits)return v;
+  if(s->kind==TY_POSIT&&fe_is_bool(t))return cposit_truth(c,s,v,at);
+  if(s->kind==TY_POSIT&&t->kind==TY_POSIT){
+    const char *symbol=t->bits==32?C23_POSIT_RT_SYMBOL(32,from_posit64)
+                                  :C23_POSIT_RT_SYMBOL(64,from_posit32);
+    return cposit_call(c,symbol,t,&v,&s,1,at);
+  }
+  if(s->kind==TY_POSIT){
+    if(fe_is_integer(t)){
+      bool uns=t->uns||fe_is_bool(t);
+      Type *wide=uns?c->u64:c->i64;
+      const char *symbol=uns?CPOSIT_SYM(to_u64):CPOSIT_SYM(to_i64);
+      CV w=cposit_call(c,symbol,wide,&v,&s,1,at);
+      if(t->bits&&t->bits<64){
+        uint64_t span=UINT64_C(1)<<(t->bits-!uns);
+        w=cposit_bound_int(c,wide,w,span-1,X_GT,at);
+        if(!uns)w=cposit_bound_int(c,wide,w,0-span,X_LT,at);
+      }
+      return ccast(c,wide,w,t,at);
+    }
+    if(t->kind==TY_FLOAT){
+      /* x87 long double represents all Posit significand bits. */
+      if(t->bits==80)return cposit_call(c,CPOSIT_SYM(to_ld),t,&v,&s,1,at);
+#if AIR_POSIT_EXACT_F32
+      if(s->bits==64&&t->bits==32)
+        return cposit_call(c,CPOSIT_SYM(to_f32),t,&v,&s,1,at);
+#endif
+      /* A P32 is exact in binary64, but a P64 is not: to_f64 would round
+         before the target rounds again to F32 or F80. Long double holds
+         every posit exactly, so round once from it in that case. */
+      if(s->bits==64&&t->bits!=64){
+        Type *ld=fe_basic(TY_FLOAT,80);
+        const char *symbol=CPOSIT_SYM(to_ld);
+        return ccast(c,ld,cposit_call(c,symbol,ld,&v,&s,1,at),t,at);
+      }
+      Type *d=fe_basic(TY_FLOAT,64);
+      const char *symbol=CPOSIT_SYM(to_f64);
+      return ccast(c,d,cposit_call(c,symbol,d,&v,&s,1,at),t,at);
+    }
+  }
+  if(t->kind==TY_POSIT){
+    if(fe_is_integer(s)){
+      bool uns=s->uns||fe_is_bool(s);
+      Type *wide=uns?c->u64:c->i64;
+      CV w=ccast(c,s,v,wide,at);
+      const char *symbol=uns?CPOSIT_TSYM(from_u64):CPOSIT_TSYM(from_i64);
+      return cposit_call(c,symbol,t,&w,&wide,1,at);
+    }
+    if(s->kind==TY_FLOAT){
+      /* F32/F64 widen to binary64 exactly; a long double must not be
+         narrowed to binary64 before the one posit rounding. */
+      if(s->bits>64){
+        const char *symbol=CPOSIT_TSYM(from_ld);
+        return cposit_call(c,symbol,t,&v,&s,1,at);
+      }
+      Type *d=fe_basic(TY_FLOAT,64);
+      CV w=ccast(c,s,v,d,at);
+      const char *symbol=CPOSIT_TSYM(from_f64);
+      return cposit_call(c,symbol,t,&w,&d,1,at);
+    }
+  }
+  fe_error(at,"internal: invalid posit cast");
+  return 0;
+}
+#undef CPOSIT_SYM
+#undef CPOSIT_TSYM
+static CV cposit_arithmetic(CL *c,Type *t,ExprKind op,CV a,CV b,SrcLoc at){
+  static const char *const symbols[2][4]={
+    {C23_POSIT_RT_SYMBOL(32,add), C23_POSIT_RT_SYMBOL(32,sub), C23_POSIT_RT_SYMBOL(32,mul), C23_POSIT_RT_SYMBOL(32,div)},
+    {C23_POSIT_RT_SYMBOL(64,add), C23_POSIT_RT_SYMBOL(64,sub), C23_POSIT_RT_SYMBOL(64,mul), C23_POSIT_RT_SYMBOL(64,div)}
+  };
+  if(t->kind!=TY_POSIT||(t->bits!=32&&t->bits!=64)||(op!=X_ADD&&op!=X_SUB&&op!=X_MUL&&op!=X_DIV))
+    fe_error(at,"internal: invalid typed posit arithmetic");
+  const char *symbol=symbols[t->bits==64][op==X_ADD?0:op==X_SUB?1:op==X_MUL?2:3];
+  CirType word=cir_type(t);
+  CirCall *call=cir_call_alloc(2,0,true);
+  call->args[0]=a;call->args[1]=b;
+  call->arg_types[0]=call->arg_types[1]=word;
+  /* A hidden undefined reference must bind in the final link, never
+     through ELF interposition or the public air_posit* API. */
+  cir_add_visibility(c->m,(CirVisibility){symbol,FE_VIS_HIDDEN,false},at);
+  return ci(c,(CirInst){.op=CIR_CALL,.type=word,.loc=at,.sym=symbol,.call=call});
 }
 static CV ccomplex_compare(CL *c,const Expr *e){
   Type *x=e->a->type,*y=e->b->type;
@@ -429,14 +579,9 @@ static CV cexpr(CL *c,const Expr *e){
   case X_X64_CRC32:
     a=cexpr(c,e->a);b=cexpr(c,e->b);
     return ci(c,(CirInst){.op=CIR_X64_CRC32,.type=cir_type(t),.a=a,.b=b,.imm=e->integer,.loc=l});
-  case X_X64_PAUSE:{
-    /* x86 PAUSE is a hint, not a hardware fence. The source builtin also
-       acts as a compiler memory barrier, just like asm volatile w/ memory. */
-    CirAsm *a=fe_alloc(sizeof(*a));
-    *a=(CirAsm){.text="pause",.extended=true,.is_volatile=true,.serial=++*c->asmserial};
-    fe_strpush(&a->clobbers,"memory");
-    ci(c,(CirInst){.op=CIR_ASM,.asm_data=a,.loc=l});return 0;
-  }
+  case X_X64_PAUSE:
+    ci(c,(CirInst){.op=CIR_X64_PAUSE,.loc=l});
+    return 0;
   case X_PREFETCH:{
     /* Baseline x86-64 uses the same SSE hint for read/write, like GCC
        without optional PREFETCHW. The hint has no architectural memory
@@ -473,9 +618,11 @@ static CV cexpr(CL *c,const Expr *e){
       CV sp=ci(c,(CirInst){.op=CIR_STACK_SAVE,.type=cir_type(c->ptr),.loc=l});
       return ccast(c,c->ptr,sp,t,l);
     }
+    if(cvolatile_record(t)&&p_expr_is_lvalue(e))fe_error(l,"whole volatile struct/union reads are not implemented");
     p=caddr(c,e);return t->kind==TY_ARRAY||t->kind==TY_FN||crecord(t)?p:cfield_read(c,e,p);
   case X_CAST: {
     CV value=cexpr(c,e->a);
+    if(e->posit_bits)return value;
     if(e->of_type)ccapture(c,e->of_type);
     Type *src=e->a->type;
     if(t->kind==TY_COMPLEX&&src->kind==TY_COMPLEX&&t->base->bits!=src->base->bits){
@@ -493,6 +640,53 @@ static CV cexpr(CL *c,const Expr *e){
   case X_FRAME_ADDRESS:case X_RETURN_ADDRESS:return ci(c,(CirInst){.op=e->kind==X_FRAME_ADDRESS?CIR_FRAME_ADDRESS:CIR_RETURN_ADDRESS,.type=cir_type(t),
     .imm=e->integer,.loc=l});
   case X_NEG:case X_NOT:case X_BNOT:return cunary(c,e->kind,e->a->type,cexpr(c,e->a),t,l);
+  case X_POSIT_CMP: {
+    /* Posit 2022 §5.3 compares encodings as signed two's-complement
+       integers of the same width, including NaR first. Evaluate the
+       actual source operands before reinterpreting their bits. */
+    a=cexpr(c,e->a);b=cexpr(c,e->b);
+    ExprKind op=(ExprKind)e->integer;
+    Type *word=e->a->type;
+    if(op!=X_EQ&&op!=X_NE){
+      /* Ordering is the signed integer order of the encoding words. This is
+         a representation reinterpretation, never a numeric conversion: NaR
+         and every finite pattern must keep its exact bits. */
+      word=fe_integer(word->bits,false,word->bits==32?3:4);
+      a=cv(c,CIR_CAST,word,a,0,l);
+      b=cv(c,CIR_CAST,word,b,0,l);
+    }
+    return cbinary(c,op,word,a,b,l);
+  }
+  case X_POSIT_NEG:
+    /* Zero is the all-zero posit of this exact format. The existing
+       subtraction helper preserves canonical zero and NaR. */
+    a=cexpr(c,e->a);b=cint(c,t,0,l);
+    return cposit_arithmetic(c,t,X_SUB,b,a,l);
+  case X_POSIT_ARITH:
+    a=cexpr(c,e->a);b=cexpr(c,e->b);
+    return cposit_arithmetic(c,t,(ExprKind)e->integer,a,b,l);
+  case X_POSIT_STRING: {
+    a=cexpr(c,e->a);
+    const char *symbol=e->posit_op?C23_POSIT_RT_SYMBOL(64,string)
+                                  :C23_POSIT_RT_SYMBOL(32,string);
+    return cposit_call(c,symbol,t,&a,&e->a->type,1,l);
+  }
+  case X_POSIT_MATH: {
+    const Expr *operands[3]={e->a,e->b,e->c};
+    CV args[3];Type *types[3];unsigned n=0;
+    for(;n<(e->posit_op==7?3u:1u);n++){
+      if(!operands[n])fe_error(l,"internal: missing posit math operand");
+      args[n]=cexpr(c,operands[n]);types[n]=operands[n]->type;
+    }
+#define CPOSIT_MATH_SYM(op) (t->bits==32?C23_POSIT_RT_SYMBOL(32,op):C23_POSIT_RT_SYMBOL(64,op))
+    const char *symbol=e->posit_op==1?CPOSIT_MATH_SYM(fabs):e->posit_op==2?CPOSIT_MATH_SYM(sqrt):
+      e->posit_op==3?CPOSIT_MATH_SYM(trunc):e->posit_op==4?CPOSIT_MATH_SYM(floor):
+      e->posit_op==5?CPOSIT_MATH_SYM(ceil):e->posit_op==6?CPOSIT_MATH_SYM(round):
+      e->posit_op==7?CPOSIT_MATH_SYM(fma):NULL;
+#undef CPOSIT_MATH_SYM
+    if(!symbol)fe_error(l,"internal: unknown posit math operation");
+    return cposit_call(c,symbol,t,args,types,n,l);
+  }
   case X_EQ:case X_NE:
     if(e->a->type->kind==TY_COMPLEX||e->b->type->kind==TY_COMPLEX)return ccomplex_compare(c,e);
     /* fall through */
@@ -568,6 +762,10 @@ static CV cexpr(CL *c,const Expr *e){
     p=caddr(c,e->a);
     if(!e->integer)return cwrite(c,e->a,p,cexpr(c,e->b));
     Type *ct=e->c?e->c->type:t,*rt=e->b->type;
+    if(t->kind==TY_POSIT){
+      a=cfield_read(c,e->a,p);b=cexpr(c,e->b);
+      return cwrite(c,e->a,p,cposit_arithmetic(c,ct,(ExprKind)e->integer,a,b,l));
+    }
     if(e->integer==X_MUL&&ct->kind==TY_COMPLEX){
       bool to_complex=t->kind==TY_COMPLEX;
       CV old=to_complex?p:cfield_read(c,e->a,p);

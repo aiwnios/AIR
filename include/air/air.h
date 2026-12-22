@@ -27,10 +27,20 @@ typedef struct {
   size_t size;
 } AirMachineCode;
 
+/* Internal marker: an AIR_IMM in this range carries a symbol id for a Wasm
+ * object's table-index relocation (base + symbol id). */
+#define AIR_WASM_TABLE_ADDR_BASE UINT64_C(0x7FFF000000000000)
+
 typedef enum {
   AIR_RELOC_X64_DATA, AIR_RELOC_X64_SHORT_ADDR, AIR_RELOC_X64_SHORT_CALL,
   AIR_RELOC_AARCH64_REL, AIR_RELOC_RV64_REL, AIR_RELOC_RAW,
   AIR_RELOC_WASM_I64, /* 10-byte i64.const signed LEB128 absolute address. */
+  AIR_RELOC_WASM_FUNC, /* Wasm object: function index LEB at `site`. */
+  AIR_RELOC_WASM_GLOBAL, /* Wasm object: global index LEB at `site`. */
+  AIR_RELOC_WASM_MEMADDR, /* Wasm object: memory address LEB at `site`; id is
+                             a data-entry index, addend an offset within it. */
+  AIR_RELOC_WASM_TABLE, /* Wasm object: table index at `site`; id is a symbol. */
+  AIR_RELOC_WASM_TYPE,  /* Wasm object: call_indirect type index at `site`. */
   AIR_RELOC_E2K_LITERAL64, /* 8 bytes: LE high word followed by LE low word. */
   AIR_RELOC_S390X_REL, /* 6-byte larl with 32-bit signed halfword disp at +2. */
   AIR_RELOC_X64_ABS32, AIR_RELOC_X64_ABS32S, /* ELF absolute 32-bit address */
@@ -48,6 +58,7 @@ typedef struct {
 typedef struct {
   AirReloc *items;
   size_t count;
+  size_t cap; /* capacity, so appends never shrink a pre-reserved array */
 } AirRelocs;
 
 typedef struct {
@@ -78,6 +89,14 @@ int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *code,
 /* Optional host-runtime binding names and ABI constants for Wasm AUX/JIT/AOT
  * emission. Zero/NULL fields select the default runtime bindings cleanly so
  * embedders can decouple import names and word-ABI width from any single host. */
+/* Signature of one call site, for call_indirect type selection. `params` is
+ * borrowed for the duration of the call to the resolver. */
+typedef struct {
+  unsigned nparams;
+  const AirType *params;
+  AirType ret;
+} AirWasmCallSig;
+
 typedef struct {
   unsigned fixed_word_argc;    /* 0 defaults to 16 fixed i64 argument words. */
   const char *import_module;   /* NULL defaults to "env". */
@@ -91,6 +110,20 @@ typedef struct {
   const char *table_index_sym; /* NULL defaults to "__aiwn_table_index". */
   const char *exn_tag_sym;     /* NULL defaults to "__aiwn_exn_tag". */
   unsigned bundle_import_base; /* 0 defaults to 5 leading bundle imports. */
+  int plain_calls;             /* Bundle bodies: plain call_indirect with an
+                                  i64 table index, no runtime JIT bridge. */
+  int memory32;                /* Bundle bodies: memory32 instead of memory64. */
+  /* Optional per-call signature resolution (see AirWasmJitOptions). */
+  int (*call_signature)(void *ctx, const AirFunction *f, unsigned value_id,
+                        const AirCall *call, AirWasmCallSig *out);
+  void *call_signature_ctx;
+  const AirWasmCallSig *call_types;
+  unsigned ncall_types;
+  /* Relocatable Wasm object output: record index relocations and name the
+   * synthesized frame symbols in the caller's symbol table. */
+  int object_relocs;
+  unsigned frame_cell_symbol;
+  unsigned frame_global_symbol;
 } AirWasmRuntimeProfile;
 
 /* Wasm64 JIT with cooperative polling on backward edges. The linker must
@@ -104,9 +137,27 @@ typedef struct {
   uint64_t suspend[4]; /* Optional indirect host indices requiring JSPI. */
   AirWasmCallee (*classify)(uint64_t); /* Constants only; NULL uses guest_base. */
   const AirWasmRuntimeProfile *profile; /* NULL uses default runtime bindings. */
+  int plain_indirect_calls; /* Emit call_indirect directly instead of the
+                               runtime JIT bridge for indirect calls. */
+  /* Optional per-call signature resolution for standard-ABI modules. The
+   * emitter dedupes type-section entries by signature and pads call arguments
+   * to the callee's parameter count. Returning 0 keeps the legacy single
+   * signature (index 0) for that call. Only used when `bundle` is false. */
+  int (*call_signature)(void *ctx, const AirFunction *f, unsigned value_id,
+                        const AirCall *call, AirWasmCallSig *out);
+  void *call_signature_ctx;
+  /* Authoritative module type list for call_indirect indices. Required for
+   * body-only emission with a resolver: the emitter dedupes call signatures
+   * against it and fails if one is missing. */
+  const AirWasmCallSig *call_types;
+  unsigned ncall_types;
 } AirWasmJitOptions;
 int air_compile_wasm_jit_runtime(AirFunction *f, AirMachineCode *code, AirRelocs *relocs,
                                  AirCompileError *error, const AirWasmJitOptions *options);
+/* Standard-ABI Wasm module with optional per-call signature resolution. */
+int air_compile_wasm_module(AirFunction *f, int memory64, AirMachineCode *code,
+                           AirRelocs *relocs, AirCompileError *error,
+                           const AirWasmJitOptions *options);
 /* Body for a late-linked Wasm64 bundle. Includes local decls and final end,
  * but no size prefix/sections. Uses the configured bundle imports. */
 int air_compile_wasm_bundle_body(AirFunction *f, AirMachineCode *body,

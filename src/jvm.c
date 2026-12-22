@@ -1272,6 +1272,10 @@ static const char *validate_function(const AirFunction *f,int native_memory,int 
     /* Module mode already permits scalar loads/stores and explicit calls.
      * Frame addresses are the only extra opcode required for checked code.
      * Do not enable native-only helpers (atomics, segment loads, vectors). */
+    if (air_mem_is_volatile(&f->v[i]) || air_mem_has_unknown_mode(&f->v[i])) {
+      *line=(unsigned)f->v[i].line;
+      return "unsupported AIR memory mode on JVM";
+    }
     if (checked && f->v[i].op==AIR_FRAME_ADDR) continue;
     if (f->v[i].op==AIR_SEG_LOAD) has_context=1;
     const char *why=unsupported(f->v[i].op,native_memory,module);

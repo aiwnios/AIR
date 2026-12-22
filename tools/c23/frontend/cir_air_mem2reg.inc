@@ -38,8 +38,10 @@ static void plan_scalar_mem2reg(Fn *s) {
        * arguments. AIR virtual slots have function-local identity, and
        * AIR's x64 allocator owns their call-preserved homes. Never infer
        * this guarantee for interposable, indirect or returns-twice calls. */
-      if((i->op==CIR_CALL&&(!cir_private_direct_call(i)||cir_returns_twice(i)))||
-         i->op==CIR_TLS_ADDR)return;
+      /* Verified AIRBC calls are internal and word-only. No callee can
+         access a promoted local or the caller's separate VM frame. */
+      if((i->op==CIR_CALL&&((s->target!=CIR_TARGET_AIRBC&&!cir_private_direct_call(i))||
+                            cir_returns_twice(i)))||i->op==CIR_TLS_ADDR)return;
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
       Value *v=&values[i->a];
       if(!v->private_bytes||v->block!=1||v->entry_writer)continue;

@@ -42,7 +42,7 @@ unused-but-set diagnostics are not implemented by this patch.
 Run:
 
 ```sh
-AIRC23_INCLUDE="$PWD/tools/c23/frontend/include" \
+AIRC23_INCLUDE="$PWD/c23/frontend/include" \
 AIR_C23_FRONTEND=/path/to/airc23-fe python3 tests/c23/frontend/attributes_test.py
 ctest --test-dir build -R 'air_c23_(native_lexical|pp_.*)' --output-on-failure
 ```

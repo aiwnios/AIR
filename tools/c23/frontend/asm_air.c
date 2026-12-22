@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "asm_air.h"
 #include "../ias/ias.h"
+#include "../ias/ias_x64.h"
+#include "../../assemblair/assemblair_ir.h"
 #include <ctype.h>
 #include <elf.h>
 #include <errno.h>
@@ -757,10 +759,19 @@ static bool permitted_local_push(SrcLoc l,Text *t,const MeasuredSymbols *m,
 
 static void verify_weak_movabs(SrcLoc loc,WeakMovabs *m,const MeasuredSymbols *sym,
                                const unsigned char *code,size_t length,Elf64_Rela r){
-  if(m->verified||length!=10||r.r_offset!=2||ELF64_R_TYPE(r.r_info)!=R_X86_64_64||
+  /* ELF RELA stores the addend outside .text. Compare the full instruction
+     against IAS's ordinary MOVABS with a zero imm64, without asking IAS to
+     resolve or admit this weak-symbol relocation. */
+  const unsigned imm_size=8;
+  const AssemblairInsn insn={.opcode=ASSEMBLAIR_MOVABS,.width=8,.count=2,.arg={
+    {.kind=ASSEMBLAIR_REGISTER,.gpr={m->reg,8}},
+    {.kind=ASSEMBLAIR_IMMEDIATE,.immediate=0}}};
+  AirIasX64Insn expected;
+  if(m->verified||ELF64_R_TYPE(r.r_info)!=R_X86_64_64||
      (uint64_t)r.r_addend!=m->addend||
-     code[0]!=(0x48|(m->reg>>3))||code[1]!=(0xb8|(m->reg&7))||
-     memcmp(code+2,"\0\0\0\0\0\0\0\0",8))
+     air_ias_x64_encode_typed(&insn,&expected)!=1||expected.fixup_kind!=AIR_X64_NO_FIXUP||
+     expected.size<=imm_size||length!=expected.size||r.r_offset!=expected.size-imm_size||
+     memcmp(code,expected.bytes,length))
     fe_error(loc,"invalid inline movabs instruction or immediate relocation");
   Elf64_Sym dst;
   const char *name=measured_symbol(loc,sym,ELF64_R_SYM(r.r_info),&dst);
@@ -792,6 +803,31 @@ static bool permitted_address_reloc(SrcLoc l,const Text *t,const MeasuredSymbols
 }
 
 static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
+#if defined(__wasi__) || defined(__EMSCRIPTEN__)
+  char *asm_text=NULL;size_t asm_len=0;
+  FILE *in=open_memstream(&asm_text,&asm_len);
+  if(!in)fe_error(loc,"cannot stage inline assembler");
+  write_measurement(in,t,phase);
+  /* Match the final forward .set so GAS reserves a stable disp32. */
+  for(unsigned j=0;j<t->nframe;j++)fprintf(in,".set %s,-4096\n",t->frame_symbols[j]);
+  if(fclose(in)){free(asm_text);fe_error(loc,"cannot stage inline assembler");}
+  FILE *asm_in=fmemopen(asm_text,asm_len,"rb");
+  if(!asm_in){free(asm_text);fe_error(loc,"cannot stage inline assembler");}
+  char *obj_text=NULL;size_t obj_len=0;
+  FILE *out=open_memstream(&obj_text,&obj_len);
+  if(!out){fclose(asm_in);free(asm_text);fe_error(loc,"cannot stage internal inline assembler");}
+  char reason[512]={0};
+  unsigned flags=t->aux.present&&!t->aux.ambiguous&&t->njumps?AIR_IAS_KEEP_LOCALS:0;
+  if(plan->has_side_section) flags|=AIR_IAS_MEASURE_SIDE_DATA;
+  int status=air_ias_assemble(asm_in,out,loc.path?loc.path:"<inline assembly>",flags,reason,sizeof reason);
+  int flush=fclose(out);
+  fclose(asm_in);free(asm_text);
+  if(status||flush){free(obj_text);fe_error(loc,"internal assembler rejected inline statement%s%s",*reason?": ":"",reason);}
+  if(obj_len>16*1024*1024){free(obj_text);fe_error(loc,"invalid inline asm object size");}
+  size_t size=obj_len;unsigned char *buf=fe_alloc(size);
+  if(size)memcpy(buf,obj_text,size);
+  free(obj_text);
+#else
   char path[]="/tmp/air-c23-inline-XXXXXX";int fd=mkstemp(path);
   if(fd<0)fe_error(loc,"cannot create assembler object");
   FILE *in=tmpfile();if(!in){close(fd);unlink(path);fe_error(loc,"cannot stage inline assembler");}
@@ -837,6 +873,7 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
   size_t size=(size_t)end;rewind(f);unsigned char *buf=fe_alloc(size);
   if(fread(buf,1,size,f)!=size)fe_error(loc,"cannot read assembler object");
   fclose(f);
+#endif
   Elf64_Ehdr h;if(size<sizeof h)fe_error(loc,"truncated assembler ELF");memcpy(&h,buf,sizeof h);
   if(memcmp(h.e_ident,ELFMAG,SELFMAG) || h.e_ident[EI_CLASS]!=ELFCLASS64 ||
      h.e_ident[EI_DATA]!=ELFDATA2LSB || h.e_machine!=EM_X86_64 || h.e_type!=ET_REL ||

@@ -127,7 +127,20 @@ static bool valid_sig(unsigned sig,CirType ret,const CirType *p,size_t n){
   if(n>4)return false;
   for(size_t j=0;j<=n;j++,sig>>=3){
     CirType t=j?p[j-1]:ret;unsigned x=sig&7;
-    if(x<1||x>6||t.kind!=CIR_INT||t.bits!=(x<=2?32u:64u)||
+    if(x<1||x>7)return false;
+    /* One coarse aggregate code (7, the only free code); the inliner
+     * compares exact types. */
+    if(t.kind==CIR_AGG){
+      if(x!=7||!t.size||t.size>16)return false;
+      continue;
+    }
+    if(x==7)return false;
+    /* A pointer is carried as the u64 word class. */
+    if(t.kind==CIR_PTR){
+      if(x!=4||t.bits!=64||t.size!=8||t.align!=8||t.flags||t.abi)return false;
+      continue;
+    }
+    if(t.kind!=CIR_INT||t.bits!=(x<=2?32u:64u)||
        t.flags!=((x&1)?0:CIR_UNSIGNED))return false;
   }
   return !sig;
@@ -138,12 +151,15 @@ static void operands(IO *s,const CirInst *i,const CirFn *f,const CirType *val){
   CirType a=val[i->a],b=val[i->b],t=i->type;bool result=i->id!=0;
   switch(i->op){
     case CIR_LOAD:case CIR_STORE:
-      if(!i->a||a.kind!=CIR_PTR||t.kind==CIR_VOID||
+      /* Aggregate values are the address of their storage (see cir.h), so
+       * they are valid address operands alongside ordinary pointers. */
+      if(!i->a||(a.kind!=CIR_PTR&&a.kind!=CIR_AGG)||t.kind==CIR_VOID||
          (i->op==CIR_LOAD?!!i->b:(!i->b||b.kind!=t.kind||b.size!=t.size)))
         bad(s,"invalid full CIR memory operands");
       break;
     case CIR_COPY:
-      if(!i->a||!i->b||a.kind!=CIR_PTR||b.kind!=CIR_PTR)
+      if(!i->a||!i->b||(a.kind!=CIR_PTR&&a.kind!=CIR_AGG)||
+         (b.kind!=CIR_PTR&&b.kind!=CIR_AGG))
         bad(s,"invalid full CIR aggregate copy operands");
       break;
     case CIR_RETURN:

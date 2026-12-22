@@ -1,4 +1,5 @@
 #include "cir.h"
+#include "air/scalar_storage.h"
 #include "air/x64_bmi.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -15,101 +16,43 @@ static void *grow(void *old, size_t *cap, size_t count, size_t width) {
   return p;
 }
 
-static bool misaligned_field(const Type *t,size_t off) {
-  switch(t->kind){
-  case TY_ARRAY:
-    return misaligned_field(t->base,off);
-  case TY_STRUCT:case TY_UNION:
-    for(const Field *f=t->fields;f;f=f->next) {
-      if(!f->bit_width && misaligned_field(f->type,off+f->offset))return true;
-    }
-    return false;
-  default:{
-    size_t natural=t->align;
-    /* Packed members can have reduced declared alignment. Their natural
-       alignment still determines whether the aggregate is a register class. */
-    if(t->kind==TY_INT && t->size>natural)natural=t->size>8 && !t->rank?8:t->size;
-    if((t->kind==TY_FLOAT||t->kind==TY_PTR||t->kind==TY_VECTOR) && t->size>natural)natural=t->size;
-    return natural && off%natural!=0;
-  }
-  }
-}
-/* Neither target pointers nor front-end AST nodes survive this classification. */
-enum { ABI_GP=1, ABI_SSE=2, ABI_X87=3, ABI_X87UP=4, ABI_SSEUP=5 };
-static bool merge_class(unsigned *lane,unsigned add){
-  if(!*lane||*lane==add){*lane=add;return true;}
-  if(*lane==ABI_GP||add==ABI_GP){*lane=ABI_GP;return true;}
-  if((*lane==ABI_SSE&&add==ABI_SSEUP)||(*lane==ABI_SSEUP&&add==ABI_SSE)){
-    *lane=ABI_SSE;return true;
-  }
-  /* In an aggregate, an x87 lane conflicting with SSE or the other x87
-     lane puts the complete object in memory (SysV psABI 3.2.3). */
-  return false;
-}
-static bool record_parts(const Type *t,unsigned offset,unsigned *lanes) {
-  switch(t->kind){
-  case TY_STRUCT:case TY_UNION:
-    for(const Field *f=t->fields;f;f=f->next){
-      if(f->bit_width){
-        unsigned bit=(unsigned)(offset+f->offset)*8+f->bit_offset;
-        for(unsigned j=bit/64;j<=(bit+f->bit_width-1)/64;j++)if(j<2)lanes[j]=ABI_GP;
-      } else if((f->name || f->type->kind==TY_STRUCT || f->type->kind==TY_UNION) &&
-                !record_parts(f->type,offset+(unsigned)f->offset,lanes))return false;
-    }
-    return true;
-  case TY_ARRAY:
-    for(size_t j=0;j<t->count;j++)if(!record_parts(t->base,offset+j*t->base->size,lanes))return false;
-    return true;
-  case TY_VECTOR:
-    return !offset&&t->size==16&&merge_class(&lanes[0],ABI_SSE)&&merge_class(&lanes[1],ABI_SSEUP);
-  default:{
-    if(!t->size)return true;
-    unsigned abi=t->kind==TY_FLOAT?ABI_SSE:ABI_GP;
-    if(t->kind==TY_FLOAT && t->bits>64){
-      if(t->bits!=80||t->size!=16||offset)return false;
-      return merge_class(&lanes[0],ABI_X87)&&merge_class(&lanes[1],ABI_X87UP);
-    }
-    if(t->kind==TY_COMPLEX){
-      return record_parts(t->base,offset,lanes)&&record_parts(t->base,offset+t->base->size,lanes);
-    }
-    for(unsigned j=offset/8;j<=(offset+t->size-1)/8;j++){
-      if(j>=2||!merge_class(&lanes[j],abi))return false;
-    }
-    return true;
-  }
-  }
-}
 CirType cir_type(const Type *t) {
   if (!t) return (CirType){.kind=CIR_VOID,.bits=0,.size=0,.align=1,.flags=0};
   CirKind k;
   if (t->kind == TY_VOID) k = CIR_VOID;
   else if (t->kind == TY_FLOAT) k = CIR_FLOAT;
   else if (t->kind == TY_PTR || t->kind == TY_NULLPTR || t->kind == TY_FN) k = CIR_PTR;
-  else if (t->kind == TY_INT || t->kind == TY_ENUM || t->kind == TY_BOOL) k = CIR_INT;
+  else if (t->kind == TY_INT || t->kind == TY_ENUM || t->kind == TY_BOOL || t->kind == TY_POSIT) k = CIR_INT;
   else k = CIR_AGG;
+  /* The parser has already checked posit semantics and kept the ABI local.
+     Only its opaque register/storage representation enters native CIR. */
   unsigned lanes[2]={0};
-  bool by_memory=k==CIR_AGG&&(t->size>16||misaligned_field(t,0)||!record_parts(t,0,lanes));
-  bool sse128=lanes[0]==ABI_SSE&&lanes[1]==ABI_SSEUP;
+  bool by_memory=false;
+  if(k==CIR_AGG){
+    bool abi_ok=fe_reflect_abi(t,lanes);
+    by_memory=fe_reflect_abi_memory(t)||!abi_ok;
+  }
+  bool sse128=lanes[0]==AIR_REFLECT_ABI_SSE&&lanes[1]==AIR_REFLECT_ABI_SSEUP;
   /* A union can merge the low eightbyte with an INTEGER alternative.
      An orphan SSEUP then gets its own SSE slot (psABI post-merge cleanup). */
-  if(lanes[1]==ABI_SSEUP)lanes[1]=ABI_SSE;
-  bool x87=lanes[0]==ABI_X87&&lanes[1]==ABI_X87UP;
+  if(lanes[1]==AIR_REFLECT_ABI_SSEUP)lanes[1]=AIR_REFLECT_ABI_SSE;
+  bool x87=lanes[0]==AIR_REFLECT_ABI_X87&&lanes[1]==AIR_REFLECT_ABI_X87UP;
   bool complex_x87=t->kind==TY_COMPLEX&&t->base->bits==80&&t->base->size==16;
   /* Only a top-level complex x87 value gets the two-register result.
      A struct/union containing one is a normal memory-class aggregate. */
-  if(!x87&&(lanes[0]>=ABI_X87||lanes[1]>=ABI_X87))by_memory=true;
+  if(!x87&&(lanes[0]>=AIR_REFLECT_ABI_X87||lanes[1]>=AIR_REFLECT_ABI_X87))by_memory=true;
   /* A complete X87/X87UP pair is passed on the stack, but returned in ST0.
      CIR_ABI_X87 encodes that whole result, not a packed per-lane class. */
   unsigned abi=complex_x87?CIR_ABI_COMPLEX_X87:by_memory?0:x87?CIR_ABI_X87:sse128?CIR_ABI_SSE128:lanes[0]|(lanes[1]<<2);
   return (CirType){
     .kind = (uint8_t)k,
-    .flags = (uint8_t)((t->uns ? CIR_UNSIGNED : 0) | (t->is_volatile ? CIR_VOLATILE : 0) |
+    .flags = (uint8_t)(((t->uns || t->kind==TY_POSIT) ? CIR_UNSIGNED : 0) | (t->is_volatile ? CIR_VOLATILE : 0) |
                        (t->is_atomic ? CIR_ATOMIC : 0) | (fe_is_bool(t) ? CIR_BOOL : 0) |
                        (by_memory||x87 ? CIR_BY_MEMORY : 0)),
     .abi = (uint8_t)abi,
-    .bits = k == CIR_PTR ? 64 : t->bits,
-    .size = k == CIR_PTR ? 8 : t->size,
-    .align = k == CIR_PTR ? 8 : t->align};
+    .bits = k == CIR_PTR ? fe_pointer_width() : t->bits,
+    .size = k == CIR_PTR ? fe_pointer_width() / 8 : t->size,
+    .align = k == CIR_PTR ? fe_pointer_width() / 8 : t->align};
 }
 CirFn *cir_function(CirModule *m, const char *name, CirType result,
                     const CirType *params, size_t nparams, bool internal, bool variadic) {
@@ -204,7 +147,7 @@ static const char *opname(CirOp op) {
     "add","sub","mul","div","mod","shl","shr","and","or","xor","neg","bnot",
     "eq","ne","lt","le","gt","ge","ptradd","call","jump","branch","return","unreachable","asm","bit_intrinsic","va_start","va_copy","va_end","va_arg",
     "stack_save","stack_restore","vla_alloc","atomic","tls_addr","overflow","label_mark","label_addr","indirect_jump","frame_address","return_address","alloca","switch",
-    "vector_cmp","vector_movemask","vector_shr_bytes","x64_crc32","gnu_setjmp","gnu_longjmp","vector_bitwise","x64_bmi","vector_movntdq"};
+    "vector_cmp","vector_movemask","vector_shr_bytes","x64_crc32","gnu_setjmp","gnu_longjmp","vector_bitwise","x64_bmi","vector_movntdq","x64_pause"};
   return (unsigned)op<sizeof names/sizeof *names ? names[op] : NULL;
 }
 static void check_value(const CirFn *f, CirId id, const CirInst *i) {
@@ -308,6 +251,9 @@ void cir_verify(const CirModule *m) {
             !(i->type.flags&CIR_UNSIGNED)||i->type.bits!=(i->imm==8?64:32)||
             (i->imm!=1&&i->imm!=2&&i->imm!=4&&i->imm!=8)))
           fe_error(i->loc,"CIR: malformed or unguarded x86 crc32 operation");
+        if(i->op==CIR_X64_PAUSE&&(i->type.kind!=CIR_VOID||i->id||i->a||i->b||
+                                 i->imm||i->hi||i->call_flags))
+          fe_error(i->loc,"CIR: malformed x86 pause operation");
         if(i->op==CIR_X64_BMI){
           unsigned width=air_x64_bmi_width((unsigned)i->imm),op=air_x64_bmi_operation((unsigned)i->imm);
           bool unary=op==AIR_BMI_TZCNT;

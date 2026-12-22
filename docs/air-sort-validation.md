@@ -20,7 +20,7 @@ record in stable order, not just sortedness or a hash of the permutation.
   This verifies the normal public fallback without changing the shipped header.
 
 Reproduce with `ctest -R '^air_sort(_merge)?$'` in a configured CMake
-build, `bazel test //:air_sort_merge_test`, or directly using
+build, `bazel test //compiler:air_sort_merge_test`, or directly using
 `cc -O2 -Wall -Wextra -Werror -Iinclude tests/test_air_sort_merge.c -o air-sort-merge`.
 To test the portable node-power branch with GCC/Clang, add
 `-U__SIZEOF_INT128__`. For memory/undefined-behavior checks use Clang with

@@ -53,6 +53,16 @@ static int air_tco_frame_escapes(const AirFunction *f) {
         continue;
       }
       int arity = air_arity(v->op);
+      /* A variable read can name a value defined in another block (short
+       * circuit merges, conditional expressions).  The per-block `derived`
+       * map cannot prove anything about those, so fail closed: keeping the
+       * frame alive is always safe, and this only disables TCO. */
+      if ((arity >= 1 && (v->a < start || v->a >= b->end)) ||
+          (arity >= 2 && (v->b < start || v->b >= b->end)) ||
+          (arity == 3 && (v->c < start || v->c >= b->end))) {
+        escapes = 1;
+        break;
+      }
       int da = (arity >= 1 && derived[v->a - start]);
       int db = (arity >= 2 && derived[v->b - start]);
       int dc = (arity == 3 && derived[v->c - start]);
@@ -92,6 +102,7 @@ static int air_tco_frame_escapes(const AirFunction *f) {
       case AIR_LOAD:
       case AIR_BOUNDS_CHECK:
       case AIR_MEMSET_SMALL:
+      case AIR_STRLEN:
         /* Only operand `a` exists and is used purely as a memory address. */
         break;
       case AIR_STORE:
@@ -106,6 +117,7 @@ static int air_tco_frame_escapes(const AirFunction *f) {
         break;
       case AIR_MEMCPY_SMALL:
       case AIR_MEMCMP_SMALL:
+      case AIR_MEMCHR:
       case AIR_V128_BIN_MEM:
 #if AIR_EXPERIMENTAL_E2K_PACKED
       case AIR_V128_ARITH_MEM:

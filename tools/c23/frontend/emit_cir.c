@@ -5,6 +5,10 @@
 #include "asm_registers.h"
 #include "x64_builtin.h"
 #include "memory_builtin.h"
+#include "air/small_copy.h"
+#include "air/small_fill.h"
+#include "../posit_runtime.h"
+#include "air/posit_math.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +58,7 @@ extern const char *cir_string_literal(CirModule *,const Expr *);
 extern void cir_static_objects(CirModule *,const Var *);
 static bool crecord(Type *);
 static CV ccomplex_truth(CL *,Type *,CV,Type *,SrcLoc);
+static CV cposit_cast(CL *,Type *,CV,Type *,SrcLoc);
 static CV cexpr(CL *,const Expr *);
 static CV caddr(CL *,const Expr *);
 static void cinit(CL *,Type *,CV,const Expr *);
@@ -102,12 +107,23 @@ static CV cfloat(CL *c,Type *t,long double x,SrcLoc at){
 static CV ccast(CL *c,Type *s,CV v,Type *t,SrcLoc at){
   if(t->kind==TY_VOID)return 0;
   if(s->kind==TY_COMPLEX&&fe_is_bool(t))return ccomplex_truth(c,s,v,t,at);
+  if(s->kind==TY_POSIT||t->kind==TY_POSIT)return cposit_cast(c,s,v,t,at);
   if(s==t||((s->kind==TY_ARRAY||s->kind==TY_FN||s->kind==TY_PTR)&&t->kind==TY_PTR)||(crecord(s)&&crecord(t)))return v;
   CirType a=cir_type(s),b=cir_type(t);if(a.kind==b.kind&&a.bits==b.bits&&a.flags==b.flags)return v;
   return cv(c,CIR_CAST,t,v,0,at);
 }
 static CV cload(CL *c,Type *t,CV ptr,SrcLoc at){return cv(c,CIR_LOAD,t,ptr,0,at);}
-static void cstore(CL *c,Type *t,CV p,CV v,SrcLoc at){cv(c,crecord(t)||t->kind==TY_ARRAY?CIR_COPY:CIR_STORE,t,p,v,at);}
+/* The shared marker describes a scalar access with a fixed width. Do not
+   pass an entire volatile struct/union to ordinary CIR_COPY (which may
+   choose SIMD or a libc memmove). Complex and vector semantics have their
+   own lowering paths and are not changed here. */
+static bool cvolatile_record(const Type *t){
+  return t->is_volatile&&(t->kind==TY_STRUCT||t->kind==TY_UNION);
+}
+static void cstore(CL *c,Type *t,CV p,CV v,SrcLoc at){
+  if(cvolatile_record(t))fe_error(at,"whole volatile struct/union stores are not implemented");
+  cv(c,crecord(t)||t->kind==TY_ARRAY?CIR_COPY:CIR_STORE,t,p,v,at);
+}
 static CV cptroff(CL *c,CV p,CV n,SrcLoc l){return cv(c,CIR_PTRADD,c->ptr,p,n,l);}
 static CV ctmp(CL *c,Type *t,SrcLoc l){
   if(t->incomplete)fe_error(l,"incomplete type in fixed C IR local");
@@ -744,10 +760,32 @@ static void cprune_unreachable(CirFn *f){
   }
   free(live);free(queue);
 }
+#include "emit_cir_terminal_return.inc"
 #include "emit_cir_link_live.inc"
 #include "emit_cir_private_bool.inc"
 #include "emit_cir_init_sections.inc"
 #include "emit_cir_const_bytes.inc"
+/* Only source definitions can supply this fact. It says nothing about
+   arbitrary derived pointers or other contexts the function can call. */
+static bool crestrict_byte_param(const Var *v,bool read){
+  const Type *t=v->declared_param_type;
+  if(!t||t!=v->type||t->kind!=TY_PTR||!t->is_restrict||t->is_const||
+     t->is_volatile||t->is_atomic||t->address_space)return false;
+  t=t->base;
+  return t&&t->kind==TY_INT&&t->bits==8&&t->size==1&&t->rank==1&&t->uns&&
+         !t->is_plain_char&&!t->is_volatile&&!t->is_atomic&&!t->address_space&&
+         (read||!t->is_const);
+}
+static bool crestrict_byte_pair(const Var *v,const Type *ft){
+  if(v->lexical_owner||ft->old_style||ft->vararg||ft->base->kind!=TY_VOID)return false;
+  const Stmt *body=v->body&&v->body->kind==S_BLOCK?v->body->body:NULL;
+  if(!body||body->kind!=S_FOR)return false;
+  if(body->next&&(body->next->kind!=S_RETURN||body->next->expr||body->next->next))
+    return false;
+  const Var *d=ft->params,*r=d?d->next:NULL;
+  return r&&!r->next&&crestrict_byte_param(d,false)&&crestrict_byte_param(r,true);
+}
+
 void fe_lower_cir(CirModule *m,Var *globals){
   if(m->constant_byte_order!=CIR_BYTES_UNKNOWN)
     for(Var *v=globals;v;v=v->next)
@@ -761,6 +799,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
         v->attrs->weak&&!v->defined},v->loc);
   }
   for(const Var *v=globals;v;v=v->next){
+    fe_reflect_declaration(v);
     if(v->kind==V_MODULE_ASM){fe_strpush(&m->file_asm,v->initializer->str_bytes);continue;}
     if(v->link_alias || (v->attrs&&v->attrs->weak&&!v->defined)){
       cir_add_link(m,(CirLink){.name=linkname(v),.target=v->link_alias?linkname(v->link_alias):NULL,
@@ -786,6 +825,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
     c.trace_budget=m->trace_tails?24:0;
     c.f=cir_function(m,linkname(v),cir_type(ft->base),params,n,v->internal,ft->vararg);
     c.f->x64_isa=v->x64_isa;
+    c.f->source_restrict_byte_pair=crestrict_byte_pair(v,ft);
     c.f->loc=v->loc;
     c.f->ms_abi=ft->ms_abi;
     c.f->section=v->attrs?v->attrs->section:NULL;

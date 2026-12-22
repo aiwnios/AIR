@@ -14,6 +14,8 @@ typedef struct FeStaticRef {
     const Expr *subtract; /* optional second symbol, for GNU label differences */
 } FeStaticRef;
 typedef struct { unsigned char *bytes; size_t len; FeStaticRef *references; } FeStaticImage;
+/* Target byte order for multi-byte scalar fields in static images. */
+void fe_static_set_big_endian(bool big);
 size_t fe_static_storage_size(Type *type,const Expr *initializer);
 FeStaticImage fe_static_image(Type *type,Expr *initializer);
 /* Check a static initializer without allocating storage or relocations. */

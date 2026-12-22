@@ -8,7 +8,7 @@ import subprocess as sp
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-SRC = ROOT / "tools/c23/frontend"
+SRC = ROOT / "c23/frontend"
 HERE = Path(__file__).resolve().parent
 
 # (N3220 clause, source, space-delimited plain expected tokens), or expected error.
