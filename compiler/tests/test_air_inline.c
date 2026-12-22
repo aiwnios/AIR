@@ -122,6 +122,47 @@ static void test_dead_template_values(void) {
   assert(air_valid(&f) && !air_inline_extract(&f,&leaf));
 }
 
+/* Keep a snapshot of a virtual local across a second assignment. The
+ * pre-SSA callee and the caller are independently optimized after splice. */
+static void word_temp_body(AirFunction *f, AirValue *v, AirBlock *b,
+                           AirVar *var, uint8_t abi[2]) {
+  const AirValue values[]={
+    {.op=AIR_ARG,.type=AIR_U64}, {.op=AIR_IMM,.type=AIR_U64,.imm=7},
+    {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1},
+    {.op=AIR_VSET,.type=AIR_U64,.a=2}, {.op=AIR_VGET,.type=AIR_U64},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1}, {.op=AIR_XOR,.type=AIR_U64,.a=4,.b=5},
+    {.op=AIR_VSET,.type=AIR_U64,.a=6}, {.op=AIR_VGET,.type=AIR_U64},
+    {.op=AIR_XOR,.type=AIR_U64,.a=8,.b=4}
+  };
+  memcpy(v,values,sizeof values);
+  *b=(AirBlock){.end=10,.exit=AIR_RET,.result=9};
+  *var=(AirVar){.type=AIR_U64};
+  *f=(AirFunction){.v=v,.nv=10,.block=b,.nb=1,.vars=var,.nvars=1,
+                   .argc=2,.param_f64=abi};
+}
+
+static void test_word_temp_proof(void) {
+  AirFunction f; AirValue v[10]; AirBlock b[2]; AirVar var; AirInlineLeaf leaf;
+  uint8_t abi[2]={0};
+  word_temp_body(&f,v,b,&var,abi);
+  assert(air_valid(&f) && air_inline_extract(&f,&leaf) && leaf.n==6);
+  { AirInlineLeaf strict; assert(!air_inline_extract_call_free(&f,&strict)); }
+  assert(leaf.value[5].op==AIR_XOR && leaf.value[5].a==4 && leaf.value[5].b==2);
+  /* The new allowance is private scalar dataflow, not general effects,
+   * arbitrary control flow or a reinterpretation of argument-passing ABI. */
+  v[2]=(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=8};
+  assert(air_valid(&f) && !air_inline_extract(&f,&leaf));
+  word_temp_body(&f,v,b,&var,abi); v[8].type=AIR_I64;
+  assert(air_valid(&f) && !air_inline_extract(&f,&leaf));
+  word_temp_body(&f,v,b,&var,abi); v[2].op=AIR_UDIV;
+  assert(air_valid(&f) && !air_inline_extract(&f,&leaf));
+  word_temp_body(&f,v,b,&var,abi); b[1]=(AirBlock){.start=10,.end=10,.exit=AIR_TRAP}; f.nb=2;
+  assert(air_valid(&f) && !air_inline_extract(&f,&leaf));
+  word_temp_body(&f,v,b,&var,abi); AirStackArg aggregates[2]={{.size=8,.align=8},{0}};
+  f.param_stack=aggregates;
+  assert(air_valid(&f) && !air_inline_extract(&f,&leaf));
+}
+
 static void test_narrow_return_tree(void) {
   AirValue v[] = {
     {.op=AIR_ARG,.type=AIR_I8},
@@ -415,6 +456,59 @@ static InlineCode build_native(AirFunction *f) {
   return (InlineCode){p,code.len};
 }
 
+/* Direct C oracle. All arithmetic is unsigned, including at UINT64_MAX. */
+static uint64_t word_temp_reference(uint64_t x,uint64_t m,int multiply) {
+  uint64_t t=x+7, old=t;
+  t=multiply?old*m:old^m;
+  return t^old;
+}
+
+static void test_native_word_temps(int multiply) {
+  AirFunction callee; AirValue v[10]; AirBlock block; AirVar var;
+  uint8_t abi[2]={0}; AirInlineLeaf leaf;
+  word_temp_body(&callee,v,&block,&var,abi);
+  if (multiply) v[6].op=AIR_MUL;
+  assert(air_inline_extract(&callee,&leaf));
+  InlineCode target=build_native(&callee);
+  AirValue cv[16]={{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_ARG,.type=AIR_U64,.imm=1},
+                    {.op=AIR_IMM,.type=AIR_U64,.imm=(uintptr_t)target.p},
+                    {.op=AIR_CALL,.type=AIR_U64,.a=2},
+                    {.op=AIR_XOR,.type=AIR_U64,.a=3,.b=1}};
+  AirBlock cb={.end=5,.exit=AIR_RET,.result=4}; AirCall call={.nargs=2};
+  AirCallArg args[2]={{.val=0},{.val=1}};
+  AirFunction caller={.v=cv,.nv=5,.vcap=16,.block=&cb,.nb=1,.argc=2,.param_f64=abi,
+                      .calls=&call,.ncalls=1,.call_args=args,.ncall_args=2};
+  /* Special ABI edges are not justified by this scalar template. */
+  call.x64_ms_abi=1;
+  assert(!air_inline_splice(&caller,0,3,&leaf));
+  call.x64_ms_abi=0; args[0].on_stack=(AirStackArg){.size=8,.align=8};
+  assert(!air_inline_splice(&caller,0,3,&leaf));
+  args[0].on_stack=(AirStackArg){0};
+  assert(caller.nv==5 && cv[3].op==AIR_CALL);
+  /* Emit the unspliced control from an identical, independent input. */
+  AirValue dv[16]; memcpy(dv,cv,sizeof cv); AirBlock db=cb;
+  AirFunction control=caller; control.v=dv; control.block=&db;
+  InlineCode direct=build_native(&control);
+  assert(!air_inline_splice_guarded(&caller,0,3,&leaf,512,&caller,&caller,0,4));
+  assert(air_inline_splice_guarded(&caller,0,3,&leaf,512,&caller,&callee,0,4));
+  for(unsigned i=0;i<caller.nv;i++)
+    assert(cv[i].op!=AIR_CALL && cv[i].op!=AIR_VSET && cv[i].op!=AIR_VGET);
+  InlineCode inlined=build_native(&caller);
+  if (!multiply) assert(cv[cb.result].op==AIR_IMM && !cv[cb.result].imm);
+  assert(inlined.len<direct.len);
+  uint64_t (*helper)(uint64_t,uint64_t)=target.p;
+  uint64_t (*before)(uint64_t,uint64_t)=direct.p, (*after)(uint64_t,uint64_t)=inlined.p;
+  const uint64_t x[]={0,1,7,UINT64_MAX,UINT64_MAX-6,UINT64_C(0x8000000000000000),
+                      UINT64_C(0x55aa55aa55aa55aa)};
+  for(unsigned i=0;i<sizeof x/sizeof *x;i++) for(unsigned j=0;j<sizeof x/sizeof *x;j++){
+    uint64_t want=word_temp_reference(x[i],x[j],multiply);
+    assert(helper(x[i],x[j])==want);
+    assert(before(x[i],x[j])==(want^x[j]) && after(x[i],x[j])==(want^x[j]));
+  }
+  assert(!munmap(direct.p,direct.len)); assert(!munmap(inlined.p,inlined.len));
+  assert(!munmap(target.p,target.len));
+}
+
 static void test_native_literal_choice(void) {
   /* No call/inlining: a regular if/else writes a local on either edge. */
   AirValue v[] = {
@@ -559,6 +653,7 @@ int main(void) {
   test_return_tree();
   test_narrow_return_tree();
   test_dead_template_values();
+  test_word_temp_proof();
   test_splice(&leaf);
   test_spliced_leaf(&leaf);
   test_late_divisor();
@@ -566,6 +661,8 @@ int main(void) {
 #if defined(__linux__) && defined(__x86_64__)
   test_native();
   test_native_clamp();
+  test_native_word_temps(0);
+  test_native_word_temps(1);
   test_native_literal_choice();
 #endif
   return 0;
