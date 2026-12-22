@@ -52,11 +52,17 @@ splitting or global register allocation is needed.
   a copy. A read is only rewritten when the source `FRAME_ADDR` already
   exists earlier in the same block, or when an unused `AIR_NOP` there can be
   rematerialized into it. No values are inserted and the default output is
-  byte-identical. Copy writes whose home has no remaining reads are
-  removed when their result is unused. Enabled by
-  `AIR_X64_OPT_VECTOR_SSA`, off by default; stats land in `AirX64OptStats`.
-- **Stage 2.** Vector phis with parallel copies on predecessor edges, and
-  dead vector store elimination driven by vector liveness.
+  byte-identical. Backward vector liveness then removes copy writes that are
+  dead on their path, even when another path still reads the home.
+  Enabled by `AIR_X64_OPT_VECTOR_SSA`, off by default; stats land in
+  `AirX64OptStats`.
+- **Stage 2.** Vector phis with parallel copies on predecessor edges. In the
+  memory-home model a phi whose incoming values differ cannot be collapsed
+  to one source: the predecessor copies only normalize the phi home, and
+  eliminating it needs a register-resident vector value. Stage 2 therefore
+  targets phi-home normalization plus liveness-driven cleanup, and the full
+  value-phi needs stage 3. Implemented so far: cross-block fact meet,
+  same-block and NOP-rematerialized forwarding, and per-path liveness DSE.
 - **Stage 3.** A first-class V128 value class in `AirValue`, XMM home
   allocation, spill/reload rules, and register-form `AIR_V128_*` operations.
   Then vector phis can stay in registers instead of memory.

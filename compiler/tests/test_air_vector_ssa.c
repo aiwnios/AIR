@@ -118,11 +118,53 @@ static void check_rematerialize(void) {
   free(a.last); free(a.reg); free(a.spill);
 }
 
+/* The same copy is live on one branch and dead on the other; liveness removes
+ * only the dead one. */
+static void check_path_dse(void) {
+  AirValue v[] = {
+    /* 0 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48}, /* H2 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64}, /* H1 */
+    {.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=0,.b=1,.c=1,.aux=AIR_VEC_OR},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    /* 1 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64},
+    {.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=4,.b=5,.c=5,.aux=AIR_VEC_OR},
+    /* 2 */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48},
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64},
+    {.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=7,.b=8,.c=8,.aux=AIR_VEC_OR},
+    /* 3: no H1 address here, so the H2 read cannot be forwarded */
+    {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48},
+    {.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=10,.b=10,.c=10,.aux=AIR_VEC_XOR},
+    /* 4 */
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0},
+  };
+  AirBlock b[] = {
+    {.start=0,.end=4,.exit=AIR_JNZ,.result=3,.target=2},
+    {.start=4,.end=7,.exit=AIR_JMP,.target=3},
+    {.start=7,.end=10,.exit=AIR_JMP,.target=4},
+    {.start=10,.end=12,.exit=AIR_JMP,.target=4},
+    {.start=12,.end=13,.exit=AIR_RET,.result=12},
+  };
+  AirFunction f = {.v=v,.nv=13,.block=b,.nb=5,.frame_size=64,.argc=1};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f,&a));
+  AirVSsaStats r = air_vector_ssa_policy(&f,&a);
+  /* Path 0->2 never reads H2, and path 0->1 overwrites it; only the
+   * block-1 copy feeds the later read. */
+  assert(r.copies_dead == 2 && v[9].op == AIR_NOP && v[6].op != AIR_NOP);
+  assert(air_valid(&f));
+  free(a.last); free(a.reg); free(a.spill);
+}
+
 int main(void) {
   check_forward();
   check_merge(0);
   check_merge(1);
   check_rematerialize();
+  check_path_dse();
   check_scalar_use();
   return 0;
 }

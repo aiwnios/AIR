@@ -490,24 +490,36 @@ static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
     memcpy(state, in[k], nh);
     air_vssa_transfer(f, k, state, homes, nh, 1, a, &stats);
   }
-  /* Drop copy writes whose home is no longer read anywhere. */
-  unsigned reads[AIR_VSSA_HOMES] = {0};
-  for (unsigned i = 0; i < f->nv; ++i) {
-    const AirValue *v = &f->v[i];
-    if (!air_vssa_is_vector(v->op)) continue;
-    int r;
-    if ((r = air_vssa_home(f, v->b, homes, nh)) >= 0) reads[r]++;
-    if ((r = air_vssa_home(f, v->c, homes, nh)) >= 0) reads[r]++;
-  }
-  for (unsigned i = 0; i < f->nv; ++i) {
-    AirValue *v = &f->v[i];
-    unsigned src;
-    int d;
-    if (!air_vssa_copy(f, v, homes, nh, &src)) continue;
-    d = air_vssa_home(f, v->a, homes, nh);
-    if (d >= 0 && !reads[d] && a->last[i] == i + 1) {
-      v->op = AIR_NOP;
-      stats.copies_dead++;
+  /* Backward liveness over vector homes: a copy is removed only when its
+   * destination is dead on that path, even if another path reads it. */
+  uint8_t live_in[AIR_CFG_MAX_BLOCKS] = {0};
+  int changed2 = 1;
+  unsigned budget2 = (nh + 2) * f->nb + 8;
+  while (changed2 && budget2--) {
+    changed2 = 0;
+    for (unsigned k = f->nb; k-- > 0;) {
+      if (!(g.reachable & air_cfg_bit(k))) continue;
+      uint8_t live = 0;
+      uint64_t succ = g.succ[k];
+      while (succ) live |= live_in[air_cfg_take(&succ)];
+      const AirBlock *b = &f->block[k];
+      for (unsigned i = b->end; i-- > b->start;) {
+        AirValue *v = &f->v[i];
+        if (!air_vssa_is_vector(v->op)) continue;
+        int d = air_vssa_home(f, v->a, homes, nh);
+        unsigned src;
+        int copy = air_vssa_copy(f, v, homes, nh, &src);
+        int removed = copy && !(live & (1u << d)) && a->last[i] == i + 1;
+        if (removed) { v->op = AIR_NOP; stats.copies_dead++; }
+        if (d >= 0) live &= (uint8_t)~(1u << d);
+        if (removed) continue;
+        int r;
+        if ((r = air_vssa_home(f, v->b, homes, nh)) >= 0) live |= (uint8_t)(1u << r);
+        if ((r = air_vssa_home(f, v->c, homes, nh)) >= 0) live |= (uint8_t)(1u << r);
+        if ((v->aux & AIR_LANE_ACCUMULATE) &&
+            (r = air_vssa_home(f, v->a, homes, nh)) >= 0) live |= (uint8_t)(1u << r);
+      }
+      if (live != live_in[k]) { live_in[k] = live; changed2 = 1; }
     }
   }
   return stats;
