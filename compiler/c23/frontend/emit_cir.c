@@ -151,12 +151,13 @@ static CHome *cfind_home(CL *c,const Var *v){
   for(CHome *h=c->homes;h;h=h->next)if(h->var==v)return h;
   return NULL;
 }
-static CV chome(CL *c,const Var *v){
+/* A NULL lookup result is meaningful: captured locals may live in a parent
+   frame. Never retain this binding across a change to the inline scope. */
+static CV chome_resolved(CL *c,const Var *v,const CHome *h){
   if(v->kind==V_GLOBAL_RSP)fe_error(v->loc,"reserved stack register has no object address");
   if(v->kind==V_FUNCTION&&v->lexical_owner)
     fe_error(v->loc,"nested function '%s' can only be called directly",v->name);
   if(v->local){
-    CHome *h=cfind_home(c,v);
     if(h){if(h->value_only)fe_error(v->loc,"internal: address requested for inline value");return h->ptr;}
     if(v->capture_slot&&v->lexical_owner&&v->lexical_owner!=c->fn){
       CV frame=cframe_for(c,v->lexical_owner,v->loc);
@@ -166,6 +167,9 @@ static CV chome(CL *c,const Var *v){
   }
   return ci(c,(CirInst){.op=v->tls?CIR_TLS_ADDR:CIR_SYMBOL,.type=cir_type(c->ptr),
                       .sym=linkname(v),.loc=v->loc});
+}
+static CV chome(CL *c,const Var *v){
+  return chome_resolved(c,v,v->local?cfind_home(c,v):NULL);
 }
 static void cbind_at(CL *c,Var *v,CV ptr){
   CHome *h=fe_alloc(sizeof(*h));*h=(CHome){.var=v,.ptr=ptr,.next=c->homes};c->homes=h;

@@ -18,13 +18,18 @@ static int hexval(int c) {
 /* The line index has one entry per physical line, not per input byte. A
    splice starts a physical line at the same logical offset where the slash
    was removed. Multiple consecutive splices may have identical offsets. */
-typedef struct { size_t *off, count, length; char *text; } Source;
+typedef struct { size_t *off, count, length; char *text; const char *borrowed; } Source;
 static Source prepare(const char *src) {
   size_t n=strlen(src),i=0,k=0,cap=16;
+  if (n>=3 && memcmp(src,"\xef\xbb\xbf",3)==0) i=3;
+  /* Without CR normalization or a line splice, logical and physical
+     offsets coincide. Token spellings retain their existing owned storage;
+     the scanner can borrow this immutable input just for this call. */
+  if (!memchr(src+i,'\r',n-i) && !strstr(src+i,"\\\n"))
+    return (Source){.borrowed=src+i,.length=n-i};
   Source s={.off=malloc(cap*sizeof(size_t)),.text=malloc(n+1)};
   if (!s.off || !s.text) abort();
   s.off[s.count++]=0;
-  if (n>=3 && memcmp(src,"\xef\xbb\xbf",3)==0) i=3;
   while (i<n) {
     /* Only the last byte before a physical line ending can splice. */
     size_t len=strcspn(src+i,"\r\n");
@@ -158,6 +163,7 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
   if(!span_trace_state)span_trace_state=getenv("AIWN_SHARED_LEX_TRACE")?1:-1;
   bool trace_span=span_trace_state==1;
 #endif
+  const char *text=s.borrowed?s.borrowed:s.text;
   size_t next_line=s.count>1?s.off[1]:SIZE_MAX;
   size_t line_start=0;
   /* The config only depends on the dialect; extctx.loc is refreshed per
@@ -168,11 +174,11 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
   for(;;) {
     while(next_line<=i) {
       ++line;
-      line_start=s.off[line];
+      line_start=next_line;
       next_line=line+1<s.count?s.off[line+1]:SIZE_MAX;
     }
     SrcLoc loc={path,(unsigned)line+1,(unsigned)(i-line_start)+1};
-    const char *p=s.text+i,*q=p; unsigned char c=(unsigned char)*p;
+    const char *p=text+i,*q=p; unsigned char c=(unsigned char)*p;
     if(!c) {
       if(v.len && v.data[v.len-1].kind!=T_NL) fe_push(&v,(Tok){.kind=T_NL,.text="\n",.loc=loc});
       fe_push(&v,(Tok){.kind=T_EOF,.text="",.loc=loc}); break;
@@ -183,11 +189,21 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
     if(tk.kind==AIR_LEX_SPACE) { i+=tk.len; spaced=true; continue; }
     if(tk.kind==AIR_LEX_NEWLINE) {
       fe_push(&v,(Tok){.kind=T_NL,.text="\n",.loc=loc});
-      ++i; bol=v.len; spaced=false; continue;
+      ++i;
+      if(s.borrowed){ ++line; line_start=i; }
+      bol=v.len; spaced=false; continue;
     }
     if(tk.kind==AIR_LEX_COMMENT) {
       if(tk.flags&AIR_LEX_F_UNTERMINATED)fe_error(loc,"unterminated block comment");
       if(keep_comments) fe_push(&v,(Tok){.kind=T_COMMENT,.text=save_spelling(&spell,p,tk.len),.loc=loc,.spaced=spaced});
+      /* C23 tokens other than block comments stop before a newline.
+         For borrowed text, count those hidden newlines at the consumer. */
+      if(s.borrowed && p[1]=='*'){
+        const char *end=p+tk.len,*from=p,*nl;
+        while((nl=memchr(from,'\n',(size_t)(end-from)))!=NULL){
+          ++line; from=nl+1; line_start=(size_t)(from-text);
+        }
+      }
       i+=tk.len; spaced=!keep_comments; continue;
     }
     if ((c=='<' || c=='"') && contextual_header(&v,bol)) {

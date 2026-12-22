@@ -674,14 +674,12 @@ static CV cexpr(CL *c,const Expr *e){
       .a=a,.b=b,.call=oc,.loc=l});
   }
   case X_STRING:return cstring(c,e);
-  case X_VAR:case X_DEREF:case X_FIELD:case X_INDEX:case X_INIT_LIST:
+  case X_VAR:case X_DEREF:case X_FIELD:case X_INDEX:case X_INIT_LIST:{
     if(e->kind==X_VAR&&e->var==c->unroll_index)return cint(c,t,(uint64_t)c->unroll_value,l);
-    if(e->kind==X_VAR&&e->var->local&&c->inline_active){
-      CHome *h=cfind_home(c,e->var);
-      if(h&&h->value_only){
-        if(!h->value)fe_error(l,"internal: use before inline value initialization");
-        return h->value;
-      }
+    CHome *h=e->kind==X_VAR&&e->var->local?cfind_home(c,e->var):NULL;
+    if(h&&h->value_only&&c->inline_active){
+      if(!h->value)fe_error(l,"internal: use before inline value initialization");
+      return h->value;
     }
     if(e->kind==X_VAR && e->var->kind==V_GLOBAL_RSP){
       /* Snapshot the actual physical stack pointer, with AIR's stack
@@ -690,7 +688,9 @@ static CV cexpr(CL *c,const Expr *e){
       return ccast(c,c->ptr,sp,t,l);
     }
     if(cvolatile_record(t)&&p_expr_is_lvalue(e))fe_error(l,"whole volatile struct/union reads are not implemented");
-    p=caddr(c,e);return t->kind==TY_ARRAY||t->kind==TY_FN||crecord(t)?p:cfield_read(c,e,p);
+    p=e->kind==X_VAR?chome_resolved(c,e->var,h):caddr(c,e);
+    return t->kind==TY_ARRAY||t->kind==TY_FN||crecord(t)?p:cfield_read(c,e,p);
+  }
   case X_CAST: {
     CV value=cexpr(c,e->a);
     if(e->posit_bits)return value;

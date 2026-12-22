@@ -678,6 +678,18 @@ static_assert(sizeof(u8"\u0022\u000a\u005c") == 4);
         self.assertNotEqual(p.returncode, 0)
         self.assertIn(b"input.c:4:3:", p.stderr)
 
+    def test_line_locations_after_multiline_comments(self):
+        # Both simple LF text and normalized CRLF text must preserve source
+        # columns after a comment spanning otherwise invisible lines.
+        for newline in (b"\n", b"\r\n", b"\r"):
+            with self.subTest(newline=newline):
+                src = newline.join((b"\xef\xbb\xbf/* one", b"two", b"*/ static_assert(__LINE__==3);",
+                                    b"/*", b"*/  @"))
+                p = self.front(src, "-std=c23", "-fsyntax-only")
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(b"input.c:5:5:", p.stderr)
+                self.assertNotIn(b"static assertion failed", p.stderr)
+
     def test_wide_record_lookup(self):
         fields = "".join(f"int f{i};" for i in range(129))
         for suffix, use, error in [
