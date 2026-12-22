@@ -1772,7 +1772,10 @@ ElfDbg *elf_dbg_open(const char *path, const char **why) {
     uint64_t off = rd64(sh + 24), sz = rd64(sh + 32);
     uint32_t link = rd32(sh + 40);
     uint64_t entsize = rd64(sh + 56);
-    if (name_off >= shstr_sz) continue;
+    /* Names are consumed with strcmp/strncmp: require a terminator inside
+       the string table, not merely an in-range start offset. */
+    if (name_off >= shstr_sz ||
+        !memchr(shstr + name_off, 0, shstr_sz - name_off)) continue;
     const char *sname = shstr + name_off;
     if (off > db->len || sz > db->len - off) continue;
 
@@ -1864,7 +1867,8 @@ ElfDbg *elf_dbg_open(const char *path, const char **why) {
       st_value += rd64(b + shoff + (size_t)st_shndx * shentsize + 16);
     else if (!st_value)
       continue;
-    if (st_name >= strtab_sz || !strtab[st_name]) continue;
+    if (st_name >= strtab_sz ||
+        !memchr(strtab + st_name, 0, strtab_sz - st_name)) continue;
     if (!grow_buf((void **)&db->funcs, &db->cfuncs, db->nfuncs + 1, sizeof *db->funcs)) {
       elf_dbg_close(db);
       *why = "out of memory";

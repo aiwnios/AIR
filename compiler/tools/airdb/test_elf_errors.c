@@ -75,6 +75,18 @@ int main(void) {
     remove(path);
   }
 
-  puts("AIRDB_ELF_ERRORS_PASS: close error path");
+  /* Case 2: section name runs to EOF without a NUL terminator. */
+  {
+    const char shstr[] = "\0.debug_";
+    size_t len = build_elf(buf, shstr, sizeof shstr - 1);
+    const char *path = "/tmp/opencode/airdb_elf_errors_2.elf";
+    write_file(path, buf, len);
+    ElfDbg *db = elf_dbg_open(path, &why);
+    assert(!db);
+    assert(why && strstr(why, "stripped"));
+    remove(path);
+  }
+
+  puts("AIRDB_ELF_ERRORS_PASS: close error path and section-name bounds");
   return 0;
 }
