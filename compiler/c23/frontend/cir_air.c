@@ -1124,7 +1124,8 @@ static void prepare(Fn *s) {
          (i->op==CIR_LOAD||i->op==CIR_STORE||i->op==CIR_COPY))
         private_frame_only=true;
       if(!s->forward_local_stores||cir_opaque_memory_barrier(i)||i->op==CIR_RETURN_ADDRESS||
-         i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP||
+         ((i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP)&&
+          !s->indirect_mem2reg)||
          i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||i->op==CIR_VLA_ALLOC||
          (i->op==CIR_CALL&&(cir_returns_twice(i)||!i->sym)))
         s->promote_entry_locals=false;

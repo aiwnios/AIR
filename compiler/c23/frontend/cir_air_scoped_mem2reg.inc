@@ -119,8 +119,9 @@ static void plan_scoped_mem2reg(Fn *s) {
         if(blocks[edges[e].from].reached)in&=blocks[edges[e].from].out[w];
       candidates[w]&=~((blocks[b].needs[w]&~in)|(!blocks[b].reached?blocks[b].defs[w]:0));
     }
+  int relax=nindirect&&s->indirect_mem2reg;
   for(unsigned i=1;i<=count;++i)
-    if(!slots[i].crosses_blocks)candidates[(i-1)/64]&=~(UINT64_C(1)<<((i-1)%64));
+    if(!relax&&!slots[i].crosses_blocks)candidates[(i-1)/64]&=~(UINT64_C(1)<<((i-1)%64));
   for(unsigned w=0;w<words;++w)candidates[w]&=reads[w];
   /* Least liveness solution. Only original candidates are analyzed; a
    * store kills liveness for the previous value, not for the new value. */
@@ -156,7 +157,7 @@ static void plan_scoped_mem2reg(Fn *s) {
   /* With computed gotos the must-def closure above already proves a value
      is defined at every possible target, so call-crossing candidates stay
      eligible: the x64 allocator gives them callee-saved homes or slots. */
-  int relax_calls=nindirect&&s->indirect_mem2reg;
+  int relax_calls=relax;
   Bits call_live={0};
   for(unsigned q=0;q<nqueue;++q){
     unsigned b=queue[q]; const CirBlock *cb=&c->blocks[b]; Bits live={0};
