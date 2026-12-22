@@ -20,6 +20,7 @@
 /* Portable ELF64 constants so offline `airdb elf` builds on any C11 host. */
 #define ELF_CLASS64 2u
 #define ELF_DATA2LSB 1u
+#define ELF_ET_REL 1u
 #define ELF_ET_EXEC 2u
 #define ELF_ET_DYN 3u
 #define ELF_PT_PHDR 6u
@@ -1856,7 +1857,13 @@ ElfDbg *elf_dbg_open(const char *path, const char **why) {
     uint16_t st_shndx = rd16(sym + 6);
     uint64_t st_value = rd64(sym + 8);
     uint64_t st_size = rd64(sym + 16);
-    if ((st_info & 0xfu) != ELF_STT_FUNC || !st_shndx || !st_value || !st_size) continue;
+    if ((st_info & 0xfu) != ELF_STT_FUNC || !st_shndx || !st_size) continue;
+    /* In a relocatable object st_value is an offset inside its section, so 0
+       is a valid function address and the section's sh_addr must be added. */
+    if (db->elf_type == ELF_ET_REL && st_shndx < shnum)
+      st_value += rd64(b + shoff + (size_t)st_shndx * shentsize + 16);
+    else if (!st_value)
+      continue;
     if (st_name >= strtab_sz || !strtab[st_name]) continue;
     if (!grow_buf((void **)&db->funcs, &db->cfuncs, db->nfuncs + 1, sizeof *db->funcs)) {
       elf_dbg_close(db);
