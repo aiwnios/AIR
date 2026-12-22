@@ -4,6 +4,9 @@
 
 #include "air/air.h"
 #include "air/block_ssa.h"
+#if defined(__linux__) && defined(__x86_64__)
+#include <sys/mman.h>
+#endif
 
 /* One private 16-byte home H2 is a copy of H1 and a later block reads H2.
  * The read is forwarded to an already-materialized H1 address and the now
@@ -158,6 +161,71 @@ static void check_path_dse(void) {
   assert(air_valid(&f));
   free(a.last); free(a.reg); free(a.spill);
 }
+
+#if defined(__linux__) && defined(__x86_64__)
+typedef uint64_t (*Call2)(void *, void *);
+
+static void *exec_code(const AirMachineCode *c) {
+  void *p = mmap(NULL, c->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(p != MAP_FAILED);
+  memcpy(p, c->bytes, c->size);
+  __builtin___clear_cache(p, (char *)p + c->size);
+  assert(!mprotect(p, c->size, PROT_READ | PROT_EXEC));
+  return p;
+}
+
+static void build_exec_fixture(AirFunction *f, AirValue v[], AirBlock b[],
+                              AirVar slots[]) {
+  unsigned n = 0;
+#define EV(...) (v[n++] = (__VA_ARGS__))
+  EV((AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=1});                  /* 0 in */
+  EV((AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64});/* 1 H1 */
+  EV((AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=1,.b=0,.c=0,.aux=AIR_VEC_OR}); /* 2 */
+  EV((AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48});/* 3 H2 */
+  EV((AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64});/* 4 H1 */
+  EV((AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=3,.b=4,.c=4,.aux=AIR_VEC_OR}); /* 5 */
+  b[0] = (AirBlock){.start=0,.end=6,.exit=AIR_JMP,.target=1};
+  EV((AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=0});                  /* 6 out */
+  EV((AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48});/* 7 H2 */
+  EV((AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-48});/* 8 H2 */
+  EV((AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64});/* 9 H1 */
+  EV((AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=9,.b=7,.c=8,.aux=AIR_VEC_OR}); /* 10 */
+  EV((AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-64});/* 11 H1 */
+  EV((AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=6,.b=11,.c=11,.aux=AIR_VEC_OR}); /* 12 */
+  EV((AirValue){.op=AIR_IMM,.type=AIR_U64});
+  b[1] = (AirBlock){.start=6,.end=14,.exit=AIR_RET,.result=13};
+#undef EV
+  slots[0] = (AirVar){0};
+  *f = (AirFunction){.v=v,.nv=n,.block=b,.nb=2,.vars=slots,.nvars=1,.argc=2};
+}
+
+/* Execute the same program with vector SSA on and off and compare the
+ * observable output buffer, not just the rewritten IR. */
+static void check_exec_differential(void) {
+  uint8_t out[2][16];
+  for (unsigned ssa = 0; ssa < 2; ++ssa) {
+    AirValue v[14];
+    AirBlock b[2];
+    AirVar slots[1];
+    AirFunction f;
+    build_exec_fixture(&f, v, b, slots);
+    AirX64OptStats stats = {0};
+    if (ssa) { f.x64_opt_flags = AIR_X64_OPT_VECTOR_SSA; f.x64_opt_stats = &stats; }
+    AirMachineCode code = {0};
+    assert(air_compile(AIR_TARGET_X64_SYSV, &f, &code));
+    if (ssa) assert(stats.vssa_forwards || stats.vssa_copies_dead);
+    void *p = exec_code(&code);
+    uint8_t in[16];
+    for (unsigned i = 0; i < 16; ++i) in[i] = (uint8_t)(0x40 + i);
+    memset(out[ssa], 0, 16);
+    ((Call2)p)(out[ssa], in);
+    assert(!munmap(p, code.size));
+    air_machine_code_dispose(&code);
+  }
+  assert(!memcmp(out[0], out[1], 16));
+  for (unsigned i = 0; i < 16; ++i) assert(out[0][i] == (uint8_t)(0x40 + i));
+}
+#endif
 
 int main(void) {
   check_forward();

@@ -63,9 +63,34 @@ splitting or global register allocation is needed.
   targets phi-home normalization plus liveness-driven cleanup, and the full
   value-phi needs stage 3. Implemented so far: cross-block fact meet,
   same-block and NOP-rematerialized forwarding, and per-path liveness DSE.
-- **Stage 3.** A first-class V128 value class in `AirValue`, XMM home
-  allocation, spill/reload rules, and register-form `AIR_V128_*` operations.
-  Then vector phis can stay in registers instead of memory.
+- **Stage 3 (design).** A first-class V128 value class in `AirValue`, XMM
+  home allocation, spill/reload rules, and register-form `AIR_V128_*`
+  operations. Then vector phis can stay in registers instead of memory.
+  Design sketch:
+  1. *Value class.* Add `AIR_V128` to `AirType` (16 bytes, no scalar
+     arithmetic), and `AirVar.type = AIR_V128` for slot homes. Value
+     numbering, block-local operand rules and `air_valid` stay unchanged;
+     only the type class and its consumers grow.
+  2. *Phi meet.* A vector phi is a real value phi, not a memory fact. Meet
+     keeps identical incoming values and otherwise emits a phi value. It
+     is lowered by parallel copies into the phi's home on predecessor
+     edges, with critical edges split first (the current memory-home pass
+     needs no edge split because the home already exists).
+  3. *Home and spill rules.* x86-64 homes are XMM registers; a home live
+     across a call is caller-saved, so it either spills to a 16-byte
+     aligned private frame slot or forces the call-free gate. AArch64 uses
+     the NEON q-register pool. Homes never overlap GPR ranges, and a vector
+     value is never reinterpreted as a scalar.
+  4. *Operations.* Start with register-form bitwise ops and a vector copy,
+     enough for phi elimination; then add lane add/min/max and a
+     horizontal-reduce op that replaces the memory fold.
+  5. *Counted-loop interaction.* The broadcast becomes a register splat,
+     the unrolled accumulators become independent XMM phis, and the fold
+     becomes a horizontal reduce on the final register value. The memory
+     scratch remains for targets without a vector register file.
+  6. *First safe increment.* Introduce the type and register-form
+     XOR/OR/AND plus a two-predecessor phi test, default-off, while every
+     existing memory vector op keeps its current contract.
 
 ## Tests
 
