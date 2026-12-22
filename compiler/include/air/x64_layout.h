@@ -3923,6 +3923,23 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V128_LANE_MEM: {
         unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+        if(lane==AIR_LANE_MADDW_LO||lane==AIR_LANE_MADDW_HI){
+          unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+          unsigned rhs=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+          x64_movdqu_ldst(s,x64_xmm_tmp0,rhs,0,0);
+          x64_movdqu_ldst(s,x64_xmm_tmp1,lhs,0,0);
+          x64_pd_op(s,0xf5,x64_xmm_tmp1,x64_xmm_tmp0); /* pmaddwd */
+          x64_pd_op(s,0x6f,x64_xmm_tmp0,x64_xmm_tmp1); /* movdqa */
+          x64_psrad_imm(s,x64_xmm_tmp0,31); /* psrad */
+          x64_pd_op(s,lane==AIR_LANE_MADDW_LO?0x62:0x6a,
+                    x64_xmm_tmp1,x64_xmm_tmp0); /* sign-extend */
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,0);
+          x64_pd_op(s,0xd4,x64_xmm_tmp0,x64_xmm_tmp1); /* paddq */
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
         if(lane==AIR_LANE_ADDW32_LO||lane==AIR_LANE_ADDW32_HI){
           unsigned zero=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
           unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
@@ -4012,6 +4029,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V256_LANE_MEM: {
         unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+        if(lane==AIR_LANE_MADDW_LO||lane==AIR_LANE_MADDW_HI){ s->failed=1; break; }
         if(lane==AIR_LANE_ADDW32_LO||lane==AIR_LANE_ADDW32_HI){
           unsigned zero=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
           unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);

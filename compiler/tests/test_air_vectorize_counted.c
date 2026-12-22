@@ -115,6 +115,23 @@ static void build_map_signed(Fx *x, unsigned w, AirOp op) {
   assert(air_valid(&x->f));
 }
 
+/* Dot product: acc64 += (a16[i] & mask) * (b16[i] & mask). */
+static void build_madd(Fx *x, int masked, uint64_t mask) {
+  begin(x,1);
+  entry_blocks(x,1);
+  unsigned i=GET(x,0), off=OFF(x,i,2);
+  unsigned a=ADDR(x,ARG(x,0),off), b=ADDR(x,ARG(x,1),off);
+  unsigned va=LD(x,a,2,0), vb=LD(x,b,2,0);
+  if (masked) {
+    va=BIN(x,AIR_AND,va,IMM(x,mask));
+    vb=BIN(x,AIR_AND,vb,IMM(x,mask));
+  }
+  unsigned prod=BIN(x,AIR_MUL,va,vb);
+  SET(x,1,BIN(x,AIR_ADD,GET(x,1),prod));
+  body_end(x);
+  assert(air_valid(&x->f));
+}
+
 /* kind: 0 xor, 1 add, 2 min, 3 max. */
 static void build_reduce(Fx *x, unsigned w, int sign, int kind) {
   begin(x,1);
@@ -511,6 +528,10 @@ int main(void) {
   }
   build_reduce(&x,8,0,1);
   assert(widened(&x,&(AirFunction){0}));
+  build_madd(&x,1,0x7fff); assert(widened(&x,&(AirFunction){0}));
+  build_madd(&x,1,0x3fff); assert(widened(&x,&(AirFunction){0}));
+  build_madd(&x,0,0);      assert(!widened(&x,&(AirFunction){0}));
+  build_madd(&x,1,0xffff); assert(!widened(&x,&(AirFunction){0}));
 #if defined(__linux__) && defined(__x86_64__)
   for (unsigned w=1;w<=8;w*=2) {
     build_fill(&x,w,0,0x5a);
@@ -577,6 +598,10 @@ int main(void) {
   for (uint64_t n=0;n<=64;n+=7) differential(&x,8,n,0,64,128,0,n>=4);
   build_reduce(&x,4,0,1);
   for (uint64_t n=0;n<=64;n+=7) differential(&x,4,n,0,64,128,0,n>=8);
+  build_madd(&x,1,0x7fff);
+  for (uint64_t n=0;n<=64;n+=5) differential(&x,2,n,0,256,512,0,n>=32);
+  build_madd(&x,1,0x3fff);
+  for (uint64_t n=0;n<=64;n+=5) differential(&x,2,n,0,256,512,0,n>=32);
   build_map(&x,4,AIR_XOR,1,0);
   differential(&x,4,64,0,0,128,0,1);
   build_map(&x,4,AIR_AND,0,1);

@@ -886,6 +886,27 @@ static inline void x64_ymm_op_mem(X64Stream *s, unsigned dst, unsigned src1,
   x64_mem_disp(s, dst, base, 0);
 }
 
+/* PSRA(D) with an immediate; the group opcode lives in ModRM.reg. */
+static inline void x64_psrad_imm(X64Stream *s, unsigned xmm, unsigned imm) {
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, 0, 0, xmm);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, 0x72, 1);
+  x64_put(s, (uint8_t)(0xc0u | (4u << 3) | (xmm & 7u)), 1);
+  x64_put(s, (uint8_t)imm, 1);
+}
+
+/* Legacy SSE op with an 8-bit immediate: dst = src OP imm. */
+static inline void x64_pd_op_imm(X64Stream *s, unsigned opcode, unsigned dst,
+                                unsigned src, unsigned imm) {
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, dst, 0, src);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, (uint8_t)opcode, 1);
+  x64_put(s, (uint8_t)(0xc0u | ((dst & 7u) << 3) | (src & 7u)), 1);
+  x64_put(s, (uint8_t)imm, 1);
+}
+
 /* Legacy SSE memory form: xmm = xmm OP [base]. */
 static inline void x64_pd_op_mem(X64Stream *s, unsigned opcode, unsigned xmm,
                                unsigned base, int32_t disp) {

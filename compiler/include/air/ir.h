@@ -86,7 +86,10 @@ typedef enum {
   AIR_LANE_SHL=9, AIR_LANE_SHR=10, AIR_LANE_SAR=11,
   /* Accumulate zero-extended 32-bit halves into 64-bit lanes. */
   AIR_LANE_ADDW32_LO=12, AIR_LANE_ADDW32_HI=13,
-  AIR_LANE_MUL=14 /* low 16 bits of each lane product */
+  AIR_LANE_MUL=14, /* low 16 bits of each lane product */
+  /* PMADDWD, then sign-extend the low/high 32-bit halves into 64-bit
+   * lanes and add them to the destination accumulator. */
+  AIR_LANE_MADDW_LO=15, AIR_LANE_MADDW_HI=16
 } AirVecLaneOp;
 enum { AIR_LANE_ACCUMULATE = 32 };
 #if AIR_EXPERIMENTAL_E2K_PACKED
