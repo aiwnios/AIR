@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "air/hazard_certificate.h"
+#include "abi_profile.h"
 
 #ifndef AIR_EXPERIMENTAL_E2K_UNROLL
 #define AIR_EXPERIMENTAL_E2K_UNROLL 0
@@ -447,6 +448,11 @@ typedef struct {
   uint8_t e2k_packed_bulk; /* Source request: 0/1, 2/4/8/16/32 independent QP. */
   uint8_t e2k_packed_private; /* Internal result of the AOT private-frame proof. */
 #endif
+  /* Optional borrowed per-function ABI descriptor. Takes precedence over the
+   * thread-local air_abi_current_profile() scope; NULL falls back to that
+   * scope and then to the target's native descriptor. No ownership transfer,
+   * including when copying the IR. */
+  const AirAbiProfile *abi_profile;
 } AirFunction;
 
 /* Inline assembly blobs and pinned physical registers act as opaque scheduling

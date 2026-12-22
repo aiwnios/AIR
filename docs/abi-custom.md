@@ -122,10 +122,19 @@ argc-reg=r10,variadic-fp-in-gpr=0,push-args=1,tls=global-exec,holyc-mode=1
 (The backslashes are shell continuation only; the specification itself is a
 single line.)
 
-## Client API: per-function presets
+## Client API: per-function and per-scope presets
 
-The mechanism is a thread-local stack of profiles, `AIR_ABI_PROFILE_STACK_DEPTH`
-(32) entries deep:
+A function's ABI is resolved in this order:
+
+1. `AirFunction.abi_profile`, a borrowed pointer attached to the function
+   itself.
+2. The thread-local profile stack, when non-empty.
+3. The target's native descriptor.
+
+The per-function attachment is what a client should use when functions are
+queued, compiled later, promoted to another tier, or handed to another
+thread. The stack is for lexical scopes (a driver flag, a `#exe{}` block)
+where several functions share one contract:
 
 ```c
 #include "air/abi_profile.h"
@@ -136,32 +145,32 @@ if (air_abi_profile_parse("templeos-native", AIR_ARCH_X86_64, 1,
                           &guest, err, sizeof err) != 0) {
   /* err describes the bad field */
 }
+
+/* Per function: survives queues and promotion. */
+AirFunction fa = { /* ... */ .abi_profile = &guest };
+air_compile(AIR_TARGET_X64_SYSV, &fa, &code);
+
+/* Per scope: applies to every function compiled inside it. */
 if (air_abi_push_profile(&guest) == 0) {
-  /* Compile one function or one directive scope here.
-   * air_abi_current_profile() returns &guest. */
+  AirFunction fb = { /* ... */ }; /* no attachment: uses the stack */
+  air_compile(AIR_TARGET_X64_SYSV, &fb, &code);
   air_abi_pop_profile();
 }
 ```
 
-`air_abi_push_spec()` is the one-call form. `air_abi_current_profile()`
-returns the top of the stack, or a fallback profile when the stack is empty.
-`air_abi_set_fallback_profile()` replaces that fallback (`NULL` restores the
-built-in default), and `air_abi_reset_profile_stack()` empties the stack.
+The attachment is borrowed, not owned: the profile must outlive the
+compilation. `air_abi_push_spec()` is the one-call push form.
+`air_abi_current_profile()` returns the top of the stack, or a fallback
+profile when the stack is empty. `air_abi_set_fallback_profile()` replaces
+that fallback (`NULL` restores the built-in default), and
+`air_abi_reset_profile_stack()` empties the stack.
 
-For Aiwnios, the intended pattern is: build the profile from the driver's
-`-mabi`/`#exe` options once, push it around each function compilation (or each
-directive scope), and pop afterwards. Pushes nest, so a `#exe{}` block can
-push a temporary `templeos-native` contract and restore the outer one.
-
-Two properties matter for concurrency:
-
-* The stack is `_Thread_local`. Profiles do not leak between compiler
-  threads, and a pushed profile is invisible to another thread.
-* Eager compilation happens on the pushing thread and sees the profile.
-  Tiered promotion may compile a function later or on another thread; that
-  thread must push the same profile again before compiling, or it will see
-  the fallback. `src/tier.c` does not read the profile stack itself, so no
-  promotion decision changes because of a profile.
+`AirFunction` is copied normally, so the pointer travels with the IR into
+worker queues and tiered promotion. The stack is `_Thread_local` and does not
+leak between threads; a function compiled on another thread must either carry
+an attachment or be compiled inside a scope that pushes the same profile.
+`src/tier.c` does not read the profile stack itself, so no promotion decision
+changes because of a profile.
 
 The empty-stack fallback in standalone AIR is `AIR_ABI_SYSV`. The Aiwnios
 monorepo source defaulted to `AIR_ABI_AIWNIOS_SYSV`; a guest client must
@@ -227,9 +236,8 @@ as the empty-stack default.
 | Callee-saved FP list (XMM variable promotion and save area) | Fixed `%rax:%rdx` staging for div/mod and `%cl` shifts |
 | Stack alignment, including dynamic realignment above 16 | Win64 4 KiB guard-page probing |
 | Shadow space in the outgoing area | Red zone: carried in the descriptor, never used by the emitter |
-| `arch`/`name`/`holyc-mode` and all descriptor-only fields | `%ah` vararg-count mirroring in `x64_sysv_varg_rax` |
-| | Win64 positional argument window and its shadow layout |
-| | TLS model, stack cleanup, variadic flags: descriptor-only for x64 |
+| Argc register policy: `%ah` mirror when `argc-reg=ah`, `%al`-only when `none`, a free GPR when one exists | Win64 positional argument window and its shadow layout |
+| `arch`/`name`/`holyc-mode` and all descriptor-only fields | TLS model, stack cleanup, variadic flags: descriptor-only for x64 |
 
 ## Caller/callee witness
 
@@ -253,6 +261,13 @@ A second witness uses a fully custom preset that differs from SysV:
   control reserves none;
 * an explicitly pushed `sysv` preset reproduces the empty-stack bytes.
 
+A further test compiles two functions on one thread with different presets
+(SysV and the reversed custom one) while a decoy profile sits on the stack:
+each function follows its own attachment, and an unattached function follows
+the stack. The argc policy test checks that the native default and
+`aiwnios-sysv` mirror the count into `%ah`, while `sysv` (`argc-reg=none`)
+emits only the `%al` XMM count.
+
 ## Known gaps and divergences
 
 * The standalone `air` target now compiles `abi_profile.c`; the old standalone
@@ -267,11 +282,14 @@ A second witness uses a fully custom preset that differs from SysV:
 * Only the x64 emitter consumes the profile. AArch64, RV64, s390x, E2K, Wasm,
   JVM and AIRBC keep their compile-time ABI descriptors.
 * On x64, the red zone is descriptive (the emitter never allocates in it),
-  the TLS model and stack-cleanup owner are not consumed, and the `%ah`
-  variadic-count mirror is still hardcoded.
-* The profile is a thread-local scope, not a field of `AirFunction`. Code
-  compiled later on another thread (tiered promotion) must push the profile
-  again; `src/tier.c` never reads it.
+  and the TLS model, stack-cleanup owner and variadic flags are not
+  consumed. The argc register is consumed as `%ah` vs `%al`-only; an
+  arbitrary GPR is materialized only when it has no other role, and under
+  the native register assignment every GPR already has one (argument,
+  result, scratch, or callee-saved), so the emitter declines to clobber it.
+* The per-function attachment is borrowed, not owned: `AirFunction.abi_profile`
+  must outlive compilation. A function with no attachment compiled on a
+  thread whose stack is empty gets the native descriptor.
 * The empty-stack fallback differs from the monorepo source (SysV here,
   Aiwnios SysV there) as described above.
 

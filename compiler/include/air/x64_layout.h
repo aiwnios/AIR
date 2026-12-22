@@ -328,7 +328,11 @@ static int x64_abi_view_from_profile(const AirAbiProfile *p, X64AbiView *v) {
   return 1;
 }
 
-static void x64_abi_view_init(X64AbiView *v) {
+static void x64_abi_view_init(const AirFunction *f, X64AbiView *v) {
+  /* Precedence: explicit per-function attachment, then the thread-local
+   * scope, then the target's native descriptor. */
+  if (f && f->abi_profile && x64_abi_view_from_profile(f->abi_profile, v))
+    return;
   if (air_abi_profile_depth()) {
     const AirAbiProfile *p = air_abi_current_profile();
     if (x64_abi_view_from_profile(p, v)) return;
@@ -959,7 +963,7 @@ static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic) {
   memset(L, 0, sizeof *L);
-  x64_abi_view_init(&L->abi);
+  x64_abi_view_init(f, &L->abi);
   if (classic) {
     /* Only the bounded classic-I64 definition capture calls this mode.
      * Ordinary C/HolyC entry and call lowering stay under the native profile. */
@@ -4166,6 +4170,52 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
               unsigned r = x64_read_gpr(s, f, a, L, vid, (unsigned)L->abi.int_args[j]);
               x64_mov(s, (unsigned)L->abi.int_args[j], r);
             }
+        }
+        /* SysV vararg metadata: %al = number of XMM arg regs. The native
+           convention also mirrors the guest argc into %ah; a profile may
+           select another GPR or none. */
+        if (need_rax_setup) {
+          int8_t argc_reg = AIR_ABI_REG_AH; /* native default */
+          const AirAbiProfile *ap = f->abi_profile;
+          if (!ap && air_abi_profile_depth()) ap = air_abi_current_profile();
+          if (ap) argc_reg = ap->argc_reg;
+          int argc_gpr = -1;
+          if (argc_reg >= 0 && argc_reg < 16 && argc_reg != 0) {
+            argc_gpr = argc_reg;
+            for (unsigned j = 0; j < (unsigned)ngpr_a; j++)
+              if (L->abi.int_args[j] == argc_gpr) argc_gpr = -1;
+            if (argc_gpr == (int)callee_reg || argc_gpr == (int)L->tmp0 ||
+                argc_gpr == (int)L->tmp1 || argc_gpr == (int)L->tmp2 ||
+                x64_abi_saved_gpr(L, argc_gpr))
+              argc_gpr = -1;
+            for (unsigned j = 0; j < L->abi.n_ret_gprs; j++)
+              if (L->abi.ret_gprs[j] == argc_gpr) argc_gpr = -1;
+          }
+          if (argc_reg == AIR_ABI_REG_AH) {
+            if (c->has_vargc_val) {
+              unsigned vr = x64_read_gpr(s, f, a, L, c->vargc_val, 0 /* rax */);
+              x64_mov(s, 0 /* rax */, vr);
+              x64_alu_imm32(s, 4 /* and */, 0, 0xff);
+              x64_shift_imm(s, 4 /* shl */, 0, 8);
+              if (nxmm_a > 0) x64_alu_imm32(s, 1 /* or */, 0, nxmm_a);
+            } else {
+              uint64_t ax = ((uint64_t)(c->vargc_imm & 0xff) << 8) | (uint64_t)(nxmm_a & 0xff);
+              x64_imm(s, 0 /* rax */, ax);
+            }
+          } else {
+            /* No %ah mirror: %al still carries the XMM count. An argc GPR is
+             * materialized only when it cannot collide with an argument,
+             * staging, scratch, callee-saved or result register. */
+            if (argc_gpr >= 0) {
+              if (c->has_vargc_val) {
+                unsigned vr = x64_read_gpr(s, f, a, L, c->vargc_val, (unsigned)argc_gpr);
+                if (vr != (unsigned)argc_gpr) x64_mov(s, (unsigned)argc_gpr, vr);
+                x64_alu_imm32(s, 4 /* and */, (unsigned)argc_gpr, 0xff);
+              } else {
+                x64_imm(s, (unsigned)argc_gpr, (uint64_t)(c->vargc_imm & 0xff));
+              }
+            }
+            x64_imm(s, 0 /* rax */, (uint64_t)(nxmm_a & 0xff));
           }
         }
         /* On the fallback path the allocator has already protected a

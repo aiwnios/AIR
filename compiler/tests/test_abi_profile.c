@@ -331,7 +331,7 @@ static AirAbiProfile custom_profile(void) {
 
 /* Compile `arg0 - arg1` and return executable bytes. The active profile is
  * read during x64_allocate, so the caller pushes it before calling. */
-static void *compile_sub2(size_t *len_out) {
+static void *compile_sub2(const AirAbiProfile *attached, size_t *len_out) {
   AirValue v[] = {
       {.op = AIR_ARG, .type = AIR_I64, .imm = 0},
       {.op = AIR_ARG, .type = AIR_I64, .imm = 1},
@@ -340,7 +340,7 @@ static void *compile_sub2(size_t *len_out) {
   AirBlock b[] = {BLOCK(0, 3, AIR_RET, 2, 0)};
   uint8_t abi[2] = {0, 0};
   AirFunction f = {.v = v, .nv = 3, .block = b, .nb = 1, .argc = 2,
-                   .param_f64 = abi};
+                   .param_f64 = abi, .abi_profile = attached};
   AirAllocation a = {0};
   X64Layout l = {0};
   X64Stream s = {0};
@@ -386,7 +386,7 @@ static void test_custom_preset_drives_codegen(void) {
 
   /* Negative control: with the empty stack the SysV default is used and an
    * ordinary C call returns a - b. */
-  void *native = compile_sub2(&len);
+  void *native = compile_sub2(NULL, &len);
   size_t native_len = len;
   Sub2Fn native_fn = (Sub2Fn)native;
   assert(native_fn(100, 7) == 93);
@@ -396,7 +396,7 @@ static void test_custom_preset_drives_codegen(void) {
   AirAbiProfile sysv;
   air_abi_profile_init_preset(AIR_ABI_SYSV, &sysv);
   assert(air_abi_push_profile(&sysv) == 0);
-  void *explicit_sysv = compile_sub2(&len);
+  void *explicit_sysv = compile_sub2(NULL, &len);
   assert(air_abi_pop_profile() == 0);
   assert(len == native_len && memcmp(explicit_sysv, native, len) == 0);
   assert(!munmap(explicit_sysv, len));
@@ -405,7 +405,7 @@ static void test_custom_preset_drives_codegen(void) {
   /* Custom preset: arguments are read from %rsi/%rdi, so the same C call is
    * permuted while a caller that honors the preset gets a - b back. */
   assert(air_abi_push_profile(&custom) == 0);
-  void *reversed = compile_sub2(&len);
+  void *reversed = compile_sub2(NULL, &len);
   assert(air_abi_pop_profile() == 0);
   Sub2Fn reversed_fn = (Sub2Fn)reversed;
   assert(call_reversed(reversed_fn, 100, 7) == 93);
@@ -477,6 +477,79 @@ static void test_custom_preset_layout(void) {
   free(cl.arg_is_reg); free(cl.arg_loc);
 }
 
+/* Two functions, two presets, one thread: a per-function attachment wins
+ * over a decoy thread-local scope, and an unattached function falls back. */
+static void test_per_function_abi_precedence(void) {
+  AirAbiProfile sysv, reversed = custom_profile();
+  air_abi_profile_init_preset(AIR_ABI_SYSV, &sysv);
+  assert(air_abi_push_profile(&reversed) == 0); /* decoy scope */
+  size_t la = 0, lb = 0, lc = 0;
+  void *a = compile_sub2(&sysv, &la);     /* attached SysV wins */
+  void *b = compile_sub2(&reversed, &lb); /* attached custom wins */
+  void *c = compile_sub2(NULL, &lc);      /* falls back to the scope */
+  assert(air_abi_pop_profile() == 0);
+  Sub2Fn fa = (Sub2Fn)a, fb = (Sub2Fn)b, fc = (Sub2Fn)c;
+  assert(fa(100, 7) == 93);
+  assert(fb(100, 7) != 93);
+  assert(call_reversed(fb, 100, 7) == 93);
+  assert(fc(100, 7) != 93);
+  assert(!munmap(a, la));
+  assert(!munmap(b, lb));
+  assert(!munmap(c, lc));
+}
+
+/* Extract the immediate of the last 'mov eax, imm32' from a vararg call.
+ * The argc policy is the only thing that changes it. */
+static uint64_t varg_imm(const AirAbiProfile *attached) {
+  AirCall call = {.nargs = 0, .is_short = 1, .is_vararg = 1, .vargc_imm = 3};
+  AirValue v[] = {{.op = AIR_CALL, .type = AIR_I64}};
+  AirBlock b[] = {BLOCK(0, 1, AIR_RET, 0, 0)};
+  AirFunction f = {.v = v, .nv = 1, .block = b, .nb = 1,
+                   .calls = &call, .ncalls = 1, .abi_profile = attached};
+  AirAllocation a = {0};
+  X64Layout l = {0};
+  X64Stream s = {0};
+  AirOffsets off = {0};
+  assert(air_valid(&f) && air_optimize(&f, &a));
+  assert(x64_allocate(&f, &a, &l) && x64_generate(&f, &a, &l, &off, &s));
+  uint64_t imm = 0; /* no mov eax,imm means the zeroing xor eax,eax form */
+  int saw_b8 = 0, saw_xor = 0;
+  for (unsigned i = 0; i + 4 < s.len; i++)
+    if (s.bytes[i] == 0xb8) {
+      saw_b8 = 1;
+      imm = (uint64_t)s.bytes[i + 1] | ((uint64_t)s.bytes[i + 2] << 8) |
+            ((uint64_t)s.bytes[i + 3] << 16) | ((uint64_t)s.bytes[i + 4] << 24);
+    }
+  for (unsigned i = 0; i + 1 < s.len; i++)
+    if (s.bytes[i] == 0x31 && s.bytes[i + 1] == 0xc0) saw_xor = 1;
+  assert(saw_b8 || saw_xor);
+  free(a.var_reg); free(a.var_slot);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(s.bytes);
+  return imm;
+}
+
+static void test_argc_register_policy(void) {
+  AirAbiProfile guest, sysv, gpr;
+  char err[256];
+  air_abi_profile_init_preset(AIR_ABI_AIWNIOS_SYSV, &guest);
+  air_abi_profile_init_preset(AIR_ABI_SYSV, &sysv);
+  assert(air_abi_profile_parse("sysv,argc-reg=r10", AIR_ARCH_X86_64, 0,
+                               &gpr, err, sizeof err) == 0);
+  /* Empty stack keeps the native %ah mirror. */
+  assert(varg_imm(NULL) == (UINT64_C(3) << 8));
+  /* %ah requested explicitly. */
+  assert(varg_imm(&guest) == (UINT64_C(3) << 8));
+  /* No argc register: only %al counts XMM args. */
+  assert(varg_imm(&sysv) == 0);
+  /* A dedicated GPR is requested but cannot be materialized: under the
+   * native register assignment every GPR already has a role (argument,
+   * result, scratch, or callee-saved). The emitter keeps %al correct and
+   * declines to clobber the register. */
+  assert(varg_imm(&gpr) == 0);
+}
+
 #endif
 
 int main(void) {
@@ -491,6 +564,8 @@ int main(void) {
   test_caller_callee_witness();
   test_custom_preset_drives_codegen();
   test_custom_preset_layout();
+  test_per_function_abi_precedence();
+  test_argc_register_policy();
 #endif
   puts("abi_profile: ok");
   return 0;
