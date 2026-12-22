@@ -52,17 +52,32 @@ add_library(air_freestanding_mem STATIC
   runtime/mem/scalar/memmove.c
   runtime/mem/scalar/memset.c
   runtime/mem/scalar/memcmp.c
+  runtime/mem/scalar/strlen.c
+  runtime/mem/scalar/strcmp.c
+  runtime/mem/scalar/strncmp.c
+  runtime/mem/scalar/memchr.c
   runtime/mem/_sse2/memcpy.s
   runtime/mem/_sse2/memset.s
   runtime/mem/_sse2/available.c
-  runtime/mem/_avx2/mem.c)
+  runtime/mem/_sse2/scan.c
+  runtime/mem/_avx2/mem.c
+  runtime/mem/_avx2/scan.c)
 target_link_libraries(air_freestanding_mem PUBLIC AIR::headers)
 set_property(SOURCE
   runtime/mem/scalar/memcpy.c runtime/mem/scalar/memmove.c
   runtime/mem/scalar/memset.c runtime/mem/scalar/memcmp.c
+  runtime/mem/scalar/strlen.c runtime/mem/scalar/strcmp.c
+  runtime/mem/scalar/strncmp.c runtime/mem/scalar/memchr.c
   PROPERTY COMPILE_DEFINITIONS
-  "memcpy=air_scalar_memcpy;memmove=air_scalar_memmove;memset=air_scalar_memset;memcmp=air_scalar_memcmp")
+  "memcpy=air_scalar_memcpy;memmove=air_scalar_memmove;memset=air_scalar_memset;memcmp=air_scalar_memcmp;strlen=air_scalar_strlen;strcmp=air_scalar_strcmp;strncmp=air_scalar_strncmp")
 add_library(AIR::mem ALIAS air_freestanding_mem)
+
+# Bit primitives: portable baseline plus x86 POPCNT/LZCNT/TZCNT/BSR.
+add_library(air_freestanding_bit STATIC
+  runtime/bit/dispatcher.c
+  runtime/bit/scalar/bit.c
+  runtime/bit/_x86/bit.c)
+target_link_libraries(air_freestanding_bit PUBLIC AIR::headers)
 
 include(cmake/AirRewriteRules.cmake)
 air_add_optimizer_rule_adapter("${CMAKE_CURRENT_SOURCE_DIR}")
@@ -996,6 +1011,11 @@ if(AIR_BUILD_TESTS)
   target_link_libraries(bench_air_jit_vectorize PRIVATE AIR::air)
   add_executable(bench_air_mem tests/bench_air_mem.c)
   target_link_libraries(bench_air_mem PRIVATE air_freestanding_mem AIR::air)
+  add_executable(bench_air_scan tests/bench_air_scan.c)
+  target_link_libraries(bench_air_scan PRIVATE air_freestanding_mem AIR::air)
+  add_executable(test_air_bit tests/test_air_bit.c)
+  target_link_libraries(test_air_bit PRIVATE air_freestanding_bit AIR::air)
+  add_test(NAME air_bit COMMAND test_air_bit)
   add_executable(test_narrow tests/test_narrow.c)
   target_link_libraries(test_narrow PRIVATE AIR::air)
   add_test(NAME air_narrow COMMAND test_narrow)

@@ -15,6 +15,7 @@ enum {
   AIR_CPU_SVE = 1u << 9,
   AIR_CPU_SSE4_1 = 1u << 10,
   AIR_CPU_FMA3 = 1u << 11,
+  AIR_CPU_POPCNT = 1u << 13,
   /* Not a host probe: a target/backend contract bit (Wasm SIMD128). */
   AIR_CPU_SIMD128 = 1u << 12
 };

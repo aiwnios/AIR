@@ -73,7 +73,37 @@ void *air_memset(void *d, int c, size_t n) {
 }
 
 int air_memcmp(const void *a, const void *b, size_t n) {
+  if (n < 16) return air_scalar_memcmp(a, b, n);
+  unsigned features = air_cpu_features();
+  if ((features & AIR_CPU_AVX2) && air_mem_avx2_available())
+    return air_memcmp_avx2(a, b, n);
+  if ((features & AIR_CPU_SSE2) && air_mem_sse2_available())
+    return air_memcmp_sse2(a, b, n);
   return air_scalar_memcmp(a, b, n);
+}
+
+size_t air_strlen(const char *s) {
+  unsigned features = air_cpu_features();
+  if ((features & AIR_CPU_AVX2) && air_mem_avx2_available())
+    return air_strlen_avx2(s);
+  if ((features & AIR_CPU_SSE2) && air_mem_sse2_available())
+    return air_strlen_sse2(s);
+  return air_scalar_strlen(s);
+}
+
+void *air_memchr(const void *s, int c, size_t n) {
+  if (n < 16) return air_scalar_memchr(s, c, n);
+  unsigned features = air_cpu_features();
+  if ((features & AIR_CPU_AVX2) && air_mem_avx2_available())
+    return air_memchr_avx2(s, c, n);
+  if ((features & AIR_CPU_SSE2) && air_mem_sse2_available())
+    return air_memchr_sse2(s, c, n);
+  return air_scalar_memchr(s, c, n);
+}
+
+int air_strcmp(const char *a, const char *b) { return air_scalar_strcmp(a, b); }
+int air_strncmp(const char *a, const char *b, size_t n) {
+  return air_scalar_strncmp(a, b, n);
 }
 
 /* Optional standard spellings for a no-libc link. */

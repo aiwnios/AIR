@@ -35,6 +35,7 @@ static unsigned air_cpu_detect(void) {
     air_cpuid(1, 0, r);
     if (r[3] & (1u << 26)) features |= AIR_CPU_SSE2; /* EDX.SSE2 */
     if (r[2] & (1u << 19)) features |= AIR_CPU_SSE4_1; /* ECX.SSE4.1 */
+    if (r[2] & (1u << 23)) features |= AIR_CPU_POPCNT; /* ECX.POPCNT */
     osxsave = (r[2] & (1u << 27)) != 0;             /* ECX.OSXSAVE */
     avx_hw = (r[2] & (1u << 28)) != 0;              /* ECX.AVX */
   }
