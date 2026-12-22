@@ -5,7 +5,7 @@
 #pragma once
 #include "block_cfg.h"
 
-enum { AIR_SSA_LIMIT = 512, AIR_SSA_SLOTS = 24, AIR_SSA_BUDGET = 2048 };
+enum { AIR_SSA_LIMIT = 512, AIR_SSA_SLOTS = 24, AIR_SSA_SLOT_BUDGET = AIR_SSA_LIMIT, AIR_SSA_BUDGET = 2048 };
 enum { AIR_SSA_UNSEEN, AIR_SSA_UNDEF, AIR_SSA_DEF_BASE };
 enum { AIR_SSA_PENDING, AIR_SSA_KNOWN, AIR_SSA_VARYING };
 
@@ -261,9 +261,9 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
                                                                    int frame_slots) {
   AirSsaStats stats = {0};
   if (f->nb < 2 || f->npins || f->nasms) return stats;
-  if (f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_SSA_LIMIT || f->nvars > AIR_SSA_LIMIT || (!frame_slots && f->nvars > AIR_SSA_SLOTS))
+  if (f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_SSA_LIMIT || f->nvars > AIR_SSA_LIMIT)
     return air_global_ssa_wide(f,a);
-  unsigned left = AIR_SSA_SLOTS;
+  unsigned left = AIR_SSA_SLOT_BUDGET;
   unsigned char reads[AIR_SSA_LIMIT] = {0}, writes[AIR_SSA_LIMIT] = {0};
   /* Intrusive lists in compact scratch, indexed by virtual slot. An earlier
    * slot may change a store's input, but it never creates or retargets a
@@ -297,7 +297,7 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
   /* Reject the frame domain if any address escapes or call can
    * observe a frame. The existing fact proves aligned disjoint 8B slots. */
   if (!frame_slots || !left || f->ncalls || f->bc_fail_fn) return stats;
-  AirScalarFrameSlot slots[AIR_SSA_SLOTS];
+  AirScalarFrameSlot slots[AIR_SSA_SLOT_BUDGET];
   air_fold_frame_addresses(f, a);
   unsigned count = air_collect_scalar_frame_slots(f, a, slots, left, 1);
   for (unsigned slot = 0; slot < count; slot++) {
