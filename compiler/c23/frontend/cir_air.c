@@ -2402,7 +2402,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
           }
         }
       unsigned packs=plain?air_slp_pack_frame(AIR_TARGET_X64_SYSV,&s.f,
-                       AIR_SLP_PLAIN_FRAME|AIR_SLP_LANE_ARITH):0;
+                       AIR_SLP_PLAIN_FRAME|AIR_SLP_LANE_ARITH|
+                       (options->fma_frame_slp?AIR_SLP_FMA_NONTRAPPING:0)):0;
       if(s.verbose_asm)fprintf(out,"\t# AIR frame SLP %s: packs=%u\n",s.src->name,packs);
     }
     if(wasm_target){

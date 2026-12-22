@@ -231,6 +231,7 @@ typedef struct {
   size_t llvm_nprototypes;
   bool prune_orphan_statics;
   bool fp_contract, fp_contract_risc; /* native source AOT only */
+  bool fp_contract_private_array; /* bounded native x64 scalar contraction */
   bool optimize_switches;
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
@@ -256,6 +257,7 @@ typedef struct {
   CirTarget target;
   CirSchedule schedule;
   bool frame_slp; /* Native C23 leaf private-frame SLP policy. */
+  bool fp_no_traps, fma_frame_slp; /* opt-in, not blanket fast-math */
   bool frame_pointer, no_sse, no_x87, verbose_asm, kernel_stack8, skip_rax_setup;
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
   bool function_sections, data_sections;

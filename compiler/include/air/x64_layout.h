@@ -3346,6 +3346,17 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_store_result_gpr(s,a,L,i,dst);
         break;
       }
+      case AIR_V128_FMA_ACCUM_MEM: {
+        unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+        unsigned rhs=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+        x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,0);
+        x64_movdqu_ldst(s,x64_xmm_tmp1,lhs,0,0);
+        x64_fmadd231_mem128(s,x64_xmm_tmp0,x64_xmm_tmp1,rhs,v->aux==4);
+        x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
       case AIR_V128_LANE_MEM: {
         unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
         int accumulate=((unsigned)v->aux&AIR_LANE_ACCUMULATE)!=0;

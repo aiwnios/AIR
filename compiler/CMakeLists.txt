@@ -992,6 +992,11 @@ if(AIR_BUILD_TESTS)
                   $<TARGET_FILE:airc> $<TARGET_FILE:aircc>)
         set_tests_properties(air_fma_contract PROPERTIES SKIP_RETURN_CODE 77
                             ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+        add_test(NAME air_fma_slp
+          COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fma_slp.py
+                  $<TARGET_FILE:airc> $<TARGET_FILE:aircc>)
+        set_tests_properties(air_fma_slp PROPERTIES SKIP_RETURN_CODE 77
+                            ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
       endif()
       add_test(NAME air_risc_fma
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_risc_fma.py

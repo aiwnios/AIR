@@ -8,7 +8,7 @@
 
 enum { MAX_VALUES = 4096, MAX_BLOCKS = 128, WINDOW = 512, MAX_PACKS = 16 };
 typedef struct {
-  unsigned store, bin, ld[2], addr[3], width;
+  unsigned store, bin, ld[3], addr[3], width;
   unsigned ext[12], ne;
   AirOp op;
   int off[3];
@@ -203,17 +203,48 @@ static int lane(const AirFunction *f, const uint8_t *uses, unsigned id, Lane *p,
   }
   return 1;
 }
-static unsigned pack(AirFunction *f, const uint8_t *uses, const AirBlock *b,
-                     unsigned id, int arith) {
+/* Single-use scalar a*b+dst: the third load is a true addend read
+ * from exactly the eventual store slot. This means the resulting store
+ * can name all memory accesses explicitly with three address operands. */
+static int fma_lane(const AirFunction *f,const uint8_t *uses,unsigned id,Lane *p) {
+  const AirValue *st=&f->v[id];
+  if(st->op!=AIR_STORE||uses[id]||(st->aux!=(32|4)&&st->aux!=(32|8)))return 0;
+  unsigned w=(unsigned)st->aux&15u;
+  const AirValue *fma=&f->v[st->b];
+  AirType ty=w==4?AIR_F32:AIR_F64;
+  if(fma->op!=AIR_FMA||fma->type!=ty||uses[st->b]!=1)return 0;
+  *p=(Lane){.store=id,.bin=st->b,.ld={fma->a,fma->b,fma->c},
+            .addr={st->a},.width=w,.op=AIR_FMA};
+  for(unsigned j=0;j<3;j++){
+    const AirValue *ld=&f->v[p->ld[j]];
+    if(ld->op!=AIR_LOAD||ld->type!=ty||uses[p->ld[j]]!=1||
+       ld->aux!=(int)(w|32))return 0;
+    int64_t x;
+    if(!frame_off(f,ld->a,0,&x)||x<-(int64_t)f->frame_size||x>-(int64_t)w)
+      return 0;
+    if(j==2){
+      int64_t dst;
+      if(!frame_off(f,st->a,0,&dst)||dst!=x)return 0;
+      p->off[0]=(int)dst;
+    }else{
+      p->addr[j+1]=ld->a;
+      p->off[j+1]=(int)x;
+    }
+  }
+  return 1;
+}
+static unsigned pack(AirFunction *f,const uint8_t *uses,const AirBlock *b,
+                     unsigned id,int arith,int fma_ok) {
   Lane v[16];
-  if (!lane(f, uses, id, &v[0], arith))
+  int fused=fma_ok&&fma_lane(f,uses,id,&v[0]);
+  if(!fused&&!lane(f,uses,id,&v[0],arith))
     return 0;
   unsigned n = 16 / v[0].width, got = 1, lo = id, hi = id;
   for (unsigned i = id + 1; got < n && i < b->end && i - id < WINDOW; i++) {
     if (f->v[i].op != AIR_STORE)
       continue;
     Lane *p = &v[got];
-    if (!lane(f, uses, i, p, arith) || p->op != v[0].op ||
+    if (!(fused?fma_lane(f,uses,i,p):lane(f,uses,i,p,arith)) || p->op != v[0].op ||
         p->width != v[0].width)
       return 0;
     int64_t delta = (int64_t)got * p->width;
@@ -223,7 +254,7 @@ static unsigned pack(AirFunction *f, const uint8_t *uses, const AirBlock *b,
                  p->off[2] == (int64_t)v[0].off[2] + delta;
     int swapped = p->off[2] == (int64_t)v[0].off[1] + delta &&
                   p->off[1] == (int64_t)v[0].off[2] + delta;
-    if (!normal && (!swapped || p->op == AIR_SUB))
+    if (!normal && (!swapped || fused || p->op == AIR_SUB))
       return 0;
     ++got;
     hi = i;
@@ -231,7 +262,7 @@ static unsigned pack(AirFunction *f, const uint8_t *uses, const AirBlock *b,
   if (got != n)
     return 0;
   for (unsigned j = 0; j < n; j++)
-    for (unsigned k = 0; k < 2; k++)
+    for (unsigned k = 0; k < (fused?3u:2u); k++)
       if (v[j].ld[k] < lo)
         lo = v[j].ld[k];
   if (lo < b->start || hi - lo >= WINDOW)
@@ -240,7 +271,7 @@ static unsigned pack(AirFunction *f, const uint8_t *uses, const AirBlock *b,
    * lane-wise in-place and safe. Two read-only sources may overlap. */
   for (unsigned k = 1; k < 3; k++) {
     int64_t gap = (int64_t)v[0].off[0] - v[0].off[k];
-    if (gap && gap > -16 && gap < 16)
+    if ((gap || fused) && gap > -16 && gap < 16)
       return 0;
   }
   uint8_t member[WINDOW] = {0};
@@ -249,6 +280,7 @@ static unsigned pack(AirFunction *f, const uint8_t *uses, const AirBlock *b,
     for (unsigned j = 0; j < v[k].ne; j++)
       member[v[k].ext[j] - lo] = 1;
     member[v[k].ld[0] - lo] = member[v[k].ld[1] - lo] = 1;
+    if(fused)member[v[k].ld[2] - lo]=1;
   }
   for (unsigned i = lo; i <= hi; i++)
     if (!member[i - lo]) {
@@ -284,7 +316,10 @@ static unsigned pack(AirFunction *f, const uint8_t *uses, const AirBlock *b,
                         .aux = v[0].op == AIR_AND  ? AIR_VEC_AND
                                : v[0].op == AIR_OR ? AIR_VEC_OR
                                                    : AIR_VEC_XOR};
-  if (v[0].op == AIR_ADD || v[0].op == AIR_SUB) {
+  if(fused){
+    f->v[hi].op=AIR_V128_FMA_ACCUM_MEM;
+    f->v[hi].aux=(int)v[0].width;
+  } else if (v[0].op == AIR_ADD || v[0].op == AIR_SUB) {
     f->v[hi].op = AIR_V128_LANE_MEM;
     f->v[hi].aux = v[0].op == AIR_ADD ? AIR_LANE_ADD : AIR_LANE_SUB;
     f->v[hi].imm = v[0].width;
@@ -293,7 +328,7 @@ static unsigned pack(AirFunction *f, const uint8_t *uses, const AirBlock *b,
 }
 unsigned air_slp_pack_frame(AirTarget target, AirFunction *f, unsigned cert) {
   if (!(cert & AIR_SLP_PLAIN_FRAME) ||
-      (cert & ~(AIR_SLP_PLAIN_FRAME | AIR_SLP_LANE_ARITH)) || !f ||
+      (cert & ~(AIR_SLP_PLAIN_FRAME | AIR_SLP_LANE_ARITH | AIR_SLP_FMA_NONTRAPPING)) || !f ||
       (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64 &&
        target != AIR_TARGET_AARCH64) ||
       !f->v || !f->block || f->argc > 128 || f->nswitches || f->nswitch_cases ||
@@ -308,12 +343,14 @@ unsigned air_slp_pack_frame(AirTarget target, AirFunction *f, unsigned cert) {
     return 0;
   /* Current shared lane arithmetic lowering is SSE2-only. */
   int arith = (cert & AIR_SLP_LANE_ARITH) && target != AIR_TARGET_AARCH64;
+  int fma_ok=(cert&AIR_SLP_FMA_NONTRAPPING)&&target==AIR_TARGET_X64_SYSV&&
+             (f->target_features&AIR_FEATURE_X64_FMA3_AOT);
   unsigned packs = 0;
   for (unsigned k = 0; k < f->nb && packs < MAX_PACKS; k++) {
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end && packs < MAX_PACKS; i++)
       if (f->v[i].op == AIR_STORE) {
-        unsigned next = pack(f, uses, b, i, arith);
+        unsigned next = pack(f, uses, b, i, arith,fma_ok);
         if (next) {
           ++packs;
           i = next - 1;

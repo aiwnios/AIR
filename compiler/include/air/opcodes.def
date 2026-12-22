@@ -123,3 +123,6 @@ AIR_OPCODE(AIR_V128_LANE_MEM, v128_lane_mem)
 /* Explicit, single-rounding IEEE a*b+c at F32/F64. This is a native IR
  * operation, not a contraction hint and not an AIRBC opcode. */
 AIR_OPCODE(AIR_FMA, fma)
+/* Native packed F32/F64 accumulation: a is the addend and destination,
+ * b/c are multipliers. Read 3 complete 16-byte vectors before writing a. */
+AIR_OPCODE(AIR_V128_FMA_ACCUM_MEM, v128_fma_accum_mem)

@@ -15,7 +15,10 @@ enum {
   /* Also allow non-trapping modular arithmetic, where only the low lane
    * bits are observable. This cannot enable packing without PLAIN_FRAME.
    * Trapping and checked arithmetic must still be represented explicitly. */
-  AIR_SLP_LANE_ARITH = 2u
+  AIR_SLP_LANE_ARITH = 2u,
+  /* Explicit producer confirmation that FP traps are not observable. The
+   * pass still requires the ordinary private-frame and effect proof. */
+  AIR_SLP_FMA_NONTRAPPING = 4u
 };
 /* Opt-in in-place transform of valid, writable AIR. Returns count of 16-byte
  * straight-line packs. No allocation, no CFG changes, no change on miss.

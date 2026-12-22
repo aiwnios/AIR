@@ -429,16 +429,28 @@ static const Expr *cfma_unwrap(const Expr *e) {
   while(e->kind==X_CAST&&e->fp_implicit_cast)e=e->a;
   return e;
 }
-static bool cfma_leaf(const Expr *e, unsigned width) {
+static bool cfma_auto_object(const Var *v) {
+  return v->kind==V_OBJECT&&v->local&&!v->external&&!v->block_static&&!v->tls&&
+         !v->register_name&&!v->type->is_volatile&&!v->type->is_atomic;
+}
+static bool cfma_leaf(const CL *c,const Expr *e,unsigned width) {
   e=cfma_unwrap(e);
   const Type *t=e->type;
   if(t->kind!=TY_FLOAT||t->bits!=width||t->is_volatile||t->is_atomic||t->address_space)
     return false;
   if(e->kind==X_FLOAT)return true;
-  if(e->kind!=X_VAR)return false;
-  const Var *v=e->var;
-  return v->kind==V_OBJECT&&v->local&&!v->external&&!v->block_static&&!v->tls&&
-         !v->register_name&&!v->type->is_volatile&&!v->type->is_atomic;
+  if(e->kind==X_VAR)return cfma_auto_object(e->var);
+  /* Preserve scalar contraction when SLP is declined. Still require a
+     bounded direct automatic array: no indirect, variable index or VLA. */
+  if(!c->m->fp_contract_private_array||e->kind!=X_INDEX||e->register_compound||
+     !e->b||e->b->kind!=X_INT||!e->a||e->a->kind!=X_CAST)return false;
+  const Expr *array=e->a->a;
+  if(!array||array->kind!=X_VAR||array->type->kind!=TY_ARRAY||
+     !cfma_auto_object(array->var)||array->type->incomplete||
+     fe_vla_dimension(array->type)||e->b->integer>=array->type->count)
+    return false;
+  const Type *el=array->type->base;
+  return el->kind==TY_FLOAT&&el->bits==width&&!el->is_volatile&&!el->is_atomic&&!el->address_space;
 }
 static CV ccontract_fma(CL *c,const Expr *e) {
   if(c->inline_active||
@@ -448,13 +460,13 @@ static CV ccontract_fma(CL *c,const Expr *e) {
   if(t->kind!=TY_FLOAT||(t->bits!=32&&t->bits!=64))return 0;
   const Expr *mul=cfma_unwrap(e->a),*add=cfma_unwrap(e->b);
   if(mul->kind!=X_MUL||mul->type->kind!=TY_FLOAT||mul->type->bits!=t->bits||
-     !cfma_leaf(mul->a,t->bits)||!cfma_leaf(mul->b,t->bits))return 0;
+     !cfma_leaf(c,mul->a,t->bits)||!cfma_leaf(c,mul->b,t->bits))return 0;
   bool negate=e->kind==X_SUB;
   if(add->kind==X_NEG){
     if(add->type->kind!=TY_FLOAT||add->type->bits!=t->bits)return 0;
     negate=!negate;add=add->a;
   }
-  if(!cfma_leaf(add,t->bits))return 0;
+  if(!cfma_leaf(c,add,t->bits))return 0;
   CirType fp=cir_type(t);
   CirCall *call=cir_call_alloc(3,0,true);
   call->native_ieee_fma=true;

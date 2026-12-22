@@ -157,6 +157,7 @@ static MemKind classify_mem(const AirFunction *f, const AirValue *v) {
   case AIR_SMOD:
   case AIR_UMOD:
     return MEM_TRAP;
+  case AIR_V128_FMA_ACCUM_MEM: /* Read/write memory and update FP status. */
   case AIR_FMA: /* Do not move round/status changes across calls or effects. */
   case AIR_CALL:
   case AIR_ATOMIC_RMW:
@@ -270,6 +271,7 @@ static unsigned op_unit(const AirValue *v) {
   case AIR_V128_ARITH_MEM:
 #endif
     return UNIT_MEM;
+  case AIR_V128_FMA_ACCUM_MEM: return UNIT_MEM;
   case AIR_FADD:
   case AIR_FSUB:
   case AIR_FMUL:

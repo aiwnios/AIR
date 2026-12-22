@@ -31,6 +31,12 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
         !(target==AIR_TARGET_X64_SYSV && relocs && (f->target_features & AIR_FEATURE_X64_FMA3_AOT) && !f->x64_no_sse))
       return air_compile_fail(error,"explicit IEEE FMA requires AArch64, RV64GC or x64 SysV FMA3 AOT target",
                               (unsigned)f->v[i].line);
+  for(unsigned i=0;i<f->nv;++i)
+    if(f->v[i].op==AIR_V128_FMA_ACCUM_MEM &&
+       !(target==AIR_TARGET_X64_SYSV && relocs &&
+         (f->target_features & AIR_FEATURE_X64_FMA3_AOT) && !f->x64_no_sse))
+      return air_compile_fail(error,"packed FMA accumulation requires x64 SysV FMA3 AOT target",
+                              (unsigned)f->v[i].line);
   for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].x64_tls_gd &&
       (target!=AIR_TARGET_X64_SYSV || !relocs))
     return air_compile_fail(error,"ELF TLS access requires relocatable x86-64 SysV output",0);
