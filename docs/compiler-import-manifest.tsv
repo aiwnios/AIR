@@ -321,15 +321,15 @@ compiler/holyc/backend/x64_holyc_regva.inc	0c3d73651820c8c066b55fd82c751b3d7c40c
 compiler/holyc/backend/x64_holyc_win64.inc	4ae748e55c81b77f92c0f612199462f4fa5575b0	compiler/holyc/backend/x64_holyc_win64.inc	4ae748e55c81b77f92c0f612199462f4fa5575b0	match	
 compiler/holyc/backend/x64_holyclib.inc	f1ca86a19b16e7636daef11df81a772d415ace0b	compiler/holyc/backend/x64_holyclib.inc	f1ca86a19b16e7636daef11df81a772d415ace0b	match	
 compiler/holyc/backend/x64_host_exports.h	4b25841d091a7456dd9faf5bdf12e57837dad997	compiler/holyc/backend/x64_host_exports.h	4b25841d091a7456dd9faf5bdf12e57837dad997	match	
-compiler/holyc/frontend/cir.c	ff1bbd65a09f0a94e5df29deaf0f8ec718f8d2fa	compiler/holyc/frontend/cir.c	ff1bbd65a09f0a94e5df29deaf0f8ec718f8d2fa	match	
-compiler/holyc/frontend/decltype_shape.h	16f7921340a5b92fa99236796b08990ec8ec89b4	compiler/holyc/frontend/decltype_shape.h	16f7921340a5b92fa99236796b08990ec8ec89b4	match	
-compiler/holyc/frontend/direct_handoff.c	75b2a3131bc160e44375ea2e0740bc93f1567e81	compiler/holyc/frontend/direct_handoff.c	75b2a3131bc160e44375ea2e0740bc93f1567e81	match	
-compiler/holyc/frontend/lex.c	49690bd8b91e0abbf3cd52193a6d04ae0f37414c	compiler/holyc/frontend/lex.c	49690bd8b91e0abbf3cd52193a6d04ae0f37414c	match	
-compiler/holyc/frontend/lex_operators.c	a715fb869689b48153d195f43b1e090e4619f17e	compiler/holyc/frontend/lex_operators.c	a715fb869689b48153d195f43b1e090e4619f17e	match	
-compiler/holyc/frontend/lex_operators.def	f49fd886e64efd23a75c4484d17f6abfe7f1dfd5	compiler/holyc/frontend/lex_operators.def	f49fd886e64efd23a75c4484d17f6abfe7f1dfd5	match	
-compiler/holyc/frontend/lex_operators.h	fda61521e20b089f436f2175366a8630f0ab7f0d	compiler/holyc/frontend/lex_operators.h	fda61521e20b089f436f2175366a8630f0ab7f0d	match	
-compiler/holyc/frontend/optpass.c	2d76bb938cb36f8f5af2aa0d595372836db04358	compiler/holyc/frontend/optpass.c	2d76bb938cb36f8f5af2aa0d595372836db04358	match	
-compiler/holyc/frontend/parser.c	e565d45b0e602659d32766eddbd983b64b7aa67c	compiler/holyc/frontend/parser.c	e565d45b0e602659d32766eddbd983b64b7aa67c	match	
+compiler/holyc/frontend/cir.c	ff1bbd65a09f0a94e5df29deaf0f8ec718f8d2fa			excluded	standalone HolyC frontend and its frontend-only lexer generator removed; lives in Aiwnios
+compiler/holyc/frontend/decltype_shape.h	16f7921340a5b92fa99236796b08990ec8ec89b4			excluded	standalone HolyC frontend and its frontend-only lexer generator removed; lives in Aiwnios
+compiler/holyc/frontend/direct_handoff.c	75b2a3131bc160e44375ea2e0740bc93f1567e81			excluded	standalone HolyC frontend and its frontend-only lexer generator removed; lives in Aiwnios
+compiler/holyc/frontend/lex.c	49690bd8b91e0abbf3cd52193a6d04ae0f37414c			excluded	standalone HolyC frontend and its frontend-only lexer generator removed; lives in Aiwnios
+compiler/holyc/frontend/lex_operators.c	a715fb869689b48153d195f43b1e090e4619f17e			excluded	standalone HolyC frontend and its frontend-only lexer generator removed; lives in Aiwnios
+compiler/holyc/frontend/lex_operators.def	f49fd886e64efd23a75c4484d17f6abfe7f1dfd5			excluded	standalone HolyC frontend and its frontend-only lexer generator removed; lives in Aiwnios
+compiler/holyc/frontend/lex_operators.h	fda61521e20b089f436f2175366a8630f0ab7f0d			excluded	standalone HolyC frontend and its frontend-only lexer generator removed; lives in Aiwnios
+compiler/holyc/frontend/optpass.c	2d76bb938cb36f8f5af2aa0d595372836db04358			excluded	standalone HolyC frontend and its frontend-only lexer generator removed; lives in Aiwnios
+compiler/holyc/frontend/parser.c	e565d45b0e602659d32766eddbd983b64b7aa67c			excluded	standalone HolyC frontend and its frontend-only lexer generator removed; lives in Aiwnios
 compiler/include/air/abi_profile.h	2a8533190f6def06dde2d7680681253745a46632	compiler/include/air/abi_profile.h	2a8533190f6def06dde2d7680681253745a46632	match	
 compiler/include/air/air.h	1cbac6fa2736a5c79a1a497a763d2ebc8ceb3a78	compiler/include/air/air.h	1cbac6fa2736a5c79a1a497a763d2ebc8ceb3a78	match	
 compiler/include/air/asm_contract.h	037c7d022a4e4d2854b3fb188c7d5028e8a3e223	compiler/include/air/asm_contract.h	037c7d022a4e4d2854b3fb188c7d5028e8a3e223	match	
@@ -434,7 +434,7 @@ compiler/runtime/java/air/runtime/StaticData.java	b48074ccf5cb89056412330669882f
 compiler/runtime/java/air/runtime/TaskContext.java	47a78193f56ab087e156a063e3092558ac3a5b98	compiler/runtime/java/air/runtime/TaskContext.java	47a78193f56ab087e156a063e3092558ac3a5b98	match	
 compiler/runtime/java22/air/runtime/NativeCalls.java	7adcdaf9c07802b8c73afaeca07e45ead6db8d1d	compiler/runtime/java22/air/runtime/NativeCalls.java	7adcdaf9c07802b8c73afaeca07e45ead6db8d1d	match	
 compiler/runtime/java24/air/runtime/AirWordClass.java	b227e205c5bb0017a4f8222eb470412fef31fbae	compiler/runtime/java24/air/runtime/AirWordClass.java	b227e205c5bb0017a4f8222eb470412fef31fbae	match	
-compiler/scripts/gen_holyc_lex_rows.py	d76228322f2feb386d11ba8b80af5ea45884dbb6	compiler/scripts/gen_holyc_lex_rows.py	d76228322f2feb386d11ba8b80af5ea45884dbb6	match	
+compiler/scripts/gen_holyc_lex_rows.py	d76228322f2feb386d11ba8b80af5ea45884dbb6			excluded	standalone HolyC frontend and its frontend-only lexer generator removed; lives in Aiwnios
 compiler/scripts/verify-models.sh	7d36ebf410575491d9cdc1efbbbf79991d4deea8	compiler/scripts/verify-models.sh	7d36ebf410575491d9cdc1efbbbf79991d4deea8	match	
 compiler/scripts/verify-orphans.sh	db1665eceb2e547accc2d2f4baafc4ff95312e69	compiler/scripts/verify-orphans.sh	db1665eceb2e547accc2d2f4baafc4ff95312e69	match	
 compiler/specs/AirTierPgo.cfg	e6ed77910d15563b31aa4efea9b21509f54dd4ec	compiler/specs/AirTierPgo.cfg	e6ed77910d15563b31aa4efea9b21509f54dd4ec	match	

@@ -45,19 +45,6 @@ filegroup(
 )
 
 filegroup(
-    name = "holyc_bootstrap_frontend",
-    srcs = glob(["holyc/frontend/*.c"]),
-    visibility = ["//runtime:__pkg__"],
-)
-
-filegroup(
-    name = "holyc_frontend_headers",
-    # lex_operators.def is textually included, not a standalone compile input.
-    srcs = glob(["holyc/frontend/*.h", "holyc/frontend/*.def"]),
-    visibility = ["//runtime:__pkg__"],
-)
-
-filegroup(
     name = "holyc_backend",
     srcs = ["holyc/backend/backend.c"],
     visibility = ["//runtime:__pkg__"],

@@ -60,8 +60,9 @@ bazel test //compiler:...
 ./bazel-bin/compiler/aircc --version
 ```
 
-The extracted standalone tree does not include Aiwnios's HCRT runtime
-adapters or TempleOS product ABI test harness. Those remain in Aiwnios.
+Standalone AIR does not ship a HolyC source frontend, Aiwnios HCRT runtime
+adapters, or the TempleOS product ABI test harness. Those remain in Aiwnios.
+AIRVM and the AIRDB artifact readers remain available independently.
 
 Run the resulting module in the same directory:
 

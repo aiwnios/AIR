@@ -1,10 +1,12 @@
 # Frontend unification: shared C/HolyC lexing
 
-This document records the first implemented slice of the frontend merge and
-the remaining split. It is a migration status, not a claim that the two
-frontends are already one parser.
+This is a historical Aiwnios integration note. Standalone AIR retains the
+shared lexer/expression utilities and C23 frontend only, and does not ship
+or test a HolyC source frontend. HolyC paths, paired runtimes, and results
+below describe the separate [Aiwnios](https://github.com/aiwnios/Aiwnios)
+product tree at the time of this work, not the standalone checkout.
 
-## Current producers
+## Producers in Aiwnios
 
 | Producer | Lexer | Parser | IR handoff |
 | --- | --- | --- | --- |

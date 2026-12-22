@@ -35,9 +35,10 @@ is optional for compatibility.
 
 ## Build and run
 
-The Aiwnios repository owns these AIR sources in `compiler/`. From the
-repository root, use `bazel build //compiler:airc` or configure both language
-frontends as described in the [compiler layout](../docs/COMPILER_LAYOUT.md).
+The standalone distribution builds AIR and AIRcc from `compiler/`.
+From the repository root, `bazel build //compiler:airc //compiler:aircc`
+builds both command-line tools. The HolyC frontend and HCRT build belong
+in [Aiwnios](https://github.com/aiwnios/Aiwnios), not standalone AIR.
 
 For a standalone AIR library/tools build, use a C11 compiler and CMake 3.16
 or newer. Run the following from the `compiler/` directory. Node runs the Wasm tests; a memory64-capable engine is needed

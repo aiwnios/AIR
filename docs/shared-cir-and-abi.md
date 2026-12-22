@@ -1,9 +1,10 @@
 # Shared C/HolyC lowering and the two x86 ABIs
 
-This is a migration contract, not a feature flag or a new file-format
-version. AIRcc's existing serialized CIR v3 remains the versioned payload
-inside native LTO objects. None of the changes below implicitly widens what
-that payload can represent.
+This is a shared CIR migration contract. HolyC source compilation and the
+paired runtime described below belong to the separate Aiwnios product tree.
+Standalone AIR carries the shared CIR utilities and original C23 frontend,
+not a HolyC frontend or the former native C23 LTO route. Historical CIR
+serialization details do not describe an active standalone driver mode.
 
 ## A shared frontend pipeline, distinct source grammars
 

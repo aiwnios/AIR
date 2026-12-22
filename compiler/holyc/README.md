@@ -1,16 +1,11 @@
-# HolyC compiler
+# Retained HolyC integration sources
 
-- `frontend/` is the C bootstrap compiler: lexer, parser, CIR arena,
-  early optimization, and the zero-copy handoff from self-hosted HolyC.
-- `backend/` lowers HolyC CIR into shared AIR and adapts AOT/JIT publication.
-  Per-ISA AIR machine-code emission remains in `compiler/src/`.
-- `asm/` is the canonical guest assembly/disassembly source and opcode data.
+Standalone AIR has no HolyC source frontend. The C bootstrap frontend and
+self-hosted frontend live in [Aiwnios](https://github.com/aiwnios/Aiwnios).
 
-CMake and Bazel build these modules from the same files. The C23 frontend
-still has its own language semantics under `compiler/c23/`. The
-self-hosted HolyC compiler still participates in the HCRT build from
-`Src/`. Shared C-side ABI headers stay in `c/` until their consumers are
-separated, and the [host runtime](../../runtime/) has its own source tree.
-
-This is a source and build separation. It does not change the guest ABI,
-HCRT image format, or the execution order of either frontend.
+- `backend/` retains the product adapter that lowers HolyC CIR into shared AIR.
+  The standalone build does not provide Aiwnios’s HCRT runtime.
+- `asm/` retains guest assembly/disassembly source and opcode data.
+- The C23 compiler under `compiler/c23/` does not use either HolyC parser.
+  Shared AIR headers, target emitters, AIRVM, and AIRDB artifact readers are
+  independent of that frontend exclusion.
