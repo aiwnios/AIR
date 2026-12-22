@@ -141,14 +141,22 @@ void cir_add_visibility(CirModule *m,CirVisibility attr,SrcLoc loc) {
   m->visibility=grow(m->visibility,&m->visibilitycap,m->nvisibility,sizeof *m->visibility);
   m->visibility[m->nvisibility++]=attr;
 }
-static const char *opname(CirOp op) {
-  static const char *const names[]={
+static const char *const cir_op_names[]={
     "param","const","fconst","local","symbol","load","store","copy","cast",
     "add","sub","mul","div","mod","shl","shr","and","or","xor","neg","bnot",
     "eq","ne","lt","le","gt","ge","ptradd","call","jump","branch","return","unreachable","asm","bit_intrinsic","va_start","va_copy","va_end","va_arg",
     "stack_save","stack_restore","vla_alloc","atomic","tls_addr","overflow","label_mark","label_addr","indirect_jump","frame_address","return_address","alloca","switch",
     "vector_cmp","vector_movemask","vector_shr_bytes","x64_crc32","gnu_setjmp","gnu_longjmp","vector_bitwise","x64_bmi","vector_movntdq","x64_pause"};
-  return (unsigned)op<sizeof names/sizeof *names ? names[op] : NULL;
+
+/* CIR has dense, stable opcode IDs. Retain the entire accepted range without
+   fetching an unrelated diagnostic string for every verified instruction. */
+enum { CIR_OP_NAMES = sizeof cir_op_names / sizeof *cir_op_names };
+_Static_assert(CIR_OP_NAMES == CIR_X64_PAUSE + 1, "CIR opcode names lost wire order");
+static bool cir_op_known(CirOp op) {
+  return (unsigned)op < CIR_OP_NAMES;
+}
+static const char *opname(CirOp op) {
+  return cir_op_known(op) ? cir_op_names[op] : NULL;
 }
 static void check_value(const CirFn *f, CirId id, const CirInst *i) {
   if (!id || id >= f->next_id) fe_error(i->loc,"CIR: invalid value %u",id);
@@ -204,7 +212,7 @@ void cir_verify(const CirModule *m) {
         fe_error((SrcLoc){0},"CIR: unterminated block %zu in %s",n+1,f->name);
       for (size_t k=0;k<b->len;++k) {
         const CirInst *i=&b->inst[k];
-        if (!opname(i->op)) fe_error(i->loc,"CIR: invalid opcode");
+        if (!cir_op_known(i->op)) fe_error(i->loc,"CIR: invalid opcode");
         if(f->ms_abi&&(i->op==CIR_RETURN_ADDRESS||
                        (i->op==CIR_FRAME_ADDRESS&&i->imm)||
                        i->op==CIR_GNU_SETJMP||
