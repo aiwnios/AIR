@@ -126,3 +126,7 @@ AIR_OPCODE(AIR_FMA, fma)
 /* Native packed F32/F64 accumulation: a is the addend and destination,
  * b/c are multipliers. Read 3 complete 16-byte vectors before writing a. */
 AIR_OPCODE(AIR_V128_FMA_ACCUM_MEM, v128_fma_accum_mem)
+/* 256-bit AVX2 form of the lane memory operation. Same operands and aux
+ * encoding as v128_lane_mem but 32 bytes wide; requires OS-enabled YMM
+ * state. Returns dst. */
+AIR_OPCODE(AIR_V256_LANE_MEM, v256_lane_mem)

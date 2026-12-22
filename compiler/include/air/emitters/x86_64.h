@@ -827,6 +827,40 @@ static inline void x64_movdqu_ldst(X64Stream *s, unsigned xmm, unsigned base,
   x64_mem_disp(s, xmm, base, disp);
 }
 
+/* Three-byte VEX.256 prefix for the 0F opcode map (W=0). The three-byte form
+ * handles extended registers for both ModRM fields. dst is ModRM.reg, src1
+ * the vvvv operand (pass 0 when unused) and rm the ModRM.rm register or
+ * memory base. pp: 0 none, 1 66, 2 F3, 3 F2. */
+static inline void x64_vex256(X64Stream *s, unsigned dst, unsigned src1,
+                              unsigned rm, unsigned pp) {
+  unsigned r = (dst >> 3) & 1u, b = (rm >> 3) & 1u;
+  x64_put(s, 0xc4, 1);
+  x64_put(s, (uint8_t)(((r ^ 1u) << 7) | (1u << 6) | ((b ^ 1u) << 5) | 1u), 1);
+  x64_put(s, (uint8_t)(((~src1 & 0xfu) << 3) | (1u << 2) | (pp & 3u)), 1);
+}
+
+static inline void x64_ymm_load(X64Stream *s, unsigned ymm, unsigned base,
+                               int32_t disp) {
+  x64_vex256(s, ymm, 0, base, 2); /* vmovdqu ymm, [base+disp] */
+  x64_put(s, 0x6f, 1);
+  x64_mem_disp(s, ymm, base, disp);
+}
+
+static inline void x64_ymm_store(X64Stream *s, unsigned ymm, unsigned base,
+                                int32_t disp) {
+  x64_vex256(s, ymm, 0, base, 2); /* vmovdqu [base+disp], ymm */
+  x64_put(s, 0x7f, 1);
+  x64_mem_disp(s, ymm, base, disp);
+}
+
+/* Three-operand VEX.256 register operation: dst = src1 OP src2. */
+static inline void x64_ymm_op(X64Stream *s, unsigned dst, unsigned src1,
+                             unsigned src2, unsigned pp, unsigned opcode) {
+  x64_vex256(s, dst, src1, src2, pp);
+  x64_put(s, (uint8_t)opcode, 1);
+  x64_put(s, (uint8_t)(0xc0u | ((dst & 7u) << 3) | (src2 & 7u)), 1);
+}
+
 static inline void x64_copy_run(X64Stream *s, unsigned dst, unsigned src,
                                 unsigned tmp, unsigned xmm, size_t size, int backward,int use_sse) {
   int32_t off = backward ? (int32_t)size : 0;

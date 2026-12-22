@@ -3,6 +3,7 @@
 #undef NDEBUG
 #include "air/air.h"
 #include "air/block_vectorize_counted.h"
+#include "air/cpu.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -159,11 +160,27 @@ static int widened_on(const Fx *x, AirTarget t, AirFunction *w) {
   if (!air_vectorize_counted_loop(&x->f,w,t)) return 0;
   unsigned vec=0;
   for (unsigned i=0;i<w->nv;i++)
-    vec += w->v[i].op==AIR_V128_BIN_MEM || w->v[i].op==AIR_V128_LANE_MEM;
+    vec += w->v[i].op==AIR_V128_BIN_MEM || w->v[i].op==AIR_V128_LANE_MEM ||
+           w->v[i].op==AIR_V256_LANE_MEM;
   assert(vec && air_valid(w) && w->vars==x->f.vars);
   free(w->v); free(w->block);
   *w=(AirFunction){0};
   return 1;
+}
+
+/* Compile one fixture with the pass forced to a feature mask and report
+ * whether a 256-bit op appeared. Does not execute the result. */
+static int wide_compiles(Fx *x, unsigned features) {
+  AirFunction w={0};
+  if (!air_vectorize_counted_loop_features(&x->f,&w,AIR_TARGET_X64_SYSV,features)) return 0;
+  unsigned v256=0;
+  for (unsigned i=0;i<w.nv;i++) v256 += w.v[i].op==AIR_V256_LANE_MEM;
+  assert(air_valid(&w));
+  free(w.v); free(w.block);
+  AirMachineCode code={0};
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x->f,&code));
+  air_machine_code_dispose(&code);
+  return v256!=0;
 }
 
 static int widened(const Fx *x, AirFunction *w) {
@@ -344,6 +361,9 @@ static void negative_cases(void) {
 int main(void) {
   Fx x;
   ordinary_signed_bounds();
+  unsigned real = air_cpu_features();
+  /* The main suite always exercises the SSE2 fallback. */
+  air_cpu_features_override(AIR_CPU_SSE2);
   negative_cases();
   build_rotated_fill(&x,4);
   assert(widened(&x,&(AirFunction){0}));
@@ -459,6 +479,21 @@ int main(void) {
   assert(!air_vectorize_counted_loop(&x.f,&(AirFunction){0},AIR_TARGET_X64_SYSV));
   build_map(&x,4,AIR_XOR,0,0); set_limit_imm(&x,1024);
   assert(air_vectorize_counted_loop(&x.f,&(AirFunction){0},AIR_TARGET_X64_SYSV));
+  /* Simulated AVX2: the 32-byte path is selected and compiles even on a host
+   * without AVX2. Execution runs only when the real CPU/OS supports it. */
+  air_cpu_features_override(AIR_CPU_SSE2|AIR_CPU_AVX|AIR_CPU_AVX2);
+  build_fill(&x,4,0,0x5a); assert(wide_compiles(&x,AIR_CPU_SSE2|AIR_CPU_AVX|AIR_CPU_AVX2));
+  build_map(&x,4,AIR_XOR,0,0); assert(wide_compiles(&x,AIR_CPU_SSE2|AIR_CPU_AVX|AIR_CPU_AVX2));
+  build_reduce(&x,8,0,1); assert(wide_compiles(&x,AIR_CPU_SSE2|AIR_CPU_AVX|AIR_CPU_AVX2));
+  build_fill(&x,4,0,0x5a); assert(!wide_compiles(&x,AIR_CPU_SSE2));
+#if defined(__linux__) && defined(__x86_64__)
+  if (real & AIR_CPU_AVX2) {
+    build_fill(&x,4,0,0x5a); differential(&x,4,64,0,64,128,0,1);
+    build_map(&x,4,AIR_XOR,0,0); differential(&x,4,64,0,256,512,0,1);
+    build_reduce(&x,8,0,1); differential(&x,8,64,0,64,128,0,1);
+  }
+#endif
+  air_cpu_features_override(real);
   puts("counted-loop vectorization passed");
   return 0;
 }

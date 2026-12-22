@@ -24,6 +24,7 @@
  */
 #pragma once
 #include "block_vectorize.h"
+#include "cpu.h"
 
 enum {
   AIR_CV_MAX_BODY = 96,
@@ -40,7 +41,8 @@ typedef enum { AIR_CV_MAP, AIR_CV_FILL, AIR_CV_REDUCE } AirCvKind;
 typedef struct {
   unsigned head, body, latch, pre, index;
   int index_frame;
-  unsigned width, lanes, step;
+  unsigned width, vector_bytes, lanes, step;
+  int wide;                /* 32-byte AVX2 chunk instead of 16-byte SSE2. */
   AirCvKind kind;
   unsigned limit_id;       /* Re-emittable header limit value. */
   unsigned dst, lhs, rhs;  /* Base value ids; UINT_MAX means private scratch. */
@@ -364,8 +366,8 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
     if (!air_cv_address(f, st->a, slot, width, p, &p->dst)) return 0;
     if (nloads == 0) {
       if (!air_cv_cloneable(f, val, p, 0)) return 0;
-      p->kind = AIR_CV_FILL; p->width = width; p->lanes = 16 / width;
-      p->broadcast = val; p->needs_scratch = 1; p->scratch_bytes = 16;
+      p->kind = AIR_CV_FILL; p->width = width;
+      p->broadcast = val; p->needs_scratch = 1;
       if (ndata != 0) return 0;
       return 1;
     }
@@ -379,7 +381,7 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
       if (!air_cv_address(f, f->v[loads[0]].a, slot, width, p, &base)) return 0;
       unsigned vc = air_cv_core(f, val);
       const AirValue *bin = vc == loads[0] ? NULL : &f->v[vc];
-      p->kind = AIR_CV_MAP; p->width = width; p->lanes = 16 / width;
+      p->kind = AIR_CV_MAP; p->width = width;
       p->lhs = base;
       if (!bin) { /* a[i] = b[i]: OR with itself is a copy. */
         p->rhs = base; p->bit = AIR_VEC_OR;
@@ -398,7 +400,6 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
         } else return 0;
         if (other != UINT_MAX) { /* Invariant operand: broadcast it once. */
           p->broadcast = other; p->rhs = UINT_MAX; p->needs_scratch = 1;
-          p->scratch_bytes = 16;
         } else {
           p->rhs = base;
         }
@@ -423,7 +424,7 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
     if (!air_cv_address(f, f->v[x].a, slot, width, p, &bx) ||
         !air_cv_address(f, f->v[y].a, slot, width, p, &by)) return 0;
     p->lhs = bx; p->rhs = by;
-    p->kind = AIR_CV_MAP; p->width = width; p->lanes = 16 / width;
+    p->kind = AIR_CV_MAP; p->width = width;
     if (bin->op == AIR_ADD || bin->op == AIR_SUB) {
       p->lane = bin->op == AIR_ADD ? AIR_LANE_ADD : AIR_LANE_SUB;
     } else {
@@ -485,17 +486,33 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
       p->red_signed = csigned;
       if (csigned != load_signed && width != 8) return 0;
     } else return 0;
-    p->kind = AIR_CV_REDUCE; p->width = width; p->lanes = 16 / width;
+    p->kind = AIR_CV_REDUCE; p->width = width;
     p->lhs = base; p->acc_slot = acc_slot; p->lane = lane;
-    p->needs_scratch = 1; p->scratch_bytes = 16 * AIR_CV_UNROLL;
+    p->needs_scratch = 1;
     return 1;
   }
   return 0;
 }
 
 static int air_cv_lane_supported(AirTarget target, const AirCvPlan *p) {
+  int x64 = target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
+  if (p->wide) { /* 32-byte path needs OS-enabled AVX2 on x86-64 */
+    if (!x64) return 0;
+    switch (p->lane) {
+    case -1: /* bitwise map/fill/xor reduce selects a lane form */
+    case AIR_LANE_ADD: case AIR_LANE_SUB:
+    case AIR_LANE_XOR: case AIR_LANE_AND: case AIR_LANE_OR:
+      return 1;
+    case AIR_LANE_MIN_U: case AIR_LANE_MAX_U:
+      return p->width == 1;
+    case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:
+      return p->width == 2;
+    default:
+      return 0;
+    }
+  }
   if (p->lane < 0) return 1; /* BIN_MEM is lowered by every vector target. */
-  if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64) return 0;
+  if (!x64) return 0;
   switch (p->lane) {
   case AIR_LANE_ADD: case AIR_LANE_SUB:
   case AIR_LANE_XOR: case AIR_LANE_AND: case AIR_LANE_OR:
@@ -685,53 +702,77 @@ static unsigned air_cv_scratch(AirFunction *w, const AirCvPlan *p) {
                                     .imm = (uint64_t)p->scratch});
 }
 
-/* Emit one 16-byte chunk and the induction bump; returns the new index value. */
+static int air_cv_lane_of_bit(AirVecBitOp bit) {
+  return bit == AIR_VEC_AND ? AIR_LANE_AND :
+         bit == AIR_VEC_OR ? AIR_LANE_OR : AIR_LANE_XOR;
+}
+
+/* Emit one vector group and the induction bump; returns the new index. */
 static unsigned air_cv_emit_chunk(AirFunction *w, const AirFunction *f,
                                  const AirCvPlan *p) {
   unsigned i = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
                                           .imm = p->index});
   unsigned off0 = air_cv_scaled(w, i, p->width);
   for (unsigned u = 0; u < AIR_CV_UNROLL; ++u) {
-  unsigned off = u ? air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64,
-      .a = off0, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
-                                                .imm = (uint64_t)u * 16})})
-                   : off0;
-  if (p->kind == AIR_CV_REDUCE) {
-    unsigned src = air_cv_addr(w, f, p->lhs, off, p);
-    if (src == UINT_MAX) return UINT_MAX;
-    unsigned acc = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
-        .imm = (uint64_t)(p->scratch + (int64_t)u * 16)});
-    if (p->lane == AIR_LANE_XOR) {
-      air_vec_emit(w, (AirValue){.op = AIR_V128_BIN_MEM, .type = AIR_U64,
-                                 .a = acc, .b = acc, .c = src, .aux = AIR_VEC_XOR});
-    } else {
-      unsigned aux = (unsigned)p->lane | AIR_LANE_ACCUMULATE;
-      air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
-                                 .a = acc, .b = src, .c = src, .aux = (int)aux,
-                                 .imm = p->width});
+    unsigned off = off0;
+    if (u) {
+      unsigned delta = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                                                 .imm = (uint64_t)u * p->vector_bytes});
+      off = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64,
+                                       .a = off0, .b = delta});
     }
-  } else {
-    unsigned dst = air_cv_addr(w, f, p->dst, off, p);
-    if (dst == UINT_MAX) return UINT_MAX;
-    if (p->kind == AIR_CV_FILL) {
-      unsigned sc = air_cv_scratch(w, p);
-      air_vec_emit(w, (AirValue){.op = AIR_V128_BIN_MEM, .type = AIR_U64,
-                                 .a = dst, .b = sc, .c = sc, .aux = AIR_VEC_OR});
-    } else {
-      unsigned lhs = air_cv_addr(w, f, p->lhs, off, p);
-      unsigned rhs = p->rhs == UINT_MAX ? air_cv_scratch(w, p)
-                                        : air_cv_addr(w, f, p->rhs, off, p);
-      if (lhs == UINT_MAX || rhs == UINT_MAX) return UINT_MAX;
-      if (p->lane < 0) {
+    if (p->kind == AIR_CV_REDUCE) {
+      unsigned src = air_cv_addr(w, f, p->lhs, off, p);
+      if (src == UINT_MAX) return UINT_MAX;
+      unsigned acc = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+          .imm = (uint64_t)(p->scratch + (int64_t)u * p->vector_bytes)});
+      if (p->wide) {
+        unsigned aux = (unsigned)p->lane | AIR_LANE_ACCUMULATE;
+        air_vec_emit(w, (AirValue){.op = AIR_V256_LANE_MEM, .type = AIR_U64,
+                                   .a = acc, .b = src, .c = src, .aux = (int)aux,
+                                   .imm = p->width});
+      } else if (p->lane == AIR_LANE_XOR) {
         air_vec_emit(w, (AirValue){.op = AIR_V128_BIN_MEM, .type = AIR_U64,
-                                   .a = dst, .b = lhs, .c = rhs, .aux = p->bit});
+                                   .a = acc, .b = acc, .c = src, .aux = AIR_VEC_XOR});
       } else {
+        unsigned aux = (unsigned)p->lane | AIR_LANE_ACCUMULATE;
         air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
-                                   .a = dst, .b = lhs, .c = rhs, .aux = p->lane,
+                                   .a = acc, .b = src, .c = src, .aux = (int)aux,
                                    .imm = p->width});
       }
+    } else {
+      unsigned dst = air_cv_addr(w, f, p->dst, off, p);
+      if (dst == UINT_MAX) return UINT_MAX;
+      if (p->kind == AIR_CV_FILL) {
+        unsigned sc = air_cv_scratch(w, p);
+        if (p->wide) {
+          air_vec_emit(w, (AirValue){.op = AIR_V256_LANE_MEM, .type = AIR_U64,
+                                     .a = dst, .b = sc, .c = sc, .aux = AIR_LANE_OR,
+                                     .imm = p->width});
+        } else {
+          air_vec_emit(w, (AirValue){.op = AIR_V128_BIN_MEM, .type = AIR_U64,
+                                     .a = dst, .b = sc, .c = sc, .aux = AIR_VEC_OR});
+        }
+      } else {
+        unsigned lhs = air_cv_addr(w, f, p->lhs, off, p);
+        unsigned rhs = p->rhs == UINT_MAX ? air_cv_scratch(w, p)
+                                          : air_cv_addr(w, f, p->rhs, off, p);
+        if (lhs == UINT_MAX || rhs == UINT_MAX) return UINT_MAX;
+        int lane = p->lane < 0 ? air_cv_lane_of_bit(p->bit) : p->lane;
+        if (p->wide) {
+          air_vec_emit(w, (AirValue){.op = AIR_V256_LANE_MEM, .type = AIR_U64,
+                                     .a = dst, .b = lhs, .c = rhs, .aux = lane,
+                                     .imm = p->width});
+        } else if (p->lane < 0) {
+          air_vec_emit(w, (AirValue){.op = AIR_V128_BIN_MEM, .type = AIR_U64,
+                                     .a = dst, .b = lhs, .c = rhs, .aux = p->bit});
+        } else {
+          air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
+                                     .a = dst, .b = lhs, .c = rhs, .aux = p->lane,
+                                     .imm = p->width});
+        }
+      }
     }
-  }
   }
   unsigned step = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
                                              .imm = p->step});
@@ -858,10 +899,12 @@ fail:
   return 0;
 }
 
-/* Opt-in entry point. On success w owns v/block only and borrows everything
- * else from f; on failure nothing changes. */
-static inline int air_vectorize_counted_loop(const AirFunction *f, AirFunction *w,
-                                             AirTarget target) {
+/* Opt-in entry point with an explicit ISA mask (tests simulate AVX2).
+ * On success w owns v/block only and borrows everything else from f. */
+static inline int air_vectorize_counted_loop_features(const AirFunction *f,
+                                                      AirFunction *w,
+                                                      AirTarget target,
+                                                      unsigned features) {
   if (!f || !w || !f->loop_vectorize || !f->is_aot)
     return 0;
   if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64 &&
@@ -883,12 +926,26 @@ static inline int air_vectorize_counted_loop(const AirFunction *f, AirFunction *
   for (unsigned h = 1; h < f->nb; ++h) {
     AirCvPlan p;
     if (!air_cv_match(f, &cfg, pred, h, &p)) continue;
-    if (!air_cv_lane_supported(target, &p)) continue;
+    /* 32-byte chunks only on x86-64 with OS-enabled AVX2; SSE2 stays the
+     * always-safe fallback. */
+    p.wide = (target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64) &&
+             (features & AIR_CPU_AVX2);
+    p.vector_bytes = p.wide ? 32 : 16;
+    p.lanes = p.vector_bytes / p.width;
     p.step = p.lanes * AIR_CV_UNROLL;
+    if (!air_cv_lane_supported(target, &p)) continue;
+    if (p.needs_scratch)
+      p.scratch_bytes = p.kind == AIR_CV_REDUCE ? p.vector_bytes * AIR_CV_UNROLL
+                                               : p.vector_bytes;
     if (f->v[p.limit_id].op == AIR_IMM &&
         f->v[p.limit_id].imm < (uint64_t)p.step * AIR_CV_MIN_CHUNKS) continue;
     if (p.needs_scratch) p.scratch = -(int64_t)(f->frame_size + (int)p.scratch_bytes);
     if (air_cv_transform(f, w, &p)) return 1;
   }
   return 0;
+}
+
+static inline int air_vectorize_counted_loop(const AirFunction *f, AirFunction *w,
+                                             AirTarget target) {
+  return air_vectorize_counted_loop_features(f, w, target, air_cpu_features());
 }

@@ -3936,6 +3936,39 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_store_result_gpr(s,a,L,i,dst);
         break;
       }
+      case AIR_V256_LANE_MEM: {
+        unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+        int accumulate=((unsigned)v->aux&AIR_LANE_ACCUMULATE)!=0;
+        unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned lhs=x64_read_gpr(s,f,a,L,accumulate?v->a:v->b,L->tmp1);
+        unsigned rhs=x64_read_gpr(s,f,a,L,accumulate?v->b:v->c,L->tmp2);
+        x64_ymm_load(s,x64_xmm_tmp0,lhs,0);
+        x64_ymm_load(s,x64_xmm_tmp1,rhs,0);
+        switch(lane){
+        case AIR_LANE_AND: x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xdb); break;
+        case AIR_LANE_OR:  x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xeb); break;
+        case AIR_LANE_XOR: x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xef); break;
+        case AIR_LANE_ADD: {
+          static const uint8_t code[4]={0xfc,0xfd,0xfe,0xd4};
+          x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_SUB: {
+          static const uint8_t code[4]={0xf8,0xf9,0xfa,0xfb};
+          x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_MIN_U: if(v->imm==1) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xda); else s->failed=1; break;
+        case AIR_LANE_MAX_U: if(v->imm==1) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xde); else s->failed=1; break;
+        case AIR_LANE_MIN_S: if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xea); else s->failed=1; break;
+        case AIR_LANE_MAX_S: if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xee); else s->failed=1; break;
+        default: s->failed=1; break;
+        }
+        if(s->failed) break;
+        x64_ymm_store(s,x64_xmm_tmp0,dst,0);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
       case AIR_X64_V128_CMP: {
         unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);

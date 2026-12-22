@@ -73,7 +73,16 @@ native to the vector op, so no alignment prologue is needed.
 
 Bitwise shapes use `AIR_V128_BIN_MEM` and stay target independent (x64 SSE2,
 AArch64 NEON). Lane add/sub and min/max use `AIR_V128_LANE_MEM`, lowered to
-SSE2 on x86-64. Sum reductions are vectorized only at 64-bit width because
+SSE2 on x86-64.
+
+Chunk width is selected from `air_cpu_features()` (`air/cpu.h`, cached once):
+x86-64 probes CPUID leaf 1 for SSE2/OSXSAVE/AVX and leaf 7 for AVX2/BMI/
+AVX-512, and only advertises AVX-family bits when XGETBV XCR0 has enabled the
+YMM (or ZMM/opmask) state. AArch64 reads `AT_HWCAP` for ASIMD/SVE. The
+16-byte SSE2 path is the always-safe fallback; with OS-enabled AVX2 the pass
+emits `AIR_V256_LANE_MEM` (32-byte VEX-encoded chunks) instead. Tests
+simulate the mask through `air_cpu_features_override()` rather than requiring
+AVX2 hardware. Sum reductions are vectorized only at 64-bit width because
 narrower lanes would overflow differently from the 64-bit scalar sum; min/max
 are bounded to the SSE2-native unsigned-byte and signed-word forms for now.
 AVX2 selection and the wider min/max forms remain future work.

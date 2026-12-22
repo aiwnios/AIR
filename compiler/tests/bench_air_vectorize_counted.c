@@ -4,6 +4,7 @@
 #undef NDEBUG
 #include "air/air.h"
 #include "air/block_vectorize_counted.h"
+#include "air/cpu.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -58,7 +59,7 @@ static void *exec_code(const AirMachineCode*c){
 }
 static double now(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+1e-9*t.tv_nsec;}
 
-static void bench(const char *name, Fx *x, unsigned w) {
+static void bench(const char *name, const char *isa, Fx *x, unsigned w) {
   AirMachineCode vec={0},scalar={0};
   x->f.loop_vectorize=0;x->f.use_cfg_analysis=0;
   assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x->f,&scalar));
@@ -77,8 +78,8 @@ static void bench(const char *name, Fx *x, unsigned w) {
     t0=now(); for(unsigned r=0;r<REPS;r++)fv(d,s,q,N,0); t0=now()-t0;
     if(t0<tv)tv=t0;
   }
-  printf("%-10s width=%u n=%d: scalar %7.3f ms  vector %7.3f ms  %5.2fx\n",
-         name,w,N,1e3*ts/REPS,1e3*tv/REPS,ts/tv);
+  printf("%-5s %-10s width=%u n=%d: scalar %7.3f ms  vector %7.3f ms  %5.2fx\n",
+         isa,name,w,N,1e3*ts/REPS,1e3*tv/REPS,ts/tv);
   free(d);free(s);free(q);
   assert(!munmap(pv,vec.size)&&!munmap(ps,scalar.size));
   air_machine_code_dispose(&vec);air_machine_code_dispose(&scalar);
@@ -86,8 +87,17 @@ static void bench(const char *name, Fx *x, unsigned w) {
 
 int main(void) {
   Fx x;
-  build_fill(&x,4); bench("fill", &x, 4);
-  build_map(&x,4);  bench("map-xor", &x, 4);
-  build_sum(&x,8);  bench("sum", &x, 8);
+  unsigned real = air_cpu_features();
+  for (unsigned round = 0; round < 2; ++round) {
+    int avx2 = round == 1;
+    if (avx2 && !(real & AIR_CPU_AVX2)) break;
+    air_cpu_features_override(avx2 ? (AIR_CPU_SSE2 | AIR_CPU_AVX | AIR_CPU_AVX2)
+                                   : AIR_CPU_SSE2);
+    const char *isa = avx2 ? "avx2" : "sse2";
+    build_fill(&x,4); bench("fill", isa, &x, 4);
+    build_map(&x,4);  bench("map-xor", isa, &x, 4);
+    build_sum(&x,8);  bench("sum", isa, &x, 8);
+  }
+  air_cpu_features_override(real);
   return 0;
 }
