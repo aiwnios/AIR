@@ -27,6 +27,7 @@ static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
     for(unsigned i=0;i<f->nv;i++){
       const AirValue *v=&f->v[i];
       if(f->x64_no_sse && (air_is_float_type(v->type) || v->op==AIR_V128_BIN_MEM ||
+          v->op==AIR_V128_LANE_MEM ||
           (v->op>=AIR_X64_V128_CMP && v->op<=AIR_X64_V128_MOVNTDQ)))
         return air_compile_fail(error,"SSE instruction required but disabled",v->line);
       if(v->op==AIR_CALL){

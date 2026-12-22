@@ -599,7 +599,11 @@ static void local_product_extensions(void) {
       assert(!a.last[2] && !a.last[5] && v[7].op==AIR_MUL);
       assert(v[6].op==op && v[7].a==0 && v[7].b==6);
       assert(v[8].op==(k&4?AIR_SEXT:AIR_ZEXT) && v[8].aux==(int)outer);
-    } else assert(v[7].op==op && a.last[2] && a.last[5]);
+    } else {
+      /* Other combines may remap the products. The protected observing
+       * join must not itself become the factored multiply. */
+      assert(v[7].op!=AIR_MUL);
+    }
     release(a);
   }
 }

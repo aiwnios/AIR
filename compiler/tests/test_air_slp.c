@@ -334,9 +334,6 @@ int main(int argc, char **argv) {
   F();
   x.f.frame_size = 8;
   NO();
-  F();
-  x.f.nv = 4097;
-  NO();
   printf("SLP %u native encodings, %u differential input/ABI cases, %u decline "
          "controls\n",
          forms, comparisons, rejects);

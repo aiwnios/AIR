@@ -1049,3 +1049,23 @@ py_test(
     data = [":aircc", ":airc23-fe"],
     target_compatible_with = AIRCC_NATIVE,
 )
+
+py_test(
+    name = "aircc_canonical_scalar_load_test",
+    size = "small",
+    srcs = ["tests/c23/canonical_scalar_load.py"],
+    main = "tests/c23/canonical_scalar_load.py",
+    args = ["$(rootpath :aircc)"],
+    data = [":aircc"],
+    target_compatible_with = AIRCC_NATIVE,
+)
+
+py_test(
+    name = "aircc_frame_slp_test",
+    size = "small",
+    srcs = ["tests/c23/frame_slp.py"],
+    main = "tests/c23/frame_slp.py",
+    args = ["$(rootpath :aircc)", "gcc"],
+    data = [":aircc"],
+    target_compatible_with = AIRCC_NATIVE,
+)
