@@ -25,7 +25,11 @@
 
 static const unsigned char AIR_PGO_FILE_MAGIC[AIR_PGO_MAGIC_LEN] = {
     'A', 'I', 'P', 'G', 'O', '0', '0', '1'};
+/* The documented trailer magic is AIR_PGO_MAP_MAGIC ("AIRPGO02"). Early
+ * writers emitted "AIRPGO01"; keep reading that legacy spelling. */
 static const unsigned char AIR_PGO_MAP_FILE_MAGIC[AIR_PGO_MAP_MAGIC_LEN] = {
+    'A', 'I', 'R', 'P', 'G', 'O', '0', '2'};
+static const unsigned char AIR_PGO_MAP_FILE_MAGIC_LEGACY[AIR_PGO_MAP_MAGIC_LEN] = {
     'A', 'I', 'R', 'P', 'G', 'O', '0', '1'};
 
 /* ---- Locking & serialization helpers ---- */
@@ -1384,7 +1388,8 @@ int air_pgo_map_deserialize(AirPgoMap *map, const void *image, size_t size) {
   if (!map || !image || size < AIR_PGO_MAP_FOOTER_SIZE) return 0;
   const unsigned char *base = (const unsigned char *)image;
   const unsigned char *f = base + (size - AIR_PGO_MAP_FOOTER_SIZE);
-  if (memcmp(f, AIR_PGO_MAP_FILE_MAGIC, AIR_PGO_MAP_MAGIC_LEN) != 0)
+  if (memcmp(f, AIR_PGO_MAP_FILE_MAGIC, AIR_PGO_MAP_MAGIC_LEN) != 0 &&
+      memcmp(f, AIR_PGO_MAP_FILE_MAGIC_LEGACY, AIR_PGO_MAP_MAGIC_LEN) != 0)
     return 0;
 
   uint32_t nfuncs = get_le32(f + 8);

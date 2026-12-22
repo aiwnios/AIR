@@ -107,6 +107,23 @@ static void test_pgo_map_serialize_roundtrip(void) {
   size_t sz = 0;
   assert(air_pgo_map_serialize(&map, &buf, &sz));
   assert(buf != NULL && sz > AIR_PGO_MAP_FOOTER_SIZE);
+  /* The trailer on the wire must use the published format magic. */
+  assert(memcmp(buf + sz - AIR_PGO_MAP_FOOTER_SIZE, AIR_PGO_MAP_MAGIC,
+                AIR_PGO_MAP_MAGIC_LEN) == 0);
+
+  /* Legacy "AIRPGO01" trailers from early writers still decode. */
+  {
+    uint8_t *legacy = (uint8_t *)malloc(sz);
+    assert(legacy != NULL);
+    memcpy(legacy, buf, sz);
+    memcpy(legacy + sz - AIR_PGO_MAP_FOOTER_SIZE, "AIRPGO01", 8);
+    AirPgoMap legacy_map;
+    air_pgo_map_init(&legacy_map, 16u);
+    assert(air_pgo_map_deserialize(&legacy_map, legacy, sz));
+    assert(legacy_map.count == 3u);
+    air_pgo_map_free(&legacy_map);
+    free(legacy);
+  }
 
   AirPgoMap decoded;
   air_pgo_map_init(&decoded, 16u);
