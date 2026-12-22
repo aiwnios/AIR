@@ -2456,7 +2456,39 @@ static void local_generated_folds(void) {
   }
 }
 
+/* Extension amount is a byte count. The text format and the interpreter
+ * accept 1/2/4; air_valid must agree instead of accepting 8 (which
+ * air_fold_un would silently treat as a 32-bit truncation). */
+static void extension_aux_contract(void) {
+  static const int aux[] = {1, 2, 4};
+  for (unsigned k = 0; k < ARRAY_SIZE(aux); k++) {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U64},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=UINT64_C(0x1ffffffff)},
+      {.op=AIR_ZEXT,.type=AIR_U64,.a=1,.aux=aux[k]},
+    };
+    AirBlock b = {.end=3,.exit=AIR_RET,.result=2};
+    AirFunction f = {.v=v,.nv=3,.block=&b,.nb=1,.argc=1};
+    assert(air_valid(&f));
+    v[2].op=AIR_SEXT;
+    assert(air_valid(&f));
+  }
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=UINT64_C(0x1ffffffff)},
+    {.op=AIR_ZEXT,.type=AIR_U64,.a=1,.aux=8},
+  };
+  AirBlock b = {.end=3,.exit=AIR_RET,.result=2};
+  AirFunction f = {.v=v,.nv=3,.block=&b,.nb=1,.argc=1};
+  assert(!air_valid(&f));
+  v[2].op=AIR_SEXT;
+  assert(!air_valid(&f));
+  v[2].aux=0;
+  assert(!air_valid(&f));
+}
+
 int main(void) {
+  extension_aux_contract();
   extend_load_shape(0); extend_load_shape(1);
   for(unsigned t=0;t<AIR_TYPE_COUNT;t++) if(air_int_width((AirType)t)) {
     AirType w=(AirType)t;

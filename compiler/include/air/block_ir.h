@@ -351,6 +351,12 @@ static int air_valid(const AirFunction *f) {
           ((v->aux != 4 && v->aux != 8) || v->type != AIR_U64 ||
            air_int_width(f->v[v->a].type) != 64))
         return 0;
+      /* Extension amount is a byte count. The text format and the
+       * interpreter accept 1/2/4 only; air_fold_un has no case for 8 and
+       * would silently treat it as a 32-bit truncation. */
+      if ((v->op == AIR_ZEXT || v->op == AIR_SEXT) &&
+          (v->aux != 1 && v->aux != 2 && v->aux != 4))
+        return 0;
       if ((v->op == AIR_X64_BSR32 || v->op == AIR_X64_BSR64) && (v->aux || v->type != AIR_U64 ||
           air_int_width(f->v[v->a].type) != 64)) return 0;
       if (v->op == AIR_X64_CRC32 && (!air_x64_atomic_mode_valid(v) || v->type!=AIR_U64 ||
