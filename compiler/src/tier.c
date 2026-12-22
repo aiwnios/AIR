@@ -1085,6 +1085,13 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
     if (stats.ssa.folds || stats.ssa.dead)
       ok = air_optimize_target(opt_f, &alloc, 1);
   }
+  /* Opt-in SCCP after SSA construction; AIWN_SCCP unset keeps this path
+   * byte-identical. */
+  if (ok && air_sccp_enabled()) {
+    AirSccpStats sccp = air_sccp(opt_f);
+    if (sccp.folds || sccp.branches)
+      ok = air_optimize_target(opt_f, &alloc, 1);
+  }
   if (ok) {
     while (stats.licm_hoists < 4 && air_licm(opt_f, &alloc, 2)) {
       stats.licm_hoists++;
@@ -1350,6 +1357,13 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
   if (ok) {
     body.stats.ssa = air_global_ssa(opt_f, &alloc);
     if (body.stats.ssa.folds || body.stats.ssa.dead)
+      ok = air_optimize_target(opt_f, &alloc, 1);
+  }
+  /* Opt-in SCCP after SSA construction; AIWN_SCCP unset keeps this path
+   * byte-identical. */
+  if (ok && air_sccp_enabled()) {
+    AirSccpStats sccp = air_sccp(opt_f);
+    if (sccp.folds || sccp.branches)
       ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {

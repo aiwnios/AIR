@@ -35,6 +35,7 @@
 
 #include "air.h"
 #include "block_sched.h"
+#include "block_sccp.h"
 #include "block_slp.h"
 #include "block_ssa.h"
 #include "block_unroll.h"
