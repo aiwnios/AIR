@@ -1,0 +1,17 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+# Use the upstream unity source so aliases all live in one object. Keep that
+# object in the hosted executables even when a toolchain's libc resolves the
+# same symbols earlier; never expose it as a transitive libair dependency.
+cc_library(
+    name = "host_override",
+    srcs = ["src/static.c"],
+    hdrs = glob(["include/**/*.h"]),
+    textual_hdrs = glob(["src/**/*.c", "src/**/*.h"], exclude = ["src/static.c"]),
+    alwayslink = True,
+    includes = ["include"],
+    linkopts = ["-pthread", "-ldl"],
+    local_defines = ["MI_STATIC_LIB", "MI_MALLOC_OVERRIDE=1", "MI_DEBUG=0"],
+    target_compatible_with = ["@platforms//cpu:x86_64", "@platforms//os:linux"],
+    visibility = ["//compiler:__pkg__"],
+)

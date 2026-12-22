@@ -1,0 +1,5 @@
+Standalone AIR snapshot of mimalloc 3.7.1 (MI_MALLOC_VERSION 30701).
+Source: aiwnios/Aiwnios commit 7588069f8ddb47d0252285bebfd710f1a9b8193c,
+path vendor/mimalloc, Git tree 47bc800df7c04df0448ac4df7f177789083377b8.
+LICENSE, include/ and src/ copied byte for byte. BUILD.bazel is standalone
+wiring. The vendored source is MIT licensed; see LICENSE.

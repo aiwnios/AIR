@@ -922,6 +922,10 @@ cc_test(
 
 # Native hosted C23 (same C driver, frontend and IAS as the CMake build).
 AIRCC_NATIVE = ["@platforms//cpu:x86_64", "@platforms//os:linux"]
+AIRCC_HOST_ALLOCATOR = select({
+    "//bazel:air_host_system_allocator": [],
+    "//conditions:default": ["//compiler/vendor/mimalloc:host_override"],
+})
 AIRCC_ASM = [
     "c23/ias/ias.c",
     "c23/ias/ias_cfi.c",
@@ -956,7 +960,7 @@ cc_binary(
     ]) + AIRCC_ASM,
     linkopts = ["-lm", "-pthread"],
     target_compatible_with = AIRCC_NATIVE,
-    deps = [":air", ":aircc_internal_headers"],
+    deps = [":air", ":aircc_internal_headers"] + AIRCC_HOST_ALLOCATOR,
 )
 
 # The driver finds these next to itself. Do not put builtin C23 headers on
@@ -1007,7 +1011,20 @@ cc_binary(
     data = [":airc23-fe", ":aircc_headers", ":aircc-posit"],
     linkopts = ["-lm", "-pthread"],
     target_compatible_with = AIRCC_NATIVE,
-    deps = [":air", ":aircc_internal_headers"],
+    deps = [":air", ":aircc_internal_headers"] + AIRCC_HOST_ALLOCATOR,
+)
+
+py_test(
+    name = "aircc_host_allocator_test",
+    size = "small",
+    srcs = ["tests/c23/host_allocator.py"],
+    main = "tests/c23/host_allocator.py",
+    args = ["$(rootpath :aircc)", "$(rootpath :airc23-fe)"] + select({
+        "//bazel:air_host_system_allocator": ["0"],
+        "//conditions:default": ["1"],
+    }),
+    data = [":aircc", ":airc23-fe"],
+    target_compatible_with = AIRCC_NATIVE,
 )
 
 py_test(

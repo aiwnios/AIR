@@ -71,6 +71,27 @@ add_executable(aircc c23/native_driver.c
   c23/e2k_pack.c ${AIRC23_IAS})
 target_compile_features(aircc PRIVATE c_std_11)
 target_link_libraries(aircc PRIVATE AIR::air)
+# Allocator replacement is a hosted executable choice, not a requirement for
+# libair embedders or for code produced by aircc. The WASI route returned above.
+option(AIR_USE_MIMALLOC "Use bundled mimalloc in hosted AIRcc executables" ON)
+if(AIR_USE_MIMALLOC)
+  find_package(Threads REQUIRED)
+  set(AIR_MIMALLOC_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/mimalloc")
+  add_library(aircc_host_allocator OBJECT "${AIR_MIMALLOC_SOURCE}/src/static.c")
+  target_include_directories(aircc_host_allocator PRIVATE "${AIR_MIMALLOC_SOURCE}/include")
+  target_compile_features(aircc_host_allocator PRIVATE c_std_11)
+  target_compile_definitions(aircc_host_allocator PRIVATE MI_STATIC_LIB MI_MALLOC_OVERRIDE=1 MI_DEBUG=0)
+  set_target_properties(aircc_host_allocator PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  foreach(host_tool IN ITEMS aircc airc23-fe)
+    target_sources(${host_tool} PRIVATE $<TARGET_OBJECTS:aircc_host_allocator>)
+    target_link_libraries(${host_tool} PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endforeach()
+  install(FILES "${AIR_MIMALLOC_SOURCE}/LICENSE"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/air" RENAME "mimalloc-LICENSE")
+  message(STATUS "Hosted AIRcc allocator: bundled mimalloc")
+else()
+  message(STATUS "Hosted AIRcc allocator: system libc")
+endif()
 if(AIR_ENABLE_E2K_BACKEND)
   # The C23 E2K ELF packer reuses AIR's VLIW encoder for the entry trampoline.
   target_compile_definitions(aircc PRIVATE AIR_ENABLE_E2K_BACKEND=1)
@@ -103,6 +124,10 @@ target_compile_definitions(aircc_posit PRIVATE
   "air_posit64_to_f32=__aircc_posit64_to_f32_v1")
 add_dependencies(aircc airc23-fe aircc_headers aircc_posit)
 if(AIR_BUILD_TESTS)
+  add_test(NAME air_c23_host_allocator COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/host_allocator.py"
+    "$<TARGET_FILE:aircc>" "$<TARGET_FILE:airc23-fe>" "$<BOOL:${AIR_USE_MIMALLOC}>")
+  set_tests_properties(air_c23_host_allocator PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_test(NAME air_c23_private_copy_rule COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private-copy/check.py"
     --aircc "$<TARGET_FILE:aircc>" --frontend "$<TARGET_FILE:airc23-fe>" --cc "${CMAKE_C_COMPILER}")

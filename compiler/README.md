@@ -53,6 +53,13 @@ ctest --test-dir build --output-on-failure
 ./build/airc emit wasm32 examples/ascii_upper.air upper.wasm
 ```
 
+Native Linux x86-64 AIRcc (`-DAIR_BUILD_C23=ON` or Bazel
+`//compiler:aircc`) uses the bundled, MIT-licensed mimalloc in the compiler
+executable and its frontend only. `-DAIR_USE_MIMALLOC=OFF` with CMake or
+`--define=air_mimalloc=0` with Bazel uses the system allocator instead.
+Neither option replaces the allocator for AIR library embedders, C programs
+produced by AIRcc, or the WASI-hosted frontend.
+
 Run the resulting module in the same directory:
 
 ```sh

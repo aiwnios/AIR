@@ -7,3 +7,9 @@ config_setting(
     name = "air_bootstrap_rules_enabled",
     define_values = {"air_bootstrap_rules": "1"},
 )
+
+# Hosted AIRcc alone uses the bundled override unless explicitly disabled.
+config_setting(
+    name = "air_host_system_allocator",
+    define_values = {"air_mimalloc": "0"},
+)
