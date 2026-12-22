@@ -1497,4 +1497,22 @@ if(AIR_BUILD_TESTS)
       set_property(TEST "${air_test}" APPEND PROPERTY LABELS airrules_embedding)
     endif()
   endforeach()
+  # Keep assert() active in test executables even in Release (-DNDEBUG).
+  # Many tests express every check as an assertion, and a producer whose only
+  # write is inside assert() otherwise exits successfully with an empty
+  # artifact. Product targets keep the build type's flags.
+  set(AIR_PRODUCT_TARGETS air air_headers air_optimizer_rule_adapter
+    aircc_posit aircc_host_allocator airc aircc airc23-fe airc23_wasi_core)
+  get_property(air_directory_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(air_target IN LISTS air_directory_targets)
+    if(air_target IN_LIST AIR_PRODUCT_TARGETS)
+      continue()
+    endif()
+    get_target_property(air_target_type ${air_target} TYPE)
+    if(air_target_type MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|OBJECT_LIBRARY|MODULE_LIBRARY)$")
+      target_compile_options(${air_target} PRIVATE
+        $<$<C_COMPILER_ID:MSVC>:/UNDEBUG>
+        $<$<NOT:$<C_COMPILER_ID:MSVC>>:-UNDEBUG>)
+    endif()
+  endforeach()
 endif()
