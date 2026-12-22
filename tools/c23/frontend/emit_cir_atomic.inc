@@ -98,7 +98,7 @@ static CV catomic_expr(CL *c,const Expr *e){
   for(size_t j=0;j<sizeof names/sizeof(*names);j++)if(!strcmp(name,names[j])){
     bool gnu=e->integer&FE_ATOMIC_GNU_FETCH,new_value=e->integer&FE_ATOMIC_FETCH_NEW;
     Type *rhs=e->a->next->type;
-    if(gnu&&(j==5||t->bits<t->size*8))
+    if(j==5||(gnu&&t->bits<t->size*8))
       return cgatomic_fetch_cas(c,t,e->type,rhs,a[0],a[1],(unsigned)j,new_value,l);
     Type *carrier=gnu&&t->kind==TY_PTR?c->u64:t;
     if(!gnu&&t->kind==TY_PTR)a[1]=cscale(c,a[1],rhs,t->base,l);
