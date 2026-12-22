@@ -291,6 +291,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_remat_test",
+    size = "small",
+    srcs = ["tests/test_air_remat.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_pgo_test",
     size = "small",
     srcs = ["tests/test_air_pgo.c"],

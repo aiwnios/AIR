@@ -324,7 +324,10 @@ enum {
   /* The C AOT frontend can select the fast (is_aot=0) scheduling tier.
    * Keep an explicit graph choice independent of scheduling without
    * widening library JIT eligibility or changing its default. */
-  AIR_X64_OPT_GRAPH_FAST_AOT = 32u
+  AIR_X64_OPT_GRAPH_FAST_AOT = 32u,
+  /* Recompute cheap spilled values (address constants) at each use instead
+   * of reserving a spill slot. Zero keeps the ordinary spill path. */
+  AIR_X64_OPT_REMAT = 64u
 };
 typedef struct {
   unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;
@@ -343,6 +346,7 @@ typedef struct {
    * functions where it committed (the rest stayed on the per-block scan). */
   unsigned graph_regalloc_tried, graph_regalloc_done;
   unsigned graph_merges, graph_home_defs, graph_call_splits, graph_max_degree;
+  unsigned remat_values, spill_slots;
 } AirX64OptStats;
 
 typedef struct AirFunction {

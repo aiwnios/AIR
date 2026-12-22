@@ -2436,6 +2436,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         s.f.native_schedule_full=1;
       s.f.enable_unroll=options->air_unroll;
       s.f.heavy_opt=options->heavy;
+      if(options->air_remat)s.f.x64_opt_flags|=AIR_X64_OPT_REMAT;
       if(s.verbose_asm)
         fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,
@@ -2493,7 +2494,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         else if(!s.f.ncalls)
           s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_LICM;
       }
-      if(s.verbose_asm&&s.f.x64_opt_flags)s.f.x64_opt_stats=&shared_stats;
+      if((s.verbose_asm&&s.f.x64_opt_flags)||options->opt_stats)s.f.x64_opt_stats=&shared_stats;
     }
     if(s.target==CIR_TARGET_X86_64&&options&&options->graph_regalloc&&!s.src->ms_abi){
       s.f.x64_opt_flags|=AIR_X64_OPT_GRAPH_REGALLOC;
@@ -2573,6 +2574,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 shared_stats.graph_regalloc_done,shared_stats.graph_regalloc_tried,
                 shared_stats.graph_merges,shared_stats.graph_home_defs,
                 shared_stats.graph_call_splits,shared_stats.graph_max_degree);
+      if(s.f.x64_opt_flags&AIR_X64_OPT_REMAT)
+        fprintf(out,"\t# AIR remat %s: values=%u spill_slots=%u\n",s.src->name,
+                shared_stats.remat_values,shared_stats.spill_slots);
+      if(options->opt_stats)
+        fprintf(out,"\t# AIR x64 %s: spill_slots=%u remat_values=%u\n",s.src->name,
+                shared_stats.spill_slots,shared_stats.remat_values);
     }
     function_output(out,&s,&code,&rel,j);air_machine_code_dispose(&code);air_relocs_dispose(&rel);
     }

@@ -258,6 +258,8 @@ int main(int argc,char **argv) {
       shared_licm=!strcmp(a,"--air-licm")?1:-1;
     else if(!strcmp(a,"--air-graph-regalloc")) graph_regalloc=1;
     else if(!strcmp(a,"--no-air-graph-regalloc")) graph_regalloc=0;
+    else if(!strcmp(a,"--air-remat"))cir_options.air_remat=true;
+    else if(!strcmp(a,"--air-opt-stats"))cir_options.opt_stats=true;
     else if(!strcmp(a,"-O")||!strcmp(a,"-O1")){opt_tier=1;heavy=false;}
     else if(!strcmp(a,"-O2")){opt_tier=2;heavy=false;}
     else if(!strcmp(a,"-O3")){opt_tier=3;heavy=false;}

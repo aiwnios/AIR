@@ -433,6 +433,11 @@ typedef struct {
   unsigned scalar_home_mask; /* entry snapshots: GPR r, or XMM 16+r */
   int scalar_home_base;
   int xmm_arg_home[8]; /* full-width SysV XMM argument homes, zero if unused */
+  /* Generation-time output used when a spilled value is rematerialized.
+     Re-emitting an address constant records a fresh relocation at the use,
+     so the emitter needs the same offsets object as ordinary definitions. */
+  AirOffsets *remat_off;
+  unsigned remat_values; /* values whose every use recomputes instead of loads */
 } X64Layout;
 
 /* AIR_ARG names an incoming parameter, not the current contents of its ABI
@@ -685,7 +690,10 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
   return 1;
 }
 
-enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7, X64_DISP_ADDRESS = -8, X64_STRUCT_ADDRESS = -11 };
+enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7, X64_DISP_ADDRESS = -8, X64_STRUCT_ADDRESS = -11,
+       /* Spilled value replaced by recomputation at each use. All other
+          negative markers name a fused operand form in the emitter. */
+       X64_REMAT = -12 };
 
 typedef struct {
   unsigned base, index, shift, scale;
@@ -997,6 +1005,49 @@ static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
 }
 
 #include "x64_graph_alloc.h"
+
+/* Cost in emitted instructions to recompute value i at a use, or zero when it
+ * is not a rematerialization candidate. Keep this to one flag-preserving
+ * instruction: a spill costs one store plus one load per use, so a single-use
+ * leaf is already profitable while a two-instruction chain is not. */
+static unsigned x64_remat_cost(const AirFunction *f, unsigned i) {
+  const AirValue *v = &f->v[i];
+  if (air_is_float_type(v->type)) return 0;
+  switch (v->op) {
+  case AIR_FRAME_ADDR:
+  case AIR_DATA_ADDR:
+  case AIR_SHORT_ADDR:
+  case AIR_LADDR:
+  case AIR_X64_ABS_ADDR32:
+    return 1;
+  case AIR_PIN_ADDR:
+    /* PIN_SET updates the pin's home cell; an old snapshot cannot be
+       reconstructed from the current register. */
+    for (unsigned j = 0; j < f->nv; j++)
+      if (f->v[j].op == AIR_PIN_SET) return 0;
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* Uses whose emission path reads a->spill directly, or emits the value twice,
+ * so a recomputation marker would be mis-handled there. */
+static int x64_remat_blocked(const AirFunction *f, unsigned i) {
+  for (unsigned k = 0; k < f->nb; k++)
+    if (f->block[k].exit == AIR_SWITCH && f->block[k].result == i)
+      return 1; /* switch terminators are emitted once for layout and again for fixups */
+  for (unsigned j = 0; j < f->nv; j++)
+    if (f->v[j].op == AIR_CALL && f->v[j].a == i)
+      return 1; /* indirect call staging inspects the spill slot directly */
+  return 0;
+}
+
+static int x64_remat_eligible(const AirFunction *f, const AirAllocation *a,
+                              unsigned i) {
+  return (f->x64_opt_flags & AIR_X64_OPT_REMAT) && a->spill[i] == -1 &&
+         x64_remat_cost(f, i) && !x64_remat_blocked(f, i);
+}
 
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic) {
@@ -1582,7 +1633,12 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
        * decide GPRs and XMMs separately. */
       int precise_asm = rec && rec->precise_asm_only;
       if (crosses_call && !precise_asm) {
-        a->spill[i] = (int)(slots++);
+        if (x64_remat_eligible(f, a, i)) {
+          a->spill[i] = X64_REMAT;
+          L->remat_values++;
+        } else {
+          a->spill[i] = (int)(slots++);
+        }
         continue;
       }
 
@@ -1674,7 +1730,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           }
         }
       }
-      if (a->reg[i] < 0) a->spill[i] = (int)(slots++);
+      if (a->reg[i] < 0) {
+        if (x64_remat_eligible(f, a, i)) {
+          a->spill[i] = X64_REMAT;
+          L->remat_values++;
+        } else {
+          a->spill[i] = (int)(slots++);
+        }
+      }
     }
     if (slots > a->slots) a->slots = slots;
   }
@@ -1859,6 +1922,57 @@ static inline int32_t x64_pin_disp(const X64Layout *L, int idx) {
   return L->pin_base_disp + idx * 8;
 }
 
+/* Re-emit a rematerialized value into scratch. Every form here preserves
+ * EFLAGS, so a use between a compare and its branch stays valid. */
+static unsigned x64_remat_gpr(X64Stream *s, const AirFunction *f,
+                              const X64Layout *L, unsigned id, unsigned scratch) {
+  const AirValue *v = &f->v[id];
+  switch (v->op) {
+  case AIR_FRAME_ADDR:
+    x64_frame_address(s, scratch, (int64_t)L->frame_base_disp + (int64_t)v->imm);
+    break;
+  case AIR_PIN_ADDR:
+    x64_lea_disp(s, scratch, 5 /* rbp */, x64_pin_disp(L, v->aux));
+    break;
+  case AIR_DATA_ADDR: {
+    unsigned site = x64_lea_rip(s, scratch);
+    if (!x64_record_blob_ref(L->remat_off, site, v->aux, (int64_t)v->imm, 0)) s->failed = 1;
+    break;
+  }
+  case AIR_SHORT_ADDR: {
+    unsigned site = x64_lea_rip(s, scratch);
+    if (!x64_record_blob_ref(L->remat_off, site, v->aux, 0, 1)) s->failed = 1;
+    break;
+  }
+  case AIR_LADDR: {
+    unsigned site = x64_lea_rip(s, scratch);
+    if (!x64_record_laddr(L->remat_off, site, (unsigned)v->aux)) s->failed = 1;
+    break;
+  }
+  case AIR_X64_ABS_ADDR32: {
+    unsigned sign = v->type == AIR_I64;
+    if (sign) {
+      /* Keep the sign-extended form for the high canonical kernel image. */
+      x64_put_rex_opt(s, 1, 0, 0, scratch);
+      x64_put(s, 0xc7, 1);
+      x64_put(s, x64_modrm(0, scratch), 1);
+    } else {
+      x64_put_rex_opt(s, 0, 0, 0, scratch);
+      x64_put(s, 0xb8u + (scratch & 7u), 1);
+    }
+    unsigned site = s->len;
+    x64_put(s, 0, 4);
+    if (!x64_record_blob_ref(L->remat_off, site, v->aux, (int64_t)v->imm, 3 + (int)sign))
+      s->failed = 1;
+    break;
+  }
+  default:
+    s->failed = 1; /* The allocator marks only the forms above. */
+    break;
+  }
+  return scratch;
+}
+
 static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
                              const AirAllocation *a, const X64Layout *L,
                              unsigned id, unsigned scratch) {
@@ -1867,6 +1981,7 @@ static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
     x64_imm(s, scratch, f->v[id].imm);
     return scratch;
   }
+  if (a->spill[id] == X64_REMAT) return x64_remat_gpr(s, f, L, id, scratch);
   x64_load_mem(s, scratch, 5 /* rbp */, x64_spill_disp(L, a->spill[id]), 8, 0);
   return scratch;
 }
@@ -2596,8 +2711,9 @@ static int x64_cmp_var_copy(const AirFunction *f, const AirAllocation *a,
 }
 
 static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
-                             const X64Layout *L, AirOffsets *off, X64Stream *s,
+                             X64Layout *L, AirOffsets *off, X64Stream *s,
                              int keep_value_offsets) {
+  L->remat_off = off;
   if (keep_value_offsets && f->nv > off->vcap) {
     unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
     free(off->value);
@@ -2773,7 +2889,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       const AirValue *v = &f->v[i];
       if (keep_value_offsets) off->value[i] = s->len;
       if (!a->last[i] || v->op == AIR_NOP || v->op == AIR_IMM ||
-          a->spill[i] == AIR_FRAME_FOLDED) continue;
+          a->spill[i] == AIR_FRAME_FOLDED || a->spill[i] == X64_REMAT) continue;
       if ((int)i == fused_cmp) continue;
 
       unsigned debug_start=s->len;
@@ -4507,6 +4623,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
 
 /* Embedded consumers may need every offset for debugger line maps. */
 static inline int x64_generate(AirFunction *f, const AirAllocation *a,
-                               const X64Layout *layout, AirOffsets *off, X64Stream *s) {
+                               X64Layout *layout, AirOffsets *off, X64Stream *s) {
   return x64_generate_mode(f, a, layout, off, s, 1);
 }

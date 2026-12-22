@@ -59,6 +59,10 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRe
   int ok = x64_allocate(f, a, &layout) &&
            x64_generate_mode(f, a, &layout, &off, &code, 0) &&
            air_begin_relocs(relocs, f, off.nblob_refs);
+  if (ok && f->x64_opt_stats) {
+    f->x64_opt_stats->remat_values = layout.remat_values;
+    f->x64_opt_stats->spill_slots = a->slots;
+  }
   if (ok && relocs) {
     for (unsigned i=0;i<off.nblob_refs;i++) {
       const X64BlobRef *r = &off.blob_refs[i];
