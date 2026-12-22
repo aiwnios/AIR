@@ -146,6 +146,12 @@ if(AIR_BUILD_TESTS)
     tools/assemblair/contract.c tools/assemblair/effects.c tools/assemblair/assemblair.c c23/ias/ias_x64.c)
   target_compile_features(air_assemblair_contract PRIVATE c_std_11)
   add_test(NAME air_assemblair_contract COMMAND "$<TARGET_FILE:air_assemblair_contract>")
+  include(tools/assemblair/AssemblairSources.cmake)
+  add_executable(air_assemblair_inline_cfg tests/test_air_assemblair_inline_cfg.c
+    ${ASSEMBLAIR_INLINE_SOURCES} tools/assemblair/contract.c c23/ias/ias_x64.c)
+  target_compile_features(air_assemblair_inline_cfg PRIVATE c_std_11)
+  target_include_directories(air_assemblair_inline_cfg PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  add_test(NAME air_assemblair_inline_cfg COMMAND air_assemblair_inline_cfg)
   add_executable(air_assemblair_probe tools/assemblair/probe.c tools/assemblair/assemblair.c
     c23/ias/ias_x64.c)
   target_compile_features(air_assemblair_probe PRIVATE c_std_11)

@@ -83,3 +83,15 @@ same:
     }
     return value;
 }
+
+int reversed_numeric_labels(int n) {
+    // One input: %l1 is the first declared label, %l2 the second.
+    // The branch order intentionally differs from the declaration order.
+    asm goto("cmpl $1,%0; je %l2; cmpl $2,%0; je %l1"
+             : : "r"(n) : "cc" : second,first);
+    return 41;
+first:
+    return 43;
+second:
+    return 47;
+}

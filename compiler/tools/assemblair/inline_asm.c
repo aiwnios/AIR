@@ -890,6 +890,13 @@ bool air_assemblair_emit_inline(const AssemblairInlineBlock *blk,
         return false;
     }
     memset(out, 0, sizeof(*out));
+    /* This result carries only bytes, with no way to bind a C successor or
+     * request output writeback along its edge. Never substitute local labels
+     * for external successors in this byte-only emitter. */
+    if (blk->goto_label_count) {
+        inline_set_err(err, err_cap, "asm goto requires a caller with a control-flow graph");
+        return false;
+    }
 
     AssemblairRegAllocConstraints rc;
     if (!air_assemblair_unify_reg_constraints(
