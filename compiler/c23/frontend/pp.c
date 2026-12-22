@@ -196,28 +196,31 @@ static Hidden *common(PP *p, Hidden *a, Hidden *b) {
       h = hide(p, h, a->name);
   return h;
 }
+static void refill_token_pool(PP *p, TokenPool *pool) {
+  TokenBlock **slot = pool->active ? &pool->active->next : &pool->first;
+  if (!*slot) {
+    /* Recycle blocks across #include scopes instead of calloc+free per file;
+       every PToken field is written below before use. */
+    if (p->free_blocks) {
+      *slot = p->free_blocks;
+      p->free_blocks = p->free_blocks->next;
+      (*slot)->next = NULL;
+    } else {
+      *slot = malloc(sizeof **slot);
+      if (!*slot)
+        fe_error((SrcLoc){0}, "out of memory");
+      (*slot)->next = NULL;
+    }
+  }
+  pool->active = *slot;
+  pool->next = (*slot)->nodes;
+  pool->end = pool->next + PP_TOKENS_PER_BLOCK;
+}
+
 static void put(PP *p, Seq *s, const Tok *t, Hidden *h) {
   TokenPool *pool = p->pool;
-  if (pool->next == pool->end) {
-    TokenBlock **slot = pool->active ? &pool->active->next : &pool->first;
-    if (!*slot) {
-      /* Recycle blocks across #include scopes instead of calloc+free per file;
-         every PToken field is written below before use. */
-      if (p->free_blocks) {
-        *slot = p->free_blocks;
-        p->free_blocks = p->free_blocks->next;
-        (*slot)->next = NULL;
-      } else {
-        *slot = malloc(sizeof **slot);
-        if (!*slot)
-          fe_error((SrcLoc){0}, "out of memory");
-        (*slot)->next = NULL;
-      }
-    }
-    pool->active = *slot;
-    pool->next = (*slot)->nodes;
-    pool->end = pool->next + PP_TOKENS_PER_BLOCK;
-  }
+  if (pool->next == pool->end)
+    refill_token_pool(p, pool);
   PToken *n = pool->next++;
   n->next = NULL;
   n->t = *t;
@@ -248,10 +251,37 @@ static void append(Seq *d, Seq s) {
     d->first = s.first;
   d->last = s.last;
 }
+/* Raw lexer/argument token arrays have no hidesets. Link contiguous pool
+ * nodes in one pass, reconnecting at the actual slab boundary. */
+static void put_array(PP *p, Seq *s, const Tok *ts, size_t n, bool source) {
+  TokenPool *pool = p->pool;
+  while (n) {
+    if (pool->next == pool->end)
+      refill_token_pool(p, pool);
+    size_t count = (size_t)(pool->end - pool->next);
+    if (count > n)
+      count = n;
+    PToken *first = pool->next;
+    if (s->last)
+      s->last->next = first;
+    else
+      s->first = first;
+    for (size_t i = 0; i < count; ++i) {
+      first[i].next = first + i + 1;
+      first[i].t = ts[i];
+      first[i].hide = NULL;
+      first[i].source_token = source;
+    }
+    pool->next += count;
+    s->last = pool->next - 1;
+    s->last->next = NULL;
+    ts += count;
+    n -= count;
+  }
+}
 static Seq seq(PP *p, const Tok *ts, size_t n) {
   Seq r = {0};
-  for (size_t i = 0; i < n; ++i)
-    put(p, &r, &ts[i], NULL);
+  put_array(p, &r, ts, n, false);
   return r;
 }
 enum { PP_LITERAL = -1, PP_PASTE = -2, PP_STRINGIFY = -3, PP_VA_OPT = -4, PP_COMMA = -5 };
@@ -2480,10 +2510,9 @@ static void process(PP *p, const char *path, const char *input, int idir,
       if (active) {
         if (pending.last)
           d[0].spaced = true;
+        put_array(p, &pending, d, n, true);
         bool asm_comment = false;
         for (size_t j = 0; j < n; ++j) {
-          put(p, &pending, &d[j], NULL);
-          pending.last->source_token = true;
           if(p->opt->assembler_cpp&&fe_eq(d[j],"#"))asm_comment=true;
           if(asm_comment)continue;
           if (d[j].kind == T_PUNCT) {
