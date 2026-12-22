@@ -618,6 +618,13 @@ int main(void) {
   assert(!air_vectorize_counted_loop(&x.f,&(AirFunction){0},AIR_TARGET_X64_SYSV));
   build_map(&x,4,AIR_XOR,0,0); set_limit_imm(&x,1024);
   assert(air_vectorize_counted_loop(&x.f,&(AirFunction){0},AIR_TARGET_X64_SYSV));
+  /* Simulated SSE4.1: 32-bit lane multiply is admitted only with the feature. */
+  air_cpu_features_override(AIR_CPU_SSE2|AIR_CPU_SSE4_1);
+  build_map(&x,4,AIR_MUL,0,0);
+  assert(widened(&x,&(AirFunction){0}));
+#if defined(__linux__) && defined(__x86_64__)
+  if (real & AIR_CPU_SSE4_1) differential(&x,4,64,0,256,512,0,1);
+#endif
   /* Simulated AVX2: the 32-byte path is selected and compiles even on a host
    * without AVX2. Execution runs only when the real CPU/OS supports it. */
   air_cpu_features_override(AIR_CPU_SSE2|AIR_CPU_AVX|AIR_CPU_AVX2);

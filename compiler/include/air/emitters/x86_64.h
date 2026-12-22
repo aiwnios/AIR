@@ -831,12 +831,29 @@ static inline void x64_movdqu_ldst(X64Stream *s, unsigned xmm, unsigned base,
  * handles extended registers for both ModRM fields. dst is ModRM.reg, src1
  * the vvvv operand (pass 0 when unused) and rm the ModRM.rm register or
  * memory base. pp: 0 none, 1 66, 2 F3, 3 F2. */
-static inline void x64_vex256(X64Stream *s, unsigned dst, unsigned src1,
-                              unsigned rm, unsigned pp) {
+static inline void x64_vex256_map(X64Stream *s, unsigned dst, unsigned src1,
+                                  unsigned rm, unsigned pp, unsigned map) {
   unsigned r = (dst >> 3) & 1u, b = (rm >> 3) & 1u;
   x64_put(s, 0xc4, 1);
-  x64_put(s, (uint8_t)(((r ^ 1u) << 7) | (1u << 6) | ((b ^ 1u) << 5) | 1u), 1);
+  x64_put(s, (uint8_t)(((r ^ 1u) << 7) | (1u << 6) | ((b ^ 1u) << 5) |
+                      (map & 0x1fu)), 1);
   x64_put(s, (uint8_t)(((~src1 & 0xfu) << 3) | (1u << 2) | (pp & 3u)), 1);
+}
+
+static inline void x64_vex256(X64Stream *s, unsigned dst, unsigned src1,
+                              unsigned rm, unsigned pp) {
+  x64_vex256_map(s, dst, src1, rm, pp, 1);
+}
+
+/* Three-byte SSE opcode in the 0F 38 map: dst = dst OP src. */
+static inline void x64_pd_op38(X64Stream *s, unsigned opcode, unsigned dst,
+                               unsigned src) {
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, dst, 0, src);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, 0x38, 1);
+  x64_put(s, (uint8_t)opcode, 1);
+  x64_put(s, (uint8_t)(0xc0u | ((dst & 7u) << 3) | (src & 7u)), 1);
 }
 
 static inline void x64_ymm_load(X64Stream *s, unsigned ymm, unsigned base,

@@ -55,6 +55,7 @@ typedef struct {
   int mask_any, mask_ne; /* any/all and inverted compare */
   int widen_sum;          /* 32-bit elements accumulated in 64-bit lanes */
   int hreduce;            /* Vector horizontal fold is supported (x86-64). */
+  int sse41;              /* Runtime CPUID proved SSE4.1. */
   unsigned search_flip;   /* XOR applied to the movemask before ctz */
   int needs_scratch;
   unsigned scratch_bytes;  /* Unroll accumulators, or one broadcast block. */
@@ -397,7 +398,7 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
   p->index_frame = 0;
   p->limit_id = cmp->b;
   p->lane = -1; p->red_signed = 0; p->mask_any = p->mask_ne = 0; p->widen_sum = 0;
-  p->hreduce = 0;
+  p->hreduce = 0; p->sse41 = 0;
   p->search_flip = 0;
   p->needs_scratch = 0; p->scratch_bytes = 0; p->scratch = 0; p->acc_slot = UINT_MAX;
   p->dst = p->lhs = p->rhs = p->broadcast = UINT_MAX;
@@ -614,7 +615,7 @@ static int air_cv_lane_supported(AirTarget target, const AirCvPlan *p) {
     case AIR_LANE_ADDW32_LO: case AIR_LANE_ADDW32_HI:
       return p->width == 4;
     case AIR_LANE_MUL:
-      return p->width == 2;
+      return p->width == 2 || (p->width == 4 && p->sse41);
     case AIR_LANE_MIN_U: case AIR_LANE_MAX_U:
       return p->width == 1;
     case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:
@@ -634,7 +635,7 @@ static int air_cv_lane_supported(AirTarget target, const AirCvPlan *p) {
   case AIR_LANE_ADDW32_LO: case AIR_LANE_ADDW32_HI:
     return p->width == 4;
   case AIR_LANE_MUL:
-    return p->width == 2;
+    return p->width == 2 || (p->width == 4 && p->sse41);
   case AIR_LANE_MIN_U: case AIR_LANE_MAX_U:
     return p->width == 1;
   case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:
@@ -1179,6 +1180,8 @@ static int air_cv_transform(const AirFunction *f, AirFunction *w,
                       (p->needs_scratch ? 1 : 0);
   /* guard [init] vector [cont] [fold] */
   *w = *f;
+  if (p->lane == AIR_LANE_MUL && p->width == 4 && p->sse41)
+    w->target_features |= AIR_FEATURE_SSE4_1;
   w->nv = w->nb = 0;
   w->vcap = f->nv + AIR_CV_MAX_NEW_VALUES;
   w->bcap = f->nb + inserted;
@@ -1305,6 +1308,7 @@ static inline int air_vectorize_counted_loop_policy(const AirFunction *f,
     /* 32-byte chunks only on x86-64 with OS-enabled AVX2; SSE2 stays the
      * always-safe fallback. */
     p.hreduce = target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
+    p.sse41 = (features & AIR_CPU_SSE4_1) != 0;
     p.wide = (target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64) &&
              (features & AIR_CPU_AVX2);
     p.vector_bytes = p.wide ? 32 : 16;

@@ -3938,7 +3938,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           break;
         }
         case AIR_LANE_MUL:
-          if(v->imm==2) x64_pd_op(s,0xd5,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1;
+          if(v->imm==2) x64_pd_op(s,0xd5,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==4 && (f->target_features&AIR_FEATURE_SSE4_1))
+            x64_pd_op38(s,0x40,x64_xmm_tmp0,x64_xmm_tmp1);
+          else s->failed=1;
           break;
         case AIR_LANE_SHL: {
           static const uint8_t code[4]={0,0xf1,0xf2,0xf3};
@@ -4023,7 +4026,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           break;
         }
         case AIR_LANE_MUL:
-          if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xd5); else s->failed=1;
+          if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xd5);
+          else if(v->imm==4 && (f->target_features&AIR_FEATURE_SSE4_1)) {
+            x64_vex256_map(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,2);
+            x64_put(s,0x40,1);
+            x64_put(s,(uint8_t)(0xc0u|((x64_xmm_tmp0&7u)<<3)|(x64_xmm_tmp1&7u)),1);
+          } else s->failed=1;
           break;
         case AIR_LANE_SHL: {
           static const uint8_t code[4]={0,0xf1,0xf2,0xf3};
