@@ -42,6 +42,7 @@ static unsigned air_cpu_detect(void) {
     xcr0 = air_xgetbv0();
     /* XMM (bit 1) and YMM (bit 2) state must both be enabled by the OS. */
     if ((xcr0 & 0x6) == 0x6) features |= AIR_CPU_AVX;
+    if ((features & AIR_CPU_AVX) && (r[2] & (1u << 12))) features |= AIR_CPU_FMA3;
   }
   if (max_leaf >= 7) {
     air_cpuid(7, 0, r);

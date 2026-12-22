@@ -268,6 +268,8 @@ typedef struct {
   bool loop_idioms; /* Opt-in AIR counted-loop recognition (cfg_loop_idiom.h). */
   bool loop_vectorize; /* Opt-in AIR counted-loop vectorization (block_vectorize_counted.h). */
   bool vector_ssa; /* Opt-in V128 memory-home SSA (block_ssa.h). */
+  uint16_t target_features; /* AIR_FEATURE_* from -march. */
+  bool use_avx; /* -march selected an AVX-capable target. */
   bool wasm_object; /* emit a relocatable Wasm object instead of a module */
   bool air_unroll; /* bounded known-trip loop unroll before AIR codegen */
   bool slp; /* select guarded SLP when the AIRcc SLP pass is linked */

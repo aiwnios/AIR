@@ -1,3 +1,4 @@
+#include "air/isa_features.h"
 #include "cir.h"
 #include "cir_llvm.h"
 #include "static_image.h"
@@ -88,6 +89,7 @@ int main(int argc,char **argv) {
   int frame_slp=0; /* Default on in optimizing native x64 AOT modes. */
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
   int vector_ssa=0; /* Opt-in V128 memory-home SSA. */
+  const char *march=NULL;
   int inline_small=-1;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
@@ -250,6 +252,7 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-loop-vectorize")) loop_vectorize=0;
     else if(!strcmp(a,"--air-vector-ssa")) vector_ssa=1;
     else if(!strcmp(a,"--no-air-vector-ssa")) vector_ssa=0;
+    else if(!strncmp(a,"-march=",7)) march=a+7;
     else if(!strcmp(a,"--forward-local-stores"))cir_options.forward_local_stores=true;
     else if(!strcmp(a,"--prefer-c-fallthrough"))cir_options.prefer_c_fallthrough=true;
     else if(!strcmp(a,"--air-c-mem2reg"))cir_options.scalar_mem2reg=true;
@@ -714,6 +717,15 @@ int main(int argc,char **argv) {
       fe_error((SrcLoc){0},"--air-loop-vectorize requires native source AIR without debug or LTO");
     cir_options.loop_vectorize=loop_vectorize!=0&&vector_eligible;
     cir_options.vector_ssa=vector_ssa!=0;
+  }
+  if(march) {
+    AirIsaFeatures isa;
+    unsigned cpu=air_cpu_features();
+    if(!air_isa_features(march,cpu,&isa))
+      fe_error((SrcLoc){0},"-march=%s is not supported by this target or CPU",march);
+    cir_options.target_features=isa.target_features;
+    cir_options.use_avx=isa.use_avx!=0;
+    fprintf(stderr,"aircc: %s\n",air_isa_summary(march,&isa));
   }
   if(emit_llvm_ir&&(dep||preprocess||syntax||
        dump_cir||debug||kernel||o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted||

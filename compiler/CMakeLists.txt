@@ -252,6 +252,11 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_driver COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/c23/native_driver_test.py" "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+    add_test(NAME air_c23_march_native COMMAND "${CMAKE_CURRENT_BINARY_DIR}/aircc"
+      -march=native -fsyntax-only "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/march_smoke.c")
+    add_test(NAME air_c23_march_unknown COMMAND "${CMAKE_CURRENT_BINARY_DIR}/aircc"
+      -march=not-a-cpu -fsyntax-only "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/march_smoke.c")
+    set_tests_properties(air_c23_march_unknown PROPERTIES WILL_FAIL TRUE)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/backend/check_aircc_rv64.py")
       add_test(NAME air_c23_cross_rv64 COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/backend/check_aircc_rv64.py"

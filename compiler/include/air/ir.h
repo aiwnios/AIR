@@ -276,7 +276,9 @@ enum {
  * compiler host. AVX2 includes OS support for saving the YMM state;
  * E2K_QP is the E8C2/v5 quad-packed instruction set. */
 enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u, AIR_FEATURE_E2K_QP = 4u,
-       AIR_FEATURE_X64_FMA3_AOT = 8u, AIR_FEATURE_SSE4_1 = 16u };
+       AIR_FEATURE_X64_FMA3_AOT = 8u, AIR_FEATURE_SSE4_1 = 16u,
+       AIR_FEATURE_FMA3 = 32u, AIR_FEATURE_BMI1 = 64u,
+       AIR_FEATURE_BMI2 = 128u, AIR_FEATURE_AVX512F = 256u };
 #if AIR_EXPERIMENTAL_E2K_SSA
 enum { AIR_E2K_SSA_FRAME = 1u };
 #endif
@@ -422,7 +424,7 @@ typedef struct AirFunction {
   uint8_t x64_realign_rsp; /* accept 8-byte incoming stack, keep outgoing stack 16-byte aligned */
   uint8_t x64_no_sse, x64_no_x87; /* prohibit compiler-generated FP/SIMD instructions */
   uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
-  uint8_t target_features;   /* AIR_FEATURE_*; zero keeps baseline ISA. */
+  uint16_t target_features;  /* AIR_FEATURE_*; zero keeps baseline ISA. */
   uint8_t has_setjmp;        /* Calls setjmp/getcontext: frame must outlive tail calls. */
   uint16_t e2k_code_page_offset; /* RX entry mod 4096; keep congruent at load. */
   /* Logical frame-home bounds relative to the function's frame base:

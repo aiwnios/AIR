@@ -543,6 +543,7 @@ static void parse(Options *o, const Args *a) {
             exceptions=eq(s,"-fexceptions");
         else if (eq(s,"-m16") || eq(s,"-m64")) o->mode16=eq(s,"-m16");
         else if (eq(s,"-march=i386")) o->march_i386=true;
+        else if (prefix(s,"-march=")) push(&o->frontend,s);
         else if (eq(s,"-mregparm=3")) o->regparm3=true;
         else if (eq(s,"-mpreferred-stack-boundary=2")) o->stack_boundary2=true;
         /* Native code has neither automatic .ident nor function entry/exit
