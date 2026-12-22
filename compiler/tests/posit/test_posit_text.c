@@ -1,3 +1,4 @@
+#undef NDEBUG
 /* Exact source-text Posit conversion. Expected words come from the
  * independent Posit Standard oracle in this directory. */
 #include "air/posit_math.h"
