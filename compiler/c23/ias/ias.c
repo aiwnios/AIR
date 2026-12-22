@@ -1098,6 +1098,15 @@ static void statement(As *a, char *s) {
       s = p;
       continue;
     }
+    if (!strncmp(s, "lock", 4) &&
+        (!s[4] || isspace((unsigned char)s[4]))) {
+      /* A lock prefix applies to the next instruction, either after ';' or
+         in the same statement (lock cmpxchg ...). */
+      unsigned char b = 0xf0;
+      append_code(a, &b, 1);
+      s += 4;
+      continue;
+    }
     if (*s == '.') {
       char *p = e;
       if (*p)

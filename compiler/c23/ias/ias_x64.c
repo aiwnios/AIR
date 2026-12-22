@@ -445,7 +445,62 @@ static const AirIasLegacyForm *legacy_text_name(const char *m){
   const AirIasLegacyForm *f=first_scalar(m,0);
   return f!=end&&!strcmp(f->name,m)?f:NULL;
 }
+/* Forms the generated CSV slice does not carry yet. Kept here, next to the
+ * shared field emitter, so the generated table stays untouched. */
+static int encode_extra(AirIasX64Insn *out,const char *m,const Operand *a,int n){
+  if(!strcmp(m,"int3")){
+    if(n)return 0;
+    put(out,0xcc,1);return 1;
+  }
+  if(!strcmp(m,"pushf")){
+    if(n)return 0;
+    put(out,0x9c,1);return 1;
+  }
+  if(!strcmp(m,"cmpxchg")){
+    if(n!=2||a[0].kind!=REG)return 0;
+    unsigned w=(unsigned)a[0].width;
+    if(!rm(&a[1],w))return 0;
+    const Operand *args[2]={a+1,a};
+    AirIasFields f={w,(unsigned char)(w==1?0xb0:0xb1),1,0,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
+    return emit_fields(out,&f,args);
+  }
+  if(!strncmp(m,"prefetch",8)){
+    int g=!strcmp(m,"prefetchnta")?0:!strcmp(m,"prefetcht0")?1:
+          !strcmp(m,"prefetcht1")?2:!strcmp(m,"prefetcht2")?3:-1;
+    if(n!=1||a[0].kind!=MEM||g<0)return 0;
+    const Operand *args[1]={a};
+    AirIasFields f={0,0x18,1,0,0,0,0,-1,-1,0,g,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
+    return emit_fields(out,&f,args);
+  }
+  if(!strcmp(m,"movdqu")){
+    if(n!=2)return 0;
+    if(a[1].kind==REG&&a[1].width==16&&(a[0].kind==MEM||(a[0].kind==REG&&a[0].width==16))){
+      const Operand *args[2]={a,a+1};
+      AirIasFields f={0,0x6f,1,0xf3,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
+      return emit_fields(out,&f,args);
+    }
+    if(a[0].kind==REG&&a[0].width==16&&(a[1].kind==MEM||(a[1].kind==REG&&a[1].width==16))){
+      const Operand *args[2]={a+1,a};
+      AirIasFields f={0,0x7f,1,0xf3,0,0,0,-1,1,0,-1,-1,-1,-1,0,AIR_PREFIX_LEGACY,0};
+      return emit_fields(out,&f,args);
+    }
+    return 0;
+  }
+  if(!strcmp(m,"imul")&&n==3&&a[0].kind==IMM&&a[2].kind==REG){
+    unsigned w=(unsigned)a[2].width;
+    if(!rm(&a[1],w))return 0;
+    int64_t v=(int64_t)a[0].val;
+    bool s8=w!=1&&v>=INT8_MIN&&v<=INT8_MAX;
+    const Operand *args[3]={a+1,a+2,a};
+    AirIasFields f={w,(unsigned char)(s8?0x6b:0x69),0,0,0,0,0,-1,1,0,-1,-1,-1,2,
+                    (unsigned char)(s8?1:w==2?2:4),AIR_PREFIX_LEGACY,0};
+    return emit_fields(out,&f,args);
+  }
+  return 0;
+}
 static int encode_text_form(AirIasX64Insn *out,const char *m,const Operand *a,int n){
+  int extra=encode_extra(out,m,a,n);
+  if(extra)return extra>0?1:0;
   const AirIasLegacyForm *f=legacy_text_name(m);
   unsigned suffix=0;
   if(!f){
