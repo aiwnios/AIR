@@ -1415,7 +1415,13 @@ AirInterpretStatus air_vm_map_data(AirBcVm *vm, unsigned data_idx, uint64_t gues
   vm_heap_lock(vm);
   if (data_idx >= sh->data_cap) {
     size_t next_cap = sh->data_cap ? sh->data_cap : 8u;
-    while (next_cap <= data_idx) next_cap *= 2u;
+    while (next_cap <= data_idx) {
+      if (next_cap > SIZE_MAX / 2u) { vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY; }
+      next_cap *= 2u;
+    }
+    if (next_cap > SIZE_MAX / sizeof *sh->data_bases) {
+      vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY;
+    }
     uint64_t *next = realloc(sh->data_bases, next_cap * sizeof *next);
     if (!next) { vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY; }
     memset(next + sh->data_cap, 0, (next_cap - sh->data_cap) * sizeof *next);
@@ -1492,16 +1498,30 @@ int air_vm_tls_addr(const AirBcVm *vm, unsigned tls_idx, uint64_t *addr_out) {
 AirInterpretStatus air_vm_map_tls(AirBcVm *vm, unsigned tls_idx, uint64_t offset) {
   if (!vm) return AIR_INTERPRET_INVALID;
   AirVmShared *sh = vm->shared;
+  vm_heap_lock(vm);
   if (tls_idx >= sh->tls_cap) {
     size_t next_cap = sh->tls_cap ? sh->tls_cap : 8u;
-    while (next_cap <= tls_idx) next_cap *= 2u;
+    while (next_cap <= tls_idx) {
+      if (next_cap > SIZE_MAX / 2u) { vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY; }
+      next_cap *= 2u;
+    }
+    if (next_cap > SIZE_MAX / sizeof *sh->tls_offsets) {
+      vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY;
+    }
     uint64_t *next = realloc(sh->tls_offsets, next_cap * sizeof *next);
-    if (!next) return AIR_INTERPRET_NO_MEMORY;
+    if (!next) { vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY; }
     sh->tls_offsets = next;
     sh->tls_cap = next_cap;
   }
+  /* Indices between the high-water mark and this one were never mapped: they
+   * must read as zero instead of stale table contents. */
+  if (sh->ntls <= tls_idx) {
+    memset(&sh->tls_offsets[sh->ntls], 0,
+           ((size_t)tls_idx + 1u - sh->ntls) * sizeof *sh->tls_offsets);
+    sh->ntls = (size_t)tls_idx + 1u;
+  }
   sh->tls_offsets[tls_idx] = offset;
-  if (sh->ntls <= tls_idx) sh->ntls = (size_t)tls_idx + 1u;
+  vm_heap_unlock(vm);
   return AIR_INTERPRET_OK;
 }
 
@@ -1623,6 +1643,7 @@ static AirInterpretStatus vm_alloc_locked(AirBcVm *vm,
   if (!size) size = 8u;
   if (align < 8u) align = 8u;
   size_t payload = align_up(size, 8u);
+  if (payload < size) return AIR_INTERPRET_NO_MEMORY; /* rounding wrapped */
   if (payload < AIR_VM_MIN_PAYLOAD) payload = AIR_VM_MIN_PAYLOAD; /* holds free links */
   size_t hdr_size = sizeof(GuestAllocHdr);
   if (payload > SIZE_MAX - hdr_size - sizeof(uint64_t))

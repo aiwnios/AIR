@@ -1879,10 +1879,20 @@ static Val number(Tok t, const ExprCursor *c) {
   }
   return (Val){v, uns};
 }
-static Val evalbin(ExprCursor *c, int min, bool live);
-static Val conditional(ExprCursor *c, bool live);
-static Val comma_expression(ExprCursor *c, bool live) {
-  Val v = conditional(c, live);
+static Val evalbin(ExprCursor *c, int min, bool live, unsigned depth);
+static Val conditional(ExprCursor *c, bool live, unsigned depth);
+/* Recursive-descent expression evaluation has no natural bound: every '(',
+ * unary operator and right-nested '?:' adds a C stack frame. Stop with an
+ * ordinary diagnostic well before the thread stack is exhausted. */
+enum { PP_EXPR_MAX_DEPTH = 512 };
+static bool expr_depth_ok(ExprCursor *c, unsigned depth) {
+  if (depth <= PP_EXPR_MAX_DEPTH) return true;
+  fe_semantic_error(c->loc, "expression nesting exceeds implementation limit");
+  return false;
+}
+static Val comma_expression(ExprCursor *c, bool live, unsigned depth) {
+  if (!expr_depth_ok(c, depth)) return value(0);
+  Val v = conditional(c, live, depth + 1);
   while (c->p && fe_eq(c->p->t, ",")) {
     if (live)
       fe_error(c->p->t.loc, "evaluated comma operator in #if");
@@ -1895,41 +1905,43 @@ static Val comma_expression(ExprCursor *c, bool live) {
         fe_warn(c->p->t.loc,"comma operator in operand of #if [-Wpedantic]");
     }
     c->p = c->p->next;
-    v = conditional(c, false);
+    v = conditional(c, false, depth + 1);
   }
   return v;
 }
-static Val conditional(ExprCursor *c, bool live) {
-  Val v = evalbin(c, 1, live);
+static Val conditional(ExprCursor *c, bool live, unsigned depth) {
+  if (!expr_depth_ok(c, depth)) return value(0);
+  Val v = evalbin(c, 1, live, depth + 1);
   if (eat(c, "?")) {
-    Val a = comma_expression(c, live && v.x);
+    Val a = comma_expression(c, live && v.x, depth + 1);
     expect(c, ":");
-    Val b = conditional(c, live && !v.x);
+    Val b = conditional(c, live && !v.x, depth + 1);
     return (Val){v.x ? a.x : b.x, a.uns || b.uns};
   }
   return v;
 }
-static Val unary(ExprCursor *c, bool live) {
+static Val unary(ExprCursor *c, bool live, unsigned depth) {
+  if (!expr_depth_ok(c, depth)) return value(0);
   if (eat(c, "(")) {
-    Val v = comma_expression(c, live);
+    Val v = comma_expression(c, live, depth + 1);
     expect(c, ")");
     return v;
   }
   if (eat(c, "!"))
-    return value(!unary(c, live).x);
+    return value(!unary(c, live, depth + 1).x);
   if (eat(c, "+"))
-    return unary(c, live);
+    return unary(c, live, depth + 1);
   if (c->p && fe_eq(c->p->t, "-")) {
     SrcLoc l = c->p->t.loc;
     c->p = c->p->next;
-    Val v = unary(c, live);
+    Val v = unary(c, live, depth + 1);
     if (live && !c->gnu && !v.uns && v.x == (UINT64_C(1) << 63))
       fe_error(l, "signed integer overflow in #if");
     v.x = 0 - v.x;
     return v;
   }
   if (eat(c, "~")) {
-    Val v = unary(c, live);
+    Val v = unary(c, live, depth + 1);
     v.x = ~v.x;
     return v;
   }
@@ -1953,8 +1965,9 @@ static const char *const operators[] = {
     "<=", ">=", "<<", ">>", "+", "-",  "*",  "/", "%"};
 static const int prec[] = {1, 2, 3, 4, 5, 6, 6,  7,  7,
                            7, 7, 8, 8, 9, 9, 10, 10, 10};
-static Val evalbin(ExprCursor *c, int min, bool live) {
-  Val a = unary(c, live);
+static Val evalbin(ExprCursor *c, int min, bool live, unsigned depth) {
+  if (!expr_depth_ok(c, depth)) return value(0);
+  Val a = unary(c, live, depth + 1);
   while (c->p) {
     size_t op = 0;
     for (; op < sizeof prec / sizeof *prec; op++)
@@ -1965,7 +1978,7 @@ static Val evalbin(ExprCursor *c, int min, bool live) {
     SrcLoc l = c->p->t.loc;
     c->p = c->p->next;
     Val b = evalbin(c, prec[op] + 1,
-                    live && !(op == 0 && a.x) && !(op == 1 && !a.x));
+                    live && !(op == 0 && a.x) && !(op == 1 && !a.x), depth + 1);
     uint64_t x = a.x, y = b.x;
     bool u = a.uns || b.uns;
     bool lt = u ? x < y : (int64_t)x < (int64_t)y;
@@ -2216,7 +2229,7 @@ static EmbedArgs embed_args(PP *p, PToken *v, bool probe) {
           fe_error(e->t.loc, "'defined' is not permitted in embed %s", s);
       ExprCursor c = {expression.first, key.loc, p->opt->c23, p->opt->gnu,
                       p->opt->short_wchar, p->opt->plain_char_unsigned, p->opt, false};
-      Val n = conditional(&c, true);
+      Val n = conditional(&c, true, 0);
       if (c.p || (!n.uns && (int64_t)n.x < 0))
         fe_error(key.loc, "invalid embed %s", s);
       if (flag == 16 && n.x > LONG_MAX)
@@ -2295,7 +2308,7 @@ static bool cond(PP *p, Tok *ts, size_t n, SrcLoc loc, const char *path,
   ExprCursor c = {expr.first, loc, p->opt->c23, p->opt->gnu,
                   p->opt->short_wchar, p->opt->plain_char_unsigned, p->opt,
                   p->opt->warn_undef};
-  Val v = conditional(&c, true);
+  Val v = conditional(&c, true, 0);
   if (c.p)
     fe_error(c.p->t.loc, "unexpected token in #if: %s", c.p->t.text);
   return v.x != 0;

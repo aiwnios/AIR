@@ -356,26 +356,30 @@ uint32_t air_cir_call_add(AirCirArena *a, AirCirCallDesc desc,
     if (desc.nargs > UINT32_MAX - start)
       return 0;
     uint32_t need = start + desc.nargs;
-    uint32_t old_cap = a->call_arg_cap;
-    uint32_t *ap = (uint32_t *)cir_grow_vec(a->call_args, &a->call_arg_cap,
+    /* Grow every parallel table before committing the shared capacity: a
+     * failed allocation must not leave call_arg_cap larger than the type or
+     * ABI array it describes. */
+    uint32_t new_cap = a->call_arg_cap;
+    uint32_t *ap = (uint32_t *)cir_grow_vec(a->call_args, &new_cap,
                                             need, sizeof(*ap));
     if (!ap)
       return 0;
     a->call_args = ap;
-    if (a->call_arg_cap != old_cap || !a->call_arg_types) {
+    if (new_cap != a->call_arg_cap || !a->call_arg_types) {
       AirCirType *tp = (AirCirType *)realloc(
-          a->call_arg_types, (size_t)a->call_arg_cap * sizeof(*tp));
+          a->call_arg_types, (size_t)new_cap * sizeof(*tp));
       if (!tp)
         return 0;
       a->call_arg_types = tp;
     }
-    if (a->call_arg_cap != old_cap || !a->call_arg_abi) {
+    if (new_cap != a->call_arg_cap || !a->call_arg_abi) {
       uint8_t *xp = (uint8_t *)realloc(
-          a->call_arg_abi, (size_t)a->call_arg_cap * sizeof(*xp));
+          a->call_arg_abi, (size_t)new_cap * sizeof(*xp));
       if (!xp)
         return 0;
       a->call_arg_abi = xp;
     }
+    a->call_arg_cap = new_cap;
     bool is_variadic = (desc.flags & AIR_CIR_CALL_VARIADIC) != 0;
     for (uint32_t i = 0; i < desc.nargs; ++i) {
       a->call_args[start + i] = args ? args[i] : 0u;

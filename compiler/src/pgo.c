@@ -520,7 +520,8 @@ static int pgo_write_atomic(const AirPgoProfile *st, const char *path) {
     }
   }
 
-  if (fflush(fp) != 0 || fclose(fp) != 0) {
+  int flush_failed = fflush(fp) != 0;
+  if (fclose(fp) != 0 || flush_failed) {
     remove(tmp);
     free(tmp);
     return 0;

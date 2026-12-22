@@ -13,6 +13,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Recursive-descent expressions (parentheses, casts, unary chains and
+ * right-nested ?:) have no natural bound; stop before the C stack is
+ * exhausted and report an ordinary diagnostic. */
+enum { FE_EXPR_MAX_DEPTH = 1024 };
+static void expr_depth_enter(Parser *p) {
+  if (p->expression_depth >= FE_EXPR_MAX_DEPTH)
+    fe_error(p_current(p)->loc, "expression nesting exceeds implementation limit");
+  ++p->expression_depth;
+}
+static void expr_depth_leave(Parser *p) { --p->expression_depth; }
+
 /* Work with compilers that support the __int128 type specifier but do not
    predeclare GCC's private __int128_t and __uint128_t aliases. */
 typedef unsigned __int128 FoldWord;
@@ -628,6 +639,7 @@ static Expr *literal(Parser *p,Tok t){
     Expr *e=mk(X_STRING,array(elem,len/unit),start,NULL,NULL);e->str_bytes=(const char*)buf;e->len=len;return e;
 }
 static Expr *cast(Parser *p);
+static Expr *unary(Parser *p);
 static Expr *conditional(Parser *p);
 /* Builtins taking types cannot be parsed as ordinary call arguments. */
 /* ISO C2Y introduces type control and allows incomplete/function
@@ -2336,7 +2348,7 @@ static Expr *compound_literal(Parser *p,Type *t,unsigned sc,bool unevaluated){
     init->register_compound=!!(sc&SC_REGISTER);
     return postfix(p,init);
 }
-static Expr *unary(Parser *p){
+static Expr *unary_inner(Parser *p){
     Tok t=p_peek(p);
     if(fe_eq(t,"__real")||fe_eq(t,"__real__")||fe_eq(t,"__imag")||fe_eq(t,"__imag__")){
         p_next(p);Expr *z=cast(p);
@@ -2497,7 +2509,13 @@ static Expr *unary(Parser *p){
     }
     return postfix(p,primary(p));
 }
-static Expr *cast(Parser *p){
+static Expr *unary(Parser *p){
+    expr_depth_enter(p);
+    Expr *e=unary_inner(p);
+    expr_depth_leave(p);
+    return e;
+}
+static Expr *cast_inner(Parser *p){
     if(p_accept(p,"__extension__")){
         bool prev=p->extension_expression;p->extension_expression=true;
         Expr *e=cast(p);p->extension_expression=prev;return e;
@@ -2552,6 +2570,12 @@ static Expr *cast(Parser *p){
         return e;}
         p->pos--;}
     return unary(p);
+}
+static Expr *cast(Parser *p){
+    expr_depth_enter(p);
+    Expr *e=cast_inner(p);
+    expr_depth_leave(p);
+    return e;
 }
 /* Index the operator family by the first byte. A zero precedence rejects
    delimiters, ++/-- and other punctuation without a spelling search. */
@@ -2726,7 +2750,7 @@ static int c_expr_postfix_apply(void *ctx,const AirExprOp *op,const AirToken *at
                                AirExprId operand,AirExprId *out) {
     (void)ctx;(void)op;(void)at;(void)operand;(void)out;return 0;
 }
-static Expr *binparse(Parser *p,unsigned min){
+static Expr *binparse_inner(Parser *p,unsigned min){
     AirExprDialect d={.ctx=p,.current=c_expr_current,.advance=c_expr_advance,
                       .prefix=c_expr_prefix,.infix=c_expr_infix};
     AirExprHooks h={.primary=c_expr_primary,.prefix=c_expr_prefix_apply,
@@ -2734,6 +2758,12 @@ static Expr *binparse(Parser *p,unsigned min){
     AirExprId out=0;
     if(!air_expr_parse(&d,&h,min,&out))fe_error(p_current(p)->loc,"invalid expression");
     return (Expr *)(intptr_t)out;
+}
+static Expr *binparse(Parser *p,unsigned min){
+    expr_depth_enter(p);
+    Expr *e=binparse_inner(p,min);
+    expr_depth_leave(p);
+    return e;
 }
 /* Compatible C23 record declarations in distinct scopes can disagree on
    whether a member's pointed-to array has a known bound. Construct a
@@ -2827,7 +2857,7 @@ static Type *conditional_pointee(Type *a,Type *b,bool array_quals){
     base->is_const=is_const;base->is_atomic=is_atomic;base->is_volatile=is_volatile;base->is_restrict=is_restrict;
     return base;
 }
-static Expr *conditional(Parser *p){
+static Expr *conditional_inner(Parser *p){
     Expr *cond=binparse(p,1);if(!p_accept(p,"?"))return cond;
     cond=p_value(cond);if(!fe_has_truth(cond->type))fe_error(cond->loc,"condition must be scalar");
     bool omitted=fe_eq(p_peek(p),":");
@@ -2866,6 +2896,12 @@ static Expr *conditional(Parser *p){
     if(!t)fe_error(a->loc,"incompatible conditional arms");
     Expr *e=mk(X_COND,t,cond->loc,cond,p_convert(a,t));
     e->c=p_convert(b,t);e->integer=omitted;return e;
+}
+static Expr *conditional(Parser *p){
+    expr_depth_enter(p);
+    Expr *e=conditional_inner(p);
+    expr_depth_leave(p);
+    return e;
 }
 Expr *p_assignment(Parser *p){
     Expr *a=conditional(p);const Operator *op=operator_for(p_current(p),true);

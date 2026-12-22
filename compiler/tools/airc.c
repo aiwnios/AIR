@@ -106,13 +106,36 @@ static char *read_source(FILE *in, size_t *size) {
   }
 }
 
+/* Keep this exhaustively switched on AirRelocKind: a new kind must not fall
+ * back to a positional table entry (or index past the end of one) silently. */
+static const char *reloc_kind_name(AirRelocKind kind) {
+  switch (kind) {
+  case AIR_RELOC_X64_DATA:       return "x64-data";
+  case AIR_RELOC_X64_SHORT_ADDR:  return "x64-short-addr";
+  case AIR_RELOC_X64_SHORT_CALL:  return "x64-short-call";
+  case AIR_RELOC_AARCH64_REL:     return "aarch64-relative";
+  case AIR_RELOC_RV64_REL:        return "rv64-relative";
+  case AIR_RELOC_RAW:            return "raw";
+  case AIR_RELOC_WASM_I64:        return "wasm-i64-leb";
+  case AIR_RELOC_WASM_FUNC:       return "wasm-func";
+  case AIR_RELOC_WASM_GLOBAL:     return "wasm-global";
+  case AIR_RELOC_WASM_MEMADDR:    return "wasm-memaddr";
+  case AIR_RELOC_WASM_TABLE:      return "wasm-table";
+  case AIR_RELOC_WASM_TYPE:       return "wasm-type";
+  case AIR_RELOC_E2K_LITERAL64:   return "e2k-literal64";
+  case AIR_RELOC_S390X_REL:       return "s390x-relative";
+  case AIR_RELOC_X64_ABS32:       return "x64-abs32";
+  case AIR_RELOC_X64_ABS32S:      return "x64-abs32s";
+  case AIR_RELOC_X64_TLSGD:       return "x64-tlsgd";
+  }
+  return "unknown";
+}
+
 static int write_relocs(FILE *out, const char *target, const AirRelocs *relocs) {
-  static const char *const kind[] = {
-    "x64-data","x64-short-addr","x64-short-call","aarch64-relative","rv64-relative","raw","wasm-i64-leb","e2k-literal64","s390x-relative"};
   if (fprintf(out,"air-relocs 1 %s\n",target) < 0) return 0;
   for (size_t i=0;i<relocs->count;i++) {
     const AirReloc *r = &relocs->items[i];
-    if (fprintf(out,"%s %u %u %lld %u\n",kind[r->kind],r->site,r->id,
+    if (fprintf(out,"%s %u %u %lld %u\n",reloc_kind_name(r->kind),r->site,r->id,
                 (long long)r->addend,r->count) < 0) return 0;
   }
   return 1;

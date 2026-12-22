@@ -219,6 +219,7 @@ int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *out,
 }
 
 void air_relocs_dispose(AirRelocs *relocs) {
+  if (!relocs) return;
   free(relocs->items);
   *relocs = (AirRelocs){0};
 }
@@ -306,6 +307,7 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
 }
 
 void air_machine_code_dispose(AirMachineCode *out) {
+  if (!out) return;
   free(out->bytes);
   *out = (AirMachineCode){0};
 }

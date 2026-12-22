@@ -2521,7 +2521,6 @@ static int collect_window_ops(const AirFunction *f, unsigned gid,
 }
 
 typedef struct {
-  int64_t key; /* packed excess_delta then critical_delta */
   unsigned node;
   int at_top;
   int valid;
@@ -2592,7 +2591,6 @@ static inline SchedCand make_sched_cand(unsigned u, int at_top,
   int critical = pressure ? rp_critical(new_gpr, new_fpr, t) -
                              rp_critical(cur_gpr, cur_fpr, t) : 0;
   return (SchedCand){
-    .key = ((int64_t)excess << 32) + critical,
     .node = u, .at_top = at_top, .valid = 1,
     .excess_delta = excess,
     .critical_delta = critical,
@@ -2630,7 +2628,13 @@ static int cand_better_tail(const SchedCand *try_c, const SchedCand *best) {
 /* The two leading keys reject most candidates without a call. */
 static inline int cand_better(const SchedCand *try_c, const SchedCand *best) {
   if (!best->valid) return 1;
-  if (try_c->key != best->key) return try_c->key < best->key;
+  /* Compare the two priorities as signed fields: packing them into one
+   * shifted key made the ordering depend on implementation-defined casts
+   * (and was undefined while shifting a negative excess). */
+  if (try_c->excess_delta != best->excess_delta)
+    return try_c->excess_delta < best->excess_delta;
+  if (try_c->critical_delta != best->critical_delta)
+    return try_c->critical_delta < best->critical_delta;
   return cand_better_tail(try_c, best);
 }
 

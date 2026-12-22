@@ -331,6 +331,7 @@ typedef struct {
   Scope *scope; Var *globals,*function;
   bool extension_expression, no_emit_static_compound;
   unsigned auto_initializer_depth,constexpr_initializer_depth,prototype_depth;
+  unsigned expression_depth;
   unsigned nested_typeof_depth,nested_typeof_refs;
   bool prototype_has_star;
   unsigned char type_index[FE_TYPE_SLOTS];
