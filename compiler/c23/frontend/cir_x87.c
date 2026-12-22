@@ -134,6 +134,8 @@ static void constant(XL *x,const CirInst *i){
 static const CirType x87_abi={.kind=CIR_AGG,.bits=80,.size=16,.align=16,
   .flags=CIR_BY_MEMORY,.abi=CIR_ABI_X87};
 
+#include "cir_quad.inc"
+
 static void boundary_call(XL *x,const CirInst *i){
   CirInst legal=*i;
   size_t nargs=cir_nargs(i);
@@ -142,29 +144,30 @@ static void boundary_call(XL *x,const CirInst *i){
   bool any=false;
   for(size_t n=0;n<nargs&&!any;n++){
     CirType t=arg_types?arg_types[n]:x->types[args[n]];
-    any=ext(t);
+    any=soft(t);
   }
   if(any){
     CirCall *nc=cir_call_alloc(nargs,cir_nfixed(i),true);
     memcpy(nc->args,args,nargs*sizeof(*nc->args));
     for(size_t n=0;n<nargs;n++){
       CirType t=arg_types?arg_types[n]:x->types[args[n]];
-      nc->arg_types[n]=ext(t)?x87_abi:t;
+      nc->arg_types[n]=abi_type(t);
     }
     legal.call=nc;
   }
-  if(ext(i->type))legal.type=x87_abi;
+  legal.type=abi_type(i->type);
   push(x,legal,i->id);
 }
 
 static void rewrite(XL *x,const CirInst *i){
   x->at=i->loc;CirType t=i->type,a=i->a?x->types[i->a]:vo;
-  if(i->op==CIR_PARAM&&ext(t)){
-    CirInst param=*i;param.type=x87_abi;
+  if(i->op==CIR_PARAM&&soft(t)){
+    CirInst param=*i;param.type=abi_type(t);
     push(x,param,i->id);return;
   }
   if(i->op==CIR_RETURN){push(x,*i,0);return;}
   if(i->op==CIR_CALL){boundary_call(x,i);return;}
+  if(quad_rewrite(x,i,a))return;
   if(i->op==CIR_FCONST&&ext(t)){constant(x,i);return;}
   if(ext(t)&&(t.flags&CIR_ATOMIC)&&(i->op==CIR_LOAD||i->op==CIR_STORE))
     fe_error(x->at,"atomic long double requires 16-byte atomic object lowering");
@@ -204,9 +207,9 @@ bool cir_lower_x87(CirModule *m){
   bool rewritten=false;
   unsigned serial=0;Strs helpers={0};
   for(size_t k=0;k<m->len;k++){
-    CirFn *f=m->fns[k];bool need=ext(f->result);
-    for(size_t j=0;j<f->nparams;j++)if(ext(f->params[j]))need=true;
-    for(size_t j=0;j<f->len&&!need;j++)for(size_t n=0;n<f->blocks[j].len;n++)if(ext(f->blocks[j].inst[n].type))need=true;
+    CirFn *f=m->fns[k];bool need=soft(f->result);
+    for(size_t j=0;j<f->nparams;j++)if(soft(f->params[j]))need=true;
+    for(size_t j=0;j<f->len&&!need;j++)for(size_t n=0;n<f->blocks[j].len;n++)if(soft(f->blocks[j].inst[n].type)||(f->blocks[j].inst[n].op==CIR_VA_ARG&&soft(*f->blocks[j].inst[n].va_type)))need=true;
     if(!need)continue;
     rewritten=true;
     CirFn old=*f;CirType *types=fe_alloc(old.next_id*sizeof(*types));memset(types,0,old.next_id*sizeof(*types));
@@ -216,8 +219,8 @@ bool cir_lower_x87(CirModule *m){
     XL x={.m=m,.f=f,.types=types,.serial=&serial,.emitted=&helpers,
           .at=old.len&&old.blocks[0].len?old.blocks[0].inst[0].loc:(SrcLoc){0}};
     f->blocks=NULL;f->cap=f->len=0;for(size_t j=0;j<old.len;j++)cir_block(f);
-    if(ext(f->result))f->result=x87_abi;
-    for(size_t j=0;j<f->nparams;j++)if(ext(f->params[j]))f->params[j]=x87_abi;
+    f->result=abi_type(f->result);
+    for(size_t j=0;j<f->nparams;j++)f->params[j]=abi_type(f->params[j]);
     for(size_t j=0;j<old.len;j++){
       x.block=(CirId)j+1;
       for(size_t n=0;n<old.blocks[j].len;n++)rewrite(&x,&old.blocks[j].inst[n]);

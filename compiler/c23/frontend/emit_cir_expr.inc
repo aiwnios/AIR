@@ -502,6 +502,73 @@ static CV cexpr(CL *c,const Expr *e){
     cstore(c,t->base,p,a,l);
     cstore(c,t->base,cptroff(c,p,cint(c,c->i64,t->base->size,l),l),b,l);
     return p;
+  case X_ABS:{
+    /* Unsigned bit operations implement the absolute value without adding
+       a signed overflow or duplicating the argument. ABS(MIN) has C UB. */
+    a=cexpr(c,e->a);Type *u=fe_integer(t->bits,true,t->rank);
+    CV ux=ccast(c,t,a,u,l),neg=cbinary(c,X_LT,t,a,cint(c,t,0,l),l);
+    CV mask=cbinary(c,X_SUB,u,cint(c,u,0,l),ccast(c,c->sint,neg,u,l),l);
+    return ccast(c,u,cbinary(c,X_SUB,u,cbinary(c,X_XOR,u,ux,mask,l),mask,l),t,l);
+  }
+  case X_FABS:{
+    /* Clear just the sign, without quieting an sNaN or changing its payload. */
+    unsigned width=t->bits;
+    Type *word=width==32?fe_integer(32,true,3):width==80?fe_integer(16,true,2):c->u64;
+    a=cexpr(c,e->a);p=ctmp(c,t,l);cstore(c,t,p,a,l);
+    CV addr=width==80?cptroff(c,p,cint(c,c->i64,8,l),l):p;
+    CV bits=cbinary(c,X_AND,word,cload(c,word,addr,l),
+                    cint(c,word,(UINT64_C(1)<<(word->bits-1))-1,l),l);
+    cstore(c,word,addr,bits,l);return cload(c,t,p,l);
+  }
+  case X_FPCLASSIFY:{
+    Type scalar=*e->a->type;scalar.is_volatile=scalar.is_atomic=false;
+    const FeFloatShape s=fe_float_shape(&scalar);
+    a=cexpr(c,e->a);p=ctmp(c,&scalar,l);cstore(c,&scalar,p,a,l);
+    Type *word=s.word_bits==16?fe_integer(16,true,2):s.word_bits==32?fe_integer(32,true,3):c->u64;
+    CV addr=s.offset?cptroff(c,p,cint(c,c->i64,s.offset,l),l):p;
+    CV raw=cload(c,word,addr,l);
+    CV emask=cint(c,word,s.exponent,l), ex=cbinary(c,X_AND,word,raw,emask,l);
+    CV zero=cint(c,c->sint,0,l),exp_zero=cequal(c,word,ex,cint(c,word,0,l),l), exp_max=cequal(c,word,ex,emask,l);
+    CV frac=zero;
+    if(s.fraction)frac=cbinary(c,X_NE,word,cbinary(c,X_AND,word,raw,cint(c,word,s.fraction,l),l),cint(c,word,0,l),l);
+    if(s.low_fraction){
+        CV low=cload(c,c->u64,p,l);
+        if(s.low_fraction!=UINT64_MAX)low=cbinary(c,X_AND,c->u64,low,cint(c,c->u64,s.low_fraction,l),l);
+        frac=cbinary(c,X_OR,c->sint,frac,cbinary(c,X_NE,c->u64,low,cint(c,c->u64,0,l),l),l);
+    }
+    CV nofrac=cequal(c,c->sint,frac,zero,l);
+    CV tests[FE_FPCOUNT]={
+      [FE_FPNAN]=cbinary(c,X_AND,c->sint,exp_max,frac,l),
+      [FE_FPINF]=cbinary(c,X_AND,c->sint,exp_max,nofrac,l),
+      [FE_FPNORMAL]=cequal(c,c->sint,cbinary(c,X_OR,c->sint,exp_max,exp_zero,l),zero,l),
+      [FE_FPSUBNORMAL]=cbinary(c,X_AND,c->sint,exp_zero,frac,l),
+      [FE_FPZERO]=cbinary(c,X_AND,c->sint,exp_zero,nofrac,l),
+    };
+    CV result=zero;
+    for(unsigned j=0;j<FE_FPCOUNT;j++)if(e->fpclasses[j]){
+      CV mask=cbinary(c,X_SUB,c->sint,zero,tests[j],l);
+      CV code=cint(c,c->sint,e->fpclasses[j],l);
+      result=cbinary(c,X_OR,c->sint,result,cbinary(c,X_AND,c->sint,mask,code,l),l);
+    }
+    return result;
+  }
+  case X_ISINF:{
+    Type scalar=*e->a->type;scalar.is_volatile=scalar.is_atomic=false;
+    a=cexpr(c,e->a);p=ctmp(c,&scalar,l);cstore(c,&scalar,p,a,l);
+    unsigned width=scalar.bits;
+    Type *word=width==32?fe_integer(32,true,3):width==80?fe_integer(16,true,2):c->u64;
+    CV addr=width==80?cptroff(c,p,cint(c,c->i64,8,l),l):p, raw=cload(c,word,addr,l);
+    CV sign=cbinary(c,X_SHR,word,raw,cint(c,word,word->bits-1,l),l);
+    CV mag=cbinary(c,X_AND,word,raw,cint(c,word,(UINT64_C(1)<<(word->bits-1))-1,l),l);
+    uint64_t pattern=width==32?UINT32_C(0x7f800000):
+                     width==64?UINT64_C(0x7ff0000000000000):0x7fff;
+    CV inf=cequal(c,word,mag,cint(c,word,pattern,l),l);
+    if(width==80)inf=cbinary(c,X_AND,c->sint,inf,
+        cequal(c,c->u64,cload(c,c->u64,p,l),cint(c,c->u64,UINT64_C(1)<<63,l),l),l);
+    CV sg=ccast(c,word,sign,c->sint,l);
+    return cbinary(c,X_SUB,c->sint,inf,cbinary(c,X_SHL,c->sint,
+                   cbinary(c,X_AND,c->sint,inf,sg,l),cint(c,c->sint,1,l),l),l);
+  }
   case X_SIGNBIT:{
     /* A negative zero or NaN is not less than zero. Use the sign bit of
        the value's representation; a volatile source is read only once. */
@@ -554,7 +621,7 @@ static CV cexpr(CL *c,const Expr *e){
   }
   case X_FLOAT:
     return ci(c,(CirInst){.op=CIR_FCONST,.type=cir_type(t),.imm=e->integer,
-        .hi=e->real_exponent,.loc=l});
+        .hi=t->bits==128?e->real_hi:e->real_exponent,.loc=l});
   case X_ATOMIC:return catomic_expr(c,e);
   case X_VECTOR_MOVNTDQ:
     a=cexpr(c,e->a);b=cexpr(c,e->b);

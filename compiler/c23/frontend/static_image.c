@@ -104,6 +104,8 @@ static void put(unsigned char *dst,size_t bytes,uint64_t lo,uint64_t hi){
     }
 }
 static void floating(unsigned char *dst,Type *t,Expr *e){
+    if(t->bits==16){put(dst,2,p_short_word(NULL,e,t->float_family==FE_FLOAT_BF16),0);return;}
+    if(t->bits==128){uint64_t lo,hi;p_quad_words(NULL,e,&lo,&hi);put(dst,16,lo,hi);return;}
     uint64_t bits;uint16_t raw_exp;
     if(t->bits==e->type->bits&&p_raw_real(e,&bits,&raw_exp)){
         put(dst,t->size,bits,raw_exp);return;

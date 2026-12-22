@@ -152,6 +152,24 @@ void fe_attr_parse(Parser *p,FeAttrs **attrs,FeAttrKind kind,Tok name) {
     if(callback.kind!=T_IDENT)fe_error(callback.loc,"cleanup argument must name a function");
     p_expect(p,")");a->cleanup=callback;return;
   }
+  if(kind==ATTR_CONSTRUCTOR||kind==ATTR_DESTRUCTOR){
+    const char *what=kind==ATTR_CONSTRUCTOR?"constructor":"destructor";
+    uint64_t priority=65535;
+    if(p_accept(p,"(")){
+      Expr *e=p_assignment(p);uint64_t hi=0;
+      if(!fe_is_integer(e->type)||!p_is_ice(e)||
+         !p_try_integer_words(e,&priority,&hi)||hi||priority>65535)
+        fe_error(e->loc,"%s priority must be an integer constant in [0, 65535]",what);
+      p_expect(p,")");
+      if(priority<=100&&(!p->options||!p->options->no_attributes))
+        fe_warn(e->loc,"%s priorities from 0 to 100 are reserved for the implementation",what);
+    }
+    unsigned *slot=kind==ATTR_CONSTRUCTOR?&a->ctor_priority:&a->dtor_priority;
+    unsigned encoded=(unsigned)priority+1;
+    if(*slot&&*slot!=encoded)fe_error(name.loc,"conflicting %s priorities",what);
+    *slot=encoded;
+    return;
+  }
   if(kind==ATTR_GNU_CONST){
     /* GCC's const call promise need not change generated code. Keep its
        application separate from genuinely unrecognized scoped attributes. */
@@ -248,6 +266,16 @@ void fe_attr_merge(FeAttrs **out,FeAttrs *a) {
   }
   d->packed|=a->packed;
   d->maybe_unused|=a->maybe_unused;d->used|=a->used;d->retain|=a->retain;d->weak|=a->weak;d->always_inline|=a->always_inline;d->noinline|=a->noinline;d->gnu_inline|=a->gnu_inline;d->uninitialized|=a->uninitialized;d->returns_twice|=a->returns_twice;
+  if(a->ctor_priority){
+    if(d->ctor_priority&&d->ctor_priority!=a->ctor_priority)
+      fe_error(a->loc,"conflicting constructor priorities");
+    d->ctor_priority=a->ctor_priority;
+  }
+  if(a->dtor_priority){
+    if(d->dtor_priority&&d->dtor_priority!=a->dtor_priority)
+      fe_error(a->loc,"conflicting destructor priorities");
+    d->dtor_priority=a->dtor_priority;
+  }
   if(a->visibility){
     if(d->visibility&&d->visibility!=a->visibility)
       fe_error(a->loc,"conflicting ELF visibility attributes");
@@ -297,6 +325,8 @@ void fe_attr_validate(Parser *p,FeAttrs *a,FeAttrTarget target) {
     fe_warn(a->gnu_const,"'const' attribute ignored [-Wattributes]");
   if(a->gnu_inline && target!=ATTR_FUNCTION)
     fe_error(a->loc,"gnu_inline requires a function declaration");
+  if((a->ctor_priority||a->dtor_priority)&&target!=ATTR_FUNCTION)
+    fe_error(a->loc,"constructor and destructor attributes require a function declaration");
   if(a->returns_twice && target!=ATTR_FUNCTION)
     fe_error(a->loc,"returns_twice requires a function declaration");
   if(a->cleanup.text&&target!=ATTR_OBJECT)fe_warn(a->cleanup.loc,"cleanup attribute ignored on non-object declaration [-Wattributes]");

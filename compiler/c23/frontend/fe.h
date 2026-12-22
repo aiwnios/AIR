@@ -159,8 +159,8 @@ enum { FE_DEPRECATED=1, FE_UNUSED_RESULT=2, FE_UNUSED_VARIABLE=4,
        FE_UNUSED_PARAMETER=8, FE_UNUSED_LABEL=16 };
 typedef struct FeAttrs FeAttrs;
 typedef enum { FE_VIS_NONE, FE_VIS_DEFAULT, FE_VIS_HIDDEN, FE_VIS_INTERNAL, FE_VIS_PROTECTED } FeVisibility;
-struct FeAttrs { Tok cleanup; SrcLoc loc,gnu_const,nodiscard_at,noreturn_at,noipa_at,fallthrough_at,deprecated_at,maybe_unused_at; const char *deprecated,*nodiscard,*section,*alias; FeVisibility visibility; bool packed,maybe_unused,used,retain,weak,always_inline,noinline,gnu_inline,uninitialized,returns_twice; };
-typedef enum { ATTR_NONE, ATTR_DEPRECATED, ATTR_NODISCARD, ATTR_NORETURN, ATTR_FALLTHROUGH, ATTR_MAYBE_UNUSED, ATTR_SECTION, ATTR_USED, ATTR_RETAIN, ATTR_WEAK, ATTR_ALIAS, ATTR_ALWAYS_INLINE, ATTR_NOINLINE, ATTR_NOIPA, ATTR_GNU_INLINE, ATTR_UNINITIALIZED, ATTR_RETURNS_TWICE, ATTR_VISIBILITY, ATTR_GNU_CONST, ATTR_CLEANUP, ATTR_LEGACY_DEPRECATED } FeAttrKind;
+struct FeAttrs { Tok cleanup; SrcLoc loc,gnu_const,nodiscard_at,noreturn_at,noipa_at,fallthrough_at,deprecated_at,maybe_unused_at; const char *deprecated,*nodiscard,*section,*alias; FeVisibility visibility; unsigned ctor_priority,dtor_priority; /* ELF priority plus one; zero is absent. */ bool packed,maybe_unused,used,retain,weak,always_inline,noinline,gnu_inline,uninitialized,returns_twice; };
+typedef enum { ATTR_NONE, ATTR_DEPRECATED, ATTR_NODISCARD, ATTR_NORETURN, ATTR_FALLTHROUGH, ATTR_MAYBE_UNUSED, ATTR_SECTION, ATTR_USED, ATTR_RETAIN, ATTR_WEAK, ATTR_ALIAS, ATTR_ALWAYS_INLINE, ATTR_NOINLINE, ATTR_NOIPA, ATTR_GNU_INLINE, ATTR_UNINITIALIZED, ATTR_RETURNS_TWICE, ATTR_VISIBILITY, ATTR_GNU_CONST, ATTR_CLEANUP, ATTR_CONSTRUCTOR, ATTR_DESTRUCTOR, ATTR_LEGACY_DEPRECATED } FeAttrKind;
 /* Shared by parsing and __has_c_attribute: do not advertise ignored tokens. */
 static inline FeAttrKind fe_standard_attr(Tok t) {
   if (fe_eq(t,"deprecated") || fe_eq(t,"__deprecated__")) return ATTR_DEPRECATED;
@@ -255,7 +255,7 @@ typedef enum {
   X_LT,X_LE,X_GT,X_GE,X_EQ,X_NE,X_LAND,X_LOR,X_COMMA,X_ASSIGN,X_COND,
   X_PREINC,X_PREDEC,X_POSTINC,X_POSTDEC,X_INIT_LIST,X_STMT_EXPR,X_VLA_SIZE,X_VLA_COUNT,X_NESTED_TYPE_REF,X_ATOMIC,X_UNREACHABLE,X_LABEL_ADDR,X_BIT_INTRINSIC,X_OVERFLOW,X_VA_START,X_VA_COPY,X_VA_END,X_VA_ARG,X_MEM_BUILTIN,X_CLEAR_PADDING,X_PREFETCH,X_FRAME_ADDRESS,X_RETURN_ADDRESS,X_ALLOCA,X_ABORT,X_X64_PAUSE,X_X64_COUNTER,X_X64_ROTATE,X_X64_FLAGS,X_X64_CARRY,X_X64_BMI,X_X64_CRC32,X_ISNAN,X_ISFINITE,X_SIGNBIT,X_INVALID_LITERAL,X_GNU_SETJMP,X_GNU_LONGJMP,
   X_VECTOR_CMP, X_VECTOR_MOVEMASK, X_VECTOR_SHR_BYTES, X_VECTOR_BITWISE, X_VECTOR_MOVNTDQ,
-  X_POSIT_ARITH, X_POSIT_NEG, X_POSIT_CMP, X_POSIT_MATH, X_POSIT_STRING
+  X_POSIT_ARITH, X_POSIT_NEG, X_POSIT_CMP, X_POSIT_MATH, X_POSIT_STRING, X_FABS, X_ISINF, X_ABS, X_FPCLASSIFY
 } ExprKind;
 enum { FE_ATOMIC_GNU_FETCH=1, FE_ATOMIC_FETCH_NEW=2 };
 typedef struct FeNoDiscard FeNoDiscard;
@@ -279,12 +279,13 @@ struct Expr {
   Expr *a,*b,*next; /* next is argument/initializer list; call a=callee,b=args */
   const Expr *range_init; /* shared immutable value recipe for a GNU range */
   union {
-    struct { uint64_t integer; union { Expr *c; const char *int_bytes; }; };
+    struct { uint64_t integer; union { Expr *c; const char *int_bytes; uint64_t real_hi; }; };
     struct { const char *str_bytes; size_t len; };
     struct { Var *var; const char *label_name; };
     struct { union { Field *field; const char *pad_mask; }; Type *of_type; };
     Stmt *statements;
     FeNoDiscard *nodiscard;
+    const int32_t *fpclasses;
   };
 };
 /* Payload members overlap in the union; only these kinds own a third child. */
@@ -426,7 +427,7 @@ Type *fe_wchar(const FeOptions *options);
 Type *fe_integer(unsigned bits,bool uns,unsigned rank);
 /* Only the coincident binary64 representation needs a distinguishing
    floating rank; ordinary float/double and default x87 retain their IDs. */
-enum { FE_FLOAT_LDOUBLE64_RANK=1 };
+enum { FE_FLOAT_LDOUBLE64_RANK=1, FE_FLOAT_BF16=17 };
 Type *fe_long_double(const FeOptions *);
 Type *fe_basic(TypeKind kind,unsigned bits);
 Type *fe_complex(Type *component);
@@ -458,6 +459,8 @@ bool p_const_truth(Parser *p,Expr *e);
 bool p_try_integer_truth(Expr *e,bool *out);
 bool p_try_integer_words(Expr *e,uint64_t *lo,uint64_t *hi);
 long double p_const_real(Parser *p,Expr *e);
+void p_quad_words(Parser *,Expr *,uint64_t *,uint64_t *);
+uint16_t p_short_word(Parser *,Expr *,bool);
 bool p_raw_real(Expr *e,uint64_t *bits,uint16_t *exp);
 void p_const_words(Parser *p,Expr *e,uint64_t *lo,uint64_t *hi);
 void p_static_init_words(Expr *e,uint64_t *lo,uint64_t *hi);

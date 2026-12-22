@@ -2,6 +2,7 @@
  * object identity, short-circuit paths and C conversion points. It does not
  * generate AIR instructions, machine instructions or LLVM syntax. */
 #include "static_image.h"
+#include "float_shape.h"
 #include "asm_registers.h"
 #include "x64_builtin.h"
 #include "memory_builtin.h"
@@ -94,10 +95,17 @@ static CV cv(CL *c,CirOp op,Type *t,CV a,CV b,SrcLoc at){
 static CV cint(CL *c,Type *t,uint64_t n,SrcLoc at){return ci(c,(CirInst){.op=CIR_CONST,.type=cir_type(t),.imm=n,.loc=at});}
 static CV cfloat(CL *c,Type *t,long double x,SrcLoc at){
   CirInst ins={.op=CIR_FCONST,.type=cir_type(t),.loc=at};
-  if(t->bits==32){
+  if(t->bits==16){
+    if(x!=0&&x!=1)fe_error(at,"unsupported synthesized binary16 constant");
+    ins.imm=x==1?(t->float_family==FE_FLOAT_BF16?0x3f80:0x3c00):0;
+  }else if(t->bits==32){
     float v=(float)x;uint32_t u=0;memcpy(&u,&v,4);ins.imm=u;
   }else if(t->bits==64){
     double v=(double)x;memcpy(&ins.imm,&v,8);
+  }else if(t->bits==128){
+    /* All synthesized floating constants here are the exact integers 0/1. */
+    if(x!=0&&x!=1)fe_error(at,"unsupported synthesized binary128 constant");
+    ins.hi=x==1?UINT64_C(0x3fff000000000000):0;
   }else{
     memcpy(&ins.imm,&x,8);
     uint16_t exp=0;memcpy(&exp,(const char *)&x+8,2);ins.hi=exp;
@@ -781,6 +789,22 @@ static bool crestrict_byte_pair(const Var *v,const Type *ft){
   return r&&!r->next&&crestrict_byte_param(d,false)&&crestrict_byte_param(r,true);
 }
 
+static void cstartup_entry(CirModule *m,const Var *v,unsigned encoded,bool fini,unsigned id){
+  if(!encoded)return;
+  unsigned priority=encoded-1;
+  char *name=fe_alloc(48);
+  snprintf(name,48,".c23.startup.%u",id);
+  const char *section=fini?".fini_array":".init_array";
+  if(priority!=65535){
+    char *custom=fe_alloc(32);
+    snprintf(custom,32,"%s.%05u",section,priority);
+    section=custom;
+  }
+  CirReloc *reloc=fe_alloc(sizeof(*reloc));
+  *reloc=(CirReloc){.width=8,.symbol=linkname(v)};
+  cir_add_data(m,(CirData){.name=name,.size=8,.align=8,.relocs=reloc,.nrelocs=1,
+                           .section=section,.internal=true});
+}
 void fe_lower_cir(CirModule *m,Var *globals){
   CirLiteralIndex literal_index={0};
   m->literal_index=&literal_index;
@@ -789,7 +813,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
       if(v->kind==V_FUNCTION)cfold_const_bytes(v,m->constant_byte_order);
   live_definitions(globals);
   CCallbacks *callbacks=m->inline_small?ccallbacks(globals):NULL;
-  unsigned asmserial=0;cir_static_objects(m,globals);
+  unsigned asmserial=0,startup=0;cir_static_objects(m,globals);
   for(const Var *v=globals;v;v=v->next){
     if((v->kind==V_FUNCTION||v->kind==V_OBJECT)&&!v->internal&&v->attrs&&v->attrs->visibility)
       cir_add_visibility(m,(CirVisibility){linkname(v),v->attrs->visibility,
@@ -801,6 +825,10 @@ void fe_lower_cir(CirModule *m,Var *globals){
     if(v->link_alias || (v->attrs&&v->attrs->weak&&!v->defined)){
       cir_add_link(m,(CirLink){.name=linkname(v),.target=v->link_alias?linkname(v->link_alias):NULL,
                              .internal=v->internal,.weak=v->attrs->weak});
+    }
+    if(v->kind==V_FUNCTION&&(v->native_live||v->link_alias)&&v->attrs){
+      if(v->attrs->ctor_priority)cstartup_entry(m,v,v->attrs->ctor_priority,false,startup++);
+      if(v->attrs->dtor_priority)cstartup_entry(m,v,v->attrs->dtor_priority,true,startup++);
     }
     if(v->kind!=V_FUNCTION||!v->native_live)continue;
     Type *ft=v->definition_type?v->definition_type:v->type;

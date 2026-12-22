@@ -205,7 +205,7 @@ static void live_definitions(Var *globals) {
   for(Var *v=globals;v;v=v->next){
     live_ref(&r,v->link_alias);
     if(v->kind==V_FUNCTION){
-      if(!v->lexical_owner&&(!v->internal||!v->inline_hint||(v->attrs&&(v->attrs->used||v->attrs->retain))))live_fn(&r,v);
+      if(!v->lexical_owner&&(!v->internal||!v->inline_hint||(v->attrs&&(v->attrs->used||v->attrs->retain||v->attrs->ctor_priority||v->attrs->dtor_priority))))live_fn(&r,v);
     }else if(v->kind==V_MODULE_ASM)live_asm(&r,v->initializer->str_bytes);
     else if(scoped_storage(v)){
       /* A chosen ELF section can itself be a linker-visible use. */

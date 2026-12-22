@@ -53,4 +53,40 @@ static inline const FeSyncBuiltin *fe_sync_builtin(const char *name){
         if(!strcmp(name,list[i].name))return &list[i];
     return NULL;
 }
+/* The GNU fixed-mode entry points deliberately take a void pointer.
+   Match only exact public operation names and supported widths. */
+typedef struct {
+    unsigned width;
+    const char *op;
+    const FeSyncBuiltin *sync;
+    bool fetch,return_new;
+} FeSizedAtomic;
+static inline FeSizedAtomic fe_sized_atomic(const char *name){
+    FeSizedAtomic b={0};
+    bool sync=!strncmp(name,"__sync_",7);
+    if(!sync&&strncmp(name,"__atomic_",9))return b;
+    const char *end=strrchr(name,'_');
+    unsigned width=end[1]=='1'&&!end[2]?1:end[1]=='2'&&!end[2]?2:
+                   end[1]=='4'&&!end[2]?4:end[1]=='8'&&!end[2]?8:
+                   !strcmp(end+1,"16")?16:0;
+    char stem[40];
+    size_t n=(size_t)(end-name);
+    if(!width||n<(sync?7u:9u)||n>=sizeof stem)return b;
+    memcpy(stem,name,n);stem[n]=0;
+    if(sync){
+        /* AIR's native legacy sync operations only support <= 64 bits. */
+        const FeSyncBuiltin *s=fe_sync_builtin(stem);
+        if(width==16||!s||s->kind==FE_SYNC_FENCE)return b;
+        b.sync=s;b.op=s->op;
+    }else{
+        static const char *const simple[]={"load","store","exchange","compare_exchange"};
+        b.op=fe_gnu_atomic_fetch(stem,&b.return_new);
+        b.fetch=b.op!=NULL;
+        for(size_t i=0;!b.op&&i<sizeof simple/sizeof *simple;++i)
+            if(!strcmp(stem+9,simple[i]))b.op=simple[i];
+        if(!b.op)return b;
+    }
+    b.width=width;
+    return b;
+}
 #endif

@@ -48,7 +48,8 @@ CirType cir_type(const Type *t) {
     .kind = (uint8_t)k,
     .flags = (uint8_t)(((t->uns || t->kind==TY_POSIT) ? CIR_UNSIGNED : 0) | (t->is_volatile ? CIR_VOLATILE : 0) |
                        (t->is_atomic ? CIR_ATOMIC : 0) | (fe_is_bool(t) ? CIR_BOOL : 0) |
-                       (by_memory||x87 ? CIR_BY_MEMORY : 0)),
+                       (by_memory||x87 ? CIR_BY_MEMORY : 0) |
+                       (k==CIR_FLOAT&&t->float_family==FE_FLOAT_BF16 ? CIR_BFLOAT16 : 0)),
     .abi = (uint8_t)abi,
     .bits = k == CIR_PTR ? fe_pointer_width() : t->bits,
     .size = k == CIR_PTR ? fe_pointer_width() / 8 : t->size,

@@ -99,6 +99,8 @@ Type *fe_usual(Type *a,Type *b) {
   if (a->kind==TY_FLOAT || b->kind==TY_FLOAT) {
     if (a->kind!=TY_FLOAT) return b;
     if (b->kind!=TY_FLOAT) return a;
+    if(a->bits==16&&b->bits==16&&a->float_family!=b->float_family)
+      return a->float_family==FE_FLOAT_BF16?b:a;
     if(a->bits==b->bits&&(a->rank||b->rank)){
       /* Explicit _Float64 ranks above a standard type of the same
          format, while long double ranks above double and _Float32x. */
@@ -195,6 +197,8 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
       else if(vendor && attr_name(w,"visibility"))fe_attr_parse(p,&a->diagnostics,ATTR_VISIBILITY,w);
       else if(vendor && attr_name(w,"uninitialized"))fe_attr_parse(p,&a->diagnostics,ATTR_UNINITIALIZED,w);
       else if(vendor && attr_name(w,"returns_twice"))fe_attr_parse(p,&a->diagnostics,ATTR_RETURNS_TWICE,w);
+      else if(vendor && attr_name(w,"constructor"))fe_attr_parse(p,&a->diagnostics,ATTR_CONSTRUCTOR,w);
+      else if(vendor && attr_name(w,"destructor"))fe_attr_parse(p,&a->diagnostics,ATTR_DESTRUCTOR,w);
       else if(vendor && attr_name(w,"gnu_inline"))fe_attr_parse(p,&a->diagnostics,ATTR_GNU_INLINE,w);
       else if(vendor && attr_name(w,"noinline"))fe_attr_parse(p,&a->diagnostics,ATTR_NOINLINE,w);
       else if(vendor && attr_name(w,"noipa"))fe_attr_parse(p,&a->diagnostics,ATTR_NOIPA,w);
@@ -532,6 +536,7 @@ static unsigned ext_float(Tok t,unsigned *family) {
   unsigned n=0,id=0;
   if(t.text[0]!='_')return 0;
   if(eq(t,"_Float16"))n=id=16;
+  else if(eq(t,"__bf16")){n=16;id=FE_FLOAT_BF16;}
   else if(eq(t,"_Float32"))n=id=32;
   else if(eq(t,"_Float64"))n=id=64;
   else if(eq(t,"_Float128")||eq(t,"__float128"))n=id=128;
@@ -964,7 +969,7 @@ static Type *typespec(Parser *p,unsigned *storage,FeAttrs **decl_attrs_out,bool 
       if(seen)break;
       unsigned id;unsigned width=ext_float(t,&id);Var *existing=p_lookup(p,t.text);
       /* On GCC x86 the next wider _Float64x format is IEEE binary128
-         when long double is binary64. Native binary128 remains unsupported. */
+         when long double is binary64. */
       if(id==65&&p->options&&p->options->long_double_64)width=128;
       special=existing&&existing->kind==V_TYPEDEF?existing->type:fe_basic(TY_FLOAT,width);
       if(!existing){
@@ -1335,13 +1340,14 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
       FeAttrs *at=a->diagnostics;
       bool function_noipa=appertains&&appertains->k==TY_FN&&at->noipa_at.path;
       if(at->cleanup.text||at->section||at->used||at->retain||at->weak||
-         at->returns_twice||at->visibility||function_noipa){
+         at->returns_twice||at->visibility||at->ctor_priority||at->dtor_priority||function_noipa){
         FeAttrs link={.loc=at->loc,.cleanup=at->cleanup,.section=at->section,
                       .used=at->used,.retain=at->retain,.weak=at->weak,.returns_twice=at->returns_twice,
-                      .visibility=at->visibility,.noipa_at=function_noipa?at->noipa_at:(SrcLoc){0}};
+                      .visibility=at->visibility,.noipa_at=function_noipa?at->noipa_at:(SrcLoc){0},
+                      .ctor_priority=at->ctor_priority,.dtor_priority=at->dtor_priority};
         if(function_noipa)at->noipa_at=(SrcLoc){0};
         at->section=NULL;at->used=at->retain=at->weak=at->returns_twice=false;
-        at->visibility=FE_VIS_NONE;at->cleanup=(Tok){0};
+        at->visibility=FE_VIS_NONE;at->cleanup=(Tok){0};at->ctor_priority=at->dtor_priority=0;
         fe_attr_merge(&previous,&link);
       }
     }

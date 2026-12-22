@@ -351,6 +351,20 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_static_const_init COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/static-const-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_array_append COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/array_append.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    add_test(NAME air_c23_native_binary128 COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/binary128-native/check.sh"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_native_binary128 PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_gnu_hosted_builtins COMMAND sh
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-hosted-builtins/check.sh"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_gnu_hosted_builtins PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_native_gnu_startup COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-startup.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     add_test(NAME air_c23_native_long_double64 COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/long-double64-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")

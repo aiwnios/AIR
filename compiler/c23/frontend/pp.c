@@ -6,6 +6,7 @@
 #include "overflow_builtin.h"
 #include "memory_builtin.h"
 #include "string_builtin.h"
+#include "math_builtin.h"
 #include "atomic_builtin.h"
 #include "x64_builtin.h"
 #include <ctype.h>
@@ -829,8 +830,8 @@ static unsigned feature(PP *p, Tok op, Seq a) {
     if(bmi)return (p->x64_isa&(air_x64_bmi_operation(bmi)<=AIR_BMI_BEXTR?FE_X64_BMI:FE_X64_BMI2))!=0;
     if(fe_x64_counter(t.text)||fe_x64_rotate(t.text)||fe_x64_flags(t.text)||fe_x64_carry(t.text))return 1;
     if (fe_bit_intrinsic(t.text, NULL, NULL) || fe_overflow_builtin(t.text) ||
-        fe_memory_builtin(t.text) || fe_string_builtin(t.text) || fe_gnu_atomic_fetch(t.text,NULL) ||
-        fe_sync_builtin(t.text))
+        fe_memory_builtin(t.text) || fe_string_builtin(t.text) || fe_math_builtin(t.text,NULL) || fe_gnu_atomic_fetch(t.text,NULL) ||
+        fe_sync_builtin(t.text) || fe_sized_atomic(t.text).width)
       return 1;
     const char *names[] = {"__builtin_offsetof",
                            "__builtin_types_compatible_p",
@@ -856,7 +857,10 @@ static unsigned feature(PP *p, Tok op, Seq a) {
                            "__atomic_always_lock_free", "__atomic_is_lock_free",
                            "__atomic_test_and_set", "__atomic_clear",
                            "__atomic_thread_fence", "__atomic_signal_fence",
-                           "__builtin_inff", "__builtin_nanf", "__builtin_isnan", "__builtin_isfinite", "__builtin_signbit",
+                           "__builtin_inff", "__builtin_nanf", "__builtin_huge_val", "__builtin_huge_valf", "__builtin_huge_vall", "__builtin_isnan", "__builtin_isfinite", "__builtin_signbit", "__builtin_fabsf", "__builtin_fabs", "__builtin_fabsl",
+                           "__builtin_isinf", "__builtin_isinf_sign", "__builtin_fpclassify",
+                           "__builtin_abs", "__builtin_labs", "__builtin_llabs", "__builtin_assume_aligned",
+                           "__builtin_memchr", "__builtin_memrchr", "__builtin_rawmemchr",
                            "__builtin_crealf", "__builtin_creal", "__builtin_creall",
                            "__builtin_cimagf", "__builtin_cimag", "__builtin_cimagl",
                            "__builtin_unreachable",
@@ -868,7 +872,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
         return 1;
   }
   if (fe_eq(op, "__has_attribute") || (gnu && cattribute)) {
-    return named(t,"cleanup") || named(t,"deprecated") || named(t, "packed") || named(t, "aligned") || named(t, "mode") || named(t,"section") || named(t,"used") || named(t,"retain") || named(t,"weak") || named(t,"alias") || named(t,"uninitialized") || named(t,"gnu_inline") || named(t,"visibility") || named(t,"noipa") || named(t,"unused");
+    return named(t,"cleanup") || named(t,"deprecated") || named(t, "packed") || named(t, "aligned") || named(t, "mode") || named(t,"section") || named(t,"used") || named(t,"retain") || named(t,"weak") || named(t,"alias") || named(t,"uninitialized") || named(t,"gnu_inline") || named(t,"visibility") || named(t,"noipa") || named(t,"unused") || named(t,"constructor") || named(t,"destructor");
   }
   if (cattribute) {
     /* Recognition for argument/placement diagnostics does not by itself

@@ -4,8 +4,10 @@
 #include "../posit_runtime.h"
 #include "air/posit_math.h"
 #include "air/expr.h"
+#include "float_shape.h"
 #include <ctype.h>
 #include <float.h>
+#include <fenv.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -16,6 +18,18 @@
 typedef unsigned __int128 FoldWord;
 typedef __int128 FoldSigned;
 static FoldWord const_value(Parser *,Expr *);
+#if defined(__x86_64__) && defined(__GLIBC__)
+#define FE_HOST_QUAD 1
+typedef __float128 FeQuad;
+extern FeQuad strtof128(const char *,char **);
+#else
+#define FE_HOST_QUAD 0
+#endif
+static bool isquad(const Expr *e){return e->type->kind==TY_FLOAT&&e->type->bits==128;}
+#if FE_HOST_QUAD
+static FeQuad quad_value(Parser *,Expr *);
+#include "expr_short_float.inc"
+#endif
 static FoldWord truncate_to(FoldWord,Type *);
 static Expr *zero(Type *,SrcLoc);
 static Expr *initializer(Parser *,Type *,bool,bool,bool,bool);
@@ -362,13 +376,21 @@ static Expr *number(Parser *p,Tok t){
             else fe_error(t.loc,"invalid posit suffix in '%s'",t.text);
         }else if(*after=='f'||*after=='F'){
             bits=32;++after;
-            if(!strncmp(after,"32",2)){
+            if(!strncmp(after,"16",2)){after+=2;family=bits=16;}
+            else if(!strncmp(after,"128",3)){after+=3;family=bits=128;}
+            else if(!strncmp(after,"32",2)){
                 after+=2;family=32;
                 if(*after=='x'||*after=='X'){++after;family=33;bits=64;}
             }else if(!strncmp(after,"64",2)){
                 after+=2;family=64;bits=64;
                 if(*after=='x'||*after=='X'){++after;family=65;bits=80;}
             }
+        }else if((*after=='b'||*after=='B')&&(after[1]=='f'||after[1]=='F')&&!strncmp(after+2,"16",2)){
+            if(!gnu&&!p->extension_expression)fe_error(t.loc,"bf16 floating suffix requires GNU mode");
+            after+=4;bits=16;family=FE_FLOAT_BF16;
+        }else if(*after=='q'||*after=='Q'){
+            if(!gnu&&!p->extension_expression)fe_error(t.loc,"Q floating suffix requires GNU mode");
+            ++after;family=bits=128;
         }else if(*after=='l'||*after=='L'){long_suffix=true;++after;}
         if(!imaginary&&imaginary_suffix(*after)){imaginary=true;++after;}
         if(*after)fe_error(t.loc,"invalid floating suffix in '%s'",t.text);
@@ -378,7 +400,7 @@ static Expr *number(Parser *p,Tok t){
         for(;s<end_number;++s)if(*s!='\'')clean[n++]=*s;
         clean[n]=0;
         if(family==65&&p->options&&p->options->long_double_64)
-            fe_error(t.loc,"binary128 _Float64x literals are unsupported with -mlong-double-64");
+            bits=128;
         if(posit_bits){
             uint64_t word=0;
             bool exact;
@@ -398,9 +420,25 @@ static Expr *number(Parser *p,Tok t){
         component->float_family=family;bits=component->bits;
         /* Convert directly to the chosen precision instead of double rounding
            a decimal token through the host's extended value representation. */
-        long double v=bits==32?(long double)strtof(clean,NULL):
-                      bits==64?(long double)strtod(clean,NULL):strtold(clean,NULL);
-        Expr *e=mk(X_FLOAT,component,t.loc,NULL,NULL);expr_set_real(e,v);
+        Expr *e=mk(X_FLOAT,component,t.loc,NULL,NULL);
+        if(bits==16){
+#if FE_HOST_QUAD
+            e->integer=short_literal(clean,family==FE_FLOAT_BF16,t.loc);
+#else
+            fe_error(t.loc,"16-bit floating literals need a native binary128 conversion on this host");
+#endif
+        }else if(bits==128){
+#if FE_HOST_QUAD
+            FeQuad q=strtof128(clean,NULL);
+            memcpy(&e->integer,&q,8);memcpy(&e->real_hi,(const char *)&q+8,8);
+#else
+            fe_error(t.loc,"binary128 literals need a native binary128 conversion on this host");
+#endif
+        }else{
+            long double v=bits==32?(long double)strtof(clean,NULL):
+                          bits==64?(long double)strtod(clean,NULL):strtold(clean,NULL);
+            expr_set_real(e,v);
+        }
         if(!imaginary)return e;
         Expr *zero=mk(X_FLOAT,component,t.loc,NULL,NULL);
         return mk(X_COMPLEX_VALUE,fe_complex(component),t.loc,zero,e);
@@ -838,16 +876,18 @@ static void gnu_validate_atomic_orders(Expr **args,unsigned first_order,
     }
 }
 static Expr *library_designator(Tok,const char *,Type *,Type *const *,size_t,bool);
-static Expr *gnu_atomic_wide_call(Tok op,const char *name,Type *result,
+static Expr *gnu_atomic_wide_call(Tok op,const char *name,bool sized,Type *result,
                                   Expr **args,unsigned n,bool cmp){
     /* GCC's size-suffixed libatomic ABI passes the 128-bit value directly.
        As for the generic ABI, the runtime compare is strong and takes no
        weak parameter. Its source argument still must be evaluated once. */
-    size_t len=strlen(name);
-    char *symbol=fe_alloc(len+13);
-    memcpy(symbol,"__atomic_",9);
-    memcpy(symbol+9,name,len);
-    memcpy(symbol+9+len,"_16",4);
+    const char *symbol=op.text;
+    if(!sized){
+        size_t len=strlen(name);
+        char *buf=fe_alloc(len+13);
+        memcpy(buf,"__atomic_",9);memcpy(buf+9,name,len);
+        memcpy(buf+9+len,"_16",4);symbol=buf;
+    }
     Type *v=fe_basic(TY_VOID,0),*pt=fe_ptr(v),*types[6]={0};
     Expr *list=NULL,**tail=&list;
     unsigned count=0;
@@ -885,7 +925,21 @@ static bool gnu_cas_address_word(const Type *pointer,const Type *value){
            value->size==pointer->size&&value->bits==8*pointer->size;
 }
 
-static Expr *atomic_builtin(Parser *p,Tok op,const char *name,AtomicBuiltinFlavor flavor){
+/* __atomic_load_4((const volatile void *)p, order) accesses four
+   bytes regardless of the C type of p. Restore the width and qualifiers
+   for the shared native/libatomic lowering; do not evaluate the address
+   again or silently reinterpret a named-address-space pointer as flat. */
+static Expr *gnu_sized_atomic_pointer(Expr *e,unsigned width,bool write){
+    Type *obj=ptr(e->type)?e->type->base:NULL;
+    if(!obj||obj->kind==TY_FN||obj->address_space)
+        fe_error(e->loc,"sized atomic requires a generic object pointer");
+    if(write&&obj->is_const)fe_error(e->loc,"sized atomic destination is read-only");
+    Type *word=fe_integer(width*8,true,width==1?1:width==2?2:width==4?3:width==8?4:6);
+    word->is_const=obj->is_const;word->is_volatile=obj->is_volatile;
+    return p_convert(e,fe_ptr(word));
+}
+
+static Expr *atomic_builtin(Parser *p,Tok op,const char *name,AtomicBuiltinFlavor flavor,unsigned width){
     if(!strcmp(name,"is_lock_free")){
         p_expect(p,"(");Expr *arg=p_value(p_assignment(p));p_expect(p,")");
         if(!ptr(arg->type)||!arg->type->base->is_atomic)
@@ -908,6 +962,10 @@ static Expr *atomic_builtin(Parser *p,Tok op,const char *name,AtomicBuiltinFlavo
     Type *r=fe_basic(TY_VOID,0);
     bool wide_runtime=false;
     if(!fence){
+        if(width){
+            args[0]=gnu_sized_atomic_pointer(args[0],width,!load);
+            if(cmp)args[1]=gnu_sized_atomic_pointer(args[1],width,true);
+        }
         Type *pt=args[0]->type;
         if(!ptr(pt)||(flavor==ATOMIC_C&&!pt->base->is_atomic))
             fe_error(op.loc,gnu_n?"atomic operation requires an object pointer":"operation requires pointer to atomic object");
@@ -958,23 +1016,24 @@ static Expr *atomic_builtin(Parser *p,Tok op,const char *name,AtomicBuiltinFlavo
         args[i]=p_convert(args[i],sint());
     }
     if(gnu_n)gnu_validate_atomic_orders(args,first_order,orders,load,store,cmp);
-    if(wide_runtime)return gnu_atomic_wide_call(op,gnu_n?name:op.text+9,r,args,n,cmp);
+    if(wide_runtime)return gnu_atomic_wide_call(op,gnu_n?name:op.text+9,width!=0,r,args,n,cmp);
     for(unsigned i=1;i<n;i++)args[i-1]->next=args[i];
     Expr *e=mk(X_ATOMIC,r,op.loc,args[0],NULL);e->int_bytes=name;
     e->integer=(gnu_fetch?FE_ATOMIC_GNU_FETCH:0)|(flavor==ATOMIC_GNU_FETCH_NEW?FE_ATOMIC_FETCH_NEW:0);
     return e;
 }
-static Expr *gnu_sync_builtin(Parser *p,Tok op,const FeSyncBuiltin *builtin){
+static Expr *gnu_sync_builtin(Parser *p,Tok op,const FeSyncBuiltin *builtin,unsigned width){
     p_expect(p,"(");Expr *args[3]={0};
     for(unsigned i=0;i<builtin->operands;++i){if(i)p_expect(p,",");args[i]=p_value(p_assignment(p));}
     /* GCC accepts a historical optional list of protected variables but
        ignores it without evaluation. __sync_synchronize takes no operands. */
-    if(builtin->operands)while(p_accept(p,","))(void)p_assignment(p);
+    if(!width&&builtin->operands)while(p_accept(p,","))(void)p_assignment(p);
     p_expect(p,")");
     FeSyncKind kind=builtin->kind;
     Type *r=fe_basic(TY_VOID,0);
     uint64_t flags=0;
     if(kind!=FE_SYNC_FENCE){
+        if(width)args[0]=gnu_sized_atomic_pointer(args[0],width,true);
         Type *object=ptr(args[0]->type)?args[0]->type->base:NULL;
         if(!object||object->is_const||object->incomplete||
            (!fe_is_integer(object)&&!ptr(object))||fe_is_bool(object)||
@@ -1140,6 +1199,36 @@ static bool constant_signbit(Expr *e){
     memcpy(&exponent,(const unsigned char *)&value+8,sizeof exponent);
     return (exponent&0x8000)!=0;
 }
+static unsigned constant_fpclass(Expr *e,FeFloatShape shape){
+    unsigned width=e->type->bits;uint64_t lo=0,hi=0;uint16_t exp=0;
+    if(width==16)lo=p_short_word(NULL,e,e->type->float_family==FE_FLOAT_BF16);
+    else if(width==128)p_quad_words(NULL,e,&lo,&hi);
+    else if(p_raw_real(e,&lo,&exp))hi=exp;
+    else {
+        Expr tmp={.type=e->type,.loc=e->loc};
+        expr_set_real(&tmp,p_const_real(NULL,e));lo=tmp.integer;hi=tmp.real_exponent;
+    }
+    uint64_t word=shape.offset?hi:lo,ex=word&shape.exponent;
+    bool frac=(word&shape.fraction)||(lo&shape.low_fraction);
+    if(ex==shape.exponent)return frac?FE_FPNAN:FE_FPINF;
+    if(ex)return FE_FPNORMAL;
+    return frac?FE_FPSUBNORMAL:FE_FPZERO;
+}
+static Expr *fpclassify_builtin(Parser *p,Tok t){
+    p_expect(p,"(");int32_t *table=fe_alloc(FE_FPCOUNT*sizeof *table);
+    for(unsigned j=0;j<FE_FPCOUNT;j++){
+        Expr *v=p_value(p_assignment(p));
+        if(!fe_is_integer(v->type)||!p_is_ice(v))
+            fe_error(v->loc,"__builtin_fpclassify category must be an integer constant expression");
+        table[j]=(int32_t)p_const(p,v);p_expect(p,",");
+    }
+    Expr *a=p_value(p_assignment(p));p_expect(p,")");
+    FeFloatShape shape=fe_float_shape(a->type);
+    if(a->type->kind!=TY_FLOAT||!shape.word_bits)
+        fe_error(a->loc,"__builtin_fpclassify requires a supported real floating argument");
+    if(constexpr_arithmetic(a))return integer(t.loc,sint(),table[constant_fpclass(a,shape)]);
+    Expr *e=mk(X_FPCLASSIFY,sint(),t.loc,a,NULL);e->fpclasses=table;return e;
+}
 static bool float_builtin_name(Tok t,const char *name,unsigned *bits){
     size_t n=strlen(name);
     if(strncmp(t.text,name,n))return false;
@@ -1224,6 +1313,7 @@ static Expr *source_builtin(Parser *p,Tok t){
 #include "expr_has_attribute.inc"
 
 #include "string_builtin.h"
+#include "math_builtin.h"
 
 /* An explicit library builtin designates the ABI symbol without inserting
  * a declaration in C scope. Normal postfix calls handle argument checks,
@@ -1325,6 +1415,51 @@ static Expr *builtin(Parser *p,Tok t){
     if(fe_eq(t,"__builtin_ia32_pcmpeqw128"))return vector_builtin(p,t,X_VECTOR_CMP);
     if(fe_eq(t,"__builtin_ia32_psrldqi128"))return vector_builtin(p,t,X_VECTOR_SHR_BYTES);
     if(fe_eq(t,"__builtin_has_attribute"))return has_attribute_builtin(p,t);
+    unsigned math_width=0,math_arity=fe_math_builtin(t.text,&math_width);
+    if(math_arity){
+        /* long double hosted calls use the native libc ABI; a forced
+           binary64 long double can use the equivalent double symbol. */
+        const char *symbol=t.text+10;
+        Type *f=math_width==80?fe_long_double(p->options):fe_basic(TY_FLOAT,math_width);
+        if(math_width==80&&f->bits==64)symbol=fe_copy(symbol,strlen(symbol)-1);
+        Type *args[]={f,f};return library_designator(t,symbol,f,args,math_arity,false);
+    }
+    if(fe_eq(t,"__builtin_memchr")||fe_eq(t,"__builtin_memrchr")||
+       fe_eq(t,"__builtin_rawmemchr")){
+        Type *v=fe_basic(TY_VOID,0),*cv=fe_basic(TY_VOID,0);cv->is_const=true;
+        Type *args[]={fe_ptr(cv),sint(),usize()};
+        return library_designator(t,t.text+10,fe_ptr(v),args,
+                                  fe_eq(t,"__builtin_rawmemchr")?2:3,false);
+    }
+    if(fe_eq(t,"__builtin_assume_aligned")){
+        Type *v=fe_basic(TY_VOID,0),*cv=fe_basic(TY_VOID,0);cv->is_const=true;
+        p_expect(p,"(");Expr *ptr_arg=assign_in(p,p_assignment(p),fe_ptr(cv));
+        p_expect(p,",");Expr *alignment=assign_in(p,p_assignment(p),usize());
+        Expr *effects=alignment;
+        if(p_accept(p,",")){
+            Expr *offset=p_value(p_assignment(p));
+            /* GCC's optional vararg accepts any scalar, but only an
+               integer can describe a meaningful byte offset. */
+            if(!fe_is_integer(offset->type))
+                fe_error(offset->loc,"__builtin_assume_aligned offset must be integer");
+            effects=mk(X_COMMA,offset->type,t.loc,alignment,offset);
+        }
+        p_expect(p,")");Type *result=fe_ptr(v);
+        /* A valid hint returns its original pointer. Do not retain unsafe
+           alignment assumptions; evaluating arguments remains mandatory.
+           Arguments have no fixed relative evaluation order in C. */
+        return mk(X_COMMA,result,t.loc,effects,p_convert(ptr_arg,result));
+    }
+    if(fe_eq(t,"__builtin_abs")||fe_eq(t,"__builtin_labs")||fe_eq(t,"__builtin_llabs")){
+        Type *type=fe_eq(t,"__builtin_abs")?sint():fe_eq(t,"__builtin_labs")?sword():fe_integer(64,false,5);
+        p_expect(p,"(");Expr *a=assign_in(p,p_assignment(p),type);p_expect(p,")");
+        if(p_is_ice(a)){
+            FoldWord v=const_value(NULL,a),min=(FoldWord)1<<(type->bits-1);
+            FoldSigned n=(FoldSigned)v;
+            if(n!=-(FoldSigned)min)return integer(t.loc,type,(uint64_t)(n<0?-n:n));
+        }
+        return mk(X_ABS,type,t.loc,a,NULL);
+    }
     if(fe_eq(t,"__builtin_printf")){
         Type *ch=fe_char(p->options&&p->options->plain_char_unsigned);
         ch->is_const=true;
@@ -1447,6 +1582,42 @@ static Expr *builtin(Parser *p,Tok t){
     if(fe_eq(t,"__builtin_ia32_pause")){
         p_expect(p,"(");p_expect(p,")");
         return mk(X_X64_PAUSE,fe_basic(TY_VOID,0),t.loc,NULL,NULL);
+    }
+    if(fe_eq(t,"__builtin_fpclassify"))return fpclassify_builtin(p,t);
+    unsigned fabs_width=0;
+    if(float_builtin_name(t,"__builtin_fabs",&fabs_width)){
+        Type *f=fabs_width==80?fe_long_double(p->options):fe_basic(TY_FLOAT,fabs_width);
+        p_expect(p,"(");Expr *a=assign_in(p,p_assignment(p),f);p_expect(p,")");
+        if(constexpr_arithmetic(a)){
+            Expr *r=mk(X_FLOAT,f,t.loc,NULL,NULL);
+            uint64_t bits;uint16_t exp;
+            if(p_raw_real(a,&bits,&exp)){r->integer=bits;r->real_exponent=exp;r->real_raw=true;}
+            else expr_set_real(r,p_const_real(NULL,a));
+            if(f->bits==80)r->real_exponent&=0x7fff;
+            else r->integer&=(UINT64_C(1)<<(f->bits-1))-1;
+            return r;
+        }
+        return mk(X_FABS,f,t.loc,a,NULL);
+    }
+    if(fe_eq(t,"__builtin_isinf")||fe_eq(t,"__builtin_isinf_sign")){
+        p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
+        if(a->type->kind!=TY_FLOAT)fe_error(t.loc,"infinity test requires a real floating argument");
+        unsigned width=a->type->bits;
+        if(width!=32&&width!=64&&width!=80)
+            fe_error(t.loc,"unsupported floating format for infinity test");
+        uint64_t bits;uint16_t exp;
+        if(p_raw_real(a,&bits,&exp)){
+            bool neg=width==80?(exp>>15)!=0:(bits>>(width-1))!=0;
+            uint64_t mag=width==80?bits:bits&((UINT64_C(1)<<(width-1))-1);
+            bool inf=width==80?((exp&0x7fff)==0x7fff&&mag==(UINT64_C(1)<<63)):
+                     mag==(width==32?UINT32_C(0x7f800000):UINT64_C(0x7ff0000000000000));
+            return integer(t.loc,sint(),inf?(neg?UINT64_MAX:1):0);
+        }
+        if(constexpr_arithmetic(a)){
+            long double x=p_const_real(NULL,a);
+            return integer(t.loc,sint(),isinf(x)?(signbit(x)?UINT64_MAX:1):0);
+        }
+        return mk(X_ISINF,sint(),t.loc,a,NULL);
     }
     if(fe_eq(t,"__builtin_signbit")){
         p_expect(p,"(");Expr *a=p_value(p_assignment(p));p_expect(p,")");
@@ -1585,36 +1756,41 @@ static Expr *builtin(Parser *p,Tok t){
         return mk(X_ABORT,fe_basic(TY_VOID,0),t.loc,NULL,NULL);
     }
     if(fe_eq(t,"__builtin_unreachable")||fe_eq(t,"__builtin_trap")){p_expect(p,"(");p_expect(p,")");return mk(X_UNREACHABLE,fe_basic(TY_VOID,0),t.loc,NULL,NULL);}
-    if(!strncmp(t.text,"__air_atomic_",13))return atomic_builtin(p,t,t.text+13,ATOMIC_C);
+    if(!strncmp(t.text,"__air_atomic_",13))return atomic_builtin(p,t,t.text+13,ATOMIC_C,0);
     if(fe_eq(t,"__atomic_always_lock_free")||fe_eq(t,"__atomic_is_lock_free"))
         return gnu_atomic_lock_free(p,t);
     if(fe_eq(t,"__atomic_test_and_set")||fe_eq(t,"__atomic_clear"))
         return gnu_atomic_flag(p,t,fe_eq(t,"__atomic_clear"));
     if(fe_eq(t,"__atomic_thread_fence")||fe_eq(t,"__atomic_signal_fence"))
-        return atomic_builtin(p,t,t.text+9,ATOMIC_GNU_N);
+        return atomic_builtin(p,t,t.text+9,ATOMIC_GNU_N,0);
     if(fe_eq(t,"__atomic_load")||fe_eq(t,"__atomic_store")||fe_eq(t,"__atomic_exchange")||
        fe_eq(t,"__atomic_compare_exchange"))return gnu_atomic_generic(p,t);
+    FeSizedAtomic sized=fe_sized_atomic(t.text);
+    if(sized.sync)return gnu_sync_builtin(p,t,sized.sync,sized.width);
+    if(sized.width)return atomic_builtin(p,t,sized.op,!sized.fetch?ATOMIC_GNU_N:
+        sized.return_new?ATOMIC_GNU_FETCH_NEW:ATOMIC_GNU_FETCH,sized.width);
     const FeSyncBuiltin *sync=fe_sync_builtin(t.text);
-    if(sync)return gnu_sync_builtin(p,t,sync);
+    if(sync)return gnu_sync_builtin(p,t,sync,0);
     if(!strncmp(t.text,"__atomic_",9)){
         bool return_new=false;
         const char *fetch=fe_gnu_atomic_fetch(t.text,&return_new);
-        if(fetch)return atomic_builtin(p,t,fetch,return_new?ATOMIC_GNU_FETCH_NEW:ATOMIC_GNU_FETCH);
+        if(fetch)return atomic_builtin(p,t,fetch,return_new?ATOMIC_GNU_FETCH_NEW:ATOMIC_GNU_FETCH,0);
     }
-    if(fe_eq(t,"__atomic_load_n"))return atomic_builtin(p,t,"load",ATOMIC_GNU_N);
-    if(fe_eq(t,"__atomic_store_n"))return atomic_builtin(p,t,"store",ATOMIC_GNU_N);
-    if(fe_eq(t,"__atomic_exchange_n"))return atomic_builtin(p,t,"exchange",ATOMIC_GNU_N);
-    if(fe_eq(t,"__atomic_compare_exchange_n"))return atomic_builtin(p,t,"compare_exchange",ATOMIC_GNU_N);
+    if(fe_eq(t,"__atomic_load_n"))return atomic_builtin(p,t,"load",ATOMIC_GNU_N,0);
+    if(fe_eq(t,"__atomic_store_n"))return atomic_builtin(p,t,"store",ATOMIC_GNU_N,0);
+    if(fe_eq(t,"__atomic_exchange_n"))return atomic_builtin(p,t,"exchange",ATOMIC_GNU_N,0);
+    if(fe_eq(t,"__atomic_compare_exchange_n"))return atomic_builtin(p,t,"compare_exchange",ATOMIC_GNU_N,0);
     if(fe_eq(t,"_Generic"))return generic(p,t);
     if(fe_eq(t,"__builtin_air_va_kind")){
         p_expect(p,"(");Type *ty=p_typename(p);p_expect(p,")");
         if(ptr(ty)||ty->kind==TY_NULLPTR||(fe_is_integer(ty)&&ty->bits<=64))return integer(t.loc,sint(),0);
-        if(ty->kind==TY_FLOAT)return integer(t.loc,sint(),ty->bits>64?2:1);
+        if(ty->kind==TY_FLOAT)return integer(t.loc,sint(),ty->bits==80?2:1);
         if(fe_is_integer(ty)&&ty->bits<=128)return integer(t.loc,sint(),4u+(1u|(1u<<2)));
         if(aggregate(ty)){
             CirType ct=cir_type(ty);
             if(!ct.size)return integer(t.loc,sint(),3);
             if(ct.flags&CIR_BY_MEMORY)return integer(t.loc,sint(),2);
+            if(ct.abi==CIR_ABI_SSE128)return integer(t.loc,sint(),1);
             if(ct.abi)return integer(t.loc,sint(),4u+ct.abi);
         }
         fe_error(t.loc,"unsupported va_arg classification for this ABI");
@@ -2932,7 +3108,7 @@ static void convert_raw_real(unsigned src,unsigned dst,uint64_t *bits,uint16_t *
     if(dst!=80&&negative)*bits|=UINT64_C(1)<<(dst-1);
 }
 bool p_raw_real(Expr *e,uint64_t *bits,uint16_t *exp){
-    if(!e||e->type->kind!=TY_FLOAT)return false;
+    if(!e||e->type->kind!=TY_FLOAT||isquad(e))return false;
     if(e->kind==X_FLOAT&&e->real_raw){*bits=e->integer;*exp=e->real_exponent;return true;}
     if(e->kind==X_NEG&&p_raw_real(e->a,bits,exp)){
         if(e->type->bits==80)*exp^=0x8000;
@@ -2955,7 +3131,77 @@ static bool raw_signals(Expr *e){
     uint64_t quiet=UINT64_C(1)<<(fraction-1);
     return !(bits&quiet)&&(bits&(quiet-1));
 }
+#if FE_HOST_QUAD
+static FeQuad quad_value(Parser *p,Expr *e){
+    if(e->type->kind!=TY_FLOAT){
+        FoldWord v=const_value(p,e);
+        return (e->type->uns||e->type->kind==TY_PTR)?(FeQuad)v:(FeQuad)(FoldSigned)v;
+    }
+    if(!isquad(e)&&e->type->bits!=16)return (FeQuad)p_const_real(p,e);
+    if(e->type->bits==16){
+        bool bf=e->type->float_family==FE_FLOAT_BF16;
+        if(e->kind==X_FLOAT)return short_value((uint16_t)e->integer,bf);
+        if(e->kind==X_CAST&&fe_is_integer(e->a->type))
+            return short_from_integer(const_value(p,e->a),e->a->type->uns,bf);
+        FeQuad v;
+        switch(e->kind){
+        case X_CAST:case X_INIT_LIST:v=quad_value(p,e->a);break;
+        case X_NEG:v=-quad_value(p,e->a);break;
+        case X_ADD:v=quad_value(p,e->a)+quad_value(p,e->b);break;
+        case X_SUB:v=quad_value(p,e->a)-quad_value(p,e->b);break;
+        case X_MUL:v=quad_value(p,e->a)*quad_value(p,e->b);break;
+        case X_DIV:v=quad_value(p,e->a)/quad_value(p,e->b);break;
+        case X_COND:v=quad_value(p,p_const_truth(p,e->a)?e->b:e->c);break;
+        case X_VAR:case X_FIELD:case X_INDEX:{
+            Expr *src=constant_object(e);if(!src||src==e)fe_nonconstant(e->loc,"expected 16-bit floating constant");
+            v=quad_value(p,src);break;
+        }
+        default:fe_nonconstant(e->loc,"expected 16-bit arithmetic constant");
+        }
+        return short_value(short_bits(v,bf),bf);
+    }
+    switch(e->kind){
+    case X_FLOAT:{FeQuad q;memcpy(&q,&e->integer,8);memcpy((char *)&q+8,&e->real_hi,8);return q;}
+    case X_CAST:return quad_value(p,e->a);
+    case X_NEG:return -quad_value(p,e->a);
+    case X_ADD:return quad_value(p,e->a)+quad_value(p,e->b);
+    case X_SUB:return quad_value(p,e->a)-quad_value(p,e->b);
+    case X_MUL:return quad_value(p,e->a)*quad_value(p,e->b);
+    case X_DIV:return quad_value(p,e->a)/quad_value(p,e->b);
+    case X_INIT_LIST:return quad_value(p,e->a);
+    case X_COND:return quad_value(p,p_const_truth(p,e->a)?e->b:e->c);
+    case X_VAR:case X_FIELD:case X_INDEX:{
+        Expr *v=constant_object(e);if(v&&v!=e)return quad_value(p,v);break;
+    }
+    default:break;
+    }
+    fe_nonconstant(e->loc,"expected binary128 arithmetic constant expression");
+}
+#endif
+void p_quad_words(Parser *p,Expr *e,uint64_t *lo,uint64_t *hi){
+#if FE_HOST_QUAD
+    FeQuad q=quad_value(p,e);memcpy(lo,&q,8);memcpy(hi,(const char *)&q+8,8);
+#else
+    (void)p;(void)lo;(void)hi;fe_error(e->loc,"binary128 constant folding is unavailable on this host");
+#endif
+}
+uint16_t p_short_word(Parser *p,Expr *e,bool bf){
+#if FE_HOST_QUAD
+    return short_bits(quad_value(p,e),bf);
+#else
+    (void)p;(void)bf;fe_error(e->loc,"16-bit host constant folding unavailable");
+#endif
+}
 long double p_const_real(Parser *p,Expr *e){
+#if FE_HOST_QUAD
+    if(isquad(e)||(e->type->kind==TY_FLOAT&&e->type->bits==16))return (long double)quad_value(p,e);
+    if(e->kind==X_CAST&&isquad(e->a)&&e->type->kind==TY_FLOAT){
+        FeQuad v=quad_value(p,e->a);
+        return e->type->bits==32?(long double)(float)v:e->type->bits==64?(long double)(double)v:(long double)v;
+    }
+#else
+    if(isquad(e))fe_error(e->loc,"binary128 constant folding is unavailable on this host");
+#endif
     long double x=0;
     if(e->type->kind!=TY_FLOAT){FoldWord u=const_value(p,e);
         return (e->type->uns||e->type->kind==TY_PTR)?(long double)u:(long double)(FoldSigned)u;}
@@ -3080,11 +3326,24 @@ static FoldWord fold_integer(Parser *p,Expr *e,const StaticIntRead *read){
     case X_CAST:
         if(e->a->type->kind==TY_COMPLEX&&fe_is_bool(e->type))return p_const_truth(p,e->a);
         if(e->a->type->kind==TY_FLOAT&&fe_is_integer(e->type)){
-        long double f=p_const_real(p,e->a);if(fe_is_bool(e->type))return f!=0;
+        #if FE_HOST_QUAD
+        FeQuad f=quad_value(p,e->a);
+#else
+        long double f=p_const_real(p,e->a);
+#endif
+        if(fe_is_bool(e->type))return f!=0;
         unsigned n=e->type->bits;bool unsigned_type=e->type->uns;
+        #if FE_HOST_QUAD
+        FeQuad limit=(FeQuad)((FoldWord)1<<(n-1));
+#else
         long double limit=(long double)((FoldWord)1<<(n-1));
+#endif
         if(unsigned_type)limit*=2;
+        #if FE_HOST_QUAD
+        FeQuad min=unsigned_type?0:-limit, lower=min-1;
+#else
         long double min=unsigned_type?0:-limit, lower=min-1;
+#endif
         /* Truncation permits -0.5 -> unsigned zero and, say, -256.5 ->
            signed _BitInt(9). For wide targets min-1 can round to min in
            host extended precision, in which case min itself stays valid. */
@@ -3107,7 +3366,11 @@ static FoldWord fold_integer(Parser *p,Expr *e,const StaticIntRead *read){
     }
     if(!e->a||!e->b||e->kind<X_ADD||e->kind>X_NE)fe_nonconstant(e->loc,"expected integer constant expression");
     if(e->a->type->kind==TY_FLOAT && e->kind>=X_LT && e->kind<=X_NE){
+        #if FE_HOST_QUAD
+        FeQuad l=quad_value(p,e->a),r=quad_value(p,e->b);
+#else
         long double l=p_const_real(p,e->a),r=p_const_real(p,e->b);
+#endif
         switch(e->kind){case X_LT:return l<r;case X_GT:return l>r;case X_LE:return l<=r;case X_GE:return l>=r;case X_EQ:return l==r;default:return l!=r;}
     }
     if(!p&&(e->kind==X_EQ||e->kind==X_NE)){
@@ -3130,7 +3393,11 @@ static bool const_complex_truth(Parser *p,Expr *e){
     case X_COMPLEX_VALUE:{
         /* Both components must be arithmetic constant expressions even
            if the first is already nonzero. */
+        #if FE_HOST_QUAD
+        FeQuad real=quad_value(p,e->a),imag=quad_value(p,e->b);
+#else
         long double real=p_const_real(p,e->a),imag=p_const_real(p,e->b);
+#endif
         return real!=0||imag!=0;
     }
     case X_COND:
@@ -3151,6 +3418,9 @@ static bool const_complex_truth(Parser *p,Expr *e){
 bool p_const_truth(Parser *p,Expr *e){
     bool truth;
     if(e->type->kind==TY_COMPLEX)return const_complex_truth(p,e);
+#if FE_HOST_QUAD
+    if(isquad(e))return quad_value(p,e)!=0;
+#endif
     if(!p&&fe_static_address_truth(e,&truth))return truth;
     return e->type->kind==TY_FLOAT?p_const_real(p,e)!=0:const_value(p,e)!=0;
 }
@@ -3421,7 +3691,12 @@ static Expr *init_assignment(Parser *p,Expr *e,Type *t,bool exact,bool arithmeti
                 fits=t->uns ? !negative && (n==128 || magnitude<lim*2)
                             : negative ? magnitude<=lim : magnitude<lim;
             }else{
-                unsigned precision=t->bits==32?24:t->bits==64?53:64;
+                unsigned precision=t->bits==16?(t->float_family==FE_FLOAT_BF16?8:11):t->bits==32?24:t->bits==64?53:t->bits==128?113:64;
+                /* Only binary16 has an exponent range smaller than the
+                   integer carrier. Its largest finite value is below 2^16;
+                   the significand check also excludes the final 31 integers. */
+                if(t->bits==16&&t->float_family!=FE_FLOAT_BF16&&(magnitude>>16))
+                    fits=false;
                 /* The low bits falling below the significand must all be
                    zero. This uses the integer carrier even for _BitInt(128). */
                 FoldWord limit=(FoldWord)1<<precision;
@@ -3440,14 +3715,24 @@ static Expr *init_assignment(Parser *p,Expr *e,Type *t,bool exact,bool arithmeti
             }
         }
     }
+    /* Binary16 and bfloat16 have the same storage width but different
+       ranges and precision. A conversion in either direction can lose values. */
+    bool cross_short=t->bits==16&&e->type->bits==16&&
+        ((t->float_family==FE_FLOAT_BF16)!=(e->type->float_family==FE_FLOAT_BF16));
     if(exact&&e->type->kind==TY_FLOAT&&t->kind==TY_FLOAT&&
-       t->bits!=e->type->bits&&raw_signals(e)){
+       (cross_short||t->bits!=e->type->bits)&&raw_signals(e)){
         fe_semantic_error(e->loc,"%s",constexpr_representation);
         return zero(t,e->loc);
     }
-    if(exact&&e->type->kind==TY_FLOAT&&t->kind==TY_FLOAT&&t->bits<e->type->bits){
+    if(exact&&e->type->kind==TY_FLOAT&&t->kind==TY_FLOAT&&
+       (cross_short||t->bits<e->type->bits)){
+#if FE_HOST_QUAD
+        FeQuad src=quad_value(p,e);
+        FeQuad dst=t->bits==16?short_value(short_bits(src,t->float_family==FE_FLOAT_BF16),t->float_family==FE_FLOAT_BF16):t->bits==32?(FeQuad)(float)src:t->bits==64?(FeQuad)(double)src:(FeQuad)(long double)src;
+#else
         long double src=p_const_real(p,e);
         long double dst=t->bits==32?(long double)(float)src:(long double)(double)src;
+#endif
         if(src==src&&src!=dst){
             fe_semantic_error(e->loc,"%s",constexpr_representation);
             return zero(t,e->loc);

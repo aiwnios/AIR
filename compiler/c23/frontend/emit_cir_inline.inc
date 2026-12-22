@@ -259,6 +259,58 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
   default:return false;
   }
 }
+/* A GNU inline-only wrapper can forward to a different, ordinary ELF
+   function. In particular, EDG forwards to std::addressof by decaying a
+   nested array member. Admit only address formation in the aggregate paths:
+   the call stays a call and no aggregate value or local is materialized. */
+static bool cinline_gnu_forward_arg(const Expr *e,const Var *fn,unsigned *budget){
+  Expr arg=*e;arg.next=NULL;
+  unsigned left=*budget;
+  if(cinline_cfg_expr(&arg,fn,&left,false,false)){*budget=left;return true;}
+  e=&arg;
+  bool decay=false;
+  while(e->kind==X_CAST&&cinline_cfg_type(e->type)&&!fe_expr_of_type(e)){
+    if(!*budget)return false;
+    --*budget;
+    decay=e->type->kind==TY_PTR&&e->a->type->kind==TY_ARRAY;
+    e=e->a;
+  }
+  if(e->kind==X_ADDR){
+    if(!*budget||!cinline_cfg_type(e->type))return false;
+    --*budget;e=e->a;
+  }else if(!decay)return false;
+  while(e->kind==X_FIELD){
+    if(!*budget||e->type->address_space||p_is_vm(e->type)||e->field->bit_width)return false;
+    --*budget;e=e->a;
+  }
+  if(!*budget||e->kind!=X_DEREF||e->type->address_space||p_is_vm(e->type))return false;
+  --*budget;
+  return cinline_cfg_expr(e->a,fn,budget,false,false);
+}
+static bool cinline_gnu_forward_return(const Var *fn,const Expr *e){
+  if(!fn->inline_def_gnu||fn->locals||fn->attrs->noinline||fn->attrs->returns_twice)return false;
+  unsigned budget=64;
+  while(e&&e->kind==X_CAST&&cinline_cfg_type(e->type)&&!fe_expr_of_type(e)){
+    if(!budget)return false;
+    --budget;e=e->a;
+  }
+  if(!e||e->kind!=X_CALL||e->ordinary_alloca||!cinline_cfg_type(e->type))return false;
+  const Expr *target=e->a;
+  Type *ft=target->type;
+  if(ft->kind==TY_PTR)ft=ft->base;
+  if(ft->kind!=TY_FN||!ft->prototype||ft->vararg||ft->ms_abi)return false;
+  if(target->kind==X_CAST&&!fe_expr_of_type(target))target=target->a;
+  if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION||target->var==fn||
+     target->var->internal||target->var->inline_only||target->var->lexical_owner||
+     !fe_types_compatible(target->var->type,ft,false)||
+     (target->var->attrs&&target->var->attrs->returns_twice))return false;
+  const char *name=linkname(target->var);
+  if(!strncmp(name,"__builtin_",10)||!strncmp(name,"__air_",6)||!strcmp(name,"setjmp")||
+     !strcmp(name,"_setjmp")||!strcmp(name,"sigsetjmp")||!strcmp(name,"__sigsetjmp"))return false;
+  for(const Expr *a=e->b;a;a=a->next)
+    if(!cinline_cfg_type(a->type)||!cinline_gnu_forward_arg(a,fn,&budget))return false;
+  return true;
+}
 static bool cinline_cfg_body(const Stmt *s,const Var *fn,unsigned *budget,bool native,bool tiny){
   for(;s;s=s->next){
     if(!*budget||s->label||s->named_target)return false;
@@ -314,7 +366,8 @@ static bool cinline_plan(const Expr *call,CInlinePlan *p){
   *p=(CInlinePlan){.fn=fn};
   const Stmt *first=fn->body->body;
   if(fn->inline_only&&first&&first->kind==S_RETURN&&!first->next&&
-     (cinline_expr(first->expr)||cinline_native_return(first->expr)))
+     (cinline_expr(first->expr)||cinline_native_return(first->expr)||
+      cinline_gnu_forward_return(fn,first->expr)))
     p->ret=first;
   else if(fn->inline_only&&definition->base->kind==TY_VOID&&first&&first->kind==S_EXPR&&!first->next&&
           first->expr&&first->expr->kind==X_X64_FLAGS&&first->expr->a&&cinline_expr(first->expr->a))

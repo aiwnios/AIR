@@ -2586,8 +2586,29 @@ void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
   emit_verified_air(out,m,options,false);
 }
 
+static bool requires_sysv_short_quad(CirType t){
+  return t.kind==CIR_FLOAT&&(t.bits==16||t.bits==128);
+}
+
 static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_source_file_asm){
   cir_verify(m);
+  if(options->target!=CIR_TARGET_X86_64||options->no_sse)
+    for(size_t f=0;f<m->len;f++){
+      const CirFn *fn=m->fns[f];
+      if(requires_sysv_short_quad(fn->result))
+        fe_error(fn->loc,"16-bit floating and binary128 returns require native x86-64 SysV SSE");
+      for(size_t p=0;p<fn->nparams;p++)if(requires_sysv_short_quad(fn->params[p]))
+        fe_error(fn->loc,"16-bit floating and binary128 arguments require native x86-64 SysV SSE");
+      for(size_t b=0;b<fn->len;b++)for(size_t n=0;n<fn->blocks[b].len;n++){
+        const CirInst *i=&fn->blocks[b].inst[n];
+        if(requires_sysv_short_quad(i->type)||
+           (i->op==CIR_VA_ARG&&i->va_type&&requires_sysv_short_quad(*i->va_type)))
+          fe_error(i->loc,"16-bit floating and binary128 operations require native x86-64 SysV SSE");
+        const CirType *at=cir_arg_types(i);
+        if(at)for(size_t a=0;a<cir_nargs(i);a++)if(requires_sysv_short_quad(at[a]))
+          fe_error(i->loc,"16-bit floating and binary128 arguments require native x86-64 SysV SSE");
+      }
+    }
   if(options->no_x87)for(size_t f=0;f<m->len;f++){
     CirFn *fn=m->fns[f];
     bool non_x64=options->target!=CIR_TARGET_X86_64;
