@@ -41,6 +41,38 @@ static void release(AirAllocation a) {
   free(a.last); free(a.reg); free(a.spill);
 }
 
+/* The forward scan sees the latch before the lower-numbered header. A
+ * second liveness pass must carry the high destination slot across b4 to b3. */
+static void wide_copy_coalescing(int write_src) {
+  enum { SRC = 62, DST = 63 };
+  AirVar vars[64] = {0};
+  vars[SRC].type=vars[DST].type=AIR_I64;
+  AirValue v[] = {
+    IMM(91), {.op=AIR_VSET,.type=AIR_I64,.a=0,.imm=SRC},
+    {.op=AIR_NOP}, {.op=AIR_NOP}, /* DST is initialized by b2 before first read. */
+    {.op=AIR_VGET,.type=AIR_I64,.imm=DST}, /* header branch */
+    {.op=AIR_VGET,.type=AIR_I64,.imm=SRC},
+    {.op=AIR_VSET,.type=AIR_I64,.a=5,.imm=DST}, /* coalescing candidate */
+    IMM(0), {.op=write_src?AIR_VSET:AIR_NOP,.type=AIR_I64,.a=7,.imm=SRC},
+    {.op=AIR_VGET,.type=AIR_I64,.imm=DST},
+  };
+  AirBlock b[64] = {
+    BLOCK(0,4,AIR_JMP,0,2), BLOCK(4,5,AIR_JNZ,4,63),
+    BLOCK(5,7,AIR_NEXT,0,0), BLOCK(7,9,AIR_NEXT,0,0), BLOCK(9,9,AIR_JMP,0,1),
+  };
+  for (unsigned k=5;k<63;k++) b[k]=(AirBlock)BLOCK(9,9,AIR_TRAP,0,0);
+  b[63]=(AirBlock)BLOCK(9,10,AIR_RET,9,0);
+  AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),
+                   .vars=vars,.nvars=ARRAY_SIZE(vars)};
+  assert(air_valid(&f));
+  unsigned last[ARRAY_SIZE(v)]={0};
+  AirAllocation a={.last=last};
+  for(unsigned k=0;k<f.nb;k++) air_liveness_block(&f,&a,&b[k]);
+  assert(air_coalesce_slot_copies(&f,&a)==!write_src);
+  assert(v[6].op==(write_src?AIR_VSET:AIR_NOP));
+  assert(air_valid(&f));
+}
+
 /* Last same-block store wins. Other blocks still reload the real variable. */
 static void local_and_successor(void) {
   AirValue v[] = {IMM(7), VSET(0), IMM(9), VSET(2), VGET, VGET};
@@ -2513,6 +2545,8 @@ int main(void) {
   frame_reload_distance_and_block(1);
   for (int variant=0;variant<10;variant++) frame_reload_proof_controls(variant);
   for (int variant=0;variant<8;variant++) frame_store_forward_controls(variant);
+  wide_copy_coalescing(0);
+  wide_copy_coalescing(1);
   local_and_successor();
   false_and_fallthrough();
   barrier(AIR_CALL); barrier(AIR_RAW_ASM);

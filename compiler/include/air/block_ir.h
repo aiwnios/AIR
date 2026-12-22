@@ -1241,11 +1241,15 @@ static void air_prune_unread_slot_writes(AirFunction *f, AirAllocation *a) {
 /* Coalesce virtual copies before register allocation. AIR's virtual slots
  * already represent values crossing block edges. Prove that two slots can
  * share a home using CFG liveness, without introducing cross-block SSA IDs.
- * Bounded and allocation-free; no changes if the analysis exceeds budget. */
+ * Bounded and allocation-free; no changes if the analysis exceeds budget.
+ * The wider limits (64 blocks, 64 slots, 1024 values) cover loop-shaped
+ * interpreter bodies where every trivial rename previously cost two moves. */
+/* Kept for the small-leaf x64 home policy, which intentionally stays narrow. */
 enum { AIR_COPY_BLOCKS = 16, AIR_COPY_SLOTS = 16, AIR_COPY_VALUES = 192 };
+enum { AIR_COALESCE_BLOCKS = 64, AIR_COALESCE_SLOTS = 64, AIR_COALESCE_VALUES = 1024 };
 static int air_coalesce_slot_copies(AirFunction *f, AirAllocation *a) {
-  if (f->nb < 2 || f->nb > AIR_COPY_BLOCKS || f->nvars < 2 ||
-      f->nvars > AIR_COPY_SLOTS || f->nv > AIR_COPY_VALUES ||
+  if (f->nb < 2 || f->nb > AIR_COALESCE_BLOCKS || f->nvars < 2 ||
+      f->nvars > AIR_COALESCE_SLOTS || f->nv > AIR_COALESCE_VALUES ||
       f->nasms || f->npins || f->nswitches || f->bc_fail_fn) return 0;
   int backedge = 0;
   for (unsigned k = 0; k < f->nb; k++) {
@@ -1253,100 +1257,102 @@ static int air_coalesce_slot_copies(AirFunction *f, AirAllocation *a) {
     backedge |= (b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k;
   }
   if (!backedge) return 0;
-  unsigned short copies[AIR_COPY_VALUES] = {0};
-  unsigned succ[AIR_COPY_BLOCKS], use[AIR_COPY_BLOCKS] = {0};
-  unsigned def[AIR_COPY_BLOCKS] = {0}, in[AIR_COPY_BLOCKS] = {0};
-  unsigned conflict[AIR_COPY_SLOTS] = {0}, parent[AIR_COPY_SLOTS];
-  unsigned copied = 0, read = 0;
+  unsigned short copies[AIR_COALESCE_VALUES] = {0};
+  uint64_t succ[AIR_COALESCE_BLOCKS] = {0}, use[AIR_COALESCE_BLOCKS] = {0};
+  uint64_t def[AIR_COALESCE_BLOCKS] = {0}, in[AIR_COALESCE_BLOCKS] = {0};
+  uint64_t conflict[AIR_COALESCE_SLOTS] = {0}, parent[AIR_COALESCE_SLOTS];
+  uint64_t copied = 0, read = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     switch (b->exit) {
-    case AIR_JNZ: succ[k] = (1u << (k + 1)) | (1u << b->target);
+    case AIR_JNZ: succ[k] = (UINT64_C(1) << (k + 1)) | (UINT64_C(1) << b->target);
       break;
-    case AIR_JMP: succ[k] = 1u << b->target; break;
-    case AIR_NEXT: succ[k] = 1u << (k + 1); break;
+    case AIR_JMP: succ[k] = UINT64_C(1) << b->target; break;
+    case AIR_NEXT: succ[k] = UINT64_C(1) << (k + 1); break;
     case AIR_RET: case AIR_TRAP: succ[k] = 0; break;
     default: return 0;
     }
-    unsigned written[AIR_COPY_SLOTS] = {0};
+    unsigned written[AIR_COALESCE_SLOTS] = {0};
     for (unsigned i = b->start; i < b->end; i++) {
       if (!a->last[i]) continue;
       const AirValue *v = &f->v[i];
       if (v->op == AIR_LADDR) return 0;
       if (v->op == AIR_VGET) {
-        read |= 1u << v->imm;
-        use[k] |= (1u << v->imm) & ~def[k];
+        uint64_t bit = UINT64_C(1) << v->imm;
+        read |= bit;
+        use[k] |= bit & ~def[k];
       } else if (v->op == AIR_VSET) {
         const AirValue *src = &f->v[v->a];
         if (src->op == AIR_VGET && src->imm != v->imm &&
             f->vars[src->imm].type == f->vars[v->imm].type &&
             written[src->imm] <= v->a) {
           copies[i] = (unsigned short)(src->imm + 1);
-          use[k] |= (1u << src->imm) & ~def[k];
-          copied |= 1u << v->imm;
+          use[k] |= (UINT64_C(1) << src->imm) & ~def[k];
+          copied |= UINT64_C(1) << v->imm;
         }
-        def[k] |= 1u << v->imm;
+        def[k] |= UINT64_C(1) << v->imm;
         written[v->imm] = i + 1;
       }
     }
   }
   if (!(copied & read)) return 0;
-  unsigned changed;
+  int changed;
   unsigned budget = 32;
   do {
     changed = 0;
     for (unsigned k = f->nb; k--;) {
-      unsigned out = 0;
-      for (unsigned edges = succ[k]; edges; edges &= edges - 1)
-        out |= in[__builtin_ctz(edges)];
-      unsigned live = use[k] | (out & ~def[k]);
-      changed |= in[k] ^ live;
+      uint64_t out = 0;
+      for (uint64_t edges = succ[k]; edges; edges &= edges - 1)
+        out |= in[__builtin_ctzll(edges)];
+      uint64_t live = use[k] | (out & ~def[k]);
+      changed |= in[k] != live;
       in[k] = live;
     }
   } while (changed && --budget);
   if (changed) return 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    unsigned live = 0;
-    for (unsigned edges = succ[k]; edges; edges &= edges - 1)
-      live |= in[__builtin_ctz(edges)];
+    uint64_t live = 0;
+    for (uint64_t edges = succ[k]; edges; edges &= edges - 1)
+      live |= in[__builtin_ctzll(edges)];
     for (unsigned i = b->end; i-- > b->start;) {
       if (!a->last[i]) continue;
       const AirValue *v = &f->v[i];
       if (v->op == AIR_VGET) {
-        live |= 1u << v->imm;
+        live |= UINT64_C(1) << v->imm;
       } else if (v->op == AIR_VSET) {
-        unsigned other = live & ~(1u << v->imm);
-        if (copies[i]) other &= ~(1u << (copies[i] - 1));
+        uint64_t self = UINT64_C(1) << v->imm;
+        uint64_t other = live & ~self;
+        if (copies[i]) other &= ~(UINT64_C(1) << (copies[i] - 1));
         conflict[v->imm] |= other;
         for (; other; other &= other - 1)
-          conflict[__builtin_ctz(other)] |= 1u << v->imm;
-        live &= ~(1u << v->imm);
-        if (copies[i]) live |= 1u << (copies[i] - 1);
+          conflict[__builtin_ctzll(other)] |= self;
+        live &= ~self;
+        if (copies[i]) live |= UINT64_C(1) << (copies[i] - 1);
       }
     }
   }
   for (unsigned j = 0; j < f->nvars; j++) parent[j] = j;
   unsigned merged = 0;
   for (unsigned i = 0; i < f->nv; i++) {
-    if (!copies[i] || !(read & (1u << f->v[i].imm))) continue;
-    unsigned src = parent[copies[i] - 1], dst = parent[f->v[i].imm];
-    if (src == dst || (conflict[src] & (1u << dst))) continue;
+    if (!copies[i] || !(read & (UINT64_C(1) << f->v[i].imm))) continue;
+    unsigned src = (unsigned)parent[copies[i] - 1], dst = (unsigned)parent[f->v[i].imm];
+    if (src == dst || (conflict[src] & (UINT64_C(1) << dst))) continue;
     /* Use the lowest slot as the stable representative. */
     unsigned lo = src < dst ? src : dst, hi = src < dst ? dst : src;
-    unsigned edges = conflict[lo] | conflict[hi];
+    uint64_t edges = conflict[lo] | conflict[hi];
     conflict[lo] = edges;
     for (unsigned j = 0; j < f->nvars; j++) {
       if (parent[j] == hi) parent[j] = lo;
-      if (edges & (1u << j)) conflict[j] |= 1u << lo;
+      if (edges & (UINT64_C(1) << j)) conflict[j] |= UINT64_C(1) << lo;
     }
     merged = 1;
   }
   if (!merged) return 0;
   for (unsigned i = 0; i < f->nv; i++) {
     AirValue *v = &f->v[i];
-    if (v->op == AIR_VGET || v->op == AIR_VSET) v->imm = parent[v->imm];
-    if (copies[i] && parent[copies[i] - 1] == v->imm) v->op = AIR_NOP;
+    if (v->op == AIR_VGET || v->op == AIR_VSET) v->imm = (int)parent[v->imm];
+    if (copies[i] && parent[copies[i] - 1] == (uint64_t)v->imm) v->op = AIR_NOP;
   }
   for (unsigned k = 0; k < f->nb; k++)
     air_liveness_block(f, a, &f->block[k]);
