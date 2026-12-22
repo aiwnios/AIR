@@ -273,6 +273,7 @@ struct Expr {
   SrcLoc loc;
   Expr *a,*b,*next; /* next is argument/initializer list; call a=callee,b=args */
   const Expr *range_init; /* shared immutable value recipe for a GNU range */
+  size_t index; /* position of this node in its parent aggregate initializer */
   union {
     struct { uint64_t integer; union { Expr *c; const char *int_bytes; }; };
     struct { const char *str_bytes; size_t len; };

@@ -443,8 +443,8 @@ static void cinit_inner(CL *c,Type *t,CV p,const Expr *e,CInitOnce **cache){
   /* A local string-initialized array compound literal has its own
      writable object. The AST's object wrapper contains a whole-array
      string payload with the exact array type, not an element initializer. */
-  if(t->kind==TY_ARRAY&&e->kind==X_INIT_LIST&&e->a&&e->a->kind==X_STRING&&
-     !e->a->next&&e->a->type==t)e=e->a;
+  if(t->kind==TY_ARRAY&&e->kind==X_INIT_LIST&&e->a&&e->a->index==0&&
+     e->a->kind==X_STRING&&!e->a->next&&e->a->type==t)e=e->a;
   if(e->kind==X_STRING&&t->kind==TY_ARRAY){czero(c,t,p,e->loc);
     for(size_t j=0;j<t->size&&j<e->len;j++)cstore(c,c->u8,cptroff(c,p,cint(c,c->i64,j,e->loc),e->loc),
       cint(c,c->u8,(unsigned char)e->str_bytes[j],e->loc),e->loc);return;}
@@ -464,16 +464,25 @@ static void cinit_inner(CL *c,Type *t,CV p,const Expr *e,CInitOnce **cache){
     else cinit_inner(c,t,p,e->a,cache);
     return;
   }
-  czero(c,t,p,e->loc);size_t i=0;Field *f=e->field?e->field:t->fields;
-  for(const Expr *x=e->a;x;x=x->next,++i){
-    if(t->kind==TY_ARRAY||t->kind==TY_VECTOR){CV dst=cptroff(c,p,cint(c,c->i64,i*t->base->size,x->loc),x->loc);
+  czero(c,t,p,e->loc);
+  for(const Expr *x=e->a;x;x=x->next){
+    if(t->kind==TY_ARRAY||t->kind==TY_VECTOR){CV dst=cptroff(c,p,cint(c,c->i64,x->index*t->base->size,x->loc),x->loc);
       cinit_inner(c,t->base,dst,x,cache);}
-    else{if(!f)fe_error(x->loc,"excess record initializer");
-      if(fe_field_is_padding(f)){f=f->next;continue;}
+    else{
+      Field *f;
+      if(t->kind==TY_UNION){
+        f=e->field;
+        if(!f){f=t->fields;while(f&&fe_field_is_padding(f))f=f->next;}
+      }else{
+        f=t->fields;
+        for(size_t k=0;k<x->index&&f;k++)f=f->next;
+      }
+      if(!f)fe_error(x->loc,"excess record initializer");
+      if(fe_field_is_padding(f))continue;
       CV dst=cptroff(c,p,cint(c,c->i64,f->offset,x->loc),x->loc);
       if(f->bit_width){Expr lhs={.kind=X_FIELD,.type=f->type,.field=f,.loc=x->loc};cwrite(c,&lhs,dst,cinit_value(c,f->type,x,cache));}
       else cinit_inner(c,f->type,dst,x,cache);
-      f=f->next;}
+    }
   }
 }
 static void cinit(CL *c,Type *t,CV p,const Expr *e){

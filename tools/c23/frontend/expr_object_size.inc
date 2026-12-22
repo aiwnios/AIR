@@ -115,9 +115,11 @@ static uint64_t bos_flex_size(BosObject *o,Expr *e){
     if(!o->var||o->pos||o->var->type->fields!=record->fields)return UINT64_MAX;
     Expr *init=o->var->initializer;
     if(!init||init->kind!=X_INIT_LIST)return 0;
+    size_t ordinal=0;
+    for(Field *f=record->fields;f&&f!=member;f=f->next)ordinal++;
     Expr *x=init->a;
-    for(Field *f=record->fields;f&&f!=member;f=f->next)if(x)x=x->next;
-    return x?x->type->size:0;
+    while(x&&x->index<ordinal)x=x->next;
+    return x&&x->index==ordinal?x->type->size:0;
 }
 static BosPaths bos_narrow(BosPaths base,Expr *e,bool strict){
     Type *t=e->type;

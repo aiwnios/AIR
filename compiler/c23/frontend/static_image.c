@@ -144,14 +144,23 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
         return;
     }
     if(e->kind==X_INIT_LIST){
-        if(t->kind==TY_ARRAY||t->kind==TY_VECTOR){size_t i=0;for(Expr *x=e->a;x;x=x->next,i++){
+        if(t->kind==TY_ARRAY||t->kind==TY_VECTOR){for(Expr *x=e->a;x;x=x->next){
+                size_t i=x->index;
                 if(i>=t->count)fe_error(x->loc,"excess array elements");
                 object(im,off+i*t->base->size,t->base,x);}
         }else if(t->kind==TY_STRUCT||t->kind==TY_UNION){
-            Field *f=t->kind==TY_UNION && e->field?e->field:t->fields;
             for(Expr *x=e->a;x;x=x->next){
+                Field *f;
+                if(t->kind==TY_UNION){
+                    if(x!=e->a)fe_error(x->loc,"excess record members");
+                    f=e->field?e->field:t->fields;
+                    while(f&&fe_field_is_padding(f))f=f->next;
+                }else{
+                    f=t->fields;
+                    for(size_t k=0;k<x->index&&f;k++)f=f->next;
+                }
                 if(!f)fe_error(x->loc,"excess record members");
-                if(fe_field_is_padding(f)){f=f->next;continue;}
+                if(fe_field_is_padding(f))continue;
                 if(f->bit_width){
                     uint64_t lo,hi;p_static_init_words(x,&lo,&hi);
                     for(unsigned j=0;j<f->bit_width;j++){
@@ -166,7 +175,6 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
                     if(member->kind==TY_ARRAY&&member->incomplete)member=x->type;
                     object(im,off+f->offset,member,x);
                 }
-                f=t->kind==TY_UNION?NULL:f->next;
             }
         }else if(e->a){if(e->a->next)fe_error(e->loc,"excess scalar initializer");object(im,off,t,e->a);}
         return;
@@ -197,15 +205,19 @@ static void object(FeStaticImage *im,size_t off,Type *t,Expr *e){
 size_t fe_static_storage_size(Type *t,const Expr *e){
     size_t size=t->size;
     if(t->kind==TY_STRUCT&&e&&e->kind==X_INIT_LIST){
-        Expr *x=e->a;
-        for(Field *f=t->fields;f&&x;f=f->next,x=x->next)
-            if(!f->next&&f->type->kind==TY_ARRAY&&f->type->incomplete){
+        size_t ordinal=0;Field *last=t->fields;
+        while(last&&last->next){last=last->next;ordinal++;}
+        if(last&&last->type->kind==TY_ARRAY&&last->type->incomplete){
+            Expr *x=e->a;
+            while(x&&x->index<ordinal)x=x->next;
+            if(x&&x->index==ordinal){
                 /* GNU ELF storage extends the nominal ABI size by the
                    initialized byte count, even if the tail starts within the
-                   record's padding. The initializer writes at f->offset. */
+                   record's padding. The initializer writes at last->offset. */
                 if(x->type->size>SIZE_MAX-size)fe_error(x->loc,"flexible array object too large");
                 size+=x->type->size;
             }
+        }
     }
     return size;
 }
