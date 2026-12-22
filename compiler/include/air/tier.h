@@ -27,7 +27,9 @@
 
 #include "air.h"
 #include "block_sched.h"
+#include "block_slp.h"
 #include "block_ssa.h"
+#include "block_unroll.h"
 #include "pgo.h"
 
 #ifdef __cplusplus
@@ -63,6 +65,9 @@ typedef struct {
   AirSsaStats ssa;
   unsigned licm_hoists;
   unsigned inlined_calls;
+  unsigned unrolled_loops;
+  unsigned unroll_added_values;
+  unsigned slp_widenings;
   size_t code_bytes;
   size_t total_bytes;
   uint8_t pgo_source; /* AIR_TIER_PGO_* used for this promotion. */
@@ -104,6 +109,10 @@ typedef struct {
                       int *need_retry_out);
   /* Optional leaf-inlining hook invoked on cloned IR before Tier 1 / Tier 2 opts. */
   unsigned (*inline_fn)(void *ctx, AirFunction *f);
+  /* Optional SLP hook. Invoked at Tier 1+ only when both this hook and a
+   * typed-CIR provenance certificate are supplied. Must respect AirSlpCaps. */
+  unsigned (*slp_fn)(void *ctx, AirFunction *f, const AirSlpCaps *caps,
+                     const AirSlpCertificate *cert);
   /* Optional telemetry hook invoked after atomic publication of Tier 1 or Tier 2. */
   void (*on_promote)(void *ctx, const char *name, uint8_t from_tier,
                      uint8_t to_tier, void *exec,
@@ -122,6 +131,11 @@ typedef struct {
   uint8_t skip_t1;       /* Promote directly T0 -> T2 once t0_threshold expires. */
   int enable_live_pgo;   /* 0 = default (enabled), > 0 = enabled, < 0 = disabled. */
   AirPgoProfile *pgo_profile; /* Optional external PGO profile (seed &/or record). */
+  uint8_t disable_unroll; /* 0 = bounded known-trip unroll in Tier 1/2 (default). */
+  AirUnrollCaps unroll_caps; /* Zero fields = air_unroll_caps_default(). */
+  uint8_t disable_slp;    /* 0 = run the host SLP hook when certified (default). */
+  AirSlpCaps slp_caps;    /* Zero fields = air_slp_caps_default(). */
+  const AirSlpCertificate *slp_certificate; /* NULL = SLP is a no-op. */
 } AirTierConfig;
 
 typedef struct AirTierEntry AirTierEntry;

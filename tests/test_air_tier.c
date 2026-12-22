@@ -1380,12 +1380,119 @@ static void test_failed_promotion_active_tier(void) {
   assert(st.alloc_count == st.free_count);
 }
 
+struct AirSlpCertificate { unsigned magic; };
+
+static unsigned slp_calls;
+
+static unsigned test_slp_hook(void *ctx, AirFunction *f, const AirSlpCaps *caps,
+                              const AirSlpCertificate *cert) {
+  (void)ctx;
+  assert(f && f->nb);
+  assert(cert && cert->magic == 0x5eedu);
+  assert(caps && caps->max_growth_values && !caps->max_growth_blocks);
+  slp_calls++;
+  return 1;
+}
+
+static void test_unroll_and_slp_policy(void) {
+  /* sum = arg0; for (i = 0; i >= 5; i++) sum += i; return sum; */
+  AirValue v[32];
+  unsigned n = 0;
+  unsigned a = n; v[n++] = (AirValue){.op = AIR_ARG, .type = AIR_I64, .imm = 0};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = a, .imm = 1};
+  unsigned z = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 0};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = z, .imm = 0};
+  unsigned b0e = n;
+  unsigned iv = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+  unsigned lim = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 5};
+  unsigned cmp = n; v[n++] = (AirValue){.op = AIR_ICMP, .type = AIR_BOOL, .a = iv,
+                                       .b = lim, .aux = AIR_CC_SGE};
+  unsigned b1e = n;
+  unsigned s = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1};
+  unsigned i2 = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+  unsigned add = n; v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = s, .b = i2};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = add, .imm = 1};
+  unsigned b2e = n;
+  unsigned j = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 0};
+  unsigned one = n; v[n++] = (AirValue){.op = AIR_IMM, .type = AIR_I64, .imm = 1};
+  unsigned inc = n; v[n++] = (AirValue){.op = AIR_ADD, .type = AIR_I64, .a = j, .b = one};
+  v[n++] = (AirValue){.op = AIR_VSET, .type = AIR_I64, .a = inc, .imm = 0};
+  unsigned b3e = n;
+  unsigned r = n; v[n++] = (AirValue){.op = AIR_VGET, .type = AIR_I64, .imm = 1};
+  unsigned b4e = n;
+
+  AirBlock blk[5] = {
+    {.start = 0, .end = b0e, .exit = AIR_JMP, .target = 1},
+    {.start = b0e, .end = b1e, .exit = AIR_JNZ, .result = cmp, .target = 4},
+    {.start = b1e, .end = b2e, .exit = AIR_JMP, .target = 3},
+    {.start = b2e, .end = b3e, .exit = AIR_JMP, .target = 1},
+    {.start = b3e, .end = b4e, .exit = AIR_RET, .result = r},
+  };
+  AirVar vars[2] = {{.type = AIR_I64, .uses = 6}, {.type = AIR_I64, .uses = 4}};
+  uint8_t pf64[1] = {0};
+  AirFunction f = {.v = v, .nv = n, .vcap = sizeof v / sizeof v[0], .block = blk, .nb = 5,
+                   .bcap = 5, .vars = vars, .nvars = 2, .varcap = 2,
+                   .param_f64 = pf64, .argc = 1, .param_cap = 1};
+  assert(air_valid(&f));
+
+  TestHostState st = {.target = host_air_target(), .live_exec = 1};
+  AirTierHost host = {.ctx = &st, .alloc_code = test_alloc_code,
+                      .free_code = test_free_code, .flush_code = test_flush_code,
+                      .on_promote = test_on_promote};
+  AirTierConfig cfg = {.t0_threshold = 1, .t1_threshold = 1, .name = "unroll_slp"};
+  AirTierEntry *te = air_tier_compile(host_air_target(), &f, NULL, 0, &cfg,
+                                     &host, NULL);
+  assert(te != NULL);
+  assert(air_tier_promote(te, 1));
+  assert(st.promote_stats[0].unrolled_loops == 1);
+  assert(st.promote_stats[0].unroll_added_values > 0);
+  typedef int64_t (*LoopFn)(int64_t);
+  LoopFn fn;
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
+  assert(fn(7) == 17);
+  assert(air_tier_promote(te, 2));
+  assert(st.promote_stats[1].unrolled_loops == 1);
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
+  assert(fn(9) == 19);
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  /* SLP runs at Tier 1+ only with both the host hook and a certificate. */
+  assert(slp_calls == 0);
+  memset(&st, 0, sizeof st);
+  st.target = host_air_target();
+  st.live_exec = 1;
+  host.slp_fn = test_slp_hook;
+  struct AirSlpCertificate cert = {.magic = 0x5eedu};
+  cfg.slp_certificate = &cert;
+  te = air_tier_compile(host_air_target(), &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+  assert(air_tier_promote(te, 1));
+  assert(slp_calls == 1);
+  assert(st.promote_stats[0].slp_widenings == 1);
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  cfg.slp_certificate = NULL;
+  memset(&st, 0, sizeof st);
+  st.target = host_air_target();
+  st.live_exec = 1;
+  te = air_tier_compile(host_air_target(), &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+  assert(air_tier_promote(te, 1));
+  assert(slp_calls == 1); /* No certificate: strict no-op. */
+  assert(st.promote_stats[0].slp_widenings == 0);
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+}
+
 int main(void) {
   test_tier_supported_targets();
   test_function_clone_and_free();
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv) || defined(__s390x__))
   test_live_exact_arg_preservation();
   test_live_loop_and_pgo();
+  test_unroll_and_slp_policy();
   test_live_blobs_and_veneer_retry();
   test_live_hooks_direct_patch_and_skip_t1();
   test_live_multithread_concurrent_hammer();

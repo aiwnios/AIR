@@ -26,6 +26,11 @@ struct AirTierEntry {
   uint8_t direct_patch;
   uint8_t skip_t1;
   uint8_t has_loop;
+  uint8_t disable_unroll;
+  AirUnrollCaps unroll_caps;
+  uint8_t disable_slp;
+  AirSlpCaps slp_caps;
+  const AirSlpCertificate *slp_certificate;
   void *volatile *dispatch_slot;
   void *entry_stub;             /* Immutable RX entry trampoline address. */
   void *tier0_code;             /* Raw Tier-0 body (no countdown prefix). */
@@ -801,6 +806,51 @@ static void tier_publish_target(AirTierEntry *te, void *final_target, uint8_t ne
     __atomic_store_n(te->dispatch_slot, final_target, __ATOMIC_RELEASE);
 }
 
+/* Bounded known-trip unroll shared by Tier 1 and Tier 2. On success it
+ * replaces only f->v/f->block (the arrays this function owns) and drops PGO
+ * hints whose block indices no longer describe f. Tier 1 calls it before
+ * counter instrumentation; Tier 2 calls it after the PGO-driven passes and
+ * lets the static backedge synthesis below rebuild scheduling hints. */
+static void tier_unroll_function(AirTierEntry *te, AirFunction *f,
+                                 AirTierPromoteStats *stats,
+                                 int *have_real_pgo, AirPgoHints *live_hints) {
+  if (te->disable_unroll || !f->nb) return;
+  AirUnrollCaps caps = te->unroll_caps;
+  if (!caps.max_trip) caps = air_unroll_caps_default();
+  AirFunction unrolled;
+  AirUnrollStats us;
+  if (!air_unroll_loop(f, &unrolled, &caps, &us)) return;
+  free(f->v);
+  free(f->block);
+  f->v = unrolled.v;
+  f->block = unrolled.block;
+  f->nv = unrolled.nv;
+  f->nb = unrolled.nb;
+  f->vcap = unrolled.vcap;
+  f->bcap = unrolled.bcap;
+  f->block_counts = NULL;
+  f->branch_prob = NULL;
+  stats->unrolled_loops += us.loops;
+  stats->unroll_added_values += us.values_added;
+  if (have_real_pgo && *have_real_pgo) {
+    *have_real_pgo = 0;
+    air_pgo_hints_free(live_hints);
+  }
+}
+
+/* Guarded SLP widening. A client must supply both the hook and the typed-CIR
+ * provenance certificate; without the certificate this is a strict no-op. */
+static void tier_slp_function(AirTierEntry *te, AirFunction *f,
+                              AirTierPromoteStats *stats) {
+  if (te->disable_slp || !te->host.slp_fn || !te->slp_certificate || !f->nb)
+    return;
+  AirSlpCaps caps = te->slp_caps;
+  if (!caps.max_growth_values && !caps.max_growth_blocks && !caps.max_widenings)
+    caps = air_slp_caps_default();
+  stats->slp_widenings += te->host.slp_fn(te->host.ctx, f, &caps,
+                                         te->slp_certificate);
+}
+
 static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
   int expected = from_t0 ? AIR_TIER_STATE_T0 : AIR_TIER_STATE_T1;
   if (!__atomic_compare_exchange_n(&te->state, &expected, AIR_TIER_STATE_COMPILING_T2,
@@ -892,6 +942,11 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
   if (!tier_legalize_if_needed(te->target_arch, f, &legalized, &used_legalized))
     ok = 0;
   AirFunction *opt_f = used_legalized ? &legalized : f;
+  /* Unroll before the first target simplify and SSA: both can reshape the
+   * induction slot beyond recognition. Live hints describe the old block
+   * numbering, so unrolling drops them; the static synthesis below rebuilds
+   * scheduling weights for the unrolled CFG. */
+  if (ok) tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints);
   if (ok) {
     opt_f->use_cfg_analysis = 1;
     ok = air_optimize_target(opt_f, &alloc, 1);
@@ -907,6 +962,7 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0) {
       if (!air_optimize_target(opt_f, &alloc, 1)) { ok = 0; break; }
     }
   }
+  if (ok) tier_slp_function(te, opt_f, &stats);
   /* Fall back to static backedge synthesis ONLY when neither live Tier-1
    * counters nor an external AirPgoProfile supplied observed block counts. */
   if (ok && !have_real_pgo && opt_f->nb > 0) {
@@ -1143,10 +1199,15 @@ static void *tier_promote_t1(AirTierEntry *te) {
   /* Clone snapshot so Tier 2 still receives clean pre-opt IR if function stays hot. */
   AirFunction f = {0};
   AirTier1Body body = {0};
+  AirTierPromoteStats pre_stats = {0};
   unsigned inlined_calls = 0;
   int ok = air_function_clone(&te->f, &f);
   uint64_t *ctrs = NULL;
   unsigned ctrs_nb = 0;
+
+  /* Unroll before counter instrumentation so pgo_nblocks and the counter
+   * array continue to describe the published Tier-1 code 1:1. */
+  if (ok) tier_unroll_function(te, &f, &pre_stats, NULL, NULL);
 
   if (ok && te->enable_live_pgo >= 0 && f.nb > 0) {
     ctrs = (uint64_t *)calloc(f.nb, sizeof *ctrs);
@@ -1164,8 +1225,15 @@ static void *tier_promote_t1(AirTierEntry *te) {
   if (ok && te->host.inline_fn && f.ncalls)
     inlined_calls = te->host.inline_fn(te->host.ctx, &f);
 
+  /* SLP needs the tier entry (hook, caps, certificate), which the shared
+   * prepare-body helper does not take; run it on the cloned function just
+   * before the helper's optimize/schedule/codegen. */
+  if (ok) tier_slp_function(te, &f, &pre_stats);
   if (ok) (void)air_tier1_prepare_body(te->target_arch, te->t1_sched_mode, &f, &body);
   body.stats.inlined_calls = inlined_calls;
+  body.stats.slp_widenings += pre_stats.slp_widenings;
+  body.stats.unrolled_loops += pre_stats.unrolled_loops;
+  body.stats.unroll_added_values += pre_stats.unroll_added_values;
   return tier_finish_t1(te, &f, &body, ctrs, ctrs_nb, 0);
 }
 
@@ -1206,6 +1274,11 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
     te->skip_t1 = cfg->skip_t1;
     te->enable_live_pgo = cfg->enable_live_pgo;
     te->pgo_profile = cfg->pgo_profile;
+    te->disable_unroll = cfg->disable_unroll;
+    te->unroll_caps = cfg->unroll_caps;
+    te->disable_slp = cfg->disable_slp;
+    te->slp_caps = cfg->slp_caps;
+    te->slp_certificate = cfg->slp_certificate;
     if (cfg->name) {
       size_t nlen = strlen(cfg->name) + 1u;
       te->name = (char *)tier_dup_mem(cfg->name, nlen);

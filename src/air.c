@@ -1,6 +1,7 @@
 #include "private.h"
 #include "air/integer_lowering.h"
 #include "air/block_vectorize.h"
+#include "air/block_unroll.h"
 
 static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out, int low_level) {
   return f && out && !out->bytes && !out->size && f->block &&
@@ -53,6 +54,25 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
+  /* Heavy AOT policy: bounded known-trip unroll over the original function.
+   * The optional transform compiles a private copy; on failure the ordinary
+   * path below runs unchanged. Recursive calls set vectorize=0 so a function
+   * is unrolled at most once per compile. */
+  if (vectorize && f->enable_unroll) {
+    AirFunction unrolled;
+    AirUnrollCaps caps = air_unroll_caps_default();
+    AirUnrollStats stats;
+    if (air_unroll_loop(f, &unrolled, &caps, &stats)) {
+      int ok = compile_impl(target, &unrolled, out, relocs, error, legalize, 0);
+      free(unrolled.v);
+      free(unrolled.block);
+      if (ok) {
+        f->x64_frame_base_disp = unrolled.x64_frame_base_disp;
+        return 1;
+      }
+      if (error) *error = (AirCompileError){0};
+    }
+  }
 #if AIR_EXPERIMENTAL_E2K_PACKED
   if (vectorize && target==AIR_TARGET_E2K && f->is_aot && f->use_cfg_analysis &&
       !f->e2k_blocks && (f->target_features & AIR_FEATURE_E2K_QP)

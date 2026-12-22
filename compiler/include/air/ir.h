@@ -355,6 +355,7 @@ typedef struct {
   uint8_t sysv_ret_abi; /* AIR_RET consumes the padded result's address */
   int is_vararg;
   int is_aot;
+  uint8_t enable_unroll; /* Run bounded known-trip loop unroll before codegen. */
   int use_avx;
   uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
   uint8_t loop_vectorize; /* Opt-in counted-loop vectorization (block_vectorize_counted.h). */
