@@ -1312,10 +1312,18 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   }
 
   for (unsigned v = 0; v < f->nvars; v++) {
-    if (a->var_reg[v] < 0 && (!leaf_vars || (used & (1u << v))))
-      a->var_slot[v] = (int)(a->var_slots++);
-    else
+    if (a->var_reg[v] < 0 && (!leaf_vars || (used & (1u << v)))) {
+      if (f->vars[v].type == AIR_V128) {
+        /* A 128-bit home needs two 8-byte slots and must not straddle one. */
+        if (a->var_slots & 1u) a->var_slots++;
+        a->var_slot[v] = (int)a->var_slots;
+        a->var_slots += 2;
+      } else {
+        a->var_slot[v] = (int)(a->var_slots++);
+      }
+    } else {
       a->var_slot[v] = -1;
+    }
   }
 
   /* 3. Build caller-saved GPR & XMM pools for block-local linear scan. */
@@ -3051,6 +3059,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
               x64_movapd(s, dst, (unsigned)a->var_reg[vid]);
             else
               x64_movq_i2f(s, dst, (unsigned)a->var_reg[vid], f->use_avx);
+          } else if (f->vars[vid].type == AIR_V128) {
+            x64_movdqu_ldst(s, dst, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), 0);
           } else {
             x64_movsd_load(s, dst, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]));
           }
@@ -3088,7 +3098,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             }
           } else if (air_is_xmm_type(f->v[v->a].type)) {
             unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
-            x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
+            if (f->vars[vid].type == AIR_V128)
+              x64_movdqu_ldst(s, src, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), 1);
+            else
+              x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
+          } else if (f->vars[vid].type == AIR_V128) {
+            s->failed = 1;
           } else {
             unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
             x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);
@@ -3104,7 +3119,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             }
           } else if (air_is_xmm_type(f->v[v->a].type)) {
             unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
-            x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
+            if (f->vars[vid].type == AIR_V128)
+              x64_movdqu_ldst(s, src, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), 1);
+            else
+              x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
+          } else if (f->vars[vid].type == AIR_V128) {
+            s->failed = 1;
           } else {
             unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
             x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);
