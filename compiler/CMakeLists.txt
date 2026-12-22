@@ -72,6 +72,17 @@ set_property(SOURCE
   "memcpy=air_scalar_memcpy;memmove=air_scalar_memmove;memset=air_scalar_memset;memcmp=air_scalar_memcmp;strlen=air_scalar_strlen;strcmp=air_scalar_strcmp;strncmp=air_scalar_strncmp")
 add_library(AIR::mem ALIAS air_freestanding_mem)
 
+# Double math/conversions: portable baseline plus SSE2/AVX2 forms.
+add_library(air_freestanding_math STATIC
+  runtime/math/dispatcher.c
+  runtime/math/scalar/math.c
+  runtime/math/_sse2/math.c
+  runtime/math/_avx2/math.c)
+target_link_libraries(air_freestanding_math PUBLIC AIR::headers)
+if(UNIX)
+  target_link_libraries(air_freestanding_math PUBLIC m)
+endif()
+
 # Bit primitives: portable baseline plus x86 POPCNT/LZCNT/TZCNT/BSR.
 add_library(air_freestanding_bit STATIC
   runtime/bit/dispatcher.c
@@ -1016,6 +1027,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_bit tests/test_air_bit.c)
   target_link_libraries(test_air_bit PRIVATE air_freestanding_bit AIR::air)
   add_test(NAME air_bit COMMAND test_air_bit)
+  add_executable(test_air_math tests/test_air_math.c)
+  target_link_libraries(test_air_math PRIVATE air_freestanding_math AIR::air m)
+  add_test(NAME air_math COMMAND test_air_math)
   add_executable(test_narrow tests/test_narrow.c)
   target_link_libraries(test_narrow PRIVATE AIR::air)
   add_test(NAME air_narrow COMMAND test_narrow)
