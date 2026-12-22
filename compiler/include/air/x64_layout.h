@@ -2293,6 +2293,36 @@ static unsigned *x64_pgo_block_order(const AirFunction *f) {
   return order;
 }
 
+/* Keep a branch-only integer comparison in EFLAGS across exactly one
+ * assigned integer variable copy. Do not sink the CMP: the copy may replace
+ * an operand's register. The accepted VSET is emitted explicitly below as a
+ * single MOV, not through the general rematerialization path (zero uses XOR).
+ * Values and their uses are block-local in verified AIR. */
+static int x64_cmp_var_copy(const AirFunction *f, const AirAllocation *a,
+                            const AirBlock *b, unsigned cmp, int *pins_ok) {
+  if (b->end - cmp > 5 || f->nasms || f->npins || f->x64_debug ||
+      a->reg[cmp] < 0 || air_is_float_type(f->v[cmp].type)) return -1;
+  int copy = -1;
+  for (unsigned j = cmp + 1; j < b->end; ++j) {
+    const AirValue *v = &f->v[j];
+    if (!a->last[j] || v->op == AIR_NOP || v->op == AIR_IMM) continue;
+    if (copy >= 0 || v->op != AIR_VSET || v->a == cmp || v->aux ||
+        air_is_float_type(f->vars[v->imm].type) || air_is_float_type(f->v[v->a].type) ||
+        a->reg[v->a] < 0 || a->reg[v->a] == a->var_reg[v->imm] ||
+        (a->var_reg[v->imm] < 0 && a->var_slot[v->imm] < 0)) return -1;
+    copy = (int)j;
+  }
+  if (copy < 0) return -1;
+  /* Explicit physical register observers can exist without an npins entry. */
+  if (*pins_ok < 0) {
+    *pins_ok = 1;
+    for (unsigned j = 0; j < f->nv; ++j)
+      if (f->v[j].op == AIR_PIN_GET || f->v[j].op == AIR_PIN_SET ||
+          f->v[j].op == AIR_PIN_ADDR) { *pins_ok = 0; break; }
+  }
+  return *pins_ok ? copy : -1;
+}
+
 static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
                              const X64Layout *L, AirOffsets *off, X64Stream *s,
                              int keep_value_offsets) {
@@ -2422,6 +2452,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   }
 #endif
 
+  int cmp_copy_pins_ok = -1;
   /* ---- Blocks ---- */
   for (unsigned pos = 0; pos < f->nb; pos++) {
     unsigned k = pgo_order ? pgo_order[pos] : pos;
@@ -2437,7 +2468,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
 
     /* Check if block ends with JNZ of a single-use ICMP that is the last live
      * instruction in the block (so its operands cannot be clobbered before exit). */
-    int fused_cmp = -1;
+    int fused_cmp = -1, flags_copy = -1;
     if (b->exit == AIR_JNZ) {
       unsigned cid = b->result;
       if (cid >= b->start && cid < b->end && f->v[cid].op == AIR_ICMP &&
@@ -2450,6 +2481,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           }
         }
         if (is_last_live) fused_cmp = (int)cid;
+        else flags_copy = x64_cmp_var_copy(f, a, b, cid, &cmp_copy_pins_ok);
       }
     }
 
@@ -2547,6 +2579,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_VSET: {
         unsigned vid = (unsigned)v->imm;
+        if ((int)i == flags_copy) {
+          unsigned src = (unsigned)a->reg[v->a];
+          if (a->var_reg[vid] >= 0) x64_mov(s, (unsigned)a->var_reg[vid], src);
+          else x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);
+          break;
+        }
         if (air_is_float_type(f->vars[vid].type)) {
           if (a->var_reg[vid] >= 0) {
             if (air_is_float_type(f->v[v->a].type)) {
@@ -2885,6 +2923,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_ICMP: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         x64_cmp_value(s, f, a, L, v);
+        if (flags_copy >= 0 && i == b->result) break;
         x64_setcc(s, x64_cc_from_air((AirCc)v->aux), dst);
         x64_store_result_gpr(s, a, L, i, dst);
         break;
@@ -4054,9 +4093,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_emit_masked_branch(s, f, a, L, b);
         site = s->len - 4;
         invert = 0;
-      } else if (fused_cmp >= 0) {
-        const AirValue *cv = &f->v[fused_cmp];
-        x64_cmp_value(s, f, a, L, cv);
+      } else if (fused_cmp >= 0 || flags_copy >= 0) {
+        const AirValue *cv = &f->v[b->result];
+        if (flags_copy < 0) x64_cmp_value(s, f, a, L, cv);
         unsigned cc = x64_cc_from_air((AirCc)cv->aux);
         site = x64_jcc_rel32(s, invert ? (cc ^ 1u) : cc);
       } else {
