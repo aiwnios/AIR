@@ -3937,6 +3937,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           x64_pd_op(s,code[w],x64_xmm_tmp0,x64_xmm_tmp1);
           break;
         }
+        case AIR_LANE_MUL:
+          if(v->imm==2) x64_pd_op(s,0xd5,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1;
+          break;
         case AIR_LANE_SHL: {
           static const uint8_t code[4]={0,0xf1,0xf2,0xf3};
           if(v->imm==1) s->failed=1; else x64_pd_op(s,code[__builtin_ctz((unsigned)v->imm)],x64_xmm_tmp0,x64_xmm_tmp1);
@@ -4019,6 +4022,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,code[__builtin_ctz((unsigned)v->imm)]);
           break;
         }
+        case AIR_LANE_MUL:
+          if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xd5); else s->failed=1;
+          break;
         case AIR_LANE_SHL: {
           static const uint8_t code[4]={0,0xf1,0xf2,0xf3};
           if(v->imm==1) s->failed=1; else x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp1,x64_xmm_tmp0,1,code[__builtin_ctz((unsigned)v->imm)]);

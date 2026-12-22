@@ -469,7 +469,7 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
     /* Two loads: a[i] = b[i] OP c[i]. */
     const AirValue *bin = &f->v[air_cv_core(f, val)];
     if (bin->op != AIR_AND && bin->op != AIR_OR && bin->op != AIR_XOR &&
-        bin->op != AIR_ADD && bin->op != AIR_SUB) return 0;
+        bin->op != AIR_ADD && bin->op != AIR_SUB && bin->op != AIR_MUL) return 0;
     unsigned x = air_cv_core(f, bin->a), y = air_cv_core(f, bin->b);
     if (!((x == loads[0] && y == loads[1]) || (x == loads[1] && y == loads[0])))
       return 0;
@@ -480,6 +480,8 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
     p->kind = AIR_CV_MAP; p->width = width;
     if (bin->op == AIR_ADD || bin->op == AIR_SUB) {
       p->lane = bin->op == AIR_ADD ? AIR_LANE_ADD : AIR_LANE_SUB;
+    } else if (bin->op == AIR_MUL) {
+      p->lane = AIR_LANE_MUL;
     } else {
       p->bit = bin->op == AIR_AND ? AIR_VEC_AND :
                bin->op == AIR_OR ? AIR_VEC_OR : AIR_VEC_XOR;
@@ -611,6 +613,8 @@ static int air_cv_lane_supported(AirTarget target, const AirCvPlan *p) {
       return p->width > 1 && (p->lane != AIR_LANE_SAR || p->width < 8);
     case AIR_LANE_ADDW32_LO: case AIR_LANE_ADDW32_HI:
       return p->width == 4;
+    case AIR_LANE_MUL:
+      return p->width == 2;
     case AIR_LANE_MIN_U: case AIR_LANE_MAX_U:
       return p->width == 1;
     case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:
@@ -629,6 +633,8 @@ static int air_cv_lane_supported(AirTarget target, const AirCvPlan *p) {
     return p->width > 1 && (p->lane != AIR_LANE_SAR || p->width < 8);
   case AIR_LANE_ADDW32_LO: case AIR_LANE_ADDW32_HI:
     return p->width == 4;
+  case AIR_LANE_MUL:
+    return p->width == 2;
   case AIR_LANE_MIN_U: case AIR_LANE_MAX_U:
     return p->width == 1;
   case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:

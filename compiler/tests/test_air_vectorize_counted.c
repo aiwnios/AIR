@@ -540,6 +540,12 @@ int main(void) {
   }
   build_map(&x,8,AIR_ADD,0,0);
   for (uint64_t n=0;n<=40;n++) differential(&x,8,n,0,256,512,0,n>=4);
+  build_map(&x,2,AIR_MUL,0,0);
+  for (uint64_t n=0;n<=40;n+=3) differential(&x,2,n,0,256,512,0,n>=16);
+  build_map(&x,2,AIR_MUL,0,0);
+  assert(widened(&x,&(AirFunction){0}));
+  build_map(&x,4,AIR_MUL,0,0);
+  assert(!widened(&x,&(AirFunction){0})); /* no SSE2 32-bit lane multiply */
   for (unsigned w=2;w<=8;w*=2) {
     const AirOp shifts[]={AIR_SHL,AIR_SHR,AIR_SAR};
     for (unsigned o=0;o<3;o++) {
