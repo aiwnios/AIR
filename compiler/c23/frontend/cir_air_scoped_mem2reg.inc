@@ -4,7 +4,7 @@
  * Opaque control, debug/unwind and unsupported source ops are filtered before
  * this planner. No mutations to Fn until all allocation/CFG checks succeed. */
 static void plan_scoped_mem2reg(Fn *s) {
-  enum { MAX_BLOCKS=1024, MAX_VALUES=16384, MAX_SLOTS=512, MAX_EDGES=4096,
+  enum { MAX_BLOCKS=1024, MAX_VALUES=65536, MAX_SLOTS=2048, MAX_EDGES=4096,
          MAX_PASSES=64, WORDS=MAX_SLOTS/64 };
   typedef uint64_t Bits[WORDS];
   typedef struct { unsigned from, to, next_out, next_in; } Edge;
@@ -20,7 +20,8 @@ static void plan_scoped_mem2reg(Fn *s) {
   Edge *edges=calloc(MAX_EDGES+1,sizeof *edges);
   unsigned *by_id=calloc(c->next_id,sizeof *by_id), *queue=calloc(c->len,sizeof *queue);
   Slot *slots=calloc(MAX_SLOTS+1,sizeof *slots);
-  unsigned count=0,nedges=0;
+  unsigned count=0,nedges=0,nindirect=0;
+  unsigned indirect_src[MAX_BLOCKS];
   Bits candidates={0},reads={0};
   if(!blocks||!edges||!by_id||!queue||!slots)goto done;
   for(unsigned id=1;id<c->next_id;++id){
@@ -41,6 +42,12 @@ static void plan_scoped_mem2reg(Fn *s) {
     else if(term->op==CIR_SWITCH){
       if(!term->dispatch||term->dispatch->count>=MAX_EDGES)goto done;
       n=(unsigned)term->dispatch->count+1;
+    }else if(term->op==CIR_INDIRECT_JUMP){
+      /* A computed goto can enter any labelled block. Keep the explicit
+         edge list small and carry the unknown edges as one intersection
+         of the must-def state at every indirect source below. */
+      if(!s->indirect_mem2reg)goto done;
+      indirect_src[nindirect++]=b;
     }else if(term->op!=CIR_RETURN&&term->op!=CIR_UNREACHABLE)goto done;
     if(n>MAX_EDGES-nedges)goto done;
     for(unsigned j=0;j<n;++j){
@@ -75,6 +82,11 @@ static void plan_scoped_mem2reg(Fn *s) {
       unsigned t=edges[e].to;
       if(!blocks[t].reached){ blocks[t].reached=true;queue[nqueue++]=t; }
     }
+  if(nindirect){
+    /* Unknown targets: every block is reachable, in index order. */
+    nqueue=0;
+    for(unsigned b=0;b<c->len;++b){ blocks[b].reached=true;queue[nqueue++]=b; }
+  }
   /* Start with the greatest must-def lattice value; the real entry has no
    * incoming values even if a backedge happens to point at the entry. */
   for(unsigned b=0;b<c->len;++b)
@@ -83,12 +95,18 @@ static void plan_scoped_mem2reg(Fn *s) {
   bool changed=true;
   for(unsigned pass=0;changed&&pass<MAX_PASSES;++pass){
     changed=false;
+    Bits indirect={0};
+    for(unsigned w=0;w<words;++w){
+      indirect[w]=UINT64_MAX;
+      for(unsigned j=0;j<nindirect;++j)indirect[w]&=blocks[indirect_src[j]].out[w];
+    }
     for(unsigned q=1;q<nqueue;++q){
       BlockInfo *g=&blocks[queue[q]];
       for(unsigned w=0;w<words;++w){
         uint64_t in=UINT64_MAX;
         for(unsigned e=g->pred;e;e=edges[e].next_in)
           if(blocks[edges[e].from].reached)in&=blocks[edges[e].from].out[w];
+        if(nindirect)in&=indirect[w];
         uint64_t out=in|g->defs[w];changed|=out!=g->out[w];g->out[w]=out;
       }
     }

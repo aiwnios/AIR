@@ -106,7 +106,7 @@ typedef struct {
   const struct AsmPlacement *placement;
   PlacementMark *placement_marks,**asm_proof;
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
-  bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg;
+  bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg;
   unsigned promoted_locals;
   bool rematerialize_frame;
   bool wasm_table; /* function address taken or indirect call lowered */
@@ -1948,12 +1948,16 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
        them: a call can mutate the pointee, never the unexposed slot. */
     if(scoped&&i->op==CIR_TLS_ADDR)return false;
     switch(i->op){
-    case CIR_ASM:case CIR_X64_PAUSE:case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
-    case CIR_ATOMIC_OP:case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:
+    case CIR_ASM:case CIR_X64_PAUSE:case CIR_ATOMIC_OP:case CIR_FRAME_ADDRESS:case CIR_RETURN_ADDRESS:
     case CIR_GNU_SETJMP:case CIR_GNU_LONGJMP:
     case CIR_STACK_SAVE:case CIR_STACK_RESTORE:case CIR_VLA_ALLOC:case CIR_ALLOCA:
     case CIR_VA_START:case CIR_VA_ARG:case CIR_VA_COPY:case CIR_VA_END:
       return false;
+    case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
+      /* The scoped planner models computed-goto targets as an intersection
+         over every indirect source; other passes still decline. */
+      if(!scoped)return false;
+      break;
     default:break;
     }
   }
@@ -2412,6 +2416,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,options,false,false);
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
+      s.indirect_mem2reg=options->indirect_mem2reg;
       s.rematerialize_frame=s.forward_local_stores&&!options->debug_input&&
         !options->async_unwind&&!s.src->variadic&&!s.src->has_alloca&&!s.src->noipa;
       s.prefer_c_fallthrough=options->prefer_c_fallthrough&&s.code_model!=CIR_ABSOLUTE_KERNEL;
