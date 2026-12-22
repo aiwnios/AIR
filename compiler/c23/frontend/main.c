@@ -263,6 +263,7 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--air-cfg-thread"))air_cfg_thread=1;
     else if(!strcmp(a,"--no-air-cfg-thread"))air_cfg_thread=-1;
     else if(!strcmp(a,"--air-cmov"))cir_options.air_cmov=true;
+    else if(!strcmp(a,"--air-local-slots"))cir_options.air_local_slots=true;
     else if(!strcmp(a,"--air-opt-stats"))cir_options.opt_stats=true;
     else if(!strcmp(a,"-O")||!strcmp(a,"-O1")){opt_tier=1;heavy=false;}
     else if(!strcmp(a,"-O2")){opt_tier=2;heavy=false;}

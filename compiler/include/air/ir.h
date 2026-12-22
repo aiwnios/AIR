@@ -333,7 +333,10 @@ enum {
   AIR_X64_OPT_CFG_THREAD = 128u,
   /* Apply the documented x64 cost table to SELECT: branch when cheaper,
    * and never speculate a call or memory-reading arm behind a cmov. */
-  AIR_X64_OPT_CMOV_COST = 256u
+  AIR_X64_OPT_CMOV_COST = 256u,
+  /* Promote private block-local frame slots to SSA values inside their
+   * block. Zero keeps every local as ordinary frame memory. */
+  AIR_X64_OPT_LOCAL_SLOTS = 512u
 };
 typedef struct {
   unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;

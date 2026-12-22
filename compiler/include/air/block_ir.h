@@ -1395,6 +1395,91 @@ static int air_coalesce_slot_copies(AirFunction *f, AirAllocation *a) {
   return 1;
 }
 
+/* First increment of block-local slot promotion (docs/x64-block-local-
+ * slot-promotion.md). A private frame slot whose every access is a direct
+ * 8-byte LOAD/STORE in one block, with at least two accesses and no call,
+ * raw asm, bounds check or indirect jump in that block, is rewritten to SSA
+ * inside the block: stores disappear and later loads alias the stored value.
+ * The slot is block-local, so no writeback is needed. Returns the number of
+ * promoted slots. Gated by AIR_X64_OPT_LOCAL_SLOTS. */
+enum { AIR_LOCAL_SLOT_MAX = 256 };
+typedef struct {
+  int64_t off;
+  unsigned block, count;
+  int blocked;
+} AirLocalSlot;
+
+static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
+  if (!(f->x64_opt_flags & AIR_X64_OPT_LOCAL_SLOTS) || f->nasms || f->npins ||
+      f->bc_fail_fn || f->x64_gnu_setjmp) return 0;
+  AirLocalSlot slots[AIR_LOCAL_SLOT_MAX];
+  unsigned nslots = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    for (unsigned i = b->start; i < b->end; i++) {
+      const AirValue *v = &f->v[i];
+      int n = air_arity(v->op);
+      unsigned src[3] = {v->a, v->b, v->c};
+      for (int j = 0; j < n; j++) {
+        if (f->v[src[j]].op != AIR_FRAME_ADDR) continue;
+        int64_t off = (int64_t)f->v[src[j]].imm;
+        unsigned si = 0;
+        while (si < nslots && slots[si].off != off) si++;
+        if (si == nslots) {
+          if (nslots == AIR_LOCAL_SLOT_MAX) return 0;
+          slots[nslots++] = (AirLocalSlot){.off=off};
+        }
+        AirLocalSlot *e = &slots[si];
+        int direct = j == 0 && (v->op == AIR_LOAD || v->op == AIR_STORE) &&
+                     (unsigned)(v->aux & 15) == 8 && !(v->aux & 32) &&
+                     (v->op == AIR_LOAD ? air_int_width(v->type)
+                                       : air_int_width(f->v[v->b].type)) == 64;
+        if (!direct || (e->count && e->block != k)) e->blocked = 1;
+        else { e->block = k; e->count++; }
+      }
+    }
+  }
+  unsigned *alias = (unsigned *)malloc((size_t)f->nv * sizeof *alias);
+  if (!alias) return 0;
+  unsigned promoted = 0;
+  for (unsigned si = 0; si < nslots; si++) {
+    AirLocalSlot *e = &slots[si];
+    if (e->blocked || e->count < 2) continue;
+    AirBlock *b = &f->block[e->block];
+    int forbidden = b->exit == AIR_JMPI || b->exit == AIR_SWITCH;
+    for (unsigned i = b->start; i < b->end && !forbidden; i++)
+      switch (f->v[i].op) {
+      case AIR_CALL: case AIR_RAW_ASM: case AIR_BOUNDS_CHECK:
+      case AIR_STACK_ALLOC: case AIR_WASM_TRY: case AIR_WASM_LONGJMP:
+        forbidden = 1; break;
+      default: break;
+      }
+    if (forbidden) continue;
+    for (unsigned i = b->start; i < b->end; i++) alias[i] = i;
+    unsigned current = UINT32_MAX;
+    for (unsigned i = b->start; i < b->end; i++) {
+      AirValue *v = &f->v[i];
+      int n = air_arity(v->op);
+      if (n >= 1) v->a = alias[v->a];
+      if (n >= 2) v->b = alias[v->b];
+      if (n == 3) v->c = alias[v->c];
+      if (v->op == AIR_LOAD && f->v[v->a].op == AIR_FRAME_ADDR &&
+          (int64_t)f->v[v->a].imm == e->off) {
+        if (current != UINT32_MAX) { alias[i] = current; v->op = AIR_NOP; }
+        else current = i;
+      } else if (v->op == AIR_STORE && f->v[v->a].op == AIR_FRAME_ADDR &&
+                 (int64_t)f->v[v->a].imm == e->off) {
+        current = v->b;
+        v->op = AIR_NOP;
+      }
+    }
+    air_liveness_block(f, a, b);
+    promoted++;
+  }
+  free(alias);
+  return (int)promoted;
+}
+
 /* Cheap per-block optimization pass:
  * 1. Copy & identity propagation (x+0, x-0, x*1, x|0, x^0, x&-1, COPY).
  * 2. Integer constant folding and same-SSA-value identities.
@@ -1873,6 +1958,8 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     air_optimizer_scratch_dispose(&temporary);
     return 1;
   }
+  if (f->x64_opt_flags & AIR_X64_OPT_LOCAL_SLOTS)
+    (void)air_promote_block_local_slots(f, alloc);
   if (edge_candidate && !opaque_edges) {
     for (unsigned i = 0; i < f->nv; i++) {
       if (f->v[i].op != AIR_LADDR) continue;
