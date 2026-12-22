@@ -13,7 +13,7 @@
 /* Original source infrastructure; tokens own immutable, NUL-terminated spelling. */
 #include "air/token.h"
 typedef AirSourceLoc SrcLoc;
-enum { FE_X64_CRC32=1, FE_X64_BMI=2, FE_X64_BMI2=4 };
+enum { FE_X64_CRC32=1, FE_X64_BMI=2, FE_X64_BMI2=4, FE_X64_FMA=8 };
 typedef AirTokenKind TokenKind;
 /* C frontend names for the shared token kinds. */
 enum {

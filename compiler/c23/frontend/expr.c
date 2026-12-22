@@ -1298,7 +1298,9 @@ static Expr *builtin(Parser *p,Tok t){
         Expr *e=library_designator(t,single?"fmaf":"fma",fp,args,3,false);
         e->var->ieee_fma_builtin=p->options&&p->options->no_math_errno&&
             !p->options->llvm_ir&&(p->options->target==FE_TARGET_AARCH64||
-                                   p->options->target==FE_TARGET_RV64);
+                                   p->options->target==FE_TARGET_RV64||
+                                   (p->options->target==FE_TARGET_X86_64&&
+                                    !p->options->no_sse));
         return e;
     }
     if(fe_eq(t,"__builtin_ia32_movntdq")){

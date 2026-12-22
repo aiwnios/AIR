@@ -281,6 +281,7 @@ typedef struct {
   int saved_xmm_base_disp; /* negative disp from rbp for saved_xmm_list[0] (16B each) */
   int pin_base_disp;   /* negative disp from rbp for pin[0] */
   int var_base_disp;   /* negative disp from rbp for var_slot[0] */
+  int fma_lit_disp;  /* private third-operand home for an unallocated literal */
   int spill_base_disp; /* negative disp from rbp for spill[0] */
   int call_tmp_disp;   /* negative disp from rbp for indirect-call fallback when all volatile regs are pinned/busy */
   int va_base_disp;   /* register-save area, zero when inactive */
@@ -1530,6 +1531,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   L->var_base_disp = -off;
   off += (int)a->slots * 8;
   L->spill_base_disp = -off;
+  for (unsigned i = 0; i < f->nv; ++i) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_FMA && a->reg[v->c] < 0 && f->v[v->c].op == AIR_IMM) {
+      off += 8;
+      L->fma_lit_disp = -off;
+      break;
+    }
+  }
   if (L->pinned_mask && a->has_calls) {
     off += 8;
     L->call_tmp_disp = -off;
@@ -1576,7 +1585,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                     L->n_saved_gprs == 0 && L->n_saved_xmms == 0 &&
                     f->npins == 0 && a->var_slots == 0 && a->slots == 0 &&
                     f->extra_frame == 0 && f->frame_size == 0 && f->neg_span == 0 &&
-                    f->nasms == 0;
+                    f->nasms == 0 && !L->fma_lit_disp;
   free(clobber_records);
   return 1;
 }
@@ -2928,6 +2937,29 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         unsigned op = v->op == AIR_FADD ? 0x58u : v->op == AIR_FSUB ? 0x5cu
                     : v->op == AIR_FMUL ? 0x59u : 0x5eu;
         x64_scalar_op(s, op, dst, rhs, v->type == AIR_F32);
+        x64_store_result_xmm(s, a, L, i, dst);
+        break;
+      }
+      case AIR_FMA: {
+        /* Reserve the accumulator independently of RA output aliases. A
+           third spilled source stays in its own home, and a literal uses
+           the private frame cell, so no third scratch XMM is required. */
+        const unsigned dst = x64_xmm_tmp0;
+        unsigned lhs = x64_read_xmm(s, f, a, L, v->a, dst);
+        x64_movapd(s, dst, lhs);
+        unsigned rhs = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp1);
+        int add = a->reg[v->c];
+        int32_t add_disp = 0;
+        if (add < 0) {
+          if (f->v[v->c].op == AIR_IMM) {
+            add_disp = L->fma_lit_disp;
+            x64_imm(s, L->tmp0, f->v[v->c].imm);
+            x64_store_mem(s, 5 /* rbp */, add_disp, L->tmp0, 8);
+          } else {
+            add_disp = x64_spill_disp(L, a->spill[v->c]);
+          }
+        }
+        x64_fmadd213(s, dst, rhs, add, add_disp, v->type == AIR_F32);
         x64_store_result_xmm(s, a, L, i, dst);
         break;
       }

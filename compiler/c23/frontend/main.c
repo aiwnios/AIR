@@ -172,6 +172,11 @@ int main(int argc,char **argv) {
         fe_error((SrcLoc){0},"invalid -mtls-model=: %s",a+12);
       o.tls_model_spec=a+12;
     }
+    else if(!strcmp(a,"-mfma")||!strcmp(a,"-mno-fma")){
+      if(!strcmp(a,"-mfma"))o.x64_isa|=FE_X64_FMA;
+      else o.x64_isa&=(unsigned char)~FE_X64_FMA;
+      explicit_x64_isa=true;
+    }
     else if(!strcmp(a,"-mbmi")||!strcmp(a,"-mno-bmi")||!strcmp(a,"-mbmi2")||!strcmp(a,"-mno-bmi2")){
       unsigned char bit=a[strlen(a)-1]=='2'?FE_X64_BMI2:FE_X64_BMI;
       if(!strncmp(a,"-mno-",5))o.x64_isa&=(unsigned char)~bit;

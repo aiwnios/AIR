@@ -256,7 +256,8 @@ enum {
 /* Optional ISA features promised by the target, never inferred from the
  * compiler host. AVX2 includes OS support for saving the YMM state;
  * E2K_QP is the E8C2/v5 quad-packed instruction set. */
-enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u, AIR_FEATURE_E2K_QP = 4u };
+enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u, AIR_FEATURE_E2K_QP = 4u,
+       AIR_FEATURE_X64_FMA3_AOT = 8u };
 #if AIR_EXPERIMENTAL_E2K_SSA
 enum { AIR_E2K_SSA_FRAME = 1u };
 #endif

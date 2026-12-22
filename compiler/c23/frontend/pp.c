@@ -569,6 +569,7 @@ static void from_string(PP *,const char *);
  * macro alone must never turn on an instruction on a baseline function. */
 static const struct {const char *name,*macro;unsigned bit;} x64_options[]={
   {"crc32","__CRC32__",FE_X64_CRC32},{"bmi","__BMI__",FE_X64_BMI},{"bmi2","__BMI2__",FE_X64_BMI2},
+  {"fma","__FMA__",FE_X64_FMA},
 };
 static void set_x64_isa(PP *p,unsigned isa) {
   unsigned changed=p->x64_isa^isa;p->x64_isa=(unsigned char)isa;

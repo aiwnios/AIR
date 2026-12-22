@@ -909,6 +909,18 @@ static inline void x64_vex_ymm(X64Stream *s, unsigned map, unsigned pp,
   x64_put(s, (reg < 8 ? 0x80 : 0) | 0x40 | (rm < 8 ? 0x20 : 0) | map,1);
   x64_put(s, ((~src1 & 15u) << 3) | 4u | pp,1);
 }
+/* VFMADD213SS/SD xmmDst, xmmMul, xmmAdd/m32/m64. A negative add
+ * register selects the rbp-based scalar stack home. */
+static inline void x64_fmadd213(X64Stream *s, unsigned dst, unsigned mul,
+                               int add, int32_t disp, int is_f32) {
+  unsigned rm = add < 0 ? 5u : (unsigned)add;
+  x64_put(s, 0xc4, 1);
+  x64_put(s, (dst < 8 ? 0x80 : 0) | 0x40 | (rm < 8 ? 0x20 : 0) | 2, 1);
+  x64_put(s, (is_f32 ? 0 : 0x80) | ((~mul & 15u) << 3) | 1, 1);
+  x64_put(s, 0xa9, 1);
+  if (add < 0) x64_mem_disp(s, dst, rm, disp);
+  else x64_put(s, x64_modrm(dst, rm), 1);
+}
 static inline void x64_memcmp_avx2(X64Stream *s, unsigned out, unsigned lhs,
                                    unsigned rhs, unsigned acc, unsigned tmp, unsigned size) {
   for (unsigned j=0; j*32<size; j++) {

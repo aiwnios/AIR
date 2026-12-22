@@ -27,8 +27,9 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (!f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
   for (unsigned i=0;i<f->nv;++i)
     if (f->v[i].op==AIR_FMA &&
-        target!=AIR_TARGET_AARCH64 && target!=AIR_TARGET_RV64)
-      return air_compile_fail(error,"explicit IEEE FMA requires AArch64 or RV64GC native target",
+        target!=AIR_TARGET_AARCH64 && target!=AIR_TARGET_RV64 &&
+        !(target==AIR_TARGET_X64_SYSV && relocs && (f->target_features & AIR_FEATURE_X64_FMA3_AOT) && !f->x64_no_sse))
+      return air_compile_fail(error,"explicit IEEE FMA requires AArch64, RV64GC or x64 SysV FMA3 AOT target",
                               (unsigned)f->v[i].line);
   for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].x64_tls_gd &&
       (target!=AIR_TARGET_X64_SYSV || !relocs))

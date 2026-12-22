@@ -290,7 +290,7 @@ static const char *const frontend_flags[]={
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
     "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
     "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-mno-sse2",
-    "-mbmi","-mno-bmi","-mbmi2","-mno-bmi2",
+    "-mbmi","-mno-bmi","-mbmi2","-mno-bmi2","-mfma","-mno-fma",
     "-mlong-double-64","-mlong-double-80",
     "-mno-red-zone","-mskip-rax-setup","-mno-skip-rax-setup","-mpreferred-stack-boundary=3","-mno-80387","-mno-fp-ret-in-387","-mno-mmx","-mno-avx","-mno-avx2",
     "-mno-3dnow","-mtune=generic","-fasynchronous-unwind-tables","-fno-asynchronous-unwind-tables","-fno-unwind-tables",

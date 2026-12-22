@@ -947,7 +947,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
     CirType *types=nargs>16?fe_alloc(nargs*sizeof *types):types_buf;
     for(size_t n=0;n<nargs;n++){args[n]=get(s,cargs[n]);types[n]=ctypes?ctypes[n]:s->values[cargs[n]].type;}
     if(i->call&&i->call->native_ieee_fma&&
-       (s->target==CIR_TARGET_AARCH64||s->target==CIR_TARGET_RV64)&&
+       (s->target==CIR_TARGET_AARCH64||s->target==CIR_TARGET_RV64||
+        (s->target==CIR_TARGET_X86_64&&(s->f.target_features&AIR_FEATURE_X64_FMA3_AOT)))&&
        i->sym&&!i->a&&!i->call_flags&&nargs==3&&
        t.kind==CIR_FLOAT&&(t.bits==32||t.bits==64)&&
        !strcmp(i->sym,t.bits==32?"fmaf":"fma")&&
@@ -2320,6 +2321,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         }
         if(options->async_unwind){s.f.x64_cfi=record_cfi;s.f.x64_cfi_context=&s;}
         s.f.x64_no_sse=options->no_sse;s.f.x64_no_x87=options->no_x87;
+        if(!options->no_sse&&(s.src->x64_isa&FE_X64_FMA))
+          s.f.target_features|=AIR_FEATURE_X64_FMA3_AOT;
         s.f.x64_realign_rsp=options->kernel_stack8;
         s.f.x64_skip_rax_setup=options->skip_rax_setup;
         if(options->schedule==CIR_SCHEDULE_FULL)s.f.x64_opt_flags|=AIR_X64_OPT_NO_EGRAPH;
