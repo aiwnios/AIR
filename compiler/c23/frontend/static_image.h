@@ -2,6 +2,14 @@
 #define AIR_C23_STATIC_IMAGE_H
 #include "cir.h"
 
+/* Only live while constructing one source translation unit. Ordinals in
+   slots survive growth of the module's append-only data array. */
+typedef struct CirLiteralIndex {
+    size_t *slots;
+    size_t cap, used, indexed;
+    bool disabled;
+} CirLiteralIndex;
+
 /* A C static object before assigning CIR symbol numbers. bytes owns the
    target-order contents, with zeros under each relocation. The consumer must
    intern literal objects by AST identity, not by NUL-terminated spelling. */

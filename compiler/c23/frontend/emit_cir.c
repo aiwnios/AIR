@@ -778,6 +778,8 @@ static bool crestrict_byte_pair(const Var *v,const Type *ft){
 }
 
 void fe_lower_cir(CirModule *m,Var *globals){
+  CirLiteralIndex literal_index={0};
+  m->literal_index=&literal_index;
   if(m->constant_byte_order!=CIR_BYTES_UNKNOWN)
     for(Var *v=globals;v;v=v->next)
       if(v->kind==V_FUNCTION)cfold_const_bytes(v,m->constant_byte_order);
@@ -867,4 +869,6 @@ void fe_lower_cir(CirModule *m,Var *globals){
   cprivate_bool_branches(m);
   cprune_unused_private_definitions(m);
   cinherit_kernel_init_section(m);
+  m->literal_index=NULL;
+  free(literal_index.slots);
 }

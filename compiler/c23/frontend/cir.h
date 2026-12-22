@@ -239,6 +239,7 @@ typedef struct {
   bool kernel_image; /* non-PIC, statically bound kernel definitions */
   bool conserve_stack; /* use ABI-owned parameter homes rather than duplicate */
   bool lto; /* carry source ABI signatures for the private cross-TU pass */
+  struct CirLiteralIndex *literal_index; /* transient construction scratch; never serialized */
 } CirModule;
 
 typedef enum {

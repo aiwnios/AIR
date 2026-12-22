@@ -136,6 +136,10 @@ if(AIR_BUILD_TESTS)
     set_tests_properties(air_rule_source_fuzz PROPERTIES LABELS "fuzz" TIMEOUT 300)
   endif()
   if(AIR_BUILD_C23)
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME air_c23_literal_pool COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/literal-pool/check.py" "$<TARGET_FILE:airc23-fe>")
+    endif()
     add_test(NAME air_c23_native_volatile COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_volatile.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_volatile PROPERTIES SKIP_RETURN_CODE 77)

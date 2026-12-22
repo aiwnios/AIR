@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <math.h>
 #include <setjmp.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {const Expr *plus,*minus;uint64_t bias;} Address;
@@ -255,16 +256,83 @@ const char *cir_c_label(CirModule *m,const Var *fn,const char *label){
         for(;*p;p++){*tail++=hex[*p>>4];*tail++=hex[*p&15];}}
     *tail=0;return s;
 }
-const char *cir_string_literal(CirModule *m,const Expr *e){
-    /* C allows pooling string literals. Matching bytes AND alignment keeps a
-       UTF-32 literal from borrowing insufficiently aligned byte-string data. */
-    const char prefix[]=".Lc23_string.";
+static const char literal_prefix[]=".Lc23_string.";
+
+static bool literal_candidate(const CirData *d){
+    return d->readonly && d->internal && d->bytes &&
+           !strncmp(d->name,literal_prefix,sizeof(literal_prefix)-1);
+}
+
+static size_t literal_hash(const unsigned char *p,size_t n,size_t align){
+    uint64_t h=UINT64_C(14695981039346656037)^align;
+    for(size_t i=0;i<n;i++)h=(h^p[i])*UINT64_C(1099511628211);
+    return (size_t)(h^(h>>32));
+}
+
+/* Empty slots hold zero. Compare the complete bytes, not a C string or
+   a hash alone; equal byte strings with different alignment stay distinct. */
+static size_t *literal_probe(const CirModule *m,const CirLiteralIndex *ix,
+                            const unsigned char *p,size_t n,size_t align){
+    size_t mask=ix->cap-1, pos=literal_hash(p,n,align)&mask;
+    while(ix->slots[pos]){
+        const CirData *d=&m->data[ix->slots[pos]-1];
+        if(d->size==n && d->align==align && !memcmp(d->bytes,p,n))break;
+        pos=(pos+1)&mask;
+    }
+    return &ix->slots[pos];
+}
+
+static bool literal_grow(const CirModule *m,CirLiteralIndex *ix){
+    if(ix->cap>SIZE_MAX/2/sizeof(*ix->slots))return false;
+    size_t cap=ix->cap?2*ix->cap:32;
+    size_t *next=calloc(cap,sizeof(*next));
+    if(!next)return false;
+    size_t *old=ix->slots,oldcap=ix->cap;
+    ix->slots=next;ix->cap=cap;
+    for(size_t j=0;j<oldcap;j++)if(old[j]){
+        const CirData *d=&m->data[old[j]-1];
+        *literal_probe(m,ix,d->bytes,d->size,d->align)=old[j];
+    }
+    free(old);return true;
+}
+
+/* Index *all* newly appended eligible data in source order. A caller can
+   have emitted a compatible object with its own assembler spelling; the old
+   linear search chose the earliest eligible object, even in that case. */
+static bool literal_sync(const CirModule *m,CirLiteralIndex *ix){
+    for(;ix->indexed<m->ndata;ix->indexed++){
+        const CirData *d=&m->data[ix->indexed];
+        if(!literal_candidate(d))continue;
+        if(ix->used>=ix->cap/2 && !literal_grow(m,ix))return false;
+        size_t *slot=literal_probe(m,ix,d->bytes,d->size,d->align);
+        if(!*slot){*slot=ix->indexed+1;ix->used++;}
+    }
+    return true;
+}
+
+static const char *literal_find(const CirModule *m,const Expr *e){
+    const unsigned char *bytes=(const unsigned char *)e->str_bytes;
+    CirLiteralIndex *ix=m->literal_index;
+    if(ix && !ix->disabled && m->ndata>=32){
+        if(literal_sync(m,ix)){
+            size_t id=ix->cap?*literal_probe(m,ix,bytes,e->len,e->type->align):0;
+            return id?m->data[id-1].name:NULL;
+        }
+        /* The index is optional. Its allocation failure must not change the
+           matching rule or prevent lowering when the original path works. */
+        free(ix->slots);ix->slots=NULL;ix->disabled=true;
+    }
     for(size_t i=0;i<m->ndata;i++){
         const CirData *d=&m->data[i];
-        if(d->readonly&&d->internal&&d->size==e->len&&d->align==e->type->align&&d->bytes&&
-           !strncmp(d->name,prefix,sizeof(prefix)-1)&&!memcmp(d->bytes,e->str_bytes,e->len))return d->name;
+        if(d->size==e->len && d->align==e->type->align && literal_candidate(d) &&
+           !memcmp(d->bytes,bytes,e->len))return d->name;
     }
-    char n[64];snprintf(n,sizeof(n),"%s%zu",prefix,m->ndata);
+    return NULL;
+}
+const char *cir_string_literal(CirModule *m,const Expr *e){
+    const char *found=literal_find(m,e);
+    if(found)return found;
+    char n[64];snprintf(n,sizeof(n),"%s%zu",literal_prefix,m->ndata);
     const char *name=fe_copy(n,strlen(n));
     cir_add_data(m,(CirData){.name=name,.size=e->len,.align=e->type->align,.internal=true,.readonly=true,.bytes=(const unsigned char *)e->str_bytes});
     return name;
