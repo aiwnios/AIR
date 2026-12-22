@@ -2005,9 +2005,8 @@ static void test_native_sched_policy(void) {
   static const AirTarget targets[] = {AIR_TARGET_X64_SYSV, AIR_TARGET_X64_WIN64,
     AIR_TARGET_AARCH64, AIR_TARGET_RV64, AIR_TARGET_S390X};
   for (unsigned i=0; i<AIR_ARRAY_COUNT(targets); ++i) {
-    AirFunction f = {0};
     for (unsigned aot=0; aot<=1; ++aot) {
-      f.is_aot=aot;
+      AirFunction f = {.is_aot=aot};
       f.x64_opt_flags=AIR_X64_OPT_VIRTUAL_SSA;
       assert(air_native_sched_mode(&f,targets[i])==(aot?AIR_SCHED_MODE_EGRAPH:AIR_SCHED_MODE_FAST));
       f.x64_opt_flags|=AIR_X64_OPT_NO_EGRAPH;
