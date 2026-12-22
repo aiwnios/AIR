@@ -506,9 +506,63 @@ static void test_instrument_fn_guards_and_roundtrip(void) {
   remove(prof_path);
 }
 
+/* Quiescent plain-owner counters and atomic-owner counters exercise the
+ * small and grown snapshot buffers, without relying on concurrent timing. */
+static void test_pgo_session_snapshot_counts(void) {
+  enum { SMALL = 2, LARGE = 65, TOTAL = SMALL + LARGE + 1 };
+  char path[256], lock_path[288];
+#if defined(__linux__)
+  snprintf(path, sizeof path, "/tmp/test_air_pgo_snapshot_%lu.aipgo",
+           (unsigned long)getpid());
+#else
+  snprintf(path, sizeof path, "test_air_pgo_snapshot.aipgo");
+#endif
+  snprintf(lock_path, sizeof lock_path, "%s.lock", path);
+  remove(path);
+  remove(lock_path);
+
+  _Alignas(8) uint64_t counters[TOTAL] = {3, 5};
+  AirPgoSession sess;
+  air_pgo_session_init(&sess, counters, TOTAL);
+  const uint64_t build_id = air_pgo_build_id(0x3003u);
+  air_pgo_session_set_build_id(&sess, build_id);
+  uint32_t base;
+  assert(air_pgo_map_alloc(&sess.map, "solo", SMALL, 11u, &base) && !base);
+  assert(air_pgo_map_alloc(&sess.map, "shared", LARGE, 12u, &base) && base == SMALL);
+  assert(air_pgo_map_alloc(&sess.map, "cold_tail", 1u, 13u, &base) && base == TOTAL - 1);
+  for (unsigned k = 0; k < LARGE; k++) {
+    __atomic_fetch_add(&counters[SMALL + k], k + 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&counters[SMALL + k], k + 1u, __ATOMIC_RELAXED);
+  }
+
+  AirPgoFlushStats stats = {0};
+  assert(air_pgo_session_flush(&sess, path, &stats));
+  assert(stats.total_fns == 3 && stats.executed_fns == 2);
+  assert(stats.run_execs == UINT64_C(8) + LARGE * (LARGE + 1u));
+  assert(!air_pgo_session_flush(&sess, path, NULL));
+
+  AirPgoProfile loaded;
+  air_pgo_profile_init(&loaded);
+  assert(air_pgo_profile_load(&loaded, path));
+  assert(air_pgo_profile_get_build_id(&loaded) == build_id);
+  assert(loaded.total_execs == stats.run_execs);
+  uint64_t observed[LARGE];
+  assert(air_pgo_profile_find_ex(&loaded, "solo", 11u, SMALL, observed, NULL, NULL));
+  assert(observed[0] == 3 && observed[1] == 5);
+  assert(air_pgo_profile_find_ex(&loaded, "shared", 12u, LARGE, observed, NULL, NULL));
+  for (unsigned k = 0; k < LARGE; k++) assert(observed[k] == 2u * (k + 1u));
+  assert(air_pgo_profile_find_ex(&loaded, "cold_tail", 13u, 1u, observed, NULL, NULL));
+  assert(observed[0] == 0);
+  air_pgo_profile_free(&loaded);
+  air_pgo_session_free(&sess);
+  remove(path);
+  remove(lock_path);
+}
+
 int main(void) {
   test_pgo_map_serialize_roundtrip();
   test_pgo_map_interleaved_rollback();
   test_instrument_fn_guards_and_roundtrip();
+  test_pgo_session_snapshot_counts();
   return 0;
 }

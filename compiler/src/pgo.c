@@ -1601,7 +1601,8 @@ void air_pgo_session_use_stats(const AirPgoSession *sess, AirPgoUseStats *out) {
 int air_pgo_session_flush(AirPgoSession *sess, const char *gen_path,
                           AirPgoFlushStats *stats_out) {
   if (stats_out) memset(stats_out, 0, sizeof *stats_out);
-  if (!sess || !gen_path || !*gen_path || !sess->counters) return 0;
+  if (!sess || !gen_path || !*gen_path || !sess->counters ||
+      ((uintptr_t)sess->counters & 7u)) return 0;
 
   pgo_lock(&sess->map.lock);
   if (!sess->map.count || sess->map.pending_count) {
@@ -1620,30 +1621,57 @@ int air_pgo_session_flush(AirPgoSession *sess, const char *gen_path,
   uint32_t executed_fns = 0;
   uint32_t total_fns = sess->map.count;
   uint64_t run_execs = 0;
-  int oob = 0;
+  int snapshot_ok = 1;
+  uint64_t small_snapshot[64];
+  uint64_t *large_snapshot = NULL;
+  size_t large_cap = 0;
 
   for (uint32_t i = 0; i < total_fns; i++) {
     const AirPgoMapFn *mf = &sess->map.fns[i];
-    if (mf->base_idx > sess->counter_cap ||
+    if (!mf->nb || mf->nb > AIR_MAX_BLOCKS ||
+        mf->base_idx > sess->counter_cap ||
         mf->nb > sess->counter_cap - mf->base_idx) {
-      oob = 1;
+      snapshot_ok = 0;
       break;
     }
+
+    uint64_t *snapshot = small_snapshot;
+    if (mf->nb > sizeof small_snapshot / sizeof small_snapshot[0]) {
+      if (mf->nb > large_cap) {
+        uint64_t *grown = (uint64_t *)realloc(
+            large_snapshot, (size_t)mf->nb * sizeof *grown);
+        if (!grown) {
+          snapshot_ok = 0;
+          break;
+        }
+        large_snapshot = grown;
+        large_cap = mf->nb;
+      }
+      snapshot = large_snapshot;
+    }
+
+    /* The map lock does not stop generated atomic writers. Sample each
+     * counter once and use that same value for both the totals and the
+     * profile copy. This is not a stop-the-world snapshot. */
     uint64_t fn_sum = 0;
-    for (uint32_t k = 0; k < mf->nb; k++)
-      fn_sum = sat_add_u64(fn_sum, sess->counters[mf->base_idx + k]);
+    for (uint32_t k = 0; k < mf->nb; k++) {
+      snapshot[k] = __atomic_load_n(&sess->counters[mf->base_idx + k],
+                                    __ATOMIC_RELAXED);
+      fn_sum = sat_add_u64(fn_sum, snapshot[k]);
+    }
     if (fn_sum > 0) executed_fns++;
     run_execs = sat_add_u64(run_execs, fn_sum);
 
     if (!air_pgo_profile_add_ex(&run_prof, mf->name, mf->cfg_hash,
-                                &sess->counters[mf->base_idx], mf->nb, NULL)) {
-      oob = 1;
+                                snapshot, mf->nb, NULL)) {
+      snapshot_ok = 0;
       break;
     }
   }
+  free(large_snapshot);
   pgo_unlock(&sess->map.lock);
 
-  int ok = !oob && air_pgo_profile_merge_save(&run_prof, gen_path);
+  int ok = snapshot_ok && air_pgo_profile_merge_save(&run_prof, gen_path);
   if (stats_out) {
     stats_out->executed_fns = executed_fns;
     stats_out->total_fns = total_fns;
