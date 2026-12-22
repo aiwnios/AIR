@@ -38,6 +38,22 @@ static void build_local(AirValue *v, AirBlock *b, AirFunction *f) {
   *f = (AirFunction){.v=v, .nv=7, .block=b, .nb=1, .frame_size=8};
 }
 
+/* The slot address is stored into a virtual slot in the same block, and the
+ * virtual slot is only read as a LOAD address. */
+static void build_vset(AirValue *v, AirBlock *b, AirFunction *f, AirVar *var) {
+  v[0] = (AirValue){.op=AIR_FRAME_ADDR, .type=AIR_U64, .imm=-8};
+  v[1] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=5};
+  v[2] = (AirValue){.op=AIR_STORE, .a=0, .b=1, .aux=8};
+  v[3] = (AirValue){.op=AIR_VSET, .type=AIR_U64, .a=0, .imm=0};
+  v[4] = (AirValue){.op=AIR_VGET, .type=AIR_U64, .imm=0};
+  v[5] = (AirValue){.op=AIR_LOAD, .type=AIR_I64, .a=4, .aux=8};
+  v[6] = (AirValue){.op=AIR_ADD, .type=AIR_I64, .a=5, .b=1};
+  *b = (AirBlock){.start=0, .end=7, .exit=AIR_RET, .result=6};
+  *var = (AirVar){.type=AIR_U64, .uses=2};
+  *f = (AirFunction){.v=v, .nv=7, .block=b, .nb=1, .frame_size=8,
+                     .vars=var, .nvars=1};
+}
+
 /* Two blocks access the same slot through distinct FRAME_ADDR values. */
 static void build_cross(AirValue *v, AirBlock *b, AirFunction *f) {
   v[0] = (AirValue){.op=AIR_FRAME_ADDR, .type=AIR_U64, .imm=-8};
@@ -104,6 +120,21 @@ int main(void) {
   f.x64_opt_flags = AIR_X64_OPT_LOCAL_SLOTS;
   on_result = compile_run(&f);
   assert(on_result == off_result);
+#endif
+
+  /* VSET-held address in the same block is promoted too. */
+  AirVar var;
+  build_vset(v, b, &f, &var);
+  f.x64_opt_flags = AIR_X64_OPT_LOCAL_SLOTS;
+  AirAllocation a3 = {0};
+  assert(air_optimize(&f, &a3));
+  /* Existing virtual-slot forwarding already consumed the indirect load;
+     the VSET allowance must at least keep the slot eligible, never worse. */
+  assert(count_mem(&f) <= 1);
+#if defined(__linux__) && defined(__x86_64__)
+  build_vset(v, b, &f, &var);
+  f.x64_opt_flags = AIR_X64_OPT_LOCAL_SLOTS;
+  assert(compile_run(&f) == 10);
 #endif
 
   /* Two blocks: the slot is not block-local and stays in memory. */

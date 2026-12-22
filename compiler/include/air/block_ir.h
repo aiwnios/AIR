@@ -1407,6 +1407,7 @@ typedef struct {
   int64_t off;
   unsigned block, count;
   int blocked;
+  unsigned vset_var, vset_pos;
 } AirLocalSlot;
 
 static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
@@ -1417,6 +1418,7 @@ static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     for (unsigned i = b->start; i < b->end; i++) {
+      if (!a->last[i]) continue;
       const AirValue *v = &f->v[i];
       int n = air_arity(v->op);
       unsigned src[3] = {v->a, v->b, v->c};
@@ -1427,17 +1429,52 @@ static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
         while (si < nslots && slots[si].off != off) si++;
         if (si == nslots) {
           if (nslots == AIR_LOCAL_SLOT_MAX) return 0;
-          slots[nslots++] = (AirLocalSlot){.off=off};
+          slots[nslots++] = (AirLocalSlot){.off=off, .vset_var=UINT32_MAX};
         }
         AirLocalSlot *e = &slots[si];
         int direct = j == 0 && (v->op == AIR_LOAD || v->op == AIR_STORE) &&
                      (unsigned)(v->aux & 15) == 8 && !(v->aux & 32) &&
                      (v->op == AIR_LOAD ? air_int_width(v->type)
                                        : air_int_width(f->v[v->b].type)) == 64;
-        if (!direct || (e->count && e->block != k)) e->blocked = 1;
-        else { e->block = k; e->count++; }
+        if (direct) {
+          if (e->count && e->block != k) e->blocked = 1;
+          else { e->block = k; e->count++; }
+        } else if (v->op == AIR_VSET && j == 0 && e->vset_var == UINT32_MAX) {
+          /* The slot address is stored into a virtual slot. Allow it only
+             if that slot is a same-block address temporary; validated below. */
+          if (e->count && e->block != k) e->blocked = 1;
+          else { e->block = k; e->vset_var = (unsigned)v->imm; e->vset_pos = i; }
+        } else e->blocked = 1;
       }
     }
+  }
+  /* A VSET-based address is usable only when every read of its virtual
+     slot stays in the same block, after the store, and feeds a LOAD/STORE
+     address. Count those accesses as slot uses. */
+  for (unsigned si = 0; si < nslots; si++) {
+    AirLocalSlot *e = &slots[si];
+    if (e->blocked || e->vset_var == UINT32_MAX) continue;
+    AirBlock *b = &f->block[e->block];
+    unsigned var = e->vset_var, via = 0;
+    for (unsigned i = 0; i < f->nv && !e->blocked; i++) {
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_VSET && (unsigned)v->imm == var && i != e->vset_pos)
+        e->blocked = 1;
+      if (v->op != AIR_VGET || (unsigned)v->imm != var) continue;
+      if (i < b->start || i >= b->end || i < e->vset_pos) { e->blocked = 1; break; }
+      for (unsigned u = 0; u < f->nv; u++) {
+        const AirValue *uv = &f->v[u];
+        int n = air_arity(uv->op);
+        if ((n >= 1 && uv->a == i) || (n >= 2 && uv->b == i) ||
+            (n == 3 && uv->c == i)) {
+          if ((uv->op == AIR_LOAD || uv->op == AIR_STORE) && uv->a == i && n >= 1)
+            via++;
+          else e->blocked = 1;
+          break;
+        }
+      }
+    }
+    if (!e->blocked) e->count += via;
   }
   unsigned *alias = (unsigned *)malloc((size_t)f->nv * sizeof *alias);
   if (!alias) return 0;
@@ -1456,19 +1493,29 @@ static int air_promote_block_local_slots(AirFunction *f, AirAllocation *a) {
       }
     if (forbidden) continue;
     for (unsigned i = b->start; i < b->end; i++) alias[i] = i;
-    unsigned current = UINT32_MAX;
+    unsigned current = UINT32_MAX, vset_seen = UINT32_MAX;
     for (unsigned i = b->start; i < b->end; i++) {
       AirValue *v = &f->v[i];
       int n = air_arity(v->op);
       if (n >= 1) v->a = alias[v->a];
       if (n >= 2) v->b = alias[v->b];
       if (n == 3) v->c = alias[v->c];
-      if (v->op == AIR_LOAD && f->v[v->a].op == AIR_FRAME_ADDR &&
+      if (v->op == AIR_VSET && e->vset_var != UINT32_MAX &&
+          (unsigned)v->imm == e->vset_var && f->v[v->a].op == AIR_FRAME_ADDR &&
           (int64_t)f->v[v->a].imm == e->off) {
+        vset_seen = i;
+        v->op = AIR_NOP;
+        continue;
+      }
+      int via = e->vset_var != UINT32_MAX && vset_seen != UINT32_MAX &&
+                f->v[v->a].op == AIR_VGET && (unsigned)f->v[v->a].imm == e->vset_var;
+      int direct = f->v[v->a].op == AIR_FRAME_ADDR &&
+                   (int64_t)f->v[v->a].imm == e->off;
+      (void)direct;
+      if (v->op == AIR_LOAD && (direct || via)) {
         if (current != UINT32_MAX) { alias[i] = current; v->op = AIR_NOP; }
         else current = i;
-      } else if (v->op == AIR_STORE && f->v[v->a].op == AIR_FRAME_ADDR &&
-                 (int64_t)f->v[v->a].imm == e->off) {
+      } else if (v->op == AIR_STORE && (direct || via)) {
         current = v->b;
         v->op = AIR_NOP;
       }
