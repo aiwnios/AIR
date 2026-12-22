@@ -2696,6 +2696,27 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
   return cir_lower_x87(m);
 }
 
+/* Failed emission must not leave a truncated artifact. The exit-time hook
+   covers fe_error() raised deep inside an emitter; every successful return
+   clears the path after flushing the stream. */
+static const char *pending_output;
+static void discard_pending_output(void){ if(pending_output) remove(pending_output); }
+static void begin_output(const char *path){
+  static int registered;
+  if(!registered){
+    if(atexit(discard_pending_output))
+      fe_error((SrcLoc){0},"cannot register output cleanup");
+    registered=1;
+  }
+  pending_output=path;
+}
+static void finish_output(void){ pending_output=NULL; }
+static void fail_output(FILE *out,const char *path){
+  if(out&&out!=stdout)fclose(out);
+  if(strcmp(path,"-")!=0)remove(path);
+  pending_output=NULL;
+}
+
 FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
   bool no_source_file_asm=false;
   bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm);
@@ -2704,7 +2725,12 @@ FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
      module again only when it was rewritten, after opening output just
      as in the direct emitter path used before. */
   if(rewritten)cir_verify(m);
+  if(out!=stdout)begin_output(path);
   emit_verified_air(out,m,options,no_source_file_asm);
+  if(out!=stdout){
+    if(fflush(out)){ fail_output(out,path); fe_error((SrcLoc){0},"output write failed"); }
+    finish_output();
+  }
   return out;
 }
 
@@ -2853,8 +2879,13 @@ FILE *cir_compile_airbc(const CirModule *m,const char *entry,const char *path){
     fe_error(ordered[0]->loc,"C23 AIRBC: %s: %s",ordered[0]->name,err.message?err.message:"bytecode encoding failed");
   FILE *out=!strcmp(path,"-")?stdout:fopen(path,"wb");
   if(!out)fe_error(ordered[0]->loc,"%s: %s",path,strerror(errno));
-  if(fwrite(buf.bytes,1,buf.size,out)!=buf.size)
+  if(out!=stdout)begin_output(path);
+  if(fwrite(buf.bytes,1,buf.size,out)!=buf.size||(out!=stdout&&fflush(out))){
+    air_bytecode_buffer_dispose(&buf);
+    fail_output(out,path);
     fe_error(ordered[0]->loc,"cannot write AIRBC output: %s",path);
+  }
+  if(out!=stdout)finish_output();
   air_bytecode_buffer_dispose(&buf);
   return out;
 }
@@ -2873,16 +2904,18 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
   if(!asm_in){free(asm_text);fe_error((SrcLoc){0},"cannot read AIR assembly buffer");}
   FILE *out=!strcmp(path,"-")?stdout:fopen(path,"wb");
   if(!out){fclose(asm_in);free(asm_text);fe_error((SrcLoc){0},"%s: %s",path,strerror(errno));}
+  if(out!=stdout)begin_output(path);
   char reason[512]={0};
   const char *src_name=input_name?input_name:"<air>";
   int status=air_ias_assemble(asm_in,out,src_name,0,reason,sizeof reason);
   fclose(asm_in);free(asm_text);
-  if(status){
-    if(out!=stdout)fclose(out);
+  if(status||(out!=stdout&&fflush(out))){
+    fail_output(out,path);
     fe_error((SrcLoc){0},"%s: %s",
              status==1?"unsupported by the integrated assembler":"integrated assembly failed",
              *reason?reason:src_name);
   }
+  if(out!=stdout)finish_output();
   return out;
 }
 
@@ -2894,6 +2927,11 @@ FILE *cir_compile_wasm_module(CirModule *m,const CirOptions *options,const char 
   if(rewritten)cir_verify(m);
   FILE *out=!strcmp(path,"-")?stdout:fopen(path,"wb");
   if(!out)fe_error((SrcLoc){0},"%s: %s",path,strerror(errno));
+  if(out!=stdout)begin_output(path);
   emit_verified_air(out,m,options,no_source_file_asm);
+  if(out!=stdout){
+    if(fflush(out)){ fail_output(out,path); fe_error((SrcLoc){0},"output write failed"); }
+    finish_output();
+  }
   return out;
 }

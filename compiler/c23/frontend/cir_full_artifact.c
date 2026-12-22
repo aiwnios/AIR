@@ -1,5 +1,10 @@
 #include "cir_full_artifact.h"
 #include <stdlib.h>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 /* Filename/debug attribution is intentionally not an ABI feature. The driver
  * must reject debug/instrumented builds before creating this profile. */
@@ -458,7 +463,23 @@ const char *cir_full_artifact_write(FILE *dst,const CirModule *m){
   }
   CirModule view=*m;module(&io,&view);
   if(!io.error)io.error=bindings(m);
-  if(!io.error&&fwrite(io.buf,1,io.n,dst)!=io.n)bad(&io,"cannot write full CIR artifact");
+  if(!io.error){
+    int wrote=fwrite(io.buf,1,io.n,dst)==io.n;
+    int flushed=fflush(dst)==0;
+    if(!wrote||!flushed){
+      bad(&io,"cannot write full CIR artifact");
+      /* The stream has no path, so discard the partial artifact in place
+         rather than leaving a truncated prefix for the caller to consume. */
+      int fd=fileno(dst);
+      if(fd>=0){
+#if defined(_WIN32)
+        (void)_chsize_s(fd,0);
+#else
+        (void)ftruncate(fd,0);
+#endif
+      }
+    }
+  }
   free(io.buf);return diagnostic(&io);
 }
 const char *cir_full_artifact_read(const void *src,size_t bytes,CirFullArtifact *out){

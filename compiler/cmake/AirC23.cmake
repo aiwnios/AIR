@@ -135,6 +135,10 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_oom_no_abort COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/oom_no_abort.py" "$<TARGET_FILE:airc23-fe>")
     set_tests_properties(air_c23_oom_no_abort PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # A failed emission (RLIMIT_FSIZE) must remove its truncated artifact.
+    add_test(NAME air_c23_output_cleanup COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/output_cleanup.py" "$<TARGET_FILE:airc23-fe>")
+    set_tests_properties(air_c23_output_cleanup PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   add_test(NAME air_c23_private_copy_rule COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private-copy/check.py"

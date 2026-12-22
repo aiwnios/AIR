@@ -296,8 +296,8 @@ void cir_dump(FILE *out, const CirModule *m);
 /* Distinct production passes. */
 void fe_lower_cir(CirModule *m, Var *globals);
 unsigned cir_lto_signature(const Type *ft);
-void cir_lto_export(FILE *out,const CirModule *m);
-void cir_thin_export(FILE *out,const CirModule *m);
+int cir_lto_export(FILE *out,const CirModule *m);
+int cir_thin_export(FILE *out,const CirModule *m);
 void cir_lto_import(CirModule *m,const char *own,const Strs *peers);
 bool cir_lower_x87(CirModule *m); /* true if any CIR was rewritten */
 void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections,

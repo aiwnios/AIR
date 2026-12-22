@@ -218,16 +218,20 @@ static size_t export_defs(FILE *out,const CirModule *m,bool thin) {
       fe_error(f->loc,"AIR LTO summary has too many definitions or recipes");
     bytes+=record(out,f->name,n,&r);
   }
-  fputc(0,out);return bytes;
+  fputc(0,out);
+  return ferror(out)?0:bytes;
 }
 
-void cir_lto_export(FILE *out,const CirModule *m) { export_defs(out,m,false); }
+int cir_lto_export(FILE *out,const CirModule *m) {
+  return export_defs(out,m,false)!=0;
+}
 
 static int compare_names(const void *a,const void *b) {
   return strcmp(*(const char *const *)a,*(const char *const *)b);
 }
-void cir_thin_export(FILE *out,const CirModule *m) {
+int cir_thin_export(FILE *out,const CirModule *m) {
   size_t bytes=export_defs(out,m,true)+1;
+  if(bytes==1)return 0;
   /* Record edges by symbol, not call-site count. Repeated calls to one symbol
    * cost a single slot; sort once to give the same projection in every order. */
   enum { SLOTS=2*AIR_C23_THIN_REFS };
@@ -257,6 +261,7 @@ void cir_thin_export(FILE *out,const CirModule *m) {
     fputc((int)n,out);fwrite(names[j],1,n,out);
   }
   fputc(0,out);free(names);free(slots);
+  return !ferror(out);
 }
 
 static _Noreturn void invalid(const char *path) {
@@ -406,9 +411,9 @@ void cir_lto_import(CirModule *m,const char *own,const Strs *peers) {
   char *self=NULL;
   FILE *mem=open_memstream(&self,&self_len);
   if(!mem)fe_error((SrcLoc){0},"cannot regenerate AIR LTO summary");
-  if(original_len>=sizeof thin_magic&&!memcmp(original,thin_magic,sizeof thin_magic))cir_thin_export(mem,m);
-  else cir_lto_export(mem,m);
-  if(ferror(mem)||fclose(mem))fe_error((SrcLoc){0},"cannot finish AIR LTO summary");
+  int exported=original_len>=sizeof thin_magic&&!memcmp(original,thin_magic,sizeof thin_magic)
+                 ?cir_thin_export(mem,m):cir_lto_export(mem,m);
+  if(!exported||ferror(mem)||fclose(mem))fe_error((SrcLoc){0},"cannot finish AIR LTO summary");
   if(self_len!=original_len||memcmp(self,original,self_len))
     fe_error((SrcLoc){0},"AIR LTO summary changed between compilation passes: %s",own);
   Definitions defs={0};
