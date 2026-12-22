@@ -492,6 +492,14 @@ static inline unsigned ae_type_width(AirType t) {
   }
 }
 
+/* Narrow integer identities have their own admission domain. Do not feed
+ * these widths to the general e-graph rules: several of those folds are
+ * intentionally 32/64-bit, including comparisons and constant extension. */
+static inline unsigned ae_narrow_width(AirType t) {
+  unsigned w = air_int_width(t);
+  return w == 8u || w == 16u ? w : 0u;
+}
+
 static inline uint64_t ae_width_mask(unsigned w) {
   return w == 64u ? UINT64_MAX : (w == 32u ? 0xffffffffULL : 1ULL);
 }
@@ -526,6 +534,15 @@ static inline AirCc ae_swap_icmp(AirCc cc) {
 
 static int ae_is_pure_rewritable(const AirValue *v) {
   if (air_is_float_type(v->type)) return 0;
+  if (ae_narrow_width(v->type)) {
+    switch (v->op) {
+    case AIR_IMM: case AIR_COPY:
+    case AIR_ADD: case AIR_SUB: case AIR_MUL:
+    case AIR_AND: case AIR_OR: case AIR_XOR:
+      return v->aux == 0;
+    default: return 0;
+    }
+  }
   if (!ae_type_width(v->type)) return 0;
   switch (v->op) {
   case AIR_IMM:
@@ -1228,6 +1245,53 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
                                        unsigned debug_location,
                                        const AirSchedTarget *t,
                                        unsigned *rewrites) {
+  unsigned narrow = ae_narrow_width(ty);
+  if (narrow) {
+    /* The original payload must be genuinely zero/one, not just its low
+     * bits: narrow values may flow into a wider opaque consumer. Require
+     * the exact signedness and width of all operands, and keep every
+     * conversion, shift, comparison and general arithmetic fold out of
+     * this first tranche. */
+    if (op == AIR_COPY && ca != AE_NONE && ae_type(ae_node(ae, ca)) == ty) {
+      (*rewrites)++;
+      return ca;
+    }
+    if (ca != AE_NONE && cb != AE_NONE &&
+        ae_type(ae_node(ae, ca)) == ty && ae_type(ae_node(ae, cb)) == ty) {
+      if (ae_is_comm(op, aux) && ae_is_const(ae_node(ae, ca)) &&
+          !ae_is_const(ae_node(ae, cb))) {
+        uint16_t tmp = ca; ca = cb; cb = tmp;
+      }
+      if (ae_child_eq(ae, ca, cb)) {
+        AirIntegerEqualRewrite rule = air_integer_equal_rewrite(op, narrow, narrow);
+        if (rule == AIR_EQUAL_LHS) {
+          (*rewrites)++;
+          return ca;
+        }
+        if (rule == AIR_EQUAL_ZERO) {
+          (*rewrites)++;
+          return ae_make_const(ae, ty, 0, line);
+        }
+      }
+      if (ae_is_const(ae_node(ae, cb)) && ae_imm(ae, cb) <= 1u) {
+        AirIntegerRhsRewrite rule = air_integer_rhs_rewrite(
+            op, ae_imm(ae, cb), (UINT64_C(1) << narrow) - 1);
+        if (rule == AIR_RHS_LHS) {
+          (*rewrites)++;
+          return ca;
+        }
+        if (rule == AIR_RHS_ZERO) {
+          (*rewrites)++;
+          return ae_make_const(ae, ty, 0, line);
+        }
+      }
+    }
+    int hit = 0;
+    uint16_t id = ae_intern(ae, op, ty, ca, cb, cc, aux, imm, line,
+                            debug_location, &hit);
+    if (hit) (*rewrites)++;
+    return id;
+  }
   unsigned w = ae_type_width(ty);
   uint64_t mask = ae_width_mask(w);
 
@@ -2233,12 +2297,20 @@ static int aegraph_optimize_region(AirFunction *f,
     const AirValue *v = &f->v[win_lo + i];
     int ar = (v->op == AIR_CALL) ? 0 : air_arity(v->op);
     int pure = ae_is_pure_rewritable(v) && ar <= 3;
-    if (pure && ar >= 1 && (air_is_float_type(f->v[v->a].type) || !ae_type_width(f->v[v->a].type)))
-      pure = 0;
-    if (pure && ar >= 2 && (air_is_float_type(f->v[v->b].type) || !ae_type_width(f->v[v->b].type)))
-      pure = 0;
-    if (pure && ar >= 3 && (air_is_float_type(f->v[v->c].type) || !ae_type_width(f->v[v->c].type)))
-      pure = 0;
+    if (pure && ae_narrow_width(v->type)) {
+      /* Mixed-type operations remain opaque, as do narrow operands of the
+       * pre-existing wide rule domain below. */
+      if (ar >= 1 && f->v[v->a].type != v->type) pure = 0;
+      if (ar >= 2 && f->v[v->b].type != v->type) pure = 0;
+      if (ar >= 3 && f->v[v->c].type != v->type) pure = 0;
+    } else {
+      if (pure && ar >= 1 && (air_is_float_type(f->v[v->a].type) || !ae_type_width(f->v[v->a].type)))
+        pure = 0;
+      if (pure && ar >= 2 && (air_is_float_type(f->v[v->b].type) || !ae_type_width(f->v[v->b].type)))
+        pure = 0;
+      if (pure && ar >= 3 && (air_is_float_type(f->v[v->c].type) || !ae_type_width(f->v[v->c].type)))
+        pure = 0;
+    }
 
     if (pure) {
       uint16_t ca = AE_NONE, cb = AE_NONE, cc = AE_NONE;

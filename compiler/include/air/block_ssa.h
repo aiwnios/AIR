@@ -254,12 +254,15 @@ static void air_ssa_compact_vars(AirFunction *f) {
   f->nvars = count;
 }
 
+#include "block_ssa_large.h"
+
 static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *f,
                                                                    AirAllocation *a,
                                                                    int frame_slots) {
   AirSsaStats stats = {0};
-  if (f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_SSA_LIMIT ||
-      f->nvars > AIR_SSA_LIMIT || f->npins || f->nasms) return stats;
+  if (f->nb < 2 || f->npins || f->nasms) return stats;
+  if (f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_SSA_LIMIT || f->nvars > AIR_SSA_LIMIT || (!frame_slots && f->nvars > AIR_SSA_SLOTS))
+    return air_global_ssa_wide(f,a);
   unsigned left = AIR_SSA_SLOTS;
   unsigned char reads[AIR_SSA_LIMIT] = {0}, writes[AIR_SSA_LIMIT] = {0};
   /* Intrusive lists in compact scratch, indexed by virtual slot. An earlier

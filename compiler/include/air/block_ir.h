@@ -940,6 +940,22 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
 #include "edge_placement.h"
 #include "frame_reload.h"
 #include "local_combine.h"
+
+/* Canonical integer logical negation. Generated combines can introduce ZERO
+ * after the normal unary fold has already run for this row. Keep both paths
+ * on the same inverse predicate, without starting another optimizer pass.
+ * Do not invert FCMP: NaNs make ordered-predicate inversion different. */
+static inline void air_canonical_zero_icmp(AirFunction *f, AirLocalUses *uses,
+                                          AirValue *v) {
+  const AirValue *cmp=&f->v[v->a];
+  v->op=AIR_ICMP;
+  v->aux=air_invert_icmp((AirCc)cmp->aux);
+  v->a=cmp->a;
+  v->b=cmp->b;
+  air_local_new_use(uses,v->a);
+  air_local_new_use(uses,v->b);
+}
+
 #ifndef AIR_ENABLE_LOCAL_COMBINE
 #define AIR_ENABLE_LOCAL_COMBINE 1
 #endif
@@ -1532,8 +1548,10 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
       v->a = source[v->a];
       if (arity >= 2) v->b = source[v->b];
       if (arity == 3) v->c = source[v->c];
-      /* A narrow integer store discards upper bits, so unwrap redundant
-       * widening extensions on its value operand. */
+      /* Narrow integer stores observe only the low sw bytes. Strip a
+       * full-width extension or a bitwise operation preserving stored bits.
+       * Only remove a private mask: reusing the original value alongside
+       * a still-live result can extend its lifetime and add a register move. */
       if (v->op == AIR_STORE && !(v->aux & 32)) {
         unsigned sw = (unsigned)v->aux & 15u;
         const AirValue *sv = &f->v[v->b];
@@ -1542,6 +1560,24 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
             (unsigned)sv->aux >= sw &&
             air_int_width(f->v[sv->a].type) == 64) {
           v->b = sv->a;
+        } else if ((sw == 1 || sw == 2 || sw == 4) &&
+                   (sv->op == AIR_AND || sv->op == AIR_OR || sv->op == AIR_XOR) &&
+                   air_int_width(sv->type) == 64) {
+          unsigned replacement = v->b;
+          const uint64_t low = (UINT64_C(1) << (sw * 8u)) - 1;
+          const AirValue *ma = &f->v[sv->a], *mb = &f->v[sv->b];
+          const uint64_t keep = sv->op == AIR_AND ? low : 0;
+          if (ma->op == AIR_IMM && (ma->imm & low) == keep &&
+              air_int_width(mb->type) == 64)
+            replacement = sv->b;
+          else if (mb->op == AIR_IMM && (mb->imm & low) == keep &&
+                   air_int_width(ma->type) == 64)
+            replacement = sv->a;
+          if (replacement != v->b &&
+              air_local_only_user(&local, f, b, v->b, i)) {
+            v->b = replacement;
+            air_local_new_use(&local, replacement);
+          }
         }
       }
       if (reload && (v->op==AIR_LOAD || cache.count || (reload_extended && v->op==AIR_STORE))) {
@@ -1579,12 +1615,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
         arity = 1;
       }
       if (v->op == AIR_ZERO && a->op == AIR_ICMP) {
-        v->op = AIR_ICMP;
-        v->aux = air_invert_icmp((AirCc)a->aux);
-        v->a = a->a;
-        v->b = a->b;
-        air_local_new_use(&local,v->a);
-        air_local_new_use(&local,v->b);
+        air_canonical_zero_icmp(f,&local,v);
         continue;
       }
       /* These conversions reinterpret all 64 bits, including NaN payloads
@@ -1771,8 +1802,14 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
          No need to rerun local folding: downstream users see the new form. */
       if (AIR_ENABLE_LOCAL_COMBINE &&
           (v->op==AIR_SELECT ||
-           (arity==2 && air_local_candidate(v->op,a->op,rhs->op))))
+           (arity==2 && air_local_candidate(v->op,a->op,rhs->op)))) {
         source[i]=air_local_combine(f,b,&local,i);
+        /* Keep a shared compare materialized for other users. Only the new
+         * private boolean needs the same shape as source-authored !cmp. */
+        if(source[i]==i && v->op==AIR_ZERO && !air_is_float_type(v->type) &&
+           f->v[v->a].op==AIR_ICMP && air_local_only_user(&local,f,b,v->a,i))
+          air_canonical_zero_icmp(f,&local,v);
+      }
     }
 
     exit_var[k] = UINT32_MAX;

@@ -2211,6 +2211,51 @@ static void store_unwrap_extension(void) {
   release(a);
 }
 
+/* A mask may discard upper bits without changing a narrow store. The
+ * destination width, volatility and unrelated users must remain intact. */
+static void store_unwrap_mask(unsigned sw, AirOp op, int flipped, int partial, int shared, int vol) {
+  uint64_t low = (UINT64_C(1) << (sw * 8u)) - 1;
+  uint64_t mask = ((op == AIR_AND ? low : 0) ^ (partial ? 1u : 0u)) | (UINT64_C(1) << (sw * 8u));
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=mask},
+    {.op=op,.type=AIR_U64,.a=flipped?2:1,.b=flipped?1:2},
+    {.op=AIR_STORE,.type=AIR_U64,.a=0,.b=3,.aux=sw | (vol ? AIR_MEM_VOLATILE : 0)},
+  };
+  AirBlock b = BLOCK(0, 5, AIR_RET, shared?3:1, 0);
+  uint8_t abi[] = {0,0};
+  AirFunction f = {.v=v,.nv=5,.block=&b,.nb=1,.argc=2,.param_f64=abi};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f, &a) && air_valid(&f));
+  assert(v[4].op == AIR_STORE && v[4].aux == (sw | (vol ? AIR_MEM_VOLATILE : 0)));
+  assert(v[4].b == ((partial || shared)?3u:1u));
+  assert(!!a.last[3] == !!(partial || shared));
+#if defined(__linux__) && defined(__x86_64__)
+  X64Layout l={0};
+  AirOffsets off={0};
+  X64Stream code={0};
+  assert(x64_allocate(&f,&a,&l) && x64_generate(&f,&a,&l,&off,&code));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page != MAP_FAILED);
+  memcpy(page,code.bytes,code.len);
+  assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t,uint64_t)=page;
+  uint64_t x=UINT64_C(0xb6fca921b8c2);
+  for(unsigned i=0;i<256;i++) {
+    x=x*UINT64_C(6364136223846793005)+1;
+    uint64_t dst=UINT64_MAX, expect=op==AIR_AND ? x&mask : op==AIR_OR ? x|mask : x^mask;
+    assert(fn((uintptr_t)&dst,x)==(shared?expect:x));
+    assert(dst==((UINT64_MAX & ~low) | (expect & low)));
+  }
+  munmap(page,code.len);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+#endif
+  release(a);
+}
+
 static void redundant_ext_bits_and_var(void) {
   /* XOR(u32, u8) and SHR(u32, 8) already have upper 32 bits zero. */
   AirValue v[] = {
@@ -2540,6 +2585,15 @@ int main(void) {
   imul_imm_coalesce_and_zero_test();
 #endif
   store_unwrap_extension();
+  for (unsigned sw=1; sw<=4; sw*=2)
+    for (int flipped=0; flipped<2; ++flipped)
+      for (int partial=0; partial<2; ++partial)
+        for (int shared=0; shared<2; ++shared)
+          for (int vol=0; vol<2; ++vol) {
+            store_unwrap_mask(sw, AIR_AND, flipped, partial, shared, vol);
+            store_unwrap_mask(sw, AIR_OR, flipped, partial, shared, vol);
+            store_unwrap_mask(sw, AIR_XOR, flipped, partial, shared, vol);
+          }
   redundant_ext_bits_and_var();
   frame_reload_distance_and_block(0);
   frame_reload_distance_and_block(1);

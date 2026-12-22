@@ -230,7 +230,7 @@ static uint64_t eval_frame(const AirFunction *f,uint64_t arg,int *terminated) {
   }
   return 0;
 }
-static void check_random_cfgs(void) {
+static void check_random_cfgs(int wide) {
   unsigned nfold=0,ndead=0;
   for(unsigned trial=0;trial<2000;trial++) {
     AirValue v[64]={0},old[64]; AirBlock b[8]={0}; AirVar var={0};
@@ -252,7 +252,7 @@ static void check_random_cfgs(void) {
     unsigned last[64];int spill[64]; AirAllocation a={.last=last,.spill=spill,.cap=64};
     assert(air_valid(&f));
     for(unsigned k=0;k<8;k++) air_liveness_block(&f,&a,&b[k]);
-    AirSsaStats r=air_global_ssa(&f,&a);
+    AirSsaStats r=wide ? air_global_ssa_wide(&f,&a) : air_global_ssa(&f,&a);
     nfold+=r.folds;ndead+=r.dead;
     assert(air_valid(&f));
     for(unsigned arg=0;arg<8;arg++) {
@@ -262,6 +262,36 @@ static void check_random_cfgs(void) {
     }
   }
   assert(nfold && ndead);
+}
+
+/* A valid 32768-block function with ordinary direct slots, including the
+ * upper compact-index element. Both the known and conflicting joins run. */
+static void check_wide(int disagree) {
+  unsigned n=32768, m=2*n, ns=65536;
+  AirValue *v=calloc(m,sizeof *v); AirBlock *b=calloc(n,sizeof *b);
+  AirVar *vars=calloc(ns,sizeof *vars); unsigned *last=calloc(m,sizeof *last);
+  int *spill=calloc(m,sizeof *spill); assert(v&&b&&vars&&last&&spill);
+  for(unsigned k=0;k<n;k++) {
+    unsigned i=2*k;
+    v[i]=(AirValue){.op=AIR_IMM,.imm=21};
+    v[i+1]=(AirValue){.op=AIR_VSET,.a=i,.imm=ns-1};
+    b[k]=(AirBlock){.start=i,.end=i+2,.exit=AIR_NEXT};
+  }
+  v[0]=(AirValue){.op=AIR_ARG};v[1].op=AIR_NOP;
+  b[0].exit=AIR_JNZ;b[0].target=2;b[0].result=0;
+  b[1].exit=AIR_JMP;b[1].target=3;
+  if(disagree)v[4].imm=22;
+  v[6]=(AirValue){.op=AIR_VGET,.imm=ns-1};v[7].op=AIR_NOP;
+  /* Keep the long fallthrough route reachable in the CFG after the join. */
+  b[3].exit=AIR_JNZ;b[3].target=n-1;b[3].result=6;
+  b[n-1].exit=AIR_RET;b[n-1].result=m-2;
+  AirFunction f={.v=v,.nv=m,.block=b,.nb=n,.vars=vars,.nvars=ns,.argc=1};
+  AirAllocation a={.last=last,.spill=spill,.cap=m};
+  assert(air_valid(&f));for(unsigned k=0;k<n;k++) air_liveness_block(&f,&a,&b[k]);
+  AirSsaStats r=air_global_ssa(&f,&a);assert(air_valid(&f));
+  assert(r.slots==1);if(disagree)assert(v[6].op==AIR_VGET);
+  else assert(v[6].op==AIR_IMM&&v[6].imm==21&&r.folds==1);
+  free(v);free(b);free(vars);free(last);free(spill);
 }
 
 int main(void) {
@@ -274,6 +304,7 @@ int main(void) {
   check_frame(1);
   for(int i=0;i<7;i++) check_address_phi(i);
   for(int i=0;i<7;i++) check_frame_dse(i);
-  check_random_cfgs();
+  check_random_cfgs(0); check_random_cfgs(1);
+  check_wide(0); check_wide(1);
   return 0;
 }
