@@ -345,7 +345,7 @@ typedef struct {
   unsigned graph_merges, graph_home_defs, graph_call_splits, graph_max_degree;
 } AirX64OptStats;
 
-typedef struct {
+typedef struct AirFunction {
   AirValue *v;
   unsigned nv, vcap;
   AirBlock *block;

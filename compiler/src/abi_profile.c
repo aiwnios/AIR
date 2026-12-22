@@ -929,6 +929,18 @@ static _Thread_local AirAbiProfile g_abi_stack[AIR_ABI_PROFILE_STACK_DEPTH];
 static _Thread_local unsigned g_abi_stack_depth = 0;
 static _Thread_local AirAbiProfile g_abi_fallback;
 static _Thread_local bool g_abi_fallback_init = false;
+static _Thread_local AirAbiFunctionResolver g_abi_resolver;
+static _Thread_local void *g_abi_resolver_context;
+
+void air_abi_set_function_resolver(AirAbiFunctionResolver resolver, void *context) {
+  g_abi_resolver = resolver;
+  g_abi_resolver_context = context;
+}
+
+int air_abi_resolve_function(const struct AirFunction *f, AirAbiProfile *out) {
+  if (!g_abi_resolver || !out) return 0;
+  return g_abi_resolver(f, out, g_abi_resolver_context) != 0;
+}
 
 int air_abi_push_profile(const AirAbiProfile *profile) {
   if (!profile || g_abi_stack_depth >= AIR_ABI_PROFILE_STACK_DEPTH) return -1;

@@ -118,6 +118,23 @@ typedef struct {
   AirTlsModel tls_model;
 } AirAbiProfile;
 
+struct AirFunction;
+
+/* Optional embedder hook: resolve a per-function ABI when the function has no
+ * explicit AirFunction.abi_profile attachment. Return non-zero and fill `out`
+ * to apply it. The pointer is the AirFunction being compiled; a client that
+ * includes air/ir.h can cast it to `const AirFunction *`. */
+typedef int (*AirAbiFunctionResolver)(const struct AirFunction *f,
+                                      AirAbiProfile *out, void *context);
+
+/* Install (or clear with NULL) the resolver for this thread. Precedence for a
+ * compiled function: AirFunction.abi_profile, then this resolver, then the
+ * thread-local profile stack, then the target's native descriptor. */
+void air_abi_set_function_resolver(AirAbiFunctionResolver resolver, void *context);
+
+/* Run the installed resolver, if any. Returns 1 when it produced a profile. */
+int air_abi_resolve_function(const struct AirFunction *f, AirAbiProfile *out);
+
 /* Initialize `out` from one of the built-in presets. */
 void air_abi_profile_init_preset(AirAbiPreset preset, AirAbiProfile *out);
 
@@ -178,8 +195,7 @@ int air_abi_profile_validate(const AirAbiProfile *p, char *err, size_t err_cap);
 /* Thread-local active-profile stack so scopes (for example a directive block)
  * can push a temporary ABI/TLS contract and pop back cleanly. The empty stack
  * returns the fallback profile (AIR_ABI_SYSV unless a client replaces it with
- * air_abi_set_fallback_profile). */
-int air_abi_push_profile(const AirAbiProfile *profile);
+ * air_abi_set_fallback_profile). */int air_abi_push_profile(const AirAbiProfile *profile);
 int air_abi_pop_profile(void);
 const AirAbiProfile *air_abi_current_profile(void);
 /* Number of explicitly pushed profiles. Zero means the fallback profile is

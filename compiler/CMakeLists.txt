@@ -841,6 +841,13 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_lex tests/test_air_lex.c)
   target_link_libraries(test_air_lex PRIVATE AIR::headers)
   add_test(NAME air_lex COMMAND test_air_lex)
+  if(TARGET airc AND UNIX)
+    add_test(NAME air_abi_driver_flag
+      COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/air_abi_flag.sh"
+        "$<TARGET_FILE:airc>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/sum.air"
+        "${CMAKE_CURRENT_BINARY_DIR}/air-abi-flag")
+  endif()
   add_executable(test_abi_profile tests/test_abi_profile.c)
   target_link_libraries(test_abi_profile PRIVATE AIR::air)
   add_test(NAME air_abi_profile COMMAND test_abi_profile)

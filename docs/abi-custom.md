@@ -177,6 +177,38 @@ monorepo source defaulted to `AIR_ABI_AIWNIOS_SYSV`; a guest client must
 install its profile explicitly. This is a deliberate decoupling, not an
 accident.
 
+## Driver and embedder surfaces
+
+The standalone driver (`airc`) accepts `--air-abi=SPEC` (or `--air-abi SPEC`)
+anywhere in its argument list:
+
+```sh
+airc emit x64-sysv --air-abi=sysv,stack-align=32 in.air out.bin
+airc emit --air-abi=custom,int-args=rsi+rdi+rdx+rcx+r8+r9 x64-sysv in.air out.bin
+```
+
+The driver parses the specification once with `air_abi_push_spec()` and
+installs it as the invocation scope; every function compiled in that
+invocation inherits it. `air_abi_push_spec()` is the JIT-entry equivalent of
+the flag, and `air_abi_pop_profile()` releases the scope. An invalid
+specification is rejected before code generation:
+
+```
+airc: invalid --air-abi 'sysv,stack-align=3': stack-align must be a power of two in 1..256
+```
+
+Embedders have two per-function hooks above that scope:
+
+* `AirFunction.abi_profile` - a borrowed pointer attached to one function.
+* `air_abi_set_function_resolver(fn, ctx)` - a callback consulted when no
+  attachment exists. It receives the `AirFunction` being compiled and fills
+  an `AirAbiProfile`; for example Aiwnios can select a preset per function
+  from its own metadata without touching the thread-local stack.
+
+Precedence is: attachment, resolver, invocation/thread-local scope, native
+descriptor. A profile that resolves to the native descriptor is treated as
+native, so the default code path and its scratch heuristics stay untouched.
+
 ## Presets
 
 | Preset | Arch | Notable policy |
@@ -264,9 +296,16 @@ A second witness uses a fully custom preset that differs from SysV:
 A further test compiles two functions on one thread with different presets
 (SysV and the reversed custom one) while a decoy profile sits on the stack:
 each function follows its own attachment, and an unattached function follows
-the stack. The argc policy test checks that the native default and
+the stack; the resolver hook is checked to outrank the stack and to lose to
+an attachment. The argc policy test checks that the native default and
 `aiwnios-sysv` mirror the count into `%ah`, while `sysv` (`argc-reg=none`)
 emits only the `%al` XMM count.
+
+`air_abi_driver_flag` runs the driver on `examples/sum.air`: the default
+object equals an explicit `--air-abi=sysv` object, `stack-align=32` and a
+custom integer register file each change the object, and
+`--air-abi=sysv,stack-align=3` exits non-zero with a `stack-align`
+diagnostic and writes no object.
 
 ## Known gaps and divergences
 

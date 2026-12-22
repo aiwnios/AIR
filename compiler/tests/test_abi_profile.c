@@ -477,6 +477,17 @@ static void test_custom_preset_layout(void) {
   free(cl.arg_is_reg); free(cl.arg_loc);
 }
 
+/* Resolver hook used by embedders (for example a guest runtime that picks a
+ * preset per function). It is consulted only when no attachment exists. */
+static AirAbiProfile g_resolver_profile;
+static int g_resolver_on;
+static int abi_resolver(const struct AirFunction *f, AirAbiProfile *out, void *ctx) {
+  (void)ctx;
+  if (!g_resolver_on || !f) return 0;
+  *out = g_resolver_profile;
+  return 1;
+}
+
 /* Two functions, two presets, one thread: a per-function attachment wins
  * over a decoy thread-local scope, and an unattached function falls back. */
 static void test_per_function_abi_precedence(void) {
@@ -496,6 +507,28 @@ static void test_per_function_abi_precedence(void) {
   assert(!munmap(a, la));
   assert(!munmap(b, lb));
   assert(!munmap(c, lc));
+
+  /* Resolver hook: used when there is no attachment, ignored when there is
+   * one, and it outranks the thread-local scope. */
+  g_resolver_profile = reversed;
+  g_resolver_on = 1;
+  air_abi_set_function_resolver(abi_resolver, NULL);
+  size_t ld = 0, le = 0, lf = 0;
+  void *d = compile_sub2(NULL, &ld);    /* resolver -> reversed */
+  void *e = compile_sub2(&sysv, &le);   /* attachment wins -> SysV */
+  assert(air_abi_push_profile(&sysv) == 0);
+  void *g = compile_sub2(NULL, &lf);    /* resolver outranks the scope */
+  assert(air_abi_pop_profile() == 0);
+  air_abi_set_function_resolver(NULL, NULL);
+  g_resolver_on = 0;
+  Sub2Fn fd = (Sub2Fn)d, fe = (Sub2Fn)e, fg = (Sub2Fn)g;
+  assert(fd(100, 7) != 93);
+  assert(call_reversed(fd, 100, 7) == 93);
+  assert(fe(100, 7) == 93);
+  assert(fg(100, 7) != 93);
+  assert(!munmap(d, ld));
+  assert(!munmap(e, le));
+  assert(!munmap(g, lf));
 }
 
 /* Extract the immediate of the last 'mov eax, imm32' from a vararg call.

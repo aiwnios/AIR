@@ -328,16 +328,48 @@ static int x64_abi_view_from_profile(const AirAbiProfile *p, X64AbiView *v) {
   return 1;
 }
 
+static int x64_abi_view_same(const X64AbiView *a, const X64AbiView *b) {
+  if (a->n_int_args != b->n_int_args || a->n_fp_args != b->n_fp_args ||
+      a->n_callee_gprs != b->n_callee_gprs ||
+      a->n_callee_xmms != b->n_callee_xmms ||
+      a->n_ret_gprs != b->n_ret_gprs || a->n_ret_xmms != b->n_ret_xmms ||
+      a->stack_align != b->stack_align || a->shadow_space != b->shadow_space ||
+      a->red_zone != b->red_zone)
+    return 0;
+  for (unsigned i = 0; i < a->n_int_args; i++)
+    if (a->int_args[i] != b->int_args[i]) return 0;
+  for (unsigned i = 0; i < a->n_callee_gprs; i++)
+    if (a->callee_gprs[i] != b->callee_gprs[i]) return 0;
+  for (unsigned i = 0; i < a->n_callee_xmms; i++)
+    if (a->callee_xmms[i] != b->callee_xmms[i]) return 0;
+  for (unsigned i = 0; i < a->n_ret_gprs; i++)
+    if (a->ret_gprs[i] != b->ret_gprs[i]) return 0;
+  for (unsigned i = 0; i < a->n_ret_xmms; i++)
+    if (a->ret_xmms[i] != b->ret_xmms[i]) return 0;
+  return 1;
+}
+
 static void x64_abi_view_init(const AirFunction *f, X64AbiView *v) {
-  /* Precedence: explicit per-function attachment, then the thread-local
-   * scope, then the target's native descriptor. */
-  if (f && f->abi_profile && x64_abi_view_from_profile(f->abi_profile, v))
-    return;
-  if (air_abi_profile_depth()) {
-    const AirAbiProfile *p = air_abi_current_profile();
-    if (x64_abi_view_from_profile(p, v)) return;
+  /* Precedence: explicit per-function attachment, the embedder's per-function
+   * resolver, the thread-local scope, then the target's native descriptor.
+   * A profile that resolves to the native view is treated as native so the
+   * default code path (including its scratch heuristics) is untouched. */
+  int mapped = 0;
+  if (f && f->abi_profile && x64_abi_view_from_profile(f->abi_profile, v)) {
+    mapped = 1;
+  } else if (f) {
+    AirAbiProfile resolved;
+    if (air_abi_resolve_function(f, &resolved) &&
+        x64_abi_view_from_profile(&resolved, v))
+      mapped = 1;
   }
-  x64_abi_view_native(v);
+  if (!mapped && air_abi_profile_depth() &&
+      x64_abi_view_from_profile(air_abi_current_profile(), v))
+    mapped = 1;
+  if (!mapped) { x64_abi_view_native(v); return; }
+  X64AbiView native;
+  x64_abi_view_native(&native);
+  if (x64_abi_view_same(v, &native)) *v = native;
 }
 
 /*@ assigns \nothing;
