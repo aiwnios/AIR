@@ -87,11 +87,103 @@ typedef struct {
   int fp;
 } RiscFrameReg;
 
+/* Per-compilation RISC ABI view. With no client profile it reproduces the
+ * native AAPCS64 (AArch64) or LP64D (RV64) descriptor exactly; an
+ * AirAbiProfile replaces argument/result placement and the saved sets.
+ * Fixed architectural roles (SP/FP/link, scratch, TLS/platform registers)
+ * are validated separately and cannot be claimed by a profile. */
+typedef struct {
+  unsigned char explicit_profile;
+  unsigned n_int_args;
+  unsigned int_args[8];
+  unsigned n_fp_args;
+  unsigned fp_args[8];
+  unsigned int_ret, fp_ret;
+  uint64_t saved_gpr_mask;
+  uint64_t saved_fp_mask;
+} RiscAbiView;
+
+static void risc_abi_view_native(RiscAbiView *v, int rv) {
+  memset(v, 0, sizeof *v);
+  for (unsigned i = 0; i < 8; i++) {
+    v->int_args[v->n_int_args++] = (rv ? 10u : 0u) + i;
+    v->fp_args[v->n_fp_args++] = (rv ? 10u : 0u) + i;
+  }
+  v->int_ret = rv ? 10u : 0u;
+  v->fp_ret = rv ? 10u : 0u;
+  if (rv) {
+    /* s1 (x9) and s2..s11 (x18..x27); fs0/fs1 (f8/f9) and fs2..fs11. */
+    v->saved_gpr_mask = (UINT64_C(1) << 9) | (UINT64_C(0x3ff) << 18);
+    v->saved_fp_mask = (UINT64_C(3) << 8) | (UINT64_C(0x3ff) << 18);
+  } else {
+    /* x19..x28; v8..v15. */
+    v->saved_gpr_mask = UINT64_C(0x3ff) << 19;
+    v->saved_fp_mask = UINT64_C(0xff) << 8;
+  }
+}
+
+static int risc_abi_view_from_profile(const AirAbiProfile *p, int rv,
+                                      RiscAbiView *v) {
+  if (!p) return 0;
+  if (p->arch != (rv ? AIR_ARCH_RV64 : AIR_ARCH_AARCH64)) return 0;
+  if (p->n_int_arg_regs > 8 || p->n_fp_arg_regs > 8 ||
+      p->n_int_ret_regs < 1 || p->n_fp_ret_regs < 1) return 0;
+  for (unsigned i = 0; i < p->n_int_arg_regs; i++)
+    if (p->int_arg_regs[i] >= 64) return 0;
+  for (unsigned i = 0; i < p->n_fp_arg_regs; i++)
+    if (p->fp_arg_regs[i] >= 64) return 0;
+  if (p->int_ret_regs[0] >= 64 || p->fp_ret_regs[0] >= 64) return 0;
+  memset(v, 0, sizeof *v);
+  v->explicit_profile = 1;
+  v->n_int_args = p->n_int_arg_regs;
+  for (unsigned i = 0; i < p->n_int_arg_regs; i++) v->int_args[i] = p->int_arg_regs[i];
+  v->n_fp_args = p->n_fp_arg_regs;
+  for (unsigned i = 0; i < p->n_fp_arg_regs; i++) v->fp_args[i] = p->fp_arg_regs[i];
+  v->int_ret = p->int_ret_regs[0];
+  v->fp_ret = p->fp_ret_regs[0];
+  v->saved_gpr_mask = p->callee_saved_gpr_mask;
+  v->saved_fp_mask = p->callee_saved_fp_mask;
+  return 1;
+}
+
+static int risc_abi_view_same(const RiscAbiView *a, const RiscAbiView *b) {
+  if (a->n_int_args != b->n_int_args || a->n_fp_args != b->n_fp_args ||
+      a->int_ret != b->int_ret || a->fp_ret != b->fp_ret ||
+      a->saved_gpr_mask != b->saved_gpr_mask ||
+      a->saved_fp_mask != b->saved_fp_mask)
+    return 0;
+  for (unsigned i = 0; i < a->n_int_args; i++)
+    if (a->int_args[i] != b->int_args[i]) return 0;
+  for (unsigned i = 0; i < a->n_fp_args; i++)
+    if (a->fp_args[i] != b->fp_args[i]) return 0;
+  return 1;
+}
+
+static void risc_abi_view_init(const AirFunction *f, int rv, RiscAbiView *v) {
+  int mapped = 0;
+  if (f && f->abi_profile && risc_abi_view_from_profile(f->abi_profile, rv, v)) {
+    mapped = 1;
+  } else if (f) {
+    AirAbiProfile resolved;
+    if (air_abi_resolve_function(f, &resolved) &&
+        risc_abi_view_from_profile(&resolved, rv, v))
+      mapped = 1;
+  }
+  if (!mapped && air_abi_profile_depth() &&
+      risc_abi_view_from_profile(air_abi_current_profile(), rv, v))
+    mapped = 1;
+  if (!mapped) { risc_abi_view_native(v, rv); return; }
+  RiscAbiView native;
+  risc_abi_view_native(&native, rv);
+  if (risc_abi_view_same(v, &native)) *v = native;
+}
+
 typedef struct {
   AirRiscCode *s;
   const AirFunction *f;
   AirAllocation *a;
   AirOffsets *off;
+  RiscAbiView abi;
   unsigned sp, fp, link, t0, t1, t2, t3, tmp, int_ret, fp_ret;
   unsigned spill, vars, pins, args, frame, saved, pin_addrs, pin_calls, size;
   unsigned nframe_regs, rv_ssa_saved_mask;
@@ -110,11 +202,11 @@ typedef struct {
 
 static unsigned risc_align16(unsigned bytes) { return (bytes + 15) & ~15u; }
 
-static RiscArg risc_arg(int rv, RiscArgs *used, int fp) {
-  if (fp && used->fi < 8)
-    return (RiscArg){(rv ? 10 : 0) + used->fi++, -1, 1};
-  if ((!fp || rv) && used->gi < 8)
-    return (RiscArg){(rv ? 10 : 0) + used->gi++, -1, 0};
+static RiscArg risc_arg(const RiscAbiView *abi, int rv, RiscArgs *used, int fp) {
+  if (fp && used->fi < abi->n_fp_args)
+    return (RiscArg){abi->fp_args[used->fi++], -1, 1};
+  if ((!fp || rv) && used->gi < abi->n_int_args)
+    return (RiscArg){abi->int_args[used->gi++], -1, 0};
   RiscArg arg = {0, used->stack, 0};
   used->stack += 8;
   return arg;
@@ -256,7 +348,7 @@ static void risc_plan_args(RiscLayout *l) {
   RiscArgs used = {0};
   unsigned homed = 0;
   for (unsigned i = 0; i < f->argc; i++) {
-    RiscArg arg = risc_arg(l->s->rv, &used, f->param_f64[i]);
+    RiscArg arg = risc_arg(&l->abi, l->s->rv, &used, f->param_f64[i]);
     int want_fp = f->param_f64[i] != 0;
     if (arg.stack < 0 && arg.fp == want_fp &&
         (arg.fp || !risc_pinned(f, arg.reg))) {
@@ -530,7 +622,7 @@ static int risc_promote_vars(RiscLayout *l) {
     if (leaf_free) {
       RiscArgs used = {0};
       for (unsigned i = 0; i < f->argc; i++)
-        risc_arg(l->s->rv, &used, f->param_f64[i]);
+        risc_arg(&l->abi, l->s->rv, &used, f->param_f64[i]);
       if (l->s->rv) {
         /* a1..a5 untouched by rv_pool/scratch; fa1..fa7 + ft11 untouched by fp_busy/scratch. */
         unsigned gstart = used.gi < 1 ? 1u : used.gi;
@@ -555,18 +647,22 @@ static int risc_promote_vars(RiscLayout *l) {
       static const unsigned rv_cs_f[] = {8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27};
       for (unsigned i = 0; i < sizeof rv_cs_g / sizeof *rv_cs_g; i++) {
         unsigned reg = rv_cs_g[i];
+        if (!(l->abi.saved_gpr_mask & (1u << reg))) continue;
         if (!risc_pinned(f, reg) && !(frame_gpr_used & (1u << reg))) cs_gpr[ncs_gpr++] = reg;
       }
       for (unsigned i = 0; i < sizeof rv_cs_f / sizeof *rv_cs_f; i++) {
         unsigned reg = rv_cs_f[i];
+        if (!(l->abi.saved_fp_mask & (1u << reg))) continue;
         if (!(frame_fpr_used & (1u << reg))) cs_fpr[ncs_fpr++] = reg;
       }
     } else {
       /* x19..x27 (NEVER x28 TLS!); d8..d15. */
       for (unsigned reg = 19; reg <= 27; reg++) {
+        if (!(l->abi.saved_gpr_mask & (1u << reg))) continue;
         if (!risc_pinned(f, reg) && !(frame_gpr_used & (1u << reg))) cs_gpr[ncs_gpr++] = reg;
       }
       for (unsigned reg = 8; reg <= 15; reg++) {
+        if (!(l->abi.saved_fp_mask & (1u << reg))) continue;
         if (!(frame_fpr_used & (1u << reg))) cs_fpr[ncs_fpr++] = reg;
       }
     }
@@ -736,7 +832,7 @@ static int risc_allocate(RiscLayout *l) {
     for (unsigned j = 0; j < call->nargs; j++) {
       int is_fp = f->call_args[call->arg_start + j].is_f64 &&
                   !(l->s->rv && call->is_vararg && j >= call->vararg_fixed);
-      risc_arg(l->s->rv, &positions, is_fp);
+      risc_arg(&l->abi, l->s->rv, &positions, is_fp);
     }
     if ((unsigned)positions.stack > out) out = positions.stack;
   }
@@ -934,7 +1030,7 @@ static void risc_prologue(RiscLayout *l) {
     risc_stack(l, 0, (unsigned)l->f->pin_regs[i], l->pins + (unsigned)i * 8, 0);
   RiscArgs used = {0};
   for (unsigned i = 0; i < l->f->argc; i++) {
-    RiscArg a = risc_arg(s->rv, &used, l->f->param_f64[i]);
+    RiscArg a = risc_arg(&l->abi, s->rv, &used, l->f->param_f64[i]);
     if (i < 32 && (l->arg_live_mask & (1u << i))) continue;
     if (a.stack >= 0) {
       risc_stack(l, 1, l->t0, l->size + (unsigned)a.stack, 0);
@@ -948,7 +1044,7 @@ static void risc_prologue(RiscLayout *l) {
 }
 
 static int risc_callee_saved(const RiscLayout *l, unsigned reg) {
-  return l->s->rv ? reg == 9 || (reg >= 18 && reg <= 27) : reg >= 19 && reg <= 28;
+  return reg < 64 && ((l->abi.saved_gpr_mask >> reg) & 1u);
 }
 
 static void risc_save_call_pins(RiscLayout *l, int load) {
@@ -1041,7 +1137,7 @@ static int risc_tail_call_eligible(const RiscLayout *l, const AirValue *v) {
   RiscArgs used = {0};
   for (unsigned j = 0; j < call->nargs; j++) {
     const AirCallArg *arg = &f->call_args[call->arg_start + j];
-    RiscArg a = risc_arg(l->s->rv, &used, arg->is_f64);
+    RiscArg a = risc_arg(&l->abi, l->s->rv, &used, arg->is_f64);
     if (a.stack >= 0) return 0;
   }
   return 1;
@@ -1053,7 +1149,7 @@ static int risc_tail_call(RiscLayout *l, const AirValue *v, int frameless) {
   RiscArgs used = {0};
   for (unsigned j = 0; j < call->nargs; j++) {
     const AirCallArg *arg = &l->f->call_args[call->arg_start + j];
-    RiscArg a = risc_arg(s->rv, &used, arg->is_f64);
+    RiscArg a = risc_arg(&l->abi, s->rv, &used, arg->is_f64);
     if (a.fp) {
       risc_read(l, arg->val, l->t0);
       risc_fp_width(s, AIR_BITCAST_I2F, a.reg, l->t0, 0, l->f->v[arg->val].type == AIR_F32);
@@ -1092,7 +1188,7 @@ static int risc_call(RiscLayout *l, const AirValue *v) {
     /* RV64 LP64D psABI passes floating-point variadic arguments in integer
        argument registers (a0..a7) or on the stack, never in fa0..fa7. */
     int is_fp = arg->is_f64 && !(s->rv && call->is_vararg && j >= call->vararg_fixed);
-    RiscArg a = risc_arg(s->rv, &used, is_fp);
+    RiscArg a = risc_arg(&l->abi, s->rv, &used, is_fp);
     if (a.stack >= 0) {
       risc_read(l, arg->val, l->t0);
       risc_stack(l, 0, l->t0, (unsigned)a.stack, 0);
@@ -2484,6 +2580,49 @@ static int risc_emit_blocks(RiscLayout *l, int frameless, int keep_value_offsets
   return !s->failed;
 }
 
+/* A client profile may not claim a GPR whose role the backend fixes:
+ * SP/FP/link, the per-function scratch set, AArch64 TLS (x28) and platform
+ * (x18), or RV64 thread pointer (x4). x28 may stay in the saved mask because
+ * the native AArch64 ABI already preserves it. FP register numbers live in a
+ * separate bank and are not matched against GPR roles. */
+static int risc_gpr_fixed(const RiscLayout *l, unsigned r, int saved) {
+  if (r == l->tmp || r == l->t0 || r == l->t1 || r == l->t2 || r == l->t3)
+    return 1;
+  /* SP/FP/link are frame-managed and always preserved; they are fixed only
+   * as argument/result homes. */
+  if (!saved && (r == l->sp || r == l->fp || r == l->link)) return 1;
+  if (!l->s->rv) {
+    if (r == 18) return 1;
+    if (r == 28 && !saved) return 1;
+  } else if (r == 4) {
+    return 1;
+  }
+  return 0;
+}
+
+static int risc_abi_fixed_roles_ok(const RiscLayout *l, const char **reason) {
+  const RiscAbiView *v = &l->abi;
+  for (unsigned i = 0; i < v->n_int_args; i++)
+    if (risc_gpr_fixed(l, v->int_args[i], 0)) {
+      *reason = "ABI profile claims a fixed architectural register";
+      return 0;
+    }
+  if (risc_gpr_fixed(l, v->int_ret, 0)) {
+    *reason = "ABI profile claims a fixed architectural register";
+    return 0;
+  }
+  uint64_t m = v->saved_gpr_mask;
+  while (m) {
+    unsigned r = (unsigned)__builtin_ctzll(m);
+    m &= m - 1;
+    if (risc_gpr_fixed(l, r, 1)) {
+      *reason = "ABI profile claims a fixed architectural register";
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets *off,
                               AirRiscCode *s, const char **reason, int allow_frameless,
                               int keep_value_offsets) {
@@ -2515,6 +2654,10 @@ static int risc_generate_mode(const AirFunction *f, AirAllocation *a, AirOffsets
     l.t0 = scratch[0]; l.t1 = scratch[1]; l.t2 = scratch[2];
     l.t3 = scratch[3]; l.tmp = scratch[4];
   }
+  risc_abi_view_init(f, s->rv, &l.abi);
+  l.int_ret = l.abi.int_ret;
+  l.fp_ret = l.abi.fp_ret;
+  if (!risc_abi_fixed_roles_ok(&l, reason)) return 0;
   for (int i = 0; i < f->npins; i++) {
     unsigned p = (unsigned)f->pin_regs[i];
     if (p == l.sp || p == l.fp || p == l.link ||

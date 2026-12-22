@@ -22,6 +22,7 @@ int main(void) {
   AirAllocation a = {.last=last};
   for (unsigned mask = 0; mask < 256; mask++) {
     RiscLayout l = {.s=&code,.f=&f,.a=&a,.nframe_regs=8};
+    risc_abi_view_native(&l.abi, 1);
     for (unsigned i = 0; i < 8; i++)
       l.frame_regs[i] = (RiscFrameReg){.offset=-8*(int)(i+1),.reg=18+i,.fp=(mask>>i)&1};
     assert(risc_promote_vars(&l));

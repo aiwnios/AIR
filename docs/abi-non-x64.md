@@ -27,7 +27,7 @@ trick), which is what keeps the default byte-identical.
 | Wasm (`wasm.c`) | 1,643 | Stack machine; no register file | Trivial: map `push_args`, stack alignment | Low: almost nothing to configure |
 | JVM (`jvm.c`) | 2,337 | Bytecode locals; no native register file | Trivial: metadata only | Low |
 | s390x (`s390x_layout.h`) | 1,551 | `s390x_arg_loc()` assigns `r2..r6` / `f0,f2,f4,f6`; one ret pair `r2/f0`; header 160B | Done: `S390xAbiView` drives placement, results and the saved-GPR set | Real register ABI in one file |
-| AArch64 + RV64 (`risc64_layout.h`) | 2,338 | Shared layout selected by `l->s->rv`; `x0..x7`/`v0..v7`, `sp/fp/ra`, callee-saved banks, TLS x28, platform x18 | Medium: two presets at once, many fixed register roles | High: covers two backends |
+| AArch64 + RV64 (`risc64_layout.h`) | 2,338 | Shared layout selected by `l->s->rv`; `x0..x7`/`v0..v7`, `sp/fp/ra`, callee-saved banks, TLS x28, platform x18 | Done: `RiscAbiView` drives placement, results, saved masks, and rejects fixed-role claims | Covers two backends at once |
 | E2K (`e2k.c`, `e2k_sched.c`) | 3,218+ | Hardware register windows, rotating file | Large: the profile model does not map cleanly | Low until the window model is expressed |
 
 ## s390x (implemented)
@@ -66,15 +66,14 @@ consumes those arrays, so the conversion stayed local:
 5. The FNV object digest confirms the native path is unchanged, and the QEMU
    witness exercises the custom placement.
 
-## Second: AArch64 + RV64
+## AArch64 + RV64 (implemented)
 
 `risc64_layout.h` serves both AAPCS64 and LP64D through an `l->s->rv` flag.
-It already has a structured `RiscLayout` with argument-live arrays, callee
-save lists and a frame plan, so a `RiscAbiView` would cover two presets with
-one conversion. It is more work than s390x because the layout also hardcodes
-TLS/platform registers (x28, x18) and several scratch roles that a profile
-must not steal; those should become validation errors rather than silent
-clobbers.
+`RiscAbiView` now drives argument/result placement and the saved GPR/FP masks
+for both, with fixed-role validation for SP/FP/link, the scratch set,
+AArch64 x18/x28 and RV64 x4. Native object digests are unchanged and both
+QEMU witnesses pass. Remaining gaps are the incumbent RV64 FP/integer
+ordinal coupling, FP fixed-role validation, and stack shape.
 
 ## Wasm and JVM
 

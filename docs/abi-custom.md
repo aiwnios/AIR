@@ -21,6 +21,7 @@ standalone AIR. It has no Aiwnios or HolyC header dependencies: only
 | Presets, parser, validation, scope stack | `src/abi_profile.c` |
 | x64 emission view | `include/air/x64_layout.h` (`X64AbiView`) |
 | s390x emission view | `include/air/s390x_layout.h` (`S390xAbiView`) |
+| AArch64/RV64 emission view | `include/air/risc64_layout.h` (`RiscAbiView`) |
 | Build integration | `CMakeLists.txt`: `src/abi_profile.c` in the `air` target |
 | Tests | `tests/test_abi_profile.c` (`air_abi_profile` CTest, `air_abi_profile_test` Bazel) |
 
@@ -310,6 +311,59 @@ executes under `qemu-s390x` when available (it is exercised on this host),
 and the test also asserts that an explicit `s390x` preset reproduces the
 native object exactly and that the custom prologue saves `r12/r13` rather
 than the native `r6..r15` range.
+
+## AArch64 / RV64 emission integration
+
+`include/air/risc64_layout.h` builds a `RiscAbiView` for both targets with
+the same precedence chain. The native descriptor is AAPCS64 for AArch64
+(`x0..x7` / `v0..v7`, result `x0`/`v0`, saved `x19..x28` / `v8..v15`) and
+LP64D for RV64 (`a0..a7` = `x10..x17` / `fa0..fa7`, result `a0`/`fa0`, saved
+`s1,s2..s11` and `fs0,fs1,fs2..fs11`).
+
+Consumed by the shared backend:
+
+* integer and FP argument placement for incoming parameters, calls and tail
+  calls (`risc_arg`);
+* integer and FP result registers (`int_ret`/`fp_ret`);
+* the callee-saved GPR mask for pin preservation and callee-saved variable
+  promotion, and the callee-saved FP mask as a filter on the FP promotion
+  pool.
+
+Fixed architectural roles are validated per target. A profile that claims
+SP/FP/link, the per-function scratch set, AArch64 `x18` (platform) or `x28`
+(TLS, argument/result lists only) or RV64 `x4` (thread pointer) is rejected
+with `ABI profile claims a fixed architectural register`. `x28` remains
+legal in a saved mask because the native AArch64 ABI already preserves it.
+
+Byte-identity evidence (FNV-1a 64 of machine code plus relocations; five
+functions: two-int add, seven-argument sum, FP add, frame load/store, call
+with a cross-call variable):
+
+| Build | add2 | sum7 | fp | frame | call |
+| --- | --- | --- | --- | --- | --- |
+| AArch64 before/after | `87411230cb899824` | `b0014529772bc051` | `1064fd7e65222f7b` | `3f8a44800ce5fa07` | `8cbf29da7a55174c` |
+| RV64 before/after | `35fefdef2d3342f8` | `35cc4438a93550b9` | `0f349b6947c1faae` | `d3bf600c2f57906a` | `0370bd85866ed178` |
+
+What each arch honors now:
+
+| Arch | Argument files | Result regs | Saved mask | Rejected fixed roles |
+| --- | --- | --- | --- | --- |
+| AArch64 | integer + FP | integer + FP | GPR drives saves/pins; FP filters promotion | `x18`, `x28` as arg/ret, scratch |
+| RV64 | integer + FP | integer + FP | GPR drives saves/pins; FP filters promotion | `x4`, scratch |
+
+Still native-only: the RV64 rule that FP arguments share the integer
+ordinal counter (kept from the incumbent ABI), FP fixed-role validation,
+stack alignment/frame shape, and the ordering of the native promotion lists
+(they are filtered by the masks, not regenerated).
+
+`test_risc_abi_profile` asserts native-preset object identity for both
+targets, that a custom register file changes the object, that the saved mask
+drives `risc_callee_saved`, and that fixed-role claims are rejected. Under
+`qemu-aarch64` and `qemu-riscv64` it executes a custom preset
+(`int-args=x1+...`/`x11+...`, `int-rets=x2`/`x12`): the assembly caller passes
+the argument in the custom register, reads the result from the custom result
+register, and verifies a callee-saved sentinel. Both witnesses exit 0 on this
+host.
 
 ## Caller/callee witness
 

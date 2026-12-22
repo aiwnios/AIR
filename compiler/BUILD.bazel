@@ -249,6 +249,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_risc_abi_profile_test",
+    size = "small",
+    srcs = ["tests/test_risc_abi_profile.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_sort_test",
     size = "small",
     srcs = ["tests/test_air_sort.c"],
