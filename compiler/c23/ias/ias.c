@@ -1886,8 +1886,9 @@ static void finish(As *a, FILE *out) {
     const char *n = s->s.name;
     int temp = temporary_symbol(s);
     int keep =
-        s->needed || s->s.size ||
-        (!temp && (s->defined || s->bound || s->s.visibility || s->s.type)) ||
+        s->needed ||
+        (!temp && (s->s.size || s->defined || s->bound || s->s.visibility ||
+                   s->s.type)) ||
         ((a->flags & AIR_IAS_KEEP_LOCALS) && s->defined && n[0] != '\001');
     /* GNU as omits an unreferenced undefined weak declaration: nothing can
        observe it and the linker would only discard it again. */
