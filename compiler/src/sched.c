@@ -147,6 +147,7 @@ static MemKind classify_mem(const AirFunction *f, const AirValue *v) {
     return MEM_STORE;
   case AIR_MEMCPY_SMALL:
   case AIR_V128_BIN_MEM:
+  case AIR_V128_LANE_MEM:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
 #endif
@@ -263,6 +264,7 @@ static unsigned op_unit(const AirValue *v) {
   case AIR_X64_ATOMIC_EXCHANGE:
   case AIR_BITOP:
   case AIR_V128_BIN_MEM:
+  case AIR_V128_LANE_MEM:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
 #endif

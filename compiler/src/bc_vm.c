@@ -386,6 +386,36 @@ static void vm_v128_bin(unsigned aux, const uint8_t *lhs, const uint8_t *rhs,
   }
 }
 
+static void vm_v128_lane(unsigned aux, unsigned width, const uint8_t *base,
+                         const uint8_t *rhs, uint8_t *dst) {
+  unsigned lane = aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+  uint64_t mask = width == 8 ? ~UINT64_C(0) : (UINT64_C(1) << (width * 8)) - 1;
+  for (unsigned off = 0; off < 16; off += width) {
+    uint64_t x = 0, y = 0, r;
+    memcpy(&x, base + off, width);
+    memcpy(&y, rhs + off, width);
+    switch (lane) {
+    case AIR_LANE_AND: r = x & y; break;
+    case AIR_LANE_OR:  r = x | y; break;
+    case AIR_LANE_XOR: r = x ^ y; break;
+    case AIR_LANE_ADD: r = (x + y) & mask; break;
+    case AIR_LANE_SUB: r = (x - y) & mask; break;
+    case AIR_LANE_MIN_S:
+    case AIR_LANE_MAX_S: {
+      unsigned sh = 64 - width * 8;
+      int64_t sx = (int64_t)(x << sh) >> sh, sy = (int64_t)(y << sh) >> sh;
+      r = (uint64_t)(lane == AIR_LANE_MIN_S ? (sx < sy ? sx : sy)
+                                           : (sx > sy ? sx : sy));
+      break;
+    }
+    default:
+      r = lane == AIR_LANE_MIN_U ? (x < y ? x : y) : (x > y ? x : y);
+      break;
+    }
+    memcpy(dst + off, &r, width);
+  }
+}
+
 static void vm_v128_cmp(unsigned aux, const uint8_t *lhs, const uint8_t *rhs,
                         uint8_t *dst) {
   unsigned lane = 1u << (aux % 3u); /* 1, 2 or 4 bytes */
@@ -2758,6 +2788,19 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         status = air_vm_read(vm, c, rvec, sizeof rvec);
         if (status != AIR_INTERPRET_OK) goto cleanup;
         vm_v128_bin((unsigned)v->aux, lhs, rvec, out);
+        status = air_vm_write(vm, a, out, sizeof out);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        x = a;
+        break;
+      }
+      case AIR_V128_LANE_MEM: {
+        uint8_t base[16], rvec[16], out[16];
+        int accumulate = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
+        status = air_vm_read(vm, accumulate ? a : rhs, base, sizeof base);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        status = air_vm_read(vm, accumulate ? rhs : c, rvec, sizeof rvec);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        vm_v128_lane((unsigned)v->aux, (unsigned)v->imm, base, rvec, out);
         status = air_vm_write(vm, a, out, sizeof out);
         if (status != AIR_INTERPRET_OK) goto cleanup;
         x = a;

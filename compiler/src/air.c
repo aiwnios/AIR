@@ -1,6 +1,7 @@
 #include "private.h"
 #include "air/integer_lowering.h"
 #include "air/block_vectorize.h"
+#include "air/block_vectorize_counted.h"
 
 static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out, int low_level) {
   return f && out && !out->bytes && !out->size && f->block &&
@@ -67,6 +68,19 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
   }
 #endif
+  if (vectorize && f->loop_vectorize && f->is_aot && !f->x64_no_sse) {
+    AirFunction widened;
+    if (air_vectorize_counted_loop(f,&widened,target)) {
+      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0);
+      free(widened.v);
+      free(widened.block);
+      if (ok) {
+        f->x64_frame_base_disp=widened.x64_frame_base_disp;
+        return 1;
+      }
+      if (error) *error=(AirCompileError){0}; /* Optional opt-in transform. */
+    }
+  }
   if (vectorize && f->is_aot && f->use_cfg_analysis && !f->x64_no_sse &&
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;

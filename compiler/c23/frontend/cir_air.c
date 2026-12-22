@@ -2281,6 +2281,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
       .wasm_object=wasm_object};
     s.f.loop_idioms=options&&options->loop_idioms;
+    s.f.loop_vectorize=options&&options->loop_vectorize;
     if(options) {
       s.code_model=options->code_model;
       s.function_sections=options->function_sections;

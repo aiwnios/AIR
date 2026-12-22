@@ -122,6 +122,7 @@ int main(int argc,char **argv) {
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
   bool private_copy_loop=false;
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
+  int loop_vectorize=0; /* Opt-in counted-loop vectorization. */
   int inline_small=-1;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, unroll_loops=false, peel_loops=false, trace_tails=false;
   unsigned pic_level=0, opt_tier=0;
@@ -260,6 +261,8 @@ int main(int argc,char **argv) {
       private_copy_loop=!strcmp(a,"--air-c-private-copy-loop");
     else if(!strcmp(a,"--air-loop-idioms")) loop_idioms=1;
     else if(!strcmp(a,"--no-air-loop-idioms")) loop_idioms=0;
+    else if(!strcmp(a,"--air-loop-vectorize")) loop_vectorize=1;
+    else if(!strcmp(a,"--no-air-loop-vectorize")) loop_vectorize=0;
     else if(!strcmp(a,"--forward-local-stores"))cir_options.forward_local_stores=true;
     else if(!strcmp(a,"--prefer-c-fallthrough"))cir_options.prefer_c_fallthrough=true;
     else if(!strcmp(a,"--air-c-mem2reg"))cir_options.scalar_mem2reg=true;
@@ -717,6 +720,7 @@ int main(int argc,char **argv) {
     if(loop_idioms>0&&!eligible)
       fe_error((SrcLoc){0},"--air-loop-idioms requires native source AIR without debug or LTO");
     cir_options.loop_idioms=loop_idioms!=0&&eligible;
+    cir_options.loop_vectorize=loop_vectorize!=0;
   }
   if(thin_object_input){
     CirFullArtifact unit={0};

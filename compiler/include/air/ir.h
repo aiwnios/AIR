@@ -74,6 +74,15 @@ typedef enum {
 
 /* Two complete 16-byte reads then one write; alignment and overlap allowed. */
 typedef enum { AIR_VEC_AND=0, AIR_VEC_OR=1, AIR_VEC_XOR=2 } AirVecBitOp;
+/* Lane operations for AIR_V128_LANE_MEM. Addition/subtraction wrap inside
+ * each lane; min/max honour the signedness in their name. */
+typedef enum {
+  AIR_LANE_AND=0, AIR_LANE_OR=1, AIR_LANE_XOR=2,
+  AIR_LANE_ADD=3, AIR_LANE_SUB=4,
+  AIR_LANE_MIN_S=5, AIR_LANE_MIN_U=6,
+  AIR_LANE_MAX_S=7, AIR_LANE_MAX_U=8
+} AirVecLaneOp;
+enum { AIR_LANE_ACCUMULATE = 32 };
 #if AIR_EXPERIMENTAL_E2K_PACKED
 /* Modulo arithmetic within each lane, never carries across lanes. The
  * memory op snapshots both 16-byte inputs before writing any destination
@@ -335,6 +344,7 @@ typedef struct {
   int is_aot;
   int use_avx;
   uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
+  uint8_t loop_vectorize; /* Opt-in counted-loop vectorization (block_vectorize_counted.h). */
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
   uint8_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
   AirX64OptStats *x64_opt_stats; /* Optional borrowed pre-scheduler statistics. */

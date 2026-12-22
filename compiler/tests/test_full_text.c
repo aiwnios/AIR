@@ -69,12 +69,14 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
         "2 = x64_v128_movntdq u64 0 1 0 0 0\nret 0\n");
-    if (op == AIR_V128_BIN_MEM || op==AIR_X64_V128_CMP ||
+    if (op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
+        op==AIR_X64_V128_CMP ||
         op==AIR_X64_V128_MOVEMASK || op==AIR_X64_V128_SHR_BYTES)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
-        "2 = %s u64 0 1 1 %d 0\nret 0\n",name,
-        op==AIR_X64_V128_MOVEMASK?0:2);
+        "2 = %s u64 0 1 1 %d %d\nret 0\n",name,
+        op==AIR_X64_V128_MOVEMASK?0:op==AIR_V128_LANE_MEM?AIR_LANE_ADD:2,
+        op==AIR_V128_LANE_MEM?4:0);
 #if AIR_EXPERIMENTAL_E2K_PACKED
     if (op == AIR_V128_ARITH_MEM)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nfeature e2k-qp\nblock 0\n"

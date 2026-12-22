@@ -257,6 +257,7 @@ typedef struct {
   bool function_sections, data_sections;
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
   bool loop_idioms; /* Opt-in AIR counted-loop recognition (cfg_loop_idiom.h). */
+  bool loop_vectorize; /* Opt-in AIR counted-loop vectorization (block_vectorize_counted.h). */
   bool wasm_object; /* emit a relocatable Wasm object instead of a module */
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;

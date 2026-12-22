@@ -113,3 +113,9 @@ AIR_OPCODE(AIR_X64_BMI, x64_bmi)
 /* x86 spin-loop hint with compiler memory ordering, no hardware fence,
  * operands, result, or architectural register clobber. */
 AIR_OPCODE(AIR_X64_PAUSE, x64_pause)
+/* Target-independent 16-byte lane-wise memory operation used by counted-loop
+ * vectorization. a=dst (or accumulator), b=lhs, c=rhs; aux=AirVecLaneOp with
+ * bit 5 meaning accumulate into a; imm=lane bytes. Every read completes before
+ * the write, so unaligned and exactly-overlapping addresses are allowed.
+ * Returns dst. */
+AIR_OPCODE(AIR_V128_LANE_MEM, v128_lane_mem)

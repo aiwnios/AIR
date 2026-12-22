@@ -28,7 +28,7 @@ cc -O2 -Iinclude tools/bench_compile.c /tmp/air-release/libair.a -o /tmp/air-ben
 taskset -c 2 /tmp/air-bench 8 x64-sysv corpus/*.air
 ```
 
-## Native frame-loop SIMD
+## Loop SIMD
 
 On x64 and AArch64, the C compile API/`airc` can widen one counted loop per
 function when both AOT and CFG analysis are enabled (AIR 3
@@ -44,6 +44,38 @@ original loop handles the remainder. Counts must be constant or bounded by
 an integer mask so the pass can prove all accesses fit. Unknown
 pointers, calls, exceptions, and the normal JIT path are unchanged.
 The pass uses the existing SSE2/NEON lowerings of `AIR_V128_BIN_MEM`.
+
+### Counted-loop vectorization (opt-in)
+
+`AirFunction.loop_vectorize` (C23: `--air-loop-vectorize`) enables a second,
+AOT-only pass in `block_vectorize_counted.h`. It generalizes the frame-span
+widening above to counted loops over contiguous memory whose addresses are
+`base + i*width` with a unit-stride induction variable:
+
+* map: `a[i] = b[i] OP c[i]`, `a[i] = b[i] OP k`, or `a[i] = b[i]`;
+* fill: `a[i] = k`;
+* reduce: `acc = acc OP a[i]` for xor, 64-bit sum, and min/max.
+
+The loop must be natural with one preheader, `i` initialized to zero and
+incremented by one, and a loop-invariant limit. Every write range is checked
+against every read range: statically disjoint frame spans are accepted
+directly, exact element-wise in-place is safe, and otherwise a one-time
+runtime overlap guard branches back to the untouched scalar header. The same
+guard rejects a negative or overflowing trip count and counts too small to
+amortize the vector prologue. Complete 16-byte chunks run four at a time in
+the vector body; the original scalar loop remains as the peeled remainder, so
+exact multiples and partial tails share one shape. Unaligned accesses are
+native to the vector op, so no alignment prologue is needed.
+
+Bitwise shapes use `AIR_V128_BIN_MEM` and stay target independent (x64 SSE2,
+AArch64 NEON). Lane add/sub and min/max use `AIR_V128_LANE_MEM`, lowered to
+SSE2 on x86-64. Sum reductions are vectorized only at 64-bit width because
+narrower lanes would overflow differently from the 64-bit scalar sum; min/max
+are bounded to the SSE2-native unsigned-byte and signed-word forms for now.
+AVX2 selection and the wider min/max forms remain future work.
+
+`--air-loop-vectorize` is off by default and the pass is never run by the JIT
+path, so default output is unchanged.
 
 ## WebAssembly profiles
 
