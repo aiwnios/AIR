@@ -2566,15 +2566,27 @@ typedef struct {
   unsigned unit[3];
 } SchedIssueState;
 
+/* Immutable per-window copy of the target's issue resources. Building it once
+ * keeps the port-capacity loads out of every issue advance (once per node per
+ * order evaluation). */
+typedef struct {
+  unsigned width;
+  unsigned cap[3];
+} SchedIssueModel;
+
+static inline SchedIssueModel sched_issue_model(const AirSchedTarget *t) {
+  return (SchedIssueModel){t->issue_width,
+                           {t->alu_units, t->fp_units, t->mem_units}};
+}
+
 static inline void sched_issue_advance(SchedIssueState *st, unsigned ready_cyc,
-                                       unsigned u_kind, const AirSchedTarget *t) {
-  unsigned unit_cap[3] = {t->alu_units, t->fp_units, t->mem_units};
+                                       unsigned u_kind, const SchedIssueModel *m) {
   if (ready_cyc > st->cyc) {
     st->cyc = ready_cyc;
     st->issued = 0;
     st->unit[0] = st->unit[1] = st->unit[2] = 0;
-  } else if (st->issued >= t->issue_width ||
-             (unit_cap[u_kind] > 0 && st->unit[u_kind] >= unit_cap[u_kind])) {
+  } else if (st->issued >= m->width ||
+             (m->cap[u_kind] > 0 && st->unit[u_kind] >= m->cap[u_kind])) {
     st->cyc++;
     st->issued = 0;
     st->unit[0] = st->unit[1] = st->unit[2] = 0;
@@ -2752,9 +2764,10 @@ static void eval_order_apter64(const uint64_t *operands, const uint64_t *succs,
   int gpr = 0, fpr = 0;
   unsigned peak_g = 0, peak_f = 0;
   SchedIssueState iss = {0, 0, {0, 0, 0}};
+  SchedIssueModel im = sched_issue_model(t);
   for (unsigned p = 0; p < n; p++) {
     unsigned u = order[p];
-    sched_issue_advance(&iss, ready_cyc[u], unit[u], t);
+    sched_issue_advance(&iss, ready_cyc[u], unit[u], &im);
     if (rc[u] == RC_GPR && rem[u] > 0) gpr++;
     else if (rc[u] == RC_FPR && rem[u] > 0) fpr++;
     if (gpr > (int)peak_g) peak_g = (unsigned)gpr;
@@ -3014,7 +3027,7 @@ static int schedule_window_apter64(const AirFunction *f,
   unsigned top_pos = 0, bot_pos = n;
   SchedIssueState top_iss = {0, 0, {0, 0, 0}};
   SchedIssueState bot_iss = {0, 0, {0, 0, 0}};
-  unsigned unit_cap[3] = {t->alu_units, t->fp_units, t->mem_units};
+  SchedIssueModel im = sched_issue_model(t);
   /* Top candidates are always compared first with other top candidates.
    * Their in-boundary ordering is lexicographic. A bottom pick leaves all
    * top scores and the top frontier unchanged except for removing itself.
@@ -3045,7 +3058,7 @@ static int schedule_window_apter64(const AirFunction *f,
         }
         SchedCand c = make_sched_cand(u, 1, top_gpr, top_fpr, top_gpr + dg, top_fpr + df,
                             top_max_g, top_max_f, top_ready_cyc[u], top_iss.cyc,
-                            top_iss.unit[unit[u]], unit_cap[unit[u]],
+                            top_iss.unit[unit[u]], im.cap[unit[u]],
                             height[u], slack[u], t);
         if (cand_better(&c, &top_best)) top_best = c;
       }
@@ -3075,7 +3088,7 @@ static int schedule_window_apter64(const AirFunction *f,
           }
           c = make_sched_cand(u, 0, bot_gpr, bot_fpr, bot_gpr + dg, bot_fpr + df,
                               bot_max_g, bot_max_f, bot_ready_cyc[u], bot_iss.cyc,
-                              bot_iss.unit[unit[u]], unit_cap[unit[u]],
+                              bot_iss.unit[unit[u]], im.cap[unit[u]],
                               depth[u], slack[u], t);
           bot_cache[u] = c;
         } else {
@@ -3099,7 +3112,7 @@ static int schedule_window_apter64(const AirFunction *f,
       order_out[top_pos++] = u;
       top_best.valid = 0;
       top_done |= ubit;
-      sched_issue_advance(&top_iss, top_ready_cyc[u], unit[u], t);
+      sched_issue_advance(&top_iss, top_ready_cyc[u], unit[u], &im);
       if (rc[u] == RC_GPR && rem_top[u] > 0) top_gpr++;
       else if (rc[u] == RC_FPR && rem_top[u] > 0) top_fpr++;
       if (top_gpr > top_max_g) top_max_g = top_gpr;
@@ -3125,7 +3138,7 @@ static int schedule_window_apter64(const AirFunction *f,
       order_out[--bot_pos] = u;
       bot_dirty = 1;
       bot_done |= ubit;
-      sched_issue_advance(&bot_iss, bot_ready_cyc[u], unit[u], t);
+      sched_issue_advance(&bot_iss, bot_ready_cyc[u], unit[u], &im);
       if (live_bot[u]) {
         live_bot[u] = 0;
         if (rc[u] == RC_GPR && bot_gpr > 0) bot_gpr--;
@@ -3314,9 +3327,10 @@ static void eval_order_csr(const SchedDag *d, const SchedWinOps *win_ops,
   int gpr = 0, fpr = 0;
   unsigned peak_g = 0, peak_f = 0;
   SchedIssueState iss = {0, 0, {0, 0, 0}};
+  SchedIssueModel im = sched_issue_model(t);
   for (unsigned p = 0; p < n; p++) {
     unsigned u = order[p];
-    sched_issue_advance(&iss, ready_cyc[u], d->nodes[u].unit, t);
+    sched_issue_advance(&iss, ready_cyc[u], d->nodes[u].unit, &im);
     if (d->nodes[u].rc == RC_GPR && rem[u] > 0) gpr++;
     else if (d->nodes[u].rc == RC_FPR && rem[u] > 0) fpr++;
     if (gpr > (int)peak_g) peak_g = (unsigned)gpr;
@@ -3516,7 +3530,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
   unsigned top_pos = 0, bot_pos = n;
   SchedIssueState top_iss = {0, 0, {0, 0, 0}};
   SchedIssueState bot_iss = {0, 0, {0, 0, 0}};
-  unsigned unit_cap[3] = {t->alu_units, t->fp_units, t->mem_units};
+  SchedIssueModel im = sched_issue_model(t);
 
   while (top_pos < bot_pos) {
     SchedCand best = {.valid = 0};
@@ -3539,7 +3553,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         }
         SchedCand c = make_sched_cand(u, 1, top_gpr, top_fpr, top_gpr + dg, top_fpr + df,
                                       top_max_g, top_max_f, nodes[u].top_ready_cyc, top_iss.cyc,
-                                      top_iss.unit[nodes[u].unit], unit_cap[nodes[u].unit],
+                                      top_iss.unit[nodes[u].unit], im.cap[nodes[u].unit],
                                       nodes[u].height, nodes[u].slack, t);
         if (cand_better(&c, &best)) best = c;
       }
@@ -3566,7 +3580,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
           }
           SchedCand c = make_sched_cand(u, 0, bot_gpr, bot_fpr, bot_gpr + dg, bot_fpr + df,
                                         bot_max_g, bot_max_f, nodes[u].bot_ready_cyc, bot_iss.cyc,
-                                        bot_iss.unit[nodes[u].unit], unit_cap[nodes[u].unit],
+                                        bot_iss.unit[nodes[u].unit], im.cap[nodes[u].unit],
                                         nodes[u].depth, nodes[u].slack, t);
           if (cand_better(&c, &best)) best = c;
         }
@@ -3584,7 +3598,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     ready_remove(&bot_ready, u);
     if (best.at_top) {
       order_out[top_pos++] = u;
-      sched_issue_advance(&top_iss, nodes[u].top_ready_cyc, nodes[u].unit, t);
+      sched_issue_advance(&top_iss, nodes[u].top_ready_cyc, nodes[u].unit, &im);
       if (nodes[u].rc == RC_GPR && rem_top[u] > 0) top_gpr++;
       else if (nodes[u].rc == RC_FPR && rem_top[u] > 0) top_fpr++;
       if (top_gpr > top_max_g) top_max_g = top_gpr;
@@ -3607,7 +3621,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       }
     } else {
       order_out[--bot_pos] = u;
-      sched_issue_advance(&bot_iss, nodes[u].bot_ready_cyc, nodes[u].unit, t);
+      sched_issue_advance(&bot_iss, nodes[u].bot_ready_cyc, nodes[u].unit, &im);
       if (live_bot[u]) {
         live_bot[u] = 0;
         if (nodes[u].rc == RC_GPR && bot_gpr > 0) bot_gpr--;
