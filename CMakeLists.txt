@@ -219,6 +219,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/aa_restrict.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_aa_restrict PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_vplan_vectorize COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/vplan_vectorize.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_vplan_vectorize PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_native_volatile_record COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_volatile_record.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_volatile_record PROPERTIES SKIP_RETURN_CODE 77)
