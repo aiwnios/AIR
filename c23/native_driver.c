@@ -724,7 +724,7 @@ static void parse(Options *o, const Args *a) {
     else if(o->air_cfg_cleanup<0) push(&o->frontend,"--no-air-cfg-cleanup");
     if(o->air_icache_layout)
         push(&o->frontend,o->air_icache_layout>0?"--air-icache-layout":"--no-air-icache-layout");
-        else if (eq(s,"--air-strict-aliasing")) o->air_strict_aliasing=true;
+    if(o->air_strict_aliasing) push(&o->frontend,"--air-strict-aliasing");
     if(o->indirect_mem2reg)
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
     if(o->opt_stats) push(&o->frontend,"--air-opt-stats");
