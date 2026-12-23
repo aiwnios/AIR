@@ -26,8 +26,8 @@ static AirIntegerRhsRewrite reference(AirOp op, uint64_t rhs, uint64_t mask) {
   }
   if (rhs == mask && op == AIR_AND) return AIR_RHS_LHS;
   if (rhs == mask && op == AIR_OR) return AIR_RHS_ALL_BITS;
-  if (rhs == UINT64_MAX && mask == UINT64_MAX && op == AIR_XOR) return AIR_RHS_NOT_LHS;
-  if (rhs == UINT64_MAX && mask == UINT64_MAX && op == AIR_MUL) return AIR_RHS_NEG_LHS;
+  if (rhs == mask && op == AIR_XOR) return AIR_RHS_NOT_LHS;
+  if (rhs == mask && op == AIR_MUL) return AIR_RHS_NEG_LHS;
   return AIR_RHS_NO_RULE;
 }
 
@@ -71,9 +71,11 @@ int main(void) {
         for (uint64_t k = 0; k < 4096; ++k) {
           uint64_t x = k * UINT64_C(0x9e3779b97f4a7c15) & mask;
           if (k == 4095) x = mask;
+          /* Unary aliases are exact modulo the mask: the carrier may keep
+           * bits above the type width, which no consumer of this width sees. */
           uint64_t repl = r == AIR_RHS_LHS ? x : r == AIR_RHS_ZERO ? 0 :
-                          r == AIR_RHS_NOT_LHS ? ~x :
-                          r == AIR_RHS_NEG_LHS ? UINT64_C(0) - x : mask;
+                          r == AIR_RHS_NOT_LHS ? (~x & mask) :
+                          r == AIR_RHS_NEG_LHS ? ((UINT64_C(0) - x) & mask) : mask;
           assert(repl == (original(op, x, c) & mask));
         }
       }

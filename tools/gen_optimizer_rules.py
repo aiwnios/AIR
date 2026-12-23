@@ -1391,10 +1391,11 @@ def lower_fixed_expr(rule: Rule) -> tuple[str, str, str]:
     elif g.name == "zero_left_at_width":
         c_result = "AIR_ZERO_LHS_NEG_RHS" if wanted == "negate_rhs" else "AIR_ZERO_LHS_ZERO"
     elif wanted in ("bit_not_lhs", "negate_lhs"):
-        # The unary adapter is sealed to a full native carrier; do not
-        # substitute it for BOOL or a legalized narrow result.
+        # The all-bits group is entered only when rhs == mask, so the unary
+        # alias is exact at every width. The consumer still checks that the
+        # operand carrier width matches the result width before emitting it.
         result = "AIR_RHS_NOT_LHS" if wanted == "bit_not_lhs" else "AIR_RHS_NEG_LHS"
-        c_result = f"mask == UINT64_MAX ? {result} : AIR_RHS_NO_RULE"
+        c_result = result
     else:
         c_result = {"keep_lhs": "AIR_RHS_LHS", "zero": "AIR_RHS_ZERO", "all_bits": "AIR_RHS_ALL_BITS"}[wanted]
     return section, op, f"{rule_hit(rule.name)} return {c_result};"

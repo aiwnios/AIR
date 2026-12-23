@@ -2625,7 +2625,36 @@ static void extension_aux_contract(void) {
   assert(!air_valid(&f));
 }
 
+/* AND with every bit of the value's width is the value itself; the
+ * local pass must agree with the e-graph at 8/16/32-bit widths. */
+static void and_all_bits_width(void) {
+  const AirType types[] = {AIR_U8, AIR_U16, AIR_U32, AIR_I32, AIR_U64};
+  for (unsigned t = 0; t < ARRAY_SIZE(types); t++) {
+    AirType ty = types[t];
+    unsigned w = air_int_width(ty);
+    uint64_t mask = w == 64 ? UINT64_MAX : (UINT64_C(1) << w) - 1;
+    assert(air_is_identity_rhs(AIR_AND, ty, mask));
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=ty,.imm=0}, {.op=AIR_IMM,.type=ty,.imm=mask},
+      {.op=AIR_AND,.type=ty,.a=0,.b=1}, {.op=AIR_ADD,.type=ty,.a=2,.b=0},
+    };
+    AirBlock b[] = {BLOCK(0,4,AIR_RET,3,0)};
+    uint8_t pf[] = {0};
+    AirVar vars[] = {{.type=ty}};
+    AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),
+                     .vars=vars,.nvars=1,.argc=1,.param_f64=pf};
+    AirAllocation a = {0};
+    assert(air_valid(&f));
+    assert(air_optimize(&f, &a));
+    assert(air_valid(&f));
+    assert(!a.last[2]);
+    assert(b[0].result == 3 && a.last[3]);
+    release(a);
+  }
+}
+
 int main(void) {
+  and_all_bits_width();
   extension_aux_contract();
   extend_load_shape(0); extend_load_shape(1);
   for(unsigned t=0;t<AIR_TYPE_COUNT;t++) if(air_int_width((AirType)t)) {

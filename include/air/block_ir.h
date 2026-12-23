@@ -819,15 +819,22 @@ static inline int air_is_pow2(uint64_t x, unsigned *shift_out) {
 /*@ assigns \nothing;
     ensures \result == 0 || \result == 1;
 */
-static int air_is_identity_rhs(AirOp op, uint64_t rhs_imm) {
+static int air_is_identity_rhs(AirOp op, AirType type, uint64_t rhs_imm) {
   if (rhs_imm == 0 &&
       (op == AIR_ADD || op == AIR_SUB || op == AIR_OR || op == AIR_XOR ||
        op == AIR_SHL || op == AIR_SHR || op == AIR_SAR))
     return 1;
   if (rhs_imm == 1 && (op == AIR_MUL || op == AIR_SDIV || op == AIR_UDIV))
     return 1;
-  if (rhs_imm == UINT64_MAX && op == AIR_AND)
-    return 1;
+  /* AND with every bit of the value's width is the value itself. The
+   * carrier may hold sign/zero bits above that width, so compare only the
+   * bits the type actually defines. Unknown widths keep the full-word
+   * spelling. */
+  if (op == AIR_AND) {
+    unsigned w = air_int_width(type);
+    uint64_t mask = w && w < 64 ? (UINT64_C(1) << w) - 1 : UINT64_MAX;
+    if ((rhs_imm & mask) == mask) return 1;
+  }
   return 0;
 }
 
@@ -2100,7 +2107,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
           }
         }
         if (rhs->op == AIR_IMM) {
-          if (air_is_identity_rhs(v->op, rhs->imm)) {
+          if (air_is_identity_rhs(v->op, v->type, rhs->imm)) {
             source[i] = v->a;
             continue;
           }

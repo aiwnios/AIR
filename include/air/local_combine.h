@@ -1890,7 +1890,7 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
   if (op==AIR_UDIV) {
     air_local_fold_selected_udiv(f,blk,uses,i);
     AirValue *rhs=&f->v[v->b];
-    if (rhs->op==AIR_IMM && air_is_identity_rhs(AIR_UDIV,rhs->imm)) return v->a;
+    if (rhs->op==AIR_IMM && air_is_identity_rhs(AIR_UDIV,v->type,rhs->imm)) return v->a;
     /* Unsigned division by a power of two is a logical shift. A shared
      * literal is rewritten once for every use when they are all the same
      * operation (see air_local_imm_users_are). */
@@ -2454,7 +2454,7 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
   }
   if (width<64) c&=(UINT64_C(1)<<width)-1;
   unsigned lhs=a->a;
-  if (f->v[lhs].type==v->type && air_is_identity_rhs(op,c)) return lhs;
+  if (f->v[lhs].type==v->type && air_is_identity_rhs(op,v->type,c)) return lhs;
   unsigned slot=v->a;
   if (!air_local_only_user(uses,f,blk,slot,i)) return i;
   air_local_imm(a,c);

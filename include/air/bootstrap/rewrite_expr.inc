@@ -39,8 +39,8 @@ case AIR_UMULHI: air_rule_hit(AIR_RULE_STAT_high_multiply_by_one); return AIR_RH
 #if defined(AIR_INTEGER_RHS_ALL_BITS_CASES)
 case AIR_AND: air_rule_hit(AIR_RULE_STAT_and_with_all_bits_rhs); return AIR_RHS_LHS;
 case AIR_OR: air_rule_hit(AIR_RULE_STAT_or_with_all_bits_rhs); return AIR_RHS_ALL_BITS;
-case AIR_XOR: air_rule_hit(AIR_RULE_STAT_complement_with_all_bits_rhs); return mask == UINT64_MAX ? AIR_RHS_NOT_LHS : AIR_RHS_NO_RULE;
-case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return mask == UINT64_MAX ? AIR_RHS_NEG_LHS : AIR_RHS_NO_RULE;
+case AIR_XOR: air_rule_hit(AIR_RULE_STAT_complement_with_all_bits_rhs); return AIR_RHS_NOT_LHS;
+case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return AIR_RHS_NEG_LHS;
 #endif
 #if defined(AIR_INTEGER_MUL_POW2)
   /* ISLE integer bitvectors: a result-width power of two greater than one.
