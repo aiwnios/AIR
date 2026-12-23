@@ -62,6 +62,12 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].sysv_ret_abi)
       return air_compile_fail(error,"special call return ABI requires x86-64 SysV",0);
   }
+  /* The whole-function global allocator is an x86-64 backend option. Other
+   * backends (notably E2K) have their own allocation, so reject the bit
+   * instead of silently carrying an x64-only policy into their codegen. */
+  if ((f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) &&
+      target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64)
+    return air_compile_fail(error, "global-regalloc is an x86-64 option", 0);
   if (!input_verified && !f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
 #if AIR_DEBUG_VERIFY
   /* A transform that handed us input_verified=1 claims its output is valid.
