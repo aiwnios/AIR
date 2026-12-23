@@ -464,10 +464,24 @@ static void negative_cases(void) {
   /* Second entry into the loop body. */
   build_map(&x,4,AIR_XOR,0,0); x.b[2].exit=AIR_JMP; x.b[2].target=3;
   assert(air_valid(&x.f) && !air_vectorize_counted_loop(&x.f,&w,AIR_TARGET_X64_SYSV));
-  /* Extra memory write in the body. */
+  /* Extra memory write in the body. Turn one load into a store and redirect
+     its former users to the address so the IR stays SSA-valid. */
   build_map(&x,4,AIR_XOR,0,0);
   for (unsigned k=x.b[3].start;k<x.b[3].end;k++)
-    if (x.v[k].op==AIR_LOAD) { x.v[k].op=AIR_STORE; x.v[k].b=x.v[k].a; break; }
+    if (x.v[k].op==AIR_LOAD) {
+      unsigned addr=x.v[k].a;
+      x.v[k].op=AIR_STORE; x.v[k].b=addr;
+      for (unsigned j=k+1;j<x.f.nv;j++) {
+        int n=air_arity(x.v[j].op);
+        if (n>=1 && x.v[j].a==k) x.v[j].a=addr;
+        if (n>=2 && x.v[j].b==k) x.v[j].b=addr;
+        if (n==3 && x.v[j].c==k) x.v[j].c=addr;
+      }
+      for (unsigned j=0;j<x.f.nb;j++)
+        if (air_exit_has_value(x.f.block[j].exit) && x.f.block[j].result==k)
+          x.f.block[j].result=addr;
+      break;
+    }
   assert(air_valid(&x.f) && !air_vectorize_counted_loop(&x.f,&w,AIR_TARGET_X64_SYSV));
   /* Volatile access. */
   build_map(&x,4,AIR_XOR,0,0);

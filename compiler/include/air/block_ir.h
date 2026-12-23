@@ -220,6 +220,20 @@ static int air_operand(unsigned lo, unsigned use, unsigned id) {
   return lo <= id && id < use && use <= AIR_MAX_VALUES;
 }
 
+/* Whether a value record defines an SSA result an operand may name.
+ * Effect-only records (NOP, VSET, STORE) define nothing. This is the same
+ * contract the scalar interpreters, JVM and AIRBC enforce on operands and
+ * block results; the validator must not admit IR they reject. */
+static inline int air_value_has_result(const AirValue *v) {
+  return v->op != AIR_NOP && v->op != AIR_VSET && v->op != AIR_STORE;
+}
+
+/* Operand range plus a real definition at the referenced id. */
+static inline int air_operand_defined(const AirFunction *f, unsigned lo,
+                                      unsigned use, unsigned id) {
+  return air_operand(lo, use, id) && air_value_has_result(&f->v[id]);
+}
+
 static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int arity) {
   AirType a = arity >= 1 ? f->v[v->a].type : AIR_U64;
   AirType b = arity >= 2 ? f->v[v->b].type : AIR_U64;
@@ -354,11 +368,11 @@ static int air_valid(const AirFunction *f) {
       if (v->symbol_kind != AIR_SYMBOL_NONE &&
           (v->op != AIR_IMM || (v->type != AIR_I64 && v->type != AIR_U64)))
         return 0;
-      if (arity >= 1 && !air_operand(b->start, i, v->a))
+      if (arity >= 1 && !air_operand_defined(f, b->start, i, v->a))
         return 0;
-      if (arity >= 2 && !air_operand(b->start, i, v->b))
+      if (arity >= 2 && !air_operand_defined(f, b->start, i, v->b))
         return 0;
-      if (arity == 3 && !air_operand(b->start, i, v->c))
+      if (arity == 3 && !air_operand_defined(f, b->start, i, v->c))
         return 0;
       if (air_mem_has_unknown_mode(v) ||
           (air_mem_is_volatile(v) && !air_volatile_mode_valid(f, v))) return 0;
@@ -486,7 +500,7 @@ static int air_valid(const AirFunction *f) {
         if(!air_sysv_ret_valid(c->sysv_ret_abi,c->ret_f64) ||
            (c->sysv_ret_abi && (c->sysv_ret_offset>-home_size ||
                                -(int64_t)c->sysv_ret_offset>f->frame_size)))return 0;
-        if (!c->is_short && !air_operand(b->start, i, v->a))
+        if (!c->is_short && !air_operand_defined(f, b->start, i, v->a))
           return 0;
         if (c->arg_start > f->ncall_args || c->nargs > f->ncall_args-c->arg_start ||
             c->vararg_fixed>c->nargs || (!c->is_vararg && c->vararg_fixed))
@@ -500,7 +514,7 @@ static int air_valid(const AirFunction *f) {
                mem_args>(1u<<24)-16 || a.size>(1u<<24)-16-mem_args) return 0;
             mem_args+=a.size+16;
           }
-          if (!air_operand(b->start, i, arg->val))
+          if (!air_operand_defined(f, b->start, i, arg->val))
             return 0;
           if(arg->is_f64==AIR_ARG_XMM128&&air_int_width(f->v[arg->val].type)!=64)
             return 0;
@@ -508,7 +522,7 @@ static int air_valid(const AirFunction *f) {
               (!arg->is_f64 || (c->is_vararg && j>=c->vararg_fixed)))
             return 0; /* C variadic callers must promote float explicitly. */
         }
-        if (c->has_vargc_val && !air_operand(b->start, i, c->vargc_val))
+        if (c->has_vargc_val && !air_operand_defined(f, b->start, i, c->vargc_val))
           return 0;
       }
       if (v->op == AIR_X64_PAUSE && (v->type != AIR_U64 || v->a || v->b || v->c ||
@@ -521,7 +535,7 @@ static int air_valid(const AirFunction *f) {
     if ((unsigned)b->exit >= AIR_EXIT_COUNT)
       return 0;
     if (air_exit_has_value(b->exit) &&
-        !air_operand(b->start, b->end, b->result))
+        !air_operand_defined(f, b->start, b->end, b->result))
       return 0;
     if (b->exit==AIR_RET && air_x87_result_slots(f->sysv_ret_abi) &&
         air_int_width(f->v[b->result].type)!=64)

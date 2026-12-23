@@ -96,7 +96,7 @@ static void test_return_tree(void) {
   v[11].type=AIR_I64;
   v[8]=(AirValue){.op=AIR_SDIV,.a=6,.b=7};
   assert(air_valid(&f) && !air_inline_extract(&f,&scratch));
-  v[8]=(AirValue){.op=AIR_STORE,.a=5,.b=6,.aux=8};
+  v[8]=(AirValue){.op=AIR_MEMCHR,.type=AIR_U64,.a=5,.b=5,.c=5};
   assert(air_valid(&f) && !air_inline_extract(&f,&scratch));
   v[8]=(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_SGT,.a=6,.b=7};
   v[5].imm=(uint64_t)-16; /* Unknown/uninitialized home in one arm. */

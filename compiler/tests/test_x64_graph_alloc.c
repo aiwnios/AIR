@@ -186,7 +186,7 @@ static const char *varhome =
   "4 = vget u64 0 0 0 0 1\n5 = vget u64 0 0 0 0 0\n"
   "6 = add u64 5 4 0 0 0\n7 = vset u64 6 0 0 0 0\n"
   "8 = sub u64 4 5 0 0 0\n9 = vset u64 8 0 0 0 1\n"
-  "10 = zero u64 9 0 0 0 0\njnz 10 1\nblock 2\n"
+  "10 = vget u64 0 0 0 0 1\njnz 10 1\nblock 2\n"
   "11 = vget u64 0 0 0 0 0\nret 11\n";
 
 /* Division and a variable shift force RAX/RDX/RCX out of the way. */

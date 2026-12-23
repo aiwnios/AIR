@@ -145,18 +145,23 @@ static void stress(void) {
     unsigned ncalls = 0, nargs = 0;
     for (unsigned k = 0; k < B; ++k) {
       unsigned start=k*(N/B), end=start+N/B;
-      blocks[k]=(AirBlock){.start=start,.end=end,.result=end-1,
-                          .exit=k+1 == B ? AIR_RET : AIR_JNZ,.target=0};
+      /* Track which block-local ids define a result: STORE defines none, so
+       * neither operands nor the block result may name one. */
+      uint64_t defined=0;
       for (unsigned i = start; i < end; ++i) {
         if (i < start+6) {
           v[i]=(AirValue)ARG(i-start);
+          defined|=UINT64_C(1)<<(i-start);
           continue;
         }
-        unsigned x=start+rnd()%(i-start), y=start+rnd()%(i-start);
-        unsigned z=start+rnd()%(i-start);
+        unsigned x, y, z;
+        do x=start+rnd()%(i-start); while(!((defined>>(x-start))&1));
+        do y=start+rnd()%(i-start); while(!((defined>>(y-start))&1));
+        do z=start+rnd()%(i-start); while(!((defined>>(z-start))&1));
         switch (rnd() % 11) {
         case 0:
           v[i]=(AirValue){.op=AIR_IMM,.imm=rnd()};
+          defined|=UINT64_C(1)<<(i-start);
           break;
         case 1:
           calls[ncalls]=(AirCall){.arg_start=nargs,.nargs=3,
@@ -165,16 +170,24 @@ static void stress(void) {
           args[nargs++]=(AirCallArg){.val=y};
           args[nargs++]=(AirCallArg){.val=z};
           v[i]=(AirValue){.op=AIR_CALL,.a=x,.aux=(int)ncalls++};
+          defined|=UINT64_C(1)<<(i-start);
           break;
         case 2:
           v[i]=(AirValue){.op=AIR_SELECT,.a=x,.b=y,.c=z};
+          defined|=UINT64_C(1)<<(i-start);
           break;
         case 3:
           v[i]=(AirValue){.op=AIR_STORE,.a=x,.b=y,.aux=8};
           break;
-        default: v[i]=(AirValue)ADD(x,y);
+        default:
+          v[i]=(AirValue)ADD(x,y);
+          defined|=UINT64_C(1)<<(i-start);
         }
       }
+      unsigned result=end-1;
+      while (result > start && !((defined>>(result-start))&1)) --result;
+      blocks[k]=(AirBlock){.start=start,.end=end,.result=result,
+                          .exit=k+1 == B ? AIR_RET : AIR_JNZ,.target=0};
     }
     AirFunction f = {.v=v,.nv=N,.block=blocks,.nb=B,.argc=6,.calls=calls,
                      .ncalls=ncalls,.call_args=args,.ncall_args=nargs};

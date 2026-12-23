@@ -115,9 +115,11 @@ static void malformed_text(void) {
   reject(HEADER "1 = store u64 0 0 0 81 0\nret 0\n","invalid volatile memory operands or mode");
   reject(HEADER "1 = store u64 0 0 0 8 0\n2 = load u64 1 0 0 65 0\nret 2\n",
          "invalid volatile memory operands or mode");
-  reject(HEADER "1 = store u64 0 0 0 65 0\nret 1\n","volatile store has no result");
+  /* air_valid owns the no-result rule now; the volatile-specific message only
+     remains for the register spellings. */
+  reject(HEADER "1 = store u64 0 0 0 65 0\nret 1\n","invalid AIR block");
   reject(HEADER "1 = store u64 0 0 0 65 0\n2 = copy u64 1 0 0 0 0\nret 2\n",
-         "volatile store has no result");
+         "invalid AIR block");
   reject("air 3.1\nfn m u64 u64 %p\n.reg .u64 %out;\n"
          "ir.store.u64 %out,%p,%p,0,72,0;\nret 0;\n","volatile store has no result");
   reject("air 3.1\nfn m u64 u64 %p\nld.volatile.pred _,%p;\nret 0;\n","expected ld.TYPE");
