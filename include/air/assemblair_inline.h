@@ -134,11 +134,8 @@ typedef struct AssemblairRegAllocConstraints {
 typedef struct AssemblairInlineEmitOptions {
     uint32_t available_gpr_mask; /* 0 selects default allocatable GPRs (excludes RSP). */
     uint32_t available_fpr_mask; /* 0 selects XMM0..XMM15. */
-    const int *output_regs;      /* Optional physical reg per output (or NULL). */
-    const int *input_regs;       /* Optional physical reg per input (or NULL). */
     const AirAsmRegHint *var_hints;
     size_t var_hint_count;
-    bool emit_nops_for_align;
 } AssemblairInlineEmitOptions;
 
 typedef struct AssemblairInlineEmitResult {
@@ -146,7 +143,6 @@ typedef struct AssemblairInlineEmitResult {
     size_t size;
     AssemblairInlineEffects effects;
     AssemblairRegAllocConstraints reg_constraints;
-    bool used_air_emitter;
 } AssemblairInlineEmitResult;
 
 const char *assemblair_inline_dialect_name(AssemblairInlineDialect dialect);

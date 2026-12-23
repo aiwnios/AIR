@@ -961,6 +961,5 @@ bool air_assemblair_emit_inline(const AssemblairInlineBlock *blk,
     out->size = stream.len;
     out->effects = blk->effects;
     out->reg_constraints = rc;
-    out->used_air_emitter = true;
     return true;
 }
