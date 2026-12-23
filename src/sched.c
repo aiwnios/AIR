@@ -33,6 +33,7 @@
 #include "rules/integer_identity.h"
 #include "rules/integer_rhs.h"
 #include "air/block_sched.h"
+#include "air/block_aa.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -331,32 +332,37 @@ typedef struct {
   uint8_t is_frame;
   uint8_t width;
   int64_t off;
+  AirAaAccess acc; /* root/offset facts; only filled when AirAaFacts exist */
 } MemAccess;
 
-static MemAccess make_mem_access(const AirFunction *f, unsigned global_idx,
-                                 unsigned local_idx) {
-  MemAccess m = {local_idx, 0, 0, 0};
-  const AirValue *v = &f->v[global_idx];
-  if (v->op != AIR_LOAD && v->op != AIR_STORE) return m;
-  unsigned w = (unsigned)(v->aux & 15);
-  if (w != 1 && w != 2 && w != 4 && w != 8) return m;
-  if (v->a < f->nv) {
-    const AirValue *addr = &f->v[v->a];
-    if (addr->op == AIR_FRAME_ADDR) {
-      m.is_frame = 1;
-      m.width = (uint8_t)w;
-      m.off = (int64_t)addr->imm;
-    }
-  }
+static MemAccess make_mem_access(const AirFunction *f, const AirAaFacts *aa,
+                                 unsigned global_idx, unsigned local_idx) {
+  MemAccess m = {local_idx, 0, 0, 0, {0}};
+  AirFrameRange range;
+  if (!air_aa_mem_range(f, global_idx, &range)) return m;
+  m.is_frame = 1;
+  m.width = (uint8_t)range.width;
+  m.off = range.offset;
+  /* The derived-address walk is opt-in: without facts the historical
+   * direct-AIR_FRAME_ADDR answer must stay byte-identical. */
+  if (aa) (void)air_aa_access(aa, f, global_idx, &m.acc);
   return m;
 }
 
-static int mem_may_alias(const MemAccess *a, const MemAccess *b) {
-  if (!a->is_frame || !b->is_frame) return 1;
-  if (a->off > INT64_MAX - a->width || b->off > INT64_MAX - b->width) return 1;
-  int64_t a_end = a->off + a->width;
-  int64_t b_end = b->off + b->width;
-  return !(a_end <= b->off || b_end <= a->off);
+static int mem_may_alias(const AirAaFacts *aa, const MemAccess *a,
+                         const MemAccess *b) {
+  if (aa) return air_aa_access_may_alias(aa, &a->acc, &b->acc);
+  return air_aa_may_alias((AirFrameRange){a->off, a->width, a->is_frame},
+                          (AirFrameRange){b->off, b->width, b->is_frame});
+}
+
+/* Count dependence edges dropped only because AirAaFacts proved the pair
+ * disjoint; frame-range drops keep their historical (uncounted) path. */
+static int mem_may_alias_counted(const AirAaFacts *aa, const MemAccess *a,
+                                 const MemAccess *b, AirSchedStats *stats) {
+  int may = mem_may_alias(aa, a, b);
+  if (aa && !may && stats) stats->aa_edges_skipped++;
+  return may;
 }
 
 /* Precompute block-local last_use[gid - b->start] once in O(len) so windows
@@ -2773,6 +2779,7 @@ static void eval_order_apter64(const uint64_t *operands, const uint64_t *succs,
 
 static int schedule_window_apter64(const AirFunction *f,
                                    const AirAllocation *alloc,
+                                   const AirAaFacts *aa,
                                    unsigned block_idx, unsigned win_lo,
                                    unsigned win_hi, const AirSchedTarget *t,
                                    const unsigned *block_last_use,
@@ -2900,24 +2907,24 @@ static int schedule_window_apter64(const AirFunction *f,
 
     MemKind mk = classify_mem(f, v);
     if (mk == MEM_LOAD) {
-      MemAccess ma = make_mem_access(f, gid, i);
+      MemAccess ma = make_mem_access(f, aa, gid, i);
       /* Arbitrary pointer loads may fault and must stay ordered after prior
        * traps; direct frame-slot loads are guaranteed non-faulting. */
       if (!ma.is_frame) APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++)
-        if (mem_may_alias(&ma, &stores[s]) &&
+        if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
           APTER_ADD_EDGE(stores[s].node, i, 1, 0);
       if (nloads < SCHED_APTER_MAX) loads[nloads++] = ma;
     } else if (mk == MEM_STORE) {
-      MemAccess ma = make_mem_access(f, gid, i);
+      MemAccess ma = make_mem_access(f, aa, gid, i);
       APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++)
-        if (mem_may_alias(&ma, &stores[s]) &&
+        if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
           APTER_ADD_EDGE(stores[s].node, i, 1, 0);
       for (unsigned l = 0; l < nloads; l++)
-        if (mem_may_alias(&ma, &loads[l]) &&
+        if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
           APTER_ADD_EDGE(loads[l].node, i, 0, 1);
       if (nstores < SCHED_APTER_MAX) stores[nstores++] = ma;
@@ -3334,6 +3341,7 @@ static void eval_order_csr(const SchedDag *d, const SchedWinOps *win_ops,
 }
 
 static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
+                               const AirAaFacts *aa,
                                unsigned block_idx, unsigned win_lo,
                                unsigned win_hi, const AirSchedTarget *t,
                                const unsigned *block_last_use,
@@ -3413,23 +3421,23 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     }
     MemKind mk = classify_mem(f, v);
     if (mk == MEM_LOAD) {
-      MemAccess ma = make_mem_access(f, gid, i);
+      MemAccess ma = make_mem_access(f, aa, gid, i);
       if (!ma.is_frame && last_trap != SCHED_NONE)
         ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++)
-        if (mem_may_alias(&ma, &stores[s]) &&
+        if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
           ok = dag_add_edge(&d, stores[s].node, i, 1);
       if (nloads < SCHED_MEM_TRACK_MAX) loads[nloads++] = ma;
     } else if (mk == MEM_STORE) {
-      MemAccess ma = make_mem_access(f, gid, i);
+      MemAccess ma = make_mem_access(f, aa, gid, i);
       if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++)
-        if (mem_may_alias(&ma, &stores[s]) &&
+        if (mem_may_alias_counted(aa, &ma, &stores[s], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + stores[s].node, win_lo + i, stats))
           ok = dag_add_edge(&d, stores[s].node, i, 1);
       for (unsigned l = 0; l < nloads && ok; l++)
-        if (mem_may_alias(&ma, &loads[l]) &&
+        if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
           ok = dag_add_edge(&d, loads[l].node, i, 0);
       if (nstores < SCHED_MEM_TRACK_MAX) stores[nstores++] = ma;
@@ -3675,11 +3683,30 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   }
   if (max_blk_len < 4) { free(in_loop); return 1; }
 
+  /* Opt-in pointer-root facts: restrict-root disambiguation in the memory
+   * dependence edges and redundant-load elimination. Without the knob the
+   * scheduler keeps its historical conservative answer. The facts builder
+   * yields an empty set (all roots unknown) when there is no restrict info. */
+  AirAaFacts aa_facts = {0};
+  const AirAaFacts *aa = NULL;
+  int strict_alias = (f->x64_opt_flags & AIR_X64_OPT_STRICT_ALIAS) != 0;
+  if (strict_alias && air_aa_facts_build(f, &aa_facts)) aa = &aa_facts;
+  if (strict_alias) {
+    unsigned forwarded = 0;
+    if (!air_aa_eliminate_redundant_loads(f, aa, &forwarded)) {
+      free(in_loop);
+      air_aa_facts_dispose(&aa_facts);
+      return 0;
+    }
+    if (stats) stats->aa_loads_forwarded = forwarded;
+  }
+
   unsigned *old_to_new = (unsigned *)malloc(max_blk_len * sizeof *old_to_new);
   AirValue *tmp_v = (AirValue *)malloc(max_blk_len * sizeof *tmp_v);
   unsigned *last_use = (unsigned *)malloc(max_blk_len * sizeof *last_use);
   if (!old_to_new || !tmp_v || !last_use) {
     free(in_loop); free(old_to_new); free(tmp_v); free(last_use);
+    air_aa_facts_dispose(&aa_facts);
     return 0;
   }
 
@@ -3831,11 +3858,11 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
         unsigned skipped_before = stats ? stats->cert_edges_skipped : 0;
         unsigned cyc = 0;
         if (wlen <= SCHED_APTER_MAX) {
-          ok = schedule_window_apter64(f, alloc, k, b->start + ws, b->start + we,
+          ok = schedule_window_apter64(f, alloc, aa, k, b->start + ws, b->start + we,
                                        tgt, last_use, bidir, boost_exit,
                                        order, stats, &cyc);
         } else {
-          ok = schedule_window_csr(f, alloc, k, b->start + ws, b->start + we,
+          ok = schedule_window_csr(f, alloc, aa, k, b->start + ws, b->start + we,
                                    tgt, last_use, bidir, boost_exit,
                                    order, stats, &cyc);
         }
@@ -3848,11 +3875,11 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
           base.hazard_certs = NULL;
           base.nhazard_certs = 0;
           if (wlen <= SCHED_APTER_MAX)
-            ok = schedule_window_apter64(f, alloc, k, b->start + ws, b->start + we,
+            ok = schedule_window_apter64(f, alloc, aa, k, b->start + ws, b->start + we,
                                          &base, last_use, bidir, boost_exit,
                                          order_alt, NULL, &cyc_alt);
           else
-            ok = schedule_window_csr(f, alloc, k, b->start + ws, b->start + we,
+            ok = schedule_window_csr(f, alloc, aa, k, b->start + ws, b->start + we,
                                      &base, last_use, bidir, boost_exit,
                                      order_alt, NULL, &cyc_alt);
           if (ok && cyc_alt <= cyc)
@@ -3903,6 +3930,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   free(old_to_new);
   free(tmp_v);
   free(last_use);
+  air_aa_facts_dispose(&aa_facts);
   return ok;
 }
 

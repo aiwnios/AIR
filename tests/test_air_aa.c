@@ -1,6 +1,8 @@
 /* Unit tests for the shared frame-range alias query (include/air/air_aa.h). */
 #undef NDEBUG
 #include "air/air_aa.h"
+#include "air/block_aa.h"
+#include "air/block_sched.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>
@@ -151,6 +153,257 @@ static void test_call_effects(void) {
   assert(air_aa_call_may_write_frame(NULL));
 }
 
+
+/* ---- Pointer-root facts ------------------------------------------------- */
+
+typedef struct {
+  AirValue v[48];
+  unsigned nv;
+  AirCall calls[4];
+  AirCallArg args[8];
+  AirBlock blocks[2];
+  uint8_t pf64[8];
+  uint8_t prestrict[8];
+  AirFunction f;
+} AaFixture;
+
+static AaFixture *fx_new(unsigned nparams) {
+  AaFixture *x = calloc(1, sizeof *x);
+  assert(x);
+  x->f.v = x->v;
+  x->f.block = x->blocks;
+  x->f.calls = x->calls;
+  x->f.call_args = x->args;
+  x->f.param_f64 = x->pf64;
+  x->f.param_restrict = x->prestrict;
+  x->f.argc = nparams;
+  x->f.param_cap = 8;
+  x->f.nb = 1;
+  x->blocks[0] = (AirBlock){0, 0, 0, 0, AIR_NEXT, 0};
+  return x;
+}
+
+static unsigned fx_emit(AaFixture *x, AirValue v) {
+  assert(x->nv < AIR_ARRAY_COUNT(x->v));
+  x->v[x->nv] = v;
+  x->blocks[0].end = ++x->nv;
+  x->f.nv = x->nv;
+  return x->nv - 1;
+}
+
+static unsigned fx_imm(AaFixture *x, uint64_t n) {
+  return fx_emit(x, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = n});
+}
+
+/* Two restrict params, one home each, a load of each, and a store through
+ * each root. Distinct clean roots must not alias a store; two reads may. */
+static void test_facts_disjoint(void) {
+  AaFixture *x = fx_new(2);
+  x->prestrict[0] = x->prestrict[1] = 1;
+  unsigned a0 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0});
+  unsigned a1 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 1});
+  unsigned ha = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8});
+  unsigned hb = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16});
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = ha, .b = a0, .aux = 8});
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = hb, .b = a1, .aux = 8});
+  unsigned pa = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = ha, .aux = 8});
+  unsigned pb = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = hb, .aux = 8});
+  unsigned z = fx_imm(x, 7);
+  unsigned st = fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = pa, .b = z, .aux = 8});
+  unsigned ld = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = pb, .aux = 8});
+  unsigned i8 = fx_imm(x, 8), i4 = fx_imm(x, 4);
+  unsigned q8 = fx_emit(x, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = pa, .b = i8});
+  unsigned st8 = fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = q8, .b = z, .aux = 8});
+  unsigned q4 = fx_emit(x, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = pa, .b = i4});
+  unsigned st4 = fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = q4, .b = z, .aux = 8});
+  unsigned ldpa = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = pa, .aux = 8});
+
+  AirAaFacts facts;
+  assert(air_aa_facts_build(&x->f, &facts));
+  assert(facts.nroots == 2);
+  assert(air_aa_facts_root(&facts, pa) == 1 && air_aa_facts_clean(&facts, 1));
+  assert(air_aa_facts_root(&facts, pb) == 2 && air_aa_facts_clean(&facts, 2));
+  assert(air_aa_facts_exact(&facts, q8) && air_aa_facts_offset(&facts, q8) == 8);
+
+  AirAaAccess sa, lb, la, s8, s4;
+  assert(air_aa_access(&facts, &x->f, st, &sa));
+  assert(air_aa_access(&facts, &x->f, ld, &lb));
+  assert(air_aa_access(&facts, &x->f, ldpa, &la));
+  assert(air_aa_access(&facts, &x->f, st8, &s8));
+  assert(air_aa_access(&facts, &x->f, st4, &s4));
+  /* Store through root a vs read through root b: disjoint. */
+  assert(!air_aa_access_may_alias(&facts, &sa, &lb));
+  /* Two reads: never disjoint without an offset proof. */
+  assert(air_aa_access_may_alias(&facts, &la, &lb));
+  /* Same root, disjoint constant offsets. */
+  assert(!air_aa_access_may_alias(&facts, &s8, &la));
+  /* Same root, overlapping constant offsets. */
+  assert(air_aa_access_may_alias(&facts, &s4, &la));
+  air_aa_facts_dispose(&facts);
+  free(x);
+}
+
+/* Passing the pointer to a call must revoke the permission. */
+static void test_facts_escape(void) {
+  AaFixture *x = fx_new(2);
+  x->prestrict[0] = x->prestrict[1] = 1;
+  unsigned a0 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0});
+  unsigned a1 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 1});
+  unsigned ha = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8});
+  unsigned hb = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16});
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = ha, .b = a0, .aux = 8});
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = hb, .b = a1, .aux = 8});
+  unsigned pa = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = ha, .aux = 8});
+  unsigned pb = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = hb, .aux = 8});
+  unsigned z = fx_imm(x, 1);
+  unsigned st = fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = pa, .b = z, .aux = 8});
+  unsigned ld = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = pb, .aux = 8});
+  x->calls[0] = (AirCall){.arg_start = 0, .nargs = 1, .is_short = 1};
+  x->args[0].val = pa;
+  fx_emit(x, (AirValue){.op = AIR_CALL, .type = AIR_U64, .aux = 0});
+
+  AirAaFacts facts;
+  assert(air_aa_facts_build(&x->f, &facts));
+  assert(!air_aa_facts_clean(&facts, 1));
+  assert(air_aa_facts_clean(&facts, 2));
+  AirAaAccess sa, lb;
+  assert(air_aa_access(&facts, &x->f, st, &sa));
+  assert(air_aa_access(&facts, &x->f, ld, &lb));
+  /* The escaped root is unknown now: conservative alias. */
+  assert(air_aa_access_may_alias(&facts, &sa, &lb));
+  air_aa_facts_dispose(&facts);
+  free(x);
+}
+
+/* Without restrict facts every access is unknown and aliases everything. */
+static void test_facts_unknown(void) {
+  AaFixture *x = fx_new(2);
+  unsigned a0 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0});
+  unsigned ha = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8});
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = ha, .b = a0, .aux = 8});
+  unsigned pa = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = ha, .aux = 8});
+  unsigned z = fx_imm(x, 1);
+  unsigned st = fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = pa, .b = z, .aux = 8});
+  unsigned ld = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = pa, .aux = 8});
+  AirAaFacts facts;
+  assert(air_aa_facts_build(&x->f, &facts));
+  assert(air_aa_facts_root(&facts, pa) == 0);
+  AirAaAccess sa, lb;
+  assert(air_aa_access(&facts, &x->f, st, &sa));
+  assert(air_aa_access(&facts, &x->f, ld, &lb));
+  assert(air_aa_access_may_alias(&facts, &sa, &lb));
+  air_aa_facts_dispose(&facts);
+  free(x);
+}
+
+/* The documented gap: a redundant load across a store through another clean
+ * restrict root is eliminated, and is not eliminated when the root escapes
+ * or when the pointer is not restrict. */
+static unsigned fx_load_pair(AaFixture *x, int restrict_a, int escape_a) {
+  x->prestrict[0] = (uint8_t)restrict_a;
+  x->prestrict[1] = 1;
+  unsigned a0 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0});
+  unsigned a1 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 1});
+  unsigned ha = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8});
+  unsigned hb = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16});
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = ha, .b = a0, .aux = 8});
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = hb, .b = a1, .aux = 8});
+  unsigned pa = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = ha, .aux = 8});
+  unsigned pb = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = hb, .aux = 8});
+  unsigned first = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = pa, .aux = 8});
+  unsigned z = fx_imm(x, 1);
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = pb, .b = z, .aux = 8});
+  if (escape_a) {
+    x->calls[0] = (AirCall){.arg_start = 0, .nargs = 1, .is_short = 1};
+    x->args[0].val = pa;
+    fx_emit(x, (AirValue){.op = AIR_CALL, .type = AIR_U64, .aux = 0});
+  }
+  unsigned second = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = pa, .aux = 8});
+  unsigned add = fx_emit(x, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = second, .b = second});
+  return first | (add << 8) | (second << 16);
+}
+
+static void test_load_elimination(void) {
+  /* restrict + no escape: forward. */
+  AaFixture *x = fx_new(2);
+  unsigned enc = fx_load_pair(x, 1, 0);
+  unsigned first = enc & 255, add = (enc >> 8) & 255, second = (enc >> 16) & 255;
+  AirAaFacts facts;
+  assert(air_aa_facts_build(&x->f, &facts));
+  unsigned forwarded = 0;
+  assert(air_aa_eliminate_redundant_loads(&x->f, &facts, &forwarded));
+  assert(forwarded == 1);
+  assert(x->f.v[second].op == AIR_NOP);
+  assert(x->f.v[add].a == first && x->f.v[add].b == first);
+  air_aa_facts_dispose(&facts);
+  free(x);
+
+  /* restrict but escaped: keep. */
+  x = fx_new(2);
+  enc = fx_load_pair(x, 1, 1);
+  second = (enc >> 16) & 255;
+  assert(air_aa_facts_build(&x->f, &facts));
+  forwarded = 0;
+  assert(air_aa_eliminate_redundant_loads(&x->f, &facts, &forwarded));
+  assert(forwarded == 0);
+  assert(x->f.v[second].op == AIR_LOAD);
+  air_aa_facts_dispose(&facts);
+  free(x);
+
+  /* no restrict: the store through the other pointer may alias. */
+  x = fx_new(2);
+  enc = fx_load_pair(x, 0, 0);
+  second = (enc >> 16) & 255;
+  assert(air_aa_facts_build(&x->f, &facts));
+  forwarded = 0;
+  assert(air_aa_eliminate_redundant_loads(&x->f, &facts, &forwarded));
+  assert(forwarded == 0);
+  assert(x->f.v[second].op == AIR_LOAD);
+  air_aa_facts_dispose(&facts);
+  free(x);
+}
+
+/* The scheduler consumes the same facts: a memory edge between a store and a
+ * load through distinct clean restrict roots is dropped and counted. */
+static void test_sched_uses_facts(void) {
+  AirValue v[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},   /* 0 */
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 1},   /* 1 */
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},  /* 2 */
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16}, /* 3 */
+    {.op = AIR_STORE, .type = AIR_U64, .a = 2, .b = 0, .aux = 8},  /* 4 */
+    {.op = AIR_STORE, .type = AIR_U64, .a = 3, .b = 1, .aux = 8},  /* 5 */
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 2, .aux = 8},           /* 6 */
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 3, .aux = 8},           /* 7 */
+    {.op = AIR_IMM, .type = AIR_U64, .imm = 1},                    /* 8 */
+    {.op = AIR_STORE, .type = AIR_U64, .a = 6, .b = 8, .aux = 8},  /* 9 */
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 7, .aux = 8},           /* 10 */
+    {.op = AIR_ADD, .type = AIR_U64, .a = 6, .b = 10},             /* 11 */
+  };
+  AirBlock blk = {.start = 0, .end = 12, .exit = AIR_RET, .result = 11};
+  uint8_t pf64[2] = {0, 0}, prestrict[2] = {1, 1};
+  AirFunction f = {
+    .v = v, .nv = 12, .vcap = 12, .block = &blk, .nb = 1, .bcap = 1,
+    .param_f64 = pf64, .param_restrict = prestrict, .argc = 2,
+    .x64_opt_flags = AIR_X64_OPT_STRICT_ALIAS,
+  };
+  AirSchedStats st = {0};
+  assert(air_valid(&f));
+  assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_FULL, &st));
+  assert(st.aa_edges_skipped > 0);
+  assert(air_valid(&f));
+
+  /* Knob off: same function, no fact-based skips. */
+  AirValue v2[12];
+  memcpy(v2, v, sizeof v);
+  AirFunction f2 = f;
+  f2.v = v2;
+  f2.x64_opt_flags = 0;
+  AirSchedStats st2 = {0};
+  assert(air_schedule(&f2, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_FULL, &st2));
+  assert(st2.aa_edges_skipped == 0);
+}
+
 int main(void) {
   test_overlap();
   test_equal();
@@ -160,6 +413,11 @@ int main(void) {
   test_derive_use();
   test_escape_operands();
   test_call_effects();
+  test_facts_disjoint();
+  test_facts_escape();
+  test_facts_unknown();
+  test_load_elimination();
+  test_sched_uses_facts();
   puts("air_aa: ok");
   return 0;
 }

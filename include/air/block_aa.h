@@ -1,0 +1,437 @@
+/* Reusable pointer-root alias facts and block-local memory passes.
+ *
+ * air_aa.h owns the data model and the pure may-alias queries; this header
+ * owns the parts that need the rest of the AIR block IR: the bounded facts
+ * builder and the redundant-load elimination consumer. Everything is
+ * header-only so header-only embedders (and the scheduler unit harness)
+ * get the same implementation as the compiled library.
+ */
+#pragma once
+#include "air_aa.h"
+#include "block_ir.h"
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+
+#define AA_MULTI UINT32_MAX
+
+typedef struct {
+  int64_t off;
+  unsigned slot; /* AIR_ARG slot, or UINT_MAX when the home is unusable */
+} AaHome;
+
+static inline void *aa_array(size_t n, size_t sz) {
+  return n ? calloc(n, sz) : NULL;
+}
+
+static inline uint32_t aa_value_root(const AirAaFacts *fa, unsigned id) {
+  return fa->value_root && id < fa->nvalues ? fa->value_root[id] : 0;
+}
+
+static inline int64_t aa_value_offset(const AirAaFacts *fa, unsigned id) {
+  return fa->value_offset && id < fa->nvalues ? fa->value_offset[id] : 0;
+}
+
+static inline int aa_value_exact(const AirAaFacts *fa, unsigned id) {
+  return fa->value_exact && id < fa->nvalues && fa->value_exact[id];
+}
+
+static inline unsigned aa_home_slot(const AaHome *homes, unsigned n, int64_t off) {
+  for (unsigned i = 0; i < n; i++)
+    if (homes[i].off == off && homes[i].slot != UINT_MAX) return homes[i].slot + 1;
+  return 0;
+}
+
+/* Is this the entry store that installs a restrict AIR_ARG into its home? */
+static inline int aa_param_home_store(const AirFunction *f, const AaHome *homes,
+                               unsigned nhomes, const AirValue *v) {
+  if (v->op != AIR_STORE || v->b >= f->nv) return 0;
+  const AirValue *src = &f->v[v->b];
+  if (src->op != AIR_ARG || src->imm >= f->argc || !f->param_restrict ||
+      !f->param_restrict[src->imm]) return 0;
+  int64_t off;
+  return air_aa_frame_offset(f, v->a, &off) &&
+         aa_home_slot(homes, nhomes, off) == src->imm + 1;
+}
+
+static inline void aa_mark_escaped(AirAaFacts *fa, unsigned value) {
+  uint32_t r = aa_value_root(fa, value);
+  if (r) fa->root_clean[r - 1] = 0;
+}
+
+static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
+  if (!out) return 0;
+  *out = (AirAaFacts){0};
+  if (!f || !f->nv || !f->argc || !f->param_restrict) return 1;
+  unsigned nv = f->nv, nr = f->argc;
+  AirAaFacts fa = {nv, nr, NULL, NULL, NULL, NULL};
+  fa.value_root = aa_array(nv, sizeof *fa.value_root);
+  fa.value_offset = aa_array(nv, sizeof *fa.value_offset);
+  fa.value_exact = aa_array(nv, 1);
+  fa.root_clean = aa_array(nr, 1);
+  if (!fa.value_root || !fa.value_offset || !fa.value_exact || !fa.root_clean) {
+    air_aa_facts_dispose(&fa);
+    return 0;
+  }
+  for (unsigned r = 0; r < nr; r++) fa.root_clean[r] = f->param_restrict[r] ? 1 : 0;
+
+  /* Locate the entry spill of each restrict AIR_ARG into a frame home.
+   * Two stores to the same home or two homes for one slot make it unusable. */
+  AaHome *homes = aa_array(nr, sizeof *homes);
+  if (!homes) {
+    air_aa_facts_dispose(&fa);
+    return 0;
+  }
+  unsigned nhomes = 0;
+  const AirBlock *entry = f->nb ? &f->block[0] : NULL;
+  for (unsigned i = 0; entry && i < entry->end; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->op != AIR_STORE || v->b >= f->nv) continue;
+    const AirValue *src = &f->v[v->b];
+    if (src->op != AIR_ARG || src->imm >= nr || !f->param_restrict[src->imm]) continue;
+    int64_t off;
+    if (!air_aa_frame_offset(f, v->a, &off)) continue;
+    int merged = 0;
+    for (unsigned h = 0; h < nhomes; h++)
+      if (homes[h].off == off) {
+        if (homes[h].slot != src->imm) homes[h].slot = UINT_MAX;
+        merged = 1;
+        break;
+      }
+    if (!merged && nhomes < nr) homes[nhomes++] = (AaHome){off, src->imm};
+  }
+
+  /* A home is attributable only when the entry store is its sole write and
+   * every other use is a full-width pointer load. Any other use (a call
+   * operand, a narrower load, a data store) makes it unknown. */
+  for (unsigned h = 0; h < nhomes; h++) {
+    if (homes[h].slot == UINT_MAX) continue;
+    unsigned stores = 0;
+    int bad = 0;
+    for (unsigned i = 0; i < nv && !bad; i++) {
+      const AirValue *v = &f->v[i];
+      int64_t off;
+      if ((v->op == AIR_LOAD || v->op == AIR_STORE) &&
+          air_aa_frame_offset(f, v->a, &off) && off == homes[h].off) {
+        if (v->op == AIR_STORE) stores++;
+        else if (((unsigned)v->aux & 15u) != 8u) bad = 1;
+      }
+      if (v->op == AIR_CALL) {
+        const AirCall *c = &f->calls[v->aux];
+        if ((!c->is_short && air_aa_frame_offset(f, v->a, &off) && off == homes[h].off) ||
+            (c->has_vargc_val && air_aa_frame_offset(f, c->vargc_val, &off) &&
+             off == homes[h].off))
+          bad = 1;
+        for (unsigned j = 0; j < c->nargs && !bad; j++)
+          if (air_aa_frame_offset(f, f->call_args[c->arg_start + j].val, &off) &&
+              off == homes[h].off)
+            bad = 1;
+        continue;
+      }
+      int ar = air_arity(v->op);
+      if (ar >= 1 && v->op != AIR_LOAD && v->op != AIR_STORE &&
+          air_aa_frame_offset(f, v->a, &off) && off == homes[h].off)
+        bad = 1;
+      if (ar >= 2 && air_aa_frame_offset(f, v->b, &off) && off == homes[h].off)
+        bad = 1;
+      if (ar == 3 && air_aa_frame_offset(f, v->c, &off) && off == homes[h].off)
+        bad = 1;
+    }
+    if (bad || stores != 1) homes[h].slot = UINT_MAX;
+  }
+
+  uint32_t *var_root = aa_array(f->nvars, sizeof *var_root);
+  if (f->nvars && !var_root) {
+    free(homes);
+    air_aa_facts_dispose(&fa);
+    return 0;
+  }
+
+  /* Monotone fixpoint: a value/slot only moves unknown -> one root -> many. */
+  for (unsigned round = 0; round <= f->nvars + 1; round++) {
+    int changed = 0;
+    for (unsigned i = 0; i < nv; i++) {
+      const AirValue *v = &f->v[i];
+      uint32_t root = 0;
+      int64_t off = 0;
+      int exact = 0;
+      switch (v->op) {
+      case AIR_ARG:
+        if (v->imm < nr && f->param_restrict[v->imm]) {
+          root = (uint32_t)v->imm + 1;
+          exact = 1;
+        }
+        break;
+      case AIR_COPY:
+        root = aa_value_root(&fa, v->a);
+        off = aa_value_offset(&fa, v->a);
+        exact = aa_value_exact(&fa, v->a);
+        break;
+      case AIR_ADD:
+      case AIR_SUB: {
+        uint32_t ra = aa_value_root(&fa, v->a);
+        uint32_t rb = aa_value_root(&fa, v->b);
+        int is_sub = v->op == AIR_SUB;
+        if (ra && rb) {
+          /* Two pointers: the result is no longer either one. */
+          fa.root_clean[ra - 1] = 0;
+          fa.root_clean[rb - 1] = 0;
+        } else if (ra || rb) {
+          uint32_t r = ra ? ra : rb;
+          unsigned base = ra ? v->a : v->b;
+          unsigned other = ra ? v->b : v->a;
+          root = r;
+          off = aa_value_offset(&fa, base);
+          exact = aa_value_exact(&fa, base);
+          if (exact && other < nv && f->v[other].op == AIR_IMM) {
+            int64_t imm = (int64_t)f->v[other].imm;
+            if (is_sub && ra) imm = -imm;
+            if ((imm > 0 && off > INT64_MAX - imm) ||
+                (imm < 0 && off < INT64_MIN - imm)) exact = 0;
+            else off += imm;
+          } else {
+            exact = 0;
+          }
+        }
+        break;
+      }
+      case AIR_SELECT: {
+        uint32_t rb = aa_value_root(&fa, v->b);
+        uint32_t rc = aa_value_root(&fa, v->c);
+        if (rb && rb == rc) root = rb;
+        else if (rb || rc) {
+          if (rb) fa.root_clean[rb - 1] = 0;
+          if (rc) fa.root_clean[rc - 1] = 0;
+        }
+        break;
+      }
+      case AIR_LOAD: {
+        int64_t home;
+        if (((unsigned)v->aux & 15u) == 8u &&
+            air_aa_frame_offset(f, v->a, &home))
+          root = aa_home_slot(homes, nhomes, home);
+        if (root) exact = 1; /* the home holds exactly this one pointer */
+        break;
+      }
+      case AIR_VGET:
+        if (v->imm < f->nvars && var_root[v->imm] != AA_MULTI)
+          root = var_root[v->imm];
+        break;
+      case AIR_VSET:
+        if (v->imm < f->nvars) {
+          uint32_t r = aa_value_root(&fa, v->a);
+          uint32_t cur = var_root[v->imm];
+          if (r && cur == 0) {
+            var_root[v->imm] = r;
+            changed = 1;
+          } else if (r && cur != r && cur != AA_MULTI) {
+            var_root[v->imm] = AA_MULTI;
+            fa.root_clean[cur - 1] = 0;
+            fa.root_clean[r - 1] = 0;
+            changed = 1;
+          } else if (r && cur == AA_MULTI) {
+            fa.root_clean[r - 1] = 0;
+          }
+        }
+        break;
+      default:
+        break;
+      }
+      if (!root) continue;
+      if (fa.value_root[i] == 0) {
+        fa.value_root[i] = root;
+        fa.value_offset[i] = off;
+        fa.value_exact[i] = (uint8_t)exact;
+        changed = 1;
+      } else if (fa.value_root[i] != root) {
+        fa.root_clean[fa.value_root[i] - 1] = 0;
+        fa.root_clean[root - 1] = 0;
+        fa.value_root[i] = 0;
+        changed = 1;
+      } else if (exact && !fa.value_exact[i]) {
+        fa.value_offset[i] = off;
+        fa.value_exact[i] = 1;
+        changed = 1;
+      }
+    }
+    if (!changed) break;
+  }
+
+  /* Escape scan: every use of a rooted value must be an address use or a
+   * tracked derivation. Anything else may publish the pointer. */
+  for (unsigned u = 0; u < nv; u++) {
+    const AirValue *v = &f->v[u];
+    if (v->op == AIR_CALL) {
+      const AirCall *c = &f->calls[v->aux];
+      if (!c->is_short) aa_mark_escaped(&fa, v->a);
+      if (c->has_vargc_val) aa_mark_escaped(&fa, c->vargc_val);
+      for (unsigned j = 0; j < c->nargs; j++)
+        aa_mark_escaped(&fa, f->call_args[c->arg_start + j].val);
+      continue;
+    }
+    if (v->op == AIR_STORE && aa_param_home_store(f, homes, nhomes, v)) {
+      /* The entry spill is the definition site, not a leak. */
+      continue;
+    }
+    switch (v->op) {
+    case AIR_COPY:
+    case AIR_VSET:
+      continue;
+    case AIR_ADD:
+    case AIR_SUB:
+    case AIR_SELECT:
+      continue; /* handled by propagation above */
+    case AIR_LOAD:
+    case AIR_BOUNDS_CHECK:
+    case AIR_MEMSET_SMALL:
+    case AIR_STRLEN:
+    case AIR_MEMCPY_SMALL:
+    case AIR_MEMCMP_SMALL:
+    case AIR_MEMCHR:
+    case AIR_V128_BIN_MEM:
+    case AIR_V128_LANE_MEM:
+    case AIR_V128_FMA_ACCUM_MEM:
+    case AIR_V256_LANE_MEM:
+    case AIR_X64_V256_CMP:
+#if AIR_EXPERIMENTAL_E2K_PACKED
+    case AIR_V128_ARITH_MEM:
+#endif
+      continue;
+    case AIR_STORE:
+    case AIR_ATOMIC_RMW:
+    case AIR_BITOP:
+      aa_mark_escaped(&fa, v->b);
+      continue;
+    case AIR_ATOMIC_CAS:
+      aa_mark_escaped(&fa, v->b);
+      aa_mark_escaped(&fa, v->c);
+      continue;
+    default: {
+      int ar = air_arity(v->op);
+      if (ar >= 1) aa_mark_escaped(&fa, v->a);
+      if (ar >= 2) aa_mark_escaped(&fa, v->b);
+      if (ar == 3) aa_mark_escaped(&fa, v->c);
+      continue;
+    }
+    }
+  }
+  for (unsigned k = 0; k < f->nb; k++)
+    if (air_exit_has_value(f->block[k].exit))
+      aa_mark_escaped(&fa, f->block[k].result);
+
+  free(var_root);
+  free(homes);
+  *out = fa;
+  return 1;
+}
+
+enum { AA_AVAIL_MAX = 64 };
+
+typedef struct {
+  unsigned value, addr, width, aux;
+  AirType type;
+  AirAaAccess acc;
+} AaLoad;
+
+static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFacts *facts,
+                                     unsigned *forwarded) {
+  if (forwarded) *forwarded = 0;
+  if (!f || !f->v || !f->nv || !f->nb || !f->block) return 1;
+  unsigned *replacement = aa_array(f->nv, sizeof *replacement);
+  if (!replacement) return 0;
+  unsigned count = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    AaLoad avail[AA_AVAIL_MAX];
+    unsigned navail = 0;
+    for (unsigned i = b->start; i < b->end && i < f->nv; i++) {
+      AirValue *v = &f->v[i];
+      if (v->op == AIR_LOAD) {
+        if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v) ||
+            !((unsigned)v->aux & 15u) || !air_int_width(v->type)) {
+          navail = 0;
+          continue;
+        }
+        AirAaAccess acc;
+        if (!air_aa_access(facts, f, i, &acc)) { navail = 0; continue; }
+        unsigned hit = 0;
+        for (unsigned j = 0; j < navail; j++) {
+          const AaLoad *e = &avail[j];
+          if (e->width != acc.width || e->type != v->type ||
+              e->aux != (unsigned)v->aux)
+            continue;
+          if (e->addr == v->a ||
+              air_aa_access_same_location(facts, &e->acc, &acc)) {
+            hit = e->value;
+            break;
+          }
+        }
+        if (hit) {
+          replacement[i] = hit;
+          count++;
+          continue;
+        }
+        if (navail == AA_AVAIL_MAX) {
+          memmove(avail, avail + 1, (AA_AVAIL_MAX - 1) * sizeof *avail);
+          navail--;
+        }
+        avail[navail++] =
+            (AaLoad){i, v->a, acc.width, (unsigned)v->aux, v->type, acc};
+      } else if (v->op == AIR_STORE) {
+        AirAaAccess acc;
+        if (!air_aa_access(facts, f, i, &acc)) { navail = 0; continue; }
+        unsigned kept = 0;
+        for (unsigned j = 0; j < navail; j++)
+          if (!air_aa_access_may_alias(facts, &avail[j].acc, &acc))
+            avail[kept++] = avail[j];
+        navail = kept;
+      } else if (v->op == AIR_VSET) {
+        /* A compiler-owned virtual slot is not ordinary memory. */
+      } else if (air_has_side_effect(v->op) || v->op == AIR_X64_PAUSE) {
+        /* Calls, atomics, asm, stack changes and opaque effects may touch
+         * anything the facts do not model. */
+        navail = 0;
+      }
+    }
+  }
+  /* Resolve forwarding chains before rewriting so no use points at a load
+   * that is about to become a NOP. */
+  for (unsigned i = 0; i < f->nv; i++) {
+    unsigned r = replacement[i], guard = 0;
+    while (r && r < f->nv && replacement[r] && guard++ < f->nv)
+      r = replacement[r];
+    replacement[i] = r;
+  }
+  for (unsigned i = 0; i < f->nv; i++) {
+    AirValue *v = &f->v[i];
+    if (v->op == AIR_NOP) continue;
+    if (v->op == AIR_CALL) {
+      if (v->aux >= f->ncalls) continue;
+      AirCall *c = &f->calls[v->aux];
+      if (!c->is_short && v->a < f->nv && replacement[v->a])
+        v->a = replacement[v->a];
+      if (c->has_vargc_val && c->vargc_val < f->nv && replacement[c->vargc_val])
+        c->vargc_val = replacement[c->vargc_val];
+      for (unsigned j = 0; j < c->nargs; j++) {
+        unsigned *x = &f->call_args[c->arg_start + j].val;
+        if (*x < f->nv && replacement[*x]) *x = replacement[*x];
+      }
+      continue;
+    }
+    int ar = air_arity(v->op);
+    if (ar >= 1 && v->a < f->nv && replacement[v->a]) v->a = replacement[v->a];
+    if (ar >= 2 && v->b < f->nv && replacement[v->b]) v->b = replacement[v->b];
+    if (ar == 3 && v->c < f->nv && replacement[v->c]) v->c = replacement[v->c];
+  }
+  for (unsigned k = 0; k < f->nb; k++) {
+    AirBlock *b = &f->block[k];
+    if (air_exit_has_value(b->exit) && b->result < f->nv && replacement[b->result])
+      b->result = replacement[b->result];
+  }
+  for (unsigned i = 0; i < f->nv; i++)
+    if (replacement[i]) f->v[i].op = AIR_NOP;
+  free(replacement);
+  if (forwarded) *forwarded = count;
+  return 1;
+}

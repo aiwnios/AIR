@@ -82,6 +82,8 @@ typedef struct {
   unsigned crit_cycles_before;
   unsigned crit_cycles_after;
   unsigned cert_edges_skipped; /* conservative alias edges dropped by proof */
+  unsigned aa_loads_forwarded; /* redundant loads eliminated by AirAaFacts */
+  unsigned aa_edges_skipped; /* memory dependence edges dropped by AirAaFacts */
 } AirSchedStats;
 
 /* Return the scheduling model for a target architecture. */
