@@ -138,6 +138,8 @@ static int reloc_info(const struct IasElfTarget *target, uint32_t type,
             *out_width = 4; *out_align = 1; return 0;
         case R_RISCV_ADD64: case R_RISCV_SUB64:
             *out_width = 8; *out_align = 1; return 0;
+        case R_RISCV_32_PCREL:
+            *out_width = 4; *out_align = 1; return 0;
         }
         *out_msg = "unsupported RISC-V relocation";
         return -1;

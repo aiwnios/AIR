@@ -108,6 +108,49 @@ b:
         run([t["ld"], "-e", "a", "-o", work / "xd-exe", ia])
 
 
+def case_cfi(work, ias, target):
+    t = TARGETS[target]
+    if target == "aarch64":
+        asm = """.text
+.globl f
+.type f,@function
+f:
+.cfi_startproc
+\t.byte 0xc0,0x03,0x5f,0xd6
+.cfi_endproc
+.size f,.-f
+"""
+        expect = ["R_AARCH64_PREL32"]
+    else:
+        asm = """.text
+.globl f
+.type f,@function
+f:
+.cfi_startproc
+\t.byte 0x67,0x80,0x00,0x00
+.cfi_endproc
+.size f,.-f
+"""
+        expect = ["R_RISCV_32_PCREL", "R_RISCV_ADD32", "R_RISCV_SUB32"]
+    src, ia, ga = work / (target + "-cfi.s"), work / (target + "-cfi-ias.o"), work / (target + "-cfi-gas.o")
+    src.write_text(asm)
+    run([ias, src, ia, t["flag"]])
+    run([t["gas"], *t["gasflags"], "-o", ga, src])
+    bi = section_bytes(t["objcopy"], ia, ".eh_frame", work / (target + "-cfi-ias.bin"))
+    bg = section_bytes(t["objcopy"], ga, ".eh_frame", work / (target + "-cfi-gas.bin"))
+    if bi[:20] != bg[:20]:
+        raise AssertionError(f"{target}: CIE differs: ias={bi[:20].hex()} gas={bg[:20].hex()}")
+    if [r[1] for r in relocs(t["readelf"], ia)] != expect:
+        raise AssertionError(f"{target}: IAS .eh_frame relocs {relocs(t['readelf'], ia)} != {expect}")
+    exe = work / (target + "-cfi-exe")
+    run([t["ld"], "-e", "f", "-o", exe, ia])
+    dump = run([t["readelf"], "--debug-dump=frames", exe], stdout=sp.PIPE,
+               text=True).stdout
+    m = re.search(r"FDE cie=\S+ pc=([0-9a-f]+)\.\.([0-9a-f]+)", dump)
+    if not m or int(m.group(2), 16) - int(m.group(1), 16) != 4:
+        raise AssertionError(f"{target}: linked FDE range wrong:\n{dump}")
+
+
 def case_padding(work, ias, target):
     t = TARGETS[target]
     if target == "aarch64":
@@ -188,6 +231,7 @@ CASES = {
     "padding": case_padding,
     "padding-qemu": case_padding_qemu,
     "cross-diff": case_cross_diff,
+    "cfi": case_cfi,
 }
 
 

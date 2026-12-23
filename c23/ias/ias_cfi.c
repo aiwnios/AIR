@@ -2,6 +2,7 @@
    nondefault encodings and language-specific exception data are not inferred.
    This writer runs after (or during fixed-width) instruction layout. */
 #include "ias_cfi.h"
+#include "ias_elf_wire.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -29,9 +30,18 @@ struct IasCfi {
     uint64_t start, pc;
     uint32_t section;
     unsigned depth, active, finished;
+    int machine;
 };
 
-struct IasCfi *ias_cfi_new(void) { return calloc(1, sizeof(struct IasCfi)); }
+struct IasCfi *ias_cfi_new(void) {
+    struct IasCfi *c = calloc(1, sizeof *c);
+    if (c) c->machine = EM_X86_64;
+    return c;
+}
+
+void ias_cfi_set_target(struct IasCfi *c, int machine) {
+    if (c && !c->size && !c->active) c->machine = machine;
+}
 
 void ias_cfi_free(struct IasCfi *c) {
     if (!c) return;
@@ -115,7 +125,7 @@ static int number(const char **p, int64_t *value) {
     *p = ws(end);
     return 0;
 }
-static int regno(const char **p, uint32_t *reg) {
+static int regno(struct IasCfi *c, const char **p, uint32_t *reg) {
     static const char *const gp[] = {
         "rax","rdx","rcx","rbx","rsi","rdi","rbp","rsp",
         "r8","r9","r10","r11","r12","r13","r14","r15","rip"
@@ -129,6 +139,29 @@ static int regno(const char **p, uint32_t *reg) {
     }
     if (*s == '%') ++s;
     for (e = s; isalnum((unsigned char)*e); ++e) {}
+    if (c->machine == EM_AARCH64) {
+        /* x0-x30/w0-w30 map to DWARF 0-30, sp is 31, lr is x30. */
+        if (e - s >= 2 && (*s == 'x' || *s == 'w')) {
+            unsigned n = 0;
+            const char *q = s + 1;
+            while (q != e && isdigit((unsigned char)*q)) n = n * 10 + (unsigned)(*q++ - '0');
+            if (q == e && n <= 30) { *reg = n; *p = ws(e); return 0; }
+        }
+        if ((size_t)(e - s) == 2 && !memcmp(s, "sp", 2)) { *reg = 31; *p = ws(e); return 0; }
+        if ((size_t)(e - s) == 2 && !memcmp(s, "lr", 2)) { *reg = 30; *p = ws(e); return 0; }
+        if ((size_t)(e - s) == 2 && !memcmp(s, "fp", 2)) { *reg = 29; *p = ws(e); return 0; }
+    } else if (c->machine == EM_RISCV) {
+        /* x0-x31 are DWARF 0-31; sp/ra/s0 are aliases 2/1/8. */
+        if (e - s >= 2 && *s == 'x') {
+            unsigned n = 0;
+            const char *q = s + 1;
+            while (q != e && isdigit((unsigned char)*q)) n = n * 10 + (unsigned)(*q++ - '0');
+            if (q == e && n <= 31) { *reg = n; *p = ws(e); return 0; }
+        }
+        if ((size_t)(e - s) == 2 && !memcmp(s, "sp", 2)) { *reg = 2; *p = ws(e); return 0; }
+        if ((size_t)(e - s) == 2 && !memcmp(s, "ra", 2)) { *reg = 1; *p = ws(e); return 0; }
+        if ((size_t)(e - s) == 2 && !memcmp(s, "s0", 2)) { *reg = 8; *p = ws(e); return 0; }
+    }
     for (unsigned i = 0; i < sizeof gp / sizeof gp[0]; ++i) {
         if ((size_t)(e - s) == strlen(gp[i]) && !memcmp(gp[i], s, (size_t)(e - s))) {
             *reg = i; *p = ws(e);
@@ -148,14 +181,31 @@ static int regno(const char **p, uint32_t *reg) {
 }
 
 static int start(struct IasCfi *c, uint32_t section, uint64_t pc) {
-    static const unsigned char cie[] = {
+    /* CIE bodies copied from GNU as for each target: code/data alignment,
+       return-address column, and the initial CFA rule. */
+    static const unsigned char cie_x64[] = {
         20,0,0,0, 0,0,0,0,       /* DWARF32 length, CIE id */
         1,'z','R',0, 1,0x78,16, /* version 1, alignment 1/-8, RIP */
         1,0x1b,                 /* DW_EH_PE_pcrel | DW_EH_PE_sdata4 */
         0x0c,7,8, 0x90,1, 0,0   /* CFA=rsp+8, RIP=[CFA-8], nops */
     };
-    if (pc > INT64_MAX || c->size > UINT32_MAX - sizeof cie - 17 ||
-        reserve(c, sizeof cie + 17)) return -1;
+    static const unsigned char cie_a64[] = {
+        16,0,0,0, 0,0,0,0,
+        1,'z','R',0, 4,0x78,30, /* version 1, alignment 4/-8, x30 */
+        1,0x1b,
+        0x0c,31,0               /* CFA=sp+0 */
+    };
+    static const unsigned char cie_rv64[] = {
+        16,0,0,0, 0,0,0,0,
+        3,'z','R',0, 1,0x7c,1,  /* version 3, alignment 1/-4, ra */
+        1,0x1b,
+        0x0c,2,0                /* CFA=sp+0 */
+    };
+    const unsigned char *cie = c->machine == EM_AARCH64 ? cie_a64
+                             : c->machine == EM_RISCV ? cie_rv64 : cie_x64;
+    size_t cie_size = c->machine == EM_X86_64 ? sizeof cie_x64 : 20;
+    if (pc > INT32_MAX || c->size > UINT32_MAX - cie_size - 17 ||
+        reserve(c, cie_size + 17)) return -1;
     if (c->nreloc == c->capreloc) {
         if (c->capreloc > SIZE_MAX / 2 / sizeof *c->reloc) return -1;
         size_t cap = c->capreloc ? c->capreloc * 2 : 8;
@@ -165,18 +215,21 @@ static int start(struct IasCfi *c, uint32_t section, uint64_t pc) {
         c->capreloc = cap;
     }
     if (!c->size) {
-        memcpy(c->data, cie, sizeof cie);
-        c->size = sizeof cie;
+        memcpy(c->data, cie, cie_size);
+        c->size = cie_size;
     }
     c->fde = c->size;
     memset(c->data + c->fde, 0, 17); /* length, CIE, start, range, aug length */
     put32(c->data + c->fde + 4, (uint32_t)c->fde + 4);
-    c->reloc[c->nreloc++] = (struct IasCfiReloc){section, c->fde + 8, (int64_t)pc};
+    c->reloc[c->nreloc++] = (struct IasCfiReloc){
+        section, c->fde + 8, (int32_t)pc,
+        c->machine == EM_AARCH64 ? R_AARCH64_PREL32
+        : c->machine == EM_RISCV ? R_RISCV_32_PCREL : R_X86_64_PC32};
     c->size += 17;
     c->active = 1;
     c->section = section;
     c->start = c->pc = pc;
-    c->cfa_offset = 8;
+    c->cfa_offset = c->machine == EM_X86_64 ? 8 : 0;
     c->depth = 0;
     return 0;
 }
@@ -225,9 +278,24 @@ int ias_cfi_apply(struct IasCfi *c, const char *op, const char *args,
     if (end) {
         if (*p || c->depth) return diagnostic(error, -1, "invalid or unbalanced .cfi_endproc");
         if (reserve(c, 3)) return diagnostic(error, -1, "CFI section too large or out of memory");
+        if (c->machine == EM_RISCV && c->nreloc + 2 > c->capreloc) {
+            if (c->capreloc > SIZE_MAX / 2 / sizeof *c->reloc) return diagnostic(error, -1, "CFI relocations too large");
+            size_t cap = c->capreloc ? c->capreloc * 2 : 8;
+            struct IasCfiReloc *r = realloc(c->reloc, cap * sizeof *r);
+            if (!r) return diagnostic(error, -1, "out of memory");
+            c->reloc = r;
+            c->capreloc = cap;
+        }
         while (c->size % 4) byte(c, 0);
         put32(c->data + c->fde, (uint32_t)(c->size - c->fde - 4));
-        put32(c->data + c->fde + 12, (uint32_t)(offset - c->start));
+        if (c->machine == EM_RISCV) {
+            /* GAS leaves the range field to an ADD32/SUB32 pair. */
+            c->reloc[c->nreloc++] = (struct IasCfiReloc){
+                c->section, c->fde + 12, (int32_t)offset, R_RISCV_ADD32};
+            c->reloc[c->nreloc++] = (struct IasCfiReloc){
+                c->section, c->fde + 12, (int32_t)c->start, R_RISCV_SUB32};
+        } else
+            put32(c->data + c->fde + 12, (uint32_t)(offset - c->start));
         c->active = 0;
         c->last_fde = c->fde;
         return 0;
@@ -235,10 +303,11 @@ int ias_cfi_apply(struct IasCfi *c, const char *op, const char *args,
 
     uint32_t reg = 0, reg2 = 0;
     int64_t v = 0;
-    if ((ops[i].has_reg && regno(&p, &reg)) ||
+    const int dalign = c->machine == EM_RISCV ? 4 : 8;
+    if ((ops[i].has_reg && regno(c, &p, &reg)) ||
         (ops[i].has_reg && (ops[i].has_value || i == REGISTER) && *p++ != ',') ||
         (ops[i].has_value && number(&p, &v)) ||
-        (i == REGISTER && regno(&p, &reg2)) || *p)
+        (i == REGISTER && regno(c, &p, &reg2)) || *p)
         return diagnostic(error, -1, "invalid CFI operands");
     if (i == ADJ_OFF) {
         if ((c->cfa_offset > 0 && v > INT64_MAX - c->cfa_offset) ||
@@ -251,9 +320,9 @@ int ias_cfi_apply(struct IasCfi *c, const char *op, const char *args,
             return diagnostic(error, -1, "CFI relative offset overflow");
         v -= c->cfa_offset;
     }
-    if (((i == DEF || i == DEF_OFF || i == ADJ_OFF) && v < 0 && v % 8) ||
-        ((i == OFFSET || i == REL_OFFSET) && v % 8))
-        return diagnostic(error, -1, "CFI offset is not a multiple of 8");
+    if (((i == DEF || i == DEF_OFF || i == ADJ_OFF) && v < 0 && v % dalign) ||
+        ((i == OFFSET || i == REL_OFFSET) && v % dalign))
+        return diagnostic(error, -1, "CFI offset is not a multiple of the data alignment");
     if ((i == REMEMBER && c->depth == MAX_STATE_DEPTH) ||
         (i == RESTORE_STATE && !c->depth))
         return diagnostic(error, -1, "CFI state stack overflow or underflow");
@@ -262,18 +331,18 @@ int ias_cfi_apply(struct IasCfi *c, const char *op, const char *args,
     switch (i) {
     case DEF:
         byte(c, v < 0 ? DW_CFA_def_cfa_sf : DW_CFA_def_cfa); uleb(c, reg);
-        if (v < 0) sleb(c, v / -8); else uleb(c, (uint64_t)v);
+        if (v < 0) sleb(c, v / -dalign); else uleb(c, (uint64_t)v);
         c->cfa_offset = v;
         break;
     case DEF_OFF: case ADJ_OFF:
-        if (v < 0) { byte(c, DW_CFA_def_cfa_offset_sf); sleb(c, v / -8); }
+        if (v < 0) { byte(c, DW_CFA_def_cfa_offset_sf); sleb(c, v / -dalign); }
         else { byte(c, DW_CFA_def_cfa_offset); uleb(c, (uint64_t)v); }
         c->cfa_offset = v;
         break;
     case DEF_REG: byte(c, DW_CFA_def_cfa_register); uleb(c, reg); break;
     case OFFSET: case REL_OFFSET:
-        if (v <= 0 && reg <= 63) { byte(c, 0x80 | reg); uleb(c, (uint64_t)(v / -8)); }
-        else { byte(c, DW_CFA_offset_extended_sf); uleb(c, reg); sleb(c, v / -8); }
+        if (v <= 0 && reg <= 63) { byte(c, 0x80 | reg); uleb(c, (uint64_t)(v / -dalign)); }
+        else { byte(c, DW_CFA_offset_extended_sf); uleb(c, reg); sleb(c, v / -dalign); }
         break;
     case RESTORE:
         if (reg <= 63) byte(c, 0xc0 | reg); else { byte(c, 0x06); uleb(c, reg); }

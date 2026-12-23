@@ -4,11 +4,20 @@
 #include <stdint.h>
 
 struct IasCfi;
-/* R_X86_64_PC32 against an STT_SECTION symbol for code_section. offset is
-   within .eh_frame; addend is the function start within its code section. */
-struct IasCfiReloc { uint32_t code_section; uint64_t offset; int64_t addend; };
+/* One relocation in the generated .eh_frame. offset is within .eh_frame and
+   addend is the code-relative value the linker combines with the code
+   section symbol. type is an ELF relocation number for the target. */
+struct IasCfiReloc {
+    uint32_t code_section;
+    uint64_t offset;
+    int32_t addend;
+    uint32_t type;
+};
 
 struct IasCfi *ias_cfi_new(void);
+/* Select the output target before the first .cfi_startproc. The default is
+   x86-64. It controls the CIE register/alignment fields and FDE relocations. */
+void ias_cfi_set_target(struct IasCfi *cfi, int machine);
 void ias_cfi_free(struct IasCfi *cfi);
 /* Pass the complete directive spelling, operands without trailing comments,
    the zero-based section, and the current code offset. Returns 0 (accepted),

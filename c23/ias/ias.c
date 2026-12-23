@@ -1115,8 +1115,12 @@ static void directive(As *a, char *d, char *p) {
   if (!strncmp(d, ".cfi_", 5)) {
     if (!(a->sec[a->current].s.flags & SHF_EXECINSTR))
       die(a, 1, "CFI outside executable section");
-    if (!a->cfi && !(a->cfi = ias_cfi_new()))
-      die(a, -1, "out of memory");
+    if (!a->cfi) {
+      a->cfi = ias_cfi_new();
+      if (!a->cfi)
+        die(a, -1, "out of memory");
+      ias_cfi_set_target(a->cfi, a->machine);
+    }
     const char *why = NULL;
     int rc = ias_cfi_apply(a->cfi, d, p, (uint32_t)a->current,
                            a->sec[a->current].s.size, &why);
@@ -1834,7 +1838,7 @@ static void emit_cfi(As *a) {
     a->current = (int)rel[i].code_section;
     int sym = secbase(a);
     a->current = eh;
-    fixup(a, (Expr){sym, -1, (uint64_t)rel[i].addend, 0}, R_X86_64_PC32, 4,
+    fixup(a, (Expr){sym, -1, (uint64_t)(int64_t)rel[i].addend, 0}, (int)rel[i].type, 4,
           rel[i].offset, 1);
   }
 }
