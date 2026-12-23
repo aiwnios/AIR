@@ -2,9 +2,6 @@
  * the residual textual AT&T instructions in helpers and assembly fragments. */
 #include "ias_x64.h"
 #include "../../tools/assemblair/assemblair_ir.h"
-#ifdef AIR_EXPERIMENTAL_ASSEMBLAIR
-#include "../../tools/assemblair/assemblair.h"
-#endif
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -570,13 +567,6 @@ static bool vector_att_operand(char *text,AssemblairOperand *arg,unsigned *width
 }
 int air_ias_x64_encode(const char *insn,AirIasX64Insn *out){
   if(!insn||!out)return -1;
-#ifdef AIR_EXPERIMENTAL_ASSEMBLAIR
-  /* The surrounding IAS still owns source framing, labels and fixup layout.
-   * Keep the wider GAS parser for syntax outside the shared statement model. */
-  AssemblairInsn typed;
-  if(assemblair_parse(ASSEMBLAIR_ATT,insn,&typed)==ASSEMBLAIR_OK &&
-     air_ias_x64_encode_typed(&typed,out)==1)return 1;
-#endif
   char buf[1024];size_t len=strlen(insn);if(len>=sizeof buf)return 0;
   memcpy(buf,insn,len+1);char *m=trim(buf),*p=m;while(*p&&!isspace((unsigned char)*p))p++;
   if(!*m)return -1;
