@@ -161,7 +161,7 @@ static void test_ias_elf_write_ex_targets(void) {
             { "fn", 0, STB_GLOBAL, STT_FUNC, STV_DEFAULT, 0, 0 },
             { "ext", IAS_ELF_UNDEF, STB_GLOBAL, STT_NOTYPE, STV_DEFAULT, 0, 0 },
         };
-        struct IasElfReloc rrel = { 0, 1, R_X86_64_PLT32, 1, -4 };
+        struct IasElfReloc rrel = { 0, 1, R_X86_64_PLT32, 1, -4, 0};
 
         FILE *ra = open_scratch(path, sizeof path);
         CHECK(ias_elf_write(ra, rsecs, 2, rsyms, 2, &rrel, 1, err, sizeof err) == 0);
@@ -195,8 +195,8 @@ static void test_ias_elf_write_ex_targets(void) {
             { "ext", IAS_ELF_UNDEF, STB_GLOBAL, STT_NOTYPE, STV_DEFAULT, 0, 0 },
         };
         struct IasElfReloc rrels[2] = {
-            { 0, 1, R_AARCH64_CALL26, 0, 0 },
-            { 0, 1, R_AARCH64_JUMP26, 4, 0 },
+            { 0, 1, R_AARCH64_CALL26, 0, 0, 0},
+            { 0, 1, R_AARCH64_JUMP26, 4, 0, 0},
         };
         struct IasElfTarget a64_target = { EM_AARCH64, ELFOSABI_NONE, 0, 0 };
         FILE *fp = open_scratch(path, sizeof path);
@@ -218,7 +218,7 @@ static void test_ias_elf_write_ex_targets(void) {
             { "fn", 0, STB_GLOBAL, STT_FUNC, STV_DEFAULT, 0, 0 },
             { "ext", IAS_ELF_UNDEF, STB_GLOBAL, STT_NOTYPE, STV_DEFAULT, 0, 0 },
         };
-        struct IasElfReloc rrel = { 0, 1, R_RISCV_JAL, 0, 0 };
+        struct IasElfReloc rrel = { 0, 1, R_RISCV_JAL, 0, 0, 0};
         struct IasElfTarget rv_target = { EM_RISCV, ELFOSABI_NONE, 0, EF_RISCV_FLOAT_ABI_DOUBLE };
         FILE *fp = open_scratch(path, sizeof path);
         CHECK(ias_elf_write_ex(fp, &rv_target, rsecs, 2, rsyms, 2, &rrel, 1, err, sizeof err) == 0);
@@ -248,7 +248,7 @@ static void test_ias_elf_write_ex_targets(void) {
             { "bss_sym", 3, STB_GLOBAL, STT_OBJECT, STV_DEFAULT, 64, 0 },
             { "ext", IAS_ELF_UNDEF, STB_GLOBAL, STT_NOTYPE, STV_DEFAULT, 0, 0 },
         };
-        struct IasElfReloc mrel = { 0, 5, R_X86_64_PLT32, 1, -4 };
+        struct IasElfReloc mrel = { 0, 5, R_X86_64_PLT32, 1, -4, 0};
 
         FILE *ma = open_scratch(path, sizeof path);
         CHECK(ias_elf_write(ma, msecs, 5, msyms, 6, &mrel, 1, err, sizeof err) == 0);
@@ -275,7 +275,7 @@ static void test_ias_elf_write_ex_rejects(void) {
         { ".note.GNU-stack", SHT_PROGBITS, 0, 1, 0, NULL, 0 },
     };
     struct IasElfSymbol sym = { "fn", 0, STB_GLOBAL, STT_FUNC, STV_DEFAULT, 0, 0 };
-    struct IasElfReloc rel = { 0, 0, 1, 0, 0 };
+    struct IasElfReloc rel = { 0, 0, 1, 0, 0, 0};
 
     char path[512];
     char err[256];
@@ -318,7 +318,7 @@ static void test_ias_elf_write_ex_rejects(void) {
 
         const uint32_t bad_a64_types[] = { 1, R_AARCH64_CONDBR19 };
         for (size_t i = 0; i < sizeof(bad_a64_types) / sizeof(bad_a64_types[0]); ++i) {
-            struct IasElfReloc r = { 0, 0, bad_a64_types[i], 0, 0 };
+            struct IasElfReloc r = { 0, 0, bad_a64_types[i], 0, 0, 0};
             FILE *fp = open_scratch(path, sizeof path);
             err[0] = '\0';
             CHECK(ias_elf_write_ex(fp, &a64_target, secs8, 2, &sym, 1, &r, 1, err, sizeof err) != 0);
@@ -328,7 +328,7 @@ static void test_ias_elf_write_ex_rejects(void) {
 
         const uint32_t bad_rv_types[] = { 1, R_RISCV_BRANCH, R_RISCV_CALL, R_RISCV_CALL_PLT };
         for (size_t i = 0; i < sizeof(bad_rv_types) / sizeof(bad_rv_types[0]); ++i) {
-            struct IasElfReloc r = { 0, 0, bad_rv_types[i], 0, 0 };
+            struct IasElfReloc r = { 0, 0, bad_rv_types[i], 0, 0, 0};
             FILE *fp = open_scratch(path, sizeof path);
             err[0] = '\0';
             CHECK(ias_elf_write_ex(fp, &rv_target, secs8, 2, &sym, 1, &r, 1, err, sizeof err) != 0);
@@ -338,14 +338,14 @@ static void test_ias_elf_write_ex_rejects(void) {
 
         /* Misaligned offset (2) on AArch64 and non-RVC RV64 */
         {
-            struct IasElfReloc ra = { 0, 0, R_AARCH64_JUMP26, 2, 0 };
+            struct IasElfReloc ra = { 0, 0, R_AARCH64_JUMP26, 2, 0, 0};
             FILE *fp = open_scratch(path, sizeof path);
             err[0] = '\0';
             CHECK(ias_elf_write_ex(fp, &a64_target, secs8, 2, &sym, 1, &ra, 1, err, sizeof err) != 0);
             CHECK(err[0] != '\0');
             CHECK(file_size_and_remove(fp, path) == 0);
 
-            struct IasElfReloc rr = { 0, 0, R_RISCV_JAL, 2, 0 };
+            struct IasElfReloc rr = { 0, 0, R_RISCV_JAL, 2, 0, 0};
             fp = open_scratch(path, sizeof path);
             err[0] = '\0';
             CHECK(ias_elf_write_ex(fp, &rv_target, secs8, 2, &sym, 1, &rr, 1, err, sizeof err) != 0);
@@ -355,14 +355,14 @@ static void test_ias_elf_write_ex_rejects(void) {
 
         /* Out-of-bounds offsets on AArch64 and RV64 */
         {
-            struct IasElfReloc ra = { 0, 0, R_AARCH64_CALL26, 8, 0 };
+            struct IasElfReloc ra = { 0, 0, R_AARCH64_CALL26, 8, 0, 0};
             FILE *fp = open_scratch(path, sizeof path);
             err[0] = '\0';
             CHECK(ias_elf_write_ex(fp, &a64_target, secs8, 2, &sym, 1, &ra, 1, err, sizeof err) != 0);
             CHECK(err[0] != '\0');
             CHECK(file_size_and_remove(fp, path) == 0);
 
-            struct IasElfReloc rr = { 0, 0, R_RISCV_JAL, 8, 0 };
+            struct IasElfReloc rr = { 0, 0, R_RISCV_JAL, 8, 0, 0};
             fp = open_scratch(path, sizeof path);
             err[0] = '\0';
             CHECK(ias_elf_write_ex(fp, &rv_target, secs8, 2, &sym, 1, &rr, 1, err, sizeof err) != 0);

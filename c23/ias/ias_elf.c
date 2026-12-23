@@ -207,6 +207,8 @@ int ias_elf_write_ex(FILE *out, const struct IasElfTarget *target,
         uint64_t ralign = 1;
         const char *rmsg = NULL;
         if (reloc_info(target, r->type, &w, &ralign, &rmsg) != 0) FAIL(rmsg);
+        if (w && r->width && (uint64_t)r->width != (uint64_t)w)
+            FAIL("ELF relocation width does not match its field");
         if (s->type == SHT_NOBITS || r->offset > s->size ||
             (uint64_t)w > s->size - r->offset) FAIL("ELF relocation outside section");
         if (ralign > 1 && (r->offset % ralign) != 0) FAIL("misaligned ELF relocation");

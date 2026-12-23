@@ -25,6 +25,9 @@ struct IasElfReloc {
     uint32_t section, symbol, type;
     uint64_t offset;
     int64_t addend;
+    /* Field width recorded by the producer; 0 when the relocation has no
+       in-section field (R_RISCV_ALIGN) or the producer did not say. */
+    uint8_t width;
 };
 struct IasElfTarget {
     uint16_t machine;     /* EM_X86_64, EM_AARCH64, or EM_RISCV */

@@ -83,9 +83,9 @@ int main(int argc, char **argv) {
         {NULL,1,STB_LOCAL,STT_SECTION,STV_DEFAULT,0,0},
     };
     const struct IasElfReloc rels[] = {
-        {0,1,R_X86_64_PLT32,5,-4},
-        {2,2,R_X86_64_PC32,fix[0].offset,fix[0].addend},
-        {2,3,R_X86_64_PC32,fix[1].offset,fix[1].addend},
+        {0,1,R_X86_64_PLT32,5,-4, 0},
+        {2,2,R_X86_64_PC32,fix[0].offset,fix[0].addend, 0},
+        {2,3,R_X86_64_PC32,fix[1].offset,fix[1].addend, 0},
     };
     char err[128];
     FILE *out = fopen(argv[1], "wb");

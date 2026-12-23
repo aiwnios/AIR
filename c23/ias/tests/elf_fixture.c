@@ -31,8 +31,8 @@ static struct IasElfSymbol symbols[] = {
     {"ias_tls", 5, STB_GLOBAL, STT_TLS, STV_DEFAULT, 0, 4}
 };
 static struct IasElfReloc rels[] = {
-    {0, 2, R_X86_64_PC32, 2, -4}, {1, 4, R_X86_64_64, 0, 1},
-    {0, 1, R_X86_64_PLT32, 7, -4},
+    {0, 2, R_X86_64_PC32, 2, -4, 0}, {1, 4, R_X86_64_64, 0, 1, 0},
+    {0, 1, R_X86_64_PLT32, 7, -4, 0},
 };
 #define LEN(x) (sizeof(x) / sizeof((x)[0]))
 static int emit(FILE *f, char *error) {

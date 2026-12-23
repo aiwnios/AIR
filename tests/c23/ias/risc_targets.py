@@ -151,6 +151,34 @@ f:
         raise AssertionError(f"{target}: linked FDE range wrong:\n{dump}")
 
 
+def case_narrow_data(work, ias, target):
+    t = TARGETS[target]
+    src = work / (target + "-narrow.s")
+    obj = work / (target + "-narrow-ias.o")
+    gasobj = work / (target + "-narrow-gas.o")
+    # Enough trailing bytes that a wrong 4/8-byte relocation would fit.
+    src.write_text(".data\n.byte ext\n.byte 0,0,0,0,0,0,0\n")
+    pi = sp.run([ias, src, obj, str(t["flag"])], stdout=sp.PIPE, stderr=sp.PIPE)
+    pg = sp.run([t["gas"], *t["gasflags"], "-o", gasobj, src], stdout=sp.PIPE, stderr=sp.PIPE)
+    if pi.returncode == 0 or pg.returncode == 0:
+        raise AssertionError(f"{target}: .byte symbol accepted (ias rc={pi.returncode} gas rc={pg.returncode})")
+    if target == "rv64":
+        src.write_text(".data\n.short ext\n.byte 0,0,0,0,0,0\n")
+        pi = sp.run([ias, src, obj, str(t["flag"])], stdout=sp.PIPE, stderr=sp.PIPE)
+        pg = sp.run([t["gas"], *t["gasflags"], "-o", gasobj, src], stdout=sp.PIPE, stderr=sp.PIPE)
+        if pi.returncode == 0 or pg.returncode == 0:
+            raise AssertionError(f"{target}: .short symbol accepted (ias rc={pi.returncode} gas rc={pg.returncode})")
+    # Representable widths keep working and choose the target's own kinds.
+    src.write_text(".data\n" + (".short ext\n" if target == "aarch64" else "") +
+                   ".word ext\n.quad ext\n")
+    run([ias, src, obj, t["flag"]])
+    run([t["gas"], *t["gasflags"], "-o", gasobj, src])
+    ri = [(r[0], r[1]) for r in relocs(t["readelf"], obj)]
+    rg = [(r[0], r[1]) for r in relocs(t["readelf"], gasobj)]
+    if ri != rg:
+        raise AssertionError(f"{target}: wide data relocations differ: ias={ri} gas={rg}")
+
+
 def case_padding(work, ias, target):
     t = TARGETS[target]
     if target == "aarch64":
@@ -232,6 +260,7 @@ CASES = {
     "padding-qemu": case_padding_qemu,
     "cross-diff": case_cross_diff,
     "cfi": case_cfi,
+    "narrow-data": case_narrow_data,
 }
 
 

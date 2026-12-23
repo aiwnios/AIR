@@ -684,14 +684,20 @@ static void section(As *a, char *p) {
     out_flags = fl | default_flags;
   selectsec(a, startsec(a, n, t, out_flags, ent, 1));
 }
-static int width_type(const As *a, int w) {
-  if (a->machine == EM_AARCH64)
-    return w == 1 ? R_AARCH64_LDST8_ABS_LO12_NC
-         : w == 2 ? R_AARCH64_ABS16
+static int width_type(As *a, int w) {
+  if (a->machine == EM_AARCH64) {
+    if (w == 1)
+      die(a, 1, "cannot represent an 8-bit symbol relocation for AArch64");
+    return w == 2 ? R_AARCH64_ABS16
          : w == 4 ? R_AARCH64_ABS32
                   : R_AARCH64_ABS64;
-  if (a->machine == EM_RISCV)
+  }
+  if (a->machine == EM_RISCV) {
+    /* RISC-V has no 8/16-bit absolute data relocation in this vocabulary. */
+    if (w < 4)
+      die(a, 1, "cannot represent a %d-bit symbol relocation for RV64", w * 8);
     return w == 4 ? R_RISCV_32 : R_RISCV_64;
+  }
   return w == 1   ? R_X86_64_8
        : w == 2 ? R_X86_64_16
        : w == 4 ? R_X86_64_32
@@ -1154,8 +1160,12 @@ static void directive(As *a, char *d, char *p) {
     selectsec(a, a->previous);
   } else if (IS(".byte"))
     emit_data(a, p, 1);
-  else if (IS(".short") || IS(".word") || IS(".2byte") || IS(".value"))
+  else if (IS(".short") || IS(".2byte") || IS(".value"))
     emit_data(a, p, 2);
+  else if (IS(".word"))
+    /* GNU as spells a 4-byte datum .word on AArch64/RISC-V and a 2-byte one
+       on x86. */
+    emit_data(a, p, a->machine == EM_X86_64 ? 2 : 4);
   else if (IS(".long") || IS(".int") || IS(".4byte"))
     emit_data(a, p, 4);
   else if (IS(".quad") || IS(".8byte"))
@@ -1722,12 +1732,14 @@ static size_t resolve_fixes(As *a) {
                                              .symbol = (uint32_t)e.pos,
                                              .type = (uint32_t)add,
                                              .offset = f->off,
-                                             .addend = (int64_t)k};
+                                             .addend = (int64_t)k,
+                                             .width = (uint8_t)f->size};
         a->rels[nr++] = (struct IasElfReloc){.section = (uint32_t)f->sec,
                                              .symbol = (uint32_t)e.neg,
                                              .type = (uint32_t)sub,
                                              .offset = f->off,
-                                             .addend = 0};
+                                             .addend = 0,
+                                             .width = (uint8_t)f->size};
         continue;
       }
       if (minus->s.section == -2)
@@ -1805,7 +1817,8 @@ static size_t resolve_fixes(As *a) {
                                          .symbol = (uint32_t)reloc_sym,
                                          .type = (uint32_t)ty,
                                          .offset = f->off,
-                                         .addend = (int64_t)k};
+                                         .addend = (int64_t)k,
+                                         .width = (uint8_t)f->size};
   }
   return nr;
 }
