@@ -66,3 +66,71 @@ exactly when their intervals overlap.
 `tests/test_air_aa.c` (CTest `air_aa`) covers disjoint, overlapping, nested and
 overflowing ranges; equality; containment; unknown/escaped locations; every
 escape-use class; and call read/write effects including `frame_read_only`.
+
+## Pointer-root facts (`AirAaFacts`)
+
+The frame-range query only proves anything about direct `AIR_FRAME_ADDR`
+operands. `AirAaFacts` (`include/air/block_aa.h`) adds a second, orthogonal
+proof built from source `restrict` permissions:
+
+- A *root* is a `restrict`-qualified `AIR_ARG` slot. `AirFunction.param_restrict`
+  carries the permission from the C23 frontend; it is a permission, never a
+  proof.
+- The body sees a pointer parameter through the private frame home the entry
+  block spills it to. A full-width load from that home carries the root only
+  when the home has exactly one store and no other (data, call or narrow)
+  use.
+- `COPY`, `ADD`/`SUB` with a constant, and a single-root `VGET`/`VSET` keep the
+  root and, when possible, an exact byte offset.
+- A root is *clean* only if no copy of it escapes: stored as data, passed to a
+  call, returned, captured by asm/pins/atomics, or merged into an ambiguous
+  virtual slot.
+- Anything else is root 0 and aliases everything, exactly like an unknown
+  frame range. The facts never infer object boundaries.
+
+Queries (`air_aa_access`, `air_aa_access_may_alias`,
+`air_aa_access_same_location`) are pure and allocation-free. Two accesses are
+disjoint only when:
+
+- both have known frame byte ranges that do not overlap; or
+- they have distinct clean restrict roots and at least one access writes
+  (C 6.7.3.1: an object modified through one restrict pointer is not
+  accessed through an unrelated one); or
+- they share one root and both have exact, non-overlapping constant offsets.
+
+Two reads through different roots still may alias: nothing is modified, so
+`restrict` promises nothing.
+
+## The strict-alias knob
+
+All fact-based decisions are opt-in: `AIR_X64_OPT_STRICT_ALIAS` on the
+function (`--air-strict-aliasing` on the AIRcc driver). With the knob off the
+compiler keeps the historical conservative behavior and the frame-range
+refactor is semantics-preserving. The knob currently enables:
+
+- fact-based memory dependence edges in the scheduler (`src/sched.c`);
+- block-local redundant-load elimination over the same facts (the gap where
+  no pass consumed alias information for loads).
+
+## GCC compatibility
+
+The C frontend performs **no** type-based alias disambiguation, with or
+without the knob, so it is always at least as conservative as GCC's
+`-fstrict-aliasing`. `-fno-strict-aliasing` is accepted and is the default
+behavior. The knob deliberately does not add TBAA from `AirType`: by the time
+AIR exists, the C distinctions GCC's TBAA relies on are erased - union member
+accesses (GCC supports type punning through the union type), the character
+type exception, and effective types. Distinguishing e.g. integer from
+floating accesses at AIR level would silently miscompile union punning that
+GCC accepts. Type-based disambiguation would have to be carried from CIR with
+union-aware tags; that is not implemented here.
+
+## Tests
+
+- `tests/test_air_aa.c` (CTest `air_aa`): range algebra plus fact fixtures for
+  disjoint/overlap/escape/unknown roots, load forwarding, and the scheduler's
+  fact-based edge counter.
+- `tests/c23/aa_restrict.py` (CTest `air_c23_aa_restrict`): end-to-end
+  differential fixtures compiled by GCC and by AIRcc with the knob off and on;
+  every arm must match GCC, the disjoint fixture must change codegen, and the
+  escape/unknown fixtures must not.

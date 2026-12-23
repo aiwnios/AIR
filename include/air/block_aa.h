@@ -232,6 +232,11 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
             changed = 1;
           } else if (r && cur == AA_MULTI) {
             fa.root_clean[r - 1] = 0;
+          } else if (!r && cur && cur != AA_MULTI) {
+            /* The slot may now hold something that is not this root. */
+            var_root[v->imm] = AA_MULTI;
+            fa.root_clean[cur - 1] = 0;
+            changed = 1;
           }
         }
         break;

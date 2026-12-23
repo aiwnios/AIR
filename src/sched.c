@@ -3699,6 +3699,12 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
       return 0;
     }
     if (stats) stats->aa_loads_forwarded = forwarded;
+    /* Forwarding adds uses to earlier values and removes the later load, so
+     * any caller liveness snapshot is stale. Recompute it per block; a
+     * missing snapshot stays missing (the scheduler only uses it for
+     * pressure estimates). */
+    if (forwarded && alloc && alloc->last)
+      for (unsigned k = 0; k < f->nb; k++) air_liveness_block(f, alloc, &f->block[k]);
   }
 
   unsigned *old_to_new = (unsigned *)malloc(max_blk_len * sizeof *old_to_new);
