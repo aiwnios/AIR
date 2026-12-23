@@ -127,3 +127,18 @@ arguments/results with the existing boot path, then admit callbacks and TLS
 as separate steps. Old `.BIN` images still need their existing import and
 fixup machinery. Replacing it, switching the CLI, and writing a new HCRT
 artifact are not the same change.
+
+## Shared CIR switches stay opt-in
+
+The bounded shared descriptors in `include/air/cir_scalar.h`,
+`cir_scalar_columns.h`, `cir_cfg_diamond.h`, `cir_cfg_phi.h`,
+`cir_loop_slot.h` and `lex_class_span.h` are consumed on both sides of this
+contract: the Aiwnios HolyC backend includes the scalar/CFG/loop descriptors,
+and both frontends include the lexer span helper. Their integration into the
+standalone C23 lowering in `c23/frontend/cir_air.c` is selected by
+`AIR_EXPERIMENTAL_SHARED_CIR_*` and `AIR_EXPERIMENTAL_SHARED_LEX_SPAN`, which
+default to 0 in the headers. No CMake option turns them on; only
+`AIR_EXPERIMENTAL_SHARED_CIR_SCALAR` is wired, through
+`AIR_TEST_SHARED_CIR_TRACE` (=2) in `cmake/AirSharedCirTests.cmake`.
+Do not prune the headers while Aiwnios still consumes them; retiring the
+default-off integration needs coordination with that tree.
