@@ -655,6 +655,10 @@ static void parse(Options *o, const Args *a) {
        expansion (except the explicitly modeled i386 tune metadata). */
     if((o->march_i386||o->regparm3||o->stack_boundary2)&&!o->mode16)
         error("i386 tuning, regparm and boundary=2 require assembler-only -m16",NULL);
+    /* The native frontend and linker use host paths; only cross targets
+       consume --sysroot. Reject it instead of silently ignoring it. */
+    if (o->sysroot && o->target == TARGET_X86_64)
+        error("--sysroot is only supported for cross targets", o->sysroot);
     if (o->target != TARGET_X86_64) {
         const char *tname =
             o->target == TARGET_RV64 ? "RV64" :

@@ -309,6 +309,20 @@ def test_cfg_cleanup_both_spellings():
         assert "--no-air-cfg-cleanup" in p.stderr, p.stderr
 
 
+def test_sysroot_is_cross_only():
+    """--sysroot is forwarded for cross targets and rejected on native x86-64."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        p = aircc(["--sysroot=/nonexistent", "-fsyntax-only", "t.c"], d,
+                  check=False)
+        assert p.returncode and "--sysroot" in p.stderr, p.stderr
+        p = aircc(["-###", "--sysroot=/nonexistent",
+                   "--target=aarch64-linux-gnu", "-ffreestanding", "-S",
+                   "t.c"], d)
+        assert "--sysroot=/nonexistent" in p.stderr, p.stderr
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
