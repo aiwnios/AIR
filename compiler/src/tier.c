@@ -1563,11 +1563,96 @@ AIR_TIER_HOST_FIELDS(AIR_TIER_DEFINE_HOST_SETTER)
 #undef AIR_TIER_DEFINE_CONFIG_SETTER
 #undef AIR_TIER_DEFINE_HOST_SETTER
 
+/* Copy one field only when the caller's declared extent covers all of it, so a
+ * short record never yields a half-copied pointer or scalar. */
+#define AIR_TIER_IMPORT_FIELD(record, dst, src, extent, field, type) \
+  do { \
+    if ((extent) >= offsetof(record, field) + sizeof(type)) \
+      memcpy(&(dst)->field, (const char *)(src) + offsetof(record, field), sizeof(type)); \
+  } while (0)
+
+/* Import a caller's AirTierConfig into a full-size zeroed record. Only whole
+ * fields covered by `size` and by the caller's ABI descriptor are copied; the
+ * rest keep today's defaults. */
+static int tier_config_import(AirTierConfig *dst, const AirTierConfig *src,
+                              size_t size, AirCompileError *error) {
+  AirTierAbi abi = {0};
+  memset(dst, 0, sizeof *dst);
+  if (src && size >= AIR_TIER_CONFIG_ABI_OFFSET + sizeof abi)
+    memcpy(&abi, (const char *)src + AIR_TIER_CONFIG_ABI_OFFSET, sizeof abi);
+  size_t extent = 0;
+  if (src) {
+    if (abi.size) {
+      if (abi.version != AIR_TIER_ABI_VERSION)
+        return air_compile_fail(error, "tier config ABI version is not supported by this AIR", 0);
+      if (abi.size > size)
+        return air_compile_fail(error, "tier config ABI size exceeds the caller's record", 0);
+      if (abi.size < AIR_TIER_CONFIG_ABI_OFFSET + sizeof abi)
+        return air_compile_fail(error, "tier config ABI size is smaller than its descriptor", 0);
+      extent = abi.size;
+    } else {
+      extent = size < AIR_TIER_CONFIG_ABI_OFFSET ? size : AIR_TIER_CONFIG_ABI_OFFSET;
+    }
+  }
+#define X(field, type) AIR_TIER_IMPORT_FIELD(AirTierConfig, dst, src, extent, field, type);
+  AIR_TIER_CONFIG_FIELDS(X)
+#undef X
+  dst->abi = abi;
+  return 1;
+}
+
+/* The AirTierHost counterpart of tier_config_import(). */
+static int tier_host_import(AirTierHost *dst, const AirTierHost *src,
+                            size_t size, AirCompileError *error) {
+  AirTierAbi abi = {0};
+  memset(dst, 0, sizeof *dst);
+  if (src && size >= AIR_TIER_HOST_ABI_OFFSET + sizeof abi)
+    memcpy(&abi, (const char *)src + AIR_TIER_HOST_ABI_OFFSET, sizeof abi);
+  size_t extent = 0;
+  if (src) {
+    if (abi.size) {
+      if (abi.version != AIR_TIER_ABI_VERSION)
+        return air_compile_fail(error, "tier host ABI version is not supported by this AIR", 0);
+      if (abi.size > size)
+        return air_compile_fail(error, "tier host ABI size exceeds the caller's record", 0);
+      if (abi.size < AIR_TIER_HOST_ABI_OFFSET + sizeof abi)
+        return air_compile_fail(error, "tier host ABI size is smaller than its descriptor", 0);
+      extent = abi.size;
+    } else {
+      extent = size < AIR_TIER_HOST_ABI_OFFSET ? size : AIR_TIER_HOST_ABI_OFFSET;
+    }
+  }
+#define X(field, type) AIR_TIER_IMPORT_FIELD(AirTierHost, dst, src, extent, field, type);
+  AIR_TIER_HOST_FIELDS(X)
+#undef X
+#undef AIR_TIER_IMPORT_FIELD
+  dst->abi = abi;
+  return 1;
+}
+
+/* Legacy entry point: interpret exactly the original record prefixes. */
 AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
                                const AirTierDataBlob *blobs, size_t nblobs,
                                const AirTierConfig *cfg,
                                const AirTierHost *host,
                                AirCompileError *error) {
+  return air_tier_compile_ex(target, f, blobs, nblobs,
+                             cfg, cfg ? AIR_TIER_CONFIG_ABI_OFFSET : 0,
+                             host, host ? AIR_TIER_HOST_ABI_OFFSET : 0, error);
+}
+
+AirTierEntry *air_tier_compile_ex(AirTarget target, const AirFunction *f,
+                                  const AirTierDataBlob *blobs, size_t nblobs,
+                                  const AirTierConfig *cfg, size_t cfg_size,
+                                  const AirTierHost *host, size_t host_size,
+                                  AirCompileError *error) {
+  if (error) *error = (AirCompileError){0};
+  AirTierHost host_local;
+  AirTierConfig cfg_local;
+  if (!tier_host_import(&host_local, host, host_size, error)) return NULL;
+  if (cfg && !tier_config_import(&cfg_local, cfg, cfg_size, error)) return NULL;
+  host = &host_local;
+  cfg = cfg ? &cfg_local : NULL;
   if (!air_tier_supported(target)) {
     air_compile_fail(error, "target does not support multi-arch tiered JIT", 0);
     return NULL;

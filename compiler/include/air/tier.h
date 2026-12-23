@@ -316,6 +316,18 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
                                const AirTierHost *host,
                                AirCompileError *error);
 
+/* Size-carrying variant of air_tier_compile(). `cfg_size` and `host_size` are
+ * the caller's sizeof for the records (0 when the pointer is NULL). AIR reads
+ * only bytes covered by those sizes and by each record's ABI descriptor, so a
+ * caller built against an older or newer header cannot make AIR read past its
+ * record; fields the caller does not have keep today's defaults.
+ * air_tier_compile() is equivalent to passing the original prefix sizes. */
+AirTierEntry *air_tier_compile_ex(AirTarget target, const AirFunction *f,
+                                  const AirTierDataBlob *blobs, size_t nblobs,
+                                  const AirTierConfig *cfg, size_t cfg_size,
+                                  const AirTierHost *host, size_t host_size,
+                                  AirCompileError *error);
+
 /* Return the callable entry point (the immutable entry stub, or direct Tier-2
  * body once T2 is published when `cfg->direct_patch` was enabled). */
 void *air_tier_entry_code(const AirTierEntry *te);
