@@ -552,7 +552,17 @@ static int x64_scaled_address(const AirFunction *f, unsigned id, X64ScaledAddres
 static int x64_displaced_address(const AirFunction *f, unsigned id,
                                  unsigned *base, int32_t *disp) {
   const AirValue *v = &f->v[id];
-  if (v->op != AIR_ADD || air_int_width(v->type) != 64) return 0;
+  if (air_int_width(v->type) != 64) return 0;
+  if (v->op == AIR_SUB && f->v[v->b].op == AIR_IMM &&
+      air_int_width(f->v[v->a].type) == 64) {
+    /* base - 8 is the same effective address as base + (-8). */
+    int64_t d = -(int64_t)f->v[v->b].imm;
+    if (d < INT32_MIN || d > INT32_MAX) return 0;
+    *base = v->a;
+    *disp = (int32_t)d;
+    return 1;
+  }
+  if (v->op != AIR_ADD) return 0;
   unsigned a = v->a, b = v->b;
   if (f->v[a].op == AIR_IMM) { unsigned t = a; a = b; b = t; }
   if (f->v[a].op == AIR_IMM || f->v[b].op != AIR_IMM ||
@@ -584,8 +594,20 @@ static int x64_struct_address(const AirFunction *f, const AirAllocation *a,
     unsigned cand = side ? ov->b : ov->a;
     unsigned other = side ? ov->a : ov->b;
     unsigned base = 0;
-    if (cand >= outer || !x64_displaced_address(f, cand, &base, disp) ||
-        f->v[base].op == AIR_IMM || f->v[other].op == AIR_IMM)
+    if (cand >= outer) continue;
+    if (!x64_displaced_address(f, cand, &base, disp)) {
+      /* Displacement on the outside: (base + index) + 8. */
+      int64_t od = (int64_t)f->v[other].imm;
+      if (f->v[other].op != AIR_IMM || od < INT32_MIN || od > INT32_MAX ||
+          !x64_scaled_address(f, cand, d) ||
+          f->v[d->base].op == AIR_IMM || f->v[d->index].op == AIR_IMM)
+        continue;
+      *inner = cand;
+      *disp_inner = 0;
+      *disp = (int32_t)od;
+      return 1;
+    }
+    if (f->v[base].op == AIR_IMM || f->v[other].op == AIR_IMM)
       continue;
     *inner = cand;
     *disp_inner = 1;
@@ -651,11 +673,12 @@ static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
         m->a >= i || i - m->a > 12 ||
         a->last[m->a] != i + 1 || (m->op == AIR_STORE && m->a == m->b))
       continue;
-    /* Every form below starts from a non-degenerate full-width AIR_ADD.
-     * A hinted byte offset is not a struct address. */
+    /* Every form below starts from a non-degenerate full-width AIR_ADD
+     * (or a SUB, which is only used as a signed displacement). A hinted
+     * byte offset is not a struct address. */
     const AirValue *addr = &f->v[m->a];
-    if (addr->op != AIR_ADD || air_int_width(addr->type) != 64 ||
-        addr->a == addr->b) continue;
+    if ((addr->op != AIR_ADD && addr->op != AIR_SUB) ||
+        air_int_width(addr->type) != 64 || addr->a == addr->b) continue;
     if (!(m->aux & 32) && x64_plan_struct_address(f,a,i)) continue;
     X64ScaledAddress d = {.shift = UINT32_MAX};
     int32_t ignored;

@@ -1497,6 +1497,72 @@ static void displaced_address(int64_t disp, int swapped, int store, int shared) 
   free(off.value); free(off.end); free(off.block);
   free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
 }
+static void associated_displaced_address(int swapped) {
+  /* (base + index) + 8 must fold like (base + 8) + index. */
+  AirValue v[] = {{.op=AIR_ARG,.type=AIR_U64}, {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+                  {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1}, IMM(8),
+                  {.op=AIR_ADD,.type=AIR_U64,.a=2,.b=3},
+                  {.op=AIR_LOAD,.type=AIR_I64,.a=4,.aux=8|16},
+                  {.op=AIR_NOP,.type=AIR_I64}};
+  if (swapped) { v[4].a=3; v[4].b=2; }
+  AirBlock b = BLOCK(0,7,AIR_RET,5,0);
+  uint8_t abi[]={0,0};
+  AirFunction f={.v=v,.nv=ARRAY_SIZE(v),.block=&b,.nb=1,.argc=2,.param_f64=abi};
+  AirAllocation a={0};
+  X64Layout l={0};
+  AirOffsets off={0};
+  X64Stream code={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
+  assert(a.spill[4]==X64_STRUCT_ADDRESS);
+  assert(x64_generate(&f,&a,&l,&off,&code));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page != MAP_FAILED);
+  memcpy(page,code.bytes,code.len);
+  assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t,uint64_t)=page;
+  int64_t field=-42;
+  assert(fn((uint64_t)(uintptr_t)&field-8,0)==(uint64_t)field);
+  munmap(page,code.len);
+  release(a);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+}
+
+static void sub_displaced_address(int store) {
+  /* base - 8 folds as [base-8]; the emitted form must match ADD base,-8. */
+  AirValue v[] = {{.op=AIR_ARG,.type=AIR_U64}, IMM(8),
+                  {.op=AIR_SUB,.type=AIR_U64,.a=0,.b=1},
+                  {.op=AIR_ARG,.type=AIR_I64,.imm=1},
+                  {.op=AIR_LOAD,.type=AIR_I64,.a=2,.aux=8|16},
+                  {.op=AIR_NOP,.type=AIR_I64}};
+  if (store) v[4]=(AirValue){.op=AIR_STORE,.a=2,.b=3,.aux=8};
+  AirBlock b = BLOCK(0,6,AIR_RET,store ? 3 : 4,0);
+  uint8_t abi[]={0,0};
+  AirFunction f={.v=v,.nv=ARRAY_SIZE(v),.block=&b,.nb=1,.argc=2,.param_f64=abi};
+  AirAllocation a={0};
+  X64Layout l={0};
+  AirOffsets off={0};
+  X64Stream code={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
+  assert(a.spill[2]==X64_DISP_ADDRESS);
+  assert(x64_generate(&f,&a,&l,&off,&code));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page != MAP_FAILED);
+  memcpy(page,code.bytes,code.len);
+  assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t,uint64_t)=page;
+  int64_t field=-42;
+  uint64_t out=fn((uint64_t)(uintptr_t)&field+8,17);
+  assert(out==(store ? 17u : (uint64_t)field));
+  assert(field==(store ? 17 : -42));
+  munmap(page,code.len);
+  release(a);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+}
+
 static void indexed_address_plan(int keep_shift, int keep_address) {
   AirValue v[] = {
     {.op=AIR_ARG}, {.op=AIR_ARG,.imm=1}, IMM(2),
@@ -2649,6 +2715,10 @@ int main(void) {
   masked_frame_branch(0);
   masked_frame_branch(1);
   displaced_address(4,0,0,0);
+  associated_displaced_address(0);
+  associated_displaced_address(1);
+  sub_displaced_address(0);
+  sub_displaced_address(1);
   displaced_address(-4,1,1,0);
   displaced_address(INT32_MIN,1,0,0);
   displaced_address(INT32_MAX,0,1,0);
