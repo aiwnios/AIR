@@ -4250,6 +4250,26 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V128_LANE_MEM: {
         unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+        if(lane==AIR_LANE_SPLAT){
+          unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+          if(v->imm==4){
+            x64_movdq_small_ldst(s,x64_xmm_tmp0,src,0,4,0);
+            x64_pd_op_imm(s,0x70,x64_xmm_tmp0,x64_xmm_tmp0,0x00);
+          }else if(v->imm==8){
+            x64_movdq_small_ldst(s,x64_xmm_tmp0,src,0,8,0);
+            x64_pd_op(s,0x6c,x64_xmm_tmp0,x64_xmm_tmp0);
+          }else if(v->imm==2||v->imm==1){
+            x64_load_mem(s,L->tmp2,src,0,(int)v->imm,0);
+            x64_movq_i2f(s,x64_xmm_tmp0,L->tmp2,0);
+            if(v->imm==1) x64_pd_op(s,0x60,x64_xmm_tmp0,x64_xmm_tmp0);
+            x64_pd_op(s,0x61,x64_xmm_tmp0,x64_xmm_tmp0);
+            x64_pd_op_imm(s,0x70,x64_xmm_tmp0,x64_xmm_tmp0,0x00);
+          }else{ s->failed=1; break; }
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
         if(lane==AIR_LANE_WIDEN_Z||lane==AIR_LANE_WIDEN_S||lane==AIR_LANE_NARROW){
           unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
           unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
@@ -4367,6 +4387,20 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           x64_pd_op(s,code[w],x64_xmm_tmp0,x64_xmm_tmp1);
           break;
         }
+        case AIR_LANE_SUBUS:
+          if(v->imm==1) x64_pd_op(s,0xd8,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==2) x64_pd_op(s,0xd9,x64_xmm_tmp0,x64_xmm_tmp1);
+          else s->failed=1;
+          break;
+        case AIR_LANE_FADD: case AIR_LANE_FSUB:
+        case AIR_LANE_FMUL: case AIR_LANE_FDIV: {
+          static const uint8_t fcode[4]={0x58,0x5c,0x59,0x5e};
+          unsigned op=fcode[lane-AIR_LANE_FADD];
+          if(v->imm==4) x64_ps_op(s,op,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==8) x64_pd_op(s,op,x64_xmm_tmp0,x64_xmm_tmp1);
+          else s->failed=1;
+          break;
+        }
         case AIR_LANE_MUL:
           if(v->imm==2) x64_pd_op(s,0xd5,x64_xmm_tmp0,x64_xmm_tmp1);
           else if(v->imm==4 && (f->target_features&AIR_FEATURE_SSE4_1))
@@ -4422,6 +4456,18 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V256_LANE_MEM: {
         unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+        if(lane==AIR_LANE_SPLAT){
+          unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+          unsigned op=v->imm==1?0x78u:v->imm==2?0x79u:v->imm==4?0x58u:v->imm==8?0x59u:0u;
+          if(!op){ s->failed=1; break; }
+          x64_vex256_map(s,x64_xmm_tmp0,0,src,1,2);
+          x64_put(s,(uint8_t)op,1);
+          x64_mem_disp(s,x64_xmm_tmp0,src,0);
+          x64_ymm_store(s,x64_xmm_tmp0,dst,0);
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
         if(lane==AIR_LANE_WIDEN_Z||lane==AIR_LANE_WIDEN_S||lane==AIR_LANE_NARROW){
           unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
           unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
@@ -4498,6 +4544,20 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         case AIR_LANE_SUB: {
           static const uint8_t code[4]={0xf8,0xf9,0xfa,0xfb};
           x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_SUBUS:
+          if(v->imm==1) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xd8);
+          else if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xd9);
+          else s->failed=1;
+          break;
+        case AIR_LANE_FADD: case AIR_LANE_FSUB:
+        case AIR_LANE_FMUL: case AIR_LANE_FDIV: {
+          static const uint8_t fcode[4]={0x58,0x5c,0x59,0x5e};
+          unsigned op=fcode[lane-AIR_LANE_FADD];
+          if(v->imm==4) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,0,op);
+          else if(v->imm==8) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,op);
+          else s->failed=1;
           break;
         }
         case AIR_LANE_MUL:

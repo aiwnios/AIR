@@ -657,6 +657,13 @@ static inline void x64_ucomis(X64Stream *s, unsigned a, unsigned b, int single) 
   x64_put(s, 0x2e0f, 2);
   x64_put(s, x64_modrm(a, b), 1);
 }
+static inline void x64_ps_op(X64Stream *s, unsigned op, unsigned dst, unsigned src) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  x64_put_rex_opt(s, 0, dst, 0, src);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, op, 1);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
 static inline void x64_pd_op(X64Stream *s, unsigned op, unsigned dst, unsigned src) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
   x64_put(s, 0x66, 1);

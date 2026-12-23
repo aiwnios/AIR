@@ -34,12 +34,14 @@
 #include <stdlib.h>
 
 enum {
-  AIR_CV_MAX_BODY = 96,
-  AIR_CV_MAX_FUNCTION = 8192,
+  AIR_CV_MAX_BODY = 128,
+  AIR_CV_MAX_FUNCTION = 32768,
   AIR_CV_MAX_NEW_VALUES = 4096,
   AIR_CV_MIN_CHUNKS = 2,
   AIR_CV_UNROLL = 4,
 
+  AIR_VP_MAX_BLOCKS = 2048,
+  AIR_VP_MAX_LOOP_BLKS = 10,
   AIR_VP_MAX_ACCESSES = 16,
   AIR_VP_MAX_RT_CHECKS = 24,
   AIR_VP_MAX_BCASTS = 16,
@@ -145,7 +147,8 @@ typedef enum {
   AIR_VPR_CMP,
   AIR_VPR_REDUCE,
   AIR_VPR_MASK,
-  AIR_VPR_SEARCH
+  AIR_VPR_SEARCH,
+  AIR_VPR_SPLAT_LOAD
 } AirVpRecipeKind;
 
 typedef struct {
@@ -154,7 +157,11 @@ typedef struct {
   int is_signed;       /* Load sign-extension bit. */
   int is_store;        /* 1 for store, 0 for load. */
   int cond_only;       /* 1 if only touched inside a 1-sided conditional arm. */
+  int is_inv_vec;      /* 1 = loop-invariant 16-byte vector address (base_id). */
+  int is_scalar_splat; /* 1 = per-iteration scalar load splatted across lanes. */
   uint32_t type_tag;   /* Source type class from load/store imm. */
+  int frame_clean;     /* 1 if non-escaping local stack frame base. */
+  int non_frame;       /* 1 if provably derived from caller/global root only. */
   AirAaAccess aa;      /* Folded AirAaAccess for air_aa_access_disjoint(). */
 } AirVpAccess;
 
@@ -169,6 +176,8 @@ typedef struct {
   unsigned width;       /* Lane width in bytes. */
   int is_shift_count;   /* Store once into low 64 bits (packed shift count). */
   int xor_signbit;      /* XOR value with (1 << (width*8 - 1)) in init. */
+  int is_float;         /* 1 for AIR_F32 / AIR_F64 runtime scalar broadcast. */
+  int clamp_max;        /* 1 to clamp unsigned scalar to (1<<(width*8))-1 in init. */
   int64_t scratch_off;  /* Offset from plan->scratch, assigned before execute. */
 } AirVpBcast;
 
@@ -204,13 +213,21 @@ typedef struct {
   int has_if_conv;     /* 1 = 1-sided, 2 = 2-sided diamond. */
   int cond_invert;     /* 1 when then_blk is the false/fallthrough arm. */
   int is_search;       /* 1 for early-exit search loop. */
+  int is_countdown;    /* 1 for post-tested `do { ... } while (--n)` pointer loop. */
+  int ptr_backward;    /* 1 for `*--p` backward pointer stride in countdown loop. */
+  unsigned ptr_slot;   /* Pointer IV AirVar slot in countdown loop. */
+  unsigned loop_exit;  /* Post-loop exit block (taken when countdown hits 0). */
   int signed_header;   /* Header predicate is signed (< or >=). */
   int iv_narrow_sign;  /* 0 = 64-bit, 1 = 32-bit signed wrap, 2 = 32-bit unsigned. */
   unsigned limit_id;   /* Cloneable header limit expression. */
   int limit_is_const;  /* 1 when exclusive limit is const_trip (e.g., i <= C -> C+1). */
+  int limit_inclusive; /* 1 when runtime limit is inclusive (trip = limit + 1). */
+  int has_start;       /* 1 when IV starts at runtime `start_id` (not constant 0). */
+  unsigned start_id;   /* Cloneable initial IV value when has_start == 1. */
   int has_const_trip;
   uint64_t const_trip;
-  uint64_t members;    /* Bitmask of all blocks in the loop. */
+  unsigned members[AIR_VP_MAX_LOOP_BLKS];
+  unsigned nmembers;
 
   /* Accesses & alias-proved runtime checks */
   AirVpAccess accesses[AIR_VP_MAX_ACCESSES];
@@ -220,6 +237,7 @@ typedef struct {
   unsigned aa_elided;  /* Count of overlap checks proved disjoint by AirAA. */
   unsigned max_width;  /* Max element width across all accesses/recipes. */
   unsigned min_width;  /* Min element width across all accesses/recipes. */
+  unsigned unroll_lanes; /* 1 = unit-stride; 2 or 4 = hand-unrolled contiguous lanes per iter. */
 
   /* Broadcasts, scratch temps, reductions, recipes */
   AirVpBcast bcasts[AIR_VP_MAX_BCASTS];
@@ -253,7 +271,197 @@ typedef struct {
   uint64_t scalar_cost;
   uint64_t vec_cost;
   int append_mode;       /* 1 = append new blocks at end (preserves call/switch tables) */
+  int append_trampoline; /* 1 = append mode with JNZ fallthrough pre->head via trampoline */
 } AirVpPlan;
+
+static int air_vp_in_loop(const AirVpPlan *p, unsigned blk) {
+  for (unsigned i = 0; i < p->nmembers; ++i)
+    if (p->members[i] == blk) return 1;
+  return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Arbitrary-nb CFG & natural-loop discovery (no 64-block bitmask limit)
+ * ------------------------------------------------------------------------- */
+typedef struct {
+  unsigned nb;
+  unsigned *pred_off;
+  unsigned *pred_src;
+  uint8_t *vis;
+  unsigned *queue;
+} AirVpCfg;
+
+static void air_vp_cfg_dispose(AirVpCfg *c) {
+  free(c->pred_off);
+  free(c->pred_src);
+  free(c->vis);
+  free(c->queue);
+  *c = (AirVpCfg){0};
+}
+
+static int air_vp_cfg_build(const AirFunction *f, AirVpCfg *c) {
+  *c = (AirVpCfg){0};
+  if (!f->nb || f->nb > AIR_VP_MAX_BLOCKS) return 0;
+  unsigned nb = f->nb;
+  c->nb = nb;
+  c->pred_off = (unsigned *)calloc((size_t)nb + 1u, sizeof(unsigned));
+  c->vis = (uint8_t *)malloc(nb);
+  c->queue = (unsigned *)malloc((size_t)nb * sizeof(unsigned));
+  if (!c->pred_off || !c->vis || !c->queue) { air_vp_cfg_dispose(c); return 0; }
+  for (unsigned k = 0; k < nb; ++k) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_NEXT) {
+      if (k + 1 < nb) c->pred_off[k + 1]++;
+    } else if (b->exit == AIR_JMP) {
+      if (b->target < nb) c->pred_off[b->target]++;
+    } else if (b->exit == AIR_JNZ) {
+      if (b->target < nb) c->pred_off[b->target]++;
+      if (k + 1 < nb && k + 1 != b->target) c->pred_off[k + 1]++;
+    } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      if (sw->default_block < nb) c->pred_off[sw->default_block]++;
+      for (unsigned j = 0; j < sw->count; ++j) {
+        unsigned dst = f->switch_cases[sw->start + j].block;
+        if (dst < nb) c->pred_off[dst]++;
+      }
+    }
+  }
+  unsigned total = 0;
+  for (unsigned k = 0; k < nb; ++k) {
+    unsigned d = c->pred_off[k];
+    c->pred_off[k] = total;
+    total += d;
+  }
+  c->pred_off[nb] = total;
+  c->pred_src = (unsigned *)malloc((total ? total : 1u) * sizeof(unsigned));
+  unsigned *cur = (unsigned *)malloc((size_t)nb * sizeof(unsigned));
+  if (!c->pred_src || !cur) { free(cur); air_vp_cfg_dispose(c); return 0; }
+  memcpy(cur, c->pred_off, (size_t)nb * sizeof(unsigned));
+  for (unsigned k = 0; k < nb; ++k) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_NEXT) {
+      if (k + 1 < nb) c->pred_src[cur[k + 1]++] = k;
+    } else if (b->exit == AIR_JMP) {
+      if (b->target < nb) c->pred_src[cur[b->target]++] = k;
+    } else if (b->exit == AIR_JNZ) {
+      if (b->target < nb) c->pred_src[cur[b->target]++] = k;
+      if (k + 1 < nb && k + 1 != b->target) c->pred_src[cur[k + 1]++] = k;
+    } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      if (sw->default_block < nb) c->pred_src[cur[sw->default_block]++] = k;
+      for (unsigned j = 0; j < sw->count; ++j) {
+        unsigned dst = f->switch_cases[sw->start + j].block;
+        if (dst < nb) c->pred_src[cur[dst]++] = k;
+      }
+    }
+  }
+  free(cur);
+  return 1;
+}
+
+/* Collect up to `cap` unique predecessors of block `blk`. Returns total unique
+ * count (capped at cap + 1 so caller can detect overflow). */
+static unsigned air_vp_cfg_preds(const AirVpCfg *c, unsigned blk,
+                                 unsigned *out, unsigned cap) {
+  unsigned n = 0;
+  for (unsigned i = c->pred_off[blk]; i < c->pred_off[blk + 1]; ++i) {
+    unsigned p = c->pred_src[i];
+    int dup = 0;
+    for (unsigned j = 0; j < n && j < cap; ++j)
+      if (out[j] == p) { dup = 1; break; }
+    if (dup) continue;
+    if (n < cap) out[n] = p;
+    n++;
+    if (n > cap) return n;
+  }
+  return n;
+}
+
+static int air_vp_cfg_pred_is1(const AirVpCfg *c, unsigned blk, unsigned a) {
+  unsigned ps[2];
+  return air_vp_cfg_preds(c, blk, ps, 2) == 1 && ps[0] == a;
+}
+
+static int air_vp_cfg_pred_is2(const AirVpCfg *c, unsigned blk,
+                               unsigned a, unsigned b) {
+  unsigned ps[3];
+  if (a == b) return air_vp_cfg_pred_is1(c, blk, a);
+  return air_vp_cfg_preds(c, blk, ps, 3) == 2 &&
+         ((ps[0] == a && ps[1] == b) || (ps[0] == b && ps[1] == a));
+}
+
+/* Exact dominance check: does `dom` dominate `node` from block 0? */
+static int air_vp_cfg_dominates(const AirVpCfg *c, const AirFunction *f,
+                                unsigned dom, unsigned node) {
+  if (dom == 0 || dom == node) return 1;
+  if (node == 0) return 0;
+  memset(c->vis, 0, c->nb);
+  c->vis[dom] = 1; /* block off `dom` */
+  unsigned qh = 0, qt = 0;
+  c->vis[0] = 1;
+  c->queue[qt++] = 0;
+  while (qh < qt) {
+    unsigned u = c->queue[qh++];
+    const AirBlock *b = &f->block[u];
+    if (b->exit == AIR_NEXT) {
+      unsigned v = u + 1;
+      if (v == node) return 0;
+      if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
+    } else if (b->exit == AIR_JMP) {
+      unsigned v = b->target;
+      if (v == node) return 0;
+      if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
+    } else if (b->exit == AIR_JNZ) {
+      unsigned vs[2] = {b->target, u + 1};
+      for (unsigned j = 0; j < 2; ++j) {
+        unsigned v = vs[j];
+        if (v == node) return 0;
+        if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
+      }
+    } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      unsigned v = sw->default_block;
+      if (v == node) return 0;
+      if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
+      for (unsigned j = 0; j < sw->count; ++j) {
+        v = f->switch_cases[sw->start + j].block;
+        if (v == node) return 0;
+        if (v < c->nb && !c->vis[v]) { c->vis[v] = 1; c->queue[qt++] = v; }
+      }
+    }
+  }
+  return 1;
+}
+
+/* Compute natural loop members for backedge `latch -> head`. Returns 0 if
+ * loop exceeds AIR_VP_MAX_LOOP_BLKS or `head` does not dominate `latch`. */
+static int air_vp_cfg_natural_loop(const AirVpCfg *c, const AirFunction *f,
+                                   unsigned head, unsigned latch,
+                                   unsigned *members, unsigned *nmembers_out) {
+  if (!air_vp_cfg_dominates(c, f, head, latch)) return 0;
+  unsigned n = 0;
+  members[n++] = head;
+  if (latch != head) members[n++] = latch;
+  unsigned q[AIR_VP_MAX_LOOP_BLKS];
+  unsigned qh = 0, qt = 0;
+  if (latch != head) q[qt++] = latch;
+  while (qh < qt) {
+    unsigned u = q[qh++];
+    for (unsigned i = c->pred_off[u]; i < c->pred_off[u + 1]; ++i) {
+      unsigned pr = c->pred_src[i];
+      int seen = 0;
+      for (unsigned j = 0; j < n; ++j)
+        if (members[j] == pr) { seen = 1; break; }
+      if (seen) continue;
+      if (pr == 0 && head != 0) return 0;
+      if (n >= AIR_VP_MAX_LOOP_BLKS) return 0;
+      members[n++] = pr;
+      q[qt++] = pr;
+    }
+  }
+  *nmembers_out = n;
+  return 1;
+}
 
 /* ---------------------------------------------------------------------------
  * Basic IR value inspection & cloning helpers
@@ -349,81 +557,166 @@ static unsigned air_cv_block_of(const AirFunction *f, unsigned id) {
   return UINT_MAX;
 }
 
-static int air_vp_slot_written_in_loop(const AirFunction *f, uint64_t members,
+static int air_vp_slot_written_in_loop(const AirFunction *f, const AirVpPlan *p,
                                        unsigned slot) {
-  for (uint64_t m = members; m;) {
-    unsigned k = air_cfg_take(&m);
-    const AirBlock *b = &f->block[k];
+  for (unsigned mi = 0; mi < p->nmembers; ++mi) {
+    const AirBlock *b = &f->block[p->members[mi]];
     for (unsigned i = b->start; i < b->end; ++i)
       if (f->v[i].op == AIR_VSET && f->v[i].imm == slot) return 1;
   }
   return 0;
 }
 
+/* True iff frame range [off, off+width) never has its address taken/escaped
+ * anywhere in `f` AND is never written inside `p->members`. */
+static int air_vp_frame_slot_invariant(const AirFunction *f, const AirVpPlan *p,
+                                       int64_t off, unsigned width) {
+  AirFrameRange r = {off, width, 1};
+  for (unsigned k = 0; k < f->nb; ++k) {
+    const AirBlock *b = &f->block[k];
+    int in_loop = air_vp_in_loop(p, k);
+    for (unsigned i = b->start; i < b->end; ++i) {
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_FRAME_ADDR || v->op == AIR_COPY || v->op == AIR_NOP)
+        continue;
+      if (v->op == AIR_LOAD || v->op == AIR_STORE) {
+        int64_t fo;
+        if (air_aa_frame_offset(f, v->a, &fo)) {
+          AirFrameRange o = {fo, (unsigned)v->aux & 15u, 1};
+          if (air_aa_ranges_overlap(r, o) && v->op == AIR_STORE && in_loop)
+            return 0;
+        }
+        if (v->op == AIR_STORE && air_aa_frame_offset(f, v->b, &fo) &&
+            air_aa_ranges_overlap(r, (AirFrameRange){fo, 1, 1}))
+          return 0;
+        continue;
+      }
+      if ((v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM) &&
+          ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) == AIR_LANE_SPLAT)
+        continue;
+      if (v->op == AIR_CALL) {
+        const AirCall *c = &f->calls[v->aux];
+        int64_t fo;
+        if ((!c->is_short && air_aa_frame_offset(f, v->a, &fo) &&
+             air_aa_ranges_overlap(r, (AirFrameRange){fo, 1, 1})) ||
+            (c->has_vargc_val && air_aa_frame_offset(f, c->vargc_val, &fo) &&
+             air_aa_ranges_overlap(r, (AirFrameRange){fo, 1, 1})))
+          return 0;
+        for (unsigned j = 0; j < c->nargs; ++j)
+          if (air_aa_frame_offset(f, f->call_args[c->arg_start + j].val, &fo) &&
+              air_aa_ranges_overlap(r, (AirFrameRange){fo, 1, 1}))
+            return 0;
+        continue;
+      }
+      int ar = air_arity(v->op);
+      int64_t fo;
+      if ((ar >= 1 && air_aa_frame_offset(f, v->a, &fo) &&
+           air_aa_ranges_overlap(r, (AirFrameRange){fo, 1, 1})) ||
+          (ar >= 2 && air_aa_frame_offset(f, v->b, &fo) &&
+           air_aa_ranges_overlap(r, (AirFrameRange){fo, 1, 1})) ||
+          (ar == 3 && air_aa_frame_offset(f, v->c, &fo) &&
+           air_aa_ranges_overlap(r, (AirFrameRange){fo, 1, 1})))
+        return 0;
+    }
+    if (air_exit_has_value(b->exit)) {
+      int64_t fo;
+      if (air_aa_frame_offset(f, b->result, &fo) &&
+          air_aa_ranges_overlap(r, (AirFrameRange){fo, 1, 1}))
+        return 0;
+    }
+  }
+  return 1;
+}
+
 /* Values that can be re-emitted in the guard/init/vector blocks without
  * moving their definition. Supports pure roots, loop-invariant VGET slots,
- * extension/copy wrappers, and constant-offset pointer arithmetic (struct
- * array fields like s->hashTable). */
-static int air_vp_cloneable(const AirFunction *f, unsigned id,
-                            const AirVpPlan *p, unsigned depth) {
+ * extension/copy wrappers, float scalars, loop-invariant private frame loads,
+ * and pure loop-invariant arithmetic. */
+static int air_vp_cloneable_iv(const AirFunction *f, unsigned id,
+                               const AirVpPlan *p, int allow_iv, unsigned depth) {
   if (depth > 8 || id >= f->nv) return 0;
-  uint64_t cv;
-  if (air_vp_eval_const_rec(f, id, &cv, 0)) return air_int_width(f->v[id].type) == 64;
   const AirValue *v = &f->v[id];
+  if (v->op == AIR_LOAD) {
+    if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v) || !p->nmembers)
+      return 0;
+    unsigned lw = (unsigned)v->aux & 15u;
+    int64_t fo;
+    if ((lw == 1 || lw == 2 || lw == 4 || lw == 8) &&
+        air_aa_frame_offset(f, v->a, &fo) &&
+        air_vp_frame_slot_invariant(f, p, fo, lw))
+      return 1;
+    return 0;
+  }
+  if (v->type == AIR_F32 || v->type == AIR_F64) {
+    switch (v->op) {
+    case AIR_IMM: case AIR_ARG:
+      return 1;
+    case AIR_VGET:
+      if (p->nmembers && air_vp_slot_written_in_loop(f, p, (unsigned)v->imm))
+        return 0;
+      return 1;
+    case AIR_COPY: case AIR_FCONVERT: case AIR_FNEG:
+      return air_vp_cloneable_iv(f, v->a, p, allow_iv, depth + 1);
+    default:
+      return 0;
+    }
+  }
+  uint64_t cv;
+  if (air_vp_eval_const_rec(f, id, &cv, 0)) return air_int_width(v->type) == 64;
   switch (v->op) {
   case AIR_FRAME_ADDR: case AIR_ARG: case AIR_IMM:
   case AIR_DATA_ADDR: case AIR_SHORT_ADDR: case AIR_PIN_GET: case AIR_PIN_ADDR:
     return air_int_width(v->type) == 64;
   case AIR_VGET:
     if (air_int_width(v->type) != 64) return 0;
-    if (v->imm == p->index) return 0;
-    if (p->members && air_vp_slot_written_in_loop(f, p->members, (unsigned)v->imm))
+    if (v->imm == p->index) return allow_iv;
+    if (p->nmembers && air_vp_slot_written_in_loop(f, p, (unsigned)v->imm))
       return 0;
     return 1;
   case AIR_SEXT: case AIR_ZEXT: case AIR_COPY:
-    return air_vp_cloneable(f, v->a, p, depth + 1);
-  case AIR_ADD:
+    return air_vp_cloneable_iv(f, v->a, p, allow_iv, depth + 1);
+  case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_SHL:
     if (air_int_width(v->type) != 64) return 0;
-    if (f->v[v->b].op == AIR_IMM && air_int_width(f->v[v->b].type) == 64)
-      return air_vp_cloneable(f, v->a, p, depth + 1);
-    if (f->v[v->a].op == AIR_IMM && air_int_width(f->v[v->a].type) == 64)
-      return air_vp_cloneable(f, v->b, p, depth + 1);
-    return 0;
-  case AIR_SUB:
-    if (air_int_width(v->type) != 64) return 0;
-    if (f->v[v->b].op == AIR_IMM && air_int_width(f->v[v->b].type) == 64)
-      return air_vp_cloneable(f, v->a, p, depth + 1);
-    return 0;
+    return air_vp_cloneable_iv(f, v->a, p, allow_iv, depth + 1) &&
+           air_vp_cloneable_iv(f, v->b, p, allow_iv, depth + 1);
   default:
     return 0;
   }
 }
 
-static unsigned air_vp_clone(AirFunction *w, const AirFunction *f, unsigned id,
-                             const AirVpPlan *p, unsigned depth) {
+static int air_vp_cloneable(const AirFunction *f, unsigned id,
+                            const AirVpPlan *p, unsigned depth) {
+  return air_vp_cloneable_iv(f, id, p, 0, depth);
+}
+
+static unsigned air_vp_clone_iv(AirFunction *w, const AirFunction *f, unsigned id,
+                                const AirVpPlan *p, unsigned iv_val, unsigned depth) {
   if (depth > 8 || id >= f->nv) return UINT_MAX;
-  uint64_t cv;
-  if (f->v[id].op != AIR_IMM && air_vp_eval_const_rec(f, id, &cv, 0))
-    return air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = cv});
   const AirValue *v = &f->v[id];
+  if (v->type != AIR_F32 && v->type != AIR_F64) {
+    uint64_t cv;
+    if (v->op != AIR_IMM && air_vp_eval_const_rec(f, id, &cv, 0))
+      return air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = cv});
+  }
   switch (v->op) {
   case AIR_FRAME_ADDR: case AIR_ARG: case AIR_IMM:
   case AIR_DATA_ADDR: case AIR_SHORT_ADDR: case AIR_PIN_GET: case AIR_PIN_ADDR:
     return air_vec_emit(w, *v);
   case AIR_VGET:
-    if (v->imm == p->index) return UINT_MAX;
+    if (v->type != AIR_F32 && v->type != AIR_F64 && v->imm == p->index)
+      return iv_val;
     return air_vec_emit(w, *v);
-  case AIR_SEXT: case AIR_ZEXT: case AIR_COPY: {
-    unsigned a = air_vp_clone(w, f, v->a, p, depth + 1);
+  case AIR_SEXT: case AIR_ZEXT: case AIR_COPY:
+  case AIR_FCONVERT: case AIR_FNEG: case AIR_LOAD: {
+    unsigned a = air_vp_clone_iv(w, f, v->a, p, iv_val, depth + 1);
     if (a == UINT_MAX) return UINT_MAX;
     AirValue out = *v;
     out.a = a;
     return air_vec_emit(w, out);
   }
-  case AIR_ADD:
-  case AIR_SUB: {
-    unsigned a = air_vp_clone(w, f, v->a, p, depth + 1);
-    unsigned b = air_vp_clone(w, f, v->b, p, depth + 1);
+  case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_SHL: {
+    unsigned a = air_vp_clone_iv(w, f, v->a, p, iv_val, depth + 1);
+    unsigned b = air_vp_clone_iv(w, f, v->b, p, iv_val, depth + 1);
     if (a == UINT_MAX || b == UINT_MAX) return UINT_MAX;
     AirValue out = *v;
     out.a = a; out.b = b;
@@ -432,6 +725,11 @@ static unsigned air_vp_clone(AirFunction *w, const AirFunction *f, unsigned id,
   default:
     return UINT_MAX;
   }
+}
+
+static unsigned air_vp_clone(AirFunction *w, const AirFunction *f, unsigned id,
+                             const AirVpPlan *p, unsigned depth) {
+  return air_vp_clone_iv(w, f, id, p, UINT_MAX, depth);
 }
 
 /* Decompose a cloneable address into (canonical root id, constant byte offset). */
@@ -456,6 +754,32 @@ static void air_vp_root_and_off(const AirFunction *f, unsigned id,
   *off_out = off;
 }
 
+static int air_vp_same_expr(const AirFunction *f, unsigned a, unsigned b,
+                            unsigned depth) {
+  if (a == b) return 1;
+  if (depth > 6) return 0;
+  const AirValue *x = &f->v[a], *y = &f->v[b];
+  if (x->op != y->op || x->type != y->type) return 0;
+  switch (x->op) {
+  case AIR_ARG: case AIR_VGET: case AIR_FRAME_ADDR:
+  case AIR_DATA_ADDR: case AIR_SHORT_ADDR: case AIR_IMM:
+    return x->imm == y->imm && x->aux == y->aux;
+  case AIR_COPY: case AIR_SEXT: case AIR_ZEXT: case AIR_FCONVERT: case AIR_FNEG:
+  case AIR_LOAD:
+    return x->aux == y->aux && air_vp_same_expr(f, x->a, y->a, depth + 1);
+  case AIR_ADD: case AIR_MUL:
+    return (air_vp_same_expr(f, x->a, y->a, depth + 1) &&
+            air_vp_same_expr(f, x->b, y->b, depth + 1)) ||
+           (air_vp_same_expr(f, x->a, y->b, depth + 1) &&
+            air_vp_same_expr(f, x->b, y->a, depth + 1));
+  case AIR_SUB: case AIR_SHL:
+    return air_vp_same_expr(f, x->a, y->a, depth + 1) &&
+           air_vp_same_expr(f, x->b, y->b, depth + 1);
+  default:
+    return 0;
+  }
+}
+
 static int air_vp_same_root(const AirFunction *f, unsigned a, unsigned b) {
   if (a == b) return 1;
   unsigned ra, rb;
@@ -463,16 +787,7 @@ static int air_vp_same_root(const AirFunction *f, unsigned a, unsigned b) {
   air_vp_root_and_off(f, a, &ra, &oa);
   air_vp_root_and_off(f, b, &rb, &ob);
   if (oa != ob) return 0;
-  if (ra == rb) return 1;
-  const AirValue *x = &f->v[ra], *y = &f->v[rb];
-  if (x->op != y->op) return 0;
-  switch (x->op) {
-  case AIR_ARG: case AIR_VGET: case AIR_FRAME_ADDR:
-  case AIR_DATA_ADDR: case AIR_SHORT_ADDR:
-    return x->imm == y->imm;
-  default:
-    return 0;
-  }
+  return air_vp_same_expr(f, ra, rb, 0);
 }
 
 static int air_vp_scaled_index(const AirFunction *f, unsigned id, unsigned index,
@@ -538,11 +853,108 @@ static int air_cv_relation(const AirFunction *f, unsigned result,
   return 1;
 }
 
-/* Describe an array base for air_aa_access_disjoint(). Frame bases use the
- * full logical frame extent so a disjoint answer cannot be narrower than the
- * loop's actual span. Carries the load/store type_tag from v->imm. */
+/* Check if a value `id` is a non-escaping stack frame base (either direct
+ * AIR_FRAME_ADDR or a single-def VGET of an AIR_FRAME_ADDR) and return its
+ * frame offset. Used to give air_aa_access_disjoint() exact stack ranges. */
+static int air_vp_base_frame_off(const AirFunction *f, unsigned base_id,
+                                 int64_t *off_out, int *non_escaping_out) {
+  int64_t fo = 0;
+  unsigned slot = UINT_MAX;
+  unsigned def_vset = UINT_MAX;
+  if (air_aa_frame_offset(f, base_id, &fo)) {
+    /* Direct frame address in current block. */
+  } else {
+    unsigned core = air_cv_core(f, base_id);
+    if (f->v[core].op != AIR_VGET) return 0;
+    slot = (unsigned)f->v[core].imm;
+    for (unsigned i = 0; i < f->nv; ++i) {
+      if (f->v[i].op == AIR_VSET && f->v[i].imm == slot) {
+        if (def_vset != UINT_MAX) return 0;
+        def_vset = i;
+      }
+    }
+    if (def_vset == UINT_MAX || !air_aa_frame_offset(f, f->v[def_vset].a, &fo))
+      return 0;
+  }
+  *off_out = fo;
+  if (!non_escaping_out) return 1;
+
+  /* Verify no address derived from `fo` (or `slot`) escapes to memory/calls. */
+  uint8_t *der = (uint8_t *)calloc(f->nv, 1);
+  if (!der) { *non_escaping_out = 0; return 1; }
+  int escaped = 0;
+  for (unsigned i = 0; i < f->nv && !escaped; ++i) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_FRAME_ADDR && (int64_t)v->imm == fo) { der[i] = 1; continue; }
+    if (slot != UINT_MAX && v->op == AIR_VGET && v->imm == slot) { der[i] = 1; continue; }
+    if (v->op == AIR_CALL) {
+      const AirCall *c = &f->calls[v->aux];
+      if ((!c->is_short && v->a < f->nv && der[v->a]) ||
+          (c->has_vargc_val && c->vargc_val < f->nv && der[c->vargc_val]))
+        escaped = 1;
+      for (unsigned j = 0; j < c->nargs && !escaped; ++j)
+        if (f->call_args[c->arg_start + j].val < f->nv &&
+            der[f->call_args[c->arg_start + j].val])
+          escaped = 1;
+      continue;
+    }
+    int ar = air_arity(v->op);
+    int da = ar >= 1 && v->a < f->nv && der[v->a];
+    int db = ar >= 2 && v->b < f->nv && der[v->b];
+    int dc = ar == 3 && v->c < f->nv && der[v->c];
+    if (!da && !db && !dc) continue;
+    if (v->op == AIR_ICMP) continue;
+    if (v->op == AIR_VSET && i == def_vset && da) continue;
+    AirAaUse u = air_aa_derive_use(v, da, db, dc);
+    if (u == AIR_AA_USE_DERIVED) der[i] = 1;
+    else if (u == AIR_AA_USE_ESCAPE) escaped = 1;
+  }
+  for (unsigned k = 0; k < f->nb && !escaped; ++k)
+    if (air_exit_has_value(f->block[k].exit) && f->block[k].result < f->nv &&
+        der[f->block[k].result])
+      escaped = 1;
+  free(der);
+  *non_escaping_out = !escaped;
+  return 1;
+}
+
+/* True iff `id` is provably derived solely from caller/global roots
+ * (AIR_ARG, AIR_DATA_ADDR, AIR_SHORT_ADDR) and never from AIR_FRAME_ADDR. */
+static int air_vp_base_is_non_frame(const AirFunction *f, unsigned id, unsigned depth) {
+  if (depth > 8 || id >= f->nv) return 0;
+  const AirValue *v = &f->v[id];
+  switch (v->op) {
+  case AIR_ARG: case AIR_DATA_ADDR: case AIR_SHORT_ADDR:
+    return 1;
+  case AIR_COPY: case AIR_SEXT: case AIR_ZEXT:
+    return air_vp_base_is_non_frame(f, v->a, depth + 1);
+  case AIR_ADD: case AIR_SUB:
+    return air_vp_base_is_non_frame(f, v->a, depth + 1) ||
+           (v->op == AIR_ADD && air_vp_base_is_non_frame(f, v->b, depth + 1));
+  case AIR_VGET: {
+    unsigned slot = (unsigned)v->imm;
+    unsigned found = 0;
+    for (unsigned i = 0; i < f->nv; ++i) {
+      if (f->v[i].op == AIR_VSET && f->v[i].imm == slot) {
+        found++;
+        if (found > 8 || !air_vp_base_is_non_frame(f, f->v[i].a, depth + 1))
+          return 0;
+      }
+    }
+    return found > 0;
+  }
+  default:
+    return 0;
+  }
+}
+
+/* Describe an array base for air_aa_access_disjoint(). Frame bases use exact
+ * span when const_trip is known (else full frame extent) so disjoint stack
+ * arrays like `float a[4], b[4]` prove disjoint statically. */
 static AirAaAccess air_vp_aa_access(const AirAaFacts *facts, const AirFunction *f,
-                                    unsigned base_id, unsigned mem_id, int store) {
+                                    const AirVpPlan *p, unsigned base_id,
+                                    unsigned elem_width, unsigned mem_id, int store,
+                                    int *frame_clean_out, int *non_frame_out) {
   uint32_t tag = (mem_id < f->nv) ? (uint32_t)f->v[mem_id].imm : 0u;
   AirAaAccess acc = {
     .frame = air_aa_unknown(),
@@ -551,11 +963,19 @@ static AirAaAccess air_vp_aa_access(const AirAaFacts *facts, const AirFunction *
     .type_tag = tag
   };
   int64_t off;
-  if (air_aa_frame_offset(f, base_id, &off)) {
+  int fclean = 0;
+  if (air_vp_base_frame_off(f, base_id, &off, &fclean)) {
+    unsigned ul = p && p->unroll_lanes ? p->unroll_lanes : 1u;
     unsigned width = f->frame_size > 0 ? (unsigned)f->frame_size : 16u;
+    if (p && p->has_const_trip && p->const_trip > 0 &&
+        p->const_trip <= 1024u && elem_width * ul <= 64u) {
+      width = (unsigned)(p->const_trip * elem_width * ul);
+    }
     acc.frame = (AirFrameRange){off, width, 1};
     acc.width = width;
   }
+  if (frame_clean_out) *frame_clean_out = fclean;
+  if (non_frame_out) *non_frame_out = acc.frame.known ? 0 : air_vp_base_is_non_frame(f, base_id, 0);
   acc.root = air_aa_facts_root(facts, base_id);
   acc.exact = air_aa_facts_exact(facts, base_id);
   acc.offset = air_aa_facts_offset(facts, base_id);
@@ -587,22 +1007,25 @@ static unsigned air_vp_add_access(AirVpPlan *p, const AirFunction *f,
   a->is_store = is_store;
   a->cond_only = cond_only;
   a->type_tag = (mem_id < f->nv) ? (uint32_t)f->v[mem_id].imm : 0u;
-  a->aa = have_aa ? air_vp_aa_access(facts, f, base_id, mem_id, is_store)
+  int fclean = 0, nframe = 0;
+  a->aa = have_aa ? air_vp_aa_access(facts, f, p, base_id, width, mem_id, is_store, &fclean, &nframe)
                   : (AirAaAccess){.frame = air_aa_unknown(), .width = 1,
                                   .is_store = is_store, .type_tag = a->type_tag};
+  a->frame_clean = fclean;
+  a->non_frame = nframe;
   if (width > p->max_width) p->max_width = width;
   if (!p->min_width || width < p->min_width) p->min_width = width;
   return idx;
 }
 
-static unsigned air_vp_add_bcast(AirVpPlan *p, const AirFunction *f,
-                                 unsigned val_id, uint64_t imm_val,
-                                 unsigned width, int is_shift_count,
-                                 int xor_signbit) {
+static unsigned air_vp_add_bcast_ex(AirVpPlan *p, const AirFunction *f,
+                                    unsigned val_id, uint64_t imm_val,
+                                    unsigned width, int is_shift_count,
+                                    int xor_signbit, int is_float) {
   for (unsigned i = 0; i < p->nbcasts; ++i) {
     const AirVpBcast *b = &p->bcasts[i];
     if (b->width != width || b->is_shift_count != is_shift_count ||
-        b->xor_signbit != xor_signbit) continue;
+        b->xor_signbit != xor_signbit || b->is_float != is_float) continue;
     if (val_id == UINT_MAX && b->val_id == UINT_MAX && b->imm_val == imm_val)
       return i;
     if (val_id != UINT_MAX && b->val_id != UINT_MAX &&
@@ -613,10 +1036,19 @@ static unsigned air_vp_add_bcast(AirVpPlan *p, const AirFunction *f,
   unsigned idx = p->nbcasts++;
   p->bcasts[idx] = (AirVpBcast){
     .val_id = val_id, .imm_val = imm_val, .width = width,
-    .is_shift_count = is_shift_count, .xor_signbit = xor_signbit
+    .is_shift_count = is_shift_count, .xor_signbit = xor_signbit,
+    .is_float = is_float
   };
   p->needs_scratch = 1;
   return idx;
+}
+
+static unsigned air_vp_add_bcast(AirVpPlan *p, const AirFunction *f,
+                                 unsigned val_id, uint64_t imm_val,
+                                 unsigned width, int is_shift_count,
+                                 int xor_signbit) {
+  return air_vp_add_bcast_ex(p, f, val_id, imm_val, width, is_shift_count,
+                             xor_signbit, 0);
 }
 
 static unsigned air_vp_alloc_temp(AirVpPlan *p) {
@@ -656,6 +1088,7 @@ static int air_vp_block_ops_ok(const AirFunction *f, unsigned k,
     case AIR_ARG: case AIR_DATA_ADDR: case AIR_SHORT_ADDR:
     case AIR_ADD: case AIR_MUL: case AIR_SHL: case AIR_SHR: case AIR_SAR:
     case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SUB:
+    case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV: case AIR_FNEG:
     case AIR_COPY: case AIR_ICMP: case AIR_SELECT: case AIR_ZERO:
     case AIR_ZEXT: case AIR_SEXT:
       break;
@@ -687,10 +1120,32 @@ static int air_vp_slot_used_outside_block(const AirFunction *f, unsigned blk,
 }
 
 /* ---------------------------------------------------------------------------
- * Phase 1: Loop Discovery & CFG Classification
+ * Phase 1: Loop Discovery & CFG Classification (arbitrary f->nb)
  * ------------------------------------------------------------------------- */
-static int air_vp_match_cfg(const AirFunction *f, const AirCfg *cfg,
-                            const uint64_t *pred, unsigned head, AirVpPlan *p) {
+static int air_vp_members_match(const unsigned *members, unsigned nmembers,
+                                const unsigned *expected, unsigned nexp) {
+  /* Deduplicate `expected` and verify exact set equality with `members`. */
+  unsigned uniq[AIR_VP_MAX_LOOP_BLKS];
+  unsigned nu = 0;
+  for (unsigned i = 0; i < nexp; ++i) {
+    if (expected[i] == UINT_MAX) continue;
+    int seen = 0;
+    for (unsigned j = 0; j < nu; ++j)
+      if (uniq[j] == expected[i]) { seen = 1; break; }
+    if (!seen) uniq[nu++] = expected[i];
+  }
+  if (nu != nmembers) return 0;
+  for (unsigned i = 0; i < nu; ++i) {
+    int found = 0;
+    for (unsigned j = 0; j < nmembers; ++j)
+      if (members[j] == uniq[i]) { found = 1; break; }
+    if (!found) return 0;
+  }
+  return 1;
+}
+
+static int air_vp_match_cfg(const AirFunction *f, const AirVpCfg *cfg,
+                            unsigned head, AirVpPlan *p) {
   const AirBlock *h = &f->block[head];
   if (h->exit != AIR_JNZ || h->target == head + 1 || h->end - h->start > 24)
     return 0;
@@ -710,22 +1165,37 @@ static int air_vp_match_cfg(const AirFunction *f, const AirCfg *cfg,
   default: return 0;
   }
   if (invert) body = body == h->target ? head + 1 : h->target;
-  if (!body || body == head || pred[body] != air_cfg_bit(head)) return 0;
-  uint64_t members = cfg->members[head];
-  if (!members) members = air_cfg_bit(head) | air_cfg_bit(body);
-  if (!(members & air_cfg_bit(body))) return 0;
+  if (!body || body == head || !air_vp_cfg_pred_is1(cfg, body, head)) return 0;
 
-  /* Locate the unique backedge latch block. */
-  unsigned latch = UINT_MAX;
-  for (uint64_t rest = members & ~air_cfg_bit(head); rest;) {
-    unsigned k = air_cfg_take(&rest);
-    const AirBlock *q = &f->block[k];
-    if (q->exit == AIR_JMP && q->target == head) {
+  /* `head` must have exactly two unique predecessors: unique dominating `pre`
+   * and unique backedge `latch` dominated by `head`. */
+  unsigned hpreds[3];
+  if (air_vp_cfg_preds(cfg, head, hpreds, 3) != 2) return 0;
+  unsigned latch = UINT_MAX, pre = UINT_MAX;
+  for (unsigned i = 0; i < 2; ++i) {
+    unsigned pr = hpreds[i];
+    if (f->block[pr].exit == AIR_JMP && f->block[pr].target == head &&
+        air_vp_cfg_dominates(cfg, f, head, pr)) {
       if (latch != UINT_MAX) return 0;
-      latch = k;
+      latch = pr;
+    } else {
+      pre = pr;
     }
   }
-  if (latch == UINT_MAX) return 0;
+  if (latch == UINT_MAX || pre == UINT_MAX || pre == head ||
+      !air_vp_cfg_dominates(cfg, f, pre, head))
+    return 0;
+
+  unsigned members[AIR_VP_MAX_LOOP_BLKS];
+  unsigned nmembers = 0;
+  if (!air_vp_cfg_natural_loop(cfg, f, head, latch, members, &nmembers))
+    return 0;
+  {
+    int body_in = 0;
+    for (unsigned i = 0; i < nmembers; ++i)
+      if (members[i] == body) { body_in = 1; break; }
+    if (!body_in) return 0;
+  }
 
   /* Classify the loop interior:
    *   - Canonical: {head, body} (latch == body)
@@ -735,34 +1205,42 @@ static int air_vp_match_cfg(const AirFunction *f, const AirCfg *cfg,
   unsigned then_blk = UINT_MAX, else_blk = UINT_MAX, merge_blk = UINT_MAX;
   int has_if_conv = 0, cond_invert = 0, is_search_cfg = 0;
   const AirBlock *b = &f->block[body];
-  if (members == (air_cfg_bit(head) | air_cfg_bit(body) | air_cfg_bit(latch))) {
+  unsigned exp3[3] = {head, body, latch};
+  if (air_vp_members_match(members, nmembers, exp3, 3)) {
     if (latch == body) {
       if (b->exit != AIR_JMP || b->target != head) return 0;
     } else {
       int to_latch = (b->exit == AIR_JMP && b->target == latch) ||
                      (b->exit == AIR_NEXT && body + 1 == latch) ||
                      (b->exit == AIR_JNZ && (b->target == latch || body + 1 == latch));
-      if (!to_latch || pred[latch] != air_cfg_bit(body)) return 0;
+      if (!to_latch || !air_vp_cfg_pred_is1(cfg, latch, body)) return 0;
       is_search_cfg = b->exit == AIR_JNZ;
     }
   } else if (b->exit == AIR_JNZ && b->target != body + 1 && latch != body) {
     unsigned t_edge = b->target, fl_edge = body + 1;
-    if (!(members & air_cfg_bit(t_edge)) || !(members & air_cfg_bit(fl_edge))) return 0;
+    int t_in = 0, fl_in = 0;
+    for (unsigned i = 0; i < nmembers; ++i) {
+      if (members[i] == t_edge) t_in = 1;
+      if (members[i] == fl_edge) fl_in = 1;
+    }
+    if (!t_in || !fl_in) return 0;
     /* Peel optional empty forwarder trampoline blocks (emitted by the C23
      * frontend when a JNZ fallthrough is not physically adjacent to its target). */
     unsigned t = t_edge, fl = fl_edge;
     unsigned t_tramp = UINT_MAX, fl_tramp = UINT_MAX;
     unsigned dst_tmp;
-    if (pred[t_edge] == air_cfg_bit(body) && air_vp_is_forwarder(f, t_edge, &dst_tmp) &&
-        dst_tmp != fl_edge && (members & air_cfg_bit(dst_tmp))) {
-      t_tramp = t_edge; t = dst_tmp;
+    if (air_vp_cfg_pred_is1(cfg, t_edge, body) &&
+        air_vp_is_forwarder(f, t_edge, &dst_tmp) && dst_tmp != fl_edge) {
+      for (unsigned i = 0; i < nmembers; ++i)
+        if (members[i] == dst_tmp) { t_tramp = t_edge; t = dst_tmp; break; }
     }
-    if (pred[fl_edge] == air_cfg_bit(body) && air_vp_is_forwarder(f, fl_edge, &dst_tmp) &&
-        dst_tmp != t_edge && (members & air_cfg_bit(dst_tmp))) {
-      fl_tramp = fl_edge; fl = dst_tmp;
+    if (air_vp_cfg_pred_is1(cfg, fl_edge, body) &&
+        air_vp_is_forwarder(f, fl_edge, &dst_tmp) && dst_tmp != t_edge) {
+      for (unsigned i = 0; i < nmembers; ++i)
+        if (members[i] == dst_tmp) { fl_tramp = fl_edge; fl = dst_tmp; break; }
     }
-    uint64_t t_pred_want = t_tramp != UINT_MAX ? air_cfg_bit(t_tramp) : air_cfg_bit(body);
-    uint64_t fl_pred_want = fl_tramp != UINT_MAX ? air_cfg_bit(fl_tramp) : air_cfg_bit(body);
+    unsigned t_pred_want = t_tramp != UINT_MAX ? t_tramp : body;
+    unsigned fl_pred_want = fl_tramp != UINT_MAX ? fl_tramp : body;
     unsigned t_next = UINT_MAX, f_next = UINT_MAX;
     if (f->block[t].exit == AIR_JMP) t_next = f->block[t].target;
     else if (f->block[t].exit == AIR_NEXT) t_next = t + 1;
@@ -770,45 +1248,35 @@ static int air_vp_match_cfg(const AirFunction *f, const AirCfg *cfg,
     else if (f->block[fl].exit == AIR_NEXT) f_next = fl + 1;
 
     if (t != fl && t_next != UINT_MAX && t_next == f_next &&
-        pred[t] == t_pred_want && pred[fl] == fl_pred_want &&
-        pred[t_next] == (air_cfg_bit(t) | air_cfg_bit(fl))) {
+        air_vp_cfg_pred_is1(cfg, t, t_pred_want) &&
+        air_vp_cfg_pred_is1(cfg, fl, fl_pred_want) &&
+        air_vp_cfg_pred_is2(cfg, t_next, t, fl)) {
       /* 2-sided diamond: body -> [tramp] -> {t, fl} -> merge -> [latch] */
       then_blk = t; else_blk = fl; merge_blk = t_next;
       has_if_conv = 2;
-    } else if (t_next == fl && pred[t] == t_pred_want &&
-               pred[fl] == (fl_pred_want | air_cfg_bit(t))) {
+    } else if (t_next == fl && air_vp_cfg_pred_is1(cfg, t, t_pred_want) &&
+               air_vp_cfg_pred_is2(cfg, fl, fl_pred_want, t)) {
       /* 1-sided diamond: taken arm is `then`, fallthrough is `merge`. */
       then_blk = t; merge_blk = fl; has_if_conv = 1; cond_invert = 0;
-    } else if (f_next == t && pred[fl] == fl_pred_want &&
-               pred[t] == (t_pred_want | air_cfg_bit(fl))) {
+    } else if (f_next == t && air_vp_cfg_pred_is1(cfg, fl, fl_pred_want) &&
+               air_vp_cfg_pred_is2(cfg, t, t_pred_want, fl)) {
       /* 1-sided diamond: fallthrough arm is `then`, taken is `merge`. */
       then_blk = fl; merge_blk = t; has_if_conv = 1; cond_invert = 1;
     } else {
       return 0;
     }
-    /* Verify merge -> latch (either merge == latch, or merge is an empty forwarder). */
-    uint64_t expected = air_cfg_bit(head) | air_cfg_bit(body) | air_cfg_bit(then_blk) |
-                        air_cfg_bit(merge_blk) | air_cfg_bit(latch);
-    if (else_blk != UINT_MAX) expected |= air_cfg_bit(else_blk);
-    if (t_tramp != UINT_MAX) expected |= air_cfg_bit(t_tramp);
-    if (fl_tramp != UINT_MAX) expected |= air_cfg_bit(fl_tramp);
-    if (members != expected) return 0;
+    unsigned expected[8] = {head, body, then_blk, else_blk, merge_blk,
+                            latch, t_tramp, fl_tramp};
+    if (!air_vp_members_match(members, nmembers, expected, 8)) return 0;
     if (merge_blk != latch) {
       unsigned after_merge;
       if (!air_vp_is_forwarder(f, merge_blk, &after_merge) ||
-          after_merge != latch || pred[latch] != air_cfg_bit(merge_blk))
+          after_merge != latch || !air_vp_cfg_pred_is1(cfg, latch, merge_blk))
         return 0;
     }
   } else {
     return 0;
   }
-
-  /* Unique dominating preheader. */
-  uint64_t pre_set = pred[head] & ~air_cfg_bit(latch);
-  if (!pre_set || (pre_set & (pre_set - 1))) return 0;
-  unsigned pre = air_cfg_take(&pre_set);
-  if (pre == head || !(air_cfg_dominator_chain(cfg, head) & air_cfg_bit(pre)))
-    return 0;
 
   /* Induction variable in header compare. */
   unsigned idx_core = air_cv_core(f, cmp->a);
@@ -816,9 +1284,25 @@ static int air_vp_match_cfg(const AirFunction *f, const AirCfg *cfg,
   if (index->op != AIR_VGET || air_int_width(index->type) != 64 ||
       air_int_width(f->vars[index->imm].type) != 64) return 0;
   unsigned slot = (unsigned)index->imm;
-  const unsigned init = air_vec_find_set(f, pre, slot);
+  unsigned init = air_vec_find_set(f, pre, slot);
+  if (init == UINT_MAX) {
+    /* Walk up unique straight-line predecessors (up to 4 blocks) to find `i = 0`. */
+    unsigned cur_p = pre;
+    for (unsigned step = 0; step < 4 && init == UINT_MAX; ++step) {
+      unsigned pp[2];
+      if (air_vp_cfg_preds(cfg, cur_p, pp, 2) != 1) break;
+      cur_p = pp[0];
+      init = air_vec_find_set(f, cur_p, slot);
+    }
+  }
   uint64_t iv0;
-  if (init == UINT_MAX || !air_cv_const(f, init, &iv0) || iv0 != 0) return 0;
+  int has_start = 0;
+  if (init == UINT_MAX) return 0;
+  if (air_cv_const(f, init, &iv0)) {
+    if (iv0 != 0) return 0;
+  } else {
+    has_start = 1;
+  }
 
   /* Check ops in all interior blocks. */
   if (!air_vp_block_ops_ok(f, body, 1, 1)) return 0;
@@ -833,16 +1317,21 @@ static int air_vp_match_cfg(const AirFunction *f, const AirCfg *cfg,
   p->has_if_conv = has_if_conv; p->cond_invert = cond_invert;
   p->is_search = is_search_cfg;
   p->limit_id = cmp->b;
-  p->members = members;
+  p->has_start = has_start;
+  p->start_id = init;
+  p->nmembers = nmembers;
+  memcpy(p->members, members, nmembers * sizeof(unsigned));
   p->signed_header = cmp->aux == AIR_CC_SLT || cmp->aux == AIR_CC_SLE ||
                      cmp->aux == AIR_CC_SGT || cmp->aux == AIR_CC_SGE;
 
+  if (has_start && (has_if_conv || is_search_cfg ||
+                    air_int_width(f->v[init].type) != 64 ||
+                    !air_vp_cloneable(f, init, p, 0)))
+    return 0;
   if (air_int_width(f->v[cmp->b].type) != 64 ||
       !air_vp_cloneable(f, cmp->b, p, 0)) return 0;
-  unsigned limit_core = air_cv_core(f, cmp->b);
-  const AirValue *limit = &f->v[limit_core];
   uint64_t lim_const;
-  if (air_cv_const(f, cmp->b, &lim_const)) {
+  if (!has_start && air_cv_const(f, cmp->b, &lim_const)) {
     if (inclusive) {
       if (p->signed_header && (int64_t)lim_const < 0) return 0;
       if (lim_const >= (uint64_t)INT64_MAX) return 0;
@@ -854,29 +1343,14 @@ static int air_vp_match_cfg(const AirFunction *f, const AirCfg *cfg,
       p->const_trip = lim_const;
     }
   } else if (inclusive) {
-    return 0; /* Only constant inclusive bounds avoid n+1 wraparound. */
-  } else if (limit->op == AIR_VGET) {
-    if (limit->imm == slot) return 0;
-    unsigned set = UINT_MAX;
-    for (unsigned k = 0; k < f->nb; ++k) {
-      const AirBlock *q = &f->block[k];
-      int in_loop = (members & air_cfg_bit(k)) != 0;
-      for (unsigned i = q->start; i < q->end; ++i)
-        if (f->v[i].op == AIR_VSET && f->v[i].imm == limit->imm) {
-          if (in_loop || set != UINT_MAX) return 0;
-          set = i;
-        }
-    }
-    if (set == UINT_MAX || !(air_cfg_dominator_chain(cfg, head) &
-                            air_cfg_bit(air_cv_block_of(f, set)))) return 0;
-  } else if (limit->op != AIR_ARG) {
-    return 0;
+    p->limit_inclusive = 1;
   }
 
   /* Verify the unique induction update i = i + 1 (possibly wrapped in SEXT/ZEXT). */
   unsigned iv_set = UINT_MAX;
-  for (uint64_t m = members & ~air_cfg_bit(head); m;) {
-    unsigned k = air_cfg_take(&m);
+  for (unsigned mi = 0; mi < nmembers; ++mi) {
+    unsigned k = members[mi];
+    if (k == head) continue;
     const AirBlock *q = &f->block[k];
     for (unsigned i = q->start; i < q->end; ++i)
       if (f->v[i].op == AIR_VSET && f->v[i].imm == slot) {
@@ -907,10 +1381,355 @@ static int air_vp_match_cfg(const AirFunction *f, const AirCfg *cfg,
   return 1;
 }
 
-/* ---------------------------------------------------------------------------
- * Phase 2: Recipe Construction (expression DAGs, mixed-width, multi-store,
- * if-conversion, reductions, mask, search)
- * ------------------------------------------------------------------------- */
+/* Check if AirVar `slot` is ever read on any path reachable from `start_blk`
+ * before being overwritten by an AIR_VSET to `slot`. */
+static int air_vp_slot_live_at(const AirFunction *f, const AirVpCfg *cfg,
+                               unsigned start_blk, unsigned slot) {
+  memset(cfg->vis, 0, cfg->nb);
+  unsigned qh = 0, qt = 0;
+  cfg->vis[start_blk] = 1;
+  cfg->queue[qt++] = start_blk;
+  while (qh < qt) {
+    unsigned u = cfg->queue[qh++];
+    const AirBlock *b = &f->block[u];
+    int killed = 0;
+    for (unsigned i = b->start; i < b->end; ++i) {
+      if (f->v[i].op == AIR_VGET && f->v[i].imm == slot) return 1;
+      if (f->v[i].op == AIR_VSET && f->v[i].imm == slot) { killed = 1; break; }
+    }
+    if (killed) continue;
+    if (b->exit == AIR_NEXT && u + 1 < cfg->nb && !cfg->vis[u + 1]) {
+      cfg->vis[u + 1] = 1; cfg->queue[qt++] = u + 1;
+    } else if (b->exit == AIR_JMP && b->target < cfg->nb && !cfg->vis[b->target]) {
+      cfg->vis[b->target] = 1; cfg->queue[qt++] = b->target;
+    } else if (b->exit == AIR_JNZ) {
+      if (b->target < cfg->nb && !cfg->vis[b->target]) {
+        cfg->vis[b->target] = 1; cfg->queue[qt++] = b->target;
+      }
+      if (u + 1 < cfg->nb && !cfg->vis[u + 1]) {
+        cfg->vis[u + 1] = 1; cfg->queue[qt++] = u + 1;
+      }
+    } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      if (sw->default_block < cfg->nb && !cfg->vis[sw->default_block]) {
+        cfg->vis[sw->default_block] = 1; cfg->queue[qt++] = sw->default_block;
+      }
+      for (unsigned j = 0; j < sw->count; ++j) {
+        unsigned dst = f->switch_cases[sw->start + j].block;
+        if (dst < cfg->nb && !cfg->vis[dst]) {
+          cfg->vis[dst] = 1; cfg->queue[qt++] = dst;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/* Match post-tested countdown pointer loops:
+ *   do { m = *--p; *p = (Pos)(m >= k ? m - k : 0); } while (--n);
+ * (e.g. zlib/deflate.c slide_hash). Populates `p` directly with recipes! */
+static int air_vp_match_countdown(const AirFunction *f, const AirVpCfg *cfg,
+                                  const AirAaFacts *facts, int have_aa,
+                                  unsigned head, AirVpPlan *p) {
+  unsigned hpreds[3];
+  if (air_vp_cfg_preds(cfg, head, hpreds, 3) != 2) return 0;
+  unsigned latch = UINT_MAX, pre = UINT_MAX;
+  for (unsigned i = 0; i < 2; ++i) {
+    unsigned pr = hpreds[i];
+    if (f->block[pr].exit == AIR_JNZ && f->block[pr].target == head &&
+        air_vp_cfg_dominates(cfg, f, head, pr)) {
+      if (latch != UINT_MAX) return 0;
+      latch = pr;
+    } else {
+      pre = pr;
+    }
+  }
+  if (latch == UINT_MAX || pre == UINT_MAX || pre == head ||
+      !air_vp_cfg_dominates(cfg, f, pre, head))
+    return 0;
+  unsigned loop_exit = latch + 1;
+  if (loop_exit >= f->nb || loop_exit == head) return 0;
+
+  unsigned members[AIR_VP_MAX_LOOP_BLKS];
+  unsigned nmembers = 0;
+  if (!air_vp_cfg_natural_loop(cfg, f, head, latch, members, &nmembers))
+    return 0;
+  if (nmembers < 4) return 0; /* need diamond head -> {then, else} -> merge -> latch */
+
+  /* Verify latch: `--n != 0` branching to `head` (fallthrough to `loop_exit`). */
+  const AirBlock *lb = &f->block[latch];
+  if (lb->end - lb->start > 16 || !air_vp_block_ops_ok(f, latch, 0, 1)) return 0;
+  unsigned n_set = UINT_MAX;
+  for (unsigned i = lb->start; i < lb->end; ++i) {
+    if (f->v[i].op == AIR_VSET) {
+      if (n_set != UINT_MAX) return 0;
+      n_set = i;
+    }
+  }
+  if (n_set == UINT_MAX) return 0;
+  unsigned n_slot = (unsigned)f->v[n_set].imm;
+  if (air_int_width(f->vars[n_slot].type) != 64) return 0;
+  int iv_narrow = 0;
+  unsigned dec_id = f->v[n_set].a;
+  for (unsigned k = 0; k < 6; ++k) {
+    const AirValue *v = &f->v[dec_id];
+    if (v->op == AIR_ZEXT && v->aux == 4) { iv_narrow = 2; dec_id = v->a; continue; }
+    if (v->op == AIR_SEXT && v->aux == 4) { iv_narrow = 1; dec_id = v->a; continue; }
+    if (v->op == AIR_COPY || v->op == AIR_ZEXT || v->op == AIR_SEXT) { dec_id = v->a; continue; }
+    break;
+  }
+  const AirValue *dec = &f->v[dec_id];
+  uint64_t one = 0;
+  if (dec->op == AIR_SUB) {
+    if (!air_cv_is_index(f, dec->a, n_slot) || !air_cv_const(f, dec->b, &one) || one != 1)
+      return 0;
+  } else if (dec->op == AIR_ADD) {
+    if (!((air_cv_is_index(f, dec->a, n_slot) && air_cv_const(f, dec->b, &one) && one == UINT64_MAX) ||
+          (air_cv_is_index(f, dec->b, n_slot) && air_cv_const(f, dec->a, &one) && one == UINT64_MAX)))
+      return 0;
+  } else {
+    return 0;
+  }
+  /* Latch exit condition must test `n_new != 0` (taken -> head). */
+  unsigned lres = lb->result;
+  int linv = 0;
+  for (unsigned step = 0; step < 4; ++step) {
+    if (f->v[lres].op == AIR_ZERO) { lres = f->v[lres].a; linv ^= 1; continue; }
+    if (f->v[lres].op == AIR_COPY) { lres = f->v[lres].a; continue; }
+    break;
+  }
+  const AirValue *lcmp = &f->v[lres];
+  if (lcmp->op == AIR_ICMP && (lcmp->aux == AIR_CC_NE || lcmp->aux == AIR_CC_EQ)) {
+    int take_nonzero = (lcmp->aux == AIR_CC_NE) ^ linv;
+    if (!take_nonzero) return 0;
+    unsigned lother = UINT_MAX;
+    uint64_t lzero = 1;
+    if (air_cv_const(f, lcmp->b, &lzero) && lzero == 0) lother = lcmp->a;
+    else if (air_cv_const(f, lcmp->a, &lzero) && lzero == 0) lother = lcmp->b;
+    if (lother == UINT_MAX || air_cv_core(f, lother) != dec_id) return 0;
+  } else if (air_cv_core(f, lres) == dec_id && !linv) {
+    /* Direct JNZ on decremented counter (nonzero -> head). */
+  } else {
+    return 0;
+  }
+
+  /* Verify `head` is a 2-sided diamond feeding `merge -> latch`:
+   *   head (JNZ) -> [tramp] -> {then_blk, else_blk} -> merge_blk -> latch. */
+  const AirBlock *hb = &f->block[head];
+  if (hb->exit != AIR_JNZ || hb->target == head + 1 ||
+      !air_vp_block_ops_ok(f, head, 1, 1))
+    return 0;
+  unsigned t_edge = hb->target, fl_edge = head + 1;
+  unsigned t = t_edge, fl = fl_edge;
+  unsigned t_tramp = UINT_MAX, fl_tramp = UINT_MAX, dst_tmp;
+  if (air_vp_cfg_pred_is1(cfg, t_edge, head) && air_vp_is_forwarder(f, t_edge, &dst_tmp)) {
+    t_tramp = t_edge; t = dst_tmp;
+  }
+  if (air_vp_cfg_pred_is1(cfg, fl_edge, head) && air_vp_is_forwarder(f, fl_edge, &dst_tmp)) {
+    fl_tramp = fl_edge; fl = dst_tmp;
+  }
+  unsigned t_pred = t_tramp != UINT_MAX ? t_tramp : head;
+  unsigned fl_pred = fl_tramp != UINT_MAX ? fl_tramp : head;
+  unsigned t_next = f->block[t].exit == AIR_JMP ? f->block[t].target :
+                    f->block[t].exit == AIR_NEXT ? t + 1 : UINT_MAX;
+  unsigned fl_next = f->block[fl].exit == AIR_JMP ? f->block[fl].target :
+                     f->block[fl].exit == AIR_NEXT ? fl + 1 : UINT_MAX;
+  if (t == fl || t_next == UINT_MAX || t_next != fl_next ||
+      !air_vp_cfg_pred_is1(cfg, t, t_pred) ||
+      !air_vp_cfg_pred_is1(cfg, fl, fl_pred) ||
+      !air_vp_cfg_pred_is2(cfg, t_next, t, fl))
+    return 0;
+  unsigned merge_blk = t_next;
+  unsigned m_next = f->block[merge_blk].exit == AIR_JMP ? f->block[merge_blk].target :
+                    f->block[merge_blk].exit == AIR_NEXT ? merge_blk + 1 : UINT_MAX;
+  if (m_next != latch || !air_vp_cfg_pred_is1(cfg, latch, merge_blk)) return 0;
+  unsigned expected[7] = {head, t, fl, merge_blk, latch, t_tramp, fl_tramp};
+  if (!air_vp_members_match(members, nmembers, expected, 7)) return 0;
+  if (!air_vp_block_ops_ok(f, t, 1, 0) || !air_vp_block_ops_ok(f, fl, 1, 0) ||
+      !air_vp_block_ops_ok(f, merge_blk, 1, 0))
+    return 0;
+
+  /* Inspect `head`: find `*--p` load (width 1 or 2, unsigned), pointer VSET,
+   * optional local temp VSETs (`m_slot`, `dst_slot`, `tmp_addr_slot`), and
+   * compare `m >= k` (or `m > k`). */
+  unsigned load_id = UINT_MAX;
+  for (unsigned i = hb->start; i < hb->end; ++i) {
+    if (f->v[i].op == AIR_STORE) return 0;
+    if (f->v[i].op == AIR_LOAD) {
+      if (load_id != UINT_MAX) return 0;
+      load_id = i;
+    }
+  }
+  if (load_id == UINT_MAX) return 0;
+  const AirValue *ld = &f->v[load_id];
+  unsigned width = (unsigned)ld->aux & 15u;
+  if ((width != 1 && width != 2) || ((unsigned)ld->aux & (16u | 32u)) != 0)
+    return 0;
+
+  /* Verify `ld->a` is `p_new = p - width` and `VSET(ptr_slot, p_new)` exists in `head`. */
+  unsigned p_new = ld->a;
+  const AirValue *p_expr = &f->v[p_new];
+  unsigned ptr_slot = UINT_MAX;
+  if (p_expr->op == AIR_ADD) {
+    uint64_t delta = 0;
+    if (f->v[air_cv_core(f, p_expr->a)].op == AIR_VGET &&
+        air_cv_const(f, p_expr->b, &delta) && delta == (uint64_t)-(int64_t)width)
+      ptr_slot = (unsigned)f->v[air_cv_core(f, p_expr->a)].imm;
+    else if (f->v[air_cv_core(f, p_expr->b)].op == AIR_VGET &&
+             air_cv_const(f, p_expr->a, &delta) && delta == (uint64_t)-(int64_t)width)
+      ptr_slot = (unsigned)f->v[air_cv_core(f, p_expr->b)].imm;
+  } else if (p_expr->op == AIR_SUB) {
+    uint64_t delta = 0;
+    if (f->v[air_cv_core(f, p_expr->a)].op == AIR_VGET &&
+        air_cv_const(f, p_expr->b, &delta) && delta == width)
+      ptr_slot = (unsigned)f->v[air_cv_core(f, p_expr->a)].imm;
+  }
+  if (ptr_slot == UINT_MAX || ptr_slot == n_slot ||
+      air_int_width(f->vars[ptr_slot].type) != 64)
+    return 0;
+
+  /* Track VSETs in `head`: must update `ptr_slot = p_new`; other VSETs must be
+   * dead at `loop_exit` and record `m_slot`, `dst_slot`, `tmp_slot`. */
+  int saw_ptr_set = 0;
+  unsigned m_slot = UINT_MAX, dst_slot = UINT_MAX, tmp_slot = UINT_MAX;
+  int64_t tmp_frame_off = 0;
+  for (unsigned i = hb->start; i < hb->end; ++i) {
+    if (f->v[i].op != AIR_VSET) continue;
+    unsigned sl = (unsigned)f->v[i].imm;
+    unsigned rhs = f->v[i].a;
+    if (sl == n_slot) return 0;
+    if (sl == ptr_slot) {
+      if (saw_ptr_set || rhs != p_new) return 0;
+      saw_ptr_set = 1;
+      continue;
+    }
+    if (air_vp_slot_live_at(f, cfg, loop_exit, sl)) return 0;
+    if (air_cv_core(f, rhs) == load_id) {
+      m_slot = sl;
+    } else if (rhs == p_new || (f->v[air_cv_core(f, rhs)].op == AIR_VGET &&
+                                f->v[air_cv_core(f, rhs)].imm == ptr_slot)) {
+      dst_slot = sl;
+    } else if (air_aa_frame_offset(f, rhs, &tmp_frame_off)) {
+      tmp_slot = sl;
+    } else {
+      return 0;
+    }
+  }
+  if (!saw_ptr_set) return 0;
+
+  /* Verify `head` branch condition: `m >= k` or `m > k` (unsigned). */
+  unsigned hrel;
+  int hinv;
+  if (!air_cv_relation(f, hb->result, &hrel, &hinv)) return 0;
+  const AirValue *hcmp = &f->v[hrel];
+  if (hcmp->op != AIR_ICMP) return 0;
+  int cond_is_ge = 0, swap_arms = hinv;
+  unsigned lhs_c = air_cv_core(f, hcmp->a), rhs_c = air_cv_core(f, hcmp->b);
+  unsigned k_id = UINT_MAX;
+  int a_is_m = (lhs_c == load_id) ||
+               (m_slot != UINT_MAX && f->v[lhs_c].op == AIR_VGET && f->v[lhs_c].imm == m_slot);
+  int b_is_m = (rhs_c == load_id) ||
+               (m_slot != UINT_MAX && f->v[rhs_c].op == AIR_VGET && f->v[rhs_c].imm == m_slot);
+  if (a_is_m && !b_is_m) {
+    k_id = hcmp->b;
+    if (hcmp->aux == AIR_CC_UGE || hcmp->aux == AIR_CC_UGT) cond_is_ge = 1;
+    else if (hcmp->aux == AIR_CC_ULT || hcmp->aux == AIR_CC_ULE) { cond_is_ge = 1; swap_arms ^= 1; }
+  } else if (b_is_m && !a_is_m) {
+    k_id = hcmp->a;
+    if (hcmp->aux == AIR_CC_ULE || hcmp->aux == AIR_CC_ULT) cond_is_ge = 1;
+    else if (hcmp->aux == AIR_CC_UGT || hcmp->aux == AIR_CC_UGE) { cond_is_ge = 1; swap_arms ^= 1; }
+  }
+  if (!cond_is_ge || k_id == UINT_MAX) return 0;
+
+  /* Verify `k_id` is loop-invariant and cloneable. */
+  *p = (AirVpPlan){0};
+  p->head = head; p->body = head; p->latch = latch; p->pre = pre;
+  p->index = n_slot; p->ptr_slot = ptr_slot; p->loop_exit = loop_exit;
+  p->then_blk = swap_arms ? fl : t;
+  p->else_blk = swap_arms ? t : fl;
+  p->merge_blk = merge_blk;
+  p->is_countdown = 1; p->ptr_backward = 1;
+  p->iv_narrow_sign = iv_narrow;
+  p->nmembers = nmembers;
+  memcpy(p->members, members, nmembers * sizeof(unsigned));
+  if (!air_vp_cloneable(f, k_id, p, 0)) return 0;
+
+  /* Verify `then_blk` stores `m - k` into `tmp_slot`, `else_blk` stores `0` into
+   * `tmp_slot`, and `merge_blk` loads from `tmp_slot` and stores `width` bytes
+   * to `dst_slot`/`ptr_slot`. */
+  if (tmp_slot == UINT_MAX) return 0;
+  const AirBlock *tb = &f->block[p->then_blk];
+  const AirBlock *eb = &f->block[p->else_blk];
+  const AirBlock *mb = &f->block[merge_blk];
+  unsigned t_st = UINT_MAX, e_st = UINT_MAX, m_ld = UINT_MAX, m_st = UINT_MAX;
+  for (unsigned i = tb->start; i < tb->end; ++i) {
+    if (f->v[i].op == AIR_LOAD) return 0;
+    if (f->v[i].op == AIR_STORE) { if (t_st != UINT_MAX) return 0; t_st = i; }
+  }
+  for (unsigned i = eb->start; i < eb->end; ++i) {
+    if (f->v[i].op == AIR_LOAD) return 0;
+    if (f->v[i].op == AIR_STORE) { if (e_st != UINT_MAX) return 0; e_st = i; }
+  }
+  for (unsigned i = mb->start; i < mb->end; ++i) {
+    if (f->v[i].op == AIR_LOAD) { if (m_ld != UINT_MAX) return 0; m_ld = i; }
+    if (f->v[i].op == AIR_STORE) { if (m_st != UINT_MAX) return 0; m_st = i; }
+  }
+  if (t_st == UINT_MAX || e_st == UINT_MAX || m_ld == UINT_MAX || m_st == UINT_MAX)
+    return 0;
+  /* Check addresses: t_st, e_st, m_ld all use VGET(tmp_slot) at matching width. */
+  unsigned tw = (unsigned)f->v[t_st].aux & 15u;
+  if (((unsigned)f->v[e_st].aux & 15u) != tw || ((unsigned)f->v[m_ld].aux & 15u) != tw ||
+      tw < width)
+    return 0;
+  if (f->v[air_cv_core(f, f->v[t_st].a)].op != AIR_VGET ||
+      f->v[air_cv_core(f, f->v[t_st].a)].imm != tmp_slot ||
+      f->v[air_cv_core(f, f->v[e_st].a)].op != AIR_VGET ||
+      f->v[air_cv_core(f, f->v[e_st].a)].imm != tmp_slot ||
+      f->v[air_cv_core(f, f->v[m_ld].a)].op != AIR_VGET ||
+      f->v[air_cv_core(f, f->v[m_ld].a)].imm != tmp_slot)
+    return 0;
+  /* Check `else_blk` stores 0. */
+  uint64_t ez = 1;
+  if (!air_cv_const(f, f->v[e_st].b, &ez) || ez != 0) return 0;
+  /* Check `then_blk` stores `m - k`. */
+  const AirValue *subv = &f->v[air_cv_core(f, f->v[t_st].b)];
+  if (subv->op != AIR_SUB) return 0;
+  unsigned sa = air_cv_core(f, subv->a);
+  if (!(m_slot != UINT_MAX && f->v[sa].op == AIR_VGET && f->v[sa].imm == m_slot))
+    return 0;
+  if (!air_vp_same_expr(f, air_cv_core(f, subv->b), air_cv_core(f, k_id), 0))
+    return 0;
+  /* Check `merge_blk` stores `m_ld` (width bytes) to `dst_slot` or `ptr_slot`. */
+  if (((unsigned)f->v[m_st].aux & 15u) != width) return 0;
+  if (air_cv_core(f, f->v[m_st].b) != m_ld) return 0;
+  const AirValue *mst_a = &f->v[air_cv_core(f, f->v[m_st].a)];
+  if (mst_a->op != AIR_VGET ||
+      (mst_a->imm != ptr_slot && (dst_slot == UINT_MAX || mst_a->imm != dst_slot)))
+    return 0;
+
+  /* Build the single AIR_LANE_SUBUS recipe! */
+  unsigned ai = air_vp_add_access(p, f, facts, have_aa, p_new, width, 0, 1, 0, m_st);
+  uint64_t k_imm = 0;
+  unsigned bi;
+  if (air_cv_const(f, k_id, &k_imm)) {
+    uint64_t max_l = (UINT64_C(1) << (width * 8)) - 1;
+    if (k_imm > max_l) k_imm = max_l;
+    bi = air_vp_add_bcast(p, f, UINT_MAX, k_imm, width, 0, 0);
+  } else {
+    bi = air_vp_add_bcast(p, f, k_id, 0, width, 0, 0);
+    if (bi != UINT_MAX) p->bcasts[bi].clamp_max = 1;
+  }
+  if (ai == UINT_MAX || bi == UINT_MAX) return 0;
+  if (!air_vp_emit_recipe(p, (AirVpRecipe){
+        .kind = AIR_VPR_BIN, .dst = {AIR_VPO_MEM, ai},
+        .lhs = {AIR_VPO_MEM, ai}, .rhs = {AIR_VPO_BCAST, bi},
+        .width = width, .lane = AIR_LANE_SUBUS}))
+    return 0;
+  if (p->nrecipes == 0) return 0;
+  p->nrt_checks = 0;
+  p->aa_elided = 0;
+  return 1;
+}
 typedef struct {
   const AirFunction *f;
   const AirAaFacts *facts;
@@ -934,6 +1753,8 @@ typedef struct {
   int in_cond_arm;
   unsigned uncond_bases[AIR_VP_MAX_ACCESSES];
   unsigned nuncond_bases;
+  /* Expected element stride per loop iteration (1 = unit, 2/4 = unrolled lanes). */
+  unsigned stride_elems;
 } AirVpLowerCtx;
 
 static int air_vp_frame_private_to_block(const AirFunction *f, unsigned blk,
@@ -957,6 +1778,9 @@ static int air_vp_frame_private_to_block(const AirFunction *f, unsigned blk,
           return 0;
         continue;
       }
+      if ((v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM) &&
+          ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) == AIR_LANE_SPLAT)
+        continue;
       if (v->op == AIR_CALL) {
         const AirCall *c = &f->calls[v->aux];
         int64_t fo;
@@ -1019,6 +1843,9 @@ static unsigned air_vp_infer_width(const AirVpLowerCtx *ctx, unsigned id,
     if (is_signed_out) *is_signed_out = ((unsigned)v->aux & 16u) != 0;
     return w;
   }
+  if (v->op == AIR_FADD || v->op == AIR_FSUB || v->op == AIR_FMUL ||
+      v->op == AIR_FDIV || v->op == AIR_FNEG)
+    return v->type == AIR_F32 ? 4u : v->type == AIR_F64 ? 8u : 0u;
   if (v->op == AIR_COPY)
     return air_vp_infer_width(ctx, v->a, is_signed_out, depth + 1);
   if (v->op == AIR_ZEXT || v->op == AIR_SEXT) {
@@ -1080,7 +1907,7 @@ static int air_vp_has_ext(const AirVpLowerCtx *ctx, unsigned id, unsigned w,
     return 0;
   }
   if (v->op == AIR_VGET && v->imm != ctx->p->index &&
-      !air_vp_slot_written_in_loop(f, ctx->p->members, (unsigned)v->imm)) {
+      !air_vp_slot_written_in_loop(f, ctx->p, (unsigned)v->imm)) {
     /* Check if this loop-invariant slot has a single VSET whose RHS proves the extension. */
     unsigned def = UINT_MAX;
     int multi = 0;
@@ -1291,6 +2118,258 @@ static int air_vp_emit_blend(AirVpPlan *p, AirVpOpnd dst, AirVpOpnd mask,
     .width = width, .lane = -1, .bit = AIR_VEC_OR});
 }
 
+static int air_vp_decompose_iv_off(const AirVpLowerCtx *ctx, unsigned id,
+                                   unsigned index, int64_t *stride_out,
+                                   int64_t *off_out, unsigned depth) {
+  if (depth > 8 || id >= ctx->f->nv) return 0;
+  id = air_vp_resolve_local(ctx, id);
+  const AirFunction *f = ctx->f;
+  const AirValue *v = &f->v[id];
+  if (v->op == AIR_VGET && v->imm == index) {
+    *stride_out = 1; *off_out = 0;
+    return 1;
+  }
+  uint64_t cv;
+  if (air_cv_const(f, id, &cv)) {
+    *stride_out = 0; *off_out = (int64_t)cv;
+    return 1;
+  }
+  if (v->op == AIR_COPY || v->op == AIR_SEXT || v->op == AIR_ZEXT)
+    return air_vp_decompose_iv_off(ctx, v->a, index, stride_out, off_out, depth + 1);
+  if (v->op == AIR_ADD) {
+    int64_t sa, oa, sb, ob;
+    if (!air_vp_decompose_iv_off(ctx, v->a, index, &sa, &oa, depth + 1) ||
+        !air_vp_decompose_iv_off(ctx, v->b, index, &sb, &ob, depth + 1))
+      return 0;
+    *stride_out = sa + sb;
+    *off_out = oa + ob;
+    return 1;
+  }
+  if (v->op == AIR_SUB) {
+    int64_t sa, oa, sb, ob;
+    if (!air_vp_decompose_iv_off(ctx, v->a, index, &sa, &oa, depth + 1) ||
+        !air_vp_decompose_iv_off(ctx, v->b, index, &sb, &ob, depth + 1) || sb != 0)
+      return 0;
+    *stride_out = sa;
+    *off_out = oa - ob;
+    return 1;
+  }
+  if (v->op == AIR_SHL) {
+    uint64_t sh;
+    int64_t sa, oa;
+    if (!air_cv_const(f, v->b, &sh) || sh >= 16) return 0;
+    if (!air_vp_decompose_iv_off(ctx, v->a, index, &sa, &oa, depth + 1)) return 0;
+    *stride_out = sa << sh;
+    *off_out = oa << sh;
+    return 1;
+  }
+  if (v->op == AIR_MUL) {
+    uint64_t c;
+    int64_t sa, oa;
+    if (air_cv_const(f, v->b, &c) && c <= 256 &&
+        air_vp_decompose_iv_off(ctx, v->a, index, &sa, &oa, depth + 1)) {
+      *stride_out = sa * (int64_t)c;
+      *off_out = oa * (int64_t)c;
+      return 1;
+    }
+    if (air_cv_const(f, v->a, &c) && c <= 256 &&
+        air_vp_decompose_iv_off(ctx, v->b, index, &sa, &oa, depth + 1)) {
+      *stride_out = sa * (int64_t)c;
+      *off_out = oa * (int64_t)c;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Match `base + (index * stride_elems + lane_elems) * width` (byte-level affine
+ * address). Supports both `base + ((x*K + l) * w)` and `(base + x*K*w) + l*w`. */
+static int air_vp_affine_addr(const AirVpLowerCtx *ctx, unsigned id,
+                              unsigned index, unsigned width,
+                              unsigned *base_out, unsigned *stride_elems_out,
+                              unsigned *lane_elems_out, unsigned depth) {
+  if (depth > 4 || id >= ctx->f->nv) return 0;
+  id = air_vp_resolve_local(ctx, id);
+  const AirFunction *f = ctx->f;
+  const AirValue *addr = &f->v[id];
+  if (addr->op != AIR_ADD || air_int_width(addr->type) != 64) return 0;
+  for (unsigned swap = 0; swap < 2; ++swap) {
+    unsigned iv_part = swap ? addr->b : addr->a;
+    unsigned root = swap ? addr->a : addr->b;
+    int64_t bstride = 0, boff = 0;
+    if (air_vp_decompose_iv_off(ctx, iv_part, index, &bstride, &boff, 0) &&
+        bstride > 0 && (bstride % (int64_t)width) == 0 &&
+        boff >= 0 && (boff % (int64_t)width) == 0 &&
+        air_vp_cloneable(f, root, ctx->p, 0)) {
+      *base_out = root;
+      *stride_elems_out = (unsigned)(bstride / (int64_t)width);
+      *lane_elems_out = (unsigned)(boff / (int64_t)width);
+      return 1;
+    }
+  }
+  /* Peel trailing constant byte displacement: (base + x*K*w) + l*w. */
+  for (unsigned swap = 0; swap < 2; ++swap) {
+    unsigned cpart = swap ? addr->a : addr->b;
+    unsigned inner = swap ? addr->b : addr->a;
+    uint64_t cv;
+    if (air_cv_const(f, cpart, &cv) && cv < 256 && (cv % width) == 0) {
+      unsigned b, se, le;
+      if (air_vp_affine_addr(ctx, inner, index, width, &b, &se, &le, depth + 1)) {
+        *base_out = b;
+        *stride_elems_out = se;
+        *lane_elems_out = le + (unsigned)(cv / width);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+/* Compute exact byte stride wrt `index` for any expression whose non-IV
+ * subexpressions are loop-invariant cloneable. Returns 1 iff linear in `index`. */
+static int air_vp_iv_byte_stride(const AirVpLowerCtx *ctx, unsigned id,
+                                 unsigned index, int64_t *stride_out,
+                                 unsigned depth) {
+  if (depth > 8 || id >= ctx->f->nv) return 0;
+  id = air_vp_resolve_local(ctx, id);
+  const AirFunction *f = ctx->f;
+  const AirValue *v = &f->v[id];
+  if (v->op == AIR_VGET && v->imm == index) { *stride_out = 1; return 1; }
+  if (air_vp_cloneable(f, id, ctx->p, 0)) { *stride_out = 0; return 1; }
+  if (v->op == AIR_COPY || v->op == AIR_SEXT || v->op == AIR_ZEXT)
+    return air_vp_iv_byte_stride(ctx, v->a, index, stride_out, depth + 1);
+  if (v->op == AIR_ADD) {
+    int64_t sa, sb;
+    if (!air_vp_iv_byte_stride(ctx, v->a, index, &sa, depth + 1) ||
+        !air_vp_iv_byte_stride(ctx, v->b, index, &sb, depth + 1)) return 0;
+    *stride_out = sa + sb;
+    return 1;
+  }
+  if (v->op == AIR_SUB) {
+    int64_t sa, sb;
+    if (!air_vp_iv_byte_stride(ctx, v->a, index, &sa, depth + 1) ||
+        !air_vp_iv_byte_stride(ctx, v->b, index, &sb, depth + 1) || sb != 0) return 0;
+    *stride_out = sa;
+    return 1;
+  }
+  if (v->op == AIR_SHL) {
+    uint64_t sh; int64_t sa;
+    if (!air_cv_const(f, v->b, &sh) || sh >= 16 ||
+        !air_vp_iv_byte_stride(ctx, v->a, index, &sa, depth + 1)) return 0;
+    *stride_out = sa << sh;
+    return 1;
+  }
+  if (v->op == AIR_MUL) {
+    uint64_t c; int64_t sa;
+    if (air_cv_const(f, v->b, &c) && c <= 256 &&
+        air_vp_iv_byte_stride(ctx, v->a, index, &sa, depth + 1)) {
+      *stride_out = sa * (int64_t)c; return 1;
+    }
+    if (air_cv_const(f, v->a, &c) && c <= 256 &&
+        air_vp_iv_byte_stride(ctx, v->b, index, &sa, depth + 1)) {
+      *stride_out = sa * (int64_t)c; return 1;
+    }
+  }
+  return 0;
+}
+
+/* Match loop-invariant contiguous lane address: `base + (inv_idx + lane) * width`. */
+static int air_vp_inv_lane_addr(const AirVpLowerCtx *ctx, unsigned id,
+                                unsigned width, unsigned *base_out,
+                                unsigned *idx_out, unsigned *lane_out) {
+  id = air_vp_resolve_local(ctx, id);
+  const AirFunction *f = ctx->f;
+  if (!air_vp_cloneable(f, id, ctx->p, 0)) return 0;
+  const AirValue *addr = &f->v[id];
+  if (addr->op != AIR_ADD || air_int_width(addr->type) != 64) return 0;
+  for (unsigned swap = 0; swap < 2; ++swap) {
+    unsigned root = swap ? addr->a : addr->b;
+    unsigned scaled = air_cv_core(f, swap ? addr->b : addr->a);
+    const AirValue *sv = &f->v[scaled];
+    unsigned inner = UINT_MAX;
+    uint64_t c;
+    if (width == 1) {
+      inner = scaled;
+    } else if (sv->op == AIR_MUL) {
+      if (air_cv_const(f, sv->b, &c) && c == width) inner = sv->a;
+      else if (air_cv_const(f, sv->a, &c) && c == width) inner = sv->b;
+    } else if (sv->op == AIR_SHL && air_cv_const(f, sv->b, &c) &&
+               c == (unsigned)__builtin_ctz(width)) {
+      inner = sv->a;
+    }
+    if (inner == UINT_MAX) continue;
+    inner = air_cv_core(f, inner);
+    const AirValue *iv = &f->v[inner];
+    if (iv->op == AIR_ADD) {
+      if (air_cv_const(f, iv->b, &c) && c < 16) {
+        *base_out = root; *idx_out = air_cv_core(f, iv->a); *lane_out = (unsigned)c;
+        return 1;
+      }
+      if (air_cv_const(f, iv->a, &c) && c < 16) {
+        *base_out = root; *idx_out = air_cv_core(f, iv->b); *lane_out = (unsigned)c;
+        return 1;
+      }
+    }
+    *base_out = root; *idx_out = inner; *lane_out = 0;
+    return 1;
+  }
+  return 0;
+}
+
+static int air_vp_isomorphic_lane(const AirVpLowerCtx *ctx, unsigned a_id,
+                                  unsigned b_id, unsigned stride_k,
+                                  unsigned lane_l, unsigned depth) {
+  if (depth > 10) return 0;
+  a_id = air_vp_resolve_local(ctx, a_id);
+  b_id = air_vp_resolve_local(ctx, b_id);
+  const AirFunction *f = ctx->f;
+  const AirValue *va = &f->v[a_id], *vb = &f->v[b_id];
+  if (air_vp_cloneable(f, a_id, ctx->p, 0) && air_vp_cloneable(f, b_id, ctx->p, 0))
+    return air_vp_same_expr(f, a_id, b_id, 0);
+  if (va->op != vb->op || va->type != vb->type || va->aux != vb->aux) return 0;
+  if (va->op == AIR_LOAD) {
+    unsigned lw = (unsigned)va->aux & 15u;
+    /* Shared per-iteration scalar load splatted across all K lanes (e.g., coeff[k]). */
+    if (a_id == b_id && stride_k == 4 && lw == 4) {
+      int64_t bs = 0;
+      if (air_vp_cloneable_iv(f, va->a, ctx->p, 1, 0) &&
+          air_vp_iv_byte_stride(ctx, va->a, ctx->p->index, &bs, 0) &&
+          bs == (int64_t)lw)
+        return 1;
+    }
+    /* Loop-invariant contiguous K-lane vector load (e.g., decode[in_idx + 0..3]). */
+    if (stride_k == 4 && lw == 4) {
+      unsigned ba, ia, la, bb, ib, lb;
+      if (air_vp_inv_lane_addr(ctx, va->a, lw, &ba, &ia, &la) &&
+          air_vp_inv_lane_addr(ctx, vb->a, lw, &bb, &ib, &lb) &&
+          la == 0 && lb == lane_l &&
+          air_vp_same_root(f, ba, bb) && air_vp_same_expr(f, ia, ib, 0))
+        return 1;
+    }
+    unsigned ba, sa, la, bb, sb, lb;
+    if (!air_vp_affine_addr(ctx, va->a, ctx->p->index, lw, &ba, &sa, &la, 0) ||
+        !air_vp_affine_addr(ctx, vb->a, ctx->p->index, lw, &bb, &sb, &lb, 0))
+      return 0;
+    return sa == stride_k && sb == stride_k && la == 0 && lb == lane_l &&
+           air_vp_same_root(f, ba, bb);
+  }
+  int ar = air_arity(va->op);
+  if (ar == 1)
+    return air_vp_isomorphic_lane(ctx, va->a, vb->a, stride_k, lane_l, depth + 1);
+  if (ar == 2) {
+    if (air_vp_isomorphic_lane(ctx, va->a, vb->a, stride_k, lane_l, depth + 1) &&
+        air_vp_isomorphic_lane(ctx, va->b, vb->b, stride_k, lane_l, depth + 1))
+      return 1;
+    if (va->op == AIR_ADD || va->op == AIR_MUL || va->op == AIR_AND ||
+        va->op == AIR_OR || va->op == AIR_XOR || va->op == AIR_FADD ||
+        va->op == AIR_FMUL) {
+      return air_vp_isomorphic_lane(ctx, va->a, vb->b, stride_k, lane_l, depth + 1) &&
+             air_vp_isomorphic_lane(ctx, va->b, vb->a, stride_k, lane_l, depth + 1);
+    }
+  }
+  return 0;
+}
+
 static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
                              AirVpOpnd pref_dst, AirVpOpnd *out, unsigned depth) {
   if (depth > 10) return 0;
@@ -1308,8 +2387,19 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
     }
   }
 
-  /* Loop-invariant value -> broadcast slot. */
+  /* Loop-invariant value -> broadcast slot (integer or float). */
   if (air_vp_cloneable(f, id, p, 0)) {
+    int is_flt = v->type == AIR_F32 || v->type == AIR_F64;
+    if (is_flt) {
+      unsigned fw = v->type == AIR_F32 ? 4u : 8u;
+      if (fw != target_w) return 0;
+      unsigned bi = (v->op == AIR_IMM)
+          ? air_vp_add_bcast_ex(p, f, UINT_MAX, v->imm, target_w, 0, 0, 1)
+          : air_vp_add_bcast_ex(p, f, id, 0, target_w, 0, 0, 1);
+      if (bi == UINT_MAX) return 0;
+      *out = (AirVpOpnd){AIR_VPO_BCAST, bi};
+      return 1;
+    }
     uint64_t imm;
     unsigned bi;
     if (air_cv_const(f, id, &imm))
@@ -1321,13 +2411,54 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
     return 1;
   }
 
-  /* Direct memory load. */
+  /* Direct memory load (integer or float). */
   if (v->op == AIR_LOAD) {
     unsigned lw = (unsigned)v->aux & 15u;
     int ls = ((unsigned)v->aux & 16u) != 0;
+    int is_flt = ((unsigned)v->aux & 32u) != 0;
     if (lw != 1 && lw != 2 && lw != 4 && lw != 8) return 0;
+    if (is_flt && lw != target_w) return 0;
     unsigned base;
-    if (!air_vp_address(f, v->a, p->index, lw, p, &base)) return 0;
+    unsigned want_se = ctx->stride_elems > 1 ? ctx->stride_elems : 1u;
+    unsigned se = 0, le = 0;
+    if (!air_vp_affine_addr(ctx, v->a, p->index, lw, &base, &se, &le, 0) ||
+        se != want_se || le != 0) {
+      /* In 4-lane RGBA mode (`stride_elems == 4, lw == 4`), also recognize:
+       *   1. Loop-invariant contiguous 4-lane vector (`decode[in_idx + 0..3]`),
+       *   2. Per-iteration scalar load splatted across all 4 lanes (`coeff[k]`). */
+      if (ctx->stride_elems == 4 && lw == 4 && lw == target_w && !ctx->in_cond_arm) {
+        unsigned iba, iidx, ila;
+        if (air_vp_inv_lane_addr(ctx, v->a, lw, &iba, &iidx, &ila) && ila == 0) {
+          unsigned ai = air_vp_add_access(p, f, ctx->facts, ctx->have_aa, v->a, lw,
+                                          ls, 0, 0, id);
+          if (ai == UINT_MAX) return 0;
+          p->accesses[ai].is_inv_vec = 1;
+          *out = (AirVpOpnd){AIR_VPO_MEM, ai};
+          return 1;
+        }
+        int64_t bs = 0;
+        if (air_vp_cloneable_iv(f, v->a, p, 1, 0) &&
+            air_vp_iv_byte_stride(ctx, v->a, p->index, &bs, 0) && bs == 4) {
+          unsigned ai = air_vp_add_access(p, f, ctx->facts, ctx->have_aa, v->a, lw,
+                                          ls, 0, 0, id);
+          unsigned t = air_vp_alloc_temp(p);
+          if (ai == UINT_MAX || t == UINT_MAX) return 0;
+          p->accesses[ai].is_scalar_splat = 1;
+          AirVpOpnd dst = {AIR_VPO_TEMP, t};
+          if (!air_vp_emit_recipe(p, (AirVpRecipe){
+                .kind = AIR_VPR_SPLAT_LOAD, .dst = dst, .lhs = {AIR_VPO_MEM, ai},
+                .width = lw, .lane = AIR_LANE_SPLAT}))
+            return 0;
+          if (id >= ctx->blk_start && id - ctx->blk_start < AIR_CV_MAX_BODY) {
+            ctx->val_opnd[id - ctx->blk_start] = dst;
+            ctx->val_width[id - ctx->blk_start] = target_w;
+          }
+          *out = dst;
+          return 1;
+        }
+      }
+      return 0;
+    }
     if (ctx->in_cond_arm && !air_vp_base_is_uncond(ctx, base)) return 0;
     unsigned ai = air_vp_add_access(p, f, ctx->facts, ctx->have_aa, base, lw,
                                     ls, 0, 0, id);
@@ -1414,6 +2545,66 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
       dst = (AirVpOpnd){AIR_VPO_TEMP, t};
     }
     if (!air_vp_emit_blend(p, dst, mask, to, tz, fo, fz, target_w)) return 0;
+    *out = dst;
+    return 1;
+  }
+
+  /* Unary floating-point negation: XOR with IEEE-754 sign bit. */
+  if (v->op == AIR_FNEG) {
+    unsigned fw = v->type == AIR_F32 ? 4u : v->type == AIR_F64 ? 8u : 0u;
+    if (fw != target_w) return 0;
+    AirVpOpnd lo;
+    if (!air_vp_lower_expr(ctx, v->a, fw, (AirVpOpnd){0}, &lo, depth + 1)) return 0;
+    uint64_t sbit = fw == 4 ? UINT64_C(0x80000000) : (UINT64_C(1) << 63);
+    unsigned sb = air_vp_add_bcast(p, f, UINT_MAX, sbit, fw, 0, 0);
+    if (sb == UINT_MAX) return 0;
+    AirVpOpnd dst = pref_dst;
+    if (dst.kind == AIR_VPO_NONE) {
+      unsigned t = air_vp_alloc_temp(p);
+      if (t == UINT_MAX) return 0;
+      dst = (AirVpOpnd){AIR_VPO_TEMP, t};
+    }
+    if (!air_vp_emit_recipe(p, (AirVpRecipe){
+          .kind = AIR_VPR_BIN, .dst = dst, .lhs = lo,
+          .rhs = {AIR_VPO_BCAST, sb}, .width = fw,
+          .lane = -1, .bit = AIR_VEC_XOR}))
+      return 0;
+    if (id >= ctx->blk_start && id - ctx->blk_start < AIR_CV_MAX_BODY &&
+        dst.kind == AIR_VPO_TEMP) {
+      ctx->val_opnd[id - ctx->blk_start] = dst;
+      ctx->val_width[id - ctx->blk_start] = target_w;
+    }
+    *out = dst;
+    return 1;
+  }
+
+  /* Binary floating-point arithmetic (IEEE-754 packed f32 / f64). */
+  if (v->op == AIR_FADD || v->op == AIR_FSUB ||
+      v->op == AIR_FMUL || v->op == AIR_FDIV) {
+    unsigned fw = v->type == AIR_F32 ? 4u : v->type == AIR_F64 ? 8u : 0u;
+    if (fw != target_w) return 0;
+    AirVpOpnd lo, ro;
+    if (!air_vp_lower_expr(ctx, v->a, fw, (AirVpOpnd){0}, &lo, depth + 1) ||
+        !air_vp_lower_expr(ctx, v->b, fw, (AirVpOpnd){0}, &ro, depth + 1))
+      return 0;
+    int lane = v->op == AIR_FADD ? AIR_LANE_FADD
+             : v->op == AIR_FSUB ? AIR_LANE_FSUB
+             : v->op == AIR_FMUL ? AIR_LANE_FMUL : AIR_LANE_FDIV;
+    AirVpOpnd dst = pref_dst;
+    if (dst.kind == AIR_VPO_NONE) {
+      unsigned t = air_vp_alloc_temp(p);
+      if (t == UINT_MAX) return 0;
+      dst = (AirVpOpnd){AIR_VPO_TEMP, t};
+    }
+    if (!air_vp_emit_recipe(p, (AirVpRecipe){
+          .kind = AIR_VPR_BIN, .dst = dst, .lhs = lo, .rhs = ro,
+          .width = fw, .lane = lane}))
+      return 0;
+    if (id >= ctx->blk_start && id - ctx->blk_start < AIR_CV_MAX_BODY &&
+        dst.kind == AIR_VPO_TEMP) {
+      ctx->val_opnd[id - ctx->blk_start] = dst;
+      ctx->val_width[id - ctx->blk_start] = target_w;
+    }
     *out = dst;
     return 1;
   }
@@ -1512,8 +2703,9 @@ static unsigned air_vp_estimate_scalar_cost(const AirFunction *f,
                                             const AirVpPlan *p,
                                             const AirVpTargetModel *tm) {
   unsigned cost = tm->sc_loop;
-  for (uint64_t m = p->members & ~air_cfg_bit(p->head); m;) {
-    unsigned k = air_cfg_take(&m);
+  for (unsigned mi = 0; mi < p->nmembers; ++mi) {
+    unsigned k = p->members[mi];
+    if (k == p->head && !p->is_countdown) continue;
     const AirBlock *b = &f->block[k];
     int in_arm = (k == p->then_blk || k == p->else_blk);
     unsigned blk_cost = 0;
@@ -1548,6 +2740,9 @@ static unsigned air_vp_estimate_scalar_cost(const AirFunction *f,
       case AIR_SHL: case AIR_SHR: case AIR_SAR:
         blk_cost += tm->sc_shift; break;
       case AIR_MUL: blk_cost += tm->sc_mul; break;
+      case AIR_FADD: case AIR_FSUB: case AIR_FMUL: blk_cost += 4; break;
+      case AIR_FDIV: blk_cost += 12; break;
+      case AIR_FNEG: blk_cost += 2; break;
       case AIR_ICMP: case AIR_ZERO: blk_cost += tm->sc_cmp; break;
       case AIR_SELECT: blk_cost += tm->sc_sel; break;
       default: break;
@@ -1593,8 +2788,9 @@ static int air_vp_check_legality(const AirFunction *f, AirVpPlan *p) {
           if (diff < 64) return 0; /* potential cross-lane dependence */
         }
       }
-      /* Ask the shared AirAA disjointness query! */
-      if (air_aa_access_disjoint(&wi->aa, &oj->aa)) {
+      /* Ask the shared AirAA disjointness query + non-escaping frame vs caller/global! */
+      if (air_aa_access_disjoint(&wi->aa, &oj->aa) ||
+          (wi->frame_clean && oj->non_frame) || (oj->frame_clean && wi->non_frame)) {
         p->aa_elided++;
         continue;
       }
@@ -1775,16 +2971,16 @@ static int air_vp_build_if_conv(const AirFunction *f, const AirAaFacts *facts,
 static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
                                  int have_aa, AirVpPlan *p) {
   const AirBlock *b = &f->block[p->body];
-  unsigned loads[16], stores[8], sets[16];
+  unsigned loads[48], stores[16], sets[16];
   unsigned nloads = 0, nstores = 0, nsets = 0;
 
   for (unsigned i = b->start; i < b->end; ++i) {
     const AirValue *v = &f->v[i];
     if (v->op == AIR_LOAD) {
-      if (nloads == 16) return 0;
+      if (nloads == 48) return 0;
       loads[nloads++] = i;
     } else if (v->op == AIR_STORE) {
-      if (nstores == 8) return 0;
+      if (nstores == 16) return 0;
       stores[nstores++] = i;
     } else if (v->op == AIR_VSET && v->imm != p->index) {
       if (nsets == 16) return 0;
@@ -1815,7 +3011,7 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
     if (air_cv_core(f, sc->a) == loads[0]) other = sc->b;
     else if (air_cv_core(f, sc->b) == loads[0]) other = sc->a;
     if (other == UINT_MAX || !air_vp_cloneable(f, other, p, 0)) return 0;
-    int exit_false = (p->members & air_cfg_bit(b->target)) != 0;
+    int exit_false = air_vp_in_loop(p, b->target);
     unsigned ai = air_vp_add_access(p, f, facts, have_aa, base, width, 0, 0, 0, loads[0]);
     uint64_t imm;
     unsigned bi = air_cv_const(f, other, &imm)
@@ -2039,7 +3235,9 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
    * locals are resolved at the exact point each store executes! */
   ctx.nlocals = 0;
   ctx.nlocal_frames = 0;
-  unsigned real_stores = 0;
+  ctx.stride_elems = 1;
+  unsigned real_store_ids[16], nreal_stores = 0;
+  int unit_ok = 1;
   for (unsigned i = b->start; i < b->end; ++i) {
     const AirValue *v = &f->v[i];
     if (v->op == AIR_VSET && v->imm != p->index) {
@@ -2056,7 +3254,7 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
       continue;
     }
     if (v->op != AIR_STORE) continue;
-    unsigned sw = (unsigned)v->aux;
+    unsigned sw = (unsigned)v->aux & 15u;
     if (sw != 1 && sw != 2 && sw != 4 && sw != 8) return 0;
     /* Check if this is a store to a loop-local private scalar frame temporary. */
     {
@@ -2085,12 +3283,15 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
         if (already) continue;
       }
     }
-    real_stores++;
-    unsigned dst_base;
-    if (!air_vp_address(f, v->a, p->index, sw, p, &dst_base)) return 0;
+    if (nreal_stores < 16) real_store_ids[nreal_stores] = i;
+    nreal_stores++;
+    if (!unit_ok) continue;
+    unsigned dst_base, dse = 0, dle = 0;
+    if (!air_vp_affine_addr(&ctx, v->a, p->index, sw, &dst_base, &dse, &dle, 0) ||
+        dse != 1 || dle != 0) { unit_ok = 0; continue; }
     unsigned dst_ai = air_vp_add_access(p, f, facts, have_aa, dst_base, sw,
                                         0, 1, 0, i);
-    if (dst_ai == UINT_MAX) return 0;
+    if (dst_ai == UINT_MAX) { unit_ok = 0; continue; }
     AirVpOpnd dst = {AIR_VPO_MEM, dst_ai};
 
     /* Check if the stored expression can write directly into `dst` (safe when
@@ -2106,13 +3307,13 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
     }
     AirVpOpnd pref = val_uses == 0 ? dst : (AirVpOpnd){0};
     AirVpOpnd res;
-    if (!air_vp_lower_expr(&ctx, val_id, sw, pref, &res, 0)) return 0;
+    if (!air_vp_lower_expr(&ctx, val_id, sw, pref, &res, 0)) { unit_ok = 0; continue; }
 
     if (res.kind == AIR_VPO_BCAST) {
       if (!air_vp_emit_recipe(p, (AirVpRecipe){
             .kind = AIR_VPR_FILL, .dst = dst, .lhs = res,
             .width = sw, .lane = -1, .bit = AIR_VEC_OR}))
-        return 0;
+        { unit_ok = 0; continue; }
     } else if (res.kind == AIR_VPO_MEM && res.idx == dst.idx) {
       /* Already written directly to dst by pref! */
     } else {
@@ -2120,11 +3321,65 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
       if (!air_vp_emit_recipe(p, (AirVpRecipe){
             .kind = AIR_VPR_COPY, .dst = dst, .lhs = res,
             .width = sw, .lane = -1, .bit = AIR_VEC_OR}))
-        return 0;
+        { unit_ok = 0; continue; }
     }
   }
 
-  return real_stores > 0 && p->nrecipes > 0 && air_vp_check_legality(f, p);
+  if (!p->has_start && unit_ok && nreal_stores > 0 && p->nrecipes > 0)
+    return air_vp_check_legality(f, p);
+
+  /* Fallback: detect hand-unrolled strided-K contiguous loops (K = 4 or 2),
+   * e.g. `dst[x*4 + 0..3] += src[x*4 + 0..3] * coeff`. */
+  if (nreal_stores == 4 || (!p->has_start && nreal_stores == 2)) {
+    unsigned K = nreal_stores;
+    const AirValue *s0 = &f->v[real_store_ids[0]];
+    unsigned sw = (unsigned)s0->aux & 15u;
+    if (sw && K * sw <= 16u && ((K * sw) & (K * sw - 1u)) == 0) {
+      unsigned base0 = 0, se0 = 0, le0 = 0;
+      int match = air_vp_affine_addr(&ctx, s0->a, p->index, sw, &base0, &se0, &le0, 0) &&
+                  se0 == K && le0 == 0;
+      for (unsigned l = 1; l < K && match; ++l) {
+        const AirValue *sl = &f->v[real_store_ids[l]];
+        unsigned bl = 0, sel = 0, lel = 0;
+        if (sl->aux != s0->aux ||
+            !air_vp_affine_addr(&ctx, sl->a, p->index, sw, &bl, &sel, &lel, 0) ||
+            sel != K || lel != l || !air_vp_same_root(f, base0, bl) ||
+            !air_vp_isomorphic_lane(&ctx, s0->b, sl->b, K, l, 0))
+          match = 0;
+      }
+      if (match) {
+        /* Reset partial plan state and lower lane 0 with stride_elems = K. */
+        p->naccesses = p->nrt_checks = p->aa_elided = 0;
+        p->nbcasts = p->ntemps = p->nrecipes = 0;
+        p->max_width = p->min_width = 0;
+        p->needs_scratch = 0;
+        p->unroll_lanes = K;
+        memset(ctx.val_opnd, 0, sizeof(ctx.val_opnd));
+        memset(ctx.val_width, 0, sizeof(ctx.val_width));
+        ctx.stride_elems = K;
+        unsigned dst_ai = air_vp_add_access(p, f, facts, have_aa, base0, sw,
+                                            0, 1, 0, real_store_ids[0]);
+        if (dst_ai != UINT_MAX) {
+          AirVpOpnd dst = {AIR_VPO_MEM, dst_ai};
+          AirVpOpnd res;
+          if (air_vp_lower_expr(&ctx, air_vp_resolve_local(&ctx, s0->b), sw, dst, &res, 0)) {
+            int ok = 1;
+            if (res.kind == AIR_VPO_BCAST)
+              ok = air_vp_emit_recipe(p, (AirVpRecipe){
+                  .kind = AIR_VPR_FILL, .dst = dst, .lhs = res,
+                  .width = sw, .lane = -1, .bit = AIR_VEC_OR});
+            else if (!(res.kind == AIR_VPO_MEM && res.idx == dst.idx))
+              ok = air_vp_emit_recipe(p, (AirVpRecipe){
+                  .kind = AIR_VPR_COPY, .dst = dst, .lhs = res,
+                  .width = sw, .lane = -1, .bit = AIR_VEC_OR});
+            if (ok && p->nrecipes > 0 && air_vp_check_legality(f, p))
+              return 1;
+          }
+        }
+      }
+    }
+  }
+  return 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -2139,6 +3394,8 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
   case AIR_VPR_FILL:
   case AIR_VPR_COPY:
     return 1; /* V128_BIN_MEM OR on all targets; V256_LANE_MEM OR on AVX2. */
+  case AIR_VPR_SPLAT_LOAD:
+    return tm->has_lane_ops && !wide && r->width == 4;
   case AIR_VPR_MASK:
   case AIR_VPR_SEARCH:
     return tm->has_cmp_mask && r->width < 8;
@@ -2179,6 +3436,11 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
       return r->width == 1;
     case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:
       return r->width == 2 || r->width == 4;
+    case AIR_LANE_SUBUS:
+      return r->width == 1 || r->width == 2;
+    case AIR_LANE_FADD: case AIR_LANE_FSUB:
+    case AIR_LANE_FMUL: case AIR_LANE_FDIV:
+      return r->width == 4 || r->width == 8;
     default:
       return 0;
     }
@@ -2194,6 +3456,8 @@ static unsigned air_vp_recipe_cost(const AirVpTargetModel *tm,
   switch (r->kind) {
   case AIR_VPR_FILL:
   case AIR_VPR_COPY:
+    return tm->vec_fill;
+  case AIR_VPR_SPLAT_LOAD:
     return tm->vec_fill;
   case AIR_VPR_WIDEN:
     return wide ? (tm->vec_widen > 2 ? tm->vec_widen - 2 : tm->vec_widen) : tm->vec_widen;
@@ -2213,10 +3477,13 @@ static unsigned air_vp_recipe_cost(const AirVpTargetModel *tm,
       return tm->vec_bin;
     case AIR_LANE_ANDN:
       return tm->vec_andn;
-    case AIR_LANE_ADD: case AIR_LANE_SUB:
+    case AIR_LANE_ADD: case AIR_LANE_SUB: case AIR_LANE_SUBUS:
+    case AIR_LANE_FADD: case AIR_LANE_FSUB:
       return tm->vec_lane;
-    case AIR_LANE_MUL:
+    case AIR_LANE_MUL: case AIR_LANE_FMUL:
       return tm->vec_mul;
+    case AIR_LANE_FDIV:
+      return tm->vec_mul * 3;
     case AIR_LANE_SHL: case AIR_LANE_SHR: case AIR_LANE_SAR:
       return tm->vec_shift;
     case AIR_LANE_ADDW32_LO: case AIR_LANE_ADDW32_HI:
@@ -2289,10 +3556,14 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
   unsigned best_vb = 16, best_uf = 1, best_min_trip = 0, best_est = 0;
   uint64_t best_sc = 0, best_vc = 0;
 
+  unsigned ul = p->unroll_lanes ? p->unroll_lanes : 1u;
+  int single_iter_vec = p->has_start && ul == 4u && p->max_width == 4u;
   for (unsigned wi = 0; wi < nwidths; ++wi) {
     unsigned vb = widths[wi];
-    unsigned vf = vb / p->max_width;
-    if (vf < 2u) continue;
+    if (single_iter_vec && vb != 16u) continue;
+    unsigned elem_vf = vb / p->max_width;
+    if (elem_vf < 2u || (elem_vf % ul) != 0) continue;
+    unsigned vf = elem_vf / ul;
     /* Check all recipes are legal at this vector width. */
     int legal = 1;
     unsigned chunk_cost = 0;
@@ -2307,6 +3578,7 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
     for (unsigned ui = 0; ui < 3; ++ui) {
       unsigned uf = ufs[ui];
       if (uf > max_uf) continue;
+      if (single_iter_vec && uf != 1u) continue;
       unsigned step = vf * uf;
       unsigned est_vals = air_vp_estimate_values(p, vb, uf);
       if (est_vals > max_val_cap) continue;
@@ -2339,9 +3611,10 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
       unsigned min_trip = (break_iters > min_chunks ? break_iters : min_chunks) * step;
       if (!p->has_const_trip && min_trip < step * AIR_CV_MIN_CHUNKS)
         min_trip = step * AIR_CV_MIN_CHUNKS;
+      if (single_iter_vec) min_trip = 2u;
 
       uint64_t N = p->has_const_trip ? p->const_trip : 256u;
-      if (p->has_const_trip && (N < step || N < 2u * vf)) continue;
+      if (p->has_const_trip && (N < step || (N < 2u * vf && p->nrecipes < 3u))) continue;
       uint64_t n_vec = N / step;
       uint64_t n_tail = p->has_const_trip ? (N % step) : ((step - 1u) / 2u);
       uint64_t sc_total = N * (uint64_t)sc_iter_c;
@@ -2378,7 +3651,7 @@ static int air_vp_select_vf_uf(AirVpPlan *p, const AirVpTargetModel *tm,
 
   p->vector_bytes = best_vb;
   p->wide = best_vb == 32u;
-  p->vf = best_vb / p->max_width;
+  p->vf = (best_vb / p->max_width) / ul;
   p->uf = best_uf;
   p->step = p->vf * p->uf;
   p->min_trip = best_min_trip;
@@ -2440,11 +3713,11 @@ static unsigned air_vp_scaled(AirFunction *w, unsigned i, unsigned width) {
   return air_vec_emit(w, (AirValue){.op = AIR_SHL, .type = AIR_U64, .a = i, .b = k});
 }
 
-static unsigned air_vp_emit_ext(AirFunction *w, unsigned n, unsigned width,
-                                unsigned ext_cache[4]) {
-  unsigned slot = (unsigned)__builtin_ctz(width);
+static unsigned air_vp_emit_ext(AirFunction *w, unsigned n, unsigned stride,
+                                unsigned ext_cache[5]) {
+  unsigned slot = (unsigned)__builtin_ctz(stride);
   if (ext_cache[slot] != UINT_MAX) return ext_cache[slot];
-  unsigned wv = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = width});
+  unsigned wv = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = stride});
   ext_cache[slot] = air_vec_emit(w, (AirValue){.op = AIR_MUL, .type = AIR_U64,
                                                .a = n, .b = wv});
   return ext_cache[slot];
@@ -2453,9 +3726,16 @@ static unsigned air_vp_emit_ext(AirFunction *w, unsigned n, unsigned width,
 static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
                               const AirVpPlan *p, unsigned *fail_out) {
   int forced = 0;
-  unsigned n = p->limit_is_const
-      ? air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->const_trip})
-      : air_vp_clone(w, f, p->limit_id, p, 0);
+  unsigned n;
+  if (p->is_countdown) {
+    n = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = p->index});
+    if (p->iv_narrow_sign == 2)
+      n = air_vec_emit(w, (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = n, .aux = 4});
+  } else {
+    n = p->limit_is_const
+        ? air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->const_trip})
+        : air_vp_clone(w, f, p->limit_id, p, 0);
+  }
   if (n == UINT_MAX) { n = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}); forced = 1; }
   unsigned fail = UINT_MAX;
 #define VP_OR_FAIL(cond) do { \
@@ -2465,29 +3745,97 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
                                            .a = fail, .b = _c}); \
   } while (0)
 
-  if (p->signed_header)
+  if (p->is_countdown) {
+    uint64_t max_count = UINT64_MAX / p->max_width;
+    if (p->iv_narrow_sign == 1 && max_count > (uint64_t)INT32_MAX)
+      max_count = (uint64_t)INT32_MAX;
+    if (p->iv_narrow_sign == 2 && max_count > (uint64_t)UINT32_MAX)
+      max_count = (uint64_t)UINT32_MAX;
+    VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+        .a = n, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->min_trip}),
+        .aux = AIR_CC_ULT}));
+    VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+        .a = n, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = max_count}),
+        .aux = AIR_CC_UGT}));
+    unsigned ptr = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = p->ptr_slot});
+    unsigned ext = air_vec_emit(w, (AirValue){.op = AIR_MUL, .type = AIR_U64, .a = n,
+        .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->max_width})});
+    if (p->ptr_backward) {
+      VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+          .a = ptr, .b = ext, .aux = AIR_CC_ULT}));
+    } else {
+      unsigned hi = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64,
+          .a = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = UINT64_MAX}),
+          .b = ext});
+      VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+          .a = ptr, .b = hi, .aux = AIR_CC_UGT}));
+    }
+    *fail_out = fail;
+    return;
+  }
+
+  unsigned start_v = UINT_MAX;
+  if (p->has_start) {
+    start_v = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = p->index});
+    if (p->signed_header) {
+      VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+          .a = start_v, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
+          .aux = AIR_CC_SLT}));
+      VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+          .a = n, .b = start_v, .aux = AIR_CC_SLT}));
+    } else {
+      VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+          .a = n, .b = start_v, .aux = AIR_CC_ULT}));
+    }
+  } else if (p->signed_header) {
     VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
         .a = n, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
         .aux = AIR_CC_SLT}));
+  }
 
-  uint64_t max_count = UINT64_MAX / p->max_width;
-  if (p->signed_header && max_count > (uint64_t)INT64_MAX)
-    max_count = (uint64_t)INT64_MAX;
-  if (p->iv_narrow_sign == 1 && max_count > (uint64_t)INT32_MAX)
-    max_count = (uint64_t)INT32_MAX;
-  if (p->iv_narrow_sign == 2 && max_count > (uint64_t)UINT32_MAX)
-    max_count = (uint64_t)UINT32_MAX;
+  if (p->limit_inclusive && !p->limit_is_const) {
+    uint64_t hi_lim = p->signed_header ? (uint64_t)INT64_MAX : UINT64_MAX;
+    VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+        .a = n, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = hi_lim}),
+        .aux = AIR_CC_UGE}));
+    n = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = n,
+        .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1})});
+  }
 
-  unsigned minv = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
-                                             .imm = p->min_trip});
-  VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-      .a = n, .b = minv, .aux = AIR_CC_ULT}));
-  unsigned maxn = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
-                                             .imm = max_count});
-  VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-      .a = n, .b = maxn, .aux = AIR_CC_UGT}));
+  unsigned ul = p->unroll_lanes ? p->unroll_lanes : 1u;
+  uint64_t max_count = UINT64_MAX / (p->max_width * ul);
+  if (p->signed_header && max_count > (uint64_t)INT64_MAX / ul)
+    max_count = (uint64_t)INT64_MAX / ul;
+  if (p->iv_narrow_sign == 1 && max_count > (uint64_t)INT32_MAX / ul)
+    max_count = (uint64_t)INT32_MAX / ul;
+  if (p->iv_narrow_sign == 2 && max_count > (uint64_t)UINT32_MAX / ul)
+    max_count = (uint64_t)UINT32_MAX / ul;
 
-  unsigned ext_cache[4] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
+  unsigned trip = n;
+  if (p->has_start) {
+    /* Also cap `n` (exclusive end) so `k * ul` never overflows 32-bit IV. */
+    VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+        .a = n, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = max_count}),
+        .aux = AIR_CC_UGT}));
+    trip = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = n, .b = start_v});
+  }
+
+  /* When const_trip is known and fits [min_trip, max_count], omit dead scalar
+   * bounds checks in the guard. */
+  int exact_const = p->has_const_trip && p->const_trip >= p->min_trip &&
+                    p->const_trip <= max_count;
+  if (!exact_const) {
+    unsigned minv = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                                               .imm = p->min_trip});
+    VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+        .a = trip, .b = minv, .aux = AIR_CC_ULT}));
+    unsigned maxn = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                                               .imm = max_count});
+    VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+        .a = trip, .b = maxn, .aux = AIR_CC_UGT}));
+  }
+
+  unsigned ext_cache[5] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
   unsigned maxv = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
                                              .imm = UINT64_MAX});
   int need_align16 = 0;
@@ -2496,35 +3844,66 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
         p->recipes[r].width == 4)
       need_align16 = 1;
 
+  /* Compute effective (start_addr, byte_extent) for every access. */
+  unsigned acc_base[AIR_VP_MAX_ACCESSES];
+  unsigned acc_ext[AIR_VP_MAX_ACCESSES];
+  for (unsigned j = 0; j < p->naccesses; ++j) {
+    const AirVpAccess *acc = &p->accesses[j];
+    unsigned stride = acc->width * ul;
+    unsigned base, ext;
+    if (acc->is_inv_vec) {
+      base = air_vp_clone(w, f, acc->base_id, p, 0);
+      ext = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 16});
+    } else if (acc->is_scalar_splat) {
+      unsigned iv0 = p->has_start ? start_v : air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64});
+      base = air_vp_clone_iv(w, f, acc->base_id, p, iv0, 0);
+      ext = air_vp_emit_ext(w, trip, acc->width, ext_cache);
+    } else {
+      base = air_vp_clone(w, f, acc->base_id, p, 0);
+      if (base != UINT_MAX && p->has_start) {
+        unsigned soff = air_vp_scaled(w, start_v, stride);
+        base = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = base, .b = soff});
+      }
+      ext = air_vp_emit_ext(w, trip, stride, ext_cache);
+    }
+    if (base == UINT_MAX) { base = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}); forced = 1; }
+    acc_base[j] = base;
+    acc_ext[j] = ext;
+  }
+
   /* Address-wrap, NULL (for 1-sided conditional stores), and alignment checks. */
   unsigned checked_base[AIR_VP_MAX_ACCESSES];
   unsigned checked_w[AIR_VP_MAX_ACCESSES];
   unsigned nchecked = 0;
   for (unsigned j = 0; j < p->naccesses; ++j) {
     const AirVpAccess *acc = &p->accesses[j];
+    unsigned stride = acc->is_inv_vec ? 16u : acc->is_scalar_splat ? acc->width : acc->width * ul;
     int dup = 0;
     for (unsigned k = 0; k < nchecked; ++k)
-      if (checked_w[k] == acc->width && air_vp_same_root(f, checked_base[k], acc->base_id)) {
+      if (!acc->is_inv_vec && !acc->is_scalar_splat && checked_w[k] == stride &&
+          air_vp_same_root(f, checked_base[k], acc->base_id)) {
         dup = 1; break;
       }
     if (dup && !acc->cond_only) continue;
-    unsigned base = air_vp_clone(w, f, acc->base_id, p, 0);
-    if (base == UINT_MAX) { base = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}); forced = 1; }
+    unsigned base = acc_base[j];
     if (!dup) {
       checked_base[nchecked] = acc->base_id;
-      checked_w[nchecked] = acc->width;
+      checked_w[nchecked] = stride;
       nchecked++;
-      unsigned ext = air_vp_emit_ext(w, n, acc->width, ext_cache);
-      unsigned hi = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64,
-                                               .a = maxv, .b = ext});
-      VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-          .a = base, .b = hi, .aux = AIR_CC_UGT}));
-      if (need_align16) {
-        unsigned low = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64,
-            .a = base, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 15})});
-        VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-            .a = low, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
-            .aux = AIR_CC_NE}));
+      if (!acc->frame_clean || need_align16) {
+        if (!acc->frame_clean) {
+          unsigned hi = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64,
+                                                   .a = maxv, .b = acc_ext[j]});
+          VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+              .a = base, .b = hi, .aux = AIR_CC_UGT}));
+        }
+        if (need_align16) {
+          unsigned low = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64,
+              .a = base, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 15})});
+          VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+              .a = low, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
+              .aux = AIR_CC_NE}));
+        }
       }
     }
     if (acc->cond_only) {
@@ -2547,13 +3926,10 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
   /* Runtime overlap checks for pairs NOT proved disjoint by air_aa_access_disjoint().
    * Exact asymmetric interval overlap: (W - R) < ext_R || (R - W) < ext_W. */
   for (unsigned k = 0; k < p->nrt_checks; ++k) {
-    const AirVpAccess *wa = &p->accesses[p->rt_checks[k].write_acc];
-    const AirVpAccess *oa = &p->accesses[p->rt_checks[k].other_acc];
-    unsigned wv = air_vp_clone(w, f, wa->base_id, p, 0);
-    unsigned ov = air_vp_clone(w, f, oa->base_id, p, 0);
-    if (wv == UINT_MAX || ov == UINT_MAX) { forced = 1; break; }
-    unsigned ext_w = air_vp_emit_ext(w, n, wa->width, ext_cache);
-    unsigned ext_o = air_vp_emit_ext(w, n, oa->width, ext_cache);
+    unsigned wi = p->rt_checks[k].write_acc;
+    unsigned oi = p->rt_checks[k].other_acc;
+    unsigned wv = acc_base[wi], ov = acc_base[oi];
+    unsigned ext_w = acc_ext[wi], ext_o = acc_ext[oi];
     unsigned d1 = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = wv, .b = ov});
     VP_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
         .a = d1, .b = ext_o, .aux = AIR_CC_ULT}));
@@ -2563,6 +3939,7 @@ static void air_vp_emit_guard(AirFunction *w, const AirFunction *f,
   }
 #undef VP_OR_FAIL
   if (forced) fail = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1});
+  else if (fail == UINT_MAX) fail = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0});
   *fail_out = fail;
 }
 
@@ -2583,14 +3960,36 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
   for (unsigned i = 0; i < p->nbcasts; ++i) {
     const AirVpBcast *bc = &p->bcasts[i];
     int64_t base_off = p->scratch + bc->scratch_off;
-    unsigned val;
+    if (p->hreduce && !bc->is_shift_count && !bc->clamp_max && bc->val_id != UINT_MAX &&
+        !bc->xor_signbit && f->v[bc->val_id].op == AIR_LOAD &&
+        ((unsigned)f->v[bc->val_id].aux & 15u) == bc->width) {
+      unsigned src_addr = air_vp_clone(w, f, f->v[bc->val_id].a, p, 0);
+      if (src_addr == UINT_MAX) return 0;
+      unsigned dst_addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+          .imm = (uint64_t)base_off});
+      air_vec_emit(w, (AirValue){.op = p->wide ? AIR_V256_LANE_MEM : AIR_V128_LANE_MEM,
+          .type = AIR_U64, .a = dst_addr, .b = src_addr, .c = src_addr,
+          .aux = AIR_LANE_SPLAT, .imm = bc->width});
+      continue;
+    }
+    unsigned val = 0;
     if (bc->val_id == UINT_MAX) {
-      uint64_t v = bc->imm_val;
-      if (bc->xor_signbit) v ^= UINT64_C(1) << (bc->width * 8 - 1);
-      val = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = v});
+      if (bc->is_shift_count) {
+        uint64_t v = bc->imm_val;
+        if (bc->xor_signbit) v ^= UINT64_C(1) << (bc->width * 8 - 1);
+        val = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = v});
+      }
     } else {
       val = air_vp_clone(w, f, bc->val_id, p, 0);
       if (val == UINT_MAX) return 0;
+      if (bc->clamp_max) {
+        uint64_t max_l = (UINT64_C(1) << (bc->width * 8)) - 1;
+        unsigned mv = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = max_l});
+        unsigned gt = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+                                                 .a = val, .b = mv, .aux = AIR_CC_UGT});
+        val = air_vec_emit(w, (AirValue){.op = AIR_SELECT, .type = AIR_U64,
+                                         .a = gt, .b = mv, .c = val});
+      }
       if (bc->xor_signbit) {
         unsigned sb = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
             .imm = UINT64_C(1) << (bc->width * 8 - 1)});
@@ -2605,7 +4004,8 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
       air_vec_emit(w, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = addr,
                                  .b = val, .aux = (int)bc->width});
     } else if (bc->val_id == UINT_MAX) {
-      /* Constant broadcast: pack into 8-byte stores! */
+      /* Constant broadcast: pack into 8-byte word and splat via one vector store
+       * on x64 to avoid partial-store-to-load forwarding stalls. */
       uint64_t lane_v = bc->imm_val;
       if (bc->xor_signbit) lane_v ^= UINT64_C(1) << (bc->width * 8 - 1);
       uint64_t mask = bc->width == 8 ? ~UINT64_C(0) : (UINT64_C(1) << (bc->width * 8)) - 1;
@@ -2613,19 +4013,50 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
       uint64_t rep = 0;
       for (unsigned k = 0; k < 8; k += bc->width) rep |= lane_v << (k * 8);
       unsigned rv = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = rep});
-      for (unsigned off = 0; off < p->vector_bytes; off += 8) {
+      if (p->hreduce) {
         unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
-            .imm = (uint64_t)(base_off + (int64_t)off)});
+            .imm = (uint64_t)base_off});
         air_vec_emit(w, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = addr,
                                    .b = rv, .aux = 8});
+        air_vec_emit(w, (AirValue){.op = p->wide ? AIR_V256_LANE_MEM : AIR_V128_LANE_MEM,
+            .type = AIR_U64, .a = addr, .b = addr, .c = addr,
+            .aux = AIR_LANE_SPLAT, .imm = 8});
+      } else {
+        for (unsigned off = 0; off < p->vector_bytes; off += 8) {
+          unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+              .imm = (uint64_t)(base_off + (int64_t)off)});
+          air_vec_emit(w, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = addr,
+                                     .b = rv, .aux = 8});
+        }
       }
+    } else if (p->hreduce && !bc->xor_signbit && f->v[bc->val_id].op == AIR_LOAD &&
+               ((unsigned)f->v[bc->val_id].aux & 15u) == bc->width) {
+      /* Direct memory-to-vector splat from the invariant frame/scalar address! */
+      unsigned src_addr = air_vp_clone(w, f, f->v[bc->val_id].a, p, 0);
+      if (src_addr == UINT_MAX) return 0;
+      unsigned dst_addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+          .imm = (uint64_t)base_off});
+      air_vec_emit(w, (AirValue){.op = p->wide ? AIR_V256_LANE_MEM : AIR_V128_LANE_MEM,
+          .type = AIR_U64, .a = dst_addr, .b = src_addr, .c = src_addr,
+          .aux = AIR_LANE_SPLAT, .imm = bc->width});
+    } else if (p->hreduce) {
+      /* Single scalar store + full-width vector splat: zero partial STLF stall. */
+      unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+          .imm = (uint64_t)base_off});
+      int st_aux = (int)bc->width | (bc->is_float ? 32 : 0);
+      air_vec_emit(w, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = addr,
+                                 .b = val, .aux = st_aux});
+      air_vec_emit(w, (AirValue){.op = p->wide ? AIR_V256_LANE_MEM : AIR_V128_LANE_MEM,
+          .type = AIR_U64, .a = addr, .b = addr, .c = addr,
+          .aux = AIR_LANE_SPLAT, .imm = bc->width});
     } else {
       unsigned nlanes = p->vector_bytes / bc->width;
+      int st_aux = (int)bc->width | (bc->is_float ? 32 : 0);
       for (unsigned j = 0; j < nlanes; ++j) {
         unsigned addr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
             .imm = (uint64_t)(base_off + (int64_t)j * bc->width)});
         air_vec_emit(w, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = addr,
-                                   .b = val, .aux = (int)bc->width});
+                                   .b = val, .aux = st_aux});
       }
     }
   }
@@ -2651,15 +4082,19 @@ static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
 
 static unsigned air_vp_opnd_addr(AirFunction *w, const AirFunction *f,
                                  const AirVpPlan *p, AirVpOpnd op,
-                                 unsigned u, unsigned idx_off[4]) {
+                                 unsigned u, unsigned idx_off[5]) {
   switch (op.kind) {
   case AIR_VPO_MEM: {
     const AirVpAccess *acc = &p->accesses[op.idx];
-    unsigned slot = (unsigned)__builtin_ctz(acc->width);
+    if (acc->is_inv_vec)
+      return air_vp_clone(w, f, acc->base_id, p, 0);
+    unsigned ul = p->unroll_lanes ? p->unroll_lanes : 1u;
+    unsigned stride = acc->width * ul;
+    unsigned slot = (unsigned)__builtin_ctz(stride);
     unsigned off = idx_off[slot];
     if (u) {
       unsigned delta = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
-          .imm = (uint64_t)u * p->vf * acc->width});
+          .imm = (uint64_t)u * p->vf * stride});
       off = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = off, .b = delta});
     }
     unsigned base = air_vp_clone(w, f, acc->base_id, p, 0);
@@ -2690,18 +4125,36 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
                                   const AirVpPlan *p) {
   unsigned i = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
                                           .imm = p->index});
-  /* Precompute scaled index i * width for every access width used. */
-  unsigned idx_off[4] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
+  /* Precompute scaled index i * (width * unroll_lanes) for every access stride. */
+  unsigned ul = p->unroll_lanes ? p->unroll_lanes : 1u;
+  unsigned idx_off[5] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
   for (unsigned a = 0; a < p->naccesses; ++a) {
-    unsigned slot = (unsigned)__builtin_ctz(p->accesses[a].width);
+    if (p->accesses[a].is_inv_vec || p->accesses[a].is_scalar_splat) continue;
+    unsigned stride = p->accesses[a].width * ul;
+    unsigned slot = (unsigned)__builtin_ctz(stride);
     if (idx_off[slot] == UINT_MAX)
-      idx_off[slot] = air_vp_scaled(w, i, p->accesses[a].width);
+      idx_off[slot] = air_vp_scaled(w, i, stride);
   }
 
   for (unsigned u = 0; u < p->uf; ++u) {
     for (unsigned ri = 0; ri < p->nrecipes; ++ri) {
       const AirVpRecipe *r = &p->recipes[ri];
       switch (r->kind) {
+      case AIR_VPR_SPLAT_LOAD: {
+        const AirVpAccess *acc = &p->accesses[r->lhs.idx];
+        unsigned iv_u = i;
+        if (u) {
+          iv_u = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = i,
+              .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                                              .imm = (uint64_t)u * p->vf})});
+        }
+        unsigned src = air_vp_clone_iv(w, f, acc->base_id, p, iv_u, 0);
+        unsigned dst = air_vp_opnd_addr(w, f, p, r->dst, u, idx_off);
+        if (src == UINT_MAX || dst == UINT_MAX) return UINT_MAX;
+        air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
+            .a = dst, .b = src, .c = src, .aux = AIR_LANE_SPLAT, .imm = r->width});
+        break;
+      }
       case AIR_VPR_FILL:
       case AIR_VPR_COPY: {
         unsigned dst = air_vp_opnd_addr(w, f, p, r->dst, u, idx_off);
@@ -2852,7 +4305,7 @@ static unsigned air_vp_emit_search_chunk(AirFunction *w, const AirFunction *f,
   const AirVpRecipe *r = &p->recipes[0];
   unsigned i = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
                                           .imm = p->index});
-  unsigned idx_off[4] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
+  unsigned idx_off[5] = {UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX};
   unsigned slot = (unsigned)__builtin_ctz(r->width);
   idx_off[slot] = air_vp_scaled(w, i, r->width);
   unsigned src = air_vp_opnd_addr(w, f, p, r->lhs, 0, idx_off);
@@ -3018,9 +4471,47 @@ static void air_vp_emit_fold(AirFunction *w, const AirVpPlan *p) {
   }
 }
 
+static unsigned air_vp_emit_countdown_chunk(AirFunction *w, const AirVpPlan *p) {
+  unsigned ptr = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
+                                            .imm = p->ptr_slot});
+  unsigned n = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
+                                          .imm = p->index});
+  if (p->iv_narrow_sign == 2)
+    n = air_vec_emit(w, (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = n, .aux = 4});
+  unsigned step_bytes = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+      .imm = (uint64_t)p->step * p->max_width});
+  unsigned p_next = air_vec_emit(w, (AirValue){
+      .op = p->ptr_backward ? AIR_SUB : AIR_ADD, .type = AIR_U64,
+      .a = ptr, .b = step_bytes});
+  unsigned base_ptr = p->ptr_backward ? p_next : ptr;
+
+  for (unsigned u = 0; u < p->uf; ++u) {
+    unsigned addr = base_ptr;
+    if (u) {
+      addr = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = base_ptr,
+          .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                                          .imm = (uint64_t)u * p->vector_bytes})});
+    }
+    for (unsigned ri = 0; ri < p->nrecipes; ++ri) {
+      const AirVpRecipe *r = &p->recipes[ri];
+      if (r->kind != AIR_VPR_BIN) return UINT_MAX;
+      unsigned rhs = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+          .imm = (uint64_t)(p->scratch + p->bcasts[r->rhs.idx].scratch_off)});
+      air_vec_emit(w, (AirValue){.op = p->wide ? AIR_V256_LANE_MEM : AIR_V128_LANE_MEM,
+          .type = AIR_U64, .a = addr, .b = addr, .c = rhs,
+          .aux = r->lane, .imm = r->width});
+    }
+  }
+  air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = p_next, .imm = p->ptr_slot});
+  unsigned n_next = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = n,
+      .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->step})});
+  air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = n_next, .imm = p->index});
+  return n_next;
+}
+
 static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
                                   const AirVpPlan *p, unsigned guard,
-                                  unsigned scalar_header) {
+                                  unsigned scalar_header, unsigned target_loop_exit) {
   unsigned init = guard + 1;
   unsigned vec = init + (p->needs_scratch ? 1 : 0);
 
@@ -3036,6 +4527,25 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
   }
 
   start = w->nv;
+  if (p->is_countdown) {
+    unsigned n_next = air_vp_emit_countdown_chunk(w, p);
+    if (n_next == UINT_MAX) return 0;
+    unsigned cond = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+        .a = n_next,
+        .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->step}),
+        .aux = AIR_CC_UGE});
+    w->block[w->nb++] = (AirBlock){start, w->nv, cond, vec, AIR_JNZ, 0};
+    /* If remaining count > 0, finish in scalar_header; else skip to loop_exit! */
+    start = w->nv;
+    unsigned rem = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = p->index});
+    unsigned has_rem = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+        .a = rem, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
+        .aux = AIR_CC_NE});
+    w->block[w->nb++] = (AirBlock){start, w->nv, has_rem, scalar_header, AIR_JNZ, 0};
+    start = w->nv;
+    w->block[w->nb++] = (AirBlock){start, w->nv, 0, target_loop_exit, AIR_JMP, 0};
+    return 1;
+  }
   if (p->is_search) {
     unsigned has;
     unsigned next = air_vp_emit_search_chunk(w, f, p, &has);
@@ -3047,6 +4557,9 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
         ? air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->const_trip})
         : air_vp_clone(w, f, p->limit_id, p, 0);
     if (n == UINT_MAX) n = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64});
+    else if (p->limit_inclusive && !p->limit_is_const)
+      n = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = n,
+          .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1})});
     unsigned mask = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
         .imm = ~((uint64_t)p->step - 1)});
     unsigned bulk = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64, .a = n, .b = mask});
@@ -3061,24 +4574,50 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
   } else {
     unsigned next = air_vp_emit_chunk(w, f, p);
     if (next == UINT_MAX) return 0;
-    unsigned n = p->limit_is_const
-        ? air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->const_trip})
-        : air_vp_clone(w, f, p->limit_id, p, 0);
-    if (n == UINT_MAX) n = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64});
-    unsigned mask = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
-        .imm = ~((uint64_t)p->step - 1)});
-    unsigned bulk = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64, .a = n, .b = mask});
-    unsigned cond = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-                                               .a = next, .b = bulk, .aux = AIR_CC_ULT});
-    w->block[w->nb++] = (AirBlock){start, w->nv, cond, vec, AIR_JNZ, 0};
-    if (p->nreds) {
-      start = w->nv;
-      air_vp_emit_fold(w, p);
-      w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
-    } else if (p->append_mode) {
-      /* In append mode, the block after `vec` is not `scalar_header`; jump explicitly. */
-      start = w->nv;
-      w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
+    if (p->has_const_trip && p->const_trip == p->step) {
+      /* Exact single vector execution: no backedge loop needed! */
+      unsigned after = p->nreds ? (w->nb + 1) : scalar_header;
+      if (!p->nreds && p->append_mode) {
+        /* Jump directly to the loop exit block, skipping scalar_header. */
+        const AirBlock *hb = &f->block[p->head];
+        after = (hb->target == p->body) ? (p->head + 1) : hb->target;
+      }
+      w->block[w->nb++] = (AirBlock){start, w->nv, 0, after, AIR_JMP, 0};
+      if (p->nreds) {
+        start = w->nv;
+        air_vp_emit_fold(w, p);
+        w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
+      } else if (p->append_mode) {
+        /* Preserve expected block count (unreachable empty block). */
+        w->block[w->nb++] = (AirBlock){w->nv, w->nv, 0, scalar_header, AIR_JMP, 0};
+      }
+    } else {
+      unsigned n = p->limit_is_const
+          ? air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = p->const_trip})
+          : air_vp_clone(w, f, p->limit_id, p, 0);
+      if (n == UINT_MAX) n = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64});
+      else if (p->limit_inclusive && !p->limit_is_const)
+        n = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = n,
+            .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1})});
+      unsigned bulk = n;
+      if (!p->has_start) {
+        unsigned mask = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+            .imm = ~((uint64_t)p->step - 1)});
+        bulk = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64, .a = n, .b = mask});
+      }
+      unsigned cond = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+          .a = next, .b = bulk,
+          .aux = (p->has_start && p->signed_header) ? AIR_CC_SLT : AIR_CC_ULT});
+      w->block[w->nb++] = (AirBlock){start, w->nv, cond, vec, AIR_JNZ, 0};
+      if (p->nreds) {
+        start = w->nv;
+        air_vp_emit_fold(w, p);
+        w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
+      } else if (p->append_mode) {
+        /* In append mode, the block after `vec` is not `scalar_header`; jump explicitly. */
+        start = w->nv;
+        w->block[w->nb++] = (AirBlock){start, w->nv, 0, scalar_header, AIR_JMP, 0};
+      }
     }
   }
   return 1;
@@ -3089,10 +4628,12 @@ static unsigned air_cv_shift(unsigned head, unsigned k, unsigned inserted) {
 }
 
 static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan *p) {
-  unsigned inserted = 2u + (p->nreds ? 1u : 0u) + (p->is_search ? 1u : 0u) +
-                      (p->needs_scratch ? 1u : 0u) +
-                      (p->append_mode && !p->nreds ? 1u : 0u);
-  if (f->nb + inserted > AIR_CFG_MAX_BLOCKS) return 0;
+  unsigned vec_blks = p->is_countdown
+      ? (4u + (p->needs_scratch ? 1u : 0u))
+      : (2u + (p->nreds ? 1u : 0u) + (p->is_search ? 1u : 0u) +
+         (p->needs_scratch ? 1u : 0u) + (p->append_mode && !p->nreds ? 1u : 0u));
+  unsigned inserted = vec_blks + (p->append_trampoline ? 2u : 0u);
+  if (f->nb + inserted > AIR_VP_MAX_BLOCKS) return 0;
 
   *w = *f;
   for (unsigned r = 0; r < p->nrecipes; ++r)
@@ -3113,12 +4654,21 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
     /* Append-mode: every original block and value keeps its exact index so
      * borrowed f->calls/call_args/switches/switch_cases remain valid! */
     unsigned guard = f->nb;
+    unsigned scalar_header = p->append_trampoline ? (guard + vec_blks) : p->head;
     for (unsigned k = 0; k < f->nb; ++k) {
       const AirBlock *b = &f->block[k];
+      if (p->append_trampoline && k == p->head) {
+        /* Keep exact value count via NOPs so call_args indices never shift. */
+        unsigned st = w->nv;
+        for (unsigned i = b->start; i < b->end; ++i)
+          w->v[w->nv++] = (AirValue){.op = AIR_NOP, .type = AIR_I64};
+        w->block[w->nb++] = (AirBlock){st, w->nv, 0, guard, AIR_JMP, b->line};
+        continue;
+      }
       for (unsigned i = b->start; i < b->end; ++i)
         w->v[w->nv++] = f->v[i];
       AirBlock out = *b;
-      if (k == p->pre) {
+      if (!p->append_trampoline && k == p->pre) {
         if (out.exit == AIR_NEXT && k + 1 == p->head) {
           out.exit = AIR_JMP;
           out.target = guard;
@@ -3129,16 +4679,40 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
           goto fail;
         }
       }
+      if (p->append_trampoline && k == p->latch &&
+          (out.exit == AIR_JMP || out.exit == AIR_JNZ) &&
+          out.target == p->head)
+        out.target = scalar_header;
       w->block[w->nb++] = out;
     }
-    if (!air_vp_emit_vec_blocks(w, f, p, guard, p->head)) goto fail;
+    if (!air_vp_emit_vec_blocks(w, f, p, guard, scalar_header, p->loop_exit)) goto fail;
+    if (p->append_trampoline) {
+      const AirBlock *hb = &f->block[p->head];
+      unsigned st = w->nv;
+      for (unsigned i = hb->start; i < hb->end; ++i) {
+        AirValue v = f->v[i];
+        int arity = air_arity(v.op);
+        if (arity >= 1) v.a = st + (v.a - hb->start);
+        if (arity >= 2) v.b = st + (v.b - hb->start);
+        if (arity >= 3) v.c = st + (v.c - hb->start);
+        w->v[w->nv++] = v;
+      }
+      AirBlock out = *hb;
+      out.start = st;
+      out.end = w->nv;
+      if (air_exit_has_value(out.exit)) out.result = st + (out.result - hb->start);
+      w->block[w->nb++] = out;
+      /* Fallthrough forwarder from cloned scalar_header to original head + 1. */
+      w->block[w->nb++] = (AirBlock){w->nv, w->nv, 0, p->head + 1, AIR_JMP, 0};
+    }
   } else {
     /* Insert-before-header mode: guard sits at block[p->head]. */
     unsigned scalar_header = p->head + inserted;
     unsigned guard = p->head;
+    unsigned target_exit = p->is_countdown ? air_cv_shift(p->head, p->loop_exit, inserted) : 0;
     for (unsigned k = 0; k < f->nb; ++k) {
       if (k == p->head) {
-        if (!air_vp_emit_vec_blocks(w, f, p, guard, scalar_header)) goto fail;
+        if (!air_vp_emit_vec_blocks(w, f, p, guard, scalar_header, target_exit)) goto fail;
       }
       const AirBlock *b = &f->block[k];
       unsigned start = w->nv;
@@ -3166,7 +4740,8 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
     goto fail;
   if (air_valid(w)) {
     if (getenv("AIR_CV_TRACE")) {
-      const char *shape = p->is_search ? "search" :
+      const char *shape = p->is_countdown ? "countdown" :
+                          p->is_search ? "search" :
                           p->has_if_conv ? "ifconv" :
                           p->nreds ? "reduce" :
                           (p->max_width != p->min_width) ? "mixed" :
@@ -3199,7 +4774,7 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
   if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64 &&
       target != AIR_TARGET_AARCH64 && target != AIR_TARGET_WASM32 &&
       target != AIR_TARGET_WASM64) return 0;
-  if (f->nb < 4 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_CV_MAX_FUNCTION ||
+  if (f->nb < 4 || f->nb > AIR_VP_MAX_BLOCKS || f->nv > AIR_CV_MAX_FUNCTION ||
       f->nasms || f->npins || f->bc_fail_fn || f->is_vararg) return 0;
   /* Guard against malformed synthetic tests with ncalls>0 && calls==NULL. */
   if ((f->ncalls && !f->calls) || (f->nswitches && !f->switches)) return 0;
@@ -3213,14 +4788,14 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
       break;
     }
 
-  AirCfg cfg;
-  uint64_t pred[AIR_CFG_MAX_BLOCKS] = {0};
-  if (!air_cfg_analyze_predecessors(f, &cfg, pred)) return 0;
+  AirVpCfg cfg;
+  if (!air_vp_cfg_build(f, &cfg)) return 0;
 
   AirVpTargetModel tm = air_vp_target_model(target, features);
   AirAaFacts aa_facts;
   int have_aa = air_aa_facts_build(f, &aa_facts);
-  int need_append = f->ncalls != 0 || f->nswitches != 0;
+  int need_append = f->ncalls != 0 || f->nswitches != 0 ||
+                    f->nb + 8u > AIR_CFG_MAX_BLOCKS;
 
   /* Plan every legal, profitable loop in the function and pick the highest
    * benefit-per-code-size candidate that fits the remaining budget. */
@@ -3230,20 +4805,32 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
 
   for (unsigned h = 1; h < f->nb; ++h) {
     AirVpPlan p;
-    if (!air_vp_match_cfg(f, &cfg, pred, h, &p)) continue;
+    int prebuilt = 0;
+    if (!air_vp_match_cfg(f, &cfg, h, &p)) {
+      if (air_vp_match_countdown(f, &cfg, &aa_facts, have_aa, h, &p))
+        prebuilt = 1;
+      else
+        continue;
+    }
     int use_append = need_append;
+    int use_tramp = 0;
     if (use_append) {
       const AirBlock *pb = &f->block[p.pre];
-      /* Append mode cannot redirect a JNZ fallthrough edge without rewriting pre. */
-      if (pb->exit == AIR_JNZ && pb->target != p.head) continue;
-      if (pb->exit != AIR_NEXT && pb->exit != AIR_JMP && pb->exit != AIR_JNZ) continue;
+      if (pb->exit == AIR_JNZ && pb->target != p.head) {
+        if (p.pre + 1 != p.head) continue;
+        use_tramp = 1;
+      } else if (pb->exit != AIR_NEXT && pb->exit != AIR_JMP && pb->exit != AIR_JNZ) {
+        continue;
+      }
     }
-    int ok = p.has_if_conv ? air_vp_build_if_conv(f, &aa_facts, have_aa, &p)
-                           : air_vp_build_straight(f, &aa_facts, have_aa, &p);
+    int ok = prebuilt ? 1
+                      : (p.has_if_conv ? air_vp_build_if_conv(f, &aa_facts, have_aa, &p)
+                                       : air_vp_build_straight(f, &aa_facts, have_aa, &p));
     if (!ok) continue;
     p.scalar_iter_cost = air_vp_estimate_scalar_cost(f, &p, &tm);
     if (!air_vp_select_vf_uf(&p, &tm, policy, rem_func_budget)) continue;
     p.append_mode = use_append;
+    p.append_trampoline = use_tramp;
     if (p.needs_scratch) p.scratch = -(int64_t)(f->frame_size + (int)p.scratch_bytes);
 
     uint64_t gain = p.scalar_cost > p.vec_cost ? p.scalar_cost - p.vec_cost : 0;
@@ -3255,6 +4842,7 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
     }
   }
 
+  air_vp_cfg_dispose(&cfg);
   if (have_aa) air_aa_facts_dispose(&aa_facts);
   if (!have_best) return 0;
   return air_vp_execute(f, w, &best);
@@ -3308,7 +4896,7 @@ static inline int air_vectorize_counted_loop_features(const AirFunction *f,
                                                       AirFunction *w,
                                                       AirTarget target,
                                                       unsigned features) {
-  AirCvPolicy policy = {AIR_CV_UNROLL, AIR_CV_MAX_NEW_VALUES, 4, 8192};
+  AirCvPolicy policy = {AIR_CV_UNROLL, AIR_CV_MAX_NEW_VALUES, 16, 16384};
   return air_vectorize_counted_loop_policy(f, w, target, features, &policy);
 }
 
@@ -3318,8 +4906,8 @@ static inline int air_vectorize_counted_loop(const AirFunction *f, AirFunction *
   AirCvPolicy policy = {
     f->loop_vectorize_unroll ? f->loop_vectorize_unroll : AIR_CV_UNROLL,
     f->loop_vectorize_max_values ? f->loop_vectorize_max_values : AIR_CV_MAX_NEW_VALUES,
-    f->loop_vectorize_max_loops ? f->loop_vectorize_max_loops : 4,
-    f->loop_vectorize_max_total ? f->loop_vectorize_max_total : 8192
+    f->loop_vectorize_max_loops ? f->loop_vectorize_max_loops : 16,
+    f->loop_vectorize_max_total ? f->loop_vectorize_max_total : 16384
   };
   return air_vectorize_counted_loop_policy(f, w, target, features, &policy);
 }

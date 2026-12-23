@@ -401,6 +401,26 @@ static void vm_vec_lane(unsigned aux, unsigned width, unsigned bytes,
     case AIR_LANE_XOR: r = x ^ y; break;
     case AIR_LANE_ADD: r = (x + y) & mask; break;
     case AIR_LANE_SUB: r = (x - y) & mask; break;
+    case AIR_LANE_SUBUS: r = x > y ? ((x - y) & mask) : 0; break;
+    case AIR_LANE_FADD: case AIR_LANE_FSUB:
+    case AIR_LANE_FMUL: case AIR_LANE_FDIV: {
+      if (width == 4) {
+        float fx, fy, fr;
+        memcpy(&fx, base + off, 4);
+        memcpy(&fy, rhs + off, 4);
+        fr = lane == AIR_LANE_FADD ? fx + fy : lane == AIR_LANE_FSUB ? fx - fy
+           : lane == AIR_LANE_FMUL ? fx * fy : fx / fy;
+        memcpy(dst + off, &fr, 4);
+      } else {
+        double dx, dy, dr;
+        memcpy(&dx, base + off, 8);
+        memcpy(&dy, rhs + off, 8);
+        dr = lane == AIR_LANE_FADD ? dx + dy : lane == AIR_LANE_FSUB ? dx - dy
+           : lane == AIR_LANE_FMUL ? dx * dy : dx / dy;
+        memcpy(dst + off, &dr, 8);
+      }
+      continue;
+    }
     case AIR_LANE_MIN_S:
     case AIR_LANE_MAX_S: {
       unsigned sh = 64 - width * 8;
@@ -2848,6 +2868,17 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
       }
       case AIR_V128_LANE_MEM: {
         unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+        if (lane == AIR_LANE_SPLAT) {
+          unsigned w = (unsigned)v->imm;
+          uint8_t sbuf[8] = {0}, dbuf[16] = {0};
+          status = air_vm_read(vm, rhs, sbuf, w);
+          if (status != AIR_INTERPRET_OK) goto cleanup;
+          for (unsigned off = 0; off < 16; off += w) memcpy(dbuf + off, sbuf, w);
+          status = air_vm_write(vm, a, dbuf, 16);
+          if (status != AIR_INTERPRET_OK) goto cleanup;
+          x = a;
+          break;
+        }
         if (lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S ||
             lane == AIR_LANE_NARROW) {
           unsigned sw = (unsigned)(v->imm & 15u), dw = (unsigned)((v->imm >> 4) & 15u);
@@ -2879,6 +2910,17 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
       }
       case AIR_V256_LANE_MEM: {
         unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+        if (lane == AIR_LANE_SPLAT) {
+          unsigned w = (unsigned)v->imm;
+          uint8_t sbuf[8] = {0}, dbuf[32] = {0};
+          status = air_vm_read(vm, rhs, sbuf, w);
+          if (status != AIR_INTERPRET_OK) goto cleanup;
+          for (unsigned off = 0; off < 32; off += w) memcpy(dbuf + off, sbuf, w);
+          status = air_vm_write(vm, a, dbuf, 32);
+          if (status != AIR_INTERPRET_OK) goto cleanup;
+          x = a;
+          break;
+        }
         if (lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S ||
             lane == AIR_LANE_NARROW) {
           unsigned sw = (unsigned)(v->imm & 15u), dw = (unsigned)((v->imm >> 4) & 15u);

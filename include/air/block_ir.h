@@ -423,7 +423,7 @@ static int air_valid(const AirFunction *f) {
         unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
         int is_conv = lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S ||
                       lane == AIR_LANE_NARROW;
-        if (lane > AIR_LANE_NARROW || v->type != AIR_U64 ||
+        if (lane > AIR_LANE_SPLAT || v->type != AIR_U64 ||
             air_int_width(f->v[v->a].type) != 64 ||
             air_int_width(f->v[v->b].type) != 64 ||
             air_int_width(f->v[v->c].type) != 64)
@@ -444,10 +444,16 @@ static int air_valid(const AirFunction *f) {
           if ((v->imm != 1 && v->imm != 2 && v->imm != 4 && v->imm != 8) ||
               ((unsigned)v->aux & AIR_LANE_ACCUMULATE &&
                !(lane == AIR_LANE_AND || lane == AIR_LANE_OR || lane == AIR_LANE_XOR ||
-                 lane == AIR_LANE_ADD || lane == AIR_LANE_ADDW32_LO ||
+                 lane == AIR_LANE_ADD || lane == AIR_LANE_SUB ||
+                 lane == AIR_LANE_FADD || lane == AIR_LANE_ADDW32_LO ||
                  lane == AIR_LANE_ADDW32_HI || lane == AIR_LANE_MADDW_LO ||
                  lane == AIR_LANE_MADDW_HI ||
                  (lane >= AIR_LANE_MIN_S && lane <= AIR_LANE_MAX_U))))
+            return 0;
+          if (lane == AIR_LANE_SUBUS && (v->imm != 1 && v->imm != 2))
+            return 0;
+          if (lane >= AIR_LANE_FADD && lane <= AIR_LANE_FDIV &&
+              (v->imm != 4 && v->imm != 8))
             return 0;
           if ((lane == AIR_LANE_ADDW32_LO || lane == AIR_LANE_ADDW32_HI) &&
               (!((unsigned)v->aux & AIR_LANE_ACCUMULATE) || v->imm != 4))
