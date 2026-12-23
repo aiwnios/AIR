@@ -40,7 +40,7 @@ typedef enum {
   FE_TARGET_WASM64 = 7
 } FeTarget;
 typedef struct {
-  bool c23,c2y,gnu,assembler_cpp,quiet,no_builtin_alloca,werror,hosted,plain_char_unsigned,short_wchar,short_enums,dump_macros,no_sse,keep_comments,auto_var_zero,strict_flex_arrays;
+  bool c23,c2y,gnu,assembler_cpp,quiet,no_builtin_alloca,werror,hosted,plain_char_unsigned,short_wchar,short_enums,dump_macros,no_sse,no_sse2,keep_comments,auto_var_zero,strict_flex_arrays;
   bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
   bool parse_target_pragmas, reject_fp_env_pragmas;
   bool march_avx, march_avx2, march_fma, march_bmi, march_bmi2, march_avx512;

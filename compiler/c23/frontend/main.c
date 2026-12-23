@@ -196,7 +196,13 @@ int main(int argc,char **argv) {
       else bmi_seq=++opt_seq;
       explicit_x64_isa=true;
     }
-    else if (!strcmp(a,"-mno-sse") || !strcmp(a,"-mno-sse2")) cir_options.no_sse=true;
+    else if (!strcmp(a,"-mno-sse")) cir_options.no_sse=true;
+    else if (!strcmp(a,"-mno-sse2")) {
+      /* SSE2 arithmetic is still required by the x86-64 SysV ABI (double
+         arguments and returns), so this only drops the SSE2-level
+         predefine and the passes that need full SSE2; it is not -mno-sse. */
+      o.no_sse2=true;
+    }
     else if (!strcmp(a,"-mno-80387") || !strcmp(a,"-mno-fp-ret-in-387")) cir_options.no_x87=true;
     else if (!strcmp(a,"-mlong-double-64")) { o.long_double_64=true; explicit_long_double=true; }
     else if (!strcmp(a,"-mlong-double-80")) { o.long_double_64=false; explicit_long_double=true; }
@@ -546,7 +552,7 @@ int main(int argc,char **argv) {
   if(shared_licm>0&&opt_tier<2)
     fe_error((SrcLoc){0},"--air-licm requires -O2 or -O3");
   /* Native-only policy. The emitter still certifies each C function. */
-  cir_options.frame_slp=!cir_options.no_sse &&
+  cir_options.frame_slp=!cir_options.no_sse && !o.no_sse2 &&
     (frame_slp>0 || (!frame_slp && opt_tier>=1));
   cir_options.shared_ssa=opt_tier>=1&&shared_ssa>=0;
   cir_options.leaf_ssa=opt_tier==1;

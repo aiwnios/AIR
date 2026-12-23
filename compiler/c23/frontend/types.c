@@ -220,7 +220,7 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
         p_expect(p,"(");a->mode=p_next(p);p_expect(p,")");
       } else if(vendor && attr_name(w,"vector_size")) {
         p_expect(p,"(");uint64_t size=constant(p);p_expect(p,")");
-        if(size!=16||!p->options||p->options->no_sse)
+        if(size!=16||!p->options||p->options->no_sse||p->options->no_sse2)
           fe_error(w.loc,"native vector_size requires 16 bytes and SSE on x86-64 SysV");
         a->vector_at=w;
       } else if(!foreign&&(attr_name(w,"reproducible")||attr_name(w,"unsequenced"))) {

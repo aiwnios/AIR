@@ -826,7 +826,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
       return 0;
     if(fe_eq(t,"__builtin_air_llvm_va_arg"))return p->opt->llvm_ir;
     if(p->opt->posit_types&&fe_posit_repr_builtin(t,NULL))return 1;
-    if(fe_eq(t,"__builtin_ia32_movntdq"))return !p->opt->no_sse;
+    if(fe_eq(t,"__builtin_ia32_movntdq"))return !p->opt->no_sse && !p->opt->no_sse2;
     if(fe_x64_crc32(t.text))return (p->x64_isa&FE_X64_CRC32)!=0;
     unsigned bmi=fe_x64_bmi(t.text);
     if(bmi)return (p->x64_isa&(air_x64_bmi_operation(bmi)<=AIR_BMI_BEXTR?FE_X64_BMI:FE_X64_BMI2))!=0;
@@ -3352,7 +3352,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
 #if defined(__x86_64__) || defined(AIR_C23_TARGET_X86_64_LINUX_ELF)
   if (!options->no_sse&&!options->assembler_i386&&options->target==FE_TARGET_X86_64) {
     from_string(p, "__SSE__ 1");
-    from_string(p, "__SSE2__ 1");
+    if (!options->no_sse2) from_string(p, "__SSE2__ 1");
     if (options->march_avx) from_string(p, "__AVX__ 1");
     if (options->march_avx2) from_string(p, "__AVX2__ 1");
     /* A -march macro is only advertised while the matching permission bit

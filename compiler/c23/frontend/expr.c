@@ -1416,7 +1416,7 @@ static Expr *builtin(Parser *p,Tok t){
         return e;
     }
     if(fe_eq(t,"__builtin_ia32_movntdq")){
-        if(!p->options||p->options->no_sse)
+        if(!p->options||p->options->no_sse||p->options->no_sse2)
             fe_error(t.loc,"__builtin_ia32_movntdq requires SSE2");
         p_expect(p,"(");Expr *dst=p_value(p_assignment(p));p_expect(p,",");
         Expr *source=p_value(p_assignment(p));p_expect(p,")");

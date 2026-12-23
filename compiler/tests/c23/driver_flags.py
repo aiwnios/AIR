@@ -136,6 +136,31 @@ def test_march_pragma_state():
         aircc(["-march=haswell", "-c", "p.c", "-o", "p.o"], d)
 
 
+def test_mno_sse2_keeps_sse():
+    """-mno-sse2 disables SSE2, not SSE1 or the x86-64 ABI."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        m = macros(["-mno-sse2"], d)
+        assert "__SSE__" in m and "__SSE2__" not in m, m
+        m = macros(["-mno-sse"], d)
+        assert "__SSE__" not in m and "__SSE2__" not in m, m
+        m = macros(["-mno-sse", "-mno-sse2"], d)
+        assert "__SSE__" not in m and "__SSE2__" not in m, m
+        (d / "dbl.c").write_text("double f(double x){return x+1.0;}\n")
+        aircc(["-mno-sse2", "-c", "dbl.c", "-o", "d.o"], d)
+        p = aircc(["-mno-sse", "-c", "dbl.c", "-o", "d2.o"], d, check=False)
+        assert p.returncode, "expected -mno-sse to reject an SSE return"
+        # SSE2-only features stay rejected under -mno-sse2.
+        (d / "v.c").write_text(
+            "typedef long long V __attribute__((vector_size(16)));\n"
+            "V v;\n")
+        aircc(["-c", "v.c", "-o", "v.o"], d)
+        assert aircc(["-mno-sse2", "-c", "v.c", "-o", "v.o"], d, check=False).returncode
+        (d / "b.c").write_text(
+            "#if __has_builtin(__builtin_ia32_movntdq)\n#error SSE2 on\n#endif\n")
+        aircc(["-mno-sse2", "-fsyntax-only", "b.c"], d)
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
