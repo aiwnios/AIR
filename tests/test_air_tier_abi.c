@@ -145,11 +145,16 @@ static void test_accessors_roundtrip(void) {
   air_tier_config_set_enable_live_pgo(&cfg, -1);
   air_tier_config_set_unroll_caps(&cfg, unroll);
   air_tier_config_set_slp_caps(&cfg, slp);
+  air_tier_config_set_vectorize_loops(&cfg, -1);
+  air_tier_config_set_vectorize_unroll(&cfg, 3);
+  air_tier_config_set_vectorize_max_values(&cfg, 96);
   assert(cfg.t0_threshold == 7 && cfg.t1_threshold == 8 && cfg.t2_threshold == 9);
   assert(strcmp(cfg.name, "abi") == 0);
   assert(cfg.direct_patch == 1 && cfg.enable_live_pgo == -1);
   assert(cfg.unroll_caps.max_trip == 3 && cfg.unroll_caps.max_growth_values == 11);
   assert(cfg.slp_caps.max_widenings == 2);
+  assert(cfg.vectorize_loops == -1 && cfg.vectorize_unroll == 3 &&
+         cfg.vectorize_max_values == 96);
 
   AirTierHost host;
   air_tier_host_init(&host);

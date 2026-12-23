@@ -279,7 +279,10 @@ void air_tier_host_init(AirTierHost *host);
   X(t3_slp_certificate, const AirSlpCertificate *) \
   X(disable_jump_thread, uint8_t) \
   X(disable_remat, uint8_t) \
-  X(telemetry, AirTierTelemetry *)
+  X(telemetry, AirTierTelemetry *) \
+  X(vectorize_loops, int) \
+  X(vectorize_unroll, uint8_t) \
+  X(vectorize_max_values, uint16_t)
 
 #define AIR_TIER_HOST_FIELDS(X) \
   X(ctx, void *) \
