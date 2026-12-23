@@ -26,6 +26,7 @@ typedef struct {
   unsigned earliest[2]; /* Earliest consumer in each cluster. */
   unsigned mask, options, next_ready;
   unsigned prefer[2];   /* Crossings to single-cluster consumers. */
+  uint8_t want_cluster; /* Bitmask (1=c0, 2=c1) of clusters already feeding this node. */
 } Node;
 
 typedef struct {
@@ -426,6 +427,8 @@ static void issue(Scheduler *s, unsigned id, unsigned ch) {
   for (unsigned j = g->node[id].head; j != NONE; j = g->edges[j].next) {
     const Edge *e = &g->edges[j];
     Node *next = &g->node[e->to];
+    if (e->other > e->own && ch < 6)
+      next->want_cluster |= (uint8_t)(1u << cluster);
     for (unsigned k = 0; k < 2; k++) {
       unsigned cycle = s->cycle + (cluster == k ? e->own : e->other);
       if (next->earliest[k] < cycle) next->earliest[k] = cycle;
@@ -449,11 +452,26 @@ static unsigned available(const Scheduler *s, unsigned id) {
 }
 
 static unsigned choose(const Scheduler *s, const Node *n, const AirE2kInsn *i,
-                       unsigned mask, const unsigned pressure[8]) {
+                       unsigned mask, const unsigned pressure[8], unsigned used) {
   unsigned best = NONE, score = NONE;
   unsigned pref_w = (s->pass == 1) ? 8u : 4u;
   int l1 = !!(s->opt_flags & (AIR_E2K_OPT_SCHED_L1 | AIR_E2K_OPT_SCHED_L2));
   int is_load = i->control == AIR_E2K_ALS && load_op(i->op);
+  unsigned c0_used = (unsigned)__builtin_popcount(used & 7u);
+  unsigned c1_used = (unsigned)__builtin_popcount(used & 0x38u);
+  /* Sibling-operand cluster co-location: if a consumer already has an operand
+   * scheduled in one cluster (and not the other), prefer that same cluster to
+   * avoid a 2-cycle cross-cluster forwarding penalty at the consumer. */
+  unsigned sib_pref = 0;
+  if (l1) {
+    for (unsigned j = n->head; j != NONE; j = s->g.edges[j].next) {
+      const Edge *e = &s->g.edges[j];
+      if (e->other > e->own) {
+        uint8_t wc = s->g.node[e->to].want_cluster;
+        if (wc == 1u || wc == 2u) sib_pref |= wc;
+      }
+    }
+  }
   for (unsigned ch = 0; ch < 8; ch++) {
     if (!(mask & (1u << ch))) continue;
     /* Leave scarce channels (especially ALC0 and ALC5) available for
@@ -463,6 +481,13 @@ static unsigned choose(const Scheduler *s, const Node *n, const AirE2kInsn *i,
       /* Preserve producer cluster affinity when one cluster is strictly earlier. */
       if (ch < 3 && n->earliest[1] < n->earliest[0]) cost += 6;
       if (ch >= 3 && n->earliest[0] < n->earliest[1]) cost += 6;
+      /* Co-locate with already-issued sibling operands when consumer prefers one cluster. */
+      if (sib_pref == 1u && ch >= 3) cost += 4;
+      if (sib_pref == 2u && ch < 3) cost += 4;
+      /* When neither cluster is strictly earlier, balance independent ops
+       * across both clusters so cluster 1 isn't starved on wide FP/ALU chains. */
+      if (n->earliest[0] == n->earliest[1] && sib_pref != 1u && sib_pref != 2u)
+        cost += (ch < 3 ? c0_used : c1_used) * (s->pass == 2 ? 2u : 1u);
       /* Prefer ALC0/ALC3 for loads so ALC2/ALC5 remain open for stores. */
       if (is_load && (ch == 2 || ch == 5)) cost += 3;
     }
@@ -522,7 +547,7 @@ static unsigned fill(Scheduler *s, AirE2kPacket *p, unsigned used) {
     const AirE2kInsn *i = &s->g.insn[id];
     if (p->bundle.prepare && i->control == AIR_E2K_PREP_MOVTD) mask = 0;
     while (mask) {
-      unsigned ch = choose(s, node, i, mask, pressure);
+      unsigned ch = choose(s, node, i, mask, pressure, used);
       AirE2kBundle trial = p->bundle;
       if (place(&trial, i, ch)) {
         p->bundle = trial;
@@ -609,6 +634,7 @@ static int run_pass(Scheduler *s, unsigned pass) {
     Node *node = &g->node[id];
     node->pending = node->init_pending;
     node->earliest[0] = node->earliest[1] = 0;
+    node->want_cluster = 0;
     node->next_ready = NONE;
     if (!node->pending) enqueue(s, id);
   }
@@ -716,7 +742,7 @@ static int schedule_internal(const AirE2kInsn *insn, unsigned n, unsigned iset,
    * - After pass 0, early-exit if already at the theoretical critical-path
    *   lower bound (cycles <= max_h + 1 and tight packet count) or <= 2 packets.
    * - Compute encoded byte sizes lazily only on exact cycle+packet ties. */
-  unsigned npasses = ((opt_flags & AIR_E2K_OPT_SCHED_L2) && n >= 6) ? 3u : 1u;
+  unsigned npasses = ((opt_flags & AIR_E2K_OPT_SCHED_L2) && n >= 10) ? 3u : 1u;
   unsigned lb_cycles = max_h + 1u;
   unsigned lb_pkts = (n + 5u) / 6u;
   AirE2kSchedule best = {0};
