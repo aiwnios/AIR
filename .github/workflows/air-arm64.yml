@@ -99,11 +99,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils clang gcc git make python3 qemu-user-static
+            binutils clang gcc git make python3 qemu-user qemu-user-static
           # TinyCC is optional; arm64_regression.py builds it from source.
           if apt-cache show tcc >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends tcc
           fi
+      - name: Resolve the x86-64 emulator
+        # Debian/Ubuntu ship qemu-x86_64 (qemu-user) or qemu-x86_64-static.
+        run: |
+          q=$(command -v qemu-x86_64 || command -v qemu-x86_64-static)
+          test -n "$q"
+          echo "QEMU_X86=$q" >> "$GITHUB_ENV"
       - name: Provide native AArch64 tool names for AIRcc
         # AIRcc runs under qemu-x86_64 but targets AArch64, so its default
         # aarch64-linux-gnu-* tools are the native ARM64 ones.
@@ -125,7 +131,7 @@ jobs:
           chmod +x aircc-bundle/aircc aircc-bundle/airc23-fe
           cat > "$RUNNER_TEMP/airc23-fe-qemu" <<EOF
           #!/bin/sh
-          exec qemu-x86_64 "$PWD/aircc-bundle/airc23-fe" "\$@"
+          exec "$QEMU_X86" "$PWD/aircc-bundle/airc23-fe" "\$@"
           EOF
           chmod +x "$RUNNER_TEMP/airc23-fe-qemu"
           {
@@ -136,15 +142,16 @@ jobs:
         run: |
           # Known AArch64 target gaps at main: Lua reaches glibc's
           # __uint128_t in asm/sigcontext.h and xxHash returns the
-          # XXH128_hash_t aggregate by value. Both are tracked as xfail so a
+          # XXH128_hash_t aggregate by value; the tcc-built Lua crashes on arm64.
+          # All three are tracked as xfail so a
           # new failure anywhere else still fails the job.
           python3 tests/c23/realbuild/arm64_regression.py \
             --out arm64-corpus-receipt \
             --source-cache "$RUNNER_TEMP/air-arm64-corpus" \
-            --cc-air "qemu-x86_64 $PWD/aircc-bundle/aircc" \
+            --cc-air "$QEMU_X86 $PWD/aircc-bundle/aircc" \
             --cc-gcc gcc --cc-clang clang \
             --required gcc,air \
-            --xfail lua:air,xxhash:air \
+            --xfail lua:air,xxhash:air,lua:tcc \
             --jobs 4
       - name: Upload the corpus receipt
         if: always()
