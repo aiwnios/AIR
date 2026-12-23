@@ -1053,6 +1053,12 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     const char *c=ops[i].constraint;
     if(isdigit((unsigned char)*c)||*c=='[')high[operand_index(loc,&c,ops,n)]=true;
   }
+  /* A legacy high-byte register cannot be encoded next to any operand that
+     needs a REX prefix. GCC therefore keeps every operand of an asm that
+     prints %h in the legacy a/b/c/d registers; do the same and reject when
+     more independent homes are required than those four registers provide. */
+  bool legacy_only=false;
+  for(unsigned i=0;i<n;i++)if(high[i])legacy_only=true;
   for(unsigned i=0;i<n;i++) {
     const char *fixed=ops[i].fixed_register;
     if(fe_asm_flag_constraint(ops[i].constraint)){requested[i]=-1;continue;}
@@ -1089,6 +1095,7 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     if(o->stack_pointer){
       /* A '+r' operand is the GNU/Kbuild balanced-stack convention. Do not
          make RSP allocatable, stage it through a GPR, or write it afterward. */
+      if(legacy_only)fe_error(loc,"asm using %%h cannot use the reserved stack register");
       b->loc=ASM_REGISTER;real[i]=4;
       continue;
     }
@@ -1154,6 +1161,13 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
         for(int r=0;r<4;r++)if(!(avoid&(1u<<r))){fixed=r;avoid|=1u<<r;break;}
         if(fixed<0)fe_error(loc,"no available legacy high-byte asm register");
       }else if(fixed>3)fe_error(loc,"high-byte asm operand requires a legacy a/b/c/d register");
+    }else if(legacy_only&&(b->loc==ASM_REGISTER||b->loc==ASM_MEMORY||b->loc==ASM_ADDRESS)){
+      /* Every register that the authored instruction can name has to stay
+         legacy-encodable while a high-byte operand is present. */
+      if(fixed<0){
+        for(int r=0;r<4;r++)if(!(avoid&(1u<<r))){fixed=r;avoid|=1u<<r;break;}
+        if(fixed<0)fe_error(loc,"asm using %%h needs more legacy a/b/c/d register homes than supported");
+      }else if(fixed>3)fe_error(loc,"asm using %%h requires every operand in a legacy a/b/c/d register");
     }
     b->load_input=b->loc==ASM_MEMORY || !o->output || plus;
     b->read_output=b->loc==ASM_REGISTER && o->output;
