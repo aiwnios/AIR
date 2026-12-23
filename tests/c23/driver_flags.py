@@ -323,6 +323,20 @@ def test_sysroot_is_cross_only():
         assert "--sysroot=/nonexistent" in p.stderr, p.stderr
 
 
+def test_llvm_rejects_isa_selection():
+    """Every explicit -m ISA switch is rejected in LLVM emission mode."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        for flag in ("-march=haswell", "-mavx", "-mavx2", "-mno-avx",
+                     "-msse", "-msse2", "-mno-sse2", "-mfma", "-mbmi",
+                     "-mmmx", "-m3dnow"):
+            p = aircc([flag, "-emit-llvm", "-S", "t.c", "-o", "t.ll"], d,
+                      check=False)
+            assert p.returncode, (flag, p.stderr)
+        aircc(["-emit-llvm", "-S", "t.c", "-o", "t.ll"], d)
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
