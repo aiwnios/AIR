@@ -964,11 +964,24 @@ static inline void x64_copy_run(X64Stream *s, unsigned dst, unsigned src,
 }
 
 static inline void x64_memcpy_small(X64Stream *s, unsigned dst, unsigned src,
-                                    unsigned tmp, unsigned xmm, size_t size,int use_sse) {
+                                    unsigned tmp, unsigned xmm, unsigned xmm2,
+                                    size_t size,int use_sse) {
   /* A single chunk loads every source byte before its only store. Even
    * overlapping and identical addresses need no direction check. */
   if (size == 1 || size == 2 || size == 4 || size == 8 || (size == 16 && use_sse)) {
     x64_copy_run(s, dst, src, tmp, xmm, size, 0,use_sse);
+    return;
+  }
+  /* Two overlapping 16-byte chunks cover 17..32 bytes. Every load precedes
+   * every store, so the copy stays correct for any source/destination
+   * overlap (memmove semantics) with no direction branch: the second store
+   * supplies the final value for the overlap. */
+  if (use_sse && size > 16 && size <= 32) {
+    int32_t tail = (int32_t)size - 16;
+    x64_movdqu_ldst(s, xmm, src, tail, 0);
+    x64_movdqu_ldst(s, xmm2, src, 0, 0);
+    x64_movdqu_ldst(s, xmm2, dst, 0, 1);
+    x64_movdqu_ldst(s, xmm, dst, tail, 1);
     return;
   }
   x64_cmp_rr(s, dst, src);

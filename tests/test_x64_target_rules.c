@@ -194,17 +194,26 @@ int main(void) {
     static const uint8_t word[] = {0x4c,0x8b,0x16, 0x4c,0x89,0x17};
     static const uint8_t vector[] = {0xf3,0x0f,0x6f,0x06, 0xf3,0x0f,0x7f,0x07};
     static const uint8_t direction[] = {0x48,0x39,0xf7};
+    /* 32 bytes with SSE2: two overlapping snapshot chunks, all loads before
+     * both stores, so no direction check is needed. */
+    static const uint8_t snapshot32[] = {
+      0xf3,0x0f,0x6f,0x46,0x10, 0xf3,0x0f,0x6f,0x0e,
+      0xf3,0x0f,0x7f,0x0f, 0xf3,0x0f,0x7f,0x47,0x10};
     uint8_t bytes[128];
     X64Stream stream = {.bytes=bytes,.cap=sizeof bytes};
-    x64_memcpy_small(&stream, 7, 6, 10, 0, 8, 0);
+    x64_memcpy_small(&stream, 7, 6, 10, 0, 1, 8, 0);
     assert(!stream.failed && stream.len==sizeof word && !memcmp(bytes,word,sizeof word));
     stream.len=0;
-    x64_memcpy_small(&stream, 7, 6, 10, 0, 16, 1);
+    x64_memcpy_small(&stream, 7, 6, 10, 0, 1, 16, 1);
     assert(!stream.failed && stream.len==sizeof vector && !memcmp(bytes,vector,sizeof vector));
     stream.len=0;
-    x64_memcpy_small(&stream, 7, 6, 10, 0, 16, 0);
+    x64_memcpy_small(&stream, 7, 6, 10, 0, 1, 16, 0);
     assert(!stream.failed && stream.len>sizeof direction &&
            !memcmp(bytes,direction,sizeof direction));
+    stream.len=0;
+    x64_memcpy_small(&stream, 7, 6, 10, 0, 1, 32, 1);
+    assert(!stream.failed && stream.len==sizeof snapshot32 &&
+           !memcmp(bytes,snapshot32,sizeof snapshot32));
   }
 
   return 0;

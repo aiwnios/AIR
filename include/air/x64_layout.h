@@ -4521,7 +4521,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_MEMCPY_SMALL: {
         unsigned dst = x64_read_gpr(s, f, a, L, v->a, L->tmp1);
         unsigned src = x64_read_gpr(s, f, a, L, v->b, L->tmp2);
-        x64_memcpy_small(s, dst, src, L->tmp0, x64_xmm_tmp0, (size_t)v->imm,!f->x64_no_sse);
+        x64_memcpy_small(s, dst, src, L->tmp0, x64_xmm_tmp0, x64_xmm_tmp1,
+                         (size_t)v->imm,!f->x64_no_sse);
         break;
       }
       case AIR_MEMSET_SMALL: {
