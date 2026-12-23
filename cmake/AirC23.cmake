@@ -1,3 +1,9 @@
+# Options are registered before the WASI/Emscripten branch returns so the
+# same knobs exist in every AIR C23 configuration.
+option(AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE "Lower proven x64 dispatch-local u32 byte slices directly to AIR" OFF)
+option(AIR_USE_MIMALLOC "Use bundled mimalloc in hosted AIRcc executables" ON)
+option(AIR_C23_DEFAULT_INTEGRATED_AS "Use AIR's integrated assembler by default on x86-64 ELF" ON)
+
 set(AIR_C23_WASI_HOST OFF)
 if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "WASI")
   set(AIR_C23_WASI_HOST ON)
@@ -66,7 +72,6 @@ endif()
 add_executable(airc23-fe "${AIRC23_SRC}/main.c" ${AIRC23_FE_CORE})
 target_compile_features(airc23-fe PRIVATE c_std_11)
 target_link_libraries(airc23-fe PRIVATE AIR::air m)
-option(AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE "Lower proven x64 dispatch-local u32 byte slices directly to AIR" OFF)
 if(AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE)
   target_compile_definitions(airc23-fe PRIVATE AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE=1)
 endif()
@@ -77,7 +82,6 @@ target_compile_features(aircc PRIVATE c_std_11)
 target_link_libraries(aircc PRIVATE AIR::air)
 # Allocator replacement is a hosted executable choice, not a requirement for
 # libair embedders or for code produced by aircc. The WASI route returned above.
-option(AIR_USE_MIMALLOC "Use bundled mimalloc in hosted AIRcc executables" ON)
 if(AIR_USE_MIMALLOC)
   find_package(Threads REQUIRED)
   set(AIR_MIMALLOC_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/mimalloc")
@@ -100,7 +104,6 @@ if(AIR_ENABLE_E2K_BACKEND)
   # The C23 E2K ELF packer reuses AIR's VLIW encoder for the entry trampoline.
   target_compile_definitions(aircc PRIVATE AIR_ENABLE_E2K_BACKEND=1)
 endif()
-option(AIR_C23_DEFAULT_INTEGRATED_AS "Use AIR's integrated assembler by default on x86-64 ELF" ON)
 if(AIR_C23_DEFAULT_INTEGRATED_AS)
   target_compile_definitions(aircc PRIVATE AIR_C23_DEFAULT_INTEGRATED_AS=1)
 else()
