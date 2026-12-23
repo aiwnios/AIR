@@ -3003,21 +3003,22 @@ static int schedule_window_apter64(const AirFunction *f,
   SchedIssueState top_iss = {0, 0, {0, 0, 0}};
   SchedIssueState bot_iss = {0, 0, {0, 0, 0}};
   unsigned unit_cap[3] = {t->alu_units, t->fp_units, t->mem_units};
-  /* A candidate depends only on its own side's state, so the side that was
-   * not just scheduled keeps every candidate unchanged. Cache them and only
-   * recompute a side when it is dirty; the comparison fold is replayed in
-   * the same ready order, so the chosen order is identical. */
-  SchedCand top_cache[SCHED_APTER_MAX], bot_cache[SCHED_APTER_MAX];
-  int top_dirty = 1, bot_dirty = 1;
+  /* Top candidates are always compared first with other top candidates.
+   * Their in-boundary ordering is lexicographic. A bottom pick leaves all
+   * top scores and the top frontier unchanged except for removing itself.
+   * Cache only the winner, recomputing when that winner is consumed. Do
+   * not reduce or reorder the bottom fold: its first comparison may be
+   * against a top candidate and uses different cross-boundary priorities. */
+  SchedCand top_best = {.valid = 0}, bot_cache[SCHED_APTER_MAX];
+  int bot_dirty = 1;
 
   while (top_pos < bot_pos) {
-    SchedCand best = {.valid = 0};
-    uint64_t tr = top_ready & ~sched_mask;
-    while (tr) {
-      unsigned u = (unsigned)__builtin_ctzll(tr);
-      tr &= tr - 1;
-      SchedCand c;
-      if (top_dirty) {
+    if (!top_best.valid || (sched_mask & (UINT64_C(1) << top_best.node))) {
+      top_best.valid = 0;
+      uint64_t tr = top_ready & ~sched_mask;
+      while (tr) {
+        unsigned u = (unsigned)__builtin_ctzll(tr);
+        tr &= tr - 1;
         int dg = 0, df = 0;
         if (rc[u] == RC_GPR && rem_top[u] > 0) dg++;
         else if (rc[u] == RC_FPR && rem_top[u] > 0) df++;
@@ -3030,17 +3031,14 @@ static int schedule_window_apter64(const AirFunction *f,
             else if (rc[op] == RC_FPR) df--;
           }
         }
-        c = make_sched_cand(u, 1, top_gpr, top_fpr, top_gpr + dg, top_fpr + df,
+        SchedCand c = make_sched_cand(u, 1, top_gpr, top_fpr, top_gpr + dg, top_fpr + df,
                             top_max_g, top_max_f, top_ready_cyc[u], top_iss.cyc,
                             top_iss.unit[unit[u]], unit_cap[unit[u]],
                             height[u], slack[u], t);
-        top_cache[u] = c;
-      } else {
-        c = top_cache[u];
+        if (cand_better(&c, &top_best)) top_best = c;
       }
-      if (cand_better(&c, &best)) best = c;
     }
-    top_dirty = 0;
+    SchedCand best = top_best;
 
     if (bidirectional) {
       uint64_t br = bot_ready & ~sched_mask;
@@ -3087,7 +3085,7 @@ static int schedule_window_apter64(const AirFunction *f,
 
     if (best.at_top) {
       order_out[top_pos++] = u;
-      top_dirty = 1;
+      top_best.valid = 0;
       top_done |= ubit;
       sched_issue_advance(&top_iss, top_ready_cyc[u], unit[u], t);
       if (rc[u] == RC_GPR && rem_top[u] > 0) top_gpr++;

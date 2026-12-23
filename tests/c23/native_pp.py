@@ -162,6 +162,17 @@ def main():
                 assert proc.returncode == 0, (proc.args, proc.stderr)
             return proc
 
+        # Default physical locations are already final; after an explicit
+        # logical location only the new file/line can appear in the diagnostic.
+        remapped = run('#define L __LINE__\nL\n#line 320 "virt.h"\nL\n#error position\n',
+                       "-E", "-P", diag="#error position")
+        assert "virt.h:321:2:" in remapped.stderr, remapped.stderr
+        # Count parentheses in the source-copy pass. A GAS comment starting
+        # beyond a 256-node slab boundary still cannot swallow the next line.
+        longasm = ".byte " + ",".join(["1"]*160) + " # ((\n.byte 7\n"
+        emitted = run(longasm, "-E", "-P", "--assembler-cpp")
+        assert emitted.stdout.splitlines()[-1] == ".byte 7", emitted.stdout
+
         # Diagnose both dangling delimiters, but not one inside an excluded group.
         quotes = run("#if 0\n'\n#endif\n1'2'\n\"\n", "-E",
                      diag="missing terminating ' character")

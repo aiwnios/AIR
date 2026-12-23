@@ -254,8 +254,10 @@ static void append(Seq *d, Seq s) {
 }
 /* Raw lexer/argument token arrays have no hidesets. Link contiguous pool
  * nodes in one pass, reconnecting at the actual slab boundary. */
-static void put_array(PP *p, Seq *s, const Tok *ts, size_t n, bool source) {
+static void put_array(PP *p, Seq *s, const Tok *ts, size_t n, unsigned *depth, bool assembler_cpp) {
   TokenPool *pool = p->pool;
+  unsigned parens=depth ? *depth : 0;
+  bool asm_comment=false;
   while (n) {
     if (pool->next == pool->end)
       refill_token_pool(p, pool);
@@ -271,7 +273,14 @@ static void put_array(PP *p, Seq *s, const Tok *ts, size_t n, bool source) {
       first[i].next = first + i + 1;
       first[i].t = ts[i];
       first[i].hide = NULL;
-      first[i].source_token = source;
+      first[i].source_token = depth != NULL;
+      if (depth && ts[i].kind == T_PUNCT) {
+        if (assembler_cpp && fe_eq(ts[i],"#")) asm_comment=true;
+        if (!asm_comment) {
+          if (ts[i].text[0]=='(') ++parens;
+          else if (parens && ts[i].text[0]==')') --parens;
+        }
+      }
     }
     pool->next += count;
     s->last = pool->next - 1;
@@ -279,10 +288,11 @@ static void put_array(PP *p, Seq *s, const Tok *ts, size_t n, bool source) {
     ts += count;
     n -= count;
   }
+  if (depth) *depth=parens;
 }
 static Seq seq(PP *p, const Tok *ts, size_t n) {
   Seq r = {0};
-  put_array(p, &r, ts, n, false);
+  put_array(p, &r, ts, n, NULL, false);
   return r;
 }
 enum { PP_LITERAL = -1, PP_PASTE = -2, PP_STRINGIFY = -3, PP_VA_OPT = -4, PP_COMMA = -5 };
@@ -2514,10 +2524,14 @@ static void process(PP *p, const char *path, const char *input, int idir,
         start < i ? lex.data[i - 1].loc.line : lex.data[i].loc.line;
     size_t n = i - start;
     Tok *d = lex.data + start;
-    for (size_t j = 0; j < n; ++j) {
-      d[j].loc.path = logical;
-      d[j].system_header = p->system_header;
-      d[j].loc.line = (unsigned)((int64_t)d[j].loc.line + delta);
+    /* The lexer already set the physical path/line and a clear system flag.
+     * Raw source (the common case) needs no second full write of each line. */
+    if (logical != path || delta || p->system_header) {
+      for (size_t j = 0; j < n; ++j) {
+        d[j].loc.path = logical;
+        d[j].system_header = p->system_header;
+        d[j].loc.line = (unsigned)((int64_t)d[j].loc.line + delta);
+      }
     }
     if (i < lex.len && lex.data[i].kind == T_NL) {
       physical = lex.data[i].loc.line;
@@ -2530,18 +2544,9 @@ static void process(PP *p, const char *path, const char *input, int idir,
       if (active) {
         if (pending.last)
           d[0].spaced = true;
-        put_array(p, &pending, d, n, true);
-        bool asm_comment = false;
-        for (size_t j = 0; j < n; ++j) {
-          if(p->opt->assembler_cpp&&fe_eq(d[j],"#"))asm_comment=true;
-          if(asm_comment)continue;
-          if (d[j].kind == T_PUNCT) {
-            if (d[j].text[0] == '(')
-              ++parens;
-            else if (parens && d[j].text[0] == ')')
-              --parens;
-          }
-        }
+        /* Count open parentheses while the raw records are already hot in
+         * the queue copy; comments end ASM delimiter tracking for this line. */
+        put_array(p, &pending, d, n, &parens, p->opt->assembler_cpp);
         /* Preserve assembly statement boundaries after physical splicing.
            CPP function arguments may span more than one logical line. */
         if(p->opt->assembler_cpp&&!parens)
