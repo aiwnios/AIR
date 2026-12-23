@@ -233,7 +233,7 @@ static void test_function_domains(void) {
   CASE("function skip_verify=2", x.f.skip_verify = 2);
   CASE("function x64_select bit 8", x.f.x64_select = 8);
   CASE("function target_features bit 512", x.f.target_features = 512);
-  CASE("function x64_opt_flags bit 17", x.f.x64_opt_flags = 1u << 17);
+  CASE("function x64_opt_flags bit 18", x.f.x64_opt_flags = 1u << 18);
   CASE("function npins=33", x.f.npins = 33);
   CASE("function pin_regs=32", do { x.f.npins = 1; x.f.pin_regs[0] = 32; } while (0));
   CASE("function frame_size=-1", x.f.frame_size = -1);
