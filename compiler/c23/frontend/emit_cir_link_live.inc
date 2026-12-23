@@ -88,3 +88,63 @@ static void cprune_unused_private_definitions(CirModule *m){
   m->len=out;
   free(l.names);free(l.queue);free(l.marked);
 }
+
+/* Same liveness contract as the function prune above, applied to global data:
+   a private object survives only when code, assembler text, another surviving
+   object or module metadata can still name it. Storage with an externally
+   visible identity is never a candidate. Runs after functions so definitions
+   dropped there no longer keep their data alive. */
+static void cprune_unused_private_data(CirModule *m,const Var *globals){
+  if(!m->prune_orphan_statics||!m->ndata)return;
+  CLinkLive l={.names=fe_alloc(m->ndata*sizeof *l.names),
+               .queue=fe_alloc(m->ndata*sizeof *l.queue),
+               .marked=fe_alloc(m->ndata*sizeof *l.marked)};
+  for(size_t j=0;j<m->ndata;j++){
+    const CirData *d=&m->data[j];
+    bool private_candidate=d->internal&&!d->retain&&!d->weak&&!d->section&&!d->tls;
+    if(!private_candidate){clink_mark(&l,j);continue;}
+    l.names[l.count++]=(CLinkFn){d->name,j};
+  }
+  if(!l.count){free(l.names);free(l.queue);free(l.marked);return;}
+  qsort(l.names,l.count,sizeof *l.names,clink_name_order);
+  /* Pins, explicit metadata and asm spellings root storage even when no C
+     instruction names it. */
+  for(const Var *v=globals;v;v=v->next){
+    if(v->attrs&&(v->attrs->used||v->attrs->retain||v->attrs->section||
+                  v->attrs->weak||v->attrs->alias||v->attrs->visibility))
+      clink_symbol(&l,linkname(v));
+    if(v->register_name)clink_symbol(&l,linkname(v));
+    if(v->asm_name)clink_symbol(&l,v->asm_name);
+    if(v->link_alias){clink_symbol(&l,linkname(v));clink_symbol(&l,linkname(v->link_alias));}
+  }
+  for(size_t j=0;j<m->file_asm.len;j++)clink_asm(&l,m->file_asm.data[j]);
+  for(size_t j=0;j<m->nlinks;j++){
+    clink_symbol(&l,m->links[j].name);clink_symbol(&l,m->links[j].target);
+  }
+  for(size_t j=0;j<m->nvisibility;j++)clink_symbol(&l,m->visibility[j].name);
+  for(size_t j=0;j<m->llvm_external_objects.len;j++)clink_symbol(&l,m->llvm_external_objects.data[j]);
+  for(size_t j=0;j<m->llvm_nprototypes;j++)clink_symbol(&l,m->llvm_prototypes[j].name);
+  for(size_t j=0;j<m->len;j++){
+    const CirFn *f=m->fns[j];
+    for(size_t b=0;b<f->len;b++)for(size_t k=0;k<f->blocks[b].len;k++){
+      const CirInst *in=&f->blocks[b].inst[k];
+      clink_symbol(&l,cir_symbol(in));
+      if(in->op==CIR_ASM){
+        const CirAsm *a=in->asm_data;
+        clink_asm(&l,a->text);
+        for(size_t o=0;o<a->nops;o++)clink_symbol(&l,a->ops[o].symbol);
+      }
+    }
+  }
+  for(size_t head=0;head<l.tail;head++){
+    const CirData *d=&m->data[l.queue[head]];
+    for(size_t k=0;k<d->nrelocs;k++){
+      clink_symbol(&l,d->relocs[k].symbol);
+      clink_symbol(&l,d->relocs[k].subtract);
+    }
+  }
+  size_t out=0;
+  for(size_t j=0;j<m->ndata;j++)if(l.marked[j])m->data[out++]=m->data[j];
+  m->ndata=out;
+  free(l.names);free(l.queue);free(l.marked);
+}

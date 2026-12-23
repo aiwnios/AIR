@@ -911,6 +911,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
   free(callbacks);
   cprivate_bool_branches(m);
   cprune_unused_private_definitions(m);
+  cprune_unused_private_data(m,globals);
   cinherit_kernel_init_section(m);
   m->literal_index=NULL;
   free(literal_index.slots);

@@ -664,6 +664,10 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_dead_cfg COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/dead-cfg/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_unused_globals COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/unused-globals/run.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}"
+        "$<TARGET_FILE:airc23-fe>")
       add_test(NAME air_c23_native_gnu_enum_range COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-enum-range/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
