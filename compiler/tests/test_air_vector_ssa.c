@@ -211,6 +211,7 @@ static void check_phi_split(int reg) {
     {.start=9,.end=14,.exit=AIR_RET,.result=13},
   };
   AirVar slots[4] = {{0}};
+  uint8_t abi[1] = {0};
   AirFunction f = {.v=v,.nv=14,.block=b,.nb=5,.vcap=64,.bcap=16,.varcap=reg?4:0,
                    .vars=slots,.frame_size=64,.argc=1};
   AirAllocation a = {0};
@@ -228,7 +229,6 @@ static void check_phi_split(int reg) {
     assert(v[12].op == AIR_V128_BIN_RR && v[12].b == 9 && v[12].c == 9);
     assert(v[14].op == AIR_FRAME_ADDR && v[15].op == AIR_V128_LOAD &&
            v[16].op == AIR_VSET && v[16].imm == 0);
-    uint8_t abi[1] = {0};
     f.param_f64 = abi;
     AirAllocation a2 = {0};
     X64Layout layout = {0};
