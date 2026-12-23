@@ -264,6 +264,11 @@ typedef struct {
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
   bool function_sections, data_sections;
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
+  bool block_provenance; /* Keep same-block private scalar definitions in SSA. */
+  bool var_home_reuse; /* Experimental whole-CFG callee-save home sharing. */
+  bool graph_labels; /* Admit verified block-leading label dispatch to graph allocation. */
+  bool call_affinity; /* Experimental outgoing SysV GPR hints; off by default. */
+  bool inner_mem2reg; /* Private initialized scalar homes defined after entry. */
   bool graph_regalloc; /* Selected native x64 allocation policy (default at -O3 only). */
   bool loop_idioms; /* Opt-in AIR counted-loop recognition (cfg_loop_idiom.h). */
   bool loop_vectorize; /* Opt-in AIR counted-loop vectorization (block_vectorize_counted.h). */

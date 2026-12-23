@@ -204,6 +204,14 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_driver_flags COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/driver_flags.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_driver_flags PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_var_home_reuse COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/var_home_reuse.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_var_home_reuse PROPERTIES SKIP_RETURN_CODE "77")
+    add_test(NAME air_c23_call_affinity COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/call_affinity.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_call_affinity PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_graph_regalloc COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/graph_regalloc_diff.py"
       --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}")
@@ -801,6 +809,10 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_x64_label_calls COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/test_x64_label_calls.py" --cc "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_x64_label_calls PROPERTIES TIMEOUT 60)
+    add_test(NAME air_c23_block_provenance COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/block_provenance.py" "$<TARGET_FILE:aircc>")
+    add_test(NAME air_c23_inner_mem2reg COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/inner_mem2reg.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_scoped_mem2reg_default COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scoped_mem2reg_default.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_native_preprocessing COMMAND "${CMAKE_COMMAND}" -E env

@@ -35,6 +35,7 @@ typedef struct {
   int alias;          /* negative for representative; otherwise a coalesced node */
   int split_call;     /* ordinary call position, only for a single-call candidate */
   unsigned uses;
+  uint16_t call_hints; /* soft palette colors, distinct from fixed ABI/home colors */
   uint8_t home_def;
   uint16_t hard; /* forbidden colors apart from call clobbers */
   uint8_t split;
@@ -294,26 +295,65 @@ static int x64g_skip_value(const AirFunction *f, const AirAllocation *a, unsigne
   }
 }
 
+/* A native computed goto enters at the marker's byte offset, not via a
+ * normal predecessor edge. Only admit block-entry labels: air_valid checks
+ * that every operand (including call arguments and terminators) is defined
+ * in that block. No temporary therefore needs a register/spill agreement
+ * between dispatch and target. Named variable homes stay function-wide;
+ * x64_plan_scalar_arg_homes snapshots incoming registers when it sees JMPI.
+ * Recheck the *scheduled* IR here even when a trusted caller skipped input
+ * verification. All other machine fragments retain the per-block allocator. */
+static int x64g_label_shape(const AirFunction *f, const X64Layout *L,
+                            int require_graph_mark) {
+  if (!f->nasms || !f->asms || L->opaque_asm || !air_valid(f)) return 0;
+  for (unsigned j = 0; j < f->nasms; j++) {
+    const AirRawAsm *m = &f->asms[j];
+    if (!air_x64_elf_label(m) || m->reloc_start != j || m->contract ||
+        m->memory || m->flags_read || m->flags_written || m->gpr_inputs ||
+        m->gpr_outputs || m->gpr_clobbers || m->fpr_clobbers ||
+        m->gpr_pinned || m->fpr_pinned) return 0;
+  }
+  unsigned labels = 0;
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    for (unsigned i = b->start; i < b->end; i++) {
+      if (f->v[i].op == AIR_RAW_ASM) {
+        if (i != b->start || (require_graph_mark && f->v[i].imm != AIR_X64_GRAPH_LABEL_MARK &&
+                              f->v[i].imm != AIR_X64_CLOSED_GRAPH_LABEL_MARK)) return 0;
+        labels++;
+      }
+    }
+  }
+  return labels == f->nasms;
+}
+
+/* Eligibility is a policy choice independent of the structural proof used
+ * by persistent named homes to form a conservative successor union. */
+static int x64g_label_dispatch(const AirFunction *f, const X64Layout *L) {
+  return x64g_label_shape(f, L, 1);
+}
+
 /* Reasons to decline: the per-block scan stays authoritative for these. */
 static int x64g_eligible(const AirFunction *f, const AirAllocation *a,
                          const X64Layout *L) {
   if (!f->nv || !f->nb) return 0;
   if (!f->is_aot && !(f->x64_opt_flags & AIR_X64_OPT_GRAPH_FAST_AOT)) return 0;
   if (f->nv > 262144u || f->nb > 65536u) return 0;
-  if (f->npins || f->nasms || f->has_setjmp || f->x64_gnu_setjmp ||
+  if (f->npins || f->has_setjmp || f->x64_gnu_setjmp ||
       f->is_vararg || f->sysv_ret_abi || f->x64_no_sse || f->x64_no_x87)
     return 0;
   if (!a->last || !a->reg || !a->spill || (f->nvars && (!a->var_reg || !a->var_slot))) return 0;
+  int indirect = 0;
   for (unsigned k = 0; k < f->nb; k++)
-    if (f->block[k].exit == AIR_JMPI) return 0;
+    if (f->block[k].exit == AIR_JMPI) { indirect = 1; break; }
+  if ((indirect || f->nasms) && !(indirect && x64g_label_dispatch(f, L))) return 0;
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *v = &f->v[i];
-    if (v->op == AIR_SYSV_VA_START || v->op == AIR_RAW_ASM ||
+    if (v->op == AIR_SYSV_VA_START || (v->op == AIR_RAW_ASM && !indirect) ||
         v->op == AIR_PIN_GET || v->op == AIR_PIN_SET || v->op == AIR_PIN_ADDR)
       return 0;
     if (v->op == AIR_ARG && f->param_f64[v->imm] == AIR_ARG_XMM128) return 0;
   }
-  (void)L;
   return 1;
 }
 
@@ -461,6 +501,8 @@ static void x64g_select(X64GGraph *gr, const int *stack, unsigned sp) {
       if (c >= 0 && ((palmask >> c) & 1) && !(used & (1u << (unsigned)c)))
         pick = c;
     }
+    unsigned hints = n->call_hints & palmask & ~used;
+    if (pick < 0 && hints) pick = __builtin_ctz(hints);
     if (pick < 0) {
       int npal = n->cls ? gr->xnpal : gr->gnpal;
       const int *pal = n->cls ? gr->xpal : gr->gpal;
@@ -538,6 +580,7 @@ static int x64g_coalesce(X64GGraph *gr) {
       b->alias = x;
       a->forbid |= b->forbid;
       a->hard |= b->hard;
+      a->call_hints |= b->call_hints;
       a->cost += b->cost;
       a->split_call = -1; /* A union may contain distinct call boundaries. */
       if (a->pref < 0) a->pref = b->pref;
@@ -589,6 +632,8 @@ static int x64g_run(X64GGraph *gr) {
     if (id < 0) goto done;
     X64GNode *n = &gr->g.n[id];
     n->id = i;
+    int hint = cls ? -1 : x64_outgoing_arg_hint(f, a, gr->L, i);
+    if (hint >= 0) n->call_hints = (uint16_t)(1u << (unsigned)hint);
     n->start = start;
     n->end = end;
     gr->node_of_value[i] = id;

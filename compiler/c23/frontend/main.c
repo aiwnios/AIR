@@ -99,6 +99,9 @@ int main(int argc,char **argv) {
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0;
+  bool call_affinity=false, var_home_reuse=false, block_provenance=false;
+  bool inner_mem2reg=false;
+  bool graph_labels=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int indirect_mem2reg=0;
   bool schedule_set=false;
@@ -290,6 +293,16 @@ int main(int argc,char **argv) {
       shared_ssa=!strcmp(a,"--air-global-ssa")?1:-1;
     else if(!strcmp(a,"--air-licm")||!strcmp(a,"--no-air-licm"))
       shared_licm=!strcmp(a,"--air-licm")?1:-1;
+    else if(!strcmp(a,"--air-c-block-provenance")) block_provenance=true;
+    else if(!strcmp(a,"--no-air-c-block-provenance")) block_provenance=false;
+    else if(!strcmp(a,"--air-var-home-reuse")) var_home_reuse=true;
+    else if(!strcmp(a,"--no-air-var-home-reuse")) var_home_reuse=false;
+    else if(!strcmp(a,"--air-call-affinity")) call_affinity=true;
+    else if(!strcmp(a,"--no-air-call-affinity")) call_affinity=false;
+    else if(!strcmp(a,"--air-c-inner-mem2reg")) inner_mem2reg=true;
+    else if(!strcmp(a,"--no-air-c-inner-mem2reg")) inner_mem2reg=false;
+    else if(!strcmp(a,"--air-graph-labels")) graph_labels=true;
+    else if(!strcmp(a,"--no-air-graph-labels")) graph_labels=false;
     else if(!strcmp(a,"--air-graph-regalloc")) graph_regalloc=1;
     else if(!strcmp(a,"--no-air-graph-regalloc")) graph_regalloc=0;
     else if(!strcmp(a,"--air-remat"))air_remat=1;
@@ -584,6 +597,11 @@ int main(int argc,char **argv) {
   cir_options.shared_ssa=opt_tier>=1&&shared_ssa>=0;
   cir_options.leaf_ssa=opt_tier==1;
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
+  cir_options.call_affinity=call_affinity;
+  cir_options.block_provenance=block_provenance&&opt_tier>=2;
+  cir_options.var_home_reuse=var_home_reuse;
+  cir_options.inner_mem2reg=inner_mem2reg&&opt_tier>=2;
+  cir_options.graph_labels=graph_labels;
   cir_options.graph_regalloc=graph_regalloc<0 ? opt_tier==3 : graph_regalloc!=0;
   if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
   /* Tier 1/2 and AOT get the bounded allocator extras by default; an

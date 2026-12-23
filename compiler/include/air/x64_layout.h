@@ -962,6 +962,26 @@ static inline int x64_parallel_call_ok(const AirFunction *f, const X64Layout *L,
   return 1;
 }
 
+/* Soft preference only. The half-open last-use index identifies at most one
+ * call to inspect; confirm the SSA id is really its argument (not the callee).
+ * Use only the scalar SysV path whose parallel mover skips identity moves.
+ * A repeated argument can eliminate one move, so prefer its first position. */
+static inline int x64_outgoing_arg_hint(const AirFunction *f, const AirAllocation *a,
+                                        const X64Layout *L, unsigned id) {
+  unsigned end = a->last[id];
+  if (!(f->x64_opt_flags & AIR_X64_OPT_CALL_AFFINITY) || AIR_X64_WIN64 ||
+      L->abi.explicit_profile || L->classic_pop || !end || end > f->nv ||
+      f->v[end - 1].op != AIR_CALL)
+    return -1;
+  const AirCall *c = &f->calls[f->v[end - 1].aux];
+  if (c->x64_ms_abi || c->x64_tls_gd || c->is_vararg || c->is_sibling_tail ||
+      c->nargs > L->abi.n_int_args || !x64_parallel_call_ok(f, L, c))
+    return -1;
+  for (unsigned j = 0; j < c->nargs; j++)
+    if (f->call_args[c->arg_start + j].val == id) return L->abi.int_args[j];
+  return -1;
+}
+
 /* A backward edge gives a cheap estimate of where slot traffic repeats.
  * Count only live virtual accesses. The lexical range may include cold
  * blocks, so this is a register preference, never a correctness fact. */
@@ -1005,6 +1025,7 @@ static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
 }
 
 #include "x64_graph_alloc.h"
+#include "x64_var_homes.h"
 
 /* Cost in emitted instructions to recompute value i at a use, or zero when it
  * is not a rematerialization candidate. Keep this to one flag-preserving
@@ -1288,6 +1309,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     a->saved_gprs |= (uint16_t)(1u << (unsigned)avail_cs[c]);
   }
 
+  if ((f->x64_opt_flags & AIR_X64_OPT_VAR_HOME_REUSE) && !classic && !leaf_vars)
+    x64vh_reuse(f, a, L);
   /* Promote hottest AIR_F64 AirVars to XMM registers (callee-saved xmm6..15 on
    * Win64; caller-saved xmm4..13 in call-free SysV functions). */
   uint16_t xmm_var_mask = 0;
@@ -1722,6 +1745,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
             }
           }
         }
+        int hint = coalesced ? -1 : x64_outgoing_arg_hint(f, a, L, i);
+        int pick = -1;
         for (int j = 0; !coalesced && j < ngpr; j++) {
           int r = gpr_pool[j];
           if (i < last_arg_pos && (incoming_gpr_mask & (1u << (unsigned)r)))
@@ -1732,10 +1757,13 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           if (precise_asm && x64_clobber_blocks_reg(rec, (unsigned)r, 0))
             continue;
           if (g_until[j] <= i) {
-            a->reg[i] = r;
-            g_until[j] = end_use;
-            break;
+            if (pick < 0) pick = j;
+            if (hint < 0 || r == hint) { pick = j; break; }
           }
+        }
+        if (pick >= 0) {
+          a->reg[i] = gpr_pool[pick];
+          g_until[pick] = end_use;
         }
       }
       if (a->reg[i] < 0) {

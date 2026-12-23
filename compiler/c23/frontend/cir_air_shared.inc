@@ -190,6 +190,13 @@ static void cir_stage_shared_function(Fn *s) {
           },
           .source_id = i->id,
         };
+        /* Preserve the scalar storage type and stable home ID for shared
+         * consumers even when the native path emits no frame address. */
+        if(i->id && s->values[i->id].block_value){
+          home.kind=AIR_CIR_HOME_BLOCK_VALUE;
+          home.storage_type=cir_type_to_shared(s->values[i->id].type);
+          home.storage_type.align=(uint32_t)i->hi;
+        }
         uint32_t hid = air_cir_home_add(a, home);
         n->home_id = hid;
         n->imm = i->imm;
@@ -261,8 +268,14 @@ static void cir_stage_shared_function(Fn *s) {
         n->b = s->values[i->b].shared_node;
       if (i->op == CIR_ATOMIC_OP && i->imm == C_ATOMIC_COMPARE && i->hi)
         n->c = s->values[(CirId)i->hi].shared_node;
-      if ((i->op == CIR_LOAD || i->op == CIR_STORE) && i->a && s->values[i->a].shared_home)
-        n->home_id = s->values[i->a].shared_home;
+      if ((i->op == CIR_LOAD || i->op == CIR_STORE) && i->a && s->values[i->a].shared_home){
+        Value *home=&s->values[i->a];
+        n->home_id=home->shared_home;
+        if(home->block_value){
+          if(i->op==CIR_STORE)home->block_def_node=n->b;
+          else n->c=home->block_def_node;
+        }
+      }
       if (i->op == CIR_CALL) {
         size_t nargs = cir_nargs(i);
         const CirId *cargs = cir_args(i);

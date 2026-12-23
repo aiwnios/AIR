@@ -79,13 +79,13 @@ typedef struct {
   unsigned block,av,var;
   CirId entry_writer;
   int fixed_frame_offset;
-  unsigned materialized_block;
+  union {unsigned materialized_block;int32_t block_def_node;}; /* disjoint home policies */
   int32_t shared_node;
   uint32_t shared_home;
   bool fixed_frame;
   bool exported,entry_candidate,entry_read,virtual_local;
   uint8_t private_bytes;
-  bool entry_pointer, reject_pointer;
+  bool entry_pointer, reject_pointer, block_value;
   CirType type;
 } Value;
 struct AsmPlacement;
@@ -107,7 +107,10 @@ typedef struct {
   PlacementMark *placement_marks,**asm_proof;
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg;
-  unsigned promoted_locals;
+  unsigned promoted_locals,block_homes,block_reads,block_writes;
+  bool block_provenance;
+  unsigned inner_promoted;
+  bool inner_mem2reg;
   bool rematerialize_frame;
   bool wasm_table; /* function address taken or indirect call lowered */
   bool wasm_object; /* relocatable Wasm object output */
@@ -695,6 +698,19 @@ static unsigned lower(Fn *s,const CirInst *i) {
     s->stored_local=0;
     if(forward)return normalize(s,s->stored_value,i->type);
   }
+  if(s->block_homes){
+    if(i->op==CIR_LOCAL&&s->values[i->id].block_value)return 0;
+    if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].block_value){
+      /* All uses of this address are in one block; its first use on
+         every entry is a full typed store. Keep the immutable AIR value
+         produced at the most recent store, not an address or AirVar. */
+      Value *home=&s->values[i->a];
+      if(i->op==CIR_LOAD){++s->block_reads;return home->av;}
+      ++s->block_writes;
+      home->av=normalize(s,get(s,i->b),i->type);
+      return 0;
+    }
+  }
   if(i->op==CIR_LOCAL&&s->values[i->id].virtual_local)return 0;
   if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].virtual_local){
     Value *v=&s->values[i->a];
@@ -1068,6 +1084,59 @@ static bool invert_for_fallthrough(const Fn *s,const CirInst *term,CirId next){
 #include "cir_air_mem2reg.inc"
 #include "cir_air_scoped_mem2reg.inc"
 
+/* Typed block-local reaching definitions. The whole-function use walk in
+ * local_use already revoked private_bytes on every pointer escape, partial
+ * access, volatile/atomic access, argument, asm operand, and derived pointer.
+ * One single-entry block therefore suffices: calls and other ordinary memory
+ * operations cannot access this unexposed C object. No CFG PHIs, stack-slot
+ * guesses, serialized facts, or changes to the immutable CIR are needed. */
+static void plan_block_provenance(Fn *s){
+  typedef struct {unsigned block;CirId first_value;bool read;} Home;
+  const CirFn *c=s->src;
+#if AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
+  /* These independent compile-time experiments may bypass lower(). */
+  return;
+#endif
+  if(!s->block_provenance||!s->forward_local_stores||!s->rematerialize_frame||
+     c->next_id>65536)return;
+  Home *homes=calloc(c->next_id,sizeof *homes);
+  if(!homes)return;
+  for(unsigned b=0;b<c->len;b++){
+    const CirBlock *cb=&c->blocks[b];
+    for(size_t k=0;k<cb->len;k++){
+      const CirInst *i=&cb->inst[k];
+      /* Do not assume the block has one entry for an interior asm label. */
+      if((i->op==CIR_LABEL_MARK&&k)||i->op==CIR_STACK_SAVE||
+         i->op==CIR_STACK_RESTORE||i->op==CIR_VLA_ALLOC||i->op==CIR_ALLOCA||
+         i->op==CIR_GNU_SETJMP||i->op==CIR_GNU_LONGJMP)goto done;
+      if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
+      Value *v=&s->values[i->a];
+      if(!v->private_bytes||v->entry_writer)continue;
+      Home *h=&homes[i->a];
+      if(h->block==UINT_MAX)continue;
+      if(!h->block){
+        if(i->op!=CIR_STORE){h->block=UINT_MAX;continue;}
+        h->block=b+1;h->first_value=i->b;
+      }
+      if(h->block!=b+1||i->type.abi||
+         !same_forwarded_type(s->values[h->first_value].type,i->type)||
+         (i->op==CIR_STORE&&(s->values[i->b].type.abi||
+                             !same_forwarded_type(i->type,s->values[i->b].type))))
+        h->block=UINT_MAX;
+      else if(i->op==CIR_LOAD)h->read=true;
+    }
+  }
+  for(unsigned id=1;id<c->next_id;id++){
+    if(homes[id].block==UINT_MAX||!homes[id].read)continue;
+    Value *v=&s->values[id];
+    if(v->virtual_local)--s->promoted_locals;
+    v->fixed_frame=v->exported=v->virtual_local=false;
+    v->block_value=true;v->type=s->values[homes[id].first_value].type;++s->block_homes;
+  }
+done:
+  free(homes);
+}
+
 static void prepare(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;
   bool private_frame_only=false,large_switch=false;
@@ -1170,6 +1239,7 @@ static void prepare(Fn *s) {
       }
     }
   }
+  plan_block_provenance(s);
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)s->values[n].var=f->nvars++;
   f->vars=calloc(f->nvars?f->nvars:1,sizeof *f->vars); f->varcap=f->nvars;
   if(!f->vars||!f->block)fe_error(s->at,"out of memory");
@@ -2419,6 +2489,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,options,false,false);
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
+      s.block_provenance=options->block_provenance&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
+      s.inner_mem2reg=options->inner_mem2reg&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.indirect_mem2reg=options->indirect_mem2reg;
       s.rematerialize_frame=s.forward_local_stores&&!options->debug_input&&
         !options->async_unwind&&!s.src->variadic&&!s.src->has_alloca&&!s.src->noipa;
@@ -2490,6 +2562,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        (unsigned)s.f.frame_size>options->warn_frame_gt)
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
+    if(s.verbose_asm&&s.block_provenance)
+      fprintf(out,"\t# AIR C block provenance %s: homes=%u reads=%u writes=%u\n",
+              s.src->name,s.block_homes,s.block_reads,s.block_writes);
+    if(s.verbose_asm&&s.inner_mem2reg)
+      fprintf(out,"\t# AIR C nonentry initialization %s: homes=%u\n",s.src->name,s.inner_promoted);
     if(s.verbose_asm&&s.scoped_mem2reg)
       fprintf(out,"\t%s AIR scoped C mem2reg %s: locals=%u\n",
               s.target==CIR_TARGET_X86_64?"#":"//",s.src->name,s.promoted_locals);
@@ -2509,6 +2586,28 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
       if((s.verbose_asm&&s.f.x64_opt_flags)||options->opt_stats)s.f.x64_opt_stats=&shared_stats;
     }
+    /* S_LABEL lowers each address-taken GNU C label to a verifier-checked
+     * block-leading CIR_LABEL_MARK. An otherwise well-defined goto *p can
+     * only enter a label in this function; the backend also includes LADDR.
+     * Raw assembly is not covered by this promise and is rejected there. */
+    if(s.target==CIR_TARGET_X86_64&&options&&!s.src->ms_abi&&
+       (options->var_home_reuse||options->graph_labels)){
+      if(options->var_home_reuse)s.f.x64_opt_flags|=AIR_X64_OPT_VAR_HOME_REUSE;
+      /* Keep the native label-shaped graph experiment independent of named
+       * homes. Reuse this zero-byte marker's otherwise unused immediate;
+       * no AirFunction layout, flag budget or wire version changes. */
+      uint64_t mark=options->graph_labels?
+        (options->var_home_reuse?AIR_X64_CLOSED_GRAPH_LABEL_MARK:AIR_X64_GRAPH_LABEL_MARK):
+        AIR_X64_CLOSED_LABEL_MARK;
+      for(unsigned vi=0;vi<s.f.nv;vi++){
+        AirValue *v=&s.f.v[vi];
+        if(v->op==AIR_RAW_ASM && air_x64_elf_label(&s.f.asms[v->aux]))
+          v->imm=mark;
+      }
+      if(s.verbose_asm||options->opt_stats)s.f.x64_opt_stats=&shared_stats;
+    }
+    if(s.target==CIR_TARGET_X86_64&&options&&options->call_affinity&&!s.src->ms_abi)
+      s.f.x64_opt_flags|=AIR_X64_OPT_CALL_AFFINITY;
     if(s.target==CIR_TARGET_X86_64&&options&&options->graph_regalloc&&!s.src->ms_abi){
       s.f.x64_opt_flags|=AIR_X64_OPT_GRAPH_REGALLOC;
       if(!s.f.is_aot)s.f.x64_opt_flags|=AIR_X64_OPT_GRAPH_FAST_AOT;
@@ -2580,6 +2679,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 s.src->name,shared_stats.ssa_slots,shared_stats.ssa_folds,shared_stats.ssa_dead);
       if(s.f.x64_opt_flags&(AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))
         fprintf(out,"\t# AIR LICM %s: hoists=%u\n",s.src->name,shared_stats.licm_hoists);
+      if(s.f.x64_opt_flags&AIR_X64_OPT_VAR_HOME_REUSE)
+        fprintf(out,"\t# AIR var-home-reuse %s: additional=%u indirect-sources=%u candidate-targets=%u\n",
+                s.src->name,shared_stats.home_reused,shared_stats.home_indirect_sources,
+                shared_stats.home_indirect_targets);
       if(s.f.x64_opt_flags&AIR_X64_OPT_GRAPH_REGALLOC)
         fprintf(out,"\t# AIR graph-regalloc %s: %s (%u of %u functions) merges=%u home-defs=%u call-splits=%u max-degree=%u\n",
                 s.src->name,

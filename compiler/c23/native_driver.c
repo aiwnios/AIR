@@ -292,7 +292,12 @@ static const char *const frontend_flags[]={
     "--air-loop-idioms","--no-air-loop-idioms",
     "--air-loop-vectorize","--no-air-loop-vectorize",
     "--air-frame-slp","--no-air-frame-slp",
+    "--air-c-inner-mem2reg","--no-air-c-inner-mem2reg",
+    "--air-graph-labels","--no-air-graph-labels",
     "--air-graph-regalloc","--no-air-graph-regalloc",
+    "--air-call-affinity","--no-air-call-affinity",
+    "--air-c-block-provenance","--no-air-c-block-provenance",
+    "--air-var-home-reuse","--no-air-var-home-reuse",
     "--air-vector-ssa","--no-air-vector-ssa",
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
     "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
@@ -1429,6 +1434,9 @@ static void help(void) {
          "  -MD, -MMD, -MF, -MT, -MQ, -MP\n"
          "  -fuse-ld=bfd|gold|lld|mold, -L, -l, -Wl,..., -Xlinker, -shared, -static, -pthread\n"
          "  --air-fe=PATH, --air-as=PATH, --air-linker=PATH, --air-runtime=PATH\n"
+         "  --[no-]air-var-home-reuse                Reuse disjoint integer variable homes (opt-in)\n"
+         "  --[no-]air-call-affinity                 Prefer outgoing SysV integer argument registers (opt-in)\n"
+         "  --[no-]air-graph-labels                  Admit verified computed-goto labels when graph allocation is on (opt-in)\n"
          "  --[no-]air-graph-regalloc                Native x86-64 graph allocator (default at -O3 only)\n"
          "  --air-schedule=fast|full|egraph   E-graph at -O2/-O3; full skips e-graph rewrites\n"
          "  --air-tier3, -O3-aggressive      AOT heavy mode: Tier-3 unroll/SLP caps\n"

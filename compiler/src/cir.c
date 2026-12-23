@@ -1565,6 +1565,15 @@ bool air_cir_validate(const AirCirArena *a, AirCirVerifyError *err) {
     }
     if (n->op == AIR_CIR_OP_LOAD || n->op == AIR_CIR_OP_STORE) {
       const AirCirType st = n->storage_type;
+      const AirCirStorageHome *h = cir_node_home(a, n);
+      if (h && h->kind == AIR_CIR_HOME_BLOCK_VALUE &&
+          (!h->is_private || !n->block ||
+           h->storage_type.kind != st.kind || h->storage_type.bits != st.bits ||
+           h->storage_type.size != st.size || h->storage_type.flags != st.flags ||
+           (n->op == AIR_CIR_OP_LOAD && n->c <= 0))) {
+        free(defined);
+        return cir_fail(err, id, n->block, "invalid private block-value home or reaching definition");
+      }
       if ((st.flags & AIR_CIR_TF_SEG_MASK) == AIR_CIR_TF_SEG_MASK) {
         free(defined);
         return cir_fail(err, id, n->block, "conflicting FS and GS segment flags");
