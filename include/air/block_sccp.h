@@ -256,13 +256,8 @@ static AirSccpStats air_sccp(AirFunction *f) {
       int newinfo = 0;
       /* Join even when the edge was already executable: the source's exit
        * state can rise after the edge was first marked. */
-      for (unsigned s = 0; s < nvar; s++) {
-        AirSccpLat m = air_sccp_meet(tin[s], bout[s]);
-        if (m.kind != tin[s].kind || m.imm != tin[s].imm || m.type != tin[s].type) {
-          tin[s] = m;
-          newinfo = 1;
-        }
-      }
+      for (unsigned s = 0; s < nvar; s++)
+        if (air_sccp_join(&tin[s], bout[s])) newinfo = 1;
       /* Revisit the target only when it is first reachable or its entry
        * state actually rose; an unconditional requeue would loop forever. */
       if (newinfo || first) work |= air_cfg_bit(t);
