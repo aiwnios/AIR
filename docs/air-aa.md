@@ -134,3 +134,29 @@ union-aware tags; that is not implemented here.
   differential fixtures compiled by GCC and by AIRcc with the knob off and on;
   every arm must match GCC, the disjoint fixture must change codegen, and the
   escape/unknown fixtures must not.
+
+## Measurements (one host, Linux x86-64)
+
+Corpus builds from the pinned real-project kit, compiled at `-O2 -std=gnu11`
+with the same flags per project, knob off vs on. "Instructions" counts
+disassembled instruction lines over all objects; text bytes come from
+`size(1)`. These are code-generation metrics, not runtime.
+
+| Project | text bytes off | on | delta | instructions off | on | delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SQLite 3.46 amalgamation | 1,157,287 | 1,151,575 | -5,712 (-0.49%) | 277,878 | 276,918 | -960 (-0.35%) |
+| Lua | 298,293 | 297,985 | -308 (-0.10%) | 77,414 | 77,354 | -60 (-0.08%) |
+| TinyCC | 407,546 | 405,992 | -1,554 (-0.38%) | 86,965 | 86,721 | -244 (-0.28%) |
+
+- Knob-off objects are byte-identical to a fresh build of the parent commit
+  for all three projects.
+- The whole measured delta comes from redundant-load elimination: rebuilding
+  with that consumer disabled leaves SQLite's object bytes and instruction
+  count unchanged even though the scheduler still drops restrict-disjoint
+  memory edges. The scheduler consumption is therefore proven by its unit
+  counter, not by code size on this corpus.
+- SQLite's 960 instructions are spread over 217 functions (largest:
+  `sqlite3VdbeExec` -80, `balance_nonroot` -45, `checkTreePage` -36).
+- Runtime outputs matched GCC for SQLite scan/index, the Lua workload and a
+  TinyCC self-compile; the TinyCC `tests2` suite passed with the knob-on
+  compiler. No runtime speed claim is made from these small code-size deltas.
