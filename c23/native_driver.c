@@ -595,7 +595,9 @@ static void parse(Options *o, const Args *a) {
             error(abi_err[0]?abi_err:"invalid -mabi= specification", o->x64_abi);
         }
         /* Real HolyC JIT is dispatched separately. This path emits native
-           C, so even a late -std=holyc must not bypass its ABI checks. */
+           C, so even a late -std=holyc must not bypass its ABI checks.
+           key=value overrides turn the preset into AIR_ABI_CUSTOM, which
+           the C target checks reject; they are a library-client feature. */
         if (o->x64_abi && o->target == TARGET_X86_64 &&
             o->abi_profile.preset != AIR_ABI_SYSV && o->abi_profile.preset != AIR_ABI_MS)
             error("-mabi= expects sysv or ms", o->x64_abi);
@@ -1482,7 +1484,7 @@ static void help(void) {
          "                    native AIR LTO is not supported\n"
          "  -S / -c             generate AIR assembly or a relocatable ELF object\n"
          "  -g / -g0           enable / disable native debug information\n"
-         "  -mabi=PRESET[,k=v]  select ABI/TLS profile (sysv, ms, aapcs64, lp64d, s390x, e2k, airbc, wasm64)\n"
+         "  -mabi=PRESET        select ABI/TLS profile (sysv, ms, aapcs64, lp64d, s390x, e2k, airbc, wasm64)\n"
          "  -mtls-model=MODEL   host, fs-peephole, fs-gs-real, global-exec, local-exec, emulated\n"
          "  --target=TRIPLE     x86_64-unknown-linux-gnu, aarch64-linux-gnu, riscv64-linux-gnu, s390x-linux-gnu, e2k-linux-gnu, airbc, wasm32-wasi, wasm64-wasi\n"
          "  -mlong-double-64 / -mlong-double-80    select the x86-64 long double ABI\n"

@@ -91,6 +91,14 @@ The first token may be a preset name, or the whole string can start with a
 specification, or `default`, selects `air_abi_default_preset(arch,
 is_holyc)`.
 
+The `aircc` CLI forwards `-mabi=` to the C frontend, but the C target
+checks accept only standard presets: `sysv` or `ms` on x86-64, and the native
+preset on the ABI-checked cross targets (AArch64, RV64, s390x, E2K; `aircc`
+validates and then drops `-mabi=` for those). A `key=value` override makes the
+profile `custom`, which those checks reject. The override grammar below is a
+library-client interface (`air_abi_profile_parse`), not a supported `aircc`
+spelling for C input.
+
 | Key | Values |
 | --- | --- |
 | `arch` | `x86_64`, `aarch64`, `riscv64`, `s390x`, `e2k`, `airbc`, `wasm32`, `wasm64` |

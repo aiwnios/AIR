@@ -360,6 +360,18 @@ def test_scoped_mem2reg_is_gated_below_O2():
         assert (d / "scoped.o").read_bytes() == (d / "base.o").read_bytes()
 
 
+def test_mabi_custom_profiles_are_cli_rejected():
+    """aircc accepts ABI presets only; key=value profiles are library-only."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        for preset in ("sysv", "ms"):
+            aircc([f"-mabi={preset}", "-fsyntax-only", "t.c"], d)
+        for spec in ("sysv,red-zone=0", "ms,int-args=3", "sysv,arch=aarch64"):
+            p = aircc([f"-mabi={spec}", "-fsyntax-only", "t.c"], d, check=False)
+            assert p.returncode and "expects sysv or ms" in p.stderr, (spec, p.stderr)
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
