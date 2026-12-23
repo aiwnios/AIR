@@ -65,6 +65,27 @@ static int air_integer_literal_walk(const AirFunction *f, unsigned id,
   }
 }
 
+/* True when the literal expression contains an extension. Used to keep the
+ * reciprocal expansion (multiply/shift, larger code) from newly firing on
+ * divisors that only became visible through ZEXT/SEXT: power-of-two
+ * divisors are the proven strict win and stay enabled. */
+static int air_literal_has_extension(const AirFunction *f, unsigned id,
+                                     unsigned fuel) {
+  const AirValue *v = &f->v[id];
+  if (v->op == AIR_ZEXT || v->op == AIR_SEXT) return 1;
+  if (!fuel) return 0;
+  switch (v->op) {
+  case AIR_COPY: case AIR_NEG: case AIR_BNOT:
+    return air_literal_has_extension(f, v->a, fuel - 1);
+  case AIR_ADD: case AIR_SUB: case AIR_MUL:
+  case AIR_AND: case AIR_OR: case AIR_XOR:
+    return air_literal_has_extension(f, v->a, fuel - 1) ||
+           air_literal_has_extension(f, v->b, fuel - 1);
+  default:
+    return 0;
+  }
+}
+
 static inline int air_integer_literal(const AirFunction *f, unsigned id,
                                       uint64_t *bits) {
   const AirValue *v = &f->v[id];
@@ -124,6 +145,10 @@ static int air_match_arithmetic(const AirFunction *f, const AirValue *v,
     return 0;
   } else if (!d || (signed_op && d==air_width_mask(width))) {
     return 0; /* Preserve existing zero and signed MIN/-1 behavior. */
+  } else {
+    unsigned shift;
+    if (air_literal_has_extension(f,v->b,6) && !air_is_pow2(d,&shift))
+      return 0; /* Keep the native divide; see air_literal_has_extension. */
   }
   int negative=signed_op && (d>>(width-1));
   if (negative) d=(UINT64_C(0)-d)&air_width_mask(width);

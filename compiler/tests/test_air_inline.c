@@ -669,6 +669,27 @@ static void test_extended_divisor(void) {
     assert(f.v[f.block[0].result].op==AIR_SHR);
     air_free_integer_copy(&f);
   }
+  /* A newly visible non-power-of-two divisor keeps the native divide: the
+   * reciprocal expansion is larger and is not enabled through extensions. */
+  {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U8},
+      {.op=AIR_IMM,.type=AIR_U8,.imm=10},
+      {.op=AIR_ZEXT,.type=AIR_U8,.a=1,.aux=1},
+      {.op=AIR_UDIV,.type=AIR_U8,.a=0,.b=2},
+    };
+    AirBlock b = {.end=4,.exit=AIR_RET,.result=3};
+    AirFunction f = {.v=malloc(sizeof v),.nv=4,.vcap=4,
+                     .block=malloc(sizeof(AirBlock)),.nb=1,.bcap=1,.argc=1};
+    assert(f.v && f.block);
+    memcpy(f.v,v,sizeof v);
+    f.block[0]=b;
+    assert(air_valid(&f));
+    assert(air_lower_integers_owned(AIR_TARGET_X64_SYSV,&f));
+    assert(air_valid(&f));
+    assert(f.v[f.block[0].result].op==AIR_UDIV);
+    air_free_integer_copy(&f);
+  }
 }
 
 int main(void) {
