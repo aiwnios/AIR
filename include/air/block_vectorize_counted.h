@@ -1763,6 +1763,13 @@ typedef struct {
   int in_cond_arm;
   unsigned uncond_bases[AIR_VP_MAX_ACCESSES];
   unsigned nuncond_bases;
+  /* Arm store bases whose address is materialized unconditionally (and
+   * NULL-checked) by the blend, with the first store id per base.  A load
+   * from such a base is safe only if it precedes every store to it, so the
+   * arm's program order is preserved. */
+  unsigned arm_store_bases[AIR_VP_MAX_ACCESSES];
+  unsigned arm_store_first[AIR_VP_MAX_ACCESSES];
+  unsigned narm_store_bases;
   /* Expected element stride per loop iteration (1 = unit, 2/4 = unrolled lanes). */
   unsigned stride_elems;
   /* Minimum compute width for the current expression (0 = no constraint).
@@ -2004,7 +2011,48 @@ static int air_vp_lower_cond(AirVpLowerCtx *ctx, unsigned cond_id,
   AirVpPlan *p = ctx->p;
   unsigned rel_id;
   int inv;
-  if (!air_cv_relation(f, cond_id, &rel_id, &inv)) return 0;
+  if (!air_cv_relation(f, cond_id, &rel_id, &inv)) {
+    /* Boolean truthiness: peel ZERO / (x EQ|NE 0) wrappers down to a value
+     * and produce a zero-mask.  cond == (raw != 0) XOR truth_inv. */
+    unsigned raw = cond_id;
+    int truth_inv = 0;
+    for (unsigned pass = 0; pass < 4; ++pass) {
+      const AirValue *rv = &f->v[raw];
+      if (rv->op == AIR_ZERO) { raw = rv->a; truth_inv ^= 1; continue; }
+      if (rv->op == AIR_ICMP && (rv->aux == AIR_CC_EQ || rv->aux == AIR_CC_NE)) {
+        unsigned other;
+        const AirValue *z = air_vec_immediate_operand(f, rv, &other);
+        uint64_t zv;
+        if (z && air_cv_const(f, (unsigned)(z - f->v), &zv) && zv == 0) {
+          truth_inv ^= rv->aux == AIR_CC_EQ;
+          raw = other;
+          continue;
+        }
+      }
+      break;
+    }
+    if (f->v[raw].op == AIR_ICMP || air_vp_cloneable(f, raw, p, 0)) return 0;
+    /* Zero test at target_w is exact when the value is representable in
+     * target_w bytes either unsigned or signed: a nonzero multiple of
+     * 2^(8w) fits neither range. */
+    if (!air_vp_has_ext(ctx, raw, target_w, 0, 0) &&
+        !air_vp_has_ext(ctx, raw, target_w, 1, 0)) return 0;
+    AirVpOpnd lo;
+    if (!air_vp_lower_expr(ctx, raw, target_w, (AirVpOpnd){0}, &lo, depth + 1))
+      return 0;
+    unsigned zb = air_vp_add_bcast(p, f, UINT_MAX, 0, target_w, 0, 0);
+    unsigned mt = air_vp_alloc_temp(p);
+    if (zb == UINT_MAX || mt == UINT_MAX) return 0;
+    AirVpOpnd mask = {AIR_VPO_TEMP, mt};
+    if (!air_vp_emit_recipe(p, (AirVpRecipe){
+          .kind = AIR_VPR_CMP, .dst = mask, .lhs = lo,
+          .rhs = {AIR_VPO_BCAST, zb}, .width = target_w, .lane = -1,
+          .cmp_aux = target_w == 8 ? 9u : (unsigned)__builtin_ctz(target_w)}))
+      return 0;
+    *mask_out = mask;
+    *swap_arms_out = truth_inv ? 0 : 1;
+    return 1;
+  }
   const AirValue *c = &f->v[rel_id];
   if (c->op != AIR_ICMP) return 0;
 
@@ -2505,7 +2553,13 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
       }
       return 0;
     }
-    if (ctx->in_cond_arm && !air_vp_base_is_uncond(ctx, base)) return 0;
+    if (ctx->in_cond_arm && !air_vp_base_is_uncond(ctx, base)) {
+      int ok = 0;
+      for (unsigned k = 0; k < ctx->narm_store_bases; ++k)
+        if (id < ctx->arm_store_first[k] &&
+            air_vp_same_root(f, ctx->arm_store_bases[k], base)) { ok = 1; break; }
+      if (!ok) return 0;
+    }
     unsigned ai = air_vp_add_access(p, f, ctx->facts, ctx->have_aa, base, lw,
                                     ls, 0, 0, id);
     if (ai == UINT_MAX) return 0;
@@ -2993,6 +3047,12 @@ static int air_vp_build_if_conv(const AirFunction *f, const AirAaFacts *facts,
   for (unsigned j = 0; j < nt; ++j) {
     const AirValue *st = &f->v[t_stores[j]];
     if (!air_vp_address(f, st->a, p->index, store_w, p, &t_base[j])) return 0;
+    tctx.arm_store_bases[j] = t_base[j];
+    tctx.arm_store_first[j] = t_stores[j];
+  }
+  tctx.narm_store_bases = nt;
+  for (unsigned j = 0; j < nt; ++j) {
+    const AirValue *st = &f->v[t_stores[j]];
     uint64_t imm;
     t_zero[j] = air_cv_const(f, st->b, &imm) && imm == 0;
     if (!t_zero[j]) {
@@ -3018,6 +3078,12 @@ static int air_vp_build_if_conv(const AirFunction *f, const AirAaFacts *facts,
     for (unsigned j = 0; j < ne; ++j) {
       const AirValue *st = &f->v[e_stores[j]];
       if (!air_vp_address(f, st->a, p->index, store_w, p, &e_base[j])) return 0;
+      ectx.arm_store_bases[j] = e_base[j];
+      ectx.arm_store_first[j] = e_stores[j];
+    }
+    ectx.narm_store_bases = ne;
+    for (unsigned j = 0; j < ne; ++j) {
+      const AirValue *st = &f->v[e_stores[j]];
       uint64_t imm;
       e_zero[j] = air_cv_const(f, st->b, &imm) && imm == 0;
       if (!e_zero[j]) {
@@ -3479,6 +3545,7 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
         memset(ctx.val_opnd, 0, sizeof(ctx.val_opnd));
         memset(ctx.val_width, 0, sizeof(ctx.val_width));
         ctx.stride_elems = K;
+        ctx.floor_w = 0;
         unsigned dst_ai = air_vp_add_access(p, f, facts, have_aa, base0, sw,
                                             0, 1, 0, real_store_ids[0]);
         if (dst_ai != UINT_MAX) {

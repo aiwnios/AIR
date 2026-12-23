@@ -704,6 +704,33 @@ static void build_if_1side(Fx *x, unsigned w, int is_signed, int invert_pol) {
   assert(air_valid(&x->f));
 }
 
+/* 1-sided conditional in-place update whose condition never reads the
+ * updated array:  if (c[i] != 0) a[i] = a[i] OP k;
+ * The arm load from `a` is safe because the blend materializes (and NULL
+ * checks) the same store base unconditionally.  The JNZ goes to the merge
+ * (latch) so the store arm is the fallthrough, matching the matcher's
+ * 1-sided diamond form.  0 pre, 1 head, 2 exit, 3 body, 4 then, 5 merge. */
+static void build_if_rmw(Fx *x, unsigned w, int mul) {
+  begin(x, 1);
+  SET(x, 0, IMM(x, 0));
+  seal(x, AIR_NEXT, 0, 0);
+  seal(x, AIR_JNZ, CMP(x, AIR_CC_ULT, GET(x, 0), ARG(x, 3)), 3);
+  seal(x, AIR_RET, GET(x, 0), 0);
+  unsigned i = GET(x, 0), off = OFF(x, i, w);
+  unsigned cv = LD(x, ADDR(x, ARG(x, 2), off), w, 0);
+  seal(x, AIR_JNZ, CMP(x, AIR_CC_EQ, cv, IMM(x, 0)), 5);
+  /* 4: then */
+  i = GET(x, 0);
+  unsigned av = ADDR(x, ARG(x, 0), OFF(x, i, w));
+  unsigned nv = LD(x, av, w, 0);
+  nv = mul ? BIN(x, AIR_MUL, nv, IMM(x, 3)) : BIN(x, AIR_ADD, nv, IMM(x, 7));
+  ST(x, av, nv, w);
+  seal(x, AIR_JMP, 0, 5);
+  /* 5: merge/latch */
+  body_end(x);
+  assert(air_valid(&x->f));
+}
+
 /* Unary map: dst_w[i] = OP src_w[i] for NEG or BNOT. */
 static void build_unary_map(Fx *x, AirOp op, unsigned w) {
   begin(x, 1);
@@ -842,6 +869,16 @@ static void test_vplan_lite(unsigned real) {
       }
   }
 
+  /* 4d. Conditional in-place update: arm loads from the blend's own store
+   * base are allowed (the address is unconditional and NULL-checked). */
+  for (unsigned rw = 1; rw <= 2; rw *= 2) {
+    /* The 5-recipe 32-bit blend is declined by the SSE2 cost model, and a
+     * 32-bit lane multiply needs SSE4.1, so stop at 16 bits here. */
+    build_if_rmw(&x, rw, rw == 2);
+    assert(air_vectorize_counted_loop_features(&x.f, &w, AIR_TARGET_X64_SYSV, AIR_CPU_SSE2));
+    free(w.v); free(w.block); w = (AirFunction){0};
+  }
+
   /* 4c. Unary NEG/BNOT maps at every width. */
   for (unsigned uw = 1; uw <= 8; uw *= 2) {
     build_unary_map(&x, AIR_NEG, uw);
@@ -972,6 +1009,15 @@ static void test_vplan_lite(unsigned real) {
       }
       assert(!munmap(pv, vec.size) && !munmap(ps, scalar.size));
       air_machine_code_dispose(&vec); air_machine_code_dispose(&scalar);
+    }
+
+    /* Conditional in-place update (arm RMW). */
+    for (unsigned rw = 1; rw <= 2; rw *= 2) {
+      build_if_rmw(&x, rw, rw == 2);
+      x.f.target_features = feat;
+      for (uint64_t n = 0; n <= 40; n += 5)
+        differential(&x, rw, n, 0, 512, 1024, 0, 1);
+      differential(&x, rw, 37, 1, 513, 1025, 0, 1);
     }
 
     /* Unary NEG/BNOT maps. */

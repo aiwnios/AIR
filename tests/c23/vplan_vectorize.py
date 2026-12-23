@@ -54,6 +54,18 @@ static void narrow_u32_u8(uint8_t *dst, const uint32_t *src, size_t n) {
 }
 
 __attribute__((noinline))
+static void cond_rmw_u8(uint8_t *a, const uint8_t *c, size_t n) {
+  /* Truthiness condition plus an in-place update: the arm load from a[i] is
+   * only safe because the blend materializes and NULL-checks the same base. */
+  for (size_t i = 0; i < n; i++) if (c[i]) a[i] += 7;
+}
+
+__attribute__((noinline))
+static void cond_fill_u8(uint8_t *a, const uint8_t *c, size_t n) {
+  for (size_t i = 0; i < n; i++) if (c[i] > 3) a[i] = 7;
+}
+
+__attribute__((noinline))
 static void byte_mul_u8(uint8_t *dst, const uint8_t *src, size_t n) {
   for (size_t i = 0; i < n; i++) dst[i] = (uint8_t)(src[i] * 5u + 1u);
 }
@@ -236,6 +248,15 @@ int main(void) {
   chacha_add16(c16, x32, y32);
   out ^= hash_bytes(c16, sizeof c16);
 
+  {
+    uint8_t c8a[73], c8b[73];
+    for (size_t i = 0; i < 73; i++) { c8a[i] = (uint8_t)(i * 37u); c8b[i] = (uint8_t)(i * 11u + 5u); }
+    cond_rmw_u8(c8a, c8b, 73);
+    out ^= hash_bytes(c8a, sizeof c8a);
+    cond_fill_u8(c8a, c8b, 73);
+    out ^= hash_bytes(c8a, sizeof c8a);
+  }
+
   uint16_t f1[16], f2[32];
   memset(f1, 0xff, sizeof f1);
   memset(f2, 0xff, sizeof f2);
@@ -337,8 +358,8 @@ def main():
                 print(f"vplan_vectorize: mismatch gcc={outs['gcc']} {tag}={outs[tag]}",
                       file=sys.stderr)
                 return 1
-        # Expect all 20 loops across the helper functions to vectorize.
-        if len(trace_lines) < 20:
+        # Expect all 22 loops across the helper functions to vectorize.
+        if len(trace_lines) < 22:
             print(f"vplan_vectorize: expected >=17 vectorized loops, got {len(trace_lines)}:\n" +
                   "\n".join(trace_lines), file=sys.stderr)
             return 1
@@ -357,7 +378,7 @@ def main():
             print(f"vplan_vectorize: aarch64 compile failed: {r.stderr}", file=sys.stderr)
             return 1
         a64_traces = [ln for ln in r.stderr.splitlines() if ln.startswith("AIR_CV_VEC ")]
-        if len(a64_traces) < 20:
+        if len(a64_traces) < 22:
             print(f"vplan_vectorize: aarch64 expected >=17 loops, got {len(a64_traces)}",
                   file=sys.stderr)
             return 1
@@ -422,7 +443,7 @@ def main():
             print(f"vplan_vectorize: wasm64 compile failed: {r.stderr}", file=sys.stderr)
             return 1
         w64_traces = [ln for ln in r.stderr.splitlines() if ln.startswith("AIR_CV_VEC ")]
-        if len(w64_traces) < 20:
+        if len(w64_traces) < 22:
             print(f"vplan_vectorize: wasm64 expected >=17 loops, got {len(w64_traces)}",
                   file=sys.stderr)
             return 1
