@@ -13,6 +13,7 @@
 #include <sys/types.h>
 #ifndef AIR_C23_WASI_HOST
 #include <sys/wait.h>
+#include <sys/utsname.h>
 #endif
 #include <unistd.h>
 
@@ -1029,6 +1030,16 @@ static bool has_hosted_crt(const char *root, const char *triple, bool shared_lib
     }
     return false;
 }
+/* True when the target triple names the machine we are running on, so the
+   native /usr/include and /usr/lib/<triple> are the target's own system. */
+static bool host_matches_triple(const char *triple) {
+    struct utsname u;
+    if (!triple || uname(&u) != 0) return false;
+    size_t n = strcspn(triple, "-");
+    if (n == strlen(u.machine) && !strncmp(triple, u.machine, n)) return true;
+    if (!strcmp(u.machine, "aarch64") && n == 5 && !strncmp(triple, "arm64", 5)) return true;
+    return false;
+}
 static void validate_cross_contract(const Options *o, bool linking) {
     if (o->target==TARGET_X86_64 || o->dry) return;
     bool has_c=false, hosted_link=linking, shared_lib=false;
@@ -1054,8 +1065,11 @@ static void validate_cross_contract(const Options *o, bool linking) {
         } else {
             char *defroot=cat("/usr/",o->target_triple);
             char *multi_hdr=cat(cat("/usr/include/",o->target_triple),"/stdio.h");
-            bool ok_hdr=!need_headers || has_hosted_headers(defroot,o->target_triple) || access(multi_hdr,R_OK)==0;
-            bool ok_crt=!need_crt || has_hosted_crt(defroot,o->target_triple,shared_lib);
+            bool native=host_matches_triple(o->target_triple);
+            bool ok_hdr=!need_headers || has_hosted_headers(defroot,o->target_triple) || access(multi_hdr,R_OK)==0 ||
+                        (native && has_hosted_headers("",o->target_triple));
+            bool ok_crt=!need_crt || has_hosted_crt(defroot,o->target_triple,shared_lib) ||
+                        (native && has_hosted_crt("",o->target_triple,shared_lib));
             free(defroot);
             free(multi_hdr);
             if (!ok_hdr || !ok_crt)
