@@ -2600,6 +2600,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       fprintf(out,"\t%s AIR scoped C mem2reg %s: locals=%u\n",
               s.target==CIR_TARGET_X86_64?"#":"//",s.src->name,s.promoted_locals);
     AirX64OptStats shared_stats={0};
+    /* V128 memory-home SSA can be requested without shared SSA/LICM. Attach
+       the same borrowed stats block so its counters are reported below. */
+    if(s.target==CIR_TARGET_X86_64&&options&&options->vector_ssa&&
+       (s.verbose_asm||options->opt_stats))s.f.x64_opt_stats=&shared_stats;
     if(s.target==CIR_TARGET_X86_64&&options&&(options->shared_ssa||options->shared_licm)&&s.f.nvars&&
        c23_passes_safe(s.src,options,false,true)){
       /* -O1 limits the shared dataflow solve to small generated leaves.
@@ -2708,6 +2712,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 s.src->name,shared_stats.ssa_slots,shared_stats.ssa_folds,shared_stats.ssa_dead);
       if(s.f.x64_opt_flags&(AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))
         fprintf(out,"\t# AIR LICM %s: hoists=%u\n",s.src->name,shared_stats.licm_hoists);
+      if(s.f.x64_opt_flags&AIR_X64_OPT_VECTOR_SSA)
+        fprintf(out,"\t# AIR vector-ssa %s: homes=%u forwards=%u dead=%u reg-phis=%u\n",
+                s.src->name,shared_stats.vssa_homes,shared_stats.vssa_forwards,
+                shared_stats.vssa_copies_dead,shared_stats.vssa_reg_phis);
       if(s.f.x64_opt_flags&AIR_X64_OPT_VAR_HOME_REUSE)
         fprintf(out,"\t# AIR var-home-reuse %s: additional=%u indirect-sources=%u candidate-targets=%u\n",
                 s.src->name,shared_stats.home_reused,shared_stats.home_indirect_sources,
