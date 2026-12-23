@@ -415,7 +415,7 @@ static void air_vssa_transfer(AirFunction *f, unsigned block, uint8_t *state,
   }
 }
 
-static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
+static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
   AirVSsaStats stats = {0};
   if (!f || !a || f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS ||
       f->nv > AIR_SSA_LIMIT || f->npins || f->nasms)

@@ -1440,7 +1440,7 @@ static int wasm_propagate_frame_vars(AirFunction *f) {
     int any = 0, ok = 1;
     for (unsigned i = 0; i < f->nv; ++i) {
       const AirValue *v = &f->v[i];
-      if (v->op != AIR_VSET || v->imm != (int)var) continue;
+      if (v->op != AIR_VSET || v->imm != (uint64_t)var) continue;
       any = 1;
       const AirValue *src = &f->v[v->a];
       if (src->op != AIR_FRAME_ADDR || src->type != f->vars[var].type ||
@@ -1449,7 +1449,7 @@ static int wasm_propagate_frame_vars(AirFunction *f) {
     }
     if (!any || !ok || addr == UINT_MAX) continue;
     for (unsigned i = 0; i < f->nv; ++i)
-      if (f->v[i].op == AIR_VGET && f->v[i].imm == (int)var) {
+      if (f->v[i].op == AIR_VGET && f->v[i].imm == (uint64_t)var) {
         f->v[i] = f->v[addr];
         changed = 1;
       }
@@ -1565,7 +1565,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     ncall_types=provided;
     for (unsigned vi=0;vi<f->nv;vi++) {
       const AirValue *v=&f->v[vi];
-      if (v->op!=AIR_CALL || v->aux>=f->ncalls) continue;
+      if (v->op!=AIR_CALL || v->aux<0 || (unsigned)v->aux>=f->ncalls) continue;
       AirWasmCallSig sig={0};
       const AirCall *call=&f->calls[v->aux];
       int resolved=poll->call_signature(poll->call_signature_ctx,f,vi,call,&sig);

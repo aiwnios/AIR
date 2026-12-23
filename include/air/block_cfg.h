@@ -345,7 +345,7 @@ static int air_cfg_bit_test(const uint64_t *set, unsigned k) {
  * the pass rewrites something, empty blocks that were reachable before and
  * lost their last incoming edge are turned into fallthrough, so the pass
  * removes exactly the transfers it made redundant. */
-static unsigned air_cfg_thread_jumps(AirFunction *f, unsigned budget,
+static inline unsigned air_cfg_thread_jumps(AirFunction *f, unsigned budget,
                                      unsigned *pruned_out) {
   if (pruned_out) *pruned_out = 0;
   if (f->nb <= 1 || !budget) return 0;
