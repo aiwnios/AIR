@@ -265,7 +265,10 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-loop-vectorize")) loop_vectorize=0;
     else if(!strcmp(a,"--air-vector-ssa")) vector_ssa=1;
     else if(!strcmp(a,"--no-air-vector-ssa")) vector_ssa=0;
-    else if(!strncmp(a,"-march=",7)) { march=a+7; march_seq=++opt_seq; }
+    else if(!strncmp(a,"-march=",7)) {
+      if(!a[7]) fe_error((SrcLoc){0},"-march= requires a CPU name");
+      march=a+7; march_seq=++opt_seq;
+    }
     else if(!strcmp(a,"--forward-local-stores"))cir_options.forward_local_stores=true;
     else if(!strcmp(a,"--prefer-c-fallthrough"))cir_options.prefer_c_fallthrough=true;
     else if(!strcmp(a,"--air-c-mem2reg"))cir_options.scalar_mem2reg=true;
@@ -777,7 +780,7 @@ int main(int argc,char **argv) {
     o.march_bmi=(isa.target_features&AIR_FEATURE_BMI1)!=0;
     o.march_bmi2=(isa.target_features&AIR_FEATURE_BMI2)!=0;
     o.march_avx512=(isa.target_features&AIR_FEATURE_AVX512F)!=0;
-    fprintf(stderr,"aircc: %s\n",air_isa_summary(march,&isa));
+    if(!preprocess) fprintf(stderr,"aircc: %s\n",air_isa_summary(march,&isa));
   }
   if(emit_llvm_ir&&(dep||preprocess||syntax||
        dump_cir||debug||kernel||o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted||

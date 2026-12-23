@@ -208,6 +208,19 @@ def test_march_i386_is_not_sticky():
         aircc(["-march=i386", "-m16", "-c", "a.s", "-o", "a.o"], d)
 
 
+def test_empty_march_and_quiet_preprocess():
+    """-march= is invalid; the ISA summary is not printed by -E."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        p = aircc(["-march=", "-c", "t.c", "-o", "t.o"], d, check=False)
+        assert p.returncode and "-march=" in p.stderr, p.stderr
+        p = aircc(["-march=haswell", "-E", "t.c"], d)
+        assert "-march=haswell" not in p.stderr, p.stderr
+        p = aircc(["-march=haswell", "-c", "t.c", "-o", "t.o"], d)
+        assert "-march=haswell" in p.stderr, p.stderr
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
