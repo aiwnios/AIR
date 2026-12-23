@@ -2,6 +2,7 @@
  * a replacement can form a function invocation with the rest of the input.
  * A per-token hide set prevents re-expansion without hiding unrelated uses. */
 #include "fe.h"
+#include "air/sort.h"
 #include "bit_intrinsics.h"
 #include "overflow_builtin.h"
 #include "memory_builtin.h"
@@ -2833,6 +2834,10 @@ static int compare_macro(const void *pa, const void *pb) {
   const Macro *const *a = pa, *const *b = pb;
   return strcmp((*a)->name, (*b)->name);
 }
+/* Macro names are unique in the hash table (redefinition replaces or is
+ * diagnosed), so ties cannot occur. */
+static inline int macro_less(Macro *a, Macro *b) { return strcmp(a->name, b->name) < 0; }
+AIR_DEFINE_SORT(macro_sort, Macro *, macro_less)
 void fe_dump_macros(FILE *out) {
   PP *p = dump_state;
   if (!p)
@@ -2846,7 +2851,7 @@ void fe_dump_macros(FILE *out) {
   for (size_t i = 0; i < NBUCKET; ++i)
     for (Macro *m = p->table[i]; m; m = m->next)
       items[used++] = m;
-  qsort(items, count, sizeof(*items), compare_macro);
+  macro_sort(items, count);
   for (size_t i = 0; i < count; ++i) {
     Macro *m = items[i];
     if (m == p->date_macro || m == p->time_macro || m == p->timestamp_macro)

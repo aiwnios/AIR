@@ -1,4 +1,5 @@
 #include "cir_full_lto.h"
+#include "air/sort.h"
 #include <limits.h>
 #include <stdlib.h>
 
@@ -16,6 +17,15 @@ static int publiccmp(const void *p,const void *q){
   const Name *a=*(Name *const *)p,*b=*(Name *const *)q;
   return strcmp(a->name,b->name);
 }
+/* Same order as namecmp: (owner,name). Duplicates are rejected below. */
+static inline int full_name_less(Name a,Name b){
+  if(a.owner!=b.owner)return a.owner<b.owner;
+  return strcmp(a.name,b.name)<0;
+}
+AIR_DEFINE_SORT(full_name_sort,Name,full_name_less)
+/* Same order as publiccmp: name only. Equal names are rejected below. */
+static inline int full_public_less(Name *a,Name *b){return strcmp(a->name,b->name)<0;}
+AIR_DEFINE_SORT(full_public_sort,Name *,full_public_less)
 static Name *lookup(Names n,size_t u,const char *s){
   if(!s||!n.n)return NULL;
   Name key={.owner=u,.name=s};
@@ -309,13 +319,13 @@ const char *cir_full_merge(CirModule *out,CirModule *const *units,size_t count,
     for(size_t j=0;j<m->ndata;j++)name_add(&ns,u,m->data[j].name,m->data[j].internal);
     for(size_t j=0;j<m->nlinks;j++)name_add(&ns,u,m->links[j].name,m->links[j].internal);
   }
-  qsort(ns.a,ns.n,sizeof *ns.a,namecmp);
+  full_name_sort(ns.a,ns.n);
   for(size_t j=0;j<ns.n;j++){
     Name *n=ns.a+j;
     if(j&&!namecmp(n-1,n)){why="duplicate definition in CIR module";goto done;}
     if(!n->local)public[npublic++]=n;
   }
-  qsort(public,npublic,sizeof *public,publiccmp);
+  full_public_sort(public,npublic);
   for(size_t j=1;j<npublic;j++)if(!publiccmp(public+j-1,public+j)){
     why="duplicate public definition requires native object resolution";goto done;
   }

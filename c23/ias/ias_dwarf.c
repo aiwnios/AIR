@@ -2,6 +2,8 @@
  * Source-level types and objects are not present in the input; the CU is
  * intentionally minimal, so GDB can consume its statement table and ranges. */
 #include "ias_dwarf.h"
+/* Relative so the standalone c23/ias test builds (no -I include) still work. */
+#include "../../include/air/sort.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,10 +92,9 @@ static void fix(Builder *b,unsigned from,unsigned target,int debug,unsigned widt
   b->out->nrelocs=n+1;
   fixed(b,from,0,width);
 }
-static int section_cmp(const void *p,const void *q){
-  uint32_t a=((const CodeSection *)p)->id,b=((const CodeSection *)q)->id;
-  return (a>b)-(a<b);
-}
+/* Duplicate section ids are rejected right after the sort. */
+static inline int section_less(CodeSection a,CodeSection b){return a.id<b.id;}
+AIR_DEFINE_SORT(dwarf_section_sort,CodeSection,section_less)
 static CodeSection *section_find(CodeSection *p,size_t n,uint32_t id){
   while(n){
     size_t i=n/2;
@@ -196,7 +197,7 @@ int ias_dwarf_lines(const struct IasDwarfFile *files,size_t nf,
   }
   for(size_t i=0;i<ns;++i)
     code[i]=(CodeSection){sections[i].size,sections[i].section,SIZE_MAX,SIZE_MAX};
-  qsort(code,ns,sizeof *code,section_cmp);
+  dwarf_section_sort(code,ns);
   for(size_t i=1;i<ns;++i)if(code[i-1].id==code[i].id){
     why="duplicate DWARF input section";goto fail;
   }

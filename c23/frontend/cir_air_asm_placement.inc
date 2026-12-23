@@ -150,6 +150,12 @@ static int place_fragment_order(const void *a,const void *b){
   unsigned y=((const PlacementFragment*)b)->asm_info->serial;
   return (x>y)-(x<y);
 }
+/* CirAsm serials are unique per assembly TU, so this is a total order. */
+#include "air/sort.h"
+static inline int place_fragment_less(PlacementFragment a,PlacementFragment b){
+  return a.asm_info->serial<b.asm_info->serial;
+}
+AIR_DEFINE_SORT(place_fragment_sort,PlacementFragment,place_fragment_less)
 static char *place_anchor(unsigned serial,size_t line){
   char *name=fe_alloc(80);snprintf(name,80,".Lair_c23_asm_scope_%u_%zu",serial,line);
   return name;
@@ -319,7 +325,7 @@ static AsmPlacement *construct_placement(const CirFn *f){
     map->items[next++]=(PlacementFragment){.asm_info=i->asm_data,.loc=i->loc};
     for(const char *p=i->asm_data->text;*p;){const char *e=place_end(p);nl++;p=*e?e+1:e;}
   }
-  qsort(map->items,nf,sizeof(*map->items),place_fragment_order);
+  place_fragment_sort(map->items,nf);
   PlacementLine *lines=fe_alloc(nl*sizeof(*lines));next=0;
   for(size_t j=0;j<nf;j++){
     for(const char *p=map->items[j].asm_info->text;*p;){

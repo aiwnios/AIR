@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "cir.h"
 #include "../lto_protocol.h"
+#include "air/sort.h"
 #include <stdlib.h>
 
 /* Private summaries for one source-to-executable driver invocation. This is
@@ -229,6 +230,9 @@ int cir_lto_export(FILE *out,const CirModule *m) {
 static int compare_names(const void *a,const void *b) {
   return strcmp(*(const char *const *)a,*(const char *const *)b);
 }
+/* The hash table already deduplicated these symbols, so names are unique. */
+static inline int lto_name_less(const char *a,const char *b){return strcmp(a,b)<0;}
+AIR_DEFINE_SORT(lto_name_sort,const char *,lto_name_less)
 int cir_thin_export(FILE *out,const CirModule *m) {
   size_t bytes=export_defs(out,m,true)+1;
   if(bytes==1)return 0;
@@ -254,7 +258,7 @@ int cir_thin_export(FILE *out,const CirModule *m) {
       slots[pos]=names[count++]=i->sym;
     }
   }
-  if(count>1)qsort(names,count,sizeof(*names),compare_names);
+  if(count>1)lto_name_sort(names,count);
   for(size_t j=0;j<count;++j){
     size_t n=strlen(names[j]);bytes+=n+1;
     if(bytes>LTO_FILE)fe_error((SrcLoc){0},"AIR ThinLTO summary exceeds the file limit");
@@ -342,6 +346,9 @@ static void read_summary(Definitions *defs,const char *path,const unsigned char 
 static int compare_defs(const void *a,const void *b) {
   return strcmp(((const Definition *)a)->name,((const Definition *)b)->name);
 }
+/* Duplicate names are rejected right after this sort, before bsearch. */
+static inline int lto_def_less(Definition a,Definition b){return strcmp(a.name,b.name)<0;}
+AIR_DEFINE_SORT(lto_def_sort,Definition,lto_def_less)
 static const Recipe *candidate(const CirModule *m,const Definitions *defs,const CirInst *i) {
   if(i->op!=CIR_CALL||!i->sym||i->call_flags!=CIR_CALL_LTO_CANDIDATE)return NULL;
   Definition key={.name=i->sym};
@@ -426,7 +433,7 @@ void cir_lto_import(CirModule *m,const char *own,const Strs *peers) {
     size_t len;unsigned char *buf=load(path,&len);
     read_summary(&defs,path,buf,len);free(buf);
   }
-  if(defs.len>1)qsort(defs.data,defs.len,sizeof *defs.data,compare_defs);
+  if(defs.len>1)lto_def_sort(defs.data,defs.len);
   for(size_t j=1;j<defs.len;++j)if(!strcmp(defs.data[j-1].name,defs.data[j].name))
     fe_error((SrcLoc){0},"AIR LTO has ambiguous participating definitions of '%s'",defs.data[j].name);
   optimize(m,&defs);

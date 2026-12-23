@@ -26,7 +26,7 @@ static void cinherit_kernel_init_section(CirModule *m){
     const CirFn *f=m->fns[j];
     if(f->private_unplaced)pin.names[pin.count++]=(CLinkFn){f->name,j};
   }
-  qsort(pin.names,pin.count,sizeof *pin.names,clink_name_order);
+  clink_name_sort(pin.names,pin.count);
   for(size_t j=0;j<m->nlinks;j++)clink_symbol(&pin,m->links[j].target);
   for(size_t j=0;j<m->file_asm.len;j++)clink_asm(&pin,m->file_asm.data[j]);
   for(size_t j=0;j<m->ndata;j++)for(size_t k=0;k<m->data[j].nrelocs;k++){

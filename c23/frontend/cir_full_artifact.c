@@ -1,4 +1,5 @@
 #include "cir_full_artifact.h"
+#include "air/sort.h"
 #include <stdlib.h>
 #if defined(_WIN32)
 #include <io.h>
@@ -410,6 +411,9 @@ typedef struct { const char *name;const CirFn *fn; } Def;
 static int defcmp(const void *p,const void *q){
   return strcmp(((const Def *)p)->name,((const Def *)q)->name);
 }
+/* Duplicate names are rejected below, so ties are irrelevant. */
+static inline int full_def_less(Def a,Def b){return strcmp(a.name,b.name)<0;}
+AIR_DEFINE_SORT(full_def_sort,Def,full_def_less)
 static const Def *getdef(const Def *defs,size_t n,const char *name){
   Def key={.name=name};return bsearch(&key,defs,n,sizeof key,defcmp);
 }
@@ -421,7 +425,7 @@ static const char *bindings(const CirModule *m){
   for(size_t n=0;n<m->len;n++)defs[used++]=(Def){m->fns[n]->name,m->fns[n]};
   for(size_t n=0;n<m->ndata;n++)defs[used++]=(Def){.name=m->data[n].name};
   for(size_t n=0;n<m->nlinks;n++)defs[used++]=(Def){.name=m->links[n].name};
-  qsort(defs,used,sizeof *defs,defcmp);const char *why=NULL;
+  full_def_sort(defs,used);const char *why=NULL;
   for(size_t n=1;n<used;n++)if(!defcmp(defs+n-1,defs+n)){why="duplicate full CIR object definition";goto done;}
   for(size_t n=0;n<m->nlinks;n++)if(!getdef(defs,used,m->links[n].target)){
     why="undefined full CIR alias target";goto done;

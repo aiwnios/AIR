@@ -1,4 +1,5 @@
 #include "cir_llvm.h"
+#include "air/sort.h"
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -94,6 +95,13 @@ static bool external_fn(const Var *v){
 static int proto_order(const void *p,const void *q){
   return strcmp(((const CirLLVMPrototype *)p)->name,((const CirLLVMPrototype *)q)->name);
 }
+/* Prototype names are normally unique; if a duplicate external declaration
+ * exists, the stable sort keeps its source order instead of qsort's arbitrary
+ * permutation. The emitted set of names is unchanged. */
+static inline int llvm_proto_less(CirLLVMPrototype a,CirLLVMPrototype b){
+  return strcmp(a.name,b.name)<0;
+}
+AIR_DEFINE_SORT(llvm_proto_sort,CirLLVMPrototype,llvm_proto_less)
 static const char *prototype_types(CirLLVMPrototype *p,const Var *v){
   const Type *t=v->type;
   if(!t||t->kind!=TY_FN||!t->prototype||t->old_style)return "requires a C function prototype";
@@ -126,7 +134,7 @@ void cir_llvm_collect_prototypes(CirModule *m,const Var *globals){
   for(const Var *v=globals;v;v=v->next)if(external_fn(v)){
     p->name=v->asm_name?v->asm_name:v->name;p->unsupported=prototype_types(p,v);p++;
   }
-  qsort(m->llvm_prototypes,n,sizeof *p,proto_order);
+  llvm_proto_sort(m->llvm_prototypes,n);
 }
 static bool sametype(CirType a,CirType b){return a.kind==b.kind&&a.bits==b.bits;}
 static bool small_int(CirType t){return t.kind==CIR_INT&&t.bits<32;}

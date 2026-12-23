@@ -54,6 +54,13 @@ static int ccase_compare(const void *p,const void *q){
   uint64_t b=cir_switch_order(((const CirSwitchCase *)q)->key);
   return (a>b)-(a<b);
 }
+/* cir_verify rejects duplicate or overlapping switch keys, so ties cannot
+ * reach code generation. */
+#include "air/sort.h"
+static inline int ccase_less(CirSwitchCase a,CirSwitchCase b){
+  return ccase_compare(&a,&b)<0;
+}
+AIR_DEFINE_SORT(ccase_sort,CirSwitchCase,ccase_less)
 static bool cdispatch_switch(CL *c,CSwitch *w,CV v,Type *t,CB fallback,SrcLoc loc){
   /* Small switches already have short direct branches. A >64-bit selector
      stays on the limb-aware comparison path, and kernel code avoids new
@@ -69,7 +76,7 @@ static bool cdispatch_switch(CL *c,CSwitch *w,CV v,Type *t,CB fallback,SrcLoc lo
     uint64_t span=x->s->step?cdispatch_key(x->s->step,t)-lo:0;
     cases[n++]=(CirSwitchCase){lo,span,x->block};
   }
-  qsort(cases,count,sizeof *cases,ccase_compare);
+  ccase_sort(cases,count);
   if(t->bits==64&&t->uns)v=cv(c,CIR_XOR,t,v,cint(c,t,UINT64_C(1)<<63,loc),loc);
   CirSwitch *d=fe_alloc(sizeof *d);
   *d=(CirSwitch){fallback,count,cases};

@@ -1,5 +1,6 @@
 #include "thin_index.h"
 #include "lto_protocol.h"
+#include "air/sort.h"
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -27,6 +28,9 @@ static int compare_name(Name a,Name b) {
 static int by_name(const void *a,const void *b) {
   return compare_name(((const Def *)a)->name,((const Def *)b)->name);
 }
+/* Ambiguous duplicate names are rejected right after the sort. */
+static inline int thin_def_less(Def a,Def b){return compare_name(a.name,b.name)<0;}
+AIR_DEFINE_SORT(thin_def_sort,Def,thin_def_less)
 static bool valid_name(Name k) {
   for(unsigned i=0;i<k.n;++i){unsigned c=k.p[i];
     if(c!='_'&&!(c>='a'&&c<='z')&&!(c>='A'&&c<='Z')&&!(i&&c>='0'&&c<='9'))return false;
@@ -118,7 +122,7 @@ int air_thin_plan(size_t n,const char *const *summaries,const char *const *impor
     if(!summaries[i]||!imports[i]){report(&x,"missing AIR ThinLTO index path");goto done;}
     if(parse(&x,&m[i],i,summaries[i]))goto done;
   }
-  if(x.ndefs>1)qsort(x.defs,x.ndefs,sizeof(*x.defs),by_name);
+  if(x.ndefs>1)thin_def_sort(x.defs,x.ndefs);
   for(size_t j=1;j<x.ndefs;++j)if(!by_name(x.defs+j-1,x.defs+j)){
     Name k=x.defs[j].name;
     report(&x,"AIR ThinLTO has ambiguous participating definitions of '%.*s'",(int)k.n,(const char *)k.p);

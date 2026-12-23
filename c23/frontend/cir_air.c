@@ -14,6 +14,7 @@
 #include "air/cir_scalar_columns.h"
 #include "air/cir_cfg_diamond.h"
 #include "air/cir_cfg_phi.h"
+#include "air/sort.h"
 #include "../posit_runtime.h"
 #ifndef AIR_EXPERIMENTAL_SHARED_CIR_LOOP
 #define AIR_EXPERIMENTAL_SHARED_CIR_LOOP 0
@@ -53,6 +54,10 @@ typedef struct {
 static int cmp_local_name(const void *p,const void *q) {
   return strcmp(*(const char *const *)p,*(const char *const *)q);
 }
+/* The binary search below only needs a name-ordered array; duplicate names
+ * are indistinguishable to it, so stability does not matter. */
+static inline int local_name_less(const char *a,const char *b){return strcmp(a,b)<0;}
+AIR_DEFINE_SORT(cir_local_name_sort,const char *,local_name_less)
 static void index_local_data(Names *s,const CirModule *m) {
   if(!m->ndata)return;
   s->local_data=fe_alloc(m->ndata*sizeof *s->local_data);
@@ -64,7 +69,7 @@ static void index_local_data(Names *s,const CirModule *m) {
       if(!strcmp(d->name,m->links[k].name)){bound=false;break;}
     if(bound)s->local_data[s->nlocal++]=d->name;
   }
-  if(s->nlocal>1)qsort(s->local_data,s->nlocal,sizeof *s->local_data,cmp_local_name);
+  if(s->nlocal>1)cir_local_name_sort(s->local_data,s->nlocal);
 }
 static bool is_local_data(const Names *s,const char *name) {
   size_t lo=0,hi=s->nlocal;
@@ -1746,6 +1751,11 @@ static int by_site(const void *p,const void *q) {
   if(a->kind==AIR_RELOC_RAW&&b->kind==AIR_RELOC_RAW)return (a->id>b->id)-(a->id<b->id);
   return (b->kind==AIR_RELOC_RAW)-(a->kind==AIR_RELOC_RAW);
 }
+/* by_site leaves two non-raw relocations at the same site tied. qsort was
+ * unstable; the generated sort is stable and keeps their append order, which
+ * is the only deterministic tie order available. */
+static inline int reloc_less(AirReloc a,AirReloc b){return by_site(&a,&b)<0;}
+AIR_DEFINE_SORT(cir_reloc_sort,AirReloc,reloc_less)
 static void record_cfi(void *ctx,size_t at,int reg,int offset){
   Fn *s=ctx;
   if(at==SIZE_MAX){s->ncfi=0;return;}
@@ -1841,7 +1851,7 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
     fprintf(out,"\t.p2align %u\n\t.type .Lair_ms_body_%zu,@function\n.Lair_ms_body_%zu:\n",
             s->fn_align,serial,serial);
   }
-  if(relocs->count)qsort(relocs->items,relocs->count,sizeof *relocs->items,by_site);
+  if(relocs->count)cir_reloc_sort(relocs->items,relocs->count);
   size_t used=0;unsigned next_cfi=0,next_debug=0;
   emit_debug_loc(s->debug,c->loc);
   if(s->f.x64_cfi)fputs("\t.cfi_startproc\n",out);
@@ -3059,6 +3069,11 @@ static void free_airbc_function(AirFunction *f){
 static int cmp_airbc_fn(const void *a,const void *b){
   return strcmp((*(const CirFn *const *)a)->name,(*(const CirFn *const *)b)->name);
 }
+/* Duplicate names are rejected right after this sort, so ties are irrelevant. */
+static inline int airbc_fn_less(const CirFn *a,const CirFn *b){
+  return strcmp(a->name,b->name)<0;
+}
+AIR_DEFINE_SORT(cir_airbc_fn_sort,const CirFn *,airbc_fn_less)
 
 FILE *cir_compile_airbc(const CirModule *m,const char *entry,const char *path){
   cir_verify(m);
@@ -3077,7 +3092,7 @@ FILE *cir_compile_airbc(const CirModule *m,const char *entry,const char *path){
     if(j!=pick)ordered[count++]=m->fns[j];
     if(validate_airbc_cir(m,m->fns[j]))use_bundle=true;
   }
-  if(count>1)qsort(ordered+1,count-1,sizeof *ordered,cmp_airbc_fn);
+  if(count>1)cir_airbc_fn_sort(ordered+1,count-1);
   Names names={0};
   for(size_t j=0;j<count;j++)
     if(symbol(&names,ordered[j]->name,false)!=j)

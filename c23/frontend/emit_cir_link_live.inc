@@ -12,6 +12,12 @@ typedef struct {
 static int clink_name_order(const void *a,const void *b){
   return strcmp(((const CLinkFn*)a)->name,((const CLinkFn*)b)->name);
 }
+/* clink_index binary-searches by name. Names are normally unique; with a
+ * duplicate the stable sort keeps the first source-order index, whereas qsort
+ * could return either. */
+#include "air/sort.h"
+static inline int clink_name_less(CLinkFn a,CLinkFn b){return strcmp(a.name,b.name)<0;}
+AIR_DEFINE_SORT(clink_name_sort,CLinkFn,clink_name_less)
 static size_t clink_index(const CLinkLive *l,const char *name){
   size_t lo=0,hi=l->count;
   while(lo<hi){
@@ -64,7 +70,7 @@ static void cprune_unused_private_definitions(CirModule *m){
     else l.names[l.count++]=(CLinkFn){f->name,j};
   }
   if(!l.count){free(l.names);free(l.queue);free(l.marked);return;}
-  qsort(l.names,l.count,sizeof *l.names,clink_name_order);
+  clink_name_sort(l.names,l.count);
   for(size_t j=0;j<m->file_asm.len;j++)clink_asm(&l,m->file_asm.data[j]);
   for(size_t j=0;j<m->nlinks;j++)clink_symbol(&l,m->links[j].target);
   for(size_t j=0;j<m->ndata;j++)for(size_t k=0;k<m->data[j].nrelocs;k++){
@@ -106,7 +112,7 @@ static void cprune_unused_private_data(CirModule *m,const Var *globals){
     l.names[l.count++]=(CLinkFn){d->name,j};
   }
   if(!l.count){free(l.names);free(l.queue);free(l.marked);return;}
-  qsort(l.names,l.count,sizeof *l.names,clink_name_order);
+  clink_name_sort(l.names,l.count);
   /* Pins, explicit metadata and asm spellings root storage even when no C
      instruction names it. */
   for(const Var *v=globals;v;v=v->next){

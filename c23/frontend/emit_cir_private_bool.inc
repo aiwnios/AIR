@@ -71,7 +71,7 @@ static void cprivate_bool_branches(CirModule *m){
     facts[j]=fe_alloc(f->nparams*sizeof **facts);
   }
   if(!escape.count)goto done;
-  qsort(escape.names,escape.count,sizeof *escape.names,clink_name_order);
+  clink_name_sort(escape.names,escape.count);
   for(size_t j=0;j<m->nlinks;j++)clink_symbol(&escape,m->links[j].target);
   for(size_t j=0;j<m->file_asm.len;j++)clink_asm(&escape,m->file_asm.data[j]);
   for(size_t j=0;j<m->ndata;j++)for(size_t k=0;k<m->data[j].nrelocs;k++){

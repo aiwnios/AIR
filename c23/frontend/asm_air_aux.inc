@@ -113,6 +113,12 @@ static int marker_order(const void *x,const void *y){
   size_t a=((const AsmMarker*)x)->pos,b=((const AsmMarker*)y)->pos;
   return (a>b)-(a<b);
 }
+/* marker_order compares only pos, so equal-position markers were ordered
+ * arbitrarily by qsort. The generated sort is stable and keeps their
+ * insertion order (calls, pushes, jumps, aux), which is deterministic. */
+#include "air/sort.h"
+static inline int marker_less(AsmMarker x,AsmMarker y){return x.pos<y.pos;}
+AIR_DEFINE_SORT(marker_sort,AsmMarker,marker_less)
 static void write_measurement(FILE *out,const Text *t,unsigned phase){
   bool aux=t->aux.present&&!t->aux.ambiguous&&t->njumps!=0;
   size_t cap=t->ncalls+t->npushes+(aux?t->njumps+4:0),n=0;
@@ -124,7 +130,7 @@ static void write_measurement(FILE *out,const Text *t,unsigned phase){
     for(unsigned i=0;i<4;i++)if(t->aux.spelling[i]!=SIZE_MAX)
       m[n++]=(AsmMarker){t->aux.spelling[i],i,aux_marker};
   }
-  if(n)qsort(m,n,sizeof(*m),marker_order);
+  if(n)marker_sort(m,n);
   fputs(".text\n",out);
   if(phase)fprintf(out,".space %u,0x90\n",phase);
   size_t written=0;

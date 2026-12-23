@@ -1,4 +1,5 @@
 #include "cir_llvm.h"
+#include "air/sort.h"
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,10 @@ typedef struct {const char *name;const CirData *definition;bool referenced;} Dat
 static int name_order(const void *p,const void *q) {
   return strcmp(((const DataSymbol *)p)->name,((const DataSymbol *)q)->name);
 }
+/* Duplicate names are merged below (and double definitions rejected), so a
+ * stable tie order does not change the index contents. */
+static inline int data_symbol_less(DataSymbol a,DataSymbol b){return strcmp(a.name,b.name)<0;}
+AIR_DEFINE_SORT(data_symbol_sort,DataSymbol,data_symbol_less)
 static DataSymbol *find_data(DataSymbol *symbols,size_t count,const char *name) {
   if(!name||!count)return NULL;
   DataSymbol key={.name=name};
@@ -41,7 +46,7 @@ static const char *build_index(const CirModule *m,DataSymbol **symbols,size_t *c
     if(!name)return "invalid AIR LLVM external data declaration";
     s[m->ndata+j]=(DataSymbol){.name=name};
   }
-  if(n>1)qsort(s,n,sizeof(*s),name_order);
+  if(n>1)data_symbol_sort(s,n);
   for(size_t j=0;j<n;++j){
     if(*count&&!name_order(s+*count-1,s+j)){
       DataSymbol *prev=&s[*count-1];
