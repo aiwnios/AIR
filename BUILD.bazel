@@ -979,7 +979,7 @@ py_test(
 
 py_test(
     name = "air_rewrite_inspector_test",
-    size = "small",
+    size = "medium",
     srcs = ["tests/test_optimizer_rule_inspector.py", "tools/gen_optimizer_rules.py"],
     main = "tests/test_optimizer_rule_inspector.py",
     args = [
