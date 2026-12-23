@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include <assert.h>
+#include <stdio.h>
 
 #include "air/block_ssa.h"
 
@@ -30,6 +31,40 @@ static void check_diamond(int variant) {
   } else {
     assert(r.folds == 1 && r.dead == 2 && f.nvars == 0);
     assert(v[6].op == AIR_IMM && v[6].imm == 21);
+  }
+  free(a.last); free(a.reg); free(a.spill);
+}
+
+/* Both arms copy the same never-written slot into the join slot. */
+static void check_diamond_slot(int variant) {
+  AirValue v[] = {
+    {.op=AIR_ARG},
+    {.op=AIR_VGET,.imm=1}, {.op=AIR_VSET,.a=1,.imm=2}, {.op=AIR_NOP},
+    {.op=AIR_VGET,.imm=1}, {.op=AIR_VSET,.a=4,.imm=2},
+    {.op=AIR_VGET,.imm=2},
+  };
+  AirBlock b[] = {
+    {.end=1,.exit=AIR_JNZ,.result=0,.target=2},
+    {.start=1,.end=4,.exit=AIR_JMP,.target=3},
+    {.start=4,.end=6,.exit=AIR_NEXT},
+    {.start=6,.end=7,.exit=AIR_RET,.result=6},
+  };
+  if (variant) v[4].imm = 0; /* second arm reads the other slot */
+  AirVar slots[3] = {{0},{0},{0}};
+  AirFunction f = {.v=v,.nv=7,.block=b,.nb=4,.vars=slots,.nvars=3,.argc=1};
+  AirAllocation a = {0};
+  assert(air_valid(&f));
+  assert(air_optimize(&f, &a));
+  AirSsaStats r = air_global_ssa(&f, &a);
+  if (!air_valid(&f)) {
+    for (unsigned q=0;q<f.nv;q++) fprintf(stderr,"V%u op=%d a=%u imm=%u\n",q,v[q].op,v[q].a,v[q].imm);
+    fprintf(stderr,"nvars=%u\n",f.nvars);
+  }
+  assert(air_valid(&f));
+  if (variant) {
+    assert(!r.folds && v[6].op == AIR_VGET && v[6].imm == 2);
+  } else {
+    assert(r.folds == 1 && v[6].op == AIR_VGET && v[6].imm == v[1].imm);
   }
   free(a.last); free(a.reg); free(a.spill);
 }
@@ -296,6 +331,8 @@ static void check_wide(int disagree) {
 
 int main(void) {
   for (int i = 0; i < 3; i++) check_diamond(i);
+  check_diamond_slot(0);
+  check_diamond_slot(1);
   check_loop(0);
   check_loop(1);
   check_slot_chain(0);

@@ -155,7 +155,22 @@ static AirSsaFact air_ssa_fact(const AirFunction *f, unsigned name,
    * Do not duplicate FRAME_ADDR here: even a directly foldable frame
    * address regressed the SQLite workload on the AIR-built TinyCC. */
   int address = !frame && src->op == AIR_DATA_ADDR;
-  if ((src->op != AIR_IMM && !address) || src->type != store->type)
+  /* Arbitrary expressions cannot be rebuilt block-locally, and
+   * materializing an argument at the join regressed the SQLite workload
+   * badly (+50 KiB .text on x64), so ARG is not a remat root here. */
+  /* A slot that is never written has one value for the whole function, so
+   * reading it at the join is the same value both arms copied. */
+  int stable_slot = 0;
+  if (src->op == AIR_VGET) {
+    stable_slot = 1;
+    for (unsigned j = 0; j < f->nv; j++)
+      if (f->v[j].op == AIR_VSET && (unsigned)f->v[j].imm == src->imm) {
+        stable_slot = 0;
+        break;
+      }
+  }
+  if ((src->op != AIR_IMM && !address && !stable_slot) ||
+      src->type != store->type)
     return (AirSsaFact){.kind = AIR_SSA_VARYING};
   return (AirSsaFact){.kind = AIR_SSA_KNOWN, .imm = src->imm,
                       .type = src->type, .root = src->op, .aux = address ? src->aux : 0};
@@ -203,7 +218,8 @@ static void air_ssa_slot(AirFunction *f, const AirSsaEdges *g, uint8_t *access,
       else if (access[i] == 1) {
         AirValue *v = &f->v[i];
         AirSsaFact fact = air_ssa_fact(f, name, phi, frame);
-        if (fact.kind == AIR_SSA_KNOWN && fact.type == v->type) {
+        if (fact.kind == AIR_SSA_KNOWN && fact.type == v->type &&
+            (fact.root != AIR_VGET || f->vars[fact.imm].type == v->type)) {
           *v = (AirValue){.op = fact.root, .aux = fact.aux, .type = v->type,
                           .imm = fact.imm, .line = v->line};
           access[i] = 0;

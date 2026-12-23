@@ -120,7 +120,8 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
     if(v->op==AIR_VSET) {
       cur=air_ssa_fact(f,AIR_SSA_DEF_BASE+i,NULL,0); w->tail[k]=i+1;
     } else if(v->op==AIR_VGET) {
-      if(cur.kind==AIR_SSA_KNOWN && cur.type==v->type) {
+      if(cur.kind==AIR_SSA_KNOWN && cur.type==v->type &&
+         (cur.root!=AIR_VGET || f->vars[cur.imm].type==v->type)) {
         *v=(AirValue){.op=cur.root,.aux=cur.aux,.type=v->type,.imm=cur.imm,.line=v->line};
         stats->folds++;
       } else if(!w->tail[k]) {w->exposed[k]=1;}
