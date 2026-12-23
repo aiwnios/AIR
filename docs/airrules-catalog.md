@@ -16,62 +16,70 @@ and [the verification guide](airrules-verification.md).
 
 ### 1.1 One source, five families
 
-The production catalog in `optimizer.airrule` currently holds **178 rules**:
-**139 `expr|`**, **21 `target|`** and **18 `cfg|`**. Two further catalogs are
+The production catalog in `optimizer.airrule` currently holds **192 rules**:
+**153 `expr|`**, **21 `target|`** and **18 `cfg|`**. Two further catalogs are
 inspection-only drafts: the memory rules and the register packets. `--coverage`
-reports all 178 production rules as live, with no dead rules, unused proofs or
+reports all 192 production rules as live, with no dead rules, unused proofs or
 unused constructors. Every generated expression section now has an include
 site: the block-local pass and the e-graph both consume the fragments. The
-differential harness covers 122 entries (110 positive shapes and 12 near
+differential harness covers 160 entries (133 positive shapes and 27 near
 misses); every positive shape fires in at least one pass and every near miss
 is rejected.
 
 | Family | Source | Rules | What it decides | Runtime consumer | Generated output |
 |---|---|---|---|---|---|
-| Expression (`expr\|`) | `optimizer.airrule` | 139 | Scalar integer identities, constant folding, mask motion, extensions, min/max, arithmetic reassociation | Pre-RA e-graph (`src/sched.c`), block-local combine (`include/air/local_combine.h`), RHS/identity dispatch (`src/rules/integer_identity.h`, `src/rules/integer_rhs.h`) | `rewrite_expr.inc`, `rewrite_stats.h` |
+| Expression (`expr\|`) | `optimizer.airrule` | 153 | Scalar integer identities, constant folding, mask motion, extensions, min/max, arithmetic reassociation | Pre-RA e-graph (`src/sched.c`), block-local combine (`include/air/local_combine.h`), RHS/identity dispatch (`src/rules/integer_identity.h`, `src/rules/integer_rhs.h`) | `rewrite_expr.inc`, `rewrite_stats.h` |
 | Target (`target\|`) | `optimizer.airrule` | 21 | Legal instruction folding, immediate domains, addressing decisions | `x64_layout.h`, `risc64_layout.h`, `s390x_layout.h`, `src/e2k.c` | `rewrite_target.h` |
 | Control flow (`cfg\|`) | `optimizer.airrule` | 18 | Jump threading, loop tests, PHI joins, edge splits, CIR byte-copy/fill/popcount/terminal-return adapters | `include/air/block_ir.h`, `cfg_*.h`, C23 and HolyC frontends | `rewrite_cfg.h`, `rewrite_cfg_optin.h`, `rewrite_cir_copy.h`, `rewrite_cir_return.h`, `rewrite_cir_popcount.h` |
 | Memory (`mem`, draft) | `src/rules/drafts/private-frame-*.airrule` | 3 | Private frame overwrite elision, load reuse, store forwarding | Inspection only; no runtime proof or edit | None |
 | Register (`reg`, draft) | `src/rules/drafts/x64-register*.airrule` | 3 packets | Native x64 divide, legacy CL shift, signed quotient machine operands | Validation input for native quotient roles | `rewrite_x64_div_roles.h` (quotient packets) |
 
-Across the production catalog there are **172 distinct match constructors**
+Across the production catalog there are **186 distinct match constructors**
 and **87 distinct rewrite constructors**. The target family has one sealed C
 template per rule; the backend keeps availability and profitability hooks.
 
 ### 1.2 Sealed proof catalog
 
 Proof names are registered in `PROOFS`, `MEMORY_PROOFS` and `TARGET_PROOFS` in
-the generator. There are **132 registered signatures**: 109 in the production
-catalog (91 expression, 18 CFG), 16 target and 7 memory. `--proofs` prints the
+the generator. There are **146 registered signatures**: 123 in the production
+catalog (105 expression, 18 CFG), 16 target and 7 memory. `--proofs` prints the
 exact ordered input and output kinds of each. The current expression proofs
 are:
 
 ```
-add_contains_operand, add_one_compare_keep, add_one_compare_negate,
-and_complement_xor_pair, and_contains_operand, bit_select_mask_pair,
+add_compare_commutes, add_contains_operand, add_one_compare_keep,
+add_one_compare_negate, and_complement_xor_pair, and_contains_operand,
+and_or_operands, and_xor_operands, bit_select_mask_pair,
 bitfield_extract_pair, boolean_extension, boolean_one_predicate,
-boolean_xor_mask, combined_shift_amount, compact_mask_difference,
+boolean_xor_mask, cast_chain_compare_sources, combined_shift_amount,
+common_addend_residuals, common_minuend_residuals, compact_mask_difference,
 compact_mask_union, compact_shifted_mask, compact_truth_shifted_mask,
-compact_xor_compare, common_addend_residuals, common_minuend_residuals,
-complement_pair, complement_zero_compare, covers_word,
-decomposition_redundant, demorgan_pair, difference_immediates,
+compact_xor_compare, complement_pair, complement_successor,
+complement_zero_compare, covers_word, decomposition_redundant,
+demorgan_pair, difference_immediates, double_complement_operands,
 double_negated_pair, double_unary_self, icmp_extension_sources,
-logical_inverse_pair, mask_one_nonzero_predicate, matching_extension_pair,
-merge_compact_masks, minmax_absorbed, minmax_bound_dominance,
-minmax_order_compare, minmax_select_pair, nar_compare_result,
-neg_pair_cancels, negate_compare_literal, negated_operand,
-negated_operand_pair, not_xor_shared_pair, one_hot_compare_predicate,
-one_minus_zero_one, or_contains_operand, pow2_exponent,
-redundant_extension, rhs_is_all_bits, rhs_is_one, rhs_is_zero, same_value,
-same_width_value, select_neg_zero, select_zero_one_class_pair,
-select_one_zero_pair, select_zero_one_pair, selected_power_shifts,
-self_add_shift, self_compare_result, shared_lattice_pair,
-shared_shift_operands, sub_left_operand, successor_immediate,
+logical_inverse_pair, low_byte_extension, mask_compare_and, mask_compare_or,
+mask_one_nonzero_predicate, mask_shift_chain_mask, masked_compare_type,
+matching_extension_pair, merge_compact_masks, minmax_absorbed,
+minmax_bound_dominance, minmax_order_compare, minmax_select_pair,
+mixed_extension_sources, nar_compare_result, neg_pair_cancels,
+negate_compare_literal, negated_operand, negated_operand_pair,
+negation_predecessor, nonnegative_compare_predicate, not_xor_shared_pair,
+one_hot_compare_predicate, one_minus_zero_one, or_and_operands,
+or_contains_operand, or_xor_operands, pow2_exponent, redundant_extension,
+rhs_is_all_bits, rhs_is_one, rhs_is_zero, same_value, same_width_value,
+select_neg_zero, select_one_zero_pair, select_zero_one_class_pair,
+select_zero_one_pair, selected_power_shifts, self_add_shift,
+self_compare_result, sext_compare_sources, shared_lattice_pair,
+shared_shift_operands, shl_and_commutes, shl_shr_roundtrip_mask,
+shr_compare_type, shr_mask_narrow, shr_shl_roundtrip_mask,
+sub_addend_cancel, sub_compare_commutes, sub_left_operand,
+sub_minuend_cancel, sub_subtrahend_cancel, successor_immediate,
 sum_immediates, top_bit_zero_predicate, truncating_extension, truth_valued,
 udiv_pow2_shift_amount, umod_pow2_mask_value, union_intersection_pair,
 xor_compare_eligible, xor_rhs_pair, xor_shared_pair, zero32_bit_shift,
 zero_left_at_width, zero_one_is_not_one, zero_one_is_one,
-zero_one_or_one_mask, zero_one_valued
+zero_one_or_one_mask, zero_one_valued, zext_compare_sources
 ```
 
 The CFG proofs are:
@@ -229,6 +237,23 @@ pattern without it would weaken the proof.
 | Trapping / undefined-overflow policy | arithmetic | An explicit per-op definedness/trapping policy to license GCC folds that assume the source avoided UB. | Division-related folds; AIR division by zero traps, so GCC's assumptions cannot be imported silently. |
 | FP payload / NaN contract | casts | A ledger decision for bitcast round trips across F32/F64, including NaN payloads and the sign of zero. | Porting `BITCAST_I2F(BITCAST_F2I(x)) -> x` to the e-graph; the block-local pass already does it. |
 | Memory effect certificate | memory drafts | A production-grade alias/escape/volatility/ordering proof plus a promotion-aware revalidation after the edit. | Enabling private-frame overwrite elision or reload reuse; the IR proof alone can regress frame promotion. |
+
+### Canonicalization gaps found in the match.pd survey
+
+Equivalent spellings that the optimizer kept distinct, with the rule that was
+missing. Rows marked *implemented* are now in the production catalog; the
+declined rows are recorded rather than forced, because AIR lacks the fact the
+rewrite needs.
+
+| Equivalent spellings | Missed rule | Status |
+|---|---|---|
+| `x ^ -1` vs `~x` | The e-graph had no complement canonicalization (the block-local RHS dispatch did). | implemented: `xor_all_bits_to_not` |
+| `x & 0xff` vs `zext(x,1)` | A low-byte mask and a zero extension were distinct spellings. | implemented: `and_low_mask_to_zext` |
+| `x <s y` vs `x <u y` when both operands are known nonnegative | The e-graph kept the signed predicate. | implemented: `signed_compare_nonnegative` |
+| `(x + y) - x` vs `y`, and `(x + y) - y`, `(x - y) + y`, `x + (y - x)`, `(x - y) - x` | No operand-cancellation rule between nested add/sub. | implemented: `cancel_add_in_sub`, `cancel_sub_in_add`, `cancel_sub_in_sub` |
+| `(x & m) + (y & m)` vs `(x + y) & m` | Only equal when the consumer re-truncates; AIR has no re-truncation context. | declined, recorded |
+| `x - (x & y)` vs `x & ~y` | The normal form needs a materialized `BNOT`, which this shape has no contract for. | declined, recorded |
+| `(x ^ y) ^ y` vs `x`, `(x | y) & y` vs `y`, `x & -1` vs `x` | The identity exists only in the block-local pass, not the e-graph. | recorded, not duplicated |
 
 Recently closed gaps for context: the `type` capture (a full `AirType`
 typed-result fact, consumed by `narrow_zext_compare`/`narrow_sext_compare`),
