@@ -274,6 +274,19 @@ def test_positive_m_spellings():
         assert (d / "on.o").read_bytes() == (d / "default.o").read_bytes()
 
 
+def test_icache_layout_off_form():
+    """--no-air-icache-layout must reach the frontend and undo an earlier on."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        p = aircc(["-###", "--air-icache-layout", "--no-air-icache-layout",
+                   "-c", "t.c"], d)
+        assert "--no-air-icache-layout" in p.stderr, p.stderr
+        p = aircc(["-###", "--no-air-icache-layout", "--air-icache-layout",
+                   "-c", "t.c"], d)
+        assert "--air-icache-layout" in p.stderr, p.stderr
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
