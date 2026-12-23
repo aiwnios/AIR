@@ -155,9 +155,8 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
                       (int64_t)(f->extra_frame > 0 ? f->extra_frame : 0) + 64;
   int64_t frame_total = frame_neg + frame_pos;
   if (frame_total < 16) frame_total = 16;
-  lb_printf(&buf, "  %%frame = alloca [%lld x i8], align 16\n"
-                  "  call void @llvm.memset.inline.p0.i64(ptr align 16 %%frame, i8 0, i64 %lld, i1 false)\n",
-            (long long)frame_total, (long long)frame_total);
+  lb_printf(&buf, "  %%frame = alloca [%lld x i8], align 16\n",
+            (long long)frame_total);
 
   /* Virtual slot allocas */
   for (unsigned s = 0; s < f->nvars; ++s) {
@@ -588,8 +587,10 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
           break;
         }
         char lp_name[32];
+        int from_frame = 0;
         if (f->v[v->a].op == AIR_FRAME_ADDR) {
           snprintf(lp_name, sizeof lp_name, "%%fp%u", v->a);
+          from_frame = 1;
         } else if (f->v[v->a].op == AIR_PIN_ADDR) {
           snprintf(lp_name, sizeof lp_name, "%%pin%u", (unsigned)f->v[v->a].aux);
         } else {
@@ -599,33 +600,38 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
           snprintf(lp_name, sizeof lp_name, "%%lp%u", i);
         }
         const char *vol = is_vol ? "volatile " : "";
+        const char *lreg = from_frame ? "lfr" : "v";
         if (is_fp && width == 8) {
           if (vt == AIR_F64)
-            lb_printf(&buf, "  %%v%u = load %sdouble, ptr %s, align 1\n", i, vol, lp_name);
+            lb_printf(&buf, "  %%%s%u = load %sdouble, ptr %s, align 1\n", lreg, i, vol, lp_name);
           else
-            lb_printf(&buf, "  %%v%u = load %si64, ptr %s, align 1\n", i, vol, lp_name);
+            lb_printf(&buf, "  %%%s%u = load %si64, ptr %s, align 1\n", lreg, i, vol, lp_name);
         } else if (is_fp && width == 4) {
           if (vt == AIR_F32)
-            lb_printf(&buf, "  %%v%u = load %sfloat, ptr %s, align 1\n", i, vol, lp_name);
+            lb_printf(&buf, "  %%%s%u = load %sfloat, ptr %s, align 1\n", lreg, i, vol, lp_name);
           else if (vt == AIR_F64) {
             lb_printf(&buf, "  %%lf%u = load %sfloat, ptr %s, align 1\n"
-                            "  %%v%u = fpext float %%lf%u to double\n",
-                      i, vol, lp_name, i, i);
+                            "  %%%s%u = fpext float %%lf%u to double\n",
+                      i, vol, lp_name, lreg, i, i);
           } else {
             lb_printf(&buf, "  %%li%u = load %si32, ptr %s, align 1\n"
-                            "  %%v%u = zext i32 %%li%u to i64\n",
-                      i, vol, lp_name, i, i);
+                            "  %%%s%u = zext i32 %%li%u to i64\n",
+                      i, vol, lp_name, lreg, i, i);
           }
         } else if (width == 8) {
           if (vt == AIR_F64)
-            lb_printf(&buf, "  %%v%u = load %sdouble, ptr %s, align 1\n", i, vol, lp_name);
+            lb_printf(&buf, "  %%%s%u = load %sdouble, ptr %s, align 1\n", lreg, i, vol, lp_name);
           else
-            lb_printf(&buf, "  %%v%u = load %si64, ptr %s, align 1\n", i, vol, lp_name);
+            lb_printf(&buf, "  %%%s%u = load %si64, ptr %s, align 1\n", lreg, i, vol, lp_name);
         } else {
           unsigned bits = width * 8u;
           lb_printf(&buf, "  %%lw%u = load %si%u, ptr %s, align 1\n"
-                          "  %%v%u = %s i%u %%lw%u to i64\n",
-                    i, vol, bits, lp_name, i, is_signed ? "sext" : "zext", bits, i);
+                          "  %%%s%u = %s i%u %%lw%u to i64\n",
+                    i, vol, bits, lp_name, lreg, i, is_signed ? "sext" : "zext", bits, i);
+        }
+        if (from_frame) {
+          const char *ft = llvm_val_type(vt);
+          lb_printf(&buf, "  %%v%u = freeze %s %%lfr%u\n", i, ft, i);
         }
         break;
       }
