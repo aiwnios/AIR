@@ -24,6 +24,7 @@
 #endif
 #if defined(__linux__)
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 #define CHECK(cond)                                                            \
@@ -2400,6 +2401,33 @@ static void test_guest_heap_corruption(void) {
   uint64_t g = 0;
   assert(air_vm_alloc(vm, 16, 8, &g) == AIR_INTERPRET_INVALID);
   air_vm_free(vm);
+
+  /* 4. A forged free-list cycle must be bounded, not walked forever. The
+   *    links are guest-writable, so a guest can point two valid free nodes
+   *    at each other; the fallback walk used to have no probe limit. */
+  {
+    AirVmConfig cfg = {.mem_bytes = 64 * 1024, .stack_bytes = 16 * 1024,
+                       .mode = AIR_VM_MODE_INTERPRET};
+    vm = new_vm(&cfg);
+    uint64_t big = 0, x = 0, spacer = 0, y = 0;
+    assert(air_vm_alloc(vm, 40000, 8, &big) == AIR_INTERPRET_OK);
+    assert(air_vm_alloc(vm, 32, 8, &x) == AIR_INTERPRET_OK);
+    assert(air_vm_alloc(vm, 32, 8, &spacer) == AIR_INTERPRET_OK);
+    assert(air_vm_alloc(vm, 32, 8, &y) == AIR_INTERPRET_OK);
+    assert(air_vm_free_mem(vm, x) == AIR_INTERPRET_OK);
+    assert(air_vm_free_mem(vm, y) == AIR_INTERPRET_OK);
+    uint64_t y_header = y - HDR; /* free-list links store header offsets */
+    assert(air_vm_write(vm, x + 8, &y_header, sizeof y_header) == AIR_INTERPRET_OK);
+#if defined(__linux__)
+    alarm(10); /* unfixed walk never returns: fail instead of hanging CTest */
+#endif
+    uint64_t out = 0;
+    assert(air_vm_alloc(vm, 9000, 8, &out) == AIR_INTERPRET_INVALID);
+#if defined(__linux__)
+    alarm(0);
+#endif
+    air_vm_free(vm);
+  }
 }
 
 /* ---- threaded replay of a real AIRBC function ----------------------- */

@@ -1730,10 +1730,16 @@ static AirInterpretStatus vm_alloc_locked(AirBcVm *vm,
     }
   }
 
-  /* Bump space is gone: one unbounded pass over the free list may still
-   * satisfy a fragmented request before we report exhaustion. */
+  /* Bump space is gone: one full pass over the free list may still satisfy a
+   * fragmented request before we report exhaustion. The links live in
+   * guest-writable memory, so a forged cycle must not spin here forever: a
+   * sound list cannot hold more nodes than the heap holds minimum-size
+   * blocks (header + footer + minimum payload). */
+  size_t max_nodes = vm->shared->heap_ceiling /
+                     (sizeof(GuestAllocHdr) + sizeof(uint64_t) + AIR_VM_MIN_PAYLOAD) + 1u;
+  size_t visited = 0;
   cursor = vm->shared->free_head;
-  while (cursor != SIZE_MAX) {
+  while (cursor != SIZE_MAX && visited++ < max_nodes) {
     GuestAllocHdr h;
     size_t prev, next;
     if (!heap_block_ok(vm, cursor, 1, &h)) return AIR_INTERPRET_INVALID;
@@ -1746,6 +1752,9 @@ static AirInterpretStatus vm_alloc_locked(AirBcVm *vm,
     free_links_load(vm, cursor, &prev, &next);
     cursor = next;
   }
+  /* Still on a node after the maximum possible block count: cyclic or
+   * otherwise corrupt guest-written links. */
+  if (cursor != SIZE_MAX) return AIR_INTERPRET_INVALID;
   return AIR_INTERPRET_NO_MEMORY;
 }
 
