@@ -319,7 +319,7 @@ def main():
 
         # Cross-ISA: AArch64 NEON compile + trace check (+ QEMU execution when installed).
         a64_obj = d / "vplan-a64.o"
-        r = run([aircc, "--target=aarch64", "-O2", "-c", str(src), "-o", str(a64_obj)],
+        r = run([aircc, "--target=aarch64", "-ffreestanding", "-O2", "-c", str(src), "-o", str(a64_obj)],
                 d, env=dict(os.environ, AIR_CV_TRACE="1"))
         if r.returncode != 0:
             print(f"vplan_vectorize: aarch64 compile failed: {r.stderr}", file=sys.stderr)
