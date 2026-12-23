@@ -3,6 +3,7 @@
  * Wire contracts: runtime/loader/loader.c LoadPass1+2 and Src/AIWNIOS_CodeGen.HC DbgInfoRead. */
 #include "hcrt.h"
 #include "hcrt_archive.h"
+#include "air/sort.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +69,17 @@ static int pc_cmp(const void *a, const void *b) {
   uint32_t x = (*(HcrtFunction *const *)a)->module_pc, y = (*(HcrtFunction *const *)b)->module_pc;
   return (x > y) - (x < y);
 }
+/* Export names may repeat; locate_export rejects ambiguity, so which
+ * duplicate comes first does not matter. */
+static inline int hcrt_export_less(HcrtExport a,HcrtExport b){return strcmp(a.name,b.name)<0;}
+AIR_DEFINE_SORT(hcrt_export_sort,HcrtExport,hcrt_export_less)
+/* Duplicate function names are rejected right after the sort. */
+static inline int hcrt_function_less(HcrtFunction a,HcrtFunction b){return strcmp(a.name,b.name)<0;}
+AIR_DEFINE_SORT(hcrt_function_sort,HcrtFunction,hcrt_function_less)
+/* pc_cmp compares only module_pc; equal-pc functions are caught by the
+ * overlap check, so the stable tie order is harmless and deterministic. */
+static inline int hcrt_pc_less(HcrtFunction *a,HcrtFunction *b){return a->module_pc<b->module_pc;}
+AIR_DEFINE_SORT(hcrt_pc_sort,HcrtFunction *,hcrt_pc_less)
 static int locate_export(const HcrtExport *rows, size_t n, const char *name, uint32_t *address) {
   size_t lo = 0, hi = n;
   while (lo < hi) {
@@ -93,7 +105,7 @@ static int bin_exports(const uint8_t *data, size_t n, HcrtExport *rows, size_t *
   while (left(&c)) {
     const unsigned type = *c.p++;
     if (!type) {
-      qsort(rows, *count, sizeof *rows, export_cmp);
+      hcrt_export_sort(rows, *count);
       return *count != 0;
     }
     const uint8_t *head = take(&c, 4);
@@ -197,12 +209,12 @@ static int parse_debug(HcrtDb *db, size_t length, const HcrtExport *exp, size_t 
   }
   size_t n = db->stats.functions;
   if (!n) goto bad;
-  qsort(db->functions,n,sizeof *db->functions,function_cmp);
+  hcrt_function_sort(db->functions,n);
   for (size_t i = 0; i < n; ++i) {
     if (i && !function_cmp(&db->functions[i-1],&db->functions[i])) goto bad;
     db->by_pc[i] = &db->functions[i];
   }
-  qsort(db->by_pc,n,sizeof *db->by_pc,pc_cmp);
+  hcrt_pc_sort(db->by_pc,n);
   for (size_t i = 1; i < n; ++i)
     if (db->by_pc[i-1]->module_pc + db->by_pc[i-1]->extent > db->by_pc[i]->module_pc) {
       *why = "overlapping legacy HCRT function extents";

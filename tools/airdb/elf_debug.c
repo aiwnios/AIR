@@ -5,6 +5,7 @@
  * matching for software breakpoints, and must distinguish stripped/-g0
  * outputs from valid debugged C23/native executables deterministically. */
 #include "elf_debug.h"
+#include "air/sort.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -1676,6 +1677,12 @@ static int cmp_func_addr(const void *a, const void *b) {
   if (x->addr != y->addr) return x->addr < y->addr ? -1 : 1;
   return strcmp(x->name, y->name);
 }
+/* (addr,name) is a total order unless two entries are identical. */
+static inline int elf_func_less(ElfDbgFunction a, ElfDbgFunction b) {
+  if (a.addr != b.addr) return a.addr < b.addr;
+  return strcmp(a.name, b.name) < 0;
+}
+AIR_DEFINE_SORT(elf_func_sort, ElfDbgFunction, elf_func_less)
 
 /* Stable LSD radix sort of line rows: address ascending, and at equal
  * addresses end_seq markers before real rows (so a new sequence starting at
@@ -1922,7 +1929,7 @@ ElfDbg *elf_dbg_open(const char *path, const char **why) {
       .source = "",
     };
   }
-  if (db->nfuncs > 1) qsort(db->funcs, db->nfuncs, sizeof *db->funcs, cmp_func_addr);
+  if (db->nfuncs > 1) elf_func_sort(db->funcs, db->nfuncs);
   if (db->nfuncs) {
     db->func_addrs = malloc(db->nfuncs * sizeof *db->func_addrs);
     if (!db->func_addrs) {
