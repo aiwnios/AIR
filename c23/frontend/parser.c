@@ -1831,7 +1831,7 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
   p_init_type_words(&p);
   /* Match the GNU x86-64 builtin typedefs, not keywords or predefines:
      a matching typedef in a system header can redeclare either name. */
-  if(!options||(options->target==FE_TARGET_X86_64&&!options->assembler_i386)){
+  if(!options||(options->target!=FE_TARGET_WASM32&&!options->assembler_i386)){
     type_alias(&p,"__int128_t",fe_integer(128,false,6),(SrcLoc){0});
     type_alias(&p,"__uint128_t",fe_integer(128,true,6),(SrcLoc){0});
   }
