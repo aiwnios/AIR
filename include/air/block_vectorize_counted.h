@@ -254,6 +254,13 @@ typedef struct {
   unsigned nreds;
   AirVpRecipe recipes[AIR_VP_MAX_RECIPES];
   unsigned nrecipes;
+  /* Base roots already written by an emitted recipe. A later recipe reading
+   * memory with one of these roots could observe the stored value while the
+   * scalar value it stands for was loaded before the store, so it is rejected.
+   * Roots are compared with air_vp_same_root() against `fn`. */
+  const AirFunction *fn;
+  unsigned written_base[AIR_VP_MAX_ACCESSES];
+  unsigned nwritten;
 
   /* Scalar body cost estimate (quarter-cycles per scalar iteration) */
   unsigned scalar_iter_cost;
@@ -938,8 +945,14 @@ static int air_vp_base_is_non_frame(const AirFunction *f, unsigned id, unsigned 
   case AIR_COPY: case AIR_SEXT: case AIR_ZEXT:
     return air_vp_base_is_non_frame(f, v->a, depth + 1);
   case AIR_ADD: case AIR_SUB:
-    return air_vp_base_is_non_frame(f, v->a, depth + 1) ||
-           (v->op == AIR_ADD && air_vp_base_is_non_frame(f, v->b, depth + 1));
+    /* Caller/global-derived only while the other addend is not a private
+     * frame address: `arg + &frame` can point back into our own frame, so it
+     * must not be assumed disjoint from frame accesses. */
+    if (air_vp_base_is_non_frame(f, v->a, depth + 1) &&
+        !air_aa_frame_offset(f, v->b, NULL)) return 1;
+    if (v->op == AIR_ADD && air_vp_base_is_non_frame(f, v->b, depth + 1) &&
+        !air_aa_frame_offset(f, v->a, NULL)) return 1;
+    return 0;
   case AIR_VGET: {
     unsigned slot = (unsigned)v->imm;
     unsigned found = 0;
@@ -1068,6 +1081,33 @@ static unsigned air_vp_alloc_temp(AirVpPlan *p) {
 
 static int air_vp_emit_recipe(AirVpPlan *p, AirVpRecipe r) {
   if (p->nrecipes >= AIR_VP_MAX_RECIPES) return 0;
+  /* A MEM operand is an address, not a loaded value: every use re-reads
+   * memory. Once memory with a root has been written, a later recipe reading
+   * that root may see the stored value although the scalar value it
+   * represents was loaded before the store (e.g.
+   * `old = a[i]; a[i] = 7; b[i] = old;`). Rejecting the plan keeps the
+   * scalar loop, which is always correct. A recipe that both reads and
+   * writes the same address is fine: lane ops read all operands before
+   * writing the destination, so the write is only recorded afterwards. */
+  unsigned dst_acc = r.dst.kind == AIR_VPO_MEM ? r.dst.idx : UINT_MAX;
+  unsigned reads[2] = {
+    r.lhs.kind == AIR_VPO_MEM ? r.lhs.idx : UINT_MAX,
+    r.rhs.kind == AIR_VPO_MEM ? r.rhs.idx : UINT_MAX
+  };
+  for (unsigned k = 0; k < 2; ++k) {
+    unsigned a = reads[k];
+    if (a == UINT_MAX || !p->fn) continue;
+    for (unsigned j = 0; j < p->nwritten; ++j)
+      if (air_vp_same_root(p->fn, p->accesses[a].base_id, p->written_base[j]))
+        return 0;
+  }
+  if (dst_acc != UINT_MAX && p->fn) {
+    unsigned root = p->accesses[dst_acc].base_id, seen = 0;
+    for (unsigned j = 0; j < p->nwritten; ++j)
+      if (air_vp_same_root(p->fn, p->written_base[j], root)) { seen = 1; break; }
+    if (!seen && p->nwritten < AIR_VP_MAX_ACCESSES)
+      p->written_base[p->nwritten++] = root;
+  }
   if (r.width > p->max_width) p->max_width = r.width;
   if (r.width && (!p->min_width || r.width < p->min_width)) p->min_width = r.width;
   p->recipes[p->nrecipes++] = r;
@@ -1322,6 +1362,7 @@ static int air_vp_match_cfg(const AirFunction *f, const AirVpCfg *cfg,
 
   /* Verify header limit is loop-invariant and cloneable. */
   *p = (AirVpPlan){0};
+  p->fn = f;
   p->head = head; p->body = body; p->latch = latch; p->pre = pre; p->index = slot;
   p->then_blk = then_blk; p->else_blk = else_blk; p->merge_blk = merge_blk;
   p->has_if_conv = has_if_conv; p->cond_invert = cond_invert;
@@ -1653,6 +1694,7 @@ static int air_vp_match_countdown(const AirFunction *f, const AirVpCfg *cfg,
 
   /* Verify `k_id` is loop-invariant and cloneable. */
   *p = (AirVpPlan){0};
+  p->fn = f;
   p->head = head; p->body = head; p->latch = latch; p->pre = pre;
   p->index = n_slot; p->ptr_slot = ptr_slot; p->loop_exit = loop_exit;
   p->then_blk = swap_arms ? fl : t;
@@ -3557,6 +3599,7 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
         /* Reset partial plan state and lower lane 0 with stride_elems = K. */
         p->naccesses = p->nrt_checks = p->aa_elided = 0;
         p->nbcasts = p->ntemps = p->nrecipes = 0;
+        p->nwritten = 0;
         p->max_width = p->min_width = 0;
         p->needs_scratch = 0;
         p->unroll_lanes = K;
@@ -3609,6 +3652,9 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
   case AIR_VPR_CMP:
     if (!tm->has_ifconv_cmp) return 0;
     if (r->cmp_aux > 9) return 0;
+    /* EQ64 is PCMPEQQ on x64, which is SSE4.1 (no SSE2 form). NEON and
+     * SIMD128 have native 64-bit lane equality. */
+    if (tm->is_x64 && r->cmp_aux == 9 && !tm->has_sse41) return 0;
     return 1;
   case AIR_VPR_WIDEN:
     if (!tm->has_lane_ops) return 0;
@@ -4819,14 +4865,23 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
         n = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = n,
             .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1})});
       unsigned bulk = n;
+      int bound_cc = AIR_CC_ULT;
       if (!p->has_start) {
         unsigned mask = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
             .imm = ~((uint64_t)p->step - 1)});
         bulk = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64, .a = n, .b = mask});
+      } else {
+        /* The next chunk touches next .. next+step-1, so it only fits while
+         * next+step <= n, i.e. next <= n-step. `trip >= min_trip >= step` in
+         * the guard makes n >= step, and n-step >= 0 for the signed header
+         * too (start and n are both non-negative there). */
+        bulk = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = n,
+            .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                                           .imm = p->step})});
+        bound_cc = p->signed_header ? AIR_CC_SLE : AIR_CC_ULE;
       }
       unsigned cond = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
-          .a = next, .b = bulk,
-          .aux = (p->has_start && p->signed_header) ? AIR_CC_SLT : AIR_CC_ULT});
+          .a = next, .b = bulk, .aux = bound_cc});
       w->block[w->nb++] = (AirBlock){start, w->nv, cond, vec, AIR_JNZ, 0};
       if (p->nreds) {
         start = w->nv;

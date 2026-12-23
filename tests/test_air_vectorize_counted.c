@@ -9,6 +9,8 @@
 #include <string.h>
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 enum { MAXV = 512, MAXB = 16, NMAX = 1024, GBUF = 8192 };
@@ -1129,6 +1131,66 @@ static void test_vplan_lite(unsigned real) {
   (void)real;
 }
 
+/* old = a[i]; a[i] = 7; b[i] = old; -- b must keep the pre-store value. */
+static void build_reload_after_store(Fx *x, unsigned w) {
+  begin(x,1);
+  entry_blocks(x,0);
+  unsigned i=GET(x,0), off=OFF(x,i,w);
+  unsigned a=ADDR(x,ARG(x,0),off), b=ADDR(x,ARG(x,1),off);
+  unsigned old=LD(x,a,w,0);
+  ST(x,a,IMM(x,7),w);
+  ST(x,b,old,w);
+  body_end(x);
+  assert(air_valid(&x->f));
+}
+
+/* acc ^= x[i] for i = start(ARG4) .. n: exercises the has_start loop bound. */
+static void build_reduce_start(Fx *x, unsigned w) {
+  begin(x,1);
+  SET(x,0,ARG(x,4));
+  SET(x,1,IMM(x,0));
+  seal(x,AIR_NEXT,0,0);
+  unsigned i=GET(x,0), n=ARG(x,3), c=CMP(x,AIR_CC_ULT,i,n);
+  seal(x,AIR_JNZ,c,3);
+  seal(x,AIR_RET,GET(x,1),0);
+  i=GET(x,0);
+  unsigned off=OFF(x,i,w), a=ADDR(x,ARG(x,0),off);
+  SET(x,1,BIN(x,AIR_XOR,GET(x,1),LD(x,a,w,0)));
+  SET(x,0,BIN(x,AIR_ADD,i,IMM(x,1)));
+  seal(x,AIR_JMP,0,1);
+  assert(air_valid(&x->f));
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+/* The has_start chunk must not read past n: place n elements right before a
+ * PROT_NONE page and run the vectorized loop in a child. */
+static void guard_page_reduce_start(Fx *x) {
+  AirMachineCode vec={0};
+  x->f.loop_vectorize=1; x->f.use_cfg_analysis=1;
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x->f,&vec));
+  void *pv=exec_code(&vec);
+  size_t pg=(size_t)sysconf(_SC_PAGESIZE);
+  uint8_t *m=(uint8_t*)mmap(NULL,2*pg,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(m!=MAP_FAILED);
+  assert(!mprotect(m+pg,pg,PROT_NONE));
+  uint64_t n=33, start=0, w=2;
+  uint8_t *base=m+pg-(size_t)n*w;
+  for (size_t i=0;i<(size_t)n*w;i++) base[i]=(uint8_t)(i*7+3);
+  pid_t pid=fork();
+  assert(pid>=0);
+  if (pid==0) {
+    ((Call5)pv)(base,base,base,n,start);
+    _exit(0);
+  }
+  int st=0;
+  assert(waitpid(pid,&st,0)==pid);
+  assert(!(WIFSIGNALED(st)&&WTERMSIG(st)==SIGSEGV));
+  assert(!munmap(pv,vec.size));
+  air_machine_code_dispose(&vec);
+  munmap(m,2*pg);
+}
+#endif
+
 int main(void) {
   Fx x;
   ordinary_signed_bounds();
@@ -1162,6 +1224,26 @@ int main(void) {
     air_machine_code_dispose(&code);
   }
 #if defined(__linux__) && defined(__x86_64__)
+  {
+    /* Regression: a load used after a store to the same address must keep
+     * the value it had at the load. a[i] = 7; b[i] = old_a[i] -> b[i] = old. */
+    Fx xr;
+    for (unsigned w=1;w<=4;w*=2) {
+      build_reload_after_store(&xr,w);
+      for (uint64_t n=0;n<=40;n+=4) differential(&xr,w,n,0,1024,2048,0,0);
+    }
+    /* Regression: a runtime IV start must not make the vector loop overrun
+     * the trip count (it used to read up to step-1 elements past n). */
+    for (unsigned w=1;w<=4;w*=2) {
+      build_reduce_start(&xr,w);
+      if (w==2) assert(widened(&xr,&(AirFunction){0}));
+      for (uint64_t start=0;start<5;start++)
+        for (uint64_t n=start;n<start+40;n+=3)
+          differential(&xr,w,n,0,64,128,start,0);
+    }
+    build_reduce_start(&xr,2);
+    guard_page_reduce_start(&xr);
+  }
   {
     Fx xs; begin(&xs,1);
     build_signed_wrapped_fill(&xs,1,0);
