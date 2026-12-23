@@ -1066,7 +1066,9 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     /* Every x64 AIR_RAW_ASM function has an allocated frame, even a
        leaf; operand homes/spills never occupy the red zone below RSP.
        The raw memory/scheduling barrier is retained for this clobber. */
-    if(!strcmp(s,"cc")||!strcmp(s,"memory")||!strcmp(s,"flags")||!strcmp(s,"redzone"))continue;
+    if(!strcmp(s,"memory")){plan.memory_clobber=true;continue;}
+    if(!strcmp(s,"cc")||!strcmp(s,"flags")){plan.flags_clobber=true;continue;}
+    if(!strcmp(s,"redzone"))continue;
     if(asm_non_gpr_clobber(s))continue;
     int r=register_id(s);if(r<0||r==4||r==5)fe_error(loc,"unsupported asm clobber '%s'",s);
     clob|=1u<<r;

@@ -188,8 +188,26 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
   unsigned idx=f->nasms;
   f->asms=more(f->asms,&f->asmcap,idx+1,sizeof *f->asms);
   s->raw_text=more(s->raw_text,&s->raw_cap,idx+1,sizeof *s->raw_text);
+  /* Record the authored memory/cc effects even though the opaque legacy
+     contract already makes AIR treat this as a full barrier. A future
+     contract switch must be able to keep the barrier and the flags. */
+  unsigned asm_memory=0;
+  if(p.memory_clobber)asm_memory|=AIR_ASM_MEMORY_READ|AIR_ASM_MEMORY_WRITE;
+  for(unsigned j=0;j<a->nops;j++){
+    if(p.operands[j].loc!=ASM_MEMORY&&p.operands[j].loc!=ASM_FRAME_MEMORY)continue;
+    if(a->ops[j].output)asm_memory|=AIR_ASM_MEMORY_WRITE;
+    if(!a->ops[j].output||a->ops[j].constraint[0]=='+')asm_memory|=AIR_ASM_MEMORY_READ;
+  }
   f->asms[idx]=(AirRawAsm){.bytes=p.bytes,.len=(unsigned)p.length,.reloc_start=idx,
-    .nrelocs=(p.length||p.has_side_section||p.has_symbol_directive||placed||p.measurement)?1u:0u};
+    .nrelocs=(p.length||p.has_side_section||p.has_symbol_directive||placed||p.measurement)?1u:0u,
+    .memory=(uint8_t)asm_memory,.flags_written=(uint8_t)(p.flags_clobber?0xff:0)};
+  /* Invariant: the C23 frontend publishes no register contract. AIR then
+     applies its legacy full barrier (x64_layout.h), and the pinned homes in
+     f->pin_regs cover the callee-saved registers the asm may destroy. Do not
+     turn the contract on without filling gpr_inputs/outputs/clobbers/pinned:
+     memory and flags above alone are not a complete description. */
+  if(f->asms[idx].contract)
+    fe_error(s->at,"internal error: C23 inline asm cannot publish an AirRawAsm contract");
   f->nasms++;s->raw_text[idx]=p.text;
   put(s,AIR_RAW_ASM,AIR_U64,0,0,(int)idx,0);
   for(unsigned j=0;j<a->nops;j++)if(p.operands[j].read_output||flags[j]) {
