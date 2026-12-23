@@ -1894,8 +1894,14 @@ static void emit_debug(As *a) {
     a->current = r->to_debug ? ids[r->section] : (int)r->section;
     int sym = secbase(a);
     a->current = ids[r->from];
-    fixup(a, (Expr){sym, -1, r->addend, 0},
-          r->width == 8 ? R_X86_64_64 : R_X86_64_32, (int)r->width, r->site, 1);
+    int ty;
+    if (a->machine == EM_AARCH64)
+      ty = r->width == 8 ? R_AARCH64_ABS64 : R_AARCH64_ABS32;
+    else if (a->machine == EM_RISCV)
+      ty = r->width == 8 ? R_RISCV_64 : R_RISCV_32;
+    else
+      ty = r->width == 8 ? R_X86_64_64 : R_X86_64_32;
+    fixup(a, (Expr){sym, -1, r->addend, 0}, ty, (int)r->width, r->site, 1);
   }
 }
 /* GNU as relaxes a branch to a defined local label to the short form once

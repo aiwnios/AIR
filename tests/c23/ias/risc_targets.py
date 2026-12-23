@@ -179,6 +179,42 @@ def case_narrow_data(work, ias, target):
         raise AssertionError(f"{target}: wide data relocations differ: ias={ri} gas={rg}")
 
 
+def relocs_by_section(readelf, obj):
+    text = run([readelf, "-rW", obj], stdout=sp.PIPE, text=True).stdout
+    out, cur = {}, None
+    for line in text.splitlines():
+        m = re.match(r"Relocation section '(\S+)'", line)
+        if m:
+            cur = out.setdefault(m.group(1), [])
+            continue
+        m = re.match(r"^([0-9a-f]+)\s+\S+\s+(\S+)\s+[0-9a-f]+\s+\S.*?\+\s*(\d+|0x[0-9a-f]+)\s*$", line)
+        if m and cur is not None:
+            cur.append((int(m.group(1), 16), m.group(2), int(m.group(3), 0)))
+    return out
+
+
+def case_debug(work, ias, target):
+    t = TARGETS[target]
+    insn = "0x1f,0x20,0x03,0xd5" if target == "aarch64" else "0x13,0x00,0x00,0x00"
+    src = work / (target + "-dbg.s")
+    src.write_text(f'.file 1 "x.c"\n.text\n.loc 1 1 0 view -0\n\t.byte {insn}\n')
+    ia, ga = work / (target + "-dbg-ias.o"), work / (target + "-dbg-gas.o")
+    run([ias, src, ia, t["flag"]])
+    run([t["gas"], *t["gasflags"], "-o", ga, src])
+    want64 = "R_AARCH64_ABS64" if target == "aarch64" else "R_RISCV_64"
+    want32 = "R_AARCH64_ABS32" if target == "aarch64" else "R_RISCV_32"
+    ri, rg = relocs_by_section(t["readelf"], ia), relocs_by_section(t["readelf"], ga)
+    li, lg = ri.get(".rela.debug_line", []), rg.get(".rela.debug_line", [])
+    if not li or li[0][1] != want64:
+        raise AssertionError(f"{target}: IAS .debug_line relocs {li}, expected {want64}")
+    if not lg or lg[0][1] != want64:
+        raise AssertionError(f"{target}: GAS .debug_line relocs {lg}, expected {want64}")
+    for sec, rs in ri.items():
+        for off, ty, add in rs:
+            if ty not in (want64, want32):
+                raise AssertionError(f"{target}: {sec} has non-target relocation {ty} at {off:#x}")
+
+
 def case_padding(work, ias, target):
     t = TARGETS[target]
     if target == "aarch64":
@@ -261,6 +297,7 @@ CASES = {
     "cross-diff": case_cross_diff,
     "cfi": case_cfi,
     "narrow-data": case_narrow_data,
+    "debug": case_debug,
 }
 
 
