@@ -3850,6 +3850,7 @@ int main(void) {
     check_narrow_native(ty, AIR_AND, 0);
     check_scheduler(AIR_SUB, ty, ty, 0, 2, 0, AIR_ARG, 1);
     check_scheduler(AIR_ADD, ty, ty, 2, 0, 0, AIR_ARG, 1);
+    check_scheduler(AIR_ADD, ty, ty, 0, 0, 0, AIR_SHL, 1);
     check_scheduler(AIR_MUL, ty, ty, 0, 2, 1, AIR_ARG, 1);
     check_scheduler(AIR_AND, ty, ty, 0, 0, 0, AIR_ARG, 1);
     check_scheduler(AIR_XOR, ty, ty, 0, 0, 0, AIR_IMM, 1);

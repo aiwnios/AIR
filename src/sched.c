@@ -1425,6 +1425,18 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
           (*rewrites)++;
           return ae_make_const(ae, ty, 0, line);
         }
+        /* add_self_shift: x + x -> x << 1 is exact at every width above
+         * one, including the narrow domain. */
+        if (op == AIR_ADD) {
+          uint16_t one = ae_make_const(ae, ty, 1, line);
+          if (one != AE_NONE) {
+            (*rewrites)++;
+            air_rule_hit(AIR_RULE_STAT_add_self_shift);
+            return ae_simplify_and_intern(ae, AIR_SHL, ty, ca, one, AE_NONE,
+                                          0, 0, line, debug_location, t,
+                                          rewrites);
+          }
+        }
       }
       if (ae_is_const(ae_node(ae, cb)) && ae_imm(ae, cb) <= 1u) {
         AirIntegerRhsRewrite rule = air_integer_rhs_rewrite(
