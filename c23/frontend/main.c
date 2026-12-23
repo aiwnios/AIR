@@ -618,8 +618,9 @@ int main(int argc,char **argv) {
     !kernel&&!cir_options.async_unwind;
   cir_options.slp=(slp>0||(slp<0&&(opt_tier>=1||heavy)))&&!kernel;
   cir_options.heavy=heavy&&!kernel;
-  /* Keep the explicitly selected legacy pass available. An explicit scoped
-     setting takes precedence over the tier default. */
+  /* The scoped pass only runs on optimized CIR: the -O2 tier gate applies
+     even to an explicit switch. Above the gate, an explicit setting selects
+     the pass instead of the tier default. */
   cir_options.scoped_mem2reg=opt_tier>=2 &&
     (scoped_mem2reg>0 || (!scoped_mem2reg && !cir_options.scalar_mem2reg));
   if(shared_ssa>0&&!opt_tier)

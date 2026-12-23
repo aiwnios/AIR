@@ -350,6 +350,16 @@ def test_explicit_sibling_calls_at_O0():
         assert (d / "nosib.o").read_bytes() == base
 
 
+def test_scoped_mem2reg_is_gated_below_O2():
+    """The -O2 tier gate applies even to an explicit --air-c-scoped-mem2reg."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int f(int x){int y=x; y+=1; return y;}\n")
+        aircc(["-O0", "-c", "t.c", "-o", "base.o"], d)
+        aircc(["-O0", "--air-c-scoped-mem2reg", "-c", "t.c", "-o", "scoped.o"], d)
+        assert (d / "scoped.o").read_bytes() == (d / "base.o").read_bytes()
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
