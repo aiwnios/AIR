@@ -78,3 +78,46 @@ with local reuse either on or off. Local reuse itself changed two objects;
 it reduced `longest_match` from 1,046 to 1,035 bytes. The dominator pass runs
 first and needs a typed cross-block carrier; the later local scheduler cannot
 have removed its opportunities in this experiment.
+
+## Validation and measured effect
+
+The global path was validated by forcing it on for every SysV function the
+bounded scan accepts and comparing against the classic allocator's results:
+
+* The full compiler test suite (Debug build, every `assert` active) passes
+  except two tests that assert classic-allocation *policy* shapes rather than
+  behavior: `air_local`'s call-clobber boundary expects a whole-range spill,
+  while the global sweep splits at the call (save, then reload into another
+  register), and `air_x64_call_home` expects gap-independent bytes in the
+  default mode. With those two policy checks relaxed, both tests' remaining
+  assertions and their native executions pass, including under ASan+UBSan.
+* Every C23 native compile-and-run test passes with the global path forced,
+  as do the random-function backend fuzz tests.
+* The aircc benchmark corpus (lz4, xxhash, zlib, kissfft, qoi, stb, minimp3,
+  cjson, lua, sqlite scan/index) builds with `--air-global-regalloc` and
+  produces exactly the GCC reference output; zlib's `minigzip` bytes are
+  identical across the classic, global and GCC builds.
+
+Static effect at `-O2` (instructions / frame references per function):
+
+| unit | classic | global |
+| --- | --- | --- |
+| zlib `crc32_z` | 598 / 120 | 595 / 108 |
+| zlib `deflate_slow` | 628 / 61 | 612 / 61 |
+| lua `luaV_execute` | 8757 / 3462 | 8767 / 3454 |
+| lua whole object | 78813 / 14005 | 79182 / 13383 |
+| sqlite `sqlite3.o` | 280578 / 53880 | 281321 / 53030 |
+
+Frame references fall by 1.6–10%, while instruction counts are within ±0.5%
+except `deflate_slow` (-2.5%). An interleaved same-compiler runtime A/B
+(median child CPU time, nine samples) puts every workload within the
+observed A/A noise band: lz4 1.04x, xxhash 1.00x, zlib 1.00x, kissfft 0.99x,
+qoi 1.05x, stb 0.99x, minimp3 0.97x, cjson 1.00x, lua 0.95x, sqlite-scan
+1.01x, sqlite-index 1.02x (ratios below 1 are faster with the global path).
+
+**Decision: keep `--air-global-regalloc` opt-in; do not enable it at `-O2`.**
+The code-quality change is small and mixed and the runtime difference is not
+distinguishable from noise, so there is no measured win that would justify
+making a large new allocation path the default. Revisit when a workload
+shows a reproducible runtime gain or the instruction-count regressions on
+large switch-heavy functions are understood.
