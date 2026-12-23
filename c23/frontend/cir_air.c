@@ -2,6 +2,7 @@
 /* Translate the C frontend's storage-and-CFG IR directly into AIR. No AST,
    external IR, or external C frontend participates in this pass. */
 #include "air/slp.h"
+#include "air/block_gvn.h"
 #include "cir.h"
 #include "../ias/ias.h"
 #include "wasm_module.h"
@@ -31,6 +32,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cir_air_pre.inc"
 
 #if defined(__GNUC__)
 /* Supplied by the AIRcc SLP lane when that patch is linked. An undefined
@@ -2864,6 +2866,20 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.verbose_asm&&s.scoped_mem2reg)
       fprintf(out,"\t%s AIR scoped C mem2reg %s: locals=%u\n",
               s.target==CIR_TARGET_X86_64?"#":"//",s.src->name,s.promoted_locals);
+    if(options&&options->dom_gvn&&s.f.is_aot&&s.target==CIR_TARGET_X86_64&&
+       !options->debug_input&&!options->async_unwind&&!s.src->noipa&&
+       s.code_model!=CIR_ABSOLUTE_KERNEL) {
+      unsigned reused=air_gvn_existing_slots(&s.f);
+      if(s.verbose_asm)fprintf(out,"\t# AIR dom-GVN %s: reused=%u\n",s.src->name,reused);
+    }
+    if(options&&options->simple_pre&&s.target==CIR_TARGET_X86_64&&s.f.is_aot&&
+       !options->async_unwind&&!options->debug_input&&!s.src->ms_abi&&
+       !s.src->noipa&&s.code_model!=CIR_ABSOLUTE_KERNEL){
+      CirAirPre plan;
+      if(cir_air_simple_pre(&s.f,&plan)&&s.verbose_asm)
+        fprintf(out,"\t# AIR simple PRE %s: saved=bb%u inserted=bb%u join=bb%u slot=%u\n",
+          s.src->name,plan.present,plan.missing,plan.entry,s.f.nvars-1);
+    }
     AirX64OptStats shared_stats={0};
     /* V128 memory-home SSA can be requested without shared SSA/LICM. Attach
        the same borrowed stats block so its counters are reported below. */

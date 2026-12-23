@@ -322,6 +322,8 @@ int main(int argc,char **argv) {
       shared_ssa=!strcmp(a,"--air-global-ssa")?1:-1;
     else if(!strcmp(a,"--air-licm")||!strcmp(a,"--no-air-licm"))
       shared_licm=!strcmp(a,"--air-licm")?1:-1;
+    else if(!strcmp(a,"--air-dom-gvn"))cir_options.dom_gvn=true;
+    else if(!strcmp(a,"--air-simple-pre"))cir_options.simple_pre=true;
     else if(!strcmp(a,"--air-global-regalloc")||!strcmp(a,"--no-air-global-regalloc"))
       global_regalloc=!strcmp(a,"--air-global-regalloc")?1:-1;
     else if(x64_selector_option(a,&select_enable,&select_disable)) { /* consumed */ }
@@ -651,6 +653,8 @@ int main(int argc,char **argv) {
   cir_options.graph_regalloc=graph_regalloc<0 ? opt_tier==3 : graph_regalloc!=0;
   cir_options.air_cfg_cleanup=air_cfg_cleanup<0 ? opt_tier>=2 : air_cfg_cleanup!=0;
   /* Explicit opt-in; the default path stays byte-identical. */
+  if((cir_options.dom_gvn||cir_options.simple_pre)&&opt_tier<2)
+    fe_error((SrcLoc){0},"--air-dom-gvn and --air-simple-pre require -O2 or -O3");
   cir_options.global_regalloc=global_regalloc>0;
   if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
   /* Tier 1/2 and AOT get the bounded allocator extras by default; an

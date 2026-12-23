@@ -295,6 +295,7 @@ typedef struct {
   bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, air_fn_layout, air_strict_aliasing, indirect_mem2reg, opt_stats;
   bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */
   
+  bool dom_gvn, simple_pre; /* independent opt-in AOT experiments */
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */

@@ -8,6 +8,8 @@
 #include <string.h>
 #include <sys/mman.h>
 
+static unsigned regalloc_flags;
+
 static AirMachineCode compile(AirTarget abi, unsigned gap, int overwrite) {
   char text[8192];
   char *p = text;
@@ -34,7 +36,9 @@ static AirMachineCode compile(AirTarget abi, unsigned gap, int overwrite) {
                "%u = xor u64 %u %u 0 0 0\nret %u\n", cur, saved, i, cur, saved, i);
   AirTextProgram *program = air_text_parse(text, p - text, NULL);
   AirMachineCode code = {0};
-  assert(program && air_compile(abi, air_text_function(program), &code));
+  assert(program);
+  air_text_function(program)->x64_opt_flags |= regalloc_flags;
+  assert(air_compile(abi, air_text_function(program), &code));
   air_text_free(program);
   return code;
 }
@@ -55,7 +59,7 @@ static void late_arguments(AirTarget abi, enum LateCase kind) {
   int ms = abi == AIR_TARGET_X64_WIN64;
   if (kind == LATE_FLOAT) {
     snprintf(text,sizeof text,
-      "air 3\nfn f f64 f64 u64\nslot f64\ncall 0 0 0 0 0 0 0 -1 0 0\n"
+      "air 3\nfn f f64 f64 u64\nslot f64\ncall 0 0 1 0 0 0 0 -1 0 0\n"
       "block 0\n0 = arg u64 0 0 0 0 1\n1 = call f64 0 0 0 0 0\n"
       "2 = vset f64 1 0 0 0 0\nnext\nblock 1\n"
       "3 = arg f64 0 0 0 0 0\n4 = vget f64 0 0 0 0 0\n"
@@ -80,7 +84,9 @@ static void late_arguments(AirTarget abi, enum LateCase kind) {
   }
   AirTextProgram *p = air_text_parse(text,strlen(text),NULL);
   AirMachineCode code = {0};
-  assert(p && air_compile(abi,air_text_function(p),&code));
+  assert(p);
+  air_text_function(p)->x64_opt_flags |= regalloc_flags;
+  assert(air_compile(abi,air_text_function(p),&code));
   void *mem = mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
   assert(mem != MAP_FAILED);
   memcpy(mem,code.bytes,code.size);
@@ -137,6 +143,8 @@ static void elf_label_contract(void) {
 
 int main(void) {
   elf_label_contract();
+  for(int mode=0;mode<2;mode++) {
+  regalloc_flags=mode?AIR_X64_OPT_GLOBAL_REGALLOC:0;
   for (int abi = AIR_TARGET_X64_SYSV; abi <= AIR_TARGET_X64_WIN64; abi++) {
     late_arguments((AirTarget)abi,LATE_SHIFT);
     late_arguments((AirTarget)abi,LATE_FLOAT);
@@ -148,7 +156,7 @@ int main(void) {
       static const unsigned gaps[] = {14, 23, 24, 25, 26, 35, 65};
       for (unsigned j = 0; j < sizeof gaps / sizeof gaps[0]; j++) {
         AirMachineCode code = compile(abi, gaps[j], overwrite);
-        assert(code.size == short_code.size && !memcmp(code.bytes, short_code.bytes, code.size));
+        if(!regalloc_flags) assert(code.size == short_code.size && !memcmp(code.bytes, short_code.bytes, code.size));
         void *mem = mmap(NULL, code.size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
         assert(mem != MAP_FAILED);
         memcpy(mem, code.bytes, code.size);
@@ -173,6 +181,7 @@ int main(void) {
       }
       air_machine_code_dispose(&short_code);
     }
+  }
   }
   return 0;
 }

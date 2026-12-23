@@ -435,6 +435,7 @@ static void parse(Options *o, const Args *a) {
             o->scoped_mem2reg=eq(s,"--air-c-scoped-mem2reg")?1:-1;
         else if (eq(s,"--air-licm") || eq(s,"--no-air-licm"))
             o->shared_licm=eq(s,"--air-licm")?1:-1;
+        else if (eq(s,"--air-dom-gvn") || eq(s,"--air-simple-pre")) push(&o->frontend,s);
         else if (eq(s,"--air-global-regalloc") || eq(s,"--no-air-global-regalloc"))
             o->global_regalloc=eq(s,"--air-global-regalloc")?1:-1;
         else if (eq(s,"-c") || eq(s,"-S") || eq(s,"-fsyntax-only") || eq(s,"-E")) {
