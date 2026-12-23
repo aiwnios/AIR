@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     Path("cases.c").write_text(CASES)
     Path("harness.c").write_text(HARNESS)
-    sp.run([CC, "-O2", "-c", "cases.c", "-o", "cases.o"], check=True)
+    sp.run([CC, "-O2", "--air-x64-narrow-eq-mem", "-c", "cases.c", "-o", "cases.o"], check=True)
     sp.run([GCC, "-O2", "-no-pie", "harness.c", "cases.o", "-o", "test"], check=True)
     sp.run(["./test"], check=True)
     for symbol in ("eq8", "ne8", "hi8", "lo8", "eq16", "ne16", "hi16", "lo16",

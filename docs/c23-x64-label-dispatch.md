@@ -18,3 +18,20 @@ Nontrivial/raw inline assembly (even an empty explicit barrier), volatile and
 atomic loads, multi-use addresses, pinned registers, setjmp, explicit debug
 or unwind callbacks, and Win64 do not gain this transformation. Data/control
 fault instruction addresses are not promised to match between optimized builds.
+
+### Selection in native C builds
+
+On SysV x86-64, when a selector is built in, AIRcc requests the reviewed
+frame-XOR, narrow equality-load, and label-table selectors at `-O3`. Each still
+has to match its own legality conditions. Use `--no-air-x64-frame-xor`,
+`--no-air-x64-narrow-eq-mem`, or `--no-air-x64-label-dispatch` independently to
+exclude a selector. The positive forms request just that selector even at a
+lower tier. The last explicit setting for a selector wins. `--air-opt-stats -S`
+reports the requested mask per function (bits 1, 2 and 4 respectively), not a
+count of successful folds.
+
+Without explicit requests, O2 and cheaper tiers keep all three off. Raw AIR,
+JIT, HolyC, non-x64, kernel, custom ABI and MS-ABI entry points do not inherit
+the C AOT policy. The three CMake switches govern availability, not implicit
+execution. An embedder may set `AirFunction.x64_select` explicitly. Its zero
+default leaves all three matchers off, regardless of build configuration.

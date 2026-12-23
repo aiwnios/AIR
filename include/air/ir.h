@@ -6,6 +6,25 @@
 #include "air/hazard_certificate.h"
 #include "abi_profile.h"
 
+/* Native producer policy, not a scheduler/JIT tier or an ISA capability.
+ * A zero-initialized AirFunction never selects these optional matchers.
+ * CMake may compile out any matcher; header-only consumers leave them off
+ * unless they define the macros themselves. */
+#ifndef AIR_EXPERIMENTAL_X64_FRAME_XOR
+#define AIR_EXPERIMENTAL_X64_FRAME_XOR 0
+#endif
+#ifndef AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM
+#define AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM 0
+#endif
+#ifndef AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
+#define AIR_EXPERIMENTAL_X64_LABEL_DISPATCH 0
+#endif
+enum {
+  AIR_X64_SELECT_FRAME_XOR = 1u,
+  AIR_X64_SELECT_NARROW_EQ_MEM = 2u,
+  AIR_X64_SELECT_LABEL_DISPATCH = 4u
+};
+
 #ifndef AIR_EXPERIMENTAL_E2K_UNROLL
 #define AIR_EXPERIMENTAL_E2K_UNROLL 0
 #endif
@@ -443,6 +462,7 @@ typedef struct AirFunction {
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
   uint32_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
   uint8_t native_schedule_full; /* AOT only: full native scheduler without e-graph. */
+  uint8_t x64_select; /* AIR_X64_SELECT_*; per producer, not serialized. */
   AirX64OptStats *x64_opt_stats; /* Optional borrowed pre-scheduler statistics. */
   /* Optional x64 encoder-native DWARF state stream. A negative register
      sets CFA (rsp-entry= -1, rsp-after-push= -2, rbp= -3) or is one of

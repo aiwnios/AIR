@@ -876,6 +876,11 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_label_dispatch COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/test_x64_label_dispatch.py" --cc "$<TARGET_FILE:aircc>"
         --enabled $<BOOL:${AIR_EXPERIMENTAL_X64_LABEL_DISPATCH}>)
+      add_test(NAME air_c23_x64_selector_tiers COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_selector_tiers.py" "$<TARGET_FILE:aircc>"
+        "$<BOOL:${AIR_EXPERIMENTAL_X64_FRAME_XOR}>"
+        "$<BOOL:${AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM}>"
+        "$<BOOL:${AIR_EXPERIMENTAL_X64_LABEL_DISPATCH}>")
     endif()
     set_tests_properties(air_c23_x64_label_calls PROPERTIES TIMEOUT 60)
     add_test(NAME air_c23_block_provenance COMMAND "${Python3_EXECUTABLE}"

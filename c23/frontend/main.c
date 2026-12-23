@@ -34,6 +34,22 @@ static const char *argument(int argc,char **argv,int *i) {
   return argv[++*i];
 }
 
+/* Record explicit selection separately from the fallback tier so -O flags
+   and selector overrides are order-independent; last selector override wins. */
+static bool x64_selector_option(const char *arg,unsigned *enabled,unsigned *disabled) {
+  bool off=!strncmp(arg,"--no-air-x64-",13);
+  if(!off && strncmp(arg,"--air-x64-",10)) return false;
+  const char *name=arg+(off?13:10);
+  unsigned bit;
+  if(!strcmp(name,"frame-xor")) bit=AIR_X64_SELECT_FRAME_XOR;
+  else if(!strcmp(name,"narrow-eq-mem")) bit=AIR_X64_SELECT_NARROW_EQ_MEM;
+  else if(!strcmp(name,"label-dispatch")) bit=AIR_X64_SELECT_LABEL_DISPATCH;
+  else return false;
+  if(off) { *disabled|=bit; *enabled&=~bit; }
+  else { *enabled|=bit; *disabled&=~bit; }
+  return true;
+}
+
 static bool pref(const char *s,const char *p) { return !strncmp(s,p,strlen(p)); }
 
 static void parse_gnuc_version(FeOptions *o, const char *s) {
@@ -101,6 +117,7 @@ int main(int argc,char **argv) {
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0;
   bool call_affinity=false, var_home_reuse=false;
+  unsigned select_enable=0, select_disable=0;
   int block_provenance=0; /* unset: dispatch-only at -O3 */
   bool inner_mem2reg=false;
   bool graph_labels=false;
@@ -300,6 +317,7 @@ int main(int argc,char **argv) {
       shared_ssa=!strcmp(a,"--air-global-ssa")?1:-1;
     else if(!strcmp(a,"--air-licm")||!strcmp(a,"--no-air-licm"))
       shared_licm=!strcmp(a,"--air-licm")?1:-1;
+    else if(x64_selector_option(a,&select_enable,&select_disable)) { /* consumed */ }
     else if(!strcmp(a,"--air-c-block-provenance")) block_provenance=1;
     else if(!strcmp(a,"--no-air-c-block-provenance")) block_provenance=-1;
     else if(!strcmp(a,"--air-var-home-reuse")) var_home_reuse=true;
@@ -918,9 +936,21 @@ int main(int argc,char **argv) {
                     .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
                     .fp_contract_private_array=o.fp_contract&&o.target==FE_TARGET_X86_64,
                     .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=96,.peel_loops=peel_loops,.trace_tails=trace_tails};
-  /* The new RISC tail sequence is proven only for the native calling
-     convention. A custom profile may move arguments or saved registers
-     into the jump scratch or across the epilogue. Leave its calls alone. */
+  /* Fast-scheduled C AOT may have is_aot == 0; never infer frontend
+     intent from that backend scheduling switch. Other producers opt in
+     by explicit function policy, not by sharing this emitter. */
+  if(o.target==FE_TARGET_X86_64 && active_abi.preset==AIR_ABI_SYSV &&
+     !o.x64_default_ms_abi && !o.assembler_i386 && !o.holyc && !o.jit &&
+     !emit_air_bc && !emit_llvm_ir && !emit_wasm && !kernel) {
+    unsigned defaults=opt_tier==3 ? (AIR_X64_SELECT_FRAME_XOR |
+      AIR_X64_SELECT_NARROW_EQ_MEM | AIR_X64_SELECT_LABEL_DISPATCH) : 0;
+    unsigned built=(AIR_EXPERIMENTAL_X64_FRAME_XOR ? AIR_X64_SELECT_FRAME_XOR : 0) |
+      (AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM ? AIR_X64_SELECT_NARROW_EQ_MEM : 0) |
+      (AIR_EXPERIMENTAL_X64_LABEL_DISPATCH ? AIR_X64_SELECT_LABEL_DISPATCH : 0);
+    cir_options.x64_select=(uint8_t)((defaults|select_enable)&~select_disable&built);
+  }
+  /* A custom RISC profile may move arguments or saved registers into the
+     jump scratch or across the epilogue. Leave those tail calls alone. */
   bool native_risc_tail=(o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64)||
                         (o.target==FE_TARGET_RV64&&active_abi.preset==AIR_ABI_LP64D);
   if((o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64)&&

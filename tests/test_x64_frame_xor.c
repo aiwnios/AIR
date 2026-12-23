@@ -14,7 +14,7 @@ enum Case { D32, Q64, HIGH_LIVE, VOLATILE, EXTRA_USE, SIGNED_LOAD,
 static uint64_t echo(uint64_t u) { return u; }
 static uint64_t __attribute__((ms_abi)) w_echo(uint64_t u) { return u; }
 
-static void check(AirTarget abi, enum Case kind) {
+static void check(AirTarget abi, enum Case kind, unsigned mask) {
   unsigned w = kind==Q64 ? 8 : 4, other = kind==HIGH_LIVE ? 8 : w;
   AirValue v[] = {
     {.op=AIR_ARG,.type=AIR_U64},
@@ -49,7 +49,7 @@ static void check(AirTarget abi, enum Case kind) {
       {.start=10,.end=19,.exit=AIR_RET,.result=kind==EXTRA_USE||kind==CALL_USE?18u:kind==MUTATE?15u:14u}};
   uint8_t params[3]={0}, nop=0x90; AirRawAsm raw={.bytes=&nop,.len=1};
   AirCall call={.nargs=1}; AirCallArg ca={.val=13};
-  AirFunction f={.v=v,.nv=19,.vcap=19,.block=b,.nb=2,.bcap=2,.frame_size=24,
+  AirFunction f={.x64_select=mask,.v=v,.nv=19,.vcap=19,.block=b,.nb=2,.bcap=2,.frame_size=24,
       .argc=3,.param_cap=3,.param_f64=params,.pin_regs={12},.npins=kind==PIN,
       .asms=&raw,.nasms=kind==ASM,.asmcap=1,.calls=&call,.ncalls=kind==CALL_USE,
       .callcap=1,.call_args=&ca,.ncall_args=kind==CALL_USE,.call_argcap=1};
@@ -68,7 +68,8 @@ static void check(AirTarget abi, enum Case kind) {
       wide += j && (mc.bytes[j-1]&0xf8)==0x48;
     }
 #if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
-    assert(folded==(kind==D32||kind==Q64) && wide==(kind==Q64));
+    assert(folded==((mask&AIR_X64_SELECT_FRAME_XOR) && (kind==D32||kind==Q64)) &&
+           wide==((mask&AIR_X64_SELECT_FRAME_XOR) && kind==Q64));
 #else
     assert(folded==0 && wide==0);
 #endif
@@ -97,5 +98,8 @@ static void check(AirTarget abi, enum Case kind) {
 
 int main(void) {
   for(int a=AIR_TARGET_X64_SYSV;a<=AIR_TARGET_X64_WIN64;a++)
-    for(int k=0;k<NCASES;k++) check((AirTarget)a,(enum Case)k);
+    for(int k=0;k<NCASES;k++) {
+      check((AirTarget)a,(enum Case)k,0);
+      check((AirTarget)a,(enum Case)k,AIR_X64_SELECT_FRAME_XOR);
+    }
 }

@@ -1474,7 +1474,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   }
 
 #if defined(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH) && AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
-  if (!AIR_X64_WIN64 && !classic && !L->abi.explicit_profile && !f->npins && !f->has_setjmp &&
+  if ((f->x64_select & AIR_X64_SELECT_LABEL_DISPATCH) &&
+      !AIR_X64_WIN64 && !classic && !L->abi.explicit_profile && !f->npins && !f->has_setjmp &&
       !f->x64_gnu_setjmp && !f->x64_debug && !f->x64_cfi &&
       x64g_label_shape(f, L, 0))
     x64_plan_label_dispatch(f, a);
@@ -1832,7 +1833,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                           f->v[v->b].op != AIR_IMM;
           unsigned cands[2] = {v->a, v->b};
 #if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
-          int fold_xor = v->op == AIR_XOR &&
+          int fold_xor = (f->x64_select & AIR_X64_SELECT_FRAME_XOR) && v->op == AIR_XOR &&
               x64_adjacent_frame_xor(f,a,L,b,i,&xor_private);
           if (fold_xor && cands[0] == i-1) {
             cands[0] = v->b;
@@ -3016,7 +3017,7 @@ static int x64_cmp_var_copy(const AirFunction *f, const AirAllocation *a,
 static int x64_narrow_eq_load(const AirFunction *f, const AirAllocation *a,
                               const X64Layout *L, const AirBlock *b, int cid) {
 #if defined(AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM) && AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM && !AIR_X64_WIN64
-  if (cid < 0 || f->nasms || f->npins || f->has_setjmp || f->x64_gnu_setjmp || L->abi.explicit_profile || f->x64_cfi || f->bc_fail_fn ||
+  if (!(f->x64_select & AIR_X64_SELECT_NARROW_EQ_MEM) || cid < 0 || f->nasms || f->npins || f->has_setjmp || f->x64_gnu_setjmp || L->abi.explicit_profile || f->x64_cfi || f->bc_fail_fn ||
       f->x64_debug || a->spill[cid] == AIR_MASKED_BRANCH_FUSED)
     return -1;
   const AirValue *cmp = &f->v[cid];

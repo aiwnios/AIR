@@ -2502,6 +2502,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       .target=fn_target,.fn_align=fn_target!=CIR_TARGET_X86_64?2:4,
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
       .wasm_object=wasm_object};
+    if(options && fn_target==CIR_TARGET_X86_64 && !s.src->ms_abi)
+      s.f.x64_select=options->x64_select;
     s.f.loop_idioms=options&&options->loop_idioms;
     s.f.loop_vectorize=options&&options->loop_vectorize;
     if(options&&!options->air_cfg_cleanup)s.f.x64_opt_flags|=AIR_X64_OPT_NO_CFG_CLEANUP;
@@ -2713,6 +2715,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       SrcLoc l=s.at;if(err.line)l.line=err.line;
       fe_error(l,"CIR to AIR: %s: %s",s.src->name,err.message?err.message:"backend failure");
     }
+    if(options && options->opt_stats && s.target==CIR_TARGET_X86_64)
+      fprintf(out,"\t# AIR x64 selectors %s: requested=0x%x\n",s.src->name,(unsigned)s.f.x64_select);
     if(s.f.x64_opt_stats){
       if(s.f.x64_opt_flags&AIR_X64_OPT_VIRTUAL_SSA)
         fprintf(out,"\t# AIR SSA %s: slots=%u folds=%u dead=%u\n",

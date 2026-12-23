@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory() as td:
         obj=t/(name+'.o'); exe=t/(name+'.exe')
         defs=[] if name=='plain' else ['-D'+name]; flags={'DEBUG':['-g'],'UNWIND':['-fasynchronous-unwind-tables']}.get(name,[])
         build=['-std=gnu11','-O2',*defs,*flags,'-c',src]
-        run(a.cc,*build,'-o',obj)
+        run(a.cc,'--air-x64-label-dispatch',*build,'-o',obj)
         asm=run('objdump','-d','--no-show-raw-insn','--disassemble=run',obj).decode()
         shape=bool(fold.search(asm))
         assert shape==(bool(a.enabled) and name=='plain'),(name,asm)

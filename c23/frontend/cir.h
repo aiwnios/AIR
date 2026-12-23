@@ -273,6 +273,7 @@ typedef struct {
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
   /* Same-block private definitions: explicit all, automatic dispatch, or off. */
   uint8_t block_provenance;
+  uint8_t x64_select; /* Native C AOT selector mask. */
   bool var_home_reuse; /* Experimental whole-CFG callee-save home sharing. */
   bool graph_labels; /* Admit verified block-leading label dispatch to graph allocation. */
   bool call_affinity; /* Experimental outgoing SysV GPR hints; off by default. */
