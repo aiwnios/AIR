@@ -31,6 +31,17 @@ without copying the input IR; `air_compile_copy` preserves your original
 arrays, for example when comparing targets. This C API takes trusted compiler
 input, not serialized IR or untrusted binaries.
 
+Descriptor records (`AirFunction`, `AirCall`, `AirRawAsm`, `AirAbiProfile`,
+`AirLlvmOptions`, `AirSchedTarget`, `AirPgoEntry`, `AirTierConfig`,
+`AirTierHost`) are value types: initialize one before setting fields.
+`air_function_init`, `air_call_init`, `air_raw_asm_init`,
+`air_abi_profile_init` (or `air_abi_profile_init_preset`),
+`air_llvm_options_init`, `air_sched_target_init`, `air_pgo_entry_init`, and
+`air_tier_config_init` / `air_tier_host_init` zero the record and install the
+documented sentinels. `air_valid` rejects out-of-domain flag, enum, register,
+index and capacity fields instead of interpreting uninitialized bytes; an
+array you grow yourself must be zeroed per entry before it is filled.
+
 AIR supports `f32` and `f64`. On native targets, RV64 floating point requires
 the F/D extensions and uses LP64D. The existing float
 arithmetic opcodes take `f32` or `f64` operands of matching width;
