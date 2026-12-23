@@ -211,7 +211,11 @@ static void x64_bind_slot_operands(const AirFunction *f, AirAllocation *a,const 
     case AIR_ADD:case AIR_SUB:case AIR_MUL:case AIR_AND:case AIR_OR:case AIR_XOR:break;
     default:continue;
     }
-    if(a->reg[v->a]==r || a->reg[v->b]==r) continue;
+    /* The operands are read at this instruction's position, which may be in a
+     * later segment than their defining home. */
+    int ra=-1,sa=-1,rb=-1,sb=-1;
+    air_home_at(a,v->a,i-1,&ra,&sa);air_home_at(a,v->b,i-1,&rb,&sb);
+    if(ra==(int)r || rb==(int)r) continue;
     /* All users must be this VSET. A simultaneous branch/output use would
      * make last greater; separately account for native operand folding. */
     AirSegment *s=&a->segments[a->seg_off[i-1]];
