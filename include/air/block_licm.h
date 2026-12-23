@@ -2,6 +2,7 @@
  * results in a compiler-owned virtual slot, not a foreign SSA value. */
 #pragma once
 #include "block_cfg.h"
+#include "air_aa.h"
 
 enum { AIR_LICM_VALUES = 512, AIR_LICM_NODES = 12, AIR_LICM_SLOTS = 24 };
 
@@ -21,8 +22,11 @@ typedef struct {
 static inline unsigned air_licm_frame_slot(const AirLicmSlot *slots,
                                            unsigned n, uint64_t offset,
                                            unsigned width) {
+  AirFrameRange want = {(int64_t)offset, width, 1};
   for (unsigned i = 0; i < n; i++)
-    if ((uint64_t)slots[i].offset == offset && slots[i].width == width) return i;
+    if (air_aa_ranges_equal((AirFrameRange){slots[i].offset, slots[i].width, 1},
+                            want))
+      return i;
   return n;
 }
 
@@ -360,15 +364,14 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
                    v->op == AIR_MEMSET_SMALL) && f->v[v->a].op == AIR_FRAME_ADDR) {
           int64_t off = (int64_t)f->v[v->a].imm;
           unsigned width = v->op == AIR_STORE ? v->aux & 15 : (unsigned)v->imm;
+          AirFrameRange access = {off, width, 1};
           for (unsigned slot = 0; slot < ns; slot++) {
             int64_t base = slots[slot].offset;
+            AirFrameRange slot_range = {base, slots[slot].width, 1};
             if (inside) {
-              /* Avoid overflowing the displacement even for malformed AIR. */
-              if (off <= base ? (uint64_t)base - (uint64_t)off < width
-                              : (uint64_t)off - (uint64_t)base < slots[slot].width)
+              if (air_aa_ranges_overlap(access, slot_range))
                 modified |= 1u << slot;
-            } else if (off <= base && width >= slots[slot].width &&
-                       (uint64_t)base - (uint64_t)off <= width - slots[slot].width &&
+            } else if (air_aa_ranges_contains(access, slot_range) &&
                        (base < 0 || (v->op == AIR_STORE && k == 0 && f->v[v->b].op == AIR_ARG))) {
               initialized |= 1u << slot;
             }

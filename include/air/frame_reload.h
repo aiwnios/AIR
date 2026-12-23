@@ -3,6 +3,7 @@
  * values. Native lowering gives declared incoming homes their own frame
  * storage too; the ABI's actual incoming stack area is not tracked. */
 #pragma once
+#include "air_aa.h"
 
 enum { AIR_RELOAD_SLOTS = 8, AIR_RELOAD_DISTANCE = 16 };
 
@@ -98,11 +99,10 @@ static int air_reload_private_frame(const AirFunction *f) {
 */
 static unsigned air_reload_range(const AirFunction *f, const AirValue *v,
                                  int64_t *offset, int extended) {
-  const AirValue *base=&f->v[v->a];
-  unsigned width=v->aux&15u;
-  if (base->op!=AIR_FRAME_ADDR || (width!=1 && width!=2 && width!=4 && width!=8))
-    return 0;
-  int64_t off=(int64_t)base->imm;
+  AirFrameRange range;
+  if (!air_aa_frame_range(f, v->a, v->aux & 15u, &range)) return 0;
+  unsigned width=range.width;
+  int64_t off=range.offset;
   int local=off>=-(int64_t)f->frame_size && off<=-(int64_t)width;
   int home=extended && off>=16 && off<=f->neg_span &&
            off+width<=(int64_t)f->neg_span+8;
@@ -140,7 +140,9 @@ static unsigned air_reload_step(AirReloadCache *cache, const AirFunction *f,
     for (unsigned j=0;j<cache->count;j++) {
       const AirReloadEntry *entry=&cache->entries[j];
       int entry_private=is_private && entry->offset<0;
-      int overlaps=width && !(off+width<=entry->offset || entry->offset+entry->width<=off);
+      int overlaps=width && air_aa_ranges_overlap(
+          (AirFrameRange){off,width,1},
+          (AirFrameRange){entry->offset,entry->width,1});
       if (air_rule_frame_effect_preserves_entry(
               entry_private, width!=0, overlaps, is_store, 1, 0, 0))
         cache->entries[kept++]=*entry;
@@ -187,7 +189,8 @@ static unsigned air_reload_step(AirReloadCache *cache, const AirFunction *f,
       unsigned kept=0;
       for (unsigned j=0;j<cache->count;j++) {
         const AirReloadEntry *entry=&cache->entries[j];
-        int overlaps=!(off+width<=entry->offset || entry->offset+entry->width<=off);
+        int overlaps=air_aa_ranges_overlap((AirFrameRange){off,width,1},
+            (AirFrameRange){entry->offset,entry->width,1});
         if (air_rule_frame_effect_preserves_entry(
                 entry->offset<0, 1, overlaps, 1, 0, 0, 0))
           cache->entries[kept++]=*entry;

@@ -14,6 +14,7 @@
  */
 #pragma once
 #include "block_ir.h"
+#include "air_aa.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -82,57 +83,9 @@ static int air_tco_frame_escapes(const AirFunction *f) {
       }
       if (!da && !db && !dc) continue;
 
-      switch (v->op) {
-      case AIR_COPY:
-        derived[rel] = 1;
-        break;
-      case AIR_ADD:
-        /* Base + offset stays derived; adding two pointers is treated as escape. */
-        if (da && db) { escapes = 1; break; }
-        derived[rel] = 1;
-        break;
-      case AIR_SUB:
-        if (db) { escapes = 1; break; }
-        derived[rel] = 1;
-        break;
-      case AIR_SELECT:
-        if (da) { escapes = 1; break; }
-        derived[rel] = 1;
-        break;
-      case AIR_LOAD:
-      case AIR_BOUNDS_CHECK:
-      case AIR_MEMSET_SMALL:
-      case AIR_STRLEN:
-        /* Only operand `a` exists and is used purely as a memory address. */
-        break;
-      case AIR_STORE:
-      case AIR_ATOMIC_RMW:
-      case AIR_BITOP:
-        /* Address `a` is safe; storing a frame pointer (`b`) into memory escapes. */
-        if (db) escapes = 1;
-        break;
-      case AIR_ATOMIC_CAS:
-        /* Address `a` is safe; comparing/storing a frame pointer (`b`/`c`) escapes. */
-        if (db || dc) escapes = 1;
-        break;
-      case AIR_MEMCPY_SMALL:
-      case AIR_MEMCMP_SMALL:
-      case AIR_MEMCHR:
-      case AIR_V128_BIN_MEM:
-      case AIR_V128_LANE_MEM:
-      case AIR_V128_FMA_ACCUM_MEM:
-      case AIR_V256_LANE_MEM:
-      case AIR_X64_V256_CMP:
-#if AIR_EXPERIMENTAL_E2K_PACKED
-      case AIR_V128_ARITH_MEM:
-#endif
-        /* All operands are memory addresses for local byte-range access. */
-        break;
-      default:
-        /* Any other use (VSET, PIN_SET, arithmetic, etc.) may leak the address. */
-        escapes = 1;
-        break;
-      }
+      AirAaUse use = air_aa_derive_use(v, da, db, dc);
+      if (use == AIR_AA_USE_ESCAPE) escapes = 1;
+      else if (use == AIR_AA_USE_DERIVED) derived[rel] = 1;
     }
     if (!escapes && air_exit_has_value(b->exit) && derived[b->result - start])
       escapes = 1;
