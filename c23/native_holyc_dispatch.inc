@@ -96,6 +96,9 @@ static void dispatch_holyc(const Args *a) {
      * already validated entry string goes into the HolyC #include. */
     if (unsetenv("AIWN_BOOT_OVERRIDE"))
         error("cannot select paired HolyC boot image",strerror(errno));
+    /* Keep native/legacy-aiwn and hosted TLS as validated compatibility
+     * spellings: the companion currently selects its own ABI and has no TLS
+     * flag, so only templeos-bridge and aiwn-sysv change its argv. */
     const char *cmd[9]={AIRCC_HOLYC_EXECUTABLE,"-t",drive,"-dFc","--" AIR_HOLYC_BATCH_FLAG};
     size_t ncmd=5;
 #ifdef AIRCC_HOLYC_CLASSIC_ABI

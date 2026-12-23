@@ -1464,6 +1464,7 @@ static void help(void) {
 #endif
 #ifdef AIRCC_HOLYC_CLASSIC_ABI
          "  -std=holyc --jit -mabi=native|legacy-aiwn|templeos-bridge [-mholytls-model=hosted] SOURCE.HC\n"
+         "                    (native/legacy-aiwn and hosted TLS are parsed-only; the companion selects the ABI)\n"
 #ifdef AIRCC_HOLYC_REGVA
          "  -std=holyc --jit -mabi=aiwn-sysv SOURCE.HC  (private register variadic entries)\n"
 #endif
