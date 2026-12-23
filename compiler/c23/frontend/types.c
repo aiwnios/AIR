@@ -798,6 +798,10 @@ static uint64_t constant(Parser *p) {
   return p_const(p,e);
 }
 static size_t roundup(size_t value,size_t a) { return value+(a-1)-(value+(a-1))%a; }
+/* Type.bits (and the reflection descriptor's bits) is a 32-bit bit count, so
+   an object larger than UINT_MAX/8 bytes cannot describe its own bit width.
+   Records are always reflected at definition, so diagnose them here. */
+enum { MAX_RECORD_BYTES = UINT_MAX / 8 };
 static Type *aggregate(Parser *p,TypeKind k,Attrs *outer);
 static Type *enum_type(Parser *p,Attrs *outer);
 
@@ -1906,7 +1910,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
      to its alignment used to wrap the 32-bit size to zero. Type.size is an
      unsigned field, so a larger object cannot be represented at all. */
   uint64_t object_bytes=roundup((endbits+7)/8,maxalign);
-  if(object_bytes>UINT_MAX)fe_error(start.loc,"record too large");
+  if(object_bytes>MAX_RECORD_BYTES)fe_error(start.loc,"record too large");
   t->size=(unsigned)object_bytes;t->bits=t->size*8;t->align=maxalign;t->incomplete=false;
   active_tags=active.outer;
   if(repeated) {
