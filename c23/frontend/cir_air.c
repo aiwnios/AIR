@@ -15,6 +15,7 @@
 #include "air/cir_scalar_columns.h"
 #include "air/cir_cfg_diamond.h"
 #include "air/cir_cfg_phi.h"
+#include "air/function_layout.h"
 #include "air/sort.h"
 #include "../posit_runtime.h"
 #ifndef AIR_EXPERIMENTAL_SHARED_CIR_LOOP
@@ -125,7 +126,7 @@ typedef struct {
   CirType stored_type;
   CirCodeModel code_model;
   CirTarget target;
-  unsigned fn_align;bool verbose_asm,function_sections;
+  unsigned fn_align;bool verbose_asm,function_sections,cold_text;
   unsigned *param_slot,*param_abi;
   Cfi *cfi;unsigned ncfi,cficap;
   DebugFiles *debug;
@@ -1835,6 +1836,8 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
     fputs("\t.section ",out);quoted(out,name);
     fputs(c->retain?",\"axR\",@progbits\n":",\"ax\",@progbits\n",out);
   }
+  else if(s->cold_text)
+    fputs("\t.section .text.unlikely,\"ax\",@progbits\n",out);
   else fputs("\t.text\n",out);
   if(s->target==CIR_TARGET_RV64)fputs("\t.option push\n\t.option norelax\n\t.option norvc\n",out);
   fprintf(out,"\t.p2align %u\n",s->fn_align);
@@ -2413,6 +2416,227 @@ static void wasm_emit_body(RetainedWasmFn *u,AirWasmModule *wm,WasmDataLayout *w
   air_machine_code_dispose(&body);air_relocs_dispose(&brel);
 }
 
+/* ---- function-level layout (AirFnLayoutPlan) ---- */
+
+/* Successors of one CIR block (1-based ids). The terminator is the last
+ * instruction; a block without one falls through. `out` may be NULL to count.
+ * Switch cases are successors too: a loop can be entered through a case. */
+static unsigned cir_block_succs(const CirFn *fn,unsigned j,unsigned *out,unsigned cap){
+  const CirBlock *b=&fn->blocks[j-1];
+  unsigned n=0;
+#define FN_SUCC(x) do{if(out&&n<cap)out[n]=(unsigned)(x);n++;}while(0)
+  if(!b->len){if(j<fn->len)FN_SUCC(j+1);return n;}
+  const CirInst *t=&b->inst[b->len-1];
+  switch(t->op){
+  case CIR_JUMP: FN_SUCC(t->yes); break;
+  case CIR_BRANCH: FN_SUCC(t->yes); FN_SUCC(t->no); break;
+  case CIR_SWITCH:
+    FN_SUCC(t->dispatch->fallback);
+    for(size_t k=0;k<t->dispatch->count;k++)FN_SUCC(t->dispatch->cases[k].target);
+    break;
+  case CIR_RETURN: case CIR_UNREACHABLE: case CIR_INDIRECT_JUMP: case CIR_GNU_LONGJMP:
+    break;
+  default: if(j<fn->len)FN_SUCC(j+1); break;
+  }
+#undef FN_SUCC
+  return n;
+}
+
+/* Natural-loop nesting depth of every CIR block, indexed by 1-based id (entry
+ * 0 is unused). A DFS finds back edges; each loop header then marks its body
+ * once through predecessor walks, so a loop with two back edges still counts
+ * as one enclosing loop. A call site's weight multiplier is 2^depth: a call
+ * two loops deep runs about four times per function invocation. */
+static unsigned *cir_block_loop_depth(const CirFn *fn){
+  unsigned n=(unsigned)fn->len;
+  if(!n)return NULL;
+  unsigned *depth=calloc(n+1,sizeof *depth);
+  unsigned *off=malloc((n+2)*sizeof *off);
+  unsigned *pred_off=malloc((n+2)*sizeof *pred_off);
+  unsigned *succ=NULL,*pred=NULL,*fill=NULL;
+  unsigned *stack=malloc(n*sizeof *stack),*it=calloc(n+1,sizeof *it);
+  unsigned char *state=calloc(n+1,1);
+  unsigned *seen=calloc(n+1,sizeof *seen),*loop_stamp=calloc(n+1,sizeof *loop_stamp);
+  unsigned *work=malloc(n*sizeof *work);
+  int ok=depth&&off&&pred_off&&stack&&it&&state&&seen&&loop_stamp&&work;
+  unsigned long budget=8000000;
+  if(ok){
+    off[1]=0;
+    for(unsigned j=1;j<=n;j++)off[j+1]=off[j]+cir_block_succs(fn,j,NULL,0);
+    if(off[n+1]){succ=malloc(off[n+1]*sizeof *succ);fill=calloc(n+1,sizeof *fill);ok=succ&&fill;}
+    for(unsigned j=1;ok&&j<=n;j++)cir_block_succs(fn,j,succ+off[j],off[j+1]-off[j]);
+    if(ok){
+      /* pred_off is indexed by target: it needs in-degrees, not the source
+       * out-degrees the successor array is laid out by. */
+      unsigned *indeg=calloc(n+2,sizeof *indeg);
+      ok=indeg!=NULL;
+      for(unsigned u=1;ok&&u<=n;u++)
+        for(unsigned k=off[u];k<off[u+1];k++){unsigned v=succ[k];if(v>=1&&v<=n)indeg[v]++;}
+      pred_off[1]=0;
+      for(unsigned j=1;ok&&j<=n;j++)pred_off[j+1]=pred_off[j]+indeg[j];
+      pred=malloc((pred_off[n+1]?pred_off[n+1]:1)*sizeof *pred);
+      unsigned *pf=calloc(n+1,sizeof *pf);
+      ok=ok&&pred&&pf;
+      for(unsigned u=1;ok&&u<=n;u++)
+        for(unsigned k=off[u];k<off[u+1];k++){unsigned v=succ[k];if(v>=1&&v<=n)pred[pred_off[v]+pf[v]++]=u;}
+      free(pf);free(indeg);
+    }
+  }
+  unsigned stamp=0;
+  if(ok&&n){
+    unsigned sp=0;
+    state[1]=1;stack[sp++]=1;
+    while(sp){
+      unsigned u=stack[sp-1];
+      if(off[u]+it[u]<off[u+1]){
+        unsigned v=succ[off[u]+it[u]++];
+        if(v<1||v>n)continue;
+        if(!state[v]){state[v]=1;stack[sp++]=v;}
+        else if(state[v]==1){
+          if(!loop_stamp[v])loop_stamp[v]=++stamp;
+          unsigned s=loop_stamp[v],wp=0;
+          if(seen[v]!=s){seen[v]=s;depth[v]++;}
+          if(u!=v&&seen[u]!=s){seen[u]=s;depth[u]++;work[wp++]=u;}
+          while(wp&&budget){
+            unsigned x=work[--wp];budget--;
+            for(unsigned k=pred_off[x];k<pred_off[x+1];k++){
+              unsigned p=pred[k];
+              if(seen[p]==s)continue;
+              seen[p]=s;depth[p]++;
+              if(wp<n)work[wp++]=p;
+            }
+          }
+        }
+      }else{state[u]=2;sp--;}
+    }
+  }
+  free(off);free(pred_off);free(succ);free(pred);free(fill);free(stack);free(it);
+  free(state);free(seen);free(loop_stamp);free(work);
+  return depth;
+}
+
+typedef struct{unsigned caller,callee;double factor;} FnCallSite;
+
+static uint32_t fn_layout_hash(const char *s){
+  uint32_t h=2166136261u;
+  for(;*s;s++){h^=(unsigned char)*s;h*=16777619u;}
+  return h;
+}
+
+/* Rough emitted size from the CIR shape; the planner uses it only for the
+ * density ordering, never for a correctness decision. */
+static unsigned cir_fn_size_estimate(const CirFn *fn){
+  size_t bytes=16;
+  for(size_t b=0;b<fn->len;b++)bytes+=8+fn->blocks[b].len*5;
+  return bytes>UINT_MAX?UINT_MAX:(unsigned)bytes;
+}
+
+static unsigned fn_layout_align_log2(void){
+  const char *v=getenv("AIR_FN_LAYOUT_ALIGN");
+  if(!v||!*v)return 6; /* hot entries on a 64-byte line by default */
+  unsigned long a=strtoul(v,NULL,10);
+  unsigned l=0;
+  while(l<12&&(1ul<<l)<a)l++;
+  return l;
+}
+
+static double fn_layout_cold_percent(void){
+  const char *v=getenv("AIR_FN_LAYOUT_COLD");
+  if(!v||!*v)return 1.0;
+  double d=strtod(v,NULL);
+  if(!(d>=0))return 0;
+  return d>100?100:d;
+}
+
+/* Plan the physical order of the module's functions. Weights come from PGO
+ * entry counts when the caller has them; the C23 frontend has no profile at
+ * this commit, so it derives static weights: each call site contributes
+ * 2^loop_depth, and that call flow propagates from external entry points
+ * (call frequency x loop depth). Unreachable functions end with weight zero
+ * and land in the cold section. Returns 1 when a plan was built. */
+static int fn_layout_plan_module(const CirModule *m,AirFnLayoutPlan *plan){
+  unsigned n=(unsigned)m->len;
+  if(n<2)return 0;
+  unsigned cap=16;
+  while(cap<2*n)cap<<=1;
+  unsigned *slots=calloc(cap,sizeof *slots);
+  double *base=calloc(n,sizeof *base),*outf=calloc(n,sizeof *outf);
+  double *w=malloc(n*sizeof *w),*nw=malloc(n*sizeof *nw);
+  FnCallSite *sites=NULL;
+  unsigned nsites=0,csites=0;
+  AirFnLayoutEdge *edges=NULL;
+  AirFnLayoutNode *nodes=NULL;
+  int ok=slots&&base&&outf&&w&&nw;
+  if(ok){
+    for(unsigned j=0;j<n;j++){
+      const char *name=m->fns[j]->name;
+      unsigned at=fn_layout_hash(name)&(cap-1);
+      while(slots[at]&&strcmp(m->fns[slots[at]-1]->name,name))at=(at+1)&(cap-1);
+      slots[at]=j+1;
+    }
+  }
+  for(unsigned j=0;ok&&j<n;j++){
+    const CirFn *f=m->fns[j];
+    unsigned *depth=cir_block_loop_depth(f);
+    base[j]=(!f->internal||!strcmp(f->name,"main"))?1.0:0.0;
+    for(size_t b=0;b<f->len&&ok;b++)
+      for(size_t k=0;k<f->blocks[b].len;k++){
+        const CirInst *in=&f->blocks[b].inst[k];
+        if(in->op!=CIR_CALL)continue;
+        unsigned d=depth?(depth[b+1]>6?6:depth[b+1]):0;
+        double factor=(double)(1u<<d);
+        outf[j]+=factor;
+        const char *sym=in->sym;
+        if(!sym)continue;
+        unsigned at=fn_layout_hash(sym)&(cap-1);
+        while(slots[at]&&strcmp(m->fns[slots[at]-1]->name,sym))at=(at+1)&(cap-1);
+        if(!slots[at])continue;
+        unsigned g=slots[at]-1;
+        if(g==j)continue;
+        if(nsites==csites){
+          unsigned nc=csites?csites*2:64;
+          FnCallSite *ns=realloc(sites,nc*sizeof *ns);
+          if(!ns){ok=0;break;}
+          sites=ns;csites=nc;
+        }
+        sites[nsites++]=(FnCallSite){j,g,factor};
+      }
+    free(depth);
+  }
+  /* Propagate call flow from the entry points; damping keeps recursion
+   * convergent. 0.85 mirrors a page-rank-style fixed point. */
+  if(ok){
+    for(unsigned j=0;j<n;j++)w[j]=base[j];
+    for(unsigned iter=0;iter<8;iter++){
+      memcpy(nw,base,n*sizeof *nw);
+      for(unsigned k=0;k<nsites;k++){
+        const FnCallSite *s=&sites[k];
+        if(outf[s->caller]>0)
+          nw[s->callee]+=0.85*w[s->caller]*s->factor/outf[s->caller];
+      }
+      double *tmp=w;w=nw;nw=tmp;
+    }
+  }
+  if(ok){
+    edges=nsites?malloc(nsites*sizeof *edges):NULL;
+    nodes=malloc(n*sizeof *nodes);
+    ok=nodes&&(nsites==0||edges);
+  }
+  if(ok){
+    for(unsigned k=0;k<nsites;k++){
+      const FnCallSite *s=&sites[k];
+      double flow=outf[s->caller]>0?w[s->caller]*s->factor/outf[s->caller]:0;
+      edges[k]=(AirFnLayoutEdge){s->caller,s->callee,flow};
+    }
+    for(unsigned j=0;j<n;j++)nodes[j]=(AirFnLayoutNode){w[j],cir_fn_size_estimate(m->fns[j])};
+    ok=air_fn_layout_plan(nodes,n,edges,nsites,fn_layout_align_log2(),
+                          fn_layout_cold_percent(),plan);
+  }
+  free(slots);free(base);free(outf);free(w);free(nw);free(sites);
+  free(edges);free(nodes);
+  return ok;
+}
+
 static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *options,
                               bool no_source_file_asm){
   if(options&&options->target==CIR_TARGET_AIRBC)
@@ -2507,12 +2731,28 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   air_cir_init(&shared_cir,AIR_CIR_DIALECT_C23);
   RetainedWasmFn *wasm_fns=NULL;
   unsigned wasm_nfns=0,wasm_capfns=0;
-  for(size_t j=0;j<m->len;j++) {
+  /* Function-level layout needs whole functions in one plain .text stream.
+   * Explicit sections, -ffunction-sections, debug line tables (file numbers
+   * would cross reordered buffers) and placement proofs keep source order. */
+  AirFnLayoutPlan fnplan;
+  memset(&fnplan,0,sizeof fnplan);
+  bool fn_layout=options&&options->air_fn_layout&&mod_target==CIR_TARGET_X86_64&&
+    !wasm_target&&!verify_placement&&!options->debug_input&&m->len>1;
+  for(size_t j=0;fn_layout&&j<m->len;j++)
+    if(m->fns[j]->section||m->fns[j]->retain||options->function_sections)fn_layout=false;
+  if(fn_layout&&!fn_layout_plan_module(m,&fnplan))fn_layout=false;
+  for(size_t oi=0;oi<m->len;oi++) {
+    size_t j=fn_layout?fnplan.order[oi]:oi;
     CirTarget fn_target=mod_target;
     Fn s={.src=m->fns[j],.symbols=&names,.module=m,
       .target=fn_target,.fn_align=fn_target!=CIR_TARGET_X86_64?2:4,
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
       .wasm_object=wasm_object};
+    if(fn_layout){
+      s.cold_text=fnplan.cold[j]!=0;
+      if(s.cold_text)s.fn_align=0;
+      else if(fnplan.align_log2[j]>s.fn_align)s.fn_align=fnplan.align_log2[j];
+    }
     if(options && fn_target==CIR_TARGET_X86_64 && !s.src->ms_abi)
       s.f.x64_select=options->x64_select;
     s.f.loop_idioms=options&&options->loop_idioms;
@@ -2779,6 +3019,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       free(hazard_certs);
     }
   }
+  if(fn_layout)air_fn_layout_plan_dispose(&fnplan);
   air_cir_free(&shared_cir);
   if(wasm_target){
     WasmSigCtx ctx={.names=&names,.fns=wasm_fns,.nfns=wasm_nfns};

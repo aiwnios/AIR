@@ -116,7 +116,7 @@ air_add_optimizer_rule_adapter("${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(air_headers INTERFACE "$<BUILD_INTERFACE:air_optimizer_rule_adapter>")
 
 # The extracted standalone tree has no Aiwnios HCRT runtime adapters.
-add_library(air STATIC src/abi_profile.c src/air.c src/slp.c src/cpu.c src/bc_vm.c src/cir.c src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/interpret.c src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c src/s390x.c src/text.c src/wasm.c src/jvm.c src/llvm_emit.c)
+add_library(air STATIC src/abi_profile.c src/air.c src/slp.c src/cpu.c src/bc_vm.c src/cir.c src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/interpret.c src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c src/s390x.c src/text.c src/wasm.c src/jvm.c src/llvm_emit.c src/function_layout.c)
 if(AIR_ENABLE_REFLECTION)
   target_sources(air PRIVATE src/reflect.c)
   target_include_directories(air_headers INTERFACE
@@ -1516,6 +1516,9 @@ if(AIR_BUILD_TESTS)
     add_executable(test_x64_icache_layout tests/test_x64_icache_layout.c)
     target_link_libraries(test_x64_icache_layout PRIVATE AIR::air)
     add_test(NAME air_x64_icache_layout COMMAND test_x64_icache_layout)
+    add_executable(test_function_layout tests/test_function_layout.c)
+    target_link_libraries(test_function_layout PRIVATE AIR::air)
+    add_test(NAME air_function_layout COMMAND test_function_layout)
     add_executable(test_x64_call_home tests/test_x64_call_home.c)
     target_link_libraries(test_x64_call_home PRIVATE AIR::air)
     add_test(NAME air_x64_call_home COMMAND test_x64_call_home)

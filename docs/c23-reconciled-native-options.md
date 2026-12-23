@@ -17,6 +17,7 @@ C23 → CIR → AIR, not an LLVM path.
 | `--air-var-home-reuse` | Allow disjoint named integer variables to share a callee-saved GPR when CFG liveness permits. Does not enable graph-label eligibility. |
 | `--air-c-block-provenance` | Keep a known typed private scalar definition directly available within its block at O2/O3. O3 defaults to large dispatch functions only. |
 | `--air-c-inner-mem2reg` | Extend scoped promotion to qualifying, initialized private scalars declared after entry at O2/O3. All initialization, lifetime and CFG checks still apply. |
+| `--air-fn-layout` | Order the translation unit's functions with HFSort+ over the call graph, sink cold functions into `.text.unlikely` and align hot entries. Independent of `--air-icache-layout`; see [function-layout.md](function-layout.md). |
 
 The labels' existing immediate is not an x86 instruction operand. The
 x64 emitter recognizes the ELF-label descriptor, records the position and

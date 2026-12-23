@@ -84,7 +84,7 @@ typedef struct {
     bool air_cmov, air_local_slots, air_shared_epilogue, air_strict_aliasing, opt_stats;
     int air_cfg_cleanup;
     int indirect_mem2reg;
-    int air_remat, air_cfg_thread, air_icache_layout;
+    int air_remat, air_cfg_thread, air_icache_layout, air_fn_layout;
 } Options;
 
 #ifndef AIR_C23_WASI_HOST
@@ -419,6 +419,8 @@ static void parse(Options *o, const Args *a) {
             o->air_cfg_cleanup=eq(s,"--air-cfg-cleanup")?1:-1;
         else if (eq(s,"--air-icache-layout") || eq(s,"--no-air-icache-layout"))
             o->air_icache_layout=eq(s,"--air-icache-layout")?1:-1;
+        else if (eq(s,"--air-fn-layout") || eq(s,"--no-air-fn-layout"))
+            o->air_fn_layout=eq(s,"--air-fn-layout")?1:-1;
         else if (eq(s,"--air-strict-aliasing")) o->air_strict_aliasing=true;
         else if (eq(s,"--air-indirect-mem2reg") || eq(s,"--no-air-indirect-mem2reg"))
             o->indirect_mem2reg=eq(s,"--air-indirect-mem2reg")?1:-1;
@@ -732,6 +734,8 @@ static void parse(Options *o, const Args *a) {
     else if(o->air_cfg_cleanup<0) push(&o->frontend,"--no-air-cfg-cleanup");
     if(o->air_icache_layout)
         push(&o->frontend,o->air_icache_layout>0?"--air-icache-layout":"--no-air-icache-layout");
+    if(o->air_fn_layout)
+        push(&o->frontend,o->air_fn_layout>0?"--air-fn-layout":"--no-air-fn-layout");
     if(o->air_strict_aliasing) push(&o->frontend,"--air-strict-aliasing");
     if(o->indirect_mem2reg)
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
