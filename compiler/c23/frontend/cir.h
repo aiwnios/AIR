@@ -303,6 +303,7 @@ void cir_add_link(CirModule *m, CirLink link);
 void cir_add_visibility(CirModule *m, CirVisibility visibility, SrcLoc loc);
 const CirVisibility *cir_symbol_visibility(const CirModule *m, const char *name);
 void cir_verify(const CirModule *m);
+void cir_verify_function(const CirFn *f);
 void cir_optimize_terminal_returns(CirModule *m);
 void cir_dump(FILE *out, const CirModule *m);
 /* Distinct production passes. */
@@ -311,7 +312,7 @@ unsigned cir_lto_signature(const Type *ft);
 int cir_lto_export(FILE *out,const CirModule *m);
 int cir_thin_export(FILE *out,const CirModule *m);
 void cir_lto_import(CirModule *m,const char *own,const Strs *peers);
-bool cir_lower_x87(CirModule *m); /* true if any CIR was rewritten */
+bool cir_lower_x87(CirModule *m, bool *touched); /* true if any CIR was rewritten; touched[k] marks rewritten functions */
 void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections,
                    unsigned min_align);
 void cir_emit_links(FILE *out, const CirModule *m);

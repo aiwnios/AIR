@@ -203,7 +203,7 @@ static void rewrite(XL *x,const CirInst *i){
   if(ext(t)||ext(a))fe_error(x->at,"unsupported x87 CIR operation %u",i->op);
   push(x,*i,i->id);
 }
-bool cir_lower_x87(CirModule *m){
+bool cir_lower_x87(CirModule *m, bool *touched){
   bool rewritten=false;
   unsigned serial=0;Strs helpers={0};
   for(size_t k=0;k<m->len;k++){
@@ -211,7 +211,7 @@ bool cir_lower_x87(CirModule *m){
     for(size_t j=0;j<f->nparams;j++)if(soft(f->params[j]))need=true;
     for(size_t j=0;j<f->len&&!need;j++)for(size_t n=0;n<f->blocks[j].len;n++)if(soft(f->blocks[j].inst[n].type)||(f->blocks[j].inst[n].op==CIR_VA_ARG&&soft(*f->blocks[j].inst[n].va_type)))need=true;
     if(!need)continue;
-    rewritten=true;
+    rewritten=true; if(touched)touched[k]=true;
     CirFn old=*f;CirType *types=fe_alloc(old.next_id*sizeof(*types));memset(types,0,old.next_id*sizeof(*types));
     for(size_t j=0;j<old.len;j++)for(size_t n=0;n<old.blocks[j].len;n++){
       CirInst *i=&old.blocks[j].inst[n];if(i->id)types[i->id]=i->type;

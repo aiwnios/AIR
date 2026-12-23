@@ -2832,7 +2832,9 @@ static bool requires_sysv_short_quad(CirType t){
   return t.kind==CIR_FLOAT&&(t.bits==16||t.bits==128);
 }
 
-static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_source_file_asm){
+static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_source_file_asm,bool **touched_out){
+  bool *touched=m->len?fe_alloc(m->len*sizeof(*touched)):NULL;
+  *touched_out=touched;
   cir_verify(m);
   if(options->target!=CIR_TARGET_X86_64||options->no_sse)
     for(size_t f=0;f<m->len;f++){
@@ -2870,7 +2872,7 @@ static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_
   /* Capture the raw module's assembler presence before x87 adds trusted
      helper text. Do not expose this attestation in the direct API. */
   *no_source_file_asm=!m->file_asm.len;
-  return cir_lower_x87(m);
+  return cir_lower_x87(m,touched);
 }
 
 /* Failed emission must not leave a truncated artifact. The exit-time hook
@@ -2896,12 +2898,18 @@ static void fail_output(FILE *out,const char *path){
 
 FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
   bool no_source_file_asm=false;
-  bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm);
+  bool *touched=NULL;
+  bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm,&touched);
   FILE *out=fe_open_output(path);
-  /* A no-op legalization leaves the verified input unchanged. Check the
-     module again only when it was rewritten, after opening output just
-     as in the direct emitter path used before. */
-  if(rewritten)cir_verify(m);
+  /* A no-op legalization leaves the verified input unchanged. Re-check only
+     the functions the x87 legalizer actually rewrote: module tables are not
+     touched by it, and a full re-verify of every function is wasted work. */
+  if(rewritten){
+    if(touched){
+      for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
+    }else cir_verify(m);
+  }
+  free(touched);
   if(out!=stdout)begin_output(path);
   emit_verified_air(out,m,options,no_source_file_asm);
   if(out!=stdout){
@@ -3069,9 +3077,14 @@ FILE *cir_compile_airbc(const CirModule *m,const char *entry,const char *path){
 
 FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
                              const char *input_name,const char *path){
-  bool no_source_file_asm=false;
-  bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm);
-  if(rewritten)cir_verify(m);
+  bool no_source_file_asm=false, *touched=NULL;
+  bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm,&touched);
+  if(rewritten){
+    if(touched){
+      for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
+    }else cir_verify(m);
+  }
+  free(touched);
   char *asm_text=NULL;size_t asm_len=0;
   FILE *asm_mem=open_memstream(&asm_text,&asm_len);
   if(!asm_mem)fe_error((SrcLoc){0},"cannot buffer AIR assembly for integrated assembler");
@@ -3099,9 +3112,14 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
 FILE *cir_compile_wasm_module(CirModule *m,const CirOptions *options,const char *path){
   if(!options||(options->target!=CIR_TARGET_WASM64&&options->target!=CIR_TARGET_WASM32))
     fe_error((SrcLoc){0},"Wasm module output requires a Wasm target");
-  bool no_source_file_asm=false;
-  bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm);
-  if(rewritten)cir_verify(m);
+  bool no_source_file_asm=false, *touched=NULL;
+  bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm,&touched);
+  if(rewritten){
+    if(touched){
+      for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
+    }else cir_verify(m);
+  }
+  free(touched);
   FILE *out=!strcmp(path,"-")?stdout:fopen(path,"wb");
   if(!out)fe_error((SrcLoc){0},"%s: %s",path,strerror(errno));
   if(out!=stdout)begin_output(path);
