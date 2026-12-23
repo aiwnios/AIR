@@ -196,6 +196,18 @@ def test_fcommon_is_accepted():
             aircc([*args, "-c", "t.c", "-o", "t.o"], d)
 
 
+def test_march_i386_is_not_sticky():
+    """A later -march= must clear the i386 assembler tuning."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        (d / "a.s").write_text(".text\n.globl f\nf:\n ret\n")
+        aircc(["-march=i386", "-march=x86-64", "-c", "t.c", "-o", "t.o"], d)
+        assert aircc(["-march=x86-64", "-march=i386", "-c", "t.c", "-o", "t.o"],
+                     d, check=False).returncode
+        aircc(["-march=i386", "-m16", "-c", "a.s", "-o", "a.o"], d)
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
