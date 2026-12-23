@@ -28,8 +28,10 @@ int main(void) {
     assert(isa.target_features == 0 && !isa.use_avx);
     assert(air_isa_features("native", v2, &isa));
     assert(isa.target_features == AIR_FEATURE_SSE4_1);
-    assert(!air_isa_features("x86-64-v3", AIR_CPU_SSE2, &isa));
-    assert(air_isa_features("x86-64-v3", v3, &isa));
+    /* Named levels describe the target, not the build host. */
+    assert(air_isa_features("x86-64-v3", AIR_CPU_SSE2, &isa));
+    assert((isa.target_features & AIR_FEATURE_AVX2) && isa.use_avx);
+    assert(air_isa_features("x86-64-v3", 0, &isa));
     assert((isa.target_features & AIR_FEATURE_AVX2) && isa.use_avx);
     /* Named levels never pull in a higher level's features. */
     assert(!(isa.target_features & AIR_FEATURE_AVX512F));

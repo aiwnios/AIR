@@ -201,6 +201,9 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_tier_policy COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/tier_policy.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_tier_policy PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_driver_flags COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/driver_flags.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_driver_flags PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_graph_regalloc COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/graph_regalloc_diff.py"
       --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}")
