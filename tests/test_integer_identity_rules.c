@@ -1649,6 +1649,35 @@ static void check_truth_shift_mask(AirType ty, unsigned count, uint64_t mask,
   assert((((8u>>1)&4u)==4u) && ((8u&(4u<<1))==8u) && ((4u!=0)==(8u!=0)));
 }
 
+/* The branch may observe the AND through COPY (and optionally ZERO).
+ * Every spelling tests the same zero/nonzero condition, so the mask moves. */
+static void check_truth_shift_copy(int zero, int copy) {
+  AirValue v[8]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=8},
+    {.op=AIR_SHR,.type=AIR_U64,.a=0,.b=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0xff},
+    {.op=AIR_AND,.type=AIR_U64,.a=2,.b=3},
+  };
+  unsigned n=5, cond=4;
+  if (copy) { v[n]=(AirValue){.op=AIR_COPY,.type=AIR_U64,.a=cond}; cond=n++; }
+  if (zero) { v[n]=(AirValue){.op=AIR_ZERO,.type=AIR_U64,.a=cond}; cond=n++; }
+  v[n]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=0};
+  AirBlock blocks[2]={
+    {.start=0,.end=n,.exit=AIR_JNZ,.result=cond,.target=1},
+    {.start=n,.end=n+1,.exit=AIR_RET,.result=n}
+  };
+  uint8_t param_f64[]={0};
+  AirFunction f={.v=v,.nv=n+1,.vcap=8,.block=blocks,.nb=2,.bcap=2,
+                 .argc=1,.param_f64=param_f64};
+  assert(air_valid(&f));
+  int refs[9];
+  AirLocalUses local={.user=refs,.start=0,.end=n};
+  assert(air_local_combine(&f,&blocks[0],&local,4)==4 && air_valid(&f));
+  assert(v[2].op==AIR_IMM && v[2].imm==(UINT64_C(0xff)<<8));
+  assert(v[4].op==AIR_AND && v[4].a==0 && v[4].b==2);
+}
+
 /* Structural identities added on top of the documented scalar queue. Each
  * case also records a control where the same shape must not be rewritten. */
 static void check_structural_identities(void) {
@@ -3599,6 +3628,8 @@ int main(void) {
   check_truth_shift_mask(AIR_U64,2,7,1,0,0); /* integer consumer */
   check_truth_shift_mask(AIR_U64,2,7,0,1,0); /* shift still live */
   check_truth_shift_mask(AIR_U64,0,7,0,0,0); /* zero count */
+  check_truth_shift_copy(0,1);
+  check_truth_shift_copy(1,1);
   uint64_t truth_mask=11;
   assert(air_local_compact_truth_shifted_mask(64,1,4,&truth_mask) && truth_mask==8);
   truth_mask=11;

@@ -2625,6 +2625,23 @@ static void extension_aux_contract(void) {
   assert(!air_valid(&f));
 }
 
+/* A sign extension copies its sign bit into every upper bit, so known
+ * bits of the source decide known bits of the extension. */
+static void known_bits_sext(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=1},
+    {.op=AIR_AND,.type=AIR_U64,.a=0,.b=1},   /* x & 1: bit 0 one, rest zero */
+    {.op=AIR_SEXT,.type=AIR_U64,.a=2,.aux=1},
+    {.op=AIR_SEXT,.type=AIR_U64,.a=0,.aux=1}, /* sign bit unknown */
+  };
+  AirFunction f = {.v=v,.nv=ARRAY_SIZE(v)};
+  AirLocalBits s = air_local_bits(&f, &v[3]);
+  assert(s.one == 0 && s.zero == ~UINT64_C(1));
+  AirLocalBits u = air_local_bits(&f, &v[4]);
+  assert(u.zero == 0 && u.one == 0);
+}
+
 /* AND with every bit of the value's width is the value itself; the
  * local pass must agree with the e-graph at 8/16/32-bit widths. */
 static void and_all_bits_width(void) {
@@ -2655,6 +2672,7 @@ static void and_all_bits_width(void) {
 
 int main(void) {
   and_all_bits_width();
+  known_bits_sext();
   extension_aux_contract();
   extend_load_shape(0); extend_load_shape(1);
   for(unsigned t=0;t<AIR_TYPE_COUNT;t++) if(air_int_width((AirType)t)) {

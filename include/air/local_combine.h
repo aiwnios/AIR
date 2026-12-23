@@ -154,6 +154,16 @@ static AirLocalBits air_local_bits_depth(const AirFunction *f, const AirValue *v
     AirLocalBits kc=air_local_bits_depth(f,&f->v[v->c],depth-1);
     k.zero=kb.zero&kc.zero;
     k.one=kb.one&kc.one;
+  } else if (v->op==AIR_SEXT && (v->aux==1 || v->aux==2 || v->aux==4)) {
+    /* The upper bits repeat the sign bit: they are known zero when it is
+     * known zero and known one when it is known one. */
+    AirLocalBits ka=air_local_bits_depth(f,&f->v[v->a],depth-1);
+    unsigned sign=(unsigned)v->aux*8u-1u;
+    uint64_t low=sign==63?UINT64_MAX:((UINT64_C(1)<<(sign+1))-1);
+    k.zero=ka.zero&low;
+    k.one=ka.one&low;
+    if ((ka.zero>>sign)&1u) k.zero|=~low;
+    else if ((ka.one>>sign)&1u) k.one|=~low;
   }
   return k;
 }
@@ -1318,17 +1328,34 @@ static inline int air_local_compact_truth_shifted_mask(unsigned width, uint64_t 
 static inline int air_local_fold_truth_shift_mask(AirFunction *f, const AirBlock *blk,
                                                   AirLocalUses *uses, unsigned i) {
   AirValue *v=&f->v[i];
-  /* Both JNZ(AND) and JNZ(ZERO(AND)) observe zero versus nonzero.
-   * Keep the ZERO and the existing branch edges; only move the mask.
-   * The inverted spelling starts with the native full-width case. */
+  /* JNZ observes zero versus nonzero through any chain of COPYs and at
+   * most one ZERO around the AND. Keep that chain and the existing branch
+   * edges; only move the mask. The inverted spelling starts with the
+   * native full-width case. */
   if (blk->exit!=AIR_JNZ || !air_can_schedule(f)) return 0;
-  unsigned observer=blk->end;
-  if (blk->result!=i) {
-    const AirValue *test=&f->v[blk->result];
-    if (blk->result<=i || test->op!=AIR_ZERO || test->a!=i || test->aux ||
-        air_int_width(v->type)!=64 ||
+  int inverted=0, chained=0;
+  unsigned zero_node=UINT32_MAX;
+  for (unsigned cur=blk->result; cur!=i; ) {
+    if (cur<=i) return 0;
+    const AirValue *t=&f->v[cur];
+    if (t->op==AIR_COPY && !t->aux) {
+      /* A copy is transparent to a zero/nonzero observation. */
+    } else if (t->op==AIR_ZERO && !t->aux && !inverted) {
+      inverted=1;
+      zero_node=cur;
+    } else return 0;
+    /* Every link of the chain must be private, or another consumer would
+     * see the AND change. */
+    if (!air_local_only_user(uses,f,blk,t->a,cur)) return 0;
+    chained=1;
+    cur=t->a;
+  }
+  if ((chained && !air_local_only_user(uses,f,blk,blk->result,blk->end)) ||
+      (!chained && !air_local_only_user(uses,f,blk,i,blk->end))) return 0;
+  if (inverted) {
+    const AirValue *test=&f->v[zero_node];
+    if (air_int_width(v->type)!=64 ||
         (test->type!=AIR_BOOL && air_int_width(test->type)!=64)) return 0;
-    observer=blk->result;
   }
   unsigned shift=v->a, constant=v->b;
   if (f->v[shift].op==AIR_IMM) { unsigned t=shift; shift=constant; constant=t; }
@@ -1344,10 +1371,8 @@ static inline int air_local_fold_truth_shift_mask(AirFunction *f, const AirBlock
                                             &shifted_mask) ||
       /* A moved mask that newly needs a full-width constant load can cost
        * more than the removed shift. Leave that inverted case unchanged. */
-      (observer!=blk->end && m->imm<=UINT32_MAX && shifted_mask>UINT32_MAX) ||
-      !air_local_only_user(uses,f,blk,shift,i) ||
-      !air_local_only_user(uses,f,blk,i,observer) ||
-      (observer!=blk->end && !air_local_only_user(uses,f,blk,observer,blk->end))) return 0;
+      (inverted && m->imm<=UINT32_MAX && shifted_mask>UINT32_MAX) ||
+      !air_local_only_user(uses,f,blk,shift,i)) return 0;
 
   /* Recycle only the dead shift's definition as the moved mask. The source
    * and any effect of producing it stay; the branch condition stays nonzero
