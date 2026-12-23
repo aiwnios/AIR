@@ -2374,6 +2374,10 @@ static int ifconv_arm_ok(const Emitter *e, unsigned k) {
     if (++live > 20 || air_mem_is_volatile(&f->v[i])) return 0;
     switch (f->v[i].op) {
     case AIR_NOP: case AIR_IMM: case AIR_COPY: case AIR_BITCAST_F2I: case AIR_BITCAST_I2F:
+    /* Predicate producers are pure: a predicated compare keeps its old
+     * predicate when the guard is false, and every consumer guard ANDs
+     * that same literal away, so the stale value is never observed. */
+    case AIR_ICMP: case AIR_FCMP: case AIR_ZERO:
     case AIR_VGET: case AIR_VSET: case AIR_FRAME_ADDR: case AIR_LOAD: case AIR_STORE:
     case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
     case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
@@ -2388,7 +2392,116 @@ static int ifconv_arm_ok(const Emitter *e, unsigned k) {
   return 1;
 }
 
-static int ifconv_emit_arm(Emitter *e, unsigned k, unsigned guard) {
+/* Nested hyperblock planning. A conditional at k opens a span [k+1, join)
+ * entered only through its fallthrough. Every block gets a guard that is the
+ * conjunction of branch literals on the paths reaching it, so a diamond's
+ * arms are predicated with G&C and G&!C and never clobber each other; the
+ * diamond join runs under G. Guards are combined with PLS0 landp. Legality is
+ * proved before anything is emitted:
+ *   1. every span block is if-convertible, has no explicit predecessor
+ *      outside the span (single entry) and only forward exits to a later
+ *      span block or to join;
+ *   2. postdominators over span+join give every branch a join;
+ *   3. a block reached twice must be reached with the same conjunction, or
+ *      be the sealed join of a branch whose guard every later edge implies;
+ *   4. the number of predicate ANDs fits the rotating predicate budget.
+ * When a guard is false every literal conditioned on it is ANDed away, so a
+ * stale predicate value can never make a guarded block execute. */
+enum { HYPER_MAX_BLOCKS = 10, HYPER_MAX_LANDP = 6 };
+
+static int hyper_merge(uint32_t *guard, uint8_t *assigned, uint8_t *sealed,
+                       unsigned dst, uint32_t mask, unsigned join) {
+  if (dst == join) return 1;
+  if (sealed[dst]) return (mask & guard[dst]) == guard[dst];
+  if (!assigned[dst]) { guard[dst] = mask; assigned[dst] = 1; return 1; }
+  return guard[dst] == mask;
+}
+
+static int ifconv_hyper_plan(const Emitter *e, const uint8_t *in_deg, unsigned k,
+                             uint32_t *masks, unsigned *landp_count) {
+  const AirFunction *f = e->f;
+  const AirBlock *b = &f->block[k];
+  unsigned start = k + 1, join = b->target;
+  unsigned n = join - start;
+  if (join <= k + 1 || join >= f->nb || n > HYPER_MAX_BLOCKS) return 0;
+  for (unsigned m = start; m < join; m++) {
+    const AirBlock *bm = &f->block[m];
+    if (!ifconv_arm_ok(e, m)) return 0;
+    unsigned preds = 0;
+    for (unsigned j = start; j < join; j++) {
+      if (j == m) continue;
+      const AirBlock *bj = &f->block[j];
+      if ((bj->exit == AIR_JMP || bj->exit == AIR_JNZ) && bj->target == m) ++preds;
+    }
+    if (in_deg[m] != preds) return 0;
+    if (bm->exit == AIR_NEXT) continue;
+    if ((bm->exit == AIR_JMP || bm->exit == AIR_JNZ) &&
+        bm->target > m && bm->target <= join) continue;
+    return 0;
+  }
+  uint64_t pd[HYPER_MAX_BLOCKS + 1];
+  uint64_t all = n + 1 >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << (n + 1)) - 1);
+  for (unsigned i = 0; i <= n; i++) pd[i] = all;
+  pd[n] = UINT64_C(1) << n;
+  for (unsigned rounds = 0; rounds < 2 * n + 4; rounds++) {
+    int changed = 0;
+    for (unsigned ii = n; ii-- > 0;) {
+      const AirBlock *bm = &f->block[start + ii];
+      uint64_t next = all;
+      if (bm->exit == AIR_NEXT || bm->exit == AIR_JNZ) next &= pd[ii + 1];
+      if (bm->exit == AIR_JMP || bm->exit == AIR_JNZ) next &= pd[bm->target - start];
+      uint64_t npd = next | (UINT64_C(1) << ii);
+      if (npd != pd[ii]) { pd[ii] = npd; changed = 1; }
+    }
+    if (!changed) break;
+  }
+  uint32_t guard[HYPER_MAX_BLOCKS + 1] = {0};
+  uint8_t assigned[HYPER_MAX_BLOCKS + 1] = {0}, sealed[HYPER_MAX_BLOCKS + 1] = {0};
+  guard[0] = 1u << 1; /* fallthrough of the outer branch: its condition is false */
+  assigned[0] = 1;
+  unsigned branch = 1; /* outer branch owns literals 0 (true) and 1 (false) */
+  for (unsigned ii = 0; ii < n; ii++) {
+    if (!assigned[ii]) return 0;
+    const AirBlock *bm = &f->block[start + ii];
+    if (bm->exit == AIR_JNZ) {
+      unsigned ji = n, best = 0;
+      for (unsigned t = 0; t <= n; t++) {
+        if (t == ii || !(pd[ii] & (UINT64_C(1) << t))) continue;
+        unsigned size = (unsigned)__builtin_popcountll(pd[t]);
+        if (size > best) { best = size; ji = t; }
+      }
+      if (ji <= ii || branch > 7) return 0;
+      uint32_t on_true = 1u << (2 * branch), on_false = 1u << (2 * branch + 1);
+      ++branch;
+      unsigned ti = bm->target - start;
+      if (!hyper_merge(guard, assigned, sealed, ii + 1, guard[ii] | on_false, n))
+        return 0;
+      if (ti != ji && !hyper_merge(guard, assigned, sealed, ti, guard[ii] | on_true, n))
+        return 0;
+      if (!hyper_merge(guard, assigned, sealed, ji, guard[ii], n)) return 0;
+      sealed[ji] = 1;
+    } else {
+      unsigned ti = bm->exit == AIR_NEXT ? ii + 1 : bm->target - start;
+      if (!hyper_merge(guard, assigned, sealed, ti, guard[ii], n)) return 0;
+    }
+  }
+  unsigned landp = 0;
+  for (unsigned ii = 0; ii < n; ii++) {
+    if (!assigned[ii]) return 0;
+    int seen = 0;
+    for (unsigned jj = 0; jj < ii; jj++)
+      if (assigned[jj] && guard[jj] == guard[ii]) { seen = 1; break; }
+    unsigned bits = (unsigned)__builtin_popcount(guard[ii]);
+    if (!seen && bits > 1) landp += bits - 1;
+  }
+  if (landp > HYPER_MAX_LANDP) return 0;
+  for (unsigned ii = 0; ii < n; ii++) masks[ii] = guard[ii];
+  *landp_count = landp;
+  return 1;
+}
+
+static int ifconv_emit_arm(Emitter *e, unsigned k, unsigned guard,
+                           unsigned *exit_cond) {
   const AirBlock *b = &e->f->block[k];
   const AirBlock *prev_block = e->cur_block;
   e->cur_block = b;
@@ -2397,11 +2510,16 @@ static int ifconv_emit_arm(Emitter *e, unsigned k, unsigned guard) {
   for (unsigned i = b->start; i < b->end; ++i) {
     if (!e->a.last[i]) continue;
     e->line = (unsigned)e->f->v[i].line;
-    if (!value(e, i, b->end, &cond, 0)) {
+    /* The exit predicate is wanted as a predicate, not a 0/1 GPR, but only
+     * when the branch is its last use; otherwise materialize it normally. */
+    int fuse = exit_cond && i == b->result && b->exit == AIR_JNZ &&
+               e->a.last[i] == b->end;
+    if (!value(e, i, b->end, &cond, fuse)) {
       e->active_guard = 0;
       e->cur_block = prev_block;
       return 0;
     }
+    if (fuse) *exit_cond = cond;
   }
   e->active_guard = 0;
   e->cur_block = prev_block;
@@ -2985,10 +3103,10 @@ static int generate(Emitter *e) {
           condition = P(pr, 1);
         }
         e->block[k + 1] = e->length;
-        if (!ifconv_emit_arm(e, k + 1, invert_cond(condition))) { free(in_deg); free(loop_hdr); return 0; }
+        if (!ifconv_emit_arm(e, k + 1, invert_cond(condition), NULL)) { free(in_deg); free(loop_hdr); return 0; }
         if (two_arm) {
           e->block[k + 2] = e->length;
-          if (!ifconv_emit_arm(e, k + 2, condition)) { free(in_deg); free(loop_hdr); return 0; }
+          if (!ifconv_emit_arm(e, k + 2, condition, NULL)) { free(in_deg); free(loop_hdr); return 0; }
           unsigned merge_blk = k + 3;
           unsigned internal_edges = 1u + (f->block[k + 2].exit == AIR_JMP &&
                                           f->block[k + 2].target == merge_blk);
@@ -3004,6 +3122,84 @@ static int generate(Emitter *e) {
               e->n + 32 < e->region_cap)
             continue;
         }
+        if (!flush(e)) { free(in_deg); free(loop_hdr); return 0; }
+        continue;
+      }
+    }
+    /* Nested hyperblock: a multi-block single-arm span with internal
+     * diamonds. Both arms of an interior diamond are predicated with
+     * complementary guards merged by PLS0 landp, and interior joins run
+     * under the guard of the branch that opened them, so neither arm can
+     * clobber the other. Legality and guard masks come from
+     * ifconv_hyper_plan before anything is emitted. */
+    if (in_deg && (f->e2k_opt_flags & AIR_E2K_OPT_IFCONV) && !prepared &&
+        b->exit == AIR_JNZ && k + 2 < f->nb && b->target > k + 2 &&
+        b->target < f->nb && in_deg[k + 1] == 0 &&
+        !air_pgo_branch_biased(f, k) && e->n + 48 < e->region_cap) {
+      uint32_t masks[HYPER_MAX_BLOCKS];
+      unsigned landp = 0;
+      if (ifconv_hyper_plan(e, in_deg, k, masks, &landp)) {
+        unsigned join = b->target, lit[16] = {0};
+        unsigned memo_mask[HYPER_MAX_BLOCKS], memo_pred[HYPER_MAX_BLOCKS], nmemo = 0;
+        unsigned branch = 1; /* literals 0/1 belong to the outer branch */
+        if (!condition) {
+          unsigned pr = pick_pred(e);
+          alu(e, AIR_E2K_CMPEDB, pr, U(0), read_value(e, b->result, pick_tmp(e, X)));
+          condition = P(pr, 1);
+        }
+        lit[0] = condition;
+        lit[1] = invert_cond(condition);
+        int ok = 1;
+        for (unsigned m = k + 1; m < join && ok; m++) {
+          uint32_t mask = masks[m - (k + 1)];
+          unsigned guard = 0;
+          if (mask) {
+            for (unsigned q = 0; q < nmemo; q++)
+              if (memo_mask[q] == mask) { guard = memo_pred[q]; break; }
+            if (!guard) {
+              unsigned acc = 0;
+              for (unsigned bit = 0; bit < 16 && ok; bit++) {
+                if (!(mask & (1u << bit))) continue;
+                if (!lit[bit]) { ok = 0; break; }
+                if (!acc) acc = lit[bit];
+                else {
+                  unsigned dst = pick_pred(e);
+                  pls_landp(e, dst, acc, lit[bit]);
+                  acc = P(dst, 0);
+                }
+              }
+              guard = acc;
+              if (ok) { memo_mask[nmemo] = mask; memo_pred[nmemo++] = guard; }
+            }
+          }
+          if (!ok) break;
+          e->block[m] = e->length;
+          unsigned exit_cond = 0;
+          if (!ifconv_emit_arm(e, m, guard, &exit_cond)) { ok = 0; break; }
+          if (f->block[m].exit == AIR_JNZ) {
+            if (!exit_cond) {
+              /* The exit value is also consumed later in GPR form, so the
+               * fuse path above declined; re-derive the predicate from the
+               * materialized 0/1 boolean instead. */
+              unsigned pr = pick_pred(e);
+              alu(e, AIR_E2K_CMPEDB, pr, U(0), read_value(e, f->block[m].result, pick_tmp(e, X)));
+              exit_cond = P(pr, 1);
+            }
+            lit[2 * branch] = exit_cond;
+            lit[2 * branch + 1] = invert_cond(exit_cond);
+            branch++;
+          }
+        }
+        if (!ok) { free(in_deg); free(loop_hdr); return 0; }
+        unsigned internal_edges = 1;
+        for (unsigned m = k + 1; m < join; m++)
+          internal_edges += (f->block[m].exit == AIR_JMP ||
+                             f->block[m].exit == AIR_JNZ) &&
+                            f->block[m].target == join;
+        k = join - 1;
+        if (in_deg[join] == internal_edges && !self_loop(e, join) &&
+            e->n + 32 < e->region_cap)
+          continue;
         if (!flush(e)) { free(in_deg); free(loop_hdr); return 0; }
         continue;
       }
