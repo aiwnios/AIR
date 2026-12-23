@@ -760,6 +760,73 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
         }
         break;
       }
+      case AIR_FMA: {
+        if (vt == AIR_F32) {
+          lb_printf(&buf, "  %%v%u = call float @llvm.fma.f32(float %%v%u, float %%v%u, float %%v%u)\n",
+                    i, v->a, v->b, v->c);
+        } else {
+          unsigned ta = ++tmp_seq, tb = ++tmp_seq, tc = ++tmp_seq;
+          lb_coerce_to_f64(&buf, ta, v->a, f->v[v->a].type);
+          lb_coerce_to_f64(&buf, tb, v->b, f->v[v->b].type);
+          lb_coerce_to_f64(&buf, tc, v->c, f->v[v->c].type);
+          lb_printf(&buf, "  %%v%u = call double @llvm.fma.f64(double %%cf%u, double %%cf%u, double %%cf%u)\n",
+                    i, ta, tb, tc);
+        }
+        break;
+      }
+      case AIR_BITOP: {
+        int bop = (v->aux >> 1) & 3;
+        int locked = v->aux & 1;
+        unsigned ta = ++tmp_seq, tb = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
+        lb_printf(&buf, "  %%bbo%u = ashr i64 %%ci%u, 3\n"
+                        "  %%bbp%u = inttoptr i64 %%ci%u to ptr\n"
+                        "  %%bp%u = getelementptr i8, ptr %%bbp%u, i64 %%bbo%u\n"
+                        "  %%bbi%u = and i64 %%ci%u, 7\n"
+                        "  %%bi8_%u = trunc i64 %%bbi%u to i8\n"
+                        "  %%bmk%u = shl i8 1, %%bi8_%u\n",
+                  i, tb, i, ta, i, i, i, i, tb, i, i, i, i);
+        if (bop == 0) {
+          if (locked)
+            lb_printf(&buf, "  %%bol%u = load atomic i8, ptr %%bp%u seq_cst, align 1\n", i, i);
+          else
+            lb_printf(&buf, "  %%bol%u = load i8, ptr %%bp%u, align 1\n", i, i);
+        } else if (bop == 1) {
+          if (locked) {
+            lb_printf(&buf, "  %%bol%u = atomicrmw or ptr %%bp%u, i8 %%bmk%u seq_cst, align 1\n", i, i, i);
+          } else {
+            lb_printf(&buf, "  %%bol%u = load i8, ptr %%bp%u, align 1\n"
+                            "  %%bnw%u = or i8 %%bol%u, %%bmk%u\n"
+                            "  store i8 %%bnw%u, ptr %%bp%u, align 1\n",
+                      i, i, i, i, i, i, i);
+          }
+        } else if (bop == 2) {
+          lb_printf(&buf, "  %%bnm%u = xor i8 %%bmk%u, -1\n", i, i);
+          if (locked) {
+            lb_printf(&buf, "  %%bol%u = atomicrmw and ptr %%bp%u, i8 %%bnm%u seq_cst, align 1\n", i, i, i);
+          } else {
+            lb_printf(&buf, "  %%bol%u = load i8, ptr %%bp%u, align 1\n"
+                            "  %%bnw%u = and i8 %%bol%u, %%bnm%u\n"
+                            "  store i8 %%bnw%u, ptr %%bp%u, align 1\n",
+                      i, i, i, i, i, i, i);
+          }
+        } else {
+          if (locked) {
+            lb_printf(&buf, "  %%bol%u = atomicrmw xor ptr %%bp%u, i8 %%bmk%u seq_cst, align 1\n", i, i, i);
+          } else {
+            lb_printf(&buf, "  %%bol%u = load i8, ptr %%bp%u, align 1\n"
+                            "  %%bnw%u = xor i8 %%bol%u, %%bmk%u\n"
+                            "  store i8 %%bnw%u, ptr %%bp%u, align 1\n",
+                      i, i, i, i, i, i, i);
+          }
+        }
+        lb_printf(&buf, "  %%bsh%u = lshr i8 %%bol%u, %%bi8_%u\n"
+                        "  %%br1_%u = and i8 %%bsh%u, 1\n"
+                        "  %%v%u = zext i8 %%br1_%u to i64\n",
+                  i, i, i, i, i, i, i);
+        break;
+      }
       case AIR_X64_PAUSE: {
         lb_printf(&buf, "  call void asm sideeffect \"pause\", \"~{dirflag},~{fpsr},~{flags}\"()\n");
         break;
@@ -927,6 +994,8 @@ const char *air_llvm_intrinsics_str(void) {
          "declare float @llvm.fabs.f32(float)\n"
          "declare double @llvm.sqrt.f64(double)\n"
          "declare float @llvm.sqrt.f32(float)\n"
+         "declare double @llvm.fma.f64(double, double, double)\n"
+         "declare float @llvm.fma.f32(float, float, float)\n"
          "declare i64 @llvm.fptosi.sat.i64.f64(double)\n"
          "declare i64 @llvm.fptoui.sat.i64.f64(double)\n"
          "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n"
