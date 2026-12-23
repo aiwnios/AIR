@@ -90,7 +90,7 @@ int main(int argc,char **argv) {
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
   int vector_ssa=0; /* Opt-in V128 memory-home SSA. */
   const char *march=NULL;
-  int march_seq=-1, avx_off_seq=-1, opt_seq=0;
+  int march_seq=-1, avx_off_seq=-1, avx2_off_seq=-1, opt_seq=0;
   int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
   int inline_small=-1;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
@@ -209,8 +209,9 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-mno-mmx")||
             !strcmp(a,"-mno-avx2")||!strcmp(a,"-mno-3dnow")) {
       /* AIR's baseline pushes/allocates all local storage, and never
-         enables MMX, 3DNow or AVX implicitly. */
-      if(!strcmp(a,"-mno-avx2")) avx_off_seq=++opt_seq;
+         enables MMX, 3DNow or AVX implicitly. Disabling AVX2 does not
+         disable AVX, FMA or AVX-512. */
+      if(!strcmp(a,"-mno-avx2")) avx2_off_seq=++opt_seq;
     }
     else if(!strcmp(a,"-fno-instrument-functions")) {
       /* AIR never inserts implicit function entry/exit profiling hooks. */
@@ -733,6 +734,8 @@ int main(int argc,char **argv) {
       isa.target_features &= (uint16_t)~(AIR_FEATURE_AVX2|AIR_FEATURE_FMA3|AIR_FEATURE_AVX512F);
       isa.use_avx=0;
     }
+    if(avx2_off_seq>march_seq) /* -mno-avx2 clears AVX2 only */
+      isa.target_features &= (uint16_t)~AIR_FEATURE_AVX2;
     if(cir_options.no_sse) { isa.target_features=0; isa.use_avx=0; }
     /* -march is a target contract, so it grants the same per-function
        instruction permissions as the matching -m* switches. Keep the

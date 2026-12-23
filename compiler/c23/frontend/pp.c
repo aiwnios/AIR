@@ -3353,9 +3353,14 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     from_string(p, "__SSE2__ 1");
     if (options->march_avx) from_string(p, "__AVX__ 1");
     if (options->march_avx2) from_string(p, "__AVX2__ 1");
-    if (options->march_fma) from_string(p, "__FMA__ 1");
-    if (options->march_bmi) from_string(p, "__BMI__ 1");
-    if (options->march_bmi2) from_string(p, "__BMI2__ 1");
+    /* A -march macro is only advertised while the matching permission bit
+       is still enabled; a later -mno-fma/-mno-bmi/-mno-bmi2 wins. */
+    if (options->march_fma && (options->x64_isa & FE_X64_FMA))
+      from_string(p, "__FMA__ 1");
+    if (options->march_bmi && (options->x64_isa & FE_X64_BMI))
+      from_string(p, "__BMI__ 1");
+    if (options->march_bmi2 && (options->x64_isa & FE_X64_BMI2))
+      from_string(p, "__BMI2__ 1");
     if (options->march_avx512) from_string(p, "__AVX512F__ 1");
   }
 #endif

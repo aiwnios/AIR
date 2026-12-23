@@ -92,6 +92,24 @@ def test_march_grants_isa_permissions():
             assert got == want, (flags, got)
 
 
+def test_mno_avx2_and_mno_fma_are_narrow():
+    """-mno-avx2 clears AVX2 only; -mno-fma clears __FMA__."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        m = macros(["-march=haswell", "-mno-avx2"], d)
+        assert "__AVX__" in m and "__FMA__" in m and "__AVX2__" not in m, m
+        m = macros(["-march=haswell", "-mno-fma"], d)
+        assert "__FMA__" not in m and "__AVX2__" in m, m
+        m = macros(["-mno-fma", "-march=haswell"], d)
+        assert "__FMA__" in m, m
+        m = macros(["-march=haswell", "-mno-fma", "-mfma"], d)
+        assert "__FMA__" in m, m
+        m = macros(["-march=haswell", "-mfma", "-mno-fma"], d)
+        assert "__FMA__" not in m, m
+        m = macros(["-march=haswell", "-mno-bmi"], d)
+        assert "__BMI__" not in m and "__BMI2__" in m, m
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
