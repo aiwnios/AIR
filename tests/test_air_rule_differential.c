@@ -156,7 +156,8 @@ FAM_MINMAX_PAIR, FAM_SELECT_NEG_ZERO, FAM_MINMAX_ABSORB, FAM_MINMAX_BOUND, FAM_M
   FAM_NESTED_EXT, FAM_DEMORGAN, FAM_BIT_SELECT, FAM_ROOT, FAM_MASKED_CMP,
   FAM_MIXED_EXT, FAM_SHR_CMP, FAM_CHAIN_CMP, FAM_MASK_OR_CMP,
   FAM_OR_MASK_CMP, FAM_SHL_MASK_CMP, FAM_SHR_MASK_CMP, FAM_SHR_SHL,
-  FAM_SHL_SHR, FAM_MASK_SHIFT_CHAIN, FAM_ADD_CMP, FAM_SUB_CMP, FAM_CANCEL
+  FAM_SHL_SHR, FAM_MASK_SHIFT_CHAIN, FAM_ADD_CMP, FAM_SUB_CMP, FAM_CANCEL,
+  FAM_COMPLEMENT
 };
 
 static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
@@ -442,8 +443,11 @@ static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
   case FAM_SHL_SUB_FACTOR: { /* (x << k1) - (y << k2); equal k unless disjoint */
     int shared = !(p & 0x100);
     unsigned bits = type_bits(ty);
-    uint64_t k1 = draw(in) % bits;
-    uint64_t k2 = shared ? k1 : draw(in) % bits;
+    /* Keep both counts nonzero and, for the near miss, genuinely different:
+     * a zero count is folded by the ordinary shift identity and an equal one
+     * is a positive match, either of which makes the control meaningless. */
+    uint64_t k1 = 1 + draw(in) % (bits - 1);
+    uint64_t k2 = shared ? k1 : 1 + ((k1 + draw(in) % (bits - 2)) % (bits - 1));
     begin(o, 2);
     unsigned i1 = val(o, AIR_IMM, ty, 0, 0, k1, 0);
     unsigned s1 = val(o, AIR_SHL, ty, 0, i1, 0, 0);
@@ -775,6 +779,31 @@ static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
     o->args[1] = draw(in);
     break;
   }
+  case FAM_COMPLEMENT: { /* complement arithmetic, with XOR spelling */
+    unsigned shape = (unsigned)(p & 0xff);
+    int flip = !!(p & 0x100);
+    int near = !!(p & 0x200);
+    int xor_form = !!(p & 0x400);
+    begin(o, 3);
+    if (shape == 0) { /* x + ~x, either side, BNOT or XOR all-ones */
+      unsigned all = val(o, AIR_IMM, ty, 0, 0, mask, 0);
+      unsigned src = near ? 1 : 0;
+      unsigned inv = xor_form ? val(o, AIR_XOR, ty, src, all, 0, 0)
+                              : val(o, AIR_BNOT, ty, src, 0, 0, 0);
+      val(o, AIR_ADD, ty, flip ? inv : 0, flip ? 0 : inv, 0, 0);
+    } else if (shape == 1) { /* ~x + 1 */
+      unsigned inv = val(o, AIR_BNOT, ty, 0, 0, 0, 0);
+      unsigned one = val(o, AIR_IMM, ty, 0, 0, near ? 2 : 1, 0);
+      val(o, AIR_ADD, ty, flip ? one : inv, flip ? inv : one, 0, 0);
+    } else { /* -x - 1 */
+      unsigned neg = val(o, AIR_NEG, ty, 0, 0, 0, 0);
+      unsigned one = val(o, AIR_IMM, ty, 0, 0, near ? 2 : 1, 0);
+      val(o, AIR_SUB, ty, neg, one, 0, 0);
+    }
+    end(o);
+    for (unsigned i = 0; i < 3; i++) o->args[i] = draw(in);
+    break;
+  }
   case FAM_CANCEL: { /* operand cancellation between nested add/sub */
     unsigned shape = (unsigned)(p & 0xff);
     int flip = !!(p & 0x100);
@@ -906,6 +935,15 @@ static const ExprRule EXPR_RULES[] = {
   {"cancel_sub_in_sub", FAM_CANCEL, 2},
   {"cancel_sub_in_sub", FAM_CANCEL, 0x102},
   {"cancel_sub_in_sub", FAM_CANCEL, 0x202, 0, 1},
+  {"neg_minus_one", FAM_COMPLEMENT, 2},
+  {"neg_minus_one", FAM_COMPLEMENT, 0x202, 0, 1},
+  {"add_complement", FAM_COMPLEMENT, 0},
+  {"add_complement", FAM_COMPLEMENT, 0x100},
+  {"add_complement", FAM_COMPLEMENT, 0x400},
+  {"add_complement", FAM_COMPLEMENT, 0x200, 0, 1},
+  {"complement_plus_one", FAM_COMPLEMENT, 1},
+  {"complement_plus_one", FAM_COMPLEMENT, 0x101},
+  {"complement_plus_one", FAM_COMPLEMENT, 0x201, 0, 1},
   {"narrow_compare_extensions", FAM_ICMP_EXT,
    AIR_ZEXT | (AIR_CC_EQ << 8) | (1u << 16)},
   {"narrow_compare_extensions", FAM_ICMP_EXT,

@@ -179,6 +179,27 @@ rule cancel_sub_in_sub
   rewrite expr| negate_rhs(width, survivor)
 end
 
+# x + ~x -> -1: a word and its materialized complement share no bit.
+rule add_complement
+  match expr| add_complement(width:int_type, lhs:value, rhs:value)
+  require complement_pair(width, lhs, rhs)
+  rewrite expr| all_bits(width)
+end
+
+# ~x + 1 -> -x.
+rule complement_plus_one
+  match expr| complement_plus_one(width:int_type, operand:value, one:immediate)
+  require complement_successor(width, operand, one)
+  rewrite expr| negate_lhs(width, operand)
+end
+
+# -x - 1 -> ~x.
+rule neg_minus_one
+  match expr| neg_minus_one(width:int_type, operand:value, one:immediate)
+  require negation_predecessor(width, operand, one)
+  rewrite expr| bit_not_lhs(width, operand)
+end
+
 # Integer equality only. The local adapter owns the one-use XOR proof.
 rule adjust_xor_literal_equality
   match expr| xor_literal_compare(width:int_type, comparison:predicate, operand:value, key:immediate, literal:immediate)

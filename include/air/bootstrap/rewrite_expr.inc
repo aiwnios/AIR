@@ -1688,4 +1688,49 @@ case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return mask 
     return ae_simplify_and_intern(ae, AIR_NEG, ty, na->b, AE_NONE, AE_NONE,
                                   0, 0, line, debug_location, t, rewrites);
   }
+  /* add_complement: x + ~x -> -1. The complement may be a materialized
+   * BNOT or an XOR with the width's all-ones word, on either side. */
+  if (op == AIR_ADD) {
+    uint64_t all = w == 64 ? UINT64_MAX : (UINT64_C(1) << w) - 1;
+    int paired = 0;
+    if (!ae_is_opaque(na) && ae_op(na) == AIR_BNOT && ae_child_eq(ae, na->a, cb))
+      paired = 1;
+    else if (!ae_is_opaque(nb) && ae_op(nb) == AIR_BNOT && ae_child_eq(ae, nb->a, ca))
+      paired = 1;
+    else if (!ae_is_opaque(na) && ae_op(na) == AIR_XOR &&
+             ae_is_const(ae_node(ae, na->b)) && ae_imm(ae, na->b) == all &&
+             ae_child_eq(ae, na->a, cb))
+      paired = 1;
+    else if (!ae_is_opaque(nb) && ae_op(nb) == AIR_XOR &&
+             ae_is_const(ae_node(ae, nb->b)) && ae_imm(ae, nb->b) == all &&
+             ae_child_eq(ae, nb->a, ca))
+      paired = 1;
+    if (paired) {
+      uint16_t k = ae_make_const(ae, ty, all, line);
+      if (k != AE_NONE) {
+        (*rewrites)++;
+        air_rule_hit(AIR_RULE_STAT_add_complement);
+        return k;
+      }
+    }
+  }
+  /* complement_plus_one: ~x + 1 -> -x. The literal is on the right
+   * after the commutative canonicalization above. */
+  if (op == AIR_ADD && !ae_is_opaque(na) && ae_op(na) == AIR_BNOT &&
+      ae_type_width(ae_type(ae_node(ae, na->a))) == w &&
+      ae_is_const(nb) && ae_imm(ae, cb) == 1) {
+    (*rewrites)++;
+    air_rule_hit(AIR_RULE_STAT_complement_plus_one);
+    return ae_simplify_and_intern(ae, AIR_NEG, ty, na->a, AE_NONE, AE_NONE,
+                                  0, 0, line, debug_location, t, rewrites);
+  }
+  /* neg_minus_one: -x - 1 -> ~x. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && ae_op(na) == AIR_NEG &&
+      ae_type_width(ae_type(ae_node(ae, na->a))) == w &&
+      ae_is_const(nb) && ae_imm(ae, cb) == 1) {
+    (*rewrites)++;
+    air_rule_hit(AIR_RULE_STAT_neg_minus_one);
+    return ae_simplify_and_intern(ae, AIR_BNOT, ty, na->a, AE_NONE, AE_NONE,
+                                  0, 0, line, debug_location, t, rewrites);
+  }
 #endif
