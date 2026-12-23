@@ -16,6 +16,7 @@ option(AIR_ENABLE_REFLECTION "Build the optional reflection registry and SDK" OF
 option(AIR_BUILD_C23 "Build the experimental AIR C23 compiler" OFF)
 option(AIR_BUILD_TESTS "Build AIR tests" ${AIR_TESTS_DEFAULT})
 option(AIR_TEST_SHARED_CIR_TRACE "Enable and require shared scalar lowering traces in CTest" OFF)
+option(AIR_DEBUG_VERIFY "Re-run the AIR verifier after internal transforms even in release builds" OFF)
 if(AIR_TOP_LEVEL AND AIR_TEST_SHARED_CIR_TRACE AND NOT (AIR_BUILD_C23 AND AIR_BUILD_TESTS AND AIR_BUILD_TOOLS))
   message(FATAL_ERROR "AIR_TEST_SHARED_CIR_TRACE needs AIR_BUILD_C23, AIR_BUILD_TESTS and AIR_BUILD_TOOLS")
 endif()
@@ -117,6 +118,9 @@ target_link_libraries(air_headers INTERFACE "$<BUILD_INTERFACE:air_optimizer_rul
 
 # The extracted standalone tree has no Aiwnios HCRT runtime adapters.
 add_library(air STATIC src/abi_profile.c src/air.c src/slp.c src/cpu.c src/bc_vm.c src/cir.c src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/interpret.c src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c src/s390x.c src/text.c src/wasm.c src/jvm.c src/llvm_emit.c src/function_layout.c)
+if(AIR_DEBUG_VERIFY)
+  target_compile_definitions(air PRIVATE AIR_DEBUG_VERIFY=1)
+endif()
 if(AIR_ENABLE_REFLECTION)
   target_sources(air PRIVATE src/reflect.c)
   target_include_directories(air_headers INTERFACE
@@ -363,6 +367,14 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/check_aircc_aarch64.py"
         --aircc "$<TARGET_FILE:aircc>")
       set_tests_properties(air_c23_cross_aarch64 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/va-risc/check.py")
+      foreach(va_target aarch64 riscv64)
+        add_test(NAME air_c23_va_${va_target} COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/va-risc/check.py"
+          --aircc "$<TARGET_FILE:aircc>" --target ${va_target})
+        set_tests_properties(air_c23_va_${va_target} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      endforeach()
     endif()
     add_test(NAME air_c23_target_guard COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/targets/check_targets.py" "$<TARGET_FILE:aircc>")
@@ -1031,6 +1043,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_valid_results tests/test_air_valid_results.c)
   target_link_libraries(test_air_valid_results PRIVATE AIR::air)
   add_test(NAME air_valid_results COMMAND test_air_valid_results)
+  add_executable(test_air_descriptor_init tests/test_air_descriptor_init.c)
+  target_link_libraries(test_air_descriptor_init PRIVATE AIR::air)
+  add_test(NAME air_descriptor_init COMMAND test_air_descriptor_init)
   add_executable(test_full_text tests/test_full_text.c)
   target_link_libraries(test_full_text PRIVATE AIR::air)
   add_test(NAME air_full_text COMMAND test_full_text)

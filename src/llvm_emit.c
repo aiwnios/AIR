@@ -158,6 +158,12 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
                                  const AirLlvmCallbacks *cb) {
   if (!out_str || !out_len || !f || !opts || !opts->fn_name || !llvm_valid_ident(opts->fn_name))
     return "invalid arguments";
+  if (opts->is_internal < 0 || opts->is_internal > 1 ||
+      opts->no_red_zone < 0 || opts->no_red_zone > 1 ||
+      opts->tls_fs_segment < 0 || opts->tls_fs_segment > 1 ||
+      opts->win64_cc < 0 || opts->win64_cc > 1 ||
+      opts->tls_aarch64_x28 < 0 || opts->tls_aarch64_x28 > 1)
+    return "invalid LLVM option flag (expected 0 or 1)";
   if (!f->nb || !f->nv) return "empty function";
   if (f->npins && f->nasms) return "pinned registers with inline asm";
   if (f->bc_fail_fn) return "bounds check";

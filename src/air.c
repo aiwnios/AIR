@@ -5,6 +5,18 @@
 #include "air/block_vectorize_counted.h"
 #include "air/tier.h"
 
+/* Assert builds re-run air_valid() on the output of internal transforms that
+ * pass input_verified=1 (they already validated once, so this is a cheap
+ * consistency assert, not a second policy). Define AIR_DEBUG_VERIFY=1 to
+ * force it in a release build or 0 to opt out. */
+#ifndef AIR_DEBUG_VERIFY
+#ifdef NDEBUG
+#define AIR_DEBUG_VERIFY 0
+#else
+#define AIR_DEBUG_VERIFY 1
+#endif
+#endif
+
 static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out, int low_level) {
   return f && out && !out->bytes && !out->size && f->block &&
     (!f->nv || f->v) && (!f->nvars || f->vars) &&
@@ -35,6 +47,11 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize,
                         int input_verified) {
   if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);
+  if (f->abi_profile) {
+    char why[192];
+    if (air_abi_profile_validate(f->abi_profile, why, sizeof why))
+      return air_compile_fail(error,"invalid ABI profile",0);
+  }
   if ((f->param_stack||f->sysv_ret_abi) && target!=AIR_TARGET_X64_SYSV)
     return air_compile_fail(error,"stack-by-value parameters or special return ABI requires x86-64 SysV",0);
   if(target!=AIR_TARGET_X64_SYSV){
@@ -46,6 +63,12 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       return air_compile_fail(error,"special call return ABI requires x86-64 SysV",0);
   }
   if (!input_verified && !f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
+#if AIR_DEBUG_VERIFY
+  /* A transform that handed us input_verified=1 claims its output is valid.
+   * Check the claim in assert builds instead of trusting it. */
+  if (input_verified && !f->skip_verify && !air_valid(f))
+    return air_compile_fail(error,"invalid AIR function after internal transform",0);
+#endif
   for (unsigned i=0;i<f->nv;++i)
     if (f->v[i].op==AIR_FMA &&
         target!=AIR_TARGET_AARCH64 && target!=AIR_TARGET_RV64 &&

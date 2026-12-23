@@ -340,6 +340,8 @@ static const char *const assembler_flags[]={
     "--version","--noexecstack","-mrelax-relocations=no","-mrelax-relocations=yes",NULL};
 static const char *const opt_levels[]={"-O","-O0","-O1","-O2","-O3","-Og","-Os","-Oz",NULL};
 
+static bool host_matches_triple(const char *triple);
+
 static void parse(Options *o, const Args *a) {
     const char *language=NULL;
     bool end=false, exceptions=false;
@@ -705,6 +707,10 @@ static void parse(Options *o, const Args *a) {
         }
         push(&o->frontend,cat("--target=",o->target_triple));
         if (o->sysroot) push(&o->frontend,cat("--sysroot=",o->sysroot));
+        /* A native target uses the host's own /usr/include layout even when
+           no explicit sysroot was given (the frontend also probes the
+           multiarch dirs only under a sysroot). */
+        else if (host_matches_triple(o->target_triple)) push(&o->frontend,"--sysroot=/");
     }
     if(o->sibling_at_level)push(&o->frontend,"--prune-orphan-statics");
     if(o->optimize){

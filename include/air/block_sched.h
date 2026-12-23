@@ -62,6 +62,25 @@ typedef struct {
   const AirSchedOpCost *op_costs;
 } AirSchedTarget;
 
+/* Zero a scheduling model before filling it in. All-zero fields mean the
+ * target supplies no limits or latencies; air_sched_target_default() is the
+ * normal constructor. */
+static inline void air_sched_target_init(AirSchedTarget *t) {
+  if (t) *t = (AirSchedTarget){0};
+}
+
+/* Structural check for an embedder-supplied model. A zero limit or issue
+ * width would make every value look over budget, and a certificate count
+ * without certificates would be indexed as one. */
+static inline int air_sched_target_valid(const AirSchedTarget *t) {
+  if (!t) return 0;
+  if (!t->gpr_limit || !t->fpr_limit || !t->issue_width || !t->alu_units ||
+      !t->fp_units || !t->mem_units || t->prefer_latency > 1)
+    return 0;
+  if (t->nhazard_certs && !t->hazard_certs) return 0;
+  return 1;
+}
+
 /* Execution class of one opcode: the Agner row when the target has one for
  * this opcode, else the caller's scalar class. A row is 'listed' when its
  * latency is nonzero - unit 0 is a valid UNIT_ALU value, so the unit alone

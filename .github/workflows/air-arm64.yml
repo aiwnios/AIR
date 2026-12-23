@@ -140,18 +140,24 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Run the AArch64 compiler corpus
         run: |
-          # Known AArch64 target gaps at main: Lua reaches glibc's
-          # __uint128_t in asm/sigcontext.h and xxHash returns the
-          # XXH128_hash_t aggregate by value; the tcc-built Lua crashes on arm64.
-          # All three are tracked as xfail so a
-          # new failure anywhere else still fails the job.
+          # aircc is an x86-64 binary under qemu-x86_64, so uname reports
+          # x86_64 even on this AArch64 runner and the driver treats the
+          # target as cross. --sysroot=/ points both the driver checks and
+          # the frontend at this runner's native headers and CRT.
+          #
+          # Known AArch64 target gaps at main: Lua needs variadic function
+          # definitions, xxHash returns the XXH128_hash_t aggregate by value,
+          # and TinyCC needs 128-bit long double. Ubuntu's tcc 0.9.27 also
+          # miscompiles Lua on arm64 (the pinned TinyCC source does not).
+          # All four are tracked as xfail so a new failure anywhere else
+          # still fails the job.
           python3 tests/c23/realbuild/arm64_regression.py \
             --out arm64-corpus-receipt \
             --source-cache "$RUNNER_TEMP/air-arm64-corpus" \
-            --cc-air "$QEMU_X86 $PWD/aircc-bundle/aircc" \
+            --cc-air "$QEMU_X86 $PWD/aircc-bundle/aircc --sysroot=/" \
             --cc-gcc gcc --cc-clang clang \
             --required gcc,air \
-            --xfail lua:air,xxhash:air,lua:tcc \
+            --xfail lua:air,xxhash:air,tinycc:air,lua:tcc \
             --jobs 4
       - name: Upload the corpus receipt
         if: always()

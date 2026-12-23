@@ -126,6 +126,7 @@ static int risc_abi_view_from_profile(const AirAbiProfile *p, int rv,
                                       RiscAbiView *v) {
   if (!p) return 0;
   if (p->arch != (rv ? AIR_ARCH_RV64 : AIR_ARCH_AARCH64)) return 0;
+  if (!air_abi_profile_shape_valid(p)) return 0;
   if (p->n_int_arg_regs > 8 || p->n_fp_arg_regs > 8 ||
       p->n_int_ret_regs < 1 || p->n_fp_ret_regs < 1) return 0;
   for (unsigned i = 0; i < p->n_int_arg_regs; i++)
@@ -185,7 +186,7 @@ typedef struct {
   AirOffsets *off;
   RiscAbiView abi;
   unsigned sp, fp, link, t0, t1, t2, t3, tmp, int_ret, fp_ret;
-  unsigned spill, vars, pins, args, frame, saved, pin_addrs, pin_calls, size;
+  unsigned spill, vars, pins, args, frame, saved, pin_addrs, pin_calls, va, size;
   unsigned nframe_regs, rv_ssa_saved_mask;
   unsigned nhomed_args;
   uint32_t arg_live_mask;
@@ -914,8 +915,10 @@ static int risc_allocate(RiscLayout *l) {
   l->pin_calls = l->pin_addrs + (unsigned)f->npins * 8;
   l->saved = risc_align16(l->pin_calls + (unsigned)f->npins * 8);
   unsigned nssa_saved = !!(l->rv_ssa_saved_mask & 1) + !!(l->rv_ssa_saved_mask & 2);
-  l->size = l->saved + 32 +
-            risc_align16((l->nframe_regs + nssa_saved + l->nvar_cs_gprs + l->nvar_cs_fprs) * 8);
+  l->va = l->saved + 32 +
+          risc_align16((l->nframe_regs + nssa_saved + l->nvar_cs_gprs + l->nvar_cs_fprs) * 8);
+  unsigned va_bytes = f->is_vararg ? (l->s->rv ? 64u : 192u) : 0u;
+  l->size = l->va + va_bytes;
   return 1;
 }
 
@@ -1038,6 +1041,18 @@ static void risc_prologue(RiscLayout *l) {
     }
     unsigned slot = l->arg_live_mask ? (unsigned)l->arg_home_slot[i] : i;
     risc_stack(l, 0, a.reg, l->args + slot * 8, a.fp);
+  }
+  if (l->f->is_vararg) {
+    /* Variadic definitions: keep every incoming argument register for
+       va_arg.  AArch64 saves x0-x7 and q0-q7 (AAPCS64 5.4.2); RV64 variadic
+       arguments are passed by the integer convention, so a0-a7 suffice and
+       the area sits directly below the incoming stack arguments. */
+    for (unsigned r = 0; r < 8; r++)
+      /* RV64 argument registers are x10-x17 (a0-a7); AArch64 x0-x7. */
+      risc_stack(l, 0, s->rv ? 10u + r : r, l->va + r * 8, 0);
+    if (!s->rv)
+      for (unsigned r = 0; r < 8; r++)
+        risc_stack(l, 0, r, l->va + 64 + r * 16, 1);
   }
   /* Caller() walks [fp] and [fp + 8], independently of HolyC frame slots. */
   risc_addr(s, l->fp, l->sp, l->saved, l->tmp);
@@ -2115,6 +2130,32 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     risc_stack(l, 0, (unsigned)l->f->pin_regs[v->aux], l->pin_addrs + (unsigned)v->aux * 8, 0);
     risc_addr(s, x, l->sp, l->pin_addrs + (unsigned)v->aux * 8, l->tmp);
     break;
+  case AIR_SYSV_VA_START: {
+    /* x is the address of the target va_list object.  Named arguments have
+       already consumed the leading ABI registers; save areas were filled by
+       the prologue.  RV64 keeps a single pointer; AArch64 fills the AAPCS64
+       __va_list fields. */
+    RiscArgs used = {0};
+    for (unsigned i = 0; i < l->f->argc; i++)
+      risc_arg(&l->abi, s->rv, &used, l->f->param_f64[i]);
+    if (s->rv) {
+      risc_addr(s, y, l->sp,
+                used.gi < 8 ? l->va + used.gi * 8 : l->size + used.stack, l->tmp);
+      risc_mem(s, 0, y, x, 0, 8, 0, 0, l->tmp);
+    } else {
+      risc_addr(s, y, l->sp, l->size + used.stack, l->tmp);
+      risc_mem(s, 0, y, x, 0, 8, 0, 0, l->tmp);
+      risc_addr(s, y, l->sp, l->va + 64, l->tmp);
+      risc_mem(s, 0, y, x, 8, 8, 0, 0, l->tmp);
+      risc_addr(s, y, l->sp, l->va + 64 + 128, l->tmp);
+      risc_mem(s, 0, y, x, 16, 8, 0, 0, l->tmp);
+      risc_imm(s, y, (unsigned)(-(int)((8 - used.gi) * 8)));
+      risc_mem(s, 0, y, x, 24, 4, 0, 0, l->tmp);
+      risc_imm(s, y, (unsigned)(-(int)((8 - used.fi) * 16)));
+      risc_mem(s, 0, y, x, 28, 4, 0, 0, l->tmp);
+    }
+    return 1;
+  }
   case AIR_DATA_ADDR: case AIR_SHORT_ADDR:
     if (!risc_blob(l, x, v->aux, (int64_t)v->imm)) return 0;
     if (v->op == AIR_SHORT_ADDR) risc_mem(s, 1, x, x, 0, 8, 0, 0, l->tmp);

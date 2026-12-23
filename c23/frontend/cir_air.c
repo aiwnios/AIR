@@ -832,16 +832,17 @@ static unsigned lower(Fn *s,const CirInst *i) {
   }
   case CIR_BIT_INTRINSIC:return bit_word(s,(FeBitOp)i->imm,a,l);
   case CIR_VA_START:
-    if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"va_start/stdarg is not supported for this target");
+    if(s->target!=CIR_TARGET_X86_64&&s->target!=CIR_TARGET_AARCH64&&s->target!=CIR_TARGET_RV64)fe_error(i->loc,"va_start/stdarg is not supported for this target");
     put(s,AIR_SYSV_VA_START,AIR_U64,a,0,0,0);return 0;
   case CIR_VA_COPY:
-    if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"va_copy/stdarg is not supported for this target");
-    put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,24);return 0;
+    if(s->target!=CIR_TARGET_X86_64&&s->target!=CIR_TARGET_AARCH64&&s->target!=CIR_TARGET_RV64)fe_error(i->loc,"va_copy/stdarg is not supported for this target");
+    put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,
+        s->target==CIR_TARGET_AARCH64?32:s->target==CIR_TARGET_RV64?8:24);return 0;
   case CIR_VA_END:
-    if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"va_end/stdarg is not supported for this target");
+    if(s->target!=CIR_TARGET_X86_64&&s->target!=CIR_TARGET_AARCH64&&s->target!=CIR_TARGET_RV64)fe_error(i->loc,"va_end/stdarg is not supported for this target");
     return 0;
   case CIR_VA_ARG:
-    if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"va_arg/stdarg is not supported for this target");
+    if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"direct __builtin_va_arg is not supported for this target; use va_arg from <stdarg.h>");
     return va_arg_address(s,a,*i->va_type);
   case CIR_PARAM:return awide(t)?widen_abi(s,s->args[i->imm],t):normalize_abi(s,s->args[i->imm],t);
   case CIR_STACK_SAVE:
@@ -1153,7 +1154,7 @@ static void prepare(Fn *s) {
   bool indirect_dispatch=false;
   s->at=c->loc;
   if(s->target!=CIR_TARGET_X86_64){
-    if(c->variadic)fe_error(c->loc,"variadic function definitions are not supported for this target");
+    if(c->variadic&&!(s->target==CIR_TARGET_AARCH64||s->target==CIR_TARGET_RV64))fe_error(c->loc,"variadic function definitions are not supported for this target");
     if(c->gnu_setjmp)fe_error(c->loc,"__builtin_setjmp is not supported for this target");
     require_risc_abi_type(s,c->result,true,"function return");
     for(size_t p=0;p<c->nparams;p++)require_risc_abi_type(s,c->params[p],false,"function parameter");
