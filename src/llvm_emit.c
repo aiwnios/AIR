@@ -61,6 +61,32 @@ static int llvm_valid_ident(const char *s) {
   return 1;
 }
 
+/* Keep a proved in-frame byte address as a pointer for this memory operation.
+ * Treat all other uses of the AIR integer address normally. In particular,
+ * this proves nothing about pointer arguments, escaped values or alignment.
+ * All arithmetic below is unsigned, like the underlying i64 add/sub. */
+static int llvm_const_frame_access(const AirFunction *f, unsigned addr,
+                                   uint64_t frame_neg, uint64_t frame_total,
+                                   unsigned width, uint64_t *offset) {
+  const AirValue *v = &f->v[addr];
+  if ((v->op != AIR_ADD && v->op != AIR_SUB) || air_int_width(v->type) != 64)
+    return 0;
+  const AirValue *base = &f->v[v->a], *delta = &f->v[v->b];
+  if (v->op == AIR_ADD && base->op == AIR_IMM) {
+    const AirValue *t = base; base = delta; delta = t;
+  }
+  if (base->op != AIR_FRAME_ADDR || base->aux || air_int_width(base->type) != 64 ||
+      delta->op != AIR_IMM || air_int_width(delta->type) != 64 ||
+      delta->symbol_kind != AIR_SYMBOL_NONE)
+    return 0;
+  uint64_t start = frame_neg + base->imm;
+  uint64_t end = v->op == AIR_ADD ? start + delta->imm : start - delta->imm;
+  if (start >= frame_total || width > frame_total || end > frame_total - width)
+    return 0;
+  *offset = end;
+  return 1;
+}
+
 static const char *llvm_icmp_pred(int cc) {
   switch ((AirCc)cc) {
   case AIR_CC_EQ:  return "eq";
@@ -588,12 +614,18 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
           break;
         }
         char lp_name[32];
+        uint64_t relative;
         int from_frame = 0;
         if (f->v[v->a].op == AIR_FRAME_ADDR) {
           snprintf(lp_name, sizeof lp_name, "%%fp%u", v->a);
           from_frame = 1;
         } else if (f->v[v->a].op == AIR_PIN_ADDR) {
           snprintf(lp_name, sizeof lp_name, "%%pin%u", (unsigned)f->v[v->a].aux);
+        } else if (!is_vol && llvm_const_frame_access(f, v->a, (uint64_t)frame_neg,
+                                                    (uint64_t)frame_total, width, &relative)) {
+          lb_printf(&buf, "  %%lp%u = getelementptr i8, ptr %%frame, i64 %llu\n",
+                    i, (unsigned long long)relative);
+          snprintf(lp_name, sizeof lp_name, "%%lp%u", i);
         } else {
           unsigned ta = ++tmp_seq;
           lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
@@ -645,10 +677,16 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
           break;
         }
         char sp_name[32];
+        uint64_t relative;
         if (f->v[v->a].op == AIR_FRAME_ADDR) {
           snprintf(sp_name, sizeof sp_name, "%%fp%u", v->a);
         } else if (f->v[v->a].op == AIR_PIN_ADDR) {
           snprintf(sp_name, sizeof sp_name, "%%pin%u", (unsigned)f->v[v->a].aux);
+        } else if (!is_vol && llvm_const_frame_access(f, v->a, (uint64_t)frame_neg,
+                                                    (uint64_t)frame_total, width, &relative)) {
+          lb_printf(&buf, "  %%sp%u = getelementptr i8, ptr %%frame, i64 %llu\n",
+                    i, (unsigned long long)relative);
+          snprintf(sp_name, sizeof sp_name, "%%sp%u", i);
         } else {
           unsigned ta = ++tmp_seq;
           lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);

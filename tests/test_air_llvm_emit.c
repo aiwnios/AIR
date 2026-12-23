@@ -21,7 +21,47 @@ static void emit_text_fn(FILE *out, const char *air_src, const char *name, int n
   air_text_free(prog);
 }
 
+/* A fixed offset into the logical frame must remain a pointer, but an
+ * ordinary integer address, out-of-frame access, or volatile use must not
+ * acquire that representation. The same address can have other users. */
+enum { COMMUTE=1, VOL=2, SYMBOL=4, DYNAMIC=8, UNKNOWN_BASE=16 };
+static void check_frame_offset(AirOp op, uint64_t delta, int width, unsigned flags,
+                               int want_gep) {
+  AirValue v[] = {
+    {.op=AIR_ARG, .type=AIR_I64},
+    {.op=flags & UNKNOWN_BASE ? AIR_ARG : AIR_FRAME_ADDR, .type=AIR_I64, .imm=0},
+    {.op=flags & DYNAMIC ? AIR_ARG : AIR_IMM, .type=AIR_U64, .imm=flags & DYNAMIC ? 0 : delta,
+     .symbol_kind=flags & SYMBOL ? AIR_SYMBOL_WASM_TABLE : AIR_SYMBOL_NONE},
+    {.op=op, .type=AIR_I64, .a=flags & COMMUTE ? 2:1, .b=flags & COMMUTE ? 1:2},
+    {.op=AIR_STORE, .type=AIR_I64, .a=3, .b=0, .aux=width|(flags & VOL ? 64 : 0)},
+    {.op=AIR_LOAD, .type=AIR_I64, .a=3, .aux=width|(flags & VOL ? 64 : 0)},
+    {.op=AIR_XOR, .type=AIR_I64, .a=3, .b=5},
+  };
+  AirBlock block = {.start=0, .end=7, .result=6, .exit=AIR_RET};
+  AirFunction fn = {.v=v, .nv=7, .block=&block, .nb=1, .argc=1, .frame_size=16};
+  AirLlvmOptions opts = {.fn_name="offset"};
+  char *ir = NULL;
+  size_t len = 0;
+  assert(!air_emit_llvm_fn_str(&ir, &len, &fn, &opts, NULL));
+  assert(!!strstr(ir, "%sp4 = getelementptr i8, ptr %frame") == want_gep);
+  assert(!!strstr(ir, "%lp5 = getelementptr i8, ptr %frame") == want_gep);
+  assert(strstr(ir, "%v3 = ") && strstr(ir, " = add i64 %v3, 0"));
+  free(ir);
+}
+
 int main(void) {
+  check_frame_offset(AIR_ADD, 7, 8, 0, 1);
+  check_frame_offset(AIR_ADD, (uint64_t)-16, 2, COMMUTE, 1);
+  check_frame_offset(AIR_SUB, 16, 8, 0, 1);
+  check_frame_offset(AIR_SUB, (uint64_t)-79, 1, 0, 1);
+  check_frame_offset(AIR_ADD, 79, 2, 0, 0); /* last byte straddles frame */
+  check_frame_offset(AIR_SUB, 17, 1, 0, 0); /* before first byte */
+  check_frame_offset(AIR_ADD, UINT64_C(1)<<63, 1, 0, 0);
+  check_frame_offset(AIR_SUB, 4, 8, COMMUTE, 0);
+  check_frame_offset(AIR_ADD, 7, 8, VOL, 0);
+  check_frame_offset(AIR_ADD, 7, 8, SYMBOL, 0);
+  check_frame_offset(AIR_ADD, 7, 8, DYNAMIC, 0);
+  check_frame_offset(AIR_ADD, 7, 8, UNKNOWN_BASE, 0);
   FILE *f = tmpfile();
   assert(f != NULL);
   fputs("target triple = \"x86_64-unknown-linux-gnu\"\n\n", f);
