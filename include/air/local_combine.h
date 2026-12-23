@@ -2197,6 +2197,29 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
       case AIR_CC_UGE:
         if (lo>=c || hi<c) air_local_imm(v,lo>=c);
         break;
+      default: break;
+      }
+      /* The same unsigned interval decides signed order when it does not
+       * straddle the sign boundary. Interpret the width's bits as two's
+       * complement; the constant uses the same width. */
+      unsigned width=air_int_width(a->type);
+      if (v->op==AIR_ICMP && width && v->aux>=AIR_CC_SLT && v->aux<=AIR_CC_SGE) {
+        uint64_t wmask=width==64?UINT64_MAX:(UINT64_C(1)<<width)-1;
+        uint64_t ulo=lo&wmask, uhi=hi&wmask, sign=UINT64_C(1)<<(width-1);
+        int64_t cs=(int64_t)(c<<(64-width))>>(64-width);
+        int have=(ulo<sign)==(uhi<sign);
+        int64_t slo=0, shi=0;
+        if (have) {
+          slo=(int64_t)(ulo|(uhi<sign?0:~wmask));
+          shi=(int64_t)(uhi|(uhi<sign?0:~wmask));
+        }
+        switch (v->aux) {
+        case AIR_CC_SLT: if (have && (shi<cs || slo>=cs)) air_local_imm(v,shi<cs); break;
+        case AIR_CC_SLE: if (have && (shi<=cs || slo>cs)) air_local_imm(v,shi<=cs); break;
+        case AIR_CC_SGT: if (have && (slo>cs || shi<=cs)) air_local_imm(v,slo>cs); break;
+        case AIR_CC_SGE: if (have && (slo>=cs || shi<cs)) air_local_imm(v,slo>=cs); break;
+        default: break;
+        }
       }
     }
     if (v->op==AIR_ICMP && (eq || ne) && a->op==AIR_AND &&

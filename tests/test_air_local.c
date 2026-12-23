@@ -2625,6 +2625,27 @@ static void extension_aux_contract(void) {
   assert(!air_valid(&f));
 }
 
+/* Known bits bound the value; a signed compare inside that bound decides. */
+static void known_bits_signed_compare(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0x7f},
+    {.op=AIR_AND,.type=AIR_U64,.a=0,.b=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0x80},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_SLT,.a=2,.b=3},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=0x40},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.aux=AIR_CC_SLT,.a=2,.b=5},
+  };
+  AirBlock b={.end=7,.exit=AIR_RET,.result=4};
+  uint8_t pf[]={0};
+  AirFunction f={.v=v,.nv=7,.block=&b,.nb=1,.argc=1,.param_f64=pf};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(v[4].op==AIR_IMM && v[4].imm==1);   /* [0,127] < 128 */
+  assert(v[6].op==AIR_ICMP);                 /* [0,127] vs 64 undecided */
+  free(a.last); free(a.reg); free(a.spill);
+}
+
 /* A sign extension copies its sign bit into every upper bit, so known
  * bits of the source decide known bits of the extension. */
 static void known_bits_sext(void) {
@@ -2673,6 +2694,7 @@ static void and_all_bits_width(void) {
 int main(void) {
   and_all_bits_width();
   known_bits_sext();
+  known_bits_signed_compare();
   extension_aux_contract();
   extend_load_shape(0); extend_load_shape(1);
   for(unsigned t=0;t<AIR_TYPE_COUNT;t++) if(air_int_width((AirType)t)) {
@@ -2775,7 +2797,8 @@ int main(void) {
   posit_nar_compare(AIR_CC_UGE,0,-1);
   posit_nar_compare(AIR_CC_EQ,0,-1);
   posit_nar_extended(AIR_SEXT,1);
-  posit_nar_extended(AIR_ZEXT,-1);
+  /* Known range [0,0xffffffff] also decides SGE against -2^31. */
+  posit_nar_extended(AIR_ZEXT,1);
   local_combine_random();
   for (unsigned i=0;i<AIR_TYPE_COUNT;i++)
     if (air_int_width((AirType)i)) local_product_permutations((AirType)i);
