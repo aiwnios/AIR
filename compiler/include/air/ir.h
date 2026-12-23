@@ -358,7 +358,10 @@ enum {
   AIR_X64_OPT_VAR_HOME_REUSE = 8192u,
   /* Keep blocks that became unreachable from the entry (bounded cleanup is
      on by default and renumbers blocks and values). */
-  AIR_X64_OPT_NO_CFG_CLEANUP = 16384u
+  AIR_X64_OPT_NO_CFG_CLEANUP = 16384u,
+  /* Opt-in I-cache-aware block layout (x64_icache_layout.h): chain hot blocks
+   * by estimated frequency, sink cold ones, align hot loop headers. */
+  AIR_X64_OPT_ICACHE_LAYOUT = 32768u
 };
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
@@ -380,6 +383,10 @@ typedef struct {
    * extra jumps inserted for broken fallthroughs, and branches inverted to
    * put a hot successor on the fallthrough path. */
   unsigned pgo_blocks_moved, pgo_extra_jmps, pgo_branch_inverted;
+  /* I-cache-aware layout: aligned loop headers, total padding bytes and
+   * fallthrough edges before/after the reordering. */
+  unsigned icache_aligned, icache_pad_bytes;
+  unsigned icache_fallthroughs, icache_fallthroughs_before;
   /* Opt-in graph-coloring allocation: functions that attempted it and
    * functions where it committed (the rest stayed on the per-block scan). */
   unsigned graph_regalloc_tried, graph_regalloc_done;

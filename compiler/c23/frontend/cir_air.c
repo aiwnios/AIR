@@ -2523,6 +2523,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->air_cmov)s.f.x64_opt_flags|=AIR_X64_OPT_CMOV_COST;
       if(options->air_local_slots)s.f.x64_opt_flags|=AIR_X64_OPT_LOCAL_SLOTS;
       if(options->air_shared_epilogue)s.f.x64_opt_flags|=AIR_X64_OPT_SHARED_EPILOGUE;
+      if(options->air_icache_layout)s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_LAYOUT;
       if(s.verbose_asm)
         fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,
@@ -2698,6 +2699,12 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(s.f.x64_opt_flags&AIR_X64_OPT_CFG_THREAD)
         fprintf(out,"\t# AIR cfg-thread %s: edges=%u blocks=%u\n",s.src->name,
                 shared_stats.cfg_threads,shared_stats.cfg_blocks);
+      if((s.f.x64_opt_flags&AIR_X64_OPT_ICACHE_LAYOUT)&&options->opt_stats)
+        fprintf(out,"\t# AIR icache %s: moved=%u aligned=%u pad_bytes=%u fallthroughs=%u->%u extra_jmps=%u inverted=%u\n",
+                s.src->name,shared_stats.pgo_blocks_moved,shared_stats.icache_aligned,
+                shared_stats.icache_pad_bytes,shared_stats.icache_fallthroughs_before,
+                shared_stats.icache_fallthroughs,shared_stats.pgo_extra_jmps,
+                shared_stats.pgo_branch_inverted);
       if(options->opt_stats)
         fprintf(out,"\t# AIR x64 %s: spill_slots=%u remat_values=%u\n",s.src->name,
                 shared_stats.spill_slots,shared_stats.remat_values);

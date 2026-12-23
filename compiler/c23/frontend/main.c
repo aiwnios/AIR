@@ -320,6 +320,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--air-cmov"))cir_options.air_cmov=true;
     else if(!strcmp(a,"--air-local-slots"))cir_options.air_local_slots=true;
     else if(!strcmp(a,"--air-shared-epilogue"))cir_options.air_shared_epilogue=true;
+    else if(!strcmp(a,"--air-icache-layout"))cir_options.air_icache_layout=true;
+    else if(!strcmp(a,"--no-air-icache-layout"))cir_options.air_icache_layout=false;
     else if(!strcmp(a,"--air-indirect-mem2reg"))indirect_mem2reg=1;
     else if(!strcmp(a,"--no-air-indirect-mem2reg"))indirect_mem2reg=-1;
     else if(!strcmp(a,"--air-opt-stats"))cir_options.opt_stats=true;

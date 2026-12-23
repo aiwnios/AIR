@@ -81,7 +81,7 @@ typedef struct {
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
     bool memory_profile, freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
-    bool air_cmov, air_local_slots, air_shared_epilogue, opt_stats;
+    bool air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, opt_stats;
     int air_cfg_cleanup;
     int indirect_mem2reg;
     int air_remat, air_cfg_thread;
@@ -414,6 +414,7 @@ static void parse(Options *o, const Args *a) {
         else if (eq(s,"--air-shared-epilogue")) o->air_shared_epilogue=true;
         else if (eq(s,"--air-cfg-cleanup") || eq(s,"--no-air-cfg-cleanup"))
             o->air_cfg_cleanup=eq(s,"--air-cfg-cleanup")?1:-1;
+        else if (eq(s,"--air-icache-layout")) o->air_icache_layout=true;
         else if (eq(s,"--air-indirect-mem2reg") || eq(s,"--no-air-indirect-mem2reg"))
             o->indirect_mem2reg=eq(s,"--air-indirect-mem2reg")?1:-1;
         else if (eq(s,"--air-opt-stats")) o->opt_stats=true;
@@ -719,6 +720,7 @@ static void parse(Options *o, const Args *a) {
     if(o->air_shared_epilogue) push(&o->frontend,"--air-shared-epilogue");
     if(o->air_cfg_cleanup>0) push(&o->frontend,"--air-cfg-cleanup");
     else if(o->air_cfg_cleanup<0) push(&o->frontend,"--no-air-cfg-cleanup");
+    if(o->air_icache_layout) push(&o->frontend,"--air-icache-layout");
     if(o->indirect_mem2reg)
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
     if(o->opt_stats) push(&o->frontend,"--air-opt-stats");
