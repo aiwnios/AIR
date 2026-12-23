@@ -129,7 +129,7 @@ def main():
     try:
         if proof:
             report["bootstrap"] = bind_bootstrap(proof, cc, env)
-        target = mk_wrapper(out, cc, "target", [], True)
+        target = mk_wrapper(out, cc, "target", [], True, assembly_witness=True)
         manifest = [line.split("\t") for line in (FIXTURES / "SOURCES.tsv").read_text().splitlines()]
         expected_invocations = 0
         for name, rev, url in manifest:

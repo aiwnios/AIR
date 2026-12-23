@@ -194,7 +194,7 @@ def stage_build(stage, previous, source, plan, args, env):
     objects = [o for group in groups.values() for o in group]
     native_driver = "aircc" in links
     driver = launcher(source, previous, stage / "bootstrap-driver", native_driver)
-    cc = audit.mk_wrapper(stage, driver, "target", [], True)
+    cc = audit.mk_wrapper(stage, driver, "target", [], True, assembly_witness=native_driver)
 
     def build(obj):
         spec = units[obj]

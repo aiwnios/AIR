@@ -121,7 +121,15 @@ def wrapper(conf_path, args):
     conf = json.loads(Path(conf_path).read_text())
     out = Path(conf["out"])
     key = uuid.uuid4().hex
-    command = [conf["cc"], *conf.get("flags", []), *args]
+    flags = [*conf.get("flags", []), *args]
+    # The strict bootstrap/project proof requires an independent assembler
+    # consuming the exact assembly emitted by AIR. Request that route for C
+    # object generation; do not change explicit IAS tests, links or probes.
+    if (conf.get("assembly_witness") and any(a.endswith((".c", ".i")) for a in args)
+            and not any(a in flags for a in ("-fintegrated-as", "-fno-integrated-as",
+                                             "-S", "-E", "-M", "-MM", "-fsyntax-only"))):
+        flags.insert(0, "-fno-integrated-as")
+    command = [conf["cc"], *flags]
     env = os.environ.copy()
     r = {
         "cwd": os.getcwd(),
@@ -275,13 +283,14 @@ def wrapper(conf_path, args):
     return r["returncode"]
 
 
-def mk_wrapper(out, cc, role, flags, trace):
+def mk_wrapper(out, cc, role, flags, trace, *, assembly_witness=False):
     conf = out / ("conf-" + role + ".json")
     cc = str(Path(cc).resolve(strict=True))
     write(
         conf,
         dict(
-            out=str(out), cc=cc, flags=flags, role=role, sha256=digest(cc), trace=trace
+            out=str(out), cc=cc, flags=flags, role=role, sha256=digest(cc), trace=trace,
+            assembly_witness=assembly_witness,
         ),
     )
     exe = out / ("cc-" + role)
@@ -612,6 +621,7 @@ def run_gate(a):
             "target",
             (["-std=gnu11"] if a.project == "linux" else []) + a.cc_arg,
             not a.baseline,
+            assembly_witness=not a.baseline and a.project == "tinycc",
         )
         host = mk_wrapper(out, gcc, "host", [], False)
         report["target_sha256"] = digest(Path(cc))

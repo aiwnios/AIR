@@ -845,7 +845,8 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frontend/pp_stdc_predef.c")
     add_test(NAME air_c23_clang_audit_harness COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/clang/full_test.py")
-    add_test(NAME air_c23_provenance_harness COMMAND "${Python3_EXECUTABLE}"
+    add_test(NAME air_c23_provenance_harness COMMAND "${CMAKE_COMMAND}" -E env
+      "AIR_TEST_PROVENANCE_CC=$<TARGET_FILE:aircc>" "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/realbuild/clean_project_gate_test.py")
     add_test(NAME air_c23_gcc_harness COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gcc_suite_test.py")

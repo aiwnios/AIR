@@ -2,6 +2,7 @@
 """Exercise the exec audit, independently of any project or client compiler."""
 
 from pathlib import Path
+import os
 import shutil
 import subprocess as sp
 import tempfile
@@ -29,6 +30,41 @@ class CompilerAudit(unittest.TestCase):
         self.assertFalse(gate.forbidden("/usr/bin/as", ["-o", "a.o", "a.s"]))
 
     @unittest.skipUnless(
+        os.environ.get("AIR_TEST_PROVENANCE_CC") and shutil.which("strace")
+        and shutil.which("as") and os.uname().machine == "x86_64",
+        "requires native x86-64 AIRcc and Linux exec auditing",
+    )
+    def test_strict_assembly_witness(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            (out / "traces").mkdir()
+            (out / "invocations").mkdir()
+            cc = Path(os.environ["AIR_TEST_PROVENANCE_CC"]).resolve()
+            shim = gate.mk_wrapper(out, cc, "target", [], True, assembly_witness=True)
+            source, obj = out / "tiny.c", out / "tiny.o"
+            source.write_text("int answer(void){ return 42; }\n")
+            args = ["-c", str(source), "-o", str(obj)]
+            run = sp.run([shim, *args], capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            receipt, = gate.records(out)
+            self.assertIn("-fno-integrated-as", receipt["argv"])
+            self.assertEqual(receipt["native_frontends"], {
+                str(cc.with_name("airc23-fe")): gate.digest(cc.with_name("airc23-fe"))
+            })
+            self.assertTrue(receipt["assembled_air_outputs"])
+            self.assertFalse(receipt["forbidden_children"])
+            self.assertGreater(gate.elf_code_bytes(obj), 0)
+            # Do not silently substitute GNU as for explicitly requested IAS.
+            # This route can produce a valid object, but not an assembly proof.
+            run = sp.run([shim, "-fintegrated-as", *args], capture_output=True)
+            self.assertEqual(run.returncode, 126, run.stderr)
+            self.assertIn(b"no direct airc23-fe --emit-air-asm", run.stderr)
+            run = sp.run([shim, "--version"], capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            metadata, = [r for r in gate.records(out) if "--version" in r["argv"]]
+            self.assertNotIn("-fno-integrated-as", metadata["argv"])
+
+    @unittest.skipUnless(
         shutil.which("strace") and shutil.which("cpp"),
         "Linux exec auditing needs strace and cpp",
     )
@@ -40,7 +76,7 @@ class CompilerAudit(unittest.TestCase):
             shim = out / "driver"
             shim.write_text("#!/bin/sh\nexec /usr/bin/true\n")
             shim.chmod(0o755)
-            cmd = gate.mk_wrapper(out, shim, "target", [], True)
+            cmd = gate.mk_wrapper(out, shim, "target", [], True, assembly_witness=True)
             self.assertEqual(sp.run([cmd], capture_output=True).returncode, 0)
             skipped = sp.run(
                 [cmd, "-c", "input.c", "-o", str(out / "unit.o")], capture_output=True
@@ -49,14 +85,14 @@ class CompilerAudit(unittest.TestCase):
             self.assertIn(b"no airc23-fe process", skipped.stderr)
             ir = out / "unused.ll"
             shim.write_text(f'#!/bin/sh\nprintf garbage > "{ir}"\n')
-            cmd = gate.mk_wrapper(out, shim, "target", [], True)
+            cmd = gate.mk_wrapper(out, shim, "target", [], True, assembly_witness=True)
             rejected = sp.run([cmd], capture_output=True)
             self.assertEqual(rejected.returncode, 126, rejected.stderr)
             self.assertIn(b"opened LLVM intermediate/tool", rejected.stderr)
             # This only runs cpp --version, no source is compiled. The use of a
             # hidden external preprocessor must be visible and fail closed.
             shim.write_text("#!/bin/sh\nexec cpp --version\n")
-            cmd = gate.mk_wrapper(out, shim, "target", [], True)
+            cmd = gate.mk_wrapper(out, shim, "target", [], True, assembly_witness=True)
             result = sp.run([cmd], capture_output=True)
             self.assertEqual(result.returncode, 126, result.stderr)
             recs = gate.records(out)
