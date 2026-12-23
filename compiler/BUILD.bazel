@@ -125,6 +125,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_assemblair_headers_test",
+    size = "small",
+    srcs = ["tests/test_assemblair_headers.c"],
+    deps = [":headers"],
+)
+
+cc_test(
     name = "air_e2k_alloc_test",
     size = "small",
     srcs = ["tests/test_e2k_alloc.c"],
