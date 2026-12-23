@@ -36,14 +36,18 @@ static void aes_expand(const uint8_t key[16], uint8_t rk[176]) {
   }
 }
 
+static uint8_t aes_xtime(uint8_t x) {
+  return (uint8_t)((x << 1) ^ ((x >> 7) * 0x1b));
+}
+
 static void aes_mix(uint8_t *s) {
   for (unsigned c = 0; c < 4; ++c) {
     uint8_t *p = s + 4 * c, a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
     uint8_t t = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
-    p[0] ^= t ^ (uint8_t)((a0 << 1) ^ (a0 >> 7) * 0x1b);
-    p[1] ^= t ^ (uint8_t)((a1 << 1) ^ (a1 >> 7) * 0x1b);
-    p[2] ^= t ^ (uint8_t)((a2 << 1) ^ (a2 >> 7) * 0x1b);
-    p[3] ^= t ^ (uint8_t)((a3 << 1) ^ (a3 >> 7) * 0x1b);
+    p[0] ^= t ^ aes_xtime((uint8_t)(a0 ^ a1));
+    p[1] ^= t ^ aes_xtime((uint8_t)(a1 ^ a2));
+    p[2] ^= t ^ aes_xtime((uint8_t)(a2 ^ a3));
+    p[3] ^= t ^ aes_xtime((uint8_t)(a3 ^ a0));
   }
 }
 
