@@ -2665,13 +2665,17 @@ static inline int cand_better(const SchedCand *try_c, const SchedCand *best) {
   return cand_better_tail(try_c, best);
 }
 
-static void sched_accept_or_revert(unsigned *order_out, unsigned n,
-                                   unsigned before_gpr, unsigned before_fpr,
-                                   unsigned before_cyc,
-                                   unsigned after_gpr, unsigned after_fpr,
-                                   unsigned after_cyc,
-                                   const AirSchedTarget *t,
-                                   int is_apter64, AirSchedStats *stats) {
+/* Keep the scheduled order only when it does not raise the pressure excess and
+ * is not both slower and no lighter; otherwise restore source order. Returns
+ * the cycle count of the order left in order_out, so callers need not replay
+ * it a third time just to report the final estimate. */
+static unsigned sched_accept_or_revert(unsigned *order_out, unsigned n,
+                                       unsigned before_gpr, unsigned before_fpr,
+                                       unsigned before_cyc,
+                                       unsigned after_gpr, unsigned after_fpr,
+                                       unsigned after_cyc,
+                                       const AirSchedTarget *t,
+                                       int is_apter64, AirSchedStats *stats) {
   int ex_before = rp_excess((int)before_gpr, (int)before_fpr, t);
   int ex_after = rp_excess((int)after_gpr, (int)after_fpr, t);
   if (ex_after > ex_before ||
@@ -2692,6 +2696,7 @@ static void sched_accept_or_revert(unsigned *order_out, unsigned n,
     stats->crit_cycles_before += before_cyc;
     stats->crit_cycles_after += after_cyc;
   }
+  return after_cyc;
 }
 
 /* Keep a conservative alias edge unless a shared-CIR certificate proves the
@@ -3157,14 +3162,10 @@ static int schedule_window_apter64(const AirFunction *f,
   if (!identity)
     eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, init_rem,
                        order_out, n, t, &after_gpr, &after_fpr, &after_cyc);
-  sched_accept_or_revert(order_out, n, before_gpr, before_fpr, before_cyc,
-                         after_gpr, after_fpr, after_cyc, t, 1, stats);
-  if (cycles_out) {
-    unsigned g = 0, fr = 0, cyc = 0;
-    eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, init_rem,
-                       order_out, n, t, &g, &fr, &cyc);
-    *cycles_out = cyc;
-  }
+  unsigned final_cyc = sched_accept_or_revert(
+      order_out, n, before_gpr, before_fpr, before_cyc,
+      after_gpr, after_fpr, after_cyc, t, 1, stats);
+  if (cycles_out) *cycles_out = final_cyc;
   return 1;
 }
 
@@ -3634,16 +3635,17 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
     }
   }
 
-  unsigned after_gpr = 0, after_fpr = 0, after_cyc = 0;
-  eval_order_csr(&d, &win_ops, order_out, n, t,
-                 &after_gpr, &after_fpr, &after_cyc);
-  sched_accept_or_revert(order_out, n, before_gpr, before_fpr, before_cyc,
-                         after_gpr, after_fpr, after_cyc, t, 0, stats);
-  if (cycles_out) {
-    unsigned g = 0, fr = 0, cyc = 0;
-    eval_order_csr(&d, &win_ops, order_out, n, t, &g, &fr, &cyc);
-    *cycles_out = cyc;
-  }
+  unsigned after_gpr = before_gpr, after_fpr = before_fpr, after_cyc = before_cyc;
+  int identity = 1;
+  for (unsigned i = 0; i < n; i++)
+    if (order_out[i] != i) { identity = 0; break; }
+  if (!identity)
+    eval_order_csr(&d, &win_ops, order_out, n, t,
+                   &after_gpr, &after_fpr, &after_cyc);
+  unsigned final_cyc = sched_accept_or_revert(
+      order_out, n, before_gpr, before_fpr, before_cyc,
+      after_gpr, after_fpr, after_cyc, t, 0, stats);
+  if (cycles_out) *cycles_out = final_cyc;
   win_ops_free(&win_ops);
   free(d.out_edges); free(d.in_edges);
   return 1;
