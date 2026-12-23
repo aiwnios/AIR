@@ -867,6 +867,7 @@ int main(int argc,char **argv) {
     }
     cir_options.target_features=isa.target_features;
     cir_options.use_avx=isa.use_avx!=0;
+    cir_options.march_explicit=true;
     o.march_avx=isa.use_avx!=0;
     o.march_avx2=(isa.target_features&AIR_FEATURE_AVX2)!=0;
     o.march_fma=(isa.target_features&AIR_FEATURE_FMA3)!=0;

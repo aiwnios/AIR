@@ -54,7 +54,8 @@ static void begin(Fx *x, int vectorize) {
   *x = (Fx){.slots={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}}};
   x->f = (AirFunction){.v=x->v,.block=x->b,.vars=x->slots,.nvars=4,
     .argc=5,.param_f64=x->abi,.frame_size=0,.is_aot=1,
-    .use_cfg_analysis=1,.loop_vectorize=(uint8_t)(vectorize!=0)};
+    .use_cfg_analysis=1,.loop_vectorize=(uint8_t)(vectorize!=0),
+    .march_explicit=1,.target_features=AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1};
 }
 
 /* Fixed CFG: 0 preheader, 1 header, 2 exit, 3 body. Header runs while i<n
@@ -679,7 +680,9 @@ int main(void) {
   build_map(&x,2,AIR_MUL,0,0);
   assert(widened(&x,&(AirFunction){0}));
   build_map(&x,4,AIR_MUL,0,0);
-  assert(!widened(&x,&(AirFunction){0})); /* no SSE2 32-bit lane multiply */
+  { uint8_t saved=x.f.target_features; x.f.target_features=0;
+    assert(!widened(&x,&(AirFunction){0})); /* no SSE2 32-bit lane multiply */
+    x.f.target_features=saved; }
   for (unsigned w=2;w<=8;w*=2) {
     const AirOp shifts[]={AIR_SHL,AIR_SHR,AIR_SAR};
     for (unsigned o=0;o<3;o++) {
@@ -770,6 +773,21 @@ int main(void) {
   build_map(&x,4,AIR_XOR,0,0); assert(wide_compiles(&x,AIR_CPU_SSE2|AIR_CPU_AVX|AIR_CPU_AVX2));
   build_reduce(&x,8,0,1); assert(wide_compiles(&x,AIR_CPU_SSE2|AIR_CPU_AVX|AIR_CPU_AVX2));
   build_fill(&x,4,0,0x5a); assert(!wide_compiles(&x,AIR_CPU_SSE2));
+  /* -march is a knob: explicit generic stays 128-bit even on AVX2 hardware,
+   * explicit native allows the 32-byte path. */
+  {
+    AirFunction wg={0}, wn={0};
+    build_fill(&x,4,0,0x5a);
+    x.f.march_explicit=1; x.f.target_features=0;
+    assert(air_vectorize_counted_loop(&x.f,&wg,AIR_TARGET_X64_SYSV));
+    unsigned g=0; for(unsigned i=0;i<wg.nv;i++) g+=wg.v[i].op==AIR_V256_LANE_MEM;
+    assert(g==0);
+    x.f.target_features=AIR_FEATURE_AVX2|AIR_FEATURE_SSE4_1;
+    assert(air_vectorize_counted_loop(&x.f,&wn,AIR_TARGET_X64_SYSV));
+    unsigned q=0; for(unsigned i=0;i<wn.nv;i++) q+=wn.v[i].op==AIR_V256_LANE_MEM;
+    assert(q>0);
+    free(wg.v); free(wg.block); free(wn.v); free(wn.block);
+  }
 #if defined(__linux__) && defined(__x86_64__)
   if (real & AIR_CPU_AVX2) {
     build_fill(&x,4,0,0x5a); differential(&x,4,64,0,64,128,0,1);

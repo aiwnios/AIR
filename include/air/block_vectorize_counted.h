@@ -1471,11 +1471,20 @@ static inline int air_vectorize_counted_loop_policy(const AirFunction *f,
   return 1;
 }
 
-/* Wasm V128 is part of the backend contract, so it never probes the host. */
-static inline unsigned air_cv_target_features(AirTarget target) {
+/* Target features for a given compilation. JIT uses the host probe; AOT
+ * uses the configured target and -march selection, never the build host. */
+static inline unsigned air_cv_target_features(const AirFunction *f,
+                                              AirTarget target) {
   if (target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64)
     return AIR_CPU_SIMD128;
-  return air_cpu_features();
+  if (!f->is_aot) return air_cpu_features();
+  if (target == AIR_TARGET_AARCH64) return AIR_CPU_ASIMD;
+  unsigned features = AIR_CPU_SSE2;
+  if (f->march_explicit) {
+    if (f->target_features & AIR_FEATURE_SSE4_1) features |= AIR_CPU_SSE4_1;
+    if (f->target_features & AIR_FEATURE_AVX2) features |= AIR_CPU_AVX | AIR_CPU_AVX2;
+  }
+  return features;
 }
 
 static inline int air_vectorize_counted_loop_features(const AirFunction *f,
@@ -1488,12 +1497,12 @@ static inline int air_vectorize_counted_loop_features(const AirFunction *f,
 
 static inline int air_vectorize_counted_loop(const AirFunction *f, AirFunction *w,
                                              AirTarget target) {
+  unsigned features = air_cv_target_features(f, target);
   AirCvPolicy policy = {
     f->loop_vectorize_unroll ? f->loop_vectorize_unroll : AIR_CV_UNROLL,
     f->loop_vectorize_max_values ? f->loop_vectorize_max_values : AIR_CV_MAX_NEW_VALUES,
     f->loop_vectorize_max_loops ? f->loop_vectorize_max_loops : 4,
     f->loop_vectorize_max_total ? f->loop_vectorize_max_total : 8192
   };
-  return air_vectorize_counted_loop_policy(f, w, target,
-                                           air_cv_target_features(target), &policy);
+  return air_vectorize_counted_loop_policy(f, w, target, features, &policy);
 }

@@ -456,6 +456,7 @@ typedef struct AirFunction {
   uint8_t heavy_opt;     /* Select the aggressive AOT bucket (Tier-3 caps). */
   int use_avx;
   uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
+  uint8_t march_explicit; /* -march was given: gate ISA use on target_features. */
   uint8_t loop_vectorize; /* Opt-in counted-loop vectorization (block_vectorize_counted.h). */
   uint8_t loop_vectorize_unroll; /* Chunks per vector iteration; 0 keeps the AOT default. */
   uint16_t loop_vectorize_max_values; /* Per-transform code-growth cap; 0 keeps the default. */

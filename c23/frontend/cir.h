@@ -284,6 +284,7 @@ typedef struct {
   bool vector_ssa; /* Opt-in V128 memory-home SSA (block_ssa.h). */
   uint16_t target_features; /* AIR_FEATURE_* from -march. */
   bool use_avx; /* -march selected an AVX-capable target. */
+  bool march_explicit; /* -march was given (generic included). */
   bool wasm_object; /* emit a relocatable Wasm object instead of a module */
   bool air_unroll; /* bounded known-trip loop unroll before AIR codegen */
   bool slp; /* select guarded SLP when the AIRcc SLP pass is linked */
