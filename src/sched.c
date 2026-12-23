@@ -3115,7 +3115,8 @@ static int schedule_window_apter64(const AirFunction *f,
           APTER_ADD_EDGE(loads[l].node, i, 0, 1);
       if (nstores < SCHED_APTER_MAX) stores[nstores++] = ma;
     } else if (mk == MEM_RMW) {
-      MemAccess ma = {i, 0, 0, 0};
+      MemAccess ma = {0};
+      ma.node = i;
       APTER_ADD_EDGE(last_trap, i, 1, 0);
       for (unsigned s = 0; s < nstores; s++) APTER_ADD_EDGE(stores[s].node, i, 1, 0);
       for (unsigned l = 0; l < nloads; l++) APTER_ADD_EDGE(loads[l].node, i, 0, 1);
@@ -3631,7 +3632,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
           ok = dag_add_edge(&d, loads[l].node, i, 0);
       if (nstores < SCHED_MEM_TRACK_MAX) stores[nstores++] = ma;
     } else if (mk == MEM_RMW) {
-      MemAccess ma = {i, 0, 0, 0};
+      MemAccess ma = {0};
+      ma.node = i;
       if (last_trap != SCHED_NONE) ok = dag_add_edge(&d, last_trap, i, 1);
       for (unsigned s = 0; s < nstores && ok; s++) ok = dag_add_edge(&d, stores[s].node, i, 1);
       for (unsigned l = 0; l < nloads && ok; l++) ok = dag_add_edge(&d, loads[l].node, i, 0);
