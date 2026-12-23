@@ -370,7 +370,10 @@ static Type *apply_vector128(Type *t,Tok at) {
     r->base=apply_vector128(t->base,at);
     if(t->kind==TY_ARRAY){
       r->align=r->base->align;
-      if(t->count>UINT_MAX/r->base->size)fe_error(at.loc,"vector array size overflow");
+      /* A nested zero-length array has a zero-size element type; the
+         division below must not use it as a divisor. */
+      if(r->base->size && t->count>UINT_MAX/r->base->size)
+        fe_error(at.loc,"vector array size overflow");
       r->size=(unsigned)(t->count*r->base->size);
     }
     return r;
