@@ -320,9 +320,11 @@ static int air_vec_match(const AirFunction *f, unsigned head, const uint64_t *pr
       return 0;
     step*=bulk;
   }
-  *loop=(AirVecLoop){head,body,pre,slot,width,
-                     bounded_by_mask || bound % step!=0,*limit,
-                     {off[0],off[1],off[2]},op};
+  *loop=(AirVecLoop){.head=head,.body=body,.preheader=pre,.index=slot,
+                     .width=width,
+                     .needs_tail=bounded_by_mask || bound % step!=0,
+                     .limit=*limit,
+                     .off={off[0],off[1],off[2]},.op=op};
   loop->arith = arith;
   loop->step = step;
   loop->frame_index = frame_iv;
