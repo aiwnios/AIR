@@ -686,7 +686,7 @@ int main(int argc, char **argv) {
           "       airc emit-bc [--guest-bytes N] INPUT OUTPUT\n"
           "       airc check-bc INPUT\n"
           "       airc run-bc [--fuel N] [--allow-host-jit] [--entry N] [--max-depth N] INPUT [ARG ...]\n"
-          "       airc vm-run <bundle.airbc|program.air> [--entry=<fn>] [--jit|--interpret] [--mem-mb=<N>] [--fuel=<N>] [ARG ...]\n"
+          "       airc vm-run <bundle.airbc|program.air> [--entry=<fn>] [--jit|--interpret] [--mem-mb=<N>] [--fuel=<N>] [ARG ...]\n",stderr);
     return 2;
   }
   unsigned t = 0;

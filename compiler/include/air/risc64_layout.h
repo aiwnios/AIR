@@ -1044,6 +1044,10 @@ static void risc_prologue(RiscLayout *l) {
 }
 
 static int risc_callee_saved(const RiscLayout *l, unsigned reg) {
+  if (!l->abi.explicit_profile) {
+    int rv = l->s ? l->s->rv : 0;
+    return rv ? reg == 9 || (reg >= 18 && reg <= 27) : reg >= 19 && reg <= 28;
+  }
   return reg < 64 && ((l->abi.saved_gpr_mask >> reg) & 1u);
 }
 

@@ -272,22 +272,22 @@ typedef struct {
 
 static void x64_abi_view_native(X64AbiView *v) {
   memset(v, 0, sizeof *v);
-  for (unsigned i = 0; i < sizeof x64_int_args / sizeof *x64_int_args; i++)
-    v->int_args[v->n_int_args++] = x64_int_args[i];
-  for (unsigned i = 0; i < (unsigned)x64_n_callee_gprs; i++)
-    v->callee_gprs[v->n_callee_gprs++] = x64_callee_gprs[i];
+  for (unsigned i = 0; i < (unsigned)x64_abi.n_arg_gprs; i++)
+    v->int_args[v->n_int_args++] = x64_abi.arg_gprs[i];
+  for (unsigned i = 0; i < (unsigned)x64_abi.n_saved_gprs; i++)
+    v->callee_gprs[v->n_callee_gprs++] = x64_abi.saved_gprs[i];
   v->n_ret_gprs = 1;
   v->ret_gprs[0] = 0;
   v->n_ret_xmms = 1;
   v->ret_xmms[0] = 0;
   v->stack_align = 16;
 #if AIR_X64_WIN64
-  v->n_fp_args = 4;
-  for (unsigned i = 0; i < (unsigned)x64_n_callee_xmms; i++)
-    v->callee_xmms[v->n_callee_xmms++] = x64_callee_xmms[i];
+  v->n_fp_args = (unsigned)x64_abi.n_arg_xmms;
+  for (unsigned i = 0; i < (unsigned)x64_abi.n_saved_xmms; i++)
+    v->callee_xmms[v->n_callee_xmms++] = x64_abi.saved_xmms[i];
   v->shadow_space = 32;
 #else
-  v->n_fp_args = 8;
+  v->n_fp_args = (unsigned)x64_abi.n_arg_xmms;
   v->ret_gprs[v->n_ret_gprs++] = 2; /* rdx */
   v->ret_xmms[v->n_ret_xmms++] = 1;
   v->red_zone = 128;
@@ -363,9 +363,15 @@ static void x64_abi_view_init(const AirFunction *f, X64AbiView *v) {
         x64_abi_view_from_profile(&resolved, v))
       mapped = 1;
   }
-  if (!mapped && air_abi_profile_depth() &&
-      x64_abi_view_from_profile(air_abi_current_profile(), v))
-    mapped = 1;
+  if (!mapped && air_abi_profile_depth()) {
+    const AirAbiProfile *ambient = air_abi_current_profile();
+    /* The C driver leaves the translation unit's -mabi preset on the stack.
+     * On the SysV backend an MS function body is emitted by the frontend, so
+     * the ambient MS preset must not re-shape AIR's incoming SysV placement. */
+    if (!(ambient->preset == AIR_ABI_MS && !AIR_X64_WIN64) &&
+        x64_abi_view_from_profile(ambient, v))
+      mapped = 1;
+  }
   if (!mapped) { x64_abi_view_native(v); return; }
   X64AbiView native;
   x64_abi_view_native(&native);
@@ -1160,7 +1166,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           avail_xmm_vars[n_xmm_vars++] = r;
       }
     }
-    }
+#endif
   }
 
   unsigned n_f64_vars = 0;
@@ -1728,6 +1734,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     if (a->saved_xmms & (1u << (unsigned)r))
       L->saved_xmm_list[L->n_saved_xmms++] = r;
   }
+#endif
 
   int off = L->saved_gpr_bytes;
   off += f->npins * 8;
@@ -1977,6 +1984,8 @@ static inline int x64_call_result_feeds_ext(const AirFunction *f,
   const AirCall *c = &f->calls[call->aux];
   if (c->ret_f64 || c->sysv_ret_abi) return 0;
   return 1;
+}
+
 /* Result register for slot i of the active ABI view. */
 static inline unsigned x64_ret_gpr(const X64Layout *L, unsigned i) {
   return i < L->abi.n_ret_gprs ? (unsigned)L->abi.ret_gprs[i] : 0u;
@@ -2347,6 +2356,15 @@ static inline int x64_sysv_varg_uses_rax(const AirFunction *f, const AirCall *c,
 static void x64_sysv_varg_rax(X64Stream *s, const AirFunction *f,
                              const AirAllocation *a, const X64Layout *l,
                              const AirCall *c, unsigned nxmm) {
+  int8_t argc_reg = AIR_ABI_REG_AH; /* native default */
+  const AirAbiProfile *ap = f->abi_profile;
+  if (!ap && air_abi_profile_depth()) ap = air_abi_current_profile();
+  if (ap) argc_reg = ap->argc_reg;
+  if (argc_reg != AIR_ABI_REG_AH) {
+    /* No %ah mirror requested: %al still carries the XMM count. */
+    x64_imm(s, 0, (uint64_t)nxmm);
+    return;
+  }
   if (c->has_vargc_val) {
     unsigned src = x64_read_gpr(s, f, a, l, c->vargc_val, 0);
     x64_mov(s, 0, src);
@@ -4202,6 +4220,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
               unsigned r = x64_read_gpr(s, f, a, L, vid, (unsigned)L->abi.int_args[j]);
               x64_mov(s, (unsigned)L->abi.int_args[j], r);
             }
+          }
         }
         /* SysV vararg metadata: %al = number of XMM arg regs. The native
            convention also mirrors the guest argc into %ah; a profile may
@@ -4250,10 +4269,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_imm(s, 0 /* rax */, (uint64_t)(nxmm_a & 0xff));
           }
         }
-        /* On the fallback path the allocator has already protected a
-         * dynamic count from the argument shuffle. Use RAX as scratch;
-         * L->tmp2 can be RDX when registers are pinned. */
-        if (need_rax_setup) x64_sysv_varg_rax(s, f, a, L, c, (unsigned)nxmm_a);
         if (is_tail) {
           x64_emit_epilogue_body(s, f, L);
           if (!c->is_short) {
