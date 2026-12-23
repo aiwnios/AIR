@@ -120,9 +120,7 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
   if (!out_str || !out_len || !f || !opts || !opts->fn_name || !llvm_valid_ident(opts->fn_name))
     return "invalid arguments";
   if (!f->nb || !f->nv) return "empty function";
-  if (f->is_vararg) return "variadic function";
-  if (f->npins) return "pinned registers";
-  if (f->has_setjmp) return "setjmp";
+  if (f->npins && f->nasms) return "pinned registers with inline asm";
   if (f->bc_fail_fn) return "bounds check";
   if (f->sysv_ret_abi || f->param_stack) return "aggregate ABI";
   if (f->argc > 64) return "too many parameters";
@@ -171,6 +169,12 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
       lb_printf(&buf, "  store float 0.0, ptr %%s%u, align 4\n", s);
     else
       lb_printf(&buf, "  store i64 0, ptr %%s%u, align 8\n", s);
+  }
+  /* Pinned-register local allocas (HolyC `reg` variables; promoted to SSA by LLVM). */
+  for (int p = 0; p < f->npins; ++p) {
+    lb_printf(&buf, "  %%pin%d = alloca i64, align 8\n"
+                    "  store i64 0, ptr %%pin%d, align 8\n",
+              p, p);
   }
   lb_printf(&buf, "  br label %%b0\n");
 
@@ -303,6 +307,38 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
         lb_printf(&buf, "  %%fp%u = getelementptr i8, ptr %%frame, i64 %lld\n"
                         "  %%v%u = ptrtoint ptr %%fp%u to i64\n",
                   i, (long long)off, i, i);
+        break;
+      }
+      case AIR_PIN_GET: {
+        int pin_idx = -1;
+        for (int p = 0; p < f->npins; ++p) {
+          if (f->pin_regs[p] == v->aux) { pin_idx = p; break; }
+        }
+        if (pin_idx < 0) { err = "pin_get out of range"; break; }
+        if (vt == AIR_F64) {
+          lb_printf(&buf, "  %%pg%u = load i64, ptr %%pin%d, align 8\n"
+                          "  %%v%u = bitcast i64 %%pg%u to double\n",
+                    i, pin_idx, i, i);
+        } else {
+          lb_printf(&buf, "  %%v%u = load i64, ptr %%pin%d, align 8\n", i, pin_idx);
+        }
+        break;
+      }
+      case AIR_PIN_SET: {
+        int pin_idx = -1;
+        for (int p = 0; p < f->npins; ++p) {
+          if (f->pin_regs[p] == v->aux) { pin_idx = p; break; }
+        }
+        if (pin_idx < 0) { err = "pin_set out of range"; break; }
+        unsigned ta = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_printf(&buf, "  store i64 %%ci%u, ptr %%pin%d, align 8\n", ta, pin_idx);
+        break;
+      }
+      case AIR_PIN_ADDR: {
+        int pin_idx = v->aux;
+        if (pin_idx < 0 || pin_idx >= f->npins) { err = "pin_addr out of range"; break; }
+        lb_printf(&buf, "  %%v%u = ptrtoint ptr %%pin%d to i64\n", i, pin_idx);
         break;
       }
       case AIR_DATA_ADDR:
@@ -554,6 +590,8 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
         char lp_name[32];
         if (f->v[v->a].op == AIR_FRAME_ADDR) {
           snprintf(lp_name, sizeof lp_name, "%%fp%u", v->a);
+        } else if (f->v[v->a].op == AIR_PIN_ADDR) {
+          snprintf(lp_name, sizeof lp_name, "%%pin%u", (unsigned)f->v[v->a].aux);
         } else {
           unsigned ta = ++tmp_seq;
           lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
@@ -602,6 +640,8 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
         char sp_name[32];
         if (f->v[v->a].op == AIR_FRAME_ADDR) {
           snprintf(sp_name, sizeof sp_name, "%%fp%u", v->a);
+        } else if (f->v[v->a].op == AIR_PIN_ADDR) {
+          snprintf(sp_name, sizeof sp_name, "%%pin%u", (unsigned)f->v[v->a].aux);
         } else {
           unsigned ta = ++tmp_seq;
           lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
@@ -1017,7 +1057,7 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
       case AIR_CALL: {
         if ((unsigned)v->aux >= f->ncalls) { err = "call index out of range"; break; }
         const AirCall *c = &f->calls[v->aux];
-        if (c->is_vararg || c->sysv_ret_abi || c->x64_ms_abi || c->x64_tls_gd) {
+        if (c->sysv_ret_abi || c->x64_ms_abi || c->x64_tls_gd) {
           err = "unsupported call ABI";
           break;
         }
@@ -1076,7 +1116,16 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
                     a->is_f64 ? "double" : "i64",
                     a->is_f64 ? "cf" : "ci", arg_tmps[j]);
         }
-        lb_printf(&buf, ")\n");
+        int is_ret_twice = 0;
+        if (f->has_setjmp) {
+          if (!c->is_short) {
+            is_ret_twice = 1;
+          } else if (strstr(callee_buf, "SetJmp") || strstr(callee_buf, "setjmp") ||
+                     strstr(callee_buf, "getcontext") || strstr(callee_buf, "SysTry")) {
+            is_ret_twice = 1;
+          }
+        }
+        lb_printf(&buf, ")%s\n", is_ret_twice ? " #1" : "");
         if (need_cast) {
           if (c->ret_f64)
             lb_printf(&buf, "  %%v%u = bitcast double %%cr%u to i64\n", i, i);
@@ -1129,7 +1178,7 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
       lb_printf(&buf, "  switch i64 %%ci%u, label %%b%u [\n", tc, sw->default_block);
       for (unsigned j = 0; j < sw->count; ++j) {
         const AirSwitchCase *sc = &f->switch_cases[sw->start + j];
-        if (sc->span > 16) { err = "large switch case span"; break; }
+        if (sc->span > 256) { err = "large switch case span"; break; }
         uint64_t n = sc->span ? sc->span : 1u;
         for (uint64_t d = 0; d < n; ++d) {
           lb_printf(&buf, "    i64 %llu, label %%b%u\n",
@@ -1189,7 +1238,8 @@ const char *air_llvm_intrinsics_str(void) {
          "declare i16 @llvm.cttz.i16(i16, i1)\n"
          "declare i64 @llvm.ctlz.i64(i64, i1)\n"
          "declare i32 @llvm.ctlz.i32(i32, i1)\n"
-         "declare void @llvm.trap()\n\n";
+         "declare void @llvm.trap()\n"
+         "attributes #1 = { returns_twice }\n\n";
 }
 
 void air_emit_llvm_intrinsics(FILE *out) {
