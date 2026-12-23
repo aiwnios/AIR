@@ -15,6 +15,7 @@
 #include "air/air.h"
 #include "air/x64_layout.h"
 #else
+#include "air/air.h"
 #include "air/block_ir.h"
 #endif
 

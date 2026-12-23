@@ -30,6 +30,22 @@ static unsigned test_emit(void *ctx, AirValue v) {
 
 typedef uint64_t (*BinFn)(uint64_t, uint64_t);
 
+/* The wire contract is portable; the native-execution half can only run the
+ * code generator of the host it executes on. */
+#if defined(__x86_64__)
+#define TEST_NATIVE_TARGET AIR_TARGET_X64_SYSV
+#elif defined(__aarch64__)
+#define TEST_NATIVE_TARGET AIR_TARGET_AARCH64
+#elif defined(__riscv) && __riscv_xlen == 64
+#define TEST_NATIVE_TARGET AIR_TARGET_RV64
+#else
+#define TEST_NATIVE_TARGET AIR_TARGET_X64_SYSV
+#define TEST_NATIVE_EXECUTION 0
+#endif
+#ifndef TEST_NATIVE_EXECUTION
+#define TEST_NATIVE_EXECUTION 1
+#endif
+
 static uint64_t run_shift_rotate(AirShiftRotateDesc desc, uint64_t a, uint64_t b) {
   AirFunction f = {0};
   f.vcap = 64;
@@ -55,18 +71,23 @@ static uint64_t run_shift_rotate(AirShiftRotateDesc desc, uint64_t a, uint64_t b
   AirMachineCode code = {0};
   AirRelocs rel = {0};
   AirCompileError err = {0};
-  int ok = air_compile_detailed(AIR_TARGET_X64_SYSV, &f, &code, &rel, &err);
+  int ok = air_compile_detailed(TEST_NATIVE_TARGET, &f, &code, &rel, &err);
   if (!ok || code.size == 0) {
     fprintf(stderr, "air_compile_detailed failed: %s\n", err.message ? err.message : "(null)");
     assert(ok && code.size > 0);
   }
 
+  uint64_t out = 0;
+#if TEST_NATIVE_EXECUTION
   void *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   assert(mem != MAP_FAILED);
   memcpy(mem, code.bytes, code.size);
-  uint64_t out = ((BinFn)mem)(a, b);
+  out = ((BinFn)mem)(a, b);
   munmap(mem, 4096);
+#else
+  (void)a; (void)b;
+#endif
   air_machine_code_dispose(&code);
   air_relocs_dispose(&rel);
   free(f.v);
