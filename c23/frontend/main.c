@@ -652,10 +652,12 @@ int main(int argc,char **argv) {
   cir_options.graph_labels=graph_labels;
   cir_options.graph_regalloc=graph_regalloc<0 ? opt_tier==3 : graph_regalloc!=0;
   cir_options.air_cfg_cleanup=air_cfg_cleanup<0 ? opt_tier>=2 : air_cfg_cleanup!=0;
-  /* Explicit opt-in; the default path stays byte-identical. */
   if((cir_options.dom_gvn||cir_options.simple_pre)&&opt_tier<2)
     fe_error((SrcLoc){0},"--air-dom-gvn and --air-simple-pre require -O2 or -O3");
-  cir_options.global_regalloc=global_regalloc>0;
+  /* O3 enables the global allocator by default; an explicit flag wins.
+     O2 and below keep the classic allocator, so their output is unchanged. */
+  cir_options.global_regalloc=global_regalloc>0 ||
+    (global_regalloc==0 && opt_tier>=3);
   if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
   /* Tier 1/2 and AOT get the bounded allocator extras by default; an
      explicit air-remat or air-cfg-thread flag wins. */
