@@ -802,6 +802,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_asm_amp_output COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-amp-output/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_asm_immediate_matrix COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-immediate-matrix/run.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_tls COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/tls/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")

@@ -248,6 +248,10 @@ static uint64_t immediate_bits(const AirCAsmOperand *o){
 static bool immediate_fits(const AirCAsmOperand *o,char code){
   if(!o->integer_const||!o->bits||o->bits>64)return false;
   uint64_t v=immediate_bits(o);int64_t sv=(int64_t)v;
+  /* GCC evaluates e/Z on the constant's own mode, sign-extended to the
+     host word regardless of the C type's signedness. */
+  uint64_t raw=o->bits<64?o->imm&((UINT64_C(1)<<o->bits)-1):o->imm;
+  int64_t msv=(int64_t)(raw<<(64-o->bits))>>(64-o->bits);
   switch(code){
     case 'I':return v<=31;
     case 'J':return v<=63;
@@ -255,8 +259,8 @@ static bool immediate_fits(const AirCAsmOperand *o,char code){
     case 'L':return v==0xff||v==0xffff;
     case 'M':return v<=3;
     case 'N':return v<=255;
-    case 'e':return sv>=INT32_MIN&&sv<=INT32_MAX;
-    case 'Z':return v<=UINT32_MAX;
+    case 'e':return msv>=INT32_MIN&&msv<=INT32_MAX;
+    case 'Z':return msv>=0&&(uint64_t)msv<=UINT32_MAX;
     default:return true; /* unrestricted integer i/n/g alternatives */
   }
 }
