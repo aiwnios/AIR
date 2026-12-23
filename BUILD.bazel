@@ -90,6 +90,7 @@ AIR_WASM_SRCS = [
 # Excludes standalone VM, bytecode, interpreter, posit, CIR, and E2K sources.
 AIR_CODEGEN_SRCS = AIR_WASM_SRCS + [
     "src/jvm.c",
+    "src/llvm_emit.c",
     "src/risc.c",
     "src/s390x.c",
     "src/tier.c",
