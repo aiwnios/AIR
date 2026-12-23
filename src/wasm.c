@@ -1463,6 +1463,8 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   const int body_only=bundle || direct;
   const int standard_calls=!aux && !body_only && f->ncalls && poll && poll->call_signature;
   if (!air_nonvolatile_target(f,error)) return 0;
+  if (f->argc && !f->param_f64)
+    return air_compile_fail(error,"missing wasm argument types",0);
   ResolvedWasmProfile prof=resolve_wasm_profile(poll);
   if (((!poll || standard_calls) && f->is_vararg) ||
       (!aux && f->ncalls && !direct && !(poll && poll->call_signature)) ||
@@ -2149,7 +2151,7 @@ int air_compile_wasm(int memory64,int aux,AirFunction *f,AirMachineCode *out,
 int air_compile_wasm_jit_runtime(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
                                  AirCompileError *error,const AirWasmJitOptions *poll) {
   if (!f || !out || out->bytes || out->size || (relocs && (relocs->items || relocs->count)) ||
-      (!f->skip_verify && !air_valid(f)))
+      (f->argc && !f->param_f64) || (!f->skip_verify && !air_valid(f)))
     return air_compile_fail(error,"invalid Wasm JIT compile inputs",0);
   if (!poll) return air_compile_fail(error,"missing Wasm JIT options",0);
   return compile_wasm(1,1,f,out,relocs,error,poll,0,NULL);
@@ -2159,7 +2161,7 @@ int air_compile_wasm_module(AirFunction *f, int memory64, AirMachineCode *out,
                            AirRelocs *relocs, AirCompileError *error,
                            const AirWasmJitOptions *options) {
   if (!f || !out || out->bytes || out->size || (relocs && (relocs->items || relocs->count)) ||
-      (!f->skip_verify && !air_valid(f)))
+      (f->argc && !f->param_f64) || (!f->skip_verify && !air_valid(f)))
     return air_compile_fail(error,"invalid Wasm module compile inputs",0);
   return compile_wasm(memory64,0,f,out,relocs,error,options,0,NULL);
 }
@@ -2177,7 +2179,7 @@ int air_compile_wasm_bundle_body_ex(AirFunction *f,AirMachineCode *out,
                                     const AirWasmRuntimeProfile *profile,
                                     uint64_t guest_base) {
   if (!f || !out || out->bytes || out->size || (relocs && (relocs->items || relocs->count)) ||
-      (!f->skip_verify && !air_valid(f)))
+      (f->argc && !f->param_f64) || (!f->skip_verify && !air_valid(f)))
     return air_compile_fail(error,"invalid Wasm bundle body inputs",0);
   const AirWasmJitOptions opt={.guest_base=guest_base,.profile=profile,
     .plain_indirect_calls=profile?profile->plain_calls:0,

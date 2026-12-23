@@ -318,6 +318,8 @@ static inline int air_native_mem_mode_valid(const AirFunction *f, unsigned i) {
 static int air_valid(const AirFunction *f) {
   if (!f->nb || f->nb > AIR_MAX_BLOCKS || f->nv > AIR_MAX_VALUES)
     return 0;
+  if (f->argc && !f->param_f64)
+    return 0;
   /* Stack-area offsets are signed displacements. Reject impossible input
      bounds before adding the frame bytes or rounding individual objects. */
   if(!air_sysv_ret_valid(f->sysv_ret_abi,f->ret_f64))return 0;
