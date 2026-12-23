@@ -742,9 +742,33 @@ static void air_cv_emit_guard(AirFunction *w, const AirFunction *f,
   /* The scalar header's predicate, not the AIR storage type, determines
    * signedness. The vector trip count must fit both that domain and a
    * non-wrapping byte extent. For width 1 the extent alone is not enough. */
-  const int cc = f->v[f->block[p->head].result].aux;
+  unsigned cond = f->block[p->head].result;
+  for (unsigned pass = 0; pass < 4; ++pass) {
+    const AirValue *v = &f->v[cond];
+    if (v->op == AIR_ZERO) { cond = v->a; continue; }
+    if (v->op == AIR_ICMP && (v->aux == AIR_CC_EQ || v->aux == AIR_CC_NE)) {
+      unsigned other;
+      const AirValue *z = air_vec_immediate_operand(f, v, &other);
+      uint64_t zv;
+      if (!z || !air_cv_const(f, (unsigned)(z - f->v), &zv) || zv != 0) break;
+      cond = other;
+      continue;
+    }
+    break;
+  }
+  const int cc = f->v[cond].op == AIR_ICMP ? f->v[cond].aux : -1;
+  const int signed_cc = cc == AIR_CC_SLT || cc == AIR_CC_SLE ||
+                        cc == AIR_CC_SGT || cc == AIR_CC_SGE;
+  /* A negative signed limit is a huge unsigned bit pattern. Reject it
+   * explicitly: the unsigned range checks below can admit values such as
+   * INT64_MIN, and the byte-extent overflow test alone does not prove the
+   * loop body may run at all (the scalar header is false immediately). */
+  if (signed_cc)
+    CV_OR_FAIL(air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+        .a = n, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
+        .aux = AIR_CC_SLT}));
   uint64_t max_count = UINT64_MAX / p->width;
-  if ((cc == AIR_CC_SLT || cc == AIR_CC_SGE) && max_count > INT64_MAX)
+  if (signed_cc && max_count > INT64_MAX)
     max_count = INT64_MAX;
   unsigned min = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
       .imm = (uint64_t)p->step * AIR_CV_MIN_CHUNKS});

@@ -85,6 +85,46 @@ static void build_fill(Fx *x, unsigned w, int value_is_arg, uint64_t imm) {
 }
 
 /* map: dst op= src (dst_same) or dst = src OP other (or src OP imm). */
+/* In-place signed map: dst and lhs are the same root, so the overlap guard
+ * has nothing to reject and only the signed-limit check protects the body. */
+static void build_signed_wrapped_map(Fx *x, unsigned w) {
+  begin(x,1);
+  SET(x,0,IMM(x,0));
+  seal(x,AIR_NEXT,0,0);
+  unsigned i=GET(x,0), n=ARG(x,3);
+  unsigned rel=CMP(x,AIR_CC_SLT,i,n), z=IMM(x,0);
+  unsigned j=E(x,AIR_ICMP,AIR_BOOL,rel,z,0,AIR_CC_NE,0);
+  seal(x,AIR_JNZ,j,3);
+  seal(x,AIR_RET,GET(x,0),0);
+  i=GET(x,0);
+  unsigned off=OFF(x,i,w), addr=ADDR(x,ARG(x,0),off);
+  unsigned v1=LD(x,addr,w,0), v2=LD(x,addr,w,0), add=BIN(x,AIR_ADD,v1,v2);
+  ST(x,addr,add,w);
+  SET(x,0,BIN(x,AIR_ADD,i,IMM(x,1)));
+  seal(x,AIR_JMP,0,1);
+  assert(air_valid(&x->f));
+}
+
+/* Signed count header wrapped in the zero test the C frontend emits. The
+ * guard must look through the wrapper to know the limit is signed. */
+static void build_signed_wrapped_fill(Fx *x, unsigned w, int width32) {
+  begin(x,1);
+  SET(x,0,IMM(x,0));
+  seal(x,AIR_NEXT,0,0);
+  unsigned i=GET(x,0), n=ARG(x,3);
+  if (width32) n=E(x,AIR_SEXT,AIR_U64,n,0,0,4,0);
+  unsigned rel=CMP(x,AIR_CC_SLT,i,n), z=IMM(x,0);
+  unsigned j=E(x,AIR_ICMP,AIR_BOOL,rel,z,0,AIR_CC_NE,0);
+  seal(x,AIR_JNZ,j,3);
+  seal(x,AIR_RET,GET(x,0),0);
+  i=GET(x,0);
+  unsigned off=OFF(x,i,w), addr=ADDR(x,ARG(x,0),off);
+  ST(x,addr,IMM(x,42),w);
+  SET(x,0,BIN(x,AIR_ADD,i,IMM(x,1)));
+  seal(x,AIR_JMP,0,1);
+  assert(air_valid(&x->f));
+}
+
 static void build_map(Fx *x, unsigned w, AirOp op, int dst_same, int rhs_imm) {
   begin(x,1);
   entry_blocks(x,0);
@@ -306,6 +346,14 @@ static void ordinary_signed_bounds(void) {
     }
     assert(!munmap(entry,code.size));
     air_machine_code_dispose(&code);
+    /* Negative signed limits must not enter the vector body: the scalar
+       header is false immediately, so any vector read or write is out of
+       range. Compare the vector and scalar executions at the boundaries. */
+    if (!invert) {
+      const int64_t limits[] = {-1,-2,-128,INT64_MIN,0,1,5,15,16,17,128,135};
+      for (unsigned j=0;j<sizeof limits/sizeof *limits;j++)
+        differential(&x,1,(uint64_t)limits[j],0,0,0,0,1);
+    }
 #endif
   }
 }
@@ -477,6 +525,20 @@ int main(void) {
     air_machine_code_dispose(&code);
   }
 #if defined(__linux__) && defined(__x86_64__)
+  {
+    Fx xs; begin(&xs,1);
+    build_signed_wrapped_fill(&xs,1,0);
+    const int64_t limits[]={INT64_MIN,INT64_MIN+4096,-1,-2,-128,0,1,15,16,17,64,135};
+    for (unsigned j=0;j<sizeof limits/sizeof *limits;j++)
+      differential(&xs,1,(uint64_t)limits[j],0,0,0,0,1);
+  }
+  {
+    Fx xs; begin(&xs,1);
+    build_signed_wrapped_map(&xs,1);
+    const int64_t limits[]={INT64_MIN,INT64_MIN+4096,-1,-2,-128,0,1,15,16,17,64,135};
+    for (unsigned j=0;j<sizeof limits/sizeof *limits;j++)
+      differential(&xs,1,(uint64_t)limits[j],0,0,0,0,1);
+  }
   for (unsigned w=1;w<=4;w*=2) {
     for (int any=0;any<2;any++)
       for (int ne=0;ne<2;ne++) {
