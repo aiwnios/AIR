@@ -171,4 +171,53 @@ static void mixed_dispatch_regions(void) {
   for(unsigned i=0;i<257;i++) {uint64_t x=i*UINT64_C(0x9e3779b97f4a7c15);assert(fn(x)==x+N*(N+1)/2);}
   assert(!munmap(mem,m.size));air_machine_code_dispose(&m);air_text_free(p);
 }
-int main(void){small_copy();mixed_dispatch_regions();scalar_extensions();join_move(0);join_move(1);holes(0);holes(1);split();puts("CFG disjoint-arm sharing and live-slot collision control passed");}
+/* More simultaneously live integer values than there are registers. A later,
+ * shorter-lived value can only be placed by evicting a longer-lived piece to
+ * memory; all the evicted value's reads then come from its spill home. Run
+ * the result so a wrong home is a value mismatch, not just an allocation
+ * shape. */
+static void pressure_eviction(void) {
+  enum { NLONG = 16 };
+  char src[4096]; size_t pos = 0;
+#define APP(...) do {int n=snprintf(src+pos,sizeof src-pos,__VA_ARGS__); \
+    assert(n>=0 && (size_t)n<sizeof src-pos);pos+=(size_t)n;}while(0)
+  APP("air 3\nfn f u64 u64\nblock 0\n0 = arg u64 0 0 0 0 0\n");
+  unsigned id = 1, longv[NLONG];
+  for (unsigned k = 0; k < NLONG; k++, id += 2) {
+    APP("%u = imm u64 0 0 0 0 %u\n", id, k + 1);
+    APP("%u = add u64 0 %u 0 0 0\n", id + 1, id);
+    longv[k] = id + 1;
+  }
+  unsigned shortv = id++;
+  APP("%u = mul u64 %u %u 0 0 0\n", shortv, longv[0], longv[1]);
+  unsigned acc = shortv;
+  for (unsigned k = 0; k < NLONG; k++) {
+    APP("%u = add u64 %u %u 0 0 0\n", id, acc, longv[k]);
+    acc = id++;
+  }
+  APP("ret %u\n", acc);
+#undef APP
+  AirTextProgram *p=air_text_parse(src,pos,NULL);assert(p);
+  AirFunction *f=air_text_function(p);f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
+  AirAllocation a={0};X64Layout l={0};
+  assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l)&&a.seg_off);
+  unsigned spilled=0;
+  for(unsigned v=0;v<f->nv;v++) if(a.spill[v]>=0) spilled++;
+  assert(spilled); /* pressure genuinely forced memory homes */
+  free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
+  free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
+  p=air_text_parse(src,pos,NULL);assert(p);f=air_text_function(p);
+  f->x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
+  AirMachineCode m={0};assert(air_compile(AIR_TARGET_X64_SYSV,f,&m));
+  void *mem=mmap(NULL,m.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(mem!=MAP_FAILED);memcpy(mem,m.bytes,m.size);assert(!mprotect(mem,m.size,PROT_READ|PROT_EXEC));
+  uint64_t(*fn)(uint64_t)=mem;
+  for(unsigned x=0;x<512;x++) {
+    uint64_t expect=(uint64_t)(x+1)*(x+2)+(uint64_t)NLONG*x+NLONG*(NLONG+1)/2;
+    assert(fn(x)==expect);
+  }
+  printf("%u longs, eviction forced %u spilled values, 512 native cases, %zu bytes\n",
+         NLONG, spilled, m.size);
+  assert(!munmap(mem,m.size));air_machine_code_dispose(&m);air_text_free(p);
+}
+int main(void){small_copy();mixed_dispatch_regions();scalar_extensions();join_move(0);join_move(1);holes(0);holes(1);split();pressure_eviction();puts("CFG disjoint-arm sharing and live-slot collision control passed");}
