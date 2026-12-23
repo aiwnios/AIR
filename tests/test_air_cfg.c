@@ -95,7 +95,9 @@ static void check_nested_loops(void) {
   assert(cfg.members[2] == (BIT(2) | BIT(3) | BIT(4)));
   assert(!cfg.members[3] && !cfg.members[7]);
   assert(cfg.entry_pred[1] == 0 && cfg.entry_pred[2] == 1);
-  assert(cfg.dedicated_preheaders == BIT(1)); /* Inner entry is conditional. */
+  /* Outer entry is unconditional; the inner entry is a guard whose one
+     arm enters the header, which is still a dedicated outside edge. */
+  assert(cfg.dedicated_preheaders == (BIT(1) | BIT(2)));
   const uint8_t dom[] = {0, 0, 1, 2, 3, 2, 5, 1};
   assert(!memcmp(cfg.idom, dom, sizeof dom));
 }

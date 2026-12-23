@@ -586,8 +586,8 @@ def main():
             expected = "".join(f"case AIR_{op}: return {prefix}{result};\n"
                                for op, result in cases.items()).encode()
             if section == b"AIR_INTEGER_RHS_ALL_BITS_CASES":
-                expected += (b"case AIR_XOR: return mask == UINT64_MAX ? AIR_RHS_NOT_LHS : AIR_RHS_NO_RULE;\n"
-                             b"case AIR_MUL: return mask == UINT64_MAX ? AIR_RHS_NEG_LHS : AIR_RHS_NO_RULE;\n")
+                expected += (b"case AIR_XOR: return AIR_RHS_NOT_LHS;\n"
+                             b"case AIR_MUL: return AIR_RHS_NEG_LHS;\n")
             check(chunk == expected, f"dispatch order or semantics changed: {section}")
         check(scalar.count(b"if (shift < width) { air_rule_hit(AIR_RULE_STAT_scale_by_bit); return shift; }") == 1 and
               b"rhs > 1 && (rhs & (rhs - 1)) == 0" in scalar,
@@ -1034,8 +1034,7 @@ def main():
             variant.write_text(src[:start] + src[stop:])
             good(run, variant, b)
             line = (f"case AIR_{opcode}: air_rule_hit(AIR_RULE_STAT_{name}); "
-                    f"return mask == UINT64_MAX ? "
-                    f"AIR_RHS_{result}_LHS : AIR_RHS_NO_RULE;\n").encode()
+                    f"return AIR_RHS_{result}_LHS;\n").encode()
             check(scalar.count(line) == 1 and (b / outputs[0]).read_bytes() == scalar.replace(line, b""),
                   f"removing {name} changed another generated rule")
             check((b / outputs[5]).read_bytes() == reference[outputs[5]].replace(

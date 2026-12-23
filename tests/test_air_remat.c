@@ -99,22 +99,29 @@ static void execute_differential(void) {
   unsigned slots[2] = {0, 0};
   unsigned sizes[2] = {0, 0};
   for (unsigned mode = 0; mode < 2; mode++) {
+    /* Keep the computed jump: a SELECT of two labels is not an AIR_LADDR,
+     * so the direct-edge canonicalizer leaves it opaque while both label
+     * constants stay live across the call. */
     AirValue v[] = {
       {.op=AIR_LADDR, .type=AIR_U64, .aux=2},          /* 0: crosses the call */
-      {.op=AIR_ARG, .type=AIR_I64, .imm=0},            /* 1: callback */
-      {.op=AIR_CALL, .type=AIR_I64, .a=1, .aux=0},     /* 2 */
-      {.op=AIR_IMM, .type=AIR_I64, .imm=7},            /* 3 */
-      {.op=AIR_IMM, .type=AIR_I64, .imm=42},           /* 4 */
+      {.op=AIR_LADDR, .type=AIR_U64, .aux=2},          /* 1: crosses the call */
+      {.op=AIR_ARG, .type=AIR_I64, .imm=0},            /* 2: callback/cond */
+      {.op=AIR_CALL, .type=AIR_I64, .a=2, .aux=0},     /* 3 */
+      {.op=AIR_IMM, .type=AIR_I64, .imm=7},            /* 4 */
+      {.op=AIR_IMM, .type=AIR_I64, .imm=42},           /* 5 */
+      {.op=AIR_SELECT, .type=AIR_U64, .a=2, .b=0, .c=1}, /* 6 */
+      {.op=AIR_IMM, .type=AIR_I64, .imm=7},            /* 7 */
+      {.op=AIR_IMM, .type=AIR_I64, .imm=42},           /* 8 */
     };
     AirBlock b[] = {
-      {.start=0, .end=3, .exit=AIR_JMPI, .result=0},
-      {.start=3, .end=4, .exit=AIR_RET, .result=3},
-      {.start=4, .end=5, .exit=AIR_RET, .result=4},
+      {.start=0, .end=7, .exit=AIR_JMPI, .result=6},
+      {.start=7, .end=8, .exit=AIR_RET, .result=7},
+      {.start=8, .end=9, .exit=AIR_RET, .result=8},
     };
     uint8_t abi[] = {0};
     AirCall calls[] = {{.nargs=0}};
     AirFunction f = {
-      .v=v, .nv=5, .block=b, .nb=3, .argc=1, .param_f64=abi,
+      .v=v, .nv=9, .block=b, .nb=3, .argc=1, .param_f64=abi,
       .calls=calls, .ncalls=1,
       .x64_opt_flags = mode ? AIR_X64_OPT_REMAT : 0,
     };
