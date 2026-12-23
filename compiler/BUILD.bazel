@@ -341,6 +341,13 @@ cc_test(
 )
 
 cc_test(
+    name = "air_tier_abi_test",
+    size = "small",
+    srcs = ["tests/test_air_tier_abi.c"],
+    deps = [":air"],
+)
+
+cc_test(
     name = "air_tier_prepare_test",
     size = "small",
     srcs = ["tests/test_air_tier_prepare.c", "src/tier_prepare.h"],

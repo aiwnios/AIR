@@ -48,6 +48,23 @@ AOT:
 - `aiwnios -b` is external: it selects the same heavy bucket by setting
   `AirFunction.heavy_opt` and supplying its own SLP/jump-thread/remat hooks.
 
+### Record ABI
+
+`AirTierHost` and `AirTierConfig` are growable public records. Each carries an
+`AirTierAbi` descriptor (`size`, `version`) at a frozen offset
+(`AIR_TIER_HOST_ABI_OFFSET`, `AIR_TIER_CONFIG_ABI_OFFSET`); new fields are
+appended after the descriptor, never inserted before it.
+`air_tier_host_init()` / `air_tier_config_init()` zero a record and stamp the
+current size and `AIR_TIER_ABI_VERSION`, and the `air_tier_*_set_*` accessors
+set fields without naming the layout.
+`air_tier_compile_ex()` takes the caller's `sizeof` for both records and reads
+only whole fields covered by those sizes and by the descriptor: a caller built
+against another AIR revision gets today's defaults for fields it does not have
+instead of a layout mismatch. `air_tier_compile()` keeps the original
+entry-point behavior for callers that pass no sizes. Bump
+`AIR_TIER_ABI_VERSION` when an existing field changes meaning or type;
+appending fields keeps the version.
+
 ## 3. What each client selects
 
 | Client | Default | Heavy / Tier 3 |
