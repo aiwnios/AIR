@@ -415,7 +415,12 @@ int main(int argc,char **argv) {
     else if (pref(a,"--embed-dir=") || pref(a,"--embed-directory="))
       fe_strpush(&o.embed_dirs,strchr(a,'=')+1);
     else if (!strcmp(a,"-w")) o.quiet=true;
-    else if (!strcmp(a,"-Wno-pedantic")) o.warn_pedantic=false;
+    else if (!strcmp(a,"-Wno-pedantic")) {
+      /* -pedantic-errors is the error form of the same group, so the
+         negative switch must clear both (last switch wins). */
+      o.warn_pedantic=false;
+      o.pedantic_errors=false;
+    }
     else if (!strcmp(a,"-Wc11-c23-compat") || !strcmp(a,"-Wc11-c2x-compat")) o.warn_c11_c23=1;
     else if (!strcmp(a,"-Wno-c11-c23-compat") || !strcmp(a,"-Wno-c11-c2x-compat")) o.warn_c11_c23=-1;
     else if (!strcmp(a,"-Wc23-c2y-compat")||!strcmp(a,"-Wpre-c2y-compat")) o.warn_c23_c2y=1;

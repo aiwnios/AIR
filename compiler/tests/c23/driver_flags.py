@@ -175,6 +175,17 @@ def test_flto_allowed_without_codegen():
         aircc(["-flto", "-fno-lto", "-c", "t.c", "-o", "x.o"], d)
 
 
+def test_wno_pedantic_clears_pedantic_errors():
+    """-Wno-pedantic must undo an earlier -pedantic-errors."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "p.c").write_text("int f(void){return ({ int x=1; x; });}\n")
+        aircc(["-std=c23", "-pedantic-errors", "-Wno-pedantic", "-c", "p.c", "-o", "p.o"], d)
+        assert aircc(["-std=c23", "-Wno-pedantic", "-pedantic-errors",
+                      "-c", "p.c", "-o", "p.o"], d, check=False).returncode
+        aircc(["-std=c23", "-pedantic", "-c", "p.c", "-o", "p.o"], d)
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
