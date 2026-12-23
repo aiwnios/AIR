@@ -10,20 +10,32 @@ int air_crypto_aesni_available(void) { return 1; }
 int air_crypto_sse42_available(void) { return 1; }
 int air_crypto_shani_available(void) { return 0; } /* scalar fallback */
 
+#define AIR_AES128_EXPAND(r, rcon)                                     \
+  do {                                                                 \
+    __m128i t = _mm_aeskeygenassist_si128(k[(r) - 1], (rcon));         \
+    t = _mm_shuffle_epi32(t, 0xff);                                    \
+    __m128i x = _mm_slli_si128(k[(r) - 1], 4);                         \
+    __m128i y = _mm_xor_si128(k[(r) - 1], x);                          \
+    x = _mm_slli_si128(x, 4); y = _mm_xor_si128(y, x);                 \
+    x = _mm_slli_si128(x, 4); y = _mm_xor_si128(y, x);                 \
+    k[(r)] = _mm_xor_si128(y, t);                                      \
+  } while (0)
+
 __attribute__((target("aes,sse2")))
 void air_aesni_aes128_encrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]) {
-  static const uint8_t rcon[10] = {1,2,4,8,16,32,64,128,27,54};
   __m128i k[11];
   k[0] = _mm_loadu_si128((const __m128i *)key);
-  for (unsigned r = 1; r <= 10; ++r) {
-    __m128i t = _mm_aeskeygenassist_si128(k[r-1], rcon[r-1]);
-    t = _mm_shuffle_epi32(t, 0xff);
-    __m128i x = _mm_slli_si128(k[r-1], 4);
-    __m128i y = _mm_xor_si128(k[r-1], x);
-    x = _mm_slli_si128(x, 4); y = _mm_xor_si128(y, x);
-    x = _mm_slli_si128(x, 4); y = _mm_xor_si128(y, x);
-    k[r] = _mm_xor_si128(y, t);
-  }
+  AIR_AES128_EXPAND(1, 0x01);
+  AIR_AES128_EXPAND(2, 0x02);
+  AIR_AES128_EXPAND(3, 0x04);
+  AIR_AES128_EXPAND(4, 0x08);
+  AIR_AES128_EXPAND(5, 0x10);
+  AIR_AES128_EXPAND(6, 0x20);
+  AIR_AES128_EXPAND(7, 0x40);
+  AIR_AES128_EXPAND(8, 0x80);
+  AIR_AES128_EXPAND(9, 0x1b);
+  AIR_AES128_EXPAND(10, 0x36);
+#undef AIR_AES128_EXPAND
   __m128i m = _mm_xor_si128(_mm_loadu_si128((const __m128i *)in), k[0]);
   for (unsigned r = 1; r < 10; ++r) m = _mm_aesenc_si128(m, k[r]);
   m = _mm_aesenclast_si128(m, k[10]);
