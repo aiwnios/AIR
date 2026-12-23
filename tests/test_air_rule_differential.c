@@ -157,7 +157,7 @@ FAM_MINMAX_PAIR, FAM_SELECT_NEG_ZERO, FAM_MINMAX_ABSORB, FAM_MINMAX_BOUND, FAM_M
   FAM_MIXED_EXT, FAM_SHR_CMP, FAM_CHAIN_CMP, FAM_MASK_OR_CMP,
   FAM_OR_MASK_CMP, FAM_SHL_MASK_CMP, FAM_SHR_MASK_CMP, FAM_SHR_SHL,
   FAM_SHL_SHR, FAM_MASK_SHIFT_CHAIN, FAM_ADD_CMP, FAM_SUB_CMP, FAM_CANCEL,
-  FAM_COMPLEMENT
+  FAM_COMPLEMENT, FAM_LATTICE
 };
 
 static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
@@ -779,6 +779,37 @@ static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
     o->args[1] = draw(in);
     break;
   }
+  case FAM_LATTICE: { /* two lattice views of one operand pair */
+    unsigned shape = (unsigned)(p & 0xff);
+    int flip = !!(p & 0x100);
+    int near = !!(p & 0x200);
+    begin(o, 3);
+    if (shape == 0) { /* (x & y) + (x | y) */
+      unsigned cj = val(o, AIR_AND, ty, 0, 1, 0, 0);
+      unsigned dj = val(o, AIR_OR, ty, near ? 2 : 0, 1, 0, 0);
+      val(o, AIR_ADD, ty, flip ? dj : cj, flip ? cj : dj, 0, 0);
+    } else if (shape == 1) { /* (x | y) - (x & y) */
+      unsigned dj = val(o, AIR_OR, ty, 0, 1, 0, 0);
+      unsigned cj = val(o, AIR_AND, ty, near ? 2 : 0, 1, 0, 0);
+      val(o, AIR_SUB, ty, dj, cj, 0, 0);
+    } else if (shape == 2) { /* (x & y) + (x ^ y) */
+      unsigned cj = val(o, AIR_AND, ty, 0, 1, 0, 0);
+      unsigned xv = val(o, AIR_XOR, ty, near ? 2 : 0, 1, 0, 0);
+      val(o, AIR_ADD, ty, flip ? xv : cj, flip ? cj : xv, 0, 0);
+    } else if (shape == 3) { /* (x | y) - (x ^ y) */
+      unsigned dj = val(o, AIR_OR, ty, 0, 1, 0, 0);
+      unsigned xv = val(o, AIR_XOR, ty, near ? 2 : 0, 1, 0, 0);
+      val(o, AIR_SUB, ty, dj, xv, 0, 0);
+    } else { /* ~x ^ ~y; the near miss pairs a complement with a negation */
+      unsigned n1 = val(o, AIR_BNOT, ty, 0, 0, 0, 0);
+      unsigned n2 = near ? val(o, AIR_NEG, ty, 2, 0, 0, 0)
+                         : val(o, AIR_BNOT, ty, 1, 0, 0, 0);
+      val(o, AIR_XOR, ty, n1, n2, 0, 0);
+    }
+    end(o);
+    for (unsigned i = 0; i < 3; i++) o->args[i] = draw(in);
+    break;
+  }
   case FAM_COMPLEMENT: { /* complement arithmetic, with XOR spelling */
     unsigned shape = (unsigned)(p & 0xff);
     int flip = !!(p & 0x100);
@@ -944,6 +975,18 @@ static const ExprRule EXPR_RULES[] = {
   {"complement_plus_one", FAM_COMPLEMENT, 1},
   {"complement_plus_one", FAM_COMPLEMENT, 0x101},
   {"complement_plus_one", FAM_COMPLEMENT, 0x201, 0, 1},
+  {"add_and_or", FAM_LATTICE, 0},
+  {"add_and_or", FAM_LATTICE, 0x100},
+  {"add_and_or", FAM_LATTICE, 0x200, 0, 1},
+  {"sub_or_and", FAM_LATTICE, 1},
+  {"sub_or_and", FAM_LATTICE, 0x201, 0, 1},
+  {"add_and_xor", FAM_LATTICE, 2},
+  {"add_and_xor", FAM_LATTICE, 0x102},
+  {"add_and_xor", FAM_LATTICE, 0x202, 0, 1},
+  {"sub_or_xor", FAM_LATTICE, 3},
+  {"sub_or_xor", FAM_LATTICE, 0x203, 0, 1},
+  {"xor_double_complement", FAM_LATTICE, 4},
+  {"xor_double_complement", FAM_LATTICE, 0x204, 0, 1},
   {"narrow_compare_extensions", FAM_ICMP_EXT,
    AIR_ZEXT | (AIR_CC_EQ << 8) | (1u << 16)},
   {"narrow_compare_extensions", FAM_ICMP_EXT,

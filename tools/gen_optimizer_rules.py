@@ -217,6 +217,16 @@ PROOFS = {
         "expr", ("int_type", "value", "immediate")),
     "negation_predecessor": ProofSignature(
         "expr", ("int_type", "value", "immediate")),
+    "and_or_operands": ProofSignature(
+        "expr", ("int_type", "value", "value"), ("value", "value")),
+    "or_and_operands": ProofSignature(
+        "expr", ("int_type", "value", "value"), ("value", "value")),
+    "and_xor_operands": ProofSignature(
+        "expr", ("int_type", "value", "value"), ("value", "value")),
+    "or_xor_operands": ProofSignature(
+        "expr", ("int_type", "value", "value"), ("value", "value")),
+    "double_complement_operands": ProofSignature(
+        "expr", ("int_type", "value", "value")),
     "minmax_select_pair": ProofSignature(
         "expr", ("int_type", "value", "value"), ("value", "value")),
     "select_neg_zero": ProofSignature(
@@ -396,7 +406,7 @@ EXPR_MATCH_CONSTRUCTORS = tuple(FIXED_EXPR) + (
     "one_hot_literal_compare", "logical_shift_mask_compare", "masked_zero_compare",
     "zero32_mask_compare", "xor_literal_compare", "compare_nar",
     "bit_select", "double_neg", "double_not", "demorgan_and", "demorgan_or",
-    "nested_zext", "nested_sext", "nested_shl", "nested_shr", "nested_sar", "zext_and_pair", "zext_or_pair", "zext_xor_pair", "sext_and_pair", "sext_or_pair", "sext_xor_pair", "udiv_pow2", "umod_pow2", "self_compare", *MINMAX_PAIR, "select_neg_zero", "negate_literal_compare", "not_zero_compare", "boolean_one_equality", "select_zero_one", "select_one_zero", "boolean_xor_one", "mask_one_nonzero_compare", "minmax_absorb", "minmax_bound_pair", "minmax_order_pair", "minmax_neg_pair", "or_xor", "and_not_xor", "or_decomposed", "xor_xor_or", "or_of_and_xor", "xor_and_xor", "or_and_not_xor", "bitfield_extract", "add_self", "sub_self_add", "sub_self_sub", "sub_sums_common", "sub_diffs_common", "add_neg", "sub_neg", "factored_mul_add", "factored_mul_sub", "mul_plus_self", "mul_double_neg", "shl_sub_factor", "nested_zext_sext", "nested_sext_zext", "boolean_ext", "icmp_extension_pair", "logical_inverse_and", "logical_inverse_or", "logical_inverse_xor", "zero_one_compare_equal", "zero_one_compare_not", "zero_one_multiply", "select_zero_one_value", "zero_one_add_one_keep", "zero_one_add_one_negate", "zero_one_or_sum", "zero_one_xor_one", "zero_one_one_minus", "zero_one_or_one", "zext_pair_compare", "sext_pair_compare", "masked_pair_compare", "mixed_extension_pair_compare", "shr_pair_compare", "sext_zext_chain_pair", "and_mask_compare", "or_mask_literal_compare", "shl_masked_compare", "shr_mask_compare", "shr_shl_pair", "shl_shr_pair", "shl_and_shr_chain", "add_literal_compare", "sub_literal_compare", "sub_addend", "sub_subtrahend", "sub_minuend", "add_complement", "complement_plus_one", "neg_minus_one")
+    "nested_zext", "nested_sext", "nested_shl", "nested_shr", "nested_sar", "zext_and_pair", "zext_or_pair", "zext_xor_pair", "sext_and_pair", "sext_or_pair", "sext_xor_pair", "udiv_pow2", "umod_pow2", "self_compare", *MINMAX_PAIR, "select_neg_zero", "negate_literal_compare", "not_zero_compare", "boolean_one_equality", "select_zero_one", "select_one_zero", "boolean_xor_one", "mask_one_nonzero_compare", "minmax_absorb", "minmax_bound_pair", "minmax_order_pair", "minmax_neg_pair", "or_xor", "and_not_xor", "or_decomposed", "xor_xor_or", "or_of_and_xor", "xor_and_xor", "or_and_not_xor", "bitfield_extract", "add_self", "sub_self_add", "sub_self_sub", "sub_sums_common", "sub_diffs_common", "add_neg", "sub_neg", "factored_mul_add", "factored_mul_sub", "mul_plus_self", "mul_double_neg", "shl_sub_factor", "nested_zext_sext", "nested_sext_zext", "boolean_ext", "icmp_extension_pair", "logical_inverse_and", "logical_inverse_or", "logical_inverse_xor", "zero_one_compare_equal", "zero_one_compare_not", "zero_one_multiply", "select_zero_one_value", "zero_one_add_one_keep", "zero_one_add_one_negate", "zero_one_or_sum", "zero_one_xor_one", "zero_one_one_minus", "zero_one_or_one", "zext_pair_compare", "sext_pair_compare", "masked_pair_compare", "mixed_extension_pair_compare", "shr_pair_compare", "sext_zext_chain_pair", "and_mask_compare", "or_mask_literal_compare", "shl_masked_compare", "shr_mask_compare", "shr_shl_pair", "shl_shr_pair", "shl_and_shr_chain", "add_literal_compare", "sub_literal_compare", "sub_addend", "sub_subtrahend", "sub_minuend", "add_complement", "complement_plus_one", "neg_minus_one", "and_or_sum", "or_and_difference", "and_xor_sum", "or_xor_difference", "double_complement_xor")
 CFG_MATCH_CONSTRUCTORS = ("jump", "taken", "repeated_test", "bridge_branch", "phi_slot_read",
                           "phi_literal_branch", "byte_loop", "memory_loop", "restrict_byte_loop",
                           "byte_fill_loop", "terminal_branch", "popcount_loop")
@@ -3457,6 +3467,128 @@ ARITH_RECIPES = {
     %HIT%
     return ae_simplify_and_intern(ae, AIR_BNOT, ty, na->a, AE_NONE, AE_NONE,
                                   0, 0, line, debug_location, t, rewrites);
+  }
+"""),
+    "and_or_sum": ArithRecipe(
+        match=("int_type", "value", "value"),
+        proofs=(("and_or_operands", (0, 1, 2), ("value", "value")),),
+        rewrite="add_operands", rewrite_refs=(0, 3, 4),
+        body="""  /* add_and_or: (x & y) + (x | y) -> x + y. The AND/OR order is free. */
+  if (op == AIR_ADD && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w &&
+      ((ae_op(na) == AIR_AND && ae_op(nb) == AIR_OR) ||
+       (ae_op(na) == AIR_OR && ae_op(nb) == AIR_AND))) {
+    const AeNode *c = ae_op(na) == AIR_AND ? na : nb;
+    const AeNode *d = ae_op(na) == AIR_AND ? nb : na;
+    uint16_t x = AE_NONE, y = AE_NONE;
+    if (c->a != AE_NONE && c->b != AE_NONE && d->a != AE_NONE && d->b != AE_NONE) {
+      if (ae_child_eq(ae, c->a, d->a) && ae_child_eq(ae, c->b, d->b)) {
+        x = c->a; y = c->b;
+      } else if (ae_child_eq(ae, c->a, d->b) && ae_child_eq(ae, c->b, d->a)) {
+        x = c->a; y = c->b;
+      }
+    }
+    if (x != AE_NONE && ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      %HIT%
+      return ae_simplify_and_intern(ae, AIR_ADD, ty, x, y, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
+"""),
+    "or_and_difference": ArithRecipe(
+        match=("int_type", "value", "value"),
+        proofs=(("or_and_operands", (0, 1, 2), ("value", "value")),),
+        rewrite="xor_operands", rewrite_refs=(0, 3, 4),
+        body="""  /* sub_or_and: (x | y) - (x & y) -> x ^ y. The OR must be the minuend. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_OR && ae_op(nb) == AIR_AND &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w) {
+    uint16_t x = AE_NONE, y = AE_NONE;
+    if (ae_child_eq(ae, na->a, nb->a) && ae_child_eq(ae, na->b, nb->b)) {
+      x = na->a; y = na->b;
+    } else if (ae_child_eq(ae, na->a, nb->b) && ae_child_eq(ae, na->b, nb->a)) {
+      x = na->a; y = na->b;
+    }
+    if (x != AE_NONE && ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      %HIT%
+      return ae_simplify_and_intern(ae, AIR_XOR, ty, x, y, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
+"""),
+    "and_xor_sum": ArithRecipe(
+        match=("int_type", "value", "value"),
+        proofs=(("and_xor_operands", (0, 1, 2), ("value", "value")),),
+        rewrite="or_operands", rewrite_refs=(0, 3, 4),
+        body="""  /* add_and_xor: (x & y) + (x ^ y) -> x | y. The AND/XOR order is free. */
+  if (op == AIR_ADD && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w &&
+      ((ae_op(na) == AIR_AND && ae_op(nb) == AIR_XOR) ||
+       (ae_op(na) == AIR_XOR && ae_op(nb) == AIR_AND))) {
+    const AeNode *c = ae_op(na) == AIR_AND ? na : nb;
+    const AeNode *d = ae_op(na) == AIR_AND ? nb : na;
+    uint16_t x = AE_NONE, y = AE_NONE;
+    if (c->a != AE_NONE && c->b != AE_NONE && d->a != AE_NONE && d->b != AE_NONE) {
+      if (ae_child_eq(ae, c->a, d->a) && ae_child_eq(ae, c->b, d->b)) {
+        x = c->a; y = c->b;
+      } else if (ae_child_eq(ae, c->a, d->b) && ae_child_eq(ae, c->b, d->a)) {
+        x = c->a; y = c->b;
+      }
+    }
+    if (x != AE_NONE && ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      %HIT%
+      return ae_simplify_and_intern(ae, AIR_OR, ty, x, y, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
+"""),
+    "or_xor_difference": ArithRecipe(
+        match=("int_type", "value", "value"),
+        proofs=(("or_xor_operands", (0, 1, 2), ("value", "value")),),
+        rewrite="and_operands", rewrite_refs=(0, 3, 4),
+        body="""  /* sub_or_xor: (x | y) - (x ^ y) -> x & y. The OR must be the minuend. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_OR && ae_op(nb) == AIR_XOR &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w) {
+    uint16_t x = AE_NONE, y = AE_NONE;
+    if (ae_child_eq(ae, na->a, nb->a) && ae_child_eq(ae, na->b, nb->b)) {
+      x = na->a; y = na->b;
+    } else if (ae_child_eq(ae, na->a, nb->b) && ae_child_eq(ae, na->b, nb->a)) {
+      x = na->a; y = na->b;
+    }
+    if (x != AE_NONE && ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      %HIT%
+      return ae_simplify_and_intern(ae, AIR_AND, ty, x, y, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
+"""),
+    "double_complement_xor": ArithRecipe(
+        match=("int_type", "value", "value"),
+        proofs=(("double_complement_operands", (0, 1, 2), ()),),
+        rewrite="xor_operands", rewrite_refs=(0, 1, 2),
+        body="""  /* xor_double_complement: ~x ^ ~y -> x ^ y. Both operands are
+   * materialized complements, so their XOR cancels the complement. */
+  if (op == AIR_XOR && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_BNOT && ae_op(nb) == AIR_BNOT &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w) {
+    uint16_t x = na->a, y = nb->a;
+    if (x != AE_NONE && y != AE_NONE &&
+        ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      %HIT%
+      return ae_simplify_and_intern(ae, AIR_XOR, ty, x, y, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
   }
 """),
 }

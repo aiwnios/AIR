@@ -200,6 +200,38 @@ rule neg_minus_one
   rewrite expr| bit_not_lhs(width, operand)
 end
 
+# Lattice views of one operand pair: the AND/OR, AND/XOR sums and the
+# OR/AND, OR/XOR differences each collapse to one bitwise operation.
+rule add_and_or
+  match expr| and_or_sum(width:int_type, lhs:value, rhs:value)
+  require and_or_operands(width, lhs, rhs) as (x, y)
+  rewrite expr| add_operands(width, x, y)
+end
+
+rule sub_or_and
+  match expr| or_and_difference(width:int_type, lhs:value, rhs:value)
+  require or_and_operands(width, lhs, rhs) as (x, y)
+  rewrite expr| xor_operands(width, x, y)
+end
+
+rule add_and_xor
+  match expr| and_xor_sum(width:int_type, lhs:value, rhs:value)
+  require and_xor_operands(width, lhs, rhs) as (x, y)
+  rewrite expr| or_operands(width, x, y)
+end
+
+rule sub_or_xor
+  match expr| or_xor_difference(width:int_type, lhs:value, rhs:value)
+  require or_xor_operands(width, lhs, rhs) as (x, y)
+  rewrite expr| and_operands(width, x, y)
+end
+
+rule xor_double_complement
+  match expr| double_complement_xor(width:int_type, lhs:value, rhs:value)
+  require double_complement_operands(width, lhs, rhs)
+  rewrite expr| xor_operands(width, lhs, rhs)
+end
+
 # Integer equality only. The local adapter owns the one-use XOR proof.
 rule adjust_xor_literal_equality
   match expr| xor_literal_compare(width:int_type, comparison:predicate, operand:value, key:immediate, literal:immediate)

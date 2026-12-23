@@ -1733,4 +1733,101 @@ case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return mask 
     return ae_simplify_and_intern(ae, AIR_BNOT, ty, na->a, AE_NONE, AE_NONE,
                                   0, 0, line, debug_location, t, rewrites);
   }
+  /* add_and_or: (x & y) + (x | y) -> x + y. The AND/OR order is free. */
+  if (op == AIR_ADD && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w &&
+      ((ae_op(na) == AIR_AND && ae_op(nb) == AIR_OR) ||
+       (ae_op(na) == AIR_OR && ae_op(nb) == AIR_AND))) {
+    const AeNode *c = ae_op(na) == AIR_AND ? na : nb;
+    const AeNode *d = ae_op(na) == AIR_AND ? nb : na;
+    uint16_t x = AE_NONE, y = AE_NONE;
+    if (c->a != AE_NONE && c->b != AE_NONE && d->a != AE_NONE && d->b != AE_NONE) {
+      if (ae_child_eq(ae, c->a, d->a) && ae_child_eq(ae, c->b, d->b)) {
+        x = c->a; y = c->b;
+      } else if (ae_child_eq(ae, c->a, d->b) && ae_child_eq(ae, c->b, d->a)) {
+        x = c->a; y = c->b;
+      }
+    }
+    if (x != AE_NONE && ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      air_rule_hit(AIR_RULE_STAT_add_and_or);
+      return ae_simplify_and_intern(ae, AIR_ADD, ty, x, y, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
+  /* sub_or_and: (x | y) - (x & y) -> x ^ y. The OR must be the minuend. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_OR && ae_op(nb) == AIR_AND &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w) {
+    uint16_t x = AE_NONE, y = AE_NONE;
+    if (ae_child_eq(ae, na->a, nb->a) && ae_child_eq(ae, na->b, nb->b)) {
+      x = na->a; y = na->b;
+    } else if (ae_child_eq(ae, na->a, nb->b) && ae_child_eq(ae, na->b, nb->a)) {
+      x = na->a; y = na->b;
+    }
+    if (x != AE_NONE && ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      air_rule_hit(AIR_RULE_STAT_sub_or_and);
+      return ae_simplify_and_intern(ae, AIR_XOR, ty, x, y, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
+  /* add_and_xor: (x & y) + (x ^ y) -> x | y. The AND/XOR order is free. */
+  if (op == AIR_ADD && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w &&
+      ((ae_op(na) == AIR_AND && ae_op(nb) == AIR_XOR) ||
+       (ae_op(na) == AIR_XOR && ae_op(nb) == AIR_AND))) {
+    const AeNode *c = ae_op(na) == AIR_AND ? na : nb;
+    const AeNode *d = ae_op(na) == AIR_AND ? nb : na;
+    uint16_t x = AE_NONE, y = AE_NONE;
+    if (c->a != AE_NONE && c->b != AE_NONE && d->a != AE_NONE && d->b != AE_NONE) {
+      if (ae_child_eq(ae, c->a, d->a) && ae_child_eq(ae, c->b, d->b)) {
+        x = c->a; y = c->b;
+      } else if (ae_child_eq(ae, c->a, d->b) && ae_child_eq(ae, c->b, d->a)) {
+        x = c->a; y = c->b;
+      }
+    }
+    if (x != AE_NONE && ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      air_rule_hit(AIR_RULE_STAT_add_and_xor);
+      return ae_simplify_and_intern(ae, AIR_OR, ty, x, y, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
+  /* sub_or_xor: (x | y) - (x ^ y) -> x & y. The OR must be the minuend. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_OR && ae_op(nb) == AIR_XOR &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w) {
+    uint16_t x = AE_NONE, y = AE_NONE;
+    if (ae_child_eq(ae, na->a, nb->a) && ae_child_eq(ae, na->b, nb->b)) {
+      x = na->a; y = na->b;
+    } else if (ae_child_eq(ae, na->a, nb->b) && ae_child_eq(ae, na->b, nb->a)) {
+      x = na->a; y = na->b;
+    }
+    if (x != AE_NONE && ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      air_rule_hit(AIR_RULE_STAT_sub_or_xor);
+      return ae_simplify_and_intern(ae, AIR_AND, ty, x, y, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
+  /* xor_double_complement: ~x ^ ~y -> x ^ y. Both operands are
+   * materialized complements, so their XOR cancels the complement. */
+  if (op == AIR_XOR && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_BNOT && ae_op(nb) == AIR_BNOT &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w) {
+    uint16_t x = na->a, y = nb->a;
+    if (x != AE_NONE && y != AE_NONE &&
+        ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      air_rule_hit(AIR_RULE_STAT_xor_double_complement);
+      return ae_simplify_and_intern(ae, AIR_XOR, ty, x, y, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
 #endif
