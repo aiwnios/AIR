@@ -174,6 +174,8 @@ static AaFixture *fx_new(unsigned nparams) {
   x->f.block = x->blocks;
   x->f.calls = x->calls;
   x->f.call_args = x->args;
+  x->f.ncalls = AIR_ARRAY_COUNT(x->calls);
+  x->f.ncall_args = AIR_ARRAY_COUNT(x->args);
   x->f.param_f64 = x->pf64;
   x->f.param_restrict = x->prestrict;
   x->f.argc = nparams;

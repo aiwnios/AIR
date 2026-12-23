@@ -3,11 +3,14 @@
 
 #include <stdint.h>
 
+#ifndef AIR_EXPERIMENTAL_E2K_SSA
+#define AIR_EXPERIMENTAL_E2K_SSA 1
+#endif
 #ifndef AIR_EXPERIMENTAL_E2K_UNROLL
-#define AIR_EXPERIMENTAL_E2K_UNROLL 0
+#define AIR_EXPERIMENTAL_E2K_UNROLL 1
 #endif
 #ifndef AIR_EXPERIMENTAL_E2K_PACKED
-#define AIR_EXPERIMENTAL_E2K_PACKED 0
+#define AIR_EXPERIMENTAL_E2K_PACKED 1
 #endif
 
 /* Opt-in E2K backend optimization flags (AirFunction.e2k_opt_flags).

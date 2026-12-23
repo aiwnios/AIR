@@ -171,6 +171,8 @@ static AirInterpretStatus validate_function_structure(const AirScalarBundleFn *d
     const AirValue *v = &f->v[i];
     if ((unsigned)v->op >= AIR_OP_COUNT || (unsigned)v->type >= AIR_TYPE_COUNT)
       return AIR_INTERPRET_INVALID;
+    if (v->symbol_kind != AIR_SYMBOL_NONE || v->symbol_id)
+      return AIR_INTERPRET_UNSUPPORTED;
     if (!scalar_type(v->type) || !bundle_scalar_op(v->op))
       return AIR_INTERPRET_UNSUPPORTED;
   }

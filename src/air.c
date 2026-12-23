@@ -3,6 +3,7 @@
 #include "air/block_vectorize.h"
 #include "air/block_unroll.h"
 #include "air/block_vectorize_counted.h"
+#include "air/tier.h"
 
 static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out, int low_level) {
   return f && out && !out->bytes && !out->size && f->block &&
@@ -115,7 +116,10 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1);
       free(widened.v);
       free(widened.block);
-      if (ok) return 1;
+      if (ok) {
+        f->x64_frame_base_disp=widened.x64_frame_base_disp;
+        return 1;
+      }
       if (error) *error=(AirCompileError){0};
     }
   }
@@ -318,17 +322,22 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
       ok &= w.param_stack != NULL;
     }
   }
+  if (ok && f->nasms) {
+    w.asms = copy_array(f->asms, f->nasms, sizeof *f->asms);
+    ok &= w.asms != NULL;
+    if (w.asms) {
+      w.nasms = f->nasms;
+      for (unsigned i = 0; i < f->nasms; i++) w.asms[i].bytes = NULL;
+      for (unsigned i = 0; ok && i < f->nasms; i++) {
+        if (!f->asms[i].len) continue;
+        if (!f->asms[i].bytes) { ok = 0; break; }
+        w.asms[i].bytes = copy_array(f->asms[i].bytes, f->asms[i].len, 1);
+        ok &= w.asms[i].bytes != NULL;
+      }
+    }
+  }
   if (ok) ok = air_compile(target, &w, out);
-  free(w.v);
-  free(w.block);
-  free(w.switches);
-  free(w.switch_cases);
-  free(w.vars);
-  free(w.calls);
-  free(w.call_args);
-  free(w.param_f64);
-  free(w.param_restrict);
-  free((void *)w.param_stack);
+  air_function_free(&w);
   return ok;
 }
 

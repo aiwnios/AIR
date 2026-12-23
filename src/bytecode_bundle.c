@@ -85,8 +85,14 @@ AirBytecodeStatus air_bytecode_bundle_encode(const AirScalarBundle *bundle,
   for (size_t i = 0; i < bundle->nfuncs; ++i) {
     const AirFunction *f = &bundle->funcs[i].fn;
     size += FNHDR + payload_size(f);
-    for (unsigned j = 0; j < f->nv; ++j)
+    for (unsigned j = 0; j < f->nv; ++j) {
+      /* The AIRBC wire record has no symbolic-immediate provenance field:
+       * refuse instead of silently round-tripping it as an integer. */
+      if (f->v[j].symbol_kind != AIR_SYMBOL_NONE)
+        return fail(error, AIR_BYTECODE_UNSUPPORTED, SIZE_MAX,
+                    "symbolic immediate is outside the AIRBC bundle profile");
       features |= air_bytecode_op_feature(f->v[j].op);
+    }
   }
   uint8_t *bytes = calloc(size, 1);
   if (!bytes) return fail(error, AIR_BYTECODE_NO_MEMORY, SIZE_MAX, "cannot allocate bundle bytes");

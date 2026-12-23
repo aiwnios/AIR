@@ -1320,8 +1320,6 @@ static int air_cv_transform(const AirFunction *f, AirFunction *w,
   unsigned guard = p->head;
   unsigned init = guard + 1;
   unsigned vec = init + (p->needs_scratch ? 1 : 0);
-  unsigned cont = vec + 1;
-  unsigned fold = p->kind == AIR_CV_REDUCE ? vec + 1 + (p->kind == AIR_CV_SEARCH) : 0;
 
   for (unsigned k = 0; k < f->nb; ++k) {
     if (k == p->head) {

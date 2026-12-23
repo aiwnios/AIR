@@ -1269,7 +1269,7 @@ static int pgo_map_alloc(AirPgoMap *map, const char *name, uint32_t nb,
 
   if (map->count == map->cap) {
     uint32_t ncap = map->cap ? map->cap * 2u : 256u;
-    if (ncap <= map->cap || (size_t)ncap > SIZE_MAX / sizeof *map->fns) {
+    if (ncap <= map->cap) {
       pgo_unlock(&map->lock);
       return 0;
     }
@@ -1446,8 +1446,7 @@ int air_pgo_map_deserialize(AirPgoMap *map, const void *image, size_t size) {
 
   if (!nfuncs || total_cnt > limit ||
       payload_bytes > (uint64_t)(size - AIR_PGO_MAP_FOOTER_SIZE) ||
-      (uint64_t)nfuncs > payload_bytes / AIR_PGO_MAP_ENTRY_HDR_SIZE ||
-      (uint64_t)nfuncs > SIZE_MAX / sizeof(AirPgoMapFn))
+      (uint64_t)nfuncs > payload_bytes / AIR_PGO_MAP_ENTRY_HDR_SIZE)
     return 0;
 
   const unsigned char *p = f - (size_t)payload_bytes;
