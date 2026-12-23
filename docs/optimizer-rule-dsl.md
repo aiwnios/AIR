@@ -487,7 +487,7 @@ an edit before the generator will accept it.
 The CMake and Bazel builds generate to their build trees from
 `optimizer.airrule` and the generator. Standalone AIR and the default native Aiwnios CMake
 build share the adapter module, even with no AIRcc co-build. A co-build
-runs one generation action. Bazel `//compiler:headers` exports the generated
+runs one generation action. Bazel `//:headers` exports the generated
 include path and selection define to consumers, including the HolyC backend.
 
 The same generated C also has a checked-in placement,

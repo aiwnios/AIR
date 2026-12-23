@@ -143,7 +143,7 @@ If x86-64 is an out-of-order engine that forgives messy instruction streams in s
 
 In high-energy physics, you never trust a magnet quench detector that was only tested on a whiteboard. You test the real hardware against every boundary condition until the interlock trips on purpose.
 
-AIR follows the exact same rule. Alongside unit tests (`ctest`) and cross-target QEMU suites (`qemu-aarch64`, `qemu-riscv64`, `qemu-s390x`), Aiwnios's formal verification harness (`tests/mc/mc_air_real.c` and `specs/AirInvariants.tla`) directly `#include`s the **real production `compiler/src/wasm.c`** under `clang -Wall -Wextra -Werror -fsanitize=address,undefined` and exhaustively checks:
+AIR follows the exact same rule. Alongside unit tests (`ctest`) and cross-target QEMU suites (`qemu-aarch64`, `qemu-riscv64`, `qemu-s390x`), Aiwnios's formal verification harness (`tests/mc/mc_air_real.c` and `specs/AirInvariants.tla`) directly `#include`s the **real production `vendor/air/src/wasm.c`** under `clang -Wall -Wextra -Werror -fsanitize=address,undefined` and exhaustively checks:
 
 - **2.62 million CFGs** (`N = 1..5` blocks, including empty forwarding blocks exercising `air_switch_case_body()`): verifies zero crossing loop intervals, zero side entries, exact `branch_depth()`, and constructive WebAssembly `block`/`loop` label-stack equivalence.
 - **33.66 million `(base, imm)` `memory64` pairs**: exhaustively proves that every displacement folded by `wasm_match_mem_offset()` is 64-bit wrap-free (and confirms the exact counterexample at `imm = 1025, base = UINT64_MAX` that justifies the `< 1024` guard-page bound).

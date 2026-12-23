@@ -72,7 +72,39 @@ cc_library(
     deps = [":headers"],
 )
 
+AIR_INTERNAL_HDRS = glob(["src/*.h", "src/*.inc"])
+
+# Minimal Wasm64 codegen slice (no native backends, VM, interpreter, posit, or CIR).
+AIR_WASM_SRCS = [
+    "src/abi_profile.c",
+    "src/air.c",
+    "src/cpu.c",
+    "src/pgo.c",
+    "src/sched.c",
+    "src/slp.c",
+    "src/text.c",
+    "src/wasm.c",
+] + AIR_INTERNAL_HDRS
+
+# Native + Wasm + JVM codegen slice for embedding consumers (e.g. Aiwnios).
+# Excludes standalone VM, bytecode, interpreter, posit, CIR, and E2K sources.
+AIR_CODEGEN_SRCS = AIR_WASM_SRCS + [
+    "src/jvm.c",
+    "src/risc.c",
+    "src/s390x.c",
+    "src/tier.c",
+    "src/x64_opcode_rows.c",
+    "src/x64_sysv.c",
+    "src/x64_win64.c",
+]
+
 AIR_SRCS = glob(["src/*.c", "src/*.h", "src/*.inc"], exclude = ["src/reflect.c"])
+
+cc_library(
+    name = "air_codegen",
+    srcs = AIR_CODEGEN_SRCS,
+    deps = [":headers", ":integer_rewrite_rules"],
+)
 
 cc_library(
     name = "air",
@@ -87,7 +119,7 @@ config_setting(name = "is_wasm64", constraint_values = ["@platforms//cpu:wasm64"
 # consumer emits a memory64 executable. Match its object ABI explicitly.
 cc_library(
     name = "air_wasm64",
-    srcs = AIR_SRCS,
+    srcs = AIR_WASM_SRCS,
     copts = ["--target=wasm64", "-pthread"],
     target_compatible_with = select({
         ":is_wasm32": [],
@@ -102,6 +134,9 @@ cc_library(
     srcs = [
         "c23/ias/ias_x64.c",
         "c23/ias/ias_x64.h",
+        "src/e2k_encode.c",
+        "src/e2k_encode.h",
+        "src/e2k_opcodes.inc",
         "tools/assemblair/aarch64_forms.inc",
         "tools/assemblair/assemblair.c",
         "tools/assemblair/assemblair.h",
@@ -132,7 +167,7 @@ cc_library(
         "c23/ias/x64_vex_forms.c",
     ],
     includes = ["tools/assemblair"],
-    deps = [":air", ":headers"],
+    deps = [":air_codegen", ":headers"],
 )
 
 cc_binary(

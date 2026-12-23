@@ -9,7 +9,7 @@ target_link_libraries(my_frontend PRIVATE AIR::air)
 ```
 
 You can also use `add_subdirectory(path/to/air)` and the same CMake target,
-or add AIR as a Bazel module and depend on `//compiler:air`. Your C or C++ frontend
+or add AIR as a Bazel module and depend on `//:air`. Your C or C++ frontend
 only needs `<air/air.h>`. [examples/emit.c](../examples/emit.c) shows how to
 declare IR as C literals; [tests/consumer](../tests/consumer) is a separate CMake
 project that builds against the installed package.
@@ -70,7 +70,7 @@ nonzero without creating a partial output file.
 
 The library API returns self-contained machine code and never allocates
 executable memory. For host relocations or lower-level control over the
-passes, use the headers directly (`AIR::headers` or `//compiler:headers`).
+passes, use the headers directly (`AIR::headers` or `//:headers`).
 Use one layout family per translation unit. The host owns symbol resolution,
 address fixups, debug metadata, memory protection and code publication.
 
@@ -100,7 +100,7 @@ A generated method with plain `AIR_LOAD` or `AIR_STORE` needs
 `air/runtime/NativeMemory` on its classpath. Build the [runtime source](
 ../runtime/java/air/runtime/NativeMemory.java) with a JDK. CMake installs
 the source under `share/air/jvm` by default; Bazel exposes it as
-`//compiler:jvm_runtime_src`. A C-only build still needs no JDK.
+`//:jvm_runtime_src`. A C-only build still needs no JDK.
 
 Addresses use `long` and refer only to live off-heap data owned by the
 application. Ordinary loads/stores support integer widths 8/16/32/64 and
