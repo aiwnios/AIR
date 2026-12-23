@@ -24,9 +24,6 @@
 #define AIR_E2K_NATIVE_ARGS 16
 #define AIR_E2K_TLS0 16
 #define AIR_E2K_TLS1 17
-/* Compatibility aliases for callers still using Fs/Gs slot names. */
-#define AIR_E2K_FS AIR_E2K_TLS0
-#define AIR_E2K_GS AIR_E2K_TLS1
 
 /* Experimental linkage bypass. A low-pressure non-leaf mirrors its
  * canonical [FP,LR] in r25/r24. Native calls, restored contexts and
