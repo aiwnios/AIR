@@ -5,10 +5,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifndef AIR_EXPERIMENTAL_SHARED_LEX_SPAN
-#define AIR_EXPERIMENTAL_SHARED_LEX_SPAN 0
-#endif
-
 /* AIR_LEX_TO_NUL requires a readable NUL sentinel. Other nonzero limits
  * require either limit readable bytes or a readable NUL before the cap.
  * A zero limit dereferences neither pointer. If copy is provided, its

@@ -157,11 +157,6 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
   /* Token count is unknown: cap the estimate for large comments or strings. */
   if(s.length>=64) fe_reserve_tokens(&v,(s.length<24576?s.length:24576)/6);
   SpellPool spell={.chunk=s.length<2048?2*s.length:4096};
-#if AIR_EXPERIMENTAL_SHARED_LEX_SPAN
-  static _Thread_local int span_trace_state;
-  if(!span_trace_state)span_trace_state=getenv("AIWN_SHARED_LEX_TRACE")?1:-1;
-  bool trace_span=span_trace_state==1;
-#endif
   const char *text=s.borrowed?s.borrowed:s.text;
   size_t next_line=s.count>1?s.off[1]:SIZE_MAX;
   size_t line_start=0;
@@ -222,12 +217,6 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
     case AIR_LEX_IDENT:
       kind=T_IDENT;
       extended=(tk.flags&AIR_LEX_F_EXTENDED_IDENT)!=0;
-#if AIR_EXPERIMENTAL_SHARED_LEX_SPAN
-      if(__builtin_expect(trace_span,0)&&tk.len>1) {
-        span_trace_state=-1;trace_span=false;
-        fputs("shared-lex-span: C23 identifier continuation\n",stderr);
-      }
-#endif
       break;
     case AIR_LEX_NUMBER: kind=T_NUMBER; break;
     case AIR_LEX_STRING: kind=T_STRING; break;
