@@ -205,11 +205,11 @@ def main():
         # independent from named homes, and -O3 defaults match the old emitter.
         for opts in ([],["--no-air-graph-labels"],["--air-var-home-reuse"],
                      ["--air-graph-labels","--no-air-graph-labels"]):
-            probe=run([aircc,"-O3",*opts,"-fverbose-asm","-S","dispatch.c","-o","-"],cwd=root)
+            probe=run([aircc,"-O3","--no-air-global-regalloc",*opts,"-fverbose-asm","-S","dispatch.c","-o","-"],cwd=root)
             if probe.returncode or "AIR graph-regalloc dispatch: declined" not in probe.stdout:
                 print("unexpected default or home-only dispatch graph state",opts,probe.stderr)
                 return 1
-        dispatch = run([aircc, "-O3", "--air-graph-labels", "-fverbose-asm", "-S", "dispatch.c", "-o", "-"], cwd=root)
+        dispatch = run([aircc, "-O3", "--no-air-global-regalloc", "--air-graph-labels", "-fverbose-asm", "-S", "dispatch.c", "-o", "-"], cwd=root)
         if dispatch.returncode or not re.search(r"AIR graph-regalloc dispatch: colored", dispatch.stdout):
             print("computed goto did not use graph allocation: " + dispatch.stderr)
             return 1
@@ -217,18 +217,22 @@ def main():
         # no variables, shared SSA may not attach its own stats object.
         (root / "leaf.c").write_text("long f(long x,long y){return (x+y)*(x-y); }\n")
         on, off = "--air-graph-regalloc", "--no-air-graph-regalloc"
+        pin = "--no-air-global-regalloc"
         policy = [((), False), (("-O0",), False), (("-O",), False), (("-O1",), False),
-                  (("-O2",), False), (("-O3",), True), (("-Os",), False),
+                  (("-O2",), False), (("-O3",), False), (("-Os",), False),
                   (("-Oz",), False), (("-Og",), False), (("-O3", "-O2"), False),
-                  (("-O2", "-O3"), True), ((off, "-O3"), False), (("-O3", off), False),
+                  (("-O2", "-O3"), False), ((off, "-O3"), False), (("-O3", off), False),
                   (("-O0", on), True), ((on, "-O2"), True), ((on, off, "-O3"), False),
                   ((off, on, "-O0"), True), (("-O1", on), True),
-                  (("-O3", "--air-schedule=fast"), True)]
+                  (("-O3", "--air-schedule=fast"), False),
+                  # The O3 global allocator supersedes graph coloring; opting
+                  # out restores the graph policy above.
+                  ((pin, "-O3"), True), (("-O3", pin, on), True),
+                  (("-O3", pin, "--air-schedule=fast"), True)]
         for flags, expected in policy:
             asm = run([aircc, *flags, "-S", "-fverbose-asm", "leaf.c", "-o", "-"], cwd=root)
-            marker = "AIR graph-regalloc"
-            if asm.returncode or (marker in asm.stdout) != expected or (
-                    expected and not re.search(r"AIR graph-regalloc f: colored", asm.stdout)):
+            colored = bool(re.search(r"AIR graph-regalloc f: colored", asm.stdout))
+            if asm.returncode or colored != expected:
                 print(f"wrong graph decision for {flags}:\n{asm.stdout}{asm.stderr}")
                 return 1
         # The default and its equivalent explicit selection must produce the

@@ -67,8 +67,10 @@ def main():
             run(host,obj,d/'oracle.o','-o',exe)
             return obj.read_bytes(),run(exe)
         _,expected=check(host,['-O2'])
+        # The graph/scan differential is about the allocator chosen by
+        # --[no-]air-graph-regalloc, not the O3 global-regalloc default.
         for mode in ('--no-air-graph-regalloc','--air-graph-regalloc'):
-            flags=['-O3',mode]
+            flags=['-O3','--no-air-global-regalloc',mode]
             default,actual=check(aircc,flags)
             assert actual == expected
             disabled,actual=check(aircc,[*flags,on,off])
