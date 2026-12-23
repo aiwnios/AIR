@@ -3047,10 +3047,19 @@ static int air_vp_build_if_conv(const AirFunction *f, const AirAaFacts *facts,
   for (unsigned j = 0; j < nt; ++j) {
     const AirValue *st = &f->v[t_stores[j]];
     if (!air_vp_address(f, st->a, p->index, store_w, p, &t_base[j])) return 0;
-    tctx.arm_store_bases[j] = t_base[j];
-    tctx.arm_store_first[j] = t_stores[j];
+    unsigned slot = tctx.narm_store_bases;
+    for (unsigned k = 0; k < tctx.narm_store_bases; ++k)
+      if (air_vp_same_root(f, tctx.arm_store_bases[k], t_base[j])) {
+        slot = k;
+        if (t_stores[j] < tctx.arm_store_first[k]) tctx.arm_store_first[k] = t_stores[j];
+        break;
+      }
+    if (slot == tctx.narm_store_bases) {
+      tctx.arm_store_bases[slot] = t_base[j];
+      tctx.arm_store_first[slot] = t_stores[j];
+      tctx.narm_store_bases++;
+    }
   }
-  tctx.narm_store_bases = nt;
   for (unsigned j = 0; j < nt; ++j) {
     const AirValue *st = &f->v[t_stores[j]];
     uint64_t imm;
@@ -3078,10 +3087,19 @@ static int air_vp_build_if_conv(const AirFunction *f, const AirAaFacts *facts,
     for (unsigned j = 0; j < ne; ++j) {
       const AirValue *st = &f->v[e_stores[j]];
       if (!air_vp_address(f, st->a, p->index, store_w, p, &e_base[j])) return 0;
-      ectx.arm_store_bases[j] = e_base[j];
-      ectx.arm_store_first[j] = e_stores[j];
+      unsigned slot = ectx.narm_store_bases;
+      for (unsigned k = 0; k < ectx.narm_store_bases; ++k)
+        if (air_vp_same_root(f, ectx.arm_store_bases[k], e_base[j])) {
+          slot = k;
+          if (e_stores[j] < ectx.arm_store_first[k]) ectx.arm_store_first[k] = e_stores[j];
+          break;
+        }
+      if (slot == ectx.narm_store_bases) {
+        ectx.arm_store_bases[slot] = e_base[j];
+        ectx.arm_store_first[slot] = e_stores[j];
+        ectx.narm_store_bases++;
+      }
     }
-    ectx.narm_store_bases = ne;
     for (unsigned j = 0; j < ne; ++j) {
       const AirValue *st = &f->v[e_stores[j]];
       uint64_t imm;

@@ -330,6 +330,7 @@ static void test_live_exact_arg_preservation(void) {
 
   /* 1. I64-returning 12-arg function (6 GPR + 6 F64) across T0 -> T1 -> T2 */
   build_12arg_fn(&f, v, blk, pf64, 0);
+
   TestHostState st = {.target = tgt, .live_exec = 1};
   AirTierHost host = {
     .ctx = &st,
@@ -845,6 +846,7 @@ static void test_live_t1_to_t2_measured_pgo(void) {
   AirPgoProfile prof;
   air_pgo_profile_init(&prof);
 
+
   TestHostState st = {.target = tgt, .live_exec = 1};
   AirTierHost host = {
     .ctx = &st,
@@ -1075,6 +1077,7 @@ static void test_live_pgo_inline_block_split(void) {
     .call_args = cargs, .ncall_args = 2, .call_argcap = 0,
     .param_f64 = pf64, .argc = 1, .param_cap = 0,
   };
+
 
   TestHostState st = {.target = tgt, .live_exec = 1};
   AirTierHost host = {
@@ -1617,6 +1620,120 @@ static void test_unroll_and_slp_policy(void) {
   assert(st.alloc_count == st.free_count);
 }
 
+/* Four independent counted fill loops over four pointer arguments:
+ *   for (i = 0; i < n; i++) dstL[i] = k;   (L = 0..3, 32-bit elements)
+ * Tier 1 may vectorize one loop (max_loops 1, unroll 2, 48 values); Tier 2 gets
+ * the aggressive policy (4 loops, unroll 4, 1024 values, 4096 total). */
+static void build_four_fill_loops(AirFunction *f, AirValue *v, AirBlock *b,
+                                 AirVar *slots, uint8_t *pf64) {
+  unsigned nv = 0, nb = 0, bstart = 0;
+#define NEWV(opname, ...) (v[nv++] = (AirValue){.op = opname, __VA_ARGS__}, nv - 1)
+#define B(exit_kind, result_id, target_id) do { \
+    b[nb++] = (AirBlock){bstart, nv, (result_id), (target_id), (exit_kind), 0}; \
+    bstart = nv; \
+  } while (0)
+  for (unsigned L = 0; L < 4; ++L) {
+    unsigned pre = nb;
+    unsigned zero = NEWV(AIR_IMM, .type = AIR_U64, .imm = 0);
+    NEWV(AIR_VSET, .type = AIR_U64, .a = zero, .imm = 0);
+    B(AIR_NEXT, 0, pre + 1);
+    unsigned head = nb;
+    unsigned iv = NEWV(AIR_VGET, .type = AIR_U64, .imm = 0);
+    unsigned n = NEWV(AIR_ARG, .type = AIR_U64, .imm = 4);
+    unsigned cmp = NEWV(AIR_ICMP, .type = AIR_BOOL, .a = iv, .b = n, .aux = AIR_CC_ULT);
+    B(AIR_JNZ, cmp, head + 2);
+    if (L == 3) {
+      unsigned r = NEWV(AIR_IMM, .type = AIR_U64, .imm = 0);
+      B(AIR_RET, r, 0);
+    } else {
+      B(AIR_JMP, 0, pre + 4);
+    }
+    unsigned i2 = NEWV(AIR_VGET, .type = AIR_U64, .imm = 0);
+    unsigned two = NEWV(AIR_IMM, .type = AIR_U64, .imm = 2);
+    unsigned base = NEWV(AIR_ARG, .type = AIR_U64, .imm = L);
+    unsigned k = NEWV(AIR_ARG, .type = AIR_U64, .imm = 5);
+    unsigned off = NEWV(AIR_SHL, .type = AIR_U64, .a = i2, .b = two);
+    unsigned addr = NEWV(AIR_ADD, .type = AIR_U64, .a = base, .b = off);
+    NEWV(AIR_STORE, .type = AIR_U64, .a = addr, .b = k, .aux = 4);
+    unsigned one = NEWV(AIR_IMM, .type = AIR_U64, .imm = 1);
+    unsigned inc = NEWV(AIR_ADD, .type = AIR_U64, .a = i2, .b = one);
+    NEWV(AIR_VSET, .type = AIR_U64, .a = inc, .imm = 0);
+    B(AIR_JMP, 0, head);
+  }
+#undef B
+#undef NEWV
+  *f = (AirFunction){
+    .v = v, .nv = nv, .vcap = 256,
+    .block = b, .nb = nb, .bcap = 32,
+    .vars = slots, .nvars = 2,
+    .param_f64 = pf64, .argc = 6, .param_cap = 6,
+  };
+}
+
+static void test_t2_vectorize_policy(void) {
+  AirTarget tgt = host_air_target();
+  AirValue v[256];
+  AirBlock b[32];
+  AirVar slots[2] = {{.type = AIR_U64}, {.type = AIR_U64}};
+  uint8_t pf64[6] = {0};
+  AirFunction f = {0};
+  build_four_fill_loops(&f, v, b, slots, pf64);
+
+  TestHostState st = {.target = tgt, .live_exec = 1};
+  AirTierHost host = {
+    .ctx = &st,
+    .alloc_code = test_alloc_code,
+    .free_code = test_free_code,
+    .flush_code = test_flush_code,
+    .on_promote = test_on_promote,
+  };
+  /* Zero vectorize_* fields are the AirTierConfig defaults: enabled, with the
+   * per-tier caps chosen by tier.c (Tier 1 capped, Tier 2 aggressive). */
+  AirTierConfig cfg = {.t0_threshold = 1000000, .t1_threshold = 1000000,
+                       .name = "four_fill_loops"};
+  AirTierEntry *te = air_tier_compile(tgt, &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+  assert(air_tier_promote(te, 1));
+  assert(air_tier_entry_level(te) == 1);
+  assert(air_tier_promote(te, 2));
+  assert(air_tier_entry_level(te) == 2);
+  assert(st.promote_count == 2);
+  assert(st.promote_from[0] == 0 && st.promote_to[0] == 1);
+  assert(st.promote_from[1] == 1 && st.promote_to[1] == 2);
+
+  typedef uint64_t (*FourFill)(void *, void *, void *, void *, uint64_t, uint64_t);
+  FourFill fn;
+  TEST_CAST_FN(fn, air_tier_entry_target(te));
+  static uint32_t a0[256], a1[256], a2[256], a3[256];
+  memset(a0, 0, sizeof a0); memset(a1, 0, sizeof a1);
+  memset(a2, 0, sizeof a2); memset(a3, 0, sizeof a3);
+  uint64_t n = 256, kval = 0x1234abcd;
+  fn(a0, a1, a2, a3, n, kval);
+  for (unsigned i = 0; i < 256; ++i)
+    assert(a0[i] == kval && a1[i] == kval && a2[i] == kval && a3[i] == kval);
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  /* The opt-out: vectorize_loops < 0 must disable the pass at both tiers and
+   * still produce correct code. */
+  build_four_fill_loops(&f, v, b, slots, pf64);
+  memset(&st, 0, sizeof st);
+  st.target = tgt; st.live_exec = 1;
+  cfg.vectorize_loops = -1;
+  te = air_tier_compile(tgt, &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+  assert(air_tier_promote(te, 1));
+  assert(air_tier_promote(te, 2));
+  TEST_CAST_FN(fn, air_tier_entry_target(te));
+  memset(a0, 0, sizeof a0); memset(a1, 0, sizeof a1);
+  memset(a2, 0, sizeof a2); memset(a3, 0, sizeof a3);
+  fn(a0, a1, a2, a3, n, kval);
+  for (unsigned i = 0; i < 256; ++i)
+    assert(a0[i] == kval && a1[i] == kval && a2[i] == kval && a3[i] == kval);
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+}
+
 int main(void) {
   test_tier_supported_targets();
   test_function_clone_and_free();
@@ -1633,6 +1750,9 @@ int main(void) {
 #endif
   test_cross_target_all_five();
   test_failed_promotion_active_tier();
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv) || defined(__s390x__))
+  test_t2_vectorize_policy();
+#endif
   printf("test_air_tier: all checks passed.\n");
   return 0;
 }

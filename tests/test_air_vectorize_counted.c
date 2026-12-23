@@ -257,6 +257,16 @@ static int widened(const Fx *x, AirFunction *w) {
   return widened_on(x, AIR_TARGET_X64_SYSV, w);
 }
 
+static unsigned count_vec_ops(const AirFunction *w) {
+  unsigned n = 0;
+  for (unsigned i = 0; i < w->nv; ++i)
+    n += w->v[i].op == AIR_V128_BIN_MEM || w->v[i].op == AIR_V128_LANE_MEM ||
+         w->v[i].op == AIR_V256_LANE_MEM || w->v[i].op == AIR_X64_V128_CMP ||
+         w->v[i].op == AIR_X64_V128_MOVEMASK || w->v[i].op == AIR_X64_V256_CMP ||
+         w->v[i].op == AIR_X64_V256_MOVEMASK;
+  return n;
+}
+
 static void set_limit_imm(Fx *x, uint64_t n) {
   for (unsigned k=x->b[1].start;k<x->b[1].end;k++)
     if (x->v[k].op==AIR_ARG && x->v[k].imm==3) {
@@ -704,6 +714,8 @@ static void build_if_1side(Fx *x, unsigned w, int is_signed, int invert_pol) {
   assert(air_valid(&x->f));
 }
 
+static void build_if_rmw_n(Fx *x, unsigned w, int mul, int twice);
+
 /* 1-sided conditional in-place update whose condition never reads the
  * updated array:  if (c[i] != 0) a[i] = a[i] OP k;
  * The arm load from `a` is safe because the blend materializes (and NULL
@@ -711,6 +723,9 @@ static void build_if_1side(Fx *x, unsigned w, int is_signed, int invert_pol) {
  * (latch) so the store arm is the fallthrough, matching the matcher's
  * 1-sided diamond form.  0 pre, 1 head, 2 exit, 3 body, 4 then, 5 merge. */
 static void build_if_rmw(Fx *x, unsigned w, int mul) {
+  build_if_rmw_n(x, w, mul, 0);
+}
+static void build_if_rmw_n(Fx *x, unsigned w, int mul, int twice) {
   begin(x, 1);
   SET(x, 0, IMM(x, 0));
   seal(x, AIR_NEXT, 0, 0);
@@ -725,6 +740,12 @@ static void build_if_rmw(Fx *x, unsigned w, int mul) {
   unsigned nv = LD(x, av, w, 0);
   nv = mul ? BIN(x, AIR_MUL, nv, IMM(x, 3)) : BIN(x, AIR_ADD, nv, IMM(x, 7));
   ST(x, av, nv, w);
+  if (twice) {
+    /* The second load reads a[i] after the first store; the hoisted vector
+     * load cannot reproduce that order, so the plan must be rejected. */
+    unsigned av2 = ADDR(x, ARG(x, 0), OFF(x, GET(x, 0), w));
+    ST(x, av2, BIN(x, AIR_ADD, LD(x, av2, w, 0), IMM(x, 9)), w);
+  }
   seal(x, AIR_JMP, 0, 5);
   /* 5: merge/latch */
   body_end(x);
@@ -795,6 +816,25 @@ static void test_vplan_lite(unsigned real) {
     for (unsigned i = 0; i < wt.nv; ++i) vops += wt.v[i].op == AIR_V128_BIN_MEM;
     assert(vops >= 1 && vops <= 4); /* budget allowed only 1 loop (and stepped UF down if needed) */
     free(wt.v); free(wt.block);
+  }
+
+  /* 2b. Tier policy: Tier 1 is capped (2 chunks, 48 values, 1 loop) while
+   *     Tier 2 is aggressive (4 chunks, 1024 values, 4 loops).  Both must
+   *     vectorize, and Tier 2 must widen strictly more of the function. */
+  build_two_fills(&x);
+  {
+    AirCvPolicy t1 = {2, 48, 1, 512};
+    AirCvPolicy t2 = {4, 1024, 4, 4096};
+    AirFunction f1 = {0}, f2 = {0};
+    /* The 48-value Tier-1 cap can decline even a simple fill; Tier 2 accepts. */
+    int ok1 = air_vectorize_counted_loop_policy(&x.f, &f1, AIR_TARGET_X64_SYSV,
+                                                AIR_CPU_SSE2, &t1);
+    assert(air_vectorize_counted_loop_policy(&x.f, &f2, AIR_TARGET_X64_SYSV,
+                                             AIR_CPU_SSE2, &t2));
+    unsigned n1 = ok1 ? count_vec_ops(&f1) : 0, n2 = count_vec_ops(&f2);
+    assert(n2 >= 1 && n2 > n1);
+    if (ok1) { free(f1.v); free(f1.block); }
+    free(f2.v); free(f2.block);
   }
 
   /* 3. Multi-ISA widen/narrow/if-conv/multi-store compile cleanly on AArch64 and
@@ -877,6 +917,8 @@ static void test_vplan_lite(unsigned real) {
     build_if_rmw(&x, rw, rw == 2);
     assert(air_vectorize_counted_loop_features(&x.f, &w, AIR_TARGET_X64_SYSV, AIR_CPU_SSE2));
     free(w.v); free(w.block); w = (AirFunction){0};
+    build_if_rmw_n(&x, rw, rw == 2, 1);
+    assert(!air_vectorize_counted_loop_features(&x.f, &w, AIR_TARGET_X64_SYSV, AIR_CPU_SSE2));
   }
 
   /* 4c. Unary NEG/BNOT maps at every width. */
