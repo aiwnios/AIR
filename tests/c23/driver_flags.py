@@ -287,6 +287,17 @@ def test_icache_layout_off_form():
         assert "--air-icache-layout" in p.stderr, p.stderr
 
 
+def test_overflow_and_switch_range_warnings_are_forwarded():
+    """Positive -Woverflow/-Wswitch-outside-range must reach the frontend."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        for flag in ("-Woverflow", "-Wswitch-outside-range",
+                     "-Wno-overflow", "-Wno-switch-outside-range"):
+            p = aircc(["-###", flag, "-c", "t.c"], d)
+            assert flag in p.stderr, (flag, p.stderr)
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()

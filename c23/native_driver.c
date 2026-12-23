@@ -327,6 +327,7 @@ static const char *const frontend_flags[]={
     "-Wunused-variable","-Wno-unused-variable","-Wunused-parameter","-Wno-unused-parameter",
     "-Wfree-labels","-Werror=free-labels",
     "-Wvarargs","-Wattributes","-Wunused-label","-Wno-unused-label","-Wall","-Wextra","-W","-fno-strict-aliasing",
+    "-Woverflow","-Wswitch-outside-range",
     "-fbuiltin","-fno-builtin","-fno-builtin-alloca","-fno-stack-protector","-fcf-protection=none",
     "-ffunction-sections","-fno-function-sections","-fdata-sections","-fno-data-sections",NULL};
 static const char *const frontend_params[]={
