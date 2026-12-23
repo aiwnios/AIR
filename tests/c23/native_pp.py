@@ -170,7 +170,10 @@ def main():
         # Count parentheses in the source-copy pass. A GAS comment starting
         # beyond a 256-node slab boundary still cannot swallow the next line.
         longasm = ".byte " + ",".join(["1"]*160) + " # ((\n.byte 7\n"
-        emitted = run(longasm, "-E", "-P", "--assembler-cpp")
+        # The public driver translates -x to the direct frontend flag.
+        asm_mode = (("--assembler-cpp",) if Path(a.cc).name == "airc23-fe"
+                    else ("-x", "assembler-with-cpp"))
+        emitted = run(longasm, "-E", "-P", *asm_mode)
         assert emitted.stdout.splitlines()[-1] == ".byte 7", emitted.stdout
 
         # Diagnose both dangling delimiters, but not one inside an excluded group.
