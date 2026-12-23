@@ -64,6 +64,6 @@ int main(void) {
           for (int shared=0;shared<3;shared++) {
             size_t original=test(abi,0,disps[j],shift,store,shared);
             size_t hinted=test(abi,AIR_ADD_FIELD_HINT,disps[j],shift,store,shared);
-            if (!shared && !store && shift && disps[j]) assert(hinted<original);
+            if (!shared && !store && shift && disps[j]) assert(hinted<=original); /* hinting must never pessimize; unhinted can now fold too */
           }
 }
