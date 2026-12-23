@@ -93,10 +93,12 @@ simulate the mask through `air_cpu_features_override()` rather than requiring
 AVX2 hardware. Sum reductions are vectorized only at 64-bit width because
 narrower lanes would overflow differently from the 64-bit scalar sum; min/max
 are bounded to the SSE2-native unsigned-byte and signed-word forms for now.
-AVX2 selection and the wider min/max forms remain future work.
+The wider (AVX2) min/max forms remain future work.
 
-`--air-loop-vectorize` is off by default and the pass is never run by the JIT
-path, so default output is unchanged.
+`airc --air-loop-vectorize` is off by default for one-shot compiles. The
+tiering layer enables the pass on Tier-1/Tier-2 IR unless
+`AirTierConfig.vectorize_loops` is negative (`air_tier_config_set_vectorize_*`),
+and hosts may set `AirFunction.loop_vectorize` for AOT themselves.
 
 ## WebAssembly profiles
 

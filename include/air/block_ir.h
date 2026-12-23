@@ -251,7 +251,7 @@ static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int a
     return 1;
   switch (v->op) {
   case AIR_IMM: return single && v->imm <= UINT32_MAX;
-  case AIR_ARG: return single && f->param_f64[v->imm];
+  case AIR_ARG: return single && f->param_f64 && f->param_f64[v->imm];
   case AIR_CALL: return single && f->calls[v->aux].ret_f64;
   case AIR_COPY: case AIR_FNEG: case AIR_FABS: case AIR_FSQRT:
     return single && a == AIR_F32;

@@ -7,7 +7,8 @@ optimizations, register allocation, instruction selection, and emission.
 Aiwnios still owns the frontend, runtime, symbol binding, and executable memory.
 
 The standalone C11 library also works without Aiwnios. Its targets are
-x86-64 (SysV and Win64), AArch64, RV64GC (LP64D), Wasm32, and Wasm64.
+x86-64 (SysV and Win64), AArch64, RV64GC (LP64D), Linux-on-Z s390x (64-bit
+big-endian ELF), Elbrus E2K (VLIW, jump-only guest ABI), Wasm32, and Wasm64.
 A separate JVM emitter writes a class file for a scalar AIR function.
 
 ## What we use it for

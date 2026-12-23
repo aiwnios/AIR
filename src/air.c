@@ -3,6 +3,7 @@
 #include "air/block_vectorize.h"
 #include "air/block_unroll.h"
 #include "air/block_vectorize_counted.h"
+#include "air/tier.h"
 
 static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out, int low_level) {
   return f && out && !out->bytes && !out->size && f->block &&
@@ -25,6 +26,11 @@ int air_abi_resolve_for_function(const AirFunction *f, AirAbiProfile *out) {
 
 /* input_verified: the caller produced f with a transform that already ran
    air_valid on its output, so the entry re-validation is redundant. */
+static int air_target_no_sse(const AirFunction *f, AirTarget target) {
+  return f->x64_no_sse &&
+         (target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64);
+}
+
 static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize,
                         int input_verified) {
@@ -110,12 +116,15 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1);
       free(widened.v);
       free(widened.block);
-      if (ok) return 1;
+      if (ok) {
+        f->x64_frame_base_disp=widened.x64_frame_base_disp;
+        return 1;
+      }
       if (error) *error=(AirCompileError){0};
     }
   }
 #endif
-  if (vectorize && f->loop_vectorize && !f->x64_no_sse) {
+  if (vectorize && f->loop_vectorize && !air_target_no_sse(f, target)) {
     AirFunction widened;
     if (air_vectorize_counted_loop(f,&widened,target)) {
       int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1);
@@ -128,7 +137,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       if (error) *error=(AirCompileError){0}; /* Optional opt-in transform. */
     }
   }
-  if (vectorize && f->is_aot && f->use_cfg_analysis && !f->x64_no_sse &&
+  if (vectorize && f->is_aot && f->use_cfg_analysis && !air_target_no_sse(f, target) &&
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;
     if (air_vectorize_frame_copy(f,&widened)) {
@@ -313,17 +322,22 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
       ok &= w.param_stack != NULL;
     }
   }
+  if (ok && f->nasms) {
+    w.asms = copy_array(f->asms, f->nasms, sizeof *f->asms);
+    ok &= w.asms != NULL;
+    if (w.asms) {
+      w.nasms = f->nasms;
+      for (unsigned i = 0; i < f->nasms; i++) w.asms[i].bytes = NULL;
+      for (unsigned i = 0; ok && i < f->nasms; i++) {
+        if (!f->asms[i].len) continue;
+        if (!f->asms[i].bytes) { ok = 0; break; }
+        w.asms[i].bytes = copy_array(f->asms[i].bytes, f->asms[i].len, 1);
+        ok &= w.asms[i].bytes != NULL;
+      }
+    }
+  }
   if (ok) ok = air_compile(target, &w, out);
-  free(w.v);
-  free(w.block);
-  free(w.switches);
-  free(w.switch_cases);
-  free(w.vars);
-  free(w.calls);
-  free(w.call_args);
-  free(w.param_f64);
-  free(w.param_restrict);
-  free((void *)w.param_stack);
+  air_function_free(&w);
   return ok;
 }
 

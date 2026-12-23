@@ -820,13 +820,15 @@ AirCirEffects air_cir_compute_effects(const AirCirArena *a, const AirCirNode *n)
     fx.hazard_flags |= AIR_CIR_HAZ_MEM_BARRIER | AIR_CIR_HAZ_ALIAS_UNKNOWN;
     break;
 
-  case AIR_CIR_OP_TLS_ADDR:
+  case AIR_CIR_OP_TLS_ADDR: {
+    uint8_t tls_target = a ? a->target : (uint8_t)AIR_CIR_TARGET_X86_64;
     fx.mem = AIR_CIR_MEM_READ;
     fx.ctrl = AIR_CIR_CTRL_CALL;
-    fx.reg.gpr_clobber |= AIR_CIR_X64_SYSV_CALL_CLOBBER;
+    fx.reg.gpr_clobber |= cir_call_clobber_gpr(tls_target, n->node_flags);
     fx.reg.flags_write |= AIR_CIR_FLAGS_ALL;
     fx.hazard_flags |= AIR_CIR_HAZ_MEM_BARRIER | AIR_CIR_HAZ_REG_BARRIER;
     break;
+  }
 
   case AIR_CIR_OP_VECTOR_CMP:
   case AIR_CIR_OP_VECTOR_SHR_BYTES:
@@ -1399,7 +1401,7 @@ bool air_cir_build_hazard_certificate(const AirCirArena *a, uint32_t block_id,
                                       const int32_t *cir_to_air,
                                       const AirFunction *air,
                                       AirCirHazardCertificate *out) {
-  if (!a || !out)
+  if (!a || !out || !a->hazards_valid)
     return false;
   memset(out, 0, sizeof(*out));
   if (block_id == 0 || block_id > a->nblocks)

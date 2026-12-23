@@ -190,7 +190,7 @@ static inline int air_aa_call_may_write_frame(const AirCall *c) {
  * that an object modified through one restrict pointer is not accessed
  * through an unrelated one.
  *
- * Building the facts is a bounded may-analysis (air_aa_facts_build, src/aa.c);
+ * Building the facts is a bounded may-analysis (air_aa_facts_build, include/air/block_aa.h);
  * querying them is pure and allocation-free. Anything the analysis cannot
  * attribute is root 0 and aliases everything, exactly like an unknown frame
  * range. The facts never claim object boundaries: a root identifies a

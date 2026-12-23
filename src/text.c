@@ -1,4 +1,4 @@
-/* Canonical AIR 3 assembler: all source forms build the same AirFunction. */
+/* Canonical AIR 3 / 3.1 assembler: all source forms build the same AirFunction. */
 #include "air/air.h"
 #include "air/text.h"
 #include "air/block_ir.h"
@@ -25,7 +25,9 @@ static int number(const char *s, unsigned limit, unsigned *n) {
   unsigned long x = 0;
   if (!isdigit((unsigned char)*s)) return 0;
   for (; isdigit((unsigned char)*s); s++) {
-    x = x * 10 + (unsigned)(*s - '0');
+    unsigned digit = (unsigned)(*s - '0');
+    if (x > (ULONG_MAX - digit) / 10u) return 0;
+    x = x * 10u + digit;
     if (x >= limit) return 0;
   }
   if (*s) return 0;

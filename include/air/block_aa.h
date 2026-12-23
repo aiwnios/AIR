@@ -74,6 +74,21 @@ static inline void aa_mark_escaped(AirAaFacts *fa, unsigned value) {
   if (r) fa->root_clean[r - 1] = 0;
 }
 
+/* Return the call record for an AIR_CALL value only when its index and
+ * argument slice are in bounds (air_aa_facts_build may see skip_verify IR). */
+static inline const AirCall *aa_call_record(const AirFunction *f,
+                                            const AirValue *v) {
+  if (!f || !f->calls || v->aux < 0 || (unsigned)v->aux >= f->ncalls)
+    return NULL;
+  const AirCall *c = &f->calls[(unsigned)v->aux];
+  if (c->nargs && (!f->call_args || c->arg_start > f->ncall_args ||
+                   c->nargs > f->ncall_args - c->arg_start))
+    return NULL;
+  if (c->has_vargc_val && c->vargc_val >= f->nv)
+    return NULL;
+  return c;
+}
+
 static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
   if (!out) return 0;
   *out = (AirAaFacts){0};
@@ -138,7 +153,8 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
         }
       }
       if (v->op == AIR_CALL) {
-        const AirCall *c = &f->calls[v->aux];
+        const AirCall *c = aa_call_record(f, v);
+        if (!c) { bad = 1; continue; }
         if ((!c->is_short && aa_home_overlaps(f, v->a, 8, homes[h].off)) ||
             (c->has_vargc_val && aa_home_overlaps(f, c->vargc_val, 8, homes[h].off)))
           bad = 1;
@@ -293,7 +309,11 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
   for (unsigned u = 0; u < nv; u++) {
     const AirValue *v = &f->v[u];
     if (v->op == AIR_CALL) {
-      const AirCall *c = &f->calls[v->aux];
+      const AirCall *c = aa_call_record(f, v);
+      if (!c) {
+        for (unsigned r = 0; r < nr; r++) fa.root_clean[r] = 0;
+        continue;
+      }
       if (!c->is_short) aa_mark_escaped(&fa, v->a);
       if (c->has_vargc_val) aa_mark_escaped(&fa, c->vargc_val);
       for (unsigned j = 0; j < c->nargs; j++)
@@ -437,8 +457,8 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
     AirValue *v = &f->v[i];
     if (v->op == AIR_NOP) continue;
     if (v->op == AIR_CALL) {
-      if (v->aux >= f->ncalls) continue;
-      AirCall *c = &f->calls[v->aux];
+      if (v->aux < 0 || (unsigned)v->aux >= f->ncalls) continue;
+      AirCall *c = &f->calls[(unsigned)v->aux];
       if (!c->is_short && v->a < f->nv && replacement[v->a])
         v->a = replacement[v->a];
       if (c->has_vargc_val && c->vargc_val < f->nv && replacement[c->vargc_val])

@@ -166,17 +166,28 @@ static int grow_array(void **ptr, size_t *cap, size_t need, size_t elem_size) {
   return 1;
 }
 
-static void rebase_str_ptrs(AirReflectRegistry *reg, const char *old_base) {
+/* Rebase a name that pointed into the old [old_base, old_base+old_len) pool.
+ * Integer addresses are compared because the old allocation is already freed;
+ * names outside that range (NULL, static strings) are left untouched. */
+static char *rebase_one(char *p, uintptr_t old_base, size_t old_len,
+                        uintptr_t new_base) {
+  uintptr_t addr = (uintptr_t)p;
+  if (!p || addr < old_base || addr - old_base >= old_len) return p;
+  return (char *)(addr - old_base + new_base);
+}
+
+static void rebase_str_ptrs(AirReflectRegistry *reg, const char *old_base,
+                            size_t old_len) {
   if (!old_base || old_base == reg->str_pool) return;
-  ptrdiff_t delta = reg->str_pool - old_base;
-  for (size_t i = 0; i < reg->type_count; ++i)
-    if (reg->types[i].name) reg->types[i].name += delta;
-  for (size_t i = 0; i < reg->member_count; ++i)
-    if (reg->members[i].name) reg->members[i].name += delta;
-  for (size_t i = 0; i < reg->enum_val_count; ++i)
-    if (reg->enum_vals[i].name) reg->enum_vals[i].name += delta;
-  for (size_t i = 0; i < reg->func_count; ++i)
-    if (reg->funcs[i].name) reg->funcs[i].name += delta;
+  uintptr_t old_u = (uintptr_t)old_base, new_u = (uintptr_t)reg->str_pool;
+#define AIR_REBASE(arr, n) \
+  for (size_t i = 0; i < reg->n; ++i) \
+    reg->arr[i].name = rebase_one(reg->arr[i].name, old_u, old_len, new_u)
+  AIR_REBASE(types, type_count);
+  AIR_REBASE(members, member_count);
+  AIR_REBASE(enum_vals, enum_val_count);
+  AIR_REBASE(funcs, func_count);
+#undef AIR_REBASE
 }
 
 /* (Re)build the string dedupe index from the current arena. Offsets, not
@@ -219,7 +230,7 @@ static const char *intern_str(AirReflectRegistry *reg, const char *s) {
     if (!grow_array((void **)&reg->str_pool, &reg->str_cap, 256, 1)) return NULL;
     reg->str_pool[0] = '\0';
     reg->str_len = 1;
-    rebase_str_ptrs(reg, old);
+    rebase_str_ptrs(reg, old, 0);
   }
   if (!len) return reg->str_pool;
   if (!reg->str_hash_cap || (reg->str_hash_count + 1) * 2 > reg->str_hash_cap) {
@@ -239,8 +250,9 @@ static const char *intern_str(AirReflectRegistry *reg, const char *s) {
   if (len > SIZE_MAX - 1 - reg->str_len) return NULL;
   size_t need = reg->str_len + len + 1;
   char *old = reg->str_pool;
+  size_t old_len = reg->str_len;
   if (!grow_array((void **)&reg->str_pool, &reg->str_cap, need, 1)) return NULL;
-  rebase_str_ptrs(reg, old);
+  rebase_str_ptrs(reg, old, old_len);
   size_t offset = reg->str_len;
   char *dst = reg->str_pool + offset;
   memcpy(dst, s, len + 1);

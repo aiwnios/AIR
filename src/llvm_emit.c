@@ -139,6 +139,19 @@ static void lb_coerce_to_f64(AirLlvmBuf *b, unsigned dst_tmp, unsigned src_id,
   }
 }
 
+static void lb_coerce_to_f32(AirLlvmBuf *b, unsigned dst_tmp, unsigned src_id,
+                             AirType src_t) {
+  if (src_t == AIR_F32) {
+    lb_printf(b, "  %%cf%u = fadd float %%v%u, -0.0\n", dst_tmp, src_id);
+  } else if (src_t == AIR_F64) {
+    lb_printf(b, "  %%cf%u = fptrunc double %%v%u to float\n", dst_tmp, src_id);
+  } else {
+    lb_printf(b, "  %%cft%u = trunc i64 %%v%u to i32\n"
+                 "  %%cf%u = bitcast i32 %%cft%u to float\n",
+              dst_tmp, src_id, dst_tmp, dst_tmp);
+  }
+}
+
 const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
                                  const AirFunction *f,
                                  const AirLlvmOptions *opts,
@@ -494,6 +507,12 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
           lb_coerce_to_f64(&buf, td, v->c, f->v[v->c].type);
           lb_printf(&buf, "  %%v%u = select i1 %%sc%u, double %%cf%u, double %%cf%u\n",
                     i, i, tb, td);
+        } else if (vt == AIR_F32) {
+          unsigned tb = ++tmp_seq, td = ++tmp_seq;
+          lb_coerce_to_f32(&buf, tb, v->b, f->v[v->b].type);
+          lb_coerce_to_f32(&buf, td, v->c, f->v[v->c].type);
+          lb_printf(&buf, "  %%v%u = select i1 %%sc%u, float %%cf%u, float %%cf%u\n",
+                    i, i, tb, td);
         } else {
           unsigned tb = ++tmp_seq, td = ++tmp_seq;
           lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
@@ -595,13 +614,25 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
       case AIR_BITCAST_I2F: {
         unsigned ta = ++tmp_seq;
         lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
-        lb_printf(&buf, "  %%v%u = bitcast i64 %%ci%u to double\n", i, ta);
+        if (vt == AIR_F32) {
+          lb_printf(&buf, "  %%bf%u = trunc i64 %%ci%u to i32\n"
+                          "  %%v%u = bitcast i32 %%bf%u to float\n",
+                    i, ta, i, i);
+        } else {
+          lb_printf(&buf, "  %%v%u = bitcast i64 %%ci%u to double\n", i, ta);
+        }
         break;
       }
       case AIR_BITCAST_F2I: {
-        unsigned ta = ++tmp_seq;
-        lb_coerce_to_f64(&buf, ta, v->a, f->v[v->a].type);
-        lb_printf(&buf, "  %%v%u = bitcast double %%cf%u to i64\n", i, ta);
+        if (f->v[v->a].type == AIR_F32) {
+          lb_printf(&buf, "  %%bf%u = bitcast float %%v%u to i32\n"
+                          "  %%v%u = zext i32 %%bf%u to i64\n",
+                    i, v->a, i, i);
+        } else {
+          unsigned ta = ++tmp_seq;
+          lb_coerce_to_f64(&buf, ta, v->a, f->v[v->a].type);
+          lb_printf(&buf, "  %%v%u = bitcast double %%cf%u to i64\n", i, ta);
+        }
         break;
       }
       case AIR_LOAD: {

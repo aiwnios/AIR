@@ -11,6 +11,23 @@ static int no_fp_abi(const AirFunction *f, unsigned abi, int floating) {
       ((abi&3)==AIR_ABI_SSE || (abi>>2)==AIR_ABI_SSE))))return 0;
   return 1;
 }
+static int x64_op_requires_sse(AirOp op) {
+  switch (op) {
+  case AIR_V128_BIN_MEM:
+  case AIR_V128_LANE_MEM:
+  case AIR_V128_FMA_ACCUM_MEM:
+  case AIR_V256_LANE_MEM:
+  case AIR_X64_V256_CMP:
+  case AIR_X64_V256_MOVEMASK:
+  case AIR_V128_LOAD:
+  case AIR_V128_STORE:
+  case AIR_V128_BIN_RR:
+    return 1;
+  default:
+    return op >= AIR_X64_V128_CMP && op <= AIR_X64_V128_MOVNTDQ;
+  }
+}
+
 static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
   if(f->x64_gnu_setjmp&&(AIR_X64_WIN64||!f->has_setjmp||f->x64_realign_rsp))
     return air_compile_fail(error,"GNU setjmp requires the standard x86-64 SysV stack layout",0);
@@ -26,9 +43,8 @@ static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
       if(f->param_f64[p])return air_compile_fail(error,"parameter requires a disabled SSE register",0);
     for(unsigned i=0;i<f->nv;i++){
       const AirValue *v=&f->v[i];
-      if(f->x64_no_sse && (air_is_float_type(v->type) || v->op==AIR_V128_BIN_MEM ||
-          v->op==AIR_V128_LANE_MEM ||
-          (v->op>=AIR_X64_V128_CMP && v->op<=AIR_X64_V128_MOVNTDQ)))
+      if(f->x64_no_sse && (air_is_float_type(v->type) || v->type==AIR_V128 ||
+          x64_op_requires_sse(v->op)))
         return air_compile_fail(error,"SSE instruction required but disabled",v->line);
       if(v->op==AIR_CALL){
         const AirCall *c=&f->calls[v->aux];
@@ -157,7 +173,11 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
   /* Slot-branch rewriting above can leave whole blocks unreachable after the
    * shared optimizer's own cleanup already ran; drop them before scheduling. */
   if (ok) (void)air_remove_unreachable_blocks(f, &a);
-  ok = ok && air_schedule(f, &a, sched_target, sched_mode, NULL);
+  /* Honor frontend CIR hazard certificates like the RISC scheduler does. */
+  AirSchedTarget tgt = air_sched_target_default(sched_target);
+  tgt.hazard_certs = f->cir_hazard_certs;
+  tgt.nhazard_certs = f->ncir_hazard_certs;
+  ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode, NULL);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);
   air_release_allocation(&a);

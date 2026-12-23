@@ -4903,8 +4903,10 @@ static inline unsigned air_cv_target_features(const AirFunction *f,
                                               AirTarget target) {
   if (target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64)
     return AIR_CPU_SIMD128;
-  if (!f->is_aot) return air_cpu_features();
   if (target == AIR_TARGET_AARCH64) return AIR_CPU_ASIMD;
+  if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64)
+    return 0;
+  if (!f->is_aot) return air_cpu_features();
   unsigned features = AIR_CPU_SSE2;
   if (f->march_explicit) {
     if (f->target_features & AIR_FEATURE_SSE4_1) features |= AIR_CPU_SSE4_1;
