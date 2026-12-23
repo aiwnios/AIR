@@ -586,6 +586,13 @@ static void check_loop_phi(void) {
   }
   memcpy(f->v,saved,sizeof saved);
   memcpy(f->block,blocks,sizeof blocks);
+  /* A guard-style preheader: one arm enters the header, the other leaves
+   * the loop. It is still the unique outside entry. */
+  f->block[LP_PRE].exit=AIR_JNZ; f->block[LP_PRE].result=4;
+  f->block[LP_PRE].target=LP_RETURN;
+  assert(air_match_phi_operands(f,LP_HEAD,7,&fact));
+  memcpy(f->v,saved,sizeof saved);
+  memcpy(f->block,blocks,sizeof blocks);
   /* Both producers qualify, but an out-of-loop user forbids the edit. */
   f->v[13]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=3};
   assert(air_match_phi_operands(f,LP_HEAD,7,&fact));

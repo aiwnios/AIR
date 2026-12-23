@@ -11,7 +11,7 @@ typedef struct {
   uint64_t members[AIR_CFG_MAX_BLOCKS]; /* Union of natural loops per header. */
   uint8_t idom[AIR_CFG_MAX_BLOCKS];     /* Entry dominates itself. */
   uint8_t entry_pred[AIR_CFG_MAX_BLOCKS]; /* Unique outside predecessor, or none. */
-  uint64_t dedicated_preheaders;         /* Header bits: predecessor has one exit. */
+  uint64_t dedicated_preheaders;         /* Header bits: unique outside entry block. */
 } AirCfg;
 
 static inline uint64_t air_cfg_bit(unsigned block) {
@@ -256,7 +256,15 @@ static inline int air_cfg_analyze_predecessors(const AirFunction *f,AirCfg *cfg,
       AirExit exit = f->block[pre].exit;
       if (pre == cfg->idom[header]) {
         cfg->entry_pred[header] = pre;
-        if (exit == AIR_JMP || exit == AIR_NEXT)
+        /* Unconditional forwarders are the common case. A conditional
+         * preheader is still the unique outside edge into the header when
+         * exactly one arm enters it: the slot values on that edge are well
+         * defined, and the other arm cannot re-enter the loop without
+         * becoming an outside predecessor of a member (which the consumers
+         * check). Duplicate arms are a single edge and are not marked. */
+        int one_arm = exit == AIR_JNZ &&
+                      ((f->block[pre].target == header) != (pre + 1 == header));
+        if (exit == AIR_JMP || exit == AIR_NEXT || one_arm)
           cfg->dedicated_preheaders |= head;
       }
     }
