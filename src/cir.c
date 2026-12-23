@@ -100,6 +100,7 @@ void air_cir_reset(AirCirArena *a, AirCirDialect dialect) {
   a->nasms = 0;
   a->nhazards = 0;
   a->hazards_valid = 0;
+  a->hazards_by_block = 0;
   a->order_dirty = 0;
   if (!a->chunk || a->nchunk == 0) {
     if (!cir_order_reserve(a, 64) || !cir_add_chunk(a))
@@ -1103,6 +1104,7 @@ static AirCirAliasKind cir_mem_alias(const AirCirArena *a,
  * a real interaction always survives into the slow path. */
 typedef struct {
   uint8_t mem;      /* any memory effect */
+  uint8_t mw;       /* memory write/alloc/opaque: read-read pairs cannot hazard */
   uint8_t special;  /* volatile/atomic/barrier/opaque/ctrl: use the slow path */
   uint64_t r, w;    /* physical register read / write masks (banks OR-ed) */
 } HazClass;
@@ -1127,6 +1129,7 @@ static bool cir_analyze_range(AirCirArena *a, int32_t start_pos, int32_t end_pos
     n->hazard_flags = fxs[i].hazard_flags;
     HazClass *hc = &cls[i];
     hc->mem = fxs[i].mem != AIR_CIR_MEM_NONE;
+    hc->mw = hc->mem && cir_is_mem_write(&fxs[i]);
     hc->special = (fxs[i].hazard_flags &
                    (AIR_CIR_HAZ_VOLATILE | AIR_CIR_HAZ_ATOMIC |
                     AIR_CIR_HAZ_MEM_BARRIER | AIR_CIR_HAZ_CTRL_BARRIER |
@@ -1158,7 +1161,8 @@ static bool cir_analyze_range(AirCirArena *a, int32_t start_pos, int32_t end_pos
        * participant, no physical-register overlap and no SSA use means no
        * hazard edge can be produced by any of the rules below. */
       const HazClass *cu = &cls[i], *cv = &cls[j];
-      if (!(cu->mem && cv->mem) && !cu->special && !cv->special &&
+      if (!(cu->mem && cv->mem && (cu->mw || cv->mw)) &&
+          !cu->special && !cv->special &&
           !((cu->w & cv->r) | (cu->r & cv->w)) &&
           !cir_node_uses_value(a, v, uid))
         continue;
@@ -1299,6 +1303,7 @@ bool air_cir_analyze_hazards(AirCirArena *a) {
     air_cir_rebuild_order(a);
   a->nhazards = 0;
   a->hazards_valid = 0;
+  a->hazards_by_block = 0;
 
   if (a->n_order <= 1) {
     a->hazards_valid = 1;
@@ -1313,11 +1318,17 @@ bool air_cir_analyze_hazards(AirCirArena *a) {
     int32_t end = pos;
     while (end + 1 < a->n_order && air_cir_node(a, a->order[end + 1])->block == blk)
       ++end;
+    uint32_t first = a->nhazards;
     if (!cir_analyze_range(a, pos, end))
       return false;
+    if (blk >= 1 && blk <= a->nblocks) {
+      a->blocks[blk - 1u].hazard_first = first;
+      a->blocks[blk - 1u].hazard_count = a->nhazards - first;
+    }
     pos = end + 1;
   }
 
+  a->hazards_by_block = 1;
   a->hazards_valid = 1;
   return true;
 }
@@ -1431,7 +1442,16 @@ bool air_cir_build_hazard_certificate(const AirCirArena *a, uint32_t block_id,
     if (air_id >= 0 && air && (unsigned)air_id < air->nv)
       out->air_fps[i] = air_value_fingerprint(&air->v[air_id]);
   }
-  for (uint32_t e = 0; e < a->nhazards; ++e) {
+  uint32_t hfirst = 0, hcount = a->nhazards;
+  if (a->hazards_by_block) {
+    hfirst = blk->hazard_first;
+    hcount = blk->hazard_count;
+    if (hfirst > a->nhazards || hcount > a->nhazards - hfirst) {
+      hfirst = 0;
+      hcount = a->nhazards;
+    }
+  }
+  for (uint32_t e = hfirst; e < hfirst + hcount; ++e) {
     uint32_t from = a->hazards[e].from, to = a->hazards[e].to;
     if (from > (uint32_t)a->n || to > (uint32_t)a->n)
       continue;

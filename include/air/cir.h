@@ -480,6 +480,11 @@ typedef struct {
   uint8_t nsucc;
   uint8_t pad[3];
   uint32_t source_block_id;
+  /* Range of this block's edges in arena->hazards[], filled by
+     air_cir_analyze_hazards().  Edges are produced block by block, so a
+     certificate does not have to rescan the whole function's graph. */
+  uint32_t hazard_first;
+  uint32_t hazard_count;
 } AirCirBlock;
 
 /* ---- Core Apter CIR Node (fixed-size record inside 256-node slabs) ---- */
@@ -560,6 +565,7 @@ typedef struct AirCirArena {
   uint8_t dialect;         /* primary producer dialect */
   uint8_t target;          /* AirCirTarget: register file for call effects */
   uint8_t hazards_valid;   /* 1 after air_cir_analyze_hazards() */
+  uint8_t hazards_by_block; /* AirCirBlock hazard ranges are current */
   uint8_t order_dirty;     /* 1 if nodes added/removed since last rebuild */
 } AirCirArena;
 
