@@ -4,6 +4,12 @@ option(AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE "Lower proven x64 dispatch-local 
 option(AIR_USE_MIMALLOC "Use bundled mimalloc in hosted AIRcc executables" ON)
 option(AIR_C23_DEFAULT_INTEGRATED_AS "Use AIR's integrated assembler by default on x86-64 ELF" ON)
 
+# The C23 compiler is a host tool: with AIR_BUILD_TOOLS=OFF nothing here has
+# a target to attach to. The options above stay registered for consistency.
+if(NOT AIR_BUILD_TOOLS)
+  return()
+endif()
+
 set(AIR_C23_WASI_HOST OFF)
 if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "WASI")
   set(AIR_C23_WASI_HOST ON)
