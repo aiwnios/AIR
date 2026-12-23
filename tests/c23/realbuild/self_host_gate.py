@@ -344,7 +344,7 @@ def main():
                 "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
                 "-DAIR_BUILD_C23=ON",
                 "-DAIR_USE_MIMALLOC=OFF",
-                "-DAIR_BUILD_TOOLS=OFF",
+                "-DAIR_BUILD_TOOLS=ON",
                 "-DAIR_BUILD_TESTS=OFF",
             ],
             cwd=out,
