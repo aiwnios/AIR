@@ -1,10 +1,14 @@
 # x64 whole-function allocation and typed affinities
 
-The native SysV x86-64 experiment is opt-in with `--air-global-regalloc`.
-`--no-air-global-regalloc` and the default retain ordinary allocation. No
-fast-tier or optimization-level policy changes. Unsupported instructions,
-Win64 entry, explicit pins/asm, varargs, nonlocal transfers, and over-budget
-functions use the existing allocator. This is not a new ABI.
+The native SysV x86-64 whole-function allocator is selected at `-O3`
+(including AOT heavy mode); `--no-air-global-regalloc` opts out and
+`--air-global-regalloc` forces it at any level. `-O2` and below keep
+ordinary per-block allocation. The JIT tier API has no separate policy: the
+embedder controls the same `AirFunction.x64_opt_flags` bit for each compiled
+tier, so Tier 0/1 stay per-block unless the host sets it while Tier 2/3 can
+enable it through the same bit. Unsupported instructions, Win64 entry,
+explicit pins/asm, varargs, nonlocal transfers, and over-budget functions
+use the existing allocator. This is not a new ABI.
 
 ## What crosses edges
 
@@ -115,9 +119,10 @@ observed A/A noise band: lz4 1.04x, xxhash 1.00x, zlib 1.00x, kissfft 0.99x,
 qoi 1.05x, stb 0.99x, minimp3 0.97x, cjson 1.00x, lua 0.95x, sqlite-scan
 1.01x, sqlite-index 1.02x (ratios below 1 are faster with the global path).
 
-**Decision: keep `--air-global-regalloc` opt-in; do not enable it at `-O2`.**
-The code-quality change is small and mixed and the runtime difference is not
-distinguishable from noise, so there is no measured win that would justify
-making a large new allocation path the default. Revisit when a workload
-shows a reproducible runtime gain or the instruction-count regressions on
-large switch-heavy functions are understood.
+**Decision: enable the global path at `-O3`; keep it opt-in at `-O2`.**
+The O2 code-quality change is small and mixed and the runtime difference is
+not distinguishable from noise, so O2 keeps the classic allocator. O3 is the
+aggressive AOT tier and now uses the global path by default; an explicit
+`--no-air-global-regalloc` restores the classic allocator there. Revisit when
+a workload shows a reproducible runtime gain at O2 or the instruction-count
+regressions on large switch-heavy functions are understood.

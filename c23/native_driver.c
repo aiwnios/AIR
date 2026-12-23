@@ -1543,7 +1543,7 @@ static void help(void) {
          "  --air-strict-aliasing                  Use restrict-root alias facts and redundant load elimination (off by default)\n"
          "  --air-indirect-mem2reg / --no-air-...   CIR mem2reg across computed gotos (-O2 default)\n"
          "  --air-opt-stats                         Print per-function x64 spill statistics\n"
-         "  --air-global-regalloc / --no-air-global-regalloc  Whole-function register allocation\n\n"
+         "  --[no-]air-global-regalloc            Whole-function x64 register allocation (default at -O3)\n\n"
          "Linux x86-64 SysV. Links use GNU binutils and the system GCC link driver.");
 }
 #endif /* !AIR_C23_WASI_HOST */
