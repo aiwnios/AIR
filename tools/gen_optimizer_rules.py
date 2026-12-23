@@ -227,6 +227,10 @@ PROOFS = {
         "expr", ("int_type", "value", "value"), ("value", "value")),
     "double_complement_operands": ProofSignature(
         "expr", ("int_type", "value", "value")),
+    "low_byte_extension": ProofSignature(
+        "expr", ("int_type", "immediate"), ("immediate",)),
+    "nonnegative_compare_predicate": ProofSignature(
+        "expr", ("int_type", "predicate", "value", "value"), ("predicate",)),
     "minmax_select_pair": ProofSignature(
         "expr", ("int_type", "value", "value"), ("value", "value")),
     "select_neg_zero": ProofSignature(
@@ -406,7 +410,7 @@ EXPR_MATCH_CONSTRUCTORS = tuple(FIXED_EXPR) + (
     "one_hot_literal_compare", "logical_shift_mask_compare", "masked_zero_compare",
     "zero32_mask_compare", "xor_literal_compare", "compare_nar",
     "bit_select", "double_neg", "double_not", "demorgan_and", "demorgan_or",
-    "nested_zext", "nested_sext", "nested_shl", "nested_shr", "nested_sar", "zext_and_pair", "zext_or_pair", "zext_xor_pair", "sext_and_pair", "sext_or_pair", "sext_xor_pair", "udiv_pow2", "umod_pow2", "self_compare", *MINMAX_PAIR, "select_neg_zero", "negate_literal_compare", "not_zero_compare", "boolean_one_equality", "select_zero_one", "select_one_zero", "boolean_xor_one", "mask_one_nonzero_compare", "minmax_absorb", "minmax_bound_pair", "minmax_order_pair", "minmax_neg_pair", "or_xor", "and_not_xor", "or_decomposed", "xor_xor_or", "or_of_and_xor", "xor_and_xor", "or_and_not_xor", "bitfield_extract", "add_self", "sub_self_add", "sub_self_sub", "sub_sums_common", "sub_diffs_common", "add_neg", "sub_neg", "factored_mul_add", "factored_mul_sub", "mul_plus_self", "mul_double_neg", "shl_sub_factor", "nested_zext_sext", "nested_sext_zext", "boolean_ext", "icmp_extension_pair", "logical_inverse_and", "logical_inverse_or", "logical_inverse_xor", "zero_one_compare_equal", "zero_one_compare_not", "zero_one_multiply", "select_zero_one_value", "zero_one_add_one_keep", "zero_one_add_one_negate", "zero_one_or_sum", "zero_one_xor_one", "zero_one_one_minus", "zero_one_or_one", "zext_pair_compare", "sext_pair_compare", "masked_pair_compare", "mixed_extension_pair_compare", "shr_pair_compare", "sext_zext_chain_pair", "and_mask_compare", "or_mask_literal_compare", "shl_masked_compare", "shr_mask_compare", "shr_shl_pair", "shl_shr_pair", "shl_and_shr_chain", "add_literal_compare", "sub_literal_compare", "sub_addend", "sub_subtrahend", "sub_minuend", "add_complement", "complement_plus_one", "neg_minus_one", "and_or_sum", "or_and_difference", "and_xor_sum", "or_xor_difference", "double_complement_xor")
+    "nested_zext", "nested_sext", "nested_shl", "nested_shr", "nested_sar", "zext_and_pair", "zext_or_pair", "zext_xor_pair", "sext_and_pair", "sext_or_pair", "sext_xor_pair", "udiv_pow2", "umod_pow2", "self_compare", *MINMAX_PAIR, "select_neg_zero", "negate_literal_compare", "not_zero_compare", "boolean_one_equality", "select_zero_one", "select_one_zero", "boolean_xor_one", "mask_one_nonzero_compare", "minmax_absorb", "minmax_bound_pair", "minmax_order_pair", "minmax_neg_pair", "or_xor", "and_not_xor", "or_decomposed", "xor_xor_or", "or_of_and_xor", "xor_and_xor", "or_and_not_xor", "bitfield_extract", "add_self", "sub_self_add", "sub_self_sub", "sub_sums_common", "sub_diffs_common", "add_neg", "sub_neg", "factored_mul_add", "factored_mul_sub", "mul_plus_self", "mul_double_neg", "shl_sub_factor", "nested_zext_sext", "nested_sext_zext", "boolean_ext", "icmp_extension_pair", "logical_inverse_and", "logical_inverse_or", "logical_inverse_xor", "zero_one_compare_equal", "zero_one_compare_not", "zero_one_multiply", "select_zero_one_value", "zero_one_add_one_keep", "zero_one_add_one_negate", "zero_one_or_sum", "zero_one_xor_one", "zero_one_one_minus", "zero_one_or_one", "zext_pair_compare", "sext_pair_compare", "masked_pair_compare", "mixed_extension_pair_compare", "shr_pair_compare", "sext_zext_chain_pair", "and_mask_compare", "or_mask_literal_compare", "shl_masked_compare", "shr_mask_compare", "shr_shl_pair", "shl_shr_pair", "shl_and_shr_chain", "add_literal_compare", "sub_literal_compare", "sub_addend", "sub_subtrahend", "sub_minuend", "add_complement", "complement_plus_one", "neg_minus_one", "and_or_sum", "or_and_difference", "and_xor_sum", "or_xor_difference", "double_complement_xor", "xor_all_bits", "and_low_mask", "signed_compare")
 CFG_MATCH_CONSTRUCTORS = ("jump", "taken", "repeated_test", "bridge_branch", "phi_slot_read",
                           "phi_literal_branch", "byte_loop", "memory_loop", "restrict_byte_loop",
                           "byte_fill_loop", "terminal_branch", "popcount_loop")
@@ -3588,6 +3592,69 @@ ARITH_RECIPES = {
       %HIT%
       return ae_simplify_and_intern(ae, AIR_XOR, ty, x, y, AE_NONE, 0, 0,
                                     line, debug_location, t, rewrites);
+    }
+  }
+"""),
+    "xor_all_bits": ArithRecipe(
+        match=("int_type", "value", "immediate"),
+        proofs=(("rhs_is_all_bits", (0, 1, 2), ()),),
+        rewrite="bit_not_lhs", rewrite_refs=(0, 1),
+        body="""  /* xor_all_bits: x ^ -1 -> ~x. The unary complement is canonical and
+   * is the spelling the bitwise consumers already understand. */
+  if (op == AIR_XOR && ae_is_const(nb)) {
+    uint64_t all = w == 64 ? UINT64_MAX : (UINT64_C(1) << w) - 1;
+    if (ae_imm(ae, cb) == all) {
+      (*rewrites)++;
+      %HIT%
+      return ae_simplify_and_intern(ae, AIR_BNOT, ty, ca, AE_NONE, AE_NONE,
+                                    0, 0, line, debug_location, t, rewrites);
+    }
+  }
+"""),
+    "and_low_mask": ArithRecipe(
+        match=("int_type", "value", "immediate"),
+        proofs=(("low_byte_extension", (0, 2), ("immediate",)),),
+        rewrite="zext_once", rewrite_refs=(0, 1, 3),
+        body="""  /* and_low_mask: x & ((1 << 8n) - 1) -> zext(x, n). The low-byte mask
+   * is exactly a zero extension, and extensions have more consumers. */
+  if (op == AIR_AND && ae_is_const(nb)) {
+    uint64_t m = ae_imm(ae, cb);
+    if (m == UINT64_C(0xff) || m == UINT64_C(0xffff) ||
+        m == UINT64_C(0xffffffff)) {
+      unsigned bytes = m == UINT64_C(0xff) ? 1 : m == UINT64_C(0xffff) ? 2 : 4;
+      if (bytes * 8 < w) {
+        (*rewrites)++;
+        %HIT%
+        return ae_simplify_and_intern(ae, AIR_ZEXT, ty, ca, AE_NONE, AE_NONE,
+                                      (int)bytes, 0, line, debug_location, t,
+                                      rewrites);
+      }
+    }
+  }
+"""),
+    "signed_compare": ArithRecipe(
+        match=("int_type", "predicate", "value", "value"),
+        proofs=(("nonnegative_compare_predicate", (0, 1, 2, 3), ("predicate",)),),
+        rewrite="compare_values", rewrite_refs=(0, 4, 2, 3),
+        body="""  /* signed_compare: x <s y -> x <u y when both operands are known
+   * nonnegative. Only ordered predicates change; EQ/NE are unaffected. */
+  if (op == AIR_ICMP &&
+      ae_type_width(ae_type(na)) == ae_type_width(ae_type(nb)) &&
+      ae_known_nonnegative(ae, ca, 4) && ae_known_nonnegative(ae, cb, 4)) {
+    AirCc cc = (AirCc)aux, adjusted = cc;
+    switch (cc) {
+    case AIR_CC_SLT: adjusted = AIR_CC_ULT; break;
+    case AIR_CC_SLE: adjusted = AIR_CC_ULE; break;
+    case AIR_CC_SGT: adjusted = AIR_CC_UGT; break;
+    case AIR_CC_SGE: adjusted = AIR_CC_UGE; break;
+    default: break;
+    }
+    if (adjusted != cc) {
+      (*rewrites)++;
+      %HIT%
+      return ae_simplify_and_intern(ae, AIR_ICMP, ty, ca, cb, AE_NONE,
+                                    (int)adjusted, 0, line, debug_location, t,
+                                    rewrites);
     }
   }
 """),

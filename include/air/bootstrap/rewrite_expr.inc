@@ -1830,4 +1830,52 @@ case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return mask 
                                     line, debug_location, t, rewrites);
     }
   }
+  /* xor_all_bits: x ^ -1 -> ~x. The unary complement is canonical and
+   * is the spelling the bitwise consumers already understand. */
+  if (op == AIR_XOR && ae_is_const(nb)) {
+    uint64_t all = w == 64 ? UINT64_MAX : (UINT64_C(1) << w) - 1;
+    if (ae_imm(ae, cb) == all) {
+      (*rewrites)++;
+      air_rule_hit(AIR_RULE_STAT_xor_all_bits_to_not);
+      return ae_simplify_and_intern(ae, AIR_BNOT, ty, ca, AE_NONE, AE_NONE,
+                                    0, 0, line, debug_location, t, rewrites);
+    }
+  }
+  /* and_low_mask: x & ((1 << 8n) - 1) -> zext(x, n). The low-byte mask
+   * is exactly a zero extension, and extensions have more consumers. */
+  if (op == AIR_AND && ae_is_const(nb)) {
+    uint64_t m = ae_imm(ae, cb);
+    if (m == UINT64_C(0xff) || m == UINT64_C(0xffff) ||
+        m == UINT64_C(0xffffffff)) {
+      unsigned bytes = m == UINT64_C(0xff) ? 1 : m == UINT64_C(0xffff) ? 2 : 4;
+      if (bytes * 8 < w) {
+        (*rewrites)++;
+        air_rule_hit(AIR_RULE_STAT_and_low_mask_to_zext);
+        return ae_simplify_and_intern(ae, AIR_ZEXT, ty, ca, AE_NONE, AE_NONE,
+                                      (int)bytes, 0, line, debug_location, t,
+                                      rewrites);
+      }
+    }
+  }
+  /* signed_compare: x <s y -> x <u y when both operands are known
+   * nonnegative. Only ordered predicates change; EQ/NE are unaffected. */
+  if (op == AIR_ICMP &&
+      ae_type_width(ae_type(na)) == ae_type_width(ae_type(nb)) &&
+      ae_known_nonnegative(ae, ca, 4) && ae_known_nonnegative(ae, cb, 4)) {
+    AirCc cc = (AirCc)aux, adjusted = cc;
+    switch (cc) {
+    case AIR_CC_SLT: adjusted = AIR_CC_ULT; break;
+    case AIR_CC_SLE: adjusted = AIR_CC_ULE; break;
+    case AIR_CC_SGT: adjusted = AIR_CC_UGT; break;
+    case AIR_CC_SGE: adjusted = AIR_CC_UGE; break;
+    default: break;
+    }
+    if (adjusted != cc) {
+      (*rewrites)++;
+      air_rule_hit(AIR_RULE_STAT_signed_compare_nonnegative);
+      return ae_simplify_and_intern(ae, AIR_ICMP, ty, ca, cb, AE_NONE,
+                                    (int)adjusted, 0, line, debug_location, t,
+                                    rewrites);
+    }
+  }
 #endif
