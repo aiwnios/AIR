@@ -89,6 +89,25 @@ static void check_planner(void) {
   air_x64_icache_plan_dispose(&p);
 }
 
+/* The BTB conflict model must group targets by 256B window, not by their
+ * offset inside the window. */
+static void check_btb_windows(void) {
+  AirFunction f = {.nb = 2};
+  unsigned order[2] = {0, 1};
+  double weight[2] = {1.0, 1.0};
+  uint8_t hot[2] = {1, 1};
+  unsigned conflicts = 0;
+  static const uint32_t same_window[2] = {100, 100}; /* both in [0,256) */
+  air_x64_icache_line_cost(&f, order, weight, same_window, NULL, NULL, hot,
+                           NULL, &conflicts);
+  assert(conflicts == 1);
+  static const uint32_t split[2] = {256, 256}; /* distinct windows, same offset */
+  conflicts = 0;
+  air_x64_icache_line_cost(&f, order, weight, split, NULL, NULL, hot,
+                           NULL, &conflicts);
+  assert(conflicts == 0);
+}
+
 /* Counted loop with a cold return. n in the arg; the entry block is a chain
  * of live doublings so it is wide enough that aligning the loop to a 64B line
  * actually saves a line. The loop counts down and the exit returns 10. */
@@ -235,6 +254,7 @@ static void check_env_overrides(void) {
 
 int main(void) {
   check_planner();
+  check_btb_windows();
   check_code();
   check_env_overrides();
   printf("air_x64_icache_layout: ok\n");

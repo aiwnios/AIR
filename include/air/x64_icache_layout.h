@@ -465,7 +465,9 @@ static inline double air_x64_icache_line_cost(const AirFunction *f,
     cost += weight[k] * (double)span;
     lines += span;
     if (hot_target && hot_target[k]) {
-      unsigned key = off & 255;
+      /* BTB set of this target: the 256B window (modulo the 256-entry
+       * table). Targets in one window share a predictor index. */
+      unsigned key = (off >> 8) & 255u;
       if (bucket[key]) conflicts++;
       bucket[key] = 1;
     }
