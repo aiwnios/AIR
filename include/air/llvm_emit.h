@@ -38,14 +38,22 @@ typedef struct AirLlvmOptions {
   int win64_cc;          /* 1 = emit win64cc on function definitions & calls. */
 } AirLlvmOptions;
 
-/* Emit an AirFunction as a complete LLVM IR `define ... { ... }` function.
- * Buffers the entire function before writing to `out` so a declined function
- * never leaves partial IR in `out`.
- * Returns NULL on success, or a static diagnostic string explaining why the
- * function was declined. */
+/* Emit an AirFunction as a complete LLVM IR `define ... { ... }` function into
+ * a newly allocated NUL-terminated buffer (*out_str, *out_len). Caller frees
+ * *out_str with free(). Returns NULL on success, or a static diagnostic string
+ * explaining why the function was declined (*out_str is untouched on error). */
+const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
+                                 const AirFunction *f,
+                                 const AirLlvmOptions *opts,
+                                 const AirLlvmCallbacks *cb);
+
+/* Convenience wrapper that writes air_emit_llvm_fn_str() directly to `out`. */
 const char *air_emit_llvm_fn(FILE *out, const AirFunction *f,
                              const AirLlvmOptions *opts,
                              const AirLlvmCallbacks *cb);
+
+/* Return static string containing standard LLVM intrinsic declarations. */
+const char *air_llvm_intrinsics_str(void);
 
 /* Emit standard LLVM intrinsic declarations referenced by air_emit_llvm_fn(). */
 void air_emit_llvm_intrinsics(FILE *out);

@@ -113,10 +113,11 @@ static void lb_coerce_to_f64(AirLlvmBuf *b, unsigned dst_tmp, unsigned src_id,
   }
 }
 
-const char *air_emit_llvm_fn(FILE *out, const AirFunction *f,
-                             const AirLlvmOptions *opts,
-                             const AirLlvmCallbacks *cb) {
-  if (!out || !f || !opts || !opts->fn_name || !llvm_valid_ident(opts->fn_name))
+const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
+                                 const AirFunction *f,
+                                 const AirLlvmOptions *opts,
+                                 const AirLlvmCallbacks *cb) {
+  if (!out_str || !out_len || !f || !opts || !opts->fn_name || !llvm_valid_ident(opts->fn_name))
     return "invalid arguments";
   if (!f->nb || !f->nv) return "empty function";
   if (f->is_vararg) return "variadic function";
@@ -887,21 +888,40 @@ const char *air_emit_llvm_fn(FILE *out, const AirFunction *f,
   lb_printf(&buf, "}\n\n");
   if (buf.oom) err = "out of memory";
   if (!err) {
-    if (fwrite(buf.data, 1, buf.len, out) != buf.len) err = "write failed";
+    *out_str = buf.data;
+    *out_len = buf.len;
+    return NULL;
   }
   free(buf.data);
   return err;
 }
 
+const char *air_emit_llvm_fn(FILE *out, const AirFunction *f,
+                             const AirLlvmOptions *opts,
+                             const AirLlvmCallbacks *cb) {
+  if (!out) return "invalid arguments";
+  char *str = NULL;
+  size_t len = 0;
+  const char *err = air_emit_llvm_fn_str(&str, &len, f, opts, cb);
+  if (err) return err;
+  if (fwrite(str, 1, len, out) != len) err = "write failed";
+  free(str);
+  return err;
+}
+
+const char *air_llvm_intrinsics_str(void) {
+  return "declare double @llvm.fabs.f64(double)\n"
+         "declare float @llvm.fabs.f32(float)\n"
+         "declare double @llvm.sqrt.f64(double)\n"
+         "declare float @llvm.sqrt.f32(float)\n"
+         "declare i64 @llvm.fptosi.sat.i64.f64(double)\n"
+         "declare i64 @llvm.fptoui.sat.i64.f64(double)\n"
+         "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n"
+         "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
+         "declare void @llvm.trap()\n\n";
+}
+
 void air_emit_llvm_intrinsics(FILE *out) {
   if (!out) return;
-  fputs("declare double @llvm.fabs.f64(double)\n"
-        "declare float @llvm.fabs.f32(float)\n"
-        "declare double @llvm.sqrt.f64(double)\n"
-        "declare float @llvm.sqrt.f32(float)\n"
-        "declare i64 @llvm.fptosi.sat.i64.f64(double)\n"
-        "declare i64 @llvm.fptoui.sat.i64.f64(double)\n"
-        "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n"
-        "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
-        "declare void @llvm.trap()\n\n", out);
+  fputs(air_llvm_intrinsics_str(), out);
 }
