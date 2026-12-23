@@ -27,7 +27,7 @@
  * Returns 1 on success, 0 when the function is refused. */
 static int air_renumber_blocks(AirFunction *f, const unsigned *order) {
   if (!f || !f->nb || !f->block || !order) return 0;
-  if (f->block_counts || f->branch_prob || f->e2k_blocks) return 0;
+  if (f->block_counts || f->branch_prob || f->e2k_blocks || f->cir_hazard_certs) return 0;
   unsigned n = f->nb;
   unsigned char *seen = (unsigned char *)calloc(n, 1);
   unsigned *layout = (unsigned *)malloc(2u * n * sizeof *layout);
@@ -106,6 +106,8 @@ static int air_renumber_blocks(AirFunction *f, const unsigned *order) {
     if (arity >= 1) v->a = vmap[v->a];
     if (arity >= 2) v->b = vmap[v->b];
     if (arity == 3) v->c = vmap[v->c];
+    /* AIR_CALL has arity 0: its callee value lives in AirValue.a. */
+    if (v->op == AIR_CALL && !f->calls[v->aux].is_short) v->a = vmap[v->a];
     if (v->op == AIR_LADDR) v->aux = (int)newidx[(unsigned)v->aux];
   }
   for (unsigned j = 0; j < f->ncall_args; j++)
