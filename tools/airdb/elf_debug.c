@@ -1679,8 +1679,7 @@ static int cmp_func_addr(const void *a, const void *b) {
 }
 /* (addr,name) is a total order unless two entries are identical. */
 static inline int elf_func_less(ElfDbgFunction a, ElfDbgFunction b) {
-  if (a.addr != b.addr) return a.addr < b.addr;
-  return strcmp(a.name, b.name) < 0;
+  return cmp_func_addr(&a, &b) < 0;
 }
 AIR_DEFINE_SORT(elf_func_sort, ElfDbgFunction, elf_func_less)
 

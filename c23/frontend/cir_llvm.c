@@ -99,7 +99,7 @@ static int proto_order(const void *p,const void *q){
  * exists, the stable sort keeps its source order instead of qsort's arbitrary
  * permutation. The emitted set of names is unchanged. */
 static inline int llvm_proto_less(CirLLVMPrototype a,CirLLVMPrototype b){
-  return strcmp(a.name,b.name)<0;
+  return proto_order(&a,&b)<0;
 }
 AIR_DEFINE_SORT(llvm_proto_sort,CirLLVMPrototype,llvm_proto_less)
 static const char *prototype_types(CirLLVMPrototype *p,const Var *v){

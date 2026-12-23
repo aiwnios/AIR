@@ -153,7 +153,7 @@ static int place_fragment_order(const void *a,const void *b){
 /* CirAsm serials are unique per assembly TU, so this is a total order. */
 #include "air/sort.h"
 static inline int place_fragment_less(PlacementFragment a,PlacementFragment b){
-  return a.asm_info->serial<b.asm_info->serial;
+  return place_fragment_order(&a,&b)<0;
 }
 AIR_DEFINE_SORT(place_fragment_sort,PlacementFragment,place_fragment_less)
 static char *place_anchor(unsigned serial,size_t line){

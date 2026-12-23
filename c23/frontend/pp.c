@@ -2836,7 +2836,7 @@ static int compare_macro(const void *pa, const void *pb) {
 }
 /* Macro names are unique in the hash table (redefinition replaces or is
  * diagnosed), so ties cannot occur. */
-static inline int macro_less(Macro *a, Macro *b) { return strcmp(a->name, b->name) < 0; }
+static inline int macro_less(Macro *a, Macro *b) { return compare_macro(&a, &b) < 0; }
 AIR_DEFINE_SORT(macro_sort, Macro *, macro_less)
 void fe_dump_macros(FILE *out) {
   PP *p = dump_state;

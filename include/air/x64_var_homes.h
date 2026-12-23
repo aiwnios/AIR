@@ -13,8 +13,7 @@ static int x64vh_cmp(const void *pa, const void *pb) {
 }
 /* Score descending, id ascending: a total order (ids are unique). */
 static inline int x64vh_less(X64VHOrder a, X64VHOrder b) {
-  if (a.score != b.score) return a.score > b.score;
-  return a.id < b.id;
+  return x64vh_cmp(&a, &b) < 0;
 }
 AIR_DEFINE_SORT(x64vh_sort, X64VHOrder, x64vh_less)
 

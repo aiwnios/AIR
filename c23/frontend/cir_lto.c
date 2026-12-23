@@ -231,7 +231,7 @@ static int compare_names(const void *a,const void *b) {
   return strcmp(*(const char *const *)a,*(const char *const *)b);
 }
 /* The hash table already deduplicated these symbols, so names are unique. */
-static inline int lto_name_less(const char *a,const char *b){return strcmp(a,b)<0;}
+static inline int lto_name_less(const char *a,const char *b){return compare_names(&a,&b)<0;}
 AIR_DEFINE_SORT(lto_name_sort,const char *,lto_name_less)
 int cir_thin_export(FILE *out,const CirModule *m) {
   size_t bytes=export_defs(out,m,true)+1;

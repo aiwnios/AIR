@@ -71,14 +71,14 @@ static int pc_cmp(const void *a, const void *b) {
 }
 /* Export names may repeat; locate_export rejects ambiguity, so which
  * duplicate comes first does not matter. */
-static inline int hcrt_export_less(HcrtExport a,HcrtExport b){return strcmp(a.name,b.name)<0;}
+static inline int hcrt_export_less(HcrtExport a,HcrtExport b){return export_cmp(&a,&b)<0;}
 AIR_DEFINE_SORT(hcrt_export_sort,HcrtExport,hcrt_export_less)
 /* Duplicate function names are rejected right after the sort. */
-static inline int hcrt_function_less(HcrtFunction a,HcrtFunction b){return strcmp(a.name,b.name)<0;}
+static inline int hcrt_function_less(HcrtFunction a,HcrtFunction b){return function_cmp(&a,&b)<0;}
 AIR_DEFINE_SORT(hcrt_function_sort,HcrtFunction,hcrt_function_less)
 /* pc_cmp compares only module_pc; equal-pc functions are caught by the
  * overlap check, so the stable tie order is harmless and deterministic. */
-static inline int hcrt_pc_less(HcrtFunction *a,HcrtFunction *b){return a->module_pc<b->module_pc;}
+static inline int hcrt_pc_less(HcrtFunction *a,HcrtFunction *b){return pc_cmp(&a,&b)<0;}
 AIR_DEFINE_SORT(hcrt_pc_sort,HcrtFunction *,hcrt_pc_less)
 static int locate_export(const HcrtExport *rows, size_t n, const char *name, uint32_t *address) {
   size_t lo = 0, hi = n;

@@ -2226,7 +2226,7 @@ static int cmp_pair(const void *pa, const void *pb) {
   return (a->addr > b->addr) - (a->addr < b->addr);
 }
 /* Addresses are unique among live guest blocks; stability is irrelevant. */
-static inline int heap_block_less(HeapBlock a, HeapBlock b) { return a.addr < b.addr; }
+static inline int heap_block_less(HeapBlock a, HeapBlock b) { return cmp_pair(&a, &b) < 0; }
 AIR_DEFINE_SORT(heap_block_sort, HeapBlock, heap_block_less)
 
 static void stamp_block(AirBcVm *vm, uint64_t base, size_t n, unsigned seed) {

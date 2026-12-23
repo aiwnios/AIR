@@ -146,7 +146,7 @@ static void x64g_block_weights(const AirFunction *f, unsigned *w) {
   free(diff);
 }
 
-static int x64g_cmp_seg(const void *pa, const void *pb) {
+static inline int x64g_cmp_seg(const void *pa, const void *pb) {
   const X64GSeg *a = (const X64GSeg *)pa, *b = (const X64GSeg *)pb;
   if (a->start != b->start) return a->start < b->start ? -1 : 1;
   if (a->end != b->end) return a->end > b->end ? -1 : 1;
@@ -598,7 +598,7 @@ static int x64g_coalesce(X64GGraph *gr) {
   return 1;
 }
 
-static int x64g_compare_spill(const void *pa, const void *pb) {
+static inline int x64g_compare_spill(const void *pa, const void *pb) {
   const X64GNode *const *a = (const X64GNode *const *)pa;
   const X64GNode *const *b = (const X64GNode *const *)pb;
   if ((*a)->start != (*b)->start) return (*a)->start < (*b)->start ? -1 : 1;

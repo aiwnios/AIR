@@ -117,7 +117,7 @@ static int marker_order(const void *x,const void *y){
  * arbitrarily by qsort. The generated sort is stable and keeps their
  * insertion order (calls, pushes, jumps, aux), which is deterministic. */
 #include "air/sort.h"
-static inline int marker_less(AsmMarker x,AsmMarker y){return x.pos<y.pos;}
+static inline int marker_less(AsmMarker x,AsmMarker y){return marker_order(&x,&y)<0;}
 AIR_DEFINE_SORT(marker_sort,AsmMarker,marker_less)
 static void write_measurement(FILE *out,const Text *t,unsigned phase){
   bool aux=t->aux.present&&!t->aux.ambiguous&&t->njumps!=0;

@@ -227,7 +227,7 @@ static int by_u64(const void *x,const void *y) {
   uint64_t a=*(const uint64_t*)x,b=*(const uint64_t*)y;
   return (a>b)-(a<b);
 }
-static inline int u64_less(uint64_t a,uint64_t b) { return a < b; }
+static inline int u64_less(uint64_t a,uint64_t b) { return by_u64(&a, &b) < 0; }
 AIR_DEFINE_SORT(u64_sort, uint64_t, u64_less)
 static void measure(unsigned opt) {
   puts("ssa,shape,compile_ns,hot_ticks,bytes,packets,alsa,frame,gprs,spill_l,spill_s,"

@@ -56,7 +56,7 @@ static int cmp_local_name(const void *p,const void *q) {
 }
 /* The binary search below only needs a name-ordered array; duplicate names
  * are indistinguishable to it, so stability does not matter. */
-static inline int local_name_less(const char *a,const char *b){return strcmp(a,b)<0;}
+static inline int local_name_less(const char *a,const char *b){return cmp_local_name(&a,&b)<0;}
 AIR_DEFINE_SORT(cir_local_name_sort,const char *,local_name_less)
 static void index_local_data(Names *s,const CirModule *m) {
   if(!m->ndata)return;
@@ -3071,7 +3071,7 @@ static int cmp_airbc_fn(const void *a,const void *b){
 }
 /* Duplicate names are rejected right after this sort, so ties are irrelevant. */
 static inline int airbc_fn_less(const CirFn *a,const CirFn *b){
-  return strcmp(a->name,b->name)<0;
+  return cmp_airbc_fn(&a,&b)<0;
 }
 AIR_DEFINE_SORT(cir_airbc_fn_sort,const CirFn *,airbc_fn_less)
 

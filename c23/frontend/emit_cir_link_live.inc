@@ -16,7 +16,7 @@ static int clink_name_order(const void *a,const void *b){
  * duplicate the stable sort keeps the first source-order index, whereas qsort
  * could return either. */
 #include "air/sort.h"
-static inline int clink_name_less(CLinkFn a,CLinkFn b){return strcmp(a.name,b.name)<0;}
+static inline int clink_name_less(CLinkFn a,CLinkFn b){return clink_name_order(&a,&b)<0;}
 AIR_DEFINE_SORT(clink_name_sort,CLinkFn,clink_name_less)
 static size_t clink_index(const CLinkLive *l,const char *name){
   size_t lo=0,hi=l->count;
