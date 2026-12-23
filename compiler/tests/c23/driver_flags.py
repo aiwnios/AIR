@@ -161,6 +161,20 @@ def test_mno_sse2_keeps_sse():
         aircc(["-mno-sse2", "-fsyntax-only", "b.c"], d)
 
 
+def test_flto_allowed_without_codegen():
+    """-flto must not reject -E, -M, -fsyntax-only or --emit-cir."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        for args in (["-E", "-flto", "t.c"],
+                     ["-M", "-flto", "t.c"],
+                     ["-fsyntax-only", "-flto", "t.c"],
+                     ["--emit-cir", "-flto", "t.c", "-o", "-"]):
+            aircc(args, d)
+        assert aircc(["-c", "-flto", "t.c", "-o", "x.o"], d, check=False).returncode
+        aircc(["-flto", "-fno-lto", "-c", "t.c", "-o", "x.o"], d)
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()

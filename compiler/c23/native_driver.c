@@ -627,7 +627,8 @@ static void parse(Options *o, const Args *a) {
             o->target == TARGET_WASM64 ? "wasm64" : "AArch64";
         /* Cross targets fail closed on unsupported modes and never inherit
            host x86-64 headers, assembler, linker, or runtime archives. */
-        if (o->lto!=LTO_OFF) error("LTO is not supported for this target",tname);
+        if (o->lto!=LTO_OFF && o->stage<=ASSEMBLY)
+            error("LTO is not supported for this target",tname);
         if (o->emit_llvm) error("-emit-llvm is not supported for this target",tname);
         if (o->integrated_as) {
             if (o->explicit_integrated_as)
@@ -1131,7 +1132,8 @@ static void compile(const Options *o) {
 #endif
     if (o->emit_llvm) check_llvm(o);
     else {
-        if (o->lto) error("native AIR LTO is not supported; use -emit-llvm -c for hosted x86-64 LLVM LTO bitcode",NULL);
+        if (o->lto && o->stage <= ASSEMBLY)
+            error("native AIR LTO is not supported; use -emit-llvm -c for hosted x86-64 LLVM LTO bitcode",NULL);
         if (o->integrated_as && o->mode16)
             error("integrated assembly only supports x86-64 ELF", "-m16");
         if (o->integrated_as && o->assembler_flags.n)
