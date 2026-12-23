@@ -129,6 +129,7 @@ typedef struct {
   const AirCirNode *cur_shared_node;
   int32_t cur_shared_id;      /* CIR node currently being lowered, 0 outside */
   int32_t *shared_air_ids;     /* CIR node id -> first AIR value id, or -1 */
+  uint32_t *shared_map;       /* flat CIR position -> staged shared node, 0 none */
   uint32_t shared_lowered_count;
 #if AIR_EXPERIMENTAL_SHARED_CIR_COLUMNS
   AirCirScalarColumns *shared_columns;
@@ -1577,7 +1578,7 @@ static void translate(Fn *s) {
       }
 #endif
       s->cur_shared_node=s->shared_cir
-        ?air_cir_node(s->shared_cir,(int32_t)(shared_cursor+k)+1):NULL;
+        ?shared_node_at(s,i,(shared_cursor+k)+1,(uint32_t)(j+1)):NULL;
 #if AIR_EXPERIMENTAL_SHARED_CIR_COLUMNS
       s->shared_order=(uint32_t)k+1;
 #endif
@@ -1626,7 +1627,7 @@ static void translate(Fn *s) {
        staging captured one; otherwise the legacy CIR dispatch below runs. */
     bool term_shared=false;
     if(term->op==CIR_SWITCH&&s->shared_cir&&shared_cursor>0){
-      const AirCirNode *sn=air_cir_node(s->shared_cir,(int32_t)shared_cursor);
+      const AirCirNode *sn=shared_node_at(s,term,shared_cursor,(uint32_t)(j+1));
       CirSharedSwitchCtx swx={s,out};
       AirCirLowerPolicy pol=s->target==CIR_TARGET_X86_64
           ?air_cir_policy_c23_x64():air_cir_policy_c23_generic();
@@ -2706,7 +2707,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free((void *)s.f.param_stack);
     free(s.f.switches);free(s.f.switch_cases);
     free(s.debug_locs);free(s.debug_rows);
-    free(s.cfi);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);
+    free(s.cfi);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
     if(hazard_certs){
       for(unsigned bi=0;bi<s.f.nb;bi++)air_cir_hazard_certificate_dispose(&hazard_certs[bi]);
       free(hazard_certs);

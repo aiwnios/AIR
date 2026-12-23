@@ -132,6 +132,186 @@ static uint16_t cir_call_flags_to_shared(uint8_t cf) {
   return out;
 }
 
+/* The x86-64 lowering only consults the staged node for the scalar Apter
+   operations and for calls (multi-way terminators lower from the shared
+   switch table when staging captured one). Materializing every other node
+   costs a full second copy of the function for nothing, so x86-64 stages on
+   demand; other targets keep full staging because their hazard certificate
+   is built from the complete arena. */
+static bool shared_node_used(CirOp op) {
+  switch (op) {
+  case CIR_CALL: case CIR_SWITCH:
+  case CIR_LOAD: case CIR_STORE: case CIR_ADD: case CIR_PTRADD:
+  case CIR_SUB: case CIR_MUL: case CIR_DIV: case CIR_MOD: case CIR_SHL:
+  case CIR_SHR: case CIR_AND: case CIR_OR: case CIR_XOR: case CIR_NEG:
+  case CIR_BNOT: case CIR_EQ: case CIR_NE: case CIR_LT: case CIR_LE:
+  case CIR_GT: case CIR_GE:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/* Copy the node-local CIR facts the shared lowering reads. */
+static void shared_node_fill(Fn *s, AirCirNode *n, const CirInst *i, uint32_t bid) {
+  AirCirArena *a = s->shared_cir;
+  n->block = bid;
+  n->source_id = i->id;
+  n->line = i->loc.line;
+  n->storage_type = cir_type_to_shared(i->type);
+  n->sym = cir_symbol(i);
+  if (i->op == CIR_LOCAL) {
+    AirCirStorageHome home = {
+      .kind = AIR_CIR_HOME_LOCAL_FRAME,
+      .is_private = (uint8_t)(i->id && s->values[i->id].private_bytes != 0),
+      .storage_type = (AirCirType){
+        .kind = AIR_CIR_TY_AGG,
+        .size = (uint32_t)i->imm,
+        .align = (uint32_t)i->hi,
+      },
+      .source_id = i->id,
+    };
+    /* Preserve the scalar storage type and stable home ID for shared
+     * consumers even when the native path emits no frame address. */
+    if(i->id && s->values[i->id].block_value){
+      home.kind=AIR_CIR_HOME_BLOCK_VALUE;
+      home.storage_type=cir_type_to_shared(s->values[i->id].type);
+      home.storage_type.align=(uint32_t)i->hi;
+    }
+    uint32_t hid = air_cir_home_add(a, home);
+    n->home_id = hid;
+    n->imm = i->imm;
+    n->imm_hi = i->hi;
+    if (i->id)
+      s->values[i->id].shared_home = hid;
+  } else if (i->op == CIR_LOAD || i->op == CIR_STORE) {
+    if (i->type.flags & CIR_ATOMIC)
+      n->mem_order = AIR_CIR_ORD_SEQ_CST;
+    else if (i->type.flags & CIR_VOLATILE)
+      n->mem_order = AIR_CIR_ORD_VOLATILE;
+  } else if (i->op == CIR_ATOMIC_OP) {
+    n->subop = cir_atomic_to_shared(i->imm);
+    n->mem_order = (i->imm == C_ATOMIC_SIGNAL_FENCE)
+        ? AIR_CIR_ORD_SIGNAL_FENCE : AIR_CIR_ORD_SEQ_CST;
+  } else if (i->op == CIR_JUMP || i->op == CIR_BRANCH || i->op == CIR_LABEL_ADDR) {
+    n->imm = i->yes;
+    n->imm_hi = i->no;
+  } else if (i->op == CIR_ASM && i->asm_data) {
+    bool clob_mem = false, clob_cc = false;
+    for (size_t cl = 0; cl < i->asm_data->clobbers.len; ++cl) {
+      if (!strcmp(i->asm_data->clobbers.data[cl], "memory"))
+        clob_mem = true;
+      else if (!strcmp(i->asm_data->clobbers.data[cl], "cc"))
+        clob_cc = true;
+    }
+    n->aux_index = air_cir_asm_add(a, (AirCirAsmDesc){
+      .text = i->asm_data->text,
+      .clobber_gpr_mask = AIR_CIR_REG_MASK_ALL,
+      .clobber_fpr_mask = UINT32_MAX,
+      .is_volatile = (uint8_t)i->asm_data->is_volatile,
+      .is_extended = (uint8_t)i->asm_data->extended,
+      .clobbers_memory = (uint8_t)(clob_mem || !i->asm_data->extended),
+      .clobbers_flags = (uint8_t)(clob_cc || !i->asm_data->extended),
+      .serial = i->asm_data->serial,
+    });
+  } else if (i->op == CIR_CALL) {
+    n->node_flags = cir_call_flags_to_shared(i->call_flags);
+  } else if (i->op == CIR_CONST || i->op == CIR_FCONST || i->op == CIR_PARAM ||
+             i->op == CIR_VLA_ALLOC || i->op == CIR_BIT_INTRINSIC ||
+             i->op == CIR_FRAME_ADDRESS || i->op == CIR_RETURN_ADDRESS ||
+             i->op == CIR_VECTOR_CMP || i->op == CIR_VECTOR_SHR_BYTES ||
+             i->op == CIR_VECTOR_BITWISE || i->op == CIR_X64_CRC32 ||
+             i->op == CIR_X64_BMI) {
+    n->imm = i->imm;
+    n->imm_hi = i->hi;
+  }
+}
+
+/* Call and switch side tables that staging pass 2 used to link. */
+static void shared_node_tables(Fn *s, AirCirNode *n, const CirInst *i) {
+  AirCirArena *a = s->shared_cir;
+  if ((i->op == CIR_LOAD || i->op == CIR_STORE) && i->a && s->values[i->a].shared_home) {
+    Value *home = &s->values[i->a];
+    n->home_id = home->shared_home;
+    if (home->block_value) {
+      if (i->op == CIR_STORE) home->block_def_node = n->b;
+      else n->c = home->block_def_node;
+    }
+  }
+  if (i->op == CIR_CALL) {
+    size_t nargs = cir_nargs(i);
+    const CirId *cargs = cir_args(i);
+    const CirType *ctypes = cir_arg_types(i);
+    uint32_t args_buf[16];
+    AirCirType types_buf[16];
+    uint32_t *args = nargs > 16 ? malloc(nargs * sizeof(*args)) : args_buf;
+    AirCirType *types = nargs > 16 ? malloc(nargs * sizeof(*types)) : types_buf;
+    if (!args || !types) {
+      if (nargs > 16) { free(args); free(types); }
+      fe_error(i->loc, "out of memory staging shared CIR call arguments");
+    }
+    for (size_t u = 0; u < nargs; ++u) {
+      args[u] = cargs[u] ? (uint32_t)s->values[cargs[u]].shared_node : 0u;
+      types[u] = cir_type_to_shared(ctypes ? ctypes[u] : s->values[cargs[u]].type);
+    }
+    n->aux_index = air_cir_call_add(a, (AirCirCallDesc){
+      .nargs = (uint32_t)nargs,
+      .nfixed = (uint32_t)cir_nfixed(i),
+      .flags = n->node_flags,
+      .lto_sig = (uint16_t)(i->subop | ((uint16_t)i->lto_sig_hi << 8)),
+      .callee_sym = i->sym,
+    }, args, types);
+    if (nargs > 16) {
+      free(args);
+      free(types);
+    }
+  }
+  if (i->op == CIR_SWITCH && i->dispatch) {
+    const CirSwitch *d = i->dispatch;
+    AirCirSwitchCase *cases = NULL;
+    if (d->count) {
+      cases = malloc(d->count * sizeof(*cases));
+      if (!cases)
+        fe_error(i->loc, "out of memory staging shared CIR switch");
+      for (size_t u = 0; u < d->count; ++u)
+        cases[u] = (AirCirSwitchCase){
+          .key = d->cases[u].key,
+          .span = d->cases[u].span,
+          .target_block = (uint32_t)d->cases[u].target,
+        };
+    }
+    uint32_t sw = air_cir_switch_add(a, (uint32_t)d->fallback, cases,
+                                    (uint32_t)d->count);
+    free(cases);
+    if (!sw)
+      fe_error(i->loc, "out of memory staging shared CIR switch");
+    n->aux_index = sw;
+    n->imm = d->count;
+  }
+}
+
+/* Materialize one instruction's shared node on first use. Returns NULL when
+   no shared lowering consumer reads this instruction. */
+static AirCirNode *shared_node_at(Fn *s, const CirInst *i, size_t flat, uint32_t bid) {
+  AirCirArena *a = s->shared_cir;
+  if (!a || !s->shared_map)
+    return NULL;
+  if (s->shared_map[flat])
+    return air_cir_node(a, (int32_t)s->shared_map[flat]);
+  if (!shared_node_used((CirOp)i->op))
+    return NULL;
+  AirCirNode *n = air_cir_new(a, cir_op_to_shared(i->op),
+                             cir_type_to_shared(i->type));
+  if (!n)
+    fe_error(i->loc, "out of memory staging shared CIR node");
+  shared_node_fill(s, n, i, bid);
+  s->shared_map[flat] = (uint32_t)n->idx;
+  if (i->id)
+    s->values[i->id].shared_node = n->idx;
+  shared_node_tables(s, n, i);
+  return n;
+}
+
 static void cir_stage_shared_function(Fn *s) {
   AirCirArena *a = s->shared_cir;
   if (!a)
@@ -155,103 +335,38 @@ static void cir_stage_shared_function(Fn *s) {
 
   air_cir_reserve(a, (int32_t)total + 1);
   s->shared_air_ids = malloc(((size_t)total + 1) * sizeof(*s->shared_air_ids));
-  if (!s->shared_air_ids)
+  s->shared_map = calloc((size_t)total + 1, sizeof(*s->shared_map));
+  if (!s->shared_air_ids || !s->shared_map)
     fe_error(s->at, "out of memory staging shared CIR value map");
   for (size_t i = 0; i <= total; ++i)
     s->shared_air_ids[i] = -1;
-
-  /* Pass 1: allocate blocks, storage homes, and Apter slab nodes. */
-  size_t pos = 0;
-  for (size_t j = 0; j < c->len; ++j) {
-    uint32_t bid = air_cir_block_add(a, (uint32_t)(j + 1));
-    if (!bid)
+  for (size_t j = 0; j < c->len; ++j)
+    if (!air_cir_block_add(a, (uint32_t)(j + 1)))
       fe_error(s->at, "out of memory allocating shared CIR block");
+
+  if (s->target == CIR_TARGET_X86_64)
+    return; /* shared_node_at() materializes what lowering asks for */
+
+  /* Full staging for targets whose hazard certificate needs the arena. */
+  size_t flat = 0;
+  for (size_t j = 0; j < c->len; ++j) {
     const CirBlock *b = &c->blocks[j];
     for (size_t k = 0; k < b->len; ++k) {
       const CirInst *i = &b->inst[k];
-      AirCirOp op = cir_op_to_shared(i->op);
-      AirCirType vt = cir_type_to_shared(i->type);
-      AirCirNode *n = air_cir_new(a, op, vt);
+      AirCirNode *n = air_cir_new(a, cir_op_to_shared(i->op),
+                                  cir_type_to_shared(i->type));
       if (!n)
         fe_error(i->loc, "out of memory allocating shared CIR node");
-      n->block = bid;
-      n->source_id = i->id;
-      n->line = i->loc.line;
-      n->storage_type = vt;
-      n->sym = cir_symbol(i);
-      if (i->op == CIR_LOCAL) {
-        AirCirStorageHome home = {
-          .kind = AIR_CIR_HOME_LOCAL_FRAME,
-          .is_private = (uint8_t)(i->id && s->values[i->id].private_bytes != 0),
-          .storage_type = (AirCirType){
-            .kind = AIR_CIR_TY_AGG,
-            .size = (uint32_t)i->imm,
-            .align = (uint32_t)i->hi,
-          },
-          .source_id = i->id,
-        };
-        /* Preserve the scalar storage type and stable home ID for shared
-         * consumers even when the native path emits no frame address. */
-        if(i->id && s->values[i->id].block_value){
-          home.kind=AIR_CIR_HOME_BLOCK_VALUE;
-          home.storage_type=cir_type_to_shared(s->values[i->id].type);
-          home.storage_type.align=(uint32_t)i->hi;
-        }
-        uint32_t hid = air_cir_home_add(a, home);
-        n->home_id = hid;
-        n->imm = i->imm;
-        n->imm_hi = i->hi;
-        if (i->id)
-          s->values[i->id].shared_home = hid;
-      } else if (i->op == CIR_LOAD || i->op == CIR_STORE) {
-        if (i->type.flags & CIR_ATOMIC)
-          n->mem_order = AIR_CIR_ORD_SEQ_CST;
-        else if (i->type.flags & CIR_VOLATILE)
-          n->mem_order = AIR_CIR_ORD_VOLATILE;
-      } else if (i->op == CIR_ATOMIC_OP) {
-        n->subop = cir_atomic_to_shared(i->imm);
-        n->mem_order = (i->imm == C_ATOMIC_SIGNAL_FENCE)
-            ? AIR_CIR_ORD_SIGNAL_FENCE : AIR_CIR_ORD_SEQ_CST;
-      } else if (i->op == CIR_JUMP || i->op == CIR_BRANCH || i->op == CIR_LABEL_ADDR) {
-        n->imm = i->yes;
-        n->imm_hi = i->no;
-      } else if (i->op == CIR_ASM && i->asm_data) {
-        bool clob_mem = false, clob_cc = false;
-        for (size_t cl = 0; cl < i->asm_data->clobbers.len; ++cl) {
-          if (!strcmp(i->asm_data->clobbers.data[cl], "memory"))
-            clob_mem = true;
-          else if (!strcmp(i->asm_data->clobbers.data[cl], "cc"))
-            clob_cc = true;
-        }
-        n->aux_index = air_cir_asm_add(a, (AirCirAsmDesc){
-          .text = i->asm_data->text,
-          .clobber_gpr_mask = AIR_CIR_REG_MASK_ALL,
-          .clobber_fpr_mask = UINT32_MAX,
-          .is_volatile = (uint8_t)i->asm_data->is_volatile,
-          .is_extended = (uint8_t)i->asm_data->extended,
-          .clobbers_memory = (uint8_t)(clob_mem || !i->asm_data->extended),
-          .clobbers_flags = (uint8_t)(clob_cc || !i->asm_data->extended),
-          .serial = i->asm_data->serial,
-        });
-      } else if (i->op == CIR_CALL) {
-        n->node_flags = cir_call_flags_to_shared(i->call_flags);
-      } else if (i->op == CIR_CONST || i->op == CIR_FCONST || i->op == CIR_PARAM ||
-                 i->op == CIR_VLA_ALLOC || i->op == CIR_BIT_INTRINSIC ||
-                 i->op == CIR_FRAME_ADDRESS || i->op == CIR_RETURN_ADDRESS ||
-                 i->op == CIR_VECTOR_CMP || i->op == CIR_VECTOR_SHR_BYTES ||
-                 i->op == CIR_VECTOR_BITWISE || i->op == CIR_X64_CRC32 ||
-                 i->op == CIR_X64_BMI) {
-        n->imm = i->imm;
-        n->imm_hi = i->hi;
-      }
+      shared_node_fill(s, n, i, (uint32_t)(j + 1));
+      s->shared_map[++flat] = (uint32_t)n->idx;
       if (i->id)
         s->values[i->id].shared_node = n->idx;
     }
   }
 
-  /* Pass 2: link resolved operand node IDs, call argument side tables, and
-   * storage homes, then emit into dense execution order and seal blocks. */
-  pos = 0;
+  /* Link resolved operand node IDs, call argument side tables, and storage
+     homes, then emit into dense execution order and seal blocks. */
+  size_t pos = 0;
   for (size_t j = 0; j < c->len; ++j) {
     const CirBlock *b = &c->blocks[j];
     int32_t term_idx = 0;
@@ -259,8 +374,6 @@ static void cir_stage_shared_function(Fn *s) {
     uint8_t nsucc = 0;
     for (size_t k = 0; k < b->len; ++k) {
       const CirInst *i = &b->inst[k];
-      /* Nodes are created one per instruction in order, so the shared id of
-       * flat position pos is exactly pos + 1. */
       AirCirNode *n = air_cir_node(a, (int32_t)pos++ + 1);
       if (i->a)
         n->a = s->values[i->a].shared_node;
@@ -268,64 +381,9 @@ static void cir_stage_shared_function(Fn *s) {
         n->b = s->values[i->b].shared_node;
       if (i->op == CIR_ATOMIC_OP && i->imm == C_ATOMIC_COMPARE && i->hi)
         n->c = s->values[(CirId)i->hi].shared_node;
-      if ((i->op == CIR_LOAD || i->op == CIR_STORE) && i->a && s->values[i->a].shared_home){
-        Value *home=&s->values[i->a];
-        n->home_id=home->shared_home;
-        if(home->block_value){
-          if(i->op==CIR_STORE)home->block_def_node=n->b;
-          else n->c=home->block_def_node;
-        }
-      }
-      if (i->op == CIR_CALL) {
-        size_t nargs = cir_nargs(i);
-        const CirId *cargs = cir_args(i);
-        const CirType *ctypes = cir_arg_types(i);
-        uint32_t args_buf[16];
-        AirCirType types_buf[16];
-        uint32_t *args = nargs > 16 ? malloc(nargs * sizeof(*args)) : args_buf;
-        AirCirType *types = nargs > 16 ? malloc(nargs * sizeof(*types)) : types_buf;
-        if (!args || !types) {
-          if (nargs > 16) { free(args); free(types); }
-          fe_error(i->loc, "out of memory staging shared CIR call arguments");
-        }
-        for (size_t u = 0; u < nargs; ++u) {
-          args[u] = cargs[u] ? (uint32_t)s->values[cargs[u]].shared_node : 0u;
-          types[u] = cir_type_to_shared(ctypes ? ctypes[u] : s->values[cargs[u]].type);
-        }
-        n->aux_index = air_cir_call_add(a, (AirCirCallDesc){
-          .nargs = (uint32_t)nargs,
-          .nfixed = (uint32_t)cir_nfixed(i),
-          .flags = n->node_flags,
-          .lto_sig = (uint16_t)(i->subop | ((uint16_t)i->lto_sig_hi << 8)),
-          .callee_sym = i->sym,
-        }, args, types);
-        if (nargs > 16) {
-          free(args);
-          free(types);
-        }
-      }
-      if (i->op == CIR_SWITCH && i->dispatch) {
-        const CirSwitch *d = i->dispatch;
-        AirCirSwitchCase *cases = NULL;
-        if (d->count) {
-          cases = malloc(d->count * sizeof(*cases));
-          if (!cases)
-            fe_error(i->loc, "out of memory staging shared CIR switch");
-          for (size_t u = 0; u < d->count; ++u)
-            cases[u] = (AirCirSwitchCase){
-              .key = d->cases[u].key,
-              .span = d->cases[u].span,
-              .target_block = (uint32_t)d->cases[u].target,
-            };
-        }
-        uint32_t sw = air_cir_switch_add(a, (uint32_t)d->fallback, cases,
-                                        (uint32_t)d->count);
-        free(cases);
-        if (!sw)
-          fe_error(i->loc, "out of memory staging shared CIR switch");
-        n->aux_index = sw;
-        n->imm = d->count;
-      }
+      if ((i->op == CIR_LOAD || i->op == CIR_STORE) && i->a && s->values[i->a].shared_home)
+        n->home_id = s->values[i->a].shared_home;
+      shared_node_tables(s, n, i);
       air_cir_emit(a, n);
       if (k + 1 == b->len) {
         term_idx = n->idx;
