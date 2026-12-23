@@ -139,7 +139,6 @@ typedef struct {
   char sym[256];
 } Operand;
 _Static_assert(sizeof ((Operand *)0)->sym==ASSEMBLAIR_NAME_CAP,"IAS typed operand name width");
-#ifndef AIR_IAS_X64_TYPED_ONLY
 static char *trim(char *p) {
   while(isspace((unsigned char)*p))++p;
   char *end=p+strlen(p);
@@ -231,7 +230,6 @@ static int parse(char *s,Operand *o){
   if(!o->rip&&o->base<0&&o->index<0)return 0;
   o->kind=MEM;return (int64_t)o->val>=INT32_MIN&&(int64_t)o->val<=INT32_MAX;
 }
-#endif
 static void put(AirIasX64Insn *o,uint64_t x,unsigned n){
   while(n--){if(o->size<sizeof o->bytes)o->bytes[o->size]=(unsigned char)x;o->size++;x>>=8;}
 }
@@ -264,13 +262,11 @@ static void prefix(AirIasX64Insn *o,int width,int mandatory,int r,const Operand 
 }
 static int rm(const Operand *a,int w){return a->kind==MEM||(a->kind==REG&&a->width==w);}
 static int byte_rex(const Operand *a){return a->kind==REG&&a->width==1&&a->n>=4;}
-#ifndef AIR_IAS_X64_TYPED_ONLY
 static int opwidth(const char *m,const char *name,int def) {
   size_t n=strlen(name);if(strncmp(m,name,n))return 0;if(!m[n])return def;
   if(m[n+1])return 0;
   return m[n]=='b'?1:m[n]=='w'?2:m[n]=='l'?4:m[n]=='q'?8:0;
 }
-#endif
 static int fits(uint64_t u,int w){
   if(w==8)return 1;
   uint64_t mask=(UINT64_C(1)<<(w*8))-1;
@@ -425,7 +421,6 @@ static int encode_branch(AirIasX64Insn *o,const Operand *a,unsigned code,bool re
   emit_fields(o,&near,args);
   fix(o,a,AIR_X64_PLT32);put(o,0,4);return 1;
 }
-#ifndef AIR_IAS_X64_TYPED_ONLY
 static int branch_from_name(const char *m){
   if(*m!='j'&&*m!='c')return -1;
   unsigned lo=0,hi=sizeof branch_names/sizeof *branch_names;
@@ -536,14 +531,12 @@ static int encode_text(char *m,Operand *a,int n,AirIasX64Insn *o){
   return encode_text_form(o,m,a,n);
 }
 
-#endif
 static int finish(int status,AirIasX64Insn *out){
   if(status!=1||out->size>sizeof out->bytes)return 0;
   if(out->fixup_kind==AIR_X64_PC32||out->fixup_kind==AIR_X64_PLT32)
     out->addend-=(long long)(out->size-out->reloc_offset);
   return 1;
 }
-#ifndef AIR_IAS_X64_TYPED_ONLY
 /* Only the verified mnemonic path uses vector parsing and four operands.
  * Keep YMM out of the legacy integer/SSE register classifier. */
 static bool vector_att_operand(char *text,AssemblairOperand *arg,unsigned *width){
@@ -609,7 +602,6 @@ int air_ias_x64_encode(const char *insn,AirIasX64Insn *out){
   return finish(encode_text(m,a,n,out),out);
 }
 
-#endif
 /* Typed entry validation is independent of the legacy GNU parser. Typed
  * symbols are named references, never character sequences to be evaluated
  * as expressions (not even the GNU current-location operand). */

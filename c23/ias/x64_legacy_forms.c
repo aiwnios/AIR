@@ -507,7 +507,6 @@ static const AirIasBranchForm branch_forms[] = {
   [16]={{0, 0xe9, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, AIR_PREFIX_LEGACY, 0}, {0, 0xeb, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, AIR_PREFIX_LEGACY, 0}, {0, 0xff, 0, 0, 0, 0, 0, -1, -1, 0, 4, -1, -1, -1, 0, AIR_PREFIX_LEGACY, 0}, 2, 5, 1},
   [17]={{0, 0xe8, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, 0, AIR_PREFIX_LEGACY, 0}, {0}, {0, 0xff, 0, 0, 0, 0, 0, -1, -1, 0, 2, -1, -1, -1, 0, AIR_PREFIX_LEGACY, 0}, 0, 5, 1},
 };
-#ifndef AIR_IAS_X64_TYPED_ONLY
 static const AirIasBranchName branch_names[] = {
   {"call", 17},
   {"callq", 17},
@@ -544,4 +543,3 @@ static const AirIasBranchName branch_names[] = {
   {"js", 8},
   {"jz", 4},
 };
-#endif
