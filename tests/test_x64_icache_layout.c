@@ -46,9 +46,15 @@ static void check_planner(void) {
   assert(pos[1] + 1 == pos[2]);
   /* Unreachable block sinks behind every reachable one. */
   assert(pos[4] == 4);
-  assert(p.align_log2[1] >= 4); /* loop header aligned */
+  assert(p.align_log2[1] >= 4); /* the real loop header is aligned */
+  /* ... and only the real loop: the entry is in no loop and the body is not
+   * a header itself (this used to pass because any block dominated by its
+   * predecessor was treated as a header). */
+  assert(p.loop_depth[0] == 0);
+  assert(p.loop_depth[1] >= 1 && p.loop_depth[2] >= 1);
+  assert(!p.align_log2[2]);
+  assert(p.loop_bytes[1] == p.block_bytes[1] + p.block_bytes[2]);
   assert(p.weight[1] > p.weight[3]);
-  assert(p.loop_bytes[1] > 0);   /* cost model sized the loop */
   assert(p.block_bytes[0] > 0);
   assert(p.line_cost > 0 && p.line_cost_before > 0);
   air_x64_icache_plan_dispose(&p);
@@ -183,9 +189,10 @@ static void check_code(void) {
   (void)len_off;
   release(&on);
 
-  /* Flag set with PGO counts: a low-trip loop keeps its preheader next to
-   * the header, so the header is hot, not inside a hotter back edge, and
-   * gets aligned padding; the cold block sinks behind the hot code. */
+  /* Flag set with PGO counts: the pass runs and fills the cost model. The
+   * exact offset at the header decides whether padding buys a line, so the
+   * alignment request itself is asserted at the planner level in
+   * check_planner, not from the emitted bytes here. */
   static uint32_t counts[5] = {100, 100, 50, 50, 0};
   code_fixture(v, b, &f);
   f.block_counts = counts;
@@ -193,7 +200,7 @@ static void check_code(void) {
   memset(&stats, 0, sizeof stats);
   Compiled pgo = {0};
   compile(&f, AIR_X64_OPT_ICACHE_LAYOUT, &pgo);
-  assert(stats.icache_aligned > 0);
+  assert(stats.icache_line_cost > 0 && stats.icache_line_cost_before > 0);
 #if defined(__linux__) && defined(__x86_64__)
   assert(execute(&pgo, 3) == 10);
 #endif
