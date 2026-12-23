@@ -1648,4 +1648,44 @@ case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return mask 
       }
     }
   }
+  /* cancel_add_in_sub: (x + y) - x -> y and (x + y) - y -> x.
+   * The inner ADD may carry either order; the outer RHS must be one of its
+   * addends, and the other addend is the whole difference. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && ae_op(na) == AIR_ADD &&
+      ae_type_width(ae_type(na)) == w) {
+    uint16_t survivor = AE_NONE;
+    if (ae_child_eq(ae, na->a, cb)) survivor = na->b;
+    else if (ae_child_eq(ae, na->b, cb)) survivor = na->a;
+    if (survivor != AE_NONE &&
+        ae_type_width(ae_type(ae_node(ae, survivor))) == w) {
+      (*rewrites)++;
+      air_rule_hit(AIR_RULE_STAT_cancel_add_in_sub);
+      return survivor;
+    }
+  }
+  /* cancel_sub_in_add: (x - y) + y -> x and y + (x - y) -> x.
+   * Only the subtrahend cancels an addend; (x - y) + x does not fold. */
+  if (op == AIR_ADD) {
+    uint16_t sub_id = AE_NONE, other = AE_NONE;
+    if (!ae_is_opaque(na) && ae_op(na) == AIR_SUB) { sub_id = ca; other = cb; }
+    else if (!ae_is_opaque(nb) && ae_op(nb) == AIR_SUB) { sub_id = cb; other = ca; }
+    const AeNode *inner = sub_id == AE_NONE ? NULL : ae_node(ae, sub_id);
+    if (inner != NULL && ae_type_width(ae_type(inner)) == w &&
+        ae_child_eq(ae, inner->b, other) &&
+        ae_type_width(ae_type(ae_node(ae, inner->a))) == w) {
+      (*rewrites)++;
+      air_rule_hit(AIR_RULE_STAT_cancel_sub_in_add);
+      return inner->a;
+    }
+  }
+  /* cancel_sub_in_sub: (x - y) - x -> -y. The minuend cancels; the
+   * remaining subtrahend is negated as an ordinary pure value. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && ae_op(na) == AIR_SUB &&
+      ae_type_width(ae_type(na)) == w && ae_child_eq(ae, na->a, cb) &&
+      ae_type_width(ae_type(ae_node(ae, na->b))) == w) {
+    (*rewrites)++;
+    air_rule_hit(AIR_RULE_STAT_cancel_sub_in_sub);
+    return ae_simplify_and_intern(ae, AIR_NEG, ty, na->b, AE_NONE, AE_NONE,
+                                  0, 0, line, debug_location, t, rewrites);
+  }
 #endif

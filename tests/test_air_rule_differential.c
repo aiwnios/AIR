@@ -156,7 +156,7 @@ FAM_MINMAX_PAIR, FAM_SELECT_NEG_ZERO, FAM_MINMAX_ABSORB, FAM_MINMAX_BOUND, FAM_M
   FAM_NESTED_EXT, FAM_DEMORGAN, FAM_BIT_SELECT, FAM_ROOT, FAM_MASKED_CMP,
   FAM_MIXED_EXT, FAM_SHR_CMP, FAM_CHAIN_CMP, FAM_MASK_OR_CMP,
   FAM_OR_MASK_CMP, FAM_SHL_MASK_CMP, FAM_SHR_MASK_CMP, FAM_SHR_SHL,
-  FAM_SHL_SHR, FAM_MASK_SHIFT_CHAIN, FAM_ADD_CMP, FAM_SUB_CMP
+  FAM_SHL_SHR, FAM_MASK_SHIFT_CHAIN, FAM_ADD_CMP, FAM_SUB_CMP, FAM_CANCEL
 };
 
 static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
@@ -775,6 +775,26 @@ static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
     o->args[1] = draw(in);
     break;
   }
+  case FAM_CANCEL: { /* operand cancellation between nested add/sub */
+    unsigned shape = (unsigned)(p & 0xff);
+    int flip = !!(p & 0x100);
+    int near = !!(p & 0x200);
+    begin(o, 3);
+    if (shape == 0) { /* SUB(ADD(a,b), a|b) */
+      unsigned add = val(o, AIR_ADD, ty, flip ? 1 : 0, flip ? 0 : 1, 0, 0);
+      val(o, AIR_SUB, ty, add, near ? 2 : (flip ? 0 : 1), 0, 0);
+    } else if (shape == 1) { /* ADD(SUB(a,b), b), either order */
+      unsigned sub = val(o, AIR_SUB, ty, 0, 1, 0, 0);
+      unsigned other = near ? 2 : 1;
+      val(o, AIR_ADD, ty, flip ? other : sub, flip ? sub : other, 0, 0);
+    } else { /* SUB(SUB(a,b), a), flip swaps a and b */
+      unsigned sub = val(o, AIR_SUB, ty, flip ? 1 : 0, flip ? 0 : 1, 0, 0);
+      val(o, AIR_SUB, ty, sub, near ? 2 : (flip ? 1 : 0), 0, 0);
+    }
+    end(o);
+    for (unsigned i = 0; i < 3; i++) o->args[i] = draw(in);
+    break;
+  }
   default:
     assert(0 && "unknown harness family");
   }
@@ -877,6 +897,15 @@ static const ExprRule EXPR_RULES[] = {
   {"multiply_double_negation", FAM_MUL_DOUBLE_NEG, 0x100, 0, 1},
   {"factor_shifted_difference", FAM_SHL_SUB_FACTOR, 0},
   {"factor_shifted_difference", FAM_SHL_SUB_FACTOR, 0x100, 0, 1},
+  {"cancel_add_in_sub", FAM_CANCEL, 0},
+  {"cancel_add_in_sub", FAM_CANCEL, 0x100},
+  {"cancel_add_in_sub", FAM_CANCEL, 0x200, 0, 1},
+  {"cancel_sub_in_add", FAM_CANCEL, 1},
+  {"cancel_sub_in_add", FAM_CANCEL, 0x101},
+  {"cancel_sub_in_add", FAM_CANCEL, 0x201, 0, 1},
+  {"cancel_sub_in_sub", FAM_CANCEL, 2},
+  {"cancel_sub_in_sub", FAM_CANCEL, 0x102},
+  {"cancel_sub_in_sub", FAM_CANCEL, 0x202, 0, 1},
   {"narrow_compare_extensions", FAM_ICMP_EXT,
    AIR_ZEXT | (AIR_CC_EQ << 8) | (1u << 16)},
   {"narrow_compare_extensions", FAM_ICMP_EXT,

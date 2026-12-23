@@ -158,6 +158,27 @@ rule factor_shifted_difference
   rewrite expr| shift_left_difference(width, first, second, count)
 end
 
+# (x + y) - x -> y and (x + y) - y -> x, in either addend order.
+rule cancel_add_in_sub
+  match expr| sub_addend(width:int_type, lhs:value, rhs:value)
+  require sub_addend_cancel(width, lhs, rhs) as survivor
+  rewrite expr| keep_lhs(width, survivor)
+end
+
+# (x - y) + y -> x and y + (x - y) -> x; only the subtrahend cancels.
+rule cancel_sub_in_add
+  match expr| sub_subtrahend(width:int_type, lhs:value, rhs:value)
+  require sub_subtrahend_cancel(width, lhs, rhs) as survivor
+  rewrite expr| keep_lhs(width, survivor)
+end
+
+# (x - y) - x -> -y; the remaining subtrahend is negated.
+rule cancel_sub_in_sub
+  match expr| sub_minuend(width:int_type, lhs:value, rhs:value)
+  require sub_minuend_cancel(width, lhs, rhs) as survivor
+  rewrite expr| negate_rhs(width, survivor)
+end
+
 # Integer equality only. The local adapter owns the one-use XOR proof.
 rule adjust_xor_literal_equality
   match expr| xor_literal_compare(width:int_type, comparison:predicate, operand:value, key:immediate, literal:immediate)
