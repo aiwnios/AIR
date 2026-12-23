@@ -477,6 +477,7 @@ static int air_cv_width(const AirValue *v) {
   return v->op == AIR_IMM && air_int_width(v->type) == 64;
 }
 
+[[maybe_unused]]
 static int air_cv_imm(const AirFunction *f, unsigned id, uint64_t imm) {
   const AirValue *v = &f->v[id];
   return air_cv_width(v) && v->imm == imm;
@@ -558,6 +559,7 @@ static int air_cv_is_index(const AirFunction *f, unsigned id, unsigned index) {
   return v->op == AIR_VGET && v->imm == index;
 }
 
+[[maybe_unused]]
 static unsigned air_cv_block_of(const AirFunction *f, unsigned id) {
   for (unsigned k = 0; k < f->nb; ++k)
     if (id >= f->block[k].start && id < f->block[k].end) return k;
