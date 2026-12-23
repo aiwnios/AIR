@@ -127,6 +127,9 @@ static int reloc_info(const struct IasElfTarget *target, uint32_t type,
             *out_width = 4;
             *out_align = (target->flags & EF_RISCV_RVC) ? 2 : 4;
             return 0;
+        case R_RISCV_ALIGN:
+            *out_width = 0; *out_align = 1;
+            return 0;
         }
         *out_msg = "unsupported RISC-V relocation";
         return -1;

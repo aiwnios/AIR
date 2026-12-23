@@ -91,6 +91,10 @@ typedef struct {
   unsigned line, flags;
   int machine;      /* ELF e_machine selected by AIR_IAS_TARGET_* */
   uint32_t eflags;  /* ELF e_flags for the selected target */
+  /* RISC-V .option state. Padding bytes and R_RISCV_ALIGN depend on both. */
+  int opt_relax, opt_rvc;
+  unsigned char opt_stack[64][2];
+  int opt_depth;
   int dot_seen;   /* an expression in this line used '.' */
   int dot_count;  /* '.' occurrences in the current expression */
   uint64_t dot_off; /* location of the last '.' in the current expression */
@@ -814,6 +818,73 @@ static void write_nops(unsigned char *dst, uint64_t n, int code) {
     }
   }
 }
+/* Non-x86 padding. GNU as fills AArch64 executable padding with zeros for the
+   bytes before the next 4-byte boundary and then with NOPs. RISC-V pads with
+   the 16-bit c.nop/zero sequence for the remainder and 32-bit NOPs after it;
+   in RVC mode it pads conservatively and records R_RISCV_ALIGN, exactly the
+   bytes the linker is then allowed to remove. AIR's own text is bracketed by
+   .option norvc/.norelax, which selects the simple exact form. */
+static const unsigned char a64_nop[4] = {0x1f, 0x20, 0x03, 0xd5};
+static const unsigned char rv_nop[4] = {0x13, 0x00, 0x00, 0x00};
+static const unsigned char rv_cnop[2] = {0x01, 0x00};
+static void append_target_padding(As *a, uint64_t n, int site) {
+  static const unsigned char zero = 0;
+  if (!n)
+    return;
+  if (a->machine == EM_AARCH64) {
+    for (uint64_t i = 0; i < (n & 3); i++)
+      append_code(a, &zero, 1);
+    for (uint64_t i = 0; i < n / 4; i++)
+      append_code(a, a64_nop, 4);
+    return;
+  }
+  if (a->machine != EM_RISCV) {
+    if (a->sec[a->current].code)
+      append_nops_code(a, n);
+    else
+      append_nops_data(a, n);
+    return;
+  }
+  uint64_t align_off = 0, align_len = 0;
+  if (site && a->opt_rvc) {
+    uint64_t p = n;
+    if (p & 1) {
+      append_code(a, &zero, 1);
+      p--;
+    }
+    align_off = a->sec[a->current].s.size;
+    append_code(a, rv_cnop, 2);
+    align_len = 2;
+    uint64_t rest = p > 2 ? p - 2 : 0;
+    uint64_t count = (rest + 3) / 4;
+    for (uint64_t i = 0; i < count; i++)
+      append_code(a, rv_nop, 4);
+    align_len += 4 * count;
+  } else {
+    /* Exact form, also used at the end of a section: 1, 2 and 3 leftover
+       bytes are 00, c.nop and 00+c.nop, then whole 32-bit NOPs. */
+    uint64_t r = n & 3;
+    if (r == 1) {
+      append_code(a, &zero, 1);
+    } else if (r) {
+      unsigned char b[3] = {0, 0, 0};
+      if (r == 2) { b[0] = rv_cnop[0]; b[1] = rv_cnop[1]; }
+      else { b[0] = 0; b[1] = rv_cnop[0]; b[2] = rv_cnop[1]; }
+      append_code(a, b, (size_t)r);
+    }
+    align_off = a->sec[a->current].s.size;
+    align_len = (n / 4) * 4;
+    for (uint64_t i = 0; i < n / 4; i++)
+      append_code(a, rv_nop, 4);
+  }
+  if (site && a->opt_relax && align_len) {
+    int sym = secbase(a);
+    /* The ALIGN addend is the count of removable NOP bytes. GNU as names the
+       null symbol; the linker only reads offset and addend, so the section
+       symbol used here links identically. */
+    fixup(a, (Expr){sym, -1, align_len, 0}, R_RISCV_ALIGN, 0, align_off, 1);
+  }
+}
 static void align_to(As *a, char *p, int log2) {
   uint64_t n = number(a, &p);
   if (log2) {
@@ -850,7 +921,9 @@ static void align_to(As *a, char *p, int log2) {
   if (pad <= maximum) {
     uint64_t start = s->s.size;
     if (!explicit_fill && (s->s.flags & SHF_EXECINSTR)) {
-      if (s->code)
+      if (a->machine != EM_X86_64)
+        append_target_padding(a, pad, 1);
+      else if (s->code)
         append_nops_code(a, pad);
       else
         append_nops_data(a, pad);
@@ -1177,14 +1250,33 @@ static void directive(As *a, char *d, char *p) {
     rawrel(a, p);
   else if (IS(".option")) {
     /* RISC-V emission brackets fixed .byte sequences with
-       push/pop/norelax/norvc.  The instruction bytes are already fixed, so
-       no assembler state depends on them. */
+       push/pop/norelax/norvc. Instruction bytes are already fixed, but the
+       state still selects GNU-compatible alignment padding and ALIGN. */
     space(&p);
-    if (a->machine == EM_RISCV &&
-        (!strcmp(p, "push") || !strcmp(p, "pop") || !strcmp(p, "norelax") ||
-         !strcmp(p, "norvc") || !strcmp(p, "relax") || !strcmp(p, "rvc") ||
-         !strcmp(p, "pic") || !strcmp(p, "nopic")))
-      return;
+    if (a->machine == EM_RISCV) {
+      if (!strcmp(p, "push")) {
+        if (a->opt_depth == 64)
+          die(a, 1, ".option stack too deep");
+        a->opt_stack[a->opt_depth][0] = (unsigned char)a->opt_relax;
+        a->opt_stack[a->opt_depth][1] = (unsigned char)a->opt_rvc;
+        a->opt_depth++;
+        return;
+      }
+      if (!strcmp(p, "pop")) {
+        if (!a->opt_depth)
+          die(a, -1, "unmatched .option pop");
+        a->opt_depth--;
+        a->opt_relax = a->opt_stack[a->opt_depth][0];
+        a->opt_rvc = a->opt_stack[a->opt_depth][1];
+        return;
+      }
+      if (!strcmp(p, "norelax")) { a->opt_relax = 0; return; }
+      if (!strcmp(p, "relax")) { a->opt_relax = 1; return; }
+      if (!strcmp(p, "norvc")) { a->opt_rvc = 0; return; }
+      if (!strcmp(p, "rvc")) { a->opt_rvc = 1; return; }
+      if (!strcmp(p, "pic") || !strcmp(p, "nopic"))
+        return;
+    }
     die(a, 1, "unsupported .option %s", p);
   }
   else if (IS(".code64"))
@@ -1947,6 +2039,9 @@ static void relax_branches(As *a) {
  * longer than the alignment requires. Trim the excess tail (never grow: a
  * shortfall still satisfies the alignment and is left for the next site). */
 static void repair_alignments(As *a) {
+  /* Only x86 branches shrink; target padding is exact and never needs repair. */
+  if (a->machine != EM_X86_64)
+    return;
   for (size_t i = 0; i < a->naligns; i++) {
     AlignSite *t = a->aligns + i;
     uint64_t desired = (0 - t->start) & (t->align - 1);
@@ -1996,9 +2091,26 @@ static void emit_note(As *a) {
   little(b + 40, a->note_feat | 1, 4); /* the x86 feature is always present */
   append_data(a, b, sizeof b, 0);
 }
+/* GNU as pads the end of an RV64 executable section out to its alignment
+   with NOPs (no ALIGN record). Other targets do not. */
+static void pad_section_ends(As *a) {
+  if (a->machine != EM_RISCV)
+    return;
+  for (size_t i = 0; i < a->ns; i++) {
+    Section *s = a->sec + i;
+    if (!(s->s.flags & SHF_EXECINSTR) || s->s.align < 2)
+      continue;
+    uint64_t pad = (0 - s->s.size) & (s->s.align - 1);
+    if (!pad)
+      continue;
+    a->current = (int)i;
+    append_target_padding(a, pad, 0);
+  }
+}
 static void finish(As *a, FILE *out) {
   relax_branches(a);
   repair_alignments(a);
+  pad_section_ends(a);
   emit_cfi(a);
   emit_debug(a);
   emit_note(a);
@@ -2133,6 +2245,8 @@ int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
              : ias_target == AIR_IAS_TARGET_RV64 ? EM_RISCV : EM_X86_64;
   a->eflags = a->machine == EM_RISCV
       ? (uint32_t)(EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE) : 0;
+  a->opt_relax = 1;
+  a->opt_rvc = a->machine == EM_RISCV;
   a->previous = -1;
   if (!setjmp(a->escape)) {
     a->current = simple_section(a, ".text");

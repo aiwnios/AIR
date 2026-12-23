@@ -248,6 +248,9 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/test_parser.py")
     add_test(NAME air_c23_ias_x64 COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/test_x64.py")
+    add_test(NAME air_c23_ias_risc_targets COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/ias/risc_targets.py")
+    set_tests_properties(air_c23_ias_risc_targets PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     if(NOT CMAKE_CROSSCOMPILING AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
       find_program(AIR_C23_IAS_OBJCOPY objcopy)
       if(AIR_C23_IAS_OBJCOPY)
