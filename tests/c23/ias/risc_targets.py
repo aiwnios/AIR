@@ -14,6 +14,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
+from collections import Counter
 
 ROOT = Path(__file__).resolve().parents[3]
 IAS = ROOT / "c23" / "ias"
@@ -249,6 +250,66 @@ def case_attributes(work, ias, target):
             raise AssertionError(f"rv64 arch attributes incomplete: {m.group(1)}")
 
 
+def symbols(readelf, obj):
+    sections = {}
+    text = run([readelf, "-SW", obj], stdout=sp.PIPE, text=True).stdout
+    for line in text.splitlines():
+        m = re.match(r"\s*\[\s*(\d+)\]\s+(\S+)", line)
+        if m:
+            sections[m.group(1)] = m.group(2)
+    out = []
+    text = run([readelf, "-sW", obj], stdout=sp.PIPE, text=True).stdout
+    for line in text.splitlines():
+        m = re.match(r"\s*(\d+):\s+([0-9a-f]+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*(.*)$", line)
+        if not m:
+            continue
+        num, value, size, typ, bind, vis, ndx, name = m.groups()
+        out.append(dict(name=name, sec=sections.get(ndx, ndx), value=int(value, 16),
+                        size=int(size), type=typ, bind=bind, vis=vis))
+    return out
+
+
+def case_symbols(work, ias, target):
+    t = TARGETS[target]
+    insn = "0x1f,0x20,0x03,0xd5" if target == "aarch64" else "0x13,0x00,0x00,0x00"
+    src = work / (target + "-sym.s")
+    src.write_text(f""".text
+.globl f
+.type f,@function
+f:
+\t.byte {insn}
+.size f,.-f
+.section .rodata
+.type .Lobj,@object
+.size .Lobj,3
+.Lobj:
+\t.byte 1,2,3
+.section .note.GNU-stack,"",@progbits
+""")
+    ia, ga = work / (target + "-sym-ias.o"), work / (target + "-sym-gas.o")
+    run([ias, src, ia, t["flag"]])
+    run([t["gas"], *t["gasflags"], "-o", ga, src])
+
+    def normalized(obj):
+        out = []
+        for s in symbols(t["readelf"], obj):
+            if s["type"] == "STT_SECTION":
+                out.append(("SECTION", s["sec"]))
+            elif s["name"].startswith("$"):
+                continue  # AArch64/RISC-V mapping symbols are not modeled
+            elif s["bind"] == "STB_LOCAL" and (s["name"].startswith(".L") or
+                                              (s["name"] and s["name"][0] == "\x01")):
+                out.append(("LOCAL", s["sec"], s["value"], s["size"], s["type"]))
+            else:
+                out.append((s["name"], s["sec"], s["value"], s["size"],
+                            s["bind"], s["type"], s["vis"]))
+        return Counter(out)
+
+    a, b = normalized(ia), normalized(ga)
+    if a != b:
+        raise AssertionError(f"{target}: symbols differ: ias-only={a - b} gas-only={b - a}")
+
+
 def case_padding(work, ias, target):
     t = TARGETS[target]
     if target == "aarch64":
@@ -333,6 +394,7 @@ CASES = {
     "narrow-data": case_narrow_data,
     "debug": case_debug,
     "attributes": case_attributes,
+    "symbols": case_symbols,
 }
 
 

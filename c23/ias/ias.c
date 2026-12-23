@@ -1801,9 +1801,11 @@ static size_t resolve_fixes(As *a) {
         : a->machine == EM_RISCV
             ? (ty == R_RISCV_64 || ty == R_RISCV_32)
             : (ty == R_X86_64_64 || ty == R_X86_64_32 || ty == R_X86_64_32S);
-    bool keep_symbol = a->machine == EM_RISCV &&
-        (ty == R_RISCV_PCREL_HI20 || ty == R_RISCV_PCREL_LO12_I ||
-         ty == R_RISCV_PCREL_LO12_S);
+    bool keep_symbol = a->machine == EM_RISCV ||
+        (a->machine == EM_AARCH64 && plus->s.type == STT_FUNC);
+    /* RISC-V GNU as keeps the local symbol itself in relocations (including
+       .L and numeric labels). AArch64 keeps only function symbols; other
+       locals are folded into the section symbol plus addend. */
     if (!(a->flags & AIR_IAS_KEEP_LOCALS) && plus->s.section >= 0 &&
         plus->s.bind == STB_LOCAL && plus->s.type != STT_SECTION &&
         !(a->sec[plus->s.section].s.flags & SHF_TLS) && !keep_symbol &&
@@ -2212,6 +2214,17 @@ static void finish(As *a, FILE *out) {
     /* A cross-symbol difference can emit an ADD/SUB pair per fixup. */
     a->rels = resize(a, NULL, a->nf * 2, sizeof *a->rels);
   size_t nr = resolve_fixes(a);
+  /* GNU as defines a section symbol for every section on the RISC targets.
+     They are locals and sort first, so creating the missing ones here makes
+     the symbol table (and the relocation symbol indices) line up. */
+  if (a->machine == EM_AARCH64 || a->machine == EM_RISCV) {
+    int save = a->current;
+    for (size_t i = 0; i < a->ns; i++) {
+      a->current = (int)i;
+      secbase(a);
+    }
+    a->current = save;
+  }
   a->secs = resize(a, NULL, a->ns, sizeof *a->secs);
   for (size_t i = 0; i < a->ns; i++)
     a->secs[i] = a->sec[i].s;
@@ -2226,7 +2239,7 @@ static void finish(As *a, FILE *out) {
     const char *n = s->s.name;
     int temp = temporary_symbol(s);
     int keep =
-        s->needed ||
+        s->needed || s->s.type == STT_SECTION ||
         (!temp && (s->s.size || s->defined || s->bound || s->s.visibility ||
                    s->s.type)) ||
         ((a->flags & AIR_IAS_KEEP_LOCALS) && s->defined && n[0] != '\001');
