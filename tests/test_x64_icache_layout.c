@@ -48,6 +48,9 @@ static void check_planner(void) {
   assert(pos[4] == 4);
   assert(p.align_log2[1] >= 4); /* loop header aligned */
   assert(p.weight[1] > p.weight[3]);
+  assert(p.loop_bytes[1] > 0);   /* cost model sized the loop */
+  assert(p.block_bytes[0] > 0);
+  assert(p.line_cost > 0 && p.line_cost_before > 0);
   air_x64_icache_plan_dispose(&p);
 
   /* PGO counts: the taken body edge is hot, the exit is not, and a cold
@@ -80,35 +83,38 @@ static void check_planner(void) {
   air_x64_icache_plan_dispose(&p);
 }
 
-/* Counted loop with a cold return. n in the arg; the loop counts n down and
- * the exit returns 10. Runs every block except the cold one. */
+/* Counted loop with a cold return. n in the arg; the entry block is a chain
+ * of live doublings so it is wide enough that aligning the loop to a 64B line
+ * actually saves a line. The loop counts down and the exit returns 10. */
 static void code_fixture(AirValue *v, AirBlock *b, AirFunction *f) {
   static uint8_t abi[1];
   static AirVar vars[1];
-  /* 0 entry:  v0 = ARG n; v1 = VSET var0 = v0;            JMP 1
-   * 1 header: v2 = VGET var0; v3 = 0; v4 = v2 <= v3;      JNZ 3 else 2
-   * 2 body:   v5 = VGET var0; v6 = 1; v7 = v5 - v6;
-   *           v8 = VSET var0 = v7;                        JMP 1
-   * 3 exit:   v9 = 10;                                   RET 9
-   * 4 cold:   v10 = 99;                                  RET 10 */
+  /* 0 entry:  v0 = ARG n; v1..v8 = v[i-1] + v[i-1]; v9 = VSET var0 = v8; JMP 1
+   * 1 header: v10 = VGET var0; v11 = 0; v12 = v10 > v11;    JNZ 3 else 2
+   * 2 body:   v13 = VGET var0; v14 = 1; v15 = v13 - v14;
+   *           v16 = VSET var0 = v15;                        JMP 1
+   * 3 exit:   v17 = 10;                                   RET 17
+   * 4 cold:   v18 = 99;                                   RET 18 */
   v[0] = (AirValue){.op=AIR_ARG, .type=AIR_I64, .imm=0};
-  v[1] = (AirValue){.op=AIR_VSET, .type=AIR_I64, .a=0, .imm=0};
-  v[2] = (AirValue){.op=AIR_VGET, .type=AIR_I64, .imm=0};
-  v[3] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=0};
-  v[4] = (AirValue){.op=AIR_ICMP, .type=AIR_I64, .a=2, .b=3, .aux=AIR_CC_SLE};
-  v[5] = (AirValue){.op=AIR_VGET, .type=AIR_I64, .imm=0};
-  v[6] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=1};
-  v[7] = (AirValue){.op=AIR_SUB, .type=AIR_I64, .a=5, .b=6};
-  v[8] = (AirValue){.op=AIR_VSET, .type=AIR_I64, .a=7, .imm=0};
-  v[9] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=10};
-  v[10] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=99};
-  b[0] = (AirBlock){.start=0, .end=2, .exit=AIR_JMP, .target=1};
-  b[1] = (AirBlock){.start=2, .end=5, .exit=AIR_JNZ, .result=4, .target=3};
-  b[2] = (AirBlock){.start=5, .end=9, .exit=AIR_JMP, .target=1};
-  b[3] = (AirBlock){.start=9, .end=10, .exit=AIR_RET, .result=9};
-  b[4] = (AirBlock){.start=10, .end=11, .exit=AIR_RET, .result=10};
+  for (unsigned i = 1; i <= 8; i++)
+    v[i] = (AirValue){.op=AIR_ADD, .type=AIR_I64, .a=i - 1, .b=i - 1};
+  v[9] = (AirValue){.op=AIR_VSET, .type=AIR_I64, .a=8, .imm=0};
+  v[10] = (AirValue){.op=AIR_VGET, .type=AIR_I64, .imm=0};
+  v[11] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=0};
+  v[12] = (AirValue){.op=AIR_ICMP, .type=AIR_I64, .a=10, .b=11, .aux=AIR_CC_SGT};
+  v[13] = (AirValue){.op=AIR_VGET, .type=AIR_I64, .imm=0};
+  v[14] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=1};
+  v[15] = (AirValue){.op=AIR_SUB, .type=AIR_I64, .a=13, .b=14};
+  v[16] = (AirValue){.op=AIR_VSET, .type=AIR_I64, .a=15, .imm=0};
+  v[17] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=10};
+  v[18] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=99};
+  b[0] = (AirBlock){.start=0, .end=10, .exit=AIR_JMP, .target=1};
+  b[1] = (AirBlock){.start=10, .end=13, .exit=AIR_JNZ, .result=12, .target=3};
+  b[2] = (AirBlock){.start=13, .end=17, .exit=AIR_JMP, .target=1};
+  b[3] = (AirBlock){.start=17, .end=18, .exit=AIR_RET, .result=17};
+  b[4] = (AirBlock){.start=18, .end=19, .exit=AIR_RET, .result=18};
   vars[0] = (AirVar){.type=AIR_I64, .uses=4};
-  *f = (AirFunction){.v=v, .nv=11, .block=b, .nb=5, .vars=vars, .nvars=1,
+  *f = (AirFunction){.v=v, .nv=19, .block=b, .nb=5, .vars=vars, .nvars=1,
                      .argc=1, .param_f64=abi};
 }
 
@@ -148,7 +154,7 @@ static int64_t execute(Compiled *c, int64_t arg) {
 #endif
 
 static void check_code(void) {
-  AirValue v[11]; AirBlock b[5]; AirFunction f;
+  AirValue v[19]; AirBlock b[5]; AirFunction f;
   Compiled off = {0};
   code_fixture(v, b, &f);
   compile(&f, 0, &off);

@@ -2935,12 +2935,12 @@ static unsigned *x64_pgo_block_order(const AirFunction *f) {
 
 /* ---- I-cache-aware layout helpers (AIR_X64_OPT_ICACHE_LAYOUT) ---- */
 
-/* Cap for hot loop-header alignment: 16B by default, overridable (32/64) to
- * reproduce the alignment-sensitivity measurements. Read only when the
- * opt-in flag is set, so the default pipeline never consults it. */
+/* Cap for hot loop-header alignment: 64B (one cache line) by default,
+ * overridable to reproduce the alignment-sensitivity measurements. Read only
+ * when the opt-in flag is set, so the default pipeline never consults it. */
 static unsigned x64_icache_align_log2(void) {
   const char *v = getenv("AIR_X64_ICACHE_ALIGN");
-  if (!v || !*v) return 4;
+  if (!v || !*v) return 6;
   unsigned long n = strtoul(v, NULL, 10);
   if (n < 16) return 0;
   unsigned log2 = 0;
@@ -3090,6 +3090,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     if (icache_on) {
       f->x64_opt_stats->icache_fallthroughs = icache.fallthroughs;
       f->x64_opt_stats->icache_fallthroughs_before = icache.fallthroughs_before;
+      f->x64_opt_stats->icache_line_cost = icache.line_cost;
+      f->x64_opt_stats->icache_line_cost_before = icache.line_cost_before;
+      f->x64_opt_stats->icache_btb = icache.btb_conflicts;
+      f->x64_opt_stats->icache_btb_before = icache.btb_conflicts_before;
+      f->x64_opt_stats->icache_btb_moves = icache.btb_moves;
     }
   }
   /* The hottest aligned header is the only one that receives the
@@ -3211,7 +3216,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   /* ---- Blocks ---- */
   /* First ordinary return emits the epilogue; later ones jump to it. */
   unsigned shared_epilogue = UINT32_MAX, shared_epilogue_bytes = 0;
-  int prev_falls_through = 0;
   for (unsigned pos = 0; pos < f->nb; pos++) {
     unsigned k = pgo_order ? pgo_order[pos] : pos;
     unsigned next_k = pgo_order ? (pos + 1 < f->nb ? pgo_order[pos + 1] : UINT32_MAX)
@@ -3228,12 +3232,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
        * header away from the boundary again to reproduce the placement
        * sensitivity measurements. Zero in normal use. */
       unsigned bias = k == icache_bias_block ? icache_bias : 0;
-      unsigned prev = icache.order[pos - 1];
-      /* Executed padding is acceptable only at a loop boundary: the
-       * predecessor sits outside that loop (a preheader) or is cold. */
-      if (pad <= a / 2 &&
-          (!prev_falls_through || (icache.weight && icache.weight[prev] == 0) ||
-           (icache.loop_depth && icache.loop_depth[prev] < icache.loop_depth[k]))) {
+      /* Pad only where it buys a 64B line boundary for the loop: with the
+       * estimate the loop then spans fewer lines than it would starting at
+       * the current offset. Otherwise the NOPs only grow the hot section. */
+      unsigned size = icache.loop_bytes ? icache.loop_bytes[k] : 0;
+      unsigned before = ((s->len & 63) + size + 63) / 64;
+      unsigned after = (((s->len + pad) & 63) + size + 63) / 64;
+      if (pad && pad <= a / 2 && size && before > after) {
         if (!x64_ensure(s, pad + bias)) return 0;
         x64_pad_nops(s, pad);
         x64_pad_nops(s, bias);
@@ -5110,7 +5115,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     /* ---- Block Terminator ---- */
     if (!x64_ensure(s, 128)) { return 0; }
     off->end[k] = s->len;
-    int falls = 0; /* does control reach the next physical block without a jump? */
     if (b->exit == AIR_RET) {
       if (!tail_returned) {
         unsigned ret_g = x64_ret_gpr(L, 0), ret_x = x64_ret_xmm(L, 0);
@@ -5174,13 +5178,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (pgo_nfix < f->nb * 2u)
             pgo_fix[pgo_nfix++] = (X64PgoFixup){site, b->target};
           if (f->x64_opt_stats) f->x64_opt_stats->pgo_extra_jmps++;
-        } else {
-          falls = 1;
         }
       } else if (b->target != k + 1) {
         (void)x64_jmp_rel32(s);
-      } else {
-        falls = 1;
       }
     } else if (b->exit == AIR_JNZ) {
       /* When the taken target is physically next and hotter than the lexical
@@ -5220,15 +5220,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (f->x64_opt_stats) f->x64_opt_stats->pgo_extra_jmps++;
         }
       }
-      falls = invert || next_k == k + 1;
     } else if (b->exit == AIR_NEXT) {
       if (pgo_order && next_k != k + 1) {
         unsigned site = x64_jmp_rel32(s);
         if (pgo_nfix < f->nb * 2u)
           pgo_fix[pgo_nfix++] = (X64PgoFixup){site, k + 1};
         if (f->x64_opt_stats) f->x64_opt_stats->pgo_extra_jmps++;
-      } else {
-        falls = 1;
       }
     } else if (b->exit == AIR_SWITCH) {
       if (!x64_emit_switch(s, f, b, a, L, k + 1, NULL)) return 0;
@@ -5249,7 +5246,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     } else if (b->exit == AIR_TRAP) {
       x64_ud2(s);
     }
-    prev_falls_through = falls;
   }
 
   /* ---- Fixups ---- */

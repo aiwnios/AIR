@@ -37,10 +37,16 @@ typedef struct {
   unsigned *order;      /* nb entries: physical block order (malloc'd). */
   uint8_t *align_log2;   /* nb entries: requested header alignment exponent. */
   uint8_t *loop_depth;  /* nb entries: number of enclosing natural loops. */
+  uint32_t *block_bytes;/* nb entries: estimated encoded size per block. */
+  uint32_t *loop_bytes; /* nb entries: estimated size of the loop headed here. */
   double *weight;       /* nb entries: estimated entry frequency. */
   unsigned nb;
   unsigned hot_blocks, cold_blocks, loop_headers, aligned_headers;
   unsigned fallthroughs, fallthroughs_before;
+  /* Model outputs, deterministic: weighted 64B line touches and hot branch
+     target pairs landing in one 256B window. */
+  double line_cost, line_cost_before;
+  unsigned btb_conflicts, btb_conflicts_before, btb_moves;
 } AirX64IcachePlan;
 
 static inline void air_x64_icache_plan_dispose(AirX64IcachePlan *p) {
@@ -48,6 +54,8 @@ static inline void air_x64_icache_plan_dispose(AirX64IcachePlan *p) {
   free(p->order);
   free(p->align_log2);
   free(p->loop_depth);
+  free(p->block_bytes);
+  free(p->loop_bytes);
   free(p->weight);
   memset(p, 0, sizeof *p);
 }
@@ -94,6 +102,69 @@ static inline double air_x64_icache_jnz_prob(const AirFunction *f, unsigned k,
     if (ft->exit == AIR_RET || ft->exit == AIR_TRAP) return 0.8;
   }
   return 0.5;
+}
+
+/* Estimated encoded bytes of one AIR value on x86-64. This is the explicit
+ * cost model's size input: AIR keeps most values in registers, so each value is
+ * one x86 instruction whose length is dominated by REX/ModRM/disp/imm. The
+ * numbers are the common encodings of the emitter (4-7 bytes for ALU and
+ * memory forms, 5 for a rel32 call, 10 for a full movabs immediate); exact
+ * instruction selection is not repeated here. Agner's instruction tables give
+ * latencies and uops, not x86 encoding lengths, so they do not change these
+ * numbers; they only confirm that the estimated instruction mix is the usual
+ * one-uop ALU/load/store population. */
+static inline unsigned air_x64_icache_value_bytes(const AirFunction *f,
+                                                  const AirValue *v) {
+  switch (v->op) {
+  case AIR_NOP: return 0;
+  case AIR_IMM: return (v->imm > UINT32_MAX) ? 10 : 5;
+  case AIR_ARG: return 0; /* homed by the prologue, not this block */
+  case AIR_VGET: case AIR_VSET: case AIR_COPY: return 3;
+  case AIR_CALL: {
+    const AirCall *c = &f->calls[v->aux];
+    return 5 + 3 * c->nargs;
+  }
+  case AIR_RAW_ASM: return (unsigned)f->asms[v->aux].len;
+  case AIR_LOAD: case AIR_STORE: case AIR_SEG_LOAD: return 7;
+  case AIR_ATOMIC_RMW: case AIR_ATOMIC_CAS: return 8;
+  case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
+    return 6 + (v->imm > 16 ? 4 : 0);
+  case AIR_MEMCHR: case AIR_STRLEN: return 6;
+  case AIR_BOUNDS_CHECK: return 4;
+  case AIR_FRAME_ADDR: case AIR_PIN_ADDR: return 7;
+  case AIR_DATA_ADDR: case AIR_SHORT_ADDR: return 5;
+  case AIR_LADDR: return 5;
+  case AIR_PIN_GET: case AIR_PIN_SET: return 3;
+  case AIR_STACK_SAVE: case AIR_STACK_RESTORE: case AIR_STACK_ALLOC: return 4;
+  case AIR_MUL: case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD:
+    return 5;
+  case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U: case AIR_FSQRT:
+    return 6;
+  case AIR_X64_CTZ: case AIR_X64_TZCNT: case AIR_X64_BSR32:
+  case AIR_X64_BSR64: case AIR_X64_BMI:
+    return 5;
+  default: return 4;
+  }
+}
+
+/* Estimated block size: values plus the terminator. A JNZ carries a TEST and
+ * a Jcc; a JMP is one rel32; RET includes its epilogue share. */
+static inline unsigned air_x64_icache_block_bytes(const AirFunction *f,
+                                                   unsigned k) {
+  const AirBlock *b = &f->block[k];
+  unsigned bytes = 0;
+  for (unsigned i = b->start; i < b->end; i++)
+    bytes += air_x64_icache_value_bytes(f, &f->v[i]);
+  switch (b->exit) {
+  case AIR_RET: bytes += 10; break;
+  case AIR_JMP: bytes += 5; break;
+  case AIR_JNZ: bytes += 8; break;
+  case AIR_JMPI: bytes += 3; break;
+  case AIR_TRAP: bytes += 2; break;
+  case AIR_SWITCH: bytes += 8; break;
+  default: break; /* NEXT falls through */
+  }
+  return bytes ? bytes : 1;
 }
 
 /* Reverse post-order over the reachable blocks. rpo[] receives the order,
@@ -158,7 +229,9 @@ static inline int air_x64_icache_btest(const uint64_t *set, unsigned bit) {
 static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo,
                                        unsigned nrpo, const unsigned *rpo_index,
                                        uint64_t *headers, unsigned *depth,
-                                       const double *weight, double *header_weight) {
+                                       const double *weight, double *header_weight,
+                                       const uint32_t *block_bytes,
+                                       uint32_t *loop_bytes) {
   unsigned nb = f->nb, words = (nb + 63) / 64;
   if (nb > 8192) return 0; /* Keep the quadratic dominator scratch bounded. */
   uint64_t *dom = (uint64_t *)malloc((size_t)nrpo * words * sizeof *dom);
@@ -237,6 +310,7 @@ static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo
   memset(headers, 0, (size_t)words * sizeof *headers);
   memset(depth, 0, (size_t)nb * sizeof *depth);
   memset(header_weight, 0, (size_t)nb * sizeof *header_weight);
+  if (loop_bytes) memset(loop_bytes, 0, (size_t)nb * sizeof *loop_bytes);
   /* A back edge u->v has v dominating u. Collect the natural loop of each
    * header by walking predecessors from the latch back to the header. */
   for (unsigned i = 0; i < nrpo; i++) {
@@ -262,6 +336,11 @@ static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo
           unsigned y = pred[p];
           if (!queued[y]) { queued[y] = 1; work[nq++] = y; }
         }
+      }
+      if (block_bytes && loop_bytes) {
+        uint32_t bytes = 0;
+        for (unsigned q = 0; q < nq; q++) bytes += block_bytes[work[q]];
+        if (bytes > loop_bytes[v]) loop_bytes[v] = bytes;
       }
       for (unsigned q = 0; q < nq; q++) queued[work[q]] = 0;
     }
@@ -321,6 +400,80 @@ void x64i_chain_sort(AirX64IcacheChain *arr, size_t n) { x64i_chain_sort_impl(ar
 void x64i_chain_sort(AirX64IcacheChain *arr, size_t n);
 #endif
 
+/* Would u and v be physically adjacent without an inserted jump? A JNZ can
+ * reach either of its successors as the fallthrough (the condition is
+ * inverted when the taken target is placed next). */
+static inline int air_x64_icache_falls(const AirFunction *f, unsigned u,
+                                       unsigned v) {
+  if (u >= f->nb || v >= f->nb) return 0;
+  const AirBlock *b = &f->block[u];
+  if (b->exit == AIR_JMP) return b->target == v;
+  if (b->exit == AIR_NEXT) return u + 1 == v;
+  if (b->exit == AIR_JNZ) return u + 1 == v || b->target == v;
+  return 0;
+}
+
+static inline unsigned air_x64_icache_fallthroughs(const AirFunction *f,
+                                                    const unsigned *order) {
+  unsigned n = 0;
+  for (unsigned i = 0; i + 1 < f->nb; i++)
+    n += air_x64_icache_falls(f, order[i], order[i + 1]);
+  return n;
+}
+
+/* Taken-branch destinations reached from blocks at least `threshold` hot. */
+static inline void air_x64_icache_hot_targets(const AirFunction *f,
+                                              const double *weight,
+                                              double threshold, uint8_t *hot) {
+  memset(hot, 0, f->nb);
+  for (unsigned k = 0; k < f->nb; k++) {
+    if (weight[k] < threshold) continue;
+    const AirBlock *b = &f->block[k];
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target < f->nb)
+      hot[b->target] = 1;
+  }
+}
+
+/* Cost of one physical order under the model: weighted 64B line touches for
+ * every block, plus a count of hot taken targets sharing a 256B window.
+ * Alignment follows the emitter's rule (see x64_layout.h): pad only when it
+ * reduces the estimated lines the loop touches. */
+static inline double air_x64_icache_line_cost(const AirFunction *f,
+                                              const unsigned *order,
+                                              const double *weight,
+                                              const uint32_t *block_bytes,
+                                              const uint8_t *align_log2,
+                                              const uint32_t *loop_bytes,
+                                              const uint8_t *hot_target,
+                                              unsigned *lines_out,
+                                              unsigned *conflicts_out) {
+  double cost = 0;
+  unsigned off = 0, lines = 0, conflicts = 0;
+  uint8_t bucket[256] = {0};
+  for (unsigned pos = 0; pos < f->nb; pos++) {
+    unsigned k = order[pos];
+    if (align_log2 && align_log2[k] && loop_bytes && loop_bytes[k]) {
+      unsigned a = 1u << align_log2[k];
+      unsigned pad = (a - (off & (a - 1))) & (a - 1);
+      unsigned before = ((off & 63) + loop_bytes[k] + 63) / 64;
+      unsigned after = (((off + pad) & 63) + loop_bytes[k] + 63) / 64;
+      if (pad <= a / 2 && before > after) off += pad;
+    }
+    unsigned span = ((off & 63) + block_bytes[k] + 63) / 64;
+    cost += weight[k] * (double)span;
+    lines += span;
+    if (hot_target && hot_target[k]) {
+      unsigned key = off & 255;
+      if (bucket[key]) conflicts++;
+      bucket[key] = 1;
+    }
+    off += block_bytes[k];
+  }
+  if (lines_out) *lines_out = lines;
+  if (conflicts_out) *conflicts_out = conflicts;
+  return cost;
+}
+
 /* Build the layout plan. max_align_log2 caps loop-header alignment
  * (4 = 16B, 5 = 32B, 6 = 64B; below 4 disables alignment). Returns 1 when a
  * plan was produced, 0 when the function should keep its index order. */
@@ -349,6 +502,16 @@ static inline int air_x64_icache_plan_build(const AirFunction *f,
     return 0;
   }
 
+  /* ---- Estimated block sizes: the explicit cost model's size input ---- */
+  uint32_t *block_bytes = (uint32_t *)malloc(nb * sizeof *block_bytes);
+  if (!block_bytes) {
+    free(rpo); free(rpo_index); free(weight); free(succ); free(pred);
+    free(edges); free(align);
+    return 0;
+  }
+  for (unsigned k = 0; k < nb; k++)
+    block_bytes[k] = air_x64_icache_block_bytes(f, k);
+
   /* ---- Block weights ---- */
   int have_counts = f->block_counts != NULL;
   if (have_counts) {
@@ -363,8 +526,8 @@ static inline int air_x64_icache_plan_build(const AirFunction *f,
   if (!have_counts) {
     double *next = (double *)calloc(nb, sizeof *next);
     if (!next) {
-      free(rpo); free(rpo_index); free(weight); free(succ); free(pred);
-      free(edges); free(align);
+      free(block_bytes); free(rpo); free(rpo_index); free(weight);
+      free(succ); free(pred); free(edges); free(align);
       return 0;
     }
     weight[0] = 1.0;
@@ -405,6 +568,52 @@ static inline int air_x64_icache_plan_build(const AirFunction *f,
     free(next);
   }
 
+  double max_weight = 0;
+  unsigned hot_blocks = 0, cold_blocks = 0;
+  for (unsigned k = 0; k < nb; k++) {
+    if (weight[k] > 0) hot_blocks++; else cold_blocks++;
+    if (weight[k] > max_weight) max_weight = weight[k];
+  }
+
+  /* ---- Natural loops: depth, header weight and estimated loop size ---- */
+  unsigned loop_headers = 0, aligned = 0;
+  uint8_t *loop_depth = NULL;
+  uint32_t *loop_bytes = NULL;
+  uint64_t *headers = NULL;
+  {
+    unsigned words = (nb + 63) / 64;
+    unsigned *depth = (unsigned *)calloc(nb, sizeof *depth);
+    double *header_weight = (double *)calloc(nb, sizeof *header_weight);
+    headers = (uint64_t *)calloc(words, sizeof *headers);
+    loop_bytes = (uint32_t *)calloc(nb, sizeof *loop_bytes);
+    if (depth && header_weight && headers && loop_bytes &&
+        air_x64_icache_loops(f, rpo, nrpo, rpo_index, headers, depth,
+                            weight, header_weight, block_bytes, loop_bytes)) {
+      loop_depth = (uint8_t *)calloc(nb, 1);
+      if (loop_depth)
+        for (unsigned k = 0; k < nb; k++)
+          loop_depth[k] = depth[k] > UINT8_MAX ? UINT8_MAX : (uint8_t)depth[k];
+      for (unsigned h = 0; h < nb; h++) {
+        if (!air_x64_icache_btest(headers, h)) continue;
+        loop_headers++;
+        /* Only hot, small loops get an alignment request; the emitter then
+         * decides with the exact offset whether padding buys a line. Large
+         * loops pay for padding on every entry without fitting anywhere. */
+        if (header_weight[h] < max_weight * 0.01 || !loop_bytes[h] ||
+            loop_bytes[h] > 256)
+          continue;
+        align[h] = (uint8_t)max_align_log2;
+        aligned++;
+      }
+    }
+    free(depth);
+    free(header_weight);
+    if (!loop_depth && loop_bytes) {
+      free(loop_bytes);
+      loop_bytes = NULL;
+    }
+  }
+
   /* ---- Edge weights ---- */
   unsigned nedges = 0;
   for (unsigned k = 0; k < nb; k++) {
@@ -420,15 +629,16 @@ static inline int air_x64_icache_plan_build(const AirFunction *f,
         unsigned vi = rpo_index[b->target];
         p = air_x64_icache_jnz_prob(f, k, vi != UINT32_MAX && vi <= rpo_index[k]);
       }
+      double fall = weight[k] * (1.0 - p), taken = weight[k] * p;
       if (b->target == k + 1) {
         /* Both JNZ edges reach the same block: one full-weight edge. */
         if (weight[k] > 0)
           edges[nedges++] = (AirX64IcacheEdge){k, k + 1, weight[k]};
       } else {
         if (weight[k + 1] > 0)
-          edges[nedges++] = (AirX64IcacheEdge){k, k + 1, weight[k] * (1.0 - p)};
+          edges[nedges++] = (AirX64IcacheEdge){k, k + 1, fall};
         if (weight[b->target] > 0)
-          edges[nedges++] = (AirX64IcacheEdge){k, b->target, weight[k] * p};
+          edges[nedges++] = (AirX64IcacheEdge){k, b->target, taken};
       }
     } else {
       unsigned s[2];
@@ -455,6 +665,7 @@ static inline int air_x64_icache_plan_build(const AirFunction *f,
   }
   AirX64IcacheChain *chains = (AirX64IcacheChain *)malloc(nb * sizeof *chains);
   if (!chains) {
+    free(block_bytes); free(headers); free(loop_bytes); free(loop_depth);
     free(rpo); free(rpo_index); free(weight); free(succ); free(pred);
     free(edges); free(align);
     return 0;
@@ -477,7 +688,8 @@ static inline int air_x64_icache_plan_build(const AirFunction *f,
     }
   unsigned *order = (unsigned *)malloc(nb * sizeof *order);
   if (!order) {
-    free(chains); free(rpo); free(rpo_index); free(weight); free(succ);
+    free(chains); free(block_bytes); free(headers); free(loop_bytes);
+    free(loop_depth); free(rpo); free(rpo_index); free(weight); free(succ);
     free(pred); free(edges); free(align);
     return 0;
   }
@@ -485,75 +697,105 @@ static inline int air_x64_icache_plan_build(const AirFunction *f,
   for (unsigned c = 0; c < nchains; c++)
     for (unsigned x = chains[c].head; x != UINT32_MAX; x = succ[x]) order[n++] = x;
   if (n != nb) { /* defensive: malformed chain graph keeps index order */
-    free(order); free(chains); free(rpo); free(rpo_index); free(weight);
-    free(succ); free(pred); free(edges); free(align);
+    free(order); free(chains); free(block_bytes); free(headers);
+    free(loop_bytes); free(loop_depth); free(rpo); free(rpo_index);
+    free(weight); free(succ); free(pred); free(edges); free(align);
     return 0;
   }
+  free(chains);
 
-  /* ---- Loop-header alignment ---- */
-  unsigned hot_blocks = 0, cold_blocks = 0, loop_headers = 0, aligned = 0;
-  double max_weight = 0;
-  for (unsigned k = 0; k < nb; k++) {
-    if (weight[k] > 0) hot_blocks++; else cold_blocks++;
-    if (weight[k] > max_weight) max_weight = weight[k];
-  }
-  uint8_t *loop_depth = NULL;
-  if (max_align_log2 >= 4 && max_weight > 0) {
-    unsigned words = (nb + 63) / 64;
-    uint64_t *headers = (uint64_t *)calloc(words, sizeof *headers);
-    unsigned *depth = (unsigned *)calloc(nb, sizeof *depth);
-    double *header_weight = (double *)calloc(nb, sizeof *header_weight);
-    if (headers && depth && header_weight &&
-        air_x64_icache_loops(f, rpo, nrpo, rpo_index, headers, depth,
-                            weight, header_weight)) {
-      loop_depth = (uint8_t *)calloc(nb, 1);
-      if (loop_depth)
-        for (unsigned k = 0; k < nb; k++)
-          loop_depth[k] = depth[k] > UINT8_MAX ? UINT8_MAX : (uint8_t)depth[k];
-      for (unsigned h = 0; h < nb; h++) {
-        if (!air_x64_icache_btest(headers, h)) continue;
-        loop_headers++;
-        /* Only loops that are actually entered get aligned padding. */
-        if (header_weight[h] < max_weight * 1e-4) continue;
-        /* Inner loops get the widest requested alignment, outer loops 16B. */
-        unsigned log2 = max_align_log2;
-        if (depth[h] < 2 && log2 > 4) log2 = 4;
-        align[h] = (uint8_t)log2;
-        aligned++;
+  /* ---- Branch-predictor aliasing ----
+   * Two hot taken targets in the same 256-byte window share a predictor
+   * index for the whole window, so try adjacent swaps that reduce such
+   * pairs without losing a fallthrough edge. Best effort and bounded. */
+  uint8_t *hot_target = (uint8_t *)calloc(nb, 1);
+  unsigned btb_conflicts = 0, btb_conflicts_before = 0, btb_moves = 0;
+  if (hot_target) {
+    air_x64_icache_hot_targets(f, weight, max_weight * 0.05, hot_target);
+    air_x64_icache_line_cost(f, order, weight, block_bytes, align, loop_bytes,
+                             hot_target, NULL, &btb_conflicts);
+    for (unsigned pos = 1; pos + 2 < nb && btb_moves < 16; pos++) {
+      unsigned u = order[pos], v = order[pos + 1];
+      unsigned before_ft = air_x64_icache_falls(f, order[pos - 1], u) +
+                           air_x64_icache_falls(f, u, v) +
+                           air_x64_icache_falls(f, v, order[pos + 2]);
+      unsigned after_ft = air_x64_icache_falls(f, order[pos - 1], v) +
+                          air_x64_icache_falls(f, v, u) +
+                          air_x64_icache_falls(f, u, order[pos + 2]);
+      if (after_ft < before_ft) continue;
+      order[pos] = v;
+      order[pos + 1] = u;
+      unsigned nc = 0;
+      air_x64_icache_line_cost(f, order, weight, block_bytes, align, loop_bytes,
+                               hot_target, NULL, &nc);
+      if (nc < btb_conflicts) {
+        btb_conflicts = nc;
+        btb_moves++;
+      } else {
+        order[pos] = u;
+        order[pos + 1] = v;
       }
     }
-    free(headers); free(depth); free(header_weight);
+    free(hot_target);
+  }
+  /* Conflicts of the unmodified index order, same hot-target set. */
+  {
+    unsigned *identity = (unsigned *)malloc(nb * sizeof *identity);
+    uint8_t *hot2 = (uint8_t *)calloc(nb, 1);
+    if (identity && hot2) {
+      for (unsigned k = 0; k < nb; k++) identity[k] = k;
+      air_x64_icache_hot_targets(f, weight, max_weight * 0.05, hot2);
+      air_x64_icache_line_cost(f, identity, weight, block_bytes, align,
+                               loop_bytes, hot2, NULL, &btb_conflicts_before);
+    }
+    free(identity);
+    free(hot2);
   }
 
-  /* Fallthrough edges are the layout quality metric: a CFG edge whose
-   * destination is physically next needs no jump. */
-  unsigned ft = 0, ft_before = 0;
-  for (unsigned pos = 0; pos + 1 < nb; pos++) {
-    unsigned u = order[pos], v = order[pos + 1];
-    const AirBlock *b = &f->block[u];
-    if ((b->exit == AIR_JMP && b->target == v) ||
-        ((b->exit == AIR_JNZ || b->exit == AIR_NEXT) && u + 1 == v) ||
-        (b->exit == AIR_JNZ && b->target == v))
-      ft++;
+  /* ---- Model output ---- */
+  unsigned ft = air_x64_icache_fallthroughs(f, order);
+  unsigned ft_before = 0;
+  {
+    unsigned *identity = (unsigned *)malloc(nb * sizeof *identity);
+    if (identity) {
+      for (unsigned k = 0; k < nb; k++) identity[k] = k;
+      ft_before = air_x64_icache_fallthroughs(f, identity);
+      free(identity);
+    }
   }
-  for (unsigned pos = 0; pos + 1 < nb; pos++) {
-    unsigned u = pos, v = pos + 1;
-    const AirBlock *b = &f->block[u];
-    if ((b->exit == AIR_JMP && b->target == v) ||
-        ((b->exit == AIR_JNZ || b->exit == AIR_NEXT) && u + 1 == v))
-      ft_before++;
+  double line_cost = air_x64_icache_line_cost(f, order, weight, block_bytes,
+                                              align, loop_bytes, NULL, NULL, NULL);
+  double line_cost_before = 0;
+  {
+    unsigned *identity = (unsigned *)malloc(nb * sizeof *identity);
+    if (identity) {
+      for (unsigned k = 0; k < nb; k++) identity[k] = k;
+      line_cost_before = air_x64_icache_line_cost(f, identity, weight,
+                                                  block_bytes, align,
+                                                  loop_bytes, NULL, NULL, NULL);
+      free(identity);
+    }
   }
-  out->fallthroughs = ft;
-  out->fallthroughs_before = ft_before;
+
   out->order = order;
   out->align_log2 = align;
   out->loop_depth = loop_depth;
+  out->block_bytes = block_bytes;
+  out->loop_bytes = loop_bytes;
   out->weight = weight;
   out->nb = nb;
   out->hot_blocks = hot_blocks;
   out->cold_blocks = cold_blocks;
   out->loop_headers = loop_headers;
   out->aligned_headers = aligned;
-  free(chains); free(rpo); free(rpo_index); free(succ); free(pred); free(edges);
+  out->fallthroughs = ft;
+  out->fallthroughs_before = ft_before;
+  out->line_cost = line_cost;
+  out->line_cost_before = line_cost_before;
+  out->btb_conflicts = btb_conflicts;
+  out->btb_conflicts_before = btb_conflicts_before;
+  out->btb_moves = btb_moves;
+  free(headers);
+  free(rpo); free(rpo_index); free(succ); free(pred); free(edges);
   return 1;
 }

@@ -2755,11 +2755,14 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         fprintf(out,"\t# AIR cfg-thread %s: edges=%u blocks=%u\n",s.src->name,
                 shared_stats.cfg_threads,shared_stats.cfg_blocks);
       if((s.f.x64_opt_flags&AIR_X64_OPT_ICACHE_LAYOUT)&&options->opt_stats)
-        fprintf(out,"\t# AIR icache %s: moved=%u aligned=%u pad_bytes=%u fallthroughs=%u->%u extra_jmps=%u inverted=%u\n",
+        fprintf(out,"\t# AIR icache %s: moved=%u aligned=%u pad_bytes=%u fallthroughs=%u->%u"
+                " lines=%.1f->%.1f btb=%u->%u moves=%u extra_jmps=%u inverted=%u\n",
                 s.src->name,shared_stats.pgo_blocks_moved,shared_stats.icache_aligned,
                 shared_stats.icache_pad_bytes,shared_stats.icache_fallthroughs_before,
-                shared_stats.icache_fallthroughs,shared_stats.pgo_extra_jmps,
-                shared_stats.pgo_branch_inverted);
+                shared_stats.icache_fallthroughs,shared_stats.icache_line_cost_before,
+                shared_stats.icache_line_cost,shared_stats.icache_btb_before,
+                shared_stats.icache_btb,shared_stats.icache_btb_moves,
+                shared_stats.pgo_extra_jmps,shared_stats.pgo_branch_inverted);
       if(options->opt_stats)
         fprintf(out,"\t# AIR x64 %s: spill_slots=%u remat_values=%u\n",s.src->name,
                 shared_stats.spill_slots,shared_stats.remat_values);

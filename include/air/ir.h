@@ -413,6 +413,10 @@ typedef struct {
    * fallthrough edges before/after the reordering. */
   unsigned icache_aligned, icache_pad_bytes;
   unsigned icache_fallthroughs, icache_fallthroughs_before;
+  /* Cost-model output: weighted 64B line touches before/after, hot branch
+   * target pairs sharing a 256B window before/after, and accepted moves. */
+  double icache_line_cost, icache_line_cost_before;
+  unsigned icache_btb, icache_btb_before, icache_btb_moves;
   /* Opt-in graph-coloring allocation: functions that attempted it and
    * functions where it committed (the rest stayed on the per-block scan). */
   unsigned graph_regalloc_tried, graph_regalloc_done;
