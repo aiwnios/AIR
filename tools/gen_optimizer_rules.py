@@ -2774,12 +2774,13 @@ STRUCTURAL_EXPR = {
         "section": "AIR_INTEGER_BITFIELD_EXTRACT",
         "rules": ("bitfield_extract_shift_mask",),
         "outputs": ("source", "slot", "new_mask"),
-        "body": """  /* bitfield_extract_pair: ((x >> c) & m) << c = x & (m << c). */
+        "body": """  /* bitfield_extract_pair: ((x >> c) & m) << c = x & (m << c).
+   * SHL is not commutative: the AND must be the left operand and the
+   * shift count the right operand. */
   const AirValue *outer_value = &f->v[outer];
   unsigned width = air_int_width(outer_value->type);
   if (!width || outer_value->op != AIR_SHL) return UINT32_MAX;
   unsigned anded = outer_value->a, shl_count = outer_value->b;
-  if (f->v[anded].op != AIR_AND) { unsigned t = anded; anded = shl_count; shl_count = t; }
   if (f->v[anded].op != AIR_AND || f->v[shl_count].op != AIR_IMM)
     return UINT32_MAX;
   uint64_t count = f->v[shl_count].imm;

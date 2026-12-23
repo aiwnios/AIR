@@ -243,6 +243,7 @@ typedef struct {
   bool conserve_stack; /* use ABI-owned parameter homes rather than duplicate */
   bool lto; /* carry source ABI signatures for the private cross-TU pass */
   struct CirLiteralIndex *literal_index; /* transient construction scratch; never serialized */
+  bool tail_cond_returns; /* native source-only: expose terminal calls to the ABI gate */
 } CirModule;
 
 typedef enum {
@@ -257,6 +258,7 @@ typedef enum {
 } CirTarget;
 typedef enum { CIR_PIC, CIR_ABSOLUTE_SMALL, CIR_ABSOLUTE_KERNEL } CirCodeModel;
 typedef enum { CIR_SCHEDULE_FAST, CIR_SCHEDULE_FULL, CIR_SCHEDULE_EGRAPH } CirSchedule;
+enum { CIR_HOME_BLOCK_OFF, CIR_HOME_BLOCK_ALL, CIR_HOME_BLOCK_DISPATCH };
 typedef struct {
   CirTarget target;
   CirSchedule schedule;
@@ -266,7 +268,8 @@ typedef struct {
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
   bool function_sections, data_sections;
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
-  bool block_provenance; /* Keep same-block private scalar definitions in SSA. */
+  /* Same-block private definitions: explicit all, automatic dispatch, or off. */
+  uint8_t block_provenance;
   bool var_home_reuse; /* Experimental whole-CFG callee-save home sharing. */
   bool graph_labels; /* Admit verified block-leading label dispatch to graph allocation. */
   bool call_affinity; /* Experimental outgoing SysV GPR hints; off by default. */

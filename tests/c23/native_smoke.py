@@ -2345,6 +2345,38 @@ int main(void) { return legacy() != 7; }
         assert branch.count("branch %") == 3 and branch.count("load i32 volatile") == 3, branch
         cir = run(cc, "--emit-cir", "-o", "-", "calc.c", stdout=sp.PIPE)
         assert cir.stdout.startswith("c23-cir 1\n") and "function @answer(i32)" in cir.stdout
+        # SHL is not commutative: the bitfield-extract fold
+        # ((x >> c) & m) << c -> x & (m << c) must not fire for
+        # 1 << ((x >> c) & m) just because the shift count happens to equal c.
+        (root / "shift-masked.c").write_text(
+            "#include <stdio.h>\n"
+            "#include <stdint.h>\n"
+            "struct S { uint32_t a; uint16_t b; uint8_t c; int32_t d; };\n"
+            "static uint32_t garr[64];\n"
+            "static uint64_t garr64[32];\n"
+            "static struct S gs = { 0x11111111u, 0x2222u, 0x33u, -44 };\n"
+            "static uint32_t g0 = 0x12345678u;\n"
+            "int main(void) {\n"
+            "    uint32_t acc = 0x811c9dc5u;\n"
+            "    uint32_t v0 = 0x12345678u, v1 = 0x9e3779b9u, v2 = 0xdeadbeefu;\n"
+            "    uint64_t w0 = 0x0123456789abcdefull;\n"
+            "    uint8_t b0 = 0x5au;\n"
+            "    uint16_t h0 = 0xbeefu;\n"
+            "    int32_t s0 = -1234567;\n"
+            "    (void)v0; (void)v1; (void)v2; (void)w0; (void)b0; (void)h0; (void)s0;\n"
+            "    uint64_t w = ((1ull) << ((((w0) >> ((1ull & 63ull))) & 63ull)));\n"
+            "    w ^= w >> 29;\n"
+            "    w *= 0xff51afd7ed558ccdull;\n"
+            "    uint32_t r = (uint32_t)(w >> 32) ^ (uint32_t)w;\n"
+            "    acc = acc * 31u + r;\n"
+            "    printf(\"%08x %08x %08x %08x\\n\", acc, g0, gs.a ^ (uint32_t)gs.d,\n"
+            "           garr[3] ^ garr[17] ^ (uint32_t)garr64[5]);\n"
+            "    return 0;\n"
+            "}\n")
+        for opt in ("-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"):
+            run(cc, "-std=c23", opt, "shift-masked.c", "-o", "shift-masked")
+            got = run(str(root / "shift-masked"), stdout=sp.PIPE).stdout
+            assert got == "94ac710e 12345678 eeeeeec5 00000000\n", (opt, got)
         bad = sp.run([cc, "-emit-llvm", "main.c", "-o", "forbidden.ll"], cwd=root,
                      env=env, capture_output=True, text=True)
         assert bad.returncode and not (root / "forbidden.ll").exists(), bad

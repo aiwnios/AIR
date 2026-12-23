@@ -57,6 +57,78 @@ static void register_parity(const char *suffix, AirType type, AirOp op) {
   air_text_free(p);
 }
 
+/* Test the actual u32 range observation, not the C source type. The proof
+ * is inapplicable to a full word or a sign-extended value. */
+static void bounded_u32_reciprocal(void) {
+  AirValue vs[]={{.op=AIR_ARG,.type=AIR_U64},
+                 {.op=AIR_ZEXT,.type=AIR_U64,.a=0,.aux=4}};
+  AirFunction f={.v=vs,.nv=2};
+  AirLiteralArith lit={.operand=1,.width=64};
+  uint64_t m=0,seed=UINT64_C(0xcc5956);
+  unsigned k=0;
+  static const uint32_t edge[]={3,5,7,10,31,100,1000,65535,65536,65537,
+    0x7fffffffu,0x80000000u,0x80000001u,0xfffffffeu,0xffffffffu};
+  for(unsigned j=0;j<8000;j++){
+    seed=seed*UINT64_C(6364136223846793005)+1;
+    uint32_t d=j<256?j:j-256<AIR_ARRAY_COUNT(edge)?edge[j-256]:(uint32_t)(seed>>32);
+    lit.magnitude=d;
+    int ok=air_x64_extended_u32_magic(AIR_TARGET_X64_SYSV,&f,&lit,&m,&k);
+    if(d==3 || d==10)assert(ok);
+    if(d<3 || d==7 || d==31 || (d&(d-1))==0)assert(!ok);
+    if(!ok)continue;
+    assert(m<=UINT64_C(0x100000000) && k>=32 && k<=63);
+    for(unsigned t=0;t<272;t++){
+      seed=seed*UINT64_C(6364136223846793005)+1;
+      uint32_t x=t<256?t:t==256?UINT32_MAX:t==257?UINT32_MAX-1:
+        t==258?d-1:t==259?d:t==260?d+1:(uint32_t)(seed>>32);
+      assert((((uint64_t)x*m)>>k)==x/d);
+    }
+  }
+  /* A neighboring / and % share the short estimate regardless of order. */
+  for(unsigned rev=0;rev<2;rev++){
+    char text[512];
+    snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+      "0 = arg u64 0 0 0 0 0\n1 = zext u64 0 0 0 4 0\n"
+      "2 = imm u64 0 0 0 0 10\n3 = %s u64 1 2 0 0 0\n"
+      "4 = %s u64 1 2 0 0 0\n5 = add u64 3 4 0 0 0\nret 5\n",
+      rev?"umod":"udiv",rev?"udiv":"umod");
+    AirTextProgram *p=parse(text);AirFunction low;
+    assert(air_lower_integer_copy(AIR_TARGET_X64_SYSV,air_text_function(p),&low));
+    assert(air_valid(&low));
+    unsigned mul=0,mulhi=0,shr=0;
+    for(unsigned i=0;i<low.nv;i++){
+      mul+=low.v[i].op==AIR_MUL;
+      mulhi+=low.v[i].op==AIR_UMULHI;
+      shr+=low.v[i].op==AIR_SHR;
+    }
+    assert(mul==2 && !mulhi && shr==1);
+    air_free_integer_copy(&low);air_text_free(p);
+  }
+  /* Preserve the current pin's decision not to expand a newly exposed,
+   * extension-wrapped non-power-of-two divisor. Even a proven zero-extended
+   * numerator does not change that policy. */
+  {
+    const char *ir="air 3\nfn f u64 u64\nblock 0\n"
+      "0 = arg u64 0 0 0 0 0\n1 = zext u64 0 0 0 4 0\n"
+      "2 = imm u64 0 0 0 0 10\n3 = zext u64 2 0 0 4 0\n"
+      "4 = udiv u64 1 3 0 0 0\nret 4\n";
+    AirTextProgram *p=parse(ir); AirFunction low;
+    assert(air_lower_integer_copy(AIR_TARGET_X64_SYSV,air_text_function(p),&low));
+    assert(air_valid(&low));
+    assert(low.v[low.block[0].result].op==AIR_UDIV);
+    air_free_integer_copy(&low); air_text_free(p);
+  }
+  lit.magnitude=3;
+  for(unsigned t=AIR_TARGET_AARCH64;t<=AIR_TARGET_S390X;t++)
+    assert(!air_x64_extended_u32_magic((AirTarget)t,&f,&lit,&m,&k));
+  lit.is_signed=1;
+  assert(!air_x64_extended_u32_magic(AIR_TARGET_X64_SYSV,&f,&lit,&m,&k));
+  lit.is_signed=0;lit.operand=0;
+  assert(!air_x64_extended_u32_magic(AIR_TARGET_X64_SYSV,&f,&lit,&m,&k));
+  lit.operand=1;vs[1].op=AIR_SEXT;
+  assert(!air_x64_extended_u32_magic(AIR_TARGET_X64_SYSV,&f,&lit,&m,&k));
+}
+
 /* Count expensive integer products after shared legalization. The tests below
  * also execute the generated code; this independently checks the intended shape. */
 static void reciprocal_shape(void) {
@@ -371,6 +443,7 @@ static void narrow_store_demands(void) {
 }
 
 int main(void) {
+  bounded_u32_reciprocal();
   narrow_store_demands();
   reciprocal_shape();
   register_parity(".s8",AIR_I8,AIR_ADD); register_parity(".u8",AIR_U8,AIR_ADD);

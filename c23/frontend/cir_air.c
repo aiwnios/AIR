@@ -108,7 +108,7 @@ typedef struct {
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg;
   unsigned promoted_locals,block_homes,block_reads,block_writes;
-  bool block_provenance;
+  bool block_provenance, dispatch_only_provenance;
   unsigned inner_promoted;
   bool inner_mem2reg;
   bool rematerialize_frame;
@@ -1141,6 +1141,8 @@ done:
 static void prepare(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;
   bool private_frame_only=false,large_switch=false;
+  unsigned label_blocks=0;
+  bool indirect_dispatch=false;
   s->at=c->loc;
   if(s->target!=CIR_TARGET_X86_64){
     if(c->variadic)fe_error(c->loc,"variadic function definitions are not supported for this target");
@@ -1159,6 +1161,12 @@ static void prepare(Fn *s) {
   for(size_t j=0;j<c->len;j++){
     const CirBlock *b=&c->blocks[j];s->blockmap[j+1]=f->nb++;
     const CirInst *term=&b->inst[b->len-1];
+    if(s->dispatch_only_provenance){
+      /* Shape is a profitability selector, not evidence about indirect edges.
+         plan_block_provenance still verifies the actual uses and label positions. */
+      label_blocks += b->len && b->inst[0].op==CIR_LABEL_MARK;
+      indirect_dispatch |= term->op==CIR_INDIRECT_JUMP;
+    }
     /* Above the x64 small-switch tree limit, keeping a cursor in a
        callee-saved register can avoid a reload at each dispatch. */
     if(term->op==CIR_SWITCH&&term->dispatch->count>16)large_switch=true;
@@ -1240,6 +1248,8 @@ static void prepare(Fn *s) {
       }
     }
   }
+  if(s->dispatch_only_provenance && !large_switch &&
+     !(indirect_dispatch && label_blocks>16))s->block_provenance=false;
   plan_block_provenance(s);
   for(unsigned n=1;n<c->next_id;n++)if(s->values[n].exported||s->values[n].virtual_local)s->values[n].var=f->nvars++;
   f->vars=calloc(f->nvars?f->nvars:1,sizeof *f->vars); f->varcap=f->nvars;
@@ -1898,7 +1908,7 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
     }
     if(r.kind==AIR_RELOC_RV64_REL){
       /* Decode the 8-byte placeholder pair emitted by risc64_layout.h:
-         auipc ra,0; jalr ra,0(ra) -> R_RISCV_CALL_PLT, or
+         auipc ra,0; jalr ra,0(ra) or auipc t1,0; jalr zero,0(t1) -> R_RISCV_CALL_PLT, or
          auipc rd,0; addi rd,rd,0  -> R_RISCV_PCREL_HI20 + R_RISCV_PCREL_LO12_I. */
       if(code->size-r.site<8)fe_error((SrcLoc){0},"CIR backend: truncated RV64 relocation pair");
       uint32_t w0=(uint32_t)code->bytes[r.site]|((uint32_t)code->bytes[r.site+1]<<8)|
@@ -1906,7 +1916,8 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
       uint32_t w1=(uint32_t)code->bytes[r.site+4]|((uint32_t)code->bytes[r.site+5]<<8)|
                   ((uint32_t)code->bytes[r.site+6]<<16)|((uint32_t)code->bytes[r.site+7]<<24);
       const Sym *sym=&symbols->data[r.id];
-      if(w0==0x00000097u&&w1==0x000080e7u){
+      if((w0==0x00000097u&&w1==0x000080e7u)|| /* call: auipc ra; jalr ra */
+         (w0==0x00000317u&&w1==0x00030067u)){ /* tail: auipc t1; jalr zero */
         fprintf(out,"\t.reloc ., R_RISCV_CALL_PLT, ");
         if(sym->cell)fprintf(out,".Lair_cir_slot_%u",r.id);else quoted(out,sym->name);
         fprintf(out,"%+lld\n\t.long 0x%08x\n\t.long 0x%08x\n",(long long)r.addend,w0,w1);
@@ -1954,13 +1965,24 @@ static void function_output(FILE *out,Fn *s,AirMachineCode *code,AirRelocs *relo
  * proves no local address escapes and rejects stack arguments and asm. */
 static void c23_sibling_calls(Fn *s){
   AirFunction *f=&s->f;
+  const bool risc=s->target==CIR_TARGET_AARCH64||s->target==CIR_TARGET_RV64;
+  /* Start with one full integer register or pointer on these two ABIs.
+     Do not peel narrow returns: in particular, RV64's ABI extends even
+     unsigned 32-bit results differently from internal C expressions. */
+  if(risc){
+    CirType t=s->src->result;
+    if((t.kind!=CIR_PTR&&(t.kind!=CIR_INT||t.bits!=64))||s->src->nparams>8)return;
+    for(size_t j=0;j<s->src->nparams;++j)
+      if(s->src->params[j].kind!=CIR_PTR&&s->src->params[j].kind!=CIR_INT)return;
+  }
   if(f->ret_f64||f->extra_frame||f->x64_realign_rsp)return;
   for(size_t j=0;j<s->src->len;++j)
     for(size_t k=0;k<s->src->blocks[j].len;++k)
       if(cir_returns_twice(&s->src->blocks[j].inst[k]))return;
   for(unsigned j=0;j<f->ncalls;++j){
     const AirCall *c=&f->calls[j];
-    if(!c->is_short||c->is_vararg||c->ret_f64||c->x64_ms_abi||c->x64_tls_gd)return;
+    if(!c->is_short||c->is_vararg||c->ret_f64||c->x64_ms_abi||c->x64_tls_gd||
+       (risc&&(c->is_short!=2||c->nargs>8)))return;
   }
   for(unsigned j=0;j<f->ncall_args;++j)if(f->call_args[j].is_f64)return;
   for(unsigned j=0;j<f->nv;++j){
@@ -2490,6 +2512,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(s.src->ms_abi&&options->no_sse)require_ms_entry_gpr_body(s.src);
       s.forward_local_stores=options->forward_local_stores&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,options,false,false);
+      s.dispatch_only_provenance=options->block_provenance==CIR_HOME_BLOCK_DISPATCH;
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
       s.block_provenance=options->block_provenance&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.inner_mem2reg=options->inner_mem2reg&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
@@ -2560,7 +2583,10 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.src->ms_abi&&s.f.x64_no_sse)require_ms_entry_gpr_lowering(&s);
     /* Keep unwind-bearing functions as ordinary calls until the combined
        tail-edge and unwind transitions have an independent runtime oracle. */
-    if(s.target==CIR_TARGET_X86_64&&options&&options->sibling_calls&&!options->async_unwind&&!s.src->ms_abi)c23_sibling_calls(&s);
+    if(options&&options->sibling_calls&&!options->async_unwind&&!s.src->ms_abi&&
+       (s.target==CIR_TARGET_X86_64||
+        ((s.target==CIR_TARGET_AARCH64||s.target==CIR_TARGET_RV64)&&
+         !options->debug_input&&options->code_model!=CIR_ABSOLUTE_KERNEL)))c23_sibling_calls(&s);
     if(options && options->warn_frame_gt!=UINT32_MAX &&
        (unsigned)s.f.frame_size>options->warn_frame_gt)
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",

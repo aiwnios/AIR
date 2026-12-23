@@ -1,7 +1,13 @@
 # C23 private scalar provenance in native x64 lowering
 
-Experimental opt-in: `--air-c-block-provenance` at `-O2` or `-O3`;
-`--no-air-c-block-provenance` disables the pass. There is no change to default policy.
+At native x86-64 SysV `-O3` this runs automatically only in functions with
+a switch of more than 16 cases, or a computed jump plus more than 16
+block-entry label records. Large fanout selects candidate functions, not
+legal successor edges. The existing per-local proof below is still required.
+Small scalar loops deliberately retain their old defaults.
+`--air-c-block-provenance` requests all eligible functions at `-O2` or
+`-O3`; `--no-air-c-block-provenance` disables the pass. The last explicit
+setting wins. At `-O1` and below no block-home promotion runs.
 
 A C local's storage identity and its current value are different. The C23
 frontend already rejects pointer escape or address derivation by inspecting all
@@ -35,7 +41,7 @@ No cross-block memory value or PHI is guessed. Planner work is linear, with
 one temporary array indexed by existing CIR value ID (limit 65,536). Unsupported
 or oversized functions and planner allocation failure keep usual lowering.
 
-See `compiler/tests/c23/block_provenance.py` for executable GCC-oracle controls,
+See `tests/c23/block_provenance.py` for executable GCC-oracle controls,
 flag ordering, same-block clobber and narrow signed conversion, alternate
 computed-goto entries, and address-escape, volatile, partial and cross-block
 nonactivation checks. Set `AIR_SHARED_CIR_VERIFY=1` for shared-arena structural

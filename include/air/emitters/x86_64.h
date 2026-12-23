@@ -456,6 +456,19 @@ static inline void x64_load_i8_idx(X64Stream *s, unsigned dst, unsigned base, un
   x64_put(s, 0xbe0f, 2);
   x64_mem_idx(s, dst, base, idx);
 }
+/* 80/81 /7 ib/iw. Never widen the read or truncate a comparison literal. */
+static inline void x64_cmp_narrow_mem_imm(X64Stream *s, unsigned base, int32_t disp,
+                                          int width, uint64_t imm) {
+  if (base >= 16 || (width != 1 && width != 2) ||
+      imm > (width == 1 ? UINT8_MAX : UINT16_MAX)) {
+    s->failed = 1; return;
+  }
+  if (width == 2) x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, 0, 0, base);
+  x64_put(s, width == 1 ? 0x80 : 0x81, 1);
+  x64_mem_disp(s, 7, base, disp);
+  x64_put(s, imm, (unsigned)width);
+}
 /* MOV r/m, imm. An index of -1 selects base+disp, including the special
  * rsp/r12 and rbp/r13 cases handled by x64_mem_disp. For a qword the caller
  * must prove that sign extending imm32 reproduces all 64 stored bits. */
@@ -516,6 +529,17 @@ static inline unsigned x64_call_rel32(X64Stream *s) {
   unsigned site = s->len;
   x64_put(s, 0, 4);
   return site;
+}
+/* JMP r/m64 (FF /4); the long-mode target operand already defaults to
+ * 64 bits. Use the same SIB/displacement encoder as indexed loads. */
+static inline void x64_jmp_scaled(X64Stream *s, unsigned base, unsigned index,
+                                  unsigned scale) {
+  if (base >= 16 || index >= 16 || index == 4 || scale > 3) {
+    s->failed = 1; return;
+  }
+  x64_put_rex_opt(s, 0, 4, index, base);
+  x64_put(s, 0xff, 1);
+  x64_mem_scaled(s, 4, base, index, scale);
 }
 static inline void x64_jmp_reg(X64Stream *s, unsigned reg) {
   if (reg >= 16) { s->failed = 1; return; }

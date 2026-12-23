@@ -363,6 +363,26 @@ void f(int test) {
         self.assertNotEqual(p.returncode, 0, p.stderr)
         self.assertIn(b"incomplete", p.stderr)
 
+    def test_large_enum_duplicate_locations_and_shadowing(self):
+        for size in (3, 16, 17, 32, 33, 257):
+            with self.subTest(size=size):
+                names = [f"V{i}={i}" for i in range(size)]
+                declaration = "enum T {\n" + ",\n".join(names)
+                # Repeating the same definition is valid in C23, as is
+                # introducing a different enum and a typedef in inner scopes.
+                valid = declaration + "};\n" + declaration + "};\n" + (
+                    "int f(void) { enum T { V0=42 }; "
+                    "{typedef long V0; static_assert(sizeof(V0)==sizeof(long));} "
+                    "return V0; }\nstatic_assert(V0 == 0);\n")
+                p = self.front(valid, "-std=c23", "-fsyntax-only")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                p = self.front(declaration + ",\nV0=99};\nstatic_assert(V0==0);",
+                               "-std=c23", "-fsyntax-only")
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(f":{size+2}:1: error: redeclaration of enumerator 'V0'".encode(), p.stderr)
+                self.assertIn(b":2:1: note: previous definition of 'V0'", p.stderr)
+                self.assertEqual(p.stderr.count(b"error:"), 1, p.stderr)
+
     def test_enum_conflicts_retain_prior_values_and_continue(self):
         src = """
 enum t { first = 1 } *ptr;

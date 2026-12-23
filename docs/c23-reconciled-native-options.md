@@ -4,10 +4,10 @@ Original validation base: e034da7749fbec23e3341b939ca6cbb5135f65f3.
 Replayed onto c72dd6ac8fc2e7364c2b48a69093d607918ce0e1, retaining later
 driver diagnostics, global-data pruning, block renumbering and the PGO
 session counter bound.
-These switches are
-independent and opt-in; a later negative spelling reverses a positive
+Except for the dispatch-only native O3 block-provenance default, these
+switches are independent and opt-in; a later negative spelling reverses a positive
 one. Ordinary `-O3` retains the stock graph policy and its original
-computed-goto fallback. No preset enables a new option. This is native
+computed-goto fallback. Graph labels and named homes remain opt-in. This is native
 C23 → CIR → AIR, not an LLVM path.
 
 | Switch | Behavior |
@@ -15,7 +15,7 @@ C23 → CIR → AIR, not an LLVM path.
 | `--air-graph-labels` | Allow the already-selected graph allocator to handle GNU computed goto only if every fragment is a verified zero-byte block-entry ELF label. Does not select graph allocation on its own. |
 | `--air-call-affinity` | Prefer an already legal outgoing scalar SysV argument register; does not force any color or coalesce edges. |
 | `--air-var-home-reuse` | Allow disjoint named integer variables to share a callee-saved GPR when CFG liveness permits. Does not enable graph-label eligibility. |
-| `--air-c-block-provenance` | Keep a known typed private scalar definition directly available within its block at O2/O3. |
+| `--air-c-block-provenance` | Keep a known typed private scalar definition directly available within its block at O2/O3. O3 defaults to large dispatch functions only. |
 | `--air-c-inner-mem2reg` | Extend scoped promotion to qualifying, initialized private scalars declared after entry at O2/O3. All initialization, lifetime and CFG checks still apply. |
 
 The labels' existing immediate is not an x86 instruction operand. The

@@ -694,7 +694,10 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
 enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7, X64_DISP_ADDRESS = -8, X64_STRUCT_ADDRESS = -11,
        /* Spilled value replaced by recomputation at each use. All other
           negative markers name a fused operand form in the emitter. */
-       X64_REMAT = -12 };
+       X64_REMAT = -12,
+       /* A zero-live terminal load consumed by the indirect-jump emitter.
+          Never alias the rematerialization marker, which skips normal emission. */
+       X64_DISPATCH_MEMORY = X64_REMAT - 1 };
 
 typedef struct {
   unsigned base, index, shift, scale;
@@ -838,6 +841,45 @@ static int x64_plan_struct_address(const AirFunction *f, AirAllocation *a, unsig
   air_mark_use(a, d.index, i + 1);
   return 1;
 }
+
+#if defined(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH) && AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
+/* Static GNU label tables put zero-byte ELF label markers in the raw
+ * fragment list. Those markers must remain block-entry barriers; they do
+ * not clobber registers. For a terminal pointer fetch only, absorb its
+ * adjacent SHL, ADD and ordinary pointer LOAD into a single indirect JMP
+ * memory operand. There is no intervening instruction before this exit;
+ * the only memory operation remains one width-eight read at that point. */
+static void x64_plan_label_dispatch(const AirFunction *f, AirAllocation *a) {
+  for (unsigned k = 0; k < f->nb; ++k) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit != AIR_JMPI || b->end < b->start || b->end - b->start < 3 ||
+        b->result != b->end - 1) continue;
+    unsigned load = b->result, add = load - 1, shift = load - 2;
+    const AirValue *v = &f->v[load];
+    X64ScaledAddress d;
+    if (v->op != AIR_LOAD || v->aux != 8 || air_int_width(v->type) != 64 ||
+        v->a != add || a->last[load] != load + 2 ||
+        a->last[shift] != add + 1 || a->last[add] != load + 1 ||
+        !x64_scaled_address(f, add, &d) || d.shift != shift || d.scale != 3 ||
+        d.base < b->start || d.base >= shift || d.index < b->start ||
+        d.index >= shift || f->v[d.base].op == AIR_IMM ||
+        f->v[d.index].op == AIR_IMM) continue;
+    /* Inputs may not be formed on the far side of an addressable entry.
+     * Bound the check for large generated functions. */
+    unsigned first = d.base < d.index ? d.base : d.index;
+    if (shift - first > 96) continue;
+    unsigned j = first;
+    while (j < shift && f->v[j].op != AIR_RAW_ASM) ++j;
+    if (j != shift) continue;
+    a->spill[add] = X64_SCALED_ADDRESS;
+    a->spill[load] = X64_DISPATCH_MEMORY;
+    a->last[load] = a->last[add] = a->last[shift] = 0;
+    air_mark_use(a, d.base, load + 2);
+    air_mark_use(a, d.index, load + 2);
+  }
+}
+
+#endif
 
 static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
   if (f->nasms) return;
@@ -1024,6 +1066,60 @@ static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
   return slot >= 0 && (L->registered_frame_slots & (UINT64_C(1) << (unsigned)slot))
       ? L->frame_regs[slot] : -1;
 }
+
+#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
+/* Both operands are actual ordinary loads; the second is a private frame
+ * word. Fuse only if the existing allocator can keep the *other* operand's
+ * register for the XOR: there must be no move, spill, or widened access.
+ * Requiring immediate IR adjacency (not merely machine-code adjacency)
+ * plus last[] precludes earlier/hidden uses, calls, labels and effects
+ * between the read and its sole use. The block result is a later use. */
+enum { X64_XOR_FRAME = X64_REMAT - 2 /* X64_REMAT - 1 is reserved for indexed dispatch */ };
+static int x64_adjacent_frame_xor(const AirFunction *f, const AirAllocation *a,
+                                  const X64Layout *L, const AirBlock *b,
+                                  unsigned i, int *private_frame) {
+  const AirValue *x = &f->v[i];
+  if (i == b->start || x->a == x->b || (x->a != i-1 && x->b != i-1) ||
+      !air_int_width(x->type) || !*private_frame) return 0;
+  unsigned ld = i-1, rhs = x->a == ld ? x->b : x->a;
+  const AirValue *m = &f->v[ld], *r = &f->v[rhs];
+  if (m->op != AIR_LOAD || (m->aux != 4 && m->aux != 8) ||
+      r->op != AIR_LOAD || (r->aux != 4 && r->aux != 8) ||
+      !air_int_width(m->type) || !air_int_width(r->type) ||
+      a->last[ld] != i+1 || a->last[rhs] != i+1 ||
+      a->reg[ld] < 0 || a->reg[rhs] < 0 ||
+      f->v[m->a].op != AIR_FRAME_ADDR || a->spill[m->a] != AIR_FRAME_FOLDED ||
+      x64_promoted_frame_reg(f,L,m->a) >= 0 ||
+      x64_promoted_frame_reg(f,L,r->a) >= 0) return 0;
+  /* A dword read zeros the high half; XOR r32,m32 does too. Dropping
+   * the other operand's high half would be wrong for a mixed-width pair. */
+  if (m->aux == 4 && r->aux != 4) return 0;
+  int64_t offset = (int64_t)f->v[m->a].imm;
+  if (offset < -(int64_t)f->frame_size || offset > -(int64_t)m->aux)
+    return 0;
+  if (*private_frame < 0) {
+    *private_frame = air_reload_private_frame(f);
+    /* Physical frame/stack introspection can bypass AIR_FRAME_ADDR and
+     * needn't populate npins (e.g. C __builtin_frame_address(0)). */
+    for (unsigned j = 0; *private_frame && j < f->nv; ++j) {
+      AirOp op = f->v[j].op;
+      if (op == AIR_PIN_GET || op == AIR_PIN_SET || op == AIR_PIN_ADDR ||
+          op == AIR_STACK_SAVE || op == AIR_STACK_RESTORE || op == AIR_STACK_ALLOC ||
+          op == AIR_SYSV_VA_START) *private_frame = 0;
+    }
+  }
+  return *private_frame;
+}
+
+static int x64_xor_frame_disp(const AirFunction *f, const X64Layout *L,
+                              unsigned ld, int32_t *disp) {
+  int64_t n = (int64_t)L->frame_base_disp + (int64_t)f->v[f->v[ld].a].imm;
+  if (n < INT32_MIN || n > INT32_MAX) return 0;
+  *disp = (int32_t)n;
+  return 1;
+}
+
+#endif
 
 #include "x64_graph_alloc.h"
 #include "x64_var_homes.h"
@@ -1377,7 +1473,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       xmm_pool[nxmm++] = r;
   }
 
-  x64_plan_scaled_addresses(f, a);
+#if defined(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH) && AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
+  if (!AIR_X64_WIN64 && !classic && !L->abi.explicit_profile && !f->npins && !f->has_setjmp &&
+      !f->x64_gnu_setjmp && !f->x64_debug && !f->x64_cfi &&
+      x64g_label_shape(f, L, 0))
+    x64_plan_label_dispatch(f, a);
+  else
+#endif
+    x64_plan_scaled_addresses(f, a);
   x64_plan_masked_branches(f, a);
 
   /* Opt-in whole-function graph coloring. It fills the same reg/spill/
@@ -1401,6 +1504,11 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     clobber_records = (X64ClobberRecord *)calloc(max_block_values, sizeof *clobber_records);
     if (!clobber_records) return 0;
   }
+
+#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
+  int xor_private = classic || L->abi.explicit_profile || f->nasms || f->npins || f->x64_debug || f->x64_cfi ||
+                    f->has_setjmp || f->x64_gnu_setjmp || f->bc_fail_fn ? 0 : -1;
+#endif
 
   /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers).
      Skipped when the graph allocator above committed a whole-function plan. */
@@ -1723,6 +1831,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           int var_shift = (v->op == AIR_SHL || v->op == AIR_SHR || v->op == AIR_SAR) &&
                           f->v[v->b].op != AIR_IMM;
           unsigned cands[2] = {v->a, v->b};
+#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
+          int fold_xor = v->op == AIR_XOR &&
+              x64_adjacent_frame_xor(f,a,L,b,i,&xor_private);
+          if (fold_xor && cands[0] == i-1) {
+            cands[0] = v->b;
+            cands[1] = v->a;
+          }
+#endif
           int ncands = commutes ? 2 : 1;
           for (int ci = 0; ci < ncands && !coalesced; ci++) {
             unsigned cand = cands[ci];
@@ -1740,6 +1856,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
               if (gpr_pool[j] == r && g_until[j] == i + 1) {
                 a->reg[i] = r;
                 g_until[j] = end_use;
+#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
+                if (fold_xor && ci == 0) a->spill[i] = X64_XOR_FRAME;
+#endif
                 coalesced = 1;
                 break;
               }
@@ -2890,6 +3009,41 @@ static int x64_cmp_var_copy(const AirFunction *f, const AirAllocation *a,
   return *pins_ok ? copy : -1;
 }
 
+/* MOVZX r,[p]; CMP r,imm; JE/JNE -> CMP byte/word [p],imm; JE/JNE.
+ * Preserve the original read point, effective address and byte count. Only ZF
+ * is observable; sign/order predicates and non-representable constants decline.
+ * A last[] test alone does not exclude earlier or opaque additional consumers. */
+static int x64_narrow_eq_load(const AirFunction *f, const AirAllocation *a,
+                              const X64Layout *L, const AirBlock *b, int cid) {
+#if defined(AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM) && AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM && !AIR_X64_WIN64
+  if (cid < 0 || f->nasms || f->npins || f->has_setjmp || f->x64_gnu_setjmp || L->abi.explicit_profile || f->x64_cfi || f->bc_fail_fn ||
+      f->x64_debug || a->spill[cid] == AIR_MASKED_BRANCH_FUSED)
+    return -1;
+  const AirValue *cmp = &f->v[cid];
+  unsigned id = cmp->a;
+  if ((cmp->aux != AIR_CC_EQ && cmp->aux != AIR_CC_NE) || id < b->start ||
+      id >= (unsigned)cid || b->end-id > 24 || a->last[id] != (unsigned)cid+1)
+    return -1;
+  const AirValue *ld = &f->v[id], *imm = &f->v[cmp->b];
+  if (ld->op != AIR_LOAD || (ld->aux != 1 && ld->aux != 2) ||
+      air_int_width(ld->type) < (unsigned)ld->aux*8u || imm->op != AIR_IMM ||
+      imm->imm > (ld->aux == 1 ? UINT8_MAX : UINT16_MAX))
+    return -1;
+  /* Only the ordinary base+disp load arm; never bypass frame or SIB proofs. */
+  int mode = a->spill[ld->a];
+  if (x64_promoted_frame_reg(f,L,ld->a) >= 0 || f->v[ld->a].op == AIR_FRAME_ADDR ||
+      mode == AIR_FRAME_FOLDED || mode == X64_SCALED_ADDRESS ||
+      mode == X64_STRUCT_ADDRESS || mode == X64_INDEX_ADDRESS) return -1;
+  for (unsigned j=id+1; j<b->end; ++j)
+    if (j != (unsigned)cid && f->v[j].op != AIR_IMM && f->v[j].op != AIR_NOP)
+      return -1;
+  return (int)id;
+#else
+  (void)f; (void)a; (void)L; (void)b; (void)cid;
+  return -1;
+#endif
+}
+
 static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
                              X64Layout *L, AirOffsets *off, X64Stream *s,
                              int keep_value_offsets) {
@@ -3113,6 +3267,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         else flags_copy = x64_cmp_var_copy(f, a, b, cid, &cmp_copy_pins_ok);
       }
     }
+
+    int eq_mem_load = x64_narrow_eq_load(f,a,L,b,fused_cmp);
 
     /* Adjacent indexed accesses can share a materialized literal base.
      * Track the emitted offset, not IR adjacency: dead address nodes emit
@@ -3449,6 +3605,15 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_ADD: case AIR_SUB: case AIR_MUL:
       case AIR_AND: case AIR_OR:  case AIR_XOR: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
+#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
+        int32_t disp;
+        if (a->spill[i] == X64_XOR_FRAME && x64_xor_frame_disp(f,L,i-1,&disp)) {
+          x64_put_rex_opt(s,f->v[i-1].aux == 8,dst,0,5);
+          x64_put(s,0x33,1); /* XOR r32,m32 or r64,m64 */
+          x64_mem_disp(s,dst,5,disp);
+          break;
+        }
+#endif
         int wide = v->op != AIR_MUL || !x64_mul_feeds_zext32(f, a, b, i, a->last[i] - 1);
         int commutes = v->op != AIR_SUB;
         unsigned op_lhs = v->a, op_rhs = v->b;
@@ -3768,6 +3933,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_LOAD: {
+#if defined(AIR_EXPERIMENTAL_X64_FRAME_XOR) && AIR_EXPERIMENTAL_X64_FRAME_XOR
+        int32_t xor_disp;
+        if (i+1 < b->end && a->spill[i+1] == X64_XOR_FRAME &&
+            x64_xor_frame_disp(f,L,i,&xor_disp)) break;
+#endif
         int home = x64_promoted_frame_reg(f, L, v->a);
         if (home >= 0) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
@@ -3825,7 +3995,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_frame_address(s, addr, fdisp);
           else
             addr = x64_read_gpr(s, f, a, L, v->a, addr);
-          if (is_f64) {
+          if ((int)i == eq_mem_load) {
+            x64_cmp_narrow_mem_imm(s, addr, disp, width, f->v[f->v[fused_cmp].b].imm);
+          } else if (is_f64) {
             unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
             x64_scalar_load(s, dst, addr, disp, v->type == AIR_F32);
             x64_store_result_xmm(s, a, L, i, dst);
@@ -5024,7 +5196,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         invert = 0;
       } else if (fused_cmp >= 0 || flags_copy >= 0) {
         const AirValue *cv = &f->v[b->result];
-        if (flags_copy < 0) x64_cmp_value(s, f, a, L, cv);
+        if (flags_copy < 0 && eq_mem_load < 0) x64_cmp_value(s, f, a, L, cv);
         unsigned cc = x64_cc_from_air((AirCc)cv->aux);
         site = x64_jcc_rel32(s, invert ? (cc ^ 1u) : cc);
       } else {
@@ -5059,8 +5231,19 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     } else if (b->exit == AIR_SWITCH) {
       if (!x64_emit_switch(s, f, b, a, L, k + 1, NULL)) return 0;
     } else if (b->exit == AIR_JMPI) {
-      unsigned tgt = x64_read_gpr(s, f, a, L, b->result, L->tmp0);
-      x64_jmp_reg(s, tgt);
+#if defined(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH) && AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
+      if (a->spill[b->result] == X64_DISPATCH_MEMORY) {
+        X64ScaledAddress d;
+        if (!x64_scaled_address(f, f->v[b->result].a, &d)) return 0;
+        unsigned base = x64_read_gpr(s, f, a, L, d.base, L->tmp1);
+        unsigned idx = x64_read_gpr(s, f, a, L, d.index, L->tmp2);
+        x64_jmp_scaled(s, base, idx, d.scale);
+      } else
+#endif
+      {
+        unsigned tgt = x64_read_gpr(s, f, a, L, b->result, L->tmp0);
+        x64_jmp_reg(s, tgt);
+      }
     } else if (b->exit == AIR_TRAP) {
       x64_ud2(s);
     }

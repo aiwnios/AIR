@@ -384,6 +384,50 @@ static bool ctrace_return(CL *c,const Stmt *s){
   }
   return true;
 }
+/* An ordinary return conditional does not need its private value-merge
+ * slot if one of its selected arms is a direct call. The parser already
+ * converted both operands to the conditional's common type. Do not peel
+ * meaningful casts: a conversion after a call may be observable.
+ * Leave the GNU omitted-middle and compile-time dead-arm paths to cexpr. */
+static bool ctail_scalar(Type *t){
+  return t->kind==TY_PTR||(fe_is_integer(t)&&t->bits<=64);
+}
+/* Separate declarations can have distinct Type objects for identical C
+ * types, so p_convert can wrap both the return and a call operand. Never
+ * skip VM type evaluation or a value/qualification/ABI change. */
+static const Expr *ctail_identity(const Expr *e){
+  while(e&&e->kind==X_CAST&&!e->of_type&&!e->posit_bits&&ctail_scalar(e->type)&&
+        !p_is_vm(e->type)&&fe_types_identical(e->type,e->a->type))e=e->a;
+  return e;
+}
+static bool ctail_cond_arm(const Expr *e,unsigned depth){
+  e=ctail_identity(e);
+  if(e->kind==X_CALL){
+    const Expr *target=e->a;
+    /* Only the ordinary function-designator decay, not a cast to another ABI. */
+    if((target->kind==X_CAST||target->kind==X_ADDR)&&target->type->kind==TY_PTR&&
+       target->a->type==target->type->base)target=target->a;
+    if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION)return false;
+    Type *ft=target->var->type;
+    return ft->prototype&&!ft->vararg&&!ft->ms_abi&&ctail_scalar(e->type);
+  }
+  return depth&&e->kind==X_COND&&!e->integer&&ctail_scalar(e->type)&&
+    cstatic_truth(e->a)<0&&
+    (ctail_cond_arm(e->b,depth-1)||ctail_cond_arm(fe_expr_c(e),depth-1));
+}
+static void ctail_cond_return(CL *c,const Expr *e,Type *common,SrcLoc at,unsigned depth){
+  const Expr *cond=ctail_identity(e);
+  if(depth&&cond->kind==X_COND&&fe_types_identical(cond->type,common)&&ctail_cond_arm(cond,depth)){
+    CB yes=cblock(c),no=cblock(c);
+    ccondition(c,cond->a,yes,no,cond->loc);
+    cplace(c,yes,at);ctail_cond_return(c,cond->b,common,at,depth-1);
+    cplace(c,no,at);ctail_cond_return(c,fe_expr_c(cond),common,at,depth-1);
+    return;
+  }
+  CV v=cexpr(c,e); /* Still evaluated only on its selected edge. */
+  v=ccast(c,e->type,v,common,at);
+  cret(c,ccast(c,common,v,c->fn->type->base,at),at);
+}
 static void cstmt(CL *c,const Stmt *s){
   for(;s;s=s->next){
     if(c->ended && s->kind!=S_CASE&&s->kind!=S_DEFAULT&&s->kind!=S_LABEL)cplace(c,cblock(c),s->loc);
@@ -398,6 +442,12 @@ static void cstmt(CL *c,const Stmt *s){
     case S_EXPR:if(s->expr)cstatement_value(c,s->expr);break;
     case S_DECL:cdecl(c,s);break;
     case S_RETURN:{
+      if(c->m->tail_cond_returns&&!c->inline_return&&!c->f->ms_abi&&!c->f->variadic&&
+         !c->active&&!c->fn->has_nested&&!c->fn->lexical_owner&&
+         s->expr&&ctail_identity(s->expr)->kind==X_COND&&ctail_cond_arm(s->expr,8)){
+        ctail_cond_return(c,s->expr,s->expr->type,s->loc,8);
+        break;
+      }
       CV r=s->expr?cstatement_value(c,s->expr):0;
       if(c->inline_return){
         const CInlineReturn *result=c->inline_return;

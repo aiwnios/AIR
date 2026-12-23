@@ -1135,9 +1135,17 @@ static int risc_tail_call_eligible(const RiscLayout *l, const AirValue *v) {
   const AirCall *call = &f->calls[v->aux];
   if (!call->is_sibling_tail || call->is_vararg || f->is_vararg ||
       f->has_setjmp || f->npins || f->nasms ||
-      call->ret_f64 != (uint8_t)(f->ret_f64 != 0) ||
-      (call->is_short == 2 && l->s->rv))
+      call->ret_f64 != (uint8_t)(f->ret_f64 != 0))
     return 0;
+  if (l->s->rv && call->is_short == 2 && l->abi.explicit_profile) {
+    /* The direct RV64 transfer uses x6, which a custom ABI may use as an
+     * argument or saved GPR. Only accept the native register assignment.
+     * The explicit LP64D preset lists x8; both views preserve it as FP. */
+    RiscAbiView native;
+    risc_abi_view_native(&native, 1);
+    native.saved_gpr_mask |= l->abi.saved_gpr_mask & (UINT64_C(1) << 8);
+    if (!risc_abi_view_same(&l->abi, &native)) return 0;
+  }
   RiscArgs used = {0};
   for (unsigned j = 0; j < call->nargs; j++) {
     const AirCallArg *arg = &f->call_args[call->arg_start + j];
@@ -1161,13 +1169,18 @@ static int risc_tail_call(RiscLayout *l, const AirValue *v, int frameless) {
       risc_read(l, arg->val, a.reg);
     }
   }
-  /* AArch64 direct JIT entries are a PC-relative B/BL with a blob ref that
-   * AIR_RELOC_AARCH64_REL patches after placement. The tail path must emit B
-   * (not BL): the callee's RET returns to our caller, not to the epilogue. */
-  if (call->is_short == 2 && !s->rv) {
+  /* Direct relocatable sibling transfer. Restore the incoming link register
+   * before jumping; neither arm may write it. GNU RV64 'tail' uses t1 as
+   * the PC-relative scratch and x0 as JALR's destination. */
+  if (call->is_short == 2) {
     if (!frameless) risc_epilogue_body(l);
     if (!risc_record_blob(l->off, s->len, call->short_data_idx, 0)) return 0;
-    risc_word(s, 0x14000000u); /* b +0; patched preserving the B opcode */
+    if (s->rv) {
+      risc_word(s, 0x00000317u); /* auipc t1,0 */
+      risc_word(s, 0x00030067u); /* jalr zero,0(t1) */
+    } else {
+      risc_word(s, 0x14000000u); /* b +0, not bl */
+    }
     return 1;
   }
   /* Hold target in l->t1 (scratch reg untouched by risc_epilogue_body). */

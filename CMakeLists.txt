@@ -19,6 +19,7 @@ option(AIR_TEST_SHARED_CIR_TRACE "Enable and require shared scalar lowering trac
 if(AIR_TOP_LEVEL AND AIR_TEST_SHARED_CIR_TRACE AND NOT (AIR_BUILD_C23 AND AIR_BUILD_TESTS))
   message(FATAL_ERROR "AIR_TEST_SHARED_CIR_TRACE needs AIR_BUILD_C23 and AIR_BUILD_TESTS")
 endif()
+option(AIR_EXPERIMENTAL_X64_FRAME_XOR "Fold private unaliased frame loads into x64 XOR" OFF)
 option(AIR_ENABLE_E2K_BACKEND "Build the experimental e2k code emitter" OFF)
 set(AIR_SANITIZE "" CACHE STRING
     "Developer sanitizer build (thread, address, undefined); empty keeps the normal build")
@@ -28,11 +29,18 @@ if(AIR_SANITIZE)
 endif()
 
 add_library(air_headers INTERFACE)
+if(AIR_EXPERIMENTAL_X64_FRAME_XOR)
+  target_compile_definitions(air_headers INTERFACE AIR_EXPERIMENTAL_X64_FRAME_XOR=1)
+endif()
 set_target_properties(air_headers PROPERTIES EXPORT_NAME headers)
 target_include_directories(air_headers INTERFACE
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_compile_features(air_headers INTERFACE c_std_11)
+option(AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM "Fold single-use narrow memory equality branches on x64 SysV" OFF)
+if(AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM)
+  target_compile_definitions(air_headers INTERFACE AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM=1)
+endif()
 option(AIR_EXPERIMENTAL_EDGE_PLACEMENT "Sink pure expressions into their sole demanding edge" OFF)
 if(AIR_EXPERIMENTAL_EDGE_PLACEMENT)
   target_compile_definitions(air_headers INTERFACE AIR_ENABLE_EDGE_PLACEMENT=1)
@@ -42,6 +50,10 @@ option(AIR_EXPERIMENTAL_LOOP_TEST "Fold a loop-header test proven by every incom
 target_compile_definitions(air_headers INTERFACE
   AIR_EXPERIMENTAL_LOOP_PHI_BRANCH=$<BOOL:${AIR_EXPERIMENTAL_LOOP_PHI_BRANCH}>
   AIR_EXPERIMENTAL_LOOP_TEST=$<BOOL:${AIR_EXPERIMENTAL_LOOP_TEST}>)
+option(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH "Experiment: use a scaled memory jump for SysV label-table dispatch" OFF)
+if(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH)
+  target_compile_definitions(air_headers INTERFACE AIR_EXPERIMENTAL_X64_LABEL_DISPATCH=1)
+endif()
 add_library(AIR::headers ALIAS air_headers)
 
 # Freestanding memory primitives: musl scalar baseline, musl x86-64 asm and
@@ -621,6 +633,15 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_dwarf COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/dwarf.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+      foreach(_air_tco_arch aarch64 riscv64)
+        add_test(NAME air_c23_${_air_tco_arch}_sibling COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/risc_sibling.py"
+          "$<TARGET_FILE:aircc>" "${_air_tco_arch}")
+        set_tests_properties(air_c23_${_air_tco_arch}_sibling PROPERTIES SKIP_RETURN_CODE 77)
+      endforeach()
+      add_test(NAME air_c23_native_ternary_sibling COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/ternary_sibling.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_sibling_calls COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/sibling_calls.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc")
@@ -713,6 +734,13 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_dispatch_byte.py"
         "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}" "$<BOOL:${AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE}>")
       set_tests_properties(air_c23_private_dispatch_byte PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+      if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+         AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        add_test(NAME air_c23_x64_narrow_eq_memory COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_narrow_eq_memory.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}"
+          "$<BOOL:${AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM}>")
+      endif()
       add_test(NAME air_c23_x64_add_immediate COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_add_immediate.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
@@ -820,6 +848,12 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frame_volatile_private.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_x64_label_calls COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/test_x64_label_calls.py" --cc "$<TARGET_FILE:aircc>")
+    if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+       AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+      add_test(NAME air_c23_x64_label_dispatch COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/test_x64_label_dispatch.py" --cc "$<TARGET_FILE:aircc>"
+        --enabled $<BOOL:${AIR_EXPERIMENTAL_X64_LABEL_DISPATCH}>)
+    endif()
     set_tests_properties(air_c23_x64_label_calls PROPERTIES TIMEOUT 60)
     add_test(NAME air_c23_block_provenance COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/block_provenance.py" "$<TARGET_FILE:aircc>")
@@ -1439,6 +1473,9 @@ if(AIR_BUILD_TESTS)
   add_test(NAME air_stack_machine_abi COMMAND test_stack_machine_abi)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING
      AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+    add_executable(test_x64_frame_xor tests/test_x64_frame_xor.c)
+    target_link_libraries(test_x64_frame_xor PRIVATE AIR::air)
+    add_test(NAME air_x64_frame_xor COMMAND test_x64_frame_xor)
     add_executable(test_x64_field_address tests/test_x64_field_address.c)
     target_link_libraries(test_x64_field_address PRIVATE AIR::air)
     add_test(NAME air_x64_field_address COMMAND test_x64_field_address)

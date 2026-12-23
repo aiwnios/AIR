@@ -100,7 +100,8 @@ int main(int argc,char **argv) {
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0;
-  bool call_affinity=false, var_home_reuse=false, block_provenance=false;
+  bool call_affinity=false, var_home_reuse=false;
+  int block_provenance=0; /* unset: dispatch-only at -O3 */
   bool inner_mem2reg=false;
   bool graph_labels=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
@@ -299,8 +300,8 @@ int main(int argc,char **argv) {
       shared_ssa=!strcmp(a,"--air-global-ssa")?1:-1;
     else if(!strcmp(a,"--air-licm")||!strcmp(a,"--no-air-licm"))
       shared_licm=!strcmp(a,"--air-licm")?1:-1;
-    else if(!strcmp(a,"--air-c-block-provenance")) block_provenance=true;
-    else if(!strcmp(a,"--no-air-c-block-provenance")) block_provenance=false;
+    else if(!strcmp(a,"--air-c-block-provenance")) block_provenance=1;
+    else if(!strcmp(a,"--no-air-c-block-provenance")) block_provenance=-1;
     else if(!strcmp(a,"--air-var-home-reuse")) var_home_reuse=true;
     else if(!strcmp(a,"--no-air-var-home-reuse")) var_home_reuse=false;
     else if(!strcmp(a,"--air-call-affinity")) call_affinity=true;
@@ -608,7 +609,9 @@ int main(int argc,char **argv) {
   cir_options.leaf_ssa=opt_tier==1;
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
   cir_options.call_affinity=call_affinity;
-  cir_options.block_provenance=block_provenance&&opt_tier>=2;
+  cir_options.block_provenance=opt_tier>=2 && block_provenance>0
+    ? CIR_HOME_BLOCK_ALL : (opt_tier>=3 && !block_provenance
+    ? CIR_HOME_BLOCK_DISPATCH : CIR_HOME_BLOCK_OFF);
   cir_options.var_home_reuse=var_home_reuse;
   cir_options.inner_mem2reg=inner_mem2reg&&opt_tier>=2;
   cir_options.graph_labels=graph_labels;
@@ -913,6 +916,18 @@ int main(int argc,char **argv) {
                     .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
                     .fp_contract_private_array=o.fp_contract&&o.target==FE_TARGET_X86_64,
                     .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=96,.peel_loops=peel_loops,.trace_tails=trace_tails};
+  /* The new RISC tail sequence is proven only for the native calling
+     convention. A custom profile may move arguments or saved registers
+     into the jump scratch or across the epilogue. Leave its calls alone. */
+  bool native_risc_tail=(o.target==FE_TARGET_AARCH64&&active_abi.preset==AIR_ABI_AAPCS64)||
+                        (o.target==FE_TARGET_RV64&&active_abi.preset==AIR_ABI_LP64D);
+  if((o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64)&&
+     (!native_risc_tail||o.holyc||o.jit))cir_options.sibling_calls=false;
+  module.tail_cond_returns=cir_options.sibling_calls&&!debug&&!kernel&&
+                          !cir_options.async_unwind&&!emit_llvm_ir&&!emit_air_bc&&
+                          !emit_wasm&&!o.holyc&&!o.jit&&!o.assembler_i386&&
+                          ((active_abi.preset==AIR_ABI_SYSV&&o.target==FE_TARGET_X86_64)||
+                           native_risc_tail);
   if(freestanding_memory&&(o.hosted||o.target!=FE_TARGET_X86_64||o.assembler_i386||
        o.x64_default_ms_abi||emit_llvm_ir||emit_air_bc||emit_wasm||o.jit||o.holyc||
        kernel||cir_options.no_sse||o.no_sse2))

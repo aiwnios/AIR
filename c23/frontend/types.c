@@ -1571,6 +1571,30 @@ typedef struct EnumDef EnumDef;
 typedef struct Enumerator Enumerator;
 struct Enumerator {Var *var; Enumerator *next;};
 struct EnumDef {Type *tag,*fixed; Enumerator *values; EnumDef *next;};
+/* Scratch for a single enum body. Keep the list authoritative for declaration
+   recovery, compatibility and type finalization; indexing a whole scope would
+   incorrectly conflate shadowing and C23 redeclarations with duplicates. */
+typedef struct { Enumerator **slots; size_t capacity,count; } EnumSeen;
+static Enumerator **enum_seen_slot(EnumSeen *seen,const char *name) {
+  size_t i=fe_name_hash(name)&(seen->capacity-1);
+  while(seen->slots[i] && strcmp(seen->slots[i]->var->name,name))
+    i=(i+1)&(seen->capacity-1);
+  return &seen->slots[i];
+}
+static Enumerator *enum_seen_find(EnumSeen *seen,Enumerator *list,Tok name,Enumerator ***slot) {
+  /* No allocation for a body of 16 or fewer. Above that grow at half-full;
+     only the scratch table changes address, never enumerators or their Vars. */
+  if(seen->count>=16 && seen->count>=seen->capacity/2) {
+    if(seen->count>SIZE_MAX/4/sizeof *seen->slots)fe_error(name.loc,"too many enumerators");
+    size_t capacity=4*seen->count;
+    free(seen->slots);seen->slots=fe_alloc(capacity*sizeof *seen->slots);
+    seen->capacity=capacity;
+    for(Enumerator *e=list;e;e=e->next)*enum_seen_slot(seen,e->var->name)=e;
+  }
+  if(seen->slots){*slot=enum_seen_slot(seen,name.text);return **slot;}
+  while(list && strcmp(list->var->name,name.text))list=list->next;
+  return list;
+}
 static EnumDef *enum_defs;
 static EnumDef *enum_definition(Type *t){for(EnumDef *d=enum_defs;d;d=d->next)if(d->tag==t)return d;return NULL;}
 typedef struct ActiveTag ActiveTag;
@@ -2084,6 +2108,7 @@ static Type *enum_type(Parser *p,Attrs *outer) {
     if(!old)enum_defs=ed;
     SrcLoc conflict_at={0};
     bool recovering_range=false;
+    EnumSeen seen={0};
     ActiveTag active={t,active_tags};active_tags=&active;
     p_next(p);
     do {
@@ -2166,8 +2191,8 @@ static Type *enum_type(Parser *p,Attrs *outer) {
           if(!conflict_at.path)conflict_at=n.loc;
         }
       }
-      Enumerator *duplicate=ed->values;
-      while(duplicate&&strcmp(duplicate->var->name,n.text))duplicate=duplicate->next;
+      Enumerator **slot=NULL;
+      Enumerator *duplicate=enum_seen_find(&seen,ed->values,n,&slot);
       if(duplicate){
         fe_semantic_error(n.loc,"redeclaration of enumerator '%s'",n.text);
         fe_note(duplicate->var->loc,"previous definition of '%s'",n.text);
@@ -2183,9 +2208,12 @@ static Type *enum_type(Parser *p,Attrs *outer) {
       }
       fe_attr_merge(&v->attrs,ea.diagnostics);
       Enumerator *entry=fe_alloc(sizeof *entry);*entry=(Enumerator){v,ed->values};ed->values=entry;
+      if(slot)*slot=entry;
+      ++seen.count;
       EnumNumber *extreme=value.negative?&down:&up;
       if(value.mag>extreme->mag)*extreme=value;
     }while(p_accept(p,","));
+    free(seen.slots);
     p_expect(p,"}");active_tags=active.outer;
     if(gnu_attribute(p))parse_attributes(p,&att,true,NULL,&att.diagnostics,ALIAS_TYPE);
     fe_attr_validate(p,att.diagnostics,ATTR_TAG_DEF);

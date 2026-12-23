@@ -1216,12 +1216,13 @@ case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return mask 
   air_rule_hit(AIR_RULE_STAT_or_and_complement_xor);
 #endif
 #if defined(AIR_INTEGER_BITFIELD_EXTRACT)
-  /* bitfield_extract_pair: ((x >> c) & m) << c = x & (m << c). */
+  /* bitfield_extract_pair: ((x >> c) & m) << c = x & (m << c).
+   * SHL is not commutative: the AND must be the left operand and the
+   * shift count the right operand. */
   const AirValue *outer_value = &f->v[outer];
   unsigned width = air_int_width(outer_value->type);
   if (!width || outer_value->op != AIR_SHL) return UINT32_MAX;
   unsigned anded = outer_value->a, shl_count = outer_value->b;
-  if (f->v[anded].op != AIR_AND) { unsigned t = anded; anded = shl_count; shl_count = t; }
   if (f->v[anded].op != AIR_AND || f->v[shl_count].op != AIR_IMM)
     return UINT32_MAX;
   uint64_t count = f->v[shl_count].imm;

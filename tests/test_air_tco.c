@@ -1,6 +1,7 @@
 #undef NDEBUG
 #include "air/air.h"
 #include "air/block_tco.h"
+#include "air/emitters/risc64.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -444,6 +445,46 @@ static void test_direct_short_sibling_tail(void) {
   assert((insn & 0xfc000000u) == 0x14000000u); /* B, not BL */
   air_machine_code_dispose(&code);
   air_relocs_dispose(&relocs);
+
+  /* RV tail must keep the caller's ra and the relocation's opcode bits.
+   * Check exact GNU AUIPC(t1);JALR(zero,t1) before placement, then both
+   * the short nonlinking JAL relaxation and an unrelaxed far pair. */
+  code=(AirMachineCode){0}; relocs=(AirRelocs){0};
+  assert(air_compile_relocatable(AIR_TARGET_RV64,&f,&code,&relocs));
+  assert(relocs.count==1 && relocs.items[0].kind==AIR_RELOC_RV64_REL);
+  site=relocs.items[0].site; assert(site+8<=code.size);
+  const uint8_t want[8]={0x17,0x03,0,0,0x67,0,0x03,0};
+  assert(memcmp(code.bytes+site,want,8)==0);
+  uint8_t patched[8]; memcpy(patched,want,8);
+  assert(risc_patch_relative(patched,1,16));
+  assert(risc_read_word(patched)==rv_jal_x0(16) && risc_read_word(patched+4)==0x13);
+  memcpy(patched,want,8); assert(risc_patch_relative(patched,1,0x100008));
+  assert(risc_read_word(patched)==0x00100317u && risc_read_word(patched+4)==0x00830067u);
+  air_machine_code_dispose(&code); air_relocs_dispose(&relocs);
+
+  /* Explicit LP64D lists FP (x8) as saved; it still has exactly the
+   * native call convention, unlike the custom profile tested below. */
+  AirAbiProfile canonical;
+  air_abi_profile_init_preset(AIR_ABI_LP64D,&canonical);
+  f.abi_profile=&canonical;
+  assert(air_compile_relocatable(AIR_TARGET_RV64,&f,&code,&relocs));
+  assert(relocs.count==1 && relocs.items[0].kind==AIR_RELOC_RV64_REL);
+  site=relocs.items[0].site; assert(site+8<=code.size);
+  assert(memcmp(code.bytes+site,want,8)==0);
+  air_machine_code_dispose(&code); air_relocs_dispose(&relocs);
+
+  /* x6 is a legal custom argument register. A marked direct call may not
+   * overwrite it with an AUIPC jump target on the way to the callee. */
+  AirAbiProfile custom;
+  char reason[128]={0};
+  assert(air_abi_profile_parse("lp64d,int-args=x6",AIR_ARCH_RV64,0,&custom,reason,sizeof(reason))==0);
+  f.abi_profile=&custom;
+  assert(air_compile_relocatable(AIR_TARGET_RV64,&f,&code,&relocs));
+  assert(relocs.count==1 && relocs.items[0].kind==AIR_RELOC_RV64_REL);
+  site=relocs.items[0].site; assert(site+8<=code.size);
+  assert(risc_read_word(code.bytes+site)==0x00000097u);
+  assert(risc_read_word(code.bytes+site+4)==0x000080e7u);
+  air_machine_code_dispose(&code); air_relocs_dispose(&relocs);
 }
 
 /* 7. Functions marked has_setjmp MUST NOT undergo self or sibling TCO. */

@@ -261,6 +261,30 @@ typedef struct {
   unsigned estimate, divisor, residual, correction, sign;
 } AirReciprocalMemo;
 
+/* For x < 2^32 and B=2^(32+s), m=ceil(B/d):
+ *   x*m/B = x/d + x*(m*d-B)/(d*B).
+ * If m*d-B <= 2^s, the added term is strictly less than 1/d, so
+ * floor(x*m/B) is exact. A non-power d in (2^s,2^(s+1)) gives m
+ * at most 2^32; x*m fits in one unsigned word. Decline otherwise. */
+static int air_x64_extended_u32_magic(AirTarget target, const AirFunction *f,
+                                      const AirLiteralArith *lit,
+                                      uint64_t *multiplier, unsigned *shift) {
+  if ((target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64) ||
+      lit->is_signed || lit->width!=64 || lit->magnitude<3 ||
+      lit->magnitude>UINT32_MAX) return 0;
+  const AirValue *x=&f->v[lit->operand];
+  if (x->op!=AIR_ZEXT || x->aux!=4 || air_int_width(x->type)!=64 ||
+      air_int_width(f->v[x->a].type)!=64) return 0;
+  uint64_t d=lit->magnitude, bound=1;
+  unsigned k=32;
+  while ((bound<<1)<=d) { bound<<=1; k++; }
+  if (bound==d) return 0;
+  uint64_t B=bound<<32, m=(B-1)/d+1;
+  if (m*d-B>bound) return 0;
+  *multiplier=m; *shift=k;
+  return 1;
+}
+
 static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
                                        const AirValue *v, AirFunction *w,
                                        const AirLiteralArith *lit,
@@ -300,6 +324,20 @@ static unsigned air_expand_arithmetic(AirTarget target, const AirFunction *f,
   int hit=pos && position-(pos-1)<=6 && memo->key.operand==lit->operand &&
           memo->key.width==width && memo->key.magnitude==d &&
           memo->key.is_signed==lit->is_signed;
+  uint64_t mult;
+  unsigned k;
+  if (air_x64_extended_u32_magic(target,f,lit,&mult,&k)) {
+    if (!hit) {
+      unsigned prod=narrow_bin(w,AIR_MUL,x,narrow_imm(w,mult));
+      q=narrow_bin(w,AIR_SHR,prod,narrow_imm(w,k));
+      *memo=(AirReciprocalMemo){.position_plus_one=position+1,.key=*lit,
+                                .estimate=q,.residual=UINT_MAX};
+    } else q=memo->estimate;
+    if (!rem) return q;
+    if (memo->residual==UINT_MAX)
+      memo->residual=narrow_bin(w,AIR_SUB,x,narrow_bin(w,AIR_MUL,q,narrow_imm(w,d)));
+    return memo->residual;
+  }
   unsigned sign, divisor, r, ge;
   if (hit) {
     q=memo->estimate; sign=memo->sign; divisor=memo->divisor;
