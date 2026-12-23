@@ -704,6 +704,17 @@ static void build_if_1side(Fx *x, unsigned w, int is_signed, int invert_pol) {
   assert(air_valid(&x->f));
 }
 
+/* Unary map: dst_w[i] = OP src_w[i] for NEG or BNOT. */
+static void build_unary_map(Fx *x, AirOp op, unsigned w) {
+  begin(x, 1);
+  entry_blocks(x, 0);
+  unsigned i = GET(x, 0), off = OFF(x, i, w);
+  unsigned v = LD(x, ADDR(x, ARG(x, 1), off), w, 0);
+  ST(x, ADDR(x, ARG(x, 0), off), E(x, op, AIR_U64, v, 0, 0, 0, 0), w);
+  body_end(x);
+  assert(air_valid(&x->f));
+}
+
 /* Byte map with an op that has no byte lane form:
  *   dst_u8[i] = (uint8_t)((int8_t/uint8_t)src_u8[i] OP k)
  * The plan must promote to 16-bit lanes and truncate back to the byte store. */
@@ -831,6 +842,16 @@ static void test_vplan_lite(unsigned real) {
       }
   }
 
+  /* 4c. Unary NEG/BNOT maps at every width. */
+  for (unsigned uw = 1; uw <= 8; uw *= 2) {
+    build_unary_map(&x, AIR_NEG, uw);
+    assert(air_vectorize_counted_loop_features(&x.f, &w, AIR_TARGET_X64_SYSV, AIR_CPU_SSE2));
+    free(w.v); free(w.block); w = (AirFunction){0};
+    build_unary_map(&x, AIR_BNOT, uw);
+    assert(air_vectorize_counted_loop_features(&x.f, &w, AIR_TARGET_X64_SYSV, AIR_CPU_SSE2));
+    free(w.v); free(w.block); w = (AirFunction){0};
+  }
+
   /* 4b. Mixed-width multi-store coverage: a byte-width op beside a 32-bit
    * op would touch bytes the chunk does not own (rejected); a narrowing
    * store whose source width equals max_width is exact (accepted). */
@@ -951,6 +972,18 @@ static void test_vplan_lite(unsigned real) {
       }
       assert(!munmap(pv, vec.size) && !munmap(ps, scalar.size));
       air_machine_code_dispose(&vec); air_machine_code_dispose(&scalar);
+    }
+
+    /* Unary NEG/BNOT maps. */
+    for (unsigned uw = 1; uw <= 8; uw *= 2) {
+      const AirOp uops[] = {AIR_NEG, AIR_BNOT};
+      for (unsigned oi = 0; oi < 2; ++oi) {
+        build_unary_map(&x, uops[oi], uw);
+        x.f.target_features = feat;
+        for (uint64_t n = 0; n <= 40; n += 5)
+          differential(&x, uw, n, 0, 512, 1024, 0, 1);
+        differential(&x, uw, 37, 1, 513, 1025, 0, 1);
+      }
     }
 
     /* Promoted byte maps: multiply and shifts computed in 16-bit lanes. */

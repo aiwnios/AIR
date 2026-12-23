@@ -1097,6 +1097,7 @@ static int air_vp_block_ops_ok(const AirFunction *f, unsigned k,
     case AIR_ARG: case AIR_DATA_ADDR: case AIR_SHORT_ADDR:
     case AIR_ADD: case AIR_MUL: case AIR_SHL: case AIR_SHR: case AIR_SAR:
     case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SUB:
+    case AIR_NEG: case AIR_BNOT:
     case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV: case AIR_FNEG:
     case AIR_COPY: case AIR_ICMP: case AIR_SELECT: case AIR_ZERO:
     case AIR_ZEXT: case AIR_SEXT:
@@ -2565,6 +2566,38 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
       return 1;
     }
     return air_vp_lower_expr(ctx, v->a, target_w, pref_dst, out, depth + 1);
+  }
+
+  /* Unary integer negate / bitwise not (wrapping at the target width). */
+  if (v->op == AIR_NEG || v->op == AIR_BNOT) {
+    AirVpOpnd lo;
+    if (!air_vp_lower_expr(ctx, v->a, target_w, (AirVpOpnd){0}, &lo, depth + 1))
+      return 0;
+    uint64_t imm = v->op == AIR_BNOT ? UINT64_MAX : 0;
+    unsigned bi = air_vp_add_bcast(p, f, UINT_MAX, imm, target_w, 0, 0);
+    if (bi == UINT_MAX) return 0;
+    AirVpOpnd dst = pref_dst;
+    if (dst.kind == AIR_VPO_NONE) {
+      unsigned t = air_vp_alloc_temp(p);
+      if (t == UINT_MAX) return 0;
+      dst = (AirVpOpnd){AIR_VPO_TEMP, t};
+    }
+    AirVpOpnd bb = {AIR_VPO_BCAST, bi};
+    int ok = v->op == AIR_NEG
+        ? air_vp_emit_recipe(p, (AirVpRecipe){
+              .kind = AIR_VPR_BIN, .dst = dst, .lhs = bb, .rhs = lo,
+              .width = target_w, .lane = AIR_LANE_SUB})
+        : air_vp_emit_recipe(p, (AirVpRecipe){
+              .kind = AIR_VPR_BIN, .dst = dst, .lhs = lo, .rhs = bb,
+              .width = target_w, .lane = -1, .bit = AIR_VEC_XOR});
+    if (!ok) return 0;
+    if (id >= ctx->blk_start && id - ctx->blk_start < AIR_CV_MAX_BODY &&
+        dst.kind == AIR_VPO_TEMP) {
+      ctx->val_opnd[id - ctx->blk_start] = dst;
+      ctx->val_width[id - ctx->blk_start] = target_w;
+    }
+    *out = dst;
+    return 1;
   }
 
   /* Ternary / AIR_SELECT inside body. */
