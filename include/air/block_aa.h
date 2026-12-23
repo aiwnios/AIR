@@ -181,6 +181,12 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
           uint32_t r = ra ? ra : rb;
           unsigned base = ra ? v->a : v->b;
           unsigned other = ra ? v->b : v->a;
+          if (is_sub && !ra) {
+            /* imm - pointer is not a pointer into the object (air_aa.h's
+             * derive rule treats a derived second operand as an escape). */
+            fa.root_clean[r - 1] = 0;
+            break;
+          }
           root = r;
           off = aa_value_offset(&fa, base);
           exact = aa_value_exact(&fa, base);

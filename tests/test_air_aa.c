@@ -296,6 +296,28 @@ static void test_facts_unknown(void) {
   free(x);
 }
 
+/* imm - restrict_ptr is not a pointer into the object: the facts must stay
+ * unknown (air_aa.h classifies a derived SUB second operand as an escape).
+ * ptr - imm stays a derived, exact pointer. */
+static void test_facts_sub_imm_pointer(void) {
+  AaFixture *x = fx_new(1);
+  x->prestrict[0] = 1;
+  unsigned a0 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0});
+  unsigned ha = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8});
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = ha, .b = a0, .aux = 8});
+  unsigned pa = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = ha, .aux = 8});
+  unsigned k = fx_imm(x, 1000);
+  unsigned q = fx_emit(x, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = k, .b = pa});
+  unsigned pm = fx_emit(x, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = pa, .b = k});
+  AirAaFacts facts;
+  assert(air_aa_facts_build(&x->f, &facts));
+  assert(air_aa_facts_root(&facts, q) == 0);
+  assert(air_aa_facts_root(&facts, pm) == 1 && air_aa_facts_exact(&facts, pm) &&
+         air_aa_facts_offset(&facts, pm) == (int64_t)-1000);
+  air_aa_facts_dispose(&facts);
+  free(x);
+}
+
 /* The documented gap: a redundant load across a store through another clean
  * restrict root is eliminated, and is not eliminated when the root escapes
  * or when the pointer is not restrict. */
@@ -416,6 +438,7 @@ int main(void) {
   test_facts_disjoint();
   test_facts_escape();
   test_facts_unknown();
+  test_facts_sub_imm_pointer();
   test_load_elimination();
   test_sched_uses_facts();
   puts("air_aa: ok");
