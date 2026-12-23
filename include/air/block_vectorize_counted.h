@@ -25,6 +25,7 @@
 #pragma once
 #include "block_vectorize.h"
 #include "air.h"
+#include "block_aa.h"
 #include "cpu.h"
 
 enum {
@@ -718,19 +719,30 @@ static int air_cv_same_root(const AirFunction *f, unsigned a, unsigned b) {
   }
 }
 
-static int air_cv_static_disjoint(const AirFunction *f, unsigned a, unsigned b) {
-  if (air_cv_same_root(f, a, b)) return 1;
-  const AirValue *x = &f->v[a], *y = &f->v[b];
-  if (x->op != AIR_FRAME_ADDR || y->op != AIR_FRAME_ADDR) return 0;
-  int64_t xo = -(int64_t)(UINT64_C(0) - x->imm);
-  int64_t yo = -(int64_t)(UINT64_C(0) - y->imm);
-  int64_t d = xo - yo;
-  return d >= f->frame_size || d <= -(int64_t)f->frame_size;
+/* Describe an address value for the shared alias query. Frame accesses use
+ * the whole logical frame as their extent so a disjoint answer can never be
+ * narrower than the loop's real span; pointer roots need only nonzero width. */
+static AirAaAccess air_cv_aa_access(const AirAaFacts *facts, const AirFunction *f,
+                                    unsigned addr, int store) {
+  AirAaAccess acc = {.frame = air_aa_unknown(), .width = 1, .is_store = store};
+  int64_t off;
+  if (air_aa_frame_offset(f, addr, &off)) {
+    unsigned width = f->frame_size > 0 ? (unsigned)f->frame_size : 16u;
+    acc.frame = (AirFrameRange){off, width, 1};
+    acc.width = width;
+  }
+  acc.root = air_aa_facts_root(facts, addr);
+  acc.exact = air_aa_facts_exact(facts, addr);
+  acc.offset = air_aa_facts_offset(facts, addr);
+  acc.root_clean = air_aa_facts_clean(facts, acc.root);
+  return acc;
 }
 
 /* Emit the guard block: trip-count, overflow and overlap checks. */
 static void air_cv_emit_guard(AirFunction *w, const AirFunction *f,
                              const AirCvPlan *p, unsigned *fail_out) {
+  AirAaFacts aa_facts;
+  int have_aa = air_aa_facts_build(f, &aa_facts);
   int forced = 0;
   unsigned n = air_cv_clone(w, f, p->limit_id, p, 0);
   if (n == UINT_MAX) { n = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}); forced = 1; }
@@ -838,8 +850,11 @@ static void air_cv_emit_guard(AirFunction *w, const AirFunction *f,
       /* Exact element-wise in-place is safe: a chunk snapshots both reads. */
       if ((wa == UINT_MAX) == (ra == UINT_MAX) &&
           (wa == UINT_MAX || air_cv_same_root(f, wa, ra))) continue;
-      if (wa != UINT_MAX && ra != UINT_MAX && air_cv_static_disjoint(f, wa, ra))
-        continue;
+      if (wa != UINT_MAX && ra != UINT_MAX && have_aa) {
+        AirAaAccess wacc = air_cv_aa_access(&aa_facts, f, wa, 1);
+        AirAaAccess racc = air_cv_aa_access(&aa_facts, f, ra, 0);
+        if (air_aa_access_disjoint(&wacc, &racc)) continue;
+      }
       unsigned wv = wa == UINT_MAX
           ? air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
                                        .imm = (uint64_t)p->scratch})
@@ -862,6 +877,7 @@ static void air_cv_emit_guard(AirFunction *w, const AirFunction *f,
       CV_OR_FAIL(o2);
     }
 #undef CV_OR_FAIL
+  if (have_aa) air_aa_facts_dispose(&aa_facts);
   if (forced) fail = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1});
   *fail_out = fail;
 }

@@ -244,6 +244,12 @@ typedef struct {
   unsigned width;
   int exact;
   int is_store;
+  /* Frontend type class carried in AIR LOAD/STORE imm (0 = unknown). Two
+   * different nonzero classes never alias; see the frontend's alias_class(). */
+  uint32_t type_tag;
+  /* The root is a restrict permission that stayed non-escaping. Folded in
+   * here so the disjointness query needs no fact table. */
+  int root_clean;
 } AirAaAccess;
 
 /* Resolve a COPY/ADD/SUB chain over AIR_FRAME_ADDR to a constant byte offset.
@@ -294,39 +300,53 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
   if (v->op != AIR_LOAD && v->op != AIR_STORE) return 0;
   unsigned width = (unsigned)v->aux & 15u;
   if (width != 1 && width != 2 && width != 4 && width != 8) return 0;
-  AirAaAccess a = {air_aa_unknown(), 0, 0, width, 0, v->op == AIR_STORE};
+  AirAaAccess a = {air_aa_unknown(), 0, 0, width, 0, v->op == AIR_STORE,
+                   (uint32_t)v->imm, 0};
   int64_t frame_off;
   if (air_aa_frame_offset(f, v->a, &frame_off))
     a.frame = (AirFrameRange){frame_off, width, 1};
   a.root = air_aa_facts_root(fa, v->a);
   a.exact = air_aa_facts_exact(fa, v->a);
   a.offset = air_aa_facts_offset(fa, v->a);
+  a.root_clean = air_aa_facts_clean(fa, a.root);
   if (out) *out = a;
   return 1;
 }
 
-/* Conservative may-alias between two classified accesses. 0 is returned only
- * with a proof: disjoint frame byte ranges, or distinct clean restrict roots
- * where at least one access writes, or one root at disjoint constant offsets.
- * Every unknown keeps 1 (may alias). */
-static inline int air_aa_access_may_alias(const AirAaFacts *fa,
-                                          const AirAaAccess *a,
-                                          const AirAaAccess *b) {
-  if (!a->width || !b->width) return 1;
-  if (a->frame.known && b->frame.known) {
-    if (!air_aa_ranges_overlap(a->frame, b->frame)) return 0;
-    /* Same bytes, but still different accesses: fall through for roots. */
-  }
+/* Stable, reusable alias query for the scheduler, redundant-load elimination,
+ * CFG/PRE lanes and vectorization legality. Allocation-free and independent of
+ * any analysis state: the facts are already folded into the two accesses.
+ *
+ * Returns 1 only with a proof that a and b cannot name the same bytes:
+ *   - different nonzero source type classes;
+ *   - disjoint known frame byte ranges;
+ *   - distinct clean restrict roots where at least one access writes;
+ *   - one root at exact, non-overlapping constant offsets.
+ * Returns 0 for every unknown (unproven ranges, non-restrict pointers, two
+ * reads through different roots, ...), i.e. unknown always stays may-alias. */
+static inline int air_aa_access_disjoint(const AirAaAccess *a,
+                                         const AirAaAccess *b) {
+  if (!a->width || !b->width) return 0;
+  if (a->type_tag && b->type_tag && a->type_tag != b->type_tag) return 1;
+  if (a->frame.known && b->frame.known &&
+      !air_aa_ranges_overlap(a->frame, b->frame)) return 1;
   if (a->root && b->root) {
     if (a->root != b->root && (a->is_store || b->is_store) &&
-        air_aa_facts_clean(fa, a->root) && air_aa_facts_clean(fa, b->root))
-      return 0;
+        a->root_clean && b->root_clean) return 1;
     if (a->root == b->root && a->exact && b->exact &&
         !air_aa_ranges_overlap((AirFrameRange){a->offset, a->width, 1},
                                (AirFrameRange){b->offset, b->width, 1}))
-      return 0;
+      return 1;
   }
-  return 1;
+  return 0;
+}
+
+/* Compatibility spelling used by the scheduler: not proven disjoint. */
+static inline int air_aa_access_may_alias(const AirAaFacts *fa,
+                                          const AirAaAccess *a,
+                                          const AirAaAccess *b) {
+  (void)fa;
+  return !air_aa_access_disjoint(a, b);
 }
 
 /* 1 when two reads are proven to name the same bytes: same clean root and

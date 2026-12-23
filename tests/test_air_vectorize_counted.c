@@ -623,6 +623,21 @@ int main(void) {
     assert(widened(&x,&(AirFunction){0}));
   }
   const AirOp ops[]={AIR_AND,AIR_OR,AIR_XOR,AIR_ADD,AIR_SUB};
+  /* Restrict roots let the shared alias query drop the overlap guard. */
+  {
+    build_map(&x,4,AIR_XOR,0,0);
+    AirFunction w1={0};
+    assert(air_vectorize_counted_loop(&x.f,&w1,AIR_TARGET_X64_SYSV));
+    unsigned len1=w1.block[1].end-w1.block[1].start;
+    free(w1.v); free(w1.block);
+    static const uint8_t restrict_args[5]={1,1,1,0,0};
+    x.f.param_restrict=restrict_args;
+    AirFunction w2={0};
+    assert(air_vectorize_counted_loop(&x.f,&w2,AIR_TARGET_X64_SYSV));
+    unsigned len2=w2.block[1].end-w2.block[1].start;
+    free(w2.v); free(w2.block);
+    assert(len2 < len1);
+  }
   for (unsigned w=1;w<=8;w*=2)
     for (unsigned o=0;o<sizeof ops/sizeof *ops;o++) {
       build_map(&x,w,ops[o],0,0);

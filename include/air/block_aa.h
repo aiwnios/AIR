@@ -388,7 +388,7 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
         if (!air_aa_access(facts, f, i, &acc)) { navail = 0; continue; }
         unsigned kept = 0;
         for (unsigned j = 0; j < navail; j++)
-          if (!air_aa_access_may_alias(facts, &avail[j].acc, &acc))
+          if (!!air_aa_access_disjoint(&avail[j].acc, &acc))
             avail[kept++] = avail[j];
         navail = kept;
       } else if (v->op == AIR_VSET) {
