@@ -184,6 +184,10 @@ if(AIR_BUILD_TESTS)
               "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_optimizer_rule_fuzz.py"
               --iterations 3000 --seed 1221)
     set_tests_properties(air_rule_source_fuzz PROPERTIES LABELS "fuzz" TIMEOUT 300)
+    # The checked-in RV64 storage table must match its generator and pinned inputs.
+    add_test(NAME air_generated_rv64_storage_opcodes
+      COMMAND "${Python3_EXECUTABLE}" -B
+              "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_rv64_opcodes.py" --check)
   endif()
   if(AIR_BUILD_C23 AND AIR_BUILD_TOOLS)
     if(Python3_Interpreter_FOUND)
@@ -291,6 +295,21 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/popcount-loop/check.py"
       --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_native_popcount_loop PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+    # Standalone suites that previously had no CTest entry.
+    add_test(NAME air_c23_language_suite COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/language/check.py" --cc "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_language_suite PROPERTIES TIMEOUT 300)
+    add_test(NAME air_c23_pedantic COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/pedantic_test.py" --cc "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_pedantic PROPERTIES TIMEOUT 120)
+    add_test(NAME air_c23_abi_matrix COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/abi/run.py" --candidate "$<TARGET_FILE:aircc>"
+      --ref "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_abi_matrix PROPERTIES TIMEOUT 300)
+    add_test(NAME air_c23_direct_abi COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/direct/check.py" --cc "$<TARGET_FILE:aircc>"
+      --reference "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_direct_abi PROPERTIES TIMEOUT 300)
     add_test(NAME air_c23_native_airrules_targets COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native-airrules-targets.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_airrules_targets PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
@@ -1595,6 +1614,9 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_bitop.py" "$<TARGET_FILE:airc>"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/java/air/runtime/NativeMemory.java"
         --java "${AIR_JAVA}" --javac "${AIR_JAVAC}")
+      add_test(NAME air_jvm_native_calls COMMAND ${CMAKE_COMMAND} -E env
+        "CC=${CMAKE_C_COMPILER}" "JAVAC=${AIR_JAVAC}" "JAVA=${AIR_JAVA}"
+        sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_jvm_native_calls.sh" "$<TARGET_FILE:airc>")
     endif()
     find_program(AIR_NODE node)
     if(AIR_NODE)

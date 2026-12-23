@@ -43,6 +43,8 @@ GUEST_ONLY = (
 # HolyC omits an explicit rounding operand for these five instructions.
 # Retain its existing static round-towards-zero policy, not GNU defaults.
 GUEST_FP_RTZ = ("fadd.s", "fsub.s", "fmul.s", "fdiv.s", "fsqrt.s")
+# rm is bits 14..12; 001 is round-towards-zero.
+RTZ_BINDING = {"rm": (0x7000, 0x1000)}
 # Preserve the original registration order of this contiguous HolyC block.
 GUEST_FP_D2 = ("fcvt.l.d", "fcvt.lu.d", "fcvt.d.l", "fcvt.d.lu",
                "fmv.x.d", "fmv.d.x", "fcvt.w.d", "fcvt.wu.d")
@@ -136,7 +138,7 @@ def generate():
             definitions[name] = tokens
     for name in admitted:
         wants_rtz = name in guest_fp and name not in FP_D2_MOVES
-        bindings = rv64_holyc_catalog.RTZ if wants_rtz else {}
+        bindings = RTZ_BINDING if wants_rtz else {}
         operands, fixed_mask, match = encode(name, definitions[name], fields, bindings)
         shape, required_mask = SHAPES[operands, match & 127]
         if (shape == "FP_D2") != (name in GUEST_FP_D2):
