@@ -2765,11 +2765,47 @@ static unsigned air_vp_estimate_scalar_cost(const AirFunction *f,
   return cost;
 }
 
+/* A recipe's vector operand touches a whole 16/32-byte register, but one chunk
+ * only owns vf = vector_bytes / max_width elements.  For every MEM operand the
+ * touched bytes must fit the bytes the chunk owns for that access:
+ *   - full-width ops (BIN/FILL/COPY/CMP/MASK/SEARCH/REDUCE) touch vector_bytes,
+ *     so the access width must equal max_width;
+ *   - WIDEN reads (vec_bytes/width)*src_width and writes vec_bytes, so its
+ *     width must equal max_width and src_width must fit the source access;
+ *   - NARROW reads vector_bytes (lhs width == max_width) and writes
+ *     (vec_bytes/src_width)*dst_width, which is exactly vf*dst_width iff
+ *     src_width == max_width.
+ * SPLAT_LOAD reads a single element and is exempt.  Without this check, a plan
+ * mixing widths could read or write outside the elements it owns. */
+static int air_vp_mem_coverage_ok(const AirVpPlan *p) {
+  unsigned mw = p->max_width;
+  for (unsigned i = 0; i < p->nrecipes; ++i) {
+    const AirVpRecipe *r = &p->recipes[i];
+    if (r->kind == AIR_VPR_SPLAT_LOAD) continue;
+    AirVpOpnd ops[3] = {r->dst, r->lhs, r->rhs};
+    for (unsigned k = 0; k < 3; ++k) {
+      if (ops[k].kind != AIR_VPO_MEM) continue;
+      unsigned aw = p->accesses[ops[k].idx].width;
+      if (r->kind == AIR_VPR_WIDEN && k == 1) {
+        if (r->width != mw || r->src_width > aw) return 0;
+      } else if (r->kind == AIR_VPR_NARROW && k == 0) {
+        if (r->src_width != mw) return 0;
+      } else if (r->kind == AIR_VPR_NARROW && k == 1) {
+        if (aw != mw) return 0;
+      } else if (aw != mw) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
 /* Pairwise legality check using air_aa_access_disjoint(). Any pair where at
  * least one access is a store and they are not the exact same (root, width)
  * is checked via air_aa_access_disjoint(); unproven pairs are queued for the
  * runtime overlap guard. */
 static int air_vp_check_legality(const AirFunction *f, AirVpPlan *p) {
+  if (!air_vp_mem_coverage_ok(p)) return 0;
   p->nrt_checks = 0;
   p->aa_elided = 0;
   for (unsigned i = 0; i < p->naccesses; ++i) {

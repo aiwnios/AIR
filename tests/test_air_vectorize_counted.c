@@ -606,6 +606,36 @@ static void build_multi_store(Fx *x, unsigned w) {
   assert(air_valid(&x->f));
 }
 
+/* Two stores of different widths in one body.
+ *   unsafe: dst8[i] = src8[i] + 1;  dst32[i] = src32[i] + 1;
+ * The byte op would touch 16 bytes while a chunk owns only vf = 4 bytes,
+ * so the plan must be rejected.
+ *   safe:   dst8[i] = (uint8_t)src32a[i]; dst32[i] = src32b[i] + 1;
+ * The narrowing store reads/writes exactly vf bytes when src_width equals
+ * the plan's max width, so this one must vectorize.
+ * unsafe args: arg0=dst8, arg1=src8, arg2=dst32, arg3=n, arg4=src32.
+ * safe args:   arg0=dst8, arg1=dst32, arg2=src32a, arg3=n, arg4=src32b. */
+static void build_mixed_store_widths(Fx *x, int safe) {
+  begin(x, 1);
+  entry_blocks(x, 0);
+  unsigned i = GET(x, 0), off = OFF(x, i, 4);
+  unsigned d8 = ADDR(x, ARG(x, 0), i);
+  unsigned d32 = ADDR(x, safe ? ARG(x, 1) : ARG(x, 2), off);
+  unsigned s32 = ADDR(x, safe ? ARG(x, 2) : ARG(x, 4), off);
+  unsigned v32 = LD(x, s32, 4, 0);
+  if (safe) {
+    ST(x, d8, v32, 1);
+    unsigned s32b = ADDR(x, ARG(x, 4), off);
+    ST(x, d32, BIN(x, AIR_ADD, LD(x, s32b, 4, 0), IMM(x, 1)), 4);
+  } else {
+    unsigned s8 = ADDR(x, ARG(x, 1), i);
+    ST(x, d8, BIN(x, AIR_ADD, LD(x, s8, 1, 0), IMM(x, 1)), 1);
+    ST(x, d32, BIN(x, AIR_ADD, v32, IMM(x, 1)), 4);
+  }
+  body_end(x);
+  assert(air_valid(&x->f));
+}
+
 /* 2-sided diamond if-conversion:
  *   if (a[i] < delta) a[i] = 0; else a[i] -= delta;
  * (LZ4_renormDictT shape: 0 pre, 1 head, 2 exit, 3 body, 4 else, 5 then, 6 latch). */
@@ -772,6 +802,17 @@ static void test_vplan_lite(unsigned real) {
     free(w1.v); free(w1.block); free(w2.v); free(w2.block);
   }
 
+  /* 4b. Mixed-width multi-store coverage: a byte-width op beside a 32-bit
+   * op would touch bytes the chunk does not own (rejected); a narrowing
+   * store whose source width equals max_width is exact (accepted). */
+  {
+    build_mixed_store_widths(&x, 0);
+    assert(!air_vectorize_counted_loop_features(&x.f, &w, AIR_TARGET_X64_SYSV, AIR_CPU_SSE2));
+    build_mixed_store_widths(&x, 1);
+    assert(air_vectorize_counted_loop_features(&x.f, &w, AIR_TARGET_X64_SYSV, AIR_CPU_SSE2));
+    free(w.v); free(w.block); w = (AirFunction){0};
+  }
+
 #if defined(__linux__) && defined(__x86_64__)
   /* Run differential native execution for SSE2, and also AVX2 if host supports it. */
   for (int use_avx2 = 0; use_avx2 < 2; ++use_avx2) {
@@ -840,6 +881,37 @@ static void test_vplan_lite(unsigned real) {
           {0, 4, 2048, 3072},     /* dst1 overlaps src1 -> fallback */
         };
         for (unsigned oi = 0; oi < 4; ++oi) {
+          memcpy(want, in, GBUF); memcpy(got, in, GBUF);
+          uint64_t rs = ((Call5)ps)(want + offs[oi][0], want + offs[oi][1],
+                                    want + offs[oi][2], ns[ni], (uint64_t)(uintptr_t)(want + offs[oi][3]));
+          uint64_t rv = ((Call5)pv)(got + offs[oi][0], got + offs[oi][1],
+                                    got + offs[oi][2], ns[ni], (uint64_t)(uintptr_t)(got + offs[oi][3]));
+          assert(rs == rv && !memcmp(want, got, GBUF));
+        }
+      }
+      assert(!munmap(pv, vec.size) && !munmap(ps, scalar.size));
+      air_machine_code_dispose(&vec); air_machine_code_dispose(&scalar);
+    }
+
+    /* Mixed-width multi-store: byte store of a narrowed 32-bit value plus a
+     * full 32-bit store. arg0=dst8, arg1=dst32, arg2=src32a, arg3=n, arg4=src32b. */
+    {
+      build_mixed_store_widths(&x, 1);
+      x.f.target_features = feat;
+      AirMachineCode vec = {0}, scalar = {0};
+      x.f.loop_vectorize = 0; x.f.use_cfg_analysis = 0;
+      assert(air_compile_copy(AIR_TARGET_X64_SYSV, &x.f, &scalar));
+      x.f.loop_vectorize = 1; x.f.use_cfg_analysis = 1;
+      assert(air_compile_copy(AIR_TARGET_X64_SYSV, &x.f, &vec));
+      assert(widened(&x, &(AirFunction){0}));
+      void *pv = exec_code(&vec), *ps = exec_code(&scalar);
+      uint8_t in[GBUF], want[GBUF], got[GBUF];
+      uint64_t seed = 777;
+      for (unsigned i = 0; i < GBUF; ++i) { seed = seed * 6364136223846793005ULL + 1; in[i] = (uint8_t)(seed >> 56); }
+      const uint64_t ns[] = {0, 1, 5, 7, 16, 31, 37, 65};
+      for (unsigned ni = 0; ni < sizeof ns / sizeof *ns; ++ni) {
+        const unsigned offs[][4] = {{0, 1024, 2048, 3072}, {1, 1025, 2049, 3073}};
+        for (unsigned oi = 0; oi < 2; ++oi) {
           memcpy(want, in, GBUF); memcpy(got, in, GBUF);
           uint64_t rs = ((Call5)ps)(want + offs[oi][0], want + offs[oi][1],
                                     want + offs[oi][2], ns[ni], (uint64_t)(uintptr_t)(want + offs[oi][3]));
