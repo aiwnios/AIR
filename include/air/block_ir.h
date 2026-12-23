@@ -1078,6 +1078,7 @@ static unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocation *all
       if (v.op == AIR_LADDR) v.aux = (int)bmap[(unsigned)v.aux];
       if (v.op == AIR_CALL) {
         AirCall *c = &f->calls[v.aux];
+        if (!c->is_short) v.a = vmap[v.a];
         if (c->has_vargc_val) c->vargc_val = vmap[c->vargc_val];
         for (unsigned j = 0; j < c->nargs; j++)
           f->call_args[c->arg_start + j].val = vmap[f->call_args[c->arg_start + j].val];
