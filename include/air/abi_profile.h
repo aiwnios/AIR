@@ -214,6 +214,14 @@ void air_abi_reset_profile_stack(void);
  * built-in AIR_ABI_SYSV fallback. */
 int air_abi_set_fallback_profile(const AirAbiProfile *profile);
 
+/* Separate thread-local TARGET stack for ABI profiles requested by consumer
+ * compile-time directives (e.g. HolyC #exe{} blocks). Distinct from the base
+ * stack so a target AOT request never alters the driver's active contract. */
+int air_abi_target_push_profile(const AirAbiProfile *profile);
+int air_abi_target_pop_profile(void);
+const AirAbiProfile *air_abi_target_current_profile(void);
+void air_abi_target_reset_profile_stack(void);
+
 /* Format a concise single-line summary of `p` into `buf`. */
 int air_abi_profile_format(const AirAbiProfile *p, char *buf, size_t cap);
 

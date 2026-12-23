@@ -994,6 +994,29 @@ int air_abi_set_fallback_profile(const AirAbiProfile *profile) {
   return 0;
 }
 
+static _Thread_local AirAbiProfile g_abi_target_stack[AIR_ABI_PROFILE_STACK_DEPTH];
+static _Thread_local unsigned g_abi_target_depth = 0;
+
+int air_abi_target_push_profile(const AirAbiProfile *profile) {
+  if (!profile || g_abi_target_depth >= AIR_ABI_PROFILE_STACK_DEPTH) return -1;
+  g_abi_target_stack[g_abi_target_depth++] = *profile;
+  return 0;
+}
+
+int air_abi_target_pop_profile(void) {
+  if (!g_abi_target_depth) return -1;
+  --g_abi_target_depth;
+  return 0;
+}
+
+const AirAbiProfile *air_abi_target_current_profile(void) {
+  return g_abi_target_depth ? &g_abi_target_stack[g_abi_target_depth - 1] : NULL;
+}
+
+void air_abi_target_reset_profile_stack(void) {
+  g_abi_target_depth = 0;
+}
+
 int air_abi_profile_format(const AirAbiProfile *p, char *buf, size_t cap) {
   if (!p || !buf || !cap) return 0;
   return snprintf(buf, cap,
