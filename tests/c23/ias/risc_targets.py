@@ -70,6 +70,44 @@ def align_relocs(readelf, obj):
     return out
 
 
+def relocs(readelf, obj):
+    text = run([readelf, "-rW", obj], stdout=sp.PIPE, text=True).stdout
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^([0-9a-f]+)\s+\S+\s+(\S+)\s+[0-9a-f]+\s+\S.*?\+\s*(\d+|0x[0-9a-f]+)\s*$", line)
+        if m:
+            out.append((int(m.group(1), 16), m.group(2), int(m.group(3), 0)))
+    return out
+
+
+def case_cross_diff(work, ias, target):
+    t = TARGETS[target]
+    asm = """.text
+.globl a
+a:
+\t.byte 0x13,0x00,0x00,0x00
+.data
+b:
+\t.quad a-b
+"""
+    src, ia, ga = work / (target + "-xd.s"), work / (target + "-xd-ias.o"), work / (target + "-xd-gas.o")
+    src.write_text(asm)
+    run([ias, src, ia, t["flag"]])
+    run([t["gas"], *t["gasflags"], "-o", ga, src])
+    ri, rg = relocs(t["readelf"], ia), relocs(t["readelf"], ga)
+    expect = (["R_AARCH64_PREL64"] if target == "aarch64"
+              else ["R_RISCV_ADD64", "R_RISCV_SUB64"])
+    for who, rs in (("ias", ri), ("gas", rg)):
+        if [r[1] for r in rs] != expect:
+            raise AssertionError(f"{target} {who} relocations {rs}, expected {expect}")
+        if any(r[0] != 0 for r in rs):
+            raise AssertionError(f"{target} {who} relocation offset {rs}")
+    if [r[2] for r in ri] != [r[2] for r in rg]:
+        raise AssertionError(f"{target} addends differ: ias={ri} gas={rg}")
+    if target == "rv64":
+        run([t["ld"], "-e", "a", "-o", work / "xd-exe", ia])
+
+
 def case_padding(work, ias, target):
     t = TARGETS[target]
     if target == "aarch64":
@@ -149,6 +187,7 @@ _start:
 CASES = {
     "padding": case_padding,
     "padding-qemu": case_padding_qemu,
+    "cross-diff": case_cross_diff,
 }
 
 

@@ -1699,13 +1699,48 @@ static size_t resolve_fixes(As *a) {
         store_local(a, f, k + plus->s.value - minus->s.value, 0);
         continue;
       }
+      if (a->machine == EM_RISCV && plus && minus->s.section != -2) {
+        /* RISC-V expresses a cross-symbol difference as an add/subtract
+           pair; there is no single PC-relative reloc that names two
+           symbols. GNU as uses ADD<width> on the positive symbol with the
+           expression addend, and SUB<width> on the negative one. */
+        int add, sub;
+        switch (f->size) {
+        case 1: add = R_RISCV_ADD8; sub = R_RISCV_SUB8; break;
+        case 2: add = R_RISCV_ADD16; sub = R_RISCV_SUB16; break;
+        case 4: add = R_RISCV_ADD32; sub = R_RISCV_SUB32; break;
+        case 8: add = R_RISCV_ADD64; sub = R_RISCV_SUB64; break;
+        default: die(a, -1, "unsupported difference width"); return 0;
+        }
+        a->sym[e.pos].needed = 1;
+        a->sym[e.neg].needed = 1;
+        a->rels[nr++] = (struct IasElfReloc){.section = (uint32_t)f->sec,
+                                             .symbol = (uint32_t)e.pos,
+                                             .type = (uint32_t)add,
+                                             .offset = f->off,
+                                             .addend = (int64_t)k};
+        a->rels[nr++] = (struct IasElfReloc){.section = (uint32_t)f->sec,
+                                             .symbol = (uint32_t)e.neg,
+                                             .type = (uint32_t)sub,
+                                             .offset = f->off,
+                                             .addend = 0};
+        continue;
+      }
       if (minus->s.section == -2)
         k -= minus->s.value;
       else if (plus && minus->s.section == f->sec) {
-        ty = f->size == 8   ? R_X86_64_PC64
-             : f->size == 4 ? R_X86_64_PC32
-             : f->size == 2 ? R_X86_64_PC16
-                            : R_X86_64_PC8;
+        if (a->machine == EM_AARCH64)
+          ty = f->size == 8   ? R_AARCH64_PREL64
+               : f->size == 4 ? R_AARCH64_PREL32
+               : f->size == 2 ? R_AARCH64_PREL16
+                              : 0;
+        else
+          ty = f->size == 8   ? R_X86_64_PC64
+               : f->size == 4 ? R_X86_64_PC32
+               : f->size == 2 ? R_X86_64_PC16
+                              : R_X86_64_PC8;
+        if (!ty)
+          die(a, 1, "unsupported difference width");
         k += f->off - minus->s.value;
       } else
         die(a, 1, "unsupported cross-section difference");
@@ -2122,7 +2157,8 @@ static void finish(As *a, FILE *out) {
       a->sym[i].pending_size = 0;
     }
   if (a->nf)
-    a->rels = resize(a, NULL, a->nf, sizeof *a->rels);
+    /* A cross-symbol difference can emit an ADD/SUB pair per fixup. */
+    a->rels = resize(a, NULL, a->nf * 2, sizeof *a->rels);
   size_t nr = resolve_fixes(a);
   a->secs = resize(a, NULL, a->ns, sizeof *a->secs);
   for (size_t i = 0; i < a->ns; i++)
