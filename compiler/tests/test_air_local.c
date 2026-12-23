@@ -1657,6 +1657,25 @@ static void equal_cancel_shape(AirType word, AirOp op, AirCc cc,
   release(a);
 }
 
+/* Equality cancels a matching pair of bijective unary wrappers (BNOT, NEG);
+ * ordering must not, since they do not preserve order. */
+static void equal_cancel_unary(AirType word, AirOp op, AirCc cc, int expect) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=word,.imm=0},
+    {.op=AIR_ARG,.type=word,.imm=1},
+    {.op=op,.type=word,.a=0},
+    {.op=op,.type=word,.a=1},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=2,.b=3,.aux=cc}
+  };
+  AirBlock b[]={BLOCK(0,5,AIR_RET,4,0)};
+  AirFunction f={.v=v,.nv=5,.block=b,.nb=1,.argc=2};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(v[4].op==AIR_ICMP && v[4].aux==cc);
+  assert(v[4].a==(expect?0u:2u) && v[4].b==(expect?1u:3u));
+  release(a);
+}
+
 static uint64_t f64_bits(double d) {
   uint64_t u = 0;
   memcpy(&u, &d, 8);
@@ -2520,6 +2539,12 @@ int main(void) {
     equal_cancel_shape(w,AIR_ADD,AIR_CC_SGT,0,0,0);
     if(air_int_width(w)<64) equal_cancel_shape(w,AIR_ADD,AIR_CC_EQ,0,1,0);
   }
+  equal_cancel_unary(AIR_U64,AIR_BNOT,AIR_CC_EQ,1);
+  equal_cancel_unary(AIR_U64,AIR_BNOT,AIR_CC_NE,1);
+  equal_cancel_unary(AIR_U64,AIR_NEG,AIR_CC_EQ,1);
+  equal_cancel_unary(AIR_U64,AIR_NEG,AIR_CC_NE,1);
+  equal_cancel_unary(AIR_U64,AIR_BNOT,AIR_CC_ULT,0);
+  equal_cancel_unary(AIR_U64,AIR_NEG,AIR_CC_SLT,0);
   for (int i=0;i<9;i++) edge_facts(i);
   edge_outcome_oracle();
   interval_fold(1,0,0);

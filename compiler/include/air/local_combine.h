@@ -276,17 +276,23 @@ static inline unsigned air_local_extend(AirFunction *f, const AirBlock *b,
 static inline int air_local_equal_inputs(const AirFunction *f, const AirValue *v,
                                          unsigned *out_x, unsigned *out_y) {
   const AirValue *a=&f->v[v->a], *b=&f->v[v->b];
-  if (v->aux>AIR_CC_NE || a->op!=b->op ||
-      (a->op!=AIR_ADD && a->op!=AIR_SUB && a->op!=AIR_XOR)) return 0;
+  if (v->aux>AIR_CC_NE || a->op!=b->op) return 0;
   unsigned width=air_int_width(a->type);
   if (!width || air_int_width(b->type)!=width) return 0;
-  int commutes=a->op!=AIR_SUB;
   unsigned x,y;
-  if (a->a==b->a) { x=a->b; y=b->b; }
-  else if (a->b==b->b) { x=a->a; y=b->a; }
-  else if (commutes && a->a==b->b) { x=a->b; y=b->a; }
-  else if (commutes && a->b==b->a) { x=a->a; y=b->b; }
-  else return 0;
+  if (a->op==AIR_BNOT || a->op==AIR_NEG) {
+    /* Both wrappers are bijections modulo the width, so equality of the
+     * results is equality of the operands. Ordering is excluded above. */
+    x=a->a; y=b->a;
+    if (x==UINT32_MAX || y==UINT32_MAX) return 0;
+  } else if (a->op==AIR_ADD || a->op==AIR_SUB || a->op==AIR_XOR) {
+    int commutes=a->op!=AIR_SUB;
+    if (a->a==b->a) { x=a->b; y=b->b; }
+    else if (a->b==b->b) { x=a->a; y=b->a; }
+    else if (commutes && a->a==b->b) { x=a->b; y=b->a; }
+    else if (commutes && a->b==b->a) { x=a->a; y=b->b; }
+    else return 0;
+  } else return 0;
   if (air_int_width(f->v[x].type)!=width || air_int_width(f->v[y].type)!=width)
     return 0;
   *out_x=x; *out_y=y;
@@ -334,7 +340,8 @@ static inline int air_local_candidate(AirOp op, AirOp lhs, AirOp rhs) {
     [AIR_AND]=BITS|OPBIT(SHR)|OPBIT(BNOT)|OPBIT(XOR)|OPBIT(SELECT),
     [AIR_OR]=BITS|OPBIT(BNOT)|OPBIT(XOR)|OPBIT(SELECT),
     [AIR_XOR]=OPBIT(XOR)|ZERO_ONE,
-    [AIR_ICMP]=BITS|OPBIT(SUB)|OPBIT(ADD)|OPBIT(XOR)|OPBIT(IMM)|OPBIT(SELECT),
+    [AIR_ICMP]=BITS|OPBIT(SUB)|OPBIT(ADD)|OPBIT(XOR)|OPBIT(IMM)|OPBIT(SELECT)|
+               OPBIT(BNOT)|OPBIT(NEG),
     [AIR_UDIV]=OPBIT(SELECT)|OPBIT(IMM),
     [AIR_UMOD]=OPBIT(IMM), [AIR_SMOD]=OPBIT(IMM), [AIR_UMULHI]=OPBIT(IMM),
     [AIR_SHL]=OPBIT(SHL)|OPBIT(SHR)|OPBIT(AND), [AIR_SHR]=OPBIT(SHR), [AIR_SAR]=OPBIT(SAR)
