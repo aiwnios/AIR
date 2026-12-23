@@ -3,7 +3,10 @@
  * Caller-saved regs and machine frame objects do not enter the graph. */
 #pragma once
 
+#include <stddef.h>
+#ifdef AIR_X64_SORT_IMPLEMENT
 #include "sort.h"
+#endif
 
 typedef struct { unsigned id; uint64_t score; } X64VHOrder;
 static int x64vh_cmp(const void *pa, const void *pb) {
@@ -11,11 +14,17 @@ static int x64vh_cmp(const void *pa, const void *pb) {
   if (a->score != b->score) return a->score > b->score ? -1 : 1;
   return a->id < b->id ? -1 : a->id != b->id;
 }
-/* Score descending, id ascending: a total order (ids are unique). */
+/* Hot sort, instantiated once in src/x64_sysv.c. Score descending, id
+ * ascending is a total order (ids are unique). */
+#ifdef AIR_X64_SORT_IMPLEMENT
 static inline int x64vh_less(X64VHOrder a, X64VHOrder b) {
   return x64vh_cmp(&a, &b) < 0;
 }
-AIR_DEFINE_SORT(x64vh_sort, X64VHOrder, x64vh_less)
+AIR_DEFINE_SORT(x64vh_sort_impl, X64VHOrder, x64vh_less)
+void x64vh_sort(X64VHOrder *arr, size_t n) { x64vh_sort_impl(arr, n); }
+#else
+void x64vh_sort(X64VHOrder *arr, size_t n);
+#endif
 
 static void x64vh_join(uint64_t *dst, const uint64_t *src, unsigned w) {
   for (unsigned j = 0; j < w; ++j) dst[j] |= src[j];

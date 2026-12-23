@@ -29,7 +29,9 @@
 #include <string.h>
 
 #include "ir.h"
+#ifdef AIR_X64_SORT_IMPLEMENT
 #include "sort.h"
+#endif
 
 typedef struct {
   unsigned *order;      /* nb entries: physical block order (malloc'd). */
@@ -282,12 +284,18 @@ static inline int air_x64_icache_edge_cmp(const void *pa, const void *pb) {
   if (a->to != b->to) return a->to < b->to ? -1 : 1;
   return 0;
 }
-/* Same order as air_x64_icache_edge_cmp. Elements it calls equal are
- * identical in every field, so stability cannot change the result. */
+/* Hot sort, instantiated once in src/x64_sysv.c. Same order as
+ * air_x64_icache_edge_cmp; elements it calls equal are identical in every
+ * field, so stability cannot change the result. */
+#ifdef AIR_X64_SORT_IMPLEMENT
 static inline int x64i_edge_less(AirX64IcacheEdge a, AirX64IcacheEdge b) {
   return air_x64_icache_edge_cmp(&a, &b) < 0;
 }
-AIR_DEFINE_SORT(x64i_edge_sort, AirX64IcacheEdge, x64i_edge_less)
+AIR_DEFINE_SORT(x64i_edge_sort_impl, AirX64IcacheEdge, x64i_edge_less)
+void x64i_edge_sort(AirX64IcacheEdge *arr, size_t n) { x64i_edge_sort_impl(arr, n); }
+#else
+void x64i_edge_sort(AirX64IcacheEdge *arr, size_t n);
+#endif
 
 typedef struct {
   unsigned head;
@@ -301,11 +309,17 @@ static inline int air_x64_icache_chain_cmp(const void *pa, const void *pb) {
   if (a->weight > b->weight) return -1;
   return a->head < b->head ? -1 : (a->head > b->head);
 }
-/* Head is unique per chain, so this is a total order. */
+/* Hot sort, instantiated once in src/x64_sysv.c. Head is unique per chain,
+ * so this is a total order. */
+#ifdef AIR_X64_SORT_IMPLEMENT
 static inline int x64i_chain_less(AirX64IcacheChain a, AirX64IcacheChain b) {
   return air_x64_icache_chain_cmp(&a, &b) < 0;
 }
-AIR_DEFINE_SORT(x64i_chain_sort, AirX64IcacheChain, x64i_chain_less)
+AIR_DEFINE_SORT(x64i_chain_sort_impl, AirX64IcacheChain, x64i_chain_less)
+void x64i_chain_sort(AirX64IcacheChain *arr, size_t n) { x64i_chain_sort_impl(arr, n); }
+#else
+void x64i_chain_sort(AirX64IcacheChain *arr, size_t n);
+#endif
 
 /* Build the layout plan. max_align_log2 caps loop-header alignment
  * (4 = 16B, 5 = 32B, 6 = 64B; below 4 disables alignment). Returns 1 when a

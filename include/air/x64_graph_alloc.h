@@ -15,7 +15,9 @@
  */
 #pragma once
 #include "block_cfg.h"
+#ifdef AIR_X64_SORT_IMPLEMENT
 #include "sort.h"
+#endif
 
 enum { X64G_EDGE_BUDGET = 1048576, X64G_MOVE_CAP = 16, X64G_SPLIT_DISTANCE = 128 };
 
@@ -152,13 +154,20 @@ static inline int x64g_cmp_seg(const void *pa, const void *pb) {
   if (a->end != b->end) return a->end > b->end ? -1 : 1;
   return a->node < b->node ? -1 : a->node > b->node;
 }
-/* start ascending, end descending, node ascending: a total order. */
+/* Hot sort: the generated sorter is instantiated once, in src/x64_sysv.c
+ * (AIR_X64_SORT_IMPLEMENT), and the other TUs only see this declaration.
+ * start ascending, end descending, node ascending is a total order. */
+#ifdef AIR_X64_SORT_IMPLEMENT
 static inline int x64g_seg_less(X64GSeg a, X64GSeg b) {
   if (a.start != b.start) return a.start < b.start;
   if (a.end != b.end) return a.end > b.end;
   return a.node < b.node;
 }
-AIR_DEFINE_SORT(x64g_seg_sort, X64GSeg, x64g_seg_less)
+AIR_DEFINE_SORT(x64g_seg_sort_impl, X64GSeg, x64g_seg_less)
+void x64g_seg_sort(X64GSeg *arr, size_t n) { x64g_seg_sort_impl(arr, n); }
+#else
+void x64g_seg_sort(X64GSeg *arr, size_t n);
+#endif
 
 static unsigned x64g_lower_bound(const unsigned *v, unsigned n, unsigned key) {
   unsigned lo = 0, hi = n;
@@ -604,12 +613,18 @@ static inline int x64g_compare_spill(const void *pa, const void *pb) {
   if ((*a)->start != (*b)->start) return (*a)->start < (*b)->start ? -1 : 1;
   return (*a)->id < (*b)->id ? -1 : (*a)->id > (*b)->id;
 }
-/* start ascending, id ascending: a total order (node ids are unique). */
+/* Hot sort, instantiated once in src/x64_sysv.c. start ascending, id
+ * ascending is a total order (node ids are unique). */
+#ifdef AIR_X64_SORT_IMPLEMENT
 static inline int x64g_spill_less(X64GNode *a, X64GNode *b) {
   if (a->start != b->start) return a->start < b->start;
   return a->id < b->id;
 }
-AIR_DEFINE_SORT(x64g_spill_sort, X64GNode *, x64g_spill_less)
+AIR_DEFINE_SORT(x64g_spill_sort_impl, X64GNode *, x64g_spill_less)
+void x64g_spill_sort(X64GNode **arr, size_t n) { x64g_spill_sort_impl(arr, n); }
+#else
+void x64g_spill_sort(X64GNode **arr, size_t n);
+#endif
 
 static int x64g_run(X64GGraph *gr) {
   const AirFunction *f = gr->f;
