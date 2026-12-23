@@ -103,7 +103,7 @@ int main(int argc,char **argv) {
   int indirect_mem2reg=0;
   bool schedule_set=false;
   bool kernel_stack8=false,no_red_zone=false,prune_orphan_statics=false;
-  CirOptions cir_options={0};
+  CirOptions cir_options={.warn_frame_gt=UINT32_MAX}; /* UINT32_MAX: disabled */
 #if defined(AIR_ENABLE_REFLECTION)
   const char *reflect_output=NULL;
 #endif
@@ -314,9 +314,13 @@ int main(int argc,char **argv) {
       if(end==v||*end||n>4096||(n&&(n&(n-1))))fe_error((SrcLoc){0},"function alignment must be a power of two from 1 to 4096");
       cir_options.fn_align_log2=1;for(;n>1;n>>=1)cir_options.fn_align_log2++;
     }
+    else if(!strcmp(a,"-Wno-frame-larger-than"))
+      cir_options.warn_frame_gt=UINT32_MAX; /* disabled */
     else if(pref(a,"-Wframe-larger-than=")){
       char *end;const char *v=strchr(a,'=')+1;unsigned long n=strtoul(v,&end,10);
       if(end==v||*end||n>0xffffffffUL)fe_error((SrcLoc){0},"invalid stack-frame warning threshold");
+      /* Zero is a real threshold in GCC (warn for any non-empty frame);
+         only UINT32_MAX means disabled. */
       cir_options.warn_frame_gt=(unsigned)n;
     }
     else if(!strcmp(a,"-fcf-protection=none")) {

@@ -221,6 +221,24 @@ def test_empty_march_and_quiet_preprocess():
         assert "-march=haswell" in p.stderr, p.stderr
 
 
+def test_frame_larger_than_switches():
+    """-Wno-frame-larger-than disables it; =0 is a real threshold."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "big.c").write_text(
+            "int f(void){ volatile char a[256]; a[0]=1; a[255]=2;"
+            " return a[0]+a[255]; }\n")
+        base = ["-c", "big.c", "-o", "b.o"]
+        p = aircc(["-Wframe-larger-than=64", *base], d)
+        assert "local frame" in p.stderr, p.stderr
+        p = aircc(["-Wframe-larger-than=64", "-Wno-frame-larger-than", *base], d)
+        assert "local frame" not in p.stderr, p.stderr
+        p = aircc(["-Wno-frame-larger-than", "-Wframe-larger-than=64", *base], d)
+        assert "local frame" in p.stderr, p.stderr
+        p = aircc(["-Wframe-larger-than=0", *base], d)
+        assert "local frame" in p.stderr, p.stderr
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()

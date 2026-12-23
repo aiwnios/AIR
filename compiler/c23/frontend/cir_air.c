@@ -2486,7 +2486,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     /* Keep unwind-bearing functions as ordinary calls until the combined
        tail-edge and unwind transitions have an independent runtime oracle. */
     if(s.target==CIR_TARGET_X86_64&&options&&options->sibling_calls&&!options->async_unwind&&!s.src->ms_abi)c23_sibling_calls(&s);
-    if(options && options->warn_frame_gt && (unsigned)s.f.frame_size>options->warn_frame_gt)
+    if(options && options->warn_frame_gt!=UINT32_MAX &&
+       (unsigned)s.f.frame_size>options->warn_frame_gt)
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
     if(s.verbose_asm&&s.scoped_mem2reg)
