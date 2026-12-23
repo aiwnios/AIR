@@ -17,6 +17,11 @@
 #include <stdbool.h>
 #include "x64_icache_layout.h"
 
+/* AND with a byte/half/word mask is a zero extension. */
+#ifndef AIR_COMBINE_AND_ZEXT
+#define AIR_COMBINE_AND_ZEXT 1
+#endif
+
 /* Cost and availability hooks stay in this backend. The generated target
  * rules decide only the semantic form; these functions decide whether the
  * form is profitable and encodable for the actual registers. */
@@ -3632,6 +3637,18 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         int rhs_is_imm32 = f->v[op_rhs].op == AIR_IMM &&
                            (int64_t)f->v[op_rhs].imm >= INT32_MIN &&
                            (int64_t)f->v[op_rhs].imm <= INT32_MAX;
+#if AIR_COMBINE_AND_ZEXT
+        /* AND with a byte/half/word mask is a zero extension: MOVZX (or a
+         * 32-bit MOV) is shorter than the imm32 AND, and also covers the
+         * 0xffffffff mask that the signed imm32 check rejects. */
+        uint64_t and_mask = f->v[op_rhs].op == AIR_IMM ? f->v[op_rhs].imm : 0;
+        int zwidth = v->op != AIR_AND ? 0 : and_mask == 0xff ? 1
+                   : and_mask == 0xffff ? 2 : and_mask == 0xffffffffu ? 4 : 0;
+        if (zwidth) {
+          unsigned lhs = x64_read_gpr(s, f, a, L, op_lhs, dst);
+          x64_zext(s, dst, lhs, zwidth);
+        } else
+#endif
         if (rhs_is_imm32) {
           unsigned lhs = x64_read_gpr(s, f, a, L, op_lhs, dst);
           int32_t imm = (int32_t)(int64_t)f->v[op_rhs].imm;
