@@ -5,14 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void emit_text_fn(FILE *out, const char *air_src, const char *name) {
+static void emit_text_fn(FILE *out, const char *air_src, const char *name, int no_red_zone) {
   AirTextError err = {0};
   AirTextProgram *prog = air_text_parse(air_src, strlen(air_src), &err);
   if (!prog) {
     fprintf(stderr, "parse failed for %s: %s (line %u)\n", name, err.message, err.line);
     exit(1);
   }
-  AirLlvmOptions opts = {.fn_name = name, .is_internal = 0, .no_red_zone = 1};
+  AirLlvmOptions opts = {.fn_name = name, .is_internal = 0, .no_red_zone = no_red_zone};
   const char *why = air_emit_llvm_fn(out, air_text_function(prog), &opts, NULL);
   if (why) {
     fprintf(stderr, "air_emit_llvm_fn failed for %s: %s\n", name, why);
@@ -40,7 +40,7 @@ int main(void) {
       "    bra loop;\n"
       "done:\n"
       "    ret %sum;\n",
-      "air_sum_loop");
+      "air_sum_loop", 1);
 
   emit_text_fn(f,
       "fn fma_like f64 f64 %a f64 %b f64 %c\n"
@@ -49,7 +49,7 @@ int main(void) {
       "    mul.f64 %p, %a, %b;\n"
       "    add.f64 %r, %p, %c;\n"
       "    ret %r;\n",
-      "air_fma_like");
+      "air_fma_like", 0);
 
   long sz = ftell(f);
   assert(sz > 200);
@@ -59,8 +59,8 @@ int main(void) {
   assert(fread(ir, 1, (size_t)sz, f) == (size_t)sz);
   fclose(f);
 
-  assert(strstr(ir, "define dso_local i64 @air_sum_loop(i64 %p0) \"frame-pointer\"=\"all\" \"no-red-zone\"") != NULL);
-  assert(strstr(ir, "define dso_local double @air_fma_like(double %p0, double %p1, double %p2) \"frame-pointer\"=\"all\" \"no-red-zone\"") != NULL);
+  assert(strstr(ir, "define dso_local i64 @air_sum_loop(i64 %p0) \"frame-pointer\"=\"all\" noredzone {") != NULL);
+  assert(strstr(ir, "define dso_local double @air_fma_like(double %p0, double %p1, double %p2) \"frame-pointer\"=\"all\" {") != NULL);
   assert(strstr(ir, "fmul double") != NULL);
   assert(strstr(ir, "fadd double") != NULL);
 

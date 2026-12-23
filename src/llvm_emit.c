@@ -147,7 +147,7 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
     lb_printf(&buf, "%s%s %%p%u", i ? ", " : "", is_f64 ? "double" : "i64", i);
   }
   lb_printf(&buf, ") \"frame-pointer\"=\"all\"%s%s {\nentry:\n",
-            opts->no_red_zone ? " \"no-red-zone\"" : "",
+            opts->no_red_zone ? " noredzone" : "",
             opts->tls_aarch64_x28 ? " \"target-features\"=\"+reserve-x28\"" : "");
 
   /* Logical frame alloca: covers [-frame_size .. +neg_span + 16 + extra_frame]. */
