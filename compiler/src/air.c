@@ -23,8 +23,11 @@ int air_abi_resolve_for_function(const AirFunction *f, AirAbiProfile *out) {
   return 0;
 }
 
+/* input_verified: the caller produced f with a transform that already ran
+   air_valid on its output, so the entry re-validation is redundant. */
 static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
-                        AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize) {
+                        AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize,
+                        int input_verified) {
   if (!compile_inputs_valid(f,out,relocs != NULL)) return air_compile_fail(error,"invalid compile inputs",0);
   if ((f->param_stack||f->sysv_ret_abi) && target!=AIR_TARGET_X64_SYSV)
     return air_compile_fail(error,"stack-by-value parameters or special return ABI requires x86-64 SysV",0);
@@ -36,7 +39,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].sysv_ret_abi)
       return air_compile_fail(error,"special call return ABI requires x86-64 SysV",0);
   }
-  if (!f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
+  if (!input_verified && !f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
   for (unsigned i=0;i<f->nv;++i)
     if (f->v[i].op==AIR_FMA &&
         target!=AIR_TARGET_AARCH64 && target!=AIR_TARGET_RV64 &&
@@ -88,7 +91,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
                                       : air_unroll_caps_default();
     AirUnrollStats stats;
     if (air_unroll_loop(f, &unrolled, &caps, &stats)) {
-      int ok = compile_impl(target, &unrolled, out, relocs, error, legalize, 0);
+      int ok = compile_impl(target, &unrolled, out, relocs, error, legalize, 0, 1);
       free(unrolled.v);
       free(unrolled.block);
       if (ok) {
@@ -104,7 +107,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
      ) {
     AirFunction widened;
     if (air_vectorize_frame_copy_policy(f,&widened,1)) {
-      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0);
+      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1);
       free(widened.v);
       free(widened.block);
       if (ok) return 1;
@@ -115,7 +118,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (vectorize && f->loop_vectorize && !f->x64_no_sse) {
     AirFunction widened;
     if (air_vectorize_counted_loop(f,&widened,target)) {
-      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0);
+      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1);
       free(widened.v);
       free(widened.block);
       if (ok) {
@@ -129,7 +132,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;
     if (air_vectorize_frame_copy(f,&widened)) {
-      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0);
+      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1);
       free(widened.v);
       free(widened.block);
       if (ok) {
@@ -142,7 +145,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (legalize && air_needs_integer_lowering(f)) {
     AirFunction legalized;
     if (air_lower_integer_copy(target,f,&legalized)) {
-      int ok=compile_impl(target,&legalized,out,relocs,error,0,0);
+      int ok=compile_impl(target,&legalized,out,relocs,error,0,0,1);
       /* The machine bytes use this finalized frame layout, not the copy's
          initial input state. Native frame-backed asm relocations still
          reference the original function after the temporary copy is freed. */
@@ -212,7 +215,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
 
 static int compile(AirTarget target, AirFunction *f, AirMachineCode *out,
                    AirRelocs *relocs, AirCompileError *error) {
-  return compile_impl(target,f,out,relocs,error,1,1);
+  return compile_impl(target,f,out,relocs,error,1,1,0);
 }
 
 int air_compile(AirTarget target, AirFunction *f, AirMachineCode *out) {
