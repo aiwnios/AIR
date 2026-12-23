@@ -25,6 +25,11 @@ int air_abi_resolve_for_function(const AirFunction *f, AirAbiProfile *out) {
 
 /* input_verified: the caller produced f with a transform that already ran
    air_valid on its output, so the entry re-validation is redundant. */
+static int air_target_no_sse(const AirFunction *f, AirTarget target) {
+  return f->x64_no_sse &&
+         (target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64);
+}
+
 static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error, int legalize, int vectorize,
                         int input_verified) {
@@ -115,7 +120,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
   }
 #endif
-  if (vectorize && f->loop_vectorize && !f->x64_no_sse) {
+  if (vectorize && f->loop_vectorize && !air_target_no_sse(f, target)) {
     AirFunction widened;
     if (air_vectorize_counted_loop(f,&widened,target)) {
       int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1);
@@ -128,7 +133,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       if (error) *error=(AirCompileError){0}; /* Optional opt-in transform. */
     }
   }
-  if (vectorize && f->is_aot && f->use_cfg_analysis && !f->x64_no_sse &&
+  if (vectorize && f->is_aot && f->use_cfg_analysis && !air_target_no_sse(f, target) &&
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;
     if (air_vectorize_frame_copy(f,&widened)) {

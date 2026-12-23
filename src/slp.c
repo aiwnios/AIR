@@ -333,7 +333,9 @@ unsigned air_slp_pack_frame(AirTarget target, AirFunction *f, unsigned cert) {
        target != AIR_TARGET_AARCH64) ||
       !f->v || !f->block || f->argc > 128 || f->nswitches || f->nswitch_cases ||
       !f->nv || f->nv > MAX_VALUES || !f->nb || f->nb > MAX_BLOCKS ||
-      f->frame_size < 16 || f->x64_no_sse || f->x64_gnu_setjmp ||
+      f->frame_size < 16 ||
+      ((target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64) &&
+       f->x64_no_sse) || f->x64_gnu_setjmp ||
       f->has_setjmp || f->npins || f->ncalls || f->nasms || f->bc_fail_fn ||
       f->is_vararg || f->x64_debug || f->x64_cfi ||
       f->cir_hazard_certs || !air_valid(f))
