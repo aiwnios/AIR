@@ -2943,27 +2943,41 @@ static unsigned *x64_pgo_block_order(const AirFunction *f) {
 /* ---- I-cache-aware layout helpers (AIR_X64_OPT_ICACHE_LAYOUT) ---- */
 
 /* Cap for hot loop-header alignment: 64B (one cache line) by default,
- * overridable to reproduce the alignment-sensitivity measurements. Read only
- * when the opt-in flag is set, so the default pipeline never consults it. */
-static unsigned x64_icache_align_log2(void) {
+ * overridable to reproduce the alignment-sensitivity measurements. The
+ * environment is read once per process into globals (not per call);
+ * x64_icache_env_reset() makes tests re-read it. Read only when the
+ * opt-in flag is set, so the default pipeline never consults it. */
+static unsigned x64_icache_align_env, x64_icache_pad_env;
+static int x64_icache_env_ready;
+static void x64_icache_env_read(void) {
+  if (x64_icache_env_ready) return;
+  x64_icache_env_ready = 1;
+  unsigned align = 6;
   const char *v = getenv("AIR_X64_ICACHE_ALIGN");
-  if (!v || !*v) return 6;
-  unsigned long n = strtoul(v, NULL, 10);
-  if (n < 16) return 0;
-  unsigned log2 = 0;
-  while (log2 < 6 && (1ul << log2) < n) log2++;
-  return log2 > 6 ? 6 : log2;
+  if (v && *v) {
+    unsigned long n = strtoul(v, NULL, 10);
+    if (n < 16) align = 0;
+    else {
+      unsigned log2 = 0;
+      while (log2 < 6 && (1ul << log2) < n) log2++;
+      align = log2 > 6 ? 6 : log2;
+    }
+  }
+  x64_icache_align_env = align;
+  unsigned pad = 0;
+  v = getenv("AIR_X64_ICACHE_PAD");
+  if (v && *v) {
+    unsigned long n = strtoul(v, NULL, 10);
+    pad = n > 64 ? 64 : (unsigned)n;
+  }
+  x64_icache_pad_env = pad;
 }
-
+static inline void x64_icache_env_reset(void) { x64_icache_env_ready = 0; }
+static unsigned x64_icache_align_log2(void) { x64_icache_env_read(); return x64_icache_align_env; }
 /* Experimental phase perturbation: extra dead NOPs before each aligned
  * header. Zero unless explicitly requested; used to check that a measured
  * effect survives placement shifts. */
-static unsigned x64_icache_pad_bias(void) {
-  const char *v = getenv("AIR_X64_ICACHE_PAD");
-  if (!v || !*v) return 0;
-  unsigned long n = strtoul(v, NULL, 10);
-  return n > 64 ? 64 : (unsigned)n;
-}
+static unsigned x64_icache_pad_bias(void) { x64_icache_env_read(); return x64_icache_pad_env; }
 
 /* Intel-recommended multi-byte NOPs. Padding must decode cheaply even when a
  * cold predecessor makes it reachable. */

@@ -230,26 +230,37 @@ static void check_code(void) {
  * pass; check their parsing, clamping and defaults directly. */
 static void check_env_overrides(void) {
   assert(!unsetenv("AIR_X64_ICACHE_ALIGN"));
+  x64_icache_env_reset();
   assert(x64_icache_align_log2() == 6); /* v2 default: 64-byte lines */
   assert(!setenv("AIR_X64_ICACHE_ALIGN", "8", 1));
+  x64_icache_env_reset();
   assert(x64_icache_align_log2() == 0); /* below the 16-byte floor */
   assert(!setenv("AIR_X64_ICACHE_ALIGN", "16", 1));
+  x64_icache_env_reset();
   assert(x64_icache_align_log2() == 4);
   assert(!setenv("AIR_X64_ICACHE_ALIGN", "32", 1));
+  x64_icache_env_reset();
   assert(x64_icache_align_log2() == 5);
   assert(!setenv("AIR_X64_ICACHE_ALIGN", "64", 1));
+  x64_icache_env_reset();
   assert(x64_icache_align_log2() == 6);
   assert(!setenv("AIR_X64_ICACHE_ALIGN", "4096", 1));
+  x64_icache_env_reset();
   assert(x64_icache_align_log2() == 6); /* capped at 64 bytes */
   assert(!unsetenv("AIR_X64_ICACHE_ALIGN"));
+  x64_icache_env_reset();
 
   assert(!unsetenv("AIR_X64_ICACHE_PAD"));
+  x64_icache_env_reset();
   assert(x64_icache_pad_bias() == 0);
   assert(!setenv("AIR_X64_ICACHE_PAD", "5", 1));
+  x64_icache_env_reset();
   assert(x64_icache_pad_bias() == 5);
   assert(!setenv("AIR_X64_ICACHE_PAD", "999", 1));
+  x64_icache_env_reset();
   assert(x64_icache_pad_bias() == 64); /* capped */
   assert(!unsetenv("AIR_X64_ICACHE_PAD"));
+  x64_icache_env_reset();
 }
 
 int main(void) {
