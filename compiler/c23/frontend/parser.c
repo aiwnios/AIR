@@ -1476,7 +1476,10 @@ static FeAsmArg *asm_args(Parser *p,Strs *names,bool output,SrcLoc statement_loc
       fe_strpush(names,name.text); arg->name=name.text;
     }
     arg->constraint=asm_string(p);
-    if (!arg->constraint[0] || output != (arg->constraint[0]=='=' || arg->constraint[0]=='+'))
+    const char *con=arg->constraint;
+    bool output_spelling=con[0]=='='||con[0]=='+'||
+      (con[0]=='&'&&(con[1]=='='||con[1]=='+'));
+    if (!con[0] || output != output_spelling)
       fe_error(t.loc,"invalid %s asm constraint '%s'",output?"output":"input",arg->constraint);
     p_expect(p,"(");arg->expr=p_expr(p);p_expect(p,")");
     if(arg->expr->type->kind==TY_POSIT||fe_posit_signature(arg->expr->type))

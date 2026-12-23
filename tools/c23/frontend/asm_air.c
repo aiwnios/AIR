@@ -1126,7 +1126,7 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
   }
   for(unsigned i=0;i<n;i++) {
     const AirCAsmOperand *o=ops+i;AirCAsmBinding *b=&plan.operands[i];b->pin=-1;real[i]=-1;
-    const char *c=o->constraint;bool plus=*c=='+';
+    const char *c=o->constraint;bool plus=false;
     if(fe_asm_flag_constraint(c)){
       b->setcc=flag_mnemonic(loc,c+4,false);
       if(!o->output||!o->addressable||!o->integer_type||!o->bits||o->bits>64||!o->frame_symbol)
@@ -1161,8 +1161,12 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
       continue;
     }
 
-    if(o->output) {if(*c!='+' && *c!='=')fe_error(loc,"invalid asm output constraint");c++;}
-    if(*c=='&')c++;
+    if(o->output) {
+      if(*c=='&')c++; /* GCC accepts &= as well as =& */
+      if(*c!='+' && *c!='=')fe_error(loc,"invalid asm output constraint");
+      plus=*c=='+';c++;
+      if(*c=='&')c++;
+    }
     if(isdigit((unsigned char)*c)||*c=='['){
       unsigned other=operand_index(loc,&c,ops,n);
       if(*c || o->output || other>=i || !ops[other].output || plan.operands[other].loc!=ASM_REGISTER)

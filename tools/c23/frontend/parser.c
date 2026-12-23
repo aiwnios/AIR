@@ -910,7 +910,7 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
             fe_error(param->loc,"variably modified nested function parameters are not supported");
         fe_attr_validate(p,attrs,ATTR_FUNCTION);
         if(attrs&&(attrs->alias||attrs->weak||attrs->used||attrs->retain||attrs->section||
-                   attrs->visibility||attrs->always_inline))
+                   attrs->visibility||attrs->always_inline||attrs->ctor_priority||attrs->dtor_priority))
           fe_error(loc,"linkage or always-inline attributes on a nested function are not supported");
         Var *v=variable(V_FUNCTION,name,t,loc);
         v->internal=true;v->lexical_owner=p->function;v->x64_isa=p->function->x64_isa;
@@ -957,6 +957,11 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
       if(attrs&&attrs->nodiscard&&t->base->kind==TY_VOID&&(!p->options||!p->options->no_attributes))
         fe_warn(attrs->nodiscard_at,"'nodiscard' attribute applied to '%s' with void return type [-Wattributes]",name);
       if(attrs&&attrs->alias&&!file)fe_error(attrs->loc,"alias declarations require file scope");
+      if(attrs&&(attrs->ctor_priority||attrs->dtor_priority)){
+        if(!file)fe_error(attrs->loc,"constructor and destructor attributes require file scope");
+        if(t->base->kind!=TY_VOID||t->params||t->vararg)
+          fe_error(attrs->loc,"constructor and destructor require a void function with no arguments");
+      }
       Var *v=global(p,V_FUNCTION,name,t,loc,sc); set_asm_name(v,asm_name,loc);
       v->inline_hint|=!!(sc&SC_INLINE);
       v->x64_isa|=x64_isa;
@@ -1468,7 +1473,10 @@ static FeAsmArg *asm_args(Parser *p,Strs *names,bool output,SrcLoc statement_loc
       fe_strpush(names,name.text); arg->name=name.text;
     }
     arg->constraint=asm_string(p);
-    if (!arg->constraint[0] || output != (arg->constraint[0]=='=' || arg->constraint[0]=='+'))
+    const char *con=arg->constraint;
+    bool output_spelling=con[0]=='='||con[0]=='+'||
+      (con[0]=='&'&&(con[1]=='='||con[1]=='+'));
+    if (!con[0] || output != output_spelling)
       fe_error(t.loc,"invalid %s asm constraint '%s'",output?"output":"input",arg->constraint);
     p_expect(p,"(");arg->expr=p_expr(p);p_expect(p,")");
     if(arg->expr->type->kind==TY_POSIT||fe_posit_signature(arg->expr->type))
@@ -1848,6 +1856,8 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
       fe_error(v->loc,"referenced posit function must be defined in this translation unit");
     if(v->kind==V_FUNCTION&&v->body&&!v->internal&&v->inline_definition){
       v->inline_only=v->inline_def_gnu?v->inline_def_extern:!v->inline_file_external;
+      if(v->inline_only&&v->attrs&&(v->attrs->ctor_priority||v->attrs->dtor_priority))
+        fe_error(v->loc,"constructor or destructor definition must emit an out-of-line body");
       if(v->inline_only){v->defined=false;v->external=true;}
     }
     if (v->kind!=V_OBJECT || !v->defined || !v->type->incomplete || has_alias(v)) continue;
