@@ -4,12 +4,13 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 #ifdef AIR_X64_SORT_IMPLEMENT
 #include "sort.h"
 #endif
 
 typedef struct { unsigned id; uint64_t score; } X64VHOrder;
-static int x64vh_cmp(const void *pa, const void *pb) {
+static inline int x64vh_cmp(const void *pa, const void *pb) {
   const X64VHOrder *a = pa, *b = pb;
   if (a->score != b->score) return a->score > b->score ? -1 : 1;
   return a->id < b->id ? -1 : a->id != b->id;
