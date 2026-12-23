@@ -288,6 +288,14 @@ static void xmm_move(Text *t,const AirCAsmOperand *o,int pin,unsigned xmm,bool s
   }else fe_error(t->loc,"unsupported scalar XMM asm operand width");
 }
 static void render_operand(Text *t,const AirCAsmOperand *o,const AirCAsmBinding *b,int r,char mod,const char *tail) {
+  if(mod=='z'){
+    /* GCC's %z prints only the opcode suffix for the operand's mode. */
+    if(b->loc==ASM_IMMEDIATE||b->loc==ASM_SYMBOL||b->loc==ASM_FLAG||b->loc==ASM_XMM_VECTOR)
+      fe_error(t->loc,"asm '%%z' modifier requires an integer register or memory operand");
+    char suffix=o->bits==8?'b':o->bits==16?'w':o->bits==32?'l':o->bits==64?'q':0;
+    if(!suffix)fe_error(t->loc,"asm '%%z' modifier requires an 8/16/32/64-bit operand");
+    append(t,&suffix,1);return;
+  }
   if(o->stack_pointer && mod && mod!='q')fe_error(t->loc,"reserved stack register requires a 64-bit asm operand");
   if(b->loc==ASM_FLAG)fe_error(t->loc,"invalid use of asm flag output");
   if(b->loc==ASM_SYMBOL){
