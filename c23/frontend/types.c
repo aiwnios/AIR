@@ -38,9 +38,11 @@ Type *fe_wchar(const FeOptions *o) {
 }
 
 static unsigned fe_pointer_bits = 64;
+static FeTarget fe_current_target = FE_TARGET_X86_64;
 
 void fe_set_pointer_width(unsigned bits) { fe_pointer_bits = bits == 32 ? 32 : 64; }
 unsigned fe_pointer_width(void) { return fe_pointer_bits; }
+void fe_set_target(FeTarget target) { fe_current_target = target; }
 
 Type *fe_basic(TypeKind k,unsigned bits) {
   switch(k) {
@@ -69,13 +71,35 @@ Type *fe_complex(Type *component) {
 }
 Type *fe_ptr(Type *base) { Type *t=fe_basic(TY_PTR,fe_pointer_bits); t->base=base; return t; }
 Type *fe_builtin_va_list(void) {
+  static Type *lists[FE_TARGET_WASM64 + 1];
+  FeTarget target = fe_current_target;
+  if (target > FE_TARGET_WASM64) target = FE_TARGET_X86_64;
+  if (lists[target]) return lists[target];
+  Type *ptr = fe_ptr(fe_basic(TY_VOID, 0));
+  if (target == FE_TARGET_AARCH64) {
+    /* AAPCS64 __va_list: stack, gr_top, vr_top, gr_offs, vr_offs. */
+    Type *rec = type_new(TY_STRUCT, 32, 8);
+    rec->tag_identity = rec; rec->tag_name = "__va_list";
+    Type *i32 = fe_integer(32, true, 3);
+    const char *const names[] = {"__stack", "__gr_top", "__vr_top",
+                                 "__gr_offs", "__vr_offs"};
+    Field **next = &rec->fields;
+    for (unsigned j = 0; j < 5; j++) {
+      Field *f = fe_alloc(sizeof *f);
+      *f = (Field){.name = names[j], .type = j < 3 ? ptr : i32,
+                   .offset = j < 3 ? j * 8u : 24u + (j - 3u) * 4u};
+      *next = f; next = &f->next;
+    }
+    return lists[target] = rec;
+  }
+  if (target == FE_TARGET_RV64)
+    /* LP64D va_list is a pointer to the next argument slot. */
+    return lists[target] = ptr;
   /* SysV AMD64 psABI, as an array (not pointer or bare record). The array
      reliably adjusts to a cursor pointer at a function parameter. */
-  static Type *list;
-  if(list)return list;
   Type *cursor=type_new(TY_STRUCT,24,8);
   cursor->tag_identity=cursor;cursor->tag_name="__va_list_tag";
-  Type *u32=fe_integer(32,true,3),*ptr=fe_ptr(fe_basic(TY_VOID,0));
+  Type *u32=fe_integer(32,true,3);
   const char *const names[]={"gp_offset","fp_offset","overflow_arg_area","reg_save_area"};
   Field **next=&cursor->fields;
   for(unsigned j=0;j<4;j++){
@@ -83,8 +107,8 @@ Type *fe_builtin_va_list(void) {
     *f=(Field){.name=names[j],.type=j<2?u32:ptr,.offset=j<2?j*4:8+(j-2)*8};
     *next=f;next=&f->next;
   }
-  list=type_new(TY_ARRAY,24,8);list->base=cursor;list->count=1;
-  return list;
+  lists[target]=type_new(TY_ARRAY,24,8);lists[target]->base=cursor;lists[target]->count=1;
+  return lists[target];
 }
 bool fe_is_integer(Type *t) {
   return t && (t->kind==TY_INT || t->kind==TY_BOOL || t->kind==TY_ENUM);

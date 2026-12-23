@@ -423,6 +423,7 @@ Expr *p_size_expr(Type *t, SrcLoc at);
 Type *fe_ptr(Type *base);
 /* Data-model width used by pointer types and pointer-sized builtins. */
 void fe_set_pointer_width(unsigned bits);
+void fe_set_target(FeTarget target);
 unsigned fe_pointer_width(void);
 Type *fe_function_effects(Type *type,unsigned effects);
 Type *fe_constexpr_object_type(Type *t);

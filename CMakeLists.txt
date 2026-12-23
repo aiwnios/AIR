@@ -368,6 +368,14 @@ if(AIR_BUILD_TESTS)
         --aircc "$<TARGET_FILE:aircc>")
       set_tests_properties(air_c23_cross_aarch64 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/va-risc/check.py")
+      foreach(va_target aarch64 riscv64)
+        add_test(NAME air_c23_va_${va_target} COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/va-risc/check.py"
+          --aircc "$<TARGET_FILE:aircc>" --target ${va_target})
+        set_tests_properties(air_c23_va_${va_target} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      endforeach()
+    endif()
     add_test(NAME air_c23_target_guard COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/targets/check_targets.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_target_guard PROPERTIES TIMEOUT 120)

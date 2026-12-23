@@ -719,6 +719,7 @@ int main(int argc,char **argv) {
      ILP32, every other target is LP64. */
   o.pointer_bits = o.target == FE_TARGET_WASM32 ? 32 : 64;
   fe_set_pointer_width(o.pointer_bits);
+  fe_set_target(o.target);
   if (o.target != FE_TARGET_X86_64) {
     const char *tname =
       o.target == FE_TARGET_RV64 ? "RV64" :
