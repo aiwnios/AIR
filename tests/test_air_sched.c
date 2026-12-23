@@ -2019,6 +2019,23 @@ static void test_native_sched_policy(void) {
   }
 }
 
+/* The per-opcode x64 model shares its execution class with the scalar class
+ * model, and opcodes it does not list fall back to that class. */
+static void test_opcode_cost_model(void) {
+  AirSchedTarget t = air_sched_target_default(AIR_TARGET_X64_SYSV);
+  assert(t.op_costs);
+  /* AIR_X64_V256_CMP lowers through YMM loads/stores: memory class. */
+  assert(t.op_costs[AIR_X64_V256_CMP].unit == 2 /* UNIT_MEM */);
+  /* A listed integer op reports the table's class. */
+  assert(air_sched_op_unit(&t, AIR_ADD, 2) == t.op_costs[AIR_ADD].unit);
+  /* An unlisted opcode keeps the scalar class instead of the zero row. */
+  assert(air_sched_op_unit(&t, AIR_NOP, 2) == 2);
+  /* Non-x64 targets carry no table. */
+  AirSchedTarget e = air_sched_target_default(AIR_TARGET_E2K);
+  assert(!e.op_costs);
+  assert(air_sched_op_unit(&e, AIR_ADD, 1) == 1);
+}
+
 int main(void) {
   test_native_sched_policy();
   test_csr_wide_frontier();
@@ -2049,6 +2066,7 @@ int main(void) {
   test_aux_guard_and_cyclic_acyclic_extraction();
   test_egraph_semantic_noop_check();
   test_arg_pin_and_i32_width_guard();
+  test_opcode_cost_model();
   puts("test_air_sched: ALL PASSED");
   return 0;
 }
