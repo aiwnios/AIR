@@ -2168,6 +2168,12 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
         b->exit = r->imm && b->target != k + 1 ? AIR_JMP : AIR_NEXT;
         if (b->exit == AIR_NEXT) b->target = 0;
         b->result = 0;
+      } else if (b->exit == AIR_JMPI && r->op == AIR_LADDR) {
+        /* The only address a computed jump can name here is a block label,
+         * so the edge is direct. Other JMPI forms stay opaque. */
+        b->target = (unsigned)r->aux;
+        b->exit = AIR_JMP;
+        b->result = 0;
       }
     }
 

@@ -112,12 +112,13 @@ static void barrier(AirOp op) {
   assert(b[0].result == 3 && a.last[3]);
   release(a);
 }
-static void keep_indirect_target(void) {
+static void lower_indirect_target(void) {
+  /* JMPI (LADDR 2) is the direct edge to block 2; the label value stays. */
   AirValue v[] = {{.op=AIR_LADDR,.type=AIR_I64,.aux=2}, IMM(7), IMM(12)};
   AirBlock b[] = {BLOCK(0,1,AIR_JMPI,0,0),
                   BLOCK(1,2,AIR_RET,1,0), BLOCK(2,3,AIR_RET,2,0)};
   AirAllocation a = run(v, ARRAY_SIZE(v), b, ARRAY_SIZE(b), NULL, NULL);
-  assert(b[0].exit == AIR_JMPI && a.last[0] && v[0].aux == 2);
+  assert(b[0].exit == AIR_JMP && b[0].target == 2 && v[0].aux == 2);
   release(a);
 }
 
@@ -2854,7 +2855,7 @@ int main(void) {
   local_and_successor();
   false_and_fallthrough();
   barrier(AIR_CALL); barrier(AIR_RAW_ASM);
-  keep_indirect_target();
+  lower_indirect_target();
   empty_block_forwarding();
   empty_cycle_bounded();
   jnz_same_target_collapses();
