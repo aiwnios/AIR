@@ -22,6 +22,9 @@
 #if defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
 #include <sys/mman.h>
 #endif
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 
 #define CHECK(cond)                                                            \
   do {                                                                         \
@@ -1423,6 +1426,53 @@ static void test_threads_jit(void) {
   assert(mt.frees == 1);
 }
 
+#if defined(__linux__)
+/* Two threads attaching to one address space adopt jit_free/jit_ctx at the
+ * same time. The pair is shared state and must be published as a unit: a
+ * mixed pair would later free JIT handles through the wrong allocator.
+ * TSan flags the unsynchronized stores in the unfixed code. */
+static AirVmShared *attach_race_shared;
+static pthread_barrier_t attach_race_barrier;
+
+static void attach_race_free_a(void *ctx, void *handle) { (void)ctx; (void)handle; }
+static void attach_race_free_b(void *ctx, void *handle) { (void)ctx; (void)handle; }
+
+static void *attach_race_worker(void *arg) {
+  uintptr_t which = (uintptr_t)arg;
+  AirVmConfig cfg = {0};
+  cfg.jit_free = which ? attach_race_free_b : attach_race_free_a;
+  cfg.jit_ctx = (void *)(uintptr_t)(which ? 0xb : 0xa);
+  pthread_barrier_wait(&attach_race_barrier);
+  AirInterpretStatus err = AIR_INTERPRET_INVALID;
+  return air_vm_create_thread(attach_race_shared, &cfg, &err);
+}
+
+static void test_attach_jit_free_race(void) {
+  for (int round = 0; round < 32; ++round) {
+    AirInterpretStatus err = AIR_INTERPRET_INVALID;
+    attach_race_shared = air_vm_shared_create(NULL, &err);
+    assert(attach_race_shared && err == AIR_INTERPRET_OK);
+    assert(pthread_barrier_init(&attach_race_barrier, NULL, 2) == 0);
+    pthread_t th[2];
+    assert(pthread_create(&th[0], NULL, attach_race_worker, (void *)(uintptr_t)0) == 0);
+    assert(pthread_create(&th[1], NULL, attach_race_worker, (void *)(uintptr_t)1) == 0);
+    AirBcVm *vms[2] = {0};
+    assert(pthread_join(th[0], (void **)&vms[0]) == 0);
+    assert(pthread_join(th[1], (void **)&vms[1]) == 0);
+    assert(vms[0] && vms[1]);
+    int pair_a = attach_race_shared->jit_free == attach_race_free_a &&
+                 attach_race_shared->jit_ctx == (void *)(uintptr_t)0xa;
+    int pair_b = attach_race_shared->jit_free == attach_race_free_b &&
+                 attach_race_shared->jit_ctx == (void *)(uintptr_t)0xb;
+    assert(pair_a || pair_b);
+    air_vm_free(vms[0]);
+    air_vm_free(vms[1]);
+    air_vm_shared_release(attach_race_shared);
+    assert(pthread_barrier_destroy(&attach_race_barrier) == 0);
+  }
+}
+#endif
+
 static void test_sync_prune(void) {
   AirVmConfig cfg = {.mode = AIR_VM_MODE_INTERPRET};
   AirInterpretStatus err = AIR_INTERPRET_INVALID;
@@ -2633,6 +2683,9 @@ int main(int argc, char **argv) {
   test_pins();
   test_threads();
   test_threads_jit();
+#if defined(__linux__)
+  test_attach_jit_free_race();
+#endif
   test_sync_prune();
   test_thread_stress();
   test_sret_callees();

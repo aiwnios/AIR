@@ -1005,11 +1005,16 @@ AirBcVm *air_vm_create_thread(AirVmShared *shared, const AirVmConfig *config,
   vm->jit_compile = config ? config->jit_compile : NULL;
   vm->jit_free = config ? config->jit_free : NULL;
   vm->jit_ctx = config ? config->jit_ctx : NULL;
-  /* The address space owns published code; adopt the first releaser given. */
+  /* The address space owns published code; adopt the first releaser given.
+   * The pair is shared mutable state: publish it under jit_lock so two
+   * attaching threads cannot interleave one thread's jit_free with another
+   * thread's jit_ctx. */
+  vm_lock((AirVmLock *)shared->jit_lock);
   if (!shared->jit_free && vm->jit_free) {
     shared->jit_free = vm->jit_free;
     shared->jit_ctx = vm->jit_ctx;
   }
+  vm_unlock((AirVmLock *)shared->jit_lock);
   vm_refresh_shared(vm);
 
   unsigned slot = VM_ATOMIC_ADD(&shared->nthreads, 1u);
