@@ -232,27 +232,6 @@ rule xor_double_complement
   rewrite expr| xor_operands(width, lhs, rhs)
 end
 
-# x ^ -1 -> ~x: one complement spelling for the e-graph and the local pass.
-rule xor_all_bits_to_not
-  match expr| xor_all_bits(width:int_type, operand:value, mask:immediate)
-  require rhs_is_all_bits(width, operand, mask)
-  rewrite expr| bit_not_lhs(width, operand)
-end
-
-# x & ((1 << 8n) - 1) -> zext(x, n): a low-byte mask is a zero extension.
-rule and_low_mask_to_zext
-  match expr| and_low_mask(width:int_type, operand:value, mask:immediate)
-  require low_byte_extension(width, mask) as bytes
-  rewrite expr| zext_once(width, operand, bytes)
-end
-
-# A signed ordered compare of two known-nonnegative words is the unsigned one.
-rule signed_compare_nonnegative
-  match expr| signed_compare(width:int_type, comparison:predicate, lhs:value, rhs:value)
-  require nonnegative_compare_predicate(width, comparison, lhs, rhs) as adjusted
-  rewrite expr| compare_values(width, adjusted, lhs, rhs)
-end
-
 # Integer equality only. The local adapter owns the one-use XOR proof.
 rule adjust_xor_literal_equality
   match expr| xor_literal_compare(width:int_type, comparison:predicate, operand:value, key:immediate, literal:immediate)
