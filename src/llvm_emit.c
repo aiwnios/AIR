@@ -140,7 +140,7 @@ const char *air_emit_llvm_fn(FILE *out, const AirFunction *f,
 
   /* Function header */
   lb_printf(&buf, "define %s%s @%s(",
-            opts->is_internal ? "internal " : "",
+            opts->is_internal ? "internal " : "dso_local ",
             f->ret_f64 ? "double" : "i64",
             opts->fn_name);
   for (unsigned i = 0; i < f->argc; ++i) {
