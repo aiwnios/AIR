@@ -230,8 +230,22 @@ static unsigned debug_location(Fn *s){
   s->debug_locs[s->ndebug_locs++]=s->at;
   return s->ndebug_locs;
 }
+/* Wasm objects reserve high immediate bit patterns for table relocations.
+   Keep the serialized Wasm and AIRBC producers on their existing forms. */
+static bool native_numeric_literals(const Fn *s){
+  return s->target==CIR_TARGET_X86_64||s->target==CIR_TARGET_AARCH64||
+         s->target==CIR_TARGET_RV64||s->target==CIR_TARGET_S390X;
+}
 static unsigned put(Fn *s,AirOp op,AirType type,unsigned a,unsigned b,int aux,uint64_t imm) {
   AirFunction *f=&s->f;
+  /* Preserve the conversion's result carrier and source location. A
+     previously emitted constant may have other users: never edit it. */
+  if((op==AIR_ZEXT||op==AIR_SEXT)&&(aux==1||aux==2||aux==4)&&
+     air_int_width(type)==64&&a<f->nv&&f->v[a].op==AIR_IMM&&
+     air_int_width(f->v[a].type)==64&&native_numeric_literals(s)){
+    air_fold_un(op,aux,f->v[a].imm,&imm);
+    op=AIR_IMM;a=b=0;aux=0;
+  }
   if(f->nv==AIR_MAX_VALUES)fe_error(s->at,"AIR value limit exceeded in %s",s->src->name);
   f->v=more(f->v,&f->vcap,f->nv+1,sizeof *f->v);
   f->v[f->nv]=(AirValue){.op=op,.type=type,.a=a,.b=b,.aux=aux,.imm=imm,.line=(int)s->at.line,.debug_location=debug_location(s)};return f->nv++;
@@ -830,7 +844,15 @@ static unsigned lower(Fn *s,const CirInst *i) {
   case CIR_VLA_ALLOC:
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"VLA dynamic stack allocation is not supported for this target");
     return put(s,AIR_STACK_ALLOC,AIR_U64,a,0,(int)i->hi,0);
-  case CIR_CONST:return normalize(s,put(s,AIR_IMM,at,0,0,0,i->imm),t);
+  case CIR_CONST:
+    /* Do not materialize an unused raw constant before its normalization. */
+    if(t.kind==CIR_INT&&!(t.flags&CIR_BOOL)&&(t.bits==8||t.bits==16||t.bits==32)&&
+       native_numeric_literals(s)){
+      uint64_t bits;
+      air_fold_un(uns(t)?AIR_ZEXT:AIR_SEXT,t.bits/8,i->imm,&bits);
+      return put(s,AIR_IMM,at,0,0,0,bits);
+    }
+    return normalize(s,put(s,AIR_IMM,at,0,0,0,i->imm),t);
   case CIR_FCONST:return put(s,AIR_IMM,at,0,0,0,i->imm);
   case CIR_LOCAL:{
     unsigned addr=frame(s,i->imm,i->hi);
