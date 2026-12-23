@@ -121,7 +121,6 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
     return "invalid arguments";
   if (!f->nb || !f->nv) return "empty function";
   if (f->is_vararg) return "variadic function";
-  if (f->nasms) return "inline assembly";
   if (f->npins) return "pinned registers";
   if (f->has_setjmp) return "setjmp";
   if (f->bc_fail_fn) return "bounds check";
@@ -178,6 +177,8 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
   /* Track whether each AIR value has been defined in its block (for sanity). */
   for (unsigned k = 0; k < f->nb && !err && !buf.oom; ++k) {
     const AirBlock *blk = &f->block[k];
+    char cur_bb[32];
+    snprintf(cur_bb, sizeof cur_bb, "b%u", k);
     lb_printf(&buf, "b%u:\n", k);
     for (unsigned i = blk->start; i < blk->end && !err && !buf.oom; ++i) {
       const AirValue *v = &f->v[i];
@@ -827,6 +828,188 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
                   i, i, i, i, i, i, i);
         break;
       }
+      case AIR_STRLEN: {
+        unsigned ta = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_printf(&buf,
+                  "  %%slp%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  br label %%sl_loop%u\n"
+                  "sl_loop%u:\n"
+                  "  %%sli%u = phi i64 [ 0, %%%s ], [ %%sln%u, %%sl_loop%u ]\n"
+                  "  %%slq%u = getelementptr inbounds i8, ptr %%slp%u, i64 %%sli%u\n"
+                  "  %%slc%u = load i8, ptr %%slq%u, align 1\n"
+                  "  %%slz%u = icmp eq i8 %%slc%u, 0\n"
+                  "  %%sln%u = add i64 %%sli%u, 1\n"
+                  "  br i1 %%slz%u, label %%sl_done%u, label %%sl_loop%u\n"
+                  "sl_done%u:\n"
+                  "  %%v%u = add i64 %%sli%u, 0\n",
+                  i, ta, i, i, i, cur_bb, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i);
+        snprintf(cur_bb, sizeof cur_bb, "sl_done%u", i);
+        break;
+      }
+      case AIR_MEMCHR: {
+        unsigned ta = ++tmp_seq, tb = ++tmp_seq, tc = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
+        lb_coerce_to_i64(&buf, tc, v->c, f->v[v->c].type);
+        lb_printf(&buf,
+                  "  %%mcp%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  %%mcn%u = trunc i64 %%ci%u to i8\n"
+                  "  %%mcz%u = icmp sle i64 %%ci%u, 0\n"
+                  "  br i1 %%mcz%u, label %%mc_done%u, label %%mc_loop%u\n"
+                  "mc_loop%u:\n"
+                  "  %%mci%u = phi i64 [ 0, %%%s ], [ %%mcx%u, %%mc_next%u ]\n"
+                  "  %%mcq%u = getelementptr inbounds i8, ptr %%mcp%u, i64 %%mci%u\n"
+                  "  %%mcc%u = load i8, ptr %%mcq%u, align 1\n"
+                  "  %%mcm%u = icmp eq i8 %%mcc%u, %%mcn%u\n"
+                  "  br i1 %%mcm%u, label %%mc_hit%u, label %%mc_next%u\n"
+                  "mc_next%u:\n"
+                  "  %%mcx%u = add i64 %%mci%u, 1\n"
+                  "  %%mcd%u = icmp ult i64 %%mcx%u, %%ci%u\n"
+                  "  br i1 %%mcd%u, label %%mc_loop%u, label %%mc_done%u\n"
+                  "mc_hit%u:\n"
+                  "  %%mch%u = ptrtoint ptr %%mcq%u to i64\n"
+                  "  br label %%mc_done%u\n"
+                  "mc_done%u:\n"
+                  "  %%v%u = phi i64 [ 0, %%%s ], [ 0, %%mc_next%u ], [ %%mch%u, %%mc_hit%u ]\n",
+                  i, ta, i, tb, i, tc, i, i, i,
+                  i, i, cur_bb, i, i, i, i, i, i, i, i, i, i, i, i, i,
+                  i, i, i, i, i, tc, i, i, i,
+                  i, i, i, i,
+                  i, i, cur_bb, i, i, i);
+        snprintf(cur_bb, sizeof cur_bb, "mc_done%u", i);
+        break;
+      }
+      case AIR_MEMCMP_SMALL: {
+        unsigned ta = ++tmp_seq, tb = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
+        uint64_t n = v->imm;
+        if (n == 0 || n > 128) { err = "invalid memcmp_small size"; break; }
+        lb_printf(&buf,
+                  "  %%cml%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  %%cmr%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  br label %%cm_loop%u\n"
+                  "cm_loop%u:\n"
+                  "  %%cmi%u = phi i64 [ 0, %%%s ], [ %%cmx%u, %%cm_next%u ]\n"
+                  "  %%cma%u = getelementptr inbounds i8, ptr %%cml%u, i64 %%cmi%u\n"
+                  "  %%cmb%u = getelementptr inbounds i8, ptr %%cmr%u, i64 %%cmi%u\n"
+                  "  %%cmva%u = load i8, ptr %%cma%u, align 1\n"
+                  "  %%cmvb%u = load i8, ptr %%cmb%u, align 1\n"
+                  "  %%cmeq%u = icmp eq i8 %%cmva%u, %%cmvb%u\n"
+                  "  br i1 %%cmeq%u, label %%cm_next%u, label %%cm_done%u\n"
+                  "cm_next%u:\n"
+                  "  %%cmx%u = add i64 %%cmi%u, 1\n"
+                  "  %%cmd%u = icmp ult i64 %%cmx%u, %llu\n"
+                  "  br i1 %%cmd%u, label %%cm_loop%u, label %%cm_done%u\n"
+                  "cm_done%u:\n"
+                  "  %%v%u = phi i64 [ 0, %%cm_loop%u ], [ 1, %%cm_next%u ]\n",
+                  i, ta, i, tb, i,
+                  i, i, cur_bb, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i, i,
+                  i, i, i, i, i, (unsigned long long)n, i, i, i,
+                  i, i, i, i);
+        snprintf(cur_bb, sizeof cur_bb, "cm_done%u", i);
+        break;
+      }
+      case AIR_V128_BIN_MEM: {
+        const char *vop = v->aux == 0 ? "and" : v->aux == 1 ? "or" : v->aux == 2 ? "xor" : NULL;
+        if (!vop) { err = "invalid v128_bin_mem op"; break; }
+        unsigned ta = ++tmp_seq, tb = ++tmp_seq, tc = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
+        lb_coerce_to_i64(&buf, tc, v->c, f->v[v->c].type);
+        lb_printf(&buf,
+                  "  %%vd%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  %%vl%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  %%vr%u = inttoptr i64 %%ci%u to ptr\n"
+                  "  %%vla%u = load <2 x i64>, ptr %%vl%u, align 1\n"
+                  "  %%vrb%u = load <2 x i64>, ptr %%vr%u, align 1\n"
+                  "  %%vres%u = %s <2 x i64> %%vla%u, %%vrb%u\n"
+                  "  store <2 x i64> %%vres%u, ptr %%vd%u, align 1\n"
+                  "  %%v%u = add i64 %%ci%u, 0\n",
+                  i, ta, i, tb, i, tc, i, i, i, i, i, vop, i, i, i, i, i, ta);
+        break;
+      }
+      case AIR_X64_CTZ:
+      case AIR_X64_TZCNT: {
+        unsigned bytes = (unsigned)v->aux;
+        unsigned ta = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        if (bytes == 8) {
+          lb_printf(&buf, "  %%v%u = call i64 @llvm.cttz.i64(i64 %%ci%u, i1 false)\n", i, ta);
+        } else if (bytes == 4) {
+          lb_printf(&buf, "  %%ct%u = trunc i64 %%ci%u to i32\n"
+                          "  %%cr%u = call i32 @llvm.cttz.i32(i32 %%ct%u, i1 false)\n"
+                          "  %%v%u = zext i32 %%cr%u to i64\n",
+                    i, ta, i, i, i, i);
+        } else if (bytes == 2) {
+          lb_printf(&buf, "  %%ct%u = trunc i64 %%ci%u to i16\n"
+                          "  %%cr%u = call i16 @llvm.cttz.i16(i16 %%ct%u, i1 false)\n"
+                          "  %%v%u = zext i16 %%cr%u to i64\n",
+                    i, ta, i, i, i, i);
+        } else {
+          err = "invalid ctz width";
+        }
+        break;
+      }
+      case AIR_X64_BSR32: {
+        unsigned ta = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_printf(&buf, "  %%bs%u = trunc i64 %%ci%u to i32\n"
+                        "  %%bl%u = call i32 @llvm.ctlz.i32(i32 %%bs%u, i1 true)\n"
+                        "  %%br%u = sub i32 31, %%bl%u\n"
+                        "  %%v%u = zext i32 %%br%u to i64\n",
+                  i, ta, i, i, i, i, i, i);
+        break;
+      }
+      case AIR_X64_BSR64: {
+        unsigned ta = ++tmp_seq;
+        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+        lb_printf(&buf, "  %%bl%u = call i64 @llvm.ctlz.i64(i64 %%ci%u, i1 true)\n"
+                        "  %%v%u = sub i64 63, %%bl%u\n",
+                  i, ta, i, i);
+        break;
+      }
+      case AIR_RAW_ASM: {
+        if ((unsigned)v->aux >= f->nasms) { err = "raw_asm index out of range"; break; }
+        const AirRawAsm *ra = &f->asms[v->aux];
+        if (!ra->contract || !ra->bytes || !ra->len || ra->nrelocs ||
+            ra->x64_fragment || ra->gpr_inputs || ra->gpr_outputs ||
+            ra->gpr_pinned || ra->fpr_pinned) {
+          err = "opaque or relocating raw_asm";
+          break;
+        }
+        static const char *const kX64Gpr[16] = {
+            "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+            "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+        lb_printf(&buf, "  call void asm sideeffect \".byte ");
+        for (unsigned j = 0; j < ra->len; ++j)
+          lb_printf(&buf, "%s0x%02x", j ? "," : "", (unsigned)ra->bytes[j]);
+        lb_printf(&buf, "\", \"");
+        int first_clob = 1;
+        for (unsigned r = 0; r < 16; ++r) {
+          if (ra->gpr_clobbers & (1u << r)) {
+            lb_printf(&buf, "%s~{%s}", first_clob ? "" : ",", kX64Gpr[r]);
+            first_clob = 0;
+          }
+        }
+        for (unsigned r = 0; r < 16; ++r) {
+          if (ra->fpr_clobbers & (1u << r)) {
+            lb_printf(&buf, "%s~{xmm%u}", first_clob ? "" : ",", r);
+            first_clob = 0;
+          }
+        }
+        if (ra->flags_written) {
+          lb_printf(&buf, "%s~{dirflag},~{fpsr},~{flags}", first_clob ? "" : ",");
+          first_clob = 0;
+        }
+        if (ra->memory) {
+          lb_printf(&buf, "%s~{memory}", first_clob ? "" : ",");
+          first_clob = 0;
+        }
+        lb_printf(&buf, "\"()\n");
+        break;
+      }
       case AIR_X64_PAUSE: {
         lb_printf(&buf, "  call void asm sideeffect \"pause\", \"~{dirflag},~{fpsr},~{flags}\"()\n");
         break;
@@ -1001,6 +1184,11 @@ const char *air_llvm_intrinsics_str(void) {
          "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n"
          "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
          "declare void @llvm.memset.inline.p0.i64(ptr, i8, i64, i1)\n"
+         "declare i64 @llvm.cttz.i64(i64, i1)\n"
+         "declare i32 @llvm.cttz.i32(i32, i1)\n"
+         "declare i16 @llvm.cttz.i16(i16, i1)\n"
+         "declare i64 @llvm.ctlz.i64(i64, i1)\n"
+         "declare i32 @llvm.ctlz.i32(i32, i1)\n"
          "declare void @llvm.trap()\n\n";
 }
 
