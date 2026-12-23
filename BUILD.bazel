@@ -241,7 +241,14 @@ cc_test(
     name = "air_inline_test",
     size = "small",
     srcs = ["tests/test_air_inline.c"],
-    deps = [":headers"],
+    deps = [":air"],
+)
+
+cc_test(
+    name = "air_llvm_emit_test",
+    size = "small",
+    srcs = ["tests/test_air_llvm_emit.c"],
+    deps = [":air"],
 )
 
 cc_test(
