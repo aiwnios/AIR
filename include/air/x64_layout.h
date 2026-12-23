@@ -259,9 +259,9 @@ typedef struct {
   int int_args[8];
   unsigned n_fp_args;
   unsigned n_callee_gprs;
-  int callee_gprs[10];
+  int callee_gprs[AIR_X64_MAX_ABI_GPRS];
   unsigned n_callee_xmms;
-  int callee_xmms[10];
+  int callee_xmms[AIR_X64_MAX_ABI_XMMS];
   unsigned n_ret_gprs;
   int ret_gprs[2];
   unsigned n_ret_xmms;
@@ -310,11 +310,11 @@ static int x64_abi_view_from_profile(const AirAbiProfile *p, X64AbiView *v) {
     v->int_args[i] = p->int_arg_regs[i];
   v->n_fp_args = p->n_fp_arg_regs;
   for (uint64_t m = p->callee_saved_gpr_mask; m; m &= m - 1) {
-    if (v->n_callee_gprs == 10) break;
+    if (v->n_callee_gprs == AIR_X64_MAX_ABI_GPRS) break;
     v->callee_gprs[v->n_callee_gprs++] = (int)__builtin_ctzll(m);
   }
   for (uint64_t m = p->callee_saved_fp_mask; m; m &= m - 1) {
-    if (v->n_callee_xmms == 10) break;
+    if (v->n_callee_xmms == AIR_X64_MAX_ABI_XMMS) break;
     v->callee_xmms[v->n_callee_xmms++] = (int)__builtin_ctzll(m);
   }
   v->n_ret_gprs = p->n_int_ret_regs;
@@ -1288,8 +1288,10 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   int homes[AIR_COPY_SLOTS];
   unsigned used = UINT32_MAX, leaf_reserved = 0;
   int leaf_vars = x64_leaf_var_homes(f, a, L, incoming_gpr_mask, homes, &used, &leaf_reserved);
-  int avail_cs[AIR_X64_MAX_SAVED_GPRS], n_cs = 0;
-  for (unsigned i = 0; i < L->abi.n_callee_gprs; i++) {
+  int avail_cs[AIR_X64_MAX_ABI_GPRS], n_cs = 0;
+  /* The view may name more callee-saved registers than the native descriptor
+   * (up to AIR_X64_MAX_ABI_GPRS); the array matches the view capacity. */
+  for (unsigned i = 0; i < L->abi.n_callee_gprs && n_cs < AIR_X64_MAX_ABI_GPRS; i++) {
     int r = L->abi.callee_gprs[i];
     if (!f->x64_gnu_setjmp && !(L->pinned_mask & (1u << (unsigned)r)) &&
         (unsigned)r != L->tmp0 && (unsigned)r != L->tmp1 && (unsigned)r != L->tmp2)
