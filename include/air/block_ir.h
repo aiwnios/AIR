@@ -423,7 +423,7 @@ static int air_valid(const AirFunction *f) {
         unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
         int is_conv = lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S ||
                       lane == AIR_LANE_NARROW;
-        if (lane > AIR_LANE_SPLAT || v->type != AIR_U64 ||
+        if (lane > AIR_LANE_CMPSGT || v->type != AIR_U64 ||
             air_int_width(f->v[v->a].type) != 64 ||
             air_int_width(f->v[v->b].type) != 64 ||
             air_int_width(f->v[v->c].type) != 64)

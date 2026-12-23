@@ -121,7 +121,9 @@ typedef enum {
   /* IEEE-754 packed floating-point arithmetic (4-byte f32 or 8-byte f64 lanes). */
   AIR_LANE_FADD=22, AIR_LANE_FSUB=23, AIR_LANE_FMUL=24, AIR_LANE_FDIV=25,
   /* Broadcast one scalar lane from [b] (imm bytes) across all 16/32 bytes of [a]. */
-  AIR_LANE_SPLAT=26
+  AIR_LANE_SPLAT=26,
+  /* Lane-wise comparisons producing all-1s / all-0s masks (widths 1,2,4,8). */
+  AIR_LANE_CMPEQ=27, AIR_LANE_CMPSGE=28, AIR_LANE_CMPSGT=29
 } AirVecLaneOp;
 enum { AIR_LANE_ACCUMULATE = 32 };
 #if AIR_EXPERIMENTAL_E2K_PACKED

@@ -421,6 +421,17 @@ static void vm_vec_lane(unsigned aux, unsigned width, unsigned bytes,
       }
       continue;
     }
+    case AIR_LANE_CMPEQ:
+      r = (x == y) ? mask : 0;
+      break;
+    case AIR_LANE_CMPSGE:
+    case AIR_LANE_CMPSGT: {
+      unsigned sh = 64 - width * 8;
+      int64_t sx = (int64_t)(x << sh) >> sh, sy = (int64_t)(y << sh) >> sh;
+      int ok = lane == AIR_LANE_CMPSGE ? (sx >= sy) : (sx > sy);
+      r = ok ? mask : 0;
+      break;
+    }
     case AIR_LANE_MIN_S:
     case AIR_LANE_MAX_S: {
       unsigned sh = 64 - width * 8;

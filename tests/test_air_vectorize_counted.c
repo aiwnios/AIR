@@ -715,12 +715,48 @@ static void test_vplan_lite(unsigned real) {
     free(wt.v); free(wt.block);
   }
 
-  /* 3. Non-x64 target rejects x64-only widen/narrow/if-conv cleanly. */
-  build_widen_map(&x, 1, 4, 0, 0);
-  assert(!air_vectorize_counted_loop(&x.f, &w, AIR_TARGET_AARCH64));
-  assert(!air_vectorize_counted_loop(&x.f, &w, AIR_TARGET_WASM64));
-  build_if_else_renorm(&x, 4, 0);
-  assert(!air_vectorize_counted_loop(&x.f, &w, AIR_TARGET_AARCH64));
+  /* 3. Multi-ISA widen/narrow/if-conv/multi-store compile cleanly on AArch64 and
+   *    Wasm64 with zero x64-only ops; x64-only search/movemask is rejected on
+   *    non-x64, and RV64 rejects all vector shapes. */
+  {
+    const AirTarget tgts[2] = {AIR_TARGET_AARCH64, AIR_TARGET_WASM64};
+    for (unsigned ti = 0; ti < 2; ++ti) {
+      AirTarget t = tgts[ti];
+      AirMachineCode mc = {0};
+      build_widen_map(&x, 1, 4, 0, 0);
+      assert(air_vectorize_counted_loop(&x.f, &w, t));
+      free(w.v); free(w.block); w = (AirFunction){0};
+      assert(air_compile_copy(t, &x.f, &mc));
+      air_machine_code_dispose(&mc);
+
+      build_narrow_map(&x, 4, 1, 0);
+      assert(air_vectorize_counted_loop(&x.f, &w, t));
+      free(w.v); free(w.block); w = (AirFunction){0};
+      assert(air_compile_copy(t, &x.f, &mc));
+      air_machine_code_dispose(&mc);
+
+      build_if_else_renorm(&x, 4, 0);
+      assert(air_vectorize_counted_loop(&x.f, &w, t));
+      for (unsigned i = 0; i < w.nv; ++i)
+        assert(!(w.v[i].op >= AIR_X64_V128_CMP && w.v[i].op <= AIR_X64_V128_MOVNTDQ));
+      free(w.v); free(w.block); w = (AirFunction){0};
+      assert(air_compile_copy(t, &x.f, &mc));
+      air_machine_code_dispose(&mc);
+
+      build_multi_store(&x, 4);
+      assert(air_vectorize_counted_loop(&x.f, &w, t));
+      free(w.v); free(w.block); w = (AirFunction){0};
+      assert(air_compile_copy(t, &x.f, &mc));
+      air_machine_code_dispose(&mc);
+
+      build_search(&x, 4, 0);
+      assert(!air_vectorize_counted_loop(&x.f, &w, t));
+    }
+    build_widen_map(&x, 1, 4, 0, 0);
+    assert(!air_vectorize_counted_loop(&x.f, &w, AIR_TARGET_RV64));
+    build_if_else_renorm(&x, 4, 0);
+    assert(!air_vectorize_counted_loop(&x.f, &w, AIR_TARGET_RV64));
+  }
 
   /* 4. Multi-store air_aa_access_disjoint elides write-write & write-read checks. */
   {
@@ -943,7 +979,7 @@ int main(void) {
     assert(air_vectorize_counted_loop(&x.f,&w1,AIR_TARGET_X64_SYSV));
     unsigned len1=w1.block[1].end-w1.block[1].start;
     free(w1.v); free(w1.block);
-    static const uint8_t restrict_args[5]={1,1,1,0,0};
+    static uint8_t restrict_args[5]={1,1,1,0,0};
     x.f.param_restrict=restrict_args;
     AirFunction w2={0};
     assert(air_vectorize_counted_loop(&x.f,&w2,AIR_TARGET_X64_SYSV));
@@ -1057,30 +1093,70 @@ int main(void) {
   build_reduce(&x,1,1,0); /* signed byte xor is not exact */
   assert(!widened(&x,&(AirFunction){0}));
 #endif
-  /* Bitwise shapes stay target independent and compile for AArch64 too;
-   * lane arithmetic is x86-64-only in this first version. */
+  /* Multi-ISA VPlan-lite: AArch64 NEON and Wasm64 SIMD128 lower the full
+   * AIR_V128_LANE_MEM surface (bitwise, arithmetic, 16/32-bit multiply,
+   * shifts, reductions, and target-independent compares) with zero x64 ops. */
   {
-    AirMachineCode code={0};
-    build_fill(&x,4,0,0x5a);
-    assert(air_compile_copy(AIR_TARGET_AARCH64,&x.f,&code));
-    air_machine_code_dispose(&code);
-    build_map(&x,4,AIR_XOR,0,0);
-    assert(air_compile_copy(AIR_TARGET_AARCH64,&x.f,&code));
-    air_machine_code_dispose(&code);
-    build_reduce(&x,8,0,0);
-    assert(air_compile_copy(AIR_TARGET_AARCH64,&x.f,&code));
-    air_machine_code_dispose(&code);
-    build_map(&x,8,AIR_ADD,0,0);
-    assert(!air_vectorize_counted_loop(&x.f,&(AirFunction){0},AIR_TARGET_AARCH64));
-    /* Wasm reports SIMD128 as a target contract, never from host probing. */
-    build_fill(&x,4,0,0x5a);
-    air_cpu_features_override(0);
-    AirFunction ww={0};
-    assert(air_vectorize_counted_loop(&x.f,&ww,AIR_TARGET_WASM64));
-    free(ww.v); free(ww.block);
-    AirMachineCode wcode={0};
-    assert(air_compile_copy(AIR_TARGET_WASM64,&x.f,&wcode));
-    air_machine_code_dispose(&wcode);
+    const AirTarget multi_targets[2] = {AIR_TARGET_AARCH64, AIR_TARGET_WASM64};
+    air_cpu_features_override(0); /* Never depend on host x86 feature probing. */
+    for (unsigned ti = 0; ti < 2; ++ti) {
+      AirTarget tgt = multi_targets[ti];
+      AirMachineCode code = {0};
+      AirFunction ww = {0};
+      build_fill(&x, 4, 0, 0x5a);
+      assert(air_vectorize_counted_loop(&x.f, &ww, tgt));
+      for (unsigned i = 0; i < ww.nv; ++i)
+        assert(!(ww.v[i].op >= AIR_X64_V128_CMP && ww.v[i].op <= AIR_X64_V128_MOVNTDQ));
+      free(ww.v); free(ww.block); ww = (AirFunction){0};
+      assert(air_compile_copy(tgt, &x.f, &code));
+      air_machine_code_dispose(&code);
+
+      const AirOp mops[] = {AIR_XOR, AIR_ADD, AIR_SUB, AIR_MUL, AIR_SHL, AIR_SHR, AIR_SAR};
+      for (unsigned oi = 0; oi < sizeof(mops)/sizeof(mops[0]); ++oi) {
+        if (mops[oi] == AIR_SAR) build_map_signed(&x, 4, AIR_SAR);
+        else build_map(&x, 4, mops[oi], 0, mops[oi] == AIR_SHL || mops[oi] == AIR_SHR);
+        assert(air_vectorize_counted_loop(&x.f, &ww, tgt));
+        for (unsigned i = 0; i < ww.nv; ++i)
+          assert(!(ww.v[i].op >= AIR_X64_V128_CMP && ww.v[i].op <= AIR_X64_V128_MOVNTDQ));
+        free(ww.v); free(ww.block); ww = (AirFunction){0};
+        assert(air_compile_copy(tgt, &x.f, &code));
+        air_machine_code_dispose(&code);
+      }
+
+      build_map(&x, 8, AIR_ADD, 0, 0);
+      assert(air_vectorize_counted_loop(&x.f, &ww, tgt));
+      free(ww.v); free(ww.block); ww = (AirFunction){0};
+      assert(air_compile_copy(tgt, &x.f, &code));
+      air_machine_code_dispose(&code);
+
+      /* Reductions: XOR, ADD, MIN_S, MAX_S, MIN_U, ADDW32, MADDW. */
+      build_reduce(&x, 8, 0, 0);
+      assert(air_compile_copy(tgt, &x.f, &code));
+      air_machine_code_dispose(&code);
+      build_reduce(&x, 4, 0, 1);
+      assert(air_vectorize_counted_loop(&x.f, &ww, tgt));
+      free(ww.v); free(ww.block); ww = (AirFunction){0};
+      assert(air_compile_copy(tgt, &x.f, &code));
+      air_machine_code_dispose(&code);
+      build_reduce(&x, 4, 1, 2);
+      assert(air_vectorize_counted_loop(&x.f, &ww, tgt));
+      free(ww.v); free(ww.block); ww = (AirFunction){0};
+      assert(air_compile_copy(tgt, &x.f, &code));
+      air_machine_code_dispose(&code);
+      build_reduce(&x, 1, 0, 3);
+      assert(air_vectorize_counted_loop(&x.f, &ww, tgt));
+      free(ww.v); free(ww.block); ww = (AirFunction){0};
+      assert(air_compile_copy(tgt, &x.f, &code));
+      air_machine_code_dispose(&code);
+      build_madd(&x, 1, 0x7fff);
+      assert(air_vectorize_counted_loop(&x.f, &ww, tgt));
+      free(ww.v); free(ww.block); ww = (AirFunction){0};
+      assert(air_compile_copy(tgt, &x.f, &code));
+      air_machine_code_dispose(&code);
+    }
+    /* RV64 stays scalar until RVV lowering is added. */
+    build_map(&x, 4, AIR_ADD, 0, 0);
+    assert(!air_vectorize_counted_loop(&x.f, &(AirFunction){0}, AIR_TARGET_RV64));
   }
   /* Constant trip counts go through the static cost model. */
   build_map(&x,4,AIR_XOR,0,0); set_limit_imm(&x,8);

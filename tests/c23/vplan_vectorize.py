@@ -10,6 +10,7 @@ vectorized arm must emit vectorized code for the expected loops.
 """
 import os
 import pathlib
+import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -315,7 +316,105 @@ def main():
             print(f"vplan_vectorize: expected >=17 vectorized loops, got {len(trace_lines)}:\n" +
                   "\n".join(trace_lines), file=sys.stderr)
             return 1
-    print(f"vplan_vectorize: ok ({len(trace_lines)} loops vectorized, output={outs['vplan']})")
+
+        # Cross-ISA: AArch64 NEON compile + trace check (+ QEMU execution when installed).
+        a64_obj = d / "vplan-a64.o"
+        r = run([aircc, "--target=aarch64", "-O2", "-c", str(src), "-o", str(a64_obj)],
+                d, env=dict(os.environ, AIR_CV_TRACE="1"))
+        if r.returncode != 0:
+            print(f"vplan_vectorize: aarch64 compile failed: {r.stderr}", file=sys.stderr)
+            return 1
+        a64_traces = [ln for ln in r.stderr.splitlines() if ln.startswith("AIR_CV_VEC ")]
+        if len(a64_traces) < 17:
+            print(f"vplan_vectorize: aarch64 expected >=17 loops, got {len(a64_traces)}",
+                  file=sys.stderr)
+            return 1
+        a64_info = f"aarch64={len(a64_traces)}"
+        a64_cc = shutil.which("aarch64-linux-gnu-gcc")
+        qemu_a64 = shutil.which("qemu-aarch64")
+        if a64_cc and qemu_a64:
+            a64_bin = d / "vplan-a64"
+            r = run([a64_cc, "-static", str(a64_obj), "-o", str(a64_bin)], d)
+            if r.returncode != 0:
+                print(f"vplan_vectorize: aarch64 link failed: {r.stderr}", file=sys.stderr)
+                return 1
+            r = run([qemu_a64, str(a64_bin)], d)
+            if r.returncode != 0 or r.stdout.strip() != outs["gcc"]:
+                print(f"vplan_vectorize: aarch64 qemu mismatch rc={r.returncode} "
+                      f"gcc={outs['gcc']} a64={r.stdout.strip()}", file=sys.stderr)
+                return 1
+            a64_info += "+qemu"
+
+        # Cross-ISA: Wasm64 SIMD128 compile + trace check (+ Node execution when installed).
+        wsrc = SRC.replace("#include <stdio.h>\n", "").replace("#include <string.h>\n", "")
+        wsrc = wsrc.replace("memset(f1, 0xff, sizeof f1);", "for (int i = 0; i < 16; i++) f1[i] = 0xffffu;")
+        wsrc = wsrc.replace("memset(f2, 0xff, sizeof f2);", "for (int i = 0; i < 32; i++) f2[i] = 0xffffu;")
+        wsrc = wsrc.replace("static float fp32_synth4(const float *vz, const float *vy, float w0, float w1) {",
+                            "static void fp32_synth4(float *res, const float *vz, const float *vy, const float *pw0, const float *pw1) { float w0 = *pw0, w1 = *pw1;")
+        wsrc = wsrc.replace("return a[0] + a[1] + a[2] + a[3] + b[0] + b[1] + b[2] + b[3];",
+                            "*res = a[0] + a[1] + a[2] + a[3] + b[0] + b[1] + b[2] + b[3];")
+        wsrc = wsrc.replace("float sr = fp32_synth4(vz, vy, 1.5f, -0.75f);",
+                            "float w0 = 1.5f, w1 = -0.75f, sr = 0.0f; fp32_synth4(&sr, vz, vy, &w0, &w1);")
+        wsrc = wsrc.replace("static void fp32_rgba_vert(float *dst, const float *src, float coeff, int w) {",
+                            "static void fp32_rgba_vert(float *dst, const float *src, const float *pcoeff, int w) { float coeff = *pcoeff;")
+        wsrc = wsrc.replace("fp32_rgba_vert(rv_dst, rv_src, 0.75f, 25);",
+                            "float c1 = 0.75f; fp32_rgba_vert(rv_dst, rv_src, &c1, 25);")
+        wsrc = wsrc.replace("fp32_rgba_vert(rv_src + 4, rv_src, 0.5f, 20);",
+                            "float c2 = 0.5f; fp32_rgba_vert(rv_src + 4, rv_src, &c2, 20);")
+        wsrc = wsrc.replace("static void nonconst_inclusive_f32(float *a, float scale, int lo, int hi) {",
+                            "static void nonconst_inclusive_f32(float *a, const float *pscale, int lo, int hi) { float scale = *pscale;")
+        wsrc = wsrc.replace("nonconst_inclusive_f32(inc_a, 2.0f, 5, 37);",
+                            "float sc = 2.0f; nonconst_inclusive_f32(inc_a, &sc, 5, 37);")
+        wsrc = wsrc.replace("static void fp64_map(double *dst, const double *a, const double *b, double k, size_t n) {",
+                            "static void fp64_map(double *dst, const double *a, const double *b, const double *pk, size_t n) { double k = *pk;")
+        wsrc = wsrc.replace("fp64_map(dd, da, db, 1.5, 37);",
+                            "double dk = 1.5; fp64_map(dd, da, db, &dk, 37);")
+        for decl in (
+            "Dict d;", "uint16_t a16[73], b16[73];", "uint8_t s8[73], d8[73];",
+            "int8_t ss8[73];", "uint32_t d32[73], x32[73], y32[73], a32[73], b32[73];",
+            "int32_t sd32[73];", "double da[37], db[37], dd[37];",
+            "float rv_dst[4 * 25], rv_src[4 * 25];",
+            "float rh_out[4 * 20], rh_dec[4 * 8], rh_coeff[16];",
+            "uint16_t hbuf[80];", "float inc_a[33];", "uint32_t lg_dst[41];",
+        ):
+            wsrc = wsrc.replace("  " + decl, "  static " + decl)
+        wsrc = wsrc.replace("int main(void) {", "uint64_t run_all(void) {")
+        wsrc = wsrc.replace('  printf("%016llx\\n", (unsigned long long)out);\n  return 0;', '  return out;')
+        wasm_c = d / "vplan_wasm.c"
+        wasm_c.write_text(wsrc)
+        wasm_mod = d / "vplan-w64.wasm"
+        r = run([aircc, "--target=wasm64-wasi", "-ffreestanding", "-O2", "-S",
+                 str(wasm_c), "-o", str(wasm_mod)],
+                d, env=dict(os.environ, AIR_CV_TRACE="1"))
+        if r.returncode != 0:
+            print(f"vplan_vectorize: wasm64 compile failed: {r.stderr}", file=sys.stderr)
+            return 1
+        w64_traces = [ln for ln in r.stderr.splitlines() if ln.startswith("AIR_CV_VEC ")]
+        if len(w64_traces) < 17:
+            print(f"vplan_vectorize: wasm64 expected >=17 loops, got {len(w64_traces)}",
+                  file=sys.stderr)
+            return 1
+        w64_info = f"wasm64={len(w64_traces)}"
+        node = shutil.which("node")
+        if node:
+            js = (
+                "const fs = require('fs');"
+                "const bareM64 = Uint8Array.of(0,0x61,0x73,0x6d,1,0,0,0,5,3,1,4,1);"
+                "if (!WebAssembly.validate(bareM64)) process.exit(77);"
+                f"const bytes = fs.readFileSync({str(wasm_mod)!r});"
+                "const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {"
+                "  wasi_snapshot_preview1: { proc_exit: () => {} }"
+                "});"
+                "console.log(BigInt.asUintN(64, inst.exports.run_all()).toString(16).padStart(16, '0'));"
+            )
+            r = run([node, "-e", js], d)
+            if r.returncode != 77:
+                if r.returncode != 0 or r.stdout.strip() != outs["gcc"]:
+                    print(f"vplan_vectorize: wasm64 node mismatch rc={r.returncode} "
+                          f"gcc={outs['gcc']} w64={r.stdout.strip()} err={r.stderr}", file=sys.stderr)
+                    return 1
+                w64_info += "+node"
+    print(f"vplan_vectorize: ok (x64={len(trace_lines)} {a64_info} {w64_info}, output={outs['vplan']})")
     return 0
 
 
