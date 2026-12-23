@@ -85,7 +85,8 @@ Profile-2 AIRBC (private guest offsets) can be loaded into the VM as well:
 ### HCRT globals shared across threads
 
 The HCRT AIRBC export has an opt-in shared-global projection
-(`AIWN_HCRT_AIRBC_SHARED=1`). It rewrites absolute global accesses
+(`AIWN_HCRT_AIRBC_SHARED=1`, an Aiwnios runtime knob read by the Aiwnios
+HCRT build, not by AIR). It rewrites absolute global accesses
 (`DATA_ADDR`/`SHORT_ADDR`/`ABS_ADDR32`) into private guest offsets
 `8 + symbol_index * 8 + addend`, converts ordinary frame homes to slots and
 encodes the function as profile 2. Every function of one image therefore

@@ -1,8 +1,9 @@
 # E8C2 packed arithmetic and hard unroll trial
 
 This backend experiment requires both AIR_EXPERIMENTAL_E2K_PACKED=ON and
-AIR_EXPERIMENTAL_E2K_UNROLL=ON. Both default off. On Aiwnios the explicit
-AIWN_E2K_UNROLL=hard2, hard4, hard8, hard16 or hard32 modes apply only to AOT.
+AIR_EXPERIMENTAL_E2K_UNROLL=ON. Both default off. The Aiwnios runtime knob
+AIWN_E2K_UNROLL=hard2, hard4, hard8, hard16 or hard32 applies only to AOT
+when running on Aiwnios; it is not read by AIR.
 The older exact2/exact4 and the original AIR API 2/4 policies retain their
 semantics. No kernel authorizes automatic higher factors by name.
 
@@ -53,7 +54,8 @@ Supporting values live across an opaque boundary would require a
 separate full-width save/restore design.
 
 The optional Aiwnios AIWN_E2K_PACKED=1 source arm is AOT-only on a compiler
-target that advertises iset ≥5. It does not depend on the hard-unroll
+target that advertises iset ≥5. AIWN_E2K_PACKED is an Aiwnios runtime knob;
+AIR itself does not read it. It does not depend on the hard-unroll
 selection. It applies the existing bounded frame-span proof to modular
 integer ADD/SUB, plus a no-escape check on every direct/derived frame
 address. The writable span may be identical to one input or disjoint;

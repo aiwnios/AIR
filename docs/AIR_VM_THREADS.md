@@ -99,7 +99,8 @@ lets independently compiled HCRT functions cooperate through globals:
   `air_bytecode_function()` still returns NULL there). `airc vm-run` loads
   such programs into the VM when the VM is large enough.
 - The HCRT AIRBC export has an opt-in shared-global projection
-  (`AIWN_HCRT_AIRBC_SHARED=1`): absolute `DATA_ADDR`/`SHORT_ADDR`/
+  (`AIWN_HCRT_AIRBC_SHARED=1`, an Aiwnios runtime knob read by the Aiwnios
+  HCRT build, not by AIR): absolute `DATA_ADDR`/`SHORT_ADDR`/
   `ABS_ADDR32` global accesses become private guest offsets
   `8 + symbol_index * 8 + addend`, identical for every function of one
   image, and the function is encoded as profile 2. Authored host addresses

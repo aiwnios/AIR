@@ -39,8 +39,9 @@ symbolic branch/jump fixups.
 The existing host flag selects the previous default versus legacy guest
 registration order and the standalone lookup mode. Configure with
 `-DAIR_EXPERIMENTAL_RV64_OPCODE_TABLE=OFF` for the legacy mode. To switch
-only guest ordering in a matching default build, set
-`AIR_RV64_GENERATED_OPCODES=0` for one run.
+only guest ordering in a matching default build, Aiwnios's HolyC assembler
+honours the Aiwnios runtime knob `AIR_RV64_GENERATED_OPCODES=0` for one run;
+AIR itself does not read that variable.
 Other mnemonics, pseudo-ops, aliases, relocations and target features are
 not newly accepted. The binary install includes the upstream notice.
 
