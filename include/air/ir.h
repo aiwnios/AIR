@@ -108,7 +108,14 @@ typedef enum {
   AIR_LANE_MUL=14, /* low 16 bits of each lane product */
   /* PMADDWD, then sign-extend the low/high 32-bit halves into 64-bit
    * lanes and add them to the destination accumulator. */
-  AIR_LANE_MADDW_LO=15, AIR_LANE_MADDW_HI=16
+  AIR_LANE_MADDW_LO=15, AIR_LANE_MADDW_HI=16,
+  /* Bitwise (~lhs) & rhs for branchless masked blends. */
+  AIR_LANE_ANDN=17,
+  /* Mixed-width lane conversions. imm encodes src_w | (dst_w << 4) with
+   * widths in {1,2,4,8}. WIDEN reads (vec_bytes/dst_w)*src_w bytes from b
+   * and writes vec_bytes to a; NARROW reads vec_bytes from b and writes
+   * (vec_bytes/src_w)*dst_w bytes to a. */
+  AIR_LANE_WIDEN_Z=18, AIR_LANE_WIDEN_S=19, AIR_LANE_NARROW=20
 } AirVecLaneOp;
 enum { AIR_LANE_ACCUMULATE = 32 };
 #if AIR_EXPERIMENTAL_E2K_PACKED

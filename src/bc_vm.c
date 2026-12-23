@@ -396,6 +396,7 @@ static void vm_vec_lane(unsigned aux, unsigned width, unsigned bytes,
     memcpy(&y, rhs + off, width);
     switch (lane) {
     case AIR_LANE_AND: r = x & y; break;
+    case AIR_LANE_ANDN: r = (~x) & y; break;
     case AIR_LANE_OR:  r = x | y; break;
     case AIR_LANE_XOR: r = x ^ y; break;
     case AIR_LANE_ADD: r = (x + y) & mask; break;
@@ -428,15 +429,19 @@ static void vm_v256_lane(unsigned aux, unsigned width, const uint8_t *base,
 
 static void vm_v128_cmp(unsigned aux, const uint8_t *lhs, const uint8_t *rhs,
                         uint8_t *dst) {
-  unsigned lane = 1u << (aux % 3u); /* 1, 2 or 4 bytes */
+  unsigned lane = aux == 9 ? 8u : (1u << (aux % 3u)); /* 1, 2, 4 or 8 bytes */
   for (unsigned off = 0; off < 16; off += lane) {
     int take;
-    if (aux < 3) {
+    if (aux < 3 || aux == 9) {
       take = memcmp(lhs + off, rhs + off, lane) == 0;
-    } else {
+    } else if (aux < 6) {
       int64_t a = (int64_t)sign_extend(read_le(lhs + off, lane), lane);
       int64_t b = (int64_t)sign_extend(read_le(rhs + off, lane), lane);
       take = a >= b;
+    } else {
+      int64_t a = (int64_t)sign_extend(read_le(lhs + off, lane), lane);
+      int64_t b = (int64_t)sign_extend(read_le(rhs + off, lane), lane);
+      take = a > b;
     }
     memset(dst + off, take ? 0xff : 0, lane);
   }
@@ -2842,6 +2847,24 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         break;
       }
       case AIR_V128_LANE_MEM: {
+        unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+        if (lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S ||
+            lane == AIR_LANE_NARROW) {
+          unsigned sw = (unsigned)(v->imm & 15u), dw = (unsigned)((v->imm >> 4) & 15u);
+          unsigned n = 16u / (lane == AIR_LANE_NARROW ? sw : dw);
+          uint8_t sbuf[16] = {0}, dbuf[16] = {0};
+          status = air_vm_read(vm, rhs, sbuf, n * sw);
+          if (status != AIR_INTERPRET_OK) goto cleanup;
+          for (unsigned k = 0; k < n; ++k) {
+            uint64_t val = read_le(sbuf + k * sw, sw);
+            if (lane == AIR_LANE_WIDEN_S) val = sign_extend(val, sw);
+            memcpy(dbuf + k * dw, &val, dw);
+          }
+          status = air_vm_write(vm, a, dbuf, n * dw);
+          if (status != AIR_INTERPRET_OK) goto cleanup;
+          x = a;
+          break;
+        }
         uint8_t base[16], rvec[16], out[16];
         int accumulate = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
         status = air_vm_read(vm, accumulate ? a : rhs, base, sizeof base);
@@ -2855,6 +2878,24 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         break;
       }
       case AIR_V256_LANE_MEM: {
+        unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+        if (lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S ||
+            lane == AIR_LANE_NARROW) {
+          unsigned sw = (unsigned)(v->imm & 15u), dw = (unsigned)((v->imm >> 4) & 15u);
+          unsigned n = 32u / (lane == AIR_LANE_NARROW ? sw : dw);
+          uint8_t sbuf[32] = {0}, dbuf[32] = {0};
+          status = air_vm_read(vm, rhs, sbuf, n * sw);
+          if (status != AIR_INTERPRET_OK) goto cleanup;
+          for (unsigned k = 0; k < n; ++k) {
+            uint64_t val = read_le(sbuf + k * sw, sw);
+            if (lane == AIR_LANE_WIDEN_S) val = sign_extend(val, sw);
+            memcpy(dbuf + k * dw, &val, dw);
+          }
+          status = air_vm_write(vm, a, dbuf, n * dw);
+          if (status != AIR_INTERPRET_OK) goto cleanup;
+          x = a;
+          break;
+        }
         uint8_t base[32], rvec[32], out[32];
         int accumulate = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
         status = air_vm_read(vm, accumulate ? a : rhs, base, sizeof base);
