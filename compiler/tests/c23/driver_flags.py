@@ -239,6 +239,41 @@ def test_frame_larger_than_switches():
         assert "local frame" in p.stderr, p.stderr
 
 
+def test_positive_m_spellings():
+    """-mavx/-mavx2/-msse/-msse2/-fbuiltin cancel their negative forms."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        m = macros(["-mavx2"], d)
+        assert "__AVX__" in m and "__AVX2__" in m, m
+        m = macros(["-mno-avx2", "-mavx2"], d)
+        assert "__AVX2__" in m, m
+        m = macros(["-mavx2", "-mno-avx2"], d)
+        assert "__AVX__" in m and "__AVX2__" not in m, m
+        m = macros(["-mavx2", "-mno-avx"], d)
+        assert "__AVX__" not in m and "__AVX2__" not in m, m
+        m = macros(["-mavx2", "-mno-avx", "-mavx2"], d)
+        assert "__AVX__" in m and "__AVX2__" in m, m
+        m = macros(["-march=x86-64", "-mavx2"], d)
+        assert "__AVX2__" in m, m
+        m = macros(["-mavx2", "-march=x86-64"], d)
+        assert "__AVX2__" not in m, m
+        m = macros(["-mno-sse2", "-msse"], d)
+        assert "__SSE__" in m and "__SSE2__" not in m, m
+        m = macros(["-mno-sse", "-msse2"], d)
+        assert "__SSE__" in m and "__SSE2__" in m, m
+        (d / "t.c").write_text("int x;\n")
+        for flag in ("-mmmx", "-m3dnow", "-m80387", "-mfp-ret-in-387", "-mred-zone"):
+            aircc([flag, "-c", "t.c", "-o", "t.o"], d)
+        (d / "alloca.c").write_text(
+            "void *alloca(unsigned long);\n"
+            "void *f(unsigned long n){ return alloca(n); }\n")
+        aircc(["-c", "alloca.c", "-o", "default.o"], d)
+        aircc(["-fno-builtin", "-c", "alloca.c", "-o", "off.o"], d)
+        aircc(["-fno-builtin", "-fbuiltin", "-c", "alloca.c", "-o", "on.o"], d)
+        assert (d / "off.o").read_bytes() != (d / "default.o").read_bytes()
+        assert (d / "on.o").read_bytes() == (d / "default.o").read_bytes()
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()

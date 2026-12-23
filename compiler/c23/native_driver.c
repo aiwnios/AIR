@@ -296,11 +296,11 @@ static const char *const frontend_flags[]={
     "--air-vector-ssa","--no-air-vector-ssa",
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
     "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
-    "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-mno-sse2",
+    "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-msse","-mno-sse2","-msse2",
     "-mbmi","-mno-bmi","-mbmi2","-mno-bmi2","-mfma","-mno-fma",
     "-mlong-double-64","-mlong-double-80",
-    "-mno-red-zone","-mskip-rax-setup","-mno-skip-rax-setup","-mpreferred-stack-boundary=3","-mno-80387","-mno-fp-ret-in-387","-mno-mmx","-mno-avx","-mno-avx2",
-    "-mno-3dnow","-mtune=generic","-fasynchronous-unwind-tables","-fno-asynchronous-unwind-tables","-fno-unwind-tables",
+    "-mno-red-zone","-mred-zone","-mskip-rax-setup","-mno-skip-rax-setup","-mpreferred-stack-boundary=3","-mno-80387","-m80387","-mno-fp-ret-in-387","-mfp-ret-in-387","-mno-mmx","-mmmx","-mno-avx","-mavx","-mno-avx2","-mavx2",
+    "-mno-3dnow","-m3dnow","-mtune=generic","-fasynchronous-unwind-tables","-fno-asynchronous-unwind-tables","-fno-unwind-tables",
     "-fno-delete-null-pointer-checks","-fno-strict-overflow","-fwrapv","-fno-wrapv","-fstrict-flex-arrays=3","-fno-stack-clash-protection","-fno-allow-store-data-races","-ftrivial-auto-var-init=zero","-ftrivial-auto-var-init=uninitialized","-fno-stack-check","-fconserve-stack","-fpeel-loops","-fno-peel-loops","-ftracer","-fno-tracer",
     "-falign-jumps=1","-fno-align-jumps","-falign-loops=1","-fno-align-loops",
     "-falign-labels=1","-fno-align-labels",
@@ -315,7 +315,7 @@ static const char *const frontend_flags[]={
     "-Wunused-variable","-Wno-unused-variable","-Wunused-parameter","-Wno-unused-parameter",
     "-Wfree-labels","-Werror=free-labels",
     "-Wvarargs","-Wattributes","-Wunused-label","-Wno-unused-label","-Wall","-Wextra","-W","-fno-strict-aliasing",
-    "-fno-builtin","-fno-builtin-alloca","-fno-stack-protector","-fcf-protection=none",
+    "-fbuiltin","-fno-builtin","-fno-builtin-alloca","-fno-stack-protector","-fcf-protection=none",
     "-ffunction-sections","-fno-function-sections","-fdata-sections","-fno-data-sections",NULL};
 static const char *const frontend_params[]={
     "-isystem","-iquote","-include","-I","-D","-U","--embed-dir","--embed-directory",NULL};

@@ -90,7 +90,7 @@ int main(int argc,char **argv) {
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
   int vector_ssa=0; /* Opt-in V128 memory-home SSA. */
   const char *march=NULL;
-  int march_seq=-1, avx_off_seq=-1, avx2_off_seq=-1, opt_seq=0;
+  int march_seq=-1, avx_on_seq=-1, avx_off_seq=-1, avx2_on_seq=-1, avx2_off_seq=-1, opt_seq=0;
   int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
   int inline_small=-1;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
@@ -197,13 +197,16 @@ int main(int argc,char **argv) {
       explicit_x64_isa=true;
     }
     else if (!strcmp(a,"-mno-sse")) cir_options.no_sse=true;
+    else if (!strcmp(a,"-msse")) cir_options.no_sse=false;
     else if (!strcmp(a,"-mno-sse2")) {
       /* SSE2 arithmetic is still required by the x86-64 SysV ABI (double
          arguments and returns), so this only drops the SSE2-level
          predefine and the passes that need full SSE2; it is not -mno-sse. */
       o.no_sse2=true;
     }
+    else if (!strcmp(a,"-msse2")) { cir_options.no_sse=false; o.no_sse2=false; }
     else if (!strcmp(a,"-mno-80387") || !strcmp(a,"-mno-fp-ret-in-387")) cir_options.no_x87=true;
+    else if (!strcmp(a,"-m80387") || !strcmp(a,"-mfp-ret-in-387")) cir_options.no_x87=false;
     else if (!strcmp(a,"-mlong-double-64")) { o.long_double_64=true; explicit_long_double=true; }
     else if (!strcmp(a,"-mlong-double-80")) { o.long_double_64=false; explicit_long_double=true; }
     else if(!strcmp(a,"-mgeneral-regs-only")) cir_options.no_sse=cir_options.no_x87=true;
@@ -211,12 +214,20 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-mno-skip-rax-setup"))cir_options.skip_rax_setup=false;
     else if(!strcmp(a,"-mpreferred-stack-boundary=3"))kernel_stack8=true;
     else if(!strcmp(a,"-mno-red-zone"))no_red_zone=true;
-    else if(!strcmp(a,"-mno-avx")) { o.x64_no_avx=true; avx_off_seq=++opt_seq; }
-    else if(!strcmp(a,"-mno-mmx")||
-            !strcmp(a,"-mno-avx2")||!strcmp(a,"-mno-3dnow")) {
+    else if(!strcmp(a,"-mred-zone"))no_red_zone=false;
+    else if(!strcmp(a,"-mavx")) { o.x64_no_avx=false; avx_on_seq=++opt_seq; }
+    else if(!strcmp(a,"-mavx2")) {
+      o.x64_no_avx=false; avx_on_seq=avx2_on_seq=++opt_seq;
+    }
+    else if(!strcmp(a,"-mno-avx")) {
+      o.x64_no_avx=true; avx_off_seq=avx2_off_seq=++opt_seq;
+    }
+    else if(!strcmp(a,"-mno-mmx")||!strcmp(a,"-mmmx")||
+            !strcmp(a,"-mno-avx2")||
+            !strcmp(a,"-mno-3dnow")||!strcmp(a,"-m3dnow")) {
       /* AIR's baseline pushes/allocates all local storage, and never
-         enables MMX, 3DNow or AVX implicitly. Disabling AVX2 does not
-         disable AVX, FMA or AVX-512. */
+         enables MMX or 3DNow. Disabling AVX2 does not disable AVX, FMA or
+         AVX-512. */
       if(!strcmp(a,"-mno-avx2")) avx2_off_seq=++opt_seq;
     }
     else if(!strcmp(a,"-fno-instrument-functions")) {
@@ -493,6 +504,7 @@ int main(int argc,char **argv) {
          always diagnosed. Groups enable only implemented diagnostic kinds;
          a disabled kind never affects generated code. */
     }
+    else if(!strcmp(a,"-fbuiltin"))o.no_builtin_alloca=false;
     else if(!strcmp(a,"-fno-builtin")||!strcmp(a,"-fno-builtin-alloca"))o.no_builtin_alloca=true;
     else if (!strcmp(a,"-fno-strict-aliasing") ||
              !strcmp(a,"-fno-stack-protector")) {
@@ -744,19 +756,30 @@ int main(int argc,char **argv) {
     cir_options.loop_vectorize=loop_vectorize!=0&&vector_eligible;
     cir_options.vector_ssa=vector_ssa!=0;
   }
-  if(march) {
-    AirIsaFeatures isa;
-    unsigned cpu=air_cpu_features();
-    if(o.target!=FE_TARGET_X86_64)
-      fe_error((SrcLoc){0},"-march=%s requires an x86-64 target",march);
-    if(!air_isa_features(march,cpu,&isa))
-      fe_error((SrcLoc){0},"-march=%s is not supported by this target or CPU",march);
-    if(avx_off_seq>march_seq) { /* -mno-avx after -march clears the AVX family */
+  {
+    AirIsaFeatures isa={0};
+    if(march) {
+      unsigned cpu=air_cpu_features();
+      if(o.target!=FE_TARGET_X86_64)
+        fe_error((SrcLoc){0},"-march=%s requires an x86-64 target",march);
+      if(!air_isa_features(march,cpu,&isa))
+        fe_error((SrcLoc){0},"-march=%s is not supported by this target or CPU",march);
+    }
+    /* Resolve explicit -m/-mno- switches against the -march base. The
+       highest sequence number wins independently for AVX and AVX2. */
+    bool avx=isa.use_avx!=0, avx2=(isa.target_features&AIR_FEATURE_AVX2)!=0;
+    if(avx_on_seq>march_seq||avx_off_seq>march_seq)
+      avx=avx_on_seq>avx_off_seq;
+    if(avx2_on_seq>march_seq||avx2_off_seq>march_seq)
+      avx2=avx2_on_seq>avx2_off_seq;
+    if(!avx) {
       isa.target_features &= (uint16_t)~(AIR_FEATURE_AVX2|AIR_FEATURE_FMA3|AIR_FEATURE_AVX512F);
       isa.use_avx=0;
+    } else {
+      isa.use_avx=1;
+      if(avx2) isa.target_features |= AIR_FEATURE_AVX2;
+      else isa.target_features &= (uint16_t)~AIR_FEATURE_AVX2;
     }
-    if(avx2_off_seq>march_seq) /* -mno-avx2 clears AVX2 only */
-      isa.target_features &= (uint16_t)~AIR_FEATURE_AVX2;
     if(cir_options.no_sse) { isa.target_features=0; isa.use_avx=0; }
     /* -march is a target contract, so it grants the same per-function
        instruction permissions as the matching -m* switches. Keep the
@@ -775,6 +798,20 @@ int main(int argc,char **argv) {
         o.x64_isa=(isa.target_features&AIR_FEATURE_BMI2)?
           (unsigned char)(o.x64_isa|FE_X64_BMI2):
           (unsigned char)(o.x64_isa&~FE_X64_BMI2);
+      /* Keep the target feature view consistent with the final permissions
+         (e.g. -march=haswell -mno-fma). */
+      if(fma_seq>march_seq) {
+        if(o.x64_isa&FE_X64_FMA) isa.target_features|=AIR_FEATURE_FMA3;
+        else isa.target_features&=(uint16_t)~AIR_FEATURE_FMA3;
+      }
+      if(bmi_seq>march_seq) {
+        if(o.x64_isa&FE_X64_BMI) isa.target_features|=AIR_FEATURE_BMI1;
+        else isa.target_features&=(uint16_t)~AIR_FEATURE_BMI1;
+      }
+      if(bmi2_seq>march_seq) {
+        if(o.x64_isa&FE_X64_BMI2) isa.target_features|=AIR_FEATURE_BMI2;
+        else isa.target_features&=(uint16_t)~AIR_FEATURE_BMI2;
+      }
     }
     cir_options.target_features=isa.target_features;
     cir_options.use_avx=isa.use_avx!=0;
@@ -784,7 +821,7 @@ int main(int argc,char **argv) {
     o.march_bmi=(isa.target_features&AIR_FEATURE_BMI1)!=0;
     o.march_bmi2=(isa.target_features&AIR_FEATURE_BMI2)!=0;
     o.march_avx512=(isa.target_features&AIR_FEATURE_AVX512F)!=0;
-    if(!preprocess) fprintf(stderr,"aircc: %s\n",air_isa_summary(march,&isa));
+    if(march&&!preprocess) fprintf(stderr,"aircc: %s\n",air_isa_summary(march,&isa));
   }
   if(emit_llvm_ir&&(dep||preprocess||syntax||
        dump_cir||debug||kernel||o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted||
