@@ -58,7 +58,7 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT];
 
 AirSchedTarget air_sched_target_default(AirTarget target) {
   AirSchedTarget t;
-  memset(&t, 0, sizeof t);
+  air_sched_target_init(&t);
   switch (target) {
   case AIR_TARGET_X64_SYSV:
     /* AIR's x86-64 SysV linear-scan allocator keeps callee-saved GPRs for
@@ -3850,6 +3850,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
                              AirSchedStats *stats) {
   if (stats) memset(stats, 0, sizeof *stats);
   if (!f || !tgt || mode == AIR_SCHED_MODE_OFF) return 1;
+  if (!air_sched_target_valid(tgt)) return 0;
   if (!air_can_schedule(f)) return 1;
   if (!f->nb || !f->nv) return 1;
 

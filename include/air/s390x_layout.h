@@ -88,7 +88,7 @@ static void s390x_abi_view_native(S390xAbiView *v) {
 }
 
 static int s390x_abi_view_from_profile(const AirAbiProfile *p, S390xAbiView *v) {
-  if (!p || p->arch != AIR_ARCH_S390X) return 0;
+  if (!p || p->arch != AIR_ARCH_S390X || !air_abi_profile_shape_valid(p)) return 0;
   if (p->n_int_arg_regs > 8 || p->n_fp_arg_regs > 8 ||
       p->n_int_ret_regs < 1 || p->n_fp_ret_regs < 1) return 0;
   for (unsigned i = 0; i < p->n_int_arg_regs; i++)

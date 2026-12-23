@@ -2,6 +2,7 @@
 #pragma once
 #include "ir.h"
 #include "x64_bmi.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -277,6 +278,111 @@ static int air_sysv_ret_valid(unsigned abi, int floating) {
   return abi<=15 && (abi&3) && (abi&3)!=3 && (abi>>2)!=3;
 }
 
+/* Intrinsic field domains of one AirCall descriptor. Context checks such as
+ * argument spans and operand indices stay in air_valid(). This is the
+ * fail-loud boundary for a calls array grown with realloc: a flag byte that
+ * was never written is heap garbage, not a request. */
+static int air_call_descriptor_valid(const AirCall *c) {
+  if (!c) return 0;
+  if (c->ret_f64 > 1 || c->is_vararg > 1 || c->is_short > 2 ||
+      c->has_vargc_val > 1 || c->frame_read_only > 1 ||
+      c->is_self_tail > 1 || c->is_sibling_tail > 1 ||
+      c->x64_skip_rax_setup > 1 || c->x64_ms_abi > 1 || c->x64_tls_gd > 1)
+    return 0;
+  if (!air_sysv_ret_valid(c->sysv_ret_abi, c->ret_f64)) return 0;
+  /* The padded result home only exists for a register result ABI. */
+  if (!c->sysv_ret_abi && c->sysv_ret_offset) return 0;
+  /* The x64 argument-count immediate is encoded in one byte. */
+  if (c->vargc_imm < 0 || c->vargc_imm > 255) return 0;
+  /* A short call names a data/blob entry; -1 is the "none" spelling used by
+   * non-short producers, anything below that is garbage. */
+  if (c->short_data_idx < (c->is_short ? 0 : -1)) return 0;
+  if (c->tls_gd_data_idx < 0) return 0;
+  if (c->x64_tls_gd && (!c->is_short || c->ret_f64 || c->nargs ||
+                        c->is_vararg || c->has_vargc_val))
+    return 0;
+  return 1;
+}
+
+/* Intrinsic field domains of one AirRawAsm descriptor. Byte/relocation
+ * consistency stays in the compile entry, which reports the specific
+ * diagnostic for each malformed fragment. `index` is its position in
+ * AirFunction.asms. */
+static int air_raw_asm_descriptor_valid(const AirRawAsm *a, unsigned index) {
+  (void)index;
+  if (!a) return 0;
+  if (a->x64_fragment > AIR_X64_FRAGMENT_ELF_LABEL) return 0;
+  if (a->contract > 1) return 0;
+  if (a->memory & ~AIR_ASM_MEMORY_MASK) return 0;
+  return 1;
+}
+
+/* Domains of scalar AirFunction descriptor fields a producer can leave as
+   heap garbage. Runs before air_valid() indexes any of the parallel arrays. */
+static int air_function_descriptor_valid(const AirFunction *f) {
+  if (!f) return 0;
+  /* A non-zero count with a missing array is the crash case in every
+   * consumer, including this validator. */
+  if ((f->nv && !f->v) || (f->nb && !f->block) || (f->nvars && !f->vars) ||
+      (f->param_stack && f->argc && !f->param_f64) ||
+      (f->ncalls && !f->calls) ||
+      (f->ncall_args && !f->call_args) || (f->nasms && !f->asms) ||
+      (f->ncir_hazard_certs && !f->cir_hazard_certs))
+    return 0;
+  if (f->nvars > AIR_MAX_VALUES || f->argc > AIR_MAX_VALUES ||
+      f->ncalls > AIR_MAX_VALUES || f->ncall_args > AIR_MAX_VALUES ||
+      f->nasms > AIR_MAX_VALUES || f->nswitches > AIR_MAX_VALUES ||
+      f->nswitch_cases > AIR_MAX_VALUES)
+    return 0;
+  /* A declared capacity below the live count means a later append writes
+   * past the array the producer actually owns. Zero means "borrowed fixed
+   * array" (AIR_LITERAL); a non-zero capacity must cover the count. */
+  if ((f->vcap && f->vcap < f->nv) || (f->bcap && f->bcap < f->nb) ||
+      (f->switchcap && f->switchcap < f->nswitches) ||
+      (f->switch_casecap && f->switch_casecap < f->nswitch_cases) ||
+      (f->varcap && f->varcap < f->nvars) ||
+      (f->callcap && f->callcap < f->ncalls) ||
+      (f->call_argcap && f->call_argcap < f->ncall_args) ||
+      (f->asmcap && f->asmcap < f->nasms) ||
+      (f->param_cap && f->param_cap < f->argc))
+    return 0;
+  /* Flags are 0/1 by contract; a larger byte is an unwritten heap slot. */
+  if (f->ret_f64 > 1 || f->is_vararg > 1 || f->is_aot > 1 || f->use_avx > 1 ||
+      f->enable_unroll > 1 || f->heavy_opt > 1 || f->loop_idioms > 1 ||
+      f->march_explicit > 1 || f->loop_vectorize > 1 ||
+      f->x64_skip_rax_setup > 1 || f->native_schedule_full > 1 ||
+      f->x64_gnu_setjmp > 1 || f->x64_realign_rsp > 1 ||
+      f->x64_no_sse > 1 || f->x64_no_x87 > 1 || f->use_cfg_analysis > 1 ||
+      f->has_setjmp > 1 || f->skip_verify > 1)
+    return 0;
+  if (f->x64_select & ~(AIR_X64_SELECT_FRAME_XOR | AIR_X64_SELECT_NARROW_EQ_MEM |
+                        AIR_X64_SELECT_LABEL_DISPATCH))
+    return 0;
+  if (f->x64_opt_flags & ~(uint32_t)AIR_X64_OPT_KNOWN_MASK) return 0;
+  if (f->target_features & ~(uint16_t)AIR_FEATURE_KNOWN_MASK) return 0;
+  if (!air_sysv_ret_valid(f->sysv_ret_abi, f->ret_f64)) return 0;
+  if (f->npins < 0 || f->npins > 32) return 0;
+  for (int i = 0; i < f->npins; i++)
+    if (f->pin_regs[i] < 0 || f->pin_regs[i] > 31) return 0;
+  /* Frame areas are byte counts. Reject negatives and values that could
+   * overflow when added to a displacement. */
+  if (f->frame_size < 0 || f->neg_span < 0 || f->extra_frame < 0 ||
+      f->frame_size > INT_MAX / 4 || f->neg_span > INT_MAX / 4 ||
+      f->extra_frame > INT_MAX / 4)
+    return 0;
+  if (f->e2k_code_page_offset >= 4096 || (f->e2k_code_page_offset & 7)) return 0;
+  if (f->param_f64)
+    for (unsigned j = 0; j < f->argc; j++)
+      if (f->param_f64[j] > AIR_ARG_XMM128) return 0;
+  if (f->param_restrict)
+    for (unsigned j = 0; j < f->argc; j++)
+      if (f->param_restrict[j] > 1) return 0;
+  for (unsigned j = 0; j < f->nvars; j++)
+    if ((unsigned)f->vars[j].type >= AIR_TYPE_COUNT) return 0;
+  if (f->abi_profile && !air_abi_profile_shape_valid(f->abi_profile)) return 0;
+  return 1;
+}
+
 static inline int air_x64_segment_mode_valid(const AirValue *v) {
   unsigned width=(unsigned)v->aux&15;
   return (width==1||width==2||width==4||width==8) && v->imm<=1 &&
@@ -316,11 +422,34 @@ static inline int air_native_mem_mode_valid(const AirFunction *f, unsigned i) {
 }
 
 static int air_valid(const AirFunction *f) {
+  if (!f || !air_function_descriptor_valid(f)) return 0;
   if (!f->nb || f->nb > AIR_MAX_BLOCKS || f->nv > AIR_MAX_VALUES)
     return 0;
+  /* Every descriptor is checked, including entries no AirValue references:
+   * inline/TCO/PGO passes walk the whole arrays, so an unreferenced entry is
+   * still live input. Shared metadata indices must point into this function
+   * even when no AIR_CALL names the descriptor. */
+  for (unsigned j = 0; j < f->ncalls; j++) {
+    const AirCall *c = &f->calls[j];
+    if (!air_call_descriptor_valid(c)) return 0;
+    if (c->arg_start > f->ncall_args ||
+        c->nargs > f->ncall_args - c->arg_start ||
+        c->vararg_fixed > c->nargs || (!c->is_vararg && c->vararg_fixed))
+      return 0;
+    if (c->has_vargc_val && c->vargc_val >= f->nv) return 0;
+    for (unsigned a = 0; a < c->nargs; a++) {
+      const AirCallArg *arg = &f->call_args[c->arg_start + a];
+      if (arg->val >= f->nv || arg->is_f64 > AIR_ARG_XMM128) return 0;
+      if (arg->on_stack.size &&
+          (arg->is_f64 || !arg->on_stack.align || arg->on_stack.align > 16 ||
+           (arg->on_stack.align & (arg->on_stack.align - 1))))
+        return 0;
+    }
+  }
+  for (unsigned j = 0; j < f->nasms; j++)
+    if (!air_raw_asm_descriptor_valid(&f->asms[j], j)) return 0;
   /* Stack-area offsets are signed displacements. Reject impossible input
      bounds before adding the frame bytes or rounding individual objects. */
-  if(!air_sysv_ret_valid(f->sysv_ret_abi,f->ret_f64))return 0;
   unsigned mem_params=0;
   if(f->param_stack)for(unsigned j=0;j<f->argc;j++) {
     AirStackArg a=f->param_stack[j];
@@ -513,16 +642,12 @@ static int air_valid(const AirFunction *f) {
         if ((unsigned)v->aux >= f->ncalls)
           return 0;
         const AirCall *c = &f->calls[v->aux];
-        if(c->x64_tls_gd && (!c->is_short || c->ret_f64 || c->sysv_ret_abi ||
-                            c->nargs || c->is_vararg || c->has_vargc_val ||
-                            c->is_self_tail || c->short_data_idx<0 ||
-                            c->tls_gd_data_idx<0 || v->type!=AIR_U64 ||
+        if(c->x64_tls_gd && (c->nargs || c->is_self_tail || v->type!=AIR_U64 ||
                             f->npins))
           return 0;
         int home_size=c->sysv_ret_abi==AIR_ABI_COMPLEX_X87?32:16;
-        if(!air_sysv_ret_valid(c->sysv_ret_abi,c->ret_f64) ||
-           (c->sysv_ret_abi && (c->sysv_ret_offset>-home_size ||
-                               -(int64_t)c->sysv_ret_offset>f->frame_size)))return 0;
+        if(c->sysv_ret_abi && (c->sysv_ret_offset>-home_size ||
+                              -(int64_t)c->sysv_ret_offset>f->frame_size))return 0;
         if (!c->is_short && !air_operand_defined(f, b->start, i, v->a))
           return 0;
         if (c->arg_start > f->ncall_args || c->nargs > f->ncall_args-c->arg_start ||

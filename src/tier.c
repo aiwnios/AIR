@@ -1695,6 +1695,23 @@ static int tier_config_import(AirTierConfig *dst, const AirTierConfig *src,
   return 1;
 }
 
+/* Semantic domains after the size-aware import. A caller that declared the
+ * full record without air_tier_config_init() otherwise hands AIR whatever
+ * was on its stack: a byte that is not 0/1 silently enables Tier 3 or direct
+ * patching, and an out-of-range scheduler mode selects a policy by accident. */
+static int tier_config_validate(const AirTierConfig *cfg, AirCompileError *error) {
+  if (!cfg) return 1;
+  if (cfg->enable_t3 > 1 || cfg->direct_patch > 1 || cfg->skip_t1 > 1 ||
+      cfg->disable_unroll > 1 || cfg->disable_slp > 1 ||
+      cfg->disable_jump_thread > 1 || cfg->disable_remat > 1)
+    return air_compile_fail(error, "tier config flag field is not 0 or 1", 0);
+  if (cfg->t1_sched_mode < -1 || cfg->t1_sched_mode > AIR_SCHED_MODE_EGRAPH ||
+      cfg->t2_sched_mode < -1 || cfg->t2_sched_mode > AIR_SCHED_MODE_EGRAPH ||
+      cfg->t3_sched_mode < -1 || cfg->t3_sched_mode > AIR_SCHED_MODE_EGRAPH)
+    return air_compile_fail(error, "tier config scheduler mode is out of range", 0);
+  return 1;
+}
+
 /* The AirTierHost counterpart of tier_config_import(). */
 static int tier_host_import(AirTierHost *dst, const AirTierHost *src,
                             size_t size, AirCompileError *error) {
@@ -1746,6 +1763,7 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
   AirTierConfig cfg_local;
   if (!tier_host_import(&host_local, host, host_size, error)) return NULL;
   if (cfg && !tier_config_import(&cfg_local, cfg, cfg_size, error)) return NULL;
+  if (cfg && !tier_config_validate(&cfg_local, error)) return NULL;
   host = &host_local;
   cfg = cfg ? &cfg_local : NULL;
   if (!air_tier_supported(target)) {

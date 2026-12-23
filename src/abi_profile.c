@@ -181,9 +181,8 @@ AirAbiPreset air_abi_default_preset(AirAbiArch arch, int is_holyc) {
 
 void air_abi_profile_init_preset(AirAbiPreset preset, AirAbiProfile *out) {
   if (!out) return;
-  memset(out, 0, sizeof(*out));
+  air_abi_profile_init(out);
   out->preset = preset;
-  out->argc_reg = AIR_ABI_REG_NONE;
   copy_name(out->name, air_abi_preset_name(preset));
 
   static const uint8_t x64_sysv_int[] = {7, 6, 2, 1, 8, 9}; /* rdi,rsi,rdx,rcx,r8,r9 */
@@ -984,6 +983,7 @@ const char *air_abi_stack_machine_reject(const AirAbiProfile *p) {
 
 int air_abi_push_profile(const AirAbiProfile *profile) {
   if (!profile || g_abi_stack_depth >= AIR_ABI_PROFILE_STACK_DEPTH) return -1;
+  if (!air_abi_profile_shape_valid(profile)) return -1;
   g_abi_stack[g_abi_stack_depth++] = *profile;
   return 0;
 }
@@ -1032,6 +1032,7 @@ static _Thread_local unsigned g_abi_target_depth = 0;
 
 int air_abi_target_push_profile(const AirAbiProfile *profile) {
   if (!profile || g_abi_target_depth >= AIR_ABI_PROFILE_STACK_DEPTH) return -1;
+  if (!air_abi_profile_shape_valid(profile)) return -1;
   g_abi_target_stack[g_abi_target_depth++] = *profile;
   return 0;
 }

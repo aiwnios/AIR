@@ -126,6 +126,7 @@ static int risc_abi_view_from_profile(const AirAbiProfile *p, int rv,
                                       RiscAbiView *v) {
   if (!p) return 0;
   if (p->arch != (rv ? AIR_ARCH_RV64 : AIR_ARCH_AARCH64)) return 0;
+  if (!air_abi_profile_shape_valid(p)) return 0;
   if (p->n_int_arg_regs > 8 || p->n_fp_arg_regs > 8 ||
       p->n_int_ret_regs < 1 || p->n_fp_ret_regs < 1) return 0;
   for (unsigned i = 0; i < p->n_int_arg_regs; i++)

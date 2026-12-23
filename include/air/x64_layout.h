@@ -304,10 +304,7 @@ static void x64_abi_view_native(X64AbiView *v) {
  * anything else keeps the native descriptor. List capacities are the
  * emitter's fixed buffers. */
 static int x64_abi_view_from_profile(const AirAbiProfile *p, X64AbiView *v) {
-  if (!p || p->arch != AIR_ARCH_X86_64) return 0;
-  if (p->n_int_arg_regs > 8 || p->n_fp_arg_regs > 8 ||
-      p->n_int_ret_regs > 2 || p->n_fp_ret_regs > 2)
-    return 0;
+  if (!p || p->arch != AIR_ARCH_X86_64 || !air_abi_profile_shape_valid(p)) return 0;
   memset(v, 0, sizeof *v);
   v->explicit_profile = 1;
   v->n_int_args = p->n_int_arg_regs;
