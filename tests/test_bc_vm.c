@@ -11,6 +11,7 @@
 #include "air/bc_vm.h"
 #include "air/bytecode.h"
 #include "air/interpret.h"
+#include "air/sort.h"
 #include "air/text.h"
 #include <assert.h>
 #include <stdint.h>
@@ -2224,6 +2225,9 @@ static int cmp_pair(const void *pa, const void *pb) {
   const HeapBlock *a = pa, *b = pb;
   return (a->addr > b->addr) - (a->addr < b->addr);
 }
+/* Addresses are unique among live guest blocks; stability is irrelevant. */
+static inline int heap_block_less(HeapBlock a, HeapBlock b) { return a.addr < b.addr; }
+AIR_DEFINE_SORT(heap_block_sort, HeapBlock, heap_block_less)
 
 static void stamp_block(AirBcVm *vm, uint64_t base, size_t n, unsigned seed) {
   for (size_t k = 0; k < n; ++k)
@@ -2254,7 +2258,7 @@ static void test_guest_heap(void) {
   /* Payloads never overlap: sort by address and require gaps. */
   HeapBlock order[N];
   memcpy(order, blocks, sizeof order);
-  qsort(order, N, sizeof *order, cmp_pair);
+  heap_block_sort(order, N);
   for (unsigned i = 1; i < N; ++i)
     assert(order[i - 1].addr + order[i - 1].size <= order[i].addr);
 

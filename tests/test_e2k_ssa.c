@@ -3,6 +3,7 @@
 #endif
 #include "air/air.h"
 #include "air/e2k.h"
+#include "air/sort.h"
 #include "../src/e2k_decode.h"
 #if defined(__e2k__) || defined(__e2k)
 #define NATIVE 1
@@ -226,6 +227,8 @@ static int by_u64(const void *x,const void *y) {
   uint64_t a=*(const uint64_t*)x,b=*(const uint64_t*)y;
   return (a>b)-(a<b);
 }
+static inline int u64_less(uint64_t a,uint64_t b) { return a < b; }
+AIR_DEFINE_SORT(u64_sort, uint64_t, u64_less)
 static void measure(unsigned opt) {
   puts("ssa,shape,compile_ns,hot_ticks,bytes,packets,alsa,frame,gprs,spill_l,spill_s,"
        "frame_l,frame_s,homes,merge_live_ins");
@@ -247,8 +250,8 @@ static void measure(unsigned opt) {
       for (unsigned n=0;n<1024;++n) (void)invoke(&img,in);
       run[j]=ticks()-begin;
     }
-    qsort(compilation,SAMPLES,sizeof(uint64_t),by_u64);
-    qsort(run,SAMPLES,sizeof(uint64_t),by_u64);
+    u64_sort(compilation,SAMPLES);
+    u64_sort(run,SAMPLES);
     const AirE2kStats *s=&img.stats;
     printf("%u,%s,%"PRIu64",%.3f,%zu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
         opt,names[shape],compilation[SAMPLES/2],run[SAMPLES/2]/1024.0,

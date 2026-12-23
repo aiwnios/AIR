@@ -5,6 +5,7 @@
 #endif
 #include "air/air.h"
 #include "air/e2k.h"
+#include "air/sort.h"
 #include "../src/e2k_decode.h"
 #if defined(__e2k__) || defined(__e2k)
 #define NATIVE 1
@@ -366,6 +367,8 @@ static int by_u64(const void *a,const void *b) {
   uint64_t x=*(const uint64_t*)a,y=*(const uint64_t*)b;
   return (x>y)-(x<y);
 }
+static inline int u64_less(uint64_t a,uint64_t b) { return a < b; }
+AIR_DEFINE_SORT(u64_sort, uint64_t, u64_less)
 static void measure(unsigned factor, unsigned fixed) {
   uint64_t input[4]={0,0,UINT64_C(0x671f0385cb),0};
   static uint64_t a[DATA], expected[DATA];
@@ -386,7 +389,7 @@ static void measure(unsigned factor, unsigned fixed) {
       }
       compile_seq[j]=(ns()-begin)/64;
     }
-    qsort(compile_seq,SAMPLES,sizeof(uint64_t),by_u64);
+    u64_sort(compile_seq,SAMPLES);
     const unsigned span[]={1,4,8,16,64,256,1024,2048};
     for (unsigned q=0;q<sizeof span/sizeof span[0];++q) {
       input[1]=fixed?fixed:span[q];
@@ -410,8 +413,8 @@ static void measure(unsigned factor, unsigned fixed) {
         for (unsigned i=0;i<repeats;++i) (void)invoke(&im,input);
         hot[j]=cycles()-tick;
       }
-      qsort(hot,SAMPLES,sizeof(uint64_t),by_u64);
-      qsort(cold,SAMPLES,sizeof(uint64_t),by_u64);
+      u64_sort(hot,SAMPLES);
+      u64_sort(cold,SAMPLES);
       double each=hot[SAMPLES/2]/(double)((4096/(input[1]<16?16:input[1]))*input[1]);
       printf("%u,%u,%u,%"PRIu64",%.3f,%"PRIu64",%zu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
         factor,k,(unsigned)input[1],cold[SAMPLES/2],each,compile_seq[SAMPLES/2],im.mc.size,
