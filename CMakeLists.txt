@@ -325,15 +325,15 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_march_cross COMMAND "${CMAKE_CURRENT_BINARY_DIR}/aircc"
       --target=aarch64-linux-gnu -march=native -fsyntax-only "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/march_smoke.c")
     set_tests_properties(air_c23_march_cross PROPERTIES WILL_FAIL TRUE)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/backend/check_aircc_rv64.py")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/check_aircc_rv64.py")
       add_test(NAME air_c23_cross_rv64 COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/backend/check_aircc_rv64.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/check_aircc_rv64.py"
         --aircc "$<TARGET_FILE:aircc>")
       set_tests_properties(air_c23_cross_rv64 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endif()
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/backend/check_aircc_aarch64.py")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/check_aircc_aarch64.py")
       add_test(NAME air_c23_cross_aarch64 COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/backend/check_aircc_aarch64.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/backend/check_aircc_aarch64.py"
         --aircc "$<TARGET_FILE:aircc>")
       set_tests_properties(air_c23_cross_aarch64 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endif()
@@ -1706,7 +1706,7 @@ if(AIR_BUILD_TESTS)
   # Checked-in generated tables must match their generators. The generators
   # live in the monorepo root tools/ directory, which a standalone AIR export
   # does not have, so skip the checks there.
-  set(AIR_MONOREPO_TOOLS "${CMAKE_CURRENT_SOURCE_DIR}/../tools")
+  set(AIR_MONOREPO_TOOLS "${CMAKE_CURRENT_SOURCE_DIR}/tools")
   if(Python3_Interpreter_FOUND AND EXISTS "${AIR_MONOREPO_TOOLS}/gen_x64_opcodes.py")
     foreach(mode IN ITEMS generate-guest generate-legacy generate-vex)
       add_test(NAME air_generated_x64_${mode}
