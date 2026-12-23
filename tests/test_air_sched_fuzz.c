@@ -133,6 +133,8 @@ static int64_t interp_air(const AirFunction *f, const int64_t *args,
       case AIR_COPY: res = a; break;
       case AIR_NEG: res = 0ULL - a; break;
       case AIR_BNOT: res = ~a; break;
+      case AIR_ZEXT: res = mask_width(a, (unsigned)v->aux, 0); break;
+      case AIR_SEXT: res = mask_width(a, (unsigned)v->aux, 1); break;
       case AIR_ZERO: res = (a == 0) ? 1ULL : 0ULL; break;
       case AIR_ADD: res = a + bv; break;
       case AIR_SUB: res = a - bv; break;
