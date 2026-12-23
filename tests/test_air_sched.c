@@ -490,7 +490,7 @@ static unsigned cert_win_position(const AirFunction *f, unsigned op) {
 }
 
 static void test_cir_hazard_certificate_win(void) {
-  CertWinFixture fx;
+  CertWinFixture fx = {0};
   cert_win_build(&fx, 12);
   unsigned win_ids[1 + 12];
   win_ids[0] = fx.store;
@@ -520,7 +520,7 @@ static void test_cir_hazard_certificate_win(void) {
   assert(st_cert.cert_edges_skipped >= 12 && st_cert.apter64_regions == 1);
   /* Measured effect: the false-alias edge no longer constrains the order. */
   /* CSR window (> 64 values) consumes the same certificate. */
-  CertWinFixture big;
+  CertWinFixture big = {0};
   cert_win_build(&big, 16);
   big.f.block_counts = big.counts; /* hot block: bidirectional, CSR window */
   unsigned big_ids[1 + 16];
