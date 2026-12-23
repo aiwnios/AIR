@@ -1302,7 +1302,10 @@ static const char *validate_function(const AirFunction *f,int native_memory,int 
   if (f->is_vararg || f->nasms || f->npins<0 || f->npins>32 ||
       (f->npins && !has_context) || f->bc_fail_fn)
     return "JVM does not support native ABI, varargs, asm or bounds callbacks";
-  if (!air_valid(f)) return "invalid AIR function for JVM";
+  /* JVM image producers (e.g. HCRT) carry reserved negative short_data_idx
+   * pseudo calls that their class emitter consumes via method->addresses, not
+   * via the data table. JVM codegen never indexes short_data_idx directly. */
+  if (!air_valid_jvm_image(f)) return "invalid AIR function for JVM";
   return NULL;
 }
 

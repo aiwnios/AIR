@@ -376,9 +376,38 @@ static void test_tier_config_domains(void) {
   assert(st.frees >= 1);
 }
 
+/* JVM HCRT image IR carries reserved negative short-call indices for its
+ * variadic argv pseudo calls. Only air_valid_jvm_image() admits them; native
+ * air_valid() must keep rejecting every negative short_data_idx. */
+static void test_jvm_image_pseudo_calls(void) {
+  for (int idx = AIR_SHORT_PSEUDO_MIN; idx <= AIR_SHORT_NONE; ++idx) {
+    AirCall c;
+    air_call_init(&c);
+    c.is_short = 1;
+    c.short_data_idx = idx;
+    Fx x;
+    with_call(&x, &c);
+    assert(!air_valid(&x.f));
+    assert(air_valid_jvm_image(&x.f));
+  }
+  AirCall c;
+  air_call_init(&c);
+  c.is_short = 1;
+  c.short_data_idx = AIR_SHORT_PSEUDO_MIN - 1;
+  Fx x;
+  with_call(&x, &c);
+  assert(!air_valid(&x.f));
+  assert(!air_valid_jvm_image(&x.f));
+  c.is_short = 0;
+  c.short_data_idx = -2;
+  with_call(&x, &c);
+  assert(!air_valid_jvm_image(&x.f));
+}
+
 int main(void) {
   test_init_helpers();
   test_call_domains();
+  test_jvm_image_pseudo_calls();
   test_raw_asm_domains();
   test_function_domains();
   test_abi_profile_shape();
