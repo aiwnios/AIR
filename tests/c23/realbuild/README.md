@@ -153,3 +153,32 @@ same command with `--reflection` to test whole-translation-unit descriptor
 collection under the same budgets. CI runs both commands serially, in
 separate processes for independent peak RSS, and requires the explicit mode
 to produce a valid ARRF reflection registry as well as a working SQLite object.
+
+## AArch64 compiler corpus (`air-arm64.yml`)
+
+`tests/c23/realbuild/arm64_regression.py` compiles the pinned corpus in
+`arm64_regression/CORPUS.tsv` (Lua, zlib, TinyCC, cJSON, xxHash) with every
+available compiler arm, requires the produced programs to agree on stdout,
+and records `.text` size, binary size, compile CPU and runtime per arm as
+`receipt.json` plus a Markdown table.
+
+The C23 compiler is still x86-64-host-only, so the `AIR AArch64` workflow
+builds a static AIRcc on an x86-64 runner, then runs it under `qemu-x86_64`
+on the native ARM64 runner while targeting `aarch64-linux-gnu`; the corpus
+binaries it produces run natively. Native GCC, Clang and TinyCC (package or
+source build) form the comparison arms. AIR's own AArch64 backend tests run
+natively in the same workflow.
+
+On an ARM64 host with AIRcc available:
+
+```sh
+python3 tests/c23/realbuild/arm64_regression.py \
+  --out arm64-corpus-receipt --cc-air /path/to/aircc \
+  --cc-gcc gcc --cc-clang clang
+```
+
+Cross-checking from an x86-64 host (foreign host allowed, corpus binaries
+run under QEMU) uses `--cc-gcc aarch64-linux-gnu-gcc`,
+`--cc-clang "clang --target=aarch64-linux-gnu"`,
+`--link-cc aarch64-linux-gnu-gcc` and
+`--run-prefix "qemu-aarch64 -L /usr/aarch64-linux-gnu"`.

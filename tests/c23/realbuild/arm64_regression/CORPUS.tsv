@@ -1,0 +1,5 @@
+lua	1ab3208a1fceb12fca8f24ba57d6e13c5bff15e3	https://github.com/lua/lua
+zlib	51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf	https://github.com/madler/zlib
+tinycc	79ba990875c3c316f8cd06672896063e38f40887	https://github.com/TinyCC/tinycc
+cjson	c859b25da02955fef659d658b8f324b5cde87be3	https://github.com/DaveGamble/cJSON
+xxhash	e626a72bc2321cd320e953a0ccf1584cad60f363	https://github.com/Cyan4973/xxHash

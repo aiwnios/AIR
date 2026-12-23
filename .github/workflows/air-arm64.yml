@@ -1,0 +1,156 @@
+name: AIR AArch64
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The ARM64 hosted runners are native AArch64. AIR's C23 compiler still
+# requires an x86-64 host (cmake/AirC23.cmake), so it is built on x86-64 and
+# its AArch64 output is exercised on the ARM64 runner, while AIR's own
+# AArch64 runtime tests run natively.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  aircc-x86_64:
+    name: AIRcc bundle for AArch64 cross compilation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+      - name: Configure and build a static AIRcc
+        run: |
+          cmake -S . -B build-aircc -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DAIR_BUILD_C23=ON -DAIR_BUILD_TESTS=OFF -DAIR_BUILD_TOOLS=ON \
+            -DCMAKE_EXE_LINKER_FLAGS=-static
+          cmake --build build-aircc --parallel 4 --target aircc
+      - name: Stage the compiler bundle
+        run: |
+          mkdir -p aircc-bundle
+          cp build-aircc/aircc build-aircc/airc23-fe aircc-bundle/
+          cp -R build-aircc/air-c23-include aircc-bundle/
+          cp build-aircc/libaircc-memory.a build-aircc/libaircc-posit.a aircc-bundle/
+          file aircc-bundle/aircc aircc-bundle/airc23-fe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aircc-x86_64-static
+          path: aircc-bundle
+          retention-days: 7
+
+  arm64-native:
+    name: Native AArch64 AIR tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build
+      - name: Configure AIR (Release, tests on)
+        # AIR_BUILD_C23 stays off: the C23 compiler is x86-64-host-only at
+        # main. Its AArch64 output is covered by the corpus job instead.
+        run: |
+          cmake -S . -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DAIR_BUILD_TESTS=ON -DAIR_BUILD_TOOLS=ON
+      - name: Build the AArch64 test subset
+        # The x86-only freestanding memory/math/crypto/bit libraries keep the
+        # full `all` target from building on AArch64; these targets only need
+        # AIR::air plus the AArch64 text emitter.
+        run: |
+          cmake --build build-arm64 --parallel 4 --target \
+            airc test_arm64_isel test_arm64_logical_fields \
+            test_air_cfg test_air_inline test_air_sort test_air_sort_merge \
+            test_air_ssa test_risc_offsets test_risc_frame_vars \
+            test_air_atomic_rmw_wire test_air_asm_contract \
+            test_text_run test_full_run
+      - name: Run the AArch64 CTest subset
+        run: |
+          ctest --test-dir build-arm64 --output-on-failure --no-tests=error \
+            --output-junit "$PWD/arm64-ctest.xml" -R '^(arm64_isel|arm64_logical_fields|air_cfg|air_inline|air_sort|air_sort_merge|air_ssa|risc_offsets|risc_frame_vars|air_atomic_rmw_wire|air_asm_contract|air_text)$'
+      - name: Upload the CTest receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: air-arm64-ctest
+          path: arm64-ctest.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  arm64-corpus:
+    name: AArch64 compiler corpus (AIRcc, GCC, Clang, TinyCC)
+    runs-on: ubuntu-24.04-arm
+    needs: aircc-x86_64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install corpus dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils clang gcc git make python3 qemu-user-static
+          # TinyCC is optional; arm64_regression.py builds it from source.
+          if apt-cache show tcc >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends tcc
+          fi
+      - name: Provide native AArch64 tool names for AIRcc
+        # AIRcc runs under qemu-x86_64 but targets AArch64, so its default
+        # aarch64-linux-gnu-* tools are the native ARM64 ones.
+        run: |
+          mkdir -p "$RUNNER_TEMP/aarch64-tools"
+          for tool in as ar ld nm objcopy objdump readelf strip; do
+            ln -sf "$(command -v "$tool")" "$RUNNER_TEMP/aarch64-tools/aarch64-linux-gnu-$tool"
+          done
+          ln -sf "$(command -v gcc)" "$RUNNER_TEMP/aarch64-tools/aarch64-linux-gnu-gcc"
+          echo "$RUNNER_TEMP/aarch64-tools" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: aircc-x86_64-static
+          path: aircc-bundle
+      - name: Prepare the emulated AIRcc frontend
+        # aircc is x86-64 under qemu-x86_64, but it exec()s its frontend; the
+        # wrapper keeps that child under qemu without needing binfmt_misc.
+        run: |
+          chmod +x aircc-bundle/aircc aircc-bundle/airc23-fe
+          cat > "$RUNNER_TEMP/airc23-fe-qemu" <<EOF
+          #!/bin/sh
+          exec qemu-x86_64 "$PWD/aircc-bundle/airc23-fe" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/airc23-fe-qemu"
+          {
+            echo "AIRC23_FE=$RUNNER_TEMP/airc23-fe-qemu"
+            echo "AIRC23_INCLUDE=$PWD/aircc-bundle/air-c23-include"
+          } >> "$GITHUB_ENV"
+      - name: Run the AArch64 compiler corpus
+        run: |
+          # Known AArch64 target gaps at main: Lua reaches glibc's
+          # __uint128_t in asm/sigcontext.h and xxHash returns the
+          # XXH128_hash_t aggregate by value. Both are tracked as xfail so a
+          # new failure anywhere else still fails the job.
+          python3 tests/c23/realbuild/arm64_regression.py \
+            --out arm64-corpus-receipt \
+            --source-cache "$RUNNER_TEMP/air-arm64-corpus" \
+            --cc-air "qemu-x86_64 $PWD/aircc-bundle/aircc" \
+            --cc-gcc gcc --cc-clang clang \
+            --required gcc,air \
+            --xfail lua:air,xxhash:air \
+            --jobs 4
+      - name: Upload the corpus receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: air-arm64-corpus-receipt
+          path: arm64-corpus-receipt
+          if-no-files-found: warn
+          retention-days: 7
