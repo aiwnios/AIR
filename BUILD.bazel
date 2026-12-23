@@ -41,7 +41,11 @@ genrule(
 cc_library(
     name = "headers",
     hdrs = glob(["include/air/**/*.h", "include/air/**/*.def"]),
-    textual_hdrs = [":air_generate_rewrite_rules", "include/air/bootstrap/rewrite_expr.inc"],
+    textual_hdrs = [
+        ":air_generate_rewrite_rules",
+        "include/air/bootstrap/rewrite_expr.inc",
+        "include/air/generated/rv64_storage_opcodes.inc",
+    ],
     # One catalog, one generator, two embeddings: the build-tree C by default
     # or the checked-in snapshot for the Python-free C bootstrap.
     defines = select({
@@ -91,6 +95,44 @@ cc_library(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [":headers", ":integer_rewrite_rules"],
+)
+
+cc_library(
+    name = "assemblair_holyc_host",
+    srcs = [
+        "c23/ias/ias_x64.c",
+        "c23/ias/ias_x64.h",
+        "tools/assemblair/aarch64_forms.inc",
+        "tools/assemblair/assemblair.c",
+        "tools/assemblair/assemblair.h",
+        "tools/assemblair/assemblair_ir.h",
+        "tools/assemblair/contract.c",
+        "tools/assemblair/contract.h",
+        "tools/assemblair/e2k_source_rows.inc",
+        "tools/assemblair/effects.c",
+        "tools/assemblair/effects.h",
+        "tools/assemblair/holyc_host.c",
+        "tools/assemblair/inline_asm.c",
+        "tools/assemblair/s390x_scalar_rows.inc",
+        "tools/assemblair/source.c",
+        "tools/assemblair/source.h",
+        "tools/assemblair/target_aarch64.c",
+        "tools/assemblair/target_e2k.c",
+        "tools/assemblair/target_fixup.c",
+        "tools/assemblair/target_rv64.c",
+        "tools/assemblair/target_s390x.c",
+        "tools/assemblair/target_scan.h",
+        "tools/assemblair/targets.h",
+    ],
+    hdrs = [
+        "tools/assemblair/holyc_host.h",
+    ],
+    textual_hdrs = [
+        "c23/ias/x64_legacy_forms.c",
+        "c23/ias/x64_vex_forms.c",
+    ],
+    includes = ["tools/assemblair"],
+    deps = [":air", ":headers"],
 )
 
 cc_binary(
