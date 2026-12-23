@@ -636,6 +636,10 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_early_leaf.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
       set_tests_properties(air_c23_x64_early_leaf PROPERTIES SKIP_RETURN_CODE 77)
+      add_test(NAME air_c23_private_dispatch_byte COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private_dispatch_byte.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}" "$<BOOL:${AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE}>")
+      set_tests_properties(air_c23_private_dispatch_byte PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
       add_test(NAME air_c23_x64_add_immediate COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_add_immediate.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")

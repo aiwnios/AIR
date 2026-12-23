@@ -1378,9 +1378,18 @@ static unsigned cir_phi_lower(Fn *s,const CirInst *i,const AirCirPhiGroup *p,
 #include "cir_air_loop.inc"
 #endif
 
+#ifndef AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
+#define AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE 0
+#endif
+#if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
+#include "cir_air_private_slice.inc"
+#endif
 static void translate(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;prepare(s);
   cir_stage_shared_function(s);
+#if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
+  SlicePlan slices={0};slice_plan(s,&slices);
+#endif
   size_t shared_cursor=0;
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP
   AirCirLoopSlot loop={0};
@@ -1433,6 +1442,10 @@ static void translate(Fn *s) {
   for(unsigned j=1;j<=c->len;j++) {
     unsigned bi=s->blockmap[j];AirBlock *out=&f->block[bi];const CirBlock *b=&c->blocks[j-1];s->cur=j;
     out->start=f->nv;s->at=b->inst[0].loc;s->stored_local=0;
+#if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
+    CirId pred=slices.blocks?slices.blocks[j].pred:0;
+    CirId slice_home=(j!=1&&pred&&pred!=UINT_MAX)?slices.blocks[pred].stored:0;
+#endif
     if(j==1) {
       if(s->memret)s->retbuf=put(s,AIR_ARG,AIR_U64,0,0,0,0);
       /* Capture physical parameter registers before reconstructing any
@@ -1486,6 +1499,12 @@ static void translate(Fn *s) {
 #endif
     for(size_t k=0;k+1<b->len;k++){
       const CirInst *i=&b->inst[k];s->at=i->loc;
+#if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
+      if(slice_home){
+        unsigned n=slice_lower(s,&slices,slice_home,i,b->len-1-k);
+        if(n){k+=n-1;continue;}
+      }
+#endif
       s->cur_shared_node=s->shared_cir
         ?air_cir_node(s->shared_cir,(int32_t)(shared_cursor+k)+1):NULL;
 #if AIR_EXPERIMENTAL_SHARED_CIR_COLUMNS
@@ -1595,6 +1614,9 @@ static void translate(Fn *s) {
     if(loop.ready)loop_pos+=(uint32_t)b->len;
 #endif
   }
+#if AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
+  slice_free(&slices);
+#endif
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP
   if(loop.ready&&air_cir_loop_publish(f,&loop,&loop_bind)&&getenv("AIWN_SHARED_CIR_LOOP_TRACE"))
     fprintf(stderr,"shared-cir-loop: C23 %s stores=2 reads=%u\n",c->name,loop.nread);
