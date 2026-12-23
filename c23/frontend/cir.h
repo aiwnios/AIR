@@ -274,6 +274,7 @@ typedef struct {
   /* Same-block private definitions: explicit all, automatic dispatch, or off. */
   uint8_t block_provenance;
   uint8_t x64_select; /* Native C AOT selector mask. */
+  bool dispatch_homes; /* Opt-in persistent homes for switch dispatch. */
   bool var_home_reuse; /* Experimental whole-CFG callee-save home sharing. */
   bool graph_labels; /* Admit verified block-leading label dispatch to graph allocation. */
   bool call_affinity; /* Experimental outgoing SysV GPR hints; off by default. */

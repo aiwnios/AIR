@@ -1,0 +1,84 @@
+"""Private, call-live switch locals and negative controls for SysV x64."""
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import tempfile
+
+cc = Path(sys.argv[1]).resolve()
+on = "--air-c-dispatch-homes"
+off = "--no-air-c-dispatch-homes"
+
+
+def dispatch(name, decl="unsigned x = seed;", pre="", call="mix(seed)", cases=64):
+    arms = "\n".join(f"case {i}: x = x * {2*i+1}u + {i}; break;" for i in range(cases))
+    return f"""
+unsigned {name}(unsigned seed) {{
+    {decl}
+    {pre}
+    for (unsigned j = 0; j < 5; ++j) {{
+        switch (({call}+j)&63) {{
+            {arms}
+            default: x ^= 17;
+        }}
+    }}
+    return x;
+}}
+"""
+
+
+unit = """
+extern unsigned mix(unsigned);
+extern void touch(unsigned *);
+""" + dispatch("hot") + dispatch("escape", pre="touch(&x);") + dispatch(
+    "observable", decl="volatile unsigned x = seed;"
+) + dispatch("small", cases=63) + dispatch("no_call", call="seed") + dispatch(
+    "bypass", decl="unsigned x;", pre="if (seed) x = seed;"
+)
+# bypass has a path without a definition. Never execute that path.
+driver = """
+#include <stdio.h>
+unsigned hot(unsigned), escape(unsigned), observable(unsigned), small(unsigned);
+unsigned no_call(unsigned), bypass(unsigned);
+unsigned mix(unsigned x) { return x * 1664525u + 1013904223u; }
+void touch(unsigned *x) { *x ^= 0xDEADBEEFu; }
+int main(void) {
+    unsigned h = 0;
+    for (unsigned i = 1; i <= 4096; ++i) {
+        h = mix(h + hot(i)) ^ escape(i);
+        h = mix(h + observable(i)) ^ small(i);
+        h = mix(h + no_call(i)) ^ bypass(i);
+    }
+    printf("%u\\n", h);
+}
+"""
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "unit.c").write_text(unit)
+    (root / "main.c").write_text(driver)
+
+    def run(*cmd):
+        return sp.check_output(cmd, cwd=root, text=True)
+
+    def obj(*flags):
+        run(cc, *flags, "-c", "unit.c", "-o", "unit.o")
+        return (root / "unit.o").read_bytes()
+
+    run("cc", "-O2", "main.c", "unit.c", "-o", "oracle")
+    expected = run("./oracle")
+    for tier in ("-O2", "-O3"):
+        default = obj(tier)
+        assert default == obj(tier, on, off)
+        for veto in ("--no-air-c-scoped-mem2reg", "--no-air-c-block-provenance",
+                     "--no-air-var-home-reuse", "-g", "-fasynchronous-unwind-tables"):
+            assert obj(tier, veto) == obj(tier, on, veto), (tier, veto)
+        run(cc, tier, on, "-S", "-fverbose-asm", "unit.c", "-o", "unit.s")
+        text = (root / "unit.s").read_text()
+        assert re.findall(r"AIR C dispatch homes (\w+): call-live=(\d+)", text) == [("hot", "1")]
+        enabled = obj(tier, off, on)
+        assert enabled != default and enabled == obj(tier, on)
+        run("cc", "-O2", "main.c", "unit.o", "-o", "app")
+        assert run("./app") == expected
+    assert obj("-O1") == obj("-O1", on)

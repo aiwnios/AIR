@@ -1,10 +1,10 @@
 /* Experimental bounded C object promotion. Only private, full-width entry
- * locals with a definition on every reachable read path and no live value
- * across any call are considered. No changes to unrelated memory operations.
+ * locals with a definition on every reachable read path are considered.
+ * Ordinary call-live values require explicit admission below.
  * Opaque control, debug/unwind and unsupported source ops are filtered before
  * this planner. No mutations to Fn until all allocation/CFG checks succeed. */
 static void plan_scoped_mem2reg(Fn *s) {
-  enum { MAX_BLOCKS=1024, MAX_VALUES=65536, MAX_SLOTS=2048, MAX_EDGES=4096,
+  enum { DISPATCH_CASES=64, HOT_ACCESSES=64, MAX_BLOCKS=1024, MAX_VALUES=65536, MAX_SLOTS=2048, MAX_EDGES=4096,
          MAX_PASSES=64, WORDS=MAX_SLOTS/64 };
   typedef uint64_t Bits[WORDS];
   typedef struct { unsigned from, to, next_out, next_in; } Edge;
@@ -13,7 +13,13 @@ static void plan_scoped_mem2reg(Fn *s) {
     bool reached;
     Bits defs, needs, out, live;
   } BlockInfo;
-  typedef struct { Value *v; CirType type; unsigned first_access; bool crosses_blocks,decl_seen; } Slot;
+  typedef struct {
+    Value *v;
+    CirType type;
+    unsigned first_access;
+    uint8_t accesses;
+    bool crosses_blocks,decl_seen;
+  } Slot;
   const CirFn *c=s->src;
   if(c->len<2||c->len>MAX_BLOCKS||c->next_id>MAX_VALUES)return;
   BlockInfo *blocks=calloc(c->len,sizeof *blocks);
@@ -21,6 +27,7 @@ static void plan_scoped_mem2reg(Fn *s) {
   unsigned *by_id=calloc(c->next_id,sizeof *by_id), *queue=calloc(c->len,sizeof *queue);
   Slot *slots=calloc(MAX_SLOTS+1,sizeof *slots);
   unsigned count=0,nedges=0,nindirect=0;
+  bool dispatch=false;
   unsigned indirect_src[MAX_BLOCKS];
   Bits candidates={0},reads={0},inner={0};
   Bits *birth=NULL;bool labelled=false;
@@ -66,6 +73,9 @@ static void plan_scoped_mem2reg(Fn *s) {
     else if(term->op==CIR_JUMP)n=1;
     else if(term->op==CIR_SWITCH){
       if(!term->dispatch||term->dispatch->count>=MAX_EDGES)goto done;
+      /* Prefer high fan-out dispatch inside the body. An entry switch
+         runs only once per invocation and rarely amortizes extra saves. */
+      if(s->dispatch_homes && b && term->dispatch->count>=DISPATCH_CASES)dispatch=true;
       n=(unsigned)term->dispatch->count+1;
     }else if(term->op==CIR_INDIRECT_JUMP){
       /* A computed goto can enter any labelled block. Keep the explicit
@@ -108,6 +118,7 @@ static void plan_scoped_mem2reg(Fn *s) {
           birth[b][word]|=bit;
         }
       }
+      if(s->dispatch_homes && slot->accesses<HOT_ACCESSES)++slot->accesses;
       slot->type=i->type;
       if(!slot->first_access)slot->first_access=b+1;
       else slot->crosses_blocks|=slot->first_access!=b+1;
@@ -222,6 +233,23 @@ static void plan_scoped_mem2reg(Fn *s) {
       unsigned k=by_id[i->a];if(!k)continue;
       unsigned w=(k-1)/64;uint64_t bit=UINT64_C(1)<<((k-1)%64);
       if(i->op==CIR_STORE)live[w]&=~bit;else live[w]|=bit&candidates[w];
+    }
+  }
+  /* A large switch alone does not justify reserving a persistent home.
+     Require a frequently accessed entry object live through an ordinary
+     call. The use count is only a cost heuristic. local_use rejected every
+     escape, partial access and volatile use, and the must-def solve above
+     proves a full definition on every read path. A call can modify the
+     pointee but cannot reach the slot. SysV VSET/VGET preserve it in a
+     nonvolatile home or a private spill slot even if coloring declines. */
+  for(unsigned i=1;dispatch && i<=entry_count;++i){
+    unsigned w=(i-1)/64;
+    uint64_t bit=UINT64_C(1)<<((i-1)%64);
+    if((bit&candidates[w]&call_live[w]) && slots[i].accesses>=HOT_ACCESSES){
+      s->block_provenance=true;
+      s->f.x64_opt_flags|=AIR_X64_OPT_VAR_HOME_REUSE;
+      ++s->dispatch_promoted;
+      call_live[w]&=~bit;
     }
   }
   for(unsigned i=1;i<=count;++i){

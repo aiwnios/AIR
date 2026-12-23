@@ -117,7 +117,8 @@ int main(int argc,char **argv) {
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0;
-  bool call_affinity=false, var_home_reuse=false;
+  bool call_affinity=false;
+  int var_home_reuse=0;
   unsigned select_enable=0, select_disable=0;
   int block_provenance=0; /* unset: dispatch-only at -O3 */
   bool inner_mem2reg=false;
@@ -324,8 +325,10 @@ int main(int argc,char **argv) {
     else if(x64_selector_option(a,&select_enable,&select_disable)) { /* consumed */ }
     else if(!strcmp(a,"--air-c-block-provenance")) block_provenance=1;
     else if(!strcmp(a,"--no-air-c-block-provenance")) block_provenance=-1;
-    else if(!strcmp(a,"--air-var-home-reuse")) var_home_reuse=true;
-    else if(!strcmp(a,"--no-air-var-home-reuse")) var_home_reuse=false;
+    else if(!strcmp(a,"--air-c-dispatch-homes")) cir_options.dispatch_homes=true;
+    else if(!strcmp(a,"--no-air-c-dispatch-homes")) cir_options.dispatch_homes=false;
+    else if(!strcmp(a,"--air-var-home-reuse")) var_home_reuse=1;
+    else if(!strcmp(a,"--no-air-var-home-reuse")) var_home_reuse=-1;
     else if(!strcmp(a,"--air-call-affinity")) call_affinity=true;
     else if(!strcmp(a,"--no-air-call-affinity")) call_affinity=false;
     else if(!strcmp(a,"--air-c-inner-mem2reg")) inner_mem2reg=true;
@@ -639,7 +642,8 @@ int main(int argc,char **argv) {
   cir_options.block_provenance=opt_tier>=2 && block_provenance>0
     ? CIR_HOME_BLOCK_ALL : (opt_tier>=3 && !block_provenance
     ? CIR_HOME_BLOCK_DISPATCH : CIR_HOME_BLOCK_OFF);
-  cir_options.var_home_reuse=var_home_reuse;
+  cir_options.var_home_reuse=var_home_reuse>0;
+  cir_options.dispatch_homes &= cir_options.scoped_mem2reg&&block_provenance>=0&&var_home_reuse>=0;
   cir_options.inner_mem2reg=inner_mem2reg&&opt_tier>=2;
   cir_options.graph_labels=graph_labels;
   cir_options.graph_regalloc=graph_regalloc<0 ? opt_tier==3 : graph_regalloc!=0;

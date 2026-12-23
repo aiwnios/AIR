@@ -303,6 +303,7 @@ static const char *const frontend_flags[]={
     "--air-x64-frame-xor","--no-air-x64-frame-xor",
     "--air-x64-narrow-eq-mem","--no-air-x64-narrow-eq-mem",
     "--air-x64-label-dispatch","--no-air-x64-label-dispatch",
+    "--air-c-dispatch-homes","--no-air-c-dispatch-homes",
     "--air-var-home-reuse","--no-air-var-home-reuse",
     "--air-vector-ssa","--no-air-vector-ssa",
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
@@ -1498,6 +1499,7 @@ static void help(void) {
          "  -MD, -MMD, -MF, -MT, -MQ, -MP\n"
          "  -fuse-ld=bfd|gold|lld|mold, -L, -l, -Wl,..., -Xlinker, -shared, -static, -pthread\n"
          "  --air-fe=PATH, --air-as=PATH, --air-linker=PATH, --air-runtime=PATH\n"
+         "  --[no-]air-c-dispatch-homes              Promote hot private switch locals across calls (opt-in)\n"
          "  --[no-]air-var-home-reuse                Reuse disjoint integer variable homes (opt-in)\n"
          "  --[no-]air-call-affinity                 Prefer outgoing SysV integer argument registers (opt-in)\n"
          "  --[no-]air-graph-labels                  Admit verified computed-goto labels when graph allocation is on (opt-in)\n"

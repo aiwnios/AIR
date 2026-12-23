@@ -891,6 +891,8 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/block_provenance.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_inner_mem2reg COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/inner_mem2reg.py" "$<TARGET_FILE:aircc>")
+    add_test(NAME air_c23_dispatch_homes COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/dispatch_homes.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_scoped_mem2reg_default COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scoped_mem2reg_default.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_native_preprocessing COMMAND "${CMAKE_COMMAND}" -E env

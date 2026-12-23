@@ -115,7 +115,8 @@ typedef struct {
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg;
   unsigned promoted_locals,block_homes,block_reads,block_writes;
-  bool block_provenance, dispatch_only_provenance;
+  bool block_provenance, dispatch_only_provenance, dispatch_homes;
+  unsigned dispatch_promoted;
   unsigned inner_promoted;
   bool inner_mem2reg;
   bool rematerialize_frame;
@@ -2770,6 +2771,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.scalar_mem2reg=options->scalar_mem2reg&&c23_passes_safe(s.src,options,false,false);
       s.dispatch_only_provenance=options->block_provenance==CIR_HOME_BLOCK_DISPATCH;
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
+      s.dispatch_homes=options->dispatch_homes&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.block_provenance=options->block_provenance&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.inner_mem2reg=options->inner_mem2reg&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.indirect_mem2reg=options->indirect_mem2reg;
@@ -2851,6 +2853,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        (unsigned)s.f.frame_size>options->warn_frame_gt)
       fe_warn(s.src->blocks[0].inst[0].loc,"local frame for %s is at least %d bytes (limit %u)",
               s.src->name,s.f.frame_size,options->warn_frame_gt);
+    if(s.verbose_asm&&s.dispatch_promoted)
+      fprintf(out,"\t# AIR C dispatch homes %s: call-live=%u\n",s.src->name,s.dispatch_promoted);
     if(s.verbose_asm&&s.block_provenance)
       fprintf(out,"\t# AIR C block provenance %s: homes=%u reads=%u writes=%u\n",
               s.src->name,s.block_homes,s.block_reads,s.block_writes);
