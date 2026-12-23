@@ -50,6 +50,45 @@ static void air_local_new_use(AirLocalUses *u, unsigned id) {
   if (u->ready) u->user[id]=-2;
 }
 
+/* Shared immediates can still be strength-reduced when every use in the
+ * function is the same rewriteable operation with the immediate as its
+ * right operand: then the literal can be replaced once for all of them.
+ * Scans all blocks because an IMM defined here may be used later. */
+static int air_local_imm_users_are(const AirFunction *f, unsigned imm,
+                                   AirOp op, AirType type) {
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    for (unsigned j=b->start;j<b->end;j++) {
+      const AirValue *v=&f->v[j];
+      int n=air_arity(v->op);
+      if (n>=1 && v->a==imm && !(v->op==op && v->type==type && n==2 && v->b==imm)) return 0;
+      if (n>=2 && v->b==imm && !(v->op==op && v->type==type && v->b==imm)) return 0;
+      if (n==3 && v->c==imm) return 0;
+      if (v->op==AIR_CALL) {
+        const AirCall *call=&f->calls[v->aux];
+        if (!call->is_short && v->a==imm) return 0;
+        for (unsigned q=0;q<call->nargs;q++)
+          if (f->call_args[call->arg_start+q].val==imm) return 0;
+        if (call->has_vargc_val && call->vargc_val==imm) return 0;
+      }
+    }
+    if (air_exit_has_value(b->exit) && b->result==imm) return 0;
+  }
+  return 1;
+}
+
+/* Rewrite every user of a shared IMM after its payload was replaced. */
+static void air_local_rewrite_imm_users(AirFunction *f, unsigned imm, AirOp from,
+                                        AirOp to) {
+  for (unsigned k=0;k<f->nb;k++) {
+    AirBlock *b=&f->block[k];
+    for (unsigned j=b->start;j<b->end;j++) {
+      AirValue *v=&f->v[j];
+      if (v->op==from && v->b==imm) v->op=to;
+    }
+  }
+}
+
 static unsigned air_local_other(const AirValue *v, unsigned id, int commutes) {
   if (v->b==id) return v->a;
   if (commutes && v->a==id) return v->b;
@@ -1826,14 +1865,20 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     air_local_fold_selected_udiv(f,blk,uses,i);
     AirValue *rhs=&f->v[v->b];
     if (rhs->op==AIR_IMM && air_is_identity_rhs(AIR_UDIV,rhs->imm)) return v->a;
-    /* Unsigned division by a power of two is a logical shift. */
+    /* Unsigned division by a power of two is a logical shift. A shared
+     * literal is rewritten once for every use when they are all the same
+     * operation (see air_local_imm_users_are). */
     unsigned width=air_int_width(v->type);
-    if (!air_int_signed(v->type) && width && rhs->op==AIR_IMM &&
-        air_local_only_user(uses,f,blk,v->b,i)) {
+    if (!air_int_signed(v->type) && width && rhs->op==AIR_IMM) {
       unsigned count=0;
       if (air_local_udiv_pow2(width,rhs->imm,&count)) {
-        rhs->imm=count;
-        v->op=AIR_SHR;
+        if (air_local_only_user(uses,f,blk,v->b,i)) {
+          rhs->imm=count;
+          v->op=AIR_SHR;
+        } else if (air_local_imm_users_are(f,v->b,AIR_UDIV,v->type)) {
+          rhs->imm=count;
+          air_local_rewrite_imm_users(f,v->b,AIR_UDIV,AIR_SHR);
+        }
       }
     }
     return i;
@@ -1917,13 +1962,19 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     /* Unsigned remainder by a power of two is a mask; remainder by one is
      * zero and stays with the generic zero-RHS check below. */
     unsigned width=air_int_width(v->type);
-    if (!air_int_signed(v->type) && width && b->op==AIR_IMM &&
-        air_local_only_user(uses,f,blk,v->b,i)) {
+    if (!air_int_signed(v->type) && width && b->op==AIR_IMM) {
       uint64_t mask=0;
       if (air_local_umod_pow2(width,b->imm,&mask)) {
-        b->imm=mask;
-        v->op=AIR_AND;
-        return i;
+        if (air_local_only_user(uses,f,blk,v->b,i)) {
+          b->imm=mask;
+          v->op=AIR_AND;
+          return i;
+        }
+        if (air_local_imm_users_are(f,v->b,AIR_UMOD,v->type)) {
+          b->imm=mask;
+          air_local_rewrite_imm_users(f,v->b,AIR_UMOD,AIR_AND);
+          return i;
+        }
       }
     }
     if (b->op==AIR_IMM && air_is_zero_rhs(AIR_UMOD,b->imm)) {

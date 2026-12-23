@@ -2372,6 +2372,26 @@ static void local_generated_folds(void) {
     assert(v[2].op==AIR_SHR && v[1].imm==3);
     release(a);
   }
+  { /* A shared power-of-two literal is rewritten for all its users. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_ARG,.type=AIR_U64,.imm=1},IMM(8),
+                  {.op=AIR_UDIV,.type=AIR_U64,.a=0,.b=2},
+                  {.op=AIR_UDIV,.type=AIR_U64,.a=1,.b=2},
+                  {.op=AIR_ADD,.type=AIR_U64,.a=3,.b=4}};
+    AirBlock b[]={BLOCK(0,6,AIR_RET,5,0)};
+    AirAllocation a=local_run(v,6,b);
+    assert(v[3].op==AIR_SHR && v[4].op==AIR_SHR && v[2].imm==3);
+    release(a);
+  }
+  { /* A non-division user keeps the shared literal intact. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_ARG,.type=AIR_U64,.imm=1},IMM(8),
+                  {.op=AIR_UDIV,.type=AIR_U64,.a=0,.b=2},
+                  {.op=AIR_ADD,.type=AIR_U64,.a=1,.b=2},
+                  {.op=AIR_ADD,.type=AIR_U64,.a=3,.b=4}};
+    AirBlock b[]={BLOCK(0,6,AIR_RET,5,0)};
+    AirAllocation a=local_run(v,6,b);
+    assert(v[3].op==AIR_UDIV && v[2].imm==8);
+    release(a);
+  }
   { AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},IMM(8),
                   {.op=AIR_UMOD,.type=AIR_U64,.a=0,.b=1}};
     AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
