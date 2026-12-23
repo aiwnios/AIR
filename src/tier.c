@@ -1,6 +1,9 @@
 #include "private.h"
 #include <stdio.h>
 #include <time.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 #include "air/tier.h"
 #include "air/tier_observe.h"
 #include "tier_prepare.h"
@@ -79,9 +82,20 @@ static void *tier_promote_t3(AirTierEntry *te);
  * NULL no counters or clocks are touched, and no AIR IR is changed either way,
  * so generated code is identical with telemetry on or off. */
 static uint64_t tier_now_ns(void) {
+#if defined(TIME_UTC)
   struct timespec ts;
   if (timespec_get(&ts, TIME_UTC) != TIME_UTC) return 0;
   return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#elif defined(_WIN32)
+  LARGE_INTEGER freq, ctr;
+  if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
+  QueryPerformanceCounter(&ctr);
+  return (uint64_t)((double)ctr.QuadPart * 1e9 / (double)freq.QuadPart);
+#else
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 static void tier_tel_begin(AirTierEntry *te) {

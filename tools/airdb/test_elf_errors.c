@@ -63,11 +63,15 @@ int main(void) {
   unsigned char buf[512];
   const char *why = NULL;
 
+  const char *tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = "/tmp";
+  char path[256];
+
   /* Case 1: well-formed but no symtab and no .debug_line. */
   {
     const char shstr[] = "\0.shstrtab";
     size_t len = build_elf(buf, shstr, sizeof shstr - 1);
-    const char *path = "/tmp/opencode/airdb_elf_errors_1.elf";
+    snprintf(path, sizeof path, "%s/airdb_elf_errors_1.elf", tmp);
     write_file(path, buf, len);
     ElfDbg *db = elf_dbg_open(path, &why);
     assert(!db);
@@ -79,7 +83,7 @@ int main(void) {
   {
     const char shstr[] = "\0.debug_";
     size_t len = build_elf(buf, shstr, sizeof shstr - 1);
-    const char *path = "/tmp/opencode/airdb_elf_errors_2.elf";
+    snprintf(path, sizeof path, "%s/airdb_elf_errors_2.elf", tmp);
     write_file(path, buf, len);
     ElfDbg *db = elf_dbg_open(path, &why);
     assert(!db);
