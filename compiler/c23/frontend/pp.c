@@ -603,7 +603,9 @@ static const struct {const char *name,*macro;unsigned bit;} x64_options[]={
   {"fma","__FMA__",FE_X64_FMA},
 };
 static void set_x64_isa(PP *p,unsigned isa) {
-  /* FMA3 requires AVX state even though AIR otherwise defaults to SSE. */
+  /* FMA3 requires AVX state even though AIR otherwise defaults to SSE.
+     -march permissions live in this same mask, so push_options/pop_options
+     and reset_options save and restore the matching predefines too. */
   if(p->opt->x64_no_avx)isa&=~(unsigned)FE_X64_FMA;
   unsigned changed=p->x64_isa^isa;p->x64_isa=(unsigned char)isa;
   for(size_t i=0;i<sizeof x64_options/sizeof *x64_options;i++){

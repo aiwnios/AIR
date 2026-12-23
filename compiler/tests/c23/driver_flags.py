@@ -110,6 +110,32 @@ def test_mno_avx2_and_mno_fma_are_narrow():
         assert "__BMI__" not in m and "__BMI2__" in m, m
 
 
+def test_march_pragma_state():
+    """#pragma GCC target push/pop/reset restores -march predefines."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "p.c").write_text(
+            "#pragma GCC push_options\n"
+            "#pragma GCC target(\"no-fma\")\n"
+            "#ifdef __FMA__\n"
+            "#error target(no-fma) did not remove __FMA__\n"
+            "#endif\n"
+            "#pragma GCC pop_options\n"
+            "#ifndef __FMA__\n"
+            "#error pop_options did not restore __FMA__\n"
+            "#endif\n"
+            "#pragma GCC target(\"no-bmi\")\n"
+            "#ifdef __BMI__\n"
+            "#error target(no-bmi) did not remove __BMI__\n"
+            "#endif\n"
+            "#pragma GCC reset_options\n"
+            "#ifndef __BMI__\n"
+            "#error reset_options did not restore __BMI__\n"
+            "#endif\n"
+            "int ok;\n")
+        aircc(["-march=haswell", "-c", "p.c", "-o", "p.o"], d)
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
