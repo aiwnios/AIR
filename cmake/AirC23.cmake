@@ -301,6 +301,10 @@ if(AIR_BUILD_TESTS)
       "CC=${CMAKE_C_COMPILER}"
       sh "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/tests/cfi_interop.sh")
   endif()
+  add_test(NAME air_c23_ias_x64_text_parity COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/tests/x64_text_parity.py"
+    --cc "${CMAKE_C_COMPILER}" --source-root "${CMAKE_CURRENT_SOURCE_DIR}")
+  set_tests_properties(air_c23_ias_x64_text_parity PROPERTIES TIMEOUT 300)
   if(AIR_C23_IAS_GCC AND AIR_C23_IAS_CLANG AND AIR_C23_IAS_READELF AND AIR_C23_IAS_LD)
     add_test(NAME air_c23_ias_elf_interop COMMAND ${CMAKE_COMMAND} -E env
       "CC=${CMAKE_C_COMPILER}" "GCC=${AIR_C23_IAS_GCC}" "CLANG=${AIR_C23_IAS_CLANG}"
