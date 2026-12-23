@@ -191,9 +191,6 @@ static E2kSsaCopy *e2k_ssa_copy(const AirFunction *f) {
       f->frame_size<8 || f->extra_frame || f->neg_span<0 ||
       f->ncalls || f->ncall_args || f->nasms || f->npins || f->bc_fail_fn ||
       f->bc_base || f->is_vararg) return NULL;
-#if AIR_E2K_RESERVE_STUDY
-  if (f->e2k_window) return NULL;
-#endif
   E2kSsaBlock blocks[AIR_CFG_MAX_BLOCKS]={{0}};
   E2kSsaWord words[E2K_SSA_WORDS]={{0}};
   uint8_t access[E2K_SSA_MAX_VALUES]={0}, ids[E2K_SSA_WORDS];
