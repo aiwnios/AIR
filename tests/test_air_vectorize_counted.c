@@ -704,6 +704,20 @@ static void build_if_1side(Fx *x, unsigned w, int is_signed, int invert_pol) {
   assert(air_valid(&x->f));
 }
 
+/* Byte map with an op that has no byte lane form:
+ *   dst_u8[i] = (uint8_t)((int8_t/uint8_t)src_u8[i] OP k)
+ * The plan must promote to 16-bit lanes and truncate back to the byte store. */
+static void build_promote_map(Fx *x, AirOp op, int is_signed) {
+  begin(x, 1);
+  entry_blocks(x, 0);
+  unsigned i = GET(x, 0), addr = ADDR(x, ARG(x, 1), i);
+  unsigned v = LD(x, addr, 1, is_signed);
+  unsigned k = IMM(x, op == AIR_MUL ? 7 : 3);
+  ST(x, ADDR(x, ARG(x, 0), i), BIN(x, op, v, k), 1);
+  body_end(x);
+  assert(air_valid(&x->f));
+}
+
 /* Inline AIR_SELECT ternary map: dst[i] = (src[i] == k) ? other[i] : src[i]. */
 static void build_select_map(Fx *x, unsigned w) {
   begin(x, 1);
@@ -800,6 +814,21 @@ static void test_vplan_lite(unsigned real) {
     unsigned g2 = w2.block[1].end - w2.block[1].start;
     assert(g2 < g1);
     free(w1.v); free(w1.block); free(w2.v); free(w2.block);
+  }
+
+  /* 4a. Byte multiplies/shifts promote to 16-bit lanes and truncate back. */
+  {
+    const AirOp ops[] = {AIR_MUL, AIR_SHL, AIR_SHR, AIR_SAR};
+    for (unsigned oi = 0; oi < sizeof ops / sizeof *ops; ++oi)
+      for (int sgn = 0; sgn < 2; ++sgn) {
+        /* A logical shift of a sign-extended byte is not provably exact at the
+         * promoted width (high bits feed the low result byte). */
+        if (ops[oi] == AIR_SHR && sgn) continue;
+        build_promote_map(&x, ops[oi], sgn);
+        assert(air_vectorize_counted_loop_features(&x.f, &w, AIR_TARGET_X64_SYSV,
+                                                   AIR_CPU_SSE2));
+        free(w.v); free(w.block); w = (AirFunction){0};
+      }
   }
 
   /* 4b. Mixed-width multi-store coverage: a byte-width op beside a 32-bit
@@ -922,6 +951,20 @@ static void test_vplan_lite(unsigned real) {
       }
       assert(!munmap(pv, vec.size) && !munmap(ps, scalar.size));
       air_machine_code_dispose(&vec); air_machine_code_dispose(&scalar);
+    }
+
+    /* Promoted byte maps: multiply and shifts computed in 16-bit lanes. */
+    {
+      const AirOp ops[] = {AIR_MUL, AIR_SHL, AIR_SHR, AIR_SAR};
+      for (unsigned oi = 0; oi < sizeof ops / sizeof *ops; ++oi)
+        for (int sgn = 0; sgn < 2; ++sgn) {
+          if (ops[oi] == AIR_SHR && sgn) continue;
+          build_promote_map(&x, ops[oi], sgn);
+          x.f.target_features = feat;
+          for (uint64_t n = 0; n <= 40; n += 5)
+            differential(&x, 1, n, 0, 512, 1024, 0, 1);
+          differential(&x, 1, 37, 1, 513, 1025, 0, 1);
+        }
     }
 
     /* 2-sided if-conversion (LZ4_renormDictT shape, unsigned & signed). */

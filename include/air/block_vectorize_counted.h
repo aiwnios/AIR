@@ -1764,6 +1764,10 @@ typedef struct {
   unsigned nuncond_bases;
   /* Expected element stride per loop iteration (1 = unit, 2/4 = unrolled lanes). */
   unsigned stride_elems;
+  /* Minimum compute width for the current expression (0 = no constraint).
+   * Set for store values so a byte tree containing a multiply/shift is
+   * computed in wider lanes and truncated once at the store. */
+  unsigned floor_w;
 } AirVpLowerCtx;
 
 static int air_vp_frame_private_to_block(const AirFunction *f, unsigned blk,
@@ -1901,7 +1905,8 @@ static int air_vp_has_ext(const AirVpLowerCtx *ctx, unsigned id, unsigned w,
   if (v->op == AIR_LOAD) {
     unsigned lw = (unsigned)v->aux & 15u;
     int ls = ((unsigned)v->aux & 16u) != 0;
-    if (lw == w && ls == want_signed) return 1;
+    if (lw > w) return 0;
+    if (ls == want_signed) return 1; /* same extension kind at any wider w */
     if (lw < w && !ls) return 1; /* narrower unsigned fits in both signed & unsigned w */
     return 0;
   }
@@ -1958,6 +1963,35 @@ static int air_vp_base_is_uncond(const AirVpLowerCtx *ctx, unsigned base_id) {
 
 static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
                              AirVpOpnd pref_dst, AirVpOpnd *out, unsigned depth);
+
+/* Minimum lane width an expression needs: multiplies and shifts have no byte
+ * lane form, so a byte-valued tree containing them is computed in 16-bit lanes
+ * and truncated once at its use.  Wrapping ops keep the low bytes exact, so
+ * only the op set matters, not the operand signedness. */
+static unsigned air_vp_min_compute_width(const AirVpLowerCtx *ctx, unsigned id,
+                                         unsigned depth) {
+  if (depth > 8) return 1;
+  id = air_vp_resolve_local(ctx, id);
+  const AirValue *v = &ctx->f->v[id];
+  switch (v->op) {
+  case AIR_MUL: case AIR_SHL: case AIR_SHR: case AIR_SAR:
+    return 2;
+  case AIR_COPY: case AIR_ZEXT: case AIR_SEXT:
+    return air_vp_min_compute_width(ctx, v->a, depth + 1);
+  case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_ADD: case AIR_SUB: {
+    unsigned a = air_vp_min_compute_width(ctx, v->a, depth + 1);
+    unsigned b = air_vp_min_compute_width(ctx, v->b, depth + 1);
+    return a > b ? a : b;
+  }
+  case AIR_SELECT: {
+    unsigned b = air_vp_min_compute_width(ctx, v->b, depth + 1);
+    unsigned c = air_vp_min_compute_width(ctx, v->c, depth + 1);
+    return b > c ? b : c;
+  }
+  default:
+    return 1;
+  }
+}
 
 /* Lower a scalar condition into a vector mask operand (all-1s where true at
  * lane width `mask_w`), setting *swap_arms = 1 when the mask is inverted. */
@@ -2629,9 +2663,15 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
     unsigned wa = air_vp_infer_width(ctx, v->a, &sa, 0);
     unsigned wb = is_shift ? 0 : air_vp_infer_width(ctx, v->b, &sb, 0);
     unsigned comp_w = target_w;
+    if (ctx->floor_w > comp_w) comp_w = ctx->floor_w;
     if (wa > comp_w) comp_w = wa;
     if (wb > comp_w) comp_w = wb;
     if (comp_w != 1 && comp_w != 2 && comp_w != 4 && comp_w != 8) return 0;
+    /* Byte lanes have no multiply or shift lane op.  Compute in 16-bit lanes
+     * and truncate back: for the wrapping ops the low target_w bytes do not
+     * depend on the extra bits, and the extension checks below run at the
+     * promoted width. */
+    if ((v->op == AIR_MUL || is_shift) && comp_w == 1) comp_w = 2;
 
     AirVpOpnd lo, ro;
     if (is_shift) {
@@ -3354,7 +3394,9 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
     }
     AirVpOpnd pref = val_uses == 0 ? dst : (AirVpOpnd){0};
     AirVpOpnd res;
+    ctx.floor_w = air_vp_min_compute_width(&ctx, val_id, 0);
     if (!air_vp_lower_expr(&ctx, val_id, sw, pref, &res, 0)) { unit_ok = 0; continue; }
+    ctx.floor_w = 0;
 
     if (res.kind == AIR_VPO_BCAST) {
       if (!air_vp_emit_recipe(p, (AirVpRecipe){

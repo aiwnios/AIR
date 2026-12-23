@@ -54,6 +54,21 @@ static void narrow_u32_u8(uint8_t *dst, const uint32_t *src, size_t n) {
 }
 
 __attribute__((noinline))
+static void byte_mul_u8(uint8_t *dst, const uint8_t *src, size_t n) {
+  for (size_t i = 0; i < n; i++) dst[i] = (uint8_t)(src[i] * 5u + 1u);
+}
+
+__attribute__((noinline))
+static void byte_shr_u8(uint8_t *dst, const uint8_t *src, size_t n) {
+  for (size_t i = 0; i < n; i++) dst[i] = (uint8_t)(src[i] >> 3);
+}
+
+__attribute__((noinline))
+static void byte_sar_i8(int8_t *dst, const int8_t *src, size_t n) {
+  for (size_t i = 0; i < n; i++) dst[i] = (int8_t)(src[i] >> 2);
+}
+
+__attribute__((noinline))
 static void multi_stmt(uint32_t *a, uint32_t *b, const uint32_t *x, const uint32_t *y, size_t n) {
   for (size_t i = 0; i < n; i++) {
     uint32_t t = x[i] + y[i];
@@ -196,6 +211,17 @@ int main(void) {
   widen_u8_u32(d32, s8, 73);
   widen_s8_s32(sd32, ss8, 73);
   narrow_u32_u8(d8, x32, 73);
+  {
+    uint8_t bsrc[73], bdst[73];
+    int8_t ssrc[73], sdst[73];
+    for (size_t i = 0; i < 73; i++) { bsrc[i] = (uint8_t)(i * 29u + 7u); ssrc[i] = (int8_t)((int)i * 5 - 120); }
+    byte_mul_u8(bdst, bsrc, 73);
+    out ^= hash_bytes(bdst, sizeof bdst);
+    byte_shr_u8(bdst, bsrc, 73);
+    out ^= hash_bytes(bdst, sizeof bdst);
+    byte_sar_i8(sdst, ssrc, 73);
+    out ^= hash_bytes(sdst, sizeof sdst);
+  }
   multi_stmt(a32, b32, x32, y32, 73);
   out ^= hash_bytes(d32, sizeof d32);
   out ^= hash_bytes(sd32, sizeof sd32);
@@ -311,8 +337,8 @@ def main():
                 print(f"vplan_vectorize: mismatch gcc={outs['gcc']} {tag}={outs[tag]}",
                       file=sys.stderr)
                 return 1
-        # Expect all 17 loops across the helper functions to vectorize.
-        if len(trace_lines) < 17:
+        # Expect all 20 loops across the helper functions to vectorize.
+        if len(trace_lines) < 20:
             print(f"vplan_vectorize: expected >=17 vectorized loops, got {len(trace_lines)}:\n" +
                   "\n".join(trace_lines), file=sys.stderr)
             return 1
@@ -331,7 +357,7 @@ def main():
             print(f"vplan_vectorize: aarch64 compile failed: {r.stderr}", file=sys.stderr)
             return 1
         a64_traces = [ln for ln in r.stderr.splitlines() if ln.startswith("AIR_CV_VEC ")]
-        if len(a64_traces) < 17:
+        if len(a64_traces) < 20:
             print(f"vplan_vectorize: aarch64 expected >=17 loops, got {len(a64_traces)}",
                   file=sys.stderr)
             return 1
@@ -396,7 +422,7 @@ def main():
             print(f"vplan_vectorize: wasm64 compile failed: {r.stderr}", file=sys.stderr)
             return 1
         w64_traces = [ln for ln in r.stderr.splitlines() if ln.startswith("AIR_CV_VEC ")]
-        if len(w64_traces) < 17:
+        if len(w64_traces) < 20:
             print(f"vplan_vectorize: wasm64 expected >=17 loops, got {len(w64_traces)}",
                   file=sys.stderr)
             return 1
