@@ -1548,8 +1548,8 @@ static int air_coalesce_slot_copies(AirFunction *f, AirAllocation *a) {
   return 1;
 }
 
-/* First increment of block-local slot promotion (docs/x64-block-local-
- * slot-promotion.md). A private frame slot whose every access is a direct
+/* First increment of block-local slot promotion (tests/test_air_local_slots.c).
+ * A private frame slot whose every access is a direct
  * 8-byte LOAD/STORE in one block, with at least two accesses and no call,
  * raw asm, bounds check or indirect jump in that block, is rewritten to SSA
  * inside the block: stores disappear and later loads alias the stored value.
