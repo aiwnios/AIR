@@ -1,2 +1,7 @@
 @PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+# AIR::air links Threads::Threads publicly when the build found Threads.
+if(@Threads_FOUND@)
+  find_dependency(Threads)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/AIRTargets.cmake")
