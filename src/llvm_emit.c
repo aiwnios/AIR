@@ -626,6 +626,7 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
           lb_printf(&buf, "  %%lp%u = getelementptr i8, ptr %%frame, i64 %llu\n",
                     i, (unsigned long long)relative);
           snprintf(lp_name, sizeof lp_name, "%%lp%u", i);
+          from_frame = 1;
         } else {
           unsigned ta = ++tmp_seq;
           lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
