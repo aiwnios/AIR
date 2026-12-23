@@ -1179,8 +1179,7 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
       for (unsigned j = 0; j < sw->count; ++j) {
         const AirSwitchCase *sc = &f->switch_cases[sw->start + j];
         if (sc->span > 256) { err = "large switch case span"; break; }
-        uint64_t n = sc->span ? sc->span : 1u;
-        for (uint64_t d = 0; d < n; ++d) {
+        for (uint64_t d = 0; d <= sc->span; ++d) {
           lb_printf(&buf, "    i64 %llu, label %%b%u\n",
                     (unsigned long long)(sc->key + d), sc->block);
         }
