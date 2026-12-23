@@ -25,6 +25,16 @@
 extern "C" {
 #endif
 
+/* One row of a per-opcode machine model, indexed by AirOp. Values come from
+ * Agner Fog's instruction tables for the modelled core. lat is the dependency
+ * latency in cycles, rtq the reciprocal throughput in quarter cycles (4 means
+ * one instruction per cycle, 2 means two), uops the macro-op count and unit the
+ * execution class (0 integer ALU, 1 floating point/SIMD, 2 memory). A zero lat
+ * falls back to the scalar class latencies in AirSchedTarget. */
+typedef struct {
+  uint8_t lat, rtq, uops, unit;
+} AirSchedOpCost;
+
 typedef struct {
   unsigned gpr_limit;     /* GPR live budget before spilling begins. */
   unsigned fpr_limit;     /* FPR/XMM live budget before spilling begins. */
@@ -46,6 +56,10 @@ typedef struct {
    * keeps the existing behavior. */
   const AirCirHazardCertificate *hazard_certs;
   unsigned nhazard_certs;
+  /* Optional per-opcode cost table (AIR_OP_COUNT rows). NULL keeps the
+   * scalar class latencies above; air_sched_target_default() installs the
+   * Agner-derived x64 table for the x86-64 targets. */
+  const AirSchedOpCost *op_costs;
 } AirSchedTarget;
 
 typedef enum {
