@@ -458,7 +458,9 @@ typedef struct AirFunction {
   uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
   uint8_t loop_vectorize; /* Opt-in counted-loop vectorization (block_vectorize_counted.h). */
   uint8_t loop_vectorize_unroll; /* Chunks per vector iteration; 0 keeps the AOT default. */
-  uint16_t loop_vectorize_max_values; /* Per-function code-growth cap; 0 keeps the default. */
+  uint16_t loop_vectorize_max_values; /* Per-transform code-growth cap; 0 keeps the default. */
+  uint8_t loop_vectorize_max_loops; /* Loops per function; 0 keeps the default. */
+  uint16_t loop_vectorize_max_total; /* Per-function code-growth budget. */
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
   uint32_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
   uint8_t native_schedule_full; /* AOT only: full native scheduler without e-graph. */

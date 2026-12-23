@@ -357,6 +357,31 @@ static void ordinary_signed_bounds(void) {
 #endif
   }
 }
+/* Two sequential fill loops, for the multi-loop budget. Block order keeps
+ * each header's exit as its fallthrough: 0 entry, 1 h1, 2 after1, 3 body1,
+ * 4 h2, 5 exit, 6 body2. */
+static void build_two_fills(Fx *x) {
+  begin(x,1);
+  SET(x,0,IMM(x,0));
+  seal(x,AIR_JMP,0,1);
+  unsigned i=GET(x,0), n=ARG(x,3), c=CMP(x,AIR_CC_ULT,i,n);
+  seal(x,AIR_JNZ,c,3);
+  SET(x,0,IMM(x,0));
+  seal(x,AIR_JMP,0,4);
+  i=GET(x,0); unsigned off=OFF(x,i,4), a=ADDR(x,ARG(x,0),off);
+  ST(x,a,ARG(x,2),4);
+  SET(x,0,BIN(x,AIR_ADD,i,IMM(x,1)));
+  seal(x,AIR_JMP,0,1);
+  i=GET(x,0); n=ARG(x,3); c=CMP(x,AIR_CC_ULT,i,n);
+  seal(x,AIR_JNZ,c,6);
+  seal(x,AIR_RET,IMM(x,0),0);
+  i=GET(x,0); off=OFF(x,i,4); a=ADDR(x,ARG(x,1),off);
+  ST(x,a,ARG(x,2),4);
+  SET(x,0,BIN(x,AIR_ADD,i,IMM(x,1)));
+  seal(x,AIR_JMP,0,4);
+  assert(air_valid(&x->f));
+}
+
 /* any/all: acc = acc OR/AND (a[i] EQ/NE k), canonical while shape. */
 static void build_any_all(Fx *x, unsigned w, int any, int ne) {
   begin(x,1);
@@ -522,6 +547,18 @@ int main(void) {
   Fx x;
   ordinary_signed_bounds();
   unsigned real = air_cpu_features();
+  build_two_fills(&x);
+  {
+    AirCvPolicy one = {4,4096,1,4096}, many = {4,4096,4,8192};
+    AirFunction w1={0}, w2={0};
+    assert(air_vectorize_counted_loop_policy(&x.f,&w1,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2,&one));
+    assert(air_vectorize_counted_loop_policy(&x.f,&w2,AIR_TARGET_X64_SYSV,AIR_CPU_SSE2,&many));
+    unsigned c1=0,c2=0;
+    for(unsigned i=0;i<w1.nv;i++) c1 += w1.v[i].op==AIR_V128_BIN_MEM;
+    for(unsigned i=0;i<w2.nv;i++) c2 += w2.v[i].op==AIR_V128_BIN_MEM;
+    assert(c1 == 4 && c2 == 8); /* one unrolled fill per loop */
+    free(w1.v); free(w1.block); free(w2.v); free(w2.block);
+  }
   /* The main suite always exercises the SSE2 fallback. */
   air_cpu_features_override(AIR_CPU_SSE2);
   negative_cases();

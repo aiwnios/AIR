@@ -1108,11 +1108,15 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
     /* Owner policy: counted-loop vectorization is on at Tier 1/2 with the
        capped JIT shape (unroll 2, at most 48 new values by default). */
     if (te->vectorize_loops >= 0) {
+      /* Tier 2 is the aggressive tier: several loops, full unroll, a real
+       * per-function budget. Tier 1 stays capped (set in tier_promote_t1). */
       opt_f->loop_vectorize = 1;
       opt_f->loop_vectorize_unroll =
-          te->vectorize_unroll ? te->vectorize_unroll : 2;
+          te->vectorize_unroll ? te->vectorize_unroll : 4;
       opt_f->loop_vectorize_max_values =
-          te->vectorize_max_values ? te->vectorize_max_values : 48;
+          te->vectorize_max_values ? te->vectorize_max_values : 1024;
+      opt_f->loop_vectorize_max_loops = 4;
+      opt_f->loop_vectorize_max_total = 4096;
     }
     ok = air_optimize_target(opt_f, &alloc, 1);
   }
@@ -1595,10 +1599,15 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
   if (ok && te->host.inline_fn && f.ncalls)
     inlined_calls = te->host.inline_fn(te->host.ctx, &f);
 
-  /* SLP needs the tier entry (hook, caps, certificate), which the shared
-   * prepare-body helper does not take; run it on the cloned function just
-   * before the helper's optimize/schedule/codegen. */
   if (ok) tier_slp_function(te, &f, &pre_stats, NULL, NULL);
+  if (ok && te->vectorize_loops >= 0) {
+    /* Tier 1 keeps the conservative policy: one loop, two chunks, small cap. */
+    f.loop_vectorize = 1;
+    f.loop_vectorize_unroll = te->vectorize_unroll ? te->vectorize_unroll : 2;
+    f.loop_vectorize_max_values = te->vectorize_max_values ? te->vectorize_max_values : 48;
+    f.loop_vectorize_max_loops = 1;
+    f.loop_vectorize_max_total = 512;
+  }
   if (ok) (void)tier_prepare_body(&te->observer,te->target_arch, te->t1_sched_mode, &f, &body);
   body.stats.inlined_calls = inlined_calls;
   body.stats.slp_widenings += pre_stats.slp_widenings;

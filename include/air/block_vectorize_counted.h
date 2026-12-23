@@ -65,8 +65,10 @@ typedef struct {
 } AirCvPlan;
 
 typedef struct {
-  unsigned unroll;        /* Independent chunks per vector iteration. */
-  unsigned max_new_values; /* Reject a transform that grows the IR more. */
+  unsigned unroll;         /* Independent chunks per vector iteration. */
+  unsigned max_new_values; /* Reject one transform that grows the IR more. */
+  unsigned max_loops;      /* Vectorize at most this many loops per function. */
+  unsigned max_total_values; /* Per-function code-growth budget. */
 } AirCvPolicy;
 
 static int air_cv_width(const AirValue *v) {
@@ -1385,11 +1387,9 @@ fail:
 
 /* Opt-in entry point with an explicit ISA mask (tests simulate AVX2).
  * On success w owns v/block only and borrows everything else from f. */
-static inline int air_vectorize_counted_loop_policy(const AirFunction *f,
-                                                    AirFunction *w,
-                                                    AirTarget target,
-                                                    unsigned features,
-                                                    const AirCvPolicy *policy) {
+static int air_cv_try_one(const AirFunction *f, AirFunction *w,
+                          AirTarget target, unsigned features,
+                          const AirCvPolicy *policy) {
   if (!f || !w || !f->loop_vectorize) return 0;
   if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64 &&
       target != AIR_TARGET_AARCH64 && target != AIR_TARGET_WASM32 &&
@@ -1447,6 +1447,30 @@ static inline int air_vectorize_counted_loop_policy(const AirFunction *f,
   return 0;
 }
 
+static inline int air_vectorize_counted_loop_policy(const AirFunction *f,
+                                                    AirFunction *w,
+                                                    AirTarget target,
+                                                    unsigned features,
+                                                    const AirCvPolicy *policy) {
+  AirFunction cur = *f;
+  int owned = 0;
+  unsigned budget = policy->max_loops ? policy->max_loops : 1;
+  unsigned total = 0;
+  for (unsigned round = 0; round < budget; ++round) {
+    AirFunction next;
+    if (!air_cv_try_one(&cur, &next, target, features, policy)) break;
+    unsigned grew = next.nv > cur.nv ? next.nv - cur.nv : 0;
+    if (owned) { free(cur.v); free(cur.block); }
+    cur = next;
+    owned = 1;
+    total += grew;
+    if (policy->max_total_values && total >= policy->max_total_values) break;
+  }
+  if (!owned) return 0;
+  *w = cur;
+  return 1;
+}
+
 /* Wasm V128 is part of the backend contract, so it never probes the host. */
 static inline unsigned air_cv_target_features(AirTarget target) {
   if (target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64)
@@ -1458,7 +1482,7 @@ static inline int air_vectorize_counted_loop_features(const AirFunction *f,
                                                       AirFunction *w,
                                                       AirTarget target,
                                                       unsigned features) {
-  AirCvPolicy policy = {AIR_CV_UNROLL, AIR_CV_MAX_NEW_VALUES};
+  AirCvPolicy policy = {AIR_CV_UNROLL, AIR_CV_MAX_NEW_VALUES, 4, 8192};
   return air_vectorize_counted_loop_policy(f, w, target, features, &policy);
 }
 
@@ -1466,7 +1490,9 @@ static inline int air_vectorize_counted_loop(const AirFunction *f, AirFunction *
                                              AirTarget target) {
   AirCvPolicy policy = {
     f->loop_vectorize_unroll ? f->loop_vectorize_unroll : AIR_CV_UNROLL,
-    f->loop_vectorize_max_values ? f->loop_vectorize_max_values : AIR_CV_MAX_NEW_VALUES
+    f->loop_vectorize_max_values ? f->loop_vectorize_max_values : AIR_CV_MAX_NEW_VALUES,
+    f->loop_vectorize_max_loops ? f->loop_vectorize_max_loops : 4,
+    f->loop_vectorize_max_total ? f->loop_vectorize_max_total : 8192
   };
   return air_vectorize_counted_loop_policy(f, w, target,
                                            air_cv_target_features(target), &policy);

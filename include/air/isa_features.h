@@ -20,7 +20,8 @@ static inline int air_isa_features(const char *name, unsigned cpu,
   if (!name || !*name) name = "x86-64";
   if (!strcmp(name, "native")) {
     /* Use exactly what CPUID/XGETBV (or HWCAP) proved. */
-  } else if (!strcmp(name, "x86-64") || !strcmp(name, "baseline")) {
+  } else if (!strcmp(name, "x86-64") || !strcmp(name, "baseline") ||
+             !strcmp(name, "generic") || !strcmp(name, "x86-64-v1")) {
     cpu = 0;
   } else if (!strcmp(name, "x86-64-v2")) {
     /* A named level is a target contract, not a host probe: it promises
