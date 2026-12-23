@@ -10,12 +10,18 @@ if(NOT AIR_BUILD_TOOLS)
   return()
 endif()
 
+option(AIR_C23_ALLOW_NON_X86_HOST
+  "Build the C23 host tools on a non-x86-64 Linux host (portable target subset)" OFF)
 set(AIR_C23_WASI_HOST OFF)
 if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "WASI")
   set(AIR_C23_WASI_HOST ON)
 elseif(CMAKE_CROSSCOMPILING OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"
        OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
-  message(FATAL_ERROR "The C23 AIR compiler currently targets native Linux x86-64 SysV")
+  if(NOT AIR_C23_ALLOW_NON_X86_HOST)
+    message(FATAL_ERROR "The C23 AIR compiler currently targets native Linux x86-64 SysV "
+      "(set AIR_C23_ALLOW_NON_X86_HOST=ON for the portable target subset)")
+  endif()
+  message(STATUS "AIR C23 host tools: non-x86-64 host, building the portable target subset")
 endif()
 if(AIR_BUILD_TESTS)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -139,17 +145,24 @@ target_compile_definitions(aircc_posit PRIVATE
   "air_posit64_to_f32=__aircc_posit64_to_f32_v1")
 # Target code, not a hosted libair dependency. Distinct standard-symbol
 # archive members permit independently supplied memcpy/memmove/etc.
-add_library(aircc_memory STATIC
-  runtime/mem/scalar/cosmo/memmove.c
-  runtime/mem/freestanding/memcpy.c runtime/mem/freestanding/abi_memmove.c
-  runtime/mem/freestanding/memset.c runtime/mem/freestanding/memcmp.c
-  runtime/mem/freestanding/strlen.c runtime/mem/freestanding/memchr.c
-  runtime/mem/freestanding/strcmp.c runtime/mem/freestanding/strncmp.c)
-set_target_properties(aircc_memory PROPERTIES OUTPUT_NAME "aircc-memory" POSITION_INDEPENDENT_CODE ON)
-target_compile_options(aircc_memory PRIVATE -O2 -march=x86-64 -mno-avx -msse2 -ffreestanding
-  -fno-builtin -fno-stack-protector -fno-lto
-  $<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>)
-add_dependencies(aircc airc23-fe aircc_headers aircc_posit aircc_memory)
+# The implementation is SSE2 x86-64 code, so it is built only on x86-64 hosts;
+# the compiler itself uses the host libc elsewhere.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  add_library(aircc_memory STATIC
+    runtime/mem/scalar/cosmo/memmove.c
+    runtime/mem/freestanding/memcpy.c runtime/mem/freestanding/abi_memmove.c
+    runtime/mem/freestanding/memset.c runtime/mem/freestanding/memcmp.c
+    runtime/mem/freestanding/strlen.c runtime/mem/freestanding/memchr.c
+    runtime/mem/freestanding/strcmp.c runtime/mem/freestanding/strncmp.c)
+  set_target_properties(aircc_memory PROPERTIES OUTPUT_NAME "aircc-memory" POSITION_INDEPENDENT_CODE ON)
+  target_compile_options(aircc_memory PRIVATE -O2 -march=x86-64 -mno-avx -msse2 -ffreestanding
+    -fno-builtin -fno-stack-protector -fno-lto
+    $<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>)
+  add_dependencies(aircc airc23-fe aircc_headers aircc_posit aircc_memory)
+else()
+  message(STATUS "aircc-memory: skipped (SSE2 x86-64 implementation); host libc is used")
+  add_dependencies(aircc airc23-fe aircc_headers aircc_posit)
+endif()
 if(AIR_BUILD_TESTS)
   add_test(NAME air_c23_host_allocator COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/host_allocator.py"
@@ -314,5 +327,7 @@ endif()
 install(TARGETS aircc RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(TARGETS airc23-fe RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
 install(TARGETS aircc_posit ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
-install(TARGETS aircc_memory ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23" COMPONENT aircc-freestanding-memory)
+if(TARGET aircc_memory)
+  install(TARGETS aircc_memory ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23" COMPONENT aircc-freestanding-memory)
+endif()
 install(DIRECTORY "${AIRC23_SRC}/include" DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
