@@ -271,6 +271,22 @@ static bool symbolic_lea_source(const Text *t,const char *tail){
   while(p>t->s&&(p[-1]==' '||p[-1]=='\t'))p--;
   return p==t->s||p[-1]=='\n'||p[-1]==';';
 }
+static void xmm_move(Text *t,const AirCAsmOperand *o,int pin,unsigned xmm,bool store){
+  unsigned bytes=o->bits?o->bits/8:16;
+  const char *r=names[pin][3];
+  if(bytes==16){
+    if(store)print(t,"\nmovdqu %%xmm%u, (%%%s)\n",xmm,r);
+    else print(t,"movdqu (%%%s), %%xmm%u\n",r,xmm);
+  }else if(bytes==4){
+    if(store)print(t,"\nmovss %%xmm%u, (%%%s)\n",xmm,r);
+    else if(o->addressable)print(t,"movss (%%%s), %%xmm%u\n",r,xmm);
+    else print(t,"movd %%%s, %%xmm%u\n",r,xmm);
+  }else if(bytes==8){
+    if(store)print(t,"\nmovsd %%xmm%u, (%%%s)\n",xmm,r);
+    else if(o->addressable)print(t,"movsd (%%%s), %%xmm%u\n",r,xmm);
+    else print(t,"movq %%%s, %%xmm%u\n",r,xmm);
+  }else fe_error(t->loc,"unsupported scalar XMM asm operand width");
+}
 static void render_operand(Text *t,const AirCAsmOperand *o,const AirCAsmBinding *b,int r,char mod,const char *tail) {
   if(o->stack_pointer && mod && mod!='q')fe_error(t->loc,"reserved stack register requires a 64-bit asm operand");
   if(b->loc==ASM_FLAG)fe_error(t->loc,"invalid use of asm flag output");
@@ -1277,7 +1293,7 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
   }
   for(unsigned j=0;j<n;j++)if(plan.operands[j].loc==ASM_XMM_VECTOR&&
        (!ops[j].output||ops[j].constraint[0]=='+'))
-    print(&t,"movdqu (%%%s), %%xmm%u\n",names[real[j]][3],plan.operands[j].xmm);
+    xmm_move(&t,ops+j,real[j],plan.operands[j].xmm,false);
   if(!extended)append(&t,pattern,strlen(pattern));
   else for(const char *p=pattern;*p;){
     if(*p!='%'){append(&t,p++,1);continue;}
@@ -1304,7 +1320,7 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     print(&t,"\n.Lair_c23_asm_done_%u:\n",site_id);
   }
   for(unsigned j=0;j<n;j++)if(plan.operands[j].loc==ASM_XMM_VECTOR&&ops[j].output)
-    print(&t,"\nmovdqu %%xmm%u, (%%%s)\n",plan.operands[j].xmm,names[real[j]][3]);
+    xmm_move(&t,ops+j,real[j],plan.operands[j].xmm,true);
   for(unsigned j=0;j<n;j++)if(plan.operands[j].loc==ASM_FLAG){
     if(!plan.cfi_text)plan.cfi_text=t.s?fe_copy(t.s,t.len):"";
     /* The capture is independent of GPR allocation, and SETcc itself does

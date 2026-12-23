@@ -61,9 +61,11 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
     const char *constraint=o->constraint;
     bool tied_aggregate=o->type.kind==CIR_AGG&&!o->output&&
       ((*constraint>='0'&&*constraint<='9')||*constraint=='[');
-    bool vector_xmm=o->type.kind==CIR_AGG&&o->type.size==16&&o->type.abi==AIR_ABI_SSE128&&
-      !(o->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK))&&!f->x64_no_sse&&
-      (o->output?(!strcmp(constraint,"=x")||!strcmp(constraint,"+x")):!strcmp(constraint,"x"));
+    bool vector_xmm=!f->x64_no_sse&&
+      (o->output?(!strcmp(constraint,"=x")||!strcmp(constraint,"+x")):!strcmp(constraint,"x"))&&
+      ((o->type.kind==CIR_AGG&&o->type.size==16&&o->type.abi==AIR_ABI_SSE128&&
+        !(o->type.flags&(CIR_VOLATILE|CIR_ATOMIC|CIR_SEG_MASK)))||
+       (o->type.kind==CIR_FLOAT&&(o->type.bits==32||o->type.bits==64)));
     unsigned bits=o->type.kind==CIR_AGG?0:o->type.bits;
     if(tied_aggregate)bits=8*mem_width(s,o->type);
     ops[j]=(AirCAsmOperand){.name=o->name,.constraint=o->constraint,.bits=bits,
@@ -178,7 +180,7 @@ static unsigned lower_asm(Fn *s,const CirInst *i) {
     else if(o->address)inputs[j]=put(s,AIR_LOAD,AIR_U64,addr[j],0,(int)mem_width(s,o->type),0);
     else if(o->integer_const)inputs[j]=rawimm(s,o->imm);
     else fe_error(s->at,"asm register operand lacks a CIR value");
-    if(o->type.kind==CIR_FLOAT && b->loc==ASM_REGISTER && o->value)
+    if(o->type.kind==CIR_FLOAT && (b->loc==ASM_REGISTER||b->loc==ASM_XMM_VECTOR) && o->value)
       inputs[j]=put(s,AIR_BITCAST_F2I,AIR_U64,inputs[j],0,0,0);
   }
   for(unsigned j=0;j<a->nops;j++)if(p.operands[j].load_input)
