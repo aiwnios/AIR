@@ -6,6 +6,8 @@
 /* Non-CMake embedders get the same default if they explicitly build E2K. */
 #ifndef AIR_EXPERIMENTAL_E2K_VOLATILE
 #define AIR_EXPERIMENTAL_E2K_VOLATILE 1
+#endif
+
 /* Closed standalone Wasm32 module. Each call target is a prelinked function
  * index; functions may be optimized in place by the backend. */
 typedef struct {
@@ -15,8 +17,6 @@ typedef struct {
 } AirWasmLinkedFunction;
 int air_compile_wasm_linked(const AirWasmLinkedFunction *funcs, unsigned count,
                             AirMachineCode *out);
-
-#endif
 
 int air_compile_x64_sysv(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
 int air_compile_x64_win64(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error);
