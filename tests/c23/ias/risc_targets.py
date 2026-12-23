@@ -215,6 +215,40 @@ def case_debug(work, ias, target):
                 raise AssertionError(f"{target}: {sec} has non-target relocation {ty} at {off:#x}")
 
 
+def case_attributes(work, ias, target):
+    t = TARGETS[target]
+    insn = "0x1f,0x20,0x03,0xd5" if target == "aarch64" else "0x13,0x00,0x00,0x00"
+    src = work / (target + "-attr.s")
+    src.write_text(f".text\n.globl f\nf:\n\t.byte {insn}\n")
+    ia, ga = work / (target + "-attr-ias.o"), work / (target + "-attr-gas.o")
+    run([ias, src, ia, t["flag"]])
+    run([t["gas"], *t["gasflags"], "-o", ga, src])
+    si = run([t["readelf"], "-SW", ia], stdout=sp.PIPE, text=True).stdout
+    sg = run([t["readelf"], "-SW", ga], stdout=sp.PIPE, text=True).stdout
+    present_i = ".riscv.attributes" in si
+    present_g = ".riscv.attributes" in sg
+    if target == "aarch64":
+        if present_i or present_g:
+            raise AssertionError("aarch64 unexpectedly has .riscv.attributes")
+        return
+    if not (present_i and present_g):
+        raise AssertionError(f"rv64 .riscv.attributes missing: ias={present_i} gas={present_g}")
+    ai = section_bytes(t["objcopy"], ia, ".riscv.attributes", work / "attr-ias.bin")
+    ag = section_bytes(t["objcopy"], ga, ".riscv.attributes", work / "attr-gas.bin")
+    if ai != ag:
+        raise AssertionError(f"rv64 attributes differ: ias={ai.hex()} gas={ag.hex()}")
+    for obj in (ia, ga):
+        out = run([t["readelf"], "-A", obj], stdout=sp.PIPE, text=True).stdout
+        m = re.search(r'Tag_RISCV_arch: "([^"]+)"', out)
+        if not m:
+            raise AssertionError(f"rv64 arch attributes missing: {out}")
+        parts = m.group(1).split("_")
+        letters = {re.match(r"rv(?:32|64)([a-z])", parts[0]).group(1)}
+        letters.update(p[0] for p in parts[1:] if p[:1].isalpha())
+        if not set("imafdc") <= letters:
+            raise AssertionError(f"rv64 arch attributes incomplete: {m.group(1)}")
+
+
 def case_padding(work, ias, target):
     t = TARGETS[target]
     if target == "aarch64":
@@ -298,6 +332,7 @@ CASES = {
     "cfi": case_cfi,
     "narrow-data": case_narrow_data,
     "debug": case_debug,
+    "attributes": case_attributes,
 }
 
 

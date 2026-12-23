@@ -2149,6 +2149,30 @@ static void emit_note(As *a) {
   little(b + 40, a->note_feat | 1, 4); /* the x86 feature is always present */
   append_data(a, b, sizeof b, 0);
 }
+/* GNU as writes the architecture string selected by -march into
+   .riscv.attributes. AIR's RV64 target is the rv64gc/LP64D profile it passes
+   to the external assembler, so publish the same extension set. */
+static void emit_riscv_attributes(As *a) {
+  static const char arch[] =
+      "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_"
+      "zaamo1p0_zalrsc1p0_zca1p0_zcd1p0";
+  size_t alen = strlen(arch);
+  uint32_t sub = (uint32_t)(5 + 1 + alen + 1);
+  uint32_t total = 10 + sub;
+  unsigned char b[16];
+  b[0] = 'A';
+  little(b + 1, total, 4);
+  append_data(a, b, 5, 0);
+  append_data(a, (const unsigned char *)"riscv", 5, 0);
+  append_data(a, (const unsigned char *)"", 1, 0);
+  b[0] = 1;
+  little(b + 1, sub, 4);
+  append_data(a, b, 5, 0);
+  b[0] = 5; /* Tag_RISCV_arch */
+  append_data(a, b, 1, 0);
+  append_data(a, (const unsigned char *)arch, alen, 0);
+  append_data(a, (const unsigned char *)"", 1, 0);
+}
 /* GNU as pads the end of an RV64 executable section out to its alignment
    with NOPs (no ALIGN record). Other targets do not. */
 static void pad_section_ends(As *a) {
@@ -2172,6 +2196,11 @@ static void finish(As *a, FILE *out) {
   emit_cfi(a);
   emit_debug(a);
   emit_note(a);
+  if (a->machine == EM_RISCV) {
+    int id = startsec(a, ".riscv.attributes", SHT_RISCV_ATTRIBUTES, 0, 0, 0);
+    a->current = id;
+    emit_riscv_attributes(a);
+  }
   for (size_t i = 0; i < a->ny; i++)
     resolve_alias(a, (int)i, 0);
   for (size_t i = 0; i < a->ny; i++)

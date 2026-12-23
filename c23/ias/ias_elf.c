@@ -61,7 +61,8 @@ static int pad(FILE *out, uint64_t n) {
 }
 static int section_type(uint32_t t) {
     return t == SHT_PROGBITS || t == SHT_NOBITS || t == SHT_NOTE ||
-           t == SHT_INIT_ARRAY || t == SHT_FINI_ARRAY || t == SHT_PREINIT_ARRAY;
+           t == SHT_INIT_ARRAY || t == SHT_FINI_ARRAY || t == SHT_PREINIT_ARRAY ||
+           t == SHT_RISCV_ATTRIBUTES;
 }
 /* Supported static relocation field widths. Reject rather than claiming
    support for a relocation whose in-section field we cannot validate. */
