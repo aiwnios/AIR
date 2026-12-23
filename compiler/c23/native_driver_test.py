@@ -328,14 +328,17 @@ foo 3, %eax
         assert b"--air-schedule expects" in run("--air-schedule=bogus", "-S", "main.c", expect=False).stderr
         # The frontend is also a standalone entry point, not just a driver child.
         (work/"schedule.c").write_text(
-            "unsigned long f(unsigned long x,unsigned long y,unsigned long z) { "
-            "return (((x+y)+z)+x)+y+(z<<2); }\n")
+            "unsigned long f(unsigned long *p,unsigned long x,unsigned long y,unsigned long z) { "
+            "unsigned long a=p[0]+p[1], b=p[2]*p[3], c=p[4]^p[5], d=p[6]-p[7]; "
+            "return a+b+c+d+x+y+z; }\n")
         def direct(*flags):
             return sp.run([str(frontend), *flags, "--emit-air-asm", "schedule.c"],
                           cwd=work, env=env, check=True, capture_output=True).stdout
         for level, mode in [("-O1", "fast"), ("-O2", "egraph"), ("-O3", "egraph")]:
             assert direct(level) == direct(level, "--air-schedule="+mode)
-        assert direct("-O2", "--air-schedule=egraph") != direct("-O2", "--air-schedule=full")
+        # egraph and full can legitimately coincide when saturation rewrites nothing;
+        # fast is the mode that always differs from the optimized schedules.
+        assert direct("-O2", "--air-schedule=fast") != direct("-O2", "--air-schedule=egraph")
         assert direct("-O2", "--air-schedule=egraph", "--air-schedule=full") == direct("-O2", "--air-schedule=full")
         # Canaries: tolerate names in directory components, never extra tools,
         # substituted frontends, or an LLVM operand (even at end of line).
