@@ -41,6 +41,22 @@ static int register_id(const char *s) {
   for(int r=0;r<16;r++) for(int j=0;j<4;j++) if(!strcmp(names[r][j],s))return r;
   return -1;
 }
+/* Non-GPR clobber names. A C23 raw asm publishes no AirRawAsm contract, so
+   AIR already treats every XMM register as destroyed and the x87 stack is
+   outside its register model; refusing these names only rejects valid GCC
+   source. They are therefore accepted and carry no GPR pin. */
+static bool asm_non_gpr_clobber(const char *s) {
+  const char *p;
+  if (!strncmp(s,"xmm",3)) p=s+3;
+  else if (!strncmp(s,"mm",2)) p=s+2;
+  else if (!strcmp(s,"st")||!strcmp(s,"fpsr")) return true;
+  else if (!strncmp(s,"st(",3)) p=s+3;
+  else return false;
+  if (!isdigit((unsigned char)*p)) return false;
+  char *end; unsigned long n=strtoul(p,&end,10);
+  if (!strncmp(s,"st(",3)) { if (end[0]!=')'||end[1]) return false; return n<8; }
+  return !*end && n<32;
+}
 bool fe_asm_valid_gpr(const char *name){
   int r=register_id(name);return r>=0&&r!=4&&r!=5;
 }
@@ -1035,6 +1051,7 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
        leaf; operand homes/spills never occupy the red zone below RSP.
        The raw memory/scheduling barrier is retained for this clobber. */
     if(!strcmp(s,"cc")||!strcmp(s,"memory")||!strcmp(s,"flags")||!strcmp(s,"redzone"))continue;
+    if(asm_non_gpr_clobber(s))continue;
     int r=register_id(s);if(r<0||r==4||r==5)fe_error(loc,"unsupported asm clobber '%s'",s);
     clob|=1u<<r;
   }
