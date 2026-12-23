@@ -540,7 +540,9 @@ static int startsec(As *a, const char *n, uint32_t ty, uint64_t fl,
   s->s.name = dupstr(a, n);
   s->s.type = ty;
   s->s.flags = fl;
-  s->s.align = 1;
+  /* RV64 objects advertise EF_RISCV_RVC, and GNU as keeps executable
+     sections at least 2-byte aligned even when no instruction was parsed. */
+  s->s.align = (a->machine == EM_RISCV && (fl & SHF_EXECINSTR)) ? 2 : 1;
   s->s.entsize = entsize;
   return id;
 }

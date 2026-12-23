@@ -310,6 +310,27 @@ f:
         raise AssertionError(f"{target}: symbols differ: ias-only={a - b} gas-only={b - a}")
 
 
+def case_section_align(work, ias, target):
+    t = TARGETS[target]
+    insn = "0x1f,0x20,0x03,0xd5" if target == "aarch64" else "0x13,0x00,0x00,0x00"
+    src = work / (target + "-sal.s")
+    src.write_text(f".text\n\t.byte {insn}\n")
+    ia, ga = work / (target + "-sal-ias.o"), work / (target + "-sal-gas.o")
+    run([ias, src, ia, t["flag"]])
+    run([t["gas"], *t["gasflags"], "-o", ga, src])
+
+    def text_align(obj):
+        out = run([t["readelf"], "-SW", obj], stdout=sp.PIPE, text=True).stdout
+        for line in out.splitlines():
+            m = re.search(r"\]\s+\.text\s+(.*)$", line)
+            if m:
+                return int(m.group(1).split()[-1])
+        raise AssertionError(f"no .text in {obj}")
+
+    if text_align(ia) != text_align(ga):
+        raise AssertionError(f"{target}: .text alignment ias={text_align(ia)} gas={text_align(ga)}")
+
+
 def case_padding(work, ias, target):
     t = TARGETS[target]
     if target == "aarch64":
@@ -395,6 +416,7 @@ CASES = {
     "debug": case_debug,
     "attributes": case_attributes,
     "symbols": case_symbols,
+    "section-align": case_section_align,
 }
 
 
