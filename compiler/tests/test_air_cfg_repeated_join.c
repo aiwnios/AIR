@@ -286,12 +286,20 @@ int main(void) {
   AirFunction *n1=air_text_function(nc1),*n2=air_text_function(nc2);
   assert(n1->block[JOIN].exit==AIR_JNZ);
   n2->block[JOIN]=gold->block[JOIN];
+  /* Stable identity tags: unreachable-block cleanup renumbers blocks. */
+  for(unsigned k=0;k<n1->nb;k++) n1->block[k].line=(int)(1000+k);
   size_t l1,l2;
   uint64_t (*f1)(uint64_t,uint64_t,uint64_t)=native_image(n1,&l1);
   uint64_t (*f2)(uint64_t,uint64_t,uint64_t)=native_image(n2,&l2);
   /* f1 was neither hand-edited nor passed to the explicit adapter: the
    * generated rule must actually fire during default native compilation. */
-  assert(n1->block[JOIN].exit==AIR_JMP && n1->block[JOIN].target==TRUE_BODY);
+  unsigned join=UINT32_MAX, truth=UINT32_MAX;
+  for(unsigned k=0;k<n1->nb;k++) {
+    if(n1->block[k].line==(int)(1000+JOIN)) join=k;
+    if(n1->block[k].line==(int)(1000+TRUE_BODY)) truth=k;
+  }
+  assert(join!=UINT32_MAX && truth!=UINT32_MAX &&
+         n1->block[join].exit==AIR_JMP && n1->block[join].target==truth);
 #endif
   unsigned vectors=0;
   const uint64_t v[]={0,1,2,7,8,9,10,11,UINT64_C(0x7fffffffffffffff),

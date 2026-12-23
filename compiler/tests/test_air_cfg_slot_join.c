@@ -460,7 +460,22 @@ static void check_phi_branch_consumer(void) {
   p=phi_branch_fixture(true); f=air_text_function(p);
   AirMachineCode mc={0}; AirRelocs rel={0};
   assert(air_compile_detailed(AIR_CFG_TEST_NATIVE,f,&mc,&rel,NULL) && mc.size && !rel.count);
-  assert(f->block[BR_JOIN].exit==AIR_JMP && f->block[BR_JOIN].target==BR_TRUE);
+  /* Blocks are renumbered by unreachable-block cleanup: find the join by
+   * its volatile store and check that it branches to the VGET return arm,
+   * while the literal false arm is gone. */
+  unsigned join2=UINT32_MAX;
+  for(unsigned k=0;k<f->nb;k++)
+    for(unsigned i=f->block[k].start;i<f->block[k].end;i++)
+      if(f->v[i].op==AIR_STORE && air_mem_is_volatile(&f->v[i])) join2=k;
+  assert(join2!=UINT32_MAX && f->block[join2].exit==AIR_JMP);
+  unsigned arm2=f->block[join2].target;
+  assert(arm2<f->nb && f->block[arm2].exit==AIR_RET);
+  int arm2_reads_slot=0, arm2_is_false=0;
+  for(unsigned i=f->block[arm2].start;i<f->block[arm2].end;i++) {
+    arm2_reads_slot|=f->v[i].op==AIR_VGET;
+    arm2_is_false|=f->v[i].op==AIR_IMM && f->v[i].imm==99;
+  }
+  assert(arm2_reads_slot && !arm2_is_false);
   void *exec=mmap(NULL,mc.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
   assert(exec!=MAP_FAILED);
   memcpy(exec,mc.bytes,mc.size);

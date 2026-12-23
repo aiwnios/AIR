@@ -31,6 +31,9 @@ static AirAllocation run(AirValue *v, unsigned nv, AirBlock *b, unsigned nb,
   AirFunction f = {
     .v=v, .nv=nv, .block=b, .nb=nb, .vars=vars, .nvars=1,
     .calls=call, .ncalls=call!=NULL, .asms=raw, .nasms=raw!=NULL,
+    /* These cases assert exact block indices of the local-combine result;
+       the unrelated unreachable-block cleanup would renumber them. */
+    .x64_opt_flags=AIR_X64_OPT_NO_CFG_CLEANUP,
   };
   assert(air_valid(&f));
   assert(air_optimize(&f, &a));
@@ -258,6 +261,8 @@ static void native_execution(unsigned constant) {
     BLOCK(3,5,AIR_NEXT,0,0),
     BLOCK(5,10,AIR_RET,9,0),
   };
+  /* Identity tags survive renumbering by the unreachable-block cleanup. */
+  v[5].line=5005; v[7].line=5007;
   AirVar vars[] = {{.type=AIR_I64,.uses=4}};
   AirFunction f = {
     .v=v, .nv=ARRAY_SIZE(v), .block=b, .nb=ARRAY_SIZE(b),
@@ -268,7 +273,12 @@ static void native_execution(unsigned constant) {
   X64Stream code = {0};
   AirAllocation a = {0};
   assert(air_valid(&f) && air_optimize(&f, &a) && air_valid(&f));
-  assert(a.last[5] && !a.last[7]);
+  unsigned id5=UINT32_MAX, id7=UINT32_MAX;
+  for (unsigned i=0;i<f.nv;i++) {
+    if (f.v[i].line==5005) id5=i;
+    if (f.v[i].line==5007) id7=i;
+  }
+  assert(id5!=UINT32_MAX && a.last[id5] && (id7==UINT32_MAX || !a.last[id7]));
   assert(x64_allocate(&f, &a, &layout) && x64_generate(&f, &a, &layout, &off, &code));
   void *buf = mmap(NULL, code.len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
   assert(buf != MAP_FAILED);
@@ -849,7 +859,10 @@ static void reusable_optimizer_scratch(void) {
     memcpy(blocks,original,sizeof blocks);
     AirFunction f={.v=v,.nv=1,.block=blocks,.nb=ARRAY_SIZE(blocks)};
     assert(air_valid(&f) && air_optimize_target_scratch(&f,&a,1,&scratch));
-    assert(blocks[0].exit==AIR_JMP && blocks[0].target==3);
+    /* Cleanup renumbers blocks: resolve the return block by content. */
+    unsigned ret=UINT32_MAX;
+    for (unsigned k=0;k<f.nb;k++) if (f.block[k].exit==AIR_RET) ret=k;
+    assert(ret!=UINT32_MAX && f.block[0].exit==AIR_JMP && f.block[0].target==ret);
     if (!i) { source=scratch.source; exit_imm=scratch.exit_imm; }
     else assert(source==scratch.source && exit_imm==scratch.exit_imm);
   }
@@ -1323,20 +1336,39 @@ static void edge_facts(int mode) {
     v[6] = (AirValue){.op=AIR_ZERO,.type=AIR_BOOL,.a=4};
   }
 
+  /* Stable identity tags: unreachable-block cleanup renumbers blocks and
+   * compacts values. */
+  for (unsigned k=0;k<ARRAY_SIZE(b);k++) b[k].line=(int)(1000+k);
+  v[6].line=6006;
   AirVar vars[] = {{.type=AIR_I64}};
   uint8_t param[] = {0};
   AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),
                    .vars=vars,.nvars=1,.argc=1,.param_f64=param};
   AirAllocation a = {0};
   assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  unsigned tag[6];
+  for (unsigned k=0;k<6;k++) {
+    tag[k]=UINT32_MAX;
+    for (unsigned j=0;j<f.nb;j++) if (b[j].line==(int)(1000+k)) tag[k]=j;
+  }
+  unsigned cmp=UINT32_MAX;
+  for (unsigned i=0;i<f.nv;i++) if (f.v[i].line==6006) cmp=i;
+  int cmp_dead = cmp==UINT32_MAX || !a.last[cmp];
   if (mode == 0) {
-    assert(b[2].exit == AIR_JMP && b[2].target == 4 && !a.last[6]);
+    /* The right arm's test folds to a jump, threading retargets the entry
+     * branch straight to block 4 and cleanup drops the empty forwarder. */
+    assert(tag[0]!=UINT32_MAX && tag[4]!=UINT32_MAX && tag[2]==UINT32_MAX &&
+           b[tag[0]].exit == AIR_JNZ && b[tag[0]].target == tag[4] && cmp_dead);
   } else if (mode == 3) {
-    assert(b[1].exit == AIR_NEXT && !a.last[6]);
+    assert(tag[1]!=UINT32_MAX && b[tag[1]].exit == AIR_NEXT && cmp_dead);
   } else if (mode == 8) {
-    assert(b[2].exit == AIR_NEXT && !a.last[6]);
+    /* The bare test makes the block a fallthrough; threading retargets the
+     * entry branch and cleanup drops the now-unreachable block. */
+    assert(tag[0]!=UINT32_MAX && tag[3]!=UINT32_MAX && tag[2]==UINT32_MAX &&
+           b[tag[0]].exit == AIR_JNZ && b[tag[0]].target == tag[3] && cmp_dead);
   } else {
-    assert(b[2].exit == AIR_JNZ && a.last[6]);
+    assert(tag[2]!=UINT32_MAX && b[tag[2]].exit == AIR_JNZ &&
+           cmp!=UINT32_MAX && a.last[cmp]);
   }
   release(a);
 }

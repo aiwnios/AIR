@@ -355,7 +355,10 @@ enum {
   /* Prefer a dying scalar argument's outgoing SysV register, if already legal. */
   AIR_X64_OPT_CALL_AFFINITY = 4096u,
   /* Experimental named integer homes. This does not opt into SSA graph coloring. */
-  AIR_X64_OPT_VAR_HOME_REUSE = 8192u
+  AIR_X64_OPT_VAR_HOME_REUSE = 8192u,
+  /* Keep blocks that became unreachable from the entry (bounded cleanup is
+     on by default and renumbers blocks and values). */
+  AIR_X64_OPT_NO_CFG_CLEANUP = 16384u
 };
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.

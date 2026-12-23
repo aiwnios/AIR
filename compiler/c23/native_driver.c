@@ -82,6 +82,7 @@ typedef struct {
     bool memory_profile, freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
     bool air_cmov, air_local_slots, air_shared_epilogue, opt_stats;
+    int air_cfg_cleanup;
     int indirect_mem2reg;
     int air_remat, air_cfg_thread;
 } Options;
@@ -297,6 +298,7 @@ static const char *const frontend_flags[]={
     "--air-fixed-memory-builtins","--no-air-fixed-memory-builtins",
     "--air-freestanding-memory","--no-air-freestanding-memory",
     "--air-graph-regalloc","--no-air-graph-regalloc",
+    "--air-cfg-cleanup","--no-air-cfg-cleanup",
     "--air-call-affinity","--no-air-call-affinity",
     "--air-c-block-provenance","--no-air-c-block-provenance",
     "--air-var-home-reuse","--no-air-var-home-reuse",
@@ -410,6 +412,8 @@ static void parse(Options *o, const Args *a) {
         else if (eq(s,"--air-cmov")) o->air_cmov=true;
         else if (eq(s,"--air-local-slots")) o->air_local_slots=true;
         else if (eq(s,"--air-shared-epilogue")) o->air_shared_epilogue=true;
+        else if (eq(s,"--air-cfg-cleanup") || eq(s,"--no-air-cfg-cleanup"))
+            o->air_cfg_cleanup=eq(s,"--air-cfg-cleanup")?1:-1;
         else if (eq(s,"--air-indirect-mem2reg") || eq(s,"--no-air-indirect-mem2reg"))
             o->indirect_mem2reg=eq(s,"--air-indirect-mem2reg")?1:-1;
         else if (eq(s,"--air-opt-stats")) o->opt_stats=true;
@@ -713,6 +717,8 @@ static void parse(Options *o, const Args *a) {
     if(o->air_cmov) push(&o->frontend,"--air-cmov");
     if(o->air_local_slots) push(&o->frontend,"--air-local-slots");
     if(o->air_shared_epilogue) push(&o->frontend,"--air-shared-epilogue");
+    if(o->air_cfg_cleanup>0) push(&o->frontend,"--air-cfg-cleanup");
+    else if(o->air_cfg_cleanup<0) push(&o->frontend,"--no-air-cfg-cleanup");
     if(o->indirect_mem2reg)
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
     if(o->opt_stats) push(&o->frontend,"--air-opt-stats");

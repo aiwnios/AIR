@@ -283,6 +283,7 @@ typedef struct {
   bool heavy; /* AOT heavy mode: aggressive unroll caps and Tier-3 bucket */
   const struct AirSlpCertificate *slp_certificate; /* typed-CIR provenance; NULL = no-op */
   bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, indirect_mem2reg, opt_stats;
+  bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */

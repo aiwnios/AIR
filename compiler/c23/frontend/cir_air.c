@@ -2478,6 +2478,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       .wasm_object=wasm_object};
     s.f.loop_idioms=options&&options->loop_idioms;
     s.f.loop_vectorize=options&&options->loop_vectorize;
+    if(options&&!options->air_cfg_cleanup)s.f.x64_opt_flags|=AIR_X64_OPT_NO_CFG_CLEANUP;
     if(options&&options->vector_ssa)s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
     if(options){s.f.target_features|=options->target_features;if(options->use_avx)s.f.use_avx=1;}
     if(options) {

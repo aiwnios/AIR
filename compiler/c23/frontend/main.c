@@ -104,6 +104,7 @@ int main(int argc,char **argv) {
   bool inner_mem2reg=false;
   bool graph_labels=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
+  int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
   int indirect_mem2reg=0;
   bool schedule_set=false;
   bool kernel_stack8=false,no_red_zone=false,prune_orphan_statics=false;
@@ -308,6 +309,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-c-inner-mem2reg")) inner_mem2reg=false;
     else if(!strcmp(a,"--air-graph-labels")) graph_labels=true;
     else if(!strcmp(a,"--no-air-graph-labels")) graph_labels=false;
+    else if(!strcmp(a,"--air-cfg-cleanup"))air_cfg_cleanup=1;
+    else if(!strcmp(a,"--no-air-cfg-cleanup"))air_cfg_cleanup=0;
     else if(!strcmp(a,"--air-graph-regalloc")) graph_regalloc=1;
     else if(!strcmp(a,"--no-air-graph-regalloc")) graph_regalloc=0;
     else if(!strcmp(a,"--air-remat"))air_remat=1;
@@ -608,6 +611,7 @@ int main(int argc,char **argv) {
   cir_options.inner_mem2reg=inner_mem2reg&&opt_tier>=2;
   cir_options.graph_labels=graph_labels;
   cir_options.graph_regalloc=graph_regalloc<0 ? opt_tier==3 : graph_regalloc!=0;
+  cir_options.air_cfg_cleanup=air_cfg_cleanup<0 ? opt_tier>=2 : air_cfg_cleanup!=0;
   if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
   /* Tier 1/2 and AOT get the bounded allocator extras by default; an
      explicit air-remat or air-cfg-thread flag wins. */

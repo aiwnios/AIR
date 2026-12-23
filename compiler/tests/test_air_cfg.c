@@ -532,6 +532,52 @@ static void check_licm_memory_guards(void) {
   assert(!air_licm(&f,&a,3));
 }
 
+static void check_unreachable_blocks(void) {
+  AirValue values[] = {
+    {.op=AIR_IMM,.imm=7},
+    {.op=AIR_IMM,.imm=9},
+  };
+  AirBlock blocks[] = {
+    {.end=1,.exit=AIR_RET,.result=0},
+    {.start=1,.end=2,.exit=AIR_RET,.result=1},
+  };
+  AirFunction f = {.v=malloc(sizeof values),.nv=2,.vcap=2,
+                   .block=blocks,.nb=2,.bcap=2};
+  AirAllocation a = {0};
+  assert(f.v);
+  memcpy(f.v,values,sizeof values);
+  /* The explicit opt-out keeps every block, so existing block indices stay
+   * stable for callers that depend on them. */
+  f.x64_opt_flags |= AIR_X64_OPT_NO_CFG_CLEANUP;
+  assert(air_valid(&f) && air_optimize(&f,&a));
+  assert(f.nb==2 && f.nv==2);
+  /* The cleanup is on by default. */
+  f.x64_opt_flags = 0;
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(f.nb==1 && f.nv==1 && f.block[0].start==0 && f.block[0].end==1);
+  assert(f.v[0].op==AIR_IMM && f.v[0].imm==7);
+  free(a.last); free(a.reg); free(a.spill); free(f.v);
+
+  /* A LADDR keeps its target block: a computed jump may enter it. */
+  AirValue kept_values[] = {
+    {.op=AIR_IMM,.imm=0},
+    {.op=AIR_LADDR,.type=AIR_U64,.aux=1},
+    {.op=AIR_IMM,.imm=9},
+  };
+  AirBlock kept_blocks[] = {
+    {.end=2,.exit=AIR_RET,.result=1},
+    {.start=2,.end=3,.exit=AIR_RET,.result=2},
+  };
+  AirFunction g = {.v=malloc(sizeof kept_values),.nv=3,.vcap=3,
+                   .block=kept_blocks,.nb=2,.bcap=2};
+  AirAllocation ga = {0};
+  assert(g.v);
+  memcpy(g.v,kept_values,sizeof kept_values);
+  assert(air_valid(&g) && air_optimize(&g,&ga) && air_valid(&g));
+  assert(g.nb==2 && g.nv==3);
+  free(ga.last); free(ga.reg); free(ga.spill); free(g.v);
+}
+
 int main(void) {
   check_licm_memory_guards();
   check_diamond();
@@ -542,6 +588,7 @@ int main(void) {
   check_generated_forwarding();
   check_unsupported();
   check_bound();
+  check_unreachable_blocks();
   check_random_cfgs();
   for (int i = 0; i != 4; i++) check_licm(i);
   for (int i = 0; i != 7; i++) check_licm_frame(i);

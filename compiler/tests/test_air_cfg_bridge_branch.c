@@ -204,8 +204,15 @@ static AirTextProgram *production_fixture(void) {
     if(blocks[i].exit==AIR_JMP || blocks[i].exit==AIR_JNZ) blocks[i].target++;
   blocks[0]=(AirBlock){.start=0,.end=2,.exit=AIR_NEXT};
   blocks[1].start=2;
+  /* Stable identity tags: unreachable-block cleanup renumbers blocks. */
+  for(unsigned i=0;i<f->nb;i++) blocks[i].line=(int)(1000+i);
   assert(air_valid(f));
   return p;
+}
+
+static unsigned tagged_block(const AirFunction *f, unsigned tag) {
+  for(unsigned k=0;k<f->nb;k++) if(f->block[k].line==(int)tag) return k;
+  return UINT32_MAX;
 }
 
 enum { PROD_SOURCE=SOURCE+1, PROD_LEFT_TEST=LEFT_TEST+1, PROD_RIGHT=RIGHT+1,
@@ -217,13 +224,20 @@ static void check_production(void) {
   AirFunction *baseline=air_text_function(pre),*win=air_text_function(w);
   AirAllocation baseline_alloc={0};
   assert(air_optimize(baseline,&baseline_alloc));
-  assert(baseline->block[PROD_RIGHT_TEST].exit==AIR_JNZ && baseline->block[PROD_LEFT_TEST].exit==AIR_JNZ);
+  unsigned br=tagged_block(baseline,1000+PROD_RIGHT_TEST), bl=tagged_block(baseline,1000+PROD_LEFT_TEST);
+  assert(br!=UINT32_MAX && bl!=UINT32_MAX);
+  assert(baseline->block[br].exit==AIR_JNZ && baseline->block[bl].exit==AIR_JNZ);
   free(baseline_alloc.last);free(baseline_alloc.reg);free(baseline_alloc.spill);
-  assert(f->block[PROD_RIGHT_TEST].exit==AIR_JNZ && f->block[PROD_LEFT_TEST].exit==AIR_JNZ);
+  unsigned fr=tagged_block(f,1000+PROD_RIGHT_TEST), fl=tagged_block(f,1000+PROD_LEFT_TEST);
+  assert(fr!=UINT32_MAX && fl!=UINT32_MAX);
+  assert(f->block[fr].exit==AIR_JNZ && f->block[fl].exit==AIR_JNZ);
   size_t size;
   uint64_t (*run)(uint64_t)=native_image(f,&size);
-  assert(f->block[PROD_RIGHT_TEST].exit==AIR_JMP && f->block[PROD_RIGHT_TEST].target==PROD_RIGHT_RET);
-  assert(f->block[PROD_LEFT_TEST].exit==AIR_JNZ); /* One attempt, not both arms. */
+  fr=tagged_block(f,1000+PROD_RIGHT_TEST); fl=tagged_block(f,1000+PROD_LEFT_TEST);
+  unsigned fret=tagged_block(f,1000+PROD_RIGHT_RET);
+  assert(fr!=UINT32_MAX && fl!=UINT32_MAX && fret!=UINT32_MAX);
+  assert(f->block[fr].exit==AIR_JMP && f->block[fr].target==fret);
+  assert(f->block[fl].exit==AIR_JNZ); /* One attempt, not both arms. */
   for(unsigned i=0;i<1024;i++) {
     uint64_t x=input(i);
     assert(interpreted(orig,x)==oracle(x) && interpreted(f,x)==oracle(x));
@@ -232,7 +246,9 @@ static void check_production(void) {
   assert(!munmap((void*)run,size));
   AirMachineCode wm={0};
   assert(air_compile_detailed(AIR_TARGET_X64_WIN64,win,&wm,NULL,NULL) && wm.size);
-  assert(win->block[PROD_RIGHT_TEST].exit==AIR_JMP && win->block[PROD_LEFT_TEST].exit==AIR_JNZ);
+  unsigned wr=tagged_block(win,1000+PROD_RIGHT_TEST), wl=tagged_block(win,1000+PROD_LEFT_TEST);
+  assert(wr!=UINT32_MAX && wl!=UINT32_MAX);
+  assert(win->block[wr].exit==AIR_JMP && win->block[wl].exit==AIR_JNZ);
   air_machine_code_dispose(&wm);
   air_text_free(w);air_text_free(pre);air_text_free(q);air_text_free(p);
 
@@ -245,8 +261,11 @@ static void check_production(void) {
     AirCfgSlotJoinGraph strict;
     assert(!air_cfg_open_slot_join_graph(f,&strict)); /* Old strict user is unchanged. */
     run=native_image(f,&size);
-    assert(f->block[PROD_RIGHT_TEST].exit==AIR_JMP && f->block[PROD_LEFT_TEST].exit==AIR_JNZ);
-    const AirBlock *body=&f->block[block];
+    unsigned nr=tagged_block(f,1000+PROD_RIGHT_TEST), nl=tagged_block(f,1000+PROD_LEFT_TEST);
+    unsigned bodyk=tagged_block(f,1000+block);
+    assert(nr!=UINT32_MAX && nl!=UINT32_MAX && bodyk!=UINT32_MAX);
+    assert(f->block[nr].exit==AIR_JMP && f->block[nl].exit==AIR_JNZ);
+    const AirBlock *body=&f->block[bodyk];
     unsigned seen=0;
     for(unsigned i=body->start;i<body->end;i++)
       if(air_is_scalar_memory(f->v[i].op))
@@ -275,7 +294,9 @@ static void check_production(void) {
     else { f->block[PROD_RIGHT_RET].exit=AIR_JMP;f->block[PROD_RIGHT_RET].target=PROD_SOURCE; }
     assert(air_valid(f));
     run=native_image(f,&size);
-    assert(f->block[PROD_RIGHT_TEST].exit==AIR_JNZ && f->block[PROD_LEFT_TEST].exit==AIR_JNZ);
+    unsigned vr=tagged_block(f,1000+PROD_RIGHT_TEST), vl=tagged_block(f,1000+PROD_LEFT_TEST);
+    assert(vr!=UINT32_MAX && vl!=UINT32_MAX);
+    assert(f->block[vr].exit==AIR_JNZ && f->block[vl].exit==AIR_JNZ);
     if(variant==0) assert(run(3)==4103);
     if(variant==1) assert(run(30)==shared_oracle(30));
     /* For the cyclic arm, only run the exiting input. */
