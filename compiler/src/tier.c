@@ -1522,12 +1522,52 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
   return tier_finish_t1(te, &f, &body, ctrs, ctrs_nb, 0, reason);
 }
 
+_Static_assert(sizeof(AirTierAbi) == 8, "AirTierAbi is two uint32_t fields");
+_Static_assert(AIR_TIER_ABI_VERSION == 1u, "bump AIR_TIER_ABI_VERSION on incompatible changes");
+_Static_assert(AIR_TIER_CONFIG_ABI_OFFSET % _Alignof(AirTierAbi) == 0,
+               "AirTierConfig ABI descriptor must stay aligned");
+_Static_assert(AIR_TIER_HOST_ABI_OFFSET % _Alignof(AirTierAbi) == 0,
+               "AirTierHost ABI descriptor must stay aligned");
+_Static_assert(AIR_TIER_CONFIG_ABI_OFFSET + sizeof(AirTierAbi) <= sizeof(AirTierConfig),
+               "AirTierConfig ABI descriptor must fit");
+_Static_assert(AIR_TIER_HOST_ABI_OFFSET + sizeof(AirTierAbi) <= sizeof(AirTierHost),
+               "AirTierHost ABI descriptor must fit");
+
+size_t air_tier_config_size(void) { return sizeof(AirTierConfig); }
+size_t air_tier_host_size(void) { return sizeof(AirTierHost); }
+
+void air_tier_config_init(AirTierConfig *cfg) {
+  if (!cfg) return;
+  memset(cfg, 0, sizeof *cfg);
+  cfg->abi.size = (uint32_t)sizeof *cfg;
+  cfg->abi.version = AIR_TIER_ABI_VERSION;
+}
+
+void air_tier_host_init(AirTierHost *host) {
+  if (!host) return;
+  memset(host, 0, sizeof *host);
+  host->abi.size = (uint32_t)sizeof *host;
+  host->abi.version = AIR_TIER_ABI_VERSION;
+}
+
+#define AIR_TIER_DEFINE_CONFIG_SETTER(field, type) \
+  void air_tier_config_set_##field(AirTierConfig *cfg, type value) { \
+    if (cfg) cfg->field = value; \
+  }
+#define AIR_TIER_DEFINE_HOST_SETTER(field, type) \
+  void air_tier_host_set_##field(AirTierHost *host, type value) { \
+    if (host) host->field = value; \
+  }
+AIR_TIER_CONFIG_FIELDS(AIR_TIER_DEFINE_CONFIG_SETTER)
+AIR_TIER_HOST_FIELDS(AIR_TIER_DEFINE_HOST_SETTER)
+#undef AIR_TIER_DEFINE_CONFIG_SETTER
+#undef AIR_TIER_DEFINE_HOST_SETTER
+
 AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
                                const AirTierDataBlob *blobs, size_t nblobs,
                                const AirTierConfig *cfg,
                                const AirTierHost *host,
                                AirCompileError *error) {
-  if (error) *error = (AirCompileError){0};
   if (!air_tier_supported(target)) {
     air_compile_fail(error, "target does not support multi-arch tiered JIT", 0);
     return NULL;

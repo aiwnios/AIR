@@ -122,16 +122,50 @@ typedef struct {
   uint8_t pgo_source; /* AIR_TIER_PGO_* used for this promotion. */
 } AirTierPromoteStats;
 
+/* ABI descriptor for the growing public tier records.
+ *
+ * Each descriptor sits at a fixed offset in its record
+ * (AIR_TIER_CONFIG_ABI_OFFSET / AIR_TIER_HOST_ABI_OFFSET) that never moves:
+ * fields added later are appended after it. `size` is the record size the
+ * caller compiled against, including this descriptor, and `version` is
+ * AIR_TIER_ABI_VERSION. A zero descriptor means the caller predates the
+ * descriptor; AIR then reads only the record's original prefix. */
+#define AIR_TIER_ABI_VERSION 1u
+
+typedef struct {
+  uint32_t size;    /* Record bytes known to the caller, including this descriptor. */
+  uint32_t version; /* AIR_TIER_ABI_VERSION. */
+} AirTierAbi;
+
+/* Host callback types, named so AirTierHost fields and their accessors share
+ * one declaration. */
+typedef void *(*AirTierAllocCodeFn)(void *ctx, size_t size, size_t align,
+                                   uint8_t **rw_out, void **exec_out);
+typedef void (*AirTierFreeCodeFn)(void *ctx, void *handle);
+typedef void (*AirTierFlushCodeFn)(void *ctx, uint8_t *rw, void *exec, size_t size);
+typedef int (*AirTierPatchRelocsFn)(void *ctx, uint8_t *base_rw, const void *exec,
+                                   size_t code_off, size_t veneer_off, size_t data_off,
+                                   const AirReloc *relocs, size_t nrelocs,
+                                   AirTierDataBlob *blobs, size_t nblobs,
+                                   size_t *extra_veneer_bytes, int *need_retry_out);
+typedef unsigned (*AirTierInlineFn)(void *ctx, AirFunction *f);
+typedef unsigned (*AirTierSlpFn)(void *ctx, AirFunction *f,
+                                const AirSlpCaps *caps,
+                                const AirSlpCertificate *cert);
+typedef unsigned (*AirTierRewriteFn)(void *ctx, AirFunction *f);
+typedef void (*AirTierOnPromoteFn)(void *ctx, const char *name, uint8_t from_tier,
+                                  uint8_t to_tier, void *exec,
+                                  const AirTierPromoteStats *stats);
+
 typedef struct {
   void *ctx;
   /* Allocate code+data memory. Supports both unified RWX-until-flush buffers
    * (rw_out == exec_out) and dual-mapped W^X buffers (rw_out != exec_out).
    * Returns an opaque host handle, or NULL on OOM. */
-  void *(*alloc_code)(void *ctx, size_t size, size_t align,
-                      uint8_t **rw_out, void **exec_out);
-  void (*free_code)(void *ctx, void *handle);
+  AirTierAllocCodeFn alloc_code;
+  AirTierFreeCodeFn free_code;
   /* Flush instruction cache and/or transition RW mapping to RX before execute. */
-  void (*flush_code)(void *ctx, uint8_t *rw, void *exec, size_t size);
+  AirTierFlushCodeFn flush_code;
   /* Optional relocation / veneer hook called after code+data copy and standard
    * internal data reloc patching, before flush_code.
    *
@@ -144,33 +178,21 @@ typedef struct {
    * available), set `*extra_veneer_bytes`, set `*need_retry_out = 1`, and
    * return 0; AIR frees the buffer, advances `data_off`, reallocates, and
    * retries. Return 1 on success, 0 with `*need_retry_out = 0` on fatal error. */
-  int (*patch_relocs)(void *ctx,
-                      uint8_t *base_rw,
-                      const void *exec,
-                      size_t code_off,
-                      size_t veneer_off,
-                      size_t data_off,
-                      const AirReloc *relocs,
-                      size_t nrelocs,
-                      AirTierDataBlob *blobs,
-                      size_t nblobs,
-                      size_t *extra_veneer_bytes,
-                      int *need_retry_out);
+  AirTierPatchRelocsFn patch_relocs;
   /* Optional leaf-inlining hook invoked on cloned IR before Tier 1 / Tier 2 opts. */
-  unsigned (*inline_fn)(void *ctx, AirFunction *f);
+  AirTierInlineFn inline_fn;
   /* Optional SLP hook. Invoked at Tier 1+ only when both this hook and a
    * typed-CIR provenance certificate are supplied. Must respect AirSlpCaps. */
-  unsigned (*slp_fn)(void *ctx, AirFunction *f, const AirSlpCaps *caps,
-                     const AirSlpCertificate *cert);
+  AirTierSlpFn slp_fn;
   /* Optional Tier-3 hooks (jump threading / rematerialization). Invoked only
    * when Tier 3 is explicitly enabled and the corresponding disable bit is 0.
    * Each returns the number of rewrites it performed. */
-  unsigned (*jump_thread_fn)(void *ctx, AirFunction *f);
-  unsigned (*remat_fn)(void *ctx, AirFunction *f);
+  AirTierRewriteFn jump_thread_fn;
+  AirTierRewriteFn remat_fn;
   /* Optional telemetry hook invoked after atomic publication of Tier 1/2/3. */
-  void (*on_promote)(void *ctx, const char *name, uint8_t from_tier,
-                     uint8_t to_tier, void *exec,
-                     const AirTierPromoteStats *stats);
+  AirTierOnPromoteFn on_promote;
+  /* Fixed-offset ABI descriptor; later fields are appended after it. */
+  AirTierAbi abi;
 } AirTierHost;
 
 typedef struct {
@@ -200,7 +222,79 @@ typedef struct {
   uint8_t disable_jump_thread; /* 0 = run host jump_thread_fn in Tier 3 if present. */
   uint8_t disable_remat;       /* 0 = run host remat_fn in Tier 3 if present. */
   AirTierTelemetry *telemetry; /* Optional TP-2 output; NULL keeps telemetry off. */
+  /* Fixed-offset ABI descriptor; later fields are appended after it. */
+  AirTierAbi abi;
 } AirTierConfig;
+
+/* Frozen offsets of the ABI descriptors. Never move these: a caller built
+ * against an older header still has its descriptor (or its record end) here. */
+enum {
+  AIR_TIER_CONFIG_ABI_OFFSET = offsetof(AirTierConfig, abi),
+  AIR_TIER_HOST_ABI_OFFSET = offsetof(AirTierHost, abi),
+};
+
+/* Record sizes of this library build, for callers that allocate a record
+ * without naming its type (or from a language without the C declaration). */
+size_t air_tier_config_size(void);
+size_t air_tier_host_size(void);
+
+/* Fill a record with today's defaults and a current ABI descriptor. Call this
+ * before setting fields through the accessors below. */
+void air_tier_config_init(AirTierConfig *cfg);
+void air_tier_host_init(AirTierHost *host);
+
+/* Setter accessors for every field of the two growing records. They keep the
+ * field layout out of caller source; a field appended in a later AIR release
+ * only needs a new entry here and in the X-macro list below.
+ *
+ * AIR_TIER_CONFIG_FIELDS / AIR_TIER_HOST_FIELDS are the extension point:
+ * each entry is X(field_name, field_type). */
+#define AIR_TIER_CONFIG_FIELDS(X) \
+  X(t0_threshold, uint32_t) \
+  X(t1_threshold, uint32_t) \
+  X(t2_threshold, uint32_t) \
+  X(t1_sched_mode, int) \
+  X(t2_sched_mode, int) \
+  X(t3_sched_mode, int) \
+  X(name, const char *) \
+  X(enable_t3, uint8_t) \
+  X(direct_patch, uint8_t) \
+  X(dispatch_slot, void *volatile *) \
+  X(skip_t1, uint8_t) \
+  X(enable_live_pgo, int) \
+  X(pgo_profile, AirPgoProfile *) \
+  X(disable_unroll, uint8_t) \
+  X(unroll_caps, AirUnrollCaps) \
+  X(disable_slp, uint8_t) \
+  X(slp_caps, AirSlpCaps) \
+  X(slp_certificate, const AirSlpCertificate *) \
+  X(t3_unroll_caps, AirUnrollCaps) \
+  X(t3_slp_caps, AirSlpCaps) \
+  X(t3_slp_certificate, const AirSlpCertificate *) \
+  X(disable_jump_thread, uint8_t) \
+  X(disable_remat, uint8_t) \
+  X(telemetry, AirTierTelemetry *)
+
+#define AIR_TIER_HOST_FIELDS(X) \
+  X(ctx, void *) \
+  X(alloc_code, AirTierAllocCodeFn) \
+  X(free_code, AirTierFreeCodeFn) \
+  X(flush_code, AirTierFlushCodeFn) \
+  X(patch_relocs, AirTierPatchRelocsFn) \
+  X(inline_fn, AirTierInlineFn) \
+  X(slp_fn, AirTierSlpFn) \
+  X(jump_thread_fn, AirTierRewriteFn) \
+  X(remat_fn, AirTierRewriteFn) \
+  X(on_promote, AirTierOnPromoteFn)
+
+#define AIR_TIER_DECLARE_CONFIG_SETTER(field, type) \
+  void air_tier_config_set_##field(AirTierConfig *cfg, type value);
+#define AIR_TIER_DECLARE_HOST_SETTER(field, type) \
+  void air_tier_host_set_##field(AirTierHost *host, type value);
+AIR_TIER_CONFIG_FIELDS(AIR_TIER_DECLARE_CONFIG_SETTER)
+AIR_TIER_HOST_FIELDS(AIR_TIER_DECLARE_HOST_SETTER)
+#undef AIR_TIER_DECLARE_CONFIG_SETTER
+#undef AIR_TIER_DECLARE_HOST_SETTER
 
 typedef struct AirTierEntry AirTierEntry;
 
