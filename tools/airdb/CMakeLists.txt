@@ -7,6 +7,13 @@ if(AIWN_EXPERIMENTAL_AIRDB_RUN AND NOT TARGET backend_c)
 endif()
 
 option(AIR_ENABLE_REFLECTION "Build the optional reflection registry and SDK" OFF)
+# The AIR parent build governs CTest registration with AIR_BUILD_TESTS.
+# Standalone airdb and Aiwnios do not define it, so keep their behavior.
+if(DEFINED AIR_BUILD_TESTS)
+  set(AIRDB_REGISTER_TESTS ${AIR_BUILD_TESTS})
+else()
+  set(AIRDB_REGISTER_TESTS ON)
+endif()
 add_executable(airdb main.c hcrt.c hcrt_archive.c elf_debug.c dwarf_unwind.c)
 if(AIR_ENABLE_REFLECTION)
   target_sources(airdb PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src/reflect.c")
@@ -52,14 +59,16 @@ if(AIWN_EXPERIMENTAL_AIRDB_RUN)
       "${CMAKE_CURRENT_SOURCE_DIR}/../../include" "${CMAKE_CURRENT_SOURCE_DIR}/../../reflection/include")
     target_compile_definitions(test_airdb_holyc_sidecar PRIVATE AIR_ENABLE_REFLECTION=1)
     set_target_properties(test_airdb_holyc_sidecar PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
-    add_test(NAME air_airdb_holyc_sidecar COMMAND test_airdb_holyc_sidecar)
+    if(AIRDB_REGISTER_TESTS)
+      add_test(NAME air_airdb_holyc_sidecar COMMAND test_airdb_holyc_sidecar)
+    endif()
   endif()
   add_executable(test_airdb_jit_map test_jit_debug_map.c)
   set_target_properties(test_airdb_jit_map PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 endif()
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
-if(Python3_Interpreter_FOUND)
+if(AIRDB_REGISTER_TESTS AND Python3_Interpreter_FOUND)
   add_test(NAME air_airdb_repl COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/test_repl.py" --airdb "$<TARGET_FILE:airdb>")
   set_tests_properties(air_airdb_repl PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
@@ -76,13 +85,15 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(air_airdb_dwarf5_loclists PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
-add_executable(test_airdb_cfi test_dwarf_unwind.c dwarf_unwind.c)
-target_include_directories(test_airdb_cfi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-add_test(NAME air_airdb_cfi COMMAND test_airdb_cfi)
+if(AIRDB_REGISTER_TESTS)
+  add_executable(test_airdb_cfi test_dwarf_unwind.c dwarf_unwind.c)
+  target_include_directories(test_airdb_cfi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME air_airdb_cfi COMMAND test_airdb_cfi)
 
-add_executable(test_airdb_elf_errors test_elf_errors.c elf_debug.c)
-target_include_directories(test_airdb_elf_errors PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
-set_target_properties(test_airdb_elf_errors PROPERTIES
-  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
-add_test(NAME air_airdb_elf_errors COMMAND test_airdb_elf_errors)
+  add_executable(test_airdb_elf_errors test_elf_errors.c elf_debug.c)
+  target_include_directories(test_airdb_elf_errors PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+  set_target_properties(test_airdb_elf_errors PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+  add_test(NAME air_airdb_elf_errors COMMAND test_airdb_elf_errors)
+endif()
