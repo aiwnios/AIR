@@ -1,4 +1,5 @@
 #include "air/llvm_emit.h"
+#include "air/block_ir.h"
 #include "air/text.h"
 #include <assert.h>
 #include <stdio.h>
@@ -49,8 +50,32 @@ static void check_frame_offset(AirOp op, uint64_t delta, int width, unsigned fla
   free(ir);
 }
 
+static void check_f32_ops(void) {
+  AirValue v[] = {
+    {.op=AIR_IMM, .type=AIR_F32, .imm=0x3f800000u},
+    {.op=AIR_IMM, .type=AIR_F32, .imm=0x40000000u},
+    {.op=AIR_IMM, .type=AIR_I64, .imm=1},
+    {.op=AIR_SELECT, .type=AIR_F32, .a=2, .b=0, .c=1},
+    {.op=AIR_BITCAST_I2F, .type=AIR_F32, .a=2},
+    {.op=AIR_BITCAST_F2I, .type=AIR_I64, .a=0},
+  };
+  AirBlock block = {.start=0, .end=6, .result=5, .exit=AIR_RET};
+  AirFunction fn = {.v=v, .nv=6, .block=&block, .nb=1};
+  AirLlvmOptions opts = {.fn_name="f32ops"};
+  assert(air_valid(&fn));
+  char *ir = NULL;
+  size_t len = 0;
+  assert(!air_emit_llvm_fn_str(&ir, &len, &fn, &opts, NULL));
+  assert(strstr(ir, "select i1 %sc3, float") != NULL);
+  assert(strstr(ir, "trunc i64 %ci4 to i32") != NULL);
+  assert(strstr(ir, "bitcast i32 %bf4 to float") != NULL);
+  assert(strstr(ir, "bitcast float %v0 to i32") != NULL);
+  free(ir);
+}
+
 int main(void) {
   check_frame_offset(AIR_ADD, 7, 8, 0, 1);
+  check_f32_ops();
   check_frame_offset(AIR_ADD, (uint64_t)-16, 2, COMMUTE, 1);
   check_frame_offset(AIR_SUB, 16, 8, 0, 1);
   check_frame_offset(AIR_SUB, (uint64_t)-79, 1, 0, 1);
