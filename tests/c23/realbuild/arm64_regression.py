@@ -22,6 +22,7 @@ import re
 import resource
 import shlex
 import shutil
+import signal
 import subprocess as sp
 import sys
 import time
@@ -33,7 +34,17 @@ COMMON_FLAGS = ["-O2", "-std=gnu11", "-D_GNU_SOURCE"]
 
 
 class Failure(RuntimeError):
-    pass
+    """A corpus step failed; `kind` classifies it for the receipt."""
+
+    def __init__(self, message, kind="command"):
+        super().__init__(message)
+        self.kind = kind
+
+
+def tail_lines(text, limit=12):
+    """Last non-empty lines of compiler/linker output, for the receipt."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return "\n".join(lines[-limit:])
 
 
 def log(message):
@@ -58,13 +69,33 @@ def build_env():
 
 def run(argv, log_file, env, cwd=None, capture=False, timeout=600):
     argv = [str(x) for x in argv]
-    print("+ " + shlex.join(argv), file=log_file, flush=True)
-    p = sp.run(argv, cwd=cwd, env=env, stdout=sp.PIPE if capture else log_file,
-               stderr=log_file, timeout=timeout, check=False)
-    if capture and p.stdout:
-        print(p.stdout.decode(errors="replace").rstrip(), file=log_file, flush=True)
+    command = shlex.join(argv)
+    print("+ " + command, file=log_file, flush=True)
+    if capture:
+        p = sp.run(argv, cwd=cwd, env=env, stdout=sp.PIPE, stderr=sp.STDOUT,
+                   timeout=timeout, check=False)
+        output = p.stdout.decode(errors="replace") if p.stdout else ""
+        if output:
+            print(output.rstrip(), file=log_file, flush=True)
+    else:
+        # Keep the output in the log while also retaining it for the failure
+        # reason. The file is opened in text mode, so seek() with tell()
+        # cookies and read from the start of this command to the end.
+        log_file.flush()
+        start = log_file.tell()
+        p = sp.run(argv, cwd=cwd, env=env, stdout=log_file, stderr=sp.STDOUT,
+                   timeout=timeout, check=False)
+        log_file.flush()
+        end = log_file.tell()
+        log_file.seek(start)
+        output = log_file.read()
+        log_file.seek(end)
     if p.returncode:
-        raise Failure(f"command failed ({p.returncode}): {shlex.join(argv)}")
+        message = f"command failed ({p.returncode}): {command}"
+        detail = tail_lines(output)
+        if detail:
+            message += "\n" + detail
+        raise Failure(message)
     return p
 
 
@@ -117,6 +148,7 @@ class Cell:
         self.compiler = compiler
         self.status = "skip"
         self.reason = ""
+        self.category = ""
         self.text_bytes = None
         self.binary_bytes = None
         self.compile_cpu = None
@@ -263,16 +295,34 @@ def measure_workload(argv, args, env, log_file):
     for _ in range(args.runs):
         before = child_cpu()
         start = time.perf_counter()
-        p = sp.run([*prefix, *argv], env=env, stdout=sp.PIPE, stderr=log_file,
+        p = sp.run([*prefix, *argv], env=env, stdout=sp.PIPE, stderr=sp.PIPE,
                    timeout=args.timeout)
         elapsed = time.perf_counter() - start
         cpu = child_cpu() - before
+        stderr = p.stderr.decode(errors="replace") if p.stderr else ""
+        if stderr:
+            print(stderr.rstrip(), file=log_file, flush=True)
         if p.returncode:
-            raise Failure(f"workload exited {p.returncode}: {shlex.join(argv)}")
+            detail = tail_lines(stderr)
+            if p.returncode < 0:
+                number = -p.returncode
+                try:
+                    name = signal.Signals(number).name
+                except ValueError:
+                    name = f"signal {number}"
+                message = f"workload terminated by {name}: {shlex.join(argv)}"
+                kind = "runtime-signal"
+            else:
+                message = f"workload exited {p.returncode}: {shlex.join(argv)}"
+                kind = "runtime-exit"
+            if detail:
+                message += "\n" + detail
+            raise Failure(message, kind=kind)
         if output is None:
             output = p.stdout
         elif p.stdout != output:
-            raise Failure(f"workload output is not deterministic: {shlex.join(argv)}")
+            raise Failure(f"workload output is not deterministic: {shlex.join(argv)}",
+                          kind="runtime-output")
         samples.append((elapsed, cpu))
     best = min(samples, key=lambda s: s[0])
     return best, output
@@ -287,23 +337,35 @@ def build_cell(corpus, spec, src, compiler, args, out, env):
     log_path = out / "logs" / f"{corpus}-{compiler.name}.log"
     before = child_cpu()
     start = time.perf_counter()
+
+    def step(kind, fn, *a, **kw):
+        """Run one corpus phase, tagging an unclassified Failure with it."""
+        try:
+            return fn(*a, **kw)
+        except Failure as e:
+            if e.kind == "command":
+                e.kind = kind
+            raise
+
     try:
-        with log_path.open("w") as log_file:
+        with log_path.open("w+") as log_file:
             objects = []
             for i, source in enumerate(spec["files"]):
                 obj = work / f"{i:02d}-{Path(source).stem}.o"
-                run([*compiler.argv, *COMMON_FLAGS, "-I", src, *spec["flags"],
-                     "-c", source, "-o", obj], log_file, env, timeout=args.timeout)
+                step("compile-error", run,
+                     [*compiler.argv, *COMMON_FLAGS, "-I", src, *spec["flags"],
+                      "-c", source, "-o", obj], log_file, env, timeout=args.timeout)
                 if not obj.is_file():
-                    raise Failure(f"compiler did not produce {obj}")
+                    raise Failure(f"compiler did not produce {obj}", kind="compile-error")
                 objects.append(obj)
             exe = work / ("tcc" if corpus == "tinycc" else "program")
             link_argv = (compiler.argv if compiler.name == "tcc"
                          else shlex.split(args.link_cc))
-            run([*link_argv, *objects, *spec["link"], "-o", exe],
-                log_file, env, timeout=args.timeout)
+            step("link-error", run,
+                 [*link_argv, *objects, *spec["link"], "-o", exe],
+                 log_file, env, timeout=args.timeout)
             if not exe.is_file():
-                raise Failure(f"linker did not produce {exe}")
+                raise Failure(f"linker did not produce {exe}", kind="link-error")
             cell.compile_cpu = child_cpu() - before
             cell.compile_wall = time.perf_counter() - start
             cell.binary_bytes = exe.stat().st_size
@@ -312,15 +374,22 @@ def build_cell(corpus, spec, src, compiler, args, out, env):
             for workload in spec["workloads"]:
                 argv = [a.replace("{exe}", str(exe)).replace("{src}", str(src))
                         for a in workload["argv"]]
-                (cell.runtime, cell.runtime_cpu), output = measure_workload(
-                    argv, args, env, log_file)
+                (cell.runtime, cell.runtime_cpu), output = step(
+                    "runtime", measure_workload, argv, args, env, log_file)
                 outputs.append(output)
             cell.output_sha256 = hashlib.sha256(b"\0".join(outputs)).hexdigest()
+            cell.category = "pass"
             cell.status = "pass"
     except (Failure, OSError, sp.TimeoutExpired) as e:
         cell.status = "fail"
         cell.reason = str(e)
-        log(f"FAIL {corpus}/{compiler.name}: {e}")
+        if isinstance(e, Failure):
+            cell.category = e.kind
+        elif isinstance(e, sp.TimeoutExpired):
+            cell.category = "timeout"
+        else:
+            cell.category = "toolchain"
+        log(f"FAIL {corpus}/{compiler.name} [{cell.category}]: {e}")
     finally:
         if not args.keep_work:
             for obj in work.glob("*.o"):
@@ -354,16 +423,17 @@ def write_receipt(receipt, out):
         f"- host: `{receipt['host']['machine']}` ({receipt['host']['system']})",
         f"- generated: {receipt['generated_at']}",
         "",
-        "| corpus | compiler | status | .text | binary | compile CPU (s) | runtime (s) | note |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+        "| corpus | compiler | status | category | .text | binary | compile CPU (s) | runtime (s) | note |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
     ]
     for c in receipt["cells"]:
         def num(v):
             return "-" if v is None else (f"{v}" if isinstance(v, int) else f"{v:.3f}")
+        note = (c["reason"] or "").replace("|", "\\|").replace("\n", " ")
         lines.append(
-            f"| {c['corpus']} | {c['compiler']} | {c['status']} | {num(c['text_bytes'])} "
-            f"| {num(c['binary_bytes'])} | {num(c['compile_cpu'])} | {num(c['runtime'])} "
-            f"| {c['reason'] or ''} |")
+            f"| {c['corpus']} | {c['compiler']} | {c['status']} | {c['category']} "
+            f"| {num(c['text_bytes'])} | {num(c['binary_bytes'])} "
+            f"| {num(c['compile_cpu'])} | {num(c['runtime'])} | {note} |")
     lines += ["", "| compiler | cells | passed | failed | xfailed | .text | binary | compile CPU (s) | runtime (s) |",
               "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for name, s in receipt["summary"].items():
@@ -417,7 +487,7 @@ def main():
     (out / "logs").mkdir()
     env = build_env()
     pins = corpus_pins()
-    log_file = (out / "logs" / "driver.log").open("w")
+    log_file = (out / "logs" / "driver.log").open("w+")
 
     def driver(message):
         print(message, file=log_file, flush=True)
@@ -455,6 +525,7 @@ def main():
                 for comp in compilers:
                     cell = Cell(name, comp.name)
                     cell.status, cell.reason = "fail", f"source export failed: {e}"
+                    cell.category = "source-export"
                     cells.append(cell)
                 continue
             spec = specification(name, src)
@@ -464,6 +535,7 @@ def main():
                 for comp in compilers:
                     cell = Cell(name, comp.name)
                     cell.status, cell.reason = "fail", f"corpus preparation failed: {e}"
+                    cell.category = "preparation"
                     cells.append(cell)
                 continue
             for comp in compilers:
@@ -480,6 +552,7 @@ def main():
             for cell in group:
                 if cell.output_sha256 != ref.output_sha256:
                     cell.status = "fail"
+                    cell.category = "output-mismatch"
                     cell.reason = f"output differs from {ref.compiler}"
                     driver(f"MISMATCH {corpus}/{cell.compiler} vs {ref.compiler}")
 
@@ -490,7 +563,7 @@ def main():
             if cell.status == "fail" and (cell.corpus, cell.compiler) in xfail:
                 cell.status = "xfail"
                 cell.reason = "known limitation: " + cell.reason
-                driver(f"XFAIL {cell.corpus}/{cell.compiler}: {cell.reason}")
+                driver(f"XFAIL {cell.corpus}/{cell.compiler} [{cell.category}]: {cell.reason}")
         failed = [c for c in cells if c.status == "fail"]
         passed = [c for c in cells if c.status == "pass"]
         known = [c for c in cells if c.status == "xfail"]
@@ -525,7 +598,7 @@ def main():
                f"{len(known)} known failures, "
                f"{len(cells) - len(passed) - len(failed) - len(known)} skipped")
         for cell in failed:
-            driver(f"  FAIL {cell.corpus}/{cell.compiler}: {cell.reason}")
+            driver(f"  FAIL {cell.corpus}/{cell.compiler} [{cell.category}]: {cell.reason}")
         if not args.keep_work:
             shutil.rmtree(out / "work", ignore_errors=True)
         return 0 if result in ("passed", "skipped") else 1
