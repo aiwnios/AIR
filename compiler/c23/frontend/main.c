@@ -505,7 +505,10 @@ int main(int argc,char **argv) {
       pic=false;pie=false;pic_level=0;
     } else if(!strcmp(a,"-mcmodel=kernel"))kernel=true;
     else if(!strcmp(a,"-mcmodel=small"))kernel=false;
-    else if (!strcmp(a,"-fno-common")) { /* Tentative storage is defined by this frontend. */ }
+    else if (!strcmp(a,"-fcommon") || !strcmp(a,"-fno-common")) {
+      /* Tentative storage is always defined by this frontend and CIR has no
+         common-symbol linkage, so both spellings are accepted as no-ops. */
+    }
     else if (!strcmp(a,"-ffunction-sections") || !strcmp(a,"-fno-function-sections"))
       cir_options.function_sections=!strcmp(a,"-ffunction-sections");
     else if (!strcmp(a,"-fdata-sections") || !strcmp(a,"-fno-data-sections"))

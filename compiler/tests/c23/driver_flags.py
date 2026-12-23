@@ -186,6 +186,16 @@ def test_wno_pedantic_clears_pedantic_errors():
         aircc(["-std=c23", "-pedantic", "-c", "p.c", "-o", "p.o"], d)
 
 
+def test_fcommon_is_accepted():
+    """-fcommon is a driver-compatibility spelling; it must reach the frontend."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int tentative;\n")
+        for args in (["-fcommon"], ["-fno-common", "-fcommon"],
+                     ["-fcommon", "-fno-common"], ["-E", "-fcommon"]):
+            aircc([*args, "-c", "t.c", "-o", "t.o"], d)
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
