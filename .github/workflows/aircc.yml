@@ -44,7 +44,7 @@ jobs:
             --output-on-failure --no-tests=error --output-junit aircc-llvm-lto.xml
       - name: Verify the integrated assembler does not intercept LLVM output
         env:
-          AIR_REQUIRE_IAS_TRACE: '1'
+          AIR_REQUIRE_IAS_LTO: '1'
         run: |
           ctest --test-dir build-aircc -R '^air_c23_ias_llvm_bypass$' \
             --output-on-failure --no-tests=error --output-junit aircc-ias-llvm.xml
