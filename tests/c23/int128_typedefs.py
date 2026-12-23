@@ -75,9 +75,13 @@ def main(aircc):
             flags = [aircc, "--target=" + target, "-nostdinc", "-fsyntax-only"]
             caller.write_text("int narrow;\n")
             run([*flags, caller])
+            # The GNU 128-bit typedef names exist on every LP64 target (like the
+            # RV64/AArch64 toolchains), but the wide ABI is still target-limited:
+            # only 32-bit targets reject the name itself.
+            wide_ok = target != "wasm32-wasi"
             for name in ("__int128_t", "__uint128_t"):
                 caller.write_text(name + " value;\n")
-                run([*flags, caller], ok=False, diagnostic=name)
+                run([*flags, caller], ok=wide_ok, diagnostic="" if wide_ok else name)
     print("GNU 128-bit typedefs: bare C/GNU, arithmetic/ABI, header and target controls passed")
 
 
