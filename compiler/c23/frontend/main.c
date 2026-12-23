@@ -201,12 +201,12 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-mno-skip-rax-setup"))cir_options.skip_rax_setup=false;
     else if(!strcmp(a,"-mpreferred-stack-boundary=3"))kernel_stack8=true;
     else if(!strcmp(a,"-mno-red-zone"))no_red_zone=true;
-    else if(!strcmp(a,"-mno-avx"))o.x64_no_avx=true;
+    else if(!strcmp(a,"-mno-avx")) { o.x64_no_avx=true; avx_off_seq=++opt_seq; }
     else if(!strcmp(a,"-mno-mmx")||
             !strcmp(a,"-mno-avx2")||!strcmp(a,"-mno-3dnow")) {
       /* AIR's baseline pushes/allocates all local storage, and never
          enables MMX, 3DNow or AVX implicitly. */
-      if(!strcmp(a,"-mno-avx")||!strcmp(a,"-mno-avx2")) avx_off_seq=++opt_seq;
+      if(!strcmp(a,"-mno-avx2")) avx_off_seq=++opt_seq;
     }
     else if(!strcmp(a,"-fno-instrument-functions")) {
       /* AIR never inserts implicit function entry/exit profiling hooks. */
@@ -728,7 +728,7 @@ int main(int argc,char **argv) {
     if(!air_isa_features(march,cpu,&isa))
       fe_error((SrcLoc){0},"-march=%s is not supported by this target or CPU",march);
     if(avx_off_seq>march_seq) { /* -mno-avx after -march clears the AVX family */
-      isa.target_features &= (uint8_t)~(AIR_FEATURE_AVX2|AIR_FEATURE_FMA3|AIR_FEATURE_AVX512F);
+      isa.target_features &= (uint16_t)~(AIR_FEATURE_AVX2|AIR_FEATURE_FMA3|AIR_FEATURE_AVX512F);
       isa.use_avx=0;
     }
     if(cir_options.no_sse) { isa.target_features=0; isa.use_avx=0; }
