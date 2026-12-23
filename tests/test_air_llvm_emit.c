@@ -59,8 +59,8 @@ int main(void) {
   assert(fread(ir, 1, (size_t)sz, f) == (size_t)sz);
   fclose(f);
 
-  assert(strstr(ir, "define dso_local i64 @air_sum_loop(i64 %p0) \"no-red-zone\"") != NULL);
-  assert(strstr(ir, "define dso_local double @air_fma_like(double %p0, double %p1, double %p2) \"no-red-zone\"") != NULL);
+  assert(strstr(ir, "define dso_local i64 @air_sum_loop(i64 %p0) \"frame-pointer\"=\"all\" \"no-red-zone\"") != NULL);
+  assert(strstr(ir, "define dso_local double @air_fma_like(double %p0, double %p1, double %p2) \"frame-pointer\"=\"all\" \"no-red-zone\"") != NULL);
   assert(strstr(ir, "fmul double") != NULL);
   assert(strstr(ir, "fadd double") != NULL);
 
