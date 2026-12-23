@@ -6,7 +6,11 @@ if(AIWN_EXPERIMENTAL_AIRDB_RUN AND NOT TARGET backend_c)
   message(FATAL_ERROR "Build launched-child airdb from the Aiwnios root; standalone airdb is offline only")
 endif()
 
-option(AIR_ENABLE_REFLECTION "Build the optional reflection registry and SDK" OFF)
+# The AIR parent build already declares this option; only a standalone
+# airdb configure needs to create it.
+if(NOT DEFINED AIR_ENABLE_REFLECTION)
+  option(AIR_ENABLE_REFLECTION "Build the optional reflection registry and SDK" OFF)
+endif()
 # The AIR parent build governs CTest registration with AIR_BUILD_TESTS.
 # Standalone airdb and Aiwnios do not define it, so keep their behavior.
 if(DEFINED AIR_BUILD_TESTS)
