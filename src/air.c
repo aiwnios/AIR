@@ -368,6 +368,7 @@ int air_compile_x64_observed(AirTarget target, AirFunction *f, AirMachineCode *c
 int air_x64_emit_observed(AirTarget target, AirFunction *f, AirAllocation *a,
     AirMachineCode *code, AirRelocs *relocs, AirCompileError *error,
     AirX64LayoutObserver observer, void *ctx) {
+#if !defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY
   AirX64OptStats *saved=f->x64_opt_stats;
   AirX64OptStats temporary={0};
   if (!saved) f->x64_opt_stats=&temporary;
@@ -378,4 +379,9 @@ int air_x64_emit_observed(AirTarget target, AirFunction *f, AirAllocation *a,
   current_layout_observer=previous;
   f->x64_opt_stats=saved;
   return ok;
+#else
+  (void)target; (void)f; (void)a; (void)code; (void)relocs;
+  (void)error; (void)observer; (void)ctx;
+  return 0;
+#endif
 }
