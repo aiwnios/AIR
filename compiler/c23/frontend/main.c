@@ -91,6 +91,7 @@ int main(int argc,char **argv) {
   int vector_ssa=0; /* Opt-in V128 memory-home SSA. */
   const char *march=NULL;
   int march_seq=-1, avx_off_seq=-1, opt_seq=0;
+  int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
   int inline_small=-1;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
@@ -184,12 +185,15 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-mfma")||!strcmp(a,"-mno-fma")){
       if(!strcmp(a,"-mfma"))o.x64_isa|=FE_X64_FMA;
       else o.x64_isa&=(unsigned char)~FE_X64_FMA;
+      fma_seq=++opt_seq;
       explicit_x64_isa=true;
     }
     else if(!strcmp(a,"-mbmi")||!strcmp(a,"-mno-bmi")||!strcmp(a,"-mbmi2")||!strcmp(a,"-mno-bmi2")){
       unsigned char bit=a[strlen(a)-1]=='2'?FE_X64_BMI2:FE_X64_BMI;
       if(!strncmp(a,"-mno-",5))o.x64_isa&=(unsigned char)~bit;
       else o.x64_isa|=bit;
+      if(bit==FE_X64_BMI2)bmi2_seq=++opt_seq;
+      else bmi_seq=++opt_seq;
       explicit_x64_isa=true;
     }
     else if (!strcmp(a,"-mno-sse") || !strcmp(a,"-mno-sse2")) cir_options.no_sse=true;
@@ -730,6 +734,24 @@ int main(int argc,char **argv) {
       isa.use_avx=0;
     }
     if(cir_options.no_sse) { isa.target_features=0; isa.use_avx=0; }
+    /* -march is a target contract, so it grants the same per-function
+       instruction permissions as the matching -m* switches. Keep the
+       command-line order: a later -mno-* still wins. LLVM emission has its
+       own target-feature policy and does not consume these permissions. */
+    if(!emit_llvm_ir) {
+      if(march_seq>fma_seq)
+        o.x64_isa=(isa.target_features&AIR_FEATURE_FMA3)?
+          (unsigned char)(o.x64_isa|FE_X64_FMA):
+          (unsigned char)(o.x64_isa&~FE_X64_FMA);
+      if(march_seq>bmi_seq)
+        o.x64_isa=(isa.target_features&AIR_FEATURE_BMI1)?
+          (unsigned char)(o.x64_isa|FE_X64_BMI):
+          (unsigned char)(o.x64_isa&~FE_X64_BMI);
+      if(march_seq>bmi2_seq)
+        o.x64_isa=(isa.target_features&AIR_FEATURE_BMI2)?
+          (unsigned char)(o.x64_isa|FE_X64_BMI2):
+          (unsigned char)(o.x64_isa&~FE_X64_BMI2);
+    }
     cir_options.target_features=isa.target_features;
     cir_options.use_avx=isa.use_avx!=0;
     o.march_avx=isa.use_avx!=0;

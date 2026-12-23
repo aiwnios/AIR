@@ -21,6 +21,20 @@ def run(cmd, cwd=None, stdin=None, check=True):
     return p
 
 
+def aircc(args, cwd, check=True):
+    return run([str(AIRCC), *args], cwd=cwd, check=check)
+
+
+def macros(args, cwd):
+    p = aircc([*args, "-dM", "-E", "-x", "c", "/dev/null"], cwd)
+    return {line.split()[1] for line in p.stdout.splitlines()
+            if line.startswith("#define ")}
+
+
+def disasm(obj):
+    return run(["objdump", "-d", str(obj)]).stdout
+
+
 def test_march_ignores_host_cpu():
     """-march=NAME must describe the target, not the build host.
 
@@ -49,6 +63,33 @@ int main(void) {
         exe = d / "probe"
         run([CC, "-std=c11", f"-I{ROOT / 'include'}", str(d / "probe.c"), "-o", str(exe)])
         run([str(exe)])
+
+
+def test_march_grants_isa_permissions():
+    """-march must authorize the instructions its predefines advertise."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "bmi.c").write_text(
+            "#if defined(__BMI__)\n"
+            "unsigned f(unsigned x){return __builtin_ia32_tzcnt_u32(x);}\n"
+            "#endif\n")
+        aircc(["-march=haswell", "-c", "bmi.c", "-o", "bmi.o"], d)
+
+        (d / "fma.c").write_text(
+            "#ifdef __FMA__\n"
+            "double f(double a,double b,double c){return __builtin_fma(a,b,c);}\n"
+            "#endif\n")
+        cases = [
+            (["-march=haswell", "-mfma", "-fno-math-errno"], True),
+            (["-march=haswell", "-fno-math-errno"], True),
+            (["-march=haswell", "-mno-fma", "-mfma", "-fno-math-errno"], True),
+            (["-march=haswell", "-mfma", "-mno-fma", "-fno-math-errno"], False),
+        ]
+        for i, (flags, want) in enumerate(cases):
+            out = f"fma{i}.o"
+            aircc([*flags, "-c", "fma.c", "-o", out], d)
+            got = "vfmadd" in disasm(d / out)
+            assert got == want, (flags, got)
 
 
 def main():
