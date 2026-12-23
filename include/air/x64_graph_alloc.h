@@ -15,6 +15,7 @@
  */
 #pragma once
 #include "block_cfg.h"
+#include "sort.h"
 
 enum { X64G_EDGE_BUDGET = 1048576, X64G_MOVE_CAP = 16, X64G_SPLIT_DISTANCE = 128 };
 
@@ -151,6 +152,13 @@ static int x64g_cmp_seg(const void *pa, const void *pb) {
   if (a->end != b->end) return a->end > b->end ? -1 : 1;
   return a->node < b->node ? -1 : a->node > b->node;
 }
+/* start ascending, end descending, node ascending: a total order. */
+static inline int x64g_seg_less(X64GSeg a, X64GSeg b) {
+  if (a.start != b.start) return a.start < b.start;
+  if (a.end != b.end) return a.end > b.end;
+  return a.node < b.node;
+}
+AIR_DEFINE_SORT(x64g_seg_sort, X64GSeg, x64g_seg_less)
 
 static unsigned x64g_lower_bound(const unsigned *v, unsigned n, unsigned key) {
   unsigned lo = 0, hi = n;
@@ -171,7 +179,7 @@ static int x64g_range_has(const int *arr, unsigned n, unsigned start, unsigned e
  * half-open [start,end); a segment is active exactly while start < end. */
 static int x64g_sweep(X64GNodes *g, X64GSeg *segs, unsigned nsegs) {
   if (!nsegs) return 1;
-  qsort(segs, nsegs, sizeof *segs, x64g_cmp_seg);
+  x64g_seg_sort(segs, nsegs);
   int *next = (int *)malloc(nsegs * sizeof *next);
   int *prev = (int *)malloc(nsegs * sizeof *prev);
   int *heap = (int *)malloc(nsegs * sizeof *heap);
@@ -596,6 +604,12 @@ static int x64g_compare_spill(const void *pa, const void *pb) {
   if ((*a)->start != (*b)->start) return (*a)->start < (*b)->start ? -1 : 1;
   return (*a)->id < (*b)->id ? -1 : (*a)->id > (*b)->id;
 }
+/* start ascending, id ascending: a total order (node ids are unique). */
+static inline int x64g_spill_less(X64GNode *a, X64GNode *b) {
+  if (a->start != b->start) return a->start < b->start;
+  return a->id < b->id;
+}
+AIR_DEFINE_SORT(x64g_spill_sort, X64GNode *, x64g_spill_less)
 
 static int x64g_run(X64GGraph *gr) {
   const AirFunction *f = gr->f;
@@ -928,7 +942,7 @@ static int x64g_run(X64GGraph *gr) {
     if (!sv) goto done;
     for (unsigned i = 0; i < nn; i++)
       if (gr->g.n[i].spilled) sv[nsv++] = &gr->g.n[i];
-    qsort(sv, nsv, sizeof *sv, x64g_compare_spill);
+    x64g_spill_sort(sv, nsv);
     unsigned *ends = (unsigned *)malloc((nsv ? nsv : 1) * sizeof *ends);
     unsigned nslots = 0;
     if (!ends) { free(sv); goto done; }

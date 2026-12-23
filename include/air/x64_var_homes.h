@@ -3,12 +3,20 @@
  * Caller-saved regs and machine frame objects do not enter the graph. */
 #pragma once
 
+#include "sort.h"
+
 typedef struct { unsigned id; uint64_t score; } X64VHOrder;
 static int x64vh_cmp(const void *pa, const void *pb) {
   const X64VHOrder *a = pa, *b = pb;
   if (a->score != b->score) return a->score > b->score ? -1 : 1;
   return a->id < b->id ? -1 : a->id != b->id;
 }
+/* Score descending, id ascending: a total order (ids are unique). */
+static inline int x64vh_less(X64VHOrder a, X64VHOrder b) {
+  if (a.score != b.score) return a.score > b.score;
+  return a.id < b.id;
+}
+AIR_DEFINE_SORT(x64vh_sort, X64VHOrder, x64vh_less)
 
 static void x64vh_join(uint64_t *dst, const uint64_t *src, unsigned w) {
   for (unsigned j = 0; j < w; ++j) dst[j] |= src[j];
@@ -134,7 +142,7 @@ static void x64vh_reuse(const AirFunction *f, AirAllocation *a, const X64Layout 
         unsigned u=j*64u+(unsigned)__builtin_ctzll(m);
         adj[(size_t)u*w+v/64] |= UINT64_C(1)<<(v%64);
       }
-  qsort(ord,n,sizeof *ord,x64vh_cmp);
+  x64vh_sort(ord,n);
   unsigned reused=0;
   for(unsigned idx=0;idx<n;idx++) {
     unsigned v=ord[idx].id;

@@ -29,6 +29,7 @@
 #include <string.h>
 
 #include "ir.h"
+#include "sort.h"
 
 typedef struct {
   unsigned *order;      /* nb entries: physical block order (malloc'd). */
@@ -281,6 +282,12 @@ static inline int air_x64_icache_edge_cmp(const void *pa, const void *pb) {
   if (a->to != b->to) return a->to < b->to ? -1 : 1;
   return 0;
 }
+/* Same order as air_x64_icache_edge_cmp. Elements it calls equal are
+ * identical in every field, so stability cannot change the result. */
+static inline int x64i_edge_less(AirX64IcacheEdge a, AirX64IcacheEdge b) {
+  return air_x64_icache_edge_cmp(&a, &b) < 0;
+}
+AIR_DEFINE_SORT(x64i_edge_sort, AirX64IcacheEdge, x64i_edge_less)
 
 typedef struct {
   unsigned head;
@@ -294,6 +301,11 @@ static inline int air_x64_icache_chain_cmp(const void *pa, const void *pb) {
   if (a->weight > b->weight) return -1;
   return a->head < b->head ? -1 : (a->head > b->head);
 }
+/* Head is unique per chain, so this is a total order. */
+static inline int x64i_chain_less(AirX64IcacheChain a, AirX64IcacheChain b) {
+  return air_x64_icache_chain_cmp(&a, &b) < 0;
+}
+AIR_DEFINE_SORT(x64i_chain_sort, AirX64IcacheChain, x64i_chain_less)
 
 /* Build the layout plan. max_align_log2 caps loop-header alignment
  * (4 = 16B, 5 = 32B, 6 = 64B; below 4 disables alignment). Returns 1 when a
@@ -412,7 +424,7 @@ static inline int air_x64_icache_plan_build(const AirFunction *f,
           edges[nedges++] = (AirX64IcacheEdge){k, s[j], weight[k]};
     }
   }
-  qsort(edges, nedges, sizeof *edges, air_x64_icache_edge_cmp);
+  x64i_edge_sort(edges, nedges);
 
   /* ---- Chain build ---- */
   for (unsigned k = 0; k < nb; k++) { succ[k] = UINT32_MAX; pred[k] = UINT32_MAX; }
@@ -440,7 +452,7 @@ static inline int air_x64_icache_plan_build(const AirFunction *f,
     for (unsigned x = k; x != UINT32_MAX; x = succ[x]) w += weight[x];
     chains[nchains++] = (AirX64IcacheChain){k, w};
   }
-  qsort(chains, nchains, sizeof *chains, air_x64_icache_chain_cmp);
+  x64i_chain_sort(chains, nchains);
   /* Entry first even when its chain is not the heaviest. */
   for (unsigned c = 0; c < nchains; c++)
     if (chains[c].head == 0 && c) {

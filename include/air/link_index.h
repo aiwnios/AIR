@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "block_inline.h"
+#include "sort.h"
 #include "tier.h"
 
 typedef enum { AIR_LINK_INDEXED=1, AIR_LINK_MERGED=2 } AirLinkMode;
@@ -313,6 +314,13 @@ static inline int air_link_order_cmp(const void *p,const void *q) {
   int by_name=strcmp(a->name,b->name);
   return by_name ? by_name : (a->id>b->id)-(a->id<b->id);
 }
+/* Name then id is a total order (ids are unique), so the generated stable
+ * sort produces exactly the qsort order. */
+static inline int air_link_order_less(AirLinkOrder a,AirLinkOrder b) {
+  int by_name=strcmp(a.name,b.name);
+  return by_name ? by_name<0 : a.id<b.id;
+}
+AIR_DEFINE_SORT(air_link_order_sort,AirLinkOrder,air_link_order_less)
 static inline uint32_t air_link_id(const AirLinkIndex *x,const char *name) {
   if (!x || !x->sealed || !air_link_name(name)) return 0;
   unsigned lo=0, hi=x->norder;
@@ -428,7 +436,7 @@ static inline int air_link_seal(AirLinkIndex *x,
     if (r->strong && prevails(context,r->name,r->r.binding,&r->r.sig))
       x->order[used++]=(AirLinkOrder){r->name,r->r.id};
   }
-  if (used>1) qsort(x->order,used,sizeof *x->order,air_link_order_cmp);
+  if (used>1) air_link_order_sort(x->order,used);
   for (unsigned i=0; i<used;) {
     unsigned j=i+1;
     while (j<used && !strcmp(x->order[j].name,x->order[i].name)) ++j;
