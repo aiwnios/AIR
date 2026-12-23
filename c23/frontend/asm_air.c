@@ -41,6 +41,22 @@ static int register_id(const char *s) {
   for(int r=0;r<16;r++) for(int j=0;j<4;j++) if(!strcmp(names[r][j],s))return r;
   return -1;
 }
+/* Non-GPR clobber names. A C23 raw asm publishes no AirRawAsm contract, so
+   AIR already treats every XMM register as destroyed and the x87 stack is
+   outside its register model; refusing these names only rejects valid GCC
+   source. They are therefore accepted and carry no GPR pin. */
+static bool asm_non_gpr_clobber(const char *s) {
+  const char *p;
+  if (!strncmp(s,"xmm",3)) p=s+3;
+  else if (!strncmp(s,"mm",2)) p=s+2;
+  else if (!strcmp(s,"st")||!strcmp(s,"fpsr")) return true;
+  else if (!strncmp(s,"st(",3)) p=s+3;
+  else return false;
+  if (!isdigit((unsigned char)*p)) return false;
+  char *end; unsigned long n=strtoul(p,&end,10);
+  if (!strncmp(s,"st(",3)) { if (end[0]!=')'||end[1]) return false; return n<8; }
+  return !*end && n<32;
+}
 bool fe_asm_valid_gpr(const char *name){
   int r=register_id(name);return r>=0&&r!=4&&r!=5;
 }
@@ -191,6 +207,28 @@ static int fresh(SrcLoc l,unsigned *used,unsigned avoid) {
   for(unsigned j=0;j<MAX_SCRATCH;j++){int r=homes[j];if(!((*used|avoid)&(1u<<r))){*used|=1u<<r;return r;}}
   fe_error(l,"asm needs more simultaneously independent register homes than supported");
 }
+/* Hosted staging files follow the driver's TMPDIR contract. A sandbox or a
+   read-only/full /tmp must not break inline assembly. */
+static const char *staging_dir(void) {
+  const char *dir = getenv("TMPDIR");
+  return dir && *dir ? dir : "/tmp";
+}
+static char *staging_path(const char *stem) {
+  const char *dir = staging_dir();
+  size_t n = strlen(dir) + strlen(stem) + 16;
+  char *path = fe_alloc(n);
+  snprintf(path, n, "%s/%s-XXXXXX", dir, stem);
+  return path;
+}
+static FILE *staging_file(SrcLoc loc) {
+  char *path = staging_path("air-c23-input");
+  int fd = mkstemp(path);
+  if (fd < 0) fe_error(loc, "cannot create temporary file in %s", staging_dir());
+  unlink(path);
+  FILE *f = fdopen(fd, "w+b");
+  if (!f) { close(fd); fe_error(loc, "cannot open temporary file"); }
+  return f;
+}
 static unsigned width_index(SrcLoc l,unsigned n) {
   if(n<=8)return 0;
   if(n<=16)return 1;
@@ -210,6 +248,10 @@ static uint64_t immediate_bits(const AirCAsmOperand *o){
 static bool immediate_fits(const AirCAsmOperand *o,char code){
   if(!o->integer_const||!o->bits||o->bits>64)return false;
   uint64_t v=immediate_bits(o);int64_t sv=(int64_t)v;
+  /* GCC evaluates e/Z on the constant's own mode, sign-extended to the
+     host word regardless of the C type's signedness. */
+  uint64_t raw=o->bits<64?o->imm&((UINT64_C(1)<<o->bits)-1):o->imm;
+  int64_t msv=(int64_t)(raw<<(64-o->bits))>>(64-o->bits);
   switch(code){
     case 'I':return v<=31;
     case 'J':return v<=63;
@@ -217,8 +259,8 @@ static bool immediate_fits(const AirCAsmOperand *o,char code){
     case 'L':return v==0xff||v==0xffff;
     case 'M':return v<=3;
     case 'N':return v<=255;
-    case 'e':return sv>=INT32_MIN&&sv<=INT32_MAX;
-    case 'Z':return v<=UINT32_MAX;
+    case 'e':return msv>=INT32_MIN&&msv<=INT32_MAX;
+    case 'Z':return msv>=0&&(uint64_t)msv<=UINT32_MAX;
     default:return true; /* unrestricted integer i/n/g alternatives */
   }
 }
@@ -233,7 +275,31 @@ static bool symbolic_lea_source(const Text *t,const char *tail){
   while(p>t->s&&(p[-1]==' '||p[-1]=='\t'))p--;
   return p==t->s||p[-1]=='\n'||p[-1]==';';
 }
+static void xmm_move(Text *t,const AirCAsmOperand *o,int pin,unsigned xmm,bool store){
+  unsigned bytes=o->bits?o->bits/8:16;
+  const char *r=names[pin][3];
+  if(bytes==16){
+    if(store)print(t,"\nmovdqu %%xmm%u, (%%%s)\n",xmm,r);
+    else print(t,"movdqu (%%%s), %%xmm%u\n",r,xmm);
+  }else if(bytes==4){
+    if(store)print(t,"\nmovss %%xmm%u, (%%%s)\n",xmm,r);
+    else if(o->addressable)print(t,"movss (%%%s), %%xmm%u\n",r,xmm);
+    else print(t,"movd %%%s, %%xmm%u\n",r,xmm);
+  }else if(bytes==8){
+    if(store)print(t,"\nmovsd %%xmm%u, (%%%s)\n",xmm,r);
+    else if(o->addressable)print(t,"movsd (%%%s), %%xmm%u\n",r,xmm);
+    else print(t,"movq %%%s, %%xmm%u\n",r,xmm);
+  }else fe_error(t->loc,"unsupported scalar XMM asm operand width");
+}
 static void render_operand(Text *t,const AirCAsmOperand *o,const AirCAsmBinding *b,int r,char mod,const char *tail) {
+  if(mod=='z'){
+    /* GCC's %z prints only the opcode suffix for the operand's mode. */
+    if(b->loc==ASM_IMMEDIATE||b->loc==ASM_SYMBOL||b->loc==ASM_FLAG||b->loc==ASM_XMM_VECTOR)
+      fe_error(t->loc,"asm '%%z' modifier requires an integer register or memory operand");
+    char suffix=o->bits==8?'b':o->bits==16?'w':o->bits==32?'l':o->bits==64?'q':0;
+    if(!suffix)fe_error(t->loc,"asm '%%z' modifier requires an 8/16/32/64-bit operand");
+    append(t,&suffix,1);return;
+  }
   if(o->stack_pointer && mod && mod!='q')fe_error(t->loc,"reserved stack register requires a 64-bit asm operand");
   if(b->loc==ASM_FLAG)fe_error(t->loc,"invalid use of asm flag output");
   if(b->loc==ASM_SYMBOL){
@@ -828,9 +894,9 @@ static void measure(SrcLoc loc,AirCAsmPlan *plan,Text *t,unsigned phase){
   if(size)memcpy(buf,obj_text,size);
   free(obj_text);
 #else
-  char path[]="/tmp/air-c23-inline-XXXXXX";int fd=mkstemp(path);
-  if(fd<0)fe_error(loc,"cannot create assembler object");
-  FILE *in=tmpfile();if(!in){close(fd);unlink(path);fe_error(loc,"cannot stage inline assembler");}
+  char *path=staging_path("air-c23-inline");int fd=mkstemp(path);
+  if(fd<0)fe_error(loc,"cannot create assembler object in %s",staging_dir());
+  FILE *in=staging_file(loc);if(!in){close(fd);unlink(path);fe_error(loc,"cannot stage inline assembler");}
   write_measurement(in,t,phase);
   /* Match the final forward .set so GAS reserves a stable disp32. */
   for(unsigned j=0;j<t->nframe;j++)fprintf(in,".set %s,-4096\n",t->frame_symbols[j]);
@@ -1012,7 +1078,10 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     /* Every x64 AIR_RAW_ASM function has an allocated frame, even a
        leaf; operand homes/spills never occupy the red zone below RSP.
        The raw memory/scheduling barrier is retained for this clobber. */
-    if(!strcmp(s,"cc")||!strcmp(s,"memory")||!strcmp(s,"flags")||!strcmp(s,"redzone"))continue;
+    if(!strcmp(s,"memory")){plan.memory_clobber=true;continue;}
+    if(!strcmp(s,"cc")||!strcmp(s,"flags")){plan.flags_clobber=true;continue;}
+    if(!strcmp(s,"redzone"))continue;
+    if(asm_non_gpr_clobber(s))continue;
     int r=register_id(s);if(r<0||r==4||r==5)fe_error(loc,"unsupported asm clobber '%s'",s);
     clob|=1u<<r;
   }
@@ -1031,6 +1100,12 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     const char *c=ops[i].constraint;
     if(isdigit((unsigned char)*c)||*c=='[')high[operand_index(loc,&c,ops,n)]=true;
   }
+  /* A legacy high-byte register cannot be encoded next to any operand that
+     needs a REX prefix. GCC therefore keeps every operand of an asm that
+     prints %h in the legacy a/b/c/d registers; do the same and reject when
+     more independent homes are required than those four registers provide. */
+  bool legacy_only=false;
+  for(unsigned i=0;i<n;i++)if(high[i])legacy_only=true;
   for(unsigned i=0;i<n;i++) {
     const char *fixed=ops[i].fixed_register;
     if(fe_asm_flag_constraint(ops[i].constraint)){requested[i]=-1;continue;}
@@ -1055,7 +1130,7 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
   }
   for(unsigned i=0;i<n;i++) {
     const AirCAsmOperand *o=ops+i;AirCAsmBinding *b=&plan.operands[i];b->pin=-1;real[i]=-1;
-    const char *c=o->constraint;bool plus=*c=='+';
+    const char *c=o->constraint;bool plus=false;
     if(fe_asm_flag_constraint(c)){
       b->setcc=flag_mnemonic(loc,c+4,false);
       if(!o->output||!o->addressable||!o->integer_type||!o->bits||o->bits>64||!o->frame_symbol)
@@ -1067,6 +1142,7 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     if(o->stack_pointer){
       /* A '+r' operand is the GNU/Kbuild balanced-stack convention. Do not
          make RSP allocatable, stage it through a GPR, or write it afterward. */
+      if(legacy_only)fe_error(loc,"asm using %%h cannot use the reserved stack register");
       b->loc=ASM_REGISTER;real[i]=4;
       continue;
     }
@@ -1089,8 +1165,12 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
       continue;
     }
 
-    if(o->output) {if(*c!='+' && *c!='=')fe_error(loc,"invalid asm output constraint");c++;}
-    if(*c=='&')c++;
+    if(o->output) {
+      if(*c=='&')c++; /* GCC accepts &= as well as =& */
+      if(*c!='+' && *c!='=')fe_error(loc,"invalid asm output constraint");
+      plus=*c=='+';c++;
+      if(*c=='&')c++;
+    }
     if(isdigit((unsigned char)*c)||*c=='['){
       unsigned other=operand_index(loc,&c,ops,n);
       if(*c || o->output || other>=i || !ops[other].output || plan.operands[other].loc!=ASM_REGISTER)
@@ -1132,6 +1212,13 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
         for(int r=0;r<4;r++)if(!(avoid&(1u<<r))){fixed=r;avoid|=1u<<r;break;}
         if(fixed<0)fe_error(loc,"no available legacy high-byte asm register");
       }else if(fixed>3)fe_error(loc,"high-byte asm operand requires a legacy a/b/c/d register");
+    }else if(legacy_only&&(b->loc==ASM_REGISTER||b->loc==ASM_MEMORY||b->loc==ASM_ADDRESS)){
+      /* Every register that the authored instruction can name has to stay
+         legacy-encodable while a high-byte operand is present. */
+      if(fixed<0){
+        for(int r=0;r<4;r++)if(!(avoid&(1u<<r))){fixed=r;avoid|=1u<<r;break;}
+        if(fixed<0)fe_error(loc,"asm using %%h needs more legacy a/b/c/d register homes than supported");
+      }else if(fixed>3)fe_error(loc,"asm using %%h requires every operand in a legacy a/b/c/d register");
     }
     b->load_input=b->loc==ASM_MEMORY || !o->output || plus;
     b->read_output=b->loc==ASM_REGISTER && o->output;
@@ -1224,7 +1311,7 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
   }
   for(unsigned j=0;j<n;j++)if(plan.operands[j].loc==ASM_XMM_VECTOR&&
        (!ops[j].output||ops[j].constraint[0]=='+'))
-    print(&t,"movdqu (%%%s), %%xmm%u\n",names[real[j]][3],plan.operands[j].xmm);
+    xmm_move(&t,ops+j,real[j],plan.operands[j].xmm,false);
   if(!extended)append(&t,pattern,strlen(pattern));
   else for(const char *p=pattern;*p;){
     if(*p!='%'){append(&t,p++,1);continue;}
@@ -1251,7 +1338,7 @@ AirCAsmPlan fe_asm_plan(SrcLoc loc,const char *pattern,bool extended,const AirCA
     print(&t,"\n.Lair_c23_asm_done_%u:\n",site_id);
   }
   for(unsigned j=0;j<n;j++)if(plan.operands[j].loc==ASM_XMM_VECTOR&&ops[j].output)
-    print(&t,"\nmovdqu %%xmm%u, (%%%s)\n",plan.operands[j].xmm,names[real[j]][3]);
+    xmm_move(&t,ops+j,real[j],plan.operands[j].xmm,true);
   for(unsigned j=0;j<n;j++)if(plan.operands[j].loc==ASM_FLAG){
     if(!plan.cfi_text)plan.cfi_text=t.s?fe_copy(t.s,t.len):"";
     /* The capture is independent of GPR allocation, and SETcc itself does

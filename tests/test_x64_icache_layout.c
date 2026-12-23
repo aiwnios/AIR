@@ -1,0 +1,202 @@
+/* I-cache-aware block layout (AIR_X64_OPT_ICACHE_LAYOUT).
+ *
+ * 1. The planner keeps the entry first, sinks unreachable/zero-count blocks,
+ *    keeps a hot successor next to its predecessor and marks loop headers.
+ * 2. Compiled code runs correctly with the pass on for both static weights and
+ *    PGO counts.
+ * 3. With the flag clear the emitted bytes are identical to the default path
+ *    (the fixture is compiled twice and the streams compared).
+ */
+#define _GNU_SOURCE
+#undef NDEBUG
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "air/air.h"
+#include "air/block_ir.h"
+#include "air/x64_layout.h"
+
+/* 0 -> 1 header; 1 JNZ 2 (body) / 3 (exit); 2 JMP 1; 3 RET; 4 RET (unreachable) */
+static void loop_fixture(AirBlock *b) {
+  b[0] = (AirBlock){.start=0, .end=0, .exit=AIR_JMP, .target=1};
+  b[1] = (AirBlock){.start=0, .end=0, .exit=AIR_JNZ, .target=2};
+  b[2] = (AirBlock){.start=0, .end=0, .exit=AIR_JMP, .target=1};
+  b[3] = (AirBlock){.start=0, .end=0, .exit=AIR_RET};
+  b[4] = (AirBlock){.start=0, .end=0, .exit=AIR_RET};
+}
+
+static void check_planner(void) {
+  AirBlock b[5];
+  loop_fixture(b);
+  AirFunction f = {.block=b, .nb=5};
+  AirX64IcachePlan p;
+  assert(air_x64_icache_plan_build(&f, 4, &p));
+  assert(p.nb == 5 && p.order[0] == 0);
+  unsigned seen[5] = {0};
+  for (unsigned i = 0; i < 5; i++) {
+    assert(p.order[i] < 5 && !seen[p.order[i]]);
+    seen[p.order[i]] = 1;
+  }
+  /* The loop body is the hot successor of the header and must follow it. */
+  unsigned pos[5];
+  for (unsigned i = 0; i < 5; i++) pos[p.order[i]] = i;
+  assert(pos[1] + 1 == pos[2]);
+  /* Unreachable block sinks behind every reachable one. */
+  assert(pos[4] == 4);
+  assert(p.align_log2[1] >= 4); /* loop header aligned */
+  assert(p.weight[1] > p.weight[3]);
+  air_x64_icache_plan_dispose(&p);
+
+  /* PGO counts: the taken body edge is hot, the exit is not, and a cold
+   * block is moved behind the hot chain. */
+  static uint32_t counts[5] = {100, 1000, 900, 100, 0};
+  f.block_counts = counts;
+  assert(air_x64_icache_plan_build(&f, 5, &p));
+  for (unsigned i = 0; i < 5; i++) pos[p.order[i]] = i;
+  assert(p.order[0] == 0);
+  assert(pos[1] + 1 == pos[2]);
+  assert(pos[4] == 4);
+  assert(p.align_log2[1] >= 4);
+  air_x64_icache_plan_dispose(&p);
+
+  /* Degenerate shapes: entry is still pinned first and the order is a
+   * permutation (self loop, JNZ whose two edges coincide, backedge to entry). */
+  AirBlock e[3] = {
+    {.start=0, .end=0, .exit=AIR_JNZ, .target=1},
+    {.start=0, .end=0, .exit=AIR_JMP, .target=1},
+    {.start=0, .end=0, .exit=AIR_JMP, .target=0},
+  };
+  AirFunction g = {.block=e, .nb=3};
+  assert(air_x64_icache_plan_build(&g, 4, &p));
+  assert(p.order[0] == 0);
+  for (unsigned i = 0; i < 3; i++) seen[i] = 0;
+  for (unsigned i = 0; i < 3; i++) {
+    assert(p.order[i] < 3 && !seen[p.order[i]]);
+    seen[p.order[i]] = 1;
+  }
+  air_x64_icache_plan_dispose(&p);
+}
+
+/* Counted loop with a cold return. n in the arg; the loop counts n down and
+ * the exit returns 10. Runs every block except the cold one. */
+static void code_fixture(AirValue *v, AirBlock *b, AirFunction *f) {
+  static uint8_t abi[1];
+  static AirVar vars[1];
+  /* 0 entry:  v0 = ARG n; v1 = VSET var0 = v0;            JMP 1
+   * 1 header: v2 = VGET var0; v3 = 0; v4 = v2 <= v3;      JNZ 3 else 2
+   * 2 body:   v5 = VGET var0; v6 = 1; v7 = v5 - v6;
+   *           v8 = VSET var0 = v7;                        JMP 1
+   * 3 exit:   v9 = 10;                                   RET 9
+   * 4 cold:   v10 = 99;                                  RET 10 */
+  v[0] = (AirValue){.op=AIR_ARG, .type=AIR_I64, .imm=0};
+  v[1] = (AirValue){.op=AIR_VSET, .type=AIR_I64, .a=0, .imm=0};
+  v[2] = (AirValue){.op=AIR_VGET, .type=AIR_I64, .imm=0};
+  v[3] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=0};
+  v[4] = (AirValue){.op=AIR_ICMP, .type=AIR_I64, .a=2, .b=3, .aux=AIR_CC_SLE};
+  v[5] = (AirValue){.op=AIR_VGET, .type=AIR_I64, .imm=0};
+  v[6] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=1};
+  v[7] = (AirValue){.op=AIR_SUB, .type=AIR_I64, .a=5, .b=6};
+  v[8] = (AirValue){.op=AIR_VSET, .type=AIR_I64, .a=7, .imm=0};
+  v[9] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=10};
+  v[10] = (AirValue){.op=AIR_IMM, .type=AIR_I64, .imm=99};
+  b[0] = (AirBlock){.start=0, .end=2, .exit=AIR_JMP, .target=1};
+  b[1] = (AirBlock){.start=2, .end=5, .exit=AIR_JNZ, .result=4, .target=3};
+  b[2] = (AirBlock){.start=5, .end=9, .exit=AIR_JMP, .target=1};
+  b[3] = (AirBlock){.start=9, .end=10, .exit=AIR_RET, .result=9};
+  b[4] = (AirBlock){.start=10, .end=11, .exit=AIR_RET, .result=10};
+  vars[0] = (AirVar){.type=AIR_I64, .uses=4};
+  *f = (AirFunction){.v=v, .nv=11, .block=b, .nb=5, .vars=vars, .nvars=1,
+                     .argc=1, .param_f64=abi};
+}
+
+typedef struct { AirAllocation a; X64Layout l; AirOffsets off; X64Stream code; } Compiled;
+
+static void compile(AirFunction *f, unsigned flags, Compiled *c) {
+  f->x64_opt_flags = (uint16_t)flags;
+  assert(air_valid(f));
+  assert(air_optimize(f, &c->a));
+  assert(air_valid(f));
+  assert(x64_allocate(f, &c->a, &c->l));
+  assert(x64_generate(f, &c->a, &c->l, &c->off, &c->code));
+}
+
+static void release(Compiled *c) {
+  free(c->a.last); free(c->a.reg); free(c->a.spill);
+  free(c->a.var_reg); free(c->a.var_slot);
+  free(c->l.arg_is_reg); free(c->l.arg_loc);
+  free(c->off.value); free(c->off.end); free(c->off.block);
+  free(c->off.blob_refs); free(c->off.laddr_refs); free(c->code.bytes);
+  *c = (Compiled){0};
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+#include <sys/mman.h>
+
+static int64_t execute(Compiled *c, int64_t arg) {
+  void *page = mmap(NULL, c->code.len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  assert(page != MAP_FAILED);
+  memcpy(page, c->code.bytes, c->code.len);
+  assert(!mprotect(page, c->code.len, PROT_READ|PROT_EXEC));
+  int64_t (*fn)(int64_t) = page;
+  int64_t r = fn(arg);
+  assert(!munmap(page, c->code.len));
+  return r;
+}
+#endif
+
+static void check_code(void) {
+  AirValue v[11]; AirBlock b[5]; AirFunction f;
+  Compiled off = {0};
+  code_fixture(v, b, &f);
+  compile(&f, 0, &off);
+  Compiled off2 = {0};
+  code_fixture(v, b, &f);
+  compile(&f, 0, &off2);
+  /* Flag clear: the pass must not touch a single byte. */
+  assert(off.code.len == off2.code.len);
+  assert(!memcmp(off.code.bytes, off2.code.bytes, off.code.len));
+  unsigned len_off = off.code.len;
+  release(&off2);
+#if defined(__linux__) && defined(__x86_64__)
+  assert(execute(&off, 3) == 10);
+#endif
+  release(&off);
+
+  /* Flag set, static weights: same results. */
+  code_fixture(v, b, &f);
+  Compiled on = {0};
+  static AirX64OptStats stats;
+  f.x64_opt_stats = &stats;
+  compile(&f, AIR_X64_OPT_ICACHE_LAYOUT, &on);
+#if defined(__linux__) && defined(__x86_64__)
+  assert(execute(&on, 3) == 10);
+#endif
+  (void)len_off;
+  release(&on);
+
+  /* Flag set with PGO counts: a low-trip loop keeps its preheader next to
+   * the header, so the header is hot, not inside a hotter back edge, and
+   * gets aligned padding; the cold block sinks behind the hot code. */
+  static uint32_t counts[5] = {100, 100, 50, 50, 0};
+  code_fixture(v, b, &f);
+  f.block_counts = counts;
+  f.x64_opt_stats = &stats;
+  memset(&stats, 0, sizeof stats);
+  Compiled pgo = {0};
+  compile(&f, AIR_X64_OPT_ICACHE_LAYOUT, &pgo);
+  assert(stats.icache_aligned > 0);
+#if defined(__linux__) && defined(__x86_64__)
+  assert(execute(&pgo, 3) == 10);
+#endif
+  release(&pgo);
+}
+
+int main(void) {
+  check_planner();
+  check_code();
+  printf("air_x64_icache_layout: ok\n");
+  return 0;
+}

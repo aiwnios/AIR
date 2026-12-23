@@ -69,10 +69,13 @@ def main():
         check(outputs["stock"] == outputs["host"], "stock AIRcc differs from the host oracle")
         check(outputs["rule"] == outputs["host"], "loop-idiom AIRcc differs from the host oracle")
 
-        stock_asm = run([aircc, "-O2", OFF, NOVEC, "-S", source, "-o", "-"]).stdout
-        rule_asm = run([aircc, "-O2", NOVEC, "-S", source, "-o", "-"]).stdout
-        explicit = run([aircc, "-O2", ON, NOVEC, "-S", source, "-o", "-"]).stdout
-        disabled = run([aircc, "-O2", ON, OFF, NOVEC, "-S", source, "-o", "-"]).stdout
+        # Isolate the loop idioms: the unrelated unreachable-block cleanup
+        # also shrinks the stock code and would mask the idiom's size delta.
+        CLEAN = "--no-air-cfg-cleanup"
+        stock_asm = run([aircc, "-O2", OFF, NOVEC, CLEAN, "-S", source, "-o", "-"]).stdout
+        rule_asm = run([aircc, "-O2", NOVEC, CLEAN, "-S", source, "-o", "-"]).stdout
+        explicit = run([aircc, "-O2", ON, NOVEC, CLEAN, "-S", source, "-o", "-"]).stdout
+        disabled = run([aircc, "-O2", ON, OFF, NOVEC, CLEAN, "-S", source, "-o", "-"]).stdout
         check(explicit == rule_asm, "the default is not the explicit opt-in")
         check(run([aircc, "-O0", "-c", source, "-o", str(work / "zero.o")]).returncode == 0,
               "the implicit default must quietly disable at -O0")

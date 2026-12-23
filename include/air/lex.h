@@ -14,6 +14,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef enum AirLexDialect {
   AIR_LEX_DIALECT_C23 = 0,
@@ -222,6 +223,9 @@ typedef struct AirLexToken {
   unsigned flags;
 } AirLexToken;
 
+static const unsigned char air_lex_literal_prefix[256] = {
+    ['"'] = 1, ['\''] = 1, ['u'] = 1, ['U'] = 1, ['L'] = 1};
+
 static inline size_t air_lex_zero(AirLexToken *t, AirLexKind kind,
                                   const char *p, size_t n) {
   t->kind = kind;
@@ -347,12 +351,14 @@ static inline size_t air_lex_scan(const char *p, const AirLexConfig *cfg,
     return air_lex_zero(t, AIR_LEX_NEWLINE, p, 1);
   if (c == '/' && (s[1] == '/' || s[1] == '*')) {
     if (s[1] == '/') {
-      for (n = 2; s[n] && s[n] != '\n';)
-        ++n;
+      const char *nl = strchr(p + 2, '\n');
+      n = nl ? (size_t)(nl - p) : 2 + strlen(p + 2);
       return air_lex_zero(t, AIR_LEX_COMMENT, p, n);
     }
-    for (n = 2; s[n] && !(s[n] == '*' && s[n + 1] == '/');)
-      ++n;
+    {
+      const char *end = strstr(p + 2, "*/");
+      n = end ? (size_t)(end - p) : 2 + strlen(p + 2);
+    }
     if (s[n]) {
       n += 2;
       return air_lex_zero(t, AIR_LEX_COMMENT, p, n);
@@ -361,7 +367,8 @@ static inline size_t air_lex_scan(const char *p, const AirLexConfig *cfg,
     t->flags |= AIR_LEX_F_UNTERMINATED;
     return n;
   }
-  if (c == '"' || c == '\'' || c == 'u' || c == 'U' || c == 'L') {
+  /* One table load instead of a five-way comparison chain per token. */
+  if (air_lex_literal_prefix[c]) {
     unsigned prefix = c == '"' || c == '\'' ? 1 : 0;
     if (!prefix) {
       /* u8/u/U/L immediately followed by a quote. */
@@ -398,7 +405,10 @@ static inline size_t air_lex_scan(const char *p, const AirLexConfig *cfg,
     }
   }
   n = 0;
-  if (air_lex_ident_start(d, c, cfg->dollar_ident))
+  const unsigned char *idc = air_lex_id_class(d);
+  const int dollar = d == AIR_LEX_DIALECT_C23 && cfg->dollar_ident;
+  unsigned char v0 = idc[c];
+  if ((v0 & AIR_LEX_ID_START) || (dollar && (v0 & AIR_LEX_ID_DOLLAR)))
     n = 1;
   else if (cfg->ext_id && (c >= 128 || c == '\\'))
     n = cfg->ext_id(p, 1, cfg->ext_ctx);
@@ -406,7 +416,9 @@ static inline size_t air_lex_scan(const char *p, const AirLexConfig *cfg,
     const char *q = p + n;
     int extended = n > 1;
     for (;;) {
-      while (air_lex_ident_cont(d, (unsigned char)*q, cfg->dollar_ident))
+      unsigned char ch;
+      while (((ch = idc[(unsigned char)*q]) & AIR_LEX_ID_CONT) ||
+             (dollar && (ch & AIR_LEX_ID_DOLLAR)))
         ++q;
       unsigned char e = (unsigned char)*q;
       if (e >= 128 || e == '\\') {
@@ -442,7 +454,8 @@ static inline size_t air_lex_scan(const char *p, const AirLexConfig *cfg,
         q += 2;
         continue;
       }
-      if (air_lex_ident_cont(d, (unsigned char)*q, cfg->dollar_ident)) {
+      if ((idc[(unsigned char)*q] & AIR_LEX_ID_CONT) ||
+          (dollar && (idc[(unsigned char)*q] & AIR_LEX_ID_DOLLAR))) {
         ++q;
         continue;
       }

@@ -2309,6 +2309,45 @@ static void test_guest_heap(void) {
   air_vm_free(vm);
 }
 
+/* The guest owns every byte of linear memory, including the allocator's
+ * headers, footers and free-list links. Forged metadata must be rejected
+ * instead of being trusted as an offset or size. */
+static void test_guest_heap_corruption(void) {
+  enum { HDR = sizeof(uint32_t)*2 + sizeof(uint64_t) };
+  uint64_t forged = UINT64_MAX - 4096u, bogus = 0x40000000u, none = SIZE_MAX;
+
+  /* 1. A forged in-use size is rejected by free (no footer write outside). */
+  AirBcVm *vm = new_vm(NULL);
+  uint64_t a = 0;
+  assert(air_vm_alloc(vm, 64, 8, &a) == AIR_INTERPRET_OK);
+  memcpy(vm->mem_base + a - HDR + 8, &forged, sizeof forged);
+  assert(air_vm_free_mem(vm, a) == AIR_INTERPRET_INVALID);
+  air_vm_free(vm);
+
+  /* 2. A forged free-block size is rejected by the allocator walk (no
+   *    split/memset past the end of guest memory). */
+  vm = new_vm(NULL);
+  uint64_t b = 0;
+  assert(air_vm_alloc(vm, 64, 8, &b) == AIR_INTERPRET_OK);
+  assert(air_vm_free_mem(vm, b) == AIR_INTERPRET_OK);
+  memcpy(vm->mem_base + b - HDR + 8, &forged, sizeof forged);
+  uint64_t c = 0;
+  assert(air_vm_alloc(vm, 1u << 20, 8, &c) == AIR_INTERPRET_INVALID);
+  air_vm_free(vm);
+
+  /* 3. Forged free-list links are not dereferenced. */
+  vm = new_vm(NULL);
+  uint64_t d = 0, e = 0;
+  assert(air_vm_alloc(vm, 64, 8, &d) == AIR_INTERPRET_OK);
+  assert(air_vm_alloc(vm, 64, 8, &e) == AIR_INTERPRET_OK);
+  assert(air_vm_free_mem(vm, d) == AIR_INTERPRET_OK);
+  memcpy(vm->mem_base + d, &bogus, sizeof bogus);       /* prev */
+  memcpy(vm->mem_base + d + 8, &none, sizeof none);     /* next */
+  uint64_t g = 0;
+  assert(air_vm_alloc(vm, 16, 8, &g) == AIR_INTERPRET_INVALID);
+  air_vm_free(vm);
+}
+
 /* ---- threaded replay of a real AIRBC function ----------------------- */
 
 static int thread_bc(const char *path, unsigned nthreads,
@@ -2579,6 +2618,7 @@ int main(int argc, char **argv) {
   test_vget_icmp_fusion();
   test_air_text_smoke();
   test_guest_heap();
+  test_guest_heap_corruption();
   test_frame_and_stack();
   test_general_program();
   test_jmpi();

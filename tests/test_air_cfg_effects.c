@@ -93,6 +93,8 @@ static void init(Fixture *t, enum Kind kind) {
   t->b[JOIN]=(AirBlock){.start=7,.end=21,.exit=AIR_JNZ,.result=20,.target=TRUE};
   t->b[FALSE]=(AirBlock){.start=21,.end=22,.exit=AIR_RET,.result=21};
   t->b[TRUE]=(AirBlock){.start=22,.end=23,.exit=AIR_RET,.result=22};
+  /* Stable identity tags: unreachable-block cleanup renumbers blocks. */
+  for(unsigned k=0;k<6;k++) t->b[k].line=(int)(100+k);
   t->slot=(AirVar){.type=AIR_U64};
   t->call=(AirCall){.nargs=1};
   t->arg=(AirCallArg){.val=13};
@@ -105,6 +107,12 @@ static void init(Fixture *t, enum Kind kind) {
   assert(air_valid(&t->f));
 }
 
+/* Resolve a fixture block by its tag after the optimizer renumbered blocks. */
+static unsigned block_by_line(const AirFunction *f, int line) {
+  for(unsigned k=0;k<f->nb;k++) if(f->block[k].line==line) return k;
+  return UINT32_MAX;
+}
+
 static void memory_sequence(const AirFunction *f, enum Kind kind) {
   static const int plain[]={101,102,103,104,0};
   static const int memory[]={101,102,103,104,105,0};
@@ -112,7 +120,9 @@ static void memory_sequence(const AirFunction *f, enum Kind kind) {
   static const int call[]={101,102,103,104,107,0};
   const int *expect=kind==MEMORY_TEST ? memory : kind==MAY_ALIAS ? alias :
                     kind==CALL_PREFIX ? call : plain;
-  const AirBlock *b=&f->block[JOIN];
+  unsigned join=block_by_line(f,100+JOIN);
+  assert(join!=UINT32_MAX);
+  const AirBlock *b=&f->block[join];
   for(unsigned i=b->start;i<b->end;i++) {
     const AirValue *v=&f->v[i];
     if(v->op!=AIR_LOAD && v->op!=AIR_STORE && v->op!=AIR_CALL) continue;
@@ -132,16 +142,24 @@ static void structural(enum Kind kind) {
   AirAllocation al={0};
   /* Same real optimizer used by native encoders, no test matcher/edits. */
   assert(air_optimize(&t.f,&al) && air_valid(&t.f));
-  AirBlock j=t.f.block[JOIN];
+  unsigned join=block_by_line(&t.f,100+JOIN);
+  unsigned tru=block_by_line(&t.f,100+TRUE);
+  unsigned fls=block_by_line(&t.f,100+FALSE);
+  unsigned entry=block_by_line(&t.f,100+ENTRY_TEST);
+  assert(join!=UINT32_MAX && tru!=UINT32_MAX && entry!=UINT32_MAX);
+  AirBlock j=t.f.block[join];
   if(kind==PURE_SLOT) {
-    assert(j.exit==AIR_JMP && j.target==TRUE);
+    assert(j.exit==AIR_JMP && j.target==tru);
   } else {
-    assert(j.exit==AIR_JNZ && j.target==TRUE);
+    assert(j.exit==AIR_JNZ && j.target==tru);
   }
   memory_sequence(&t.f,kind);
-  assert(t.f.block[ENTRY_TEST].exit==AIR_JNZ &&
-         t.f.block[ENTRY_TEST].target==JOIN);
-  assert(t.f.block[FALSE].exit==AIR_RET && t.f.block[TRUE].exit==AIR_RET);
+  assert(t.f.block[entry].exit==AIR_JNZ &&
+         t.f.block[entry].target==join);
+  /* The pure-slot fold makes the false arm unreachable, so cleanup drops it. */
+  if(kind==PURE_SLOT) assert(fls==UINT32_MAX);
+  else assert(fls!=UINT32_MAX && t.f.block[fls].exit==AIR_RET);
+  assert(t.f.block[tru].exit==AIR_RET);
   free(al.last);free(al.reg);free(al.spill);
 }
 

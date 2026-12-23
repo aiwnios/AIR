@@ -408,6 +408,12 @@ static void test_instrument_fn_guards_and_roundtrip(void) {
   assert(air_pgo_session_alloc_counters(&sess));
   assert(sess.counters != NULL && sess.counter_cap == 6u);
 
+  /* The counter buffer is final: a later reservation must not hand out slots
+   * beyond it (the map used to keep growing up to max_counters). */
+  uint32_t late_base = 0;
+  assert(!air_pgo_map_alloc(&sess.map, "late_fn", 1u, 0x1234ULL, &late_base));
+  assert(sess.map.total_counters == 6u);
+
 #if defined(__linux__) && defined(__x86_64__)
   /* Compile instrumented IR with AIR_DATA_ADDR relocs and execute in mmap! */
   AirMachineCode mc = {0};

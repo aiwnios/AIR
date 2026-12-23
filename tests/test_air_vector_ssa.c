@@ -29,6 +29,9 @@ static void check_forward(void) {
   };
   AirFunction f = {.v=v,.nv=8,.block=b,.nb=2,.frame_size=64};
   AirAllocation a = {0};
+  /* The dead block below is deliberate scaffolding for the edge shape this
+   * vector-SSA test needs; isolate it from the unreachable-block cleanup. */
+  f.x64_opt_flags = AIR_X64_OPT_NO_CFG_CLEANUP;
   assert(air_valid(&f) && air_optimize(&f,&a));
   AirVSsaStats r = air_vector_ssa_policy(&f,&a);
   assert(r.homes == 2 && r.forwards == 1 && r.copies_dead == 1);
@@ -69,6 +72,9 @@ static void check_merge(int same) {
   if (same) v[5].imm = (uint64_t)-64; /* H1 on both paths */
   AirFunction f = {.v=v,.nv=14,.block=b,.nb=4,.frame_size=64,.argc=1};
   AirAllocation a = {0};
+  /* The dead block below is deliberate scaffolding for the edge shape this
+   * vector-SSA test needs; isolate it from the unreachable-block cleanup. */
+  f.x64_opt_flags = AIR_X64_OPT_NO_CFG_CLEANUP;
   assert(air_valid(&f) && air_optimize(&f,&a));
   AirVSsaStats r = air_vector_ssa_policy(&f,&a);
   if (same) assert(r.forwards == 1 && v[12].c == 10);
@@ -89,6 +95,9 @@ static void check_scalar_use(void) {
   AirBlock b[] = {{.start=0,.end=6,.exit=AIR_RET,.result=5}};
   AirFunction f = {.v=v,.nv=6,.block=b,.nb=1,.frame_size=64};
   AirAllocation a = {0};
+  /* The dead block below is deliberate scaffolding for the edge shape this
+   * vector-SSA test needs; isolate it from the unreachable-block cleanup. */
+  f.x64_opt_flags = AIR_X64_OPT_NO_CFG_CLEANUP;
   assert(air_valid(&f) && air_optimize(&f,&a));
   AirVSsaStats r = air_vector_ssa_policy(&f,&a);
   assert(r.homes == 0 && r.forwards == 0);
@@ -114,6 +123,9 @@ static void check_rematerialize(void) {
   };
   AirFunction f = {.v=v,.nv=8,.block=b,.nb=2,.frame_size=64};
   AirAllocation a = {0};
+  /* The dead block below is deliberate scaffolding for the edge shape this
+   * vector-SSA test needs; isolate it from the unreachable-block cleanup. */
+  f.x64_opt_flags = AIR_X64_OPT_NO_CFG_CLEANUP;
   assert(air_valid(&f) && air_optimize(&f,&a));
   AirVSsaStats r = air_vector_ssa_policy(&f,&a);
   assert(r.homes == 3 && r.forwards == 1 && r.copies_dead == 1);
@@ -154,6 +166,9 @@ static void check_path_dse(void) {
   };
   AirFunction f = {.v=v,.nv=13,.block=b,.nb=5,.frame_size=64,.argc=1};
   AirAllocation a = {0};
+  /* The dead block below is deliberate scaffolding for the edge shape this
+   * vector-SSA test needs; isolate it from the unreachable-block cleanup. */
+  f.x64_opt_flags = AIR_X64_OPT_NO_CFG_CLEANUP;
   assert(air_valid(&f) && air_optimize(&f,&a));
   AirVSsaStats r = air_vector_ssa_policy(&f,&a);
   /* Path 0->2 never reads H2, and path 0->1 overwrites it; only the
@@ -196,9 +211,13 @@ static void check_phi_split(int reg) {
     {.start=9,.end=14,.exit=AIR_RET,.result=13},
   };
   AirVar slots[4] = {{0}};
+  uint8_t abi[1] = {0};
   AirFunction f = {.v=v,.nv=14,.block=b,.nb=5,.vcap=64,.bcap=16,.varcap=reg?4:0,
                    .vars=slots,.frame_size=64,.argc=1};
   AirAllocation a = {0};
+  /* The dead block below is deliberate scaffolding for the edge shape this
+   * vector-SSA test needs; isolate it from the unreachable-block cleanup. */
+  f.x64_opt_flags = AIR_X64_OPT_NO_CFG_CLEANUP;
   assert(air_valid(&f) && air_optimize(&f,&a));
   AirVSsaStats r = air_vector_ssa_policy(&f,&a);
   assert(r.split_blocks == 2 && f.nb == 7);
@@ -210,7 +229,6 @@ static void check_phi_split(int reg) {
     assert(v[12].op == AIR_V128_BIN_RR && v[12].b == 9 && v[12].c == 9);
     assert(v[14].op == AIR_FRAME_ADDR && v[15].op == AIR_V128_LOAD &&
            v[16].op == AIR_VSET && v[16].imm == 0);
-    uint8_t abi[1] = {0};
     f.param_f64 = abi;
     AirAllocation a2 = {0};
     X64Layout layout = {0};
@@ -264,6 +282,9 @@ static void check_phi_call_spill(int with_call) {
                    .vcap=32,.bcap=16,.frame_size=64,.argc=1,.param_f64=abi};
   if (with_call) { f.calls=calls; f.ncalls=1; } else v[10].op=AIR_COPY, v[10].a=9;
   AirAllocation a = {0};
+  /* The dead block below is deliberate scaffolding for the edge shape this
+   * vector-SSA test needs; isolate it from the unreachable-block cleanup. */
+  f.x64_opt_flags = AIR_X64_OPT_NO_CFG_CLEANUP;
   assert(air_valid(&f) && air_optimize(&f,&a));
   AirVSsaStats r = air_vector_ssa_policy(&f,&a);
   assert(r.reg_phis == 1);

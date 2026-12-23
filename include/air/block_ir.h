@@ -220,6 +220,20 @@ static int air_operand(unsigned lo, unsigned use, unsigned id) {
   return lo <= id && id < use && use <= AIR_MAX_VALUES;
 }
 
+/* Whether a value record defines an SSA result an operand may name.
+ * Effect-only records (NOP, VSET, STORE) define nothing. This is the same
+ * contract the scalar interpreters, JVM and AIRBC enforce on operands and
+ * block results; the validator must not admit IR they reject. */
+static inline int air_value_has_result(const AirValue *v) {
+  return v->op != AIR_NOP && v->op != AIR_VSET && v->op != AIR_STORE;
+}
+
+/* Operand range plus a real definition at the referenced id. */
+static inline int air_operand_defined(const AirFunction *f, unsigned lo,
+                                      unsigned use, unsigned id) {
+  return air_operand(lo, use, id) && air_value_has_result(&f->v[id]);
+}
+
 static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int arity) {
   AirType a = arity >= 1 ? f->v[v->a].type : AIR_U64;
   AirType b = arity >= 2 ? f->v[v->b].type : AIR_U64;
@@ -354,11 +368,11 @@ static int air_valid(const AirFunction *f) {
       if (v->symbol_kind != AIR_SYMBOL_NONE &&
           (v->op != AIR_IMM || (v->type != AIR_I64 && v->type != AIR_U64)))
         return 0;
-      if (arity >= 1 && !air_operand(b->start, i, v->a))
+      if (arity >= 1 && !air_operand_defined(f, b->start, i, v->a))
         return 0;
-      if (arity >= 2 && !air_operand(b->start, i, v->b))
+      if (arity >= 2 && !air_operand_defined(f, b->start, i, v->b))
         return 0;
-      if (arity == 3 && !air_operand(b->start, i, v->c))
+      if (arity == 3 && !air_operand_defined(f, b->start, i, v->c))
         return 0;
       if (air_mem_has_unknown_mode(v) ||
           (air_mem_is_volatile(v) && !air_volatile_mode_valid(f, v))) return 0;
@@ -486,7 +500,7 @@ static int air_valid(const AirFunction *f) {
         if(!air_sysv_ret_valid(c->sysv_ret_abi,c->ret_f64) ||
            (c->sysv_ret_abi && (c->sysv_ret_offset>-home_size ||
                                -(int64_t)c->sysv_ret_offset>f->frame_size)))return 0;
-        if (!c->is_short && !air_operand(b->start, i, v->a))
+        if (!c->is_short && !air_operand_defined(f, b->start, i, v->a))
           return 0;
         if (c->arg_start > f->ncall_args || c->nargs > f->ncall_args-c->arg_start ||
             c->vararg_fixed>c->nargs || (!c->is_vararg && c->vararg_fixed))
@@ -500,7 +514,7 @@ static int air_valid(const AirFunction *f) {
                mem_args>(1u<<24)-16 || a.size>(1u<<24)-16-mem_args) return 0;
             mem_args+=a.size+16;
           }
-          if (!air_operand(b->start, i, arg->val))
+          if (!air_operand_defined(f, b->start, i, arg->val))
             return 0;
           if(arg->is_f64==AIR_ARG_XMM128&&air_int_width(f->v[arg->val].type)!=64)
             return 0;
@@ -508,7 +522,7 @@ static int air_valid(const AirFunction *f) {
               (!arg->is_f64 || (c->is_vararg && j>=c->vararg_fixed)))
             return 0; /* C variadic callers must promote float explicitly. */
         }
-        if (c->has_vargc_val && !air_operand(b->start, i, c->vargc_val))
+        if (c->has_vargc_val && !air_operand_defined(f, b->start, i, c->vargc_val))
           return 0;
       }
       if (v->op == AIR_X64_PAUSE && (v->type != AIR_U64 || v->a || v->b || v->c ||
@@ -521,7 +535,7 @@ static int air_valid(const AirFunction *f) {
     if ((unsigned)b->exit >= AIR_EXIT_COUNT)
       return 0;
     if (air_exit_has_value(b->exit) &&
-        !air_operand(b->start, b->end, b->result))
+        !air_operand_defined(f, b->start, b->end, b->result))
       return 0;
     if (b->exit==AIR_RET && air_x87_result_slots(f->sysv_ret_abi) &&
         air_int_width(f->v[b->result].type)!=64)
@@ -997,6 +1011,102 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
       }
     }
   }
+}
+
+/* Bounded unreachable-block elimination for small functions. Reachability
+ * follows every explicit edge plus LADDR targets (a computed jump may enter a
+ * labelled block). JMPI or raw asm makes the target set unknown, so those
+ * functions are declined. Surviving blocks and values are compacted in order
+ * and every block/value reference is renumbered. This runs after branch and
+ * switch folding, where whole diamonds routinely become dead, and never
+ * deletes a block that is reachable from the entry. */
+static unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocation *alloc) {
+  enum { AIR_UNREACH_CAP = 64 };
+  if (!f->block || f->nb <= 1 || f->nb > AIR_UNREACH_CAP || f->nasms ||
+      f->x64_gnu_setjmp || f->block_counts || f->branch_prob ||
+      f->ncir_hazard_certs || f->e2k_blocks ||
+      (f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP))
+    return 0;
+  for (unsigned k = 0; k < f->nb; k++)
+    if (f->block[k].exit == AIR_JMPI) return 0;
+  uint64_t reach = 0;
+  unsigned stack[AIR_UNREACH_CAP], depth = 0;
+#define AIR_UNREACH_MARK(i) do { unsigned _i = (i); \
+    if (_i < f->nb && !(reach & (UINT64_C(1) << _i))) { \
+      reach |= UINT64_C(1) << _i; stack[depth++] = _i; } } while (0)
+  AIR_UNREACH_MARK(0);
+  for (unsigned i = 0; i < f->nv; i++)
+    if (f->v[i].op == AIR_LADDR) AIR_UNREACH_MARK((unsigned)f->v[i].aux);
+  while (depth) {
+    unsigned k = stack[--depth];
+    const AirBlock *b = &f->block[k];
+    switch (b->exit) {
+    case AIR_JMP: AIR_UNREACH_MARK(b->target); break;
+    case AIR_JNZ: AIR_UNREACH_MARK(b->target); AIR_UNREACH_MARK(k + 1); break;
+    case AIR_NEXT: AIR_UNREACH_MARK(k + 1); break;
+    case AIR_SWITCH: {
+      const AirSwitch *sw = &f->switches[b->target];
+      AIR_UNREACH_MARK(sw->default_block);
+      for (unsigned j = 0; j < sw->count; j++)
+        AIR_UNREACH_MARK(f->switch_cases[sw->start + j].block);
+      break;
+    }
+    default: break; /* RET and TRAP */
+    }
+  }
+#undef AIR_UNREACH_MARK
+  unsigned old_nb = f->nb, keep = (unsigned)__builtin_popcountll(reach);
+  if (keep == old_nb) return 0;
+
+  unsigned bmap[AIR_UNREACH_CAP], newnb = 0;
+  for (unsigned k = 0; k < old_nb; k++)
+    bmap[k] = (reach & (UINT64_C(1) << k)) ? newnb++ : UINT32_MAX;
+  unsigned *vmap = malloc((f->nv ? f->nv : 1) * sizeof *vmap);
+  if (!vmap) return 0;
+  unsigned w = 0;
+  newnb = 0;
+  for (unsigned k = 0; k < old_nb; k++) {
+    if (bmap[k] == UINT32_MAX) continue;
+    AirBlock nbk = f->block[k];
+    unsigned start = w;
+    for (unsigned i = f->block[k].start; i < f->block[k].end; i++) {
+      AirValue v = f->v[i];
+      int n = air_arity(v.op);
+      if (n >= 1) v.a = vmap[v.a];
+      if (n >= 2) v.b = vmap[v.b];
+      if (n == 3) v.c = vmap[v.c];
+      if (v.op == AIR_LADDR) v.aux = (int)bmap[(unsigned)v.aux];
+      if (v.op == AIR_CALL) {
+        AirCall *c = &f->calls[v.aux];
+        if (c->has_vargc_val) c->vargc_val = vmap[c->vargc_val];
+        for (unsigned j = 0; j < c->nargs; j++)
+          f->call_args[c->arg_start + j].val = vmap[f->call_args[c->arg_start + j].val];
+      }
+      vmap[i] = w;
+      f->v[w++] = v;
+    }
+    nbk.start = start;
+    nbk.end = w;
+    if (air_exit_has_value(nbk.exit)) nbk.result = vmap[nbk.result];
+    if (nbk.exit == AIR_JMP || nbk.exit == AIR_JNZ) nbk.target = bmap[nbk.target];
+    f->block[newnb++] = nbk;
+  }
+  for (unsigned j = 0; j < f->nswitches; j++) {
+    AirSwitch *sw = &f->switches[j];
+    sw->default_block = bmap[sw->default_block] == UINT32_MAX ? 0 : bmap[sw->default_block];
+    for (unsigned i = 0; i < sw->count; i++) {
+      unsigned *t = &f->switch_cases[sw->start + i].block;
+      *t = bmap[*t] == UINT32_MAX ? 0 : bmap[*t];
+    }
+  }
+  free(vmap);
+  f->nb = newnb;
+  f->nv = w;
+  if (alloc && alloc->last) {
+    memset(alloc->last, 0, w * sizeof *alloc->last);
+    for (unsigned k = 0; k < f->nb; k++) air_liveness_block(f, alloc, &f->block[k]);
+  }
+  return old_nb - newnb;
 }
 
 #include "edge_placement.h"
@@ -2068,6 +2178,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   if (f->nvars && f->nvars <= 64 && f->nb <= 32 && f->nv <= 256 &&
       !f->nasms && !f->npins && !f->bc_fail_fn && !f->is_vararg)
     air_prune_unread_slot_writes(f, alloc);
+  (void)air_remove_unreachable_blocks(f, alloc);
   air_optimizer_scratch_dispose(&temporary);
   return 1;
 }

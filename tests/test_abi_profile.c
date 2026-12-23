@@ -98,6 +98,9 @@ static void test_count_shorthand(void) {
   assert(p.n_int_arg_regs == 2 && p.int_arg_regs[0] == 0 &&
          p.int_arg_regs[1] == 1);
   assert(p.n_fp_arg_regs == 1 && p.fp_arg_regs[0] == 0);
+  /* The x86-64 register file itself is accepted. */
+  assert(air_abi_profile_parse("sysv,callee-saved-gpr=r15", AIR_ARCH_X86_64, 0,
+                               &p, err, sizeof err) == 0);
 }
 
 static void test_parse_rejections(void) {
@@ -115,6 +118,11 @@ static void test_parse_rejections(void) {
       "sysv,holyc-mode=maybe",
       "sysv,callee-saved-gpr=rax,int-rets=rax",
       "sysv,callee-saved-fp=xmm0,fp-rets=xmm0",
+      /* x86-64 has a 16-register GPR/XMM file; larger ids would be
+         shifted into 32/16-bit layout masks. */
+      "sysv,callee-saved-gpr=40",
+      "sysv,callee-saved-fp=v40",
+      "sysv,int-args=r40",
       "sysv,name=",
       "sysv,arch=bogus",
   };

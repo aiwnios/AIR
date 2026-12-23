@@ -13,7 +13,7 @@ static void plan_scoped_mem2reg(Fn *s) {
     bool reached;
     Bits defs, needs, out, live;
   } BlockInfo;
-  typedef struct { Value *v; CirType type; unsigned first_access; bool crosses_blocks; } Slot;
+  typedef struct { Value *v; CirType type; unsigned first_access; bool crosses_blocks,decl_seen; } Slot;
   const CirFn *c=s->src;
   if(c->len<2||c->len>MAX_BLOCKS||c->next_id>MAX_VALUES)return;
   BlockInfo *blocks=calloc(c->len,sizeof *blocks);
@@ -22,7 +22,8 @@ static void plan_scoped_mem2reg(Fn *s) {
   Slot *slots=calloc(MAX_SLOTS+1,sizeof *slots);
   unsigned count=0,nedges=0,nindirect=0;
   unsigned indirect_src[MAX_BLOCKS];
-  Bits candidates={0},reads={0};
+  Bits candidates={0},reads={0},inner={0};
+  Bits *birth=NULL;bool labelled=false;
   if(!blocks||!edges||!by_id||!queue||!slots)goto done;
   for(unsigned id=1;id<c->next_id;++id){
     Value *v=&s->values[id];
@@ -30,6 +31,30 @@ static void plan_scoped_mem2reg(Fn *s) {
     if(count==MAX_SLOTS)goto done;
     slots[++count].v=v;by_id[id]=count;
     candidates[(count-1)/64]|=UINT64_C(1)<<((count-1)%64);
+  }
+  /* Native C inlining creates a helper's local at the call site, often
+     in an outer loop. A physical-home identity in bb1 is not necessary:
+     what matters is that this dynamic initialization reaches every use.
+     Keep the old candidate budget first; an optional cohort cannot evict
+     an entry home when the planner reaches its cap. */
+  unsigned entry_count=count;
+  if(s->inner_mem2reg){
+    for(unsigned id=1;id<c->next_id&&count<MAX_SLOTS;++id){
+      Value *v=&s->values[id];
+      if(!v->private_bytes||v->entry_writer||v->block<=1)continue;
+      slots[++count].v=v;by_id[id]=count;
+      unsigned w=(count-1)/64;uint64_t bit=UINT64_C(1)<<((count-1)%64);
+      inner[w]|=bit;candidates[w]|=bit;
+    }
+    if(count!=entry_count){
+      birth=calloc(c->len,sizeof *birth);
+      if(!birth){
+        /* Fail closed for optional homes; preserve entry-home planning. */
+        for(unsigned id=1;id<c->next_id;id++)if(by_id[id]>entry_count)by_id[id]=0;
+        count=entry_count;
+        for(unsigned w=0;w<WORDS;w++){candidates[w]&=~inner[w];inner[w]=0;}
+      }
+    }
   }
   if(!count)goto done;
   unsigned words=(count+63)/64;
@@ -60,6 +85,11 @@ static void plan_scoped_mem2reg(Fn *s) {
     }
     for(size_t j=0;j<cb->len;++j){
       const CirInst *i=&cb->inst[j];
+      if(birth){
+        if(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR)labelled=true;
+        if(i->op==CIR_LOCAL&&by_id[i->id]>entry_count)
+          slots[by_id[i->id]].decl_seen=true;
+      }
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
       unsigned sidx=by_id[i->a];if(!sidx)continue;
       Slot *slot=&slots[sidx];
@@ -68,6 +98,15 @@ static void plan_scoped_mem2reg(Fn *s) {
       if((slot->type.kind&&!same_forwarded_type(slot->type,i->type))||
          (i->op==CIR_STORE&&!same_forwarded_type(i->type,s->values[i->b].type))){
         candidates[word]&=~bit;continue;
+      }
+      if(sidx>entry_count){
+        if(i->type.abi||(i->op==CIR_STORE&&s->values[i->b].type.abi)){
+          candidates[word]&=~bit;continue;
+        }
+        if(b+1==slot->v->block&&!(birth[b][word]&bit)){
+          if(!slot->decl_seen||i->op!=CIR_STORE){candidates[word]&=~bit;continue;}
+          birth[b][word]|=bit;
+        }
       }
       slot->type=i->type;
       if(!slot->first_access)slot->first_access=b+1;
@@ -91,7 +130,7 @@ static void plan_scoped_mem2reg(Fn *s) {
    * incoming values even if a backedge happens to point at the entry. */
   for(unsigned b=0;b<c->len;++b)
     for(unsigned w=0;w<words;++w)
-      blocks[b].out[w]=!b?blocks[b].defs[w]:UINT64_MAX;
+      blocks[b].out[w]=!b?(blocks[b].defs[w]&~inner[w]):UINT64_MAX;
   bool changed=true;
   for(unsigned pass=0;changed&&pass<MAX_PASSES;++pass){
     changed=false;
@@ -107,7 +146,12 @@ static void plan_scoped_mem2reg(Fn *s) {
         for(unsigned e=g->pred;e;e=edges[e].next_in)
           if(blocks[edges[e].from].reached)in&=blocks[edges[e].from].out[w];
         if(nindirect)in&=indirect[w];
-        uint64_t out=in|g->defs[w];changed|=out!=g->out[w];g->out[w]=out;
+        /* Entry homes use normal must-definition. For an inner home
+           only its full initializer in the declaring block starts the
+           lifetime. A different store cannot justify a bypassed entry. */
+        uint64_t gen=g->defs[w];
+        if(birth)gen=(gen&~inner[w])|birth[queue[q]][w];
+        uint64_t out=in|gen;changed|=out!=g->out[w];g->out[w]=out;
       }
     }
   }
@@ -117,8 +161,12 @@ static void plan_scoped_mem2reg(Fn *s) {
       uint64_t in=b&&blocks[b].reached?UINT64_MAX:0;
       if(in)for(unsigned e=blocks[b].pred;e;e=edges[e].next_in)
         if(blocks[edges[e].from].reached)in&=blocks[edges[e].from].out[w];
-      candidates[w]&=~((blocks[b].needs[w]&~in)|(!blocks[b].reached?blocks[b].defs[w]:0));
+      uint64_t needs=blocks[b].needs[w];
+      if(birth)needs|=inner[w]&blocks[b].defs[w]&~birth[b][w];
+      candidates[w]&=~((needs&~in)|(!blocks[b].reached?blocks[b].defs[w]:0));
     }
+  if(birth&&(nindirect||labelled))
+    for(unsigned w=0;w<words;w++)candidates[w]&=~inner[w]; /* no hidden entry proof */
   int relax=nindirect&&s->indirect_mem2reg;
   for(unsigned i=1;i<=count;++i)
     if(!relax&&!slots[i].crosses_blocks)candidates[(i-1)/64]&=~(UINT64_C(1)<<((i-1)%64));
@@ -180,9 +228,14 @@ static void plan_scoped_mem2reg(Fn *s) {
     unsigned w=(i-1)/64;uint64_t bit=UINT64_C(1)<<((i-1)%64);
     if(!(bit&candidates[w]&~call_live[w]))continue;
     Value *v=slots[i].v;
+    if(i>entry_count){
+      if(!birth||!(birth[v->block-1][w]&bit)||!slots[i].crosses_blocks||
+         !blocks[v->block-1].reached)continue;
+      ++s->inner_promoted;
+    }
     v->type=slots[i].type;v->exported=false;v->virtual_local=true;
     s->promoted_locals++;
   }
 done:
-  free(slots);free(queue);free(by_id);free(edges);free(blocks);
+  free(birth);free(slots);free(queue);free(by_id);free(edges);free(blocks);
 }

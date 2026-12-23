@@ -351,8 +351,25 @@ enum {
    * instead of repeating the callee-save pops in every return block. */
   AIR_X64_OPT_SHARED_EPILOGUE = 1024u,
   /* Opt-in V128 memory-home SSA (block_ssa.h). */
-  AIR_X64_OPT_VECTOR_SSA = 2048u
+  AIR_X64_OPT_VECTOR_SSA = 2048u,
+  /* Prefer a dying scalar argument's outgoing SysV register, if already legal. */
+  AIR_X64_OPT_CALL_AFFINITY = 4096u,
+  /* Experimental named integer homes. This does not opt into SSA graph coloring. */
+  AIR_X64_OPT_VAR_HOME_REUSE = 8192u,
+  /* Keep blocks that became unreachable from the entry (bounded cleanup is
+     on by default and renumbers blocks and values). */
+  AIR_X64_OPT_NO_CFG_CLEANUP = 16384u,
+  /* Opt-in I-cache-aware block layout (x64_icache_layout.h): chain hot blocks
+   * by estimated frequency, sink cold ones, align hot loop headers. */
+  AIR_X64_OPT_ICACHE_LAYOUT = 32768u
 };
+/* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
+ * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
+ * Unknown/untagged producers keep the all-block successor approximation.
+ * Not an x64_opt_flags bit, and not a raw machine byte or relocation. */
+#define AIR_X64_CLOSED_LABEL_MARK UINT64_C(0x4149524c424c3031)
+#define AIR_X64_GRAPH_LABEL_MARK UINT64_C(0x4149524c424c3032)
+#define AIR_X64_CLOSED_GRAPH_LABEL_MARK UINT64_C(0x4149524c424c3033)
 typedef struct {
   unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;
   /* Allocation decisions taken with PGO block weights (zero without a
@@ -366,10 +383,15 @@ typedef struct {
    * extra jumps inserted for broken fallthroughs, and branches inverted to
    * put a hot successor on the fallthrough path. */
   unsigned pgo_blocks_moved, pgo_extra_jmps, pgo_branch_inverted;
+  /* I-cache-aware layout: aligned loop headers, total padding bytes and
+   * fallthrough edges before/after the reordering. */
+  unsigned icache_aligned, icache_pad_bytes;
+  unsigned icache_fallthroughs, icache_fallthroughs_before;
   /* Opt-in graph-coloring allocation: functions that attempted it and
    * functions where it committed (the rest stayed on the per-block scan). */
   unsigned graph_regalloc_tried, graph_regalloc_done;
   unsigned graph_merges, graph_home_defs, graph_call_splits, graph_max_degree;
+  unsigned home_reused, home_indirect_sources, home_indirect_targets;
   unsigned remat_values, spill_slots, cfg_threads, cfg_blocks;
   /* Vector memory-home SSA: homes found, forwarded reads, dead copies. */
   unsigned vssa_homes, vssa_forwards, vssa_copies_dead, vssa_reg_phis;

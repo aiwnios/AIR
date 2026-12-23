@@ -1265,6 +1265,8 @@ static int pgo_map_alloc(AirPgoMap *map, const char *name, uint32_t nb,
 
   pgo_lock(&map->lock);
   uint32_t limit = map->max_counters ? map->max_counters : UINT32_MAX;
+  /* Never hand out slots past the counter buffer a session actually bound. */
+  if (map->counter_limit && map->counter_limit < limit) limit = map->counter_limit;
   if (nb > limit || map->total_counters > limit - nb) {
     pgo_unlock(&map->lock);
     return 0;
@@ -1516,6 +1518,7 @@ void air_pgo_session_init(AirPgoSession *sess, uint64_t *counters,
   air_pgo_map_init(&sess->map, max_counters);
   sess->counters = counters;
   sess->counter_cap = counters ? (max_counters ? max_counters : UINT32_MAX) : 0u;
+  if (counters && max_counters) sess->map.counter_limit = max_counters;
   air_pgo_profile_init(&sess->use_prof);
 }
 
@@ -1543,6 +1546,7 @@ int air_pgo_session_bind_counters(AirPgoSession *sess, uint64_t *counters,
   }
   sess->counters = counters;
   sess->counter_cap = counters ? counter_cap : 0u;
+  sess->map.counter_limit = counters ? counter_cap : 0u;
   return 1;
 }
 
@@ -1559,6 +1563,9 @@ int air_pgo_session_alloc_counters(AirPgoSession *sess) {
   sess->counters = buf;
   sess->counter_cap = total;
   sess->owns_counters = 1;
+  /* Reserve no more slots than this buffer holds (the one-entry minimum is
+   * a real slot, so an empty map still admits a single counter). */
+  sess->map.counter_limit = total ? total : 1u;
   return 1;
 }
 

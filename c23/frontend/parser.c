@@ -36,10 +36,12 @@ typedef struct NamedControl NamedControl;
 struct NamedControl { Label *label; Stmt *target; NamedControl *outer; };
 typedef unsigned __int128 CaseWord;
 typedef struct Case Case;
-struct Case { CaseWord low,high; Case *next; };
+/* Accepted case ranges stay sorted and pairwise disjoint; overlap tests are a
+   binary search instead of a scan of every earlier case. */
+struct Case { CaseWord low,high; };
 typedef struct Switch Switch;
 struct Switch {
-  Type *control; Case *cases; unsigned domain_bits;
+  Type *control; Case *cases; unsigned ncases,casecap; unsigned domain_bits;
   bool domain_uns,has_default,has_fallthrough;
   Switch *outer; VM *origin; ExprScope *expr;
 };
@@ -557,8 +559,9 @@ static void function_body(Parser *p,Var *v,Type *t,SrcLoc loc) {
     param->unused_check=FE_UNUSED_PARAMETER;
     if (param->name) p_bind(p,param);
   }
+  unsigned nodiscard_start=p->nodiscard_calls;
   v->body=block(p,false);
-  fe_attr_discarded(p,v->body);
+  if(p->nodiscard_calls!=nodiscard_start)fe_attr_discarded(p,v->body);
   for (Label *l=c->labels;l;l=l->next) {
     if ((l->uses||l->addressed)&&!l->defined) fe_error(l->loc,"reference to undefined label '%s'",l->name);
     if(l->addressed){
@@ -1473,7 +1476,10 @@ static FeAsmArg *asm_args(Parser *p,Strs *names,bool output,SrcLoc statement_loc
       fe_strpush(names,name.text); arg->name=name.text;
     }
     arg->constraint=asm_string(p);
-    if (!arg->constraint[0] || output != (arg->constraint[0]=='=' || arg->constraint[0]=='+'))
+    const char *con=arg->constraint;
+    bool output_spelling=con[0]=='='||con[0]=='+'||
+      (con[0]=='&'&&(con[1]=='='||con[1]=='+'));
+    if (!con[0] || output != output_spelling)
       fe_error(t.loc,"invalid %s asm constraint '%s'",output?"output":"input",arg->constraint);
     p_expect(p,"(");arg->expr=p_expr(p);p_expect(p,")");
     if(arg->expr->type->kind==TY_POSIT||fe_posit_signature(arg->expr->type))
@@ -1678,13 +1684,22 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
         fe_warn(t.loc,"empty range specified");
         s->case_empty=true;
       } else {
-        bool overlap=false;
-        for(Case *k=c->sw->cases;k;k=k->next)
-          if(k->low<=hi && lo<=k->high) {overlap=true;break;}
+        Switch *sw=c->sw;
+        unsigned at=0,count=sw->ncases;
+        while(at<count){unsigned mid=at+(count-at)/2;if(sw->cases[mid].low<lo)at=mid+1;else count=mid;}
+        bool overlap=(at>0&&sw->cases[at-1].high>=lo)||
+                     (at<sw->ncases&&sw->cases[at].low<=hi);
         if(overlap)fe_semantic_error(t.loc,lo==hi?"duplicate case value":"duplicate (or overlapping) case value");
         else {
-          Case *k=fe_alloc(sizeof(*k)); k->low=lo; k->high=hi; k->next=c->sw->cases; c->sw->cases=k;
-          case_domain(p,c->sw,t.loc,low.to,high.to);
+          if(sw->ncases==sw->casecap){
+            unsigned cap=sw->casecap?sw->casecap*2:16;
+            Case *grown=fe_alloc(cap*sizeof(*grown));
+            if(sw->ncases)memcpy(grown,sw->cases,sw->ncases*sizeof(*grown));
+            sw->cases=grown;sw->casecap=cap;
+          }
+          memmove(&sw->cases[at+1],&sw->cases[at],(sw->ncases-at)*sizeof(*sw->cases));
+          sw->cases[at]=(Case){lo,hi};sw->ncases++;
+          case_domain(p,sw,t.loc,low.to,high.to);
         }
       }
     }
@@ -1847,8 +1862,9 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
     }
     declaration(&p,true);
   }
+  if(p.nodiscard_calls)
+    for (Var *v=p.globals;v;v=v->next) fe_attr_value(&p,v->initializer);
   for (Var *v=p.globals;v;v=v->next) {
-    fe_attr_value(&p,v->initializer);
     if(fe_posit_signature(v->type)&&v->referenced&&!v->body)
       fe_error(v->loc,"referenced posit function must be defined in this translation unit");
     if(v->kind==V_FUNCTION&&v->body&&!v->internal&&v->inline_definition){

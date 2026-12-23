@@ -108,6 +108,7 @@ typedef enum {
   AIR_CIR_HOME_GLOBAL      = 4,
   AIR_CIR_HOME_STATIC      = 5,
   AIR_CIR_HOME_TLS         = 6,
+  AIR_CIR_HOME_BLOCK_VALUE = 7, /* nonescaping scalar, stores define local SSA values */
 } AirCirStorageKind;
 
 typedef struct {
@@ -493,7 +494,7 @@ typedef struct AirCirNode {
   /* Operands (up to 3 arena node IDs; 0 = unused; variable args in calls[]) */
   int32_t a;
   int32_t b;
-  int32_t c;
+  int32_t c; /* for BLOCK_VALUE LOAD: reaching stored value node, before storage normalization */
 
   /* Opcode, sub-opcode, dialect, cached effect/hazard summary */
   uint16_t op;           /* AirCirOp */

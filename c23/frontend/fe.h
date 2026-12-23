@@ -40,7 +40,7 @@ typedef enum {
   FE_TARGET_WASM64 = 7
 } FeTarget;
 typedef struct {
-  bool c23,c2y,gnu,assembler_cpp,quiet,no_builtin_alloca,werror,hosted,plain_char_unsigned,short_wchar,short_enums,dump_macros,no_sse,keep_comments,auto_var_zero,strict_flex_arrays;
+  bool c23,c2y,gnu,assembler_cpp,quiet,no_builtin_alloca,werror,hosted,plain_char_unsigned,short_wchar,short_enums,dump_macros,no_sse,no_sse2,keep_comments,auto_var_zero,strict_flex_arrays;
   bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
   bool parse_target_pragmas, reject_fp_env_pragmas;
   bool march_avx, march_avx2, march_fma, march_bmi, march_bmi2, march_avx512;
@@ -279,6 +279,7 @@ struct Expr {
   SrcLoc loc;
   Expr *a,*b,*next; /* next is argument/initializer list; call a=callee,b=args */
   const Expr *range_init; /* shared immutable value recipe for a GNU range */
+  size_t index; /* position of this node in its parent aggregate initializer */
   union {
     struct { uint64_t integer; union { Expr *c; const char *int_bytes; uint64_t real_hi; }; };
     struct { const char *str_bytes; size_t len; };
@@ -334,6 +335,9 @@ typedef struct {
   unsigned auto_initializer_depth,constexpr_initializer_depth,prototype_depth;
   unsigned expression_depth;
   unsigned nested_typeof_depth,nested_typeof_refs;
+  /* Calls whose result carries [[nodiscard]]; the post-parse discarded-value
+     check is pure overhead when a function has none. */
+  unsigned nodiscard_calls;
   bool prototype_has_star;
   unsigned char type_index[FE_TYPE_SLOTS];
 } Parser;
@@ -405,7 +409,7 @@ void fe_attr_deprecated(Parser *p,FeAttrs *a,Tok use);
 FeAttrs *fe_tag_attrs(Type *t);
 void fe_attr_discarded(Parser *p,Stmt *s);
 void fe_attr_value(Parser *p,Expr *e);
-void fe_attr_call(Expr *call,const Expr *callee);
+void fe_attr_call(Parser *p,Expr *call,const Expr *callee);
 bool fe_has_brackets(Parser *p);
 FeAttrs *p_statement_attrs(Parser *p);
 FeAttrs *p_gnu_label_attrs(Parser *p,bool *nonempty);

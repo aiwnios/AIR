@@ -186,7 +186,7 @@ static const char *varhome =
   "4 = vget u64 0 0 0 0 1\n5 = vget u64 0 0 0 0 0\n"
   "6 = add u64 5 4 0 0 0\n7 = vset u64 6 0 0 0 0\n"
   "8 = sub u64 4 5 0 0 0\n9 = vset u64 8 0 0 0 1\n"
-  "10 = zero u64 9 0 0 0 0\njnz 10 1\nblock 2\n"
+  "10 = vget u64 0 0 0 0 1\njnz 10 1\nblock 2\n"
   "11 = vget u64 0 0 0 0 0\nret 11\n";
 
 /* Division and a variable shift force RAX/RDX/RCX out of the way. */
@@ -274,7 +274,88 @@ static void run_split(const char *text) {
   air_text_free(p);
 }
 
+/* Allocate only when indirect entry cannot bypass an SSA definition.
+ * Negative cases exercise the admission predicate, not invalid machine code. */
+static void graph_label_admission(void) {
+  AirRawAsm marker = {.x64_fragment = AIR_X64_FRAGMENT_ELF_LABEL, .nrelocs = 1};
+  AirValue v[] = {{.op = AIR_LADDR, .type = AIR_U64, .aux = 1},
+                  {.op = AIR_RAW_ASM, .type = AIR_U64},
+                  {.op = AIR_IMM, .type = AIR_U64, .imm = 42}};
+  AirBlock b[] = {{.start = 0, .end = 1, .exit = AIR_JMPI, .result = 0},
+                  {.start = 1, .end = 3, .exit = AIR_RET, .result = 2}};
+  AirFunction f = {.v = v, .nv = 3, .block = b, .nb = 2, .nasms = 1, .asms = &marker};
+  X64Layout l = {0};
+  assert(!x64g_label_dispatch(&f,&l)); /* Default or untagged producer. */
+  v[1].imm=AIR_X64_CLOSED_LABEL_MARK;
+  assert(!x64g_label_dispatch(&f,&l)); /* Named-home proof is not graph policy. */
+  v[1].imm=AIR_X64_CLOSED_GRAPH_LABEL_MARK;
+  assert(x64g_label_dispatch(&f,&l));
+  v[1].imm=AIR_X64_GRAPH_LABEL_MARK;
+  assert(x64g_label_dispatch(&f, &l));
+  b[1].result = 0;  /* Cross-block SSA use at the destination. */
+  assert(!x64g_label_dispatch(&f, &l));
+  b[1].result = 2;
+  marker.gpr_clobbers = 1;
+  assert(!x64g_label_dispatch(&f, &l));
+  marker.gpr_clobbers = 0;
+  marker.x64_fragment = AIR_X64_FRAGMENT_SIGNAL_FENCE;
+  assert(!x64g_label_dispatch(&f, &l));
+  marker.x64_fragment = AIR_X64_FRAGMENT_ELF_LABEL;
+  AirValue t = v[1]; v[1] = v[2]; v[2] = t;
+  b[1].result = 1;
+  assert(air_valid(&f));  /* A legitimate label inside a block is not safe here. */
+  assert(!x64g_label_dispatch(&f, &l));
+}
+
+/* A native destination at block 1 reads slot 1; a separate island at
+ * block 2 reads slot 0. Only a *closed* label list permits slot 1 to share
+ * slot 0's preassigned RBX. For an unknown JMPI the island may be entered
+ * with the previous RBX value: the write to slot 1 must not destroy it. */
+static void graph_var_home_targets(void) {
+  AirRawAsm marker = {.x64_fragment=AIR_X64_FRAGMENT_ELF_LABEL,.nrelocs=1};
+  AirValue v[] = {{.op=AIR_LADDR,.type=AIR_U64,.aux=1},
+                  {.op=AIR_IMM,.type=AIR_U64,.imm=42},
+                  {.op=AIR_VSET,.type=AIR_U64,.a=1,.imm=1},
+                  {.op=AIR_NOP,.type=AIR_U64},
+                  {.op=AIR_RAW_ASM,.type=AIR_U64,.imm=AIR_X64_CLOSED_LABEL_MARK},
+                  {.op=AIR_VGET,.type=AIR_U64,.imm=1},
+                  {.op=AIR_VGET,.type=AIR_U64,.imm=0}};
+  AirBlock b[] = {{.start=0,.end=4,.exit=AIR_JMPI,.result=0},
+                  {.start=4,.end=6,.exit=AIR_RET,.result=5},
+                  {.start=6,.end=7,.exit=AIR_RET,.result=6}};
+  AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64}};
+  AirFunction f={.v=v,.nv=7,.block=b,.nb=3,.vars=vars,.nvars=2,
+                 .asms=&marker,.nasms=1,.is_aot=1};
+  int home[]={3,-1}; unsigned last[]={5,3,3,0,5,7,8};
+  AirAllocation a={.var_reg=home,.last=last,.saved_gprs=1u<<3};
+  X64Layout l={0};
+  x64vh_reuse(&f,&a,&l); assert(home[1]==3);
+  home[1]=-1;
+  v[4].imm=AIR_X64_CLOSED_GRAPH_LABEL_MARK;
+  x64vh_reuse(&f,&a,&l); assert(home[1]==3);
+  home[1]=-1;
+  v[4].imm=AIR_X64_GRAPH_LABEL_MARK; /* Eligibility alone does not close targets. */
+  x64vh_reuse(&f,&a,&l); assert(home[1]==-1);
+  v[4].imm=0; /* untagged library client: every block */
+  x64vh_reuse(&f,&a,&l); assert(home[1]==-1);
+  v[4].imm=AIR_X64_CLOSED_LABEL_MARK;
+  v[3]=(AirValue){.op=AIR_LADDR,.type=AIR_U64,.aux=2};
+  x64vh_reuse(&f,&a,&l); assert(home[1]==-1); /* additional explicit target */
+  /* Ordinary switch holes/defaults also carry live-in state. */
+  v[4]=(AirValue){.op=AIR_NOP,.type=AIR_U64};
+  v[3]=(AirValue){.op=AIR_NOP,.type=AIR_U64};
+  AirSwitchCase c={.key=42,.span=0,.block=1};
+  AirSwitch sw={.count=1,.default_block=2};
+  f.asms=NULL; f.nasms=0; f.switches=&sw; f.nswitches=1;
+  f.switch_cases=&c; f.nswitch_cases=1;
+  b[0].exit=AIR_SWITCH; b[0].target=0; b[0].result=1;
+  x64vh_reuse(&f,&a,&l); assert(home[1]==-1);
+  sw.default_block=1;
+  x64vh_reuse(&f,&a,&l); assert(home[1]==3);
+}
 int main(void) {
+  graph_label_admission();
+  graph_var_home_targets();
   assert(check(pressure, 1).graph_merges);
   check(varhome, 1);
   check(fixedregs, 1);

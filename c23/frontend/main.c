@@ -90,19 +90,25 @@ int main(int argc,char **argv) {
   int loop_vectorize=-1; /* -1: default on for AOT -O2/-O3; 0/1 explicit. */
   int vector_ssa=0; /* Opt-in V128 memory-home SSA. */
   const char *march=NULL;
-  int march_seq=-1, avx_off_seq=-1, opt_seq=0;
+  int march_seq=-1, avx_on_seq=-1, avx_off_seq=-1, avx2_on_seq=-1, avx2_off_seq=-1, opt_seq=0;
+  int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
   int inline_small=-1;
+  bool fixed_memory_builtins=false,freestanding_memory=false;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
   int slp=-1; /* -1 default: guarded SLP from -O1 when the SLP lane is linked */
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0;
+  bool call_affinity=false, var_home_reuse=false, block_provenance=false;
+  bool inner_mem2reg=false;
+  bool graph_labels=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
+  int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
   int indirect_mem2reg=0;
   bool schedule_set=false;
   bool kernel_stack8=false,no_red_zone=false,prune_orphan_statics=false;
-  CirOptions cir_options={0};
+  CirOptions cir_options={.warn_frame_gt=UINT32_MAX}; /* UINT32_MAX: disabled */
 #if defined(AIR_ENABLE_REFLECTION)
   const char *reflect_output=NULL;
 #endif
@@ -184,16 +190,28 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-mfma")||!strcmp(a,"-mno-fma")){
       if(!strcmp(a,"-mfma"))o.x64_isa|=FE_X64_FMA;
       else o.x64_isa&=(unsigned char)~FE_X64_FMA;
+      fma_seq=++opt_seq;
       explicit_x64_isa=true;
     }
     else if(!strcmp(a,"-mbmi")||!strcmp(a,"-mno-bmi")||!strcmp(a,"-mbmi2")||!strcmp(a,"-mno-bmi2")){
       unsigned char bit=a[strlen(a)-1]=='2'?FE_X64_BMI2:FE_X64_BMI;
       if(!strncmp(a,"-mno-",5))o.x64_isa&=(unsigned char)~bit;
       else o.x64_isa|=bit;
+      if(bit==FE_X64_BMI2)bmi2_seq=++opt_seq;
+      else bmi_seq=++opt_seq;
       explicit_x64_isa=true;
     }
-    else if (!strcmp(a,"-mno-sse") || !strcmp(a,"-mno-sse2")) cir_options.no_sse=true;
+    else if (!strcmp(a,"-mno-sse")) cir_options.no_sse=true;
+    else if (!strcmp(a,"-msse")) cir_options.no_sse=false;
+    else if (!strcmp(a,"-mno-sse2")) {
+      /* SSE2 arithmetic is still required by the x86-64 SysV ABI (double
+         arguments and returns), so this only drops the SSE2-level
+         predefine and the passes that need full SSE2; it is not -mno-sse. */
+      o.no_sse2=true;
+    }
+    else if (!strcmp(a,"-msse2")) { cir_options.no_sse=false; o.no_sse2=false; }
     else if (!strcmp(a,"-mno-80387") || !strcmp(a,"-mno-fp-ret-in-387")) cir_options.no_x87=true;
+    else if (!strcmp(a,"-m80387") || !strcmp(a,"-mfp-ret-in-387")) cir_options.no_x87=false;
     else if (!strcmp(a,"-mlong-double-64")) { o.long_double_64=true; explicit_long_double=true; }
     else if (!strcmp(a,"-mlong-double-80")) { o.long_double_64=false; explicit_long_double=true; }
     else if(!strcmp(a,"-mgeneral-regs-only")) cir_options.no_sse=cir_options.no_x87=true;
@@ -201,12 +219,21 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"-mno-skip-rax-setup"))cir_options.skip_rax_setup=false;
     else if(!strcmp(a,"-mpreferred-stack-boundary=3"))kernel_stack8=true;
     else if(!strcmp(a,"-mno-red-zone"))no_red_zone=true;
-    else if(!strcmp(a,"-mno-avx")) { o.x64_no_avx=true; avx_off_seq=++opt_seq; }
-    else if(!strcmp(a,"-mno-mmx")||
-            !strcmp(a,"-mno-avx2")||!strcmp(a,"-mno-3dnow")) {
+    else if(!strcmp(a,"-mred-zone"))no_red_zone=false;
+    else if(!strcmp(a,"-mavx")) { o.x64_no_avx=false; avx_on_seq=++opt_seq; }
+    else if(!strcmp(a,"-mavx2")) {
+      o.x64_no_avx=false; avx_on_seq=avx2_on_seq=++opt_seq;
+    }
+    else if(!strcmp(a,"-mno-avx")) {
+      o.x64_no_avx=true; avx_off_seq=avx2_off_seq=++opt_seq;
+    }
+    else if(!strcmp(a,"-mno-mmx")||!strcmp(a,"-mmmx")||
+            !strcmp(a,"-mno-avx2")||
+            !strcmp(a,"-mno-3dnow")||!strcmp(a,"-m3dnow")) {
       /* AIR's baseline pushes/allocates all local storage, and never
-         enables MMX, 3DNow or AVX implicitly. */
-      if(!strcmp(a,"-mno-avx2")) avx_off_seq=++opt_seq;
+         enables MMX or 3DNow. Disabling AVX2 does not disable AVX, FMA or
+         AVX-512. */
+      if(!strcmp(a,"-mno-avx2")) avx2_off_seq=++opt_seq;
     }
     else if(!strcmp(a,"-fno-instrument-functions")) {
       /* AIR never inserts implicit function entry/exit profiling hooks. */
@@ -248,13 +275,20 @@ int main(int argc,char **argv) {
       private_copy_loop=!strcmp(a,"--air-c-private-copy-loop");
     else if(!strcmp(a,"--air-loop-idioms")) loop_idioms=1;
     else if(!strcmp(a,"--no-air-loop-idioms")) loop_idioms=0;
+    else if(!strcmp(a,"--air-freestanding-memory"))freestanding_memory=true;
+    else if(!strcmp(a,"--no-air-freestanding-memory"))freestanding_memory=false;
+    else if(!strcmp(a,"--air-fixed-memory-builtins"))fixed_memory_builtins=true;
+    else if(!strcmp(a,"--no-air-fixed-memory-builtins"))fixed_memory_builtins=false;
     else if(!strcmp(a,"--air-frame-slp")) frame_slp=1;
     else if(!strcmp(a,"--no-air-frame-slp")) frame_slp=-1;
     else if(!strcmp(a,"--air-loop-vectorize")) loop_vectorize=1;
     else if(!strcmp(a,"--no-air-loop-vectorize")) loop_vectorize=0;
     else if(!strcmp(a,"--air-vector-ssa")) vector_ssa=1;
     else if(!strcmp(a,"--no-air-vector-ssa")) vector_ssa=0;
-    else if(!strncmp(a,"-march=",7)) { march=a+7; march_seq=++opt_seq; }
+    else if(!strncmp(a,"-march=",7)) {
+      if(!a[7]) fe_error((SrcLoc){0},"-march= requires a CPU name");
+      march=a+7; march_seq=++opt_seq;
+    }
     else if(!strcmp(a,"--forward-local-stores"))cir_options.forward_local_stores=true;
     else if(!strcmp(a,"--prefer-c-fallthrough"))cir_options.prefer_c_fallthrough=true;
     else if(!strcmp(a,"--air-c-mem2reg"))cir_options.scalar_mem2reg=true;
@@ -265,6 +299,18 @@ int main(int argc,char **argv) {
       shared_ssa=!strcmp(a,"--air-global-ssa")?1:-1;
     else if(!strcmp(a,"--air-licm")||!strcmp(a,"--no-air-licm"))
       shared_licm=!strcmp(a,"--air-licm")?1:-1;
+    else if(!strcmp(a,"--air-c-block-provenance")) block_provenance=true;
+    else if(!strcmp(a,"--no-air-c-block-provenance")) block_provenance=false;
+    else if(!strcmp(a,"--air-var-home-reuse")) var_home_reuse=true;
+    else if(!strcmp(a,"--no-air-var-home-reuse")) var_home_reuse=false;
+    else if(!strcmp(a,"--air-call-affinity")) call_affinity=true;
+    else if(!strcmp(a,"--no-air-call-affinity")) call_affinity=false;
+    else if(!strcmp(a,"--air-c-inner-mem2reg")) inner_mem2reg=true;
+    else if(!strcmp(a,"--no-air-c-inner-mem2reg")) inner_mem2reg=false;
+    else if(!strcmp(a,"--air-graph-labels")) graph_labels=true;
+    else if(!strcmp(a,"--no-air-graph-labels")) graph_labels=false;
+    else if(!strcmp(a,"--air-cfg-cleanup"))air_cfg_cleanup=1;
+    else if(!strcmp(a,"--no-air-cfg-cleanup"))air_cfg_cleanup=0;
     else if(!strcmp(a,"--air-graph-regalloc")) graph_regalloc=1;
     else if(!strcmp(a,"--no-air-graph-regalloc")) graph_regalloc=0;
     else if(!strcmp(a,"--air-remat"))air_remat=1;
@@ -274,6 +320,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--air-cmov"))cir_options.air_cmov=true;
     else if(!strcmp(a,"--air-local-slots"))cir_options.air_local_slots=true;
     else if(!strcmp(a,"--air-shared-epilogue"))cir_options.air_shared_epilogue=true;
+    else if(!strcmp(a,"--air-icache-layout"))cir_options.air_icache_layout=true;
+    else if(!strcmp(a,"--no-air-icache-layout"))cir_options.air_icache_layout=false;
     else if(!strcmp(a,"--air-indirect-mem2reg"))indirect_mem2reg=1;
     else if(!strcmp(a,"--no-air-indirect-mem2reg"))indirect_mem2reg=-1;
     else if(!strcmp(a,"--air-opt-stats"))cir_options.opt_stats=true;
@@ -300,9 +348,13 @@ int main(int argc,char **argv) {
       if(end==v||*end||n>4096||(n&&(n&(n-1))))fe_error((SrcLoc){0},"function alignment must be a power of two from 1 to 4096");
       cir_options.fn_align_log2=1;for(;n>1;n>>=1)cir_options.fn_align_log2++;
     }
+    else if(!strcmp(a,"-Wno-frame-larger-than"))
+      cir_options.warn_frame_gt=UINT32_MAX; /* disabled */
     else if(pref(a,"-Wframe-larger-than=")){
       char *end;const char *v=strchr(a,'=')+1;unsigned long n=strtoul(v,&end,10);
       if(end==v||*end||n>0xffffffffUL)fe_error((SrcLoc){0},"invalid stack-frame warning threshold");
+      /* Zero is a real threshold in GCC (warn for any non-empty frame);
+         only UINT32_MAX means disabled. */
       cir_options.warn_frame_gt=(unsigned)n;
     }
     else if(!strcmp(a,"-fcf-protection=none")) {
@@ -330,8 +382,6 @@ int main(int argc,char **argv) {
       if(airbc_entry||!*name)fe_error((SrcLoc){0},"--airbc-entry expects one nonempty function name");
       airbc_entry=name;
     }
-    else if (!strcmp(a,"--emit-air-asm")) { dump_cir=false; emit_air_obj=false; }
-    else if (!strcmp(a,"--emit-air-obj")) { dump_cir=false; emit_air_obj=true; }
     else if (!strcmp(a,"--emit-air-asm")) { dump_cir=false; emit_air_obj=false; emit_wasm=false; }
     else if (!strcmp(a,"--emit-air-obj")) { dump_cir=false; emit_air_obj=true; emit_wasm=false; }
     else if (!strcmp(a,"--emit-wasm-module")) { dump_cir=false; emit_air_obj=false; emit_wasm=true; cir_options.wasm_object=false; }
@@ -406,7 +456,12 @@ int main(int argc,char **argv) {
     else if (pref(a,"--embed-dir=") || pref(a,"--embed-directory="))
       fe_strpush(&o.embed_dirs,strchr(a,'=')+1);
     else if (!strcmp(a,"-w")) o.quiet=true;
-    else if (!strcmp(a,"-Wno-pedantic")) o.warn_pedantic=false;
+    else if (!strcmp(a,"-Wno-pedantic")) {
+      /* -pedantic-errors is the error form of the same group, so the
+         negative switch must clear both (last switch wins). */
+      o.warn_pedantic=false;
+      o.pedantic_errors=false;
+    }
     else if (!strcmp(a,"-Wc11-c23-compat") || !strcmp(a,"-Wc11-c2x-compat")) o.warn_c11_c23=1;
     else if (!strcmp(a,"-Wno-c11-c23-compat") || !strcmp(a,"-Wno-c11-c2x-compat")) o.warn_c11_c23=-1;
     else if (!strcmp(a,"-Wc23-c2y-compat")||!strcmp(a,"-Wpre-c2y-compat")) o.warn_c23_c2y=1;
@@ -472,6 +527,7 @@ int main(int argc,char **argv) {
          always diagnosed. Groups enable only implemented diagnostic kinds;
          a disabled kind never affects generated code. */
     }
+    else if(!strcmp(a,"-fbuiltin"))o.no_builtin_alloca=false;
     else if(!strcmp(a,"-fno-builtin")||!strcmp(a,"-fno-builtin-alloca"))o.no_builtin_alloca=true;
     else if (!strcmp(a,"-fno-strict-aliasing") ||
              !strcmp(a,"-fno-stack-protector")) {
@@ -491,7 +547,10 @@ int main(int argc,char **argv) {
       pic=false;pie=false;pic_level=0;
     } else if(!strcmp(a,"-mcmodel=kernel"))kernel=true;
     else if(!strcmp(a,"-mcmodel=small"))kernel=false;
-    else if (!strcmp(a,"-fno-common")) { /* Tentative storage is defined by this frontend. */ }
+    else if (!strcmp(a,"-fcommon") || !strcmp(a,"-fno-common")) {
+      /* Tentative storage is always defined by this frontend and CIR has no
+         common-symbol linkage, so both spellings are accepted as no-ops. */
+    }
     else if (!strcmp(a,"-ffunction-sections") || !strcmp(a,"-fno-function-sections"))
       cir_options.function_sections=!strcmp(a,"-ffunction-sections");
     else if (!strcmp(a,"-fdata-sections") || !strcmp(a,"-fno-data-sections"))
@@ -543,12 +602,18 @@ int main(int argc,char **argv) {
   if(shared_licm>0&&opt_tier<2)
     fe_error((SrcLoc){0},"--air-licm requires -O2 or -O3");
   /* Native-only policy. The emitter still certifies each C function. */
-  cir_options.frame_slp=!cir_options.no_sse &&
+  cir_options.frame_slp=!cir_options.no_sse && !o.no_sse2 &&
     (frame_slp>0 || (!frame_slp && opt_tier>=1));
   cir_options.shared_ssa=opt_tier>=1&&shared_ssa>=0;
   cir_options.leaf_ssa=opt_tier==1;
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
+  cir_options.call_affinity=call_affinity;
+  cir_options.block_provenance=block_provenance&&opt_tier>=2;
+  cir_options.var_home_reuse=var_home_reuse;
+  cir_options.inner_mem2reg=inner_mem2reg&&opt_tier>=2;
+  cir_options.graph_labels=graph_labels;
   cir_options.graph_regalloc=graph_regalloc<0 ? opt_tier==3 : graph_regalloc!=0;
+  cir_options.air_cfg_cleanup=air_cfg_cleanup<0 ? opt_tier>=2 : air_cfg_cleanup!=0;
   if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
   /* Tier 1/2 and AOT get the bounded allocator extras by default; an
      explicit air-remat or air-cfg-thread flag wins. */
@@ -720,18 +785,63 @@ int main(int argc,char **argv) {
     cir_options.loop_vectorize=loop_vectorize!=0&&vector_eligible;
     cir_options.vector_ssa=vector_ssa!=0;
   }
-  if(march) {
-    AirIsaFeatures isa;
-    unsigned cpu=air_cpu_features();
-    if(o.target!=FE_TARGET_X86_64)
-      fe_error((SrcLoc){0},"-march=%s requires an x86-64 target",march);
-    if(!air_isa_features(march,cpu,&isa))
-      fe_error((SrcLoc){0},"-march=%s is not supported by this target or CPU",march);
-    if(avx_off_seq>march_seq) { /* -mno-avx after -march clears the AVX family */
+  {
+    AirIsaFeatures isa={0};
+    if(march) {
+      unsigned cpu=air_cpu_features();
+      if(o.target!=FE_TARGET_X86_64)
+        fe_error((SrcLoc){0},"-march=%s requires an x86-64 target",march);
+      if(!air_isa_features(march,cpu,&isa))
+        fe_error((SrcLoc){0},"-march=%s is not supported by this target or CPU",march);
+    }
+    /* Resolve explicit -m/-mno- switches against the -march base. The
+       highest sequence number wins independently for AVX and AVX2. */
+    bool avx=isa.use_avx!=0, avx2=(isa.target_features&AIR_FEATURE_AVX2)!=0;
+    if(avx_on_seq>march_seq||avx_off_seq>march_seq)
+      avx=avx_on_seq>avx_off_seq;
+    if(avx2_on_seq>march_seq||avx2_off_seq>march_seq)
+      avx2=avx2_on_seq>avx2_off_seq;
+    if(!avx) {
       isa.target_features &= (uint16_t)~(AIR_FEATURE_AVX2|AIR_FEATURE_FMA3|AIR_FEATURE_AVX512F);
       isa.use_avx=0;
+    } else {
+      isa.use_avx=1;
+      if(avx2) isa.target_features |= AIR_FEATURE_AVX2;
+      else isa.target_features &= (uint16_t)~AIR_FEATURE_AVX2;
     }
     if(cir_options.no_sse) { isa.target_features=0; isa.use_avx=0; }
+    /* -march is a target contract, so it grants the same per-function
+       instruction permissions as the matching -m* switches. Keep the
+       command-line order: a later -mno-* still wins. LLVM emission has its
+       own target-feature policy and does not consume these permissions. */
+    if(!emit_llvm_ir) {
+      if(march_seq>fma_seq)
+        o.x64_isa=(isa.target_features&AIR_FEATURE_FMA3)?
+          (unsigned char)(o.x64_isa|FE_X64_FMA):
+          (unsigned char)(o.x64_isa&~FE_X64_FMA);
+      if(march_seq>bmi_seq)
+        o.x64_isa=(isa.target_features&AIR_FEATURE_BMI1)?
+          (unsigned char)(o.x64_isa|FE_X64_BMI):
+          (unsigned char)(o.x64_isa&~FE_X64_BMI);
+      if(march_seq>bmi2_seq)
+        o.x64_isa=(isa.target_features&AIR_FEATURE_BMI2)?
+          (unsigned char)(o.x64_isa|FE_X64_BMI2):
+          (unsigned char)(o.x64_isa&~FE_X64_BMI2);
+      /* Keep the target feature view consistent with the final permissions
+         (e.g. -march=haswell -mno-fma). */
+      if(fma_seq>march_seq) {
+        if(o.x64_isa&FE_X64_FMA) isa.target_features|=AIR_FEATURE_FMA3;
+        else isa.target_features&=(uint16_t)~AIR_FEATURE_FMA3;
+      }
+      if(bmi_seq>march_seq) {
+        if(o.x64_isa&FE_X64_BMI) isa.target_features|=AIR_FEATURE_BMI1;
+        else isa.target_features&=(uint16_t)~AIR_FEATURE_BMI1;
+      }
+      if(bmi2_seq>march_seq) {
+        if(o.x64_isa&FE_X64_BMI2) isa.target_features|=AIR_FEATURE_BMI2;
+        else isa.target_features&=(uint16_t)~AIR_FEATURE_BMI2;
+      }
+    }
     cir_options.target_features=isa.target_features;
     cir_options.use_avx=isa.use_avx!=0;
     o.march_avx=isa.use_avx!=0;
@@ -740,7 +850,7 @@ int main(int argc,char **argv) {
     o.march_bmi=(isa.target_features&AIR_FEATURE_BMI1)!=0;
     o.march_bmi2=(isa.target_features&AIR_FEATURE_BMI2)!=0;
     o.march_avx512=(isa.target_features&AIR_FEATURE_AVX512F)!=0;
-    fprintf(stderr,"aircc: %s\n",air_isa_summary(march,&isa));
+    if(march&&!preprocess) fprintf(stderr,"aircc: %s\n",air_isa_summary(march,&isa));
   }
   if(emit_llvm_ir&&(dep||preprocess||syntax||
        dump_cir||debug||kernel||o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted||
@@ -803,6 +913,13 @@ int main(int argc,char **argv) {
                     .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
                     .fp_contract_private_array=o.fp_contract&&o.target==FE_TARGET_X86_64,
                     .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=96,.peel_loops=peel_loops,.trace_tails=trace_tails};
+  if(freestanding_memory&&(o.hosted||o.target!=FE_TARGET_X86_64||o.assembler_i386||
+       o.x64_default_ms_abi||emit_llvm_ir||emit_air_bc||emit_wasm||o.jit||o.holyc||
+       kernel||cir_options.no_sse||o.no_sse2))
+    fe_error((SrcLoc){0},"--air-freestanding-memory requires -ffreestanding native Linux x86-64 SysV userspace with SSE2");
+  module.freestanding_memory=freestanding_memory;
+  module.fixed_memory_builtins=fixed_memory_builtins && o.target==FE_TARGET_X86_64 &&
+    !o.assembler_i386 && !emit_llvm_ir && !emit_air_bc && !emit_wasm;
   /* Native C emission is x86-64. Assembler preprocessing profiles have
      already returned. Do not infer this from overridable source macros. */
   if(opt_tier>=2&&!kernel&&!debug)

@@ -508,6 +508,14 @@ static Expr *number(Parser *p,Tok t){
         return integer_wide(t.loc,fe_integer(bits,u,0),v);
     }
     if(v>UINT64_MAX)fe_error(t.loc,"integer literal exceeds standard integer range");
+    if(!u&&radix==10&&v>INT64_MAX){
+        /* GCC's extension: an unsuffixed decimal too large for intmax_t is
+           treated as unsigned with a warning. -pedantic-errors rejects it. */
+        if(p->options&&p->options->pedantic_errors)
+            fe_error(t.loc,"integer constant is so large that it is unsigned");
+        fe_warn(t.loc,"integer constant is so large that it is unsigned");
+        u=true;
+    }
     for(unsigned rank=3+l;rank<=5;rank++){
         unsigned bits=rank==3?32:64;uint64_t sm=bits==32?INT32_MAX:INT64_MAX;
         if(!u && v<=sm)return integer(t.loc,fe_integer(bits,false,rank),v);
@@ -1408,7 +1416,7 @@ static Expr *builtin(Parser *p,Tok t){
         return e;
     }
     if(fe_eq(t,"__builtin_ia32_movntdq")){
-        if(!p->options||p->options->no_sse)
+        if(!p->options||p->options->no_sse||p->options->no_sse2)
             fe_error(t.loc,"__builtin_ia32_movntdq requires SSE2");
         p_expect(p,"(");Expr *dst=p_value(p_assignment(p));p_expect(p,",");
         Expr *source=p_value(p_assignment(p));p_expect(p,")");
@@ -2177,7 +2185,7 @@ static Expr *postfix(Parser *p,Expr *a){
                 else if(y)y->next=NULL;
                 else x->next=NULL;
                 a=e;
-                fe_attr_call(e,fn);
+                fe_attr_call(p,e,fn);
                 continue;
             }
             Var *param=ft->prototype?ft->params:NULL;Expr *args=NULL,**tail=&args;unsigned arg_number=1;
@@ -2201,7 +2209,7 @@ static Expr *postfix(Parser *p,Expr *a){
                 compatible(ft->params->type,usize())&&compatible(ft->base,fe_ptr(fe_basic(TY_VOID,0)));
             a=mk(X_CALL,ft->base,t.loc,fn,args);
             a->ordinary_alloca=ordinary_alloca;
-            fe_attr_call(a,fn);
+            fe_attr_call(p,a,fn);
         }else if(p_accept(p,"[")){
             Expr *i=p_expr(p);p_expect(p,"]");
             if(a->type->kind==TY_VECTOR){
@@ -2998,7 +3006,7 @@ static Expr *constant_object(Expr *e){
             return integer(e->loc,e->type,v);
         }
         if(init->kind!=X_INIT_LIST)return NULL;
-        Expr *x=init->a;while(x&&i--)x=x->next;return x?constant_aggregate_value(x):zero(e->type,e->loc);
+        Expr *x=init->a;while(x&&x->index!=i)x=x->next;return x?constant_aggregate_value(x):zero(e->type,e->loc);
     }
     if(e->kind==X_VAR && e->var->is_constexpr){
         Expr *value=e->var->initializer;
@@ -3026,7 +3034,10 @@ static Expr *constant_object(Expr *e){
             if(active!=e->field)return NULL;
             return x?constant_aggregate_value(x):zero(e->type,e->loc);
         }
-        for(Field *f=e->a->type->fields;f!=e->field&&f;f=f->next)if(x)x=x->next;
+        size_t ordinal=0;
+        for(Field *f=e->a->type->fields;f&&f!=e->field;f=f->next)ordinal++;
+        while(x&&x->index<ordinal)x=x->next;
+        if(x&&x->index!=ordinal)x=NULL;
         return x?constant_aggregate_value(x):zero(e->type,e->loc);
     }return NULL;
 }
@@ -3540,6 +3551,10 @@ static void cursor_next(Cursor *c){
         c->n--;
     }
 }
+/* Initializer lists are sparse: each element records its position in the
+   aggregate. The object is zeroed before the list is consumed, so skipped
+   positions need neither an AST node nor a store. Elements stay sorted and
+   unique; a later designator replaces or merges the element at its index. */
 static void init_write(Expr *root,Cursor *c,Expr *item,SrcLoc at){
     Expr *list=root;
     /* A Cursor belongs to one pair of braces. A sequential root-array write
@@ -3554,22 +3569,21 @@ static void init_write(Expr *root,Cursor *c,Expr *item,SrcLoc at){
             if(list->field!=m.field)list->a=NULL;
             list->field=m.field;
         }
-        Expr **slot=&list->a;Field *pad=m.parent->fields;
-        if(next)slot=next;
-        else for(size_t k=0;k<m.index;k++){
-            if(!*slot)*slot=zero(m.parent->kind==TY_ARRAY?m.parent->base:pad->type,at);
-            slot=&(*slot)->next;if(pad)pad=pad->next;
-        }
+        Expr **slot=level==0&&next?next:&list->a;
+        while(*slot&&(*slot)->index<m.index)slot=&(*slot)->next;
         if(level+1==c->n){
-            if(*slot)item->next=(*slot)->next;
+            item->index=m.index;
+            if(*slot&&(*slot)->index==m.index)item->next=(*slot)->next;
+            else item->next=*slot;
             *slot=item;
             if(flat_array){c->next_slot=&item->next;c->next_index=m.index+1;}
-        }
-        else {
-            if(!*slot||(*slot)->kind!=X_INIT_LIST||(*slot)->range_init){
+        }else{
+            Expr *old=*slot;
+            if(!old||old->index!=m.index||old->kind!=X_INIT_LIST||old->range_init){
                 Expr *newlist=mk(X_INIT_LIST,t,at,NULL,NULL);
-                if(*slot){
-                    Expr *old=*slot;newlist->next=old->next;
+                newlist->index=m.index;
+                if(old&&old->index==m.index){
+                    newlist->next=old->next;
                     /* A constant string is an array image. Preserve its
                        unmodified elements in a later nested designator.
                        A saved runtime aggregate instead initializes this
@@ -3580,13 +3594,14 @@ static void init_write(Expr *root,Cursor *c,Expr *item,SrcLoc at){
                         for(size_t i=0;i<old->len;i+=width){
                             uint64_t word=0;
                             for(unsigned j=0;j<width;j++)word|=(uint64_t)(unsigned char)old->str_bytes[i+j]<<(8*j);
-                            *entry=integer(old->loc,t->base,word);entry=&(*entry)->next;
+                            Expr *image=integer(old->loc,t->base,word);
+                            image->index=i/width;
+                            *entry=image;entry=&image->next;
                         }
                     }
-                }
-                *slot=newlist;
-            }
-            list=*slot;
+                }else newlist->next=old;
+                *slot=newlist;list=newlist;
+            }else list=old;
         }
     }
 }
@@ -3795,7 +3810,8 @@ static Expr *initializer(Parser *p,Type *t,bool flex_allowed,bool exact,bool sta
         Expr *list=mk(X_INIT_LIST,t,tok.loc,NULL,NULL),**tail=&list->a;
         for(size_t lane=0;!p_accept(p,"}");lane++){
             if(lane==t->count)fe_error(p_peek(p).loc,"excess vector initializer lanes");
-            *tail=initializer(p,t->base,false,exact,static_duration,true);tail=&(*tail)->next;
+            *tail=initializer(p,t->base,false,exact,static_duration,true);
+            (*tail)->index=lane;tail=&(*tail)->next;
             if(!p_accept(p,",")){p_expect(p,"}");break;}
         }
         return list;
@@ -3899,15 +3915,17 @@ static Expr *initializer(Parser *p,Type *t,bool flex_allowed,bool exact,bool sta
     }
     free(c.data);if(t->kind==TY_ARRAY&&t->incomplete)complete_array(t,n,tok.loc);
     if(c.flex_field){
+        size_t ordinal=0;
+        for(Field *f=t->fields;f!=c.flex_field;f=f->next)ordinal++;
         Expr *tail=list->a;
-        for(Field *f=t->fields;tail&&f!=c.flex_field;f=f->next)tail=tail->next;
-        if(tail){
+        while(tail&&tail->index<ordinal)tail=tail->next;
+        if(tail&&tail->index==ordinal){
             p_pedantic(p,tail->loc,"initialization of a flexible array member is a GNU extension");
             /* Multiple clauses may grow the final initializer beyond an
                earlier braced value. Count its completed shape, not the tag. */
             size_t count=0;
             if(tail->kind==X_STRING)count=tail->len/c.flex_array->base->size;
-            else if(tail->kind==X_INIT_LIST)for(Expr *e=tail->a;e;e=e->next)count++;
+            else if(tail->kind==X_INIT_LIST)for(Expr *e=tail->a;e;e=e->next)if(e->index+1>count)count=e->index+1;
             else fe_error(tail->loc,"invalid flexible array member initializer");
             complete_array(c.flex_array,count,tail->loc);tail->type=c.flex_array;
         }

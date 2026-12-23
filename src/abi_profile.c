@@ -853,6 +853,12 @@ static int reg_list_unique(const uint8_t *regs, uint8_t n) {
   return 1;
 }
 
+static int reg_list_below(const uint8_t *regs, uint8_t n, uint8_t limit) {
+  for (uint8_t i = 0; i < n; i++)
+    if (regs[i] >= limit) return 0;
+  return 1;
+}
+
 int air_abi_profile_validate(const AirAbiProfile *p, char *err, size_t err_cap) {
   if (!p) { set_err(err, err_cap, "null ABI profile"); return -1; }
   if ((unsigned)p->arch > (unsigned)AIR_ARCH_WASM64) {
@@ -896,6 +902,18 @@ int air_abi_profile_validate(const AirAbiProfile *p, char *err, size_t err_cap) 
     if (p->int_ret_regs[i] >= 64) { set_err(err, err_cap, "integer result register id >= 64"); return -1; }
   for (uint8_t i = 0; i < p->n_fp_ret_regs; i++)
     if (p->fp_ret_regs[i] >= 64) { set_err(err, err_cap, "FP result register id >= 64"); return -1; }
+  /* x86-64 has 16 GPRs and 16 XMM registers. The layout keeps register sets
+     in 32-bit and 16-bit masks, so a larger id would shift out of range (or
+     silently alias another register). */
+  if (p->arch == AIR_ARCH_X86_64 &&
+      (!reg_list_below(p->int_arg_regs, p->n_int_arg_regs, 16) ||
+       !reg_list_below(p->fp_arg_regs, p->n_fp_arg_regs, 16) ||
+       !reg_list_below(p->int_ret_regs, p->n_int_ret_regs, 16) ||
+       !reg_list_below(p->fp_ret_regs, p->n_fp_ret_regs, 16) ||
+       ((p->callee_saved_gpr_mask | p->callee_saved_fp_mask) & ~UINT64_C(0xffff)))) {
+    set_err(err, err_cap, "x86-64 register id exceeds the 16-register file");
+    return -1;
+  }
   if (p->argc_reg != AIR_ABI_REG_NONE && p->argc_reg != AIR_ABI_REG_AH &&
       (p->argc_reg < 0 || p->argc_reg >= 16)) {
     set_err(err, err_cap, "argc register must be none, ah, or a GPR id 0..15");

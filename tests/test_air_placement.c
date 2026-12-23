@@ -35,7 +35,7 @@ static void check(unsigned mode) {
   if (mode==8) {b[2].exit=AIR_JMP;b[2].target=3;} /* skip chain, returns */
   if (mode==9) {b[2].exit=AIR_JMP;b[2].target=2;} /* unknown cyclic use */
   if (mode==10) {v[2]=(AirValue)V(LOAD,0,0,0);v[2].aux=8;} /* trapping read */
-  if (mode==11) {b[0].result=5;} /* branch consumes VSET's SSA result */
+  if (mode==11) {b[0].result=4;} /* branch consumes a value inside the closed expression */
   if (mode==12) {v[2].op=AIR_UMOD;}
   assert(air_valid(&f));
   air_place_edge_values(&f);

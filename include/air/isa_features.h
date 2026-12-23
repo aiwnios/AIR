@@ -11,8 +11,9 @@ typedef struct {
   unsigned cpu;            /* CPU mask the decision was based on */
 } AirIsaFeatures;
 
-/* Returns 1 when name is known and supported by the cpu mask, 0 when it is
- * unknown or needs a feature the mask does not have. */
+/* Returns 1 when name is known, 0 when it is unknown. The cpu mask is the
+ * host CPUID/HWCAP result and is consulted only for -march=native; named
+ * levels describe the requested target and work on any host. */
 static inline int air_isa_features(const char *name, unsigned cpu,
                                    AirIsaFeatures *out) {
   AirIsaFeatures r = {0, 0, cpu};
@@ -22,25 +23,19 @@ static inline int air_isa_features(const char *name, unsigned cpu,
   } else if (!strcmp(name, "x86-64") || !strcmp(name, "baseline")) {
     cpu = 0;
   } else if (!strcmp(name, "x86-64-v2")) {
-    if (!(cpu & AIR_CPU_SSE4_1)) return 0;
-    /* A named level promises exactly its own features, never more from the
-       host mask (e.g. AVX2 on a v2 request). */
-    cpu &= AIR_CPU_SSE2 | AIR_CPU_SSE4_1 | AIR_CPU_SSE4_2 | AIR_CPU_POPCNT;
+    /* A named level is a target contract, not a host probe: it promises
+       exactly its own architectural features and must compile on any host.
+       Only -march=native consumes the CPUID mask above. */
+    cpu = AIR_CPU_SSE2 | AIR_CPU_SSE4_1 | AIR_CPU_SSE4_2 | AIR_CPU_POPCNT;
   } else if (!strcmp(name, "x86-64-v3") || !strcmp(name, "haswell")) {
-    if ((cpu & (AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_BMI1 | AIR_CPU_BMI2)) !=
-        (AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_BMI1 | AIR_CPU_BMI2)) return 0;
-    cpu &= AIR_CPU_SSE2 | AIR_CPU_SSE4_1 | AIR_CPU_SSE4_2 | AIR_CPU_POPCNT |
-           AIR_CPU_AVX | AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_BMI1 |
-           AIR_CPU_BMI2 | AIR_CPU_PCLMUL;
+    cpu = AIR_CPU_SSE2 | AIR_CPU_SSE4_1 | AIR_CPU_SSE4_2 | AIR_CPU_POPCNT |
+          AIR_CPU_AVX | AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_BMI1 |
+          AIR_CPU_BMI2 | AIR_CPU_PCLMUL;
   } else if (!strcmp(name, "x86-64-v4") || !strcmp(name, "skylake-avx512")) {
-    if ((cpu & (AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_BMI1 | AIR_CPU_BMI2 |
-                AIR_CPU_AVX512F)) !=
-        (AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_BMI1 | AIR_CPU_BMI2 |
-         AIR_CPU_AVX512F)) return 0;
-    cpu &= AIR_CPU_SSE2 | AIR_CPU_SSE4_1 | AIR_CPU_SSE4_2 | AIR_CPU_POPCNT |
-           AIR_CPU_AVX | AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_BMI1 |
-           AIR_CPU_BMI2 | AIR_CPU_PCLMUL | AIR_CPU_AVX512F |
-           AIR_CPU_AVX512BW | AIR_CPU_AVX512VL;
+    cpu = AIR_CPU_SSE2 | AIR_CPU_SSE4_1 | AIR_CPU_SSE4_2 | AIR_CPU_POPCNT |
+          AIR_CPU_AVX | AIR_CPU_AVX2 | AIR_CPU_FMA3 | AIR_CPU_BMI1 |
+          AIR_CPU_BMI2 | AIR_CPU_PCLMUL | AIR_CPU_AVX512F |
+          AIR_CPU_AVX512BW | AIR_CPU_AVX512VL;
   } else {
     return 0;
   }

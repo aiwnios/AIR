@@ -21,7 +21,7 @@ typedef struct {
   size_t fragment;
   int64_t bias;
   bool set_directive;
-  enum {AP_OTHER,AP_NUMBER,AP_NAMED,AP_ASSIGN,AP_BAD_ASSIGN} kind;
+  enum {AP_OTHER,AP_NUMBER,AP_NAMED,AP_ASSIGN,AP_BAD_ASSIGN,AP_ABSOLUTE} kind;
   const char *anchor;
 } PlacementLine;
 
@@ -127,10 +127,19 @@ static void place_collect_line(PlacementLine *line){
   }
   q=place_space(q,end);
   if(q==end||*q!=(set?',':'='))return;
-  line->kind=AP_BAD_ASSIGN;line->set_directive=set;
+  line->set_directive=set;
   line->label=p;line->label_len=(size_t)(last-p);
   const char *rhs=place_space(q+1,end);q=rhs;
-  if(q==end||(!isalpha((unsigned char)*q)&&*q!='_'&&*q!='.'))return;
+  if(q==end)return;
+  if(isdigit((unsigned char)*q)||*q=='-'||*q=='+'){
+    /* Absolute assembler assignment (foo = 123): a plain symbol value, not
+       a function-local location snapshot. Leave the statement untouched. */
+    int64_t absolute;
+    if(place_offset(q,end,&absolute))line->kind=AP_ABSOLUTE;
+    return;
+  }
+  line->kind=AP_BAD_ASSIGN;
+  if(!isalpha((unsigned char)*q)&&*q!='_'&&*q!='.')return;
   while(q<end&&place_ident((unsigned char)*q))q++;
   if(rhs==q||!place_offset(q,end,&line->bias))return;
   line->kind=AP_ASSIGN;

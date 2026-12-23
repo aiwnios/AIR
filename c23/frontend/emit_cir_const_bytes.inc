@@ -60,8 +60,10 @@ static bool cbyte_image(CByteObject *o,const Type *t,Expr *e,unsigned pos,CirByt
     if(e&&e->kind!=X_INIT_LIST)return false;
     Expr *x=e?e->a:NULL;
     for(unsigned j=0;j<t->count;j++){
-      if(!cbyte_image(o,t->base,x,pos+j*t->base->size,order))return false;
-      if(x)x=x->next;
+      while(x&&x->index<j)x=x->next;
+      Expr *at=x&&x->index==j?x:NULL;
+      if(!cbyte_image(o,t->base,at,pos+j*t->base->size,order))return false;
+      if(at)x=x->next;
     }
     return !x;
   }
@@ -73,9 +75,12 @@ static bool cbyte_image(CByteObject *o,const Type *t,Expr *e,unsigned pos,CirByt
       if(e&&e->field)while(f&&f!=e->field)f=f->next;
       return f&&(!x||!x->next)&&cbyte_image(o,f->type,x,pos+f->offset,order);
     }
-    for(;f;f=f->next){
-      if(!cbyte_image(o,f->type,x,pos+f->offset,order))return false;
-      if(x)x=x->next;
+    unsigned ordinal=0;
+    for(;f;f=f->next,ordinal++){
+      while(x&&x->index<ordinal)x=x->next;
+      Expr *at=x&&x->index==ordinal?x:NULL;
+      if(!cbyte_image(o,f->type,at,pos+f->offset,order))return false;
+      if(at)x=x->next;
     }
     return !x;
   }

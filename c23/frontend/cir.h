@@ -232,6 +232,8 @@ typedef struct {
   bool prune_orphan_statics;
   bool fp_contract, fp_contract_risc; /* native source AOT only */
   bool fp_contract_private_array; /* bounded native x64 scalar contraction */
+  bool freestanding_memory; /* explicit out-of-line memory ABI; native ELF only */
+  bool fixed_memory_builtins; /* native x86-64 opt-in; compiler option, not serialized */
   bool optimize_switches;
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
@@ -264,6 +266,11 @@ typedef struct {
   bool async_unwind, sibling_calls, forward_local_stores, prefer_c_fallthrough;
   bool function_sections, data_sections;
   bool shared_ssa, leaf_ssa, shared_licm, scalar_mem2reg, scoped_mem2reg;
+  bool block_provenance; /* Keep same-block private scalar definitions in SSA. */
+  bool var_home_reuse; /* Experimental whole-CFG callee-save home sharing. */
+  bool graph_labels; /* Admit verified block-leading label dispatch to graph allocation. */
+  bool call_affinity; /* Experimental outgoing SysV GPR hints; off by default. */
+  bool inner_mem2reg; /* Private initialized scalar homes defined after entry. */
   bool graph_regalloc; /* Selected native x64 allocation policy (default at -O3 only). */
   bool loop_idioms; /* Opt-in AIR counted-loop recognition (cfg_loop_idiom.h). */
   bool loop_vectorize; /* Opt-in AIR counted-loop vectorization (block_vectorize_counted.h). */
@@ -275,7 +282,9 @@ typedef struct {
   bool slp; /* select guarded SLP when the AIRcc SLP pass is linked */
   bool heavy; /* AOT heavy mode: aggressive unroll caps and Tier-3 bucket */
   const struct AirSlpCertificate *slp_certificate; /* typed-CIR provenance; NULL = no-op */
-  bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, indirect_mem2reg, opt_stats;
+  bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, indirect_mem2reg, opt_stats;
+  bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */
+  
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */
@@ -295,6 +304,7 @@ void cir_add_link(CirModule *m, CirLink link);
 void cir_add_visibility(CirModule *m, CirVisibility visibility, SrcLoc loc);
 const CirVisibility *cir_symbol_visibility(const CirModule *m, const char *name);
 void cir_verify(const CirModule *m);
+void cir_verify_function(const CirFn *f);
 void cir_optimize_terminal_returns(CirModule *m);
 void cir_dump(FILE *out, const CirModule *m);
 /* Distinct production passes. */
@@ -303,7 +313,7 @@ unsigned cir_lto_signature(const Type *ft);
 int cir_lto_export(FILE *out,const CirModule *m);
 int cir_thin_export(FILE *out,const CirModule *m);
 void cir_lto_import(CirModule *m,const char *own,const Strs *peers);
-bool cir_lower_x87(CirModule *m); /* true if any CIR was rewritten */
+bool cir_lower_x87(CirModule *m, bool *touched); /* true if any CIR was rewritten; touched[k] marks rewritten functions */
 void cir_emit_data(FILE *out, const CirModule *m, CirCodeModel model, bool data_sections,
                    unsigned min_align);
 void cir_emit_links(FILE *out, const CirModule *m);

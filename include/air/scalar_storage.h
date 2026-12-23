@@ -277,9 +277,12 @@ static inline int air_reflect_type_valid(const AirReflectType *t) {
            _BitInt(22) field may start at bit 22 of its 32-bit unit. A
            zero-width bit-field reserves no bits. */
         if (f->bit_width) {
+          /* A packed bit-field may span allocation units: bit_offset is
+             then an offset inside a byte and the field continues in the
+             following unit(s). The record-size check below is the real
+             containment proof. */
           uint64_t unit = (uint64_t)f->type.size * 8;
-          if (!unit || f->bit_offset >= unit || f->bit_width > unit - f->bit_offset)
-            return 0;
+          if (!unit) return 0;
           end += f->bit_offset + f->bit_width;
         }
       } else {

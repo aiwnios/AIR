@@ -15,6 +15,33 @@ import sys
 import tempfile
 
 CASES = {
+"dispatch": r"""
+#include <stdio.h>
+__attribute__((noinline)) unsigned mix(unsigned x) { return x * 33u + 17u; }
+__attribute__((noinline)) unsigned dispatch(const unsigned *ops, unsigned n,
+                                            unsigned seed, double bias) {
+  static void *const target[] = { &&add, &&mul, &&call };
+  unsigned x = seed;
+  double y = bias;
+  while (n) {
+    goto *target[*ops++ % 3];
+    add:  x += (unsigned)y; y += 0.25; goto next;
+    mul:  x = x * 7u + seed; y += 0.5; goto next;
+    call: x = mix(x) ^ (unsigned)y; y += 0.75;
+    next: --n;
+  }
+  return x + (unsigned)y;
+}
+int main(void) {
+  unsigned ops[23], h = 0;
+  for (unsigned j = 0; j < 257; j++) {
+    for (unsigned i = 0; i < 23; i++) ops[i] = mix(i + j) ^ (i * j);
+    h = mix(h) + dispatch(ops, j % 24, j, j * 0.25);
+  }
+  printf("%u\n", h);
+  return 0;
+}
+""",
 "loops": r"""
 #include <stdio.h>
 int main(void) {
@@ -173,6 +200,18 @@ def main():
         if asm.returncode != 0 or "graph-regalloc" not in asm.stdout or \
                 "colored" not in asm.stdout or not re.search(r"home-defs=[1-9]\d*", asm.stdout):
             print("graph allocator did not commit a VSET-home definition on pressure.c:\n" + asm.stdout + asm.stderr)
+            return 1
+        # -O3 selects graph globally, but its label-domain extension remains
+        # independent from named homes, and -O3 defaults match the old emitter.
+        for opts in ([],["--no-air-graph-labels"],["--air-var-home-reuse"],
+                     ["--air-graph-labels","--no-air-graph-labels"]):
+            probe=run([aircc,"-O3",*opts,"-fverbose-asm","-S","dispatch.c","-o","-"],cwd=root)
+            if probe.returncode or "AIR graph-regalloc dispatch: declined" not in probe.stdout:
+                print("unexpected default or home-only dispatch graph state",opts,probe.stderr)
+                return 1
+        dispatch = run([aircc, "-O3", "--air-graph-labels", "-fverbose-asm", "-S", "dispatch.c", "-o", "-"], cwd=root)
+        if dispatch.returncode or not re.search(r"AIR graph-regalloc dispatch: colored", dispatch.stdout):
+            print("computed goto did not use graph allocation: " + dispatch.stderr)
             return 1
         # Check the emitted allocation decision, not just driver argv. With
         # no variables, shared SSA may not attach its own stats object.

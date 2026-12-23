@@ -154,6 +154,9 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
     }
     if (threaded && !air_valid(f)) ok = 0;
   }
+  /* Slot-branch rewriting above can leave whole blocks unreachable after the
+   * shared optimizer's own cleanup already ran; drop them before scheduling. */
+  if (ok) (void)air_remove_unreachable_blocks(f, &a);
   ok = ok && air_schedule(f, &a, sched_target, sched_mode, NULL);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);

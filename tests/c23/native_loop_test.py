@@ -155,7 +155,10 @@ int main(void) {
         root = Path(work)
         (root / "loop.c").write_text(source)
         env = dict(os.environ, AIRCC_CLANG="/no/external/clang")
-        asm = sp.run([cc, "-S", "-O2", "-std=c23", "-ffreestanding", "loop.c", "-o", "loop.s"],
+        # The unrelated unreachable-block cleanup changes both sides of the
+        # hot/cold size comparison, so disable it for this loop-test gate.
+        asm = sp.run([cc, "-S", "-O2", "-std=c23", "-ffreestanding",
+                      "--no-air-cfg-cleanup", "loop.c", "-o", "loop.s"],
                      cwd=root, check=True, capture_output=True, text=True, env=env).stdout
         sizes = parse_sizes((root / "loop.s").read_text())
         assert {"hot", "cold", "no_fold", "hot_mem", "cold_mem"} <= sizes.keys(), sizes

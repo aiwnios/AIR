@@ -1503,6 +1503,9 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   /* Diagnostic exits can run before relayout is attempted. */
   AirBlock *original_blocks=NULL;
   unsigned *wasm_fall=NULL;
+  /* Owned by this function once allocated; the fail path releases it. It is
+     declared here so every goto fail sees a valid pointer. */
+  unsigned *ssa_loc=NULL;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI && !scratch_count) scratch_count=1;
@@ -1860,7 +1863,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
    * locals for inlineable constants, promoted frame addresses, and sunk ops.
    * Extend operand liveness to sunk emission points (LOAD/STORE memarg folding
    * and JNZ cmp/mask branches) so intervening values cannot clobber them. */
-  unsigned *ssa_loc=f->nv ? malloc(f->nv*sizeof *ssa_loc) : NULL;
+  ssa_loc=f->nv ? malloc(f->nv*sizeof *ssa_loc) : NULL;
   if (f->nv && !ssa_loc) { why="cannot allocate wasm local map"; goto fail; }
   unsigned max_i64=0, max_f32=0, max_f64=0;
   unsigned *end_i64=NULL, *end_f32=NULL, *end_f64=NULL, *loc_last=NULL;
@@ -1870,7 +1873,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     end_f64=malloc(f->nv*sizeof *end_f64);
     loc_last=malloc(f->nv*sizeof *loc_last);
     if (!end_i64 || !end_f32 || !end_f64 || !loc_last) {
-      free(end_i64); free(end_f32); free(end_f64); free(loc_last); free(ssa_loc);
+      free(end_i64); free(end_f32); free(end_f64); free(loc_last);
       why="cannot allocate wasm local liveness"; goto fail;
     }
     memcpy(loc_last, alloc.last, f->nv*sizeof *loc_last);
@@ -2017,7 +2020,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       unsigned target=is_try?f->nb+emitted_tries:UINT_MAX;
       if (!emit_value(&w,f,b->start,i,ssa_loc,frame_base,fslots,nfslots,frame_fp,
                       pt,memory64,aux,scratch,top,cell,&calls,bundle,target,&pending)) {
-        line=(unsigned)f->v[i].line; free(ssa_loc); goto fail;
+        line=(unsigned)f->v[i].line; goto fail;
       }
       if (is_try) {
         put(&w,0x0b); /* expose the resume point after setjmp */
@@ -2042,7 +2045,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       wasm_emit_switch(&w, f, regions, b, k+emitted_tries, cases, ssa_loc[b->result], dispatch, pc);
       break;
     case AIR_JNZ:
-      if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; free(ssa_loc); goto fail; }
+      if (wt(f->v[b->result].type)!=W_I64) { line=(unsigned)b->line; goto fail; }
       if (!dispatch || (!has_try && b->target>k)) {
         unsigned fall = wasm_fall ? wasm_fall[k] : k+1;
         if (b->target!=fall) {
@@ -2078,7 +2081,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       }
       iconst(&w,0x41,b->exit==AIR_NEXT ? k+1 : b->target);
       local(&w,0x21,pc); local(&w,0x0c,cases-k-emitted_tries); break;
-    default: why="unsupported wasm branch"; line=(unsigned)b->line; free(ssa_loc); goto fail;
+    default: why="unsupported wasm branch"; line=(unsigned)b->line; goto fail;
     }
     if (regions && regions[k].closes) {
       for (unsigned j=0;j<regions[k].closes;j++) put(&w,0x0b); /* loop end */
@@ -2116,7 +2119,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     if (aux) aux_start(&w);
     size_finish(&w,mark);
   }
-  if (w.failed) { why="wasm module exceeds output capacity"; free(ssa_loc); goto fail; }
+  if (w.failed) { why="wasm module exceeds output capacity"; goto fail; }
   free(ssa_loc); free(pt); free(try_depth); free(regions); air_release_allocation(&alloc);
   free(call_type); free(call_nparams);
   for (unsigned t=0;t<ncall_types;t++) free(call_types[t].params);
@@ -2127,6 +2130,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   if (relocs) *relocs=pending;
   return 1;
 fail:
+  free(ssa_loc);
   free(w.p); free(pt); free(try_depth); free(regions); free(pending.items); air_release_allocation(&alloc);
   free(call_type); free(call_nparams);
   for (unsigned t=0;t<ncall_types;t++) free(call_types[t].params);

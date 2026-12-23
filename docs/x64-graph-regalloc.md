@@ -11,6 +11,30 @@ functions fall back. Inspect `-S -fverbose-asm` for the per-function decision
 and counters: `merges`, `home-defs`, `call-splits`, `max-degree`. A successful
 compile alone does not establish that a particular function used coloring.
 
+## Experimental admission of native computed goto
+
+The ordinary allocator can handle GNU computed-goto dispatch without a
+separate regional allocator if every assembler fragment is a compiler-owned
+zero-byte ELF label at the **first** IR position of a block. This path
+requires the independent opt-in `--air-graph-labels` switch; without it
+computed goto still falls back at `-O3`. The descriptor
+must identify its own relocation and have no declared effects or clobbers.
+The candidate reruns AIR validation on this special path: regular values,
+call operands and the terminator can only read definitions from their own
+block. A computed edge therefore carries no allocator-owned temporary.
+Named AirVars keep their existing homes; incoming register arguments that
+are read are snapshotted at entry on functions containing JMPI. No generic
+raw-asm, interior-label, pin, setjmp, SIMD-argument or JIT support is implied.
+
+Against stock 0e52005, Lua 5.4.7 (1ab3208a), default computed-goto
+`luaV_execute` is colored (2,386 merges, 227 home definitions, nine call
+splits) and shrinks from 38,949 to 36,495 bytes. Six balanced CPU-12 Lua
+sort comparisons at ten iterations had 1.70% **longer** process CPU time;
+six additional counter rounds retired 4.20% fewer user instructions.
+Do not infer that smaller code runs faster or use this as a justification
+to enable the path by default. These figures describe this candidate,
+not the unpatched experimental branch.
+
 ## What changes relative to 515722d
 
 * Retain the **complete** interference neighborhood of each original interval.

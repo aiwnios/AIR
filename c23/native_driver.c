@@ -65,7 +65,7 @@ typedef struct {
     Args frontend, assembler_flags, dep_targets;
     Input *inputs;
     size_t count, capacity;
-    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *llvm_clang, *llvm_opt;
+    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *memory_archive, *llvm_clang, *llvm_opt;
     const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi, *tls_model;
     const char *target_triple, *sysroot, *airbc_entry;
 #if defined(AIR_ENABLE_REFLECTION) && !defined(AIR_C23_WASI_HOST)
@@ -79,9 +79,10 @@ typedef struct {
     bool scalar_mem2reg, emit_llvm, integrated_as, explicit_integrated_as;
     int unroll_loops, slp; /* -1 unset, 0 off, 1 on */
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
-    bool freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
+    bool memory_profile, freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
-    bool air_cmov, air_local_slots, air_shared_epilogue, opt_stats;
+    bool air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, opt_stats;
+    int air_cfg_cleanup;
     int indirect_mem2reg;
     int air_remat, air_cfg_thread;
 } Options;
@@ -292,15 +293,23 @@ static const char *const frontend_flags[]={
     "--air-loop-idioms","--no-air-loop-idioms",
     "--air-loop-vectorize","--no-air-loop-vectorize",
     "--air-frame-slp","--no-air-frame-slp",
+    "--air-c-inner-mem2reg","--no-air-c-inner-mem2reg",
+    "--air-graph-labels","--no-air-graph-labels",
+    "--air-fixed-memory-builtins","--no-air-fixed-memory-builtins",
+    "--air-freestanding-memory","--no-air-freestanding-memory",
     "--air-graph-regalloc","--no-air-graph-regalloc",
+    "--air-cfg-cleanup","--no-air-cfg-cleanup",
+    "--air-call-affinity","--no-air-call-affinity",
+    "--air-c-block-provenance","--no-air-c-block-provenance",
+    "--air-var-home-reuse","--no-air-var-home-reuse",
     "--air-vector-ssa","--no-air-vector-ssa",
     "-funsigned-bitfields","-fsigned-bitfields","-fno-unsigned-bitfields","-fno-signed-bitfields",
     "-fPIC","-fpic","-fPIE","-fpie","-fno-PIC","-fno-pic","-fno-PIE","-fno-pie",
-    "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-mno-sse2",
+    "-mcmodel=small","-mcmodel=kernel","-mgeneral-regs-only","-mno-sse","-msse","-mno-sse2","-msse2",
     "-mbmi","-mno-bmi","-mbmi2","-mno-bmi2","-mfma","-mno-fma",
     "-mlong-double-64","-mlong-double-80",
-    "-mno-red-zone","-mskip-rax-setup","-mno-skip-rax-setup","-mpreferred-stack-boundary=3","-mno-80387","-mno-fp-ret-in-387","-mno-mmx","-mno-avx","-mno-avx2",
-    "-mno-3dnow","-mtune=generic","-fasynchronous-unwind-tables","-fno-asynchronous-unwind-tables","-fno-unwind-tables",
+    "-mno-red-zone","-mred-zone","-mskip-rax-setup","-mno-skip-rax-setup","-mpreferred-stack-boundary=3","-mno-80387","-m80387","-mno-fp-ret-in-387","-mfp-ret-in-387","-mno-mmx","-mmmx","-mno-avx","-mavx","-mno-avx2","-mavx2",
+    "-mno-3dnow","-m3dnow","-mtune=generic","-fasynchronous-unwind-tables","-fno-asynchronous-unwind-tables","-fno-unwind-tables",
     "-fno-delete-null-pointer-checks","-fno-strict-overflow","-fwrapv","-fno-wrapv","-fstrict-flex-arrays=3","-fno-stack-clash-protection","-fno-allow-store-data-races","-ftrivial-auto-var-init=zero","-ftrivial-auto-var-init=uninitialized","-fno-stack-check","-fconserve-stack","-fpeel-loops","-fno-peel-loops","-ftracer","-fno-tracer",
     "-falign-jumps=1","-fno-align-jumps","-falign-loops=1","-fno-align-loops",
     "-falign-labels=1","-fno-align-labels",
@@ -315,7 +324,7 @@ static const char *const frontend_flags[]={
     "-Wunused-variable","-Wno-unused-variable","-Wunused-parameter","-Wno-unused-parameter",
     "-Wfree-labels","-Werror=free-labels",
     "-Wvarargs","-Wattributes","-Wunused-label","-Wno-unused-label","-Wall","-Wextra","-W","-fno-strict-aliasing",
-    "-fno-builtin","-fno-builtin-alloca","-fno-stack-protector","-fcf-protection=none",
+    "-fbuiltin","-fno-builtin","-fno-builtin-alloca","-fno-stack-protector","-fcf-protection=none",
     "-ffunction-sections","-fno-function-sections","-fdata-sections","-fno-data-sections",NULL};
 static const char *const frontend_params[]={
     "-isystem","-iquote","-include","-I","-D","-U","--embed-dir","--embed-directory",NULL};
@@ -403,6 +412,9 @@ static void parse(Options *o, const Args *a) {
         else if (eq(s,"--air-cmov")) o->air_cmov=true;
         else if (eq(s,"--air-local-slots")) o->air_local_slots=true;
         else if (eq(s,"--air-shared-epilogue")) o->air_shared_epilogue=true;
+        else if (eq(s,"--air-cfg-cleanup") || eq(s,"--no-air-cfg-cleanup"))
+            o->air_cfg_cleanup=eq(s,"--air-cfg-cleanup")?1:-1;
+        else if (eq(s,"--air-icache-layout")) o->air_icache_layout=true;
         else if (eq(s,"--air-indirect-mem2reg") || eq(s,"--no-air-indirect-mem2reg"))
             o->indirect_mem2reg=eq(s,"--air-indirect-mem2reg")?1:-1;
         else if (eq(s,"--air-opt-stats")) o->opt_stats=true;
@@ -473,6 +485,8 @@ static void parse(Options *o, const Args *a) {
                  prefix(s,"-fmin-function-alignment=") || prefix(s,"-Wframe-larger-than=")) {
             if (eq(s,"-ffreestanding")) o->freestanding=true;
             else if (eq(s,"-fhosted")) o->freestanding=false;
+            else if (eq(s,"--air-freestanding-memory")) o->memory_profile=true;
+            else if (eq(s,"--no-air-freestanding-memory")) o->memory_profile=false;
             else if (eq(s,"-nostdinc")) o->nostdinc=true;
             push(&o->frontend,s);
         }
@@ -543,7 +557,7 @@ static void parse(Options *o, const Args *a) {
             exceptions=eq(s,"-fexceptions");
         else if (eq(s,"-m16") || eq(s,"-m64")) o->mode16=eq(s,"-m16");
         else if (eq(s,"-march=i386")) o->march_i386=true;
-        else if (prefix(s,"-march=")) push(&o->frontend,s);
+        else if (prefix(s,"-march=")) { o->march_i386=false; push(&o->frontend,s); }
         else if (eq(s,"-mregparm=3")) o->regparm3=true;
         else if (eq(s,"-mpreferred-stack-boundary=2")) o->stack_boundary2=true;
         /* Native code has neither automatic .ident nor function entry/exit
@@ -604,6 +618,25 @@ static void parse(Options *o, const Args *a) {
     } else if (o->x64_abi && o->abi_profile.arch != target_to_abi_arch(o->target)) {
         error("unsupported -mabi= option for this target",o->x64_abi);
     }
+    if(o->memory_profile){
+#ifdef AIR_C23_WASI_HOST
+        error("--air-freestanding-memory is not packaged with WASI-hosted aircc",NULL);
+#endif
+        bool no_sse=false,no_sse2=false,kernel=false;
+        for(size_t j=0;j<o->frontend.n;j++){
+            const char *v=o->frontend.v[j];
+            if(eq(v,"-mno-sse")||eq(v,"-mgeneral-regs-only"))no_sse=true;
+            if(eq(v,"-msse"))no_sse=false;
+            if(eq(v,"-mno-sse2")||eq(v,"-mgeneral-regs-only"))no_sse2=true;
+            if(eq(v,"-msse2")){no_sse=false;no_sse2=false;}
+            if(eq(v,"-mcmodel=kernel"))kernel=true;
+            else if(eq(v,"-mcmodel=small"))kernel=false;
+        }
+        if(!o->freestanding||o->target!=TARGET_X86_64||o->mode16||
+           (o->x64_abi&&!eq(o->x64_abi,"-mabi=sysv"))||o->holyc||o->jit||
+           o->emit_llvm||o->lto!=LTO_OFF||kernel||no_sse||no_sse2)
+            error("--air-freestanding-memory requires -ffreestanding native Linux x86-64 SysV userspace with SSE2",NULL);
+    }
     if(o->mode16 && o->x64_abi) error("-mabi= requires the x86-64 C target",NULL);
     if (o->mode16) {
         for (size_t j=0;j<o->count;++j) {
@@ -627,7 +660,8 @@ static void parse(Options *o, const Args *a) {
             o->target == TARGET_WASM64 ? "wasm64" : "AArch64";
         /* Cross targets fail closed on unsupported modes and never inherit
            host x86-64 headers, assembler, linker, or runtime archives. */
-        if (o->lto!=LTO_OFF) error("LTO is not supported for this target",tname);
+        if (o->lto!=LTO_OFF && o->stage<=ASSEMBLY)
+            error("LTO is not supported for this target",tname);
         if (o->emit_llvm) error("-emit-llvm is not supported for this target",tname);
         if (o->integrated_as) {
             if (o->explicit_integrated_as)
@@ -684,6 +718,9 @@ static void parse(Options *o, const Args *a) {
     if(o->air_cmov) push(&o->frontend,"--air-cmov");
     if(o->air_local_slots) push(&o->frontend,"--air-local-slots");
     if(o->air_shared_epilogue) push(&o->frontend,"--air-shared-epilogue");
+    if(o->air_cfg_cleanup>0) push(&o->frontend,"--air-cfg-cleanup");
+    else if(o->air_cfg_cleanup<0) push(&o->frontend,"--no-air-cfg-cleanup");
+    if(o->air_icache_layout) push(&o->frontend,"--air-icache-layout");
     if(o->indirect_mem2reg)
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
     if(o->opt_stats) push(&o->frontend,"--air-opt-stats");
@@ -1131,7 +1168,8 @@ static void compile(const Options *o) {
 #endif
     if (o->emit_llvm) check_llvm(o);
     else {
-        if (o->lto) error("native AIR LTO is not supported; use -emit-llvm -c for hosted x86-64 LLVM LTO bitcode",NULL);
+        if (o->lto && o->stage <= ASSEMBLY)
+            error("native AIR LTO is not supported; use -emit-llvm -c for hosted x86-64 LLVM LTO bitcode",NULL);
         if (o->integrated_as && o->mode16)
             error("integrated assembly only supports x86-64 ELF", "-m16");
         if (o->integrated_as && o->assembler_flags.n)
@@ -1362,6 +1400,14 @@ static void compile(const Options *o) {
     }
     if (linking) {
         if (link.n==1) error("no link inputs",NULL);
+        /* Explicit selection is independent of -nostdlib: use only the
+           requested archive; do not re-enable CRT, hosted libc or libm. */
+        if(o->memory_profile){
+            if(!o->memory_archive)error("cannot locate the requested libaircc-memory.a next to aircc or in its libexec directory",NULL);
+            push(&link,"-Wl,--push-state,--no-whole-archive");
+            push(&link,o->memory_archive);
+            push(&link,"-Wl,--pop-state");
+        }
         if (o->runtime && use_runtime) {
             push(&link,o->dry?o->runtime:prebuilt(o,o->runtime,NULL));
             push(&link,"-lm");
@@ -1427,6 +1473,11 @@ static void help(void) {
          "  -MD, -MMD, -MF, -MT, -MQ, -MP\n"
          "  -fuse-ld=bfd|gold|lld|mold, -L, -l, -Wl,..., -Xlinker, -shared, -static, -pthread\n"
          "  --air-fe=PATH, --air-as=PATH, --air-linker=PATH, --air-runtime=PATH\n"
+         "  --[no-]air-var-home-reuse                Reuse disjoint integer variable homes (opt-in)\n"
+         "  --[no-]air-call-affinity                 Prefer outgoing SysV integer argument registers (opt-in)\n"
+         "  --[no-]air-graph-labels                  Admit verified computed-goto labels when graph allocation is on (opt-in)\n"
+         "  --air-freestanding-memory               Use bundled memory/string ABI (-ffreestanding, x64 SysV user mode)\n"
+         "  --[no-]air-fixed-memory-builtins        Native x86-64 fixed-size explicit memory builtins (off by default)\n"
          "  --[no-]air-graph-regalloc                Native x86-64 graph allocator (default at -O3 only)\n"
          "  --air-schedule=fast|full|egraph   E-graph at -O2/-O3; full skips e-graph rewrites\n"
          "  --air-tier3, -O3-aggressive      AOT heavy mode: Tier-3 unroll/SLP caps\n"
@@ -1470,6 +1521,9 @@ static void default_tools(Options *o) {
     o->linker=env_or("AIRCC_LINKER","gcc");
     o->explicit_linker=env_or("AIRCC_LINKER",NULL)!=NULL;
     o->runtime=env_or("AIRCC_RUNTIME",NULL);
+    const char *mem_archive=joinpath(dir,"libaircc-memory.a");
+    if(access(mem_archive,R_OK))mem_archive=joinpath(installed,"libaircc-memory.a");
+    if(!access(mem_archive,R_OK))o->memory_archive=mem_archive;
     const char *posit_archive=joinpath(dir,C23_POSIT_RT_ARCHIVE);
     if(access(posit_archive,R_OK))posit_archive=joinpath(installed,C23_POSIT_RT_ARCHIVE);
     if(!access(posit_archive,R_OK))o->posit_runtime=posit_archive;

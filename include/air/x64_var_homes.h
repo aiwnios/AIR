@@ -1,0 +1,161 @@
+/* Integer AirVar liveness across actual AIR edges. This allocator shares
+ * only GPRs ALREADY reserved for named variables, not the SSA temp palette.
+ * Caller-saved regs and machine frame objects do not enter the graph. */
+#pragma once
+
+typedef struct { unsigned id; uint64_t score; } X64VHOrder;
+static int x64vh_cmp(const void *pa, const void *pb) {
+  const X64VHOrder *a = pa, *b = pb;
+  if (a->score != b->score) return a->score > b->score ? -1 : 1;
+  return a->id < b->id ? -1 : a->id != b->id;
+}
+
+static void x64vh_join(uint64_t *dst, const uint64_t *src, unsigned w) {
+  for (unsigned j = 0; j < w; ++j) dst[j] |= src[j];
+}
+
+/* JMPI uses one shared join of all legal target live-ins. With no
+ * producer-supplied closed-label fact, this is every block, not just edges
+ * we happened to observe or labels present in a sample. */
+static void x64vh_out(const AirFunction *f, unsigned k, const uint64_t *in,
+                      const uint64_t *indirect, unsigned w, uint64_t *out) {
+  const AirBlock *b = &f->block[k];
+  memset(out, 0, w * sizeof *out);
+  switch (b->exit) {
+  case AIR_RET: case AIR_TRAP: break;
+  case AIR_NEXT: memcpy(out,in+(size_t)(k+1)*w,w*sizeof *out); break;
+  case AIR_JNZ: x64vh_join(out,in+(size_t)(k+1)*w,w); /* fall through */
+  case AIR_JMP: x64vh_join(out,in+(size_t)b->target*w,w); break;
+  case AIR_JMPI: memcpy(out,indirect,w*sizeof *out); break;
+  case AIR_SWITCH: {
+    const AirSwitch *sw = &f->switches[b->target];
+    x64vh_join(out,in+(size_t)sw->default_block*w,w);
+    for (unsigned j = 0; j < sw->count; j++)
+      x64vh_join(out,in+(size_t)f->switch_cases[sw->start+j].block*w,w);
+    break;
+  }
+  default: break; /* air_valid below rejects unknown exit kinds. */
+  }
+}
+
+static void x64vh_reuse(const AirFunction *f, AirAllocation *a, const X64Layout *l) {
+  enum { MAX_VARS=2048, MAX_BLOCKS=8192, MAX_SWEEPS=128, MAX_WORD_OPS=32*1024*1024 };
+  unsigned n = f->nvars, nb = f->nb, w = (n+63u)/64u;
+  if (AIR_X64_WIN64 || !f->is_aot || !n || n > MAX_VARS || !nb || nb > MAX_BLOCKS ||
+      f->nv > 262144u || f->nswitch_cases > 65536u || f->npins || f->has_setjmp ||
+      f->x64_gnu_setjmp || f->is_vararg || l->abi.explicit_profile ||
+      l->opaque_asm || !a->saved_gprs || !air_valid(f)) return;
+  unsigned ind = 0;
+  for (unsigned k=0;k<nb;k++) ind += f->block[k].exit==AIR_JMPI;
+  if (f->nasms && (!ind || !x64g_label_shape(f,l,0))) return;
+  unsigned pal = 0;
+  for (unsigned v=0;v<n;v++)
+    if (!air_is_xmm_type(f->vars[v].type) && (unsigned)a->var_reg[v]<16)
+      pal |= 1u << (unsigned)a->var_reg[v];
+  pal &= a->saved_gprs;
+  if (!pal) return;
+
+  size_t nw = (size_t)nb*w;
+  uint64_t *sets=calloc(3*nw,sizeof *sets), *adj=calloc((size_t)n*w,sizeof *adj);
+  uint8_t *targets=calloc(nb,1), *read=calloc(n,1);
+  X64VHOrder *ord=calloc(n,sizeof *ord);
+  if (!sets||!adj||!targets||!read||!ord) goto done;
+  uint64_t *use=sets, *def=sets+nw, *in=sets+2*nw;
+  uint64_t out[(MAX_VARS+63)/64], jump[(MAX_VARS+63)/64]={0};
+  uint64_t occ[16][(MAX_VARS+63)/64]={{0}};
+  unsigned nt=0, certified=!!f->nasms;
+  for (unsigned v=0;v<n;v++) {
+    ord[v].id=v;
+    if ((unsigned)a->var_reg[v]<16 && !air_is_xmm_type(f->vars[v].type))
+      occ[a->var_reg[v]][v/64] |= UINT64_C(1)<<(v%64);
+  }
+  for (unsigned k=0;k<nb;k++) {
+    size_t off=(size_t)k*w;
+    const AirBlock *b=&f->block[k];
+
+    for (unsigned i=b->start;i<b->end;i++) {
+      const AirValue *v=&f->v[i];
+      if (v->op==AIR_RAW_ASM) {
+        targets[k]=1;
+        if(v->imm!=AIR_X64_CLOSED_LABEL_MARK && v->imm!=AIR_X64_CLOSED_GRAPH_LABEL_MARK)certified=0;
+      }
+      if (v->op==AIR_LADDR) targets[v->aux]=1;
+      if (!a->last[i] || (v->op!=AIR_VGET && v->op!=AIR_VSET) ||
+          air_is_xmm_type(f->vars[v->imm].type)) continue;
+      unsigned x=(unsigned)v->imm,j=x/64;
+      uint64_t bit=UINT64_C(1)<<(x%64);
+      ord[x].score+=f->block_counts ? f->block_counts[k] : 1u;
+      if (v->op==AIR_VSET) def[off+j]|=bit;
+      else { use[off+j]|=bit&~def[off+j]; read[x]=1; }
+    }
+  }
+  if(ind&&!certified)memset(targets,1,nb);
+  for(unsigned k=0;k<nb;k++)nt+=targets[k];
+  if(ind&&!nt) { memset(targets,1,nb); nt=nb; } /* Missing target provenance. */
+  unsigned sweep=0;
+  size_t sweep_cost=((size_t)3*nb+f->nswitch_cases)*w;
+  for(;;) {
+    if (++sweep>MAX_SWEEPS || sweep*sweep_cost>MAX_WORD_OPS) goto done;
+    int changed=0;
+    if(ind) for(unsigned k=0;k<nb;k++)
+      if(targets[k]) x64vh_join(jump,in+(size_t)k*w,w);
+    for(unsigned k=nb;k--;) {
+      size_t off=(size_t)k*w;
+      x64vh_out(f,k,in,jump,w,out);
+      for(unsigned j=0;j<w;j++) {
+        uint64_t next=use[off+j]|(out[j]&~def[off+j]);
+        if(next!=in[off+j]) { in[off+j]=next; changed=1; }
+      }
+    }
+    if(!changed)break;
+  }
+  /* A definition interferes with everything live after the write, even if
+   * the definition's result is dead. Reads also constrain jointly-live
+   * entry values with no local definition. Capture snapshots taken by VGET
+   * remain governed by the physical next-write checks in the SSA allocator. */
+  for(unsigned k=0;k<nb;k++) {
+    const AirBlock *b=&f->block[k];
+    x64vh_out(f,k,in,jump,w,out);
+    for(unsigned i=b->end;i-- > b->start;) {
+      const AirValue *v=&f->v[i];
+      if(!a->last[i] || (v->op!=AIR_VGET && v->op!=AIR_VSET) ||
+         air_is_xmm_type(f->vars[v->imm].type))continue;
+      unsigned x=(unsigned)v->imm;
+      uint64_t bit=UINT64_C(1)<<(x%64);
+      x64vh_join(adj+(size_t)x*w,out,w);
+      if(v->op==AIR_VSET) out[x/64]&=~bit;
+      else out[x/64]|=bit;
+    }
+  }
+  /* Make the conflict matrix undirected prior to assigning any new home. */
+  for(unsigned v=0;v<n;v++)
+    for(unsigned j=0;j<w;j++)
+      for(uint64_t m=adj[(size_t)v*w+j];m;m&=m-1) {
+        unsigned u=j*64u+(unsigned)__builtin_ctzll(m);
+        adj[(size_t)u*w+v/64] |= UINT64_C(1)<<(v%64);
+      }
+  qsort(ord,n,sizeof *ord,x64vh_cmp);
+  unsigned reused=0;
+  for(unsigned idx=0;idx<n;idx++) {
+    unsigned v=ord[idx].id;
+    if(a->var_reg[v]>=0 || !read[v] || !ord[idx].score)continue;
+    unsigned legal=0;
+    for(unsigned m=pal;m;m&=m-1) {
+      unsigned r=(unsigned)__builtin_ctz(m), j=0;
+      for(;j<w;j++)if(occ[r][j]&adj[(size_t)v*w+j])break;
+      if(j==w)legal |= 1u<<r;
+    }
+    if(!legal)continue;
+    int r=__builtin_ctz(legal);
+    a->var_reg[v]=r;
+    occ[r][v/64] |= UINT64_C(1)<<(v%64);
+    ++reused;
+  }
+  if(f->x64_opt_stats) {
+    f->x64_opt_stats->home_reused+=reused;
+    f->x64_opt_stats->home_indirect_sources+=ind;
+    f->x64_opt_stats->home_indirect_targets+=ind?nt:0;
+  }
+done:
+  free(ord); free(read); free(targets); free(adj); free(sets);
+}

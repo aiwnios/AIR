@@ -220,7 +220,7 @@ static void parse_attributes(Parser *p,Attrs *a,bool gnu_only,bool *nonempty,FeA
         p_expect(p,"(");a->mode=p_next(p);p_expect(p,")");
       } else if(vendor && attr_name(w,"vector_size")) {
         p_expect(p,"(");uint64_t size=constant(p);p_expect(p,")");
-        if(size!=16||!p->options||p->options->no_sse)
+        if(size!=16||!p->options||p->options->no_sse||p->options->no_sse2)
           fe_error(w.loc,"native vector_size requires 16 bytes and SSE on x86-64 SysV");
         a->vector_at=w;
       } else if(!foreign&&(attr_name(w,"reproducible")||attr_name(w,"unsequenced"))) {
@@ -370,7 +370,10 @@ static Type *apply_vector128(Type *t,Tok at) {
     r->base=apply_vector128(t->base,at);
     if(t->kind==TY_ARRAY){
       r->align=r->base->align;
-      if(t->count>UINT_MAX/r->base->size)fe_error(at.loc,"vector array size overflow");
+      /* A nested zero-length array has a zero-size element type; the
+         division below must not use it as a divisor. */
+      if(r->base->size && t->count>UINT_MAX/r->base->size)
+        fe_error(at.loc,"vector array size overflow");
       r->size=(unsigned)(t->count*r->base->size);
     }
     return r;
@@ -795,6 +798,10 @@ static uint64_t constant(Parser *p) {
   return p_const(p,e);
 }
 static size_t roundup(size_t value,size_t a) { return value+(a-1)-(value+(a-1))%a; }
+/* Type.bits (and the reflection descriptor's bits) is a 32-bit bit count, so
+   an object larger than UINT_MAX/8 bytes cannot describe its own bit width.
+   Records are always reflected at definition, so diagnose them here. */
+enum { MAX_RECORD_BYTES = UINT_MAX / 8 };
 static Type *aggregate(Parser *p,TypeKind k,Attrs *outer);
 static Type *enum_type(Parser *p,Attrs *outer);
 
@@ -1890,13 +1897,21 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       else {f->offset=(startbit/unit)*storage_align; f->bit_offset=(unsigned)(startbit%unit);}
       finish=startbit+width;
     } else {
-      startbit=roundup(startbit,a*8);f->offset=startbit/8;finish=startbit+(size_t)ft->size*8;
+      /* a is the member alignment and can be as large as UINT_MAX. Compute
+         the bit alignment in size_t: a*8 in 32 bits wraps to zero for
+         alignments >= 2^29 and roundup() would divide by zero. */
+      startbit=roundup(startbit,(size_t)a*8);f->offset=startbit/8;finish=startbit+(size_t)ft->size*8;
     }
     if(finish>endbits)endbits=finish;
     if(finish>((uint64_t)UINT_MAX)*8)fe_error(start.loc,"record too large");
   }
   if(att.alignment>maxalign)maxalign=att.alignment;
-  t->size=(unsigned)roundup((endbits+7)/8,maxalign);t->bits=t->size*8;t->align=maxalign;t->incomplete=false;
+  /* Keep the layout arithmetic in 64 bits: rounding the last 4 GiB record up
+     to its alignment used to wrap the 32-bit size to zero. Type.size is an
+     unsigned field, so a larger object cannot be represented at all. */
+  uint64_t object_bytes=roundup((endbits+7)/8,maxalign);
+  if(object_bytes>MAX_RECORD_BYTES)fe_error(start.loc,"record too large");
+  t->size=(unsigned)object_bytes;t->bits=t->size*8;t->align=maxalign;t->incomplete=false;
   active_tags=active.outer;
   if(repeated) {
     if(!same_member_type(tag,t,true)){

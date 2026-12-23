@@ -15,6 +15,7 @@
 #include "abi_profile.h"
 #include <limits.h>
 #include <stdbool.h>
+#include "x64_icache_layout.h"
 
 /* Cost and availability hooks stay in this backend. The generated target
  * rules decide only the semantic form; these functions decide whether the
@@ -962,6 +963,26 @@ static inline int x64_parallel_call_ok(const AirFunction *f, const X64Layout *L,
   return 1;
 }
 
+/* Soft preference only. The half-open last-use index identifies at most one
+ * call to inspect; confirm the SSA id is really its argument (not the callee).
+ * Use only the scalar SysV path whose parallel mover skips identity moves.
+ * A repeated argument can eliminate one move, so prefer its first position. */
+static inline int x64_outgoing_arg_hint(const AirFunction *f, const AirAllocation *a,
+                                        const X64Layout *L, unsigned id) {
+  unsigned end = a->last[id];
+  if (!(f->x64_opt_flags & AIR_X64_OPT_CALL_AFFINITY) || AIR_X64_WIN64 ||
+      L->abi.explicit_profile || L->classic_pop || !end || end > f->nv ||
+      f->v[end - 1].op != AIR_CALL)
+    return -1;
+  const AirCall *c = &f->calls[f->v[end - 1].aux];
+  if (c->x64_ms_abi || c->x64_tls_gd || c->is_vararg || c->is_sibling_tail ||
+      c->nargs > L->abi.n_int_args || !x64_parallel_call_ok(f, L, c))
+    return -1;
+  for (unsigned j = 0; j < c->nargs; j++)
+    if (f->call_args[c->arg_start + j].val == id) return L->abi.int_args[j];
+  return -1;
+}
+
 /* A backward edge gives a cheap estimate of where slot traffic repeats.
  * Count only live virtual accesses. The lexical range may include cold
  * blocks, so this is a register preference, never a correctness fact. */
@@ -1005,6 +1026,7 @@ static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
 }
 
 #include "x64_graph_alloc.h"
+#include "x64_var_homes.h"
 
 /* Cost in emitted instructions to recompute value i at a use, or zero when it
  * is not a rematerialization candidate. Keep this to one flag-preserving
@@ -1288,6 +1310,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     a->saved_gprs |= (uint16_t)(1u << (unsigned)avail_cs[c]);
   }
 
+  if ((f->x64_opt_flags & AIR_X64_OPT_VAR_HOME_REUSE) && !classic && !leaf_vars)
+    x64vh_reuse(f, a, L);
   /* Promote hottest AIR_F64 AirVars to XMM registers (callee-saved xmm6..15 on
    * Win64; caller-saved xmm4..13 in call-free SysV functions). */
   uint16_t xmm_var_mask = 0;
@@ -1722,6 +1746,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
             }
           }
         }
+        int hint = coalesced ? -1 : x64_outgoing_arg_hint(f, a, L, i);
+        int pick = -1;
         for (int j = 0; !coalesced && j < ngpr; j++) {
           int r = gpr_pool[j];
           if (i < last_arg_pos && (incoming_gpr_mask & (1u << (unsigned)r)))
@@ -1732,10 +1758,13 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           if (precise_asm && x64_clobber_blocks_reg(rec, (unsigned)r, 0))
             continue;
           if (g_until[j] <= i) {
-            a->reg[i] = r;
-            g_until[j] = end_use;
-            break;
+            if (pick < 0) pick = j;
+            if (hint < 0 || r == hint) { pick = j; break; }
           }
+        }
+        if (pick >= 0) {
+          a->reg[i] = gpr_pool[pick];
+          g_until[pick] = end_use;
         }
       }
       if (a->reg[i] < 0) {
@@ -2784,6 +2813,53 @@ static unsigned *x64_pgo_block_order(const AirFunction *f) {
   return order;
 }
 
+/* ---- I-cache-aware layout helpers (AIR_X64_OPT_ICACHE_LAYOUT) ---- */
+
+/* Cap for hot loop-header alignment: 16B by default, overridable (32/64) to
+ * reproduce the alignment-sensitivity measurements. Read only when the
+ * opt-in flag is set, so the default pipeline never consults it. */
+static unsigned x64_icache_align_log2(void) {
+  const char *v = getenv("AIR_X64_ICACHE_ALIGN");
+  if (!v || !*v) return 4;
+  unsigned long n = strtoul(v, NULL, 10);
+  if (n < 16) return 0;
+  unsigned log2 = 0;
+  while (log2 < 6 && (1ul << log2) < n) log2++;
+  return log2 > 6 ? 6 : log2;
+}
+
+/* Experimental phase perturbation: extra dead NOPs before each aligned
+ * header. Zero unless explicitly requested; used to check that a measured
+ * effect survives placement shifts. */
+static unsigned x64_icache_pad_bias(void) {
+  const char *v = getenv("AIR_X64_ICACHE_PAD");
+  if (!v || !*v) return 0;
+  unsigned long n = strtoul(v, NULL, 10);
+  return n > 64 ? 64 : (unsigned)n;
+}
+
+/* Intel-recommended multi-byte NOPs. Padding must decode cheaply even when a
+ * cold predecessor makes it reachable. */
+static void x64_pad_nops(X64Stream *s, unsigned bytes) {
+  static const uint8_t nops[9][8] = {
+    {0},
+    {0x90},
+    {0x66, 0x90},
+    {0x0f, 0x1f, 0x00},
+    {0x0f, 0x1f, 0x40, 0x00},
+    {0x0f, 0x1f, 0x44, 0x00, 0x00},
+    {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00},
+    {0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00},
+    {0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+  };
+  while (bytes) {
+    unsigned chunk = bytes > 8 ? 8 : bytes;
+    x64_put(s, nops[chunk][0], 1);
+    for (unsigned i = 1; i < chunk; i++) x64_put(s, nops[chunk][i], 1);
+    bytes -= chunk;
+  }
+}
+
 /* Keep a branch-only integer comparison in EFLAGS across exactly one
  * assigned integer variable copy. Do not sink the CMP: the copy may replace
  * an operand's register. The accepted VSET is emitted explicitly below as a
@@ -2839,20 +2915,47 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   s->len = 0;
   s->failed = 0;
 
-  /* ---- PGO block layout ----
-   * Hot-trace ordering from measured block counts. Without block counts the
-   * order is the identity and every emitted byte is unchanged. */
-  unsigned *pgo_order = x64_pgo_block_order(f);
-  if (pgo_order && f->x64_opt_stats)
+  /* ---- Block layout ----
+   * Default: PGO hot-trace ordering from measured block counts, identity
+   * otherwise. AIR_X64_OPT_ICACHE_LAYOUT replaces that with the i-cache
+   * planner (chains, cold sinking, loop-header alignment); off, nothing
+   * below changes and every emitted byte is unchanged. */
+  AirX64IcachePlan icache = {0};
+  int icache_on = (f->x64_opt_flags & AIR_X64_OPT_ICACHE_LAYOUT) != 0;
+  unsigned *pgo_order = NULL;
+  if (icache_on) {
+    if (air_x64_icache_plan_build(f, x64_icache_align_log2(), &icache))
+      pgo_order = icache.order;
+  } else {
+    pgo_order = x64_pgo_block_order(f);
+  }
+  if (pgo_order && f->x64_opt_stats) {
     for (unsigned i = 0; i < f->nb; i++)
       if (pgo_order[i] != i) f->x64_opt_stats->pgo_blocks_moved++;
+    if (icache_on) {
+      f->x64_opt_stats->icache_fallthroughs = icache.fallthroughs;
+      f->x64_opt_stats->icache_fallthroughs_before = icache.fallthroughs_before;
+    }
+  }
+  /* The hottest aligned header is the only one that receives the
+   * experimental phase bias. */
+  unsigned icache_bias_block = UINT32_MAX;
+  unsigned icache_bias = icache_on ? x64_icache_pad_bias() : 0;
+  if (icache_on && icache.align_log2 && icache.weight) {
+    double best = -1;
+    for (unsigned k = 0; k < f->nb; k++)
+      if (icache.align_log2[k] && icache.weight[k] > best) {
+        best = icache.weight[k];
+        icache_bias_block = k;
+      }
+  }
   typedef struct { unsigned site, target; } X64PgoFixup;
   X64PgoFixup *pgo_fix = NULL;
   unsigned pgo_nfix = 0;
   if (pgo_order) {
     pgo_fix = (X64PgoFixup *)malloc((size_t)f->nb * 2u * sizeof *pgo_fix);
     if (!pgo_fix) {
-      free(pgo_order);
+      if (!icache_on) free(pgo_order);
       pgo_order = NULL;
     }
   }
@@ -2953,11 +3056,38 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   /* ---- Blocks ---- */
   /* First ordinary return emits the epilogue; later ones jump to it. */
   unsigned shared_epilogue = UINT32_MAX, shared_epilogue_bytes = 0;
+  int prev_falls_through = 0;
   for (unsigned pos = 0; pos < f->nb; pos++) {
     unsigned k = pgo_order ? pgo_order[pos] : pos;
     unsigned next_k = pgo_order ? (pos + 1 < f->nb ? pgo_order[pos + 1] : UINT32_MAX)
                                 : k + 1;
     const AirBlock *b = &f->block[k];
+    /* Opt-in loop-header alignment. Pad only when it cannot grow the hot
+     * section: the previous block must not fall through (the NOPs would sit
+     * on the executed path) unless it is cold, and the padding is capped at
+     * half the alignment. */
+    if (icache_on && pos && icache.align_log2 && icache.align_log2[k]) {
+      unsigned a = 1u << icache.align_log2[k];
+      unsigned pad = (a - (s->len & (a - 1))) & (a - 1);
+      /* The phase bias is emitted after alignment on purpose: it shifts the
+       * header away from the boundary again to reproduce the placement
+       * sensitivity measurements. Zero in normal use. */
+      unsigned bias = k == icache_bias_block ? icache_bias : 0;
+      unsigned prev = icache.order[pos - 1];
+      /* Executed padding is acceptable only at a loop boundary: the
+       * predecessor sits outside that loop (a preheader) or is cold. */
+      if (pad <= a / 2 &&
+          (!prev_falls_through || (icache.weight && icache.weight[prev] == 0) ||
+           (icache.loop_depth && icache.loop_depth[prev] < icache.loop_depth[k]))) {
+        if (!x64_ensure(s, pad + bias)) return 0;
+        x64_pad_nops(s, pad);
+        x64_pad_nops(s, bias);
+        if (f->x64_opt_stats) {
+          f->x64_opt_stats->icache_aligned++;
+          f->x64_opt_stats->icache_pad_bytes += pad + bias;
+        }
+      }
+    }
     off->block[k] = s->len;
     if(f->x64_cfi&&pos&&!L->leaf_noframe){
       x64_cfi(f,s->len,-3,0);x64_cfi(f,s->len,5,-16);
@@ -4806,6 +4936,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     /* ---- Block Terminator ---- */
     if (!x64_ensure(s, 128)) { return 0; }
     off->end[k] = s->len;
+    int falls = 0; /* does control reach the next physical block without a jump? */
     if (b->exit == AIR_RET) {
       if (!tail_returned) {
         unsigned ret_g = x64_ret_gpr(L, 0), ret_x = x64_ret_xmm(L, 0);
@@ -4869,16 +5000,23 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (pgo_nfix < f->nb * 2u)
             pgo_fix[pgo_nfix++] = (X64PgoFixup){site, b->target};
           if (f->x64_opt_stats) f->x64_opt_stats->pgo_extra_jmps++;
+        } else {
+          falls = 1;
         }
       } else if (b->target != k + 1) {
         (void)x64_jmp_rel32(s);
+      } else {
+        falls = 1;
       }
     } else if (b->exit == AIR_JNZ) {
       /* When the taken target is physically next and hotter than the lexical
        * fallthrough, invert the condition so the hot edge falls through. */
       int invert = pgo_order && k + 1 < f->nb && b->target != k + 1 &&
                    next_k == b->target &&
-                   f->block_counts[b->target] > f->block_counts[k + 1];
+                   (icache_on && icache.weight
+                        ? icache.weight[b->target] > icache.weight[k + 1]
+                        : f->block_counts &&
+                              f->block_counts[b->target] > f->block_counts[k + 1]);
       unsigned site;
       if (a->spill[b->result] == AIR_MASKED_BRANCH_FUSED) {
         x64_emit_masked_branch(s, f, a, L, b);
@@ -4908,12 +5046,15 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           if (f->x64_opt_stats) f->x64_opt_stats->pgo_extra_jmps++;
         }
       }
+      falls = invert || next_k == k + 1;
     } else if (b->exit == AIR_NEXT) {
       if (pgo_order && next_k != k + 1) {
         unsigned site = x64_jmp_rel32(s);
         if (pgo_nfix < f->nb * 2u)
           pgo_fix[pgo_nfix++] = (X64PgoFixup){site, k + 1};
         if (f->x64_opt_stats) f->x64_opt_stats->pgo_extra_jmps++;
+      } else {
+        falls = 1;
       }
     } else if (b->exit == AIR_SWITCH) {
       if (!x64_emit_switch(s, f, b, a, L, k + 1, NULL)) return 0;
@@ -4923,6 +5064,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     } else if (b->exit == AIR_TRAP) {
       x64_ud2(s);
     }
+    prev_falls_through = falls;
   }
 
   /* ---- Fixups ---- */
@@ -4930,11 +5072,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     for (unsigned i = 0; i < pgo_nfix; i++)
       if (!x64_fixup(s, pgo_fix[i].site, off->block[pgo_fix[i].target])) {
         free(pgo_fix);
-        free(pgo_order);
+        if (!icache_on) free(pgo_order);
         return 0;
       }
     free(pgo_fix);
-    free(pgo_order);
+    if (!icache_on) free(pgo_order);
     pgo_fix = NULL;
     pgo_order = NULL;
   } else {
@@ -4968,6 +5110,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       return 0;
     }
   }
+  air_x64_icache_plan_dispose(&icache);
   return !s->failed && s->len > 0;
 }
 

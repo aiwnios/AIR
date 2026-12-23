@@ -23,6 +23,7 @@ typedef struct {
   unsigned nops, pin_mask;
   unsigned code_alignment; /* power of two if the code needs a placement phase */
   bool has_side_section,has_symbol_directive;
+  bool memory_clobber,flags_clobber; /* authored "memory"/"cc" clobbers */
   int successor_pin; /* -1 for ordinary inline assembly; otherwise dispatch ordinal */
   AirCAsmBinding operands[AIR_ASM_MAX_OPS];
   const char *text; /* assembler spelling, for -S at the raw relocation site */

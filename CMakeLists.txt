@@ -184,6 +184,17 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_tier_policy COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/tier_policy.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_tier_policy PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_driver_flags COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/driver_flags.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_driver_flags PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_var_home_reuse COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/var_home_reuse.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_var_home_reuse PROPERTIES SKIP_RETURN_CODE "77")
+    add_test(NAME air_c23_call_affinity COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/call_affinity.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_call_affinity PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_graph_regalloc COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/graph_regalloc_diff.py"
       --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}")
@@ -476,6 +487,14 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_complex_real COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/complex-native/real.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}" "${Python3_EXECUTABLE}")
+    if(TARGET aircc_memory) # Native Linux x86-64 executable tests, never WASI-hosted.
+      add_test(NAME air_c23_freestanding_memory_runtime COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/freestanding-memory/runtime-check.py"
+        "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}" "$<TARGET_FILE:aircc_memory>")
+      add_test(NAME air_c23_fixed_memory_freestanding COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/fixed_memory_builtins.py"
+        "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    endif()
     add_test(NAME air_c23_native_memory_builtins COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/memory-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")
@@ -644,6 +663,10 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_dead_cfg COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/dead-cfg/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_unused_globals COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/unused-globals/run.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}"
+        "$<TARGET_FILE:airc23-fe>")
       add_test(NAME air_c23_native_gnu_enum_range COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gnu-enum-range/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
@@ -744,6 +767,27 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_asm_goto COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-goto/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_asm_legacy_high COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-legacy-high/run.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_asm_xmm_clobber COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-xmm-clobber/run.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_asm_scalar_xmm COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-scalar-xmm/run.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_asm_memory_cc COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-memory-cc/run.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_asm_z_modifier COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-z-modifier/run.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_asm_amp_output COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-amp-output/run.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
+      add_test(NAME air_c23_native_asm_immediate_matrix COMMAND sh
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/asm-immediate-matrix/run.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_tls COMMAND sh
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/tls/run.sh"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${AIR_C23_GCC_REFERENCE}")
@@ -777,6 +821,10 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_x64_label_calls COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/test_x64_label_calls.py" --cc "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_x64_label_calls PROPERTIES TIMEOUT 60)
+    add_test(NAME air_c23_block_provenance COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/block_provenance.py" "$<TARGET_FILE:aircc>")
+    add_test(NAME air_c23_inner_mem2reg COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/inner_mem2reg.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_scoped_mem2reg_default COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/scoped_mem2reg_default.py" "$<TARGET_FILE:aircc>")
     add_test(NAME air_c23_native_preprocessing COMMAND "${CMAKE_COMMAND}" -E env
@@ -911,6 +959,9 @@ if(AIR_BUILD_TESTS)
   add_executable(test_text_api tests/test_text_api.c)
   target_link_libraries(test_text_api PRIVATE AIR::air)
   add_test(NAME air_text_api COMMAND test_text_api)
+  add_executable(test_air_valid_results tests/test_air_valid_results.c)
+  target_link_libraries(test_air_valid_results PRIVATE AIR::air)
+  add_test(NAME air_valid_results COMMAND test_air_valid_results)
   add_executable(test_full_text tests/test_full_text.c)
   target_link_libraries(test_full_text PRIVATE AIR::air)
   add_test(NAME air_full_text COMMAND test_full_text)
@@ -1162,6 +1213,17 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_cfg_thread tests/test_air_cfg_thread.c)
   target_link_libraries(test_air_cfg_thread PRIVATE AIR::air)
   add_test(NAME air_cfg_thread COMMAND test_air_cfg_thread)
+  add_executable(test_air_block_renumber tests/test_air_block_renumber.c)
+  target_link_libraries(test_air_block_renumber PRIVATE AIR::air)
+  add_test(NAME air_block_renumber COMMAND test_air_block_renumber)
+  if(UNIX AND NOT APPLE)
+    # Allocation-failure sweep: every Wasm failure exit must release its IR.
+    add_executable(test_wasm_oom_cleanup tests/test_wasm_oom_cleanup.c)
+    target_link_libraries(test_wasm_oom_cleanup PRIVATE AIR::air)
+    target_link_options(test_wasm_oom_cleanup PRIVATE
+      "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free")
+    add_test(NAME air_wasm_oom_cleanup COMMAND test_wasm_oom_cleanup)
+  endif()
   add_executable(test_air_cfg_effects tests/test_air_cfg_effects.c)
   target_link_libraries(test_air_cfg_effects PRIVATE AIR::air)
   add_test(NAME air_cfg_effects COMMAND test_air_cfg_effects)
@@ -1382,6 +1444,9 @@ if(AIR_BUILD_TESTS)
     add_executable(test_x64_flags_copy tests/test_x64_flags_copy.c)
     target_link_libraries(test_x64_flags_copy PRIVATE AIR::air)
     add_test(NAME air_x64_flags_copy COMMAND test_x64_flags_copy)
+    add_executable(test_x64_icache_layout tests/test_x64_icache_layout.c)
+    target_link_libraries(test_x64_icache_layout PRIVATE AIR::air)
+    add_test(NAME air_x64_icache_layout COMMAND test_x64_icache_layout)
     add_executable(test_x64_call_home tests/test_x64_call_home.c)
     target_link_libraries(test_x64_call_home PRIVATE AIR::air)
     add_test(NAME air_x64_call_home COMMAND test_x64_call_home)

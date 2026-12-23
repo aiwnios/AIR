@@ -603,7 +603,9 @@ static const struct {const char *name,*macro;unsigned bit;} x64_options[]={
   {"fma","__FMA__",FE_X64_FMA},
 };
 static void set_x64_isa(PP *p,unsigned isa) {
-  /* FMA3 requires AVX state even though AIR otherwise defaults to SSE. */
+  /* FMA3 requires AVX state even though AIR otherwise defaults to SSE.
+     -march permissions live in this same mask, so push_options/pop_options
+     and reset_options save and restore the matching predefines too. */
   if(p->opt->x64_no_avx)isa&=~(unsigned)FE_X64_FMA;
   unsigned changed=p->x64_isa^isa;p->x64_isa=(unsigned char)isa;
   for(size_t i=0;i<sizeof x64_options/sizeof *x64_options;i++){
@@ -646,7 +648,7 @@ static bool x64_pragma(PP *p,Tok *v,size_t n,SrcLoc loc) {
       if(!p->x64_options)fe_warn(loc,"#pragma GCC pop_options has no matching push_options");
       else {set_x64_isa(p,p->x64_options->isa);p->x64_options=p->x64_options->next;}
     }else set_x64_isa(p,p->opt->x64_isa);
-    return reset;
+    return false; /* the option stack was updated here; no target token */
   }
   if(n<5||!fe_eq(v[1],"target")||!fe_eq(v[2],"(")||!fe_eq(v[n-1],")"))return false;
   unsigned isa=p->x64_isa;
@@ -824,7 +826,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
       return 0;
     if(fe_eq(t,"__builtin_air_llvm_va_arg"))return p->opt->llvm_ir;
     if(p->opt->posit_types&&fe_posit_repr_builtin(t,NULL))return 1;
-    if(fe_eq(t,"__builtin_ia32_movntdq"))return !p->opt->no_sse;
+    if(fe_eq(t,"__builtin_ia32_movntdq"))return !p->opt->no_sse && !p->opt->no_sse2;
     if(fe_x64_crc32(t.text))return (p->x64_isa&FE_X64_CRC32)!=0;
     unsigned bmi=fe_x64_bmi(t.text);
     if(bmi)return (p->x64_isa&(air_x64_bmi_operation(bmi)<=AIR_BMI_BEXTR?FE_X64_BMI:FE_X64_BMI2))!=0;
@@ -2768,13 +2770,14 @@ static void process(PP *p, const char *path, const char *input, int idir,
           p->opt->diagnostic_main_file=decoded;
         if (!marker && name->next)
           fe_error(name->next->t.loc, "extra tokens after #line filename");
-        if (marker) {
-          /* A GNU linemarker's flags describe the destination, not the
-           * diagnostic locations on the preprocessor line itself. */
-          p->system_header = false;
-          for (PToken *flag = name->next; flag; flag = flag->next)
-            if (fe_eq(flag->t, "3")) p->system_header = true;
-        }
+      }
+      if (marker) {
+        /* A GNU linemarker's flags describe the destination, not the
+         * diagnostic locations on the preprocessor line itself. A marker
+         * without a filename still changes the header kind. */
+        p->system_header = false;
+        for (PToken *flag = name ? name->next : NULL; flag; flag = flag->next)
+          if (fe_eq(flag->t, "3")) p->system_header = true;
       }
 
     } else if(p->opt->assembler_cpp&&fe_eq(d[-2],"#")){
@@ -3238,6 +3241,15 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
                                       "__SIZEOF_POINTER__ 8",
                                       "__SIZEOF_INT128__ 16",
                                       "__SIZEOF_LONG__ 8",
+                                      "__SIZEOF_SIZE_T__ 8",
+                                      "__SIZE_WIDTH__ 64",
+                                      "__SIZEOF_PTRDIFF_T__ 8",
+                                      "__PTRDIFF_WIDTH__ 64",
+                                      "__INTPTR_WIDTH__ 64",
+                                      "__INTMAX_WIDTH__ 64",
+                                      "__BIGGEST_ALIGNMENT__ 16",
+                                      "__FINITE_MATH_ONLY__ 0",
+                                      "__FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__",
                                       "__LONG_WIDTH__ 64",
                                       "__LONG_MAX__ 9223372036854775807L",
                                       "__INT64_TYPE__ long int",
@@ -3340,12 +3352,17 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
 #if defined(__x86_64__) || defined(AIR_C23_TARGET_X86_64_LINUX_ELF)
   if (!options->no_sse&&!options->assembler_i386&&options->target==FE_TARGET_X86_64) {
     from_string(p, "__SSE__ 1");
-    from_string(p, "__SSE2__ 1");
+    if (!options->no_sse2) from_string(p, "__SSE2__ 1");
     if (options->march_avx) from_string(p, "__AVX__ 1");
     if (options->march_avx2) from_string(p, "__AVX2__ 1");
-    if (options->march_fma) from_string(p, "__FMA__ 1");
-    if (options->march_bmi) from_string(p, "__BMI__ 1");
-    if (options->march_bmi2) from_string(p, "__BMI2__ 1");
+    /* A -march macro is only advertised while the matching permission bit
+       is still enabled; a later -mno-fma/-mno-bmi/-mno-bmi2 wins. */
+    if (options->march_fma && (options->x64_isa & FE_X64_FMA))
+      from_string(p, "__FMA__ 1");
+    if (options->march_bmi && (options->x64_isa & FE_X64_BMI))
+      from_string(p, "__BMI__ 1");
+    if (options->march_bmi2 && (options->x64_isa & FE_X64_BMI2))
+      from_string(p, "__BMI2__ 1");
     if (options->march_avx512) from_string(p, "__AVX512F__ 1");
   }
 #endif
