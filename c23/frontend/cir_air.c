@@ -2502,7 +2502,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     s.f.loop_idioms=options&&options->loop_idioms;
     s.f.loop_vectorize=options&&options->loop_vectorize;
     if(options&&!options->air_cfg_cleanup)s.f.x64_opt_flags|=AIR_X64_OPT_NO_CFG_CLEANUP;
-    if(options&&options->vector_ssa)s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
+    if(options&&options->vector_ssa&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
     if(options){s.f.target_features|=options->target_features;if(options->use_avx)s.f.use_avx=1;}
     if(options) {
       s.code_model=options->code_model;
@@ -2541,12 +2541,15 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         s.f.native_schedule_full=1;
       s.f.enable_unroll=options->air_unroll;
       s.f.heavy_opt=options->heavy;
-      if(options->air_remat)s.f.x64_opt_flags|=AIR_X64_OPT_REMAT;
-      if(options->air_cfg_thread)s.f.x64_opt_flags|=AIR_X64_OPT_CFG_THREAD;
-      if(options->air_cmov)s.f.x64_opt_flags|=AIR_X64_OPT_CMOV_COST;
+      /* The remaining AIR_X64_OPT_* policy bits are consumed by x86-64
+       * codegen only; do not set them for other targets. LOCAL_SLOTS is
+       * implemented in the shared optimizer and stays target-independent. */
+      if(options->air_remat&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_REMAT;
+      if(options->air_cfg_thread&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_CFG_THREAD;
+      if(options->air_cmov&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_CMOV_COST;
       if(options->air_local_slots)s.f.x64_opt_flags|=AIR_X64_OPT_LOCAL_SLOTS;
-      if(options->air_shared_epilogue)s.f.x64_opt_flags|=AIR_X64_OPT_SHARED_EPILOGUE;
-      if(options->air_icache_layout)s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_LAYOUT;
+      if(options->air_shared_epilogue&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_SHARED_EPILOGUE;
+      if(options->air_icache_layout&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_LAYOUT;
       if(s.verbose_asm)
         fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,

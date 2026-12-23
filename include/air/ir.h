@@ -337,21 +337,22 @@ enum {
    * widening library JIT eligibility or changing its default. */
   AIR_X64_OPT_GRAPH_FAST_AOT = 32u,
   /* Recompute cheap spilled values (address constants) at each use instead
-   * of reserving a spill slot. Zero keeps the ordinary spill path. */
+   * of reserving a spill slot. Zero keeps the ordinary spill path. x86-64 only. */
   AIR_X64_OPT_REMAT = 64u,
   /* Thread CFG edges through transparent forwarder chains beyond the
-   * always-on local forwarding, with a bounded number of rewrites. */
+   * always-on local forwarding, with a bounded number of rewrites. x86-64 only. */
   AIR_X64_OPT_CFG_THREAD = 128u,
   /* Apply the documented x64 cost table to SELECT: branch when cheaper,
-   * and never speculate a call or memory-reading arm behind a cmov. */
+   * and never speculate a call or memory-reading arm behind a cmov. x86-64 only. */
   AIR_X64_OPT_CMOV_COST = 256u,
   /* Promote private block-local frame slots to SSA values inside their
    * block. Zero keeps every local as ordinary frame memory. */
   AIR_X64_OPT_LOCAL_SLOTS = 512u,
   /* Emit one out-of-line function epilogue shared by all ordinary returns
-   * instead of repeating the callee-save pops in every return block. */
+   * instead of repeating the callee-save pops in every return block.
+   * x86-64 only; also needs PGO block counts to prove a return cold. */
   AIR_X64_OPT_SHARED_EPILOGUE = 1024u,
-  /* Opt-in V128 memory-home SSA (block_ssa.h). */
+  /* Opt-in V128 memory-home SSA (block_ssa.h). x86-64 only. */
   AIR_X64_OPT_VECTOR_SSA = 2048u,
   /* Prefer a dying scalar argument's outgoing SysV register, if already legal. */
   AIR_X64_OPT_CALL_AFFINITY = 4096u,
@@ -361,7 +362,8 @@ enum {
      on by default and renumbers blocks and values). */
   AIR_X64_OPT_NO_CFG_CLEANUP = 16384u,
   /* Opt-in I-cache-aware block layout (x64_icache_layout.h): chain hot blocks
-   * by estimated frequency, sink cold ones, align hot loop headers. */
+   * by estimated frequency, sink cold ones, align hot loop headers.
+   * x86-64 only. */
   AIR_X64_OPT_ICACHE_LAYOUT = 32768u
 };
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
