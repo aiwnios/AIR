@@ -324,8 +324,9 @@ struct AirE2kBlockMap;
 enum {
   AIR_X64_OPT_VIRTUAL_SSA = 1u, AIR_X64_OPT_VIRTUAL_LICM = 2u,
   AIR_X64_OPT_PRIVATE_SCALE_LICM = 4u,
-  /* AOT: keep full bidirectional scheduling but skip e-graph rewriting.
-   * Zero retains the existing AOT and JIT defaults for library callers. */
+  /* Deprecated legacy x64 selector: AOT keeps full bidirectional scheduling
+   * but skips e-graph rewriting. Superseded by AirFunction.native_schedule_full;
+   * no production frontend sets this bit. Retained for API compatibility. */
   AIR_X64_OPT_NO_EGRAPH = 8u,
   /* Opt-in whole-function graph-coloring register allocation. The per-block
    * linear scan remains the default and the fallback when the graph model
