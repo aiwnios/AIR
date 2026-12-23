@@ -13,5 +13,5 @@ cc_library(
     linkopts = ["-pthread", "-ldl"],
     local_defines = ["MI_STATIC_LIB", "MI_MALLOC_OVERRIDE=1", "MI_DEBUG=0"],
     target_compatible_with = ["@platforms//cpu:x86_64", "@platforms//os:linux"],
-    visibility = ["//compiler:__pkg__"],
+    visibility = ["//:__pkg__"],
 )
