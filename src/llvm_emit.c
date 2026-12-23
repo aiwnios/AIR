@@ -158,8 +158,9 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
                       (int64_t)(f->extra_frame > 0 ? f->extra_frame : 0) + 64;
   int64_t frame_total = frame_neg + frame_pos;
   if (frame_total < 16) frame_total = 16;
-  lb_printf(&buf, "  %%frame = alloca [%lld x i8], align 16\n",
-            (long long)frame_total);
+  lb_printf(&buf, "  %%frame = alloca [%lld x i8], align 16\n"
+                  "  call void @llvm.memset.p0.i64(ptr align 16 %%frame, i8 0, i64 %lld, i1 false)\n",
+            (long long)frame_total, (long long)frame_total);
 
   /* Virtual slot allocas */
   for (unsigned s = 0; s < f->nvars; ++s) {
@@ -549,37 +550,43 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
           err = "invalid load width";
           break;
         }
-        unsigned ta = ++tmp_seq;
-        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
-        lb_printf(&buf, "  %%lp%u = inttoptr i64 %%ci%u to ptr\n", i, ta);
+        char lp_name[32];
+        if (f->v[v->a].op == AIR_FRAME_ADDR) {
+          snprintf(lp_name, sizeof lp_name, "%%fp%u", v->a);
+        } else {
+          unsigned ta = ++tmp_seq;
+          lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+          lb_printf(&buf, "  %%lp%u = inttoptr i64 %%ci%u to ptr\n", i, ta);
+          snprintf(lp_name, sizeof lp_name, "%%lp%u", i);
+        }
         const char *vol = is_vol ? "volatile " : "";
         if (is_fp && width == 8) {
           if (vt == AIR_F64)
-            lb_printf(&buf, "  %%v%u = load %sdouble, ptr %%lp%u, align 1\n", i, vol, i);
+            lb_printf(&buf, "  %%v%u = load %sdouble, ptr %s, align 1\n", i, vol, lp_name);
           else
-            lb_printf(&buf, "  %%v%u = load %si64, ptr %%lp%u, align 1\n", i, vol, i);
+            lb_printf(&buf, "  %%v%u = load %si64, ptr %s, align 1\n", i, vol, lp_name);
         } else if (is_fp && width == 4) {
           if (vt == AIR_F32)
-            lb_printf(&buf, "  %%v%u = load %sfloat, ptr %%lp%u, align 1\n", i, vol, i);
+            lb_printf(&buf, "  %%v%u = load %sfloat, ptr %s, align 1\n", i, vol, lp_name);
           else if (vt == AIR_F64) {
-            lb_printf(&buf, "  %%lf%u = load %sfloat, ptr %%lp%u, align 1\n"
+            lb_printf(&buf, "  %%lf%u = load %sfloat, ptr %s, align 1\n"
                             "  %%v%u = fpext float %%lf%u to double\n",
-                      i, vol, i, i, i);
+                      i, vol, lp_name, i, i);
           } else {
-            lb_printf(&buf, "  %%li%u = load %si32, ptr %%lp%u, align 1\n"
+            lb_printf(&buf, "  %%li%u = load %si32, ptr %s, align 1\n"
                             "  %%v%u = zext i32 %%li%u to i64\n",
-                      i, vol, i, i, i);
+                      i, vol, lp_name, i, i);
           }
         } else if (width == 8) {
           if (vt == AIR_F64)
-            lb_printf(&buf, "  %%v%u = load %sdouble, ptr %%lp%u, align 1\n", i, vol, i);
+            lb_printf(&buf, "  %%v%u = load %sdouble, ptr %s, align 1\n", i, vol, lp_name);
           else
-            lb_printf(&buf, "  %%v%u = load %si64, ptr %%lp%u, align 1\n", i, vol, i);
+            lb_printf(&buf, "  %%v%u = load %si64, ptr %s, align 1\n", i, vol, lp_name);
         } else {
           unsigned bits = width * 8u;
-          lb_printf(&buf, "  %%lw%u = load %si%u, ptr %%lp%u, align 1\n"
+          lb_printf(&buf, "  %%lw%u = load %si%u, ptr %s, align 1\n"
                           "  %%v%u = %s i%u %%lw%u to i64\n",
-                    i, vol, bits, i, i, is_signed ? "sext" : "zext", bits, i);
+                    i, vol, bits, lp_name, i, is_signed ? "sext" : "zext", bits, i);
         }
         break;
       }
@@ -591,37 +598,43 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
           err = "invalid store width";
           break;
         }
-        unsigned ta = ++tmp_seq;
-        lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
-        lb_printf(&buf, "  %%sp%u = inttoptr i64 %%ci%u to ptr\n", i, ta);
+        char sp_name[32];
+        if (f->v[v->a].op == AIR_FRAME_ADDR) {
+          snprintf(sp_name, sizeof sp_name, "%%fp%u", v->a);
+        } else {
+          unsigned ta = ++tmp_seq;
+          lb_coerce_to_i64(&buf, ta, v->a, f->v[v->a].type);
+          lb_printf(&buf, "  %%sp%u = inttoptr i64 %%ci%u to ptr\n", i, ta);
+          snprintf(sp_name, sizeof sp_name, "%%sp%u", i);
+        }
         const char *vol = is_vol ? "volatile " : "";
         if (is_fp && width == 8) {
           unsigned tb = ++tmp_seq;
           lb_coerce_to_f64(&buf, tb, v->b, f->v[v->b].type);
-          lb_printf(&buf, "  store %sdouble %%cf%u, ptr %%sp%u, align 1\n", vol, tb, i);
+          lb_printf(&buf, "  store %sdouble %%cf%u, ptr %s, align 1\n", vol, tb, sp_name);
         } else if (is_fp && width == 4) {
           if (f->v[v->b].type == AIR_F32) {
-            lb_printf(&buf, "  store %sfloat %%v%u, ptr %%sp%u, align 1\n", vol, v->b, i);
+            lb_printf(&buf, "  store %sfloat %%v%u, ptr %s, align 1\n", vol, v->b, sp_name);
           } else if (f->v[v->b].type == AIR_F64) {
             lb_printf(&buf, "  %%sf%u = fptrunc double %%v%u to float\n"
-                            "  store %sfloat %%sf%u, ptr %%sp%u, align 1\n",
-                      i, v->b, vol, i, i);
+                            "  store %sfloat %%sf%u, ptr %s, align 1\n",
+                      i, v->b, vol, i, sp_name);
           } else {
             lb_printf(&buf, "  %%si%u = trunc i64 %%v%u to i32\n"
-                            "  store %si32 %%si%u, ptr %%sp%u, align 1\n",
-                      i, v->b, vol, i, i);
+                            "  store %si32 %%si%u, ptr %s, align 1\n",
+                      i, v->b, vol, i, sp_name);
           }
         } else if (width == 8) {
           unsigned tb = ++tmp_seq;
           lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
-          lb_printf(&buf, "  store %si64 %%ci%u, ptr %%sp%u, align 1\n", vol, tb, i);
+          lb_printf(&buf, "  store %si64 %%ci%u, ptr %s, align 1\n", vol, tb, sp_name);
         } else {
           unsigned bits = width * 8u;
           unsigned tb = ++tmp_seq;
           lb_coerce_to_i64(&buf, tb, v->b, f->v[v->b].type);
           lb_printf(&buf, "  %%sw%u = trunc i64 %%ci%u to i%u\n"
-                          "  store %si%u %%sw%u, ptr %%sp%u, align 1\n",
-                    i, tb, bits, vol, bits, i, i);
+                          "  store %si%u %%sw%u, ptr %s, align 1\n",
+                    i, tb, bits, vol, bits, i, sp_name);
         }
         break;
       }
