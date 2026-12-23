@@ -2,7 +2,7 @@
 
 Profile 4 extends AIR's interpreter family from bounded pure scalar/bundle
 profiles (1–3) into a general-purpose, JVM-like execution target implemented in
-portable C11 (`compiler/include/air/bc_vm.h`, `compiler/src/bc_vm.c`).
+portable C11 (`include/air/bc_vm.h`, `src/bc_vm.c`).
 
 On native hosts with an AIR codegen backend (x86-64, AArch64, RV64, s390x,
 E2K), hot functions can transparently tier up to native machine code through
@@ -255,7 +255,7 @@ remaining operations:
 
 ## Conformance tests
 
-`compiler/tests/test_bc_vm.c` now includes:
+`tests/test_bc_vm.c` now includes:
 
 - `test_general_program`: a multi-function guest program with a data
   segment holding a function pointer and a string, a host import called
@@ -318,7 +318,7 @@ remaining operations:
   use explicit expected values (computed independently in the test) while
   the three-way harness covers everything the JIT admits.
 
-`compiler/tests/test_airc_vm_run.py` additionally runs real repository AIR
+`tests/test_airc_vm_run.py` additionally runs real repository AIR
 programs (`examples/gcd_u64.air`, `examples/switch.air`) through
 `airc vm-run`, a variadic `air 3.1` text program that reads its first GP
 vararg through `sysv_va_start`, and cross-checks `gcd_u64` against the

@@ -25,7 +25,7 @@ and code-generation pass. Only a selected shape copies the input.
 
 ## Physical scalar promotion pilot
 
-E8C2 model 9 rev 3, CPU 31 pinned, LCC 1.29.16. [Raw AB and BA CSV](e2k-ssa-r1.csv).
+E8C2 model 9 rev 3, CPU 31 pinned, LCC 1.29.16. Raw AB and BA CSV.
 Each row uses medians of nine batches: compilation includes constructing
 the AIR fixture, optimizing, emitting and disposing the result. Execution
 uses CLKR and includes a gateway entry per invocation. The loop performs

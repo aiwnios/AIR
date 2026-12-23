@@ -3,7 +3,7 @@
  * (compiler/holyc/backend).
  *
  * Register variables are encoded as negative IDs below AIR_HOLYC_REGVAR_BASE,
- * and that encoding crosses the compiler/runtime boundary, so both sides must
+ * and that encoding crosses the runtime boundary, so both sides must
  * use exactly one value. Keep this header free of C declarations: the host
  * preprocessor may include it from assembly as well. */
 

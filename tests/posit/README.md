@@ -16,9 +16,9 @@ From the repository root, using a POSIX host:
 
 ```sh
 out=$(mktemp -d)
-cc -std=c11 -O2 -Wall -Wextra -Werror -Icompiler/include \
-  compiler/tests/posit/posit_probe.c compiler/src/posit.c -o "$out/probe"
-python3 compiler/tests/posit/oracle.py "$out/probe"
+cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
+  tests/posit/posit_probe.c src/posit.c -o "$out/probe"
+python3 tests/posit/oracle.py "$out/probe"
 # For additional randomized cases, add --random 100000.
 ```
 
@@ -28,9 +28,9 @@ Compile separate translation units without LTO. Drop
 `-DPOSIT_MATCH_CALLS` to measure inline hardware double arithmetic too.
 
 ```sh
-cc -std=c11 -O3 -fno-tree-vectorize -ffp-contract=off -Icompiler/include \
-  -DPOSIT_MATCH_CALLS compiler/tests/posit/posit_bench.c \
-  compiler/tests/posit/posit_bench_fp.c compiler/src/posit.c -o "$out/bench"
+cc -std=c11 -O3 -fno-tree-vectorize -ffp-contract=off -Iinclude \
+  -DPOSIT_MATCH_CALLS tests/posit/posit_bench.c \
+  tests/posit/posit_bench_fp.c src/posit.c -o "$out/bench"
 taskset -c 12 "$out/bench" 512 > "$out/times.csv"
 ```
 

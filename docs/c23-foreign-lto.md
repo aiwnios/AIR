@@ -34,8 +34,7 @@ and Clang/LLD. Keep compiler, plugin and linker versions compatible.
 This does **not** make GCC consume LLVM bitcode, LLD consume GIMPLE, or the
 vendor optimizer look inside native AIR machine code. Optimizations across
 two vendor IR units are possible; calls crossing the native/IR boundary
-remain ordinary ABI calls. AIR's own LTO is documented separately in
-[c23-lto.md](c23-lto.md).
+remain ordinary ABI calls. AIR does not provide native LTO of its own objects.
 
 The `air_c23_foreign_lto_{gcc,full,thin}` tests verify direct and archive links
 with either driver as owner. In addition to executing a callback through AIR

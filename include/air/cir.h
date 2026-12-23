@@ -702,7 +702,7 @@ static inline bool air_cir_mem_order_is_atomic(uint8_t ord) {
   return ord >= AIR_CIR_ORD_RELAXED && ord <= AIR_CIR_ORD_SIGNAL_FENCE;
 }
 
-/* ---- Arena lifecycle & construction API (implemented in compiler/src/cir.c) ---- */
+/* ---- Arena lifecycle & construction API (implemented in src/cir.c) ---- */
 void air_cir_init(AirCirArena *a, AirCirDialect dialect);
 void air_cir_reset(AirCirArena *a, AirCirDialect dialect);
 /* Select the producer's register-file/ABI family for call-clobber effects.

@@ -139,7 +139,7 @@ From the monorepo root, using the standalone AIRcc build:
 ```sh
 curl -fL https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip \
   -o /tmp/sqlite-amalgamation-3460100.zip
-python3 compiler/tests/c23/realbuild/sqlite_memory_gate.py \
+python3 tests/c23/realbuild/sqlite_memory_gate.py \
   --aircc build-aircc/aircc --sqlite-zip /tmp/sqlite-amalgamation-3460100.zip
 ```
 

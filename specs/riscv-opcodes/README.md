@@ -7,8 +7,8 @@ The complete upstream BSD-3-Clause notice and full commit ID are retained
 alongside them. Update the pin, checksums and admitted output deliberately.
 
 ```sh
-python3 compiler/tools/gen_rv64_opcodes.py
-python3 compiler/tools/gen_rv64_opcodes.py --check
+python3 tools/gen_rv64_opcodes.py
+python3 tools/gen_rv64_opcodes.py --check
 ```
 
 The generated C snapshot (73 rows) selects 40 rows already supported by both
@@ -59,5 +59,5 @@ with GNU and LLVM.
 The related `check_assemblair_address.py` and `check_assemblair_upper.py`
 exercise the generated and legacy memory/upper handlers and real fixups.
 
-See the [HolyC opcode boundary checkpoint](../../../tests/rv64/README.assemblair-opcode-boundary.md)
+See the HolyC opcode boundary checkpoint
 for the remaining manual registrations and verified compatibility gaps.

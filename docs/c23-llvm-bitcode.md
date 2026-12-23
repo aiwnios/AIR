@@ -55,4 +55,4 @@ x87 `long double`, vector call ABIs, TLS, inline assembly, debug information,
 Microsoft ABI calls, and non-default native backend options are unsupported.
 
 The standalone compiler has no native CIR LTO driver mode.
-See [AIRcc LTO](c23-lto.md) and [mixed native and vendor LTO linking](c23-foreign-lto.md).
+See [mixed native and vendor LTO linking](c23-foreign-lto.md).

@@ -30,7 +30,7 @@ policy table:
    `air_tier_promote()` rejects targets above 2, and public docs describe
    `active_tier` as 0, 1 or 2.
 
-2. **C23 frontend optimization tiers** (`tools/c23/frontend/main.c`).
+2. **C23 frontend optimization tiers** (`c23/frontend/main.c`).
    `-O0/-Og/-Os/-Oz` map to `opt_tier=0`, `-O`/`-O1` to 1, and
    `-O2`/`-O3` to 2. `opt_tier` selects shared SSA, LICM, scoped mem2reg,
    inlining, the default scheduler, and now the AIR unroll/SLP policy. `-O3`

@@ -56,8 +56,8 @@ effectful action must revalidate its typed witness immediately before use.
 - **Pilot:** checked taken-edge retargeting, private byte-loop copy,
   terminal truth/falsehood, exact private slot edge/join, live
   single-entry bridge checks, repeated loop-header test folding and one
-  checked edge split. See [slot join](cfg-optin-slot-join.md),
-  [bridge branch](cfg-optin-bridge-branch.md), [loop test](cfg-loop-test.md)
+  checked edge split. See slot join,
+  bridge branch, [loop test](cfg-loop-test.md)
   and [edge split](cfg-edge-split.md). They have bounded proof domains;
   their presence does not enable broad CFG or memory rewrites.
 - **Proof-needed:** the first scalar queue is shipped (see the status
@@ -228,7 +228,7 @@ deadness is not a DSL fact. Each fragment lists the rules that contribute
 to it, and the generator rejects a source that removes one of them (a
 shared section would otherwise reference a missing stats entry).
 
-[test_integer_identity_rules.c](../../tests/test_integer_identity_rules.c)
+[test_integer_identity_rules.c](../tests/test_integer_identity_rules.c)
 cross-checks each transform against its declared identity on 8/16/32/64-bit
 words, with the documented negative controls pinned.
 
@@ -301,7 +301,7 @@ operand, which is already 0/1. The generated proofs are
 `negate_compare_literal`, `complement_zero_compare`,
 `boolean_one_predicate`, `select_zero_one_pair`, `select_one_zero_pair`,
 `boolean_xor_mask` and `mask_one_nonzero_predicate`, each a pure scalar
-fact with no CFG, memory or effect input. [test_scalar_rule_fuzz.c](../../tests/test_scalar_rule_fuzz.c)
+fact with no CFG, memory or effect input. [test_scalar_rule_fuzz.c](../tests/test_scalar_rule_fuzz.c)
 checks that every admission implies its identity on random words.
 
 ### Logical inversion of truth values
@@ -378,7 +378,7 @@ values and other users. `AIR_MUL` local
 combine is entered for the usual 0/1 producers (comparisons, masks, selects,
 extensions, shifts and immediates) so the rule can see them. All three proofs
 are structural known-bits facts with no CFG, memory or effect input;
-[test_scalar_rule_fuzz.c](../../tests/test_scalar_rule_fuzz.c) runs the real
+[test_scalar_rule_fuzz.c](../tests/test_scalar_rule_fuzz.c) runs the real
 combiner on random DAGs containing the 0/1 product and comparison shapes.
 
 ## Extension hoisting
@@ -443,7 +443,7 @@ mixed ZEXT/SEXT, an over-wide byte count, or sources of different AIR types
 are rejected, so the edit never invents a fill the original did not have.
 
 Positive and negative fixtures live in
-[test_integer_identity_rules.c](../../tests/test_integer_identity_rules.c)
+[test_integer_identity_rules.c](../tests/test_integer_identity_rules.c)
 (`check_extension_pair`, `check_extension_pair_proofs`, `check_icmp_extension`,
 `check_unary_cast`, `check_boolean_sext`): each shape is scheduled and
 interpreted before and after, then the surviving extension count and the
@@ -495,7 +495,7 @@ NEG path, so `(-x) + y` becomes `y - x` instead of staying an ADD.
 family; a left shift is multiplication by 2^k, so it distributes over both ADD
 and SUB for every count.
 
-[test_integer_identity_rules.c](../../tests/test_integer_identity_rules.c)
+[test_integer_identity_rules.c](../tests/test_integer_identity_rules.c)
 pins every positive shape and a near miss on the real e-graph pass (distinct
 operands, a disjoint inner operand, a non-negated pair, a different multiplier
 source), at 32 and 64 bits. The rule differential harness interprets random
@@ -551,7 +551,7 @@ count - both results are nonnegative - and records the byte bound as the
 narrow type. `narrow_cast_chain_compare` folds a `SEXT_m` of a narrower
 `ZEXT_n` to the inner `ZEXT_n` and compares the inner values at `U{8n}`. All
 six fire in the e-graph differential family and keep the extension count and predicate asserted by
-[test_integer_identity_rules.c](../../tests/test_integer_identity_rules.c).
+[test_integer_identity_rules.c](../tests/test_integer_identity_rules.c).
 
 ### Mask and complement compares
 

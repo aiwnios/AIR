@@ -14,7 +14,7 @@ search, not that none exists.
 
 ## 1. Per-lane checks
 
-Run these from the lane's `compiler/` directory after building:
+Run these from the repository root after building:
 
 ```sh
 # 1. The checked-in bootstrap snapshot must match the generator byte for byte.

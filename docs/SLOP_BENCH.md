@@ -44,7 +44,7 @@ CFG simplify lands.
 
 The `-O0` arm measures the *frontend* at -O0, not sloppy AIR through the
 optimizer: the C23 driver maps `-O0` to `optimize=false, basic_opt=false`
-(`tools/c23/native_driver.c`) and there is no separate AIR optimization
+(`c23/native_driver.c`) and there is no separate AIR optimization
 level, so a new AIR canonicalization pass (GVN, DSE, ...) does not run on
 that arm and cannot shrink this table.  There is also no tool that consumes
 CIR text - `aircc --emit-cir` writes it, `airc` reads only AIR text - so the

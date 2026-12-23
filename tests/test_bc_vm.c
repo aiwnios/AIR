@@ -1,7 +1,7 @@
 /* AIRBC Profile 4 VM coverage: memory, atomics, posit kernels, structured
  * try/longjmp, host FFI and the JIT tiering hook.
  *
- * Every case drives the public AirBcVm API in compiler/include/air/bc_vm.h
+ * Every case drives the public AirBcVm API in include/air/bc_vm.h
  * with AIR functions built from libair, so it exercises the same interpreter
  * that `airc vm-run` uses.  `--emit-bundle PATH` additionally writes a
  * profile-3 AirScalarBundle for the CLI smoke test (test_airc_vm_run.py). */

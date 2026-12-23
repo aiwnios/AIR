@@ -24,7 +24,7 @@ inline-only/asm immediate operand substitution.
   unsupported bodies keep the native call. This is not a promise to inline
   arbitrary GNU functions, does not diagnose every unsupported
   `always_inline` construct as GCC might. Cross-file optimization is a
-  separate opt-in mode; see [the AIRcc LTO guide](c23-lto.md).
+  separate opt-in mode; see [LLVM bitcode output](c23-llvm-bitcode.md).
 
 GCC reference: [Options That Control Optimization](https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html)
 (early inlining and small functions).

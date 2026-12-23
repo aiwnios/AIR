@@ -8,7 +8,7 @@ driver and C ABI checks separate. Target-shaped ELF headers alone do not count.
 cmake -S compiler -B /tmp/rv64-air-tools -G Ninja \
   -DAIR_BUILD_C23=ON -DAIR_BUILD_TOOLS=ON -DAIR_BUILD_TESTS=OFF
 cmake --build /tmp/rv64-air-tools --target aircc airc
-python3 compiler/tests/c23/rv64-abi/check.py \
+python3 tests/c23/rv64-abi/check.py \
   --aircc /tmp/rv64-air-tools/aircc --airc /tmp/rv64-air-tools/airc \
   --expect-blocked --out /tmp/rv64-air-receipt
 ```
@@ -63,7 +63,7 @@ _not_ a Windows binary; a Windows AIR tool executing under Wine is not proof
 of a hosted Windows C23 frontend.
 
 ```sh
-f=compiler/tests/c23/rv64-abi
+f=tests/c23/rv64-abi
 tools=/tmp/rv64-air-tools
 python3 "$f/extra_targets.py" --target aarch64 --aircc "$tools/aircc" \
   --airc "$tools/airc" --expect-blocked --out /tmp/air-a64-matrix
@@ -108,7 +108,7 @@ binary. The Wine result below covers `airc.exe`; the
 checks MinGW-hosted ELF assembly.
 
 ```sh
-ias=compiler/c23/ias
+ias=c23/ias
 for tool in gcc riscv64-linux-gnu-gcc; do
   "$tool" -std=gnu11 -O2 "$f/ias_cli.c" "$ias/ias.c" "$ias/ias_elf.c" \
     "$ias/ias_x64.c" "$ias/ias_cfi.c" "$ias/ias_dwarf.c" -o "$h/ias-$tool"

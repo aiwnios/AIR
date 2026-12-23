@@ -1,7 +1,7 @@
 /* Real-code concurrent model checker for AIR's 3-tier JIT (src/tier.c)
  * and thread-safe PGO profile engine (src/pgo.c).
  *
- * Links directly against compiler/src/{air,tier,pgo,sched,text,x64_sysv,
+ * Links directly against src/{air,tier,pgo,sched,text,x64_sysv,
  * x64_win64,risc,s390x,wasm,jvm}.c and verifies under ASan+UBSan and TSan:
  *   1. Multi-arch air_tier_compile + concurrent racing air_tier_promote(1/2)
  *      across x86_64 SysV, x86_64 Win64, AArch64, RV64, and s390x.

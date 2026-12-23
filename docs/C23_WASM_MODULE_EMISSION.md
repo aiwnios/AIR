@@ -61,21 +61,21 @@ native ABI edges, exceptions, ...).
 
 ## Implementation
 
-- `compiler/c23/frontend/wasm_module.c/.h`: section assembler, frame
+- `c23/frontend/wasm_module.c/.h`: section assembler, frame
   allocator, data segment, table/element segment, WASI `_start`, exports and
   diagnostics.
-- `compiler/c23/frontend/cir_air.c`: `CIR_TARGET_WASM64`, direct-call address
+- `c23/frontend/cir_air.c`: `CIR_TARGET_WASM64`, direct-call address
   rewrite, function-address table values, static-data layout and relocation
   patching, `cir_compile_wasm_module`, and the Wasm branch of
   `emit_verified_air`.
-- `compiler/c23/frontend/main.c`: `--target=wasm64-wasi` maps to
+- `c23/frontend/main.c`: `--target=wasm64-wasi` maps to
   `CIR_TARGET_WASM64`; `--emit-wasm-module` selects the binary output.
-- `compiler/c23/native_driver.c`: publishes the module for `-S`/`-c` and
+- `c23/native_driver.c`: publishes the module for `-S`/`-c` and
   identity-links a single TU.
-- `compiler/src/wasm.c` + `compiler/include/air/air.h`: the
+- `src/wasm.c` + `include/air/air.h`: the
   `AirWasmRuntimeProfile.plain_calls` option emits plain `call_indirect`
   (i64 table64 index) instead of the Aiwnios runtime JIT bridge.
-- `compiler/tests/c23/wasm/`: `emit.c`, native `ref_main.c`, Node runners and
+- `tests/c23/wasm/`: `emit.c`, native `ref_main.c`, Node runners and
   `check_wasm.py` (registered as `air_c23_wasm_emit`).
 
 ## Verification

@@ -6,7 +6,7 @@ cannot carry (memory, atomic RMW, structured try/longjmp) and a profile-3
 bundle built from libair by test_bc_vm --emit-bundle.
 
 Host FFI and the JIT tiering hook need callbacks that the CLI does not
-expose; compiler/tests/test_bc_vm.c covers those through the public
+expose; tests/test_bc_vm.c covers those through the public
 AirBcVm API.
 """
 import math

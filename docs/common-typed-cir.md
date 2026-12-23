@@ -3,11 +3,11 @@
 This document specifies AIR's single shared in-memory CIR representation for
 both the C23 (`aircc`) and HolyC (`aiwnios`) frontends.
 
-- Public header: `compiler/include/air/cir.h`
-- Implementation: `compiler/src/cir.c`
-- HolyC adapter: `compiler/include/air/cir_holyc.h`
-- C23 producer/consumer integration: `compiler/c23/frontend/cir_air_shared.inc`
-  and `compiler/c23/frontend/cir_air.c`
+- Public header: `include/air/cir.h`
+- Implementation: `src/cir.c`
+- HolyC adapter: `include/air/cir_holyc.h`
+- C23 producer/consumer integration: `c23/frontend/cir_air_shared.inc`
+  and `c23/frontend/cir_air.c`
 - HolyC backend integration: `compiler/holyc/backend/block_lower.inc` and `c/cir.h`
 
 Serialized LTO artifacts (`.air.full.cir` v1/v2/v3) remain versioned wire
@@ -137,10 +137,10 @@ records explicit `AirCirHazardEdge` entries (plus summary `AIR_CIR_HAZ_HAS_RAW`,
 `air_cir_may_reorder(arena, earlier_id, later_id)` answers transitive
 reorderability queries over the analyzed hazard graph.
 
-`AirCirHazardCertificate` (`compiler/include/air/hazard_certificate.h`) is the
+`AirCirHazardCertificate` (`include/air/hazard_certificate.h`) is the
 scheduler-facing projection of that graph: `air_cir_build_hazard_certificate()`
 maps the block's CIR node ids to AIR value ids (recorded during lowering in
-`compiler/c23/frontend/cir_air.c`), keeps the direct hazard edges and closes
+`c23/frontend/cir_air.c`), keeps the direct hazard edges and closes
 them transitively. `AIR_SCHED_HAZARD_CERT_OFF=1` disables certificate
 production for before/after measurements. AIR's pre-RA scheduler consumes it
 through `AirSchedTarget.hazard_certs` in both the Apter-64 and the CSR
@@ -163,7 +163,7 @@ unchanged.
 
 ## 6. Migrated Producer/Consumer Path & Verification
 
-### Live C23 Migration (`compiler/c23/frontend/cir_air_shared.inc`)
+### Live C23 Migration (`c23/frontend/cir_air_shared.inc`)
 
 Every C23 function compiled by `aircc` / `airc23-fe` now stages its blocks,
 typed private local homes, and instructions into a TU-reused `AirCirArena`, and
@@ -202,7 +202,7 @@ byte-identical. Set `AIR_SHARED_CIR_VERIFY=1` to run live `air_cir_validate()`
 and `air_cir_analyze_hazards()` on every compiled C23 function, and
 `AIR_SHARED_CIR_TRACE=1` to print per-function node/home/hazard/lowered counts.
 
-### HolyC Bridge (`compiler/include/air/cir_holyc.h` & `block_lower.inc`)
+### HolyC Bridge (`include/air/cir_holyc.h` & `block_lower.inc`)
 
 `air/cir_holyc.h` maps HolyC `IC_*`, `RT_*`, and `ICF_LOCK_EXPR` nodes into the
 exact same `AirCirArena` / `AirCirNode` contract (with `_Static_assert` checks
@@ -212,10 +212,10 @@ through `air_cir_lower_node()` (`air_cir_policy_holyc_x64()`).
 
 ### Tests
 
-- `air_shared_cir_core` (`compiler/tests/shared_cir/test_shared_cir_core.c`)
-- `air_shared_cir_equivalence` (`compiler/tests/shared_cir/test_shared_cir_equivalence.c`)
-- `air_c23_shared_cir_migration` (`compiler/tests/shared_cir/check_shared_cir_migration.py`)
-- `air_c23_shared_cir` (C23 live JIT) and `compiler/tests/shared_cir/check.py`
+- `air_shared_cir_core` (`tests/shared_cir/test_shared_cir_core.c`)
+- `air_shared_cir_equivalence` (`tests/shared_cir/test_shared_cir_equivalence.c`)
+- `air_c23_shared_cir_migration` (`tests/shared_cir/check_shared_cir_migration.py`)
+- `air_c23_shared_cir` (C23 live JIT) and `tests/shared_cir/check.py`
   (supports C23 and HolyC; the monorepo `aiwn_holyc_shared_cir` test drives the
   HolyC side when `AIR_TEST_SHARED_CIR_TRACE` is on)
 
@@ -223,7 +223,7 @@ through `air_cir_lower_node()` (`air_cir_policy_holyc_x64()`).
 
 ### Current lowering
 
-- **C23** (`compiler/c23/frontend/cir_air.c`): `CIR_CALL` carries
+- **C23** (`c23/frontend/cir_air.c`): `CIR_CALL` carries
   `CIR_CALL_VARIADIC` and `nfixed`. `call()` records `AirCall.is_vararg` and
   `vararg_fixed` (ABI slots of the named prefix, including an implicit sret
   pointer). The argument values stay typed SSA values; the x86-64 AIR layout

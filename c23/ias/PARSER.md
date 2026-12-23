@@ -37,8 +37,8 @@ From the monorepo root, qualify the same assembler API in a Linux and
 MinGW-built test wrapper (Wine runs the PE build):
 
 ```sh
-ias=compiler/c23/ias
-probe=compiler/tests/c23/rv64-abi/ias_cli.c
+ias=c23/ias
+probe=tests/c23/rv64-abi/ias_cli.c
 w=$(mktemp -d)
 build_probe() {
   cc=$1

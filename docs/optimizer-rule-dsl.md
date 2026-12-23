@@ -556,12 +556,12 @@ contracts, including what happens to CFG, dominance and liveness facts.
 The bounded loop-PHI rule is an explicit exception: it may edit a proved
 existing header branch when the separate loop experiment is enabled. No rule
 does arbitrary graph matching or silently rewrites frontend memory or scope. A separate
-[opt-in named-edge probe](cfg-optin-named-edge.md) checks one transparent
+opt-in named-edge probe checks one transparent
 jump. Its edit consumes the exact taken predecessor and direct natural
 backedge proven from one unchanged CFG, without modifying the default pass
 or treating a structural edge as a value/alias proof.
 
-The [opt-in C23 private byte-loop copy rule](c23-private-copy.md) is a separate
+The opt-in C23 private byte-loop copy rule is a separate
 source-native consumer. It requires disjoint private objects, an exact bounded
 byte loop, and no induction-state live-out; no default path admits copy loops.
 The [AIR counted-loop memory idioms](air-loop-idioms.md) are the AIR-level
@@ -912,7 +912,7 @@ rule bridge_slot_branch
 end
 ```
 
-The [checked bridge rule](cfg-optin-bridge-branch.md) names one exact
+The checked bridge rule names one exact
 physical arm and resolves only the later conditional across one live
 slot-writing JMP/NEXT bridge. The native driver shares its one-attempt
 budget with the repeated-join rule. The checked proof and revalidation

@@ -1,7 +1,7 @@
 # AIR counted-loop memory idioms
 
 On this experimental branch the AIR loop-idiom pass is **on by default** for
-native source compilation (`compiler/include/air/cfg_loop_idiom.h`, entered
+native source compilation (`include/air/cfg_loop_idiom.h`, entered
 through `AirFunction.loop_idioms`). `--no-air-loop-idioms` turns it off and
 `--air-loop-idioms` turns it back on; the last flag wins. It is unavailable
 with `-O0`, debug information, kernel code model, LLVM output and LTO: an

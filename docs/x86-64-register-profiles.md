@@ -46,7 +46,7 @@ do not change.
 A structurally valid policy is **not** an executable custom ABI. There
 is no frontend switch or runtime selector, no new cleanup instruction,
 no host/guest bridge, and no flags or FS/GS operations. The
-[original TempleOS oracle](templeos-x64-abi.md) separately models its
+original TempleOS oracle separately models its
 fixed/caller cleanup selection and uses an original, tighter signed
 32760-byte bound. Its behavior is unchanged. For future configurable
 profiles, validate the lowering's supported classes and scratch/clobber

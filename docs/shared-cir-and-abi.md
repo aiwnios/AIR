@@ -9,15 +9,15 @@ serialization details do not describe an active standalone driver mode.
 ## A shared frontend pipeline, distinct source grammars
 
 See [common-typed-cir.md](common-typed-cir.md) for the concrete shared typed,
-effect-aware Apter CIR (`compiler/include/air/cir.h`, `compiler/src/cir.c`),
+effect-aware Apter CIR (`include/air/cir.h`, `src/cir.c`),
 its hazard model, the live C23 scalar arithmetic + load/store migration, and
-the HolyC bridge (`compiler/include/air/cir_holyc.h`).
+the HolyC bridge (`include/air/cir_holyc.h`).
 
 Use one `aircc` driver, target/ABI selection, compilation pipeline and
 Apter-backed CIR implementation. C and HolyC keep dialect-specific parsing,
 name lookup, type construction and diagnostic rules. The wrappers should
 select the dialect and build mode rather than own their own target backend.
-The [native build-tree endpoint](../../docs/BUILD_AND_TEST.md#native-unified-driver)
+The native build-tree endpoint
 already routes `aircc -std=holyc --jit` to the paired runtime, not to a
 unified CIR pipeline. Existing Aiwnios switches still belong to the separate
 legacy entry.
@@ -98,15 +98,15 @@ count. These facts describe today's hosted bridge, not the new legacy
 profile. Linux hosted HolyC uses GS for the guest task segment while libc
 keeps FS; other platforms have separate policy.
 
-The in-tree Linux x86-64 JIT offers an [explicit classic stack bridge](../../docs/BUILD_AND_TEST.md#call-a-trusted-classic-templeos-function-from-hosted-holyc)
+The in-tree Linux x86-64 JIT offers an explicit classic stack bridge
 for trusted fixed-word callees, including a synchronous cookie-bound callback
 into a specified hosted HolyC function. A separately
-[marked fixed-I64 definition](../../docs/BUILD_AND_TEST.md#emit-a-separate-classic-entry-from-a-holyc-definition)
+marked fixed-I64 definition
 can publish a second, compiler-generated classic entry alongside its native
 symbol. These are isolated edges, not a full ABI mode for HolyC declarations,
 function pointers or unrelated calls.
-AIRcc C's ELF SysV and Microsoft choices, and the separate [HolyC Windows
-object pilot](../../docs/HOLYC_NATIVE_WIN64_PILOT.md), do not switch the ABI of
+AIRcc C's ELF SysV and Microsoft choices, and the separate HolyC Windows
+object pilot, do not switch the ABI of
 the paired JIT or HCRT.
 
 Start with a fixed-arity integer/pointer function and no segment writes.

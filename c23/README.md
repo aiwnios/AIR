@@ -12,7 +12,7 @@ existing options, and routes linking through the selected host linker driver.
 the HolyC native ELF writer. There is no alternate copy in a tools tree.
 
 For the root native build, `aircc -std=holyc --jit` selects the paired
-[Aiwnios HolyC compiler](../holyc) and runs its matched HCRT directly.
+Aiwnios HolyC compiler and runs its matched HCRT directly.
 A standalone build does not provide that companion. Installation still
 places `aircc` in the binary directory and its C frontend, bundled headers,
 and Posit runtime archive in the AIRcc libexec directory.

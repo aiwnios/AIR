@@ -21,7 +21,7 @@ def stmt(text, ok=True):
     return bytes.fromhex(p.stdout.decode())
 
 # The independent byte vectors were emitted by MCST gas 2.41-29.023,
-# OpenE2K/binutils-gdb b4bebd94; some also appear in compiler/tests/test_e2k_encode.c.
+# OpenE2K/binutils-gdb b4bebd94; some also appear in tests/test_e2k_encode.c.
 matrix = {
     "nop 0": words(0, 0),
     "nop 5": words(0x280, 0),

@@ -8,7 +8,7 @@ textual specification, then install the profile on a thread-local stack for
 the scope that compiles a function.
 
 The subsystem was ported from the Aiwnios monorepo's AIR tree
-(`compiler/include/air/abi_profile.h`, `compiler/src/abi_profile.c`) into
+(`include/air/abi_profile.h`, `src/abi_profile.c`) into
 standalone AIR. It has no Aiwnios or HolyC header dependencies: only
 `<stdbool.h>`, `<stddef.h>`, `<stdint.h>`, `<ctype.h>`, `<stdio.h>`,
 `<stdlib.h>`, and `<string.h>`.

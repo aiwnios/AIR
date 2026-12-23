@@ -93,7 +93,7 @@ The optional reflection registry and its SDK header `<air/reflect.h>` are
 excluded from the default build. Configure with `-DAIR_ENABLE_REFLECTION=ON`
 to build and install them. To collect C type metadata explicitly in that build,
 pass `-freflection=FILE` for a single native x86-64 C object compilation.
-See [airdb's reflection usage](../docs/AIRDB_HOLYC_LIVE.md#interactive-debugger-repl-and-airreflect-integration).
+See airdb's reflection usage.
 
 [Backend guide: C and JVM emitters, memory profiles, and current limits](docs/jvm-backend.md).
 

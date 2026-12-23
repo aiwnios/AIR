@@ -43,7 +43,7 @@ def hits(values):
     return [(v, 1) for v in values]
 
 
-# Match the shared case in compiler/c23/frontend/lex.c's punctlen (the
+# Match the shared case in c23/frontend/lex.c's punctlen (the
 # punctuation whose second '=' makes a two-byte token).
 LEXER = hits((ord("!"), ord("*"), ord("/"), ord("="), ord("^")))
 SOURCES = {

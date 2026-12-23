@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible end-to-end verification for the Wasm-hosted AIRcc WASI pilot.
 
-Compiles compiler/tests/c23/wasi_pilot/fixture.c inside Node's WASI preview1
+Compiles tests/c23/wasi_pilot/fixture.c inside Node's WASI preview1
 runner using airc23-fe.wasm (C23 frontend + libair x86-64 codegen + IAS ELF
 emitter, all in-process with zero host compiler calls), then links and runs the
 emitted x86-64 ELF object outside WASI with harness.c and compares results,

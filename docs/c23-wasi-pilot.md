@@ -23,7 +23,7 @@ executable (`airc23-fe.wasm`).
      `cir_air_asm_proof.inc`) use in-memory `air_ias_assemble()` on WASI
      instead of `mkstemp`/`tmpfile`/`fork`/`execlp`.
 3. **Pure `wasi_snapshot_preview1` imports**:
-   - `compiler/c23/wasi_fs_shim.c` overrides Emscripten
+   - `c23/wasi_fs_shim.c` overrides Emscripten
      `libstandalonewasm`'s weak POSIX file syscall stubs (`__syscall_openat`,
      `__syscall_fstat64`, `__syscall_stat64`, `__syscall_lstat64`,
      `__syscall_newfstatat`, `__syscall_faccessat`, `__syscall_unlinkat`,
@@ -56,11 +56,11 @@ EM_CACHE=/tmp/neon-wasi-aircc-pilot/em-cache \
   cmake --build /tmp/neon-wasi-aircc-pilot/build-wasi --target airc23-fe
 
 # 3. Run end-to-end verification across -O0, -O1, -O2
-python3 compiler/tests/c23/wasi_pilot/test_wasi_pilot.py \
+python3 tests/c23/wasi_pilot/test_wasi_pilot.py \
   --work-dir /tmp/neon-wasi-aircc-pilot --opt all --skip-build
 ```
 
-The test harness (`compiler/tests/c23/wasi_pilot/`):
+The test harness (`tests/c23/wasi_pilot/`):
 - Validates that `airc23-fe.wasm` imports **only** `wasi_snapshot_preview1.*`
   functions (15 imports; zero `env.*` imports).
 - Runs `airc23-fe.wasm` inside `run_wasi.mjs` (`node:wasi`, `preview1`) with a
@@ -82,7 +82,7 @@ relocatable object from one freestanding C translation unit; the Wasm host is
 not the code target. Use an external native linker after compilation.
 
 ```sh
-python3 compiler/tests/c23/wasi_pilot/test_wasi_driver.py \
+python3 tests/c23/wasi_pilot/test_wasi_driver.py \
   --work-dir "$(mktemp -d)"
 ```
 

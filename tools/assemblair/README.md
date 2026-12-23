@@ -8,7 +8,7 @@ To exercise both clients, build `aircc airc23-fe` and run
 `ctest -R aiwn_assemblair_route`. GAS input under `aircc -fintegrated-as`
 uses the typed path where supported and the wider IAS parser otherwise.
 Native AIRcc defaults to external GNU `as` unless configured otherwise.
-See the [assembly routes and cutover status](../../../docs/assemblair-status.md).
+See the assembly routes and cutover status.
 
 In the matching HCRT, ordinary `asm { ... };` and `AsmBuf` use the real
 HolyC parser and pass resolved scalar, register, and simple base/index operands
@@ -28,7 +28,7 @@ shared HolyC path.
 Build from this directory without building Aiwnios or AIRcc:
 
 ```sh
-cmake -S compiler/tools/assemblair -B build-assemblair
+cmake -S tools/assemblair -B build-assemblair
 cmake --build build-assemblair
 ctest --test-dir build-assemblair
 build-assemblair/assemblair holyc 'MOV RAX,[RDI+RSI*8]'
@@ -129,7 +129,7 @@ some non-temporal transfers. The 20 VEX packed immediate shift forms use
 vvvv as the destination and ModR/M.reg as the opcode group; their source
 operand is register-only. The 51 reserved-vvvv unary compute and conversion
 forms use a same-width vector register or proven memory source, sometimes
-narrower for XMM, and optionally an imm8. See the [offline XED import](../../../docs/x64-xed-vex-import.md)
+narrower for XMM, and optionally an imm8. See the offline XED import
 for exact coverage and regeneration. The generated vector catalog includes
 1,015 descriptors: 487 VEX and 528 EVEX. Of the 416 packed EVEX compute
 forms, 343 use NDS (including 144 read/write-destination forms such as
@@ -260,7 +260,7 @@ python3 tools/gen_x64_opcodes.py generate-vex
 python3 tools/gen_x64_opcodes.py generate-vex --check
 ```
 
-The generated `compiler/c23/ias/x64_vex_forms.c` is checked in for bootstrap
+The generated `c23/ias/x64_vex_forms.c` is checked in for bootstrap
 and compiled into IAS. Builds need neither Python nor the CSV at runtime. Each
 registered vector descriptor has register and multiple memory examples
 in the GNU/LLVM byte oracle, for both standalone spellings and native IAS.
@@ -442,7 +442,7 @@ the existing guest assembler syntax or enables a new target for AIRcc.
 
 With the default RV64 table enabled, all 40 physical standalone
 mnemonics select their fixed bits from the checked-in
-`compiler/include/air/generated/rv64_storage_opcodes.inc`. The two zero-operand
+`include/air/generated/rv64_storage_opcodes.inc`. The two zero-operand
 spelling aliases keep their grammar and select ADDI (`nop`) or JALR
 (`ret`) from that same table. Guest-only rows do not widen the standalone
 parser; operand validation, symbolic fixups and object writing remain
@@ -564,7 +564,7 @@ assemblair rv64 program.s --elf --export entry --extern ext_fn -o program.o
 raw source-file (`<source> -o <output>`) and one-statement modes are unchanged.
 
 - **Shared writer:** Emission reuses the existing AIR integrated assembler
-  ELF writer (`compiler/c23/ias/ias_elf.c`, via `ias_elf_write_ex`)
+  ELF writer (`c23/ias/ias_elf.c`, via `ias_elf_write_ex`)
   through `elf_emit.c`. No second ELF serializer or machine emitter is
   introduced. `ias_elf_write` remains unchanged for AMD64 callers (including
   AIRcc). In `ias_elf_write_ex`, supported relocations are:

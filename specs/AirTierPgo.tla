@@ -1,8 +1,8 @@
 ----------------------------- MODULE AirTierPgo -----------------------------
 (*
  * Formal TLA+ specification of AIR's 3-tier JIT state machine
- * (compiler/src/tier.c) and thread-safe PGO profile container
- * (compiler/src/pgo.c).
+ * (src/tier.c) and thread-safe PGO profile container
+ * (src/pgo.c).
  *
  * Models:
  *   1. Wait-free CAS promotion: T0 -> COMPILING_T1 -> T1 -> COMPILING_T2 -> T2

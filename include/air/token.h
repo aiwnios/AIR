@@ -1,7 +1,7 @@
 /* Shared token record and token-stream interface for the C and HolyC
  * frontends.
  *
- * Tok is this record in the C frontend (compiler/c23/frontend/fe.h), and the
+ * Tok is this record in the C frontend (c23/frontend/fe.h), and the
  * HolyC C bootstrap lexer keeps one in CLexer for the token it last
  * returned. The record carries the fields the C preprocessing token needs
  * (spelling, source location, pragma/ISA payloads) plus neutral slots the

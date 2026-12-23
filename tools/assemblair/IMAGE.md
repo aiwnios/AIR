@@ -7,8 +7,8 @@ Native x64 HolyC uses AIR for a bounded fixed-operand byte API and the
 default raw AsmBuf and proved single-label compiled-inline routes for near
 CALL, JMP and Jcc. The checked x64 source contract is still explicit;
 native AArch64/RV64 guests use their shared fields without a new switch.
-See the [assembly routes and cutover status](../../../docs/assemblair-status.md)
-and the [x64 HolyC API and cutover inventory](../../docs/HOLYC_X64_ENCODE.md).
+See the assembly routes and cutover status
+and the x64 HolyC API and cutover inventory.
 
 ## Compiler layout
 
@@ -24,8 +24,8 @@ disassembly fallbacks. Staged T: drives and runtime asset packages include
 
 This separates compatibility syntax, opcode selection, debugger/disassembly
 tables and guest relocation handling (HolyC) from shared typed field
-packing and standalone syntax adapters (`compiler/tools/assemblair/`
-and `compiler/include/air/risc64_bits.h`). Assemblair's CLI handles explicit
+packing and standalone syntax adapters (`tools/assemblair/`
+and `include/air/risc64_bits.h`). Assemblair's CLI handles explicit
 x64, AArch64, RV64, s390x and E2K subsets, either one statement or a multiline
 source file yielding raw bytes with local-label fixups. For x64, AArch64 and
 RV64, `--elf` produces a relocatable little-endian ELF64 object via AIR's shared
@@ -66,7 +66,7 @@ not syntax adapters.
 
 Matching in-tree native x64 CMake builds initialize the existing HolyC
 opcode hash and decoder buckets from the pregenerated native
-compiler/src/x64_opcode_rows.c table. This is the original ordered guest
+src/x64_opcode_rows.c table. This is the original ordered guest
 row subset of the same CSV data, not a second opcode source. The bridge
 copies scalar row fields and the guest owns its alias and display
 strings. Other build configurations keep the generated X64Opcodes.HC
