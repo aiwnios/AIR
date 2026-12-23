@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "air/hazard_certificate.h"
+#include "abi_profile.h"
 
 #ifndef AIR_EXPERIMENTAL_E2K_UNROLL
 #define AIR_EXPERIMENTAL_E2K_UNROLL 0
@@ -28,6 +29,7 @@ typedef enum {
   AIR_BOOL = 3,
   AIR_F32 = 4,
   AIR_I8, AIR_U8, AIR_I16, AIR_U16, AIR_I32, AIR_U32,
+  AIR_V128, /* opaque 128-bit SIMD payload carried in an XMM home */
   AIR_TYPE_COUNT
 } AirType;
 
@@ -74,6 +76,22 @@ typedef enum {
 
 /* Two complete 16-byte reads then one write; alignment and overlap allowed. */
 typedef enum { AIR_VEC_AND=0, AIR_VEC_OR=1, AIR_VEC_XOR=2 } AirVecBitOp;
+/* Lane operations for AIR_V128_LANE_MEM. Addition/subtraction wrap inside
+ * each lane; min/max honour the signedness in their name. */
+typedef enum {
+  AIR_LANE_AND=0, AIR_LANE_OR=1, AIR_LANE_XOR=2,
+  AIR_LANE_ADD=3, AIR_LANE_SUB=4,
+  AIR_LANE_MIN_S=5, AIR_LANE_MIN_U=6,
+  AIR_LANE_MAX_S=7, AIR_LANE_MAX_U=8,
+  AIR_LANE_SHL=9, AIR_LANE_SHR=10, AIR_LANE_SAR=11,
+  /* Accumulate zero-extended 32-bit halves into 64-bit lanes. */
+  AIR_LANE_ADDW32_LO=12, AIR_LANE_ADDW32_HI=13,
+  AIR_LANE_MUL=14, /* low 16 bits of each lane product */
+  /* PMADDWD, then sign-extend the low/high 32-bit halves into 64-bit
+   * lanes and add them to the destination accumulator. */
+  AIR_LANE_MADDW_LO=15, AIR_LANE_MADDW_HI=16
+} AirVecLaneOp;
+enum { AIR_LANE_ACCUMULATE = 32 };
 #if AIR_EXPERIMENTAL_E2K_PACKED
 /* Modulo arithmetic within each lane, never carries across lanes. The
  * memory op snapshots both 16-byte inputs before writing any destination
@@ -85,6 +103,17 @@ typedef enum {
 } AirVecArithOp;
 #endif
 
+/* Provenance of an AIR_IMM. The numeric immediate alone never identifies a
+ * symbol: a value is a symbol identity only when this tag says so. Keep the
+ * tag disjoint from the value so no integer range can alias a symbol. */
+typedef enum {
+  AIR_SYMBOL_NONE = 0,
+  /* Wasm object function-table identity. symbol_id is the Wasm module symbol
+   * index; imm keeps the legacy encoded placeholder for consumers that do not
+   * interpret the tag. Only the Wasm object emitter reads this kind. */
+  AIR_SYMBOL_WASM_TABLE = 1
+} AirSymbolKind;
+
 typedef struct {
   AirOp op;
   AirType type;
@@ -93,6 +122,8 @@ typedef struct {
   uint64_t imm;
   int line;
   unsigned debug_location; /* opaque optional source location ID, zero means none */
+  AirSymbolKind symbol_kind; /* zero: imm is an ordinary number */
+  unsigned symbol_id;        /* symbol table index when symbol_kind != 0 */
 } AirValue;
 
 /* Identity fingerprint used to revalidate hazard certificates: a scheduled or
@@ -247,7 +278,10 @@ enum {
 /* Optional ISA features promised by the target, never inferred from the
  * compiler host. AVX2 includes OS support for saving the YMM state;
  * E2K_QP is the E8C2/v5 quad-packed instruction set. */
-enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u, AIR_FEATURE_E2K_QP = 4u };
+enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u, AIR_FEATURE_E2K_QP = 4u,
+       AIR_FEATURE_X64_FMA3_AOT = 8u, AIR_FEATURE_SSE4_1 = 16u,
+       AIR_FEATURE_FMA3 = 32u, AIR_FEATURE_BMI1 = 64u,
+       AIR_FEATURE_BMI2 = 128u, AIR_FEATURE_AVX512F = 256u };
 #if AIR_EXPERIMENTAL_E2K_SSA
 enum { AIR_E2K_SSA_FRAME = 1u };
 #endif
@@ -292,7 +326,32 @@ enum {
   AIR_X64_OPT_PRIVATE_SCALE_LICM = 4u,
   /* AOT: keep full bidirectional scheduling but skip e-graph rewriting.
    * Zero retains the existing AOT and JIT defaults for library callers. */
-  AIR_X64_OPT_NO_EGRAPH = 8u
+  AIR_X64_OPT_NO_EGRAPH = 8u,
+  /* Opt-in whole-function graph-coloring register allocation. The per-block
+   * linear scan remains the default and the fallback when the graph model
+   * declines a function. */
+  AIR_X64_OPT_GRAPH_REGALLOC = 16u,
+  /* The C AOT frontend can select the fast (is_aot=0) scheduling tier.
+   * Keep an explicit graph choice independent of scheduling without
+   * widening library JIT eligibility or changing its default. */
+  AIR_X64_OPT_GRAPH_FAST_AOT = 32u,
+  /* Recompute cheap spilled values (address constants) at each use instead
+   * of reserving a spill slot. Zero keeps the ordinary spill path. */
+  AIR_X64_OPT_REMAT = 64u,
+  /* Thread CFG edges through transparent forwarder chains beyond the
+   * always-on local forwarding, with a bounded number of rewrites. */
+  AIR_X64_OPT_CFG_THREAD = 128u,
+  /* Apply the documented x64 cost table to SELECT: branch when cheaper,
+   * and never speculate a call or memory-reading arm behind a cmov. */
+  AIR_X64_OPT_CMOV_COST = 256u,
+  /* Promote private block-local frame slots to SSA values inside their
+   * block. Zero keeps every local as ordinary frame memory. */
+  AIR_X64_OPT_LOCAL_SLOTS = 512u,
+  /* Emit one out-of-line function epilogue shared by all ordinary returns
+   * instead of repeating the callee-save pops in every return block. */
+  AIR_X64_OPT_SHARED_EPILOGUE = 1024u,
+  /* Opt-in V128 memory-home SSA (block_ssa.h). */
+  AIR_X64_OPT_VECTOR_SSA = 2048u
 };
 typedef struct {
   unsigned ssa_slots, ssa_folds, ssa_dead, licm_hoists;
@@ -307,9 +366,16 @@ typedef struct {
    * extra jumps inserted for broken fallthroughs, and branches inverted to
    * put a hot successor on the fallthrough path. */
   unsigned pgo_blocks_moved, pgo_extra_jmps, pgo_branch_inverted;
+  /* Opt-in graph-coloring allocation: functions that attempted it and
+   * functions where it committed (the rest stayed on the per-block scan). */
+  unsigned graph_regalloc_tried, graph_regalloc_done;
+  unsigned graph_merges, graph_home_defs, graph_call_splits, graph_max_degree;
+  unsigned remat_values, spill_slots, cfg_threads, cfg_blocks;
+  /* Vector memory-home SSA: homes found, forwarded reads, dead copies. */
+  unsigned vssa_homes, vssa_forwards, vssa_copies_dead, vssa_reg_phis;
 } AirX64OptStats;
 
-typedef struct {
+typedef struct AirFunction {
   AirValue *v;
   unsigned nv, vcap;
   AirBlock *block;
@@ -334,10 +400,15 @@ typedef struct {
   int is_vararg;
   int is_aot;
   uint8_t enable_unroll; /* Run bounded known-trip loop unroll before codegen. */
+  uint8_t heavy_opt;     /* Select the aggressive AOT bucket (Tier-3 caps). */
   int use_avx;
   uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
+  uint8_t loop_vectorize; /* Opt-in counted-loop vectorization (block_vectorize_counted.h). */
+  uint8_t loop_vectorize_unroll; /* Chunks per vector iteration; 0 keeps the AOT default. */
+  uint16_t loop_vectorize_max_values; /* Per-function code-growth cap; 0 keeps the default. */
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
-  uint8_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
+  uint16_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
+  uint8_t native_schedule_full; /* AOT only: full native scheduler without e-graph. */
   AirX64OptStats *x64_opt_stats; /* Optional borrowed pre-scheduler statistics. */
   /* Optional x64 encoder-native DWARF state stream. A negative register
      sets CFA (rsp-entry= -1, rsp-after-push= -2, rbp= -3) or is one of
@@ -356,7 +427,7 @@ typedef struct {
   uint8_t x64_realign_rsp; /* accept 8-byte incoming stack, keep outgoing stack 16-byte aligned */
   uint8_t x64_no_sse, x64_no_x87; /* prohibit compiler-generated FP/SIMD instructions */
   uint8_t use_cfg_analysis;  /* Enable bounded CFG refinement in RISC layout. */
-  uint8_t target_features;   /* AIR_FEATURE_*; zero keeps baseline ISA. */
+  uint16_t target_features;  /* AIR_FEATURE_*; zero keeps baseline ISA. */
   uint8_t has_setjmp;        /* Calls setjmp/getcontext: frame must outlive tail calls. */
   uint16_t e2k_code_page_offset; /* RX entry mod 4096; keep congruent at load. */
   /* Logical frame-home bounds relative to the function's frame base:
@@ -409,6 +480,11 @@ typedef struct {
   uint8_t e2k_packed_bulk; /* Source request: 0/1, 2/4/8/16/32 independent QP. */
   uint8_t e2k_packed_private; /* Internal result of the AOT private-frame proof. */
 #endif
+  /* Optional borrowed per-function ABI descriptor. Takes precedence over the
+   * thread-local air_abi_current_profile() scope; NULL falls back to that
+   * scope and then to the target's native descriptor. No ownership transfer,
+   * including when copying the IR. */
+  const AirAbiProfile *abi_profile;
 } AirFunction;
 
 /* Inline assembly blobs and pinned physical registers act as opaque scheduling

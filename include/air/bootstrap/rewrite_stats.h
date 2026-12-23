@@ -22,6 +22,8 @@ enum {
   AIR_RULE_STAT_add_self_shift,
   AIR_RULE_STAT_cancel_sub_self_add,
   AIR_RULE_STAT_cancel_sub_self_sub,
+  AIR_RULE_STAT_cancel_shared_addend,
+  AIR_RULE_STAT_cancel_shared_minuend,
   AIR_RULE_STAT_add_neg_to_sub,
   AIR_RULE_STAT_sub_neg_to_add,
   AIR_RULE_STAT_factor_mul_add,

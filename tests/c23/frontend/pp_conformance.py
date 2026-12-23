@@ -197,6 +197,14 @@ valid
         '#define D(x) defined(x)\n#define SIZE 1\n#if __has_embed("data.bin" limit(D(SIZE)))\n#endif\n', "defined", "both"),
 }
 
+# The #if evaluator is recursive descent: pathological nesting must produce a
+# diagnostic instead of exhausting the C stack. 40k levels overflowed the
+# stack before the depth guard, in both release and sanitizer builds.
+CASES["deep-if-expression-nesting"] = (
+    "6.10.1",
+    "#if " + "(" * 40000 + "1" + ")" * 40000 + "\n#endif\n",
+    "expression nesting exceeds implementation limit", "")
+
 # GNU extensions have a dialect-sensitive result and are normally compared
 # without -pedantic-errors (Clang also diagnoses the comma extension then).
 GNU_PACK_SOURCE = r"""

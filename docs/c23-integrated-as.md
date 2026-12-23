@@ -1,12 +1,16 @@
-# Experimental integrated assembler for AIRcc
+# Integrated assembler for AIRcc
 
-`aircc -fintegrated-as -c main.c -o main.o` selects AIR's internal
-Linux x86-64 ELF assembler. It also selects the internal assembler for
-inline-assembly size and relocation measurement. An unsupported input
-fails rather than invoking an external assembler. `-fno-integrated-as`
-selects the existing external path, which remains the stock default while
-compatibility is expanded. To select the internal assembler by default in
-your own build, configure with `-DAIR_C23_DEFAULT_INTEGRATED_AS=ON`.
+On native x86-64 ELF, `aircc` uses AIR's internal assembler by default.
+Ordinary C `-c` is handed to the frontend once with `--emit-air-obj`, which
+writes an ELF relocatable object directly (the same assembler also measures
+inline-assembly sizes and relocations). `-fno-integrated-as` selects the
+external path. Raw `.s`/`.S` input still goes through the assembler text
+parser, and constructs outside its subset fall back to GNU `as` with a note
+under `-v`; `-fintegrated-as` makes such input a hard error instead. The
+external path also remains for `-g` (GNU as synthesizes DWARF function
+records the integrated writer does not), `-m16`, assembler pass-through
+flags, non-x86 targets, and an explicit `--air-as=`. Configure with
+`-DAIR_C23_DEFAULT_INTEGRATED_AS=OFF` to restore the external default.
 
 AIR already encodes normal compiler-generated x86-64 instructions. The
 integrated assembler reads those bytes, resolves symbols, and writes
@@ -17,12 +21,14 @@ resulting objects are also usable by Clang and system linkers. This does
 not imply compatibility between GCC GIMPLE, LLVM bitcode, and AIR's LTO
 representation.
 
-The initial scope is native x86-64 ELF, not arbitrary GAS syntax, 32-bit
-or 16-bit assembly, or arbitrary assembler options. In this mode AIRcc
-rejects raw-assembly debug generation and assembler pass-through flags.
-Unsupported instructions and directives are errors; debug, ELF metadata
-and relocation directives must not be discarded silently. `-S` still
-writes textual assembly.
+The scope is native x86-64 ELF, not arbitrary GAS syntax, 32-bit or
+16-bit assembly, or arbitrary assembler options. With an explicitly
+selected integrated assembler AIRcc rejects raw-assembly debug generation
+and assembler pass-through flags. Unsupported instructions and directives
+are errors in that mode; debug, ELF metadata and relocation directives
+must not be discarded silently. `-S` still writes textual assembly, and
+its inline-assembly measurement uses the external assembler because the
+text is assembled outside AIRcc.
 
 Supported compiler-generated metadata includes common `.cfi_*` rules
 in `.eh_frame` and numbered `.file` / `.loc` directives for DWARF source

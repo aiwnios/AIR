@@ -8,7 +8,7 @@ import shutil
 import subprocess as sp
 import tempfile
 
-CSV = Path(__file__).resolve().parents[2] / "holyc" / "asm" / "X64_ops_extra.csv"
+CSV = Path(__file__).resolve().parents[2] / "specs" / "isa" / "X64_ops_extra.csv"
 
 
 def command(argv, cwd):

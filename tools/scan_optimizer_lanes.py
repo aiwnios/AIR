@@ -24,8 +24,8 @@ import sys
 import tempfile
 from collections import defaultdict
 
-RULE_FILE = "compiler/src/rules/optimizer.airrule"
-GENERATOR = "compiler/tools/gen_optimizer_rules.py"
+RULE_FILE = "src/rules/optimizer.airrule"
+GENERATOR = "tools/gen_optimizer_rules.py"
 
 
 def git_show(repo: str, branch: str, path: str) -> str | None:

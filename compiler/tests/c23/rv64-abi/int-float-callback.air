@@ -1,4 +1,0 @@
-fn forward f64 u64 %cb u64 %u0 f64 %f0 u64 %u1 f64 %f1 u64 %u2 f64 %f2 u64 %u3 f64 %f3 u64 %u4 f64 %f4 u64 %u5 f64 %f5 u64 %u6 f64 %f6 u64 %u7 f64 %f7 u64 %u8 f64 %f8
-  .reg .f64 %result;
-  call.f64 %result, %cb, %u0, %f0, %u1, %f1, %u2, %f2, %u3, %f3, %u4, %f4, %u5, %f5, %u6, %f6, %u7, %f7, %u8, %f8;
-  ret %result;

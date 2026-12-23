@@ -66,6 +66,9 @@ static void vm_cond_signal(AirVmCond *c) { cnd_signal(c); }
 static void vm_cond_broadcast(AirVmCond *c) { cnd_broadcast(c); }
 static void vm_thread_yield(void) { thrd_yield(); }
 #  endif
+#else
+/* No host thread to yield in the single-threaded VM. */
+static void vm_thread_yield(void) {}
 #endif
 
 /* A small mutex wrapper: a real mutex with threads, a no-op otherwise. */
@@ -383,6 +386,46 @@ static void vm_v128_bin(unsigned aux, const uint8_t *lhs, const uint8_t *rhs,
   }
 }
 
+static void vm_vec_lane(unsigned aux, unsigned width, unsigned bytes,
+                        const uint8_t *base, const uint8_t *rhs, uint8_t *dst) {
+  unsigned lane = aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+  uint64_t mask = width == 8 ? ~UINT64_C(0) : (UINT64_C(1) << (width * 8)) - 1;
+  for (unsigned off = 0; off < bytes; off += width) {
+    uint64_t x = 0, y = 0, r;
+    memcpy(&x, base + off, width);
+    memcpy(&y, rhs + off, width);
+    switch (lane) {
+    case AIR_LANE_AND: r = x & y; break;
+    case AIR_LANE_OR:  r = x | y; break;
+    case AIR_LANE_XOR: r = x ^ y; break;
+    case AIR_LANE_ADD: r = (x + y) & mask; break;
+    case AIR_LANE_SUB: r = (x - y) & mask; break;
+    case AIR_LANE_MIN_S:
+    case AIR_LANE_MAX_S: {
+      unsigned sh = 64 - width * 8;
+      int64_t sx = (int64_t)(x << sh) >> sh, sy = (int64_t)(y << sh) >> sh;
+      r = (uint64_t)(lane == AIR_LANE_MIN_S ? (sx < sy ? sx : sy)
+                                           : (sx > sy ? sx : sy));
+      break;
+    }
+    default:
+      r = lane == AIR_LANE_MIN_U ? (x < y ? x : y) : (x > y ? x : y);
+      break;
+    }
+    memcpy(dst + off, &r, width);
+  }
+}
+
+static void vm_v128_lane(unsigned aux, unsigned width, const uint8_t *base,
+                         const uint8_t *rhs, uint8_t *dst) {
+  vm_vec_lane(aux, width, 16, base, rhs, dst);
+}
+
+static void vm_v256_lane(unsigned aux, unsigned width, const uint8_t *base,
+                         const uint8_t *rhs, uint8_t *dst) {
+  vm_vec_lane(aux, width, 32, base, rhs, dst);
+}
+
 static void vm_v128_cmp(unsigned aux, const uint8_t *lhs, const uint8_t *rhs,
                         uint8_t *dst) {
   unsigned lane = 1u << (aux % 3u); /* 1, 2 or 4 bytes */
@@ -540,14 +583,15 @@ static char *dup_cstr(const char *s) {
 #define VM_ATOMIC_LOAD(p) (*(p))
 #endif
 
-static int vm_multithreaded(const AirBcVm *vm) {
-  return vm && vm->shared && VM_ATOMIC_LOAD(&vm->shared->nthreads) > 1;
-}
 static void vm_heap_lock(AirBcVm *vm) {
-  if (vm_multithreaded(vm)) vm_lock((AirVmLock *)vm->shared->alloc_lock);
+  /* Unconditional: the number of attached threads can change while a heap
+   * operation is in flight.  Keying the lock on a live count let a 2 -> 1
+   * transition skip the unlock (leaking a held mutex) and a 1 -> 2
+   * transition run unlocked against a locked peer. */
+  vm_lock((AirVmLock *)vm->shared->alloc_lock);
 }
 static void vm_heap_unlock(AirBcVm *vm) {
-  if (vm_multithreaded(vm)) vm_unlock((AirVmLock *)vm->shared->alloc_lock);
+  vm_unlock((AirVmLock *)vm->shared->alloc_lock);
 }
 
 static void vm_refresh_shared(AirBcVm *vm) {
@@ -595,7 +639,7 @@ static AirInterpretStatus shared_register_import(AirVmShared *sh,
   return AIR_INTERPRET_OK;
 }
 
-/* Find (or create) the host mutex/condition pair for a guest address. */
+#if AIR_VM_HAVE_THREADS
 /* Record that this thread uses a blocking object; the reference is dropped
  * when the thread handle is freed. Called with sync_lock held. */
 static void vm_sync_ref_locked(AirBcVm *vm, AirVmSync *sync) {
@@ -613,7 +657,9 @@ static void vm_sync_ref_locked(AirBcVm *vm, AirVmSync *sync) {
   refs[vm->nsync_refs++] = sync;
   ++sync->users;
 }
+#endif
 
+/* Find (or create) the host mutex/condition pair for a guest address. */
 static AirVmSync *vm_sync_find(AirBcVm *vm, uint64_t addr, int create) {
 #if !AIR_VM_HAVE_THREADS
   (void)vm; (void)addr; (void)create;
@@ -803,8 +849,12 @@ static AirInterpretStatus host_cond_wait(AirBcVm *vm, void *ctx,
   vm_mutex_lock(&cond->mutex);
   vm_mutex_unlock(&mutex->mutex);
   vm_cond_wait(&cond->cond, &cond->mutex);
-  vm_mutex_lock(&mutex->mutex);
+  /* Release the condition mutex before re-acquiring the guest mutex.
+   * host_cond_signal() takes cond->mutex while its caller holds the guest
+   * mutex; holding both in the opposite order here deadlocks.  The predicate
+   * is re-checked by the caller under the guest mutex, so no wakeup is lost. */
   vm_mutex_unlock(&cond->mutex);
+  vm_mutex_lock(&mutex->mutex);
   return AIR_INTERPRET_OK;
 #endif
 }
@@ -844,9 +894,7 @@ static AirInterpretStatus host_thread_yield(AirBcVm *vm, void *ctx,
                                             const uint64_t *args, size_t argc,
                                             uint64_t *result) {
   (void)vm; (void)ctx; (void)args; (void)argc;
-#if AIR_VM_HAVE_THREADS
   vm_thread_yield();
-#endif
   *result = 0;
   return AIR_INTERPRET_OK;
 }
@@ -897,25 +945,36 @@ AirVmShared *air_vm_shared_create(const AirVmConfig *config, AirInterpretStatus 
   sh->jit_free = config ? config->jit_free : NULL;
   sh->jit_ctx = config ? config->jit_ctx : NULL;
 
-  /* Pre-register exact posit32/posit64 arithmetic intrinsics as host imports. */
-  shared_register_import(sh, "__air_posit32_add", host_posit32_add, NULL, NULL);
-  shared_register_import(sh, "__air_posit32_sub", host_posit32_sub, NULL, NULL);
-  shared_register_import(sh, "__air_posit32_mul", host_posit32_mul, NULL, NULL);
-  shared_register_import(sh, "__air_posit32_div", host_posit32_div, NULL, NULL);
-  shared_register_import(sh, "__air_posit64_add", host_posit64_add, NULL, NULL);
-  shared_register_import(sh, "__air_posit64_sub", host_posit64_sub, NULL, NULL);
-  shared_register_import(sh, "__air_posit64_mul", host_posit64_mul, NULL, NULL);
-  shared_register_import(sh, "__air_posit64_div", host_posit64_div, NULL, NULL);
-
-  /* Blocking primitives available to multi-threaded guests. */
-  shared_register_import(sh, "__air_futex_wait", host_futex_wait, NULL, NULL);
-  shared_register_import(sh, "__air_futex_wake", host_futex_wake, NULL, NULL);
-  shared_register_import(sh, "__air_mutex_lock", host_mutex_lock, NULL, NULL);
-  shared_register_import(sh, "__air_mutex_unlock", host_mutex_unlock, NULL, NULL);
-  shared_register_import(sh, "__air_cond_wait", host_cond_wait, NULL, NULL);
-  shared_register_import(sh, "__air_cond_signal", host_cond_signal_fn, NULL, NULL);
-  shared_register_import(sh, "__air_cond_broadcast", host_cond_broadcast_fn, NULL, NULL);
-  shared_register_import(sh, "__air_thread_yield", host_thread_yield, NULL, NULL);
+  /* Pre-register exact posit32/posit64 arithmetic intrinsics and the
+   * blocking primitives available to multi-threaded guests. A failed
+   * registration leaves the address space incomplete, so propagate it. */
+  static const struct { const char *name; AirVmHostFn fn; } builtin_imports[] = {
+    {"__air_posit32_add", host_posit32_add},
+    {"__air_posit32_sub", host_posit32_sub},
+    {"__air_posit32_mul", host_posit32_mul},
+    {"__air_posit32_div", host_posit32_div},
+    {"__air_posit64_add", host_posit64_add},
+    {"__air_posit64_sub", host_posit64_sub},
+    {"__air_posit64_mul", host_posit64_mul},
+    {"__air_posit64_div", host_posit64_div},
+    {"__air_futex_wait", host_futex_wait},
+    {"__air_futex_wake", host_futex_wake},
+    {"__air_mutex_lock", host_mutex_lock},
+    {"__air_mutex_unlock", host_mutex_unlock},
+    {"__air_cond_wait", host_cond_wait},
+    {"__air_cond_signal", host_cond_signal_fn},
+    {"__air_cond_broadcast", host_cond_broadcast_fn},
+    {"__air_thread_yield", host_thread_yield},
+  };
+  for (size_t i = 0; i < sizeof builtin_imports / sizeof builtin_imports[0]; ++i) {
+    AirInterpretStatus st = shared_register_import(
+        sh, builtin_imports[i].name, builtin_imports[i].fn, NULL, NULL);
+    if (st != AIR_INTERPRET_OK) {
+      air_vm_shared_release(sh);
+      if (error) *error = st;
+      return NULL;
+    }
+  }
   return sh;
 }
 
@@ -1377,7 +1436,13 @@ AirInterpretStatus air_vm_map_data(AirBcVm *vm, unsigned data_idx, uint64_t gues
   vm_heap_lock(vm);
   if (data_idx >= sh->data_cap) {
     size_t next_cap = sh->data_cap ? sh->data_cap : 8u;
-    while (next_cap <= data_idx) next_cap *= 2u;
+    while (next_cap <= data_idx) {
+      if (next_cap > SIZE_MAX / 2u) { vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY; }
+      next_cap *= 2u;
+    }
+    if (next_cap > SIZE_MAX / sizeof *sh->data_bases) {
+      vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY;
+    }
     uint64_t *next = realloc(sh->data_bases, next_cap * sizeof *next);
     if (!next) { vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY; }
     memset(next + sh->data_cap, 0, (next_cap - sh->data_cap) * sizeof *next);
@@ -1454,16 +1519,30 @@ int air_vm_tls_addr(const AirBcVm *vm, unsigned tls_idx, uint64_t *addr_out) {
 AirInterpretStatus air_vm_map_tls(AirBcVm *vm, unsigned tls_idx, uint64_t offset) {
   if (!vm) return AIR_INTERPRET_INVALID;
   AirVmShared *sh = vm->shared;
+  vm_heap_lock(vm);
   if (tls_idx >= sh->tls_cap) {
     size_t next_cap = sh->tls_cap ? sh->tls_cap : 8u;
-    while (next_cap <= tls_idx) next_cap *= 2u;
+    while (next_cap <= tls_idx) {
+      if (next_cap > SIZE_MAX / 2u) { vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY; }
+      next_cap *= 2u;
+    }
+    if (next_cap > SIZE_MAX / sizeof *sh->tls_offsets) {
+      vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY;
+    }
     uint64_t *next = realloc(sh->tls_offsets, next_cap * sizeof *next);
-    if (!next) return AIR_INTERPRET_NO_MEMORY;
+    if (!next) { vm_heap_unlock(vm); return AIR_INTERPRET_NO_MEMORY; }
     sh->tls_offsets = next;
     sh->tls_cap = next_cap;
   }
+  /* Indices between the high-water mark and this one were never mapped: they
+   * must read as zero instead of stale table contents. */
+  if (sh->ntls <= tls_idx) {
+    memset(&sh->tls_offsets[sh->ntls], 0,
+           ((size_t)tls_idx + 1u - sh->ntls) * sizeof *sh->tls_offsets);
+    sh->ntls = (size_t)tls_idx + 1u;
+  }
   sh->tls_offsets[tls_idx] = offset;
-  if (sh->ntls <= tls_idx) sh->ntls = (size_t)tls_idx + 1u;
+  vm_heap_unlock(vm);
   return AIR_INTERPRET_OK;
 }
 
@@ -1585,6 +1664,7 @@ static AirInterpretStatus vm_alloc_locked(AirBcVm *vm,
   if (!size) size = 8u;
   if (align < 8u) align = 8u;
   size_t payload = align_up(size, 8u);
+  if (payload < size) return AIR_INTERPRET_NO_MEMORY; /* rounding wrapped */
   if (payload < AIR_VM_MIN_PAYLOAD) payload = AIR_VM_MIN_PAYLOAD; /* holds free links */
   size_t hdr_size = sizeof(GuestAllocHdr);
   if (payload > SIZE_MAX - hdr_size - sizeof(uint64_t))
@@ -1715,7 +1795,10 @@ static AirVmLock *vm_stripe(AirBcVm *vm, uint64_t addr) {
 
 static uint64_t vm_mem_load(const AirBcVm *vm, size_t addr, unsigned width) {
   const uint8_t *p = vm->mem_base + addr;
-  if (!vm_multithreaded(vm) || (addr % width) != 0) return read_le(p, width);
+  /* Naturally aligned guest words always use real atomics: the thread count
+   * is dynamic, so "currently single-threaded" is not a stable property and
+   * must never downgrade an atomic to a plain access. */
+  if ((addr % width) != 0) return read_le(p, width);
 #if defined(__GNUC__) || defined(__clang__)
   switch (width) {
   case 1: return __atomic_load_n((const uint8_t *)p, __ATOMIC_RELAXED);
@@ -1730,7 +1813,7 @@ static uint64_t vm_mem_load(const AirBcVm *vm, size_t addr, unsigned width) {
 
 static void vm_mem_store(const AirBcVm *vm, size_t addr, unsigned width, uint64_t val) {
   uint8_t *p = vm->mem_base + addr;
-  if (!vm_multithreaded(vm) || (addr % width) != 0) { write_le(p, width, val); return; }
+  if ((addr % width) != 0) { write_le(p, width, val); return; }
 #if defined(__GNUC__) || defined(__clang__)
   switch (width) {
   case 1: __atomic_store_n((uint8_t *)p, (uint8_t)val, __ATOMIC_RELAXED); break;
@@ -1764,19 +1847,6 @@ static AirInterpretStatus vm_atomic_rmw(AirBcVm *vm, uint64_t addr, unsigned wid
     return AIR_INTERPRET_INVALID;
   if (!range_ok(vm->mem_size, addr, width)) return AIR_INTERPRET_MEMORY_BOUNDS;
   uint8_t *p = vm->mem_base + (size_t)addr;
-  if (!vm_multithreaded(vm)) {
-    uint64_t old = read_le(p, width), next = old;
-    switch (op) {
-    case AIR_RMW_ADD: next = old + operand; break;
-    case AIR_RMW_SUB: next = old - operand; break;
-    case AIR_RMW_AND: next = old & operand; break;
-    case AIR_RMW_OR:  next = old | operand; break;
-    default:          next = old ^ operand; break;
-    }
-    write_le(p, width, mask_width(next, width));
-    *old_out = old;
-    return AIR_INTERPRET_OK;
-  }
 #if defined(__GNUC__) || defined(__clang__)
   if ((addr % width) == 0) {
     atomic_thread_fence(memory_order_seq_cst);
@@ -1813,12 +1883,6 @@ static AirInterpretStatus vm_atomic_cas(AirBcVm *vm, uint64_t addr, unsigned wid
     return AIR_INTERPRET_INVALID;
   if (!range_ok(vm->mem_size, addr, width)) return AIR_INTERPRET_MEMORY_BOUNDS;
   uint8_t *p = vm->mem_base + (size_t)addr;
-  if (!vm_multithreaded(vm)) {
-    uint64_t cur = read_le(p, width);
-    if (cur == mask_width(expected, width)) write_le(p, width, mask_width(replacement, width));
-    *old_out = cur;
-    return AIR_INTERPRET_OK;
-  }
 #if defined(__GNUC__) || defined(__clang__)
   if ((addr % width) == 0) {
     atomic_thread_fence(memory_order_seq_cst);
@@ -1847,11 +1911,6 @@ static AirInterpretStatus vm_atomic_exchange(AirBcVm *vm, uint64_t addr, unsigne
     return AIR_INTERPRET_INVALID;
   if (!range_ok(vm->mem_size, addr, width)) return AIR_INTERPRET_MEMORY_BOUNDS;
   uint8_t *p = vm->mem_base + (size_t)addr;
-  if (!vm_multithreaded(vm)) {
-    *old_out = read_le(p, width);
-    write_le(p, width, value);
-    return AIR_INTERPRET_OK;
-  }
 #if defined(__GNUC__) || defined(__clang__)
   if ((addr % width) == 0) {
     switch (width) {
@@ -1877,7 +1936,7 @@ static AirInterpretStatus vm_atomic_load(AirBcVm *vm, uint64_t addr, unsigned wi
     return AIR_INTERPRET_INVALID;
   if (!range_ok(vm->mem_size, addr, width)) return AIR_INTERPRET_MEMORY_BOUNDS;
   const uint8_t *p = vm->mem_base + (size_t)addr;
-  if (!vm_multithreaded(vm) || (addr % width) != 0) {
+  if ((addr % width) != 0) {
     *value_out = read_le(p, width);
     return AIR_INTERPRET_OK;
   }
@@ -2328,25 +2387,11 @@ static int maybe_try_jit(AirBcVm *vm, unsigned fn_idx) {
   if (e->import_idx != AIR_VM_IMPORT_NONE || !e->fn) return 0;
   if (!vm->jit_compile || !air_vm_host_supports_jit()) return 0;
 
-  if (!vm_multithreaded(vm)) {
-    if (e->jit_attempted) return 0;
-    if (vm->mode == AIR_VM_MODE_AUTO && e->exec_count < e->hot_threshold) return 0;
-    e->jit_attempted = 1;
-    AirVmCompiledFn compiled = NULL;
-    void *handle = NULL;
-    AirInterpretStatus st = vm->jit_compile(vm->jit_ctx, e->fn, fn_idx, &compiled, &handle);
-    if (st == AIR_INTERPRET_OK && compiled) {
-      e->jit_handle = handle;
-      vm_entry_store(e, compiled);
-      return 1;
-    }
-    return 0;
-  }
-
-  /* Multi-threaded: exactly one compiler per function, then an atomic
-   * publish. Other threads either reuse the published entry or stay in the
-   * interpreter for this call. The compiler runs under jit_lock, so a JIT
-   * callback must not re-enter the same VM's tiering APIs. */
+  /* Always serialize compilation/publication through jit_lock: the number of
+   * attached threads is dynamic, so "currently single-threaded" cannot justify
+   * bypassing the lock. Exactly one compiler per function, then an atomic
+   * publish; other threads reuse the published entry or stay interpreted.
+   * A JIT callback must not re-enter the same VM's tiering APIs. */
   if (vm->mode == AIR_VM_MODE_AUTO &&
       VM_ATOMIC_LOAD(&e->exec_count) < e->hot_threshold)
     return 0;
@@ -2560,6 +2605,25 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
           goto cleanup;
         }
         x = fr->slots[v->imm].word;
+        /* Fuse a local, adjacent scalar compare only when at least one
+         * operand is this VGET and both operands have been produced. Keep
+         * the actual operand order (not slot value first) and charge each
+         * original instruction before computing its result. */
+        if (i + 1u < bend && i + 1u < f->nv) {
+          const AirValue *cmp = &vals[i + 1u];
+          if (cmp->op == AIR_ICMP && (cmp->a == i || cmp->b == i) &&
+              cmp->a >= bstart && cmp->a <= i &&
+              cmp->b >= bstart && cmp->b <= i) {
+            scratch[i - bstart] = x;
+            status = vm_consume_fuel(vm, bounded);
+            if (status != AIR_INTERPRET_OK) goto cleanup;
+            scratch[i + 1u - bstart] =
+                vm_eval_icmp((AirCc)cmp->aux, scratch[cmp->a - bstart],
+                             scratch[cmp->b - bstart]);
+            ++i;
+            continue;
+          }
+        }
         break;
       case AIR_VSET:
         if (v->imm >= fr->nslots) { status = AIR_INTERPRET_INVALID; goto cleanup; }
@@ -2741,6 +2805,52 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         x = a;
         break;
       }
+      case AIR_V128_LANE_MEM: {
+        uint8_t base[16], rvec[16], out[16];
+        int accumulate = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
+        status = air_vm_read(vm, accumulate ? a : rhs, base, sizeof base);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        status = air_vm_read(vm, accumulate ? rhs : c, rvec, sizeof rvec);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        vm_v128_lane((unsigned)v->aux, (unsigned)v->imm, base, rvec, out);
+        status = air_vm_write(vm, a, out, sizeof out);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        x = a;
+        break;
+      }
+      case AIR_V256_LANE_MEM: {
+        uint8_t base[32], rvec[32], out[32];
+        int accumulate = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
+        status = air_vm_read(vm, accumulate ? a : rhs, base, sizeof base);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        status = air_vm_read(vm, accumulate ? rhs : c, rvec, sizeof rvec);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        vm_v256_lane((unsigned)v->aux, (unsigned)v->imm, base, rvec, out);
+        status = air_vm_write(vm, a, out, sizeof out);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        x = a;
+        break;
+      }
+      case AIR_X64_V256_CMP: {
+        uint8_t lhs[32], rvec[32], out[32];
+        status = air_vm_read(vm, rhs, lhs, sizeof lhs);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        status = air_vm_read(vm, c, rvec, sizeof rvec);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        vm_v128_cmp((unsigned)v->aux, lhs, rvec, out);
+        vm_v128_cmp((unsigned)v->aux, lhs + 16, rvec + 16, out + 16);
+        status = air_vm_write(vm, a, out, sizeof out);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        x = a;
+        break;
+      }
+      case AIR_X64_V256_MOVEMASK: {
+        uint8_t src[32];
+        status = air_vm_read(vm, a, src, sizeof src);
+        if (status != AIR_INTERPRET_OK) goto cleanup;
+        x = vm_v128_movemask(src) | (vm_v128_movemask(src + 16) << 16);
+        break;
+      }
       case AIR_X64_V128_CMP: {
         uint8_t lhs[16], rvec[16], out[16];
         status = air_vm_read(vm, rhs, lhs, sizeof lhs);
@@ -2817,28 +2927,13 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         break;
       case AIR_BITOP: {
         unsigned op = ((unsigned)v->aux >> 1) & 3u;
-        int lock = (v->aux & 1) != 0;
         int64_t bit = (int64_t)rhs;
         int64_t byte_off = bit >> 3;
         unsigned bit_idx = (unsigned)(bit & 7);
         uint64_t target = (uint64_t)((int64_t)a + byte_off);
         unsigned mask = 1u << bit_idx;
-        if (!lock && !vm_multithreaded(vm)) {
-          uint64_t byte_val = 0;
-          status = air_vm_load_scalar(vm, target, 1u, 0, 0, &byte_val);
-          if (status != AIR_INTERPRET_OK) goto cleanup;
-          x = (byte_val & mask) ? 1u : 0u;
-          if (op == 1) byte_val |= mask;      /* BTS */
-          else if (op == 2) byte_val &= ~mask;/* BTR */
-          else if (op == 3) byte_val ^= mask; /* BTC */
-          if (op) {
-            status = air_vm_store_scalar(vm, target, 1u, 0, byte_val);
-            if (status != AIR_INTERPRET_OK) goto cleanup;
-          }
-          break;
-        }
-        /* Byte atomics are always naturally aligned, so a byte-wide
-         * fetch operation is atomic even in multi-threaded mode. */
+        /* Byte atomics are always naturally aligned, so a byte-wide fetch
+         * operation is atomic regardless of the live thread count. */
         if (!range_ok(vm->mem_size, target, 1u)) {
           status = AIR_INTERPRET_MEMORY_BOUNDS;
           goto cleanup;
@@ -3118,8 +3213,8 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
       }
       case AIR_WASM_AOT_YIELD: {
         /* Bounded coroutine model: a registered __aiwn_yield host import owns
-         * the park/wake decision; otherwise yield the host thread once and
-         * resume with the next-task operand. The SSA value is unused by the
+         * the park/wake decision; otherwise yield the host thread when available
+         * and resume with the next-task operand. The SSA value is unused by the
          * HolyC lowering (AiwnWasmYield returns U0). */
         int yield_import = air_vm_find_import(vm, "__aiwn_yield");
         if (yield_import >= 0) {

@@ -9,11 +9,20 @@
 extern "C" {
 #endif
 
-/* Unified ABI, calling-convention, and TLS-model descriptor shared across
- * C23, HolyC JIT/AOT, and cross-target drivers. Keeping these knobs in a
- * single value-type struct lets compiler passes and HolyC #exe{} blocks
- * inspect or switch contracts (e.g. aiwnios-sysv -> templeos-native for
- * ISO builds) without scattering target-specific conditionals. */
+/* Unified ABI, calling-convention, and TLS-model descriptor.
+ *
+ * The descriptor is a value type: it describes argument/result register
+ * files, callee-saved sets, stack shape, cleanup ownership, variadic policy,
+ * an optional argc register, and the TLS model. AIR itself does not consume
+ * it in code generation; a client (for example a language frontend or a
+ * vendor runtime) owns the mapping from a profile to emitted code. Keeping
+ * the knobs in one struct lets passes and scopes inspect or switch contracts
+ * without scattering target-specific conditionals.
+ *
+ * Every field is reproducible from a textual specification:
+ *   [preset][,key=value...]
+ * See air_abi_profile_parse() for the complete key list. Register lists use
+ * '+', '|', or ':' as their inner separator because ',' separates keys. */
 
 enum {
   AIR_ABI_MAX_ARG_REGS = 8,
@@ -21,8 +30,9 @@ enum {
   AIR_ABI_NAME_CAP = 48,
   AIR_ABI_PROFILE_STACK_DEPTH = 32,
   AIR_ABI_REG_NONE = -1,
-  /* Dedicated sentinel for x86-64 %ah used by Aiwnios custom SysV to carry
-   * the HolyC variadic argument count without clobbering %al/%rax. */
+  /* Dedicated sentinel for x86-64 %ah. It is not a general-purpose register
+   * id: it names the high byte of %rax used by some guests to carry a
+   * variadic argument count without clobbering %al. */
   AIR_ABI_REG_AH = 16
 };
 
@@ -43,13 +53,13 @@ typedef enum {
 } AirStackCleanup;
 
 typedef enum {
-  /* Host OS/runtime TLS (e.g. C11/C23 _Thread_local or POSIX/pthread TLS). */
+  /* Host OS/runtime TLS (e.g. C11 _Thread_local or POSIX/pthread TLS). */
   AIR_TLS_HOST = 0,
-  /* Legacy Aiwnios peephole rewriting of HolyC Fs/Gs accesses into helper
-   * calls or thread-local C variables (preserves HCRT/legacy compat). */
+  /* Guest peephole rewriting of segmented accesses into helper calls or
+   * thread-local C variables (preserves legacy guest compatibility). */
   AIR_TLS_FS_PEEPHOLE = 1,
   /* Real architectural %fs: / %gs: segment-prefix memory accesses (required
-   * when compiling a native TempleOS ISO or bare-metal kernel from HolyC). */
+   * when compiling a bare-metal or ring-0 guest image). */
   AIR_TLS_FS_GS_REAL = 2,
   /* Standard ELF initial/global-dynamic execution model (PIC/DSO safe). */
   AIR_TLS_GLOBAL_EXEC = 3,
@@ -60,9 +70,9 @@ typedef enum {
 } AirTlsModel;
 
 typedef enum {
-  AIR_ABI_AIWNIOS_SYSV = 0,
-  AIR_ABI_TEMPLEOS_PEEPHOLE = 1,
-  AIR_ABI_TEMPLEOS_NATIVE = 2,
+  AIR_ABI_AIWNIOS_SYSV = 0,  /* guest SysV variant: %ah argc + peephole TLS */
+  AIR_ABI_TEMPLEOS_PEEPHOLE = 1, /* classic stack convention, hosted TLS */
+  AIR_ABI_TEMPLEOS_NATIVE = 2,   /* classic stack convention, real FS/GS */
   AIR_ABI_SYSV = 3,
   AIR_ABI_MS = 4,
   AIR_ABI_AAPCS64 = 5,
@@ -108,11 +118,35 @@ typedef struct {
   AirTlsModel tls_model;
 } AirAbiProfile;
 
+struct AirFunction;
+
+/* Optional embedder hook: resolve a per-function ABI when the function has no
+ * explicit AirFunction.abi_profile attachment. Return non-zero and fill `out`
+ * to apply it. The pointer is the AirFunction being compiled; a client that
+ * includes air/ir.h can cast it to `const AirFunction *`. */
+typedef int (*AirAbiFunctionResolver)(const struct AirFunction *f,
+                                      AirAbiProfile *out, void *context);
+
+/* Install (or clear with NULL) the resolver for this thread. Precedence for a
+ * compiled function: AirFunction.abi_profile, then this resolver, then the
+ * thread-local profile stack, then the target's native descriptor. */
+void air_abi_set_function_resolver(AirAbiFunctionResolver resolver, void *context);
+
+/* Run the installed resolver, if any. Returns 1 when it produced a profile. */
+int air_abi_resolve_function(const struct AirFunction *f, AirAbiProfile *out);
+
+/* Check a profile against a stack-machine backend (Wasm, JVM). Such a backend
+ * passes every argument as a local/operand-stack word, so push_all_args
+ * describes the only passing model and is accepted either way, while a
+ * register argument file cannot be expressed. Returns NULL when usable, or a
+ * static reason string. */
+const char *air_abi_stack_machine_reject(const AirAbiProfile *p);
+
 /* Initialize `out` from one of the built-in presets. */
 void air_abi_profile_init_preset(AirAbiPreset preset, AirAbiProfile *out);
 
 /* Return the default ABI preset for a target architecture and language mode.
- * Non-HolyC modes and non-x86-64 targets always select their native ABI. */
+ * Non-guest modes and non-x86-64 targets always select their native ABI. */
 AirAbiPreset air_abi_default_preset(AirAbiArch arch, int is_holyc);
 
 /* Name / parsing helpers. Parse functions return 0 on success, -1 on error. */
@@ -121,21 +155,64 @@ const char *air_abi_preset_name(AirAbiPreset preset);
 const char *air_tls_model_name(AirTlsModel model);
 const char *air_abi_argc_reg_name(int8_t reg);
 
+int air_abi_arch_parse(const char *spec, AirAbiArch *out);
 int air_tls_model_parse(const char *spec, AirTlsModel *out);
 
 /* Parse an ABI specification of the form `[preset][,key=value...]` into `out`.
- * NULL, empty string, or "default" selects air_abi_default_preset(arch, is_holyc).
- * Recognized keys: tls, argc-reg, stack-cleanup, stack-align, red-zone,
- * shadow-space, variadic-fp-in-gpr, push-args, int-args, fp-args. */
+ * NULL, empty string, or "default" selects air_abi_default_preset(arch,
+ * is_holyc). The first token may also be a preset name on its own.
+ *
+ * Recognized keys (all optional, later keys win):
+ *   arch=x86_64|aarch64|riscv64|s390x|e2k|airbc|wasm32|wasm64
+ *   name=TEXT
+ *   tls=host|fs-peephole|fs-gs-real|global-exec|local-exec|emulated
+ *   argc-reg=none|ah|REG
+ *   stack-cleanup=caller|callee
+ *   stack-align=N (power of two, 1..256)
+ *   red-zone=N (0..4096)
+ *   shadow-space=N (0..4096)
+ *   variadic-fp-in-gpr=0|1
+ *   push-args=0|1
+ *   holyc-mode=0|1
+ *   int-args=LIST | N       (N is shorthand for the first N preset regs)
+ *   fp-args=LIST  | N
+ *   int-rets=LIST
+ *   fp-rets=LIST
+ *   callee-saved-gpr=LIST   (replaces the mask)
+ *   callee-saved-fp=LIST
+ *
+ * LIST is '+', '|', or ':' separated. An entry is a register name, a decimal
+ * register id, or a 0x-prefixed mask literal. Register names accept the
+ * x86-64 GPR names (rax..r15, plus 32-bit aliases), xmmN/vN/fN for FP banks,
+ * and xN/rN/aN/sN generics. Values are validated by
+ * air_abi_profile_validate(). */
 int air_abi_profile_parse(const char *spec, AirAbiArch arch, int is_holyc,
                           AirAbiProfile *out, char *err, size_t err_cap);
 
-/* Thread-local active-profile stack so HolyC #exe{} blocks can push a
- * temporary ABI/TLS contract (e.g. templeos-native) and pop back cleanly. */
-int air_abi_push_profile(const AirAbiProfile *profile);
+/* Convenience: parse a specification and push it as the active profile.
+ * On failure the profile stack is unchanged. */
+int air_abi_push_spec(const char *spec, AirAbiArch arch, int is_holyc,
+                      char *err, size_t err_cap);
+
+/* Validate register counts, ids, uniqueness, stack alignment, argc register,
+ * and return/save disjointness. Returns 0 when valid; -1 with a message in
+ * err otherwise. */
+int air_abi_profile_validate(const AirAbiProfile *p, char *err, size_t err_cap);
+
+/* Thread-local active-profile stack so scopes (for example a directive block)
+ * can push a temporary ABI/TLS contract and pop back cleanly. The empty stack
+ * returns the fallback profile (AIR_ABI_SYSV unless a client replaces it with
+ * air_abi_set_fallback_profile). */int air_abi_push_profile(const AirAbiProfile *profile);
 int air_abi_pop_profile(void);
 const AirAbiProfile *air_abi_current_profile(void);
+/* Number of explicitly pushed profiles. Zero means the fallback profile is
+ * active; a target can use this to keep its native descriptor on the empty
+ * stack and honor a client profile only when one is pushed. */
+unsigned air_abi_profile_depth(void);
 void air_abi_reset_profile_stack(void);
+/* Replace the profile returned by an empty stack. Passing NULL restores the
+ * built-in AIR_ABI_SYSV fallback. */
+int air_abi_set_fallback_profile(const AirAbiProfile *profile);
 
 /* Format a concise single-line summary of `p` into `buf`. */
 int air_abi_profile_format(const AirAbiProfile *p, char *buf, size_t cap);

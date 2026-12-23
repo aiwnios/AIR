@@ -49,11 +49,20 @@ if "$candidate" -std=gnu23 -mlong-double-64 -c "$tmp/x87.c" -o "$tmp/bad.o" 2>"$
     echo 'binary64 mode silently emitted x87 for an explicit extended signature' >&2
     exit 1
 fi
+# With -mlong-double-64, GCC's _Float64x is binary128. Check the actual
+# calling convention and the low significand bit, not just acceptance.
 printf '%s\n' '_Float64x wide(_Float64x x) { return x; }' >"$tmp/f128.c"
-if "$candidate" -std=gnu23 -mlong-double-64 -c "$tmp/f128.c" -o "$tmp/bad.o" 2>"$tmp/errors"; then
-    echo 'silently miscompiled a binary128 signature in binary64 mode' >&2
-    exit 1
-fi
+cat >"$tmp/f128-host.c" <<'C'
+extern _Float64x wide(_Float64x);
+int main(void) {
+    __float128 input=0x1.0000000000000000000000000001p0Q;
+    _Float64x result=wide((_Float64x)input);
+    return sizeof(result)!=16 || (__float128)result!=input;
+}
+C
+"$candidate" -std=gnu23 -mlong-double-64 -c "$tmp/f128.c" -o "$tmp/f128.o"
+"$host" -std=gnu2x -mlong-double-64 "$tmp/f128-host.c" "$tmp/f128.o" -o "$tmp/f128"
+"$tmp/f128"
 printf '%s\n' 'long double use_sse(long double x) { return x; }' >"$tmp/sse.c"
 if "$candidate" -std=gnu23 -mlong-double-64 -mno-sse -c "$tmp/sse.c" -o "$tmp/bad.o" 2>"$tmp/errors"; then
     echo 'silently emitted a binary64 SSE signature with SSE disabled' >&2

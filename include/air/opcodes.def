@@ -113,3 +113,31 @@ AIR_OPCODE(AIR_X64_BMI, x64_bmi)
 /* x86 spin-loop hint with compiler memory ordering, no hardware fence,
  * operands, result, or architectural register clobber. */
 AIR_OPCODE(AIR_X64_PAUSE, x64_pause)
+/* Target-independent 16-byte lane-wise memory operation used by counted-loop
+ * vectorization. a=dst (or accumulator), b=lhs, c=rhs; aux=AirVecLaneOp with
+ * bit 5 meaning accumulate into a; imm=lane bytes. Every read completes before
+ * the write, so unaligned and exactly-overlapping addresses are allowed.
+ * Returns dst. */
+AIR_OPCODE(AIR_V128_LANE_MEM, v128_lane_mem)
+
+/* Explicit, single-rounding IEEE a*b+c at F32/F64. This is a native IR
+ * operation, not a contraction hint and not an AIRBC opcode. */
+AIR_OPCODE(AIR_FMA, fma)
+/* Native packed F32/F64 accumulation: a is the addend and destination,
+ * b/c are multipliers. Read 3 complete 16-byte vectors before writing a. */
+AIR_OPCODE(AIR_V128_FMA_ACCUM_MEM, v128_fma_accum_mem)
+/* 256-bit AVX2 form of the lane memory operation. Same operands and aux
+ * encoding as v128_lane_mem but 32 bytes wide; requires OS-enabled YMM
+ * state. Returns dst. */
+AIR_OPCODE(AIR_V256_LANE_MEM, v256_lane_mem)
+/* 256-bit AVX2 compare/movemask pair for mask-producing loops. cmp writes a
+ * 32-byte lane mask (a=dst, b=lhs, c=rhs, aux=eq8/16/32); movemask reads 32
+ * bytes (a=src) and returns one bit per byte. */
+AIR_OPCODE(AIR_X64_V256_CMP, x64_v256_cmp)
+AIR_OPCODE(AIR_X64_V256_MOVEMASK, x64_v256_movemask)
+/* Register-carried 128-bit values for vector SSA: load a 16-byte home into an
+ * XMM value, store it back, or combine two XMM values into a memory home
+ * (a=dst, b/c=values, aux=AirVecBitOp). */
+AIR_OPCODE(AIR_V128_LOAD, v128_load)
+AIR_OPCODE(AIR_V128_STORE, v128_store)
+AIR_OPCODE(AIR_V128_BIN_RR, v128_bin_rr)

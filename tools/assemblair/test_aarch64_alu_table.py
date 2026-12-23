@@ -10,10 +10,10 @@ import sys
 import tempfile
 
 tool = Path(sys.argv[1]).resolve()
-root = Path(__file__).resolve().parents[3]
+root = Path(__file__).resolve().parents[2]
 gen = root / "tools/gen_aarch64_assemblair.py"
-source = root / "compiler/holyc/asm/AArch64_ops.csv"
-output = root / "compiler/tools/assemblair/aarch64_forms.inc"
+source = root / "specs/isa/AArch64_ops.csv"
+output = root / "tools/assemblair/aarch64_forms.inc"
 base = os.environ.get("ASSEMBLAIR_A64_LEGACY")
 if base:
     base = Path(base).resolve(strict=True)

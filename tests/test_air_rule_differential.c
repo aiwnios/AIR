@@ -151,7 +151,7 @@ static uint64_t type_mask(AirType t) {
 enum {
   FAM_SAME, FAM_ZERO_LEFT, FAM_BIN_IMM, FAM_MUL_POW2, FAM_NESTED_ADD,
   FAM_XOR_LITERAL, FAM_MASK_EQ, FAM_COMMON_MASK, FAM_COVERED, FAM_EXT_PAIR,
-FAM_MINMAX_PAIR, FAM_SELECT_NEG_ZERO, FAM_MINMAX_ABSORB, FAM_MINMAX_BOUND, FAM_MINMAX_ORDER, FAM_MINMAX_NEG_SUM, FAM_SUB_SELF, FAM_NEG_PAIR, FAM_MUL_FACTOR, FAM_MUL_SELF, FAM_MUL_DOUBLE_NEG, FAM_SHL_SUB_FACTOR, FAM_ICMP_EXT,
+FAM_MINMAX_PAIR, FAM_SELECT_NEG_ZERO, FAM_MINMAX_ABSORB, FAM_MINMAX_BOUND, FAM_MINMAX_ORDER, FAM_MINMAX_NEG_SUM, FAM_SUB_SELF, FAM_SHARED_DIFF, FAM_NEG_PAIR, FAM_MUL_FACTOR, FAM_MUL_SELF, FAM_MUL_DOUBLE_NEG, FAM_SHL_SUB_FACTOR, FAM_ICMP_EXT,
   FAM_DOUBLE, FAM_SELF_CMP, FAM_NESTED_SHIFT, FAM_UDIV_POW2, FAM_UMOD_POW2,
   FAM_NESTED_EXT, FAM_DEMORGAN, FAM_BIT_SELECT, FAM_ROOT, FAM_MASKED_CMP,
   FAM_MIXED_EXT, FAM_SHR_CMP, FAM_CHAIN_CMP, FAM_MASK_OR_CMP,
@@ -332,6 +332,20 @@ static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
     val(o, AIR_SUB, ty, 0, inner, 0, 0);
     end(o);
     for (unsigned i = 0; i < 3; i++) o->args[i] = draw(in);
+    break;
+  }
+  case FAM_SHARED_DIFF: {
+    const AirOp inner = (AirOp)(p & 0xff);
+    const int flip_left = !!(p & 0x100), flip_right = !!(p & 0x200);
+    const unsigned shared_right = p & 0x400 ? 3 : 0;
+    begin(o, 4);
+    for (unsigned i = 0; i < 4; i++) o->v[i].type = ty;
+    unsigned lhs = val(o, inner, ty, flip_left ? 1 : 0, flip_left ? 0 : 1, 0, 0);
+    unsigned rhs = val(o, inner, ty, flip_right ? 2 : shared_right,
+                       flip_right ? shared_right : 2, 0, 0);
+    val(o, AIR_SUB, ty, lhs, rhs, 0, 0);
+    end(o);
+    for (unsigned i = 0; i < 4; i++) o->args[i] = draw(in);
     break;
   }
   case FAM_NEG_PAIR: { /* ADD(NEG(y), x) / ADD(x, NEG(y)) / SUB(x, NEG(y)) */
@@ -842,6 +856,14 @@ static const ExprRule EXPR_RULES[] = {
   {"cancel_sub_self_add", FAM_SUB_SELF, AIR_ADD | 0x100, 0, 1},
   {"cancel_sub_self_sub", FAM_SUB_SELF, AIR_SUB},
   {"cancel_sub_self_sub", FAM_SUB_SELF, AIR_SUB | 0x100, 0, 1},
+  {"cancel_shared_addend", FAM_SHARED_DIFF, AIR_ADD},
+  {"cancel_shared_addend", FAM_SHARED_DIFF, AIR_ADD | 0x100},
+  {"cancel_shared_addend", FAM_SHARED_DIFF, AIR_ADD | 0x200},
+  {"cancel_shared_addend", FAM_SHARED_DIFF, AIR_ADD | 0x300},
+  {"cancel_shared_addend", FAM_SHARED_DIFF, AIR_ADD | 0x400, 0, 1},
+  {"cancel_shared_minuend", FAM_SHARED_DIFF, AIR_SUB},
+  {"cancel_shared_minuend", FAM_SHARED_DIFF, AIR_SUB | 0x400, 0, 1},
+  {"cancel_shared_minuend", FAM_SHARED_DIFF, AIR_SUB | 0x300, 0, 1},
   {"add_neg_to_sub", FAM_NEG_PAIR, AIR_ADD},
   {"add_neg_to_sub", FAM_NEG_PAIR, AIR_ADD | 0x100},
   {"sub_neg_to_add", FAM_NEG_PAIR, AIR_SUB},

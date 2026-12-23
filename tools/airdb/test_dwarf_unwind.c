@@ -77,6 +77,41 @@ static void build_eh_frame(Buf *b, const uint8_t *fde_insns, size_t fde_len) {
   for (unsigned i = 0; i < 4; ++i) b->bytes[loc_field + i] = (uint8_t)(pcrel >> (i * 8));
 }
 
+/* CIE augmentation "z" without "R": the FDE still carries z augmentation
+ * data, which must be skipped even though fde_encoding defaults to absptr. */
+static void build_eh_frame_z_only(Buf *b, const uint8_t *fde_aug, size_t aug_len) {
+  b->len = 0;
+  size_t length_field = b->len;
+  put32(b, 0);
+  size_t cie_body = b->len;
+  put32(b, 0);      /* CIE id */
+  put8(b, 1);       /* version */
+  put8(b, 'z'); put8(b, 0);
+  put_uleb(b, 1);   /* code alignment */
+  put_sleb(b, -8);  /* data alignment */
+  put8(b, 16);      /* return address register */
+  put_uleb(b, 0);   /* CIE augmentation data length */
+  put8(b, 0x0c); put_uleb(b, 7); put_uleb(b, 8); /* def_cfa rsp, 8 */
+  put8(b, 0x90); put_uleb(b, 1);                 /* offset rip, 1*data_align */
+  size_t cie_end = b->len;
+  uint32_t cie_len = (uint32_t)(cie_end - cie_body);
+  for (unsigned i = 0; i < 4; ++i) b->bytes[length_field + i] = (uint8_t)(cie_len >> (i * 8));
+
+  size_t fde_len_field = b->len;
+  put32(b, 0);
+  size_t fde_body = b->len;
+  put32(b, (uint32_t)fde_body);
+  put8(b, 0); /* absptr initial location is 8 bytes; build it from FDE_PC */
+  for (unsigned i = 1; i < 8; ++i) put8(b, (uint8_t)((uint64_t)FDE_PC >> (i * 8)));
+  put32(b, FDE_RANGE);
+  put32(b, 0);
+  put_uleb(b, aug_len);
+  for (size_t i = 0; i < aug_len; ++i) put8(b, fde_aug[i]);
+  size_t fde_end = b->len;
+  uint32_t len = (uint32_t)(fde_end - fde_body);
+  for (unsigned i = 0; i < 4; ++i) b->bytes[fde_len_field + i] = (uint8_t)(len >> (i * 8));
+}
+
 typedef struct {
   uint8_t mem[4096];
 } Stack;
@@ -179,6 +214,22 @@ int main(void) {
     0x0f, 3, 0x77, 8, 0x06, /* def_cfa_expression: rsp+8 then deref */
   };
   expect_failure(deref_expr, sizeof deref_expr, "def_cfa_expression");
+
+  /* 'z' CIE without 'R': FDE augmentation data must still be skipped. The
+   * data is a valid CFI sequence (def_cfa_expression breg7-64 + nops); if it
+   * is executed the CFA becomes rsp-64 instead of the CIE's rsp+8. */
+  {
+    const uint8_t fde_aug[] = {0x02, 0x77, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    Buf b;
+    build_eh_frame_z_only(&b, fde_aug, sizeof fde_aug);
+    AirdbCfi *cfi = airdb_cfi_open(b.bytes, b.len, SEC_ADDR, 0);
+    assert(cfi);
+    AirdbRegisters regs = entry_regs();
+    uint64_t cfa = 0;
+    assert(airdb_cfi_cfa(cfi, regs.rip, &regs, &cfa));
+    assert(cfa == STACK_BASE + 8);
+    airdb_cfi_close(cfi);
+  }
 
   /* No FDE for the PC. */
   {

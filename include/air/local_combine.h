@@ -50,6 +50,45 @@ static void air_local_new_use(AirLocalUses *u, unsigned id) {
   if (u->ready) u->user[id]=-2;
 }
 
+/* Shared immediates can still be strength-reduced when every use in the
+ * function is the same rewriteable operation with the immediate as its
+ * right operand: then the literal can be replaced once for all of them.
+ * Scans all blocks because an IMM defined here may be used later. */
+static int air_local_imm_users_are(const AirFunction *f, unsigned imm,
+                                   AirOp op, AirType type) {
+  for (unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    for (unsigned j=b->start;j<b->end;j++) {
+      const AirValue *v=&f->v[j];
+      int n=air_arity(v->op);
+      if (n>=1 && v->a==imm && !(v->op==op && v->type==type && n==2 && v->b==imm)) return 0;
+      if (n>=2 && v->b==imm && !(v->op==op && v->type==type && v->b==imm)) return 0;
+      if (n==3 && v->c==imm) return 0;
+      if (v->op==AIR_CALL) {
+        const AirCall *call=&f->calls[v->aux];
+        if (!call->is_short && v->a==imm) return 0;
+        for (unsigned q=0;q<call->nargs;q++)
+          if (f->call_args[call->arg_start+q].val==imm) return 0;
+        if (call->has_vargc_val && call->vargc_val==imm) return 0;
+      }
+    }
+    if (air_exit_has_value(b->exit) && b->result==imm) return 0;
+  }
+  return 1;
+}
+
+/* Rewrite every user of a shared IMM after its payload was replaced. */
+static void air_local_rewrite_imm_users(AirFunction *f, unsigned imm, AirOp from,
+                                        AirOp to) {
+  for (unsigned k=0;k<f->nb;k++) {
+    AirBlock *b=&f->block[k];
+    for (unsigned j=b->start;j<b->end;j++) {
+      AirValue *v=&f->v[j];
+      if (v->op==from && v->b==imm) v->op=to;
+    }
+  }
+}
+
 static unsigned air_local_other(const AirValue *v, unsigned id, int commutes) {
   if (v->b==id) return v->a;
   if (commutes && v->a==id) return v->b;
@@ -59,6 +98,9 @@ static unsigned air_local_other(const AirValue *v, unsigned id, int commutes) {
 static void air_local_imm(AirValue *v, uint64_t bits) {
   v->op=AIR_IMM;
   v->imm=bits;
+  /* A folded number is not the symbol identity the old value may have had. */
+  v->symbol_kind=AIR_SYMBOL_NONE;
+  v->symbol_id=0;
 }
 
 typedef struct { uint64_t zero, one; } AirLocalBits;
@@ -115,6 +157,58 @@ static AirLocalBits air_local_bits(const AirFunction *f, const AirValue *v) {
   return air_local_bits_depth(f,v,4);
 }
 
+/* x*a (+/-) x*b -> x*(a (+/-) b) in the ring modulo 2^width.
+ * Match the same evaluated value ID, not equal source expressions. Both
+ * products must become dead. Reuse the LATER input row so late operands
+ * dominate their new use; don't move, retry, or remove operand evaluations.
+ * Narrow legalization interposes SEXT/ZEXT on each product. Look past
+ * those only when the root feeds a single final extension of no more bits.
+ * That outer extension still supplies the exact signed/unsigned result.
+ * This rule excludes literal, checked, high-half, and floating products. */
+static inline int air_local_factor_products(AirFunction *f, const AirBlock *blk,
+                                            AirLocalUses *uses, unsigned i,
+                                            unsigned observed_bytes, unsigned observer) {
+  AirValue *v=&f->v[i];
+  unsigned l=v->a, r=v->b, lp=l, rp=r;
+  if (l==r || l<blk->start || r<blk->start || l>=i || r>=i || v->aux) return 0;
+  if (observed_bytes) {
+    const AirValue *le=&f->v[l], *re=&f->v[r];
+    if ((le->op!=AIR_ZEXT && le->op!=AIR_SEXT) ||
+        (re->op!=AIR_ZEXT && re->op!=AIR_SEXT) ||
+        le->type!=v->type || re->type!=v->type ||
+        (le->aux!=1 && le->aux!=2 && le->aux!=4) ||
+        (re->aux!=1 && re->aux!=2 && re->aux!=4) ||
+        (unsigned)le->aux<observed_bytes || (unsigned)re->aux<observed_bytes) return 0;
+    lp=le->a; rp=re->a;
+  }
+  /* Avoid stretching live ranges through long unrelated computations. */
+  if (lp==rp || lp<blk->start || rp<blk->start || lp>=i || rp>=i ||
+      i-(lp<rp?lp:rp)>16u) return 0;
+  const AirValue *p=&f->v[lp], *q=&f->v[rp];
+  if (p->op!=AIR_MUL || q->op!=AIR_MUL || p->aux || q->aux ||
+      p->type!=v->type || q->type!=v->type) return 0;
+  unsigned x, a, b;
+  if (p->a==q->a)      { x=p->a; a=p->b; b=q->b; }
+  else if (p->a==q->b) { x=p->a; a=p->b; b=q->a; }
+  else if (p->b==q->a) { x=p->b; a=p->a; b=q->b; }
+  else if (p->b==q->b) { x=p->b; a=p->a; b=q->a; }
+  else return 0;
+  if (a==b || f->v[x].type!=v->type || f->v[a].type!=v->type ||
+      f->v[b].type!=v->type || f->v[x].op==AIR_IMM ||
+      f->v[a].op==AIR_IMM || f->v[b].op==AIR_IMM ||
+      !air_local_only_user(uses,f,blk,l,i) || !air_local_only_user(uses,f,blk,r,i) ||
+      (observed_bytes && (!air_local_only_user(uses,f,blk,i,observer) ||
+                          !air_local_only_user(uses,f,blk,lp,l) ||
+                          !air_local_only_user(uses,f,blk,rp,r)))) return 0;
+  unsigned sum=l>r?l:r;
+  if (x>=i || a>=sum || b>=sum) return 0;
+  f->v[sum]=(AirValue){.op=v->op,.type=v->type,.a=a,.b=b,
+                        .line=v->line,.debug_location=v->debug_location};
+  v->op=AIR_MUL; v->a=x; v->b=sum;
+  air_local_new_use(uses,x); air_local_new_use(uses,a); air_local_new_use(uses,b);
+  return 1;
+}
+
 /* Saturating upper bound for a nonnegative signed-32 candidate. Use
  * only full-width modular ADD/MUL whose two recursively bounded operands
  * cannot overflow even unsigned 64-bit arithmetic. Any unknown, negative,
@@ -149,6 +243,10 @@ static inline unsigned air_local_extend(AirFunction *f, const AirBlock *b,
   if (air_int_width(ext->type)!=64 || air_is_float_type(v->type)) return i;
   unsigned width=(unsigned)ext->aux;
   if (width!=1 && width!=2 && width!=4) return i;
+  if ((v->op==AIR_ADD || v->op==AIR_SUB) && air_int_width(v->type)==64 &&
+      (f->v[v->a].op==AIR_ZEXT || f->v[v->a].op==AIR_SEXT) &&
+      (f->v[v->b].op==AIR_ZEXT || f->v[v->b].op==AIR_SEXT))
+    air_local_factor_products(f,b,uses,ext->a,width,i);
   if (air_is_boolean(v) && air_int_width(v->type)==64) return ext->a;
   if (air_int_width(v->type)==64) {
     AirLocalBits bits=air_local_bits(f,v);
@@ -181,17 +279,23 @@ static inline unsigned air_local_extend(AirFunction *f, const AirBlock *b,
 static inline int air_local_equal_inputs(const AirFunction *f, const AirValue *v,
                                          unsigned *out_x, unsigned *out_y) {
   const AirValue *a=&f->v[v->a], *b=&f->v[v->b];
-  if (v->aux>AIR_CC_NE || a->op!=b->op ||
-      (a->op!=AIR_ADD && a->op!=AIR_SUB && a->op!=AIR_XOR)) return 0;
+  if (v->aux>AIR_CC_NE || a->op!=b->op) return 0;
   unsigned width=air_int_width(a->type);
   if (!width || air_int_width(b->type)!=width) return 0;
-  int commutes=a->op!=AIR_SUB;
   unsigned x,y;
-  if (a->a==b->a) { x=a->b; y=b->b; }
-  else if (a->b==b->b) { x=a->a; y=b->a; }
-  else if (commutes && a->a==b->b) { x=a->b; y=b->a; }
-  else if (commutes && a->b==b->a) { x=a->a; y=b->b; }
-  else return 0;
+  if (a->op==AIR_BNOT || a->op==AIR_NEG) {
+    /* Both wrappers are bijections modulo the width, so equality of the
+     * results is equality of the operands. Ordering is excluded above. */
+    x=a->a; y=b->a;
+    if (x==UINT32_MAX || y==UINT32_MAX) return 0;
+  } else if (a->op==AIR_ADD || a->op==AIR_SUB || a->op==AIR_XOR) {
+    int commutes=a->op!=AIR_SUB;
+    if (a->a==b->a) { x=a->b; y=b->b; }
+    else if (a->b==b->b) { x=a->a; y=b->a; }
+    else if (commutes && a->a==b->b) { x=a->b; y=b->a; }
+    else if (commutes && a->b==b->a) { x=a->a; y=b->b; }
+    else return 0;
+  } else return 0;
   if (air_int_width(f->v[x].type)!=width || air_int_width(f->v[y].type)!=width)
     return 0;
   *out_x=x; *out_y=y;
@@ -233,13 +337,14 @@ static inline int air_local_candidate(AirOp op, AirOp lhs, AirOp rhs) {
                   OPBIT(XOR)|OPBIT(BNOT)|OPBIT(ZEXT)|OPBIT(SHR)|OPBIT(SHL)|\
                   OPBIT(SELECT)|OPBIT(IMM))
   static const uint64_t shape[AIR_OP_COUNT]={
-    [AIR_ADD]=OPBIT(ADD)|OPBIT(SUB)|OPBIT(SELECT),
-    [AIR_SUB]=OPBIT(ADD)|OPBIT(SUB)|ZERO_ONE,
+    [AIR_ADD]=OPBIT(ADD)|OPBIT(SUB)|OPBIT(SELECT)|OPBIT(MUL),
+    [AIR_SUB]=OPBIT(ADD)|OPBIT(SUB)|ZERO_ONE|OPBIT(MUL),
     [AIR_MUL]=ZERO_ONE,
     [AIR_AND]=BITS|OPBIT(SHR)|OPBIT(BNOT)|OPBIT(XOR)|OPBIT(SELECT),
     [AIR_OR]=BITS|OPBIT(BNOT)|OPBIT(XOR)|OPBIT(SELECT),
     [AIR_XOR]=OPBIT(XOR)|ZERO_ONE,
-    [AIR_ICMP]=BITS|OPBIT(SUB)|OPBIT(ADD)|OPBIT(XOR)|OPBIT(IMM)|OPBIT(SELECT),
+    [AIR_ICMP]=BITS|OPBIT(SUB)|OPBIT(ADD)|OPBIT(XOR)|OPBIT(IMM)|OPBIT(SELECT)|
+               OPBIT(BNOT)|OPBIT(NEG),
     [AIR_UDIV]=OPBIT(SELECT)|OPBIT(IMM),
     [AIR_UMOD]=OPBIT(IMM), [AIR_SMOD]=OPBIT(IMM), [AIR_UMULHI]=OPBIT(IMM),
     [AIR_SHL]=OPBIT(SHL)|OPBIT(SHR)|OPBIT(AND), [AIR_SHR]=OPBIT(SHR), [AIR_SAR]=OPBIT(SAR)
@@ -1197,8 +1302,18 @@ static inline int air_local_compact_truth_shifted_mask(unsigned width, uint64_t 
 static inline int air_local_fold_truth_shift_mask(AirFunction *f, const AirBlock *blk,
                                                   AirLocalUses *uses, unsigned i) {
   AirValue *v=&f->v[i];
-  /* Only a branch sees this AND, and it sees only zero versus nonzero. */
-  if (blk->exit!=AIR_JNZ || blk->result!=i || !air_can_schedule(f)) return 0;
+  /* Both JNZ(AND) and JNZ(ZERO(AND)) observe zero versus nonzero.
+   * Keep the ZERO and the existing branch edges; only move the mask.
+   * The inverted spelling starts with the native full-width case. */
+  if (blk->exit!=AIR_JNZ || !air_can_schedule(f)) return 0;
+  unsigned observer=blk->end;
+  if (blk->result!=i) {
+    const AirValue *test=&f->v[blk->result];
+    if (blk->result<=i || test->op!=AIR_ZERO || test->a!=i || test->aux ||
+        air_int_width(v->type)!=64 ||
+        (test->type!=AIR_BOOL && air_int_width(test->type)!=64)) return 0;
+    observer=blk->result;
+  }
   unsigned shift=v->a, constant=v->b;
   if (f->v[shift].op==AIR_IMM) { unsigned t=shift; shift=constant; constant=t; }
   AirValue *sh=&f->v[shift];
@@ -1211,8 +1326,12 @@ static inline int air_local_fold_truth_shift_mask(AirFunction *f, const AirBlock
   if (x->type!=v->type || n->type!=v->type || n->op!=AIR_IMM ||
       !air_local_compact_truth_shifted_mask(air_int_width(v->type), n->imm, m->imm,
                                             &shifted_mask) ||
+      /* A moved mask that newly needs a full-width constant load can cost
+       * more than the removed shift. Leave that inverted case unchanged. */
+      (observer!=blk->end && m->imm<=UINT32_MAX && shifted_mask>UINT32_MAX) ||
       !air_local_only_user(uses,f,blk,shift,i) ||
-      !air_local_only_user(uses,f,blk,i,blk->end)) return 0;
+      !air_local_only_user(uses,f,blk,i,observer) ||
+      (observer!=blk->end && !air_local_only_user(uses,f,blk,observer,blk->end))) return 0;
 
   /* Recycle only the dead shift's definition as the moved mask. The source
    * and any effect of producing it stay; the branch condition stays nonzero
@@ -1756,14 +1875,20 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     air_local_fold_selected_udiv(f,blk,uses,i);
     AirValue *rhs=&f->v[v->b];
     if (rhs->op==AIR_IMM && air_is_identity_rhs(AIR_UDIV,rhs->imm)) return v->a;
-    /* Unsigned division by a power of two is a logical shift. */
+    /* Unsigned division by a power of two is a logical shift. A shared
+     * literal is rewritten once for every use when they are all the same
+     * operation (see air_local_imm_users_are). */
     unsigned width=air_int_width(v->type);
-    if (!air_int_signed(v->type) && width && rhs->op==AIR_IMM &&
-        air_local_only_user(uses,f,blk,v->b,i)) {
+    if (!air_int_signed(v->type) && width && rhs->op==AIR_IMM) {
       unsigned count=0;
       if (air_local_udiv_pow2(width,rhs->imm,&count)) {
-        rhs->imm=count;
-        v->op=AIR_SHR;
+        if (air_local_only_user(uses,f,blk,v->b,i)) {
+          rhs->imm=count;
+          v->op=AIR_SHR;
+        } else if (air_local_imm_users_are(f,v->b,AIR_UDIV,v->type)) {
+          rhs->imm=count;
+          air_local_rewrite_imm_users(f,v->b,AIR_UDIV,AIR_SHR);
+        }
       }
     }
     return i;
@@ -1847,13 +1972,19 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
     /* Unsigned remainder by a power of two is a mask; remainder by one is
      * zero and stays with the generic zero-RHS check below. */
     unsigned width=air_int_width(v->type);
-    if (!air_int_signed(v->type) && width && b->op==AIR_IMM &&
-        air_local_only_user(uses,f,blk,v->b,i)) {
+    if (!air_int_signed(v->type) && width && b->op==AIR_IMM) {
       uint64_t mask=0;
       if (air_local_umod_pow2(width,b->imm,&mask)) {
-        b->imm=mask;
-        v->op=AIR_AND;
-        return i;
+        if (air_local_only_user(uses,f,blk,v->b,i)) {
+          b->imm=mask;
+          v->op=AIR_AND;
+          return i;
+        }
+        if (air_local_imm_users_are(f,v->b,AIR_UMOD,v->type)) {
+          b->imm=mask;
+          air_local_rewrite_imm_users(f,v->b,AIR_UMOD,AIR_AND);
+          return i;
+        }
       }
     }
     if (b->op==AIR_IMM && air_is_zero_rhs(AIR_UMOD,b->imm)) {
@@ -2262,6 +2393,8 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
   }
 
   if (op==AIR_ADD || op==AIR_SUB) {
+    if (a->op==AIR_MUL && b->op==AIR_MUL && air_local_factor_products(f,blk,uses,i,0,0))
+      return i;
     unsigned other=UINT32_MAX;
     if (op==AIR_SUB && a->op==AIR_ADD)
       other=air_local_other(a,v->b,1);
@@ -2278,8 +2411,7 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
   if (a->op!=AIR_ADD && a->op!=AIR_SUB && a->op!=AIR_AND && a->op!=AIR_OR &&
       a->op!=AIR_XOR && a->op!=AIR_SHL && a->op!=AIR_SHR && a->op!=AIR_SAR)
     return i;
-  if (f->v[a->b].op!=AIR_IMM || air_int_width(f->v[a->a].type)!=width ||
-      (shifts && width!=64))
+  if (f->v[a->b].op!=AIR_IMM || air_int_width(f->v[a->a].type)!=width)
     return i;
   uint64_t c1=f->v[a->b].imm, c2=b->imm, c;
   if (shifts) {
@@ -2289,6 +2421,8 @@ static inline unsigned air_local_combine(AirFunction *f, const AirBlock *blk,
                : air_local_combine_sar(width,(unsigned)c1,(unsigned)c2,&total);
     if (proved) c=total;
     else {
+      /* Do not use the legacy 64-bit masked-count fold on narrow values. */
+      if (width!=64) return i;
       c=(c1&63u)+(c2&63u);
       if (c>=64 && op!=AIR_SAR) {
         air_local_imm(v,0);

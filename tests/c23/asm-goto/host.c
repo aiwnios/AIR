@@ -7,6 +7,7 @@ int tied_memory(int);
 int backed_edge(void);
 int pinned_selector_fallback(int);
 int shadowed_labels(int);
+int reversed_numeric_labels(int);
 
 int main(void) {
     for(int i=0;i<4096;i++){
@@ -22,6 +23,7 @@ int main(void) {
         if(tied_memory(mode)!=(mode?2111:1111)) return 5;
         if(pinned_selector_fallback(mode)!=(mode?392:391)) return 6;
         if(shadowed_labels(mode)!=(mode?95:81)) return 8;
+        if(reversed_numeric_labels(mode)!=(mode==1?43:mode==2?47:41)) return 9;
     }
     if(backed_edge()!=3847) return 7;
     puts("ASM GOTO PASS: 4096 calls per path family; control, memory, and ABI checks");

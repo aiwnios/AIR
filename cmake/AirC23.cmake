@@ -8,14 +8,14 @@ endif()
 if(AIR_BUILD_TESTS)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
 endif()
-set(AIRC23_SRC "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/frontend")
-set(AIRC23_IAS tools/c23/ias/ias.c tools/c23/ias/ias_elf.c tools/c23/ias/ias_x64.c
-  tools/c23/ias/ias_cfi.c tools/c23/ias/ias_dwarf.c)
+set(AIRC23_SRC "${CMAKE_CURRENT_SOURCE_DIR}/c23/frontend")
+set(AIRC23_IAS c23/ias/ias.c c23/ias/ias_elf.c c23/ias/ias_x64.c
+  c23/ias/ias_cfi.c c23/ias/ias_dwarf.c)
 set(AIRC23_FE_CORE
   "${AIRC23_SRC}/common.c"
   "${AIRC23_SRC}/attributes.c" "${AIRC23_SRC}/lex.c" "${AIRC23_SRC}/pp.c" "${AIRC23_SRC}/types.c"
   "${AIRC23_SRC}/expr.c" "${AIRC23_SRC}/parser.c"
-  "${AIRC23_SRC}/cir.c" "${AIRC23_SRC}/cir_data.c" "${AIRC23_SRC}/cir_lto.c" "${AIRC23_SRC}/cir_full_lto.c" "${AIRC23_SRC}/cir_full_artifact.c"
+  "${AIRC23_SRC}/cir.c" "${AIRC23_SRC}/cir_data.c"
   "${AIRC23_SRC}/reflect.c"
   "${AIRC23_SRC}/static_image.c" "${AIRC23_SRC}/emit_cir.c"
   "${AIRC23_SRC}/cir_x87.c" "${AIRC23_SRC}/cir_air.c" "${AIRC23_SRC}/wasm_module.c" "${AIRC23_SRC}/asm_air.c" "${AIRC23_SRC}/asm_registers.c"
@@ -27,7 +27,7 @@ if(AIR_C23_WASI_HOST)
   target_link_libraries(airc23_wasi_core PRIVATE AIR::headers)
   target_compile_definitions(airc23_wasi_core PRIVATE AIR_C23_TARGET_X86_64_LINUX_ELF=1)
   if(EMSCRIPTEN)
-    target_sources(airc23_wasi_core PRIVATE tools/c23/wasi_fs_shim.c)
+    target_sources(airc23_wasi_core PRIVATE c23/wasi_fs_shim.c)
     target_compile_options(air PRIVATE
       "-sSUPPORT_LONGJMP=wasm"
       "-sWASM_LEGACY_EXCEPTIONS=0")
@@ -39,7 +39,7 @@ if(AIR_C23_WASI_HOST)
   target_compile_features(airc23-fe PRIVATE c_std_11)
   target_compile_definitions(airc23-fe PRIVATE AIR_C23_TARGET_X86_64_LINUX_ELF=1)
   target_link_libraries(airc23-fe PRIVATE AIR::air m)
-  add_executable(aircc tools/c23/native_driver.c "${AIRC23_SRC}/main.c" $<TARGET_OBJECTS:airc23_wasi_core>)
+  add_executable(aircc c23/native_driver.c "${AIRC23_SRC}/main.c" $<TARGET_OBJECTS:airc23_wasi_core>)
   target_compile_features(aircc PRIVATE c_std_11)
   target_compile_definitions(aircc PRIVATE
     AIR_C23_WASI_HOST=1
@@ -66,18 +66,45 @@ endif()
 add_executable(airc23-fe "${AIRC23_SRC}/main.c" ${AIRC23_FE_CORE})
 target_compile_features(airc23-fe PRIVATE c_std_11)
 target_link_libraries(airc23-fe PRIVATE AIR::air m)
+option(AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE "Lower proven x64 dispatch-local u32 byte slices directly to AIR" OFF)
+if(AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE)
+  target_compile_definitions(airc23-fe PRIVATE AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE=1)
+endif()
 file(RELATIVE_PATH AIRCC_RELDATA "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBEXECDIR}/air-c23")
-add_executable(aircc tools/c23/native_driver.c tools/c23/thin_index.c tools/c23/native_lto_elf.c
-  tools/c23/e2k_pack.c ${AIRC23_IAS})
+add_executable(aircc c23/native_driver.c
+  c23/e2k_pack.c ${AIRC23_IAS})
 target_compile_features(aircc PRIVATE c_std_11)
 target_link_libraries(aircc PRIVATE AIR::air)
+# Allocator replacement is a hosted executable choice, not a requirement for
+# libair embedders or for code produced by aircc. The WASI route returned above.
+option(AIR_USE_MIMALLOC "Use bundled mimalloc in hosted AIRcc executables" ON)
+if(AIR_USE_MIMALLOC)
+  find_package(Threads REQUIRED)
+  set(AIR_MIMALLOC_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/mimalloc")
+  add_library(aircc_host_allocator OBJECT "${AIR_MIMALLOC_SOURCE}/src/static.c")
+  target_include_directories(aircc_host_allocator PRIVATE "${AIR_MIMALLOC_SOURCE}/include")
+  target_compile_features(aircc_host_allocator PRIVATE c_std_11)
+  target_compile_definitions(aircc_host_allocator PRIVATE MI_STATIC_LIB MI_MALLOC_OVERRIDE=1 MI_DEBUG=0)
+  set_target_properties(aircc_host_allocator PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  foreach(host_tool IN ITEMS aircc airc23-fe)
+    target_sources(${host_tool} PRIVATE $<TARGET_OBJECTS:aircc_host_allocator>)
+    target_link_libraries(${host_tool} PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endforeach()
+  install(FILES "${AIR_MIMALLOC_SOURCE}/LICENSE"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/air" RENAME "mimalloc-LICENSE")
+  message(STATUS "Hosted AIRcc allocator: bundled mimalloc")
+else()
+  message(STATUS "Hosted AIRcc allocator: system libc")
+endif()
 if(AIR_ENABLE_E2K_BACKEND)
   # The C23 E2K ELF packer reuses AIR's VLIW encoder for the entry trampoline.
   target_compile_definitions(aircc PRIVATE AIR_ENABLE_E2K_BACKEND=1)
 endif()
-option(AIR_C23_DEFAULT_INTEGRATED_AS "Select AIRcc's experimental assembler by default" OFF)
+option(AIR_C23_DEFAULT_INTEGRATED_AS "Use AIR's integrated assembler by default on x86-64 ELF" ON)
 if(AIR_C23_DEFAULT_INTEGRATED_AS)
   target_compile_definitions(aircc PRIVATE AIR_C23_DEFAULT_INTEGRATED_AS=1)
+else()
+  target_compile_definitions(aircc PRIVATE AIR_C23_DEFAULT_INTEGRATED_AS=0)
 endif()
 target_compile_definitions(aircc PRIVATE "AIRCC_LIBEXEC_REL=\"${AIRCC_RELDATA}\"")
 add_custom_target(aircc_headers
@@ -103,6 +130,20 @@ target_compile_definitions(aircc_posit PRIVATE
   "air_posit64_to_f32=__aircc_posit64_to_f32_v1")
 add_dependencies(aircc airc23-fe aircc_headers aircc_posit)
 if(AIR_BUILD_TESTS)
+  add_test(NAME air_c23_host_allocator COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/host_allocator.py"
+    "$<TARGET_FILE:aircc>" "$<TARGET_FILE:airc23-fe>" "$<BOOL:${AIR_USE_MIMALLOC}>")
+  set_tests_properties(air_c23_host_allocator PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  if(Python3_Interpreter_FOUND)
+    # OOM (RLIMIT_AS) in the frontend must diagnose, not abort/core.
+    add_test(NAME air_c23_oom_no_abort COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/oom_no_abort.py" "$<TARGET_FILE:airc23-fe>")
+    set_tests_properties(air_c23_oom_no_abort PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # A failed emission (RLIMIT_FSIZE) must remove its truncated artifact.
+    add_test(NAME air_c23_output_cleanup COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/output_cleanup.py" "$<TARGET_FILE:airc23-fe>")
+    set_tests_properties(air_c23_output_cleanup PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   add_test(NAME air_c23_private_copy_rule COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/private-copy/check.py"
     --aircc "$<TARGET_FILE:aircc>" --frontend "$<TARGET_FILE:airc23-fe>" --cc "${CMAKE_C_COMPILER}")
@@ -139,15 +180,21 @@ if(AIR_BUILD_TESTS)
     set_tests_properties(air_c23_int128 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()
   add_executable(air_assemblair_effects tools/assemblair/check_effects.c
-    tools/assemblair/effects.c tools/assemblair/assemblair.c tools/c23/ias/ias_x64.c)
+    tools/assemblair/effects.c tools/assemblair/assemblair.c c23/ias/ias_x64.c)
   target_compile_features(air_assemblair_effects PRIVATE c_std_11)
   add_test(NAME air_assemblair_effects COMMAND "$<TARGET_FILE:air_assemblair_effects>")
   add_executable(air_assemblair_contract tools/assemblair/check_contract.c
-    tools/assemblair/contract.c tools/assemblair/effects.c tools/assemblair/assemblair.c tools/c23/ias/ias_x64.c)
+    tools/assemblair/contract.c tools/assemblair/effects.c tools/assemblair/assemblair.c c23/ias/ias_x64.c)
   target_compile_features(air_assemblair_contract PRIVATE c_std_11)
   add_test(NAME air_assemblair_contract COMMAND "$<TARGET_FILE:air_assemblair_contract>")
+  include(tools/assemblair/AssemblairSources.cmake)
+  add_executable(air_assemblair_inline_cfg tests/test_air_assemblair_inline_cfg.c
+    ${ASSEMBLAIR_INLINE_SOURCES} tools/assemblair/contract.c c23/ias/ias_x64.c)
+  target_compile_features(air_assemblair_inline_cfg PRIVATE c_std_11)
+  target_include_directories(air_assemblair_inline_cfg PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  add_test(NAME air_assemblair_inline_cfg COMMAND air_assemblair_inline_cfg)
   add_executable(air_assemblair_probe tools/assemblair/probe.c tools/assemblair/assemblair.c
-    tools/c23/ias/ias_x64.c)
+    c23/ias/ias_x64.c)
   target_compile_features(air_assemblair_probe PRIVATE c_std_11)
   add_test(NAME air_assemblair_typed_slice COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/check.py" "$<TARGET_FILE:air_assemblair_probe>"
@@ -164,14 +211,47 @@ if(AIR_BUILD_TESTS)
   find_program(AIR_C23_IAS_AS as)
   if(AIR_C23_IAS_AS)
     add_test(NAME air_c23_ias_parser COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/ias/test_parser.py")
+      "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/test_parser.py")
     add_test(NAME air_c23_ias_x64 COMMAND "${Python3_EXECUTABLE}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/ias/test_x64.py")
+      "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/test_x64.py")
     if(NOT CMAKE_CROSSCOMPILING AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
       find_program(AIR_C23_IAS_OBJCOPY objcopy)
       if(AIR_C23_IAS_OBJCOPY)
-        # EVEX/FMA3 generated-vector tests need the Aiwnios HolyC asm tables,
-        # which standalone AIR does not carry.
+        add_test(NAME air_c23_ias_fma3 COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_x64_fma3.py"
+          --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}"
+          --as "${AIR_C23_IAS_AS}" --objcopy "${AIR_C23_IAS_OBJCOPY}")
+        set_tests_properties(air_c23_ias_fma3 PROPERTIES TIMEOUT 90)
+        add_test(NAME air_c23_ias_generated_vectors COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_x64_generated_vectors.py"
+          --aircc "$<TARGET_FILE:aircc>" --as "${AIR_C23_IAS_AS}"
+          --objcopy "${AIR_C23_IAS_OBJCOPY}")
+        set_tests_properties(air_c23_ias_generated_vectors PROPERTIES TIMEOUT 90)
+        add_test(NAME air_c23_ias_evex_writemask COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_x64_evex_writemask.py"
+          --aircc "$<TARGET_FILE:aircc>" --as "${AIR_C23_IAS_AS}"
+          --objcopy "${AIR_C23_IAS_OBJCOPY}")
+        set_tests_properties(air_c23_ias_evex_writemask PROPERTIES TIMEOUT 90)
+        add_test(NAME air_c23_ias_evex_broadcast COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_x64_evex_broadcast.py"
+          --aircc "$<TARGET_FILE:aircc>" --as "${AIR_C23_IAS_AS}"
+          --objcopy "${AIR_C23_IAS_OBJCOPY}")
+        set_tests_properties(air_c23_ias_evex_broadcast PROPERTIES TIMEOUT 90)
+        add_test(NAME air_c23_ias_evex_vl COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_x64_evex_vl.py"
+          --aircc "$<TARGET_FILE:aircc>" --as "${AIR_C23_IAS_AS}"
+          --objcopy "${AIR_C23_IAS_OBJCOPY}")
+        set_tests_properties(air_c23_ias_evex_vl PROPERTIES TIMEOUT 90)
+        add_test(NAME air_c23_ias_evex_transfers COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_x64_evex_transfers.py"
+          --aircc "$<TARGET_FILE:aircc>" --as "${AIR_C23_IAS_AS}"
+          --objcopy "${AIR_C23_IAS_OBJCOPY}")
+        set_tests_properties(air_c23_ias_evex_transfers PROPERTIES TIMEOUT 90)
+        add_test(NAME air_c23_ias_evex_scalar COMMAND "${Python3_EXECUTABLE}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_x64_evex_scalar.py"
+          --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}"
+          --as "${AIR_C23_IAS_AS}" --objcopy "${AIR_C23_IAS_OBJCOPY}")
+        set_tests_properties(air_c23_ias_evex_scalar PROPERTIES TIMEOUT 90)
         add_test(NAME air_c23_ias_scalar_moves COMMAND "${Python3_EXECUTABLE}" -B
           "${CMAKE_CURRENT_SOURCE_DIR}/tools/assemblair/test_x64_scalar_moves.py"
           --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}"
@@ -182,7 +262,7 @@ if(AIR_BUILD_TESTS)
     find_program(AIR_C23_IAS_ADDR2LINE addr2line)
     if(AIR_C23_IAS_ADDR2LINE)
       add_test(NAME air_c23_ias_dwarf COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/ias/test_dwarf.py")
+        "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/test_dwarf.py")
     endif()
   endif()
   find_program(AIR_C23_IAS_GCC gcc)
@@ -198,12 +278,12 @@ if(AIR_BUILD_TESTS)
   if(AIR_C23_IAS_AS AND AIR_C23_IAS_READELF)
     add_test(NAME air_c23_ias_cfi COMMAND ${CMAKE_COMMAND} -E env
       "CC=${CMAKE_C_COMPILER}"
-      sh "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/ias/tests/cfi_interop.sh")
+      sh "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/tests/cfi_interop.sh")
   endif()
   if(AIR_C23_IAS_GCC AND AIR_C23_IAS_CLANG AND AIR_C23_IAS_READELF AND AIR_C23_IAS_LD)
     add_test(NAME air_c23_ias_elf_interop COMMAND ${CMAKE_COMMAND} -E env
       "CC=${CMAKE_C_COMPILER}" "GCC=${AIR_C23_IAS_GCC}" "CLANG=${AIR_C23_IAS_CLANG}"
-      sh "${CMAKE_CURRENT_SOURCE_DIR}/tools/c23/ias/tests/elf_interop.sh")
+      sh "${CMAKE_CURRENT_SOURCE_DIR}/c23/ias/tests/elf_interop.sh")
   endif()
 endif()
 install(TARGETS aircc RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

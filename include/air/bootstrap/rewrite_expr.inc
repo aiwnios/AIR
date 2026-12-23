@@ -1487,6 +1487,42 @@ case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return mask 
     air_rule_hit(AIR_RULE_STAT_cancel_sub_self_sub);
     return nb->b;
   }
+  /* cancel_shared_addend: (x+y)-(x+z) -> y-z, for any order in
+   * each ADD, with one shared, already evaluated SSA value. */
+  if (op == AIR_SUB && (w == 32u || w == 64u) &&
+      !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_ADD && ae_op(nb) == AIR_ADD &&
+      ae_type(na) == ty && ae_type(nb) == ty &&
+      na->a != AE_NONE && na->b != AE_NONE &&
+      nb->a != AE_NONE && nb->b != AE_NONE) {
+    const uint16_t left[2] = {na->a, na->b}, right[2] = {nb->a, nb->b};
+    for (unsigned i = 0; i < 2; i++) {
+      for (unsigned j = 0; j < 2; j++) {
+        uint16_t x = left[i], y = left[1u-i], z = right[1u-j];
+        if (x != right[j] || ae_type(ae_node(ae, x)) != ty ||
+            ae_type(ae_node(ae, y)) != ty || ae_type(ae_node(ae, z)) != ty)
+          continue;
+        (*rewrites)++;
+        air_rule_hit(AIR_RULE_STAT_cancel_shared_addend);
+        return ae_simplify_and_intern(ae, AIR_SUB, ty, y, z, AE_NONE, 0, 0,
+                                      line, debug_location, t, rewrites);
+      }
+    }
+  }
+  /* cancel_shared_minuend: (x-y)-(x-z) -> z-y. Only a
+   * shared left operand qualifies; reverse the surviving operands. */
+  if (op == AIR_SUB && (w == 32u || w == 64u) &&
+      !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_SUB && ae_op(nb) == AIR_SUB &&
+      ae_type(na) == ty && ae_type(nb) == ty &&
+      na->a != AE_NONE && na->b != AE_NONE && nb->b != AE_NONE &&
+      na->a == nb->a && ae_type(ae_node(ae, na->a)) == ty &&
+      ae_type(ae_node(ae, na->b)) == ty && ae_type(ae_node(ae, nb->b)) == ty) {
+    (*rewrites)++;
+    air_rule_hit(AIR_RULE_STAT_cancel_shared_minuend);
+    return ae_simplify_and_intern(ae, AIR_SUB, ty, nb->b, na->b, AE_NONE, 0, 0,
+                                  line, debug_location, t, rewrites);
+  }
   /* add_neg_to_sub: x + (-y) -> x - y, with the NEG on either side. */
   if (op == AIR_ADD) {
     uint16_t neg = AE_NONE, other = AE_NONE;

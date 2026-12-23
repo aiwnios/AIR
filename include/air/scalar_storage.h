@@ -346,7 +346,10 @@ static inline int air_reflect_abi_walk(const AirReflectType *t,unsigned offset,
     if (!t->size) return 1;
     unsigned abi = t->kind == AIR_REFLECT_FLOAT ? 2 : 1;
     if (t->kind == AIR_REFLECT_FLOAT && t->bits > 64) {
-      if (t->bits != 80 || t->size != 16 || offset) return 0;
+      if (t->size != 16 || offset) return 0;
+      if (t->bits == 128)
+        return air_reflect_abi_merge(&lanes[0], 2) && air_reflect_abi_merge(&lanes[1], 5);
+      if (t->bits != 80) return 0;
       return air_reflect_abi_merge(&lanes[0], 3) && air_reflect_abi_merge(&lanes[1], 4);
     }
     if (t->kind == AIR_REFLECT_COMPLEX) {

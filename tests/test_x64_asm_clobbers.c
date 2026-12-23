@@ -124,6 +124,8 @@ int main(void) {
   dispose(&all);
   Alloc none = allocate_asm(0, 0x0000, 0, 0, 0, 1);
   assert(none.a.reg[2] >= 0 && none.a.spill[2] == -1);
+  /* Read the choice before dispose() frees the allocation arrays. */
+  unsigned chosen = (unsigned)none.a.reg[2];
   dispose(&none);
 
   /* 3. No contract: the legacy asm remains a full barrier. */
@@ -133,7 +135,6 @@ int main(void) {
 
   /* 2. One clobbered register is skipped, the rest of the pool stays usable.
      Probe the allocator's first choice instead of assuming a pool order. */
-  unsigned chosen = (unsigned)none.a.reg[2];
   Alloc one = allocate_asm(0, (uint16_t)(1u << chosen), 0, 0, 0, 1);
   assert(one.a.reg[2] >= 0 && one.a.spill[2] == -1 && (unsigned)one.a.reg[2] != chosen);
   dispose(&one);

@@ -41,6 +41,38 @@ static void release(AirAllocation a) {
   free(a.last); free(a.reg); free(a.spill);
 }
 
+/* The forward scan sees the latch before the lower-numbered header. A
+ * second liveness pass must carry the high destination slot across b4 to b3. */
+static void wide_copy_coalescing(int write_src) {
+  enum { SRC = 62, DST = 63 };
+  AirVar vars[64] = {0};
+  vars[SRC].type=vars[DST].type=AIR_I64;
+  AirValue v[] = {
+    IMM(91), {.op=AIR_VSET,.type=AIR_I64,.a=0,.imm=SRC},
+    {.op=AIR_NOP}, {.op=AIR_NOP}, /* DST is initialized by b2 before first read. */
+    {.op=AIR_VGET,.type=AIR_I64,.imm=DST}, /* header branch */
+    {.op=AIR_VGET,.type=AIR_I64,.imm=SRC},
+    {.op=AIR_VSET,.type=AIR_I64,.a=5,.imm=DST}, /* coalescing candidate */
+    IMM(0), {.op=write_src?AIR_VSET:AIR_NOP,.type=AIR_I64,.a=7,.imm=SRC},
+    {.op=AIR_VGET,.type=AIR_I64,.imm=DST},
+  };
+  AirBlock b[64] = {
+    BLOCK(0,4,AIR_JMP,0,2), BLOCK(4,5,AIR_JNZ,4,63),
+    BLOCK(5,7,AIR_NEXT,0,0), BLOCK(7,9,AIR_NEXT,0,0), BLOCK(9,9,AIR_JMP,0,1),
+  };
+  for (unsigned k=5;k<63;k++) b[k]=(AirBlock)BLOCK(9,9,AIR_TRAP,0,0);
+  b[63]=(AirBlock)BLOCK(9,10,AIR_RET,9,0);
+  AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),
+                   .vars=vars,.nvars=ARRAY_SIZE(vars)};
+  assert(air_valid(&f));
+  unsigned last[ARRAY_SIZE(v)]={0};
+  AirAllocation a={.last=last};
+  for(unsigned k=0;k<f.nb;k++) air_liveness_block(&f,&a,&b[k]);
+  assert(air_coalesce_slot_copies(&f,&a)==!write_src);
+  assert(v[6].op==(write_src?AIR_VSET:AIR_NOP));
+  assert(air_valid(&f));
+}
+
 /* Last same-block store wins. Other blocks still reload the real variable. */
 static void local_and_successor(void) {
   AirValue v[] = {IMM(7), VSET(0), IMM(9), VSET(2), VGET, VGET};
@@ -509,6 +541,129 @@ static void local_combine_width(AirType type) {
   release(a);
 }
 
+/* Narrow shift chains use the width proof in both rule embeddings. */
+static void local_combine_narrow_shift(AirType type, AirOp op, int in_range) {
+  const unsigned width=air_int_width(type);
+  const unsigned step=in_range ? width/4 : width/2;
+  AirValue v[]={
+      {.op=AIR_ARG,.type=type},
+      {.op=AIR_IMM,.type=type,.imm=step},
+      {.op=op,.type=type,.a=0,.b=1},
+      {.op=AIR_IMM,.type=type,.imm=step},
+      {.op=op,.type=type,.a=2,.b=3}
+  };
+  AirBlock b[]={BLOCK(0,5,AIR_RET,4,0)};
+  AirFunction f={.v=v,.nv=5,.block=b,.nb=1,.argc=1};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  if (in_range) {
+    assert(v[2].op==AIR_IMM && v[2].type==type && v[2].imm==2*step);
+    assert(v[4].op==op && v[4].a==0 && v[4].b==2);
+  } else {
+    assert(v[2].op==op && v[4].op==op && v[4].a==2);
+  }
+  release(a);
+}
+
+/* Each permutation leaves b defined after the first product. Reusing the
+ * earlier row would introduce a forward reference in valid straight-line IR. */
+static void local_product_permutations(AirType t) {
+  for (unsigned k=0;k<16;k++) {
+    AirOp op=k&8?AIR_SUB:AIR_ADD;
+    AirValue v[]={
+      {.op=AIR_ARG,.type=t}, {.op=AIR_ARG,.type=t,.imm=1},
+      {.op=AIR_MUL,.type=t,.a=k&1?1u:0u,.b=k&1?0u:1u},
+      {.op=AIR_ARG,.type=t,.imm=2},
+      {.op=AIR_MUL,.type=t,.a=k&2?3u:0u,.b=k&2?0u:3u},
+      {.op=op,.type=t,.a=k&4?4u:2u,.b=k&4?2u:4u},
+    };
+    AirBlock b[]={BLOCK(0,6,AIR_RET,5,0)};
+    AirFunction f={.v=v,.nv=6,.block=b,.nb=1,.argc=3};
+    AirAllocation a={0};
+    assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+    assert(!a.last[2] && v[5].op==AIR_MUL && v[5].a==0 && v[5].b==4);
+    assert(v[4].op==op && v[4].type==t);
+    /* ADD may canonicalize its operand order. SUB never may. */
+    unsigned lhs=k&4?3u:1u,rhs=k&4?1u:3u;
+    assert((v[4].a==lhs && v[4].b==rhs) ||
+           (op==AIR_ADD && v[4].a==rhs && v[4].b==lhs));
+    release(a);
+  }
+}
+
+/* Keep costly or semantically different shapes out of this combine. The
+ * shared-product guard includes non-arithmetic users, e.g. a call argument. */
+static void local_product_declines(void) {
+  for(unsigned k=0;k<8;k++) {
+    unsigned root=k==0?21:6;
+    AirValue v[23]={0};
+    v[0]=(AirValue){.op=AIR_ARG,.type=AIR_U64};
+    v[1]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=1};
+    v[2]=(AirValue){.op=AIR_MUL,.type=AIR_U64,.a=0,.b=1};
+    v[3]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=2};
+    v[4]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=3};
+    v[5]=(AirValue){.op=AIR_MUL,.type=AIR_U64,.a=0,.b=3};
+    for(unsigned j=6;j<root;j++)v[j]=(AirValue){.op=AIR_NOP};
+    v[root]=(AirValue){.op=AIR_SUB,.type=AIR_U64,.a=2,.b=5};
+    unsigned last=root;
+    switch(k) {
+    case 0: break;                                      /* Live-range cap. */
+    case 1: v[2].op=AIR_UMULHI; break;                  /* High half. */
+    case 2: v[3]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=19};break;
+    case 3: v[3].type=AIR_I64;break;                    /* Different type. */
+    case 4: v[5].a=4;break;                             /* Different IDs. */
+    case 5: v[2].aux=7;break;                           /* Nonplain product. */
+    case 6: v[root].aux=1;break;                        /* Nonplain join. */
+    case 7: v[++last]=(AirValue){.op=AIR_CALL,.type=AIR_U64};break;
+    }
+    AirCall call={.is_short=1,.nargs=1};
+    AirCallArg arg={.val=2};
+    AirBlock b[]={BLOCK(0,last+1,AIR_RET,root,0)};
+    AirFunction f={.v=v,.nv=last+1,.block=b,.nb=1,.argc=4,
+                   .calls=&call,.ncalls=1,.call_args=&arg,.ncall_args=1};
+    AirAllocation a={0};
+    assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+    assert(v[root].op!=AIR_MUL);
+    release(a);
+  }
+}
+
+/* Narrow inputs may use different sign extensions: the final sign and all
+ * observable low bits must stay untouched. Wider or shared observers veto. */
+static void local_product_extensions(void) {
+  for (unsigned l=1;l<=4;l*=2) for (unsigned r=1;r<=4;r*=2)
+  for (unsigned outer=1;outer<=4;outer*=2) for (unsigned k=0;k<16;k++)
+  for (unsigned use=0;use<4;use++) {
+    AirOp op=k&8?AIR_SUB:AIR_ADD;
+    AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_U64}, {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+      {.op=AIR_MUL,.type=AIR_U64,.a=0,.b=1},
+      {.op=k&1?AIR_SEXT:AIR_ZEXT,.type=AIR_U64,.aux=(int)l,.a=2},
+      {.op=AIR_ARG,.type=AIR_U64,.imm=2},
+      {.op=AIR_MUL,.type=AIR_U64,.a=4,.b=0},
+      {.op=k&2?AIR_SEXT:AIR_ZEXT,.type=AIR_U64,.aux=(int)r,.a=5},
+      {.op=op,.type=AIR_U64,.a=6,.b=3},
+      {.op=k&4?AIR_SEXT:AIR_ZEXT,.type=AIR_U64,.aux=(int)outer,.a=7},
+      {.op=AIR_XOR,.type=AIR_U64,.a=8,.b=use==1?7u:use==2?3u:2u}
+    };
+    unsigned end=use?10:9;
+    AirBlock b[]={BLOCK(0,end,AIR_RET,end-1,0)};
+    AirFunction f={.v=v,.nv=end,.block=b,.nb=1,.argc=3};
+    AirAllocation a={0};
+    assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+    if (!use && l>=outer && r>=outer) {
+      assert(!a.last[2] && !a.last[5] && v[7].op==AIR_MUL);
+      assert(v[6].op==op && v[7].a==0 && v[7].b==6);
+      assert(v[8].op==(k&4?AIR_SEXT:AIR_ZEXT) && v[8].aux==(int)outer);
+    } else {
+      /* Other combines may remap the products. The protected observing
+       * join must not itself become the factored multiply. */
+      assert(v[7].op!=AIR_MUL);
+    }
+    release(a);
+  }
+}
+
 static void local_combine_predicates(unsigned variant) {
   AirValue v[]={
       {.op=AIR_ARG,.type=AIR_I64,.imm=0},
@@ -844,6 +999,90 @@ static void literal_diamond(int extra_edge, int zero) {
     assert(alloc.last[0]==6 && alloc.last[1]==6);
   }
   free(alloc.last); free(alloc.reg); free(alloc.spill);
+}
+
+/* Each branch reads a separate virtual slot, but the exact values stored
+ * there were computed in the head. Check the optimized IR and execute it
+ * against an independent unsigned C expression, including high-bit values. */
+static void saved_slot_diamond(unsigned mode) {
+  enum { TWO_SLOTS, FALSE_IMM, TRUE_IMM, EXTRA_PRED, PROFILE, PROBABILITY,
+         PRIOR_BLOCK_DEF, UNSUPPORTED_DEF, MEMORY_SOURCE, SIGNED_PAIR };
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0}, {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=2},
+    {.op=AIR_VSET,.type=AIR_U64,.a=1,.imm=1},
+    {.op=AIR_ADD,.type=AIR_U64,.a=1,.b=2},
+    {.op=AIR_VSET,.type=AIR_U64,.a=4,.imm=1}, /* overwrite: last writer wins */
+    {.op=AIR_VSET,.type=AIR_U64,.a=2,.imm=2},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=1}, {.op=AIR_VSET,.type=AIR_U64,.a=7},
+    {.op=AIR_VGET,.type=AIR_U64,.imm=2}, {.op=AIR_VSET,.type=AIR_U64,.a=9},
+    {.op=AIR_VGET,.type=AIR_U64},
+  };
+  if (mode == FALSE_IMM) v[7] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=0};
+  if (mode == TRUE_IMM) v[9] = (AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=UINT64_MAX};
+  if (mode == UNSUPPORTED_DEF) v[4].op=AIR_MUL; /* valid, not on this rule's list */
+  AirBlock b[]={BLOCK(0,7,AIR_JNZ,0,2),BLOCK(7,9,AIR_JMP,0,3),
+                BLOCK(9,11,AIR_NEXT,0,0),BLOCK(11,12,AIR_RET,11,0),
+                BLOCK(12,12,AIR_JMP,0,1)};
+  AirVar vars[]={{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64},{.type=AIR_U64}};
+  uint8_t abi[3]={0};
+  const uint32_t counts[]={100,40,60,100};
+  const uint16_t prob[]={39321,0,0,0};
+  AirFunction f={.v=v,.nv=12,.block=b,.nb=mode==EXTRA_PRED?5:4,.vars=vars,
+                 .nvars=4,.argc=3,.param_f64=abi,.block_counts=mode==PROFILE?counts:NULL,
+                 .branch_prob=mode==PROBABILITY?prob:NULL};
+  unsigned head=0;
+  if (mode == PRIOR_BLOCK_DEF) {
+    /* The false-arm slot is valid, but its reaching store is not in the head. */
+    memmove(b+1,b,4*sizeof *b); f.nb=5; head=1;
+    b[0]=(AirBlock)BLOCK(0,3,AIR_NEXT,0,0);
+    b[1]=(AirBlock)BLOCK(3,7,AIR_JNZ,3,3); b[2].target=4;
+    v[2]=(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=1,.imm=3};
+    v[3]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=0};
+    v[4]=(AirValue){.op=AIR_ARG,.type=AIR_U64,.imm=2};
+    v[6].a=4; v[7].imm=3;
+  }
+  if (mode == MEMORY_SOURCE)
+    v[4]=(AirValue){.op=AIR_LOAD,.type=AIR_U64,.a=1,.aux=8};
+  if (mode == SIGNED_PAIR) {
+    for(unsigned i=0;i<ARRAY_SIZE(v);i++) v[i].type=AIR_I64;
+    for(unsigned i=0;i<ARRAY_SIZE(vars);i++) vars[i].type=AIR_I64;
+  }
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  int converted = b[head].exit == AIR_NEXT && b[head].end == 11 && v[9].op == AIR_SELECT;
+  assert(converted == (mode <= TRUE_IMM || mode == SIGNED_PAIR));
+  if (converted) {
+    assert(v[9].a==0 && v[9].b==(mode==TRUE_IMM?8u:2u) && v[9].c==(mode==FALSE_IMM?7u:4u));
+  } else {
+    assert(b[head].exit==AIR_JNZ);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  {
+    AirOffsets off={0}; X64Layout layout={0}; X64Stream code={0};
+    assert(x64_allocate(&f,&a,&layout) && x64_generate(&f,&a,&layout,&off,&code));
+    void *buf=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(buf!=MAP_FAILED);
+    memcpy(buf,code.bytes,code.len);
+    assert(!mprotect(buf,code.len,PROT_READ|PROT_EXEC));
+    typedef uint64_t (*Fn)(uint64_t,uint64_t,uint64_t);
+    Fn fn=(Fn)buf;
+    const uint64_t values[]={0,1,7,UINT64_MAX,UINT64_C(0x8000000000000000)};
+    for(unsigned i=0;i<ARRAY_SIZE(values);i++) for(unsigned j=0;j<ARRAY_SIZE(values);j++)
+      for(unsigned k=0;k<ARRAY_SIZE(values);k++) {
+        uint64_t cond=values[i], x=values[j], y=values[k];
+        uint64_t no = mode==FALSE_IMM?0:mode==UNSUPPORTED_DEF?x*y:
+                      (mode==MEMORY_SOURCE || mode==PRIOR_BLOCK_DEF)?x:x+y;
+        uint64_t arg = mode==MEMORY_SOURCE?(uintptr_t)&x:x;
+        uint64_t yes=mode==TRUE_IMM?UINT64_MAX:y;
+        assert(fn(cond,arg,y)==(cond?yes:no));
+      }
+    assert(!munmap(buf, code.len)); free(a.var_reg); free(a.var_slot);
+    free(layout.arg_is_reg); free(layout.arg_loc); free(off.value); free(off.end);
+    free(off.block); free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+  }
+#endif
+  release(a);
 }
 
 static void nested_bounds(int outer_max, int unsigned_order, uint64_t inner,
@@ -1258,6 +1497,72 @@ static void displaced_address(int64_t disp, int swapped, int store, int shared) 
   free(off.value); free(off.end); free(off.block);
   free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
 }
+static void associated_displaced_address(int swapped) {
+  /* (base + index) + 8 must fold like (base + 8) + index. */
+  AirValue v[] = {{.op=AIR_ARG,.type=AIR_U64}, {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+                  {.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1}, IMM(8),
+                  {.op=AIR_ADD,.type=AIR_U64,.a=2,.b=3},
+                  {.op=AIR_LOAD,.type=AIR_I64,.a=4,.aux=8|16},
+                  {.op=AIR_NOP,.type=AIR_I64}};
+  if (swapped) { v[4].a=3; v[4].b=2; }
+  AirBlock b = BLOCK(0,7,AIR_RET,5,0);
+  uint8_t abi[]={0,0};
+  AirFunction f={.v=v,.nv=ARRAY_SIZE(v),.block=&b,.nb=1,.argc=2,.param_f64=abi};
+  AirAllocation a={0};
+  X64Layout l={0};
+  AirOffsets off={0};
+  X64Stream code={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
+  assert(a.spill[4]==X64_STRUCT_ADDRESS);
+  assert(x64_generate(&f,&a,&l,&off,&code));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page != MAP_FAILED);
+  memcpy(page,code.bytes,code.len);
+  assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t,uint64_t)=page;
+  int64_t field=-42;
+  assert(fn((uint64_t)(uintptr_t)&field-8,0)==(uint64_t)field);
+  munmap(page,code.len);
+  release(a);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+}
+
+static void sub_displaced_address(int store) {
+  /* base - 8 folds as [base-8]; the emitted form must match ADD base,-8. */
+  AirValue v[] = {{.op=AIR_ARG,.type=AIR_U64}, IMM(8),
+                  {.op=AIR_SUB,.type=AIR_U64,.a=0,.b=1},
+                  {.op=AIR_ARG,.type=AIR_I64,.imm=1},
+                  {.op=AIR_LOAD,.type=AIR_I64,.a=2,.aux=8|16},
+                  {.op=AIR_NOP,.type=AIR_I64}};
+  if (store) v[4]=(AirValue){.op=AIR_STORE,.a=2,.b=3,.aux=8};
+  AirBlock b = BLOCK(0,6,AIR_RET,store ? 3 : 4,0);
+  uint8_t abi[]={0,0};
+  AirFunction f={.v=v,.nv=ARRAY_SIZE(v),.block=&b,.nb=1,.argc=2,.param_f64=abi};
+  AirAllocation a={0};
+  X64Layout l={0};
+  AirOffsets off={0};
+  X64Stream code={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && x64_allocate(&f,&a,&l));
+  assert(a.spill[2]==X64_DISP_ADDRESS);
+  assert(x64_generate(&f,&a,&l,&off,&code));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page != MAP_FAILED);
+  memcpy(page,code.bytes,code.len);
+  assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t,uint64_t)=page;
+  int64_t field=-42;
+  uint64_t out=fn((uint64_t)(uintptr_t)&field+8,17);
+  assert(out==(store ? 17u : (uint64_t)field));
+  assert(field==(store ? 17 : -42));
+  munmap(page,code.len);
+  release(a);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+}
+
 static void indexed_address_plan(int keep_shift, int keep_address) {
   AirValue v[] = {
     {.op=AIR_ARG}, {.op=AIR_ARG,.imm=1}, IMM(2),
@@ -1415,6 +1720,25 @@ static void equal_cancel_shape(AirType word, AirOp op, AirCc cc,
   assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
   assert(v[5].op==AIR_ICMP && v[5].aux==cc);
   assert(v[5].a==(expect?0u:3u) && v[5].b==(expect?1u:4u));
+  release(a);
+}
+
+/* Equality cancels a matching pair of bijective unary wrappers (BNOT, NEG);
+ * ordering must not, since they do not preserve order. */
+static void equal_cancel_unary(AirType word, AirOp op, AirCc cc, int expect) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=word,.imm=0},
+    {.op=AIR_ARG,.type=word,.imm=1},
+    {.op=op,.type=word,.a=0},
+    {.op=op,.type=word,.a=1},
+    {.op=AIR_ICMP,.type=AIR_BOOL,.a=2,.b=3,.aux=cc}
+  };
+  AirBlock b[]={BLOCK(0,5,AIR_RET,4,0)};
+  AirFunction f={.v=v,.nv=5,.block=b,.nb=1,.argc=2};
+  AirAllocation a={0};
+  assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+  assert(v[4].op==AIR_ICMP && v[4].aux==cc);
+  assert(v[4].a==(expect?0u:2u) && v[4].b==(expect?1u:3u));
   release(a);
 }
 
@@ -1972,6 +2296,51 @@ static void store_unwrap_extension(void) {
   release(a);
 }
 
+/* A mask may discard upper bits without changing a narrow store. The
+ * destination width, volatility and unrelated users must remain intact. */
+static void store_unwrap_mask(unsigned sw, AirOp op, int flipped, int partial, int shared, int vol) {
+  uint64_t low = (UINT64_C(1) << (sw * 8u)) - 1;
+  uint64_t mask = ((op == AIR_AND ? low : 0) ^ (partial ? 1u : 0u)) | (UINT64_C(1) << (sw * 8u));
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=mask},
+    {.op=op,.type=AIR_U64,.a=flipped?2:1,.b=flipped?1:2},
+    {.op=AIR_STORE,.type=AIR_U64,.a=0,.b=3,.aux=sw | (vol ? AIR_MEM_VOLATILE : 0)},
+  };
+  AirBlock b = BLOCK(0, 5, AIR_RET, shared?3:1, 0);
+  uint8_t abi[] = {0,0};
+  AirFunction f = {.v=v,.nv=5,.block=&b,.nb=1,.argc=2,.param_f64=abi};
+  AirAllocation a = {0};
+  assert(air_valid(&f) && air_optimize(&f, &a) && air_valid(&f));
+  assert(v[4].op == AIR_STORE && v[4].aux == (sw | (vol ? AIR_MEM_VOLATILE : 0)));
+  assert(v[4].b == ((partial || shared)?3u:1u));
+  assert(!!a.last[3] == !!(partial || shared));
+#if defined(__linux__) && defined(__x86_64__)
+  X64Layout l={0};
+  AirOffsets off={0};
+  X64Stream code={0};
+  assert(x64_allocate(&f,&a,&l) && x64_generate(&f,&a,&l,&off,&code));
+  void *page=mmap(NULL,code.len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(page != MAP_FAILED);
+  memcpy(page,code.bytes,code.len);
+  assert(!mprotect(page,code.len,PROT_READ|PROT_EXEC));
+  uint64_t (*fn)(uint64_t,uint64_t)=page;
+  uint64_t x=UINT64_C(0xb6fca921b8c2);
+  for(unsigned i=0;i<256;i++) {
+    x=x*UINT64_C(6364136223846793005)+1;
+    uint64_t dst=UINT64_MAX, expect=op==AIR_AND ? x&mask : op==AIR_OR ? x|mask : x^mask;
+    assert(fn((uintptr_t)&dst,x)==(shared?expect:x));
+    assert(dst==((UINT64_MAX & ~low) | (expect & low)));
+  }
+  munmap(page,code.len);
+  free(l.arg_is_reg); free(l.arg_loc);
+  free(off.value); free(off.end); free(off.block);
+  free(off.blob_refs); free(off.laddr_refs); free(code.bytes);
+#endif
+  release(a);
+}
+
 static void redundant_ext_bits_and_var(void) {
   /* XOR(u32, u8) and SHR(u32, 8) already have upper 32 bits zero. */
   AirValue v[] = {
@@ -2088,6 +2457,26 @@ static void local_generated_folds(void) {
     assert(v[2].op==AIR_SHR && v[1].imm==3);
     release(a);
   }
+  { /* A shared power-of-two literal is rewritten for all its users. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_ARG,.type=AIR_U64,.imm=1},IMM(8),
+                  {.op=AIR_UDIV,.type=AIR_U64,.a=0,.b=2},
+                  {.op=AIR_UDIV,.type=AIR_U64,.a=1,.b=2},
+                  {.op=AIR_ADD,.type=AIR_U64,.a=3,.b=4}};
+    AirBlock b[]={BLOCK(0,6,AIR_RET,5,0)};
+    AirAllocation a=local_run(v,6,b);
+    assert(v[3].op==AIR_SHR && v[4].op==AIR_SHR && v[2].imm==3);
+    release(a);
+  }
+  { /* A non-division user keeps the shared literal intact. */
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},{.op=AIR_ARG,.type=AIR_U64,.imm=1},IMM(8),
+                  {.op=AIR_UDIV,.type=AIR_U64,.a=0,.b=2},
+                  {.op=AIR_ADD,.type=AIR_U64,.a=1,.b=2},
+                  {.op=AIR_ADD,.type=AIR_U64,.a=3,.b=4}};
+    AirBlock b[]={BLOCK(0,6,AIR_RET,5,0)};
+    AirAllocation a=local_run(v,6,b);
+    assert(v[3].op==AIR_UDIV && v[2].imm==8);
+    release(a);
+  }
   { AirValue v[]={{.op=AIR_ARG,.type=AIR_U64},IMM(8),
                   {.op=AIR_UMOD,.type=AIR_U64,.a=0,.b=1}};
     AirBlock b[]={BLOCK(0,3,AIR_RET,2,0)};
@@ -2172,7 +2561,39 @@ static void local_generated_folds(void) {
   }
 }
 
+/* Extension amount is a byte count. The text format and the interpreter
+ * accept 1/2/4; air_valid must agree instead of accepting 8 (which
+ * air_fold_un would silently treat as a 32-bit truncation). */
+static void extension_aux_contract(void) {
+  static const int aux[] = {1, 2, 4};
+  for (unsigned k = 0; k < ARRAY_SIZE(aux); k++) {
+    AirValue v[] = {
+      {.op=AIR_ARG,.type=AIR_U64},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=UINT64_C(0x1ffffffff)},
+      {.op=AIR_ZEXT,.type=AIR_U64,.a=1,.aux=aux[k]},
+    };
+    AirBlock b = {.end=3,.exit=AIR_RET,.result=2};
+    AirFunction f = {.v=v,.nv=3,.block=&b,.nb=1,.argc=1};
+    assert(air_valid(&f));
+    v[2].op=AIR_SEXT;
+    assert(air_valid(&f));
+  }
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=UINT64_C(0x1ffffffff)},
+    {.op=AIR_ZEXT,.type=AIR_U64,.a=1,.aux=8},
+  };
+  AirBlock b = {.end=3,.exit=AIR_RET,.result=2};
+  AirFunction f = {.v=v,.nv=3,.block=&b,.nb=1,.argc=1};
+  assert(!air_valid(&f));
+  v[2].op=AIR_SEXT;
+  assert(!air_valid(&f));
+  v[2].aux=0;
+  assert(!air_valid(&f));
+}
+
 int main(void) {
+  extension_aux_contract();
   extend_load_shape(0); extend_load_shape(1);
   for(unsigned t=0;t<AIR_TYPE_COUNT;t++) if(air_int_width((AirType)t)) {
     AirType w=(AirType)t;
@@ -2184,6 +2605,12 @@ int main(void) {
     equal_cancel_shape(w,AIR_ADD,AIR_CC_SGT,0,0,0);
     if(air_int_width(w)<64) equal_cancel_shape(w,AIR_ADD,AIR_CC_EQ,0,1,0);
   }
+  equal_cancel_unary(AIR_U64,AIR_BNOT,AIR_CC_EQ,1);
+  equal_cancel_unary(AIR_U64,AIR_BNOT,AIR_CC_NE,1);
+  equal_cancel_unary(AIR_U64,AIR_NEG,AIR_CC_EQ,1);
+  equal_cancel_unary(AIR_U64,AIR_NEG,AIR_CC_NE,1);
+  equal_cancel_unary(AIR_U64,AIR_BNOT,AIR_CC_ULT,0);
+  equal_cancel_unary(AIR_U64,AIR_NEG,AIR_CC_SLT,0);
   for (int i=0;i<9;i++) edge_facts(i);
   edge_outcome_oracle();
   interval_fold(1,0,0);
@@ -2191,6 +2618,7 @@ int main(void) {
   interval_fold(0,0,0);
   interval_fold(1,1,1);
 
+  for (unsigned m=0;m<10;m++) saved_slot_diamond(m);
   literal_diamond(0,0);
   literal_diamond(0,1);
   literal_diamond(1,0);
@@ -2247,6 +2675,13 @@ int main(void) {
   for (unsigned i=0;i<7;i++) frame_forward_with_escape(i);
   frame_reload(0,0,0);
   for (int i=0;i<6;i++) local_combine_chain(i);
+  static const AirType narrow_unsigned[]={AIR_U8,AIR_U16,AIR_U32};
+  static const AirType narrow_signed[]={AIR_I8,AIR_I16,AIR_I32};
+  for (unsigned i=0;i<3;i++) for (int in_range=0;in_range<=1;in_range++) {
+    local_combine_narrow_shift(narrow_unsigned[i],AIR_SHL,in_range);
+    local_combine_narrow_shift(narrow_unsigned[i],AIR_SHR,in_range);
+    local_combine_narrow_shift(narrow_signed[i],AIR_SAR,in_range);
+  }
   for (unsigned i=0;i<AIR_TYPE_COUNT;i++)
     if (air_int_width((AirType)i)) local_combine_width((AirType)i);
   for (unsigned i=0;i<10;i++) local_combine_predicates(i);
@@ -2262,6 +2697,10 @@ int main(void) {
   posit_nar_extended(AIR_SEXT,1);
   posit_nar_extended(AIR_ZEXT,-1);
   local_combine_random();
+  for (unsigned i=0;i<AIR_TYPE_COUNT;i++)
+    if (air_int_width((AirType)i)) local_product_permutations((AirType)i);
+  local_product_extensions();
+  local_product_declines();
   reusable_optimizer_scratch();
 #if defined(__linux__) && defined(__x86_64__)
   reusable_x64_arguments();
@@ -2276,6 +2715,10 @@ int main(void) {
   masked_frame_branch(0);
   masked_frame_branch(1);
   displaced_address(4,0,0,0);
+  associated_displaced_address(0);
+  associated_displaced_address(1);
+  sub_displaced_address(0);
+  sub_displaced_address(1);
   displaced_address(-4,1,1,0);
   displaced_address(INT32_MIN,1,0,0);
   displaced_address(INT32_MAX,0,1,0);
@@ -2289,11 +2732,22 @@ int main(void) {
   imul_imm_coalesce_and_zero_test();
 #endif
   store_unwrap_extension();
+  for (unsigned sw=1; sw<=4; sw*=2)
+    for (int flipped=0; flipped<2; ++flipped)
+      for (int partial=0; partial<2; ++partial)
+        for (int shared=0; shared<2; ++shared)
+          for (int vol=0; vol<2; ++vol) {
+            store_unwrap_mask(sw, AIR_AND, flipped, partial, shared, vol);
+            store_unwrap_mask(sw, AIR_OR, flipped, partial, shared, vol);
+            store_unwrap_mask(sw, AIR_XOR, flipped, partial, shared, vol);
+          }
   redundant_ext_bits_and_var();
   frame_reload_distance_and_block(0);
   frame_reload_distance_and_block(1);
   for (int variant=0;variant<10;variant++) frame_reload_proof_controls(variant);
   for (int variant=0;variant<8;variant++) frame_store_forward_controls(variant);
+  wide_copy_coalescing(0);
+  wide_copy_coalescing(1);
   local_and_successor();
   false_and_fallthrough();
   barrier(AIR_CALL); barrier(AIR_RAW_ASM);

@@ -106,13 +106,36 @@ static char *read_source(FILE *in, size_t *size) {
   }
 }
 
+/* Keep this exhaustively switched on AirRelocKind: a new kind must not fall
+ * back to a positional table entry (or index past the end of one) silently. */
+static const char *reloc_kind_name(AirRelocKind kind) {
+  switch (kind) {
+  case AIR_RELOC_X64_DATA:       return "x64-data";
+  case AIR_RELOC_X64_SHORT_ADDR:  return "x64-short-addr";
+  case AIR_RELOC_X64_SHORT_CALL:  return "x64-short-call";
+  case AIR_RELOC_AARCH64_REL:     return "aarch64-relative";
+  case AIR_RELOC_RV64_REL:        return "rv64-relative";
+  case AIR_RELOC_RAW:            return "raw";
+  case AIR_RELOC_WASM_I64:        return "wasm-i64-leb";
+  case AIR_RELOC_WASM_FUNC:       return "wasm-func";
+  case AIR_RELOC_WASM_GLOBAL:     return "wasm-global";
+  case AIR_RELOC_WASM_MEMADDR:    return "wasm-memaddr";
+  case AIR_RELOC_WASM_TABLE:      return "wasm-table";
+  case AIR_RELOC_WASM_TYPE:       return "wasm-type";
+  case AIR_RELOC_E2K_LITERAL64:   return "e2k-literal64";
+  case AIR_RELOC_S390X_REL:       return "s390x-relative";
+  case AIR_RELOC_X64_ABS32:       return "x64-abs32";
+  case AIR_RELOC_X64_ABS32S:      return "x64-abs32s";
+  case AIR_RELOC_X64_TLSGD:       return "x64-tlsgd";
+  }
+  return "unknown";
+}
+
 static int write_relocs(FILE *out, const char *target, const AirRelocs *relocs) {
-  static const char *const kind[] = {
-    "x64-data","x64-short-addr","x64-short-call","aarch64-relative","rv64-relative","raw","wasm-i64-leb","e2k-literal64","s390x-relative"};
   if (fprintf(out,"air-relocs 1 %s\n",target) < 0) return 0;
   for (size_t i=0;i<relocs->count;i++) {
     const AirReloc *r = &relocs->items[i];
-    if (fprintf(out,"%s %u %u %lld %u\n",kind[r->kind],r->site,r->id,
+    if (fprintf(out,"%s %u %u %lld %u\n",reloc_kind_name(r->kind),r->site,r->id,
                 (long long)r->addend,r->count) < 0) return 0;
   }
   return 1;
@@ -621,6 +644,27 @@ static int cmd_vm_run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
   const char *targets[] = {"x64-sysv","x64-win64","aarch64","rv64","wasm64","wasm32","wasm64-aux","e2k","s390x"};
+  /* Strip the driver-level ABI option before the positional grammar below.
+   * The specification is parsed once for the whole invocation. */
+  char *filtered[16];
+  int nfiltered = 0;
+  const char *abi_spec = NULL;
+  filtered[nfiltered++] = argc ? argv[0] : (char *)"airc";
+  for (int i = 1; i < argc; i++) {
+    if (!strncmp(argv[i], "--air-abi=", 10)) { abi_spec = argv[i] + 10; continue; }
+    if (!strcmp(argv[i], "--air-abi")) {
+      if (i + 1 >= argc) { fputs("airc: --air-abi needs a specification\n", stderr); return 2; }
+      abi_spec = argv[++i];
+      continue;
+    }
+    if (nfiltered >= (int)(sizeof filtered / sizeof *filtered)) {
+      fputs("airc: too many arguments\n", stderr);
+      return 2;
+    }
+    filtered[nfiltered++] = argv[i];
+  }
+  argv = filtered;
+  argc = nfiltered;
   if (argc == 2 && !strcmp(argv[1],"opcodes")) {
     for (unsigned i=0;i<AIR_OP_COUNT;i++) printf("op %s\n",air_opcode_name((AirOp)i));
     for (unsigned i=0;i<AIR_EXIT_COUNT;i++) printf("exit %s\n",air_exit_name((AirExit)i));
@@ -635,10 +679,10 @@ int main(int argc, char **argv) {
   int emit_reloc = argc == 6 && !strcmp(argv[1],"emit-reloc");
   if (!check && !emit && !emit_reloc) {
     fputs("usage: airc opcodes\n"
-          "       airc check INPUT\n"
-          "       airc emit {x64-sysv|x64-win64|aarch64|rv64|wasm64|wasm32|wasm64-aux|e2k|s390x} INPUT OUTPUT\n"
-          "       airc emit {jvm|jvm-unsafe} INPUT CLASS.class\n"
-          "       airc emit-reloc TARGET INPUT OUTPUT RELOCS\n"
+          "       airc check [--air-abi=SPEC] INPUT\n"
+          "       airc emit [--air-abi=SPEC] {x64-sysv|x64-win64|aarch64|rv64|wasm64|wasm32|wasm64-aux|e2k|s390x} INPUT OUTPUT\n"
+          "       airc emit [--air-abi=SPEC] {jvm|jvm-unsafe} INPUT CLASS.class\n"
+          "       airc emit-reloc [--air-abi=SPEC] TARGET INPUT OUTPUT RELOCS\n"
           "       airc emit-bc [--guest-bytes N] INPUT OUTPUT\n"
           "       airc check-bc INPUT\n"
           "       airc run-bc [--fuel N] [--allow-host-jit] [--entry N] [--max-depth N] INPUT [ARG ...]\n"
@@ -656,6 +700,30 @@ int main(int argc, char **argv) {
     while (t < AIR_ARRAY_COUNT(targets) && strcmp(argv[2],targets[t])) t++;
     if (t == AIR_ARRAY_COUNT(targets)) {
       fprintf(stderr,"airc: unknown target '%s'\n",argv[2]);
+      return 2;
+    }
+  }
+  /* ABI selection is a driver contract: parse once and install it as the
+   * invocation scope so every function compiled here inherits it. Invalid
+   * specifications never reach code generation. */
+  if (abi_spec) {
+    AirAbiArch arch = AIR_ARCH_X86_64;
+    if (!check && !jvm) {
+      switch ((AirTarget)t) {
+      case AIR_TARGET_X64_SYSV: case AIR_TARGET_X64_WIN64: arch = AIR_ARCH_X86_64; break;
+      case AIR_TARGET_AARCH64: arch = AIR_ARCH_AARCH64; break;
+      case AIR_TARGET_RV64: arch = AIR_ARCH_RV64; break;
+      case AIR_TARGET_S390X: arch = AIR_ARCH_S390X; break;
+      case AIR_TARGET_E2K: arch = AIR_ARCH_E2K; break;
+      case AIR_TARGET_WASM32: arch = AIR_ARCH_WASM32; break;
+      case AIR_TARGET_WASM64: case AIR_TARGET_WASM64_AUX: arch = AIR_ARCH_WASM64; break;
+      default: break;
+      }
+    }
+    char abi_err[256];
+    if (air_abi_push_spec(abi_spec, arch, 0, abi_err, sizeof abi_err) != 0) {
+      fprintf(stderr, "airc: invalid --air-abi '%s': %s\n", abi_spec,
+              abi_err[0] ? abi_err : "invalid specification");
       return 2;
     }
   }

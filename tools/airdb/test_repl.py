@@ -75,8 +75,31 @@ def main():
             if failures:
                 print(f"{dwarf}: missing {failures} in REPL output:\n{out}", file=sys.stderr)
                 return 1
+        # Clang's DWARF5 uses .debug_str_offsets/.debug_addr and location
+        # lists (DW_FORM_loclistx); the parameter y in middle is one of them.
+        clang = shutil.which("clang")
+        if clang:
+            exe = work / "repl-clang"
+            built = run([clang, "-g", "-O2", "-fomit-frame-pointer", src, "-o", exe])
+            if built.returncode:
+                print(f"clang: {built.stderr}", file=sys.stderr)
+                return 1
+            script = ("break middle\ncontinue\ninfo locals\nprint y\n"
+                      "break leaf\ncontinue\nnext\ninfo locals\n"
+                      "print local_leaf\nprint x\nbt\nquit\n")
+            repl = run([airdb, "repl", "elf", exe], stdin=script)
+            out = repl.stdout + repl.stderr
+            if repl.returncode != 0:
+                print(f"clang: repl exited {repl.returncode}:\n{out}", file=sys.stderr)
+                return 1
+            failures = [needle for needle in
+                        ("y (int) = 10", "local_leaf (int) = 36", "x (int) = 12",
+                         "in leaf", "in middle", "in main") if needle not in out]
+            if failures:
+                print(f"clang: missing {failures} in REPL output:\n{out}", file=sys.stderr)
+                return 1
     print("AIRDB_REPL_PASS: CFI backtrace, info locals and print at a live stop "
-          "(DWARF4 and DWARF5)")
+          "(DWARF4, DWARF5 and Clang loclistx)")
     return 0
 
 

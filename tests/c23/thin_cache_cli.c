@@ -1,5 +1,5 @@
 /* Private fixture: expose the write/read API without changing aircc. */
-#include "../../tools/c23/thin_cache.h"
+#include "../../c23/thin_cache.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

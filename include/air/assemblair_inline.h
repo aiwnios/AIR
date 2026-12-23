@@ -190,7 +190,9 @@ bool air_assemblair_unify_reg_constraints(const AssemblairInlineBlock *blk,
                                           char *err, size_t err_cap);
 
 /* Emit machine code directly through AIR's typed X64Stream emitter, producing
- * bytes, verified effect masks, and unified register-allocator constraints. */
+ * bytes, verified effect masks, and unified register-allocator constraints.
+ * Blocks with goto labels require a frontend that owns their CFG; this
+ * byte-only API rejects them without emitting any code. */
 bool air_assemblair_emit_inline(const AssemblairInlineBlock *blk,
                                 const AssemblairInlineEmitOptions *opts,
                                 AssemblairInlineEmitResult *out,

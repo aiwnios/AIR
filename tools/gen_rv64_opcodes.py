@@ -7,12 +7,9 @@ from pathlib import Path
 import re
 import sys
 
-import rv64_holyc_catalog
-
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "specs/riscv-opcodes"
 OUT = ROOT / "include/air/generated/rv64_storage_opcodes.inc"
-GUEST_OUT = ROOT / "holyc/asm/Rv64OpcodeCatalog.HC"
 PIN = "a97ddb2afb310d34f681ef0e41845a4130b5decb"
 SHA256 = {
     "rv_i": "146e297ddbe346f325d993aaf56d7006f1bfde39df584b888b221543def17b97",
@@ -169,10 +166,7 @@ def generate():
         selected[spelling] = shape, match
         lines.append(f'{{"{spelling}", AIR_RV64_TABLE_{shape}, '
                      f'UINT32_C(0x{fixed_mask:08x}), UINT32_C(0x{match:08x}), {source}}},')
-    guest_catalog = rv64_holyc_catalog.render(
-        SPEC, selected, definitions.__getitem__,
-        lambda name, tokens, bindings: encode(name, tokens, fields, bindings))
-    return "\n".join(lines) + "\n", guest_catalog
+    return "\n".join(lines) + "\n"
 
 
 def main():
@@ -180,12 +174,12 @@ def main():
     parser.add_argument("--check", action="store_true", help="check the checked-in C snapshot")
     args = parser.parse_args()
     try:
-        for output, text in zip((OUT, GUEST_OUT), generate()):
-            if args.check:
-                if output.read_text() != text:
-                    raise ValueError(f"generated RV64 table is stale: {output.name}")
-            else:
-                output.write_text(text)
+        text = generate()
+        if args.check:
+            if OUT.read_text() != text:
+                raise ValueError(f"generated RV64 table is stale: {OUT.name}")
+        else:
+            OUT.write_text(text)
     except (OSError, KeyError, ValueError) as err:
         print(f"gen_rv64_opcodes: {err}", file=sys.stderr)
         return 1

@@ -272,3 +272,137 @@ static inline int air_cfg_analyze_predecessors(const AirFunction *f,AirCfg *cfg,
 static inline int air_cfg_analyze(const AirFunction *f,AirCfg *cfg) {
   return air_cfg_analyze_predecessors(f,cfg,NULL);
 }
+/* Follow a chain of transparent forwarder blocks: empty blocks whose only
+ * action is an unconditional transfer. The hop cap makes the walk bounded
+ * even on malformed cyclic input. */
+static unsigned air_cfg_follow_forwarders(const AirFunction *f, unsigned target,
+                                          unsigned hop_cap) {
+  for (unsigned hops = 0; hops < hop_cap; hops++) {
+    if (target >= f->nb) break;
+    const AirBlock *b = &f->block[target];
+    if (b->start != b->end) break;
+    unsigned next;
+    if (b->exit == AIR_JMP) next = b->target;
+    else if (b->exit == AIR_NEXT) next = target + 1;
+    else break;
+    if (next >= f->nb || next == target) break;
+    target = next;
+  }
+  return target;
+}
+
+/* Mark block t reachable and queue it once. */
+static void air_cfg_mark(unsigned t, unsigned nb, uint64_t *seen,
+                         unsigned *stack, unsigned *depth) {
+  if (t >= nb || (seen[t >> 6] & (UINT64_C(1) << (t & 63)))) return;
+  seen[t >> 6] |= UINT64_C(1) << (t & 63);
+  stack[(*depth)++] = t;
+}
+
+/* Fill seen[words] with the blocks reachable from entry. Address-taken
+ * blocks are roots because an AIR_LADDR value can become a jump target.
+ * The caller excludes AIR_JMPI (unknown successors) and raw asm. */
+static void air_cfg_reachable_set(const AirFunction *f, uint64_t *seen,
+                                  unsigned *stack) {
+  unsigned nb = f->nb, depth = 0;
+  air_cfg_mark(0, nb, seen, stack, &depth);
+  for (unsigned i = 0; i < f->nv; i++)
+    if (f->v[i].op == AIR_LADDR) air_cfg_mark((unsigned)f->v[i].aux, nb, seen, stack, &depth);
+  while (depth) {
+    unsigned k = stack[--depth];
+    const AirBlock *b = &f->block[k];
+    switch (b->exit) {
+    case AIR_JMP:
+      air_cfg_mark(b->target, nb, seen, stack, &depth);
+      break;
+    case AIR_JNZ:
+      air_cfg_mark(b->target, nb, seen, stack, &depth);
+      air_cfg_mark(k + 1, nb, seen, stack, &depth);
+      break;
+    case AIR_NEXT:
+      air_cfg_mark(k + 1, nb, seen, stack, &depth);
+      break;
+    case AIR_SWITCH: {
+      const AirSwitch *sw = &f->switches[b->target];
+      air_cfg_mark(sw->default_block, nb, seen, stack, &depth);
+      for (unsigned j = 0; j < sw->count; j++)
+        air_cfg_mark(f->switch_cases[sw->start + j].block, nb, seen, stack, &depth);
+      break;
+    }
+    default:
+      break; /* RET and TRAP; the caller rejects JMPI */
+    }
+  }
+}
+
+static int air_cfg_bit_test(const uint64_t *set, unsigned k) {
+  return (set[k >> 6] & (UINT64_C(1) << (k & 63))) != 0;
+}
+
+/* Bounded jump threading over the CFG. Every retargeted edge enters a
+ * transparent forwarder, so it executes strictly fewer transfers. The budget
+ * caps rewrites per function; a zero budget leaves the CFG untouched. When
+ * the pass rewrites something, empty blocks that were reachable before and
+ * lost their last incoming edge are turned into fallthrough, so the pass
+ * removes exactly the transfers it made redundant. */
+static unsigned air_cfg_thread_jumps(AirFunction *f, unsigned budget,
+                                     unsigned *pruned_out) {
+  if (pruned_out) *pruned_out = 0;
+  if (f->nb <= 1 || !budget) return 0;
+  enum { AIR_CFG_THREAD_HOPS = 8 };
+  unsigned nb = f->nb, words = (nb + 63) / 64;
+  int can_prune = !f->nasms;
+  for (unsigned k = 0; k < nb && can_prune; k++)
+    if (f->block[k].exit == AIR_JMPI) can_prune = 0;
+  uint64_t *before = NULL;
+  unsigned *stack = NULL;
+  if (can_prune && words) {
+    before = (uint64_t *)calloc(words, sizeof *before);
+    stack = (unsigned *)malloc((size_t)nb * sizeof *stack);
+    if (!before || !stack) { can_prune = 0; }
+    else air_cfg_reachable_set(f, before, stack);
+  }
+  unsigned rewrites = 0;
+  for (unsigned k = 0; k < nb && rewrites < budget; k++) {
+    AirBlock *b = &f->block[k];
+    if (b->exit == AIR_SWITCH) {
+      AirSwitch *sw = &f->switches[b->target];
+      for (unsigned j = 0; j <= sw->count && rewrites < budget; j++) {
+        unsigned *slot = j ? &f->switch_cases[sw->start + j - 1].block
+                          : &sw->default_block;
+        unsigned t = air_cfg_follow_forwarders(f, *slot, AIR_CFG_THREAD_HOPS);
+        if (t != *slot) { *slot = t; rewrites++; }
+      }
+    } else if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
+      unsigned t = air_cfg_follow_forwarders(f, b->target, AIR_CFG_THREAD_HOPS);
+      if (t != b->target) {
+        b->target = t;
+        rewrites++;
+        if (b->exit == AIR_JMP && t == k + 1) {
+          b->exit = AIR_NEXT;
+          b->target = 0;
+        }
+      }
+    }
+  }
+  if (rewrites && can_prune && before) {
+    uint64_t *after = (uint64_t *)calloc(words, sizeof *after);
+    if (after) {
+      air_cfg_reachable_set(f, after, stack);
+      unsigned pruned = 0;
+      for (unsigned k = 0; k + 1 < nb; k++) {
+        AirBlock *b = &f->block[k];
+        if (!air_cfg_bit_test(before, k) || air_cfg_bit_test(after, k) ||
+            b->start != b->end || b->exit == AIR_NEXT) continue;
+        b->exit = AIR_NEXT;
+        b->target = b->result = 0;
+        pruned++;
+      }
+      if (pruned_out) *pruned_out = pruned;
+      free(after);
+    }
+  }
+  free(before);
+  free(stack);
+  return rewrites;
+}

@@ -26,11 +26,13 @@ static inline int risc_s390x_add_imm32(int64_t imm) {
 static inline int risc_s390x_disp20(int64_t imm) {
   return s390x_disp20_ok(imm) && air_s390x_target_s390x_address_disp20((uint64_t)imm);
 }
+#include <string.h>
 
 typedef struct {
   unsigned site;
   int data_idx;
   int64_t extra;
+  uint8_t plt; /* relocation is a call target (R_390_PLT32DBL), not larl data */
 } AirS390xBlobRef;
 
 typedef struct {
@@ -57,11 +59,98 @@ typedef struct {
   int stack;
 } S390xArgs;
 
+/* Per-compilation s390x ABI view. With no client profile it reproduces the
+ * native Linux-on-Z descriptor exactly; an AirAbiProfile replaces argument
+ * and result placement and the callee-saved GPR set. */
+typedef struct {
+  unsigned char explicit_profile;
+  unsigned n_int_args;
+  unsigned int_args[8];
+  unsigned n_fp_args;
+  unsigned fp_args[8];
+  unsigned int_ret, fp_ret;
+  uint64_t saved_gpr_mask;
+  uint64_t saved_fp_mask; /* carried; FP SSA pooling stays native */
+} S390xAbiView;
+
+static void s390x_abi_view_native(S390xAbiView *v) {
+  memset(v, 0, sizeof *v);
+  static const unsigned ia[] = {2, 3, 4, 5, 6};
+  static const unsigned fa[] = {0, 2, 4, 6};
+  for (unsigned i = 0; i < sizeof ia / sizeof *ia; i++)
+    v->int_args[v->n_int_args++] = ia[i];
+  for (unsigned i = 0; i < sizeof fa / sizeof *fa; i++)
+    v->fp_args[v->n_fp_args++] = fa[i];
+  v->int_ret = 2; /* r2 */
+  v->fp_ret = 0;  /* f0 */
+  v->saved_gpr_mask = UINT64_C(0xff) << 6; /* r6..r13 */
+  v->saved_fp_mask = UINT64_C(0xff) << 8;  /* f8..f15 */
+}
+
+static int s390x_abi_view_from_profile(const AirAbiProfile *p, S390xAbiView *v) {
+  if (!p || p->arch != AIR_ARCH_S390X) return 0;
+  if (p->n_int_arg_regs > 8 || p->n_fp_arg_regs > 8 ||
+      p->n_int_ret_regs < 1 || p->n_fp_ret_regs < 1) return 0;
+  for (unsigned i = 0; i < p->n_int_arg_regs; i++)
+    if (p->int_arg_regs[i] >= 16) return 0;
+  for (unsigned i = 0; i < p->n_fp_arg_regs; i++)
+    if (p->fp_arg_regs[i] >= 16) return 0;
+  if (p->int_ret_regs[0] >= 16 || p->fp_ret_regs[0] >= 16) return 0;
+  memset(v, 0, sizeof *v);
+  v->explicit_profile = 1;
+  v->n_int_args = p->n_int_arg_regs;
+  for (unsigned i = 0; i < p->n_int_arg_regs; i++)
+    v->int_args[i] = p->int_arg_regs[i];
+  v->n_fp_args = p->n_fp_arg_regs;
+  for (unsigned i = 0; i < p->n_fp_arg_regs; i++)
+    v->fp_args[i] = p->fp_arg_regs[i];
+  v->int_ret = p->int_ret_regs[0];
+  v->fp_ret = p->fp_ret_regs[0];
+  /* r0/r1 have no save-area slots, r14 is the link register and r15 is SP;
+   * those are always handled by the frame sequence itself. */
+  v->saved_gpr_mask = p->callee_saved_gpr_mask & UINT64_C(0x3ffc);
+  v->saved_fp_mask = p->callee_saved_fp_mask & UINT64_C(0xffff);
+  return 1;
+}
+
+static int s390x_abi_view_same(const S390xAbiView *a, const S390xAbiView *b) {
+  if (a->n_int_args != b->n_int_args || a->n_fp_args != b->n_fp_args ||
+      a->int_ret != b->int_ret || a->fp_ret != b->fp_ret ||
+      a->saved_gpr_mask != b->saved_gpr_mask ||
+      a->saved_fp_mask != b->saved_fp_mask)
+    return 0;
+  for (unsigned i = 0; i < a->n_int_args; i++)
+    if (a->int_args[i] != b->int_args[i]) return 0;
+  for (unsigned i = 0; i < a->n_fp_args; i++)
+    if (a->fp_args[i] != b->fp_args[i]) return 0;
+  return 1;
+}
+
+static void s390x_abi_view_init(const AirFunction *f, S390xAbiView *v) {
+  int mapped = 0;
+  if (f && f->abi_profile && s390x_abi_view_from_profile(f->abi_profile, v)) {
+    mapped = 1;
+  } else if (f) {
+    AirAbiProfile resolved;
+    if (air_abi_resolve_function(f, &resolved) &&
+        s390x_abi_view_from_profile(&resolved, v))
+      mapped = 1;
+  }
+  if (!mapped && air_abi_profile_depth() &&
+      s390x_abi_view_from_profile(air_abi_current_profile(), v))
+    mapped = 1;
+  if (!mapped) { s390x_abi_view_native(v); return; }
+  S390xAbiView native;
+  s390x_abi_view_native(&native);
+  if (s390x_abi_view_same(v, &native)) *v = native;
+}
+
 typedef struct {
   AirS390xCode *s;
   const AirFunction *f;
   AirAllocation *a;
   AirS390xOffsets *off;
+  S390xAbiView abi;
   unsigned sp, fp, link, t0, t1, t2, t3, tmp, r0, int_ret, fp_ret;
   unsigned ftmp0, ftmp1;
   unsigned spill, vars, pins, args, frame, saved, pin_addrs, pin_calls, size;
@@ -78,11 +167,11 @@ enum {
   S390X_CMP_JNZ_FUSED = -4
 };
 
-static S390xArg s390x_arg_loc(S390xArgs *used, int fp) {
-  if (fp && used->fi < 4)
-    return (S390xArg){(used->fi++) * 2u, -1, 1}; /* f0, f2, f4, f6 */
-  if (!fp && used->gi < 5)
-    return (S390xArg){2u + used->gi++, -1, 0};   /* r2..r6 */
+static S390xArg s390x_arg_loc(const S390xAbiView *abi, S390xArgs *used, int fp) {
+  if (fp && used->fi < abi->n_fp_args)
+    return (S390xArg){abi->fp_args[used->fi++], -1, 1}; /* f0, f2, f4, f6 */
+  if (!fp && used->gi < abi->n_int_args)
+    return (S390xArg){abi->int_args[used->gi++], -1, 0}; /* r2..r6 */
   S390xArg arg = {0, S390X_STACK_HEADER_SIZE + used->stack, 0};
   used->stack += 8;
   return arg;
@@ -152,7 +241,7 @@ static void s390x_plan_args(S390xLayout *l) {
   S390xArgs used = {0};
   unsigned homed = 0;
   for (unsigned i = 0; i < f->argc; i++) {
-    S390xArg arg = s390x_arg_loc(&used, f->param_f64[i]);
+    S390xArg arg = s390x_arg_loc(&l->abi, &used, f->param_f64[i]);
     int want_fp = f->param_f64[i] != 0;
     if (arg.stack < 0 && arg.fp == want_fp &&
         (arg.fp || !s390x_pinned(f, arg.reg))) {
@@ -197,6 +286,9 @@ static void s390x_fuse_cmp_jnz(const AirFunction *f, AirAllocation *a) {
 static int s390x_allocate(S390xLayout *l) {
   const AirFunction *f = l->f;
   AirAllocation *a = l->a;
+  s390x_abi_view_init(f, &l->abi);
+  l->int_ret = l->abi.int_ret;
+  l->fp_ret = l->abi.fp_ret;
   /* GPR SSA pool {r7..r10} is strictly disjoint from ABI arg/ret regs {r2..r6}
    * and scratch regs {r0, r1, r12, r13}, and callee-saved across calls.
    * FPR SSA pool {f1, f3} is disjoint from ABI FP regs {f0, f2, f4, f6} and
@@ -209,7 +301,7 @@ static int s390x_allocate(S390xLayout *l) {
     const AirCall *call = &f->calls[c];
     S390xArgs positions = {0};
     for (unsigned j = 0; j < call->nargs; j++)
-      s390x_arg_loc(&positions, f->call_args[call->arg_start + j].is_f64);
+      s390x_arg_loc(&l->abi, &positions, f->call_args[call->arg_start + j].is_f64);
     if ((unsigned)positions.stack > out) out = (unsigned)positions.stack;
   }
   if (f->frame_size < 0 || f->neg_span < 0 || f->extra_frame < 0)
@@ -339,7 +431,7 @@ static void s390x_float_result(S390xLayout *l, unsigned id, unsigned fsrc) {
     s390x_stack(l, 0, fsrc, l->spill + (unsigned)l->a->spill[id] * 8, 1);
 }
 
-static int s390x_blob(S390xLayout *l, unsigned reg, int idx, int64_t extra) {
+static int s390x_record_blob(S390xLayout *l, int idx, int64_t extra, int plt) {
   AirS390xOffsets *o = l->off;
   if (o->nblob_refs == o->blob_cap) {
     unsigned cap = o->blob_cap ? o->blob_cap * 2 : 16;
@@ -348,14 +440,35 @@ static int s390x_blob(S390xLayout *l, unsigned reg, int idx, int64_t extra) {
     o->blob_refs = refs;
     o->blob_cap = cap;
   }
+  o->blob_refs[o->nblob_refs++] =
+      (AirS390xBlobRef){l->s->len, idx, extra, (uint8_t)(plt != 0)};
+  return 1;
+}
+
+static int s390x_blob(S390xLayout *l, unsigned reg, int idx, int64_t extra) {
   /* larl requires a 2-byte aligned target. Keep any odd byte addend out of the
    * larl relocation and adjust afterwards with lay/aghi if needed. */
   int64_t even_extra = extra & ~1LL;
   int64_t odd_fix = extra - even_extra;
-  o->blob_refs[o->nblob_refs++] = (AirS390xBlobRef){l->s->len, idx, even_extra};
+  if (!s390x_record_blob(l, idx, even_extra, 0)) return 0;
   s390x_larl(l->s, reg, 0);
   if (odd_fix)
     s390x_addr(l->s, reg, reg, odd_fix, l->tmp);
+  return 1;
+}
+
+/* Direct PC-relative call/jump. The 6-byte RIL form has the same
+ * opcode+halfword-displacement shape as larl, so it reuses the S390X_REL
+ * relocation record (with the PLT relocation kind). */
+static int s390x_direct_call(S390xLayout *l, int idx) {
+  if (!s390x_record_blob(l, idx, 0, 1)) return 0;
+  s390x_ril(l->s, 0xc0u, 14u, 0x5u, 0); /* brasl %r14, target */
+  return 1;
+}
+
+static int s390x_direct_jump(S390xLayout *l, int idx) {
+  if (!s390x_record_blob(l, idx, 0, 1)) return 0;
+  s390x_ril(l->s, 0xc0u, 15u, 0x4u, 0); /* jg target (brcl 15) */
   return 1;
 }
 
@@ -393,14 +506,14 @@ static int s390x_offsets(AirS390xOffsets *o, const AirFunction *f, int keep_valu
   return 1;
 }
 
-static int s390x_callee_saved(unsigned reg) {
-  return reg >= 6 && reg <= 13;
+static int s390x_callee_saved(const S390xLayout *l, unsigned reg) {
+  return reg < 64 && ((l->abi.saved_gpr_mask >> reg) & 1u);
 }
 
 static void s390x_save_call_pins(S390xLayout *l, int load) {
   for (int i = 0; i < l->f->npins; i++) {
     unsigned reg = (unsigned)l->f->pin_regs[i];
-    if (!s390x_callee_saved(reg))
+    if (!s390x_callee_saved(l, reg))
       s390x_stack(l, load, reg, l->pin_calls + (unsigned)i * 8, 0);
   }
 }
@@ -440,10 +553,54 @@ static int s390x_can_omit_frame(const S390xLayout *l) {
   return 1;
 }
 
+/* Save/restore the callee-preserved GPRs. The native set keeps the exact
+ * incumbent stmg/lmg r6,r15 sequences; a client profile uses runs over the
+ * ABI save area and always preserves the link register. */
+static void s390x_save_gprs(S390xLayout *l) {
+  AirS390xCode *s = l->s;
+  if (l->abi.saved_gpr_mask == (UINT64_C(0xff) << 6)) {
+    s390x_rsy(s, 0xebu, 0x24u, 6, 15, l->sp, 48); /* stmg r6,r15,48(r15) */
+    return;
+  }
+  uint64_t m = l->abi.saved_gpr_mask;
+  while (m) {
+    unsigned lo = (unsigned)__builtin_ctzll(m);
+    unsigned hi = lo;
+    m &= ~(UINT64_C(1) << lo);
+    while (m & (UINT64_C(1) << (hi + 1))) { hi++; m &= ~(UINT64_C(1) << hi); }
+    s390x_rsy(s, 0xebu, 0x24u, lo, hi, l->sp, (int32_t)(16 + (int)(lo - 2) * 8));
+  }
+  s390x_rsy(s, 0xebu, 0x24u, 14, 14, l->sp, 112); /* stg r14,112(r15) */
+}
+
+static void s390x_restore_gprs(S390xLayout *l) {
+  AirS390xCode *s = l->s;
+  if (l->abi.saved_gpr_mask == (UINT64_C(0xff) << 6)) {
+    int64_t restore_disp = (int64_t)l->size + 48;
+    if (s390x_disp20_ok(restore_disp)) {
+      s390x_rsy(s, 0xebu, 0x04u, 6, 15, l->fp, (int32_t)restore_disp); /* lmg r6,r15,disp(r11) */
+    } else {
+      s390x_addr(s, l->tmp, l->fp, (int64_t)l->size, l->t0);
+      s390x_rsy(s, 0xebu, 0x04u, 6, 15, l->tmp, 48); /* lmg r6,r15,48(r1) */
+    }
+    return;
+  }
+  s390x_addr(s, l->sp, l->fp, (int64_t)l->size, l->tmp); /* r15 = caller sp */
+  uint64_t m = l->abi.saved_gpr_mask;
+  while (m) {
+    unsigned lo = (unsigned)__builtin_ctzll(m);
+    unsigned hi = lo;
+    m &= ~(UINT64_C(1) << lo);
+    while (m & (UINT64_C(1) << (hi + 1))) { hi++; m &= ~(UINT64_C(1) << hi); }
+    s390x_rsy(s, 0xebu, 0x04u, lo, hi, l->sp, (int32_t)(16 + (int)(lo - 2) * 8));
+  }
+  s390x_rsy(s, 0xebu, 0x04u, 14, 14, l->sp, 112); /* lg r14,112(r15) */
+}
+
 static void s390x_prologue(S390xLayout *l) {
   AirS390xCode *s = l->s;
-  /* Save caller-preserved r6..r15 in caller's 160-byte save area (48..120). */
-  s390x_rsy(s, 0xebu, 0x24u, 6, 15, l->sp, 48); /* stmg r6,r15,48(r15) */
+  /* Save caller-preserved registers in the caller's 160-byte save area. */
+  s390x_save_gprs(l);
   if (l->f->is_vararg) {
     s390x_rsy(s, 0xebu, 0x24u, 2, 5, l->sp, 16); /* stmg r2,r5,16(r15) */
     for (unsigned r = 0; r <= 6; r += 2)
@@ -457,7 +614,7 @@ static void s390x_prologue(S390xLayout *l) {
     s390x_stack(l, 0, (unsigned)l->f->pin_regs[i], l->pins + (unsigned)i * 8, 0);
   S390xArgs used = {0};
   for (unsigned i = 0; i < l->f->argc; i++) {
-    S390xArg a = s390x_arg_loc(&used, l->f->param_f64[i]);
+    S390xArg a = s390x_arg_loc(&l->abi, &used, l->f->param_f64[i]);
     if (i < 32 && (l->arg_live_mask & (1u << i))) continue;
     unsigned src_reg = a.reg;
     if (a.stack >= 0) {
@@ -465,7 +622,7 @@ static void s390x_prologue(S390xLayout *l) {
       src_reg = l->t0;
     }
     unsigned slot = l->arg_live_mask ? (unsigned)l->arg_home_slot[i] : i;
-    if (a.fp) l->homed_fpr_args[a.reg / 2] = i + 1;
+    if (a.fp && !(a.reg & 1u) && a.reg / 2 < 4) l->homed_fpr_args[a.reg / 2] = i + 1;
     s390x_stack(l, 0, src_reg, l->args + slot * 8, a.fp);
   }
 }
@@ -475,19 +632,12 @@ static void s390x_return(S390xLayout *l) {
 }
 
 static void s390x_epilogue_body(S390xLayout *l) {
-  AirS390xCode *s = l->s;
   for (int i = 0; i < l->f->npins; i++) {
     unsigned reg = (unsigned)l->f->pin_regs[i];
-    if (s390x_callee_saved(reg))
+    if (s390x_callee_saved(l, reg))
       s390x_stack(l, 1, reg, l->pins + (unsigned)i * 8, 0);
   }
-  int64_t restore_disp = (int64_t)l->size + 48;
-  if (s390x_disp20_ok(restore_disp)) {
-    s390x_rsy(s, 0xebu, 0x04u, 6, 15, l->fp, (int32_t)restore_disp); /* lmg r6,r15,disp(r11) */
-  } else {
-    s390x_addr(s, l->tmp, l->fp, (int64_t)l->size, l->t0);
-    s390x_rsy(s, 0xebu, 0x04u, 6, 15, l->tmp, 48); /* lmg r6,r15,48(r1) */
-  }
+  s390x_restore_gprs(l);
 }
 
 static void s390x_epilogue(S390xLayout *l) {
@@ -519,7 +669,7 @@ static int s390x_tail_call(S390xLayout *l, const AirValue *v, int frameless) {
   S390xArgs used = {0};
   for (unsigned j = 0; j < call->nargs; j++) {
     const AirCallArg *arg = &l->f->call_args[call->arg_start + j];
-    S390xArg a = s390x_arg_loc(&used, arg->is_f64);
+    S390xArg a = s390x_arg_loc(&l->abi, &used, arg->is_f64);
     int single = l->f->v[arg->val].type == AIR_F32;
     if (a.fp) {
       s390x_read(l, arg->val, l->t0);
@@ -527,6 +677,11 @@ static int s390x_tail_call(S390xLayout *l, const AirValue *v, int frameless) {
     } else {
       s390x_read(l, arg->val, a.reg);
     }
+  }
+  if (call->is_short == 2) {
+    /* Direct sibling tail call: a real branch, not a load from a JIT cell. */
+    if (!frameless) s390x_epilogue_body(l);
+    return s390x_direct_jump(l, call->short_data_idx);
   }
   if (call->is_short) {
     if (!s390x_blob(l, l->tmp, call->short_data_idx, 0)) return 0;
@@ -546,7 +701,7 @@ static int s390x_call(S390xLayout *l, const AirValue *v) {
   S390xArgs used = {0};
   for (unsigned j = 0; j < call->nargs; j++) {
     const AirCallArg *arg = &l->f->call_args[call->arg_start + j];
-    S390xArg a = s390x_arg_loc(&used, arg->is_f64);
+    S390xArg a = s390x_arg_loc(&l->abi, &used, arg->is_f64);
     int single = l->f->v[arg->val].type == AIR_F32;
     if (a.stack >= 0) {
       s390x_read(l, arg->val, l->t0);
@@ -560,6 +715,11 @@ static int s390x_call(S390xLayout *l, const AirValue *v) {
     } else {
       s390x_read(l, arg->val, a.reg);
     }
+  }
+  if (call->is_short == 2) {
+    /* Direct call: the symbol is the callee, not a pointer cell holding its
+     * address. is_short==1 keeps the JIT-cell indirection below. */
+    return s390x_direct_call(l, call->short_data_idx);
   }
   if (call->is_short) {
     if (!s390x_blob(l, l->tmp, call->short_data_idx, 0)) return 0;
@@ -768,8 +928,7 @@ static void s390x_bitop(S390xLayout *l, unsigned op, int lock) {
     }
     s390x_rre(s, 0xb980u, byte_v, bit); /* ngr */
   } else {
-    s390x_mov(s, mask_r, bit);          /* preserve bit mask in r3? Wait: s390x_rmw uses r2..r5! */
-    /* Save bit mask in stack scratch l->saved while s390x_rmw executes. */
+    /* s390x_rmw uses r2..r5, so keep the bit mask only in stack scratch. */
     s390x_stack(l, 0, bit, l->saved, 0);
     if (op == 2) {
       s390x_imm(s, tmp, UINT64_MAX);

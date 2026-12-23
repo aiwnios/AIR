@@ -104,10 +104,26 @@ static AirBytecodeStatus encode(const AirFunction *f, size_t guest_bytes, AirByt
   if (!size) return fail(error, AIR_BYTECODE_LIMIT, SIZE_MAX, "encoded size exceeds limit");
   AirBytecodeStatus status = verify(f, guest_bytes, error);
   if (status != AIR_BYTECODE_OK) return status;
+  /* Profile 1 has no guest memory, and its decoder rejects MEMCHR/STRLEN
+   * even though the in-memory scalar profile can represent them. Refuse
+   * here instead of writing a file that cannot be decoded back. */
+  if (!guest_bytes) {
+    for (unsigned i = 0; i < f->nv; ++i)
+      if (f->v[i].op == AIR_MEMCHR || f->v[i].op == AIR_STRLEN)
+        return fail(error, AIR_BYTECODE_UNSUPPORTED, SIZE_MAX,
+                    "memory operation outside requested AIRBC profile");
+  }
 
   unsigned features = 0;
   for (unsigned i = 0; i < f->nv; ++i)
     features |= air_bytecode_op_feature(f->v[i].op);
+
+  /* The AIRBC record has no provenance field. Refuse a symbolic immediate
+   * rather than silently round-tripping it as an ordinary integer. */
+  for (unsigned i = 0; i < f->nv; ++i)
+    if (f->v[i].symbol_kind != AIR_SYMBOL_NONE)
+      return fail(error, AIR_BYTECODE_UNSUPPORTED, SIZE_MAX,
+                  "symbolic immediate is outside the AIRBC profile");
 
   uint8_t *bytes = calloc(size, 1);
   if (!bytes) return fail(error, AIR_BYTECODE_NO_MEMORY, SIZE_MAX, "cannot allocate encoded bytes");

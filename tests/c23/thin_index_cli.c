@@ -1,6 +1,6 @@
 /* Private fixture: expose the same planner called by the native driver. */
-#include "../../tools/c23/thin_index.h"
-#include "../../tools/c23/lto_protocol.h"
+#include "../../c23/thin_index.h"
+#include "../../c23/lto_protocol.h"
 #include <stdio.h>
 int main(int argc,char **argv) {
   const char *ins[AIR_C23_LTO_MAX_UNITS],*outs[AIR_C23_LTO_MAX_UNITS];

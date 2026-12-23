@@ -53,6 +53,14 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f f64 f32\nblock 0\n"
         "0 = arg f32 0 0 0 0 0\n1 = imm i64 0 0 0 0 7\n"
         "2 = fconvert f64 0 0 0 0 0\nret 2\n");
+    if (op == AIR_FMA)
+      n = snprintf(text,sizeof text,"air 3\nfn f f64 f64 f64\nblock 0\n"
+        "0 = arg f64 0 0 0 0 0\n1 = arg f64 0 0 0 0 1\n"
+        "2 = fma f64 0 1 1 0 0\nret 2\n");
+    if (op == AIR_V128_FMA_ACCUM_MEM)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+        "2 = v128_fma_accum_mem u64 0 1 1 4 0\nret 0\n");
     if (op == AIR_MEMCHR)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
@@ -61,6 +69,18 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
         "2 = strlen u64 0 0 0 0 0\nret 2\n");
+    if (op == AIR_V128_LOAD)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = imm u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 0\n"
+        "2 = v128_load v128 0 0 0 0 0\nret 0\n");
+    if (op == AIR_V128_STORE)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 v128\nblock 0\n"
+        "0 = imm u64 0 0 0 0 0\n1 = arg v128 0 0 0 0 0\n"
+        "2 = v128_store v128 0 1 0 0 0\nret 0\n");
+    if (op == AIR_V128_BIN_RR)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 v128\nblock 0\n"
+        "0 = imm u64 0 0 0 0 0\n1 = arg v128 0 0 0 0 0\n"
+        "2 = v128_bin_rr u64 0 1 1 0 0\nret 0\n");
     if (op == AIR_X64_PAUSE)
       n = snprintf(text,sizeof text,"air 3\nfn f u64\nblock 0\n"
         "0 = imm u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
@@ -69,12 +89,16 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
         "2 = x64_v128_movntdq u64 0 1 0 0 0\nret 0\n");
-    if (op == AIR_V128_BIN_MEM || op==AIR_X64_V128_CMP ||
-        op==AIR_X64_V128_MOVEMASK || op==AIR_X64_V128_SHR_BYTES)
+    if (op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
+        op == AIR_V256_LANE_MEM || op==AIR_X64_V128_CMP ||
+        op==AIR_X64_V128_MOVEMASK || op==AIR_X64_V128_SHR_BYTES ||
+        op==AIR_X64_V256_CMP || op==AIR_X64_V256_MOVEMASK)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
-        "2 = %s u64 0 1 1 %d 0\nret 0\n",name,
-        op==AIR_X64_V128_MOVEMASK?0:2);
+        "2 = %s u64 0 1 1 %d %d\nret 0\n",name,
+        op==AIR_X64_V128_MOVEMASK||op==AIR_X64_V256_MOVEMASK?0:
+        (op==AIR_V128_LANE_MEM||op==AIR_V256_LANE_MEM)?AIR_LANE_ADD:2,
+        (op==AIR_V128_LANE_MEM||op==AIR_V256_LANE_MEM)?4:0);
 #if AIR_EXPERIMENTAL_E2K_PACKED
     if (op == AIR_V128_ARITH_MEM)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nfeature e2k-qp\nblock 0\n"
@@ -92,11 +116,26 @@ static void all_opcodes(void) {
     assert(p);
     AirFunction *f=air_text_function(p);
     assert(f->nv == 3 && f->v[2].op == (AirOp)op);
+    if (op == AIR_FMA || op == AIR_V128_FMA_ACCUM_MEM) {
+      assert(f->v[2].type == (op == AIR_FMA ? AIR_F64 : AIR_U64));
+      assert(f->v[2].a == 0 && f->v[2].b == 1 && f->v[2].c == 1 &&
+             f->v[2].aux == (op == AIR_FMA ? 0 : 4));
+    }
 #if AIR_EXPERIMENTAL_E2K_PACKED
     if (op == AIR_V128_ARITH_MEM)
       assert((f->target_features & AIR_FEATURE_E2K_QP) &&
              f->v[2].imm==16 && f->v[2].aux==AIR_VEC_SUB64);
 #endif
+    air_text_free(p);
+  }
+  {
+    /* Legacy text may still spell the carrier as f64. */
+    const char *legacy = "air 3\nfn f u64 f64\nblock 0\n"
+      "0 = imm u64 0 0 0 0 0\n1 = arg f64 0 0 0 0 0\n"
+      "2 = v128_store f64 0 1 0 0 0\nret 0\n";
+    AirTextError error;
+    AirTextProgram *p = air_text_parse(legacy, strlen(legacy), &error);
+    assert(p && air_text_function(p)->v[2].op == AIR_V128_STORE);
     air_text_free(p);
   }
   for (int k=0;k<AIR_EXIT_COUNT;k++) {

@@ -2800,6 +2800,40 @@ static void check_shl_sub_factor(AirType ty, int shared) {
   assert(f.v[diff->b].op==AIR_ARG && f.v[diff->b].imm==1);
 }
 
+static void check_shared_difference(AirType ty, AirOp op, int flip, int distinct) {
+  /* Loads remain distinct SSA identities even at the same address.
+   * Neither can disappear merely because their result is cancelled. */
+  unsigned share = distinct ? 2 : 1;
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_LOAD,.type=ty,.a=0,.aux=(ty==AIR_U64?8:4)|AIR_MEM_VOLATILE,.line=320},
+    {.op=AIR_LOAD,.type=ty,.a=0,.aux=(ty==AIR_U64?8:4)|AIR_MEM_VOLATILE,.line=321},
+    {.op=AIR_ARG,.type=ty,.imm=1},
+    {.op=AIR_ARG,.type=ty,.imm=2},
+    {.op=op,.type=ty,.a=flip&1?3:1,.b=flip&1?1:3},
+    {.op=op,.type=ty,.a=flip&2?4:share,.b=flip&2?share:4},
+    {.op=AIR_SUB,.type=ty,.a=5,.b=6,.line=324}
+  };
+  AirBlock b; uint8_t pf[3]={0}; AirFunction f;
+  unsigned r=run_egraph(v,8,&b,3,pf,&f,7);
+  unsigned loads=0, seen=0;
+  for (unsigned i=0;i<f.nv;i++) if (f.v[i].op==AIR_LOAD) {
+    assert(f.v[i].aux&AIR_MEM_VOLATILE);
+    assert(f.v[i].line==320 || f.v[i].line==321);
+    seen |= 1u << (f.v[i].line-320);
+    loads++;
+  }
+  assert(loads==2 && seen==3);
+  assert(f.v[r].op==AIR_SUB && f.v[r].line==324 && f.v[r].type==ty);
+  AirValue *lhs=&f.v[f.v[r].a], *rhs=&f.v[f.v[r].b];
+  if (distinct || (op==AIR_SUB && flip)) {
+    assert(lhs->op==op && rhs->op==op);
+  } else {
+    assert(lhs->op==AIR_ARG && lhs->imm==(op==AIR_ADD?1:2));
+    assert(rhs->op==AIR_ARG && rhs->imm==(op==AIR_ADD?2:1));
+  }
+}
+
 static void check_arith_identities(void) {
   check_add_self_shift(AIR_U64,0);  check_add_self_shift(AIR_U32,0);
   check_add_self_shift(AIR_U64,1);
@@ -2831,6 +2865,16 @@ static void check_arith_identities(void) {
   check_shl_sub_factor(AIR_U64,1);
   check_shl_sub_factor(AIR_U32,1);
   check_shl_sub_factor(AIR_U64,0);
+  for (int flip=0;flip<4;flip++) {
+    check_shared_difference(AIR_U64,AIR_ADD,flip,0);
+    check_shared_difference(AIR_U32,AIR_ADD,flip,0);
+  }
+  check_shared_difference(AIR_U64,AIR_ADD,0,1);
+  check_shared_difference(AIR_U64,AIR_SUB,0,0);
+  check_shared_difference(AIR_U32,AIR_SUB,0,0);
+  check_shared_difference(AIR_U64,AIR_SUB,0,1);
+  check_shared_difference(AIR_U64,AIR_SUB,3,0);
+
 }
 
 /* One truth-valued word and its logical inverse: AND annihilates while OR
@@ -3214,7 +3258,252 @@ static void check_zero_one_identities(void) {
   }
 }
 
+/* Run the whole local pass, not just its individual generated rules: the
+ * source of this regression is precisely the order of those two stages. */
+static void check_canonical_boolean_result(void) {
+  static const AirType types[]={AIR_I8,AIR_U8,AIR_I16,AIR_U16,AIR_I32,AIR_U32,AIR_I64,AIR_U64};
+  for(size_t t=0;t<AIR_ARRAY_COUNT(types);++t) for(int cc=AIR_CC_EQ;cc<=AIR_CC_UGE;++cc)
+    for(unsigned form=0;form<4;++form) for(unsigned shared=0;shared<2;++shared){
+      AirType ty=types[t];
+      AirValue v[]={
+        {.op=AIR_ARG,.type=ty,.imm=0},{.op=AIR_ARG,.type=ty,.imm=1},
+        {.op=AIR_ICMP,.type=ty,.a=0,.b=1,.aux=cc},
+        {.op=AIR_IMM,.type=ty,.imm=0},{.op=AIR_IMM,.type=ty,.imm=1},
+        {.op=AIR_XOR,.type=ty,.a=2,.b=4,.line=701},
+        {.op=AIR_ADD,.type=ty,.a=2,.b=5}
+      };
+      if(form==1){v[5].a=4;v[5].b=2;}
+      if(form==2){v[5].op=AIR_SUB;v[5].a=4;v[5].b=2;}
+      if(form==3){v[5].op=AIR_SELECT;v[5].a=2;v[5].b=3;v[5].c=4;}
+      AirValue original[AIR_ARRAY_COUNT(v)];memcpy(original,v,sizeof(v));
+      AirBlock b={.end=shared?7:6,.exit=AIR_RET,.result=shared?6:5};
+      AirFunction f={.v=v,.nv=b.end,.block=&b,.nb=1,.argc=2};
+      AirFunction before=f;before.v=original;
+      AirAllocation a={0};
+      assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+      assert(v[5].line==701);
+      if(shared)assert(v[5].op==AIR_ZERO && v[5].a==2);
+      else assert(v[5].op==AIR_ICMP && v[5].aux==(int)air_invert_icmp((AirCc)cc) &&
+                  v[5].a==0 && v[5].b==1 && !a.last[2]);
+      for(unsigned n=0;n<16;++n){
+        uint64_t args[]={structural_next(),structural_next()};
+        if(n%4==0)args[1]=args[0];
+        assert(structural_word(&before,args,b.result)==structural_word(&f,args,b.result));
+      }
+      free(a.last);free(a.reg);free(a.spill);free(a.var_reg);free(a.var_slot);
+    }
+
+  /* A call argument is stored outside the value row. Losing that hidden
+   * user would duplicate a compare that was still needed by the call. */
+  {
+    AirValue v[]={{.op=AIR_ARG,.type=AIR_U64,.imm=0},{.op=AIR_ARG,.type=AIR_U64,.imm=1},
+                  {.op=AIR_ICMP,.type=AIR_U64,.a=0,.b=1,.aux=AIR_CC_ULT},
+                  {.op=AIR_IMM,.type=AIR_U64,.imm=1},{.op=AIR_XOR,.type=AIR_U64,.a=2,.b=3},
+                  {.op=AIR_CALL,.type=AIR_U64,.aux=0}};
+    AirCallArg arg={.val=2};AirCall call={.arg_start=0,.nargs=1,.is_short=1};
+    AirBlock b={.end=6,.exit=AIR_RET,.result=4};AirAllocation a={0};
+    AirFunction f={.v=v,.nv=6,.block=&b,.nb=1,.argc=2,.call_args=&arg,.ncall_args=1,
+                   .calls=&call,.ncalls=1};
+    assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
+    assert(v[4].op==AIR_ZERO && v[4].a==2 && arg.val==2 && a.last[2]);
+    free(a.last);free(a.reg);free(a.spill);free(a.var_reg);free(a.var_slot);
+  }
+}
+
+/* Explicit extension observes precisely the typed low bits at the native
+ * boundary. Run every 8/16-bit word through signed and unsigned identities,
+ * including the high-bit and carry boundaries. The nonconstant XOR gives
+ * the production window a second live operation. */
+static void check_narrow_native(AirType ty, AirOp op, uint64_t imm) {
+  unsigned width = air_int_width(ty);
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=ty,.imm=0},
+    {.op=AIR_IMM,.type=ty,.imm=imm},
+    {.op=op,.type=ty,.a=0,.b=1},
+    {.op=AIR_ARG,.type=ty,.imm=1},
+    {.op=AIR_XOR,.type=ty,.a=2,.b=3},
+    {.op=AIR_ZEXT,.type=AIR_U64,.a=4,.aux=(int)(width/8)}
+  }, copy[AIR_ARRAY_COUNT(v)];
+  memcpy(copy,v,sizeof v);
+  AirBlock b = {.end=AIR_ARRAY_COUNT(v),.exit=AIR_RET,.result=5}, c = b;
+  uint8_t pf[] = {0,0};
+  uint32_t counts[] = {100};
+  AirFunction f = {.v=v,.nv=AIR_ARRAY_COUNT(v),.vcap=AIR_ARRAY_COUNT(v),
+      .block=&b,.nb=1,.bcap=1,.argc=2,.param_f64=pf};
+  AirFunction g = f; g.v=copy; g.block=&c; g.is_aot=1; g.block_counts=counts;
+  AirSchedStats stats={0};
+  assert(air_valid(&f) && air_valid(&g));
+  assert(air_schedule(&g,NULL,AIR_TARGET_X64_SYSV,AIR_SCHED_MODE_EGRAPH,&stats));
+  assert(stats.egraph_rewrites && air_valid(&g));
+  for (unsigned i=0;i<g.nv;i++)
+    if (op!=AIR_XOR) assert(g.v[i].op!=op);
+#if defined(__linux__) && defined(__x86_64__)
+  AirMachineCode code[2]={{0}};
+  AirCompileError error={0};
+  assert(air_compile_detailed(AIR_TARGET_X64_SYSV,&f,&code[0],NULL,&error));
+  assert(air_compile_detailed(AIR_TARGET_X64_SYSV,&g,&code[1],NULL,&error));
+  void *page[2]; uint64_t (*fn[2])(uint64_t,uint64_t);
+  for(unsigned k=0;k<2;k++){
+    page[k]=mmap(NULL,code[k].size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(page[k]!=MAP_FAILED);
+    memcpy(page[k],code[k].bytes,code[k].size);
+    assert(!mprotect(page[k],code[k].size,PROT_READ|PROT_EXEC));
+    memcpy(&fn[k],&page[k],sizeof fn[k]);
+  }
+  uint64_t m=type_mask(ty), sign=UINT64_C(1)<<(width-1);
+  for(uint64_t x=0;x<=m;x++){
+    uint64_t y=(x*UINT64_C(31337)+19)&m;
+    uint64_t a=air_int_signed(ty)&&(x&sign)?x|~m:x;
+    uint64_t d=air_int_signed(ty)&&(y&sign)?y|~m:y;
+    uint64_t expected=((op==AIR_AND?0:x)^y)&m;
+    assert(fn[0](a,d)==expected);
+    assert(fn[1](a,d)==expected);
+  }
+  for(unsigned k=0;k<2;k++) assert(!munmap(page[k],code[k].size));
+#endif
+}
+
+static void check_narrow_volatile(AirType ty) {
+  unsigned width=air_int_width(ty);
+  AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+      {.op=AIR_LOAD,.type=ty,.a=0,.aux=(int)(width/8)|AIR_MEM_VOLATILE,.line=101},
+      {.op=AIR_LOAD,.type=ty,.a=0,.aux=(int)(width/8)|AIR_MEM_VOLATILE,.line=102},
+      {.op=AIR_XOR,.type=ty,.a=1,.b=1},
+      {.op=AIR_XOR,.type=ty,.a=2,.b=3},
+      {.op=AIR_IMM,.type=ty,.imm=0},
+      {.op=AIR_OR,.type=ty,.a=4,.b=5},
+      {.op=AIR_ZEXT,.type=AIR_U64,.a=6,.aux=(int)(width/8)}};
+  uint8_t pf[]={0}; uint32_t counts[]={100};
+  AirBlock b={.end=AIR_ARRAY_COUNT(v),.exit=AIR_RET,.result=7};
+  AirFunction f={.v=v,.nv=AIR_ARRAY_COUNT(v),.vcap=AIR_ARRAY_COUNT(v),
+      .block=&b,.nb=1,.bcap=1,.argc=1,.param_f64=pf,.is_aot=1,
+      .block_counts=counts};
+  AirSchedStats stats={0};
+  assert(air_valid(&f));
+  assert(air_schedule(&f,NULL,AIR_TARGET_X64_SYSV,AIR_SCHED_MODE_EGRAPH,&stats));
+  assert(stats.egraph_rewrites && air_valid(&f));
+  unsigned nload=0;
+  for(unsigned i=0;i<f.nv;i++){
+    if(f.v[i].op==AIR_LOAD){
+      assert(f.v[i].line==(int)(101+nload++));
+      assert(f.v[i].aux==((int)(width/8)|AIR_MEM_VOLATILE));
+      assert(f.v[i].type==ty);
+    }
+    assert(f.v[i].op!=AIR_XOR && f.v[i].op!=AIR_OR);
+  }
+  assert(nload==2);
+}
+
+/* Inverse branch spelling keeps the ZERO, target, fall-through and
+ * producer effect. Return distinct values from both successors. */
+static void check_inverted_truth_shift(unsigned count, uint64_t mask,
+    int sharing, AirType truth_ty, int fold) {
+  AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_U64},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=count},
+      {.op=AIR_SHR,.type=AIR_U64,.a=0,.b=1},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=mask},
+      {.op=AIR_AND,.type=AIR_U64,.a=2,.b=3},
+      {.op=AIR_ZERO,.type=truth_ty,.a=4},
+      {.op=sharing==1?AIR_ADD:sharing==2?AIR_XOR:AIR_NOP,.type=AIR_U64,.a=sharing==1?4:5,.b=0},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=11},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=22}
+  }, copy[AIR_ARRAY_COUNT(v)];
+  memcpy(copy,v,sizeof v);
+  AirBlock b[]={{.end=7,.exit=AIR_JNZ,.result=5,.target=2},
+                {.start=7,.end=8,.exit=AIR_RET,.result=7},
+                {.start=8,.end=9,.exit=AIR_RET,.result=8}}, c[3];
+  memcpy(c,b,sizeof b);
+  uint8_t pf[]={0};
+  AirFunction f={.v=v,.nv=AIR_ARRAY_COUNT(v),.vcap=AIR_ARRAY_COUNT(v),
+      .block=b,.nb=3,.bcap=3,.argc=1,.param_f64=pf};
+  AirFunction g=f; g.v=copy; g.block=c;
+  int refs[AIR_ARRAY_COUNT(v)+1]; AirLocalUses local={.user=refs,.end=7};
+  assert(air_valid(&f) && air_valid(&g));
+  assert(air_local_combine(&g,&c[0],&local,4)==4 && air_valid(&g));
+  assert(c[0].target==2 && c[0].result==5 && copy[5].op==AIR_ZERO && copy[5].a==4);
+  if(!fold){
+    assert(copy[2].op==AIR_SHR && copy[4].a==2);
+    return;
+  }
+  assert(copy[2].op==AIR_IMM && copy[2].imm==(mask<<count));
+  assert(copy[4].op==AIR_AND && copy[4].a==0 && copy[4].b==2);
+#if defined(__linux__) && defined(__x86_64__)
+  AirMachineCode code[2]={{0}}; AirCompileError error={0};
+  assert(air_compile_detailed(AIR_TARGET_X64_SYSV,&f,&code[0],NULL,&error));
+  assert(air_compile_detailed(AIR_TARGET_X64_SYSV,&g,&code[1],NULL,&error));
+  printf("INVERSE_SHIFT count=%u mask=%llx base=%u candidate=%u\n",
+      count,(unsigned long long)mask,code[0].size,code[1].size);
+  void *page[2]; uint64_t (*fn[2])(uint64_t);
+  for(unsigned k=0;k<2;k++){
+    page[k]=mmap(NULL,code[k].size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(page[k]!=MAP_FAILED); memcpy(page[k],code[k].bytes,code[k].size);
+    assert(!mprotect(page[k],code[k].size,PROT_READ|PROT_EXEC));
+    memcpy(&fn[k],&page[k],sizeof fn[k]);
+  }
+  for(uint64_t j=0;j<8192;j++){
+    uint64_t x=j<64?UINT64_C(1)<<j:j*UINT64_C(0x9e3779b97f4a7c15);
+    uint64_t expected=((x>>count)&mask)?11:22;
+    assert(fn[0](x)==expected && fn[1](x)==expected);
+  }
+  for(unsigned k=0;k<2;k++) assert(!munmap(page[k],code[k].size));
+#endif
+}
+
+static void check_inverted_truth_volatile(void) {
+  AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_U64},
+      {.op=AIR_LOAD,.type=AIR_U64,.a=0,.aux=8|AIR_MEM_VOLATILE,.line=701},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=2},
+      {.op=AIR_SHR,.type=AIR_U64,.a=1,.b=2},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=7},
+      {.op=AIR_AND,.type=AIR_U64,.a=3,.b=4},
+      {.op=AIR_ZERO,.type=AIR_BOOL,.a=5},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=11},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=22}};
+  AirBlock b[]={{.end=7,.exit=AIR_JNZ,.result=6,.target=2},
+                {.start=7,.end=8,.exit=AIR_RET,.result=7},
+                {.start=8,.end=9,.exit=AIR_RET,.result=8}};
+  uint8_t pf[]={0};
+  AirFunction f={.v=v,.nv=AIR_ARRAY_COUNT(v),.vcap=AIR_ARRAY_COUNT(v),
+      .block=b,.nb=3,.bcap=3,.argc=1,.param_f64=pf};
+  int refs[AIR_ARRAY_COUNT(v)+1]; AirLocalUses local={.user=refs,.end=7};
+  assert(air_valid(&f) && air_local_combine(&f,&b[0],&local,5)==5 && air_valid(&f));
+  assert(v[1].op==AIR_LOAD && v[1].a==0 && v[1].aux==(8|AIR_MEM_VOLATILE) && v[1].line==701);
+  assert(v[3].op==AIR_IMM && v[3].imm==28 && v[5].a==1 && v[5].b==3);
+  assert(v[6].op==AIR_ZERO && v[6].a==5 && b[0].result==6 && b[0].target==2);
+}
+
+/* Constant extension folds at 32 bits too: ZEXT(4) of a u32 literal is that
+ * literal, so the e-graph sees an immediate instead of an opaque node. */
+static void check_extension_fold_u32(void) {
+  AirValue v[] = {
+    {.op=AIR_ARG,.type=AIR_U32,.imm=0},
+    {.op=AIR_ARG,.type=AIR_U32,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U32,.imm=0xffffffffu},
+    {.op=AIR_ZEXT,.type=AIR_U32,.a=2,.aux=4},
+    {.op=AIR_XOR,.type=AIR_U32,.a=0,.b=3},
+    {.op=AIR_ADD,.type=AIR_U32,.a=4,.b=1}
+  };
+  AirBlock b = {.end=AIR_ARRAY_COUNT(v), .exit=AIR_RET, .result=5};
+  uint8_t param_f64[] = {0, 0};
+  uint32_t counts[] = {100};
+  AirFunction f = {
+    .v=v, .nv=AIR_ARRAY_COUNT(v), .vcap=AIR_ARRAY_COUNT(v),
+    .block=&b, .nb=1, .bcap=1, .param_f64=param_f64, .argc=2, .is_aot=1,
+    .block_counts=counts
+  };
+  AirSchedStats stats = {0};
+  assert(air_valid(&f));
+  assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH, &stats));
+  assert(stats.egraph_rewrites && air_valid(&f));
+  for (unsigned i = 0; i < f.nv; i++) assert(f.v[i].op != AIR_ZEXT);
+}
+
 int main(void) {
+  check_canonical_boolean_result();
+  check_extension_fold_u32();
   const uint64_t high32=UINT32_C(0x80000000);
   check_arith_identities();
   check_structural_identities();
@@ -3483,5 +3772,38 @@ int main(void) {
   check_scheduler(AIR_SHL, AIR_U32, AIR_U64, 2, 0, 0, AIR_SHL, 0);
   check_scheduler(AIR_OR, AIR_I32, AIR_I64, 0, 0, 0, AIR_OR, 0);
   check_scheduler(AIR_XOR, AIR_U64, AIR_U64, 0, 1, 0, AIR_XOR, 0);
+  /* Narrow width admission is deliberately restricted to identities. */
+  const AirType narrow_types[] = {AIR_I8, AIR_U8, AIR_I16, AIR_U16};
+  for (unsigned i = 0; i < AIR_ARRAY_COUNT(narrow_types); i++) {
+    AirType ty = narrow_types[i];
+    check_narrow_volatile(ty);
+    check_narrow_native(ty, AIR_SUB, 0);
+    check_narrow_native(ty, AIR_MUL, 1);
+    check_narrow_native(ty, AIR_AND, 0);
+    check_scheduler(AIR_SUB, ty, ty, 0, 2, 0, AIR_ARG, 1);
+    check_scheduler(AIR_ADD, ty, ty, 2, 0, 0, AIR_ARG, 1);
+    check_scheduler(AIR_MUL, ty, ty, 0, 2, 1, AIR_ARG, 1);
+    check_scheduler(AIR_AND, ty, ty, 0, 0, 0, AIR_ARG, 1);
+    check_scheduler(AIR_XOR, ty, ty, 0, 0, 0, AIR_IMM, 1);
+    check_scheduler(AIR_MUL, ty, ty, 0, 2, 2, AIR_MUL, 0);
+    check_scheduler(AIR_OR, ty, ty, 0, 1, 0, AIR_OR, 0);
+    check_scheduler(AIR_AND, ty, ty, 0, 2, type_mask(ty), AIR_AND, 0);
+    check_scheduler(AIR_SHL, ty, ty, 0, 2, 0, AIR_SHL, 0);
+    check_scheduler(AIR_ADD, AIR_U64, ty, 0, 2, 0, AIR_ADD, 0);
+  }
+  check_inverted_truth_shift(2,7,0,AIR_U64,1);
+  check_inverted_truth_shift(7,3,0,AIR_BOOL,1);
+  check_inverted_truth_shift(1,UINT64_C(1)<<62,0,AIR_U64,1);
+  check_inverted_truth_shift(16,0x7fffffff,0,AIR_U64,0);
+  check_inverted_truth_shift(9,0x7f,0,AIR_U64,1);
+  check_inverted_truth_shift(12,0xfff,0,AIR_U64,1);
+  check_inverted_truth_shift(40,0xff,0,AIR_U64,0);
+  check_inverted_truth_shift(31,1,0,AIR_U64,1);
+  check_inverted_truth_shift(4,0xffff,0,AIR_U64,1);
+  check_inverted_truth_shift(2,7,1,AIR_U64,0);
+  check_inverted_truth_shift(2,7,2,AIR_U64,0);
+  check_inverted_truth_shift(0,7,0,AIR_U64,0);
+  check_inverted_truth_shift(1,UINT64_C(1)<<63,0,AIR_U64,0);
+  check_inverted_truth_volatile();
   return 0;
 }

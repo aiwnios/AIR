@@ -71,8 +71,18 @@ if(Python3_Interpreter_FOUND)
     "${CMAKE_CURRENT_SOURCE_DIR}/test_offline_locals.py" --airdb "$<TARGET_FILE:airdb>"
     --cc "${CMAKE_C_COMPILER}")
   set_tests_properties(air_airdb_locals PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_test(NAME air_airdb_dwarf5_loclists COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_dwarf5_loclists.py" --cc "${CMAKE_C_COMPILER}")
+  set_tests_properties(air_airdb_dwarf5_loclists PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
 add_executable(test_airdb_cfi test_dwarf_unwind.c dwarf_unwind.c)
 target_include_directories(test_airdb_cfi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME air_airdb_cfi COMMAND test_airdb_cfi)
+
+add_executable(test_airdb_elf_errors test_elf_errors.c elf_debug.c)
+target_include_directories(test_airdb_elf_errors PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+set_target_properties(test_airdb_elf_errors PROPERTIES
+  C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+add_test(NAME air_airdb_elf_errors COMMAND test_airdb_elf_errors)

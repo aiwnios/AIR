@@ -1394,6 +1394,18 @@ static unsigned test_slp_hook(void *ctx, AirFunction *f, const AirSlpCaps *caps,
   return 1;
 }
 
+static unsigned test_jump_thread_hook(void *ctx, AirFunction *f) {
+  (void)ctx;
+  assert(f && f->nb);
+  return 2;
+}
+
+static unsigned test_remat_hook(void *ctx, AirFunction *f) {
+  (void)ctx;
+  assert(f && f->nb);
+  return 3;
+}
+
 static void test_unroll_and_slp_policy(void) {
   /* sum = arg0; for (i = 0; i >= 5; i++) sum += i; return sum; */
   AirValue v[32];
@@ -1482,6 +1494,125 @@ static void test_unroll_and_slp_policy(void) {
   assert(air_tier_promote(te, 1));
   assert(slp_calls == 1); /* No certificate: strict no-op. */
   assert(st.promote_stats[0].slp_widenings == 0);
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  /* Tier 3 is disabled by default: promotion to 3 is refused. */
+  cfg.enable_t3 = 0;
+  memset(&st, 0, sizeof st);
+  st.target = host_air_target();
+  st.live_exec = 1;
+  te = air_tier_compile(host_air_target(), &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+  assert(air_tier_promote(te, 2));
+  assert(!air_tier_promote(te, 3));
+  assert(air_tier_entry_level(te) == 2);
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  /* Explicit Tier 3: T2 -> T3 runs the aggressive bucket and hooks. */
+  host.jump_thread_fn = test_jump_thread_hook;
+  host.remat_fn = test_remat_hook;
+  cfg.enable_t3 = 1;
+  cfg.t2_threshold = 1;
+  memset(&st, 0, sizeof st);
+  st.target = host_air_target();
+  st.live_exec = 1;
+  te = air_tier_compile(host_air_target(), &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+  assert(air_tier_promote(te, 1));
+  assert(air_tier_promote(te, 2));
+  assert(air_tier_promote(te, 3));
+  assert(air_tier_entry_level(te) == 3);
+  assert(air_tier_entry_state(te) == AIR_TIER_STATE_T3);
+  assert(st.promote_count == 3);
+  assert(st.promote_from[0] == 0 && st.promote_to[0] == 1);
+  assert(st.promote_from[1] == 1 && st.promote_to[1] == 2);
+  assert(st.promote_from[2] == 2 && st.promote_to[2] == 3);
+  assert(st.promote_stats[2].unrolled_loops >= 1);
+  assert(st.promote_stats[2].jump_threads == 2);
+  assert(st.promote_stats[2].remats == 3);
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
+  assert(fn(11) == 21);
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  /* TP-2 telemetry: record every transition, dump CSV, and prove the
+   * generated Tier-3 body is byte-identical with telemetry on or off. */
+  AirTierTelemetry tel;
+  air_tier_telemetry_init(&tel);
+  cfg.telemetry = &tel;
+  cfg.t2_threshold = 7;
+  cfg.enable_t3 = 1;
+  memset(&st, 0, sizeof st);
+  st.target = host_air_target();
+  st.live_exec = 1;
+  te = air_tier_compile(host_air_target(), &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+  assert(air_tier_promote(te, 3));
+  assert(tel.promotions == 3);
+  for (unsigned k = 1; k < 4; k++) {
+    assert(tel.tier[k].published == 1);
+    assert(tel.tier[k].reason == AIR_TIER_REASON_EXPLICIT);
+    assert(tel.tier[k].compile_ns > 0);
+  }
+  assert(tel.tier[1].threshold == cfg.t0_threshold);
+  assert(tel.tier[2].threshold == cfg.t1_threshold);
+  assert(tel.tier[3].threshold == cfg.t2_threshold);
+  assert(tel.t3_enabled == 1 && tel.t3_threshold == cfg.t2_threshold);
+  assert(tel.t3_counter_left == (int32_t)cfg.t2_threshold);
+  char csv[2048];
+  size_t csv_len = air_tier_telemetry_csv(&tel, "unroll_slp", csv, sizeof csv);
+  assert(csv_len > 0 && csv_len < sizeof csv);
+  assert(strstr(csv, "name,tier,compile_ns,entry_count"));
+  assert(strstr(csv, "unroll_slp,3,"));
+  fputs(csv, stdout);
+  unsigned t3_bytes = st.promote_stats[2].code_bytes;
+  void *t3_code = air_tier_entry_target(te);
+  assert(t3_bytes > 0 && t3_code != NULL);
+  uint8_t *t3_copy = (uint8_t *)malloc(t3_bytes);
+  assert(t3_copy != NULL);
+  memcpy(t3_copy, t3_code, t3_bytes);
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
+
+  cfg.telemetry = NULL;
+  memset(&st, 0, sizeof st);
+  st.target = host_air_target();
+  st.live_exec = 1;
+  AirTierEntry *plain = air_tier_compile(host_air_target(), &f, NULL, 0, &cfg,
+                                        &host, NULL);
+  assert(plain != NULL);
+  assert(air_tier_promote(plain, 3));
+  assert(st.promote_stats[2].code_bytes == t3_bytes);
+  assert(!memcmp(t3_copy, air_tier_entry_target(plain), t3_bytes));
+  free(t3_copy);
+  air_tier_entry_free(plain);
+  assert(st.alloc_count == st.free_count);
+
+  /* Countdown-driven bench: three calls walk T0 -> T1 -> T2 -> T3. */
+  AirTierTelemetry tel2;
+  air_tier_telemetry_init(&tel2);
+  cfg.telemetry = &tel2;
+  cfg.t0_threshold = cfg.t1_threshold = 1;
+  cfg.t2_threshold = 2;
+  memset(&st, 0, sizeof st);
+  st.target = host_air_target();
+  st.live_exec = 1;
+  te = air_tier_compile(host_air_target(), &f, NULL, 0, &cfg, &host, NULL);
+  assert(te != NULL);
+  TEST_CAST_FN(fn, air_tier_entry_code(te));
+  assert(fn(3) == 13 && air_tier_entry_level(te) == 1);
+  assert(fn(3) == 13 && air_tier_entry_level(te) == 2);
+  assert(fn(3) == 13 && air_tier_entry_level(te) == 3);
+  assert(tel2.promotions == 3);
+  assert(tel2.tier[1].reason == AIR_TIER_REASON_COUNTDOWN);
+  assert(tel2.tier[2].reason == AIR_TIER_REASON_COUNTDOWN);
+  assert(tel2.tier[3].reason == AIR_TIER_REASON_COUNTDOWN);
+  assert(tel2.t3_counter_left == 0);
+  csv_len = air_tier_telemetry_csv(&tel2, "countdown", csv, sizeof csv);
+  assert(csv_len > 0 && csv_len < sizeof csv);
+  fputs(csv, stdout);
   air_tier_entry_free(te);
   assert(st.alloc_count == st.free_count);
 }

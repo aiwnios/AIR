@@ -103,7 +103,10 @@ int air_pgo_profile_load(AirPgoProfile *prof, const char *path);
 
 /* Losslessly merge `prof` with any existing AIPGO001 file at `path` (saturating
  * uint64 accumulation) and atomically replace `path` (POSIX rename / Windows
- * atomic replace). */
+ * atomic replace). When a destination profile already exists its build
+ * identity must equal `prof`'s; a fresh destination adopts it. Mixing an
+ * anonymous profile with an identified one returns 0 instead of making the
+ * header describe counts of unknown origin. */
 int air_pgo_profile_merge_save(const AirPgoProfile *prof, const char *path);
 
 /* ---- CFG-aware hint derivation & attachment ---- */
@@ -257,6 +260,10 @@ typedef struct {
   uint32_t stat_missed;
 } AirPgoSession;
 
+/* Counter storage is borrowed unless allocated by the session. Supply aligned
+ * 64-bit counters and keep storage valid and bound at a fixed address while
+ * generated code or a flush may access it. Init, rebind, allocate and free
+ * require all such producers and consumers to be quiescent. */
 void air_pgo_session_init(AirPgoSession *sess, uint64_t *counters,
                           uint32_t max_counters);
 void air_pgo_session_free(AirPgoSession *sess);
@@ -290,8 +297,12 @@ int air_pgo_session_attach(AirPgoSession *sess, AirFunction *f,
 void air_pgo_session_use_stats(const AirPgoSession *sess, AirPgoUseStats *out);
 
 /* Idempotently aggregate `sess->counters` using `sess->map` and merge-save to
- * `gen_path`. Returns 1 on merge-save success, 0 on skip/already-flushed/error.
- * A flush attempted while reservations are in flight can be retried later. */
+ * `gen_path`. Each mapped counter is sampled once with a relaxed atomic load;
+ * statistics and persisted counts use that same sample. Concurrent writers
+ * must update counters atomically. For final counts or non-atomic writers,
+ * quiesce the producers before flushing; live samples are not simultaneous.
+ * Returns 1 on success, 0 on skip/already-flushed/error. A flush attempted
+ * while reservations are in flight can be retried later. */
 int air_pgo_session_flush(AirPgoSession *sess, const char *gen_path,
                           AirPgoFlushStats *stats_out);
 

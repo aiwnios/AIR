@@ -26,14 +26,19 @@ typedef enum {
   ELF_LOC_BREG,     /* address = register `reg` + offset */
   ELF_LOC_FBREG,    /* address = frame base + offset */
   ELF_LOC_CFA,      /* address = CFA + offset */
+  ELF_LOC_LOCLIST,  /* PC-dependent: evaluate list_offset for the stop PC */
 } ElfDbgLocKind;
 
 typedef struct {
   uint8_t kind;
   int16_t reg; /* DWARF register number for REGISTER/BREG */
   int64_t offset;
-  uint32_t size;     /* byte size of the local's type (0 when unknown) */
-  uint8_t is_signed; /* integer type is signed */
+  uint32_t size;       /* byte size of the local's type (0 when unknown) */
+  uint8_t is_signed;   /* integer type is signed */
+  uint64_t list_offset; /* DWARF5 .debug_loclists entry offset */
+  uint64_t list_end;    /* end of the owning contribution, or section */
+  uint64_t addr_base;   /* DW_AT_addr_base needed by startx entries */
+  uint64_t base_addr;   /* CU DW_AT_low_pc: default base for offset pairs */
 } ElfDbgLocalLoc;
 
 typedef struct {
@@ -81,3 +86,9 @@ int elf_dbg_pc(const ElfDbg *db, uint64_t addr,
  * when the image has no usable .eh_frame (then only the %rbp chain works). */
 int elf_dbg_eh_frame(const ElfDbg *db, const uint8_t **data, size_t *size,
                      uint64_t *addr);
+
+/* Resolve a local's location at a static virtual PC.  Location lists
+ * (.debug_loclists) pick the entry covering pc; every other kind is copied
+ * unchanged.  Returns 0 when no entry covers pc. */
+int elf_dbg_local_at(const ElfDbg *db, const ElfDbgLocalLoc *base, uint64_t pc,
+                     ElfDbgLocalLoc *out);

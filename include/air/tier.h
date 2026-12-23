@@ -1,4 +1,4 @@
-/* Multi-architecture 3-tier JIT compilation subsystem for AIR.
+/* Multi-architecture tiered JIT compilation subsystem for AIR.
  *
  * Lifecycle:
  *   Tier 0 (Baseline):
@@ -15,8 +15,16 @@
  *     Synthesizes runtime PGO block execution counts from observed call counts
  *     and loop backedges, runs global SSA, bounded multi-pass LICM, e-graph
  *     saturation + bidirectional scheduling (`AIR_SCHED_MODE_EGRAPH`), and
- *     sibling TCO. Atomically updates `te->target` directly to the Tier-2 body
- *     (zero counter overhead forever after) and frees the cloned IR snapshot.
+ *     sibling TCO. Atomically updates `te->target` to the Tier-2 body (zero
+ *     counter overhead) or, when Tier 3 is enabled, a Tier-2 countdown prefix
+ *     whose slowpath promotes to Tier 3.
+ *
+ *   Tier 3 (Super-Aggressive, opt-in):
+ *     Disabled by default (`AirTierConfig.enable_t3 == 0`). When enabled it
+ *     runs the aggressive bucket: bounded unroll (larger caps remain parked), certified SLP,
+ *     optional jump-threading / rematerialization host hooks, another
+ *     inlining round, deeper LICM, and e-graph scheduling. Publishes the final
+ *     body and frees the IR snapshot.
  *
  * Supported targets:
  *   AIR_TARGET_X64_SYSV, AIR_TARGET_X64_WIN64, AIR_TARGET_AARCH64,
@@ -27,6 +35,7 @@
 
 #include "air.h"
 #include "block_sched.h"
+#include "block_sccp.h"
 #include "block_slp.h"
 #include "block_ssa.h"
 #include "block_unroll.h"
@@ -42,6 +51,8 @@ typedef enum {
   AIR_TIER_STATE_T1 = 2,
   AIR_TIER_STATE_COMPILING_T2 = 3,
   AIR_TIER_STATE_T2 = 4,
+  AIR_TIER_STATE_COMPILING_T3 = 5,
+  AIR_TIER_STATE_T3 = 6,
 } AirTierState;
 
 /* Host-supplied static data or external symbol/veneer descriptor. */
@@ -60,6 +71,43 @@ enum {
   AIR_TIER_PGO_PROFILE = 2, /* Derived from pre-seeded AirPgoProfile. */
 };
 
+/* Why a tier transition happened. */
+typedef enum {
+  AIR_TIER_REASON_NONE = 0,     /* Tier never promoted. */
+  AIR_TIER_REASON_COUNTDOWN = 1,/* Countdown prefix expired. */
+  AIR_TIER_REASON_EXPLICIT = 2, /* air_tier_promote() request. */
+  AIR_TIER_REASON_SKIP_T1 = 3,  /* Direct T0->T2 due to skip_t1. */
+  AIR_TIER_REASON_FALLBACK = 4, /* Target tier failed; best published tier kept. */
+} AirTierPromoteReason;
+
+/* Optional per-function tier telemetry (TP-2). Caller-owned; pass through
+ * AirTierConfig.telemetry. NULL means disabled and no counters are touched.
+ * One record per entry: read/export only after its promotion writers quiesce. */
+typedef struct {
+  uint64_t compile_ns;    /* Wall time spent compiling this tier. */
+  uint64_t entry_count;   /* Calls consumed by this tier's countdown. */
+  uint64_t backedge_count;/* PGO-weighted backedges observed at promotion. */
+  uint32_t threshold;     /* Countdown threshold for this tier (0 for T3 final). */
+  int32_t counter_left;   /* Counter value when the transition was recorded. */
+  uint8_t published;      /* Tier body was successfully published. */
+  uint8_t reason;         /* AirTierPromoteReason. */
+} AirTierTelemetryTier;
+
+typedef struct {
+  AirTierTelemetryTier tier[4];
+  uint64_t promotions;     /* Successful tier transitions (T1..T3). */
+  uint32_t t3_threshold;   /* Initial T2->T3 countdown (0 when T3 disabled). */
+  int32_t t3_counter_left; /* T2 counter when T3 was published. */
+  uint8_t t3_enabled;
+} AirTierTelemetry;
+
+/* Zero a telemetry record before passing it to air_tier_compile(). */
+void air_tier_telemetry_init(AirTierTelemetry *t);
+/* Render a CSV header+rows. Returns the total length excluding the NUL; a
+ * return value >= cap means the output was truncated. */
+size_t air_tier_telemetry_csv(const AirTierTelemetry *t, const char *name,
+                              char *buf, size_t cap);
+
 typedef struct {
   AirSchedStats sched;
   AirSsaStats ssa;
@@ -68,21 +116,57 @@ typedef struct {
   unsigned unrolled_loops;
   unsigned unroll_added_values;
   unsigned slp_widenings;
+  unsigned jump_threads;
+  unsigned remats;
   size_t code_bytes;
   size_t total_bytes;
   uint8_t pgo_source; /* AIR_TIER_PGO_* used for this promotion. */
 } AirTierPromoteStats;
+
+/* ABI descriptor for the growing public tier records.
+ *
+ * Each descriptor sits at a fixed offset in its record
+ * (AIR_TIER_CONFIG_ABI_OFFSET / AIR_TIER_HOST_ABI_OFFSET) that never moves:
+ * fields added later are appended after it. `size` is the record size the
+ * caller compiled against, including this descriptor, and `version` is
+ * AIR_TIER_ABI_VERSION. A zero descriptor means the caller predates the
+ * descriptor; AIR then reads only the record's original prefix. */
+#define AIR_TIER_ABI_VERSION 1u
+
+typedef struct {
+  uint32_t size;    /* Record bytes known to the caller, including this descriptor. */
+  uint32_t version; /* AIR_TIER_ABI_VERSION. */
+} AirTierAbi;
+
+/* Host callback types, named so AirTierHost fields and their accessors share
+ * one declaration. */
+typedef void *(*AirTierAllocCodeFn)(void *ctx, size_t size, size_t align,
+                                   uint8_t **rw_out, void **exec_out);
+typedef void (*AirTierFreeCodeFn)(void *ctx, void *handle);
+typedef void (*AirTierFlushCodeFn)(void *ctx, uint8_t *rw, void *exec, size_t size);
+typedef int (*AirTierPatchRelocsFn)(void *ctx, uint8_t *base_rw, const void *exec,
+                                   size_t code_off, size_t veneer_off, size_t data_off,
+                                   const AirReloc *relocs, size_t nrelocs,
+                                   AirTierDataBlob *blobs, size_t nblobs,
+                                   size_t *extra_veneer_bytes, int *need_retry_out);
+typedef unsigned (*AirTierInlineFn)(void *ctx, AirFunction *f);
+typedef unsigned (*AirTierSlpFn)(void *ctx, AirFunction *f,
+                                const AirSlpCaps *caps,
+                                const AirSlpCertificate *cert);
+typedef unsigned (*AirTierRewriteFn)(void *ctx, AirFunction *f);
+typedef void (*AirTierOnPromoteFn)(void *ctx, const char *name, uint8_t from_tier,
+                                  uint8_t to_tier, void *exec,
+                                  const AirTierPromoteStats *stats);
 
 typedef struct {
   void *ctx;
   /* Allocate code+data memory. Supports both unified RWX-until-flush buffers
    * (rw_out == exec_out) and dual-mapped W^X buffers (rw_out != exec_out).
    * Returns an opaque host handle, or NULL on OOM. */
-  void *(*alloc_code)(void *ctx, size_t size, size_t align,
-                      uint8_t **rw_out, void **exec_out);
-  void (*free_code)(void *ctx, void *handle);
+  AirTierAllocCodeFn alloc_code;
+  AirTierFreeCodeFn free_code;
   /* Flush instruction cache and/or transition RW mapping to RX before execute. */
-  void (*flush_code)(void *ctx, uint8_t *rw, void *exec, size_t size);
+  AirTierFlushCodeFn flush_code;
   /* Optional relocation / veneer hook called after code+data copy and standard
    * internal data reloc patching, before flush_code.
    *
@@ -95,38 +179,35 @@ typedef struct {
    * available), set `*extra_veneer_bytes`, set `*need_retry_out = 1`, and
    * return 0; AIR frees the buffer, advances `data_off`, reallocates, and
    * retries. Return 1 on success, 0 with `*need_retry_out = 0` on fatal error. */
-  int (*patch_relocs)(void *ctx,
-                      uint8_t *base_rw,
-                      const void *exec,
-                      size_t code_off,
-                      size_t veneer_off,
-                      size_t data_off,
-                      const AirReloc *relocs,
-                      size_t nrelocs,
-                      AirTierDataBlob *blobs,
-                      size_t nblobs,
-                      size_t *extra_veneer_bytes,
-                      int *need_retry_out);
+  AirTierPatchRelocsFn patch_relocs;
   /* Optional leaf-inlining hook invoked on cloned IR before Tier 1 / Tier 2 opts. */
-  unsigned (*inline_fn)(void *ctx, AirFunction *f);
+  AirTierInlineFn inline_fn;
   /* Optional SLP hook. Invoked at Tier 1+ only when both this hook and a
    * typed-CIR provenance certificate are supplied. Must respect AirSlpCaps. */
-  unsigned (*slp_fn)(void *ctx, AirFunction *f, const AirSlpCaps *caps,
-                     const AirSlpCertificate *cert);
-  /* Optional telemetry hook invoked after atomic publication of Tier 1 or Tier 2. */
-  void (*on_promote)(void *ctx, const char *name, uint8_t from_tier,
-                     uint8_t to_tier, void *exec,
-                     const AirTierPromoteStats *stats);
+  AirTierSlpFn slp_fn;
+  /* Optional Tier-3 hooks (jump threading / rematerialization). Invoked only
+   * when Tier 3 is explicitly enabled and the corresponding disable bit is 0.
+   * Each returns the number of rewrites it performed. */
+  AirTierRewriteFn jump_thread_fn;
+  AirTierRewriteFn remat_fn;
+  /* Optional telemetry hook invoked after atomic publication of Tier 1/2/3. */
+  AirTierOnPromoteFn on_promote;
+  /* Fixed-offset ABI descriptor; later fields are appended after it. */
+  AirTierAbi abi;
 } AirTierHost;
 
 typedef struct {
   uint32_t t0_threshold; /* Calls at T0 before T0->T1 (0 = default: 4 if loop else 16). */
   uint32_t t1_threshold; /* Calls at T1 before T1->T2 (0 = default: t0*2 if loop else t0*8). */
+  uint32_t t2_threshold; /* Calls at T2 before T2->T3 (0 = default: t1*2). Tier 3 only. */
   int t1_sched_mode;     /* 0 = default (AIR_SCHED_MODE_FAST), 1..3 = AirSchedMode, -1 = OFF. */
   int t2_sched_mode;     /* 0 = default (AIR_SCHED_MODE_EGRAPH), 1..3 = AirSchedMode, -1 = OFF. */
+  int t3_sched_mode;     /* 0 = default (AIR_SCHED_MODE_EGRAPH), 1..3 = AirSchedMode, -1 = OFF. */
   const char *name;      /* Optional function name for diagnostics / on_promote. */
+  uint8_t enable_t3;     /* 0 = Tier 3 disabled (default); 1 = allow T2->T3 promotion. */
   uint8_t direct_patch;  /* W^X-safe low-overhead mode: updates optional dispatch_slot and
-                          * returns Tier-2 code directly from air_tier_entry_code once T2 publishes. */
+                          * returns the highest published tier body directly once it
+                          * stabilizes (Tier 2 when Tier 3 is disabled, Tier 3 otherwise). */
   void *volatile *dispatch_slot; /* Optional RW function-pointer slot updated atomically on promotion. */
   uint8_t skip_t1;       /* Promote directly T0 -> T2 once t0_threshold expires. */
   int enable_live_pgo;   /* 0 = default (enabled), > 0 = enabled, < 0 = disabled. */
@@ -136,11 +217,94 @@ typedef struct {
   uint8_t disable_slp;    /* 0 = run the host SLP hook when certified (default). */
   AirSlpCaps slp_caps;    /* Zero fields = air_slp_caps_default(). */
   const AirSlpCertificate *slp_certificate; /* NULL = SLP is a no-op. */
+  AirUnrollCaps t3_unroll_caps; /* Tier 3 unroll caps; zero = large defaults. */
+  AirSlpCaps t3_slp_caps;       /* Tier 3 SLP caps; zero = air_slp_caps_default(). */
+  const AirSlpCertificate *t3_slp_certificate; /* Falls back to slp_certificate. */
+  uint8_t disable_jump_thread; /* 0 = run host jump_thread_fn in Tier 3 if present. */
+  uint8_t disable_remat;       /* 0 = run host remat_fn in Tier 3 if present. */
+  AirTierTelemetry *telemetry; /* Optional TP-2 output; NULL keeps telemetry off. */
+  /* Fixed-offset ABI descriptor; later fields are appended after it. */
+  AirTierAbi abi;
+  /* Counted-loop vectorization on the Tier-1/Tier-2 optimized IR.
+   * 0 = default (enabled), > 0 = enabled, < 0 = disabled. */
+  int vectorize_loops;
+  uint8_t vectorize_unroll;      /* 0 = default 2 chunks. */
+  uint16_t vectorize_max_values; /* 0 = default 48 new IR values. */
 } AirTierConfig;
+
+/* Frozen offsets of the ABI descriptors. Never move these: a caller built
+ * against an older header still has its descriptor (or its record end) here. */
+enum {
+  AIR_TIER_CONFIG_ABI_OFFSET = offsetof(AirTierConfig, abi),
+  AIR_TIER_HOST_ABI_OFFSET = offsetof(AirTierHost, abi),
+};
+
+/* Record sizes of this library build, for callers that allocate a record
+ * without naming its type (or from a language without the C declaration). */
+size_t air_tier_config_size(void);
+size_t air_tier_host_size(void);
+
+/* Fill a record with today's defaults and a current ABI descriptor. Call this
+ * before setting fields through the accessors below. */
+void air_tier_config_init(AirTierConfig *cfg);
+void air_tier_host_init(AirTierHost *host);
+
+/* Setter accessors for every field of the two growing records. They keep the
+ * field layout out of caller source; a field appended in a later AIR release
+ * only needs a new entry here and in the X-macro list below.
+ *
+ * AIR_TIER_CONFIG_FIELDS / AIR_TIER_HOST_FIELDS are the extension point:
+ * each entry is X(field_name, field_type). */
+#define AIR_TIER_CONFIG_FIELDS(X) \
+  X(t0_threshold, uint32_t) \
+  X(t1_threshold, uint32_t) \
+  X(t2_threshold, uint32_t) \
+  X(t1_sched_mode, int) \
+  X(t2_sched_mode, int) \
+  X(t3_sched_mode, int) \
+  X(name, const char *) \
+  X(enable_t3, uint8_t) \
+  X(direct_patch, uint8_t) \
+  X(dispatch_slot, void *volatile *) \
+  X(skip_t1, uint8_t) \
+  X(enable_live_pgo, int) \
+  X(pgo_profile, AirPgoProfile *) \
+  X(disable_unroll, uint8_t) \
+  X(unroll_caps, AirUnrollCaps) \
+  X(disable_slp, uint8_t) \
+  X(slp_caps, AirSlpCaps) \
+  X(slp_certificate, const AirSlpCertificate *) \
+  X(t3_unroll_caps, AirUnrollCaps) \
+  X(t3_slp_caps, AirSlpCaps) \
+  X(t3_slp_certificate, const AirSlpCertificate *) \
+  X(disable_jump_thread, uint8_t) \
+  X(disable_remat, uint8_t) \
+  X(telemetry, AirTierTelemetry *)
+
+#define AIR_TIER_HOST_FIELDS(X) \
+  X(ctx, void *) \
+  X(alloc_code, AirTierAllocCodeFn) \
+  X(free_code, AirTierFreeCodeFn) \
+  X(flush_code, AirTierFlushCodeFn) \
+  X(patch_relocs, AirTierPatchRelocsFn) \
+  X(inline_fn, AirTierInlineFn) \
+  X(slp_fn, AirTierSlpFn) \
+  X(jump_thread_fn, AirTierRewriteFn) \
+  X(remat_fn, AirTierRewriteFn) \
+  X(on_promote, AirTierOnPromoteFn)
+
+#define AIR_TIER_DECLARE_CONFIG_SETTER(field, type) \
+  void air_tier_config_set_##field(AirTierConfig *cfg, type value);
+#define AIR_TIER_DECLARE_HOST_SETTER(field, type) \
+  void air_tier_host_set_##field(AirTierHost *host, type value);
+AIR_TIER_CONFIG_FIELDS(AIR_TIER_DECLARE_CONFIG_SETTER)
+AIR_TIER_HOST_FIELDS(AIR_TIER_DECLARE_HOST_SETTER)
+#undef AIR_TIER_DECLARE_CONFIG_SETTER
+#undef AIR_TIER_DECLARE_HOST_SETTER
 
 typedef struct AirTierEntry AirTierEntry;
 
-/* Return 1 if `target` supports multi-arch 3-tier JIT emission, 0 otherwise. */
+/* Return 1 if `target` supports multi-arch tiered JIT emission, 0 otherwise. */
 int air_tier_supported(AirTarget target);
 
 /* Deep-clone all owned arrays of `src` into `dst`. Non-owning callbacks and PGO
@@ -158,6 +322,18 @@ AirTierEntry *air_tier_compile(AirTarget target, const AirFunction *f,
                                const AirTierHost *host,
                                AirCompileError *error);
 
+/* Size-carrying variant of air_tier_compile(). `cfg_size` and `host_size` are
+ * the caller's sizeof for the records (0 when the pointer is NULL). AIR reads
+ * only bytes covered by those sizes and by each record's ABI descriptor, so a
+ * caller built against an older or newer header cannot make AIR read past its
+ * record; fields the caller does not have keep today's defaults.
+ * air_tier_compile() is equivalent to passing the original prefix sizes. */
+AirTierEntry *air_tier_compile_ex(AirTarget target, const AirFunction *f,
+                                  const AirTierDataBlob *blobs, size_t nblobs,
+                                  const AirTierConfig *cfg, size_t cfg_size,
+                                  const AirTierHost *host, size_t host_size,
+                                  AirCompileError *error);
+
 /* Return the callable entry point (the immutable entry stub, or direct Tier-2
  * body once T2 is published when `cfg->direct_patch` was enabled). */
 void *air_tier_entry_code(const AirTierEntry *te);
@@ -168,7 +344,7 @@ void *air_tier_entry_stub(const AirTierEntry *te);
 /* Atomically load the current dispatch target (T0 prefix, T1 prefix, or T2 body). */
 void *air_tier_entry_target(const AirTierEntry *te);
 
-/* Return the current published tier level (0, 1, or 2). */
+/* Return the current published tier level (0, 1, 2, or 3). */
 uint8_t air_tier_entry_level(const AirTierEntry *te);
 
 /* Return the raw atomic state (`AIR_TIER_STATE_*`). */
@@ -182,8 +358,9 @@ const uint64_t *air_tier_entry_pgo_counters(const AirTierEntry *te,
  * has not yet promoted). */
 const AirPgoHints *air_tier_entry_pgo_hints(const AirTierEntry *te);
 
-/* Explicitly trigger promotion to `target_tier` (1 or 2). Returns 1 if promoted
- * or already at/above `target_tier`, 0 on error or concurrent compilation conflict. */
+/* Explicitly trigger promotion to `target_tier` (1, 2, or 3). Tier 3 requires
+ * `enable_t3`. Returns 1 if promoted or already at/above `target_tier`, 0 on
+ * error, disabled Tier 3, or concurrent compilation conflict. */
 int air_tier_promote(AirTierEntry *te, uint8_t target_tier);
 
 /* Release all code buffers (via host->free_code), retained snapshot, and entry. */

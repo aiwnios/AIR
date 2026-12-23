@@ -14,7 +14,7 @@ class Select(unittest.TestCase):
             cc = base / "aircc"
             with self.assertRaisesRegex(RuntimeError, r"missing .*stdarg.h.*--include-dir"):
                 runner.native_resources(cc, None)
-            headers = Path(__file__).resolve().parents[2] / "tools/c23/frontend/include"
+            headers = Path(__file__).resolve().parents[2] / "c23/frontend/include"
             root, fingerprints = runner.native_resources(cc, headers)
             self.assertEqual(root, headers)
             self.assertEqual(fingerprints["stdarg.h"], runner.audit.digest(headers / "stdarg.h"))

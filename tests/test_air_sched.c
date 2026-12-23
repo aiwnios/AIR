@@ -1999,7 +1999,28 @@ static void test_wide_call_across_window_boundaries(void) {
   }
 }
 
+static void test_native_sched_policy(void) {
+  /* No ABI/wire changes: an old x64-only opt-in is still x64-only.
+   * Non-AOT stays FAST regardless of unrelated or AOT-only bits. */
+  static const AirTarget targets[] = {AIR_TARGET_X64_SYSV, AIR_TARGET_X64_WIN64,
+    AIR_TARGET_AARCH64, AIR_TARGET_RV64, AIR_TARGET_S390X};
+  for (unsigned i=0; i<AIR_ARRAY_COUNT(targets); ++i) {
+    for (unsigned aot=0; aot<=1; ++aot) {
+      AirFunction f = {.is_aot=aot};
+      f.x64_opt_flags=AIR_X64_OPT_VIRTUAL_SSA;
+      assert(air_native_sched_mode(&f,targets[i])==(aot?AIR_SCHED_MODE_EGRAPH:AIR_SCHED_MODE_FAST));
+      f.x64_opt_flags|=AIR_X64_OPT_NO_EGRAPH;
+      assert(air_native_sched_mode(&f,targets[i])==(!aot?AIR_SCHED_MODE_FAST:
+             i<2?AIR_SCHED_MODE_FULL:AIR_SCHED_MODE_EGRAPH));
+      f.x64_opt_flags=0;
+      f.native_schedule_full=1;
+      assert(air_native_sched_mode(&f,targets[i])==(aot?AIR_SCHED_MODE_FULL:AIR_SCHED_MODE_FAST));
+    }
+  }
+}
+
 int main(void) {
+  test_native_sched_policy();
   test_csr_wide_frontier();
   test_argument_capture_before_clobbers();
   test_apter64_repeated_operand();

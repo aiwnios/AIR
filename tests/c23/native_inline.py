@@ -19,6 +19,12 @@ static inline __attribute__((always_inline)) int forced_escaping(int x) {
   *p += 2;
   return x;
 }
+static inline __attribute__((always_inline)) int forced_shadowed(int x, int *p) {
+  int *home = &x;
+  *home += *p;
+  { int x = *home + 1; *p = x; }
+  return *home + *p;
+}
 static inline __attribute__((always_inline)) int forced_loop(int x) {
   int sum = 0;
   for (int j = 0; j < x; ++j) sum += j;
@@ -52,6 +58,7 @@ static unsigned peek(const struct cell *p) { return p->key; }
 
 int test_forced(int *p) { return forced_nested((*p)++) + 1; }
 int test_escaping(int x) { return forced_escaping(x); }
+int test_shadowed(int x, int *p) { return forced_shadowed(x, p); }
 int test_loop(int x) { return forced_loop(x); }
 unsigned long long test_unaligned(const void *p) { return load_word(p) + 1; }
 unsigned test_early(unsigned x) { return early_tail(x); }
@@ -65,6 +72,9 @@ int main(void) {
   int x = 5;
   volatile long val = 99L;
   struct cell cell = {1234};
+  int state = 3;
+  if (test_shadowed(4, &state) != 15 || state != 8) return 8;
+  if (test_shadowed(5, &state) != 27 || state != 14) return 9;
   if (test_forced(&x) != 14 || x != 6) return 1;
   if (test_escaping(33) != 35 || test_loop(5) != 10) return 2;
   if (test_recursion(4) != 11 || test_tiny(5) != 17) return 3;
@@ -101,6 +111,7 @@ with tempfile.TemporaryDirectory() as work:
         for fun, callee in [("test_forced", "forced_nested"),
                             ("test_forced", "forced_read"),
                             ("test_escaping", "forced_escaping"),
+                            ("test_shadowed", "forced_shadowed"),
                             ("test_loop", "forced_loop")]:
             assert "@" + callee not in body(fun), (flags, body(fun))
         # A scalar returned by a sole tail statement stays a value. The

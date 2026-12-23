@@ -1,7 +1,0 @@
-fn bump i64 u64 %addr
-    .reg .s64 %value;
-
-    ld.s64 %value, %addr;
-    add.s64 %value, %value, 1;
-    st.s64 %addr, %value;
-    ret %value;

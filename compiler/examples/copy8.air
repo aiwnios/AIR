@@ -1,3 +1,0 @@
-fn copy8 u64 u64 %dst u64 %src
-    memcpy.u64 %dst, %src, 8;
-    ret %dst;

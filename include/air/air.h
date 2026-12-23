@@ -27,8 +27,9 @@ typedef struct {
   size_t size;
 } AirMachineCode;
 
-/* Internal marker: an AIR_IMM in this range carries a symbol id for a Wasm
- * object's table-index relocation (base + symbol id). */
+/* Legacy numeric placeholder for a Wasm object table identity
+ * (base + symbol id). Provenance is carried by AirValue.symbol_kind; the
+ * magnitude alone never means "symbol". */
 #define AIR_WASM_TABLE_ADDR_BASE UINT64_C(0x7FFF000000000000)
 
 typedef enum {
@@ -43,6 +44,7 @@ typedef enum {
   AIR_RELOC_WASM_TYPE,  /* Wasm object: call_indirect type index at `site`. */
   AIR_RELOC_E2K_LITERAL64, /* 8 bytes: LE high word followed by LE low word. */
   AIR_RELOC_S390X_REL, /* 6-byte larl with 32-bit signed halfword disp at +2. */
+  AIR_RELOC_S390X_PLT, /* Same field, but a brasl/jg call target (R_390_PLT32DBL). */
   AIR_RELOC_X64_ABS32, AIR_RELOC_X64_ABS32S, /* ELF absolute 32-bit address */
   AIR_RELOC_X64_TLSGD /* ELF general-dynamic TLS index */
 } AirRelocKind;
@@ -86,6 +88,12 @@ int air_compile_relocatable(AirTarget target, AirFunction *f,
  * Unsupported lowering returns zero and never publishes partial code. */
 int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *code,
                          AirRelocs *relocs, AirCompileError *error);
+/* Resolve the client ABI profile for one function without a target-specific
+ * register view: per-function attachment, then the embedder resolver, then the
+ * top of the thread-local scope. Returns 1 and fills `out` when a client
+ * profile is active, or 0 when the target's native descriptor applies.
+ * Stack-machine backends use this to validate what a profile can express. */
+int air_abi_resolve_for_function(const AirFunction *f, AirAbiProfile *out);
 /* Optional host-runtime binding names and ABI constants for Wasm AUX/JIT/AOT
  * emission. Zero/NULL fields select the default runtime bindings cleanly so
  * embedders can decouple import names and word-ABI width from any single host. */
@@ -154,7 +162,10 @@ typedef struct {
 } AirWasmJitOptions;
 int air_compile_wasm_jit_runtime(AirFunction *f, AirMachineCode *code, AirRelocs *relocs,
                                  AirCompileError *error, const AirWasmJitOptions *options);
-/* Standard-ABI Wasm module with optional per-call signature resolution. */
+/* Standard-ABI Wasm module. Functions with table calls require a signature
+ * resolver; a zero return uses the caller's own signature. Such modules
+ * import the configured table as a table32 of funcref regardless of memory
+ * width and do not import the HolyC JIT call bridge. */
 int air_compile_wasm_module(AirFunction *f, int memory64, AirMachineCode *code,
                            AirRelocs *relocs, AirCompileError *error,
                            const AirWasmJitOptions *options);

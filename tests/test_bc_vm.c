@@ -46,6 +46,59 @@ static unsigned add_fn(AirBcVm *vm, const AirFunction *fn, const char *name) {
   return idx;
 }
 
+/* Ordered compares with VGET on either side, compared against an otherwise
+ * identical block with an independent IMM between the VGET and ICMP. */
+static void test_vget_icmp_fusion(void) {
+  static const uint64_t words[] = {0, 1, INT64_MAX, UINT64_C(1) << 63, UINT64_MAX};
+  for (unsigned rev = 0; rev < 2; ++rev) {
+    for (unsigned signed_cc = 0; signed_cc < 2; ++signed_cc) {
+      const AirCc cc = signed_cc ? AIR_CC_SLT : AIR_CC_ULT;
+      AirValue v[] = {
+        {.op=AIR_ARG, .type=AIR_U64, .imm=0},
+        {.op=AIR_ARG, .type=AIR_U64, .imm=1},
+        {.op=AIR_VSET, .type=AIR_U64, .a=0, .imm=0},
+        {.op=AIR_VGET, .type=AIR_U64, .imm=0},
+        {.op=AIR_ICMP, .type=AIR_BOOL, .a=rev?1:3, .b=rev?3:1, .aux=cc},
+        {.op=AIR_IMM, .type=AIR_U64, .imm=2},
+        {.op=AIR_MUL, .type=AIR_U64, .a=3, .b=5},
+        {.op=AIR_OR, .type=AIR_U64, .a=6, .b=4},
+      };
+      AirValue plain[AIR_ARRAY_COUNT(v)];
+      memcpy(plain, v, sizeof(v));
+      plain[4] = v[5]; plain[5] = v[4];
+      plain[6].b = 4; plain[7].b = 5;
+      AirBlock b[] = {{.start=0, .end=AIR_ARRAY_COUNT(v), .exit=AIR_RET, .result=7}};
+      AirFunction fn = LIT(v, b), control = LIT(plain, b);
+      fn.argc = control.argc = 2;
+      fn.nvars = control.nvars = 1;
+      AirBcVm *vm = new_vm(NULL);
+      unsigned fused = add_fn(vm, &fn, "fused-cmp");
+      unsigned unfused = add_fn(vm, &control, "unfused-cmp");
+      for (unsigned a = 0; a < AIR_ARRAY_COUNT(words); ++a) {
+        for (unsigned c = 0; c < AIR_ARRAY_COUNT(words); ++c) {
+          const uint64_t args[] = {words[a], words[c]};
+          const uint64_t lhs = args[rev], rhs = args[!rev];
+          const uint64_t sign = signed_cc ? UINT64_C(1) << 63 : 0;
+          const uint64_t expected = (2 * args[0]) | ((lhs ^ sign) < (rhs ^ sign));
+          for (uint64_t fuel = 0; fuel <= AIR_ARRAY_COUNT(v) + 1u; ++fuel) {
+            uint64_t got = 0, oracle = 0, used = 0, oracle_used = 0;
+            const AirInterpretStatus fst = air_vm_exec(vm, fused, args, 2, fuel, &got, &used);
+            const AirInterpretStatus ust = air_vm_exec(vm, unfused, args, 2, fuel, &oracle, &oracle_used);
+            const bool enough = !fuel || fuel > AIR_ARRAY_COUNT(v);
+            CHECK(fst == ust);
+            CHECK(fst == (enough ? AIR_INTERPRET_OK : AIR_INTERPRET_FUEL_EXHAUSTED));
+            if (enough) {
+              CHECK(got == oracle && got == expected);
+              CHECK(!fuel || (used == AIR_ARRAY_COUNT(v) + 1u && used == oracle_used));
+            }
+          }
+        }
+      }
+      air_vm_free(vm);
+    }
+  }
+}
+
 /* ---- memory ---------------------------------------------------------- */
 
 static void test_memory(void) {
@@ -2523,6 +2576,7 @@ int main(int argc, char **argv) {
   test_try_longjmp();
   test_ffi_and_jit();
   test_fuel();
+  test_vget_icmp_fusion();
   test_air_text_smoke();
   test_guest_heap();
   test_frame_and_stack();

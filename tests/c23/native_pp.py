@@ -303,7 +303,7 @@ _Static_assert(_Generic(NAN, float: 1, default: 0), "NaN type");
 float vars[] = { INFINITY, NAN };
 #endif
 """
-        headers = Path(__file__).resolve().parents[2] / "tools/c23/frontend/include"
+        headers = Path(__file__).resolve().parents[2] / "c23/frontend/include"
         for mode in ("c89", "c99", "c11", "c23"):
             run(float_checks, f"-std={mode}", "-ffreestanding", "-nostdinc",
                 "-isystem", str(headers), "-fsyntax-only")

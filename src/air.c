@@ -2,6 +2,7 @@
 #include "air/integer_lowering.h"
 #include "air/block_vectorize.h"
 #include "air/block_unroll.h"
+#include "air/block_vectorize_counted.h"
 
 static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out, int low_level) {
   return f && out && !out->bytes && !out->size && f->block &&
@@ -9,6 +10,17 @@ static int compile_inputs_valid(const AirFunction *f, const AirMachineCode *out,
     (!f->argc || f->param_f64) && (!f->ncalls || f->calls) &&
     (!f->ncall_args || f->call_args) && f->npins >= 0 && f->npins <= 32 &&
     (low_level ? !f->nasms || f->asms : !f->nasms && !f->bc_fail_fn);
+}
+
+int air_abi_resolve_for_function(const AirFunction *f, AirAbiProfile *out) {
+  if (!out) return 0;
+  if (f && f->abi_profile) { *out = *f->abi_profile; return 1; }
+  if (f && air_abi_resolve_function(f, out)) return 1;
+  if (air_abi_profile_depth()) {
+    *out = *air_abi_current_profile();
+    return 1;
+  }
+  return 0;
 }
 
 static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
@@ -25,6 +37,18 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       return air_compile_fail(error,"special call return ABI requires x86-64 SysV",0);
   }
   if (!f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
+  for (unsigned i=0;i<f->nv;++i)
+    if (f->v[i].op==AIR_FMA &&
+        target!=AIR_TARGET_AARCH64 && target!=AIR_TARGET_RV64 &&
+        !(target==AIR_TARGET_X64_SYSV && relocs && (f->target_features & AIR_FEATURE_X64_FMA3_AOT) && !f->x64_no_sse))
+      return air_compile_fail(error,"explicit IEEE FMA requires AArch64, RV64GC or x64 SysV FMA3 AOT target",
+                              (unsigned)f->v[i].line);
+  for(unsigned i=0;i<f->nv;++i)
+    if(f->v[i].op==AIR_V128_FMA_ACCUM_MEM &&
+       !(target==AIR_TARGET_X64_SYSV && relocs &&
+         (f->target_features & AIR_FEATURE_X64_FMA3_AOT) && !f->x64_no_sse))
+      return air_compile_fail(error,"packed FMA accumulation requires x64 SysV FMA3 AOT target",
+                              (unsigned)f->v[i].line);
   for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].x64_tls_gd &&
       (target!=AIR_TARGET_X64_SYSV || !relocs))
     return air_compile_fail(error,"ELF TLS access requires relocatable x86-64 SysV output",0);
@@ -60,7 +84,8 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
    * is unrolled at most once per compile. */
   if (vectorize && f->enable_unroll) {
     AirFunction unrolled;
-    AirUnrollCaps caps = air_unroll_caps_default();
+    AirUnrollCaps caps = f->heavy_opt ? air_unroll_caps_aggressive()
+                                      : air_unroll_caps_default();
     AirUnrollStats stats;
     if (air_unroll_loop(f, &unrolled, &caps, &stats)) {
       int ok = compile_impl(target, &unrolled, out, relocs, error, legalize, 0);
@@ -87,6 +112,19 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
   }
 #endif
+  if (vectorize && f->loop_vectorize && !f->x64_no_sse) {
+    AirFunction widened;
+    if (air_vectorize_counted_loop(f,&widened,target)) {
+      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0);
+      free(widened.v);
+      free(widened.block);
+      if (ok) {
+        f->x64_frame_base_disp=widened.x64_frame_base_disp;
+        return 1;
+      }
+      if (error) *error=(AirCompileError){0}; /* Optional opt-in transform. */
+    }
+  }
   if (vectorize && f->is_aot && f->use_cfg_analysis && !f->x64_no_sse &&
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;
@@ -192,6 +230,7 @@ int air_compile_detailed(AirTarget target, AirFunction *f, AirMachineCode *out,
 }
 
 void air_relocs_dispose(AirRelocs *relocs) {
+  if (!relocs) return;
   free(relocs->items);
   *relocs = (AirRelocs){0};
 }
@@ -279,6 +318,54 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
 }
 
 void air_machine_code_dispose(AirMachineCode *out) {
+  if (!out) return;
   free(out->bytes);
   *out = (AirMachineCode){0};
+}
+
+/* An observer is scoped to one synchronous compile, not retained on the IR.
+ * The matching stats pointer follows AIR-owned IR clones. Saving the previous
+ * observer also permits nested compilations in the callback. */
+#include "air/x64_observe.h"
+typedef struct { AirX64OptStats *owner; AirX64LayoutObserver fn; void *ctx; } LayoutObserver;
+static _Thread_local LayoutObserver current_layout_observer;
+void air_x64_notify_layout(const AirFunction *f, const AirAllocation *a, int32_t var_base,
+    const unsigned *blocks, const unsigned *terms, const uint8_t *code, size_t size) {
+  LayoutObserver current=current_layout_observer;
+  if (current.fn && current.owner==f->x64_opt_stats) {
+    current_layout_observer=(LayoutObserver){0};
+    current.fn(current.ctx,f,a,var_base,blocks,terms,code,size);
+    current_layout_observer=current;
+  }
+}
+int air_compile_x64_observed(AirTarget target, AirFunction *f, AirMachineCode *code,
+    AirRelocs *relocs, AirCompileError *error, AirX64LayoutObserver observer, void *ctx) {
+  if (!f || !observer || (target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64))
+    return air_compile_fail(error, "x64 layout observer requires an x64 target, function and observer", 0);
+  AirX64OptStats *saved=f->x64_opt_stats;
+  AirX64OptStats temporary={0};
+  if (!saved) f->x64_opt_stats=&temporary;
+  LayoutObserver previous=current_layout_observer;
+  current_layout_observer=(LayoutObserver){f->x64_opt_stats,observer,ctx};
+  int ok=air_compile_detailed(target,f,code,relocs,error);
+  current_layout_observer=previous;
+  f->x64_opt_stats=saved;
+  return ok;
+}
+
+/* Private allocated-codegen entry used by tier.c. Do not rerun optimizers
+ * while collecting the exact generation's offsets. */
+int air_x64_emit_observed(AirTarget target, AirFunction *f, AirAllocation *a,
+    AirMachineCode *code, AirRelocs *relocs, AirCompileError *error,
+    AirX64LayoutObserver observer, void *ctx) {
+  AirX64OptStats *saved=f->x64_opt_stats;
+  AirX64OptStats temporary={0};
+  if (!saved) f->x64_opt_stats=&temporary;
+  LayoutObserver previous=current_layout_observer;
+  current_layout_observer=(LayoutObserver){f->x64_opt_stats,observer,ctx};
+  int ok=target==AIR_TARGET_X64_SYSV ? air_codegen_x64_sysv(f,a,code,relocs,error)
+      : air_codegen_x64_win64(f,a,code,relocs,error);
+  current_layout_observer=previous;
+  f->x64_opt_stats=saved;
+  return ok;
 }

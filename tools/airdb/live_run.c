@@ -847,6 +847,12 @@ static void repl_print_local(ReplState *st, const AirReflectDebugLocal *v,
                                 ? air_reflect_find_type(reg, v->type_name) : NULL;
 #endif
   printf("%s (%s) = ", v->name, (v->type_name && *v->type_name) ? v->type_name : "unknown");
+  /* Location lists are PC-dependent: resolve them for this stop first. */
+  ElfDbgLocalLoc resolved = {0};
+  if (loc && st->is_elf && st->has_regs) {
+    uint64_t pc = st->regs.rip >= st->load_bias ? st->regs.rip - st->load_bias : st->regs.rip;
+    if (elf_dbg_local_at(st->elf_db, loc, pc, &resolved)) loc = &resolved;
+  }
   uint64_t cfa = 0;
   int have_cfa = repl_cfa(st, &cfa);
   uint64_t addr = 0, reg_value = 0;

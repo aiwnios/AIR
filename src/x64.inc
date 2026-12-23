@@ -27,6 +27,7 @@ static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
     for(unsigned i=0;i<f->nv;i++){
       const AirValue *v=&f->v[i];
       if(f->x64_no_sse && (air_is_float_type(v->type) || v->op==AIR_V128_BIN_MEM ||
+          v->op==AIR_V128_LANE_MEM ||
           (v->op>=AIR_X64_V128_CMP && v->op<=AIR_X64_V128_MOVNTDQ)))
         return air_compile_fail(error,"SSE instruction required but disabled",v->line);
       if(v->op==AIR_CALL){
@@ -58,6 +59,10 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRe
   int ok = x64_allocate(f, a, &layout) &&
            x64_generate_mode(f, a, &layout, &off, &code, 0) &&
            air_begin_relocs(relocs, f, off.nblob_refs);
+  if (ok && f->x64_opt_stats) {
+    f->x64_opt_stats->remat_values = layout.remat_values;
+    f->x64_opt_stats->spill_slots = a->slots;
+  }
   if (ok && relocs) {
     for (unsigned i=0;i<off.nblob_refs;i++) {
       const X64BlobRef *r = &off.blob_refs[i];
@@ -68,6 +73,11 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRe
                       r->is_short==1 ? AIR_RELOC_X64_SHORT_ADDR : AIR_RELOC_X64_DATA;
       relocs->items[relocs->count++] = (AirReloc){k,r->site,(unsigned)r->data_idx,r->extra,0};
     }
+  }
+  if (ok && f->x64_opt_stats) {
+    extern void air_x64_notify_layout(const AirFunction *,const AirAllocation *,int32_t,
+                                      const unsigned *,const unsigned *,const uint8_t *,size_t);
+    air_x64_notify_layout(f,a,layout.var_base_disp,off.block,off.end,code.bytes,code.len);
   }
   free(layout.arg_is_reg);
   free(layout.arg_loc);
@@ -92,9 +102,7 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
   (void)air_rewrite_loop_idioms(f);
   AirAllocation a = {0};
   AirTarget sched_target = AIR_X64_WIN64 ? AIR_TARGET_X64_WIN64 : AIR_TARGET_X64_SYSV;
-  AirSchedMode sched_mode = f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST;
-  if (f->is_aot && (f->x64_opt_flags & AIR_X64_OPT_NO_EGRAPH))
-    sched_mode = AIR_SCHED_MODE_FULL;
+  AirSchedMode sched_mode = air_native_sched_mode(f, sched_target);
   int ok = air_optimize(f, &a);
   if (f->x64_opt_stats) *f->x64_opt_stats = (AirX64OptStats){0};
   if (ok && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_SSA)) {
@@ -105,6 +113,16 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
       f->x64_opt_stats->ssa_dead = ssa.dead;
     }
     if (ssa.folds || ssa.dead) ok = air_valid(f) && air_optimize(f, &a);
+  }
+  if (ok && (f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA)) {
+    AirVSsaStats vs = air_vector_ssa_policy(f, &a);
+    if (f->x64_opt_stats) {
+      f->x64_opt_stats->vssa_homes = vs.homes;
+      f->x64_opt_stats->vssa_forwards = vs.forwards;
+      f->x64_opt_stats->vssa_copies_dead = vs.copies_dead;
+      f->x64_opt_stats->vssa_reg_phis = vs.reg_phis;
+    }
+    if (vs.forwards || vs.copies_dead || vs.reg_phis) ok = air_valid(f) && air_optimize(f, &a);
   }
   if (ok && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_LICM)) {
     /* One bounded hoist, and no speculation of C memory (even private
@@ -125,6 +143,17 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
     if(f->x64_opt_stats)f->x64_opt_stats->licm_hoists=hoisted;
   }
   if (ok) air_rewrite_slot_branches(f, &a);
+  if (ok && (f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD)) {
+    /* Bounded extra threading after all IR rewrites: retarget forwarder
+       edges (including switch case maps) and drop emptied trampolines. */
+    unsigned pruned = 0;
+    unsigned threaded = air_cfg_thread_jumps(f, 64, &pruned);
+    if (f->x64_opt_stats) {
+      f->x64_opt_stats->cfg_threads = threaded;
+      f->x64_opt_stats->cfg_blocks = pruned;
+    }
+    if (threaded && !air_valid(f)) ok = 0;
+  }
   ok = ok && air_schedule(f, &a, sched_target, sched_mode, NULL);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);

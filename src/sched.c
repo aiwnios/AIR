@@ -138,15 +138,21 @@ static MemKind classify_mem(const AirFunction *f, const AirValue *v) {
   if (v->op == AIR_RAW_ASM && !air_value_memory_barrier(f, v)) return MEM_NONE;
   switch (v->op) {
   case AIR_LOAD:
+  case AIR_V128_LOAD:
   case AIR_MEMCMP_SMALL:
   case AIR_MEMCHR:
   case AIR_STRLEN:
     return MEM_LOAD;
   case AIR_STORE:
+  case AIR_V128_STORE:
   case AIR_MEMSET_SMALL:
     return MEM_STORE;
   case AIR_MEMCPY_SMALL:
   case AIR_V128_BIN_MEM:
+  case AIR_V128_BIN_RR:
+  case AIR_V128_LANE_MEM:
+  case AIR_V256_LANE_MEM:
+  case AIR_X64_V256_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
 #endif
@@ -156,6 +162,8 @@ static MemKind classify_mem(const AirFunction *f, const AirValue *v) {
   case AIR_SMOD:
   case AIR_UMOD:
     return MEM_TRAP;
+  case AIR_V128_FMA_ACCUM_MEM: /* Read/write memory and update FP status. */
+  case AIR_FMA: /* Do not move round/status changes across calls or effects. */
   case AIR_CALL:
   case AIR_ATOMIC_RMW:
   case AIR_ATOMIC_CAS:
@@ -263,10 +271,14 @@ static unsigned op_unit(const AirValue *v) {
   case AIR_X64_ATOMIC_EXCHANGE:
   case AIR_BITOP:
   case AIR_V128_BIN_MEM:
+  case AIR_V128_LANE_MEM:
+  case AIR_V256_LANE_MEM:
+  case AIR_X64_V256_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
 #endif
     return UNIT_MEM;
+  case AIR_V128_FMA_ACCUM_MEM: return UNIT_MEM;
   case AIR_FADD:
   case AIR_FSUB:
   case AIR_FMUL:
@@ -487,6 +499,14 @@ static inline unsigned ae_type_width(AirType t) {
   }
 }
 
+/* Narrow integer identities have their own admission domain. Do not feed
+ * these widths to the general e-graph rules: several of those folds are
+ * intentionally 32/64-bit, including comparisons and constant extension. */
+static inline unsigned ae_narrow_width(AirType t) {
+  unsigned w = air_int_width(t);
+  return w == 8u || w == 16u ? w : 0u;
+}
+
 static inline uint64_t ae_width_mask(unsigned w) {
   return w == 64u ? UINT64_MAX : (w == 32u ? 0xffffffffULL : 1ULL);
 }
@@ -521,6 +541,15 @@ static inline AirCc ae_swap_icmp(AirCc cc) {
 
 static int ae_is_pure_rewritable(const AirValue *v) {
   if (air_is_float_type(v->type)) return 0;
+  if (ae_narrow_width(v->type)) {
+    switch (v->op) {
+    case AIR_IMM: case AIR_COPY:
+    case AIR_ADD: case AIR_SUB: case AIR_MUL:
+    case AIR_AND: case AIR_OR: case AIR_XOR:
+      return v->aux == 0;
+    default: return 0;
+    }
+  }
   if (!ae_type_width(v->type)) return 0;
   switch (v->op) {
   case AIR_IMM:
@@ -1223,6 +1252,53 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
                                        unsigned debug_location,
                                        const AirSchedTarget *t,
                                        unsigned *rewrites) {
+  unsigned narrow = ae_narrow_width(ty);
+  if (narrow) {
+    /* The original payload must be genuinely zero/one, not just its low
+     * bits: narrow values may flow into a wider opaque consumer. Require
+     * the exact signedness and width of all operands, and keep every
+     * conversion, shift, comparison and general arithmetic fold out of
+     * this first tranche. */
+    if (op == AIR_COPY && ca != AE_NONE && ae_type(ae_node(ae, ca)) == ty) {
+      (*rewrites)++;
+      return ca;
+    }
+    if (ca != AE_NONE && cb != AE_NONE &&
+        ae_type(ae_node(ae, ca)) == ty && ae_type(ae_node(ae, cb)) == ty) {
+      if (ae_is_comm(op, aux) && ae_is_const(ae_node(ae, ca)) &&
+          !ae_is_const(ae_node(ae, cb))) {
+        uint16_t tmp = ca; ca = cb; cb = tmp;
+      }
+      if (ae_child_eq(ae, ca, cb)) {
+        AirIntegerEqualRewrite rule = air_integer_equal_rewrite(op, narrow, narrow);
+        if (rule == AIR_EQUAL_LHS) {
+          (*rewrites)++;
+          return ca;
+        }
+        if (rule == AIR_EQUAL_ZERO) {
+          (*rewrites)++;
+          return ae_make_const(ae, ty, 0, line);
+        }
+      }
+      if (ae_is_const(ae_node(ae, cb)) && ae_imm(ae, cb) <= 1u) {
+        AirIntegerRhsRewrite rule = air_integer_rhs_rewrite(
+            op, ae_imm(ae, cb), (UINT64_C(1) << narrow) - 1);
+        if (rule == AIR_RHS_LHS) {
+          (*rewrites)++;
+          return ca;
+        }
+        if (rule == AIR_RHS_ZERO) {
+          (*rewrites)++;
+          return ae_make_const(ae, ty, 0, line);
+        }
+      }
+    }
+    int hit = 0;
+    uint16_t id = ae_intern(ae, op, ty, ca, cb, cc, aux, imm, line,
+                            debug_location, &hit);
+    if (hit) (*rewrites)++;
+    return id;
+  }
   unsigned w = ae_type_width(ty);
   uint64_t mask = ae_width_mask(w);
 
@@ -1266,10 +1342,24 @@ static uint16_t ae_simplify_and_intern(AeGraph *ae, AirOp op, AirType ty,
           (*rewrites)++;
           return ae_make_const(ae, ty, v_masked == 0 ? 1ULL : 0ULL, line);
         }
-      } else if ((op == AIR_SEXT || op == AIR_ZEXT) && w == 64u &&
+      } else if ((op == AIR_SEXT || op == AIR_ZEXT) &&
                  air_fold_un(op, aux, ae_imm(ae, ca), &folded)) {
-        (*rewrites)++;
-        return ae_make_const(ae, ty, folded, line);
+        /* Same typed-constant discipline as NEG/BNOT above: a folded
+         * extension is only a constant of this type when the result is
+         * canonical for its width. */
+        if (w == 64u) {
+          (*rewrites)++;
+          return ae_make_const(ae, ty, folded, line);
+        }
+        if (w == 32u) {
+          uint32_t u = (uint32_t)folded;
+          uint64_t r = u;
+          if (ty == AIR_I32 && (u & 0x80000000u)) r |= ~0xffffffffULL;
+          if (ae_fits_i32_u32(ty, r)) {
+            (*rewrites)++;
+            return ae_make_const(ae, ty, r, line);
+          }
+        }
       }
     }
     if ((op == AIR_NEG || op == AIR_BNOT) && !ae_is_opaque(na) && ae_op(na) == op &&
@@ -2228,12 +2318,20 @@ static int aegraph_optimize_region(AirFunction *f,
     const AirValue *v = &f->v[win_lo + i];
     int ar = (v->op == AIR_CALL) ? 0 : air_arity(v->op);
     int pure = ae_is_pure_rewritable(v) && ar <= 3;
-    if (pure && ar >= 1 && (air_is_float_type(f->v[v->a].type) || !ae_type_width(f->v[v->a].type)))
-      pure = 0;
-    if (pure && ar >= 2 && (air_is_float_type(f->v[v->b].type) || !ae_type_width(f->v[v->b].type)))
-      pure = 0;
-    if (pure && ar >= 3 && (air_is_float_type(f->v[v->c].type) || !ae_type_width(f->v[v->c].type)))
-      pure = 0;
+    if (pure && ae_narrow_width(v->type)) {
+      /* Mixed-type operations remain opaque, as do narrow operands of the
+       * pre-existing wide rule domain below. */
+      if (ar >= 1 && f->v[v->a].type != v->type) pure = 0;
+      if (ar >= 2 && f->v[v->b].type != v->type) pure = 0;
+      if (ar >= 3 && f->v[v->c].type != v->type) pure = 0;
+    } else {
+      if (pure && ar >= 1 && (air_is_float_type(f->v[v->a].type) || !ae_type_width(f->v[v->a].type)))
+        pure = 0;
+      if (pure && ar >= 2 && (air_is_float_type(f->v[v->b].type) || !ae_type_width(f->v[v->b].type)))
+        pure = 0;
+      if (pure && ar >= 3 && (air_is_float_type(f->v[v->c].type) || !ae_type_width(f->v[v->c].type)))
+        pure = 0;
+    }
 
     if (pure) {
       uint16_t ca = AE_NONE, cb = AE_NONE, cc = AE_NONE;
@@ -2444,7 +2542,6 @@ static int collect_window_ops(const AirFunction *f, unsigned gid,
 }
 
 typedef struct {
-  int64_t key; /* packed excess_delta then critical_delta */
   unsigned node;
   int at_top;
   int valid;
@@ -2515,7 +2612,6 @@ static inline SchedCand make_sched_cand(unsigned u, int at_top,
   int critical = pressure ? rp_critical(new_gpr, new_fpr, t) -
                              rp_critical(cur_gpr, cur_fpr, t) : 0;
   return (SchedCand){
-    .key = ((int64_t)excess << 32) + critical,
     .node = u, .at_top = at_top, .valid = 1,
     .excess_delta = excess,
     .critical_delta = critical,
@@ -2553,7 +2649,13 @@ static int cand_better_tail(const SchedCand *try_c, const SchedCand *best) {
 /* The two leading keys reject most candidates without a call. */
 static inline int cand_better(const SchedCand *try_c, const SchedCand *best) {
   if (!best->valid) return 1;
-  if (try_c->key != best->key) return try_c->key < best->key;
+  /* Compare the two priorities as signed fields: packing them into one
+   * shifted key made the ordering depend on implementation-defined casts
+   * (and was undefined while shifting a negative excess). */
+  if (try_c->excess_delta != best->excess_delta)
+    return try_c->excess_delta < best->excess_delta;
+  if (try_c->critical_delta != best->critical_delta)
+    return try_c->critical_delta < best->critical_delta;
   return cand_better_tail(try_c, best);
 }
 

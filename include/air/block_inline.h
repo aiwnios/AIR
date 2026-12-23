@@ -79,7 +79,41 @@ typedef struct {
   struct { int64_t off; unsigned value; } homes[AIR_INLINE_ARGS];
   struct { uint64_t var; unsigned value; } vhomes[AIR_INLINE_ARGS];
   unsigned nhome, nvhome, visited, branches, post_splice;
+  int word_temps; /* checked lazily only for a store the argument-home rule rejects */
 } AirInlineExtract;
+
+/* A frontend can leave scalar expression temporaries in private virtual
+ * slots. In one straight-line word-only leaf their bindings are just SSA
+ * names. Prove the whole body (bounded upstream by AIR_INLINE_SOURCE_VALUES)
+ * before dropping any such stores: no frame/pointer accesses, calls, FP,
+ * narrow conversions, or conditional reaching definitions. */
+static inline int air_inline_word_temps(const AirFunction *f) {
+  if (f->nb != 1 || f->block[0].exit != AIR_RET || f->ret_f64 || f->sysv_ret_abi ||
+      f->has_setjmp || f->x64_gnu_setjmp || f->frame_size || f->neg_span) return 0;
+  for (unsigned j = 0; j < f->argc; ++j)
+    if ((f->param_f64 && f->param_f64[j]) ||
+        (f->param_stack && f->param_stack[j].size)) return 0;
+  for (unsigned j = 0; j < f->nv; ++j) {
+    const AirValue *v = &f->v[j];
+    if (v->op == AIR_NOP) continue;
+    if ((v->type != AIR_I64 && v->type != AIR_U64) || v->aux) return 0;
+    switch (v->op) {
+    case AIR_ARG: case AIR_IMM: break;
+    case AIR_VGET: case AIR_VSET:
+      if (!f->vars || v->imm >= f->nvars || f->vars[v->imm].type != v->type ||
+          (v->op == AIR_VSET && f->v[v->a].type != v->type)) return 0;
+      break;
+    case AIR_COPY: case AIR_NEG: case AIR_BNOT:
+      if (f->v[v->a].type != v->type) return 0;
+      break;
+    case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
+      if (f->v[v->a].type != v->type || f->v[v->b].type != v->type) return 0;
+      break;
+    default: return 0;
+    }
+  }
+  return 1;
+}
 
 /* AIR has block-local SSA and this extractor admits at most AIR_INLINE_SOURCE_VALUES
  * source values. Work backward in one 64-bit word to avoid charging dead definitions.
@@ -125,8 +159,8 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
       return UINT32_MAX;
     if (v.op == AIR_ARG && f->param_f64 && !!f->param_f64[v.imm] != (v.type == AIR_F64))
       return UINT32_MAX;
-    /* Support read-only VALUE_ARGS AirVars (VSET of AIR_ARG in entry block,
-     * VGET in entry or branch arms). */
+    /* Argument homes may be read in branches. Computed or reassigned
+     * words need the stronger straight-line, callee-private proof. */
     if (v.op == AIR_VSET || v.op == AIR_VGET) {
       unsigned j = 0;
       while (j < ctx->nvhome && ctx->vhomes[j].var != v.imm) j++;
@@ -136,10 +170,19 @@ static inline unsigned air_inline_extract_block(const AirFunction *f,
         ids[i] = ctx->vhomes[j].value;
       } else {
         unsigned src = ids[v.a];
-        if (k || j != ctx->nvhome || ctx->nvhome == AIR_INLINE_ARGS || src == UINT32_MAX ||
-            leaf->value[src].op != AIR_ARG) return UINT32_MAX;
-        ctx->vhomes[ctx->nvhome].var = v.imm;
-        ctx->vhomes[ctx->nvhome++].value = src;
+        if (k || src == UINT32_MAX || (j == ctx->nvhome && j == AIR_INLINE_ARGS))
+          return UINT32_MAX;
+        if (j != ctx->nvhome || leaf->value[src].op != AIR_ARG) {
+          /* Keep call-free wrapper extraction on its separately proven policy. */
+          if (ctx->post_splice) return UINT32_MAX;
+          if (!ctx->word_temps)
+            ctx->word_temps = air_inline_word_temps(f) ? 1 : -1;
+          if (ctx->word_temps < 0) return UINT32_MAX;
+        }
+        /* A later assignment only changes subsequent reads; prior reads
+         * retain the old immutable value. No VSET is emitted in the caller. */
+        if (j == ctx->nvhome) ctx->vhomes[ctx->nvhome++].var = v.imm;
+        ctx->vhomes[j].value = src;
       }
       continue;
     }
@@ -371,13 +414,16 @@ static inline int air_inline_splice_bounded(AirFunction *f, unsigned block,
       (!f->skip_verify && !air_valid(f))) return 0;
   const AirCall *call = &f->calls[f->v[at].aux];
   int leaf_ret_f64 = leaf->value[leaf->result].type == AIR_F64;
+  /* The template carries scalar values, not special ABI return homes,
+   * by-value aggregates, recursive transfers or TLS resolver semantics. */
   if (!!call->ret_f64 != leaf_ret_f64 || call->is_vararg || call->has_vargc_val ||
+      call->sysv_ret_abi || call->x64_tls_gd || call->x64_ms_abi || call->is_self_tail ||
       call->nargs != leaf->argc) return 0;
   unsigned args[AIR_INLINE_ARGS];
   for (unsigned j = 0; j < call->nargs; j++) {
     const AirCallArg *arg = &f->call_args[call->arg_start + j];
     AirType aty = f->v[arg->val].type;
-    if (aty == AIR_F32 || !!arg->is_f64 != (aty == AIR_F64)) return 0;
+    if (arg->on_stack.size || aty == AIR_F32 || !!arg->is_f64 != (aty == AIR_F64)) return 0;
     args[j] = arg->val;
   }
 

@@ -4,8 +4,9 @@
  * paths, so they require neither critical-edge splitting nor global regalloc. */
 #pragma once
 #include "block_cfg.h"
+#include <limits.h>
 
-enum { AIR_SSA_LIMIT = 512, AIR_SSA_SLOTS = 24, AIR_SSA_BUDGET = 2048 };
+enum { AIR_SSA_LIMIT = 512, AIR_SSA_SLOTS = 24, AIR_SSA_SLOT_BUDGET = AIR_SSA_LIMIT, AIR_SSA_BUDGET = 2048 };
 enum { AIR_SSA_UNSEEN, AIR_SSA_UNDEF, AIR_SSA_DEF_BASE };
 enum { AIR_SSA_PENDING, AIR_SSA_KNOWN, AIR_SSA_VARYING };
 
@@ -254,13 +255,16 @@ static void air_ssa_compact_vars(AirFunction *f) {
   f->nvars = count;
 }
 
+#include "block_ssa_large.h"
+
 static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *f,
                                                                    AirAllocation *a,
                                                                    int frame_slots) {
   AirSsaStats stats = {0};
-  if (f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_SSA_LIMIT ||
-      f->nvars > AIR_SSA_LIMIT || f->npins || f->nasms) return stats;
-  unsigned left = AIR_SSA_SLOTS;
+  if (f->nb < 2 || f->npins || f->nasms) return stats;
+  if (f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_SSA_LIMIT || f->nvars > AIR_SSA_LIMIT)
+    return air_global_ssa_wide(f,a);
+  unsigned left = AIR_SSA_SLOT_BUDGET;
   unsigned char reads[AIR_SSA_LIMIT] = {0}, writes[AIR_SSA_LIMIT] = {0};
   /* Intrusive lists in compact scratch, indexed by virtual slot. An earlier
    * slot may change a store's input, but it never creates or retargets a
@@ -294,7 +298,7 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
   /* Reject the frame domain if any address escapes or call can
    * observe a frame. The existing fact proves aligned disjoint 8B slots. */
   if (!frame_slots || !left || f->ncalls || f->bc_fail_fn) return stats;
-  AirScalarFrameSlot slots[AIR_SSA_SLOTS];
+  AirScalarFrameSlot slots[AIR_SSA_SLOT_BUDGET];
   air_fold_frame_addresses(f, a);
   unsigned count = air_collect_scalar_frame_slots(f, a, slots, left, 1);
   for (unsigned slot = 0; slot < count; slot++) {
@@ -318,4 +322,339 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
 /* Embedded callers with stronger frame-ownership proofs retain this policy. */
 static inline AirSsaStats air_global_ssa(AirFunction *f, AirAllocation *a) {
   return air_global_ssa_policy(f, a, 1);
+}
+
+/* ---- Vector (V128) memory-home SSA -------------------------------------
+ * AIR has no first-class 128-bit value type; a vector value lives in a
+ * 16-byte home. This increment gives those homes SSA names: a block-local
+ * copy BIN_MEM(dst,src,src,OR) defines dst as src, the fact is merged over
+ * predecessors, and reads are forwarded to an already-materialized source
+ * address. A read is only rewritten when the source FRAME_ADDR already
+ * exists earlier in the same block, so no value is inserted and default
+ * output stays byte-identical. Homes must be 16-byte aligned private frame
+ * spans touched exclusively by full-width AIR_V128_* memory operations. */
+enum { AIR_VSSA_HOMES = 8 };
+
+typedef struct {
+  unsigned homes, forwards, copies_dead, phi_copies, split_blocks, reg_phis;
+} AirVSsaStats;
+
+static int air_vssa_is_vector(AirOp op) {
+  return op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM;
+}
+
+static int air_vssa_home(const AirFunction *f, unsigned id,
+                         const int64_t *homes, unsigned nh) {
+  const AirValue *v = &f->v[id];
+  if (v->op != AIR_FRAME_ADDR) return -1;
+  int64_t off = -(int64_t)(UINT64_C(0) - v->imm);
+  for (unsigned i = 0; i < nh; ++i)
+    if (homes[i] == off) return (int)i;
+  return -1;
+}
+
+static int air_vssa_copy(const AirFunction *f, const AirValue *v,
+                         const int64_t *homes, unsigned nh, unsigned *src) {
+  if (v->op == AIR_V128_BIN_MEM) {
+    if (v->aux != AIR_VEC_OR) return 0;
+  } else if (v->op == AIR_V128_LANE_MEM) {
+    if ((v->aux & AIR_LANE_ACCUMULATE) ||
+        ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) != AIR_LANE_OR) return 0;
+  } else return 0;
+  int lhs = air_vssa_home(f, v->b, homes, nh);
+  int rhs = air_vssa_home(f, v->c, homes, nh);
+  if (lhs < 0 || lhs != rhs) return 0;
+  *src = (unsigned)lhs;
+  return 1;
+}
+
+/* Find an existing address for home, or an unused NOP before the use that
+ * can be rematerialized into one. Reusing a NOP materializes a cross-block
+ * fact without growing the caller-owned value array. */
+static unsigned air_vssa_materialized(const AirFunction *f, unsigned block,
+                                      unsigned use, int64_t home,
+                                      const AirAllocation *a) {
+  const AirBlock *b = &f->block[block];
+  unsigned nop = UINT_MAX;
+  for (unsigned i = b->start; i < use; ++i) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_FRAME_ADDR &&
+        -(int64_t)(UINT64_C(0) - v->imm) == home) return i;
+    if (nop == UINT_MAX && v->op == AIR_NOP && (!a || !a->last[i])) nop = i;
+  }
+  return nop;
+}
+
+/* State is one byte per home: 0 unknown, otherwise source home + 1. */
+static void air_vssa_transfer(AirFunction *f, unsigned block, uint8_t *state,
+                             const int64_t *homes, unsigned nh, int rewrite,
+                             const AirAllocation *a, AirVSsaStats *stats) {
+  const AirBlock *b = &f->block[block];
+  for (unsigned i = b->start; i < b->end; ++i) {
+    AirValue *v = &f->v[i];
+    if (!air_vssa_is_vector(v->op)) continue;
+    unsigned *reads[2] = {&v->b, &v->c};
+    for (unsigned j = 0; j < 2; ++j) {
+      int r = air_vssa_home(f, *reads[j], homes, nh);
+      if (r < 0 || !state[r] || state[r] == (unsigned)r + 1) continue;
+      unsigned src = air_vssa_materialized(f, block, i, homes[state[r] - 1], a);
+      if (rewrite && src != UINT_MAX) {
+        if (f->v[src].op == AIR_NOP)
+          f->v[src] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+                                 .imm = (uint64_t)homes[state[r] - 1]};
+        *reads[j] = src;
+        stats->forwards++;
+      }
+    }
+    int d = air_vssa_home(f, v->a, homes, nh);
+    if (d >= 0) {
+      unsigned src;
+      if (air_vssa_copy(f, v, homes, nh, &src)) state[d] = (uint8_t)(src + 1);
+      else state[d] = 0;
+    }
+  }
+}
+
+static AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *a) {
+  AirVSsaStats stats = {0};
+  if (!f || !a || f->nb < 2 || f->nb > AIR_CFG_MAX_BLOCKS ||
+      f->nv > AIR_SSA_LIMIT || f->npins || f->nasms)
+    return stats;
+  int64_t homes[AIR_VSSA_HOMES];
+  unsigned nh = 0;
+  for (unsigned i = 0; i < f->nv; ++i) {
+    AirValue *v = &f->v[i];
+    if (v->op == AIR_V256_LANE_MEM) return stats; /* 16-byte home model */
+    if (!air_vssa_is_vector(v->op)) continue;
+    unsigned operands[3] = {v->a, v->b, v->c};
+    for (unsigned j = 0; j < 3; ++j) {
+      const AirValue *o = &f->v[operands[j]];
+      if (o->op != AIR_FRAME_ADDR) continue;
+      int64_t off = -(int64_t)(UINT64_C(0) - o->imm);
+      if (!off || (off & 15) || off > -16 || off < -(int64_t)f->frame_size) continue;
+      unsigned k;
+      for (k = 0; k < nh && homes[k] != off; ++k) {}
+      if (k == nh && nh < AIR_VSSA_HOMES) homes[nh++] = off;
+    }
+  }
+  if (!nh) return stats;
+  /* Every use of a home address must be a full-width vector memory operand. */
+  for (unsigned i = 0; i < f->nv; ++i) {
+    AirValue *v = &f->v[i];
+    int arity = air_arity(v->op);
+    unsigned operands[3] = {v->a, v->b, v->c};
+    for (int j = 0; j < arity; ++j) {
+      int h = air_vssa_home(f, operands[j], homes, nh);
+      if (h < 0) continue;
+      if (!air_vssa_is_vector(v->op)) return stats;
+    }
+  }
+  for (unsigned k = 0; k < f->nb; ++k)
+    if (air_exit_has_value(f->block[k].exit) &&
+        air_vssa_home(f, f->block[k].result, homes, nh) >= 0) return stats;
+  AirSsaEdges g;
+  if (!air_ssa_edges(f, &g)) return stats;
+  uint8_t in[AIR_CFG_MAX_BLOCKS][AIR_VSSA_HOMES] = {{0}};
+  uint8_t out[AIR_CFG_MAX_BLOCKS][AIR_VSSA_HOMES] = {{0}};
+  unsigned budget = (nh + 2) * f->nb + 8;
+  int changed = 1;
+  while (changed && budget--) {
+    changed = 0;
+    for (unsigned k = 0; k < f->nb; ++k) {
+      if (!(g.reachable & air_cfg_bit(k))) continue;
+      uint8_t next[AIR_VSSA_HOMES] = {0};
+      int first = 1;
+      for (uint64_t pred = k ? g.pred[k] : 0; pred;) {
+        unsigned q = air_cfg_take(&pred);
+        if (first) { memcpy(next, out[q], nh); first = 0; }
+        else for (unsigned h = 0; h < nh; ++h)
+          if (next[h] != out[q][h]) next[h] = 0;
+      }
+      uint8_t state[AIR_VSSA_HOMES];
+      memcpy(state, next, nh);
+      air_vssa_transfer(f, k, state, homes, nh, 0, a, &stats);
+      if (memcmp(next, in[k], nh)) {
+        memcpy(in[k], next, nh);
+        changed = 1;
+      }
+      if (memcmp(state, out[k], nh)) {
+        memcpy(out[k], state, nh);
+        changed = 1;
+      }
+    }
+  }
+  if (changed) return (AirVSsaStats){0}; /* did not converge; no rewrite */
+  stats.homes = nh;
+  for (unsigned k = 0; k < f->nb; ++k) {
+    uint8_t state[AIR_VSSA_HOMES];
+    memcpy(state, in[k], nh);
+    air_vssa_transfer(f, k, state, homes, nh, 1, a, &stats);
+  }
+  /* Phi materialization: a merge whose incoming vector sources differ cannot
+   * be forwarded. Pick a fresh memory home C, rewrite one read at the merge
+   * to C, and copy each incoming source into C on a split predecessor edge.
+   * Blocks are appended, so existing indices stay valid; this needs spare
+   * bcap/vcap and is skipped otherwise. */
+  unsigned pending_merge = UINT_MAX, pending_home = UINT_MAX;
+  int skip_live = 0;
+  uint64_t pending_preds = 0;
+  int64_t pending_phi_off = 0;
+  {
+    unsigned merge = UINT_MAX, phi_home = UINT_MAX;
+    for (unsigned k = 0; k < f->nb && merge == UINT_MAX; ++k) {
+      if (!(g.reachable & air_cfg_bit(k)) || !g.pred[k] ||
+          !(g.pred[k] & (g.pred[k] - 1))) continue;
+      for (unsigned h = 0; h < nh; ++h) {
+        if (in[k][h] != 0) continue; /* already uniform */
+        int all = 1;
+        for (uint64_t q = g.pred[k]; q;) {
+          unsigned p = air_cfg_take(&q);
+          if (!out[p][h]) { all = 0; break; }
+        }
+        if (all) { merge = k; phi_home = h; break; }
+      }
+    }
+    if (merge != UINT_MAX && f->bcap >= f->nb + (unsigned)__builtin_popcountll(g.pred[merge]) &&
+        f->vcap >= f->nv + 4u * (unsigned)__builtin_popcountll(g.pred[merge])) {
+      int valid = 1;
+      for (uint64_t q = g.pred[merge]; q;) {
+        unsigned p = air_cfg_take(&q);
+        const AirBlock *pb = &f->block[p];
+        if (!((pb->exit == AIR_JMP && pb->target == merge) ||
+              (pb->exit == AIR_JNZ && pb->target == merge))) valid = 0;
+      }
+      /* One read of the home at the merge, before any write to it. */
+      unsigned read = UINT_MAX;
+      for (unsigned i = f->block[merge].start; i < f->block[merge].end && valid; ++i) {
+        const AirValue *v = &f->v[i];
+        if (!air_vssa_is_vector(v->op)) continue;
+        int r;
+        if ((r = air_vssa_home(f, v->b, homes, nh)) == (int)phi_home ||
+            (r = air_vssa_home(f, v->c, homes, nh)) == (int)phi_home ||
+            ((v->aux & AIR_LANE_ACCUMULATE) &&
+             (r = air_vssa_home(f, v->a, homes, nh)) == (int)phi_home)) { read = i; break; }
+        if (air_vssa_home(f, v->a, homes, nh) == (int)phi_home) { valid = 0; break; }
+      }
+      unsigned nop = UINT_MAX;
+      if (valid && read != UINT_MAX)
+        for (unsigned i = f->block[merge].start; i < read; ++i)
+          if (f->v[i].op == AIR_NOP && !a->last[i]) { nop = i; break; }
+      int did_reg = 0;
+      if (valid && nop != UINT_MAX && f->varcap > f->nvars &&
+          f->v[read].op == AIR_V128_BIN_MEM && (unsigned)f->v[read].aux <= AIR_VEC_XOR) {
+        /* Keep the phi in an XMM-homed AirVar across the edge; the allocator
+         * spills it to its slot when no XMM is free or it crosses a call. */
+        unsigned slot = f->nvars;
+        f->vars[slot] = (AirVar){.type = AIR_V128};
+        f->nvars++;
+        f->v[nop] = (AirValue){.op = AIR_VGET, .type = AIR_F64, .imm = slot};
+        AirValue *rv = &f->v[read];
+        rv->op = AIR_V128_BIN_RR;
+        if (air_vssa_home(f, rv->b, homes, nh) == (int)phi_home) rv->b = nop;
+        if (air_vssa_home(f, rv->c, homes, nh) == (int)phi_home) rv->c = nop;
+        for (uint64_t q = g.pred[merge]; q;) {
+          unsigned pr = air_cfg_take(&q);
+          int64_t src = homes[out[pr][phi_home] - 1];
+          unsigned start = f->nv;
+          unsigned psrc = f->nv;
+          f->v[f->nv++] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+                                     .imm = (uint64_t)src};
+          unsigned pval = f->nv;
+          f->v[f->nv++] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128,
+                                     .a = psrc};
+          f->v[f->nv++] = (AirValue){.op = AIR_VSET, .type = AIR_V128,
+                                     .a = pval, .imm = slot};
+          unsigned blk = f->nb++;
+          f->block[blk] = (AirBlock){start, f->nv, 0, merge, AIR_JMP, 0};
+          if ((f->block[pr].exit == AIR_JMP || f->block[pr].exit == AIR_JNZ) &&
+              f->block[pr].target == merge)
+            f->block[pr].target = blk;
+          stats.split_blocks++;
+        }
+        stats.reg_phis++;
+        skip_live = 1;
+        did_reg = 1;
+      }
+      if (!did_reg && valid && nop != UINT_MAX) {
+        int64_t phi = -((int64_t)(f->frame_size + 15) & ~(int64_t)15) - 16;
+        f->frame_size = (int)-phi;
+        f->v[nop] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+                               .imm = (uint64_t)phi};
+        AirValue *rv = &f->v[read];
+        if (air_vssa_home(f, rv->b, homes, nh) == (int)phi_home) rv->b = nop;
+        if (air_vssa_home(f, rv->c, homes, nh) == (int)phi_home) rv->c = nop;
+        if ((rv->aux & AIR_LANE_ACCUMULATE) &&
+            air_vssa_home(f, rv->a, homes, nh) == (int)phi_home) rv->a = nop;
+        pending_merge = merge;
+        pending_home = phi_home;
+        pending_preds = g.pred[merge];
+        pending_phi_off = phi;
+        skip_live = 1;
+        stats.phi_copies++;
+      }
+    }
+  }
+
+  /* Backward liveness over vector homes: a copy is removed only when its
+   * destination is dead on that path, even if another path reads it. Skip it
+   * after phi materialization: the appended copies are not in AirAllocation
+   * and the surviving source definitions must not be removed. */
+  if (!skip_live) {
+  uint8_t live_in[AIR_CFG_MAX_BLOCKS] = {0};
+  int changed2 = 1;
+  unsigned budget2 = (nh + 2) * f->nb + 8;
+  while (changed2 && budget2--) {
+    changed2 = 0;
+    for (unsigned k = f->nb; k-- > 0;) {
+      if (!(g.reachable & air_cfg_bit(k))) continue;
+      uint8_t live = 0;
+      uint64_t succ = g.succ[k];
+      while (succ) live |= live_in[air_cfg_take(&succ)];
+      const AirBlock *b = &f->block[k];
+      for (unsigned i = b->end; i-- > b->start;) {
+        AirValue *v = &f->v[i];
+        if (!air_vssa_is_vector(v->op)) continue;
+        int d = air_vssa_home(f, v->a, homes, nh);
+        unsigned src;
+        int copy = air_vssa_copy(f, v, homes, nh, &src);
+        int removed = copy && !(live & (1u << d)) && a->last[i] == i + 1;
+        if (removed) { v->op = AIR_NOP; stats.copies_dead++; }
+        if (d >= 0) live &= (uint8_t)~(1u << d);
+        if (removed) continue;
+        int r;
+        if ((r = air_vssa_home(f, v->b, homes, nh)) >= 0) live |= (uint8_t)(1u << r);
+        if ((r = air_vssa_home(f, v->c, homes, nh)) >= 0) live |= (uint8_t)(1u << r);
+        if ((v->aux & AIR_LANE_ACCUMULATE) &&
+            (r = air_vssa_home(f, v->a, homes, nh)) >= 0) live |= (uint8_t)(1u << r);
+      }
+      if (live != live_in[k]) { live_in[k] = live; changed2 = 1; }
+    }
+  }
+  }
+  /* Append one split block per predecessor carrying the parallel copy into
+   * the phi home. Existing block indices are untouched. */
+  if (pending_merge != UINT_MAX) {
+    uint64_t preds = pending_preds;
+    while (preds) {
+      unsigned p = air_cfg_take(&preds);
+      int64_t src = homes[out[p][pending_home] - 1];
+      unsigned start = f->nv;
+      unsigned pdst = f->nv;
+      f->v[f->nv++] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+                                 .imm = (uint64_t)pending_phi_off};
+      unsigned psrc = f->nv;
+      f->v[f->nv++] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
+                                 .imm = (uint64_t)src};
+      f->v[f->nv++] = (AirValue){.op = AIR_V128_BIN_MEM, .type = AIR_U64,
+                                 .a = pdst, .b = psrc, .c = psrc, .aux = AIR_VEC_OR};
+      unsigned q = f->nb++;
+      f->block[q] = (AirBlock){start, f->nv, 0, pending_merge, AIR_JMP, 0};
+      /* Every predecessor edge was validated as an explicit jump target. */
+      if ((f->block[p].exit == AIR_JMP || f->block[p].exit == AIR_JNZ) &&
+          f->block[p].target == pending_merge)
+        f->block[p].target = q;
+      stats.split_blocks++;
+    }
+  }
+  return stats;
 }

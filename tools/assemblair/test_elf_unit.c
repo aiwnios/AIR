@@ -1,6 +1,6 @@
 #include "elf_emit.h"
-#include "../c23/ias/ias_elf.h"
-#include "../c23/ias/ias_elf_wire.h"
+#include "../../c23/ias/ias_elf.h"
+#include "../../c23/ias/ias_elf_wire.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -25,7 +25,11 @@
 
 static const unsigned char AIR_PGO_FILE_MAGIC[AIR_PGO_MAGIC_LEN] = {
     'A', 'I', 'P', 'G', 'O', '0', '0', '1'};
+/* The documented trailer magic is AIR_PGO_MAP_MAGIC ("AIRPGO02"). Early
+ * writers emitted "AIRPGO01"; keep reading that legacy spelling. */
 static const unsigned char AIR_PGO_MAP_FILE_MAGIC[AIR_PGO_MAP_MAGIC_LEN] = {
+    'A', 'I', 'R', 'P', 'G', 'O', '0', '2'};
+static const unsigned char AIR_PGO_MAP_FILE_MAGIC_LEGACY[AIR_PGO_MAP_MAGIC_LEN] = {
     'A', 'I', 'R', 'P', 'G', 'O', '0', '1'};
 
 /* ---- Locking & serialization helpers ---- */
@@ -520,7 +524,8 @@ static int pgo_write_atomic(const AirPgoProfile *st, const char *path) {
     }
   }
 
-  if (fflush(fp) != 0 || fclose(fp) != 0) {
+  int flush_failed = fflush(fp) != 0;
+  if (fclose(fp) != 0 || flush_failed) {
     remove(tmp);
     free(tmp);
     return 0;
@@ -636,15 +641,19 @@ int air_pgo_profile_merge_save(const AirPgoProfile *prof, const char *path) {
   air_pgo_profile_init(&merged);
 
   /* If destination exists and is non-empty, load it first for lossless merge. */
+  int have_existing = 0;
   FILE *probe = fopen(path, "rb");
   if (probe) {
     int first = fgetc(probe);
     fclose(probe);
-    if (first != EOF && !pgo_load_into_unlocked(&merged, path)) {
-      air_pgo_profile_free(&merged);
-      pgo_file_unlock(&flock_state);
-      pgo_unlock(&g_pgo_save_lock);
-      return 0;
+    if (first != EOF) {
+      have_existing = 1;
+      if (!pgo_load_into_unlocked(&merged, path)) {
+        air_pgo_profile_free(&merged);
+        pgo_file_unlock(&flock_state);
+        pgo_unlock(&g_pgo_save_lock);
+        return 0;
+      }
     }
   }
 
@@ -652,11 +661,18 @@ int air_pgo_profile_merge_save(const AirPgoProfile *prof, const char *path) {
   pgo_lock(&mprof->lock);
   int ok = 1;
   uint64_t prof_build_id = prof->build_id;
-  /* Never splice counts from two different instrumented builds into one
-   * profile: the header identity could only describe one of them. */
-  if (prof_build_id && merged.build_id && prof_build_id != merged.build_id)
-    ok = 0;
-  if (ok && prof_build_id) merged.build_id = prof_build_id;
+  /* An entry never carries its own identity, only the file header does.
+   * Merging counts of unknown provenance into an identified profile (or
+   * stamping an anonymous file with the incoming identity) would make the
+   * header describe data it was not trained on. Require equal identities
+   * once a destination profile exists; a fresh destination adopts the
+   * incoming identity. Callers that know better can relabel explicitly
+   * with air_pgo_profile_set_build_id() before merging. */
+  if (have_existing) {
+    if (merged.build_id != prof_build_id) ok = 0;
+  } else {
+    merged.build_id = prof_build_id;
+  }
   for (unsigned i = 0; ok && i < prof->count; i++) {
     const AirPgoEntry *e = &prof->entries[i];
     if (!pgo_add_unlocked(&merged, e->name, e->cfg_hash, e->counts,
@@ -688,19 +704,40 @@ uint64_t air_pgo_cfg_hash(const AirFunction *f) {
   h = fnv1a_bytes(tmp, 4, h);
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
+    /* Normalize each exit to (kind, target, fallthrough). The kind must be
+       distinct per exit opcode: RET, JMPI and SWITCH have no explicit target
+       but are different topology. */
     uint8_t norm_exit = 0;
     uint32_t target = 0;
     uint32_t fall = (k + 1u < f->nb) ? (uint32_t)(k + 1u) : UINT32_MAX;
-    if (b->exit == AIR_JMP) {
+    switch (b->exit) {
+    case AIR_JMP:
       norm_exit = 1u;
       target = b->target;
       fall = UINT32_MAX;
-    } else if (b->exit == AIR_JNZ) {
+      break;
+    case AIR_JNZ:
       norm_exit = 2u;
       target = b->target;
-    } else if (b->exit == AIR_RET || b->exit == AIR_JMPI ||
-               b->exit == AIR_SWITCH) {
+      break;
+    case AIR_NEXT:
+      norm_exit = 3u;
+      break;
+    case AIR_RET:
+      norm_exit = 4u;
       fall = UINT32_MAX;
+      break;
+    case AIR_JMPI:
+      norm_exit = 5u;
+      fall = UINT32_MAX;
+      break;
+    case AIR_SWITCH:
+      norm_exit = 6u;
+      fall = UINT32_MAX;
+      break;
+    default:
+      norm_exit = 7u;
+      break;
     }
     tmp[0] = norm_exit;
     tmp[1] = 0;
@@ -709,6 +746,20 @@ uint64_t air_pgo_cfg_hash(const AirFunction *f) {
     put_le32(tmp + 4, target);
     put_le32(tmp + 8, fall);
     h = fnv1a_bytes(tmp, sizeof tmp, h);
+    /* A switch's successors live in the switch tables, not in target/fall. */
+    if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+      const AirSwitch *sw = &f->switches[b->target];
+      put_le32(tmp, sw->default_block);
+      put_le32(tmp + 4, sw->count);
+      h = fnv1a_bytes(tmp, 8, h);
+      if (f->switch_cases && sw->start <= f->nswitch_cases &&
+          sw->count <= f->nswitch_cases - sw->start) {
+        for (unsigned j = 0; j < sw->count; j++) {
+          put_le32(tmp, f->switch_cases[sw->start + j].block);
+          h = fnv1a_bytes(tmp, 4, h);
+        }
+      }
+    }
   }
   return h;
 }
@@ -1383,7 +1434,8 @@ int air_pgo_map_deserialize(AirPgoMap *map, const void *image, size_t size) {
   if (!map || !image || size < AIR_PGO_MAP_FOOTER_SIZE) return 0;
   const unsigned char *base = (const unsigned char *)image;
   const unsigned char *f = base + (size - AIR_PGO_MAP_FOOTER_SIZE);
-  if (memcmp(f, AIR_PGO_MAP_FILE_MAGIC, AIR_PGO_MAP_MAGIC_LEN) != 0)
+  if (memcmp(f, AIR_PGO_MAP_FILE_MAGIC, AIR_PGO_MAP_MAGIC_LEN) != 0 &&
+      memcmp(f, AIR_PGO_MAP_FILE_MAGIC_LEGACY, AIR_PGO_MAP_MAGIC_LEN) != 0)
     return 0;
 
   uint32_t nfuncs = get_le32(f + 8);
@@ -1524,16 +1576,34 @@ int air_pgo_session_set_use_path(AirPgoSession *sess, const char *path) {
   sess->use_path = copy;
   __atomic_store_n(&sess->use_loaded, 0, __ATOMIC_RELEASE);
   sess->use_has_data = 0;
-  air_pgo_profile_free(&sess->use_prof);
-  air_pgo_profile_init(&sess->use_prof);
+  /* Detach the lazy profile under its own lock: attach() walks entries/ht
+   * while holding it, so freeing them with only use_lock held is a UAF. */
+  pgo_lock(&sess->use_prof.lock);
+  AirPgoEntry *old_entries = sess->use_prof.entries;
+  unsigned old_count = sess->use_prof.count;
+  unsigned *old_ht = sess->use_prof.ht;
+  sess->use_prof.entries = NULL;
+  sess->use_prof.count = 0;
+  sess->use_prof.cap = 0;
+  sess->use_prof.total_execs = 0;
+  sess->use_prof.build_id = 0;
+  sess->use_prof.ht = NULL;
+  sess->use_prof.ht_cap = 0;
+  pgo_unlock(&sess->use_prof.lock);
   pgo_unlock(&sess->use_lock);
+  pgo_entries_free(old_entries, old_count);
+  free(old_ht);
   return 1;
 }
 
 AirPgoProfile *air_pgo_session_use_profile(AirPgoSession *sess) {
   if (!sess) return NULL;
-  if (__atomic_load_n(&sess->use_loaded, __ATOMIC_ACQUIRE))
-    return sess->use_has_data ? &sess->use_prof : NULL;
+  if (__atomic_load_n(&sess->use_loaded, __ATOMIC_ACQUIRE)) {
+    pgo_lock(&sess->use_lock);
+    int has_data = sess->use_has_data;
+    pgo_unlock(&sess->use_lock);
+    return has_data ? &sess->use_prof : NULL;
+  }
 
   pgo_lock(&sess->use_lock);
   if (!sess->use_loaded) {
@@ -1590,18 +1660,25 @@ void air_pgo_session_use_stats(const AirPgoSession *sess, AirPgoUseStats *out) {
   out->hot = __atomic_load_n(&sess->stat_hot, __ATOMIC_RELAXED);
   out->cold = __atomic_load_n(&sess->stat_cold, __ATOMIC_RELAXED);
   out->missed = __atomic_load_n(&sess->stat_missed, __ATOMIC_RELAXED);
-  if (__atomic_load_n(&sess->use_loaded, __ATOMIC_ACQUIRE) && sess->use_has_data) {
-    AirPgoProfile *mprof = (AirPgoProfile *)(uintptr_t)&sess->use_prof;
-    pgo_lock(&mprof->lock);
-    out->total_execs = mprof->total_execs;
-    pgo_unlock(&mprof->lock);
+  if (__atomic_load_n(&sess->use_loaded, __ATOMIC_ACQUIRE)) {
+    AirPgoSession *msess = (AirPgoSession *)(uintptr_t)sess;
+    pgo_lock(&msess->use_lock);
+    int has_data = msess->use_has_data;
+    pgo_unlock(&msess->use_lock);
+    if (has_data) {
+      AirPgoProfile *mprof = (AirPgoProfile *)(uintptr_t)&sess->use_prof;
+      pgo_lock(&mprof->lock);
+      out->total_execs = mprof->total_execs;
+      pgo_unlock(&mprof->lock);
+    }
   }
 }
 
 int air_pgo_session_flush(AirPgoSession *sess, const char *gen_path,
                           AirPgoFlushStats *stats_out) {
   if (stats_out) memset(stats_out, 0, sizeof *stats_out);
-  if (!sess || !gen_path || !*gen_path || !sess->counters) return 0;
+  if (!sess || !gen_path || !*gen_path || !sess->counters ||
+      ((uintptr_t)sess->counters & 7u)) return 0;
 
   pgo_lock(&sess->map.lock);
   if (!sess->map.count || sess->map.pending_count) {
@@ -1620,30 +1697,60 @@ int air_pgo_session_flush(AirPgoSession *sess, const char *gen_path,
   uint32_t executed_fns = 0;
   uint32_t total_fns = sess->map.count;
   uint64_t run_execs = 0;
-  int oob = 0;
+  int snapshot_ok = 1;
+  uint64_t small_snapshot[64];
+  uint64_t *large_snapshot = NULL;
+  size_t large_cap = 0;
 
   for (uint32_t i = 0; i < total_fns; i++) {
     const AirPgoMapFn *mf = &sess->map.fns[i];
-    if (mf->base_idx > sess->counter_cap ||
+    if (!mf->nb || mf->nb > AIR_MAX_BLOCKS ||
+        mf->base_idx > sess->counter_cap ||
         mf->nb > sess->counter_cap - mf->base_idx) {
-      oob = 1;
+      snapshot_ok = 0;
       break;
     }
+
+    uint64_t *snapshot = small_snapshot;
+    if (mf->nb > sizeof small_snapshot / sizeof small_snapshot[0]) {
+      if (mf->nb > large_cap) {
+        uint64_t *grown = (uint64_t *)realloc(
+            large_snapshot, (size_t)mf->nb * sizeof *grown);
+        if (!grown) {
+          snapshot_ok = 0;
+          break;
+        }
+        large_snapshot = grown;
+        large_cap = mf->nb;
+      }
+      snapshot = large_snapshot;
+    }
+
+    /* The map lock does not stop generated atomic writers. Sample each
+     * counter once and use that same value for both the totals and the
+     * profile copy. This is not a stop-the-world snapshot. */
     uint64_t fn_sum = 0;
-    for (uint32_t k = 0; k < mf->nb; k++)
-      fn_sum = sat_add_u64(fn_sum, sess->counters[mf->base_idx + k]);
+    for (uint32_t k = 0; k < mf->nb; k++) {
+      snapshot[k] = __atomic_load_n(&sess->counters[mf->base_idx + k],
+                                    __ATOMIC_RELAXED);
+      fn_sum = sat_add_u64(fn_sum, snapshot[k]);
+    }
     if (fn_sum > 0) executed_fns++;
     run_execs = sat_add_u64(run_execs, fn_sum);
 
     if (!air_pgo_profile_add_ex(&run_prof, mf->name, mf->cfg_hash,
-                                &sess->counters[mf->base_idx], mf->nb, NULL)) {
-      oob = 1;
+                                snapshot, mf->nb, NULL)) {
+      snapshot_ok = 0;
       break;
     }
   }
+  free(large_snapshot);
   pgo_unlock(&sess->map.lock);
 
-  int ok = !oob && air_pgo_profile_merge_save(&run_prof, gen_path);
+  int ok = snapshot_ok && air_pgo_profile_merge_save(&run_prof, gen_path);
+  /* The claim above is one-shot only for a successful save: merge_save is an
+   * atomic rename, so on failure nothing was persisted and a retry is safe. */
+  if (!ok) __atomic_store_n(&sess->flushed, 0u, __ATOMIC_RELEASE);
   if (stats_out) {
     stats_out->executed_fns = executed_fns;
     stats_out->total_fns = total_fns;

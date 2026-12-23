@@ -66,3 +66,46 @@ for compiler in "$cc" "$ref"; do
         done
     done
 done
+
+# A GNU inline-only wrapper can call a real external function with addresses
+# of record/union members, including an array-to-pointer conversion. Only an
+# explicit use of the wrapper's address needs its external GNU definition.
+cat >"$tmp/forward-driver.c" <<'C'
+static unsigned picks;
+unsigned char *pick_bytes(unsigned char *p,unsigned char *q,unsigned which){
+    ++picks;
+    return which?q:p;
+}
+int check_forward_bytes(void);
+#ifdef ADDRESS_TAKEN
+struct record;
+typedef unsigned char *forward_fn(struct record *,unsigned);
+forward_fn *forward_pointer(void);
+unsigned char *forward_bytes(struct record *p,unsigned which){
+    (void)p;(void)which;return 0;
+}
+#endif
+int main(void){
+#ifdef ADDRESS_TAKEN
+    if(forward_pointer()!=forward_bytes||forward_pointer()(0,0))return 3;
+#endif
+    int fail=check_forward_bytes();
+    return fail?fail:(picks!=2);
+}
+C
+for compiler in "$cc" "$ref"; do
+    for opt in -O0 -O2; do
+        for flag in '' -DADDRESS_TAKEN; do
+            "$compiler" -std=gnu11 "$opt" -fPIC $flag -c "$base/forward.c" -o "$tmp/forward.o"
+            if nm --defined-only "$tmp/forward.o" | grep -qw forward_bytes; then exit 1;fi
+            nm -u "$tmp/forward.o" | grep -q ' w pick_bytes$'
+            if test -n "$flag"; then
+                nm -u "$tmp/forward.o" | grep -qw forward_bytes
+            elif nm -u "$tmp/forward.o" | grep -qw forward_bytes; then
+                exit 1
+            fi
+            "$ref" $flag "$tmp/forward-driver.c" "$tmp/forward.o" -o "$tmp/forward"
+            "$tmp/forward"
+        done
+    done
+done

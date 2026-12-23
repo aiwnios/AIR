@@ -46,6 +46,7 @@ typedef struct {
   int64_t data_align;
   unsigned return_reg;
   uint8_t fde_encoding;
+  uint8_t has_z; /* CIE augmentation starts with 'z': FDEs carry aug data */
   const uint8_t *insns;
   const uint8_t *insns_end;
 } Cie;
@@ -461,6 +462,7 @@ static int parse_cie(const AirdbCfi *cfi, const uint8_t *record, const uint8_t *
   cie->return_reg = (unsigned)ret;
   cie->fde_encoding = 0;
   int has_z = aug[0] == 'z';
+  cie->has_z = (uint8_t)has_z;
   if (has_z) {
     uint64_t aug_len = 0;
     if (!read_uleb(&p, record_end, &aug_len) || (uint64_t)(record_end - p) < aug_len) return 0;
@@ -529,8 +531,9 @@ static int find_fde(const AirdbCfi *cfi, uint64_t pc, Cie *cie_out,
     uint64_t initial = 0, range = 0;
     if (!read_encoded(cfi, &q, record_end, cie.fde_encoding, &initial)) { p = record_end; continue; }
     if (!read_encoded(cfi, &q, record_end, (uint8_t)(cie.fde_encoding & 0x0fu), &range)) { p = record_end; continue; }
-    if (cie.fde_encoding && q < record_end) {
-      /* 'z' augmentation data (LSDA etc.) */
+    if (cie.has_z && q < record_end) {
+      /* 'z' augmentation data (LSDA etc.); present even without an 'R'
+       * pointer encoding. */
       uint64_t aug_len = 0;
       if (!read_uleb(&q, record_end, &aug_len) || (uint64_t)(record_end - q) < aug_len) { p = record_end; continue; }
       q += aug_len;

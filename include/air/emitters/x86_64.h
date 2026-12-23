@@ -827,6 +827,96 @@ static inline void x64_movdqu_ldst(X64Stream *s, unsigned xmm, unsigned base,
   x64_mem_disp(s, xmm, base, disp);
 }
 
+/* Three-byte VEX.256 prefix for the 0F opcode map (W=0). The three-byte form
+ * handles extended registers for both ModRM fields. dst is ModRM.reg, src1
+ * the vvvv operand (pass 0 when unused) and rm the ModRM.rm register or
+ * memory base. pp: 0 none, 1 66, 2 F3, 3 F2. */
+static inline void x64_vex256_map(X64Stream *s, unsigned dst, unsigned src1,
+                                  unsigned rm, unsigned pp, unsigned map) {
+  unsigned r = (dst >> 3) & 1u, b = (rm >> 3) & 1u;
+  x64_put(s, 0xc4, 1);
+  x64_put(s, (uint8_t)(((r ^ 1u) << 7) | (1u << 6) | ((b ^ 1u) << 5) |
+                      (map & 0x1fu)), 1);
+  x64_put(s, (uint8_t)(((~src1 & 0xfu) << 3) | (1u << 2) | (pp & 3u)), 1);
+}
+
+static inline void x64_vex256(X64Stream *s, unsigned dst, unsigned src1,
+                              unsigned rm, unsigned pp) {
+  x64_vex256_map(s, dst, src1, rm, pp, 1);
+}
+
+/* Three-byte SSE opcode in the 0F 38 map: dst = dst OP src. */
+static inline void x64_pd_op38(X64Stream *s, unsigned opcode, unsigned dst,
+                               unsigned src) {
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, dst, 0, src);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, 0x38, 1);
+  x64_put(s, (uint8_t)opcode, 1);
+  x64_put(s, (uint8_t)(0xc0u | ((dst & 7u) << 3) | (src & 7u)), 1);
+}
+
+static inline void x64_ymm_load(X64Stream *s, unsigned ymm, unsigned base,
+                               int32_t disp) {
+  x64_vex256(s, ymm, 0, base, 2); /* vmovdqu ymm, [base+disp] */
+  x64_put(s, 0x6f, 1);
+  x64_mem_disp(s, ymm, base, disp);
+}
+
+static inline void x64_ymm_store(X64Stream *s, unsigned ymm, unsigned base,
+                                int32_t disp) {
+  x64_vex256(s, ymm, 0, base, 2); /* vmovdqu [base+disp], ymm */
+  x64_put(s, 0x7f, 1);
+  x64_mem_disp(s, ymm, base, disp);
+}
+
+/* Three-operand VEX.256 register operation: dst = src1 OP src2. */
+static inline void x64_ymm_op(X64Stream *s, unsigned dst, unsigned src1,
+                             unsigned src2, unsigned pp, unsigned opcode) {
+  x64_vex256(s, dst, src1, src2, pp);
+  x64_put(s, (uint8_t)opcode, 1);
+  x64_put(s, (uint8_t)(0xc0u | ((dst & 7u) << 3) | (src2 & 7u)), 1);
+}
+
+/* Memory form: dst = src1 OP [base]. */
+static inline void x64_ymm_op_mem(X64Stream *s, unsigned dst, unsigned src1,
+                                unsigned base, unsigned pp, unsigned opcode) {
+  x64_vex256(s, dst, src1, base, pp);
+  x64_put(s, (uint8_t)opcode, 1);
+  x64_mem_disp(s, dst, base, 0);
+}
+
+/* PSRA(D) with an immediate; the group opcode lives in ModRM.reg. */
+static inline void x64_psrad_imm(X64Stream *s, unsigned xmm, unsigned imm) {
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, 0, 0, xmm);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, 0x72, 1);
+  x64_put(s, (uint8_t)(0xc0u | (4u << 3) | (xmm & 7u)), 1);
+  x64_put(s, (uint8_t)imm, 1);
+}
+
+/* Legacy SSE op with an 8-bit immediate: dst = src OP imm. */
+static inline void x64_pd_op_imm(X64Stream *s, unsigned opcode, unsigned dst,
+                                unsigned src, unsigned imm) {
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, dst, 0, src);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, (uint8_t)opcode, 1);
+  x64_put(s, (uint8_t)(0xc0u | ((dst & 7u) << 3) | (src & 7u)), 1);
+  x64_put(s, (uint8_t)imm, 1);
+}
+
+/* Legacy SSE memory form: xmm = xmm OP [base]. */
+static inline void x64_pd_op_mem(X64Stream *s, unsigned opcode, unsigned xmm,
+                               unsigned base, int32_t disp) {
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, xmm, 0, base);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, (uint8_t)opcode, 1);
+  x64_mem_disp(s, xmm, base, disp);
+}
+
 static inline void x64_copy_run(X64Stream *s, unsigned dst, unsigned src,
                                 unsigned tmp, unsigned xmm, size_t size, int backward,int use_sse) {
   int32_t off = backward ? (int32_t)size : 0;
@@ -908,6 +998,28 @@ static inline void x64_vex_ymm(X64Stream *s, unsigned map, unsigned pp,
   x64_put(s,0xc4,1);
   x64_put(s, (reg < 8 ? 0x80 : 0) | 0x40 | (rm < 8 ? 0x20 : 0) | map,1);
   x64_put(s, ((~src1 & 15u) << 3) | 4u | pp,1);
+}
+/* VFMADD213SS/SD xmmDst, xmmMul, xmmAdd/m32/m64. A negative add
+ * register selects the rbp-based scalar stack home. */
+static inline void x64_fmadd213(X64Stream *s, unsigned dst, unsigned mul,
+                               int add, int32_t disp, int is_f32) {
+  unsigned rm = add < 0 ? 5u : (unsigned)add;
+  x64_put(s, 0xc4, 1);
+  x64_put(s, (dst < 8 ? 0x80 : 0) | 0x40 | (rm < 8 ? 0x20 : 0) | 2, 1);
+  x64_put(s, (is_f32 ? 0 : 0x80) | ((~mul & 15u) << 3) | 1, 1);
+  x64_put(s, 0xa9, 1);
+  if (add < 0) x64_mem_disp(s, dst, rm, disp);
+  else x64_put(s, x64_modrm(dst, rm), 1);
+}
+/* VFMADD231PS/PD xmmAddDst, xmmMul, m128. L=0 selects 128 bits.
+ * The memory operand is independent of the legacy aligned move rules. */
+static inline void x64_fmadd231_mem128(X64Stream *s, unsigned dst, unsigned mul,
+                                      unsigned base, int is_f32) {
+  x64_put(s,0xc4,1);
+  x64_put(s,(dst<8?0x80:0)|0x40|(base<8?0x20:0)|2,1);
+  x64_put(s,(is_f32?0:0x80)|((~mul&15u)<<3)|1,1);
+  x64_put(s,0xb8,1);
+  x64_mem_disp(s,dst,base,0);
 }
 static inline void x64_memcmp_avx2(X64Stream *s, unsigned out, unsigned lhs,
                                    unsigned rhs, unsigned acc, unsigned tmp, unsigned size) {

@@ -49,7 +49,7 @@ def executable(name):
 def native_resources(cc, override):
     """Match the build-tree AIR driver's private headers, or an explicit install path."""
     root = (override or cc.parent / "air-c23-include").resolve()
-    reference = Path(__file__).resolve().parents[2] / "tools/c23/frontend/include"
+    reference = Path(__file__).resolve().parents[2] / "c23/frontend/include"
     expected = sorted(p.relative_to(reference) for p in reference.rglob("*.h"))
     if not expected:
         raise RuntimeError(f"cannot identify AIR private header inventory in {reference}")

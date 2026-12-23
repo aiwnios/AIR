@@ -119,10 +119,15 @@ static LoopFn map_code(AirMachineCode code) {
 static void known_trip(void) {
   LoopFixture x;
   build_loop(&x, 5);
+  AirCirHazardCertificate original_certs[5] = {0};
+  x.f.cir_hazard_certs = original_certs;
+  x.f.ncir_hazard_certs = 5;
   AirFunction out;
   AirUnrollStats stats;
   assert(air_unroll_loop(&x.f, &out, NULL, &stats));
   assert(stats.loops == 1);
+  assert(x.f.cir_hazard_certs == original_certs && x.f.ncir_hazard_certs == 5);
+  assert(!out.cir_hazard_certs && !out.ncir_hazard_certs);
   assert(stats.values_added > 0 && stats.blocks_added > 0);
   assert(out.nb > x.f.nb && out.nv > x.f.nv);
   assert(air_valid(&out));
@@ -186,6 +191,14 @@ static void caps_and_guards(void) {
   /* A one-trip loop has nothing worth duplicating. */
   build_loop(&x, 1);
   assert(!air_unroll_loop(&x.f, &out, NULL, NULL));
+  /* The larger Tier-3 unroll caps were measured as neutral on SQLite with a
+   * compile-time cost, so they are parked at the Tier-1/2 values. Raising them
+   * requires new benchmark evidence. */
+  AirUnrollCaps heavy = air_unroll_caps_aggressive();
+  AirUnrollCaps def = air_unroll_caps_default();
+  assert(heavy.max_trip == def.max_trip);
+  assert(heavy.max_growth_values == def.max_growth_values);
+  assert(heavy.max_growth_blocks == def.max_growth_blocks);
 }
 
 /* Memory-backed induction variable, the shape the C23 frontend emits:
@@ -248,6 +261,7 @@ static void memory_trip(void) {
   compile(&out, &unrolled);
   AirFunction heavy_f = f;
   heavy_f.enable_unroll = 1;
+  heavy_f.heavy_opt = 1;
   compile(&heavy_f, &heavy);
   /* Default AOT policy is off; the explicit heavy flag selects the pass. */
   assert(heavy.size != base.size || memcmp(heavy.bytes, base.bytes, base.size));

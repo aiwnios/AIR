@@ -14,7 +14,8 @@ int air_codegen_s390x(AirFunction *f, AirAllocation *a, AirMachineCode *out,
     for (unsigned i = 0; i < off.nblob_refs; i++) {
       const AirS390xBlobRef *r = &off.blob_refs[i];
       relocs->items[relocs->count++] = (AirReloc){
-        AIR_RELOC_S390X_REL, r->site, (unsigned)r->data_idx, r->extra, 6
+        r->plt ? AIR_RELOC_S390X_PLT : AIR_RELOC_S390X_REL,
+        r->site, (unsigned)r->data_idx, r->extra, 6
       };
     }
   }
@@ -36,7 +37,7 @@ int air_codegen_s390x(AirFunction *f, AirAllocation *a, AirMachineCode *out,
 int air_compile_s390x(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
                       AirCompileError *error) {
   AirAllocation a = {0};
-  AirSchedMode sched_mode = f->is_aot ? AIR_SCHED_MODE_EGRAPH : AIR_SCHED_MODE_FAST;
+  AirSchedMode sched_mode = air_native_sched_mode(f, AIR_TARGET_S390X);
   (void)air_rewrite_loop_idioms(f);
   int ok = air_optimize(f, &a) &&
            air_schedule(f, &a, AIR_TARGET_S390X, sched_mode, NULL);

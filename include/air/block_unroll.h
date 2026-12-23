@@ -34,6 +34,14 @@ static inline AirUnrollCaps air_unroll_caps_default(void) {
                          .max_growth_blocks = 64};
 }
 
+/* Aggressive bucket used by Tier 3 / AOT heavy mode.
+ * Measured on SQLite: trip 16 / +1024 values produced an identical object and
+ * a ~33% compile-time increase, so the larger factor is parked until a
+ * benchmark shows a win. The bucket still selects the other Tier-3 passes. */
+static inline AirUnrollCaps air_unroll_caps_aggressive(void) {
+  return air_unroll_caps_default();
+}
+
 typedef struct {
   unsigned header, preheader, exit, latch, body;
   unsigned nmembers;
@@ -560,6 +568,10 @@ static inline int air_unroll_loop(const AirFunction *f, AirFunction *w,
   /* The copied arrays describe the old block numbering. */
   w->block_counts = NULL;
   w->branch_prob = NULL;
+  /* CIR certificates identify operations and CFG edges before duplication.
+   * Rebuild them or conservatively use the scheduler without certificates. */
+  w->cir_hazard_certs = NULL;
+  w->ncir_hazard_certs = 0;
   /* Iteration 0 is the original loop; send its latch to the first copy. */
   w->block[p.latch].target = air_unroll_clone_index(&p, p.header, 1);
 

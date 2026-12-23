@@ -53,15 +53,15 @@ jobs:
           mkdir -p aircc-ci-receipts
           ctest --test-dir build-aircc -R '^air_c23_' -E '^air_c23_(llvm_multilink|ias_llvm_bypass)$' --parallel 2 \
             --output-on-failure --no-tests=error --output-junit aircc-ctest.xml
-          python3 compiler/tests/c23/test_abi_diff_stress.py --cc "$PWD/build-aircc/compiler/aircc" \
+          python3 tests/c23/test_abi_diff_stress.py --cc "$PWD/build-aircc/aircc" \
             | tee aircc-ci-receipts/abi.log
       - name: Strict native self-host
         run: |
-          python3 compiler/tests/c23/realbuild/self_host_gate.py \
+          python3 tests/c23/realbuild/self_host_gate.py \
             --repo "$PWD" --rev HEAD --out "$PWD/aircc-ci-receipts/bootstrap" -j2
       - name: Build and verify pinned upstream projects
         run: |
-          python3 compiler/tests/c23/realbuild/project_smoke.py \
+          python3 tests/c23/realbuild/project_smoke.py \
             --cc "$PWD/aircc-ci-receipts/bootstrap/stage3/aircc" \
             --bootstrap-proof "$PWD/aircc-ci-receipts/bootstrap/report.json" \
             --cache "$RUNNER_TEMP/aircc-project-sources" \

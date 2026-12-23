@@ -12,6 +12,7 @@
 #  include "bootstrap/rewrite_target.h"
 #endif
 #include <assert.h>
+#include "abi_profile.h"
 #include <limits.h>
 #include <stdbool.h>
 
@@ -245,6 +246,138 @@ static inline int x64_clobber_blocks_reg(const X64ClobberRecord *rec,
   return ((rec->gpr_call | rec->gpr_fixed) & (1u << reg)) != 0;
 }
 
+/* Per-compilation ABI view consumed by x64 lowering. An empty profile stack
+ * keeps the compile-time native descriptor byte-for-byte; an explicit
+ * AirAbiProfile replaces the argument/result register files, saved sets,
+ * stack alignment and shadow space. Fields the x64 emitter still treats as
+ * compile-time (scratch XMM choice, Win64 stack probing, red-zone use) are
+ * deliberately absent. */
+typedef struct {
+  unsigned char explicit_profile; /* 1 when a client AirAbiProfile is active */
+  unsigned n_int_args;
+  int int_args[8];
+  unsigned n_fp_args;
+  unsigned n_callee_gprs;
+  int callee_gprs[10];
+  unsigned n_callee_xmms;
+  int callee_xmms[10];
+  unsigned n_ret_gprs;
+  int ret_gprs[2];
+  unsigned n_ret_xmms;
+  int ret_xmms[2];
+  unsigned stack_align;
+  unsigned shadow_space;
+  unsigned red_zone; /* descriptive: the emitter never allocates in it */
+} X64AbiView;
+
+static void x64_abi_view_native(X64AbiView *v) {
+  memset(v, 0, sizeof *v);
+  for (unsigned i = 0; i < (unsigned)x64_abi.n_arg_gprs; i++)
+    v->int_args[v->n_int_args++] = x64_abi.arg_gprs[i];
+  for (unsigned i = 0; i < (unsigned)x64_abi.n_saved_gprs; i++)
+    v->callee_gprs[v->n_callee_gprs++] = x64_abi.saved_gprs[i];
+  v->n_ret_gprs = 1;
+  v->ret_gprs[0] = 0;
+  v->n_ret_xmms = 1;
+  v->ret_xmms[0] = 0;
+  v->stack_align = 16;
+#if AIR_X64_WIN64
+  v->n_fp_args = (unsigned)x64_abi.n_arg_xmms;
+  for (unsigned i = 0; i < (unsigned)x64_abi.n_saved_xmms; i++)
+    v->callee_xmms[v->n_callee_xmms++] = x64_abi.saved_xmms[i];
+  v->shadow_space = 32;
+#else
+  v->n_fp_args = (unsigned)x64_abi.n_arg_xmms;
+  v->ret_gprs[v->n_ret_gprs++] = 2; /* rdx */
+  v->ret_xmms[v->n_ret_xmms++] = 1;
+  v->red_zone = 128;
+#endif
+}
+
+/* Map a client profile onto the view. Only x86-64 profiles apply here;
+ * anything else keeps the native descriptor. List capacities are the
+ * emitter's fixed buffers. */
+static int x64_abi_view_from_profile(const AirAbiProfile *p, X64AbiView *v) {
+  if (!p || p->arch != AIR_ARCH_X86_64) return 0;
+  if (p->n_int_arg_regs > 8 || p->n_fp_arg_regs > 8 ||
+      p->n_int_ret_regs > 2 || p->n_fp_ret_regs > 2)
+    return 0;
+  memset(v, 0, sizeof *v);
+  v->explicit_profile = 1;
+  v->n_int_args = p->n_int_arg_regs;
+  for (unsigned i = 0; i < p->n_int_arg_regs; i++)
+    v->int_args[i] = p->int_arg_regs[i];
+  v->n_fp_args = p->n_fp_arg_regs;
+  for (uint64_t m = p->callee_saved_gpr_mask; m; m &= m - 1) {
+    if (v->n_callee_gprs == 10) break;
+    v->callee_gprs[v->n_callee_gprs++] = (int)__builtin_ctzll(m);
+  }
+  for (uint64_t m = p->callee_saved_fp_mask; m; m &= m - 1) {
+    if (v->n_callee_xmms == 10) break;
+    v->callee_xmms[v->n_callee_xmms++] = (int)__builtin_ctzll(m);
+  }
+  v->n_ret_gprs = p->n_int_ret_regs;
+  for (unsigned i = 0; i < p->n_int_ret_regs; i++)
+    v->ret_gprs[i] = p->int_ret_regs[i];
+  v->n_ret_xmms = p->n_fp_ret_regs;
+  for (unsigned i = 0; i < p->n_fp_ret_regs; i++)
+    v->ret_xmms[i] = p->fp_ret_regs[i];
+  v->stack_align = p->stack_align < 8 ? 8 : p->stack_align;
+  v->shadow_space = p->shadow_space_bytes;
+  v->red_zone = p->red_zone_size;
+  return 1;
+}
+
+static int x64_abi_view_same(const X64AbiView *a, const X64AbiView *b) {
+  if (a->n_int_args != b->n_int_args || a->n_fp_args != b->n_fp_args ||
+      a->n_callee_gprs != b->n_callee_gprs ||
+      a->n_callee_xmms != b->n_callee_xmms ||
+      a->n_ret_gprs != b->n_ret_gprs || a->n_ret_xmms != b->n_ret_xmms ||
+      a->stack_align != b->stack_align || a->shadow_space != b->shadow_space ||
+      a->red_zone != b->red_zone)
+    return 0;
+  for (unsigned i = 0; i < a->n_int_args; i++)
+    if (a->int_args[i] != b->int_args[i]) return 0;
+  for (unsigned i = 0; i < a->n_callee_gprs; i++)
+    if (a->callee_gprs[i] != b->callee_gprs[i]) return 0;
+  for (unsigned i = 0; i < a->n_callee_xmms; i++)
+    if (a->callee_xmms[i] != b->callee_xmms[i]) return 0;
+  for (unsigned i = 0; i < a->n_ret_gprs; i++)
+    if (a->ret_gprs[i] != b->ret_gprs[i]) return 0;
+  for (unsigned i = 0; i < a->n_ret_xmms; i++)
+    if (a->ret_xmms[i] != b->ret_xmms[i]) return 0;
+  return 1;
+}
+
+static void x64_abi_view_init(const AirFunction *f, X64AbiView *v) {
+  /* Precedence: explicit per-function attachment, the embedder's per-function
+   * resolver, the thread-local scope, then the target's native descriptor.
+   * A profile that resolves to the native view is treated as native so the
+   * default code path (including its scratch heuristics) is untouched. */
+  int mapped = 0;
+  if (f && f->abi_profile && x64_abi_view_from_profile(f->abi_profile, v)) {
+    mapped = 1;
+  } else if (f) {
+    AirAbiProfile resolved;
+    if (air_abi_resolve_function(f, &resolved) &&
+        x64_abi_view_from_profile(&resolved, v))
+      mapped = 1;
+  }
+  if (!mapped && air_abi_profile_depth()) {
+    const AirAbiProfile *ambient = air_abi_current_profile();
+    /* The C driver leaves the translation unit's -mabi preset on the stack.
+     * On the SysV backend an MS function body is emitted by the frontend, so
+     * the ambient MS preset must not re-shape AIR's incoming SysV placement. */
+    if (!(ambient->preset == AIR_ABI_MS && !AIR_X64_WIN64) &&
+        x64_abi_view_from_profile(ambient, v))
+      mapped = 1;
+  }
+  if (!mapped) { x64_abi_view_native(v); return; }
+  X64AbiView native;
+  x64_abi_view_native(&native);
+  if (x64_abi_view_same(v, &native)) *v = native;
+}
+
 /*@ assigns \nothing;
     ensures \result <= 0xf;
 */
@@ -267,9 +400,11 @@ static inline unsigned x64_cc_from_air(AirCc cc) {
 #include "x64_frame_promotion.h"
 
 typedef struct {
+  X64AbiView abi; /* Active ABI: native default or a client profile. */
   uint64_t registered_frame_slots;
   uint8_t frame_regs[X64_FRAME_WORDS];
   uint16_t pinned_mask;
+  uint16_t temp_saved_mask; /* fallback temps in the callee-saved set */
   int opaque_asm; /* non-label raw assembly still vetoes parallel call setup */
   unsigned tmp0, tmp1, tmp2; /* 3 non-pinned scratch GPRs */
   int saved_gpr_list[AIR_X64_MAX_SAVED_GPRS+4]; /* classic saves four more than native SysV */
@@ -281,6 +416,7 @@ typedef struct {
   int saved_xmm_base_disp; /* negative disp from rbp for saved_xmm_list[0] (16B each) */
   int pin_base_disp;   /* negative disp from rbp for pin[0] */
   int var_base_disp;   /* negative disp from rbp for var_slot[0] */
+  int fma_lit_disp;  /* private third-operand home for an unallocated literal */
   int spill_base_disp; /* negative disp from rbp for spill[0] */
   int call_tmp_disp;   /* negative disp from rbp for indirect-call fallback when all volatile regs are pinned/busy */
   int va_base_disp;   /* register-save area, zero when inactive */
@@ -289,6 +425,7 @@ typedef struct {
   int frame_base_disp; /* negative disp from rbp for HolyC frame_base */
   int out_arg_bytes;   /* outgoing stack arg + Win64 shadow space at [rsp] */
   int frame_sub;       /* total sub rsp, frame_sub after callee-saved pushes */
+  unsigned graph_splits; /* opt-in call-boundary spill/reload segments */
   int leaf_noframe;    /* 1 if no prologue/epilogue frame needed */
   /* Incoming parameter locations */
   int *arg_is_reg;
@@ -296,6 +433,11 @@ typedef struct {
   unsigned scalar_home_mask; /* entry snapshots: GPR r, or XMM 16+r */
   int scalar_home_base;
   int xmm_arg_home[8]; /* full-width SysV XMM argument homes, zero if unused */
+  /* Generation-time output used when a spilled value is rematerialized.
+     Re-emitting an address constant records a fresh relocation at the use,
+     so the emitter needs the same offsets object as ordinary definitions. */
+  AirOffsets *remat_off;
+  unsigned remat_values; /* values whose every use recomputes instead of loads */
 } X64Layout;
 
 /* AIR_ARG names an incoming parameter, not the current contents of its ABI
@@ -341,21 +483,57 @@ static int x64_scalar_home_disp(const X64Layout *l, unsigned bit) {
   return l->scalar_home_base + 8 * __builtin_popcount(l->scalar_home_mask & ((1u << bit)-1));
 }
 
-static void x64_pick_temps(const AirFunction *f, X64Layout *L) {
+/* Pick three scratch GPRs that no pin reserves. Prefer the caller-saved set;
+ * when pins exhaust it, fall back to callee-saved r12..r15 and record them in
+ * temp_saved_mask so the prologue/epilogue preserves the ABI value. Returns
+ * 0 when fewer than three GPRs remain free. */
+static int x64_pick_temps(const AirFunction *f, X64Layout *L) {
   L->pinned_mask = 0;
+  L->temp_saved_mask = 0;
   for (int i = 0; i < f->npins; i++)
     if (f->pin_regs[i] >= 0 && f->pin_regs[i] < 16)
       L->pinned_mask |= (uint16_t)(1u << (unsigned)f->pin_regs[i]);
   static const unsigned pref[10] = {0, 11, 10, 1, 2, 9, 8, 6, 7, 3};
-  unsigned picked[3] = {0, 11, 10};
+  static const unsigned fallback[4] = {12, 13, 14, 15};
+  unsigned picked[3] = {0, 0, 0};
   int np = 0;
-  for (int i = 0; i < 10 && np < 3; i++) {
-    if (!(L->pinned_mask & (1u << pref[i])))
-      picked[np++] = pref[i];
+  unsigned avoid = 0;
+  if (L->abi.explicit_profile) {
+    /* A client profile may move arguments or results into the incumbent
+     * scratch registers. Keep the scratch set disjoint from it; the native
+     * default path is untouched. */
+    for (unsigned i = 0; i < L->abi.n_int_args; i++)
+      avoid |= 1u << (unsigned)L->abi.int_args[i];
+    for (unsigned i = 0; i < L->abi.n_ret_gprs; i++)
+      avoid |= 1u << (unsigned)L->abi.ret_gprs[i];
+    for (int i = 0; i < 10 && np < 3; i++) {
+      unsigned r = pref[i];
+      if (!(L->pinned_mask & (1u << r)) && !(avoid & (1u << r)))
+        picked[np++] = r;
+    }
+    for (int i = 0; i < 10 && np < 3; i++) {
+      unsigned r = pref[i];
+      int dup = 0;
+      for (int j = 0; j < np; j++) if (picked[j] == r) dup = 1;
+      if (!dup && !(L->pinned_mask & (1u << r))) picked[np++] = r;
+    }
+  } else {
+    for (int i = 0; i < 10 && np < 3; i++) {
+      if (!(L->pinned_mask & (1u << pref[i])))
+        picked[np++] = pref[i];
+    }
   }
+  for (int i = 0; i < 4 && np < 3; i++) {
+    unsigned reg = fallback[i];
+    if (L->pinned_mask & (1u << reg)) continue;
+    picked[np++] = reg;
+    L->temp_saved_mask |= (uint16_t)(1u << reg);
+  }
+  if (np < 3) return 0;
   L->tmp0 = picked[0];
   L->tmp1 = picked[1];
   L->tmp2 = picked[2];
+  return 1;
 }
 
 /* Pick a non-pinned volatile GPR outside busy_mask for staging an indirect
@@ -437,7 +615,7 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
   for (unsigned i = 0; i < f->nv; i++) {
     if (!a->last[i]) continue;
     const AirValue *v = &f->v[i];
-    if (air_is_float_type(v->type)) return 0;
+    if (air_is_xmm_type(v->type)) return 0;
     switch (v->op) {
     case AIR_ARG:
       if (i >= f->block[0].end || !l->arg_is_reg[v->imm] || f->param_f64[v->imm])
@@ -487,6 +665,15 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
                    (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
 #endif
   spare &= ~(fixed | scratch | incoming);
+  if (l->abi.explicit_profile) {
+    /* A client profile may declare registers callee-saved (or results) that
+     * the native leaf pool treats as caller-owned scratch. Never hand them
+     * out as leaf homes without the matching save. */
+    for (unsigned i = 0; i < l->abi.n_callee_gprs; i++)
+      spare &= ~(1u << (unsigned)l->abi.callee_gprs[i]);
+    for (unsigned i = 0; i < l->abi.n_ret_gprs; i++)
+      spare &= ~(1u << (unsigned)l->abi.ret_gprs[i]);
+  }
   /* Leave registers for block-local computations in loops. The remaining
      live homes can use callee-saved registers, once per function. */
   unsigned available = (unsigned)__builtin_popcount(spare);
@@ -503,7 +690,10 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
   return 1;
 }
 
-enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7, X64_DISP_ADDRESS = -8, X64_STRUCT_ADDRESS = -11 };
+enum { X64_SCALED_ADDRESS = -6, X64_INDEX_ADDRESS = -7, X64_DISP_ADDRESS = -8, X64_STRUCT_ADDRESS = -11,
+       /* Spilled value replaced by recomputation at each use. All other
+          negative markers name a fused operand form in the emitter. */
+       X64_REMAT = -12 };
 
 typedef struct {
   unsigned base, index, shift, scale;
@@ -535,7 +725,17 @@ static int x64_scaled_address(const AirFunction *f, unsigned id, X64ScaledAddres
 static int x64_displaced_address(const AirFunction *f, unsigned id,
                                  unsigned *base, int32_t *disp) {
   const AirValue *v = &f->v[id];
-  if (v->op != AIR_ADD || air_int_width(v->type) != 64) return 0;
+  if (air_int_width(v->type) != 64) return 0;
+  if (v->op == AIR_SUB && f->v[v->b].op == AIR_IMM &&
+      air_int_width(f->v[v->a].type) == 64) {
+    /* base - 8 is the same effective address as base + (-8). */
+    int64_t d = -(int64_t)f->v[v->b].imm;
+    if (d < INT32_MIN || d > INT32_MAX) return 0;
+    *base = v->a;
+    *disp = (int32_t)d;
+    return 1;
+  }
+  if (v->op != AIR_ADD) return 0;
   unsigned a = v->a, b = v->b;
   if (f->v[a].op == AIR_IMM) { unsigned t = a; a = b; b = t; }
   if (f->v[a].op == AIR_IMM || f->v[b].op != AIR_IMM ||
@@ -567,8 +767,20 @@ static int x64_struct_address(const AirFunction *f, const AirAllocation *a,
     unsigned cand = side ? ov->b : ov->a;
     unsigned other = side ? ov->a : ov->b;
     unsigned base = 0;
-    if (cand >= outer || !x64_displaced_address(f, cand, &base, disp) ||
-        f->v[base].op == AIR_IMM || f->v[other].op == AIR_IMM)
+    if (cand >= outer) continue;
+    if (!x64_displaced_address(f, cand, &base, disp)) {
+      /* Displacement on the outside: (base + index) + 8. */
+      int64_t od = (int64_t)f->v[other].imm;
+      if (f->v[other].op != AIR_IMM || od < INT32_MIN || od > INT32_MAX ||
+          !x64_scaled_address(f, cand, d) ||
+          f->v[d->base].op == AIR_IMM || f->v[d->index].op == AIR_IMM)
+        continue;
+      *inner = cand;
+      *disp_inner = 0;
+      *disp = (int32_t)od;
+      return 1;
+    }
+    if (f->v[base].op == AIR_IMM || f->v[other].op == AIR_IMM)
       continue;
     *inner = cand;
     *disp_inner = 1;
@@ -634,11 +846,12 @@ static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
         m->a >= i || i - m->a > 12 ||
         a->last[m->a] != i + 1 || (m->op == AIR_STORE && m->a == m->b))
       continue;
-    /* Every form below starts from a non-degenerate full-width AIR_ADD.
-     * A hinted byte offset is not a struct address. */
+    /* Every form below starts from a non-degenerate full-width AIR_ADD
+     * (or a SUB, which is only used as a signed displacement). A hinted
+     * byte offset is not a struct address. */
     const AirValue *addr = &f->v[m->a];
-    if (addr->op != AIR_ADD || air_int_width(addr->type) != 64 ||
-        addr->a == addr->b) continue;
+    if ((addr->op != AIR_ADD && addr->op != AIR_SUB) ||
+        air_int_width(addr->type) != 64 || addr->a == addr->b) continue;
     if (!(m->aux & 32) && x64_plan_struct_address(f,a,i)) continue;
     X64ScaledAddress d = {.shift = UINT32_MAX};
     int32_t ignored;
@@ -791,9 +1004,55 @@ static int x64_promoted_frame_reg(const AirFunction *f, const X64Layout *L,
       ? L->frame_regs[slot] : -1;
 }
 
+#include "x64_graph_alloc.h"
+
+/* Cost in emitted instructions to recompute value i at a use, or zero when it
+ * is not a rematerialization candidate. Keep this to one flag-preserving
+ * instruction: a spill costs one store plus one load per use, so a single-use
+ * leaf is already profitable while a two-instruction chain is not. */
+static unsigned x64_remat_cost(const AirFunction *f, unsigned i) {
+  const AirValue *v = &f->v[i];
+  if (air_is_float_type(v->type)) return 0;
+  switch (v->op) {
+  case AIR_FRAME_ADDR:
+  case AIR_DATA_ADDR:
+  case AIR_SHORT_ADDR:
+  case AIR_LADDR:
+  case AIR_X64_ABS_ADDR32:
+    return 1;
+  case AIR_PIN_ADDR:
+    /* PIN_SET updates the pin's home cell; an old snapshot cannot be
+       reconstructed from the current register. */
+    for (unsigned j = 0; j < f->nv; j++)
+      if (f->v[j].op == AIR_PIN_SET) return 0;
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* Uses whose emission path reads a->spill directly, or emits the value twice,
+ * so a recomputation marker would be mis-handled there. */
+static int x64_remat_blocked(const AirFunction *f, unsigned i) {
+  for (unsigned k = 0; k < f->nb; k++)
+    if (f->block[k].exit == AIR_SWITCH && f->block[k].result == i)
+      return 1; /* switch terminators are emitted once for layout and again for fixups */
+  for (unsigned j = 0; j < f->nv; j++)
+    if (f->v[j].op == AIR_CALL && f->v[j].a == i)
+      return 1; /* indirect call staging inspects the spill slot directly */
+  return 0;
+}
+
+static int x64_remat_eligible(const AirFunction *f, const AirAllocation *a,
+                              unsigned i) {
+  return (f->x64_opt_flags & AIR_X64_OPT_REMAT) && a->spill[i] == -1 &&
+         x64_remat_cost(f, i) && !x64_remat_blocked(f, i);
+}
+
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic) {
   memset(L, 0, sizeof *L);
+  x64_abi_view_init(f, &L->abi);
   if (classic) {
     /* Only the bounded classic-I64 definition capture calls this mode.
      * Ordinary C/HolyC entry and call lowering stay under the native profile. */
@@ -809,7 +1068,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       if (f->param_f64[i]) return 0;
     L->classic_pop = pop.callee_bytes;
   }
-  x64_pick_temps(f, L);
+  if (!x64_pick_temps(f, L)) return 0;
   /* Keep labels as local scheduling barriers. Only their function-wide
    * veto of register-only call setup is unnecessary. */
   for (unsigned i = 0; i < f->nasms; i++)
@@ -849,14 +1108,15 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   uint16_t incoming_xmm_mask = 0;
 #if AIR_X64_WIN64
   for (unsigned i = 0; i < f->argc; i++) {
-    if (i < x64_abi.n_arg_gprs) {
+    if (f->param_f64[i] ? (i < L->abi.n_fp_args) : (i < L->abi.n_int_args)) {
       L->arg_is_reg[i] = 1;
-      L->arg_loc[i] = f->param_f64[i] ? (int)i : x64_int_args[i];
+      L->arg_loc[i] = f->param_f64[i] ? (int)i : L->abi.int_args[i];
       if (f->param_f64[i]) incoming_xmm_mask |= (uint16_t)(1u << i);
-      else incoming_gpr_mask |= (uint16_t)(1u << (unsigned)x64_int_args[i]);
+      else incoming_gpr_mask |= (uint16_t)(1u << (unsigned)L->abi.int_args[i]);
     } else {
       L->arg_is_reg[i] = 0;
-      L->arg_loc[i] = x64_arg_frame_base + (int)(i - x64_abi.n_arg_gprs) * x64_stack_slot;
+      L->arg_loc[i] = 16 + (int)L->abi.shadow_space +
+                      (int)(i - L->abi.n_int_args) * 8;
     }
   }
 #else
@@ -870,7 +1130,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       if(m.align>=16)st=(st+1)&~1u;
       L->arg_is_reg[i]=0;L->arg_loc[i]=x64_arg_frame_base+(int)st*x64_stack_slot;st+=(m.size+7)/8;
     } else if (f->param_f64[i]) {
-      if (xi < x64_abi.n_arg_xmms) {
+      if (xi < L->abi.n_fp_args) {
         L->arg_is_reg[i] = 1;
         L->arg_loc[i] = (int)xi;
         if(f->param_f64[i]==AIR_ARG_XMM128)L->xmm_arg_home[xi]=1;
@@ -884,10 +1144,10 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         st+=vec?2:1;
       }
     } else {
-      if (gi < x64_abi.n_arg_gprs) {
+      if (gi < L->abi.n_int_args) {
         L->arg_is_reg[i] = 1;
-        L->arg_loc[i] = x64_int_args[gi];
-        incoming_gpr_mask |= (uint16_t)(1u << (unsigned)x64_int_args[gi]);
+        L->arg_loc[i] = L->abi.int_args[gi];
+        incoming_gpr_mask |= (uint16_t)(1u << (unsigned)L->abi.int_args[gi]);
         gi++;
       } else {
         L->arg_is_reg[i] = 0;
@@ -911,8 +1171,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   unsigned used = UINT32_MAX, leaf_reserved = 0;
   int leaf_vars = x64_leaf_var_homes(f, a, L, incoming_gpr_mask, homes, &used, &leaf_reserved);
   int avail_cs[AIR_X64_MAX_SAVED_GPRS], n_cs = 0;
-  for (int i = 0; i < x64_abi.n_saved_gprs; i++) {
-    int r = x64_abi.saved_gprs[i];
+  for (unsigned i = 0; i < L->abi.n_callee_gprs; i++) {
+    int r = L->abi.callee_gprs[i];
     if (!f->x64_gnu_setjmp && !(L->pinned_mask & (1u << (unsigned)r)) &&
         (unsigned)r != L->tmp0 && (unsigned)r != L->tmp1 && (unsigned)r != L->tmp2)
       avail_cs[n_cs++] = r;
@@ -962,7 +1222,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
 
   unsigned n_f64_vars = 0;
   for (unsigned v = 0; v < f->nvars; v++)
-    if (f->vars[v].type == AIR_F64) n_f64_vars++;
+    if (air_is_xmm_type(f->vars[v].type)) n_f64_vars++;
 
   int weighted = !leaf_vars &&
       (frame_candidates || f->nvars > (unsigned)n_cs ||
@@ -981,7 +1241,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     int best = -1;
     unsigned best_uses = 0;
     for (unsigned v = 0; v < f->nvars; v++) {
-      if (a->var_reg[v] >= 0 || air_is_float_type(f->vars[v].type) ||
+      if (a->var_reg[v] >= 0 || air_is_xmm_type(f->vars[v].type) ||
           (leaf_vars && !(used & (1u << v)))) continue;
       unsigned count = leaf_vars ? loop_uses[v] : weighted ?
           (unsigned)a->var_slot[v] : f->vars[v].uses;
@@ -996,7 +1256,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     unsigned best_unweighted_uses = 0;
     if (weighted && f->x64_opt_stats) {
       for (unsigned v = 0; v < f->nvars; v++) {
-        if (a->var_reg[v] >= 0 || air_is_float_type(f->vars[v].type)) continue;
+        if (a->var_reg[v] >= 0 || air_is_xmm_type(f->vars[v].type)) continue;
         if (f->vars[v].uses > best_unweighted_uses) {
           best_unweighted_uses = f->vars[v].uses;
           best_unweighted = (int)v;
@@ -1035,7 +1295,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     int best = -1;
     unsigned best_uses = 0;
     for (unsigned v = 0; v < f->nvars; v++) {
-      if (a->var_reg[v] >= 0 || f->vars[v].type != AIR_F64 ||
+      if (a->var_reg[v] >= 0 || !air_is_xmm_type(f->vars[v].type) ||
           (leaf_vars && !(used & (1u << v)))) continue;
       unsigned count = weighted ? (unsigned)a->var_slot[v] : f->vars[v].uses;
       if (count > best_uses) {
@@ -1047,16 +1307,23 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     int r = avail_xmm_vars[c];
     a->var_reg[best] = r;
     xmm_var_mask |= (uint16_t)(1u << (unsigned)r);
-#if AIR_X64_WIN64
-    a->saved_xmms |= (uint16_t)(1u << (unsigned)r);
-#endif
+    if (AIR_X64_WIN64 || L->abi.explicit_profile)
+      a->saved_xmms |= (uint16_t)(1u << (unsigned)r);
   }
 
   for (unsigned v = 0; v < f->nvars; v++) {
-    if (a->var_reg[v] < 0 && (!leaf_vars || (used & (1u << v))))
-      a->var_slot[v] = (int)(a->var_slots++);
-    else
+    if (a->var_reg[v] < 0 && (!leaf_vars || (used & (1u << v)))) {
+      if (f->vars[v].type == AIR_V128) {
+        /* A 128-bit home needs two 8-byte slots and must not straddle one. */
+        if (a->var_slots & 1u) a->var_slots++;
+        a->var_slot[v] = (int)a->var_slots;
+        a->var_slots += 2;
+      } else {
+        a->var_slot[v] = (int)(a->var_slots++);
+      }
+    } else {
       a->var_slot[v] = -1;
+    }
   }
 
   /* 3. Build caller-saved GPR & XMM pools for block-local linear scan. */
@@ -1089,6 +1356,15 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   x64_plan_scaled_addresses(f, a);
   x64_plan_masked_branches(f, a);
 
+  /* Opt-in whole-function graph coloring. It fills the same reg/spill/
+   * saved_gprs/slots fields as the scan below and declines (returning 0)
+   * without touching them when the function does not fit the model. */
+  int graph_done = 0;
+  if (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC)
+    graph_done = x64_graph_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
+                                    avail_cs, n_cs, incoming_gpr_mask,
+                                    incoming_xmm_mask, leaf_reserved);
+
   /* Per-value clobbers for the precomputed scan. One buffer sized by the
      longest block keeps the sweep allocation-free. */
   unsigned max_block_values = 0;
@@ -1102,8 +1378,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     if (!clobber_records) return 0;
   }
 
-  /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers). */
-  for (unsigned k = 0; k < f->nb; k++) {
+  /* 4. Per-block linear scan (spills across calls/raw_asm/div/shift clobbers).
+     Skipped when the graph allocator above committed a whole-function plan. */
+  for (unsigned k = 0; k < f->nb && !graph_done; k++) {
     const AirBlock *b = &f->block[k];
     unsigned g_until[16] = {0}, x_until[16] = {0};
     unsigned slots = 0;
@@ -1160,8 +1437,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         case AIR_VGET: {
           unsigned vid = (unsigned)f->v[i].imm;
           int r = a->var_reg[vid];
-          int vf = air_is_float_type(f->vars[vid].type);
-          if (r >= 0 && vf == air_is_float_type(f->v[i].type)) {
+          int vf = air_is_xmm_type(f->vars[vid].type);
+          if (r >= 0 && vf == air_is_xmm_type(f->v[i].type)) {
             unsigned nw = vf ? next_write_xmm[r] : next_write_gpr[r];
             if (!nw || a->last[i] <= nw)
               rec->stable_home = 1;
@@ -1172,7 +1449,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           unsigned vid = (unsigned)f->v[i].imm;
           int r = a->var_reg[vid];
           if (r >= 0) {
-            if (air_is_float_type(f->vars[vid].type)) next_write_xmm[r] = i;
+            if (air_is_xmm_type(f->vars[vid].type)) next_write_xmm[r] = i;
             else next_write_gpr[r] = i;
           }
           break;
@@ -1292,7 +1569,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           f->param_f64[v->imm]!=AIR_ARG_XMM128) {
         /* Can read incoming arg directly if not clobbered before end_use */
         int ar = L->arg_loc[v->imm];
-        int is_f = air_is_float_type(v->type);
+        int is_f = air_is_xmm_type(v->type);
         if (!is_f && !crosses_div && !crosses_sh &&
             !((L->pinned_mask | leaf_reserved) & (1u << (unsigned)ar)) &&
             ar != (int)L->tmp0 && ar != (int)L->tmp1 && ar != (int)L->tmp2) {
@@ -1312,8 +1589,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
       /* A stable home can supply uses directly without a copy or spill
        * (across calls only if the home is callee-saved). */
       if (!f->nasms && v->op == AIR_VGET && a->var_reg[v->imm] >= 0 &&
-          air_is_float_type(v->type) == air_is_float_type(f->vars[v->imm].type)) {
-        int is_f = air_is_float_type(v->type);
+          air_is_xmm_type(v->type) == air_is_xmm_type(f->vars[v->imm].type)) {
+        int is_f = air_is_xmm_type(v->type);
         int home = a->var_reg[v->imm];
         int home_callee_saved = is_f
             ? ((a->saved_xmms & (1u << (unsigned)home)) != 0)
@@ -1325,7 +1602,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
             stable = 1;
             for (unsigned u = i + 1; u < b->end && u < end_use; u++)
               if (f->v[u].op == AIR_VSET &&
-                  air_is_float_type(f->vars[f->v[u].imm].type) == is_f &&
+                  air_is_xmm_type(f->vars[f->v[u].imm].type) == is_f &&
                   a->var_reg[f->v[u].imm] == home) {
                 stable = 0;
                 break;
@@ -1337,7 +1614,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           }
         }
       }
-      if (!f->nasms && v->op == AIR_LOAD && !air_is_float_type(v->type)) {
+      if (!f->nasms && v->op == AIR_LOAD && !air_is_xmm_type(v->type)) {
         int home = x64_promoted_frame_reg(f, L, v->a);
         if (home >= 0) {
           int stable = precomputed ? rec->stable_home : (clobbers & X64_STABLE_HOME);
@@ -1364,11 +1641,16 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
        * decide GPRs and XMMs separately. */
       int precise_asm = rec && rec->precise_asm_only;
       if (crosses_call && !precise_asm) {
-        a->spill[i] = (int)(slots++);
+        if (x64_remat_eligible(f, a, i)) {
+          a->spill[i] = X64_REMAT;
+          L->remat_values++;
+        } else {
+          a->spill[i] = (int)(slots++);
+        }
         continue;
       }
 
-      if (air_is_float_type(v->type)) {
+      if (air_is_xmm_type(v->type)) {
         /* Reuse a dead operand register in-place to eliminate redundant moves. */
         int coalesced = 0;
         if (v->op == AIR_COPY || v->op == AIR_FNEG || v->op == AIR_FABS ||
@@ -1456,7 +1738,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
           }
         }
       }
-      if (a->reg[i] < 0) a->spill[i] = (int)(slots++);
+      if (a->reg[i] < 0) {
+        if (x64_remat_eligible(f, a, i)) {
+          a->spill[i] = X64_REMAT;
+          L->remat_values++;
+        } else {
+          a->spill[i] = (int)(slots++);
+        }
+      }
     }
     if (slots > a->slots) a->slots = slots;
   }
@@ -1495,9 +1784,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   /* PIN_SET can update the addressable pin cell. Preserve the ABI's
      original callee-saved values separately in the regular save area. */
   L->n_saved_gprs = 0;
-  for (int i = 0; i < x64_abi.n_saved_gprs; i++) {
-    int r = x64_abi.saved_gprs[i];
-    if (f->x64_gnu_setjmp || ((a->saved_gprs | L->pinned_mask) & (1u << (unsigned)r)))
+  for (unsigned i = 0; i < L->abi.n_callee_gprs; i++) {
+    int r = L->abi.callee_gprs[i];
+    if (f->x64_gnu_setjmp || ((a->saved_gprs | L->pinned_mask | L->temp_saved_mask) & (1u << (unsigned)r)))
       L->saved_gpr_list[L->n_saved_gprs++] = r;
   }
   if (classic) {
@@ -1530,11 +1819,23 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   L->var_base_disp = -off;
   off += (int)a->slots * 8;
   L->spill_base_disp = -off;
+  for (unsigned i = 0; i < f->nv; ++i) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_FMA && a->reg[v->c] < 0 && f->v[v->c].op == AIR_IMM) {
+      off += 8;
+      L->fma_lit_disp = -off;
+      break;
+    }
+  }
   if (L->pinned_mask && a->has_calls) {
     off += 8;
     L->call_tmp_disp = -off;
   }
-  int ef = (f->extra_frame + 15) & ~15;
+  /* Stack alignment is a minimum: 16 is required by the internal 128-bit
+   * XMM save areas even when a client profile asks for less. */
+  const unsigned frame_align = L->abi.stack_align < 16 ? 16 : L->abi.stack_align;
+  const int align_mask = (int)frame_align - 1;
+  int ef = (f->extra_frame + align_mask) & ~align_mask;
   off += ef;
   L->extra_base_disp = -off;
   int have_xmm_home=0;
@@ -1544,8 +1845,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   }
   if(have_va){off=(off+15)&~15;off+=176;L->va_base_disp=-off;}
   /* HolyC frame: [frame_base - frame_size .. frame_base + neg_span + 16] */
-  int h_neg = (f->neg_span + 16 + 15) & ~15;
-  int h_pos = (f->frame_size + 15) & ~15;
+  int h_neg = (f->neg_span + 16 + align_mask) & ~align_mask;
+  int h_pos = (f->frame_size + align_mask) & ~align_mask;
   off += h_neg;
   L->frame_base_disp = -off;
   off += h_pos;
@@ -1558,13 +1859,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         L->arg_loc[j] = x64_scalar_home_disp(L, (unsigned)~L->arg_loc[j]);
   }
 
-  int out_bytes = (int)max_stack_args * x64_stack_slot;
-  if (a->has_calls) out_bytes += x64_arg_home_bytes;
-  L->out_arg_bytes = (out_bytes + x64_stack_align-1) & ~(x64_stack_align-1);
+  int out_bytes = (int)max_stack_args * 8;
+  if (a->has_calls) out_bytes += (int)L->abi.shadow_space;
+  L->out_arg_bytes = (out_bytes + align_mask) & ~align_mask;
   off += L->out_arg_bytes;
 
-  /* Ensure (saved_gpr_bytes + frame_sub) is 16-byte aligned (since push rbp aligned rsp to 16). */
-  int total_below_rbp = (off + x64_stack_align-1) & ~(x64_stack_align-1);
+  /* Ensure (saved_gpr_bytes + frame_sub) is aligned to the requested stack
+   * alignment (push rbp leaves rsp 16-byte aligned on entry). */
+  int total_below_rbp = (off + align_mask) & ~align_mask;
   L->frame_sub = total_below_rbp - L->saved_gpr_bytes;
 
   int uses_stack_arg = 0;
@@ -1576,7 +1878,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                     L->n_saved_gprs == 0 && L->n_saved_xmms == 0 &&
                     f->npins == 0 && a->var_slots == 0 && a->slots == 0 &&
                     f->extra_frame == 0 && f->frame_size == 0 && f->neg_span == 0 &&
-                    f->nasms == 0;
+                    f->nasms == 0 && !L->fma_lit_disp;
   free(clobber_records);
   return 1;
 }
@@ -1593,11 +1895,90 @@ static inline int x64_allocate(const AirFunction *f, AirAllocation *a, X64Layout
 static inline int32_t x64_spill_disp(const X64Layout *L, int slot) {
   return L->spill_base_disp + slot * 8;
 }
+
+/* Ordinary allocations have exactly one home. A split range has both a
+ * register and a spill slot, but uses the slot only while the call owns
+ * that register. Split ranges have a bounded distance to that one call,
+ * avoiding side arrays or whole-block rescans in the common emitter. */
+static int x64_graph_call_bridge(X64Stream *s, const AirFunction *f, const AirAllocation *a,
+                                 const X64Layout *l, const AirBlock *b, unsigned pos, int load) {
+  unsigned start = pos > X64G_SPLIT_DISTANCE ? pos - X64G_SPLIT_DISTANCE : 0;
+  if (start < b->start) start = b->start;
+  for (unsigned i = start; i < pos; i++) {
+    if (a->last[i] <= pos + 1 || a->reg[i] < 0 || a->spill[i] < 0) continue;
+    unsigned r = (unsigned)a->reg[i];
+    int d = x64_spill_disp(l, a->spill[i]);
+    if (!x64_ensure(s, 16)) return 0;
+    if (air_is_float_type(f->v[i].type)) {
+      if (load)
+        x64_movsd_load(s, r, 5, d);
+      else
+        x64_movsd_store(s, 5, d, r);
+    } else {
+      if (load)
+        x64_load_mem(s, r, 5, d, 8, 0);
+      else
+        x64_store_mem(s, 5, d, r, 8);
+    }
+  }
+  return 1;
+}
 static inline int32_t x64_var_disp(const X64Layout *L, int slot) {
   return L->var_base_disp + slot * 8;
 }
 static inline int32_t x64_pin_disp(const X64Layout *L, int idx) {
   return L->pin_base_disp + idx * 8;
+}
+
+/* Re-emit a rematerialized value into scratch. Every form here preserves
+ * EFLAGS, so a use between a compare and its branch stays valid. */
+static unsigned x64_remat_gpr(X64Stream *s, const AirFunction *f,
+                              const X64Layout *L, unsigned id, unsigned scratch) {
+  const AirValue *v = &f->v[id];
+  switch (v->op) {
+  case AIR_FRAME_ADDR:
+    x64_frame_address(s, scratch, (int64_t)L->frame_base_disp + (int64_t)v->imm);
+    break;
+  case AIR_PIN_ADDR:
+    x64_lea_disp(s, scratch, 5 /* rbp */, x64_pin_disp(L, v->aux));
+    break;
+  case AIR_DATA_ADDR: {
+    unsigned site = x64_lea_rip(s, scratch);
+    if (!x64_record_blob_ref(L->remat_off, site, v->aux, (int64_t)v->imm, 0)) s->failed = 1;
+    break;
+  }
+  case AIR_SHORT_ADDR: {
+    unsigned site = x64_lea_rip(s, scratch);
+    if (!x64_record_blob_ref(L->remat_off, site, v->aux, 0, 1)) s->failed = 1;
+    break;
+  }
+  case AIR_LADDR: {
+    unsigned site = x64_lea_rip(s, scratch);
+    if (!x64_record_laddr(L->remat_off, site, (unsigned)v->aux)) s->failed = 1;
+    break;
+  }
+  case AIR_X64_ABS_ADDR32: {
+    unsigned sign = v->type == AIR_I64;
+    if (sign) {
+      /* Keep the sign-extended form for the high canonical kernel image. */
+      x64_put_rex_opt(s, 1, 0, 0, scratch);
+      x64_put(s, 0xc7, 1);
+      x64_put(s, x64_modrm(0, scratch), 1);
+    } else {
+      x64_put_rex_opt(s, 0, 0, 0, scratch);
+      x64_put(s, 0xb8u + (scratch & 7u), 1);
+    }
+    unsigned site = s->len;
+    x64_put(s, 0, 4);
+    if (!x64_record_blob_ref(L->remat_off, site, v->aux, (int64_t)v->imm, 3 + (int)sign))
+      s->failed = 1;
+    break;
+  }
+  default:
+    s->failed = 1; /* The allocator marks only the forms above. */
+    break;
+  }
+  return scratch;
 }
 
 static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
@@ -1608,6 +1989,7 @@ static unsigned x64_read_gpr(X64Stream *s, const AirFunction *f,
     x64_imm(s, scratch, f->v[id].imm);
     return scratch;
   }
+  if (a->spill[id] == X64_REMAT) return x64_remat_gpr(s, f, L, id, scratch);
   x64_load_mem(s, scratch, 5 /* rbp */, x64_spill_disp(L, a->spill[id]), 8, 0);
   return scratch;
 }
@@ -1727,13 +2109,26 @@ static inline int x64_call_result_feeds_ext(const AirFunction *f,
   return 1;
 }
 
+/* Result register for slot i of the active ABI view. */
+static inline unsigned x64_ret_gpr(const X64Layout *L, unsigned i) {
+  return i < L->abi.n_ret_gprs ? (unsigned)L->abi.ret_gprs[i] : 0u;
+}
+static inline unsigned x64_ret_xmm(const X64Layout *L, unsigned i) {
+  return i < L->abi.n_ret_xmms ? (unsigned)L->abi.ret_xmms[i] : 0u;
+}
+
 static void x64_cfi(const AirFunction *f,size_t off,int reg,int offset){
   if(f->x64_cfi)f->x64_cfi(f->x64_cfi_context,off,reg,offset);
 }
 
+static bool x64_abi_saved_gpr(const X64Layout *L, int reg) {
+  for(unsigned j=0;j<L->abi.n_callee_gprs;j++)
+    if(reg==L->abi.callee_gprs[j])return true;
+  return false;
+}
 static void x64_emit_epilogue_body(X64Stream *s, const AirFunction *f, const X64Layout *L) {
   for (int p = 0; p < f->npins; p++) {
-    if(!air_x64_abi_saved_gpr(&x64_abi,(unsigned)f->pin_regs[p]))
+    if(!x64_abi_saved_gpr(L, f->pin_regs[p]))
       x64_load_mem(s, (unsigned)f->pin_regs[p], 5 /* rbp */, x64_pin_disp(L, p), 8, 0);
   }
   for (int i = 0; i < L->n_saved_xmms; i++) {
@@ -1741,7 +2136,7 @@ static void x64_emit_epilogue_body(X64Stream *s, const AirFunction *f, const X64
                     L->saved_xmm_base_disp + i * 16, 0 /* load */);
   }
   if (!L->leaf_noframe) {
-    if (L->frame_sub > 0 || f->x64_realign_rsp)
+    if (L->frame_sub > 0 || f->x64_realign_rsp || L->abi.stack_align > 16)
       x64_lea_disp(s, 4 /* rsp */, 5 /* rbp */, -L->saved_gpr_bytes);
     for (int i = L->n_saved_gprs - 1; i >= 0; i--) {
       x64_pop(s, (unsigned)L->saved_gpr_list[i]);
@@ -1753,10 +2148,106 @@ static void x64_emit_epilogue_body(X64Stream *s, const AirFunction *f, const X64
   }
 }
 
+/* ---------------------------------------------------------------------
+ * x64 SELECT branch-vs-cmov cost table.
+ *
+ * These are static, target-class estimates in cycles for a modern OoO
+ * x86-64 core (Intel Skylake through Golden Cove, AMD Zen through Zen 4).
+ * They are only compared against each other, never used as a schedule or
+ * a promise about a specific machine.
+ *
+ *   operation            latency  throughput  source
+ *   cmov r32/r64            1       1-2/cycle  Intel SDM Vol.4 table,
+ *   cmov r16                1       1/cycle    Agner Fog, uops.info
+ *   taken/not-taken jcc     1       -          (fused compare+branch)
+ *   branch mispredict       -       ~15        Intel/AMD pipeline depth
+ *   L1 load                 4-5     -          (same tables)
+ *   integer multiply        3       -
+ *   integer divide         20       -
+ *   call/return             8-10    -
+ *
+ * A cmov executes both arms and adds a data dependency to the condition;
+ * a branch executes one arm but pays misprediction on an unbiased
+ * condition. The cost model uses the PGO taken probability (Q16) when
+ * present and an unbiased 50% otherwise. */
+enum {
+  X64_COST_CMOV_LAT = 1,      /* cmov latency, all integer widths */
+  X64_COST_CMOV_DEP = 1,      /* wait for the condition + flags */
+  X64_COST_BRANCH = 1,        /* fused test/jcc or cmp/jcc */
+  X64_COST_MISPREDICT = 15,   /* average pipeline flush */
+  X64_COST_ARM_BASE = 1,
+  X64_COST_ARM_MUL = 3,
+  X64_COST_ARM_LOAD = 5,      /* never speculated; used only when comparing */
+  X64_COST_ARM_DIV = 20,
+  X64_COST_ARM_CALL = 10
+};
+
+static unsigned x64_arm_cycles(const AirFunction *f, unsigned id) {
+  switch (f->v[id].op) {
+  case AIR_MUL: return X64_COST_ARM_MUL;
+  case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD: case AIR_UMULHI:
+    return X64_COST_ARM_DIV;
+  case AIR_LOAD: case AIR_X64_ATOMIC_LOAD: case AIR_X64_SEG_LOAD:
+    return X64_COST_ARM_LOAD;
+  case AIR_CALL: return X64_COST_ARM_CALL;
+  default: return X64_COST_ARM_BASE;
+  }
+}
+
+/* An arm whose materialization has a side effect or can fault must not run
+ * unconditionally behind a cmov. At AIR level both arms are already values,
+ * but the emitter still declines to turn a skipped call or memory read into
+ * an eagerly executed one. */
+static int x64_select_arm_speculative(const AirFunction *f, unsigned id) {
+  switch (f->v[id].op) {
+  case AIR_LOAD:
+  case AIR_CALL:
+  case AIR_SDIV: case AIR_UDIV: case AIR_SMOD: case AIR_UMOD: case AIR_UMULHI:
+  case AIR_BOUNDS_CHECK:
+  case AIR_RAW_ASM:
+  case AIR_STACK_ALLOC:
+  case AIR_WASM_TRY: case AIR_WASM_LONGJMP:
+  case AIR_X64_ATOMIC_LOAD: case AIR_X64_ATOMIC_EXCHANGE:
+  case AIR_ATOMIC_CAS: case AIR_ATOMIC_RMW:
+  case AIR_X64_SEG_LOAD: case AIR_SEG_LOAD:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* Choose a branch when its expected cycles are below the cmov's. Costs are
+ * kept in Q16 cycles so the PGO probability participates exactly. */
+static int x64_select_use_branch(const AirFunction *f, unsigned block,
+                                 const AirValue *v) {
+  if (x64_select_arm_speculative(f, v->b) || x64_select_arm_speculative(f, v->c))
+    return 1;
+  unsigned p = f->branch_prob && block < f->nb ? f->branch_prob[block] : 32768u;
+  if (p > 65535u) p = 65535u;
+  unsigned other = 65535u - p;
+  unsigned mispredict = p < other ? p : other;
+  unsigned arm_t = x64_arm_cycles(f, v->b), arm_f = x64_arm_cycles(f, v->c);
+  uint64_t branch = ((uint64_t)X64_COST_BRANCH << 16) +
+                    (uint64_t)mispredict * X64_COST_MISPREDICT +
+                    (uint64_t)arm_t * p + (uint64_t)arm_f * other;
+  uint64_t cmov = ((uint64_t)(X64_COST_CMOV_LAT + X64_COST_CMOV_DEP) << 16) +
+                  ((uint64_t)(arm_t + arm_f) << 16);
+  return branch < cmov;
+}
+
 static void x64_emit_epilogue(X64Stream *s, const AirFunction *f, const X64Layout *L) {
   x64_emit_epilogue_body(s, f, L);
   if (L->classic_pop) x64_ret_imm16(s,L->classic_pop);
   else x64_ret(s);
+}
+
+/* A return is cold when PGO says the block never ran, or without a profile
+ * when it sits outside every lexical loop interval. Only cold exits pay for
+ * an extra jump to a shared epilogue. */
+static int x64_cold_return(const AirFunction *f, unsigned k) {
+  /* Without block frequency there is no proof an exit is cold, and adding a
+     jump to a hot return costs more than the saved epilogue bytes. */
+  return f->block_counts && f->block_counts[k] == 0;
 }
 
 static void x64_emit_fcmp(X64Stream *s, AirCc cc, unsigned dst, unsigned a_xmm,
@@ -2084,6 +2575,15 @@ static inline int x64_sysv_varg_uses_rax(const AirFunction *f, const AirCall *c,
 static void x64_sysv_varg_rax(X64Stream *s, const AirFunction *f,
                              const AirAllocation *a, const X64Layout *l,
                              const AirCall *c, unsigned nxmm) {
+  int8_t argc_reg = AIR_ABI_REG_AH; /* native default */
+  const AirAbiProfile *ap = f->abi_profile;
+  if (!ap && air_abi_profile_depth()) ap = air_abi_current_profile();
+  if (ap) argc_reg = ap->argc_reg;
+  if (argc_reg != AIR_ABI_REG_AH) {
+    /* No %ah mirror requested: %al still carries the XMM count. */
+    x64_imm(s, 0, (uint64_t)nxmm);
+    return;
+  }
   if (c->has_vargc_val) {
     unsigned src = x64_read_gpr(s, f, a, l, c->vargc_val, 0);
     x64_mov(s, 0, src);
@@ -2106,7 +2606,7 @@ static void x64_parallel_int_args(X64Stream *s, const AirFunction *f,
   for (unsigned j = 0; j < nargs; j++) {
     unsigned id = f->call_args[c->arg_start + (arg_idx ? (unsigned)arg_idx[j] : j)].val;
     source[j] = a->reg[id];
-    if (source[j] >= 0 && source[j] != x64_int_args[j]) pending |= 1u << j;
+    if (source[j] >= 0 && source[j] != l->abi.int_args[j]) pending |= 1u << j;
   }
   while (pending) {
     unsigned needed = 0;
@@ -2114,14 +2614,14 @@ static void x64_parallel_int_args(X64Stream *s, const AirFunction *f,
       if (pending & (1u << j)) needed |= 1u << source[j];
     unsigned before = pending;
     for (unsigned j = 0; j < nargs; j++) {
-      unsigned dst = (unsigned)x64_int_args[j];
+      unsigned dst = (unsigned)l->abi.int_args[j];
       if ((pending & (1u << j)) && !(needed & (1u << dst))) {
         x64_mov(s, dst, (unsigned)source[j]);
         pending &= ~(1u << j);
       }
     }
     if (pending == before) {
-      unsigned dst = (unsigned)x64_int_args[(unsigned)__builtin_ctz(pending)];
+      unsigned dst = (unsigned)l->abi.int_args[(unsigned)__builtin_ctz(pending)];
       x64_mov(s, l->tmp2, dst);
       for (unsigned j = 0; j < nargs; j++)
         if ((pending & (1u << j)) && source[j] == (int)dst) source[j] = (int)l->tmp2;
@@ -2130,7 +2630,7 @@ static void x64_parallel_int_args(X64Stream *s, const AirFunction *f,
   for (unsigned j = 0; j < nargs; j++) {
     if (source[j] >= 0) continue;
     unsigned id = f->call_args[c->arg_start + (arg_idx ? (unsigned)arg_idx[j] : j)].val;
-    unsigned dst = (unsigned)x64_int_args[j], src = x64_read_gpr(s, f, a, l, id, dst);
+    unsigned dst = (unsigned)l->abi.int_args[j], src = x64_read_gpr(s, f, a, l, id, dst);
     if (src != dst) x64_mov(s, dst, src);
   }
 }
@@ -2284,9 +2784,40 @@ static unsigned *x64_pgo_block_order(const AirFunction *f) {
   return order;
 }
 
+/* Keep a branch-only integer comparison in EFLAGS across exactly one
+ * assigned integer variable copy. Do not sink the CMP: the copy may replace
+ * an operand's register. The accepted VSET is emitted explicitly below as a
+ * single MOV, not through the general rematerialization path (zero uses XOR).
+ * Values and their uses are block-local in verified AIR. */
+static int x64_cmp_var_copy(const AirFunction *f, const AirAllocation *a,
+                            const AirBlock *b, unsigned cmp, int *pins_ok) {
+  if (b->end - cmp > 5 || f->nasms || f->npins || f->x64_debug ||
+      a->reg[cmp] < 0 || air_is_float_type(f->v[cmp].type)) return -1;
+  int copy = -1;
+  for (unsigned j = cmp + 1; j < b->end; ++j) {
+    const AirValue *v = &f->v[j];
+    if (!a->last[j] || v->op == AIR_NOP || v->op == AIR_IMM) continue;
+    if (copy >= 0 || v->op != AIR_VSET || v->a == cmp || v->aux ||
+        air_is_float_type(f->vars[v->imm].type) || air_is_float_type(f->v[v->a].type) ||
+        a->reg[v->a] < 0 || a->reg[v->a] == a->var_reg[v->imm] ||
+        (a->var_reg[v->imm] < 0 && a->var_slot[v->imm] < 0)) return -1;
+    copy = (int)j;
+  }
+  if (copy < 0) return -1;
+  /* Explicit physical register observers can exist without an npins entry. */
+  if (*pins_ok < 0) {
+    *pins_ok = 1;
+    for (unsigned j = 0; j < f->nv; ++j)
+      if (f->v[j].op == AIR_PIN_GET || f->v[j].op == AIR_PIN_SET ||
+          f->v[j].op == AIR_PIN_ADDR) { *pins_ok = 0; break; }
+  }
+  return *pins_ok ? copy : -1;
+}
+
 static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
-                             const X64Layout *L, AirOffsets *off, X64Stream *s,
+                             X64Layout *L, AirOffsets *off, X64Stream *s,
                              int keep_value_offsets) {
+  L->remat_off = off;
   if (keep_value_offsets && f->nv > off->vcap) {
     unsigned nc = f->nv < 256 ? 256 : f->nv * 2;
     free(off->value);
@@ -2384,6 +2915,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
      alignment even when this function entered from an 8B-only caller. */
   if(!L->leaf_noframe&&f->x64_realign_rsp)x64_alu_imm32(s,4 /* and */,4,-16);
 #endif
+  /* A profile that asks for more than 16-byte stack alignment needs a
+   * dynamic realignment because the incoming residue is only known modulo
+   * 16. Locals are RBP-relative; only the outgoing area moves. */
+  if (!L->leaf_noframe && L->abi.stack_align > 16)
+    x64_alu_imm32(s, 4 /* and */, 4 /* rsp */, -(int32_t)L->abi.stack_align);
   for (unsigned bits = L->scalar_home_mask; bits; bits &= bits-1) {
     unsigned bit = (unsigned)__builtin_ctz(bits);
     int d = x64_scalar_home_disp(L, bit);
@@ -2402,8 +2938,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   for(unsigned j=0;j<x64_abi.n_arg_xmms;j++)if(L->xmm_arg_home[j])
     x64_movdqu_ldst(s,j,5,L->xmm_arg_home[j],1);
   if(L->va_base_disp) {
-    for(unsigned j=L->va_gp;j<x64_abi.n_arg_gprs;j++)
-      x64_store_mem(s,5,L->va_base_disp+(int)(j*8),(unsigned)x64_int_args[j],8);
+    for(unsigned j=L->va_gp;j<L->abi.n_int_args;j++)
+      x64_store_mem(s,5,L->va_base_disp+(int)(j*8),(unsigned)L->abi.int_args[j],8);
     /* Saving all remaining SSE slots is valid even when AL is zero. It
        avoids a branch and captures the entire 128-bit register image. */
     for(unsigned j=L->va_sse;!f->x64_no_sse && j<8;j++){
@@ -2413,7 +2949,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   }
 #endif
 
+  int cmp_copy_pins_ok = -1;
   /* ---- Blocks ---- */
+  /* First ordinary return emits the epilogue; later ones jump to it. */
+  unsigned shared_epilogue = UINT32_MAX, shared_epilogue_bytes = 0;
   for (unsigned pos = 0; pos < f->nb; pos++) {
     unsigned k = pgo_order ? pgo_order[pos] : pos;
     unsigned next_k = pgo_order ? (pos + 1 < f->nb ? pgo_order[pos + 1] : UINT32_MAX)
@@ -2428,7 +2967,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
 
     /* Check if block ends with JNZ of a single-use ICMP that is the last live
      * instruction in the block (so its operands cannot be clobbered before exit). */
-    int fused_cmp = -1;
+    int fused_cmp = -1, flags_copy = -1;
     if (b->exit == AIR_JNZ) {
       unsigned cid = b->result;
       if (cid >= b->start && cid < b->end && f->v[cid].op == AIR_ICMP &&
@@ -2441,6 +2980,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           }
         }
         if (is_last_live) fused_cmp = (int)cid;
+        else flags_copy = x64_cmp_var_copy(f, a, b, cid, &cmp_copy_pins_ok);
       }
     }
 
@@ -2455,10 +2995,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       const AirValue *v = &f->v[i];
       if (keep_value_offsets) off->value[i] = s->len;
       if (!a->last[i] || v->op == AIR_NOP || v->op == AIR_IMM ||
-          a->spill[i] == AIR_FRAME_FOLDED) continue;
+          a->spill[i] == AIR_FRAME_FOLDED || a->spill[i] == X64_REMAT) continue;
       if ((int)i == fused_cmp) continue;
 
       unsigned debug_start=s->len;
+      if(L->graph_splits && v->op==AIR_CALL && !x64_graph_call_bridge(s,f,a,L,b,i,0)) return 0;
       switch (v->op) {
       case AIR_ARG: {
         unsigned idx = (unsigned)v->imm;
@@ -2467,7 +3008,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           int d=L->arg_loc[idx];
           if(f->param_f64[idx]==AIR_ARG_XMM128&&L->arg_is_reg[idx])d=L->xmm_arg_home[d];
           x64_lea_disp(s,dst,5,d);x64_store_result_gpr(s,a,L,i,dst);
-        } else if (air_is_float_type(v->type)) {
+        } else if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           if (L->arg_is_reg[idx]) {
             if (dst != (unsigned)L->arg_loc[idx])
@@ -2496,7 +3037,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         break;
       }
       case AIR_COPY: {
-        if (air_is_float_type(v->type)) {
+        if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned src = x64_read_xmm(s, f, a, L, v->a, dst);
           x64_movapd(s, dst, src);
@@ -2511,13 +3052,15 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_VGET: {
         unsigned vid = (unsigned)v->imm;
-        if (air_is_float_type(v->type)) {
+        if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           if (a->var_reg[vid] >= 0) {
-            if (air_is_float_type(f->vars[vid].type))
+            if (air_is_xmm_type(f->vars[vid].type))
               x64_movapd(s, dst, (unsigned)a->var_reg[vid]);
             else
               x64_movq_i2f(s, dst, (unsigned)a->var_reg[vid], f->use_avx);
+          } else if (f->vars[vid].type == AIR_V128) {
+            x64_movdqu_ldst(s, dst, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), 0);
           } else {
             x64_movsd_load(s, dst, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]));
           }
@@ -2525,7 +3068,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         } else {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
           if (a->var_reg[vid] >= 0) {
-            if (air_is_float_type(f->vars[vid].type))
+            if (air_is_xmm_type(f->vars[vid].type))
               x64_movq_f2i(s, dst, (unsigned)a->var_reg[vid], f->use_avx);
             else
               x64_mov(s, dst, (unsigned)a->var_reg[vid]);
@@ -2538,34 +3081,50 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_VSET: {
         unsigned vid = (unsigned)v->imm;
-        if (air_is_float_type(f->vars[vid].type)) {
+        if ((int)i == flags_copy) {
+          unsigned src = (unsigned)a->reg[v->a];
+          if (a->var_reg[vid] >= 0) x64_mov(s, (unsigned)a->var_reg[vid], src);
+          else x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);
+          break;
+        }
+        if (air_is_xmm_type(f->vars[vid].type)) {
           if (a->var_reg[vid] >= 0) {
-            if (air_is_float_type(f->v[v->a].type)) {
+            if (air_is_xmm_type(f->v[v->a].type)) {
               unsigned src = x64_read_xmm(s, f, a, L, v->a, (unsigned)a->var_reg[vid]);
               x64_movapd(s, (unsigned)a->var_reg[vid], src);
             } else {
               unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
               x64_movq_i2f(s, (unsigned)a->var_reg[vid], src, f->use_avx);
             }
-          } else if (air_is_float_type(f->v[v->a].type)) {
+          } else if (air_is_xmm_type(f->v[v->a].type)) {
             unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
-            x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
+            if (f->vars[vid].type == AIR_V128)
+              x64_movdqu_ldst(s, src, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), 1);
+            else
+              x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
+          } else if (f->vars[vid].type == AIR_V128) {
+            s->failed = 1;
           } else {
             unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
             x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);
           }
         } else {
           if (a->var_reg[vid] >= 0) {
-            if (air_is_float_type(f->v[v->a].type)) {
+            if (air_is_xmm_type(f->v[v->a].type)) {
               unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
               x64_movq_f2i(s, (unsigned)a->var_reg[vid], src, f->use_avx);
             } else {
               unsigned src = x64_read_gpr(s, f, a, L, v->a, (unsigned)a->var_reg[vid]);
               x64_mov(s, (unsigned)a->var_reg[vid], src);
             }
-          } else if (air_is_float_type(f->v[v->a].type)) {
+          } else if (air_is_xmm_type(f->v[v->a].type)) {
             unsigned src = x64_read_xmm(s, f, a, L, v->a, x64_xmm_tmp0);
-            x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
+            if (f->vars[vid].type == AIR_V128)
+              x64_movdqu_ldst(s, src, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), 1);
+            else
+              x64_movsd_store(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src);
+          } else if (f->vars[vid].type == AIR_V128) {
+            s->failed = 1;
           } else {
             unsigned src = x64_read_gpr(s, f, a, L, v->a, L->tmp0);
             x64_store_mem(s, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]), src, 8);
@@ -2876,6 +3435,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_ICMP: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         x64_cmp_value(s, f, a, L, v);
+        if (flags_copy >= 0 && i == b->result) break;
         x64_setcc(s, x64_cc_from_air((AirCc)v->aux), dst);
         x64_store_result_gpr(s, a, L, i, dst);
         break;
@@ -2883,7 +3443,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       case AIR_SELECT: {
         int fused = a->spill[v->a] == AIR_CMP_SELECT_FUSED;
         unsigned cond = fused ? 0 : x64_read_gpr(s, f, a, L, v->a, L->tmp2);
-        if (air_is_float_type(v->type)) {
+        if (air_is_xmm_type(v->type)) {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned tv = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
           unsigned fv = x64_read_xmm(s, f, a, L, v->c, x64_xmm_tmp1);
@@ -2903,14 +3463,27 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             x64_cmp_value(s, f, a, L, cmp);
             cc = x64_cc_from_air((AirCc)cmp->aux);
           }
-          unsigned tv = x64_read_select_arm(s, f, a, L, v->b, L->tmp0, fused);
-          unsigned fv = x64_read_select_arm(s, f, a, L, v->c, L->tmp1, fused);
-          if (!fused) x64_test_rr(s, cond, cond);
-          if (dst == tv && dst != fv) {
-            x64_cmovcc(s, cc ^ 1, dst, fv);
+          if ((f->x64_opt_flags & AIR_X64_OPT_CMOV_COST) &&
+              x64_select_use_branch(f, k, v)) {
+            if (!fused) x64_test_rr(s, cond, cond);
+            unsigned jskip = x64_jcc_rel32(s, cc ^ 1);
+            unsigned tv = x64_read_select_arm(s, f, a, L, v->b, L->tmp0, 0);
+            if (dst != tv) x64_mov(s, dst, tv);
+            unsigned jend = x64_jmp_rel32(s);
+            x64_patch_rel32(s, jskip, (int32_t)(s->len - (jskip + 4)));
+            unsigned fv = x64_read_select_arm(s, f, a, L, v->c, L->tmp1, 0);
+            if (dst != fv) x64_mov(s, dst, fv);
+            x64_patch_rel32(s, jend, (int32_t)(s->len - (jend + 4)));
           } else {
-            x64_mov(s, dst, fv);
-            x64_cmovcc(s, cc, dst, tv);
+            unsigned tv = x64_read_select_arm(s, f, a, L, v->b, L->tmp0, fused);
+            unsigned fv = x64_read_select_arm(s, f, a, L, v->c, L->tmp1, fused);
+            if (!fused) x64_test_rr(s, cond, cond);
+            if (dst == tv && dst != fv) {
+              x64_cmovcc(s, cc ^ 1, dst, fv);
+            } else {
+              x64_mov(s, dst, fv);
+              x64_cmovcc(s, cc, dst, tv);
+            }
           }
           x64_store_result_gpr(s, a, L, i, dst);
         }
@@ -2928,6 +3501,29 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         unsigned op = v->op == AIR_FADD ? 0x58u : v->op == AIR_FSUB ? 0x5cu
                     : v->op == AIR_FMUL ? 0x59u : 0x5eu;
         x64_scalar_op(s, op, dst, rhs, v->type == AIR_F32);
+        x64_store_result_xmm(s, a, L, i, dst);
+        break;
+      }
+      case AIR_FMA: {
+        /* Reserve the accumulator independently of RA output aliases. A
+           third spilled source stays in its own home, and a literal uses
+           the private frame cell, so no third scratch XMM is required. */
+        const unsigned dst = x64_xmm_tmp0;
+        unsigned lhs = x64_read_xmm(s, f, a, L, v->a, dst);
+        x64_movapd(s, dst, lhs);
+        unsigned rhs = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp1);
+        int add = a->reg[v->c];
+        int32_t add_disp = 0;
+        if (add < 0) {
+          if (f->v[v->c].op == AIR_IMM) {
+            add_disp = L->fma_lit_disp;
+            x64_imm(s, L->tmp0, f->v[v->c].imm);
+            x64_store_mem(s, 5 /* rbp */, add_disp, L->tmp0, 8);
+          } else {
+            add_disp = x64_spill_disp(L, a->spill[v->c]);
+          }
+        }
+        x64_fmadd213(s, dst, rhs, add, add_disp, v->type == AIR_F32);
         x64_store_result_xmm(s, a, L, i, dst);
         break;
       }
@@ -3314,6 +3910,257 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_store_result_gpr(s,a,L,i,dst);
         break;
       }
+      case AIR_V128_FMA_ACCUM_MEM: {
+        unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+        unsigned rhs=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+        x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,0);
+        x64_movdqu_ldst(s,x64_xmm_tmp1,lhs,0,0);
+        x64_fmadd231_mem128(s,x64_xmm_tmp0,x64_xmm_tmp1,rhs,v->aux==4);
+        x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
+      case AIR_V128_LANE_MEM: {
+        unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+        if(lane==AIR_LANE_MADDW_LO||lane==AIR_LANE_MADDW_HI){
+          unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+          unsigned rhs=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+          x64_movdqu_ldst(s,x64_xmm_tmp0,rhs,0,0);
+          x64_movdqu_ldst(s,x64_xmm_tmp1,lhs,0,0);
+          x64_pd_op(s,0xf5,x64_xmm_tmp1,x64_xmm_tmp0); /* pmaddwd */
+          x64_pd_op(s,0x6f,x64_xmm_tmp0,x64_xmm_tmp1); /* movdqa */
+          x64_psrad_imm(s,x64_xmm_tmp0,31); /* psrad */
+          x64_pd_op(s,lane==AIR_LANE_MADDW_LO?0x62:0x6a,
+                    x64_xmm_tmp1,x64_xmm_tmp0); /* sign-extend */
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,0);
+          x64_pd_op(s,0xd4,x64_xmm_tmp0,x64_xmm_tmp1); /* paddq */
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
+        if(lane==AIR_LANE_ADDW32_LO||lane==AIR_LANE_ADDW32_HI){
+          unsigned zero=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+          unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+          unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,0);
+          x64_movdqu_ldst(s,x64_xmm_tmp1,src,0,0);
+          x64_pd_op_mem(s,lane==AIR_LANE_ADDW32_LO?0x62:0x6a,x64_xmm_tmp1,zero,0);
+          x64_pd_op(s,0xd4,x64_xmm_tmp0,x64_xmm_tmp1);
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
+        int accumulate=((unsigned)v->aux&AIR_LANE_ACCUMULATE)!=0;
+        unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned lhs=x64_read_gpr(s,f,a,L,accumulate?v->a:v->b,L->tmp1);
+        unsigned rhs=x64_read_gpr(s,f,a,L,accumulate?v->b:v->c,L->tmp2);
+        x64_movdqu_ldst(s,x64_xmm_tmp0,lhs,0,0);
+        x64_movdqu_ldst(s,x64_xmm_tmp1,rhs,0,0);
+        switch(lane){
+        case AIR_LANE_AND: x64_pd_op(s,0xdb,x64_xmm_tmp0,x64_xmm_tmp1); break;
+        case AIR_LANE_OR:  x64_pd_op(s,0xeb,x64_xmm_tmp0,x64_xmm_tmp1); break;
+        case AIR_LANE_XOR: x64_pd_op(s,0xef,x64_xmm_tmp0,x64_xmm_tmp1); break;
+        case AIR_LANE_ADD: {
+          static const uint8_t code[4]={0xfc,0xfd,0xfe,0xd4};
+          unsigned w=(unsigned)__builtin_ctz((unsigned)v->imm);
+          x64_pd_op(s,code[w],x64_xmm_tmp0,x64_xmm_tmp1);
+          break;
+        }
+        case AIR_LANE_SUB: {
+          static const uint8_t code[4]={0xf8,0xf9,0xfa,0xfb};
+          unsigned w=(unsigned)__builtin_ctz((unsigned)v->imm);
+          x64_pd_op(s,code[w],x64_xmm_tmp0,x64_xmm_tmp1);
+          break;
+        }
+        case AIR_LANE_MUL:
+          if(v->imm==2) x64_pd_op(s,0xd5,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==4 && (f->target_features&AIR_FEATURE_SSE4_1))
+            x64_pd_op38(s,0x40,x64_xmm_tmp0,x64_xmm_tmp1);
+          else s->failed=1;
+          break;
+        case AIR_LANE_SHL: {
+          static const uint8_t code[4]={0,0xf1,0xf2,0xf3};
+          if(v->imm==1) s->failed=1; else x64_pd_op(s,code[__builtin_ctz((unsigned)v->imm)],x64_xmm_tmp0,x64_xmm_tmp1);
+          break;
+        }
+        case AIR_LANE_SHR: {
+          static const uint8_t code[4]={0,0xd1,0xd2,0xd3};
+          if(v->imm==1) s->failed=1; else x64_pd_op(s,code[__builtin_ctz((unsigned)v->imm)],x64_xmm_tmp0,x64_xmm_tmp1);
+          break;
+        }
+        case AIR_LANE_SAR: {
+          static const uint8_t code[4]={0,0xe1,0xe2,0};
+          if(v->imm==1||v->imm==8) s->failed=1; else x64_pd_op(s,code[__builtin_ctz((unsigned)v->imm)],x64_xmm_tmp0,x64_xmm_tmp1);
+          break;
+        }
+        case AIR_LANE_MIN_U: if(v->imm==1) x64_pd_op(s,0xda,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1; break;
+        case AIR_LANE_MAX_U: if(v->imm==1) x64_pd_op(s,0xde,x64_xmm_tmp0,x64_xmm_tmp1); else s->failed=1; break;
+        case AIR_LANE_MIN_S:
+          if(v->imm==2) x64_pd_op(s,0xea,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==4) {
+            /* min = (a>b) ? b : a, with only two XMM scratch registers. */
+            x64_pd_op(s,0x66,x64_xmm_tmp0,x64_xmm_tmp1);      /* mask=a>b */
+            x64_pd_op_mem(s,0xdb,x64_xmm_tmp0,rhs,0);         /* mask&b */
+            x64_movdqu_ldst(s,x64_xmm_tmp1,lhs,0,0);
+            x64_pd_op_mem(s,0x66,x64_xmm_tmp1,rhs,0);         /* mask=a>b */
+            x64_pd_op_mem(s,0xdf,x64_xmm_tmp1,lhs,0);         /* ~mask&a */
+            x64_pd_op(s,0xeb,x64_xmm_tmp0,x64_xmm_tmp1);
+          } else s->failed=1;
+          break;
+        case AIR_LANE_MAX_S:
+          if(v->imm==2) x64_pd_op(s,0xee,x64_xmm_tmp0,x64_xmm_tmp1);
+          else if(v->imm==4) {
+            x64_pd_op(s,0x66,x64_xmm_tmp0,x64_xmm_tmp1);
+            x64_pd_op_mem(s,0xdf,x64_xmm_tmp0,rhs,0);         /* ~mask&b */
+            x64_movdqu_ldst(s,x64_xmm_tmp1,lhs,0,0);
+            x64_pd_op_mem(s,0x66,x64_xmm_tmp1,rhs,0);
+            x64_pd_op_mem(s,0xdb,x64_xmm_tmp1,lhs,0);
+            x64_pd_op(s,0xeb,x64_xmm_tmp0,x64_xmm_tmp1);
+          } else s->failed=1;
+          break;
+        default: s->failed=1; break;
+        }
+        if(s->failed) break;
+        x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
+      case AIR_V256_LANE_MEM: {
+        unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+        if(lane==AIR_LANE_MADDW_LO||lane==AIR_LANE_MADDW_HI){ s->failed=1; break; }
+        if(lane==AIR_LANE_ADDW32_LO||lane==AIR_LANE_ADDW32_HI){
+          unsigned zero=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+          unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+          unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          x64_ymm_load(s,x64_xmm_tmp0,dst,0);
+          x64_ymm_load(s,x64_xmm_tmp1,src,0);
+          x64_ymm_op_mem(s,x64_xmm_tmp1,x64_xmm_tmp1,zero,1,
+                         lane==AIR_LANE_ADDW32_LO?0x62:0x6a);
+          x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xd4);
+          x64_ymm_store(s,x64_xmm_tmp0,dst,0);
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
+        int accumulate=((unsigned)v->aux&AIR_LANE_ACCUMULATE)!=0;
+        unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned lhs=x64_read_gpr(s,f,a,L,accumulate?v->a:v->b,L->tmp1);
+        unsigned rhs=x64_read_gpr(s,f,a,L,accumulate?v->b:v->c,L->tmp2);
+        x64_ymm_load(s,x64_xmm_tmp0,lhs,0);
+        x64_ymm_load(s,x64_xmm_tmp1,rhs,0);
+        switch(lane){
+        case AIR_LANE_AND: x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xdb); break;
+        case AIR_LANE_OR:  x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xeb); break;
+        case AIR_LANE_XOR: x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xef); break;
+        case AIR_LANE_ADD: {
+          static const uint8_t code[4]={0xfc,0xfd,0xfe,0xd4};
+          x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_SUB: {
+          static const uint8_t code[4]={0xf8,0xf9,0xfa,0xfb};
+          x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_MUL:
+          if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xd5);
+          else if(v->imm==4 && (f->target_features&AIR_FEATURE_SSE4_1)) {
+            x64_vex256_map(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,2);
+            x64_put(s,0x40,1);
+            x64_put(s,(uint8_t)(0xc0u|((x64_xmm_tmp0&7u)<<3)|(x64_xmm_tmp1&7u)),1);
+          } else s->failed=1;
+          break;
+        case AIR_LANE_SHL: {
+          static const uint8_t code[4]={0,0xf1,0xf2,0xf3};
+          if(v->imm==1) s->failed=1; else x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp1,x64_xmm_tmp0,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_SHR: {
+          static const uint8_t code[4]={0,0xd1,0xd2,0xd3};
+          if(v->imm==1) s->failed=1; else x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp1,x64_xmm_tmp0,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_SAR: {
+          static const uint8_t code[4]={0,0xe1,0xe2,0};
+          if(v->imm==1||v->imm==8) s->failed=1; else x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp1,x64_xmm_tmp0,1,code[__builtin_ctz((unsigned)v->imm)]);
+          break;
+        }
+        case AIR_LANE_MIN_U: if(v->imm==1) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xda); else s->failed=1; break;
+        case AIR_LANE_MAX_U: if(v->imm==1) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xde); else s->failed=1; break;
+        case AIR_LANE_MIN_S:
+          if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xea);
+          else if(v->imm==4) {
+            x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x66);
+            x64_ymm_op_mem(s,x64_xmm_tmp0,x64_xmm_tmp0,rhs,1,0xdb);
+            x64_ymm_load(s,x64_xmm_tmp1,lhs,0);
+            x64_ymm_op_mem(s,x64_xmm_tmp1,x64_xmm_tmp1,rhs,1,0x66);
+            x64_ymm_op_mem(s,x64_xmm_tmp1,x64_xmm_tmp1,lhs,1,0xdf);
+            x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xeb);
+          } else s->failed=1;
+          break;
+        case AIR_LANE_MAX_S:
+          if(v->imm==2) x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xee);
+          else if(v->imm==4) {
+            x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x66);
+            x64_ymm_op_mem(s,x64_xmm_tmp0,x64_xmm_tmp0,rhs,1,0xdf);
+            x64_ymm_load(s,x64_xmm_tmp1,lhs,0);
+            x64_ymm_op_mem(s,x64_xmm_tmp1,x64_xmm_tmp1,rhs,1,0x66);
+            x64_ymm_op_mem(s,x64_xmm_tmp1,x64_xmm_tmp1,lhs,1,0xdb);
+            x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0xeb);
+          } else s->failed=1;
+          break;
+        default: s->failed=1; break;
+        }
+        if(s->failed) break;
+        x64_ymm_store(s,x64_xmm_tmp0,dst,0);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
+      case AIR_X64_V256_CMP: {
+        unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+        unsigned rhs=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+        x64_ymm_load(s,x64_xmm_tmp0,lhs,0);
+        x64_ymm_load(s,x64_xmm_tmp1,rhs,0);
+        x64_ymm_op(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,1,0x74u+(unsigned)v->aux);
+        x64_ymm_store(s,x64_xmm_tmp0,dst,0);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
+      case AIR_X64_V256_MOVEMASK: {
+        unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:L->tmp0;
+        unsigned src=x64_read_gpr(s,f,a,L,v->a,L->tmp1);
+        x64_ymm_load(s,x64_xmm_tmp0,src,0);
+        x64_vex256(s,dst,0,x64_xmm_tmp0,1);
+        x64_put(s,0xd7,1);
+        x64_put(s,(uint8_t)(0xc0u|((dst&7u)<<3)|(x64_xmm_tmp0&7u)),1);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
+      case AIR_V128_LOAD: {
+        unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
+        unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        x64_movdqu_ldst(s,dst,addr,0,0);
+        x64_store_result_xmm(s,a,L,i,dst);
+        break;
+      }
+      case AIR_V128_STORE: {
+        unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned val=x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp0);
+        x64_movdqu_ldst(s,val,addr,0,1);
+        break;
+      }
+      case AIR_V128_BIN_RR: {
+        unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+        unsigned x=x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp0);
+        unsigned y=x64_read_xmm(s,f,a,L,v->c,x64_xmm_tmp1);
+        static const uint8_t code[]={0xdb,0xeb,0xef};
+        x64_pd_op(s,code[v->aux],x,y);
+        x64_movdqu_ldst(s,x,addr,0,1);
+        x64_store_result_gpr(s,a,L,i,addr);
+        break;
+      }
       case AIR_X64_V128_CMP: {
         unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
@@ -3480,8 +4327,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_cmp_rr(s, L->tmp2, L->tmp1);
         unsigned jle_ok = x64_jcc_rel32(s, 0xeu);
         /* Slow path: call AiwnBoundsFail(addr, width) */
-        x64_mov(s, x64_int_args[0], addr);
-        x64_imm(s, x64_int_args[1], (uint64_t)width);
+        unsigned fa0 = L->abi.n_int_args > 0 ? (unsigned)L->abi.int_args[0] : 0u;
+        unsigned fa1 = L->abi.n_int_args > 1 ? (unsigned)L->abi.int_args[1] : 2u;
+        x64_mov(s, fa0, addr);
+        x64_imm(s, fa1, (uint64_t)width);
         x64_imm(s, L->tmp0, f->bc_fail_fn);
         x64_call_reg(s, L->tmp0);
         unsigned ok_pc = s->len;
@@ -3576,8 +4425,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if (!is_tail && x64_parallel_call_ok(f, L, c)) {
           if (!x64_parallel_call(s, f, a, L, v, c, off)) return 0;
           if (scalar_result_used && !x64_call_result_feeds_ext(f, a, b, i)) {
-            if (c->ret_f64) x64_store_result_xmm(s, a, L, i, x64_result_xmm);
-            else x64_store_result_gpr(s, a, L, i, x64_result_gpr);
+            if (c->ret_f64) x64_store_result_xmm(s, a, L, i, x64_ret_xmm(L, 0));
+            else x64_store_result_gpr(s, a, L, i, x64_ret_gpr(L, 0));
           }
           break;
         }
@@ -3605,7 +4454,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
            callee-pointer/args carefully by staging any conflicting reg moves?
            Wait: a value whose last use is THIS call might be in a caller-saved reg!
            If we push or stage? Even cleaner: check if any reg arg is in a later target reg! */
-        unsigned nreg = c->nargs < x64_abi.n_arg_gprs ? c->nargs : x64_abi.n_arg_gprs;
+        unsigned nreg = c->nargs < L->abi.n_int_args ? c->nargs : L->abi.n_int_args;
         /* Push GPR reg args that live in caller-saved regs, then pop into target regs! */
         int gpr_pushed[X64_INLINE_GPR_ARGS] = {0};
         for (unsigned j = 0; j < nreg; j++) {
@@ -3616,13 +4465,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           }
         }
         for (int j = (int)nreg - 1; j >= 0; j--) {
-          if (gpr_pushed[j]) x64_pop(s, (unsigned)x64_int_args[j]);
+          if (gpr_pushed[j]) x64_pop(s, (unsigned)L->abi.int_args[j]);
         }
         for (unsigned j = 0; j < nreg; j++) {
           const AirCallArg *ca = &f->call_args[c->arg_start + j];
           if (!ca->is_f64 && !gpr_pushed[j]) {
-            unsigned r = x64_read_gpr(s, f, a, L, ca->val, (unsigned)x64_int_args[j]);
-            x64_mov(s, (unsigned)x64_int_args[j], r);
+            unsigned r = x64_read_gpr(s, f, a, L, ca->val, (unsigned)L->abi.int_args[j]);
+            x64_mov(s, (unsigned)L->abi.int_args[j], r);
           }
         }
         /* XMM reg args (0..3) */
@@ -3650,7 +4499,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned win_busy = 0;
           for (unsigned j = 0; j < nreg; j++) {
             if (!f->call_args[c->arg_start + j].is_f64)
-              win_busy |= 1u << (unsigned)x64_int_args[j];
+              win_busy |= 1u << (unsigned)L->abi.int_args[j];
           }
           if (a->reg[v->a] >= 0 && !(win_busy & (1u << (unsigned)a->reg[v->a]))) {
             x64_call_reg(s, (unsigned)a->reg[v->a]);
@@ -3688,7 +4537,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             }
             st_c+=(ca->on_stack.size+7)/8;
           } else if (ca->is_f64) {
-            if (xi_c < x64_abi.n_arg_xmms) {
+            if (xi_c < L->abi.n_fp_args) {
               xmm_arg_idx[nxmm_a++] = (int)j; xi_c++;
               have_full_xmm |= ca->is_f64==AIR_ARG_XMM128;
             }
@@ -3705,7 +4554,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
               st_c++;
             }
           } else {
-            if (gi_c < x64_abi.n_arg_gprs) { gpr_arg_idx[ngpr_a++] = (int)j; gi_c++; }
+            if (gi_c < L->abi.n_int_args) { gpr_arg_idx[ngpr_a++] = (int)j; gi_c++; }
             else {
               unsigned r = x64_read_gpr(s, f, a, L, ca->val, L->tmp0);
               x64_store_mem(s, 4 /* rsp */, x64_arg_home_bytes + (int32_t)st_c * x64_stack_slot, r, 8);
@@ -3715,7 +4564,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         /* Parallel-safe load of XMM register arguments before GPR args/callee
            staging: x64_read_xmm uses L->tmp0 for float immediates, which may
-           overlap x64_int_args when r10/r11/rax are pinned. */
+           overlap argument registers when r10/r11/rax are pinned. */
         /* A full-width XMM source is a GPR-held address. Snapshot it before
            parallel GPR setup can overwrite its address, and snapshot scalar
            XMM sources too so that loading an earlier vector cannot clobber one. */
@@ -3772,7 +4621,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         int need_rax_setup = x64_sysv_varg_uses_rax(f, c, (unsigned)nxmm_a);
         unsigned busy_mask = need_rax_setup ? (1u << 0) : 0u;
         for (int j = 0; j < ngpr_a; j++)
-          busy_mask |= 1u << (unsigned)x64_int_args[j];
+          busy_mask |= 1u << (unsigned)L->abi.int_args[j];
         /* Stage an indirect callee in a volatile register that is neither pinned
            nor an active argument/RAX register (never L->tmp1 unconditionally, since
            pinning r10/r11 promotes RCX to L->tmp1 and arg 4 overwrites it). Fall
@@ -3815,20 +4664,63 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
             }
           }
           for (int j = ngpr_a - 1; j >= 0; j--) {
-            if (gpr_pushed[j]) x64_pop(s, (unsigned)x64_int_args[j]);
+            if (gpr_pushed[j]) x64_pop(s, (unsigned)L->abi.int_args[j]);
           }
           for (int j = 0; j < ngpr_a; j++) {
             if (!gpr_pushed[j]) {
               unsigned vid = f->call_args[c->arg_start + (unsigned)gpr_arg_idx[j]].val;
-              unsigned r = x64_read_gpr(s, f, a, L, vid, (unsigned)x64_int_args[j]);
-              x64_mov(s, (unsigned)x64_int_args[j], r);
+              unsigned r = x64_read_gpr(s, f, a, L, vid, (unsigned)L->abi.int_args[j]);
+              x64_mov(s, (unsigned)L->abi.int_args[j], r);
             }
           }
         }
-        /* On the fallback path the allocator has already protected a
-         * dynamic count from the argument shuffle. Use RAX as scratch;
-         * L->tmp2 can be RDX when registers are pinned. */
-        if (need_rax_setup) x64_sysv_varg_rax(s, f, a, L, c, (unsigned)nxmm_a);
+        /* SysV vararg metadata: %al = number of XMM arg regs. The native
+           convention also mirrors the guest argc into %ah; a profile may
+           select another GPR or none. */
+        if (need_rax_setup) {
+          int8_t argc_reg = AIR_ABI_REG_AH; /* native default */
+          const AirAbiProfile *ap = f->abi_profile;
+          if (!ap && air_abi_profile_depth()) ap = air_abi_current_profile();
+          if (ap) argc_reg = ap->argc_reg;
+          int argc_gpr = -1;
+          if (argc_reg >= 0 && argc_reg < 16 && argc_reg != 0) {
+            argc_gpr = argc_reg;
+            for (unsigned j = 0; j < (unsigned)ngpr_a; j++)
+              if (L->abi.int_args[j] == argc_gpr) argc_gpr = -1;
+            if (argc_gpr == (int)callee_reg || argc_gpr == (int)L->tmp0 ||
+                argc_gpr == (int)L->tmp1 || argc_gpr == (int)L->tmp2 ||
+                x64_abi_saved_gpr(L, argc_gpr))
+              argc_gpr = -1;
+            for (unsigned j = 0; j < L->abi.n_ret_gprs; j++)
+              if (L->abi.ret_gprs[j] == argc_gpr) argc_gpr = -1;
+          }
+          if (argc_reg == AIR_ABI_REG_AH) {
+            if (c->has_vargc_val) {
+              unsigned vr = x64_read_gpr(s, f, a, L, c->vargc_val, 0 /* rax */);
+              x64_mov(s, 0 /* rax */, vr);
+              x64_alu_imm32(s, 4 /* and */, 0, 0xff);
+              x64_shift_imm(s, 4 /* shl */, 0, 8);
+              if (nxmm_a > 0) x64_alu_imm32(s, 1 /* or */, 0, nxmm_a);
+            } else {
+              uint64_t ax = ((uint64_t)(c->vargc_imm & 0xff) << 8) | (uint64_t)(nxmm_a & 0xff);
+              x64_imm(s, 0 /* rax */, ax);
+            }
+          } else {
+            /* No %ah mirror: %al still carries the XMM count. An argc GPR is
+             * materialized only when it cannot collide with an argument,
+             * staging, scratch, callee-saved or result register. */
+            if (argc_gpr >= 0) {
+              if (c->has_vargc_val) {
+                unsigned vr = x64_read_gpr(s, f, a, L, c->vargc_val, (unsigned)argc_gpr);
+                if (vr != (unsigned)argc_gpr) x64_mov(s, (unsigned)argc_gpr, vr);
+                x64_alu_imm32(s, 4 /* and */, (unsigned)argc_gpr, 0xff);
+              } else {
+                x64_imm(s, (unsigned)argc_gpr, (uint64_t)(c->vargc_imm & 0xff));
+              }
+            }
+            x64_imm(s, 0 /* rax */, (uint64_t)(nxmm_a & 0xff));
+          }
+        }
         if (is_tail) {
           x64_emit_epilogue_body(s, f, L);
           if (!c->is_short) {
@@ -3866,13 +4758,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           for(unsigned j=0;j<2;j++,abi>>=2){
             unsigned c1=abi&3;
             if(c1==AIR_ABI_INTEGER)
-              x64_store_mem(s,5,d+(int32_t)j*8,air_x64_sysv_profile.result_gprs[gi++],8);
+              x64_store_mem(s,5,d+(int32_t)j*8,x64_ret_gpr(L,gi++),8);
             else if(c1==AIR_ABI_SSE)
-              x64_movsd_store(s,5,d+(int32_t)j*8,air_x64_sysv_profile.result_xmms[xi++]);
+              x64_movsd_store(s,5,d+(int32_t)j*8,x64_ret_xmm(L,xi++));
           }
         } else if (scalar_result_used && !x64_call_result_feeds_ext(f, a, b, i)) {
-          if (c->ret_f64) x64_store_result_xmm(s, a, L, i, x64_result_xmm);
-          else x64_store_result_gpr(s, a, L, i, x64_result_gpr);
+          if (c->ret_f64) x64_store_result_xmm(s, a, L, i, x64_ret_xmm(L, 0));
+          else x64_store_result_gpr(s, a, L, i, x64_ret_gpr(L, 0));
         }
         break;
       }
@@ -3906,6 +4798,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         s->rejected_line=(unsigned)v->line;
         return 0;
       }
+      if(L->graph_splits && v->op==AIR_CALL && !x64_graph_call_bridge(s,f,a,L,b,i,1)) return 0;
       if(f->x64_debug&&v->debug_location&&s->len>debug_start)
         f->x64_debug(f->x64_debug_context,debug_start,v->debug_location);
     }
@@ -3915,6 +4808,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     off->end[k] = s->len;
     if (b->exit == AIR_RET) {
       if (!tail_returned) {
+        unsigned ret_g = x64_ret_gpr(L, 0), ret_x = x64_ret_xmm(L, 0);
         unsigned x87_count=air_x87_result_slots(f->sysv_ret_abi);
         if(x87_count){
           unsigned src=x64_read_gpr(s,f,a,L,b->result,L->tmp0);
@@ -3922,10 +4816,10 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           while(x87_count)x64_x87_mem(s,src,(int32_t)(--x87_count)*16,0);
         } else if(f->sysv_ret_abi==AIR_ABI_SSE128){
           unsigned src=x64_read_gpr(s,f,a,L,b->result,L->tmp0);
-          x64_movdqu_ldst(s,air_x64_sysv_profile.result_xmms[0],src,0,0);
+          x64_movdqu_ldst(s,ret_x,src,0,0);
         } else if(f->sysv_ret_abi){
           unsigned base=L->tmp0;
-          unsigned r0=air_x64_sysv_profile.result_gprs[0], r1=air_x64_sysv_profile.result_gprs[1];
+          unsigned r0=x64_ret_gpr(L,0), r1=x64_ret_gpr(L,1);
           if(base==r0||base==r1)base=L->tmp1;
           if(base==r0||base==r1)base=L->tmp2;
           unsigned src=x64_read_gpr(s,f,a,L,b->result,base);
@@ -3934,25 +4828,39 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           for(unsigned j=0;j<2;j++,abi>>=2){
             unsigned c1=abi&3;
             if(c1==AIR_ABI_INTEGER)
-              x64_load_mem(s,air_x64_sysv_profile.result_gprs[gi++],src,(int32_t)j*8,8,0);
+              x64_load_mem(s,x64_ret_gpr(L,gi++),src,(int32_t)j*8,8,0);
             else if(c1==AIR_ABI_SSE)
-              x64_movsd_load(s,air_x64_sysv_profile.result_xmms[xi++],src,(int32_t)j*8);
+              x64_movsd_load(s,x64_ret_xmm(L,xi++),src,(int32_t)j*8);
           }
         } else if (f->ret_f64) {
-          if (air_is_float_type(f->v[b->result].type)) {
-            unsigned xr = x64_read_xmm(s, f, a, L, b->result, x64_result_xmm);
-            x64_movapd(s, x64_result_xmm, xr);
-            x64_movq_f2i(s, x64_result_gpr, x64_result_xmm, f->use_avx);
+          if (air_is_xmm_type(f->v[b->result].type)) {
+            unsigned xr = x64_read_xmm(s, f, a, L, b->result, ret_x);
+            x64_movapd(s, ret_x, xr);
+            x64_movq_f2i(s, ret_g, ret_x, f->use_avx);
           } else {
-            unsigned gr = x64_read_gpr(s, f, a, L, b->result, x64_result_gpr);
-            x64_mov(s, x64_result_gpr, gr);
-            x64_movq_i2f(s, x64_result_xmm, x64_result_gpr, f->use_avx);
+            unsigned gr = x64_read_gpr(s, f, a, L, b->result, ret_g);
+            x64_mov(s, ret_g, gr);
+            x64_movq_i2f(s, ret_x, ret_g, f->use_avx);
           }
         } else {
-          unsigned gr = x64_read_gpr(s, f, a, L, b->result, x64_result_gpr);
-          x64_mov(s, x64_result_gpr, gr);
+          unsigned gr = x64_read_gpr(s, f, a, L, b->result, ret_g);
+          x64_mov(s, ret_g, gr);
         }
-        x64_emit_epilogue(s, f, L);
+        int share = (f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) &&
+                    !L->leaf_noframe && shared_epilogue != UINT32_MAX &&
+                    shared_epilogue_bytes > 5 && x64_cold_return(f, k);
+        if (share) {
+          unsigned site = x64_jmp_rel32(s);
+          x64_patch_rel32(s, site, (int32_t)(shared_epilogue - (site + 4)));
+        } else {
+          unsigned start = s->len;
+          x64_emit_epilogue(s, f, L);
+          if ((f->x64_opt_flags & AIR_X64_OPT_SHARED_EPILOGUE) &&
+              !L->leaf_noframe && shared_epilogue == UINT32_MAX) {
+            shared_epilogue = start;
+            shared_epilogue_bytes = s->len - start;
+          }
+        }
       }
     } else if (b->exit == AIR_JMP) {
       if (pgo_order) {
@@ -3976,9 +4884,9 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_emit_masked_branch(s, f, a, L, b);
         site = s->len - 4;
         invert = 0;
-      } else if (fused_cmp >= 0) {
-        const AirValue *cv = &f->v[fused_cmp];
-        x64_cmp_value(s, f, a, L, cv);
+      } else if (fused_cmp >= 0 || flags_copy >= 0) {
+        const AirValue *cv = &f->v[b->result];
+        if (flags_copy < 0) x64_cmp_value(s, f, a, L, cv);
         unsigned cc = x64_cc_from_air((AirCc)cv->aux);
         site = x64_jcc_rel32(s, invert ? (cc ^ 1u) : cc);
       } else {
@@ -4065,6 +4973,6 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
 
 /* Embedded consumers may need every offset for debugger line maps. */
 static inline int x64_generate(AirFunction *f, const AirAllocation *a,
-                               const X64Layout *layout, AirOffsets *off, X64Stream *s) {
+                               X64Layout *layout, AirOffsets *off, X64Stream *s) {
   return x64_generate_mode(f, a, layout, off, s, 1);
 }

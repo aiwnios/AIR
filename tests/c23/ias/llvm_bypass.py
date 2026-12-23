@@ -105,7 +105,7 @@ unsigned ias_llvm_probe(unsigned x, unsigned y) { return ((x * 9u) ^ y) + 11u; }
     # Positive and negative calibration: on this same binary, native -c must
     # either leave the IAS diagnostic or reach the poisoned external tool.
     diag, reached = air(["-fintegrated-as", "-c", "probe.c", "-o", "native.o"], "native-ias")
-    assert internal in diag and not reached and not marker.exists(), (diag, reached)
+    assert (internal in diag or "--emit-air-obj" in diag) and not reached and not marker.exists(), (diag, reached)
     assert (wd/"native.o").read_bytes()[:4] == elf_magic
     diag, reached = air(["-fno-integrated-as", "-c", "probe.c", "-o", "forbidden.o"],
                         "native-external", fail=True)

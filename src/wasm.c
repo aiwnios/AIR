@@ -339,15 +339,17 @@ static unsigned memop(int store,unsigned aux,unsigned t) {
 
 static void wasm_emit_imm(Wasm *w,const AirValue *v) {
   unsigned t=wt(v->type);
-  if (t==W_I64 && w->relocs && v->imm>=AIR_WASM_TABLE_ADDR_BASE) {
+  if (v->symbol_kind==AIR_SYMBOL_WASM_TABLE) {
     /* Function address: a 10-byte padded LEB placeholder (lld rewrites
-       table indices as full-width i64 LEBs) for the table-index reloc. */
+       table indices as full-width i64 LEBs) for the table-index reloc.
+       The tag, not the numeric magnitude, decides this is a symbol. A
+       tagged value outside object emission has no relocation channel. */
+    if (t!=W_I64 || !w->relocs) { w->failed=1; return; }
     put(w,0x42);
     unsigned site=(unsigned)w->len;
     for (unsigned j=0;j<9;j++) put(w,0x80);
     put(w,0);
-    wasm_record_reloc(w,AIR_RELOC_WASM_TABLE,site,
-                      (unsigned)(v->imm-AIR_WASM_TABLE_ADDR_BASE));
+    wasm_record_reloc(w,AIR_RELOC_WASM_TABLE,site,v->symbol_id);
     return;
   }
   if (t==W_I64) iconst(w,0x42,v->imm);
@@ -448,6 +450,9 @@ static void call_args(Wasm *w,const AirFunction *f,const AirCall *call,
   for (unsigned j=call->nargs;j<fixed_argc;j++) iconst(w,0x42,0);
 }
 
+/* One call_indirect signature in the type section. */
+typedef struct { unsigned nparams; AirType ret; AirType *params; } WasmCallType;
+
 typedef struct {
   const AirWasmJitOptions *opt;
   ResolvedWasmProfile prof;
@@ -455,10 +460,35 @@ typedef struct {
   const unsigned *call_type;   /* per call id, UINT_MAX when unresolved */
   const unsigned *call_nparams;
   const unsigned *direct; /* verified module function index for each short call */
+  const WasmCallType *standard_types; /* non-NULL only for an ordinary module */
+  const uint8_t *standard_params;    /* type-zero Wasm parameter kinds */
 } WasmCalls;
 
-/* One call_indirect signature in the type section. */
-typedef struct { unsigned nparams; AirType ret; AirType *params; } WasmCallType;
+/* Standard modules have a normal typed function table, not a HolyC
+ * word-ABI table. Argument and result types are verified before emitting. */
+static void call_standard(Wasm *w,const AirFunction *f,const AirCall *call,
+                          const unsigned *ssa_loc,unsigned id,unsigned call_id,
+                          const WasmCalls *calls) {
+  unsigned type=calls->call_type[call_id];
+  if (type==UINT_MAX) type=0;
+  unsigned count=type ? calls->standard_types[type-1].nparams : f->argc;
+  for (unsigned j=0;j<call->nargs;j++)
+    wasm_get(w,f,ssa_loc,f->call_args[call->arg_start+j].val);
+  for (unsigned j=call->nargs;j<count;j++) {
+    unsigned kind=type ? wt(calls->standard_types[type-1].params[j]) : calls->standard_params[j];
+    if (kind==W_I64) iconst(w,0x42,0);
+    else {
+      put(w,kind==W_F32?0x43:0x44);
+      for (unsigned k=0;k<(kind==W_F32?4u:8u);k++) put(w,0);
+    }
+  }
+  /* A standard table is table32 even if its module memory is memory64;
+   * check the full AIR index before converting, rather than wrapping. */
+  wasm_get(w,f,ssa_loc,id); iconst(w,0x42,UINT64_C(1)<<32); put(w,0x5a);
+  put(w,0x04); put(w,0x40); put(w,0); put(w,0x0b);
+  wasm_get(w,f,ssa_loc,id); put(w,0xa7);
+  put(w,0x11); uleb(w,type); uleb(w,0);
+}
 
 static void call_bridge(Wasm *w,const AirFunction *f,const AirCall *call,
                          const unsigned *ssa_loc,unsigned id,unsigned import_id,unsigned fixed_argc) {
@@ -764,6 +794,10 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned blk_start,unsigned i
     for (unsigned j=0;j<call->nargs;j++) {
       const AirCallArg *arg=&f->call_args[call->arg_start+j];
       if ((wt(f->v[arg->val].type)!=W_I64)!=!!arg->is_f64) return 0;
+    }
+    if (calls->standard_types) {
+      call_standard(w,f,call,ssa_loc,v->a,(unsigned)v->aux,calls);
+      break;
     }
     if (frame_cell!=UINT_MAX)
       enter_nested(w,frame_top,frame_cell,(unsigned)f->frame_size);
@@ -1427,12 +1461,24 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
                         AirRelocs *relocs, AirCompileError *error,const AirWasmJitOptions *poll,
                         int bundle, const unsigned *direct) {
   const int body_only=bundle || direct;
+  const int standard_calls=!aux && !body_only && f->ncalls && poll && poll->call_signature;
   if (!air_nonvolatile_target(f,error)) return 0;
   ResolvedWasmProfile prof=resolve_wasm_profile(poll);
-  if ((!poll && f->is_vararg) ||
+  if (((!poll || standard_calls) && f->is_vararg) ||
       (!aux && f->ncalls && !direct && !(poll && poll->call_signature)) ||
       f->nasms || f->npins || f->bc_fail_fn)
     return air_compile_fail(error,"wasm does not support native ABI, calls, raw code or host bounds callbacks",0);
+  /* Wasm is a stack machine: arguments are locals and call operands are
+   * pushed. A client profile may describe that model (push_all_args) but
+   * cannot request a register argument file. Stack alignment is not consumed
+   * because the linear-memory stack is guest-managed. */
+  {
+    AirAbiProfile abi;
+    if (air_abi_resolve_for_function(f, &abi)) {
+      const char *why_abi = air_abi_stack_machine_reject(&abi);
+      if (why_abi) return air_compile_fail(error, why_abi, 0);
+    }
+  }
   if ((aux && prof.fixed_word_argc>1000u) ||
       f->argc>(aux?prof.fixed_word_argc:1000u) ||
       (uint64_t)f->argc+f->nv+f->nvars>=50000 || f->nb>4096 || f->ncalls>4096)
@@ -1454,6 +1500,9 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   unsigned ncall_types=0;
   unsigned *try_depth=NULL;
   WasmRegion *regions=NULL;
+  /* Diagnostic exits can run before relayout is attempted. */
+  AirBlock *original_blocks=NULL;
+  unsigned *wasm_fall=NULL;
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI && !scratch_count) scratch_count=1;
@@ -1467,7 +1516,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       const AirCall *c=&f->calls[v->aux];
       unsigned t=wt(v->type);
       int per_call=poll && poll->call_signature;
-      if (c->is_short || (!poll && (c->is_vararg || c->has_vargc_val || c->vargc_imm)) ||
+      if (c->is_short || ((!poll || standard_calls) && (c->is_vararg || c->has_vargc_val || c->vargc_imm)) ||
           (!per_call && c->nargs>prof.fixed_word_argc) ||
           (!per_call && ((t!=W_I64)!=!!c->ret_f64))) {
         why="unsupported wasm table call signature"; line=(unsigned)v->line; goto fail;
@@ -1480,6 +1529,19 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     }
     pt[v->imm]=(uint8_t)t;
   }
+  for (unsigned i=0;i<f->argc;i++) if (!pt[i]) {
+    if (f->param_f64[i]) { why="unused floating wasm argument lacks a type"; goto fail; }
+    pt[i]=W_I64;
+  }
+  for (unsigned k=0;k<f->nb;k++) if (f->block[k].exit==AIR_RET) {
+    const AirBlock *b=&f->block[k];
+    unsigned t=wt(f->v[b->result].type);
+    if ((rt && rt!=t) || ((t!=W_I64)!=!!f->ret_f64)) {
+      why="inconsistent wasm return type"; line=(unsigned)b->line; goto fail;
+    }
+    rt=t;
+  }
+  if (!rt) rt=f->ret_f64 ? W_F64 : W_I64;
   /* Resolve each call site's signature before the type section is written,
    * so call_indirect can reference a deduped per-signature type index. */
   if (poll && poll->call_signature) {
@@ -1505,13 +1567,29 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       const AirValue *v=&f->v[vi];
       if (v->op!=AIR_CALL || v->aux>=f->ncalls) continue;
       AirWasmCallSig sig={0};
-      if (!poll->call_signature(poll->call_signature_ctx,f,vi,&f->calls[v->aux],&sig))
-        continue;
-      if (f->calls[v->aux].nargs>sig.nparams) {
+      const AirCall *call=&f->calls[v->aux];
+      int resolved=poll->call_signature(poll->call_signature_ctx,f,vi,call,&sig);
+      if (standard_calls) {
+        unsigned nargs=resolved?sig.nparams:f->argc;
+        unsigned rtype=resolved?wt(sig.ret):rt;
+        if ((resolved && nargs && !sig.params) || call->nargs>nargs ||
+            wt(v->type)!=rtype) {
+          why="call does not match the Wasm signature"; line=(unsigned)v->line; goto fail;
+        }
+        for (unsigned j=0;j<call->nargs;j++) {
+          unsigned actual=wt(f->v[f->call_args[call->arg_start+j].val].type);
+          unsigned expected=resolved?wt(sig.params[j]):pt[j];
+          if (actual!=expected) {
+            why="call argument does not match the Wasm signature"; line=(unsigned)v->line; goto fail;
+          }
+        }
+      }
+      if (!resolved) continue;
+      if (call->nargs>sig.nparams) {
         why="call pushes more arguments than the callee signature"; line=(unsigned)v->line; goto fail;
       }
       unsigned found=UINT_MAX;
-      if (!provided && !bundle && sig.nparams==f->argc && wt(sig.ret)==rt) {
+      if (standard_calls && !provided && sig.nparams==f->argc && wt(sig.ret)==rt) {
         int same=1;
         for (unsigned j=0;j<sig.nparams;j++) if (wt(sig.params[j])!=pt[j]) { same=0; break; }
         if (same) found=0;
@@ -1521,7 +1599,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
           int same=1;
           for (unsigned j=0;j<sig.nparams;j++)
             if (wt(call_types[t].params[j])!=wt(sig.params[j])) { same=0; break; }
-          if (same) found=t;
+          if (same) found=t+(unsigned)standard_calls;
         }
       if (found==UINT_MAX && provided) {
         why="call signature is missing from the module type list";
@@ -1532,7 +1610,8 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         if (sig.nparams&&!copy) { why="cannot allocate wasm call types"; goto fail; }
         if (sig.nparams) memcpy(copy,sig.params,sig.nparams*sizeof *copy);
         call_types[ncall_types]=(WasmCallType){sig.nparams,sig.ret,copy};
-        found=ncall_types++;
+        found=ncall_types+(unsigned)standard_calls;
+        ++ncall_types;
       }
       if (call_type[v->aux]==UINT_MAX) {
         call_type[v->aux]=found;
@@ -1581,19 +1660,6 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       }
     }
   }
-  for (unsigned i=0;i<f->argc;i++) if (!pt[i]) {
-    if (f->param_f64[i]) { why="unused floating wasm argument lacks a type"; goto fail; }
-    pt[i]=W_I64;
-  }
-  for (unsigned k=0;k<f->nb;k++) if (f->block[k].exit==AIR_RET) {
-    const AirBlock *b=&f->block[k];
-    unsigned t=wt(f->v[b->result].type);
-    if ((rt && rt!=t) || ((t!=W_I64)!=!!f->ret_f64)) {
-      why="inconsistent wasm return type"; line=(unsigned)b->line; goto fail;
-    }
-    rt=t;
-  }
-  if (!rt) rt=f->ret_f64 ? W_F64 : W_I64;
   wasm_propagate_frame_vars(f);
   if (!air_optimize_target(f,&alloc,0)) { why="wasm shared optimization failed"; goto fail; }
   /* Run the shared SSA/mem2reg pass before encoding so -O0 does not keep
@@ -1683,17 +1749,16 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   }
   int dispatch=has_try;
   for (unsigned k=0;k<f->nb && !dispatch;k++) dispatch=backedge(f,k);
-  AirBlock *original_blocks=NULL;
-  unsigned *wasm_fall=NULL;
   if (dispatch && !has_try && poll && poll->plain_indirect_calls) wasm_fall=wasm_relayout(f,&original_blocks);
   if (dispatch && !has_try && (regions=structured_loops(f))) dispatch=0;
-  const int jit_calls=poll && f->ncalls;
+  const int jit_calls=poll && f->ncalls && !standard_calls;
   const int host_calls=jit_calls && poll->guest_base;
   const int suspending=polling || host_calls;
   const int host_sig=suspending || jit_calls;
   unsigned import_fns=(unsigned)framed;
   WasmCalls calls={.opt=poll,.prof=prof,.jit=UINT_MAX,.host=UINT_MAX,.suspend=UINT_MAX,
-                   .call_type=call_type,.call_nparams=call_nparams,.direct=direct};
+                   .call_type=call_type,.call_nparams=call_nparams,.direct=direct,
+                   .standard_types=standard_calls?call_types:NULL,.standard_params=pt};
   if (suspending) calls.suspend=import_fns++;
   if (jit_calls) calls.jit=import_fns++;
   if (host_calls) calls.host=import_fns++;
@@ -1708,12 +1773,12 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   unsigned tag_type=2+(unsigned)framed+(unsigned)host_sig;
   unsigned catch_type=bundle?4:tag_type+1;
   size_t mark=0, body=0;
-  int standalone_frame=framed && !aux && !poll;
+  int standalone_frame=framed && !aux && (!poll || standard_calls);
   if (!body_only) {
     const uint8_t header[]={0,0x61,0x73,0x6d,1,0,0,0};
     for (unsigned i=0;i<sizeof header;i++) put(&w,header[i]);
     mark=section(&w,1);
-    put(&w,aux?tag_type+(unsigned)needs_tag+(unsigned)has_try:(1u+ncall_types)); put(&w,0x60);
+    uleb(&w,aux?tag_type+(unsigned)needs_tag+(unsigned)has_try:(1u+ncall_types)); put(&w,0x60);
     uleb(&w,nargs);
     for (unsigned i=0;i<nargs;i++) put(&w,aux?W_I64:pt[i]);
     put(&w,1); put(&w,aux?W_I64:rt);
@@ -1753,6 +1818,12 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       if (needs_tag) {
         wasm_import(&w,prof.import_module,prof.exn_tag_sym,4); put(&w,0); put(&w,tag_type);
       }
+      size_finish(&w,mark);
+    }
+    if (standard_calls) {
+      mark=section(&w,2); put(&w,1);
+      wasm_import(&w,prof.import_module,prof.table_sym,1);
+      put(&w,0x70); put(&w,0); uleb(&w,0); /* unbounded funcref table32 */
       size_finish(&w,mark);
     }
     mark=section(&w,3); put(&w,aux?2:1); put(&w,0);
@@ -1873,7 +1944,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   unsigned poll_ctr=pc+(unsigned)dispatch;
   unsigned scratch=poll_ctr+(unsigned)polling;
   unsigned top=framed?scratch+scratch_count:UINT_MAX;
-  unsigned cell=framed && poll ? top+1 : UINT_MAX;
+  unsigned cell=framed && poll && !standard_calls ? top+1 : UINT_MAX;
   unsigned cookie=has_try?cell+1:UINT_MAX, resume=cookie+1, exn=resume+1;
   emit_locals(&w,f,nfslots,frame_fp,max_i64,max_f32,max_f64,
               dispatch,polling,scratch_count,framed,cell!=UINT_MAX,has_try);
@@ -1884,7 +1955,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     if(nlocals&&!w.alias){ why="cannot allocate wasm local aliases"; goto fail; }
     for(unsigned i=0;i<nlocals;i++) w.alias[i]=i;
   }
-  if (framed) leaf_frame(&w,top,(unsigned)f->frame_size,cell,poll!=NULL,bundle?3:0,standalone_frame);
+  if (framed) leaf_frame(&w,top,(unsigned)f->frame_size,cell,poll!=NULL && !standard_calls,bundle?3:0,standalone_frame);
   if (has_try) {
     put(&w,0x03); put(&w,0x40); /* exception reentry */
     put(&w,0x02); put(&w,catch_type);
