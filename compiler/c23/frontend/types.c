@@ -1890,7 +1890,10 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
       else {f->offset=(startbit/unit)*storage_align; f->bit_offset=(unsigned)(startbit%unit);}
       finish=startbit+width;
     } else {
-      startbit=roundup(startbit,a*8);f->offset=startbit/8;finish=startbit+(size_t)ft->size*8;
+      /* a is the member alignment and can be as large as UINT_MAX. Compute
+         the bit alignment in size_t: a*8 in 32 bits wraps to zero for
+         alignments >= 2^29 and roundup() would divide by zero. */
+      startbit=roundup(startbit,(size_t)a*8);f->offset=startbit/8;finish=startbit+(size_t)ft->size*8;
     }
     if(finish>endbits)endbits=finish;
     if(finish>((uint64_t)UINT_MAX)*8)fe_error(start.loc,"record too large");
