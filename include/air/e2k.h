@@ -11,8 +11,9 @@
 #endif
 
 /* Opt-in E2K backend optimization flags (AirFunction.e2k_opt_flags).
- * Zero retains legacy stock behavior. Individual bits can be toggled
- * independently from c/e2kconfig.h or runtime environment overrides. */
+ * Zero retains legacy stock behavior. AIR reads no environment variable and
+ * has no in-tree policy producer: embedders (Aiwnios) set the bits on the
+ * AirFunction they hand to the backend, and unit tests set them directly. */
 enum {
   AIR_E2K_OPT_ALLOC_RR    = 1u << 0, /* Anti-dep RR GPR allocation + 192-GPR pool */
   AIR_E2K_OPT_GREG_SPILL  = 1u << 1, /* Local-global %g18..%g31 scratch/spill + hot AirVars */

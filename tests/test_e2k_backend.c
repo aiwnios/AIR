@@ -963,6 +963,42 @@ static void invalid_memory_modes(void) {
   }
 }
 
+/* Every AIR_E2K_OPT_* bit must survive the producer path (an embedder or a
+ * test setting AirFunction.e2k_opt_flags) and still yield a valid image. The
+ * bits are independent, so set them one at a time and then all together. */
+static void opt_flag_producers(void) {
+  test_name = "each E2K opt flag is a usable producer";
+  static const uint32_t flags[] = {
+    AIR_E2K_OPT_ALLOC_RR, AIR_E2K_OPT_GREG_SPILL, AIR_E2K_OPT_V5_PIPES,
+    AIR_E2K_OPT_SCHED_L1, AIR_E2K_OPT_SCHED_L2, AIR_E2K_OPT_IFCONV,
+    AIR_E2K_OPT_IPD_POLICY, AIR_E2K_OPT_ADDR_FOLD, AIR_E2K_OPT_FP_OPT,
+    AIR_E2K_OPT_CALLEE_SAVED, AIR_E2K_OPT_TCO, AIR_E2K_OPT_PLS_PRED,
+    AIR_E2K_OPT_HW_LOOP,
+  };
+  AirValue v[] = {ARG(0), ARG(1), BIN(ADD,0,1), IMM(3), BIN(MUL,2,3)};
+  AirBlock b[] = {RET(0,5,4)};
+  AirFunction f = FN(v,b,2);
+  f.e2k_opt_flags = 0;
+  Image base = build(&f, NULL, 0);
+  unsigned changed = 0;
+  uint32_t all = 0;
+  for (unsigned i = 0; i < COUNT(flags); ++i) {
+    f.e2k_opt_flags = flags[i];
+    Image image = build(&f, NULL, 0);
+    size_t common = image.stats.code_bytes < base.stats.code_bytes
+        ? image.stats.code_bytes : base.stats.code_bytes;
+    if (image.stats.code_bytes != base.stats.code_bytes ||
+        memcmp(image.entry, base.entry, common)) ++changed;
+    all |= flags[i];
+    release(image);
+  }
+  f.e2k_opt_flags = all;
+  Image combined = build(&f, NULL, 0);
+  release(combined);
+  release(base);
+  CHECK(changed > 0);
+}
+
 int main(void) {
   volatile_backend_option();
   invalid_memory_modes();
@@ -979,6 +1015,7 @@ int main(void) {
   failures();
   coalesce_live_alias_conflict();
   ifconv_promoted_frame_reg();
+  opt_flag_producers();
   printf("e2k: %u compiled images, %u guest executions, rejection paths passed\n",
          builds, executions);
   return 0;
