@@ -36,6 +36,7 @@ typedef struct AirLlvmOptions {
   int no_red_zone;       /* 1 = emit "no-red-zone" attribute. */
   int tls_fs_segment;    /* 0 = %gs (addrspace(256)), 1 = %fs (addrspace(257)). */
   int win64_cc;          /* 1 = emit win64cc on function definitions & calls. */
+  int tls_aarch64_x28;   /* 1 = AArch64 reserved x28 TLS (+reserve-x28, ldr [x28,#off]). */
 } AirLlvmOptions;
 
 /* Emit an AirFunction as a complete LLVM IR `define ... { ... }` function into

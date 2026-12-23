@@ -146,8 +146,9 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
     int is_f64 = f->param_f64 && f->param_f64[i];
     lb_printf(&buf, "%s%s %%p%u", i ? ", " : "", is_f64 ? "double" : "i64", i);
   }
-  lb_printf(&buf, ") \"frame-pointer\"=\"all\"%s {\nentry:\n",
-            opts->no_red_zone ? " \"no-red-zone\"" : "");
+  lb_printf(&buf, ") \"frame-pointer\"=\"all\"%s%s {\nentry:\n",
+            opts->no_red_zone ? " \"no-red-zone\"" : "",
+            opts->tls_aarch64_x28 ? " \"target-features\"=\"+reserve-x28\"" : "");
 
   /* Logical frame alloca: covers [-frame_size .. +neg_span + 16 + extra_frame]. */
   int64_t frame_neg = f->frame_size > 0 ? (int64_t)f->frame_size : 0;
@@ -686,10 +687,16 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
         break;
       }
       case AIR_SEG_LOAD: {
-        unsigned as = opts->tls_fs_segment ? 257u : 256u;
-        lb_printf(&buf, "  %%sg%u = inttoptr i64 %llu to ptr addrspace(%u)\n"
-                        "  %%v%u = load i64, ptr addrspace(%u) %%sg%u, align 8\n",
-                  i, (unsigned long long)v->imm, as, i, as, i);
+        if (opts->tls_aarch64_x28) {
+          lb_printf(&buf,
+                    "  %%v%u = call i64 asm \"ldr $0, [x28, #$1]\", \"=r,i\"(i64 %llu)\n",
+                    i, (unsigned long long)v->imm);
+        } else {
+          unsigned as = opts->tls_fs_segment ? 257u : 256u;
+          lb_printf(&buf, "  %%sg%u = inttoptr i64 %llu to ptr addrspace(%u)\n"
+                          "  %%v%u = load i64, ptr addrspace(%u) %%sg%u, align 8\n",
+                    i, (unsigned long long)v->imm, as, i, as, i);
+        }
         break;
       }
       case AIR_MEMCPY_SMALL: {
@@ -1244,58 +1251,7 @@ const char *air_llvm_intrinsics_str(void) {
          "declare i64 @llvm.ctlz.i64(i64, i1)\n"
          "declare i32 @llvm.ctlz.i32(i32, i1)\n"
          "declare void @llvm.trap()\n"
-         "attributes #1 = { returns_twice }\n"
-         "attributes #2 = { \"no-builtins\" }\n"
-         "define dso_local ptr @memmove(ptr %d, ptr %s, i64 %n) #2 {\n"
-         "entry:\n"
-         "  %z = icmp eq i64 %n, 0\n"
-         "  br i1 %z, label %done, label %chk\n"
-         "chk:\n"
-         "  %di = ptrtoint ptr %d to i64\n"
-         "  %si = ptrtoint ptr %s to i64\n"
-         "  %bwd = icmp ugt i64 %di, %si\n"
-         "  br i1 %bwd, label %bloop, label %floop\n"
-         "floop:\n"
-         "  %fi = phi i64 [ 0, %chk ], [ %fn, %floop ]\n"
-         "  %fs = getelementptr inbounds i8, ptr %s, i64 %fi\n"
-         "  %fd = getelementptr inbounds i8, ptr %d, i64 %fi\n"
-         "  %fb = load i8, ptr %fs, align 1\n"
-         "  store i8 %fb, ptr %fd, align 1\n"
-         "  %fn = add i64 %fi, 1\n"
-         "  %fc = icmp ult i64 %fn, %n\n"
-         "  br i1 %fc, label %floop, label %done\n"
-         "bloop:\n"
-         "  %bi = phi i64 [ %n, %chk ], [ %bn, %bloop ]\n"
-         "  %bn = sub i64 %bi, 1\n"
-         "  %bs = getelementptr inbounds i8, ptr %s, i64 %bn\n"
-         "  %bd = getelementptr inbounds i8, ptr %d, i64 %bn\n"
-         "  %bb = load i8, ptr %bs, align 1\n"
-         "  store i8 %bb, ptr %bd, align 1\n"
-         "  %bc = icmp ne i64 %bn, 0\n"
-         "  br i1 %bc, label %bloop, label %done\n"
-         "done:\n"
-         "  ret ptr %d\n"
-         "}\n"
-         "define dso_local ptr @memcpy(ptr %d, ptr %s, i64 %n) #2 {\n"
-         "  %r = call ptr @memmove(ptr %d, ptr %s, i64 %n)\n"
-         "  ret ptr %r\n"
-         "}\n"
-         "define dso_local ptr @memset(ptr %d, i32 %c, i64 %n) #2 {\n"
-         "entry:\n"
-         "  %z = icmp eq i64 %n, 0\n"
-         "  br i1 %z, label %done, label %loop\n"
-         "loop:\n"
-         "  %i = phi i64 [ 0, %entry ], [ %nx, %loop ]\n"
-         "  %p = getelementptr inbounds i8, ptr %d, i64 %i\n"
-         "  %b = trunc i32 %c to i8\n"
-         "  store i8 %b, ptr %p, align 1\n"
-         "  %nx = add i64 %i, 1\n"
-         "  %go = icmp ult i64 %nx, %n\n"
-         "  br i1 %go, label %loop, label %done\n"
-         "done:\n"
-         "  ret ptr %d\n"
-         "}\n"
-         "@llvm.compiler.used = appending global [3 x ptr] [ptr @memmove, ptr @memcpy, ptr @memset], section \"llvm.metadata\"\n\n";
+         "attributes #1 = { returns_twice }\n\n";
 }
 
 void air_emit_llvm_intrinsics(FILE *out) {
