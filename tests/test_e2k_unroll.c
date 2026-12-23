@@ -527,6 +527,10 @@ int main(int argc,char **argv) {
     }
     if (variant==1) b.f.is_aot=1;
     if (variant==2) {
+      /* The padded tail block is deliberately unreachable. Keep it so the
+       * JIT_SMALL size gate - not the unreachable-block cleanup policy - is
+       * what this variant measures. */
+      b.f.x64_opt_flags|=AIR_X64_OPT_NO_CFG_CLEANUP;
       while (b.f.nv<=48) put(&b,(AirValue){.op=AIR_NOP});
       close(&b,AIR_RET,0,imm(&b,0));
     }
