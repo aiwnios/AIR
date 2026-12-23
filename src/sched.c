@@ -1079,10 +1079,14 @@ static int ae_known_nonnegative(const AeGraph *ae, uint16_t id, unsigned depth) 
   if (id == AE_NONE) return 0;
   const AeNode *n = ae_node(ae, id);
   if (ae_is_const(n)) return (ae_imm(ae, id) >> 63) == 0;
+  /* An opaque node keeps only its opcode tag: its operands are outside this
+   * window and are not bound here, so nothing about its bits is known. */
+  if (ae_is_opaque(n)) return 0;
   AirOp op = ae_op(n);
   if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO || op == AIR_ZEXT)
     return 1;
-  if (op == AIR_SHR && ae_is_const(ae_node(ae, n->b))) return 1;
+  if (op == AIR_SHR && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
+    return 1;
   if (!depth) return 0;
   if (op == AIR_AND && n->a != AE_NONE && n->b != AE_NONE) {
     if (ae_is_const(ae_node(ae, n->a))) return (ae_imm(ae, n->a) >> 63) == 0;

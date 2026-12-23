@@ -3501,7 +3501,44 @@ static void check_extension_fold_u32(void) {
   for (unsigned i = 0; i < f.nv; i++) assert(f.v[i].op != AIR_ZEXT);
 }
 
+/* A value from outside the e-graph window is opaque: it keeps its opcode tag
+ * but has no operand payload. Known-bits queries must not read n->a/n->b
+ * through it. The early SHR is live at the late ICMP but outside its window. */
+static void check_opaque_known_nonnegative(void) {
+  enum { N = 400 };
+  static AirValue v[N];
+  unsigned n = 0;
+  v[n++] = (AirValue){.op=AIR_ARG, .type=AIR_U64, .imm=0};
+  v[n++] = (AirValue){.op=AIR_ARG, .type=AIR_U64, .imm=1};
+  v[n++] = (AirValue){.op=AIR_IMM, .type=AIR_U64, .imm=1};
+  unsigned shr = n;
+  v[n++] = (AirValue){.op=AIR_SHR, .type=AIR_U64, .a=0, .b=2};
+  unsigned prev = 0;
+  while (n < N - 3) {
+    v[n] = (AirValue){.op=AIR_AND, .type=AIR_U64, .a=prev, .b=1};
+    prev = n++;
+  }
+  unsigned cmp = n;
+  v[n++] = (AirValue){.op=AIR_ICMP, .type=AIR_U64, .a=shr, .b=1,
+                      .aux=AIR_CC_SLT};
+  v[n++] = (AirValue){.op=AIR_ADD, .type=AIR_U64, .a=cmp, .b=2};
+  AirBlock b = {.end=n, .exit=AIR_RET, .result=n-1};
+  uint8_t param_f64[] = {0, 0};
+  uint32_t counts[] = {100};
+  AirFunction f = {
+    .v=v, .nv=n, .vcap=N,
+    .block=&b, .nb=1, .bcap=1,
+    .param_f64=param_f64, .argc=2, .is_aot=1, .block_counts=counts
+  };
+  AirSchedStats stats = {0};
+  assert(air_valid(&f));
+  assert(air_schedule(&f, NULL, AIR_TARGET_X64_SYSV, AIR_SCHED_MODE_EGRAPH,
+                      &stats));
+  assert(air_valid(&f));
+}
+
 int main(void) {
+  check_opaque_known_nonnegative();
   check_canonical_boolean_result();
   check_extension_fold_u32();
   const uint64_t high32=UINT32_C(0x80000000);
