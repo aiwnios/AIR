@@ -226,10 +226,13 @@ typedef struct {
   /* Fixed-offset ABI descriptor; later fields are appended after it. */
   AirTierAbi abi;
   /* Counted-loop vectorization on the Tier-1/Tier-2 optimized IR.
-   * 0 = default (enabled), > 0 = enabled, < 0 = disabled. */
+   * 0 = default (enabled), > 0 = enabled, < 0 = disabled.
+   * The defaults are per tier: Tier 1 caps at 2 chunks, 48 values, 1 loop and
+   * 512 total values; Tier 2 is the aggressive tier with 4 chunks, 1024
+   * values, 4 loops and 4096 total. */
   int vectorize_loops;
-  uint8_t vectorize_unroll;      /* 0 = default 2 chunks. */
-  uint16_t vectorize_max_values; /* 0 = default 48 new IR values. */
+  uint8_t vectorize_unroll;      /* 0 = per-tier default (T1 2, T2 4 chunks). */
+  uint16_t vectorize_max_values; /* 0 = per-tier default (T1 48, T2 1024 values). */
 } AirTierConfig;
 
 /* Frozen offsets of the ABI descriptors. Never move these: a caller built

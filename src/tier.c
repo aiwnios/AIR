@@ -1105,11 +1105,10 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
   if (ok) tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints, NULL);
   if (ok) {
     opt_f->use_cfg_analysis = 1;
-    /* Owner policy: counted-loop vectorization is on at Tier 1/2 with the
-       capped JIT shape (unroll 2, at most 48 new values by default). */
+    /* Owner policy: counted-loop vectorization is on at Tier 1 and Tier 2.
+       Tier 2 is the aggressive tier: several loops, full unroll, a real
+       per-function budget. Tier 1 stays capped (set in tier_promote_t1). */
     if (te->vectorize_loops >= 0) {
-      /* Tier 2 is the aggressive tier: several loops, full unroll, a real
-       * per-function budget. Tier 1 stays capped (set in tier_promote_t1). */
       opt_f->loop_vectorize = 1;
       opt_f->loop_vectorize_unroll =
           te->vectorize_unroll ? te->vectorize_unroll : 4;
