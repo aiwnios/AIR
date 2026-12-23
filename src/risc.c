@@ -38,12 +38,22 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   (void)air_rewrite_loop_idioms(f);
   int ok = air_optimize(f, &a);
   if (ok) air_rewrite_slot_branches(f, &a);
+  /* Same as x64: slot-branch rewriting can strand blocks after the shared
+   * optimizer's cleanup, so drop them before scheduling and emission. */
+  if (ok) (void)air_remove_unreachable_blocks(f, &a);
   AirSchedTarget tgt = air_sched_target_default(sched_target);
   tgt.hazard_certs = f->cir_hazard_certs;
   tgt.nhazard_certs = f->ncir_hazard_certs;
   AirSchedStats stats = {0};
   ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode, &stats);
-  if (getenv("AIR_SHARED_CIR_TRACE"))
+  /* Read once per process: this runs for every RISC compile. */
+  static int cir_trace = -1;
+  int trace = __atomic_load_n(&cir_trace, __ATOMIC_RELAXED);
+  if (trace < 0) {
+    trace = getenv("AIR_SHARED_CIR_TRACE") != NULL;
+    __atomic_store_n(&cir_trace, trace, __ATOMIC_RELAXED);
+  }
+  if (trace)
     fprintf(stderr, "risc-sched: cert_edges_skipped=%u blocks=%u reordered=%u\n",
             stats.cert_edges_skipped, stats.blocks_scheduled, stats.blocks_reordered);
   if (ok) ok = air_codegen_risc(rv, f, &a, out, relocs, error);

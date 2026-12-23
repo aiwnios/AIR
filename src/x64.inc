@@ -173,7 +173,11 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
   /* Slot-branch rewriting above can leave whole blocks unreachable after the
    * shared optimizer's own cleanup already ran; drop them before scheduling. */
   if (ok) (void)air_remove_unreachable_blocks(f, &a);
-  ok = ok && air_schedule(f, &a, sched_target, sched_mode, NULL);
+  /* Honor frontend CIR hazard certificates like the RISC scheduler does. */
+  AirSchedTarget tgt = air_sched_target_default(sched_target);
+  tgt.hazard_certs = f->cir_hazard_certs;
+  tgt.nhazard_certs = f->ncir_hazard_certs;
+  ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode, NULL);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);
   air_release_allocation(&a);

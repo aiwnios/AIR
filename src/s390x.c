@@ -39,8 +39,11 @@ int air_compile_s390x(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
   AirAllocation a = {0};
   AirSchedMode sched_mode = air_native_sched_mode(f, AIR_TARGET_S390X);
   (void)air_rewrite_loop_idioms(f);
+  AirSchedTarget tgt = air_sched_target_default(AIR_TARGET_S390X);
+  tgt.hazard_certs = f->cir_hazard_certs;
+  tgt.nhazard_certs = f->ncir_hazard_certs;
   int ok = air_optimize(f, &a) &&
-           air_schedule(f, &a, AIR_TARGET_S390X, sched_mode, NULL);
+           air_schedule_with_target(f, &a, &tgt, sched_mode, NULL);
   if (ok) ok = air_codegen_s390x(f, &a, out, relocs, error);
   else air_compile_fail(error, "s390x optimization or scheduling failed", 0);
   air_release_allocation(&a);

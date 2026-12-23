@@ -840,7 +840,8 @@ cc_test(
     name = "risc_offsets_test",
     size = "small",
     srcs = ["tests/test_risc_offsets.c"],
-    deps = [":headers"],
+    # risc64_layout.h calls the ABI-profile resolver (src/abi_profile.c).
+    deps = [":air"],
 )
 
 cc_test(

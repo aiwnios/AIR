@@ -2939,23 +2939,34 @@ static unsigned *x64_pgo_block_order(const AirFunction *f) {
  * overridable to reproduce the alignment-sensitivity measurements. Read only
  * when the opt-in flag is set, so the default pipeline never consults it. */
 static unsigned x64_icache_align_log2(void) {
+  /* Tier-2 enables ICACHE_LAYOUT, so cache the knob (-1 = unread). */
+  static int cached = -1;
+  int c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if (c >= 0) return (unsigned)c;
   const char *v = getenv("AIR_X64_ICACHE_ALIGN");
-  if (!v || !*v) return 6;
-  unsigned long n = strtoul(v, NULL, 10);
-  if (n < 16) return 0;
-  unsigned log2 = 0;
-  while (log2 < 6 && (1ul << log2) < n) log2++;
-  return log2 > 6 ? 6 : log2;
+  unsigned log2 = 6;
+  if (v && *v) {
+    unsigned long n = strtoul(v, NULL, 10);
+    log2 = 0;
+    if (n >= 16)
+      while (log2 < 6 && (1ul << log2) < n) log2++;
+  }
+  __atomic_store_n(&cached, (int)log2, __ATOMIC_RELAXED);
+  return log2;
 }
 
 /* Experimental phase perturbation: extra dead NOPs before each aligned
  * header. Zero unless explicitly requested; used to check that a measured
  * effect survives placement shifts. */
 static unsigned x64_icache_pad_bias(void) {
+  static int cached = -1;
+  int c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if (c >= 0) return (unsigned)c;
   const char *v = getenv("AIR_X64_ICACHE_PAD");
-  if (!v || !*v) return 0;
-  unsigned long n = strtoul(v, NULL, 10);
-  return n > 64 ? 64 : (unsigned)n;
+  unsigned long n = (v && *v) ? strtoul(v, NULL, 10) : 0;
+  c = n > 64 ? 64 : (int)n;
+  __atomic_store_n(&cached, c, __ATOMIC_RELAXED);
+  return (unsigned)c;
 }
 
 /* Intel-recommended multi-byte NOPs. Padding must decode cheaply even when a
