@@ -159,7 +159,7 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
   int64_t frame_total = frame_neg + frame_pos;
   if (frame_total < 16) frame_total = 16;
   lb_printf(&buf, "  %%frame = alloca [%lld x i8], align 16\n"
-                  "  call void @llvm.memset.p0.i64(ptr align 16 %%frame, i8 0, i64 %lld, i1 false)\n",
+                  "  call void @llvm.memset.inline.p0.i64(ptr align 16 %%frame, i8 0, i64 %lld, i1 false)\n",
             (long long)frame_total, (long long)frame_total);
 
   /* Virtual slot allocas */
@@ -931,6 +931,7 @@ const char *air_llvm_intrinsics_str(void) {
          "declare i64 @llvm.fptoui.sat.i64.f64(double)\n"
          "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n"
          "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
+         "declare void @llvm.memset.inline.p0.i64(ptr, i8, i64, i1)\n"
          "declare void @llvm.trap()\n\n";
 }
 
