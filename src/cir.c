@@ -1098,13 +1098,26 @@ static AirCirAliasKind cir_mem_alias(const AirCirArena *a,
   return AIR_CIR_ALIAS_MAY;
 }
 
+/* Cheap per-node summary used to reject the overwhelming majority of
+ * (i,j) pairs before the full hazard test.  Every set bit is conservative:
+ * a real interaction always survives into the slow path. */
+typedef struct {
+  uint8_t mem;      /* any memory effect */
+  uint8_t special;  /* volatile/atomic/barrier/opaque/ctrl: use the slow path */
+  uint64_t r, w;    /* physical register read / write masks (banks OR-ed) */
+} HazClass;
+
 static bool cir_analyze_range(AirCirArena *a, int32_t start_pos, int32_t end_pos) {
   int32_t count = end_pos - start_pos + 1;
   if (count <= 1)
     return true;
   AirCirEffects *fxs = (AirCirEffects *)malloc((size_t)count * sizeof(*fxs));
-  if (!fxs)
+  HazClass *cls = (HazClass *)calloc((size_t)count, sizeof(*cls));
+  if (!fxs || !cls) {
+    free(fxs);
+    free(cls);
     return false;
+  }
   for (int32_t i = 0; i < count; ++i) {
     AirCirNode *n = air_cir_node(a, a->order[start_pos + i]);
     fxs[i] = air_cir_compute_effects(a, n);
@@ -1112,6 +1125,22 @@ static bool cir_analyze_range(AirCirArena *a, int32_t start_pos, int32_t end_pos
     n->mem_order = fxs[i].mem_order;
     n->ctrl_effect = fxs[i].ctrl;
     n->hazard_flags = fxs[i].hazard_flags;
+    HazClass *hc = &cls[i];
+    hc->mem = fxs[i].mem != AIR_CIR_MEM_NONE;
+    hc->special = (fxs[i].hazard_flags &
+                   (AIR_CIR_HAZ_VOLATILE | AIR_CIR_HAZ_ATOMIC |
+                    AIR_CIR_HAZ_MEM_BARRIER | AIR_CIR_HAZ_CTRL_BARRIER |
+                    AIR_CIR_HAZ_STACK_BARRIER | AIR_CIR_HAZ_REG_BARRIER)) != 0 ||
+                  fxs[i].reg.special != 0 || cir_is_acquire_order(fxs[i].mem_order) ||
+                  cir_is_release_order(fxs[i].mem_order) ||
+                  (fxs[i].mem & AIR_CIR_MEM_OPAQUE) != 0;
+    /* Bank bit positions may overlap: false positives only cost a slow-path
+     * test, false negatives are impossible for a true overlap. */
+    hc->r = fxs[i].reg.gpr_read | ((uint64_t)fxs[i].reg.fpr_read << 32) |
+            ((uint64_t)fxs[i].reg.flags_read << 16);
+    hc->w = (fxs[i].reg.gpr_write | fxs[i].reg.gpr_clobber) |
+            ((uint64_t)fxs[i].reg.fpr_write << 32) |
+            ((uint64_t)fxs[i].reg.flags_write << 16);
   }
 
   bool ok = true;
@@ -1124,6 +1153,15 @@ static bool cir_analyze_range(AirCirArena *a, int32_t start_pos, int32_t end_pos
       int32_t vid = a->order[start_pos + j];
       AirCirNode *v = air_cir_node(a, vid);
       const AirCirEffects *fv = &fxs[j];
+
+      /* Fast reject: no memory pair, no barrier/volatile/atomic/opaque
+       * participant, no physical-register overlap and no SSA use means no
+       * hazard edge can be produced by any of the rules below. */
+      const HazClass *cu = &cls[i], *cv = &cls[j];
+      if (!(cu->mem && cv->mem) && !cu->special && !cv->special &&
+          !((cu->w & cv->r) | (cu->r & cv->w)) &&
+          !cir_node_uses_value(a, v, uid))
+        continue;
 
       uint16_t kinds = AIR_CIR_DEP_NONE;
       uint8_t min_ord = AIR_CIR_ORD_NONE;
@@ -1250,6 +1288,7 @@ static bool cir_analyze_range(AirCirArena *a, int32_t start_pos, int32_t end_pos
   }
 
   free(fxs);
+  free(cls);
   return ok;
 }
 
