@@ -35,6 +35,7 @@ typedef struct AirLlvmOptions {
   int is_internal;       /* 1 = internal linkage, 0 = external linkage. */
   int no_red_zone;       /* 1 = emit "no-red-zone" attribute. */
   int tls_fs_segment;    /* 0 = %gs (addrspace(256)), 1 = %fs (addrspace(257)). */
+  int win64_cc;          /* 1 = emit win64cc on function definitions & calls. */
 } AirLlvmOptions;
 
 /* Emit an AirFunction as a complete LLVM IR `define ... { ... }` function.

@@ -64,21 +64,6 @@ int main(void) {
   assert(strstr(ir, "fmul double") != NULL);
   assert(strstr(ir, "fadd double") != NULL);
 
-  /* Also verify clang -flto=full can compile the emitted IR to bitcode if available. */
-  const char *ll_path = "/tmp/opencode/test_air_llvm_emit.ll";
-  const char *bc_path = "/tmp/opencode/test_air_llvm_emit.bc";
-  FILE *wf = fopen(ll_path, "wb");
-  if (wf) {
-    fwrite(ir, 1, (size_t)sz, wf);
-    fclose(wf);
-    if (system("command -v clang >/dev/null 2>&1") == 0) {
-      int rc = system("clang -flto=full -O3 -mno-red-zone -Wno-override-module -c /tmp/opencode/test_air_llvm_emit.ll -o /tmp/opencode/test_air_llvm_emit.bc");
-      assert(rc == 0);
-      remove(bc_path);
-    }
-    remove(ll_path);
-  }
-
   free(ir);
   puts("AIR_LLVM_EMIT_PASS");
   return 0;

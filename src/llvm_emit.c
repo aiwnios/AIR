@@ -139,8 +139,9 @@ const char *air_emit_llvm_fn(FILE *out, const AirFunction *f,
   unsigned tmp_seq = 0;
 
   /* Function header */
-  lb_printf(&buf, "define %s%s @%s(",
+  lb_printf(&buf, "define %s%s%s @%s(",
             opts->is_internal ? "internal " : "dso_local ",
+            opts->win64_cc ? "win64cc " : "",
             f->ret_f64 ? "double" : "i64",
             opts->fn_name);
   for (unsigned i = 0; i < f->argc; ++i) {
@@ -802,8 +803,9 @@ const char *air_emit_llvm_fn(FILE *out, const AirFunction *f,
         const char *rt = c->ret_f64 ? "double" : "i64";
         int need_cast = (c->ret_f64 && !llvm_is_f64_type(vt)) ||
                         (!c->ret_f64 && llvm_is_f64_type(vt));
-        lb_printf(&buf, "  %%%s%u = call %s %s(",
-                  need_cast ? "cr" : "v", i, rt, callee_buf);
+        lb_printf(&buf, "  %%%s%u = call %s%s %s(",
+                  need_cast ? "cr" : "v", i,
+                  opts->win64_cc ? "win64cc " : "", rt, callee_buf);
         for (unsigned j = 0; j < c->nargs; ++j) {
           const AirCallArg *a = &f->call_args[c->arg_start + j];
           lb_printf(&buf, "%s%s %%%s%u", j ? ", " : "",
