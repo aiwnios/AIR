@@ -303,7 +303,7 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_X64_V128_MOVNTDQ] = {4, 4, 1, UNIT_MEM},
   [AIR_V128_LANE_MEM] = {5, 2, 1, UNIT_MEM},
   [AIR_V256_LANE_MEM] = {5, 2, 1, UNIT_MEM},
-  [AIR_X64_V256_CMP] = {1, 1, 1, UNIT_MEM},
+  [AIR_X64_V256_CMP] = {1, 1, 1, UNIT_FP},
   [AIR_X64_V256_MOVEMASK] = {3, 4, 1, UNIT_FP},
   [AIR_V128_FMA_ACCUM_MEM] = {5, 2, 1, UNIT_MEM},
   /* Block moves/copies (rep movs/stos or unrolled; size in imm). */
@@ -388,7 +388,8 @@ static inline unsigned op_latency(const AirValue *v, const AirSchedTarget *t) {
   return agner ? agner : op_latency_class(v, t);
 }
 
-static unsigned op_unit_class(const AirValue *v) {
+static unsigned op_unit(const AirValue *v, const AirSchedTarget *t) {
+  if (t->op_costs) return t->op_costs[v->op].unit;
   switch (v->op) {
   case AIR_LOAD:
   case AIR_STORE:
@@ -431,10 +432,6 @@ static unsigned op_unit_class(const AirValue *v) {
   default:
     return UNIT_ALU;
   }
-}
-
-static unsigned op_unit(const AirValue *v, const AirSchedTarget *t) {
-  return air_sched_op_unit(t, v->op, op_unit_class(v));
 }
 
 static uint8_t value_reg_class(const AirValue *v, int is_live) {
