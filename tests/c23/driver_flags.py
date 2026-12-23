@@ -337,6 +337,19 @@ def test_llvm_rejects_isa_selection():
         aircc(["-emit-llvm", "-S", "t.c", "-o", "t.ll"], d)
 
 
+def test_explicit_sibling_calls_at_O0():
+    """An explicit -foptimize-sibling-calls wins over the -O0 tier default."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "sib.c").write_text("int g(int); int f(int x){ return g(x+1); }\n")
+        aircc(["-O0", "-c", "sib.c", "-o", "base.o"], d)
+        aircc(["-O0", "-foptimize-sibling-calls", "-c", "sib.c", "-o", "sib.o"], d)
+        aircc(["-O0", "-fno-optimize-sibling-calls", "-c", "sib.c", "-o", "nosib.o"], d)
+        base = (d / "base.o").read_bytes()
+        assert (d / "sib.o").read_bytes() != base
+        assert (d / "nosib.o").read_bytes() == base
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()

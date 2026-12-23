@@ -735,7 +735,8 @@ static void parse(Options *o, const Args *a) {
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
     if(o->opt_stats) push(&o->frontend,"--air-opt-stats");
     if (!o->schedule) o->schedule=o->optimize?"egraph":"fast";
-    if(o->sibling_at_level && (o->sibling_calls>0 || (!o->sibling_calls && o->sibling_default)))
+    if(o->sibling_calls>0 ||
+       (o->sibling_at_level && !o->sibling_calls && o->sibling_default))
         push(&o->frontend,"-foptimize-sibling-calls");
     /* The integrated assembler is the default on its x86-64 ELF target.
        An explicitly requested external assembler, raw i386 assembly,
