@@ -258,6 +258,10 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
    * are copied and remain the caller's responsibility.) */
   dst->cir_hazard_certs = NULL;
   dst->ncir_hazard_certs = 0;
+  /* abi_profile is intentionally retained, unlike the borrowed pointers
+   * above: it is explicit calling-convention state (argument registers and
+   * stack slots) that tier installs/snapshots and link-index clones rely on,
+   * and it takes precedence over the TLS and target-native ABI defaults. */
 
   int ok = 1;
   if (src->nv) {
