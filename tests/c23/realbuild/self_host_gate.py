@@ -343,7 +343,7 @@ def main():
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
                 "-DAIR_BUILD_C23=ON",
-                "-DAIR_C23_HOST_ALLOCATOR=system",
+                "-DAIR_USE_MIMALLOC=OFF",
                 "-DAIR_BUILD_TOOLS=OFF",
                 "-DAIR_BUILD_TESTS=OFF",
             ],
