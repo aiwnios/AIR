@@ -204,7 +204,7 @@ static void check_code(void) {
  * pass; check their parsing, clamping and defaults directly. */
 static void check_env_overrides(void) {
   assert(!unsetenv("AIR_X64_ICACHE_ALIGN"));
-  assert(x64_icache_align_log2() == 4); /* 16 bytes by default */
+  assert(x64_icache_align_log2() == 6); /* v2 default: 64-byte lines */
   assert(!setenv("AIR_X64_ICACHE_ALIGN", "8", 1));
   assert(x64_icache_align_log2() == 0); /* below the 16-byte floor */
   assert(!setenv("AIR_X64_ICACHE_ALIGN", "16", 1));
