@@ -296,6 +296,41 @@ static void test_facts_unknown(void) {
   free(x);
 }
 
+/* An access overlapping the restrict home invalidates it even when its
+ * offset differs from the home's; a merely adjacent access must not. */
+static void test_home_overlap_revokes(void) {
+  AaFixture *x = fx_new(1);
+  x->prestrict[0] = 1;
+  unsigned a0 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0});
+  unsigned ha = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8});
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = ha, .b = a0, .aux = 8});
+  unsigned h4 = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-4});
+  unsigned z = fx_imm(x, 0);
+  /* 4-byte store covering home+4..home+8: overlaps the pointer. */
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U32, .a = h4, .b = z, .aux = 4});
+  unsigned pa = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = ha, .aux = 8});
+  AirAaFacts facts;
+  assert(air_aa_facts_build(&x->f, &facts));
+  assert(air_aa_facts_root(&facts, pa) == 0);
+  air_aa_facts_dispose(&facts);
+  free(x);
+
+  /* Touching but disjoint (home+8) keeps the home attributable. */
+  x = fx_new(1);
+  x->prestrict[0] = 1;
+  a0 = fx_emit(x, (AirValue){.op = AIR_ARG, .type = AIR_U64, .imm = 0});
+  ha = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8});
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = ha, .b = a0, .aux = 8});
+  unsigned h8 = fx_emit(x, (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = 0});
+  z = fx_imm(x, 0);
+  fx_emit(x, (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = h8, .b = z, .aux = 8});
+  pa = fx_emit(x, (AirValue){.op = AIR_LOAD, .type = AIR_U64, .a = ha, .aux = 8});
+  assert(air_aa_facts_build(&x->f, &facts));
+  assert(air_aa_facts_root(&facts, pa) == 1);
+  air_aa_facts_dispose(&facts);
+  free(x);
+}
+
 /* imm - restrict_ptr is not a pointer into the object: the facts must stay
  * unknown (air_aa.h classifies a derived SUB second operand as an escape).
  * ptr - imm stays a derived, exact pointer. */
@@ -439,6 +474,7 @@ int main(void) {
   test_facts_escape();
   test_facts_unknown();
   test_facts_sub_imm_pointer();
+  test_home_overlap_revokes();
   test_load_elimination();
   test_sched_uses_facts();
   puts("air_aa: ok");
