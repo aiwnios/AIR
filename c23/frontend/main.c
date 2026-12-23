@@ -720,8 +720,6 @@ int main(int argc,char **argv) {
       fe_error((SrcLoc){0},"DWARF debug emission (-g) is not yet supported for %s",tname);
     if (emit_llvm_ir)
       fe_error((SrcLoc){0},"-emit-llvm is not supported for %s",tname);
-    if (emit_air_obj)
-      fe_error((SrcLoc){0},"--emit-air-obj (integrated assembler) is not supported for %s",tname);
     if ((explicit_mabi && active_abi.arch != fe_target_to_abi_arch(o.target)) ||
         o.x64_default_ms_abi || explicit_long_double || explicit_x64_isa ||
         kernel || cir_options.async_unwind || o.assembler_i386 ||

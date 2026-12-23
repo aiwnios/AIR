@@ -3,6 +3,7 @@
    external IR, or external C frontend participates in this pass. */
 #include "air/slp.h"
 #include "cir.h"
+#include "../ias/ias.h"
 #include "wasm_module.h"
 #include "air/air.h"
 #include "air/bytecode.h"
@@ -3168,7 +3169,9 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
   if(out!=stdout)begin_output(path);
   char reason[512]={0};
   const char *src_name=input_name?input_name:"<air>";
-  int status=air_ias_assemble(asm_in,out,src_name,0,reason,sizeof reason);
+  unsigned ias_flags = options && options->target==CIR_TARGET_AARCH64 ? AIR_IAS_TARGET_AARCH64
+                     : options && options->target==CIR_TARGET_RV64 ? AIR_IAS_TARGET_RV64 : 0;
+  int status=air_ias_assemble(asm_in,out,src_name,ias_flags,reason,sizeof reason);
   fclose(asm_in);free(asm_text);
   if(status||(out!=stdout&&fflush(out))){
     fail_output(out,path);

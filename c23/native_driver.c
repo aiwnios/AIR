@@ -668,11 +668,10 @@ static void parse(Options *o, const Args *a) {
         if (o->lto!=LTO_OFF && o->stage<=ASSEMBLY)
             error("LTO is not supported for this target",tname);
         if (o->emit_llvm) error("-emit-llvm is not supported for this target",tname);
-        if (o->integrated_as) {
+        if (o->integrated_as && o->target != TARGET_AARCH64 && o->target != TARGET_RV64) {
             if (o->explicit_integrated_as)
                 error("-fintegrated-as is not supported for this target",tname);
-            /* The integrated assembler is an x86-64 ELF component; cross
-               targets keep their external assembler by default. */
+            /* Other cross targets keep their external assembler. */
             o->integrated_as=false;
         }
         if (o->debug) error("DWARF debug emission (-g) is not yet supported for this target",tname);
@@ -740,7 +739,7 @@ static void parse(Options *o, const Args *a) {
        unless -fintegrated-as itself was given. */
     if (o->explicit_as && !o->explicit_integrated_as) o->integrated_as=false;
     if (o->integrated_as && !o->explicit_integrated_as &&
-        (o->target != TARGET_X86_64 || o->mode16 || o->assembler_flags.n || o->debug))
+        (o->mode16 || o->assembler_flags.n || o->debug))
         o->integrated_as=false;
 }
 
@@ -1099,7 +1098,10 @@ static void assemble_external(const Options *o,InputKind kind,
 /* Dispatch AIR native assembly without conflating it with LLVM emission. */
 static void assemble_native(const Options *o,InputKind kind,
                             const char *assembly,const char *object) {
-    if(o->integrated_as) {
+    /* Raw assembly is GNU syntax; the RISC IAS subset only covers AIR's own
+       text. C source on RISC reaches this function through the direct-object
+       path, which never passes ASM_INPUT. */
+    if(o->integrated_as && !(kind==ASM_INPUT && o->target!=TARGET_X86_64)) {
         if(o->debug&&(kind==ASM_INPUT||kind==ASM_CPP))
             error("integrated assembly does not generate source-level DWARF for raw assembly",assembly);
         char reason[512]={0};
@@ -1221,8 +1223,11 @@ static void compile(const Options *o) {
         error("C23 code generation is not implemented for this target "
               "(supported: x86_64, aarch64, riscv64, s390x, e2k, wasm64)",o->target_triple);
     validate_cross_contract(o,linking);
+    /* Inline assembly is GNU-syntax text; only the x86-64 IAS understands it.
+       RISC C code still goes through the integrated assembler directly. */
     if (setenv("AIRCC_AS",o->assembler,1)||
-        (o->integrated_as&&o->stage!=ASSEMBLY?setenv("AIRCC_INTERNAL_AS","1",1):unsetenv("AIRCC_INTERNAL_AS")))
+        (o->integrated_as&&o->target==TARGET_X86_64&&o->stage!=ASSEMBLY
+             ?setenv("AIRCC_INTERNAL_AS","1",1):unsetenv("AIRCC_INTERNAL_AS")))
         error("cannot configure assembler",strerror(errno));
     if (o->dry) tempdir="<temporary>";
     else {
@@ -1311,7 +1316,8 @@ static void compile(const Options *o) {
                native x86-64 ELF target. Raw assembly and other targets keep
                the text path below. */
             bool direct_object=c_source&&!wasm_module&&o->stage!=ASSEMBLY&&
-                o->integrated_as&&o->target==TARGET_X86_64&&
+                o->integrated_as&&
+                (o->target==TARGET_X86_64||o->target==TARGET_AARCH64||o->target==TARGET_RV64)&&
                 (linking||!eq(output,"-"));
             if (kind!=ASM_INPUT && !direct_object)
                 frontend(o,&deps,wasm_module?(o->wasm_object?"--emit-wasm-object":"--emit-wasm-module")

@@ -89,6 +89,8 @@ typedef struct {
   struct IasElfReloc *rels;
   int current, previous, stack[64], depth;
   unsigned line, flags;
+  int machine;      /* ELF e_machine selected by AIR_IAS_TARGET_* */
+  uint32_t eflags;  /* ELF e_flags for the selected target */
   int dot_seen;   /* an expression in this line used '.' */
   int dot_count;  /* '.' occurrences in the current expression */
   uint64_t dot_off; /* location of the last '.' in the current expression */
@@ -678,11 +680,18 @@ static void section(As *a, char *p) {
     out_flags = fl | default_flags;
   selectsec(a, startsec(a, n, t, out_flags, ent, 1));
 }
-static int width_type(int w) {
+static int width_type(const As *a, int w) {
+  if (a->machine == EM_AARCH64)
+    return w == 1 ? R_AARCH64_LDST8_ABS_LO12_NC
+         : w == 2 ? R_AARCH64_ABS16
+         : w == 4 ? R_AARCH64_ABS32
+                  : R_AARCH64_ABS64;
+  if (a->machine == EM_RISCV)
+    return w == 4 ? R_RISCV_32 : R_RISCV_64;
   return w == 1   ? R_X86_64_8
-         : w == 2 ? R_X86_64_16
-         : w == 4 ? R_X86_64_32
-                  : R_X86_64_64;
+       : w == 2 ? R_X86_64_16
+       : w == 4 ? R_X86_64_32
+                : R_X86_64_64;
 }
 static void little(unsigned char *p, uint64_t v, int n) {
   for (int i = 0; i < n; i++, v >>= 8)
@@ -695,7 +704,7 @@ static void emit_data(As *a, char *p, int w) {
     if (e.pos < 0 && e.neg < 0)
       little(b, e.k, w);
     else
-      fixup(a, e, width_type(w), w, a->sec[a->current].s.size, 0);
+      fixup(a, e, width_type(a, w), w, a->sec[a->current].s.size, 0);
     append_data(a, b, (size_t)w, 0);
   } while (take(&p, ','));
   end(a, p);
@@ -860,21 +869,68 @@ static void rawrel(As *a, char *p) {
   char kind[60];
   name(a, &p, kind, sizeof kind);
   int type = 0, w = 4;
+  if (a->machine == EM_AARCH64) {
 #define RT(x)                                                                  \
-  if (!strcmp(kind, #x))                                                       \
-  type = x
-  RT(R_X86_64_PC32);
-  else RT(R_X86_64_PLT32);
-  else RT(R_X86_64_GOTPCREL);
-  else RT(R_X86_64_TLSGD);
-  else RT(R_X86_64_32);
-  else RT(R_X86_64_32S);
-  else if (!strcmp(kind, "R_X86_64_64")) {
-    type = R_X86_64_64;
-    w = 8;
-  }
-  else die(a, 1, "unsupported relocation %s", kind);
+    if (!strcmp(kind, #x))                                                     \
+    type = x
+    RT(R_AARCH64_CALL26);
+    else RT(R_AARCH64_JUMP26);
+    else RT(R_AARCH64_ADR_PREL_LO21);
+    else RT(R_AARCH64_ADR_PREL_PG_HI21);
+    else RT(R_AARCH64_ADD_ABS_LO12_NC);
+    else RT(R_AARCH64_LDST8_ABS_LO12_NC);
+    else RT(R_AARCH64_LDST16_ABS_LO12_NC);
+    else RT(R_AARCH64_LDST32_ABS_LO12_NC);
+    else RT(R_AARCH64_LDST64_ABS_LO12_NC);
+    else RT(R_AARCH64_TSTBR14);
+    else RT(R_AARCH64_CONDBR19);
+    else if (!strcmp(kind, "R_AARCH64_ABS64") || !strcmp(kind, "R_AARCH64_PREL64")) {
+      type = !strcmp(kind, "R_AARCH64_ABS64") ? R_AARCH64_ABS64 : R_AARCH64_PREL64;
+      w = 8;
+    }
+    else if (!strcmp(kind, "R_AARCH64_ABS32") || !strcmp(kind, "R_AARCH64_PREL32")) {
+      type = !strcmp(kind, "R_AARCH64_ABS32") ? R_AARCH64_ABS32 : R_AARCH64_PREL32;
+      w = 4;
+    }
+    else die(a, 1, "unsupported relocation %s", kind);
 #undef RT
+  } else if (a->machine == EM_RISCV) {
+#define RT(x)                                                                  \
+    if (!strcmp(kind, #x))                                                     \
+    type = x
+    RT(R_RISCV_PCREL_HI20);
+    else RT(R_RISCV_PCREL_LO12_I);
+    else RT(R_RISCV_PCREL_LO12_S);
+    else RT(R_RISCV_HI20);
+    else RT(R_RISCV_LO12_I);
+    else RT(R_RISCV_LO12_S);
+    else RT(R_RISCV_BRANCH);
+    else RT(R_RISCV_JAL);
+    else if (!strcmp(kind, "R_RISCV_CALL") || !strcmp(kind, "R_RISCV_CALL_PLT")) {
+      type = !strcmp(kind, "R_RISCV_CALL") ? R_RISCV_CALL : R_RISCV_CALL_PLT;
+      w = 8;
+    }
+    else if (!strcmp(kind, "R_RISCV_64")) { type = R_RISCV_64; w = 8; }
+    else if (!strcmp(kind, "R_RISCV_32")) { type = R_RISCV_32; w = 4; }
+    else die(a, 1, "unsupported relocation %s", kind);
+#undef RT
+  } else {
+#define RT(x)                                                                  \
+    if (!strcmp(kind, #x))                                                     \
+    type = x
+    RT(R_X86_64_PC32);
+    else RT(R_X86_64_PLT32);
+    else RT(R_X86_64_GOTPCREL);
+    else RT(R_X86_64_TLSGD);
+    else RT(R_X86_64_32);
+    else RT(R_X86_64_32S);
+    else if (!strcmp(kind, "R_X86_64_64")) {
+      type = R_X86_64_64;
+      w = 8;
+    }
+    else die(a, 1, "unsupported relocation %s", kind);
+#undef RT
+  }
   expect(a, &p, ',');
   Expr e = expr(a, &p);
   end(a, p);
@@ -1119,6 +1175,18 @@ static void directive(As *a, char *d, char *p) {
     y->aliased = y->defined = 1;
   } else if (IS(".reloc"))
     rawrel(a, p);
+  else if (IS(".option")) {
+    /* RISC-V emission brackets fixed .byte sequences with
+       push/pop/norelax/norvc.  The instruction bytes are already fixed, so
+       no assembler state depends on them. */
+    space(&p);
+    if (a->machine == EM_RISCV &&
+        (!strcmp(p, "push") || !strcmp(p, "pop") || !strcmp(p, "norelax") ||
+         !strcmp(p, "norvc") || !strcmp(p, "relax") || !strcmp(p, "rvc") ||
+         !strcmp(p, "pic") || !strcmp(p, "nopic")))
+      return;
+    die(a, 1, "unsupported .option %s", p);
+  }
   else if (IS(".code64"))
     end(a, p);
   else if (IS(".att_syntax")) {
@@ -1197,6 +1265,64 @@ static void note_instruction(As *a, const char *s) {
   for (size_t i = 0; i < sizeof v3 / sizeof *v3; i++)
     if (!strcmp(mnem, v3[i])) a->note_isa |= 4;
 }
+/* RV64 text emitted by AIR keeps two address-materialization instructions as
+ * mnemonics because their relocation pair is expressed in assembler terms.
+ * Encode them here (the instruction bytes are fixed; only the relocation
+ * fields are symbolic), so the RISC path needs no full instruction parser. */
+static int rv_reg(As *a, char **p) {
+  space(p);
+  if (**p != 'x')
+    die(a, 1, "expected RV64 register xN");
+  (*p)++;
+  uint64_t n = number(a, p);
+  if (n > 31)
+    die(a, 1, "RV64 register out of range");
+  return (int)n;
+}
+static int rv_instruction(As *a, char *s) {
+  char *p = s;
+  if (!strncmp(p, "auipc", 5) && isspace((unsigned char)p[5])) {
+    p += 5;
+    int rd = rv_reg(a, &p);
+    expect(a, &p, ',');
+    space(&p);
+    if (strncmp(p, "%pcrel_hi(", 10))
+      die(a, 1, "unsupported auipc operand");
+    p += 10;
+    Expr e = expr(a, &p);
+    expect(a, &p, ')');
+    end(a, p);
+    uint32_t w = 0x00000017u | ((uint32_t)rd << 7);
+    unsigned char b[4];
+    little(b, w, 4);
+    uint64_t off = a->sec[a->current].s.size;
+    append_code(a, b, 4);
+    fixup(a, e, R_RISCV_PCREL_HI20, 4, off, 0);
+    return 1;
+  }
+  if (!strncmp(p, "addi", 4) && isspace((unsigned char)p[4])) {
+    p += 4;
+    int rd = rv_reg(a, &p);
+    expect(a, &p, ',');
+    int rs1 = rv_reg(a, &p);
+    expect(a, &p, ',');
+    space(&p);
+    if (strncmp(p, "%pcrel_lo(", 10))
+      die(a, 1, "unsupported addi operand");
+    p += 10;
+    Expr e = expr(a, &p);
+    expect(a, &p, ')');
+    end(a, p);
+    uint32_t w = 0x00000013u | ((uint32_t)rd << 7) | ((uint32_t)rs1 << 15);
+    unsigned char b[4];
+    little(b, w, 4);
+    uint64_t off = a->sec[a->current].s.size;
+    append_code(a, b, 4);
+    fixup(a, e, R_RISCV_PCREL_LO12_I, 4, off, 0);
+    return 1;
+  }
+  return 0;
+}
 static void statement(As *a, char *s) {
   for (;;) {
     space(&s);
@@ -1266,6 +1392,8 @@ static void statement(As *a, char *s) {
       directive(a, s, p);
       return;
     }
+    if (a->machine == EM_RISCV && rv_instruction(a, s))
+      return;
     AirIasX64Insn ins = {0};
     int k = air_ias_x64_encode(s, &ins);
     if (k != 1 && mov_absolute_immediate(a, s, &ins))
@@ -1495,7 +1623,7 @@ static size_t resolve_fixes(As *a) {
       continue;
     }
     if (!f->explicit_reloc && plus->s.section == IAS_ELF_ABS &&
-        (ty == width_type(f->size) || (ty == R_X86_64_32S && f->size == 4))) {
+        (ty == width_type(a, f->size) || (ty == R_X86_64_32S && f->size == 4))) {
       /* A forward .set used in a memory displacement reserves disp32. */
       uint64_t value = k + plus->s.value;
       if (ty == R_X86_64_32S && value > INT32_MAX &&
@@ -1522,10 +1650,20 @@ static size_t resolve_fixes(As *a) {
      * and for absolute data relocations; TLS symbols keep their identity
      * because the linker derives the thread-pointer offset from them. */
     int reloc_sym = e.pos;
-    bool absolute_reloc = ty == R_X86_64_64 || ty == R_X86_64_32 || ty == R_X86_64_32S;
+    /* Relocation numbers are per machine: R_RISCV_64 == R_X86_64_PC32 == 2,
+       so every test below must be scoped to the selected target. */
+    bool absolute_reloc =
+        a->machine == EM_AARCH64
+            ? (ty == R_AARCH64_ABS64 || ty == R_AARCH64_ABS32 || ty == R_AARCH64_ABS16)
+        : a->machine == EM_RISCV
+            ? (ty == R_RISCV_64 || ty == R_RISCV_32)
+            : (ty == R_X86_64_64 || ty == R_X86_64_32 || ty == R_X86_64_32S);
+    bool keep_symbol = a->machine == EM_RISCV &&
+        (ty == R_RISCV_PCREL_HI20 || ty == R_RISCV_PCREL_LO12_I ||
+         ty == R_RISCV_PCREL_LO12_S);
     if (!(a->flags & AIR_IAS_KEEP_LOCALS) && plus->s.section >= 0 &&
         plus->s.bind == STB_LOCAL && plus->s.type != STT_SECTION &&
-        !(a->sec[plus->s.section].s.flags & SHF_TLS) &&
+        !(a->sec[plus->s.section].s.flags & SHF_TLS) && !keep_symbol &&
         (temporary_symbol(plus) || absolute_reloc)) {
       k += plus->s.value;
       a->current = plus->s.section;
@@ -1840,6 +1978,8 @@ static void repair_alignments(As *a) {
  * instructions in an allocated property note. AIRcc emits one with the same
  * shape so its objects describe themselves the same way. */
 static void emit_note(As *a) {
+  if (a->machine != EM_X86_64)
+    return; /* the property note describes x86 ISA/feature levels */
   for (size_t i = 0; i < a->ns; i++)
     if (!strcmp(a->sec[i].s.name, ".note.gnu.property") && a->sec[i].s.size)
       return;
@@ -1939,7 +2079,8 @@ static void finish(As *a, FILE *out) {
   for (size_t i = 0; i < ny; i++)
     if (a->syms[i].bind == STB_GNU_UNIQUE || a->syms[i].type == STT_GNU_IFUNC)
       gnu_osabi = true;
-  struct IasElfTarget target = { EM_X86_64, gnu_osabi ? ELFOSABI_GNU : ELFOSABI_NONE, 0, 0 };
+  struct IasElfTarget target = { (uint16_t)a->machine,
+      gnu_osabi ? ELFOSABI_GNU : ELFOSABI_NONE, 0, a->eflags };
   if (ias_elf_write_ex(out, &target, a->secs, a->ns, a->syms, ny, a->rels, nr,
                        a->error, a->errcap) != 0)
     a->status = -1;
@@ -1987,6 +2128,11 @@ int air_ias_assemble(FILE *in, FILE *out, const char *input_name,
   a->errcap = error_cap;
   a->file = input_name ? input_name : "<input>";
   a->flags = flags;
+  unsigned ias_target = flags & AIR_IAS_TARGET_MASK;
+  a->machine = ias_target == AIR_IAS_TARGET_AARCH64 ? EM_AARCH64
+             : ias_target == AIR_IAS_TARGET_RV64 ? EM_RISCV : EM_X86_64;
+  a->eflags = a->machine == EM_RISCV
+      ? (uint32_t)(EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE) : 0;
   a->previous = -1;
   if (!setjmp(a->escape)) {
     a->current = simple_section(a, ".text");

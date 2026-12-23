@@ -94,14 +94,36 @@ static int reloc_info(const struct IasElfTarget *target, uint32_t type,
         return 0;
     }
     case EM_AARCH64:
-        if (type == R_AARCH64_JUMP26 || type == R_AARCH64_CALL26) {
+        switch (type) {
+        case R_AARCH64_ABS64: case R_AARCH64_PREL64:
+            *out_width = 8; *out_align = 1; return 0;
+        case R_AARCH64_ABS32: case R_AARCH64_PREL32:
+            *out_width = 4; *out_align = 1; return 0;
+        case R_AARCH64_ABS16: case R_AARCH64_PREL16:
+            *out_width = 2; *out_align = 1; return 0;
+        case R_AARCH64_ADR_PREL_LO21: case R_AARCH64_ADR_PREL_PG_HI21:
+        case R_AARCH64_ADD_ABS_LO12_NC: case R_AARCH64_LDST8_ABS_LO12_NC:
+        case R_AARCH64_LDST16_ABS_LO12_NC: case R_AARCH64_LDST32_ABS_LO12_NC:
+        case R_AARCH64_LDST64_ABS_LO12_NC: case R_AARCH64_TSTBR14:
+        case R_AARCH64_CONDBR19: case R_AARCH64_JUMP26: case R_AARCH64_CALL26:
             *out_width = 4; *out_align = 4;
             return 0;
         }
         *out_msg = "unsupported AArch64 relocation";
         return -1;
     case EM_RISCV:
-        if (type == R_RISCV_JAL) {
+        switch (type) {
+        case R_RISCV_64:
+            *out_width = 8; *out_align = 1; return 0;
+        case R_RISCV_32:
+            *out_width = 4; *out_align = 1; return 0;
+        case R_RISCV_CALL: case R_RISCV_CALL_PLT:
+            *out_width = 8;
+            *out_align = (target->flags & EF_RISCV_RVC) ? 2 : 4;
+            return 0;
+        case R_RISCV_BRANCH: case R_RISCV_JAL: case R_RISCV_PCREL_HI20:
+        case R_RISCV_PCREL_LO12_I: case R_RISCV_PCREL_LO12_S:
+        case R_RISCV_HI20: case R_RISCV_LO12_I: case R_RISCV_LO12_S:
             *out_width = 4;
             *out_align = (target->flags & EF_RISCV_RVC) ? 2 : 4;
             return 0;
