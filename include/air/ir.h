@@ -430,7 +430,7 @@ enum {
 };
 /* Every AIR_X64_OPT_* bit is a distinct bit at or below the last one. */
 #define AIR_X64_OPT_KNOWN_MASK \
-  ((uint32_t)AIR_X64_OPT_STRICT_ALIAS | ((uint32_t)AIR_X64_OPT_STRICT_ALIAS - 1u))
+  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u))
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
  * Unknown/untagged producers keep the all-block successor approximation.
