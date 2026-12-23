@@ -134,19 +134,87 @@ static CV cclear_padding(CL *c,const Expr *e){
   for(;j<t->size;j++)cmemstore(c,byte,p,cint(c,c->u64,j,l),cint(c,byte,0,l),l);
   return 0;
 }
+/* The runtime profile is deliberately separate from ordinary builtin name
+   recognition. At this point the actual C arguments have each run once.
+   Standard ELF symbols allow a freestanding client to supply one or all. */
+static CV cmemory_runtime(CL *c,MemBuiltin op,CV a,CV b,CV n,SrcLoc at){
+  static const char *const names[]={
+    [BM_COPY]="memcpy",[BM_MOVE]="memmove",[BM_SET]="memset",[BM_CMP]="memcmp",
+    [BM_STRLEN]="strlen",[BM_CHR]="memchr"};
+  unsigned argc=op==BM_STRLEN?1:3;
+  CirCall *call=cir_call_alloc(argc,0,true);
+  call->args[0]=a;call->arg_types[0]=cir_type(c->ptr);
+  if(argc==3){
+    call->args[1]=b;call->arg_types[1]=cir_type(op==BM_SET||op==BM_CHR?c->sint:c->ptr);
+    call->args[2]=n;call->arg_types[2]=cir_type(c->u64);
+  }
+  Type *ret=op==BM_STRLEN?c->u64:op==BM_CMP?c->sint:c->ptr;
+  return ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(ret),.loc=at,.sym=names[op],.call=call});
+}
+/* For overlapping memmove even an offset of one byte is legal. Unlike
+   CIR_COPY, this explicitly snapshots every source byte before *any* store.
+   Bound the number of simultaneously live chunks: 31 = 8+8+8+4+2+1. */
+enum { CMEM_SNAPSHOT_MAX=32 };
+static void cmemmove_snapshot(CL *c,CV dst,CV src,unsigned n,SrcLoc at){
+  struct { unsigned off; Type *type; CV val; } snapshot[CMEM_SNAPSHOT_MAX/8+3];
+  unsigned count=0;
+  for(unsigned off=0;off<n;){
+    unsigned width=air_small_fill_scalar_chunk(n-off);
+    Type *type=fe_integer(width*8,true,3);type->align=1;
+    snapshot[count].off=off;snapshot[count].type=type;
+    snapshot[count++].val=cmemload(c,type,src,cint(c,c->u64,off,at),at);
+    off+=width;
+  }
+  for(unsigned j=0;j<count;j++)
+    cmemstore(c,snapshot[j].type,dst,cint(c,c->u64,snapshot[j].off,at),snapshot[j].val,at);
+}
+/* Byte truncation precedes replication; no value-producing C expression
+   is evaluated again, including a volatile read or a call. Exact-width
+   stores never touch bytes outside [dst,dst+n), regardless of alignment. */
+static void cmemset_value(CL *c,CV dst,CV arg,Type *argtype,unsigned n,SrcLoc at){
+  CV byte=ccast(c,argtype,arg,c->u8,at);
+  CV pattern=ccast(c,c->u8,byte,c->u64,at);
+  if(n>=2)pattern=cbinary(c,X_MUL,c->u64,pattern,
+                          cint(c,c->u64,UINT64_C(0x0101010101010101),at),at);
+  for(unsigned off=0;off<n;){
+    unsigned width=air_small_fill_scalar_chunk(n-off);
+    Type *type=fe_integer(width*8,true,3);type->align=1;
+    CV val=width==1?byte:width==8?pattern:ccast(c,c->u64,pattern,type,at);
+    cmemstore(c,type,dst,cint(c,c->u64,off,at),val,at);off+=width;
+  }
+}
 static CV cmemory_builtin(CL *c,const Expr *e){
   SrcLoc at=e->loc;unsigned op=(unsigned)e->integer;
   CV a=cexpr(c,e->a);
-  if(op==BM_STRLEN)return cstrlen(c,a,at);
+  if(op==BM_STRLEN)return c->m->freestanding_memory?cmemory_runtime(c,BM_STRLEN,a,0,0,at):cstrlen(c,a,at);
   CV b=cexpr(c,e->b),n=cexpr(c,e->c);
   bool is_void=e->type->kind==TY_VOID, known=p_is_ice(e->c);
   uint64_t size=known?p_const(NULL,e->c):0;
   if(op==BM_CHR){
     if(known&&!size)return ccast(c,c->u64,cint(c,c->u64,0,at),c->ptr,at);
+    if(c->m->freestanding_memory)return cmemory_runtime(c,BM_CHR,a,b,n,at);
     return cmemsearch(c,a,ccast(c,e->b->type,b,c->u8,at),n,at);
   }
   if(known&&!size)return op==BM_CMP?cint(c,c->sint,0,at):is_void?0:a;
-  if(op==BM_CMP)return cmemcompare(c,a,b,n,at);
+  if(op==BM_CMP)return c->m->freestanding_memory?cmemory_runtime(c,BM_CMP,a,b,n,at):cmemcompare(c,a,b,n,at);
+  if(c->m->fixed_memory_builtins&&known){
+    if(op==BM_MOVE && size<=CMEM_SNAPSHOT_MAX){
+      cmemmove_snapshot(c,a,b,(unsigned)size,at);return a;
+    }
+    if((op==BM_SET||op==BM_SET_INLINE)&&size<=AIR_SMALL_FILL_MAX&&!p_is_ice(e->b)){
+      cmemset_value(c,a,b,e->b->type,(unsigned)size,at);return is_void?0:a;
+    }
+    if((op==BM_COPY||op==BM_COPY_INLINE)&&size>AIR_SMALL_COPY_MAX&&size<=2*AIR_SMALL_COPY_MAX){
+      /* Explicit memcpy promises nonoverlap. Never use this sequential
+         pair for memmove or for an arbitrary aggregate assignment. */
+      unsigned first=AIR_SMALL_COPY_MAX;
+      CirType bytes={.kind=CIR_AGG,.align=1,.size=first};
+      ci(c,(CirInst){.op=CIR_COPY,.type=bytes,.a=a,.b=b,.loc=at});
+      CV offset=cint(c,c->u64,first,at),dst=cptroff(c,a,offset,at),src=cptroff(c,b,offset,at);
+      bytes.size=(unsigned)size-first;
+      ci(c,(CirInst){.op=CIR_COPY,.type=bytes,.a=dst,.b=src,.loc=at});return is_void?0:a;
+    }
+  }
   if((op==BM_COPY||op==BM_COPY_INLINE)&&known&&size<=AIR_SMALL_COPY_MAX){
     CirType bytes={.kind=CIR_AGG,.size=(unsigned)size,.align=1};
     ci(c,(CirInst){.op=CIR_COPY,.type=bytes,.a=a,.b=b,.loc=at});
@@ -162,6 +230,8 @@ static CV cmemory_builtin(CL *c,const Expr *e){
     }
     return is_void?0:a;
   }
+  if(c->m->freestanding_memory&&op!=BM_COPY_INLINE&&op!=BM_SET_INLINE)
+    return cmemory_runtime(c,(MemBuiltin)op,a,b,n,at);
   CB done=cblock(c);
   if(op==BM_MOVE){
     CB forward=cblock(c),back=cblock(c);

@@ -1087,13 +1087,29 @@ cc_static_library(
     deps = [":aircc_posit_objects"],
 )
 
+cc_library(
+    name = "aircc_memory_objects",
+    srcs = glob(["runtime/mem/freestanding/*.c"]) + ["runtime/mem/scalar/cosmo/memmove.c"],
+    textual_hdrs = ["runtime/mem/scalar/cosmo/memmove.inc"],
+    linkstatic = True,
+    copts = ["-O2", "-march=x86-64", "-mno-avx", "-msse2", "-ffreestanding",
+             "-fno-builtin", "-fno-stack-protector", "-fno-lto"],
+    target_compatible_with = AIRCC_NATIVE,
+    visibility = ["//visibility:private"],
+)
+cc_static_library(
+    name = "aircc-memory",
+    target_compatible_with = AIRCC_NATIVE,
+    deps = [":aircc_memory_objects"],
+)
+
 cc_binary(
     name = "aircc",
     srcs = [
         "c23/e2k_pack.c",
         "c23/native_driver.c",
     ] + AIRCC_ASM,
-    data = [":airc23-fe", ":aircc_headers", ":aircc-posit"],
+    data = [":airc23-fe", ":aircc_headers", ":aircc-posit", ":aircc-memory"],
     linkopts = ["-lm", "-pthread"],
     target_compatible_with = AIRCC_NATIVE,
     deps = [":air", ":aircc_internal_headers"] + AIRCC_HOST_ALLOCATOR,

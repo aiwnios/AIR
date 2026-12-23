@@ -504,6 +504,14 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_complex_real COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/complex-native/real.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}" "${Python3_EXECUTABLE}")
+    if(TARGET aircc_memory) # Native Linux x86-64 executable tests, never WASI-hosted.
+      add_test(NAME air_c23_freestanding_memory_runtime COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/freestanding-memory/runtime-check.py"
+        "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}" "$<TARGET_FILE:aircc_memory>")
+      add_test(NAME air_c23_fixed_memory_freestanding COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/fixed_memory_builtins.py"
+        "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    endif()
     add_test(NAME air_c23_native_memory_builtins COMMAND sh
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/memory-native/check.sh"
       "${CMAKE_CURRENT_BINARY_DIR}/aircc" "${CMAKE_C_COMPILER}")

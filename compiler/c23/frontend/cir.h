@@ -232,6 +232,8 @@ typedef struct {
   bool prune_orphan_statics;
   bool fp_contract, fp_contract_risc; /* native source AOT only */
   bool fp_contract_private_array; /* bounded native x64 scalar contraction */
+  bool freestanding_memory; /* explicit out-of-line memory ABI; native ELF only */
+  bool fixed_memory_builtins; /* native x86-64 opt-in; compiler option, not serialized */
   bool optimize_switches;
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */

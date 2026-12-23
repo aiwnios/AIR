@@ -128,7 +128,19 @@ foreach(width 32 64)
 endforeach()
 target_compile_definitions(aircc_posit PRIVATE
   "air_posit64_to_f32=__aircc_posit64_to_f32_v1")
-add_dependencies(aircc airc23-fe aircc_headers aircc_posit)
+# Target code, not a hosted libair dependency. Distinct standard-symbol
+# archive members permit independently supplied memcpy/memmove/etc.
+add_library(aircc_memory STATIC
+  runtime/mem/scalar/cosmo/memmove.c
+  runtime/mem/freestanding/memcpy.c runtime/mem/freestanding/abi_memmove.c
+  runtime/mem/freestanding/memset.c runtime/mem/freestanding/memcmp.c
+  runtime/mem/freestanding/strlen.c runtime/mem/freestanding/memchr.c
+  runtime/mem/freestanding/strcmp.c runtime/mem/freestanding/strncmp.c)
+set_target_properties(aircc_memory PROPERTIES OUTPUT_NAME "aircc-memory" POSITION_INDEPENDENT_CODE ON)
+target_compile_options(aircc_memory PRIVATE -O2 -march=x86-64 -mno-avx -msse2 -ffreestanding
+  -fno-builtin -fno-stack-protector -fno-lto
+  $<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>)
+add_dependencies(aircc airc23-fe aircc_headers aircc_posit aircc_memory)
 if(AIR_BUILD_TESTS)
   add_test(NAME air_c23_host_allocator COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/host_allocator.py"
@@ -289,4 +301,5 @@ endif()
 install(TARGETS aircc RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(TARGETS airc23-fe RUNTIME DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
 install(TARGETS aircc_posit ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")
+install(TARGETS aircc_memory ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23" COMPONENT aircc-freestanding-memory)
 install(DIRECTORY "${AIRC23_SRC}/include" DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/air-c23")

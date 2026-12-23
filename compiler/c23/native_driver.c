@@ -65,7 +65,7 @@ typedef struct {
     Args frontend, assembler_flags, dep_targets;
     Input *inputs;
     size_t count, capacity;
-    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *llvm_clang, *llvm_opt;
+    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *memory_archive, *llvm_clang, *llvm_opt;
     const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi, *tls_model;
     const char *target_triple, *sysroot, *airbc_entry;
 #if defined(AIR_ENABLE_REFLECTION) && !defined(AIR_C23_WASI_HOST)
@@ -79,7 +79,7 @@ typedef struct {
     bool scalar_mem2reg, emit_llvm, integrated_as, explicit_integrated_as;
     int unroll_loops, slp; /* -1 unset, 0 off, 1 on */
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
-    bool freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
+    bool memory_profile, freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg;
     bool air_cmov, air_local_slots, air_shared_epilogue, opt_stats;
     int indirect_mem2reg;
@@ -294,6 +294,8 @@ static const char *const frontend_flags[]={
     "--air-frame-slp","--no-air-frame-slp",
     "--air-c-inner-mem2reg","--no-air-c-inner-mem2reg",
     "--air-graph-labels","--no-air-graph-labels",
+    "--air-fixed-memory-builtins","--no-air-fixed-memory-builtins",
+    "--air-freestanding-memory","--no-air-freestanding-memory",
     "--air-graph-regalloc","--no-air-graph-regalloc",
     "--air-call-affinity","--no-air-call-affinity",
     "--air-c-block-provenance","--no-air-c-block-provenance",
@@ -478,6 +480,8 @@ static void parse(Options *o, const Args *a) {
                  prefix(s,"-fmin-function-alignment=") || prefix(s,"-Wframe-larger-than=")) {
             if (eq(s,"-ffreestanding")) o->freestanding=true;
             else if (eq(s,"-fhosted")) o->freestanding=false;
+            else if (eq(s,"--air-freestanding-memory")) o->memory_profile=true;
+            else if (eq(s,"--no-air-freestanding-memory")) o->memory_profile=false;
             else if (eq(s,"-nostdinc")) o->nostdinc=true;
             push(&o->frontend,s);
         }
@@ -608,6 +612,25 @@ static void parse(Options *o, const Args *a) {
         o->x64_abi=NULL;
     } else if (o->x64_abi && o->abi_profile.arch != target_to_abi_arch(o->target)) {
         error("unsupported -mabi= option for this target",o->x64_abi);
+    }
+    if(o->memory_profile){
+#ifdef AIR_C23_WASI_HOST
+        error("--air-freestanding-memory is not packaged with WASI-hosted aircc",NULL);
+#endif
+        bool no_sse=false,no_sse2=false,kernel=false;
+        for(size_t j=0;j<o->frontend.n;j++){
+            const char *v=o->frontend.v[j];
+            if(eq(v,"-mno-sse")||eq(v,"-mgeneral-regs-only"))no_sse=true;
+            if(eq(v,"-msse"))no_sse=false;
+            if(eq(v,"-mno-sse2")||eq(v,"-mgeneral-regs-only"))no_sse2=true;
+            if(eq(v,"-msse2")){no_sse=false;no_sse2=false;}
+            if(eq(v,"-mcmodel=kernel"))kernel=true;
+            else if(eq(v,"-mcmodel=small"))kernel=false;
+        }
+        if(!o->freestanding||o->target!=TARGET_X86_64||o->mode16||
+           (o->x64_abi&&!eq(o->x64_abi,"-mabi=sysv"))||o->holyc||o->jit||
+           o->emit_llvm||o->lto!=LTO_OFF||kernel||no_sse||no_sse2)
+            error("--air-freestanding-memory requires -ffreestanding native Linux x86-64 SysV userspace with SSE2",NULL);
     }
     if(o->mode16 && o->x64_abi) error("-mabi= requires the x86-64 C target",NULL);
     if (o->mode16) {
@@ -1369,6 +1392,14 @@ static void compile(const Options *o) {
     }
     if (linking) {
         if (link.n==1) error("no link inputs",NULL);
+        /* Explicit selection is independent of -nostdlib: use only the
+           requested archive; do not re-enable CRT, hosted libc or libm. */
+        if(o->memory_profile){
+            if(!o->memory_archive)error("cannot locate the requested libaircc-memory.a next to aircc or in its libexec directory",NULL);
+            push(&link,"-Wl,--push-state,--no-whole-archive");
+            push(&link,o->memory_archive);
+            push(&link,"-Wl,--pop-state");
+        }
         if (o->runtime && use_runtime) {
             push(&link,o->dry?o->runtime:prebuilt(o,o->runtime,NULL));
             push(&link,"-lm");
@@ -1437,6 +1468,8 @@ static void help(void) {
          "  --[no-]air-var-home-reuse                Reuse disjoint integer variable homes (opt-in)\n"
          "  --[no-]air-call-affinity                 Prefer outgoing SysV integer argument registers (opt-in)\n"
          "  --[no-]air-graph-labels                  Admit verified computed-goto labels when graph allocation is on (opt-in)\n"
+         "  --air-freestanding-memory               Use bundled memory/string ABI (-ffreestanding, x64 SysV user mode)\n"
+         "  --[no-]air-fixed-memory-builtins        Native x86-64 fixed-size explicit memory builtins (off by default)\n"
          "  --[no-]air-graph-regalloc                Native x86-64 graph allocator (default at -O3 only)\n"
          "  --air-schedule=fast|full|egraph   E-graph at -O2/-O3; full skips e-graph rewrites\n"
          "  --air-tier3, -O3-aggressive      AOT heavy mode: Tier-3 unroll/SLP caps\n"
@@ -1480,6 +1513,9 @@ static void default_tools(Options *o) {
     o->linker=env_or("AIRCC_LINKER","gcc");
     o->explicit_linker=env_or("AIRCC_LINKER",NULL)!=NULL;
     o->runtime=env_or("AIRCC_RUNTIME",NULL);
+    const char *mem_archive=joinpath(dir,"libaircc-memory.a");
+    if(access(mem_archive,R_OK))mem_archive=joinpath(installed,"libaircc-memory.a");
+    if(!access(mem_archive,R_OK))o->memory_archive=mem_archive;
     const char *posit_archive=joinpath(dir,C23_POSIT_RT_ARCHIVE);
     if(access(posit_archive,R_OK))posit_archive=joinpath(installed,C23_POSIT_RT_ARCHIVE);
     if(!access(posit_archive,R_OK))o->posit_runtime=posit_archive;

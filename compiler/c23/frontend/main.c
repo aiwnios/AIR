@@ -93,6 +93,7 @@ int main(int argc,char **argv) {
   int march_seq=-1, avx_on_seq=-1, avx_off_seq=-1, avx2_on_seq=-1, avx2_off_seq=-1, opt_seq=0;
   int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
   int inline_small=-1;
+  bool fixed_memory_builtins=false,freestanding_memory=false;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
   int slp=-1; /* -1 default: guarded SLP from -O1 when the SLP lane is linked */
@@ -273,6 +274,10 @@ int main(int argc,char **argv) {
       private_copy_loop=!strcmp(a,"--air-c-private-copy-loop");
     else if(!strcmp(a,"--air-loop-idioms")) loop_idioms=1;
     else if(!strcmp(a,"--no-air-loop-idioms")) loop_idioms=0;
+    else if(!strcmp(a,"--air-freestanding-memory"))freestanding_memory=true;
+    else if(!strcmp(a,"--no-air-freestanding-memory"))freestanding_memory=false;
+    else if(!strcmp(a,"--air-fixed-memory-builtins"))fixed_memory_builtins=true;
+    else if(!strcmp(a,"--no-air-fixed-memory-builtins"))fixed_memory_builtins=false;
     else if(!strcmp(a,"--air-frame-slp")) frame_slp=1;
     else if(!strcmp(a,"--no-air-frame-slp")) frame_slp=-1;
     else if(!strcmp(a,"--air-loop-vectorize")) loop_vectorize=1;
@@ -902,6 +907,13 @@ int main(int argc,char **argv) {
                     .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
                     .fp_contract_private_array=o.fp_contract&&o.target==FE_TARGET_X86_64,
                     .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=96,.peel_loops=peel_loops,.trace_tails=trace_tails};
+  if(freestanding_memory&&(o.hosted||o.target!=FE_TARGET_X86_64||o.assembler_i386||
+       o.x64_default_ms_abi||emit_llvm_ir||emit_air_bc||emit_wasm||o.jit||o.holyc||
+       kernel||cir_options.no_sse||o.no_sse2))
+    fe_error((SrcLoc){0},"--air-freestanding-memory requires -ffreestanding native Linux x86-64 SysV userspace with SSE2");
+  module.freestanding_memory=freestanding_memory;
+  module.fixed_memory_builtins=fixed_memory_builtins && o.target==FE_TARGET_X86_64 &&
+    !o.assembler_i386 && !emit_llvm_ir && !emit_air_bc && !emit_wasm;
   /* Native C emission is x86-64. Assembler preprocessing profiles have
      already returned. Do not infer this from overridable source macros. */
   if(opt_tier>=2&&!kernel&&!debug)
