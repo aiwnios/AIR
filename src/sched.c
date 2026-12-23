@@ -3029,12 +3029,14 @@ static int schedule_window_apter64(const AirFunction *f,
 
   for (unsigned i = 0; i < n; i++) {
     rem_top[i] = init_rem[i];
+    if (preds[i] == 0) top_ready |= (UINT64_C(1) << i);
+    /* The bottom frontier is only read by the bidirectional fold. */
+    if (!bidirectional) continue;
     live_bot[i] = live_out[i];
     if (live_bot[i]) {
       if (rc[i] == RC_GPR) bot_gpr++;
       else if (rc[i] == RC_FPR) bot_fpr++;
     }
-    if (preds[i] == 0) top_ready |= (UINT64_C(1) << i);
     if (succs[i] == 0) bot_ready |= (UINT64_C(1) << i);
   }
   bot_max_g = bot_gpr;
