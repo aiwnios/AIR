@@ -174,6 +174,9 @@ typedef struct {
   unsigned char x64_isa;
   /* Set only on this source definition. No type/ABI or CIR wire meaning. */
   bool source_restrict_byte_pair;
+  /* Per-parameter `restrict` qualifiers from the source prototype. Native
+   * source lowering only: not part of the CIR type/ABI and not serialized. */
+  uint8_t *param_restrict;
 } CirFn;
 
 typedef struct {
@@ -285,7 +288,7 @@ typedef struct {
   bool slp; /* select guarded SLP when the AIRcc SLP pass is linked */
   bool heavy; /* AOT heavy mode: aggressive unroll caps and Tier-3 bucket */
   const struct AirSlpCertificate *slp_certificate; /* typed-CIR provenance; NULL = no-op */
-  bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, indirect_mem2reg, opt_stats;
+  bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, air_strict_aliasing, indirect_mem2reg, opt_stats;
   bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */
   
   const char *debug_input; /* NULL suppresses DWARF source metadata */

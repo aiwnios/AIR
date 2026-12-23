@@ -148,6 +148,7 @@ void air_text_free(AirTextProgram *program) {
   free(program->f.switch_cases);
   free(program->f.vars);
   free(program->f.param_f64);
+  free(program->f.param_restrict);
   free(program->f.calls);
   free(program->f.call_args);
   for (unsigned i=0;i<program->f.nasms;i++) free((void *)program->f.asms[i].bytes);

@@ -1260,10 +1260,10 @@ static void prepare(Fn *s) {
   (void)word(s,c->result);
   size_t cap=c->nparams*2+1;
   f->argc=s->memret;f->param_cap=(unsigned)cap;
-  f->param_f64=calloc(cap,1);s->args=calloc(c->nparams?c->nparams:1,sizeof *s->args);
+  f->param_f64=calloc(cap,1);f->param_restrict=calloc(cap,1);s->args=calloc(c->nparams?c->nparams:1,sizeof *s->args);
   s->param_slot=calloc(c->nparams?c->nparams:1,sizeof *s->param_slot);
   s->param_abi=calloc(c->nparams?c->nparams:1,sizeof *s->param_abi);
-  if(!f->param_f64||!s->args||!s->param_slot||!s->param_abi)fe_error(s->at,"out of memory");
+  if(!f->param_f64||!f->param_restrict||!s->args||!s->param_slot||!s->param_abi)fe_error(s->at,"out of memory");
   AirStackArg *mem=NULL;AbiBank bank={.gp=s->memret};
   for(size_t p=0;p<c->nparams;p++){
     CirType t=c->params[p];if(empty_abi(t))continue;
@@ -1275,6 +1275,9 @@ static void prepare(Fn *s) {
       for(unsigned a=abi;a;a>>=2)if(a&3)f->param_f64[f->argc++]=(a&3)==AIR_ABI_SSE;
     }else{
       if(byref(t)){if(!mem)mem=fe_alloc(cap*sizeof *mem);mem[f->argc]=memory_arg(s,t);}
+      /* A restrict-qualified pointer parameter is one GP word; record the
+         source permission on its AIR_ARG slot. It is not a proof. */
+      f->param_restrict[f->argc]=c->param_restrict?c->param_restrict[p]:0;
       f->param_f64[f->argc++]=fp(t);
     }
   }
@@ -2550,6 +2553,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->air_local_slots)s.f.x64_opt_flags|=AIR_X64_OPT_LOCAL_SLOTS;
       if(options->air_shared_epilogue&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_SHARED_EPILOGUE;
       if(options->air_icache_layout&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_LAYOUT;
+      if(options->air_strict_aliasing&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_STRICT_ALIAS;
       if(s.verbose_asm)
         fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,
@@ -2748,7 +2752,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     }
     function_output(out,&s,&code,&rel,j);air_machine_code_dispose(&code);air_relocs_dispose(&rel);
     }
-    free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free((void *)s.f.param_stack);
+    free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free(s.f.param_restrict);free((void *)s.f.param_stack);
     free(s.f.switches);free(s.f.switch_cases);
     free(s.debug_locs);free(s.debug_rows);
     free(s.cfi);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
@@ -2832,7 +2836,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     for(unsigned u=0;u<wasm_nfns;u++){
       AirFunction *wf=&wasm_fns[u].f;
       free(wf->v);free(wf->block);free(wf->vars);free(wf->calls);free(wf->call_args);
-      free(wf->param_f64);free((void *)wf->param_stack);free(wf->switches);
+      free(wf->param_f64);free(wf->param_restrict);free((void *)wf->param_stack);free(wf->switches);
       free(wf->switch_cases);free(wf->asms);
     }
     for(unsigned t=0;t<ntypes;t++)free((void *)types[t].params);
@@ -3045,7 +3049,7 @@ static AirFunction lower_airbc_function(const CirModule *m,const CirFn *f,Names 
   return s.f;
 }
 static void free_airbc_function(AirFunction *f){
-  free(f->v);free(f->block);free(f->vars);free(f->param_f64);
+  free(f->v);free(f->block);free(f->vars);free(f->param_f64);free(f->param_restrict);
   free(f->calls);free(f->call_args);
 }
 static int cmp_airbc_fn(const void *a,const void *b){

@@ -365,6 +365,10 @@ enum {
    * by estimated frequency, sink cold ones, align hot loop headers.
    * x86-64 only. */
   AIR_X64_OPT_ICACHE_LAYOUT = 32768u
+,
+  /* Opt-in strict-alias facts: restrict-root disambiguation and redundant
+   * load elimination. Off keeps the historical conservative behavior. */
+  AIR_X64_OPT_STRICT_ALIAS = 65536u
 };
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
@@ -418,6 +422,11 @@ typedef struct AirFunction {
   AirRawAsm *asms;
   unsigned nasms, asmcap;
   uint8_t *param_f64;
+  /* Optional parallel array with argc entries: 1 marks an argument whose
+   * C23 source parameter is `restrict`-qualified. It is a permission, not a
+   * proof: alias consumers must still show that the pointer does not escape
+   * before assuming it does not alias another object. */
+  uint8_t *param_restrict;
   const AirStackArg *param_stack; /* optional array with argc entries */
   unsigned argc, param_cap;
   int ret_f64;
@@ -432,7 +441,7 @@ typedef struct AirFunction {
   uint8_t loop_vectorize_unroll; /* Chunks per vector iteration; 0 keeps the AOT default. */
   uint16_t loop_vectorize_max_values; /* Per-function code-growth cap; 0 keeps the default. */
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
-  uint16_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
+  uint32_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
   uint8_t native_schedule_full; /* AOT only: full native scheduler without e-graph. */
   AirX64OptStats *x64_opt_stats; /* Optional borrowed pre-scheduler statistics. */
   /* Optional x64 encoder-native DWARF state stream. A negative register

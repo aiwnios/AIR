@@ -258,6 +258,7 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
   w.call_args = NULL; w.call_argcap = 0;
   w.asms = NULL; w.asmcap = 0;
   w.param_f64 = NULL; w.param_cap = 0;
+  w.param_restrict = NULL;
   w.param_stack = NULL;
 
   int ok = 1;
@@ -302,6 +303,11 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
       w.param_cap = f->argc;
       ok &= w.param_f64 != NULL;
     }
+    if (ok && f->param_restrict) {
+      w.param_restrict = copy_array(f->param_restrict, f->argc,
+                                   sizeof *f->param_restrict);
+      ok &= w.param_restrict != NULL;
+    }
     if (ok && f->param_stack) {
       w.param_stack = copy_array(f->param_stack, f->argc, sizeof *f->param_stack);
       ok &= w.param_stack != NULL;
@@ -316,6 +322,7 @@ int air_compile_copy(AirTarget target, const AirFunction *f, AirMachineCode *out
   free(w.calls);
   free(w.call_args);
   free(w.param_f64);
+  free(w.param_restrict);
   free((void *)w.param_stack);
   return ok;
 }

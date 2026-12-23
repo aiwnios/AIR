@@ -862,6 +862,16 @@ void fe_lower_cir(CirModule *m,Var *globals){
     c.f=cir_function(m,linkname(v),cir_type(ft->base),params,n,v->internal,ft->vararg);
     c.f->x64_isa=v->x64_isa;
     c.f->source_restrict_byte_pair=crestrict_byte_pair(v,ft);
+    /* Keep source `restrict` qualifiers on pointer parameters. This is a
+       native-source hint only: the CIR type/ABI is unchanged and no wire
+       format transports it, so consumers must treat absence as "unknown". */
+    if(n){
+      c.f->param_restrict=fe_alloc(n);
+      memset(c.f->param_restrict,0,n);
+      size_t rj=v->lexical_owner?1:0;
+      for(Var *p=ft->params;p;p=p->next,++rj)
+        c.f->param_restrict[rj]=p->type->kind==TY_PTR&&p->type->is_restrict;
+    }
     c.f->loc=v->loc;
     c.f->ms_abi=ft->ms_abi;
     c.f->section=v->attrs?v->attrs->section:NULL;

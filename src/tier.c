@@ -219,6 +219,7 @@ void air_function_free(AirFunction *f) {
     free(f->asms);
   }
   free(f->param_f64);
+  free(f->param_restrict);
   free((void *)f->param_stack);
   memset(f, 0, sizeof *f);
 }
@@ -237,6 +238,7 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
   dst->call_args = NULL; dst->call_argcap = 0;
   dst->asms = NULL; dst->asmcap = 0;
   dst->param_f64 = NULL; dst->param_cap = 0;
+  dst->param_restrict = NULL;
   dst->param_stack = NULL;
   /* Non-owning frontend callbacks, stats, and PGO pointers must not outlive
    * the initial compilation frame across deferred Tier 1 / Tier 2 compiles. */
@@ -347,6 +349,10 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
       dst->param_f64 = (uint8_t *)tier_dup_mem(src->param_f64, src->argc);
       dst->param_cap = src->argc;
       ok &= dst->param_f64 != NULL;
+    }
+    if (ok && src->param_restrict) {
+      dst->param_restrict = (uint8_t *)tier_dup_mem(src->param_restrict, src->argc);
+      ok &= dst->param_restrict != NULL;
     }
     if (ok && src->param_stack) {
       dst->param_stack = (const AirStackArg *)tier_dup_mem(src->param_stack, (size_t)src->argc * sizeof *src->param_stack);

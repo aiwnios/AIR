@@ -323,6 +323,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--air-shared-epilogue"))cir_options.air_shared_epilogue=true;
     else if(!strcmp(a,"--air-icache-layout"))cir_options.air_icache_layout=true;
     else if(!strcmp(a,"--no-air-icache-layout"))cir_options.air_icache_layout=false;
+    else if(!strcmp(a,"--air-strict-aliasing"))cir_options.air_strict_aliasing=true;
+    else if(!strcmp(a,"--no-air-strict-aliasing"))cir_options.air_strict_aliasing=false;
     else if(!strcmp(a,"--air-indirect-mem2reg"))indirect_mem2reg=1;
     else if(!strcmp(a,"--no-air-indirect-mem2reg"))indirect_mem2reg=-1;
     else if(!strcmp(a,"--air-opt-stats"))cir_options.opt_stats=true;
