@@ -39,6 +39,11 @@ typedef struct AirLlvmOptions {
   int tls_aarch64_x28;   /* 1 = AArch64 reserved x28 TLS (+reserve-x28, ldr [x28,#off]). */
 } AirLlvmOptions;
 
+/* Zero an LLVM emission options record before filling it in. */
+static inline void air_llvm_options_init(AirLlvmOptions *o) {
+  if (o) *o = (AirLlvmOptions){0};
+}
+
 /* Emit an AirFunction as a complete LLVM IR `define ... { ... }` function into
  * a newly allocated NUL-terminated buffer (*out_str, *out_len). Caller frees
  * *out_str with free(). Returns NULL on success, or a static diagnostic string

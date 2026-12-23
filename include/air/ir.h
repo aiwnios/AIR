@@ -267,6 +267,14 @@ typedef struct {
   unsigned vararg_fixed; /* ABI slots before the default-promoted tail, including hidden sret */
 } AirCall;
 
+/* Zero a call descriptor before filling in the fields the producer sets.
+ * AIR reads a field only when its owning flag is set, so an all-zero record is
+ * the only safe default for an entry grown with malloc/realloc: leaving a
+ * flag or index as heap garbage silently selects another ABI or pass path. */
+static inline void air_call_init(AirCall *c) {
+  if (c) *c = (AirCall){0};
+}
+
 /* Compiler-owned native fragments use the same opaque scheduling barrier as
  * authored assembly, but carry a kind rather than input bytes. The ELF
  * label marker publishes a relocation without emitting an instruction.
@@ -301,6 +309,13 @@ typedef struct {
   uint16_t fpr_pinned;
 } AirRawAsm;
 enum { AIR_ASM_MEMORY_READ = 1, AIR_ASM_MEMORY_WRITE = 2 };
+#define AIR_ASM_MEMORY_MASK (AIR_ASM_MEMORY_READ | AIR_ASM_MEMORY_WRITE)
+
+/* Zero a raw-assembly descriptor before filling it in. A zero record is the
+ * documented legacy treatment (opaque, no declared contract). */
+static inline void air_raw_asm_init(AirRawAsm *a) {
+  if (a) *a = (AirRawAsm){0};
+}
 
 static inline int air_x64_elf_label(const AirRawAsm *a) {
   return a->x64_fragment == AIR_X64_FRAGMENT_ELF_LABEL && !a->bytes &&
@@ -319,6 +334,9 @@ enum { AIR_FEATURE_AVX2 = 1u, AIR_FEATURE_SIMD128 = 2u, AIR_FEATURE_E2K_QP = 4u,
        AIR_FEATURE_X64_FMA3_AOT = 8u, AIR_FEATURE_SSE4_1 = 16u,
        AIR_FEATURE_FMA3 = 32u, AIR_FEATURE_BMI1 = 64u,
        AIR_FEATURE_BMI2 = 128u, AIR_FEATURE_AVX512F = 256u };
+/* Every AIR_FEATURE_* bit is a distinct bit at or below the last one. */
+#define AIR_FEATURE_KNOWN_MASK \
+  ((uint16_t)AIR_FEATURE_AVX512F | ((uint16_t)AIR_FEATURE_AVX512F - 1u))
 #if AIR_EXPERIMENTAL_E2K_SSA
 enum { AIR_E2K_SSA_FRAME = 1u };
 #endif
@@ -407,6 +425,9 @@ enum {
    * load elimination. Off keeps the historical conservative behavior. */
   AIR_X64_OPT_STRICT_ALIAS = 65536u
 };
+/* Every AIR_X64_OPT_* bit is a distinct bit at or below the last one. */
+#define AIR_X64_OPT_KNOWN_MASK \
+  ((uint32_t)AIR_X64_OPT_STRICT_ALIAS | ((uint32_t)AIR_X64_OPT_STRICT_ALIAS - 1u))
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
  * Unknown/untagged producers keep the all-block successor approximation.
@@ -565,6 +586,12 @@ typedef struct AirFunction {
    * including when copying the IR. */
   const AirAbiProfile *abi_profile;
 } AirFunction;
+
+/* Zero a function descriptor before filling it in. Every optional pointer and
+ * scalar is then NULL/zero, which is the documented "not requested" value. */
+static inline void air_function_init(AirFunction *f) {
+  if (f) *f = (AirFunction){0};
+}
 
 /* Inline assembly blobs and pinned physical registers act as opaque scheduling
  * barriers: instruction schedulers cannot track implicit register, flag, or

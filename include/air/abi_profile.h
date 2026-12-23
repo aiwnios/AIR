@@ -118,6 +118,52 @@ typedef struct {
   AirTlsModel tls_model;
 } AirAbiProfile;
 
+/* Zero a profile before filling it in. argc_reg keeps its "unused" sentinel
+ * instead of the all-zero GPR id 0. */
+static inline void air_abi_profile_init(AirAbiProfile *p) {
+  if (!p) return;
+  *p = (AirAbiProfile){0};
+  p->argc_reg = AIR_ABI_REG_NONE;
+}
+
+/* Cheap structural check for a borrowed profile: array counts fit their fixed
+ * files, register ids are addressable and enums/scalars are in range. It is
+ * deliberately weaker than air_abi_profile_validate() (which also checks
+ * uniqueness and return/saved disjointness) so header-only layout consumers
+ * can reject heap garbage without linking the full library. */
+static inline int air_abi_profile_shape_valid(const AirAbiProfile *p) {
+  if (!p) return 0;
+  if ((unsigned)p->preset > (unsigned)AIR_ABI_CUSTOM ||
+      (unsigned)p->arch > (unsigned)AIR_ARCH_WASM64 ||
+      (unsigned)p->tls_model > (unsigned)AIR_TLS_EMULATED)
+    return 0;
+  if (p->stack_cleanup != AIR_STACK_CLEANUP_CALLER &&
+      p->stack_cleanup != AIR_STACK_CLEANUP_CALLEE)
+    return 0;
+  if (p->n_int_arg_regs > AIR_ABI_MAX_ARG_REGS ||
+      p->n_fp_arg_regs > AIR_ABI_MAX_ARG_REGS ||
+      p->n_int_ret_regs > AIR_ABI_MAX_RET_REGS ||
+      p->n_fp_ret_regs > AIR_ABI_MAX_RET_REGS)
+    return 0;
+  for (uint8_t i = 0; i < p->n_int_arg_regs; i++)
+    if (p->int_arg_regs[i] >= 64) return 0;
+  for (uint8_t i = 0; i < p->n_fp_arg_regs; i++)
+    if (p->fp_arg_regs[i] >= 64) return 0;
+  for (uint8_t i = 0; i < p->n_int_ret_regs; i++)
+    if (p->int_ret_regs[i] >= 64) return 0;
+  for (uint8_t i = 0; i < p->n_fp_ret_regs; i++)
+    if (p->fp_ret_regs[i] >= 64) return 0;
+  if (p->arch == AIR_ARCH_X86_64 &&
+      ((p->callee_saved_gpr_mask | p->callee_saved_fp_mask) & ~UINT64_C(0xffff)))
+    return 0;
+  if (p->argc_reg != AIR_ABI_REG_NONE && p->argc_reg != AIR_ABI_REG_AH &&
+      (p->argc_reg < 0 || p->argc_reg >= 16))
+    return 0;
+  if (p->stack_align && (p->stack_align & (p->stack_align - 1)))
+    return 0;
+  return 1;
+}
+
 struct AirFunction;
 
 /* Optional embedder hook: resolve a per-function ABI when the function has no

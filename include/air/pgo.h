@@ -44,6 +44,11 @@ typedef struct {
   uint16_t *branch_prob; /* Optional cached Q16 probabilities (nblocks, or NULL). */
 } AirPgoEntry;
 
+/* Zero a profile entry before filling it in (owned pointers included). */
+static inline void air_pgo_entry_init(AirPgoEntry *e) {
+  if (e) *e = (AirPgoEntry){0};
+}
+
 /* Thread-safe in-memory profile container backed by deterministic AIPGO001
  * little-endian binary profile files. */
 typedef struct {
