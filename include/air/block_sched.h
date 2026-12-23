@@ -62,6 +62,16 @@ typedef struct {
   const AirSchedOpCost *op_costs;
 } AirSchedTarget;
 
+/* Execution class of one opcode: the Agner row when the target has one for
+ * this opcode, else the caller's scalar class. A row is 'listed' when its
+ * latency is nonzero - unit 0 is a valid UNIT_ALU value, so the unit alone
+ * cannot distinguish an unlisted opcode from an integer one. */
+static inline unsigned air_sched_op_unit(const AirSchedTarget *t, AirOp op,
+                                         unsigned class_unit) {
+  if (t && t->op_costs && t->op_costs[op].lat) return t->op_costs[op].unit;
+  return class_unit;
+}
+
 typedef enum {
   AIR_SCHED_MODE_OFF = 0,    /* Tier 0: bypass scheduling completely. */
   AIR_SCHED_MODE_FAST = 1,   /* Tier 1: fast Apter-64 / top-down list sched. */

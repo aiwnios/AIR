@@ -156,7 +156,8 @@ FAM_MINMAX_PAIR, FAM_SELECT_NEG_ZERO, FAM_MINMAX_ABSORB, FAM_MINMAX_BOUND, FAM_M
   FAM_NESTED_EXT, FAM_DEMORGAN, FAM_BIT_SELECT, FAM_ROOT, FAM_MASKED_CMP,
   FAM_MIXED_EXT, FAM_SHR_CMP, FAM_CHAIN_CMP, FAM_MASK_OR_CMP,
   FAM_OR_MASK_CMP, FAM_SHL_MASK_CMP, FAM_SHR_MASK_CMP, FAM_SHR_SHL,
-  FAM_SHL_SHR, FAM_MASK_SHIFT_CHAIN, FAM_ADD_CMP, FAM_SUB_CMP
+  FAM_SHL_SHR, FAM_MASK_SHIFT_CHAIN, FAM_ADD_CMP, FAM_SUB_CMP, FAM_CANCEL,
+  FAM_COMPLEMENT, FAM_LATTICE, FAM_CANON
 };
 
 static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
@@ -442,8 +443,11 @@ static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
   case FAM_SHL_SUB_FACTOR: { /* (x << k1) - (y << k2); equal k unless disjoint */
     int shared = !(p & 0x100);
     unsigned bits = type_bits(ty);
-    uint64_t k1 = draw(in) % bits;
-    uint64_t k2 = shared ? k1 : draw(in) % bits;
+    /* Keep both counts nonzero and, for the near miss, genuinely different:
+     * a zero count is folded by the ordinary shift identity and an equal one
+     * is a positive match, either of which makes the control meaningless. */
+    uint64_t k1 = 1 + draw(in) % (bits - 1);
+    uint64_t k2 = shared ? k1 : 1 + ((k1 + draw(in) % (bits - 2)) % (bits - 1));
     begin(o, 2);
     unsigned i1 = val(o, AIR_IMM, ty, 0, 0, k1, 0);
     unsigned s1 = val(o, AIR_SHL, ty, 0, i1, 0, 0);
@@ -775,6 +779,120 @@ static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
     o->args[1] = draw(in);
     break;
   }
+  case FAM_CANON: { /* canonical spelling probes, each kept live by a use */
+    unsigned shape = (unsigned)(p & 0xff);
+    int near = !!(p & 0x100);
+    if (shape == 0) { /* x ^ -1 */
+      begin(o, 1);
+      unsigned all = val(o, AIR_IMM, ty, 0, 0, near ? (mask ^ 0x10) : mask, 0);
+      unsigned a = val(o, AIR_XOR, ty, 0, all, 0, 0);
+      val(o, AIR_ADD, ty, a, 0, 0, 0);
+      end(o);
+      o->args[0] = draw(in);
+    } else if (shape == 1) { /* x & 0xff */
+      begin(o, 1);
+      unsigned m = val(o, AIR_IMM, ty, 0, 0, near ? UINT64_C(0x7fff) : UINT64_C(0xff), 0);
+      unsigned a = val(o, AIR_AND, ty, 0, m, 0, 0);
+      val(o, AIR_ADD, ty, a, 0, 0, 0);
+      end(o);
+      o->args[0] = draw(in);
+    } else if (shape == 2) { /* (x & 0x7fff) <s (y & 0x7fff) */
+      begin(o, 3);
+      unsigned m = val(o, AIR_IMM, ty, 0, 0, UINT64_C(0x7fff), 0);
+      unsigned a = val(o, AIR_AND, ty, 0, m, 0, 0);
+      unsigned c = near ? 2 : val(o, AIR_AND, ty, 1, m, 0, 0);
+      unsigned cmp = val(o, AIR_ICMP, AIR_U64, a, c, 0, AIR_CC_SLT);
+      val(o, AIR_ADD, ty, cmp, 1, 0, 0);
+      end(o);
+      for (unsigned i = 0; i < 3; i++) o->args[i] = draw(in);
+    } else { /* (x >>u 1) <s (y >>u 1) */
+      begin(o, 3);
+      unsigned k = val(o, AIR_IMM, ty, 0, 0, 1, 0);
+      unsigned a = val(o, AIR_SHR, ty, 0, k, 0, 0);
+      unsigned c = near ? 2 : val(o, AIR_SHR, ty, 1, k, 0, 0);
+      unsigned cmp = val(o, AIR_ICMP, AIR_U64, a, c, 0, AIR_CC_SLT);
+      val(o, AIR_ADD, ty, cmp, 1, 0, 0);
+      end(o);
+      for (unsigned i = 0; i < 3; i++) o->args[i] = draw(in);
+    }
+    break;
+  }
+  case FAM_LATTICE: { /* two lattice views of one operand pair */
+    unsigned shape = (unsigned)(p & 0xff);
+    int flip = !!(p & 0x100);
+    int near = !!(p & 0x200);
+    begin(o, 3);
+    if (shape == 0) { /* (x & y) + (x | y) */
+      unsigned cj = val(o, AIR_AND, ty, 0, 1, 0, 0);
+      unsigned dj = val(o, AIR_OR, ty, near ? 2 : 0, 1, 0, 0);
+      val(o, AIR_ADD, ty, flip ? dj : cj, flip ? cj : dj, 0, 0);
+    } else if (shape == 1) { /* (x | y) - (x & y) */
+      unsigned dj = val(o, AIR_OR, ty, 0, 1, 0, 0);
+      unsigned cj = val(o, AIR_AND, ty, near ? 2 : 0, 1, 0, 0);
+      val(o, AIR_SUB, ty, dj, cj, 0, 0);
+    } else if (shape == 2) { /* (x & y) + (x ^ y) */
+      unsigned cj = val(o, AIR_AND, ty, 0, 1, 0, 0);
+      unsigned xv = val(o, AIR_XOR, ty, near ? 2 : 0, 1, 0, 0);
+      val(o, AIR_ADD, ty, flip ? xv : cj, flip ? cj : xv, 0, 0);
+    } else if (shape == 3) { /* (x | y) - (x ^ y) */
+      unsigned dj = val(o, AIR_OR, ty, 0, 1, 0, 0);
+      unsigned xv = val(o, AIR_XOR, ty, near ? 2 : 0, 1, 0, 0);
+      val(o, AIR_SUB, ty, dj, xv, 0, 0);
+    } else { /* ~x ^ ~y; the near miss pairs a complement with a negation */
+      unsigned n1 = val(o, AIR_BNOT, ty, 0, 0, 0, 0);
+      unsigned n2 = near ? val(o, AIR_NEG, ty, 2, 0, 0, 0)
+                         : val(o, AIR_BNOT, ty, 1, 0, 0, 0);
+      val(o, AIR_XOR, ty, n1, n2, 0, 0);
+    }
+    end(o);
+    for (unsigned i = 0; i < 3; i++) o->args[i] = draw(in);
+    break;
+  }
+  case FAM_COMPLEMENT: { /* complement arithmetic, with XOR spelling */
+    unsigned shape = (unsigned)(p & 0xff);
+    int flip = !!(p & 0x100);
+    int near = !!(p & 0x200);
+    int xor_form = !!(p & 0x400);
+    begin(o, 3);
+    if (shape == 0) { /* x + ~x, either side, BNOT or XOR all-ones */
+      unsigned all = val(o, AIR_IMM, ty, 0, 0, mask, 0);
+      unsigned src = near ? 1 : 0;
+      unsigned inv = xor_form ? val(o, AIR_XOR, ty, src, all, 0, 0)
+                              : val(o, AIR_BNOT, ty, src, 0, 0, 0);
+      val(o, AIR_ADD, ty, flip ? inv : 0, flip ? 0 : inv, 0, 0);
+    } else if (shape == 1) { /* ~x + 1 */
+      unsigned inv = val(o, AIR_BNOT, ty, 0, 0, 0, 0);
+      unsigned one = val(o, AIR_IMM, ty, 0, 0, near ? 2 : 1, 0);
+      val(o, AIR_ADD, ty, flip ? one : inv, flip ? inv : one, 0, 0);
+    } else { /* -x - 1 */
+      unsigned neg = val(o, AIR_NEG, ty, 0, 0, 0, 0);
+      unsigned one = val(o, AIR_IMM, ty, 0, 0, near ? 2 : 1, 0);
+      val(o, AIR_SUB, ty, neg, one, 0, 0);
+    }
+    end(o);
+    for (unsigned i = 0; i < 3; i++) o->args[i] = draw(in);
+    break;
+  }
+  case FAM_CANCEL: { /* operand cancellation between nested add/sub */
+    unsigned shape = (unsigned)(p & 0xff);
+    int flip = !!(p & 0x100);
+    int near = !!(p & 0x200);
+    begin(o, 3);
+    if (shape == 0) { /* SUB(ADD(a,b), a|b) */
+      unsigned add = val(o, AIR_ADD, ty, flip ? 1 : 0, flip ? 0 : 1, 0, 0);
+      val(o, AIR_SUB, ty, add, near ? 2 : (flip ? 0 : 1), 0, 0);
+    } else if (shape == 1) { /* ADD(SUB(a,b), b), either order */
+      unsigned sub = val(o, AIR_SUB, ty, 0, 1, 0, 0);
+      unsigned other = near ? 2 : 1;
+      val(o, AIR_ADD, ty, flip ? other : sub, flip ? sub : other, 0, 0);
+    } else { /* SUB(SUB(a,b), a), flip swaps a and b */
+      unsigned sub = val(o, AIR_SUB, ty, flip ? 1 : 0, flip ? 0 : 1, 0, 0);
+      val(o, AIR_SUB, ty, sub, near ? 2 : (flip ? 1 : 0), 0, 0);
+    }
+    end(o);
+    for (unsigned i = 0; i < 3; i++) o->args[i] = draw(in);
+    break;
+  }
   default:
     assert(0 && "unknown harness family");
   }
@@ -877,6 +995,44 @@ static const ExprRule EXPR_RULES[] = {
   {"multiply_double_negation", FAM_MUL_DOUBLE_NEG, 0x100, 0, 1},
   {"factor_shifted_difference", FAM_SHL_SUB_FACTOR, 0},
   {"factor_shifted_difference", FAM_SHL_SUB_FACTOR, 0x100, 0, 1},
+  {"cancel_add_in_sub", FAM_CANCEL, 0},
+  {"cancel_add_in_sub", FAM_CANCEL, 0x100},
+  {"cancel_add_in_sub", FAM_CANCEL, 0x200, 0, 1},
+  {"cancel_sub_in_add", FAM_CANCEL, 1},
+  {"cancel_sub_in_add", FAM_CANCEL, 0x101},
+  {"cancel_sub_in_add", FAM_CANCEL, 0x201, 0, 1},
+  {"cancel_sub_in_sub", FAM_CANCEL, 2},
+  {"cancel_sub_in_sub", FAM_CANCEL, 0x102},
+  {"cancel_sub_in_sub", FAM_CANCEL, 0x202, 0, 1},
+  {"neg_minus_one", FAM_COMPLEMENT, 2},
+  {"neg_minus_one", FAM_COMPLEMENT, 0x202, 0, 1},
+  {"add_complement", FAM_COMPLEMENT, 0},
+  {"add_complement", FAM_COMPLEMENT, 0x100},
+  {"add_complement", FAM_COMPLEMENT, 0x400},
+  {"add_complement", FAM_COMPLEMENT, 0x200, 0, 1},
+  {"complement_plus_one", FAM_COMPLEMENT, 1},
+  {"complement_plus_one", FAM_COMPLEMENT, 0x101},
+  {"complement_plus_one", FAM_COMPLEMENT, 0x201, 0, 1},
+  {"add_and_or", FAM_LATTICE, 0},
+  {"add_and_or", FAM_LATTICE, 0x100},
+  {"add_and_or", FAM_LATTICE, 0x200, 0, 1},
+  {"sub_or_and", FAM_LATTICE, 1},
+  {"sub_or_and", FAM_LATTICE, 0x201, 0, 1},
+  {"add_and_xor", FAM_LATTICE, 2},
+  {"add_and_xor", FAM_LATTICE, 0x102},
+  {"add_and_xor", FAM_LATTICE, 0x202, 0, 1},
+  {"sub_or_xor", FAM_LATTICE, 3},
+  {"sub_or_xor", FAM_LATTICE, 0x203, 0, 1},
+  {"xor_double_complement", FAM_LATTICE, 4},
+  {"xor_double_complement", FAM_LATTICE, 0x204, 0, 1},
+  {"xor_all_bits_to_not", FAM_CANON, 0},
+  {"xor_all_bits_to_not", FAM_CANON, 0x100, 0, 1},
+  {"and_low_mask_to_zext", FAM_CANON, 1},
+  {"and_low_mask_to_zext", FAM_CANON, 0x101, 0, 1},
+  {"signed_compare_nonnegative", FAM_CANON, 2},
+  {"signed_compare_nonnegative", FAM_CANON, 0x102, 0, 1},
+  {"signed_compare_nonnegative", FAM_CANON, 3},
+  {"signed_compare_nonnegative", FAM_CANON, 0x103, 0, 1},
   {"narrow_compare_extensions", FAM_ICMP_EXT,
    AIR_ZEXT | (AIR_CC_EQ << 8) | (1u << 16)},
   {"narrow_compare_extensions", FAM_ICMP_EXT,

@@ -111,7 +111,22 @@ typedef enum {
   AIR_LANE_MUL=14, /* low 16 bits of each lane product */
   /* PMADDWD, then sign-extend the low/high 32-bit halves into 64-bit
    * lanes and add them to the destination accumulator. */
-  AIR_LANE_MADDW_LO=15, AIR_LANE_MADDW_HI=16
+  AIR_LANE_MADDW_LO=15, AIR_LANE_MADDW_HI=16,
+  /* Bitwise (~lhs) & rhs for branchless masked blends. */
+  AIR_LANE_ANDN=17,
+  /* Mixed-width lane conversions. imm encodes src_w | (dst_w << 4) with
+   * widths in {1,2,4,8}. WIDEN reads (vec_bytes/dst_w)*src_w bytes from b
+   * and writes vec_bytes to a; NARROW reads vec_bytes from b and writes
+   * (vec_bytes/src_w)*dst_w bytes to a. */
+  AIR_LANE_WIDEN_Z=18, AIR_LANE_WIDEN_S=19, AIR_LANE_NARROW=20,
+  /* Unsigned saturating subtraction (1- or 2-byte lanes: max(a-b, 0)). */
+  AIR_LANE_SUBUS=21,
+  /* IEEE-754 packed floating-point arithmetic (4-byte f32 or 8-byte f64 lanes). */
+  AIR_LANE_FADD=22, AIR_LANE_FSUB=23, AIR_LANE_FMUL=24, AIR_LANE_FDIV=25,
+  /* Broadcast one scalar lane from [b] (imm bytes) across all 16/32 bytes of [a]. */
+  AIR_LANE_SPLAT=26,
+  /* Lane-wise comparisons producing all-1s / all-0s masks (widths 1,2,4,8). */
+  AIR_LANE_CMPEQ=27, AIR_LANE_CMPSGE=28, AIR_LANE_CMPSGT=29
 } AirVecLaneOp;
 enum { AIR_LANE_ACCUMULATE = 32 };
 #if AIR_EXPERIMENTAL_E2K_PACKED

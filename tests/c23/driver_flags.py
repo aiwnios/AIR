@@ -274,6 +274,104 @@ def test_positive_m_spellings():
         assert (d / "on.o").read_bytes() == (d / "default.o").read_bytes()
 
 
+def test_icache_layout_off_form():
+    """--no-air-icache-layout must reach the frontend and undo an earlier on."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        p = aircc(["-###", "--air-icache-layout", "--no-air-icache-layout",
+                   "-c", "t.c"], d)
+        assert "--no-air-icache-layout" in p.stderr, p.stderr
+        p = aircc(["-###", "--no-air-icache-layout", "--air-icache-layout",
+                   "-c", "t.c"], d)
+        assert "--air-icache-layout" in p.stderr, p.stderr
+
+
+def test_overflow_and_switch_range_warnings_are_forwarded():
+    """Positive -Woverflow/-Wswitch-outside-range must reach the frontend."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        for flag in ("-Woverflow", "-Wswitch-outside-range",
+                     "-Wno-overflow", "-Wno-switch-outside-range"):
+            p = aircc(["-###", flag, "-c", "t.c"], d)
+            assert flag in p.stderr, (flag, p.stderr)
+
+
+def test_cfg_cleanup_both_spellings():
+    """--[no-]air-cfg-cleanup is handled once and reaches the frontend."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        p = aircc(["-###", "--air-cfg-cleanup", "-c", "t.c"], d)
+        assert "--air-cfg-cleanup" in p.stderr, p.stderr
+        p = aircc(["-###", "--no-air-cfg-cleanup", "-c", "t.c"], d)
+        assert "--no-air-cfg-cleanup" in p.stderr, p.stderr
+
+
+def test_sysroot_is_cross_only():
+    """--sysroot is forwarded for cross targets and rejected on native x86-64."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        p = aircc(["--sysroot=/nonexistent", "-fsyntax-only", "t.c"], d,
+                  check=False)
+        assert p.returncode and "--sysroot" in p.stderr, p.stderr
+        p = aircc(["-###", "--sysroot=/nonexistent",
+                   "--target=aarch64-linux-gnu", "-ffreestanding", "-S",
+                   "t.c"], d)
+        assert "--sysroot=/nonexistent" in p.stderr, p.stderr
+
+
+def test_llvm_rejects_isa_selection():
+    """Every explicit -m ISA switch is rejected in LLVM emission mode."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        for flag in ("-march=haswell", "-mavx", "-mavx2", "-mno-avx",
+                     "-msse", "-msse2", "-mno-sse2", "-mfma", "-mbmi",
+                     "-mmmx", "-m3dnow"):
+            p = aircc([flag, "-emit-llvm", "-S", "t.c", "-o", "t.ll"], d,
+                      check=False)
+            assert p.returncode, (flag, p.stderr)
+        aircc(["-emit-llvm", "-S", "t.c", "-o", "t.ll"], d)
+
+
+def test_explicit_sibling_calls_at_O0():
+    """An explicit -foptimize-sibling-calls wins over the -O0 tier default."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "sib.c").write_text("int g(int); int f(int x){ return g(x+1); }\n")
+        aircc(["-O0", "-c", "sib.c", "-o", "base.o"], d)
+        aircc(["-O0", "-foptimize-sibling-calls", "-c", "sib.c", "-o", "sib.o"], d)
+        aircc(["-O0", "-fno-optimize-sibling-calls", "-c", "sib.c", "-o", "nosib.o"], d)
+        base = (d / "base.o").read_bytes()
+        assert (d / "sib.o").read_bytes() != base
+        assert (d / "nosib.o").read_bytes() == base
+
+
+def test_scoped_mem2reg_is_gated_below_O2():
+    """The -O2 tier gate applies even to an explicit --air-c-scoped-mem2reg."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int f(int x){int y=x; y+=1; return y;}\n")
+        aircc(["-O0", "-c", "t.c", "-o", "base.o"], d)
+        aircc(["-O0", "--air-c-scoped-mem2reg", "-c", "t.c", "-o", "scoped.o"], d)
+        assert (d / "scoped.o").read_bytes() == (d / "base.o").read_bytes()
+
+
+def test_mabi_custom_profiles_are_cli_rejected():
+    """aircc accepts ABI presets only; key=value profiles are library-only."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        for preset in ("sysv", "ms"):
+            aircc([f"-mabi={preset}", "-fsyntax-only", "t.c"], d)
+        for spec in ("sysv,red-zone=0", "ms,int-args=3", "sysv,arch=aarch64"):
+            p = aircc([f"-mabi={spec}", "-fsyntax-only", "t.c"], d, check=False)
+            assert p.returncode and "expects sysv or ms" in p.stderr, (spec, p.stderr)
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()

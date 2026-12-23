@@ -320,7 +320,9 @@ static inline int air_x64_icache_loops(const AirFunction *f, const unsigned *rpo
       unsigned v = succ[j];
       unsigned vi = rpo_index[v];
       if (vi == UINT32_MAX) continue;
-      if (!air_x64_icache_btest(dom + (size_t)vi * words, u)) continue;
+      /* A back edge u->v needs v to dominate u (dom[i] is the dominator set
+       * of rpo[i]); testing u in dom(v) would accept forward edges. */
+      if (!air_x64_icache_btest(dom + (size_t)i * words, v)) continue;
       air_x64_icache_bset(headers, v);
       if (weight && weight[u] > header_weight[v]) header_weight[v] = weight[u];
       unsigned nq = 0;
@@ -463,7 +465,9 @@ static inline double air_x64_icache_line_cost(const AirFunction *f,
     cost += weight[k] * (double)span;
     lines += span;
     if (hot_target && hot_target[k]) {
-      unsigned key = off & 255;
+      /* BTB set of this target: the 256B window (modulo the 256-entry
+       * table). Targets in one window share a predictor index. */
+      unsigned key = (off >> 8) & 255u;
       if (bucket[key]) conflicts++;
       bucket[key] = 1;
     }

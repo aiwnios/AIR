@@ -43,6 +43,20 @@ static inline unsigned aa_home_slot(const AaHome *homes, unsigned n, int64_t off
   return 0;
 }
 
+/* Does an access of `width` bytes at `off` touch the 8-byte pointer home at
+ * `home`? An unknown width is conservatively one byte. */
+static inline int aa_home_overlaps_off(int64_t off, unsigned width, int64_t home) {
+  return air_aa_ranges_overlap((AirFrameRange){off, width ? width : 1u, 1},
+                               (AirFrameRange){home, 8, 1});
+}
+
+static inline int aa_home_overlaps(const AirFunction *f, unsigned addr,
+                                   unsigned width, int64_t home) {
+  int64_t off;
+  return air_aa_frame_offset(f, addr, &off) &&
+         aa_home_overlaps_off(off, width, home);
+}
+
 /* Is this the entry store that installs a restrict AIR_ARG into its home? */
 static inline int aa_param_home_store(const AirFunction *f, const AaHome *homes,
                                unsigned nhomes, const AirValue *v) {
@@ -119,7 +133,9 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
 
   /* A home is attributable only when the entry store is its sole write and
    * every other use is a full-width pointer load. Any other use (a call
-   * operand, a narrower load, a data store) makes it unknown. */
+   * operand, a narrower load, a data store) makes it unknown. Accesses are
+   * matched by overlap with the pointer-sized home, not by exact offset: a
+   * partial store at home+4 corrupts the pointer just as well. */
   for (unsigned h = 0; h < nhomes; h++) {
     if (homes[h].slot == UINT_MAX) continue;
     unsigned stores = 0;
@@ -127,31 +143,34 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
     for (unsigned i = 0; i < nv && !bad; i++) {
       const AirValue *v = &f->v[i];
       int64_t off;
-      if ((v->op == AIR_LOAD || v->op == AIR_STORE) &&
-          air_aa_frame_offset(f, v->a, &off) && off == homes[h].off) {
-        if (v->op == AIR_STORE) stores++;
-        else if (((unsigned)v->aux & 15u) != 8u) bad = 1;
+      unsigned w;
+      if (v->op == AIR_LOAD || v->op == AIR_STORE) {
+        w = (unsigned)v->aux & 15u;
+        if (air_aa_frame_offset(f, v->a, &off) &&
+            aa_home_overlaps_off(off, w, homes[h].off)) {
+          if (v->op == AIR_STORE) stores++;
+          else if (off != homes[h].off || w != 8u) bad = 1;
+        }
       }
       if (v->op == AIR_CALL) {
         const AirCall *c = aa_call_record(f, v);
         if (!c) { bad = 1; continue; }
-        if ((!c->is_short && air_aa_frame_offset(f, v->a, &off) && off == homes[h].off) ||
-            (c->has_vargc_val && air_aa_frame_offset(f, c->vargc_val, &off) &&
-             off == homes[h].off))
+        if ((!c->is_short && aa_home_overlaps(f, v->a, 8, homes[h].off)) ||
+            (c->has_vargc_val && aa_home_overlaps(f, c->vargc_val, 8, homes[h].off)))
           bad = 1;
         for (unsigned j = 0; j < c->nargs && !bad; j++)
-          if (air_aa_frame_offset(f, f->call_args[c->arg_start + j].val, &off) &&
-              off == homes[h].off)
+          if (aa_home_overlaps(f, f->call_args[c->arg_start + j].val, 8,
+                              homes[h].off))
             bad = 1;
         continue;
       }
       int ar = air_arity(v->op);
       if (ar >= 1 && v->op != AIR_LOAD && v->op != AIR_STORE &&
-          air_aa_frame_offset(f, v->a, &off) && off == homes[h].off)
+          aa_home_overlaps(f, v->a, 8, homes[h].off))
         bad = 1;
-      if (ar >= 2 && air_aa_frame_offset(f, v->b, &off) && off == homes[h].off)
+      if (ar >= 2 && aa_home_overlaps(f, v->b, 8, homes[h].off))
         bad = 1;
-      if (ar == 3 && air_aa_frame_offset(f, v->c, &off) && off == homes[h].off)
+      if (ar == 3 && aa_home_overlaps(f, v->c, 8, homes[h].off))
         bad = 1;
     }
     if (bad || stores != 1) homes[h].slot = UINT_MAX;
@@ -197,6 +216,12 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
           uint32_t r = ra ? ra : rb;
           unsigned base = ra ? v->a : v->b;
           unsigned other = ra ? v->b : v->a;
+          if (is_sub && !ra) {
+            /* imm - pointer is not a pointer into the object (air_aa.h's
+             * derive rule treats a derived second operand as an escape). */
+            fa.root_clean[r - 1] = 0;
+            break;
+          }
           root = r;
           off = aa_value_offset(&fa, base);
           exact = aa_value_exact(&fa, base);

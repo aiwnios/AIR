@@ -657,6 +657,13 @@ static inline void x64_ucomis(X64Stream *s, unsigned a, unsigned b, int single) 
   x64_put(s, 0x2e0f, 2);
   x64_put(s, x64_modrm(a, b), 1);
 }
+static inline void x64_ps_op(X64Stream *s, unsigned op, unsigned dst, unsigned src) {
+  if (dst >= 16 || src >= 16) { s->failed = 1; return; }
+  x64_put_rex_opt(s, 0, dst, 0, src);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, op, 1);
+  x64_put(s, x64_modrm(dst, src), 1);
+}
 static inline void x64_pd_op(X64Stream *s, unsigned op, unsigned dst, unsigned src) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
   x64_put(s, 0x66, 1);
@@ -849,6 +856,34 @@ static inline void x64_movdqu_ldst(X64Stream *s, unsigned xmm, unsigned base,
   x64_put_rex_opt(s, 0, xmm, 0, base);
   x64_put(s, store ? 0x7f0f : 0x6f0f, 2);
   x64_mem_disp(s, xmm, base, disp);
+}
+
+/* 4-byte (movd) or 8-byte (movq) unaligned load/store between XMM and memory. */
+static inline void x64_movdq_small_ldst(X64Stream *s, unsigned xmm, unsigned base,
+                                        int32_t disp, unsigned bytes, int store) {
+  if (xmm >= 16 || base >= 16 || (bytes != 4 && bytes != 8)) { s->failed = 1; return; }
+  if (bytes == 4) {
+    x64_put(s, 0x66, 1);
+    x64_put_rex_opt(s, 0, xmm, 0, base);
+    x64_put(s, store ? 0x7e0f : 0x6e0f, 2);
+  } else {
+    x64_put(s, store ? 0x66 : 0xf3, 1);
+    x64_put_rex_opt(s, 0, xmm, 0, base);
+    x64_put(s, store ? 0xd60f : 0x7e0f, 2);
+  }
+  x64_mem_disp(s, xmm, base, disp);
+}
+
+/* Packed immediate shift: op=0x71 (word), 0x72 (dword), 0x73 (qword);
+ * grp=2 (psrl), 4 (psra), 6 (psll). */
+static inline void x64_pshift_imm(X64Stream *s, unsigned op, unsigned grp,
+                                  unsigned xmm, unsigned imm) {
+  x64_put(s, 0x66, 1);
+  x64_put_rex_opt(s, 0, 0, 0, xmm);
+  x64_put(s, 0x0f, 1);
+  x64_put(s, (uint8_t)op, 1);
+  x64_put(s, (uint8_t)(0xc0u | ((grp & 7u) << 3) | (xmm & 7u)), 1);
+  x64_put(s, (uint8_t)imm, 1);
 }
 
 /* Three-byte VEX.256 prefix for the 0F opcode map (W=0). The three-byte form

@@ -303,7 +303,7 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   [AIR_X64_V128_MOVNTDQ] = {4, 4, 1, UNIT_MEM},
   [AIR_V128_LANE_MEM] = {5, 2, 1, UNIT_MEM},
   [AIR_V256_LANE_MEM] = {5, 2, 1, UNIT_MEM},
-  [AIR_X64_V256_CMP] = {1, 1, 1, UNIT_FP},
+  [AIR_X64_V256_CMP] = {1, 1, 1, UNIT_MEM},
   [AIR_X64_V256_MOVEMASK] = {3, 4, 1, UNIT_FP},
   [AIR_V128_FMA_ACCUM_MEM] = {5, 2, 1, UNIT_MEM},
   /* Block moves/copies (rep movs/stos or unrolled; size in imm). */
@@ -388,8 +388,7 @@ static inline unsigned op_latency(const AirValue *v, const AirSchedTarget *t) {
   return agner ? agner : op_latency_class(v, t);
 }
 
-static unsigned op_unit(const AirValue *v, const AirSchedTarget *t) {
-  if (t->op_costs) return t->op_costs[v->op].unit;
+static unsigned op_unit_class(const AirValue *v) {
   switch (v->op) {
   case AIR_LOAD:
   case AIR_STORE:
@@ -432,6 +431,10 @@ static unsigned op_unit(const AirValue *v, const AirSchedTarget *t) {
   default:
     return UNIT_ALU;
   }
+}
+
+static unsigned op_unit(const AirValue *v, const AirSchedTarget *t) {
+  return air_sched_op_unit(t, v->op, op_unit_class(v));
 }
 
 static uint8_t value_reg_class(const AirValue *v, int is_live) {
@@ -1076,10 +1079,14 @@ static int ae_known_nonnegative(const AeGraph *ae, uint16_t id, unsigned depth) 
   if (id == AE_NONE) return 0;
   const AeNode *n = ae_node(ae, id);
   if (ae_is_const(n)) return (ae_imm(ae, id) >> 63) == 0;
+  /* An opaque node keeps only its opcode tag: its operands are outside this
+   * window and are not bound here, so nothing about its bits is known. */
+  if (ae_is_opaque(n)) return 0;
   AirOp op = ae_op(n);
   if (op == AIR_ICMP || op == AIR_FCMP || op == AIR_ZERO || op == AIR_ZEXT)
     return 1;
-  if (op == AIR_SHR && ae_is_const(ae_node(ae, n->b))) return 1;
+  if (op == AIR_SHR && n->b != AE_NONE && ae_is_const(ae_node(ae, n->b)))
+    return 1;
   if (!depth) return 0;
   if (op == AIR_AND && n->a != AE_NONE && n->b != AE_NONE) {
     if (ae_is_const(ae_node(ae, n->a))) return (ae_imm(ae, n->a) >> 63) == 0;

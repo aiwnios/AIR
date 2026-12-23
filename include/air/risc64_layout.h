@@ -2211,6 +2211,156 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
       }
     }
     break;
+  case AIR_V128_LANE_MEM: {
+    if (s->rv) return 0;
+    /* v28-v30 are caller-saved NEON scratch registers (outside scalar v16-v23). */
+    unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+    int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
+    unsigned width = (unsigned)v->imm;
+    if (lane == AIR_LANE_SPLAT) {
+      if (acc || (width != 1 && width != 2 && width != 4 && width != 8)) return 0;
+      unsigned sz = (unsigned)__builtin_ctz(width);
+      risc_word(s, 0x4d40c000u | (sz << 10) | (y << 5) | 28u); /* ld1r {v28.<T>}, [y] */
+      risc_word(s, 0x3d800000u | (x << 5) | 28u);              /* str q28, [x] */
+      break;
+    }
+    if (lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S) {
+      unsigned sw = width & 15u, dw = (width >> 4) & 15u;
+      if (acc || sw >= dw || (16u / dw) * sw < 4u) return 0;
+      unsigned in_bytes = (16u / dw) * sw;
+      if (in_bytes == 4u) risc_word(s, 0xbd400000u | (y << 5) | 28u);      /* ldr s28, [y] */
+      else if (in_bytes == 8u) risc_word(s, 0xfd400000u | (y << 5) | 28u); /* ldr d28, [y] */
+      else return 0;
+      uint32_t base = (lane == AIR_LANE_WIDEN_Z) ? 0x2f00a79cu : 0x0f00a79cu; /* uxtl/sxtl v28, v28 */
+      for (unsigned cw = sw; cw < dw; cw <<= 1)
+        risc_word(s, base | (cw << 19));
+      risc_word(s, 0x3d800000u | (x << 5) | 28u); /* str q28, [x] */
+      break;
+    }
+    if (lane == AIR_LANE_NARROW) {
+      unsigned sw = width & 15u, dw = (width >> 4) & 15u;
+      if (acc || sw <= dw || (16u / sw) * dw < 4u) return 0;
+      unsigned out_bytes = (16u / sw) * dw;
+      risc_word(s, 0x3dc00000u | (y << 5) | 28u); /* ldr q28, [y] */
+      for (unsigned cw = sw; cw > dw; cw >>= 1) {
+        unsigned dsz = (unsigned)__builtin_ctz(cw >> 1);
+        risc_word(s, 0x0e212b9cu | (dsz << 22)); /* xtn v28, v28 */
+      }
+      if (out_bytes == 4u) risc_word(s, 0xbd000000u | (x << 5) | 28u);      /* str s28, [x] */
+      else if (out_bytes == 8u) risc_word(s, 0xfd000000u | (x << 5) | 28u); /* str d28, [x] */
+      else return 0;
+      break;
+    }
+    if (lane == AIR_LANE_ADDW32_LO || lane == AIR_LANE_ADDW32_HI) {
+      if (width != 4u) return 0;
+      risc_word(s, 0x3dc00000u | (y << 5) | 29u); /* ldr q29, [y] */
+      if (acc) risc_word(s, 0x3dc00000u | (x << 5) | 28u); /* ldr q28, [x] */
+      else risc_word(s, 0x6e3c1f9cu); /* eor v28.16b, v28.16b, v28.16b */
+      risc_word(s, lane == AIR_LANE_ADDW32_LO ? 0x2ebd139cu : 0x6ebd139cu); /* uaddw/uaddw2 */
+      risc_word(s, 0x3d800000u | (x << 5) | 28u); /* str q28, [x] */
+      break;
+    }
+    if (lane == AIR_LANE_MADDW_LO || lane == AIR_LANE_MADDW_HI) {
+      if (width != 2u) return 0;
+      risc_word(s, 0x3dc00000u | (y << 5) | 28u); /* ldr q28, [y] */
+      risc_word(s, 0x3dc00000u | (z << 5) | 29u); /* ldr q29, [z] */
+      risc_word(s, lane == AIR_LANE_MADDW_LO ? 0x0e7dc39eu : 0x4e7dc39eu); /* smull/smull2 v30.4s */
+      risc_word(s, 0x4ea02bdeu); /* saddlp v30.2d, v30.4s */
+      if (acc) {
+        risc_word(s, 0x3dc00000u | (x << 5) | 28u); /* ldr q28, [x] */
+        risc_word(s, 0x4efe879cu);                  /* add v28.2d, v28.2d, v30.2d */
+        risc_word(s, 0x3d800000u | (x << 5) | 28u); /* str q28, [x] */
+      } else {
+        risc_word(s, 0x3d800000u | (x << 5) | 30u); /* str q30, [x] */
+      }
+      break;
+    }
+    if (width != 1u && width != 2u && width != 4u && width != 8u) return 0;
+    unsigned sz = (unsigned)__builtin_ctz(width);
+    if (lane == AIR_LANE_SHL || lane == AIR_LANE_SHR || lane == AIR_LANE_SAR) {
+      if (acc) return 0;
+      risc_word(s, 0x3dc00000u | (y << 5) | 28u); /* ldr q28, [y] */
+      risc_mem(s, 1, w, z, 0, 8, 0, 0, l->tmp);   /* ldr xW, [z] */
+      risc_imm(s, l->tmp, 64);
+      risc_word(s, 0xeb00001fu | (l->tmp << 16) | (w << 5));            /* cmp xW, xTmp */
+      risc_word(s, 0x9a808000u | (w << 16) | (l->tmp << 5) | w);        /* csel xW, xTmp, xW, hi */
+      if (lane != AIR_LANE_SHL)
+        risc_word(s, 0xcb0003e0u | (w << 16) | w);                      /* neg xW, xW */
+      risc_word(s, 0x4e000c00u | (width << 16) | (w << 5) | 29u);       /* dup v29.<T>, wW/xW */
+      uint32_t sop = (lane == AIR_LANE_SAR) ? 0x4e204400u : 0x6e204400u;/* sshl / ushl */
+      risc_word(s, sop | (sz << 22) | (29u << 16) | (28u << 5) | 28u);
+      risc_word(s, 0x3d800000u | (x << 5) | 28u);                       /* str q28, [x] */
+      break;
+    }
+    /* Binary / accumulate lane ops: ACCUMULATE uses dst ([x]) as lhs, [y] as rhs. */
+    unsigned lhs_r = acc ? x : y;
+    unsigned rhs_r = acc ? y : z;
+    risc_word(s, 0x3dc00000u | (lhs_r << 5) | 28u); /* ldr q28, [lhs] */
+    risc_word(s, 0x3dc00000u | (rhs_r << 5) | 29u); /* ldr q29, [rhs] */
+    uint32_t insn = 0;
+    switch (lane) {
+    case AIR_LANE_AND:  insn = 0x4e201c00u | (29u<<16) | (28u<<5) | 28u; break;
+    case AIR_LANE_ANDN: insn = 0x4e601c00u | (28u<<16) | (29u<<5) | 28u; break; /* bic v28, v29, v28 */
+    case AIR_LANE_OR:   insn = 0x4ea01c00u | (29u<<16) | (28u<<5) | 28u; break;
+    case AIR_LANE_XOR:  insn = 0x6e201c00u | (29u<<16) | (28u<<5) | 28u; break;
+    case AIR_LANE_ADD:  insn = 0x4e208400u | (sz<<22) | (29u<<16) | (28u<<5) | 28u; break;
+    case AIR_LANE_SUB:  insn = 0x6e208400u | (sz<<22) | (29u<<16) | (28u<<5) | 28u; break;
+    case AIR_LANE_SUBUS:
+      if (sz > 1u) return 0;
+      insn = 0x6e202c00u | (sz<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_MUL:
+      if (sz > 2u) return 0;
+      insn = 0x4e209c00u | (sz<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_MIN_S:
+      if (sz > 2u) return 0;
+      insn = 0x4e206c00u | (sz<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_MAX_S:
+      if (sz > 2u) return 0;
+      insn = 0x4e206400u | (sz<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_MIN_U:
+      if (sz > 2u) return 0;
+      insn = 0x6e206c00u | (sz<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_MAX_U:
+      if (sz > 2u) return 0;
+      insn = 0x6e206400u | (sz<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_FADD:
+      if (sz < 2u) return 0;
+      insn = 0x4e20d400u | ((sz & 1u)<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_FSUB:
+      if (sz < 2u) return 0;
+      insn = 0x4ea0d400u | ((sz & 1u)<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_FMUL:
+      if (sz < 2u) return 0;
+      insn = 0x6e20dc00u | ((sz & 1u)<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_FDIV:
+      if (sz < 2u) return 0;
+      insn = 0x6e20fc00u | ((sz & 1u)<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_CMPEQ:
+      insn = 0x6e208c00u | (sz<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_CMPSGE:
+      insn = 0x4e203c00u | (sz<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    case AIR_LANE_CMPSGT:
+      insn = 0x4e203400u | (sz<<22) | (29u<<16) | (28u<<5) | 28u;
+      break;
+    default:
+      return 0;
+    }
+    risc_word(s, insn);
+    risc_word(s, 0x3d800000u | (x << 5) | 28u); /* str q28, [x] */
+    break;
+  }
   case AIR_MEMCPY_SMALL: return risc_copy_small(l, (unsigned)v->imm);
   case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
     if (!s->rv && v->op == AIR_MEMCMP_SMALL && v->imm >= 16 && v->imm <= 128) {

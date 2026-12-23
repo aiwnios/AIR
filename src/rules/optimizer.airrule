@@ -158,6 +158,101 @@ rule factor_shifted_difference
   rewrite expr| shift_left_difference(width, first, second, count)
 end
 
+# (x + y) - x -> y and (x + y) - y -> x, in either addend order.
+rule cancel_add_in_sub
+  match expr| sub_addend(width:int_type, lhs:value, rhs:value)
+  require sub_addend_cancel(width, lhs, rhs) as survivor
+  rewrite expr| keep_lhs(width, survivor)
+end
+
+# (x - y) + y -> x and y + (x - y) -> x; only the subtrahend cancels.
+rule cancel_sub_in_add
+  match expr| sub_subtrahend(width:int_type, lhs:value, rhs:value)
+  require sub_subtrahend_cancel(width, lhs, rhs) as survivor
+  rewrite expr| keep_lhs(width, survivor)
+end
+
+# (x - y) - x -> -y; the remaining subtrahend is negated.
+rule cancel_sub_in_sub
+  match expr| sub_minuend(width:int_type, lhs:value, rhs:value)
+  require sub_minuend_cancel(width, lhs, rhs) as survivor
+  rewrite expr| negate_rhs(width, survivor)
+end
+
+# x + ~x -> -1: a word and its materialized complement share no bit.
+rule add_complement
+  match expr| add_complement(width:int_type, lhs:value, rhs:value)
+  require complement_pair(width, lhs, rhs)
+  rewrite expr| all_bits(width)
+end
+
+# ~x + 1 -> -x.
+rule complement_plus_one
+  match expr| complement_plus_one(width:int_type, operand:value, one:immediate)
+  require complement_successor(width, operand, one)
+  rewrite expr| negate_lhs(width, operand)
+end
+
+# -x - 1 -> ~x.
+rule neg_minus_one
+  match expr| neg_minus_one(width:int_type, operand:value, one:immediate)
+  require negation_predecessor(width, operand, one)
+  rewrite expr| bit_not_lhs(width, operand)
+end
+
+# Lattice views of one operand pair: the AND/OR, AND/XOR sums and the
+# OR/AND, OR/XOR differences each collapse to one bitwise operation.
+rule add_and_or
+  match expr| and_or_sum(width:int_type, lhs:value, rhs:value)
+  require and_or_operands(width, lhs, rhs) as (x, y)
+  rewrite expr| add_operands(width, x, y)
+end
+
+rule sub_or_and
+  match expr| or_and_difference(width:int_type, lhs:value, rhs:value)
+  require or_and_operands(width, lhs, rhs) as (x, y)
+  rewrite expr| xor_operands(width, x, y)
+end
+
+rule add_and_xor
+  match expr| and_xor_sum(width:int_type, lhs:value, rhs:value)
+  require and_xor_operands(width, lhs, rhs) as (x, y)
+  rewrite expr| or_operands(width, x, y)
+end
+
+rule sub_or_xor
+  match expr| or_xor_difference(width:int_type, lhs:value, rhs:value)
+  require or_xor_operands(width, lhs, rhs) as (x, y)
+  rewrite expr| and_operands(width, x, y)
+end
+
+rule xor_double_complement
+  match expr| double_complement_xor(width:int_type, lhs:value, rhs:value)
+  require double_complement_operands(width, lhs, rhs)
+  rewrite expr| xor_operands(width, lhs, rhs)
+end
+
+# x ^ -1 -> ~x: one complement spelling for the e-graph and the local pass.
+rule xor_all_bits_to_not
+  match expr| xor_all_bits(width:int_type, operand:value, mask:immediate)
+  require rhs_is_all_bits(width, operand, mask)
+  rewrite expr| bit_not_lhs(width, operand)
+end
+
+# x & ((1 << 8n) - 1) -> zext(x, n): a low-byte mask is a zero extension.
+rule and_low_mask_to_zext
+  match expr| and_low_mask(width:int_type, operand:value, mask:immediate)
+  require low_byte_extension(width, mask) as bytes
+  rewrite expr| zext_once(width, operand, bytes)
+end
+
+# A signed ordered compare of two known-nonnegative words is the unsigned one.
+rule signed_compare_nonnegative
+  match expr| signed_compare(width:int_type, comparison:predicate, lhs:value, rhs:value)
+  require nonnegative_compare_predicate(width, comparison, lhs, rhs) as adjusted
+  rewrite expr| compare_values(width, adjusted, lhs, rhs)
+end
+
 # Integer equality only. The local adapter owns the one-use XOR proof.
 rule adjust_xor_literal_equality
   match expr| xor_literal_compare(width:int_type, comparison:predicate, operand:value, key:immediate, literal:immediate)

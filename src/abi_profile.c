@@ -1,6 +1,7 @@
 #ifndef AIR_ABI_PROFILE_H
 #include "air/abi_profile.h"
 #endif
+#include "air/x64_abi_profile.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -913,6 +914,20 @@ int air_abi_profile_validate(const AirAbiProfile *p, char *err, size_t err_cap) 
        ((p->callee_saved_gpr_mask | p->callee_saved_fp_mask) & ~UINT64_C(0xffff)))) {
     set_err(err, err_cap, "x86-64 register id exceeds the 16-register file");
     return -1;
+  }
+  /* The x64 emitter keeps the callee-saved register files in fixed arrays
+     (AIR_X64_MAX_ABI_GPRS / AIR_X64_MAX_ABI_XMMS). A larger set would be
+     silently truncated by the ABI view, so reject it instead. */
+  if (p->arch == AIR_ARCH_X86_64) {
+    uint64_t m = p->callee_saved_gpr_mask;
+    unsigned ng = 0, nx = 0;
+    for (; m; m &= m - 1) ng++;
+    m = p->callee_saved_fp_mask;
+    for (; m; m &= m - 1) nx++;
+    if (ng > AIR_X64_MAX_ABI_GPRS || nx > AIR_X64_MAX_ABI_XMMS) {
+      set_err(err, err_cap, "too many callee-saved registers for x86-64");
+      return -1;
+    }
   }
   if (p->argc_reg != AIR_ABI_REG_NONE && p->argc_reg != AIR_ABI_REG_AH &&
       (p->argc_reg < 0 || p->argc_reg >= 16)) {

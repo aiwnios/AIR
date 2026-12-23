@@ -84,7 +84,7 @@ typedef struct {
     bool air_cmov, air_local_slots, air_shared_epilogue, air_strict_aliasing, opt_stats;
     int air_cfg_cleanup;
     int indirect_mem2reg;
-    int air_remat, air_cfg_thread, air_icache_layout;
+    int air_remat, air_cfg_thread, air_icache_layout, air_fn_layout;
 } Options;
 
 #ifndef AIR_C23_WASI_HOST
@@ -298,7 +298,6 @@ static const char *const frontend_flags[]={
     "--air-fixed-memory-builtins","--no-air-fixed-memory-builtins",
     "--air-freestanding-memory","--no-air-freestanding-memory",
     "--air-graph-regalloc","--no-air-graph-regalloc",
-    "--air-cfg-cleanup","--no-air-cfg-cleanup",
     "--air-call-affinity","--no-air-call-affinity",
     "--air-c-block-provenance","--no-air-c-block-provenance",
     "--air-x64-frame-xor","--no-air-x64-frame-xor",
@@ -327,6 +326,7 @@ static const char *const frontend_flags[]={
     "-Wunused-variable","-Wno-unused-variable","-Wunused-parameter","-Wno-unused-parameter",
     "-Wfree-labels","-Werror=free-labels",
     "-Wvarargs","-Wattributes","-Wunused-label","-Wno-unused-label","-Wall","-Wextra","-W","-fno-strict-aliasing",
+    "-Woverflow","-Wswitch-outside-range",
     "-fbuiltin","-fno-builtin","-fno-builtin-alloca","-fno-stack-protector","-fcf-protection=none",
     "-ffunction-sections","-fno-function-sections","-fdata-sections","-fno-data-sections",NULL};
 static const char *const frontend_params[]={
@@ -419,6 +419,8 @@ static void parse(Options *o, const Args *a) {
             o->air_cfg_cleanup=eq(s,"--air-cfg-cleanup")?1:-1;
         else if (eq(s,"--air-icache-layout") || eq(s,"--no-air-icache-layout"))
             o->air_icache_layout=eq(s,"--air-icache-layout")?1:-1;
+        else if (eq(s,"--air-fn-layout") || eq(s,"--no-air-fn-layout"))
+            o->air_fn_layout=eq(s,"--air-fn-layout")?1:-1;
         else if (eq(s,"--air-strict-aliasing")) o->air_strict_aliasing=true;
         else if (eq(s,"--air-indirect-mem2reg") || eq(s,"--no-air-indirect-mem2reg"))
             o->indirect_mem2reg=eq(s,"--air-indirect-mem2reg")?1:-1;
@@ -595,7 +597,9 @@ static void parse(Options *o, const Args *a) {
             error(abi_err[0]?abi_err:"invalid -mabi= specification", o->x64_abi);
         }
         /* Real HolyC JIT is dispatched separately. This path emits native
-           C, so even a late -std=holyc must not bypass its ABI checks. */
+           C, so even a late -std=holyc must not bypass its ABI checks.
+           key=value overrides turn the preset into AIR_ABI_CUSTOM, which
+           the C target checks reject; they are a library-client feature. */
         if (o->x64_abi && o->target == TARGET_X86_64 &&
             o->abi_profile.preset != AIR_ABI_SYSV && o->abi_profile.preset != AIR_ABI_MS)
             error("-mabi= expects sysv or ms", o->x64_abi);
@@ -655,6 +659,10 @@ static void parse(Options *o, const Args *a) {
        expansion (except the explicitly modeled i386 tune metadata). */
     if((o->march_i386||o->regparm3||o->stack_boundary2)&&!o->mode16)
         error("i386 tuning, regparm and boundary=2 require assembler-only -m16",NULL);
+    /* The native frontend and linker use host paths; only cross targets
+       consume --sysroot. Reject it instead of silently ignoring it. */
+    if (o->sysroot && o->target == TARGET_X86_64)
+        error("--sysroot is only supported for cross targets", o->sysroot);
     if (o->target != TARGET_X86_64) {
         const char *tname =
             o->target == TARGET_RV64 ? "RV64" :
@@ -726,12 +734,15 @@ static void parse(Options *o, const Args *a) {
     else if(o->air_cfg_cleanup<0) push(&o->frontend,"--no-air-cfg-cleanup");
     if(o->air_icache_layout)
         push(&o->frontend,o->air_icache_layout>0?"--air-icache-layout":"--no-air-icache-layout");
+    if(o->air_fn_layout)
+        push(&o->frontend,o->air_fn_layout>0?"--air-fn-layout":"--no-air-fn-layout");
     if(o->air_strict_aliasing) push(&o->frontend,"--air-strict-aliasing");
     if(o->indirect_mem2reg)
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
     if(o->opt_stats) push(&o->frontend,"--air-opt-stats");
     if (!o->schedule) o->schedule=o->optimize?"egraph":"fast";
-    if(o->sibling_at_level && (o->sibling_calls>0 || (!o->sibling_calls && o->sibling_default)))
+    if(o->sibling_calls>0 ||
+       (o->sibling_at_level && !o->sibling_calls && o->sibling_default))
         push(&o->frontend,"-foptimize-sibling-calls");
     /* The integrated assembler is the default on its x86-64 ELF target.
        An explicitly requested external assembler, raw i386 assembly,
@@ -1459,6 +1470,7 @@ static void help(void) {
 #endif
 #ifdef AIRCC_HOLYC_CLASSIC_ABI
          "  -std=holyc --jit -mabi=native|legacy-aiwn|templeos-bridge [-mholytls-model=hosted] SOURCE.HC\n"
+         "                    (native/legacy-aiwn and hosted TLS are parsed-only; the companion selects the ABI)\n"
 #ifdef AIRCC_HOLYC_REGVA
          "  -std=holyc --jit -mabi=aiwn-sysv SOURCE.HC  (private register variadic entries)\n"
 #endif
@@ -1476,7 +1488,7 @@ static void help(void) {
          "                    native AIR LTO is not supported\n"
          "  -S / -c             generate AIR assembly or a relocatable ELF object\n"
          "  -g / -g0           enable / disable native debug information\n"
-         "  -mabi=PRESET[,k=v]  select ABI/TLS profile (sysv, ms, aapcs64, lp64d, s390x, e2k, airbc, wasm64)\n"
+         "  -mabi=PRESET        select ABI/TLS profile (sysv, ms, aapcs64, lp64d, s390x, e2k, airbc, wasm64)\n"
          "  -mtls-model=MODEL   host, fs-peephole, fs-gs-real, global-exec, local-exec, emulated\n"
          "  --target=TRIPLE     x86_64-unknown-linux-gnu, aarch64-linux-gnu, riscv64-linux-gnu, s390x-linux-gnu, e2k-linux-gnu, airbc, wasm32-wasi, wasm64-wasi\n"
          "  -mlong-double-64 / -mlong-double-80    select the x86-64 long double ABI\n"

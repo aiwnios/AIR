@@ -323,8 +323,10 @@ int main(int argc, char **argv) {
   fixture(&x, 4, AIR_ADD, -94, -69, -31, 4);
   assert(air_slp_pack_frame(AIR_TARGET_X64_SYSV, &x.f, cert) == 1);
   {
-    AirMachineCode invalid = {0};
-    assert(!air_compile_copy(AIR_TARGET_AARCH64, &x.f, &invalid) &&
+    AirMachineCode valid = {0}, invalid = {0};
+    assert(air_compile_copy(AIR_TARGET_AARCH64, &x.f, &valid) && valid.bytes);
+    air_machine_code_dispose(&valid);
+    assert(!air_compile_copy(AIR_TARGET_RV64, &x.f, &invalid) &&
            !invalid.bytes);
     x.f.x64_no_sse = 1;
     assert(!air_compile_copy(AIR_TARGET_X64_SYSV, &x.f, &invalid) &&

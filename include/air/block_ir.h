@@ -421,27 +421,50 @@ static int air_valid(const AirFunction *f) {
            air_int_width(f->v[v->c].type)!=64)) return 0;
       if (v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM) {
         unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
-        if (lane > AIR_LANE_MADDW_HI || v->type != AIR_U64 ||
-            (v->imm != 1 && v->imm != 2 && v->imm != 4 && v->imm != 8) ||
-            ((unsigned)v->aux & AIR_LANE_ACCUMULATE &&
-             !(lane == AIR_LANE_AND || lane == AIR_LANE_OR || lane == AIR_LANE_XOR ||
-               lane == AIR_LANE_ADD || lane == AIR_LANE_ADDW32_LO ||
-               lane == AIR_LANE_ADDW32_HI || lane == AIR_LANE_MADDW_LO ||
-               lane == AIR_LANE_MADDW_HI ||
-               (lane >= AIR_LANE_MIN_S && lane <= AIR_LANE_MAX_U))) ||
+        int is_conv = lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S ||
+                      lane == AIR_LANE_NARROW;
+        if (lane > AIR_LANE_CMPSGT || v->type != AIR_U64 ||
             air_int_width(f->v[v->a].type) != 64 ||
             air_int_width(f->v[v->b].type) != 64 ||
             air_int_width(f->v[v->c].type) != 64)
           return 0;
-        if ((lane == AIR_LANE_ADDW32_LO || lane == AIR_LANE_ADDW32_HI) &&
-            (!((unsigned)v->aux & AIR_LANE_ACCUMULATE) || v->imm != 4))
-          return 0;
-        if ((lane == AIR_LANE_MADDW_LO || lane == AIR_LANE_MADDW_HI) &&
-            (!((unsigned)v->aux & AIR_LANE_ACCUMULATE) || v->imm != 2))
-          return 0;
+        if (is_conv) {
+          unsigned sw = (unsigned)(v->imm & 15u), dw = (unsigned)((v->imm >> 4) & 15u);
+          unsigned vb = v->op == AIR_V256_LANE_MEM ? 32u : 16u;
+          if (((unsigned)v->aux & AIR_LANE_ACCUMULATE) || (v->imm & ~UINT64_C(0xff)) ||
+              (sw != 1 && sw != 2 && sw != 4 && sw != 8) ||
+              (dw != 1 && dw != 2 && dw != 4 && dw != 8))
+            return 0;
+          if (lane == AIR_LANE_NARROW) {
+            if (sw <= dw || (16u / sw) * dw < 4) return 0;
+          } else {
+            if (sw >= dw || (vb / dw) * sw < 4) return 0;
+          }
+        } else {
+          if ((v->imm != 1 && v->imm != 2 && v->imm != 4 && v->imm != 8) ||
+              ((unsigned)v->aux & AIR_LANE_ACCUMULATE &&
+               !(lane == AIR_LANE_AND || lane == AIR_LANE_OR || lane == AIR_LANE_XOR ||
+                 lane == AIR_LANE_ADD || lane == AIR_LANE_SUB ||
+                 lane == AIR_LANE_FADD || lane == AIR_LANE_ADDW32_LO ||
+                 lane == AIR_LANE_ADDW32_HI || lane == AIR_LANE_MADDW_LO ||
+                 lane == AIR_LANE_MADDW_HI ||
+                 (lane >= AIR_LANE_MIN_S && lane <= AIR_LANE_MAX_U))))
+            return 0;
+          if (lane == AIR_LANE_SUBUS && (v->imm != 1 && v->imm != 2))
+            return 0;
+          if (lane >= AIR_LANE_FADD && lane <= AIR_LANE_FDIV &&
+              (v->imm != 4 && v->imm != 8))
+            return 0;
+          if ((lane == AIR_LANE_ADDW32_LO || lane == AIR_LANE_ADDW32_HI) &&
+              (!((unsigned)v->aux & AIR_LANE_ACCUMULATE) || v->imm != 4))
+            return 0;
+          if ((lane == AIR_LANE_MADDW_LO || lane == AIR_LANE_MADDW_HI) &&
+              (!((unsigned)v->aux & AIR_LANE_ACCUMULATE) || v->imm != 2))
+            return 0;
+        }
       }
       if (v->op == AIR_X64_V256_CMP &&
-          (v->type != AIR_U64 || (unsigned)v->aux > 2 ||
+          (v->type != AIR_U64 || (unsigned)v->aux > 9 ||
            air_int_width(f->v[v->a].type) != 64 ||
            air_int_width(f->v[v->b].type) != 64 ||
            air_int_width(f->v[v->c].type) != 64))
@@ -467,7 +490,7 @@ static int air_valid(const AirFunction *f) {
           (v->type!=AIR_U64 || air_int_width(f->v[v->a].type)!=64 ||
            (arity>=2 && air_int_width(f->v[v->b].type)!=64) ||
            (arity==3 && air_int_width(f->v[v->c].type)!=64) ||
-           (v->op==AIR_X64_V128_CMP && (unsigned)v->aux>5) ||
+           (v->op==AIR_X64_V128_CMP && (unsigned)v->aux>9) ||
            ((v->op==AIR_X64_V128_MOVEMASK||v->op==AIR_X64_V128_MOVNTDQ) && v->aux) ||
            (v->op==AIR_X64_V128_SHR_BYTES && (unsigned)v->aux>255))) return 0;
 #if AIR_EXPERIMENTAL_E2K_PACKED

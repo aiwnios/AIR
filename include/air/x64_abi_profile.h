@@ -10,6 +10,10 @@
 enum {
   AIR_X64_MAX_GPR_ARGS=6, AIR_X64_MAX_XMM_ARGS=8,
   AIR_X64_MAX_SAVED_GPRS=8, AIR_X64_MAX_SAVED_XMMS=10,
+  /* Capacities of X64AbiView's callee-saved lists (x64_layout.h). A client
+   * AirAbiProfile may name more callee-saved registers than the native
+   * descriptor; both the view and its consumers are sized by these. */
+  AIR_X64_MAX_ABI_GPRS=10, AIR_X64_MAX_ABI_XMMS=10,
   AIR_X64_SYSV_GPR_ARGS=6, AIR_X64_WIN64_GPR_ARGS=4,
   AIR_X64_MAX_RESULT_REGS=2, AIR_X64_WORD_BYTES=8
 };

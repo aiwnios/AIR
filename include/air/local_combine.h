@@ -4,6 +4,11 @@
 
 #include "rule_stats.h"
 
+/* Keep an extension over a mask that already keeps its low bytes. */
+#ifndef AIR_COMBINE_EXT_MASK
+#define AIR_COMBINE_EXT_MASK 1
+#endif
+
 typedef struct {
   int *user;
   unsigned start, end;
@@ -243,6 +248,17 @@ static inline unsigned air_local_extend(AirFunction *f, const AirBlock *b,
   if (air_int_width(ext->type)!=64 || air_is_float_type(v->type)) return i;
   unsigned width=(unsigned)ext->aux;
   if (width!=1 && width!=2 && width!=4) return i;
+#if AIR_COMBINE_EXT_MASK
+  /* An extension observes only the low width bytes, so a preceding mask
+   * that keeps every one of them is transparent. */
+  if (v->op==AIR_AND && air_int_width(v->type)>=width*8) {
+    unsigned mid=v->a, mslot=v->b;
+    if (f->v[mslot].op!=AIR_IMM) { mid=v->b; mslot=v->a; }
+    uint64_t low=width==4?UINT32_MAX:((UINT64_C(1)<<(width*8))-1);
+    if (f->v[mslot].op==AIR_IMM && air_int_width(f->v[mslot].type)>=width*8 &&
+        (f->v[mslot].imm&low)==low) { ext->a=mid; return i; }
+  }
+#endif
   if ((v->op==AIR_ADD || v->op==AIR_SUB) && air_int_width(v->type)==64 &&
       (f->v[v->a].op==AIR_ZEXT || f->v[v->a].op==AIR_SEXT) &&
       (f->v[v->b].op==AIR_ZEXT || f->v[v->b].op==AIR_SEXT))

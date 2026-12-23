@@ -3,6 +3,7 @@
 #include "air/atomic_rmw.h"
 #include "air/block_cfg.h"
 #include "air/block_ssa.h"
+#include "air/block_vectorize_counted.h"
 
 enum { W_I64=0x7e, W_F32=0x7d, W_F64=0x7c, W_I32=0x7f, AIR_WASM_DEFAULT_ARGC=16 };
 /* Standalone frame arena: frames grow down from the top. */
@@ -322,6 +323,36 @@ static int frame_access(const AirFunction *f,unsigned address,unsigned width) {
   const AirValue *v=&f->v[address];
   int64_t offset=(int64_t)v->imm;
   return offset>=-(int64_t)f->frame_size && offset<=-(int64_t)width;
+}
+static unsigned wasm_vec_opnd_bytes(const AirValue *v, unsigned op_idx) {
+  if (v->op == AIR_V128_BIN_MEM) return 16u;
+  if (v->op != AIR_V128_LANE_MEM) return 0u;
+  unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+  if (lane == AIR_LANE_SPLAT)
+    return op_idx == 0 ? 16u : (unsigned)v->imm;
+  if (lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S) {
+    unsigned sw = (unsigned)v->imm & 15u, dw = ((unsigned)v->imm >> 4) & 15u;
+    if (!sw || !dw || dw <= sw) return 0u;
+    return op_idx == 0 ? 16u : (16u / dw) * sw;
+  }
+  if (lane == AIR_LANE_NARROW) {
+    unsigned sw = (unsigned)v->imm & 15u, dw = ((unsigned)v->imm >> 4) & 15u;
+    if (!sw || !dw || sw <= dw) return 0u;
+    return op_idx == 0 ? (16u / sw) * dw : 16u;
+  }
+  if ((lane == AIR_LANE_SHL || lane == AIR_LANE_SHR || lane == AIR_LANE_SAR) && op_idx == 2)
+    return 8u;
+  return 16u;
+}
+static void wasm_simd(Wasm *w, unsigned op) {
+  put(w, 0xfd);
+  uleb(w, op);
+}
+static void wasm_simd_mem(Wasm *w, unsigned op) {
+  put(w, 0xfd);
+  uleb(w, op);
+  put(w, 0);
+  put(w, 0);
 }
 static unsigned memop(int store,unsigned aux,unsigned t) {
   if (aux&~63u) return 0;
@@ -904,6 +935,194 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned blk_start,unsigned i
     put(w,0xfd); put(w,0); put(w,0); put(w,0);
     put(w,0xfd); put(w,ops[v->aux]);
     put(w,0xfd); put(w,11); put(w,0); put(w,0); /* v128.store */
+    GET(v->a);
+    break;
+  }
+  case AIR_V128_LANE_MEM: {
+    unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+    int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
+    unsigned width = (unsigned)v->imm;
+    if (lane == AIR_LANE_SPLAT) {
+      if (acc) return 0;
+      unsigned sop = width == 1 ? 7u : width == 2 ? 8u : width == 4 ? 9u : width == 8 ? 10u : 0u;
+      if (!sop) return 0;
+      address(w,f,ssa_loc,v->a,memory64);
+      address(w,f,ssa_loc,v->b,memory64);
+      wasm_simd_mem(w, sop);
+      wasm_simd_mem(w, 11u);
+      GET(v->a);
+      break;
+    }
+    if (lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S) {
+      if (acc) return 0;
+      unsigned sw = width & 15u, dw = (width >> 4) & 15u;
+      int is_s = lane == AIR_LANE_WIDEN_S;
+      address(w,f,ssa_loc,v->a,memory64);
+      address(w,f,ssa_loc,v->b,memory64);
+      if (sw == 1u && dw == 2u) {
+        wasm_simd_mem(w, is_s ? 1u : 2u);
+      } else if (sw == 2u && dw == 4u) {
+        wasm_simd_mem(w, is_s ? 3u : 4u);
+      } else if (sw == 4u && dw == 8u) {
+        wasm_simd_mem(w, is_s ? 5u : 6u);
+      } else if (sw == 1u && dw == 4u) {
+        wasm_simd_mem(w, 92u); /* v128.load32_zero */
+        wasm_simd(w, is_s ? 135u : 137u); /* i16x8.extend_low_i8x16_s/u */
+        wasm_simd(w, is_s ? 167u : 169u); /* i32x4.extend_low_i16x8_s/u */
+      } else if (sw == 2u && dw == 8u) {
+        wasm_simd_mem(w, 92u); /* v128.load32_zero */
+        wasm_simd(w, is_s ? 167u : 169u); /* i32x4.extend_low_i16x8_s/u */
+        wasm_simd(w, is_s ? 199u : 201u); /* i64x2.extend_low_i32x4_s/u */
+      } else return 0;
+      wasm_simd_mem(w, 11u);
+      GET(v->a);
+      break;
+    }
+    if (lane == AIR_LANE_NARROW) {
+      if (acc) return 0;
+      unsigned sw = width & 15u, dw = (width >> 4) & 15u;
+      if (sw <= dw || (16u / sw) * dw < 4u) return 0;
+      unsigned nlanes = 16u / sw, out_bytes = nlanes * dw;
+      uint8_t idx[16] = {0};
+      for (unsigned j = 0; j < nlanes; ++j)
+        for (unsigned bb = 0; bb < dw; ++bb)
+          idx[j * dw + bb] = (uint8_t)(j * sw + bb);
+      address(w,f,ssa_loc,v->a,memory64);
+      address(w,f,ssa_loc,v->b,memory64);
+      wasm_simd_mem(w, 0u);
+      address(w,f,ssa_loc,v->b,memory64);
+      wasm_simd_mem(w, 0u);
+      wasm_simd(w, 13u); /* i8x16.shuffle */
+      for (unsigned j = 0; j < 16; ++j) put(w, idx[j]);
+      if (out_bytes == 4u) { wasm_simd_mem(w, 90u); put(w, 0); }      /* v128.store32_lane 0 */
+      else if (out_bytes == 8u) { wasm_simd_mem(w, 91u); put(w, 0); } /* v128.store64_lane 0 */
+      else return 0;
+      GET(v->a);
+      break;
+    }
+    if (lane == AIR_LANE_ADDW32_LO || lane == AIR_LANE_ADDW32_HI) {
+      if (width != 4u) return 0;
+      address(w,f,ssa_loc,v->a,memory64);
+      if (acc) { address(w,f,ssa_loc,v->a,memory64); wasm_simd_mem(w, 0u); }
+      address(w,f,ssa_loc,v->b,memory64);
+      wasm_simd_mem(w, 0u);
+      wasm_simd(w, lane == AIR_LANE_ADDW32_LO ? 201u : 202u); /* i64x2.extend_low/high_i32x4_u */
+      if (acc) wasm_simd(w, 206u); /* i64x2.add */
+      wasm_simd_mem(w, 11u);
+      GET(v->a);
+      break;
+    }
+    if (lane == AIR_LANE_MADDW_LO || lane == AIR_LANE_MADDW_HI) {
+      if (width != 2u) return 0;
+      address(w,f,ssa_loc,v->a,memory64);
+      if (acc) { address(w,f,ssa_loc,v->a,memory64); wasm_simd_mem(w, 0u); }
+      address(w,f,ssa_loc,v->b,memory64);
+      wasm_simd_mem(w, 0u);
+      address(w,f,ssa_loc,v->c,memory64);
+      wasm_simd_mem(w, 0u);
+      wasm_simd(w, 186u); /* i32x4.dot_i16x8_s */
+      wasm_simd(w, lane == AIR_LANE_MADDW_LO ? 199u : 200u); /* i64x2.extend_low/high_i32x4_s */
+      if (acc) wasm_simd(w, 206u); /* i64x2.add */
+      wasm_simd_mem(w, 11u);
+      GET(v->a);
+      break;
+    }
+    if (width != 1u && width != 2u && width != 4u && width != 8u) return 0;
+    unsigned sz = (unsigned)__builtin_ctz(width);
+    if (lane == AIR_LANE_SHL || lane == AIR_LANE_SHR || lane == AIR_LANE_SAR) {
+      if (acc || width == 1u) return 0;
+      static const uint16_t shl_ops[4] = {0, 139, 171, 203};
+      static const uint16_t sar_ops[4] = {0, 140, 172, 204};
+      static const uint16_t shr_ops[4] = {0, 141, 173, 205};
+      unsigned sop = lane == AIR_LANE_SHL ? shl_ops[sz] :
+                     lane == AIR_LANE_SAR ? sar_ops[sz] : shr_ops[sz];
+      unsigned bits = width * 8u;
+      /* Load 64-bit unsigned shift count from [rhs] into scratch. */
+      address(w,f,ssa_loc,v->c,memory64);
+      put(w, 0x29); put(w, 0); put(w, 0); /* i64.load */
+      local(w, 0x21, scratch);
+      address(w,f,ssa_loc,v->a,memory64);
+      if (lane == AIR_LANE_SAR) {
+        address(w,f,ssa_loc,v->b,memory64);
+        wasm_simd_mem(w, 0u);
+        local(w, 0x20, scratch);
+        iconst(w, 0x42, bits - 1u);
+        local(w, 0x20, scratch);
+        iconst(w, 0x42, bits - 1u);
+        put(w, 0x54); /* i64.lt_u */
+        put(w, 0x1b); /* select: scratch < bits-1 ? scratch : bits-1 */
+        put(w, 0xa7); /* i32.wrap_i64 */
+        wasm_simd(w, sop);
+      } else {
+        local(w, 0x20, scratch);
+        iconst(w, 0x42, bits);
+        put(w, 0x54); /* i64.lt_u */
+        put(w, 0x04); put(w, 0x7b); /* if (result v128) */
+        address(w,f,ssa_loc,v->b,memory64);
+        wasm_simd_mem(w, 0u);
+        local(w, 0x20, scratch);
+        put(w, 0xa7); /* i32.wrap_i64 */
+        wasm_simd(w, sop);
+        put(w, 0x05); /* else */
+        wasm_simd(w, 12u); /* v128.const 0 */
+        for (unsigned j = 0; j < 16; ++j) put(w, 0);
+        put(w, 0x0b); /* end */
+      }
+      wasm_simd_mem(w, 11u);
+      GET(v->a);
+      break;
+    }
+    /* Binary / accumulate lane ops. */
+    unsigned sop = 0;
+    static const uint16_t add_ops[4]    = {110, 142, 174, 206};
+    static const uint16_t sub_ops[4]    = {113, 145, 177, 209};
+    static const uint16_t mins_ops[4]   = {118, 150, 182, 0};
+    static const uint16_t minu_ops[4]   = {119, 151, 183, 0};
+    static const uint16_t maxs_ops[4]   = {120, 152, 184, 0};
+    static const uint16_t maxu_ops[4]   = {121, 153, 185, 0};
+    static const uint16_t cmpeq_ops[4]  = {35,  45,  55,  214};
+    static const uint16_t cmpsgt_ops[4] = {39,  49,  59,  217};
+    static const uint16_t cmpsge_ops[4] = {43,  53,  63,  219};
+    switch (lane) {
+    case AIR_LANE_AND:    sop = 78u; break;
+    case AIR_LANE_ANDN:   sop = 79u; break;
+    case AIR_LANE_OR:     sop = 80u; break;
+    case AIR_LANE_XOR:    sop = 81u; break;
+    case AIR_LANE_ADD:    sop = add_ops[sz]; break;
+    case AIR_LANE_SUB:    sop = sub_ops[sz]; break;
+    case AIR_LANE_SUBUS:  sop = sz == 0 ? 115u : sz == 1 ? 147u : 0u; break;
+    case AIR_LANE_MUL:    sop = sz == 1 ? 149u : sz == 2 ? 181u : 0u; break;
+    case AIR_LANE_MIN_S:  sop = mins_ops[sz]; break;
+    case AIR_LANE_MIN_U:  sop = minu_ops[sz]; break;
+    case AIR_LANE_MAX_S:  sop = maxs_ops[sz]; break;
+    case AIR_LANE_MAX_U:  sop = maxu_ops[sz]; break;
+    case AIR_LANE_FADD:   sop = sz == 2 ? 228u : sz == 3 ? 240u : 0u; break;
+    case AIR_LANE_FSUB:   sop = sz == 2 ? 229u : sz == 3 ? 241u : 0u; break;
+    case AIR_LANE_FMUL:   sop = sz == 2 ? 230u : sz == 3 ? 242u : 0u; break;
+    case AIR_LANE_FDIV:   sop = sz == 2 ? 231u : sz == 3 ? 243u : 0u; break;
+    case AIR_LANE_CMPEQ:  sop = cmpeq_ops[sz]; break;
+    case AIR_LANE_CMPSGT: sop = cmpsgt_ops[sz]; break;
+    case AIR_LANE_CMPSGE: sop = cmpsge_ops[sz]; break;
+    default: return 0;
+    }
+    if (!sop) return 0;
+    unsigned lhs_v = acc ? v->a : v->b;
+    unsigned rhs_v = acc ? v->b : v->c;
+    address(w,f,ssa_loc,v->a,memory64);
+    if (lane == AIR_LANE_ANDN) {
+      /* Wasm v128.andnot(a, b) = a & ~b; AIR ANDN = (~lhs) & rhs = rhs & ~lhs. */
+      address(w,f,ssa_loc,rhs_v,memory64);
+      wasm_simd_mem(w, 0u);
+      address(w,f,ssa_loc,lhs_v,memory64);
+      wasm_simd_mem(w, 0u);
+    } else {
+      address(w,f,ssa_loc,lhs_v,memory64);
+      wasm_simd_mem(w, 0u);
+      address(w,f,ssa_loc,rhs_v,memory64);
+      wasm_simd_mem(w, 0u);
+    }
+    wasm_simd(w, sop);
+    wasm_simd_mem(w, 11u);
     GET(v->a);
     break;
   }
@@ -1511,6 +1730,10 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   for (unsigned i=0;i<f->nv;i++) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI && !scratch_count) scratch_count=1;
+    if (v->op==AIR_V128_LANE_MEM && !scratch_count) {
+      unsigned ln=(unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+      if (ln==AIR_LANE_SHL || ln==AIR_LANE_SHR || ln==AIR_LANE_SAR) scratch_count=1;
+    }
     if (v->op==AIR_BITOP) scratch_count=2;
     if (v->op==AIR_ATOMIC_CAS || v->op==AIR_ATOMIC_RMW ||
         (v->op==AIR_BITOP && (v->aux&1) && (v->aux>>1))) shared=1;
@@ -1646,6 +1869,17 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     for (unsigned i=0;i<f->nv;i++) {
       const AirValue *v=&f->v[i];
       int n=air_arity(v->op);
+      if (v->op==AIR_V128_BIN_MEM || v->op==AIR_V128_LANE_MEM) {
+        unsigned ops[3]={v->a, v->b, v->c};
+        for (unsigned k=0;k<3;k++) if (f->v[ops[k]].op==AIR_FRAME_ADDR) {
+          unsigned bw=wasm_vec_opnd_bytes(v,k);
+          if (!bw || !frame_access(f,ops[k],bw)) {
+            why="wasm frame access exceeds the frame or is unsupported";
+            line=(unsigned)v->line; goto fail;
+          }
+        }
+        continue;
+      }
       int memory=v->op==AIR_LOAD || v->op==AIR_STORE ||
                  v->op==AIR_ATOMIC_RMW || v->op==AIR_ATOMIC_CAS;
       if ((n>=1 && f->v[v->a].op==AIR_FRAME_ADDR &&
@@ -1681,6 +1915,10 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   for (unsigned i=0;i<f->nv;i++) if (alloc.last[i]) {
     const AirValue *v=&f->v[i];
     if (v->op==AIR_UMULHI && !live_scratch) live_scratch=1;
+    if (v->op==AIR_V128_LANE_MEM && !live_scratch) {
+      unsigned ln=(unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+      if (ln==AIR_LANE_SHL || ln==AIR_LANE_SHR || ln==AIR_LANE_SAR) live_scratch=1;
+    }
     if (v->op==AIR_BITOP) live_scratch=2;
     if (v->op==AIR_ATOMIC_CAS || v->op==AIR_ATOMIC_RMW ||
         (v->op==AIR_BITOP && (v->aux&1) && (v->aux>>1))) live_shared=1;
@@ -1719,6 +1957,10 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
           if (fs<0) { ok_all=0; break; }
           int fp=(v->op==AIR_LOAD) ? (v->type==AIR_F64) : (f->v[v->b].type==AIR_F64);
           frame_fp[fs] &= (uint8_t)fp;
+        } else if ((v->op==AIR_V128_BIN_MEM || v->op==AIR_V128_LANE_MEM) &&
+                   (f->v[v->a].op==AIR_FRAME_ADDR || f->v[v->b].op==AIR_FRAME_ADDR ||
+                    f->v[v->c].op==AIR_FRAME_ADDR)) {
+          ok_all=0; break;
         }
       }
       if (ok_all) {
@@ -2187,6 +2429,18 @@ int air_compile_wasm_bundle_body_ex(AirFunction *f,AirMachineCode *out,
     .call_signature_ctx=profile?profile->call_signature_ctx:NULL,
     .call_types=profile?profile->call_types:NULL,
     .ncall_types=profile?profile->ncall_types:0};
+  if (f->loop_vectorize) {
+    AirFunction widened;
+    AirTarget wtgt = (profile && profile->memory32) ? AIR_TARGET_WASM32 : AIR_TARGET_WASM64;
+    if (air_vectorize_counted_loop(f, &widened, wtgt)) {
+      int ok = compile_wasm(profile && profile->memory32 ? 0 : 1, 1, &widened,
+                            out, relocs, error, &opt, 1, NULL);
+      free(widened.v);
+      free(widened.block);
+      if (ok) return 1;
+      if (error) *error = (AirCompileError){0};
+    }
+  }
   return compile_wasm(profile && profile->memory32 ? 0 : 1,1,f,out,relocs,
                       error,&opt,1,NULL);
 }
@@ -2221,7 +2475,7 @@ static int wasm_linked_signature(const AirFunction *f,WasmLinkedType *type) {
     case AIR_DATA_ADDR: case AIR_WASM_TRY: case AIR_WASM_LONGJMP:
     case AIR_ATOMIC_CAS: case AIR_ATOMIC_RMW: case AIR_BITOP:
     case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
-    case AIR_MEMCHR: case AIR_STRLEN: case AIR_V128_BIN_MEM:
+    case AIR_MEMCHR: case AIR_STRLEN: case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM:
     case AIR_STACK_ALLOC: case AIR_STACK_SAVE: case AIR_STACK_RESTORE:
       return 0;
     case AIR_LOAD: case AIR_STORE:

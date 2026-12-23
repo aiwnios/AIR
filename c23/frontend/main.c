@@ -99,6 +99,7 @@ int main(int argc,char **argv) {
   bool standard_dirs=true,asm_source_lines=false,no_line_markers=false;
   int signed_char_opt=0;
   bool explicit_long_double=false,explicit_x64_isa=false,explicit_mabi=false;
+  bool explicit_target_isa=false; /* any -m ISA/feature selection */
   bool signaling_nans=false,optimize_switches=false,exceptions=false;
   bool private_copy_loop=false;
   int loop_idioms=-1; /* -1: default on where eligible; 0/1 explicit. */
@@ -210,6 +211,7 @@ int main(int argc,char **argv) {
       else o.x64_isa&=(unsigned char)~FE_X64_FMA;
       fma_seq=++opt_seq;
       explicit_x64_isa=true;
+      explicit_target_isa=true;
     }
     else if(!strcmp(a,"-mbmi")||!strcmp(a,"-mno-bmi")||!strcmp(a,"-mbmi2")||!strcmp(a,"-mno-bmi2")){
       unsigned char bit=a[strlen(a)-1]=='2'?FE_X64_BMI2:FE_X64_BMI;
@@ -218,32 +220,33 @@ int main(int argc,char **argv) {
       if(bit==FE_X64_BMI2)bmi2_seq=++opt_seq;
       else bmi_seq=++opt_seq;
       explicit_x64_isa=true;
+      explicit_target_isa=true;
     }
-    else if (!strcmp(a,"-mno-sse")) cir_options.no_sse=true;
-    else if (!strcmp(a,"-msse")) cir_options.no_sse=false;
+    else if (!strcmp(a,"-mno-sse")) { cir_options.no_sse=true; explicit_target_isa=true; }
+    else if (!strcmp(a,"-msse")) { cir_options.no_sse=false; explicit_target_isa=true; }
     else if (!strcmp(a,"-mno-sse2")) {
       /* SSE2 arithmetic is still required by the x86-64 SysV ABI (double
          arguments and returns), so this only drops the SSE2-level
          predefine and the passes that need full SSE2; it is not -mno-sse. */
-      o.no_sse2=true;
+      o.no_sse2=true; explicit_target_isa=true;
     }
-    else if (!strcmp(a,"-msse2")) { cir_options.no_sse=false; o.no_sse2=false; }
-    else if (!strcmp(a,"-mno-80387") || !strcmp(a,"-mno-fp-ret-in-387")) cir_options.no_x87=true;
-    else if (!strcmp(a,"-m80387") || !strcmp(a,"-mfp-ret-in-387")) cir_options.no_x87=false;
+    else if (!strcmp(a,"-msse2")) { cir_options.no_sse=false; o.no_sse2=false; explicit_target_isa=true; }
+    else if (!strcmp(a,"-mno-80387") || !strcmp(a,"-mno-fp-ret-in-387")) { cir_options.no_x87=true; explicit_target_isa=true; }
+    else if (!strcmp(a,"-m80387") || !strcmp(a,"-mfp-ret-in-387")) { cir_options.no_x87=false; explicit_target_isa=true; }
     else if (!strcmp(a,"-mlong-double-64")) { o.long_double_64=true; explicit_long_double=true; }
     else if (!strcmp(a,"-mlong-double-80")) { o.long_double_64=false; explicit_long_double=true; }
-    else if(!strcmp(a,"-mgeneral-regs-only")) cir_options.no_sse=cir_options.no_x87=true;
+    else if(!strcmp(a,"-mgeneral-regs-only")) { cir_options.no_sse=cir_options.no_x87=true; explicit_target_isa=true; }
     else if(!strcmp(a,"-mskip-rax-setup"))cir_options.skip_rax_setup=true;
     else if(!strcmp(a,"-mno-skip-rax-setup"))cir_options.skip_rax_setup=false;
     else if(!strcmp(a,"-mpreferred-stack-boundary=3"))kernel_stack8=true;
     else if(!strcmp(a,"-mno-red-zone"))no_red_zone=true;
     else if(!strcmp(a,"-mred-zone"))no_red_zone=false;
-    else if(!strcmp(a,"-mavx")) { o.x64_no_avx=false; avx_on_seq=++opt_seq; }
+    else if(!strcmp(a,"-mavx")) { o.x64_no_avx=false; avx_on_seq=++opt_seq; explicit_target_isa=true; }
     else if(!strcmp(a,"-mavx2")) {
-      o.x64_no_avx=false; avx_on_seq=avx2_on_seq=++opt_seq;
+      o.x64_no_avx=false; avx_on_seq=avx2_on_seq=++opt_seq; explicit_target_isa=true;
     }
     else if(!strcmp(a,"-mno-avx")) {
-      o.x64_no_avx=true; avx_off_seq=avx2_off_seq=++opt_seq;
+      o.x64_no_avx=true; avx_off_seq=avx2_off_seq=++opt_seq; explicit_target_isa=true;
     }
     else if(!strcmp(a,"-mno-mmx")||!strcmp(a,"-mmmx")||
             !strcmp(a,"-mno-avx2")||
@@ -251,6 +254,7 @@ int main(int argc,char **argv) {
       /* AIR's baseline pushes/allocates all local storage, and never
          enables MMX or 3DNow. Disabling AVX2 does not disable AVX, FMA or
          AVX-512. */
+      explicit_target_isa=true;
       if(!strcmp(a,"-mno-avx2")) avx2_off_seq=++opt_seq;
     }
     else if(!strcmp(a,"-fno-instrument-functions")) {
@@ -305,7 +309,7 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-vector-ssa")) vector_ssa=0;
     else if(!strncmp(a,"-march=",7)) {
       if(!a[7]) fe_error((SrcLoc){0},"-march= requires a CPU name");
-      march=a+7; march_seq=++opt_seq;
+      march=a+7; march_seq=++opt_seq; explicit_target_isa=true;
     }
     else if(!strcmp(a,"--forward-local-stores"))cir_options.forward_local_stores=true;
     else if(!strcmp(a,"--prefer-c-fallthrough"))cir_options.prefer_c_fallthrough=true;
@@ -341,6 +345,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--air-shared-epilogue"))cir_options.air_shared_epilogue=true;
     else if(!strcmp(a,"--air-icache-layout"))cir_options.air_icache_layout=true;
     else if(!strcmp(a,"--no-air-icache-layout"))cir_options.air_icache_layout=false;
+    else if(!strcmp(a,"--air-fn-layout"))cir_options.air_fn_layout=true;
+    else if(!strcmp(a,"--no-air-fn-layout"))cir_options.air_fn_layout=false;
     else if(!strcmp(a,"--air-strict-aliasing"))cir_options.air_strict_aliasing=true;
     else if(!strcmp(a,"--no-air-strict-aliasing"))cir_options.air_strict_aliasing=false;
     else if(!strcmp(a,"--air-indirect-mem2reg"))indirect_mem2reg=1;
@@ -614,8 +620,9 @@ int main(int argc,char **argv) {
     !kernel&&!cir_options.async_unwind;
   cir_options.slp=(slp>0||(slp<0&&(opt_tier>=1||heavy)))&&!kernel;
   cir_options.heavy=heavy&&!kernel;
-  /* Keep the explicitly selected legacy pass available. An explicit scoped
-     setting takes precedence over the tier default. */
+  /* The scoped pass only runs on optimized CIR: the -O2 tier gate applies
+     even to an explicit switch. Above the gate, an explicit setting selects
+     the pass instead of the tier default. */
   cir_options.scoped_mem2reg=opt_tier>=2 &&
     (scoped_mem2reg>0 || (!scoped_mem2reg && !cir_options.scalar_mem2reg));
   if(shared_ssa>0&&!opt_tier)
@@ -878,6 +885,7 @@ int main(int argc,char **argv) {
        dump_cir||debug||kernel||o.assembler_cpp||o.x64_default_ms_abi||o.x64_isa||!o.hosted||
        o.long_double_64||!pic||pic_level||no_red_zone||cir_options.frame_pointer||
        signaling_nans||cir_options.no_sse||cir_options.no_x87||cir_options.skip_rax_setup||
+       explicit_target_isa||o.no_sse2||
        cir_options.async_unwind||cir_options.function_sections||cir_options.data_sections||
        cir_options.fn_align_log2))
     fe_error((SrcLoc){0},"LLVM emission requires the default hosted x86-64 SysV backend policy");

@@ -591,6 +591,37 @@ static void test_argc_register_policy(void) {
   assert(varg_imm(&gpr) == 0);
 }
 
+/* The x64 emitter keeps callee-saved register files in fixed arrays
+ * (AIR_X64_MAX_ABI_GPRS=10, AIR_X64_MAX_ABI_XMMS=10). Validation must reject
+ * larger client profiles, and an attached profile that bypassed validation
+ * must still stay inside x64_allocate_mode's avail_cs array. */
+static void test_callee_saved_bounds(void) {
+  AirAbiProfile p;
+  char err[256];
+  air_abi_profile_init_preset(AIR_ABI_SYSV, &p);
+  /* 11 GPRs (r1 and r3..r12): one past AIR_X64_MAX_ABI_GPRS. */
+  p.callee_saved_gpr_mask = UINT64_C(0x3ffa);
+  assert(air_abi_profile_validate(&p, err, sizeof err) == -1);
+  /* 11 XMMs (xmm2..xmm12): one past AIR_X64_MAX_ABI_XMMS. */
+  p.callee_saved_gpr_mask = 0;
+  p.callee_saved_fp_mask = UINT64_C(0x7ff) << 2;
+  assert(air_abi_profile_validate(&p, err, sizeof err) == -1);
+  /* Exactly at the view capacity: accepted. */
+  p.callee_saved_gpr_mask = UINT64_C(0x1ff8);
+  p.callee_saved_fp_mask = UINT64_C(0x3ff) << 2;
+  assert(air_abi_profile_validate(&p, err, sizeof err) == 0);
+
+  /* Attached without validation, the view may name 10 GPRs; allocation must
+   * not write past avail_cs[10] (a UBSan/ASan run of this test catches it). */
+  AirAbiProfile big;
+  air_abi_profile_init_preset(AIR_ABI_SYSV, &big);
+  big.callee_saved_gpr_mask = UINT64_C(0xf1f8);
+  size_t len = 0;
+  void *buf = compile_sub2(&big, &len);
+  assert(len);
+  assert(!munmap(buf, len));
+}
+
 #endif
 
 int main(void) {
@@ -607,6 +638,7 @@ int main(void) {
   test_custom_preset_layout();
   test_per_function_abi_precedence();
   test_argc_register_policy();
+  test_callee_saved_bounds();
 #endif
   puts("abi_profile: ok");
   return 0;
