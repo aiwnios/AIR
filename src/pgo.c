@@ -23,14 +23,9 @@
 #  define air_pgo_getpid() ((unsigned long)getpid())
 #endif
 
-static const unsigned char AIR_PGO_FILE_MAGIC[AIR_PGO_MAGIC_LEN] = {
-    'A', 'I', 'P', 'G', 'O', '0', '0', '1'};
-/* The documented trailer magic is AIR_PGO_MAP_MAGIC ("AIRPGO02"). Early
- * writers emitted "AIRPGO01"; keep reading that legacy spelling. */
-static const unsigned char AIR_PGO_MAP_FILE_MAGIC[AIR_PGO_MAP_MAGIC_LEN] = {
-    'A', 'I', 'R', 'P', 'G', 'O', '0', '2'};
-static const unsigned char AIR_PGO_MAP_FILE_MAGIC_LEGACY[AIR_PGO_MAP_MAGIC_LEN] = {
-    'A', 'I', 'R', 'P', 'G', 'O', '0', '1'};
+/* The trailer magic is AIR_PGO_MAP_MAGIC ("AIRPGO02"); early writers
+ * emitted "AIRPGO01", so keep reading that legacy spelling. */
+#define AIR_PGO_MAP_MAGIC_LEGACY "AIRPGO01"
 
 /* ---- Locking & serialization helpers ---- */
 
@@ -346,7 +341,7 @@ static int pgo_load_into_unlocked(AirPgoProfile *dst, const char *path) {
 
   unsigned char hdr[AIR_PGO_HEADER_SIZE];
   if (fread(hdr, 1, sizeof hdr, fp) != sizeof hdr ||
-      memcmp(hdr, AIR_PGO_FILE_MAGIC, AIR_PGO_MAGIC_LEN) != 0 ||
+      memcmp(hdr, AIR_PGO_MAGIC, AIR_PGO_MAGIC_LEN) != 0 ||
       get_le32(hdr + 8) != AIR_PGO_VERSION ||
       get_le64(hdr + 32) != 0u /* reserved must be zero */) {
     fclose(fp);
@@ -493,7 +488,7 @@ static int pgo_write_atomic(const AirPgoProfile *st, const char *path) {
 
   unsigned char hdr[AIR_PGO_HEADER_SIZE];
   memset(hdr, 0, sizeof hdr);
-  memcpy(hdr, AIR_PGO_FILE_MAGIC, AIR_PGO_MAGIC_LEN);
+  memcpy(hdr, AIR_PGO_MAGIC, AIR_PGO_MAGIC_LEN);
   put_le32(hdr + 8, AIR_PGO_VERSION);
   put_le32(hdr + 12, st->count);
   put_le64(hdr + 16, st->total_execs);
@@ -1399,7 +1394,7 @@ int air_pgo_map_serialize(const AirPgoMap *map, uint8_t **buf_out,
     p += nlen;
   }
 
-  memcpy(p + 0, AIR_PGO_MAP_FILE_MAGIC, AIR_PGO_MAP_MAGIC_LEN);
+  memcpy(p + 0, AIR_PGO_MAP_MAGIC, AIR_PGO_MAP_MAGIC_LEN);
   put_le32(p + 8, map->count);
   put_le32(p + 12, map->total_counters);
   put_le64(p + 16, (uint64_t)payload_bytes);
@@ -1436,8 +1431,8 @@ int air_pgo_map_deserialize(AirPgoMap *map, const void *image, size_t size) {
   if (!map || !image || size < AIR_PGO_MAP_FOOTER_SIZE) return 0;
   const unsigned char *base = (const unsigned char *)image;
   const unsigned char *f = base + (size - AIR_PGO_MAP_FOOTER_SIZE);
-  if (memcmp(f, AIR_PGO_MAP_FILE_MAGIC, AIR_PGO_MAP_MAGIC_LEN) != 0 &&
-      memcmp(f, AIR_PGO_MAP_FILE_MAGIC_LEGACY, AIR_PGO_MAP_MAGIC_LEN) != 0)
+  if (memcmp(f, AIR_PGO_MAP_MAGIC, AIR_PGO_MAP_MAGIC_LEN) != 0 &&
+      memcmp(f, AIR_PGO_MAP_MAGIC_LEGACY, AIR_PGO_MAP_MAGIC_LEN) != 0)
     return 0;
 
   uint32_t nfuncs = get_le32(f + 8);
