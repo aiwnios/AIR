@@ -551,7 +551,8 @@ static int air_cv_match(const AirFunction *f, const AirCfg *cfg,
     unsigned base;
     if (!air_cv_address(f, ld->a, slot, width, p, &base)) return 0;
     if (ndata == 0 && cond_body) {
-      unsigned rel, inv;
+      unsigned rel;
+      int inv;
       if (width == 8 || !air_cv_relation(f, b->result, &rel, &inv)) return 0;
       const AirValue *sc = &f->v[rel];
       if (sc->op != AIR_ICMP ||

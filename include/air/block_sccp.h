@@ -234,16 +234,15 @@ static AirSccpStats air_sccp(AirFunction *f) {
     AirSccpLat *bout = &out[(size_t)k * (nvar ? nvar : 1)];
     AirSccpLat state[AIR_SCCP_MAX_VARS];
     for (unsigned s = 0; s < nvar; s++) state[s] = bin[s];
-    int changed = 0;
     for (unsigned i = b->start; i < b->end; i++) {
       AirValue *v = &f->v[i];
       AirSccpLat lat = air_sccp_eval(f, v, vl, state);
-      if (air_sccp_join(&vl[i], lat)) changed = 1;
+      (void)air_sccp_join(&vl[i], lat);
       if (v->op == AIR_VSET && v->imm < nvar)
         state[v->imm] = vl[v->a]; /* Strong update inside the block. */
     }
     for (unsigned s = 0; s < nvar; s++)
-      if (air_sccp_join(&bout[s], state[s])) changed = 1;
+      (void)air_sccp_join(&bout[s], state[s]);
 
     uint64_t taken = 0;
     if (!air_sccp_edge(f, b, k, vl, &taken)) continue;

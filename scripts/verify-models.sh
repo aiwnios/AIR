@@ -78,11 +78,15 @@ run_air_tier_pgo_mc() {
   trap 'rm -rf -- "$build_dir"' RETURN
 
   local air_srcs=(
+    "$AIR_ROOT/src/abi_profile.c"
     "$AIR_ROOT/src/air.c"
+    "$AIR_ROOT/src/cpu.c"
+    "$AIR_ROOT/src/slp.c"
     "$AIR_ROOT/src/tier.c"
     "$AIR_ROOT/src/pgo.c"
     "$AIR_ROOT/src/sched.c"
     "$AIR_ROOT/src/text.c"
+    "$AIR_ROOT/src/x64_opcode_rows.c"
     "$AIR_ROOT/src/x64_sysv.c"
     "$AIR_ROOT/src/x64_win64.c"
     "$AIR_ROOT/src/risc.c"
