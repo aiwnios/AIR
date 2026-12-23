@@ -298,7 +298,6 @@ static const char *const frontend_flags[]={
     "--air-fixed-memory-builtins","--no-air-fixed-memory-builtins",
     "--air-freestanding-memory","--no-air-freestanding-memory",
     "--air-graph-regalloc","--no-air-graph-regalloc",
-    "--air-cfg-cleanup","--no-air-cfg-cleanup",
     "--air-call-affinity","--no-air-call-affinity",
     "--air-c-block-provenance","--no-air-c-block-provenance",
     "--air-x64-frame-xor","--no-air-x64-frame-xor",

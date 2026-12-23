@@ -298,6 +298,17 @@ def test_overflow_and_switch_range_warnings_are_forwarded():
             assert flag in p.stderr, (flag, p.stderr)
 
 
+def test_cfg_cleanup_both_spellings():
+    """--[no-]air-cfg-cleanup is handled once and reaches the frontend."""
+    with tempfile.TemporaryDirectory(prefix="air-flags-") as d:
+        d = Path(d)
+        (d / "t.c").write_text("int x;\n")
+        p = aircc(["-###", "--air-cfg-cleanup", "-c", "t.c"], d)
+        assert "--air-cfg-cleanup" in p.stderr, p.stderr
+        p = aircc(["-###", "--no-air-cfg-cleanup", "-c", "t.c"], d)
+        assert "--no-air-cfg-cleanup" in p.stderr, p.stderr
+
+
 def main():
     global AIRCC, FRONTEND
     aircc = Path(sys.argv[1]).resolve()
