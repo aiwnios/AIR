@@ -335,6 +335,9 @@ typedef struct {
   unsigned auto_initializer_depth,constexpr_initializer_depth,prototype_depth;
   unsigned expression_depth;
   unsigned nested_typeof_depth,nested_typeof_refs;
+  /* Calls whose result carries [[nodiscard]]; the post-parse discarded-value
+     check is pure overhead when a function has none. */
+  unsigned nodiscard_calls;
   bool prototype_has_star;
   unsigned char type_index[FE_TYPE_SLOTS];
 } Parser;
@@ -406,7 +409,7 @@ void fe_attr_deprecated(Parser *p,FeAttrs *a,Tok use);
 FeAttrs *fe_tag_attrs(Type *t);
 void fe_attr_discarded(Parser *p,Stmt *s);
 void fe_attr_value(Parser *p,Expr *e);
-void fe_attr_call(Expr *call,const Expr *callee);
+void fe_attr_call(Parser *p,Expr *call,const Expr *callee);
 bool fe_has_brackets(Parser *p);
 FeAttrs *p_statement_attrs(Parser *p);
 FeAttrs *p_gnu_label_attrs(Parser *p,bool *nonempty);

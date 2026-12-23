@@ -2185,7 +2185,7 @@ static Expr *postfix(Parser *p,Expr *a){
                 else if(y)y->next=NULL;
                 else x->next=NULL;
                 a=e;
-                fe_attr_call(e,fn);
+                fe_attr_call(p,e,fn);
                 continue;
             }
             Var *param=ft->prototype?ft->params:NULL;Expr *args=NULL,**tail=&args;unsigned arg_number=1;
@@ -2209,7 +2209,7 @@ static Expr *postfix(Parser *p,Expr *a){
                 compatible(ft->params->type,usize())&&compatible(ft->base,fe_ptr(fe_basic(TY_VOID,0)));
             a=mk(X_CALL,ft->base,t.loc,fn,args);
             a->ordinary_alloca=ordinary_alloca;
-            fe_attr_call(a,fn);
+            fe_attr_call(p,a,fn);
         }else if(p_accept(p,"[")){
             Expr *i=p_expr(p);p_expect(p,"]");
             if(a->type->kind==TY_VECTOR){

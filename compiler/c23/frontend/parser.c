@@ -557,8 +557,9 @@ static void function_body(Parser *p,Var *v,Type *t,SrcLoc loc) {
     param->unused_check=FE_UNUSED_PARAMETER;
     if (param->name) p_bind(p,param);
   }
+  unsigned nodiscard_start=p->nodiscard_calls;
   v->body=block(p,false);
-  fe_attr_discarded(p,v->body);
+  if(p->nodiscard_calls!=nodiscard_start)fe_attr_discarded(p,v->body);
   for (Label *l=c->labels;l;l=l->next) {
     if ((l->uses||l->addressed)&&!l->defined) fe_error(l->loc,"reference to undefined label '%s'",l->name);
     if(l->addressed){
@@ -1847,8 +1848,9 @@ Var *fe_parse(const Tokens *tokens,const FeOptions *options) {
     }
     declaration(&p,true);
   }
+  if(p.nodiscard_calls)
+    for (Var *v=p.globals;v;v=v->next) fe_attr_value(&p,v->initializer);
   for (Var *v=p.globals;v;v=v->next) {
-    fe_attr_value(&p,v->initializer);
     if(fe_posit_signature(v->type)&&v->referenced&&!v->body)
       fe_error(v->loc,"referenced posit function must be defined in this translation unit");
     if(v->kind==V_FUNCTION&&v->body&&!v->internal&&v->inline_definition){

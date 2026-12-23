@@ -377,7 +377,7 @@ struct FeNoDiscard {
   SrcLoc declaration;
   bool from_type;
 };
-void fe_attr_call(Expr *call,const Expr *callee) {
+void fe_attr_call(Parser *p,Expr *call,const Expr *callee) {
   /* Direct designators survive ordinary function-to-pointer conversion,
      the explicit address operator and dereference of that same designator. */
   while(callee && (callee->kind==X_CAST || callee->kind==X_ADDR || callee->kind==X_DEREF))
@@ -390,6 +390,7 @@ void fe_attr_call(Expr *call,const Expr *callee) {
     if(a)reason=a->nodiscard;
   }
   if(reason){
+    if(p)++p->nodiscard_calls;
     FeNoDiscard *record=fe_alloc(sizeof *record);
     *record=(FeNoDiscard){reason,direct?direct->loc:(SrcLoc){0},from_type};
     call->nodiscard=record;
