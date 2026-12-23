@@ -2613,22 +2613,38 @@ static int rp_critical(int gpr, int fpr, const AirSchedTarget *t) {
   return cg + cf;
 }
 
+/* The current frontier's pressure terms are step-invariant: every candidate in
+ * one scan shares them. Snapshot them once, including whether they already
+ * exceed the critical limit, so the per-candidate code keeps its short-circuit
+ * and only pays for the new side when pressure is actually in play. */
+typedef struct {
+  int crit_g, crit_f;
+  int pressure;
+  int excess, critical;
+} SchedStepPressure;
+
+static inline SchedStepPressure sched_step_pressure(int gpr, int fpr,
+                                                    const AirSchedTarget *t) {
+  SchedStepPressure p;
+  p.crit_g = rp_critical_limit(t->gpr_limit);
+  p.crit_f = rp_critical_limit(t->fpr_limit);
+  p.pressure = gpr > p.crit_g || fpr > p.crit_f;
+  p.excess = rp_excess(gpr, fpr, t);
+  p.critical = rp_critical(gpr, fpr, t);
+  return p;
+}
+
 static inline SchedCand make_sched_cand(unsigned u, int at_top,
-                                        int cur_gpr, int cur_fpr,
+                                        const SchedStepPressure *cur,
                                         int new_gpr, int new_fpr,
                                         int max_gpr, int max_fpr,
                                         unsigned ready_cyc, unsigned cur_cyc,
                                         unsigned unit_used, unsigned unit_cap,
                                         unsigned crit_path, unsigned slack,
                                         const AirSchedTarget *t) {
-  int crit_g = rp_critical_limit(t->gpr_limit);
-  int crit_f = rp_critical_limit(t->fpr_limit);
-  int pressure = new_gpr > crit_g || new_fpr > crit_f ||
-                 cur_gpr > crit_g || cur_fpr > crit_f;
-  int excess = pressure ? rp_excess(new_gpr, new_fpr, t) -
-                           rp_excess(cur_gpr, cur_fpr, t) : 0;
-  int critical = pressure ? rp_critical(new_gpr, new_fpr, t) -
-                             rp_critical(cur_gpr, cur_fpr, t) : 0;
+  int pressure = cur->pressure || new_gpr > cur->crit_g || new_fpr > cur->crit_f;
+  int excess = pressure ? rp_excess(new_gpr, new_fpr, t) - cur->excess : 0;
+  int critical = pressure ? rp_critical(new_gpr, new_fpr, t) - cur->critical : 0;
   return (SchedCand){
     .node = u, .at_top = at_top, .valid = 1,
     .excess_delta = excess,
@@ -3040,6 +3056,7 @@ static int schedule_window_apter64(const AirFunction *f,
   while (top_pos < bot_pos) {
     if (!top_best.valid || (sched_mask & (UINT64_C(1) << top_best.node))) {
       top_best.valid = 0;
+      SchedStepPressure top_step = sched_step_pressure(top_gpr, top_fpr, t);
       uint64_t tr = top_ready & ~sched_mask;
       while (tr) {
         unsigned u = (unsigned)__builtin_ctzll(tr);
@@ -3056,7 +3073,8 @@ static int schedule_window_apter64(const AirFunction *f,
             else if (rc[op] == RC_FPR) df--;
           }
         }
-        SchedCand c = make_sched_cand(u, 1, top_gpr, top_fpr, top_gpr + dg, top_fpr + df,
+        SchedCand c = make_sched_cand(u, 1, &top_step,
+                            top_gpr + dg, top_fpr + df,
                             top_max_g, top_max_f, top_ready_cyc[u], top_iss.cyc,
                             top_iss.unit[unit[u]], im.cap[unit[u]],
                             height[u], slack[u], t);
@@ -3066,6 +3084,7 @@ static int schedule_window_apter64(const AirFunction *f,
     SchedCand best = top_best;
 
     if (bidirectional) {
+      SchedStepPressure bot_step = sched_step_pressure(bot_gpr, bot_fpr, t);
       uint64_t br = bot_ready & ~sched_mask;
       while (br) {
         unsigned u = (unsigned)__builtin_ctzll(br);
@@ -3086,7 +3105,8 @@ static int schedule_window_apter64(const AirFunction *f,
               else if (rc[op] == RC_FPR) df++;
             }
           }
-          c = make_sched_cand(u, 0, bot_gpr, bot_fpr, bot_gpr + dg, bot_fpr + df,
+          c = make_sched_cand(u, 0, &bot_step,
+                              bot_gpr + dg, bot_fpr + df,
                               bot_max_g, bot_max_f, bot_ready_cyc[u], bot_iss.cyc,
                               bot_iss.unit[unit[u]], im.cap[unit[u]],
                               depth[u], slack[u], t);
@@ -3534,6 +3554,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
 
   while (top_pos < bot_pos) {
     SchedCand best = {.valid = 0};
+    SchedStepPressure top_step = sched_step_pressure(top_gpr, top_fpr, t);
     for (unsigned groups = top_ready.groups; groups; groups &= groups - 1) {
       unsigned group = (unsigned)__builtin_ctz(groups);
       for (uint64_t active = top_ready.active[group]; active; active &= active - 1) {
@@ -3551,7 +3572,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
             else if (nodes[op].rc == RC_FPR) df--;
           }
         }
-        SchedCand c = make_sched_cand(u, 1, top_gpr, top_fpr, top_gpr + dg, top_fpr + df,
+        SchedCand c = make_sched_cand(u, 1, &top_step,
+                                      top_gpr + dg, top_fpr + df,
                                       top_max_g, top_max_f, nodes[u].top_ready_cyc, top_iss.cyc,
                                       top_iss.unit[nodes[u].unit], im.cap[nodes[u].unit],
                                       nodes[u].height, nodes[u].slack, t);
@@ -3559,6 +3581,7 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
       }
     }
     if (bidirectional) {
+      SchedStepPressure bot_step = sched_step_pressure(bot_gpr, bot_fpr, t);
       for (unsigned groups = bot_ready.groups; groups; groups &= groups - 1) {
         unsigned group = (unsigned)__builtin_ctz(groups);
         for (uint64_t active = bot_ready.active[group]; active; active &= active - 1) {
@@ -3578,7 +3601,8 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
               else if (nodes[op].rc == RC_FPR) df++;
             }
           }
-          SchedCand c = make_sched_cand(u, 0, bot_gpr, bot_fpr, bot_gpr + dg, bot_fpr + df,
+          SchedCand c = make_sched_cand(u, 0, &bot_step,
+                                        bot_gpr + dg, bot_fpr + df,
                                         bot_max_g, bot_max_f, nodes[u].bot_ready_cyc, bot_iss.cyc,
                                         bot_iss.unit[nodes[u].unit], im.cap[nodes[u].unit],
                                         nodes[u].depth, nodes[u].slack, t);
