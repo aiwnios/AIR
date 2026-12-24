@@ -1,23 +1,16 @@
 # Blocked macro hash index
 
-The standalone C frontend uses the blocked macro index by default.
-`AIWN_FE_HASH_INDEX=0` explicitly selects the original 16K-bit filter
-and exact string-chain search; unset and 1 select the blocked index.
-Other values keep the original policy. The parser's scope and linkage
-tables are unchanged.
-
-The old 16,384-bit monotonic one-hash filter avoids the large macro
-bucket array on negative lookups. The blocked index uses 32,768
-bits (an additional 4 KiB when the blocked policy is enabled), chooses a 64-bit word with
-the low hash bits and requires both the low six and high six hash bits
-in that word. This is a blocked Bloom filter, not an authority: all
-positive hits still reach the original 8,191 chained buckets. A stored
+The standalone C frontend uses one 32,768-bit blocked macro filter,
+stored inline in the zero-initialized per-TU PP object. It chooses a
+64-bit word with the low hash bits and requires both the low six and
+high six hash bits in that word. This is a blocked Bloom filter, not
+an authority: all positive hits still reach the original 8,191 chained buckets. A stored
 full FNV spelling hash on Macro rejects unequal spellings without a
 strcmp, but matching hashes still require exact spelling equality.
 The underlying name hash, bucket selection, macro allocation, chain
-order, and sorted macro dump are unchanged. The cache is private to the
-TU; it is freed after preprocessing. It is not a pointer-identity
-cache. Both bits are set before installation, and never cleared during
+order, and sorted macro dump are unchanged. The filter is private to the TU and shares the PP object's lifetime,
+including an optional sorted macro dump. It needs no separate
+allocation or pointer indirection. It is not a pointer-identity cache. Both bits are set before installation, and never cleared during
 #undef, poisoning, redefinition, or push/pop_macro restoration. Restore
 copies the definition and re-installs it through the same path.
 
@@ -47,9 +40,10 @@ offset probe savings. In 96 balanced four-position A/A/off/on timing
 groups on the same four TUs, the experimental on/off median geomeans
 were -1.82% preprocessing CPU, -3.11% syntax CPU and +1.58% whole O2
 compiler CPU. A/A jitter was considerably larger. There was no
-statistically reliable compile-time win on that cloud host. The default
-policy was chosen explicitly for lookup-work reduction, not a proven
-end-to-end speed improvement; retain the opt-out.
+statistically reliable compile-time win on that cloud host. The permanent
+blocked filter was chosen explicitly for lookup-work reduction, not a
+proven end-to-end speed improvement. The historical alternative policy
+has been removed.
 
 Parser Binding already caches the full hash and preserves a separate
 diagnostic-order list. Across these TUs its expanded chains average
@@ -61,11 +55,11 @@ and fe_name_hash untouched.
 
 ## Correctness
 
-The focused hash_index.py regression compares identical tokens, sorted
-macro dumps, syntax success and diagnostics on the unset/default and both explicit policies, exercising
+The focused hash_index.py regression checks exact expansion tokens, sorted
+macro dumps, syntax success and diagnostics against expected values, exercising
 an ordinary header with 1200 names, nested restore, absent restore,
 undef/redefine, UCN and token-paste expansion. Use the actual AIRcc
 driver for the existing native PP suite where the driver interprets
-assembler-with-cpp input. The stock/off/on real-project checks compare
-the exact same sources and diagnostics and native O2/O3 objects.
+assembler-with-cpp input. The cleanup's real-project checks compare exact outputs, diagnostics and
+native O2/O3 objects against the previously published blocked-filter default.
 These checks establish correctness, not a compile-time speedup.

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""The default macro index must not change exact preprocessing/diagnostics."""
+"""Check the permanent blocked macro filter, including exact expansions."""
 import argparse
 import os
 from pathlib import Path
 import subprocess
+import re
 import tempfile
 
 
@@ -43,26 +44,32 @@ def main():
         invalid = root / "invalid.c"
         invalid.write_text('#include "names.h"\n#define value_71 42\n'
                            '#define INVALID(a,b) a+b\nINVALID(1)\n')
-        cases = [
-            (source, ["-E", "-P"], 0),
-            (source, ["-E", "-dM"], 0),
-            (source, ["-fsyntax-only"], 0),
-            (invalid, ["-E", "-P"], 1),
-        ]
-        for path, opts, expected in cases:
-            results = []
-            for mode in (None, "0", "1"):
-                env = dict(os.environ, SOURCE_DATE_EPOCH="0")
-                env.pop("AIWN_FE_HASH_INDEX", None)
-                if mode is not None:
-                    env["AIWN_FE_HASH_INDEX"] = mode
-                run = subprocess.run([args.cc, "-std=gnu23", *opts, str(path)],
-                                     env=env, capture_output=True, timeout=30)
-                assert (run.returncode != 0) == expected, (opts, mode, run.stderr)
-                results.append((run.returncode, run.stdout, run.stderr))
-            assert results[0] == results[1] == results[2], (path, opts)
-        assert b"value_71 redefined" in results[0][2], results[0][2]
-        print("PASS: default macro hash index preserves large-header tokens, dump, parse, restore and diagnostics")
+        env = dict(os.environ, SOURCE_DATE_EPOCH="0")
+
+        def run(path, opts, success=True):
+            result = subprocess.run([args.cc, "-std=gnu23", *opts, str(path)],
+                                    env=env, capture_output=True, timeout=30)
+            assert (result.returncode == 0) == success, (opts, result.stderr)
+            return result
+
+        tokens = run(source, ["-E", "-P"])
+        # Exact token expansion for every ordinary macro, including the
+        # restored value_71 and the undefined/redefined value_5.
+        compact = re.sub(rb"\s+", b"", tokens.stdout)
+        expected = b"unsignedvalues[]={" + b"".join(
+            f"(({i})+({i})),".encode() for i in range(1200)
+        ) + b"};"
+        assert expected in compact, tokens.stdout
+        dump = run(source, ["-E", "-dM"]).stdout.splitlines()
+        assert all(f"#define value_{i} {i}".encode() in dump for i in range(1200))
+        assert not any(line.startswith(b"#define absent_name") for line in dump)
+        names = [line.split(b" ", 2)[1].split(b"(", 1)[0] for line in dump]
+        assert names == sorted(names), names
+        run(source, ["-fsyntax-only"])
+        error = run(invalid, ["-E", "-P"], success=False)
+        assert b"value_71 redefined" in error.stderr, error.stderr
+        assert b"INVALID" in error.stderr, error.stderr
+        print("PASS: blocked macro hash index preserves large-header tokens, dump, parse, restore and diagnostics")
 
 
 if __name__ == "__main__":
