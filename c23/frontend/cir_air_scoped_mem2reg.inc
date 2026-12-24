@@ -180,7 +180,8 @@ static void plan_scoped_mem2reg(Fn *s) {
     for(unsigned w=0;w<words;w++)candidates[w]&=~inner[w]; /* no hidden entry proof */
   int relax=nindirect&&s->indirect_mem2reg;
   for(unsigned i=1;i<=count;++i)
-    if(!relax&&!slots[i].crosses_blocks)candidates[(i-1)/64]&=~(UINT64_C(1)<<((i-1)%64));
+    if(!relax&&!slots[i].crosses_blocks&&(i>entry_count||slots[i].accesses<2))
+      candidates[(i-1)/64]&=~(UINT64_C(1)<<((i-1)%64));
   for(unsigned w=0;w<words;++w)candidates[w]&=reads[w];
   /* Least liveness solution. Only original candidates are analyzed; a
    * store kills liveness for the previous value, not for the new value. */
@@ -213,10 +214,12 @@ static void plan_scoped_mem2reg(Fn *s) {
     free(queued);free(wq);
     if(nw)goto done;
   }
-  /* With computed gotos the must-def closure above already proves a value
-     is defined at every possible target, so call-crossing candidates stay
-     eligible: the x64 allocator gives them callee-saved homes or slots. */
-  int relax_calls=relax;
+  /* With computed gotos or SysV x64 persistent homes, the must-def closure
+     above already proves a value is defined at every read and local_use
+     rejected every escape/partial/volatile use, so call-crossing entry locals
+     stay eligible for global regalloc (callee-saved homes or private slots)
+     instead of being forced onto the stack by cold assert/malloc calls. */
+  int relax_calls=relax||(s->target==CIR_TARGET_X86_64&&!s->src->ms_abi);
   Bits call_live={0};
   for(unsigned q=0;q<nqueue;++q){
     unsigned b=queue[q]; const CirBlock *cb=&c->blocks[b]; Bits live={0};
