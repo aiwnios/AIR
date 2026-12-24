@@ -935,7 +935,8 @@ static void risc_read(RiscLayout *l, unsigned id, unsigned dst) {
       risc_fp(l->s, AIR_BITCAST_F2I, dst, reg, 0);
     else
       risc_mov(l->s, dst, reg);
-  }
+  } else if (l->f->v[id].op == AIR_FRAME_ADDR)
+    risc_addr(l->s, dst, l->sp, (int64_t)l->frame + (int64_t)l->f->v[id].imm, l->tmp);
   else
     risc_stack(l, 1, dst, l->spill + (unsigned)l->a->spill[id] * 8, 0);
 }
@@ -1541,9 +1542,11 @@ static int risc_direct_value(RiscLayout *l, unsigned id) {
   unsigned a;
   switch (v->op) {
   case AIR_FRAME_ADDR:
-    if (l->a->spill[id] != AIR_FRAME_FOLDED)
+    /* Rematerialize spilled AIR_FRAME_ADDR in risc_read() via 1-cycle
+     * add dst, sp, #imm rather than spilling and reloading a stack slot. */
+    if (l->a->reg[id] >= 0 && l->a->spill[id] != AIR_FRAME_FOLDED)
       risc_addr(s, dst, l->sp, (int64_t)l->frame + (int64_t)v->imm, l->tmp);
-    break;
+    return 1;
   case AIR_LOAD: case AIR_STORE: {
     const AirValue *address = &l->f->v[v->a];
     int frame = address->op == AIR_FRAME_ADDR;
