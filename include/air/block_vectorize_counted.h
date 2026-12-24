@@ -3463,13 +3463,19 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
     {
       int saw_mw = 0;
       unsigned mcore = air_vp_wrap32_core(f, f->v[acc_set].a, &saw_mw);
-      const AirValue *raw = &f->v[air_cv_core(f, saw_mw ? mcore : f->v[acc_set].a)];
-      int is_count = (raw->op == AIR_ADD && width == 1 &&
+      const AirValue *count_raw = &f->v[mcore];
+      int is_count = (count_raw->op == AIR_ADD && width == 1 &&
+                      air_int_width(count_raw->type) == 64 &&
                       air_int_width(f->vars[acc_slot].type) == 64);
-      if ((is_count || (!saw_mw && (raw->op == AIR_OR || raw->op == AIR_AND) && width != 8))) {
+      /* Only the count recognizer needs the exact modulo-32 peeling.
+       * Keep the existing any/all recognizer on its original path: the
+       * C frontend may zero-extend a boolean OR/AND to 32 bits. */
+      const AirValue *raw = is_count ? count_raw :
+          &f->v[air_cv_core(f, f->v[acc_set].a)];
+      if (is_count || ((raw->op == AIR_OR || raw->op == AIR_AND) && width != 8)) {
         unsigned cid = UINT_MAX;
-        unsigned ra = saw_mw ? air_vp_wrap32_core(f, raw->a, NULL) : air_cv_core(f, raw->a);
-        unsigned rb = saw_mw ? air_vp_wrap32_core(f, raw->b, NULL) : air_cv_core(f, raw->b);
+        unsigned ra = is_count && saw_mw ? air_vp_wrap32_core(f, raw->a, NULL) : air_cv_core(f, raw->a);
+        unsigned rb = is_count && saw_mw ? air_vp_wrap32_core(f, raw->b, NULL) : air_cv_core(f, raw->b);
         if (ra == acc_read) cid = rb;
         else if (rb == acc_read) cid = ra;
         if (cid != UINT_MAX) {
@@ -3493,7 +3499,7 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
                     .mask_any = raw->op == AIR_OR,
                     .mask_ne = cond->aux == AIR_CC_NE,
                     .mask_count = is_count,
-                    .mask_wrap32 = saw_mw,
+                    .mask_wrap32 = is_count && saw_mw,
                     .acc_slot = acc_slot, .eq_expr = other == cond->a ? cond->b : cond->a,
                     .eq_load = loads[0], .eq_key = other}))
                 return 0;

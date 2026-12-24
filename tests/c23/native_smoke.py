@@ -64,7 +64,10 @@ def main():
                        stdout=sp.PIPE).stdout
         assert ".Lc23_x87_add" in assembly, assembly
         def pass_listing(command, source, *flags):
-            run(*command, "-std=gnu23", "-fverbose-asm", *flags,
+            # Test the individual SSA and LICM contracts without the newer
+            # competing CFG pass consuming the same candidates first. The
+            # default pipeline is exercised by the executable checks below.
+            run(*command, "-std=gnu23", "-fverbose-asm", "--no-air-cfg-thread", *flags,
                 source, "-o", "shared-passes.s")
             return (root / "shared-passes.s").read_text()
         def ssa_folded(listing, name):

@@ -2590,17 +2590,13 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
           const AirValue *uv=&f->v[user];
           int scalar_fold = (uv->op==AIR_LOAD || uv->op==AIR_STORE) && uv->a==i &&
               !(uv->op==AIR_STORE && uv->b==i);
-          int simd_fold = (uv->op==AIR_V128_BIN_MEM || uv->op==AIR_V128_FMA_ACCUM_MEM ||
-              (uv->op==AIR_V128_LANE_MEM &&
-               ((unsigned)uv->aux & ~(unsigned)AIR_LANE_ACCUMULATE) >= AIR_LANE_AND &&
-               ((unsigned)uv->aux & ~(unsigned)AIR_LANE_ACCUMULATE) != AIR_LANE_SHL &&
-               ((unsigned)uv->aux & ~(unsigned)AIR_LANE_ACCUMULATE) != AIR_LANE_SHR &&
-               ((unsigned)uv->aux & ~(unsigned)AIR_LANE_ACCUMULATE) != AIR_LANE_SAR &&
-               !((((unsigned)uv->aux & ~(unsigned)AIR_LANE_ACCUMULATE) == AIR_LANE_MIN_S ||
-                  ((unsigned)uv->aux & ~(unsigned)AIR_LANE_ACCUMULATE) == AIR_LANE_MAX_S) &&
-                 (unsigned)uv->imm == 8u))) &&
-              (uv->a==i || uv->b==i || uv->c==i);
-          if ((scalar_fold || simd_fold) &&
+          unsigned nops=0;
+          /* Use exactly the same whitelist as the local-liveness pass.
+           * WIDEN/NARROW still consume the materialized address, as do
+           * other lane operations without a memarg-offset lowering. */
+          int simd_fold = wasm_v128_folds_offsets(uv, &nops) &&
+              (uv->a==i || (nops>1 && uv->b==i) || (nops>2 && uv->c==i));
+          if (ssa_loc[i]==UINT_MAX && (scalar_fold || simd_fold) &&
               wasm_match_mem_offset(f,b->start,i,&mem_base,&mem_off) &&
               wasm_value_only_used_by(f,&alloc,b,i,user))
             continue;

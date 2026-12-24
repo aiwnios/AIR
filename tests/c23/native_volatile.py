@@ -104,7 +104,9 @@ with tempfile.TemporaryDirectory(prefix="air-c23-volatile-") as tmp:
             run(CC, obj, "-o", exe)
             run(exe)
     for ssa in ("--air-global-ssa", "--no-air-global-ssa"):
-        run(CC, "-O2", *opts, ssa, "-fverbose-asm", "-S", src, "-o", asm)
+        # Isolate SSA from the competing extended CFG pass. The unmodified
+        # default pipeline's volatile access widths and results are checked above.
+        run(CC, "-O2", *opts, "--no-air-cfg-thread", ssa, "-fverbose-asm", "-S", src, "-o", asm)
         code=asm.read_text()
         match=re.search(r"AIR SSA pure_across: slots=(\d+) folds=(\d+) dead=(\d+)",code)
         if ssa=="--air-global-ssa":
