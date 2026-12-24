@@ -3805,6 +3805,7 @@ static Expr *initializer(Parser *p,Type *t,bool flex_allowed,bool exact,bool sta
        possibly shared incomplete type (e.g. typedef int A[]). */
     if(t->kind==TY_ARRAY&&t->incomplete)t=copy_type(t);
     Tok tok=p_peek(p);
+    size_t brace=p->pos;
     if(!p_accept(p,"{")){
         Expr *e=p_assignment(p);
         /* Parentheses and a generic selection do not turn the selected
@@ -3813,6 +3814,8 @@ static Expr *initializer(Parser *p,Type *t,bool flex_allowed,bool exact,bool sta
             return string_init(t,e,exact);
         return init_assignment(p,e,t,exact,arithmetic_detail);
     }
+    if(p->options&&p->options->parse_observe)
+        p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_INITIALIZER,brace,brace+1,NULL);
     if(fe_eq(p_peek(p),"}"))p_c11_compat(p,tok.loc,"ISO C forbids empty initializer braces before C23");
     if(t->kind==TY_VECTOR){
         Expr *list=mk(X_INIT_LIST,t,tok.loc,NULL,NULL),**tail=&list->a;

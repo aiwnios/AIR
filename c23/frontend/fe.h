@@ -39,6 +39,13 @@ typedef enum {
   FE_TARGET_WASM32 = 6,
   FE_TARGET_WASM64 = 7
 } FeTarget;
+/* Optional, sparse source-structure observer. It owns no parser state and is
+   never used by normal compilation. Ranges index the preprocessed token vector. */
+typedef enum { FE_PARSE_DECL, FE_PARSE_STMT, FE_PARSE_BLOCK, FE_PARSE_CONTROL_BODY,
+               FE_PARSE_RECORD, FE_PARSE_ENUM, FE_PARSE_INITIALIZER, FE_PARSE_LABEL, FE_PARSE_CASE, FE_PARSE_DO_TAIL, FE_PARSE_FILE_DECL, FE_PARSE_DECL_POINTER } FeParseRegionKind;
+struct Stmt;
+typedef void (*FeParseObserve)(void *ctx, FeParseRegionKind kind,
+                               size_t first, size_t end, const struct Stmt *stmt);
 typedef struct {
   bool c23,c2y,gnu,assembler_cpp,quiet,no_builtin_alloca,werror,hosted,plain_char_unsigned,short_wchar,short_enums,dump_macros,no_sse,no_sse2,keep_comments,auto_var_zero,strict_flex_arrays;
   bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
@@ -83,6 +90,8 @@ typedef struct {
   int asm_words; /* zero dialect default; positive GNU spellings; negative ISO only */
   unsigned attr_warn_on, attr_warn_off, attr_warn_group;
   Strs quote_dirs, include_dirs, system_dirs, defines, cli_macros, forced_includes, dependencies, embed_dirs, macro_prefix_maps;
+  FeParseObserve parse_observe;
+  void *parse_observe_ctx;
 } FeOptions;
 /* -fno-asm drops GNU keywords but cannot unreserve standard keywords.
    Double-underscore aliases are available independently of this option. */
@@ -155,6 +164,8 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
 Tokens fe_pp(const char *path,const char *input,FeOptions *options);
 void fe_dump_macros(FILE *out);
 void fe_print_tokens(FILE *out,const Tokens *tokens);
+/* Shared lexing boundary check for whitespace-only source tools. */
+bool fe_tokens_need_separator(const Tok *a,const Tok *b,unsigned dots);
 void fe_print_asm_debug_tokens(FILE *out,const Tokens *tokens);
 
 enum { FE_DEPRECATED=1, FE_UNUSED_RESULT=2, FE_UNUSED_VARIABLE=4,

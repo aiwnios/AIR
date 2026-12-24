@@ -1131,6 +1131,20 @@ cc_binary(
     deps = [":air", ":aircc_internal_headers"] + AIRCC_HOST_ALLOCATOR,
 )
 
+cc_binary(
+    name = "airfmt",
+    srcs = ["tools/airfmt/main.c"] + glob(["c23/frontend/*.c"], exclude = [
+        "c23/frontend/main.c",
+        "c23/frontend/cir_full_artifact.c",
+        "c23/frontend/cir_full_lto.c",
+        "c23/frontend/cir_lto.c",
+    ]) + AIRCC_ASM,
+    data = [":aircc_headers"],
+    linkopts = ["-lm", "-pthread"],
+    target_compatible_with = AIRCC_NATIVE,
+    deps = [":air", ":aircc_internal_headers"] + AIRCC_HOST_ALLOCATOR,
+)
+
 # The driver finds these next to itself. Do not put builtin C23 headers on
 # the *host* C compiler include path while building AIRcc.
 AIRCC_BUILTINS = glob(["c23/frontend/include/*.h"])

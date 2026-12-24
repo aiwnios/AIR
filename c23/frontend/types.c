@@ -1398,6 +1398,8 @@ static bool starts_parameters(Parser *p) {
 static void shape(Parser *p,Chain *c,const char **name,bool abstr) {
   Tok t=p_peek(p);Shape *suffix=NULL;
   if(p_accept(p,"*")) {
+    if(p->options&&p->options->parse_observe)
+      p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_DECL_POINTER,p->pos-1,p->pos,NULL);
     unsigned q=0,r;
     for(;;){shape_attrs(p,c,false,NULL);r=qualifier(p,p_peek(p));if(!r)break;q|=r;p_next(p);}
     shape(p,c,name,abstr);append(c,TY_PTR,t.loc)->q=q;return;
@@ -1835,6 +1837,7 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
   if(!defining)return tag;
   Type *t=repeated?type_new(k,0,1):tag;
   ActiveTag active={tag,active_tags};active_tags=&active;
+  size_t brace=p->pos;
   p_next(p);
   /* Collect member widths first: GNU permits "packed" after the closing
      brace, and it changes allocation-unit placement of preceding members. */
@@ -1902,6 +1905,8 @@ static Type *aggregate(Parser *p,TypeKind k,Attrs *outer) {
     p_expect(p,";");
     p->extension_expression=old_extension;
   }
+  if(p->options&&p->options->parse_observe)
+    p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_RECORD,brace,p->pos,NULL);
   /* Promoted names require a recursive search to diagnose ambiguity. */
   if(promoted)free(index);
   else t->field_index=index;
@@ -2134,6 +2139,8 @@ static Type *enum_type(Parser *p,Attrs *outer) {
     bool recovering_range=false;
     EnumSeen seen={0};
     ActiveTag active={t,active_tags};active_tags=&active;
+    if(p->options&&p->options->parse_observe)
+      p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_ENUM,p->pos,p->pos+1,NULL);
     p_next(p);
     do {
       if(eq(p_peek(p),"}"))break;

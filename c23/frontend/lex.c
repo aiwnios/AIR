@@ -347,7 +347,7 @@ Tokens fe_lex(const char *path,const char *input) {
 /* Multi-byte spellings for serializer boundary checks; the lexer fast path
    above recognizes the same set. */
 static const char *const longpunct[]={"%:%:","...","<<=",">>=","->","++","--","<<",">>","<=",">=","==","!=","&&","||","*=","/=","%=","+=","-=","&=","^=","|=","##","<:",":>","<%","%>","%:","::"};
-static bool must_separate(const Tok *a,const Tok *b,unsigned dots) {
+bool fe_tokens_need_separator(const Tok *a,const Tok *b,unsigned dots) {
   const char *x=a->text, *y=b->text;
   if(a->kind==T_IDENT) {
     /* A dot-led pp-number cannot continue an identifier. Keep source
@@ -413,7 +413,7 @@ static void print_tokens(FILE *out,const Tokens *tokens,bool asm_debug) {
     if(prev) {
       if(!explicit_nl && (t->source_start || prev->loc.line!=t->loc.line || (prev->loc.path!=t->loc.path &&
          prev->loc.path && t->loc.path && strcmp(prev->loc.path,t->loc.path)!=0))) {fputc('\n',out);prev=NULL;dots=0;line++;}
-      else if(t->spaced || must_separate(prev,t,dots)){fputc(' ',out);dots=0;}
+      else if(t->spaced || fe_tokens_need_separator(prev,t,dots)){fputc(' ',out);dots=0;}
     }
     if(asm_debug&&!prev&&t->loc.path&&t->loc.line&&
        (!path||strcmp(path,t->loc.path)||line!=t->loc.line)){

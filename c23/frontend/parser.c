@@ -1128,10 +1128,13 @@ static Stmt *declaration_body(Parser *p,bool file,SelectionDeclaration *selectio
 static Stmt *parse_declaration(Parser *p,bool file,SelectionDeclaration *selection) {
   /* GNU __extension__ in front of a declaration covers its initializer
      or function body as well as its type specifiers. */
+  size_t first=p->pos;
   bool old=p->extension_expression;
   while(p_accept(p,"__extension__"))p->extension_expression=true;
   Stmt *s=declaration_body(p,file,selection);
   p->extension_expression=old;
+  if(p->options&&p->options->parse_observe)
+    p->options->parse_observe(p->options->parse_observe_ctx,file?FE_PARSE_FILE_DECL:FE_PARSE_DECL,first,p->pos,s);
   return s;
 }
 static Stmt *declaration(Parser *p,bool file){return parse_declaration(p,file,NULL);}
@@ -1167,6 +1170,7 @@ static void check_for_init_declarations(Parser *p,SrcLoc at) {
 }
 
 static Stmt *block(Parser *p,bool new_scope) {
+  size_t first=p->pos;
   SrcLoc loc=p_expect(p,"{").loc;
   if (new_scope) p_enter(p);
   Stmt *b=statement(S_BLOCK,loc); b->lexical_scope=true; Stmt **tail=&b->body;
@@ -1176,6 +1180,8 @@ static Stmt *block(Parser *p,bool new_scope) {
     Stmt *s=p_stmt(p); *tail=s; tail=&s->next;
   }
   if (new_scope) p_leave(p);
+  if(p->options&&p->options->parse_observe)
+    p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_BLOCK,first,p->pos,b);
   return b;
 }
 Stmt *p_stmt_expr_block(Parser *p){
@@ -1246,10 +1252,17 @@ static bool control_blocks(Parser *p) {
   return !p->options || p->options->standard_year>=1999;
 }
 static Stmt *control_body(Parser *p) {
-  if(!control_blocks(p)||fe_eq(p_peek(p),"{"))return p_stmt(p);
-  Stmt *b=statement(S_BLOCK,p_peek(p).loc);
-  b->lexical_scope=true;
-  p_enter(p);b->body=p_stmt(p);p_leave(p);
+  size_t first=p->pos;
+  bool braced=fe_eq(p_peek(p),"{");
+  Stmt *b;
+  if(!control_blocks(p)||braced)b=p_stmt(p);
+  else {
+    b=statement(S_BLOCK,p_peek(p).loc);
+    b->lexical_scope=true;
+    p_enter(p);b->body=p_stmt(p);p_leave(p);
+  }
+  if(!braced&&p->options&&p->options->parse_observe)
+    p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_CONTROL_BODY,first,p->pos,b);
   return b;
 }
 /* Only the immediately labeled control statement's body is in scope.
@@ -1558,9 +1571,16 @@ static void check_fallthrough(Stmt *s,int after){
     }
   }
 }
-Stmt *p_stmt(Parser *p){return parse_stmt(p,NULL,false);}
+Stmt *p_stmt(Parser *p){
+  size_t first=p->pos;
+  Stmt *s=parse_stmt(p,NULL,false);
+  if(p->options&&p->options->parse_observe)
+    p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_STMT,first,p->pos,s);
+  return s;
+}
 static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
   Tok t=p_peek(p); Context *c=p->scope->ctx;
+  size_t first=p->pos;
   /* Rewind only for declarations so the type parser can apply attributes
    * such as gnu::aligned instead of discarding them as statement hints. */
   size_t attrs=p->pos;
@@ -1615,7 +1635,10 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
   }
   if (p_accept(p,"do")) {
     bool scoped=control_blocks(p); if(scoped)p_enter(p);
-    s->kind=S_DO; s->body=named_body(p,s,direct); p_expect(p,"while");
+    s->kind=S_DO; s->body=named_body(p,s,direct);
+    size_t tail=p->pos; p_expect(p,"while");
+    if(p->options&&p->options->parse_observe)
+      p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_DO_TAIL,tail,p->pos,s);
     s->expr=condition(paren_expr(p)); p_expect(p,";");
     if(scoped)p_leave(p);
     return s;
@@ -1703,12 +1726,18 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
         }
       }
     }
-    p_expect(p,":"); s->body=after_label(p,NULL,t.loc); return s;
+    p_expect(p,":");
+    if(p->options&&p->options->parse_observe)
+      p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_CASE,first,p->pos,s);
+    s->body=after_label(p,NULL,t.loc); return s;
   }
   if (p_accept(p,"default")) {
     if (!c->sw || c->sw->has_default) fe_error(t.loc,"unexpected default label");
     if (!can_jump(c->sw->origin,p->scope->vm)) fe_error(t.loc,"default enters variably modified scope or cleanup declaration");
-    c->sw->has_default=true; s->kind=S_DEFAULT; p_expect(p,":"); s->body=after_label(p,NULL,t.loc); return s;
+    c->sw->has_default=true; s->kind=S_DEFAULT; p_expect(p,":");
+    if(p->options&&p->options->parse_observe)
+      p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_CASE,first,p->pos,s);
+    s->body=after_label(p,NULL,t.loc); return s;
   }
   if (p_accept(p,"goto")) {
     if (p_accept(p,"*")) {
@@ -1754,7 +1783,10 @@ static Stmt *parse_stmt(Parser *p,Label *direct,bool follows_label) {
     p_next(p); p_next(p); Label *l=label(p,t);
     if (l->defined) fe_error(t.loc,"duplicate label '%s'",t.text);
     l->defined=true;l->target=p->scope->vm;l->expr=c->stmt_expr;l->definition=s;
-    fe_attr_merge(&l->attrs,label_attrs); s->kind=S_LABEL; s->label=l->key; s->body=after_label(p,l,t.loc); return s;
+    fe_attr_merge(&l->attrs,label_attrs); s->kind=S_LABEL; s->label=l->key;
+    if(p->options&&p->options->parse_observe)
+      p->options->parse_observe(p->options->parse_observe_ctx,FE_PARSE_LABEL,first,p->pos,s);
+    s->body=after_label(p,l,t.loc); return s;
   }
   if (is_assert(p) || p_is_type(p)) {
     if(follows_label)labeled_declaration_diagnostic(p);

@@ -1874,7 +1874,7 @@ if(AIR_BUILD_TESTS)
   # write is inside assert() otherwise exits successfully with an empty
   # artifact. Product targets keep the build type's flags.
   set(AIR_PRODUCT_TARGETS air air_headers air_optimizer_rule_adapter
-    aircc_posit aircc_host_allocator airc aircc airc23-fe airc23_wasi_core)
+    aircc_posit aircc_host_allocator airc aircc airc23-fe airc23_wasi_core airc23_native_core airc23_fe_embedded airfmt)
   get_property(air_directory_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
   foreach(air_target IN LISTS air_directory_targets)
     if(air_target IN_LIST AIR_PRODUCT_TARGETS)
