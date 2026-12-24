@@ -716,7 +716,12 @@ static int risc_promote_vars(RiscLayout *l) {
             unsigned k = kr - 1u;
             const AirBlock *b = &f->block[k];
             uint64_t out_tmp[4] = {0, 0, 0, 0};
-            if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
+            if (b->exit == AIR_NEXT) {
+              if (k + 1u < f->nb) {
+                const uint64_t *si = live_in + (size_t)(k + 1u) * nw;
+                for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
+              }
+            } else if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
               if (b->target < f->nb) {
                 const uint64_t *si = live_in + (size_t)b->target * nw;
                 for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
