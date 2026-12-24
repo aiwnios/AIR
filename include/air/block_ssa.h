@@ -31,13 +31,71 @@ typedef struct {
   unsigned slots, phis, folds, dead;
 } AirSsaStats;
 
-static int air_ssa_edges(const AirFunction *f, AirSsaEdges *g) {
+/* A finite, conservative union of indirect destinations for virtual-slot
+ * SSA only. Native C attests that all well-defined goto *p destinations
+ * are block-leading, zero-byte ELF marks or LADDRs in this function.
+ * Without that attestation, prove each JMPI operand from local LADDR,
+ * same-width COPY and SELECT. Never infer closure from a mere list of
+ * address-taken blocks, and keep opaque asm/unknown jumps on the old path.
+ * The result is a compact target list; ordinary CFG clients remain opaque. */
+static int air_ssa_indirect_targets(const AirFunction *f, unsigned **out,
+                                    unsigned *nt) {
+  *out=NULL; *nt=0;
+  int indirect=0;
+  for(unsigned k=0;k<f->nb;k++) indirect|=f->block[k].exit==AIR_JMPI;
+  if(!indirect) return !f->nasms;
+  if(f->has_setjmp||f->x64_gnu_setjmp||f->npins||f->bc_fail_fn||
+     !f->nb||f->nb>65536u||f->nv>65536u||!air_valid(f)) return 0;
+  int certified=f->nasms!=0;
+  if(certified&&(!f->is_aot||!f->asms||f->nasms>f->nb))return 0;
+  unsigned *dest=calloc(f->nb,sizeof *dest);
+  uint8_t *seen=certified?calloc(f->nasms,1):NULL;
+  uint8_t *known=certified?NULL:calloc(f->nv?f->nv:1,1);
+  if(!dest||(certified?!seen:!known))goto fail;
+  unsigned labels=0,n=0;
+  for(unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    for(unsigned i=b->start;i<b->end;i++) {
+      const AirValue *v=&f->v[i];
+      if(v->op==AIR_LADDR) {
+        if((unsigned)v->aux>=f->nb)goto fail;
+        dest[(unsigned)v->aux]=1;
+        if(known&&v->type==AIR_U64)known[i]=1;
+      } else if(v->op==AIR_RAW_ASM) {
+        if(!certified||i!=b->start||(unsigned)v->aux>=f->nasms||seen[v->aux])goto fail;
+        const AirRawAsm *m=&f->asms[v->aux];
+        if((v->imm!=AIR_X64_CLOSED_LABEL_MARK&&v->imm!=AIR_X64_CLOSED_GRAPH_LABEL_MARK)||
+           !air_x64_elf_label(m)||m->reloc_start!=(unsigned)v->aux||m->contract||
+           m->memory||m->flags_read||m->flags_written||m->gpr_inputs||m->gpr_outputs||
+           m->gpr_clobbers||m->fpr_clobbers||m->gpr_pinned||m->fpr_pinned)goto fail;
+        seen[v->aux]=1;labels++;dest[k]=1;
+      } else if(known&&v->type==AIR_U64) {
+        if(v->op==AIR_COPY&&v->a>=b->start&&v->a<i&&known[v->a])known[i]=1;
+        else if(v->op==AIR_SELECT&&v->b>=b->start&&v->b<i&&
+                v->c>=b->start&&v->c<i&&known[v->b]&&known[v->c])known[i]=1;
+      }
+    }
+    if(b->exit==AIR_JMPI&&known&&
+       (b->result<b->start||b->result>=b->end||!known[b->result]))goto fail;
+  }
+  if(certified&&labels!=f->nasms)goto fail;
+  for(unsigned k=0;k<f->nb;k++)if(dest[k])dest[n++]=k;
+  if(!n)goto fail;
+  free(seen);free(known);*out=dest;*nt=n;return 1;
+fail:
+  free(dest);free(seen);free(known);return 0;
+}
+
+static int air_ssa_edges_targets(const AirFunction *f, AirSsaEdges *g,
+                                 const unsigned *targets,unsigned nt) {
   memset(g, 0, sizeof *g);
   g->reachable = 1;
-  uint64_t work = 1;
+  uint64_t work = 1, indirect=0;
+  for(unsigned j=0;j<nt;j++)indirect|=air_cfg_bit(targets[j]);
   while (work) {
     unsigned k = air_cfg_take(&work);
-    if (!air_cfg_successors(f, k, &g->succ[k])) return 0;
+    if(f->block[k].exit==AIR_JMPI&&nt)g->succ[k]=indirect;
+    else if (!air_cfg_successors(f, k, &g->succ[k])) return 0;
     uint64_t to = g->succ[k];
     while (to) {
       unsigned j = air_cfg_take(&to);
@@ -47,6 +105,9 @@ static int air_ssa_edges(const AirFunction *f, AirSsaEdges *g) {
     g->reachable |= g->succ[k];
   }
   return 1;
+}
+static int air_ssa_edges(const AirFunction *f, AirSsaEdges *g) {
+  return air_ssa_edges_targets(f,g,NULL,0);
 }
 
 /* access: 0 unrelated, 1 read, 2 definition. The source of a definition
@@ -277,9 +338,12 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
                                                                    AirAllocation *a,
                                                                    int frame_slots) {
   AirSsaStats stats = {0};
-  if (f->nb < 2 || f->npins || f->nasms || (!frame_slots && !f->nvars)) return stats;
+  if (f->nb < 2 || f->npins || (!frame_slots && !f->nvars)) return stats;
   if (f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_SSA_LIMIT || f->nvars > AIR_SSA_LIMIT)
     return air_global_ssa_wide(f,a);
+  unsigned *targets=NULL,nt=0;
+  if(!air_ssa_indirect_targets(f,&targets,&nt))return stats;
+  if(nt)frame_slots=0; /* virtual slots only; no new frame alias proof */
   unsigned left = AIR_SSA_SLOT_BUDGET;
   unsigned char reads[AIR_SSA_LIMIT] = {0}, writes[AIR_SSA_LIMIT] = {0};
   /* Intrusive lists in compact scratch, indexed by virtual slot. An earlier
@@ -288,8 +352,8 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
   uint16_t heads[AIR_SSA_LIMIT] = {0}, links[AIR_SSA_LIMIT];
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *v = &f->v[i];
-    if (v->op == AIR_LADDR || v->op == AIR_WASM_TRY ||
-        v->op == AIR_WASM_LONGJMP || v->op == AIR_WASM_AOT_YIELD) return stats;
+    if ((!nt&&v->op == AIR_LADDR) || v->op == AIR_WASM_TRY ||
+        v->op == AIR_WASM_LONGJMP || v->op == AIR_WASM_AOT_YIELD) { free(targets); return stats; }
     if (!a->last[i]) continue;
     if (v->op == AIR_VGET) reads[v->imm] = 1;
     else if (v->op == AIR_VSET) writes[v->imm] = 1;
@@ -298,7 +362,9 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
     heads[v->imm] = (uint16_t)(i + 1);
   }
   AirSsaEdges g;
-  if (!air_ssa_edges(f, &g)) return stats;
+  int graph=air_ssa_edges_targets(f,&g,targets,nt);
+  free(targets);
+  if(!graph)return stats;
   uint8_t access[AIR_SSA_LIMIT] = {0};
   for (unsigned slot = 0; slot < f->nvars && left; slot++) {
     if (!reads[slot] || !writes[slot]) continue;

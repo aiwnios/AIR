@@ -1,6 +1,6 @@
 /* Sparse, heap-sized virtual-slot analysis for functions outside the small
  * bitset path. The graph and instruction-to-block index are shared by slots.
- * No frame alias assumptions and no computed/opaque control flow. */
+ * No frame alias assumptions; indirect control requires a finite target proof. */
 #include <limits.h>
 #define AIR_SSA_WIDE_LIMIT 65536u
 #define AIR_SSA_WIDE_EDGE_LIMIT (1u<<20)
@@ -19,7 +19,8 @@ static void air_ssa_wide_free(AirSsaWide *w) {
   free(w->queued); free(w->reachable); free(w->read); free(w->write); free(w->live);
   free(w->exposed); free(w->in); free(w->out);
 }
-static int air_ssa_wide_graph(const AirFunction *f, AirSsaWide *w) {
+static int air_ssa_wide_graph(const AirFunction *f, AirSsaWide *w,
+                              const unsigned *targets,unsigned nt) {
   unsigned n = f->nb, edges = 0;
   for (unsigned k=0;k<n;k++) {
     const AirBlock *b=&f->block[k];
@@ -28,6 +29,7 @@ static int air_ssa_wide_graph(const AirFunction *f, AirSsaWide *w) {
     case AIR_RET: case AIR_TRAP: break;
     case AIR_JNZ: add=2; break;
     case AIR_NEXT: case AIR_JMP: add=1; break;
+    case AIR_JMPI: if(!nt)return 0; add=nt; break;
     case AIR_SWITCH:
       if (b->target>=f->nswitches) return 0;
       if (f->switches[b->target].count>=AIR_SSA_WIDE_EDGE_LIMIT) return 0;
@@ -48,6 +50,7 @@ static int air_ssa_wide_graph(const AirFunction *f, AirSsaWide *w) {
     case AIR_JNZ: w->to[j++]=k+1; w->to[j++]=b->target; break;
     case AIR_NEXT: w->to[j++]=k+1; break;
     case AIR_JMP: w->to[j++]=b->target; break;
+    case AIR_JMPI: memcpy(w->to+j,targets,(size_t)nt*sizeof *targets); j+=nt; break;
     case AIR_SWITCH: {
       const AirSwitch *s=&f->switches[b->target];
       if (s->start>f->nswitch_cases || s->count>f->nswitch_cases-s->start) return 0;
@@ -156,6 +159,8 @@ static AirSsaStats air_global_ssa_wide(AirFunction *f,AirAllocation *a) {
   AirSsaStats stats={0}; AirSsaWide w={0};
   unsigned n=f->nb,m=f->nv,s=f->nvars,budget=AIR_SSA_WIDE_WORK;
   if(n>AIR_SSA_WIDE_LIMIT || m>AIR_SSA_WIDE_LIMIT || s>AIR_SSA_WIDE_LIMIT || !s) return stats;
+  unsigned *targets=NULL,nt=0;
+  if(!air_ssa_indirect_targets(f,&targets,&nt))return stats;
 #define ALLOC(member,count) do {w.member=calloc((count)?(count):1,sizeof *w.member);if(!w.member)goto done;}while(0)
   ALLOC(off,n+1); ALLOC(roff,n+1); ALLOC(block,m); ALLOC(head,s); ALLOC(link,m);
   ALLOC(order,m); ALLOC(queue,n); ALLOC(tail,n); ALLOC(queued,n); ALLOC(reachable,n);
@@ -163,13 +168,13 @@ static AirSsaStats air_global_ssa_wide(AirFunction *f,AirAllocation *a) {
 #undef ALLOC
   for(unsigned i=m;i--;) {
     const AirValue *v=&f->v[i];
-    if(v->op==AIR_LADDR || v->op==AIR_WASM_TRY || v->op==AIR_WASM_LONGJMP || v->op==AIR_WASM_AOT_YIELD) goto done;
+    if((!nt&&v->op==AIR_LADDR) || v->op==AIR_WASM_TRY || v->op==AIR_WASM_LONGJMP || v->op==AIR_WASM_AOT_YIELD) goto done;
     if(!a->last[i] || (v->op!=AIR_VGET && v->op!=AIR_VSET)) continue;
     if(v->imm>=s) goto done;
     if(v->op==AIR_VGET) w.read[v->imm]=1; else w.write[v->imm]=1;
     w.link[i]=w.head[v->imm]; w.head[v->imm]=i+1;
   }
-  if(!air_ssa_wide_graph(f,&w)) goto done;
+  if(!air_ssa_wide_graph(f,&w,targets,nt)) goto done;
   for(unsigned slot=0;slot<s;slot++) if(w.read[slot]&&w.write[slot])
     if(!air_ssa_wide_slot(f,a,&w,slot,&budget,&stats)) break;
   /* Reuse the now-dead index arrays to compact virtual variables. */
@@ -182,5 +187,5 @@ static AirSsaStats air_global_ssa_wide(AirFunction *f,AirAllocation *a) {
     f->nvars=count;
   }
 done:
-  air_ssa_wide_free(&w); return stats;
+  free(targets); air_ssa_wide_free(&w); return stats;
 }

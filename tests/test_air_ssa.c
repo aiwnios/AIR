@@ -329,6 +329,65 @@ static void check_wide(int disagree) {
   free(v);free(b);free(vars);free(last);free(spill);
 }
 
+/* A closed finite SELECT of two labels needs both incoming edges; unknown
+ * pointers must not admit SSA merely because LADDR values happen to exist. */
+static void check_indirect_ssa(int opaque,int wide) {
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=21},
+    {.op=AIR_VSET,.type=AIR_U64,.a=1},
+    {.op=AIR_LADDR,.type=AIR_U64,.aux=1},
+    {.op=AIR_LADDR,.type=AIR_U64,.aux=2},
+    {.op=AIR_SELECT,.type=AIR_U64,.a=0,.b=3,.c=4},
+    {.op=AIR_VGET,.type=AIR_U64},
+    {.op=AIR_VGET,.type=AIR_U64},
+  };
+  AirBlock b[]={
+    {.end=6,.exit=AIR_JMPI,.result=5},
+    {.start=6,.end=7,.exit=AIR_RET,.result=6},
+    {.start=7,.end=8,.exit=AIR_RET,.result=7},
+  };
+  if(opaque)b[0].result=0;
+  AirVar slots[1]={{.type=AIR_U64}};
+  AirFunction f={.v=v,.nv=8,.block=b,.nb=3,.vars=slots,.nvars=1,.argc=1};
+  unsigned last[8]={0};int spill[8]={0};AirAllocation a={.last=last,.spill=spill,.cap=8};
+  assert(air_valid(&f));for(unsigned k=0;k<f.nb;k++)air_liveness_block(&f,&a,&b[k]);
+  AirSsaStats r=wide?air_global_ssa_wide(&f,&a):air_global_ssa(&f,&a);
+  assert(air_valid(&f));
+  if(opaque)assert(!r.folds&&!r.dead&&f.nvars==1&&v[6].op==AIR_VGET&&v[7].op==AIR_VGET);
+  else assert(r.folds==2&&r.dead==1&&!f.nvars&&v[6].op==AIR_IMM&&v[6].imm==21&&v[7].op==AIR_IMM&&v[7].imm==21);
+}
+
+/* A producer-attested ELF table may name block-leading marks through an
+ * opaque runtime pointer. A lookalike without a closed mark is not proof. */
+static void check_marked_indirect_ssa(int bad,int wide) {
+  AirRawAsm asms[2]={{.x64_fragment=AIR_X64_FRAGMENT_ELF_LABEL,.nrelocs=1},
+                     {.x64_fragment=AIR_X64_FRAGMENT_ELF_LABEL,.nrelocs=1,.reloc_start=1}};
+  AirValue v[]={
+    {.op=AIR_ARG,.type=AIR_U64},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=42},
+    {.op=AIR_VSET,.type=AIR_U64,.a=1},
+    {.op=AIR_RAW_ASM,.type=AIR_U64,.imm=AIR_X64_CLOSED_LABEL_MARK},
+    {.op=AIR_VGET,.type=AIR_U64},
+    {.op=AIR_RAW_ASM,.type=AIR_U64,.imm=AIR_X64_CLOSED_LABEL_MARK,.aux=1},
+    {.op=AIR_VGET,.type=AIR_U64},
+  };
+  AirBlock b[]={
+    {.end=3,.exit=AIR_JMPI,.result=0},
+    {.start=3,.end=5,.exit=AIR_RET,.result=4},
+    {.start=5,.end=7,.exit=AIR_RET,.result=6},
+  };
+  if(bad)v[5].imm=AIR_X64_GRAPH_LABEL_MARK;
+  AirVar slots[1]={{.type=AIR_U64}};
+  AirFunction f={.v=v,.nv=7,.block=b,.nb=3,.vars=slots,.nvars=1,.argc=1,.asms=asms,.nasms=2,.is_aot=1};
+  unsigned last[7]={0};int spill[7]={0};AirAllocation a={.last=last,.spill=spill,.cap=7};
+  assert(air_valid(&f));for(unsigned k=0;k<f.nb;k++)air_liveness_block(&f,&a,&b[k]);
+  AirSsaStats r=wide?air_global_ssa_wide(&f,&a):air_global_ssa(&f,&a);
+  assert(air_valid(&f));
+  if(bad)assert(!r.folds&&!r.dead&&f.nvars==1&&v[4].op==AIR_VGET&&v[6].op==AIR_VGET);
+  else assert(r.folds==2&&r.dead==1&&!f.nvars&&v[4].op==AIR_IMM&&v[4].imm==42&&v[6].op==AIR_IMM&&v[6].imm==42);
+}
+
 int main(void) {
   for (int i = 0; i < 3; i++) check_diamond(i);
   check_diamond_slot(0);
@@ -343,5 +402,8 @@ int main(void) {
   for(int i=0;i<7;i++) check_frame_dse(i);
   check_random_cfgs(0); check_random_cfgs(1);
   check_wide(0); check_wide(1);
+  for(int wide=0;wide<2;wide++)for(int bad=0;bad<2;bad++){
+    check_indirect_ssa(bad,wide);check_marked_indirect_ssa(bad,wide);
+  }
   return 0;
 }

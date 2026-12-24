@@ -29,6 +29,8 @@ static void plan_scoped_mem2reg(Fn *s) {
   unsigned count=0,nedges=0,nindirect=0;
   bool dispatch=false;
   unsigned indirect_src[MAX_BLOCKS];
+  uint8_t indirect_dst[MAX_BLOCKS]={0};
+  unsigned ntargets=0;
   Bits candidates={0},reads={0},inner={0};
   Bits *birth=NULL;bool labelled=false;
   if(!blocks||!edges||!by_id||!queue||!slots)goto done;
@@ -96,6 +98,14 @@ static void plan_scoped_mem2reg(Fn *s) {
     }
     for(size_t j=0;j<cb->len;++j){
       const CirInst *i=&cb->inst[j];
+      if(s->indirect_ssa&&(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR)){
+        /* Native C's block-leading label marks and explicit label addresses
+           exhaust well-defined same-function computed-goto destinations. */
+        if(i->op==CIR_LABEL_MARK&&j)goto done;
+        if(i->op==CIR_LABEL_ADDR&&(!i->yes||i->yes>c->len))goto done;
+        unsigned target=i->op==CIR_LABEL_MARK?b:i->yes-1;
+        if(!indirect_dst[target]){indirect_dst[target]=1;++ntargets;}
+      }
       if(birth){
         if(i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR)labelled=true;
         if(i->op==CIR_LOCAL&&by_id[i->id]>entry_count)
@@ -127,13 +137,23 @@ static void plan_scoped_mem2reg(Fn *s) {
       else { reads[word]|=bit; blocks[b].needs[word]|=bit&~blocks[b].defs[word]; }
     }
   }
+  bool precise=s->indirect_ssa&&nindirect&&ntargets;
   unsigned nqueue=1;blocks[0].reached=true;
-  for(unsigned q=0;q<nqueue;++q)
-    for(unsigned e=blocks[queue[q]].succ;e;e=edges[e].next_out){
+  bool indirect_reached=false;
+  for(unsigned q=0;q<nqueue;++q){
+    unsigned b=queue[q];
+    for(unsigned e=blocks[b].succ;e;e=edges[e].next_out){
       unsigned t=edges[e].to;
       if(!blocks[t].reached){ blocks[t].reached=true;queue[nqueue++]=t; }
     }
-  if(nindirect){
+    if(precise&&!indirect_reached&&c->blocks[b].inst[c->blocks[b].len-1].op==CIR_INDIRECT_JUMP){
+      indirect_reached=true;
+      for(unsigned t=0;t<c->len;t++)if(indirect_dst[t]&&!blocks[t].reached){
+        blocks[t].reached=true;queue[nqueue++]=t;
+      }
+    }
+  }
+  if(nindirect&&!precise){
     /* Unknown targets: every block is reachable, in index order. */
     nqueue=0;
     for(unsigned b=0;b<c->len;++b){ blocks[b].reached=true;queue[nqueue++]=b; }
@@ -149,7 +169,8 @@ static void plan_scoped_mem2reg(Fn *s) {
     Bits indirect={0};
     for(unsigned w=0;w<words;++w){
       indirect[w]=UINT64_MAX;
-      for(unsigned j=0;j<nindirect;++j)indirect[w]&=blocks[indirect_src[j]].out[w];
+      for(unsigned j=0;j<nindirect;++j)
+        if(!precise||blocks[indirect_src[j]].reached)indirect[w]&=blocks[indirect_src[j]].out[w];
     }
     for(unsigned q=1;q<nqueue;++q){
       BlockInfo *g=&blocks[queue[q]];
@@ -157,7 +178,7 @@ static void plan_scoped_mem2reg(Fn *s) {
         uint64_t in=UINT64_MAX;
         for(unsigned e=g->pred;e;e=edges[e].next_in)
           if(blocks[edges[e].from].reached)in&=blocks[edges[e].from].out[w];
-        if(nindirect)in&=indirect[w];
+        if(nindirect&&(!precise||(indirect_reached&&indirect_dst[queue[q]])))in&=indirect[w];
         /* Entry homes use normal must-definition. For an inner home
            only its full initializer in the declaring block starts the
            lifetime. A different store cannot justify a bypassed entry. */
@@ -168,11 +189,18 @@ static void plan_scoped_mem2reg(Fn *s) {
     }
   }
   if(changed)goto done;
+  Bits indirect_in={0};
+  if(precise&&indirect_reached)for(unsigned w=0;w<words;w++){
+    indirect_in[w]=UINT64_MAX;
+    for(unsigned j=0;j<nindirect;j++)if(blocks[indirect_src[j]].reached)
+      indirect_in[w]&=blocks[indirect_src[j]].out[w];
+  }
   for(unsigned b=0;b<c->len;++b)
     for(unsigned w=0;w<words;++w){
       uint64_t in=b&&blocks[b].reached?UINT64_MAX:0;
       if(in)for(unsigned e=blocks[b].pred;e;e=edges[e].next_in)
         if(blocks[edges[e].from].reached)in&=blocks[edges[e].from].out[w];
+      if(precise&&indirect_reached&&b&&indirect_dst[b])in&=indirect_in[w];
       uint64_t needs=blocks[b].needs[w];
       if(birth)needs|=inner[w]&blocks[b].defs[w]&~birth[b][w];
       candidates[w]&=~((needs&~in)|(!blocks[b].reached?blocks[b].defs[w]:0));
@@ -189,6 +217,7 @@ static void plan_scoped_mem2reg(Fn *s) {
   /* Keep the same least liveness solution over reachable blocks, but enqueue
    * only predecessors of changed blocks. Retain the original upper bound on
    * block visits; failing to converge disables promotion for this function. */
+  Bits jump_live={0};
   {
     unsigned *wq=malloc(nqueue*sizeof *wq);
     bool *queued=calloc(c->len,sizeof *queued);
@@ -203,14 +232,27 @@ static void plan_scoped_mem2reg(Fn *s) {
       for(unsigned w=0;w<words;++w){
         uint64_t out=0;
         for(unsigned e=g->succ;e;e=edges[e].next_out)out|=blocks[edges[e].to].live[w];
+        if(precise&&c->blocks[b].inst[c->blocks[b].len-1].op==CIR_INDIRECT_JUMP)out|=jump_live[w];
         uint64_t live=(g->needs[w]|(out&~g->defs[w]))&candidates[w];
         gch|=live!=g->live[w];g->live[w]=live;
       }
-      if(gch)
+      if(gch){
         for(unsigned e=g->pred;e;e=edges[e].next_in){
           unsigned p=edges[e].from;
           if(blocks[p].reached&&!queued[p])queued[p]=true,wq[nw++]=p;
         }
+        if(precise&&indirect_dst[b]){
+          bool changed_jump=false;
+          for(unsigned w=0;w<words;w++){
+            uint64_t next=jump_live[w]|g->live[w];
+            changed_jump|=next!=jump_live[w];jump_live[w]=next;
+          }
+          if(changed_jump)for(unsigned j=0;j<nindirect;j++){
+            unsigned p=indirect_src[j];
+            if(blocks[p].reached&&!queued[p])queued[p]=true,wq[nw++]=p;
+          }
+        }
+      }
     }
     free(queued);free(wq);
     if(nw)goto done;
@@ -226,6 +268,8 @@ static void plan_scoped_mem2reg(Fn *s) {
     unsigned b=queue[q]; const CirBlock *cb=&c->blocks[b]; Bits live={0};
     for(unsigned e=blocks[b].succ;e;e=edges[e].next_out)
       for(unsigned w=0;w<words;++w)live[w]|=blocks[edges[e].to].live[w];
+    if(precise&&cb->inst[cb->len-1].op==CIR_INDIRECT_JUMP)
+      for(unsigned w=0;w<words;w++)live[w]|=jump_live[w];
     for(size_t j=cb->len;j--;){
       const CirInst *i=&cb->inst[j];
       /* Large aggregate copies lower to memmove, an ordinary ABI call. */

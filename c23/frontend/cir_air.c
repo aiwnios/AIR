@@ -116,7 +116,7 @@ typedef struct {
   const struct AsmPlacement *placement;
   PlacementMark *placement_marks,**asm_proof;
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
-  bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg;
+  bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg,indirect_ssa;
   unsigned promoted_locals,block_homes,block_reads,block_writes;
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_promoted;
@@ -2147,7 +2147,7 @@ static bool c23_passes_safe(const CirFn *f,const CirOptions *o,bool scoped,
     case CIR_LABEL_MARK:case CIR_LABEL_ADDR:case CIR_INDIRECT_JUMP:
       /* The scoped planner models computed-goto targets as an intersection
          over every indirect source; other passes still decline. */
-      if(!scoped)return false;
+      if(!scoped&&!(virtual_only&&o->indirect_ssa))return false;
       break;
     default:break;
     }
@@ -2858,6 +2858,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         !options->debug_input&&!options->async_unwind&&!s.src->noipa&&!(options->loop_vectorize&&options->use_avx);
       s.inner_mem2reg=options->inner_mem2reg&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.indirect_mem2reg=options->indirect_mem2reg;
+      s.indirect_ssa=options->indirect_ssa&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&
+        !options->debug_input&&!options->async_unwind&&!s.src->noipa;
       s.rematerialize_frame=s.forward_local_stores&&!options->debug_input&&
         !options->async_unwind&&!s.src->variadic&&!s.src->has_alloca&&!s.src->noipa;
       s.prefer_c_fallthrough=options->prefer_c_fallthrough&&s.code_model!=CIR_ABSOLUTE_KERNEL;
@@ -2985,14 +2987,19 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
        (s.verbose_asm||options->opt_stats))s.f.x64_opt_stats=&shared_stats;
     if(s.target==CIR_TARGET_X86_64&&options&&options->global_regalloc)
       s.f.x64_opt_flags|=AIR_X64_OPT_GLOBAL_REGALLOC;
+    int indirect_ssa=0;
+    if(s.indirect_ssa&&s.f.is_aot&&options&&options->shared_ssa&&
+       c23_passes_safe(s.src,options,false,true))
+      for(unsigned k=0;k<s.f.nb;k++)if(s.f.block[k].exit==AIR_JMPI){indirect_ssa=1;break;}
     if(s.target==CIR_TARGET_X86_64&&options&&(options->shared_ssa||options->shared_licm)&&s.f.nvars&&
-       c23_passes_safe(s.src,options,false,true)){
+       c23_passes_safe(s.src,options,false,true)&&
+       (!s.f.nasms||indirect_ssa)){
       /* -O1 limits the shared dataflow solve to small generated leaves.
          A call or an over-budget function still gets normal local optimization. */
       if(options->shared_ssa&&(!options->leaf_ssa||
          (!s.f.ncalls&&s.f.nb<=12&&s.f.nv<=192&&s.f.nvars<=24)))
         s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_SSA;
-      if(options->shared_licm&&!s.f.nswitches) {
+      if(options->shared_licm&&!s.f.nswitches&&!indirect_ssa) {
         if(s.promoted_locals&&s.f.ncalls&&!s.scoped_mem2reg)
           s.f.x64_opt_flags|=AIR_X64_OPT_PRIVATE_SCALE_LICM;
         else if(!s.f.ncalls)
@@ -3005,13 +3012,13 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
      * only enter a label in this function; the backend also includes LADDR.
      * Raw assembly is not covered by this promise and is rejected there. */
     if(s.target==CIR_TARGET_X86_64&&options&&!s.src->ms_abi&&
-       (options->var_home_reuse||options->graph_labels)){
+       (options->var_home_reuse||options->graph_labels||indirect_ssa)){
       if(options->var_home_reuse)s.f.x64_opt_flags|=AIR_X64_OPT_VAR_HOME_REUSE;
       /* Keep the native label-shaped graph experiment independent of named
        * homes. Reuse this zero-byte marker's otherwise unused immediate;
        * no AirFunction layout, flag budget or wire version changes. */
       uint64_t mark=options->graph_labels?
-        (options->var_home_reuse?AIR_X64_CLOSED_GRAPH_LABEL_MARK:AIR_X64_GRAPH_LABEL_MARK):
+        ((options->var_home_reuse||indirect_ssa)?AIR_X64_CLOSED_GRAPH_LABEL_MARK:AIR_X64_GRAPH_LABEL_MARK):
         AIR_X64_CLOSED_LABEL_MARK;
       for(unsigned vi=0;vi<s.f.nv;vi++){
         AirValue *v=&s.f.v[vi];

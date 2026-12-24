@@ -85,7 +85,7 @@ typedef struct {
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg, global_regalloc;
     bool air_cmov, air_local_slots, air_shared_epilogue, air_strict_aliasing, opt_stats;
     int air_cfg_cleanup;
-    int indirect_mem2reg;
+    int indirect_mem2reg, indirect_ssa;
     int air_multi_address;
     int air_remat, air_cfg_thread, air_icache_layout, air_fn_layout;
 } Options;
@@ -462,6 +462,8 @@ static void parse(Options *o, const Args *a) {
         else if (eq(s,"--air-strict-aliasing")) o->air_strict_aliasing=true;
         else if (eq(s,"--air-indirect-mem2reg") || eq(s,"--no-air-indirect-mem2reg"))
             o->indirect_mem2reg=eq(s,"--air-indirect-mem2reg")?1:-1;
+        else if(eq(s,"--air-indirect-ssa")||eq(s,"--no-air-indirect-ssa"))
+            o->indirect_ssa=eq(s,"--air-indirect-ssa")?1:-1;
         else if (eq(s,"--air-opt-stats")) o->opt_stats=true;
         else if (eq(s,"--air-c-mem2reg") || eq(s,"--no-air-c-mem2reg"))
             o->scalar_mem2reg=eq(s,"--air-c-mem2reg");
@@ -785,6 +787,8 @@ static void parse(Options *o, const Args *a) {
     if(o->air_strict_aliasing) push(&o->frontend,"--air-strict-aliasing");
     if(o->indirect_mem2reg)
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
+    if(o->indirect_ssa)
+        push(&o->frontend,o->indirect_ssa>0?"--air-indirect-ssa":"--no-air-indirect-ssa");
     if(o->opt_stats) push(&o->frontend,"--air-opt-stats");
     if(o->global_regalloc)
         push(&o->frontend,o->global_regalloc>0?"--air-global-regalloc":"--no-air-global-regalloc");
