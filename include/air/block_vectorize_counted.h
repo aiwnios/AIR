@@ -210,6 +210,7 @@ typedef struct {
   int mask_any, mask_ne;
   unsigned search_flip;
   unsigned acc_slot;    /* For MASK. */
+  unsigned eq_expr, eq_load, eq_key; /* Exact scalar operands for MASK/SEARCH. */
 } AirVpRecipe;
 
 typedef struct {
@@ -3268,7 +3269,8 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
     if (!air_vp_emit_recipe(p, (AirVpRecipe){
           .kind = AIR_VPR_SEARCH, .lhs = {AIR_VPO_MEM, ai},
           .rhs = {AIR_VPO_BCAST, bi}, .width = width, .lane = -1,
-          .search_flip = flip}))
+          .search_flip = flip, .eq_expr = other == sc->a ? sc->b : sc->a,
+          .eq_load = loads[0], .eq_key = other}))
       return 0;
     return air_vp_check_legality(f, p);
   }
@@ -3409,7 +3411,8 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
                     .rhs = {AIR_VPO_BCAST, bi}, .width = width, .lane = -1,
                     .mask_any = raw->op == AIR_OR,
                     .mask_ne = cond->aux == AIR_CC_NE,
-                    .acc_slot = acc_slot}))
+                    .acc_slot = acc_slot, .eq_expr = other == cond->a ? cond->b : cond->a,
+                    .eq_load = loads[0], .eq_key = other}))
                 return 0;
               return air_vp_check_legality(f, p);
             }
@@ -3759,6 +3762,10 @@ static unsigned air_vp_estimate_values(const AirVpPlan *p, unsigned vec_bytes,
                                        unsigned uf) {
   unsigned vf = vec_bytes / p->max_width;
   unsigned v = 16 + p->naccesses * 6 + p->nrt_checks * 10; /* guard */
+  /* Key clone, load's promotions, and one invariant round-trip check. */
+  if (p->nrecipes == 1 &&
+      (p->recipes[0].kind == AIR_VPR_MASK || p->recipes[0].kind == AIR_VPR_SEARCH))
+    v += 2 + 8 + 16;
   /* init block */
   for (unsigned i = 0; i < p->nbcasts; ++i)
     v += p->bcasts[i].is_shift_count ? 6 : 3 * (vec_bytes / p->bcasts[i].width);
@@ -4209,8 +4216,45 @@ static uint64_t air_vp_identity(int lane, unsigned width) {
   }
 }
 
+/* Lane equality can replace the scalar equality iff converting the scalar
+ * key to a loaded lane and replaying the compared element's promotions gives
+ * the original key back. Check once after the trip/alias guard (the invariant
+ * key may live in a frame slot), never once per vector iteration. A conversion
+ * that discards element bits is not injective: decline that plan entirely. */
+static int air_vp_eq_key_mismatch(AirFunction *w, const AirFunction *f,
+                                  const AirVpPlan *p, const AirVpRecipe *r,
+                                  unsigned *mismatch) {
+  unsigned path[8], n = 0, id = r->eq_expr;
+  while (id != r->eq_load) {
+    if (n == 8 || id >= f->nv) return 0;
+    const AirValue *v = &f->v[id];
+    if (air_int_width(v->type) != 64 ||
+        (v->op != AIR_COPY && v->op != AIR_SEXT && v->op != AIR_ZEXT) ||
+        (v->op != AIR_COPY && (unsigned)v->aux < r->width)) return 0;
+    path[n++] = id;
+    id = v->a;
+  }
+  unsigned key = air_vp_clone(w, f, r->eq_key, p, 0);
+  if (key == UINT_MAX) return 0;
+  unsigned x = air_vec_emit(w, (AirValue){
+      .op = f->v[id].aux & 16 ? AIR_SEXT : AIR_ZEXT, .type = AIR_U64,
+      .a = key, .aux = (int)r->width});
+  while (n) {
+    AirValue v = f->v[path[--n]];
+    v.a = x;
+    x = air_vec_emit(w, v);
+  }
+  *mismatch = air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+      .a = x, .b = key, .aux = AIR_CC_NE});
+  return 1;
+}
+
 static int air_vp_emit_init(AirFunction *w, const AirFunction *f,
-                            const AirVpPlan *p) {
+                            const AirVpPlan *p, unsigned *mismatch) {
+  /* MASK and SEARCH are single-recipe plans. */
+  if (p->nrecipes == 1 &&
+      (p->recipes[0].kind == AIR_VPR_MASK || p->recipes[0].kind == AIR_VPR_SEARCH) &&
+      !air_vp_eq_key_mismatch(w, f, p, &p->recipes[0], mismatch)) return 0;
   /* Initialize broadcasts (including shift counts and unsigned sign-bit biases). */
   for (unsigned i = 0; i < p->nbcasts; ++i) {
     const AirVpBcast *bc = &p->bcasts[i];
@@ -4787,8 +4831,11 @@ static int air_vp_emit_vec_blocks(AirFunction *w, const AirFunction *f,
 
   if (p->needs_scratch) {
     start = w->nv;
-    if (!air_vp_emit_init(w, f, p)) return 0;
-    w->block[w->nb++] = (AirBlock){start, w->nv, 0, vec, AIR_JMP, 0};
+    unsigned mismatch = UINT_MAX;
+    if (!air_vp_emit_init(w, f, p, &mismatch)) return 0;
+    w->block[w->nb++] = mismatch == UINT_MAX
+        ? (AirBlock){start, w->nv, 0, vec, AIR_JMP, 0}
+        : (AirBlock){start, w->nv, mismatch, scalar_header, AIR_JNZ, 0};
   }
 
   start = w->nv;
