@@ -225,6 +225,20 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
     --*budget;
     return true;
   }
+  /* Allow string literals (e.g. assert() messages) in specialized always_inline
+     templates such as LZ4_compress_generic_validated. */
+  if(spec&&e->kind==X_STRING){
+    --*budget;
+    return true;
+  }
+  /* Allow array member decay (e.g. cctx->hashTable) inside native inlines. */
+  if(native&&e->kind==X_FIELD&&e->type&&e->type->kind==TY_ARRAY&&
+     e->a&&e->a->kind==X_DEREF&&!e->a->type->is_volatile&&
+     !e->a->type->is_atomic&&!e->a->type->address_space&&!e->field->bit_width&&
+     !p_is_vm(e->type)){
+    --*budget;
+    return cinline_cfg_expr(e->a->a,fn,budget,native,tiny,spec);
+  }
   bool wide=cinline_cfg_wide(e->type);
   if(!wide&&!cinline_cfg_type(e->type))return false;
   if(wide&&e->kind!=X_VAR&&e->kind!=X_INT&&e->kind!=X_CAST&&
@@ -256,7 +270,10 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
     while(target->kind==X_CAST||target->kind==X_ADDR)target=target->a;
     if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION||target->var->lexical_owner||
        (target->var->attrs&&target->var->attrs->returns_twice))return false;
-    if(!spec&&(!target->var->internal||!target->var->body))return false;
+    if(!spec&&(!target->var->internal||!target->var->body)){
+      const char *nm=linkname(target->var);
+      if(strcmp(nm,"memcpy")&&strcmp(nm,"memset")&&strcmp(nm,"memmove"))return false;
+    }
     if(spec&&!target->var->internal){
       const char *nm=linkname(target->var);
       if(!strcmp(nm,"setjmp")||!strcmp(nm,"_setjmp")||!strcmp(nm,"sigsetjmp")||!strcmp(nm,"__sigsetjmp"))
