@@ -5,7 +5,7 @@
  * or asm goto with a closed set of direct return edges. No calls, VLA
  * extents, external labels or observable frame intrinsics.
  * Admission and reachability use the same proof. */
-enum { CINLINE_PARAMS=8, CINLINE_ASM_OPERANDS=30, CINLINE_EDGES=8 };
+enum { CINLINE_PARAMS=12, CINLINE_ASM_OPERANDS=30, CINLINE_EDGES=8 };
 typedef struct {
   const Var *fn,*params[CINLINE_PARAMS];
   const Expr *args[CINLINE_PARAMS];
@@ -142,12 +142,12 @@ static bool cinline_body(const Stmt *s,CInlinePlan *p){
    no recursion, local labels, escaping frame or hidden evaluation. The usual
    argument-home lowering evaluates each actual once, even if a formal is
    reordered, unused, or forwarded twice. */
-static bool cinline_forward_plan(const Expr *call,CInlinePlan *p){
+static bool cinline_forward_plan(const Expr *call,CInlinePlan *p,bool allow_static){
   const Expr *t=call->a;
   while(t->kind==X_CAST||t->kind==X_ADDR)t=t->a;
   if(t->kind!=X_VAR||t->var->kind!=V_FUNCTION)return false;
   const Var *f=t->var;
-  if(f->has_nested||!f->internal||!f->inline_hint||!f->body||f->body->kind!=S_BLOCK||f->asm_name||f->link_alias||cnoipa(f)||
+  if(f->has_nested||!f->internal||(!f->inline_hint&&!allow_static)||!f->body||f->body->kind!=S_BLOCK||f->asm_name||f->link_alias||cnoipa(f)||
      (f->attrs&&(f->attrs->weak||f->attrs->noinline||f->attrs->section||f->attrs->alias||f->attrs->returns_twice)))return false;
   Type *ft=f->definition_type?f->definition_type:f->type;
   Type *ct=call->a->type;if(ct->kind==TY_PTR)ct=ct->base;
@@ -216,15 +216,29 @@ static bool cinline_cfg_local(const Var *v,const Var *fn){
 }
 static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool native,bool tiny){
   if(!e)return true;
+  if(!*budget||e->next||fe_expr_statements(e)||fe_expr_of_type(e))return false;
+  /* Allow reading same-TU/global non-volatile objects (including const tables
+     that decay from TY_ARRAY) inside native inlines. */
+  if(native&&e->kind==X_VAR&&e->var&&!e->var->local&&e->var->kind==V_OBJECT&&
+     e->var->type&&!e->var->type->is_volatile&&!e->var->type->is_atomic&&
+     !e->var->type->address_space&&!p_is_vm(e->var->type)){
+    --*budget;
+    return true;
+  }
   bool wide=cinline_cfg_wide(e->type);
-  if(!*budget||(!wide&&!cinline_cfg_type(e->type))||e->next||fe_expr_statements(e)||fe_expr_of_type(e))return false;
+  if(!wide&&!cinline_cfg_type(e->type))return false;
   if(wide&&e->kind!=X_VAR&&e->kind!=X_INT&&e->kind!=X_CAST&&
      e->kind!=X_MUL&&e->kind!=X_SHR)return false;
   --*budget;
   switch(e->kind){
   case X_VAR:return cinline_cfg_local(e->var,fn);
-  case X_INT:return true;
+  case X_INT:case X_FLOAT:return true;
   case X_UNREACHABLE:return native&&!tiny;
+  case X_BIT_INTRINSIC:return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny);
+  case X_X64_ROTATE:case X_X64_BMI:case X_X64_CRC32:
+    return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny)&&
+      cinline_cfg_expr(e->b,fn,budget,native,tiny)&&
+      cinline_cfg_expr(fe_expr_c(e),fn,budget,native,tiny);
   case X_ADDR:return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny);
   case X_FIELD:
     /* Admit simple scalar fields through a record pointer without
@@ -233,7 +247,7 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
       !e->a->type->is_atomic&&!e->a->type->address_space&&!e->field->bit_width&&
       cinline_cfg_expr(e->a->a,fn,budget,native,tiny);
   case X_MEM_BUILTIN:
-    return native&&e->integer==BM_COPY&&p_is_ice(e->c)&&p_const(NULL,e->c)<=8&&
+    return native&&e->integer==BM_COPY&&p_is_ice(e->c)&&p_const(NULL,e->c)<=32&&
       cinline_cfg_expr(e->a,fn,budget,native,tiny)&&cinline_cfg_expr(e->b,fn,budget,native,tiny);
   case X_PREFETCH:return native&&!tiny&&cinline_cfg_expr(e->a,fn,budget,native,tiny);
   case X_CALL:{
@@ -492,6 +506,16 @@ static bool cinline_branchy_body(const Stmt *s,const Var *fn,unsigned *left,
   }
   return true;
 }
+static bool cinline_must_return(const Stmt *s){
+  const Stmt *tail=NULL;
+  for(const Stmt *x=s;x;x=x->next)if(x->kind!=S_EMPTY)tail=x;
+  if(!tail)return false;
+  if(tail->kind==S_RETURN)return tail->expr!=NULL;
+  if(tail->kind==S_BLOCK)return cinline_must_return(tail->body);
+  if(tail->kind==S_IF)
+    return tail->other&&cinline_must_return(tail->body)&&cinline_must_return(tail->other);
+  return false;
+}
 static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callback,CInlinePlan *p){
   if(!fn||!fn->internal||!fn->body||fn==c->fn||fn->lexical_owner||fn->has_nested||
      fn->asm_name||fn->link_alias||fn->capture_count||cnoipa(fn)||cnoipa(c->fn)||
@@ -500,6 +524,7 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
   /* A proven pointer call may inline a tiny helper. Reserve forced
      expansion of larger bodies for source-level direct calls. */
   const bool forced=!callback&&fn->attrs&&fn->attrs->always_inline;
+  const bool hinted=!callback&&fn->inline_hint;
   if(!forced&&!c->m->inline_small)return false;
   unsigned depth=0;
   for(const CInlineActive *a=c->inline_active;a;a=a->parent)
@@ -511,7 +536,7 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
      fn->body->kind!=S_BLOCK)return false;
   const bool branchy=!forced&&!callback&&c->m->inline_branchy&&
     fn->internal&&ft->base->kind==TY_PTR;
-  unsigned nhomes=0,homes=forced?16:branchy?5:2;
+  unsigned nhomes=0,homes=forced?24:hinted?10:8;
   for(const Var *v=fn->locals;v;v=v->next)
     if(!homes--||!cinline_cfg_local(v,fn))return false;
     else ++nhomes;
@@ -523,12 +548,13 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
     p->params[p->nparams]=v;p->args[p->nparams++]=arg;arg=arg->next;
   }
   if(arg)return false;
-  const Stmt *body=fn->body->body,*tail=NULL;
-  /* Small early inline: approximate the size of the saved call by a tiny
-   * typed AST budget. A separate caller budget bounds duplicated IR. */
-  unsigned max=forced?192:12;
+  const Stmt *body=fn->body->body;
+  /* Bounded early inline: allow small same-TU static helpers (e.g. get_bits,
+   * qoi_write_32, LZ4_wildCopy8, XXH3 helpers) to inline their loops and
+   * nested helper calls within the per-caller budget. */
+  unsigned max=forced?384:hinted?112:80;
   unsigned left=max;
-  bool ordinary=(forced||nhomes<=2)&&cinline_cfg_body(body,fn,&left,true,!forced);
+  bool ordinary=(forced||hinted||nhomes<=8)&&cinline_cfg_body(body,fn,&left,true,callback);
   if(!ordinary){
     unsigned branches=0;bool returns=false;
     max=left=256;
@@ -536,8 +562,7 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
        !returns||!branches)return false;
     p->branchy=true;
   }
-  for(const Stmt *s=body;s;s=s->next)if(s->kind!=S_EMPTY)tail=s;
-  if(!p->branchy&&ft->base->kind!=TY_VOID&&(!tail||tail->kind!=S_RETURN||!tail->expr))return false;
+  if(!p->branchy&&ft->base->kind!=TY_VOID&&!cinline_must_return(body))return false;
   unsigned cost=max-left+2*(unsigned)p->nparams+2;
   if(cost>c->inline_budget)return false;
   c->inline_budget-=cost;
@@ -712,9 +737,10 @@ static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
   if(result.slot){
     /* A non-void inline body must end in an explicit value return. */
     if(!c->ended){
-      /* The branchy admission proof excludes reachable fallthrough. The
-         statement lowerer can still leave an unreachable join block. */
-      if(p->branchy)ctrap(c,call->loc);
+      /* cinline_must_return / branchy admission proofs exclude reachable
+         fallthrough, though the statement lowerer can leave an unreachable
+         join block after an if/else that returns on both arms. */
+      if(p->branchy||p->native)ctrap(c,call->loc);
       else fe_error(call->loc,"internal: inline value body falls through");
     }
   }else cjump(c,result.end,call->loc);

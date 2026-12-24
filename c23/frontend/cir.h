@@ -312,6 +312,7 @@ CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types);
 /* LTO word signature from lowered types (0 when a type has no exact code). */
 unsigned cir_lto_word_signature(CirType ret, const CirType *args, size_t nargs);
 CirId cir_push(CirFn *fn, CirId block, CirInst inst);
+CirId cir_push_entry_local(CirFn *fn, CirInst inst);
 void cir_add_data(CirModule *m, CirData data);
 void cir_add_link(CirModule *m, CirLink link);
 void cir_add_visibility(CirModule *m, CirVisibility visibility, SrcLoc loc);

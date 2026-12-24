@@ -122,6 +122,31 @@ CirId cir_push(CirFn *f, CirId block, CirInst inst) {
   b->inst[b->len++]=inst;
   return inst.id;
 }
+/* Hoist fixed-size CIR_LOCAL allocations into entry block 1 (before its
+ * terminator, if already closed) so locals from inlined helpers and inner
+ * blocks qualify for entry-block mem2reg (promote_entry_locals) and frame
+ * rematerialization instead of staying pinned to stack memory in loops. */
+CirId cir_push_entry_local(CirFn *f, CirInst inst) {
+  if (!f->len) fe_error(inst.loc,"CIR: invalid entry block");
+  CirBlock *b=&f->blocks[0];
+  if (f->next_id==UINT_MAX) fe_error(inst.loc,"CIR: too many values");
+  inst.id=f->next_id++;
+  if(b->len==b->cap){
+    size_t n=b->cap?b->cap*2:4;
+    if(b->cap>SIZE_MAX/2||n>SIZE_MAX/sizeof *b->inst)fe_error(inst.loc,"CIR: vector size overflow");
+    void *p=realloc(b->inst,n*sizeof *b->inst);
+    if(!p)fe_error(inst.loc,"CIR: out of memory");
+    b->inst=p;b->cap=n;
+  }
+  if (b->len && terminator(b->inst[b->len-1].op)) {
+    b->inst[b->len]=b->inst[b->len-1];
+    b->inst[b->len-1]=inst;
+    b->len++;
+  } else {
+    b->inst[b->len++]=inst;
+  }
+  return inst.id;
+}
 void cir_add_data(CirModule *m, CirData data) {
   m->data=grow(m->data,&m->datacap,m->ndata,sizeof *m->data);
   m->data[m->ndata++]=data;

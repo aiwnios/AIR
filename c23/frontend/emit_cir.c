@@ -104,6 +104,23 @@ static CV cv(CL *c,CirOp op,Type *t,CV a,CV b,SrcLoc at){
     type.flags|=t->address_space==FE_ADDR_GS?CIR_SEG_GS:CIR_SEG_FS;
   return ci(c,(CirInst){.op=op,.type=type,.a=a,.b=b,.loc=at});
 }
+static bool cconst_u64(CL *c,const Expr *e,CV v,uint64_t *out){
+  if(e&&p_is_ice((Expr*)e)){*out=p_const(NULL,(Expr*)e);return true;}
+  if(!v||!c->block)return false;
+  const CirBlock *b=&c->f->blocks[c->block-1];
+  for(unsigned hops=0;hops<3;hops++){
+    bool found=false;
+    for(size_t k=b->len;k>0&&b->len-k<32;){
+      const CirInst *ins=&b->inst[--k];
+      if(ins->id!=v)continue;
+      if(ins->op==CIR_CONST){*out=ins->imm;return true;}
+      if(ins->op==CIR_CAST&&ins->a){v=ins->a;found=true;break;}
+      return false;
+    }
+    if(!found)break;
+  }
+  return false;
+}
 static CV cint(CL *c,Type *t,uint64_t n,SrcLoc at){return ci(c,(CirInst){.op=CIR_CONST,.type=cir_type(t),.imm=n,.loc=at});}
 static CV cfloat(CL *c,Type *t,long double x,SrcLoc at){
   CirInst ins={.op=CIR_FCONST,.type=cir_type(t),.loc=at};
@@ -151,7 +168,10 @@ static CV ctmp(CL *c,Type *t,SrcLoc l){
   /* Apply the SysV array-variable minimum before the LLVM path erases
      automatic storage to bytes. Other emitters retain their old layout. */
   if(c->m->llvm_source_name&&t->kind==TY_ARRAY&&t->size>=16&&align<16)align=16;
-  return ci(c,(CirInst){.op=CIR_LOCAL,.type=cir_type(c->ptr),.imm=t->size?t->size:1,.hi=align,.loc=l});
+  CirInst loc_inst={.op=CIR_LOCAL,.type=cir_type(c->ptr),.imm=t->size?t->size:1,.hi=align,.loc=l};
+  if(c->block>1&&!c->m->llvm_source_name)
+    return cir_push_entry_local(c->f,loc_inst);
+  return ci(c,loc_inst);
 }
 /* A private frame contains its parent link followed by addresses, not
    copies, of the enclosing automatic objects a nested body can use. */
@@ -419,8 +439,9 @@ static CV ccall(CL *c,const Expr *e){
     fe_error(e->loc,"cannot inline '%s' into a function without the %s target option",direct->name,
              (missing&FE_X64_CRC32)?"crc32":(missing&FE_X64_BMI)?"bmi":"bmi2");
   CInlinePlan inl;
-  if(!missing&&(cinline_plan(e,&inl)||cinline_native_plan(c,e,direct,callback,&inl)||(c->m->kernel_image&&c->m->prune_orphan_statics&&
-     c->f->section&&cinline_forward_plan(e,&inl))))return cinline_lower(c,e,&inl);
+  if(!missing&&(cinline_plan(e,&inl)||cinline_native_plan(c,e,direct,callback,&inl)||
+     ((c->m->inline_small||(c->m->kernel_image&&c->m->prune_orphan_statics&&c->f->section))&&
+      cinline_forward_plan(e,&inl,c->m->inline_small))))return cinline_lower(c,e,&inl);
   CirInst i={.op=CIR_CALL,.type=cir_type(e->type),.loc=e->loc};
   if(ft->vararg||!ft->prototype)i.call_flags|=CIR_CALL_VARIADIC;
   if(c->m->llvm_source_name&&!ft->prototype)i.call_flags|=CIR_CALL_NO_PROTOTYPE;
@@ -449,6 +470,31 @@ static CV ccall(CL *c,const Expr *e){
   else i.a=cexpr(c,e->a);
   size_t nargs=lexical_owner?1:0;
   for(const Expr *p=e->b;p;p=p->next)++nargs;
+  if(direct&&!lexical_owner&&!c->m->freestanding_memory&&c->m->inline_small&&
+     !direct->defined&&!direct->internal&&!direct->asm_name&&
+     !(direct->attrs&&(direct->attrs->weak||direct->attrs->alias))&&
+     i.sym&&!strcmp(i.sym,"memcpy")&&nargs==3&&!cir_variadic(&i)){
+    const Expr *e0=e->b,*e1=e0->next,*e2=e1->next;
+    if(e0->type->kind==TY_PTR&&e1->type->kind==TY_PTR&&fe_is_integer(e2->type)){
+      CV a=cexpr(c,e0),b=cexpr(c,e1),n=cexpr(c,e2);
+      uint64_t sz=0;
+      if(cconst_u64(c,e2,n,&sz)&&sz<=64){
+        if(sz){
+          CirType bytes={.kind=CIR_AGG,.size=(unsigned)sz,.align=1};
+          ci(c,(CirInst){.op=CIR_COPY,.type=bytes,.a=a,.b=b,.loc=e->loc});
+        }
+        return e->type->kind==TY_VOID?0:ccast(c,e0->type,a,e->type,e->loc);
+      }
+      /* Size was not a compile-time constant: emit the ordinary memcpy call
+         using the already-evaluated argument values. */
+      CirCall *call=cir_call_alloc(3,0,true);
+      call->args[0]=a;call->arg_types[0]=cir_type(e0->type);
+      call->args[1]=b;call->arg_types[1]=cir_type(e1->type);
+      call->args[2]=n;call->arg_types[2]=cir_type(e2->type);
+      i.call=call;
+      return ci(c,i);
+    }
+  }
   if(i.sym && (!strcmp(i.sym,"__air_va_start") || !strcmp(i.sym,"__air_va_copy") || !strcmp(i.sym,"__air_va_end"))){
     CirOp op=!strcmp(i.sym,"__air_va_start")?CIR_VA_START:
              !strcmp(i.sym,"__air_va_copy")?CIR_VA_COPY:CIR_VA_END;
@@ -979,7 +1025,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
     if(v->lexical_owner)params[j++]=cir_type(pointer);
     for(Var *p=ft->params;p;p=p->next)params[j++]=cir_type(p->type->transparent_union?p->type->fields->type:
         ft->old_style?fe_default_arg_type(p->type):p->type);
-    CL c={.m=m,.fn=v,.callbacks=callbacks,.inline_budget=512,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
+    CL c={.m=m,.fn=v,.callbacks=callbacks,.inline_budget=m->inline_small?4096u:512u,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
       .u8=fe_integer(8,true,1),.ptr=pointer,.boolean=fe_basic(TY_BOOL,1),.sint=fe_integer(32,false,3)};
     c.unroll_budget=m->unroll_loops&&cunroll_eligible(v->body)?
       (m->unroll_budget?m->unroll_budget:96):0;
