@@ -77,6 +77,7 @@ typedef struct {
   int has_lane_ops;
   int has_ifconv_cmp;
   int has_cmp_mask;
+  int has_neon_mask;
   int has_hreduce;
   unsigned sc_load, sc_store, sc_alu, sc_shift, sc_mul, sc_cmp, sc_sel, sc_branch, sc_loop;
   unsigned vec_fill, vec_bin, vec_lane, vec_mul, vec_shift, vec_min_emul;
@@ -97,6 +98,7 @@ static AirVpTargetModel air_vp_target_model(AirTarget target, unsigned features)
   m.has_lane_ops = m.is_x64 || is_aarch64 || is_wasm;
   m.has_ifconv_cmp = m.has_lane_ops;
   m.has_cmp_mask = m.is_x64;
+  m.has_neon_mask = is_aarch64;
   m.has_hreduce = m.has_lane_ops;
   m.has_mul32 = m.has_sse41 || is_aarch64 || is_wasm;
   if (m.is_x64) {
@@ -3757,6 +3759,7 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
   case AIR_VPR_SPLAT_LOAD:
     return tm->has_lane_ops && !wide && r->width == 4;
   case AIR_VPR_MASK:
+    return (tm->has_cmp_mask || (tm->has_neon_mask && !wide)) && r->width < 8;
   case AIR_VPR_SEARCH:
     return tm->has_cmp_mask && r->width < 8;
   case AIR_VPR_CMP:
@@ -4654,6 +4657,51 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
         unsigned maskaddr = air_vec_emit(w, (AirValue){.op = AIR_FRAME_ADDR,
             .type = AIR_U64, .imm = (uint64_t)(p->scratch + p->mask_tmp_off +
                                                (int64_t)u * p->vector_bytes)});
+        if (!p->is_x64) {
+          /* AArch64 NEON: cmeq + ushr #7 + addv + umov directly yields the
+           * count of matching bytes (0..16), avoiding SWAR popcount. */
+          air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
+              .a = maskaddr, .b = src, .c = bcast,
+              .aux = AIR_LANE_CMPEQ, .imm = r->width});
+          unsigned cnt = air_vec_emit(w, (AirValue){
+              .op = AIR_X64_V128_MOVEMASK, .type = AIR_U64,
+              .a = maskaddr, .aux = 1});
+          if (r->mask_ne)
+            cnt = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64,
+                .a = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 16}),
+                .b = cnt});
+          if (r->mask_count) {
+            if (r->width > 1)
+              cnt = air_vec_emit(w, (AirValue){.op = AIR_SHR, .type = AIR_U64, .a = cnt,
+                  .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                                                  .imm = (uint64_t)__builtin_ctz(r->width)})});
+            unsigned acc = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
+                                                      .imm = r->acc_slot});
+            unsigned merged = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64,
+                                                         .a = acc, .b = cnt});
+            if (r->mask_wrap32)
+              merged = air_vec_emit(w, (AirValue){.op = AIR_ZEXT, .type = AIR_U64,
+                                                  .a = merged, .aux = 4});
+            air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64,
+                                       .a = merged, .imm = r->acc_slot});
+            break;
+          }
+          unsigned cond = r->mask_any
+              ? air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+                  .a = cnt, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64}),
+                  .aux = AIR_CC_NE})
+              : air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
+                  .a = cnt, .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64,
+                                                            .imm = 16}),
+                  .aux = AIR_CC_EQ});
+          unsigned acc = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
+                                                    .imm = r->acc_slot});
+          unsigned merged = air_vec_emit(w, (AirValue){
+              .op = r->mask_any ? AIR_OR : AIR_AND, .type = AIR_U64, .a = acc, .b = cond});
+          air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64,
+                                     .a = merged, .imm = r->acc_slot});
+          break;
+        }
         unsigned aux = (unsigned)__builtin_ctz(r->width);
         air_vec_emit(w, (AirValue){.op = p->wide ? AIR_X64_V256_CMP : AIR_X64_V128_CMP,
             .type = AIR_U64, .a = maskaddr, .b = src, .c = bcast, .aux = (int)aux});

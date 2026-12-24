@@ -710,7 +710,8 @@ static int air_valid_ex(const AirFunction *f, int image) {
            (arity>=2 && air_int_width(f->v[v->b].type)!=64) ||
            (arity==3 && air_int_width(f->v[v->c].type)!=64) ||
            (v->op==AIR_X64_V128_CMP && (unsigned)v->aux>9) ||
-           ((v->op==AIR_X64_V128_MOVEMASK||v->op==AIR_X64_V128_MOVNTDQ) && v->aux) ||
+           (v->op==AIR_X64_V128_MOVEMASK && (unsigned)v->aux>1) ||
+           (v->op==AIR_X64_V128_MOVNTDQ && v->aux) ||
            (v->op==AIR_X64_V128_SHR_BYTES && (unsigned)v->aux>255))) return 0;
 #if AIR_EXPERIMENTAL_E2K_PACKED
       if (v->op == AIR_V128_ARITH_MEM &&

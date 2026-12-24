@@ -2997,7 +2997,8 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         uint8_t src[16];
         status = air_vm_read(vm, a, src, sizeof src);
         if (status != AIR_INTERPRET_OK) goto cleanup;
-        x = vm_v128_movemask(src);
+        uint64_t mm = vm_v128_movemask(src);
+        x = v->aux == 1 ? (uint64_t)__builtin_popcount((unsigned)mm) : mm;
         break;
       }
       case AIR_X64_V128_SHR_BYTES: {

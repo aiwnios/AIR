@@ -2402,6 +2402,15 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     risc_word(s, 0x3d800000u | (x << 5) | 28u); /* str q28, [x] */
     break;
   }
+  case AIR_X64_V128_MOVEMASK:
+    if (s->rv || v->aux != 1) return 0;
+    /* aux == 1 counts bytes whose MSB is set (0..16), avoiding SWAR popcount
+     * for NEON cmeq.16b byte-match reductions and any/all mask checks. */
+    risc_word(s, 0x3dc00000u | (x << 5) | 28u); /* ldr  q28, [x] */
+    risc_word(s, 0x6f09079cu);                  /* ushr v28.16b, v28.16b, #7 */
+    risc_word(s, 0x4e31bb9cu);                  /* addv b28, v28.16b */
+    risc_word(s, 0x0e013f80u | x);              /* umov wX, v28.b[0] */
+    break;
   case AIR_MEMCPY_SMALL: return risc_copy_small(l, (unsigned)v->imm);
   case AIR_MEMSET_SMALL: case AIR_MEMCMP_SMALL:
     if (!s->rv && v->op == AIR_MEMCMP_SMALL && v->imm >= 16 && v->imm <= 128) {

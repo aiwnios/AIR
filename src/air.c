@@ -113,7 +113,8 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
         return air_compile_fail(error,"x64 atomic exchange requires x86-64",(unsigned)f->v[i].line);
       if (f->v[i].op==AIR_X64_ATOMIC_LOAD)
         return air_compile_fail(error,"x64 atomic load requires x86-64",(unsigned)f->v[i].line);
-      if (f->v[i].op>=AIR_X64_V128_CMP && f->v[i].op<=AIR_X64_V128_MOVNTDQ)
+      if (f->v[i].op>=AIR_X64_V128_CMP && f->v[i].op<=AIR_X64_V128_MOVNTDQ &&
+          !(target==AIR_TARGET_AARCH64 && f->v[i].op==AIR_X64_V128_MOVEMASK && f->v[i].aux==1))
         return air_compile_fail(error,"x64 SSE2 vector operation requires x86-64",(unsigned)f->v[i].line);
     }
   if (relocs && (relocs->items || relocs->count))
