@@ -26,7 +26,7 @@ typedef struct CRegion {
 } CRegion;
 typedef struct CDim { const Expr *expr; CV bound; struct CDim *next; } CDim;
 typedef struct CTypeEval { const Expr *expr; struct CTypeEval *next; } CTypeEval;
-typedef struct CHome {const Var *var;CV ptr,value;bool value_only;struct CHome *next;} CHome;
+typedef struct CHome {const Var *var;CV ptr,value;bool value_only,has_const;int64_t const_val;struct CHome *next;} CHome;
 #if AIR_EXPERIMENTAL_C23_HOME_VECTOR
 typedef struct {uintptr_t key;CHome *home;} CHomeEntry;
 static inline int chome_less(CHomeEntry a,CHomeEntry b){return a.key<b.key;}
@@ -72,6 +72,8 @@ extern void cir_static_objects(CirModule *,const Var *);
 static bool crecord(Type *);
 static CV ccomplex_truth(CL *,Type *,CV,Type *,SrcLoc);
 static CV cposit_cast(CL *,Type *,CV,Type *,SrcLoc);
+static CHome *cfind_home(CL *,const Var *);
+static CRegion *cscanregions(CL *,const Stmt *,CRegion *);
 static CV cexpr(CL *,const Expr *);
 static CV caddr(CL *,const Expr *);
 static void cinit(CL *,Type *,CV,const Expr *);
@@ -103,6 +105,79 @@ static CV cv(CL *c,CirOp op,Type *t,CV a,CV b,SrcLoc at){
   if((op==CIR_LOAD||op==CIR_STORE||op==CIR_COPY)&&t->address_space)
     type.flags|=t->address_space==FE_ADDR_GS?CIR_SEG_GS:CIR_SEG_FS;
   return ci(c,(CirInst){.op=op,.type=type,.a=a,.b=b,.loc=at});
+}
+static bool cstmt_has_label(const Stmt *s){
+  for(;s;s=s->next){
+    if(s->kind==S_LABEL||s->kind==S_CASE||s->kind==S_DEFAULT||s->label)return true;
+    if(cstmt_has_label(s->initial)||cstmt_has_label(s->body)||cstmt_has_label(s->other))return true;
+  }
+  return false;
+}
+/* Evaluate pure compile-time constant integer expressions using inlined
+ * constant parameter bindings (CHome.has_const). Never evaluates any
+ * expression with side effects, memory loads, or non-constant variables. */
+static bool cstatic_eval_const_d(CL *c,const Expr *e,int64_t *out,unsigned depth){
+  if(!e||!depth||!e->type||!fe_is_integer(e->type)||e->type->bits>64)return false;
+  switch(e->kind){
+  case X_INT:
+    *out=(!e->type->uns&&e->type->bits==32)?(int32_t)e->integer:(int64_t)e->integer;
+    return true;
+  case X_VAR:{
+    if(!e->var||!e->var->local)return false;
+    CHome *h=cfind_home(c,e->var);
+    if(!h||!h->has_const)return false;
+    *out=h->const_val;
+    return true;
+  }
+  case X_CAST:{
+    int64_t a=0;
+    if(!cstatic_eval_const_d(c,e->a,&a,depth-1))return false;
+    if(fe_is_bool(e->type))*out=a!=0;
+    else if(e->type->bits==32)*out=e->type->uns?(int64_t)(uint32_t)a:(int64_t)(int32_t)a;
+    else if(e->type->bits==16)*out=e->type->uns?(int64_t)(uint16_t)a:(int64_t)(int16_t)a;
+    else if(e->type->bits==8)*out=e->type->uns?(int64_t)(uint8_t)a:(int64_t)(int8_t)a;
+    else *out=a;
+    return true;
+  }
+  case X_NOT:{
+    int64_t a=0;
+    if(!cstatic_eval_const_d(c,e->a,&a,depth-1))return false;
+    *out=!a;return true;
+  }
+  case X_EQ:case X_NE:case X_LT:case X_LE:case X_GT:case X_GE:
+  case X_AND:case X_OR:case X_XOR:case X_ADD:case X_SUB:{
+    int64_t a=0,b=0;
+    if(!cstatic_eval_const_d(c,e->a,&a,depth-1)||!cstatic_eval_const_d(c,e->b,&b,depth-1))return false;
+    bool u=e->a->type->uns||e->b->type->uns;
+    switch(e->kind){
+    case X_EQ:*out=a==b;break;
+    case X_NE:*out=a!=b;break;
+    case X_LT:*out=u?((uint64_t)a<(uint64_t)b):(a<b);break;
+    case X_LE:*out=u?((uint64_t)a<=(uint64_t)b):(a<=b);break;
+    case X_GT:*out=u?((uint64_t)a>(uint64_t)b):(a>b);break;
+    case X_GE:*out=u?((uint64_t)a>=(uint64_t)b):(a>=b);break;
+    case X_AND:*out=a&b;break;
+    case X_OR:*out=a|b;break;
+    case X_XOR:*out=a^b;break;
+    case X_ADD:*out=(int64_t)((uint64_t)a+(uint64_t)b);break;
+    case X_SUB:*out=(int64_t)((uint64_t)a-(uint64_t)b);break;
+    default:return false;
+    }
+    return true;
+  }
+  case X_LAND:case X_LOR:{
+    int64_t a=0,b=0;
+    if(!cstatic_eval_const_d(c,e->a,&a,depth-1))return false;
+    if(e->kind==X_LAND&&!a){*out=0;return true;}
+    if(e->kind==X_LOR&&a){*out=1;return true;}
+    if(!cstatic_eval_const_d(c,e->b,&b,depth-1))return false;
+    *out=b!=0;return true;
+  }
+  default:return false;
+  }
+}
+static bool cstatic_eval_const(CL *c,const Expr *e,int64_t *out){
+  return cstatic_eval_const_d(c,e,out,8);
 }
 static bool cconst_u64(CL *c,const Expr *e,CV v,uint64_t *out){
   if(e&&p_is_ice((Expr*)e)){*out=p_const(NULL,(Expr*)e);return true;}

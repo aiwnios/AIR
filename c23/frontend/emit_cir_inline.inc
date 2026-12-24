@@ -5,7 +5,7 @@
  * or asm goto with a closed set of direct return edges. No calls, VLA
  * extents, external labels or observable frame intrinsics.
  * Admission and reachability use the same proof. */
-enum { CINLINE_PARAMS=12, CINLINE_ASM_OPERANDS=30, CINLINE_EDGES=8 };
+enum { CINLINE_PARAMS=16, CINLINE_ASM_OPERANDS=30, CINLINE_EDGES=8 };
 typedef struct {
   const Var *fn,*params[CINLINE_PARAMS];
   const Expr *args[CINLINE_PARAMS];
@@ -214,7 +214,7 @@ static bool cinline_cfg_local(const Var *v,const Var *fn){
     if(t->typeof_operand)return false;
   return true;
 }
-static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool native,bool tiny){
+static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool native,bool tiny,bool spec){
   if(!e)return true;
   if(!*budget||e->next||fe_expr_statements(e)||fe_expr_of_type(e))return false;
   /* Allow reading same-TU/global non-volatile objects (including const tables
@@ -234,32 +234,37 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
   case X_VAR:return cinline_cfg_local(e->var,fn);
   case X_INT:case X_FLOAT:return true;
   case X_UNREACHABLE:return native&&!tiny;
-  case X_BIT_INTRINSIC:return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny);
+  case X_BIT_INTRINSIC:return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny,spec);
   case X_X64_ROTATE:case X_X64_BMI:case X_X64_CRC32:
-    return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny)&&
-      cinline_cfg_expr(e->b,fn,budget,native,tiny)&&
-      cinline_cfg_expr(fe_expr_c(e),fn,budget,native,tiny);
-  case X_ADDR:return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny);
+    return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny,spec)&&
+      cinline_cfg_expr(e->b,fn,budget,native,tiny,spec)&&
+      cinline_cfg_expr(fe_expr_c(e),fn,budget,native,tiny,spec);
+  case X_ADDR:return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny,spec);
   case X_FIELD:
     /* Admit simple scalar fields through a record pointer without
        admitting aggregate C locals or aggregate call/return ABI. */
     return native&&e->a->kind==X_DEREF&&!e->a->type->is_volatile&&
       !e->a->type->is_atomic&&!e->a->type->address_space&&!e->field->bit_width&&
-      cinline_cfg_expr(e->a->a,fn,budget,native,tiny);
+      cinline_cfg_expr(e->a->a,fn,budget,native,tiny,spec);
   case X_MEM_BUILTIN:
     return native&&e->integer==BM_COPY&&p_is_ice(e->c)&&p_const(NULL,e->c)<=32&&
-      cinline_cfg_expr(e->a,fn,budget,native,tiny)&&cinline_cfg_expr(e->b,fn,budget,native,tiny);
-  case X_PREFETCH:return native&&!tiny&&cinline_cfg_expr(e->a,fn,budget,native,tiny);
+      cinline_cfg_expr(e->a,fn,budget,native,tiny,spec)&&cinline_cfg_expr(e->b,fn,budget,native,tiny,spec);
+  case X_PREFETCH:return native&&!tiny&&cinline_cfg_expr(e->a,fn,budget,native,tiny,spec);
   case X_CALL:{
     if(!native||tiny)return false;
     const Expr *target=e->a;
     while(target->kind==X_CAST||target->kind==X_ADDR)target=target->a;
-    if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION||!target->var->internal||
-       !target->var->body||target->var->lexical_owner||
+    if(target->kind!=X_VAR||target->var->kind!=V_FUNCTION||target->var->lexical_owner||
        (target->var->attrs&&target->var->attrs->returns_twice))return false;
+    if(!spec&&(!target->var->internal||!target->var->body))return false;
+    if(spec&&!target->var->internal){
+      const char *nm=linkname(target->var);
+      if(!strcmp(nm,"setjmp")||!strcmp(nm,"_setjmp")||!strcmp(nm,"sigsetjmp")||!strcmp(nm,"__sigsetjmp"))
+        return false;
+    }
     for(const Expr *arg=e->b;arg;arg=arg->next){
       Expr copy=*arg;copy.next=NULL;
-      if(!cinline_cfg_expr(&copy,fn,budget,native,tiny))return false;
+      if(!cinline_cfg_expr(&copy,fn,budget,native,tiny,spec))return false;
     }
     return true;
   }
@@ -268,8 +273,8 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
   case X_AND:case X_XOR:case X_OR:case X_LT:case X_LE:case X_GT:case X_GE:
   case X_EQ:case X_NE:case X_LAND:case X_LOR:case X_COMMA:case X_COND:
   case X_ASSIGN:case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:
-    return cinline_cfg_expr(e->a,fn,budget,native,tiny)&&
-      (e->b==e->a||cinline_cfg_expr(e->b,fn,budget,native,tiny))&&cinline_cfg_expr(fe_expr_c(e),fn,budget,native,tiny);
+    return cinline_cfg_expr(e->a,fn,budget,native,tiny,spec)&&
+      (e->b==e->a||cinline_cfg_expr(e->b,fn,budget,native,tiny,spec))&&cinline_cfg_expr(fe_expr_c(e),fn,budget,native,tiny,spec);
   default:return false;
   }
 }
@@ -280,7 +285,7 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
 static bool cinline_gnu_forward_arg(const Expr *e,const Var *fn,unsigned *budget){
   Expr arg=*e;arg.next=NULL;
   unsigned left=*budget;
-  if(cinline_cfg_expr(&arg,fn,&left,false,false)){*budget=left;return true;}
+  if(cinline_cfg_expr(&arg,fn,&left,false,false,false)){*budget=left;return true;}
   e=&arg;
   bool decay=false;
   while(e->kind==X_CAST&&cinline_cfg_type(e->type)&&!fe_expr_of_type(e)){
@@ -299,7 +304,7 @@ static bool cinline_gnu_forward_arg(const Expr *e,const Var *fn,unsigned *budget
   }
   if(!*budget||e->kind!=X_DEREF||e->type->address_space||p_is_vm(e->type))return false;
   --*budget;
-  return cinline_cfg_expr(e->a,fn,budget,false,false);
+  return cinline_cfg_expr(e->a,fn,budget,false,false,false);
 }
 static bool cinline_gnu_forward_return(const Var *fn,const Expr *e){
   if(!fn->inline_def_gnu||fn->locals||fn->attrs->noinline||fn->attrs->returns_twice)return false;
@@ -325,17 +330,24 @@ static bool cinline_gnu_forward_return(const Var *fn,const Expr *e){
     if(!cinline_cfg_type(a->type)||!cinline_gnu_forward_arg(a,fn,&budget))return false;
   return true;
 }
-static bool cinline_cfg_body(const Stmt *s,const Var *fn,unsigned *budget,bool native,bool tiny){
+static bool cinline_cfg_body(const Stmt *s,const Var *fn,unsigned *budget,bool native,bool tiny,bool spec){
   for(;s;s=s->next){
-    if(!*budget||s->label||s->named_target)return false;
+    if(!*budget||s->named_target)return false;
+    if(s->label&&(!spec||s->address_taken))return false;
     --*budget;
     switch(s->kind){
     case S_EMPTY:case S_BLOCK:case S_EXPR:case S_IF:break;
     case S_WHILE:case S_DO:case S_FOR:case S_BREAK:case S_CONTINUE:
       if(tiny)return false;
       break;
+    case S_LABEL:
+      if(!spec||s->address_taken)return false;
+      break;
+    case S_GOTO:case S_SWITCH:case S_CASE:case S_DEFAULT:
+      if(!spec)return false;
+      break;
     case S_DECL:
-      if(!cinline_cfg_local(s->var,fn)||!cinline_cfg_expr(s->var->initializer,fn,budget,native,tiny))return false;
+      if(!cinline_cfg_local(s->var,fn)||!cinline_cfg_expr(s->var->initializer,fn,budget,native,tiny,spec))return false;
       break;
     case S_RETURN:{
       const Type *ft=fn->definition_type?fn->definition_type:fn->type;
@@ -344,9 +356,9 @@ static bool cinline_cfg_body(const Stmt *s,const Var *fn,unsigned *budget,bool n
     }
     default:return false;
     }
-    if(!cinline_cfg_expr(s->expr,fn,budget,native,tiny)||!cinline_cfg_expr(s->step,fn,budget,native,tiny)||
-       !cinline_cfg_body(s->initial,fn,budget,native,tiny)||!cinline_cfg_body(s->body,fn,budget,native,tiny)||
-       !cinline_cfg_body(s->other,fn,budget,native,tiny))return false;
+    if(!cinline_cfg_expr(s->expr,fn,budget,native,tiny,spec)||!cinline_cfg_expr(s->step,fn,budget,native,tiny,spec)||
+       !cinline_cfg_body(s->initial,fn,budget,native,tiny,spec)||!cinline_cfg_body(s->body,fn,budget,native,tiny,spec)||
+       !cinline_cfg_body(s->other,fn,budget,native,tiny,spec))return false;
   }
   return true;
 }
@@ -360,7 +372,7 @@ static bool cinline_cfg_plan(const Var *fn,const Type *ft){
   const Stmt *s=fn->body->body,*tail=NULL;
   for(const Stmt *x=s;x;x=x->next)if(x->kind!=S_EMPTY)tail=x;
   if(ft->base->kind!=TY_VOID&&(!tail||tail->kind!=S_RETURN||!tail->expr))return false;
-  return cinline_cfg_body(s,fn,&nodes,false,false);
+  return cinline_cfg_body(s,fn,&nodes,false,false,false);
 }
 static bool cinline_plan(const Expr *call,CInlinePlan *p){
   const Expr *target=call->a;
@@ -511,7 +523,7 @@ static bool cinline_must_return(const Stmt *s){
   for(const Stmt *x=s;x;x=x->next)if(x->kind!=S_EMPTY)tail=x;
   if(!tail)return false;
   if(tail->kind==S_RETURN)return tail->expr!=NULL;
-  if(tail->kind==S_BLOCK)return cinline_must_return(tail->body);
+  if(tail->kind==S_BLOCK||tail->kind==S_LABEL)return cinline_must_return(tail->body);
   if(tail->kind==S_IF)
     return tail->other&&cinline_must_return(tail->body)&&cinline_must_return(tail->other);
   return false;
@@ -534,9 +546,19 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
   if(!ft->prototype||ft->vararg||ft->ms_abi||definition->old_style||
      !fe_types_compatible(ft,definition,false)||!cinline_cfg_type(ft->base)||
      fn->body->kind!=S_BLOCK)return false;
+  /* Count compile-time constant integer args at this call site. Large
+     always_inline templates (like LZ4_compress_generic_validated and
+     LZ4_decompress_generic) fold away ~70% of their body when specialized
+     on constant enum directives. */
+  unsigned nconst_args=0;
+  for(const Expr *ca=call->b;ca;ca=ca->next){
+    int64_t kv=0;
+    if(ca->type&&fe_is_integer(ca->type)&&cstatic_eval_const(c,ca,&kv))nconst_args++;
+  }
+  const bool spec=forced&&c->m->inline_small&&nconst_args>=2;
   const bool branchy=!forced&&!callback&&c->m->inline_branchy&&
     fn->internal&&ft->base->kind==TY_PTR;
-  unsigned nhomes=0,homes=forced?24:hinted?10:8;
+  unsigned nhomes=0,homes=spec?128:forced?24:hinted?10:8;
   for(const Var *v=fn->locals;v;v=v->next)
     if(!homes--||!cinline_cfg_local(v,fn))return false;
     else ++nhomes;
@@ -552,9 +574,9 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
   /* Bounded early inline: allow small same-TU static helpers (e.g. get_bits,
    * qoi_write_32, LZ4_wildCopy8, XXH3 helpers) to inline their loops and
    * nested helper calls within the per-caller budget. */
-  unsigned max=forced?384:hinted?112:80;
+  unsigned max=spec?6144:forced?384:hinted?112:80;
   unsigned left=max;
-  bool ordinary=(forced||hinted||nhomes<=8)&&cinline_cfg_body(body,fn,&left,true,callback);
+  bool ordinary=(forced||hinted||nhomes<=8)&&cinline_cfg_body(body,fn,&left,true,callback,spec);
   if(!ordinary){
     unsigned branches=0;bool returns=false;
     max=left=256;
@@ -564,6 +586,7 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
   }
   if(!p->branchy&&ft->base->kind!=TY_VOID&&!cinline_must_return(body))return false;
   unsigned cost=max-left+2*(unsigned)p->nparams+2;
+  if(spec&&cost>512)cost=512;
   if(cost>c->inline_budget)return false;
   c->inline_budget-=cost;
   if(body&&body->kind==S_RETURN&&!body->next){p->ret=body;p->structured=false;}
@@ -716,6 +739,10 @@ static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
     if(result.type->kind!=TY_VOID)result.slot=ctmp(c,call->type,call->loc);
   }
   const CInlineReturn *outer=c->inline_return;
+  CLabel *outer_labels=c->labels;
+  CRegion *outer_regions=c->regions;
+  CSwitch *outer_sw=c->sw;
+  CB outer_brk=c->brk,outer_cont=c->cont;
   unsigned peel=c->peel_budget,trace=c->trace_budget;
   /* The caller's scan saw the call, not this body. Share its remaining
      unroll budget across eligible copies, including nested calls. Only
@@ -726,11 +753,16 @@ static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
     c->unroll_budget=0;
   }
   c->inline_return=&result;
+  c->labels=NULL;c->regions=NULL;c->sw=NULL;c->brk=0;c->cont=0;
+  cscanregions(c,p->fn->body,c->active);
   /* Peeling can duplicate calls. Tracing duplicates the return path,
      which here writes a result slot and jumps to an inline join. */
   c->peel_budget=c->trace_budget=0;
   cstmt(c,p->fn->body);
+  for(CLabel *l=c->labels;l;l=l->next)
+    if(!l->defined)fe_error(call->loc,"undefined label %s in inline body",l->name);
   c->inline_return=outer;
+  c->labels=outer_labels;c->regions=outer_regions;c->sw=outer_sw;c->brk=outer_brk;c->cont=outer_cont;
   if(suspended)c->unroll_budget=suspended;
   c->peel_budget=peel;c->trace_budget=trace;
   if(single)return direct;
@@ -788,7 +820,19 @@ static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
     Var *v=(Var*)p->params[n];SrcLoc at=call->loc;
     if(p->omit_initial[n]){cbind(c,v);continue;}
     CV val=ccast(c,p->args[n]->type,args[n],v->type,at);
-    if(p->native&&!cinline_body_writes(p->fn->body,v))cbind_value(c,v,val);
+    if(p->native&&!cinline_body_writes(p->fn->body,v)){
+      cbind_value(c,v,val);
+      if(fe_is_integer(v->type)&&v->type->bits<=64){
+        int64_t ev=0;uint64_t kv=0;
+        if(cstatic_eval_const(c,p->args[n],&ev)){
+          c->homes->has_const=true;
+          c->homes->const_val=(!v->type->uns&&v->type->bits==32)?(int32_t)ev:ev;
+        }else if(cconst_u64(c,p->args[n],args[n],&kv)){
+          c->homes->has_const=true;
+          c->homes->const_val=(!v->type->uns&&v->type->bits==32)?(int32_t)kv:(int64_t)kv;
+        }
+      }
+    }
     else {cbind(c,v);cstore(c,v->type,chome(c,v),val,at);}
   }
   for(Var *v=p->fn->locals;v;v=v->next){

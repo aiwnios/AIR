@@ -208,6 +208,18 @@ static const Expr *cunroll_literal(const Expr *e){
    the simple arithmetic found in INT_MIN/INT_MAX test bounds. */
 static bool cunroll_bound(const Expr *e,int64_t *out,unsigned depth){
   if(!e||!depth||!cunroll_int(e->type))return false;
+  if(p_is_ice((Expr*)e)){
+    uint64_t raw=p_const(NULL,(Expr*)e);
+    if(e->type->uns){
+      if(raw>(uint64_t)INT32_MAX)return false;
+      *out=(int64_t)raw;
+    }else if(e->type->bits==32){
+      *out=(int32_t)raw;
+    }else{
+      *out=(int64_t)raw;
+    }
+    return *out>=INT32_MIN&&*out<=INT32_MAX;
+  }
   int64_t a,b;
   switch(e->kind){
   case X_INT:
@@ -532,6 +544,15 @@ static void cstmt(CL *c,const Stmt *s){
       cret(c,r,s->loc);break;
     }
     case S_IF:{
+      int64_t kv=0;
+      if(cstatic_eval_const(c,s->expr,&kv)){
+        const Stmt *taken=kv?s->body:s->other;
+        const Stmt *skipped=kv?s->other:s->body;
+        if(!cstmt_has_label(skipped)){
+          if(taken)cstmt(c,taken);
+          break;
+        }
+      }
       if(ctrace_return(c,s)){s=s->next;break;}
       CB yes=cblock(c),end=cblock(c),no=s->other?cblock(c):end;
       cstatement_condition(c,s->expr,yes,no,s->loc);
