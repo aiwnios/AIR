@@ -74,8 +74,10 @@ static int air_slp_f32_addr(const AirFunction *f, const AirBlock *b,
         unsigned sh_id = swap ? a : rhs;
         if (sh_id < b->start || sh_id >= b->end) continue;
         const AirValue *sh = &f->v[sh_id];
-        if (sh->op == AIR_SHL && sh->b >= b->start && sh->b < b->end &&
-            f->v[sh->b].op == AIR_IMM && f->v[sh->b].imm == 2) {
+        if ((sh->op == AIR_SHL && sh->b >= b->start && sh->b < b->end &&
+             f->v[sh->b].op == AIR_IMM && f->v[sh->b].imm == 2) ||
+            (sh->op == AIR_MUL && sh->b >= b->start && sh->b < b->end &&
+             f->v[sh->b].op == AIR_IMM && f->v[sh->b].imm == 4)) {
           unsigned inner = sh->a;
           while (inner >= b->start && inner < b->end &&
                  (f->v[inner].op == AIR_COPY || f->v[inner].op == AIR_SEXT ||
@@ -298,9 +300,77 @@ static void air_slp_f32_block_uses(const AirFunction *f, const AirBlock *b,
     uses[b->result]++;
 }
 
+static int air_slp_f32_grow_v(AirFunction *w, unsigned add) {
+  if (w->nv + add <= w->vcap) return 1;
+  unsigned nc = w->vcap ? w->vcap * 2u : 256u;
+  while (nc < w->nv + add) nc *= 2u;
+  if (nc > AIR_MAX_VALUES) nc = AIR_MAX_VALUES;
+  if (w->nv + add > nc) return 0;
+  AirValue *p = (AirValue *)realloc(w->v, (size_t)nc * sizeof *p);
+  if (!p) return 0;
+  w->v = p;
+  w->vcap = nc;
+  return 1;
+}
+
+static int air_slp_f32_grow_b(AirFunction *w, unsigned add) {
+  if (w->nb + add <= w->bcap) return 1;
+  unsigned nc = w->bcap ? w->bcap * 2u : 32u;
+  while (nc < w->nb + add) nc *= 2u;
+  if (nc > AIR_MAX_BLOCKS) nc = AIR_MAX_BLOCKS;
+  if (w->nb + add > nc) return 0;
+  AirBlock *p = (AirBlock *)realloc(w->block, (size_t)nc * sizeof *p);
+  if (!p) return 0;
+  w->block = p;
+  w->bcap = nc;
+  return 1;
+}
+
+/* Clone pure value def-chain of `id` from block `b` into `w->v[w->nv..]`
+ * using `map[id - b->start]` to preserve DAG sharing. */
+static unsigned air_slp_f32_clone_val(AirFunction *w, const AirValue *orig_v,
+                                      const AirBlock *b, unsigned id,
+                                      unsigned *map, unsigned depth) {
+  if (depth > 12 || id < b->start || id >= b->end) return UINT_MAX;
+  unsigned rel = id - b->start;
+  if (map[rel] != UINT_MAX) return map[rel];
+  const AirValue *v = &orig_v[id];
+  switch (v->op) {
+  case AIR_IMM: case AIR_VGET: case AIR_FRAME_ADDR: case AIR_ARG:
+  case AIR_DATA_ADDR: case AIR_COPY: case AIR_SEXT: case AIR_ZEXT:
+  case AIR_NEG: case AIR_BNOT: case AIR_ADD: case AIR_SUB: case AIR_MUL:
+  case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR:
+  case AIR_SAR: case AIR_LOAD:
+    break;
+  default:
+    return UINT_MAX;
+  }
+  AirValue out = *v;
+  int ar = air_arity(v->op);
+  if (ar >= 1) {
+    out.a = air_slp_f32_clone_val(w, orig_v, b, v->a, map, depth + 1);
+    if (out.a == UINT_MAX) return UINT_MAX;
+  }
+  if (ar >= 2) {
+    out.b = air_slp_f32_clone_val(w, orig_v, b, v->b, map, depth + 1);
+    if (out.b == UINT_MAX) return UINT_MAX;
+  }
+  if (ar >= 3) {
+    out.c = air_slp_f32_clone_val(w, orig_v, b, v->c, map, depth + 1);
+    if (out.c == UINT_MAX) return UINT_MAX;
+  }
+  if (!air_slp_f32_grow_v(w, 1)) return UINT_MAX;
+  unsigned nid = w->nv++;
+  w->v[nid] = out;
+  map[rel] = nid;
+  return nid;
+}
+
 /* Attempt to pack 4-lane F32 mul-add/sub groups in-place (zero value/block
  * index shifts, so call_args and all CFG edges remain 100% intact).
- * Allocates up to 64 bytes of aligned frame scratch if any pack fires. */
+ * For pointer-to-pointer Pattern 2 where AA cannot prove disjointness, appends
+ * a 1-instruction overlap guard + SIMD block + scalar fallback block at the
+ * end of w (still keeping 0..f->nv-1 and 0..f->nb-1 unshifted). */
 static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget target) {
   int is_x64 = target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
   int is_arm64 = target == AIR_TARGET_AARCH64;
@@ -347,8 +417,9 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
   int64_t fsz = ((int64_t)w->frame_size + 15) & ~(int64_t)15;
   int64_t scratch = -(fsz + 64);
   unsigned packs = 0;
+  unsigned orig_nb = w->nb;
 
-  for (unsigned bk = 0; bk < w->nb; bk++) {
+  for (unsigned bk = 0; bk < orig_nb; bk++) {
     const AirBlock *b = &w->block[bk];
     if (b->end - b->start < 16) continue;
     air_slp_f32_block_uses(w, b, uses);
@@ -467,7 +538,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
         }
       }
 
-      /* --- Pattern 2: Disjoint in-place dst[0..3] += src[0..3] * coeff --- */
+      /* --- Pattern 2: dst[0..3] += src[0..3] * coeff (disjoint or guarded) --- */
       AirSlpFmaLane fl[4];
       if (air_slp_match_fma_lane(w, b, uses, i, &fl[0])) {
         unsigned got = 1;
@@ -486,53 +557,242 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
           AirAaAccess dst_acc, src_acc;
           int ok_aa = air_aa_access(&fa, f, fl[0].store, &dst_acc) &&
                       air_aa_access(&fa, f, fl[0].src_ld, &src_acc);
-          if (ok_aa) {
+          int same_loc = air_slp_f32_addr_step(&fl[0].dst, &fl[0].src, 0);
+          int disjoint = same_loc;
+          if (!disjoint && ok_aa) {
             dst_acc.width = 16; if (dst_acc.frame.known) dst_acc.frame.width = 16;
             src_acc.width = 16; if (src_acc.frame.known) src_acc.frame.width = 16;
-            int same_loc = air_slp_f32_addr_step(&fl[0].dst, &fl[0].src, 0);
-            if (same_loc || air_aa_access_disjoint(&dst_acc, &src_acc)) {
-              unsigned lo = fl[0].store, hi = fl[3].store;
-              for (unsigned k = 0; k < 4; k++) {
-                if (fl[k].dst_ld < lo) lo = fl[k].dst_ld;
-                if (fl[k].src_ld < lo) lo = fl[k].src_ld;
+            disjoint = air_aa_access_disjoint(&dst_acc, &src_acc);
+          }
+          unsigned lo = fl[0].store, hi = fl[3].store;
+          for (unsigned k = 0; k < 4; k++) {
+            if (fl[k].dst_ld < lo) lo = fl[k].dst_ld;
+            if (fl[k].src_ld < lo) lo = fl[k].src_ld;
+          }
+          if (disjoint && hi - lo < 256) {
+            uint8_t dead[256] = {0};
+            for (unsigned k = 0; k < 4; k++) {
+              dead[fl[k].store - lo] = 1;
+              dead[fl[k].add - lo] = 1;
+              dead[fl[k].dst_ld - lo] = 1;
+              dead[fl[k].mul - lo] = 1;
+              dead[fl[k].src_ld - lo] = 1;
+            }
+            unsigned dst_a0 = w->v[fl[0].store].a;
+            unsigned src_a0 = w->v[fl[0].src_ld].a;
+            unsigned c_id = fl[0].coeff;
+            unsigned min_pos = dst_a0;
+            if (src_a0 > min_pos) min_pos = src_a0;
+            if (c_id > min_pos) min_pos = c_id;
+            unsigned slots[8], nslots = 0;
+            for (unsigned p = min_pos + 1; p <= hi && nslots < 6; p++)
+              if (p >= lo && dead[p - lo]) slots[nslots++] = p;
+            if (nslots == 6 &&
+                air_slp_f32_span_safe(w, &fa, lo, hi, dead, &dst_acc, 0)) {
+              int line = w->v[hi].line;
+              for (unsigned p = lo; p <= hi; p++)
+                if (dead[p - lo])
+                  w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+              unsigned sp0 = slots[0];
+              w->v[sp0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 0), .line = line};
+              w->v[slots[1]] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp0, .b = c_id, .aux = 32 | 4, .line = line};
+              w->v[slots[2]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp0, .b = sp0, .c = sp0, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
+              unsigned t0 = slots[3];
+              w->v[t0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 32), .line = line};
+              w->v[slots[4]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = src_a0, .c = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+              w->v[slots[5]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = dst_a0, .b = t0, .c = t0, .aux = AIR_LANE_FADD | AIR_LANE_ACCUMULATE, .imm = 4, .line = line};
+              packs++;
+              i = hi;
+              air_slp_f32_block_uses(w, b, uses);
+            }
+          } else if (!disjoint && (b->exit == AIR_JMP || b->exit == AIR_JNZ) &&
+                     hi - lo < 256 && b->end - b->start <= 256 &&
+                     w->nb + 5 <= AIR_MAX_BLOCKS && w->nvars + 3 <= 1024) {
+            /* Guarded pointer-to-pointer 4xF32 SLP (e.g. stb_image_resize
+             * RGBA case-4 loops without restrict): verify no side effects
+             * before lo and no values from [b->start..hi] escape into
+             * [hi+1..b->end), then emit a 1-insn overlap check
+             * (uint64_t)(dst - src - 1) >= 15 -> SIMD block vs scalar copy. */
+            uint8_t dead[256] = {0};
+            for (unsigned k = 0; k < 4; k++) {
+              dead[fl[k].store - lo] = 1;
+              dead[fl[k].add - lo] = 1;
+              dead[fl[k].dst_ld - lo] = 1;
+              dead[fl[k].mul - lo] = 1;
+              dead[fl[k].src_ld - lo] = 1;
+            }
+            int clean = air_slp_f32_span_safe(w, &fa, lo, hi, dead, &dst_acc, 0);
+            /* For AIR_JNZ, exit result must be defined in [hi+1..b->end). */
+            if (b->exit == AIR_JNZ && (b->result <= hi || b->result >= b->end))
+              clean = 0;
+            /* Allow pure preamble ops + non-self-mutating VSETs (e.g.
+             * in_pixel_index = x*4, coeff = arr[...]) in [b->start..lo). */
+            uint64_t pre_vget_lo = 0;
+            for (unsigned p = b->start; p < lo && clean; p++) {
+              AirOp op = w->v[p].op;
+              if (op == AIR_VGET && w->v[p].imm < 64)
+                pre_vget_lo |= UINT64_C(1) << w->v[p].imm;
+              if (op == AIR_VSET) {
+                if (w->v[p].imm >= 64 || (pre_vget_lo & (UINT64_C(1) << w->v[p].imm)))
+                  clean = 0;
+                continue;
               }
-              if (hi - lo < 256) {
-                uint8_t dead[256] = {0};
-                for (unsigned k = 0; k < 4; k++) {
-                  dead[fl[k].store - lo] = 1;
-                  dead[fl[k].add - lo] = 1;
-                  dead[fl[k].dst_ld - lo] = 1;
-                  dead[fl[k].mul - lo] = 1;
-                  dead[fl[k].src_ld - lo] = 1;
+              if (op == AIR_STORE || op == AIR_CALL ||
+                  op == AIR_RAW_ASM || op == AIR_ATOMIC_RMW || op == AIR_ATOMIC_CAS ||
+                  op == AIR_MEMCPY_SMALL || op == AIR_MEMSET_SMALL ||
+                  op == AIR_V128_BIN_MEM || op == AIR_V128_LANE_MEM ||
+                  op == AIR_STACK_ALLOC || op == AIR_STACK_RESTORE ||
+                  op == AIR_BOUNDS_CHECK)
+                clean = 0;
+            }
+            for (unsigned p = hi + 1; p < b->end && clean; p++) {
+              const AirValue *tv = &w->v[p];
+              if (tv->op == AIR_CALL || tv->op == AIR_RAW_ASM || tv->op == AIR_LADDR)
+                { clean = 0; break; }
+              int ar = air_arity(tv->op);
+              if ((ar >= 1 && tv->a <= hi) || (ar >= 2 && tv->b <= hi) ||
+                  (ar >= 3 && tv->c <= hi))
+                clean = 0;
+            }
+            if (clean) {
+              AirBlock orig_b = *b;
+              int is_jnz = orig_b.exit == AIR_JNZ;
+              unsigned add_b = is_jnz ? 5u : 3u;
+              unsigned blen = orig_b.end - orig_b.start;
+              unsigned pre_len = lo - orig_b.start;
+              unsigned tail_len = orig_b.end - (hi + 1);
+              unsigned dst_a0 = w->v[fl[0].store].a;
+              unsigned src_a0 = w->v[fl[0].src_ld].a;
+              unsigned c_id = fl[0].coeff;
+              int line = w->v[hi].line;
+              /* Snapshot original block values before growing w->v. */
+              AirValue saved_v[256];
+              memcpy(saved_v, w->v + orig_b.start, blen * sizeof *saved_v);
+              /* Allocate 3 temporary AirVars for (dst_a0, src_a0, coeff). */
+              unsigned v_dst = w->nvars, v_src = w->nvars + 1, v_c = w->nvars + 2;
+              AirVar *new_vars = (AirVar *)malloc((size_t)(w->nvars + 3) * sizeof *new_vars);
+              unsigned map[256];
+              for (unsigned m = 0; m < blen; m++) map[m] = UINT_MAX;
+              unsigned saved_nv = w->nv;
+              if (new_vars && air_slp_f32_grow_b(w, add_b) &&
+                  air_slp_f32_grow_v(w, pre_len + blen + tail_len + 48)) {
+                if (w->nvars && w->vars)
+                  memcpy(new_vars, w->vars, (size_t)w->nvars * sizeof *new_vars);
+                new_vars[v_dst] = (AirVar){AIR_U64, 2};
+                new_vars[v_src] = (AirVar){AIR_U64, 2};
+                new_vars[v_c]   = (AirVar){AIR_F32, 2};
+                /* Layout:
+                 *   AIR_JMP: guard_bk, scal_bk, simd_bk
+                 *   AIR_JNZ: guard_bk, scal_bk, scal_fall(JMP bk+1), simd_bk, simd_fall(JMP bk+1) */
+                unsigned guard_bk = w->nb;
+                unsigned scal_bk = w->nb + 1;
+                unsigned simd_bk = is_jnz ? (w->nb + 3) : (w->nb + 2);
+                unsigned g_start = w->nv;
+                for (unsigned m = 0; m < pre_len; m++) {
+                  AirValue pv = saved_v[m];
+                  int ar = air_arity(pv.op);
+                  if (ar >= 1 && pv.a >= orig_b.start && pv.a < lo)
+                    pv.a = g_start + (pv.a - orig_b.start);
+                  if (ar >= 2 && pv.b >= orig_b.start && pv.b < lo)
+                    pv.b = g_start + (pv.b - orig_b.start);
+                  if (ar >= 3 && pv.c >= orig_b.start && pv.c < lo)
+                    pv.c = g_start + (pv.c - orig_b.start);
+                  map[m] = w->nv;
+                  w->v[w->nv++] = pv;
                 }
-                unsigned dst_a0 = w->v[fl[0].store].a;
-                unsigned src_a0 = w->v[fl[0].src_ld].a;
-                unsigned c_id = fl[0].coeff;
-                unsigned min_pos = dst_a0;
-                if (src_a0 > min_pos) min_pos = src_a0;
-                if (c_id > min_pos) min_pos = c_id;
-                unsigned slots[8], nslots = 0;
-                for (unsigned p = min_pos + 1; p <= hi && nslots < 6; p++)
-                  if (p >= lo && dead[p - lo]) slots[nslots++] = p;
-                if (nslots == 6 &&
-                    air_slp_f32_span_safe(w, &fa, lo, hi, dead, &dst_acc, 0)) {
-                  int line = w->v[hi].line;
-                  for (unsigned p = lo; p <= hi; p++)
-                    if (dead[p - lo])
-                      w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-                  unsigned sp0 = slots[0];
+                unsigned gd = air_slp_f32_clone_val(w, w->v, &orig_b, dst_a0, map, 0);
+                unsigned gs = air_slp_f32_clone_val(w, w->v, &orig_b, src_a0, map, 0);
+                unsigned gc = air_slp_f32_clone_val(w, w->v, &orig_b, c_id, map, 0);
+                if (gd != UINT_MAX && gs != UINT_MAX && gc != UINT_MAX &&
+                    w->v[gd].type == w->v[gs].type &&
+                    air_int_width(w->v[gd].type) == 64 &&
+                    air_slp_f32_grow_v(w, blen + tail_len + 24)) {
+                  AirType pt = w->v[gd].type;
+                  new_vars[v_dst].type = pt;
+                  new_vars[v_src].type = pt;
+                  w->v[w->nv++] = (AirValue){.op = AIR_VSET, .type = pt, .a = gd, .imm = v_dst, .line = line};
+                  w->v[w->nv++] = (AirValue){.op = AIR_VSET, .type = pt, .a = gs, .imm = v_src, .line = line};
+                  w->v[w->nv++] = (AirValue){.op = AIR_VSET, .type = AIR_F32, .a = gc, .imm = v_c, .line = line};
+                  unsigned diff = w->nv++;
+                  w->v[diff] = (AirValue){.op = AIR_SUB, .type = pt, .a = gd, .b = gs, .line = line};
+                  unsigned one = w->nv++;
+                  w->v[one] = (AirValue){.op = AIR_IMM, .type = pt, .imm = 1, .line = line};
+                  unsigned dm1 = w->nv++;
+                  w->v[dm1] = (AirValue){.op = AIR_SUB, .type = pt, .a = diff, .b = one, .line = line};
+                  unsigned k15 = w->nv++;
+                  w->v[k15] = (AirValue){.op = AIR_IMM, .type = pt, .imm = 15, .line = line};
+                  unsigned okc = w->nv++;
+                  w->v[okc] = (AirValue){.op = AIR_ICMP, .type = AIR_BOOL, .a = dm1, .b = k15, .aux = AIR_CC_UGE, .line = line};
+                  unsigned g_end = w->nv;
+                  /* 2) Scalar fallback block at scal_bk (exact copy of orig_b) */
+                  unsigned sc_start = w->nv;
+                  for (unsigned m = 0; m < blen; m++) {
+                    AirValue sv = saved_v[m];
+                    int ar = air_arity(sv.op);
+                    if (ar >= 1 && sv.a >= orig_b.start && sv.a < orig_b.end)
+                      sv.a = sc_start + (sv.a - orig_b.start);
+                    if (ar >= 2 && sv.b >= orig_b.start && sv.b < orig_b.end)
+                      sv.b = sc_start + (sv.b - orig_b.start);
+                    if (ar >= 3 && sv.c >= orig_b.start && sv.c < orig_b.end)
+                      sv.c = sc_start + (sv.c - orig_b.start);
+                    w->v[w->nv++] = sv;
+                  }
+                  unsigned sc_end = w->nv;
+                  unsigned sc_res = is_jnz ? (sc_start + (orig_b.result - orig_b.start)) : orig_b.result;
+                  /* 3) SIMD fast block at simd_bk */
+                  unsigned sm_start = w->nv;
+                  unsigned rd = w->nv++;
+                  w->v[rd] = (AirValue){.op = AIR_VGET, .type = pt, .imm = v_dst, .line = line};
+                  unsigned rs = w->nv++;
+                  w->v[rs] = (AirValue){.op = AIR_VGET, .type = pt, .imm = v_src, .line = line};
+                  unsigned rc = w->nv++;
+                  w->v[rc] = (AirValue){.op = AIR_VGET, .type = AIR_F32, .imm = v_c, .line = line};
+                  unsigned sp0 = w->nv++;
                   w->v[sp0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 0), .line = line};
-                  w->v[slots[1]] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp0, .b = c_id, .aux = 32 | 4, .line = line};
-                  w->v[slots[2]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp0, .b = sp0, .c = sp0, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
-                  unsigned t0 = slots[3];
+                  w->v[w->nv++] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp0, .b = rc, .aux = 32 | 4, .line = line};
+                  w->v[w->nv++] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp0, .b = sp0, .c = sp0, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
+                  unsigned t0 = w->nv++;
                   w->v[t0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 32), .line = line};
-                  w->v[slots[4]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = src_a0, .c = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
-                  w->v[slots[5]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = dst_a0, .b = t0, .c = t0, .aux = AIR_LANE_FADD | AIR_LANE_ACCUMULATE, .imm = 4, .line = line};
+                  w->v[w->nv++] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = rs, .c = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+                  w->v[w->nv++] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = rd, .b = t0, .c = t0, .aux = AIR_LANE_FADD | AIR_LANE_ACCUMULATE, .imm = 4, .line = line};
+                  unsigned tail_base = w->nv;
+                  for (unsigned m = 0; m < tail_len; m++) {
+                    AirValue tv = saved_v[(hi + 1 - orig_b.start) + m];
+                    int ar = air_arity(tv.op);
+                    if (ar >= 1 && tv.a > hi && tv.a < orig_b.end)
+                      tv.a = tail_base + (tv.a - (hi + 1));
+                    if (ar >= 2 && tv.b > hi && tv.b < orig_b.end)
+                      tv.b = tail_base + (tv.b - (hi + 1));
+                    if (ar >= 3 && tv.c > hi && tv.c < orig_b.end)
+                      tv.c = tail_base + (tv.c - (hi + 1));
+                    w->v[w->nv++] = tv;
+                  }
+                  unsigned sm_end = w->nv;
+                  unsigned sm_res = is_jnz ? (tail_base + (orig_b.result - (hi + 1))) : orig_b.result;
+                  /* Commit blocks & vars; NOP out original block bk and jump to guard_bk. */
+                  for (unsigned p = orig_b.start; p < orig_b.end; p++)
+                    w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+                  w->block[bk].exit = AIR_JMP;
+                  w->block[bk].result = 0;
+                  w->block[bk].target = guard_bk;
+                  w->block[guard_bk] = (AirBlock){.start = g_start, .end = g_end, .exit = AIR_JNZ, .result = okc, .target = simd_bk, .line = line};
+                  w->block[scal_bk]  = (AirBlock){.start = sc_start, .end = sc_end, .exit = orig_b.exit, .result = sc_res, .target = orig_b.target, .line = orig_b.line};
+                  if (is_jnz)
+                    w->block[scal_bk + 1] = (AirBlock){.start = sc_end, .end = sc_end, .exit = AIR_JMP, .target = bk + 1, .line = orig_b.line};
+                  w->block[simd_bk]  = (AirBlock){.start = sm_start, .end = sm_end, .exit = orig_b.exit, .result = sm_res, .target = orig_b.target, .line = orig_b.line};
+                  if (is_jnz)
+                    w->block[simd_bk + 1] = (AirBlock){.start = sm_end, .end = sm_end, .exit = AIR_JMP, .target = bk + 1, .line = orig_b.line};
+                  w->nb += add_b;
+                  if (w->vars != f->vars) free((void *)w->vars);
+                  w->vars = new_vars;
+                  w->nvars += 3;
+                  w->varcap = w->nvars;
                   packs++;
-                  i = hi;
-                  air_slp_f32_block_uses(w, b, uses);
+                  break; /* done with block bk */
                 }
+                w->nv = saved_nv;
               }
+              free(new_vars);
             }
           }
         }
@@ -543,13 +803,15 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
   free(uses);
   air_aa_facts_dispose(&fa);
   if (!packs) {
-    free(nv); free(nb);
+    if (w->vars != f->vars) free((void *)w->vars);
+    free(w->v); free(w->block);
     *w = (AirFunction){0};
     return 0;
   }
   w->frame_size = (unsigned)(fsz + 64);
   if (!air_valid(w)) {
-    free(nv); free(nb);
+    if (w->vars != f->vars) free((void *)w->vars);
+    free(w->v); free(w->block);
     *w = (AirFunction){0};
     return 0;
   }

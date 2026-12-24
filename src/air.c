@@ -126,11 +126,18 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (vectorize && f->loop_vectorize && !air_target_no_sse(f, target)) {
     AirFunction widened;
     if (air_vectorize_counted_loop(f,&widened,target)) {
-      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1);
+      AirFunction packed;
+      int use_packed = widened.is_aot && air_slp_f32_pack(&widened, &packed, target);
+      int ok=compile_impl(target, use_packed ? &packed : &widened,out,relocs,error,legalize,0,1);
+      if (use_packed) {
+        if (packed.vars != widened.vars) free((void *)packed.vars);
+        free(packed.v);
+        free(packed.block);
+      }
       free(widened.v);
       free(widened.block);
       if (ok) {
-        f->x64_frame_base_disp=widened.x64_frame_base_disp;
+        f->x64_frame_base_disp = use_packed ? packed.x64_frame_base_disp : widened.x64_frame_base_disp;
         return 1;
       }
       if (error) *error=(AirCompileError){0}; /* Optional opt-in transform. */
@@ -194,6 +201,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     AirFunction packed;
     if (air_slp_f32_pack(f, &packed, target)) {
       int ok = compile_impl(target, &packed, out, relocs, error, legalize, 0, 1);
+      if (packed.vars != f->vars) free((void *)packed.vars);
       free(packed.v);
       free(packed.block);
       if (ok) {
