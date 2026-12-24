@@ -753,6 +753,9 @@ static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
      separate ordinary C object, changed only by that asm's writeback. */
   for(size_t n=0;n<p->nparams;n++)if(!p->omit_initial[n])args[n]=cexpr(c,p->args[n]);
   CHome *outer=c->homes;
+#if AIR_EXPERIMENTAL_C23_HOME_VECTOR
+  size_t outer_count=c->home_count;
+#endif
   CInlineActive active={p->fn,c->inline_active};
   c->inline_active=&active;
   for(size_t n=0;n<p->nparams;n++){
@@ -772,7 +775,11 @@ static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
   CV result=p->structured?cinline_cfg_lower(c,call,p):
     p->assembly&&p->assembly->assembly->labels.len?
     cinline_goto(c,call,p,which):cinline_result(c,call,p->ret);
+#if AIR_EXPERIMENTAL_C23_HOME_VECTOR
+  chome_restore(c,outer,outer_count);
+#else
   c->homes=outer;
+#endif
   c->inline_active=active.parent;
   return result;
 }

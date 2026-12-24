@@ -122,6 +122,10 @@ add_library(air STATIC src/abi_profile.c src/air.c src/slp.c src/cpu.c src/bc_vm
 # Only this backend's shared optimizer is affected, not RISC or cheap JIT.
 option(AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST "x64 AOT: prove direct repeated tests over backward-layout edges" OFF)
 option(AIR_EXPERIMENTAL_GUARDED_UNROLL "x64 AOT: unroll proved counted loops retaining cold trap edges" OFF)
+option(AIR_EXPERIMENTAL_C23_HOME_VECTOR "C23: sorted vector for large local-home binding stacks" ON)
+if(AIR_EXPERIMENTAL_C23_HOME_VECTOR)
+  set_property(SOURCE c23/frontend/emit_cir.c APPEND PROPERTY COMPILE_DEFINITIONS AIR_EXPERIMENTAL_C23_HOME_VECTOR=1)
+endif()
 if(AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST)
   set_property(SOURCE src/x64_sysv.c APPEND PROPERTY COMPILE_DEFINITIONS AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST=1)
 endif()
@@ -823,6 +827,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_inline COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_inline.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+      add_test(NAME air_c23_home_index COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/home_index.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_branchy_inline COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/branchy_inline.py"
         "$<TARGET_FILE:aircc>")
