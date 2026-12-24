@@ -20,11 +20,20 @@ enum {
    * pass still requires the ordinary private-frame and effect proof. */
   AIR_SLP_FMA_NONTRAPPING = 4u
 };
+typedef struct {
+  unsigned max_packs;  /* 0 = default (16). */
+  unsigned window;     /* 0 = default (512, clamped to <= 512). */
+  unsigned max_values; /* 0 = default (4096, clamped to <= 4096). */
+} AirSlpFrameCaps;
+
 /* Opt-in in-place transform of valid, writable AIR. Returns count of 16-byte
  * straight-line packs. No allocation, no CFG changes, no change on miss.
  * Call BEFORE normal compilation. Unsupported targets decline. */
 unsigned air_slp_pack_frame(AirTarget target, AirFunction *f,
                             unsigned certificate);
+unsigned air_slp_pack_frame_ex(AirTarget target, AirFunction *f,
+                               unsigned certificate,
+                               const AirSlpFrameCaps *caps);
 #ifdef __cplusplus
 }
 #endif

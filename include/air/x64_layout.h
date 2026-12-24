@@ -893,7 +893,7 @@ static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
   for (unsigned i = 0; i < f->nv; i++) {
     const AirValue *m = &f->v[i];
     if (!a->last[i] || (m->op != AIR_LOAD && m->op != AIR_STORE) ||
-        m->a >= i || i - m->a > 12 ||
+        m->a >= i || i - m->a > 32 ||
         a->last[m->a] != i + 1 || (m->op == AIR_STORE && m->a == m->b))
       continue;
     /* Every form below starts from a non-degenerate full-width AIR_ADD
@@ -907,7 +907,7 @@ static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
     int32_t ignored;
     int disp = x64_displaced_address(f, m->a, &d.base, &ignored);
     if (!disp && ((m->aux & 32) || !x64_scaled_address(f, m->a, &d))) continue;
-    if (d.shift != UINT32_MAX && (i - d.shift > 16 ||
+    if (d.shift != UINT32_MAX && (i - d.shift > 48 ||
         a->last[d.shift] != m->a + 1 || (m->op == AIR_STORE && m->b == d.shift))) {
       /* The shift is shared; it can remain as an unscaled input. */
       const AirValue *add = &f->v[m->a];
@@ -1498,13 +1498,14 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   }
 
   /* Callee-saved GPRs still free after AirVar/frame promotion. A block-local
-   * value that has to survive a call can use one instead of spilling; the
-   * prologue already saves every register named by saved_gprs. Raw asm can
-   * name arbitrary registers, so it keeps the historical spill policy. */
+   * value that has to survive a call can use one instead of spilling at every
+   * tier (including Tier 0/1); leaf functions never touch cs_ssa so they pay
+   * zero prologue saves. Raw asm can name arbitrary registers, so it keeps
+   * the historical spill policy. */
   int cs_ssa[16], n_cs_ssa = 0;
   unsigned cs_until[16] = {0};
   uint16_t cs_ssa_used = 0;
-  if (!f->nasms && (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC)) {
+  if (!f->nasms) {
     for (int ci = 0; ci < n_cs; ci++) {
       int r = avail_cs[ci];
       if (a->saved_gprs & (1u << (unsigned)r)) continue;

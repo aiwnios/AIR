@@ -234,13 +234,13 @@ static int fma_lane(const AirFunction *f,const uint8_t *uses,unsigned id,Lane *p
   return 1;
 }
 static unsigned pack(AirFunction *f,const uint8_t *uses,const AirBlock *b,
-                     unsigned id,int arith,int fma_ok) {
+                     unsigned id,int arith,int fma_ok,unsigned win_lim) {
   Lane v[16];
   int fused=fma_ok&&fma_lane(f,uses,id,&v[0]);
   if(!fused&&!lane(f,uses,id,&v[0],arith))
     return 0;
   unsigned n = 16 / v[0].width, got = 1, lo = id, hi = id;
-  for (unsigned i = id + 1; got < n && i < b->end && i - id < WINDOW; i++) {
+  for (unsigned i = id + 1; got < n && i < b->end && i - id < win_lim; i++) {
     if (f->v[i].op != AIR_STORE)
       continue;
     Lane *p = &v[got];
@@ -265,7 +265,7 @@ static unsigned pack(AirFunction *f,const uint8_t *uses,const AirBlock *b,
     for (unsigned k = 0; k < (fused?3u:2u); k++)
       if (v[j].ld[k] < lo)
         lo = v[j].ld[k];
-  if (lo < b->start || hi - lo >= WINDOW)
+  if (lo < b->start || hi - lo >= win_lim)
     return 0;
   /* Disallow all cross-lane read-after-write dependences. Equal bases are
    * lane-wise in-place and safe. Two read-only sources may overlap. */
@@ -326,7 +326,13 @@ static unsigned pack(AirFunction *f,const uint8_t *uses,const AirBlock *b,
   }
   return hi + 1;
 }
-unsigned air_slp_pack_frame(AirTarget target, AirFunction *f, unsigned cert) {
+unsigned air_slp_pack_frame_ex(AirTarget target, AirFunction *f, unsigned cert,
+                               const AirSlpFrameCaps *caps) {
+  unsigned max_packs = (caps && caps->max_packs) ? caps->max_packs : MAX_PACKS;
+  unsigned win_lim = (caps && caps->window && caps->window < WINDOW)
+                         ? caps->window : WINDOW;
+  unsigned max_vals = (caps && caps->max_values && caps->max_values < MAX_VALUES)
+                          ? caps->max_values : MAX_VALUES;
   int is_wasm = (target == AIR_TARGET_WASM64 || target == AIR_TARGET_WASM32);
   if (!(cert & AIR_SLP_PLAIN_FRAME) ||
       (cert & ~(AIR_SLP_PLAIN_FRAME | AIR_SLP_LANE_ARITH | AIR_SLP_FMA_NONTRAPPING)) || !f ||
@@ -334,7 +340,7 @@ unsigned air_slp_pack_frame(AirTarget target, AirFunction *f, unsigned cert) {
        target != AIR_TARGET_AARCH64 && !is_wasm) ||
       (is_wasm && !(f->target_features & AIR_FEATURE_SIMD128)) ||
       !f->v || !f->block || f->argc > 128 || f->nswitches || f->nswitch_cases ||
-      !f->nv || f->nv > MAX_VALUES || !f->nb || f->nb > MAX_BLOCKS ||
+      !f->nv || f->nv > max_vals || !f->nb || f->nb > MAX_BLOCKS ||
       f->frame_size < 16 ||
       ((target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64) &&
        f->x64_no_sse) || f->x64_gnu_setjmp ||
@@ -349,14 +355,15 @@ unsigned air_slp_pack_frame(AirTarget target, AirFunction *f, unsigned cert) {
   int arith = (cert & AIR_SLP_LANE_ARITH) && target != AIR_TARGET_AARCH64;
   int fma_ok = (cert & AIR_SLP_FMA_NONTRAPPING) &&
                ((target == AIR_TARGET_X64_SYSV &&
-                 (f->target_features & AIR_FEATURE_X64_FMA3_AOT)) ||
+                 ((f->target_features & AIR_FEATURE_X64_FMA3_AOT) ||
+                  (!f->is_aot && (f->target_features & AIR_FEATURE_FMA3)))) ||
                 (is_wasm && (f->target_features & AIR_FEATURE_RELAXED_SIMD)));
   unsigned packs = 0;
-  for (unsigned k = 0; k < f->nb && packs < MAX_PACKS; k++) {
+  for (unsigned k = 0; k < f->nb && packs < max_packs; k++) {
     const AirBlock *b = &f->block[k];
-    for (unsigned i = b->start; i < b->end && packs < MAX_PACKS; i++)
+    for (unsigned i = b->start; i < b->end && packs < max_packs; i++)
       if (f->v[i].op == AIR_STORE) {
-        unsigned next = pack(f, uses, b, i, arith,fma_ok);
+        unsigned next = pack(f, uses, b, i, arith, fma_ok, win_lim);
         if (next) {
           ++packs;
           i = next - 1;
@@ -364,4 +371,8 @@ unsigned air_slp_pack_frame(AirTarget target, AirFunction *f, unsigned cert) {
       }
   }
   return packs;
+}
+
+unsigned air_slp_pack_frame(AirTarget target, AirFunction *f, unsigned cert) {
+  return air_slp_pack_frame_ex(target, f, cert, NULL);
 }

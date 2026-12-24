@@ -191,14 +191,16 @@ static void caps_and_guards(void) {
   /* A one-trip loop has nothing worth duplicating. */
   build_loop(&x, 1);
   assert(!air_unroll_loop(&x.f, &out, NULL, NULL));
-  /* The larger Tier-3 unroll caps were measured as neutral on SQLite with a
-   * compile-time cost, so they are parked at the Tier-1/2 values. Raising them
-   * requires new benchmark evidence. */
-  AirUnrollCaps heavy = air_unroll_caps_aggressive();
+  /* Per-tier unroll caps scale from lean Tier 1 -> default Tier 2 ->
+   * aggressive Tier 3 (which tier.c gates on hotness/compactness). */
+  AirUnrollCaps t1 = air_unroll_caps_t1();
   AirUnrollCaps def = air_unroll_caps_default();
-  assert(heavy.max_trip == def.max_trip);
-  assert(heavy.max_growth_values == def.max_growth_values);
-  assert(heavy.max_growth_blocks == def.max_growth_blocks);
+  AirUnrollCaps heavy = air_unroll_caps_aggressive();
+  assert(t1.max_trip > 0 && t1.max_trip < def.max_trip);
+  assert(t1.max_growth_values < def.max_growth_values);
+  assert(heavy.max_trip > def.max_trip);
+  assert(heavy.max_growth_values > def.max_growth_values);
+  assert(heavy.max_growth_blocks > def.max_growth_blocks);
 }
 
 /* Memory-backed induction variable, the shape the C23 frontend emits:

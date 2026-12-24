@@ -3,6 +3,7 @@
 #include "air/x64_layout.h"
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
+#include "air/block_tco.h"
 #include "cfg_slot_branches.inc"
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
 #include "air/block_unroll.h"
@@ -196,6 +197,7 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
   }
 #endif
   ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode, NULL);
+  if (ok && f->ncalls) (void)air_mark_sibling_tail_calls(f);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);
   air_release_allocation(&a);

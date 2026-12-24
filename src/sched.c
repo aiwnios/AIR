@@ -4036,20 +4036,25 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
         unsigned we = ws + win_max < reg_end ? ws + win_max : reg_end;
         unsigned wlen = we - ws;
         if (wlen < 4) continue;
-        if (mode == AIR_SCHED_MODE_FAST && wlen <= SCHED_WINDOW_FAST) {
-          /* In Tier-1 FAST mode, skip scheduling windows that have no
-           * multi-cycle ops and comfortable register pressure (peak_live < limit - 3),
-           * since list scheduling cannot reduce latency stalls or spills there. */
+        if (mode == AIR_SCHED_MODE_FAST && wlen <= SCHED_WINDOW_FAST &&
+            !tgt->hazard_certs) {
+          /* Compute peak live GPR/FPR pressure across this window in O(wlen).
+           * On OoO superscalar targets (!prefer_latency: x86-64, AArch64, s390x),
+           * hardware register renaming and the ROB already hide multi-cycle
+           * load/mul latency dynamically; O(N^2) pre-RA list scheduling only pays
+           * off when live pressure actually exceeds the register pool and would
+           * cause spills. Skipping low-pressure windows saves compile time AND
+           * preserves producer-consumer adjacency for x64 addressing-mode folding.
+           * In-order / VLIW targets (prefer_latency: RV64, E2K) still schedule
+           * whenever multi-cycle ops are present. */
           int has_multi_cycle = 0;
           uint8_t die_g[SCHED_WINDOW_FAST] = {0}, die_f[SCHED_WINDOW_FAST] = {0};
           int live_g = 0, live_f = 0, peak_g = 0, peak_f = 0;
           unsigned wlo = b->start + ws, whi = b->start + we;
           for (unsigned idx = 0; idx < wlen; idx++) {
-            live_g -= die_g[idx];
-            live_f -= die_f[idx];
             unsigned gid = wlo + idx;
             const AirValue *wv = &f->v[gid];
-            if (op_latency(wv, tgt) > tgt->lat_alu) {
+            if (tgt->prefer_latency && op_latency(wv, tgt) > tgt->lat_alu) {
               has_multi_cycle = 1;
               break;
             }
@@ -4064,11 +4069,31 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
               unsigned lu = last_use[(wlo - b->start) + idx];
               if (lu > gid + 1 && lu - 1 < whi) die_f[lu - 1 - wlo]++;
             }
+            /* An operand whose last use is at `idx` stays live through the
+             * definition of `idx`, so release dying registers after recording
+             * the peak. */
+            live_g -= die_g[idx];
+            live_f -= die_f[idx];
           }
-          if (!has_multi_cycle &&
-              peak_g + 3 < (int)tgt->gpr_limit &&
-              peak_f + 3 < (int)tgt->fpr_limit)
+          int ooo_under_budget = !tgt->prefer_latency &&
+                                 peak_g <= (int)tgt->gpr_limit &&
+                                 peak_f <= (int)tgt->fpr_limit;
+          int ino_trivial = tgt->prefer_latency && !has_multi_cycle &&
+                            peak_g + 3 < (int)tgt->gpr_limit &&
+                            peak_f + 3 < (int)tgt->fpr_limit;
+          if (ooo_under_budget || ino_trivial) {
+            if (stats) {
+              if ((unsigned)peak_g > stats->peak_gpr_before)
+                stats->peak_gpr_before = (unsigned)peak_g;
+              if ((unsigned)peak_g > stats->peak_gpr_after)
+                stats->peak_gpr_after = (unsigned)peak_g;
+              if ((unsigned)peak_f > stats->peak_fpr_before)
+                stats->peak_fpr_before = (unsigned)peak_f;
+              if ((unsigned)peak_f > stats->peak_fpr_after)
+                stats->peak_fpr_after = (unsigned)peak_f;
+            }
             continue;
+          }
         }
         unsigned skipped_before = stats ? stats->cert_edges_skipped : 0;
         unsigned cyc = 0;

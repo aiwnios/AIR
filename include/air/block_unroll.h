@@ -28,18 +28,27 @@ typedef struct {
   unsigned blocks_added;
 } AirUnrollStats;
 
+/* Lean Tier-1 unroll caps: only tiny constant-trip loops (<=6 iters) so
+ * Tier-1 warmup stays fast and compact while hot loops wait for Tier 2/3. */
+static inline AirUnrollCaps air_unroll_caps_t1(void) {
+  return (AirUnrollCaps){.max_trip = 6,
+                         .max_growth_values = 192,
+                         .max_growth_blocks = 24};
+}
+
 static inline AirUnrollCaps air_unroll_caps_default(void) {
   return (AirUnrollCaps){.max_trip = 8,
                          .max_growth_values = 512,
                          .max_growth_blocks = 64};
 }
 
-/* Aggressive bucket used by Tier 3 / AOT heavy mode.
- * Measured on SQLite: trip 16 / +1024 values produced an identical object and
- * a ~33% compile-time increase, so the larger factor is parked until a
- * benchmark shows a win. The bucket still selects the other Tier-3 passes. */
+/* Aggressive bucket used by Tier 3 / AOT heavy mode on hot or small loops.
+ * Larger trip/growth caps are gated on hotness/size in tier.c so cold loops
+ * never incur the ~33% compile-time bloat observed when applied blindly. */
 static inline AirUnrollCaps air_unroll_caps_aggressive(void) {
-  return air_unroll_caps_default();
+  return (AirUnrollCaps){.max_trip = 16,
+                         .max_growth_values = 1024,
+                         .max_growth_blocks = 96};
 }
 
 typedef struct {

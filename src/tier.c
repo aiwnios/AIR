@@ -1342,9 +1342,15 @@ static void *tier_promote_t2(AirTierEntry *te) {
   return tier_promote_t2_impl(te, 0, AIR_TIER_REASON_COUNTDOWN);
 }
 
-static AirUnrollCaps tier_t3_unroll_caps(const AirTierEntry *te) {
+static AirUnrollCaps tier_t3_unroll_caps(const AirTierEntry *te, const AirFunction *f) {
   AirUnrollCaps caps = te->t3_unroll_caps;
-  if (!caps.max_trip) caps = air_unroll_caps_aggressive();
+  if (!caps.max_trip) {
+    /* Only apply aggressive trip=16 unrolling to compact or PGO-hot functions
+     * so large cold functions avoid compile-time and I-cache bloat. */
+    caps = (f && (f->nv <= 128 || f->block_counts != NULL))
+               ? air_unroll_caps_aggressive()
+               : air_unroll_caps_default();
+  }
   return caps;
 }
 
@@ -1446,14 +1452,14 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
       opt_f->loop_vectorize_unroll =
           te->vectorize_unroll ? te->vectorize_unroll : 4;
       opt_f->loop_vectorize_max_values =
-          te->vectorize_max_values ? te->vectorize_max_values : 1024;
-      opt_f->loop_vectorize_max_loops = 4;
-      opt_f->loop_vectorize_max_total = 4096;
+          te->vectorize_max_values ? te->vectorize_max_values : 2048;
+      opt_f->loop_vectorize_max_loops = 8;
+      opt_f->loop_vectorize_max_total = 8192;
       (void)tier_vectorize_function(te, opt_f, &stats, &have_real_pgo, &live_hints);
     }
     /* Unroll before the first simplify: loop rotation can move the preheader
      * edge away from the header and defeat the canonical-shape proof. */
-    AirUnrollCaps caps = tier_t3_unroll_caps(te);
+    AirUnrollCaps caps = tier_t3_unroll_caps(te, opt_f);
     tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints, &caps, NULL);
     ok = air_optimize_target(opt_f, &alloc, 1);
   }
@@ -1814,9 +1820,12 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
   }
 
   /* Unroll before counter instrumentation and keep orig_block_map so Tier 2
-   * folds unrolled Tier-1 counters back onto te->f's original block indices. */
+   * folds unrolled Tier-1 counters back onto te->f's original block indices.
+   * Use lean T1 caps when caller didn't override te->unroll_caps. */
   if (ok) {
-    tier_unroll_function(te, &f, &pre_stats, NULL, NULL, NULL,
+    AirUnrollCaps t1_caps = te->unroll_caps.max_trip ? te->unroll_caps
+                                                     : air_unroll_caps_t1();
+    tier_unroll_function(te, &f, &pre_stats, NULL, NULL, &t1_caps,
                          pre_stats.vectorized_loops ? NULL : &pgo_orig_map);
   }
 
@@ -2122,7 +2131,12 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
     }
   }
 
-  /* Compile Tier-0 baseline from a clone so te->f stays clean for T1/T2. */
+  /* Compile Tier-0 baseline from a clone so te->f stays clean for T1/T2.
+   * Promote disjoint local scalar frame slots and enable the O(N) 8-slot
+   * frame-reload cache even at Tier 0: both are linear-time with zero heap
+   * bloat, and keeping loop IVs/locals in registers prevents Tier-0 loops
+   * from running slower than an interpreter. Full SSA/LICM/scheduling stay
+   * deferred to T1/T2. */
   tier_tel_begin(te);
   AirFunction t0_f = {0};
   AirFunction legalized = {0};
@@ -2131,10 +2145,11 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
   AirMachineCode code = {0};
   AirRelocs relocs = {0};
   int ok = air_function_clone(&te->f, &t0_f);
+  if (ok) (void)air_promote_scalar_frame_slots(&t0_f);
   if (ok && !tier_legalize_if_needed(target, &t0_f, &legalized, &used_legalized))
     ok = 0;
   AirFunction *opt_f = used_legalized ? &legalized : &t0_f;
-  if (ok) ok = air_optimize_target(opt_f, &alloc, 0);
+  if (ok) ok = air_optimize_target(opt_f, &alloc, 1);
   /* Tier-0 stays the baseline: no SSA/mem2reg here. Scoped mem2reg runs only
    * on the T1/T2 promotion paths (tier_promote_t1_impl/tier_promote_t2_impl)
    * after inlining, where it is bounded and profitable. */

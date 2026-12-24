@@ -2053,6 +2053,15 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   alloc->has_calls = 0;
   int slot_diamond = 0, edge_candidate = 0;
   int opaque_edges = f->nasms != 0;
+  /* Zero-heap O(1)-clear intra-block CSE table for pure SSA ops.
+   * Why: Tier-1 / AOT x86-64 bypass heavy AEGraph saturation, so a tiny
+   * generation-stamped 128-slot hash table eliminates duplicate address math,
+   * shifts, and compares in O(N) across every target without heap churn. */
+  enum { AIR_CSE_SLOTS = 128, AIR_CSE_MASK = AIR_CSE_SLOTS - 1 };
+  unsigned cse_id[AIR_CSE_SLOTS];
+  uint16_t cse_gen[AIR_CSE_SLOTS];
+  uint16_t cse_epoch = 0;
+  memset(cse_gen, 0, sizeof cse_gen);
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *b = &f->block[k];
     unsigned forward_from = b->start;
@@ -2060,6 +2069,10 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     AirReloadCache cache;
     AirLocalUses local={alloc->reg,b->start,b->end,0};
     cache.count=cache.next=0;
+    if (++cse_epoch == 0) {
+      memset(cse_gen, 0, sizeof cse_gen);
+      cse_epoch = 1;
+    }
     for (unsigned i = b->start; i < b->end; i++) {
       AirValue *v = &f->v[i];
       source[i] = i;
@@ -2375,6 +2388,64 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
         if(source[i]==i && v->op==AIR_ZERO && !air_is_float_type(v->type) &&
            f->v[v->a].op==AIR_ICMP && air_local_only_user(&local,f,b,v->a,i))
           air_canonical_zero_icmp(f,&local,v);
+      }
+      if (allow_frame_reload && source[i] == i) {
+        AirOp cop = v->op;
+        int cse_arity = 0, cse_comm = 0;
+        switch (cop) {
+        case AIR_NEG: case AIR_BNOT: case AIR_ZERO: case AIR_SEXT:
+        case AIR_ZEXT: case AIR_FNEG: case AIR_FABS: case AIR_BITCAST_I2F:
+        case AIR_BITCAST_F2I: case AIR_I2F: case AIR_U2F: case AIR_FCONVERT:
+          cse_arity = 1;
+          break;
+        case AIR_ADD: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
+        case AIR_FADD: case AIR_FMUL:
+          cse_arity = 2; cse_comm = 1;
+          break;
+        case AIR_ICMP:
+          cse_arity = 2;
+          cse_comm = (v->aux == AIR_CC_EQ || v->aux == AIR_CC_NE);
+          break;
+        case AIR_SUB: case AIR_SHL: case AIR_SHR: case AIR_SAR:
+        case AIR_FCMP: case AIR_FSUB:
+          cse_arity = 2;
+          break;
+        default:
+          break;
+        }
+        if (cse_arity) {
+          unsigned oa = v->a;
+          unsigned ob = cse_arity == 2 ? v->b : 0u;
+          if (cse_comm && oa > ob) { unsigned t = oa; oa = ob; ob = t; }
+          uint32_t h = (uint32_t)cop * 2654435761u ^
+                       (uint32_t)v->type * 2246822519u ^
+                       (uint32_t)v->aux * 3266489917u ^
+                       oa * 668265263u ^ ob * 374761393u;
+          h ^= h >> 16;
+          unsigned hit = UINT32_MAX;
+          for (unsigned probe = 0; probe < 4u; probe++) {
+            unsigned slot = (h + probe) & AIR_CSE_MASK;
+            if (cse_gen[slot] != cse_epoch) {
+              cse_gen[slot] = cse_epoch;
+              cse_id[slot] = i;
+              break;
+            }
+            unsigned cand = cse_id[slot];
+            const AirValue *cv = &f->v[cand];
+            if (cv->op == cop && cv->type == v->type && cv->aux == v->aux) {
+              unsigned ca = cv->a;
+              unsigned cb = cse_arity == 2 ? cv->b : 0u;
+              if (cse_comm && ca > cb) { unsigned t = ca; ca = cb; cb = t; }
+              if (ca == oa && cb == ob) { hit = cand; break; }
+            }
+          }
+          if (hit != UINT32_MAX) {
+            source[i] = hit;
+            v->op = AIR_COPY;
+            v->a = hit;
+            air_local_new_use(&local, hit);
+          }
+        }
       }
     }
 
