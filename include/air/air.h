@@ -118,6 +118,8 @@ typedef struct {
   const char *table_index_sym; /* NULL defaults to "__aiwn_table_index". */
   const char *exn_tag_sym;     /* NULL defaults to "__aiwn_exn_tag". */
   unsigned bundle_import_base; /* 0 defaults to 5 leading bundle imports. */
+  unsigned bundle_call_trampoline_base; /* 0 = inline call_runtime; >0 = 6 in-bundle
+                                           helpers (0..4 args + generic 5..16). */
   int plain_calls;             /* Bundle bodies: plain call_indirect with an
                                   i64 table index, no runtime JIT bridge. */
   int memory32;                /* Bundle bodies: memory32 instead of memory64. */

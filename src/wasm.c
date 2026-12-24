@@ -41,6 +41,7 @@ static ResolvedWasmProfile resolve_wasm_profile(const AirWasmJitOptions *poll) {
     .table_index_sym = (p && p->table_index_sym) ? p->table_index_sym : "__aiwn_table_index",
     .exn_tag_sym = (p && p->exn_tag_sym) ? p->exn_tag_sym : "__aiwn_exn_tag",
     .bundle_import_base = (p && p->bundle_import_base) ? p->bundle_import_base : 5u,
+    .bundle_call_trampoline_base = p ? p->bundle_call_trampoline_base : 0u,
     .object_relocs = p ? p->object_relocs : 0,
     .frame_cell_symbol = p ? p->frame_cell_symbol : UINT_MAX,
   };
@@ -586,6 +587,28 @@ static void call_runtime(Wasm *w,const AirFunction *f,const AirCall *call,
                            addr>=opt->guest_base?AIR_WASM_GUEST:AIR_WASM_HOST;
     if (abi==AIR_WASM_GUEST) call_guest(w,f,call,ssa_loc,id,calls->jit,type,fixed_argc);
     else call_bridge(w,f,call,ssa_loc,id,abi==AIR_WASM_SUSPEND?calls->suspend:calls->host,fixed_argc);
+    return;
+  }
+  if (bundle && calls->prof.bundle_call_trampoline_base &&
+      calls->host != UINT_MAX && f->v[id].op != AIR_IMM &&
+      fixed_argc == calls->prof.fixed_word_argc && !opt->suspend[0]) {
+    /* Factor dynamic 3-way dispatch (call_indirect / __aiwn_jit_call / __aiwn_ffi)
+     * into 6 fixed in-bundle helpers (0..4 args + generic 5..16) so call sites push
+     * arguments once (and omit zero padding for <=4 args) instead of 3x16 words. */
+    unsigned base = calls->prof.bundle_call_trampoline_base;
+    wasm_get(w, f, ssa_loc, id);
+    if (call->nargs <= 4) {
+      for (unsigned j = 0; j < call->nargs; j++) {
+        unsigned aid = f->call_args[call->arg_start + j].val;
+        wasm_get(w, f, ssa_loc, aid);
+        into_word(w, wt(f->v[aid].type));
+      }
+      local(w, 0x10, base + call->nargs);
+    } else {
+      iconst(w, 0x42, call->nargs);
+      call_args(w, f, call, ssa_loc, fixed_argc);
+      local(w, 0x10, base + 5);
+    }
     return;
   }
   wasm_get(w,f,ssa_loc,id); iconst(w,0x42,opt->guest_base); put(w,0x5a); /* ge_u */
@@ -2203,6 +2226,15 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     for(unsigned i=0;i<nlocals;i++) w.alias[i]=i;
   }
   if (framed) leaf_frame(&w,top,(unsigned)f->frame_size,cell,poll!=NULL && !standard_calls,bundle?3:0,standalone_frame);
+  /* Reserve the task's frame cell once in the prologue and wrap the function
+   * body in a single outer catch_all_ref try_table, rather than emitting
+   * enter_nested/leave_nested + try_table around every AIR_CALL site. */
+  const int frame_guard = (cell != UINT_MAX && f->ncalls > 0 && !polling);
+  if (frame_guard) {
+    set_frame_top(&w, top, cell, (unsigned)f->frame_size);
+    put(&w, 0x02); put(&w, 0x69); /* outer block (result exnref) */
+    put(&w, 0x1f); put(&w, 0x40); put(&w, 1); put(&w, 3); put(&w, 0); /* try_table catch_all_ref 0 */
+  }
   if (has_try) {
     put(&w,0x03); put(&w,0x40); /* exception reentry */
     put(&w,0x02); put(&w,catch_type);
@@ -2263,7 +2295,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       int is_try=f->v[i].op==AIR_WASM_TRY;
       unsigned target=is_try?f->nb+emitted_tries:UINT_MAX;
       if (!emit_value(&w,f,b->start,i,ssa_loc,frame_base,fslots,nfslots,frame_fp,
-                      pt,memory64,aux,scratch,top,cell,&calls,bundle,target,&pending)) {
+                      pt,memory64,aux,scratch,top,frame_guard?UINT_MAX:cell,&calls,bundle,target,&pending)) {
         line=(unsigned)f->v[i].line; goto fail;
       }
       if (is_try) {
@@ -2282,6 +2314,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     case AIR_RET:
       wasm_get(&w,f,ssa_loc,b->result);
       if (aux) into_word(&w,rt);
+      if (frame_guard) set_frame_top(&w,top,cell,0);
       if (framed && (standalone_frame || w.external_frame)) { local(&w,0x20,top); if(!w.memory64) put(&w,0xa7); local(&w,0x24,0); }
       put(&w,0x0f); break;
     case AIR_TRAP: put(&w,0); break;
@@ -2355,6 +2388,13 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     put(&w,0x0b);
     local(&w,0x20,exn); put(&w,0x0a); /* rethrow */
     put(&w,0x0b); put(&w,0);
+  }
+  if (frame_guard) {
+    put(&w, 0x0b); /* end try_table */
+    put(&w, 0x00); /* unreachable: normal paths exit via AIR_RET */
+    put(&w, 0x0b); /* end block (result exnref): reached on catch_all_ref */
+    set_frame_top(&w, top, cell, 0);
+    put(&w, 0x0a); /* throw_ref */
   }
   if (framed && (standalone_frame || w.external_frame)) { local(&w,0x20,top); if(!w.memory64) put(&w,0xa7); local(&w,0x24,0); }
   put(&w,0x0b);
