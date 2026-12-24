@@ -620,7 +620,8 @@ static int risc_promote_vars(RiscLayout *l) {
       else frame_gpr_used |= 1u << l->frame_regs[i].reg;
     }
     int leaf_free = (f->ncalls == 0 && !f->is_vararg && !f->npins);
-    if (leaf_free) {
+    int allow_caller_saved = (!f->is_vararg && !f->npins);
+    if (allow_caller_saved) {
       RiscArgs used = {0};
       for (unsigned i = 0; i < f->argc; i++)
         risc_arg(&l->abi, l->s->rv, &used, f->param_f64[i]);
@@ -668,26 +669,245 @@ static int risc_promote_vars(RiscLayout *l) {
       }
     }
 
+    /* Cross-block liveness + interference graph for AirVars (up to 256 vars,
+     * 512 blocks). Disjoint live ranges share physical registers, multiplying
+     * effective register capacity on AArch64/RV64; vars that never cross a
+     * clobbering op (AIR_CALL / inline memory helpers) can also use caller-
+     * saved leaf registers even in non-leaf functions. */
+    int use_graph = (f->nvars <= 256 && f->nb <= 512);
+    for (unsigned k = 0; use_graph && k < f->nb; k++)
+      if (f->block[k].exit == AIR_JMPI) use_graph = 0;
+    unsigned nw = (f->nvars + 63u) / 64u;
+    uint64_t *interf = NULL;
+    uint64_t crosses_call[4] = {0, 0, 0, 0};
+    if (use_graph) {
+      size_t blk_words = (size_t)f->nb * nw;
+      uint64_t *gen = (uint64_t *)calloc(blk_words, sizeof *gen);
+      uint64_t *kill = (uint64_t *)calloc(blk_words, sizeof *kill);
+      uint64_t *live_in = (uint64_t *)calloc(blk_words, sizeof *live_in);
+      uint64_t *live_out = (uint64_t *)calloc(blk_words, sizeof *live_out);
+      interf = (uint64_t *)calloc((size_t)f->nvars * nw, sizeof *interf);
+      if (!gen || !kill || !live_in || !live_out || !interf) {
+        free(gen); free(kill); free(live_in); free(live_out); free(interf);
+        interf = NULL;
+        use_graph = 0;
+      } else {
+        for (unsigned k = 0; k < f->nb; k++) {
+          const AirBlock *b = &f->block[k];
+          uint64_t *gk = gen + (size_t)k * nw;
+          uint64_t *kk = kill + (size_t)k * nw;
+          for (unsigned i = b->start; i < b->end; i++) {
+            if (!a->last[i]) continue;
+            const AirValue *v = &f->v[i];
+            if (v->op == AIR_VGET && v->imm < f->nvars) {
+              unsigned vi = (unsigned)v->imm;
+              if (!(kk[vi >> 6] & (1ULL << (vi & 63))))
+                gk[vi >> 6] |= 1ULL << (vi & 63);
+            } else if (v->op == AIR_VSET && v->imm < f->nvars) {
+              unsigned vi = (unsigned)v->imm;
+              kk[vi >> 6] |= 1ULL << (vi & 63);
+            }
+          }
+        }
+        int changed = 1;
+        unsigned iter = 0;
+        while (changed && iter++ < f->nb + 8u) {
+          changed = 0;
+          for (unsigned kr = f->nb; kr > 0; kr--) {
+            unsigned k = kr - 1u;
+            const AirBlock *b = &f->block[k];
+            uint64_t out_tmp[4] = {0, 0, 0, 0};
+            if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
+              if (b->target < f->nb) {
+                const uint64_t *si = live_in + (size_t)b->target * nw;
+                for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
+              }
+              if (b->exit == AIR_JNZ && k + 1u < f->nb) {
+                const uint64_t *si = live_in + (size_t)(k + 1u) * nw;
+                for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
+              }
+            } else if (b->exit == AIR_SWITCH && f->switches &&
+                       b->target < f->nswitches) {
+              const AirSwitch *sw = &f->switches[b->target];
+              if (sw->default_block < f->nb) {
+                const uint64_t *si = live_in + (size_t)sw->default_block * nw;
+                for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
+              }
+              for (unsigned ci = 0; ci < sw->count; ci++) {
+                unsigned tgt = f->switch_cases[sw->start + ci].block;
+                if (tgt < f->nb) {
+                  const uint64_t *si = live_in + (size_t)tgt * nw;
+                  for (unsigned wi = 0; wi < nw; wi++) out_tmp[wi] |= si[wi];
+                }
+              }
+            }
+            uint64_t *lo = live_out + (size_t)k * nw;
+            uint64_t *li = live_in + (size_t)k * nw;
+            const uint64_t *gk = gen + (size_t)k * nw;
+            const uint64_t *kk = kill + (size_t)k * nw;
+            for (unsigned wi = 0; wi < nw; wi++) {
+              uint64_t nin = gk[wi] | (out_tmp[wi] & ~kk[wi]);
+              if (lo[wi] != out_tmp[wi] || li[wi] != nin) changed = 1;
+              lo[wi] = out_tmp[wi];
+              li[wi] = nin;
+            }
+          }
+        }
+        /* Build pairwise interference and call-crossing bitsets. */
+        for (unsigned k = 0; k < f->nb; k++) {
+          const AirBlock *b = &f->block[k];
+          uint64_t live[4] = {0, 0, 0, 0};
+          const uint64_t *lo = live_out + (size_t)k * nw;
+          for (unsigned wi = 0; wi < nw; wi++) live[wi] = lo[wi];
+          for (unsigned i = b->end; i > b->start; i--) {
+            unsigned idx = i - 1u;
+            if (!a->last[idx]) continue;
+            const AirValue *v = &f->v[idx];
+            if (v->op == AIR_VSET && v->imm < f->nvars) {
+              unsigned d = (unsigned)v->imm;
+              uint64_t *id_row = interf + (size_t)d * nw;
+              for (unsigned wi = 0; wi < nw; wi++) {
+                uint64_t m = live[wi];
+                id_row[wi] |= m;
+                while (m) {
+                  unsigned u = (wi << 6) + (unsigned)__builtin_ctzll(m);
+                  m &= m - 1ULL;
+                  if (u != d) interf[(size_t)u * nw + (d >> 6)] |= 1ULL << (d & 63);
+                }
+              }
+              live[d >> 6] &= ~(1ULL << (d & 63));
+            } else if (v->op == AIR_VGET && v->imm < f->nvars) {
+              unsigned u = (unsigned)v->imm;
+              live[u >> 6] |= 1ULL << (u & 63);
+            } else if (risc_clobbers(v->op)) {
+              for (unsigned wi = 0; wi < nw; wi++) crosses_call[wi] |= live[wi];
+            }
+          }
+          /* Variables simultaneously live at block entry interfere with each other. */
+          for (unsigned wi = 0; wi < nw; wi++) {
+            uint64_t m = live[wi];
+            while (m) {
+              unsigned u = (wi << 6) + (unsigned)__builtin_ctzll(m);
+              m &= m - 1ULL;
+              uint64_t *iu = interf + (size_t)u * nw;
+              for (unsigned wj = 0; wj < nw; wj++) iu[wj] |= live[wj];
+            }
+          }
+        }
+        for (unsigned u = 0; u < f->nvars; u++)
+          interf[(size_t)u * nw + (u >> 6)] &= ~(1ULL << (u & 63));
+        free(gen); free(kill); free(live_in); free(live_out);
+      }
+    }
+
     unsigned ig = 0, ifp = 0, icg = 0, icf = 0;
-    /* Pass 1: greedy descending weight assignment. */
+    /* Greedy descending-weight assignment (graph-colored when use_graph=1). */
     for (unsigned step = 0; step < f->nvars; step++) {
-      int fp_avail = (ifp < nleaf_fpr || icf < ncs_fpr);
-      int gp_avail = (ig < nleaf_gpr || icg < ncs_gpr);
-      if (!fp_avail && !gp_avail) break;
+      if (!use_graph) {
+        int fp_avail = (ifp < nleaf_fpr || icf < ncs_fpr);
+        int gp_avail = (ig < nleaf_gpr || icg < ncs_gpr);
+        if (!fp_avail && !gp_avail) break;
+      }
       unsigned best = f->nvars;
       uint32_t best_w = 0;
       for (unsigned v = 0; v < f->nvars; v++) {
         if (!uses[v] || a->var_reg[v] >= 0 || !w[v]) continue;
         int is_fp = f->vars[v].type == AIR_F64;
-        if (!(is_fp ? fp_avail : gp_avail)) continue;
+        if (!use_graph) {
+          int fp_avail = (ifp < nleaf_fpr || icf < ncs_fpr);
+          int gp_avail = (ig < nleaf_gpr || icg < ncs_gpr);
+          if (!(is_fp ? fp_avail : gp_avail)) continue;
+        }
         if (w[v] > best_w) { best_w = w[v]; best = v; }
       }
       if (best == f->nvars) break;
       uint32_t u = uses[best];
       uses[best] = 0;
       int is_fp = f->vars[best].type == AIR_F64;
-      if (is_fp) {
-        if (ifp < nleaf_fpr) {
+      if (use_graph) {
+        uint32_t forbidden = 0;
+        const uint64_t *ib = interf + (size_t)best * nw;
+        for (unsigned wi = 0; wi < nw; wi++) {
+          uint64_t m = ib[wi];
+          while (m) {
+            unsigned nb = (wi << 6) + (unsigned)__builtin_ctzll(m);
+            m &= m - 1ULL;
+            if (nb < f->nvars && a->var_reg[nb] >= 0 &&
+                (f->vars[nb].type == AIR_F64) == is_fp)
+              forbidden |= 1u << (unsigned)a->var_reg[nb];
+          }
+        }
+        int xcall = (crosses_call[best >> 6] & (1ULL << (best & 63))) != 0;
+        int chosen = -1, chosen_cs = 0;
+        if (is_fp) {
+          if (!xcall) {
+            for (unsigned i = 0; i < nleaf_fpr; i++) {
+              if (!(forbidden & (1u << leaf_fpr[i]))) {
+                chosen = (int)leaf_fpr[i]; break;
+              }
+            }
+          }
+          if (chosen < 0 && (best_w >= 4u || u >= 3u)) {
+            /* Prefer an already-saved callee-saved FPR before opening a new one. */
+            for (unsigned i = 0; i < ncs_fpr; i++) {
+              unsigned r = cs_fpr[i];
+              if ((l->var_cs_fpr_mask & (1u << r)) && !(forbidden & (1u << r))) {
+                chosen = (int)r; chosen_cs = 1; break;
+              }
+            }
+            if (chosen < 0) {
+              for (unsigned i = 0; i < ncs_fpr; i++) {
+                unsigned r = cs_fpr[i];
+                if (!(forbidden & (1u << r))) {
+                  chosen = (int)r; chosen_cs = 1; break;
+                }
+              }
+            }
+          }
+          if (chosen >= 0) {
+            a->var_reg[best] = chosen;
+            l->var_fpr_mask |= 1u << (unsigned)chosen;
+            if (chosen_cs && !(l->var_cs_fpr_mask & (1u << (unsigned)chosen))) {
+              l->var_cs_fpr_mask |= 1u << (unsigned)chosen;
+              l->var_cs_fprs[l->nvar_cs_fprs++] = (uint8_t)chosen;
+            }
+          }
+        } else {
+          if (!xcall) {
+            for (unsigned i = 0; i < nleaf_gpr; i++) {
+              if (!(forbidden & (1u << leaf_gpr[i]))) {
+                chosen = (int)leaf_gpr[i]; break;
+              }
+            }
+          }
+          if (chosen < 0 && (best_w >= 4u || u >= 3u)) {
+            /* Prefer an already-saved callee-saved GPR before opening a new one. */
+            for (unsigned i = 0; i < ncs_gpr; i++) {
+              unsigned r = cs_gpr[i];
+              if ((l->var_cs_gpr_mask & (1u << r)) && !(forbidden & (1u << r))) {
+                chosen = (int)r; chosen_cs = 1; break;
+              }
+            }
+            if (chosen < 0) {
+              for (unsigned i = 0; i < ncs_gpr; i++) {
+                unsigned r = cs_gpr[i];
+                if (!(forbidden & (1u << r))) {
+                  chosen = (int)r; chosen_cs = 1; break;
+                }
+              }
+            }
+          }
+          if (chosen >= 0) {
+            a->var_reg[best] = chosen;
+            l->var_gpr_mask |= 1u << (unsigned)chosen;
+            if (chosen_cs && !(l->var_cs_gpr_mask & (1u << (unsigned)chosen))) {
+              l->var_cs_gpr_mask |= 1u << (unsigned)chosen;
+              l->var_cs_gprs[l->nvar_cs_gprs++] = (uint8_t)chosen;
+            }
+          }
+        }
+      } else if (is_fp) {
+        if (leaf_free && ifp < nleaf_fpr) {
           unsigned reg = leaf_fpr[ifp++];
           a->var_reg[best] = (int)reg;
           l->var_fpr_mask |= 1u << reg;
@@ -699,7 +919,7 @@ static int risc_promote_vars(RiscLayout *l) {
           l->var_cs_fprs[l->nvar_cs_fprs++] = (uint8_t)reg;
         }
       } else {
-        if (ig < nleaf_gpr) {
+        if (leaf_free && ig < nleaf_gpr) {
           unsigned reg = leaf_gpr[ig++];
           a->var_reg[best] = (int)reg;
           l->var_gpr_mask |= 1u << reg;
@@ -712,6 +932,7 @@ static int risc_promote_vars(RiscLayout *l) {
         }
       }
     }
+    free(interf);
   }
   for (unsigned v = 0; v < f->nvars; v++) {
     if (w[v] && a->var_reg[v] < 0)
@@ -737,7 +958,11 @@ static int risc_vget_can_alias(const RiscLayout *l, const AirBlock *b, unsigned 
   for (unsigned u = id + 1; u < limit; u++) {
     if (!a->last[u]) continue;
     const AirValue *uv = &f->v[u];
-    if (uv->op == AIR_VSET && uv->imm == v->imm) return 0;
+    if (uv->op == AIR_VSET && uv->imm < f->nvars &&
+        (uv->imm == v->imm ||
+         (a->var_reg[uv->imm] == (int)reg &&
+          (f->vars[uv->imm].type == AIR_F64) == vfp)))
+      return 0;
     if (!is_cs && risc_clobbers(uv->op)) return 0;
   }
   return 1;
@@ -790,7 +1015,10 @@ static void risc_coalesce_vset_block(const RiscLayout *l, const AirBlock *b) {
     for (unsigned j = prod + 1; j < u; j++) {
       if (!a->last[j]) continue;
       const AirValue *jv = &f->v[j];
-      if ((jv->op == AIR_VGET || jv->op == AIR_VSET) && jv->imm == sv->imm) {
+      if ((jv->op == AIR_VGET || jv->op == AIR_VSET) && jv->imm < f->nvars &&
+          (jv->imm == sv->imm ||
+           (a->var_reg[jv->imm] == vreg &&
+            (f->vars[jv->imm].type == AIR_F64) == vfp))) {
         ok = 0; break;
       }
       if (!is_cs && risc_clobbers(jv->op)) { ok = 0; break; }
@@ -798,7 +1026,7 @@ static void risc_coalesce_vset_block(const RiscLayout *l, const AirBlock *b) {
     if (!ok) continue;
     for (unsigned g = b->start; g < prod; g++) {
       if (a->last[g] > prod + 1 && f->v[g].op == AIR_VGET &&
-          f->v[g].imm == sv->imm && a->reg[g] == vreg) {
+          (f->v[g].type == AIR_F64) == vfp && a->reg[g] == vreg) {
         ok = 0; break;
       }
     }

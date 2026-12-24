@@ -464,6 +464,49 @@ static void test_sched_uses_facts(void) {
   assert(st2.aa_edges_skipped == 0);
 }
 
+/* Non-escaping constant-offset frame accesses are proven disjoint from
+ * non-frame pointers, while escaping frame pointers stay may-alias. */
+static void test_frame_no_escape(void) {
+  AirValue v[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},                    /* 0: ptr */
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},  /* 1: local */
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8},           /* 2: *ptr */
+    {.op = AIR_STORE, .type = AIR_U64, .a = 1, .b = 2, .aux = 8},  /* 3: local=*ptr */
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8},           /* 4: *ptr again */
+    {.op = AIR_ADD, .type = AIR_U64, .a = 2, .b = 4},              /* 5 */
+  };
+  AirBlock blk = {.start = 0, .end = 6, .exit = AIR_RET, .result = 5};
+  AirFunction f = {.v = v, .nv = 6, .vcap = 6, .block = &blk, .nb = 1, .bcap = 1, .argc = 1};
+  AirAaFacts facts = {0};
+  assert(air_aa_facts_build(&f, &facts));
+  assert(facts.frame_no_escape == 1);
+  AirAaAccess a_ptr, a_loc;
+  assert(air_aa_access(&facts, &f, 2, &a_ptr));
+  assert(air_aa_access(&facts, &f, 3, &a_loc));
+  assert(air_aa_access_disjoint(&a_ptr, &a_loc) == 1);
+  unsigned fwd = 0;
+  assert(air_aa_eliminate_redundant_loads(&f, &facts, &fwd));
+  assert(fwd == 1);
+  assert(f.v[4].op == AIR_NOP);
+  air_aa_facts_dispose(&facts);
+
+  /* Escaping frame address (stored through *ptr) must stay may-alias. */
+  AirValue v2[] = {
+    {.op = AIR_ARG, .type = AIR_U64, .imm = 0},                    /* 0: ptr */
+    {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},  /* 1: local */
+    {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 1, .aux = 8},  /* 2: *ptr = &local */
+    {.op = AIR_LOAD, .type = AIR_U64, .a = 1, .aux = 8},           /* 3: local */
+  };
+  AirBlock blk2 = {.start = 0, .end = 4, .exit = AIR_RET, .result = 3};
+  AirFunction f2 = {.v = v2, .nv = 4, .vcap = 4, .block = &blk2, .nb = 1, .bcap = 1, .argc = 1};
+  assert(air_aa_facts_build(&f2, &facts));
+  assert(facts.frame_no_escape == 0);
+  assert(air_aa_access(&facts, &f2, 2, &a_ptr));
+  assert(air_aa_access(&facts, &f2, 3, &a_loc));
+  assert(air_aa_access_disjoint(&a_ptr, &a_loc) == 0);
+  air_aa_facts_dispose(&facts);
+}
+
 int main(void) {
   test_overlap();
   test_equal();
@@ -480,6 +523,7 @@ int main(void) {
   test_home_overlap_revokes();
   test_load_elimination();
   test_sched_uses_facts();
+  test_frame_no_escape();
   puts("air_aa: ok");
   return 0;
 }

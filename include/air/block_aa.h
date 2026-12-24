@@ -89,12 +89,75 @@ static inline const AirCall *aa_call_record(const AirFunction *f,
   return c;
 }
 
+/* Prove that no AIR_FRAME_ADDR (or derived pointer) escapes the function or is
+ * accessed through a non-constant offset. When true, every frame access has
+ * frame.known == 1 and can never alias any non-frame (frame.known == 0) access. */
+static inline uint8_t aa_frame_no_escape(const AirFunction *f) {
+  if (!f || !f->nv || !f->v || f->has_setjmp || f->nasms || f->is_vararg)
+    return 0;
+  uint8_t *taint = aa_array(f->nv, 1);
+  if (!taint) return 0;
+  int escaped = 0;
+  for (unsigned i = 0; i < f->nv && !escaped; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->op == AIR_NOP) continue;
+    if (v->op == AIR_FRAME_ADDR) { taint[i] = 1; continue; }
+    if (v->op == AIR_COPY) {
+      if (v->a < f->nv && taint[v->a]) taint[i] = 1;
+      continue;
+    }
+    if (v->op == AIR_ADD || v->op == AIR_SUB) {
+      if ((v->a < f->nv && taint[v->a]) || (v->b < f->nv && taint[v->b]))
+        taint[i] = 1;
+      continue;
+    }
+    if (v->op == AIR_LOAD) {
+      if (v->a < f->nv && taint[v->a] && !air_aa_frame_offset(f, v->a, NULL))
+        escaped = 1;
+      continue;
+    }
+    if (v->op == AIR_STORE) {
+      if (v->b < f->nv && taint[v->b]) escaped = 1;
+      else if (v->a < f->nv && taint[v->a] && !air_aa_frame_offset(f, v->a, NULL))
+        escaped = 1;
+      continue;
+    }
+    if (v->op == AIR_CALL) {
+      const AirCall *c = aa_call_record(f, v);
+      if (!c) { escaped = 1; break; }
+      if ((!c->is_short && v->a < f->nv && taint[v->a]) ||
+          (c->has_vargc_val && c->vargc_val < f->nv && taint[c->vargc_val])) {
+        escaped = 1;
+        break;
+      }
+      for (unsigned j = 0; j < c->nargs; j++) {
+        unsigned av = f->call_args[c->arg_start + j].val;
+        if (av < f->nv && taint[av]) { escaped = 1; break; }
+      }
+      continue;
+    }
+    int ar = air_arity(v->op);
+    if ((ar >= 1 && v->a < f->nv && taint[v->a]) ||
+        (ar >= 2 && v->b < f->nv && taint[v->b]) ||
+        (ar == 3 && v->c < f->nv && taint[v->c]))
+      escaped = 1;
+  }
+  for (unsigned k = 0; k < f->nb && !escaped; k++)
+    if (air_exit_has_value(f->block[k].exit) && f->block[k].result < f->nv &&
+        taint[f->block[k].result])
+      escaped = 1;
+  free(taint);
+  return escaped ? 0u : 1u;
+}
+
 static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
   if (!out) return 0;
   *out = (AirAaFacts){0};
-  if (!f || !f->nv || !f->argc || !f->param_restrict) return 1;
+  if (!f || !f->nv) return 1;
+  out->frame_no_escape = aa_frame_no_escape(f);
+  if (!f->argc || !f->param_restrict) return 1;
   unsigned nv = f->nv, nr = f->argc;
-  AirAaFacts fa = {nv, nr, NULL, NULL, NULL, NULL};
+  AirAaFacts fa = {nv, nr, NULL, NULL, NULL, NULL, out->frame_no_escape};
   fa.value_root = aa_array(nv, sizeof *fa.value_root);
   fa.value_offset = aa_array(nv, sizeof *fa.value_offset);
   fa.value_exact = aa_array(nv, 1);

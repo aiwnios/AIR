@@ -15,6 +15,7 @@
 #include "air/block_tco.h"
 #include "air/block_cfg.h"
 #include "air/block_vectorize_counted.h"
+#include "air/block_slp_f32.h"
 #include "air/integer_lowering.h"
 #include "air/emitters/x86_64.h"
 #include "air/emitters/risc64.h"
@@ -1014,6 +1015,41 @@ static int tier_vectorize_function(const AirTierEntry *te, AirFunction *f,
   return nvec;
 }
 
+/* Straight-line 4xF32 SLP packing on Tier 2/3 IR (SSE2/AVX2 + AArch64 NEON).
+ * Uses air_aa_facts_build()/air_aa_access_disjoint() for alias proof and
+ * replaces owned value/block arrays when at least one 4-lane group packs. */
+static int tier_slp_f32_function(const AirTierEntry *te, AirFunction *f,
+                                 AirTierPromoteStats *stats,
+                                 int *have_real_pgo, AirPgoHints *live_hints) {
+  if (te->vectorize_loops < 0 || !f->nb) return 0;
+  if (f->x64_no_sse && (te->target_arch == AIR_TARGET_X64_SYSV ||
+                        te->target_arch == AIR_TARGET_X64_WIN64))
+    return 0;
+  AirFunction packed = {0};
+  int np = air_slp_f32_pack(f, &packed, te->target_arch);
+  if (np <= 0) return 0;
+  free(f->v);
+  free(f->block);
+  f->v = packed.v;
+  f->block = packed.block;
+  f->nv = packed.nv;
+  f->nb = packed.nb;
+  f->vcap = packed.vcap;
+  f->bcap = packed.bcap;
+  f->frame_size = packed.frame_size;
+  f->target_features = packed.target_features;
+  f->block_counts = NULL;
+  f->branch_prob = NULL;
+  f->cir_hazard_certs = NULL;
+  f->ncir_hazard_certs = 0;
+  stats->vectorized_loops += (unsigned)np;
+  if (have_real_pgo && *have_real_pgo) {
+    *have_real_pgo = 0;
+    air_pgo_hints_free(live_hints);
+  }
+  return np;
+}
+
 /* Snapshot live Tier-1 PGO counters into a newly allocated f->nb-element array,
  * folding unrolled Tier-1 clone blocks back onto their original block indices
  * when te->pgo_orig_map is present. Returns 1 with *snap_out allocated on
@@ -1206,6 +1242,7 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
      * numbering, so unrolling drops them; the static synthesis below rebuilds
      * scheduling weights for the unrolled CFG. */
     tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints, NULL, NULL);
+    (void)tier_slp_f32_function(te, opt_f, &stats, &have_real_pgo, &live_hints);
     ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {
@@ -1461,6 +1498,7 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
      * edge away from the header and defeat the canonical-shape proof. */
     AirUnrollCaps caps = tier_t3_unroll_caps(te, opt_f);
     tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints, &caps, NULL);
+    (void)tier_slp_f32_function(te, opt_f, &stats, &have_real_pgo, &live_hints);
     ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {

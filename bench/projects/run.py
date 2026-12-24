@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent
 CASES = ROOT / "cases"
 PINS = {name: (sha, url) for name, sha, url in
         (line.split() for line in (ROOT / "SOURCES.tsv").read_text().splitlines())}
-COMPILERS = ("aircc", "gcc", "clang", "tcc")
+COMPILERS = ("aircc", "gcc", "clang", "tcc", "ccomp")
 PROJECTS = ("lz4", "xxhash", "zlib", "kissfft", "qoi", "stb", "minimp3", "cjson", "lua", "sqlite")
 # Preserve the original benchmark workloads and repetition counts exactly.
 WORK = {
@@ -132,8 +132,9 @@ def main():
     p.add_argument("--aircc", default="aircc")
     p.add_argument("--gcc", default="gcc")
     p.add_argument("--clang", default="clang")
+    p.add_argument("--ccomp", default="ccomp", help="CompCert ccomp executable")
     p.add_argument("--tcc", help="TinyCC executable; default from pinned tcc checkout")
-    p.add_argument("--native", action="store_true", help="-march=native for AIRcc/GCC/Clang, no TCC")
+    p.add_argument("--native", action="store_true", help="-march=native for AIRcc/GCC/Clang")
     p.add_argument("--flag", action="append", default=[], help="extra flag for all compilers, use --flag=-f...")
     for cc in COMPILERS:
         p.add_argument(f"--{cc}-flag", action="append", default=[], help=f"extra {cc} compile flag, repeatable")
@@ -156,10 +157,9 @@ def main():
     selected_cc = list(dict.fromkeys(args.compiler or COMPILERS))
     ccs = selected_cc if "gcc" in selected_cc else selected_cc + ["gcc"]
     levels = list(dict.fromkeys(args.level or ["2"]))
-    if args.native and "tcc" in ccs:
-        p.error("TCC has no equivalent -march=native; omit --native or exclude TCC")
     try:
-        pins = {name: source_pin(src / name, name) for name in projects + (["tcc"] if "tcc" in ccs else [])}
+        use_pinned_tcc = "tcc" in ccs and not args.tcc
+        pins = {name: source_pin(src / name, name) for name in projects + (["tcc"] if use_pinned_tcc else [])}
         executables = {cc: executable(args.tcc or src / "tcc/tcc" if cc == "tcc" else getattr(args, cc)) for cc in ccs}
         size = executable("size")
         pin = [executable("taskset"), "-c", str(args.cpu)] if args.cpu is not None else []
@@ -171,7 +171,7 @@ def main():
                 if not path.is_file():
                     raise ValueError(f"missing generated {path}; see prepare.py --build-support")
                 support["sqlite/" + filename] = sha256(path)
-        if "tcc" in ccs:
+        if use_pinned_tcc:
             lib = src / "tcc/libtcc1.a"
             if not lib.is_file():
                 raise ValueError(f"missing TinyCC support archive {lib}; see prepare.py --build-support")
@@ -224,7 +224,8 @@ def main():
                 "stdout": stdout, "stderr": stderr}
 
     for cc, binary in executables.items():
-        version = invoke([binary, "-v" if cc == "tcc" else "--version"], 10)
+        vflag = "-v" if cc == "tcc" else ("-version" if cc == "ccomp" else "--version")
+        version = invoke([binary, vflag], 10)
         if version["returncode"]:
             raise RuntimeError(f"cannot query {cc} version: {version}")
         result["tools"][cc] = {"path": binary, "sha256": sha256(binary), "version": (version["stdout"] + version["stderr"]).strip()}
@@ -243,13 +244,20 @@ def main():
                     where.mkdir(parents=True)
                     log = where / "build.log"
                     app = where / "app"
-                    flags = ["-O" + level, "-std=gnu11", "-D_GNU_SOURCE"]
-                    if cc in ("gcc", "clang"):
-                        flags.append("-ffp-contract=off")
-                    if cc == "tcc":
-                        flags.insert(0, "-B" + str(src / "tcc"))
-                    if args.native:
-                        flags.append("-march=native")
+                    if cc == "ccomp":
+                        flags = ["-O" if level != "0" else "-O0", "-fstruct-passing",
+                                 "-fbitfields", "-funprototyped", "-fpacked-structs",
+                                 "-finline-asm", "-D_GNU_SOURCE"]
+                    elif cc == "tcc":
+                        flags = ["-D_GNU_SOURCE"]
+                        if use_pinned_tcc:
+                            flags.insert(0, "-B" + str(src / "tcc"))
+                    else:
+                        flags = ["-O" + level, "-std=gnu11", "-D_GNU_SOURCE"]
+                        if cc in ("gcc", "clang"):
+                            flags.append("-ffp-contract=off")
+                        if args.native:
+                            flags.append("-march=native")
                     flags += ["-I" + str(inc), *args.flag, *getattr(args, cc + "_flag")]
                     record = {"project": name, "compiler": cc, "level": level, "round": rep, "position": position,
                               "flags": flags, "source_flags": extra, "translation_units": [], "state": "compile", "link": None}
@@ -267,8 +275,10 @@ def main():
                             break
                         objs.append(obj)
                     if len(objs) == len(tus):
-                        link = invoke([*pin, executables["gcc"], *objs,
-                                       *([src / "tcc/libtcc1.a"] if cc == "tcc" else []),
+                        linker = executables["tcc"] if (cc == "tcc" and not use_pinned_tcc) else executables["gcc"]
+                        tcc_rt = [src / "tcc/libtcc1.a"] if (cc == "tcc" and use_pinned_tcc) else []
+                        link = invoke([*pin, linker, *objs,
+                                       *tcc_rt,
                                        "-lm", "-ldl", *args.link_flag, "-o", app], args.build_timeout, log)
                         record["link"] = {k: v for k, v in link.items() if k not in ("stdout", "stderr")}
                         record["state"] = "link"

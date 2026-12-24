@@ -386,12 +386,18 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
     return 0;
   if (f->nv > 32768 || f->nb > AIR_MAX_BLOCKS) return 0;
 
-  /* Quick pre-scan: does f even have >= 4 F32 stores? */
-  unsigned f32_stores = 0;
-  for (unsigned i = 0; i < f->nv; i++)
-    if (f->v[i].op == AIR_STORE && f->v[i].aux == (32 | 4))
-      if (++f32_stores >= 4) break;
-  if (f32_stores < 4) return 0;
+  /* Quick pre-scan: does f have >= 4 F32 stores or >= 2 F64 stores? */
+  unsigned f32_stores = 0, f64_stores = 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (f->v[i].op == AIR_STORE) {
+      if (f->v[i].aux == (32 | 4)) f32_stores++;
+      else if (((unsigned)f->v[i].aux & 15u) == 8u && f->v[i].b < f->nv &&
+               f->v[f->v[i].b].type == AIR_F64)
+        f64_stores++;
+      if (f32_stores >= 4 || f64_stores >= 2) break;
+    }
+  }
+  if (f32_stores < 4 && f64_stores < 2) return 0;
 
   AirAaFacts fa;
   if (!air_aa_facts_build(f, &fa)) return 0;
@@ -428,6 +434,104 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
     air_slp_f32_block_uses(w, b, uses);
 
     for (unsigned i = b->start; i < b->end; i++) {
+      /* --- Pattern 3: 2-lane F64 binary op dst[0..1] = a[0..1] op b[0..1] ---
+       * Accelerates HolyC F64 (2D/3D CD2/CD3 vectors, DSP, physics) and C
+       * double pairs on x86-64 SSE2/AVX2, AArch64 NEON, and WASM64 SIMD128. */
+      if (w->v[i].op == AIR_STORE && ((unsigned)w->v[i].aux & 15u) == 8u &&
+          !air_mem_is_volatile(&w->v[i]) && !air_mem_has_unknown_mode(&w->v[i])) {
+        unsigned op_id[2], la[2], lb[2], st_id[2];
+        AirSlpF32Addr da[2], aa0[2], bb0[2];
+        AirOp bop = AIR_NOP;
+        int ok2 = 0;
+        for (unsigned lane_i = 0; lane_i < 1; lane_i++) {
+          unsigned s0 = i, o0 = w->v[s0].b;
+          if (o0 < b->start || o0 >= s0 || uses[o0] != 1) break;
+          AirOp k = w->v[o0].op;
+          if (k != AIR_FADD && k != AIR_FSUB && k != AIR_FMUL && k != AIR_FDIV) break;
+          if (w->v[o0].type != AIR_F64) break;
+          unsigned a0 = w->v[o0].a, b0 = w->v[o0].b;
+          if (a0 < b->start || b0 < b->start || uses[a0] != 1 || uses[b0] != 1) break;
+          if (w->v[a0].op != AIR_LOAD || ((unsigned)w->v[a0].aux & 15u) != 8u || w->v[a0].type != AIR_F64) break;
+          if (w->v[b0].op != AIR_LOAD || ((unsigned)w->v[b0].aux & 15u) != 8u || w->v[b0].type != AIR_F64) break;
+          if (!air_slp_f32_addr(w, b, w->v[s0].a, 0, &da[0]) ||
+              !air_slp_f32_addr(w, b, w->v[a0].a, 0, &aa0[0]) ||
+              !air_slp_f32_addr(w, b, w->v[b0].a, 0, &bb0[0])) break;
+          bop = k; st_id[0] = s0; op_id[0] = o0; la[0] = a0; lb[0] = b0;
+          for (unsigned j = s0 + 1; j < b->end && j - s0 < 64; j++) {
+            if (w->v[j].op != AIR_STORE || ((unsigned)w->v[j].aux & 15u) != 8u ||
+                air_mem_is_volatile(&w->v[j]) || air_mem_has_unknown_mode(&w->v[j])) continue;
+            unsigned o1 = w->v[j].b;
+            if (o1 < b->start || o1 >= j || uses[o1] != 1 || w->v[o1].op != bop || w->v[o1].type != AIR_F64) break;
+            unsigned a1 = w->v[o1].a, b1 = w->v[o1].b;
+            if (a1 < b->start || b1 < b->start || uses[a1] != 1 || uses[b1] != 1) break;
+            if (w->v[a1].op != AIR_LOAD || ((unsigned)w->v[a1].aux & 15u) != 8u || w->v[a1].type != AIR_F64) break;
+            if (w->v[b1].op != AIR_LOAD || ((unsigned)w->v[b1].aux & 15u) != 8u || w->v[b1].type != AIR_F64) break;
+            if (!air_slp_f32_addr(w, b, w->v[j].a, 0, &da[1]) ||
+                !air_slp_f32_addr(w, b, w->v[a1].a, 0, &aa0[1]) ||
+                !air_slp_f32_addr(w, b, w->v[b1].a, 0, &bb0[1])) break;
+            if (air_slp_f32_addr_step(&da[0], &da[1], 8) &&
+                air_slp_f32_addr_step(&aa0[0], &aa0[1], 8) &&
+                air_slp_f32_addr_step(&bb0[0], &bb0[1], 8)) {
+              st_id[1] = j; op_id[1] = o1; la[1] = a1; lb[1] = b1;
+              ok2 = 1;
+            }
+            break;
+          }
+        }
+        if (ok2) {
+          AirAaAccess dst_acc, a_acc, b_acc;
+          int ok_aa = air_aa_access(&fa, f, st_id[0], &dst_acc) &&
+                      air_aa_access(&fa, f, la[0], &a_acc) &&
+                      air_aa_access(&fa, f, lb[0], &b_acc);
+          int same_a = air_slp_f32_addr_step(&da[0], &aa0[0], 0);
+          int same_b = air_slp_f32_addr_step(&da[0], &bb0[0], 0);
+          int disj_a = same_a, disj_b = same_b;
+          if (ok_aa) {
+            dst_acc.width = 16; if (dst_acc.frame.known) dst_acc.frame.width = 16;
+            a_acc.width = 16; if (a_acc.frame.known) a_acc.frame.width = 16;
+            b_acc.width = 16; if (b_acc.frame.known) b_acc.frame.width = 16;
+            if (!disj_a) disj_a = air_aa_access_disjoint(&dst_acc, &a_acc);
+            if (!disj_b) disj_b = air_aa_access_disjoint(&dst_acc, &b_acc);
+          }
+          unsigned lo = st_id[0], hi = st_id[1];
+          for (unsigned m = 0; m < 2; m++) {
+            if (la[m] < lo) lo = la[m];
+            if (lb[m] < lo) lo = lb[m];
+          }
+          if (disj_a && disj_b && hi - lo < 256) {
+            uint8_t dead[256] = {0};
+            for (unsigned m = 0; m < 2; m++) {
+              dead[st_id[m] - lo] = 1;
+              dead[op_id[m] - lo] = 1;
+              dead[la[m] - lo] = 1;
+              dead[lb[m] - lo] = 1;
+            }
+            unsigned dst_a0 = w->v[st_id[0]].a, a_a0 = w->v[la[0]].a, b_a0 = w->v[lb[0]].a;
+            unsigned min_pos = dst_a0;
+            if (a_a0 > min_pos) min_pos = a_a0;
+            if (b_a0 > min_pos) min_pos = b_a0;
+            unsigned slot = UINT_MAX;
+            for (unsigned p = min_pos + 1; p <= hi; p++)
+              if (p >= lo && dead[p - lo]) { slot = p; break; }
+            if (slot != UINT_MAX &&
+                air_slp_f32_span_safe(w, &fa, lo, hi, dead, &dst_acc, 0)) {
+              int lane_op = bop == AIR_FADD ? AIR_LANE_FADD :
+                            bop == AIR_FSUB ? AIR_LANE_FSUB :
+                            bop == AIR_FMUL ? AIR_LANE_FMUL : AIR_LANE_FDIV;
+              int line = w->v[hi].line;
+              for (unsigned p = lo; p <= hi; p++)
+                if (dead[p - lo])
+                  w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
+              w->v[slot] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
+                                      .a = dst_a0, .b = a_a0, .c = b_a0,
+                                      .aux = lane_op, .imm = 8, .line = line};
+              packs++;
+              air_slp_f32_block_uses(w, b, uses);
+              continue;
+            }
+          }
+        }
+      }
       if (w->v[i].op != AIR_STORE || w->v[i].aux != (32 | 4)) continue;
 
       /* --- Pattern 1: Frame-dest dual-term mul-add/sub (minimp3 S0/S1/S2) --- */

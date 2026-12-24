@@ -605,7 +605,11 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
   }
   if(!p->branchy&&ft->base->kind!=TY_VOID&&!cinline_must_return(body))return false;
   unsigned cost=max-left+2*(unsigned)p->nparams+2;
-  if(spec&&cost>512)cost=512;
+  /* Tiny always_inline helpers (e.g. unaligned read32/write32, hash, ctz)
+   * are smaller than a call site and should never starve inside a caller;
+   * specialized always_inline templates fold most of their body away. */
+  if(forced&&cost<=48)cost=0;
+  else if(spec&&cost>256)cost=256;
   if(cost>c->inline_budget)return false;
   c->inline_budget-=cost;
   if(body&&body->kind==S_RETURN&&!body->next){p->ret=body;p->structured=false;}

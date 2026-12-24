@@ -203,6 +203,7 @@ typedef struct {
   int64_t *value_offset; /* nvalues: meaningful only when value_exact[id] */
   uint8_t *value_exact;  /* nvalues: the offset is a constant byte offset */
   uint8_t *root_clean;   /* nroots: restrict-qualified and never escaped */
+  uint8_t frame_no_escape; /* 1 when no AIR_FRAME_ADDR escapes or uses var idx */
 } AirAaFacts;
 
 static inline void air_aa_facts_dispose(AirAaFacts *facts) {
@@ -250,6 +251,9 @@ typedef struct {
   /* The root is a restrict permission that stayed non-escaping. Folded in
    * here so the disjointness query needs no fact table. */
   int root_clean;
+  /* 1 when this access is at a known frame offset in a function where no
+   * AIR_FRAME_ADDR escapes or is accessed via a variable offset. */
+  uint8_t frame_private;
 } AirAaAccess;
 
 /* Resolve a COPY/ADD/SUB chain over AIR_FRAME_ADDR to a constant byte offset.
@@ -301,10 +305,12 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
   unsigned width = (unsigned)v->aux & 15u;
   if (width != 1 && width != 2 && width != 4 && width != 8) return 0;
   AirAaAccess a = {air_aa_unknown(), 0, 0, width, 0, v->op == AIR_STORE,
-                   (uint32_t)v->imm, 0};
+                   (uint32_t)v->imm, 0, 0};
   int64_t frame_off;
-  if (air_aa_frame_offset(f, v->a, &frame_off))
+  if (air_aa_frame_offset(f, v->a, &frame_off)) {
     a.frame = (AirFrameRange){frame_off, width, 1};
+    if (fa && fa->frame_no_escape) a.frame_private = 1;
+  }
   a.root = air_aa_facts_root(fa, v->a);
   a.exact = air_aa_facts_exact(fa, v->a);
   a.offset = air_aa_facts_offset(fa, v->a);
@@ -330,6 +336,8 @@ static inline int air_aa_access_disjoint(const AirAaAccess *a,
   if (a->type_tag && b->type_tag && a->type_tag != b->type_tag) return 1;
   if (a->frame.known && b->frame.known &&
       !air_aa_ranges_overlap(a->frame, b->frame)) return 1;
+  if ((a->frame_private && !b->frame.known) ||
+      (b->frame_private && !a->frame.known)) return 1;
   if (a->root && b->root) {
     if (a->root != b->root && (a->is_store || b->is_store) &&
         a->root_clean && b->root_clean) return 1;

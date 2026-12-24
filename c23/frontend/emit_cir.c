@@ -173,6 +173,11 @@ static bool cstatic_eval_const_d(CL *c,const Expr *e,int64_t *out,unsigned depth
     if(!cstatic_eval_const_d(c,e->b,&b,depth-1))return false;
     *out=b!=0;return true;
   }
+  case X_COND:{
+    int64_t cond=0;
+    if(!cstatic_eval_const_d(c,e->a,&cond,depth-1))return false;
+    return cstatic_eval_const_d(c,cond?e->b:e->c,out,depth-1);
+  }
   default:return false;
   }
 }

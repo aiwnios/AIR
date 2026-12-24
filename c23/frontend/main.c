@@ -122,7 +122,7 @@ int main(int argc,char **argv) {
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
   int air_multi_address=0;
-  int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0,global_regalloc=0;
+  int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0,global_regalloc=0,air_strict_aliasing=0;
   bool call_affinity=false;
   int var_home_reuse=0;
   unsigned select_enable=0, select_disable=0;
@@ -362,8 +362,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-icache-layout"))cir_options.air_icache_layout=false;
     else if(!strcmp(a,"--air-fn-layout"))cir_options.air_fn_layout=true;
     else if(!strcmp(a,"--no-air-fn-layout"))cir_options.air_fn_layout=false;
-    else if(!strcmp(a,"--air-strict-aliasing"))cir_options.air_strict_aliasing=true;
-    else if(!strcmp(a,"--no-air-strict-aliasing"))cir_options.air_strict_aliasing=false;
+    else if(!strcmp(a,"--air-strict-aliasing"))air_strict_aliasing=1;
+    else if(!strcmp(a,"--no-air-strict-aliasing"))air_strict_aliasing=-1;
     else if(!strcmp(a,"--air-indirect-mem2reg"))indirect_mem2reg=1;
     else if(!strcmp(a,"--no-air-indirect-mem2reg"))indirect_mem2reg=-1;
     else if(!strcmp(a,"--air-opt-stats"))cir_options.opt_stats=true;
@@ -688,6 +688,11 @@ int main(int argc,char **argv) {
   cir_options.air_multi_address=air_multi_address!=0;
   cir_options.air_remat=air_remat>0||(air_remat==0&&allocator_tier);
   cir_options.air_cfg_thread=air_cfg_thread>0||(air_cfg_thread==0&&allocator_tier);
+  /* Proven frame-range / exact-address / C-restrict alias facts and same-block
+   * RLE + store-to-load forwarding (no TBAA). Default on from -O2; explicit
+   * --no-air-strict-aliasing still disables it. */
+  cir_options.air_strict_aliasing=air_strict_aliasing>0||
+    (air_strict_aliasing==0&&opt_tier>=2);
   o.no_sse=cir_options.no_sse;
   if(o.long_double_64)cir_options.no_x87=true;
   if(kernel&&pic)fe_error((SrcLoc){0},"kernel code model does not support PIC or PIE");
