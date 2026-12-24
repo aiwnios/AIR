@@ -320,6 +320,7 @@ const CirVisibility *cir_symbol_visibility(const CirModule *m, const char *name)
 void cir_verify(const CirModule *m);
 void cir_verify_function(const CirFn *f);
 void cir_optimize_terminal_returns(CirModule *m);
+void cir_optimize_unreachable_branches(CirModule *m);
 void cir_dump(FILE *out, const CirModule *m);
 /* Distinct production passes. */
 void fe_lower_cir(CirModule *m, Var *globals);

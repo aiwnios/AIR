@@ -147,6 +147,58 @@ CirId cir_push_entry_local(CirFn *f, CirInst inst) {
   }
   return inst.id;
 }
+/* Fold branches whose taken or fallthrough arm leads straight to a pure
+ * CIR_UNREACHABLE block (the standard `if (!(cond)) __builtin_unreachable()`
+ * assumption idiom used in XXH_ASSERT, LZ4_assert, etc.) into unconditional
+ * jumps to the reachable arm. Eliminates runtime ud2 checks in hot loops and
+ * collapses multi-block loop bodies so loop unrolling and VPlan can fire. */
+void cir_optimize_unreachable_branches(CirModule *m) {
+  for (size_t fi=0; fi<m->len; fi++) {
+    CirFn *f=m->fns[fi];
+    if (!f || f->len<2) continue;
+    bool skip=false;
+    for (size_t b=0; b<f->len && !skip; b++) {
+      const CirBlock *blk=&f->blocks[b];
+      for (size_t k=0; k<blk->len; k++)
+        if (blk->inst[k].op==CIR_LABEL_MARK || blk->inst[k].op==CIR_INDIRECT_JUMP)
+          { skip=true; break; }
+    }
+    if (skip) continue;
+    unsigned char *trap=calloc(f->len, 1);
+    if (!trap) continue;
+    for (size_t b=0; b<f->len; b++) {
+      const CirBlock *blk=&f->blocks[b];
+      if (blk->len==1 && blk->inst[0].op==CIR_UNREACHABLE) trap[b]=1;
+    }
+    for (int pass=0; pass<3; pass++) {
+      bool prop=false;
+      for (size_t b=0; b<f->len; b++) {
+        if (trap[b]) continue;
+        const CirBlock *blk=&f->blocks[b];
+        if (blk->len==1 && blk->inst[0].op==CIR_JUMP &&
+            blk->inst[0].yes>=1 && blk->inst[0].yes<=f->len &&
+            trap[blk->inst[0].yes-1]) {
+          trap[b]=1; prop=true;
+        }
+      }
+      if (!prop) break;
+    }
+    for (size_t b=0; b<f->len; b++) {
+      CirBlock *blk=&f->blocks[b];
+      if (!blk->len) continue;
+      CirInst *t=&blk->inst[blk->len-1];
+      if (t->op!=CIR_BRANCH) continue;
+      bool y=t->yes>=1 && t->yes<=f->len && trap[t->yes-1];
+      bool n=t->no>=1 && t->no<=f->len && trap[t->no-1];
+      if (y && !n) {
+        t->op=CIR_JUMP; t->yes=t->no; t->no=0; t->a=0;
+      } else if (n && !y) {
+        t->op=CIR_JUMP; t->no=0; t->a=0;
+      }
+    }
+    free(trap);
+  }
+}
 void cir_add_data(CirModule *m, CirData data) {
   m->data=grow(m->data,&m->datacap,m->ndata,sizeof *m->data);
   m->data[m->ndata++]=data;

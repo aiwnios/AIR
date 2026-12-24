@@ -1023,8 +1023,10 @@ int main(int argc,char **argv) {
     for(size_t j=0;j<module.len;j++)changed|=cir_popcount_loop(module.fns[j]);
     if(changed)cir_verify(&module);
   }
-  if(opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir)
+  if(opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir){
+    cir_optimize_unreachable_branches(&module);
     cir_optimize_terminal_returns(&module);
+  }
   /* cir_options.target is the native backend selector, and remains x86
      for targets that use a separate frontend or serialized output path. */
   bool native_byte_loops=opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir&&
