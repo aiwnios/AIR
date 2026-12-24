@@ -4614,10 +4614,48 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         unsigned lhs=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
         unsigned rhs=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
-        x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,0);
-        x64_movdqu_ldst(s,x64_xmm_tmp1,lhs,0,0);
-        x64_fmadd231_mem128(s,x64_xmm_tmp0,x64_xmm_tmp1,rhs,v->aux==4);
-        x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+        int wide=(v->imm&32u)!=0;
+        int strict_ieee=(v->imm&1u)!=0;
+        int is_f32=v->aux==4;
+        if(strict_ieee){
+          /* Strict IEEE-754 dst += lhs * rhs (two roundings, zero scratch-temp
+           * store-to-load forwarding stalls; works on SSE2 and 256-bit AVX2). */
+          if(wide){
+            x64_ymm_load(s,x64_xmm_tmp0,lhs,0);
+            x64_ymm_load(s,x64_xmm_tmp1,rhs,0);
+            x64_vex256_map(s,x64_xmm_tmp0,x64_xmm_tmp0,x64_xmm_tmp1,is_f32?0:1,1);
+            x64_put(s,0x59,1); /* vmulps/vmulpd */
+            x64_put(s,x64_modrm(x64_xmm_tmp0,x64_xmm_tmp1),1);
+            x64_ymm_load(s,x64_xmm_tmp1,dst,0);
+            x64_vex256_map(s,x64_xmm_tmp0,x64_xmm_tmp1,x64_xmm_tmp0,is_f32?0:1,1);
+            x64_put(s,0x58,1); /* vaddps/vaddpd */
+            x64_put(s,x64_modrm(x64_xmm_tmp0,x64_xmm_tmp0),1);
+            x64_ymm_store(s,x64_xmm_tmp0,dst,0);
+          }else{
+            x64_movdqu_ldst(s,x64_xmm_tmp0,lhs,0,0);
+            x64_movdqu_ldst(s,x64_xmm_tmp1,rhs,0,0);
+            if(!is_f32) x64_put(s,0x66,1);
+            x64_put_rex_opt(s,0,x64_xmm_tmp0,0,x64_xmm_tmp1);
+            x64_put(s,0x590f,2); /* mulps/mulpd */
+            x64_put(s,x64_modrm(x64_xmm_tmp0,x64_xmm_tmp1),1);
+            x64_movdqu_ldst(s,x64_xmm_tmp1,dst,0,0);
+            if(!is_f32) x64_put(s,0x66,1);
+            x64_put_rex_opt(s,0,x64_xmm_tmp0,0,x64_xmm_tmp1);
+            x64_put(s,0x580f,2); /* addps/addpd */
+            x64_put(s,x64_modrm(x64_xmm_tmp0,x64_xmm_tmp1),1);
+            x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+          }
+        }else if(wide){
+          x64_ymm_load(s,x64_xmm_tmp0,dst,0);
+          x64_ymm_load(s,x64_xmm_tmp1,lhs,0);
+          x64_fmadd231_mem256(s,x64_xmm_tmp0,x64_xmm_tmp1,rhs,is_f32);
+          x64_ymm_store(s,x64_xmm_tmp0,dst,0);
+        }else{
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,0);
+          x64_movdqu_ldst(s,x64_xmm_tmp1,lhs,0,0);
+          x64_fmadd231_mem128(s,x64_xmm_tmp0,x64_xmm_tmp1,rhs,is_f32);
+          x64_movdqu_ldst(s,x64_xmm_tmp0,dst,0,1);
+        }
         x64_store_result_gpr(s,a,L,i,dst);
         break;
       }

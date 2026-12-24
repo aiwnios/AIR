@@ -4823,6 +4823,54 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
         break;
       }
       case AIR_VPR_BIN: {
+        /* Fuse FMUL(temp, lhs, rhs) + FADD(dst_mem, dst_mem, temp) into a single
+         * strict-IEEE (imm |= 1) AIR_V128_FMA_ACCUM_MEM (128-bit SSE2 / 256-bit
+         * AVX2 on x64, fmul+fadd on AArch64 NEON), eliminating the intermediate
+         * scratch store-to-load forwarding stall while keeping exact IEEE-754
+         * two-rounding semantics. */
+        int fma_ok = p->is_x64 || (!p->wide && p->vector_bytes == 16 &&
+                                   !(f->target_features & AIR_FEATURE_SIMD128));
+        if (fma_ok && r->lane == AIR_LANE_FMUL &&
+            (r->width == 4 || r->width == 8) &&
+            r->dst.kind == AIR_VPO_TEMP && ri + 1 < p->nrecipes) {
+          const AirVpRecipe *r2 = &p->recipes[ri + 1];
+          if (r2->kind == AIR_VPR_BIN && r2->lane == AIR_LANE_FADD &&
+              r2->width == r->width && r2->dst.kind == AIR_VPO_MEM) {
+            const AirVpAccess *da = &p->accesses[r2->dst.idx];
+            int l_tmp = r2->lhs.kind == AIR_VPO_TEMP && r2->lhs.idx == r->dst.idx &&
+                        r2->rhs.kind == AIR_VPO_MEM &&
+                        p->accesses[r2->rhs.idx].base_id == da->base_id &&
+                        p->accesses[r2->rhs.idx].width == da->width &&
+                        p->accesses[r2->rhs.idx].is_inv_vec == da->is_inv_vec;
+            int r_tmp = r2->rhs.kind == AIR_VPO_TEMP && r2->rhs.idx == r->dst.idx &&
+                        r2->lhs.kind == AIR_VPO_MEM &&
+                        p->accesses[r2->lhs.idx].base_id == da->base_id &&
+                        p->accesses[r2->lhs.idx].width == da->width &&
+                        p->accesses[r2->lhs.idx].is_inv_vec == da->is_inv_vec;
+            if (l_tmp || r_tmp) {
+              int temp_reused = 0;
+              for (unsigned k = ri + 2; k < p->nrecipes; ++k) {
+                const AirVpRecipe *rk = &p->recipes[k];
+                if ((rk->lhs.kind == AIR_VPO_TEMP && rk->lhs.idx == r->dst.idx) ||
+                    (rk->rhs.kind == AIR_VPO_TEMP && rk->rhs.idx == r->dst.idx)) {
+                  temp_reused = 1;
+                  break;
+                }
+              }
+              if (!temp_reused) {
+                unsigned fdst = air_vp_opnd_addr_ex(w, f, p, r2->dst, u, idx_off, acc_ptr);
+                unsigned flhs = air_vp_opnd_addr_ex(w, f, p, r->lhs, u, idx_off, acc_ptr);
+                unsigned frhs = air_vp_opnd_addr_ex(w, f, p, r->rhs, u, idx_off, acc_ptr);
+                if (fdst == UINT_MAX || flhs == UINT_MAX || frhs == UINT_MAX) return UINT_MAX;
+                air_vec_emit(w, (AirValue){.op = AIR_V128_FMA_ACCUM_MEM, .type = AIR_U64,
+                    .a = fdst, .b = flhs, .c = frhs, .aux = (int)r->width,
+                    .imm = (p->wide ? 32u : 0u) | 1u});
+                ++ri;
+                break;
+              }
+            }
+          }
+        }
         unsigned dst = air_vp_opnd_addr_ex(w, f, p, r->dst, u, idx_off, acc_ptr);
         unsigned lhs = air_vp_opnd_addr_ex(w, f, p, r->lhs, u, idx_off, acc_ptr);
         unsigned rhs = air_vp_opnd_addr_ex(w, f, p, r->rhs, u, idx_off, acc_ptr);

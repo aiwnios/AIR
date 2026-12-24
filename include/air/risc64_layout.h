@@ -2255,6 +2255,22 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
       }
     }
     break;
+  case AIR_V128_FMA_ACCUM_MEM:
+    if (s->rv || (v->imm & ~UINT64_C(1)) || (v->aux != 4 && v->aux != 8)) return 0;
+    /* NEON multiply-accumulate: imm==0 uses fused fmla (1 rounding), imm==1
+     * uses strict IEEE fmul+fadd (2 roundings), both with zero temp scratch. */
+    risc_word(s, 0x3dc00000u | (x << 5) | 28u); /* ldr q28, [x] */
+    risc_word(s, 0x3dc00000u | (y << 5) | 29u); /* ldr q29, [y] */
+    risc_word(s, 0x3dc00000u | (z << 5) | 30u); /* ldr q30, [z] */
+    if (v->imm & 1u) {
+      unsigned szbit = (v->aux == 8) ? (1u << 22) : 0u;
+      risc_word(s, 0x6e20dc00u | szbit | (30u << 16) | (29u << 5) | 29u); /* fmul v29, v29, v30 */
+      risc_word(s, 0x4e20d400u | szbit | (29u << 16) | (28u << 5) | 28u); /* fadd v28, v28, v29 */
+    } else {
+      risc_word(s, v->aux == 4 ? 0x4e3ecfbcU : 0x4e7ecfbcU); /* fmla v28.4s/2d, v29, v30 */
+    }
+    risc_word(s, 0x3d800000u | (x << 5) | 28u); /* str q28, [x] */
+    break;
   case AIR_V128_LANE_MEM: {
     if (s->rv) return 0;
     /* v28-v30 are caller-saved NEON scratch registers (outside scalar v16-v23). */

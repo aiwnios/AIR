@@ -1112,6 +1112,15 @@ static inline void x64_fmadd231_mem128(X64Stream *s, unsigned dst, unsigned mul,
   x64_put(s,0xb8,1);
   x64_mem_disp(s,dst,base,0);
 }
+/* VFMADD231PS/PD ymmAddDst, ymmMul, m256. L=1 selects 256 bits (AVX2+FMA3). */
+static inline void x64_fmadd231_mem256(X64Stream *s, unsigned dst, unsigned mul,
+                                      unsigned base, int is_f32) {
+  x64_put(s,0xc4,1);
+  x64_put(s,(dst<8?0x80:0)|0x40|(base<8?0x20:0)|2,1);
+  x64_put(s,(is_f32?0:0x80)|((~mul&15u)<<3)|5,1);
+  x64_put(s,0xb8,1);
+  x64_mem_disp(s,dst,base,0);
+}
 static inline void x64_memcmp_avx2(X64Stream *s, unsigned out, unsigned lhs,
                                    unsigned rhs, unsigned acc, unsigned tmp, unsigned size) {
   for (unsigned j=0; j*32<size; j++) {

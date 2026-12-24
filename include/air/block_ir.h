@@ -635,7 +635,8 @@ static int air_valid_ex(const AirFunction *f, int image) {
            air_int_width(f->v[v->c].type) != 64))
         return 0;
       if (v->op == AIR_V128_FMA_ACCUM_MEM &&
-          (v->type != AIR_U64 || v->imm || (v->aux != 4 && v->aux != 8) ||
+          (v->type != AIR_U64 || (v->imm & ~UINT64_C(33)) ||
+           (v->aux != 4 && v->aux != 8) ||
            air_int_width(f->v[v->a].type)!=64 ||
            air_int_width(f->v[v->b].type)!=64 ||
            air_int_width(f->v[v->c].type)!=64)) return 0;
