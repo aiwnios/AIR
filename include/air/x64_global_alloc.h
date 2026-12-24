@@ -1,7 +1,7 @@
 /* Opt-in x86-64 System V scalar allocation. Verified AIR value IDs are
  * block-local. The emitter's folded operands and exit uses determine their
- * live ranges, which can split at calls. Stable AirVar homes are handled
- * separately by x64_var_holes.h using actual cross-block liveness. */
+ * live ranges, which can split at calls and under pressure. Stable AirVar
+ * homes use cross-block liveness in x64_var_holes.h. */
 #pragma once
 
 #include "block_ir.h"
@@ -16,6 +16,8 @@ typedef struct {
   int reg, spill;
   int prev;           /* previous piece of the same value, or -1 */
   unsigned save_at;   /* position of the save when this piece ends at a call */
+  unsigned cut;       /* pressure eviction, before this instruction */
+  int8_t prefix_reg;  /* original register before cut */
   uint8_t after_call; /* starts on the far side of a call split */
 } X64Unit;
 
@@ -34,7 +36,7 @@ static inline void x64_units_dispose(X64UnitSet *us) {
 }
 
 static int x64_units_add(X64UnitSet *us, X64Unit u) {
-  if (us->n >= 100000u) return -1; /* bound call-split work */
+  if (us->n >= 100000u) return -1; /* bound call and pressure splits */
   if (us->n == us->cap) {
     unsigned nc = us->cap ? us->cap * 2 : 256;
     if (nc > 100000u) nc=100000u;
@@ -43,7 +45,6 @@ static int x64_units_add(X64UnitSet *us, X64Unit u) {
     us->u = p;
     us->cap = nc;
   }
-  u.prev = u.reg = u.spill = -1;
   us->u[us->n] = u;
   return (int)us->n++;
 }
@@ -159,6 +160,21 @@ static void x64_color_spill_words(const AirFunction *f,AirAllocation *a,const in
   free(mem);
 }
 
+/* Bounded cost hint only. Fused operands and call arguments can be
+ * implicit here, so never use these estimates to shorten a lifetime.
+ * The actual split covers the full post-fusion interval. */
+static unsigned x64_next_direct_use(const AirFunction *f, const AirAllocation *a,
+                                     unsigned id, unsigned from, unsigned end) {
+  for (unsigned i = from; i < end; i++) {
+    if (!a->last[i]) continue;
+    const AirValue *v = &f->v[i];
+    int n = air_arity(v->op);
+    if ((n >= 1 && v->a == id) || (n >= 2 && v->b == id) ||
+        (n == 3 && v->c == id)) return i;
+  }
+  return end;
+}
+
 /* Allocate every value of one function. Returns 0 to leave the function to
  * the per-block scan (no state is modified in that case).
  *
@@ -168,7 +184,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
                                const int *gpr_pool, int ngpr,
                                const int *xmm_pool, int nxmm,
                                const int *cs_pool, int n_cs,
-                               uint16_t incoming_gpr_mask, uint16_t incoming_xmm_mask, const unsigned char *region) {
+                               const unsigned char *region) {
   int ok = 0;
   unsigned *bw = (unsigned *)malloc((size_t)f->nb * sizeof *bw);
   unsigned *events=NULL, *calls=NULL, *divs=NULL, *shifts=NULL;
@@ -176,7 +192,6 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   int *slot_of = (int *)malloc((size_t)f->nv * sizeof *slot_of);
   X64UnitSet us = {0};
   X64PendingMove *pend = NULL;
-  (void)incoming_gpr_mask; (void)incoming_xmm_mask;
   uint16_t cs_mask = 0;
   for (int j=0; j<n_cs; ++j) cs_mask |= (uint16_t)(1u<<cs_pool[j]);
   unsigned ncall = 0, ndiv = 0, nshift = 0, npend = 0, pend_cap = 0, nslots = 0;
@@ -215,7 +230,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   unsigned blk=0;
   for (unsigned v=0; v<f->nv; ++v) {
     while(blk+1<f->nb && v>=f->block[blk].end)blk++;
-    if ((region && !region[blk]) || x64_global_skips_value(f,a,v)) continue;
+    if ((region && !region[blk]) || a->reg[v] >= 0 || x64_global_skips_value(f,a,v)) continue;
     {
       unsigned s=v, e=a->last[v];
       if (e <= s || e > f->block[blk].end + 1u) goto done;
@@ -227,7 +242,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
         if (c == UINT_MAX || c >= e) break;
         if (c + 1 >= e) break;      /* dies at the call: no split needed */
         if (c + 1 >= block_end) break; /* reload would land on the exit */
-        X64Unit u = {0};
+        X64Unit u = {.reg = -1, .spill = -1, .prev = piece_last[v]};
         u.value = v;
         u.start = cur;
         u.end = c + 1;
@@ -236,12 +251,11 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
         u.after_call = (uint8_t)after;
         int idx = x64_units_add(&us, u);
         if (idx < 0) goto done;
-        us.u[idx].prev = piece_last[v];
         piece_last[v] = idx;
         cur = c + 1;
         after = 1;
       }
-      X64Unit u = {0};
+      X64Unit u = {.reg = -1, .spill = -1, .prev = piece_last[v]};
       u.value = v;
       u.start = cur;
       u.end = e;
@@ -249,7 +263,6 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
       u.after_call = (uint8_t)after;
       int idx = x64_units_add(&us, u);
       if (idx < 0) goto done;
-      us.u[idx].prev = piece_last[v];
       piece_last[v] = idx;
     }
   }
@@ -293,7 +306,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     }
   }
 
-  unsigned ep = 0;
+  unsigned ep = 0, cuts = 0;
   for (unsigned oi = 0; oi < us.n; oi++) {
     X64Unit *u = order[oi];
     unsigned p = u->start;
@@ -380,9 +393,14 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
           if (holder[r] < 0 && busy_g[r] <= p && !(forbid & (1u << (unsigned)r))) pick = r;
         }
       } else {
-        for (int j = 0; j < ngpr && pick < 0; j++) {
+        /* At a final parallel call, prefer the actual argument register.
+         * Never displace an inherited operand or a pending entry capture. */
+        int hint = c < u->end ? x64_outgoing_arg_reg(f, a, L, u->value) : -1;
+        for (int j = 0; j < ngpr; j++) {
           int r = gpr_pool[j];
-          if (holder[r] < 0 && busy_g[r] <= p && !(forbid & (1u << (unsigned)r))) pick = r;
+          if (holder[r] >= 0 || busy_g[r] > p || (forbid & (1u << r))) continue;
+          if (pick < 0 || r == hint) pick = r;
+          if (hint < 0 || r == hint) break;
         }
         /* A callee-saved register already saved for another value costs
            nothing extra; a fresh one costs one push/pop pair. */
@@ -393,22 +411,39 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
         }
       }
     }
-    /* Bounded linear-scan eviction. Change the losing piece's entire
-     * pre-emission assignment, not a live runtime register: its definition
-     * or preceding move now writes the spill home. No mid-block edge can
-     * enter the middle of a piece. */
-    if(pick<0) {
-      int victim=-1;
-      for(int r=0;r<16;r++) {
-        if(holder[r]<0 || (forbid&(1u<<r)) || (need_cs && (is_fpr || !(cs_mask&(1u<<r))))) continue;
-        X64Unit *old=&us.u[holder[r]];
-        if(old->end<=u->end || old->start==p) continue;
-        if(victim<0 || old->end>us.u[holder[victim]].end) victim=r;
+    /* Prefer a long-lived occupant with no immediate read. If its
+     * register already served a use, spill only the remaining suffix. */
+    if (pick < 0) {
+      int victim = -1;
+      unsigned farthest = 0;
+      unsigned limit = p + 8 < u->end ? p + 8 : u->end;
+      if (limit > f->nv) limit = f->nv;
+      for (int r = 0; r < 16; r++) {
+        if (holder[r] < 0 || (is_fpr ? busy_x[r] : busy_g[r]) > p ||
+            (forbid & (1u << r)) ||
+            (need_cs && (is_fpr || !(cs_mask & (1u << r))))) continue;
+        X64Unit *old = &us.u[holder[r]];
+        if (old->end <= u->end || old->start == p) continue;
+        unsigned next = x64_next_direct_use(f, a, old->value, p, limit);
+        if (victim < 0 || next > farthest ||
+            (next == farthest && old->end > us.u[holder[victim]].end)) {
+          victim = r;
+          farthest = next;
+        }
       }
-      if(victim>=0) {
-        X64Unit *old=&us.u[holder[victim]];
-        if(slot_of[old->value]<0) slot_of[old->value]=(int)nslots++;
-        old->reg=-1; old->spill=slot_of[old->value]; pick=victim;
+      if (victim >= 0) {
+        X64Unit *old = &us.u[holder[victim]];
+        unsigned from = old->start == old->value ? old->start + 1 : old->start;
+        if (p - from > 32) from = p - 32;
+        if (x64_next_direct_use(f, a, old->value, from, p) < p) {
+          cuts++;
+          old->cut = p;
+          old->prefix_reg = (int8_t)victim;
+        }
+        if (slot_of[old->value] < 0) slot_of[old->value] = (int)nslots++;
+        old->reg = -1;
+        old->spill = slot_of[old->value];
+        pick = victim;
       }
     }
     if (pick >= 0) {
@@ -423,6 +458,26 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   free(order);free(events);events=NULL;
   free(us.end_head);us.end_head=NULL;
   free(us.end_next);us.end_next=NULL;
+
+  /* Append prefixes only after dropping the sorted pointers. Reallocation
+   * can now move the unit array. Keep the suffix at the original index so
+   * subsequent call pieces still link to it. At the budget limit the
+   * ordinary whole-piece spill is already a valid assignment. */
+  unsigned original = us.n;
+  for (unsigned i = 0; cuts && i < original; i++) {
+    if (!us.u[i].cut) continue;
+    cuts--;
+    X64Unit prefix = us.u[i];
+    prefix.end = prefix.cut;
+    prefix.cut = prefix.save_at = 0;
+    prefix.reg = prefix.prefix_reg;
+    prefix.spill = -1;
+    int idx = x64_units_add(&us, prefix);
+    if (idx < 0) break;
+    us.u[i].start = prefix.end;
+    us.u[i].prev = idx;
+    us.u[i].after_call = 0;
+  }
 
   /* ---- Segments and moves ---- */
   a->seg_off = (unsigned *)malloc(((size_t)f->nv + 1) * sizeof *a->seg_off);
@@ -585,7 +640,9 @@ static int x64_global_block_supported(const AirFunction *f,unsigned k) {
  * leave first homes, move indices or a partially populated saved mask behind. */
 static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout *L,
                                const int *gp,int ng,const int *xp,int nx,
-                               const int *cs,int nc,uint16_t ig,uint16_t ix,unsigned char **regions) {
+                               const int *cs,int nc,
+                               int leaf_vars, unsigned *leaf_reserved, unsigned incoming,
+                               unsigned char **regions) {
   if (AIR_X64_WIN64 || !f->nv || f->nv>131072 || !f->nb || f->nb>AIR_MAX_BLOCKS ||
       f->sysv_ret_abi || L->opaque_asm || f->npins || f->x64_gnu_setjmp || f->has_setjmp || f->is_vararg) return 0;
   /* An ELF label fragment has no bytes or clobbers, but a computed
@@ -631,8 +688,37 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
      * and dead definitions must remain -1 for rematerialization. */
     for(unsigned i=0;i<f->nv;i++) t.reg[i]=-1;
     memcpy(t.spill,a->spill,bytes);
-    ok=x64_global_allocate_impl(f,&t,L,gp,ng,xp,nx,cs,nc,ig,ix,region);
+    /* Slot sharing must precede the snapshot proof. Stage the changed
+     * variable maps as well, so a failed scan leaves classic homes intact. */
+    int homes[64], slots[64];
+    uint64_t active[64];
+    size_t var_bytes = (size_t)f->nvars * sizeof *homes;
+    if (!region && !leaf_vars && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots) {
+      t.var_reg = memcpy(homes, a->var_reg, var_bytes);
+      t.var_slot = memcpy(slots, a->var_slot, var_bytes);
+      if (x64_share_var_holes(f, &t, active) < 0) {
+        t.var_reg = a->var_reg;
+        t.var_slot = a->var_slot;
+      }
+    }
+    x64_bind_slot_reads(f, &t, L, *leaf_reserved, region);
+    ok=x64_global_allocate_impl(f,&t,L,gp,ng,xp,nx,cs,nc,region);
     if(ok) {
+      if (t.var_reg == homes) {
+        if (!L->abi.explicit_profile && !L->classic_pop) {
+          unsigned available = 0;
+          for (int j = 0; j < ng; j++) available |= 1u << gp[j];
+          available &= ~(incoming | AIR_X64_WORD_DIV_FIXED_MASK | (1u << 1));
+          unsigned extra = x64_loop_homes(f, &t, active, available);
+          if (extra) {
+            x64_bind_slot_reads(f, &t, L, extra, NULL);
+            *leaf_reserved |= extra;
+          }
+        }
+        memcpy(a->var_reg, homes, var_bytes);
+        memcpy(a->var_slot, slots, var_bytes);
+        a->var_slots = t.var_slots;
+      }
       memcpy(a->reg,t.reg,bytes); memcpy(a->spill,t.spill,bytes);
       a->saved_gprs=t.saved_gprs; a->slots=t.slots;
       a->segments=t.segments; a->seg_off=t.seg_off; a->seg_moves=t.seg_moves; a->move_off=t.move_off;

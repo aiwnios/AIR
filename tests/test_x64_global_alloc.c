@@ -51,7 +51,7 @@ static void holes(int overlap) {
   uint8_t abi=0; AirFunction f={.v=v,.nv=9,.block=b,.nb=3,.vars=vars,.nvars=3,.argc=1,.param_f64=&abi};
   int homes[]={3,-1,-1},slots[]={-1,0,1};
   AirAllocation a={.var_reg=homes,.var_slot=slots,.saved_gprs=1<<3,.var_slots=2};
-  assert(air_valid(&f)); assert(x64_share_var_holes(&f,&a)==(overlap?1u:2u));
+  assert(air_valid(&f)); assert(x64_share_var_holes(&f,&a,NULL)==(overlap?1u:2u));
   assert(homes[0]==3 && homes[1]==3 && homes[2]==(overlap?-1:3));
   assert(a.var_slots==(overlap?1u:0u));
 }
@@ -176,16 +176,20 @@ static void mixed_dispatch_regions(void) {
  * memory; all the evicted value's reads then come from its spill home. Run
  * the result so a wrong home is a value mismatch, not just an allocation
  * shape. */
-static void pressure_eviction(void) {
+static void pressure_eviction(int split_prefix) {
   enum { NLONG = 16 };
   char src[4096]; size_t pos = 0;
 #define APP(...) do {int n=snprintf(src+pos,sizeof src-pos,__VA_ARGS__); \
     assert(n>=0 && (size_t)n<sizeof src-pos);pos+=(size_t)n;}while(0)
   APP("air 3\nfn f u64 u64\nblock 0\n0 = arg u64 0 0 0 0 0\n");
   unsigned id = 1, longv[NLONG];
+  if (split_prefix) {
+    APP("1 = imm u64 0 0 0 0 5\n2 = xor u64 0 1 0 0 0\n");
+    id = 3;
+  }
   for (unsigned k = 0; k < NLONG; k++, id += 2) {
     APP("%u = imm u64 0 0 0 0 %u\n", id, k + 1);
-    APP("%u = add u64 0 %u 0 0 0\n", id + 1, id);
+    APP("%u = add u64 %u %u 0 0 0\n", id + 1, split_prefix && k < 4 ? 2 : 0, id);
     longv[k] = id + 1;
   }
   unsigned shortv = id++;
@@ -195,6 +199,10 @@ static void pressure_eviction(void) {
     APP("%u = add u64 %u %u 0 0 0\n", id, acc, longv[k]);
     acc = id++;
   }
+  if (split_prefix) {
+    APP("%u = add u64 %u 2 0 0 0\n", id, acc);
+    acc = id;
+  }
   APP("ret %u\n", acc);
 #undef APP
   AirTextProgram *p=air_text_parse(src,pos,NULL);assert(p);
@@ -202,8 +210,24 @@ static void pressure_eviction(void) {
   AirAllocation a={0};X64Layout l={0};
   assert(air_valid(f)&&air_optimize(f,&a)&&x64_allocate(f,&a,&l)&&a.seg_off);
   unsigned spilled=0;
-  for(unsigned v=0;v<f->nv;v++) if(a.spill[v]>=0) spilled++;
+  for (unsigned v = 0; v < f->nv; v++) {
+    for (unsigned j = a.seg_off[v]; j < a.seg_off[v+1]; j++) {
+      if (a.segments[j].spill >= 0) { spilled++; break; }
+    }
+  }
   assert(spilled); /* pressure genuinely forced memory homes */
+  if (split_prefix) {
+    /* The xor is read early, evicted, and needed again at the end.
+     * With no calls, the only transition is due to register pressure. */
+    assert(a.seg_off[3] - a.seg_off[2] == 2);
+    const AirSegment *s = &a.segments[a.seg_off[2]];
+    assert(s[0].reg >= 0 && s[0].end == s[1].start && s[1].spill >= 0);
+    unsigned cut = s[0].end;
+    assert(cut > 10 && a.move_off[cut] < a.move_off[cut+1]);
+    const AirSegMove *save = &a.seg_moves[a.move_off[cut]];
+    assert(save->value == 2 && !save->load && save->reg == s[0].reg &&
+           save->slot == s[1].spill);
+  }
   free(l.arg_is_reg);free(l.arg_loc);free(a.last);free(a.reg);free(a.spill);
   free(a.var_reg);free(a.var_slot);air_allocation_segments_dispose(&a);air_text_free(p);
   p=air_text_parse(src,pos,NULL);assert(p);f=air_text_function(p);
@@ -213,11 +237,108 @@ static void pressure_eviction(void) {
   assert(mem!=MAP_FAILED);memcpy(mem,m.bytes,m.size);assert(!mprotect(mem,m.size,PROT_READ|PROT_EXEC));
   uint64_t(*fn)(uint64_t)=mem;
   for(unsigned x=0;x<512;x++) {
-    uint64_t expect=(uint64_t)(x+1)*(x+2)+(uint64_t)NLONG*x+NLONG*(NLONG+1)/2;
+    uint64_t y = split_prefix ? x ^ 5u : x;
+    uint64_t expect = (y+1)*(y+2) + 4*y + (NLONG-4)*x + NLONG*(NLONG+1)/2;
+    if (split_prefix) expect += y;
     assert(fn(x)==expect);
   }
   printf("%u longs, eviction forced %u spilled values, 512 native cases, %zu bytes\n",
          NLONG, spilled, m.size);
   assert(!munmap(mem,m.size));air_machine_code_dispose(&m);air_text_free(p);
 }
-int main(void){small_copy();mixed_dispatch_regions();scalar_extensions();join_move(0);join_move(1);holes(0);holes(1);split();pressure_eviction();puts("CFG disjoint-arm sharing and live-slot collision control passed");}
+/* Slot 64 can reuse a saved register once slot 0 has been read. The
+ * snapshot of slot 0 may still be needed after the shared home is written. */
+static void large_slot_snapshot(int keep_old) {
+  AirVar vars[65];
+  for (unsigned i = 0; i < 65; i++)
+    vars[i] = (AirVar){.type=AIR_U64, .uses=i < 5 ? 10 : 1};
+  AirValue v[] = {
+    {.op=AIR_IMM, .type=AIR_U64, .imm=9},
+    {.op=AIR_VSET, .type=AIR_U64, .a=0},
+    {.op=AIR_VGET, .type=AIR_U64},
+    {.op=AIR_IMM, .type=AIR_U64, .imm=7},
+    {.op=AIR_ADD, .type=AIR_U64, .a=2, .b=3},
+    {.op=AIR_VSET, .type=AIR_U64, .a=4, .imm=64},
+    {.op=AIR_VGET, .type=AIR_U64, .imm=64},
+    {.op=AIR_ADD, .type=AIR_U64, .a=6, .b=keep_old ? 2 : 3}
+  };
+  AirBlock b = {.end=8, .exit=AIR_RET, .result=7};
+  AirFunction f = {.v=v, .nv=8, .block=&b, .nb=1, .vars=vars, .nvars=65,
+                   .is_aot=1, .x64_opt_flags=AIR_X64_OPT_GLOBAL_REGALLOC};
+  unsigned last[8];
+  int reg[8], spill[8];
+  AirAllocation a = {.last=last, .reg=reg, .spill=spill};
+  X64Layout l = {0};
+  assert(air_valid(&f));
+  air_liveness_block(&f, &a, &b);
+  assert(x64_allocate(&f, &a, &l) && a.seg_off);
+  int home = a.var_reg[64];
+  assert(home >= 0 && home == a.var_reg[0] && a.var_slot[64] == -1);
+  assert((reg[2] == home) == !keep_old);
+  assert(reg[4] == home && reg[6] == home && a.slots == 0);
+  assert(a.seg_off[6] == a.seg_off[7]); /* no disposable temporary */
+  free(a.var_reg);
+  free(a.var_slot);
+  air_allocation_segments_dispose(&a);
+}
+
+
+/* Block 3 carries the slot back to the header without naming it. Its
+ * temporary register or call still interferes with a loop-wide home. */
+static void loop_home(void) {
+  AirVar var = {.type=AIR_U64};
+  AirValue v[] = {
+    {.op=AIR_IMM, .type=AIR_U64, .imm=1},
+    {.op=AIR_VSET, .type=AIR_U64, .a=0},
+    {.op=AIR_VGET, .type=AIR_U64},
+    {.op=AIR_VGET, .type=AIR_U64},
+    {.op=AIR_ADD, .type=AIR_U64, .a=2, .b=3},
+    {.op=AIR_VSET, .type=AIR_U64, .a=4},
+    {.op=AIR_IMM, .type=AIR_U64},
+    {.op=AIR_IMM, .type=AIR_U64, .imm=42},
+    {.op=AIR_COPY, .type=AIR_U64, .a=7}
+  };
+  AirBlock b[] = {
+    {.end=2, .exit=AIR_NEXT},
+    {.start=2, .end=6, .exit=AIR_JNZ, .result=4, .target=3},
+    {.start=6, .end=7, .exit=AIR_RET, .result=6},
+    {.start=7, .end=9, .exit=AIR_JMP, .target=1}
+  };
+  AirCall call = {0};
+  AirFunction f = {.v=v, .nv=9, .block=b, .nb=4, .vars=&var, .nvars=1};
+  unsigned last[] = {2,2,5,5,7,6,8,9,9};
+  unsigned off[] = {0,0,0,0,0,0,0,0,0,1};
+  AirSegment seg = {.start=8, .end=9, .reg=9, .spill=-1};
+  int home = -1, slot = 0;
+  AirAllocation a = {.var_reg=&home, .var_slot=&slot, .var_slots=1,
+                     .last=last, .seg_off=off, .segments=&seg};
+  uint64_t active[4];
+  assert(air_valid(&f) && x64_share_var_holes(&f, &a, active) == 0);
+  assert(active[3] == 1 && !active[2]);
+  assert(!x64_loop_homes(&f, &a, active, 1u << 9));
+  v[8].op = AIR_CALL;
+  f.calls = &call;
+  f.ncalls = 1;
+  assert(air_valid(&f) && !x64_loop_homes(&f, &a, active, 1u << 8));
+  v[8].op = AIR_COPY;
+  f.ncalls = 0;
+  assert(x64_loop_homes(&f, &a, active, (1u << 8) | (1u << 9)) == (1u << 8));
+  assert(home == 8 && slot == -1 && a.var_slots == 0);
+}
+
+int main(void) {
+  loop_home();
+  large_slot_snapshot(0);
+  large_slot_snapshot(1);
+  small_copy();
+  mixed_dispatch_regions();
+  scalar_extensions();
+  join_move(0);
+  join_move(1);
+  holes(0);
+  holes(1);
+  split();
+  pressure_eviction(0);
+  pressure_eviction(1);
+  puts("CFG disjoint-arm sharing and live-slot collision control passed");
+}

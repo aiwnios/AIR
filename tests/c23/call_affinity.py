@@ -77,7 +77,11 @@ def main():
             assert disabled == default and actual == expected
             enabled,actual=check(aircc,[*flags,on])
             assert actual == expected and enabled != default, mode
-    print('Outgoing call affinity: scan/graph both change code; 4096 cases each agree with host.')
+        # Global allocation includes the preference in its sweep, including
+        # calls with an indirect target and inputs that survive another call.
+        _,actual=check(aircc,['-O3','--air-global-regalloc'])
+        assert actual == expected
+    print('Outgoing call affinity: scan, graph and global agree with host for 4096 cases.')
     return 0
 
 if __name__ == '__main__':

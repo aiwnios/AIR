@@ -23,8 +23,16 @@ with VGET. The allocator never rewrites those values or the CFG.
   respects incoming argument capture, protects fixed shift/divide registers,
   and emits transition saves/reloads. A split is never scheduled on an
   implicit or unrepresentable edge. The final spill word can be shared only
-  outside the defining value's full enclosing lifetime. Eviction changes
-  the losing piece's pre-emission assignment, not a register at runtime.
+  outside the defining value's full enclosing lifetime.
+* Under pressure, the scan looks up to eight instructions ahead to avoid
+  evicting an operand that is about to be read. Among otherwise comparable
+  choices it prefers the one with the latest end. If the victim served a
+  direct use in the preceding 32 instructions, it keeps its register up
+  to the eviction and spills only the suffix. The existing transition
+  planner saves before the register is reused, unless a previous split
+  already backed the value. The bounded searches only estimate cost.
+  The post-fusion lifetime still covers every use, including implicit
+  operands. Exhausting the unit budget retains the whole-piece spill.
 * For at most 64 blocks and 64 AirVars, `x64_share_var_holes` solves live-in
   and live-out over all explicit successors, including backedges. Each
   executable VSET interferes with all other slots live at that point, even
@@ -32,17 +40,35 @@ with VGET. The allocator never rewrites those values or the CFG.
   slot's existing saved GPR only if it interferes with none of its owners.
   No additional callee saves are required. This solver gives the slot the same home on every
   edge; a separate transfer planner handles the narrow exception below.
+* After the scan, the small slot solver can promote an integer slot
+  updated in a natural loop with at least two static loop reads.
+  Profile counts rank the candidates when available. Otherwise, each
+  enclosing loop doubles the weight up to a factor of eight. Each slot
+  gets a caller-saved register left idle in every block that reads,
+  defines or carries the slot live. A call in any such block rules out
+  promotion. Incoming arguments, fixed registers and scratch registers
+  are excluded. Mixed regions keep their original homes.
 * A typed VGET-to-VSET assignment gives a weak copy affinity. For small
   functions the existing `air_cfg_query_phi_operands` provides distinct
   predecessor definitions and their actual types. Up to four such queries
   supply a stronger tie-break for typed incoming slot copies. Preferences
   never override interference, preservation, class, or width checks. Typed
   same-block COPY can also reuse a dying operand at the actual copy point.
-* Stable VGETs may read a saved register directly only without an intervening
-  write to **that physical register**, including other variables sharing
-  it. An adjacent safe integer computation feeding VSET can produce directly
-  into the slot home if doing so cannot destroy an operand.
-
+* Beyond 64 blocks or 64 variables, global allocation uses the bounded
+  AOT interference solver in `x64_var_homes.h` before assigning stack
+  slots. It handles up to 2,048 variables and 8,192 blocks subject to
+  work limits. The resulting homes also apply to classic fallback blocks.
+* Before the sweep, a reverse scan finds the next write to each physical
+  register, tracking integer and XMM registers separately. A VGET or
+  promoted frame read whose last machine use precedes that write can read
+  the reserved register directly. These reads consume no temporary register
+  or split unit. A snapshot needed after a write through any sharing slot
+  still receives a separate allocation. Adjacent integer producers can write
+  their VSET destination directly, including two-address updates.
+* For integer arguments that die at a parallel SysV call, the global sweep
+  prefers a free outgoing argument register after checking operand reuse,
+  entry captures and fixed-register constraints. Classic and graph allocation
+  retain the separate `--air-call-affinity` switch.
 * The transfer planner may bypass one 64-bit integer slot at an acyclic
   two-predecessor join. Both arms must have an unconditional edge ending in
   their final VSET, and the slot's only read must be the join's first value.
@@ -126,3 +152,81 @@ aggressive AOT tier and now uses the global path by default; an explicit
 `--no-air-global-regalloc` restores the classic allocator there. Revisit when
 a workload shows a reproducible runtime gain at O2 or the instruction-count
 regressions on large switch-heavy functions are understood.
+
+## Follow-up comparison at -O3
+
+The baseline here is the original working-tree global allocator on top of
+`928f93b4`, including its uncommitted changes. A checkout of the commit
+alone lacks that allocator. Both compilers used Debug CMake builds and
+compiled the same ten projects with `-O3` in place of `-O2` in the
+`aircc-bench-20261219/run.py` recipes. The kit lives alongside AIR in this
+workspace. All eleven workloads agreed with the kit's GCC reference under
+its output checks, including the floating-point tolerance for kissfft.
+
+The totals below count each linked executable once. SQLite contributes
+about two thirds of the instructions. Counts from GNU objdump include
+alignment instructions. References through RBP include local variables
+as well as spills. The last row uses the text column from GNU size.
+
+| Static measure | Original global | Updated global | Change |
+| --- | ---: | ---: | ---: |
+| Instructions | 423,238 | 412,294 | −2.6% |
+| RBP-relative references | 76,786 | 73,746 | −4.0% |
+| Register-to-register mov instructions | 60,230 | 52,352 | −13.1% |
+| Text bytes | 1,844,729 | 1,797,950 | −2.5% |
+
+Seven interleaved runs per binary on CPU 12 gave the following median
+times for the timed region of each workload. The geometric mean time
+ratio was 0.999, so the aggregate runtime was effectively unchanged.
+
+| Workload | Original ms | Updated ms |
+| --- | ---: | ---: |
+| LZ4 | 235.1 | 241.1 |
+| xxHash | 274.3 | 272.7 |
+| zlib | 337.8 | 329.0 |
+| kissfft | 321.5 | 323.3 |
+| QOI | 237.6 | 234.3 |
+| stb | 368.1 | 363.8 |
+| minimp3 | 372.4 | 362.7 |
+| cJSON | 227.1 | 226.0 |
+| Lua | 659.9 | 659.9 |
+| SQLite scan | 182.3 | 194.5 |
+| SQLite index | 346.9 | 339.2 |
+
+Longer follow-up runs confirmed two regressions. Across five interleaved
+samples, SQLite with 35 scans took 4.8% longer and LZ4 with eight iterations
+took 2.4% longer. The static savings alone do not justify enabling global
+allocation at lower optimization levels.
+
+## Loop promotion and pressure splitting
+
+This comparison uses the updated global allocator from the preceding
+section as its baseline. Both builds used the same compiler options and
+kit. The pressure test in `tests/test_x64_global_alloc.c` holds 16 integer
+values live and checks the emitted native function on 512 inputs per
+variant. The original fixture shrank from 204 to 184 bytes. The variant
+with a repeatedly read value needed again after eviction shrank from 176
+to 164 bytes. It also checks the actual segment boundary, save register
+and stack word. A separate CFG test checks that a temporary or a call in
+a block carrying the slot around a backedge prevents unsafe reuse.
+
+Across the ten linked executables the change removed 86 RBP-relative
+references, 53 instructions and 320 text bytes. It added 27 register
+moves. This is a small aggregate change. The largest relative reduction
+in frame traffic was in kissfft, from 277 to 257 references.
+
+A broader experiment promoting loop-invariant inputs and single-read slots
+slowed xxHash. Restricting promotion to repeated reads of updated slots
+left the xxHash and LZ4 executables byte-identical to this baseline. In a
+longer interleaved comparison with five samples per variant, kissfft
+(2,800 iterations) went from 664.7 to 633.9 ms, SQLite scan (21 iterations)
+from 595.0 to 581.8 ms and SQLite index (1,600 iterations) from 691.1 to
+675.6 ms. These are medians on one machine.
+
+With the kit's standard iteration counts, five interleaved samples per
+variant gave a geometric mean time ratio of 0.994 across all eleven
+workloads. All outputs matched the GCC reference. Kissfft improved by
+3.8%, Lua by 2.0% and SQLite index by 2.1%. SQLite scan took 1.6% longer
+and zlib took 1.5% longer. The change in direction on SQLite scan and
+timing variation of up to 1.3% on identical binaries make small differences
+inconclusive.

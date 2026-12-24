@@ -1016,10 +1016,10 @@ static inline int x64_parallel_call_ok(const AirFunction *f, const X64Layout *L,
  * call to inspect; confirm the SSA id is really its argument (not the callee).
  * Use only the scalar SysV path whose parallel mover skips identity moves.
  * A repeated argument can eliminate one move, so prefer its first position. */
-static inline int x64_outgoing_arg_hint(const AirFunction *f, const AirAllocation *a,
+static inline int x64_outgoing_arg_reg(const AirFunction *f, const AirAllocation *a,
                                         const X64Layout *L, unsigned id) {
   unsigned end = a->last[id];
-  if (!(f->x64_opt_flags & AIR_X64_OPT_CALL_AFFINITY) || AIR_X64_WIN64 ||
+  if (AIR_X64_WIN64 ||
       L->abi.explicit_profile || L->classic_pop || !end || end > f->nv ||
       f->v[end - 1].op != AIR_CALL)
     return -1;
@@ -1030,6 +1030,12 @@ static inline int x64_outgoing_arg_hint(const AirFunction *f, const AirAllocatio
   for (unsigned j = 0; j < c->nargs; j++)
     if (f->call_args[c->arg_start + j].val == id) return L->abi.int_args[j];
   return -1;
+}
+
+static inline int x64_outgoing_arg_hint(const AirFunction *f, const AirAllocation *a,
+                                        const X64Layout *L, unsigned id) {
+  return (f->x64_opt_flags & AIR_X64_OPT_CALL_AFFINITY)
+      ? x64_outgoing_arg_reg(f, a, L, id) : -1;
 }
 
 /* A backward edge gives a cheap estimate of where slot traffic repeats.
@@ -1174,8 +1180,8 @@ static int x64_remat_eligible(const AirFunction *f, const AirAllocation *a,
          x64_remat_cost(f, i) && !x64_remat_blocked(f, i);
 }
 
-#include "x64_global_alloc.h"
 #include "x64_var_holes.h"
+#include "x64_global_alloc.h"
 
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic) {
@@ -1419,7 +1425,12 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     a->saved_gprs |= (uint16_t)(1u << (unsigned)avail_cs[c]);
   }
 
-  if ((f->x64_opt_flags & AIR_X64_OPT_VAR_HOME_REUSE) && !classic && !leaf_vars)
+  /* Beyond the small slot graph, use the existing bounded AOT dataflow
+   * before numbering stack slots. These homes are common to every block,
+   * even when the segmented sweep only handles part of the function. */
+  if (((f->x64_opt_flags & AIR_X64_OPT_VAR_HOME_REUSE) ||
+       ((f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) &&
+        (f->nb > 64 || f->nvars > 64))) && !classic && !leaf_vars)
     x64vh_reuse(f, a, L);
   /* Promote hottest AIR_F64 AirVars to XMM registers (callee-saved xmm6..15 on
    * Win64; caller-saved xmm4..13 in call-free SysV functions). */
@@ -1518,13 +1529,10 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   unsigned char *regions=NULL;
   int global_alloc = (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) != 0 &&
       x64_global_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
-                          cs_ssa, n_cs_ssa, incoming_gpr_mask, incoming_xmm_mask,&regions);
+                          cs_ssa, n_cs_ssa, leaf_vars, &leaf_reserved, incoming_gpr_mask, &regions);
   if (global_alloc) {
-    if (!regions) {
-      if (!leaf_vars) (void)x64_share_var_holes(f,a);
-      x64_plan_join_moves(f,a,L);
-    }
-    x64_bind_slot_operands(f,a,L,leaf_reserved);
+    if (!regions) x64_plan_join_moves(f,a,L);
+    x64_bind_slot_results(f, a, L, leaf_reserved);
   }
 
   /* Opt-in whole-function graph coloring. It fills the same reg/spill/
