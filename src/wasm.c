@@ -1920,6 +1920,41 @@ static int wasm_propagate_frame_vars(AirFunction *f) {
   return changed;
 }
 
+static int wasm_v128_folds_offsets(const AirValue *v, unsigned *nops_out) {
+  if (v->op == AIR_V128_BIN_MEM || v->op == AIR_V128_FMA_ACCUM_MEM) {
+    *nops_out = 3u;
+    return 1;
+  }
+  if (v->op != AIR_V128_LANE_MEM) return 0;
+  unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+  int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
+  switch (lane) {
+  case AIR_LANE_SPLAT:
+  case AIR_LANE_ADDW32_LO:
+  case AIR_LANE_ADDW32_HI:
+    *nops_out = 2u;
+    return 1;
+  case AIR_LANE_MADDW_LO:
+  case AIR_LANE_MADDW_HI:
+    *nops_out = 3u;
+    return 1;
+  case AIR_LANE_MIN_S:
+  case AIR_LANE_MAX_S:
+    if ((unsigned)v->imm == 8u) return 0;
+    *nops_out = acc ? 2u : 3u;
+    return 1;
+  case AIR_LANE_AND: case AIR_LANE_ANDN: case AIR_LANE_OR: case AIR_LANE_XOR:
+  case AIR_LANE_ADD: case AIR_LANE_SUB: case AIR_LANE_SUBUS: case AIR_LANE_MUL:
+  case AIR_LANE_MIN_U: case AIR_LANE_MAX_U:
+  case AIR_LANE_FADD: case AIR_LANE_FSUB: case AIR_LANE_FMUL: case AIR_LANE_FDIV:
+  case AIR_LANE_CMPEQ: case AIR_LANE_CMPSGT: case AIR_LANE_CMPSGE:
+    *nops_out = acc ? 2u : 3u;
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *out,
                         AirRelocs *relocs, AirCompileError *error,const AirWasmJitOptions *poll,
                         int bundle, const unsigned *direct) {
@@ -2413,7 +2448,8 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         const AirValue *v=&f->v[i];
         if ((v->op==AIR_LOAD || v->op==AIR_STORE) &&
             !(nfslots && f->v[v->a].op==AIR_FRAME_ADDR &&
-              find_frame_slot(fslots,nfslots,(int64_t)f->v[v->a].imm)>=0)) {
+              find_frame_slot_sub(fslots,fwidths,nfslots,(int64_t)f->v[v->a].imm,
+                                  (unsigned)(v->aux&15u)?(unsigned)(v->aux&15u):8u,NULL)>=0)) {
           unsigned mem_base=0;
           uint32_t mem_off=0;
           if (wasm_match_mem_offset(f,b->start,v->a,&mem_base,&mem_off)) {
@@ -2423,28 +2459,23 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
                 wasm_value_only_used_by(f,&alloc,b,v->a,i))
               loc_last[v->a]=0;
           }
-        } else if (v->op==AIR_V128_BIN_MEM || v->op==AIR_V128_FMA_ACCUM_MEM ||
-                   (v->op==AIR_V128_LANE_MEM &&
-                    ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) >= AIR_LANE_AND &&
-                    ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) != AIR_LANE_SHL &&
-                    ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) != AIR_LANE_SHR &&
-                    ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) != AIR_LANE_SAR &&
-                    !((((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) == AIR_LANE_MIN_S ||
-                       ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE) == AIR_LANE_MAX_S) &&
-                      (unsigned)v->imm == 8u))) {
-          unsigned ops3[3] = {v->a, v->b, v->c};
-          for (unsigned oi = 0; oi < 3; oi++) {
-            unsigned opnd = ops3[oi];
-            unsigned mem_base = 0;
-            uint32_t mem_off = 0;
-            if (wasm_match_mem_offset(f, b->start, opnd, &mem_base, &mem_off)) {
-              if (loc_last[mem_base] < i + 1) loc_last[mem_base] = i + 1;
-              if (alloc.last[opnd] == i + 1 &&
-                  wasm_value_only_used_by(f, &alloc, b, opnd, i))
-                loc_last[opnd] = 0;
+        } else {
+          unsigned nops = 0;
+          if (wasm_v128_folds_offsets(v, &nops)) {
+            unsigned ops3[3] = {v->a, v->b, v->c};
+            for (unsigned oi = 0; oi < nops; oi++) {
+              unsigned opnd = ops3[oi];
+              unsigned mem_base = 0;
+              uint32_t mem_off = 0;
+              if (wasm_match_mem_offset(f, b->start, opnd, &mem_base, &mem_off)) {
+                if (loc_last[mem_base] < i + 1) loc_last[mem_base] = i + 1;
+                if (alloc.last[opnd] == i + 1 &&
+                    wasm_value_only_used_by(f, &alloc, b, opnd, i))
+                  loc_last[opnd] = 0;
+              }
             }
+            if (alloc.last[i] == i + 1) loc_last[i] = 0;
           }
-          if (alloc.last[i] == i + 1) loc_last[i] = 0;
         }
       }
     }
@@ -2458,7 +2489,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         if (op==AIR_NOP) continue;
         if (op==AIR_IMM && !(b->exit==AIR_SWITCH && b->result==i)) continue;
         if (nfslots && op==AIR_FRAME_ADDR &&
-            find_frame_slot(fslots,nfslots,(int64_t)f->v[i].imm)>=0) continue;
+            find_frame_slot_sub(fslots,fwidths,nfslots,(int64_t)f->v[i].imm,1u,NULL)>=0) continue;
         unsigned ty=wt(f->v[i].type);
         unsigned *pool=(ty==W_F32) ? end_f32 : (ty==W_F64) ? end_f64 : end_i64;
         unsigned *cur=(ty==W_F32) ? &cur_f32 : (ty==W_F64) ? &cur_f64 : &cur_i64;

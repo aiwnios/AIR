@@ -387,7 +387,7 @@ typedef struct {
 static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFacts *facts,
                                      unsigned *forwarded) {
   if (forwarded) *forwarded = 0;
-  if (!f || !f->v || !f->nv || !f->nb || !f->block) return 1;
+  if (!f || !f->v || !f->nv || !f->nb || !f->block || f->has_setjmp) return 1;
   unsigned *replacement = aa_array(f->nv, sizeof *replacement);
   if (!replacement) return 0;
   unsigned count = 0;
