@@ -1056,6 +1056,11 @@ int main(int argc,char **argv) {
                  v->name?v->name:"<anonymous>");
     }
   }
+  /* Native fixed byte wrappers must reach the CIR proof before the
+     bounded AST unroller erases their exact counted-loop shape. */
+  bool native_byte_loops=opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir&&
+                         o.target==FE_TARGET_X86_64;
+  module.native_byte_loops=native_byte_loops;
   fe_lower_cir(&module,program);
   /* Reuse upstream branch/empty-forwarder discovery, but admit only
      explicit source UB terminators in the source-owned proof path. */
@@ -1079,8 +1084,6 @@ int main(int argc,char **argv) {
   }
   /* cir_options.target is the native backend selector, and remains x86
      for targets that use a separate frontend or serialized output path. */
-  bool native_byte_loops=opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir&&
-                         o.target==FE_TARGET_X86_64;
   if((private_copy_loop||native_byte_loops)&&!module.file_asm.len){
     bool verified=false;
     for(size_t j=0;j<module.len;j++){

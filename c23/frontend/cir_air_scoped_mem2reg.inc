@@ -230,7 +230,9 @@ static void plan_scoped_mem2reg(Fn *s) {
       const CirInst *i=&cb->inst[j];
       /* Large aggregate copies lower to memmove, an ordinary ABI call. */
       if(i->op==CIR_CALL||(i->op==CIR_COPY&&i->type.size>128)){
-        if(!relax_calls)for(unsigned w=0;w<words;++w)call_live[w]|=live[w];
+        /* Dispatch still needs a call-live census even when ordinary SysV
+           promotion no longer vetoes these locals. */
+        if(!relax_calls||dispatch)for(unsigned w=0;w<words;++w)call_live[w]|=live[w];
         continue;
       }
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
@@ -258,7 +260,7 @@ static void plan_scoped_mem2reg(Fn *s) {
   }
   for(unsigned i=1;i<=count;++i){
     unsigned w=(i-1)/64;uint64_t bit=UINT64_C(1)<<((i-1)%64);
-    if(!(bit&candidates[w]&~call_live[w]))continue;
+    if(!(bit&candidates[w])||(!relax_calls&&(bit&call_live[w])))continue;
     Value *v=slots[i].v;
     if(i>entry_count){
       if(!birth||!(birth[v->block-1][w]&bit)||!slots[i].crosses_blocks||

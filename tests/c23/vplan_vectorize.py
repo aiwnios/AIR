@@ -338,7 +338,8 @@ def main():
         for tag, cc, extra_env in (
             ("gcc", [gcc, "-O2"], None),
             ("novec", [aircc, "-O2", "--no-air-loop-vectorize"], None),
-            ("vplan", [aircc, "-O2"], dict(os.environ, AIR_CV_TRACE="1")),
+            ("vplan", [aircc, "-O2"], None),
+            ("vplan-structural", [aircc, "-O2", "-fno-unroll-loops"], dict(os.environ, AIR_CV_TRACE="1")),
             ("vplan-native", [aircc, "-O2", "-march=native"], None),
         ):
             exe = d / f"vplan-{tag}"
@@ -346,22 +347,91 @@ def main():
             if r.returncode != 0:
                 print(f"vplan_vectorize: compile failed ({tag}): {r.stderr}", file=sys.stderr)
                 return 1
-            if tag == "vplan":
+            if tag == "vplan-structural":
                 trace_lines = [ln for ln in r.stderr.splitlines() if ln.startswith("AIR_CV_VEC ")]
             r = run([str(exe)], d)
             if r.returncode != 0:
                 print(f"vplan_vectorize: run failed ({tag}): rc={r.returncode}", file=sys.stderr)
                 return 1
             outs[tag] = r.stdout.strip()
-        for tag in ("novec", "vplan", "vplan-native"):
+        for tag in ("novec", "vplan", "vplan-native", "vplan-structural"):
             if outs[tag] != outs["gcc"]:
                 print(f"vplan_vectorize: mismatch gcc={outs['gcc']} {tag}={outs[tag]}",
                       file=sys.stderr)
                 return 1
-        # Expect all 22 loops across the helper functions to vectorize.
-        if len(trace_lines) < 22:
-            print(f"vplan_vectorize: expected >=17 vectorized loops, got {len(trace_lines)}:\n" +
+        # Disable independent scalar unrolling only in the structural witness:
+        # the default arm can fully unroll a four-trip fp32 loop before VPlan.
+        # All 22 original loop plans remain required here.
+        if len(trace_lines) < 22 or sum("shape=countdown " in ln for ln in trace_lines) != 1:
+            print(f"vplan_vectorize: expected >=22 vectorized loops, got {len(trace_lines)}:\n" +
                   "\n".join(trace_lines), file=sys.stderr)
+            return 1
+
+        # Do not let the restored virtual-temporary recipe admit a volatile
+        # access, a live-out merge slot, or a narrowing cast below lane width.
+        # These are independently executed on native x86-64; Wasm does not
+        # implement volatile scalar memory mode, so keep its original oracle.
+        neg = d / "countdown_negative.c"
+        neg.write_text(r"""#include <stdint.h>
+#include <stdio.h>
+/* Keep volatile memory, an externally live merge result and a narrower
+ * lane computation out of the unsigned saturation countdown recipe. */
+__attribute__((noinline))
+static void volatile_countdown(volatile uint16_t *arr, unsigned n, unsigned k) {
+  volatile uint16_t *p = &arr[n];
+  unsigned m;
+  if (!n) return;
+  do { m = *--p; *p = (uint16_t)(m >= k ? m-k : 0); } while (--n);
+}
+__attribute__((noinline))
+static unsigned live_countdown(uint16_t *arr, unsigned n, unsigned k) {
+  uint16_t *p = &arr[n];
+  unsigned m, tmp=0;
+  if (!n) return 0;
+  do { m = *--p; tmp = m >= k ? m-k : 0; *p = (uint16_t)tmp; } while (--n);
+  return tmp;
+}
+__attribute__((noinline))
+static void narrow_countdown(uint16_t *arr, unsigned n, unsigned k) {
+  uint16_t *p = &arr[n];
+  unsigned m;
+  do { m = *--p; *p = (uint8_t)(m >= k ? m-k : 0); } while (--n);
+}
+
+int main(void) {
+  unsigned h=0;
+  for(unsigned n=1;n<80;++n) for(unsigned j=0;j<5;++j){
+    const unsigned k[]={0,1000,32768,65535,70000};
+    uint16_t a[80];
+    for(unsigned i=0;i<n;++i)a[i]=(uint16_t)(i*1021u+7u);
+    volatile_countdown(a,n,k[j]);
+    for(unsigned i=0;i<n;++i)h=h*31u+a[i];
+    for(unsigned i=0;i<n;++i)a[i]=(uint16_t)(i*1021u+7u);
+    h=h*31u+live_countdown(a,n,k[j]);
+    h=h*31u+live_countdown(a,0,0xffffffffu); /* guard before unsigned wrap */
+    for(unsigned i=0;i<n;++i)h=h*31u+a[i];
+    narrow_countdown(a,n,k[j]);
+    for(unsigned i=0;i<n;++i)h=h*31u+a[i];
+  }
+  printf("%u\n",h);
+  return 0;
+}
+""")
+        neg_out = {}
+        for name, tool in (("gcc",gcc),("aircc",aircc)):
+            exe=d / ("countdown-neg-"+name)
+            extra=["-fno-unroll-loops"] if name=="aircc" else []
+            r=run([tool,"-O2",*extra,str(neg),"-o",str(exe)],d,
+                  env=dict(os.environ,AIR_CV_TRACE="1"))
+            if r.returncode or "AIR_CV_VEC shape=countdown " in r.stderr:
+                print(f"countdown negative unexpectedly admitted ({name}): {r.stderr}",file=sys.stderr)
+                return 1
+            r=run([str(exe)],d)
+            if r.returncode:
+                return 1
+            neg_out[name]=r.stdout.strip()
+        if neg_out["aircc"]!=neg_out["gcc"]:
+            print(f"countdown negatives disagree: {neg_out}",file=sys.stderr)
             return 1
 
         # Cross-ISA: AArch64 NEON compile + trace check (+ QEMU execution when installed).
@@ -372,14 +442,14 @@ def main():
         asrc = asrc.replace("#include <string.h>\n", "void *memset(void *, int, unsigned long);\n")
         a64_c = d / "vplan_a64.c"
         a64_c.write_text(asrc)
-        r = run([aircc, "--target=aarch64", "-ffreestanding", "-O2", "-c", str(a64_c), "-o", str(a64_obj)],
+        r = run([aircc, "--target=aarch64", "-ffreestanding", "-O2", "-fno-unroll-loops", "-c", str(a64_c), "-o", str(a64_obj)],
                 d, env=dict(os.environ, AIR_CV_TRACE="1"))
         if r.returncode != 0:
             print(f"vplan_vectorize: aarch64 compile failed: {r.stderr}", file=sys.stderr)
             return 1
         a64_traces = [ln for ln in r.stderr.splitlines() if ln.startswith("AIR_CV_VEC ")]
-        if len(a64_traces) < 22:
-            print(f"vplan_vectorize: aarch64 expected >=17 loops, got {len(a64_traces)}",
+        if len(a64_traces) < 22 or sum("shape=countdown " in ln for ln in a64_traces) != 1:
+            print(f"vplan_vectorize: aarch64 expected >=22 loops, got {len(a64_traces)}",
                   file=sys.stderr)
             return 1
         a64_info = f"aarch64={len(a64_traces)}"
@@ -436,7 +506,7 @@ def main():
         wasm_c = d / "vplan_wasm.c"
         wasm_c.write_text(wsrc)
         wasm_mod = d / "vplan-w64.wasm"
-        r = run([aircc, "--target=wasm64-wasi", "-ffreestanding", "-O2", "-S",
+        r = run([aircc, "--target=wasm64-wasi", "-ffreestanding", "-O2", "-fno-unroll-loops", "-S",
                  str(wasm_c), "-o", str(wasm_mod)],
                 d, env=dict(os.environ, AIR_CV_TRACE="1"))
         if r.returncode != 0:
@@ -444,7 +514,7 @@ def main():
             return 1
         w64_traces = [ln for ln in r.stderr.splitlines() if ln.startswith("AIR_CV_VEC ")]
         if len(w64_traces) < 22:
-            print(f"vplan_vectorize: wasm64 expected >=17 loops, got {len(w64_traces)}",
+            print(f"vplan_vectorize: wasm64 expected >=22 loops, got {len(w64_traces)}",
                   file=sys.stderr)
             return 1
         w64_info = f"wasm64={len(w64_traces)}"

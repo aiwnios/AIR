@@ -106,6 +106,8 @@ static CV cv(CL *c,CirOp op,Type *t,CV a,CV b,SrcLoc at){
     type.flags|=t->address_space==FE_ADDR_GS?CIR_SEG_GS:CIR_SEG_FS;
   return ci(c,(CirInst){.op=op,.type=type,.a=a,.b=b,.loc=at});
 }
+/* Defined with the shared AST reachability walk below. */
+static bool live_may_emit_asm_stmt(const Stmt *s);
 static bool cstmt_has_label(const Stmt *s){
   for(;s;s=s->next){
     if(s->kind==S_LABEL||s->kind==S_CASE||s->kind==S_DEFAULT||s->label)return true;
@@ -1092,6 +1094,8 @@ void fe_lower_cir(CirModule *m,Var *globals){
   CCallbacks *callbacks=m->inline_small?ccallbacks(globals):NULL;
   unsigned asmserial=0,startup=0;cir_static_objects(m,globals);
   for(const Var *v=globals;v;v=v->next){
+    /* The later native CIR byte rules decline modules with file assembly. */
+    if(v->kind==V_MODULE_ASM)m->native_byte_loops=false;
     if((v->kind==V_FUNCTION||v->kind==V_OBJECT)&&!v->internal&&v->attrs&&v->attrs->visibility)
       cir_add_visibility(m,(CirVisibility){linkname(v),v->attrs->visibility,
         v->attrs->weak&&!v->defined},v->loc);

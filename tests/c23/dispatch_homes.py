@@ -11,7 +11,10 @@ off = "--no-air-c-dispatch-homes"
 
 
 def dispatch(name, decl="unsigned x = seed;", pre="", call="mix(seed)", cases=64):
-    arms = "\n".join(f"case {i}: x = x * {2*i+1}u + {i}; break;" for i in range(cases))
+    # Give the selected dispatch a closed block-local home in each arm.
+    # Ordinary SysV promotion already keeps x live across calls; this
+    # separately witnesses the opt-in provenance policy.
+    arms = "\n".join(f"case {i}: {{ unsigned temp = x + seed; x = (temp ^ {2*i+1}u) + temp + {i}; break; }}" for i in range(cases))
     return f"""
 unsigned {name}(unsigned seed) {{
     {decl}
@@ -77,8 +80,14 @@ with tempfile.TemporaryDirectory() as tmp:
         run(cc, tier, on, "-S", "-fverbose-asm", "unit.c", "-o", "unit.s")
         text = (root / "unit.s").read_text()
         assert re.findall(r"AIR C dispatch homes (\w+): call-live=(\d+)", text) == [("hot", "1")]
+        homes = re.search(r"AIR C block provenance hot: homes=(\d+) reads=(\d+) writes=(\d+)", text)
+        assert homes and all(int(n)>0 for n in homes.groups()), (tier, text)
         enabled = obj(tier, off, on)
-        assert enabled != default and enabled == obj(tier, on)
+        assert enabled == obj(tier, on)
+        # O3 already enables dispatch block provenance by default. O2 must
+        # still show a distinct positive machine-code witness.
+        if tier == "-O2":
+            assert enabled != default
         run("cc", "-O2", "main.c", "unit.o", "-o", "app")
         assert run("./app") == expected
     assert obj("-O1") == obj("-O1", on)

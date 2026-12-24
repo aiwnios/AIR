@@ -12,8 +12,10 @@ import tempfile
 
 ON = "--air-loop-idioms"
 OFF = "--no-air-loop-idioms"
-# This gate isolates loop idioms; the counted-loop vectorizer has its own suite.
-NOVEC = "--no-air-loop-vectorize"
+# This gate isolates loop idioms; the counted-loop vectorizer and the
+# source unroller have their own suites. Keep the loop available to AIR
+# rather than testing an already expanded straight-line sequence.
+ISOLATE = ["--no-air-loop-vectorize", "-fno-unroll-loops"]
 POSITIVE = {"fill8", "fill17", "fill32", "fill64", "fill128",
             "local_copy", "local_word_copy", "eq8", "eq64", "eqw",
             "dw_fill", "ptr_fill", "dw_local_copy", "rfill", "rlocal_copy",
@@ -61,8 +63,8 @@ def main():
         work = Path(tmp)
         outputs = {}
         for mode, compiler, extra in (("host", args.cc, []),
-                                     ("stock", aircc, [OFF, NOVEC]),
-                                     ("rule", aircc, [NOVEC])):
+                                     ("stock", aircc, [OFF, *ISOLATE]),
+                                     ("rule", aircc, ISOLATE)):
             exe = work / mode
             run([compiler, "-O2", *extra, source, oracle, "-o", exe])
             outputs[mode] = run([exe]).stdout
@@ -72,10 +74,10 @@ def main():
         # Isolate the loop idioms: the unrelated unreachable-block cleanup
         # also shrinks the stock code and would mask the idiom's size delta.
         CLEAN = "--no-air-cfg-cleanup"
-        stock_asm = run([aircc, "-O2", OFF, NOVEC, CLEAN, "-S", source, "-o", "-"]).stdout
-        rule_asm = run([aircc, "-O2", NOVEC, CLEAN, "-S", source, "-o", "-"]).stdout
-        explicit = run([aircc, "-O2", ON, NOVEC, CLEAN, "-S", source, "-o", "-"]).stdout
-        disabled = run([aircc, "-O2", ON, OFF, NOVEC, CLEAN, "-S", source, "-o", "-"]).stdout
+        stock_asm = run([aircc, "-O2", OFF, *ISOLATE, CLEAN, "-S", source, "-o", "-"]).stdout
+        rule_asm = run([aircc, "-O2", *ISOLATE, CLEAN, "-S", source, "-o", "-"]).stdout
+        explicit = run([aircc, "-O2", ON, *ISOLATE, CLEAN, "-S", source, "-o", "-"]).stdout
+        disabled = run([aircc, "-O2", ON, OFF, *ISOLATE, CLEAN, "-S", source, "-o", "-"]).stdout
         check(explicit == rule_asm, "the default is not the explicit opt-in")
         check(run([aircc, "-O0", "-c", source, "-o", str(work / "zero.o")]).returncode == 0,
               "the implicit default must quietly disable at -O0")

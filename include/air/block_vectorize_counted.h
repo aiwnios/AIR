@@ -1482,6 +1482,19 @@ static int air_vp_slot_live_at(const AirFunction *f, const AirVpCfg *cfg,
   return 0;
 }
 
+/* A promoted countdown merge must preserve the accessed lane's low bits.
+ * Do not interpret a narrower cast as the original unsigned lane value. */
+static int air_vp_countdown_zext_at_least(const AirFunction *f,unsigned id,unsigned width) {
+  for(unsigned k=0;k<8;++k){
+    const AirValue *v=&f->v[id];
+    if(v->op==AIR_COPY){id=v->a;continue;}
+    if(v->op==AIR_ZEXT){if(v->aux<width)return 0;id=v->a;continue;}
+    if(v->op==AIR_SEXT)return 0;
+    return 1;
+  }
+  return 0;
+}
+
 /* Match post-tested countdown pointer loops:
  *   do { m = *--p; *p = (Pos)(m >= k ? m - k : 0); } while (--n);
  * (e.g. zlib/deflate.c slide_hash). Populates `p` directly with recipes! */
@@ -1602,7 +1615,7 @@ static int air_vp_match_countdown(const AirFunction *f, const AirVpCfg *cfg,
   if (m_next != latch || !air_vp_cfg_pred_is1(cfg, latch, merge_blk)) return 0;
   unsigned expected[7] = {head, t, fl, merge_blk, latch, t_tramp, fl_tramp};
   if (!air_vp_members_match(members, nmembers, expected, 7)) return 0;
-  if (!air_vp_block_ops_ok(f, t, 1, 0) || !air_vp_block_ops_ok(f, fl, 1, 0) ||
+  if (!air_vp_block_ops_ok(f, t, 1, 1) || !air_vp_block_ops_ok(f, fl, 1, 1) ||
       !air_vp_block_ops_ok(f, merge_blk, 1, 0))
     return 0;
 
@@ -1648,7 +1661,7 @@ static int air_vp_match_countdown(const AirFunction *f, const AirVpCfg *cfg,
   /* Track VSETs in `head`: must update `ptr_slot = p_new`; other VSETs must be
    * dead at `loop_exit` and record `m_slot`, `dst_slot`, `tmp_slot`. */
   int saw_ptr_set = 0;
-  unsigned m_slot = UINT_MAX, dst_slot = UINT_MAX, tmp_slot = UINT_MAX;
+  unsigned m_slot = UINT_MAX, dst_slot = UINT_MAX, tmp_slot = UINT_MAX, m_rhs=UINT_MAX;
   int64_t tmp_frame_off = 0;
   for (unsigned i = hb->start; i < hb->end; ++i) {
     if (f->v[i].op != AIR_VSET) continue;
@@ -1662,7 +1675,7 @@ static int air_vp_match_countdown(const AirFunction *f, const AirVpCfg *cfg,
     }
     if (air_vp_slot_live_at(f, cfg, loop_exit, sl)) return 0;
     if (air_cv_core(f, rhs) == load_id) {
-      m_slot = sl;
+      m_slot = sl; m_rhs=rhs;
     } else if (rhs == p_new || (f->v[air_cv_core(f, rhs)].op == AIR_VGET &&
                                 f->v[air_cv_core(f, rhs)].imm == ptr_slot)) {
       dst_slot = sl;
@@ -1715,47 +1728,90 @@ static int air_vp_match_countdown(const AirFunction *f, const AirVpCfg *cfg,
   /* Verify `then_blk` stores `m - k` into `tmp_slot`, `else_blk` stores `0` into
    * `tmp_slot`, and `merge_blk` loads from `tmp_slot` and stores `width` bytes
    * to `dst_slot`/`ptr_slot`. */
-  if (tmp_slot == UINT_MAX) return 0;
   const AirBlock *tb = &f->block[p->then_blk];
   const AirBlock *eb = &f->block[p->else_blk];
   const AirBlock *mb = &f->block[merge_blk];
   unsigned t_st = UINT_MAX, e_st = UINT_MAX, m_ld = UINT_MAX, m_st = UINT_MAX;
+  /* Native CIR now places fixed temporary storage in the entry block;
+     scoped promotion may turn the diamond's private frame temporary into
+     one virtual slot. Prove the same closed two-arm definition and merge
+     read in that case, rather than forcing it back through memory. */
+  bool virt_tmp = tmp_slot == UINT_MAX;
   for (unsigned i = tb->start; i < tb->end; ++i) {
-    if (f->v[i].op == AIR_LOAD) return 0;
-    if (f->v[i].op == AIR_STORE) { if (t_st != UINT_MAX) return 0; t_st = i; }
+    AirOp op=f->v[i].op;
+    if (op == AIR_LOAD || op == (virt_tmp ? AIR_STORE : AIR_VSET)) return 0;
+    if (op == (virt_tmp ? AIR_VSET : AIR_STORE)) { if (t_st != UINT_MAX) return 0; t_st = i; }
   }
   for (unsigned i = eb->start; i < eb->end; ++i) {
-    if (f->v[i].op == AIR_LOAD) return 0;
-    if (f->v[i].op == AIR_STORE) { if (e_st != UINT_MAX) return 0; e_st = i; }
+    AirOp op=f->v[i].op;
+    if (op == AIR_LOAD || op == (virt_tmp ? AIR_STORE : AIR_VSET)) return 0;
+    if (op == (virt_tmp ? AIR_VSET : AIR_STORE)) { if (e_st != UINT_MAX) return 0; e_st = i; }
+  }
+  if (t_st == UINT_MAX || e_st == UINT_MAX) return 0;
+  if (virt_tmp) {
+    tmp_slot=(unsigned)f->v[t_st].imm;
+    if (tmp_slot>=f->nvars || f->v[e_st].imm!=tmp_slot ||
+        tmp_slot==n_slot || tmp_slot==ptr_slot || tmp_slot==m_slot || tmp_slot==dst_slot ||
+        air_int_width(f->vars[tmp_slot].type)!=64 ||
+        air_vp_slot_live_at(f,cfg,loop_exit,tmp_slot)) return 0;
+    /* The only loop-local accesses are the two definitions and the merge
+       read. In particular neither arm reads any old value of the slot. */
+    for (unsigned j=0;j<nmembers;++j) {
+      const AirBlock *b=&f->block[members[j]];
+      for (unsigned i=b->start;i<b->end;++i) {
+        const AirValue *v=&f->v[i];
+        if ((v->op!=AIR_VGET&&v->op!=AIR_VSET)||v->imm!=tmp_slot) continue;
+        if (i==t_st||i==e_st) continue;
+        if (members[j]!=merge_blk||v->op!=AIR_VGET||m_ld!=UINT_MAX) return 0;
+        m_ld=i;
+      }
+    }
   }
   for (unsigned i = mb->start; i < mb->end; ++i) {
-    if (f->v[i].op == AIR_LOAD) { if (m_ld != UINT_MAX) return 0; m_ld = i; }
+    if (f->v[i].op == AIR_LOAD) {
+      if (virt_tmp || m_ld != UINT_MAX) return 0;
+      m_ld = i;
+    }
     if (f->v[i].op == AIR_STORE) { if (m_st != UINT_MAX) return 0; m_st = i; }
   }
-  if (t_st == UINT_MAX || e_st == UINT_MAX || m_ld == UINT_MAX || m_st == UINT_MAX)
-    return 0;
-  /* Check addresses: t_st, e_st, m_ld all use VGET(tmp_slot) at matching width. */
-  unsigned tw = (unsigned)f->v[t_st].aux & 15u;
-  if (((unsigned)f->v[e_st].aux & 15u) != tw || ((unsigned)f->v[m_ld].aux & 15u) != tw ||
-      tw < width)
-    return 0;
-  if (f->v[air_cv_core(f, f->v[t_st].a)].op != AIR_VGET ||
-      f->v[air_cv_core(f, f->v[t_st].a)].imm != tmp_slot ||
-      f->v[air_cv_core(f, f->v[e_st].a)].op != AIR_VGET ||
-      f->v[air_cv_core(f, f->v[e_st].a)].imm != tmp_slot ||
-      f->v[air_cv_core(f, f->v[m_ld].a)].op != AIR_VGET ||
-      f->v[air_cv_core(f, f->v[m_ld].a)].imm != tmp_slot)
-    return 0;
+  if (m_ld == UINT_MAX || m_st == UINT_MAX) return 0;
+  if (!virt_tmp) {
+    /* Check addresses: t_st, e_st, m_ld all use VGET(tmp_slot) at matching width. */
+    unsigned tw = (unsigned)f->v[t_st].aux & 15u;
+    if (((unsigned)f->v[e_st].aux & 15u) != tw || ((unsigned)f->v[m_ld].aux & 15u) != tw ||
+        tw < width)
+      return 0;
+    if (f->v[air_cv_core(f, f->v[t_st].a)].op != AIR_VGET ||
+        f->v[air_cv_core(f, f->v[t_st].a)].imm != tmp_slot ||
+        f->v[air_cv_core(f, f->v[e_st].a)].op != AIR_VGET ||
+        f->v[air_cv_core(f, f->v[e_st].a)].imm != tmp_slot ||
+        f->v[air_cv_core(f, f->v[m_ld].a)].op != AIR_VGET ||
+        f->v[air_cv_core(f, f->v[m_ld].a)].imm != tmp_slot)
+      return 0;
+  }
+  unsigned then_value=virt_tmp?f->v[t_st].a:f->v[t_st].b;
+  unsigned else_value=virt_tmp?f->v[e_st].a:f->v[e_st].b;
   /* Check `else_blk` stores 0. */
   uint64_t ez = 1;
-  if (!air_cv_const(f, f->v[e_st].b, &ez) || ez != 0) return 0;
+  if (!air_cv_const(f, else_value, &ez) || ez != 0) return 0;
   /* Check `then_blk` stores `m - k`. */
-  const AirValue *subv = &f->v[air_cv_core(f, f->v[t_st].b)];
+  const AirValue *subv = &f->v[air_cv_core(f, then_value)];
   if (subv->op != AIR_SUB) return 0;
   unsigned sa = air_cv_core(f, subv->a);
   if (!(m_slot != UINT_MAX && f->v[sa].op == AIR_VGET && f->v[sa].imm == m_slot))
     return 0;
-  if (!air_vp_same_expr(f, air_cv_core(f, subv->b), air_cv_core(f, k_id), 0))
+  if (virt_tmp) {
+    /* The comparison and subtraction must see the same full unsigned lane
+       and the same threshold expression, not merely the same cast core. */
+    unsigned cmp_m=a_is_m?hcmp->a:hcmp->b;
+    if(m_rhs==UINT_MAX || !air_vp_countdown_zext_at_least(f,m_rhs,width) ||
+       !air_vp_countdown_zext_at_least(f,cmp_m,width) ||
+       !air_vp_countdown_zext_at_least(f,subv->a,width) ||
+       !air_vp_countdown_zext_at_least(f,then_value,width) ||
+       !air_vp_countdown_zext_at_least(f,f->v[m_st].b,width) ||
+       !air_vp_countdown_zext_at_least(f,f->v[m_st].a,8) ||
+       !air_vp_same_expr(f,subv->b,k_id,0)) return 0;
+  } else if (!air_vp_same_expr(f, air_cv_core(f, subv->b), air_cv_core(f, k_id), 0))
     return 0;
   /* Check `merge_blk` stores `m_ld` (width bytes) to `dst_slot` or `ptr_slot`. */
   if (((unsigned)f->v[m_st].aux & 15u) != width) return 0;

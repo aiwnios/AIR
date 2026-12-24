@@ -251,6 +251,7 @@ typedef struct {
   bool inline_branchy; /* experimental direct branch-only leaves */
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
+  bool native_byte_loops; /* preserve exact source wrapper shape for native CIR rules */
   bool unroll_loops,peel_loops,trace_tails; /* enable bounded exact-trip C loop expansion */
   unsigned unroll_max_trip, unroll_budget; /* 0 = defaults (8 trips / 96 nodes) */
   bool kernel_image; /* non-PIC, statically bound kernel definitions */

@@ -388,6 +388,39 @@ static bool cunroll_scalar_body(const Stmt *s,const Var *v){
   }
   return true;
 }
+/* Reserve just the source shapes consumed by the sealed native CIR byte
+ * rules. This is a priority hint, not an alias/effects proof: the unchanged
+ * CIR rule still validates every access, home, bound and terminator. */
+static bool cbyte_index(const Expr *e,const Var *base,const Var *iv){
+  return e&&e->kind==X_INDEX&&cunroll_var(e->a,base)&&cunroll_var(e->b,iv)&&
+    e->type->kind==TY_INT&&e->type->bits==8&&e->type->uns&&
+    !e->type->is_volatile&&!e->type->is_atomic&&!e->type->address_space;
+}
+static bool cprefer_native_byte_wrapper(CL *c,const Stmt *s,const CExactIndex *iv,int64_t n){
+  if(!c->m->native_byte_loops||n!=8||iv->start!=0||iv->step!=1||iv->outer_var||
+     s->expr->kind!=X_LT||c->inline_active||c->fn->lexical_owner)return false;
+  const Type *ft=c->fn->definition_type?c->fn->definition_type:c->fn->type;
+  if(ft->old_style||ft->vararg||ft->base->kind!=TY_VOID)return false;
+  const Stmt *outer=c->fn->body&&c->fn->body->kind==S_BLOCK?c->fn->body->body:NULL;
+  if(outer!=s||(s->next&&(s->next->kind!=S_RETURN||s->next->expr||s->next->next)))return false;
+  const Var *d=ft->params,*r=d?d->next:NULL;
+  const Stmt *body=s->body;
+  while(body&&body->kind==S_BLOCK&&!body->next)body=body->body;
+  if(!d||!body||body->next||body->kind!=S_EXPR||!body->expr||
+     body->expr->kind!=X_ASSIGN||body->expr->integer||!cbyte_index(body->expr->a,d,iv->index))return false;
+  const Expr *value=body->expr->b;
+  if(c->f->source_restrict_byte_pair&&r&&!r->next&&iv->index->type->bits==32&&!iv->index->type->uns){
+    while(value&&value->kind==X_CAST&&value->a&&value->a->type->kind==TY_INT&&
+          value->a->type->bits==8&&value->type->bits==8)value=value->a;
+    return cbyte_index(value,r,iv->index);
+  }
+  if(r||iv->index->type->bits!=64||!iv->index->type->uns||d->type->kind!=TY_PTR)return false;
+  const Type *byte=d->type->base;
+  if(byte->kind!=TY_INT||byte->bits!=8||!byte->uns||byte->is_plain_char||byte->is_const||
+     byte->is_volatile||byte->is_atomic||byte->address_space)return false;
+  if(value&&value->kind==X_CAST&&value->type->bits==8)value=value->a;
+  return value&&value->kind==X_INT&&value->type->bits==32&&!value->type->uns;
+}
 static bool cunroll_for(CL *c,const Stmt *s){
   unsigned cost=0;
   if(!c->unroll_budget||c->active)return false;
@@ -400,6 +433,7 @@ static bool cunroll_for(CL *c,const Stmt *s){
      iv.index->is_constexpr||iv.index->inferred_vm||
      (iv.outer_var&&cunroll_addr_stmt(c->fn->body,iv.index))||
      !cunroll_scalar_body(s->body,iv.index))return false;
+  if(cprefer_native_byte_wrapper(c,s,&iv,n))return false;
   c->unroll_budget-=(unsigned)n*cost;
   /* The exact analysis proved the initial and final values fit signed int.
      For a loop-declared object (S_DECL), it dies at loop exit. For an outer
@@ -548,7 +582,10 @@ static void cstmt(CL *c,const Stmt *s){
       if(cstatic_eval_const(c,s->expr,&kv)){
         const Stmt *taken=kv?s->body:s->other;
         const Stmt *skipped=kv?s->other:s->body;
-        if(!cstmt_has_label(skipped)){
+        /* A dead C arm may still publish an object-level assembler
+         * contract. Lower such arms, then let cprune_unreachable() inspect
+         * the complete fragment and preserve opaque assembler roots. */
+        if(!cstmt_has_label(skipped)&&!live_may_emit_asm_stmt(skipped)){
           if(taken)cstmt(c,taken);
           break;
         }

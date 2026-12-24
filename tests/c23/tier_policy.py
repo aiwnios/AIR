@@ -10,11 +10,13 @@ if sys.platform != "linux" or platform.machine() != "x86_64":
 cc = sys.argv[1]
 src = Path(__file__).parent / "frontend" / "gnu_unroll_loops.c"
 # Arguments, effective bounded-unroll/certified-SLP/heavy, graph selected.
+# Ordinary C23 -O3 selects heavy AOT, just like the explicit tier-3 aliases.
 cases = [
     ("-O0", (0, 0, 0), False), ("-O1", (1, 1, 0), False),
-    ("-O2", (1, 1, 0), False), ("-O3", (1, 1, 0), True),
+    ("-O2", (1, 1, 0), False), ("-O3", (1, 1, 1), True),
     ("--air-tier3", (1, 1, 1), True), ("-O3-aggressive", (1, 1, 1), True),
     ("--air-tier3 -O2", (1, 1, 0), False), ("-O0 --air-tier3", (1, 1, 1), True),
+    ("-O3 -O2", (1, 1, 0), False), ("-O2 -O3", (1, 1, 1), True),
     ("--no-air-graph-regalloc --air-tier3 -fno-unroll-loops", (0, 1, 1), False),
     ("--air-graph-regalloc --air-tier3 -O0 -funroll-loops", (1, 0, 0), True),
     ("-O0 -fslp-vectorize", (0, 1, 0), False),
