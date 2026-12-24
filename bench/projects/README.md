@@ -1,0 +1,75 @@
+# AIRcc on real C projects
+
+This is the original December 19, 2026 ten-project/eleven-workload AIRcc comparison, with a reusable runner. The workload C/Lua source and argument counts are unchanged. `SOURCES.tsv` pins the same upstream revisions. The original experiment used AIR `98944177850aae452d36741881a0131d58d35a01`; this runner deliberately accepts any externally built AIRcc executable so later compiler revisions can be compared. TinyCC is a comparator, not a timed project; libdeflate was retrieved but not measured in that experiment, so it is excluded here.
+
+## Setup
+
+Requires Linux x86-64, Python 3 (standard library only), Git, GCC, Clang and GNU binutils (`size`). GCC is always required to provide the matched oracle and common final linker. AIRcc must be an existing native compiler build. TCC is required only if selected; the pinned checkout can be built using GCC. Preparing the SQLite amalgamation and TCC locally requires GNU make, Tcl (SQLite), and the corresponding upstream build dependencies.
+
+From the AIR repository root, prepare external sources in a new directory **outside** the repository:
+
+```sh
+python3 bench/projects/prepare.py --source-root /path/to/benchmark-sources \
+  --with-tcc --build-support --jobs 2
+```
+
+This explicit preparation command fetches each official upstream commit in `SOURCES.tsv`, checks its exact Git ID and tracked cleanliness, generates `sqlite3.c`/`sqlite3.h` and builds TinyCC plus `libtcc1.a` when requested. Nothing is installed system-wide. Existing checkouts are inspected, not updated or overwritten. Use repeated `--project` options to fetch a subset, omit `--with-tcc` if not needed, or use `--verify-only` to inspect existing clones without modification. For the MP3 workload the same pinned upstream codec test bitstream `minimp3/vectors/l3-test45.bit` must be available locally; it is used only for decoding and checksumming, not playback or redistribution. No third-party sources, test data, executables, toolchains, or benchmark results belong in AIR.
+
+## Run
+
+Quick correctness smoke using all four comparators on cJSON:
+
+```sh
+python3 bench/projects/run.py --source-root /path/to/benchmark-sources \
+  --aircc /path/to/aircc --project cjson --check-only \
+  --out /tmp/air-project-smoke
+```
+
+The full original workload matrix (one compile observation, eight runtime rounds, first four with GCC A/A pairs) is the default when no selections are provided:
+
+```sh
+python3 bench/projects/run.py --source-root /path/to/benchmark-sources \
+  --aircc /path/to/aircc --out /tmp/air-project-timing --cpu 2
+```
+
+`--cpu` is optional (replace 2 by an available CPU); all timed builds and runtime processes use that affinity when supplied. Run measurements serially on an idle host and keep its SMT sibling idle where possible. `--out` must be new; results are never appended to an old run.
+
+Select any union of project and specific workload names, repeatable optimization levels and compilers:
+
+```sh
+python3 bench/projects/run.py --source-root /path/to/benchmark-sources \
+  --aircc /path/to/aircc --out /tmp/air-project-o3 \
+  --project xxhash --workload sqlite-index \
+  --compiler aircc --compiler gcc --compiler clang --level 2 --level 3 \
+  --compile-rounds 3 --rounds 8 --warmups 1
+```
+
+`--project sqlite` selects both SQLite workloads; `--workload sqlite-index` selects only the indexed workload. GCC is included as the oracle even if not selected explicitly. `--aircc`, `--gcc`, `--clang` and `--tcc` select executable paths; TinyCC defaults to `source-root/tcc/tcc` and uses the paired pinned `-B` directory and `libtcc1.a` support archive. `--native` adds `-march=native` to AIRcc/GCC/Clang, and is incompatible with TCC (no equivalent native tier). The baseline comparison is not native-tuned and has no LTO. Repeat `--flag=-f...` for extra common compile flags, `--aircc-flag=...`, `--gcc-flag=...`, `--clang-flag=...`, `--tcc-flag=...` for compiler-specific flags, and `--link-flag=...` for extra common link options. These may alter comparability; the exact flags are recorded. Defaults preserve the original GNU11 `-O2 -D_GNU_SOURCE`, with `-ffp-contract=off` on GCC/Clang only. TCC's `-O2` is not equivalent to GCC/Clang's optimization level.
+
+`--check-only` compiles, links and runs one correctness probe per arm (and an independent GCC reference), but skips timed rounds. Compile/link observations are still recorded; they are smoke artifacts, not reliable performance measurements when other work is active. `--compile-rounds` repeats object build and link with stable seeded compiler order, default one, explicitly a single observation. `--rounds`, `--aa-rounds`, `--warmups`, `--build-timeout` and `--runtime-timeout` are adjustable. Default warmups are zero *additional* runs: the original correctness check itself warms each arm. The default build and runtime timeouts are 240 and 45 seconds.
+
+## Original workload definitions
+
+| Workload | Project | Original workload |
+| --- | --- | --- |
+| `lz4` | LZ4 | Compress and decompress 16 MiB deterministic mixed data ×2 |
+| `xxhash` | xxHash | Dependent-seed scalar XXH3, 96 MiB input ×8 |
+| `zlib` | zlib | Level 6 compression/decompression, same 16 MiB ×1 |
+| `kissfft` | KISS FFT | 8192-sample complex FFT ×1400 |
+| `qoi` | QOI | Encode/decode 1600×1000 RGBA ×8 |
+| `stb` | stb | Resize 1920×1080 RGBA to 930×523 ×4 |
+| `minimp3` | minimp3 | Decode `l3-test45.bit` ×10, frame count and PCM digest |
+| `cjson` | cJSON | Parse/traverse/free same 32,000-element array ×6 |
+| `lua` | Lua | Lookups/callback sorting of 30,000 records ×10 |
+| `sqlite-scan` | SQLite | Aggregate by full scan of 200,000 in-memory rows ×7 |
+| `sqlite-index` | SQLite | Same in-memory database, 1024-row indexed ranges ×800 |
+
+Project source selection, macros, and arguments match the original experiment. Lua's original source glob is represented by its root-level tracked `.c` list excluding `ltests`/`onelua`, equal to the original 33 TUs at the pin; stray untracked `.c` files cannot enter the new build. XXH3 is the portable scalar upstream source path in every compiler (`XXH_VECTOR=0`, undefine `__SSE2__` and `__SIZEOF_INT128__`), not necessarily scalar machine instructions after compiler optimization. minimp3 uses `MINIMP3_NO_SIMD` on every arm. SQLite uses `SQLITE_THREADSAFE=0` and `SQLITE_OMIT_LOAD_EXTENSION`. SQLite setup, deterministic data construction, and Lua input creation are outside the workload timers. Project implementations are unmodified. No test corpus source is copied from upstream into the repository.
+
+## Measurement and results
+
+Each translation unit records separate compile wall time and child user/system CPU using `getrusage(RUSAGE_CHILDREN)` where available. Compile time includes process startup, preprocessing, code generation and assembler, not linking. Build totals sum translation units; failed partial builds are labeled, not treated as speed results. Final link uses GCC with the same system libraries and target object files for every arm (plus pinned TinyCC's support archive for TCC), with wall/CPU measured separately. Only the final requested build round is run; earlier successful binaries are not reused if the final build fails. The text size is GNU `size` text bytes. Repeated builds record source/object hashes and timing for every TU; medians use successful complete observations only, annotating their count. A single compile round is not enough for reliable fine performance comparisons.
+
+Runtime is the original internal `BENCH` clock (monotonic elapsed except Lua `os.clock`, process CPU); an additional external process wall/child CPU measurement is recorded separately and includes setup. Every timed result must match GCC of the same selected optimization level (exact checksum/output except floating-point KISS FFT, relative tolerance `2e-6`). This is workload-level comparison, not a full upstream test suite or proof. Compiler order in timed rounds uses the original deterministic shuffle seed; the first four rounds include GCC A/A pairs by default. Invalid runs are retained with diagnostics but excluded from speed summaries, and the script exits nonzero if any selected build/check/run fails. Runtime comparisons use medians of within-round ratios only for complete matching arms; the equal-weight geometric mean is computed only across all selected successful workloads of an optimization tier. Ratios above 1 are slower. Examine A/A noise and workload-specific numbers before interpreting a change.
+
+`results.json` contains exact pins, source/tool/object/executable hashes, generated support artifact hashes, workload selection, all compile/TU/link metrics, oracle checks, warmups, raw runtime/A/A runs, per-workload and compile summaries, and complete-suite geomeans. `commands.json` contains exact invocations; per-build logs and intermediates appear under the requested output directory. The terminal prints compile tables, correctness decisions, and runtime summaries. No CSV or checked-in result artifacts are used. Retain the output directory separately if sharing evidence.
