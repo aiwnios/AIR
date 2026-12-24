@@ -351,8 +351,8 @@ unsigned air_slp_pack_frame_ex(AirTarget target, AirFunction *f, unsigned cert,
   uint8_t uses[MAX_VALUES] = {0};
   if (!private_uses(f, uses))
     return 0;
-  /* Shared lane arithmetic lowering is supported on x86-64 SSE2 and Wasm SIMD128. */
-  int arith = (cert & AIR_SLP_LANE_ARITH) && target != AIR_TARGET_AARCH64;
+  /* Shared lane arithmetic lowering is supported on x86-64 SSE2, AArch64 NEON, and Wasm SIMD128. */
+  int arith = (cert & AIR_SLP_LANE_ARITH) != 0;
   int fma_ok = (cert & AIR_SLP_FMA_NONTRAPPING) &&
                ((target == AIR_TARGET_X64_SYSV &&
                  ((f->target_features & AIR_FEATURE_X64_FMA3_AOT) ||

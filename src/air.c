@@ -3,6 +3,7 @@
 #include "air/block_vectorize.h"
 #include "air/block_unroll.h"
 #include "air/block_vectorize_counted.h"
+#include "air/block_slp_f32.h"
 #include "air/tier.h"
 
 /* Assert builds re-run air_valid() on the output of internal transforms that
@@ -184,6 +185,22 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
         return 1;
       }
       if (error) *error=(AirCompileError){0}; /* Optional AOT transform. */
+    }
+  }
+  /* Multi-arch 4-lane F32 SLP (x64 SSE2/AVX, AArch64 NEON, Wasm SIMD128)
+   * using air_aa_access_disjoint() for alias proofs. Runs in-place on a
+   * private copy without shifting value/block indices. */
+  if (vectorize && f->is_aot && f->loop_vectorize && !air_target_no_sse(f, target)) {
+    AirFunction packed;
+    if (air_slp_f32_pack(f, &packed, target)) {
+      int ok = compile_impl(target, &packed, out, relocs, error, legalize, 0, 1);
+      free(packed.v);
+      free(packed.block);
+      if (ok) {
+        f->x64_frame_base_disp = packed.x64_frame_base_disp;
+        return 1;
+      }
+      if (error) *error = (AirCompileError){0};
     }
   }
   if (legalize && air_needs_integer_lowering(f)) {
