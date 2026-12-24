@@ -22,6 +22,7 @@ typedef struct {
   int failed;
   unsigned rejected_line;
   int unsupported;
+  unsigned value_pos; /* value index being emitted; segments resolve by it */
 } X64Stream;
 
 /*@ predicate x64_stream_storage(X64Stream *s) =

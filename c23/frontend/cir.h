@@ -280,6 +280,7 @@ typedef struct {
   bool call_affinity; /* Experimental outgoing SysV GPR hints; off by default. */
   bool inner_mem2reg; /* Private initialized scalar homes defined after entry. */
   bool graph_regalloc; /* Selected native x64 allocation policy (default at -O3 only). */
+  bool global_regalloc; /* Whole-function linear scan in the x64 allocator. */
   bool loop_idioms; /* Opt-in AIR counted-loop recognition (cfg_loop_idiom.h). */
   bool loop_vectorize; /* Opt-in AIR counted-loop vectorization (block_vectorize_counted.h). */
   bool vector_ssa; /* Opt-in V128 memory-home SSA (block_ssa.h). */
@@ -294,6 +295,7 @@ typedef struct {
   bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, air_fn_layout, air_strict_aliasing, indirect_mem2reg, opt_stats;
   bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */
   
+  bool dom_gvn, simple_pre; /* independent opt-in AOT experiments */
   const char *debug_input; /* NULL suppresses DWARF source metadata */
   CirCodeModel code_model;
   unsigned fn_align_log2; /* 0 is default 16, otherwise log2(alignment)+1 */

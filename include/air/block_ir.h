@@ -6,6 +6,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* One contiguous piece of a value's live interval with a single home.
+ * Values without segment records have exactly one implicit segment: the
+ * whole-reg/spill entry in AirAllocation. */
+typedef struct {
+  unsigned start, end; /* value positions [start, end) covered by the home */
+  int reg;             /* physical register, -1 when spilled */
+  int spill;           /* spill slot when reg < 0 */
+} AirSegment;
+
+/* A home change at a position: save a register into its slot or reload it.
+ * Saves run before reloads at the same position. */
+typedef struct {
+  unsigned value;
+  int reg, slot;
+  uint8_t load;
+} AirSegMove;
+
 typedef struct {
   unsigned *last;   /* 0 denotes dead definition */
   int *reg;         /* physical target register, -1 if spilled/imm */
@@ -18,7 +35,61 @@ typedef struct {
   uint16_t saved_gprs;  /* bitmask of callee-saved GPRs used by this function */
   uint16_t saved_xmms;  /* bitmask of callee-saved XMMs used (Win64 XMM6..15) */
   int has_calls;
+  /* Whole-function allocation records. seg_off has nv+1 entries; value i
+   * owns segments[seg_off[i]..seg_off[i+1]). move_off likewise groups the
+   * home changes by value position. Both are NULL for the per-block scan. */
+  AirSegment *segments;
+  unsigned *seg_off;
+  unsigned seg_count, seg_cap;
+  AirSegMove *seg_moves;
+  unsigned *move_off;
+  unsigned nmoves, move_cap;
 } AirAllocation;
+
+static inline void air_allocation_segments_dispose(AirAllocation *a) {
+  free(a->segments);
+  free(a->seg_off);
+  free(a->seg_moves);
+  free(a->move_off);
+  a->segments = NULL;
+  a->seg_off = NULL;
+  a->seg_moves = NULL;
+  a->move_off = NULL;
+  a->seg_count = a->seg_cap = a->nmoves = a->move_cap = 0;
+}
+
+/* Home of value id at value position pos. Without segment records this is
+ * the classic single reg/spill entry. Returns 1 when a segment matched. */
+static inline int air_home_at(const AirAllocation *a, unsigned id, unsigned pos,
+                              int *reg, int *spill) {
+  if (a->seg_off && a->seg_off[id] < a->seg_off[id + 1]) {
+    unsigned lo = a->seg_off[id], hi = a->seg_off[id + 1];
+    while (lo < hi) {
+      unsigned mid = (lo + hi) / 2;
+      const AirSegment *sg = &a->segments[mid];
+      if (pos < sg->start) {
+        hi = mid;
+      } else if (pos >= sg->end) {
+        lo = mid + 1;
+      } else {
+        *reg = sg->reg;
+        *spill = sg->spill;
+        return 1;
+      }
+    }
+    /* Positions outside every segment have no use; clamp to the nearest
+       home so a lookup during prologue/exit bookkeeping stays defined. */
+    const AirSegment *first = &a->segments[a->seg_off[id]];
+    const AirSegment *last = &a->segments[a->seg_off[id + 1] - 1];
+    const AirSegment *sg = pos < first->start ? first : last;
+    *reg = sg->reg;
+    *spill = sg->spill;
+    return 0;
+  }
+  *reg = a->reg[id];
+  *spill = a->spill[id];
+  return 0;
+}
 
 /*@ assigns \nothing;
     ensures -1 <= \result <= 3;

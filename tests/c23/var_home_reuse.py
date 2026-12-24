@@ -70,6 +70,9 @@ def main():
     if platform.system()!="Linux" or platform.machine() not in ("AMD64","x86_64"): return 77
     aircc, gcc=sys.argv[1:3]
     flag="--air-var-home-reuse"
+    # Named-home and graph decisions are independent of the O3 global-regalloc
+    # default; pin the classic allocator when the graph path is under test.
+    pin="--no-air-global-regalloc"
     with tempfile.TemporaryDirectory() as d:
         wd=pathlib.Path(d)
         (wd/"f.c").write_text(CODE+phases()); (wd/"s.c").write_text(HELPER)
@@ -91,9 +94,9 @@ def main():
         # graph eligibility does not itself enable named-home reuse.
         for graph, homes in ((False,False),(False,True),(True,False),(True,True)):
             options=(["--air-graph-labels"] if graph else [])+([flag] if homes else [])
-            run(aircc,"-O3",*options,"f.c","s.o","-o","pair")
+            run(aircc,"-O3",pin,*options,"f.c","s.o","-o","pair")
             assert run(wd/"pair").stdout==expected,(graph,homes)
-            asm=run(aircc,"-O3",*options,"-S","-fverbose-asm","f.c","-o","-").stdout
+            asm=run(aircc,"-O3",pin,*options,"-S","-fverbose-asm","f.c","-o","-").stdout
             decision="colored" if graph else "declined"
             assert "AIR graph-regalloc phases: "+decision in asm,(graph,homes)
             if homes:
