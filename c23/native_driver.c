@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -80,7 +81,7 @@ typedef struct {
     bool scalar_mem2reg, emit_llvm, integrated_as, explicit_integrated_as;
     int unroll_loops, slp; /* -1 unset, 0 off, 1 on */
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
-    bool memory_profile, freestanding, nostdinc, explicit_as, explicit_linker, holyc, jit, wasm_object;
+    bool memory_profile, freestanding, nostdinc, explicit_fe, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg, global_regalloc;
     bool air_cmov, air_local_slots, air_shared_epilogue, air_strict_aliasing, opt_stats;
     int air_cfg_cleanup;
@@ -175,11 +176,29 @@ static void cleanup(void) {
     for (size_t i=0; i<scratch.n; ++i) unlink(scratch.v[i]);
     rmdir(tempdir);
 }
+static void ensure_tempdir(void) {
+    if (tempdir) return;
+    char *path=cat(env_or("TMPDIR","/tmp"),"/aircc-native-XXXXXX");
+    tempdir=mkdtemp(path);
+    if (!tempdir) error("cannot create temporary directory",strerror(errno));
+    if (atexit(cleanup)) error("cannot register temporary cleanup",NULL);
+}
 static const char *scratch_path(const char *stem, const char *suffix) {
+    ensure_tempdir();
     const char *p = joinpath(tempdir,cat(stem,suffix));
     push(&scratch,p);
     return p;
 }
+#ifdef AIRCC_INPROC_FE
+extern int airc23_fe_main(int argc, char **argv);
+extern int air_fe_inproc_capture;
+extern jmp_buf air_fe_inproc_jmp;
+extern char air_fe_inproc_err[512];
+static bool fe_inproc_allowed(const Options *o) {
+    return o->count==1 && !o->dry && !o->verbose && !o->explicit_fe &&
+           !getenv("AIRCC_FE") && !getenv("AIRCC_NO_INPROC");
+}
+#endif
 #endif
 
 /* Response files use shell-like quoting but never run a shell. Track inode
@@ -363,7 +382,7 @@ static void parse(Options *o, const Args *a) {
         const char *s=a->v[i];
         if (!end && eq(s,"--")) { end=true; continue; }
         if (end || eq(s,"-") || s[0]!='-') { add_input(o,source_kind(s,language),s); continue; }
-        if (prefix(s,"--air-fe=")) o->fe=s+9;
+        if (prefix(s,"--air-fe=")) { o->fe=s+9; o->explicit_fe=true; }
         else if (prefix(s,"--air-llvm-clang=")) o->llvm_clang=s+17;
         else if (prefix(s,"--air-as=")) { o->assembler=s+9; o->explicit_as=true; }
         else if (prefix(s,"--air-linker=")) { o->linker=s+13; o->explicit_linker=true; }
@@ -968,6 +987,14 @@ static Args frontend_args(const Options *o, const Args *deps, const char *mode,
 static void frontend(const Options *o, const Args *deps, const char *mode,
                      const char *destination, const char *source) {
     Args cmd=frontend_args(o,deps,mode,destination,source);
+#ifdef AIRCC_INPROC_FE
+    if (fe_inproc_allowed(o) && o->stage!=LINK) {
+        int code=airc23_fe_main((int)cmd.n,cmd.v);
+        free(cmd.v);
+        if (code) exit(code);
+        return;
+    }
+#endif
     run(o,&cmd);
     free(cmd.v);
 }
@@ -978,7 +1005,21 @@ static bool frontend_object(const Options *o, const Args *deps,
                             const char *destination, const char *source,
                             char **diagnostic) {
     Args cmd=frontend_args(o,deps,"--emit-air-obj",destination,source);
-    int code=run_capture(o,&cmd,diagnostic);
+    int code;
+#ifdef AIRCC_INPROC_FE
+    if (fe_inproc_allowed(o) && o->stage==OBJECT) {
+        air_fe_inproc_capture=1;
+        air_fe_inproc_err[0]=0;
+        if (setjmp(air_fe_inproc_jmp)==0) {
+            code=airc23_fe_main((int)cmd.n,cmd.v);
+        } else {
+            code=1;
+            *diagnostic=strdup(air_fe_inproc_err);
+        }
+        air_fe_inproc_capture=0;
+    } else
+#endif
+    code=run_capture(o,&cmd,diagnostic);
     free(cmd.v);
     if (!code) {
         if (*diagnostic) { fprintf(stderr,"%s\n",*diagnostic); free(*diagnostic); *diagnostic=NULL; }
@@ -1283,12 +1324,6 @@ static void compile(const Options *o) {
              ?setenv("AIRCC_INTERNAL_AS","1",1):unsetenv("AIRCC_INTERNAL_AS")))
         error("cannot configure assembler",strerror(errno));
     if (o->dry) tempdir="<temporary>";
-    else {
-        char *path=cat(env_or("TMPDIR","/tmp"),"/aircc-native-XXXXXX");
-        tempdir=mkdtemp(path);
-        if (!tempdir) error("cannot create temporary directory",strerror(errno));
-        if (atexit(cleanup)) error("cannot register temporary cleanup",NULL);
-    }
     if(o->emit_llvm){emit_llvm_units(o);return;}
     Args link={0};
     push(&link,o->linker);
@@ -1360,7 +1395,6 @@ static void compile(const Options *o) {
             frontend(o,&deps,"--emit-air-bc",bc,path);
             if(!o->dry) publish(bc,output);
         } else {
-            const char *as=kind==ASM_INPUT?path:scratch_path(stem,".s");
             /* Wasm64 C input is emitted as a finished binary module, not as
                assembly for wasm-as. */
             bool wasm_module=c_source&&(o->target==TARGET_WASM64||o->target==TARGET_WASM32)&&o->stage!=PREPROCESS;
@@ -1372,6 +1406,7 @@ static void compile(const Options *o) {
                 o->integrated_as&&
                 (o->target==TARGET_X86_64||o->target==TARGET_AARCH64||o->target==TARGET_RV64)&&
                 (linking||!eq(output,"-"));
+            const char *as=kind==ASM_INPUT?path:(direct_object?NULL:scratch_path(stem,".s"));
             if (kind!=ASM_INPUT && !direct_object)
                 frontend(o,&deps,wasm_module?(o->wasm_object?"--emit-wasm-object":"--emit-wasm-module")
                                    :(c_source?"--emit-air-asm":"-E"),as,path);
@@ -1393,12 +1428,19 @@ static void compile(const Options *o) {
                 if (linking) push(&link,as);
                 else if (!o->dry) publish(as,output);
             } else {
-                const char *obj=scratch_path(stem,".o");
+                bool direct_out=direct_object && !linking && !o->dry &&
+                    o->count==1 && !eq(output,"-");
+                const char *obj=direct_out ? output : scratch_path(stem,".o");
                 bool object_ready=false;
                 if (direct_object) {
                     char *diagnostic=NULL;
                     object_ready=frontend_object(o,&deps,obj,path,&diagnostic);
                     if (!object_ready) {
+                        if (direct_out) {
+                            unlink(output);
+                            obj=scratch_path(stem,".o");
+                            direct_out=false;
+                        }
                         const char *why=diagnostic?diagnostic:"unsupported input";
                         const char *detail=strstr(why,"error: ");
                         if (detail) why=detail+7;
@@ -1413,6 +1455,7 @@ static void compile(const Options *o) {
                     if (direct_object) {
                         /* The retry must measure inline asm with the same
                            external assembler that will assemble the text. */
+                        if (!as) as=scratch_path(stem,".s");
                         bool internal=o->integrated_as;
                         if (internal && unsetenv("AIRCC_INTERNAL_AS"))
                             error("cannot configure assembler",strerror(errno));
@@ -1425,8 +1468,10 @@ static void compile(const Options *o) {
                     }
                 }
                 if (linking) push(&link,obj);
-                else if (!o->dry) {
+                else if (!o->dry && !direct_out) {
                     publish(obj,output);
+                }
+                if (!linking && !o->dry) {
 #if defined(AIR_ENABLE_REFLECTION)
                     if(reflection) {
                         embed_reflection(o,reflection,output);

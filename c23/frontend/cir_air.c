@@ -3262,7 +3262,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
 }
 
 void cir_emit_air(FILE *out,const CirModule *m,const CirOptions *options){
-  cir_verify(m);
+  if(!options||!options->air_skip_verify)cir_verify(m);
   /* Direct callers did not pass through the raw translator. In particular,
      we cannot distinguish user file asm from generated x87 helpers here. */
   emit_verified_air(out,m,options,false);
@@ -3275,7 +3275,7 @@ static bool requires_sysv_short_quad(CirType t){
 static bool prepare_cir_for_air(CirModule *m,const CirOptions *options,bool *no_source_file_asm,bool **touched_out){
   bool *touched=m->len?fe_alloc(m->len*sizeof(*touched)):NULL;
   *touched_out=touched;
-  cir_verify(m);
+  if(!options||!options->air_skip_verify)cir_verify(m);
   if(options->target!=CIR_TARGET_X86_64||options->no_sse)
     for(size_t f=0;f<m->len;f++){
       const CirFn *fn=m->fns[f];

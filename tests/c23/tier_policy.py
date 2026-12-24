@@ -12,7 +12,7 @@ src = Path(__file__).parent / "frontend" / "gnu_unroll_loops.c"
 # Arguments, effective bounded-unroll/certified-SLP/heavy, graph selected.
 # Ordinary C23 -O3 selects heavy AOT, just like the explicit tier-3 aliases.
 cases = [
-    ("-O0", (0, 0, 0), False), ("-O1", (1, 1, 0), False),
+    ("-O0", (0, 0, 0), False), ("-O1", (0, 0, 0), False),
     ("-O2", (1, 1, 0), False), ("-O3", (1, 1, 1), True),
     ("--air-tier3", (1, 1, 1), True), ("-O3-aggressive", (1, 1, 1), True),
     ("--air-tier3 -O2", (1, 1, 0), False), ("-O0 --air-tier3", (1, 1, 1), True),

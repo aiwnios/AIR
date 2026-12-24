@@ -1,9 +1,14 @@
 #include "fe.h"
 #include <errno.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+int air_fe_inproc_capture;
+jmp_buf air_fe_inproc_jmp;
+char air_fe_inproc_err[512];
 
 FILE *fe_open_output(const char *name) {
   if (!strcmp(name,"-")) return stdout;
@@ -100,7 +105,17 @@ void fe_diagnostics(bool suppress,bool promote) { quiet=suppress; werror=promote
 
 _Noreturn void fe_error(SrcLoc loc,const char *fmt,...) {
   va_list args;
-  va_start(args,fmt); diagnostic(loc,"error",fmt,args); va_end(args);
+  va_start(args,fmt);
+  if (air_fe_inproc_capture) {
+    int n=0;
+    if (loc.path) n=snprintf(air_fe_inproc_err,sizeof air_fe_inproc_err,"%s:%u:%u: error: ",loc.path,loc.line,loc.column);
+    else n=snprintf(air_fe_inproc_err,sizeof air_fe_inproc_err,"airc23-fe: error: ");
+    if (n>0 && (size_t)n<sizeof air_fe_inproc_err)
+      vsnprintf(air_fe_inproc_err+n,sizeof air_fe_inproc_err-(size_t)n,fmt,args);
+    va_end(args);
+    longjmp(air_fe_inproc_jmp,1);
+  }
+  diagnostic(loc,"error",fmt,args); va_end(args);
   exit(1);
 }
 

@@ -1186,6 +1186,19 @@ cc_static_library(
     deps = [":aircc_memory_objects"],
 )
 
+cc_library(
+    name = "airc23_fe_embedded",
+    srcs = glob(["c23/frontend/*.c"], exclude = [
+        "c23/frontend/cir_full_artifact.c",
+        "c23/frontend/cir_full_lto.c",
+        "c23/frontend/cir_lto.c",
+    ]),
+    local_defines = ["AIRC23_FE_EMBEDDED_MAIN=1"],
+    target_compatible_with = AIRCC_NATIVE,
+    visibility = ["//visibility:private"],
+    deps = [":air", ":aircc_internal_headers"],
+)
+
 cc_binary(
     name = "aircc",
     srcs = [
@@ -1193,9 +1206,10 @@ cc_binary(
         "c23/native_driver.c",
     ] + AIRCC_ASM,
     data = [":airc23-fe", ":aircc_headers", ":aircc-posit", ":aircc-memory"],
+    local_defines = ["AIRCC_INPROC_FE=1"],
     linkopts = ["-lm", "-pthread"],
     target_compatible_with = AIRCC_NATIVE,
-    deps = [":air", ":aircc_internal_headers"] + AIRCC_HOST_ALLOCATOR,
+    deps = [":air", ":airc23_fe_embedded", ":aircc_internal_headers"] + AIRCC_HOST_ALLOCATOR,
 )
 
 py_test(

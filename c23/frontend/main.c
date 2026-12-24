@@ -13,7 +13,11 @@ extern void fe_diagnostics(bool quiet,bool werror);
 #include "bit_intrinsics.h"
 #include "cir_popcount_loop.inc"
 #include "../../include/air/abi_profile.h"
+#ifndef AIRC23_FE_EMBEDDED_MAIN
 #include "../../src/abi_profile.c"
+#else
+#include "air/abi_profile.h"
+#endif
 
 static AirAbiArch fe_target_to_abi_arch(FeTarget t) {
   switch (t) {
@@ -1004,7 +1008,7 @@ int main(int argc,char **argv) {
                     .inline_proven_callbacks=inline_proven_callbacks&&opt_tier>=2&&o.target==FE_TARGET_X86_64&&
                       active_abi.preset==AIR_ABI_SYSV&&!o.x64_default_ms_abi&&!o.assembler_i386&&!o.holyc&&!o.jit&&
                       !kernel&&!debug&&!emit_llvm_ir&&!emit_wasm&&!emit_air_bc&&!cir_options.async_unwind,
-                    .kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=opt_tier>=2?2048:96,.peel_loops=peel_loops,.trace_tails=trace_tails};
+                    .kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=2))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=opt_tier>=2?2048:96,.peel_loops=peel_loops,.trace_tails=trace_tails};
   module.inline_residency=module.inline_proven_callbacks&&cir_options.scoped_mem2reg&&inline_residency;
   /* Fast-scheduled C AOT may have is_aot == 0; never infer frontend
      intent from that backend scheduling switch. Other producers opt in
