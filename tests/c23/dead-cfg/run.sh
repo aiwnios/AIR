@@ -70,7 +70,9 @@ done
 # Private direct-call chains may inherit init lifetime; ordinary, address-
 # taken, assembler-visible, explicitly placed and retained functions may not.
 for model in kernel small; do
-    "$cc" -std=gnu11 -O2 -fno-pie -mcmodel="$model" -c "$base/init-lifetime.c" -o "$tmp/lifetime.o"
+    # Test lifetime propagation for out-of-line definitions, independently of
+    # ordinary source inlining. The forwarding check below exercises inlining.
+    "$cc" -std=gnu11 -O2 -fno-inline -fno-pie -mcmodel="$model" -c "$base/init-lifetime.c" -o "$tmp/lifetime.o"
     objdump -t "$tmp/lifetime.o" > "$tmp/lifetime.sym"
     section_of() { awk -v sym="$1" '$3=="F" && $NF==sym {print $4}' "$tmp/lifetime.sym"; }
     want=.text

@@ -345,7 +345,7 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
                 run(str(root/"extract-return-address"))
         unroll_fixture = Path(__file__).with_name("frontend") / "gnu_unroll_loops.c"
         for driver in ("gcc",cc):
-            for level in ("-O0","-O2"):
+            for level in ("-O0","-O1","-O2","-O3"):
                 run(driver,"-std=gnu11",level,"-funroll-loops",str(unroll_fixture),"-o","gnu-unroll")
                 run(str(root/"gnu-unroll"))
         def unroll_cir(*args):
@@ -362,11 +362,19 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
             for name in ("copied","shared","live"):
                 assert "call " not in body(cir,name), name
         assert body(expanded,"copied").count("ptradd ") == 4
-        # Only one indexed expansion fits across nested calls, a sibling
-        # and the caller. The small final loop still fits the remainder.
+        # The cheap Tier-1 96-node budget is shared across nested calls,
+        # a sibling and the caller. Only one indexed expansion fits, plus
+        # the small final loop. Tier 2+ uses the larger 2048-node budget.
+        cheap_normal = unroll_cir("-O1","-fno-unroll-loops")
+        cheap_expanded = unroll_cir("-O1","-funroll-loops")
+        assert body(cheap_normal,"shared").count("branch ") == 5
+        assert body(cheap_expanded,"shared").count("branch ") == 3
+        assert body(cheap_expanded,"shared").count("ptradd ") == 7
         assert body(normal,"shared").count("branch ") == 5
-        assert body(expanded,"shared").count("branch ") == 3
-        assert body(expanded,"shared").count("ptradd ") == 7
+        assert body(normal,"shared").count("ptradd ") == 4
+        for aggressive_expanded in (expanded, unroll_cir("-O3","-funroll-loops")):
+            assert body(aggressive_expanded,"shared").count("branch ") == 0
+            assert body(aggressive_expanded,"shared").count("ptradd ") == 16
         # The early return keeps its loop. Only the nested tail call expands.
         assert body(expanded,"live").count("ptradd ") == 5
         assert body(expanded,"blocked").count("branch ") == 1

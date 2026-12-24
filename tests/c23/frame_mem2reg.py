@@ -44,7 +44,8 @@ static unsigned seen;
 static unsigned coeff[20*113+8]={2,17,5,7,9,23,11,19};
 /* Access through a reachable pointer must not disappear. Calls without this
    pointer can still operate on an unrelated global as usual. */
-static unsigned mutate(unsigned *p, unsigned a) {
+/* This fixture exercises call-live private scale LICM, not auto-inlining. */
+static __attribute__((noinline)) unsigned mutate(unsigned *p, unsigned a) {
     *p += a; seen ^= *p; return (seen << 1) + a;
 }
 unsigned private_loops(unsigned n, unsigned seed) {

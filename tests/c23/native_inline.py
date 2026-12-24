@@ -51,7 +51,15 @@ static inline __attribute__((always_inline)) int forced_recursive(int x) {
 static int tiny(int x) { return x * 3 + 1; }
 static __attribute__((noinline)) int pinned(int x) { return x + 3; }
 static __attribute__((noipa)) int opaque(int x) { return x + 4; }
-static int heavy(int x) { int sum = 0; for (int j = 0; j < x; ++j) sum += j; return sum; }
+static int small_loop(int x) { int sum = 0; for (int j = 0; j < x; ++j) sum += j; return sum; }
+/* The ordinary body-cost bound must still reject a larger, otherwise
+   eligible static scalar helper. Unsigned arithmetic is defined for all x. */
+#define MIX x = (x ^ (x >> 7)) * 33u + 17u;
+#define MIX4 MIX MIX MIX MIX
+static unsigned short_mix(unsigned x) { MIX4 return x; }
+static unsigned oversized(unsigned x) { MIX4 MIX4 MIX4 MIX4 return x; }
+#undef MIX4
+#undef MIX
 static long volatile_fetch(volatile long *p) { return *p; }
 struct cell { unsigned key; };
 static unsigned peek(const struct cell *p) { return p->key; }
@@ -64,7 +72,9 @@ unsigned long long test_unaligned(const void *p) { return load_word(p) + 1; }
 unsigned test_early(unsigned x) { return early_tail(x); }
 int test_recursion(int x) { return forced_recursive(x); }
 int test_tiny(int x) { return tiny(x) + 1; }
-int test_boundaries(int x) { return pinned(x) + opaque(x) + heavy(x); }
+int test_boundaries(int x) { return pinned(x) + opaque(x) + small_loop(x); }
+unsigned test_short_mix(unsigned x) { return short_mix(x); }
+unsigned test_oversized(unsigned x) { return oversized(x); }
 long test_volatile(volatile long *p) { return volatile_fetch(p); }
 unsigned test_field(const struct cell *p) { return peek(p); }
 
@@ -80,6 +90,16 @@ int main(void) {
   if (test_recursion(4) != 11 || test_tiny(5) != 17) return 3;
   if (test_boundaries(5) != 27 || test_volatile(&val) != 99L) return 4;
   if (test_field(&cell) != 1234) return 5;
+  for (unsigned v = 0; v <= 31; ++v) {
+    unsigned expected = v;
+    for (unsigned i = 0; i < 16; ++i) {
+      expected = (expected ^ (expected >> 7)) * 33u + 17u;
+      if (i == 3 && test_short_mix(v) != expected) return 10;
+    }
+    int n = (int)v;
+    if (test_oversized(v) != expected ||
+        test_boundaries(n) != 2*n + 7 + n*(n-1)/2) return 10;
+  }
   _Alignas(8) unsigned char storage[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
   if (test_unaligned(storage + 1) != 0x0807060504030202ULL) return 6;
   if (test_early(0) != 7 || test_early(254) != 511 || test_early(255) != 509) return 7;
@@ -96,6 +116,7 @@ with tempfile.TemporaryDirectory() as work:
         (["-O0"], False),
         (["-O1"], False),
         (["-O2"], True),
+        (["-O3"], True),
         (["-O2", "-fno-inline"], False),
         (["-O2", "-fno-inline-small-functions"], False),
         (["-O0", "-finline-small-functions"], True),
@@ -125,7 +146,12 @@ with tempfile.TemporaryDirectory() as work:
         assert "@forced_recursive" in body("forced_recursive"), flags
         assert ("@tiny" not in body("test_tiny")) == small, flags
         assert ("@peek" not in body("test_field")) == small, flags
-        for callee in ("pinned", "opaque", "heavy"):
+        # Ordinary inlining includes bounded structured loops now; the
+        # old triangular helper is small. Keep real rejection controls.
+        assert ("@small_loop" not in body("test_boundaries")) == small, flags
+        assert ("@short_mix" not in body("test_short_mix")) == small, flags
+        assert "@oversized" in body("test_oversized"), flags
+        for callee in ("pinned", "opaque"):
             assert "@" + callee in body("test_boundaries"), (flags, callee)
         assert "@volatile_fetch" in body("test_volatile"), flags
         sp.run([cc, *flags, src, "-o", exe], check=True)
