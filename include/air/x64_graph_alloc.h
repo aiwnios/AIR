@@ -631,6 +631,7 @@ static int x64g_run(X64GGraph *gr) {
   AirAllocation *a = gr->a;
   unsigned nn;
   int ok = 0;
+  unsigned graph_remats = 0;
   int *stack = NULL;
   uint8_t *state = NULL;
   AirAllocation t = *a;
@@ -950,13 +951,38 @@ static int x64g_run(X64GGraph *gr) {
       n->spilled = root->spilled;
     }
 
+  /* A graph spill with no register segment may use the same one-instruction
+   * recipe as classic scan. Neither side of a coalesced pair may be changed,
+   * and a split value still needs its call bridge. Reuse simplify scratch.
+   * Cap whole-function eligibility scans; decline the remainder unchanged. */
+  if ((f->x64_select & AIR_X64_SELECT_GRAPH_LEAF_REMAT) &&
+      (f->x64_opt_flags & AIR_X64_OPT_REMAT) && !gr->L->abi.explicit_profile &&
+      !f->x64_debug && !f->x64_cfi && !f->nasms) {
+    unsigned budget = 1u << 20;
+    memset(state, 0, nn);
+    for (unsigned i = 0; i < nn; ++i)
+      if (gr->g.n[i].alias >= 0)
+        state[x64g_root(&gr->g, (int)i)] = 1;
+    for (unsigned i = 0; i < nn && budget >= f->nv + f->nb; ++i) {
+      X64GNode *n = &gr->g.n[i];
+      if (!n->spilled || n->color >= 0 || n->cls || n->fixed || n->home_def ||
+          n->split || n->alias >= 0 || state[i] || a->spill[n->id] != -1 ||
+          f->v[n->id].op == AIR_PIN_ADDR || !x64_remat_cost(f, n->id)) continue;
+      budget -= f->nv + f->nb;
+      if (x64_remat_blocked(f, n->id)) continue;
+      t.spill[n->id] = X64_REMAT;
+      ++graph_remats;
+    }
+  }
+
   /* Spill slots are reused across disjoint live ranges. */
   {
     X64GNode **sv = (X64GNode **)malloc(nn * sizeof *sv);
     unsigned nsv = 0;
     if (!sv) goto done;
     for (unsigned i = 0; i < nn; i++)
-      if (gr->g.n[i].spilled) sv[nsv++] = &gr->g.n[i];
+      if (gr->g.n[i].spilled && t.spill[gr->g.n[i].id] != X64_REMAT)
+        sv[nsv++] = &gr->g.n[i];
     x64g_spill_sort(sv, nsv);
     unsigned *ends = (unsigned *)malloc((nsv ? nsv : 1) * sizeof *ends);
     unsigned nslots = 0;
@@ -1001,6 +1027,7 @@ static int x64g_run(X64GGraph *gr) {
   memcpy(a->spill, t.spill, (size_t)f->nv * sizeof *a->spill);
   a->saved_gprs = t.saved_gprs;
   a->slots = t.slots;
+  gr->L->remat_values += graph_remats;
   ok = 1;
   if (f->x64_opt_stats) {
     AirX64OptStats *st = f->x64_opt_stats;

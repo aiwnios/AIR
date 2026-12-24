@@ -1134,8 +1134,6 @@ static int x64_xor_frame_disp(const AirFunction *f, const X64Layout *L,
 
 #endif
 
-#include "x64_graph_alloc.h"
-#include "x64_var_homes.h"
 
 /* Cost in emitted instructions to recompute value i at a use, or zero when it
  * is not a rematerialization candidate. Keep this to one flag-preserving
@@ -1180,6 +1178,8 @@ static int x64_remat_eligible(const AirFunction *f, const AirAllocation *a,
          x64_remat_cost(f, i) && !x64_remat_blocked(f, i);
 }
 
+#include "x64_graph_alloc.h"
+#include "x64_var_homes.h"
 #include "x64_var_holes.h"
 #include "x64_global_alloc.h"
 

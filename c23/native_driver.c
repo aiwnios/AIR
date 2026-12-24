@@ -306,6 +306,7 @@ static const char *const frontend_flags[]={
     "--air-x64-frame-xor","--no-air-x64-frame-xor",
     "--air-x64-narrow-eq-mem","--no-air-x64-narrow-eq-mem",
     "--air-x64-label-dispatch","--no-air-x64-label-dispatch",
+    "--air-x64-graph-leaf-remat","--no-air-x64-graph-leaf-remat",
     "--air-c-dispatch-homes","--no-air-c-dispatch-homes",
     "--air-var-home-reuse","--no-air-var-home-reuse",
     "--air-vector-ssa","--no-air-vector-ssa",

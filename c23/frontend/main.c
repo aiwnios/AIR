@@ -44,6 +44,7 @@ static bool x64_selector_option(const char *arg,unsigned *enabled,unsigned *disa
   if(!strcmp(name,"frame-xor")) bit=AIR_X64_SELECT_FRAME_XOR;
   else if(!strcmp(name,"narrow-eq-mem")) bit=AIR_X64_SELECT_NARROW_EQ_MEM;
   else if(!strcmp(name,"label-dispatch")) bit=AIR_X64_SELECT_LABEL_DISPATCH;
+  else if(!strcmp(name,"graph-leaf-remat")) bit=AIR_X64_SELECT_GRAPH_LEAF_REMAT;
   else return false;
   if(off) { *disabled|=bit; *enabled&=~bit; }
   else { *enabled|=bit; *disabled&=~bit; }
@@ -977,6 +978,9 @@ int main(int argc,char **argv) {
       (AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM ? AIR_X64_SELECT_NARROW_EQ_MEM : 0) |
       (AIR_EXPERIMENTAL_X64_LABEL_DISPATCH ? AIR_X64_SELECT_LABEL_DISPATCH : 0);
     cir_options.x64_select=(uint8_t)((defaults|select_enable)&~select_disable&built);
+    if(opt_tier==3 && cir_options.graph_regalloc && cir_options.air_remat &&
+       !(select_disable & AIR_X64_SELECT_GRAPH_LEAF_REMAT) && !debug && !cir_options.async_unwind)
+      cir_options.x64_select |= AIR_X64_SELECT_GRAPH_LEAF_REMAT;
   }
   /* A custom RISC profile may move arguments or saved registers into the
      jump scratch or across the epilogue. Leave those tail calls alone. */

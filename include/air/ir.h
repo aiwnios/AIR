@@ -22,7 +22,9 @@
 enum {
   AIR_X64_SELECT_FRAME_XOR = 1u,
   AIR_X64_SELECT_NARROW_EQ_MEM = 2u,
-  AIR_X64_SELECT_LABEL_DISPATCH = 4u
+  AIR_X64_SELECT_LABEL_DISPATCH = 4u,
+  /* C O3 AOT policy, independent of the scheduling tier. Requires REMAT. */
+  AIR_X64_SELECT_GRAPH_LEAF_REMAT = 8u
 };
 
 #ifndef AIR_EXPERIMENTAL_E2K_SSA
