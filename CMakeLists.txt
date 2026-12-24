@@ -118,6 +118,16 @@ target_link_libraries(air_headers INTERFACE "$<BUILD_INTERFACE:air_optimizer_rul
 
 # The extracted standalone tree has no Aiwnios HCRT runtime adapters.
 add_library(air STATIC src/abi_profile.c src/air.c src/slp.c src/cpu.c src/bc_vm.c src/cir.c src/bytecode.c src/bytecode_bundle.c src/bytecode_run.c src/interpret.c src/interpret_bundle.c src/posit.c src/posit_math.c src/pgo.c src/sched.c src/tier.c src/x64_sysv.c src/x64_win64.c src/x64_opcode_rows.c src/risc.c src/s390x.c src/text.c src/wasm.c src/jvm.c src/llvm_emit.c src/function_layout.c)
+# Independently selectable and disabled until native/corpus validation.
+# Only this backend's shared optimizer is affected, not RISC or cheap JIT.
+option(AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST "x64 AOT: prove direct repeated tests over backward-layout edges" OFF)
+option(AIR_EXPERIMENTAL_GUARDED_UNROLL "x64 AOT: unroll proved counted loops retaining cold trap edges" OFF)
+if(AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST)
+  set_property(SOURCE src/x64_sysv.c APPEND PROPERTY COMPILE_DEFINITIONS AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST=1)
+endif()
+if(AIR_EXPERIMENTAL_GUARDED_UNROLL)
+  set_property(SOURCE src/x64_sysv.c APPEND PROPERTY COMPILE_DEFINITIONS AIR_EXPERIMENTAL_GUARDED_UNROLL=1)
+endif()
 if(AIR_DEBUG_VERIFY)
   target_compile_definitions(air PRIVATE AIR_DEBUG_VERIFY=1)
 endif()
@@ -805,6 +815,9 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_native_inline COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_inline.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc")
+      add_test(NAME air_c23_branchy_inline COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/branchy_inline.py"
+        "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_native_callbacks COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_callbacks.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc")
@@ -1106,6 +1119,12 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_unroll tests/test_air_unroll.c)
   target_link_libraries(test_air_unroll PRIVATE AIR::air)
   add_test(NAME air_unroll COMMAND test_air_unroll)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    add_executable(test_air_guarded_unroll tests/test_air_guarded_unroll.c)
+    target_link_libraries(test_air_guarded_unroll PRIVATE AIR::air)
+    target_compile_definitions(test_air_guarded_unroll PRIVATE AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST=1)
+    add_test(NAME air_guarded_unroll COMMAND test_air_guarded_unroll)
+  endif()
   add_executable(test_air_aa tests/test_air_aa.c)
   target_link_libraries(test_air_aa PRIVATE AIR::air)
   add_test(NAME air_aa COMMAND test_air_aa)

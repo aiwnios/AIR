@@ -12,7 +12,7 @@ typedef struct {
   const Stmt *assembly,*ret,*effect,*edge[CINLINE_EDGES];
   Expr *constant[CINLINE_PARAMS];
   Expr *immediate[CINLINE_ASM_OPERANDS];
-  bool omit_initial[CINLINE_PARAMS],structured,native;
+  bool omit_initial[CINLINE_PARAMS],structured,native,branchy;
   size_t nparams;
 } CInlinePlan;
 
@@ -419,6 +419,79 @@ static bool cinline_plan(const Expr *call,CInlinePlan *p){
 /* Ordinary C calls use a distinct admission path. The earlier GNU
  * inline-only/asm proof is also consulted by symbol liveness; it must not
  * assume that these budgeted call sites will all inline. */
+/* Bounded direct, static pointer/word leafs with structured conditional
+ * returns. Aggregate lvalues below are traversed for address formation
+ * only; aggregate parameters, values, objects, calls and VLAs remain out.
+ * Keep this separate from the tiny and forced whitelists. */
+static bool cinline_branchy_expr(const Expr *e,const Var *fn,unsigned *left,bool address){
+  if(!e)return !address;
+  Type *t=e->type;
+  if(!*left||!t||t->is_volatile||t->is_atomic||t->address_space||p_is_vm(t)||
+     e->next||fe_expr_statements(e)||fe_expr_of_type(e))return false;
+  --*left;
+  if(!address&&!cinline_cfg_type(t))return false;
+  if(address&&!p_expr_is_lvalue(e))return false;
+  switch(e->kind){
+  case X_VAR:return !address&&cinline_cfg_local(e->var,fn);
+  case X_INT:return !address;
+  case X_FIELD:
+    return !e->field->bit_width&&cinline_branchy_expr(e->a,fn,left,true);
+  case X_DEREF:
+    return cinline_branchy_expr(e->a,fn,left,false);
+  case X_INDEX:
+    return cinline_branchy_expr(e->a,fn,left,e->a->type->kind==TY_ARRAY)&&
+           cinline_branchy_expr(e->b,fn,left,false);
+  case X_ADDR:
+    return !address&&cinline_branchy_expr(e->a,fn,left,true);
+  case X_CAST:
+    return !address&&cinline_branchy_expr(e->a,fn,left,e->a->type->kind==TY_ARRAY);
+  case X_ASSIGN:
+    /* Only mutate the callee's own scalar object. Reads and pointer
+       formation through ordinary nonvolatile lvalues use typed lowering. */
+    return !address&&e->a->kind==X_VAR&&cinline_cfg_local(e->a->var,fn)&&
+      cinline_branchy_expr(e->a,fn,left,false)&&cinline_branchy_expr(e->b,fn,left,false)&&
+      !fe_expr_c(e);
+  case X_NEG:case X_BNOT:case X_NOT:case X_ADD:case X_SUB:case X_MUL:
+  case X_SHL:case X_SHR:case X_AND:case X_XOR:case X_OR:
+  case X_LT:case X_LE:case X_GT:case X_GE:case X_EQ:case X_NE:
+  case X_LAND:case X_LOR:case X_COMMA:case X_COND:
+    return !address&&cinline_branchy_expr(e->a,fn,left,false)&&
+      cinline_branchy_expr(e->b,fn,left,false)&&cinline_branchy_expr(fe_expr_c(e),fn,left,false);
+  default:return false;
+  }
+}
+static bool cinline_branchy_body(const Stmt *s,const Var *fn,unsigned *left,
+                                unsigned *branches,bool *returns){
+  *returns=false;
+  for(;s;s=s->next){
+    if(!*left||s->label||s->named_target)return false;
+    --*left;
+    bool a=false,b=false;
+    switch(s->kind){
+    case S_EMPTY:break;
+    case S_BLOCK:
+      if(!cinline_branchy_body(s->body,fn,left,branches,&a))return false;
+      break;
+    case S_DECL:
+      if(!cinline_cfg_local(s->var,fn)||!cinline_branchy_expr(s->var->initializer,fn,left,false))return false;
+      break;
+    case S_EXPR:
+      if(!cinline_branchy_expr(s->expr,fn,left,false))return false;
+      break;
+    case S_RETURN:
+      if(!s->expr||!cinline_branchy_expr(s->expr,fn,left,false))return false;
+      a=true;break;
+    case S_IF:
+      if(++*branches>8||!cinline_branchy_expr(s->expr,fn,left,false)||
+         !cinline_branchy_body(s->body,fn,left,branches,&a)||
+         !cinline_branchy_body(s->other,fn,left,branches,&b))return false;
+      a=a&&b;break;
+    default:return false;
+    }
+    *returns=*returns||a;
+  }
+  return true;
+}
 static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callback,CInlinePlan *p){
   if(!fn||!fn->internal||!fn->body||fn==c->fn||fn->lexical_owner||fn->has_nested||
      fn->asm_name||fn->link_alias||fn->capture_count||cnoipa(fn)||cnoipa(c->fn)||
@@ -436,9 +509,12 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
   if(!ft->prototype||ft->vararg||ft->ms_abi||definition->old_style||
      !fe_types_compatible(ft,definition,false)||!cinline_cfg_type(ft->base)||
      fn->body->kind!=S_BLOCK)return false;
-  unsigned homes=forced?16:2;
+  const bool branchy=!forced&&!callback&&c->m->inline_branchy&&
+    fn->internal&&ft->base->kind==TY_PTR;
+  unsigned nhomes=0,homes=forced?16:branchy?5:2;
   for(const Var *v=fn->locals;v;v=v->next)
     if(!homes--||!cinline_cfg_local(v,fn))return false;
+    else ++nhomes;
   *p=(CInlinePlan){.fn=fn,.structured=true,.native=true};
   const Expr *arg=call->b;
   for(const Var *v=definition->params;v;v=v->next){
@@ -452,9 +528,16 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
    * typed AST budget. A separate caller budget bounds duplicated IR. */
   unsigned max=forced?192:12;
   unsigned left=max;
-  if(!cinline_cfg_body(body,fn,&left,true,!forced))return false;
+  bool ordinary=(forced||nhomes<=2)&&cinline_cfg_body(body,fn,&left,true,!forced);
+  if(!ordinary){
+    unsigned branches=0;bool returns=false;
+    max=left=256;
+    if(!branchy||!cinline_branchy_body(body,fn,&left,&branches,&returns)||
+       !returns||!branches)return false;
+    p->branchy=true;
+  }
   for(const Stmt *s=body;s;s=s->next)if(s->kind!=S_EMPTY)tail=s;
-  if(ft->base->kind!=TY_VOID&&(!tail||tail->kind!=S_RETURN||!tail->expr))return false;
+  if(!p->branchy&&ft->base->kind!=TY_VOID&&(!tail||tail->kind!=S_RETURN||!tail->expr))return false;
   unsigned cost=max-left+2*(unsigned)p->nparams+2;
   if(cost>c->inline_budget)return false;
   c->inline_budget-=cost;
@@ -628,7 +711,12 @@ static CV cinline_cfg_lower(CL *c,const Expr *call,const CInlinePlan *p){
   if(single)return direct;
   if(result.slot){
     /* A non-void inline body must end in an explicit value return. */
-    if(!c->ended)fe_error(call->loc,"internal: inline value body falls through");
+    if(!c->ended){
+      /* The branchy admission proof excludes reachable fallthrough. The
+         statement lowerer can still leave an unreachable join block. */
+      if(p->branchy)ctrap(c,call->loc);
+      else fe_error(call->loc,"internal: inline value body falls through");
+    }
   }else cjump(c,result.end,call->loc);
   cplace(c,result.end,call->loc);
   return result.slot?cload(c,call->type,result.slot,call->loc):0;

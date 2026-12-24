@@ -110,6 +110,7 @@ int main(int argc,char **argv) {
   int march_seq=-1, avx_on_seq=-1, avx_off_seq=-1, avx2_on_seq=-1, avx2_off_seq=-1, opt_seq=0;
   int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
   int inline_small=-1;
+  bool inline_branchy=false;
   bool fixed_memory_builtins=false,freestanding_memory=false;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
@@ -395,6 +396,8 @@ int main(int argc,char **argv) {
       /* AIR's x86-64 backend does not instrument indirect branches or
          returns with CET, and does not advertise __CET__. */
     }
+    else if (!strcmp(a,"--air-inline-branchy")) inline_branchy=true;
+    else if (!strcmp(a,"--no-air-inline-branchy")) inline_branchy=false;
     else if (!strcmp(a,"-finline-small-functions")) inline_small=1;
     else if (!strcmp(a,"-fno-inline-small-functions")||!strcmp(a,"-fno-inline")) inline_small=0;
     else if (!strcmp(a,"--prune-orphan-statics")) prune_orphan_statics=true;
@@ -957,7 +960,7 @@ int main(int argc,char **argv) {
   CirModule module={.fp_contract=o.fp_contract&&!cir_options.no_sse&&o.target==FE_TARGET_X86_64,
                     .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
                     .fp_contract_private_array=o.fp_contract&&o.target==FE_TARGET_X86_64,
-                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=96,.peel_loops=peel_loops,.trace_tails=trace_tails};
+                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.inline_branchy=inline_branchy&&opt_tier>=3&&o.target==FE_TARGET_X86_64&&!kernel&&!debug&&!emit_llvm_ir&&!cir_options.async_unwind,.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=96,.peel_loops=peel_loops,.trace_tails=trace_tails};
   /* Fast-scheduled C AOT may have is_aot == 0; never infer frontend
      intent from that backend scheduling switch. Other producers opt in
      by explicit function policy, not by sharing this emitter. */

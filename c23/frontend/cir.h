@@ -238,6 +238,7 @@ typedef struct {
   bool freestanding_memory; /* explicit out-of-line memory ABI; native ELF only */
   bool fixed_memory_builtins; /* native x86-64 opt-in; compiler option, not serialized */
   bool optimize_switches;
+  bool inline_branchy; /* experimental direct branch-only leaves */
   bool inline_small; /* bounded same-TU static C helpers */
   CirByteOrder constant_byte_order; /* zero disables constant object byte folding */
   bool unroll_loops,peel_loops,trace_tails; /* enable bounded exact-trip C loop expansion */

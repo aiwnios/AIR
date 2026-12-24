@@ -4,6 +4,9 @@
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
 #include "cfg_slot_branches.inc"
+#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+#include "air/block_unroll.h"
+#endif
 
 static int no_fp_abi(const AirFunction *f, unsigned abi, int floating) {
   if(f->x64_no_x87 && air_x87_result_slots(abi))return 0;
@@ -177,9 +180,28 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
   AirSchedTarget tgt = air_sched_target_default(sched_target);
   tgt.hazard_certs = f->cir_hazard_certs;
   tgt.nhazard_certs = f->ncir_hazard_certs;
+#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+  AirFunction guarded={0};
+  AirFunction *entry=f;
+  if(ok && !AIR_X64_WIN64 && f->is_aot && f->enable_unroll &&
+      (f->x64_opt_flags&AIR_X64_OPT_GLOBAL_REGALLOC)) {
+    AirUnrollCaps caps=air_unroll_caps_default();
+    AirUnrollStats stats;
+    if(air_unroll_guarded_rotated(f,&guarded,&caps,&stats)){
+      AirAllocation ga={0};
+      if(air_optimize(&guarded,&ga) && air_valid(&guarded)) {
+        air_release_allocation(&a);a=ga;f=&guarded;
+      } else air_release_allocation(&ga);
+    }
+  }
+#endif
   ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode, NULL);
   if (ok) ok = AIR_X64_CODEGEN(f, &a, out, relocs, error);
   else air_compile_fail(error, "x86-64 optimization or scheduling failed", 0);
   air_release_allocation(&a);
+#if AIR_EXPERIMENTAL_GUARDED_UNROLL
+  if(ok && f==&guarded)entry->x64_frame_base_disp=guarded.x64_frame_base_disp;
+  free(guarded.v);free(guarded.block);
+#endif
   return ok;
 }

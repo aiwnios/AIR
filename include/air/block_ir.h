@@ -1571,6 +1571,10 @@ static inline unsigned air_edge_outcomes(const AirEdgeTest *fact,
   return ((fact->mask & 6u) ? 4u : 0u) | ((fact->mask & 1u) ? 7u : 0u);
 }
 
+#ifndef AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST
+#define AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST 0
+#endif
+
 /* Fold only a direct successor's branch, not its computations. Count
  * incoming edges once on the current CFG. We remove edges, never add
  * any, so the snapshot stays conservative. No loop walk or fixpoint. */
@@ -1593,7 +1597,7 @@ static void air_fold_edge_branches(AirFunction *f, AirAllocation *a,
       unsigned dst = taken ? head->target : k + 1;
       AirBlock *b = &f->block[dst];
       AirEdgeTest query;
-      if (dst <= k || pred[dst] != 1 || b->exit != AIR_JNZ ||
+      if (!dst || dst==k || (dst <= k && !(AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST && f->is_aot && (f->x64_opt_flags&AIR_X64_OPT_GLOBAL_REGALLOC))) || pred[dst] != 1 || b->exit != AIR_JNZ ||
           !air_edge_test(f, b, &query))
         continue;
       const AirValue *v = &f->v[fact.id], *q = &f->v[query.id];
@@ -2377,7 +2381,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     opaque_edges |= b->exit == AIR_JMPI;
     if (!edge_candidate && !opaque_edges && f->nvars && b->exit == AIR_JNZ &&
         (f->block[k + 1].exit == AIR_JNZ ||
-         (b->target > k && f->block[b->target].exit == AIR_JNZ))) {
+         ((b->target > k || (AIR_EXPERIMENTAL_BACKWARD_LAYOUT_TEST && f->is_aot && (f->x64_opt_flags&AIR_X64_OPT_GLOBAL_REGALLOC))) && f->block[b->target].exit == AIR_JNZ))) {
       AirEdgeTest test;
       edge_candidate = air_edge_test(f, b, &test);
     }

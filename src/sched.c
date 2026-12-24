@@ -3175,6 +3175,11 @@ static int schedule_window_apter64(const AirFunction *f,
 
   uint64_t top_done = 0, bot_done = 0, sched_mask = 0;
   uint64_t top_ready = 0, bot_ready = 0;
+  /* Shape is already a 64-bit Apter mask. Track just the live pressure
+   * transitions: top inputs consumed for the last time and bottom inputs
+   * not already live. Constants/effect-only defs are never registers.
+   * Keep the original iteration order, candidate comparator and DAG. */
+  uint64_t single_use=0, bot_live_mask=0, regs=0;
   unsigned rem_top[SCHED_APTER_MAX];
   uint8_t live_bot[SCHED_APTER_MAX];
   int top_gpr = 0, top_fpr = 0, top_max_g = 0, top_max_f = 0;
@@ -3182,11 +3187,15 @@ static int schedule_window_apter64(const AirFunction *f,
 
   for (unsigned i = 0; i < n; i++) {
     rem_top[i] = init_rem[i];
+    uint64_t bit=UINT64_C(1)<<i;
+    if(rc[i]!=RC_NONE)regs|=bit;
+    if(rem_top[i]==1)single_use|=bit;
     if (preds[i] == 0) top_ready |= (UINT64_C(1) << i);
     /* The bottom frontier is only read by the bidirectional fold. */
     if (!bidirectional) continue;
     live_bot[i] = live_out[i];
     if (live_bot[i]) {
+      bot_live_mask|=bit;
       if (rc[i] == RC_GPR) bot_gpr++;
       else if (rc[i] == RC_FPR) bot_fpr++;
     }
@@ -3219,14 +3228,12 @@ static int schedule_window_apter64(const AirFunction *f,
         int dg = 0, df = 0;
         if (rc[u] == RC_GPR && rem_top[u] > 0) dg++;
         else if (rc[u] == RC_FPR && rem_top[u] > 0) df++;
-        uint64_t inputs = operands[u];
+        uint64_t inputs = operands[u] & single_use & regs;
         while (inputs) {
           unsigned op = (unsigned)__builtin_ctzll(inputs);
           inputs &= inputs - 1;
-          if (rem_top[op] == 1) {
-            if (rc[op] == RC_GPR) dg--;
-            else if (rc[op] == RC_FPR) df--;
-          }
+          if (rc[op] == RC_GPR) dg--;
+          else df--;
         }
         SchedCand c = make_sched_cand(u, 1, &top_step,
                             top_gpr + dg, top_fpr + df,
@@ -3251,14 +3258,12 @@ static int schedule_window_apter64(const AirFunction *f,
             if (rc[u] == RC_GPR) dg--;
             else if (rc[u] == RC_FPR) df--;
           }
-          uint64_t inputs = operands[u];
+          uint64_t inputs = operands[u] & ~bot_live_mask & regs;
           while (inputs) {
             unsigned op = (unsigned)__builtin_ctzll(inputs);
             inputs &= inputs - 1;
-            if (!live_bot[op]) {
-              if (rc[op] == RC_GPR) dg++;
-              else if (rc[op] == RC_FPR) df++;
-            }
+            if (rc[op] == RC_GPR) dg++;
+            else df++;
           }
           c = make_sched_cand(u, 0, &bot_step,
                               bot_gpr + dg, bot_fpr + df,
@@ -3296,9 +3301,13 @@ static int schedule_window_apter64(const AirFunction *f,
       while (inputs) {
         unsigned op = (unsigned)__builtin_ctzll(inputs);
         inputs &= inputs - 1;
-        if (rem_top[op] > 0 && --rem_top[op] == 0) {
-          if (rc[op] == RC_GPR && top_gpr > 0) top_gpr--;
-          else if (rc[op] == RC_FPR && top_fpr > 0) top_fpr--;
+        if (rem_top[op] > 0) {
+          uint64_t bit=UINT64_C(1)<<op;
+          if(--rem_top[op] == 0) {
+            single_use &= ~bit;
+            if (rc[op] == RC_GPR && top_gpr > 0) top_gpr--;
+            else if (rc[op] == RC_FPR && top_fpr > 0) top_fpr--;
+          } else if(rem_top[op]==1)single_use|=bit;
         }
       }
       uint64_t sm = succs[u] & ~sched_mask;
@@ -3316,6 +3325,7 @@ static int schedule_window_apter64(const AirFunction *f,
       sched_issue_advance(&bot_iss, bot_ready_cyc[u], unit[u], &im);
       if (live_bot[u]) {
         live_bot[u] = 0;
+        bot_live_mask &= ~ubit;
         if (rc[u] == RC_GPR && bot_gpr > 0) bot_gpr--;
         else if (rc[u] == RC_FPR && bot_fpr > 0) bot_fpr--;
       }
@@ -3325,6 +3335,7 @@ static int schedule_window_apter64(const AirFunction *f,
         inputs &= inputs - 1;
         if (!live_bot[op]) {
           live_bot[op] = 1;
+          bot_live_mask |= UINT64_C(1)<<op;
           if (rc[op] == RC_GPR) bot_gpr++;
           else if (rc[op] == RC_FPR) bot_fpr++;
         }
