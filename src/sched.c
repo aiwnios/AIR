@@ -3298,12 +3298,6 @@ static int schedule_window_apter64(const AirFunction *f,
     slack[i] = (uint16_t)(max_path > tot ? max_path - tot : 0);
   }
 
-  unsigned orig_order[SCHED_APTER_MAX];
-  for (unsigned i = 0; i < n; i++) orig_order[i] = i;
-  unsigned before_gpr = 0, before_fpr = 0, before_cyc = 0;
-  eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, init_rem,
-                     orig_order, n, t, &before_gpr, &before_fpr, &before_cyc);
-
   uint64_t top_done = 0, bot_done = 0, sched_mask = 0;
   uint64_t top_ready = 0, bot_ready = 0;
   /* Shape is already a 64-bit Apter mask. Track just the live pressure
@@ -3484,11 +3478,18 @@ static int schedule_window_apter64(const AirFunction *f,
     }
   }
 
-  unsigned after_gpr = before_gpr, after_fpr = before_fpr, after_cyc = before_cyc;
   int identity = 1;
   for (unsigned i = 0; i < n; i++)
     if (order_out[i] != i) { identity = 0; break; }
-  /* The before metrics already replayed this exact order when nothing moved. */
+  /* Skip both eval_order_apter64 replays when nothing moved and caller
+   * neither requests stats nor needs a cycle count for cert comparison. */
+  if (identity && !stats && !cycles_out) return 1;
+  unsigned orig_order[SCHED_APTER_MAX];
+  for (unsigned i = 0; i < n; i++) orig_order[i] = i;
+  unsigned before_gpr = 0, before_fpr = 0, before_cyc = 0;
+  eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, init_rem,
+                     orig_order, n, t, &before_gpr, &before_fpr, &before_cyc);
+  unsigned after_gpr = before_gpr, after_fpr = before_fpr, after_cyc = before_cyc;
   if (!identity)
     eval_order_apter64(operands, succs, lat1_succs, rc, unit, lat, init_rem,
                        order_out, n, t, &after_gpr, &after_fpr, &after_cyc);
@@ -4258,14 +4259,15 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
           continue;
         unsigned skipped_before = stats ? stats->cert_edges_skipped : 0;
         unsigned cyc = 0;
+        unsigned *cyc_ptr = (tgt->hazard_certs && k < tgt->nhazard_certs) ? &cyc : NULL;
         if (wlen <= SCHED_APTER_MAX) {
           ok = schedule_window_apter64(f, alloc, aa, k, b->start + ws, b->start + we,
                                        tgt, last_use, bidir, boost_exit,
-                                       order, stats, &cyc);
+                                       order, stats, cyc_ptr);
         } else {
           ok = schedule_window_csr(f, alloc, aa, k, b->start + ws, b->start + we,
                                    tgt, last_use, bidir, boost_exit,
-                                   order, stats, &cyc);
+                                   order, stats, cyc_ptr);
         }
         /* A released edge is only kept when the final evaluated schedule is
          * strictly better than the one the conservative DAG would produce. */

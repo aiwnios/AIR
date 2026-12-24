@@ -277,7 +277,7 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
                                                                    AirAllocation *a,
                                                                    int frame_slots) {
   AirSsaStats stats = {0};
-  if (f->nb < 2 || f->npins || f->nasms) return stats;
+  if (f->nb < 2 || f->npins || f->nasms || (!frame_slots && !f->nvars)) return stats;
   if (f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_SSA_LIMIT || f->nvars > AIR_SSA_LIMIT)
     return air_global_ssa_wide(f,a);
   unsigned left = AIR_SSA_SLOT_BUDGET;
@@ -299,15 +299,17 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
   }
   AirSsaEdges g;
   if (!air_ssa_edges(f, &g)) return stats;
+  uint8_t access[AIR_SSA_LIMIT] = {0};
   for (unsigned slot = 0; slot < f->nvars && left; slot++) {
     if (!reads[slot] || !writes[slot]) continue;
-    uint8_t access[AIR_SSA_LIMIT] = {0};
     for (unsigned entry = heads[slot]; entry; entry = links[entry - 1]) {
       unsigned i = entry - 1;
       if (f->v[i].op == AIR_VGET) access[i] = 1;
       if (f->v[i].op == AIR_VSET) access[i] = 2;
     }
     air_ssa_slot(f, &g, access, 0, 0, a, &stats);
+    for (unsigned entry = heads[slot]; entry; entry = links[entry - 1])
+      access[entry - 1] = 0;
     left--;
   }
   if (stats.folds || stats.dead) air_ssa_compact_vars(f);
