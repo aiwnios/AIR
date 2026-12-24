@@ -1776,7 +1776,13 @@ static Expr *builtin(Parser *p,Tok t){
         p_expect(p,"(");p_expect(p,")");
         return mk(X_ABORT,fe_basic(TY_VOID,0),t.loc,NULL,NULL);
     }
-    if(fe_eq(t,"__builtin_unreachable")||fe_eq(t,"__builtin_trap")){p_expect(p,"(");p_expect(p,")");return mk(X_UNREACHABLE,fe_basic(TY_VOID,0),t.loc,NULL,NULL);}
+    if(fe_eq(t,"__builtin_unreachable")||fe_eq(t,"__builtin_trap")){
+      bool is_trap=fe_eq(t,"__builtin_trap");
+      p_expect(p,"(");p_expect(p,")");
+      Expr *u=mk(X_UNREACHABLE,fe_basic(TY_VOID,0),t.loc,NULL,NULL);
+      u->integer=is_trap?1:0;
+      return u;
+    }
     if(!strncmp(t.text,"__air_atomic_",13))return atomic_builtin(p,t,t.text+13,ATOMIC_C,0);
     if(fe_eq(t,"__atomic_always_lock_free")||fe_eq(t,"__atomic_is_lock_free"))
         return gnu_atomic_lock_free(p,t);

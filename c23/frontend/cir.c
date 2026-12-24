@@ -168,7 +168,9 @@ void cir_optimize_unreachable_branches(CirModule *m) {
     if (!trap) continue;
     for (size_t b=0; b<f->len; b++) {
       const CirBlock *blk=&f->blocks[b];
-      if (blk->len==1 && blk->inst[0].op==CIR_UNREACHABLE) trap[b]=1;
+      /* subop==1 marks an explicit __builtin_trap(), which is an observable
+       * trap and must never be folded away; subop==0 is __builtin_unreachable(). */
+      if (blk->len==1 && blk->inst[0].op==CIR_UNREACHABLE && !blk->inst[0].subop) trap[b]=1;
     }
     for (int pass=0; pass<3; pass++) {
       bool prop=false;

@@ -95,7 +95,7 @@ def project_specs(src, projects):
     return {
         "lz4": ("LZ4", src / "lz4/lib", paths(src / "lz4/lib", "lz4"), []),
         "xxhash": ("XXHASH", src / "xxhash", paths(src / "xxhash", "xxhash"),
-                   ["-DXXH_VECTOR=0", "-U__SSE2__", "-U__SIZEOF_INT128__"]),
+                   ["-DXXH_VECTOR=0", "-U__SSE2__", "-U__AVX2__", "-U__AVX512F__", "-U__SIZEOF_INT128__"]),
         "zlib": ("ZLIB", z, paths(z, "adler32 compress crc32 deflate infback inffast inflate inftrees trees uncompr zutil"), []),
         "kissfft": ("FFT", src / "kissfft", paths(src / "kissfft", "kiss_fft"), []),
         "qoi": ("QOI", src / "qoi", [CASES / "qoi_impl.c"], []),

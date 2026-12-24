@@ -1011,7 +1011,9 @@ static CV cexpr(CL *c,const Expr *e){
     ci(c,(CirInst){.op=CIR_CALL,.type=cir_type(t),.sym="abort",.loc=l});
     ctrap(c,l);cplace(c,cblock(c),l);return 0;
   case X_INVALID_LITERAL:fe_error(l,"invalid compound literal reached lowering");
-  case X_UNREACHABLE:ctrap(c,l);cplace(c,cblock(c),l);return 0;
+  case X_UNREACHABLE:
+    ci(c,(CirInst){.op=CIR_UNREACHABLE,.subop=e->integer?1:0,.loc=l});
+    c->ended=true;cplace(c,cblock(c),l);return 0;
   default:fe_error(l,"unsupported expression kind %d in direct C IR",e->kind);
   }
 }
