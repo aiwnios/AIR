@@ -443,7 +443,8 @@ static int air_function_descriptor_valid(const AirFunction *f) {
       f->has_setjmp > 1 || f->skip_verify > 1)
     return 0;
   if (f->x64_select & ~(AIR_X64_SELECT_FRAME_XOR | AIR_X64_SELECT_NARROW_EQ_MEM |
-                        AIR_X64_SELECT_LABEL_DISPATCH))
+                        AIR_X64_SELECT_LABEL_DISPATCH | AIR_X64_SELECT_GRAPH_LEAF_REMAT |
+                        AIR_X64_SELECT_LABEL_MASK))
     return 0;
   if (f->x64_opt_flags & ~(uint32_t)AIR_X64_OPT_KNOWN_MASK) return 0;
   if (f->target_features & ~(uint16_t)AIR_FEATURE_KNOWN_MASK) return 0;

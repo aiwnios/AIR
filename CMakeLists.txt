@@ -236,6 +236,10 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/graph_regalloc_diff.py"
       --aircc "$<TARGET_FILE:aircc>" --cc "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_graph_regalloc PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_graph_leaf_remat COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_graph_leaf_remat.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_graph_leaf_remat PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_aa_restrict COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/aa_restrict.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
@@ -930,6 +934,8 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_x64_label_dispatch COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/test_x64_label_dispatch.py" --cc "$<TARGET_FILE:aircc>"
         --enabled $<BOOL:${AIR_EXPERIMENTAL_X64_LABEL_DISPATCH}>)
+      add_test(NAME air_c23_x64_label_mask COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_label_mask.py" "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_x64_selector_tiers COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_selector_tiers.py" "$<TARGET_FILE:aircc>"
         "$<BOOL:${AIR_EXPERIMENTAL_X64_FRAME_XOR}>"

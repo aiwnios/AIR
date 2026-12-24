@@ -231,7 +231,7 @@ static void test_function_domains(void) {
   CASE("function is_aot=2", x.f.is_aot = 2);
   CASE("function enable_unroll=2", x.f.enable_unroll = 2);
   CASE("function skip_verify=2", x.f.skip_verify = 2);
-  CASE("function x64_select bit 8", x.f.x64_select = 8);
+  CASE("function x64_select bit 128", x.f.x64_select = 128);
   CASE("function target_features unknown bit",
        x.f.target_features = (uint16_t)(AIR_FEATURE_KNOWN_MASK + 1u));
   CASE("function x64_opt_flags bit 18", x.f.x64_opt_flags = 1u << 18);

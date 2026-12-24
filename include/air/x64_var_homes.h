@@ -55,7 +55,8 @@ static void x64vh_out(const AirFunction *f, unsigned k, const uint64_t *in,
   }
 }
 
-static void x64vh_reuse(const AirFunction *f, AirAllocation *a, const X64Layout *l) {
+static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X64Layout *l,
+                                int *label_proof) {
   enum { MAX_VARS=2048, MAX_BLOCKS=8192, MAX_SWEEPS=128, MAX_WORD_OPS=32*1024*1024 };
   unsigned n = f->nvars, nb = f->nb, w = (n+63u)/64u;
   if (AIR_X64_WIN64 || !f->is_aot || !n || n > MAX_VARS || !nb || nb > MAX_BLOCKS ||
@@ -64,7 +65,15 @@ static void x64vh_reuse(const AirFunction *f, AirAllocation *a, const X64Layout 
       l->opaque_asm || !a->saved_gprs || !air_valid(f)) return;
   unsigned ind = 0;
   for (unsigned k=0;k<nb;k++) ind += f->block[k].exit==AIR_JMPI;
-  if (f->nasms && (!ind || !x64g_label_shape(f,l,0))) return;
+  if (f->nasms) {
+    if (!ind) return;
+    if (label_proof) {
+      /* air_valid above checked the very same immutable, scheduled AIR.
+       * Hand only the positive structural proof to this allocation call. */
+      if (!x64g_label_records_after_valid(f,l,0)) return;
+      *label_proof = 1;
+    } else if (!x64g_label_shape(f,l,0)) return;
+  }
   unsigned pal = 0;
   for (unsigned v=0;v<n;v++)
     if (!air_is_xmm_type(f->vars[v].type) && (unsigned)a->var_reg[v]<16)
@@ -175,4 +184,8 @@ static void x64vh_reuse(const AirFunction *f, AirAllocation *a, const X64Layout 
   }
 done:
   free(ord); free(read); free(targets); free(adj); free(sets);
+}
+
+static inline void x64vh_reuse(const AirFunction *f, AirAllocation *a, const X64Layout *l) {
+  x64vh_reuse_checked(f,a,l,NULL);
 }

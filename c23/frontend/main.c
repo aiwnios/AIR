@@ -44,6 +44,8 @@ static bool x64_selector_option(const char *arg,unsigned *enabled,unsigned *disa
   if(!strcmp(name,"frame-xor")) bit=AIR_X64_SELECT_FRAME_XOR;
   else if(!strcmp(name,"narrow-eq-mem")) bit=AIR_X64_SELECT_NARROW_EQ_MEM;
   else if(!strcmp(name,"label-dispatch")) bit=AIR_X64_SELECT_LABEL_DISPATCH;
+  else if(!strcmp(name,"graph-leaf-remat")) bit=AIR_X64_SELECT_GRAPH_LEAF_REMAT;
+  else if(!strcmp(name,"label-mask")) bit=AIR_X64_SELECT_LABEL_MASK;
   else return false;
   if(off) { *disabled|=bit; *enabled&=~bit; }
   else { *enabled|=bit; *disabled&=~bit; }
@@ -118,6 +120,7 @@ int main(int argc,char **argv) {
   int slp=-1; /* -1 default: guarded SLP from -O1 when the SLP lane is linked */
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
+  int air_multi_address=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0,global_regalloc=0;
   bool call_affinity=false;
   int var_home_reuse=0;
@@ -345,6 +348,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-cfg-cleanup"))air_cfg_cleanup=0;
     else if(!strcmp(a,"--air-graph-regalloc")) graph_regalloc=1;
     else if(!strcmp(a,"--no-air-graph-regalloc")) graph_regalloc=0;
+    else if(!strcmp(a,"--air-multi-address"))air_multi_address=1;
+    else if(!strcmp(a,"--no-air-multi-address"))air_multi_address=0;
     else if(!strcmp(a,"--air-remat"))air_remat=1;
     else if(!strcmp(a,"--no-air-remat"))air_remat=-1;
     else if(!strcmp(a,"--air-cfg-thread"))air_cfg_thread=1;
@@ -669,6 +674,7 @@ int main(int argc,char **argv) {
   /* Tier 1/2 and AOT get the bounded allocator extras by default; an
      explicit air-remat or air-cfg-thread flag wins. */
   int allocator_tier=opt_tier>=1||cir_options.schedule!=CIR_SCHEDULE_FAST;
+  cir_options.air_multi_address=air_multi_address!=0;
   cir_options.air_remat=air_remat>0||(air_remat==0&&allocator_tier);
   cir_options.air_cfg_thread=air_cfg_thread>0||(air_cfg_thread==0&&allocator_tier);
   o.no_sse=cir_options.no_sse;
@@ -976,7 +982,16 @@ int main(int argc,char **argv) {
     unsigned built=(AIR_EXPERIMENTAL_X64_FRAME_XOR ? AIR_X64_SELECT_FRAME_XOR : 0) |
       (AIR_EXPERIMENTAL_X64_NARROW_EQ_MEM ? AIR_X64_SELECT_NARROW_EQ_MEM : 0) |
       (AIR_EXPERIMENTAL_X64_LABEL_DISPATCH ? AIR_X64_SELECT_LABEL_DISPATCH : 0);
+    /* Label-mask is an O3-only C AOT policy even if a lower tier asked to
+       enable it. No debug/unwind emission: their label/PC maps stay unchanged. */
+    if(opt_tier==3 && !debug && !cir_options.async_unwind) {
+      defaults|=AIR_X64_SELECT_LABEL_MASK;
+      built|=AIR_X64_SELECT_LABEL_MASK;
+    }
     cir_options.x64_select=(uint8_t)((defaults|select_enable)&~select_disable&built);
+    if(opt_tier==3 && cir_options.graph_regalloc && cir_options.air_remat &&
+       !(select_disable & AIR_X64_SELECT_GRAPH_LEAF_REMAT) && !debug && !cir_options.async_unwind)
+      cir_options.x64_select |= AIR_X64_SELECT_GRAPH_LEAF_REMAT;
   }
   /* A custom RISC profile may move arguments or saved registers into the
      jump scratch or across the epilogue. Leave those tail calls alone. */

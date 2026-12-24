@@ -22,7 +22,10 @@
 enum {
   AIR_X64_SELECT_FRAME_XOR = 1u,
   AIR_X64_SELECT_NARROW_EQ_MEM = 2u,
-  AIR_X64_SELECT_LABEL_DISPATCH = 4u
+  AIR_X64_SELECT_LABEL_DISPATCH = 4u,
+  /* C O3 AOT policy, independent of the scheduling tier. Requires REMAT. */
+  AIR_X64_SELECT_GRAPH_LEAF_REMAT = 8u,
+  AIR_X64_SELECT_LABEL_MASK = 16u
 };
 
 #ifndef AIR_EXPERIMENTAL_E2K_SSA
@@ -440,11 +443,13 @@ enum {
   AIR_X64_OPT_STRICT_ALIAS = 65536u,
   /* AOT/hot tiers: whole-function linear scan with lifetime holes in place
    * of the per-block register scan. JIT/fast tiers keep the per-block scan. */
-  AIR_X64_OPT_GLOBAL_REGALLOC = 131072u
+  AIR_X64_OPT_GLOBAL_REGALLOC = 131072u,
+  /* Bounded, pressure-neutral effective-address reuse across integer memory consumers. */
+  AIR_X64_OPT_MULTI_ADDRESS = 1u << 19
 };
 /* Every AIR_X64_OPT_* bit is a distinct bit at or below the last one. */
 #define AIR_X64_OPT_KNOWN_MASK \
-  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u))
+  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_MULTI_ADDRESS)
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
  * Unknown/untagged producers keep the all-block successor approximation.
@@ -481,6 +486,7 @@ typedef struct {
   unsigned remat_values, spill_slots, cfg_threads, cfg_blocks;
   /* Vector memory-home SSA: homes found, forwarded reads, dead copies. */
   unsigned vssa_homes, vssa_forwards, vssa_copies_dead, vssa_reg_phis;
+  unsigned multi_address_groups, multi_address_uses;
 } AirX64OptStats;
 
 typedef struct AirFunction {

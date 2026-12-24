@@ -8,9 +8,9 @@ typedef struct {
   int literal, equal;
 } AirMaskedBranch;
 
-static inline int air_match_masked_branch(const AirFunction *f, const AirAllocation *a,
+static inline int air_match_masked_branch_data(const AirFunction *f, const AirAllocation *a,
                                            const AirBlock *b, AirMaskedBranch *out) {
-  if (b->exit != AIR_JNZ || f->nasms) return 0;
+  if (b->exit != AIR_JNZ) return 0;
   unsigned cond = b->result, id = cond;
   const AirValue *v = &f->v[cond];
   int equal = 0;
@@ -48,6 +48,13 @@ static inline int air_match_masked_branch(const AirFunction *f, const AirAllocat
   if (literal && w < 64) mask &= (UINT64_C(1) << w) - 1;
   *out = (AirMaskedBranch){id, x, y, w, mask, literal, equal};
   return 1;
+}
+
+/* Shared callers decline all raw records; x64 can separately certify pure
+ * block-entry ELF labels before committing a literal, register-only TEST. */
+static inline int air_match_masked_branch(const AirFunction *f, const AirAllocation *a,
+                                         const AirBlock *b, AirMaskedBranch *out) {
+  return !f->nasms && air_match_masked_branch_data(f, a, b, out);
 }
 
 enum { AIR_MASKED_BRANCH_FUSED = -9 };
