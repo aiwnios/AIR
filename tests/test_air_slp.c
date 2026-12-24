@@ -68,9 +68,12 @@ static void decline(Fixture *x, AirTarget target, unsigned cert) {
 static int simd(const AirMachineCode *c, AirTarget t, AirOp op,
                 unsigned width) {
   if (t == AIR_TARGET_AARCH64) {
-    uint32_t v = (op == AIR_AND  ? 0x4e201c00u
-                  : op == AIR_OR ? 0x4ea01c00u
-                                 : 0x6e201c00u) |
+    unsigned sz = width == 1 ? 0u : width == 2 ? 1u : width == 4 ? 2u : 3u;
+    uint32_t v = (op == AIR_AND   ? 0x4e201c00u
+                  : op == AIR_OR  ? 0x4ea01c00u
+                  : op == AIR_XOR ? 0x6e201c00u
+                  : op == AIR_ADD ? (0x4e208400u | (sz << 22))
+                                  : (0x6e208400u | (sz << 22))) |
                  (29u << 16) | (28u << 5) | 28u;
     for (size_t i = 0; i + 4 <= c->size; i += 4)
       if (c->bytes[i] == (v & 255) && c->bytes[i + 1] == ((v >> 8) & 255) &&
@@ -189,30 +192,8 @@ int main(int argc, char **argv) {
         for (unsigned k = 0; k < 3; k++) {
           int d = -94, a = k == 1 ? d : -69, b = k == 2 ? -64 : -31;
           fixture(&x, w, ops[o], d, a, b, 16 / w);
-          if (o >= 3) {
+          if (o >= 3)
             decline(&x, targets[t], AIR_SLP_PLAIN_FRAME);
-            if (t == 2) {
-              AirMachineCode before = {0}, after = {0};
-              assert(air_compile_copy(targets[t], &x.f, &before));
-              decline(&x, targets[t], cert);
-              assert(air_compile_copy(targets[t], &x.f, &after));
-              assert(after.size == before.size &&
-                     !memcmp(after.bytes, before.bytes, after.size));
-              if (fall) {
-                unsigned h[] = {o,
-                                w,
-                                (unsigned)(FRAME + d),
-                                (unsigned)(FRAME + a),
-                                (unsigned)(FRAME + b),
-                                (unsigned)after.size};
-                assert(fwrite(h, sizeof h, 1, fall) == 1 &&
-                       fwrite(after.bytes, after.size, 1, fall) == 1);
-              }
-              air_machine_code_dispose(&before);
-              air_machine_code_dispose(&after);
-              continue;
-            }
-          }
           AirMachineCode sc = {0}, vc = {0};
           decline(&x, targets[t], 0);
           assert(air_compile_copy(targets[t], &x.f, &sc));
