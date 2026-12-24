@@ -450,11 +450,21 @@ enum {
    * of the per-block register scan. JIT/fast tiers keep the per-block scan. */
   AIR_X64_OPT_GLOBAL_REGALLOC = 131072u,
   /* Bounded, pressure-neutral effective-address reuse across integer memory consumers. */
-  AIR_X64_OPT_MULTI_ADDRESS = 1u << 19
+  AIR_X64_OPT_MULTI_ADDRESS = 1u << 19,
+  /* A producer certifies the ELF entry alignment byte in AirFunction.
+   * Older binaries leave that byte as padding; it must never be inspected
+   * unless this distinct bit is set. Not a user-facing layout switch. */
+  AIR_X64_OPT_ICACHE_ELF_ENTRY = 1u << 25,
+  /* Native ELF-entry-only selective 16B hot header padding experiment. */
+  AIR_X64_OPT_ICACHE_SELECTIVE16 = 1u << 26,
+  /* Separate cold single-entry loop preheader pilot. */
+  AIR_X64_OPT_ICACHE_COLD16 = 1u << 27,
+  /* Native ELF explicit-switch CFG planning; no opaque control flow. */
+  AIR_X64_OPT_ICACHE_SWITCH = 1u << 28
 };
-/* Every AIR_X64_OPT_* bit is a distinct bit at or below the last one. */
+/* Contiguous legacy bits through GLOBAL_REGALLOC, followed by sparse opt-ins. */
 #define AIR_X64_OPT_KNOWN_MASK \
-  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_MULTI_ADDRESS)
+  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_MULTI_ADDRESS | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH)
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
  * Unknown/untagged producers keep the all-block successor approximation.
@@ -534,6 +544,10 @@ typedef struct AirFunction {
   uint8_t loop_vectorize_max_loops; /* Loops per function; 0 keeps the default. */
   uint16_t loop_vectorize_max_total; /* Per-function code-growth budget. */
   uint8_t x64_skip_rax_setup; /* allow elision on proven private calls */
+  /* Power-of-two ELF entry alignment in bytes, 1..64. Only read when
+   * AIR_X64_OPT_ICACHE_ELF_ENTRY is set alongside ICACHE_LAYOUT: unmarked
+   * producer records may contain arbitrary old padding in this byte. */
+  uint8_t x64_icache_entry_align;
   uint32_t x64_opt_flags; /* AIR_X64_OPT_*; zero keeps the standard pipeline. */
   uint8_t native_schedule_full; /* AOT only: full native scheduler without e-graph. */
   uint8_t x64_select; /* AIR_X64_SELECT_*; per producer, not serialized. */

@@ -310,6 +310,10 @@ typedef struct {
   const struct AirSlpCertificate *slp_certificate; /* typed-CIR provenance; NULL = no-op */
   bool air_multi_address;
   bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, air_fn_layout, air_strict_aliasing, air_skip_verify, indirect_mem2reg, opt_stats;
+  bool x64_icache_elf_entry; /* already opted-in native SysV C ELF layout only */
+  bool x64_icache_selective16; /* independent native ELF placement pilot */
+  bool x64_icache_switch; /* native ELF explicit-switch placement */
+  bool x64_icache_cold16; /* allow proved cold single-entry preheaders */
   bool rotate_idioms; /* native x64 constant-count rotate selector */
   bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */
   

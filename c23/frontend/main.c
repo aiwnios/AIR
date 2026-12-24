@@ -360,6 +360,12 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--air-shared-epilogue"))cir_options.air_shared_epilogue=true;
     else if(!strcmp(a,"--air-icache-layout"))cir_options.air_icache_layout=true;
     else if(!strcmp(a,"--no-air-icache-layout"))cir_options.air_icache_layout=false;
+    else if(!strcmp(a,"--air-icache-align16"))cir_options.x64_icache_selective16=true;
+    else if(!strcmp(a,"--no-air-icache-align16"))cir_options.x64_icache_selective16=false;
+    else if(!strcmp(a,"--air-icache-switch"))cir_options.x64_icache_switch=true;
+    else if(!strcmp(a,"--no-air-icache-switch"))cir_options.x64_icache_switch=false;
+    else if(!strcmp(a,"--air-icache-align16-cold-entry"))cir_options.x64_icache_cold16=true;
+    else if(!strcmp(a,"--no-air-icache-align16-cold-entry"))cir_options.x64_icache_cold16=false;
     else if(!strcmp(a,"--air-fn-layout"))cir_options.air_fn_layout=true;
     else if(!strcmp(a,"--no-air-fn-layout"))cir_options.air_fn_layout=false;
     else if(!strcmp(a,"--air-strict-aliasing"))air_strict_aliasing=1;
@@ -1007,6 +1013,8 @@ int main(int argc,char **argv) {
   if(o.target==FE_TARGET_X86_64 && active_abi.preset==AIR_ABI_SYSV &&
      !o.x64_default_ms_abi && !o.assembler_i386 && !o.holyc && !o.jit &&
      !emit_air_bc && !emit_llvm_ir && !emit_wasm && !kernel) {
+    cir_options.x64_icache_elf_entry=cir_options.air_icache_layout &&
+      !debug && !cir_options.async_unwind;
     unsigned defaults=opt_tier==3 ? (AIR_X64_SELECT_FRAME_XOR |
       AIR_X64_SELECT_NARROW_EQ_MEM | AIR_X64_SELECT_LABEL_DISPATCH) : 0;
     unsigned built=(AIR_EXPERIMENTAL_X64_FRAME_XOR ? AIR_X64_SELECT_FRAME_XOR : 0) |

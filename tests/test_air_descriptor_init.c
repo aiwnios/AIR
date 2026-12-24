@@ -231,6 +231,25 @@ static void test_function_domains(void) {
   CASE("function is_aot=2", x.f.is_aot = 2);
   CASE("function enable_unroll=2", x.f.enable_unroll = 2);
   CASE("function skip_verify=2", x.f.skip_verify = 2);
+  const unsigned proven = AIR_X64_OPT_ICACHE_LAYOUT | AIR_X64_OPT_ICACHE_ELF_ENTRY;
+  CASE("empty x64 entry contract", x.f.x64_opt_flags = proven);
+  CASE("unaligned x64 entry contract",
+       do { x.f.x64_opt_flags = proven; x.f.x64_icache_entry_align = 3; } while (0));
+  CASE("out-of-range x64 entry contract",
+       do { x.f.x64_opt_flags = proven; x.f.x64_icache_entry_align = 128; } while (0));
+  CASE("x64 entry contract without layout",
+       do { x.f.x64_opt_flags = AIR_X64_OPT_ICACHE_ELF_ENTRY;
+            x.f.x64_icache_entry_align = 16; } while (0));
+  CASE("selective16 without ELF entry",
+       x.f.x64_opt_flags = AIR_X64_OPT_ICACHE_LAYOUT | AIR_X64_OPT_ICACHE_SELECTIVE16);
+  CASE("selective16 with 32B entry",
+       do { x.f.x64_opt_flags = proven | AIR_X64_OPT_ICACHE_SELECTIVE16;
+            x.f.x64_icache_entry_align = 32; } while (0));
+  CASE("switch layout without ELF entry",
+       x.f.x64_opt_flags = AIR_X64_OPT_ICACHE_LAYOUT | AIR_X64_OPT_ICACHE_SWITCH);
+  CASE("cold16 without selective16",
+       do { x.f.x64_opt_flags = proven | AIR_X64_OPT_ICACHE_COLD16;
+            x.f.x64_icache_entry_align = 16; } while (0));
   CASE("function x64_select bit 128", x.f.x64_select = 128);
   CASE("function target_features unknown bit",
        x.f.target_features = (uint16_t)(AIR_FEATURE_KNOWN_MASK + 1u));

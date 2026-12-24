@@ -940,6 +940,8 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/test_x64_label_calls.py" --cc "$<TARGET_FILE:aircc>")
     if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
        AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+      add_test(NAME air_c23_x64_icache_entry COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/x64_icache_entry.py" "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_x64_label_dispatch COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/test_x64_label_dispatch.py" --cc "$<TARGET_FILE:aircc>"
         --enabled $<BOOL:${AIR_EXPERIMENTAL_X64_LABEL_DISPATCH}>)
