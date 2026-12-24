@@ -83,13 +83,20 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
       return air_compile_fail(error,"explicit IEEE FMA requires AArch64, RV64GC or x64 SysV FMA3 AOT target",
                               (unsigned)f->v[i].line);
   for(unsigned i=0;i<f->nv;++i)
-    if(f->v[i].op==AIR_V128_FMA_ACCUM_MEM &&
-       !(target==AIR_TARGET_X64_SYSV && relocs &&
-         (f->target_features & AIR_FEATURE_X64_FMA3_AOT) && !f->x64_no_sse) &&
-       !((target==AIR_TARGET_WASM64 || target==AIR_TARGET_WASM32) &&
-         (f->target_features & AIR_FEATURE_RELAXED_SIMD)))
-      return air_compile_fail(error,"packed FMA accumulation requires x64 SysV FMA3 AOT or Wasm relaxed_simd target",
-                              (unsigned)f->v[i].line);
+    if(f->v[i].op==AIR_V128_FMA_ACCUM_MEM) {
+      int strict=(f->v[i].imm & 1u)!=0;
+      int wide=(f->v[i].imm & 32u)!=0;
+      int x64_ok=(target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64) &&
+                 !f->x64_no_sse &&
+                 (!wide || (f->target_features & AIR_CPU_AVX2)) &&
+                 (strict || (f->target_features & (AIR_FEATURE_X64_FMA3_AOT | AIR_FEATURE_FMA3)));
+      int arm_ok=(target==AIR_TARGET_AARCH64) && !wide;
+      int wasm_ok=(target==AIR_TARGET_WASM64 || target==AIR_TARGET_WASM32) &&
+                  (f->target_features & AIR_FEATURE_RELAXED_SIMD) && !f->v[i].imm;
+      if(!x64_ok && !arm_ok && !wasm_ok)
+        return air_compile_fail(error,"packed FMA/mul-add accumulation unsupported on target",
+                                (unsigned)f->v[i].line);
+    }
   for(unsigned i=0;i<f->nv;++i)
     if(f->v[i].op==AIR_V128_LANE_MEM &&
        (((unsigned)f->v[i].aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_ADD64 || ((unsigned)f->v[i].aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_MUL32) &&
