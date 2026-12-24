@@ -942,6 +942,8 @@ if(AIR_BUILD_TESTS)
       "AIRC23_INCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/c23/frontend/include"
       "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_pp.py"
       --cc "$<TARGET_FILE:airc23-fe>")
+    add_test(NAME air_c23_macro_hash_index COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/hash_index.py" --cc "$<TARGET_FILE:airc23-fe>")
     add_executable(air_c23_pp_probe tests/c23/frontend/pp_probe.c
       c23/frontend/common.c c23/frontend/lex.c c23/frontend/pp.c)
     target_include_directories(air_c23_pp_probe PRIVATE c23/frontend)

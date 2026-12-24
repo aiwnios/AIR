@@ -54,6 +54,7 @@ typedef struct {
 struct Macro {
   const char *name;
   bool fn, var;
+  uint32_t name_hash; /* immutable spelling hash; normally occupies padding */
   Strs args, arg_spellings;
   Tokens body;
   int *ops; /* Parallel to body, with nonnegative parameter ordinals. */
@@ -79,7 +80,7 @@ typedef struct X64OptionEntry {
   struct X64OptionEntry *next;
 } X64OptionEntry;
 #define NBUCKET 8191
-enum { MACRO_FILTER_BITS = 16384 };
+enum { MACRO_FILTER_BITS = 16384, MACRO_INDEX_BITS = 32768 };
 typedef struct {
   TokenPool *pool;
   TokenBlock *free_blocks;
@@ -91,6 +92,7 @@ typedef struct {
   uint64_t macro_filter[MACRO_FILTER_BITS / 64];
   Guard *guards[NBUCKET];
   FeOptions *opt;
+  uint64_t *hash_index; /* optional larger blocked filter; NULL keeps old policy */
   Strs once, poisoned;
   SavedMacro *saved;
   PackEntry *packs;
@@ -127,26 +129,50 @@ static unsigned hashname(const char *s) {
 }
 static Macro **findslot_hash(PP *p, const char *s, uint32_t hash) {
   Macro **r = &p->table[hash % NBUCKET];
-  while (*r && strcmp((*r)->name, s))
-    r = &(*r)->next;
+  if (p->hash_index) {
+    while (*r && ((*r)->name_hash != hash || strcmp((*r)->name, s)))
+      r = &(*r)->next;
+  } else {
+    while (*r && strcmp((*r)->name, s))
+      r = &(*r)->next;
+  }
   return r;
 }
 static Macro **findslot(PP *p, const char *s) {
   return findslot_hash(p, s, fe_name_hash(s));
 }
+/* Use a second bit in the same 64-bit word: a blocked Bloom filter, not
+ * another dependent table load. Keep the existing bucket selection and full
+ * FNV spelling hash so the chain order and exact name equality do not change.
+ * Both bits are monotonic, including undef, redefine and push/pop restore. */
+static uint64_t macro_mask(uint32_t hash) {
+  return (UINT64_C(1) << (hash & 63)) | (UINT64_C(1) << (hash >> 26));
+}
 static Macro *lookup(PP *p, const char *s) {
   uint32_t hash = fe_name_hash(s);
-  unsigned bit = hash & (MACRO_FILTER_BITS - 1);
-  if (!(p->macro_filter[bit / 64] & (UINT64_C(1) << (bit % 64))))
-    return NULL;
+  if (p->hash_index) {
+    unsigned word = (hash & (MACRO_INDEX_BITS - 1)) / 64;
+    uint64_t mask = macro_mask(hash);
+    if ((p->hash_index[word] & mask) != mask)
+      return NULL;
+  } else {
+    unsigned bit = hash & (MACRO_FILTER_BITS - 1);
+    if (!(p->macro_filter[bit / 64] & (UINT64_C(1) << (bit % 64))))
+      return NULL;
+  }
   return *findslot_hash(p, s, hash);
 }
 static void install(PP *p, Macro *m) {
   uint32_t hash = fe_name_hash(m->name);
-  unsigned bit = hash & (MACRO_FILTER_BITS - 1);
   /* Never clear bits on #undef: a different name can share this bit.
      Redefinition and push_macro/pop_macro all use this installation path. */
-  p->macro_filter[bit / 64] |= UINT64_C(1) << (bit % 64);
+  if (p->hash_index) {
+    p->hash_index[(hash & (MACRO_INDEX_BITS - 1)) / 64] |= macro_mask(hash);
+    m->name_hash = hash;
+  } else {
+    unsigned bit = hash & (MACRO_FILTER_BITS - 1);
+    p->macro_filter[bit / 64] |= UINT64_C(1) << (bit % 64);
+  }
   Macro **r = findslot_hash(p, m->name, hash);
   if (*r)
     m->next = (*r)->next;
@@ -2885,6 +2911,9 @@ void fe_dump_macros(FILE *out) {
 Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   PP *p = fe_alloc(sizeof *p);
   p->opt = options;
+  const char *hash_index = getenv("AIWN_FE_HASH_INDEX");
+  if (!hash_index || !strcmp(hash_index, "1"))
+    p->hash_index = fe_alloc(MACRO_INDEX_BITS / 8);
   p->base = path;
   options->diagnostic_main_file=path;
   Tokens out = {0};
@@ -3445,6 +3474,8 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     free(p->hidden_blocks);
     p->hidden_blocks = previous;
   }
+  free(p->hash_index);
+  p->hash_index = NULL;
   dump_state = options->dump_macros ? p : NULL;
   SrcLoc eof = out.len ? out.data[out.len - 1].loc : (SrcLoc){path, 1, 1};
   fe_push(&out, (Tok){.kind=T_EOF,.text="",.loc=eof});
