@@ -85,7 +85,7 @@ typedef struct {
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg, global_regalloc;
     bool air_cmov, air_local_slots, air_shared_epilogue, air_strict_aliasing, opt_stats;
     int air_cfg_cleanup;
-    int indirect_mem2reg, indirect_ssa;
+    int indirect_mem2reg, indirect_ssa, label_sched;
     int air_multi_address;
     int air_remat, air_cfg_thread, air_icache_layout, air_fn_layout;
 } Options;
@@ -464,6 +464,8 @@ static void parse(Options *o, const Args *a) {
             o->indirect_mem2reg=eq(s,"--air-indirect-mem2reg")?1:-1;
         else if(eq(s,"--air-indirect-ssa")||eq(s,"--no-air-indirect-ssa"))
             o->indirect_ssa=eq(s,"--air-indirect-ssa")?1:-1;
+        else if(eq(s,"--air-label-sched")||eq(s,"--no-air-label-sched"))
+            o->label_sched=eq(s,"--air-label-sched")?1:-1;
         else if (eq(s,"--air-opt-stats")) o->opt_stats=true;
         else if (eq(s,"--air-c-mem2reg") || eq(s,"--no-air-c-mem2reg"))
             o->scalar_mem2reg=eq(s,"--air-c-mem2reg");
@@ -789,6 +791,7 @@ static void parse(Options *o, const Args *a) {
         push(&o->frontend,o->indirect_mem2reg>0?"--air-indirect-mem2reg":"--no-air-indirect-mem2reg");
     if(o->indirect_ssa)
         push(&o->frontend,o->indirect_ssa>0?"--air-indirect-ssa":"--no-air-indirect-ssa");
+    if(o->label_sched)push(&o->frontend,o->label_sched>0?"--air-label-sched":"--no-air-label-sched");
     if(o->opt_stats) push(&o->frontend,"--air-opt-stats");
     if(o->global_regalloc)
         push(&o->frontend,o->global_regalloc>0?"--air-global-regalloc":"--no-air-global-regalloc");
@@ -1608,6 +1611,8 @@ static void help(void) {
          "  --air-shared-epilogue                  Share one x64 return epilogue\n"
          "  --air-strict-aliasing                  Use restrict-root alias facts and redundant load elimination (off by default)\n"
          "  --air-indirect-mem2reg / --no-air-...   CIR mem2reg across computed gotos (-O2 default)\n"
+         "  --[no-]air-indirect-ssa                Finite computed-goto SSA target analysis (-O2+, opt-in)\n"
+         "  --[no-]air-label-sched                 Schedule verified block-entry ELF labels (-O2+, opt-in)\n"
          "  --air-opt-stats                         Print per-function x64 spill statistics\n"
          "  --[no-]air-global-regalloc            Whole-function x64 register allocation (default at -O3)\n\n"
          "Linux x86-64 SysV. Links use GNU binutils and the system GCC link driver.");

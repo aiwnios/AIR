@@ -4,6 +4,7 @@
  * paths, so they require neither critical-edge splitting nor global regalloc. */
 #pragma once
 #include "block_cfg.h"
+#include "closed_elf_labels.h"
 #include <limits.h>
 
 enum { AIR_SSA_LIMIT = 512, AIR_SSA_SLOTS = 24, AIR_SSA_SLOT_BUDGET = AIR_SSA_LIMIT, AIR_SSA_BUDGET = 2048 };
@@ -49,10 +50,10 @@ static int air_ssa_indirect_targets(const AirFunction *f, unsigned **out,
   int certified=f->nasms!=0;
   if(certified&&(!f->is_aot||!f->asms||f->nasms>f->nb))return 0;
   unsigned *dest=calloc(f->nb,sizeof *dest);
-  uint8_t *seen=certified?calloc(f->nasms,1):NULL;
   uint8_t *known=certified?NULL:calloc(f->nv?f->nv:1,1);
-  if(!dest||(certified?!seen:!known))goto fail;
-  unsigned labels=0,n=0;
+  if(!dest||(!certified&&!known))goto fail;
+  if(certified&&!air_closed_elf_labels_after_valid(f,dest))goto fail;
+  unsigned n=0;
   for(unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
     for(unsigned i=b->start;i<b->end;i++) {
@@ -62,13 +63,7 @@ static int air_ssa_indirect_targets(const AirFunction *f, unsigned **out,
         dest[(unsigned)v->aux]=1;
         if(known&&v->type==AIR_U64)known[i]=1;
       } else if(v->op==AIR_RAW_ASM) {
-        if(!certified||i!=b->start||(unsigned)v->aux>=f->nasms||seen[v->aux])goto fail;
-        const AirRawAsm *m=&f->asms[v->aux];
-        if((v->imm!=AIR_X64_CLOSED_LABEL_MARK&&v->imm!=AIR_X64_CLOSED_GRAPH_LABEL_MARK)||
-           !air_x64_elf_label(m)||m->reloc_start!=(unsigned)v->aux||m->contract||
-           m->memory||m->flags_read||m->flags_written||m->gpr_inputs||m->gpr_outputs||
-           m->gpr_clobbers||m->fpr_clobbers||m->gpr_pinned||m->fpr_pinned)goto fail;
-        seen[v->aux]=1;labels++;dest[k]=1;
+        if(!certified)goto fail; /* already verified by closed label helper */
       } else if(known&&v->type==AIR_U64) {
         if(v->op==AIR_COPY&&v->a>=b->start&&v->a<i&&known[v->a])known[i]=1;
         else if(v->op==AIR_SELECT&&v->b>=b->start&&v->b<i&&
@@ -78,12 +73,11 @@ static int air_ssa_indirect_targets(const AirFunction *f, unsigned **out,
     if(b->exit==AIR_JMPI&&known&&
        (b->result<b->start||b->result>=b->end||!known[b->result]))goto fail;
   }
-  if(certified&&labels!=f->nasms)goto fail;
   for(unsigned k=0;k<f->nb;k++)if(dest[k])dest[n++]=k;
   if(!n)goto fail;
-  free(seen);free(known);*out=dest;*nt=n;return 1;
+  free(known);*out=dest;*nt=n;return 1;
 fail:
-  free(dest);free(seen);free(known);return 0;
+  free(dest);free(known);return 0;
 }
 
 static int air_ssa_edges_targets(const AirFunction *f, AirSsaEdges *g,

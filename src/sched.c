@@ -34,6 +34,7 @@
 #include "rules/integer_rhs.h"
 #include "air/block_sched.h"
 #include "air/block_aa.h"
+#include "air/closed_elf_labels.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -4013,7 +4014,14 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   if (stats) memset(stats, 0, sizeof *stats);
   if (!f || !tgt || mode == AIR_SCHED_MODE_OFF) return 1;
   if (!air_sched_target_valid(tgt)) return 0;
-  if (!air_can_schedule(f)) return 1;
+  int label_sched=0;
+  if (!air_can_schedule(f)) {
+    if(!(f->x64_opt_flags&AIR_X64_OPT_LABEL_SCHED)||f->npins||f->has_setjmp||
+       f->x64_gnu_setjmp||f->x64_debug||f->x64_cfi||f->bc_fail_fn||
+       f->ncir_hazard_certs||tgt->nhazard_certs||!air_valid(f)||
+       !air_closed_elf_labels_after_valid(f,NULL)) return 1;
+    label_sched=1;
+  }
   if (!f->nb || !f->nv) return 1;
 
   /* An extension only observes the low `aux` bytes, so a preceding copy is
@@ -4050,7 +4058,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
    * yields an empty set (all roots unknown) when there is no restrict info. */
   AirAaFacts aa_facts = {0};
   const AirAaFacts *aa = NULL;
-  int strict_alias = (f->x64_opt_flags & AIR_X64_OPT_STRICT_ALIAS) != 0;
+  int strict_alias = !label_sched && (f->x64_opt_flags & AIR_X64_OPT_STRICT_ALIAS) != 0;
   if (strict_alias && air_aa_facts_build(f, &aa_facts)) aa = &aa_facts;
   if (strict_alias) {
     unsigned forwarded = 0;
@@ -4312,8 +4320,8 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
 
     if (ok && changed) {
       if (stats) stats->blocks_reordered++;
-      /* AirSwitch/AirSwitchCase and AirRawAsm carry no AirValue indices
-       * (and air_can_schedule bypasses f->nasms != 0). */
+      /* AirSwitch/AirSwitchCase and AirRawAsm carry no AirValue indices.
+       * Certified ELF labels remain block-leading memory barriers. */
       memcpy(f->v + b->start, tmp_v, len * sizeof *tmp_v);
       sched_remap_operands(f, b->start, b->end, b->start, b->end, 0, old_to_new);
       if (air_exit_has_value(b->exit))
@@ -4334,6 +4342,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   if (tmp_v != tmp_v_buf) free(tmp_v);
   if (last_use != last_use_buf) free(last_use);
   air_aa_facts_dispose(&aa_facts);
+  if(ok&&label_sched)ok=air_valid(f)&&air_closed_elf_labels_after_valid(f,NULL);
   return ok;
 }
 

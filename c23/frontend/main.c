@@ -135,7 +135,7 @@ int main(int argc,char **argv) {
   bool graph_labels=false;
   int graph_regalloc=-1; /* Tier default; explicit on/off overrides the final -O. */
   int air_cfg_cleanup=-1; /* Tier default; explicit on/off overrides the final -O. */
-  int indirect_mem2reg=0, indirect_ssa=0;
+  int indirect_mem2reg=0, indirect_ssa=0, label_sched=0;
   bool schedule_set=false;
   bool kernel_stack8=false,no_red_zone=false,prune_orphan_statics=false;
   CirOptions cir_options={.warn_frame_gt=UINT32_MAX}; /* UINT32_MAX: disabled */
@@ -380,6 +380,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-indirect-mem2reg"))indirect_mem2reg=-1;
     else if(!strcmp(a,"--air-indirect-ssa"))indirect_ssa=1;
     else if(!strcmp(a,"--no-air-indirect-ssa"))indirect_ssa=-1;
+    else if(!strcmp(a,"--air-label-sched"))label_sched=1;
+    else if(!strcmp(a,"--no-air-label-sched"))label_sched=-1;
     else if(!strcmp(a,"--air-opt-stats"))cir_options.opt_stats=true;
     else if(!strcmp(a,"-O")||!strcmp(a,"-O1")){opt_tier=1;heavy=false;}
     else if(!strcmp(a,"-O2")){opt_tier=2;heavy=false;}
@@ -655,6 +657,7 @@ int main(int argc,char **argv) {
      -O2; the explicit flag still wins in both directions. */
   cir_options.indirect_mem2reg=indirect_mem2reg>0||(indirect_mem2reg==0&&opt_tier>=2);
   cir_options.indirect_ssa=opt_tier>=2&&indirect_ssa>0;
+  cir_options.label_sched=opt_tier>=2&&label_sched>0;
   cir_options.scalar_mem2reg &= opt_tier>=2;
   /* Cheap Tier-1+ transforms: bounded known-trip unroll and guarded SLP.
      An explicit -f(no-)unroll-loops / -f(no-)slp-vectorize wins; otherwise

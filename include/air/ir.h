@@ -460,11 +460,13 @@ enum {
   /* Separate cold single-entry loop preheader pilot. */
   AIR_X64_OPT_ICACHE_COLD16 = 1u << 27,
   /* Native ELF explicit-switch CFG planning; no opaque control flow. */
-  AIR_X64_OPT_ICACHE_SWITCH = 1u << 28
+  AIR_X64_OPT_ICACHE_SWITCH = 1u << 28,
+  /* Schedule only certified native C block-entry ELF label functions. */
+  AIR_X64_OPT_LABEL_SCHED = 1u << 29
 };
 /* Contiguous legacy bits through GLOBAL_REGALLOC, followed by sparse opt-ins. */
 #define AIR_X64_OPT_KNOWN_MASK \
-  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_MULTI_ADDRESS | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH)
+  ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC | ((uint32_t)AIR_X64_OPT_GLOBAL_REGALLOC - 1u) | AIR_X64_OPT_MULTI_ADDRESS | AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED)
 /* Producer attestation in the unused immediate of a compiler-owned RAW_ASM
  * ELF label. Every indirect C jump targets one such label or an AIR_LADDR.
  * Unknown/untagged producers keep the all-block successor approximation.

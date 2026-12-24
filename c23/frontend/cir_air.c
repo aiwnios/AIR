@@ -3007,18 +3007,24 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
       if((s.verbose_asm&&s.f.x64_opt_flags)||options->opt_stats)s.f.x64_opt_stats=&shared_stats;
     }
+    int label_sched=0;
+    if(s.target==CIR_TARGET_X86_64&&options&&options->label_sched&&s.f.is_aot&&
+       s.f.nasms&&!s.src->ms_abi&&c23_passes_safe(s.src,options,true,true)){
+      for(unsigned k=0;k<s.f.nb;k++)if(s.f.block[k].exit==AIR_JMPI){label_sched=1;break;}
+      if(label_sched)s.f.x64_opt_flags|=AIR_X64_OPT_LABEL_SCHED;
+    }
     /* S_LABEL lowers each address-taken GNU C label to a verifier-checked
      * block-leading CIR_LABEL_MARK. An otherwise well-defined goto *p can
      * only enter a label in this function; the backend also includes LADDR.
      * Raw assembly is not covered by this promise and is rejected there. */
     if(s.target==CIR_TARGET_X86_64&&options&&!s.src->ms_abi&&
-       (options->var_home_reuse||options->graph_labels||indirect_ssa)){
+       (options->var_home_reuse||options->graph_labels||indirect_ssa||label_sched)){
       if(options->var_home_reuse)s.f.x64_opt_flags|=AIR_X64_OPT_VAR_HOME_REUSE;
       /* Keep the native label-shaped graph experiment independent of named
        * homes. Reuse this zero-byte marker's otherwise unused immediate;
        * no AirFunction layout, flag budget or wire version changes. */
       uint64_t mark=options->graph_labels?
-        ((options->var_home_reuse||indirect_ssa)?AIR_X64_CLOSED_GRAPH_LABEL_MARK:AIR_X64_GRAPH_LABEL_MARK):
+        ((options->var_home_reuse||indirect_ssa||label_sched)?AIR_X64_CLOSED_GRAPH_LABEL_MARK:AIR_X64_GRAPH_LABEL_MARK):
         AIR_X64_CLOSED_LABEL_MARK;
       for(unsigned vi=0;vi<s.f.nv;vi++){
         AirValue *v=&s.f.v[vi];

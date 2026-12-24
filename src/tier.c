@@ -249,7 +249,7 @@ int air_function_clone(const AirFunction *src, AirFunction *dst) {
    * the initial compilation frame across deferred Tier 1 / Tier 2 compiles. */
   dst->x64_opt_stats = NULL;
   /* A deferred compilation has a new code address, not the C ELF entry. */
-  dst->x64_opt_flags &= ~(uint32_t)(AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH);
+  dst->x64_opt_flags &= ~(uint32_t)(AIR_X64_OPT_ICACHE_ELF_ENTRY | AIR_X64_OPT_ICACHE_SELECTIVE16 | AIR_X64_OPT_ICACHE_COLD16 | AIR_X64_OPT_ICACHE_SWITCH | AIR_X64_OPT_LABEL_SCHED);
   dst->x64_icache_entry_align = 0;
   dst->x64_cfi = NULL;
   dst->x64_cfi_context = NULL;

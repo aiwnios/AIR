@@ -315,6 +315,49 @@ static void test_can_schedule_bypass(void) {
   assert(memcmp(v, snapshot, sizeof v) == 0);
 }
 
+/* Closed label markers are block-entry anchors, not arbitrary asm.
+ * The remainder of each block is independently safe to schedule. */
+static void test_closed_label_schedule(void) {
+  for (unsigned variant=0; variant<7; ++variant) {
+    AirRawAsm asms[1]={{.x64_fragment=AIR_X64_FRAGMENT_ELF_LABEL,.nrelocs=1}};
+    AirValue v[]={
+      {.op=AIR_ARG,.type=AIR_U64},
+      {.op=AIR_RAW_ASM,.type=AIR_U64,.imm=AIR_X64_CLOSED_LABEL_MARK},
+      {.op=AIR_ARG,.type=AIR_U64},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=0},
+      {.op=AIR_SUB,.type=AIR_U64,.a=2,.b=3},
+      {.op=AIR_SUB,.type=AIR_U64,.a=4,.b=3},
+      {.op=AIR_IMM,.type=AIR_U64,.imm=9},
+      {.op=AIR_ADD,.type=AIR_U64,.a=5,.b=6},
+    };
+    AirBlock b[]={{.end=1,.exit=AIR_JMPI,.result=0},
+                  {.start=1,.end=8,.exit=AIR_RET,.result=7}};
+    AirFunction f={.v=v,.nv=8,.block=b,.nb=2,.argc=1,.asms=asms,.nasms=1,
+      .is_aot=1,.x64_opt_flags=AIR_X64_OPT_LABEL_SCHED};
+    if(variant==1)f.x64_opt_flags=0;
+    if(variant==2)v[1].imm=AIR_X64_GRAPH_LABEL_MARK;
+    if(variant==3)f.is_aot=0;
+    if(variant==4)f.has_setjmp=1;
+    if(variant==5){v[1]=(AirValue){.op=AIR_NOP};v[3]=(AirValue){
+      .op=AIR_RAW_ASM,.type=AIR_U64,.imm=AIR_X64_CLOSED_LABEL_MARK};
+      v[4].b=2;v[5].b=4;}
+    if(variant==6)v[1].imm=AIR_X64_CLOSED_GRAPH_LABEL_MARK;
+    AirValue old[8];memcpy(old,v,sizeof v);
+    AirSchedStats st={0};
+    assert(air_valid(&f));
+    assert(!air_can_schedule(&f));
+    assert(air_schedule(&f,NULL,AIR_TARGET_X64_SYSV,AIR_SCHED_MODE_EGRAPH,&st));
+    assert(air_valid(&f));
+    if(variant==0||variant==6){
+      assert(st.blocks_scheduled==1&&st.egraph_rewrites>0);
+      assert(v[b[1].start].op==AIR_RAW_ASM&&v[b[1].start].imm==old[1].imm);
+    }else{
+      assert(!st.blocks_scheduled&&!st.egraph_rewrites);
+      assert(!memcmp(v,old,sizeof v));
+    }
+  }
+}
+
 /* Heap-backed certificate storage for tests (variable-sized in production). */
 typedef struct {
   AirCirHazardCertificate cert;
@@ -2052,6 +2095,7 @@ int main(void) {
   test_affine_offset_wraparound();
   test_pgo_gating();
   test_can_schedule_bypass();
+  test_closed_label_schedule();
   test_egraph_saturation_and_apter64();
   test_apter64_vs_csr_boundary_differential();
   test_egraph_congruence_closure();
