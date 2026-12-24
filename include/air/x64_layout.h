@@ -1505,7 +1505,8 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   int cs_ssa[16], n_cs_ssa = 0;
   unsigned cs_until[16] = {0};
   uint16_t cs_ssa_used = 0;
-  if (!f->nasms) {
+  if (!f->nasms &&
+      (f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_CALL_AFFINITY))) {
     for (int ci = 0; ci < n_cs; ci++) {
       int r = avail_cs[ci];
       if (a->saved_gprs & (1u << (unsigned)r)) continue;

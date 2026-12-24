@@ -1552,6 +1552,7 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
        * short pure ALU arms and selecting via cmov/csel/select eliminates
        * branch mispredictions across every AIR target with zero IR growth. */
       if (f->npins || air_pgo_branch_biased(f, k) ||
+          !(f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD) ||
           (stype != AIR_I64 && stype != AIR_U64))
         continue;
       int pure = 1;
@@ -1598,7 +1599,8 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
    * if/else inside loops where the arms sit after the loop header/latch).
    * Rebuilds f->v contiguously in O(N) so b[k].start == b[k-1].end stays
    * strictly valid, then unreachable-block cleanup drops the emptied arms. */
-  if (f->npins || f->ncalls || f->vcap < f->nv) return;
+  if (f->npins || f->ncalls || !f->nv ||
+      !(f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD)) return;
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *head = &f->block[k];
     if (head->exit != AIR_JNZ || k + 1 >= f->nb ||
@@ -1644,8 +1646,9 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
       if (!air_diamond_pure_op(f->v[j].op)) pure = 0;
     if (!pure) continue;
 
-    /* Total value count stays identical: (n1-1)+(n2-1)+2 == n1+n2. */
-    AirValue *out_v = (AirValue *)malloc((size_t)f->vcap * sizeof *out_v);
+    /* Total value count stays identical: (n1-1)+(n2-1)+2 == n1+n2.
+     * Copy back into caller's f->v buffer (which may be stack-allocated). */
+    AirValue *out_v = (AirValue *)malloc((size_t)f->nv * sizeof *out_v);
     if (!out_v) break;
     uint64_t slot = vset_no->imm;
     unsigned val_no_orig = vset_no->a, val_yes_orig = vset_yes->a;
@@ -1710,8 +1713,8 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
         blk->end = cur;
       }
     }
-    free(f->v);
-    f->v = out_v;
+    memcpy(f->v, out_v, (size_t)cur * sizeof *out_v);
+    free(out_v);
     f->nv = cur;
     if (fall_tramp) {
       f->block[fall_k].exit = AIR_TRAP;
@@ -1735,7 +1738,8 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
  * exposes cross-block values to intra-block CSE and scheduling. */
 static void air_merge_single_pred_blocks(AirFunction *f, AirAllocation *a,
                                          unsigned *pred) {
-  if (!f || f->nb < 2 || f->nasms || f->vcap < f->nv ||
+  if (!f || f->nb < 2 || f->nasms || !f->nv ||
+      !(f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD) ||
       f->block_counts || f->branch_prob || f->cir_hazard_certs ||
       f->x64_gnu_setjmp || f->has_setjmp || f->x64_debug || f->x64_cfi)
     return;
@@ -1773,7 +1777,7 @@ static void air_merge_single_pred_blocks(AirFunction *f, AirAllocation *a,
     }
     if (src_k == UINT32_MAX) break;
 
-    AirValue *out_v = (AirValue *)malloc((size_t)f->vcap * sizeof *out_v);
+    AirValue *out_v = (AirValue *)malloc((size_t)f->nv * sizeof *out_v);
     if (!out_v) break;
 
     AirBlock *bt = &f->block[dst_k];
@@ -1852,8 +1856,8 @@ static void air_merge_single_pred_blocks(AirFunction *f, AirAllocation *a,
         blk->end = cur;
       }
     }
-    free(f->v);
-    f->v = out_v;
+    memcpy(f->v, out_v, (size_t)cur * sizeof *out_v);
+    free(out_v);
     f->nv = cur;
     for (unsigned b = 0; b < f->nb; b++)
       air_liveness_block(f, a, &f->block[b]);
