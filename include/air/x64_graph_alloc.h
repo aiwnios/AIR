@@ -320,9 +320,10 @@ static int x64g_skip_value(const AirFunction *f, const AirAllocation *a, unsigne
  * x64_plan_scalar_arg_homes snapshots incoming registers when it sees JMPI.
  * Recheck the *scheduled* IR here even when a trusted caller skipped input
  * verification. All other machine fragments retain the per-block allocator. */
-static int x64g_label_shape(const AirFunction *f, const X64Layout *L,
-                            int require_graph_mark) {
-  if (!f->nasms || !f->asms || L->opaque_asm || !air_valid(f)) return 0;
+/* Called only for this exact post-schedule function after air_valid(f). */
+static int x64g_label_records_after_valid(const AirFunction *f, const X64Layout *L,
+                                          int require_graph_mark) {
+  if (!f->nasms || !f->asms || L->opaque_asm) return 0;
   for (unsigned j = 0; j < f->nasms; j++) {
     const AirRawAsm *m = &f->asms[j];
     if (!air_x64_elf_label(m) || m->reloc_start != j || m->contract ||
@@ -342,6 +343,12 @@ static int x64g_label_shape(const AirFunction *f, const X64Layout *L,
     }
   }
   return labels == f->nasms;
+}
+
+static int x64g_label_shape(const AirFunction *f, const X64Layout *L,
+                            int require_graph_mark) {
+  return f->nasms && f->asms && !L->opaque_asm && air_valid(f) &&
+         x64g_label_records_after_valid(f,L,require_graph_mark);
 }
 
 /* Eligibility is a policy choice independent of the structural proof used

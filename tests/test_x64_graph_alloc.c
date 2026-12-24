@@ -329,6 +329,17 @@ static void graph_var_home_targets(void) {
   int home[]={3,-1}; unsigned last[]={5,3,3,0,5,7,8};
   AirAllocation a={.var_reg=home,.last=last,.saved_gprs=1u<<3};
   X64Layout l={0};
+  /* Same scheduled function, different allocation calls: only a complete
+   * structural proof may be handed to the mask selector of that same call. */
+  int certificate=0;
+  x64vh_reuse_checked(&f,&a,&l,&certificate); assert(certificate && home[1]==3);
+  home[1]=-1; certificate=0; marker.gpr_clobbers=1;
+  x64vh_reuse_checked(&f,&a,&l,&certificate); assert(!certificate && home[1]==-1);
+  marker.gpr_clobbers=0;
+  AirValue saved=v[4]; v[4]=v[5]; v[5]=saved; b[1].result=4; certificate=0;
+  assert(air_valid(&f)); /* valid descriptor, but non-entry marker */
+  x64vh_reuse_checked(&f,&a,&l,&certificate); assert(!certificate && home[1]==-1);
+  v[5]=v[4]; v[4]=saved; b[1].result=5;
   x64vh_reuse(&f,&a,&l); assert(home[1]==3);
   home[1]=-1;
   v[4].imm=AIR_X64_CLOSED_GRAPH_LABEL_MARK;

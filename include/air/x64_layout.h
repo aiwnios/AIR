@@ -969,11 +969,27 @@ static int x64_mul_feeds_zext32(const AirFunction *f, const AirAllocation *a,
 
 enum { X64_MASK_BYTE_FRAME = -10 };
 
-static void x64_plan_masked_branches(const AirFunction *f, AirAllocation *a) {
+static int x64g_label_shape(const AirFunction *, const X64Layout *, int);
+
+static void x64_plan_masked_branches(const AirFunction *f, AirAllocation *a,
+                                     const X64Layout *L, int classic, int certified_labels) {
+  if (f->nasms && (!(f->x64_select & AIR_X64_SELECT_LABEL_MASK) || AIR_X64_WIN64 ||
+      classic || L->opaque_asm || L->abi.explicit_profile || f->npins || f->has_setjmp ||
+      f->x64_gnu_setjmp || f->x64_debug || f->x64_cfi || f->bc_fail_fn)) return;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     AirMaskedBranch p;
-    if (!air_match_masked_branch(f, a, b, &p)) continue;
+    if (!air_match_masked_branch_data(f, a, b, &p)) continue;
+    if (f->nasms) {
+      /* Sink only a literal AND into one register TEST. No reordering or
+       * elision of the operand load, no change to physical labels, and no
+       * dependence on guessed liveness at an indirect target. Check the
+       * verified marker shape once, only after finding a plausible site. */
+      if (!p.literal || p.mask > UINT32_MAX) continue;
+      if (!certified_labels && !(certified_labels = x64g_label_shape(f,L,0))) return;
+      air_select_masked_branch(a, b, p);
+      continue;
+    }
     const AirValue *load = &f->v[p.a];
     int memory = p.literal && p.mask <= UINT8_MAX && load->op == AIR_LOAD &&
         (load->aux == 1 || load->aux == (1|16)) &&
@@ -1425,13 +1441,17 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     a->saved_gprs |= (uint16_t)(1u << (unsigned)avail_cs[c]);
   }
 
+  /* This bit lives only until this allocation returns. Allocation changes
+   * homes and liveness scratch, not the scheduled values/blocks or markers. */
+  int block_entry_labels = 0;
   /* Beyond the small slot graph, use the existing bounded AOT dataflow
    * before numbering stack slots. These homes are common to every block,
    * even when the segmented sweep only handles part of the function. */
   if (((f->x64_opt_flags & AIR_X64_OPT_VAR_HOME_REUSE) ||
        ((f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) &&
         (f->nb > 64 || f->nvars > 64))) && !classic && !leaf_vars)
-    x64vh_reuse(f, a, L);
+    x64vh_reuse_checked(f, a, L, (f->x64_select & AIR_X64_SELECT_LABEL_MASK)
+                              ? &block_entry_labels : NULL);
   /* Promote hottest AIR_F64 AirVars to XMM registers (callee-saved xmm6..15 on
    * Win64; caller-saved xmm4..13 in call-free SysV functions). */
   uint16_t xmm_var_mask = 0;
@@ -1523,7 +1543,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
   else
 #endif
     x64_plan_scaled_addresses(f, a);
-  x64_plan_masked_branches(f, a);
+  x64_plan_masked_branches(f, a, L, classic, block_entry_labels);
 
   /* Opt-in whole-function linear scan. It fills the same reg/spill/
    * saved_gprs/slots fields as the scan below and declines (returning 0)
