@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "air/air.h"
+#include "air/tier.h"
 #include "air/block_ir.h"
 #include "air/x64_layout.h"
 
@@ -69,6 +70,38 @@ static void check_planner(void) {
   assert(pos[1] + 1 == pos[2]);
   assert(pos[4] == 4);
   assert(p.align_log2[1] >= 4);
+  air_x64_icache_plan_dispose(&p);
+
+  /* Only a hot, repeatedly entered, taken natural-loop header receives
+   * the selective request. The legacy exponent stays intact. */
+  f.x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY|
+                 AIR_X64_OPT_ICACHE_SELECTIVE16;
+  f.x64_icache_entry_align=16;
+  assert(air_x64_icache_plan_build(&f,6,&p));
+  assert(p.align_log2[1]==(6|AIR_X64_ICACHE_SELECTIVE16_REQUEST));
+  assert(!(p.align_log2[0]&AIR_X64_ICACHE_SELECTIVE16_REQUEST));
+  air_x64_icache_plan_dispose(&p);
+  uint32_t low[5]={100,110,10,100,0};
+  f.block_counts=low;
+  assert(air_x64_icache_plan_build(&f,6,&p));
+  assert(!(p.align_log2[1]&AIR_X64_ICACHE_SELECTIVE16_REQUEST));
+  air_x64_icache_plan_dispose(&p);
+
+  f.x64_opt_flags|=AIR_X64_OPT_ICACHE_COLD16;
+  uint32_t cold[5]={100,1200,1100,100,0};
+  f.block_counts=cold;
+  assert(air_x64_icache_plan_build(&f,6,&p));
+  assert(p.cold_entry_pred && p.cold_entry_pred[1]==0);
+  assert(p.cold_entry_pred[2]==UINT32_MAX);
+  air_x64_icache_plan_dispose(&p);
+  f.block_counts=counts; /* 900/100 < profiled 10x gate */
+  assert(air_x64_icache_plan_build(&f,6,&p));
+  assert(p.cold_entry_pred[1]==UINT32_MAX);
+  air_x64_icache_plan_dispose(&p);
+  f.block_counts=cold;
+  b[0].exit=AIR_JNZ;b[0].target=1; /* not an unconditional preheader */
+  assert(air_x64_icache_plan_build(&f,6,&p));
+  assert(p.cold_entry_pred[1]==UINT32_MAX);
   air_x64_icache_plan_dispose(&p);
 
   /* Degenerate shapes: entry is still pinned first and the order is a
@@ -146,7 +179,7 @@ static void code_fixture(AirValue *v, AirBlock *b, AirFunction *f) {
 typedef struct { AirAllocation a; X64Layout l; AirOffsets off; X64Stream code; } Compiled;
 
 static void compile(AirFunction *f, unsigned flags, Compiled *c) {
-  f->x64_opt_flags = (uint16_t)flags;
+  f->x64_opt_flags = flags;
   assert(air_valid(f));
   assert(air_optimize(f, &c->a));
   assert(air_valid(f));
@@ -166,16 +199,19 @@ static void release(Compiled *c) {
 #if defined(__linux__) && defined(__x86_64__)
 #include <sys/mman.h>
 
-static int64_t execute(Compiled *c, int64_t arg) {
-  void *page = mmap(NULL, c->code.len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+static int64_t execute_at(Compiled *c, int64_t arg, unsigned phase) {
+  size_t len = c->code.len + phase;
+  void *page = mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
   assert(page != MAP_FAILED);
-  memcpy(page, c->code.bytes, c->code.len);
-  assert(!mprotect(page, c->code.len, PROT_READ|PROT_EXEC));
-  int64_t (*fn)(int64_t) = page;
+  uint8_t *entry = (uint8_t *)page + phase;
+  memcpy(entry, c->code.bytes, c->code.len);
+  assert(!mprotect(page, len, PROT_READ|PROT_EXEC));
+  int64_t (*fn)(int64_t) = (void *)entry;
   int64_t r = fn(arg);
-  assert(!munmap(page, c->code.len));
+  assert(!munmap(page, len));
   return r;
 }
+static int64_t execute(Compiled *c, int64_t arg) { return execute_at(c,arg,0); }
 #endif
 
 static void check_code(void) {
@@ -206,6 +242,21 @@ static void check_code(void) {
   assert(execute(&on, 3) == 10);
 #endif
   (void)len_off;
+  /* Existing binaries may leave old padding at any value. Validity, layout
+   * decisions and emitted code must not change without the new tag. */
+  for (unsigned poison=0;poison<256;poison++) {
+    code_fixture(v,b,&f);
+    f.x64_icache_entry_align=(uint8_t)poison;
+    assert(air_valid(&f));
+    f.x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT;
+    assert(air_valid(&f));
+    if (poison==3 || poison==16 || poison==64 || poison==255) {
+      Compiled legacy={0};compile(&f,f.x64_opt_flags,&legacy);
+      assert(legacy.code.len==on.code.len &&
+             !memcmp(legacy.code.bytes,on.code.bytes,on.code.len));
+      release(&legacy);
+    }
+  }
   release(&on);
 
   /* Flag set with PGO counts: the pass runs and fills the cost model. The
@@ -224,6 +275,25 @@ static void check_code(void) {
   assert(execute(&pgo, 3) == 10);
 #endif
   release(&pgo);
+
+  for(unsigned g=16;g<=64;g*=2) {
+    code_fixture(v,b,&f);
+    f.x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY;
+    if(g==16)f.x64_opt_flags|=AIR_X64_OPT_ICACHE_SELECTIVE16|AIR_X64_OPT_ICACHE_COLD16;
+    f.x64_icache_entry_align=(uint8_t)g;
+    AirFunction copy={0};
+    assert(air_function_clone(&f,&copy));
+    assert(!(copy.x64_opt_flags & (AIR_X64_OPT_ICACHE_ELF_ENTRY|AIR_X64_OPT_ICACHE_SELECTIVE16|AIR_X64_OPT_ICACHE_COLD16)));
+    assert(!copy.x64_icache_entry_align);
+    air_function_free(&copy);
+    Compiled attested={0};
+    compile(&f,f.x64_opt_flags,&attested);
+#if defined(__linux__) && defined(__x86_64__)
+    for(unsigned phase=0;phase<64;phase+=g)
+      assert(execute_at(&attested,3,phase)==10);
+#endif
+    release(&attested);
+  }
 }
 
 /* The two experiment overrides are only consulted by the opt-in layout
@@ -263,7 +333,131 @@ static void check_env_overrides(void) {
   x64_icache_env_reset();
 }
 
+/* Independent start/end line enumeration for every guaranteed residue.
+ * Count only the cache lines intersecting a nonempty interval. */
+static unsigned touched(unsigned p, unsigned len) {
+  return 1 + (p + len - 1) / 64 - p / 64;
+}
+static void check_entry_contract(void) {
+  AirBlock b[2]={{.exit=AIR_RET},{.exit=AIR_RET}};
+  AirFunction f={.block=b,.nb=2,
+    .x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY};
+  for(unsigned g=1;g<=64;g*=2) {
+    f.x64_icache_entry_align=(uint8_t)g;
+    for(unsigned log=4;log<=6;log++) {
+      unsigned a=(1u<<log)<g?(1u<<log):g;
+      for(unsigned off=0;off<64;off++)for(unsigned n=1;n<=256;n++) {
+        unsigned delta=(a-off%a)%a;
+        int better=0,worse=0;
+        for(unsigned base=0;base<64;base+=g) {
+          unsigned pre=touched(base+off,n),post=touched(base+off+delta,n);
+          better |= post<pre; worse |= post>pre;
+        }
+        unsigned expect=g>=16 && delta<=a/2 && better && !worse?delta:0;
+        assert(air_x64_icache_header_pad(&f,0,1,off,log,n,0)==expect);
+      }
+    }
+  }
+  /* O3 LZ4 witness: offset 2157, 19 B would align relative, not linked;
+   * at a 32-byte entry phase it pushes start 13 -> 32 within the same line. */
+  f.x64_icache_entry_align=16;
+  assert(air_x64_icache_header_pad(&f,0,1,2157,6,40,0)!=19);
+  assert(air_x64_icache_header_pad(&f,0,1,15,6,16,0)==1);
+  assert(air_x64_icache_header_pad(&f,0,1,15,6,16,31)==1);
+  assert(!air_x64_icache_header_pad(&f,0,1,15,6,16,32));
+  assert(!air_x64_icache_header_pad(&f,0,1,14,6,16,31));
+  b[0].exit=AIR_JMP;b[0].target=1;
+  assert(!air_x64_icache_header_pad(&f,0,1,15,6,16,0));
+  uint32_t zero[2]={0,0};f.block_counts=zero;
+  assert(!air_x64_icache_header_pad(&f,0,1,15,6,16,0));
+  b[1].exit=AIR_JMP;b[1].target=0;zero[0]=1;
+  assert(air_x64_icache_header_pad(&f,1,0,15,6,16,0)==1);
+  zero[1]=1;assert(!air_x64_icache_header_pad(&f,1,0,15,6,16,0));
+  f.x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT;
+  f.x64_icache_entry_align=255; /* legacy producer padding */
+  /* Legacy direct AIR takes the original relative estimate, no new guard. */
+  assert(air_x64_icache_header_pad(&f,1,0,45,6,40,0)==19);
+}
+static void check_selective16(void) {
+  AirBlock b[2]={{.exit=AIR_RET},{.exit=AIR_RET}};
+  AirFunction f={.block=b,.nb=2,.x64_icache_entry_align=16,
+    .x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY|
+                   AIR_X64_OPT_ICACHE_SELECTIVE16};
+  const unsigned req=6|AIR_X64_ICACHE_SELECTIVE16_REQUEST;
+  unsigned expanded=0;
+  for(unsigned off=0;off<64;off++)for(unsigned n=1;n<=256;n++) {
+    unsigned pad=air_x64_icache_header_pad(&f,0,1,off,req,n,0);
+    unsigned old=air_x64_icache_header_pad(&f,0,1,off,6,n,0);
+    if(pad<=8) {assert(pad==old);continue;}
+    ++expanded;
+    assert(!old && pad<=15 && n<=128 && !((off+pad)&15));
+    assert(((off&15)+n+15)/16 > (n+15)/16);
+    for(unsigned phase=0;phase<64;phase+=16)
+      assert(touched(phase+off+pad,n)<=touched(phase+off,n));
+  }
+  assert(expanded>0);
+  assert(air_x64_icache_header_pad(&f,0,1,1,req,16,0)==15);
+  assert(air_x64_icache_header_pad(&f,0,1,7,req,16,0)==9);
+  assert(!air_x64_icache_header_pad(&f,0,1,1,req,17,0));
+  assert(!air_x64_icache_header_pad(&f,0,1,1,req,16,18));
+  assert(air_x64_icache_header_pad(&f,0,1,1,req,16,17)==15);
+  b[0].exit=AIR_JMP;b[0].target=1;
+  assert(!air_x64_icache_header_pad(&f,0,1,1,req,16,0));
+  f.x64_opt_flags|=AIR_X64_OPT_ICACHE_COLD16;
+  assert(air_x64_icache_header_pad_policy(&f,0,1,1,req,16,0,1)==15);
+  assert(air_x64_icache_header_pad_policy(&f,0,1,12,req,16,0,1)==4);
+  assert(!air_x64_icache_header_pad_policy(&f,0,1,1,req,16,18,1));
+  assert(!air_x64_icache_header_pad_policy(&f,0,1,1,req,17,0,1));
+  assert(!air_x64_icache_header_pad_policy(&f,0,1,1,req,16,0,0));
+  f.x64_opt_flags&=~AIR_X64_OPT_ICACHE_COLD16;
+  /* Even a profiled-cold fallthrough does not admit widened padding. */
+  uint32_t counts[2]={100,0};
+  f.block_counts=counts;b[1].exit=AIR_JMP;b[1].target=0;
+  assert(!air_x64_icache_header_pad(&f,1,0,1,req,16,0));
+  b[0].exit=AIR_RET;b[1].exit=AIR_RET;
+  f.x64_opt_flags&=~AIR_X64_OPT_ICACHE_SELECTIVE16;
+  assert(!air_x64_icache_header_pad(&f,0,1,1,req,16,0));
+}
+static void check_switch_cfg(void) {
+  /* Entry dispatch includes 300 distinct cases, duplicate label targets,
+   * and explicit default alias. Verify no uint8_t DFS cursor overflow. */
+  enum { N=302, C=303 };
+  AirBlock b[N]={0};AirSwitchCase c[C]={0};
+  b[0].exit=AIR_SWITCH;
+  for(unsigned j=1;j<N;j++)b[j].exit=AIR_RET;
+  for(unsigned j=0;j<300;j++)c[j]=(AirSwitchCase){.key=j,.block=j+1};
+  c[300]=(AirSwitchCase){.key=300,.block=2};
+  c[301]=(AirSwitchCase){.key=301,.block=301};
+  c[302]=(AirSwitchCase){.key=302,.block=301};
+  AirSwitch sw={.count=C,.default_block=301};
+  AirFunction f={.block=b,.nb=N,.switches=&sw,.nswitches=1,.switch_cases=c,
+    .nswitch_cases=C,.x64_icache_entry_align=16,
+    .x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY};
+  AirX64IcachePlan p;
+  assert(!air_x64_icache_plan_build(&f,4,&p));
+  f.x64_opt_flags|=AIR_X64_OPT_ICACHE_SWITCH;
+  AirX64IcacheCFG cfg;
+  assert(air_x64_icache_cfg_build(&f,&cfg));
+  assert(cfg.n==301 && cfg.off[1]==301 && cfg.to[0]==301);
+  unsigned seen[N]={0};for(unsigned j=0;j<cfg.n;j++){assert(!seen[cfg.to[j]]);seen[cfg.to[j]]=1;}
+  air_x64_icache_cfg_dispose(&cfg);
+  assert(air_x64_icache_plan_build(&f,4,&p));
+  assert(p.switch_end && p.nb==N && p.hot_blocks==N && p.order[0]==0);
+  assert(p.weight[2]==p.weight[301] && fabs(p.weight[2]-1.0/301.0)<1e-12);
+  air_x64_icache_plan_dispose(&p);
+  b[2].exit=AIR_JMPI;
+  assert(!air_x64_icache_plan_build(&f,4,&p));
+  b[2].exit=AIR_RET;c[301].block=N;
+  assert(!air_x64_icache_plan_build(&f,4,&p));
+  c[301].block=301;b[2].exit=AIR_JMP;b[2].target=N;
+  assert(!air_x64_icache_plan_build(&f,4,&p));
+  b[2].exit=AIR_RET;sw.count=UINT32_MAX;
+  assert(!air_x64_icache_plan_build(&f,4,&p));
+}
 int main(void) {
+  check_switch_cfg();
+  check_entry_contract();
+  check_selective16();
   check_planner();
   check_btb_windows();
   check_code();

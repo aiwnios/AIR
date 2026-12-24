@@ -442,6 +442,17 @@ static int air_function_descriptor_valid(const AirFunction *f) {
       f->x64_no_sse > 1 || f->x64_no_x87 > 1 || f->use_cfg_analysis > 1 ||
       f->has_setjmp > 1 || f->skip_verify > 1)
     return 0;
+  if ((f->x64_opt_flags & AIR_X64_OPT_ICACHE_ELF_ENTRY) &&
+      (!(f->x64_opt_flags & AIR_X64_OPT_ICACHE_LAYOUT) ||
+       !f->x64_icache_entry_align || f->x64_icache_entry_align > 64 ||
+       (f->x64_icache_entry_align & (f->x64_icache_entry_align - 1)))) return 0;
+  if ((f->x64_opt_flags & AIR_X64_OPT_ICACHE_SELECTIVE16) &&
+      (!(f->x64_opt_flags & AIR_X64_OPT_ICACHE_ELF_ENTRY) ||
+       f->x64_icache_entry_align != 16 || f->x64_cfi || f->x64_debug)) return 0;
+  if ((f->x64_opt_flags & AIR_X64_OPT_ICACHE_SWITCH) &&
+      (!(f->x64_opt_flags & AIR_X64_OPT_ICACHE_ELF_ENTRY) || f->x64_cfi || f->x64_debug)) return 0;
+  if ((f->x64_opt_flags & AIR_X64_OPT_ICACHE_COLD16) &&
+      !(f->x64_opt_flags & AIR_X64_OPT_ICACHE_SELECTIVE16)) return 0;
   if (f->x64_select & ~(AIR_X64_SELECT_FRAME_XOR | AIR_X64_SELECT_NARROW_EQ_MEM |
                         AIR_X64_SELECT_LABEL_DISPATCH | AIR_X64_SELECT_GRAPH_LEAF_REMAT |
                         AIR_X64_SELECT_LABEL_MASK))

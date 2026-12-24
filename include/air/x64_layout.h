@@ -12,6 +12,7 @@
 #  include "bootstrap/rewrite_target.h"
 #endif
 #include <assert.h>
+#include <stdio.h>
 #include "abi_profile.h"
 #include <limits.h>
 #include <stdbool.h>
@@ -3454,6 +3455,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
     pgo_fix = (X64PgoFixup *)malloc((size_t)f->nb * 2u * sizeof *pgo_fix);
     if (!pgo_fix) {
       if (!icache_on) free(pgo_order);
+      else air_x64_icache_plan_dispose(&icache);
       pgo_order = NULL;
     }
   }
@@ -3554,18 +3556,23 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
   /* ---- Blocks ---- */
   /* First ordinary return emits the epilogue; later ones jump to it. */
   unsigned shared_epilogue = UINT32_MAX, shared_epilogue_bytes = 0;
+  unsigned icache_pad_spent = 0;
   for (unsigned pos = 0; pos < f->nb; pos++) {
     unsigned k = pgo_order ? pgo_order[pos] : pos;
     unsigned next_k = pgo_order ? (pos + 1 < f->nb ? pgo_order[pos + 1] : UINT32_MAX)
                                 : k + 1;
     const AirBlock *b = &f->block[k];
-    /* Opt-in loop-header alignment. Pad only when it cannot grow the hot
-     * section: the previous block must not fall through (the NOPs would sit
-     * on the executed path) unless it is cold, and the padding is capped at
-     * half the alignment. */
+    /* The planner uses the same padding decision with estimated offsets; the
+     * emitter knows this exact function-relative offset. */
     if (icache_on && pos && icache.align_log2 && icache.align_log2[k]) {
-      unsigned a = 1u << icache.align_log2[k];
-      unsigned pad = (a - (s->len & (a - 1))) & (a - 1);
+      unsigned prev = pgo_order ? pgo_order[pos-1] : pos-1;
+      unsigned size = icache.loop_bytes ? icache.loop_bytes[k] : 0;
+      int cold=icache.cold_entry_pred && icache.cold_entry_pred[k]==prev && !icache_bias;
+      unsigned pad = air_x64_icache_header_pad_policy(f,prev,k,s->len,icache.align_log2[k],
+                                                     size,icache_pad_spent,cold);
+      if (cold && pad && getenv("AIR_X64_ICACHE_SELECTIVE_TRACE"))
+        fprintf(stderr,"ICACHE_COLD16 block=%u pred=%u off=%u pad=%u loop_bytes=%u\n",
+                k,prev,(unsigned)s->len,pad,size);
       /* The phase bias is emitted after alignment on purpose: it shifts the
        * header away from the boundary again to reproduce the placement
        * sensitivity measurements. Zero in normal use. */
@@ -3573,13 +3580,16 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       /* Pad only where it buys a 64B line boundary for the loop: with the
        * estimate the loop then spans fewer lines than it would starting at
        * the current offset. Otherwise the NOPs only grow the hot section. */
-      unsigned size = icache.loop_bytes ? icache.loop_bytes[k] : 0;
-      unsigned before = ((s->len & 63) + size + 63) / 64;
-      unsigned after = (((s->len + pad) & 63) + size + 63) / 64;
-      if (pad && pad <= a / 2 && size && before > after) {
+      if (pad) {
+        if (pad > 8 && (icache.align_log2[k] & AIR_X64_ICACHE_SELECTIVE16_REQUEST) &&
+            (f->x64_opt_flags & AIR_X64_OPT_ICACHE_SELECTIVE16) &&
+            getenv("AIR_X64_ICACHE_SELECTIVE_TRACE"))
+          fprintf(stderr,"ICACHE_SELECTIVE16 block=%u off=%u pad=%u loop_bytes=%u\n",
+                  k,(unsigned)s->len,pad,size);
         if (!x64_ensure(s, pad + bias)) return 0;
         x64_pad_nops(s, pad);
         x64_pad_nops(s, bias);
+        if (f->x64_opt_flags & AIR_X64_OPT_ICACHE_ELF_ENTRY) icache_pad_spent += pad;
         if (f->x64_opt_stats) {
           f->x64_opt_stats->icache_aligned++;
           f->x64_opt_stats->icache_pad_bytes += pad + bias;
@@ -5935,7 +5945,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         if (f->x64_opt_stats) f->x64_opt_stats->pgo_extra_jmps++;
       }
     } else if (b->exit == AIR_SWITCH) {
-      if (!x64_emit_switch(s, f, b, a, L, k + 1, NULL)) return 0;
+      /* Reordered switches never use an implicit fallthrough. This also
+       * makes padding of a physical successor unexecuted by the switch.
+       * Save the exact terminator end, not the next block's padded start. */
+      unsigned sw_next=icache.switch_end?UINT32_MAX:k+1;
+      if (!x64_emit_switch(s, f, b, a, L, sw_next, NULL)) return 0;
+      if(icache.switch_end)icache.switch_end[k]=s->len;
     } else if (b->exit == AIR_JMPI) {
 #if defined(AIR_EXPERIMENTAL_X64_LABEL_DISPATCH) && AIR_EXPERIMENTAL_X64_LABEL_DISPATCH
       if (a->spill[b->result] == X64_DISPATCH_MEMORY) {
@@ -5984,8 +5999,11 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       const AirBlock *b = &f->block[k];
       if (b->exit != AIR_SWITCH) continue;
       s->len = off->end[k];
-      if (!x64_emit_switch(s, f, b, a, L, k + 1, off->block) ||
-          s->len != (k + 1 < f->nb ? off->block[k + 1] : total)) return 0;
+      unsigned sw_next=icache.switch_end?UINT32_MAX:k+1;
+      unsigned sw_end=icache.switch_end?icache.switch_end[k]:
+                     (k+1<f->nb?off->block[k+1]:total);
+      if (!x64_emit_switch(s, f, b, a, L, sw_next, off->block) ||
+          s->len != sw_end) return 0;
     }
     s->len = total;
   }

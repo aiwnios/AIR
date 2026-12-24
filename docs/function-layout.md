@@ -52,6 +52,55 @@ points with damping, and unreachable functions end at weight zero. This is the
 documented fallback "static call frequency x loop depth"; feeding PGO counts
 only changes the numbers, not the algorithm.
 
+## Native C loop-header alignment
+
+Under `--air-icache-layout`, ordinary native SysV x86-64 ELF C functions pass
+the minimum entry alignment that the frontend will actually emit to the block
+planner and encoder. They never raise the function's requested alignment.
+For example, a 16-byte-aligned symbol can start at any of four phases within a
+64-byte cache line. Header padding must not worsen the estimated loop span at
+any allowed phase and must improve at least one; padding is at most half the
+lesser of the requested header alignment and guaranteed entry alignment.
+Normal header padding is also capped at 32 bytes per function.
+Unprofiled fallthrough edges are not assumed cold. These are local profitability
+checks on estimated contiguous loop size, not a hardware performance guarantee.
+Explicit sensitivity-bias experiments are not alignment guarantees. Deferred
+JIT compilation does not inherit the ELF guarantee. A distinct producer bit
+is required to inspect the alignment byte; legacy generic AIR retains its
+original model even if that formerly unused padding is nonzero.
+
+## Experimental selective 16-byte alignment
+
+With both `--air-icache-layout` and `--air-icache-align16`, an ELF function
+with an actual 16-byte entry alignment can selectively pad 9–15 bytes
+before a small natural-loop header. The estimated loop is at most 128 bytes,
+the latch and header are at least four times entry-hot and the latch at
+least 10% of the hottest block. The header must be a hot taken target;
+PGO counts are preferred when present (a zero profile entry is insufficient).
+The extra padding cannot execute on the physical predecessor's fallthrough.
+It must reduce the estimated count of 16B fetch quanta and still save a
+64B cache-line span in at least one entry phase, worsening none. The existing
+32-byte/function cap applies. Failure falls back to the corrected existing
+policy. Stronger/unknown entry alignments, direct AIR/JIT, debug and unwind
+producers do not get this widening. This is a fetch-span heuristic, not
+a CPU-specific decode-throughput guarantee. The explicit-off switch is
+`--no-air-icache-align16`; `AIR_X64_ICACHE_SELECTIVE_TRACE=1` logs extra
+emitter padding decisions for diagnostics only.
+
+## Experimental cold single-entry preheader alignment
+
+With the prior selective switch, `--air-icache-align16-cold-entry`
+permits bounded pad to execute on a cold unique unconditional preheader.
+The natural-loop dominator proof must find a single reachable predecessor
+outside the header's dominated region, with no alternate successor. It
+must be the physical predecessor. Hot latch frequency must be at least
+6 times preheader frequency (10 with measured PGO) and header frequency
+at least 4 times; the model charges an extra line and up to two NOPs per
+entry. Intraloop fallthrough is not admitted. No branch is added.
+The same 16B span gain, all-phase 64B guard and total32 cap remain.
+Sensitivity-bias experiments do not use this extension. Explicit off
+`--no-air-icache-align16-cold-entry` restores strict mode.
+
 ## Controls
 
 | Control | Meaning |
@@ -99,3 +148,41 @@ signal.
   reached through them look cold.
 - Sizes are estimated from the CIR shape before emission; they are used only
   for the density ordering.
+
+### Explicit-switch placement (experimental)
+
+`--air-icache-layout --air-icache-switch` additionally admits native SysV ELF
+functions with explicit **AIR_SWITCH** exits. It is independent of the
+selective 16-byte and cold-entry switches, which retain their existing
+padding guards. The switch-only option without layout is a no-op. The
+planner accepts at most 8,192 blocks and 65,536 conservative edge slots;
+default and case successors are deduplicated, the true predecessor graph
+determines dominance/loops, and raw asm, unresolved indirect exits or
+invalid edges decline the plan. Empty case-label trampolines remain
+explicit CFG nodes. When a switch is emitted in a reordered function,
+both passes use explicit switch branches rather than relying on lexical
+fallthrough; the second pass checks the exact recorded terminator end,
+independent of intervening padding. Existing standalone/direct/JIT and
+non-switch placement behavior remains unchanged.
+
+Without a measured per-switch-edge profile, static flow and chain weights
+split evenly over distinct destination blocks (not label counts or numeric
+key spans). The switch-size estimate is conservative, not the exact encoded
+table/tree size. Existing PGO block counts and JNZ probabilities retain
+their ordinary meaning, but do not assert measured switch-edge frequencies.
+This is a correctness-first placement experiment, not evidence that the
+static ordering improves runtime.
+
+The separate switch-layout benchmark used all four explicit options
+`--air-icache-layout --air-icache-switch --air-icache-align16
+--air-icache-align16-cold-entry`, with early VPlan canonicalization
+independently disabled/enabled. Replaying the historical 194296c8 base
+and exact candidate on both optimization levels reproduced all four
+SQLite switch-enabled object digests. Relinking with identical input
+names and harness bytes confirmed that omitting cold-entry changed all
+four ELFs; omitting only the strict selective option when cold-entry was
+off did not change them. The dispatcher itself retained the same size
+under those ablations. The prior opt-ins are therefore retained to
+reproduce the measured configuration, not because switch CFG planning
+requires them; switch planning can be tested independently. No option
+becomes a default.

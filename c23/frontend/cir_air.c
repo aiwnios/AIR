@@ -2862,6 +2862,19 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         !options->async_unwind&&!s.src->variadic&&!s.src->has_alloca&&!s.src->noipa;
       s.prefer_c_fallthrough=options->prefer_c_fallthrough&&s.code_model!=CIR_ABSOLUTE_KERNEL;
       if(options->fn_align_log2)s.fn_align=options->fn_align_log2-1;
+      /* function_output emits .p2align s.fn_align before the symbol. Do not
+       * impose a stronger alignment, override user flags, or transfer this
+       * guarantee to another producer or to an MS entry thunk. */
+      if(options->x64_icache_elf_entry && !s.src->ms_abi && !s.src->section &&
+         !s.src->retain && !s.placement) {
+        s.f.x64_opt_flags |= AIR_X64_OPT_ICACHE_ELF_ENTRY;
+        if(options->x64_icache_switch)s.f.x64_opt_flags |= AIR_X64_OPT_ICACHE_SWITCH;
+        s.f.x64_icache_entry_align=(uint8_t)(1u<<(s.fn_align<6?s.fn_align:6));
+        if(options->x64_icache_selective16 && s.f.x64_icache_entry_align==16) {
+          s.f.x64_opt_flags |= AIR_X64_OPT_ICACHE_SELECTIVE16;
+          if(options->x64_icache_cold16)s.f.x64_opt_flags |= AIR_X64_OPT_ICACHE_COLD16;
+        }
+      }
       s.verbose_asm=options->verbose_asm;
       if(s.target==CIR_TARGET_X86_64){
         if(options->debug_input){

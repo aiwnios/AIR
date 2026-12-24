@@ -20,7 +20,7 @@ static __attribute__((noinline)) uint64_t call_dispatch_win(void *entry, uint64_
 }
 #endif
 
-static void dispatch(int mode) {
+static void dispatch(int mode,int layout) {
   /* Dense checked, dense proven, sparse, and dense with a default hole. */
   static const int64_t keys[][8] = {
     {-4,-3,-1,0,1,2,3,4},
@@ -90,8 +90,13 @@ static void dispatch(int mode) {
   sw.default_block=9;
 
   for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_WASM64;t++) {
+    if(layout && t!=AIR_TARGET_X64_SYSV)continue;
     AirMachineCode code={0};
+    AirX64OptStats stats={0};
+    if(layout){f.x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY|AIR_X64_OPT_ICACHE_SWITCH;
+      f.x64_icache_entry_align=16;f.x64_opt_stats=&stats;}
     assert(air_compile_copy(t,&f,&code) && code.size>0);
+    if(layout)assert(stats.icache_line_cost>0);
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__) || defined(__riscv))
     int native=
 #if defined(__x86_64__)
@@ -190,7 +195,7 @@ static void leaf_switch_homes(void) {
 }
 #endif
 
-static void first_class_ranges(void) {
+static void first_class_ranges(int layout) {
   /* More than four destinations, including a vast range and signed
      extremes. This forces the sparse tree rather than the compact chain. */
   static const AirSwitchCase cases[] = {
@@ -223,8 +228,13 @@ static void first_class_ranges(void) {
   assert(!air_valid(&f));
   map[5]=cases[5];
   for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_WASM32;t++) {
+    if(layout && t!=AIR_TARGET_X64_SYSV)continue;
     AirMachineCode code={0};
+    AirX64OptStats stats={0};
+    if(layout){f.x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY|AIR_X64_OPT_ICACHE_SWITCH;
+      f.x64_icache_entry_align=16;f.x64_opt_stats=&stats;}
     assert(air_compile_copy(t,&f,&code) && code.size<2048);
+    if(layout)assert(stats.icache_line_cost>0);
 #if defined(__linux__) && defined(__x86_64__)
     if (t==AIR_TARGET_X64_SYSV) {
       void *entry=mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -257,7 +267,7 @@ static void first_class_ranges(void) {
     assert(air_switch_table_target(map,sw.count,&j,i,7) == (i%3==2 ? 7 : i/3+1));
 }
 
-static void dense_cluster_with_fringe(void) {
+static void dense_cluster_with_fringe(int layout) {
   /* Eight dense intervals, two distant intervals, and genuine table holes.
    * The original selector (not its adjusted table index) selects the
    * peeled ranges, including the first and last 64-bit keys. */
@@ -285,8 +295,13 @@ static void dense_cluster_with_fringe(void) {
          cluster.table.span==16 && cluster.table.guarded);
 #if defined(__linux__) && defined(__x86_64__)
   for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_X64_WIN64;t++) {
+    if(layout && t!=AIR_TARGET_X64_SYSV)continue;
     AirMachineCode code={0};
+    AirX64OptStats stats={0};
+    if(layout){f.x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY|AIR_X64_OPT_ICACHE_SWITCH;
+      f.x64_icache_entry_align=16;f.x64_opt_stats=&stats;}
     assert(air_compile_copy(t,&f,&code) && code.size<2048);
+    if(layout)assert(stats.icache_line_cost>0);
     void *entry=mmap(NULL,code.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(entry!=MAP_FAILED);
     memcpy(entry,code.bytes,code.size);
@@ -307,7 +322,7 @@ static void dense_cluster_with_fringe(void) {
 }
 
 #if defined(__linux__) && defined(__x86_64__)
-static void x64_tree_vs_table_threshold(void) {
+static void x64_tree_vs_table_threshold(int layout) {
   for (unsigned ncases = 16; ncases <= 17; ncases++) {
     AirValue v[20]={{.op=AIR_ARG,.type=AIR_I64}};
     AirBlock b[20]={{.start=0,.end=1,.exit=AIR_SWITCH}};
@@ -328,8 +343,13 @@ static void x64_tree_vs_table_threshold(void) {
                    .nswitches=1,.switches=&sw,.switch_cases=cases,.nswitch_cases=ncases};
     assert(air_valid(&f));
     for (AirTarget t=AIR_TARGET_X64_SYSV;t<=AIR_TARGET_X64_WIN64;t++) {
+      if(layout && t!=AIR_TARGET_X64_SYSV)continue;
       AirMachineCode code={0};
-      assert(air_compile_copy(t,&f,&code) && code.size<2048);
+      AirX64OptStats stats={0};
+    if(layout){f.x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY|AIR_X64_OPT_ICACHE_SWITCH;
+      f.x64_icache_entry_align=16;f.x64_opt_stats=&stats;}
+    assert(air_compile_copy(t,&f,&code) && code.size<2048);
+    if(layout)assert(stats.icache_line_cost>0);
       int has_indirect_jmp=0;
       for (unsigned i=0;i+2<code.size;i++)
         if (code.bytes[i]==0x41 && code.bytes[i+1]==0xff && code.bytes[i+2]==0xe2)
@@ -355,16 +375,64 @@ static void x64_tree_vs_table_threshold(void) {
 }
 #endif
 
+#if defined(__linux__) && defined(__x86_64__)
+static void x64_switch_cluster_layout(void) {
+  /* More than 16 cases bypasses the x64 small-tree threshold.
+   * Distant fringe keys plus dense interior produce a real cluster/table. */
+  enum { N=22, NB=24 };
+  AirValue v[NB]={{.op=AIR_ARG,.type=AIR_I64}};
+  AirBlock b[NB]={{.start=0,.end=1,.exit=AIR_SWITCH}};
+  AirSwitchCase c[N]={0};
+  c[0]=(AirSwitchCase){.key=(uint64_t)INT64_MIN,.block=2,.span=2};
+  for(unsigned j=1;j<N-1;j++)
+    c[j]=(AirSwitchCase){.key=(uint64_t)((int64_t)j-11),.block=j+2};
+  c[N-1]=(AirSwitchCase){.key=(uint64_t)INT64_MAX-2,.block=N+1,.span=2};
+  for(unsigned j=1;j<NB;j++){
+    v[j]=(AirValue){.op=AIR_IMM,.type=AIR_I64,.imm=j};
+    b[j]=(AirBlock){.start=j,.end=j+1,.exit=AIR_RET,.result=j};
+  }
+  AirSwitch sw={.count=N,.default_block=1};uint8_t abi[]={0};
+  AirFunction f={.v=v,.nv=NB,.block=b,.nb=NB,.argc=1,.param_f64=abi,
+    .switches=&sw,.nswitches=1,.switch_cases=c,.nswitch_cases=N,
+    .x64_icache_entry_align=16,
+    .x64_opt_flags=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY|
+                   AIR_X64_OPT_ICACHE_SWITCH};
+  assert(air_valid(&f) && !air_switch_plan(&f,b).span);
+  AirSwitchCluster cluster=air_switch_cluster_plan(&f,b);
+  assert(cluster.count && cluster.first>0 && cluster.first+cluster.count<N);
+  AirX64OptStats stats={0};f.x64_opt_stats=&stats;
+  AirMachineCode code={0};assert(air_compile_copy(AIR_TARGET_X64_SYSV,&f,&code));
+  assert(stats.icache_line_cost>0);
+  for(unsigned phase=0;phase<64;phase+=16){
+    size_t len=phase+code.size;
+    void *page=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(page!=MAP_FAILED);
+    void *entry=(unsigned char*)page+phase;memcpy(entry,code.bytes,code.size);
+    assert(!mprotect(page,len,PROT_READ|PROT_EXEC));
+    uint64_t (*fn)(uint64_t)=entry;
+    for(unsigned j=0;j<N;j++)
+      for(int delta=-1;delta<=4;delta++){
+        uint64_t x=c[j].key+(uint64_t)delta;
+        assert(fn(x)==air_switch_find(&f,&sw,x));
+      }
+    assert(!munmap(page,len));
+  }
+  air_machine_code_dispose(&code);
+}
+#endif
+
 int main(void) {
 #if defined(__linux__) && defined(__x86_64__)
-  x64_tree_vs_table_threshold();
+  x64_tree_vs_table_threshold(0);
+  x64_tree_vs_table_threshold(1);
+  x64_switch_cluster_layout();
 #endif
 #if defined(__linux__) && defined(__x86_64__)
   leaf_switch_homes();
 #endif
-  for (int mode=0;mode<12;mode++) dispatch(mode);
-  first_class_ranges();
-  dense_cluster_with_fringe();
+  for (int mode=0;mode<12;mode++) {dispatch(mode,0);dispatch(mode,1);}
+  first_class_ranges(0);first_class_ranges(1);
+  dense_cluster_with_fringe(0);dense_cluster_with_fringe(1);
   const char *ir="air 3\nfn f i64 i64\nswitchrange -1 10 1\nswitchmap 0 1 2\n"
                  "block 0\n0 = arg i64 0 0 0 0 0\nswitch 0 0\n"
                  "block 1\n1 = imm i64 0 0 0 0 12\nret 1\nblock 2\ntrap\n";
