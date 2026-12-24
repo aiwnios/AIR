@@ -3102,6 +3102,9 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
         if (!rhs) { status = AIR_INTERPRET_DIV_BY_ZERO; goto cleanup; }
         x = a % rhs;
         break;
+      case AIR_X64_ROR_IMM:
+        x=air_x64_ror_eval(a,v->aux);
+        break;
       case AIR_X64_CTZ:
       case AIR_X64_TZCNT:
         x = vm_ctz64(a, (unsigned)(v->aux > 0 ? v->aux : 8));

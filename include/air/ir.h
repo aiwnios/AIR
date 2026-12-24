@@ -163,6 +163,19 @@ typedef struct {
   unsigned symbol_id;        /* symbol table index when symbol_kind != 0 */
 } AirValue;
 
+/* Pure unsigned 32/64-bit rotate on a word carrier. Narrow output is
+ * zero-extended, matching a dword destination on x86-64. */
+static inline bool air_x64_ror_mode_valid(int aux) {
+  unsigned u=(unsigned)aux,w=u>>8,n=u&255;
+  return (w==32||w==64)&&n&&n<w;
+}
+static inline uint64_t air_x64_ror_eval(uint64_t a,int aux) {
+  unsigned w=(unsigned)aux>>8,n=(unsigned)aux&255;
+  if(!air_x64_ror_mode_valid(aux))return 0;
+  if(w==32){uint32_t x=(uint32_t)a;return (uint32_t)((x>>n)|(x<<(32-n)));}
+  return (a>>n)|(a<<(64-n));
+}
+
 /* Identity fingerprint used to revalidate hazard certificates: a scheduled or
  * optimized AIR value must still be the one the certificate proved about. */
 static inline uint64_t air_value_fingerprint(const AirValue *v) {

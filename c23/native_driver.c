@@ -294,6 +294,7 @@ static const char *const frontend_flags[]={
     "--air-loop-idioms","--no-air-loop-idioms",
     "--air-loop-vectorize","--no-air-loop-vectorize",
     "--air-frame-slp","--no-air-frame-slp",
+    "--air-rotate-idioms","--no-air-rotate-idioms",
     "--air-inline-branchy","--no-air-inline-branchy",
     "--air-c-inner-mem2reg","--no-air-c-inner-mem2reg",
     "--air-graph-labels","--no-air-graph-labels",

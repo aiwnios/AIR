@@ -45,6 +45,10 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
         "2 = x64_crc32 u64 0 1 0 4 0\nret 2\n");
+    if (op == AIR_X64_ROR_IMM)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
+        "2 = %s u64 0 0 0 %d 0\nret 2\n",name,(32<<8)|5);
     if (op == AIR_X64_CTZ || op == AIR_X64_BSR32 || op == AIR_X64_BSR64)
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"

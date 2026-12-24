@@ -290,6 +290,40 @@ static void *exec_code(const AirMachineCode *c) {
   return p;
 }
 
+/* The generic SSE2 lane-lowering fallback must snapshot input values before
+ * storing, including unaligned and overlapping 16-byte regions. */
+static void direct_sse2_mul32(void) {
+  Fx x; begin(&x,0);
+  x.f.target_features=0;
+  unsigned dst=ARG(&x,0), a=ARG(&x,1), b=ARG(&x,2);
+  unsigned result=E(&x,AIR_V128_LANE_MEM,AIR_U64,dst,a,b,AIR_LANE_MUL,4);
+  seal(&x,AIR_RET,result,0);
+  AirMachineCode code={0};
+  assert(air_valid(&x.f));
+  assert(air_compile_copy(AIR_TARGET_X64_SYSV,&x.f,&code));
+  void *entry=exec_code(&code);
+  Call5 call=(Call5)entry;
+  uint32_t rng=12345;
+  uint8_t want[128],got[128];
+  for (unsigned trial=0;trial<1024;++trial) {
+    for (unsigned i=0;i<sizeof(got);++i) {
+      rng=rng*1664525u+1013904223u;
+      got[i]=want[i]=(uint8_t)(rng>>24);
+    }
+    unsigned lhs=trial%32, rhs=(trial/4)%32, out=(trial/7)%32;
+    if (trial&1) rhs+=48;
+    if (trial&2) out+=48;
+    uint32_t av[4],bv[4],rv[4];
+    memcpy(av,want+lhs,16); memcpy(bv,want+rhs,16);
+    for (unsigned k=0;k<4;++k) rv[k]=av[k]*bv[k];
+    memcpy(want+out,rv,16);
+    assert(call(got+out,got+lhs,got+rhs,0,0)==(uintptr_t)(got+out));
+    assert(!memcmp(want,got,sizeof(got)));
+  }
+  assert(!munmap(entry,code.size));
+  air_machine_code_dispose(&code);
+}
+
 static void differential(Fx *x, unsigned w, uint64_t n, unsigned dstoff,
                          unsigned srcoff, unsigned otheroff, uint64_t acc,
                          int expect_vec) {
@@ -1209,6 +1243,9 @@ int main(void) {
   }
   /* The main suite always exercises the SSE2 fallback. */
   air_cpu_features_override(AIR_CPU_SSE2);
+#if defined(__linux__) && defined(__x86_64__)
+  direct_sse2_mul32();
+#endif
   negative_cases();
   build_any_all(&x,4,1,0); assert(widened(&x,&(AirFunction){0}));
   build_any_all(&x,4,0,0); assert(widened(&x,&(AirFunction){0}));

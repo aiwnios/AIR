@@ -193,6 +193,7 @@ typedef struct {
   int lane;             /* AirVecLaneOp (XOR, ADD, MIN_*, MAX_*, ADDW32, MADDW). */
   int is_signed;
   int widen_sum;        /* 32-bit unsigned -> 64-bit lanes (ADDW32). */
+  int wrap32_sum;       /* Explicit zero-extension of each low-32-bit sum. */
   int madd;             /* 16-bit masked dot product (PMADDWD). */
   int64_t scratch_off;  /* Base offset from plan->scratch. */
   unsigned bytes_total; /* Total scratch bytes for this accumulator. */
@@ -211,6 +212,7 @@ typedef struct {
   unsigned search_flip;
   unsigned acc_slot;    /* For MASK. */
   unsigned eq_expr, eq_load, eq_key; /* Exact scalar operands for MASK/SEARCH. */
+  int const_mul32;     /* Fixed low-dword multiply, eligible for SSE2 emulation. */
 } AirVpRecipe;
 
 typedef struct {
@@ -275,6 +277,7 @@ typedef struct {
   unsigned min_trip;     /* Runtime guard minimum trip count */
   int is_x64;            /* x86-64 target (allows AIR_X64_V128/V256 ops) */
   int hreduce;           /* Horizontal vector fold supported */
+  int sse2_const_mul;    /* SSE2-only planning: expand inexpensive constants. */
   int sse41;             /* SSE4.1 available */
   int needs_scratch;
   unsigned scratch_bytes;
@@ -2803,6 +2806,59 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
      * promoted width. */
     if ((v->op == AIR_MUL || is_shift) && comp_w == 1) comp_w = 2;
 
+    /* Low dword multiplication is modulo 2^32, regardless of the
+     * scalar signedness. On SSE2, very cheap constant products can use
+     * normal shift/add/sub recipes rather than a multi-instruction multiply.
+     * Each added recipe is charged normally by the VF/UF cost model. */
+    unsigned mul_src = UINT_MAX;
+    uint64_t mul_imm = 0;
+    if (v->op == AIR_MUL && comp_w == 4 && target_w == 4) {
+      if (air_cv_const(f, v->b, &mul_imm)) mul_src = v->a;
+      else if (air_cv_const(f, v->a, &mul_imm)) mul_src = v->b;
+    }
+    if (p->sse2_const_mul && mul_src != UINT_MAX) {
+      uint32_t c = (uint32_t)mul_imm;
+      uint32_t pow2 = 0;
+      int combine = -1;
+      if (c > 1 && !(c & (c - 1))) pow2 = c;
+      else if (c > 2 && !((c - 1) & (c - 2))) {
+        pow2 = c - 1; combine = AIR_LANE_ADD;
+      } else if (c > 1 && c != UINT32_MAX && !((c + 1) & c)) {
+        pow2 = c + 1; combine = AIR_LANE_SUB;
+      }
+      if (pow2) {
+        AirVpOpnd val;
+        if (!air_vp_lower_expr(ctx, mul_src, 4, (AirVpOpnd){0}, &val, depth + 1)) return 0;
+        unsigned bi = air_vp_add_bcast(p, f, UINT_MAX, (unsigned)__builtin_ctz(pow2), 4, 1, 0);
+        if (bi == UINT_MAX) return 0;
+        AirVpOpnd dst = pref_dst;
+        if (dst.kind == AIR_VPO_NONE) {
+          unsigned t = air_vp_alloc_temp(p);
+          if (t == UINT_MAX) return 0;
+          dst = (AirVpOpnd){AIR_VPO_TEMP, t};
+        }
+        AirVpOpnd shifted = dst;
+        if (combine >= 0) {
+          unsigned t = air_vp_alloc_temp(p);
+          if (t == UINT_MAX) return 0;
+          shifted = (AirVpOpnd){AIR_VPO_TEMP, t};
+        }
+        if (!air_vp_emit_recipe(p, (AirVpRecipe){.kind = AIR_VPR_BIN,
+              .dst = shifted, .lhs = val, .rhs = {AIR_VPO_BCAST, bi},
+              .width = 4, .lane = AIR_LANE_SHL})) return 0;
+        if (combine >= 0 && !air_vp_emit_recipe(p, (AirVpRecipe){.kind = AIR_VPR_BIN,
+              .dst = dst, .lhs = shifted, .rhs = val,
+              .width = 4, .lane = combine})) return 0;
+        if (id >= ctx->blk_start && id - ctx->blk_start < AIR_CV_MAX_BODY &&
+            dst.kind == AIR_VPO_TEMP) {
+          ctx->val_opnd[id - ctx->blk_start] = dst;
+          ctx->val_width[id - ctx->blk_start] = 4;
+        }
+        *out = dst;
+        return 1;
+      }
+    }
+
     AirVpOpnd lo, ro;
     if (is_shift) {
       if (comp_w == 1) return 0;
@@ -2849,7 +2905,7 @@ static int air_vp_lower_expr(AirVpLowerCtx *ctx, unsigned id, unsigned target_w,
     }
     if (!air_vp_emit_recipe(p, (AirVpRecipe){
           .kind = AIR_VPR_BIN, .dst = op_dst, .lhs = lo, .rhs = ro,
-          .width = comp_w, .lane = lane, .bit = bit}))
+          .width = comp_w, .lane = lane, .bit = bit, .const_mul32 = mul_src != UINT_MAX}))
       return 0;
 
     if (comp_w > target_w) {
@@ -3213,6 +3269,23 @@ static int air_vp_build_if_conv(const AirFunction *f, const AirAaFacts *facts,
   return p->nrecipes > 0 && air_vp_check_legality(f, p);
 }
 
+/* Strip only copies and exact low-32-bit zero extensions. Repeated
+ * frontend canonicalizations have the same low bits and zero high bits;
+ * no other extension (including SEXT or a smaller truncation) is accepted. */
+static unsigned air_vp_wrap32_core(const AirFunction *f, unsigned id, int *wrapped) {
+  for (unsigned k = 0; k < 8; ++k) {
+    const AirValue *v = &f->v[id];
+    if (air_int_width(v->type) != 64) break;
+    if (v->op == AIR_ZEXT && v->aux == 4) {
+      if (wrapped) *wrapped = 1;
+    } else if (v->op != AIR_COPY) {
+      break;
+    }
+    id = v->a;
+  }
+  return id;
+}
+
 /* Build recipes for a straight-line loop body (multi-statement maps, fills,
  * mixed-width conversions, reductions, any/all masks, early-exit search). */
 static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
@@ -3423,12 +3496,30 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
 
     /* Direct reduction: XOR / ADD / MIN / MAX. */
     const AirValue *x = &f->v[f->v[acc_set].a];
-    int lane = -1, widen_sum = 0, red_signed = 0;
+    int lane = -1, widen_sum = 0, red_signed = 0, wrap32_sum = 0;
+    /* The C frontend stores a modulo-32 sum as an explicit zero extension
+     * of a 64-bit add. It is safe to reassociate the low 32 bits, but not
+     * to retain carries in the scalar accumulator across the vector/tail
+     * boundary. Never strip arbitrary extensions: e.g. a 16-bit intermediate
+     * truncation or sign extension has different observable semantics. */
+    int saw_wrap = 0;
+    unsigned core = air_vp_wrap32_core(f, f->v[acc_set].a, &saw_wrap);
+    if (saw_wrap && width == 4 && !load_signed &&
+        air_int_width(f->vars[acc_slot].type) == 64 &&
+        f->v[core].op == AIR_ADD && air_int_width(f->v[core].type) == 64) {
+      x = &f->v[core];
+      wrap32_sum = 1;
+    }
     if (x->op == AIR_XOR || x->op == AIR_ADD) {
-      if (!((x->a == loads[0] && x->b == acc_read) ||
-            (x->b == loads[0] && x->a == acc_read))) return 0;
+      unsigned lhs = x->a, rhs = x->b;
+      if (wrap32_sum) {
+        lhs = air_vp_wrap32_core(f, lhs, NULL);
+        rhs = air_vp_wrap32_core(f, rhs, NULL);
+      }
+      if (!((lhs == loads[0] && rhs == acc_read) ||
+            (rhs == loads[0] && lhs == acc_read))) return 0;
       lane = x->op == AIR_ADD ? AIR_LANE_ADD : AIR_LANE_XOR;
-      if (x->op == AIR_ADD && width != 8) {
+      if (x->op == AIR_ADD && width != 8 && !wrap32_sum) {
         if (width != 4 || load_signed) return 0;
         widen_sum = 1;
         lane = AIR_LANE_ADDW32_LO;
@@ -3464,7 +3555,7 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
     if (ai == UINT_MAX) return 0;
     p->reds[0] = (AirVpRed){
       .acc_slot = acc_slot, .width = width, .lane = lane,
-      .is_signed = red_signed, .widen_sum = widen_sum
+      .is_signed = red_signed, .widen_sum = widen_sum, .wrap32_sum = wrap32_sum
     };
     p->nreds = 1;
     p->needs_scratch = 1;
@@ -3687,7 +3778,8 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
     case AIR_LANE_MADDW_LO: case AIR_LANE_MADDW_HI:
       return !wide && r->width == 2;
     case AIR_LANE_MUL:
-      return r->width == 2 || (r->width == 4 && tm->has_mul32);
+      return r->width == 2 || (r->width == 4 && (tm->has_mul32 ||
+               (tm->is_x64 && !wide && r->const_mul32)));
     case AIR_LANE_MIN_U: case AIR_LANE_MAX_U:
       return r->width == 1 || (!tm->is_x64 && (r->width == 2 || r->width == 4));
     case AIR_LANE_MIN_S: case AIR_LANE_MAX_S:
@@ -3736,7 +3828,11 @@ static unsigned air_vp_recipe_cost(const AirVpTargetModel *tm,
     case AIR_LANE_ADD: case AIR_LANE_SUB: case AIR_LANE_SUBUS:
     case AIR_LANE_FADD: case AIR_LANE_FSUB:
       return tm->vec_lane;
-    case AIR_LANE_MUL: case AIR_LANE_FMUL:
+    case AIR_LANE_MUL:
+      /* SSE2 fallback has two PMULUDQ, shuffles, a GPR round trip,
+       * two extra input loads and no unaligned memory-form multiply. */
+      return r->width == 4 && !tm->has_mul32 ? tm->vec_mul * 3u : tm->vec_mul;
+    case AIR_LANE_FMUL:
       return tm->vec_mul;
     case AIR_LANE_FDIV:
       return tm->vec_mul * 3;
@@ -3788,7 +3884,7 @@ static unsigned air_vp_estimate_values(const AirVpPlan *p, unsigned vec_bytes,
   v += uf * per_chunk + 12;
   /* fold block */
   for (unsigned i = 0; i < p->nreds; ++i)
-    v += 16 + 10 * uf * (vec_bytes / 16);
+    v += 16 + 10 * uf * (vec_bytes / 16) + p->reds[i].wrap32_sum;
   (void)vf;
   return v;
 }
@@ -4698,6 +4794,8 @@ static void air_vp_emit_fold_one_scalar(AirFunction *w, const AirVpPlan *p,
       }
     }
   }
+  if (rd->wrap32_sum)
+    acc = air_vec_emit(w, (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = acc, .aux = 4});
   air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = acc,
                              .imm = rd->acc_slot});
 }
@@ -4775,6 +4873,8 @@ static void air_vp_emit_fold(AirFunction *w, const AirVpPlan *p) {
                                          .a = cmp, .b = acc, .c = v});
       }
     }
+    if (rd->wrap32_sum)
+      acc = air_vec_emit(w, (AirValue){.op = AIR_ZEXT, .type = AIR_U64, .a = acc, .aux = 4});
     air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64, .a = acc,
                                .imm = rd->acc_slot});
   }
@@ -5144,6 +5244,7 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
         continue;
       }
     }
+    p.sse2_const_mul = tm.is_x64 && !tm.has_mul32;
     int ok = prebuilt ? 1
                       : (p.has_if_conv ? air_vp_build_if_conv(f, &aa_facts, have_aa, &p)
                                        : air_vp_build_straight(f, &aa_facts, have_aa, &p));

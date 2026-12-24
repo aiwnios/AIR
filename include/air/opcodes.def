@@ -141,3 +141,6 @@ AIR_OPCODE(AIR_X64_V256_MOVEMASK, x64_v256_movemask)
 AIR_OPCODE(AIR_V128_LOAD, v128_load)
 AIR_OPCODE(AIR_V128_STORE, v128_store)
 AIR_OPCODE(AIR_V128_BIN_RR, v128_bin_rr)
+
+/* Native x64 rotate-right immediate, aux = width in bits << 8 | count. */
+AIR_OPCODE(AIR_X64_ROR_IMM, x64_ror_imm)

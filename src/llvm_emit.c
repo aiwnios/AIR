@@ -1059,6 +1059,25 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
                   i, ta, i, tb, i, tc, i, i, i, i, i, vop, i, i, i, i, i, ta);
         break;
       }
+      case AIR_X64_ROR_IMM: {
+        unsigned width=(unsigned)v->aux>>8,count=(unsigned)v->aux&255;
+        unsigned ta=++tmp_seq;
+        lb_coerce_to_i64(&buf,ta,v->a,f->v[v->a].type);
+        if(width==32){
+          lb_printf(&buf,"  %%rotin%u = trunc i64 %%ci%u to i32\n"
+                        "  %%rotr%u = lshr i32 %%rotin%u, %u\n"
+                        "  %%rotl%u = shl i32 %%rotin%u, %u\n"
+                        "  %%rotout%u = or i32 %%rotr%u, %%rotl%u\n"
+                        "  %%v%u = zext i32 %%rotout%u to i64\n",
+                       i,ta,i,i,count,i,i,32-count,i,i,i,i,i);
+        }else{
+          lb_printf(&buf,"  %%rotr%u = lshr i64 %%ci%u, %u\n"
+                        "  %%rotl%u = shl i64 %%ci%u, %u\n"
+                        "  %%v%u = or i64 %%rotr%u, %%rotl%u\n",
+                       i,ta,count,i,ta,64-count,i,i,i);
+        }
+        break;
+      }
       case AIR_X64_CTZ:
       case AIR_X64_TZCNT: {
         unsigned bytes = (unsigned)v->aux;

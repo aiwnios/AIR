@@ -93,6 +93,17 @@ int main(void) {
   air_emit_llvm_intrinsics(f);
 
   emit_text_fn(f,
+      "air 3\nfn r32 u64 u64\nblock 0\n"
+      "0 = arg u64 0 0 0 0 0\n"
+      "1 = x64_ror_imm u64 0 0 0 8197 0\nret 1\n",
+      "air_r32", 0);
+  emit_text_fn(f,
+      "air 3\nfn r64 u64 u64\nblock 0\n"
+      "0 = arg u64 0 0 0 0 0\n"
+      "1 = x64_ror_imm u64 0 0 0 16385 0\nret 1\n",
+      "air_r64", 0);
+
+  emit_text_fn(f,
       "fn sum i64 i64 %n\n"
       "    .reg .s64 %sum;\n"
       "    .reg .pred %more;\n"
@@ -126,6 +137,10 @@ int main(void) {
 
   assert(strstr(ir, "define dso_local i64 @air_sum_loop(i64 %p0) \"frame-pointer\"=\"all\" noredzone {") != NULL);
   assert(strstr(ir, "define dso_local double @air_fma_like(double %p0, double %p1, double %p2) \"frame-pointer\"=\"all\" {") != NULL);
+  assert(strstr(ir, "lshr i32 %rotin1, 5") != NULL);
+  assert(strstr(ir, "shl i32 %rotin1, 27") != NULL);
+  assert(strstr(ir, "zext i32 %rotout1 to i64") != NULL);
+  assert(strstr(ir, "shl i64 ") != NULL);
   assert(strstr(ir, "fmul double") != NULL);
   assert(strstr(ir, "fadd double") != NULL);
 

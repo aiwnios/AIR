@@ -244,6 +244,14 @@ if(AIR_BUILD_TESTS)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/vplan_promoted_key.py"
       "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
     set_tests_properties(air_c23_vplan_promoted_key PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_vplan_sse2_constmul COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/vplan_sse2_constmul.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_vplan_sse2_constmul PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_vplan_wrap32_sum COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/vplan_wrap32_sum.py"
+      "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+    set_tests_properties(air_c23_vplan_wrap32_sum PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME air_c23_native_volatile_record COMMAND "${Python3_EXECUTABLE}" -B
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_volatile_record.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_volatile_record PROPERTIES SKIP_RETURN_CODE 77)
@@ -817,6 +825,9 @@ if(AIR_BUILD_TESTS)
         "${CMAKE_CURRENT_BINARY_DIR}/aircc")
       add_test(NAME air_c23_branchy_inline COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/branchy_inline.py"
+        "$<TARGET_FILE:aircc>")
+      add_test(NAME air_c23_rotate_idioms COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/rotate_idioms.py"
         "$<TARGET_FILE:aircc>")
       add_test(NAME air_c23_native_callbacks COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_callbacks.py"

@@ -648,7 +648,7 @@ static int x64_leaf_var_homes(const AirFunction *f, const AirAllocation *a,
       break;
     case AIR_NOP: case AIR_IMM: case AIR_COPY:
     case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR: case AIR_XOR:
-    case AIR_NEG: case AIR_BNOT: case AIR_X64_CTZ: case AIR_X64_BSR32: case AIR_X64_BSR64: case AIR_SEXT: case AIR_ZEXT:
+    case AIR_NEG: case AIR_BNOT: case AIR_X64_ROR_IMM: case AIR_X64_CTZ: case AIR_X64_BSR32: case AIR_X64_BSR64: case AIR_SEXT: case AIR_ZEXT:
     case AIR_ICMP: case AIR_SELECT: case AIR_ZERO:
       break;
     default: return 0;
@@ -3723,6 +3723,14 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_store_result_gpr(s, a, L, i, dst);
         break;
       }
+      case AIR_X64_ROR_IMM: {
+        unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:L->tmp0;
+        unsigned lhs=x64_read_gpr(s,f,a,L,v->a,dst);
+        x64_mov(s,dst,lhs);
+        x64_ror_imm(s,dst,(unsigned)v->aux>>8,(unsigned)v->aux&255);
+        x64_store_result_gpr(s,a,L,i,dst);
+        break;
+      }
       case AIR_X64_CTZ: {
         unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
         unsigned src = x64_read_gpr(s, f, a, L, v->a, dst);
@@ -4499,6 +4507,33 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           break;
         }
         int accumulate=((unsigned)v->aux&AIR_LANE_ACCUMULATE)!=0;
+        if (lane==AIR_LANE_MUL && v->imm==4 && !(f->target_features&AIR_FEATURE_SSE4_1)) {
+          /* SSE2 PMULUDQ produces qword products from even dwords. Compute
+           * even/odd lanes separately, pack low dwords through a reserved
+           * GPR (dst's address is materialized last), then interleave.
+           * No memory-form alignment assumption and no writes to the
+           * destination until all input reads are complete, even on alias. */
+          unsigned lhs=x64_read_gpr(s,f,a,L,accumulate?v->a:v->b,L->tmp1);
+          unsigned rhs=x64_read_gpr(s,f,a,L,accumulate?v->b:v->c,L->tmp2);
+          unsigned x=x64_xmm_tmp0, y=x64_xmm_tmp1;
+          x64_movdqu_ldst(s,x,lhs,0,0);
+          x64_movdqu_ldst(s,y,rhs,0,0);
+          x64_pd_op(s,0xf4,x,y);                /* p0/p2 qword products */
+          x64_pd_op_imm(s,0x70,x,x,0x88);       /* low dwords p0,p2 */
+          x64_movq_f2i(s,L->tmp0,x,0);
+          x64_movdqu_ldst(s,x,lhs,0,0);
+          x64_movdqu_ldst(s,y,rhs,0,0);
+          x64_pd_op_imm(s,0x70,x,x,0xf5);       /* input lanes 1,1,3,3 */
+          x64_pd_op_imm(s,0x70,y,y,0xf5);
+          x64_pd_op(s,0xf4,x,y);                /* p1/p3 qword products */
+          x64_pd_op_imm(s,0x70,x,x,0x88);
+          x64_movq_i2f(s,y,L->tmp0,0);
+          x64_pd_op(s,0x62,y,x);                /* p0,p1,p2,p3 (punpckldq) */
+          unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          x64_movdqu_ldst(s,y,dst,0,1);
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
         unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         unsigned lhs=x64_read_gpr(s,f,a,L,accumulate?v->a:v->b,L->tmp1);
         unsigned rhs=x64_read_gpr(s,f,a,L,accumulate?v->b:v->c,L->tmp2);

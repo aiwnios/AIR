@@ -140,7 +140,7 @@ static inline unsigned air_x64_icache_value_bytes(const AirFunction *f,
     return 5;
   case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U: case AIR_FSQRT:
     return 6;
-  case AIR_X64_CTZ: case AIR_X64_TZCNT: case AIR_X64_BSR32:
+  case AIR_X64_ROR_IMM: case AIR_X64_CTZ: case AIR_X64_TZCNT: case AIR_X64_BSR32:
   case AIR_X64_BSR64: case AIR_X64_BMI:
     return 5;
   default: return 4;

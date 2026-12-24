@@ -120,7 +120,7 @@ typedef struct {
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_promoted;
   unsigned inner_promoted;
-  bool inner_mem2reg;
+  bool inner_mem2reg,rotate_idioms;
   bool rematerialize_frame;
   bool wasm_table; /* function address taken or indirect call lowered */
   bool wasm_object; /* relocatable Wasm object output */
@@ -701,6 +701,59 @@ static bool cir_try_shared_binary(Fn *s,const CirInst *i,unsigned a,unsigned b,
   return true;
 }
 #endif
+/* Select from typed CIR before allocation, not from already-assigned x86
+ * registers. Bound search to 16 preceding same-block instructions. Other
+ * users of either shift/input remain valid; ordinary DCE removes dead legs. */
+static const CirInst *rotate_def(const CirBlock *b,size_t k,CirId id){
+  if(!id)return NULL;
+  size_t end=k>16?k-16:0;
+  for(size_t n=k;n>end;){--n;if(b->inst[n].id==id)return &b->inst[n];}
+  return NULL;
+}
+static bool rotate_word(CirType t,unsigned w){
+  return t.kind==CIR_INT&&t.flags==CIR_UNSIGNED&&t.bits==w&&t.size==w/8;
+}
+static bool rotate_count(const CirBlock *b,size_t k,CirId id,unsigned w,unsigned *n){
+  const CirInst *d=rotate_def(b,k,id);
+  if(d&&d->op==CIR_CAST&&rotate_word(d->type,w))d=rotate_def(b,(size_t)(d-b->inst),d->a);
+  if(!d||d->op!=CIR_CONST||d->type.kind!=CIR_INT||!d->type.bits||d->type.bits>64||
+     d->type.flags&~CIR_UNSIGNED||!d->imm||d->imm>=w||
+     (d->type.bits<64&&d->imm>=(UINT64_C(1)<<d->type.bits))||
+     (!(d->type.flags&CIR_UNSIGNED)&&d->imm>=(UINT64_C(1)<<(d->type.bits-1))))return false;
+  *n=(unsigned)d->imm;return true;
+}
+static bool rotate_input(Fn *s,const CirBlock *b,size_t k,CirId a,CirId z,unsigned w){
+  if(!rotate_word(s->values[a].type,w)||!rotate_word(s->values[z].type,w))return false;
+  if(a==z)return true; /* immutable typed SSA value, including ordinary reads */
+  const CirInst *l=rotate_def(b,k,a),*r=rotate_def(b,k,z);
+  if(!l||!r||l->op!=CIR_LOAD||r->op!=CIR_LOAD||l->a!=r->a||
+     s->values[l->a].private_bytes!=w/8)return false;
+  /* Distinct loads must be of the very same private, full-width local.
+     Do not cross effects, memory writes, calls or opaque operations. */
+  if(l>r){const CirInst *tmp=l;l=r;r=tmp;}
+  for(const CirInst *p=l+1;p<r;++p)
+    switch(p->op){
+      case CIR_CONST:case CIR_CAST:case CIR_SHL:case CIR_SHR:break;
+      default:return false;
+    }
+  return true;
+}
+static bool lower_rotate(Fn *s,const CirBlock *b,size_t k,unsigned *out){
+  const CirInst *i=&b->inst[k];
+  unsigned w=i->type.bits;
+  if(!s->rotate_idioms||i->op!=CIR_OR||(w!=32&&w!=64)||!rotate_word(i->type,w))return false;
+  const CirInst *r=rotate_def(b,k,i->a),*l=rotate_def(b,k,i->b);
+  if(!r||!l)return false;
+  if(r->op==CIR_SHL){const CirInst *p=r;r=l;l=p;}
+  if(r->op!=CIR_SHR||l->op!=CIR_SHL||!rotate_word(r->type,w)||!rotate_word(l->type,w))return false;
+  unsigned rc,lc;
+  if(!rotate_count(b,(size_t)(r-b->inst),r->b,w,&rc)||
+     !rotate_count(b,(size_t)(l-b->inst),l->b,w,&lc)||rc+lc!=w||
+     !rotate_input(s,b,k,r->a,l->a,w))return false;
+  s->stored_local=0;
+  *out=put(s,AIR_X64_ROR_IMM,AIR_U64,get(s,r->a),0,(int)((w<<8)|rc),0);
+  return true;
+}
 static unsigned lower(Fn *s,const CirInst *i) {
   if(s->stored_local){
     bool forward=i->op==CIR_LOAD&&s->stored_local==i->a&&same_forwarded_type(s->stored_type,i->type);
@@ -1613,6 +1666,8 @@ static void translate(Fn *s) {
         continue;
       }
 #endif
+      unsigned rotated;
+      if(lower_rotate(s,b,k,&rotated)){save(s,i->id,rotated);continue;}
 #if AIR_EXPERIMENTAL_SHARED_CIR_PHI
       unsigned lowered=phi.count?cir_phi_lower(s,i,&phi,phi_slots,cfg_first+(uint32_t)k):lower(s,i);
       save(s,i->id,lowered);
@@ -2776,6 +2831,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
       s.dispatch_homes=options->dispatch_homes&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.block_provenance=options->block_provenance&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
+      s.rotate_idioms=options->rotate_idioms&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&
+        !options->debug_input&&!options->async_unwind&&!s.src->noipa&&!(options->loop_vectorize&&options->use_avx);
       s.inner_mem2reg=options->inner_mem2reg&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.indirect_mem2reg=options->indirect_mem2reg;
       s.rematerialize_frame=s.forward_local_stores&&!options->debug_input&&

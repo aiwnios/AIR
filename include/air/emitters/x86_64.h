@@ -238,6 +238,14 @@ static inline void x64_shift_cl(X64Stream *s, unsigned ext, unsigned dst) {
   x64_put(s, 0xd3, 1);
   x64_put(s, 0xc0u | ((ext & 7u) << 3) | (dst & 7u), 1);
 }
+static inline void x64_ror_imm(X64Stream *s,unsigned dst,unsigned bits,unsigned count) {
+  if(dst>=16||(bits!=32&&bits!=64)||!count||count>=bits){s->failed=1;return;}
+  if(bits==64)x64_put(s,x64_rex(0,dst),1);
+  else if(dst>=8)x64_put(s,0x41,1);
+  x64_put(s,0xc1,1);
+  x64_put(s,0xc8u|(dst&7u),1);
+  x64_put(s,count,1);
+}
 static inline void x64_shift_imm(X64Stream *s, unsigned ext, unsigned dst, uint8_t sh) {
   if (dst >= 16) { s->failed = 1; return; }
   x64_put(s, x64_rex(0, dst), 1);

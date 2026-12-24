@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #undef NDEBUG
 #include "air/air.h"
+#include "air/block_ir.h"
+#include "air/bc_vm.h"
 #include "air/bytecode.h"
 #include "air/interpret.h"
 #include "air/text.h"
@@ -430,9 +432,64 @@ static void udiv_umod_ops(void) {
   air_text_free(tp);
 }
 
+/* The native opcode is pure, width-correct, and has checked modes even
+ * when manually supplied through full AIR IR. Compare all legal immediate
+ * counts to an independent bit-by-bit oracle, plus invalid-mode rejection. */
+static void rotate_immediate_ops(void) {
+  AirValue val[]={
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_X64_ROR_IMM,.type=AIR_U64,.a=0},
+  };
+  AirBlock blk[]={{.end=2,.exit=AIR_RET,.result=1}};
+  uint8_t abi[]={0};
+  AirFunction f={AIR_LITERAL(val,blk),.param_f64=abi,.argc=1};
+  const uint64_t xs[]={0,1,UINT64_MAX,UINT64_C(0x8000000000000000),
+                       UINT64_C(0x1234567887654321),UINT64_C(0x80000000)};
+  for(unsigned w=32;w<=64;w+=32)for(unsigned n=1;n<w;n++){
+    val[1].aux=(int)((w<<8)|n);
+    assert(air_valid(&f));
+    AirBytecodeBuffer bc={0};AirBytecodeError be={0};
+    assert(air_bytecode_encode(&f,&bc,&be)!=AIR_BYTECODE_OK);
+    air_bytecode_buffer_dispose(&bc);
+    AirInterpretStatus err=AIR_INTERPRET_INVALID;
+    AirVmConfig cfg={.mode=AIR_VM_MODE_INTERPRET};
+    AirBcVm *vm=air_vm_create(&cfg,&err);
+    unsigned idx=0;
+    assert(vm&&err==AIR_INTERPRET_OK);
+    assert(air_vm_add_function(vm,&f,"rotate",NULL,AIR_U64,&idx)==AIR_INTERPRET_OK);
+#if defined(__linux__) && defined(__x86_64__) && !defined(AIR_INTERPRET_TEST_NO_JIT)
+    size_t code_size;
+    void *mem=jit(&f,&code_size);
+    uint64_t (*fn)(uint64_t)=mem;
+#endif
+    for(unsigned k=0;k<AIR_ARRAY_COUNT(xs);k++){
+      uint64_t a=xs[k],out=0,want=0;
+      for(unsigned bit=0;bit<w;bit++)want|=((a>>((bit+n)%w))&1u)<<bit;
+      assert(air_fold_un(val[1].op,val[1].aux,a,&out)&&out==want);
+      assert(air_vm_exec(vm,idx,&a,1,8,&out,NULL)==AIR_INTERPRET_OK&&out==want);
+      /* The portable scalar profile deliberately does not admit native opcodes. */
+      assert(air_interpret_scalar(&f,&a,1,8,&out)==AIR_INTERPRET_UNSUPPORTED);
+#if defined(__linux__) && defined(__x86_64__) && !defined(AIR_INTERPRET_TEST_NO_JIT)
+      assert(fn(a)==want);
+#endif
+    }
+#if defined(__linux__) && defined(__x86_64__) && !defined(AIR_INTERPRET_TEST_NO_JIT)
+    munmap(mem,code_size);
+#endif
+    air_vm_free(vm);
+  }
+  int bad[]={0,32<<8,(32<<8)|32,(64<<8)|64,(16<<8)|1,-1};
+  for(unsigned k=0;k<AIR_ARRAY_COUNT(bad);k++){
+    uint64_t a=1,out=99;val[1].aux=bad[k];
+    assert(!air_valid(&f));
+    assert(!air_fold_un(val[1].op,val[1].aux,a,&out)&&out==99);
+  }
+}
+
 int main(void) {
   loop_text();
   word_ops();
+  rotate_immediate_ops();
   udiv_umod_ops();
   rejects();
   bytecode_golden();

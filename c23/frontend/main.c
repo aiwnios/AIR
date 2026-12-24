@@ -110,6 +110,7 @@ int main(int argc,char **argv) {
   int march_seq=-1, avx_on_seq=-1, avx_off_seq=-1, avx2_on_seq=-1, avx2_off_seq=-1, opt_seq=0;
   int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
   int inline_small=-1;
+  int rotate_idioms=-1;
   bool inline_branchy=false;
   bool fixed_memory_builtins=false,freestanding_memory=false;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
@@ -398,6 +399,8 @@ int main(int argc,char **argv) {
     }
     else if (!strcmp(a,"--air-inline-branchy")) inline_branchy=true;
     else if (!strcmp(a,"--no-air-inline-branchy")) inline_branchy=false;
+    else if (!strcmp(a,"--air-rotate-idioms")) rotate_idioms=1;
+    else if (!strcmp(a,"--no-air-rotate-idioms")) rotate_idioms=0;
     else if (!strcmp(a,"-finline-small-functions")) inline_small=1;
     else if (!strcmp(a,"-fno-inline-small-functions")||!strcmp(a,"-fno-inline")) inline_small=0;
     else if (!strcmp(a,"--prune-orphan-statics")) prune_orphan_statics=true;
@@ -633,6 +636,7 @@ int main(int argc,char **argv) {
   /* The scoped pass only runs on optimized CIR: the -O2 tier gate applies
      even to an explicit switch. Above the gate, an explicit setting selects
      the pass instead of the tier default. */
+  cir_options.rotate_idioms=opt_tier>=2&&rotate_idioms>0;
   cir_options.scoped_mem2reg=opt_tier>=2 &&
     (scoped_mem2reg>0 || (!scoped_mem2reg && !cir_options.scalar_mem2reg));
   if(shared_ssa>0&&!opt_tier)

@@ -268,6 +268,7 @@ static const AirSchedOpCost agner_x64[AIR_OP_COUNT] = {
   /* CALL near: 2 macro-ops, 2/cycle; long result latency. */
   [AIR_CALL] = {10, 8, 2, UNIT_ALU},
   /* BSF plus zero repair; BSR/TZCNT/BMI; CRC32 r,r. */
+  [AIR_X64_ROR_IMM] = {1, 1, 1, UNIT_ALU},
   [AIR_X64_CTZ] = {2, 2, 2, UNIT_ALU},
   [AIR_X64_BSR32] = {1, 1, 1, UNIT_ALU},
   [AIR_X64_BSR64] = {1, 1, 1, UNIT_ALU},

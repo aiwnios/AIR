@@ -279,6 +279,9 @@ static const char *full_validate(Program *p) {
       case AIR_X64_BMI:case AIR_X64_TZCNT:
         if(!air_x64_bmi_mode_valid(v))return "invalid x64 bmi operand mode";
         break;
+      case AIR_X64_ROR_IMM:
+        if(!air_x64_ror_mode_valid(v->aux))return "invalid x64 rotate immediate";
+        break;
       case AIR_X64_CTZ:
         if (v->aux != 4 && v->aux != 8) return "invalid x64 ctz width";
         break;
