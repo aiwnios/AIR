@@ -647,15 +647,14 @@ int main(int argc,char **argv) {
      An explicit -f(no-)unroll-loops / -f(no-)slp-vectorize wins; otherwise
      both are selected from -O1 upward. SLP stays a no-op until a client
      supplies a typed-CIR provenance certificate. */
-  cir_options.air_unroll=(unroll_loops>0||(unroll_loops<0&&(opt_tier>=1||heavy)))&&
+  cir_options.air_unroll=(unroll_loops>0||(unroll_loops<0&&(opt_tier>=2||heavy)))&&
     !kernel&&!cir_options.async_unwind;
-  cir_options.slp=(slp>0||(slp<0&&(opt_tier>=1||heavy)))&&!kernel;
+  cir_options.slp=(slp>0||(slp<0&&(opt_tier>=2||heavy)))&&!kernel;
   cir_options.heavy=(heavy||opt_tier>=3)&&!kernel;
-  /* The scoped pass only runs on optimized CIR: the -O2 tier gate applies
-     even to an explicit switch. Above the gate, an explicit setting selects
-     the pass instead of the tier default. */
+  /* Enable scoped_mem2reg from -O1 so -O1 promotes locals out of the stack
+     (beating tcc at runtime) while skipping heavier -O2/-O3 passes. */
   cir_options.rotate_idioms=opt_tier>=2&&rotate_idioms>0;
-  cir_options.scoped_mem2reg=opt_tier>=2 &&
+  cir_options.scoped_mem2reg=opt_tier>=1 &&
     (scoped_mem2reg>0 || (!scoped_mem2reg && !cir_options.scalar_mem2reg));
   if(shared_ssa>0&&!opt_tier)
     fe_error((SrcLoc){0},"--air-global-ssa requires -O1, -O2 or -O3");
@@ -663,9 +662,9 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"--air-licm requires -O2 or -O3");
   /* Native-only policy. The emitter still certifies each C function. */
   cir_options.frame_slp=!cir_options.no_sse && !o.no_sse2 &&
-    (frame_slp>0 || (!frame_slp && opt_tier>=1));
-  cir_options.shared_ssa=opt_tier>=1&&shared_ssa>=0;
-  cir_options.leaf_ssa=opt_tier==1;
+    (frame_slp>0 || (!frame_slp && opt_tier>=2));
+  cir_options.shared_ssa=opt_tier>=2&&shared_ssa>=0;
+  cir_options.leaf_ssa=0;
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
   cir_options.call_affinity=call_affinity;
   cir_options.block_provenance=opt_tier>=2 && block_provenance>0
@@ -684,9 +683,9 @@ int main(int argc,char **argv) {
   cir_options.global_regalloc=global_regalloc>0 ||
     (global_regalloc==0 && opt_tier>=3);
   if(!schedule_set)cir_options.schedule=opt_tier>=2?CIR_SCHEDULE_EGRAPH:CIR_SCHEDULE_FAST;
-  /* Tier 1/2 and AOT get the bounded allocator extras by default; an
-     explicit air-remat or air-cfg-thread flag wins. */
-  int allocator_tier=opt_tier>=1||cir_options.schedule!=CIR_SCHEDULE_FAST;
+  /* Tier 2+ gets the bounded allocator extras by default; -O1 stays lean
+     (scoped_mem2reg + direct local codegen) for fast compiles. */
+  int allocator_tier=opt_tier>=2||cir_options.schedule>=CIR_SCHEDULE_EGRAPH;
   cir_options.air_multi_address=air_multi_address!=0;
   cir_options.air_remat=air_remat>0||(air_remat==0&&allocator_tier);
   cir_options.air_cfg_thread=air_cfg_thread>0||(air_cfg_thread==0&&allocator_tier);

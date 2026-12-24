@@ -1488,7 +1488,7 @@ static int air_vp_countdown_zext_at_least(const AirFunction *f,unsigned id,unsig
   for(unsigned k=0;k<8;++k){
     const AirValue *v=&f->v[id];
     if(v->op==AIR_COPY){id=v->a;continue;}
-    if(v->op==AIR_ZEXT){if(v->aux<width)return 0;id=v->a;continue;}
+    if(v->op==AIR_ZEXT){if(v->aux<(int)width)return 0;id=v->a;continue;}
     if(v->op==AIR_SEXT)return 0;
     return 1;
   }

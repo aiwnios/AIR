@@ -728,7 +728,7 @@ static void parse(Options *o, const Args *a) {
         else if (host_matches_triple(o->target_triple)) push(&o->frontend,"--sysroot=/");
     }
     if(o->sibling_at_level)push(&o->frontend,"--prune-orphan-statics");
-    if(o->optimize){
+    if(o->optimize || o->basic_opt){
         push(&o->frontend,"--optimize-switches");
         push(&o->frontend,"--forward-local-stores");
         push(&o->frontend,"--prefer-c-fallthrough");
