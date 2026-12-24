@@ -620,8 +620,7 @@ static int risc_promote_vars(RiscLayout *l) {
       else frame_gpr_used |= 1u << l->frame_regs[i].reg;
     }
     int leaf_free = (f->ncalls == 0 && !f->is_vararg && !f->npins);
-    int allow_caller_saved = (!f->is_vararg && !f->npins);
-    if (allow_caller_saved) {
+    if (leaf_free) {
       RiscArgs used = {0};
       for (unsigned i = 0; i < f->argc; i++)
         risc_arg(&l->abi, l->s->rv, &used, f->param_f64[i]);
@@ -837,7 +836,7 @@ static int risc_promote_vars(RiscLayout *l) {
               forbidden |= 1u << (unsigned)a->var_reg[nb];
           }
         }
-        int xcall = (crosses_call[best >> 6] & (1ULL << (best & 63))) != 0;
+        int xcall = !leaf_free || ((crosses_call[best >> 6] & (1ULL << (best & 63))) != 0);
         int chosen = -1, chosen_cs = 0;
         if (is_fp) {
           if (!xcall) {
