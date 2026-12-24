@@ -2776,19 +2776,11 @@ static int generate(Emitter *e) {
     return reject(e, "e2k does not support physical register variables or inline assembly");
   if (f->nvars > AIR_MAX_VALUES || !air_optimize(f, &e->a))
     return reject(e, "e2k AIR optimization failed");
-  /* E2K already runs a full 6-wide post-RA VLIW packet scheduler (e2k_sched.c).
-   * Run pre-RA e-graph + scheduling on non-trivial AOT leaf functions (e.g.
-   * Mat4x4MulXYZ) and fast pre-RA scheduling on JIT functions (zero bootstrap
-   * compile-time cost), skipping large multi-call AOT functions where pre-RA
-   * latency stretching bloats live ranges and slows bootstrap by ~20%. */
-  if (f->is_aot) {
-    if (!f->ncalls && f->nv >= 24 &&
-        !air_schedule(f, &e->a, AIR_TARGET_E2K, AIR_SCHED_MODE_EGRAPH, NULL))
-      return reject(e, "e2k AIR pre-RA scheduling failed");
-  } else if (f->nv >= 24 &&
-             !air_schedule(f, &e->a, AIR_TARGET_E2K, AIR_SCHED_MODE_FAST, NULL)) {
-    return reject(e, "e2k AIR pre-RA scheduling failed");
-  }
+  /* E2K already runs a dedicated 6-wide post-RA VLIW packet scheduler
+   * (e2k_sched.c) with linear-size O(N) token-chain dependencies and
+   * hyperblock IFCONV. Live Elbrus-8SV (e2k E8C2) profiling showed pre-RA
+   * sched.c added +16% compile time with zero bundle/IPC gain, so skip
+   * pre-RA scheduling entirely and let e2k_sched.c own VLIW bundling. */
   if (f->e2k_opt_flags & AIR_E2K_OPT_FP_OPT) {
     /* Fold exact compile-time integer-to-float conversions (e.g. power-of-2
      * scale constants) into FP immediates so downstream pow2 FDIV->FMUL
