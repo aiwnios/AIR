@@ -1420,11 +1420,24 @@ static int air_optimizer_reserve(AirOptimizerScratch *s, size_t words,
   return 1;
 }
 
+static inline int air_diamond_pure_op(AirOp op) {
+  switch (op) {
+  case AIR_NOP: case AIR_VGET: case AIR_IMM: case AIR_ARG: case AIR_COPY:
+  case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_AND: case AIR_OR:
+  case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR: case AIR_NEG:
+  case AIR_BNOT: case AIR_ZERO: case AIR_SEXT: case AIR_ZEXT:
+  case AIR_ICMP: case AIR_SELECT:
+  case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FNEG: case AIR_FABS:
+  case AIR_FCMP:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 static inline int air_slot_diamond_shape(const AirFunction *f, unsigned k) {
   const AirBlock *b = &f->block[k];
-  return f->nvars && b->exit == AIR_JNZ && k + 3 < f->nb && b->target == k + 2 &&
-         f->block[k + 1].end - f->block[k + 1].start == 2 &&
-         f->block[k + 2].end - f->block[k + 2].start == 2;
+  return f->nvars && b->exit == AIR_JNZ && k + 1 < f->nb;
 }
 
 /* Recover an already evaluated SSA value, not a speculative slot read. A
@@ -1481,45 +1494,93 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
     if (b->exit == AIR_NEXT || b->exit == AIR_JNZ) pred[k + 1]++;
   }
   for (unsigned k = 0; k + 3 < f->nb; k++) {
-    if (!air_slot_diamond_shape(f, k) || pred[k + 1] != 1 || pred[k + 2] != 1)
+    if (f->block[k].exit != AIR_JNZ || f->block[k].target != k + 2 ||
+        pred[k + 1] != 1 || pred[k + 2] != 1)
       continue;
     AirBlock *head = &f->block[k], *no = &f->block[k + 1], *yes = &f->block[k + 2];
     if (no->exit != AIR_JMP || no->target != k + 3 ||
         (yes->exit != AIR_NEXT && !(yes->exit == AIR_JMP && yes->target == k + 3)) ||
         f->block[k + 3].exit == AIR_JNZ || air_is_float_type(f->v[head->result].type))
       continue; /* Leave constant-arm jump threading opportunities alone. */
-    unsigned p = no->start;
-    AirValue *v = f->v + p;
-    if (v[1].op != AIR_VSET ||
-        v[3].op != AIR_VSET || v[1].a != p || v[3].a != p + 2 ||
-        v[1].imm != v[3].imm || v[0].type != v[2].type ||
-        v[0].type != f->vars[v[1].imm].type || air_is_float_type(v[0].type))
+    if (no->end != yes->start) continue;
+    unsigned n1 = no->end - no->start, n2 = yes->end - yes->start;
+    if (n1 < 2 || n1 > 12 || n2 < 2 || n2 > 12) continue;
+    const AirValue *vset_no = &f->v[no->end - 1];
+    const AirValue *vset_yes = &f->v[yes->end - 1];
+    if (vset_no->op != AIR_VSET || vset_yes->op != AIR_VSET ||
+        vset_no->imm != vset_yes->imm || vset_no->aux || vset_yes->aux)
       continue;
-    if (v[0].op != AIR_IMM || v[2].op != AIR_IMM) {
-      /* Unlike literal selection, never lengthen live ranges for profiled
-       * branches or constrained functions. No arm instructions are hoisted. */
-      if (f->npins || f->block_counts || f->branch_prob || v[1].aux || v[3].aux ||
-          (v[0].type != AIR_I64 && v[0].type != AIR_U64) ||
-          v[1].type != v[0].type || v[3].type != v[0].type)
+    AirType stype = f->vars[vset_no->imm].type;
+    if (air_is_float_type(stype) ||
+        f->v[vset_no->a].type != stype || f->v[vset_yes->a].type != stype)
+      continue;
+    if (n1 == 2 && n2 == 2) {
+      unsigned p = no->start;
+      AirValue *v = f->v + p;
+      if (v[1].a != p || v[3].a != p + 2 || v[0].type != v[2].type)
         continue;
-      unsigned lhs = v[0].op == AIR_IMM && !v[0].aux ? p :
-                     air_diamond_saved_value(f, head, &v[0]);
-      unsigned rhs = v[2].op == AIR_IMM && !v[2].aux ? p+1 :
-                     air_diamond_saved_value(f, head, &v[2]);
-      if (lhs == UINT32_MAX || rhs == UINT32_MAX) continue;
-      if (lhs != p) v[0].op = AIR_NOP;
-      if (rhs == p+1) v[1] = v[2]; else v[1].op = AIR_NOP;
-      v[2] = (AirValue){.op=AIR_SELECT, .type=v[3].type, .a=head->result,
-                        .b=rhs, .c=lhs, .line=head->line};
-      v[3].a = p+2;
-    } else if (v[0].imm == v[2].imm) {
-      v[1].op = v[2].op = AIR_NOP;
-      v[3].a = p;
+      if (v[0].op != AIR_IMM || v[2].op != AIR_IMM) {
+        /* Unlike literal selection, never lengthen live ranges for profiled
+         * branches or constrained functions. No arm instructions are hoisted. */
+        if (f->npins || f->block_counts || f->branch_prob ||
+            (v[0].type != AIR_I64 && v[0].type != AIR_U64) ||
+            v[1].type != v[0].type || v[3].type != v[0].type)
+          continue;
+        unsigned lhs = v[0].op == AIR_IMM && !v[0].aux ? p :
+                       air_diamond_saved_value(f, head, &v[0]);
+        unsigned rhs = v[2].op == AIR_IMM && !v[2].aux ? p+1 :
+                       air_diamond_saved_value(f, head, &v[2]);
+        if (lhs == UINT32_MAX || rhs == UINT32_MAX) continue;
+        if (lhs != p) v[0].op = AIR_NOP;
+        if (rhs == p+1) v[1] = v[2]; else v[1].op = AIR_NOP;
+        v[2] = (AirValue){.op=AIR_SELECT, .type=v[3].type, .a=head->result,
+                          .b=rhs, .c=lhs, .line=head->line};
+        v[3].a = p+2;
+      } else if (v[0].imm == v[2].imm) {
+        v[1].op = v[2].op = AIR_NOP;
+        v[3].a = p;
+      } else {
+        v[1] = v[2];
+        v[2] = (AirValue){.op = AIR_SELECT, .type = v[0].type, .a = head->result,
+                          .b = p + 1, .c = p, .line = head->line};
+        v[3].a = p + 2;
+      }
     } else {
-      v[1] = v[2];
-      v[2] = (AirValue){.op = AIR_SELECT, .type = v[0].type, .a = head->result,
-                        .b = p + 1, .c = p, .line = head->line};
-      v[3].a = p + 2;
+      /* General pure multi-op 2-arm diamond -> branchless AIR_SELECT in place.
+       * Why: unpredictable data-dependent branches (e.g. if (x & 1) s += ...;
+       * else s ^= ...;) pay ~15 cycles/mispredict on OoO CPUs; evaluating two
+       * short pure ALU arms and selecting via cmov/csel/select eliminates
+       * branch mispredictions across every AIR target with zero IR growth. */
+      if (f->npins || air_pgo_branch_biased(f, k) ||
+          (stype != AIR_I64 && stype != AIR_U64))
+        continue;
+      int pure = 1;
+      for (unsigned j = no->start; j + 1 < no->end && pure; j++)
+        if (!air_diamond_pure_op(f->v[j].op)) pure = 0;
+      for (unsigned j = yes->start; j + 1 < yes->end && pure; j++)
+        if (!air_diamond_pure_op(f->v[j].op)) pure = 0;
+      if (!pure) continue;
+      unsigned val_no = vset_no->a;
+      unsigned val_yes = vset_yes->a;
+      uint64_t slot = vset_no->imm;
+      /* Shift yes[0..n2-2] down by 1 into the freed vset_no slot so
+       * yes->end - 2 holds AIR_SELECT and yes->end - 1 holds AIR_VSET. */
+      unsigned y_lo = yes->start, y_hi = yes->end - 1;
+      for (unsigned j = y_lo; j < y_hi; j++) {
+        AirValue mv = f->v[j];
+        int ar = air_arity(mv.op);
+        if (ar >= 1 && mv.a >= y_lo) mv.a--;
+        if (ar >= 2 && mv.b >= y_lo) mv.b--;
+        if (ar == 3 && mv.c >= y_lo) mv.c--;
+        f->v[j - 1] = mv;
+      }
+      if (val_yes >= y_lo) val_yes--;
+      unsigned sel_id = y_hi - 1;
+      f->v[sel_id] = (AirValue){.op = AIR_SELECT, .type = stype,
+                                .a = head->result, .b = val_yes, .c = val_no,
+                                .line = head->line};
+      f->v[y_hi] = (AirValue){.op = AIR_VSET, .type = stype,
+                              .a = sel_id, .imm = slot, .line = head->line};
     }
     head->end = no->start = no->end = yes->start = yes->end;
     head->exit = no->exit = yes->exit = AIR_NEXT;
@@ -1531,6 +1592,137 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
      * it has an incoming edge from inside the region we just consumed. */
     pred[k + 3]--;
     k += 2;
+  }
+
+  /* General non-adjacent pure 2-arm diamond if-conversion (e.g. C/HolyC
+   * if/else inside loops where the arms sit after the loop header/latch).
+   * Rebuilds f->v contiguously in O(N) so b[k].start == b[k-1].end stays
+   * strictly valid, then unreachable-block cleanup drops the emptied arms. */
+  if (f->npins || f->ncalls || f->vcap < f->nv) return;
+  for (unsigned k = 0; k < f->nb; k++) {
+    AirBlock *head = &f->block[k];
+    if (head->exit != AIR_JNZ || k + 1 >= f->nb ||
+        air_pgo_branch_biased(f, k) ||
+        air_is_float_type(f->v[head->result].type))
+      continue;
+    unsigned yes_k = head->target;
+    unsigned fall_k = k + 1;
+    unsigned no_k = fall_k;
+    int fall_tramp = 0;
+    if (fall_k < f->nb && pred[fall_k] == 1 &&
+        f->block[fall_k].start == f->block[fall_k].end &&
+        f->block[fall_k].exit == AIR_JMP) {
+      no_k = f->block[fall_k].target;
+      fall_tramp = 1;
+    }
+    if (yes_k >= f->nb || no_k >= f->nb || yes_k == no_k ||
+        yes_k == k || no_k == k || pred[yes_k] != 1 || pred[no_k] != 1)
+      continue;
+    AirBlock *yes = &f->block[yes_k], *no = &f->block[no_k];
+    unsigned n1 = no->end - no->start, n2 = yes->end - yes->start;
+    if (n1 < 2 || n1 > 12 || n2 < 2 || n2 > 12) continue;
+    unsigned join_no = no->exit == AIR_JMP ? no->target
+                     : no->exit == AIR_NEXT ? no_k + 1 : UINT32_MAX;
+    unsigned join_yes = yes->exit == AIR_JMP ? yes->target
+                      : yes->exit == AIR_NEXT ? yes_k + 1 : UINT32_MAX;
+    if (join_no == UINT32_MAX || join_no != join_yes || join_no >= f->nb ||
+        join_no == k || join_no == yes_k || join_no == no_k)
+      continue;
+    const AirValue *vset_no = &f->v[no->end - 1];
+    const AirValue *vset_yes = &f->v[yes->end - 1];
+    if (vset_no->op != AIR_VSET || vset_yes->op != AIR_VSET ||
+        vset_no->imm != vset_yes->imm || vset_no->aux || vset_yes->aux)
+      continue;
+    AirType stype = f->vars[vset_no->imm].type;
+    if ((stype != AIR_I64 && stype != AIR_U64) ||
+        f->v[vset_no->a].type != stype || f->v[vset_yes->a].type != stype)
+      continue;
+    int pure = 1;
+    for (unsigned j = no->start; j + 1 < no->end && pure; j++)
+      if (!air_diamond_pure_op(f->v[j].op)) pure = 0;
+    for (unsigned j = yes->start; j + 1 < yes->end && pure; j++)
+      if (!air_diamond_pure_op(f->v[j].op)) pure = 0;
+    if (!pure) continue;
+
+    /* Total value count stays identical: (n1-1)+(n2-1)+2 == n1+n2. */
+    AirValue *out_v = (AirValue *)malloc((size_t)f->vcap * sizeof *out_v);
+    if (!out_v) break;
+    uint64_t slot = vset_no->imm;
+    unsigned val_no_orig = vset_no->a, val_yes_orig = vset_yes->a;
+    unsigned no_lo = no->start, yes_lo = yes->start, line = head->line;
+    unsigned cur = 0;
+    for (unsigned b = 0; b < f->nb; b++) {
+      AirBlock *blk = &f->block[b];
+      unsigned old_lo = blk->start, old_hi = blk->end;
+      if (b == no_k || b == yes_k) {
+        blk->start = cur;
+        blk->end = cur;
+        blk->exit = AIR_TRAP;
+        blk->target = 0;
+        blk->result = 0;
+        continue;
+      }
+      unsigned new_lo = cur;
+      for (unsigned j = old_lo; j < old_hi; j++) {
+        AirValue mv = f->v[j];
+        int ar = air_arity(mv.op);
+        if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
+        if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
+        if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
+        out_v[cur++] = mv;
+      }
+      if (b == k) {
+        unsigned cond_id = new_lo + (blk->result - old_lo);
+        unsigned no_dst = cur;
+        for (unsigned j = 0; j + 1 < n1; j++) {
+          AirValue mv = f->v[no_lo + j];
+          int ar = air_arity(mv.op);
+          if (ar >= 1 && mv.a >= no_lo) mv.a = no_dst + (mv.a - no_lo);
+          if (ar >= 2 && mv.b >= no_lo) mv.b = no_dst + (mv.b - no_lo);
+          if (ar == 3 && mv.c >= no_lo) mv.c = no_dst + (mv.c - no_lo);
+          out_v[cur++] = mv;
+        }
+        unsigned yes_dst = cur;
+        for (unsigned j = 0; j + 1 < n2; j++) {
+          AirValue mv = f->v[yes_lo + j];
+          int ar = air_arity(mv.op);
+          if (ar >= 1 && mv.a >= yes_lo) mv.a = yes_dst + (mv.a - yes_lo);
+          if (ar >= 2 && mv.b >= yes_lo) mv.b = yes_dst + (mv.b - yes_lo);
+          if (ar == 3 && mv.c >= yes_lo) mv.c = yes_dst + (mv.c - yes_lo);
+          out_v[cur++] = mv;
+        }
+        unsigned val_no = no_dst + (val_no_orig - no_lo);
+        unsigned val_yes = yes_dst + (val_yes_orig - yes_lo);
+        unsigned sel_id = cur++;
+        out_v[sel_id] = (AirValue){.op = AIR_SELECT, .type = stype,
+                                   .a = cond_id, .b = val_yes, .c = val_no, .line = line};
+        out_v[cur++] = (AirValue){.op = AIR_VSET, .type = stype,
+                                  .a = sel_id, .imm = slot, .line = line};
+        blk->start = new_lo;
+        blk->end = cur;
+        blk->exit = AIR_JMP;
+        blk->target = join_no;
+        blk->result = 0;
+      } else {
+        if (air_exit_has_value(blk->exit))
+          blk->result = new_lo + (blk->result - old_lo);
+        blk->start = new_lo;
+        blk->end = cur;
+      }
+    }
+    free(f->v);
+    f->v = out_v;
+    f->nv = cur;
+    if (fall_tramp) {
+      f->block[fall_k].exit = AIR_TRAP;
+      f->block[fall_k].target = 0;
+      pred[fall_k] = 0;
+    }
+    exit_var[k] = exit_var[no_k] = exit_var[yes_k] = UINT32_MAX;
+    pred[no_k] = 0; pred[yes_k] = 0;
+    pred[join_no]--;
+    for (unsigned b = 0; b < f->nb; b++)
+      air_liveness_block(f, a, &f->block[b]);
   }
 }
 

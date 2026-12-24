@@ -3114,7 +3114,29 @@ static int schedule_window_apter64(const AirFunction *f,
         if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
           APTER_ADD_EDGE(loads[l].node, i, 0, 1);
-      if (nstores < SCHED_APTER_MAX) stores[nstores++] = ma;
+      /* Transitive collapse: an opaque store (unknown address, no alias proof
+       * or CIR hazard certificate) already depends on every prior load and
+       * store in the window, so later accesses only need an edge to this store.
+       * This keeps memory-heavy blocks O(N) instead of O(N^2). */
+      if (!cert && !ma.is_frame && (!aa || (!ma.acc.root_clean && !ma.acc.type_tag))) {
+        nloads = 0;
+        nstores = 0;
+        stores[nstores++] = ma;
+      } else {
+        /* Same exact frame range overwrites the prior store's transitive edge. */
+        int replaced = 0;
+        if (ma.is_frame && !cert) {
+          for (unsigned s = 0; s < nstores; s++) {
+            if (stores[s].is_frame && stores[s].off == ma.off &&
+                stores[s].width == ma.width) {
+              stores[s] = ma;
+              replaced = 1;
+              break;
+            }
+          }
+        }
+        if (!replaced && nstores < SCHED_APTER_MAX) stores[nstores++] = ma;
+      }
     } else if (mk == MEM_RMW) {
       MemAccess ma = {0};
       ma.node = i;
@@ -3642,7 +3664,26 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
           ok = dag_add_edge(&d, loads[l].node, i, 0);
-      if (nstores < SCHED_MEM_TRACK_MAX) stores[nstores++] = ma;
+      /* Transitive collapse: opaque store subsumes all prior loads/stores,
+       * keeping large CSR windows O(N) instead of O(N^2) in edges and time. */
+      if (!cert && !ma.is_frame && (!aa || (!ma.acc.root_clean && !ma.acc.type_tag))) {
+        nloads = 0;
+        nstores = 0;
+        stores[nstores++] = ma;
+      } else {
+        int replaced = 0;
+        if (ma.is_frame && !cert) {
+          for (unsigned s = 0; s < nstores; s++) {
+            if (stores[s].is_frame && stores[s].off == ma.off &&
+                stores[s].width == ma.width) {
+              stores[s] = ma;
+              replaced = 1;
+              break;
+            }
+          }
+        }
+        if (!replaced && nstores < SCHED_MEM_TRACK_MAX) stores[nstores++] = ma;
+      }
     } else if (mk == MEM_RMW) {
       MemAccess ma = {0};
       ma.node = i;

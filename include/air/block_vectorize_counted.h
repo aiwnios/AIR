@@ -208,7 +208,7 @@ typedef struct {
   int lane;             /* AirVecLaneOp, or -1 for AIR_V128_BIN_MEM. */
   AirVecBitOp bit;      /* Bitwise op when lane < 0. */
   unsigned cmp_aux;     /* For AIR_VPR_CMP: 0..9. */
-  int mask_any, mask_ne;
+  int mask_any, mask_ne, mask_count, mask_wrap32;
   unsigned search_flip;
   unsigned acc_slot;    /* For MASK. */
   unsigned eq_expr, eq_load, eq_key; /* Exact scalar operands for MASK/SEARCH. */
@@ -3457,13 +3457,21 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
     unsigned base;
     if (!air_vp_address(f, ld->a, p->index, width, p, &base)) return 0;
 
-    /* any/all mask reduction: acc = acc OR/AND (a[i] EQ/NE k). */
+    /* any/all/count mask reduction:
+     *   acc = acc OR/AND (a[i] EQ/NE k)   (width 1, 2, 4)
+     *   acc = acc + (a[i] EQ/NE k)        (width 1, optional 32-bit wrap) */
     {
-      const AirValue *raw = &f->v[air_cv_core(f, f->v[acc_set].a)];
-      if ((raw->op == AIR_OR || raw->op == AIR_AND) && width != 8) {
+      int saw_mw = 0;
+      unsigned mcore = air_vp_wrap32_core(f, f->v[acc_set].a, &saw_mw);
+      const AirValue *raw = &f->v[air_cv_core(f, saw_mw ? mcore : f->v[acc_set].a)];
+      int is_count = (raw->op == AIR_ADD && width == 1 &&
+                      air_int_width(f->vars[acc_slot].type) == 64);
+      if ((is_count || (!saw_mw && (raw->op == AIR_OR || raw->op == AIR_AND) && width != 8))) {
         unsigned cid = UINT_MAX;
-        if (air_cv_core(f, raw->a) == acc_read) cid = raw->b;
-        else if (air_cv_core(f, raw->b) == acc_read) cid = raw->a;
+        unsigned ra = saw_mw ? air_vp_wrap32_core(f, raw->a, NULL) : air_cv_core(f, raw->a);
+        unsigned rb = saw_mw ? air_vp_wrap32_core(f, raw->b, NULL) : air_cv_core(f, raw->b);
+        if (ra == acc_read) cid = rb;
+        else if (rb == acc_read) cid = ra;
         if (cid != UINT_MAX) {
           const AirValue *cond = &f->v[air_cv_core(f, cid)];
           if (cond->op == AIR_ICMP &&
@@ -3484,6 +3492,8 @@ static int air_vp_build_straight(const AirFunction *f, const AirAaFacts *facts,
                     .rhs = {AIR_VPO_BCAST, bi}, .width = width, .lane = -1,
                     .mask_any = raw->op == AIR_OR,
                     .mask_ne = cond->aux == AIR_CC_NE,
+                    .mask_count = is_count,
+                    .mask_wrap32 = saw_mw,
                     .acc_slot = acc_slot, .eq_expr = other == cond->a ? cond->b : cond->a,
                     .eq_load = loads[0], .eq_key = other}))
                 return 0;
@@ -3875,7 +3885,7 @@ static unsigned air_vp_estimate_values(const AirVpPlan *p, unsigned vec_bytes,
   unsigned per_chunk = 2 + p->naccesses * 3;
   for (unsigned r = 0; r < p->nrecipes; ++r) {
     switch (p->recipes[r].kind) {
-    case AIR_VPR_MASK: per_chunk += 14; break;
+    case AIR_VPR_MASK: per_chunk += p->recipes[r].mask_count ? 28 : 14; break;
     case AIR_VPR_SEARCH: per_chunk += 18; break;
     case AIR_VPR_REDUCE: per_chunk += (p->nreds && (p->reds[0].widen_sum || p->reds[0].madd)) ? 10 : 6; break;
     default: per_chunk += 5; break;
@@ -4647,6 +4657,45 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
         if (r->mask_ne)
           mm = air_vec_emit(w, (AirValue){.op = AIR_XOR, .type = AIR_U64, .a = mm,
               .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = full})});
+        if (r->mask_count) {
+          /* Branchless 32-bit SWAR popcount on the 16/32-bit byte match mask
+           * from pmovmskb/vpmovmskb (no POPCNT ISA requirement):
+           *   x = mm - ((mm >> 1) & 0x55555555)
+           *   x = (x & 0x33333333) + ((x >> 2) & 0x33333333)
+           *   cnt = (((x + (x >> 4)) & 0x0f0f0f0f) * 0x01010101 >> 24) & 0x3f */
+          unsigned s1 = air_vec_emit(w, (AirValue){.op = AIR_SHR, .type = AIR_U64, .a = mm,
+              .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 1})});
+          unsigned m1 = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64, .a = s1,
+              .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0x55555555u})});
+          unsigned x1 = air_vec_emit(w, (AirValue){.op = AIR_SUB, .type = AIR_U64, .a = mm, .b = m1});
+          unsigned c33 = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0x33333333u});
+          unsigned x2a = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64, .a = x1, .b = c33});
+          unsigned s2 = air_vec_emit(w, (AirValue){.op = AIR_SHR, .type = AIR_U64, .a = x1,
+              .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 2})});
+          unsigned x2b = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64, .a = s2, .b = c33});
+          unsigned x2 = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = x2a, .b = x2b});
+          unsigned s4 = air_vec_emit(w, (AirValue){.op = AIR_SHR, .type = AIR_U64, .a = x2,
+              .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 4})});
+          unsigned x4 = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64, .a = x2, .b = s4});
+          unsigned x4m = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64, .a = x4,
+              .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0x0f0f0f0fu})});
+          unsigned prod = air_vec_emit(w, (AirValue){.op = AIR_MUL, .type = AIR_U64, .a = x4m,
+              .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0x01010101u})});
+          unsigned sh24 = air_vec_emit(w, (AirValue){.op = AIR_SHR, .type = AIR_U64, .a = prod,
+              .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 24})});
+          unsigned cnt = air_vec_emit(w, (AirValue){.op = AIR_AND, .type = AIR_U64, .a = sh24,
+              .b = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64, .imm = 0x3fu})});
+          unsigned acc = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
+                                                    .imm = r->acc_slot});
+          unsigned merged = air_vec_emit(w, (AirValue){.op = AIR_ADD, .type = AIR_U64,
+                                                       .a = acc, .b = cnt});
+          if (r->mask_wrap32)
+            merged = air_vec_emit(w, (AirValue){.op = AIR_ZEXT, .type = AIR_U64,
+                                                .a = merged, .aux = 4});
+          air_vec_emit(w, (AirValue){.op = AIR_VSET, .type = AIR_U64,
+                                     .a = merged, .imm = r->acc_slot});
+          break;
+        }
         unsigned zero = air_vec_emit(w, (AirValue){.op = AIR_IMM, .type = AIR_U64});
         unsigned cond = r->mask_any
             ? air_vec_emit(w, (AirValue){.op = AIR_ICMP, .type = AIR_BOOL,
