@@ -391,6 +391,16 @@ static inline void x64_lea_sum(X64Stream *s, unsigned dst, unsigned base, unsign
   x64_put(s, 0x8d, 1);
   x64_mem_idx(s, dst, base, index);
 }
+static inline void x64_lea_mul_359(X64Stream *s, unsigned dst, unsigned lhs,
+                                   unsigned scale, int wide) {
+  if (dst >= 16 || lhs >= 16 || (lhs & 7u) == 4u || scale < 1u || scale > 3u) {
+    s->failed = 1;
+    return;
+  }
+  x64_put_rex_opt(s, wide, dst, lhs, lhs);
+  x64_put(s, 0x8d, 1);
+  x64_mem_scaled(s, dst, lhs, lhs, scale);
+}
 static inline unsigned x64_lea_rip(X64Stream *s, unsigned dst) {
   if (dst >= 16) { s->failed = 1; return 0; }
   x64_put(s, x64_rex(dst, 0), 1);

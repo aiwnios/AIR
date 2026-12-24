@@ -3797,7 +3797,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned lhs = x64_read_gpr(s, f, a, L, op_lhs, dst);
           int32_t imm = (int32_t)(int64_t)f->v[op_rhs].imm;
           if (v->op == AIR_MUL) {
-            x64_imul_imm(s, dst, lhs, imm, wide);
+            if ((imm == 3 || imm == 5 || imm == 9) && (lhs & 7u) != 4u &&
+                x64_lea_available()) {
+              unsigned scale = imm == 3 ? 1u : imm == 5 ? 2u : 3u;
+              x64_lea_mul_359(s, dst, lhs, scale, wide);
+            } else {
+              x64_imul_imm(s, dst, lhs, imm, wide);
+            }
           } else if (v->op == AIR_ADD &&
                      air_x64_target_x64_add_imm_lea(f->v[op_rhs].imm) &&
                      x64_lea_available() && x64_cost_lea_displacement(dst, lhs)) {
