@@ -796,11 +796,14 @@ static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
        !cinline_body_writes(p->fn->body,v))cbind_value(c,v,0);
     else cbind(c,v);
   }
+  const Var *outer_unroll=c->unroll_index;
+  c->unroll_index=NULL;
   if(p->effect)cexpr(c,p->effect->expr);
   CV which=p->assembly?casm_with_immediates(c,p->assembly,p):0;
   CV result=p->structured?cinline_cfg_lower(c,call,p):
     p->assembly&&p->assembly->assembly->labels.len?
     cinline_goto(c,call,p,which):cinline_result(c,call,p->ret);
+  c->unroll_index=outer_unroll;
 #if AIR_EXPERIMENTAL_C23_HOME_VECTOR
   chome_restore(c,outer,outer_count);
 #else

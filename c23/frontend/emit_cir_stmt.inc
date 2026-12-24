@@ -197,20 +197,29 @@ static bool cunroll_body(const Stmt *s,const Var *v,unsigned *budget){
   return true;
 }
 static bool cunroll_int(Type *t){
-  return t->kind==TY_INT&&t->rank==3&&t->bits==32&&!t->uns&&
+  return t&&t->kind==TY_INT&&(t->bits==32||t->bits==64)&&
          !t->is_const&&!t->is_volatile&&!t->is_atomic;
 }
 static const Expr *cunroll_literal(const Expr *e){
   while(e&&cunroll_int(e->type)&&e->kind==X_CAST)e=e->a;
   return e&&cunroll_int(e->type)&&e->kind==X_INT?e:NULL;
 }
-/* Narrow, non-evaluating recognizer for signed int literals, including
+/* Narrow, non-evaluating recognizer for integer literals, including
    the simple arithmetic found in INT_MIN/INT_MAX test bounds. */
 static bool cunroll_bound(const Expr *e,int64_t *out,unsigned depth){
   if(!e||!depth||!cunroll_int(e->type))return false;
   int64_t a,b;
   switch(e->kind){
-  case X_INT:*out=(int32_t)e->integer;return true;
+  case X_INT:
+    if(e->type->uns){
+      if(e->integer>(uint64_t)INT32_MAX)return false;
+      *out=(int64_t)e->integer;
+    }else if(e->type->bits==32){
+      *out=(int32_t)e->integer;
+    }else{
+      *out=(int64_t)e->integer;
+    }
+    break;
   case X_CAST:return cunroll_bound(e->a,out,depth-1);
   case X_NEG:
     if(!cunroll_bound(e->a,&a,depth-1))return false;
@@ -224,21 +233,45 @@ static bool cunroll_bound(const Expr *e,int64_t *out,unsigned depth){
   }
   return *out>=INT32_MIN&&*out<=INT32_MAX;
 }
-typedef struct { const Var *index; int64_t start; int step; } CExactIndex;
+typedef struct { const Var *index; int64_t start; int step; bool outer_var; } CExactIndex;
+static bool cunroll_addr_expr(const Expr *e,const Var *v){
+  for(;e;e=e->next){
+    if(e->kind==X_ADDR&&cinline_mentions(e->a,v))return true;
+    if(cunroll_addr_expr(e->a,v)||cunroll_addr_expr(e->b,v)||cunroll_addr_expr(fe_expr_c(e),v))return true;
+  }
+  return false;
+}
+static bool cunroll_addr_stmt(const Stmt *s,const Var *v){
+  for(;s;s=s->next){
+    if(cunroll_addr_expr(s->expr,v)||cunroll_addr_expr(s->step,v)||
+       (s->var&&cunroll_addr_expr(s->var->initializer,v))||
+       cunroll_addr_stmt(s->initial,v)||cunroll_addr_stmt(s->body,v)||
+       cunroll_addr_stmt(s->other,v))return true;
+  }
+  return false;
+}
 static int64_t cexact_loop(const Stmt *s,unsigned *cost,CExactIndex *index){
   if(s->kind!=S_FOR||s->label)return 0;
   const Stmt *d=s->initial;
   if(d&&d->kind==S_BLOCK&&!d->next)d=d->body;
-  if(!d||d->kind!=S_DECL||d->next||!d->var||!d->var->initializer)return 0;
-  Var *v=d->var;
+  if(!d||d->next)return 0;
+  Var *v=NULL;
+  const Expr *init_expr=NULL;
+  bool outer_var=false;
+  if(d->kind==S_DECL&&d->var&&d->var->initializer){
+    v=d->var;init_expr=d->var->initializer;
+  }else if(d->kind==S_EXPR&&d->expr&&d->expr->kind==X_ASSIGN&&!d->expr->integer&&
+           d->expr->a&&d->expr->a->kind==X_VAR&&d->expr->b){
+    v=d->expr->a->var;init_expr=d->expr->b;outer_var=true;
+  }else return 0;
   const Expr *test=s->expr,*step=s->step;
   if(v->kind!=V_OBJECT||!v->local||v->tls||v->register_name||!cunroll_int(v->type)||
      !test||!cunroll_var(test->a,v)||!step||!cunroll_var(step->a,v))return 0;
   int64_t lo,hi,n=0;
   if(index){
-    if(!cunroll_bound(v->initializer,&lo,8)||!cunroll_bound(test->b,&hi,8))return 0;
+    if(!cunroll_bound(init_expr,&lo,8)||!cunroll_bound(test->b,&hi,8))return 0;
   }else{
-    const Expr *start=cunroll_literal(v->initializer),*limit=cunroll_literal(test->b);
+    const Expr *start=cunroll_literal(init_expr),*limit=cunroll_literal(test->b);
     if(!start||!limit)return 0;
     lo=(int32_t)start->integer;hi=(int32_t)limit->integer;
   }
@@ -255,7 +288,7 @@ static int64_t cexact_loop(const Stmt *s,unsigned *cost,CExactIndex *index){
   unsigned nodes=64;
   if(!cunroll_body(s->body,v,&nodes))return 0;
   *cost=68-nodes;
-  if(index)*index=(CExactIndex){v,lo,up?1:-1};
+  if(index)*index=(CExactIndex){v,lo,up?1:-1,outer_var};
   return n;
 }
 /* Filter nonlocal entry and frame observers before considering a loop.
@@ -303,14 +336,25 @@ static bool cunroll_scalar_expr(const Expr *e,const Var *v){
   for(;e;e=e->next){
     Type *t=e->type;
     if(!t||t->is_volatile||t->is_atomic||p_is_vm(fe_expr_of_type(e)))return false;
-    if(!((fe_is_integer(t)&&t->bits<=64)||t->kind==TY_PTR||t->kind==TY_ARRAY))return false;
+    if(e->kind==X_CALL){
+      if(!(t->kind==TY_VOID||(fe_is_integer(t)&&t->bits<=64)||t->kind==TY_FLOAT||t->kind==TY_PTR))
+        return false;
+      const Expr *tgt=e->a;
+      while(tgt&&(tgt->kind==X_CAST||tgt->kind==X_ADDR))tgt=tgt->a;
+      if(!tgt||tgt->kind!=X_VAR||tgt->var->kind!=V_FUNCTION||!tgt->var->internal||
+         !tgt->var->body||tgt->var->has_nested||!tgt->var->attrs||
+         !tgt->var->attrs->always_inline||tgt->var->attrs->returns_twice)return false;
+      if(!cunroll_scalar_expr(e->b,v))return false;
+      continue;
+    }
+    if(!((fe_is_integer(t)&&t->bits<=64)||t->kind==TY_FLOAT||t->kind==TY_PTR||t->kind==TY_ARRAY))return false;
     switch(e->kind){
     case X_VAR:
       if(e->var->kind!=V_OBJECT||e->var->register_name)return false;
       break;
-    case X_INT:case X_DEREF:case X_FIELD:case X_INDEX:case X_CAST:
+    case X_INT:case X_FLOAT:case X_DEREF:case X_FIELD:case X_INDEX:case X_CAST:
     case X_NEG:case X_BNOT:case X_NOT:case X_ADD:case X_SUB:case X_MUL:
-    case X_SHL:case X_SHR:case X_AND:case X_XOR:case X_OR:
+    case X_SHL:case X_SHR:case X_AND:case X_XOR:case X_OR:case X_COMMA:
     case X_LT:case X_LE:case X_GT:case X_GE:case X_EQ:case X_NE:
       break;
     case X_ASSIGN:
@@ -341,17 +385,24 @@ static bool cunroll_for(CL *c,const Stmt *s){
      consuming all of it even when each iteration is tiny. */
   if(n<2||n>(int64_t)c->unroll_max_trip||(uint64_t)n*cost>c->unroll_budget||
      iv.index->cleanup_fn||iv.index->native_immediate_alias||iv.index->block_static||
-     iv.index->is_constexpr||iv.index->inferred_vm||!cunroll_scalar_body(s->body,iv.index))return false;
+     iv.index->is_constexpr||iv.index->inferred_vm||
+     (iv.outer_var&&cunroll_addr_stmt(c->fn->body,iv.index))||
+     !cunroll_scalar_body(s->body,iv.index))return false;
   c->unroll_budget-=(unsigned)n*cost;
   /* The exact analysis proved the initial and final values fit signed int.
-     The loop-declared object has no observable identity or writes from the
-     body; no need to materialize its initializer or step after cloning. */
+     For a loop-declared object (S_DECL), it dies at loop exit. For an outer
+     C89 variable (S_EXPR), materialize its exact final value after the
+     unrolled body so post-loop reads remain C-conformant. */
   c->unroll_index=iv.index;
   for(unsigned k=0;k<(unsigned)n;k++){
     c->unroll_value=iv.start+(int64_t)k*iv.step;
     cstmt(c,s->body);
   }
   c->unroll_index=NULL;
+  if(iv.outer_var){
+    CV final_v=cint(c,iv.index->type,(uint64_t)(iv.start+n*iv.step),s->loc);
+    cstore(c,iv.index->type,chome(c,iv.index),final_v,s->loc);
+  }
   return true;
 }
 /* Form two straight-line traces by duplicating a cheap return tail at

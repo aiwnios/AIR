@@ -632,7 +632,7 @@ int main(int argc,char **argv) {
   cir_options.air_unroll=(unroll_loops>0||(unroll_loops<0&&(opt_tier>=1||heavy)))&&
     !kernel&&!cir_options.async_unwind;
   cir_options.slp=(slp>0||(slp<0&&(opt_tier>=1||heavy)))&&!kernel;
-  cir_options.heavy=heavy&&!kernel;
+  cir_options.heavy=(heavy||opt_tier>=3)&&!kernel;
   /* The scoped pass only runs on optimized CIR: the -O2 tier gate applies
      even to an explicit switch. Above the gate, an explicit setting selects
      the pass instead of the tier default. */
@@ -964,7 +964,7 @@ int main(int argc,char **argv) {
   CirModule module={.fp_contract=o.fp_contract&&!cir_options.no_sse&&o.target==FE_TARGET_X86_64,
                     .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
                     .fp_contract_private_array=o.fp_contract&&o.target==FE_TARGET_X86_64,
-                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.inline_branchy=inline_branchy&&opt_tier>=3&&o.target==FE_TARGET_X86_64&&!kernel&&!debug&&!emit_llvm_ir&&!cir_options.async_unwind,.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=96,.peel_loops=peel_loops,.trace_tails=trace_tails};
+                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.inline_branchy=inline_branchy&&opt_tier>=3&&o.target==FE_TARGET_X86_64&&!kernel&&!debug&&!emit_llvm_ir&&!cir_options.async_unwind,.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=opt_tier>=2?2048:96,.peel_loops=peel_loops,.trace_tails=trace_tails};
   /* Fast-scheduled C AOT may have is_aot == 0; never infer frontend
      intent from that backend scheduling switch. Other producers opt in
      by explicit function policy, not by sharing this emitter. */

@@ -214,12 +214,12 @@ static void plan_scoped_mem2reg(Fn *s) {
     free(queued);free(wq);
     if(nw)goto done;
   }
-  /* With computed gotos or SysV x64 persistent homes, the must-def closure
-     above already proves a value is defined at every read and local_use
-     rejected every escape/partial/volatile use, so call-crossing entry locals
-     stay eligible for global regalloc (callee-saved homes or private slots)
-     instead of being forced onto the stack by cold assert/malloc calls. */
-  int relax_calls=relax||(s->target==CIR_TARGET_X86_64&&!s->src->ms_abi);
+  /* With computed gotos or any non-ms_abi target, the must-def closure above
+     already proves a value is defined at every read and local_use rejected
+     every escape/partial/volatile use. Promoting all call-live entry locals
+     lets the backend keep them in registers inside call-free inner loops and
+     assign callee-saved homes or private spill slots across cold calls. */
+  int relax_calls=relax||!s->src->ms_abi;
   Bits call_live={0};
   for(unsigned q=0;q<nqueue;++q){
     unsigned b=queue[q]; const CirBlock *cb=&c->blocks[b]; Bits live={0};
