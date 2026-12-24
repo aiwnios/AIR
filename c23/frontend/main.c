@@ -120,6 +120,7 @@ int main(int argc,char **argv) {
   int slp=-1; /* -1 default: guarded SLP from -O1 when the SLP lane is linked */
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
+  int air_multi_address=0;
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0,global_regalloc=0;
   bool call_affinity=false;
   int var_home_reuse=0;
@@ -347,6 +348,8 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-cfg-cleanup"))air_cfg_cleanup=0;
     else if(!strcmp(a,"--air-graph-regalloc")) graph_regalloc=1;
     else if(!strcmp(a,"--no-air-graph-regalloc")) graph_regalloc=0;
+    else if(!strcmp(a,"--air-multi-address"))air_multi_address=1;
+    else if(!strcmp(a,"--no-air-multi-address"))air_multi_address=0;
     else if(!strcmp(a,"--air-remat"))air_remat=1;
     else if(!strcmp(a,"--no-air-remat"))air_remat=-1;
     else if(!strcmp(a,"--air-cfg-thread"))air_cfg_thread=1;
@@ -671,6 +674,7 @@ int main(int argc,char **argv) {
   /* Tier 1/2 and AOT get the bounded allocator extras by default; an
      explicit air-remat or air-cfg-thread flag wins. */
   int allocator_tier=opt_tier>=1||cir_options.schedule!=CIR_SCHEDULE_FAST;
+  cir_options.air_multi_address=air_multi_address!=0;
   cir_options.air_remat=air_remat>0||(air_remat==0&&allocator_tier);
   cir_options.air_cfg_thread=air_cfg_thread>0||(air_cfg_thread==0&&allocator_tier);
   o.no_sse=cir_options.no_sse;

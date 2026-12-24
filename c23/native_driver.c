@@ -85,6 +85,7 @@ typedef struct {
     bool air_cmov, air_local_slots, air_shared_epilogue, air_strict_aliasing, opt_stats;
     int air_cfg_cleanup;
     int indirect_mem2reg;
+    int air_multi_address;
     int air_remat, air_cfg_thread, air_icache_layout, air_fn_layout;
 } Options;
 
@@ -416,6 +417,8 @@ static void parse(Options *o, const Args *a) {
             o->wasm_object=true;
         else if (eq(s,"--air-global-ssa") || eq(s,"--no-air-global-ssa"))
             o->shared_ssa=eq(s,"--air-global-ssa")?1:-1;
+        else if (eq(s,"--air-multi-address") || eq(s,"--no-air-multi-address"))
+            o->air_multi_address=eq(s,"--air-multi-address")?1:-1;
         else if (eq(s,"--air-remat") || eq(s,"--no-air-remat"))
             o->air_remat=eq(s,"--air-remat")?1:-1;
         else if (eq(s,"--air-cfg-thread") || eq(s,"--no-air-cfg-thread"))
@@ -739,6 +742,7 @@ static void parse(Options *o, const Args *a) {
         push(&o->frontend,o->shared_ssa>0?"--air-global-ssa":"--no-air-global-ssa");
     if(o->shared_licm)
         push(&o->frontend,o->shared_licm>0?"--air-licm":"--no-air-licm");
+    if(o->air_multi_address) push(&o->frontend,o->air_multi_address>0?"--air-multi-address":"--no-air-multi-address");
     if(o->air_remat) push(&o->frontend,o->air_remat>0?"--air-remat":"--no-air-remat");
     if(o->air_cfg_thread)
         push(&o->frontend,o->air_cfg_thread>0?"--air-cfg-thread":"--no-air-cfg-thread");
@@ -1540,6 +1544,7 @@ static void help(void) {
          "  --air-global-ssa / --no-air-global-ssa   Small leaves at -O1, guarded at -O2/-O3\n"
          "  --air-licm / --no-air-licm               Guarded pure loop hoisting at -O2/-O3\n"
          "  --air-remat / --no-air-remat             Rematerialize cheap spills (default at -O1+)\n"
+         "  --air-multi-address / --no-air-multi-address  Experimental pressure-neutral address reuse\n"
          "  --air-cfg-thread / --no-air-cfg-thread   Bounded CFG threading (default at -O1+)\n"
          "  --air-cmov                             Cost-model SELECT branch/cmov choice\n"
          "  --air-local-slots                      Promote private block-local frame slots\n"

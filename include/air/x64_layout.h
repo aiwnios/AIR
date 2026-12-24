@@ -403,6 +403,14 @@ static inline unsigned x64_cc_from_air(AirCc cc) {
 
 #include "x64_frame_promotion.h"
 
+/* A consumer-specific recipe. UINT_MAX index denotes a displacement-only
+ * effective address. Plans are bounded, sparse and sorted by instruction ID. */
+typedef struct {
+  unsigned at, base, index, scale;
+  int32_t disp;
+} X64MultiAddress;
+enum { X64_MULTI_ADDRESS_LIMIT = 64 };
+
 typedef struct {
   X64AbiView abi; /* Active ABI: native default or a client profile. */
   uint64_t registered_frame_slots;
@@ -446,6 +454,8 @@ typedef struct {
      so the emitter needs the same offsets object as ordinary definitions. */
   AirOffsets *remat_off;
   unsigned remat_values; /* values whose every use recomputes instead of loads */
+  X64MultiAddress multi_addresses[X64_MULTI_ADDRESS_LIMIT];
+  unsigned n_multi_addresses;
 } X64Layout;
 
 /* AIR_ARG names an incoming parameter, not the current contents of its ABI
@@ -740,7 +750,8 @@ static int x64_displaced_address(const AirFunction *f, unsigned id,
   if (v->op == AIR_SUB && f->v[v->b].op == AIR_IMM &&
       air_int_width(f->v[v->a].type) == 64) {
     /* base - 8 is the same effective address as base + (-8). */
-    int64_t d = -(int64_t)f->v[v->b].imm;
+    uint64_t bits = UINT64_C(0) - f->v[v->b].imm;
+    int64_t d = (int64_t)bits;
     if (d < INT32_MIN || d > INT32_MAX) return 0;
     *base = v->a;
     *disp = (int32_t)d;
@@ -887,6 +898,175 @@ static void x64_plan_label_dispatch(const AirFunction *f, AirAllocation *a) {
 }
 
 #endif
+
+/* Scan actual consumers (including both operand positions of STORE). AIR
+ * SSA is block-local; the last[] endpoint additionally excludes exit users.
+ * Call/opaque/barrier operations can hide uses outside ordinary arity. */
+static int x64_multi_uses(const AirFunction *f, const AirAllocation *a,
+                          const AirBlock *b, unsigned id,
+                          unsigned *uses, unsigned cap) {
+  unsigned end = a->last[id];
+  if (!end || end <= id+1 || end > b->end || end-id > 33) return -1;
+  unsigned nuses = 0;
+  for (unsigned j=id+1; j<end; ++j) {
+    const AirValue *v=&f->v[j];
+    int n=air_arity(v->op);
+    if (n<0 || v->op==AIR_CALL || v->op==AIR_RAW_ASM ||
+        v->op==AIR_BOUNDS_CHECK || v->op==AIR_X64_PAUSE ||
+        air_mem_is_volatile(v)) return -1;
+    unsigned src[]={v->a,v->b,v->c};
+    for (int k=0;k<n;++k) if (src[k]==id) {
+      if (nuses==cap || !a->last[j]) return -1;
+      uses[nuses++]=j;
+    }
+  }
+  if (!nuses || uses[nuses-1]+1!=end) return -1;
+  return (int)nuses;
+}
+
+static int x64_multi_mem(const AirFunction *f, const AirAllocation *a,
+                         unsigned m, unsigned addr) {
+  const AirValue *v=&f->v[m];
+  unsigned w=v->aux&15u;
+  return a->last[m] && air_is_scalar_memory(v->op) &&
+      !(v->aux & ~(unsigned)31) && (w==1 || w==2 || w==4 || w==8) &&
+      v->a==addr && (v->op!=AIR_STORE || v->b!=addr) &&
+      (v->op==AIR_LOAD ? air_int_width(v->type) : air_int_width(f->v[v->b].type));
+}
+
+/* The proposed extension may use a register freed by deletion of an
+ * address calculation, but must never increase the live GPR interval
+ * count even transiently. This is a conservative interval proof, not a
+ * claim that every allocator will choose the same physical registers. */
+static int x64_multi_commit(const AirFunction *f, AirAllocation *a, X64Layout *L,
+                            const AirBlock *b, const X64MultiAddress *p, unsigned np,
+                            const unsigned *kill, unsigned nk) {
+  if (L->n_multi_addresses+np>X64_MULTI_ADDRESS_LIMIT) return 0;
+  unsigned leaves[8], ends[8], nl=0, first=UINT_MAX, last=0;
+  for (unsigned k=0;k<nk;k++) {
+    if (kill[k]<b->start || kill[k]>=b->end || !a->last[kill[k]] ||
+        a->spill[kill[k]]!=-1) return 0;
+    if (kill[k]<first) first=kill[k];
+  }
+  for (unsigned j=0;j<np;j++) {
+    unsigned src[]={p[j].base,p[j].index};
+    if (p[j].at+1>last) last=p[j].at+1;
+    for (unsigned k=0;k<2;k++) {
+      unsigned id=src[k];
+      if (id==UINT_MAX) continue;
+      if (id<b->start || id>=p[j].at || !a->last[id] ||
+          a->spill[id]!=-1 || air_int_width(f->v[id].type)!=64 ||
+          f->v[id].op==AIR_IMM) return 0;
+      for (unsigned d=0;d<nk;d++) if (kill[d]==id) return 0;
+      unsigned q=0;
+      while(q<nl && leaves[q]!=id) ++q;
+      if (q==nl) { leaves[nl]=id; ends[nl++]=a->last[id]; }
+      if (ends[q]<p[j].at+1) ends[q]=p[j].at+1;
+    }
+  }
+  if (last-first>48) return 0;
+  /* Avoid crossing barriers even if an earlier shift feeds a later ADD
+   * whose immediate users alone were independently clean. */
+  for (unsigned j=first;j<last;j++) {
+    AirOp op=f->v[j].op;
+    if (air_arity(op)<0 || op==AIR_CALL || op==AIR_RAW_ASM ||
+        op==AIR_BOUNDS_CHECK || op==AIR_X64_PAUSE ||
+        air_mem_is_volatile(&f->v[j])) return 0;
+    int delta=0;
+    for(unsigned q=0;q<nl;q++) delta += j>=a->last[leaves[q]] && j<ends[q];
+    for(unsigned q=0;q<nk;q++) delta -= kill[q]<=j && j<a->last[kill[q]];
+    if(delta>0) return 0;
+  }
+  for(unsigned q=0;q<nl;q++) air_mark_use(a,leaves[q],ends[q]);
+  for(unsigned q=0;q<nk;q++) a->last[kill[q]]=0;
+  for(unsigned j=0;j<np;j++) L->multi_addresses[L->n_multi_addresses++]=p[j];
+  if(f->x64_opt_stats) {
+    f->x64_opt_stats->multi_address_groups++;
+    f->x64_opt_stats->multi_address_uses+=np;
+  }
+  return 1;
+}
+
+static int x64_multi_cmp(const void *pa,const void *pb) {
+  const X64MultiAddress *a=pa,*b=pb;
+  return a->at<b->at ? -1 : a->at>b->at;
+}
+static const X64MultiAddress *x64_multi_address_at(const X64Layout *L,unsigned at) {
+  unsigned lo=0,hi=L->n_multi_addresses;
+  while(lo<hi) {
+    unsigned m=lo+(hi-lo)/2;
+    if(L->multi_addresses[m].at<at) lo=m+1; else hi=m;
+  }
+  return lo<L->n_multi_addresses && L->multi_addresses[lo].at==at ?
+      &L->multi_addresses[lo] : NULL;
+}
+
+static void x64_plan_multi_addresses(const AirFunction *f, AirAllocation *a, X64Layout *L) {
+  if (f->nasms || f->npins || f->has_setjmp || f->x64_gnu_setjmp ||
+      f->x64_debug || f->x64_cfi || L->abi.explicit_profile || L->classic_pop) return;
+  for(unsigned k=0;k<f->nb;k++) {
+    const AirBlock *b=&f->block[k];
+    for(unsigned i=b->start;i<b->end;i++) {
+      const AirValue *v=&f->v[i];
+      if((v->op!=AIR_ADD && v->op!=AIR_SUB && v->op!=AIR_SHL) ||
+          air_int_width(v->type)!=64 || v->a==v->b || !a->last[i] ||
+          a->spill[i]!=-1) continue;
+      if(L->n_multi_addresses>=X64_MULTI_ADDRESS_LIMIT-1) goto done;
+      unsigned u[4], kill[3]={i};
+      int n=x64_multi_uses(f,a,b,i,u,4);
+      if(n<2) continue;
+      X64MultiAddress p[4];
+      if(v->op==AIR_SHL) {
+        /* Same lane*stride used for two distinct arrays. Eliminate the
+         * shift only if every ADD in turn has one ordinary memory use. */
+        if(n!=2) continue;
+        int ok=1;
+        for(int j=0;j<n;j++) {
+          X64ScaledAddress d;
+          unsigned m;
+          if(!x64_scaled_address(f,u[j],&d) || d.shift!=i ||
+              x64_multi_uses(f,a,b,u[j],&m,1)!=1 || !x64_multi_mem(f,a,m,u[j])) {
+            ok=0;break;
+          }
+          kill[j+1]=u[j];
+          p[j]=(X64MultiAddress){m,d.base,d.index,d.scale,0};
+        }
+        if(ok) x64_multi_commit(f,a,L,b,p,2,kill,3);
+        continue;
+      }
+      int ok=1;
+      for(int j=0;j<n;j++) if(!x64_multi_mem(f,a,u[j],i)) {ok=0;break;}
+      if(!ok) continue;
+      X64ScaledAddress d={.shift=UINT_MAX,.index=UINT_MAX};
+      int32_t disp=0;
+      unsigned inner, single, nk=1;
+      int disp_inner=0;
+      if(x64_struct_address(f,NULL,i,&d,&inner,&disp,&disp_inner) &&
+          x64_multi_uses(f,a,b,inner,&single,1)==1 && single==i &&
+          (d.shift==UINT_MAX ||
+            (x64_multi_uses(f,a,b,d.shift,&single,1)==1 &&
+             single==(disp_inner?i:inner)))) {
+        kill[nk++]=inner;
+        if(d.shift!=UINT_MAX) kill[nk++]=d.shift;
+      } else {
+        d=(X64ScaledAddress){.shift=UINT_MAX,.index=UINT_MAX};
+        disp=0;
+        if(!x64_displaced_address(f,i,&d.base,&disp)) {
+          if(!x64_scaled_address(f,i,&d)) continue;
+          if(d.shift!=UINT_MAX) {
+            if(x64_multi_uses(f,a,b,d.shift,&single,1)==1 && single==i)
+              kill[nk++]=d.shift;
+            else d=(X64ScaledAddress){v->a,v->b,UINT_MAX,0};
+          }
+        }
+      }
+      for(int j=0;j<n;j++) p[j]=(X64MultiAddress){u[j],d.base,d.index,d.scale,disp};
+      x64_multi_commit(f,a,L,b,p,(unsigned)n,kill,nk);
+    }
+  }
+done:
+  qsort(L->multi_addresses,L->n_multi_addresses,sizeof *L->multi_addresses,x64_multi_cmp);
+}
 
 static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
   if (f->nasms) return;
@@ -1202,6 +1382,7 @@ static int x64_remat_eligible(const AirFunction *f, const AirAllocation *a,
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic) {
   air_allocation_segments_dispose(a);
+  L->n_multi_addresses=0;
   memset(L, 0, sizeof *L);
   x64_abi_view_init(f, &L->abi);
   if (classic) {
@@ -1542,7 +1723,10 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     x64_plan_label_dispatch(f, a);
   else
 #endif
-    x64_plan_scaled_addresses(f, a);
+    {
+      if (f->x64_opt_flags & AIR_X64_OPT_MULTI_ADDRESS) x64_plan_multi_addresses(f,a,L);
+      x64_plan_scaled_addresses(f, a);
+    }
   x64_plan_masked_branches(f, a, L, classic, block_entry_labels);
 
   /* Opt-in whole-function linear scan. It fills the same reg/spill/
@@ -3186,7 +3370,7 @@ static int x64_narrow_eq_load(const AirFunction *f, const AirAllocation *a,
     return -1;
   /* Only the ordinary base+disp load arm; never bypass frame or SIB proofs. */
   int mode = a->spill[ld->a];
-  if (x64_promoted_frame_reg(f,L,ld->a) >= 0 || f->v[ld->a].op == AIR_FRAME_ADDR ||
+  if (x64_multi_address_at(L,id) || x64_promoted_frame_reg(f,L,ld->a) >= 0 || f->v[ld->a].op == AIR_FRAME_ADDR ||
       mode == AIR_FRAME_FOLDED || mode == X64_SCALED_ADDRESS ||
       mode == X64_STRUCT_ADDRESS || mode == X64_INDEX_ADDRESS) return -1;
   for (unsigned j=id+1; j<b->end; ++j)
@@ -4137,6 +4321,18 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         int width = v->aux & 0xf;
         int is_signed = (v->aux >> 4) & 1;
         int is_f64 = (v->aux >> 5) & 1;
+        const X64MultiAddress *multi=x64_multi_address_at(L,i);
+        if(multi) {
+          unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:L->tmp0;
+          unsigned base=x64_read_gpr(s,f,a,L,multi->base,L->tmp1);
+          if(multi->index==UINT_MAX) x64_load_mem(s,dst,base,multi->disp,width,is_signed);
+          else {
+            unsigned idx=x64_read_gpr(s,f,a,L,multi->index,L->tmp2);
+            x64_load_scaled_disp(s,dst,base,idx,multi->scale,width,is_signed,multi->disp);
+          }
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
         if (a->spill[v->a] == X64_SCALED_ADDRESS || a->spill[v->a] == X64_INDEX_ADDRESS ||
             a->spill[v->a] == X64_STRUCT_ADDRESS) {
           const AirValue *add = &f->v[v->a];
@@ -4207,6 +4403,13 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         }
         int width = v->aux & 0xf;
         int is_f64 = (v->aux >> 5) & 1;
+        const X64MultiAddress *multi=x64_multi_address_at(L,i);
+        if(multi) {
+          unsigned base=x64_read_gpr(s,f,a,L,multi->base,L->tmp1);
+          int idx=multi->index==UINT_MAX?-1:(int)x64_read_gpr(s,f,a,L,multi->index,L->tmp2);
+          x64_store_integer_value(s,f,a,L,&store_literal,v->b,base,idx,multi->scale,multi->disp,width);
+          break;
+        }
         if (a->spill[v->a] == X64_SCALED_ADDRESS || a->spill[v->a] == X64_INDEX_ADDRESS ||
             a->spill[v->a] == X64_STRUCT_ADDRESS) {
           const AirValue *add = &f->v[v->a];

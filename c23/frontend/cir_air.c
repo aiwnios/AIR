@@ -2862,6 +2862,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       /* The remaining AIR_X64_OPT_* policy bits are consumed by x86-64
        * codegen only; do not set them for other targets. LOCAL_SLOTS is
        * implemented in the shared optimizer and stays target-independent. */
+      if(options->air_multi_address&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_MULTI_ADDRESS;
       if(options->air_remat&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_REMAT;
       if(options->air_cfg_thread&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_CFG_THREAD;
       if(options->air_cmov&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_CMOV_COST;
@@ -3069,6 +3070,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
                 shared_stats.graph_regalloc_done,shared_stats.graph_regalloc_tried,
                 shared_stats.graph_merges,shared_stats.graph_home_defs,
                 shared_stats.graph_call_splits,shared_stats.graph_max_degree);
+      if(s.f.x64_opt_flags&AIR_X64_OPT_MULTI_ADDRESS)
+        fprintf(out,"\t# AIR x64 multi-address %s: groups=%u uses=%u\n",s.src->name,
+                shared_stats.multi_address_groups,shared_stats.multi_address_uses);
       if(s.f.x64_opt_flags&AIR_X64_OPT_REMAT)
         fprintf(out,"\t# AIR remat %s: values=%u spill_slots=%u\n",s.src->name,
                 shared_stats.remat_values,shared_stats.spill_slots);
