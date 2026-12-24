@@ -391,20 +391,21 @@ static void test_load_elimination(void) {
   assert(air_aa_facts_build(&x->f, &facts));
   unsigned forwarded = 0;
   assert(air_aa_eliminate_redundant_loads(&x->f, &facts, &forwarded));
-  assert(forwarded == 1);
+  /* pa/pb forward from entry spills ha/hb (+2) and second forwards from first (+1). */
+  assert(forwarded == 3);
   assert(x->f.v[second].op == AIR_NOP);
   assert(x->f.v[add].a == first && x->f.v[add].b == first);
   air_aa_facts_dispose(&facts);
   free(x);
 
-  /* restrict but escaped: keep. */
+  /* restrict but escaped: keep second (entry spills ha/hb still forward). */
   x = fx_new(2);
   enc = fx_load_pair(x, 1, 1);
   second = (enc >> 16) & 255;
   assert(air_aa_facts_build(&x->f, &facts));
   forwarded = 0;
   assert(air_aa_eliminate_redundant_loads(&x->f, &facts, &forwarded));
-  assert(forwarded == 0);
+  assert(forwarded == 2);
   assert(x->f.v[second].op == AIR_LOAD);
   air_aa_facts_dispose(&facts);
   free(x);
@@ -416,7 +417,7 @@ static void test_load_elimination(void) {
   assert(air_aa_facts_build(&x->f, &facts));
   forwarded = 0;
   assert(air_aa_eliminate_redundant_loads(&x->f, &facts, &forwarded));
-  assert(forwarded == 0);
+  assert(forwarded == 2);
   assert(x->f.v[second].op == AIR_LOAD);
   air_aa_facts_dispose(&facts);
   free(x);

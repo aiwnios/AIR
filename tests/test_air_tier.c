@@ -1700,6 +1700,11 @@ static void test_t2_vectorize_policy(void) {
   assert(st.promote_count == 2);
   assert(st.promote_from[0] == 0 && st.promote_to[0] == 1);
   assert(st.promote_from[1] == 1 && st.promote_to[1] == 2);
+  if (tgt == AIR_TARGET_X64_SYSV || tgt == AIR_TARGET_X64_WIN64 ||
+      tgt == AIR_TARGET_AARCH64) {
+    assert(st.promote_stats[0].vectorized_loops == 1);
+    assert(st.promote_stats[1].vectorized_loops == 4);
+  }
 
   typedef uint64_t (*FourFill)(void *, void *, void *, void *, uint64_t, uint64_t);
   FourFill fn;
@@ -1715,15 +1720,31 @@ static void test_t2_vectorize_policy(void) {
   assert(st.alloc_count == st.free_count);
 
   /* The opt-out: vectorize_loops < 0 must disable the pass at both tiers and
-   * still produce correct code. */
+   * still produce correct code. Use air_tier_compile_ex so fields appended
+   * after AirTierConfig.abi (vectorize_loops) are read. */
   build_four_fill_loops(&f, v, b, slots, pf64);
   memset(&st, 0, sizeof st);
   st.target = tgt; st.live_exec = 1;
-  cfg.vectorize_loops = -1;
-  te = air_tier_compile(tgt, &f, NULL, 0, &cfg, &host, NULL);
+  AirTierConfig opt_out_cfg;
+  air_tier_config_init(&opt_out_cfg);
+  air_tier_config_set_t0_threshold(&opt_out_cfg, 1000000);
+  air_tier_config_set_t1_threshold(&opt_out_cfg, 1000000);
+  air_tier_config_set_name(&opt_out_cfg, "four_fill_loops");
+  air_tier_config_set_vectorize_loops(&opt_out_cfg, -1);
+  AirTierHost opt_out_host;
+  air_tier_host_init(&opt_out_host);
+  air_tier_host_set_ctx(&opt_out_host, &st);
+  air_tier_host_set_alloc_code(&opt_out_host, test_alloc_code);
+  air_tier_host_set_free_code(&opt_out_host, test_free_code);
+  air_tier_host_set_flush_code(&opt_out_host, test_flush_code);
+  air_tier_host_set_on_promote(&opt_out_host, test_on_promote);
+  te = air_tier_compile_ex(tgt, &f, NULL, 0, &opt_out_cfg, sizeof opt_out_cfg,
+                           &opt_out_host, sizeof opt_out_host, NULL);
   assert(te != NULL);
   assert(air_tier_promote(te, 1));
   assert(air_tier_promote(te, 2));
+  assert(st.promote_stats[0].vectorized_loops == 0);
+  assert(st.promote_stats[1].vectorized_loops == 0);
   TEST_CAST_FN(fn, air_tier_entry_target(te));
   memset(a0, 0, sizeof a0); memset(a1, 0, sizeof a1);
   memset(a2, 0, sizeof a2); memset(a3, 0, sizeof a3);

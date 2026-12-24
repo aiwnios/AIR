@@ -327,10 +327,12 @@ static unsigned pack(AirFunction *f,const uint8_t *uses,const AirBlock *b,
   return hi + 1;
 }
 unsigned air_slp_pack_frame(AirTarget target, AirFunction *f, unsigned cert) {
+  int is_wasm = (target == AIR_TARGET_WASM64 || target == AIR_TARGET_WASM32);
   if (!(cert & AIR_SLP_PLAIN_FRAME) ||
       (cert & ~(AIR_SLP_PLAIN_FRAME | AIR_SLP_LANE_ARITH | AIR_SLP_FMA_NONTRAPPING)) || !f ||
       (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64 &&
-       target != AIR_TARGET_AARCH64) ||
+       target != AIR_TARGET_AARCH64 && !is_wasm) ||
+      (is_wasm && !(f->target_features & AIR_FEATURE_SIMD128)) ||
       !f->v || !f->block || f->argc > 128 || f->nswitches || f->nswitch_cases ||
       !f->nv || f->nv > MAX_VALUES || !f->nb || f->nb > MAX_BLOCKS ||
       f->frame_size < 16 ||
@@ -343,10 +345,12 @@ unsigned air_slp_pack_frame(AirTarget target, AirFunction *f, unsigned cert) {
   uint8_t uses[MAX_VALUES] = {0};
   if (!private_uses(f, uses))
     return 0;
-  /* Current shared lane arithmetic lowering is SSE2-only. */
+  /* Shared lane arithmetic lowering is supported on x86-64 SSE2 and Wasm SIMD128. */
   int arith = (cert & AIR_SLP_LANE_ARITH) && target != AIR_TARGET_AARCH64;
-  int fma_ok=(cert&AIR_SLP_FMA_NONTRAPPING)&&target==AIR_TARGET_X64_SYSV&&
-             (f->target_features&AIR_FEATURE_X64_FMA3_AOT);
+  int fma_ok = (cert & AIR_SLP_FMA_NONTRAPPING) &&
+               ((target == AIR_TARGET_X64_SYSV &&
+                 (f->target_features & AIR_FEATURE_X64_FMA3_AOT)) ||
+                (is_wasm && (f->target_features & AIR_FEATURE_RELAXED_SIMD)));
   unsigned packs = 0;
   for (unsigned k = 0; k < f->nb && packs < MAX_PACKS; k++) {
     const AirBlock *b = &f->block[k];

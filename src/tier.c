@@ -13,6 +13,8 @@
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
 #include "air/block_tco.h"
+#include "air/block_cfg.h"
+#include "air/block_vectorize_counted.h"
 #include "air/integer_lowering.h"
 #include "air/emitters/x86_64.h"
 #include "air/emitters/risc64.h"
@@ -67,6 +69,8 @@ struct AirTierEntry {
   uint16_t vectorize_max_values;
   uint64_t *pgo_counters;       /* Live Tier-1 counters (freed at entry_free only). */
   unsigned pgo_nblocks;         /* Number of blocks matching te->pgo_counters. */
+  unsigned *pgo_orig_map;       /* Optional T1->pre-unroll block index map. */
+  unsigned pgo_orig_nb;         /* Pre-unroll block count for pgo_orig_map. */
   AirPgoHints pgo_hints;        /* Measured Tier-2 hints (freed at entry_free). */
   uint8_t pgo_hints_ready;      /* Atomic release/acquire guard for pgo_hints. */
   AirTierTelemetry *telemetry;  /* Optional caller-owned TP-2 record. */
@@ -939,18 +943,22 @@ static void tier_publish_target(AirTierEntry *te, void *final_target, uint8_t ne
 /* Bounded known-trip unroll shared by Tier 1 and Tier 2. On success it
  * replaces only f->v/f->block (the arrays this function owns) and drops PGO
  * hints whose block indices no longer describe f. Tier 1 calls it before
- * counter instrumentation; Tier 2 calls it after the PGO-driven passes and
- * lets the static backedge synthesis below rebuild scheduling hints. */
+ * counter instrumentation and keeps an optional orig_block_map so Tier 2 can
+ * fold unrolled T1 counters back onto the pre-unroll CFG; Tier 2 calls it
+ * after PGO-driven inlining and lets static synthesis rebuild weights for the
+ * unrolled blocks. */
 static void tier_unroll_function(AirTierEntry *te, AirFunction *f,
                                  AirTierPromoteStats *stats,
                                  int *have_real_pgo, AirPgoHints *live_hints,
-                                 const AirUnrollCaps *caps_override) {
+                                 const AirUnrollCaps *caps_override,
+                                 unsigned **orig_block_map_out) {
+  if (orig_block_map_out) *orig_block_map_out = NULL;
   if (te->disable_unroll || !f->nb) return;
   AirUnrollCaps caps = caps_override ? *caps_override : te->unroll_caps;
   if (!caps.max_trip) caps = air_unroll_caps_default();
   AirFunction unrolled;
   AirUnrollStats us;
-  if (!air_unroll_loop(f, &unrolled, &caps, &us)) return;
+  if (!air_unroll_loop_mapped(f, &unrolled, &caps, &us, orig_block_map_out)) return;
   free(f->v);
   free(f->block);
   f->v = unrolled.v;
@@ -967,8 +975,92 @@ static void tier_unroll_function(AirTierEntry *te, AirFunction *f,
   stats->unroll_added_values += us.values_added;
   if (have_real_pgo && *have_real_pgo) {
     *have_real_pgo = 0;
+    stats->pgo_drop_reason = AIR_TIER_PGO_DROP_UNROLL;
     air_pgo_hints_free(live_hints);
   }
+}
+
+/* Counted-loop VPlan vectorization on Tier 1/2/3 IR. Replaces owned v/block
+ * arrays and propagates widened frame/feature requirements. */
+static int tier_vectorize_function(const AirTierEntry *te, AirFunction *f,
+                                   AirTierPromoteStats *stats,
+                                   int *have_real_pgo, AirPgoHints *live_hints) {
+  if (te->vectorize_loops < 0 || !f->loop_vectorize || !f->nb) return 0;
+  if (f->x64_no_sse && (te->target_arch == AIR_TARGET_X64_SYSV ||
+                        te->target_arch == AIR_TARGET_X64_WIN64))
+    return 0;
+  AirFunction widened = {0};
+  int nvec = air_vectorize_counted_loop(f, &widened, te->target_arch);
+  if (nvec <= 0) return 0;
+  free(f->v);
+  free(f->block);
+  f->v = widened.v;
+  f->block = widened.block;
+  f->nv = widened.nv;
+  f->nb = widened.nb;
+  f->vcap = widened.vcap;
+  f->bcap = widened.bcap;
+  f->frame_size = widened.frame_size;
+  f->target_features = widened.target_features;
+  f->block_counts = NULL;
+  f->branch_prob = NULL;
+  f->cir_hazard_certs = NULL;
+  f->ncir_hazard_certs = 0;
+  stats->vectorized_loops += (unsigned)nvec;
+  if (have_real_pgo && *have_real_pgo) {
+    *have_real_pgo = 0;
+    air_pgo_hints_free(live_hints);
+  }
+  return nvec;
+}
+
+/* Snapshot live Tier-1 PGO counters into a newly allocated f->nb-element array,
+ * folding unrolled Tier-1 clone blocks back onto their original block indices
+ * when te->pgo_orig_map is present. Returns 1 with *snap_out allocated on
+ * success, or 0 with *drop_reason populated. */
+static int tier_fold_live_pgo(const AirTierEntry *te, const AirFunction *f,
+                              uint64_t **snap_out, uint8_t *drop_reason) {
+  *snap_out = NULL;
+  uint64_t *live_ctrs = __atomic_load_n(&te->pgo_counters, __ATOMIC_ACQUIRE);
+  if (!live_ctrs || !f->nb) {
+    if (drop_reason) *drop_reason = AIR_TIER_PGO_DROP_NO_COUNTERS;
+    return 0;
+  }
+  int direct = (te->pgo_nblocks == f->nb);
+  int mapped = (!direct && te->pgo_orig_map && te->pgo_orig_nb == f->nb &&
+                te->pgo_nblocks >= f->nb);
+  if (!direct && !mapped) {
+    if (drop_reason) *drop_reason = AIR_TIER_PGO_DROP_NB_MISMATCH;
+    return 0;
+  }
+  uint64_t *snap = (uint64_t *)calloc((size_t)f->nb, sizeof *snap);
+  if (!snap) return 0;
+  int has_nonzero = 0;
+  if (direct) {
+    for (unsigned k = 0; k < f->nb; k++) {
+      /* Relaxed atomic load avoids C load tearing if a lagging Tier-1
+       * thread is still executing counter stores concurrently. */
+      snap[k] = __atomic_load_n(&live_ctrs[k], __ATOMIC_RELAXED);
+      if (snap[k] > 0) has_nonzero = 1;
+    }
+  } else {
+    for (unsigned k = 0; k < te->pgo_nblocks; k++) {
+      unsigned orig = te->pgo_orig_map[k];
+      if (orig >= f->nb) continue;
+      uint64_t c = __atomic_load_n(&live_ctrs[k], __ATOMIC_RELAXED);
+      if (c > 0) {
+        has_nonzero = 1;
+        snap[orig] = (snap[orig] > UINT64_MAX - c) ? UINT64_MAX : (snap[orig] + c);
+      }
+    }
+  }
+  if (!has_nonzero) {
+    free(snap);
+    if (drop_reason) *drop_reason = AIR_TIER_PGO_DROP_ALL_ZERO;
+    return 0;
+  }
+  *snap_out = snap;
+  return 1;
 }
 
 /* Guarded SLP widening. A client must supply both the hook and the typed-CIR
@@ -1001,6 +1093,7 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
   }
 
   tier_tel_begin(te);
+  uint64_t promo_start_ns = tier_now_ns();
 
   AirFunction t2_work = {0};
   int t2_work_cloned = 0;
@@ -1032,34 +1125,26 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
   /* Derive real measured PGO hints before inline_fn / optimization passes so
    * PGO-gated inlining (air_inline_pgo_budget), frame promotion, regalloc,
    * and e-graph scheduling all observe real block_counts and branch_prob. */
-  uint64_t *live_ctrs = __atomic_load_n(&te->pgo_counters, __ATOMIC_ACQUIRE);
-  if (live_ctrs && te->pgo_nblocks == f->nb && f->nb > 0) {
-    uint64_t *snap = (uint64_t *)malloc((size_t)f->nb * sizeof *snap);
-    if (snap) {
-      int has_nonzero = 0;
-      for (unsigned k = 0; k < f->nb; k++) {
-        /* Relaxed atomic load avoids C load tearing if a lagging Tier-1
-         * thread is still executing counter stores concurrently. */
-        snap[k] = __atomic_load_n(&live_ctrs[k], __ATOMIC_RELAXED);
-        if (snap[k] > 0) has_nonzero = 1;
-      }
-      if (has_nonzero) {
-        if (te->pgo_profile && te->name && *te->name) {
-          uint64_t cfg_hash = air_pgo_fn_fingerprint(
-              f, te->name, air_pgo_profile_get_build_id(te->pgo_profile));
-          (void)air_pgo_profile_add_ex(te->pgo_profile, te->name, cfg_hash,
-                                       snap, f->nb, NULL);
-          if (air_pgo_attach(f, te->pgo_profile, te->name, &live_hints)) {
-            have_real_pgo = 1;
-            stats.pgo_source = AIR_TIER_PGO_LIVE;
-          }
-        }
-        if (!have_real_pgo && air_pgo_derive_hints(f, snap, f->nb, &live_hints)) {
-          f->block_counts = live_hints.block_counts;
-          f->branch_prob = live_hints.branch_prob;
+  {
+    uint64_t *snap = NULL;
+    if (tier_fold_live_pgo(te, f, &snap, &stats.pgo_drop_reason)) {
+      if (te->pgo_profile && te->name && *te->name) {
+        uint64_t cfg_hash = air_pgo_fn_fingerprint(
+            f, te->name, air_pgo_profile_get_build_id(te->pgo_profile));
+        (void)air_pgo_profile_add_ex(te->pgo_profile, te->name, cfg_hash,
+                                     snap, f->nb, NULL);
+        if (air_pgo_attach(f, te->pgo_profile, te->name, &live_hints)) {
           have_real_pgo = 1;
           stats.pgo_source = AIR_TIER_PGO_LIVE;
+          stats.pgo_drop_reason = AIR_TIER_PGO_DROP_NONE;
         }
+      }
+      if (!have_real_pgo && air_pgo_derive_hints(f, snap, f->nb, &live_hints)) {
+        f->block_counts = live_hints.block_counts;
+        f->branch_prob = live_hints.branch_prob;
+        have_real_pgo = 1;
+        stats.pgo_source = AIR_TIER_PGO_LIVE;
+        stats.pgo_drop_reason = AIR_TIER_PGO_DROP_NONE;
       }
       free(snap);
     }
@@ -1092,22 +1177,20 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
       air_pgo_hints_free(&live_hints);
       have_real_pgo = 0;
       stats.pgo_source = AIR_TIER_PGO_STATIC;
+      stats.pgo_drop_reason = AIR_TIER_PGO_DROP_INLINE;
     }
   }
 
+  (void)air_promote_scalar_frame_slots(f);
   if (!tier_legalize_if_needed(te->target_arch, f, &legalized, &used_legalized))
     ok = 0;
   AirFunction *opt_f = used_legalized ? &legalized : f;
-  /* Unroll before the first target simplify and SSA: both can reshape the
-   * induction slot beyond recognition. Live hints describe the old block
-   * numbering, so unrolling drops them; the static synthesis below rebuilds
-   * scheduling weights for the unrolled CFG. */
-  if (ok) tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints, NULL);
   if (ok) {
     opt_f->use_cfg_analysis = 1;
     /* Owner policy: counted-loop vectorization is on at Tier 1 and Tier 2.
        Tier 2 is the aggressive tier: several loops, full unroll, a real
-       per-function budget. Tier 1 stays capped (set in tier_promote_t1). */
+       per-function budget. Run VPlan before scalar unroll so counted SIMD
+       loops vectorize first while small constant-trip loops still unroll. */
     if (te->vectorize_loops >= 0) {
       opt_f->loop_vectorize = 1;
       opt_f->loop_vectorize_unroll =
@@ -1116,7 +1199,13 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
           te->vectorize_max_values ? te->vectorize_max_values : 1024;
       opt_f->loop_vectorize_max_loops = 4;
       opt_f->loop_vectorize_max_total = 4096;
+      (void)tier_vectorize_function(te, opt_f, &stats, &have_real_pgo, &live_hints);
     }
+    /* Unroll before the first target simplify and SSA: both can reshape the
+     * induction slot beyond recognition. Live hints describe the old block
+     * numbering, so unrolling drops them; the static synthesis below rebuilds
+     * scheduling weights for the unrolled CFG. */
+    tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints, NULL, NULL);
     ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {
@@ -1138,6 +1227,30 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
     }
   }
   if (ok) tier_slp_function(te, opt_f, &stats, NULL, NULL);
+  if (ok && (te->target_arch == AIR_TARGET_X64_SYSV ||
+             te->target_arch == AIR_TARGET_X64_WIN64)) {
+    if (opt_f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA) {
+      AirVSsaStats vs = air_vector_ssa_policy(opt_f, &alloc);
+      stats.vssa_rewrites += vs.forwards + vs.copies_dead + vs.reg_phis;
+      if (vs.forwards || vs.copies_dead || vs.reg_phis)
+        ok = air_valid(opt_f) && air_optimize_target(opt_f, &alloc, 1);
+    }
+    if (ok && (opt_f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD)) {
+      unsigned pruned = 0;
+      unsigned threaded = air_cfg_thread_jumps(opt_f, 64, &pruned);
+      if (threaded) {
+        stats.cfg_threads += threaded;
+        if (have_real_pgo && opt_f->nb != live_hints.nb) {
+          opt_f->block_counts = NULL;
+          opt_f->branch_prob = NULL;
+          air_pgo_hints_free(&live_hints);
+          have_real_pgo = 0;
+        }
+        if (!air_valid(opt_f) || !air_optimize_target(opt_f, &alloc, 1))
+          ok = 0;
+      }
+    }
+  }
   /* Fall back to static backedge synthesis ONLY when neither live Tier-1
    * counters nor an external AirPgoProfile supplied observed block counts. */
   if (ok && !have_real_pgo && opt_f->nb > 0) {
@@ -1212,6 +1325,11 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
   tier_tel_record(te, 2, te->t1_calls,
                   __atomic_load_n(&te->t1_counter, __ATOMIC_RELAXED),
                   published != NULL, published ? reason : AIR_TIER_REASON_FALLBACK);
+  {
+    uint64_t promo_end_ns = tier_now_ns();
+    if (promo_start_ns && promo_end_ns > promo_start_ns)
+      stats.compile_ns = promo_end_ns - promo_start_ns;
+  }
   if (!published || !te->enable_t3) tier_release_snapshot(te);
   tier_publish_target(te, final_target, AIR_TIER_STATE_T2);
   if (published && te->host.on_promote)
@@ -1248,6 +1366,7 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
   }
 
   tier_tel_begin(te);
+  uint64_t promo_start_ns = tier_now_ns();
 
   AirFunction *f = &te->f;
   if (!f->nb) {
@@ -1267,28 +1386,85 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
   AirMachineCode code = {0};
   AirRelocs relocs = {0};
   AirTierPromoteStats stats = {0};
+  AirPgoHints live_hints = {0};
   uint32_t *static_pgo_counts = NULL;
+  int have_real_pgo = 0;
   int ok = 1;
 
+  /* Reuse measured Tier-1 PGO counters (or external profile) in Tier 3 so
+   * PGO-driven inlining, regalloc, and layout keep real hot/cold weights. */
+  {
+    uint64_t *snap = NULL;
+    if (tier_fold_live_pgo(te, f, &snap, &stats.pgo_drop_reason)) {
+      if (air_pgo_derive_hints(f, snap, f->nb, &live_hints)) {
+        f->block_counts = live_hints.block_counts;
+        f->branch_prob = live_hints.branch_prob;
+        have_real_pgo = 1;
+        stats.pgo_source = AIR_TIER_PGO_LIVE;
+        stats.pgo_drop_reason = AIR_TIER_PGO_DROP_NONE;
+      }
+      free(snap);
+    }
+  }
+  if (!have_real_pgo && te->pgo_profile && te->name && *te->name) {
+    if (air_pgo_attach(f, te->pgo_profile, te->name, &live_hints)) {
+      int any_nz = 0;
+      for (unsigned k = 0; k < live_hints.nb; k++) {
+        if (live_hints.block_counts[k] > 0) { any_nz = 1; break; }
+      }
+      if (any_nz) {
+        have_real_pgo = 1;
+        stats.pgo_source = AIR_TIER_PGO_PROFILE;
+      } else {
+        air_pgo_hints_free(&live_hints);
+        f->block_counts = NULL;
+        f->branch_prob = NULL;
+      }
+    }
+  }
+
   /* Aggressive inlining round: the host inline_fn owns the actual policy. */
-  if (te->host.inline_fn && f->ncalls)
+  if (te->host.inline_fn && f->ncalls) {
     stats.inlined_calls += te->host.inline_fn(te->host.ctx, f);
+    if (have_real_pgo && f->nb != live_hints.nb) {
+      f->block_counts = NULL;
+      f->branch_prob = NULL;
+      air_pgo_hints_free(&live_hints);
+      have_real_pgo = 0;
+      stats.pgo_source = AIR_TIER_PGO_STATIC;
+      stats.pgo_drop_reason = AIR_TIER_PGO_DROP_INLINE;
+    }
+  }
+  (void)air_promote_scalar_frame_slots(f);
   if (!tier_legalize_if_needed(te->target_arch, f, &legalized, &used_legalized))
     ok = 0;
   AirFunction *opt_f = used_legalized ? &legalized : f;
-  /* Unroll before the first simplify: loop rotation can move the preheader
-   * edge away from the header and defeat the canonical-shape proof. */
-  if (ok) {
-    AirUnrollCaps caps = tier_t3_unroll_caps(te);
-    tier_unroll_function(te, opt_f, &stats, NULL, NULL, &caps);
-  }
   if (ok) {
     opt_f->use_cfg_analysis = 1;
+    if (te->vectorize_loops >= 0) {
+      opt_f->loop_vectorize = 1;
+      opt_f->loop_vectorize_unroll =
+          te->vectorize_unroll ? te->vectorize_unroll : 4;
+      opt_f->loop_vectorize_max_values =
+          te->vectorize_max_values ? te->vectorize_max_values : 1024;
+      opt_f->loop_vectorize_max_loops = 4;
+      opt_f->loop_vectorize_max_total = 4096;
+      (void)tier_vectorize_function(te, opt_f, &stats, &have_real_pgo, &live_hints);
+    }
+    /* Unroll before the first simplify: loop rotation can move the preheader
+     * edge away from the header and defeat the canonical-shape proof. */
+    AirUnrollCaps caps = tier_t3_unroll_caps(te);
+    tier_unroll_function(te, opt_f, &stats, &have_real_pgo, &live_hints, &caps, NULL);
     ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {
     stats.ssa = air_global_ssa(opt_f, &alloc);
     if (stats.ssa.folds || stats.ssa.dead)
+      ok = air_optimize_target(opt_f, &alloc, 1);
+  }
+  if (ok && air_sccp_enabled()) {
+    AirSccpStats sccp = air_sccp(opt_f);
+    if (sccp.folds || sccp.branches)
       ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {
@@ -1299,21 +1475,50 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
       if (!air_optimize_target(opt_f, &alloc, 1)) { ok = 0; break; }
     }
   }
+  unsigned late_ir_changed = 0;
   if (ok) {
+    unsigned prev_slp = stats.slp_widenings;
     AirSlpCaps caps = te->t3_slp_caps;
     const AirSlpCertificate *cert = te->t3_slp_certificate
                                         ? te->t3_slp_certificate
                                         : te->slp_certificate;
     tier_slp_function(te, opt_f, &stats, &caps, cert);
+    if (stats.slp_widenings != prev_slp) late_ir_changed = 1;
   }
-  if (ok && te->host.jump_thread_fn && !te->disable_jump_thread)
-    stats.jump_threads += te->host.jump_thread_fn(te->host.ctx, opt_f);
+  if (ok && te->host.jump_thread_fn && !te->disable_jump_thread) {
+    unsigned jt = te->host.jump_thread_fn(te->host.ctx, opt_f);
+    stats.jump_threads += jt;
+    if (jt) late_ir_changed = 1;
+  }
   if (ok && te->host.remat_fn && !te->disable_remat)
     stats.remats += te->host.remat_fn(te->host.ctx, opt_f);
-  if (ok) ok = air_optimize_target(opt_f, &alloc, 1);
-  if (ok && opt_f->nb > 0) {
-    /* No live profile is carried into Tier 3 yet: synthesize static weights
-     * from call counts and loop backedges, as Tier 2 does on a profile miss. */
+  if (ok && (te->target_arch == AIR_TARGET_X64_SYSV ||
+             te->target_arch == AIR_TARGET_X64_WIN64)) {
+    if (opt_f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA) {
+      AirVSsaStats vs = air_vector_ssa_policy(opt_f, &alloc);
+      stats.vssa_rewrites += vs.forwards + vs.copies_dead + vs.reg_phis;
+      if (vs.forwards || vs.copies_dead || vs.reg_phis) late_ir_changed = 1;
+    }
+    if (opt_f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD) {
+      unsigned pruned = 0;
+      unsigned threaded = air_cfg_thread_jumps(opt_f, 64, &pruned);
+      if (threaded) {
+        stats.cfg_threads += threaded;
+        late_ir_changed = 1;
+      }
+    }
+  }
+  if (ok && late_ir_changed) {
+    if (have_real_pgo && opt_f->nb != live_hints.nb) {
+      opt_f->block_counts = NULL;
+      opt_f->branch_prob = NULL;
+      air_pgo_hints_free(&live_hints);
+      have_real_pgo = 0;
+    }
+    ok = air_optimize_target(opt_f, &alloc, 1);
+  }
+  if (ok && !have_real_pgo && opt_f->nb > 0) {
+    /* Fall back to static backedge weights when no live/profile PGO survived. */
     static_pgo_counts = (uint32_t *)malloc(opt_f->nb * sizeof *static_pgo_counts);
     if (static_pgo_counts) {
       uint32_t base_cnt = air_pgo_add_sat(te->t0_calls, te->t1_calls);
@@ -1336,7 +1541,7 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
       ok = air_schedule(opt_f, &alloc, te->target_arch, sm, &stats.sched);
   }
   if (ok && opt_f->ncalls) (void)air_mark_sibling_tail_calls(opt_f);
-  if (ok) ok = tier_codegen(te->target_arch, opt_f, &alloc, &code, &relocs, NULL);
+  if (ok) ok = tier_emit(&te->observer, 3, te->target_arch, opt_f, &alloc, &code, &relocs, NULL);
 
   void *published = NULL;
   if (ok && code.bytes && code.size) {
@@ -1350,6 +1555,7 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
   f->block_counts = NULL;
   f->branch_prob = NULL;
   free(static_pgo_counts);
+  air_pgo_hints_free(&live_hints);
   air_relocs_dispose(&relocs);
   air_machine_code_dispose(&code);
   air_release_allocation(&alloc);
@@ -1369,6 +1575,11 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
                   __atomic_load_n(&te->t2_counter, __ATOMIC_RELAXED),
                   published != NULL,
                   published ? reason : AIR_TIER_REASON_FALLBACK);
+  {
+    uint64_t promo_end_ns = tier_now_ns();
+    if (promo_start_ns && promo_end_ns > promo_start_ns)
+      stats.compile_ns = promo_end_ns - promo_start_ns;
+  }
   tier_release_snapshot(te);
   tier_publish_target(te, final_target,
                       published ? AIR_TIER_STATE_T3 : AIR_TIER_STATE_T2);
@@ -1432,8 +1643,9 @@ int air_tier1_prepare_body(AirTarget target, int sched_mode,
 /* Keep host-owned code publication, telemetry and failure recovery here.
  * Preparing bytes never acquires an entry lifetime or visits host W^X state. */
 static void *tier_finish_t1(AirTierEntry *te, AirFunction *snapshot, AirTier1Body *body,
-                            uint64_t *ctrs, unsigned ctrs_nb, int retryable,
-                            AirTierPromoteReason reason) {
+                            uint64_t *ctrs, unsigned ctrs_nb,
+                            unsigned *pgo_orig_map, unsigned pgo_orig_nb,
+                            int retryable, AirTierPromoteReason reason) {
   void *raw_t1 = NULL;
   void *published = NULL;
   AirTierPromoteStats stats = body->stats;
@@ -1456,7 +1668,11 @@ static void *tier_finish_t1(AirTierEntry *te, AirFunction *snapshot, AirTier1Bod
        * concurrent air_tier_entry_pgo_counters callers never observe a pointer
        * that gets freed on Tier-1 publication failure. */
       te->pgo_nblocks = ctrs_nb;
+      te->pgo_orig_map = pgo_orig_map;
+      te->pgo_orig_nb = pgo_orig_nb;
       __atomic_store_n(&te->pgo_counters, ctrs, __ATOMIC_RELEASE);
+    } else {
+      free(pgo_orig_map);
     }
     __atomic_store_n(&te->tier1_code, raw_t1, __ATOMIC_RELEASE);
     __atomic_store_n(&te->active_tier, 1, __ATOMIC_RELEASE);
@@ -1470,6 +1686,7 @@ static void *tier_finish_t1(AirTierEntry *te, AirFunction *snapshot, AirTier1Bod
   /* Tier-1 code was never published, so no thread can ever execute it and
    * te->pgo_counters was never exposed; safe to free local ctrs directly. */
   free(ctrs);
+  free(pgo_orig_map);
 
 #ifdef AIR_TIER_OWNER_QUEUE_TEST
   if (retryable) {
@@ -1532,7 +1749,7 @@ AirTier1OwnerPublish air_tier1_owner_publish(AirTierEntry *te, AirTier1Body *bod
   /* COMPILING only covers synchronous owner-side installation, never a
    * parked worker or queued result. The ordinary T1 finish path owns W^X. */
   void *baseline = te->tier0_code;
-  return tier_finish_t1(te, NULL, body, NULL, 0, 1, AIR_TIER_REASON_COUNTDOWN) != baseline
+  return tier_finish_t1(te, NULL, body, NULL, 0, NULL, 0, 1, AIR_TIER_REASON_COUNTDOWN) != baseline
          ? AIR_TIER1_OWNER_PUBLISHED : AIR_TIER1_OWNER_FAILED;
 }
 #endif
@@ -1568,6 +1785,7 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
   }
 
   tier_tel_begin(te);
+  uint64_t promo_start_ns = tier_now_ns();
 
   /* Clone snapshot so Tier 2 still receives clean pre-opt IR if function stays hot. */
   AirFunction f = {0};
@@ -1577,12 +1795,32 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
   int ok = air_function_clone(&te->f, &f);
   uint64_t *ctrs = NULL;
   unsigned ctrs_nb = 0;
+  unsigned *pgo_orig_map = NULL;
+  unsigned orig_nb = ok ? f.nb : 0;
 
-  /* Unroll before counter instrumentation so pgo_nblocks and the counter
-   * array continue to describe the published Tier-1 code 1:1. */
-  if (ok) tier_unroll_function(te, &f, &pre_stats, NULL, NULL, NULL);
+  /* Counted-loop VPlan vectorization runs before PGO instrumentation and
+   * scalar unroll using Tier 1's capped policy (1 loop, 2 chunks, 192 values).
+   * Promote disjoint local frame slots first so HolyC/C loop IVs and array
+   * pointers are visible to VPlan and unroll. When a loop vectorizes, skip
+   * Tier-1 PGO counters so the vectorized body stays free of counter stores. */
+  if (ok) (void)air_promote_scalar_frame_slots(&f);
+  if (ok && te->vectorize_loops >= 0) {
+    f.loop_vectorize = 1;
+    f.loop_vectorize_unroll = te->vectorize_unroll ? te->vectorize_unroll : 2;
+    f.loop_vectorize_max_values = te->vectorize_max_values ? te->vectorize_max_values : 192;
+    f.loop_vectorize_max_loops = 1;
+    f.loop_vectorize_max_total = 512;
+    (void)tier_vectorize_function(te, &f, &pre_stats, NULL, NULL);
+  }
 
-  if (ok && te->enable_live_pgo >= 0 && f.nb > 0) {
+  /* Unroll before counter instrumentation and keep orig_block_map so Tier 2
+   * folds unrolled Tier-1 counters back onto te->f's original block indices. */
+  if (ok) {
+    tier_unroll_function(te, &f, &pre_stats, NULL, NULL, NULL,
+                         pre_stats.vectorized_loops ? NULL : &pgo_orig_map);
+  }
+
+  if (ok && te->enable_live_pgo >= 0 && !pre_stats.vectorized_loops && f.nb > 0) {
     ctrs = (uint64_t *)calloc(f.nb, sizeof *ctrs);
     if (ctrs) {
       unsigned used = 0;
@@ -1594,25 +1832,28 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
       }
     }
   }
+  if (!ctrs) {
+    free(pgo_orig_map);
+    pgo_orig_map = NULL;
+    orig_nb = 0;
+  }
 
   if (ok && te->host.inline_fn && f.ncalls)
     inlined_calls = te->host.inline_fn(te->host.ctx, &f);
 
   if (ok) tier_slp_function(te, &f, &pre_stats, NULL, NULL);
-  if (ok && te->vectorize_loops >= 0) {
-    /* Tier 1 keeps the conservative policy: one loop, two chunks, small cap. */
-    f.loop_vectorize = 1;
-    f.loop_vectorize_unroll = te->vectorize_unroll ? te->vectorize_unroll : 2;
-    f.loop_vectorize_max_values = te->vectorize_max_values ? te->vectorize_max_values : 48;
-    f.loop_vectorize_max_loops = 1;
-    f.loop_vectorize_max_total = 512;
-  }
-  if (ok) (void)tier_prepare_body(&te->observer,te->target_arch, te->t1_sched_mode, &f, &body);
+  if (ok) (void)tier_prepare_body(&te->observer, te->target_arch, te->t1_sched_mode, &f, &body);
   body.stats.inlined_calls = inlined_calls;
   body.stats.slp_widenings += pre_stats.slp_widenings;
   body.stats.unrolled_loops += pre_stats.unrolled_loops;
   body.stats.unroll_added_values += pre_stats.unroll_added_values;
-  return tier_finish_t1(te, &f, &body, ctrs, ctrs_nb, 0, reason);
+  body.stats.vectorized_loops += pre_stats.vectorized_loops;
+  {
+    uint64_t promo_end_ns = tier_now_ns();
+    if (promo_start_ns && promo_end_ns > promo_start_ns)
+      body.stats.compile_ns = promo_end_ns - promo_start_ns;
+  }
+  return tier_finish_t1(te, &f, &body, ctrs, ctrs_nb, pgo_orig_map, orig_nb, 0, reason);
 }
 
 _Static_assert(sizeof(AirTierAbi) == 8, "AirTierAbi is two uint32_t fields");
@@ -2098,6 +2339,9 @@ void air_tier_entry_free(AirTierEntry *te) {
   free(te->pgo_counters);
   te->pgo_counters = NULL;
   te->pgo_nblocks = 0;
+  free(te->pgo_orig_map);
+  te->pgo_orig_map = NULL;
+  te->pgo_orig_nb = 0;
   air_pgo_hints_free(&te->pgo_hints);
   free(te->name);
   free(te);

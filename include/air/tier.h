@@ -108,6 +108,15 @@ void air_tier_telemetry_init(AirTierTelemetry *t);
 size_t air_tier_telemetry_csv(const AirTierTelemetry *t, const char *name,
                               char *buf, size_t cap);
 
+typedef enum {
+  AIR_TIER_PGO_DROP_NONE = 0,
+  AIR_TIER_PGO_DROP_NO_COUNTERS = 1,
+  AIR_TIER_PGO_DROP_NB_MISMATCH = 2,
+  AIR_TIER_PGO_DROP_ALL_ZERO = 3,
+  AIR_TIER_PGO_DROP_INLINE = 4,
+  AIR_TIER_PGO_DROP_UNROLL = 5,
+} AirTierPgoDropReason;
+
 typedef struct {
   AirSchedStats sched;
   AirSsaStats ssa;
@@ -121,6 +130,11 @@ typedef struct {
   size_t code_bytes;
   size_t total_bytes;
   uint8_t pgo_source; /* AIR_TIER_PGO_* used for this promotion. */
+  uint64_t compile_ns;
+  unsigned vectorized_loops;
+  unsigned cfg_threads;
+  unsigned vssa_rewrites;
+  uint8_t pgo_drop_reason; /* AirTierPgoDropReason */
 } AirTierPromoteStats;
 
 /* ABI descriptor for the growing public tier records.
@@ -227,12 +241,12 @@ typedef struct {
   AirTierAbi abi;
   /* Counted-loop vectorization on the Tier-1/Tier-2 optimized IR.
    * 0 = default (enabled), > 0 = enabled, < 0 = disabled.
-   * The defaults are per tier: Tier 1 caps at 2 chunks, 48 values, 1 loop and
+   * The defaults are per tier: Tier 1 caps at 2 chunks, 192 values, 1 loop and
    * 512 total values; Tier 2 is the aggressive tier with 4 chunks, 1024
    * values, 4 loops and 4096 total. */
   int vectorize_loops;
   uint8_t vectorize_unroll;      /* 0 = per-tier default (T1 2, T2 4 chunks). */
-  uint16_t vectorize_max_values; /* 0 = per-tier default (T1 48, T2 1024 values). */
+  uint16_t vectorize_max_values; /* 0 = per-tier default (T1 192, T2 1024 values). */
 } AirTierConfig;
 
 /* Frozen offsets of the ABI descriptors. Never move these: a caller built

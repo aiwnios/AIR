@@ -72,6 +72,7 @@ static void wasm_try_vector_fill(Wasm *w,const AirFunction *f,const AirAllocatio
     }
   }
   if (!moved_p || !moved_n) return;
+  if (pattern->op == AIR_ARG && (uint64_t)pattern->imm >= nargs) return;
 
   unsigned p=nargs+pslot,n=nargs+nslot,lg=width==8?3:width==4?2:width==2?1:0;
   unsigned lanes=16/width;

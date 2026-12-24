@@ -2569,3 +2569,194 @@ static inline unsigned air_collect_scalar_frame_slots(
   }
   return count;
 }
+
+/* Partial scalar frame-slot collector: like air_collect_scalar_frame_slots,
+ * fails closed if any AIR_FRAME_ADDR escapes pointer arithmetic or calls, but
+ * does NOT abort the whole function when one slot uses sub-word (e.g. U8 or
+ * z.i32[1]) or vector accesses. Every returned 8-byte aligned slot [S, S+8)
+ * is provably disjoint from all other frame accesses in the function. */
+static inline unsigned air_collect_partial_scalar_frame_slots(
+    const AirFunction *f, const AirAllocation *a, AirScalarFrameSlot *slots,
+    unsigned capacity, int include_arg_homes, int *all_covered_out) {
+  if (all_covered_out) *all_covered_out = 0;
+  if (!air_function_asm_memory_transparent(f) || f->npins || f->bc_fail_fn) return 0;
+  typedef struct { int64_t lo, hi; uint8_t ok8, is_f64; } FrameSpan;
+  FrameSpan spans[256];
+  unsigned nspans = 0;
+  int all_cov = 1;
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (!a->last[i]) continue;
+    const AirValue *v = &f->v[i];
+    if (air_native_frame_address_escapes(f, a, i)) return 0;
+    if (air_is_scalar_memory(v->op)) {
+      const AirValue *address = &f->v[v->a];
+      if (address->op != AIR_FRAME_ADDR) continue;
+      int64_t off = (int64_t)address->imm;
+      unsigned w = (unsigned)(v->aux & 15u);
+      if (!w) w = 8u;
+      int local = off < 0 && off >= -(int64_t)f->frame_size;
+      int arg_home = include_arg_homes && off >= 16 && off <= f->neg_span;
+      int is_f32 = (v->type == AIR_F32) ||
+                   (v->op == AIR_STORE && f->v[v->b].type == AIR_F32);
+      int is_f64 = (v->op == AIR_LOAD) ? (v->type == AIR_F64)
+                                       : (f->v[v->b].type == AIR_F64);
+      int ok8 = !air_mem_is_volatile(v) && !air_mem_has_unknown_mode(v) &&
+                w == 8u && (off & 7) == 0 && (local || arg_home) && !is_f32;
+      if (!ok8) all_cov = 0;
+      if (nspans >= 256u) return 0;
+      spans[nspans++] = (FrameSpan){off, off + (int64_t)w, (uint8_t)ok8, (uint8_t)is_f64};
+    } else if (v->op != AIR_FRAME_ADDR) {
+      unsigned ar = air_arity(v->op);
+      for (unsigned k = 0; k < ar; k++) {
+        unsigned opnd = k == 0 ? v->a : k == 1 ? v->b : v->c;
+        if (f->v[opnd].op == AIR_FRAME_ADDR) {
+          int64_t off = (int64_t)f->v[opnd].imm;
+          int64_t span = 16;
+          if (v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
+              v->op == AIR_MEMCMP_SMALL)
+            span = (int64_t)(v->imm ? v->imm : 16);
+          all_cov = 0;
+          if (nspans >= 256u) return 0;
+          spans[nspans++] = (FrameSpan){off, off + span, 0, 0};
+        }
+      }
+    }
+  }
+  unsigned count = 0;
+  for (unsigned i = 0; i < nspans; i++) {
+    if (!spans[i].ok8) continue;
+    int64_t off = spans[i].lo;
+    unsigned slot = 0;
+    while (slot < count && slots[slot].offset != off) slot++;
+    if (slot != count) continue;
+    int disjoint = 1;
+    uint8_t fp = 1;
+    for (unsigned j = 0; j < nspans; j++) {
+      if (spans[j].lo < off + 8 && spans[j].hi > off) {
+        if (!spans[j].ok8 || spans[j].lo != off || spans[j].hi != off + 8) {
+          disjoint = 0;
+          break;
+        }
+        fp &= spans[j].is_f64;
+      }
+    }
+    if (!disjoint) { all_cov = 0; continue; }
+    if (count == capacity) { all_cov = 0; break; }
+    slots[count++] = (AirScalarFrameSlot){off, fp};
+  }
+  if (all_covered_out) *all_covered_out = all_cov && count > 0;
+  return count;
+}
+
+/* Promote disjoint, non-escaping, uniform-type 8-byte local frame slots into
+ * AIR_VGET / AIR_VSET variables in place. Running this before counted-loop
+ * VPlan vectorization and bounded unrolling exposes HolyC/C local induction
+ * variables and array base pointers that were lowered to frame homes.
+ * Requires heap-owned f->vars (f->varcap >= f->nvars or f->nvars == 0).
+ * Returns the number of promoted frame slots (0 if unchanged). */
+static inline unsigned air_promote_scalar_frame_slots(AirFunction *f) {
+  if (!f || !f->frame_size || f->has_setjmp || f->npins || f->bc_fail_fn ||
+      f->is_vararg || !f->nv || f->nv > AIR_MAX_VALUES || !f->nb ||
+      !air_function_asm_memory_transparent(f))
+    return 0;
+  if (f->nvars && f->varcap < f->nvars) return 0;
+
+  AirAllocation a = {0};
+  a.last = (unsigned *)calloc(f->nv, sizeof *a.last);
+  a.spill = (int *)calloc(f->nv, sizeof *a.spill);
+  if (!a.last || !a.spill) {
+    free(a.last); free(a.spill);
+    return 0;
+  }
+  for (unsigned k = 0; k < f->nb; k++)
+    air_liveness_block(f, &a, &f->block[k]);
+  air_fold_frame_addresses(f, &a);
+
+  AirScalarFrameSlot fslots[64];
+  int all_cov = 0;
+  unsigned cnt = air_collect_partial_scalar_frame_slots(f, &a, fslots, 64, 0, &all_cov);
+  if (!cnt) {
+    free(a.last); free(a.spill);
+    return 0;
+  }
+
+  /* Ensure every promoted slot has uniform 64-bit integer or F64 type and at
+   * least one load and one store (avoid touching uninitialized read-only homes). */
+  uint8_t seen_i64[64] = {0}, seen_f64[64] = {0}, seen_store[64] = {0};
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (!a.last[i]) continue;
+    const AirValue *v = &f->v[i];
+    if ((v->op == AIR_LOAD || v->op == AIR_STORE) &&
+        f->v[v->a].op == AIR_FRAME_ADDR) {
+      int64_t off = (int64_t)f->v[v->a].imm;
+      int fs = -1;
+      for (unsigned s = 0; s < cnt; s++)
+        if (fslots[s].offset == off) { fs = (int)s; break; }
+      if (fs < 0) continue;
+      if (v->op == AIR_STORE) seen_store[fs] = 1;
+      AirType ty = (v->op == AIR_LOAD) ? v->type : f->v[v->b].type;
+      if (ty == AIR_F64) seen_f64[fs] = 1;
+      else if (ty == AIR_I64 || ty == AIR_U64) seen_i64[fs] = 1;
+      else { seen_i64[fs] = 1; seen_f64[fs] = 1; }
+    }
+  }
+  unsigned clean = 0;
+  for (unsigned s = 0; s < cnt; s++) {
+    if (seen_store[s] && (seen_i64[s] ^ seen_f64[s])) {
+      fslots[clean] = fslots[s];
+      fslots[clean].fp = seen_f64[s];
+      clean++;
+    }
+  }
+  cnt = clean;
+  if (!cnt) {
+    free(a.last); free(a.spill);
+    return 0;
+  }
+
+  unsigned need = f->nvars + cnt;
+  if (need > f->varcap) {
+    unsigned ncap = f->varcap ? f->varcap * 2u : 32u;
+    while (ncap < need) ncap *= 2u;
+    AirVar *nv = (AirVar *)realloc(f->vars, (size_t)ncap * sizeof *nv);
+    if (!nv) {
+      free(a.last); free(a.spill);
+      return 0;
+    }
+    f->vars = nv;
+    f->varcap = ncap;
+  }
+  unsigned base_var = f->nvars;
+  for (unsigned s = 0; s < cnt; s++)
+    f->vars[base_var + s] = (AirVar){.type = fslots[s].fp ? AIR_F64 : AIR_I64, .uses = 0};
+  f->nvars = need;
+
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (!a.last[i]) continue;
+    AirValue *v = &f->v[i];
+    if ((v->op == AIR_LOAD || v->op == AIR_STORE) &&
+        f->v[v->a].op == AIR_FRAME_ADDR) {
+      int64_t off = (int64_t)f->v[v->a].imm;
+      int fs = -1;
+      for (unsigned s = 0; s < cnt; s++)
+        if (fslots[s].offset == off) { fs = (int)s; break; }
+      if (fs < 0) continue;
+      unsigned vid = base_var + (unsigned)fs;
+      f->vars[vid].uses++;
+      if (v->op == AIR_LOAD) {
+        AirType orig_ty = v->type;
+        v->op = AIR_VGET;
+        v->a = 0; v->b = 0; v->c = 0; v->aux = 0;
+        v->imm = vid;
+        v->type = fslots[fs].fp ? AIR_F64 : (orig_ty == AIR_U64 ? AIR_U64 : AIR_I64);
+      } else {
+        v->op = AIR_VSET;
+        v->a = v->b; v->b = 0; v->c = 0; v->aux = 0;
+        v->imm = vid;
+        v->type = f->v[v->a].type;
+      }
+    }
+  }
+  free(a.last); free(a.spill);
+  return cnt;
+}

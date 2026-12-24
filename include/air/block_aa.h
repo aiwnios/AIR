@@ -398,27 +398,34 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
     for (unsigned i = b->start; i < b->end && i < f->nv; i++) {
       AirValue *v = &f->v[i];
       if (v->op == AIR_LOAD) {
-        if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v) ||
-            !((unsigned)v->aux & 15u) || !air_int_width(v->type)) {
+        if (air_mem_is_volatile(v) || air_mem_has_unknown_mode(v)) {
           navail = 0;
           continue;
         }
+        if (!((unsigned)v->aux & 15u) ||
+            !(air_int_width(v->type) || air_is_float_type(v->type)))
+          continue;
         AirAaAccess acc;
-        if (!air_aa_access(facts, f, i, &acc)) { navail = 0; continue; }
-        unsigned hit = 0;
+        /* A non-volatile load never writes memory; failing to classify its
+         * address simply skips CSE for this load without wiping avail[]. */
+        if (!air_aa_access(facts, f, i, &acc)) continue;
+        unsigned hit = UINT_MAX;
         for (unsigned j = 0; j < navail; j++) {
           const AaLoad *e = &avail[j];
-          if (e->width != acc.width || e->type != v->type ||
-              e->aux != (unsigned)v->aux)
+          if (e->width != acc.width || e->type != v->type)
             continue;
+          int aux_ok = (e->aux == (unsigned)v->aux) ||
+                       ((e->width == 8u || air_is_float_type(v->type)) &&
+                        (e->aux & ~16u) == ((unsigned)v->aux & ~16u));
+          if (!aux_ok) continue;
           if (e->addr == v->a ||
               air_aa_access_same_location(facts, &e->acc, &acc)) {
             hit = e->value;
             break;
           }
         }
-        if (hit) {
-          replacement[i] = hit;
+        if (hit != UINT_MAX) {
+          replacement[i] = hit + 1u;
           count++;
           continue;
         }
@@ -436,21 +443,39 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
           if (!!air_aa_access_disjoint(&avail[j].acc, &acc))
             avail[kept++] = avail[j];
         navail = kept;
+        /* Store-to-load forwarding for full-width 64-bit ints and F64/F32
+         * (no implicit narrowing or sign/zero-extension mismatch). */
+        if (!air_mem_is_volatile(v) && !air_mem_has_unknown_mode(v) &&
+            v->b < f->nv) {
+          AirType sty = f->v[v->b].type;
+          int fwd_ok = (acc.width == 8u && (sty == AIR_I64 || sty == AIR_U64 || sty == AIR_F64)) ||
+                       (acc.width == 4u && sty == AIR_F32 && ((unsigned)v->aux & 32u));
+          if (fwd_ok) {
+            if (navail == AA_AVAIL_MAX) {
+              memmove(avail, avail + 1, (AA_AVAIL_MAX - 1) * sizeof *avail);
+              navail--;
+            }
+            avail[navail++] =
+                (AaLoad){v->b, v->a, acc.width, (unsigned)v->aux, sty, acc};
+          }
+        }
       } else if (v->op == AIR_VSET) {
         /* A compiler-owned virtual slot is not ordinary memory. */
-      } else if (air_has_side_effect(v->op) || v->op == AIR_X64_PAUSE) {
-        /* Calls, atomics, asm, stack changes and opaque effects may touch
-         * anything the facts do not model. */
+      } else if (air_value_memory_barrier(f, v) || v->op == AIR_X64_PAUSE) {
+        /* Calls, atomics, memory-touching asm, stack changes and opaque
+         * effects may touch anything the facts do not model. Memory-transparent
+         * Assemblair contracts (ra->contract && ra->memory == 0) pass through. */
         navail = 0;
       }
     }
   }
   /* Resolve forwarding chains before rewriting so no use points at a load
-   * that is about to become a NOP. */
+   * that is about to become a NOP. replacement[i] stores target_id + 1 (0 = none)
+   * so value index 0 (e.g. AIR_ARG(0)) can also be forwarded. */
   for (unsigned i = 0; i < f->nv; i++) {
     unsigned r = replacement[i], guard = 0;
-    while (r && r < f->nv && replacement[r] && guard++ < f->nv)
-      r = replacement[r];
+    while (r && r - 1u < f->nv && replacement[r - 1u] && guard++ < f->nv)
+      r = replacement[r - 1u];
     replacement[i] = r;
   }
   for (unsigned i = 0; i < f->nv; i++) {
@@ -460,24 +485,24 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
       if (v->aux < 0 || (unsigned)v->aux >= f->ncalls) continue;
       AirCall *c = &f->calls[(unsigned)v->aux];
       if (!c->is_short && v->a < f->nv && replacement[v->a])
-        v->a = replacement[v->a];
+        v->a = replacement[v->a] - 1u;
       if (c->has_vargc_val && c->vargc_val < f->nv && replacement[c->vargc_val])
-        c->vargc_val = replacement[c->vargc_val];
+        c->vargc_val = replacement[c->vargc_val] - 1u;
       for (unsigned j = 0; j < c->nargs; j++) {
         unsigned *x = &f->call_args[c->arg_start + j].val;
-        if (*x < f->nv && replacement[*x]) *x = replacement[*x];
+        if (*x < f->nv && replacement[*x]) *x = replacement[*x] - 1u;
       }
       continue;
     }
     int ar = air_arity(v->op);
-    if (ar >= 1 && v->a < f->nv && replacement[v->a]) v->a = replacement[v->a];
-    if (ar >= 2 && v->b < f->nv && replacement[v->b]) v->b = replacement[v->b];
-    if (ar == 3 && v->c < f->nv && replacement[v->c]) v->c = replacement[v->c];
+    if (ar >= 1 && v->a < f->nv && replacement[v->a]) v->a = replacement[v->a] - 1u;
+    if (ar >= 2 && v->b < f->nv && replacement[v->b]) v->b = replacement[v->b] - 1u;
+    if (ar == 3 && v->c < f->nv && replacement[v->c]) v->c = replacement[v->c] - 1u;
   }
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *b = &f->block[k];
     if (air_exit_has_value(b->exit) && b->result < f->nv && replacement[b->result])
-      b->result = replacement[b->result];
+      b->result = replacement[b->result] - 1u;
   }
   for (unsigned i = 0; i < f->nv; i++)
     if (replacement[i]) f->v[i].op = AIR_NOP;

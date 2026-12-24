@@ -84,8 +84,10 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   for(unsigned i=0;i<f->nv;++i)
     if(f->v[i].op==AIR_V128_FMA_ACCUM_MEM &&
        !(target==AIR_TARGET_X64_SYSV && relocs &&
-         (f->target_features & AIR_FEATURE_X64_FMA3_AOT) && !f->x64_no_sse))
-      return air_compile_fail(error,"packed FMA accumulation requires x64 SysV FMA3 AOT target",
+         (f->target_features & AIR_FEATURE_X64_FMA3_AOT) && !f->x64_no_sse) &&
+       !((target==AIR_TARGET_WASM64 || target==AIR_TARGET_WASM32) &&
+         (f->target_features & AIR_FEATURE_RELAXED_SIMD)))
+      return air_compile_fail(error,"packed FMA accumulation requires x64 SysV FMA3 AOT or Wasm relaxed_simd target",
                               (unsigned)f->v[i].line);
   for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].x64_tls_gd &&
       (target!=AIR_TARGET_X64_SYSV || !relocs))
@@ -116,6 +118,22 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
+  /* Counted-loop vectorization runs before scalar unroll so vectorizable
+   * counted loops get SIMD widening rather than being shadowed by scalar
+   * unrolling; non-vectorizable constant-trip loops still unroll below. */
+  if (vectorize && f->loop_vectorize && !air_target_no_sse(f, target)) {
+    AirFunction widened;
+    if (air_vectorize_counted_loop(f,&widened,target)) {
+      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1);
+      free(widened.v);
+      free(widened.block);
+      if (ok) {
+        f->x64_frame_base_disp=widened.x64_frame_base_disp;
+        return 1;
+      }
+      if (error) *error=(AirCompileError){0}; /* Optional opt-in transform. */
+    }
+  }
   /* Heavy AOT policy: bounded known-trip unroll over the original function.
    * The optional transform compiles a private copy; on failure the ordinary
    * path below runs unchanged. Recursive calls set vectorize=0 so a function
@@ -153,19 +171,6 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
   }
 #endif
-  if (vectorize && f->loop_vectorize && !air_target_no_sse(f, target)) {
-    AirFunction widened;
-    if (air_vectorize_counted_loop(f,&widened,target)) {
-      int ok=compile_impl(target,&widened,out,relocs,error,legalize,0,1);
-      free(widened.v);
-      free(widened.block);
-      if (ok) {
-        f->x64_frame_base_disp=widened.x64_frame_base_disp;
-        return 1;
-      }
-      if (error) *error=(AirCompileError){0}; /* Optional opt-in transform. */
-    }
-  }
   if (vectorize && f->is_aot && f->use_cfg_analysis && !air_target_no_sse(f, target) &&
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;

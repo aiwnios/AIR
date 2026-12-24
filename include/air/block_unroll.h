@@ -622,8 +622,10 @@ static unsigned air_unroll_clone_target(const AirUnrollPlan *p, unsigned t,
  * `f` is untouched. Zero `max_trip` disables the pass. */
 static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
                                   const AirUnrollCaps *caps,
-                                  AirUnrollStats *stats, int guarded) {
+                                  AirUnrollStats *stats, int guarded,
+                                  unsigned **orig_block_map_out) {
   if (stats) *stats = (AirUnrollStats){0};
+  if (orig_block_map_out) *orig_block_map_out = NULL;
   if (!f || !w) return 0;
   *w = (AirFunction){0};
   AirUnrollCaps limits = caps ? *caps : air_unroll_caps_default();
@@ -638,18 +640,26 @@ static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
   unsigned added_values = copies * member_values;
   unsigned added_blocks = copies * p.iter_blocks;
   unsigned new_nv = f->nv + added_values;
+  unsigned new_nb = f->nb + added_blocks;
 
   *w = *f;
   w->v = (AirValue *)malloc((size_t)new_nv * sizeof *w->v);
-  w->block = (AirBlock *)malloc((size_t)(f->nb + added_blocks) * sizeof *w->block);
-  if (!w->v || !w->block) {
+  w->block = (AirBlock *)malloc((size_t)new_nb * sizeof *w->block);
+  unsigned *bmap = orig_block_map_out
+                       ? (unsigned *)malloc((size_t)new_nb * sizeof *bmap)
+                       : NULL;
+  if (!w->v || !w->block || (orig_block_map_out && !bmap)) {
     free(w->v);
     free(w->block);
+    free(bmap);
     *w = (AirFunction){0};
     return 0;
   }
   memcpy(w->v, f->v, (size_t)f->nv * sizeof *w->v);
   memcpy(w->block, f->block, (size_t)f->nb * sizeof *w->block);
+  if (bmap) {
+    for (unsigned k = 0; k < f->nb; k++) bmap[k] = k;
+  }
   w->nv = f->nv;
   w->nb = f->nb;
   w->vcap = new_nv;
@@ -709,19 +719,24 @@ static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
       }
       if (out.exit == AIR_JMP || out.exit == AIR_JNZ)
         out.target = air_unroll_clone_target(&p, out.target, copy);
+      if (bmap) bmap[w->nb] = m;
       w->block[w->nb++] = out;
-      if (p.trampoline[j])
+      if (p.trampoline[j]) {
+        if (bmap) bmap[w->nb] = UINT_MAX;
         w->block[w->nb++] = (AirBlock){.start = w->nv, .end = w->nv,
                                        .exit = AIR_JMP, .target = m + 1,
                                        .line = out.line};
+      }
     }
   }
   if (w->nv != new_nv || w->nb != f->nb + added_blocks || !air_valid(w)) {
     free(w->v);
     free(w->block);
+    free(bmap);
     *w = (AirFunction){0};
     return 0;
   }
+  if (orig_block_map_out) *orig_block_map_out = bmap;
   if (stats) *stats = (AirUnrollStats){.loops = 1,
                                        .values_added = added_values,
                                        .blocks_added = added_blocks};
@@ -730,7 +745,14 @@ static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
 
 static inline int air_unroll_loop(const AirFunction *f, AirFunction *w,
                                   const AirUnrollCaps *caps, AirUnrollStats *stats) {
-  return air_unroll_loop_impl(f,w,caps,stats,0);
+  return air_unroll_loop_impl(f, w, caps, stats, 0, NULL);
+}
+
+static inline int air_unroll_loop_mapped(const AirFunction *f, AirFunction *w,
+                                         const AirUnrollCaps *caps,
+                                         AirUnrollStats *stats,
+                                         unsigned **orig_block_map_out) {
+  return air_unroll_loop_impl(f, w, caps, stats, 0, orig_block_map_out);
 }
 
 /* Canonicalize a rotated natural loop only when the latch is a pure
@@ -756,7 +778,7 @@ static int air_unroll_guarded_rotated(const AirFunction *f, AirFunction *w,
     if(trap&&backedge)break;
   }
   if(!trap||!backedge)return 0;
-  if(air_unroll_loop_impl(f,w,caps,stats,1))return 1;
+  if(air_unroll_loop_impl(f,w,caps,stats,1,NULL))return 1;
   AirCfg cfg;uint64_t pred[AIR_CFG_MAX_BLOCKS];
   if(!air_cfg_analyze_predecessors(f,&cfg,pred))return 0;
   uint64_t hs=cfg.headers;
@@ -780,7 +802,7 @@ static int air_unroll_guarded_rotated(const AirFunction *f, AirFunction *w,
     AirBlock local[32];memcpy(local,f->block,f->nb*sizeof(*local));
     local[pre].target=test;
     AirFunction copy=*f;copy.block=local;
-    if(air_unroll_loop_impl(&copy,w,caps,stats,1))return 1;
+    if(air_unroll_loop_impl(&copy,w,caps,stats,1,NULL))return 1;
   }
   return 0;
 }
