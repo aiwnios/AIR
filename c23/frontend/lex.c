@@ -154,8 +154,13 @@ static const char *save_spelling(SpellPool *pool,const char *s,size_t n) {
 
 Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool keep_comments) {
   Source s=prepare(input); size_t i=0,line=0,bol=0; Tokens v={0}; bool spaced=false;
-  /* Token count is unknown: cap the estimate for large comments or strings. */
-  if(s.length>=64) fe_reserve_tokens(&v,(s.length<24576?s.length:24576)/6);
+  /* Pre-size token storage from source length (capped at 2M tokens) to avoid
+   * repeated realloc+memcpy+page-fault doublings on large TUs like sqlite3.c. */
+  if(s.length>=64) {
+    size_t est = s.length / 8;
+    if (est > (2u << 20)) est = 2u << 20;
+    fe_reserve_tokens(&v, est);
+  }
   SpellPool spell={.chunk=s.length<2048?2*s.length:4096};
   const char *text=s.borrowed?s.borrowed:s.text;
   size_t next_line=s.count>1?s.off[1]:SIZE_MAX;

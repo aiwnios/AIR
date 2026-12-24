@@ -117,6 +117,8 @@ int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out, AirRe
   return 1;
 }
 
+#define X64_INTERNAL_VALID(fn) ((fn)->skip_verify || air_valid(fn))
+
 int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCompileError *error) {
   if (!x64_validate_fn(f, error)) return 0;
   (void)air_rewrite_loop_idioms(f);
@@ -132,7 +134,7 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
       f->x64_opt_stats->ssa_folds = ssa.folds;
       f->x64_opt_stats->ssa_dead = ssa.dead;
     }
-    if (ssa.folds || ssa.dead) ok = air_valid(f) && air_optimize(f, &a);
+    if (ssa.folds || ssa.dead) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
   }
   if (ok && (f->x64_opt_flags & AIR_X64_OPT_VECTOR_SSA)) {
     AirVSsaStats vs = air_vector_ssa_policy(f, &a);
@@ -142,14 +144,14 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
       f->x64_opt_stats->vssa_copies_dead = vs.copies_dead;
       f->x64_opt_stats->vssa_reg_phis = vs.reg_phis;
     }
-    if (vs.forwards || vs.copies_dead || vs.reg_phis) ok = air_valid(f) && air_optimize(f, &a);
+    if (vs.forwards || vs.copies_dead || vs.reg_phis) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
   }
   if (ok && (f->x64_opt_flags & AIR_X64_OPT_VIRTUAL_LICM)) {
     /* One bounded hoist, and no speculation of C memory (even private
        frame storage). Level 1 also excludes call/switch-bearing functions. */
     unsigned hoisted = air_licm_policy(f, &a, 1, 0) != 0;
     if (f->x64_opt_stats) f->x64_opt_stats->licm_hoists = hoisted;
-    if (hoisted) ok = air_valid(f) && air_optimize(f, &a);
+    if (hoisted) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
   }
   if (ok && (f->x64_opt_flags & AIR_X64_OPT_PRIVATE_SCALE_LICM)) {
     /* The C adapter proved that all promoted locals have private homes.
@@ -158,8 +160,8 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
     unsigned hoisted=0;
     while (hoisted<4 && air_licm_policy_mode(f,&a,2,0,1)) {
       hoisted++;
-      if (!(ok=air_valid(f)&&air_optimize(f,&a))) break;
     }
+    if (hoisted) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
     if(f->x64_opt_stats)f->x64_opt_stats->licm_hoists=hoisted;
   }
   if (ok) air_rewrite_slot_branches(f, &a);
@@ -172,13 +174,19 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
       f->x64_opt_stats->cfg_threads = threaded;
       f->x64_opt_stats->cfg_blocks = pruned;
     }
-    if (threaded && !air_valid(f)) ok = 0;
+    if (threaded && !X64_INTERNAL_VALID(f)) ok = 0;
   }
   /* Slot-branch rewriting above can leave whole blocks unreachable after the
    * shared optimizer's own cleanup already ran; drop them before scheduling. */
   if (ok) (void)air_remove_unreachable_blocks(f, &a);
   /* Honor frontend CIR hazard certificates like the RISC scheduler does. */
   AirSchedTarget tgt = air_sched_target_default(sched_target);
+  /* The global allocator unlocks callee-saved + scratch GPRs beyond the
+   * classic 5-GPR (SysV) / 4-GPR (Win64) local pool; reflect that in the
+   * scheduler's pressure budget so OoO windows that won't spill skip the
+   * O(n^2) pressure list scheduler and keep natural ILP. */
+  if (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC)
+    tgt.gpr_limit = AIR_X64_WIN64 ? 8u : 10u;
   tgt.hazard_certs = f->cir_hazard_certs;
   tgt.nhazard_certs = f->ncir_hazard_certs;
 #if AIR_EXPERIMENTAL_GUARDED_UNROLL
@@ -190,7 +198,7 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
     AirUnrollStats stats;
     if(air_unroll_guarded_rotated(f,&guarded,&caps,&stats)){
       AirAllocation ga={0};
-      if(air_optimize(&guarded,&ga) && air_valid(&guarded)) {
+      if(air_optimize(&guarded,&ga) && X64_INTERNAL_VALID(&guarded)) {
         air_release_allocation(&a);a=ga;f=&guarded;
       } else air_release_allocation(&ga);
     }

@@ -62,7 +62,7 @@ static void x64vh_reuse_checked(const AirFunction *f, AirAllocation *a, const X6
   if (AIR_X64_WIN64 || !f->is_aot || !n || n > MAX_VARS || !nb || nb > MAX_BLOCKS ||
       f->nv > 262144u || f->nswitch_cases > 65536u || f->npins || f->has_setjmp ||
       f->x64_gnu_setjmp || f->is_vararg || l->abi.explicit_profile ||
-      l->opaque_asm || !a->saved_gprs || !air_valid(f)) return;
+      l->opaque_asm || !a->saved_gprs || (!f->skip_verify && !air_valid(f))) return;
   unsigned ind = 0;
   for (unsigned k=0;k<nb;k++) ind += f->block[k].exit==AIR_JMPI;
   if (f->nasms) {

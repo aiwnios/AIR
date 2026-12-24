@@ -437,7 +437,7 @@ static inline int air_lid_match_memory(const AirFunction *f, unsigned header,
                                        AirLoopIdiom *out) {
   if (!f || !f->block || !f->v || !f->vars || !out || header == 0 ||
       header >= f->nb || f->nb < 4 || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || !air_valid(f))
+      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || (!f->skip_verify && !air_valid(f)))
     return 0;
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];
@@ -749,7 +749,7 @@ static inline int air_lid_match_compare(const AirFunction *f, unsigned header,
                                         AirLoopIdiom *out) {
   if (!f || !f->block || !f->v || !f->vars || !out || header == 0 ||
       header >= f->nb || f->nb < 4 || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || !air_valid(f))
+      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || (!f->skip_verify && !air_valid(f)))
     return 0;
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];
@@ -913,7 +913,7 @@ static inline int air_lid_match_do_while(const AirFunction *f, unsigned header,
                                          AirLoopIdiom *out) {
   if (!f || !f->block || !f->v || !f->vars || !out || header == 0 ||
       header >= f->nb || f->nb < 3 || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || !air_valid(f))
+      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || (!f->skip_verify && !air_valid(f)))
     return 0;
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];
@@ -1064,7 +1064,7 @@ static inline int air_lid_match_pointer(const AirFunction *f, unsigned header,
                                         AirLoopIdiom *out) {
   if (!f || !f->block || !f->v || !f->vars || !out || header == 0 ||
       header >= f->nb || f->nb < 3 || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || !air_valid(f))
+      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || (!f->skip_verify && !air_valid(f)))
     return 0;
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];
@@ -1258,7 +1258,7 @@ static inline int air_lid_match_reverse(const AirFunction *f, unsigned header,
                                         AirLoopIdiom *out) {
   if (!f || !f->block || !f->v || !f->vars || !out || header == 0 ||
       header >= f->nb || f->nb < 4 || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || !air_valid(f))
+      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || (!f->skip_verify && !air_valid(f)))
     return 0;
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];
@@ -1448,7 +1448,7 @@ static inline int air_lid_match_search(const AirFunction *f, unsigned header,
                                        AirLoopIdiom *out) {
   if (!f || !f->block || !f->v || !f->vars || !out || header == 0 ||
       header >= f->nb || f->nb < 4 || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || !air_valid(f))
+      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || (!f->skip_verify && !air_valid(f)))
     return 0;
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];
@@ -1614,7 +1614,7 @@ static inline int air_lid_match_strlen(const AirFunction *f, unsigned header,
                                        AirLoopIdiom *out) {
   if (!f || !f->block || !f->v || !f->vars || !out || header == 0 ||
       header >= f->nb || f->nb < 3 || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || !air_valid(f))
+      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || (!f->skip_verify && !air_valid(f)))
     return 0;
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];
@@ -1720,7 +1720,7 @@ static inline int air_lid_match_search_copy(const AirFunction *f, unsigned heade
                                             AirLoopIdiom *out) {
   if (!f || !f->block || !f->v || !f->vars || !out || header == 0 ||
       header >= f->nb || f->nb < 4 || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || !air_valid(f))
+      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || (!f->skip_verify && !air_valid(f)))
     return 0;
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];
@@ -1920,7 +1920,7 @@ static inline int air_lid_match_diff(const AirFunction *f, unsigned header,
                                      AirLoopIdiom *out) {
   if (!f || !f->block || !f->v || !f->vars || !out || header == 0 ||
       header >= f->nb || f->nb < 4 || f->nb > AIR_CFG_MAX_BLOCKS ||
-      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || !air_valid(f))
+      f->nv > AIR_LOOP_IDIOM_MAX_VALUES || (!f->skip_verify && !air_valid(f)))
     return 0;
   AirCfg cfg;
   uint64_t pred[AIR_CFG_MAX_BLOCKS];

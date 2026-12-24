@@ -309,7 +309,7 @@ typedef struct {
   bool heavy; /* AOT heavy mode: aggressive unroll caps and Tier-3 bucket */
   const struct AirSlpCertificate *slp_certificate; /* typed-CIR provenance; NULL = no-op */
   bool air_multi_address;
-  bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, air_fn_layout, air_strict_aliasing, indirect_mem2reg, opt_stats;
+  bool air_remat, air_cfg_thread, air_cmov, air_local_slots, air_shared_epilogue, air_icache_layout, air_fn_layout, air_strict_aliasing, air_skip_verify, indirect_mem2reg, opt_stats;
   bool rotate_idioms; /* native x64 constant-count rotate selector */
   bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */
   

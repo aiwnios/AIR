@@ -3310,7 +3310,7 @@ static int schedule_window_apter64(const AirFunction *f,
    * transitions: top inputs consumed for the last time and bottom inputs
    * not already live. Constants/effect-only defs are never registers.
    * Keep the original iteration order, candidate comparator and DAG. */
-  uint64_t single_use=0, bot_live_mask=0, regs=0;
+  uint64_t single_use=0, bot_live_mask=0, gpr_mask=0, fpr_mask=0;
   unsigned rem_top[SCHED_APTER_MAX];
   uint8_t live_bot[SCHED_APTER_MAX];
   int top_gpr = 0, top_fpr = 0, top_max_g = 0, top_max_f = 0;
@@ -3319,7 +3319,8 @@ static int schedule_window_apter64(const AirFunction *f,
   for (unsigned i = 0; i < n; i++) {
     rem_top[i] = init_rem[i];
     uint64_t bit=UINT64_C(1)<<i;
-    if(rc[i]!=RC_NONE)regs|=bit;
+    if(rc[i]==RC_GPR)gpr_mask|=bit;
+    else if(rc[i]==RC_FPR)fpr_mask|=bit;
     if(rem_top[i]==1)single_use|=bit;
     if (preds[i] == 0) top_ready |= (UINT64_C(1) << i);
     /* The bottom frontier is only read by the bidirectional fold. */
@@ -3349,22 +3350,23 @@ static int schedule_window_apter64(const AirFunction *f,
   int bot_dirty = 1;
 
   while (top_pos < bot_pos) {
-    if (!top_best.valid || (sched_mask & (UINT64_C(1) << top_best.node))) {
+    uint64_t tr0 = top_ready & ~sched_mask;
+    if (!bidirectional && tr0 && !(tr0 & (tr0 - 1))) {
+      top_best = (SchedCand){.valid = 1, .at_top = 1, .node = (unsigned)__builtin_ctzll(tr0)};
+    } else if (!top_best.valid || (sched_mask & (UINT64_C(1) << top_best.node))) {
       top_best.valid = 0;
       SchedStepPressure top_step = sched_step_pressure(top_gpr, top_fpr, t);
-      uint64_t tr = top_ready & ~sched_mask;
+      uint64_t tr = tr0;
       while (tr) {
         unsigned u = (unsigned)__builtin_ctzll(tr);
         tr &= tr - 1;
         int dg = 0, df = 0;
         if (rc[u] == RC_GPR && rem_top[u] > 0) dg++;
         else if (rc[u] == RC_FPR && rem_top[u] > 0) df++;
-        uint64_t inputs = operands[u] & single_use & regs;
-        while (inputs) {
-          unsigned op = (unsigned)__builtin_ctzll(inputs);
-          inputs &= inputs - 1;
-          if (rc[op] == RC_GPR) dg--;
-          else df--;
+        uint64_t dying = operands[u] & single_use;
+        if (dying) {
+          dg -= __builtin_popcountll(dying & gpr_mask);
+          df -= __builtin_popcountll(dying & fpr_mask);
         }
         SchedCand c = make_sched_cand(u, 1, &top_step,
                             top_gpr + dg, top_fpr + df,
@@ -3389,12 +3391,10 @@ static int schedule_window_apter64(const AirFunction *f,
             if (rc[u] == RC_GPR) dg--;
             else if (rc[u] == RC_FPR) df--;
           }
-          uint64_t inputs = operands[u] & ~bot_live_mask & regs;
-          while (inputs) {
-            unsigned op = (unsigned)__builtin_ctzll(inputs);
-            inputs &= inputs - 1;
-            if (rc[op] == RC_GPR) dg++;
-            else df++;
+          uint64_t born = operands[u] & ~bot_live_mask;
+          if (born) {
+            dg += __builtin_popcountll(born & gpr_mask);
+            df += __builtin_popcountll(born & fpr_mask);
           }
           c = make_sched_cand(u, 0, &bot_step,
                               bot_gpr + dg, bot_fpr + df,
@@ -4028,8 +4028,10 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
     }
   }
 
-  uint8_t *in_loop = (uint8_t *)calloc(f->nb, 1);
+  uint8_t in_loop_buf[256];
+  uint8_t *in_loop = f->nb <= sizeof in_loop_buf ? in_loop_buf : (uint8_t *)calloc(f->nb, 1);
   if (!in_loop) return 0;
+  if (in_loop == in_loop_buf) memset(in_loop_buf, 0, f->nb);
   unsigned max_blk_len = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
@@ -4039,7 +4041,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
       for (unsigned j = b->target; j <= k; j++) in_loop[j] = 1;
     }
   }
-  if (max_blk_len < 4) { free(in_loop); return 1; }
+  if (max_blk_len < 4) { if (in_loop != in_loop_buf) free(in_loop); return 1; }
 
   /* Opt-in pointer-root facts: restrict-root disambiguation in the memory
    * dependence edges and redundant-load elimination. Without the knob the
@@ -4052,7 +4054,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   if (strict_alias) {
     unsigned forwarded = 0;
     if (!air_aa_eliminate_redundant_loads(f, aa, &forwarded)) {
-      free(in_loop);
+      if (in_loop != in_loop_buf) free(in_loop);
       air_aa_facts_dispose(&aa_facts);
       return 0;
     }
@@ -4065,11 +4067,16 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
       for (unsigned k = 0; k < f->nb; k++) air_liveness_block(f, alloc, &f->block[k]);
   }
 
-  unsigned *old_to_new = (unsigned *)malloc(max_blk_len * sizeof *old_to_new);
-  AirValue *tmp_v = (AirValue *)malloc(max_blk_len * sizeof *tmp_v);
-  unsigned *last_use = (unsigned *)malloc(max_blk_len * sizeof *last_use);
+  unsigned old_to_new_buf[128], last_use_buf[128];
+  AirValue tmp_v_buf[128];
+  unsigned *old_to_new = max_blk_len <= 128 ? old_to_new_buf : (unsigned *)malloc(max_blk_len * sizeof *old_to_new);
+  AirValue *tmp_v = max_blk_len <= 128 ? tmp_v_buf : (AirValue *)malloc(max_blk_len * sizeof *tmp_v);
+  unsigned *last_use = max_blk_len <= 128 ? last_use_buf : (unsigned *)malloc(max_blk_len * sizeof *last_use);
   if (!old_to_new || !tmp_v || !last_use) {
-    free(in_loop); free(old_to_new); free(tmp_v); free(last_use);
+    if (in_loop != in_loop_buf) free(in_loop);
+    if (old_to_new != old_to_new_buf) free(old_to_new);
+    if (tmp_v != tmp_v_buf) free(tmp_v);
+    if (last_use != last_use_buf) free(last_use);
     air_aa_facts_dispose(&aa_facts);
     return 0;
   }
@@ -4244,6 +4251,11 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
             continue;
           }
         }
+        /* On OoO targets in EGRAPH mode, cold non-loop blocks already got
+         * AA/RLE and AEGraph peepholes above; skip the O(n^2) list scheduler
+         * on cold setup/error blocks (keeps hot loops + in-order + FULL). */
+        if (!tgt->prefer_latency && mode == AIR_SCHED_MODE_EGRAPH && !is_hot)
+          continue;
         unsigned skipped_before = stats ? stats->cert_edges_skipped : 0;
         unsigned cyc = 0;
         if (wlen <= SCHED_APTER_MAX) {
@@ -4315,10 +4327,10 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
       memset(alloc->last + f->nv, 0, (size_t)compacted * sizeof *alloc->last);
   }
   free(eg_scratch);
-  free(in_loop);
-  free(old_to_new);
-  free(tmp_v);
-  free(last_use);
+  if (in_loop != in_loop_buf) free(in_loop);
+  if (old_to_new != old_to_new_buf) free(old_to_new);
+  if (tmp_v != tmp_v_buf) free(tmp_v);
+  if (last_use != last_use_buf) free(last_use);
   air_aa_facts_dispose(&aa_facts);
   return ok;
 }

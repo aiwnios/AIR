@@ -2893,6 +2893,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(options->air_shared_epilogue&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_SHARED_EPILOGUE;
       if(options->air_icache_layout&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_LAYOUT;
       if(options->air_strict_aliasing)s.f.x64_opt_flags|=AIR_X64_OPT_STRICT_ALIAS;
+      if(options->air_skip_verify)s.f.skip_verify=1;
       if(s.verbose_asm)
         fprintf(out,"\t# AIR AOT policy %s: bounded-unroll=%u certified-slp-request=%u heavy=%u\n",
                 s.src->name,(unsigned)s.f.enable_unroll,(unsigned)options->slp,
@@ -3332,7 +3333,8 @@ FILE *cir_compile_air(CirModule *m,const CirOptions *options,const char *path){
      touched by it, and a full re-verify of every function is wasted work. */
   if(rewritten){
     if(touched){
-      for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
+      if(!options->air_skip_verify)
+        for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
     }else cir_verify(m);
   }
   free(touched);
@@ -3512,7 +3514,8 @@ FILE *cir_compile_air_object(CirModule *m,const CirOptions *options,
   bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm,&touched);
   if(rewritten){
     if(touched){
-      for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
+      if(!options->air_skip_verify)
+        for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
     }else cir_verify(m);
   }
   free(touched);
@@ -3549,7 +3552,8 @@ FILE *cir_compile_wasm_module(CirModule *m,const CirOptions *options,const char 
   bool rewritten=prepare_cir_for_air(m,options,&no_source_file_asm,&touched);
   if(rewritten){
     if(touched){
-      for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
+      if(!options->air_skip_verify)
+        for(size_t k=0;k<m->len;k++)if(touched[k])cir_verify_function(m->fns[k]);
     }else cir_verify(m);
   }
   free(touched);
