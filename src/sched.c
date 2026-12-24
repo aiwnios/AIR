@@ -2254,8 +2254,41 @@ typedef struct {
   unsigned nout, cap;
   uint16_t node_to_out[AE_MAX_NODES];
   uint8_t visiting[AE_MAX_NODES];
+  uint8_t ershov[AE_MAX_NODES];
+  unsigned imm_reuse_win;
   int failed;
 } AeExtractCtx;
+
+/* Compute Sethi-Ullman / Ershov register-need bottom-up so ae_emit_node()
+ * emits the higher-pressure subtree first, minimizing peak live registers
+ * across every target architecture. */
+static uint8_t ae_compute_ershov(const AeGraph *ae, uint16_t id,
+                                 AeExtractCtx *ctx) {
+  if (id == AE_NONE || id >= ae->nnodes) return 0;
+  if (ctx->ershov[id] != 0xffu) return ctx->ershov[id];
+  const AeNode *n = ae_node(ae, id);
+  if (ae_is_opaque(n)) return (ctx->ershov[id] = 1u);
+  if (ae_is_const(n)) return (ctx->ershov[id] = 0u);
+  if (ctx->visiting[id]) return 1u;
+  ctx->visiting[id] = 1;
+  uint8_t ea = n->a != AE_NONE ? ae_compute_ershov(ae, n->a, ctx) : 0;
+  uint8_t eb = n->b != AE_NONE ? ae_compute_ershov(ae, n->b, ctx) : 0;
+  uint8_t ec = n->c != AE_NONE ? ae_compute_ershov(ae, n->c, ctx) : 0;
+  ctx->visiting[id] = 0;
+  uint8_t need;
+  if (n->b == AE_NONE) {
+    need = ea ? ea : 1u;
+  } else if (n->c == AE_NONE) {
+    need = (ea == eb) ? (uint8_t)(ea + 1u) : (ea > eb ? ea : eb);
+    if (!need) need = 1u;
+  } else {
+    uint8_t mx = ea > eb ? ea : eb;
+    if (ec > mx) mx = ec;
+    need = (uint8_t)(mx + 1u);
+  }
+  if (need > 64u) need = 64u;
+  return (ctx->ershov[id] = need);
+}
 
 static unsigned ae_emit_node(const AeGraph *ae, uint16_t id, unsigned win_lo,
                              unsigned *orig_to_out, AeExtractCtx *ctx) {
@@ -2275,7 +2308,7 @@ static unsigned ae_emit_node(const AeGraph *ae, uint16_t id, unsigned win_lo,
    * so constant live ranges stay short and never force extra spills. */
   if (ae_is_const(n) && ctx->node_to_out[id] != AE_NONE) {
     unsigned prev_pos = ctx->node_to_out[id];
-    if (ctx->nout - prev_pos <= 6u || ctx->nout + 2u >= ctx->cap)
+    if (ctx->nout - prev_pos <= ctx->imm_reuse_win || ctx->nout + 2u >= ctx->cap)
       return win_lo + prev_pos;
   } else if (!ae_is_const(n) && ctx->node_to_out[id] != AE_NONE) {
     return win_lo + ctx->node_to_out[id];
@@ -2287,9 +2320,23 @@ static unsigned ae_emit_node(const AeGraph *ae, uint16_t id, unsigned win_lo,
   ctx->visiting[id] = 1;
 
   unsigned ea = 0, eb = 0, ec = 0;
-  if (n->a != AE_NONE) ea = ae_emit_node(ae, n->a, win_lo, orig_to_out, ctx);
-  if (n->b != AE_NONE) eb = ae_emit_node(ae, n->b, win_lo, orig_to_out, ctx);
-  if (n->c != AE_NONE) ec = ae_emit_node(ae, n->c, win_lo, orig_to_out, ctx);
+  /* Pure subtrees can be emitted in Sethi-Ullman order (heavier register-need
+   * subtree first) to keep peak register pressure minimal. */
+  if (n->c == AE_NONE && n->a != AE_NONE && n->b != AE_NONE) {
+    uint8_t na = ctx->ershov[n->a] != 0xffu ? ctx->ershov[n->a] : 1u;
+    uint8_t nb = ctx->ershov[n->b] != 0xffu ? ctx->ershov[n->b] : 1u;
+    if (nb > na) {
+      eb = ae_emit_node(ae, n->b, win_lo, orig_to_out, ctx);
+      ea = ae_emit_node(ae, n->a, win_lo, orig_to_out, ctx);
+    } else {
+      ea = ae_emit_node(ae, n->a, win_lo, orig_to_out, ctx);
+      eb = ae_emit_node(ae, n->b, win_lo, orig_to_out, ctx);
+    }
+  } else {
+    if (n->a != AE_NONE) ea = ae_emit_node(ae, n->a, win_lo, orig_to_out, ctx);
+    if (n->b != AE_NONE) eb = ae_emit_node(ae, n->b, win_lo, orig_to_out, ctx);
+    if (n->c != AE_NONE) ec = ae_emit_node(ae, n->c, win_lo, orig_to_out, ctx);
+  }
   if (ctx->failed || ctx->nout >= ctx->cap) {
     ctx->visiting[id] = 0;
     ctx->failed = 1;
@@ -2310,6 +2357,43 @@ static unsigned ae_emit_node(const AeGraph *ae, uint16_t id, unsigned win_lo,
   ctx->node_to_out[id] = (uint16_t)idx;
   ctx->visiting[id] = 0;
   return win_lo + idx;
+}
+
+/* Measure exact peak GPR/FPR live count across a contiguous window of
+ * AirValues in O(len) so AEGraph extraction never widens live ranges into
+ * register spills on tight register files (Win64/s390x/SysV). */
+static void ae_window_peak_pressure(const AirValue *vals, unsigned len,
+                                    unsigned win_lo, const uint8_t *live_out,
+                                    int *peak_g_out, int *peak_f_out) {
+  unsigned lu[SCHED_WINDOW_FULL];
+  uint8_t die_g[SCHED_WINDOW_FULL] = {0}, die_f[SCHED_WINDOW_FULL] = {0};
+  for (unsigned i = 0; i < len; i++) lu[i] = live_out && live_out[i] ? len + 1u : 0u;
+  for (unsigned i = 0; i < len; i++) {
+    const AirValue *v = &vals[i];
+    if (v->op == AIR_CALL || v->op == AIR_NOP) continue;
+    int ar = air_arity(v->op);
+    if (ar >= 1 && v->a >= win_lo && v->a < win_lo + len && lu[v->a - win_lo] < i + 1u)
+      lu[v->a - win_lo] = i + 1u;
+    if (ar >= 2 && v->b >= win_lo && v->b < win_lo + len && lu[v->b - win_lo] < i + 1u)
+      lu[v->b - win_lo] = i + 1u;
+    if (ar == 3 && v->c >= win_lo && v->c < win_lo + len && lu[v->c - win_lo] < i + 1u)
+      lu[v->c - win_lo] = i + 1u;
+  }
+  int lg = 0, lf = 0, pg = 0, pf = 0;
+  for (unsigned i = 0; i < len; i++) {
+    uint8_t rc = value_reg_class(&vals[i], lu[i] != 0);
+    if (rc == RC_GPR) {
+      if (++lg > pg) pg = lg;
+      if (lu[i] > i + 1u && lu[i] <= len) die_g[lu[i] - 1u]++;
+    } else if (rc == RC_FPR) {
+      if (++lf > pf) pf = lf;
+      if (lu[i] > i + 1u && lu[i] <= len) die_f[lu[i] - 1u]++;
+    }
+    lg -= die_g[i];
+    lf -= die_f[i];
+  }
+  *peak_g_out = pg;
+  *peak_f_out = pf;
 }
 
 static int air_value_sem_equal(const AirFunction *f, const AirValue *x,
@@ -2540,11 +2624,15 @@ static int aegraph_optimize_region(AirFunction *f,
   ctx.out_v = out_v;
   ctx.nout = 0;
   ctx.cap = n;
+  ctx.imm_reuse_win = t->gpr_limit <= 5u ? 3u : 6u;
   ctx.failed = 0;
   for (unsigned i = 0; i < ae->nnodes; i++) {
     ctx.node_to_out[i] = AE_NONE;
     ctx.visiting[i] = 0;
+    ctx.ershov[i] = 0xffu;
   }
+  for (unsigned i = 0; i < ae->nnodes; i++)
+    (void)ae_compute_ershov(ae, (uint16_t)i, &ctx);
 
   for (unsigned i = 0; i < n && !ctx.failed; i++) {
     if (!is_opaque[i]) continue;
@@ -2590,6 +2678,26 @@ static int aegraph_optimize_region(AirFunction *f,
     }
   }
   if (!diff) return 0;
+
+  /* Regalloc-aware acceptance gate: reject zero-saving rewrites that push
+   * peak live registers above the target's register pool, or multi-spill
+   * regressions on tight OoO register files. Wide register files (e.g. E2K
+   * 32 GPR / 32 FPR) have zero excess and keep full ILP widening. */
+  {
+    uint8_t out_live[SCHED_WINDOW_FULL] = {0};
+    for (unsigned i = 0; i < n; i++)
+      if (needed_out[i] && orig_to_out[i] < ctx.nout)
+        out_live[orig_to_out[i]] = 1;
+    int pg0 = 0, pf0 = 0, pg1 = 0, pf1 = 0;
+    ae_window_peak_pressure(&f->v[win_lo], n, win_lo, needed_out, &pg0, &pf0);
+    ae_window_peak_pressure(ctx.out_v, ctx.nout, win_lo, out_live, &pg1, &pf1);
+    int ex0 = (pg0 > (int)t->gpr_limit ? pg0 - (int)t->gpr_limit : 0) +
+              (pf0 > (int)t->fpr_limit ? pf0 - (int)t->fpr_limit : 0);
+    int ex1 = (pg1 > (int)t->gpr_limit ? pg1 - (int)t->gpr_limit : 0) +
+              (pf1 > (int)t->fpr_limit ? pf1 - (int)t->fpr_limit : 0);
+    if (ex1 > ex0 && (saved == 0 || (!t->prefer_latency && ex1 - ex0 >= 2 && saved <= 1)))
+      return 0;
+  }
 
   memcpy(&f->v[win_lo], ctx.out_v, ctx.nout * sizeof(AirValue));
   if (saved) {

@@ -1726,6 +1726,140 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
   }
 }
 
+/* Merge unconditional single-predecessor block edges (A -> B with pred[B] == 1)
+ * into a single basic block, rebuilding f->v contiguously in O(N) while
+ * remapping intra-block operands and call arguments.
+ * Why: C/HolyC loops and post-diamond CFGs frequently leave a 1-3 op latch
+ * block (e.g. `i++ ; jmp header`) reachable only from one predecessor. Merging
+ * A + B removes 1-2 unconditional jumps per iteration on every target and
+ * exposes cross-block values to intra-block CSE and scheduling. */
+static void air_merge_single_pred_blocks(AirFunction *f, AirAllocation *a,
+                                         unsigned *pred) {
+  if (!f || f->nb < 2 || f->nasms || f->vcap < f->nv ||
+      f->block_counts || f->branch_prob || f->cir_hazard_certs ||
+      f->x64_gnu_setjmp || f->has_setjmp || f->x64_debug || f->x64_cfi)
+    return;
+  if (f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP) return;
+  for (unsigned i = 0; i < f->nv; i++)
+    if (f->v[i].op == AIR_LADDR || f->v[i].op == AIR_WASM_TRY) return;
+  for (unsigned k = 0; k < f->nb; k++)
+    if (f->block[k].exit == AIR_JMPI) return;
+
+  for (unsigned round = 0; round < 4u; round++) {
+    memset(pred, 0, f->nb * sizeof *pred);
+    pred[0] = 1; /* Keep entry block 0 as a distinct root. */
+    for (unsigned k = 0; k < f->nb; k++) {
+      const AirBlock *b = &f->block[k];
+      if (b->exit == AIR_SWITCH) air_switch_count_preds(f, b, pred);
+      if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target < f->nb)
+        pred[b->target]++;
+      if ((b->exit == AIR_NEXT || b->exit == AIR_JNZ) && k + 1 < f->nb)
+        pred[k + 1]++;
+    }
+    unsigned src_k = UINT32_MAX, dst_k = UINT32_MAX;
+    for (unsigned k = 0; k < f->nb; k++) {
+      const AirBlock *bk = &f->block[k];
+      unsigned t = bk->exit == AIR_JMP ? bk->target
+                 : bk->exit == AIR_NEXT ? k + 1 : UINT32_MAX;
+      if (t >= f->nb || t == k || pred[t] != 1) continue;
+      /* Never absorb an empty trap block, a JNZ (depends on fallthrough t+1),
+       * or grow a block past scheduler cap. */
+      const AirBlock *bt = &f->block[t];
+      if (bt->exit == AIR_JNZ || (bt->exit == AIR_TRAP && bt->start == bt->end)) continue;
+      if ((bk->end - bk->start) + (bt->end - bt->start) > 256u) continue;
+      src_k = k;
+      dst_k = t;
+      break;
+    }
+    if (src_k == UINT32_MAX) break;
+
+    AirValue *out_v = (AirValue *)malloc((size_t)f->vcap * sizeof *out_v);
+    if (!out_v) break;
+
+    AirBlock *bt = &f->block[dst_k];
+    unsigned dst_lo = bt->start, dst_hi = bt->end;
+    AirExit dst_exit = bt->exit;
+    unsigned dst_target = bt->target, dst_res = bt->result;
+    if (dst_exit == AIR_NEXT && dst_k + 1 < f->nb) {
+      dst_exit = AIR_JMP;
+      dst_target = dst_k + 1;
+    }
+
+    unsigned cur = 0;
+    for (unsigned b = 0; b < f->nb; b++) {
+      AirBlock *blk = &f->block[b];
+      unsigned old_lo = blk->start, old_hi = blk->end;
+      if (b == dst_k) {
+        blk->start = cur;
+        blk->end = cur;
+        blk->exit = AIR_TRAP;
+        blk->target = 0;
+        blk->result = 0;
+        continue;
+      }
+      unsigned new_lo = cur;
+      for (unsigned j = old_lo; j < old_hi; j++) {
+        AirValue mv = f->v[j];
+        if (mv.op == AIR_CALL && f->calls && mv.aux >= 0 && (unsigned)mv.aux < f->ncalls) {
+          AirCall *c = &f->calls[(unsigned)mv.aux];
+          if (!c->is_short && mv.a >= old_lo && mv.a < old_hi)
+            mv.a = new_lo + (mv.a - old_lo);
+          if (c->has_vargc_val && c->vargc_val >= old_lo && c->vargc_val < old_hi)
+            c->vargc_val = new_lo + (c->vargc_val - old_lo);
+          for (unsigned ci = 0; ci < c->nargs; ci++) {
+            unsigned *av = &f->call_args[c->arg_start + ci].val;
+            if (*av >= old_lo && *av < old_hi) *av = new_lo + (*av - old_lo);
+          }
+        } else {
+          int ar = air_arity(mv.op);
+          if (ar >= 1 && mv.a >= old_lo && mv.a < old_hi) mv.a = new_lo + (mv.a - old_lo);
+          if (ar >= 2 && mv.b >= old_lo && mv.b < old_hi) mv.b = new_lo + (mv.b - old_lo);
+          if (ar == 3 && mv.c >= old_lo && mv.c < old_hi) mv.c = new_lo + (mv.c - old_lo);
+        }
+        out_v[cur++] = mv;
+      }
+      if (b == src_k) {
+        unsigned dst_new_lo = cur;
+        for (unsigned j = dst_lo; j < dst_hi; j++) {
+          AirValue mv = f->v[j];
+          if (mv.op == AIR_CALL && f->calls && mv.aux >= 0 && (unsigned)mv.aux < f->ncalls) {
+            AirCall *c = &f->calls[(unsigned)mv.aux];
+            if (!c->is_short && mv.a >= dst_lo && mv.a < dst_hi)
+              mv.a = dst_new_lo + (mv.a - dst_lo);
+            if (c->has_vargc_val && c->vargc_val >= dst_lo && c->vargc_val < dst_hi)
+              c->vargc_val = dst_new_lo + (c->vargc_val - dst_lo);
+            for (unsigned ci = 0; ci < c->nargs; ci++) {
+              unsigned *av = &f->call_args[c->arg_start + ci].val;
+              if (*av >= dst_lo && *av < dst_hi) *av = dst_new_lo + (*av - dst_lo);
+            }
+          } else {
+            int ar = air_arity(mv.op);
+            if (ar >= 1 && mv.a >= dst_lo && mv.a < dst_hi) mv.a = dst_new_lo + (mv.a - dst_lo);
+            if (ar >= 2 && mv.b >= dst_lo && mv.b < dst_hi) mv.b = dst_new_lo + (mv.b - dst_lo);
+            if (ar == 3 && mv.c >= dst_lo && mv.c < dst_hi) mv.c = dst_new_lo + (mv.c - dst_lo);
+          }
+          out_v[cur++] = mv;
+        }
+        blk->start = new_lo;
+        blk->end = cur;
+        blk->exit = dst_exit;
+        blk->target = dst_target;
+        blk->result = air_exit_has_value(dst_exit) ? dst_new_lo + (dst_res - dst_lo) : 0;
+      } else {
+        if (air_exit_has_value(blk->exit))
+          blk->result = new_lo + (blk->result - old_lo);
+        blk->start = new_lo;
+        blk->end = cur;
+      }
+    }
+    free(f->v);
+    f->v = out_v;
+    f->nv = cur;
+    for (unsigned b = 0; b < f->nb; b++)
+      air_liveness_block(f, a, &f->block[b]);
+  }
+}
+
 /* AIR values are block-local. The only cross-block identities used here
  * are reads of the same virtual slot with no intervening write. */
 typedef struct {
@@ -2709,6 +2843,8 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
   if (f->nvars && f->nvars <= 64 && f->nb <= 32 && f->nv <= 256 &&
       !f->nasms && !f->npins && !f->bc_fail_fn && !f->is_vararg)
     air_prune_unread_slot_writes(f, alloc);
+  if (f->nb > 1)
+    air_merge_single_pred_blocks(f, alloc, source);
   (void)air_remove_unreachable_blocks(f, alloc);
   air_optimizer_scratch_dispose(&temporary);
   return 1;
