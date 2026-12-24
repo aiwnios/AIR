@@ -90,6 +90,11 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
          (f->target_features & AIR_FEATURE_RELAXED_SIMD)))
       return air_compile_fail(error,"packed FMA accumulation requires x64 SysV FMA3 AOT or Wasm relaxed_simd target",
                               (unsigned)f->v[i].line);
+  for(unsigned i=0;i<f->nv;++i)
+    if(f->v[i].op==AIR_V128_LANE_MEM &&
+       (((unsigned)f->v[i].aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_ADD64 || ((unsigned)f->v[i].aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_MUL32) &&
+       ((target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64)||f->x64_no_sse))
+      return air_compile_fail(error,"paired qword reduction requires x86-64 SSE2",(unsigned)f->v[i].line);
   for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].x64_tls_gd &&
       (target!=AIR_TARGET_X64_SYSV || !relocs))
     return air_compile_fail(error,"ELF TLS access requires relocatable x86-64 SysV output",0);

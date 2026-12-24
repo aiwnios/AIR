@@ -71,6 +71,7 @@ static AirCirOp cir_op_to_shared(uint8_t op) {
   case CIR_JUMP:             return AIR_CIR_OP_JUMP;
   case CIR_BRANCH:           return AIR_CIR_OP_BRANCH;
   case CIR_RETURN:           return AIR_CIR_OP_RETURN;
+  case CIR_SOURCE_UNREACHABLE: /* proof sees original typed C terminator */
   case CIR_UNREACHABLE:      return AIR_CIR_OP_UNREACHABLE;
   case CIR_ASM:              return AIR_CIR_OP_ASM;
   case CIR_BIT_INTRINSIC:    return AIR_CIR_OP_BIT_INTRINSIC;

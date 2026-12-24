@@ -436,7 +436,7 @@ static int air_function_descriptor_valid(const AirFunction *f) {
   /* Flags are 0/1 by contract; a larger byte is an unwritten heap slot. */
   if (f->ret_f64 > 1 || f->is_vararg > 1 || f->is_aot > 1 || f->use_avx > 1 ||
       f->enable_unroll > 1 || f->heavy_opt > 1 || f->loop_idioms > 1 ||
-      f->march_explicit > 1 || f->loop_vectorize > 1 ||
+      f->march_explicit > 1 || (f->loop_vectorize != 0 && f->loop_vectorize != 1 && f->loop_vectorize != 3) ||
       f->x64_skip_rax_setup > 1 || f->native_schedule_full > 1 ||
       f->x64_gnu_setjmp > 1 || f->x64_realign_rsp > 1 ||
       f->x64_no_sse > 1 || f->x64_no_x87 > 1 || f->use_cfg_analysis > 1 ||
@@ -643,12 +643,15 @@ static int air_valid_ex(const AirFunction *f, int image) {
         unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
         int is_conv = lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S ||
                       lane == AIR_LANE_NARROW;
-        if (lane > AIR_LANE_CMPSGT || v->type != AIR_U64 ||
+        if (lane > AIR_LANE_PAIR_MUL32 || v->type != AIR_U64 ||
             air_int_width(f->v[v->a].type) != 64 ||
             air_int_width(f->v[v->b].type) != 64 ||
             air_int_width(f->v[v->c].type) != 64)
           return 0;
-        if (is_conv) {
+        if (lane == AIR_LANE_PAIR_ADD64 || lane == AIR_LANE_PAIR_MUL32) {
+          if (v->op != AIR_V128_LANE_MEM || v->imm != 8 ||
+              !(v->aux & AIR_LANE_ACCUMULATE)) return 0;
+        } else if (is_conv) {
           unsigned sw = (unsigned)(v->imm & 15u), dw = (unsigned)((v->imm >> 4) & 15u);
           unsigned vb = v->op == AIR_V256_LANE_MEM ? 32u : 16u;
           if (((unsigned)v->aux & AIR_LANE_ACCUMULATE) || (v->imm & ~UINT64_C(0xff)) ||
@@ -1279,20 +1282,21 @@ static void air_thread_jumps(AirFunction *f, AirAllocation *alloc,
  * and every block/value reference is renumbered. This runs after branch and
  * switch folding, where whole diamonds routinely become dead, and never
  * deletes a block that is reachable from the entry. */
-static unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocation *alloc) {
-  enum { AIR_UNREACH_CAP = 64 };
-  if (!f->block || f->nb <= 1 || f->nb > AIR_UNREACH_CAP || f->nasms ||
+static unsigned air_remove_unreachable_blocks_policy(AirFunction *f, AirAllocation *alloc,
+                                                      unsigned cap) {
+  enum { AIR_UNREACH_CAP = 128 };
+  if (!f->block || f->nb <= 1 || cap > AIR_UNREACH_CAP || f->nb > cap || f->nasms ||
       f->x64_gnu_setjmp || f->block_counts || f->branch_prob ||
       f->ncir_hazard_certs || f->e2k_blocks ||
       (f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP))
     return 0;
   for (unsigned k = 0; k < f->nb; k++)
     if (f->block[k].exit == AIR_JMPI) return 0;
-  uint64_t reach = 0;
+  uint64_t reach[2] = {0,0};
   unsigned stack[AIR_UNREACH_CAP], depth = 0;
 #define AIR_UNREACH_MARK(i) do { unsigned _i = (i); \
-    if (_i < f->nb && !(reach & (UINT64_C(1) << _i))) { \
-      reach |= UINT64_C(1) << _i; stack[depth++] = _i; } } while (0)
+    if (_i < f->nb && !(reach[_i >> 6] & (UINT64_C(1) << (_i & 63)))) { \
+      reach[_i >> 6] |= UINT64_C(1) << (_i & 63); stack[depth++] = _i; } } while (0)
   AIR_UNREACH_MARK(0);
   for (unsigned i = 0; i < f->nv; i++)
     if (f->v[i].op == AIR_LADDR) AIR_UNREACH_MARK((unsigned)f->v[i].aux);
@@ -1314,12 +1318,12 @@ static unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocation *all
     }
   }
 #undef AIR_UNREACH_MARK
-  unsigned old_nb = f->nb, keep = (unsigned)__builtin_popcountll(reach);
+  unsigned old_nb = f->nb, keep = (unsigned)(__builtin_popcountll(reach[0]) + __builtin_popcountll(reach[1]));
   if (keep == old_nb) return 0;
 
   unsigned bmap[AIR_UNREACH_CAP], newnb = 0;
   for (unsigned k = 0; k < old_nb; k++)
-    bmap[k] = (reach & (UINT64_C(1) << k)) ? newnb++ : UINT32_MAX;
+    bmap[k] = (reach[k >> 6] & (UINT64_C(1) << (k & 63))) ? newnb++ : UINT32_MAX;
   unsigned *vmap = malloc((f->nv ? f->nv : 1) * sizeof *vmap);
   if (!vmap) return 0;
   unsigned w = 0;
@@ -1367,6 +1371,12 @@ static unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocation *all
     for (unsigned k = 0; k < f->nb; k++) air_liveness_block(f, alloc, &f->block[k]);
   }
   return old_nb - newnb;
+}
+
+/* Legacy callers retain the original 64-block policy. Only source-owned
+ * early normalization after explicit UB-edge proofs may request 128. */
+static unsigned air_remove_unreachable_blocks(AirFunction *f, AirAllocation *alloc) {
+  return air_remove_unreachable_blocks_policy(f,alloc,64);
 }
 
 #include "edge_placement.h"
@@ -1738,10 +1748,10 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
  * block (e.g. `i++ ; jmp header`) reachable only from one predecessor. Merging
  * A + B removes 1-2 unconditional jumps per iteration on every target and
  * exposes cross-block values to intra-block CSE and scheduling. */
-static void air_merge_single_pred_blocks(AirFunction *f, AirAllocation *a,
-                                         unsigned *pred) {
+static void air_merge_single_pred_blocks_policy(AirFunction *f, AirAllocation *a,
+                                                unsigned *pred, int enabled) {
   if (!f || f->nb < 2 || f->nasms || !f->nv ||
-      !(f->x64_opt_flags & AIR_X64_OPT_CFG_THREAD) ||
+      !enabled ||
       f->block_counts || f->branch_prob || f->cir_hazard_certs ||
       f->x64_gnu_setjmp || f->has_setjmp || f->x64_debug || f->x64_cfi)
     return;
@@ -1864,6 +1874,11 @@ static void air_merge_single_pred_blocks(AirFunction *f, AirAllocation *a,
     for (unsigned b = 0; b < f->nb; b++)
       air_liveness_block(f, a, &f->block[b]);
   }
+}
+
+static void air_merge_single_pred_blocks(AirFunction *f, AirAllocation *a,
+                                         unsigned *pred) {
+  air_merge_single_pred_blocks_policy(f,a,pred,f&&(f->x64_opt_flags&AIR_X64_OPT_CFG_THREAD));
 }
 
 /* AIR values are block-local. The only cross-block identities used here

@@ -173,7 +173,7 @@ static bool cunroll_expr(const Expr *e,const Var *v,unsigned *budget){
     if(!*budget)return false;
     --*budget;
     if(e->kind==X_STMT_EXPR||e->kind==X_LABEL_ADDR||e->kind==X_FRAME_ADDRESS||
-       e->kind==X_ALLOCA||e->kind==X_UNREACHABLE||e->kind==X_GNU_SETJMP||
+       e->kind==X_ALLOCA||e->kind==X_UNREACHABLE||e->kind==X_SOURCE_UNREACHABLE||e->kind==X_GNU_SETJMP||
        e->kind==X_GNU_LONGJMP||p_is_vm(fe_expr_of_type(e)))return false;
     if((e->kind==X_ADDR||e->kind==X_ASSIGN||e->kind==X_PREINC||
         e->kind==X_POSTINC||e->kind==X_PREDEC||e->kind==X_POSTDEC)&&cunroll_var(e->a,v))

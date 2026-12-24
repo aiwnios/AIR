@@ -113,7 +113,8 @@ int main(int argc,char **argv) {
   int fma_seq=-1, bmi_seq=-1, bmi2_seq=-1;
   int inline_small=-1;
   int rotate_idioms=-1;
-  bool inline_branchy=false;
+  bool inline_branchy=false,inline_proven_callbacks=false;
+  bool inline_residency=false;
   bool fixed_memory_builtins=false,freestanding_memory=false;
   bool debug=false,dump_cir=false, emit_air_obj=false, emit_wasm=false, kernel=false, pic=true, pie=false, conserve_stack=false, peel_loops=false, trace_tails=false;
   int unroll_loops=-1; /* -1 default: bounded unroll from -O1. */
@@ -402,7 +403,17 @@ int main(int argc,char **argv) {
       /* AIR's x86-64 backend does not instrument indirect branches or
          returns with CET, and does not advertise __CET__. */
     }
+    else if (!strcmp(a,"--air-vplan-paired-reduce")) cir_options.vplan_paired_reduce=true;
+    else if (!strcmp(a,"--no-air-vplan-paired-reduce")) cir_options.vplan_paired_reduce=false;
+    else if (!strcmp(a,"--air-vplan-early-canonicalize")) cir_options.vplan_early_canonicalize=true;
+    else if (!strcmp(a,"--no-air-vplan-early-canonicalize")) cir_options.vplan_early_canonicalize=false;
+    else if (!strcmp(a,"--air-distinct-unreachable")) o.distinct_unreachable=true;
+    else if (!strcmp(a,"--no-air-distinct-unreachable")) o.distinct_unreachable=false;
     else if (!strcmp(a,"--air-inline-branchy")) inline_branchy=true;
+    else if (!strcmp(a,"--air-inline-proven-callbacks")) inline_proven_callbacks=true;
+    else if (!strcmp(a,"--no-air-inline-proven-callbacks")) inline_proven_callbacks=false;
+    else if (!strcmp(a,"--air-c-inline-residency")) inline_residency=true;
+    else if (!strcmp(a,"--no-air-c-inline-residency")) inline_residency=false;
     else if (!strcmp(a,"--no-air-inline-branchy")) inline_branchy=false;
     else if (!strcmp(a,"--air-rotate-idioms")) rotate_idioms=1;
     else if (!strcmp(a,"--no-air-rotate-idioms")) rotate_idioms=0;
@@ -961,6 +972,10 @@ int main(int argc,char **argv) {
     else fe_print_tokens(f,&t);
     finish(f); return fe_semantic_failed() ? 1 : 0;
   }
+  if(cir_options.vplan_paired_reduce&&(emit_llvm_ir||emit_air_bc))
+    fe_error((SrcLoc){0},"--air-vplan-paired-reduce requires source-native AIR (no LLVM/AIRBC serialization)");
+  if(o.distinct_unreachable&&(emit_llvm_ir||emit_air_bc))
+    fe_error((SrcLoc){0},"--air-distinct-unreachable requires source-native AIR (no LLVM/AIRBC serialization)");
   if(syntax)o.unused_const=-1; /* GCC diagnoses unused file objects when emitting. */
   Var *program=fe_parse(&t,&o);
   if (fe_semantic_failed()) return 1;
@@ -970,7 +985,12 @@ int main(int argc,char **argv) {
   CirModule module={.fp_contract=o.fp_contract&&!cir_options.no_sse&&o.target==FE_TARGET_X86_64,
                     .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
                     .fp_contract_private_array=o.fp_contract&&o.target==FE_TARGET_X86_64,
-                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.inline_branchy=inline_branchy&&opt_tier>=3&&o.target==FE_TARGET_X86_64&&!kernel&&!debug&&!emit_llvm_ir&&!cir_options.async_unwind,.kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=opt_tier>=2?2048:96,.peel_loops=peel_loops,.trace_tails=trace_tails};
+                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.inline_branchy=inline_branchy&&opt_tier>=3&&o.target==FE_TARGET_X86_64&&!kernel&&!debug&&!emit_llvm_ir&&!cir_options.async_unwind,
+                    .inline_proven_callbacks=inline_proven_callbacks&&opt_tier>=2&&o.target==FE_TARGET_X86_64&&
+                      active_abi.preset==AIR_ABI_SYSV&&!o.x64_default_ms_abi&&!o.assembler_i386&&!o.holyc&&!o.jit&&
+                      !kernel&&!debug&&!emit_llvm_ir&&!emit_wasm&&!emit_air_bc&&!cir_options.async_unwind,
+                    .kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=1))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=opt_tier>=2?2048:96,.peel_loops=peel_loops,.trace_tails=trace_tails};
+  module.inline_residency=module.inline_proven_callbacks&&cir_options.scoped_mem2reg&&inline_residency;
   /* Fast-scheduled C AOT may have is_aot == 0; never infer frontend
      intent from that backend scheduling switch. Other producers opt in
      by explicit function policy, not by sharing this emitter. */
@@ -1032,6 +1052,13 @@ int main(int argc,char **argv) {
     }
   }
   fe_lower_cir(&module,program);
+  /* Reuse upstream branch/empty-forwarder discovery, but admit only
+     explicit source UB terminators in the source-owned proof path. */
+  if(cir_options.vplan_early_canonicalize&&o.distinct_unreachable&&cir_options.loop_vectorize){
+    cir_verify(&module);
+    cir_optimize_source_unreachable_branches(&module);
+    cir_verify(&module);
+  }
   if(opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir&&!emit_air_bc&&
      o.target!=FE_TARGET_WASM32&&o.target!=FE_TARGET_WASM64&&!module.file_asm.len){
     bool changed=false;
@@ -1039,7 +1066,10 @@ int main(int argc,char **argv) {
     if(changed)cir_verify(&module);
   }
   if(opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir){
-    cir_optimize_unreachable_branches(&module);
+    /* Legacy CIR conflates source UB and genuine traps. Preserve old bytes
+       only in explicit legacy mode; the distinct-marker mode must never
+       delete a real trap using the old indiscriminate branch fold. */
+    if(!o.distinct_unreachable)cir_optimize_unreachable_branches(&module);
     cir_optimize_terminal_returns(&module);
   }
   /* cir_options.target is the native backend selector, and remains x86

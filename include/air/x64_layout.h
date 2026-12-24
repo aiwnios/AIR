@@ -4623,6 +4623,28 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
       }
       case AIR_V128_LANE_MEM: {
         unsigned lane=(unsigned)v->aux&~(unsigned)AIR_LANE_ACCUMULATE;
+        if(lane==AIR_LANE_PAIR_ADD64||lane==AIR_LANE_PAIR_MUL32){
+          unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);
+          unsigned rhs=x64_read_gpr(s,f,a,L,v->c,L->tmp2);
+          unsigned x=x64_xmm_tmp0, y=x64_xmm_tmp1;
+          x64_movdqu_ldst(s,x,src,0,0);
+          x64_movdqu_ldst(s,y,rhs,0,0);
+          if(lane==AIR_LANE_PAIR_MUL32){
+            x64_pd_op(s,0xef,y,x); /* key = X XOR Y */
+            x64_pd_op(s,0x6f,x,y);
+            x64_pshift_imm(s,0x73,2,x,32); /* upper dword in each qword */
+            x64_pd_op(s,0xf4,y,x); /* PMULUDQ low/high dwords, full qword product */
+            x64_movdqu_ldst(s,x,src,0,0); /* no store yet; preserve overlap semantics */
+          }
+          x64_pd_op_imm(s,0x70,x,x,0x4e); /* swap adjacent qwords */
+          x64_pd_op(s,0xd4,y,x);
+          x64_movdqu_ldst(s,x,dst,0,0);
+          x64_pd_op(s,0xd4,x,y);
+          x64_movdqu_ldst(s,x,dst,0,1);
+          x64_store_result_gpr(s,a,L,i,dst);
+          break;
+        }
         if(lane==AIR_LANE_SPLAT){
           unsigned dst=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
           unsigned src=x64_read_gpr(s,f,a,L,v->b,L->tmp1);

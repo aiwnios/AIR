@@ -27,7 +27,7 @@ static void plan_scalar_mem2reg(Fn *s) {
     if(term->op==CIR_BRANCH||term->op==CIR_JUMP){
       succ[b]|=UINT64_C(1)<<(term->yes-1);
       if(term->op==CIR_BRANCH)succ[b]|=UINT64_C(1)<<(term->no-1);
-    }else if(term->op!=CIR_RETURN&&term->op!=CIR_UNREACHABLE)
+    }else if(term->op!=CIR_RETURN&&term->op!=CIR_UNREACHABLE&&term->op!=CIR_SOURCE_UNREACHABLE)
       return; /* No indirect, exceptional, or switch edges in this tier. */
     for(uint64_t e=succ[b];e;e&=e-1)
       pred[__builtin_ctzll(e)]|=UINT64_C(1)<<b;

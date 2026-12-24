@@ -840,6 +840,15 @@ if(AIR_BUILD_TESTS)
       add_test(NAME air_c23_rotate_idioms COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/rotate_idioms.py"
         "$<TARGET_FILE:aircc>")
+      add_test(NAME air_c23_native_callback_residency COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_callback_residency.py"
+        "$<TARGET_FILE:aircc>")
+      add_test(NAME air_c23_distinct_unreachable COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/distinct_unreachable.py"
+        "$<TARGET_FILE:aircc>")
+      add_test(NAME air_c23_vplan_pair COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_vplan_pair.py"
+        "$<TARGET_FILE:aircc>" "${AIR_C23_GCC_REFERENCE}")
       add_test(NAME air_c23_native_callbacks COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_callbacks.py"
         "${CMAKE_CURRENT_BINARY_DIR}/aircc")
@@ -1204,6 +1213,12 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_cpu tests/test_air_cpu.c)
   target_link_libraries(test_air_cpu PRIVATE AIR::air)
   add_test(NAME air_cpu COMMAND test_air_cpu)
+  add_executable(test_air_vplan_early tests/test_air_vplan_early.c)
+  target_link_libraries(test_air_vplan_early PRIVATE AIR::air)
+  add_test(NAME air_vplan_early COMMAND test_air_vplan_early)
+  add_executable(test_air_vplan_pair tests/test_air_vplan_pair.c)
+  target_link_libraries(test_air_vplan_pair PRIVATE AIR::air)
+  add_test(NAME air_vplan_pair COMMAND test_air_vplan_pair)
   add_executable(test_air_vectorize_counted tests/test_air_vectorize_counted.c)
   target_link_libraries(test_air_vectorize_counted PRIVATE AIR::air)
   add_test(NAME air_vectorize_counted COMMAND test_air_vectorize_counted)

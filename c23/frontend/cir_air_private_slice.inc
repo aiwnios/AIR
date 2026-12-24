@@ -30,7 +30,7 @@ static void slice_plan(Fn *s,SlicePlan *p){
     if(t->op==CIR_SWITCH){if(!t->dispatch)goto reject;ne=t->dispatch->count+1;}
     else if(t->op==CIR_BRANCH)ne=2;
     else if(t->op==CIR_JUMP)ne=1;
-    else if(t->op!=CIR_RETURN&&t->op!=CIR_UNREACHABLE)goto reject;
+    else if(t->op!=CIR_RETURN&&t->op!=CIR_UNREACHABLE&&t->op!=CIR_SOURCE_UNREACHABLE)goto reject;
     for(size_t e=0;e<ne;e++){
       CirId dst=t->op==CIR_SWITCH?(e?t->dispatch->cases[e-1].target:t->dispatch->fallback):
                                  (e?t->no:t->yes);

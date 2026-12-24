@@ -46,7 +46,7 @@ typedef struct {
   Type *type,*call_type;
   CV *direct; /* sole trailing return, no result join */
 } CInlineReturn;
-typedef struct CInlineActive { const Var *fn; const struct CInlineActive *parent; } CInlineActive;
+typedef struct CInlineActive { const Var *fn; const struct CInlineActive *parent; bool callback_origin; } CInlineActive;
 typedef struct {
   CirModule *m;CirFn *f;const Var *fn;CB block,brk,cont;bool ended;
   CRegion *regions,*active,*breakregion,*contregion;CDim *dims;CTypeEval *typeofs;
@@ -407,7 +407,22 @@ static void cbind_at(CL *c,Var *v,CV ptr){
 static void cbind_value(CL *c,Var *v,CV value){
   cbind_at(c,v,0);c->homes->value_only=true;c->homes->value=value;
 }
-static void cbind(CL *c,Var *v){cbind_at(c,v,ctmp(c,v->type,v->loc));}
+static void cbind(CL *c,Var *v){
+  CV ptr=ctmp(c,v->type,v->loc);cbind_at(c,v,ptr);
+  if(c->inline_active&&c->inline_active->callback_origin&&c->m->inline_residency){
+    CirFn *f=c->f;
+    if(f->ninline_homes==f->inline_home_cap){
+      /* Inline node budgets bound this source-only list. Arena ownership
+         matches the other transient frontend definition metadata. */
+      size_t cap=f->inline_home_cap?2*f->inline_home_cap:8;
+      if(cap>2048)return; /* optional provenance never changes lowering */
+      CirId *ids=fe_alloc(cap*sizeof *ids);
+      if(f->ninline_homes)memcpy(ids,f->inline_homes,f->ninline_homes*sizeof *ids);
+      f->inline_homes=ids;f->inline_home_cap=cap;
+    }
+    f->inline_homes[f->ninline_homes++]=ptr;
+  }
+}
 static void cbuild_frame(CL *c,const Type *ft){
   if(!c->fn->has_nested)return;
   SrcLoc at=c->fn->loc;

@@ -40,7 +40,7 @@ static bool copy_local(const CirCopyFacts *g,CirId id,uint64_t bytes,bool exact)
  * atomics, labels, floating point, etc.), not just an unknown alias. */
 static int copy_operands(const CirInst *i){
   switch(i->op){
-  case CIR_PARAM:case CIR_CONST:case CIR_LOCAL:case CIR_JUMP:case CIR_UNREACHABLE:
+  case CIR_PARAM:case CIR_CONST:case CIR_LOCAL:case CIR_JUMP:case CIR_UNREACHABLE:case CIR_SOURCE_UNREACHABLE:
     return 0;
   case CIR_LOAD:case CIR_CAST:case CIR_NEG:case CIR_BNOT:case CIR_BRANCH:case CIR_RETURN:
     return 1;
@@ -81,7 +81,7 @@ static bool copy_facts(const CirFn *f,CirCopyFacts *g){
         g->succ[b-1]|=copy_bit(t->no);
         g->pred[t->no-1]|=copy_bit(b);
       }
-    }else if(t->op!=CIR_RETURN&&t->op!=CIR_UNREACHABLE)return false;
+    }else if(t->op!=CIR_RETURN&&t->op!=CIR_UNREACHABLE&&t->op!=CIR_SOURCE_UNREACHABLE)return false;
   }
   g->reachable=1;
   uint64_t pending=1;

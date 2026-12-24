@@ -441,6 +441,9 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
   for (unsigned i = 0; i < f->nv; ++i) {
     AirValue *v = &f->v[i];
     if (v->op == AIR_V256_LANE_MEM) return stats; /* 16-byte home model */
+    if (v->op == AIR_V128_LANE_MEM &&
+        (((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_ADD64 || ((unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_MUL32))
+      return stats; /* implicit destination + both sources, not ordinary binary RMW */
     if (!air_vssa_is_vector(v->op)) continue;
     unsigned operands[3] = {v->a, v->b, v->c};
     for (unsigned j = 0; j < 3; ++j) {

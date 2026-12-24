@@ -45,10 +45,11 @@ static void plan_scoped_mem2reg(Fn *s) {
      Keep the old candidate budget first; an optional cohort cannot evict
      an entry home when the planner reaches its cap. */
   unsigned entry_count=count;
-  if(s->inner_mem2reg){
+  if(s->inner_mem2reg||s->inline_local){
     for(unsigned id=1;id<c->next_id&&count<MAX_SLOTS;++id){
       Value *v=&s->values[id];
-      if(!v->private_bytes||v->entry_writer||v->block<=1)continue;
+      if(!v->private_bytes||v->entry_writer||v->block<=1||
+         (!s->inner_mem2reg&&!s->inline_local[id]))continue;
       slots[++count].v=v;by_id[id]=count;
       unsigned w=(count-1)/64;uint64_t bit=UINT64_C(1)<<((count-1)%64);
       inner[w]|=bit;candidates[w]|=bit;
@@ -83,7 +84,7 @@ static void plan_scoped_mem2reg(Fn *s) {
          of the must-def state at every indirect source below. */
       if(!s->indirect_mem2reg)goto done;
       indirect_src[nindirect++]=b;
-    }else if(term->op!=CIR_RETURN&&term->op!=CIR_UNREACHABLE)goto done;
+    }else if(term->op!=CIR_RETURN&&term->op!=CIR_UNREACHABLE&&term->op!=CIR_SOURCE_UNREACHABLE)goto done;
     if(n>MAX_EDGES-nedges)goto done;
     for(unsigned j=0;j<n;++j){
       unsigned target=term->op==CIR_SWITCH?(j?term->dispatch->cases[j-1].target:term->dispatch->fallback):

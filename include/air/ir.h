@@ -129,7 +129,12 @@ typedef enum {
   /* Broadcast one scalar lane from [b] (imm bytes) across all 16/32 bytes of [a]. */
   AIR_LANE_SPLAT=26,
   /* Lane-wise comparisons producing all-1s / all-0s masks (widths 1,2,4,8). */
-  AIR_LANE_CMPEQ=27, AIR_LANE_CMPSGE=28, AIR_LANE_CMPSGT=29
+  AIR_LANE_CMPEQ=27, AIR_LANE_CMPSGE=28, AIR_LANE_CMPSGT=29,
+  /* Two qword pairs; all three 16-byte spans snapshotted before store.
+   * D[j] += X[j^1] + Y[j] (PAIR_ADD64), or
+   * D[j] += X[j^1] + lo32(X[j]^Y[j])*hi32(X[j]^Y[j]) (PAIR_MUL32).
+   * Requires ACCUMULATE flag; these modes consume both b and c. */
+  AIR_LANE_PAIR_ADD64=30, AIR_LANE_PAIR_MUL32=31
 } AirVecLaneOp;
 enum { AIR_LANE_ACCUMULATE = 32 };
 #if AIR_EXPERIMENTAL_E2K_PACKED
@@ -523,7 +528,7 @@ typedef struct AirFunction {
   int use_avx;
   uint8_t loop_idioms; /* Opt-in AIR loop-idiom recognition (cfg_loop_idiom.h). */
   uint8_t march_explicit; /* -march was given: gate ISA use on target_features. */
-  uint8_t loop_vectorize; /* Opt-in counted-loop vectorization (block_vectorize_counted.h). */
+  uint8_t loop_vectorize; /* bit0: counted loops, bit1: experimental complete-pair reduction. */
   uint8_t loop_vectorize_unroll; /* Chunks per vector iteration; 0 keeps the AOT default. */
   uint16_t loop_vectorize_max_values; /* Per-transform code-growth cap; 0 keeps the default. */
   uint8_t loop_vectorize_max_loops; /* Loops per function; 0 keeps the default. */

@@ -76,7 +76,7 @@ CirId cir_block(CirFn *f) {
   return (CirId)f->len;
 }
 static bool terminator(CirOp op) {
-  return (op>=CIR_JUMP&&op<=CIR_UNREACHABLE)||op==CIR_INDIRECT_JUMP||op==CIR_SWITCH;
+  return (op>=CIR_JUMP&&op<=CIR_UNREACHABLE)||op==CIR_INDIRECT_JUMP||op==CIR_SWITCH||op==CIR_SOURCE_UNREACHABLE;
 }
 
 CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types) {
@@ -147,12 +147,12 @@ CirId cir_push_entry_local(CirFn *f, CirInst inst) {
   }
   return inst.id;
 }
-/* Fold branches whose taken or fallthrough arm leads straight to a pure
- * CIR_UNREACHABLE block (the standard `if (!(cond)) __builtin_unreachable()`
- * assumption idiom used in XXH_ASSERT, LZ4_assert, etc.) into unconditional
- * jumps to the reachable arm. Eliminates runtime ud2 checks in hot loops and
- * collapses multi-block loop bodies so loop unrolling and VPlan can fire. */
-void cir_optimize_unreachable_branches(CirModule *m) {
+/* Reuse the existing branch/forwarder discovery for explicitly marked
+ * source UB. Legacy CIR used CIR_UNREACHABLE for both traps and source UB;
+ * retain that legacy policy only when the distinct source option is off.
+ * In source-only mode, a real CIR_UNREACHABLE trap can never authorize a fold.
+ * Keep the original label/indirect-jump restrictions and condition values. */
+static void cir_optimize_unreachable_branches_policy(CirModule *m,bool source_only) {
   for (size_t fi=0; fi<m->len; fi++) {
     CirFn *f=m->fns[fi];
     if (!f || f->len<2) continue;
@@ -168,9 +168,10 @@ void cir_optimize_unreachable_branches(CirModule *m) {
     if (!trap) continue;
     for (size_t b=0; b<f->len; b++) {
       const CirBlock *blk=&f->blocks[b];
-      /* subop==1 marks an explicit __builtin_trap(), which is an observable
-       * trap and must never be folded away; subop==0 is __builtin_unreachable(). */
-      if (blk->len==1 && blk->inst[0].op==CIR_UNREACHABLE && !blk->inst[0].subop) trap[b]=1;
+      /* Preserve upstream explicit-trap subop when using the legacy path;
+       * experimental source-only folding consumes exclusively the typed marker. */
+      if (blk->len==1 && (source_only?blk->inst[0].op==CIR_SOURCE_UNREACHABLE:
+          blk->inst[0].op==CIR_UNREACHABLE && !blk->inst[0].subop)) trap[b]=1;
     }
     for (int pass=0; pass<3; pass++) {
       bool prop=false;
@@ -194,13 +195,17 @@ void cir_optimize_unreachable_branches(CirModule *m) {
       bool n=t->no>=1 && t->no<=f->len && trap[t->no-1];
       if (y && !n) {
         t->op=CIR_JUMP; t->yes=t->no; t->no=0; t->a=0;
+        if(source_only)f->early_source_assumes++;
       } else if (n && !y) {
         t->op=CIR_JUMP; t->no=0; t->a=0;
+        if(source_only)f->early_source_assumes++;
       }
     }
     free(trap);
   }
 }
+void cir_optimize_unreachable_branches(CirModule *m){cir_optimize_unreachable_branches_policy(m,false);}
+void cir_optimize_source_unreachable_branches(CirModule *m){cir_optimize_unreachable_branches_policy(m,true);}
 void cir_add_data(CirModule *m, CirData data) {
   m->data=grow(m->data,&m->datacap,m->ndata,sizeof *m->data);
   m->data[m->ndata++]=data;
@@ -228,12 +233,12 @@ static const char *const cir_op_names[]={
     "add","sub","mul","div","mod","shl","shr","and","or","xor","neg","bnot",
     "eq","ne","lt","le","gt","ge","ptradd","call","jump","branch","return","unreachable","asm","bit_intrinsic","va_start","va_copy","va_end","va_arg",
     "stack_save","stack_restore","vla_alloc","atomic","tls_addr","overflow","label_mark","label_addr","indirect_jump","frame_address","return_address","alloca","switch",
-    "vector_cmp","vector_movemask","vector_shr_bytes","x64_crc32","gnu_setjmp","gnu_longjmp","vector_bitwise","x64_bmi","vector_movntdq","x64_pause"};
+    "vector_cmp","vector_movemask","vector_shr_bytes","x64_crc32","gnu_setjmp","gnu_longjmp","vector_bitwise","x64_bmi","vector_movntdq","x64_pause","source_unreachable"};
 
 /* CIR has dense, stable opcode IDs. Retain the entire accepted range without
    fetching an unrelated diagnostic string for every verified instruction. */
 enum { CIR_OP_NAMES = sizeof cir_op_names / sizeof *cir_op_names };
-_Static_assert(CIR_OP_NAMES == CIR_X64_PAUSE + 1, "CIR opcode names lost wire order");
+_Static_assert(CIR_OP_NAMES == CIR_SOURCE_UNREACHABLE + 1, "CIR opcode names lost wire order");
 static bool cir_op_known(CirOp op) {
   return (unsigned)op < CIR_OP_NAMES;
 }
@@ -271,6 +276,9 @@ void cir_verify_function(const CirFn *f) {
     for (size_t k=0;k<b->len;++k) {
       const CirInst *i=&b->inst[k];
       if (!cir_op_known(i->op)) fe_error(i->loc,"CIR: invalid opcode");
+      if(i->op==CIR_SOURCE_UNREACHABLE&&(i->type.kind!=CIR_VOID||
+         i->id||i->a||i->b||i->imm||i->hi||i->call_flags))
+        fe_error(i->loc,"CIR: malformed source unreachable terminator");
       if(f->ms_abi&&(i->op==CIR_RETURN_ADDRESS||
                      (i->op==CIR_FRAME_ADDRESS&&i->imm)||
                      i->op==CIR_GNU_SETJMP||

@@ -3,6 +3,7 @@
    external IR, or external C frontend participates in this pass. */
 #include "air/slp.h"
 #include "air/block_gvn.h"
+#include "air/block_vplan_early.h"
 #include "cir.h"
 #include "../ias/ias.h"
 #include "wasm_module.h"
@@ -119,7 +120,8 @@ typedef struct {
   unsigned promoted_locals,block_homes,block_reads,block_writes;
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_promoted;
-  unsigned inner_promoted;
+  unsigned inner_promoted,inline_epochs;
+  uint8_t *inline_local;
   bool inner_mem2reg,rotate_idioms;
   bool rematerialize_frame;
   bool wasm_table; /* function address taken or indirect call lowered */
@@ -765,8 +767,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
   if(s->block_homes){
     if(i->op==CIR_LOCAL&&s->values[i->id].block_value)return 0;
     if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].block_value){
-      /* All uses of this address are in one block; its first use on
-         every entry is a full typed store. Keep the immutable AIR value
+      /* Every access block starts with a full typed store (single-block
+         proof or a private inline-origin closed epoch). Keep the AIR value
          produced at the most recent store, not an address or AirVar. */
       Value *home=&s->values[i->a];
       if(i->op==CIR_LOAD){++s->block_reads;return home->av;}
@@ -1156,39 +1158,47 @@ static bool invert_for_fallthrough(const Fn *s,const CirInst *term,CirId next){
  * operations cannot access this unexposed C object. No CFG PHIs, stack-slot
  * guesses, serialized facts, or changes to the immutable CIR are needed. */
 static void plan_block_provenance(Fn *s){
-  typedef struct {unsigned block;CirId first_value;bool read;} Home;
+  typedef struct {unsigned block,store_epoch;CirId first_value;bool read;} Home;
   const CirFn *c=s->src;
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP || AIR_EXPERIMENTAL_SHARED_CIR_PHI || AIR_EXPERIMENTAL_C23_PRIVATE_BYTE_SLICE
   /* These independent compile-time experiments may bypass lower(). */
   return;
 #endif
-  if(!s->block_provenance||!s->forward_local_stores||!s->rematerialize_frame||
+  if((!s->block_provenance&&!s->inline_local)||!s->forward_local_stores||!s->rematerialize_frame||
      c->next_id>65536)return;
   Home *homes=calloc(c->next_id,sizeof *homes);
   if(!homes)return;
   for(unsigned b=0;b<c->len;b++){
-    const CirBlock *cb=&c->blocks[b];
+    const CirBlock *cb=&c->blocks[b];unsigned call_epoch=0;
     for(size_t k=0;k<cb->len;k++){
       const CirInst *i=&cb->inst[k];
       /* Do not assume the block has one entry for an interior asm label. */
       if((i->op==CIR_LABEL_MARK&&k)||i->op==CIR_STACK_SAVE||
          i->op==CIR_STACK_RESTORE||i->op==CIR_VLA_ALLOC||i->op==CIR_ALLOCA||
          i->op==CIR_GNU_SETJMP||i->op==CIR_GNU_LONGJMP)goto done;
+      if(i->op==CIR_CALL||(i->op==CIR_COPY&&i->type.size>128))++call_epoch;
       if(i->op!=CIR_LOAD&&i->op!=CIR_STORE)continue;
       Value *v=&s->values[i->a];
-      if(!v->private_bytes||v->entry_writer)continue;
+      bool epoch=s->inline_local&&s->inline_local[i->a];
+      if(!v->private_bytes||v->entry_writer||(!s->block_provenance&&!epoch))continue;
       Home *h=&homes[i->a];
       if(h->block==UINT_MAX)continue;
       if(!h->block){
         if(i->op!=CIR_STORE){h->block=UINT_MAX;continue;}
         h->block=b+1;h->first_value=i->b;
       }
+      /* A different block begins a new closed epoch only for an inline
+       * home and only with a full store before its first read. A sibling
+       * edge or loop backedge can never read a previous epoch's value. */
+      if(h->block!=b+1&&epoch&&i->op==CIR_STORE)h->block=b+1;
       if(h->block!=b+1||i->type.abi||
+         (epoch&&i->op==CIR_LOAD&&h->store_epoch!=call_epoch)||
          !same_forwarded_type(s->values[h->first_value].type,i->type)||
          (i->op==CIR_STORE&&(s->values[i->b].type.abi||
                              !same_forwarded_type(i->type,s->values[i->b].type))))
         h->block=UINT_MAX;
       else if(i->op==CIR_LOAD)h->read=true;
+      else h->store_epoch=call_epoch;
     }
   }
   for(unsigned id=1;id<c->next_id;id++){
@@ -1197,6 +1207,7 @@ static void plan_block_provenance(Fn *s){
     if(v->virtual_local)--s->promoted_locals;
     v->fixed_frame=v->exported=v->virtual_local=false;
     v->block_value=true;v->type=s->values[homes[id].first_value].type;++s->block_homes;
+    if(s->inline_local&&s->inline_local[id])++s->inline_epochs;
   }
 done:
   free(homes);
@@ -1295,6 +1306,14 @@ static void prepare(Fn *s) {
            store operand, whose entry definition dominates the read. */
         s->values[v->entry_writer].exported=true;v->exported=false;
       }
+    }
+  }
+  if(c->inline_residency&&c->ninline_homes&&!private_frame_only&&s->promote_entry_locals&&s->scoped_mem2reg&&
+     s->rematerialize_frame&&s->target==CIR_TARGET_X86_64&&!c->ms_abi&&c->next_id<=65536){
+    s->inline_local=calloc(c->next_id,1);
+    if(s->inline_local)for(size_t i=0;i<c->ninline_homes;i++){
+      CirId id=c->inline_homes[i];
+      if(id<c->next_id&&s->values[id].private_bytes)s->inline_local[id]=1;
     }
   }
   if(s->promote_entry_locals){
@@ -1757,7 +1776,9 @@ static void translate(Fn *s) {
         out->result=rv64_abi_extend(s,out->result,c->result);
       }
       break;
-    case CIR_UNREACHABLE:out->exit=AIR_TRAP;break;
+    /* Until a proof consumes the source-specific code, all targets retain
+       the conservative trap fallback. No AIR/bytecode wire opcode added. */
+    case CIR_SOURCE_UNREACHABLE:case CIR_UNREACHABLE:out->exit=AIR_TRAP;break;
     default:fe_error(term->loc,"CIR backend: unterminated block");
     }
     out->end=f->nv;
@@ -2493,7 +2514,7 @@ static unsigned cir_block_succs(const CirFn *fn,unsigned j,unsigned *out,unsigne
     FN_SUCC(t->dispatch->fallback);
     for(size_t k=0;k<t->dispatch->count;k++)FN_SUCC(t->dispatch->cases[k].target);
     break;
-  case CIR_RETURN: case CIR_UNREACHABLE: case CIR_INDIRECT_JUMP: case CIR_GNU_LONGJMP:
+  case CIR_RETURN: case CIR_SOURCE_UNREACHABLE: case CIR_UNREACHABLE: case CIR_INDIRECT_JUMP: case CIR_GNU_LONGJMP:
     break;
   default: if(j<fn->len)FN_SUCC(j+1); break;
   }
@@ -2816,6 +2837,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.f.x64_select=options->x64_select;
     s.f.loop_idioms=options&&options->loop_idioms;
     s.f.loop_vectorize=options&&options->loop_vectorize;
+    if(s.f.loop_vectorize&&options->vplan_paired_reduce&&fn_target==CIR_TARGET_X86_64)
+      s.f.loop_vectorize|=2;
     if(options&&!options->air_cfg_cleanup)s.f.x64_opt_flags|=AIR_X64_OPT_NO_CFG_CLEANUP;
     if(options&&options->vector_ssa&&s.target==CIR_TARGET_X86_64)s.f.x64_opt_flags|=AIR_X64_OPT_VECTOR_SSA;
     if(options){s.f.target_features|=options->target_features;if(options->use_avx)s.f.use_avx=1;if(options->march_explicit)s.f.march_explicit=1;}
@@ -2919,6 +2942,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.verbose_asm&&s.block_provenance)
       fprintf(out,"\t# AIR C block provenance %s: homes=%u reads=%u writes=%u\n",
               s.src->name,s.block_homes,s.block_reads,s.block_writes);
+    if(s.verbose_asm&&s.inline_local)
+      fprintf(out,"\t# AIR C inline residency %s: inner=%u epochs=%u\n",
+              s.src->name,s.inner_promoted,s.inline_epochs);
     if(s.verbose_asm&&s.inner_mem2reg)
       fprintf(out,"\t# AIR C nonentry initialization %s: homes=%u\n",s.src->name,s.inner_promoted);
     if(s.verbose_asm&&s.scoped_mem2reg)
@@ -3018,6 +3044,14 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
 #endif
     }
+    if(options&&options->vplan_early_canonicalize&&s.f.loop_vectorize&&
+       s.target!=CIR_TARGET_WASM32&&s.target!=CIR_TARGET_WASM64){
+      AirVpEarlyStats es=air_vp_early_canonicalize_policy(&s.f,s.src->early_source_assumes!=0);
+      if((es.constants||es.branches||es.blocks_removed)&&!air_valid(&s.f))fe_error(s.at,"pre-VPlan canonicalization produced invalid AIR");
+      if(getenv("AIR_VPLAN_EARLY_TRACE"))
+        fprintf(stderr,"VPLAN_EARLY %s source_edges=%u constants=%u branches=%u blocks=%u nv=%u nb=%u\n",
+                s.src->name,s.src->early_source_assumes,es.constants,es.branches,es.blocks_removed,s.f.nv,s.f.nb);
+    }
     if(wasm_target){
       /* Two-pass lowering: retain the AirFunction so every signature in the
          TU is known before any body is compiled. */
@@ -3097,7 +3131,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free(s.f.param_restrict);free((void *)s.f.param_stack);
     free(s.f.switches);free(s.f.switch_cases);
     free(s.debug_locs);free(s.debug_rows);
-    free(s.cfi);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
+    free(s.cfi);free(s.inline_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);free(s.raw_text);free(s.f.asms);free(s.shared_air_ids);free(s.shared_map);
     if(hazard_certs){
       for(unsigned bi=0;bi<s.f.nb;bi++)air_cir_hazard_certificate_dispose(&hazard_certs[bi]);
       free(hazard_certs);
@@ -3388,7 +3422,7 @@ static AirFunction lower_airbc_function(const CirModule *m,const CirFn *f,Names 
     if(s.f.vars[i].type==AIR_I64)s.f.vars[i].type=AIR_U64;
   for(unsigned i=0;i<s.f.nv;i++)
     if(s.f.v[i].type==AIR_I64)s.f.v[i].type=AIR_U64;
-  free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
+  free(s.inline_local);free(s.values);free(s.blockmap);free(s.args);free(s.param_slot);free(s.param_abi);
   return s.f;
 }
 static void free_airbc_function(AirFunction *f){

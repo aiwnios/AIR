@@ -1779,7 +1779,9 @@ static Expr *builtin(Parser *p,Tok t){
     if(fe_eq(t,"__builtin_unreachable")||fe_eq(t,"__builtin_trap")){
       bool is_trap=fe_eq(t,"__builtin_trap");
       p_expect(p,"(");p_expect(p,")");
-      Expr *u=mk(X_UNREACHABLE,fe_basic(TY_VOID,0),t.loc,NULL,NULL);
+      ExprKind kind=p->options->distinct_unreachable&&!is_trap
+                     ?X_SOURCE_UNREACHABLE:X_UNREACHABLE;
+      Expr *u=mk(kind,fe_basic(TY_VOID,0),t.loc,NULL,NULL);
       u->integer=is_trap?1:0;
       return u;
     }

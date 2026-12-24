@@ -67,9 +67,83 @@ def run(td, label, source, flags, direct):
             assert re.search(r'call (?:\w+ )?%', b),(label,name,b)
     sp.run([cc,*flags,c,'-o',exe],check=True)
     sp.run([exe],check=True)
+# An exactly proved static callback can preserve its source-level forced
+# inline contract without making other indirect calls eligible. Exercise
+# normal, overlapping, and self-aliasing argument storage.
+forced_src = r"""
+typedef void (*loop_cb)(unsigned *,const unsigned *,unsigned);
+#define PIN __attribute__((noinline))
+#define FORCE static inline __attribute__((always_inline))
+FORCE void word_loop(unsigned *d,const unsigned *s,unsigned n) {
+  for(unsigned i=0;i<n;++i) d[i]=(d[i]+s[i]*3u)^i;
+}
+FORCE void different_loop(unsigned *d,const unsigned *s,unsigned n) {
+  for(unsigned i=0;i<n;++i) d[i]=s[i]^i;
+}
+static void unmarked_loop(unsigned *d,const unsigned *s,unsigned n) {
+  for(unsigned i=0;i<n;++i) d[i]=(d[i]+s[i]*3u)^i;
+}
+static PIN void fixed_loop(loop_cb f,unsigned *d,const unsigned *s,unsigned n){ f(d,s,n); }
+static PIN void ambiguous_loop(loop_cb f,unsigned *d,const unsigned *s,unsigned n){ f(d,s,n); }
+static PIN void plain_loop(loop_cb f,unsigned *d,const unsigned *s,unsigned n){ f(d,s,n); }
+static PIN void escape_loop(loop_cb f,unsigned *d,const unsigned *s,unsigned n){ f(d,s,n); }
+void (*volatile escaped)(loop_cb,unsigned *,const unsigned *,unsigned)=escape_loop;
+static PIN void overwrite_loop(loop_cb f,unsigned *d,const unsigned *s,unsigned n) {
+  if(n&1)f=different_loop;
+  f(d,s,n);
+}
+int main(void){
+  unsigned a[80],b[80];
+  for(unsigned n=0;n<65;++n)
+    for(unsigned d=0;d<8;++d)
+      for(unsigned j=0;j<8;++j){
+        for(unsigned k=0;k<80;k++)a[k]=b[k]=k*19+n*7+d+j;
+        for(unsigned k=0;k<n;k++)b[d+k]=(b[d+k]+b[j+k]*3u)^k;
+        fixed_loop(word_loop,a+d,a+j,n);
+        for(unsigned k=0;k<80;k++)if(a[k]!=b[k])return 1;
+      }
+  unsigned a1[]={1,2,3}, b1[]={4,5,6};
+  ambiguous_loop(word_loop,a1,b1,1);
+  ambiguous_loop(different_loop,a1,b1,1);
+  plain_loop(unmarked_loop,a1,b1,1);
+  if(a1[0]!=16)return 2;
+  escaped(different_loop,a1,b1,1);
+  if(a1[0]!=4)return 3;
+  escape_loop(word_loop,a1,b1,1);
+  if(a1[0]!=16)return 4;
+  overwrite_loop(word_loop,a1,b1,1);
+  return a1[0]!=4;
+}
+"""
+def run_forced(td,label,flags,proven,inline):
+    c=td/(label+'.c'); ir=td/(label+'.cir'); exe=td/(label+'.exe')
+    c.write_text(forced_src)
+    sp.run([cc,*flags,'--emit-cir',c,'-o',ir],check=True)
+    text=ir.read_text()
+    fixed=body(text,'fixed_loop')
+    if inline:
+        assert not re.search(r'call (?:\w+ )?[@%]',fixed),(label,fixed)
+        assert 'branch' in fixed,(label,fixed)
+    elif proven:
+        assert re.search(r'call (?:\w+ )?@word_loop ',fixed),(label,fixed)
+    else:
+        assert re.search(r'call (?:\w+ )?%',fixed),(label,fixed)
+    if proven:
+        assert re.search(r'call (?:\w+ )?@unmarked_loop ',body(text,'plain_loop')),(label,text)
+    for name in ('ambiguous_loop','escape_loop','overwrite_loop'):
+        assert re.search(r'call (?:\w+ )?%',body(text,name)),(label,name,text)
+    sp.run([cc,*flags,c,'-o',exe],check=True)
+    sp.run([exe],check=True)
+
 with tempfile.TemporaryDirectory() as work:
     td=Path(work)
     run(td,'optimized',src,['-O2'],True)
+    run(td,'proven_callback_negative_controls',src,['-O2','--air-inline-proven-callbacks'],True)
+    run_forced(td,'forced_default',['-O2'],True,False)
+    run_forced(td,'forced_on',['-O2','--air-inline-proven-callbacks'],True,True)
+    run_forced(td,'forced_o3',['-O3','--air-inline-proven-callbacks'],True,True)
+    run_forced(td,'forced_explicit_off',['-O2','--air-inline-proven-callbacks','--no-air-inline-proven-callbacks'],True,False)
+    run_forced(td,'forced_no_proof',['-O2','--air-inline-proven-callbacks','-fno-inline-small-functions'],False,False)
     run(td,'off',src,['-O0'],False)
     run(td,'option_off',src,['-O2','-fno-inline-small-functions'],False)
     # Opaque assembler could directly call a private symbol without a C reference.

@@ -12,7 +12,7 @@ typedef struct {
   const Stmt *assembly,*ret,*effect,*edge[CINLINE_EDGES];
   Expr *constant[CINLINE_PARAMS];
   Expr *immediate[CINLINE_ASM_OPERANDS];
-  bool omit_initial[CINLINE_PARAMS],structured,native,branchy;
+  bool omit_initial[CINLINE_PARAMS],structured,native,branchy,callback_origin;
   size_t nparams;
 } CInlinePlan;
 
@@ -247,7 +247,7 @@ static bool cinline_cfg_expr(const Expr *e,const Var *fn,unsigned *budget,bool n
   switch(e->kind){
   case X_VAR:return cinline_cfg_local(e->var,fn);
   case X_INT:case X_FLOAT:return true;
-  case X_UNREACHABLE:return native&&!tiny;
+  case X_SOURCE_UNREACHABLE:case X_UNREACHABLE:return native&&!tiny;
   case X_BIT_INTRINSIC:return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny,spec);
   case X_X64_ROTATE:case X_X64_BMI:case X_X64_CRC32:
     return native&&cinline_cfg_expr(e->a,fn,budget,native,tiny,spec)&&
@@ -550,9 +550,11 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
      fn->asm_name||fn->link_alias||fn->capture_count||cnoipa(fn)||cnoipa(c->fn)||
      (fn->attrs&&(fn->attrs->noinline||fn->attrs->returns_twice||fn->attrs->weak||
                   fn->attrs->section||fn->attrs->alias)))return false;
-  /* A proven pointer call may inline a tiny helper. Reserve forced
-     expansion of larger bodies for source-level direct calls. */
-  const bool forced=!callback&&fn->attrs&&fn->attrs->always_inline;
+  /* Exact callback proof is unchanged. Honor original always_inline on
+     its private target only under the explicit opt-in, with the bounded
+     ordinary forced-body path (not the newer large direct-call spec path). */
+  const bool forced=fn->attrs&&fn->attrs->always_inline&&
+    (!callback||c->m->inline_proven_callbacks);
   const bool hinted=!callback&&fn->inline_hint;
   if(!forced&&!c->m->inline_small)return false;
   unsigned depth=0;
@@ -572,14 +574,14 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
     int64_t kv=0;
     if(ca->type&&fe_is_integer(ca->type)&&cstatic_eval_const(c,ca,&kv))nconst_args++;
   }
-  const bool spec=forced&&c->m->inline_small&&nconst_args>=2;
+  const bool spec=!callback&&forced&&c->m->inline_small&&nconst_args>=2;
   const bool branchy=!forced&&!callback&&c->m->inline_branchy&&
     fn->internal&&ft->base->kind==TY_PTR;
   unsigned nhomes=0,homes=spec?128:forced?24:hinted?10:8;
   for(const Var *v=fn->locals;v;v=v->next)
     if(!homes--||!cinline_cfg_local(v,fn))return false;
     else ++nhomes;
-  *p=(CInlinePlan){.fn=fn,.structured=true,.native=true};
+  *p=(CInlinePlan){.fn=fn,.structured=true,.native=true,.callback_origin=callback&&forced};
   const Expr *arg=call->b;
   for(const Var *v=definition->params;v;v=v->next){
     if(!arg||p->nparams==CINLINE_PARAMS||!cinline_cfg_type(v->type)||
@@ -593,7 +595,7 @@ static bool cinline_native_plan(CL *c,const Expr *call,const Var *fn,bool callba
    * nested helper calls within the per-caller budget. */
   unsigned max=spec?6144:forced?384:hinted?112:80;
   unsigned left=max;
-  bool ordinary=(forced||hinted||nhomes<=8)&&cinline_cfg_body(body,fn,&left,true,callback,spec);
+  bool ordinary=(forced||hinted||nhomes<=8)&&cinline_cfg_body(body,fn,&left,true,callback&&!forced,spec);
   if(!ordinary){
     unsigned branches=0;bool returns=false;
     max=left=256;
@@ -831,7 +833,11 @@ static CV cinline_lower(CL *c,const Expr *call,const CInlinePlan *p){
 #if AIR_EXPERIMENTAL_C23_HOME_VECTOR
   size_t outer_count=c->home_count;
 #endif
-  CInlineActive active={p->fn,c->inline_active};
+  CInlineActive active={p->fn,c->inline_active,p->callback_origin||
+    (c->inline_active&&c->inline_active->callback_origin)};
+  if(active.callback_origin){
+    c->f->inline_residency|=c->m->inline_residency;
+  }
   c->inline_active=&active;
   for(size_t n=0;n<p->nparams;n++){
     Var *v=(Var*)p->params[n];SrcLoc at=call->loc;

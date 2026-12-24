@@ -3076,6 +3076,222 @@ static int air_vp_check_legality(const AirFunction *f, AirVpPlan *p) {
   return 1;
 }
 
+/* Recognize only a complete adjacent-pair group. XOR is not affine: the
+ * destination sequence is 1,0,3,2,..., rather than a constant stride.
+ * We never feed it through the ordinary per-lane memory-dependence shortcut.
+ * All arithmetic is unsigned modulo 2^64. Exact unit-stride addressing,
+ * zero start, bounded positive even trip, and the unchanged scalar fallback
+ * on any alias/range guard failure make each two-iteration group independent.
+ * X and Y may alias one another; neither may overlap D anywhere in its span.
+ * Four exact nonvolatile loads and two exact RMW stores are the only memory
+ * effects; no other observable events may be reordered. */
+static int air_vp_pair_literal(const AirFunction *f,unsigned id,uint64_t n) {
+  return id<f->nv && f->v[id].op==AIR_IMM && f->v[id].imm==n &&
+         air_int_width(f->v[id].type)==64;
+}
+
+static unsigned air_vp_pair_core(const AirVpLowerCtx *ctx,unsigned id) {
+  const AirFunction *f=ctx->f;
+  for(unsigned n=0;n<8 && id<f->nv;n++){
+    unsigned next=air_vp_resolve_local(ctx,id);
+    if(next!=id){id=next;continue;}
+    if(f->v[id].op==AIR_COPY && air_int_width(f->v[id].type)==64 &&
+       air_int_width(f->v[f->v[id].a].type)==64){id=f->v[id].a;continue;}
+    break;
+  }
+  return id;
+}
+
+static int air_vp_pair_index(const AirVpLowerCtx *ctx,unsigned id,int swapped) {
+  const AirFunction *f=ctx->f;
+  id=air_vp_pair_core(ctx,id);
+  if(id>=f->nv||air_int_width(f->v[id].type)!=64)return 0;
+  const AirValue *v=&f->v[id];
+  if(!swapped)return v->op==AIR_VGET&&v->imm==ctx->p->index;
+  if(v->op!=AIR_XOR)return 0;
+  return (air_vp_pair_literal(f,v->a,1)&&air_vp_pair_index(ctx,v->b,0))||
+         (air_vp_pair_literal(f,v->b,1)&&air_vp_pair_index(ctx,v->a,0));
+}
+
+static int air_vp_pair_scale(const AirVpLowerCtx *ctx,unsigned id,unsigned scale,
+                             int swapped,unsigned depth) {
+  if(depth>4||!scale)return 0;
+  if(scale==1&&air_vp_pair_index(ctx,id,swapped))return 1;
+  const AirFunction *f=ctx->f;
+  id=air_vp_pair_core(ctx,id);
+  if(id>=f->nv||air_int_width(f->v[id].type)!=64)return 0;
+  const AirValue *v=&f->v[id];
+  if(v->op==AIR_SHL){
+    const AirValue *q=&f->v[v->b];
+    if(q->op!=AIR_IMM||q->imm>3||air_int_width(q->type)!=64)return 0;
+    unsigned factor=1u<<(unsigned)q->imm;
+    return scale%factor==0&&air_vp_pair_scale(ctx,v->a,scale/factor,swapped,depth+1);
+  }
+  if(v->op!=AIR_MUL)return 0;
+  for(unsigned k=0;k<2;k++){
+    const AirValue *q=&f->v[k?v->a:v->b];
+    if(q->op!=AIR_IMM||!q->imm||q->imm>8||air_int_width(q->type)!=64)continue;
+    unsigned factor=(unsigned)q->imm;
+    if(scale%factor==0&&air_vp_pair_scale(ctx,k?v->b:v->a,scale/factor,swapped,depth+1))return 1;
+  }
+  return 0;
+}
+
+static int air_vp_pair_address(const AirVpLowerCtx *ctx,unsigned id,int swapped,unsigned *base) {
+  const AirFunction *f=ctx->f;
+  id=air_vp_pair_core(ctx,id);
+  if(id>=f->nv||f->v[id].op!=AIR_ADD||air_int_width(f->v[id].type)!=64)return 0;
+  const AirValue *v=&f->v[id];
+  for(unsigned k=0;k<2;k++){
+    unsigned root=air_vp_pair_core(ctx,k?v->a:v->b);
+    const AirValue *r=&f->v[root];
+    /* Do not clone a memory-derived base or an arbitrary expression. */
+    if((r->op!=AIR_VGET&&r->op!=AIR_ARG&&r->op!=AIR_FRAME_ADDR)||
+       air_int_width(r->type)!=64||!air_vp_cloneable(f,root,ctx->p,0))continue;
+    if(air_vp_pair_scale(ctx,k?v->b:v->a,8,swapped,0)){*base=root;return 1;}
+  }
+  return 0;
+}
+
+static int air_vp_pair_load(const AirVpLowerCtx *ctx,unsigned id,int swapped,unsigned *base) {
+  const AirFunction *f=ctx->f;
+  if(id>=f->nv||id<ctx->blk_start||id>=f->block[ctx->blk].end)return 0;
+  const AirValue *v=&f->v[id];
+  return v->op==AIR_LOAD&&v->type==AIR_U64&&v->aux==8&&
+         air_vp_pair_address(ctx,v->a,swapped,base);
+}
+
+static int air_vp_pair_rmw(const AirVpLowerCtx *ctx,unsigned sid,int swapped,
+                           unsigned *base,unsigned *ld,unsigned *contribution) {
+  const AirFunction *f=ctx->f;
+  const AirValue *st=&f->v[sid];
+  if(st->op!=AIR_STORE||st->type!=AIR_U64||st->aux!=8||
+     !air_vp_pair_address(ctx,st->a,swapped,base))return 0;
+  unsigned sum=air_vp_pair_core(ctx,st->b);
+  const AirValue *v=&f->v[sum];
+  if(v->op!=AIR_ADD||v->type!=AIR_U64)return 0;
+  for(unsigned k=0;k<2;k++){
+    unsigned x=air_vp_pair_core(ctx,k?v->a:v->b),root;
+    if(air_vp_pair_load(ctx,x,swapped,&root)&&air_vp_same_root(f,root,*base)){
+      *ld=x;*contribution=air_vp_pair_core(ctx,k?v->b:v->a);return 1;
+    }
+  }
+  return 0;
+}
+
+static int air_vp_pair_mul_key(const AirVpLowerCtx *ctx,unsigned id,unsigned x,unsigned *y) {
+  const AirFunction *f=ctx->f;
+  const AirValue *v=&f->v[id];
+  if(v->op!=AIR_MUL||v->type!=AIR_U64)return 0;
+  for(unsigned k=0;k<2;k++){
+    const AirValue *lo=&f->v[air_vp_pair_core(ctx,k?v->a:v->b)];
+    const AirValue *hi=&f->v[air_vp_pair_core(ctx,k?v->b:v->a)];
+    if(lo->op!=AIR_ZEXT||hi->op!=AIR_ZEXT||lo->aux!=4||hi->aux!=4||
+       lo->type!=AIR_U64||hi->type!=AIR_U64)continue;
+    unsigned key=air_vp_pair_core(ctx,lo->a);
+    const AirValue *sh=&f->v[air_vp_pair_core(ctx,hi->a)];
+    if(sh->op!=AIR_SHR||sh->type!=AIR_U64||!air_vp_pair_literal(f,sh->b,32)||
+       air_vp_pair_core(ctx,sh->a)!=key)continue;
+    const AirValue *xorv=&f->v[key];
+    if(xorv->op!=AIR_XOR||xorv->type!=AIR_U64)continue;
+    unsigned a=air_vp_pair_core(ctx,xorv->a),b=air_vp_pair_core(ctx,xorv->b);
+    if(a==x){*y=b;return 1;}
+    if(b==x){*y=a;return 1;}
+  }
+  return 0;
+}
+
+/* No unaccounted loads, stores, floating-point environment effects, traps,
+ * or state mutations may disappear when the header/latch are bypassed. */
+static int air_vp_pair_pure(const AirValue *v) {
+  switch(v->op){
+  case AIR_NOP: case AIR_ARG: case AIR_VGET: case AIR_IMM: case AIR_FRAME_ADDR:
+  case AIR_COPY: case AIR_SEXT: case AIR_ZEXT: case AIR_ADD: case AIR_SUB:
+  case AIR_MUL: case AIR_SHL: case AIR_SHR: case AIR_SAR:
+  case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_NEG: case AIR_BNOT:
+  case AIR_ICMP: case AIR_SELECT: case AIR_ZERO: return 1;
+  default: return 0;
+  }
+}
+static int air_vp_pair_increment(const AirVpLowerCtx *ctx,const AirValue *v) {
+  const AirFunction *f=ctx->f;
+  if(v->type!=AIR_U64&&v->type!=AIR_I64)return 0;
+  const AirValue *inc=&f->v[v->a];
+  return inc->op==AIR_ADD&&air_int_width(inc->type)==64&&
+    ((air_vp_pair_index(ctx,inc->a,0)&&air_vp_pair_literal(f,inc->b,1))||
+     (air_vp_pair_index(ctx,inc->b,0)&&air_vp_pair_literal(f,inc->a,1)));
+}
+static int air_vp_build_pair(const AirFunction *f,const AirAaFacts *facts,int have_aa,AirVpPlan *p) {
+  if(p->has_start||p->has_if_conv||p->is_search||p->is_countdown||p->iv_narrow_sign||
+     !p->has_const_trip||p->const_trip<2||p->const_trip>1048576u||(p->const_trip&1u))return 0;
+  const AirBlock *h=&f->block[p->head],*b=&f->block[p->body];
+  for(unsigned i=h->start;i<h->end;i++)if(!air_vp_pair_pure(&f->v[i]))return 0;
+  if(!air_vp_pair_literal(f,p->limit_id,p->const_trip-(unsigned)p->limit_is_const))return 0;
+  AirVpLowerCtx ctx={.f=f,.facts=facts,.have_aa=have_aa,.p=p,.blk=p->body,.blk_start=b->start};
+  unsigned loads[4],stores[2],nl=0,ns=0;
+  for(unsigned i=b->start;i<b->end;i++){
+    const AirValue *v=&f->v[i];
+    if(v->op==AIR_LOAD){if(nl==4)return 0;loads[nl++]=i;}
+    else if(v->op==AIR_STORE){if(ns==2)return 0;stores[ns++]=i;}
+    else if(v->op==AIR_VSET&&v->imm!=p->index){
+      /* Only an immutable local copy of the exact IV, initialized before use. */
+      if(ctx.nlocals==AIR_VP_MAX_LOCAL_SLOTS||air_int_width(v->type)!=64||
+         air_int_width(f->vars[v->imm].type)!=64||!air_vp_pair_index(&ctx,v->a,0)||
+         air_vp_slot_used_outside_block(f,p->body,(unsigned)v->imm))return 0;
+      for(unsigned j=b->start;j<i;j++)if((f->v[j].op==AIR_VGET||f->v[j].op==AIR_VSET)&&
+                                         f->v[j].imm==v->imm)return 0;
+      ctx.local_slots[ctx.nlocals]=(unsigned)v->imm;ctx.local_vals[ctx.nlocals++]=v->a;
+    }else if(v->op==AIR_VSET&&v->imm==p->index){
+      /* No later address/value use may observe the updated IV. */
+      if(!air_vp_pair_increment(&ctx,v))return 0;
+      for(unsigned j=i+1;j<b->end;j++)if(f->v[j].op!=AIR_NOP)return 0;
+    }else if(!air_vp_pair_pure(v))return 0;
+  }
+  if(nl!=4||ns!=2)return 0;
+  /* The normal counted-loop matcher already checks header/latch op subset;
+   * reject any non-IV latch write (including a surviving local state). */
+  if(p->latch!=p->body){
+    const AirBlock *l=&f->block[p->latch];
+    for(unsigned i=l->start;i<l->end;i++){
+      const AirValue *v=&f->v[i];
+      if(v->op==AIR_VSET){if(v->imm!=p->index||!air_vp_pair_increment(&ctx,v))return 0;}
+      else if(!air_vp_pair_pure(v))return 0;
+    }
+  }
+  unsigned d0,d1,ld0,ld1,x,expr;
+  if(!air_vp_pair_rmw(&ctx,stores[0],1,&d0,&ld0,&x)||
+     !air_vp_pair_rmw(&ctx,stores[1],0,&d1,&ld1,&expr)||!air_vp_same_root(f,d0,d1))return 0;
+  unsigned xb,yb,y=expr;
+  if(!air_vp_pair_load(&ctx,x,0,&xb))return 0;
+  int lane=AIR_LANE_PAIR_ADD64;
+  if(!air_vp_pair_load(&ctx,y,0,&yb)){
+    if(!air_vp_pair_mul_key(&ctx,expr,x,&y)||!air_vp_pair_load(&ctx,y,0,&yb))return 0;
+    lane=AIR_LANE_PAIR_MUL32;
+  }
+  /* Exact coverage of every memory load, no same-root external reads. */
+  unsigned ids[4]={ld0,ld1,x,y};
+  for(unsigned k=0;k<4;k++){
+    unsigned matches=0;
+    for(unsigned j=0;j<4;j++)matches+=loads[k]==ids[j];
+    if(matches!=1)return 0;
+  }
+  if(air_vp_same_root(f,d0,xb)||air_vp_same_root(f,d0,yb))return 0;
+  unsigned dst=air_vp_add_access(p,f,facts,have_aa,d0,8,0,1,0,stores[0]);
+  unsigned src=air_vp_add_access(p,f,facts,have_aa,xb,8,0,0,0,x);
+  unsigned rhs=air_vp_add_access(p,f,facts,have_aa,yb,8,0,0,0,y);
+  if(dst==UINT_MAX||src==UINT_MAX||rhs==UINT_MAX)return 0;
+  if(!air_vp_emit_recipe(p,(AirVpRecipe){.kind=AIR_VPR_BIN,.dst={AIR_VPO_MEM,dst},
+       .lhs={AIR_VPO_MEM,src},.rhs={AIR_VPO_MEM,rhs},.width=8,.lane=lane})||!air_vp_mem_coverage_ok(p))return 0;
+  /* Intentionally require the existing full-range runtime overlap check even
+   * when scalar TBAA says disjoint. This grouped reordering has stronger
+   * obligations than ordinary lane-wise in-place operations. */
+  p->nrt_checks=1;p->rt_checks[0]=(AirVpRtCheck){dst,src};
+  if(src!=rhs)p->rt_checks[p->nrt_checks++]=(AirVpRtCheck){dst,rhs};
+  if(getenv("AIR_CV_TRACE"))fprintf(stderr,"AIR_CV_PAIR_PROOF head=%u trip=%llu lane=%d rt=%u\n",
+           p->head,(unsigned long long)p->const_trip,lane,p->nrt_checks);
+  return 1;
+}
+
 /* Build recipes for an if-converted diamond loop (1- or 2-sided conditional
  * stores). */
 static int air_vp_build_if_conv(const AirFunction *f, const AirAaFacts *facts,
@@ -3796,6 +4012,8 @@ static int air_vp_recipe_supported(const AirVpTargetModel *tm,
       return r->width == 4;
     case AIR_LANE_MADDW_LO: case AIR_LANE_MADDW_HI:
       return !wide && r->width == 2;
+    case AIR_LANE_PAIR_ADD64: case AIR_LANE_PAIR_MUL32:
+      return tm->is_x64 && (tm->features&AIR_CPU_SSE2) && !wide && r->width==8;
     case AIR_LANE_MUL:
       return r->width == 2 || (r->width == 4 && (tm->has_mul32 ||
                (tm->is_x64 && !wide && r->const_mul32)));
@@ -3847,6 +4065,8 @@ static unsigned air_vp_recipe_cost(const AirVpTargetModel *tm,
     case AIR_LANE_ADD: case AIR_LANE_SUB: case AIR_LANE_SUBUS:
     case AIR_LANE_FADD: case AIR_LANE_FSUB:
       return tm->vec_lane;
+    case AIR_LANE_PAIR_ADD64: return tm->vec_lane + 8; /* 3 loads + swap + 2 adds + store */
+    case AIR_LANE_PAIR_MUL32: return tm->vec_lane + tm->vec_mul + 10; /* extra XOR/shuffle/product */
     case AIR_LANE_MUL:
       /* SSE2 fallback has two PMULUDQ, shuffles, a GPR round trip,
        * two extra input loads and no unaligned memory-form multiply. */
@@ -4616,7 +4836,9 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
               .a = dst, .b = lhs, .c = rhs, .aux = r->bit});
         else
           air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
-              .a = dst, .b = lhs, .c = rhs, .aux = r->lane, .imm = r->width});
+              .a = dst, .b = lhs, .c = rhs,
+              .aux = r->lane | ((r->lane==AIR_LANE_PAIR_ADD64||r->lane==AIR_LANE_PAIR_MUL32)?AIR_LANE_ACCUMULATE:0),
+              .imm = r->width});
         break;
       }
       case AIR_VPR_WIDEN:
@@ -5288,6 +5510,7 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
                           p->is_search ? "search" :
                           p->has_if_conv ? "ifconv" :
                           p->nreds ? "reduce" :
+                          (p->nrecipes==1&&(p->recipes[0].lane==AIR_LANE_PAIR_ADD64||p->recipes[0].lane==AIR_LANE_PAIR_MUL32)) ? "paired-reduce" :
                           (p->max_width != p->min_width) ? "mixed" :
                           (p->nrecipes > 1) ? "multi" :
                           (p->recipes[0].kind == AIR_VPR_FILL ? "fill" :
@@ -5368,12 +5591,22 @@ static int air_cv_try_one(const AirFunction *f, AirFunction *w,
       }
     }
     p.sse2_const_mul = tm.is_x64 && !tm.has_mul32;
-    int ok = prebuilt ? 1
-                      : (p.has_if_conv ? air_vp_build_if_conv(f, &aa_facts, have_aa, &p)
-                                       : air_vp_build_straight(f, &aa_facts, have_aa, &p));
+    int ok = prebuilt;
+    if(!ok&&(f->loop_vectorize&2u)&&tm.is_x64&&(tm.features&AIR_CPU_SSE2)){
+      AirVpPlan pair=p;
+      if(air_vp_build_pair(f,&aa_facts,have_aa,&pair)){p=pair;ok=1;}
+    }
+    if(!ok)ok=p.has_if_conv ? air_vp_build_if_conv(f, &aa_facts, have_aa, &p)
+                          : air_vp_build_straight(f, &aa_facts, have_aa, &p);
     if (!ok) continue;
     p.scalar_iter_cost = air_vp_estimate_scalar_cost(f, &p, &tm);
-    if (!air_vp_select_vf_uf(&p, &tm, policy, rem_func_budget)) continue;
+    if (!air_vp_select_vf_uf(&p, &tm, policy, rem_func_budget)) {
+      if(getenv("AIR_CV_TRACE")&&p.nrecipes==1&&
+         (p.recipes[0].lane==AIR_LANE_PAIR_ADD64||p.recipes[0].lane==AIR_LANE_PAIR_MUL32))
+        fprintf(stderr,"AIR_CV_PAIR_COST_REJECT head=%u trip=%llu sc_iter=%u rt=%u\n",p.head,
+                (unsigned long long)p.const_trip,p.scalar_iter_cost,p.nrt_checks);
+      continue;
+    }
     p.append_mode = use_append;
     p.append_trampoline = use_tramp;
     if (p.needs_scratch) p.scratch = -(int64_t)(f->frame_size + (int)p.scratch_bytes);

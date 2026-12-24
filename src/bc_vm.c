@@ -2879,6 +2879,11 @@ AirInterpretStatus air_vm_exec(AirBcVm *vm,
       }
       case AIR_V128_LANE_MEM: {
         unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
+        if (lane == AIR_LANE_PAIR_ADD64 || lane == AIR_LANE_PAIR_MUL32) {
+          /* Native-only experimental modes; do not silently interpret as min/max. */
+          status = AIR_INTERPRET_UNSUPPORTED;
+          goto cleanup;
+        }
         if (lane == AIR_LANE_SPLAT) {
           unsigned w = (unsigned)v->imm;
           uint8_t sbuf[8] = {0}, dbuf[16] = {0};

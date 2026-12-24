@@ -36,7 +36,10 @@ typedef enum {
   CIR_BIT_INTRINSIC, CIR_VA_START, CIR_VA_COPY, CIR_VA_END, CIR_VA_ARG,
   CIR_STACK_SAVE, CIR_STACK_RESTORE, CIR_VLA_ALLOC, CIR_ATOMIC_OP, CIR_TLS_ADDR, CIR_OVERFLOW,
   CIR_LABEL_MARK, CIR_LABEL_ADDR, CIR_INDIRECT_JUMP, CIR_FRAME_ADDRESS, CIR_RETURN_ADDRESS, CIR_ALLOCA,
-  CIR_SWITCH, CIR_VECTOR_CMP, CIR_VECTOR_MOVEMASK, CIR_VECTOR_SHR_BYTES, CIR_X64_CRC32, CIR_GNU_SETJMP, CIR_GNU_LONGJMP, CIR_VECTOR_BITWISE, CIR_X64_BMI, CIR_VECTOR_MOVNTDQ, CIR_X64_PAUSE
+  CIR_SWITCH, CIR_VECTOR_CMP, CIR_VECTOR_MOVEMASK, CIR_VECTOR_SHR_BYTES, CIR_X64_CRC32, CIR_GNU_SETJMP, CIR_GNU_LONGJMP, CIR_VECTOR_BITWISE, CIR_X64_BMI, CIR_VECTOR_MOVNTDQ, CIR_X64_PAUSE,
+  /* Source __builtin_unreachable (UB on execution), not a genuine trap.
+     Appended internal code; no existing opcode IDs or serialized formats change. */
+  CIR_SOURCE_UNREACHABLE
 } CirOp;
 
 
@@ -177,6 +180,13 @@ typedef struct {
   /* Per-parameter `restrict` qualifiers from the source prototype. Native
    * source lowering only: not part of the CIR type/ABI and not serialized. */
   uint8_t *param_restrict;
+  /* Native-only provenance of fixed C objects created beneath a proven
+   * callback expansion. IDs are ordinary CIR_LOCAL identities. The arena
+   * owns this list; source metadata is neither serialized nor an alias proof. */
+  CirId *inline_homes;
+  size_t ninline_homes, inline_home_cap;
+  bool inline_residency;
+  unsigned early_source_assumes; /* native source-only branch proofs */
 } CirFn;
 
 typedef struct {
@@ -248,6 +258,8 @@ typedef struct {
   bool lto; /* carry source ABI signatures for the private cross-TU pass */
   struct CirLiteralIndex *literal_index; /* transient construction scratch; never serialized */
   bool tail_cond_returns; /* native source-only: expose terminal calls to the ABI gate */
+  bool inline_proven_callbacks; /* native source-only opt-in, not serialized */
+  bool inline_residency; /* native callback home policies */
 } CirModule;
 
 typedef enum {
@@ -284,6 +296,8 @@ typedef struct {
   bool global_regalloc; /* Whole-function linear scan in the x64 allocator. */
   bool loop_idioms; /* Opt-in AIR counted-loop recognition (cfg_loop_idiom.h). */
   bool loop_vectorize; /* Opt-in AIR counted-loop vectorization (block_vectorize_counted.h). */
+  bool vplan_paired_reduce; /* optional complete-pair integer reductions */
+  bool vplan_early_canonicalize; /* target-independent, source-owned AIR before planning */
   bool vector_ssa; /* Opt-in V128 memory-home SSA (block_ssa.h). */
   uint16_t target_features; /* AIR_FEATURE_* from -march. */
   bool use_avx; /* -march selected an AVX-capable target. */
@@ -322,6 +336,7 @@ void cir_verify(const CirModule *m);
 void cir_verify_function(const CirFn *f);
 void cir_optimize_terminal_returns(CirModule *m);
 void cir_optimize_unreachable_branches(CirModule *m);
+void cir_optimize_source_unreachable_branches(CirModule *m);
 void cir_dump(FILE *out, const CirModule *m);
 /* Distinct production passes. */
 void fe_lower_cir(CirModule *m, Var *globals);
