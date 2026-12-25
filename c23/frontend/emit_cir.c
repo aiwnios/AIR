@@ -1267,14 +1267,9 @@ static void cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type
 }
 
 void fe_lower_cir(CirModule *m,Var *globals){
-  static int mem_origin_census_opt = -1;
-  if(mem_origin_census_opt < 0){
-    const char *e=getenv("AIR_MEM_ORIGIN_CENSUS");
-    mem_origin_census_opt = (e && *e && strcmp(e,"0")!=0) ? 1 : 0;
-  }
   bool direct_scalar_opt = m->direct_scalar_params;
   CMemOriginCensus census = {0};
-  CMemOriginCensus *census_ptr = mem_origin_census_opt ? &census : NULL;
+  CMemOriginCensus *census_ptr = m->mem_origin_census ? &census : NULL;
   CirLiteralIndex literal_index={0};
   m->literal_index=&literal_index;
   if(m->constant_byte_order!=CIR_BYTES_UNKNOWN)

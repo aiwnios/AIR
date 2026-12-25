@@ -263,6 +263,7 @@ typedef struct {
   bool inline_proven_callbacks; /* native source-only opt-in, not serialized */
   bool inline_residency; /* native callback home policies */
   bool direct_scalar_params; /* d.txt P1: bind read-only scalar params directly */
+  bool mem_origin_census; /* d.txt P0: print declaration-level origin census */
 } CirModule;
 
 typedef enum {
