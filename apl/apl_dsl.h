@@ -9,6 +9,7 @@
 #ifndef AIR_APL_DSL_H
 #define AIR_APL_DSL_H
 
+#include "jtckdint.h"
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -38,6 +39,44 @@
 #define MIN2(a, b) ((a) < (b) ? (a) : (b))
 #define MAX2(a, b) ((a) > (b) ? (a) : (b))
 #define SWAP_T(T, a, b) do { T _sw = (a); (a) = (b); (b) = _sw; } while (0)
+
+/* Branch-prediction, branchless 3-way compare & portable C23 checked-int helpers
+ * (CBQN h.h + Justine Tunney's jtckdint.h). */
+#define LIKELY(x)   __builtin_expect(!!(x), 1)
+#define RARE(x)     __builtin_expect(!!(x), 0)
+#define ICMP(a, b)  (((a) > (b)) - ((a) < (b)))
+#define ADD_ON(v,x) ckd_add(&(v), (v), (x))
+#define SUB_ON(v,x) ckd_sub(&(v), (v), (x))
+#define MUL_ON(v,x) ckd_mul(&(v), (v), (x))
+
+/* Exact signed 64-bit interval arithmetic using portable C23 ckd_add/sub/mul.
+ * Returns true iff the entire output interval [lo, hi] fits in int64_t. */
+static inline bool apl_interval_add(int64_t xl, int64_t xh, int64_t yl, int64_t yh,
+                                    int64_t *lo, int64_t *hi) {
+  return !ckd_add(lo, xl, yl) && !ckd_add(hi, xh, yh);
+}
+static inline bool apl_interval_sub(int64_t xl, int64_t xh, int64_t yl, int64_t yh,
+                                    int64_t *lo, int64_t *hi) {
+  return !ckd_sub(lo, xl, yh) && !ckd_sub(hi, xh, yl);
+}
+static inline bool apl_interval_mul(int64_t xl, int64_t xh, int64_t yl, int64_t yh,
+                                    int64_t *lo, int64_t *hi) {
+  int64_t r0, r1, r2, r3;
+  if (ckd_mul(&r0, xl, yl) || ckd_mul(&r1, xl, yh) ||
+      ckd_mul(&r2, xh, yl) || ckd_mul(&r3, xh, yh))
+    return false;
+  *lo = MIN2(MIN2(r0, r1), MIN2(r2, r3));
+  *hi = MAX2(MAX2(r0, r1), MAX2(r2, r3));
+  return true;
+}
+
+/* Array buffer metadata flags (CBQN fl_squoze + Uiua ArrayFlags::SORTED_UP/DOWN). */
+#define APL_FL_SQUEEZED ((uint8_t)(1u << 0)) /* already in minimal narrowest rep */
+#define APL_FL_ASC      ((uint8_t)(1u << 1)) /* known sorted ascending (1D view) */
+#define APL_FL_DSC      ((uint8_t)(1u << 2)) /* known sorted descending (1D view) */
+#define HAS_FL(a, fl)   ((a)->owner && ((a)->owner->flags & (fl)) && (a)->contiguous)
+#define SET_FL(a, fl)   do { if ((a)->owner) (a)->owner->flags |= (fl); } while (0)
+#define CLR_FL(a, fl)   do { if ((a)->owner) (a)->owner->flags &= (uint8_t)~(fl); } while (0)
 
 /* Fast-path strided/contiguous byte offset helpers. */
 #define APL_OFF(a, idx) \

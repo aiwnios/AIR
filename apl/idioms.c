@@ -88,6 +88,14 @@ static AplStatus apl_idiom_sort(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
     apl_release(&x);
     return APL_OK;
   }
+  /* Uiua/CBQN sorted-flag O(1) shortcut: sorting an already-sorted vector is a zero-copy retain! */
+  if ((!desc && HAS_FL(&x, APL_FL_ASC)) || (desc && HAS_FL(&x, APL_FL_DSC))) {
+    *out = x;
+    ctx->stats.sorted_hits++;
+    ctx->stats.idiom_runs++;
+    *handled = true;
+    return APL_OK;
+  }
 
   st = apl_clone_contiguous(ctx, &x, out);
   apl_release(&x);
@@ -122,6 +130,7 @@ static AplStatus apl_idiom_sort(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
       }
     }
   }
+  SET_FL(out, desc ? APL_FL_DSC : APL_FL_ASC);
   ctx->stats.idiom_runs++;
   *handled = true;
   return APL_OK;
@@ -137,6 +146,15 @@ static AplStatus apl_idiom_argext(AplCtx *ctx, const AplAst *ast, AplExprId x_id
   if (x.rank != 1 || x.count == 0 || (x.elem > APL_F64 && x.elem != APL_CHAR)) {
     apl_release(&x);
     return APL_OK;
+  }
+  /* Uiua/CBQN sorted-flag O(1) shortcut: first index of asc/dsc vector is already min/max! */
+  if ((!is_max && HAS_FL(&x, APL_FL_ASC)) || (is_max && HAS_FL(&x, APL_FL_DSC))) {
+    apl_release(&x);
+    st = apl_scalar_i64(ctx, (int64_t)ctx->io, out);
+    ctx->stats.sorted_hits++;
+    ctx->stats.idiom_runs++;
+    *handled = true;
+    return st;
   }
 
   uint64_t best = 0;

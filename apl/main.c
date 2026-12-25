@@ -16,13 +16,13 @@
 
 static void print_stats(const AplCtx *ctx) {
   fprintf(stderr,
-          "[airpl] jit=%llu(t0=%llu t1=%llu t2=%llu) hits=%llu runs=%llu simd=%llu "
+          "[airpl] jit=%llu(t1=%llu t2=%llu t3=%llu) hits=%llu runs=%llu simd=%llu "
           "rank=%llu idioms=%llu ref=%llu fused=%llu pool=%llu inplace=%llu squeeze=%llu "
-          "inf_big=%llu inf_bigf=%llu plan=%lluB compile=%.2fms\n",
+          "sorted=%llu zcopy=%llu inf_big=%llu inf_bigf=%llu plan=%lluB compile=%.2fms\n",
           (unsigned long long)ctx->stats.jit_compiles,
-          (unsigned long long)ctx->stats.t0_compiles,
           (unsigned long long)ctx->stats.t1_promos,
           (unsigned long long)ctx->stats.t2_promos,
+          (unsigned long long)ctx->stats.t3_promos,
           (unsigned long long)ctx->stats.jit_cache_hits,
           (unsigned long long)ctx->stats.jit_runs,
           (unsigned long long)ctx->stats.simd_runs,
@@ -33,6 +33,8 @@ static void print_stats(const AplCtx *ctx) {
           (unsigned long long)ctx->stats.pool_hits,
           (unsigned long long)ctx->stats.inplace_reuses,
           (unsigned long long)ctx->stats.squeezes,
+          (unsigned long long)ctx->stats.sorted_hits,
+          (unsigned long long)ctx->stats.zcopy_slices,
           (unsigned long long)ctx->stats.inferred_big,
           (unsigned long long)ctx->stats.inferred_bigf,
           (unsigned long long)ctx->stats.planned_bytes,

@@ -545,20 +545,28 @@ int main(int argc, char **argv) {
     assert(sq.elem == APL_I64 && sq.count == 3);
     apl_release(&sq);
 
-    /* Verify AIR multi-tier promotion (T0 -> T1 -> T2) on repeated small kernel! */
-    for (int k = 0; k < 12; ++k) must_exec(&jit, "+/ A + B");
-    assert(jit.stats.t0_compiles > 0);
+    /* Verify Uiua/CBQN sorted-flag O(1)/O(log n) shortcuts & O(1) zero-copy take/drop! */
+    must_exec(&jit, "SI <- iota 100");
+    assert_scalar_i64(&jit, "SI ⍳ 77", 77);
+    assert_scalar_i64(&jit, "+/ 10 ↑ 5 ↓ SI", 95);
+    assert_scalar_i64(&jit, "⊃ ⍋ SI", 0);
+    assert(jit.stats.sorted_hits >= 2);
+    assert(jit.stats.zcopy_slices >= 2);
+
+    /* Verify AIR Tier 1 -> Tier 2 -> Tier 3 progression (no interpreted/T0 tier)! */
+    for (int k = 0; k < 20; ++k) must_exec(&jit, "+/ A + B");
     assert(jit.stats.t1_promos > 0);
     assert(jit.stats.t2_promos > 0);
+    assert(jit.stats.t3_promos > 0);
     assert(jit.stats.pool_hits > 0);
     assert(ref.stats.inplace_reuses > 0);
   }
 
-  printf("AIRPL_TEST_PASS (compiles=%llu[t0=%llu t1=%llu t2=%llu] hits=%llu jit=%llu simd=%llu rank=%llu pool=%llu inplace=%llu sq=%llu compile=%.2fms)\n",
+  printf("AIRPL_TEST_PASS (compiles=%llu[t1=%llu t2=%llu t3=%llu] hits=%llu jit=%llu simd=%llu rank=%llu pool=%llu inplace=%llu sq=%llu sorted=%llu zcopy=%llu compile=%.2fms)\n",
          (unsigned long long)jit.stats.jit_compiles,
-         (unsigned long long)jit.stats.t0_compiles,
          (unsigned long long)jit.stats.t1_promos,
          (unsigned long long)jit.stats.t2_promos,
+         (unsigned long long)jit.stats.t3_promos,
          (unsigned long long)jit.stats.jit_cache_hits,
          (unsigned long long)jit.stats.jit_runs,
          (unsigned long long)jit.stats.simd_runs,
@@ -566,6 +574,8 @@ int main(int argc, char **argv) {
          (unsigned long long)jit.stats.pool_hits,
          (unsigned long long)ref.stats.inplace_reuses,
          (unsigned long long)jit.stats.squeezes,
+         (unsigned long long)jit.stats.sorted_hits,
+         (unsigned long long)jit.stats.zcopy_slices,
          jit.stats.compile_ms);
   printf("  SAXPY (200k F64, V128):      ref=%.2fms  air_jit=%.2fms  speedup=%.1fx\n",
          ref_saxpy, jit_saxpy, ref_saxpy / (jit_saxpy > 0.001 ? jit_saxpy : 0.001));

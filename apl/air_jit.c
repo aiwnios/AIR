@@ -190,8 +190,9 @@ static void apl_tier_on_promote(void *vctx, const char *name, uint8_t from_tier,
   (void)name; (void)from_tier; (void)exec; (void)stats;
   AplCtx *ctx = (AplCtx *)vctx;
   if (!ctx) return;
-  if (to_tier == 1) ctx->stats.t1_promos++;
-  else if (to_tier >= 2) ctx->stats.t2_promos++;
+  if (to_tier == 1)      ctx->stats.t1_promos++;
+  else if (to_tier == 2) ctx->stats.t2_promos++;
+  else if (to_tier >= 3) ctx->stats.t3_promos++;
 }
 
 void apl_jit_cache_dispose(AplCtx *ctx) {
@@ -344,44 +345,13 @@ static int dag_add_leaf(AplDag *d, const AplArray *a) {
 static bool prove_i64_dyad_range(uint8_t prim, const DagNode *a, const DagNode *b,
                                  int64_t *lo_out, int64_t *hi_out) {
   if (!a->range_ok || !b->range_ok) return false;
-  int64_t r0, r1, r2, r3;
   switch (prim) {
-  case APL_P_ADD:
-    if (__builtin_add_overflow(a->lo, b->lo, &r0) ||
-        __builtin_add_overflow(a->hi, b->hi, &r1)) return false;
-    *lo_out = r0; *hi_out = r1;
-    return true;
-  case APL_P_SUB:
-    if (__builtin_sub_overflow(a->lo, b->hi, &r0) ||
-        __builtin_sub_overflow(a->hi, b->lo, &r1)) return false;
-    *lo_out = r0; *hi_out = r1;
-    return true;
-  case APL_P_MUL:
-    if (__builtin_mul_overflow(a->lo, b->lo, &r0) ||
-        __builtin_mul_overflow(a->lo, b->hi, &r1) ||
-        __builtin_mul_overflow(a->hi, b->lo, &r2) ||
-        __builtin_mul_overflow(a->hi, b->hi, &r3)) return false;
-    {
-      int64_t lo = r0, hi = r0;
-      if (r1 < lo) lo = r1;
-      if (r1 > hi) hi = r1;
-      if (r2 < lo) lo = r2;
-      if (r2 > hi) hi = r2;
-      if (r3 < lo) lo = r3;
-      if (r3 > hi) hi = r3;
-      *lo_out = lo; *hi_out = hi;
-      return true;
-    }
-  case APL_P_MIN:
-    *lo_out = a->lo < b->lo ? a->lo : b->lo;
-    *hi_out = a->hi < b->hi ? a->hi : b->hi;
-    return true;
-  case APL_P_MAX:
-    *lo_out = a->lo > b->lo ? a->lo : b->lo;
-    *hi_out = a->hi > b->hi ? a->hi : b->hi;
-    return true;
-  default:
-    return false;
+  case APL_P_ADD: return apl_interval_add(a->lo, a->hi, b->lo, b->hi, lo_out, hi_out);
+  case APL_P_SUB: return apl_interval_sub(a->lo, a->hi, b->lo, b->hi, lo_out, hi_out);
+  case APL_P_MUL: return apl_interval_mul(a->lo, a->hi, b->lo, b->hi, lo_out, hi_out);
+  case APL_P_MIN: *lo_out = MIN2(a->lo, b->lo); *hi_out = MIN2(a->hi, b->hi); return true;
+  case APL_P_MAX: *lo_out = MAX2(a->lo, b->lo); *hi_out = MAX2(a->hi, b->hi); return true;
+  default: return false;
   }
 }
 
@@ -883,9 +853,11 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
   AirTarget tgt = host_air_target();
   AirCompileError err = {0};
 
-  /* Tap directly into AIR's multi-tier JIT (T0 baseline -> T1 fast sched + SSA
-   * -> T2 hot PGO + e-graph). Small kernels start at ultra-fast T0 and promote
-   * on countdown; large workloads (>= 4096 elems) promote straight to T2! */
+  /* Tap directly into AIR's optimizing multi-tier JIT (Tier 1 -> Tier 2 -> Tier 3):
+   * skips unoptimized baseline T0 completely by promoting immediately to T1
+   * (SSA + fast Apter-64 scheduling), auto-promoting on countdown to T2 (live
+   * PGO + e-graph scheduling) and T3 (aggressive unroll + LICM + remat). Large
+   * workloads promote straight to T2 (>= 4096) or T3 (>= 32768) on first run! */
   if (ctx->use_tiered_jit && air_tier_supported(tgt)) {
     AirTierHost host;
     air_tier_host_init(&host);
@@ -897,11 +869,13 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
 
     AirTierConfig cfg;
     air_tier_config_init(&cfg);
-    air_tier_config_set_t0_threshold(&cfg, 2);
-    air_tier_config_set_t1_threshold(&cfg, 6);
+    air_tier_config_set_t0_threshold(&cfg, 1);
+    air_tier_config_set_t1_threshold(&cfg, 4);
+    air_tier_config_set_t2_threshold(&cfg, 12);
+    air_tier_config_set_enable_t3(&cfg, 1);
     air_tier_config_set_direct_patch(&cfg, 1);
     /* Disable VPlan inside pre-vectorized APL kernels (which already emit
-     * direct register-SSA AIR_V128 loops) to keep T1/T2 compile ultra-fast. */
+     * direct register-SSA AIR_V128 loops) to keep T1/T2/T3 compile ultra-fast. */
     air_tier_config_set_vectorize_loops(&cfg, -1);
 
     AirTierEntry *te = air_tier_compile_ex(tgt, &ab->f, NULL, 0,
@@ -909,9 +883,9 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
                                            &err);
     if (te) {
       ctx->stats.t0_compiles++;
-      if (work_elems >= 4096u) {
-        (void)air_tier_promote(te, 2);
-      }
+      if (work_elems >= 32768u)     (void)air_tier_promote(te, 3);
+      else if (work_elems >= 4096u) (void)air_tier_promote(te, 2);
+      else                          (void)air_tier_promote(te, 1);
       void *entry = air_tier_entry_code(te);
       ctx->stats.compile_ms += now_ms() - t0;
       ctx->stats.jit_compiles++;
@@ -941,17 +915,12 @@ static inline AplKernelFn cache_hit_fn(AplCtx *ctx, AplKernelEntry *ce,
   ce->calls++;
   ctx->stats.jit_cache_hits++;
   if (ce->tier_entry) {
-    if (work_elems >= 4096u && air_tier_entry_level(ce->tier_entry) < 2)
-      (void)air_tier_promote(ce->tier_entry, 2);
+    uint8_t cur = air_tier_entry_level(ce->tier_entry);
+    if (work_elems >= 32768u && cur < 3)     (void)air_tier_promote(ce->tier_entry, 3);
+    else if (work_elems >= 4096u && cur < 2) (void)air_tier_promote(ce->tier_entry, 2);
     ce->code_rx = air_tier_entry_code(ce->tier_entry);
   }
   return (AplKernelFn)(uintptr_t)ce->code_rx;
-}
-
-static AplKernelFn compile_and_cache(AplCtx *ctx, AirBuilder *ab,
-                                     const uint8_t *key, uint32_t klen,
-                                     uint64_t khash, uint8_t kkind) {
-  return compile_and_cache_ex(ctx, ab, key, klen, khash, kkind, 0);
 }
 
 static uint32_t build_dag_key(uint8_t *buf, size_t cap, uint8_t kkind,
@@ -1696,18 +1665,12 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
   if (!is_f64 && !ctx->fast_math) {
     if (!a->owner || !a->owner->range_known || !b->owner || !b->owner->range_known)
       return APL_OK;
-    int64_t r0, r1, r2, r3;
-    if (__builtin_mul_overflow(a->owner->lo, b->owner->lo, &r0) ||
-        __builtin_mul_overflow(a->owner->lo, b->owner->hi, &r1) ||
-        __builtin_mul_overflow(a->owner->hi, b->owner->lo, &r2) ||
-        __builtin_mul_overflow(a->owner->hi, b->owner->hi, &r3))
+    int64_t plo = 0, phi = 0;
+    if (!apl_interval_mul(a->owner->lo, a->owner->hi, b->owner->lo, b->owner->hi, &plo, &phi))
       return APL_OK;
-    int64_t pmax = 0;
-    int64_t rs[4] = {r0, r1, r2, r3};
-    for (int t = 0; t < 4; ++t) {
-      int64_t av = rs[t] == INT64_MIN ? INT64_MAX : (rs[t] < 0 ? -rs[t] : rs[t]);
-      if (av > pmax) pmax = av;
-    }
+    int64_t a0 = plo == INT64_MIN ? INT64_MAX : (plo < 0 ? -plo : plo);
+    int64_t a1 = phi == INT64_MIN ? INT64_MAX : (phi < 0 ? -phi : phi);
+    int64_t pmax = MAX2(a0, a1);
     if (pmax > 0 && K > (uint64_t)(INT64_MAX / pmax)) return APL_OK;
   }
 

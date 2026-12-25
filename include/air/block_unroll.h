@@ -769,8 +769,8 @@ static inline int air_unroll_loop_mapped(const AirFunction *f, AirFunction *w,
  * proves that the first guard succeeds. Rewire the first entry through the
  * latch test, preserving the original zero-trip handling and all trap edges.
  * The loop must have one latch and unique outside predecessor. */
-static int air_unroll_guarded_rotated(const AirFunction *f, AirFunction *w,
-                                     const AirUnrollCaps *caps, AirUnrollStats *stats) {
+static inline int air_unroll_guarded_rotated(const AirFunction *f, AirFunction *w,
+                                             const AirUnrollCaps *caps, AirUnrollStats *stats) {
   if(!w || !caps)return 0;
   *w=(AirFunction){0};
   if(stats)*stats=(AirUnrollStats){0};

@@ -85,6 +85,7 @@ typedef struct AplBuf {
   uint32_t refs;
   uint8_t elem;
   uint8_t range_known; /* 1 if lo..hi bounds every element in this buffer */
+  uint8_t flags;       /* APL_FL_SQUEEZED | APL_FL_ASC | APL_FL_DSC */
   uint8_t pool_bucket; /* 0..APL_POOL_BUCKETS-1, or 0xFF if unpooled */
   AplCtx *pool_ctx;    /* owning context pool (NULL if detached/unpooled) */
   size_t cap_bytes;
@@ -256,8 +257,11 @@ typedef struct {
   uint64_t inferred_big;   /* expressions statically routed to APL_BIG upfront */
   uint64_t inferred_bigf;  /* expressions statically routed to APL_BIGF upfront */
   uint64_t t0_compiles;    /* AIR Tier-0 baseline compiles */
-  uint64_t t1_promos;      /* AIR Tier-1 warm optimizing promotions */
+  uint64_t t1_promos;      /* AIR Tier-1 warm optimizing compiles/promotions */
   uint64_t t2_promos;      /* AIR Tier-2 hot PGO/e-graph promotions */
+  uint64_t t3_promos;      /* AIR Tier-3 aggressive unroll/LICM/e-graph promotions */
+  uint64_t sorted_hits;    /* O(1)/O(log n) shortcuts from APL_FL_ASC/DSC flags */
+  uint64_t zcopy_slices;   /* Uiua-style O(1) zero-copy take/drop slices */
   uint64_t planned_bytes;  /* cumulative per-line working-set bytes predicted */
   double compile_ms;
 } AplStats;

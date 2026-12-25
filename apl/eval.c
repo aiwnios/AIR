@@ -117,9 +117,9 @@ static bool scalar_cmp_i64(uint8_t prim, int64_t x, int64_t y) {
 
 static bool checked_i64_dyad(uint8_t prim, int64_t x, int64_t y, int64_t *out) {
   switch (prim) {
-  case APL_P_ADD: return !__builtin_add_overflow(x, y, out);
-  case APL_P_SUB: return !__builtin_sub_overflow(x, y, out);
-  case APL_P_MUL: return !__builtin_mul_overflow(x, y, out);
+  case APL_P_ADD: return !ckd_add(out, x, y);
+  case APL_P_SUB: return !ckd_sub(out, x, y);
+  case APL_P_MUL: return !ckd_mul(out, x, y);
   case APL_P_MIN: *out = x < y ? x : y; return true;
   case APL_P_MAX: *out = x > y ? x : y; return true;
   case APL_P_MOD:
@@ -732,15 +732,11 @@ static AplStatus eval_scalar_dyad_ex(AplCtx *ctx, uint8_t prim,
     /* Interval check: if bounds prove overflow-free, enable refcount-1 in-place reuse! */
     bool proven_safe = (prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD);
     if (!proven_safe && x->owner && y->owner && x->owner->range_known && y->owner->range_known) {
-      int64_t r0, r1, r2, r3;
+      int64_t rlo = 0, rhi = 0;
       int64_t xl = x->owner->lo, xh = x->owner->hi, yl = y->owner->lo, yh = y->owner->hi;
-      if (prim == APL_P_ADD)
-        proven_safe = !__builtin_add_overflow(xl, yl, &r0) && !__builtin_add_overflow(xh, yh, &r1);
-      else if (prim == APL_P_SUB)
-        proven_safe = !__builtin_sub_overflow(xl, yh, &r0) && !__builtin_sub_overflow(xh, yl, &r1);
-      else if (prim == APL_P_MUL)
-        proven_safe = !__builtin_mul_overflow(xl, yl, &r0) && !__builtin_mul_overflow(xl, yh, &r1) &&
-                      !__builtin_mul_overflow(xh, yl, &r2) && !__builtin_mul_overflow(xh, yh, &r3);
+      if (prim == APL_P_ADD)      proven_safe = apl_interval_add(xl, xh, yl, yh, &rlo, &rhi);
+      else if (prim == APL_P_SUB) proven_safe = apl_interval_sub(xl, xh, yl, yh, &rlo, &rhi);
+      else if (prim == APL_P_MUL) proven_safe = apl_interval_mul(xl, xh, yl, yh, &rlo, &rhi);
     }
     AplArray *rcand = NULL;
     if (proven_safe) {
@@ -1988,25 +1984,17 @@ void apl_infer_expr(const AplCtx *ctx, const AplAst *ast, AplExprId id,
             out->elem = APL_F64;
           }
         } else if (p == APL_P_ADD || p == APL_P_SUB || p == APL_P_MUL) {
-          int64_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
           bool ov = false;
           if (fx.exact_range && fy.exact_range) {
-            if (p == APL_P_ADD) {
-              ov = __builtin_add_overflow(fx.lo, fy.lo, &r0) || __builtin_add_overflow(fx.hi, fy.hi, &r1);
-              if (!ov) { out->exact_range = true; out->lo = r0; out->hi = r1; }
-            } else if (p == APL_P_SUB) {
-              ov = __builtin_sub_overflow(fx.lo, fy.hi, &r0) || __builtin_sub_overflow(fx.hi, fy.lo, &r1);
-              if (!ov) { out->exact_range = true; out->lo = r0; out->hi = r1; }
-            } else {
-              ov = __builtin_mul_overflow(fx.lo, fy.lo, &r0) || __builtin_mul_overflow(fx.lo, fy.hi, &r1) ||
-                   __builtin_mul_overflow(fx.hi, fy.lo, &r2) || __builtin_mul_overflow(fx.hi, fy.hi, &r3);
-              if (!ov) {
-                out->exact_range = true;
-                out->lo = MIN2(MIN2(r0, r1), MIN2(r2, r3));
-                out->hi = MAX2(MAX2(r0, r1), MAX2(r2, r3));
-              }
+            int64_t rlo = 0, rhi = 0;
+            bool ok = (p == APL_P_ADD) ? apl_interval_add(fx.lo, fx.hi, fy.lo, fy.hi, &rlo, &rhi)
+                    : (p == APL_P_SUB) ? apl_interval_sub(fx.lo, fx.hi, fy.lo, fy.hi, &rlo, &rhi)
+                                       : apl_interval_mul(fx.lo, fx.hi, fy.lo, fy.hi, &rlo, &rhi);
+            ov = !ok;
+            if (ok) {
+              out->exact_range = true; out->lo = rlo; out->hi = rhi;
+              out->max_bits = i64_range_bits(rlo, rhi);
             }
-            if (out->exact_range) out->max_bits = i64_range_bits(out->lo, out->hi);
           }
           if (ov && ctx->auto_bignum) {
             out->elem = APL_BIG; out->overflows_i64 = true;

@@ -53,7 +53,7 @@ void apl_ctx_init(AplCtx *ctx) {
   ctx->use_tiered_jit = true;
   ctx->use_idioms = true;
   ctx->force_jit = false;
-  ctx->jit_min_elems = 64;
+  ctx->jit_min_elems = 2; /* drop interpreted tier for dense arrays: compile straight to AIR T1-T3 */
 }
 
 void apl_pool_drain(AplCtx *ctx) {
@@ -254,6 +254,7 @@ AplStatus apl_alloc(AplCtx *ctx, uint8_t elem, uint8_t rank,
     buf->refs = 1;
     buf->elem = elem;
     buf->range_known = 0;
+    buf->flags = 0;
     buf->nelems = count;
     buf->lo = 0;
     buf->hi = 0;
@@ -283,6 +284,7 @@ AplStatus apl_alloc_reuse(AplCtx *ctx, uint8_t elem, uint8_t rank,
       reuse_cand->owner = NULL; /* transfer exclusive ownership */
       buf->elem = elem;
       buf->range_known = 0;
+      buf->flags = 0;
       buf->nelems = count;
       apl_init_array_desc(out, buf, elem, rank, extent, count);
       if (ctx) ctx->stats.inplace_reuses++;
@@ -298,20 +300,22 @@ AplStatus apl_alloc_reuse(AplCtx *ctx, uint8_t elem, uint8_t rank,
  *  2) APL_BIG where every value fits in int64_t -> narrow to APL_I64 (or
  *     APL_BOOL if all values are 0/1). */
 AplStatus apl_squeeze(AplCtx *ctx, AplArray *a) {
-  if (!a || a->count == 0) return APL_OK;
+  if (!a || a->count == 0 || HAS_FL(a, APL_FL_SQUEEZED)) return APL_OK;
   if (a->elem == APL_BIG) {
-    bool all_i64 = true, all_bool = true;
+    /* CBQN squeeze.c branchless OR-mask: single pass detects both I64-fit and BOOL-fit! */
+    bool all_i64 = true;
+    uint64_t or_mask = 0;
     int64_t lo = INT64_MAX, hi = INT64_MIN;
     DO(a->count, {
       AplBig *b = AT_BIG(a, APL_OFF(a, i));
       int64_t v = 0;
-      if (!apl_big_to_i64(b, &v)) { all_i64 = false; break; }
-      if (v != 0 && v != 1) all_bool = false;
+      if (RARE(!apl_big_to_i64(b, &v))) { all_i64 = false; break; }
+      or_mask |= ((uint64_t)v & ~UINT64_C(1)) ^ (uint64_t)(v >> 63);
       if (v < lo) lo = v;
       if (v > hi) hi = v;
     });
-    if (!all_i64) return APL_OK;
-    uint8_t tgt = all_bool ? APL_BOOL : APL_I64;
+    if (!all_i64) { SET_FL(a, APL_FL_SQUEEZED); return APL_OK; }
+    uint8_t tgt = (or_mask == 0) ? APL_BOOL : APL_I64;
     AplArray narrowed;
     TRY(apl_alloc(ctx, tgt, a->rank, a->extent, &narrowed));
     if (tgt == APL_BOOL) {
@@ -324,6 +328,7 @@ AplStatus apl_squeeze(AplCtx *ctx, AplArray *a) {
     narrowed.owner->range_known = 1;
     narrowed.owner->lo = lo;
     narrowed.owner->hi = hi;
+    SET_FL(&narrowed, APL_FL_SQUEEZED);
     apl_release(a);
     *a = narrowed;
     if (ctx) ctx->stats.squeezes++;
@@ -823,6 +828,7 @@ AplStatus apl_op_iota(AplCtx *ctx, const AplArray *y, AplArray *out) {
     out->owner->range_known = 1;
     out->owner->lo = base;
     out->owner->hi = base + n - 1;
+    SET_FL(out, APL_FL_ASC | APL_FL_SQUEEZED);
   }
   return APL_OK;
 }
@@ -1138,6 +1144,12 @@ AplStatus apl_op_first(AplCtx *ctx, const AplArray *y, AplArray *out) {
     apl_big_release(b);
     return st;
   }
+  if (y->elem == APL_BIGF) {
+    AplBigFloat *bf = apl_read_bigf_at(y, y->origin, ctx->bigf_prec);
+    AplStatus st = apl_scalar_bigf(ctx, bf, out);
+    apl_bigf_release(bf);
+    return st;
+  }
   if (y->elem == APL_F64) return apl_scalar_f64(ctx, apl_read_f64_at(y, y->origin), out);
   if (y->elem == APL_BOOL) return apl_scalar_bool(ctx, (uint8_t)apl_read_i64_at(y, y->origin), out);
   return apl_scalar_i64(ctx, apl_read_i64_at(y, y->origin), out);
@@ -1162,6 +1174,17 @@ AplStatus apl_op_take(AplCtx *ctx, const AplArray *x, const AplArray *y,
     if (!read_exact_int(x, d, &req[d]))
       return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: take requires integer count");
     ext[d] = (uint64_t)(req[d] < 0 ? -req[d] : req[d]);
+  }
+  /* Uiua CowSlice-style O(1) zero-copy slice when taking a contiguous in-bounds 1D subrange! */
+  if (!y_scalar && IS_VEC(&yv) && yv.contiguous && ext[0] > 0 && ext[0] <= yv.extent[0]) {
+    *out = yv;
+    apl_retain(out);
+    if (req[0] < 0)
+      out->origin += (int64_t)(yv.extent[0] - ext[0]) * yv.stride[0];
+    out->extent[0] = ext[0];
+    out->count = ext[0];
+    if (ctx) ctx->stats.zcopy_slices++;
+    return APL_OK;
   }
   AplStatus st = apl_alloc(ctx, yv.elem, yv.rank, ext, out);
   if (st != APL_OK || out->count == 0) return st;
@@ -1215,6 +1238,7 @@ AplStatus apl_op_drop(AplCtx *ctx, const AplArray *x, const AplArray *y,
     out->origin += start[d] * y->stride[d];
     out->extent[d] = ext[d];
   }
+  if (ctx) ctx->stats.zcopy_slices++;
   return APL_OK;
 }
 
@@ -1421,6 +1445,16 @@ AplStatus apl_op_grade(AplCtx *ctx, const AplArray *y, bool descending,
   } while (0)
 
   if (IS_VEC(y)) {
+    /* Uiua/CBQN sorted-flag O(n) shortcut: already ascending -> identity iota! */
+    if (!descending && HAS_FL(y, APL_FL_ASC)) {
+      DO(n, dst[i] = (int64_t)i + io);
+      SET_FL(out, APL_FL_ASC | APL_FL_SQUEEZED);
+      out->owner->range_known = 1;
+      out->owner->lo = io;
+      out->owner->hi = io + (int64_t)n - 1;
+      if (ctx) ctx->stats.sorted_hits++;
+      return APL_OK;
+    }
     if (y->elem == APL_F64)
       APL_GRADE_RUN(AplGradeF64, apl_sort_f64_asc, apl_sort_f64_desc, apl_read_f64_at(y, APL_OFF(y, i)));
     else if (y->elem == APL_BIG)
@@ -1521,6 +1555,26 @@ AplStatus apl_op_index_of(AplCtx *ctx, const AplArray *x, const AplArray *y,
     out->owner->range_known = 1;
     out->owner->lo = io;
     out->owner->hi = miss;
+    return APL_OK;
+  }
+
+  /* Uiua/CBQN sorted-flag O(log n) binary search for sorted integer X (zero hash table)! */
+  if (HAS_FL(x, APL_FL_ASC) && IS_INT(x->elem) && IS_INT(y->elem) && nx >= 16) {
+    DO(y->count, {
+      int64_t target = apl_read_i64_at(y, APL_OFF(y, i));
+      uint64_t lo = 0, hi = nx;
+      while (lo < hi) {
+        uint64_t mid = lo + ((hi - lo) >> 1);
+        if (apl_read_i64_at(x, APL_OFF(x, mid)) < target) lo = mid + 1;
+        else hi = mid;
+      }
+      dst[i] = (lo < nx && apl_read_i64_at(x, APL_OFF(x, lo)) == target)
+             ? ((int64_t)lo + io) : miss;
+    });
+    out->owner->range_known = 1;
+    out->owner->lo = io;
+    out->owner->hi = miss;
+    if (ctx) ctx->stats.sorted_hits++;
     return APL_OK;
   }
 
