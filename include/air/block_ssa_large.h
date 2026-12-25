@@ -7,6 +7,7 @@
 #define AIR_SSA_WIDE_WORK (1u<<23)
 
 typedef struct {
+  void *slab;
   unsigned *off, *to, *roff, *from, *block;
   unsigned *head, *link, *order, *queue, *tail;
   uint8_t *queued, *reachable, *read, *write, *live, *exposed;
@@ -14,10 +15,7 @@ typedef struct {
 } AirSsaWide;
 
 static void air_ssa_wide_free(AirSsaWide *w) {
-  free(w->off); free(w->to); free(w->roff); free(w->from); free(w->block);
-  free(w->head); free(w->link); free(w->order); free(w->queue); free(w->tail);
-  free(w->queued); free(w->reachable); free(w->read); free(w->write); free(w->live);
-  free(w->exposed); free(w->in); free(w->out);
+  free(w->to); free(w->from); free(w->slab);
 }
 static int air_ssa_wide_graph(const AirFunction *f, AirSsaWide *w,
                               const unsigned *targets,unsigned nt) {
@@ -155,17 +153,40 @@ static int air_ssa_wide_slot(AirFunction *f, AirAllocation *a, AirSsaWide *w,
   }
   return 1;
 }
-static AirSsaStats air_global_ssa_wide(AirFunction *f,AirAllocation *a) {
+static AirSsaStats air_global_ssa_wide_caps(AirFunction *f, AirAllocation *a,
+                                            unsigned max_slots, unsigned work_budget) {
   AirSsaStats stats={0}; AirSsaWide w={0};
-  unsigned n=f->nb,m=f->nv,s=f->nvars,budget=AIR_SSA_WIDE_WORK;
+  unsigned n=f->nb,m=f->nv,s=f->nvars,budget=work_budget ? work_budget : AIR_SSA_WIDE_WORK;
   if(n>AIR_SSA_WIDE_LIMIT || m>AIR_SSA_WIDE_LIMIT || s>AIR_SSA_WIDE_LIMIT || !s) return stats;
   unsigned *targets=NULL,nt=0;
   if(!air_ssa_indirect_targets(f,&targets,&nt))return stats;
-#define ALLOC(member,count) do {w.member=calloc((count)?(count):1,sizeof *w.member);if(!w.member)goto done;}while(0)
-  ALLOC(off,n+1); ALLOC(roff,n+1); ALLOC(block,m); ALLOC(head,s); ALLOC(link,m);
-  ALLOC(order,m); ALLOC(queue,n); ALLOC(tail,n); ALLOC(queued,n); ALLOC(reachable,n);
-  ALLOC(read,s); ALLOC(write,s); ALLOC(live,n); ALLOC(exposed,n); ALLOC(in,n); ALLOC(out,n);
-#undef ALLOC
+  /* Pack all 16 per-function scratch arrays into one zeroed slab ordered by
+   * alignment (AirSsaFact -> unsigned -> uint8_t), cutting 16 allocs/frees to 1. */
+  size_t c_fact = (size_t)n * 2u;
+  size_t c_u32  = (size_t)(n + 1u) * 2u + (size_t)m * 3u + (size_t)s + (size_t)n * 2u;
+  size_t c_u8   = (size_t)n * 4u + (size_t)s * 2u;
+  size_t bytes  = c_fact * sizeof(AirSsaFact) + c_u32 * sizeof(unsigned) + c_u8;
+  w.slab = calloc(1, bytes ? bytes : 1u);
+  if (!w.slab) goto done;
+  {
+    unsigned char *cur = (unsigned char *)w.slab;
+    w.in  = (AirSsaFact *)cur; cur += (size_t)n * sizeof(AirSsaFact);
+    w.out = (AirSsaFact *)cur; cur += (size_t)n * sizeof(AirSsaFact);
+    w.off   = (unsigned *)cur; cur += (size_t)(n + 1u) * sizeof(unsigned);
+    w.roff  = (unsigned *)cur; cur += (size_t)(n + 1u) * sizeof(unsigned);
+    w.block = (unsigned *)cur; cur += (size_t)m * sizeof(unsigned);
+    w.head  = (unsigned *)cur; cur += (size_t)s * sizeof(unsigned);
+    w.link  = (unsigned *)cur; cur += (size_t)m * sizeof(unsigned);
+    w.order = (unsigned *)cur; cur += (size_t)m * sizeof(unsigned);
+    w.queue = (unsigned *)cur; cur += (size_t)n * sizeof(unsigned);
+    w.tail  = (unsigned *)cur; cur += (size_t)n * sizeof(unsigned);
+    w.queued    = cur; cur += n;
+    w.reachable = cur; cur += n;
+    w.read      = cur; cur += s;
+    w.write     = cur; cur += s;
+    w.live      = cur; cur += n;
+    w.exposed   = cur;
+  }
   for(unsigned i=m;i--;) {
     const AirValue *v=&f->v[i];
     if((!nt&&v->op==AIR_LADDR) || v->op==AIR_WASM_TRY || v->op==AIR_WASM_LONGJMP || v->op==AIR_WASM_AOT_YIELD) goto done;
@@ -175,8 +196,12 @@ static AirSsaStats air_global_ssa_wide(AirFunction *f,AirAllocation *a) {
     w.link[i]=w.head[v->imm]; w.head[v->imm]=i+1;
   }
   if(!air_ssa_wide_graph(f,&w,targets,nt)) goto done;
-  for(unsigned slot=0;slot<s;slot++) if(w.read[slot]&&w.write[slot])
+  unsigned done_slots = 0;
+  for(unsigned slot=0;slot<s;slot++) if(w.read[slot]&&w.write[slot]) {
+    if(max_slots && done_slots >= max_slots) break;
+    done_slots++;
     if(!air_ssa_wide_slot(f,a,&w,slot,&budget,&stats)) break;
+  }
   /* Reuse the now-dead index arrays to compact virtual variables. */
   if(stats.folds||stats.dead) {
     memset(w.head,0,s*sizeof *w.head);
@@ -188,4 +213,7 @@ static AirSsaStats air_global_ssa_wide(AirFunction *f,AirAllocation *a) {
   }
 done:
   free(targets); air_ssa_wide_free(&w); return stats;
+}
+static inline AirSsaStats air_global_ssa_wide(AirFunction *f,AirAllocation *a) {
+  return air_global_ssa_wide_caps(f, a, 0, AIR_SSA_WIDE_WORK);
 }

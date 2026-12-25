@@ -328,17 +328,30 @@ static void air_ssa_compact_vars(AirFunction *f) {
 
 #include "block_ssa_large.h"
 
-static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *f,
-                                                                   AirAllocation *a,
-                                                                   int frame_slots) {
+typedef struct {
+  unsigned max_slots;  /* 0 -> AIR_SSA_SLOT_BUDGET */
+  unsigned wide_work;  /* 0 -> AIR_SSA_WIDE_WORK */
+  int allow_wide;      /* 0 -> stay on zero-alloc stack-bitset path only */
+  int frame_slots;     /* 1 -> also run private-frame scalar slot SSA */
+} AirSsaCaps;
+
+static __attribute__((noinline)) AirSsaStats air_global_ssa_caps(AirFunction *f,
+                                                                 AirAllocation *a,
+                                                                 const AirSsaCaps *caps) {
   AirSsaStats stats = {0};
+  int frame_slots = caps ? caps->frame_slots : 1;
+  int allow_wide = caps ? caps->allow_wide : 1;
+  unsigned max_slots = (caps && caps->max_slots && caps->max_slots < AIR_SSA_SLOT_BUDGET)
+                           ? caps->max_slots : AIR_SSA_SLOT_BUDGET;
+  unsigned wide_work = caps ? caps->wide_work : 0;
   if (f->nb < 2 || f->npins || (!frame_slots && !f->nvars)) return stats;
   if (f->nb > AIR_CFG_MAX_BLOCKS || f->nv > AIR_SSA_LIMIT || f->nvars > AIR_SSA_LIMIT)
-    return air_global_ssa_wide(f,a);
+    return allow_wide ? air_global_ssa_wide_caps(f, a, caps ? caps->max_slots : 0, wide_work)
+                      : stats;
   unsigned *targets=NULL,nt=0;
   if(!air_ssa_indirect_targets(f,&targets,&nt))return stats;
   if(nt)frame_slots=0; /* virtual slots only; no new frame alias proof */
-  unsigned left = AIR_SSA_SLOT_BUDGET;
+  unsigned left = max_slots;
   unsigned char reads[AIR_SSA_LIMIT] = {0}, writes[AIR_SSA_LIMIT] = {0};
   /* Intrusive lists in compact scratch, indexed by virtual slot. An earlier
    * slot may change a store's input, but it never creates or retargets a
@@ -395,6 +408,14 @@ static __attribute__((noinline)) AirSsaStats air_global_ssa_policy(AirFunction *
       air_ssa_slot(f, &g, access, 1, private_local, a, &stats);
   }
   return stats;
+}
+
+static inline AirSsaStats air_global_ssa_policy(AirFunction *f,
+                                                AirAllocation *a,
+                                                int frame_slots) {
+  AirSsaCaps caps = {.max_slots = 0, .wide_work = 0,
+                     .allow_wide = 1, .frame_slots = frame_slots};
+  return air_global_ssa_caps(f, a, &caps);
 }
 
 /* Embedded callers with stronger frame-ownership proofs retain this policy. */

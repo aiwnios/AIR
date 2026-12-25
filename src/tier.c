@@ -1251,7 +1251,11 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
     ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {
-    stats.ssa = air_global_ssa(opt_f, &alloc);
+    /* Tier 2 (hot JIT): allow 1-slab wide SSA with bounded slot/work caps so
+     * large hot functions optimize without blowing interactive JIT latency. */
+    AirSsaCaps ssa_caps = {.max_slots = 128, .wide_work = 1u << 21,
+                           .allow_wide = 1, .frame_slots = 1};
+    stats.ssa = air_global_ssa_caps(opt_f, &alloc, &ssa_caps);
     if (stats.ssa.folds || stats.ssa.dead)
       ok = air_optimize_target(opt_f, &alloc, 1);
   }
@@ -1514,7 +1518,11 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
     ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {
-    stats.ssa = air_global_ssa(opt_f, &alloc);
+    /* Tier 2 (hot JIT): allow 1-slab wide SSA with bounded slot/work caps so
+     * large hot functions optimize without blowing interactive JIT latency. */
+    AirSsaCaps ssa_caps = {.max_slots = 128, .wide_work = 1u << 21,
+                           .allow_wide = 1, .frame_slots = 1};
+    stats.ssa = air_global_ssa_caps(opt_f, &alloc, &ssa_caps);
     if (stats.ssa.folds || stats.ssa.dead)
       ok = air_optimize_target(opt_f, &alloc, 1);
   }
@@ -1663,7 +1671,11 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
   AirFunction *opt_f = used_legalized ? &legalized : snapshot;
   if (ok) ok = air_optimize_target(opt_f, &alloc, 1);
   if (ok) {
-    body.stats.ssa = air_global_ssa(opt_f, &alloc);
+    /* Tier 1 (warm JIT): stay strictly on the zero-alloc stack-bitset SSA path
+     * (nb <= 64, nv <= 512, max 32 slots); defer heap wide-SSA to Tier 2/3. */
+    AirSsaCaps ssa_caps = {.max_slots = 32, .wide_work = 0,
+                           .allow_wide = 0, .frame_slots = 1};
+    body.stats.ssa = air_global_ssa_caps(opt_f, &alloc, &ssa_caps);
     if (body.stats.ssa.folds || body.stats.ssa.dead)
       ok = air_optimize_target(opt_f, &alloc, 1);
   }
