@@ -650,9 +650,12 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
    * with the original scan, even if the remaining instructions qualify.
    * Any real assembly anywhere still rejects this path. */
   unsigned char *region=NULL;
+  int all_supported=0;
   if(f->nb<=256 && f->nv<=32768 && !f->nasms) {
-    for(unsigned k=0;k<f->nb;k++) if(!x64_global_block_supported(f,k))return 0;
-  } else {
+    all_supported=1;
+    for(unsigned k=0;k<f->nb;k++) if(!x64_global_block_supported(f,k)){all_supported=0;break;}
+  }
+  if(!all_supported) {
     /* Large dispatchers: don't run a whole-CFG allocator. Global scalar
      * units are already block-local. Limit the selected integer/copy
      * regions, preserve stable slot homes on every entry/exit, and let the
@@ -690,16 +693,23 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
     memcpy(t.spill,a->spill,bytes);
     /* Slot sharing must precede the snapshot proof. Stage the changed
      * variable maps as well, so a failed scan leaves classic homes intact. */
-    int homes[64], slots[64];
+    int homes[256], slots[256];
     uint64_t active[64];
+    int use_classic_holes = !region && !leaf_vars && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots;
+    int use_wide_holes = !use_classic_holes && !leaf_vars && f->nvars && f->nvars <= 256 && f->nb <= 512 && a->var_slots;
+    int wide_changed = 0;
     size_t var_bytes = (size_t)f->nvars * sizeof *homes;
-    if (!region && !leaf_vars && f->nvars && f->nvars <= 64 && f->nb <= 64 && a->var_slots) {
+    if (use_classic_holes) {
       t.var_reg = memcpy(homes, a->var_reg, var_bytes);
       t.var_slot = memcpy(slots, a->var_slot, var_bytes);
       if (x64_share_var_holes(f, &t, active) < 0) {
         t.var_reg = a->var_reg;
         t.var_slot = a->var_slot;
       }
+    } else if (use_wide_holes) {
+      t.var_reg = memcpy(homes, a->var_reg, var_bytes);
+      t.var_slot = memcpy(slots, a->var_slot, var_bytes);
+      wide_changed = x64_share_var_holes_wide(f, &t) > 0;
     }
     x64_bind_slot_reads(f, &t, L, *leaf_reserved, region);
     ok=x64_global_allocate_impl(f,&t,L,gp,ng,xp,nx,cs,nc,region);
@@ -708,16 +718,22 @@ static int x64_global_allocate(const AirFunction *f, AirAllocation *a, X64Layout
         if (!L->abi.explicit_profile && !L->classic_pop) {
           unsigned available = 0;
           for (int j = 0; j < ng; j++) available |= 1u << gp[j];
-          available &= ~(incoming | AIR_X64_WORD_DIV_FIXED_MASK | (1u << 1));
-          unsigned extra = x64_loop_homes(f, &t, active, available);
+          available &= ~(incoming | AIR_X64_WORD_DIV_FIXED_MASK | (1u << 1) |
+                         t.saved_gprs | *leaf_reserved);
+          unsigned extra = use_classic_holes
+              ? x64_loop_homes(f, &t, active, available)
+              : x64_loop_homes_wide(f, &t, region, available);
           if (extra) {
-            x64_bind_slot_reads(f, &t, L, extra, NULL);
+            x64_bind_slot_reads(f, &t, L, extra, use_classic_holes ? NULL : region);
             *leaf_reserved |= extra;
+            wide_changed = 1;
           }
         }
-        memcpy(a->var_reg, homes, var_bytes);
-        memcpy(a->var_slot, slots, var_bytes);
-        a->var_slots = t.var_slots;
+        if (use_classic_holes || wide_changed) {
+          memcpy(a->var_reg, homes, var_bytes);
+          memcpy(a->var_slot, slots, var_bytes);
+          a->var_slots = t.var_slots;
+        }
       }
       memcpy(a->reg,t.reg,bytes); memcpy(a->spill,t.spill,bytes);
       a->saved_gprs=t.saved_gprs; a->slots=t.slots;

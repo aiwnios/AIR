@@ -201,6 +201,10 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
   out->frame_no_escape = aa_frame_no_escape(f, out);
   if (!f->argc || !f->param_restrict) return 1;
   unsigned nv = f->nv, nr = f->argc;
+  int has_restrict = 0;
+  for (unsigned r = 0; r < nr; r++)
+    if (f->param_restrict[r]) { has_restrict = 1; break; }
+  if (!has_restrict) return 1;
   AirAaFacts fa = {nv, nr, out->nvars, NULL, NULL, NULL, NULL,
                    out->var_frame_known, out->var_frame_off, out->frame_no_escape};
   out->var_frame_known = NULL;
@@ -492,6 +496,7 @@ typedef struct {
   unsigned value, addr, width, aux;
   AirType type;
   AirAaAccess acc;
+  uint8_t narrow_store; /* 1 for 1/2/4B integer store -> rewrite load to SEXT/ZEXT */
 } AaLoad;
 
 /* Structural same-block address equivalence: proves two address value IDs
@@ -563,23 +568,47 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
          * address simply skips CSE for this load without wiping avail[]. */
         if (!air_aa_access(facts, f, i, &acc)) continue;
         unsigned hit = UINT_MAX;
+        int hit_narrow = 0;
         for (unsigned j = 0; j < navail; j++) {
           const AaLoad *e = &avail[j];
-          if (e->width != acc.width || e->type != v->type)
-            continue;
-          int aux_ok = (e->aux == (unsigned)v->aux) ||
-                       ((e->width == 8u || air_is_float_type(v->type)) &&
-                        (e->aux & ~16u) == ((unsigned)v->aux & ~16u));
-          if (!aux_ok) continue;
+          if (e->width != acc.width) continue;
+          if (e->narrow_store) {
+            if (((unsigned)v->aux & 32u) || air_int_width(v->type) != 64 ||
+                air_int_width(e->type) != 64)
+              continue;
+          } else {
+            if (e->type != v->type) continue;
+            int aux_ok = (e->aux == (unsigned)v->aux) ||
+                         ((e->width == 8u || air_is_float_type(v->type)) &&
+                          (e->aux & ~16u) == ((unsigned)v->aux & ~16u));
+            if (!aux_ok) continue;
+          }
           if (e->addr == v->a ||
               air_aa_access_same_location(facts, &e->acc, &acc) ||
               aa_same_addr_expr(f, b, e->addr, v->a, 0)) {
             hit = e->value;
+            hit_narrow = e->narrow_store;
             break;
           }
         }
         if (hit != UINT_MAX) {
-          replacement[i] = hit + 1u;
+          if (hit_narrow) {
+            unsigned orig_addr = v->a, orig_aux = (unsigned)v->aux;
+            v->op = (orig_aux & 16u) ? AIR_SEXT : AIR_ZEXT;
+            v->a = hit;
+            v->b = 0;
+            v->c = 0;
+            v->aux = (int)acc.width;
+            v->imm = 0;
+            if (navail == AA_AVAIL_MAX) {
+              memmove(avail, avail + 1, (AA_AVAIL_MAX - 1) * sizeof *avail);
+              navail--;
+            }
+            avail[navail++] =
+                (AaLoad){i, orig_addr, acc.width, orig_aux, v->type, acc, 0};
+          } else {
+            replacement[i] = hit + 1u;
+          }
           count++;
           continue;
         }
@@ -588,7 +617,7 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
           navail--;
         }
         avail[navail++] =
-            (AaLoad){i, v->a, acc.width, (unsigned)v->aux, v->type, acc};
+            (AaLoad){i, v->a, acc.width, (unsigned)v->aux, v->type, acc, 0};
       } else if (v->op == AIR_STORE) {
         AirAaAccess acc;
         if (!air_aa_access(facts, f, i, &acc)) { navail = 0; continue; }
@@ -597,20 +626,25 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
           if (!!air_aa_access_disjoint(&avail[j].acc, &acc))
             avail[kept++] = avail[j];
         navail = kept;
-        /* Store-to-load forwarding for full-width 64-bit ints and F64/F32
-         * (no implicit narrowing or sign/zero-extension mismatch). */
+        /* Store-to-load forwarding: exact forwarding for full-width 64-bit
+         * ints & F64/F32, and in-place SEXT/ZEXT forwarding for narrow
+         * 1/2/4-byte integer stores (eliminates x++ stack roundtrip stalls). */
         if (!air_mem_is_volatile(v) && !air_mem_has_unknown_mode(v) &&
             v->b < f->nv) {
           AirType sty = f->v[v->b].type;
-          int fwd_ok = (acc.width == 8u && (sty == AIR_I64 || sty == AIR_U64 || sty == AIR_F64)) ||
-                       (acc.width == 4u && sty == AIR_F32 && ((unsigned)v->aux & 32u));
-          if (fwd_ok) {
+          int exact_ok = (acc.width == 8u && (sty == AIR_I64 || sty == AIR_U64 || sty == AIR_F64)) ||
+                         (acc.width == 4u && sty == AIR_F32 && ((unsigned)v->aux & 32u));
+          int narrow_ok = !exact_ok &&
+                          (acc.width == 1u || acc.width == 2u || acc.width == 4u) &&
+                          air_int_width(sty) == 64 && !((unsigned)v->aux & 32u);
+          if (exact_ok || narrow_ok) {
             if (navail == AA_AVAIL_MAX) {
               memmove(avail, avail + 1, (AA_AVAIL_MAX - 1) * sizeof *avail);
               navail--;
             }
             avail[navail++] =
-                (AaLoad){v->b, v->a, acc.width, (unsigned)v->aux, sty, acc};
+                (AaLoad){v->b, v->a, acc.width, (unsigned)v->aux, sty, acc,
+                         narrow_ok ? 1u : 0u};
           }
         }
       } else if (v->op == AIR_VSET) {
@@ -661,6 +695,47 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
   for (unsigned i = 0; i < f->nv; i++)
     if (replacement[i]) f->v[i].op = AIR_NOP;
   free(replacement);
+
+  /* Private-frame dead-store elimination: when forwarding eliminated all reads
+   * of a non-escaping local frame slot (soff < 0, e.g. x++ temps or scratch[]
+   * structs), drop the now-unobserved stores too. */
+  if (count && facts && facts->frame_no_escape) {
+    AirFrameRange read_ranges[128];
+    unsigned nreads = 0;
+    int overflow = 0;
+    for (unsigned i = 0; i < f->nv && !overflow; i++) {
+      const AirValue *v = &f->v[i];
+      if (v->op != AIR_LOAD) continue;
+      int64_t roff = 0;
+      if (!air_aa_frame_offset_ex(facts, f, v->a, &roff)) continue;
+      unsigned rw = (unsigned)v->aux & 15u;
+      if (!rw) rw = 8u;
+      if (nreads < 128) read_ranges[nreads++] = (AirFrameRange){roff, rw, 1};
+      else overflow = 1;
+    }
+    if (!overflow) {
+      for (unsigned i = 0; i < f->nv; i++) {
+        AirValue *v = &f->v[i];
+        if (v->op != AIR_STORE || air_mem_is_volatile(v) ||
+            air_mem_has_unknown_mode(v) ||
+            (v->b < f->nv && f->v[v->b].op == AIR_ARG))
+          continue;
+        int64_t soff = 0;
+        if (!air_aa_frame_offset_ex(facts, f, v->a, &soff) || soff >= 0) continue;
+        unsigned sw = (unsigned)v->aux & 15u;
+        if (!sw) continue;
+        AirFrameRange sr = {soff, sw, 1};
+        int observed = 0;
+        for (unsigned r = 0; r < nreads; r++) {
+          if (air_aa_ranges_overlap(sr, read_ranges[r])) { observed = 1; break; }
+        }
+        if (!observed) {
+          v->op = AIR_NOP;
+        }
+      }
+    }
+  }
+
   if (forwarded) *forwarded = count;
   return 1;
 }

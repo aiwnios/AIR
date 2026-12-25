@@ -112,6 +112,200 @@ static int x64_share_var_holes(const AirFunction *f, AirAllocation *a, uint64_t 
   return gained;
 }
 
+/* Multi-word callee-saved GPR hole sharing for larger functions (up to 256
+ * vars, 512 blocks, 65536 values). Colors hottest spilled scalar AirVars first
+ * into already-saved callee-saved GPRs whose live ranges are 100% disjoint. */
+static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
+  if (!f || !a || !a->var_slots || !f->nvars || f->nvars > 256 || !f->nb ||
+      f->nb > 512 || f->nv > 65536 || f->nasms || f->has_setjmp ||
+      f->x64_gnu_setjmp || f->is_vararg)
+    return 0;
+  for (unsigned v = 0; v < f->nvars; v++)
+    if (f->vars[v].type == AIR_V128) return 0;
+  for (unsigned k = 0; k < f->nb; k++)
+    if (f->block[k].exit == AIR_JMPI) return 0;
+  /* Require at least one already-saved callee-saved GPR hosting a scalar var. */
+  unsigned nw = (f->nvars + 63u) / 64u;
+  uint64_t owns[16][4];
+  memset(owns, 0, sizeof owns);
+  int have_owner = 0;
+  for (unsigned v = 0; v < f->nvars; v++) {
+    int r = a->var_reg[v];
+    if (r >= 0 && r < 16 && !air_is_float_type(f->vars[v].type) &&
+        (a->saved_gprs & (1u << (unsigned)r))) {
+      owns[r][v >> 6] |= UINT64_C(1) << (v & 63u);
+      have_owner = 1;
+    }
+  }
+  if (!have_owner) return 0;
+
+  size_t bwords = (size_t)f->nb * nw;
+  uint64_t *use = (uint64_t *)calloc(bwords, sizeof *use);
+  uint64_t *def = (uint64_t *)calloc(bwords, sizeof *def);
+  uint64_t *in = (uint64_t *)calloc(bwords, sizeof *in);
+  uint64_t *out = (uint64_t *)calloc(bwords, sizeof *out);
+  uint64_t *bad = (uint64_t *)calloc((size_t)f->nvars * nw, sizeof *bad);
+  uint32_t *weight = (uint32_t *)calloc(f->nvars, sizeof *weight);
+  uint8_t *in_loop = (uint8_t *)calloc(f->nb, 1);
+  if (!use || !def || !in || !out || !bad || !weight || !in_loop) {
+    free(use); free(def); free(in); free(out); free(bad); free(weight); free(in_loop);
+    return 0;
+  }
+
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k)
+      for (unsigned j = b->target; j <= k; j++) in_loop[j] = 1;
+  }
+  uint64_t seen[4] = {0, 0, 0, 0};
+  int valid = 1;
+  for (unsigned k = 0; k < f->nb && valid; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_JMPI) { valid = 0; break; }
+    uint32_t bw = (f->block_counts && f->block_counts[k]) ? f->block_counts[k]
+                                                           : (in_loop[k] ? 64u : 1u);
+    uint64_t *uk = use + (size_t)k * nw;
+    uint64_t *dk = def + (size_t)k * nw;
+    for (unsigned i = b->start; i < b->end; i++) {
+      const AirValue *v = &f->v[i];
+      if (v->op != AIR_VSET && v->op != AIR_VGET) continue;
+      if (v->imm >= f->nvars || v->aux) { valid = 0; break; }
+      unsigned vi = (unsigned)v->imm;
+      uint64_t bit = UINT64_C(1) << (vi & 63u);
+      seen[vi >> 6] |= bit;
+      weight[vi] = air_pgo_add_sat(weight[vi], bw);
+      if (v->op == AIR_VSET) dk[vi >> 6] |= bit;
+      else if (!(dk[vi >> 6] & bit)) uk[vi >> 6] |= bit;
+    }
+  }
+  if (valid) {
+    int changed = 1;
+    unsigned pass = 0;
+    while (changed && pass++ <= f->nb + 8u) {
+      changed = 0;
+      for (unsigned kr = f->nb; kr > 0; kr--) {
+        unsigned k = kr - 1u;
+        const AirBlock *b = &f->block[k];
+        uint64_t ot[4] = {0, 0, 0, 0};
+        if (b->exit == AIR_NEXT) {
+          if (k + 1u < f->nb) {
+            const uint64_t *si = in + (size_t)(k + 1u) * nw;
+            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+          }
+        } else if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
+          if (b->target < f->nb) {
+            const uint64_t *si = in + (size_t)b->target * nw;
+            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+          }
+          if (b->exit == AIR_JNZ && k + 1u < f->nb) {
+            const uint64_t *si = in + (size_t)(k + 1u) * nw;
+            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+          }
+        } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+          const AirSwitch *sw = &f->switches[b->target];
+          if (sw->default_block < f->nb) {
+            const uint64_t *si = in + (size_t)sw->default_block * nw;
+            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+          }
+          for (unsigned ci = 0; ci < sw->count; ci++) {
+            unsigned tgt = f->switch_cases[sw->start + ci].block;
+            if (tgt < f->nb) {
+              const uint64_t *si = in + (size_t)tgt * nw;
+              for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+            }
+          }
+        }
+        uint64_t *ok = out + (size_t)k * nw;
+        uint64_t *ik = in + (size_t)k * nw;
+        const uint64_t *uk = use + (size_t)k * nw;
+        const uint64_t *dk = def + (size_t)k * nw;
+        for (unsigned wi = 0; wi < nw; wi++) {
+          uint64_t nin = uk[wi] | (ot[wi] & ~dk[wi]);
+          if (ok[wi] != ot[wi] || ik[wi] != nin) changed = 1;
+          ok[wi] = ot[wi];
+          ik[wi] = nin;
+        }
+      }
+    }
+    if (changed) valid = 0;
+    for (unsigned wi = 0; wi < nw; wi++)
+      if (in[wi]) valid = 0; /* no uninitialized/external entry slots */
+  }
+
+  unsigned gained = 0;
+  if (valid) {
+    for (unsigned k = 0; k < f->nb; k++) {
+      const AirBlock *b = &f->block[k];
+      uint64_t live[4] = {0, 0, 0, 0};
+      const uint64_t *ok = out + (size_t)k * nw;
+      for (unsigned wi = 0; wi < nw; wi++) live[wi] = ok[wi];
+      for (unsigned i = b->end; i-- > b->start;) {
+        const AirValue *v = &f->v[i];
+        if (v->op != AIR_VSET && v->op != AIR_VGET) continue;
+        unsigned d = (unsigned)v->imm;
+        uint64_t bit = UINT64_C(1) << (d & 63u);
+        if (v->op == AIR_VGET) { live[d >> 6] |= bit; continue; }
+        live[d >> 6] &= ~bit;
+        uint64_t *bd = bad + (size_t)d * nw;
+        for (unsigned wi = 0; wi < nw; wi++) {
+          uint64_t m = live[wi];
+          bd[wi] |= m;
+          while (m) {
+            unsigned u = (wi << 6) + (unsigned)__builtin_ctzll(m);
+            m &= m - 1ULL;
+            bad[(size_t)u * nw + (d >> 6)] |= bit;
+          }
+        }
+      }
+      /* Pairwise interference among all vars simultaneously live at block entry. */
+      for (unsigned wi = 0; wi < nw; wi++) {
+        uint64_t m = live[wi];
+        while (m) {
+          unsigned u = (wi << 6) + (unsigned)__builtin_ctzll(m);
+          m &= m - 1ULL;
+          uint64_t *bu = bad + (size_t)u * nw;
+          for (unsigned wj = 0; wj < nw; wj++) bu[wj] |= live[wj];
+        }
+      }
+    }
+    for (unsigned u = 0; u < f->nvars; u++)
+      bad[(size_t)u * nw + (u >> 6)] &= ~(UINT64_C(1) << (u & 63u));
+
+    /* Color hottest spilled scalar AirVars first. */
+    for (unsigned step = 0; step < f->nvars; step++) {
+      unsigned best_v = f->nvars;
+      uint32_t best_w = 0;
+      for (unsigned v = 0; v < f->nvars; v++) {
+        if (a->var_slot[v] < 0 || !(seen[v >> 6] & (UINT64_C(1) << (v & 63u))) ||
+            air_is_float_type(f->vars[v].type) || !weight[v])
+          continue;
+        if (weight[v] > best_w) { best_w = weight[v]; best_v = v; }
+      }
+      if (best_v == f->nvars) break;
+      weight[best_v] = 0;
+      const uint64_t *bv = bad + (size_t)best_v * nw;
+      for (int r = 0; r < 16; r++) {
+        int has = 0, clash = 0;
+        for (unsigned wi = 0; wi < nw; wi++) {
+          if (owns[r][wi]) has = 1;
+          if (owns[r][wi] & bv[wi]) { clash = 1; break; }
+        }
+        if (has && !clash) {
+          owns[r][best_v >> 6] |= UINT64_C(1) << (best_v & 63u);
+          a->var_reg[best_v] = r;
+          a->var_slot[best_v] = -1;
+          gained++;
+          break;
+        }
+      }
+    }
+    if (gained) x64_compact_scalar_slots(f, a);
+  }
+
+  free(use); free(def); free(in); free(out); free(bad); free(weight); free(in_loop);
+  return (int)gained;
+}
+
 /* A loop slot can occupy a volatile register in blocks where the
  * completed scan left it idle. Require the register to be free throughout
  * every block touching the slot or carrying it live. Calls exclude the
@@ -166,6 +360,174 @@ static unsigned x64_loop_homes(const AirFunction *f, AirAllocation *a,
     a->var_slot[best] = -1;
   }
   if (picked) x64_compact_scalar_slots(f, a);
+  return picked;
+}
+
+/* Wide loop-home promotion (up to 256 AirVars / 512 blocks, optional region[]).
+ * Promotes spilled loop-updated scalar AirVars into volatile GPRs that the
+ * completed global scan left idle across every block where the slot is live.
+ * Non-region blocks conservatively clobber all volatile GPRs so mixed functions
+ * stay sound under the fallback per-block scan. */
+static unsigned x64_loop_homes_wide(const AirFunction *f, AirAllocation *a,
+                                    const unsigned char *region,
+                                    unsigned available) {
+  if (!available || !a->var_slots || !f->nvars || f->nvars > 256 ||
+      !f->nb || f->nb > 512 || !a->seg_off || !a->segments)
+    return 0;
+  unsigned nw = (f->nvars + 63u) / 64u;
+  size_t bwords = (size_t)f->nb * nw;
+  uint64_t *use = (uint64_t *)calloc(bwords, sizeof *use);
+  uint64_t *def = (uint64_t *)calloc(bwords, sizeof *def);
+  uint64_t *in = (uint64_t *)calloc(bwords, sizeof *in);
+  uint64_t *out = (uint64_t *)calloc(bwords, sizeof *out);
+  int *diff = (int *)calloc(f->nb + 1u, sizeof *diff);
+  unsigned *legal = (unsigned *)malloc(f->nvars * sizeof *legal);
+  unsigned *score = (unsigned *)calloc(f->nvars, sizeof *score);
+  unsigned *reads = (unsigned *)calloc(f->nvars, sizeof *reads);
+  if (!use || !def || !in || !out || !diff || !legal || !score || !reads) {
+    free(use); free(def); free(in); free(out);
+    free(diff); free(legal); free(score); free(reads);
+    return 0;
+  }
+  int valid = 1;
+  for (unsigned k = 0; k < f->nb && valid; k++) {
+    const AirBlock *b = &f->block[k];
+    if (b->exit == AIR_JMPI) { valid = 0; break; }
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
+      diff[b->target]++;
+      diff[k + 1u]--;
+    }
+    uint64_t *uk = use + (size_t)k * nw;
+    uint64_t *dk = def + (size_t)k * nw;
+    for (unsigned i = b->start; i < b->end; i++) {
+      const AirValue *v = &f->v[i];
+      if (v->op != AIR_VSET && v->op != AIR_VGET) continue;
+      if (v->imm >= f->nvars || v->aux) { valid = 0; break; }
+      unsigned vi = (unsigned)v->imm;
+      uint64_t bit = UINT64_C(1) << (vi & 63u);
+      if (v->op == AIR_VSET) dk[vi >> 6] |= bit;
+      else if (!(dk[vi >> 6] & bit)) uk[vi >> 6] |= bit;
+    }
+  }
+  if (valid) {
+    int changed = 1;
+    unsigned pass = 0;
+    while (changed && pass++ <= f->nb + 8u) {
+      changed = 0;
+      for (unsigned kr = f->nb; kr > 0; kr--) {
+        unsigned k = kr - 1u;
+        const AirBlock *b = &f->block[k];
+        uint64_t ot[4] = {0, 0, 0, 0};
+        if (b->exit == AIR_NEXT) {
+          if (k + 1u < f->nb) {
+            const uint64_t *si = in + (size_t)(k + 1u) * nw;
+            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+          }
+        } else if (b->exit == AIR_JMP || b->exit == AIR_JNZ) {
+          if (b->target < f->nb) {
+            const uint64_t *si = in + (size_t)b->target * nw;
+            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+          }
+          if (b->exit == AIR_JNZ && k + 1u < f->nb) {
+            const uint64_t *si = in + (size_t)(k + 1u) * nw;
+            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+          }
+        } else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches) {
+          const AirSwitch *sw = &f->switches[b->target];
+          if (sw->default_block < f->nb) {
+            const uint64_t *si = in + (size_t)sw->default_block * nw;
+            for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+          }
+          for (unsigned ci = 0; ci < sw->count; ci++) {
+            unsigned tgt = f->switch_cases[sw->start + ci].block;
+            if (tgt < f->nb) {
+              const uint64_t *si = in + (size_t)tgt * nw;
+              for (unsigned wi = 0; wi < nw; wi++) ot[wi] |= si[wi];
+            }
+          }
+        }
+        uint64_t *ok = out + (size_t)k * nw;
+        uint64_t *ik = in + (size_t)k * nw;
+        const uint64_t *uk = use + (size_t)k * nw;
+        const uint64_t *dk = def + (size_t)k * nw;
+        for (unsigned wi = 0; wi < nw; wi++) {
+          uint64_t nin = uk[wi] | (ot[wi] & ~dk[wi]);
+          if (ok[wi] != ot[wi] || ik[wi] != nin) changed = 1;
+          ok[wi] = ot[wi];
+          ik[wi] = nin;
+        }
+      }
+    }
+    if (changed) valid = 0;
+    for (unsigned wi = 0; wi < nw; wi++)
+      if (in[wi]) valid = 0;
+  }
+
+  unsigned picked = 0;
+  if (valid) {
+    uint64_t updated[4] = {0, 0, 0, 0};
+    for (unsigned v = 0; v < f->nvars; v++) legal[v] = available;
+    int depth_acc = 0;
+    for (unsigned k = 0; k < f->nb; k++) {
+      depth_acc += diff[k];
+      unsigned depth = depth_acc > 0 ? (unsigned)depth_acc : 0;
+      unsigned weight = (f->block_counts && f->block_counts[k]) ? f->block_counts[k]
+                        : (1u << (depth > 3 ? 3 : depth));
+      unsigned busy = 0;
+      if (region && !region[k]) {
+        busy = available;
+      } else {
+        for (unsigned i = f->block[k].start; i < f->block[k].end; i++) {
+          const AirValue *v = &f->v[i];
+          if (v->op == AIR_CALL || v->op == AIR_MEMCHR)
+            busy = available;
+          if (depth && v->op == AIR_VSET && a->last[i])
+            updated[v->imm >> 6] |= UINT64_C(1) << (v->imm & 63u);
+          if (depth && v->op == AIR_VGET && a->last[i] && weight) {
+            reads[v->imm]++;
+            score[v->imm] = air_pgo_add_sat(score[v->imm], weight);
+          }
+          if (air_is_xmm_type(v->type)) continue;
+          for (unsigned j = a->seg_off[i]; j < a->seg_off[i + 1u]; j++) {
+            int r = a->segments[j].reg;
+            if (r >= 0) busy |= 1u << (unsigned)r;
+          }
+        }
+      }
+      if (busy) {
+        const uint64_t *ik = in + (size_t)k * nw;
+        const uint64_t *ok = out + (size_t)k * nw;
+        const uint64_t *uk = use + (size_t)k * nw;
+        const uint64_t *dk = def + (size_t)k * nw;
+        for (unsigned wi = 0; wi < nw; wi++) {
+          uint64_t act = ik[wi] | ok[wi] | uk[wi] | dk[wi];
+          while (act) {
+            unsigned v = (wi << 6) + (unsigned)__builtin_ctzll(act);
+            act &= act - 1ULL;
+            legal[v] &= ~busy;
+          }
+        }
+      }
+    }
+    for (;;) {
+      int best = -1;
+      for (unsigned v = 0; v < f->nvars; v++) {
+        if (!(updated[v >> 6] & (UINT64_C(1) << (v & 63u))) ||
+            !(legal[v] & ~picked) || reads[v] < 2 ||
+            a->var_slot[v] < 0 || air_is_xmm_type(f->vars[v].type))
+          continue;
+        if (best < 0 || score[v] > score[best]) best = (int)v;
+      }
+      if (best < 0) break;
+      int r = __builtin_ctz(legal[best] & ~picked);
+      picked |= 1u << (unsigned)r;
+      a->var_reg[best] = r;
+      a->var_slot[best] = -1;
+    }
+    if (picked) x64_compact_scalar_slots(f, a);
+  }
+  free(use); free(def); free(in); free(out);
+  free(diff); free(legal); free(score); free(reads);
   return picked;
 }
 
