@@ -977,6 +977,11 @@ if(AIR_BUILD_TESTS)
       --cc "$<TARGET_FILE:airc23-fe>")
     add_test(NAME air_c23_macro_hash_index COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/hash_index.py" --cc "$<TARGET_FILE:airc23-fe>")
+    add_executable(air_c23_small_string tests/c23/frontend/small_string.c c23/frontend/common.c)
+    target_include_directories(air_c23_small_string PRIVATE c23/frontend)
+    target_link_libraries(air_c23_small_string PRIVATE AIR::headers)
+    target_compile_features(air_c23_small_string PRIVATE c_std_11)
+    add_test(NAME air_c23_small_string COMMAND "$<TARGET_FILE:air_c23_small_string>")
     add_executable(air_c23_pp_probe tests/c23/frontend/pp_probe.c
       c23/frontend/common.c c23/frontend/lex.c c23/frontend/pp.c)
     target_include_directories(air_c23_pp_probe PRIVATE c23/frontend)

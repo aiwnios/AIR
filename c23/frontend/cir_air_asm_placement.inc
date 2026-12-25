@@ -1,6 +1,7 @@
 /* Whole-function symbol facts for the bounded GNU inline assembly stream.
    This does not discover hidden C jumps; those must already be explicit CIR
    control-flow edges. It only normalizes raw data/address references. */
+#include "small_string.h"
 typedef struct {
   const CirAsm *asm_info;
   SrcLoc loc;
@@ -11,9 +12,7 @@ typedef struct AsmPlacement {
   size_t len;
   bool requires_verification;
 } AsmPlacement;
-typedef struct {
-  char *s;size_t len,cap;
-} PlacementText;
+typedef SmallString PlacementText;
 typedef struct {
   const char *source,*end,*label,*rhs;
   size_t label_len,rhs_len;
@@ -26,13 +25,8 @@ typedef struct {
 } PlacementLine;
 
 static void place_write(PlacementText *o,const char *p,size_t n){
-  if(n>1u<<20||o->len>(1u<<20)-n)fe_error((SrcLoc){0},"inline asm placement text too large");
-  if(o->len+n+1>o->cap){
-    size_t cap=(o->len+n+32)*2;char *next=fe_alloc(cap);
-    if(o->len)memcpy(next,o->s,o->len);
-    o->s=next;o->cap=cap;
-  }
-  memcpy(o->s+o->len,p,n);o->len+=n;o->s[o->len]=0;
+  if(n>1u<<20||ss_size(o)>(1u<<20)-n)fe_error((SrcLoc){0},"inline asm placement text too large");
+  ss_append(o,p,n);
 }
 static void place_string(PlacementText *o,const char *s){place_write(o,s,strlen(s));}
 static void place_both(PlacementText *out,PlacementText *measure,const char *p,size_t n){
@@ -413,11 +407,13 @@ static AsmPlacement *construct_placement(const CirFn *f){
       if(*line->end)place_both(&out,&measure,line->end,1);
     }
     if(side)fe_error(frag->loc,"inline asm .data requires a same-statement .previous");
-    frag->text=out.s?out.s:"";
-    if(strcmp(frag->text,measure.s?measure.s:"")){
-      frag->measurement=measure.s?measure.s:"";
+    bool differs=strcmp(ss_data(&out),ss_data(&measure))!=0;
+    frag->text=ss_size(&out)?ss_take(&out):"";
+    if(differs){
+      frag->measurement=ss_size(&measure)?ss_take(&measure):"";
       map->requires_verification=true;
     }
+    ss_clear(&out); ss_clear(&measure);
   }
   return map;
 }

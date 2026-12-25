@@ -204,6 +204,21 @@ def main():
             assert used in dep, dep
         assert "miss/" not in dep, dep
 
+        # Exact short/long owning-string boundary for header spelling.
+        sizes = (1, 21, 22, 23, 24, 96)
+        for size in sizes:
+            header = "h" * size
+            (p / header).write_text(f"header{size}\n")
+            src = (f"#define HDR <{header}>\n"
+                   "#if !__has_include(HDR)\n#error missing\n#endif\n#include HDR\n"
+                   f'#include "{header}"\n')
+            assert run(src, "-E", "-P", "-I", str(p)).stdout.split() == [f"header{size}"]*2
+        # Absolute paths escape the owning local string without referencing
+        # its inline bytes. Dependencies and #line must retain the spelling.
+        path = p / ("h" * 23)
+        output = run(f'#include "{path}"\n', "-M").stdout
+        assert str(path) in output, output
+
         # Default physical locations are already final; after an explicit
         # logical location only the new file/line can appear in the diagnostic.
         remapped = run('#define L __LINE__\nL\n#line 320 "virt.h"\nL\n#error position\n',

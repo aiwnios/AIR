@@ -2,6 +2,7 @@
  * a replacement can form a function invocation with the rest of the input.
  * A per-token hide set prevents re-expansion without hiding unrelated uses. */
 #include "fe.h"
+#include "small_string.h"
 #include "air/sort.h"
 #include "bit_intrinsics.h"
 #include "overflow_builtin.h"
@@ -1684,40 +1685,35 @@ static bool resource(PP *p, const char *from, const char *name, bool angle,
   }
   return false;
 }
-static const char *header_name(PToken **cursor, bool *angle) {
+/* The header spelling is owned until lookup completes, not until TU end.
+ * Most names fit in SmallString; only resolved physical paths may escape. */
+static bool header_name(PToken **cursor, bool *angle, SmallString *name) {
   PToken *n = *cursor;
-  if (!n)
-    return NULL;
+  if (!n) return false;
   const char *s = n->t.text;
   size_t len = strlen(s);
-  if (n->t.kind == T_HEADER) {
+  if (n->t.kind == T_HEADER ||
+      (n->t.kind == T_STRING && len > 2 && s[0] == '"' && s[len - 1] == '"')) {
     *angle = *s == '<';
     *cursor = n->next;
-    return fe_copy(s + 1, len - 2);
+    ss_append(name, s + 1, len - 2);
+    return true;
   }
-  if (n->t.kind == T_STRING && len > 2 && s[0] == '"' && s[len - 1] == '"') {
-    *angle = false;
-    *cursor = n->next;
-    return fe_copy(s + 1, len - 2);
-  }
-  if (!fe_eq(n->t, "<"))
-    return NULL;
+  if (!fe_eq(n->t, "<")) return false;
   *angle = true;
   size_t k = 0;
   PToken *e = n->next;
   for (; e && !fe_eq(e->t, ">"); e = e->next)
-    k += strlen(fe_spelling(e->t));
-  if (!e || !k)
-    return NULL;
-  char *out = fe_alloc(k + 1), *w = out;
+    k = string_sum(k, strlen(fe_spelling(e->t)));
+  if (!e || !k) return false;
+  char *w = ss_resize(name, k);
   for (n = n->next; n != e; n = n->next) {
-    size_t m = strlen(fe_spelling(n->t));
-    memcpy(w, fe_spelling(n->t), m);
-    w += m;
+    const char *part = fe_spelling(n->t);
+    size_t m = strlen(part);
+    memcpy(w, part, m); w += m;
   }
-  *w = 0;
   *cursor = e->next;
-  return out;
+  return true;
 }
 static bool special(const char *s) {
   const char *const names[] = {"__LINE__",          "__FILE__",
@@ -2340,31 +2336,39 @@ static unsigned probe_header(PP *p, Tok op, Seq args, unsigned depth) {
   bool angle = false;
   bool isembed = fe_eq(op, "__has_embed");
   PToken *v = args.first;
-  const char *name = NULL;
+  SmallString spelling = {0};
+  bool valid;
   /* Direct header names are opaque phase-3 tokens. Computed #embed
    * operands have already been expanded while their boundaries were found.
    * For __has_include only the computed form needs an expansion here. */
   if (isembed || (v && (v->t.kind == T_HEADER || v->t.kind == T_STRING)))
-    name = header_name(&v, &angle);
+    valid = header_name(&v, &angle, &spelling);
   else {
     v = expand(p, args, depth + 1).first;
-    name = header_name(&v, &angle);
+    valid = header_name(&v, &angle, &spelling);
   }
-  if (!name || (!isembed && v))
+  if (!valid || (!isembed && v))
     fe_error(op.loc, "%s requires a header name", op.text);
+  const char *name = ss_data(&spelling);
+  unsigned result;
   if (!isembed) {
     int found = -1;
-    return resolve(p, p->include_path, name, angle,
+    result = resolve(p, p->include_path, name, angle,
                    fe_eq(op, "__has_include_next"), p->include_dir,
                    &found, NULL);
+  } else {
+    EmbedArgs r = embed_args(p, v, true);
+    if (!r.supported) result = 0;
+    else if (r.bytes)
+      result = !angle && !strcmp(name, ".") ? (r.byte_count ? 1 : 2) : 0;
+    else {
+      struct stat st;
+      result = resource(p, p->include_path, name, angle, NULL, &st) ?
+          (r.limit && (uintmax_t)st.st_size > r.offset ? 1 : 2) : 0;
+    }
   }
-  EmbedArgs r = embed_args(p, v, true);
-  if (!r.supported)
-    return 0;
-  if (r.bytes)
-    return !angle && !strcmp(name, ".") ? (r.byte_count ? 1 : 2) : 0;
-  struct stat st;
-  return resource(p, p->include_path, name, angle, NULL, &st) ? (r.limit && (uintmax_t)st.st_size > r.offset ? 1 : 2) : 0;
+  ss_clear(&spelling);
+  return result;
 }
 static bool cond(PP *p, Tok *ts, size_t n, SrcLoc loc, const char *path,
                  int idir) {
@@ -2737,20 +2741,22 @@ static void process(PP *p, const char *path, const char *input, int idir,
         p->testing = TEST_EMBED;
       }
       PToken *cursor = raw.first;
-      const char *name = header_name(&cursor, &angle);
-      if (!name) {
+      SmallString spelling = {0};
+      bool valid = header_name(&cursor, &angle, &spelling);
+      if (!valid) {
         for (PToken *e = raw.first; e; e = e->next) e->source_token = true;
         Seq expanded = expand(p, raw, 0);
         cursor = expanded.first;
-        name = header_name(&cursor, &angle);
+        valid = header_name(&cursor, &angle, &spelling);
       } else if (isembed && cursor) {
         Seq tail = {cursor, raw.last};
         cursor = expand(p, tail, 0).first;
       }
       p->testing = TEST_NONE;
-      if (!name || (!isembed && cursor))
+      if (!valid || (!isembed && cursor))
         fe_error(op.loc, "expected header name after macro expansion in #%s",
                  op.text);
+      const char *name = ss_data(&spelling);
       bool next = fe_eq(op, "include_next");
       if (next && primary)
         fe_warn(op.loc, "#include_next in primary source file");
@@ -2774,6 +2780,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
         } else {
           if (!file)
             fe_error(op.loc, "cannot open embed resource %s", name);
+          if (file == name) file = ss_take(&spelling);
           if (!contains(&p->opt->dependencies, file))
             fe_strpush(&p->opt->dependencies, file);
         }
@@ -2781,12 +2788,14 @@ static void process(PP *p, const char *path, const char *input, int idir,
       } else {
         if (!file)
           fe_error(op.loc, "cannot find %s", name);
+        if (file == name) file = ss_take(&spelling);
         const char *fk = file_key(file);
         if (!contains(&p->once, fk))
           process(p, file, NULL, found, out, false, p->system_header);
         if (fe_eq(op, "import") && !contains(&p->once, fk))
           fe_strpush(&p->once, fk);
       }
+      ss_clear(&spelling);
     } else if (fe_eq(op, "pragma")) {
       Tok printed = handle_pragma(p,op,d,n,0);
       if(printed.kind==T_PRAGMA||printed.kind==T_X64_TARGET_PRAGMA)fe_push(out,printed);
