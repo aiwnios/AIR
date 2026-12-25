@@ -1753,6 +1753,42 @@ static void test_t2_vectorize_policy(void) {
     assert(a0[i] == kval && a1[i] == kval && a2[i] == kval && a3[i] == kval);
   air_tier_entry_free(te);
   assert(st.alloc_count == st.free_count);
+
+  /* Tier-2+ only mode (vectorize_loops == 2): skips VPlan at Tier 1 so Tier 1
+   * stays lean and collects live-PGO counters, then runs full VPlan at Tier 2
+   * while preserving pgo_source == AIR_TIER_PGO_LIVE across vectorization. */
+  build_four_fill_loops(&f, v, b, slots, pf64);
+  memset(&st, 0, sizeof st);
+  st.target = tgt; st.live_exec = 1;
+  AirTierConfig t2_only_cfg;
+  air_tier_config_init(&t2_only_cfg);
+  air_tier_config_set_t0_threshold(&t2_only_cfg, 1000000);
+  air_tier_config_set_t1_threshold(&t2_only_cfg, 1000000);
+  air_tier_config_set_name(&t2_only_cfg, "four_fill_loops_t2vec");
+  air_tier_config_set_vectorize_loops(&t2_only_cfg, 2);
+  te = air_tier_compile_ex(tgt, &f, NULL, 0, &t2_only_cfg, sizeof t2_only_cfg,
+                           &opt_out_host, sizeof opt_out_host, NULL);
+  assert(te != NULL);
+  assert(air_tier_promote(te, 1));
+  assert(st.promote_stats[0].vectorized_loops == 0);
+  TEST_CAST_FN(fn, air_tier_entry_target(te));
+  memset(a0, 0, sizeof a0); memset(a1, 0, sizeof a1);
+  memset(a2, 0, sizeof a2); memset(a3, 0, sizeof a3);
+  fn(a0, a1, a2, a3, 64, 0x55aa1122u);
+  assert(air_tier_promote(te, 2));
+  assert(st.promote_stats[1].pgo_source == AIR_TIER_PGO_LIVE);
+  if (tgt == AIR_TARGET_X64_SYSV || tgt == AIR_TARGET_X64_WIN64 ||
+      tgt == AIR_TARGET_AARCH64) {
+    assert(st.promote_stats[1].vectorized_loops == 4);
+  }
+  TEST_CAST_FN(fn, air_tier_entry_target(te));
+  memset(a0, 0, sizeof a0); memset(a1, 0, sizeof a1);
+  memset(a2, 0, sizeof a2); memset(a3, 0, sizeof a3);
+  fn(a0, a1, a2, a3, n, kval);
+  for (unsigned i = 0; i < 256; ++i)
+    assert(a0[i] == kval && a1[i] == kval && a2[i] == kval && a3[i] == kval);
+  air_tier_entry_free(te);
+  assert(st.alloc_count == st.free_count);
 }
 
 int main(void) {

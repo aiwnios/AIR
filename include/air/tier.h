@@ -240,7 +240,10 @@ typedef struct {
   /* Fixed-offset ABI descriptor; later fields are appended after it. */
   AirTierAbi abi;
   /* Counted-loop vectorization on the Tier-1/Tier-2 optimized IR.
-   * 0 = default (enabled), > 0 = enabled, < 0 = disabled.
+   * 0 = default (enabled at T1+T2), 1 = enabled at T1+T2,
+   * 2 = Tier-2+ only (keeps Tier-1 fast and preserves live-PGO counters
+   *     into Tier-2, where VPlan remaps live counts onto vectorized loops),
+   * < 0 = disabled.
    * The defaults are per tier: Tier 1 caps at 2 chunks, 192 values, 1 loop and
    * 512 total values; Tier 2 is the aggressive tier with 4 chunks, 1024
    * values, 4 loops and 4096 total. */

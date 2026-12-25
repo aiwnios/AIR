@@ -1885,12 +1885,14 @@ static void *tier_promote_t1_reason(AirTierEntry *te, AirTierPromoteReason reaso
   unsigned orig_nb = ok ? f.nb : 0;
 
   /* Counted-loop VPlan vectorization runs before PGO instrumentation and
-   * scalar unroll using Tier 1's capped policy (1 loop, 2 chunks, 192 values).
+   * scalar unroll using Tier 1's capped policy (1 loop, 2 chunks, 192 values)
+   * unless vectorize_loops == 2 (Tier-2+ only, which keeps Tier 1 lean and
+   * preserves live-PGO counters into Tier 2 where VPlan remaps them).
    * Promote disjoint local frame slots first so HolyC/C loop IVs and array
-   * pointers are visible to VPlan and unroll. When a loop vectorizes, skip
-   * Tier-1 PGO counters so the vectorized body stays free of counter stores. */
+   * pointers are visible to VPlan and unroll. When a loop vectorizes at T1,
+   * skip Tier-1 PGO counters so the vectorized body stays free of counter stores. */
   if (ok) (void)air_promote_scalar_frame_slots(&f);
-  if (ok && te->vectorize_loops >= 0) {
+  if (ok && (te->vectorize_loops == 0 || te->vectorize_loops == 1)) {
     f.loop_vectorize = 1;
     f.loop_vectorize_unroll = te->vectorize_unroll ? te->vectorize_unroll : 2;
     f.loop_vectorize_max_values = te->vectorize_max_values ? te->vectorize_max_values : 192;
