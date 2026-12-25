@@ -1163,6 +1163,14 @@ int main(int argc,char **argv) {
   bool native_byte_loops=opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir&&
                          o.target==FE_TARGET_X86_64;
   module.native_byte_loops=native_byte_loops;
+  {
+    static int no_direct_scalar = -1;
+    if(no_direct_scalar < 0){
+      const char *e=getenv("AIR_NO_DIRECT_SCALAR");
+      no_direct_scalar=(e&&*e&&strcmp(e,"0")!=0)?1:0;
+    }
+    module.direct_scalar_params=(opt_tier>=1&&!debug&&!emit_llvm_ir&&!no_direct_scalar);
+  }
   fe_lower_cir(&module,program);
   /* Reuse upstream branch/empty-forwarder discovery, but admit only
      explicit source UB terminators in the source-owned proof path. */

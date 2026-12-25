@@ -837,8 +837,8 @@ static CV cexpr(CL *c,const Expr *e){
   case X_VAR:case X_DEREF:case X_FIELD:case X_INDEX:case X_INIT_LIST:{
     if(e->kind==X_VAR&&e->var==c->unroll_index)return cint(c,t,(uint64_t)c->unroll_value,l);
     CHome *h=e->kind==X_VAR&&e->var->local?cfind_home(c,e->var):NULL;
-    if(h&&h->value_only&&c->inline_active){
-      if(!h->value)fe_error(l,"internal: use before inline value initialization");
+    if(h&&h->value_only){
+      if(!h->value)fe_error(l,"internal: use before direct scalar value initialization");
       return h->value;
     }
     if(e->kind==X_VAR && e->var->kind==V_GLOBAL_RSP){

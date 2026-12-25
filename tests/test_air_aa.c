@@ -719,6 +719,112 @@ static void test_readonly_callee_rle(void) {
   }
 }
 
+/* d.txt P1/P2: same-value RSE, backwards local full-overwrite DSE, and sparse
+ * cross-block constant private-frame RLE (positive + negative controls). */
+static void test_rse_dse_and_cross_block_const_rle(void) {
+  /* 1. Same-value RSE: duplicate store of identical value (even across a read)
+   *    is suppressed; storing different bits is preserved. */
+  {
+    AirValue v[] = {
+      {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},  /* 0 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0x1234},               /* 1 */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 1, .aux = 8},  /* 2: store 0x1234 */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8},           /* 3: read */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0x1234},               /* 4: same imm */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 4, .aux = 8},  /* 5: redundant -> NOP */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0x5678},               /* 6: diff imm */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 6, .aux = 8},  /* 7: different */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8},           /* 8 */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 3, .b = 8},              /* 9 */
+    };
+    AirBlock bb = {.start = 0, .end = 10, .exit = AIR_RET, .result = 9};
+    AirFunction f = {.v = v, .nv = 10, .vcap = 10, .block = &bb, .nb = 1, .bcap = 1,
+                     .frame_size = 16};
+    AirAaFacts facts = {0};
+    assert(air_aa_facts_build(&f, &facts));
+    unsigned fwd = 0;
+    assert(air_aa_eliminate_redundant_loads(&f, &facts, &fwd));
+    assert(f.v[5].op == AIR_NOP);
+    assert(f.v[3].op == AIR_NOP && f.v[8].op == AIR_NOP);
+    air_aa_facts_dispose(&facts);
+  }
+
+  /* 2. Backwards local full-overwrite DSE: overwritten store dropped, while
+   *    partial overwrite and store observed by intervening read survive. */
+  {
+    AirValue v[] = {
+      {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-16}, /* 0: slot A [-16,-8) */
+      {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},  /* 1: slot B [-8,0) */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 11},                   /* 2 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 22},                   /* 3 */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 2, .aux = 8},  /* 4: DEAD full overwrite */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 0, .b = 3, .aux = 8},  /* 5: overwrites 4 */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 1, .b = 2, .aux = 8},  /* 6: partial overwrite only */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 1, .b = 3, .aux = 4},  /* 7: only low 4 bytes! */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0x1000},               /* 8 */
+      {.op = AIR_CALL, .type = AIR_U64, .a = 8, .aux = 0},           /* 9: call barrier */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8},           /* 10: reads A */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 1, .aux = 8},           /* 11: reads B */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 10, .b = 11},            /* 12 */
+    };
+    AirCall call = {.nargs = 0};
+    AirBlock bb = {.start = 0, .end = 13, .exit = AIR_RET, .result = 12};
+    AirFunction f = {.v = v, .nv = 13, .vcap = 13, .block = &bb, .nb = 1, .bcap = 1,
+                     .calls = &call, .ncalls = 1, .callcap = 1, .frame_size = 16};
+    AirAaFacts facts = {0};
+    assert(air_aa_facts_build(&f, &facts));
+    unsigned fwd = 0;
+    assert(air_aa_eliminate_redundant_loads(&f, &facts, &fwd));
+    assert(f.v[4].op == AIR_NOP);   /* full overwrite eliminated */
+    assert(f.v[5].op == AIR_STORE); /* live across call */
+    assert(f.v[6].op == AIR_STORE); /* partial overwrite MUST survive */
+    assert(f.v[7].op == AIR_STORE);
+    air_aa_facts_dispose(&facts);
+  }
+
+  /* 3. Sparse cross-block constant private-frame RLE:
+   *    diamond where both arms store 42 -> join load folds to AIR_IMM(42);
+   *    negative control where arms store 42 vs 99 -> join load stays AIR_LOAD. */
+  for (int same = 0; same < 2; same++) {
+    AirValue v[] = {
+      /* bb0: jnz arg0 -> bb2 else bb1 */
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},                    /* 0 */
+      /* bb1: store 42 -> jmp bb3 */
+      {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},  /* 1 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 42},                   /* 2 */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 1, .b = 2, .aux = 8},  /* 3 */
+      /* bb2: store (same ? 42 : 99) -> next bb3 */
+      {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},  /* 4 */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = same ? 42u : 99u},     /* 5 */
+      {.op = AIR_STORE, .type = AIR_U64, .a = 4, .b = 5, .aux = 8},  /* 6 */
+      /* bb3: load [-8] -> ret */
+      {.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)-8},  /* 7 */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 7, .aux = 8},           /* 8 */
+    };
+    AirBlock bbs[] = {
+      {.start = 0, .end = 1, .exit = AIR_JNZ, .result = 0, .target = 2},
+      {.start = 1, .end = 4, .exit = AIR_JMP, .target = 3},
+      {.start = 4, .end = 7, .exit = AIR_NEXT},
+      {.start = 7, .end = 9, .exit = AIR_RET, .result = 8},
+    };
+    AirFunction f = {.v = v, .nv = 9, .vcap = 9, .block = bbs, .nb = 4, .bcap = 4,
+                     .frame_size = 16, .argc = 1};
+    AirAaFacts facts = {0};
+    assert(air_aa_facts_build(&f, &facts));
+    unsigned fwd = 0;
+    assert(air_aa_eliminate_redundant_loads(&f, &facts, &fwd));
+    if (same) {
+      assert(f.v[8].op == AIR_IMM && f.v[8].imm == 42u);
+      /* Once the join load folded to AIR_IMM(42), private-frame DSE also
+       * removes the now-unobserved stores in bb1 and bb2. */
+      assert(f.v[3].op == AIR_NOP && f.v[6].op == AIR_NOP);
+    } else {
+      assert(f.v[8].op == AIR_LOAD);
+    }
+    air_aa_facts_dispose(&facts);
+  }
+}
+
 int main(void) {
   test_c_scalar_classes();
   test_v128_explicit_ranges();
@@ -726,6 +832,7 @@ int main(void) {
   test_wide_op_aa_and_dse();
   test_memcpy_equation_transport();
   test_readonly_callee_rle();
+  test_rse_dse_and_cross_block_const_rle();
   test_overlap();
   test_equal();
   test_contains();

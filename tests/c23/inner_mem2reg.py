@@ -92,11 +92,12 @@ with tempfile.TemporaryDirectory() as t:
         scoped=dict((s,int(n)) for s,n in re.findall(r'AIR scoped C mem2reg (\w+): locals=(\d+)',asm))
         assert scoped['outer'] >= 4,(opt,scoped)
         # The inliner still has dynamic initialization, but its storage is
-        # now in the entry block. Check that the positive shape is not gone.
+        # now in the entry block. Read-only scalar params (n) bind directly as
+        # CIR_PARAM without a CIR_LOCAL home, leaving 4 mutable locals in entry.
         run(cc,opt,on,'--emit-cir','case.c','-o','case.cir')
         outer=Path('case.cir').read_text().split('function @outer(',1)[1].split('\n}',1)[0]
         entry, body=outer.split('\nbb2:',1)
-        assert len(re.findall(r'= local ptr64 bytes=4',entry)) >= 5,(opt,outer)
+        assert len(re.findall(r'= local ptr64 bytes=4',entry)) >= 4,(opt,outer)
         assert not re.search(r'= local ptr64',body),(opt,outer)
         assert body.count('store u32') >= 2,(opt,outer)
         print(opt,tally,expected.strip())

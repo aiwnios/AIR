@@ -1107,7 +1107,174 @@ static void cstartup_entry(CirModule *m,const Var *v,unsigned encoded,bool fini,
   cir_add_data(m,(CirData){.name=name,.size=8,.align=8,.relocs=reloc,.nrelocs=1,
                            .section=section,.internal=true});
 }
+/* d.txt P0/P1: declaration-level object/mutability classification and optional
+ * origin census (AIR_MEM_ORIGIN_CENSUS=1; opt-out AIR_NO_DIRECT_SCALAR=1).
+ * Walks the function body once to identify exact-width scalar parameters whose
+ * address is never taken and which are never mutated after entry, allowing
+ * direct CIR_PARAM SSA binding via cbind_value() with zero CIR_LOCAL/LOAD/STORE. */
+typedef struct {
+  uint64_t params_total, params_direct;
+  uint64_t params_rej_mut_addr, params_rej_type, params_rej_qual, params_rej_barrier;
+  uint64_t locals_total, locals_readonly_scalar;
+} CMemOriginCensus;
+
+static bool cdirect_scalar_type(Type *t){
+  if(!t)return false;
+  if(t->kind==TY_PTR)return true;
+  if(t->kind==TY_FLOAT)return t->bits==32||t->bits==64;
+  return fe_is_integer(t)&&(t->bits==1||t->bits==8||t->bits==16||t->bits==32||t->bits==64);
+}
+
+static void cscan_mark_lvalue(const Expr *e){
+  while(e){
+    if(e->kind==X_VAR){
+      if(e->var)e->var->cir_mutated_or_addr=true;
+      return;
+    }
+    if(e->kind==X_FIELD||e->kind==X_CAST){e=e->a;continue;}
+    return;
+  }
+}
+
+static void cscan_stmt_mut(const Stmt *s,bool *has_barrier);
+static void cscan_expr_mut(const Expr *e,bool *has_barrier){
+  for(;e;e=e->next){
+    switch((ExprKind)e->kind){
+    case X_ADDR:
+      cscan_mark_lvalue(e->a);
+      cscan_expr_mut(e->a,has_barrier);
+      break;
+    case X_ASSIGN:
+    case X_PREINC:case X_PREDEC:case X_POSTINC:case X_POSTDEC:
+      cscan_mark_lvalue(e->a);
+      cscan_expr_mut(e->a,has_barrier);
+      cscan_expr_mut(e->b,has_barrier);
+      cscan_expr_mut(fe_expr_c(e),has_barrier);
+      break;
+    case X_VA_START:case X_VA_COPY:case X_VA_END:case X_VA_ARG:
+    case X_CLEAR_PADDING:case X_ATOMIC:
+      cscan_mark_lvalue(e->a);
+      cscan_mark_lvalue(e->b);
+      cscan_expr_mut(e->a,has_barrier);
+      cscan_expr_mut(e->b,has_barrier);
+      cscan_expr_mut(fe_expr_c(e),has_barrier);
+      break;
+    case X_GNU_SETJMP:case X_GNU_LONGJMP:case X_LABEL_ADDR:
+      *has_barrier=true;
+      cscan_expr_mut(e->a,has_barrier);
+      cscan_expr_mut(e->b,has_barrier);
+      break;
+    case X_CALL:
+      if(e->a&&e->a->kind==X_VAR&&e->a->var){
+        const Var *cv=e->a->var;
+        if((cv->attrs&&cv->attrs->returns_twice)||
+           (cv->name&&(!strcmp(cv->name,"setjmp")||!strcmp(cv->name,"_setjmp")||
+                       !strcmp(cv->name,"sigsetjmp")||!strcmp(cv->name,"__sigsetjmp"))))
+          *has_barrier=true;
+      }
+      cscan_expr_mut(e->a,has_barrier);
+      cscan_expr_mut(e->b,has_barrier);
+      break;
+    case X_STMT_EXPR:
+      cscan_stmt_mut(fe_expr_statements(e),has_barrier);
+      break;
+    default:
+      cscan_expr_mut(e->a,has_barrier);
+      cscan_expr_mut(e->b,has_barrier);
+      cscan_expr_mut(fe_expr_c(e),has_barrier);
+      break;
+    }
+  }
+}
+
+static void cscan_stmt_mut(const Stmt *s,bool *has_barrier){
+  for(;s;s=s->next){
+    if(s->kind==S_ASM){*has_barrier=true;continue;}
+    if(s->kind==S_DECL&&s->var&&s->var->initializer)
+      cscan_expr_mut(s->var->initializer,has_barrier);
+    if(s->expr)cscan_expr_mut(s->expr,has_barrier);
+    if(s->step)cscan_expr_mut(s->step,has_barrier);
+    if(s->initial)cscan_stmt_mut(s->initial,has_barrier);
+    if(s->body)cscan_stmt_mut(s->body,has_barrier);
+    if(s->other)cscan_stmt_mut(s->other,has_barrier);
+  }
+}
+
+static void cscan_type_mut(const Type *t,bool *has_barrier){
+  for(;t;t=t->base){
+    if(t->vla_count)cscan_expr_mut(t->vla_count,has_barrier);
+    if(t->typeof_operand)cscan_expr_mut(t->typeof_operand,has_barrier);
+  }
+}
+
+static bool cbyte_loop_wrapper_candidate(const CirModule *m,const Var *fn,const Type *ft){
+  if(!m->native_byte_loops||ft->old_style||ft->vararg||ft->base->kind!=TY_VOID||fn->lexical_owner)
+    return false;
+  unsigned np=0;
+  for(const Var *p=ft->params;p;p=p->next){
+    if(p->type->kind!=TY_PTR)return false;
+    if(++np>2)return false;
+  }
+  if(!np)return false;
+  const Stmt *outer=fn->body&&fn->body->kind==S_BLOCK?fn->body->body:NULL;
+  return outer&&outer->kind==S_FOR&&
+         (!outer->next||(outer->next->kind==S_RETURN&&!outer->next->expr&&!outer->next->next));
+}
+
+static void cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type *ft,
+                                     bool enable_direct,CMemOriginCensus *census){
+  for(Var *p=ft->params;p;p=p->next){p->cir_mutated_or_addr=false;p->cir_direct_scalar=false;}
+  for(Var *l=fn->locals;l;l=l->next){l->cir_mutated_or_addr=false;l->cir_direct_scalar=false;}
+  bool fn_barrier=ft->vararg||fn->has_nested||m->llvm_source_name!=NULL||
+                  cbyte_loop_wrapper_candidate(m,fn,ft);
+  if(!fn_barrier||census){
+    for(const Var *p=ft->params;p;p=p->next){
+      cscan_type_mut(p->declared_param_type?p->declared_param_type:p->type,&fn_barrier);
+    }
+    for(const Var *l=fn->locals;l;l=l->next)cscan_type_mut(l->type,&fn_barrier);
+    cscan_stmt_mut(fn->body,&fn_barrier);
+  }
+  for(Var *p=ft->params;p;p=p->next){
+    if(census)census->params_total++;
+    if(fn_barrier){if(census)census->params_rej_barrier++;continue;}
+    if(p->type->transparent_union||!cdirect_scalar_type(p->type)){
+      if(census)census->params_rej_type++;
+      continue;
+    }
+    if(p->type->is_volatile||p->type->is_atomic||p->capture_slot||
+       p->register_name||p->cleanup_fn||(p->attrs&&p->attrs->cleanup.kind!=T_EOF)){
+      if(census)census->params_rej_qual++;
+      continue;
+    }
+    if(p->cir_mutated_or_addr){
+      if(census)census->params_rej_mut_addr++;
+      continue;
+    }
+    if(enable_direct){
+      p->cir_direct_scalar=true;
+      if(census)census->params_direct++;
+    }
+  }
+  if(census){
+    for(Var *l=fn->locals;l;l=l->next){
+      if(l->kind!=V_OBJECT||!l->local)continue;
+      census->locals_total++;
+      if(!fn_barrier&&!l->cir_mutated_or_addr&&cdirect_scalar_type(l->type)&&
+         !l->type->is_volatile&&!l->type->is_atomic&&!l->capture_slot&&!l->cleanup_fn)
+        census->locals_readonly_scalar++;
+    }
+  }
+}
+
 void fe_lower_cir(CirModule *m,Var *globals){
+  static int mem_origin_census_opt = -1;
+  if(mem_origin_census_opt < 0){
+    const char *e=getenv("AIR_MEM_ORIGIN_CENSUS");
+    mem_origin_census_opt = (e && *e && strcmp(e,"0")!=0) ? 1 : 0;
+  }
+  bool direct_scalar_opt = m->direct_scalar_params;
+  CMemOriginCensus census = {0};
+  CMemOriginCensus *census_ptr = mem_origin_census_opt ? &census : NULL;
   CirLiteralIndex literal_index={0};
   m->literal_index=&literal_index;
   if(m->constant_byte_order!=CIR_BYTES_UNKNOWN)
@@ -1184,6 +1351,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
     c.f->weak=v->attrs&&v->attrs->weak;
     c.f->alignment=v->link_alignment>ft->align?v->link_alignment:ft->align;
     c.block=cblock(&c);
+    cclassify_direct_scalars(m,v,ft,direct_scalar_opt!=0,census_ptr);
     j=0;
     if(v->lexical_owner){
       c.parent_frame=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=v->loc});
@@ -1197,6 +1365,10 @@ void fe_lower_cir(CirModule *m,Var *globals){
       } else if(m->conserve_stack&&crecord(p->type)) {
         CV a=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=p->loc});
         cbind_at(&c,p,a); /* by-value input already has its own ABI storage */
+      } else if(p->cir_direct_scalar) {
+        CV a=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=p->loc});
+        if(ft->old_style)a=ccast(&c,fe_default_arg_type(p->type),a,p->type,p->loc);
+        cbind_value(&c,p,a); /* d.txt P1: direct SSA param, zero CIR_LOCAL/LOAD/STORE */
       } else {
         cbind(&c,p);CV a=ci(&c,(CirInst){.op=CIR_PARAM,.type=params[j],.imm=j,.loc=p->loc});
         if(ft->old_style)a=ccast(&c,fe_default_arg_type(p->type),a,p->type,p->loc);
@@ -1220,6 +1392,17 @@ void fe_lower_cir(CirModule *m,Var *globals){
     chome_dispose(&c);
   }
   free(callbacks);
+  if(census_ptr)
+    fprintf(stderr,
+            "AIR_MEM_ORIGIN_CENSUS params=%llu direct=%llu rej_mut_addr=%llu rej_type=%llu rej_qual=%llu rej_barrier=%llu locals=%llu locals_ro_scalar=%llu\n",
+            (unsigned long long)census.params_total,
+            (unsigned long long)census.params_direct,
+            (unsigned long long)census.params_rej_mut_addr,
+            (unsigned long long)census.params_rej_type,
+            (unsigned long long)census.params_rej_qual,
+            (unsigned long long)census.params_rej_barrier,
+            (unsigned long long)census.locals_total,
+            (unsigned long long)census.locals_readonly_scalar);
   cprivate_bool_branches(m);
   cprune_unused_private_definitions(m);
   cprune_unused_private_data(m,globals);
