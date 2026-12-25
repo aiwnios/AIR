@@ -11,6 +11,7 @@
 #include "scalar_profile.h"
 #endif
 #include "air/block_ssa.h"
+#include "air/block_aa.h"
 #include "air/block_licm.h"
 #include "air/block_tco.h"
 #include "air/block_cfg.h"
@@ -2239,6 +2240,25 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
     ok = 0;
   AirFunction *opt_f = used_legalized ? &legalized : &t0_f;
   if (ok) ok = air_optimize_target(opt_f, &alloc, 1);
+  /* #2/#3 at T0+: run bounded private-slot bitset DSE/RSE + cross-block slot
+   * RLE on non-escaping frames right at Tier 0 (zero heap allocs for #2/#3,
+   * while #5 sparse MemorySSA stays gated to T2+/AOT via use_cfg_analysis). */
+  if (ok && (opt_f->x64_opt_flags & AIR_X64_OPT_STRICT_ALIAS) &&
+      opt_f->nb <= 64 && !opt_f->has_setjmp) {
+    AirAaFacts t0_aa = {0};
+    if (air_aa_facts_build(opt_f, &t0_aa)) {
+      unsigned t0_fwd = 0;
+      if (t0_aa.frame_no_escape &&
+          air_aa_eliminate_redundant_loads(opt_f, &t0_aa, &t0_fwd) && t0_fwd) {
+        if (alloc.last) {
+          memset(alloc.last, 0, opt_f->nv * sizeof *alloc.last);
+          for (unsigned k = 0; k < opt_f->nb; k++)
+            air_liveness_block(opt_f, &alloc, &opt_f->block[k]);
+        }
+      }
+      air_aa_facts_dispose(&t0_aa);
+    }
+  }
   /* Tier-0 stays the baseline: no SSA/mem2reg here. Scoped mem2reg runs only
    * on the T1/T2 promotion paths (tier_promote_t1_impl/tier_promote_t2_impl)
    * after inlining, where it is bounded and profitable. */
