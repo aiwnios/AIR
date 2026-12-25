@@ -17,12 +17,13 @@
 static void print_stats(const AplCtx *ctx) {
   fprintf(stderr,
           "[airpl] jit_compiles=%llu cache_hits=%llu jit_runs=%llu "
-          "simd_runs=%llu rank_runs=%llu ref_fallbacks=%llu fused_ops=%llu compile_ms=%.2f\n",
+          "simd_runs=%llu rank_runs=%llu idiom_runs=%llu ref_fallbacks=%llu fused_ops=%llu compile_ms=%.2f\n",
           (unsigned long long)ctx->stats.jit_compiles,
           (unsigned long long)ctx->stats.jit_cache_hits,
           (unsigned long long)ctx->stats.jit_runs,
           (unsigned long long)ctx->stats.simd_runs,
           (unsigned long long)ctx->stats.rank_runs,
+          (unsigned long long)ctx->stats.idiom_runs,
           (unsigned long long)ctx->stats.ref_fallbacks,
           (unsigned long long)ctx->stats.fused_ops,
           ctx->stats.compile_ms);
@@ -35,10 +36,19 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
     apl_print_refcard(stdout);
   } else if (!strncmp(line, "]fast", 5)) {
     ctx->fast_math = true;
-    puts("mode: fast (associative FP reductions, V128 reductions, wrapping I64)");
+    ctx->strict_fp_fold = false;
+    puts("mode: fast (V128 SIMD reductions, wrapping I64, unchecked FP)");
+  } else if (!strncmp(line, "]strict-fp", 10)) {
+    ctx->strict_fp_fold = true;
+    ctx->fast_math = false;
+    puts("mode: strict-fp (scalar right-fold FP reductions, checked I64)");
   } else if (!strncmp(line, "]strict", 7)) {
     ctx->fast_math = false;
-    puts("mode: strict (Dyalog right-fold, checked I64, finite F64)");
+    ctx->strict_fp_fold = false;
+    puts("mode: default (Dyalog-fast V128 SIMD, checked I64, finite F64)");
+  } else if (!strncmp(line, "]idioms", 7)) {
+    ctx->use_idioms = !ctx->use_idioms;
+    printf("idioms: %s\n", ctx->use_idioms ? "on" : "off");
   } else if (!strncmp(line, "]jit", 4)) {
     ctx->use_jit = true;
     puts("jit: on");
@@ -54,7 +64,7 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
   } else if (!strncmp(line, "]stats", 6)) {
     print_stats(ctx);
   } else {
-    puts("commands: ]help ]fast ]strict ]jit ]ref ]io 0 ]io 1 ]autoconv ]stats");
+    puts("commands: ]help ]fast ]strict ]strict-fp ]idioms ]jit ]ref ]io 0 ]io 1 ]autoconv ]stats");
   }
   return true;
 }
@@ -83,7 +93,9 @@ int main(int argc, char **argv) {
   const char *script = NULL;
 
   for (int i = 1; i < argc; ++i) {
-    if (!strcmp(argv[i], "--fast")) ctx.fast_math = true;
+    if (!strcmp(argv[i], "--fast")) { ctx.fast_math = true; ctx.strict_fp_fold = false; }
+    else if (!strcmp(argv[i], "--strict-fp")) { ctx.strict_fp_fold = true; ctx.fast_math = false; }
+    else if (!strcmp(argv[i], "--no-idioms")) ctx.use_idioms = false;
     else if (!strcmp(argv[i], "--ref")) ctx.use_jit = false;
     else if (!strcmp(argv[i], "--force-jit")) ctx.force_jit = true;
     else if (!strcmp(argv[i], "--io=1")) ctx.io = 1;
@@ -91,7 +103,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--stats")) show_stats = true;
     else if (!strcmp(argv[i], "-e") && i + 1 < argc) expr = argv[++i];
     else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-      puts("usage: airpl [--fast] [--ref] [--io=0|1] [--stats] [-e expr | file]");
+      puts("usage: airpl [--fast|--strict-fp] [--no-idioms] [--ref] [--io=0|1] [--stats] [-e expr | file]");
       apl_ctx_dispose(&ctx);
       return 0;
     } else {

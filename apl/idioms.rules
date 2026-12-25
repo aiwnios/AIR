@@ -1,0 +1,160 @@
+# Declarative APLcart / Dyalog Idiom Recognition Rules for AIRPL.
+#
+# Compiled by tools/gen_apl_idioms.py into apl/idioms_gen.h (a flat, zero-alloc
+# switch matcher over AplAst with zero linked lists or runtime rule parsing).
+#
+# Pattern grammar:
+#   index(arr, idx)              APL_N_INDEX
+#   monad(fn, y)                 APL_N_MONAD
+#   dyad(x, fn, y)               APL_N_DYAD
+#   reduce(PRIM)                 APL_N_DERIVED1(APL_OP_REDUCE, PRIM)
+#   scan(PRIM)                   APL_N_DERIVED1(APL_OP_SCAN, PRIM)
+#   outer(PRIM)                  APL_N_DERIVED2(APL_OP_OUTER, PRIM)
+#   PRIM                         APL_N_PRIM(APL_P_<PRIM>)
+#   lit(<num>)                   scalar numeric literal matching exact double
+#   $name                        AST expression capture (repeated $name asserts
+#                                structural AST equality via apl_ast_same_expr)
+
+# Direct ascending/descending sort: Y[⍋Y] and Y[⍒Y] -> in-place AIR_DEFINE_SORT
+# without materializing the permutation array or doing a random gather pass.
+idiom sort_asc
+  match index($x, monad(GRADE_UP, $x))
+  action apl_idiom_sort(ctx, ast, $x, false, out, handled)
+end
+
+idiom sort_desc
+  match index($x, monad(GRADE_DOWN, $x))
+  action apl_idiom_sort(ctx, ast, $x, true, out, handled)
+end
+
+# O(n) single-pass argmax / argmin (replaces O(n log n) full grade + first).
+idiom argmax_first
+  match monad(FIRST, monad(GRADE_DOWN, $x))
+  action apl_idiom_argext(ctx, ast, $x, true, out, handled)
+end
+
+idiom argmax_take
+  match monad(TAKE, monad(GRADE_DOWN, $x))
+  action apl_idiom_argext(ctx, ast, $x, true, out, handled)
+end
+
+idiom argmin_first
+  match monad(FIRST, monad(GRADE_UP, $x))
+  action apl_idiom_argext(ctx, ast, $x, false, out, handled)
+end
+
+idiom argmin_take
+  match monad(TAKE, monad(GRADE_UP, $x))
+  action apl_idiom_argext(ctx, ast, $x, false, out, handled)
+end
+
+# O(n) single-pass hash unique / nub: ((Y⍳Y)=⍳≢Y)/Y -> flat open-addressed
+# hash table + 32-bit Bloom filter preserving first-occurrence order.
+idiom unique_nub
+  match dyad(dyad(dyad($x, IOTA, $x), EQ, monad(IOTA, monad(TALLY, $x))), COMPRESS, $x)
+  action apl_idiom_unique(ctx, ast, $x, out, handled)
+end
+
+# O(n+m) Bloom-filtered membership: (X⍳Y) < ≢X (⎕IO=0), (X⍳Y) ≤ ≢X (⎕IO=1),
+# and ∨/ Y ∘.= X (eliminating the O(n*m) outer-product boolean matrix!).
+idiom member_iota_io0
+  match dyad(dyad($x, IOTA, $y), LT, monad(TALLY, $x))
+  guard ctx->io == 0
+  action apl_idiom_member(ctx, ast, $x, $y, out, handled)
+end
+
+idiom member_iota_io1
+  match dyad(dyad($x, IOTA, $y), LE, monad(TALLY, $x))
+  guard ctx->io == 1
+  action apl_idiom_member(ctx, ast, $x, $y, out, handled)
+end
+
+idiom member_outer
+  match monad(reduce(OR), dyad($y, outer(EQ), $x))
+  action apl_idiom_member(ctx, ast, $x, $y, out, handled)
+end
+
+# Leading-ones count: +/ ∧\ B -> O(k) early-exit scan on canonical bool vectors.
+idiom leading_ones
+  match monad(reduce(ADD), monad(scan(AND), $x))
+  action apl_idiom_leading_ones(ctx, ast, $x, out, handled)
+end
+
+# Short-circuiting all/any comparisons: ∧/ (X cmp Y) and ∨/ (X cmp Y) without
+# materializing an intermediate boolean array.
+idiom all_eq
+  match monad(reduce(AND), dyad($x, EQ, $y))
+  action apl_idiom_quant_cmp(ctx, ast, true, APL_P_EQ, $x, $y, out, handled)
+end
+
+idiom all_ne
+  match monad(reduce(AND), dyad($x, NE, $y))
+  action apl_idiom_quant_cmp(ctx, ast, true, APL_P_NE, $x, $y, out, handled)
+end
+
+idiom all_lt
+  match monad(reduce(AND), dyad($x, LT, $y))
+  action apl_idiom_quant_cmp(ctx, ast, true, APL_P_LT, $x, $y, out, handled)
+end
+
+idiom all_le
+  match monad(reduce(AND), dyad($x, LE, $y))
+  action apl_idiom_quant_cmp(ctx, ast, true, APL_P_LE, $x, $y, out, handled)
+end
+
+idiom all_gt
+  match monad(reduce(AND), dyad($x, GT, $y))
+  action apl_idiom_quant_cmp(ctx, ast, true, APL_P_GT, $x, $y, out, handled)
+end
+
+idiom all_ge
+  match monad(reduce(AND), dyad($x, GE, $y))
+  action apl_idiom_quant_cmp(ctx, ast, true, APL_P_GE, $x, $y, out, handled)
+end
+
+idiom any_eq
+  match monad(reduce(OR), dyad($x, EQ, $y))
+  action apl_idiom_quant_cmp(ctx, ast, false, APL_P_EQ, $x, $y, out, handled)
+end
+
+idiom any_ne
+  match monad(reduce(OR), dyad($x, NE, $y))
+  action apl_idiom_quant_cmp(ctx, ast, false, APL_P_NE, $x, $y, out, handled)
+end
+
+idiom any_lt
+  match monad(reduce(OR), dyad($x, LT, $y))
+  action apl_idiom_quant_cmp(ctx, ast, false, APL_P_LT, $x, $y, out, handled)
+end
+
+idiom any_le
+  match monad(reduce(OR), dyad($x, LE, $y))
+  action apl_idiom_quant_cmp(ctx, ast, false, APL_P_LE, $x, $y, out, handled)
+end
+
+idiom any_gt
+  match monad(reduce(OR), dyad($x, GT, $y))
+  action apl_idiom_quant_cmp(ctx, ast, false, APL_P_GT, $x, $y, out, handled)
+end
+
+idiom any_ge
+  match monad(reduce(OR), dyad($x, GE, $y))
+  action apl_idiom_quant_cmp(ctx, ast, false, APL_P_GE, $x, $y, out, handled)
+end
+
+# Fused nearest-integer rounding: ⌊ 0.5 + X and ⌊ X + 0.5 in one pass.
+idiom round_nearest_l
+  match monad(MIN, dyad(lit(0.5), ADD, $x))
+  action apl_idiom_round_nearest(ctx, ast, $x, out, handled)
+end
+
+idiom round_nearest_r
+  match monad(MIN, dyad($x, ADD, lit(0.5)))
+  action apl_idiom_round_nearest(ctx, ast, $x, out, handled)
+end
+
+# Classic APLcart divisibility count: +/ 0 = d | X -> single-pass mod count.
+idiom count_divisible
+  match monad(reduce(ADD), dyad(lit(0), EQ, dyad($d, MOD, $x)))
+  action apl_idiom_count_divisible(ctx, ast, $d, $x, out, handled)
+end

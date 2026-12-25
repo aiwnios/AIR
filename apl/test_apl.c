@@ -42,8 +42,8 @@ static void must_exec(AplCtx *ctx, const char *code) {
 /* Differential oracle: run `expr` under both reference evaluator (`use_jit=0`)
  * and forced AIR JIT (`use_jit=1, force_jit=1`), asserting bit-exact equality
  * and verifying that JIT actually compiled/executed when `expect_jit` is set. */
-static void diff_check(AplCtx *ref_ctx, AplCtx *jit_ctx, const char *expr,
-                       bool expect_jit) {
+static void diff_check_tol(AplCtx *ref_ctx, AplCtx *jit_ctx, const char *expr,
+                           bool expect_jit, double tol) {
   AplArray r_ref, r_jit;
   bool hv_ref = false, hv_jit = false;
   uint64_t runs_before = jit_ctx->stats.jit_runs;
@@ -54,10 +54,16 @@ static void diff_check(AplCtx *ref_ctx, AplCtx *jit_ctx, const char *expr,
             expr, s_ref, ref_ctx->err, s_jit, jit_ctx->err);
     exit(1);
   }
-  if (s_ref != APL_OK) return;
+  if (s_ref != APL_OK) {
+    if (expect_jit) {
+      fprintf(stderr, "EXPECTED OK+JIT on '%s', got err=%d (%s)\n", expr, s_ref, ref_ctx->err);
+      exit(1);
+    }
+    return;
+  }
   assert(hv_ref == hv_jit);
   if (hv_ref) {
-    if (!apl_arrays_equal(&r_ref, &r_jit, 0.0)) {
+    if (!apl_arrays_equal(&r_ref, &r_jit, tol)) {
       fprintf(stderr, "DIFF VALUE on '%s':\nREF:\n", expr);
       apl_print(stderr, &r_ref);
       fprintf(stderr, "JIT:\n");
@@ -71,6 +77,11 @@ static void diff_check(AplCtx *ref_ctx, AplCtx *jit_ctx, const char *expr,
     fprintf(stderr, "EXPECTED AIR JIT execution on '%s', but fell back to ref!\n", expr);
     exit(1);
   }
+}
+
+static void diff_check(AplCtx *ref_ctx, AplCtx *jit_ctx, const char *expr,
+                       bool expect_jit) {
+  diff_check_tol(ref_ctx, jit_ctx, expr, expect_jit, jit_ctx->strict_fp_fold ? 0.0 : 1e-8);
 }
 
 static void assert_scalar_i64(AplCtx *ctx, const char *expr, int64_t want) {
@@ -113,11 +124,125 @@ static void assert_err(AplCtx *ctx, const char *expr, AplStatus want_st) {
   }
 }
 
-int main(void) {
+static AplStatus parse_err_kind(const char *s) {
+  while (*s == ' ' || *s == '\t') ++s;
+  if (!strncmp(s, "DOMAIN", 6)) return APL_ERR_DOMAIN;
+  if (!strncmp(s, "LENGTH", 6)) return APL_ERR_LENGTH;
+  if (!strncmp(s, "RANK", 4))   return APL_ERR_RANK;
+  if (!strncmp(s, "INDEX", 5))  return APL_ERR_INDEX;
+  if (!strncmp(s, "VALUE", 5))  return APL_ERR_VALUE;
+  if (!strncmp(s, "SYNTAX", 6)) return APL_ERR_SYNTAX;
+  return APL_ERR_UNSUPPORTED;
+}
+
+/* 3-mode differential runner for `.apltest` conformance corpora:
+ *  1) ref:    use_jit=0, use_idioms=0
+ *  2) jit:    use_jit=1, use_idioms=1, force_jit=1 (default Dyalog-fast)
+ *  3) strict: use_jit=1, use_idioms=0, strict_fp_fold=1, force_jit=1 */
+static int run_conformance_file(const char *path) {
+  FILE *f = fopen(path, "r");
+  if (!f) { perror(path); return 1; }
+  AplCtx c_ref, c_jit, c_strict;
+  apl_ctx_init(&c_ref);    c_ref.use_jit = false; c_ref.use_idioms = false;
+  apl_ctx_init(&c_jit);    c_jit.use_jit = true;  c_jit.use_idioms = true;  c_jit.force_jit = true;
+  apl_ctx_init(&c_strict); c_strict.use_jit = true; c_strict.use_idioms = false;
+  c_strict.strict_fp_fold = true; c_strict.force_jit = true;
+
+  char line[2048];
+  int lineno = 0, passed = 0, idioms_hit = 0;
+  while (fgets(line, sizeof line, f)) {
+    lineno++;
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    char *p = line;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == 0 || *p == '#') continue;
+
+    if (!strncmp(p, "io:", 3)) {
+      int io = atoi(p + 3);
+      c_ref.io = c_jit.io = c_strict.io = io;
+      continue;
+    }
+    if (!strncmp(p, "setup:", 6)) {
+      const char *stmt = p + 6;
+      must_exec(&c_ref, stmt);
+      must_exec(&c_jit, stmt);
+      must_exec(&c_strict, stmt);
+      continue;
+    }
+    if (!strncmp(p, "expect_err:", 11)) {
+      char *sep = strstr(p + 11, "=>");
+      if (!sep) { fprintf(stderr, "%s:%d: missing '=>'\n", path, lineno); return 1; }
+      *sep = 0;
+      const char *expr = p + 11;
+      AplStatus want = parse_err_kind(sep + 2);
+      assert_err(&c_ref, expr, want);
+      assert_err(&c_jit, expr, want);
+      assert_err(&c_strict, expr, want);
+      passed++;
+      continue;
+    }
+    bool need_idiom = !strncmp(p, "expect_idiom:", 13);
+    if (need_idiom || !strncmp(p, "expect:", 7)) {
+      char *body = p + (need_idiom ? 13 : 7);
+      char *sep = strstr(body, "==");
+      if (!sep) { fprintf(stderr, "%s:%d: missing '=='\n", path, lineno); return 1; }
+      *sep = 0;
+      const char *expr = body, *want_expr = sep + 2;
+      AplArray want, r_ref, r_jit, r_str;
+      bool hw = false, h1 = false, h2 = false, h3 = false;
+      if (apl_eval_line(&c_ref, want_expr, &want, &hw) != APL_OK || !hw) {
+        fprintf(stderr, "%s:%d: failed evaluating expected '%s': %s\n", path, lineno, want_expr, c_ref.err);
+        return 1;
+      }
+      uint64_t id_before = c_jit.stats.idiom_runs;
+      AplStatus s1 = apl_eval_line(&c_ref, expr, &r_ref, &h1);
+      AplStatus s2 = apl_eval_line(&c_jit, expr, &r_jit, &h2);
+      AplStatus s3 = apl_eval_line(&c_strict, expr, &r_str, &h3);
+      if (s1 != APL_OK || s2 != APL_OK || s3 != APL_OK || !h1 || !h2 || !h3) {
+        fprintf(stderr, "%s:%d: eval failed on '%s' (ref=%d jit=%d strict=%d; err='%s'/'%s')\n",
+                path, lineno, expr, s1, s2, s3, c_ref.err, c_jit.err);
+        return 1;
+      }
+      if (!apl_arrays_equal(&r_ref, &want, 1e-9) ||
+          !apl_arrays_equal(&r_jit, &want, 1e-8) ||
+          !apl_arrays_equal(&r_str, &r_ref, 0.0)) {
+        fprintf(stderr, "%s:%d: MISMATCH on '%s'\nWANT:\n", path, lineno, expr);
+        apl_print(stderr, &want);
+        fprintf(stderr, "REF:\n"); apl_print(stderr, &r_ref);
+        fprintf(stderr, "JIT:\n"); apl_print(stderr, &r_jit);
+        fprintf(stderr, "STRICT:\n"); apl_print(stderr, &r_str);
+        return 1;
+      }
+      if (need_idiom) {
+        if (c_jit.stats.idiom_runs <= id_before) {
+          fprintf(stderr, "%s:%d: EXPECTED idiom match on '%s'\n", path, lineno, expr);
+          return 1;
+        }
+        idioms_hit++;
+      }
+      apl_release(&want); apl_release(&r_ref); apl_release(&r_jit); apl_release(&r_str);
+      passed++;
+      continue;
+    }
+    fprintf(stderr, "%s:%d: unknown directive '%s'\n", path, lineno, p);
+    return 1;
+  }
+  fclose(f);
+  printf("  CONFORMANCE (%s): %d/3-mode cases PASS (%d idiom hits)\n",
+         path, passed, idioms_hit);
+  apl_ctx_dispose(&c_ref);
+  apl_ctx_dispose(&c_jit);
+  apl_ctx_dispose(&c_strict);
+  return 0;
+}
+
+int main(int argc, char **argv) {
   AplCtx ref, jit;
   apl_ctx_init(&ref);
   apl_ctx_init(&jit);
   ref.use_jit = false;
+  ref.use_idioms = false;
   jit.use_jit = true;
   jit.force_jit = true;
 
@@ -161,7 +286,7 @@ int main(void) {
       "mean <- (+/ % tally)",
       "dot <- (+/ *)",
       "dist2 <- (+/ (* self -))",
-      "poly <- ((right + 1) * (right - 1))",
+      "poly <- ((1 + right) * (¯1 + right))",
       "M1 <- 16 24 rho 0.25 * iota 384",
       "M2 <- 24 12 rho 0.5 + 0.1 * iota 288",
       "M2T <- tr M2",
@@ -199,16 +324,20 @@ int main(void) {
   diff_check(&ref, &jit, "IM1 +.* IM2", true);           /* proven-safe 2D I64 matmul */
   diff_check(&ref, &jit, "M1 +.× (tr M2T)", true);       /* zero-copy transposed view matmul! */
 
-  /* 3. Strict IEEE-754 right-fold cancellation test (must match ref bit-exact!) */
-  must_exec(&ref, "Canc <- 1e16 1.0 ¯1e16");
-  must_exec(&jit, "Canc <- 1e16 1.0 ¯1e16");
-  /* Right-fold: 1e16 + (1.0 + -1e16) == 1e16 + (-1e16) == 0.0, whereas left-fold
-   * would compute (1e16 + 1.0) + -1e16 == 0.0; try reverse order where they differ:
-   * `¯1e16 1e16 1.0`: right-fold = -1e16 + (1e16 + 1.0) = 0.0, left-fold = (-1e16+1e16)+1 = 1.0! */
+  /* Verify strict-fp opt-in preserves exact IEEE-754 right-fold cancellation! */
   must_exec(&ref, "Canc2 <- ¯1e16 1e16 1.0");
   must_exec(&jit, "Canc2 <- ¯1e16 1e16 1.0");
+  jit.strict_fp_fold = true;
   diff_check(&ref, &jit, "+/ Canc2", true);
   assert_scalar_f64(&jit, "+/ Canc2", 0.0, 0.0);
+  jit.strict_fp_fold = false;
+
+  /* Verify default-on guarded V128 division (`A ÷ B`, `0÷0=1`, `x÷0` DOMAIN ERROR)
+   * and `X ⋆ 2` -> `X × X` V128 strength reduction! */
+  diff_check_tol(&ref, &jit, "A ÷ B", true, 0.0);
+  diff_check_tol(&ref, &jit, "0.0 4.0 ÷ 0.0 2.0", false, 0.0);
+  assert_err(&jit, "1.0 2.0 ÷ 1.0 0.0", APL_ERR_DOMAIN);
+  diff_check(&ref, &jit, "+/ A ⋆ 2", true);
 
   /* 4. Structural kernel cache reuse across different vector lengths! */
   uint64_t comp_before = jit.stats.jit_compiles;
@@ -355,14 +484,14 @@ int main(void) {
 
   t0 = clock_ms();
   for (int i = 0; i < iters; ++i) must_exec(&jit, "BA dist2 BB");
-  double jit_dist = (clock_ms() - t0) / iters;
+  double jit_dist_v128 = (clock_ms() - t0) / iters;
 
-  jit.fast_math = true;
-  must_exec(&jit, "BA dist2 BB"); /* warmup fast V128 reduction kernel */
+  jit.strict_fp_fold = true;
+  must_exec(&jit, "BA dist2 BB"); /* warmup strict scalar right-fold kernel */
   t0 = clock_ms();
   for (int i = 0; i < iters; ++i) must_exec(&jit, "BA dist2 BB");
-  double jit_dist_v128 = (clock_ms() - t0) / iters;
-  jit.fast_math = false;
+  double jit_dist = (clock_ms() - t0) / iters;
+  jit.strict_fp_fold = false;
 
   t0 = clock_ms();
   for (int i = 0; i < iters; ++i) must_exec(&ref, "BV (+⍤0 1) BM");
@@ -388,6 +517,9 @@ int main(void) {
          ref_dist, jit_dist_v128, ref_dist / (jit_dist_v128 > 0.001 ? jit_dist_v128 : 0.001));
   printf("  row-bias +⍤0 1 (512x512):    ref=%.2fms  air_jit=%.2fms  speedup=%.1fx\n",
          ref_rbias, jit_rbias, ref_rbias / (jit_rbias > 0.001 ? jit_rbias : 0.001));
+
+  if (argc > 1 && run_conformance_file(argv[1]) != 0)
+    return 1;
 
   apl_ctx_dispose(&ref);
   apl_ctx_dispose(&jit);

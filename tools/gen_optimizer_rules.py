@@ -201,6 +201,8 @@ PROOFS = {
         "expr", ("int_type", "immediate", "immediate"), ("immediate",)),
     "successor_immediate": ProofSignature(
         "expr", ("int_type", "immediate"), ("immediate",)),
+    "predecessor_immediate": ProofSignature(
+        "expr", ("int_type", "immediate"), ("immediate",)),
     "double_negated_pair": ProofSignature(
         "expr", ("int_type", "value", "value"), ("value", "value")),
     "shared_shift_operands": ProofSignature(
@@ -410,7 +412,7 @@ EXPR_MATCH_CONSTRUCTORS = tuple(FIXED_EXPR) + (
     "one_hot_literal_compare", "logical_shift_mask_compare", "masked_zero_compare",
     "zero32_mask_compare", "xor_literal_compare", "compare_nar",
     "bit_select", "double_neg", "double_not", "demorgan_and", "demorgan_or",
-    "nested_zext", "nested_sext", "nested_shl", "nested_shr", "nested_sar", "zext_and_pair", "zext_or_pair", "zext_xor_pair", "sext_and_pair", "sext_or_pair", "sext_xor_pair", "udiv_pow2", "umod_pow2", "self_compare", *MINMAX_PAIR, "select_neg_zero", "negate_literal_compare", "not_zero_compare", "boolean_one_equality", "select_zero_one", "select_one_zero", "boolean_xor_one", "mask_one_nonzero_compare", "minmax_absorb", "minmax_bound_pair", "minmax_order_pair", "minmax_neg_pair", "or_xor", "and_not_xor", "or_decomposed", "xor_xor_or", "or_of_and_xor", "xor_and_xor", "or_and_not_xor", "bitfield_extract", "add_self", "sub_self_add", "sub_self_sub", "sub_sums_common", "sub_diffs_common", "add_neg", "sub_neg", "factored_mul_add", "factored_mul_sub", "mul_plus_self", "mul_double_neg", "shl_sub_factor", "nested_zext_sext", "nested_sext_zext", "boolean_ext", "icmp_extension_pair", "logical_inverse_and", "logical_inverse_or", "logical_inverse_xor", "zero_one_compare_equal", "zero_one_compare_not", "zero_one_multiply", "select_zero_one_value", "zero_one_add_one_keep", "zero_one_add_one_negate", "zero_one_or_sum", "zero_one_xor_one", "zero_one_one_minus", "zero_one_or_one", "zext_pair_compare", "sext_pair_compare", "masked_pair_compare", "mixed_extension_pair_compare", "shr_pair_compare", "sext_zext_chain_pair", "and_mask_compare", "or_mask_literal_compare", "shl_masked_compare", "shr_mask_compare", "shr_shl_pair", "shl_shr_pair", "shl_and_shr_chain", "add_literal_compare", "sub_literal_compare", "sub_addend", "sub_subtrahend", "sub_minuend", "add_complement", "complement_plus_one", "neg_minus_one", "and_or_sum", "or_and_difference", "and_xor_sum", "or_xor_difference", "double_complement_xor", "xor_all_bits", "and_low_mask", "signed_compare")
+    "nested_zext", "nested_sext", "nested_shl", "nested_shr", "nested_sar", "zext_and_pair", "zext_or_pair", "zext_xor_pair", "sext_and_pair", "sext_or_pair", "sext_xor_pair", "udiv_pow2", "umod_pow2", "self_compare", *MINMAX_PAIR, "select_neg_zero", "negate_literal_compare", "not_zero_compare", "boolean_one_equality", "select_zero_one", "select_one_zero", "boolean_xor_one", "mask_one_nonzero_compare", "minmax_absorb", "minmax_bound_pair", "minmax_order_pair", "minmax_neg_pair", "or_xor", "and_not_xor", "or_decomposed", "xor_xor_or", "or_of_and_xor", "xor_and_xor", "or_and_not_xor", "bitfield_extract", "add_self", "sub_self_add", "sub_self_sub", "sub_sums_common", "sub_diffs_common", "add_neg", "sub_double_neg", "sub_neg", "factored_mul_add", "factored_mul_sub", "mul_plus_self", "mul_minus_self", "mul_double_neg", "shl_sub_factor", "shl_add_factor", "nested_zext_sext", "nested_sext_zext", "boolean_ext", "icmp_extension_pair", "logical_inverse_and", "logical_inverse_or", "logical_inverse_xor", "zero_one_compare_equal", "zero_one_compare_not", "zero_one_multiply", "select_zero_one_value", "zero_one_add_one_keep", "zero_one_add_one_negate", "zero_one_or_sum", "zero_one_xor_one", "zero_one_one_minus", "zero_one_or_one", "zext_pair_compare", "sext_pair_compare", "masked_pair_compare", "mixed_extension_pair_compare", "shr_pair_compare", "sext_zext_chain_pair", "and_mask_compare", "or_mask_literal_compare", "shl_masked_compare", "shr_mask_compare", "shr_shl_pair", "shl_shr_pair", "shl_and_shr_chain", "add_literal_compare", "sub_literal_compare", "sub_addend", "sub_subtrahend", "sub_minuend", "add_complement", "complement_plus_one", "neg_minus_one", "and_or_sum", "or_and_difference", "and_xor_sum", "or_xor_difference", "double_complement_xor", "xor_all_bits", "and_low_mask", "signed_compare")
 CFG_MATCH_CONSTRUCTORS = ("jump", "taken", "repeated_test", "bridge_branch", "phi_slot_read",
                           "phi_literal_branch", "byte_loop", "memory_loop", "restrict_byte_loop",
                           "byte_fill_loop", "terminal_branch", "popcount_loop")
@@ -3310,6 +3312,46 @@ ARITH_RECIPES = {
     }
   }
 """),
+    "mul_minus_self": ArithRecipe(
+        match=("int_type", "value", "immediate"),
+        proofs=(("predecessor_immediate", (0, 2), ("immediate",)),),
+        rewrite="multiply_immediate", rewrite_refs=(0, 1, 3),
+        body="""  /* mul_minus_self: x*c - x -> x*(c-1), in the matched word's modular arithmetic. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && ae_op(na) == AIR_MUL &&
+      ae_type_width(ae_type(na)) == w &&
+      ae_is_const(ae_node(ae, na->b)) && ae_child_eq(ae, na->a, cb)) {
+    uint64_t total = 0;
+    if (ae_fold_bin_typed(AIR_SUB, ty, ae_imm(ae, na->b), 1, &total)) {
+      uint16_t k = ae_make_const(ae, ty, total, line);
+      if (k != AE_NONE) {
+        (*rewrites)++;
+        %HIT%
+        return ae_simplify_and_intern(ae, AIR_MUL, ty, na->a, k, AE_NONE, 0,
+                                      0, line, debug_location, t, rewrites);
+      }
+    }
+  }
+"""),
+    "sub_double_neg": ArithRecipe(
+        match=("int_type", "value", "value"),
+        proofs=(("double_negated_pair", (0, 1, 2), ("value", "value")),),
+        rewrite="subtract_operands", rewrite_refs=(0, 4, 3),
+        body="""  /* sub_double_neg: (-x) - (-y) -> y - x. Cancels both materialized
+   * negations directly rather than lowering through (-x) + y. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_NEG && ae_op(nb) == AIR_NEG &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w) {
+    uint16_t x = na->a, y = nb->a;
+    if (x != AE_NONE && y != AE_NONE &&
+        ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      %HIT%
+      return ae_simplify_and_intern(ae, AIR_SUB, ty, y, x, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
+"""),
     "mul_double_neg": ArithRecipe(
         match=("int_type", "value", "value"),
         proofs=(("double_negated_pair", (0, 1, 2), ("value", "value")),),
@@ -3354,6 +3396,35 @@ ARITH_RECIPES = {
         (*rewrites)++;
         %HIT%
         return ae_simplify_and_intern(ae, AIR_SHL, ty, diff, k, AE_NONE, 0, 0,
+                                      line, debug_location, t, rewrites);
+      }
+    }
+  }
+"""),
+    "shl_add_factor": ArithRecipe(
+        match=("int_type", "value", "value"),
+        proofs=(("shared_shift_operands", (0, 1, 2), ("value", "value", "shift_amount")),),
+        rewrite="shift_left_sum", rewrite_refs=(0, 3, 4, 5),
+        body="""  /* factor_shifted_sum: (x << k) + (y << k) -> (x + y) << k.
+   * A left shift distributes over modular addition, collapsing paired
+   * scaled-index offsets like (i << 3) + (j << 3) into a single shift. */
+  if (op == AIR_ADD && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_SHL && ae_op(nb) == AIR_SHL &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w &&
+      na->b != AE_NONE && nb->b != AE_NONE &&
+      ae_is_const(ae_node(ae, na->b)) && ae_is_const(ae_node(ae, nb->b)) &&
+      ae_child_eq(ae, na->b, nb->b) &&
+      ae_type_width(ae_type(ae_node(ae, na->a))) == w &&
+      ae_type_width(ae_type(ae_node(ae, nb->a))) == w) {
+    uint16_t k = ae_make_const(ae, ty, ae_imm(ae, na->b), line);
+    if (k != AE_NONE) {
+      uint16_t sum = ae_simplify_and_intern(ae, AIR_ADD, ty, na->a, nb->a,
+                                            AE_NONE, 0, 0, line,
+                                            debug_location, t, rewrites);
+      if (sum != AE_NONE) {
+        (*rewrites)++;
+        %HIT%
+        return ae_simplify_and_intern(ae, AIR_SHL, ty, sum, k, AE_NONE, 0, 0,
                                       line, debug_location, t, rewrites);
       }
     }
@@ -5190,12 +5261,15 @@ EXPR_SECTIONS = {
     "sub_sums_common": "AIR_INTEGER_ARITH_FOLD",
     "sub_diffs_common": "AIR_INTEGER_ARITH_FOLD",
     "add_neg": "AIR_INTEGER_ARITH_FOLD",
+    "sub_double_neg": "AIR_INTEGER_ARITH_FOLD",
     "sub_neg": "AIR_INTEGER_ARITH_FOLD",
     "factored_mul_add": "AIR_INTEGER_ARITH_FOLD",
     "factored_mul_sub": "AIR_INTEGER_ARITH_FOLD",
     "mul_plus_self": "AIR_INTEGER_ARITH_FOLD",
+    "mul_minus_self": "AIR_INTEGER_ARITH_FOLD",
     "mul_double_neg": "AIR_INTEGER_ARITH_FOLD",
     "shl_sub_factor": "AIR_INTEGER_ARITH_FOLD",
+    "shl_add_factor": "AIR_INTEGER_ARITH_FOLD",
     # Min/max pair algebra (select-complement form) and abs/sign-bit zero.
     "minmax_pair_add": "AIR_INTEGER_MINMAX_PAIR_ADD",
     "minmax_pair_and": "AIR_INTEGER_MINMAX_PAIR_AND",

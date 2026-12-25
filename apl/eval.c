@@ -861,9 +861,10 @@ static AplStatus eval_dfn(AplCtx *ctx, const AplAst *ast, AplExprId dfn_id,
   AplExprId body = ast->nodes[dfn_id].a;
   AplStatus st = APL_OK;
   bool handled = false;
-  if (ctx->use_jit) {
+  if (ctx->use_idioms)
+    st = apl_try_eval_idiom(ctx, ast, body, out, &handled);
+  if (!handled && ctx->use_jit)
     st = apl_try_eval_jit(ctx, ast, body, out, &handled);
-  }
   if (!handled)
     st = apl_eval_ref(ctx, ast, body, out);
   ctx->dfn_returned = saved_ret;
@@ -1254,6 +1255,18 @@ static AplStatus eval_single_stmt(AplCtx *ctx, const char *src, AplArray *out,
   if (rn->kind == APL_N_ASSIGN && !(rn->flags & 1)) {
     AplArray val;
     bool handled = false;
+    if (ctx->use_idioms) {
+      st = apl_try_eval_idiom(ctx, &ast, rn->a, &val, &handled);
+      if (handled) {
+        if (st == APL_OK) {
+          st = apl_bind_array(ctx, rn->name, &val);
+          if (st == APL_OK) { *out = val; if (has_value) *has_value = true; }
+          else apl_release(&val);
+        }
+        apl_ast_dispose(&ast);
+        return st;
+      }
+    }
     if (ctx->use_jit) {
       st = apl_try_eval_jit(ctx, &ast, rn->a, &val, &handled);
       if (handled && st == APL_OK) {
@@ -1276,6 +1289,14 @@ static AplStatus eval_single_stmt(AplCtx *ctx, const char *src, AplArray *out,
   }
 
   bool handled = false;
+  if (ctx->use_idioms) {
+    st = apl_try_eval_idiom(ctx, &ast, root, out, &handled);
+    if (handled) {
+      if (st == APL_OK && has_value) *has_value = true;
+      apl_ast_dispose(&ast);
+      return st;
+    }
+  }
   if (ctx->use_jit) {
     st = apl_try_eval_jit(ctx, &ast, root, out, &handled);
     if (handled) {

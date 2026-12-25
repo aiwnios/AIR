@@ -1539,6 +1539,21 @@ case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return AIR_R
                                     0, line, debug_location, t, rewrites);
     }
   }
+  /* sub_double_neg: (-x) - (-y) -> y - x. Cancels both materialized
+   * negations directly rather than lowering through (-x) + y. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_NEG && ae_op(nb) == AIR_NEG &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w) {
+    uint16_t x = na->a, y = nb->a;
+    if (x != AE_NONE && y != AE_NONE &&
+        ae_type_width(ae_type(ae_node(ae, x))) == w &&
+        ae_type_width(ae_type(ae_node(ae, y))) == w) {
+      (*rewrites)++;
+      air_rule_hit(AIR_RULE_STAT_sub_double_neg);
+      return ae_simplify_and_intern(ae, AIR_SUB, ty, y, x, AE_NONE, 0, 0,
+                                    line, debug_location, t, rewrites);
+    }
+  }
   /* sub_neg_to_add: x - (-y) -> x + y. */
   if (op == AIR_SUB && !ae_is_opaque(nb) && ae_op(nb) == AIR_NEG) {
     uint16_t negand = nb->a;
@@ -1609,6 +1624,21 @@ case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return AIR_R
       }
     }
   }
+  /* mul_minus_self: x*c - x -> x*(c-1), in the matched word's modular arithmetic. */
+  if (op == AIR_SUB && !ae_is_opaque(na) && ae_op(na) == AIR_MUL &&
+      ae_type_width(ae_type(na)) == w &&
+      ae_is_const(ae_node(ae, na->b)) && ae_child_eq(ae, na->a, cb)) {
+    uint64_t total = 0;
+    if (ae_fold_bin_typed(AIR_SUB, ty, ae_imm(ae, na->b), 1, &total)) {
+      uint16_t k = ae_make_const(ae, ty, total, line);
+      if (k != AE_NONE) {
+        (*rewrites)++;
+        air_rule_hit(AIR_RULE_STAT_mul_minus_self);
+        return ae_simplify_and_intern(ae, AIR_MUL, ty, na->a, k, AE_NONE, 0,
+                                      0, line, debug_location, t, rewrites);
+      }
+    }
+  }
   /* multiply_double_negation: (-x) * (-y) -> x * y. Two materialized
    * negations cancel; a single NEG operand is left alone. */
   if (op == AIR_MUL && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
@@ -1644,6 +1674,30 @@ case AIR_MUL: air_rule_hit(AIR_RULE_STAT_negate_with_all_bits_rhs); return AIR_R
         (*rewrites)++;
         air_rule_hit(AIR_RULE_STAT_factor_shifted_difference);
         return ae_simplify_and_intern(ae, AIR_SHL, ty, diff, k, AE_NONE, 0, 0,
+                                      line, debug_location, t, rewrites);
+      }
+    }
+  }
+  /* factor_shifted_sum: (x << k) + (y << k) -> (x + y) << k.
+   * A left shift distributes over modular addition, collapsing paired
+   * scaled-index offsets like (i << 3) + (j << 3) into a single shift. */
+  if (op == AIR_ADD && !ae_is_opaque(na) && !ae_is_opaque(nb) &&
+      ae_op(na) == AIR_SHL && ae_op(nb) == AIR_SHL &&
+      ae_type_width(ae_type(na)) == w && ae_type_width(ae_type(nb)) == w &&
+      na->b != AE_NONE && nb->b != AE_NONE &&
+      ae_is_const(ae_node(ae, na->b)) && ae_is_const(ae_node(ae, nb->b)) &&
+      ae_child_eq(ae, na->b, nb->b) &&
+      ae_type_width(ae_type(ae_node(ae, na->a))) == w &&
+      ae_type_width(ae_type(ae_node(ae, nb->a))) == w) {
+    uint16_t k = ae_make_const(ae, ty, ae_imm(ae, na->b), line);
+    if (k != AE_NONE) {
+      uint16_t sum = ae_simplify_and_intern(ae, AIR_ADD, ty, na->a, nb->a,
+                                            AE_NONE, 0, 0, line,
+                                            debug_location, t, rewrites);
+      if (sum != AE_NONE) {
+        (*rewrites)++;
+        air_rule_hit(AIR_RULE_STAT_factor_shifted_sum);
+        return ae_simplify_and_intern(ae, AIR_SHL, ty, sum, k, AE_NONE, 0, 0,
                                       line, debug_location, t, rewrites);
       }
     }

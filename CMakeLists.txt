@@ -1887,6 +1887,7 @@ if(AIR_BUILD_TESTS)
     apl/array.c
     apl/parse.c
     apl/eval.c
+    apl/idioms.c
     apl/air_jit.c
   )
   target_include_directories(airpl_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/apl")
@@ -1898,7 +1899,14 @@ if(AIR_BUILD_TESTS)
   target_link_libraries(airpl PRIVATE airpl_core)
   add_executable(test_air_apl apl/test_apl.c)
   target_link_libraries(test_air_apl PRIVATE airpl_core)
-  add_test(NAME air_apl COMMAND test_air_apl)
+  add_test(NAME air_apl COMMAND test_air_apl
+           "${CMAKE_CURRENT_SOURCE_DIR}/apl/tests/dyalog_conformance.apltest")
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME air_apl_idioms_current
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_apl_idioms.py"
+              --check "${CMAKE_CURRENT_SOURCE_DIR}/apl/idioms.rules"
+              "${CMAKE_CURRENT_SOURCE_DIR}/apl/idioms_gen.h")
+  endif()
 
   # Checked-in generated tables must match their generators. The generators
   # live in the monorepo root tools/ directory, which a standalone AIR export

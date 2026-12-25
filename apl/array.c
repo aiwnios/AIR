@@ -41,8 +41,10 @@ void apl_ctx_init(AplCtx *ctx) {
   memset(ctx, 0, sizeof *ctx);
   ctx->io = 0;
   ctx->fast_math = false;
+  ctx->strict_fp_fold = false;
   ctx->dyalog_promote = true;
   ctx->use_jit = true;
+  ctx->use_idioms = true;
   ctx->force_jit = false;
   ctx->jit_min_elems = 64;
 }
@@ -286,7 +288,9 @@ bool apl_arrays_equal(const AplArray *a, const AplArray *b, double tol) {
         /* Preserve IEEE -0.0 vs +0.0 distinction in strict equality checks. */
         if (va == 0.0 && signbit(va) != signbit(vb)) return false;
       } else {
-        if (fabs(va - vb) > tol) return false;
+        double scale = fabs(va) > fabs(vb) ? fabs(va) : fabs(vb);
+        if (scale < 1.0) scale = 1.0;
+        if (fabs(va - vb) > tol * scale) return false;
       }
     } else {
       if (apl_read_i64_at(a, oa) != apl_read_i64_at(b, ob)) return false;

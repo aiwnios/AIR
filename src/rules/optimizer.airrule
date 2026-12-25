@@ -116,6 +116,13 @@ rule add_neg_to_sub
   rewrite expr| subtract_operands(width, other, negand)
 end
 
+# (-x) - (-y) -> y - x: two materialized negations cancel in one step.
+rule sub_double_neg
+  match expr| sub_double_neg(width:int_type, lhs:value, rhs:value)
+  require double_negated_pair(width, lhs, rhs) as (first, second)
+  rewrite expr| subtract_operands(width, second, first)
+end
+
 # x - (-y) -> x + y.
 rule sub_neg_to_add
   match expr| sub_neg(width:int_type, lhs:value, rhs:value)
@@ -144,6 +151,13 @@ rule mul_plus_self
   rewrite expr| multiply_immediate(width, shared, total)
 end
 
+# x*c - x -> x*(c-1), in the matched word's modular arithmetic.
+rule mul_minus_self
+  match expr| mul_minus_self(width:int_type, shared:value, factor:immediate)
+  require predecessor_immediate(width, factor) as total
+  rewrite expr| multiply_immediate(width, shared, total)
+end
+
 # (-x) * (-y) -> x * y; a single materialized negation does not cancel.
 rule multiply_double_negation
   match expr| mul_double_neg(width:int_type, lhs:value, rhs:value)
@@ -156,6 +170,13 @@ rule factor_shifted_difference
   match expr| shl_sub_factor(width:int_type, lhs:value, rhs:value)
   require shared_shift_operands(width, lhs, rhs) as (first, second, count)
   rewrite expr| shift_left_difference(width, first, second, count)
+end
+
+# (x << k) + (y << k) -> (x + y) << k: left shift distributes over ADD.
+rule factor_shifted_sum
+  match expr| shl_add_factor(width:int_type, lhs:value, rhs:value)
+  require shared_shift_operands(width, lhs, rhs) as (first, second, count)
+  rewrite expr| shift_left_sum(width, first, second, count)
 end
 
 # (x + y) - x -> y and (x + y) - y -> x, in either addend order.

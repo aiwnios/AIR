@@ -21,13 +21,15 @@ cmake --build build --target airpl test_air_apl -j
 
 | Flag / Command | Effect |
 |---|---|
-| `--fast` / `]fast` | Opt-in associative FP reductions (enables V128 SIMD reductions & `divpd`) and wrapping `I64` |
-| `]strict` | Strict Dyalog mode (default): exact IEEE-754 right-fold, checked `I64 → F64` overflow promotion, finite `F64` |
+| *(default)* / `]strict` | **Dyalog-fast**: V128 SIMD for maps, `+/`, `×/`, `⌊/`, `⌈/`, `+.×`, guarded `÷`, and rank-cell loops; checked `I64 → F64` overflow promotion & finite `F64` (`-/` always exact right-fold) |
+| `--strict-fp` / `]strict-fp` | Opt-in scalar right-to-left FP reduction order (`0.0` ULP right-fold) |
+| `--fast` / `]fast` | Opt-in wrapping `I64` and unchecked FP finiteness |
+| `--no-idioms` / `]idioms` | Toggle compiled APLcart/Dyalog idiom recognition (default `on`) |
 | `--ref` / `]ref` | Disable AIR JIT (run scalar reference evaluator only) |
 | `]jit` | Re-enable AIR JIT |
 | `--io=0` / `--io=1` / `]io 0` / `]io 1` | Set index origin `⎕IO` (default `0`) |
 | `]autoconv` | Toggle automatic ASCII keyword → APL glyph conversion on Space in the REPL (default `on`) |
-| `--stats` / `]stats` | Print JIT compile count, cache hits, SIMD runs, rank-cell runs, and compile time |
+| `--stats` / `]stats` | Print JIT compile count, cache hits, SIMD runs, rank-cell runs, idiom hits, and compile time |
 | `Ctrl+?` / `F1` / `Alt+?` / `]help` | Pop up the boxed quick-reference card in the REPL |
 
 ### Interactive REPL Experience
@@ -118,7 +120,7 @@ A parenthesized (or assigned) sequence ending in a function forms a first-class 
 mean  ← (+/ ÷ ≢)           ⍝ 3-train fork: sum divided by tally
 dot   ← (+/ ×)             ⍝ 2-train atop: fused dot product
 dist2 ← (+/ (×⍨ -))        ⍝ squared Euclidean distance (CSEs `X - Y` once!)
-poly  ← ((⊢ + 1) × (⊢ - 1))
+poly  ← ((1 + ⊢) × (¯1 + ⊢))
 ```
 
 ### Dfns (`{ ... }`)
@@ -182,6 +184,18 @@ Flat AplAst (contiguous node slab, zero linked lists; Dyalog trains + dfns)
 6. **`KERN_RANK_RED2D`**: rank-cell fused 2D row reduction (`+/⍤1 M`, `⌊/⍤1 M`, `+/ M`) in a single 2D loop nest (zero intermediate cell views; V128 SIMD along rows in `--fast`).
 7. **`KERN_RANK_MAP2D`**: rank-cell fused 2D row broadcast (`V (+⍤0 1) M`, `M (×⍤1 0) V`) hoisting `V[r]` via `AIR_V128_SPLAT_RR` once per row and running a 2-wide `AIR_V128` inner loop over columns (bit-exact in strict mode).
 
+### Declarative Idiom Rule Compiler (`apl/idioms.rules`)
+
+Modeled after `AIRRules`, [`tools/gen_apl_idioms.py`](../tools/gen_apl_idioms.py) compiles [`apl/idioms.rules`](idioms.rules) into a zero-allocation, flat `switch`-dispatched C matcher ([`apl/idioms_gen.h`](idioms_gen.h), verified up-to-date by CTest `air_apl_idioms_current`). Recognized APLcart/Dyalog idioms receive asymptotic upgrades:
+
+- `Y[⍋Y]` / `Y[⍒Y]` → direct in-place `AIR_DEFINE_SORT` (zero permutation array / gather)
+- `⊃⍒Y` / `↑⍒Y` / `⊃⍋Y` / `↑⍋Y` → `O(n)` single-pass argmax / argmin (vs `O(n log n)` grade)
+- `((Y⍳Y)=⍳≢Y)/Y` → `O(n)` flat open-addressed hash + 32-bit Bloom unique/nub
+- `(X⍳Y)<≢X` / `(X⍳Y)≤≢X` / `∨/ Y∘.=X` → `O(n+m)` Bloom-filtered membership (eliminating `O(n·m)` outer products)
+- `+/ ∧\ B` → `O(k)` early-exit leading-ones count on canonical `bool` vectors
+- `∧/ X cmp Y` / `∨/ X cmp Y` → short-circuiting single-pass comparison
+- `⌊ 0.5 + X` → single-pass nearest-integer round; `+/ 0 = d | X` → single-pass divisibility count; `X ⋆ 2` → V128 `X × X`
+
 ### Key Data-Structure Choices
 
 - **Zero linked lists**: `AplAst`, `AplDag`, `AplDfnFrame` stack, workspace bindings, compiled kernel cache, REPL history, and dyadic `X ⍳ Y` lookup table are all flat contiguous arrays or power-of-2 open-addressed tables.
@@ -199,4 +213,4 @@ AIRPL targets the high-performance numeric array core of Dyalog APL and intentio
 3. **Exact comparisons (`⎕CT ← 0`)**: comparisons (`=`, `≠`, `<`, `≤`, `>`, `≥`, `X ⍳ Y`) use exact numeric equality with `-0.0 ≡ +0.0` and no floating-point tolerance fuzz (`1e¯14`).
 4. **Strict finite `F64`**: operations producing `NaN` or `±Inf` raise `DOMAIN ERROR` in strict mode (and `-0.0`/`+0.0` are checked bit-for-bit in differential tests).
 5. **ASCII spellings alongside UTF-8**: lowercase keywords (`iota`, `rho`, `tr`, `rev`, `tally`, `grade`, `gradedown`, `rank`, `self`, `beside`, etc.) are reserved as primitive/operator spellings so the language is comfortable to type on any keyboard without J digraphs. Inside `{ ... }`, `w`/`omega`, `a`/`alpha`, and `rec`/`del` alias `⍵`, `⍺`, and `∇` without shadowing global `a`/`w` variables outside dfns.
-6. **Strict-mode division fallback**: because Dyalog defines `0 ÷ 0 = 1` and raises `DOMAIN ERROR` on `x ÷ 0` (`x ≠ 0`), pointwise `÷` falls back to the reference evaluator in strict mode and compiles to V128 `divpd` under `--fast`.
+6. **Guarded V128 division (`÷`)**: pointwise and rank-cell `÷` runs on 2-wide SSE2 `divpd` by default; any zero divisor produces IEEE `NaN` (`0÷0`) or `±Inf` (`x÷0`), which the post-kernel finiteness check catches and replays on `eval.c` for exact Dyalog `0÷0=1` or `DOMAIN ERROR`.

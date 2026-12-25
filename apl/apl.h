@@ -212,6 +212,7 @@ typedef struct {
   uint64_t jit_runs;
   uint64_t simd_runs;
   uint64_t rank_runs;
+  uint64_t idiom_runs;
   uint64_t ref_fallbacks;
   uint64_t fused_ops;
   double compile_ms;
@@ -256,9 +257,11 @@ typedef struct AplCtx {
 
   /* Language & codegen policy. */
   int io;                /* ⎕IO index origin: 0 (default) or 1 */
-  bool fast_math;        /* opt-in associative FP reductions & wrapping I64 */
+  bool fast_math;        /* opt-in wrapping I64 & skip post-kernel finiteness checks */
+  bool strict_fp_fold;   /* opt-in strict scalar right-fold FP reductions (default: false = Dyalog SIMD) */
   bool dyalog_promote;   /* promote I64 overflow to F64 (Dyalog default) */
   bool use_jit;          /* enable AIR JIT fusion (1 default, 0 for ref oracle) */
+  bool use_idioms;       /* enable APLcart/Dyalog idiom rewrites (1 default) */
   bool force_jit;        /* bypass tiny-array threshold (for differential tests) */
   uint64_t jit_min_elems;/* threshold above which JIT compiles (default 64) */
 
@@ -340,6 +343,10 @@ AplStatus apl_eval_line(AplCtx *ctx, const char *src, AplArray *out,
 AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
                            AplArray *out, bool *handled);
 void apl_jit_cache_dispose(AplCtx *ctx);
+
+/* Compiled APLcart / Dyalog idiom recognizer (idioms.c + idioms_gen.h) */
+AplStatus apl_try_eval_idiom(AplCtx *ctx, const AplAst *ast, AplExprId id,
+                             AplArray *out, bool *handled);
 
 /* Interactive terminal REPL & refcard (repl.c) */
 void apl_print_refcard(FILE *out);

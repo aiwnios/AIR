@@ -417,31 +417,34 @@ static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
     o->args[1] = draw(in);
     break;
   }
-  case FAM_MUL_SELF: { /* MUL(x,c) + x, or + y for the near miss */
+  case FAM_MUL_SELF: { /* MUL(x,c) +/- x, or +/- y for the near miss */
     int shared = !(p & 0x100);
+    AirOp outer = (p & 0x200) ? AIR_SUB : AIR_ADD;
     uint64_t c = draw(in) & mask;
     begin(o, 2);
     unsigned ic = val(o, AIR_IMM, ty, 0, 0, c, 0);
     unsigned m = val(o, AIR_MUL, ty, 0, ic, 0, 0);
-    val(o, AIR_ADD, ty, m, shared ? 0 : 1, 0, 0);
+    val(o, outer, ty, m, shared ? 0 : 1, 0, 0);
     end(o);
     o->args[0] = draw(in);
     o->args[1] = draw(in);
     break;
   }
-  case FAM_MUL_DOUBLE_NEG: { /* (-x) * (-y), or one NEG for the near miss */
+  case FAM_MUL_DOUBLE_NEG: { /* (-x) mul/sub (-y), or one NEG for the near miss */
     int both = !(p & 0x100);
+    AirOp outer = (p & 0x200) ? AIR_SUB : AIR_MUL;
     begin(o, 2);
     unsigned nx = val(o, AIR_NEG, ty, 0, 0, 0, 0);
     unsigned ny = val(o, AIR_NEG, ty, 1, 0, 0, 0);
-    val(o, AIR_MUL, ty, nx, both ? ny : 1, 0, 0);
+    val(o, outer, ty, nx, both ? ny : 1, 0, 0);
     end(o);
     o->args[0] = draw(in);
     o->args[1] = draw(in);
     break;
   }
-  case FAM_SHL_SUB_FACTOR: { /* (x << k1) - (y << k2); equal k unless disjoint */
+  case FAM_SHL_SUB_FACTOR: { /* (x << k1) -/+ (y << k2); equal k unless disjoint */
     int shared = !(p & 0x100);
+    AirOp outer = (p & 0x200) ? AIR_ADD : AIR_SUB;
     unsigned bits = type_bits(ty);
     /* Keep both counts nonzero and, for the near miss, genuinely different:
      * a zero count is folded by the ordinary shift identity and an equal one
@@ -453,7 +456,7 @@ static void build(Feed *in, Fn *o, unsigned family, uint64_t p) {
     unsigned s1 = val(o, AIR_SHL, ty, 0, i1, 0, 0);
     unsigned i2 = val(o, AIR_IMM, ty, 0, 0, k2, 0);
     unsigned s2 = val(o, AIR_SHL, ty, 1, i2, 0, 0);
-    val(o, AIR_SUB, ty, s1, s2, 0, 0);
+    val(o, outer, ty, s1, s2, 0, 0);
     end(o);
     o->args[0] = draw(in);
     o->args[1] = draw(in);
@@ -984,6 +987,8 @@ static const ExprRule EXPR_RULES[] = {
   {"cancel_shared_minuend", FAM_SHARED_DIFF, AIR_SUB | 0x300, 0, 1},
   {"add_neg_to_sub", FAM_NEG_PAIR, AIR_ADD},
   {"add_neg_to_sub", FAM_NEG_PAIR, AIR_ADD | 0x100},
+  {"sub_double_neg", FAM_MUL_DOUBLE_NEG, 0x200},
+  {"sub_double_neg", FAM_MUL_DOUBLE_NEG, 0x300, 0, 1},
   {"sub_neg_to_add", FAM_NEG_PAIR, AIR_SUB},
   {"factor_mul_add", FAM_MUL_FACTOR, AIR_ADD},
   {"factor_mul_add", FAM_MUL_FACTOR, AIR_ADD | 0x100, 0, 1},
@@ -991,10 +996,14 @@ static const ExprRule EXPR_RULES[] = {
   {"factor_mul_sub", FAM_MUL_FACTOR, AIR_SUB | 0x100, 0, 1},
   {"mul_plus_self", FAM_MUL_SELF, 0},
   {"mul_plus_self", FAM_MUL_SELF, 0x100, 0, 1},
+  {"mul_minus_self", FAM_MUL_SELF, 0x200},
+  {"mul_minus_self", FAM_MUL_SELF, 0x300, 0, 1},
   {"multiply_double_negation", FAM_MUL_DOUBLE_NEG, 0},
   {"multiply_double_negation", FAM_MUL_DOUBLE_NEG, 0x100, 0, 1},
   {"factor_shifted_difference", FAM_SHL_SUB_FACTOR, 0},
   {"factor_shifted_difference", FAM_SHL_SUB_FACTOR, 0x100, 0, 1},
+  {"factor_shifted_sum", FAM_SHL_SUB_FACTOR, 0x200},
+  {"factor_shifted_sum", FAM_SHL_SUB_FACTOR, 0x300, 0, 1},
   {"cancel_add_in_sub", FAM_CANCEL, 0},
   {"cancel_add_in_sub", FAM_CANCEL, 0x100},
   {"cancel_add_in_sub", FAM_CANCEL, 0x200, 0, 1},

@@ -377,9 +377,11 @@ static int dag_add_dyad(const AplCtx *ctx, AplDag *d, uint8_t prim, int a_id, in
   else if (prim == APL_P_DIV || ca->elem == APL_F64 || cb->elem == APL_F64) elem = APL_F64;
   else elem = APL_I64;
 
-  /* In strict mode, division can produce 0÷0=1 or divide-by-zero DOMAIN ERROR;
-   * let strict division fall back unless fast_math is active. */
-  if (prim == APL_P_DIV && !ctx->fast_math) return -1;
+  /* Guarded division: IEEE-754 divpd maps x/0 -> ±Inf and 0/0 -> NaN. Any pure
+   * arithmetic consumer propagates non-finite values to `out`, where the
+   * post-kernel finiteness check replays on eval_ref for exact Dyalog 0÷0=1 or
+   * DOMAIN ERROR. Reject only if a DIV feeds a MIN/MAX/CMP that could mask NaN. */
+  if (prim == APL_P_DIV && elem != APL_F64) elem = APL_F64;
 
   int64_t lo = 0, hi = 0;
   bool rok = false;
@@ -460,6 +462,13 @@ static int dag_apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   if (fn->kind == APL_N_PRIM) {
     if (fn->prim == APL_P_RIGHT) return y_dag;
     if (fn->prim == APL_P_LEFT)  return x_dag;
+    /* Algebraic strength reduction: `X ⋆ 2` -> `X × X` so squared norms
+     * (`+/ X ⋆ 2`) fuse into 2-wide V128 mulpd instead of scalar pow(). */
+    if (fn->prim == APL_P_POW && d->nodes[y_dag].kind == D_LEAF) {
+      const DagLeaf *yl = &d->leaves[d->nodes[y_dag].leaf_idx];
+      if (yl->is_scalar && apl_read_f64_at(&yl->arr, yl->arr.origin) == 2.0)
+        return dag_add_dyad(ctx, d, APL_P_MUL, x_dag, x_dag);
+    }
     return dag_add_dyad(ctx, d, fn->prim, x_dag, y_dag);
   }
   if (fn->kind == APL_N_DERIVED1) {
@@ -962,12 +971,34 @@ static unsigned ab_emit_dag_v128(AirBuilder *ab, const AplDag *d,
   return node_vals[d->nnodes - 1];
 }
 
+/* Verify that any division node in `d` cannot have its NaN/Inf masked by a
+ * downstream min/max/comparison/logic op before verify_f64_array_finite runs. */
+static bool dag_div_is_finite_guarded(const AplCtx *ctx, const AplDag *d) {
+  if (ctx->fast_math) return true;
+  bool has_div[DAG_MAX_NODES];
+  for (uint8_t i = 0; i < d->nnodes; ++i) {
+    const DagNode *n = &d->nodes[i];
+    bool hd = false;
+    if (n->kind == D_MONAD)
+      hd = (n->prim == APL_P_DIV) || has_div[n->a];
+    else if (n->kind == D_DYAD)
+      hd = (n->prim == APL_P_DIV) || has_div[n->a] || has_div[n->b];
+    if (hd && (n->prim == APL_P_MIN || n->prim == APL_P_MAX ||
+               (n->prim >= APL_P_LT && n->prim <= APL_P_NE) ||
+               n->prim == APL_P_AND || n->prim == APL_P_OR || n->prim == APL_P_NOT))
+      return false;
+    has_div[i] = hd;
+  }
+  return true;
+}
+
 /* ---- Kernel 1: Fused Pointwise Map (`A + B × C`, `(⊢ - 1) × (⊢ + 1)`, ...) ---- */
 
 static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
                              AplArray *out, bool *handled) {
   if (!d->has_domain || d->count == 0) return APL_OK;
   if (!ctx->force_jit && d->count < ctx->jit_min_elems) return APL_OK;
+  if (!dag_div_is_finite_guarded(ctx, d)) return APL_OK;
   uint8_t out_elem = d->nodes[root_id].elem;
   bool use_v128 = dag_can_v128(d, root_id);
   uint8_t key[96];
@@ -1141,10 +1172,17 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   if (out_elem == APL_I64 && !ctx->fast_math &&
       !prove_reduce_i64_safe(rprim, rn, d->count))
     return APL_OK;
+  if (!dag_div_is_finite_guarded(ctx, d)) return APL_OK;
+  if (!ctx->fast_math && (rprim == APL_P_MIN || rprim == APL_P_MAX)) {
+    /* minpd/maxpd could mask a NaN from an inner DIV; guard against it. */
+    for (uint8_t i = 0; i < d->nnodes; ++i)
+      if (d->nodes[i].prim == APL_P_DIV) return APL_OK;
+  }
 
-  /* Exact Dyalog right-fold when strict; fast_math enables forward left-fold
-   * and 2-wide V128 SIMD reduction for associative ops (+, *, min, max). */
-  bool forward = ctx->fast_math && rprim != APL_P_SUB;
+  /* Default (Dyalog-fast): associative forward V128 SIMD for +, *, min, max;
+   * `-/` always keeps exact Dyalog right-fold, and `--strict-fp` restores
+   * exact scalar right-to-left FP rounding for all reductions. */
+  bool forward = (!ctx->strict_fp_fold || out_elem == APL_I64) && rprim != APL_P_SUB;
   int rlop = prim_to_v128_dyad_op(rprim, out_elem);
   bool use_v128 = forward && rlop >= 0 && d->count >= 4 && dag_can_v128(d, root_id);
   uint8_t key[96];
@@ -1528,7 +1566,7 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
   }
 
   uint8_t out_elem = is_f64 ? APL_F64 : APL_I64;
-  bool forward = ctx->fast_math;
+  bool forward = !ctx->strict_fp_fold || !is_f64;
   uint8_t key[16] = {KERN_MATMUL, out_elem, a->elem, b->elem, (uint8_t)forward};
   uint64_t kh = fnv64(key, 5);
   AplKernelFn fn = NULL;
@@ -1706,7 +1744,7 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
     }
   }
 
-  bool forward = ctx->fast_math && rprim != APL_P_SUB;
+  bool forward = (!ctx->strict_fp_fold || out_elem == APL_I64) && rprim != APL_P_SUB;
   int rlop = prim_to_v128_dyad_op(rprim, out_elem);
   bool use_v128 = forward && rlop >= 0 && m->contiguous && m->elem == out_elem &&
                   C >= 4 && host_air_target() == AIR_TARGET_X64_SYSV;
@@ -1912,8 +1950,7 @@ static AplStatus run_jit_rank_map2d(AplCtx *ctx, uint8_t prim, const AplArray *v
   if (vec->extent[0] != R || R == 0 || C == 0) return APL_OK;
   if (!ctx->force_jit && R * C < ctx->jit_min_elems) return APL_OK;
   if (prim != APL_P_ADD && prim != APL_P_SUB && prim != APL_P_MUL &&
-      prim != APL_P_MIN && prim != APL_P_MAX &&
-      !(prim == APL_P_DIV && ctx->fast_math))
+      prim != APL_P_DIV && prim != APL_P_MIN && prim != APL_P_MAX)
     return APL_OK;
 
   uint8_t out_elem = (vec->elem == APL_F64 || mat->elem == APL_F64 || prim == APL_P_DIV)
