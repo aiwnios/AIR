@@ -41,26 +41,27 @@ typedef enum AirTokenKind {
   AIR_TOKEN_OTHER
 } AirTokenKind;
 
+/* Compact token record shared by C preprocessing, parsing, and formatting.
+ * Keeping this struct at 40 bytes (down from 64) cuts working-set memory and
+ * page faults across large translation units where millions of tokens live in
+ * flat vectors. `hash` carries the precomputed FNV-1a hash of `text` for
+ * identifier tokens (0 if uncomputed) so PP macro filters and parser scope
+ * tables avoid re-scanning identifier bytes on every lookup. */
 typedef struct AirToken {
-  AirTokenKind kind;
-  unsigned char pack; /* #pragma pack value, C only */
-  bool spaced, source_start, system_header;
-  unsigned char x64_isa; /* x86-64 ISA feature mask, C only */
+  uint8_t kind; /* AirTokenKind */
+  uint8_t pack; /* #pragma pack value, C only */
+  uint8_t x64_isa; /* x86-64 ISA feature mask, C only */
+  uint8_t spaced : 1;
+  uint8_t source_start : 1;
+  uint8_t system_header : 1;
   /* Only UCN identifiers need a second string. If set, text is the
      semantic UTF-8 name followed by NUL, the original spelling, and NUL. */
-  bool has_spelling;
+  uint8_t has_spelling : 1;
+  uint32_t hash; /* precomputed FNV-1a spelling hash for identifiers, else 0 */
   const char *text;
   AirSourceLoc loc;
   /* Source-location builtins use the outermost macro invocation's end. */
   unsigned expansion_line, expansion_column;
-  /* Producer payload. The C stream leaves these zero; HolyC records the
-     token code and a converted literal value. */
-  int32_t code;
-  uint32_t len; /* bounded text length, or zero for NUL-terminated text */
-  union {
-    int64_t i64;
-    double f64;
-  } value;
 } AirToken;
 
 /* A stream is a vtable plus producer state. `peek` returns the current token

@@ -78,6 +78,73 @@ char *fe_spell_alloc_slow(size_t bytes) {
   return c->data;
 }
 
+FeIdentEntry **fe_ident_tab;
+size_t fe_ident_mask;
+static size_t fe_ident_cap;
+static size_t fe_ident_len;
+
+static FeIdentEntry *fe_ident_alloc(const char *text, size_t bytes, uint32_t hash) {
+  /* Pad to 4-byte alignment so uint32_t hash/len reads stay naturally aligned. */
+  uintptr_t cur = (uintptr_t)fe_spell_cur;
+  size_t pad = (4u - (cur & 3u)) & 3u;
+  size_t need = sizeof(FeIdentEntry) + bytes + 1u;
+  char *raw;
+  if (fe_spell_cur && (size_t)(fe_spell_end - fe_spell_cur) >= pad + need) {
+    raw = fe_spell_cur + pad;
+    fe_spell_cur = raw + need;
+  } else {
+    raw = fe_spell_alloc_slow(need);
+  }
+  FeIdentEntry *e = (FeIdentEntry *)raw;
+  e->hash = hash;
+  e->len = (uint32_t)bytes;
+  memcpy(e->text, text, bytes);
+  e->text[bytes] = 0;
+  return e;
+}
+
+static void fe_intern_grow(void) {
+  /* Start at 2048 slots (16 KiB, L1-resident) so small single-TU builds avoid
+   * faulting 128 KiB on startup; large TUs like sqlite3.c double quickly. */
+  size_t ncap = fe_ident_cap ? fe_ident_cap * 2 : 2048;
+  if (ncap > SIZE_MAX / sizeof(FeIdentEntry *))
+    fe_error((SrcLoc){0}, "identifier table overflow");
+  FeIdentEntry **ntab = calloc(ncap, sizeof(FeIdentEntry *));
+  if (!ntab) fe_error((SrcLoc){0}, "out of memory");
+  size_t mask = ncap - 1;
+  for (size_t i = 0; i < fe_ident_cap; ++i) {
+    FeIdentEntry *e = fe_ident_tab[i];
+    if (!e) continue;
+    size_t idx = (size_t)e->hash & mask;
+    while (ntab[idx]) idx = (idx + 1) & mask;
+    ntab[idx] = e;
+  }
+  free(fe_ident_tab);
+  fe_ident_tab = ntab;
+  fe_ident_cap = ncap;
+  fe_ident_mask = mask;
+}
+
+const char *fe_intern_ident_slow(const char *text, size_t bytes, uint32_t hash) {
+  if (!fe_ident_tab || fe_ident_len * 10 >= fe_ident_cap * 6)
+    fe_intern_grow();
+  size_t mask = fe_ident_mask;
+  size_t idx = (size_t)hash & mask;
+  for (;;) {
+    FeIdentEntry *e = fe_ident_tab[idx];
+    if (!e) {
+      e = fe_ident_alloc(text, bytes, hash);
+      fe_ident_tab[idx] = e;
+      fe_ident_len++;
+      return e->text;
+    }
+    if (e->hash == hash && e->len == (uint32_t)bytes &&
+        memcmp(e->text, text, bytes) == 0)
+      return e->text;
+    idx = (idx + 1) & mask;
+  }
+}
+
 static size_t grow(size_t cap) {
   if (cap > SIZE_MAX/2) fe_error((SrcLoc){0},"source too large");
   return cap ? cap*2 : 16;
@@ -110,8 +177,16 @@ void fe_reserve_tokens(Tokens *v,size_t extra) {
   if (extra > SIZE_MAX - v->len) fe_error((SrcLoc){0},"allocation exceeds target size");
   size_t need = v->len + extra;
   if (need <= v->cap) return;
-  size_t cap = v->cap ? v->cap : 16;
-  while (cap < need) cap = grow(cap);
+  /* For large initial reservations (e.g. primary TU pre-sizing), allocate the
+   * requested capacity directly rather than rounding up to a power of two and
+   * faulting tens of MiB of unused tail pages. */
+  size_t cap;
+  if (!v->cap && need >= 4096) {
+    cap = need;
+  } else {
+    cap = v->cap ? v->cap : 16;
+    while (cap < need) cap = grow(cap);
+  }
   v->cap = cap;
   v->data = resize(v->data, cap, sizeof *v->data);
 }

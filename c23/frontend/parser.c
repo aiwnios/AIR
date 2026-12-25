@@ -5,18 +5,27 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SMALL_BINDINGS=4, BUCKETS=64 };
+enum { SMALL_BINDINGS=4, BUCKETS=64, SCOPE_BLOOM_WORDS=2 };
 typedef struct Binding Binding;
 struct Binding {
   const char *name; Var *var;
   union { Type *tag,*declaration_type; };
-  Binding *next,*lookup_next;
+  Binding *next;
   uint32_t hash;
 };
 typedef struct {
   Binding *small[SMALL_BINDINGS],**ordered,**expanded;
   size_t count,capacity;
+  /* Array of 32-bit Bloom filters over bindings in this scope so inner-block
+   * misses during lexical lookup skip table/array probes in one check. */
+  uint32_t bloom[SCOPE_BLOOM_WORDS];
 } Bindings;
+static inline uint32_t bloom32_mask(uint32_t h) {
+  return (UINT32_C(1) << (h & 31u)) | (UINT32_C(1) << ((h >> 16) & 31u));
+}
+static inline unsigned bloom32_word(uint32_t h, unsigned words_mask) {
+  return (h >> 5) & words_mask;
+}
 typedef struct VM VM;
 struct VM { VM *previous; };
 typedef struct ExprScope ExprScope;
@@ -51,6 +60,7 @@ struct UnusedConst { Var *var; SrcLoc loc; UnusedConst *next; };
 enum { UNUSED_CONST_RECORDED = 1u<<8 };
 enum { BINDING_BLOCK_N=256 };
 typedef struct BindingBlock { struct BindingBlock *next; Binding nodes[BINDING_BLOCK_N]; } BindingBlock;
+enum { TYPEDEF_FILTER_WORDS = 32 };
 typedef struct {
   Bindings linkage;
   BindingBlock *binding_blocks;
@@ -65,6 +75,11 @@ typedef struct {
   NamedControl *named;
   ExprScope *stmt_expr;
   Var **global_tail;
+  /* Monotonic array of 32-bit blocked Bloom filters for every typedef name
+   * declared in this TU. Lets p_is_type() reject non-typedef identifiers
+   * without walking lexical scopes; false positives fall through to exact
+   * lookup so local variable shadowing remains exact. */
+  uint32_t typedef_filter[TYPEDEF_FILTER_WORDS];
 } Context;
 struct Scope {
   Scope *parent; Bindings names,tags; Context *ctx; VM *vm;
@@ -93,16 +108,23 @@ static Binding *first_binding(const Bindings *table,unsigned bucket) {
   return NULL;
 }
 static Binding *find_hashed(const Bindings *table,const char *s,uint32_t h) {
+  /* Large namespaces use a flat open-addressed table (no linked-list pointer
+   * chasing); interned spellings short-circuit on pointer identity. */
   if(table->expanded) {
-    for(Binding *b=table->expanded[h&(table->capacity-1)];b;b=b->lookup_next)
-      if(b->hash==h&&!strcmp(b->name,s))return b;
+    size_t mask=table->capacity-1, idx=(size_t)h&mask;
+    for(;;){
+      Binding *b=table->expanded[idx];
+      if(!b)return NULL;
+      if(b->name==s||(b->hash==h&&!strcmp(b->name,s)))return b;
+      idx=(idx+1)&mask;
+    }
   } else if(table->ordered) {
     for(Binding *b=table->ordered[h&(BUCKETS-1)];b;b=b->next)
-      if(b->hash==h&&!strcmp(b->name,s))return b;
+      if(b->name==s||(b->hash==h&&!strcmp(b->name,s)))return b;
   } else {
     for(size_t i=0;i<table->count;i++){
       Binding *b=table->small[i];
-      if(b->hash==h&&!strcmp(b->name,s))return b;
+      if(b->name==s||(b->hash==h&&!strcmp(b->name,s)))return b;
     }
   }
   return NULL;
@@ -113,13 +135,15 @@ static Binding *find(const Bindings *table,const char *s) {
 static void grow_bindings(Bindings *table) {
   if(table->capacity>SIZE_MAX/2/sizeof(Binding *))
     fe_error((SrcLoc){0},"too many declarations in one namespace");
-  size_t capacity=table->capacity?table->capacity*2:BUCKETS*4;
+  size_t capacity=table->capacity?table->capacity*2:BUCKETS*8;
   Binding **expanded=fe_alloc(capacity*sizeof(*expanded));
-  /* Keep the original bucket chains for identical warning iteration order.
-     Only large namespaces (usually at file scope) need a separate index. */
+  size_t mask=capacity-1;
+  /* Keep the original bucket chains for identical warning iteration order,
+     while lookups use a flat linear-probed open-addressed array. */
   for(unsigned i=0;i<BUCKETS;i++)for(Binding *b=table->ordered[i];b;b=b->next){
-    size_t index=b->hash&(capacity-1);
-    b->lookup_next=expanded[index];expanded[index]=b;
+    size_t idx=(size_t)b->hash&mask;
+    while(expanded[idx])idx=(idx+1)&mask;
+    expanded[idx]=b;
   }
   free(table->expanded);table->expanded=expanded;table->capacity=capacity;
 }
@@ -148,7 +172,7 @@ static Binding *bind(Context *ctx,Bindings *table,const char *name) {
   Binding *b=find_hashed(table,name,h);
   if(b)return b;
   if(!table->ordered&&table->count==SMALL_BINDINGS)promote_bindings(table);
-  if(table->count>=(table->capacity?table->capacity:BUCKETS*2))grow_bindings(table);
+  if(table->expanded ? (table->count*10>=table->capacity*6) : (table->count>=BUCKETS*2))grow_bindings(table);
   unsigned i=h&(BUCKETS-1);
   b=new_binding(ctx);b->name=name;b->hash=h;
   if(table->ordered){
@@ -162,9 +186,11 @@ static Binding *bind(Context *ctx,Bindings *table,const char *name) {
     table->small[at]=b;
   }
   table->count++;
+  table->bloom[bloom32_word(h, SCOPE_BLOOM_WORDS - 1)] |= bloom32_mask(h);
   if(table->expanded){
-    size_t index=h&(table->capacity-1);
-    b->lookup_next=table->expanded[index];table->expanded[index]=b;
+    size_t mask=table->capacity-1, idx=(size_t)h&mask;
+    while(table->expanded[idx])idx=(idx+1)&mask;
+    table->expanded[idx]=b;
   }
   return b;
 }
@@ -256,31 +282,59 @@ void p_leave(Parser *p) {
     leaving->ctx->free_scopes=leaving;
   }
 }
-Var *p_lookup(Parser *p,const char *name) {
-  uint32_t h=fe_name_hash(name);
+Var *p_lookup_hashed(Parser *p,const char *name,uint32_t h) {
+  if(!h) h=fe_name_hash(name);
+  uint32_t bm=bloom32_mask(h);
+  unsigned bw=bloom32_word(h, SCOPE_BLOOM_WORDS - 1);
   for (Scope *s=p->scope; s; s=s->parent) {
-    if(s->pending_auto&&!strcmp(s->pending_auto->name,name))return s->pending_auto;
+    if(s->pending_auto&&(s->pending_auto->name==name||!strcmp(s->pending_auto->name,name)))
+      return s->pending_auto;
+    if((s->names.bloom[bw]&bm)!=bm) continue;
     Binding *b=find_hashed(&s->names,name,h); if (b) return b->var;
   }
   return NULL;
 }
+Var *p_lookup(Parser *p,const char *name) {
+  return p_lookup_hashed(p,name,fe_name_hash(name));
+}
+bool p_is_typedef_name(Parser *p,const char *name,uint32_t h) {
+  if(!p->scope) return false;
+  if(!h) h=fe_name_hash(name);
+  uint32_t bm=bloom32_mask(h);
+  unsigned word=bloom32_word(h, TYPEDEF_FILTER_WORDS - 1);
+  if((p->scope->ctx->typedef_filter[word]&bm)!=bm) return false;
+  Var *v=p_lookup_hashed(p,name,h);
+  return v && v->kind==V_TYPEDEF;
+}
 /* An expression can have a scoped declaration type while its Var stays
    the canonical linkage object for storage, relocations, and attributes. */
-Var *p_lookup_view(Parser *p,const char *name,Type **view) {
-  uint32_t h=fe_name_hash(name);
+Var *p_lookup_view_hashed(Parser *p,const char *name,uint32_t h,Type **view) {
+  if(!h) h=fe_name_hash(name);
+  uint32_t bm=bloom32_mask(h);
+  unsigned bw=bloom32_word(h, SCOPE_BLOOM_WORDS - 1);
   *view=NULL;
   for(Scope *s=p->scope;s;s=s->parent){
-    if(s->pending_auto&&!strcmp(s->pending_auto->name,name))return s->pending_auto;
+    if(s->pending_auto&&(s->pending_auto->name==name||!strcmp(s->pending_auto->name,name)))
+      return s->pending_auto;
+    if((s->names.bloom[bw]&bm)!=bm) continue;
     Binding *b=find_hashed(&s->names,name,h);
     if(b){*view=b->declaration_type;return b->var;}
   }
   return NULL;
 }
+Var *p_lookup_view(Parser *p,const char *name,Type **view) {
+  return p_lookup_view_hashed(p,name,fe_name_hash(name),view);
+}
 void p_bind(Parser *p,Var *v) {
   if (!v->name) fe_error(v->loc,"declaration requires a name");
   Binding *old=find(&p->scope->names,v->name);
   if (old && old->var!=v) fe_error(v->loc,"redeclaration of '%s' in the same scope",v->name);
-  bind(p->scope->ctx,&p->scope->names,v->name)->var=v;
+  Binding *b=bind(p->scope->ctx,&p->scope->names,v->name);
+  b->var=v;
+  if (v->kind==V_TYPEDEF) {
+    unsigned word=bloom32_word(b->hash, TYPEDEF_FILTER_WORDS - 1);
+    p->scope->ctx->typedef_filter[word] |= bloom32_mask(b->hash);
+  }
 }
 void p_bind_enumerator(Parser *p,Var *v) {
   Binding *old=find(&p->scope->names,v->name);
@@ -295,7 +349,10 @@ void p_bind_enumerator(Parser *p,Var *v) {
 }
 Type *p_tag(Parser *p,const char *name) {
   uint32_t h=fe_name_hash(name);
+  uint32_t bm=bloom32_mask(h);
+  unsigned bw=bloom32_word(h, SCOPE_BLOOM_WORDS - 1);
   for (Scope *s=p->scope; s; s=s->parent) {
+    if((s->tags.bloom[bw]&bm)!=bm) continue;
     Binding *b=find_hashed(&s->tags,name,h); if (b) return b->tag;
   }
   return NULL;

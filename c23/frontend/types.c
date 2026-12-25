@@ -582,8 +582,7 @@ bool p_is_type(Parser *p) {
   p->pos=saved;
   if(starts)return true;
   if (t.kind!=T_IDENT) return false;
-  Var *v=p_lookup(p,t.text);
-  return v && v->kind==V_TYPEDEF;
+  return p_is_typedef_name(p,t.text,t.hash);
 }
 enum { Q_CONST=1,Q_VOLATILE=2,Q_ATOMIC=4,Q_RESTRICT=8,Q_FS=16,Q_GS=32,Q_SEG=Q_FS|Q_GS };
 static void check_segment_qualifiers(Type *t,unsigned q,SrcLoc at){
@@ -1526,8 +1525,38 @@ static Type *apply(Shape *s,Type *base,bool default_ms_abi) {
   t->base=inner;t->count=s->count;t->vla_count=s->bound;t->vla_star=s->vla_star;
   t->incomplete=s->unspecified;return qualify(t,s->q);
 }
+static inline bool simple_decl_term(const Tok *t) {
+  return t->kind == T_PUNCT && t->text[1] == 0 &&
+         (t->text[0] == ';' || t->text[0] == ',' || t->text[0] == ')' ||
+          t->text[0] == '=' || t->text[0] == ':');
+}
 static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,FeAttrs **attrs_out,bool param) {
   const char *ignored=NULL;if(!name) name=&ignored; *name=NULL;
+  /* Fast path for the common unattributed `T x` and `T *x` declarators
+   * terminated directly by `; , ) = :`: skips zeroing Attrs/Chain/Shape
+   * stack buffers and attribute/shape passes on most locals and parameters. */
+  if(!decl_attrs[attr_bucket(base)] && !(p->options && p->options->parse_observe)) {
+    const Tok *t0=p_current(p);
+    if(t0->kind==T_IDENT && p->pos+1<p->len && simple_decl_term(&p->toks[p->pos+1]) &&
+       !type_keyword(p,t0->text) && !gnu_attribute(p)) {
+      p_check_c23_identifier(p,*t0);
+      *name=t0->text;
+      ++p->pos;
+      return base;
+    }
+    if(base->kind!=TY_POSIT && t0->kind==T_PUNCT && t0->text[0]=='*' &&
+       t0->text[1]==0 && p->pos+2<p->len) {
+      const Tok *t1=&p->toks[p->pos+1], *t2=&p->toks[p->pos+2];
+      if(t1->kind==T_IDENT && simple_decl_term(t2) && t2->text[0]!=':' &&
+         !type_keyword(p,t1->text) &&
+         !(t1->text[0]=='_' && (!strcmp(t1->text,"__attribute__")||!strcmp(t1->text,"__attribute")))) {
+        p_check_c23_identifier(p,*t1);
+        *name=t1->text;
+        p->pos+=2;
+        return fe_ptr(base);
+      }
+    }
+  }
   Attrs prefix={0};
   for(SpecAttr *r=decl_attrs[attr_bucket(base)];r;r=r->next)if(r->anchor==base && r->base){prefix=r->attrs;base=r->base;break;}
   parse_attributes(p,&prefix,false,NULL,&prefix.diagnostics,attrs_out?ALIAS_BRACKET_TYPE:ALIAS_TYPE);

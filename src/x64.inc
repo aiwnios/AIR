@@ -210,7 +210,12 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
 #endif
   /* Trace only: avoid forcing extra score replays in normal builds. */
   AirSchedStats tbaa_stats={0};
-  int tbaa_trace=getenv("AIR_TBAA_TRACE")!=NULL;
+  static int tbaa_trace_init = -1;
+  int tbaa_trace = __atomic_load_n(&tbaa_trace_init, __ATOMIC_ACQUIRE);
+  if (tbaa_trace < 0) {
+    tbaa_trace = getenv("AIR_TBAA_TRACE") != NULL ? 1 : 0;
+    __atomic_store_n(&tbaa_trace_init, tbaa_trace, __ATOMIC_RELEASE);
+  }
   ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode,
                                       tbaa_trace ? &tbaa_stats : NULL);
   if(tbaa_trace){

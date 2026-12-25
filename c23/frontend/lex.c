@@ -157,204 +157,533 @@ static const unsigned char lex_char_tab[256] = {
   ['u']=1,['v']=1,['w']=1,['x']=1,['y']=1,['z']=1,
 };
 
-Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool keep_comments) {
-  Source s=prepare(input); size_t i=0,line=0,bol=0; Tokens v={0}; bool spaced=false;
-  /* Pre-size token storage from source length (capped at 2M tokens) to avoid
-   * repeated realloc+memcpy+page-fault doublings on large TUs like sqlite3.c. */
-  if(s.length>=64) {
-    size_t est = s.length / 8;
-    if (est > (2u << 20)) est = 2u << 20;
-    fe_reserve_tokens(&v, est);
-  }
-  const char *text=s.borrowed?s.borrowed:s.text;
-  size_t next_line=s.count>1?s.off[1]:SIZE_MAX;
-  size_t line_start=0;
-  /* The config only depends on the dialect; extctx.loc is refreshed per
-   * token instead of rebuilding both structs in the loop. */
-  ExtIdCtx extctx={{path,0,0},assembler_cpp};
-  AirLexConfig cfg={.dialect=AIR_LEX_DIALECT_C23,.dollar_ident=!assembler_cpp,
-                    .ext_id=ext_idunit_cb,.ext_ctx=&extctx};
-  for(;;) {
-    while(next_line<=i) {
-      ++line;
-      line_start=next_line;
-      next_line=line+1<s.count?s.off[line+1]:SIZE_MAX;
+/* Single-table ASCII dispatch so fe_lex_source routes every common byte in
+ * one load + switch instead of cascading 10+ branch chains per token. */
+enum {
+  LD_SLOW = 0, LD_EOF, LD_SPACE, LD_NL, LD_SINGLE,
+  LD_EQOP, LD_BINOP, LD_HASH, LD_COLON, LD_DOT, LD_SLASH,
+  LD_DIGIT, LD_IDENT
+};
+static const unsigned char lex_dispatch[256] = {
+  [0] = LD_EOF,
+  [' '] = LD_SPACE, ['\t'] = LD_SPACE,
+  ['\n'] = LD_NL,
+  ['('] = LD_SINGLE, [')'] = LD_SINGLE, [';'] = LD_SINGLE, [','] = LD_SINGLE,
+  ['{'] = LD_SINGLE, ['}'] = LD_SINGLE, ['['] = LD_SINGLE, [']'] = LD_SINGLE,
+  ['~'] = LD_SINGLE, ['?'] = LD_SINGLE,
+  ['='] = LD_EQOP, ['!'] = LD_EQOP, ['*'] = LD_EQOP, ['^'] = LD_EQOP,
+  ['+'] = LD_BINOP, ['-'] = LD_BINOP, ['&'] = LD_BINOP, ['|'] = LD_BINOP,
+  ['#'] = LD_HASH, [':'] = LD_COLON, ['.'] = LD_DOT, ['/'] = LD_SLASH,
+  ['0'] = LD_DIGIT, ['1'] = LD_DIGIT, ['2'] = LD_DIGIT, ['3'] = LD_DIGIT, ['4'] = LD_DIGIT,
+  ['5'] = LD_DIGIT, ['6'] = LD_DIGIT, ['7'] = LD_DIGIT, ['8'] = LD_DIGIT, ['9'] = LD_DIGIT,
+  ['A'] = LD_IDENT, ['B'] = LD_IDENT, ['C'] = LD_IDENT, ['D'] = LD_IDENT, ['E'] = LD_IDENT,
+  ['F'] = LD_IDENT, ['G'] = LD_IDENT, ['H'] = LD_IDENT, ['I'] = LD_IDENT, ['J'] = LD_IDENT,
+  ['K'] = LD_IDENT, ['L'] = LD_IDENT, ['M'] = LD_IDENT, ['N'] = LD_IDENT, ['O'] = LD_IDENT,
+  ['P'] = LD_IDENT, ['Q'] = LD_IDENT, ['R'] = LD_IDENT, ['S'] = LD_IDENT, ['T'] = LD_IDENT,
+  ['U'] = LD_IDENT, ['V'] = LD_IDENT, ['W'] = LD_IDENT, ['X'] = LD_IDENT, ['Y'] = LD_IDENT,
+  ['Z'] = LD_IDENT, ['_'] = LD_IDENT,
+  ['a'] = LD_IDENT, ['b'] = LD_IDENT, ['c'] = LD_IDENT, ['d'] = LD_IDENT, ['e'] = LD_IDENT,
+  ['f'] = LD_IDENT, ['g'] = LD_IDENT, ['h'] = LD_IDENT, ['i'] = LD_IDENT, ['j'] = LD_IDENT,
+  ['k'] = LD_IDENT, ['l'] = LD_IDENT, ['m'] = LD_IDENT, ['n'] = LD_IDENT, ['o'] = LD_IDENT,
+  ['p'] = LD_IDENT, ['q'] = LD_IDENT, ['r'] = LD_IDENT, ['s'] = LD_IDENT, ['t'] = LD_IDENT,
+  ['u'] = LD_IDENT, ['v'] = LD_IDENT, ['w'] = LD_IDENT, ['x'] = LD_IDENT, ['y'] = LD_IDENT,
+  ['z'] = LD_IDENT,
+};
+
+/* Write a plain non-expanded token directly into destination storage without
+ * constructing and copying a 40-byte stack temporary on every token. */
+static inline void lex_write_tok(Tok *t, uint8_t kind, uint32_t hash,
+                                 const char *text, const char *path,
+                                 unsigned line, unsigned col, bool spaced) {
+  t->kind = kind;
+  t->pack = 0;
+  t->x64_isa = 0;
+  t->spaced = spaced;
+  t->source_start = 0;
+  t->system_header = 0;
+  t->has_spelling = 0;
+  t->hash = hash;
+  t->text = text;
+  t->loc.path = path;
+  t->loc.line = line;
+  t->loc.column = col;
+  t->expansion_line = 0;
+  t->expansion_column = 0;
+}
+
+void fe_lex_cursor_init(FeLexCursor *c, const char *path, const char *input,
+                        bool assembler_cpp, bool keep_comments) {
+  Source s = prepare(input);
+  *c = (FeLexCursor){
+      .path = path,
+      .text = s.borrowed ? s.borrowed : s.text,
+      .owned_text = s.text,
+      .line_off = s.off,
+      .line_count = s.count,
+      .length = s.length,
+      .i = 0,
+      .line = 0,
+      .line_start = 0,
+      .next_line = s.count > 1 ? s.off[1] : SIZE_MAX,
+      .borrowed = s.borrowed != NULL,
+      .assembler_cpp = assembler_cpp,
+      .keep_comments = keep_comments,
+      .eof = false,
+  };
+}
+
+void fe_lex_cursor_free(FeLexCursor *c) {
+  free(c->owned_text);
+  free(c->line_off);
+  c->owned_text = NULL;
+  c->line_off = NULL;
+}
+
+static inline bool lex_macro_filter_hit(const uint32_t *filter,
+                                        unsigned words_mask, uint32_t h) {
+  uint32_t m = (UINT32_C(1) << (h & 31u)) | (UINT32_C(1) << ((h >> 16) & 31u));
+  return (filter[(h >> 5) & words_mask] & m) == m;
+}
+
+bool fe_lex_next_line(FeLexCursor *cur, Tokens *dst,
+                      const uint32_t *macro_filter, unsigned filter_words_mask,
+                      bool *line_clean, unsigned *end_line_out) {
+  if (cur->eof) return false;
+  const char *path = cur->path;
+  const char *text = cur->text;
+  const bool borrowed = cur->borrowed;
+  const bool keep_comments = cur->keep_comments;
+  size_t i = cur->i, line = cur->line, line_start = cur->line_start;
+  size_t next_line = cur->next_line;
+  size_t bol = dst->len;
+  bool spaced = false;
+  bool clean = true;
+  /* Keep dst write cursor in local registers across the ASCII fast path so the
+   * compiler does not reload dst->data/len/cap on every single token. */
+  Tok *out_cur = dst->data + dst->len;
+  Tok *out_end = dst->data + dst->cap;
+#define LEX_NEXT_SLOT(slot_out) do { \
+    if (out_cur == out_end) { \
+      dst->len = (size_t)(out_cur - dst->data); \
+      (slot_out) = fe_grow_tokens(dst); \
+      out_cur = dst->data + dst->len; \
+      out_end = dst->data + dst->cap; \
+    } else { \
+      (slot_out) = out_cur++; \
+    } \
+  } while (0)
+  for (;;) {
+    if (!borrowed) {
+      while (next_line <= i) {
+        ++line;
+        line_start = next_line;
+        next_line = line + 1 < cur->line_count ? cur->line_off[line + 1] : SIZE_MAX;
+      }
     }
-    SrcLoc loc={path,(unsigned)line+1,(unsigned)(i-line_start)+1};
-    const char *p=text+i,*q=p; unsigned char c=(unsigned char)*p;
-    if(!c) {
-      if(v.len && v.data[v.len-1].kind!=T_NL) fe_push(&v,(Tok){.kind=T_NL,.text="\n",.loc=loc});
-      fe_push(&v,(Tok){.kind=T_EOF,.text="",.loc=loc}); break;
-    }
-    /* Inline ASCII fast-path for spaces, newlines, unambiguous single-char
-     * punctuators, and plain ASCII identifiers (avoids external air_lex_scan
-     * calls on ~85% of tokens in C headers and source files). */
-    if(c==' ' || c=='\t') {
-      do { ++i; } while(text[i]==' ' || text[i]=='\t');
-      spaced=true; continue;
-    }
-    if(c=='\n') {
-      fe_push(&v,(Tok){.kind=T_NL,.text="\n",.loc=loc});
+    const char *p = text + i, *q = p;
+    unsigned char c = (unsigned char)*p;
+    switch (lex_dispatch[c]) {
+    case LD_SPACE:
+      do { ++i; } while (text[i] == ' ' || text[i] == '\t');
+      spaced = true;
+      continue;
+    case LD_NL: {
+      unsigned nl_line = (unsigned)line + 1;
       ++i;
-      if(s.borrowed){ ++line; line_start=i; }
-      bol=v.len; spaced=false; continue;
-    }
-    if(c=='(' || c==')' || c==';' || c==',' || c=='{' || c=='}' ||
-       c=='[' || c==']' || c=='~') {
-      Tok *t=fe_append_token(&v);
-      *t=(Tok){.kind=T_PUNCT,.text=single_byte_text[c],.loc=loc,.spaced=spaced};
-      ++i; spaced=false; continue;
-    }
-    /* High-frequency C operators & single-byte punctuators when unambiguous. */
-    if(c=='=' || c=='!' || c=='*' || c=='^') {
-      if(p[1]=='=') {
-        static const char *const eq2[4]={"==","!=","*=","^="};
-        int idx=c=='='?0:c=='!'?1:c=='*'?2:3;
-        Tok *t=fe_append_token(&v);
-        *t=(Tok){.kind=T_PUNCT,.text=eq2[idx],.loc=loc,.spaced=spaced};
-        i+=2; spaced=false; continue;
+      if (borrowed) { ++line; line_start = i; }
+      size_t cur_len = (size_t)(out_cur - dst->data);
+      if (cur_len > bol) {
+        dst->len = cur_len;
+        cur->i = i; cur->line = line; cur->line_start = line_start;
+        cur->next_line = next_line;
+        if (line_clean) *line_clean = clean;
+        if (end_line_out) *end_line_out = nl_line;
+        return true;
       }
-      Tok *t=fe_append_token(&v);
-      *t=(Tok){.kind=T_PUNCT,.text=single_byte_text[c],.loc=loc,.spaced=spaced};
-      ++i; spaced=false; continue;
+      spaced = false;
+      continue;
     }
-    if(c=='+' || c=='-' || c=='&' || c=='|') {
-      unsigned char c1=(unsigned char)p[1];
-      if(c1!=c && c1!='=' && !(c=='-' && c1=='>')) {
-        Tok *t=fe_append_token(&v);
-        *t=(Tok){.kind=T_PUNCT,.text=single_byte_text[c],.loc=loc,.spaced=spaced};
-        ++i; spaced=false; continue;
+    case LD_EOF: {
+      size_t cur_len = (size_t)(out_cur - dst->data);
+      dst->len = cur_len;
+      cur->i = i; cur->line = line; cur->line_start = line_start;
+      cur->next_line = next_line;
+      cur->eof = true;
+      if (cur_len > bol) {
+        if (line_clean) *line_clean = clean;
+        if (end_line_out) *end_line_out = (unsigned)line + 1;
+        return true;
       }
-      if(c=='-' && c1=='>') {
-        Tok *t=fe_append_token(&v);
-        *t=(Tok){.kind=T_PUNCT,.text="->",.loc=loc,.spaced=spaced};
-        i+=2; spaced=false; continue;
+      return false;
+    }
+    case LD_SINGLE: {
+      Tok *t; LEX_NEXT_SLOT(t);
+      lex_write_tok(t, T_PUNCT, 0, single_byte_text[c], path,
+                    (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
+      ++i; spaced = false; continue;
+    }
+    case LD_EQOP: {
+      unsigned ln = (unsigned)line + 1, col = (unsigned)(i - line_start) + 1;
+      Tok *t; LEX_NEXT_SLOT(t);
+      if (p[1] == '=') {
+        static const char *const eq2[4] = {"==", "!=", "*=", "^="};
+        int idx = c == '=' ? 0 : c == '!' ? 1 : c == '*' ? 2 : 3;
+        lex_write_tok(t, T_PUNCT, 0, eq2[idx], path, ln, col, spaced);
+        i += 2; spaced = false; continue;
       }
+      lex_write_tok(t, T_PUNCT, 0, single_byte_text[c], path, ln, col, spaced);
+      ++i; spaced = false; continue;
     }
-    if(c=='#' && p[1]!='#') {
-      Tok *t=fe_append_token(&v);
-      *t=(Tok){.kind=T_PUNCT,.text=single_byte_text['#'],.loc=loc,.spaced=spaced};
-      ++i; spaced=false; continue;
-    }
-    if(c==':' && p[1]!=':' && p[1]!='>') {
-      Tok *t=fe_append_token(&v);
-      *t=(Tok){.kind=T_PUNCT,.text=single_byte_text[':'],.loc=loc,.spaced=spaced};
-      ++i; spaced=false; continue;
-    }
-    if(c=='.' && !(p[1]>='0' && p[1]<='9') && p[1]!='.') {
-      Tok *t=fe_append_token(&v);
-      *t=(Tok){.kind=T_PUNCT,.text=single_byte_text['.'],.loc=loc,.spaced=spaced};
-      ++i; spaced=false; continue;
-    }
-    if(c=='/' && !keep_comments) {
-      if(p[1]=='/') {
-        const char *nl=strchr(p+2,'\n');
-        i=nl?(size_t)(nl-text):s.length;
-        spaced=true; continue;
+    case LD_BINOP: {
+      unsigned char c1 = (unsigned char)p[1];
+      if (c1 != c && c1 != '=' && !(c == '-' && c1 == '>')) {
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_PUNCT, 0, single_byte_text[c], path,
+                      (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
+        ++i; spaced = false; continue;
       }
-      if(p[1]=='*') {
-        const char *cur=p+2;
-        for(;;) {
-          const char *st=strchr(cur,'*');
-          if(!st) fe_error(loc,"unterminated block comment");
-          if(st[1]=='/') { cur=st+2; break; }
-          cur=st+1;
+      if (c == '-' && c1 == '>') {
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_PUNCT, 0, "->", path,
+                      (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
+        i += 2; spaced = false; continue;
+      }
+      break;
+    }
+    case LD_HASH:
+      if (p[1] != '#') {
+        if ((size_t)(out_cur - dst->data) == bol) clean = false;
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_PUNCT, 0, single_byte_text['#'], path,
+                      (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
+        ++i; spaced = false; continue;
+      }
+      break;
+    case LD_COLON:
+      if (p[1] != ':' && p[1] != '>') {
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_PUNCT, 0, single_byte_text[':'], path,
+                      (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
+        ++i; spaced = false; continue;
+      }
+      break;
+    case LD_DOT:
+      if (!(p[1] >= '0' && p[1] <= '9') && p[1] != '.') {
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_PUNCT, 0, single_byte_text['.'], path,
+                      (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
+        ++i; spaced = false; continue;
+      }
+      break;
+    case LD_SLASH:
+      if (!keep_comments) {
+        if (p[1] == '/') {
+          const char *nl = strchr(p + 2, '\n');
+          i = nl ? (size_t)(nl - text) : cur->length;
+          spaced = true; continue;
         }
-        if(s.borrowed) {
-          const char *from=p+2,*nl;
-          while((nl=memchr(from,'\n',(size_t)(cur-from)))!=NULL) {
-            ++line; from=nl+1; line_start=(size_t)(from-text);
+        if (p[1] == '*') {
+          const char *cc = p + 2;
+          for (;;) {
+            const char *st = strchr(cc, '*');
+            if (!st)
+              fe_error((SrcLoc){path, (unsigned)line + 1, (unsigned)(i - line_start) + 1},
+                       "unterminated block comment");
+            if (st[1] == '/') { cc = st + 2; break; }
+            cc = st + 1;
           }
+          if (borrowed) {
+            const char *from = p + 2, *nl;
+            while ((nl = memchr(from, '\n', (size_t)(cc - from))) != NULL) {
+              ++line; from = nl + 1; line_start = (size_t)(from - text);
+            }
+          }
+          i = (size_t)(cc - text); spaced = true; continue;
         }
-        i=(size_t)(cur-text); spaced=true; continue;
       }
-    }
-    if(lex_char_tab[c]==2) {
-      q=p+1;
-      while(lex_char_tab[(unsigned char)*q]) ++q;
-      unsigned char stop=(unsigned char)*q;
-      if(stop!='.' && stop!='\'' && stop!='+' && stop!='-' && stop<128) {
-        size_t len=(size_t)(q-p);
-        Tok *t=fe_append_token(&v);
-        *t=(Tok){.kind=T_NUMBER,.text=len==1?single_byte_text[c]:fe_spell_save(p,len),
-                 .loc=loc,.spaced=spaced};
-        i+=len; spaced=false; continue;
+      break;
+    case LD_DIGIT: {
+      q = p + 1;
+      while (lex_char_tab[(unsigned char)*q]) ++q;
+      unsigned char stop = (unsigned char)*q;
+      if (stop != '.' && stop != '\'' && stop != '+' && stop != '-' && stop < 128) {
+        size_t len = (size_t)(q - p);
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_NUMBER, 0,
+                      len == 1 ? single_byte_text[c] : fe_spell_save(p, len),
+                      path, (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
+        i += len; spaced = false; continue;
       }
+      break;
     }
-    if(lex_char_tab[c]==1) {
-      q=p+1;
-      while(lex_char_tab[(unsigned char)*q]) ++q;
-      unsigned char stop=(unsigned char)*q;
-      size_t len=(size_t)(q-p);
-      if(stop<128 && stop!='\\' && stop!='$' &&
-         !(len<=2 && (stop=='\'' || stop=='"'))) {
-        Tok *t=fe_append_token(&v);
-        *t=(Tok){.kind=T_IDENT,.text=len==1?single_byte_text[c]:fe_spell_save(p,len),
-                 .loc=loc,.spaced=spaced};
-        i+=len; spaced=false; continue;
+    case LD_IDENT: {
+      uint32_t h = (2166136261u ^ c) * 16777619u;
+      q = p + 1;
+      unsigned char ch;
+      while (lex_char_tab[(ch = (unsigned char)*q)]) {
+        h = (h ^ ch) * 16777619u;
+        ++q;
       }
+      unsigned char stop = ch;
+      size_t len = (size_t)(q - p);
+      if (stop < 128 && stop != '\\' && stop != '$' &&
+          !(len <= 2 && (stop == '\'' || stop == '"'))) {
+        /* Only '__*' builtins and '_Pragma' trigger special PP handling without
+         * a user macro; single-underscore identifiers need only the Bloom check. */
+        if (clean && macro_filter &&
+            ((c == '_' && (p[1] == '_' || (len == 7 && memcmp(p, "_Pragma", 7) == 0))) ||
+             lex_macro_filter_hit(macro_filter, filter_words_mask, h)))
+          clean = false;
+        Tok *t; LEX_NEXT_SLOT(t);
+        lex_write_tok(t, T_IDENT, h,
+                      len == 1 ? single_byte_text[c] : fe_intern_ident(p, len, h),
+                      path, (unsigned)line + 1, (unsigned)(i - line_start) + 1, spaced);
+        i += len; spaced = false; continue;
+      }
+      break;
     }
-    extctx.loc=loc;
+    default: break;
+    }
+    /* Sync local cursor back before slow-path air_lex_scan / contextual_header. */
+    dst->len = (size_t)(out_cur - dst->data);
+    SrcLoc loc = {path, (unsigned)line + 1, (unsigned)(i - line_start) + 1};
+    ExtIdCtx extctx = {loc, cur->assembler_cpp};
+    AirLexConfig cfg = {.dialect = AIR_LEX_DIALECT_C23,
+                        .dollar_ident = !cur->assembler_cpp,
+                        .ext_id = ext_idunit_cb,
+                        .ext_ctx = &extctx};
     AirLexToken tk;
-    air_lex_scan(p,&cfg,&tk);
-    if(tk.kind==AIR_LEX_SPACE) { i+=tk.len; spaced=true; continue; }
-    if(tk.kind==AIR_LEX_NEWLINE) {
-      fe_push(&v,(Tok){.kind=T_NL,.text="\n",.loc=loc});
+    air_lex_scan(p, &cfg, &tk);
+    if (tk.kind == AIR_LEX_SPACE) { i += tk.len; spaced = true; continue; }
+    if (tk.kind == AIR_LEX_NEWLINE) {
+      unsigned nl_line = (unsigned)line + 1;
       ++i;
-      if(s.borrowed){ ++line; line_start=i; }
-      bol=v.len; spaced=false; continue;
+      if (borrowed) { ++line; line_start = i; }
+      if (dst->len > bol) {
+        cur->i = i; cur->line = line; cur->line_start = line_start;
+        cur->next_line = next_line;
+        if (line_clean) *line_clean = clean;
+        if (end_line_out) *end_line_out = nl_line;
+        return true;
+      }
+      spaced = false;
+      continue;
     }
-    if(tk.kind==AIR_LEX_COMMENT) {
-      if(tk.flags&AIR_LEX_F_UNTERMINATED)fe_error(loc,"unterminated block comment");
-      if(keep_comments) fe_push(&v,(Tok){.kind=T_COMMENT,.text=fe_spell_save(p,tk.len),.loc=loc,.spaced=spaced});
-      /* C23 tokens other than block comments stop before a newline.
-         For borrowed text, count those hidden newlines at the consumer. */
-      if(s.borrowed && p[1]=='*'){
-        const char *end=p+tk.len,*from=p,*nl;
-        while((nl=memchr(from,'\n',(size_t)(end-from)))!=NULL){
-          ++line; from=nl+1; line_start=(size_t)(from-text);
+    if (tk.kind == AIR_LEX_COMMENT) {
+      if (tk.flags & AIR_LEX_F_UNTERMINATED) fe_error(loc, "unterminated block comment");
+      if (keep_comments) {
+        clean = false;
+        fe_push(dst, (Tok){.kind = T_COMMENT, .text = fe_spell_save(p, tk.len),
+                           .loc = loc, .spaced = spaced});
+        out_cur = dst->data + dst->len; out_end = dst->data + dst->cap;
+      }
+      if (borrowed && p[1] == '*') {
+        const char *end = p + tk.len, *from = p, *nl;
+        while ((nl = memchr(from, '\n', (size_t)(end - from))) != NULL) {
+          ++line; from = nl + 1; line_start = (size_t)(from - text);
         }
       }
-      i+=tk.len; spaced=!keep_comments; continue;
+      i += tk.len; spaced = !keep_comments; continue;
     }
-    if ((c=='<' || c=='"') && contextual_header(&v,bol)) {
-      unsigned char closer=c=='<'?'>':'"';
-      for (q=p+1; *q && *q!='\n' && *q!=closer; ++q) {}
-      if (*q==closer && q!=p+1) {
-        size_t len=(size_t)(q+1-p);
-        fe_push(&v,(Tok){.kind=T_HEADER,.text=fe_spell_save(p,len),.loc=loc,.spaced=spaced});
-        i+=len; spaced=false; continue;
+    if ((c == '<' || c == '"') && contextual_header(dst, bol)) {
+      unsigned char closer = c == '<' ? '>' : '"';
+      for (q = p + 1; *q && *q != '\n' && *q != closer; ++q) {}
+      if (*q == closer && q != p + 1) {
+        size_t len = (size_t)(q + 1 - p);
+        fe_push(dst, (Tok){.kind = T_HEADER, .text = fe_spell_save(p, len),
+                           .loc = loc, .spaced = spaced});
+        out_cur = dst->data + dst->len; out_end = dst->data + dst->cap;
+        i += len; spaced = false; continue;
       }
     }
     TokenKind kind;
-    bool extended=false;
-    size_t n=0;
-    q=p+tk.len;
-    switch(tk.kind) {
+    bool extended = false;
+    size_t n = 0;
+    q = p + tk.len;
+    switch (tk.kind) {
     case AIR_LEX_IDENT:
-      kind=T_IDENT;
-      extended=(tk.flags&AIR_LEX_F_EXTENDED_IDENT)!=0;
+      kind = T_IDENT;
+      extended = (tk.flags & AIR_LEX_F_EXTENDED_IDENT) != 0;
       break;
-    case AIR_LEX_NUMBER: kind=T_NUMBER; break;
-    case AIR_LEX_STRING: kind=T_STRING; break;
-    case AIR_LEX_CHARACTER: kind=T_CHARACTER; break;
-    case AIR_LEX_PUNCT: kind=T_PUNCT; break;
+    case AIR_LEX_NUMBER: kind = T_NUMBER; break;
+    case AIR_LEX_STRING: kind = T_STRING; break;
+    case AIR_LEX_CHARACTER: kind = T_CHARACTER; break;
+    case AIR_LEX_PUNCT: kind = T_PUNCT; break;
     case AIR_LEX_OTHER:
-      /* A non-ASCII byte that is not an identifier unit: keep the original
-         behavior of consuming one decoded UTF-8 character as punctuation. */
-      kind=T_PUNCT;
-      { uint32_t u; n=decode(p,&u); if(!n)fe_error(loc,"invalid UTF-8 sequence"); q=p+n; }
+      kind = T_PUNCT;
+      { uint32_t u; n = decode(p, &u); if (!n) fe_error(loc, "invalid UTF-8 sequence"); q = p + n; }
       break;
-    default: kind=T_PUNCT; break; /* EOF was handled above. */
+    default: kind = T_PUNCT; break;
     }
-    size_t len=(size_t)(q-p);
-    Tok *t=fe_append_token(&v);
-    *t=(Tok){.kind=kind,.loc=loc,.spaced=spaced};
-    if(extended)validate_name(t,p,len);
-    if(!t->text)t->text=len==1 && c<128 ? single_byte_text[c] : fe_spell_save(p,len);
-    i+=len; spaced=false;
+    size_t len = (size_t)(q - p);
+    Tok *t = fe_append_token(dst);
+    out_cur = dst->data + dst->len; out_end = dst->data + dst->cap;
+    *t = (Tok){.kind = (uint8_t)kind, .loc = loc, .spaced = spaced};
+    if (extended) validate_name(t, p, len);
+    if (!t->text) {
+      if (len == 1 && c < 128) t->text = single_byte_text[c];
+      else if (kind == T_IDENT) {
+        uint32_t h = 2166136261u;
+        for (size_t k = 0; k < len; ++k) h = (h ^ (unsigned char)p[k]) * 16777619u;
+        t->hash = h;
+        t->text = fe_intern_ident(p, len, h);
+      } else t->text = fe_spell_save(p, len);
+    }
+    if (kind == T_IDENT) {
+      if (!t->hash) t->hash = fe_name_hash(t->text);
+      if (clean && macro_filter &&
+          ((t->text[0] == '_' && (t->text[1] == '_' || strcmp(t->text, "_Pragma") == 0)) ||
+           lex_macro_filter_hit(macro_filter, filter_words_mask, t->hash)))
+        clean = false;
+    } else if (kind == T_PUNCT && clean) {
+      if ((dst->len == bol + 1 && fe_eq(*t, "#")) ||
+          t->text[0] == '\'' || t->text[0] == '"')
+        clean = false;
+    }
+    i += len; spaced = false;
   }
-  free(s.text); free(s.off); return v;
+#undef LEX_NEXT_SLOT
+}
+
+/* Skip non-directive lines inside inactive #if/#ifdef branches without
+ * interning identifiers or allocating tokens. Block comments and quoted
+ * literals are still scanned so a '#' inside them cannot prematurely match a
+ * conditional directive, and nested #if/#else/#endif lines are lexed normally. */
+bool fe_lex_skip_inactive_line(FeLexCursor *cur, Tokens *dst, unsigned *end_line_out) {
+  if (cur->eof) return false;
+  const char *text = cur->text;
+  const bool borrowed = cur->borrowed;
+  size_t i = cur->i, line = cur->line, line_start = cur->line_start;
+  size_t next_line = cur->next_line;
+  for (;;) {
+    /* Advance past leading spaces, tabs, blank lines, and comments at BOL. */
+    bool bol_comment_hit = false;
+    for (;;) {
+      if (!borrowed) {
+        while (next_line <= i) {
+          ++line; line_start = next_line;
+          next_line = line + 1 < cur->line_count ? cur->line_off[line + 1] : SIZE_MAX;
+        }
+      }
+      unsigned char c = (unsigned char)text[i];
+      if (c == ' ' || c == '\t' || c == '\v' || c == '\f') { ++i; continue; }
+      if (c == '\n') {
+        ++i;
+        if (borrowed) { ++line; line_start = i; }
+        bol_comment_hit = false;
+        continue;
+      }
+      if (c == 0) {
+        cur->i = i; cur->line = line; cur->line_start = line_start;
+        cur->next_line = next_line; cur->eof = true;
+        return false;
+      }
+      if (c == '/' && text[i + 1] == '/') {
+        const char *nl = strchr(text + i + 2, '\n');
+        i = nl ? (size_t)(nl - text) : cur->length;
+        continue;
+      }
+      if (c == '/' && text[i + 1] == '*') {
+        const char *cc = text + i + 2;
+        for (;;) {
+          const char *st = strchr(cc, '*');
+          if (!st)
+            fe_error((SrcLoc){cur->path, (unsigned)line + 1, (unsigned)(i - line_start) + 1},
+                     "unterminated block comment");
+          if (st[1] == '/') { cc = st + 2; break; }
+          cc = st + 1;
+        }
+        if (borrowed) {
+          const char *from = text + i + 2, *nl;
+          while ((nl = memchr(from, '\n', (size_t)(cc - from))) != NULL) {
+            ++line; from = nl + 1; line_start = (size_t)(from - text);
+          }
+        }
+        i = (size_t)(cc - text);
+        bol_comment_hit = true;
+        continue;
+      }
+      /* A '#' (or '%:' digraph) at line start (ignoring whitespace/comments
+       * unless -C keep_comments) may be a conditional directive; delegate to
+       * fe_lex_next_line so pp.c sees the exact directive tokens. */
+      if ((!bol_comment_hit || !cur->keep_comments) &&
+          (c == '#' || (c == '%' && text[i + 1] == ':'))) {
+        cur->i = i; cur->line = line; cur->line_start = line_start;
+        cur->next_line = next_line;
+        return fe_lex_next_line(cur, dst, NULL, 0, NULL, end_line_out);
+      }
+      break;
+    }
+    /* Non-directive line in an inactive branch: skip to newline while
+     * respecting block comments and string/character literals. */
+    for (;;) {
+      unsigned char c = (unsigned char)text[i];
+      if (c == '\n') {
+        ++i;
+        if (borrowed) { ++line; line_start = i; }
+        break;
+      }
+      if (c == 0) {
+        cur->i = i; cur->line = line; cur->line_start = line_start;
+        cur->next_line = next_line; cur->eof = true;
+        return false;
+      }
+      if (c == '/' && text[i + 1] == '/') {
+        const char *nl = strchr(text + i + 2, '\n');
+        i = nl ? (size_t)(nl - text) : cur->length;
+        continue;
+      }
+      if (c == '/' && text[i + 1] == '*') {
+        const char *cc = text + i + 2;
+        for (;;) {
+          const char *st = strchr(cc, '*');
+          if (!st)
+            fe_error((SrcLoc){cur->path, (unsigned)line + 1, (unsigned)(i - line_start) + 1},
+                     "unterminated block comment");
+          if (st[1] == '/') { cc = st + 2; break; }
+          cc = st + 1;
+        }
+        if (borrowed) {
+          const char *from = text + i + 2, *nl;
+          while ((nl = memchr(from, '\n', (size_t)(cc - from))) != NULL) {
+            ++line; from = nl + 1; line_start = (size_t)(from - text);
+          }
+        }
+        i = (size_t)(cc - text);
+        continue;
+      }
+      if (c == '"' || c == '\'') {
+        unsigned char q = c;
+        ++i;
+        while (text[i] && text[i] != '\n') {
+          if (text[i] == '\\' && text[i + 1] && text[i + 1] != '\n') { i += 2; continue; }
+          if ((unsigned char)text[i] == q) { ++i; break; }
+          ++i;
+        }
+        continue;
+      }
+      ++i;
+    }
+  }
+}
+
+Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool keep_comments) {
+  FeLexCursor cur;
+  fe_lex_cursor_init(&cur, path, input, assembler_cpp, keep_comments);
+  Tokens v = {0};
+  if (cur.length >= 64) {
+    size_t est = cur.length / 5 + 64;
+    if (est > 2600000u) est = 2600000u;
+    fe_reserve_tokens(&v, est);
+  }
+  unsigned nl_line = 1;
+  while (fe_lex_next_line(&cur, &v, NULL, 0, NULL, &nl_line)) {
+    lex_write_tok(fe_append_token(&v), T_NL, 0, "\n", path, nl_line, 1, false);
+  }
+  lex_write_tok(fe_append_token(&v), T_EOF, 0, "", path, (unsigned)cur.line + 1,
+                (unsigned)(cur.i - cur.line_start) + 1, false);
+  fe_lex_cursor_free(&cur);
+  return v;
 }
 
 Tokens fe_lex_mode(const char *path,const char *input,bool assembler_cpp) {

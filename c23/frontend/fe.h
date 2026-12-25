@@ -113,6 +113,27 @@ void *fe_alloc(size_t bytes);
 char *fe_copy(const char *text,size_t bytes);
 extern char *fe_spell_cur, *fe_spell_end;
 char *fe_spell_alloc_slow(size_t bytes);
+/* Interned identifier record allocated inline in the spelling arena so hash,
+ * length, and NUL-terminated bytes share one cache line, while the open-
+ * addressed table holds 8-byte pointers (2x denser in L1/L2). Inlining the
+ * first probe avoids a cross-TU call on ~90% of ASCII identifiers. */
+typedef struct {
+  uint32_t hash;
+  uint32_t len;
+  char text[];
+} FeIdentEntry;
+extern FeIdentEntry **fe_ident_tab;
+extern size_t fe_ident_mask;
+const char *fe_intern_ident_slow(const char *text,size_t bytes,uint32_t hash);
+static inline const char *fe_intern_ident(const char *text,size_t bytes,uint32_t hash) {
+  if (fe_ident_tab) {
+    const FeIdentEntry *e = fe_ident_tab[(size_t)hash & fe_ident_mask];
+    if (e && e->hash == hash && e->len == (uint32_t)bytes &&
+        memcmp(e->text, text, bytes) == 0)
+      return e->text;
+  }
+  return fe_intern_ident_slow(text, bytes, hash);
+}
 char *fe_read(const char *filename);
 FILE *fe_open_output(const char *filename);
 Tok *fe_grow_tokens(Tokens *v);
@@ -176,6 +197,28 @@ static inline unsigned fe_posit_repr_builtin(Tok t,bool *into) {
   return t.text[19]=='3'?32:64;
 }
 /* Lex has significant newlines and appends exactly one EOF. PP output no NL. */
+/* Line-by-line lexer cursor so pp.c can stream clean non-directive lines
+ * directly into the preprocessed output vector without materializing a
+ * full-TU raw token array (~60 MiB saved on sqlite3.c). */
+typedef struct {
+  const char *path;
+  const char *text;
+  char *owned_text;
+  size_t *line_off;
+  size_t line_count, length, i, line, line_start, next_line;
+  bool borrowed, assembler_cpp, keep_comments, eof;
+} FeLexCursor;
+void fe_lex_cursor_init(FeLexCursor *c, const char *path, const char *input,
+                        bool assembler_cpp, bool keep_comments);
+void fe_lex_cursor_free(FeLexCursor *c);
+bool fe_lex_next_line(FeLexCursor *c, Tokens *dst,
+                      const uint32_t *macro_filter, unsigned filter_words_mask,
+                      bool *line_clean, unsigned *end_line_out);
+/* Fast skip for inactive #if/#ifdef branches: advances past non-directive lines
+ * without interning identifiers or building Tok records, while respecting block
+ * comments and string/char literals so a '#' inside them cannot close the branch.
+ * Returns false at EOF, or lexes the next '#' directive line into `dst`. */
+bool fe_lex_skip_inactive_line(FeLexCursor *c, Tokens *dst, unsigned *end_line_out);
 Tokens fe_lex(const char *path,const char *input);
 Tokens fe_lex_mode(const char *path,const char *input,bool assembler_cpp);
 Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool keep_comments);
@@ -418,6 +461,9 @@ bool p_file_scope(Parser *p);
 void p_enter(Parser *p);
 void p_leave(Parser *p);
 Var *p_lookup(Parser *p, const char *name);
+Var *p_lookup_hashed(Parser *p, const char *name, uint32_t hash);
+Var *p_lookup_view_hashed(Parser *p, const char *name, uint32_t hash, Type **view);
+bool p_is_typedef_name(Parser *p, const char *name, uint32_t hash);
 Var *p_lookup_view(Parser *p,const char *name,Type **type);
 const char *p_use_label(Parser *p,Tok name);
 Var *p_implicit_function(Parser *p,Tok name,Type **view);

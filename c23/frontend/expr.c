@@ -1970,7 +1970,7 @@ static Expr *primary(Parser *p){
                 return integer(t.loc,fe_basic(TY_NULLPTR,64),0);
             }
         }
-        Type *view=NULL;Var *v=p_lookup_view(p,t.text,&view);
+        Type *view=NULL;Var *v=p_lookup_view_hashed(p,t.text,t.hash,&view);
         if(v&&v->kind==V_AUTO_PENDING){
             fe_semantic_error(t.loc,"underspecified '%s' referenced in its initializer",t.text);
             return integer(t.loc,sint(),0);

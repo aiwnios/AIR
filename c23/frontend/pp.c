@@ -60,7 +60,6 @@ struct Macro {
   Tokens body;
   int *ops; /* Parallel to body, with nonnegative parameter ordinals. */
   SrcLoc definition;
-  Macro *next;
 };
 typedef struct Guard {
   const char *key, *name;
@@ -81,16 +80,18 @@ typedef struct X64OptionEntry {
   struct X64OptionEntry *next;
 } X64OptionEntry;
 #define NBUCKET 8191
-enum { MACRO_FILTER_BITS = 32768 };
+enum { MACRO_FILTER_WORDS = 1024 };
 typedef struct {
   TokenPool *pool;
   TokenBlock *free_blocks;
   HiddenBlock *hidden_blocks;
   Hidden *hidden_next, *hidden_end, *hidden_cache[HIDE_BUCKETS];
-  Macro *table[NBUCKET];
-  /* Inline zero-initialized two-bit blocked filter avoids touching the
-     much larger macro table for typical non-macro identifiers. */
-  uint64_t macro_filter[MACRO_FILTER_BITS / 64];
+  /* Flat open-addressed macro table (no linked-list bucket chaining) paired
+   * with a 1024 x 32-bit blocked Bloom filter so non-macro identifiers reject
+   * in one L1 load without touching the larger macro table. */
+  Macro **macros;
+  size_t macro_cap, macro_len;
+  uint32_t macro_filter[MACRO_FILTER_WORDS];
   Guard *guards[NBUCKET];
   FeOptions *opt;
   Strs once, poisoned;
@@ -103,6 +104,7 @@ typedef struct {
   const char *date_text, *time_text;
   unsigned pack;
   unsigned counter, depth, prescan_depth;
+  bool bad_quote;
   const char *byte_spellings[256];
   enum { TEST_NONE, TEST_IF, TEST_EMBED } testing;
   bool invalid_if, system_header, primary_source;
@@ -151,46 +153,128 @@ static char *join(const char *a, const char *b) {
 static Tok synth(Tok source, TokenKind k, const char *s) {
   source.kind = k;
   source.text = s;
+  /* Recompute hash when synthesizing/pasting an identifier so macro_filter
+   * and parser lookups never probe with the source token's stale hash. */
+  source.hash = (k == T_IDENT) ? fe_name_hash(s) : 0;
   source.has_spelling = false;
   return source;
 }
 static unsigned hashname(const char *s) {
   return fe_name_hash(s) % NBUCKET;
 }
-static Macro **findslot_hash(PP *p, const char *s, uint32_t hash) {
-  Macro **r = &p->table[hash % NBUCKET];
-  while (*r && ((*r)->name_hash != hash || strcmp((*r)->name, s)))
-    r = &(*r)->next;
-  return r;
+static void grow_macros(PP *p) {
+  size_t ncap = p->macro_cap ? p->macro_cap * 2 : 1024;
+  if (ncap > SIZE_MAX / sizeof(Macro *))
+    fe_error((SrcLoc){0}, "macro table overflow");
+  Macro **ntab = fe_alloc(ncap * sizeof(Macro *));
+  size_t mask = ncap - 1;
+  for (size_t i = 0; i < p->macro_cap; ++i) {
+    Macro *m = p->macros[i];
+    if (!m) continue;
+    size_t idx = (size_t)m->name_hash & mask;
+    while (ntab[idx]) idx = (idx + 1) & mask;
+    ntab[idx] = m;
+  }
+  free(p->macros);
+  p->macros = ntab;
+  p->macro_cap = ncap;
 }
-static Macro **findslot(PP *p, const char *s) {
-  return findslot_hash(p, s, fe_name_hash(s));
+static Macro *find_macro_hash(const PP *p, const char *s, uint32_t hash) {
+  if (!p->macro_cap) return NULL;
+  size_t mask = p->macro_cap - 1;
+  size_t idx = (size_t)hash & mask;
+  /* Interned identifiers share a canonical spelling pointer, so pointer
+   * identity avoids strcmp on macro hits while hash+strcmp handles pasted
+   * or synthesized spellings. */
+  for (;;) {
+    Macro *m = p->macros[idx];
+    if (!m) return NULL;
+    if (m->name == s || (m->name_hash == hash && strcmp(m->name, s) == 0))
+      return m;
+    idx = (idx + 1) & mask;
+  }
 }
-/* Use a second bit in the same 64-bit word: a blocked Bloom filter, not
- * another dependent table load. Keep the existing bucket selection and full
- * FNV spelling hash so the chain order and exact name equality do not change.
- * Both bits are monotonic, including undef, redefine and push/pop restore. */
-static uint64_t macro_mask(uint32_t hash) {
-  return (UINT64_C(1) << (hash & 63)) | (UINT64_C(1) << (hash >> 26));
+static Macro *find_macro(const PP *p, const char *s) {
+  return find_macro_hash(p, s, fe_name_hash(s));
+}
+/* Backward-shift deletion keeps the open-addressed table tombstone-free so
+ * long probe runs never build up across #undef / #pragma pop_macro churn. */
+static bool remove_macro(PP *p, const char *s) {
+  if (!p->macro_cap) return false;
+  uint32_t hash = fe_name_hash(s);
+  size_t mask = p->macro_cap - 1;
+  size_t idx = (size_t)hash & mask;
+  for (;;) {
+    Macro *m = p->macros[idx];
+    if (!m) return false;
+    if (m->name == s || (m->name_hash == hash && strcmp(m->name, s) == 0))
+      break;
+    idx = (idx + 1) & mask;
+  }
+  size_t hole = idx;
+  for (;;) {
+    idx = (idx + 1) & mask;
+    Macro *m = p->macros[idx];
+    if (!m) {
+      p->macros[hole] = NULL;
+      p->macro_len--;
+      return true;
+    }
+    size_t home = (size_t)m->name_hash & mask;
+    if (((idx - home) & mask) >= ((idx - hole) & mask)) {
+      p->macros[hole] = m;
+      hole = idx;
+    }
+  }
+}
+/* Blocked 32-bit Bloom filter: two bits inside one 32-bit word keep false
+ * positives low with a single cache-line read. Monotonic across #undef. */
+static inline uint32_t macro_mask(uint32_t hash) {
+  return (UINT32_C(1) << (hash & 31u)) | (UINT32_C(1) << ((hash >> 16) & 31u));
+}
+static inline unsigned macro_word(uint32_t hash) {
+  return (hash >> 5) & (MACRO_FILTER_WORDS - 1);
+}
+static inline bool macro_filter_hit(const PP *p, uint32_t hash) {
+  uint32_t mask = macro_mask(hash);
+  return (p->macro_filter[macro_word(hash)] & mask) == mask;
+}
+static Macro *lookup_tok(PP *p, const Tok *t) {
+  uint32_t hash = t->hash ? t->hash : fe_name_hash(t->text);
+  if (!macro_filter_hit(p, hash))
+    return NULL;
+  return find_macro_hash(p, t->text, hash);
 }
 static Macro *lookup(PP *p, const char *s) {
   uint32_t hash = fe_name_hash(s);
-  unsigned word = (hash & (MACRO_FILTER_BITS - 1)) / 64;
-  uint64_t mask = macro_mask(hash);
-  if ((p->macro_filter[word] & mask) != mask)
+  if (!macro_filter_hit(p, hash))
     return NULL;
-  return *findslot_hash(p, s, hash);
+  return find_macro_hash(p, s, hash);
 }
 static void install(PP *p, Macro *m) {
   uint32_t hash = fe_name_hash(m->name);
   /* Never clear bits on #undef: a different name can share this bit.
      Redefinition and push_macro/pop_macro all use this installation path. */
-  p->macro_filter[(hash & (MACRO_FILTER_BITS - 1)) / 64] |= macro_mask(hash);
+  p->macro_filter[macro_word(hash)] |= macro_mask(hash);
   m->name_hash = hash;
-  Macro **r = findslot_hash(p, m->name, hash);
-  if (*r)
-    m->next = (*r)->next;
-  *r = m;
+  if (!p->macro_cap || p->macro_len * 10 >= p->macro_cap * 6)
+    grow_macros(p);
+  size_t mask = p->macro_cap - 1;
+  size_t idx = (size_t)hash & mask;
+  for (;;) {
+    Macro *cur = p->macros[idx];
+    if (!cur) {
+      p->macros[idx] = m;
+      p->macro_len++;
+      return;
+    }
+    if (cur->name == m->name ||
+        (cur->name_hash == hash && strcmp(cur->name, m->name) == 0)) {
+      p->macros[idx] = m;
+      return;
+    }
+    idx = (idx + 1) & mask;
+  }
 }
 static bool has(Hidden *h, const char *s) {
   for (; h; h = h->next)
@@ -669,7 +753,7 @@ static void set_x64_isa(PP *p,unsigned isa) {
     if(!(changed&bit))continue;
     const char *name=x64_options[i].macro;
     if(isa&bit)from_string(p,join(name," 1"));
-    else {Macro **entry=findslot(p,name);if(*entry)*entry=(*entry)->next;}
+    else remove_macro(p,name);
   }
 }
 /* Apply only a completely recognized option list; never enable a subset of
@@ -736,11 +820,8 @@ static void pragma(PP *p, Tok *v, size_t n, SrcLoc loc) {
       }
       if (!contains(&p->poisoned, v[i].text))
         fe_strpush(&p->poisoned, v[i].text);
-      Macro **slot = findslot(p, v[i].text);
-      if (*slot) {
+      if (remove_macro(p, v[i].text))
         fe_warn(loc, "poisoning existing macro '%s'", v[i].text);
-        *slot = (*slot)->next;
-      }
     }
     return;
   }
@@ -751,30 +832,28 @@ static void pragma(PP *p, Tok *v, size_t n, SrcLoc loc) {
       fe_error(loc, "malformed macro save/restore pragma");
     PpScratch scratch;
     char *name = destring(&scratch, v[2]);
-    Macro **slot = findslot(p, name);
+    Macro *existing = find_macro(p, name);
     if (push) {
       SavedMacro *m = fe_alloc(sizeof *m);
       m->name = scratch_take(&scratch, name);
-      m->definition = *slot;
+      m->definition = existing;
       m->next = p->saved;
       p->saved = m;
     } else {
       SavedMacro **s = &p->saved;
       while (*s && strcmp((*s)->name, name))
         s = &(*s)->next;
-      scratch_release(&scratch, name);
       if (*s) {
         SavedMacro *old = *s;
         *s = old->next;
-        if (*slot)
-          *slot = (*slot)->next;
+        remove_macro(p, name);
         if (old->definition) {
           Macro *restore = fe_alloc(sizeof *restore);
           *restore = *old->definition;
-          restore->next = NULL;
           install(p, restore);
         }
       }
+      scratch_release(&scratch, name);
     }
     return;
   }
@@ -1216,7 +1295,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
         continue;
       }
     }
-    Macro *m = tp->kind == T_IDENT ? lookup(p, tp->text) : NULL;
+    Macro *m = tp->kind == T_IDENT ? lookup_tok(p, tp) : NULL;
     /* All special identifiers below start with '_'. A user macro of
        the same name still takes precedence, even when hidden. */
     bool special = !m && tp->kind == T_IDENT && tp->text[0] == '_';
@@ -1404,7 +1483,7 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
             for(const char *q=u.text+2;*q;++q){
               *w++=*q;if(*q=='*'&&q[1]=='/')*w++=' ';
             }
-            *w++='*';*w++='/';*w=0;u.text=text;
+            *w++='*';*w++='/';*w=0;u.text=text;u.hash=0;
           }
           put(p, &a[idx].raw, &u, rest->hide);
           continue;
@@ -1600,7 +1679,7 @@ static void define(PP *p, Tok *ts, size_t count, SrcLoc loc, bool internal) {
       m->ops[j] = replacement_op(m, m->body.data[j]);
   }
   check_replacement(p, m, m->body.data, m->ops, m->body.len, false);
-  Macro *old = *findslot(p, m->name);
+  Macro *old = find_macro(p, m->name);
   if (old && !internal && !same_definition(old, m)) {
     if (p->opt->pedantic_errors)
       fe_semantic_error(m->definition, "%s redefined", m->name);
@@ -2436,7 +2515,7 @@ static void flush(PP *p, Seq *pending, Tokens *out) {
     }
     *fe_append_token(out) = *t;
   }
-  if(bad_quote)exit(1);
+  if(bad_quote) p->bad_quote = true;
   if(asm_cpp)
     fe_push(out,(Tok){.kind=T_NL,.text="\n"});
   *pending = (Seq){0};
@@ -2494,46 +2573,112 @@ static void embed(PP *p, const char *file, EmbedArgs r, Tok t, Tokens *out) {
     fe_push(out, n->t);
   (void)p;
 }
-/* A guard may be undefined later. Cache only the proven outer condition,
- * and lookup the macro on every inclusion; this differs from #pragma once. */
-static const char *outer_guard(Tokens l) {
-  const char *guard = NULL;
-  unsigned depth = 0;
-  bool closed = false;
-  for (size_t i = 0; i < l.len && l.data[i].kind != T_EOF;) {
-    size_t b = i;
-    while (i < l.len && l.data[i].kind != T_NL && l.data[i].kind != T_EOF)
-      i++;
-    size_t n = i - b;
-    Tok *v = l.data + b;
-    if (i < l.len && l.data[i].kind == T_NL)
-      i++;
-    if (!n)
-      continue;
-    if (closed)
-      return NULL;
-    if (!guard) {
-      if (n != 3 || !fe_eq(v[0], "#") || !fe_eq(v[1], "ifndef") ||
-          v[2].kind != T_IDENT)
-        return NULL;
-      guard = v[2].text;
-      depth = 1;
+/* Incremental include-guard tracker updated one logical line at a time so
+ * headers can be streamed via FeLexCursor without materializing a full-file
+ * lex vector just for outer_guard(). */
+typedef struct {
+  const char *name;
+  unsigned depth;
+  bool closed, bad;
+} GuardScan;
+
+static inline void guard_scan_line(GuardScan *gs, const Tok *v, size_t n) {
+  if (gs->bad || !n) return;
+  if (gs->closed) { gs->bad = true; return; }
+  if (!gs->name) {
+    if (n != 3 || !fe_eq(v[0], "#") || !fe_eq(v[1], "ifndef") ||
+        v[2].kind != T_IDENT) {
+      gs->bad = true;
+      return;
+    }
+    gs->name = v[2].text;
+    gs->depth = 1;
+    return;
+  }
+  if (n < 2 || !fe_eq(v[0], "#")) return;
+  Tok op = v[1];
+  if (fe_eq(op, "if") || fe_eq(op, "ifdef") || fe_eq(op, "ifndef"))
+    gs->depth++;
+  else if (fe_eq(op, "endif")) {
+    if (!--gs->depth) gs->closed = true;
+  } else if (gs->depth == 1 && (fe_eq(op, "else") || fe_eq(op, "elif") ||
+                                fe_eq(op, "elifdef") || fe_eq(op, "elifndef")))
+    gs->bad = true;
+}
+
+/* Flat zero-linked-list fast path for active non-directive lines whose only
+ * macros are non-recursive simple object-like macros (e.g. SQLITE_OK, NULL,
+ * SQLITE_PRIVATE) or Bloom-filter false positives. Avoids PToken allocation,
+ * linked-list construction, expand(), and flush() on the vast majority of
+ * macro-bearing lines in real C code. */
+static bool expand_line_flat(PP *p, const Tok *d, size_t n, Tokens *out) {
+  if (p->poisoned.len)
+    return false;
+  /* Cache per-token macro hits from the validation pass so the emission pass
+   * never repeats hash-table probes on the same line. */
+  Macro *hits_inline[64];
+  Macro **hits = n <= 64 ? hits_inline : NULL;
+  size_t out_n = 0;
+  for (size_t j = 0; j < n; ++j) {
+    if (hits) hits[j] = NULL;
+    uint8_t k = d[j].kind;
+    if (k == T_PUNCT && (d[j].text[0] == '\'' || d[j].text[0] == '"'))
+      return false;
+    if (k != T_IDENT) {
+      out_n++;
       continue;
     }
-    if (n < 2 || !fe_eq(v[0], "#"))
+    if (d[j].text[0] == '_' &&
+        (d[j].text[1] == '_' || strcmp(d[j].text, "_Pragma") == 0))
+      return false;
+    Macro *m = lookup_tok(p, &d[j]);
+    if (!m) {
+      out_n++;
       continue;
-    Tok op = v[1];
-    if (fe_eq(op, "if") || fe_eq(op, "ifdef") || fe_eq(op, "ifndef"))
-      depth++;
-    else if (fe_eq(op, "endif")) {
-      if (!--depth)
-        closed = true;
-    } else if (depth == 1 && (fe_eq(op, "else") || fe_eq(op, "elif") ||
-                              fe_eq(op, "elifdef") || fe_eq(op, "elifndef")))
-      return NULL;
+    }
+    if (m->fn || m->var || m->body.len > 8 ||
+        m == p->date_macro || m == p->time_macro || m == p->timestamp_macro)
+      return false;
+    for (size_t b = 0; b < m->body.len; ++b) {
+      const Tok *bt = &m->body.data[b];
+      if (bt->kind == T_PUNCT &&
+          (fe_token_eq(bt, "##") || bt->text[0] == '\'' || bt->text[0] == '"'))
+        return false;
+      if (bt->kind == T_IDENT) {
+        uint32_t bh = bt->hash ? bt->hash : fe_name_hash(bt->text);
+        if ((bt->text[0] == '_' &&
+             (bt->text[1] == '_' || strcmp(bt->text, "_Pragma") == 0)) ||
+            macro_filter_hit(p, bh))
+          return false;
+      }
+    }
+    if (hits) hits[j] = m;
+    out_n += m->body.len;
   }
-  return closed ? guard : NULL;
+  if (!out_n)
+    return true;
+  fe_reserve_tokens(out, out_n);
+  Tok *w = out->data + out->len;
+  for (size_t j = 0; j < n; ++j) {
+    Macro *m = hits ? hits[j] : (d[j].kind == T_IDENT ? lookup_tok(p, &d[j]) : NULL);
+    if (m) {
+      for (size_t b = 0; b < m->body.len; ++b) {
+        Tok t = m->body.data[b];
+        t.loc = d[j].loc;
+        t.expansion_line = d[j].loc.line;
+        t.expansion_column = d[j].loc.column;
+        t.system_header = d[j].system_header;
+        if (b == 0) t.spaced = d[j].spaced;
+        *w++ = t;
+      }
+      continue;
+    }
+    *w++ = d[j];
+  }
+  out->len = (size_t)(w - out->data);
+  return true;
 }
+
 static Guard *guarded(PP *p, const char *key) {
   Guard *g = p->guards[hashname(key)];
   for (; g; g = g->next)
@@ -2567,55 +2712,120 @@ static void process(PP *p, const char *path, const char *input, int idir,
   p->timestamp = NULL;
   p->system_header = inherit_system || (idir >= 0 && (size_t)idir >=
       p->opt->quote_dirs.len + p->opt->include_dirs.len);
-  /* Release raw source buffers right after lexing: every token spelling is
-   * already copied into the stable spelling arena or .rodata. */
+  /* Stream lexing line-by-line instead of materializing a full-file raw token
+   * array (~60 MiB saved on sqlite3.c). Keep `owned` alive until the cursor is
+   * freed because prepare() borrows clean UTF-8/LF buffers directly. */
   char *owned = input ? NULL : fe_read(path);
-  Tokens lex = fe_lex_source(path, owned ? owned : input,
-                             p->opt->assembler_cpp, p->opt->keep_comments);
-  free(owned);
-  if (!g) {
-    unsigned k = hashname(key);
-    g = fe_alloc(sizeof *g);
-    g->key = key;
-    g->name = outer_guard(lex);
-    g->next = p->guards[k];
-    p->guards[k] = g;
+  FeLexCursor cur;
+  fe_lex_cursor_init(&cur, path, owned ? owned : input,
+                     p->opt->assembler_cpp, p->opt->keep_comments);
+  /* Pre-size the PP output vector once for the primary TU so clean lines
+   * lex directly into `out` without 15+ doubling realloc+page-fault cycles. */
+  if (primary && cur.length >= 64) {
+    size_t est = cur.length / 5 + 64;
+    if (est > 2600000u) est = 2600000u;
+    fe_reserve_tokens(out, est);
   }
+  bool track_guard = (!g && !primary);
+  GuardScan gs = {0};
+  Tokens line_buf = {0};
   IfLevel *condstack = NULL;
   Seq pending = {0};
   unsigned parens = 0;
   const char *logical = path;
   int64_t delta = 0;
-  for (size_t i = 0; i < lex.len && lex.data[i].kind != T_EOF;) {
+  for (;;) {
     /* An unfinished macro invocation may span conditional directives. Never
      * recycle its nodes until flush has copied the tokens into the output. */
     if (!pending.first) {
       local.active = NULL;
       local.next = local.end = NULL;
     }
-    size_t start = i;
-    while (i < lex.len && lex.data[i].kind != T_NL && lex.data[i].kind != T_EOF)
-      i++;
-    unsigned physical =
-        start < i ? lex.data[i - 1].loc.line : lex.data[i].loc.line;
-    size_t n = i - start;
-    Tok *d = lex.data + start;
-    /* The lexer already set the physical path/line and a clear system flag.
-     * Raw source (the common case) needs no second full write of each line. */
-    if (logical != path || delta || p->system_header) {
-      for (size_t j = 0; j < n; ++j) {
-        d[j].loc.path = logical;
-        d[j].system_header = p->system_header;
-        d[j].loc.line = (unsigned)((int64_t)d[j].loc.line + delta);
+    bool active = !condstack || condstack->active;
+    bool stamp_loc = (logical != path || delta || p->system_header);
+    bool clean = false;
+    unsigned physical = 1;
+    Tok *d = NULL;
+    size_t n = 0;
+    /* Direct zero-copy fast path: lex active non-directive lines straight into
+     * `out`. If the line turns out to be a directive or hits the macro filter,
+     * move only that single line into `line_buf` and rewind `out->len`. */
+    if (active && !p->opt->assembler_cpp && !p->pack && !p->x64_isa &&
+        !p->poisoned.len && !p->opt->keep_comments && !pending.first && !stamp_loc) {
+      size_t start = out->len;
+      if (!fe_lex_next_line(&cur, out, p->macro_filter, MACRO_FILTER_WORDS - 1,
+                            &clean, &physical))
+        break;
+      n = out->len - start;
+      if (track_guard)
+        guard_scan_line(&gs, out->data + start, n);
+      if (clean)
+        continue;
+      line_buf.len = 0;
+      fe_reserve_tokens(&line_buf, n);
+      memcpy(line_buf.data, out->data + start, n * sizeof(Tok));
+      line_buf.len = n;
+      out->len = start;
+      d = line_buf.data;
+      if (!fe_eq(d[0], "#") && expand_line_flat(p, d, n, out))
+        continue;
+    } else if (!active && !p->opt->assembler_cpp) {
+      /* Inactive #if/#ifdef branch: skip non-directive lines without interning
+       * identifiers or constructing Tok records (~30% of sqlite3.c). */
+      line_buf.len = 0;
+      if (!fe_lex_skip_inactive_line(&cur, &line_buf, &physical))
+        break;
+      n = line_buf.len;
+      d = line_buf.data;
+      if (track_guard)
+        guard_scan_line(&gs, d, n);
+    } else {
+      line_buf.len = 0;
+      if (!fe_lex_next_line(&cur, &line_buf, p->macro_filter,
+                            MACRO_FILTER_WORDS - 1, &clean, &physical))
+        break;
+      n = line_buf.len;
+      d = line_buf.data;
+      if (track_guard)
+        guard_scan_line(&gs, d, n);
+      if (stamp_loc) {
+        for (size_t j = 0; j < n; ++j) {
+          d[j].loc.path = logical;
+          d[j].system_header = p->system_header;
+          d[j].loc.line = (unsigned)((int64_t)d[j].loc.line + delta);
+        }
       }
-    }
-    if (i < lex.len && lex.data[i].kind == T_NL) {
-      physical = lex.data[i].loc.line;
-      i++;
+      if (active && !p->opt->assembler_cpp && !p->pack && !p->x64_isa &&
+          !p->poisoned.len && !p->opt->keep_comments && !fe_eq(d[0], "#")) {
+        if (pending.first && !parens && !fe_eq(d[0], "(")) {
+          bool d0_may_expand = false;
+          if (d[0].kind == T_IDENT) {
+            uint32_t h0 = d[0].hash ? d[0].hash : fe_name_hash(d[0].text);
+            d0_may_expand =
+                (d[0].text[0] == '_' &&
+                 (d[0].text[1] == '_' || strcmp(d[0].text, "_Pragma") == 0)) ||
+                macro_filter_hit(p, h0);
+          }
+          if (!d0_may_expand) {
+            flush(p, &pending, out);
+            local.active = NULL;
+            local.next = local.end = NULL;
+          }
+        }
+        if (!pending.first) {
+          if (clean) {
+            fe_reserve_tokens(out, n);
+            memcpy(out->data + out->len, d, n * sizeof(Tok));
+            out->len += n;
+            continue;
+          }
+          if (expand_line_flat(p, d, n, out))
+            continue;
+        }
+      }
     }
     if (!n)
       continue;
-    bool active = !condstack || condstack->active;
     if (!fe_eq(d[0], "#")) {
       if (active) {
         if (pending.last)
@@ -2732,9 +2942,7 @@ static void process(PP *p, const char *path, const char *input, int idir,
         fe_error(op.loc, "#undef expects an identifier");
       if (!check_macro_name(p, d[0]))
         continue;
-      Macro **r = findslot(p, d[0].text);
-      if (*r)
-        *r = (*r)->next;
+      remove_macro(p, d[0].text);
     } else if (fe_eq(op, "include") || fe_eq(op, "include_next") ||
                fe_eq(op, "embed") || fe_eq(op, "import")) {
       bool isembed = fe_eq(op, "embed"), angle = false;
@@ -2881,9 +3089,18 @@ static void process(PP *p, const char *path, const char *input, int idir,
   /* Two expansions of the same single-line header have equal file/line
      coordinates. Preserve the inclusion boundary for textual -E output. */
   if(out->len>first_output)out->data[first_output].source_start=true;
-  /* Definitions and output own their Tok records, not this source vector.
-   * Their spelling and path pointers refer to independent stable storage. */
-  free(lex.data);
+  if (track_guard) {
+    unsigned k = hashname(key);
+    g = fe_alloc(sizeof *g);
+    g->key = key;
+    g->name = (!gs.bad && gs.closed) ? gs.name : NULL;
+    g->next = p->guards[k];
+    p->guards[k] = g;
+  }
+  /* Definitions and output own their Tok records, not this cursor or buffer. */
+  free(line_buf.data);
+  fe_lex_cursor_free(&cur);
+  free(owned);
   p->pool = parent_pool;
   if (local.first) {
     TokenBlock *tail = local.first;
@@ -2923,15 +3140,12 @@ void fe_dump_macros(FILE *out) {
   PP *p = dump_state;
   if (!p)
     return;
-  size_t count = 0;
-  for (size_t i = 0; i < NBUCKET; ++i)
-    for (Macro *m = p->table[i]; m; m = m->next)
-      count++;
+  size_t count = p->macro_len;
   Macro **items = fe_alloc((count ? count : 1) * sizeof(*items));
   size_t used = 0;
-  for (size_t i = 0; i < NBUCKET; ++i)
-    for (Macro *m = p->table[i]; m; m = m->next)
-      items[used++] = m;
+  for (size_t i = 0; i < p->macro_cap; ++i)
+    if (p->macros[i])
+      items[used++] = p->macros[i];
   macro_sort(items, count);
   for (size_t i = 0; i < count; ++i) {
     Macro *m = items[i];
@@ -3480,10 +3694,10 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   }
   from_string(p, "__DATE__");
   from_string(p, "__TIME__");
-  p->date_macro = *findslot(p, "__DATE__");
-  p->time_macro = *findslot(p, "__TIME__");
+  p->date_macro = find_macro(p, "__DATE__");
+  p->time_macro = find_macro(p, "__TIME__");
   from_string(p, "__TIMESTAMP__");
-  p->timestamp_macro = *findslot(p, "__TIMESTAMP__");
+  p->timestamp_macro = find_macro(p, "__TIMESTAMP__");
   set_x64_isa(p,options->x64_isa);
   /* Target predefines come before the user's interleaved -D/-U list. */
   for (size_t pass = 0; pass < 2; ++pass) {
@@ -3496,8 +3710,7 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
         continue;
       }
       if (undef) {
-        Macro **slot = findslot(p, s);
-        if (*slot) *slot = (*slot)->next;
+        remove_macro(p, s);
       } else {
         const char *eq = strchr(s, '=');
         from_string(p, eq ? join(join(fe_spell_save(s, (size_t)(eq-s)), " "), eq+1)
@@ -3527,7 +3740,9 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
     free(p->hidden_blocks);
     p->hidden_blocks = previous;
   }
+  if (p->bad_quote) exit(1);
   dump_state = options->dump_macros ? p : NULL;
+  if (!options->dump_macros) { free(p->macros); p->macros = NULL; p->macro_cap = 0; }
   SrcLoc eof = out.len ? out.data[out.len - 1].loc : (SrcLoc){path, 1, 1};
   fe_push(&out, (Tok){.kind=T_EOF,.text="",.loc=eof});
   return out;
