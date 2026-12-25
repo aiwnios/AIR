@@ -2968,9 +2968,14 @@ static unsigned sched_accept_or_revert(unsigned *order_out, unsigned n,
                                        int is_apter64, AirSchedStats *stats) {
   int ex_before = rp_excess((int)before_gpr, (int)before_fpr, t);
   int ex_after = rp_excess((int)after_gpr, (int)after_fpr, t);
-  if (ex_after > ex_before ||
-      (ex_after == ex_before && after_cyc > before_cyc &&
-       (after_gpr + after_fpr) >= (before_gpr + before_fpr))) {
+  /* Prefer identity on ties: an equal-score permutation saves zero cycles and
+   * zero registers while risking x86 cmp+jcc macrofusion and memory folding. */
+  int better = (ex_after < ex_before) ||
+               (ex_after == ex_before &&
+                (after_cyc < before_cyc ||
+                 (after_cyc == before_cyc &&
+                  (after_gpr + after_fpr) < (before_gpr + before_fpr))));
+  if (!better) {
     for (unsigned i = 0; i < n; i++) order_out[i] = i;
     after_gpr = before_gpr;
     after_fpr = before_fpr;
@@ -4086,17 +4091,20 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
   }
 
   uint8_t in_loop_buf[256];
-  uint8_t *in_loop = f->nb <= sizeof in_loop_buf ? in_loop_buf : (uint8_t *)calloc(f->nb, 1);
+  uint8_t *in_loop = f->nb <= sizeof in_loop_buf ? in_loop_buf : (uint8_t *)malloc(f->nb);
   if (!in_loop) return 0;
-  if (in_loop == in_loop_buf) memset(in_loop_buf, 0, f->nb);
-  unsigned max_blk_len = 0;
-  for (unsigned k = 0; k < f->nb; k++) {
+  /* Reverse suffix-min computes the exact backward-edge loop span mask
+   * (exists k >= i with backward JMP/JNZ target[k] <= i) plus max_blk_len
+   * in Theta(B) time and O(1) extra space instead of O(B^2). */
+  unsigned max_blk_len = 0, min_tgt = f->nb;
+  for (unsigned k = f->nb; k-- > 0;) {
     const AirBlock *b = &f->block[k];
     unsigned len = b->end - b->start;
     if (len > max_blk_len) max_blk_len = len;
-    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target <= k) {
-      for (unsigned j = b->target; j <= k; j++) in_loop[j] = 1;
-    }
+    if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) &&
+        b->target <= k && b->target < min_tgt)
+      min_tgt = b->target;
+    in_loop[k] = (min_tgt <= k) ? 1u : 0u;
   }
   if (max_blk_len < 4) { if (in_loop != in_loop_buf) free(in_loop); return 1; }
 
@@ -4165,7 +4173,10 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
       }
       is_hot = (cnt > entry_cnt) || (cnt >= 4 && in_loop[k]) || (cnt >= 16);
     } else {
-      is_hot = in_loop[k] || (f->is_aot && mode >= AIR_SCHED_MODE_FULL);
+      /* Decouple loop hotness from f->is_aot in EGRAPH mode so cold AOT
+       * setup/error blocks still get AEGraph peepholes but skip O(n^2) list
+       * scheduling on OoO targets; AIR_SCHED_MODE_FULL keeps explicit full AOT. */
+      is_hot = in_loop[k] || (f->is_aot && mode == AIR_SCHED_MODE_FULL);
     }
 
     if (mode == AIR_SCHED_MODE_FAST && !is_hot && len > 64) {
@@ -4254,8 +4265,14 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
         unsigned we = ws + win_max < reg_end ? ws + win_max : reg_end;
         unsigned wlen = we - ws;
         if (wlen < 4) continue;
-        if (mode == AIR_SCHED_MODE_FAST && wlen <= SCHED_WINDOW_FAST &&
-            !tgt->hazard_certs) {
+        /* On OoO targets in EGRAPH mode, cold non-loop blocks already got
+         * AA/RLE and AEGraph peepholes above; skip the O(n^2) list scheduler
+         * on cold setup/error blocks (keeps hot loops + in-order + FULL). */
+        if (!tgt->prefer_latency && mode == AIR_SCHED_MODE_EGRAPH && !is_hot)
+          continue;
+        if ((mode == AIR_SCHED_MODE_FAST ||
+             (!tgt->prefer_latency && mode == AIR_SCHED_MODE_EGRAPH)) &&
+            wlen <= SCHED_WINDOW_FULL && !tgt->hazard_certs) {
           /* Compute peak live GPR/FPR pressure across this window in O(wlen).
            * On OoO superscalar targets (!prefer_latency: x86-64, AArch64, s390x),
            * hardware register renaming and the ROB already hide multi-cycle
@@ -4266,7 +4283,7 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
            * In-order / VLIW targets (prefer_latency: RV64, E2K) still schedule
            * whenever multi-cycle ops are present. */
           int has_multi_cycle = 0;
-          uint8_t die_g[SCHED_WINDOW_FAST] = {0}, die_f[SCHED_WINDOW_FAST] = {0};
+          uint8_t die_g[SCHED_WINDOW_FULL] = {0}, die_f[SCHED_WINDOW_FULL] = {0};
           int live_g = 0, live_f = 0, peak_g = 0, peak_f = 0;
           unsigned wlo = b->start + ws, whi = b->start + we;
           for (unsigned idx = 0; idx < wlen; idx++) {
@@ -4313,11 +4330,6 @@ int air_schedule_with_target(AirFunction *f, AirAllocation *alloc,
             continue;
           }
         }
-        /* On OoO targets in EGRAPH mode, cold non-loop blocks already got
-         * AA/RLE and AEGraph peepholes above; skip the O(n^2) list scheduler
-         * on cold setup/error blocks (keeps hot loops + in-order + FULL). */
-        if (!tgt->prefer_latency && mode == AIR_SCHED_MODE_EGRAPH && !is_hot)
-          continue;
         unsigned skipped_before = stats ? stats->cert_edges_skipped : 0;
         unsigned cyc = 0;
         unsigned *cyc_ptr = (tgt->hazard_certs && k < tgt->nhazard_certs) ? &cyc : NULL;

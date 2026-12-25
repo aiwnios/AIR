@@ -108,7 +108,7 @@ static int *x64g_pool_alloc(X64GNodes *g, unsigned count) {
 
 static int x64g_nodes_add(X64GNodes *g, int cls) {
   if (g->len == g->cap) {
-    unsigned nc = g->cap ? g->cap * 2 : 256;
+    unsigned nc = g->cap ? g->cap * 2 : 64;
     X64GNode *p = (X64GNode *)realloc(g->n, (size_t)nc * sizeof *p);
     if (!p) return -1;
     g->n = p;

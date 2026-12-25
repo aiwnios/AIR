@@ -208,7 +208,7 @@ static inline int air_sccp_edge(const AirFunction *f, const AirBlock *b,
 }
 
 /* Bounded SCCP. Returns the number of rewritten values. */
-static AirSccpStats air_sccp(AirFunction *f) {
+static inline AirSccpStats air_sccp(AirFunction *f) {
   AirSccpStats st = {0};
   if (!f || !air_can_schedule(f) || f->nb > AIR_CFG_MAX_BLOCKS ||
       f->nvars > AIR_SCCP_MAX_VARS || f->nb > 64)
@@ -358,7 +358,7 @@ static inline int air_sccp_indirect_edge(AirSccpIndirectWork *w,unsigned to,
   return 1;
 }
 
-static AirSccpStats air_sccp_indirect(AirFunction *f) {
+static inline AirSccpStats air_sccp_indirect(AirFunction *f) {
   AirSccpStats st={0};
   if(!f||!f->nb||f->nb>AIR_INDIRECT_SCCP_BLOCKS||f->nvars>AIR_INDIRECT_SCCP_VARS||
      (size_t)f->nb*f->nvars>AIR_INDIRECT_SCCP_CELLS||f->x64_cfi||f->x64_debug||

@@ -1318,7 +1318,9 @@ static void *tier_promote_t2_impl(AirTierEntry *te, int from_t0, AirTierPromoteR
     }
   }
   if (ok) {
-    AirSchedMode sm = tier_resolve_sched_mode(te->t2_sched_mode, AIR_SCHED_MODE_EGRAPH);
+    AirSchedMode sm = tier_resolve_sched_mode(
+        te->t2_sched_mode,
+        te->target_arch == AIR_TARGET_E2K ? AIR_SCHED_MODE_OFF : AIR_SCHED_MODE_EGRAPH);
     if (sm != AIR_SCHED_MODE_OFF)
       ok = air_schedule(opt_f, &alloc, te->target_arch, sm, &stats.sched);
   }
@@ -1590,7 +1592,9 @@ static void *tier_promote_t3_reason(AirTierEntry *te, AirTierPromoteReason reaso
     }
   }
   if (ok) {
-    AirSchedMode sm = tier_resolve_sched_mode(te->t3_sched_mode, AIR_SCHED_MODE_EGRAPH);
+    AirSchedMode sm = tier_resolve_sched_mode(
+        te->t3_sched_mode,
+        te->target_arch == AIR_TARGET_E2K ? AIR_SCHED_MODE_OFF : AIR_SCHED_MODE_EGRAPH);
     if (sm != AIR_SCHED_MODE_OFF)
       ok = air_schedule(opt_f, &alloc, te->target_arch, sm, &stats.sched);
   }
@@ -1671,7 +1675,9 @@ static int tier_prepare_body(const AirTierObserver *obs, AirTarget target, int s
       ok = air_optimize_target(opt_f, &alloc, 1);
   }
   if (ok) {
-    AirSchedMode sm = tier_resolve_sched_mode(sched_mode, AIR_SCHED_MODE_FAST);
+    AirSchedMode sm = tier_resolve_sched_mode(
+        sched_mode,
+        target == AIR_TARGET_E2K ? AIR_SCHED_MODE_OFF : AIR_SCHED_MODE_FAST);
     if (sm != AIR_SCHED_MODE_OFF)
       ok = air_schedule(opt_f, &alloc, target, sm, &body.stats.sched);
   }
