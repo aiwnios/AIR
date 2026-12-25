@@ -224,18 +224,33 @@ def main():
         assert "vmulps" in dis_avx2 and "vaddps" in dis_avx2, f"AVX2 vec_fma_loop missing ymm ops:\n{dis_avx2}"
         assert "vzeroupper" in dis_avx2, f"AVX2 vec_fma_loop missing vzeroupper:\n{dis_avx2}"
 
-        # Verify AArch64 ldp/stp pairing
-        obj_a64 = root / "a64.o"
-        run([aircc, "--target=aarch64-linux-gnu", "-O3", "-c", str(src), "-o", str(obj_a64)])
+        # Verify AArch64 ldp/stp pairing using a header-free freestanding snippet
+        # (works on runners without an aarch64 sysroot), plus full qemu-aarch64
+        # execution when cross-toolchain + qemu are installed.
+        a64_free = root / "a64_free.c"
+        a64_free.write_text(
+            "struct Pair { unsigned long a, b, c, d; double x, y; };\n"
+            "void wr(struct Pair *p, unsigned long a, unsigned long b, unsigned long c, unsigned long d, double x, double y) {\n"
+            "  p->a = a; p->b = b; p->c = c; p->d = d; p->x = x; p->y = y;\n"
+            "}\n"
+            "unsigned long rd(const struct Pair *p, double *o) {\n"
+            "  *o = p->x + p->y; return p->a + p->b + p->c + p->d;\n"
+            "}\n"
+        )
+        obj_a64_free = root / "a64_free.o"
+        run([aircc, "--target=aarch64-linux-gnu", "-ffreestanding", "-O3", "-c",
+             str(a64_free), "-o", str(obj_a64_free)])
         if shutil.which("aarch64-linux-gnu-objdump"):
-            dis_a64 = run(["aarch64-linux-gnu-objdump", "-d", str(obj_a64)]).stdout
+            dis_a64 = run(["aarch64-linux-gnu-objdump", "-d", str(obj_a64_free)]).stdout
             assert re.search(r"\bstp\b", dis_a64) and re.search(r"\bldp\b", dis_a64), \
                 "AArch64 object missing stp/ldp pairing"
-            if shutil.which("aarch64-linux-gnu-gcc") and shutil.which("qemu-aarch64"):
-                exe_a64 = root / "a64_exe"
-                run(["aarch64-linux-gnu-gcc", "-static", str(obj_a64), "-o", str(exe_a64)])
-                a64_out = run(["qemu-aarch64", str(exe_a64)]).stdout.strip()
-                assert a64_out == ref_out, f"AArch64 qemu mismatch: {a64_out!r} != {ref_out!r}"
+        if shutil.which("aarch64-linux-gnu-gcc") and shutil.which("qemu-aarch64"):
+            obj_a64 = root / "a64.o"
+            run([aircc, "--target=aarch64-linux-gnu", "-O3", "-c", str(src), "-o", str(obj_a64)])
+            exe_a64 = root / "a64_exe"
+            run(["aarch64-linux-gnu-gcc", "-static", str(obj_a64), "-o", str(exe_a64)])
+            a64_out = run(["qemu-aarch64", str(exe_a64)]).stdout.strip()
+            assert a64_out == ref_out, f"AArch64 qemu mismatch: {a64_out!r} != {ref_out!r}"
 
     print("air_c23_native_sroa_inline_combines: PASS", flush=True)
 
