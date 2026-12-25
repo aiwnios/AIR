@@ -2,6 +2,7 @@
  * The frame, locals and live-across-call saves are all software-managed.
  * Only the external gateway may issue native call/return operations. */
 #include "private.h"
+#include "air/block_aa.h"
 #include "air/block_sched.h"
 #include "air/e2k.h"
 #if defined(AIR_USE_GENERATED_REWRITE_RULES) && AIR_USE_GENERATED_REWRITE_RULES
@@ -2776,6 +2777,22 @@ static int generate(Emitter *e) {
     return reject(e, "e2k does not support physical register variables or inline assembly");
   if (f->nvars > AIR_MAX_VALUES || !air_optimize(f, &e->a))
     return reject(e, "e2k AIR optimization failed");
+  /* Run #2 private-slot bitset DSE/RSE, #3 cross-block slot RLE, local AA RLE,
+   * and (on AOT/CFG-enabled functions) #5 cheap sparse MemorySSA even though
+   * E2K skips pre-RA sched.c: cuts redundant ALC2/ALC5 memory traffic before
+   * E2K's post-RA VLIW scheduler packs bundles. */
+  if (!f->has_setjmp && !f->bc_fail_fn && f->nb <= 64) {
+    AirAaFacts aa = {0};
+    if (air_aa_facts_build(f, &aa)) {
+      unsigned fwd = 0;
+      if (air_aa_eliminate_redundant_loads(f, &aa, &fwd) && fwd && e->a.last) {
+        memset(e->a.last, 0, f->nv * sizeof *e->a.last);
+        for (unsigned k = 0; k < f->nb; ++k)
+          air_liveness_block(f, &e->a, &f->block[k]);
+      }
+      air_aa_facts_dispose(&aa);
+    }
+  }
   /* E2K already runs a dedicated 6-wide post-RA VLIW packet scheduler
    * (e2k_sched.c) with linear-size O(N) token-chain dependencies and
    * hyperblock IFCONV. Live Elbrus-8SV (e2k E8C2) profiling showed pre-RA
