@@ -162,6 +162,48 @@ def main():
                 assert proc.returncode == 0, (proc.args, proc.stderr)
             return proc
 
+        # Paste both arms of the inline boundary (128 includes the NUL).
+        # UCN operands must preserve the preprocessing spelling, not
+        # borrow pointers into the buffer used to relex the joined token.
+        names = ["a" * n + "b" for n in (1, 125, 126, 127, 128, 384)]
+        paste = "#define CAT(a,b) a ## b\n#define STR1(x) #x\n#define STR(x) STR1(x)\n"
+        source = paste + "".join(f"CAT({name[:-1]},b)\n" for name in names)
+        source += r"STR(CAT(raw_,\u00e9))" + "\n" + "CAT(raw_,é)\n"
+        got = run(source, "-E", "-P").stdout.split()
+        assert got == names + [r'"raw_\u00e9"', "raw_é"], got
+        for n in (1, 200):
+            word = "a" * n
+            run(paste + f"CAT({word},+)\n", "-E", "-P", diag="invalid paste: " + word + "+")
+
+        # A long _Pragma input dies immediately after relex. The name
+        # saved by push_macro must still survive until a different pop.
+        macro = "x" * 170
+        directives = (f"#define {macro} 19\n" + f'_Pragma("push_macro(\\"{macro}\\")")\n'
+                      + f"#undef {macro}\n#define {macro} 23\n{macro}\n"
+                      + f'_Pragma("pop_macro(\\"{macro}\\")")\n{macro}\n')
+        assert run(directives, "-E", "-P").stdout.split() == ["23", "19"]
+
+        # Every candidate here exceeds the inline buffer, including two
+        # misses. The winning name must survive nested include_next,
+        # dependency emission and subsequent probes.
+        deep = p / ("dir" * 45)
+        for sub in ("first", "second", "miss"):
+            (deep / sub).mkdir(parents=True)
+        (deep / "first" / "chain.h").write_text('#include "sibling.h"\n#include_next <chain.h>\n')
+        (deep / "first" / "sibling.h").write_text("relative_hit\n")
+        (deep / "second" / "chain.h").write_text("next_hit\n")
+        (deep / "second" / "data.bin").write_bytes(bytes([9]))
+        search = ["-I", str(deep / "miss"), "-I", str(deep / "first"), "-I", str(deep / "second"),
+                  "--embed-dir", str(deep / "miss"), "--embed-dir", str(deep / "second")]
+        probe = ('#if !__has_include(<chain.h>) || __has_include(<absent.h>) || '
+                 '!__has_embed(<data.bin>) || __has_embed(<absent.bin>)\n#error bad probe\n#endif\n'
+                 '#include <chain.h>\n#embed <data.bin>\n')
+        assert run(probe, "-E", "-P", *search).stdout.split() == ["relative_hit", "next_hit", "9"]
+        dep = run(probe, "-M", *search).stdout
+        for used in ("first/chain.h", "first/sibling.h", "second/chain.h", "second/data.bin"):
+            assert used in dep, dep
+        assert "miss/" not in dep, dep
+
         # Default physical locations are already final; after an explicit
         # logical location only the new file/line can appear in the diagnostic.
         remapped = run('#define L __LINE__\nL\n#line 320 "virt.h"\nL\n#error position\n',

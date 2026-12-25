@@ -110,9 +110,39 @@ typedef struct {
   int include_dir;
   const char *base;
 } PP;
+/* Operation-local scratch, never part of a token or IR node. Its owner must
+ * release it after synchronous use, or take ownership of an escaping value.
+ * The short arm needs no initialization; only used bytes are written. */
+typedef struct { char bytes[128]; } PpScratch;
+static size_t string_sum(size_t a, size_t b) {
+  if (b > SIZE_MAX - a) fe_error((SrcLoc){0}, "string too large");
+  return a + b;
+}
+static char *scratch_buffer(PpScratch *s, size_t length) {
+  size_t need = string_sum(length, 1);
+  if (need <= sizeof s->bytes) return s->bytes;
+  char *p = malloc(need);
+  if (!p) fe_error((SrcLoc){0}, "out of memory");
+  return p;
+}
+static void scratch_release(PpScratch *s, char *p) {
+  if (p != s->bytes) free(p);
+}
+static char *scratch_take(PpScratch *s, char *p) {
+  return p == s->bytes ? fe_copy(p, strlen(p)) : p;
+}
+static char *scratch_concat(PpScratch *s, const char *a, size_t na,
+                            bool slash, const char *b) {
+  size_t nb = strlen(b), prefix = string_sum(na, slash ? 1 : 0);
+  char *p = scratch_buffer(s, string_sum(prefix, nb));
+  memcpy(p, a, na);
+  if (slash) p[na] = '/';
+  memcpy(p + prefix, b, nb + 1);
+  return p;
+}
 static char *join(const char *a, const char *b) {
   size_t n = strlen(a), m = strlen(b);
-  char *s = fe_alloc(n + m + 1);
+  char *s = fe_alloc(string_sum(string_sum(n, m), 1));
   memcpy(s, a, n);
   memcpy(s + n, b, m + 1);
   return s;
@@ -560,7 +590,9 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
         l->t = r->t;
         l->hide = r->hide;
       } else if (r->t.kind != T_EOF) {
-        char *word = join(fe_spelling(l->t), fe_spelling(r->t));
+        PpScratch scratch;
+        const char *left = fe_spelling(l->t);
+        char *word = scratch_concat(&scratch, left, strlen(left), false, fe_spelling(r->t));
         Tokens lex = fe_lex_mode("<paste>", word,p->opt->assembler_cpp);
         if (lex.len < 2 || lex.data[0].kind == T_EOF ||
             (lex.data[1].kind != T_EOF &&
@@ -570,12 +602,15 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
           /* GAS identifiers can be assembled from CPP identifier and
              backslash parameter tokens. GCC's assembler CPP preserves an
              invalid paste as adjacent preprocessing tokens. */
+          scratch_release(&scratch, word);
           r->t.spaced=false;
           free(lex.data);
           paste=false;
           append(&out,part);
           continue;
         }
+        /* Relexed tokens own their spellings, including the raw UCN form. */
+        scratch_release(&scratch, word);
         l->t = synth(l->t, lex.data[0].kind, lex.data[0].text);
         l->t.has_spelling=lex.data[0].has_spelling;
         free(lex.data);
@@ -592,14 +627,14 @@ static Seq repl(PP *p, Macro *m, Arg *a, Tok site, const Tok *ts, const int *ops
   }
   return out;
 }
-static char *destring(Tok t) {
+static char *destring(PpScratch *scratch, Tok t) {
   const char *q = strchr(t.text, '"');
   if (t.kind != T_STRING || !q)
     fe_error(t.loc, "pragma expects a string literal");
   size_t len = strlen(q);
   if (len < 2 || q[len - 1] != '"')
     fe_error(t.loc, "invalid pragma string");
-  char *out = fe_alloc(len), *w = out;
+  char *out = scratch_buffer(scratch, len - 2), *w = out;
   for (size_t i = 1; i + 1 < len; i++) {
     if (q[i] == '\\' && (q[i + 1] == '\\' || q[i + 1] == '"'))
       ++i;
@@ -673,7 +708,12 @@ static bool x64_pragma(PP *p,Tok *v,size_t n,SrcLoc loc) {
   if(n<5||!fe_eq(v[1],"target")||!fe_eq(v[2],"(")||!fe_eq(v[n-1],")"))return false;
   unsigned isa=p->x64_isa;
   for(size_t i=3;i<n-1;i+=2){
-    if(v[i].kind!=T_STRING||!x64_option_list(&isa,destring(v[i])))return false;
+    if(v[i].kind!=T_STRING)return false;
+    PpScratch scratch;
+    char *option = destring(&scratch, v[i]);
+    bool valid = x64_option_list(&isa, option);
+    scratch_release(&scratch, option);
+    if(!valid)return false;
     if(i+1==n-1){set_x64_isa(p,isa);return true;}
     if(!fe_eq(v[i+1],","))return false;
   }
@@ -708,11 +748,12 @@ static void pragma(PP *p, Tok *v, size_t n, SrcLoc loc) {
     if (n != 4 || !fe_eq(v[1], "(") || v[2].kind != T_STRING ||
         !fe_eq(v[3], ")"))
       fe_error(loc, "malformed macro save/restore pragma");
-    const char *name = destring(v[2]);
+    PpScratch scratch;
+    char *name = destring(&scratch, v[2]);
     Macro **slot = findslot(p, name);
     if (push) {
       SavedMacro *m = fe_alloc(sizeof *m);
-      m->name = name;
+      m->name = scratch_take(&scratch, name);
       m->definition = *slot;
       m->next = p->saved;
       p->saved = m;
@@ -720,6 +761,7 @@ static void pragma(PP *p, Tok *v, size_t n, SrcLoc loc) {
       SavedMacro **s = &p->saved;
       while (*s && strcmp((*s)->name, name))
         s = &(*s)->next;
+      scratch_release(&scratch, name);
       if (*s) {
         SavedMacro *old = *s;
         *s = old->next;
@@ -1223,7 +1265,10 @@ static Seq expand(PP *p, Seq input, unsigned depth) {
       arg = expand(p, arg, depth + 1);
       if (!arg.first || arg.first->next || arg.first->t.kind != T_STRING)
         fe_error(t.loc, "_Pragma expects one string literal");
-      Tokens v = fe_lex(t.loc.path, destring(arg.first->t));
+      PpScratch scratch;
+      char *text = destring(&scratch, arg.first->t);
+      Tokens v = fe_lex(t.loc.path, text);
+      scratch_release(&scratch, text);
       size_t k = 0;
       while (k < v.len && v.data[k].kind != T_NL && v.data[k].kind != T_EOF)
         k++;
@@ -1569,26 +1614,45 @@ static bool file_exists(const char *s) {
   struct stat st;
   return !stat(s, &st) && S_ISREG(st.st_mode);
 }
+/* Probes request only existence/metadata. An actual include or embed also
+ * needs a durable path for diagnostic locations and dependency records.
+ * Keep borrowed absolute/bare names; copy only a winning inline candidate
+ * (a winning heap candidate transfers without another copy). */
+static bool probe_path(const char *dir, size_t n, bool slash, const char *name,
+                       const char **path, struct stat *info) {
+  PpScratch scratch;
+  char *built = dir ? scratch_concat(&scratch, dir, n, slash, name) : NULL;
+  const char *candidate = built ? built : name;
+  struct stat local;
+  if (!info) info = &local;
+  bool hit = !stat(candidate, info) && S_ISREG(info->st_mode);
+  if (hit && path)
+    *path = built ? scratch_take(&scratch, built) : name;
+  else if (built)
+    scratch_release(&scratch, built);
+  return hit;
+}
+static bool probe_relative(const char *from, const char *name, const char **path,
+                           struct stat *info) {
+  const char *slash = strrchr(from, '/');
+  return probe_path(slash ? from : NULL, slash ? (size_t)(slash - from) + 1 : 0,
+                    false, name, path, info);
+}
 enum { INCLUDE_SOURCE_DIR = -1, INCLUDE_NO_ORIGIN = -2 };
-static const char *resolve(PP *p, const char *from, const char *name,
-                           bool angle, bool next, int skip, int *found) {
+static bool resolve(PP *p, const char *from, const char *name, bool angle,
+                    bool next, int skip, int *found, const char **path) {
   if (name[0] == '/') {
     *found = INCLUDE_NO_ORIGIN;
-    return file_exists(name) ? name : NULL;
+    return probe_path(NULL, 0, false, name, path, NULL);
   }
   /* A primary source or an absolute-path header has no search-list origin
      to resume. Match the ordinary quote/angle lookup in that case, without
      changing the existing behavior for headers found relative to a file. */
   if (skip == INCLUDE_NO_ORIGIN)
     next = false;
-  if (!angle && !next) {
-    const char *slash = strrchr(from, '/');
-    const char *s =
-        slash ? join(fe_copy(from, (size_t)(slash - from) + 1), name) : name;
-    if (file_exists(s)) {
-      *found = INCLUDE_SOURCE_DIR;
-      return s;
-    }
+  if (!angle && !next && probe_relative(from, name, path, NULL)) {
+    *found = INCLUDE_SOURCE_DIR;
+    return true;
   }
   const size_t quote = p->opt->quote_dirs.len;
   const size_t ordinary = quote + p->opt->include_dirs.len;
@@ -1599,32 +1663,26 @@ static const char *resolve(PP *p, const char *from, const char *name,
     const char *dir = i < quote ? p->opt->quote_dirs.data[i]
                    : i < ordinary ? p->opt->include_dirs.data[i - quote]
                    : p->opt->system_dirs.data[i - ordinary];
-    const char *s = join(join(dir, "/"), name);
-    if (file_exists(s)) {
+    if (probe_path(dir, strlen(dir), true, name, path, NULL)) {
       *found = (int)i;
-      return s;
+      return true;
     }
   }
-  return NULL;
+  return false;
 }
 /* Binary resources use --embed-dir, not C header search directories. */
-static const char *resource(PP *p, const char *from, const char *name,
-                            bool angle) {
+static bool resource(PP *p, const char *from, const char *name, bool angle,
+                     const char **path, struct stat *info) {
   if (name[0] == '/')
-    return file_exists(name) ? name : NULL;
-  if (!angle) {
-    const char *slash = strrchr(from, '/');
-    const char *s =
-        slash ? join(fe_copy(from, (size_t)(slash - from) + 1), name) : name;
-    if (file_exists(s))
-      return s;
-  }
+    return probe_path(NULL, 0, false, name, path, info);
+  if (!angle && probe_relative(from, name, path, info))
+    return true;
   for (size_t i = 0; i < p->opt->embed_dirs.len; i++) {
-    const char *s = join(join(p->opt->embed_dirs.data[i], "/"), name);
-    if (file_exists(s))
-      return s;
+    const char *dir = p->opt->embed_dirs.data[i];
+    if (probe_path(dir, strlen(dir), true, name, path, info))
+      return true;
   }
-  return NULL;
+  return false;
 }
 static const char *header_name(PToken **cursor, bool *angle) {
   PToken *n = *cursor;
@@ -2298,16 +2356,15 @@ static unsigned probe_header(PP *p, Tok op, Seq args, unsigned depth) {
     int found = -1;
     return resolve(p, p->include_path, name, angle,
                    fe_eq(op, "__has_include_next"), p->include_dir,
-                   &found) != NULL;
+                   &found, NULL);
   }
   EmbedArgs r = embed_args(p, v, true);
   if (!r.supported)
     return 0;
   if (r.bytes)
     return !angle && !strcmp(name, ".") ? (r.byte_count ? 1 : 2) : 0;
-  const char *f = resource(p, p->include_path, name, angle);
   struct stat st;
-  return f && !stat(f, &st) ? (r.limit && (uintmax_t)st.st_size > r.offset ? 1 : 2) : 0;
+  return resource(p, p->include_path, name, angle, NULL, &st) ? (r.limit && (uintmax_t)st.st_size > r.offset ? 1 : 2) : 0;
 }
 static bool cond(PP *p, Tok *ts, size_t n, SrcLoc loc, const char *path,
                  int idir) {
@@ -2697,8 +2754,9 @@ static void process(PP *p, const char *path, const char *input, int idir,
       bool next = fe_eq(op, "include_next");
       if (next && primary)
         fe_warn(op.loc, "#include_next in primary source file");
-      const char *file = isembed ? resource(p, path, name, angle)
-                                 : resolve(p, path, name, angle, next, idir, &found);
+      const char *file = NULL;
+      if (isembed) resource(p, path, name, angle, &file, NULL);
+      else resolve(p, path, name, angle, next, idir, &found, &file);
       if (isembed) {
         if(!embed_extension){
           if(!p->opt->c23&&p->opt->pedantic_errors)
@@ -3436,7 +3494,8 @@ Tokens fe_pp(const char *path, const char *input, FeOptions *options) {
   for (size_t i = 0; i < options->forced_includes.len; ++i) {
     const char *s = options->forced_includes.data[i];
     int found = s[0] == '/' ? INCLUDE_NO_ORIGIN : INCLUDE_SOURCE_DIR;
-    const char *f = file_exists(s) ? s : resolve(p, path, s, false, false, INCLUDE_NO_ORIGIN, &found);
+    const char *f = file_exists(s) ? s : NULL;
+    if (!f) resolve(p, path, s, false, false, INCLUDE_NO_ORIGIN, &found, &f);
     if (!f)
       fe_error((SrcLoc){path, 1, 1}, "cannot find forced include %s", s);
     process(p, f, fe_read(f), found, &out, false, false);
