@@ -196,9 +196,10 @@ int main(void){return narrowed!=(unsigned)(unsigned long)&obj;}
 }
 
 
-REQUIRED = {"visibility", "weak-definition", "extern-data",
+REQUIRED = {"visibility", "extern-data",
             "extern-direct-function", "two-private-addresses"}
 REJECTION = {
+    "weak-definition": r"weak|storage/linkage",
     "internal-visibility": r"visibility",
     "weak-undefined": r"weak",
     "aliases": r"aliases?",

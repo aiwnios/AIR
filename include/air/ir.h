@@ -85,12 +85,28 @@ typedef enum {
   AIR_CC_UGE = 9
 } AirCc;
 
+/* The default argument promotions permit these ordinary scalars. Keep
+ * pointer identity distinct from u64, and signed i32 extension explicit. */
+typedef enum {
+  AIR_VA_I32 = 1, AIR_VA_U32, AIR_VA_I64, AIR_VA_U64, AIR_VA_PTR, AIR_VA_F64
+} AirVaArgKind;
+
+/* F80 homes are 16-byte aligned storage with a 10-byte numeric payload.
+ * LITERAL(a=dst,aux=exp/sign,imm=significand); BIN(a=dst,b=lhs,c=rhs);
+ * FROM(a=dst,b=scalar); TO(a=src); CMP(a=lhs,b=rhs).
+ * BIN/TO/FROM return dst or scalar respectively. NEG has c=b.
+ * Native and VM refuse these pre-native semantic operations. */
+typedef enum { AIR_F80_ADD=0,AIR_F80_SUB,AIR_F80_MUL,AIR_F80_DIV,AIR_F80_NEG } AirF80Bin;
+typedef enum { AIR_F80_SIGNED=0,AIR_F80_UNSIGNED,AIR_F80_FLOAT,AIR_F80_TRUTH } AirF80Cast;
 typedef enum {
 #define AIR_OPCODE(symbol, name) symbol,
 #include "opcodes.def"
 #undef AIR_OPCODE
   AIR_OP_COUNT
 } AirOp;
+static inline int air_is_f80_semantic(AirOp op) {
+  return op>=AIR_F80_LITERAL && op<=AIR_F80_CMP;
+}
 
 typedef enum {
 #define AIR_EXITCODE(symbol, name) symbol,

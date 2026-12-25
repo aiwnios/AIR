@@ -1438,7 +1438,7 @@ static Expr *builtin(Parser *p,Tok t){
         Type *fp=fe_basic(TY_FLOAT,single?32:64),*args[]={fp,fp,fp};
         Expr *e=library_designator(t,single?"fmaf":"fma",fp,args,3,false);
         e->var->ieee_fma_builtin=p->options&&p->options->no_math_errno&&
-            !p->options->llvm_ir&&(p->options->target==FE_TARGET_AARCH64||
+            (p->options->target==FE_TARGET_AARCH64||
                                    p->options->target==FE_TARGET_RV64||
                                    (p->options->target==FE_TARGET_X86_64&&
                                     !p->options->no_sse));
@@ -1791,11 +1791,13 @@ static Expr *builtin(Parser *p,Tok t){
     if(fe_eq(t,"__builtin_va_start")||fe_eq(t,"__builtin_c23_va_start"))return va_builtin(p,t,X_VA_START);
     if(fe_eq(t,"__builtin_va_copy"))return va_builtin(p,t,X_VA_COPY);
     if(fe_eq(t,"__builtin_va_end"))return va_builtin(p,t,X_VA_END);
-    if(fe_eq(t,"__builtin_air_llvm_va_arg")){
-        if(!p->options||!p->options->llvm_ir)fe_error(t.loc,"LLVM va_arg builtin requires LLVM emission");
+    /* Map the private legacy spelling to the same semantic operation so
+       old preprocessed C remains usable. No output-mode-dependent parsing. */
+    if(fe_eq(t,"__builtin_va_arg")||fe_eq(t,"__builtin_air_llvm_va_arg")){
+        if(p->options&&p->options->target!=FE_TARGET_X86_64)
+            fe_error(t.loc,"direct va_arg builtin is not supported for this target; use va_arg from <stdarg.h>");
         return va_builtin(p,t,X_VA_ARG);
     }
-    if(fe_eq(t,"__builtin_va_arg"))return va_builtin(p,t,X_VA_ARG);
     Expr *memory=memory_builtin(p,t);if(memory)return memory;
     Expr *overflow=overflow_builtin(p,t);if(overflow)return overflow;
     Expr *bits=bit_intrinsic(p,t);if(bits)return bits;

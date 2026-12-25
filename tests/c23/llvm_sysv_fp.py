@@ -28,11 +28,11 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-fp-") as tmp:
         text = pathlib.Path(ll).read_text()
         assert 'declare double @"host_address"(double)' in text
         assert 'ptr @"host_address"' in text
-        for match in (r'call double %v\d+\(', r'call float @"host_f32"\(', r'fneg (?:float|double)',
+        for match in (r'call double %cfn\d+\(', r'call float @"?host_f32"?\(', r'fneg (?:float|double)',
                       r'bitcast i(?:32|64) \d+ to (?:float|double)',
                       r'fcmp une', r'fcmp oeq', r'fcmp ole', r'fcmp oge',
                       r'fdiv double', r'fptrunc double', r'fpext float',
-                      r'fptoui double', r'fptosi double', r'uitofp i64', r'sitofp i64',
+                      r'call i64 @llvm\.fptoui\.sat\.i64\.f64\(double', r'call i64 @llvm\.fptosi\.sat\.i64\.f64\(double', r'uitofp i64', r'sitofp i64',
                       r'load volatile float', r'store volatile float'):
             assert re.search(match, text), match
         assert not re.search(r'\b(?:fadd|fsub|fmul|fdiv|fcmp)\s+(?:fast|nnan|ninf|nsz|contract)\b', text)
@@ -50,6 +50,19 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-fp-") as tmp:
                 run(clang, target, "-O2", "-ffp-contract=off", lto, "-fuse-ld=lld",
                     oracle, bc, "-o", exe)
                 assert "ABI and codegen passed" in run(exe)
+
+    # The source-level FMA builtin no longer checks the output mode.
+    # A true fused result differs from the rounded multiply followed by add.
+    fma=d/"fma.c"; fma_host=d/"fma-host.c"
+    fma.write_text("extern double fma(double,double,double); double producer(double x,double y,double z){return __builtin_fma(x,y,z);}")
+    fma_host.write_text("#include <math.h>\nextern double producer(double,double,double); int main(void){volatile double x=0x1.0000000000001p0,y=0x1.fffffffffffffp-1,z=-1.;double ref=fma(x,y,z);return ref==0.||producer(x,y,z)!=ref;}")
+    for level in ("-O0","-O2","-O3"):
+        for errno in ("-fmath-errno","-fno-math-errno"):
+            run(air,level,errno,"-S","-emit-llvm",str(fma),"-o",ll)
+            assert "call double @fma(" in pathlib.Path(ll).read_text()
+            run(clang,target,level,"-c",ll,"-o",obj)
+            run(clang,target,"-O2",str(fma_host),obj,"-lm","-o",exe)
+            run(exe)
 
     for code in ("long double x87(long double x) { return x+x; }",
                  "double _Complex f(double _Complex x) { return x; }",

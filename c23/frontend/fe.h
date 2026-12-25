@@ -51,7 +51,7 @@ typedef struct {
   bool assembler_i386,assembler_tune_i386,unsigned_bitfields,emit_pragmas;
   bool parse_target_pragmas, reject_fp_env_pragmas;
   bool march_avx, march_avx2, march_fma, march_bmi, march_bmi2, march_avx512;
-  bool llvm_ir; /* frontend mode, never a user preprocessor define */
+  bool llvm_inline_policies; /* AIR LLVM preserves source function-suffix attrs */
   bool fp_contract; /* native single-expression contraction opt-in */
   bool x64_no_avx; /* prohibit descending to any AVX-state target option */
   bool no_math_errno; /* never implies permission to contract ordinary FP */

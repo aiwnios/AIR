@@ -87,6 +87,35 @@ static size_t first_block_capacity(CirId block,CirOp first){
   return first==CIR_LOAD||first==CIR_LOCAL?8:4;
 }
 
+/* Narrow exact source coercions, not inferred from CirType. Two ordinary
+ * named fields at offsets 0/8; no bitfields, nested/packed/qualified layouts.
+ * Size/alignment/class are rechecked at the LLVM adapter boundary. */
+unsigned char cir_llvm_shape(const Type *t) {
+  if(!t||t->kind!=TY_STRUCT||t->incomplete||t->size!=16||t->align!=8||
+     t->is_volatile||t->is_atomic||t->address_space||t->transparent_union||
+     (t->tag_attrs&&t->tag_attrs->packed))return CIR_LLVM_SHAPE_NONE;
+  const Field *a=t->fields,*b=a?a->next:NULL;
+  if(!a||!b||b->next||!a->name||!b->name||a->offset||b->offset!=8||
+     a->pending.bit||b->pending.bit||a->bit_width||b->bit_width||
+     a->bit_offset||b->bit_offset||a->pending.packed||b->pending.packed)return CIR_LLVM_SHAPE_NONE;
+  const Type *x=a->type,*y=b->type;
+  if(x->is_volatile||x->is_atomic||x->address_space||y->is_volatile||y->is_atomic||y->address_space)
+    return CIR_LLVM_SHAPE_NONE;
+  bool xi=x->kind==TY_INT&&x->size==8&&x->bits==64&&x->align==8;
+  bool yi=y->kind==TY_INT&&y->size==8&&y->bits==64&&y->align==8;
+  bool y32=y->kind==TY_INT&&y->size==4&&y->bits==32&&y->align==4;
+  if(xi&&yi)return CIR_LLVM_SHAPE_PAIR;
+  if(xi&&y32)return CIR_LLVM_SHAPE_I64_I32;
+  if(x->kind==TY_PTR&&x->size==8&&x->align==8&&y32)return CIR_LLVM_SHAPE_PTR_I32;
+  return CIR_LLVM_SHAPE_NONE;
+}
+uint32_t cir_llvm_call_shapes(CirModule *m,const unsigned char *shapes,size_t n) {
+  if(m->llvm_ncall_shapes>=UINT32_MAX)fe_error((SrcLoc){0},"too many LLVM call ABI descriptors");
+  unsigned char *copy=fe_alloc(n);memcpy(copy,shapes,n);
+  m->llvm_call_shapes=grow(m->llvm_call_shapes,&m->llvm_call_shape_cap,m->llvm_ncall_shapes,sizeof *m->llvm_call_shapes);
+  m->llvm_call_shapes[m->llvm_ncall_shapes++]=(CirLLVMCallShape){copy,n};
+  return (uint32_t)m->llvm_ncall_shapes;
+}
 CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types) {
   if (nargs > UINT32_MAX || nfixed > nargs) fe_error((SrcLoc){0}, "CIR: too many call arguments");
   if (!nargs) return NULL;

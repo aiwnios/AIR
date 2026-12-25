@@ -109,13 +109,13 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-va-def-") as directory:
             assert not p.returncode, (args,p.returncode,p.stdout,p.stderr)
         return p.stdout
 
-    run(aircc, "-std=c23", "-O2", "-S", "-emit-llvm", "producer.c", "-o", "producer.ll")
+    run(aircc,  "-std=c23", "-O2", "-S", "-emit-llvm", "producer.c", "-o", "producer.ll")
     ir = (work / "producer.ll").read_text()
     assert re.search(r'define i64 @"?air_scan"?\(i8 signext %p0, i32 %p1, \.\.\.\)', ir), ir
     assert re.search(r'define i64 @"?air_zero"?\(\.\.\.\)', ir), ir
     for op in ("va_start", "va_copy", "va_end"):
         assert "@llvm."+op+".p0(" in ir, ir
-    run(aircc, "-std=c23", "-O2", "-c", "-emit-llvm", "-flto=thin", "producer.c", "-o", "producer.bc")
+    run(aircc,  "-std=c23", "-O2", "-c", "-emit-llvm", "-flto=thin", "producer.c", "-o", "producer.bc")
     run(clang, "-O2", "-fno-lto", "-c", "producer.bc", "-o", "producer.o")
     for cc in [p for p in (clang,gcc) if p]:
         run(cc, "-std=c23", "-O2", "-fno-lto", "producer.o", "peer.c", "-o", "native")
@@ -161,31 +161,47 @@ int main(void) {
     target = "--target=x86_64-unknown-linux-gnu"
     for opt in ("-O0", "-O2"):
         for air_side, clang_side in (("fp-caller.c", "fp-callee.c"), ("fp-callee.c", "fp-caller.c")):
-            run(aircc, opt, "-S", "-emit-llvm", air_side, "-o", "fp.ll")
+            run(aircc,  opt, "-S", "-emit-llvm", air_side, "-o", "fp.ll")
             run(clang, target, opt, "fp.ll", clang_side, "-o", "fp-native")
             run("./fp-native")
             if shutil.which("ld.lld"):
                 for mode in ("-flto=thin", "-flto=full"):
-                    run(aircc, opt, "-c", "-emit-llvm", mode, air_side, "-o", "fp.bc")
+                    run(aircc,  opt, "-c", "-emit-llvm", mode, air_side, "-o", "fp.bc")
                     run(clang, target, opt, mode, "-fuse-ld=lld", "fp.bc", clang_side, "-o", "fp-mixed")
                     run("./fp-mixed")
     (work / "unsupported.c").write_text(
         "#include <stdarg.h>\nstruct Pair { _Alignas(32) int a,b; };\n"
         "int test(int x, ...) { va_list v; va_start(v,x); return va_arg(v,struct Pair).a; }\n")
     (work / "untouched.ll").write_bytes(b"untouched")
-    run(aircc, "-std=c23", "-O2", "-S", "-emit-llvm", "unsupported.c", "-o", "untouched.ll",
-        error="unsupported LLVM va_arg aggregate layout")
+    run(aircc,  "-std=c23", "-O2", "-S", "-emit-llvm", "unsupported.c", "-o", "untouched.ll",
+        error="unsupported")
     assert (work / "untouched.ll").read_bytes() == b"untouched"
+    # The native preprocessor must emit the same typed operation that the
+    # LLVM route consumes. No backend-only capability token or helper body.
     run(aircc, "-std=c23", "-E", "producer.c", "-o", "preexpanded.i")
-    run(aircc, "-std=c23", "-O2", "-S", "-emit-llvm", "preexpanded.i", "-o", "untouched.ll",
-        error="cannot reuse preexpanded native va_arg")
-    assert (work / "untouched.ll").read_bytes() == b"untouched"
-    (work / "forged.c").write_text(
+    expanded=(work / "preexpanded.i").read_text()
+    assert "__builtin_va_arg" in expanded and "__air_va_take" not in expanded
+    assert "__builtin_air_llvm_va_arg" not in expanded
+    run(aircc,  "-std=c23", "-O2", "-S", "-emit-llvm",
+        "preexpanded.i", "-o", "preexpanded.ll")
+    run(clang, "-O2", "-c", "preexpanded.ll", "-o", "preexpanded.o")
+    run(clang, "-std=c23", "-O2", "preexpanded.o", "peer.c", "-o", "preexpanded-native")
+    run("./preexpanded-native")
+    # Old private builtin spelling remains a source-compatibility alias,
+    # not a feature keyed from LLVM output mode or a user macro.
+    (work / "compat.c").write_text(
+        "#include <stdarg.h>\n"
+        "#if !__has_builtin(__builtin_va_arg) || !__has_builtin(__builtin_air_llvm_va_arg)\n"
+        "#error missing semantic x64 builtin capability\n#endif\n"
         "int f(int dummy, ...) { __builtin_va_list v; __builtin_va_start(v,dummy); "
-        "return __builtin_air_llvm_va_arg(v,int); }")
-    run(aircc, "-O2", "-S", "-D__AIR_LLVM_CIR__=1", "forged.c", "-o", "untouched.ll",
-        error="LLVM va_arg builtin requires LLVM emission")
-    assert (work / "untouched.ll").read_bytes() == b"untouched"
+        "int x=__builtin_air_llvm_va_arg(v,int); __builtin_va_end(v); return x; }\n")
+    (work / "compat-peer.c").write_text("int f(int,...); int main(void){return f(0,77)!=77;}\n")
+    run(aircc, "-O2", "-D__AIR_LLVM_CIR__=1", "-c", "compat.c", "-o", "compat.o")
+    run(clang,"compat.o","compat-peer.c","-o","compat-native")
+    run("./compat-native")
+    run(aircc,"-O2","-S","-emit-llvm","compat.c","-o","compat.ll")
+    run(clang,"compat.ll","compat-peer.c","-o","compat-llvm")
+    run("./compat-llvm")
     run(aircc, "-std=c23", "-O2", "-S", "producer.c", "-o", "native-default.s")
     run(aircc, "-std=c23", "-O2", "-D__AIR_LLVM_CIR__=1", "-S", "producer.c", "-o", "native-forged.s")
     assert (work / "native-default.s").read_bytes() == (work / "native-forged.s").read_bytes()

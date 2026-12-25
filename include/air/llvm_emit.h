@@ -14,7 +14,15 @@ typedef enum {
   AIR_LLVM_SYM_DIRECT = 1,   /* Direct symbol address (@name) */
   AIR_LLVM_SYM_SLOT = 2,     /* Indirect 64-bit pointer slot (load ptr from @name) */
   AIR_LLVM_SYM_BLOB = 3,     /* Internal rodata/data blob (@name) */
+  /* Typed C only: a producer-proven compiler-synthesized fixed ordinary
+   * object copy, represented by the native memmove-shaped AIR_CALL. Not a
+   * source call to a function named memmove and not valid for data resolution. */
+  AIR_LLVM_SYM_C_MEMMOVE = 4,
 } AirLlvmSymKind;
+
+/* Bound explicit synthetic fixed copies at the LLVM module boundary.
+ * AIR_MEMCPY_SMALL remains 1..128 on every backend. */
+enum { AIR_LLVM_C_MEMMOVE_MAX = 1u << 20 };
 
 typedef struct AirLlvmCallbacks {
   void *ctx;
@@ -25,7 +33,9 @@ typedef struct AirLlvmCallbacks {
   /* Resolve a direct AIR_CALL (call->is_short != 0) to an LLVM symbol name
    * (without leading '@'). Returns AIR_LLVM_SYM_DIRECT for a direct call
    * (@name), AIR_LLVM_SYM_SLOT for an indirect call through a 64-bit pointer
-   * slot (@name), or AIR_LLVM_SYM_NONE to decline. */
+   * slot (@name), or AIR_LLVM_SYM_NONE to decline. The typed C callback may
+   * return AIR_LLVM_SYM_C_MEMMOVE only for a proven synthetic fixed copy;
+   * it supplies the exact ptr(ptr,ptr,u64) signature separately. */
   AirLlvmSymKind (*resolve_call)(void *ctx, const AirCall *call,
                                  char *name_out, size_t cap);
 } AirLlvmCallbacks;
@@ -57,6 +67,83 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
 const char *air_emit_llvm_fn(FILE *out, const AirFunction *f,
                              const AirLlvmOptions *opts,
                              const AirLlvmCallbacks *cb);
+
+/* Exact hosted x86-64 SysV scalar C ABI boundary. AIR's ordinary value
+ * carriers and scalar calling flags intentionally do not encode source
+ * pointer, narrow integer, or float ABI types. The C module producer must
+ * supply the source-proven signature for the function and each call.
+ * Fixed scalar calls, direct ordinary-promoted scalar variadic calls,
+ * fixed-prototype indirect scalar calls, and semantic variadic definitions.
+ * Callers declare llvm.va_start.p0(ptr), llvm.va_copy.p0(ptr, ptr),
+ * llvm.va_end.p0(ptr) as needed. Aggregate/non-SysV ABI remains unsupported.
+ * The generic AIR LLVM API and options/callbacks layout above are unchanged. */
+typedef enum AirLlvmCType {
+  AIR_LLVM_C_VOID = 0, AIR_LLVM_C_BOOL,
+  AIR_LLVM_C_I8, AIR_LLVM_C_U8, AIR_LLVM_C_I16, AIR_LLVM_C_U16,
+  AIR_LLVM_C_I32, AIR_LLVM_C_U32, AIR_LLVM_C_I64, AIR_LLVM_C_U64,
+  AIR_LLVM_C_PTR, AIR_LLVM_C_F32, AIR_LLVM_C_F64,
+  /* Exact source coercions for 16-byte, align-8, two-INTEGER records.
+   * The flat physical plan uses BYVAL16 only on complete GP rollback. */
+  AIR_LLVM_C_PAIR, AIR_LLVM_C_I64_I32, AIR_LLVM_C_PTR_I32, AIR_LLVM_C_BYVAL16
+} AirLlvmCType;
+
+/* Only the typed C definition consumes this source-level optimization
+ * policy. It is not a calling-convention property. Zero preserves old output. */
+typedef enum AirLlvmCInlinePolicy {
+  AIR_LLVM_C_INLINE_NONE=0, AIR_LLVM_C_INLINE_ALWAYS, AIR_LLVM_C_INLINE_NEVER
+} AirLlvmCInlinePolicy;
+/* Symbol visibility is source linkage metadata, not a call ABI property.
+ * Only typed C definitions and matching declarations consume it. */
+typedef enum AirLlvmCVisibility {
+  AIR_LLVM_C_VIS_DEFAULT=0, AIR_LLVM_C_VIS_HIDDEN, AIR_LLVM_C_VIS_PROTECTED
+} AirLlvmCVisibility;
+typedef struct AirLlvmCSignature {
+  AirLlvmCType result;
+  const AirLlvmCType *params;
+  unsigned argc; /* actual args for a call, declared args for a definition */
+  unsigned fixed_argc; /* variadic: exact declared prefix, otherwise 0 */
+  int variadic; /* declaration/def: argc==fixed_argc; call: includes tail */
+  AirLlvmCInlinePolicy inline_policy;
+  AirLlvmCVisibility visibility;
+  /* Source-proven direct fixed scalar external returns-twice declaration
+   * and call-site contract. Never inferred from native register assignment. */
+  int returns_twice;
+  /* Function-local sorted AIR blocks of source address-taken labels.
+   * Calls and ordinary functions use zero. Source adapter proves origins. */
+  const unsigned *indirect_targets;
+  unsigned nindirect_targets;
+} AirLlvmCSignature;
+
+/* Result must remain valid while the call is emitted; NULL declines. The
+ * callback supplies the original, exactly validated C source call signature,
+ * not a guess based on machine argument register classes. */
+typedef const AirLlvmCSignature *(*AirLlvmCCallSignature)(
+    void *ctx, const AirCall *call, unsigned value_id);
+
+/* Shared spelling helpers for declarations. NULL type name for invalid
+ * enum; extension attribute is "" for types needing no sign/zeroext. */
+const char *air_llvm_c_type_name(AirLlvmCType t);
+const char *air_llvm_c_ext_attr(AirLlvmCType t);
+/* Empty for default, keyword and space for non-default, NULL if invalid. */
+const char *air_llvm_c_visibility_spelling(AirLlvmCVisibility v);
+/* Whether t is an ordinary C scalar after default argument promotions. */
+int air_llvm_c_promoted_vararg(AirLlvmCType t);
+int air_llvm_c_is_aggregate(AirLlvmCType t);
+/* Produce a physical slot signature from source-proven logical types.
+ * Same all-or-stack GP/SSE bank policy as native CIR→AIR. Aggregate
+ * variadics intentionally remain outside this bounded profile. */
+int air_llvm_c_flatten_signature(const AirLlvmCSignature *source,
+    AirLlvmCSignature *flat, AirLlvmCType params[64]);
+
+/* Emit an exact typed C ABI scalar function. Otherwise the buffer ownership
+ * and diagnostic behavior are the same as air_emit_llvm_fn_str(). */
+const char *air_emit_llvm_c_fn_str(char **out_str, size_t *out_len,
+    const AirFunction *f, const AirLlvmOptions *opts,
+    const AirLlvmCallbacks *cb, const AirLlvmCSignature *sig,
+    AirLlvmCCallSignature sig_cb, void *sig_ctx);
+const char *air_emit_llvm_c_fn(FILE *out, const AirFunction *f,
+    const AirLlvmOptions *opts, const AirLlvmCallbacks *cb,
+    const AirLlvmCSignature *sig, AirLlvmCCallSignature sig_cb, void *sig_ctx);
 
 /* Return static string containing standard LLVM intrinsic declarations. */
 const char *air_llvm_intrinsics_str(void);

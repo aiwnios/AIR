@@ -1965,6 +1965,8 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
   const int body_only=bundle || direct;
   const int standard_calls=!aux && !body_only && f->ncalls && poll && poll->call_signature;
   if (!air_nonvolatile_target(f,error)) return 0;
+  for(unsigned i=0;i<f->nv;i++)if(f->v[i].op==AIR_C_REG_GUARD||air_is_f80_semantic(f->v[i].op))
+    return air_compile_fail(error,"semantic C register guard or F80 requires typed LLVM lowering",(unsigned)f->v[i].line);
   if (f->argc && !f->param_f64)
     return air_compile_fail(error,"missing wasm argument types",0);
   ResolvedWasmProfile prof=resolve_wasm_profile(poll);
