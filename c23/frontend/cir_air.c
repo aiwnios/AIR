@@ -1280,7 +1280,10 @@ static void prepare(Fn *s) {
     !f->x64_cfi&&!c->variadic&&!c->has_alloca;
   s->values=calloc(c->next_id,sizeof *s->values);s->blockmap=calloc(c->len+1,sizeof *s->blockmap);
   if(!s->values||!s->blockmap)fe_error(s->at,"out of memory");
-  bool all_locals_no_escape=c->has_escape_facts&&!c->has_alloca&&!c->gnu_setjmp&&!c->variadic;
+  bool all_locals_no_escape=c->has_escape_facts&&!c->has_alloca&&!c->gnu_setjmp&&
+                            !c->variadic&&!byref(c->result);
+  for(size_t p=0;p<c->nparams&&all_locals_no_escape;p++)
+    if(byref(c->params[p]))all_locals_no_escape=false;
   for(size_t j=0;j<c->len;j++){
     const CirBlock *b=&c->blocks[j];s->blockmap[j+1]=f->nb++;
     const CirInst *term=&b->inst[b->len-1];
@@ -1328,9 +1331,21 @@ static void prepare(Fn *s) {
       /* Physical frame introspection exposes addresses not expressed in CIR. */
       if(i->op==CIR_FRAME_ADDRESS){s->forward_local_stores=false;all_locals_no_escape=false;}
       if(cir_returns_twice(i)||cir_opaque_memory_barrier(i)||i->op==CIR_FRAME_ADDRESS||
-         i->op==CIR_RETURN_ADDRESS||i->op==CIR_ALLOCA||i->op==CIR_VLA_ALLOC){
-        if(i->op!=CIR_ALLOCA&&i->op!=CIR_VLA_ALLOC)s->rematerialize_frame=false;
+         i->op==CIR_RETURN_ADDRESS||i->op==CIR_ALLOCA||i->op==CIR_VLA_ALLOC||
+         i->op==CIR_STACK_SAVE||i->op==CIR_STACK_RESTORE||
+         i->op==CIR_COPY||
+         i->op==CIR_LABEL_MARK||i->op==CIR_LABEL_ADDR||i->op==CIR_INDIRECT_JUMP){
+        if(i->op==CIR_FRAME_ADDRESS||i->op==CIR_RETURN_ADDRESS||
+           cir_returns_twice(i)||cir_opaque_memory_barrier(i))
+          s->rematerialize_frame=false;
         all_locals_no_escape=false;
+      }
+      if(all_locals_no_escape&&i->op==CIR_CALL){
+        if(byref(i->type))all_locals_no_escape=false;
+        else if(i->call){
+          for(size_t a=0;a<i->call->nargs;a++)
+            if(byref(i->call->arg_types[a])){all_locals_no_escape=false;break;}
+        }
       }
       /* A computed goto can change which store reaches a load, but the
          address of a fixed entry slot is the same at every target.

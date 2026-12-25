@@ -443,14 +443,17 @@ static void cbind(CL *c,Var *v){
   CV ptr=ctmp(c,v->type,v->loc);cbind_at(c,v,ptr);
   if(!c->inline_active&&!c->fn_escape_barrier&&c->f&&c->f->len>0){
     /* Stamp declaration-level escape/scalar classification directly onto
-     * CIR_LOCAL.subop so SROA, scoped_mem2reg, and AIR AA inherit it once. */
+     * CIR_LOCAL.subop so SROA, scoped_mem2reg, and AIR AA inherit it once.
+     * Only pure non-aggregate scalars (ints, ptrs, floats) can safely carry
+     * CIR_LOCAL_NO_ESCAPE: arrays decay implicitly and structs/unions can
+     * escape without X_ADDR via array-member decay, CIR_BY_MEMORY call args,
+     * sret slots, or CIR_COPY. */
     uint8_t flags=0;
     if(v->cir_addr_taken||v->capture_slot||v->register_name||
        v->cleanup_fn||(v->attrs&&v->attrs->cleanup.kind!=T_EOF)){
       flags=CIR_LOCAL_ADDR_TAKEN;
-    }else if(v->type&&v->type->kind!=TY_ARRAY){
-      /* Arrays decay implicitly to pointers without X_ADDR; leave their
-       * subop unmarked (0) so SROA and aa_frame_no_escape verify them. */
+    }else if(v->type&&(cdirect_scalar_type(v->type)||
+             (v->type->kind==TY_FLOAT&&!v->type->is_volatile&&!v->type->is_atomic))){
       flags=CIR_LOCAL_NO_ESCAPE;
       if(cdirect_scalar_type(v->type)&&!v->type->is_volatile&&!v->type->is_atomic)
         flags|=CIR_LOCAL_SCALAR;
@@ -1159,14 +1162,23 @@ static void cscan_mark_lvalue(const Expr *e,bool addr_taken){
       }
       return;
     }
-    if(e->kind==X_FIELD||e->kind==X_CAST){e=e->a;continue;}
+    if(e->kind==X_FIELD||e->kind==X_CAST||e->kind==X_INDEX){e=e->a;continue;}
+    if(e->kind==X_COMMA){e=e->b;continue;}
+    if(e->kind==X_COND){
+      cscan_mark_lvalue(e->b,addr_taken);
+      e=fe_expr_c(e);
+      continue;
+    }
     return;
   }
 }
 
+static void cscan_type_mut(const Type *t,bool *has_barrier);
 static void cscan_stmt_mut(const Stmt *s,bool *has_barrier);
 static void cscan_expr_mut(const Expr *e,bool *has_barrier){
   for(;e;e=e->next){
+    if(e->range_init)cscan_expr_mut(e->range_init,has_barrier);
+    if(fe_expr_of_type(e))cscan_type_mut(fe_expr_of_type(e),has_barrier);
     switch((ExprKind)e->kind){
     case X_VAR:
       break;
@@ -1194,6 +1206,7 @@ static void cscan_expr_mut(const Expr *e,bool *has_barrier){
       cscan_expr_mut(fe_expr_c(e),has_barrier);
       break;
     case X_GNU_SETJMP:case X_GNU_LONGJMP:case X_LABEL_ADDR:
+    case X_FRAME_ADDRESS:case X_RETURN_ADDRESS:case X_ALLOCA:
       *has_barrier=true;
       cscan_expr_mut(e->a,has_barrier);
       cscan_expr_mut(e->b,has_barrier);

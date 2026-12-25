@@ -680,10 +680,16 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
         AirFrameRange sr = {soff, sw, 1};
         int is_const_int = !((unsigned)v->aux & 32u) && v->b < f->nv &&
                            f->v[v->b].op == AIR_IMM;
-        int is_vget8 = sw == 8u && v->b < f->nv && f->v[v->b].op == AIR_VGET &&
+        int is_vget8 = sw == 8u && v->b >= b->start && v->b < i &&
+                       f->v[v->b].op == AIR_VGET &&
                        f->v[v->b].imm < f->nvars && f->v[v->b].imm < 64 &&
                        ((((unsigned)v->aux & 32u) != 0) ==
                         (air_is_float_type(f->vars[f->v[v->b].imm].type) != 0));
+        if (is_vget8) {
+          uint64_t vid = f->v[v->b].imm;
+          for (unsigned j = v->b + 1; j < i; j++)
+            if (f->v[j].op == AIR_VSET && f->v[j].imm == vid) { is_vget8 = 0; break; }
+        }
         for (unsigned s = 0; s < nslots; s++) {
           AirFrameRange tr = {slots[s].off, slots[s].width, 1};
           if (soff == slots[s].off && sw == slots[s].width && is_const_int) {
@@ -739,7 +745,8 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
       }
     }
   }
-  for (unsigned iter = 0; iter < 8; iter++) {
+  int converged = 0;
+  for (unsigned iter = 0; iter < f->nb + 2u; iter++) {
     int changed = 0;
     for (unsigned k = 1; k < f->nb; k++) {
       uint64_t pm = preds[k];
@@ -779,8 +786,9 @@ static unsigned air_aa_cross_block_slot_rle(AirFunction *f,
         }
       }
     }
-    if (!changed) break;
+    if (!changed) { converged = 1; break; }
   }
+  if (!converged) return 0;
 
   unsigned folded = 0;
   for (unsigned k = 1; k < f->nb; k++) {
@@ -1008,16 +1016,22 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
             break;
           }
         }
-      } else if (v->op == AIR_CALL || air_value_memory_barrier(f, v) ||
-                 v->op == AIR_X64_PAUSE) {
+      } else if (v->op == AIR_CALL ||
+                 air_value_memory_barrier(f, v) || v->op == AIR_X64_PAUSE) {
         /* Conservative call/barrier kill: mark all not-yet-overwritten slots live. */
         use[k] |= valid_mask & ~def[k];
+      } else {
+        unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
+        int hw = 0;
+        if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw) && nr)
+          use[k] |= valid_mask & ~def[k];
       }
     }
   }
 
   uint64_t live_in[64] = {0}, live_out[64] = {0};
-  for (unsigned iter = 0; iter < 8; iter++) {
+  int converged = 0;
+  for (unsigned iter = 0; iter < f->nb + 2u; iter++) {
     int changed = 0;
     for (unsigned k = f->nb; k-- > 0;) {
       uint64_t out_m = 0, sm = succs[k];
@@ -1033,8 +1047,9 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
         changed = 1;
       }
     }
-    if (!changed) break;
+    if (!changed) { converged = 1; break; }
   }
+  if (!converged) return 0;
 
   unsigned removed = 0;
   for (unsigned k = 0; k < f->nb; k++) {
@@ -1082,9 +1097,14 @@ static unsigned air_aa_bitset_private_dse(AirFunction *f,
             break;
           }
         }
-      } else if (v->op == AIR_CALL || air_value_memory_barrier(f, v) ||
-                 v->op == AIR_X64_PAUSE) {
+      } else if (v->op == AIR_CALL ||
+                 air_value_memory_barrier(f, v) || v->op == AIR_X64_PAUSE) {
         live = valid_mask;
+      } else {
+        unsigned raddr[3], rw[3], nr = 0, wa = 0, ww = 0;
+        int hw = 0;
+        if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw) && nr)
+          live = valid_mask;
       }
     }
   }
@@ -1138,7 +1158,7 @@ static AirMssaResult air_mssa_query(const AirFunction *f, const AirAaFacts *fact
                                     const AirMssaDef *defs,
                                     const uint64_t *preds,
                                     const uint16_t *blk_exit_def,
-                                    const uint64_t *vset_kill,
+                                    const uint64_t *vset_blocks,
                                     uint64_t vset_seen,
                                     uint64_t visited_phis,
                                     unsigned *steps_left) {
@@ -1161,7 +1181,7 @@ static AirMssaResult air_mssa_query(const AirFunction *f, const AirAaFacts *fact
         tmp &= tmp - 1u;
         AirMssaResult pr = air_mssa_query(
             f, facts, lacc, load_aux, load_type, blk_exit_def[p], defs, preds,
-            blk_exit_def, vset_kill, vset_seen | vset_kill[p], visited_phis,
+            blk_exit_def, vset_blocks, vset_seen, visited_phis,
             steps_left);
         if (!pr.kind) return none;
         if (!acc_res.kind) acc_res = pr;
@@ -1192,11 +1212,12 @@ static AirMssaResult air_mssa_query(const AirFunction *f, const AirAaFacts *fact
         }
         if (s_fp == l_fp && lacc->width == 8u && rhs->op == AIR_VGET &&
             rhs->imm < f->nvars && rhs->imm < 64u &&
-            !(vset_seen & (UINT64_C(1) << rhs->imm))) {
-          /* Also verify var wasn't overwritten after sv in d->blk. */
-          int clob = 0;
+            !(vset_seen & (UINT64_C(1) << rhs->imm)) &&
+            !(vset_blocks[rhs->imm] & ~(UINT64_C(1) << d->blk))) {
+          /* Verify VGET is in d->blk before sv and var isn't VSET after VGET. */
           const AirBlock *db = &f->block[d->blk];
-          for (unsigned j = d->val_idx + 1; j < db->end && j < f->nv; j++)
+          int clob = !(sv->b >= db->start && sv->b < d->val_idx);
+          for (unsigned j = sv->b + 1; !clob && j < db->end && j < f->nv; j++)
             if (f->v[j].op == AIR_VSET && f->v[j].imm == rhs->imm) { clob = 1; break; }
           AirType vty = f->vars[rhs->imm].type;
           if (!clob && ((l_fp != 0) == (air_is_float_type(vty) != 0)) &&
@@ -1258,7 +1279,7 @@ static unsigned air_aa_sparse_mssa_rle(AirFunction *f, const AirAaFacts *facts) 
   AirMssaDef defs[256];
   unsigned ndefs = 1; /* 0 = LiveOnEntry */
   uint16_t blk_entry_def[64] = {0}, blk_exit_def[64] = {0};
-  uint64_t vset_kill[64] = {0};
+  uint64_t vset_blocks[64] = {0};
   uint16_t val_prev_def_off[64] = {0}; /* block start def for second pass */
   for (unsigned k = 0; k < f->nb; k++) {
     uint64_t pm = preds[k];
@@ -1279,7 +1300,7 @@ static unsigned air_aa_sparse_mssa_rle(AirFunction *f, const AirAaFacts *facts) 
     for (unsigned i = b->start; i < b->end && i < f->nv; i++) {
       const AirValue *v = &f->v[i];
       if (v->op == AIR_VSET) {
-        if (v->imm < 64u) vset_kill[k] |= UINT64_C(1) << v->imm;
+        if (v->imm < 64u) vset_blocks[v->imm] |= UINT64_C(1) << k;
       } else if (v->op == AIR_STORE) {
         if (ndefs >= 256u) return 0;
         AirMssaDef d = {0};
@@ -1363,7 +1384,7 @@ static unsigned air_aa_sparse_mssa_rle(AirFunction *f, const AirAaFacts *facts) 
         unsigned budget = 16u;
         AirMssaResult res = air_mssa_query(
             f, facts, &lacc, (unsigned)v->aux, v->type, cur, defs, preds,
-            blk_exit_def, vset_kill, local_vset, 0, &budget);
+            blk_exit_def, vset_blocks, local_vset, 0, &budget);
         if (res.kind == 1) {
           uint64_t norm = aa_extend_const(res.val, lacc.width,
                                           (((unsigned)v->aux >> 4) & 1u) != 0);
