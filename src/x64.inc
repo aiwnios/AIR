@@ -158,10 +158,13 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
      * Speculate only compiler-owned slot reads and pure integer arithmetic;
      * a frame slot or arbitrary pointee is never eligible. */
     unsigned hoisted=0;
-    while (hoisted<4 && air_licm_policy_mode(f,&a,2,0,1)) {
+    while (ok && hoisted<4 && air_licm_policy_mode(f,&a,2,0,1)) {
       hoisted++;
+      /* Inserting the cloned values renumbers everything after the cut.
+       * The next invariant proof must not consult last[] at old indices:
+       * it could treat a loop-carried VSET as dead. Rebuild before rescanning. */
+      ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
     }
-    if (hoisted) ok = X64_INTERNAL_VALID(f) && air_optimize(f, &a);
     if(f->x64_opt_stats)f->x64_opt_stats->licm_hoists=hoisted;
   }
   if (ok) air_rewrite_slot_branches(f, &a);

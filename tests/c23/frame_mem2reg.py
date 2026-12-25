@@ -48,6 +48,22 @@ static unsigned coeff[20*113+8]={2,17,5,7,9,23,11,19};
 static __attribute__((noinline)) unsigned mutate(unsigned *p, unsigned a) {
     *p += a; seen ^= *p; return (seen << 1) + a;
 }
+/* A first inner-loop stride hoist moves the outer r definition. Stale
+   liveness would then freeze r*11 at its initial zero for the store. */
+static unsigned pair_cell[32];
+static __attribute__((noinline)) unsigned tick(unsigned *p, unsigned r) {
+    return *p += r;
+}
+unsigned repeat_scale(unsigned n, unsigned s) {
+    unsigned v=s,t=0;
+    for(unsigned r=0;r<n;r++){
+        pair_cell[r*11]=s+r;
+        for(unsigned j=0;j<(n&7);j++)
+            t+=pair_cell[s*7+j]+pair_cell[r*11+j]+s;
+        t^=tick(&v,r);
+    }
+    return t;
+}
 unsigned private_loops(unsigned n, unsigned seed) {
     unsigned local=seed, escaped=seed+3, total=0;
     for (unsigned r=0;r<n;r++) {
@@ -78,8 +94,11 @@ extern unsigned int small_loop(unsigned int,int);
 extern unsigned long pointer_join(unsigned long,const unsigned long*);
 extern unsigned long nested(unsigned long,unsigned long);
 extern unsigned private_loops(unsigned,unsigned);
+extern unsigned repeat_scale(unsigned,unsigned);
 extern unsigned guarded_loop(unsigned,const unsigned*);
 int main(void) {
+    /* r=1 must write cell 11, not 0. t becomes 1 before the final XOR. */
+    if(repeat_scale(2,0)!=0) return 2;
     for(unsigned long i=0;i<128;++i)
       for(unsigned long j=0;j<20;++j) {
         const unsigned long data[]={i+j, 3*i+j};
