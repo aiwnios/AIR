@@ -4,14 +4,15 @@
  * `tools/gen_apl_idioms.py` from `apl/idioms.rules`) to intercept canonical
  * multi-primitive APL idioms before generic evaluation and execute asymptotically
  * superior single-pass kernels:
- *   - Y[⍋Y] / Y[⍒Y]         -> direct in-place AIR_DEFINE_SORT (zero gather)
- *   - ⊃⍒Y / ⊃⍋Y             -> O(n) single-pass argmax/argmin (vs O(n log n))
- *   - ((Y⍳Y)=⍳≢Y)/Y         -> O(n) flat open-addressed hash + 32-bit Bloom nub
+ *   - Y[⍋Y] / Y[⍒Y]         -> O(n) pooled counting/radix sort or AIR_DEFINE_SORT
+ *   - ⊃⍒Y / ⊃⍋Y             -> O(n) single-pass argmax/argmin (O(1) if sorted)
+ *   - ((Y⍳Y)=⍳≢Y)/Y         -> O(n) range-bitset or flat hash + 32-bit Bloom nub
  *   - (X⍳Y)<≢X, ∨/Y∘.=X     -> O(n+m) Bloom-filtered membership (vs O(n*m))
- *   - +/∧\B                 -> O(k) early-exit leading-ones count
+ *   - +/∧\B                 -> O(k) ctzll / early-exit leading-ones count
  *   - ∧/(X cmp Y), ∨/(X cmp Y) -> short-circuiting single-pass comparison
  *   - ⌊0.5+X                -> single-pass nearest-integer round
- *   - +/0=d|X               -> single-pass divisibility count */
+ *   - +/0=d|X               -> single-pass divisibility count
+ *   - M/⍳≢X, M/⍳N           -> direct bitset-ctzll `where` (no `⍳N` allocation) */
 #include "apl.h"
 #include "air/sort.h"
 #include <math.h>
@@ -19,458 +20,825 @@
 #include <string.h>
 
 /* Structural AST equality for repeated `$x` idiom captures (bounded depth). */
-static bool apl_ast_same_expr_rec(const AplAst *ast, AplExprId a, AplExprId b,
-                                  int depth) {
-  if (depth > 32) return false;
-  if (a == b) return true;
-  if (!a || !b || a >= ast->len || b >= ast->len) return false;
+Z bool apl_ast_same_expr_rec(const AplAst *ast, AplExprId a, AplExprId b, int dep) {
+  P(dep > 32, false);
+  P(a == b, true);
+  P(!a || !b || a >= ast->len || b >= ast->len, false);
   const AplNode *na = &ast->nodes[a], *nb = &ast->nodes[b];
-  if (na->kind != nb->kind || na->prim != nb->prim ||
-      na->mod != nb->mod || na->flags != nb->flags)
-    return false;
-  switch (na->kind) {
-  case APL_N_VAR:
-    return na->name_hash == nb->name_hash && strcmp(na->name, nb->name) == 0;
-  case APL_N_DFN_ARG:
-  case APL_N_PRIM:
-    return true;
-  case APL_N_LITERAL:
-    return apl_arrays_equal(&na->lit, &nb->lit, 0.0);
-  case APL_N_MONAD:
-  case APL_N_INDEX:
-  case APL_N_TRAIN2:
-    return apl_ast_same_expr_rec(ast, na->a, nb->a, depth + 1) &&
-           apl_ast_same_expr_rec(ast, na->b, nb->b, depth + 1);
-  case APL_N_DYAD:
-  case APL_N_TRAIN3:
-    return apl_ast_same_expr_rec(ast, na->a, nb->a, depth + 1) &&
-           apl_ast_same_expr_rec(ast, na->b, nb->b, depth + 1) &&
-           apl_ast_same_expr_rec(ast, na->c, nb->c, depth + 1);
-  case APL_N_DERIVED1:
-    return apl_ast_same_expr_rec(ast, na->a, nb->a, depth + 1);
-  case APL_N_DERIVED2:
-    return apl_ast_same_expr_rec(ast, na->a, nb->a, depth + 1) &&
-           apl_ast_same_expr_rec(ast, na->b, nb->b, depth + 1);
-  default:
-    return false;
+  P(na->kind != nb->kind || na->prim != nb->prim ||
+    na->mod != nb->mod || na->flags != nb->flags, false);
+  SW(na->kind) {
+    CS(APL_N_VAR,      R na->name_hash == nb->name_hash && strcmp(na->name, nb->name) == 0);
+    CS(APL_N_DFN_ARG,  R true);
+    CS(APL_N_PRIM,     R true);
+    CS(APL_N_LITERAL,  R apl_arrays_equal(&na->lit, &nb->lit, 0.0));
+    CS(APL_N_DERIVED1, R apl_ast_same_expr_rec(ast, na->a, nb->a, dep + 1));
+    CS(APL_N_MONAD,    R apl_ast_same_expr_rec(ast, na->a, nb->a, dep + 1) &&
+                         apl_ast_same_expr_rec(ast, na->b, nb->b, dep + 1));
+    CS(APL_N_INDEX,    R apl_ast_same_expr_rec(ast, na->a, nb->a, dep + 1) &&
+                         apl_ast_same_expr_rec(ast, na->b, nb->b, dep + 1));
+    CS(APL_N_TRAIN2,   R apl_ast_same_expr_rec(ast, na->a, nb->a, dep + 1) &&
+                         apl_ast_same_expr_rec(ast, na->b, nb->b, dep + 1));
+    CS(APL_N_DERIVED2, R apl_ast_same_expr_rec(ast, na->a, nb->a, dep + 1) &&
+                         apl_ast_same_expr_rec(ast, na->b, nb->b, dep + 1));
+    CS(APL_N_DYAD,     R apl_ast_same_expr_rec(ast, na->a, nb->a, dep + 1) &&
+                         apl_ast_same_expr_rec(ast, na->b, nb->b, dep + 1) &&
+                         apl_ast_same_expr_rec(ast, na->c, nb->c, dep + 1));
+    CS(APL_N_TRAIN3,   R apl_ast_same_expr_rec(ast, na->a, nb->a, dep + 1) &&
+                         apl_ast_same_expr_rec(ast, na->b, nb->b, dep + 1) &&
+                         apl_ast_same_expr_rec(ast, na->c, nb->c, dep + 1));
+    CD R false;
   }
 }
 
-static bool apl_ast_same_expr(const AplAst *ast, AplExprId a, AplExprId b) {
-  return apl_ast_same_expr_rec(ast, a, b, 0);
+Z bool apl_ast_same_expr(const AplAst *ast, AplExprId a, AplExprId b) {
+  R apl_ast_same_expr_rec(ast, a, b, 0);
 }
 
-static bool apl_ast_is_scalar_lit(const AplAst *ast, AplExprId id, double want) {
-  if (!id || id >= ast->len) return false;
+Z bool apl_ast_is_scalar_lit(const AplAst *ast, AplExprId id, E want) {
+  P(!id || id >= ast->len, false);
   const AplNode *n = &ast->nodes[id];
-  if (n->kind != APL_N_LITERAL || n->lit.count != 1) return false;
-  double v = apl_read_f64_at(&n->lit, n->lit.origin);
-  return v == want;
+  P(n->kind != APL_N_LITERAL || !IS_SCALAR(&n->lit), false);
+  R apl_read_f64_at(&n->lit, n->lit.origin) == want;
 }
 
 /* ---- Direct in-place sort via AIR_DEFINE_SORT (zero permutation array) ---- */
 
 #define APL_LT(a, b) ((a) < (b))
 #define APL_GT(a, b) ((a) > (b))
-AIR_DEFINE_SORT(apl_dir_sort_i64_asc,  int64_t,  APL_LT)
-AIR_DEFINE_SORT(apl_dir_sort_i64_desc, int64_t,  APL_GT)
-AIR_DEFINE_SORT(apl_dir_sort_f64_asc,  double,   APL_LT)
-AIR_DEFINE_SORT(apl_dir_sort_f64_desc, double,   APL_GT)
-AIR_DEFINE_SORT(apl_dir_sort_u32_asc,  uint32_t, APL_LT)
-AIR_DEFINE_SORT(apl_dir_sort_u32_desc, uint32_t, APL_GT)
+AIR_DEFINE_SORT(apl_dir_sort_i8_asc,   I8, APL_LT)
+AIR_DEFINE_SORT(apl_dir_sort_i8_desc,  I8, APL_GT)
+AIR_DEFINE_SORT(apl_dir_sort_i16_asc,  H,  APL_LT)
+AIR_DEFINE_SORT(apl_dir_sort_i16_desc, H,  APL_GT)
+AIR_DEFINE_SORT(apl_dir_sort_i32_asc,  W,  APL_LT)
+AIR_DEFINE_SORT(apl_dir_sort_i32_desc, W,  APL_GT)
+AIR_DEFINE_SORT(apl_dir_sort_i64_asc,  J,  APL_LT)
+AIR_DEFINE_SORT(apl_dir_sort_i64_desc, J,  APL_GT)
+AIR_DEFINE_SORT(apl_dir_sort_f64_asc,  E,  APL_LT)
+AIR_DEFINE_SORT(apl_dir_sort_f64_desc, E,  APL_GT)
+AIR_DEFINE_SORT(apl_dir_sort_u32_asc,  C,  APL_LT)
+AIR_DEFINE_SORT(apl_dir_sort_u32_desc, C,  APL_GT)
 
-static AplStatus apl_idiom_sort(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
-                                bool desc, AplArray *out, bool *handled) {
+/* O(n) counting sort for bounded-range integer vectors (using AplCtx's pool
+ * to avoid glibc >128KB mmap page faults, plus 64-bit packed run fills for
+ * narrow I8/I16/I32), and pooled 8-bit L1/dTLB-friendly LSD radix sort (256
+ * buckets = 1KB L1 histogram, <=256 write streams = zero TLB thrash). */
+#define APL_FILL_RUN_I8(p, w, c, v) do { \
+  memset((p) + (w), (B)(v), (size_t)(c)); (w) += (c); \
+} while (0)
+#define APL_FILL_RUN_I16(p, w, c, v) do { \
+  H _v = (H)(v); UJ _u = (UJ)(UH)_v * UINT64_C(0x0001000100010001); \
+  while ((c) >= 4u) { memcpy((p) + (w), &_u, 8); (w) += 4u; (c) -= 4u; } \
+  while ((c)--) (p)[(w)++] = _v; \
+} while (0)
+#define APL_FILL_RUN_I32(p, w, c, v) do { \
+  W _v = (W)(v); UJ _u = (UJ)(UW)_v | ((UJ)(UW)_v << 32); \
+  while ((c) >= 2u) { memcpy((p) + (w), &_u, 8); (w) += 2u; (c) -= 2u; } \
+  if (c) (p)[(w)++] = _v; \
+} while (0)
+#define APL_FILL_RUN_I64(p, w, c, v) do { \
+  J _v = (J)(v); while ((c)--) (p)[(w)++] = _v; \
+} while (0)
+
+#define APL_DEFINE_INT_FAST_SORT(NAME, T, ELEM, FILL_RUN, ASC_FN, DESC_FN) \
+Z V NAME(AplCtx *ctx, const T *src, T *dst, UJ n, J lo, J hi, bool desc) { \
+  UJ span = (UJ)hi - (UJ)lo; \
+  if (!span) { UJ w = 0, c = n; FILL_RUN(dst, w, c, (T)lo); R; } \
+  if (span <= 262144u && span <= n * 2u) { \
+    UW stk[2048], *cnt = NULL; AplArray ca; bool pooled = false; \
+    if (span < 2048u) { cnt = stk; memset(stk, 0, ((size_t)span + 1u) * 4); } \
+    else { \
+      UJ cext[1] = {span + 1u}; \
+      if (apl_alloc(ctx, APL_I32, 1, cext, &ca) == APL_OK) { \
+        cnt = (UW *)ca.owner->data; memset(cnt, 0, ((size_t)span + 1u) * 4); pooled = true; \
+      } \
+    } \
+    if (cnt) { \
+      UJ i = 0; \
+      for (; i + 4 <= n; i += 4) { \
+        cnt[(UJ)(J)src[i]   - (UJ)lo]++; cnt[(UJ)(J)src[i+1] - (UJ)lo]++; \
+        cnt[(UJ)(J)src[i+2] - (UJ)lo]++; cnt[(UJ)(J)src[i+3] - (UJ)lo]++; \
+      } \
+      for (; i < n; ++i) cnt[(UJ)(J)src[i] - (UJ)lo]++; \
+      UJ w = 0; \
+      if (!desc) { DOK(k, span + 1u, { UW c = cnt[k]; if (c) { T v = (T)(J)((UJ)lo + k); FILL_RUN(dst, w, c, v); } }); } \
+      else       { DOK_REV(k, span + 1u, { UW c = cnt[k]; if (c) { T v = (T)(J)((UJ)lo + k); FILL_RUN(dst, w, c, v); } }); } \
+      if (pooled) REL(ca); \
+      R; \
+    } \
+  } \
+  if (n >= 512u) { \
+    AplArray sc; UJ sext[1] = {n}; \
+    if (apl_alloc(ctx, (ELEM), 1, sext, &sc) == APL_OK) { \
+      T *tmp = (T *)sc.owner->data; \
+      UJ base = desc ? (UJ)hi : (UJ)lo; \
+      int np = span <= 0xFFFFu ? 2 : span <= 0xFFFFFFu ? 3 : span <= 0xFFFFFFFFULL ? 4 : 8; \
+      UW hist[8][256] = {{0}}; \
+      DO(n, { UJ k = desc ? (base - (UJ)(J)src[i]) : ((UJ)(J)src[i] - base); \
+              DOK(p, (UJ)np, hist[p][(k >> (p * 8)) & 255u]++); }); \
+      int act[8], na = 0; \
+      DOK(p, (UJ)np, { bool one = false; DOK(b, 256u, if (hist[p][b] == n) { one = true; break; }); if (!one) act[na++] = (int)p; }); \
+      if (!na) { memcpy(dst, src, (size_t)n * sizeof(T)); REL(sc); R; } \
+      const T *cur = src; T *out = (na & 1) ? dst : tmp; \
+      DOK(ai, (UJ)na, { \
+        unsigned sh = (unsigned)(act[ai] * 8); UW *cnt = hist[act[ai]], sum = 0; \
+        DOK(b, 256u, { UW c = cnt[b]; cnt[b] = sum; sum += c; }); \
+        if (!desc) DO(n, out[cnt[(((UJ)(J)cur[i] - base) >> sh) & 255u]++] = cur[i]); \
+        else       DO(n, out[cnt[((base - (UJ)(J)cur[i]) >> sh) & 255u]++] = cur[i]); \
+        cur = out; out = (out == dst) ? tmp : dst; \
+      }); \
+      REL(sc); R; \
+    } \
+  } \
+  memcpy(dst, src, (size_t)n * sizeof(T)); \
+  if (desc) DESC_FN(dst, (size_t)n); else ASC_FN(dst, (size_t)n); \
+}
+
+APL_DEFINE_INT_FAST_SORT(apl_fast_sort_i8,  I8, APL_I8,  APL_FILL_RUN_I8,  apl_dir_sort_i8_asc,  apl_dir_sort_i8_desc)
+APL_DEFINE_INT_FAST_SORT(apl_fast_sort_i16, H,  APL_I16, APL_FILL_RUN_I16, apl_dir_sort_i16_asc, apl_dir_sort_i16_desc)
+APL_DEFINE_INT_FAST_SORT(apl_fast_sort_i32, W,  APL_I32, APL_FILL_RUN_I32, apl_dir_sort_i32_asc, apl_dir_sort_i32_desc)
+APL_DEFINE_INT_FAST_SORT(apl_fast_sort_i64, J,  APL_I64, APL_FILL_RUN_I64, apl_dir_sort_i64_asc, apl_dir_sort_i64_desc)
+
+Z V apl_dispatch_int_sort(AplCtx *ctx, B elem, const B *src, B *dst, UJ n, J lo, J hi, bool desc) {
+  SW(elem) {
+    CS(APL_I8,  apl_fast_sort_i8(ctx,  (const I8 *)src, (I8 *)dst, n, lo, hi, desc));
+    CS(APL_I16, apl_fast_sort_i16(ctx, (const H *)src,  (H *)dst,  n, lo, hi, desc));
+    CS(APL_I32, apl_fast_sort_i32(ctx, (const W *)src,  (W *)dst,  n, lo, hi, desc));
+    CS(APL_I64, apl_fast_sort_i64(ctx, (const J *)src,  (J *)dst,  n, lo, hi, desc));
+    CD break;
+  }
+}
+
+Z AplStatus apl_idiom_sort(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
+                           bool desc, AplArray *out, bool *handled) {
   AplArray x;
-  AplStatus st = apl_eval_ref(ctx, ast, x_id, &x);
-  if (st != APL_OK) { *handled = true; return st; }
-  if (x.rank != 1 || (x.elem > APL_F64 && x.elem != APL_CHAR)) {
-    apl_release(&x);
-    return APL_OK;
-  }
-  /* Uiua/CBQN sorted-flag O(1) shortcut: sorting an already-sorted vector is a zero-copy retain! */
+  TRY_H(apl_eval_opt(ctx, ast, x_id, &x));
+  P_REL(!IS_VEC(&x) || (x.elem > APL_F64 && x.elem != APL_CHAR), x, APL_OK);
+  /* Uiua/CBQN sorted-flag O(1) shortcut: sorting an already-sorted vector is a zero-copy retain. */
   if ((!desc && HAS_FL(&x, APL_FL_ASC)) || (desc && HAS_FL(&x, APL_FL_DSC))) {
-    *out = x;
-    ctx->stats.sorted_hits++;
-    ctx->stats.idiom_runs++;
-    *handled = true;
-    return APL_OK;
+    *out = x; ctx->stats.sorted_hits++; IDIOM_DONE(APL_OK);
   }
 
-  st = apl_clone_contiguous(ctx, &x, out);
-  apl_release(&x);
-  if (st != APL_OK) { *handled = true; return st; }
+  /* Fast zero-clone integer sort: allocate out directly and sort from contiguous x. */
+  if (x.count >= 2 && x.contiguous && x.elem >= APL_I8 && x.elem <= APL_I64) {
+    UJ n = x.count; J lo = 0, hi = 0;
+    if (x.owner && x.owner->range_known) { lo = x.owner->lo; hi = x.owner->hi; }
+    else {
+      lo = hi = apl_read_i64_at(&x, x.origin);
+      DO_RANGE(i, 1, n, { J v = apl_read_i64_at(&x, APL_OFF(&x, i)); if (v < lo) lo = v; if (v > hi) hi = v; });
+    }
+    TRY_H_REL(apl_alloc(ctx, x.elem, 1, x.extent, out), &x);
+    apl_dispatch_int_sort(ctx, x.elem, x.owner->data + x.origin, out->owner->data, n, lo, hi, desc);
+    REL(x); RANGE_SET(out, lo, hi); SET_FL(out, desc ? APL_FL_DSC : APL_FL_ASC);
+    IDIOM_DONE(APL_OK);
+  }
 
-  uint64_t n = out->count;
+  AplStatus st = apl_clone_contiguous(ctx, &x, out);
+  REL(x);
+  if (st != APL_OK) { *handled = true; R st; }
+
+  UJ n = out->count;
   if (n >= 2) {
     if (out->elem == APL_F64) {
-      double *p = PTR_F64(out);
-      if (desc) apl_dir_sort_f64_desc(p, (size_t)n);
-      else apl_dir_sort_f64_asc(p, (size_t)n);
-    } else if (out->elem == APL_I64) {
-      int64_t *p = PTR_I64(out);
-      if (desc) apl_dir_sort_i64_desc(p, (size_t)n);
-      else apl_dir_sort_i64_asc(p, (size_t)n);
+      if (desc) apl_dir_sort_f64_desc(PTR_F64(out), (size_t)n);
+      else      apl_dir_sort_f64_asc(PTR_F64(out), (size_t)n);
     } else if (out->elem == APL_CHAR) {
-      uint32_t *p = PTR_CHAR(out);
-      if (desc) apl_dir_sort_u32_desc(p, (size_t)n);
-      else apl_dir_sort_u32_asc(p, (size_t)n);
-    } else {
-      /* Canonical bool vector: O(n) counting sort! */
-      uint8_t *p = PTR_BOOL(out);
-      uint64_t ones = 0;
+      if (desc) apl_dir_sort_u32_desc(PTR_CHAR(out), (size_t)n);
+      else      apl_dir_sort_u32_asc(PTR_CHAR(out), (size_t)n);
+    } else if (out->elem == APL_BIT) {
+      UJ *wp = PTR_BIT(out), nw = apl_bit_words(n), ones = 0, tm = BIT_TAIL(n);
+      DO(nw, ones += (UJ)__builtin_popcountll(i + 1 == nw ? (wp[i] & tm) : wp[i]));
+      memset(wp, 0, (size_t)nw * 8u);
+      DO_RANGE(b, desc ? 0 : (n - ones), desc ? ones : n, wp[b >> 6] |= UINT64_C(1) << (b & 63));
+    } else if (out->elem == APL_BOOL) {
+      B *p = PTR_BOOL(out); UJ ones = 0;
       DO(n, ones += p[i]);
-      uint64_t zeros = n - ones;
-      if (desc) {
-        memset(p, 1, (size_t)ones);
-        memset(p + ones, 0, (size_t)zeros);
-      } else {
-        memset(p, 0, (size_t)zeros);
-        memset(p + zeros, 1, (size_t)ones);
-      }
+      UJ z = n - ones;
+      if (desc) { memset(p, 1, (size_t)ones); memset(p + ones, 0, (size_t)z); }
+      else      { memset(p, 0, (size_t)z);    memset(p + z, 1, (size_t)ones); }
+    } else {
+      if (!out->owner->range_known) apl_update_i64_range(out);
+      apl_dispatch_int_sort(ctx, out->elem, out->owner->data, out->owner->data,
+                            n, out->owner->lo, out->owner->hi, desc);
     }
   }
   SET_FL(out, desc ? APL_FL_DSC : APL_FL_ASC);
-  ctx->stats.idiom_runs++;
-  *handled = true;
-  return APL_OK;
+  IDIOM_DONE(APL_OK);
 }
 
 /* ---- O(n) single-pass argmax / argmin (`⊃⍒Y`, `⊃⍋Y`) ---- */
 
-static AplStatus apl_idiom_argext(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
-                                  bool is_max, AplArray *out, bool *handled) {
+Z AplStatus apl_idiom_argext(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
+                             bool is_max, AplArray *out, bool *handled) {
   AplArray x;
-  AplStatus st = apl_eval_ref(ctx, ast, x_id, &x);
-  if (st != APL_OK) { *handled = true; return st; }
-  if (x.rank != 1 || x.count == 0 || (x.elem > APL_F64 && x.elem != APL_CHAR)) {
-    apl_release(&x);
-    return APL_OK;
-  }
-  /* Uiua/CBQN sorted-flag O(1) shortcut: first index of asc/dsc vector is already min/max! */
+  TRY_H(apl_eval_opt(ctx, ast, x_id, &x));
+  P_REL(!IS_VEC(&x) || !x.count || (x.elem > APL_F64 && x.elem != APL_CHAR), x, APL_OK);
   if ((!is_max && HAS_FL(&x, APL_FL_ASC)) || (is_max && HAS_FL(&x, APL_FL_DSC))) {
-    apl_release(&x);
-    st = apl_scalar_i64(ctx, (int64_t)ctx->io, out);
-    ctx->stats.sorted_hits++;
-    ctx->stats.idiom_runs++;
-    *handled = true;
-    return st;
+    REL(x); ctx->stats.sorted_hits++;
+    IDIOM_DONE(apl_scalar_i64(ctx, (J)ctx->io, out));
   }
-
-  uint64_t best = 0;
+  UJ best = 0;
   if (x.elem == APL_F64) {
-    double bv = apl_read_f64_at(&x, x.origin);
-    DO_RANGE(i, 1, x.count, {
-      double v = apl_read_f64_at(&x, APL_OFF(&x, i));
-      if (is_max ? (v > bv) : (v < bv)) { bv = v; best = i; }
-    });
+    E bv = apl_read_f64_at(&x, x.origin);
+    DO_RANGE(i, 1, x.count, { E v = apl_read_f64_at(&x, APL_OFF(&x, i)); if (is_max ? v > bv : v < bv) { bv = v; best = i; } });
   } else if (x.elem == APL_CHAR) {
-    uint32_t bv = AT_CHAR(&x, x.origin);
-    DO_RANGE(i, 1, x.count, {
-      uint32_t v = AT_CHAR(&x, APL_OFF(&x, i));
-      if (is_max ? (v > bv) : (v < bv)) { bv = v; best = i; }
-    });
+    C bv = AT_CHAR(&x, x.origin);
+    DO_RANGE(i, 1, x.count, { C v = AT_CHAR(&x, APL_OFF(&x, i)); if (is_max ? v > bv : v < bv) { bv = v; best = i; } });
   } else {
-    int64_t bv = apl_read_i64_at(&x, x.origin);
-    DO_RANGE(i, 1, x.count, {
-      int64_t v = apl_read_i64_at(&x, APL_OFF(&x, i));
-      if (is_max ? (v > bv) : (v < bv)) { bv = v; best = i; }
-    });
+    J bv = apl_read_i64_at(&x, x.origin);
+    DO_RANGE(i, 1, x.count, { J v = apl_read_i64_at(&x, APL_OFF(&x, i)); if (is_max ? v > bv : v < bv) { bv = v; best = i; } });
   }
-  apl_release(&x);
-  st = apl_scalar_i64(ctx, (int64_t)best + ctx->io, out);
-  ctx->stats.idiom_runs++;
-  *handled = true;
-  return st;
+  REL(x);
+  IDIOM_DONE(apl_scalar_i64(ctx, (J)best + ctx->io, out));
 }
 
 /* ---- Flat open-addressed hash + 32-bit Bloom helpers for nub & membership ---- */
 
-static inline uint64_t idiom_canon_f64(double v) {
-  if (v == 0.0) v = 0.0;
-  uint64_t bits = 0;
-  memcpy(&bits, &v, sizeof bits);
-  return bits;
-}
-
-static inline uint64_t idiom_mix64(uint64_t x) {
+ZI UJ idiom_canon_f64(E v) { UJ b = 0; if (v == 0.0) v = 0.0; memcpy(&b, &v, 8); R b; }
+ZI UJ idiom_mix64(UJ x) {
   x ^= x >> 30; x *= UINT64_C(0xBF58476D1CE4E5B9);
   x ^= x >> 27; x *= UINT64_C(0x94D049BB133111EB);
-  x ^= x >> 31;
-  return x;
+  R x ^ (x >> 31);
 }
-
-typedef struct { uint64_t key; uint8_t used; } IdiomSetSlot;
-
-static inline uint64_t idiom_elem_key(const AplArray *a, int64_t off,
-                                      bool char_mode, bool int_mode) {
-  return char_mode ? (uint64_t)AT_CHAR(a, off)
-       : int_mode  ? (uint64_t)apl_read_i64_at(a, off)
-                   : idiom_canon_f64(apl_read_f64_at(a, off));
+ZI UJ idiom_elem_key(const AplArray *a, J off, bool cm, bool im) {
+  R cm ? (UJ)AT_CHAR(a, off) : im ? (UJ)apl_read_i64_at(a, off) : idiom_canon_f64(apl_read_f64_at(a, off));
 }
+ZI UW bloom_bits(UJ h) { R (1u << (h & 31u)) | (1u << ((h >> 5) & 31u)); }
 
-static AplStatus apl_idiom_unique(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
-                                  AplArray *out, bool *handled) {
+typedef struct { UJ key; B used; } IdiomSetSlot;
+
+Z AplStatus apl_idiom_unique(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
+                             AplArray *out, bool *handled) {
   AplArray x;
-  TRY_H(apl_eval_ref(ctx, ast, x_id, &x));
-  if (x.rank != 1 || (x.elem > APL_F64 && x.elem != APL_CHAR)) { REL(x); return APL_OK; }
+  TRY_H(apl_eval_opt(ctx, ast, x_id, &x));
+  P_REL(!IS_VEC(&x) || (x.elem > APL_F64 && x.elem != APL_CHAR), x, APL_OK);
+  UJ n = x.extent[0];
+  if (!n) { UJ z[1] = {0}; AplStatus st = apl_alloc(ctx, x.elem, 1, z, out); REL(x); IDIOM_DONE(st); }
 
-  uint64_t n = x.extent[0];
-  if (n == 0) {
-    uint64_t z[1] = {0};
-    AplStatus st = apl_alloc(ctx, x.elem, 1, z, out);
-    REL(x); ctx->stats.idiom_runs++; *handled = true; return st;
+  /* Range-bitset nub for bounded integer vectors: O(n) with zero hashing,
+   * L1 stack bitset for ranges <= 16384, and early exit when w == span + 1. */
+  if (IS_INT(x.elem) && x.elem != APL_BIT && x.contiguous && n >= 16) {
+    J lo = 0, hi = 0;
+    if (x.owner && x.owner->range_known) { lo = x.owner->lo; hi = x.owner->hi; }
+    else {
+      lo = hi = apl_read_i64_at(&x, x.origin);
+      DO_RANGE(i, 1, n, { J v = apl_read_i64_at(&x, APL_OFF(&x, i)); if (v < lo) lo = v; if (v > hi) hi = v; });
+    }
+    UJ span = (UJ)hi - (UJ)lo;
+    if (span < (UINT64_C(1) << 20)) {
+      UJ nw = (span >> 6) + 1u, stk[256];
+      UJ *bs = (nw <= 256u) ? stk : (UJ *)calloc((size_t)nw, 8);
+      if (bs) {
+        if (bs == stk) memset(stk, 0, (size_t)nw * 8);
+        AplArray tmp; UJ max_u = span + 1u, ext[1] = {MIN2(n, max_u)};
+        AplStatus st = apl_alloc(ctx, x.elem, 1, ext, &tmp);
+        if (st != APL_OK) { if (bs != stk) free(bs); REL(x); *handled = true; R st; }
+        UJ w = 0;
+        #define APL_NUB_BS(T) do { \
+          const T *sp = (const T *)(x.owner->data + x.origin); \
+          T *dp = (T *)tmp.owner->data; \
+          DO(n, { T raw = sp[i]; UJ u = (UJ)(J)raw - (UJ)lo, bit = UINT64_C(1) << (u & 63u); \
+                  if (!(bs[u >> 6] & bit)) { bs[u >> 6] |= bit; dp[w++] = raw; if (w == max_u) break; } }); \
+        } while (0)
+        DISPATCH_INT(x.elem, APL_NUB_BS);
+        #undef APL_NUB_BS
+        if (bs != stk) free(bs);
+        REL(x); tmp.extent[0] = tmp.count = w; RANGE_SET(&tmp, lo, hi); *out = tmp;
+        IDIOM_DONE(APL_OK);
+      }
+    }
   }
 
   /* Tolerant ⎕CT F64 nub: direct single-buffer pass (no intermediate X⍳X). */
   if (x.elem == APL_F64 && ctx->ct > 0.0) {
-    if (n > 512) { REL(x); return APL_OK; }
-    uint64_t ext[1] = {n};
-    AplArray tmp;
+    P_REL(n > 512, x, APL_OK);
+    AplArray tmp; UJ ext[1] = {n};
     TRY_H_REL(apl_alloc(ctx, APL_F64, 1, ext, &tmp), &x);
-    double *kept = PTR_F64(&tmp);
-    uint64_t w = 0;
+    E *kept = PTR_F64(&tmp); UJ w = 0;
     DO(n, {
-      double v = apl_read_f64_at(&x, APL_OFF(&x, i));
-      bool seen = false;
+      E v = apl_read_f64_at(&x, APL_OFF(&x, i)); bool seen = false;
       DOK(k, w, if (apl_ct_eq(v, kept[k], ctx->ct)) { seen = true; break; });
       if (!seen) kept[w++] = v;
     });
     REL(x); tmp.extent[0] = tmp.count = w; *out = tmp;
-    ctx->stats.idiom_runs++; *handled = true; return APL_OK;
+    IDIOM_DONE(APL_OK);
   }
 
-  size_t cap = 16;
-  while (cap < (size_t)n * 2u) cap <<= 1;
-  size_t mask = cap - 1, bwords = MAX2(cap / 8, (size_t)8), bmask = bwords - 1;
-
+  size_t cap = 16; while (cap < (size_t)n * 2u) cap <<= 1;
+  size_t mask = cap - 1, bw = MAX2(cap / 8, (size_t)8), bmask = bw - 1;
   IdiomSetSlot *tab = (IdiomSetSlot *)calloc(cap, sizeof *tab);
-  uint32_t *bloom = (uint32_t *)calloc(bwords, sizeof *bloom);
-  AplArray tmp;
-  uint64_t ext[1] = {n};
+  UW *bloom = (UW *)calloc(bw, 4);
+  AplArray tmp; UJ ext[1] = {n};
   AplStatus st = apl_alloc(ctx, x.elem, 1, ext, &tmp);
   if (!tab || !bloom || st != APL_OK) {
-    free(tab); free(bloom);
-    if (st == APL_OK) REL(tmp);
-    REL(x); *handled = true;
-    return st != APL_OK ? st : apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
+    free(tab); free(bloom); if (st == APL_OK) REL(tmp); REL(x);
+    *handled = true; R st != APL_OK ? st : apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
   }
-
-  bool cm = (x.elem == APL_CHAR), im = (x.elem != APL_F64 && !cm);
-  size_t esz = apl_elem_size(x.elem);
-  uint64_t w = 0;
+  bool cm = x.elem == APL_CHAR, im = (x.elem != APL_F64 && !cm);
+  UJ w = 0;
   DO(n, {
-    int64_t off = APL_OFF(&x, i);
-    uint64_t key = idiom_elem_key(&x, off, cm, im), h = idiom_mix64(key);
-    uint32_t bm = (1u << (h & 31u)) | (1u << ((h >> 5) & 31u));
-    bool seen = false;
-    if ((bloom[(h >> 10) & bmask] & bm) == bm) {
+    J off = APL_OFF(&x, i); UJ key = idiom_elem_key(&x, off, cm, im), h = idiom_mix64(key);
+    UW bm = bloom_bits(h); bool seen = false;
+    if ((bloom[(h >> 10) & bmask] & bm) == bm)
       for (size_t s = (size_t)h & mask; tab[s].used; s = (s + 1) & mask)
         if (tab[s].key == key) { seen = true; break; }
-    }
     if (!seen) {
       bloom[(h >> 10) & bmask] |= bm;
-      size_t s = (size_t)h & mask;
-      while (tab[s].used) s = (s + 1) & mask;
+      size_t s = (size_t)h & mask; while (tab[s].used) s = (s + 1) & mask;
       tab[s] = (IdiomSetSlot){key, 1};
-      memcpy(tmp.owner->data + (w++) * esz, x.owner->data + off, esz);
+      apl_copy_at(&tmp, w++, &x, off);
     }
   });
   free(tab); free(bloom); REL(x);
-  tmp.extent[0] = tmp.count = w;
-  apl_update_i64_range(&tmp);
-  *out = tmp;
-  ctx->stats.idiom_runs++; *handled = true;
-  return APL_OK;
+  tmp.extent[0] = tmp.count = w; apl_update_i64_range(&tmp); *out = tmp;
+  IDIOM_DONE(APL_OK);
 }
 
-static AplStatus apl_idiom_member(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
-                                  AplExprId y_id, AplArray *out, bool *handled) {
+Z AplStatus apl_idiom_member(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
+                             AplExprId y_id, AplArray *out, bool *handled) {
   AplArray x, y;
-  TRY_H(apl_eval_ref(ctx, ast, y_id, &y));
-  TRY_H_REL(apl_eval_ref(ctx, ast, x_id, &x), &y);
-  if (x.rank != 1 || (x.elem > APL_F64 && x.elem != APL_CHAR) ||
+  TRY_H(apl_eval_opt(ctx, ast, y_id, &y));
+  TRY_H_REL(apl_eval_opt(ctx, ast, x_id, &x), &y);
+  if (!IS_VEC(&x) || (x.elem > APL_F64 && x.elem != APL_CHAR) ||
       (y.elem > APL_F64 && y.elem != APL_CHAR) ||
-      ((x.elem == APL_CHAR) != (y.elem == APL_CHAR))) {
-    REL2(x, y); return APL_OK;
-  }
+      ((x.elem == APL_CHAR) != (y.elem == APL_CHAR))) { REL2(x, y); R APL_OK; }
   TRY_H_REL2(apl_alloc(ctx, APL_BOOL, y.rank, y.extent, out), &x, &y);
-  if (y.count == 0 || x.extent[0] == 0) {
-    if (y.count > 0) memset(out->owner->data, 0, (size_t)y.count);
-    apl_update_i64_range(out); REL2(x, y);
-    ctx->stats.idiom_runs++; *handled = true; return APL_OK;
+  if (!y.count || !x.extent[0]) {
+    if (y.count) memset(out->owner->data, 0, (size_t)y.count);
+    RANGE_BOOL(out); REL2(x, y); IDIOM_DONE(APL_OK);
   }
 
-  uint64_t nx = x.extent[0];
+  UJ nx = x.extent[0];
   if ((x.elem == APL_F64 || y.elem == APL_F64) && ctx->ct > 0.0) {
-    if (nx > 512) { apl_release(out); REL2(x, y); return APL_OK; }
+    if (nx > 512) { apl_release(out); REL2(x, y); R APL_OK; }
     DO(y.count, {
-      double vy = apl_read_f64_at(&y, APL_OFF(&y, i));
-      uint8_t found = 0;
-      DOK(j, nx, if (apl_ct_eq(vy, apl_read_f64_at(&x, APL_OFF(&x, j)), ctx->ct)) { found = 1; break; });
-      out->owner->data[i] = found;
+      E vy = apl_read_f64_at(&y, APL_OFF(&y, i)); B f = 0;
+      DOK(j, nx, if (apl_ct_eq(vy, apl_read_f64_at(&x, APL_OFF(&x, j)), ctx->ct)) { f = 1; break; });
+      out->owner->data[i] = f;
     });
-    REL2(x, y); apl_update_i64_range(out);
-    ctx->stats.idiom_runs++; *handled = true; return APL_OK;
+    REL2(x, y); RANGE_BOOL(out); IDIOM_DONE(APL_OK);
   }
 
-  bool cm = (x.elem == APL_CHAR), im = (!cm && x.elem != APL_F64 && y.elem != APL_F64);
-  size_t cap = 16;
-  while (cap < (size_t)nx * 2u) cap <<= 1;
-  size_t mask = cap - 1, bwords = MAX2(cap / 8, (size_t)8), bmask = bwords - 1;
+  bool cm = x.elem == APL_CHAR, im = (!cm && x.elem != APL_F64 && y.elem != APL_F64);
+  size_t cap = 16; while (cap < (size_t)nx * 2u) cap <<= 1;
+  size_t mask = cap - 1, bw = MAX2(cap / 8, (size_t)8), bmask = bw - 1;
   IdiomSetSlot *tab = (IdiomSetSlot *)calloc(cap, sizeof *tab);
-  uint32_t *bloom = (uint32_t *)calloc(bwords, sizeof *bloom);
+  UW *bloom = (UW *)calloc(bw, 4);
   if (!tab || !bloom) {
     free(tab); free(bloom); apl_release(out); REL2(x, y);
-    *handled = true; return apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
+    *handled = true; R apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
   }
   DO(nx, {
-    uint64_t key = idiom_elem_key(&x, APL_OFF(&x, i), cm, im), h = idiom_mix64(key);
-    bloom[(h >> 10) & bmask] |= (1u << (h & 31u)) | (1u << ((h >> 5) & 31u));
+    UJ key = idiom_elem_key(&x, APL_OFF(&x, i), cm, im), h = idiom_mix64(key);
+    bloom[(h >> 10) & bmask] |= bloom_bits(h);
     for (size_t s = (size_t)h & mask; ; s = (s + 1) & mask) {
       if (!tab[s].used) { tab[s] = (IdiomSetSlot){key, 1}; break; }
       if (tab[s].key == key) break;
     }
   });
   DO(y.count, {
-    uint64_t key = idiom_elem_key(&y, APL_OFF(&y, i), cm, im), h = idiom_mix64(key);
-    uint32_t bm = (1u << (h & 31u)) | (1u << ((h >> 5) & 31u));
-    uint8_t found = 0;
-    if ((bloom[(h >> 10) & bmask] & bm) == bm) {
+    UJ key = idiom_elem_key(&y, APL_OFF(&y, i), cm, im), h = idiom_mix64(key);
+    UW bm = bloom_bits(h); B f = 0;
+    if ((bloom[(h >> 10) & bmask] & bm) == bm)
       for (size_t s = (size_t)h & mask; tab[s].used; s = (s + 1) & mask)
-        if (tab[s].key == key) { found = 1; break; }
-    }
-    out->owner->data[i] = found;
+        if (tab[s].key == key) { f = 1; break; }
+    out->owner->data[i] = f;
   });
-  free(tab); free(bloom); REL2(x, y);
-  apl_update_i64_range(out);
-  ctx->stats.idiom_runs++; *handled = true;
-  return APL_OK;
+  free(tab); free(bloom); REL2(x, y); RANGE_BOOL(out);
+  IDIOM_DONE(APL_OK);
 }
 
 /* ---- Leading-ones count (`+/ ∧\ B` on canonical bool vectors) ---- */
 
-static AplStatus apl_idiom_leading_ones(AplCtx *ctx, const AplAst *ast,
-                                        AplExprId x_id, AplArray *out,
-                                        bool *handled) {
+Z AplStatus apl_idiom_leading_ones(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
+                                   AplArray *out, bool *handled) {
   AplArray x;
-  TRY_H(apl_eval_ref(ctx, ast, x_id, &x));
-  if (x.rank != 1 || x.elem != APL_BOOL) { REL(x); return APL_OK; }
-  int64_t cnt = 0;
-  while ((uint64_t)cnt < x.count && AT_BOOL(&x, APL_OFF(&x, (uint64_t)cnt))) cnt++;
+  TRY_H(apl_eval_opt(ctx, ast, x_id, &x));
+  P_REL(!IS_VEC(&x) || !IS_BOOL(x.elem), x, APL_OK);
+  J cnt = 0;
+  if (x.elem == APL_BIT && x.contiguous && (x.origin & 63) == 0) {
+    const UJ *sw = PTR_BIT(&x) + (x.origin >> 6);
+    UJ n = x.count, nw = apl_bit_words(n);
+    cnt = (J)n;
+    DO(nw, { UJ inv = ~sw[i]; if (inv) { cnt = (J)MIN2((i << 6) + (UJ)__builtin_ctzll(inv), n); break; } });
+  } else {
+    while ((UJ)cnt < x.count && apl_read_i64_at(&x, APL_OFF(&x, (UJ)cnt))) cnt++;
+  }
   REL(x);
-  ctx->stats.idiom_runs++; *handled = true;
-  return apl_scalar_i64(ctx, cnt, out);
+  IDIOM_DONE(apl_scalar_i64(ctx, cnt, out));
 }
 
 /* ---- Short-circuiting all/any comparisons (`∧/ X cmp Y`, `∨/ X cmp Y`) ---- */
 
-static inline bool idiom_cmp_f64_ct(uint8_t prim, double a, double b, double ct) {
-  switch (prim) {
-  case APL_P_LT: return apl_ct_lt(a, b, ct);
-  case APL_P_LE: return apl_ct_le(a, b, ct);
-  case APL_P_EQ: return apl_ct_eq(a, b, ct);
-  case APL_P_GE: return apl_ct_ge(a, b, ct);
-  case APL_P_GT: return apl_ct_gt(a, b, ct);
-  case APL_P_NE: return !apl_ct_eq(a, b, ct);
-  default: return false;
+ZI bool idiom_cmp_f64_ct(B p, E a, E b, E ct) {
+  SW(p) {
+    CS(APL_P_LT, R apl_ct_lt(a, b, ct)); CS(APL_P_LE, R apl_ct_le(a, b, ct));
+    CS(APL_P_EQ, R apl_ct_eq(a, b, ct)); CS(APL_P_GE, R apl_ct_ge(a, b, ct));
+    CS(APL_P_GT, R apl_ct_gt(a, b, ct)); CS(APL_P_NE, R !apl_ct_eq(a, b, ct));
+    CD R false;
   }
 }
 
-static inline bool idiom_cmp_i64(uint8_t prim, int64_t a, int64_t b) {
-  switch (prim) {
-  case APL_P_LT: return a < b;
-  case APL_P_LE: return a <= b;
-  case APL_P_EQ: return a == b;
-  case APL_P_GE: return a >= b;
-  case APL_P_GT: return a > b;
-  case APL_P_NE: return a != b;
-  default: return false;
+ZI bool idiom_cmp_i64(B p, J a, J b) {
+  SW(p) {
+    CS(APL_P_LT, R a < b);  CS(APL_P_LE, R a <= b); CS(APL_P_EQ, R a == b);
+    CS(APL_P_GE, R a >= b); CS(APL_P_GT, R a > b);  CS(APL_P_NE, R a != b);
+    CD R false;
   }
 }
 
-static AplStatus apl_idiom_quant_cmp(AplCtx *ctx, const AplAst *ast, bool is_all,
-                                     uint8_t cmp_prim, AplExprId x_id,
-                                     AplExprId y_id, AplArray *out,
-                                     bool *handled) {
+Z AplStatus apl_idiom_quant_cmp(AplCtx *ctx, const AplAst *ast, bool is_all, B cmp_prim,
+                                AplExprId x_id, AplExprId y_id, AplArray *out, bool *handled) {
   AplArray x, y;
-  AplStatus st = apl_eval_ref(ctx, ast, y_id, &y);
-  if (st != APL_OK) { *handled = true; return st; }
-  st = apl_eval_ref(ctx, ast, x_id, &x);
-  if (st != APL_OK) { apl_release(&y); *handled = true; return st; }
-
-  if (x.elem > APL_F64 || y.elem > APL_F64) {
-    apl_release(&x); apl_release(&y);
-    return APL_OK;
-  }
-  bool xs = (x.count == 1), ys = (y.count == 1);
-  if (!((x.rank == 1 && y.rank == 1 && x.extent[0] == y.extent[0]) ||
-        (x.rank == 1 && ys) || (y.rank == 1 && xs))) {
-    apl_release(&x); apl_release(&y);
-    return APL_OK;
-  }
-  uint64_t n = (x.rank == 1) ? x.extent[0] : y.extent[0];
-  bool res = is_all;
-  bool use_f64 = (x.elem == APL_F64 || y.elem == APL_F64);
+  TRY_H(apl_eval_opt(ctx, ast, y_id, &y));
+  TRY_H_REL(apl_eval_opt(ctx, ast, x_id, &x), &y);
+  if (x.elem > APL_F64 || y.elem > APL_F64) { REL2(x, y); R APL_OK; }
+  bool xs = IS_SCALAR(&x), ys = IS_SCALAR(&y);
+  if (!((IS_VEC(&x) && IS_VEC(&y) && x.extent[0] == y.extent[0]) ||
+        (IS_VEC(&x) && ys) || (IS_VEC(&y) && xs))) { REL2(x, y); R APL_OK; }
+  UJ n = IS_VEC(&x) ? x.extent[0] : y.extent[0];
+  bool res = is_all, f64 = (x.elem == APL_F64 || y.elem == APL_F64);
   DO(n, {
-    int64_t ox = APL_OFF_BCAST(&x, xs, i);
-    int64_t oy = APL_OFF_BCAST(&y, ys, i);
-    bool c = use_f64 ? idiom_cmp_f64_ct(cmp_prim, apl_read_f64_at(&x, ox), apl_read_f64_at(&y, oy), ctx->ct)
-                     : idiom_cmp_i64(cmp_prim, apl_read_i64_at(&x, ox), apl_read_i64_at(&y, oy));
-    if (is_all && !c) { res = false; break; }
-    if (!is_all && c) { res = true; break; }
+    J ox = APL_OFF_BCAST(&x, xs, i), oy = APL_OFF_BCAST(&y, ys, i);
+    bool c = f64 ? idiom_cmp_f64_ct(cmp_prim, apl_read_f64_at(&x, ox), apl_read_f64_at(&y, oy), ctx->ct)
+                 : idiom_cmp_i64(cmp_prim, apl_read_i64_at(&x, ox), apl_read_i64_at(&y, oy));
+    if (is_all ? !c : c) { res = !is_all; break; }
   });
-  apl_release(&x);
-  apl_release(&y);
-  st = apl_scalar_bool(ctx, res ? 1u : 0u, out);
-  ctx->stats.idiom_runs++;
-  *handled = true;
-  return st;
+  REL2(x, y);
+  IDIOM_DONE(apl_scalar_bool(ctx, res ? 1u : 0u, out));
 }
 
-/* ---- Fused nearest-integer rounding (`⌊ 0.5 + X`) ---- */
+/* ---- Fused nearest-integer rounding (`⌊ 0.5 + X`) & divisibility count (`+/ 0 = d | X`) ---- */
 
-static AplStatus apl_idiom_round_nearest(AplCtx *ctx, const AplAst *ast,
-                                         AplExprId x_id, AplArray *out,
-                                         bool *handled) {
+Z AplStatus apl_idiom_round_nearest(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
+                                    AplArray *out, bool *handled) {
   AplArray x;
-  TRY_H(apl_eval_ref(ctx, ast, x_id, &x));
-  if (x.elem > APL_F64) { REL(x); return APL_OK; }
+  TRY_H(apl_eval_opt(ctx, ast, x_id, &x));
+  P_REL(x.elem > APL_F64, x, APL_OK);
   TRY_H_REL(apl_alloc(ctx, APL_F64, x.rank, x.extent, out), &x);
-  double *dst = PTR_F64(out);
+  E *dst = PTR_F64(out);
   DO(x.count, {
-    double v = apl_ct_floor(apl_read_f64_at(&x, APL_OFF(&x, i)) + 0.5, ctx->ct);
-    if (!ctx->fast_math && !isfinite(v)) { apl_release(out); REL(x); return APL_OK; }
+    E v = apl_ct_floor(apl_read_f64_at(&x, APL_OFF(&x, i)) + 0.5, ctx->ct);
+    if (!ctx->fast_math && !isfinite(v)) { apl_release(out); REL(x); R APL_OK; }
     dst[i] = v;
   });
-  REL(x); ctx->stats.idiom_runs++; *handled = true;
-  return APL_OK;
+  REL(x); IDIOM_DONE(APL_OK);
 }
 
-/* ---- Single-pass divisibility count (`+/ 0 = d | X`) ---- */
-
-static AplStatus apl_idiom_count_divisible(AplCtx *ctx, const AplAst *ast,
-                                           AplExprId d_id, AplExprId x_id,
-                                           AplArray *out, bool *handled) {
+Z AplStatus apl_idiom_count_divisible(AplCtx *ctx, const AplAst *ast, AplExprId d_id,
+                                      AplExprId x_id, AplArray *out, bool *handled) {
   AplArray d, x;
-  TRY_H(apl_eval_ref(ctx, ast, x_id, &x));
-  TRY_H_REL(apl_eval_ref(ctx, ast, d_id, &d), &x);
-  if (x.rank != 1 || x.elem > APL_I64 || d.count != 1 || d.elem > APL_I64) {
-    REL2(d, x); return APL_OK;
-  }
-  int64_t dv = apl_read_i64_at(&d, d.origin);
+  TRY_H(apl_eval_opt(ctx, ast, x_id, &x));
+  TRY_H_REL(apl_eval_opt(ctx, ast, d_id, &d), &x);
+  if (!IS_VEC(&x) || !IS_INT(x.elem) || !IS_SCALAR(&d) || !IS_INT(d.elem)) { REL2(d, x); R APL_OK; }
+  J dv = apl_read_i64_at(&d, d.origin), cnt = 0;
   REL(d);
-  if (dv == 0 || dv == -1) { REL(x); return APL_OK; }
-  int64_t cnt = 0;
+  P_REL(dv == 0 || dv == -1, x, APL_OK);
   DO(x.count, if ((apl_read_i64_at(&x, APL_OFF(&x, i)) % dv) == 0) cnt++);
-  REL(x); ctx->stats.idiom_runs++; *handled = true;
-  return apl_scalar_i64(ctx, cnt, out);
+  REL(x); IDIOM_DONE(apl_scalar_i64(ctx, cnt, out));
 }
 
+/* ---- Direct boolean `where`: `M / ⍳≢X` and `M / ⍳N` without materializing `⍳N` ---- */
+
+Z AplStatus apl_idiom_where(AplCtx *ctx, const AplAst *ast, AplExprId m_id, AplExprId n_id,
+                            bool is_tally, AplArray *out, bool *handled) {
+  AplArray narg;
+  TRY_H(apl_eval_opt(ctx, ast, n_id, &narg));
+  UJ len = 0;
+  if (is_tally) {
+    len = narg.rank ? narg.extent[0] : 1u;
+  } else {
+    P_REL(!IS_SCALAR(&narg) || !IS_INT(narg.elem), narg, APL_OK);
+    J nv = apl_read_i64_at(&narg, narg.origin);
+    P_REL(nv < 0, narg, APL_OK);
+    len = (UJ)nv;
+  }
+  REL(narg);
+
+  AplArray m;
+  TRY_H(apl_eval_opt(ctx, ast, m_id, &m));
+  P_REL(!IS_VEC(&m) || m.count != len || !IS_BOOL(m.elem), m, APL_OK);
+  J io = (J)ctx->io;
+
+  if (m.elem == APL_BIT && m.contiguous && (m.origin & 63) == 0) {
+    const UJ *sw = PTR_BIT(&m) + (m.origin >> 6);
+    UJ nw = apl_bit_words(len), tot = 0, tm = BIT_TAIL(len);
+    DO(nw, tot += (UJ)__builtin_popcountll(i + 1 == nw ? (sw[i] & tm) : sw[i]));
+    UJ ext[1] = {tot}, k = 0;
+    B oe = (tot >= 64) ? apl_narrow_int_elem(io, io + (J)(len ? len - 1 : 0), tot) : APL_I64;
+    TRY_H_REL(apl_alloc(ctx, oe, 1, ext, out), &m);
+    #define APL_WHERE_BIT(T) do { \
+      T *dp = (T *)out->owner->data; \
+      DO(nw, { UJ w = i + 1 == nw ? (sw[i] & tm) : sw[i]; J base = io + (J)(i << 6); \
+               while (w) { dp[k++] = (T)(base + (J)__builtin_ctzll(w)); w &= w - 1; } }); \
+    } while (0)
+    DISPATCH_NARROW(oe, APL_WHERE_BIT);
+    #undef APL_WHERE_BIT
+    REL(m);
+    if (tot) RANGE_SET(out, apl_read_i64_at(out, 0), apl_read_i64_at(out, (J)((tot - 1) * apl_elem_size(oe))));
+    SET_FL(out, APL_FL_ASC);
+    IDIOM_DONE(APL_OK);
+  }
+
+  /* Byte-boolean fallback with 8-byte zero-chunk skipping. */
+  UJ tot = 0;
+  if (m.elem == APL_BOOL && m.contiguous) {
+    const B *mp = m.owner->data + m.origin;
+    DO(len, tot += mp[i]);
+    UJ ext[1] = {tot}, k = 0, i = 0;
+    B oe = (tot >= 64) ? apl_narrow_int_elem(io, io + (J)(len ? len - 1 : 0), tot) : APL_I64;
+    TRY_H_REL(apl_alloc(ctx, oe, 1, ext, out), &m);
+    for (; i + 8 <= len; i += 8) {
+      UJ chunk; memcpy(&chunk, mp + i, 8);
+      if (!chunk) continue;
+      DOK(b, 8, if (mp[i + b]) apl_write_i64_at(out, k++, io + (J)(i + b)));
+    }
+    for (; i < len; ++i) if (mp[i]) apl_write_i64_at(out, k++, io + (J)i);
+  } else {
+    DO(len, if (apl_read_i64_at(&m, APL_OFF(&m, i))) tot++);
+    UJ ext[1] = {tot}, k = 0;
+    TRY_H_REL(apl_alloc(ctx, APL_I64, 1, ext, out), &m);
+    J *dp = PTR_I64(out);
+    DO(len, if (apl_read_i64_at(&m, APL_OFF(&m, i))) dp[k++] = io + (J)i);
+  }
+  REL(m);
+  if (tot) RANGE_SET(out, apl_read_i64_at(out, 0), apl_read_i64_at(out, (J)((tot - 1) * apl_elem_size(out->elem))));
+  SET_FL(out, APL_FL_ASC);
+  IDIOM_DONE(APL_OK);
+}
+
+/* ---- Adjacent monotonicity / all-equal (`∧/ (¯1↓X) ≤ 1↓X`, `∧/ (1↓X) = ¯1↓X`) ---- */
+
+Z AplStatus apl_idiom_adj_order(AplCtx *ctx, const AplAst *ast, AplExprId x_id, B cmp_prim,
+                                AplArray *out, bool *handled) {
+  AplArray x;
+  TRY_H(apl_eval_opt(ctx, ast, x_id, &x));
+  P_REL(!IS_VEC(&x) || x.elem > APL_F64, x, APL_OK);
+  UJ n = x.count;
+  if (n <= 1) { REL(x); IDIOM_DONE(apl_scalar_bool(ctx, 1u, out)); }
+  if (cmp_prim == APL_P_LE && HAS_FL(&x, APL_FL_ASC)) { REL(x); IDIOM_DONE(apl_scalar_bool(ctx, 1u, out)); }
+  if (cmp_prim == APL_P_GE && HAS_FL(&x, APL_FL_DSC)) { REL(x); IDIOM_DONE(apl_scalar_bool(ctx, 1u, out)); }
+  bool ok = true;
+  if (x.elem == APL_F64) {
+    E prev = apl_read_f64_at(&x, APL_OFF(&x, 0));
+    DO_RANGE(i, 1, n, {
+      E cur = apl_read_f64_at(&x, APL_OFF(&x, i));
+      if (!idiom_cmp_f64_ct(cmp_prim, prev, cur, ctx->ct)) { ok = false; break; }
+      prev = cur;
+    });
+  } else if (x.contiguous && x.elem >= APL_I8 && x.elem <= APL_I64) {
+    #define APL_ADJ_ORD(T) do { \
+      const T *p = (const T *)(x.owner->data + x.origin); \
+      if (cmp_prim == APL_P_LE)      { DO_RANGE(i, 1, n, if (p[i - 1] > p[i])  { ok = false; break; }); } \
+      else if (cmp_prim == APL_P_GE) { DO_RANGE(i, 1, n, if (p[i - 1] < p[i])  { ok = false; break; }); } \
+      else                           { DO_RANGE(i, 1, n, if (p[i - 1] != p[i]) { ok = false; break; }); } \
+    } while (0)
+    DISPATCH_NARROW(x.elem, APL_ADJ_ORD);
+    #undef APL_ADJ_ORD
+  } else {
+    J prev = apl_read_i64_at(&x, APL_OFF(&x, 0));
+    DO_RANGE(i, 1, n, {
+      J cur = apl_read_i64_at(&x, APL_OFF(&x, i));
+      if (!idiom_cmp_i64(cmp_prim, prev, cur)) { ok = false; break; }
+      prev = cur;
+    });
+  }
+  if (ok && x.owner && x.contiguous && x.origin == 0 && x.count == x.owner->nelems) {
+    if (cmp_prim == APL_P_LE) SET_FL(&x, APL_FL_ASC);
+    else if (cmp_prim == APL_P_GE) SET_FL(&x, APL_FL_DSC);
+  }
+  REL(x);
+  IDIOM_DONE(apl_scalar_bool(ctx, ok ? 1u : 0u, out));
+}
+
+/* ---- Direct comparison count (`+/ (X cmp Y)` — zero boolean allocation!) ---- */
+
+Z AplStatus apl_idiom_count_cmp(AplCtx *ctx, const AplAst *ast, B cmp_prim,
+                                AplExprId x_id, AplExprId y_id, AplArray *out, bool *handled) {
+  AplArray x, y;
+  TRY_H(apl_eval_opt(ctx, ast, y_id, &y));
+  TRY_H_REL(apl_eval_opt(ctx, ast, x_id, &x), &y);
+  if (x.elem > APL_F64 || y.elem > APL_F64) { REL2(x, y); R APL_OK; }
+  bool xs = IS_SCALAR(&x), ys = IS_SCALAR(&y);
+  if (!((IS_VEC(&x) && IS_VEC(&y) && x.extent[0] == y.extent[0]) ||
+        (IS_VEC(&x) && ys) || (IS_VEC(&y) && xs))) { REL2(x, y); R APL_OK; }
+  UJ n = IS_VEC(&x) ? x.extent[0] : y.extent[0];
+  /* Let AIR JIT compile vector-vector F64/I64 count-if (`+/ A > B`) via SVEC;
+   * handle mixed scalar-vector (`+/ A > s`), narrow ints, and ref-mode directly. */
+  if (!xs && !ys && ctx->use_jit && (ctx->force_jit || n >= ctx->jit_min_elems) &&
+      (x.elem == APL_F64 || y.elem == APL_F64 || x.elem == APL_I64 || y.elem == APL_I64)) {
+    REL2(x, y); R APL_OK;
+  }
+  J cnt = 0;
+  bool f64 = (x.elem == APL_F64 || y.elem == APL_F64);
+  if (!f64 && !xs && ys && x.contiguous && x.elem >= APL_I8 && x.elem <= APL_I64) {
+    J sv = apl_read_i64_at(&y, y.origin);
+    #define APL_CNT_VS(T) do { \
+      const T *p = (const T *)(x.owner->data + x.origin); \
+      SW(cmp_prim) { \
+        CS(APL_P_EQ, DO(n, cnt += ((J)p[i] == sv))); \
+        CS(APL_P_NE, DO(n, cnt += ((J)p[i] != sv))); \
+        CS(APL_P_LT, DO(n, cnt += ((J)p[i] <  sv))); \
+        CS(APL_P_LE, DO(n, cnt += ((J)p[i] <= sv))); \
+        CS(APL_P_GT, DO(n, cnt += ((J)p[i] >  sv))); \
+        CS(APL_P_GE, DO(n, cnt += ((J)p[i] >= sv))); \
+        CD break; \
+      } \
+    } while (0)
+    DISPATCH_NARROW(x.elem, APL_CNT_VS);
+    #undef APL_CNT_VS
+  } else if (!f64 && xs && !ys && y.contiguous && y.elem >= APL_I8 && y.elem <= APL_I64) {
+    J sv = apl_read_i64_at(&x, x.origin);
+    #define APL_CNT_SV(T) do { \
+      const T *p = (const T *)(y.owner->data + y.origin); \
+      SW(cmp_prim) { \
+        CS(APL_P_EQ, DO(n, cnt += (sv == (J)p[i]))); \
+        CS(APL_P_NE, DO(n, cnt += (sv != (J)p[i]))); \
+        CS(APL_P_LT, DO(n, cnt += (sv <  (J)p[i]))); \
+        CS(APL_P_LE, DO(n, cnt += (sv <= (J)p[i]))); \
+        CS(APL_P_GT, DO(n, cnt += (sv >  (J)p[i]))); \
+        CS(APL_P_GE, DO(n, cnt += (sv >= (J)p[i]))); \
+        CD break; \
+      } \
+    } while (0)
+    DISPATCH_NARROW(y.elem, APL_CNT_SV);
+    #undef APL_CNT_SV
+  } else {
+    DO(n, {
+      J ox = APL_OFF_BCAST(&x, xs, i), oy = APL_OFF_BCAST(&y, ys, i);
+      cnt += f64 ? idiom_cmp_f64_ct(cmp_prim, apl_read_f64_at(&x, ox), apl_read_f64_at(&y, oy), ctx->ct)
+                 : idiom_cmp_i64(cmp_prim, apl_read_i64_at(&x, ox), apl_read_i64_at(&y, oy));
+    });
+  }
+  REL2(x, y);
+  IDIOM_DONE(apl_scalar_i64(ctx, cnt, out));
+}
+
+/* ---- Filtered count (`≢ M / V`) & masked sum (`+/ M / V`) ---- */
+
+Z AplStatus apl_idiom_count_filter(AplCtx *ctx, const AplAst *ast, AplExprId m_id,
+                                   AplExprId v_id, AplArray *out, bool *handled) {
+  AplArray m, v;
+  TRY_H(apl_eval_opt(ctx, ast, v_id, &v));
+  TRY_H_REL(apl_eval_opt(ctx, ast, m_id, &m), &v);
+  if (!IS_VEC(&m) || !IS_VEC(&v) || m.count != v.count || !IS_BOOL(m.elem)) { REL2(m, v); R APL_OK; }
+  J tot = 0;
+  if (m.elem == APL_BIT && m.contiguous && (m.origin & 63) == 0) {
+    const UJ *sw = PTR_BIT(&m) + (m.origin >> 6);
+    UJ nw = apl_bit_words(m.count), tm = BIT_TAIL(m.count);
+    DO(nw, tot += (J)__builtin_popcountll(i + 1 == nw ? (sw[i] & tm) : sw[i]));
+  } else {
+    DO(m.count, tot += apl_read_i64_at(&m, APL_OFF(&m, i)));
+  }
+  REL2(m, v);
+  IDIOM_DONE(apl_scalar_i64(ctx, tot, out));
+}
+
+Z AplStatus apl_idiom_sum_filter(AplCtx *ctx, const AplAst *ast, AplExprId m_id,
+                                 AplExprId v_id, AplArray *out, bool *handled) {
+  AplArray m, v;
+  TRY_H(apl_eval_opt(ctx, ast, v_id, &v));
+  TRY_H_REL(apl_eval_opt(ctx, ast, m_id, &m), &v);
+  if (!IS_VEC(&m) || !IS_VEC(&v) || m.count != v.count || !IS_BOOL(m.elem) ||
+      v.elem == APL_BIT || v.elem > APL_F64) { REL2(m, v); R APL_OK; }
+  UJ n = m.count;
+  if (v.elem == APL_F64) {
+    E acc = 0.0;
+    if (!ctx->fast_math) {
+      /* Preserve exact Dyalog right-to-left FP summation in --strict-fp mode. */
+      DO_REV(n, if (apl_read_i64_at(&m, APL_OFF(&m, i))) acc += apl_read_f64_at(&v, APL_OFF(&v, i)));
+    } else if (m.elem == APL_BIT && m.contiguous && (m.origin & 63) == 0 && v.contiguous) {
+      const UJ *sw = PTR_BIT(&m) + (m.origin >> 6);
+      const E *vp = (const E *)(v.owner->data + v.origin);
+      UJ nw = apl_bit_words(n), tm = BIT_TAIL(n);
+      DO(nw, {
+        UJ w = i + 1 == nw ? (sw[i] & tm) : sw[i]; UJ base = i << 6;
+        while (w) { acc += vp[base + (UJ)__builtin_ctzll(w)]; w &= w - 1; }
+      });
+    } else {
+      DO(n, if (apl_read_i64_at(&m, APL_OFF(&m, i))) acc += apl_read_f64_at(&v, APL_OFF(&v, i)));
+    }
+    REL2(m, v);
+    IDIOM_DONE(apl_scalar_f64(ctx, acc, out));
+  }
+  J acc = 0; bool ov = false;
+  if (m.elem == APL_BIT && m.contiguous && (m.origin & 63) == 0 && v.contiguous &&
+      v.elem >= APL_I8 && v.elem <= APL_I64) {
+    const UJ *sw = PTR_BIT(&m) + (m.origin >> 6);
+    UJ nw = apl_bit_words(n), tm = BIT_TAIL(n);
+    #define APL_SUMF_BIT(T) do { \
+      const T *vp = (const T *)(v.owner->data + v.origin); \
+      DO(nw, { UJ w = i + 1 == nw ? (sw[i] & tm) : sw[i]; UJ base = i << 6; \
+               while (w) { if (ADD_ON(acc, (J)vp[base + (UJ)__builtin_ctzll(w)])) { ov = true; break; } w &= w - 1; } \
+               if (ov) break; }); \
+    } while (0)
+    DISPATCH_NARROW(v.elem, APL_SUMF_BIT);
+    #undef APL_SUMF_BIT
+  } else {
+    DO(n, if (apl_read_i64_at(&m, APL_OFF(&m, i))) {
+      if (ADD_ON(acc, apl_read_i64_at(&v, APL_OFF(&v, i)))) { ov = true; break; }
+    });
+  }
+  if (ov) { REL2(m, v); R APL_OK; }
+  REL2(m, v);
+  IDIOM_DONE(apl_scalar_i64(ctx, acc, out));
+}
+
+/* ---- Direct run-start / partition-boundary indices: `(1 , (1↓X) ≠ ¯1↓X) / ⍳≢X` ---- */
+
+Z AplStatus apl_idiom_run_starts(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
+                                 AplArray *out, bool *handled) {
+  AplArray x;
+  TRY_H(apl_eval_opt(ctx, ast, x_id, &x));
+  P_REL(!IS_VEC(&x) || !x.count || (x.elem > APL_F64 && x.elem != APL_CHAR) || x.elem == APL_BIT, x, APL_OK);
+  UJ n = x.count;
+  J io = (J)ctx->io;
+  if (n == 1) {
+    REL(x);
+    UJ ext[1] = {1};
+    TRY_H(apl_alloc(ctx, APL_I64, 1, ext, out));
+    PTR_I64(out)[0] = io;
+    RANGE_SET(out, io, io); SET_FL(out, APL_FL_ASC);
+    IDIOM_DONE(APL_OK);
+  }
+
+  /* Two-stage or single-pass upper-bound slab from the O(1) pool: write indices
+   * directly into an N-slot narrow int buffer, then shrink extent[0] = k! */
+  B oe = (n >= 64) ? apl_narrow_int_elem(io, io + (J)(n - 1), n) : APL_I64;
+  UJ ext[1] = {n}, k = 0;
+  TRY_H_REL(apl_alloc(ctx, oe, 1, ext, out), &x);
+
+  if (x.contiguous && x.elem >= APL_I8 && x.elem <= APL_I64) {
+    /* SWAR 16-byte chunk-skip: on sorted/run-heavy arrays (`Histogram`), ~95%
+     * of 16-byte spans have `sp[i-1..i+step-2] == sp[i..i+step-1]`, skipping
+     * whole runs in two XORs + one branch (~0.2 cycles/element, portable C). */
+    #define APL_RSTARTS_DT(DT, ST) do { \
+      const ST *sp = (const ST *)(x.owner->data + x.origin); \
+      DT *dp = (DT *)out->owner->data; \
+      UJ i = 1, step = 16u / sizeof(ST); \
+      dp[k++] = (DT)io; \
+      for (; i + step <= n; i += step) { \
+        UJ a0, b0, a1, b1; \
+        memcpy(&a0, (const char *)(sp + i - 1), 8); \
+        memcpy(&b0, (const char *)(sp + i),     8); \
+        memcpy(&a1, (const char *)(sp + i - 1) + 8, 8); \
+        memcpy(&b1, (const char *)(sp + i)     + 8, 8); \
+        if (LIKELY(((a0 ^ b0) | (a1 ^ b1)) == 0)) continue; \
+        DOK(j, step, if (sp[i + j] != sp[i + j - 1]) dp[k++] = (DT)(io + (J)(i + j))); \
+      } \
+      for (; i < n; ++i) if (sp[i] != sp[i - 1]) dp[k++] = (DT)(io + (J)i); \
+    } while (0)
+    #define APL_RSTARTS_I8(ST) APL_RSTARTS_DT(I8, ST)
+    #define APL_RSTARTS_H(ST)  APL_RSTARTS_DT(H,  ST)
+    #define APL_RSTARTS_W(ST)  APL_RSTARTS_DT(W,  ST)
+    #define APL_RSTARTS_J(ST)  APL_RSTARTS_DT(J,  ST)
+    SW(oe) {
+      CS(APL_I8,  DISPATCH_NARROW(x.elem, APL_RSTARTS_I8));
+      CS(APL_I16, DISPATCH_NARROW(x.elem, APL_RSTARTS_H));
+      CS(APL_I32, DISPATCH_NARROW(x.elem, APL_RSTARTS_W));
+      CS(APL_I64, DISPATCH_NARROW(x.elem, APL_RSTARTS_J));
+      CD break;
+    }
+    #undef APL_RSTARTS_I8
+    #undef APL_RSTARTS_H
+    #undef APL_RSTARTS_W
+    #undef APL_RSTARTS_J
+    #undef APL_RSTARTS_DT
+  } else if (x.elem == APL_F64) {
+    E prev = apl_read_f64_at(&x, APL_OFF(&x, 0));
+    apl_write_i64_at(out, k++, io);
+    DO_RANGE(i, 1, n, {
+      E cur = apl_read_f64_at(&x, APL_OFF(&x, i));
+      if (!apl_ct_eq(cur, prev, ctx->ct)) { apl_write_i64_at(out, k++, io + (J)i); prev = cur; }
+    });
+  } else if (x.elem == APL_CHAR) {
+    C prev = AT_CHAR(&x, APL_OFF(&x, 0));
+    apl_write_i64_at(out, k++, io);
+    DO_RANGE(i, 1, n, {
+      C cur = AT_CHAR(&x, APL_OFF(&x, i));
+      if (cur != prev) { apl_write_i64_at(out, k++, io + (J)i); prev = cur; }
+    });
+  } else {
+    J prev = apl_read_i64_at(&x, APL_OFF(&x, 0));
+    apl_write_i64_at(out, k++, io);
+    DO_RANGE(i, 1, n, {
+      J cur = apl_read_i64_at(&x, APL_OFF(&x, i));
+      if (cur != prev) { apl_write_i64_at(out, k++, io + (J)i); prev = cur; }
+    });
+  }
+  REL(x);
+  out->extent[0] = out->count = k;
+  RANGE_SET(out, io, apl_read_i64_at(out, (J)((k - 1) * apl_elem_size(oe))));
+  SET_FL(out, APL_FL_ASC);
+  IDIOM_DONE(APL_OK);
+}
+
+/* Auto-generated switch-dispatched idiom recognizer (from `apl/idioms.rules`). */
 #include "idioms_gen.h"
 
 AplStatus apl_try_eval_idiom(AplCtx *ctx, const AplAst *ast, AplExprId id,
                              AplArray *out, bool *handled) {
   *handled = false;
-  return apl_match_and_run_idiom(ctx, ast, id, out, handled);
+  P(!id || id >= ast->len, APL_OK);
+  R apl_match_and_run_idiom(ctx, ast, id, out, handled);
 }

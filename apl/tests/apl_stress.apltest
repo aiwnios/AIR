@@ -145,3 +145,46 @@ expect: (0.1 + 0.2) = 0.3 == 0
 expect: 1.0 = (1.0 + 1e-15) == 0
 setup: ⎕CT ← 1e-14
 expect: (0.1 + 0.2) = 0.3 == 1
+
+# ---- 9. Halide 2D Bit-Stencil JIT, SIMD Prefix Scan, Tolerant Filter, Local w ----
+setup: G64 <- 64 64 ⍴ 0 = 5 | 7919 × ⍳4096
+setup: G128 <- 16 128 ⍴ 0 = 5 | 7919 × ⍳2048
+setup: life <- { u ← ¯1⊖⍵ ⋄ d ← 1⊖⍵ ⋄ n ← u + d + (¯1⌽⍵) + (1⌽⍵) + (¯1⌽u) + (1⌽u) + (¯1⌽d) + (1⌽d) ⋄ (n = 3) ∨ (⍵ ∧ n = 2) }
+setup: maj4 <- { u ← ¯1⊖⍵ ⋄ d ← 1⊖⍵ ⋄ n ← u + d + (¯1⌽⍵) + (1⌽⍵) + (¯1⌽u) + (1⌽u) + (¯1⌽d) + (1⌽d) ⋄ (n ≥ 4) ∨ (⍵ ∧ ~ n < 2) }
+expect: +/ +/ life life life G64 == 680
+expect: +/ +/ life life G128 == 6
+expect: +/ +/ maj4 G64 == 772
+setup: D64 <- 64 64 ⍴ 0 = 3 | (17 × ⍳4096) + ⌊ (⍳4096) ÷ 19
+expect: +/ +/ maj4 D64 == 1941
+setup: SI16 <- 1 + 100 | ⍳1000
+expect: ⊃ ¯1 ↑ +\ SI16 == 50500
+expect: 5 ↑ +\ SI16 == 1 3 6 10 15
+setup: FA <- 0.5 × ⍳1000
+setup: FB <- 0.25 × ⍳1000
+expect: +/ ((FA > 250.0) / FB) == 93562.5
+setup: hist <- { s ← ⍵[⍋⍵] ⋄ w ← (1 , (1↓s) ≠ ¯1↓s) / ⍳≢s ⋄ idx ← w , ≢s ⋄ (1↓idx) - ¯1↓idx }
+setup: HU <- 20 | 7919 × ⍳1000
+expect: +/ hist HU == 1000
+expect: ≢ hist HU == 20
+setup: zn <- { m ← (+/⍵) ÷ ≢⍵ ⋄ d ← ⍵ - m ⋄ d ÷ ((+/ d × d) ÷ ≢⍵) ⋆ 0.5 }
+expect: 0 = ⌊ | +/ zn (0.01 × ⍳500) == 1
+expect: ⌊ +/ | zn (0.01 × ⍳500) == 433
+setup: PX <- 8 4 ⍴ 0.1 × ⍳32
+setup: PY <- 8 4 ⍴ 0.1 × (32 - ⍳32)
+setup: pw <- { nx ← +/ ⍺ × ⍺ ⋄ ny ← +/ ⍵ × ⍵ ⋄ (nx ∘.+ ny) - 2 × ⍺ +.× ⍉⍵ }
+expect: ⍴ (PX pw PY) == 8 8
+# New APLcart / mixed scalar-vector idioms (run_starts, count_cmp, count_filter, sum_filter, is_sorted, all_equal)
+setup: RS <- 1 1 1 2 2 5 5 5 5 9
+expect_idiom: (1 , (1↓RS) ≠ ¯1↓RS) / ⍳≢RS == 0 3 5 9
+expect_idiom: (1 , (¯1↓RS) ≠ 1↓RS) / ⍳≢RS == 0 3 5 9
+expect_idiom: +/ RS = 5 == 4
+expect_idiom: +/ 2 < RS == 5
+expect_idiom: +/ FA > 250.0 == 499
+expect_idiom: ≢ ((FA > 250.0) / FB) == 499
+expect_idiom: +/ ((FA > 250.0) / FB) == 93562.5
+expect_idiom: ∧/ (¯1↓RS) ≤ 1↓RS == 1
+expect_idiom: ∧/ (1↓RS) ≥ ¯1↓RS == 1
+expect_idiom: ∧/ (¯1↓RS) ≥ 1↓RS == 0
+expect_idiom: ∧/ (1↓(5 5 5 5)) = ¯1↓(5 5 5 5) == 1
+expect_idiom: ∧/ (1↓RS) = ¯1↓RS == 0
+

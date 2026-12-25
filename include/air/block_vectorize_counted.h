@@ -4990,26 +4990,26 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
           if (lv == UINT_MAX) {
             unsigned la = air_vp_opnd_addr_ex(w, f, p, r->lhs, u, idx_off, acc_ptr);
             if (la == UINT_MAX) return UINT_MAX;
-            lv = air_vec_emit(w, (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = la});
+            lv = air_vec_emit(w, (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC, .vec_bytes = 16, .a = la});
           }
           if (rv == UINT_MAX) {
             unsigned ra = air_vp_opnd_addr_ex(w, f, p, r->rhs, u, idx_off, acc_ptr);
             if (ra == UINT_MAX) return UINT_MAX;
-            rv = air_vec_emit(w, (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = ra});
+            rv = air_vec_emit(w, (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC, .vec_bytes = 16, .a = ra});
           }
-          unsigned res = air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128,
+          unsigned res = air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_SVEC, .vec_bytes = 16,
               .a = lv, .b = rv, .aux = lane, .imm = r->width});
           if (r->dst.kind == AIR_VPO_TEMP && r->dst.idx < AIR_VP_MAX_TEMPS) {
             temp_reg[r->dst.idx] = res;
             if (temp_need_mem[r->dst.idx]) {
               unsigned da = air_vp_opnd_addr_ex(w, f, p, r->dst, u, idx_off, acc_ptr);
               if (da == UINT_MAX) return UINT_MAX;
-              air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_V128, .a = da, .b = res});
+              air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC, .vec_bytes = 16, .a = da, .b = res});
             }
           } else {
             unsigned da = air_vp_opnd_addr_ex(w, f, p, r->dst, u, idx_off, acc_ptr);
             if (da == UINT_MAX) return UINT_MAX;
-            air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_V128, .a = da, .b = res});
+            air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_SVEC, .vec_bytes = 16, .a = da, .b = res});
           }
           break;
         }

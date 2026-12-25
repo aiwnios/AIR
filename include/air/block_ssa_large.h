@@ -207,7 +207,7 @@ static AirSsaStats air_global_ssa_wide_caps(AirFunction *f, AirAllocation *a,
     memset(w.head,0,s*sizeof *w.head);
     for(unsigned i=0;i<m;i++) if(f->v[i].op==AIR_VGET||f->v[i].op==AIR_VSET) w.head[f->v[i].imm]++;
     unsigned count=0;
-    for(unsigned i=0;i<s;i++) if(w.head[i]) {unsigned uses=w.head[i];w.head[i]=count;f->vars[count++]=(AirVar){.type=f->vars[i].type,.uses=uses};}
+    for(unsigned i=0;i<s;i++) if(w.head[i]) {unsigned uses=w.head[i];w.head[i]=count;f->vars[count++]=(AirVar){.type=f->vars[i].type,.uses=uses,.vec_bytes=f->vars[i].vec_bytes};}
     for(unsigned i=0;i<m;i++) if(f->v[i].op==AIR_VGET||f->v[i].op==AIR_VSET) f->v[i].imm=w.head[f->v[i].imm];
     f->nvars=count;
   }

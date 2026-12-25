@@ -274,9 +274,11 @@ static void air_ssa_slot(AirFunction *f, const AirSsaEdges *g, uint8_t *access,
         AirValue *v = &f->v[i];
         AirSsaFact fact = air_ssa_fact(f, name, phi, frame);
         if (fact.kind == AIR_SSA_KNOWN && fact.type == v->type &&
-            (fact.root != AIR_VGET || f->vars[fact.imm].type == v->type)) {
+            (fact.root != AIR_VGET ||
+             (f->vars[fact.imm].type == v->type &&
+              f->vars[fact.imm].vec_bytes == v->vec_bytes))) {
           *v = (AirValue){.op = fact.root, .aux = fact.aux, .type = v->type,
-                          .imm = fact.imm, .line = v->line};
+                          .vec_bytes = v->vec_bytes, .imm = fact.imm, .line = v->line};
           access[i] = 0;
           stats->folds++;
         }
@@ -316,7 +318,8 @@ static void air_ssa_compact_vars(AirFunction *f) {
   for (unsigned i = 0; i < f->nvars; i++) {
     if (!uses[i]) continue;
     map[i] = count;
-    f->vars[count] = (AirVar){.type = f->vars[i].type, .uses = uses[i]};
+    f->vars[count] = (AirVar){.type = f->vars[i].type, .uses = uses[i],
+                              .vec_bytes = f->vars[i].vec_bytes};
     count++;
   }
   for (unsigned i = 0; i < f->nv; i++) {
@@ -647,7 +650,7 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
         /* Keep the phi in an XMM-homed AirVar across the edge; the allocator
          * spills it to its slot when no XMM is free or it crosses a call. */
         unsigned slot = f->nvars;
-        f->vars[slot] = (AirVar){.type = AIR_V128};
+        f->vars[slot] = (AirVar){.type = AIR_SVEC, .vec_bytes = 16};
         f->nvars++;
         f->v[nop] = (AirValue){.op = AIR_VGET, .type = AIR_F64, .imm = slot};
         AirValue *rv = &f->v[read];
@@ -662,9 +665,9 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
           f->v[f->nv++] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64,
                                      .imm = (uint64_t)src};
           unsigned pval = f->nv;
-          f->v[f->nv++] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128,
+          f->v[f->nv++] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_SVEC, .vec_bytes = 16,
                                      .a = psrc};
-          f->v[f->nv++] = (AirValue){.op = AIR_VSET, .type = AIR_V128,
+          f->v[f->nv++] = (AirValue){.op = AIR_VSET, .type = AIR_SVEC, .vec_bytes = 16,
                                      .a = pval, .imm = slot};
           unsigned blk = f->nb++;
           f->block[blk] = (AirBlock){start, f->nv, 0, merge, AIR_JMP, 0};

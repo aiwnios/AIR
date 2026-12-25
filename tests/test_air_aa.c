@@ -510,17 +510,17 @@ static void test_frame_no_escape(void) {
 static void test_v128_explicit_ranges(void) {
   AirValue vals[]={
     {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-32},
-    {.op=AIR_V128_LOAD,.type=AIR_V128,.a=0},
+    {.op=AIR_V128_LOAD,.type=AIR_SVEC,.vec_bytes=16,.a=0},
     {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-16},
     {.op=AIR_V128_STORE,.type=AIR_U64,.a=2,.b=1},
     {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-24},
     {.op=AIR_LOAD,.type=AIR_U64,.a=4,.aux=8,.imm=2},
     {.op=AIR_ARG,.type=AIR_U64},
-    {.op=AIR_V128_LOAD,.type=AIR_V128,.a=6},
+    {.op=AIR_V128_LOAD,.type=AIR_SVEC,.vec_bytes=16,.a=6},
     {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-8},
     {.op=AIR_V128_STORE,.type=AIR_U64,.a=8,.b=1},
     {.op=AIR_V256_LANE_MEM,.type=AIR_U64,.a=0,.b=2,.c=4},
-    {.op=AIR_VGET,.type=AIR_V128,.imm=1}
+    {.op=AIR_VGET,.type=AIR_SVEC,.vec_bytes=16,.imm=1}
   };
   AirFunction f={.v=vals,.nv=sizeof vals/sizeof vals[0],.frame_size=32};
   AirAaAccess a,b,c;
@@ -542,7 +542,7 @@ static void test_v128_explicit_ranges(void) {
 static void test_v128_schedule(void) {
   const AirValue seed[]={
     {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-32},
-    {.op=AIR_V128_LOAD,.type=AIR_V128,.a=0},
+    {.op=AIR_V128_LOAD,.type=AIR_SVEC,.vec_bytes=16,.a=0},
     {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-16},
     {.op=AIR_V128_STORE,.type=AIR_U64,.a=2,.b=1},
     {.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)-24},

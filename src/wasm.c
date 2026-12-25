@@ -1123,7 +1123,7 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned blk_start,unsigned i
     address(w, f, ssa_loc, b_base, memory64); wasm_simd_mem_off(w, 0u, b_off);
     address(w, f, ssa_loc, c_base, memory64); wasm_simd_mem_off(w, 0u, c_off);
     address(w, f, ssa_loc, a_base, memory64); wasm_simd_mem_off(w, 0u, a_off);
-    wasm_simd(w, v->aux == 4 ? 0x105u : 0x107u); /* f32x4/f64x2.relaxed_madd */
+    wasm_simd(w, v->aux == 4 ? (v->imm ? 0x106u : 0x105u) : (v->imm ? 0x108u : 0x107u)); /* f32x4/f64x2.relaxed_{n}madd */
     wasm_simd_mem_off(w, 11u, a_off);
     if (ssa_loc[i] == UINT_MAX) return 1;
     if (a_off) { address(w,f,ssa_loc,a_base,memory64); iconst(w,0x42,a_off); put(w,0x7c); }
@@ -1341,6 +1341,36 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned blk_start,unsigned i
     case AIR_LANE_FSUB:   sop = sz == 2 ? 229u : sz == 3 ? 241u : 0u; break;
     case AIR_LANE_FMUL:   sop = sz == 2 ? 230u : sz == 3 ? 242u : 0u; break;
     case AIR_LANE_FDIV:   sop = sz == 2 ? 231u : sz == 3 ? 243u : 0u; break;
+    case AIR_LANE_FMIN:
+      /* Relaxed f32x4/f64x2.relaxed_min lowers to single hardware minps/minpd/fminnm
+       * instead of 6-instruction IEEE NaN/signed-zero canonicalization in V8. */
+      if (f->target_features & AIR_FEATURE_RELAXED_SIMD)
+        sop = sz == 2 ? 0x10du : sz == 3 ? 0x10fu : 0u;
+      else
+        sop = sz == 2 ? 232u : sz == 3 ? 244u : 0u;
+      break;
+    case AIR_LANE_FMAX:
+      if (f->target_features & AIR_FEATURE_RELAXED_SIMD)
+        sop = sz == 2 ? 0x10eu : sz == 3 ? 0x110u : 0u;
+      else
+        sop = sz == 2 ? 233u : sz == 3 ? 245u : 0u;
+      break;
+    case AIR_LANE_FSQRT: {
+      if (acc || (sz != 2 && sz != 3)) return 0;
+      unsigned a_base = v->a, b_base = v->b;
+      uint32_t a_off = 0, b_off = 0;
+      wasm_match_mem_offset(f, blk_start, v->a, &a_base, &a_off);
+      wasm_match_mem_offset(f, blk_start, v->b, &b_base, &b_off);
+      address(w, f, ssa_loc, a_base, memory64);
+      address(w, f, ssa_loc, b_base, memory64);
+      wasm_simd_mem_off(w, 0u, b_off);
+      wasm_simd(w, sz == 2 ? 227u : 239u); /* f32x4.sqrt / f64x2.sqrt */
+      wasm_simd_mem_off(w, 11u, a_off);
+      if (ssa_loc[i] == UINT_MAX) return 1;
+      if (a_off) { address(w,f,ssa_loc,a_base,memory64); iconst(w,0x42,a_off); put(w,0x7c); }
+      else GET(v->a);
+      goto done_simd_mem;
+    }
     case AIR_LANE_CMPEQ:  sop = cmpeq_ops[sz]; break;
     case AIR_LANE_CMPSGT: sop = cmpsgt_ops[sz]; break;
     case AIR_LANE_CMPSGE: sop = cmpsge_ops[sz]; break;
@@ -1372,6 +1402,36 @@ static int emit_value(Wasm *w,const AirFunction *f,unsigned blk_start,unsigned i
     if (ssa_loc[i] == UINT_MAX) return 1;
     if (a_off) { address(w,f,ssa_loc,a_base,memory64); iconst(w,0x42,a_off); put(w,0x7c); }
     else GET(v->a);
+  done_simd_mem:
+    break;
+  }
+  case AIR_VEC_CMP_MASK: {
+    if (!(f->target_features & AIR_FEATURE_SIMD128)) return 0;
+    unsigned cc = (unsigned)v->aux & 15u;
+    int is_fp = ((unsigned)v->aux & (unsigned)AIR_CMP_MASK_FP) != 0;
+    unsigned width = (unsigned)v->imm;
+    if (cc > AIR_CC_SGE || (width != 1u && width != 2u && width != 4u && width != 8u)) return 0;
+    unsigned sz = (unsigned)__builtin_ctz(width);
+    static const uint16_t bmask_ops[4] = {100, 132, 164, 196};
+    static const uint16_t f32_cmp[6]   = {65, 66, 67, 69, 68, 70};     /* eq,ne,lt,le,gt,ge */
+    static const uint16_t f64_cmp[6]   = {71, 72, 73, 75, 74, 76};
+    static const uint16_t i8_cmp[6]    = {35, 36, 37, 41, 39, 43};
+    static const uint16_t i16_cmp[6]   = {45, 46, 47, 51, 49, 53};
+    static const uint16_t i32_cmp[6]   = {55, 56, 57, 61, 59, 63};
+    static const uint16_t i64_cmp[6]   = {214, 215, 216, 218, 217, 219};
+    unsigned cop = is_fp ? (sz == 2 ? f32_cmp[cc] : sz == 3 ? f64_cmp[cc] : 0u)
+                         : (sz == 0 ? i8_cmp[cc] : sz == 1 ? i16_cmp[cc]
+                          : sz == 2 ? i32_cmp[cc] : i64_cmp[cc]);
+    if (!cop) return 0;
+    unsigned a_base = v->a, b_base = v->b;
+    uint32_t a_off = 0, b_off = 0;
+    wasm_match_mem_offset(f, blk_start, v->a, &a_base, &a_off);
+    wasm_match_mem_offset(f, blk_start, v->b, &b_base, &b_off);
+    address(w, f, ssa_loc, a_base, memory64); wasm_simd_mem_off(w, 0u, a_off);
+    address(w, f, ssa_loc, b_base, memory64); wasm_simd_mem_off(w, 0u, b_off);
+    wasm_simd(w, cop);
+    wasm_simd(w, bmask_ops[sz]); /* i{8,16,32,64}x*.bitmask -> i32 */
+    put(w, 0xad);                /* i64.extend_i32_u */
     break;
   }
   case AIR_MEMCPY_SMALL: case AIR_MEMSET_SMALL:
@@ -2154,10 +2214,13 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     for (unsigned i=0;i<f->nv;i++) {
       const AirValue *v=&f->v[i];
       int n=air_arity(v->op);
-      if (v->op==AIR_V128_BIN_MEM || v->op==AIR_V128_LANE_MEM) {
+      if (v->op==AIR_V128_BIN_MEM || v->op==AIR_V128_LANE_MEM ||
+          v->op==AIR_V128_FMA_ACCUM_MEM || v->op==AIR_VEC_CMP_MASK) {
         unsigned ops[3]={v->a, v->b, v->c};
-        for (unsigned k=0;k<3;k++) if (f->v[ops[k]].op==AIR_FRAME_ADDR) {
-          unsigned bw=wasm_vec_opnd_bytes(v,k);
+        unsigned nops=(v->op==AIR_VEC_CMP_MASK)?2u:3u;
+        for (unsigned k=0;k<nops;k++) if (f->v[ops[k]].op==AIR_FRAME_ADDR) {
+          unsigned bw=(v->op==AIR_V128_FMA_ACCUM_MEM || v->op==AIR_VEC_CMP_MASK)
+                      ? 16u : wasm_vec_opnd_bytes(v,k);
           if (!bw || !frame_access(f,ops[k],bw)) {
             why="wasm frame access exceeds the frame or is unsupported";
             line=(unsigned)v->line; goto fail;

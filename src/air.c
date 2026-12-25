@@ -1,5 +1,6 @@
 #include "private.h"
 #include "air/integer_lowering.h"
+#include "air/block_svec.h"
 #include "air/block_vectorize.h"
 #include "air/block_unroll.h"
 #include "air/block_vectorize_counted.h"
@@ -108,11 +109,26 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
         return air_compile_fail(error,"packed FMA/mul-add accumulation unsupported on target",
                                 (unsigned)f->v[i].line);
     }
-  for(unsigned i=0;i<f->nv;++i)
+  for(unsigned i=0;i<f->nv;++i) {
+    unsigned vb = air_val_vec_bytes(&f->v[i]);
+    if (f->v[i].op==AIR_V128_STORE && f->v[i].b<f->nv) vb = air_val_vec_bytes(&f->v[f->v[i].b]);
+    else if (f->v[i].op==AIR_VEC_CMP_MASK && f->v[i].a<f->nv) vb = air_val_vec_bytes(&f->v[f->v[i].a]);
+    if(vb == 64u) {
+      if ((target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64) ||
+          f->x64_no_sse || !(f->target_features & AIR_FEATURE_AVX512F))
+        return air_compile_fail(error,"512-bit register-SSA vector op requires x86-64 AVX-512F",
+                                (unsigned)f->v[i].line);
+    } else if(vb == 32u || f->v[i].op==AIR_V256_FMADD_RR) {
+      if ((target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64) ||
+          f->x64_no_sse || !(f->target_features & AIR_FEATURE_AVX2))
+        return air_compile_fail(error,"256-bit register-SSA vector op requires x86-64 AVX2",
+                                (unsigned)f->v[i].line);
+    }
     if(f->v[i].op==AIR_V128_LANE_MEM &&
        (((unsigned)f->v[i].aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_ADD64 || ((unsigned)f->v[i].aux & ~(unsigned)AIR_LANE_ACCUMULATE)==AIR_LANE_PAIR_MUL32) &&
        ((target!=AIR_TARGET_X64_SYSV && target!=AIR_TARGET_X64_WIN64)||f->x64_no_sse))
       return air_compile_fail(error,"paired qword reduction requires x86-64 SSE2",(unsigned)f->v[i].line);
+  }
   for(unsigned j=0;j<f->ncalls;j++)if(f->calls[j].x64_tls_gd &&
       (target!=AIR_TARGET_X64_SYSV || !relocs))
     return air_compile_fail(error,"ELF TLS access requires relocatable x86-64 SysV output",0);
@@ -143,6 +159,18 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
     }
   if (relocs && (relocs->items || relocs->count))
     return air_compile_fail(error,"relocation output must be empty",0);
+  /* Portable length-agnostic scalable SIMD (`AIR_SVEC`): specialize to target
+   * width (AVX2 V256, SSE2 V128, NEON/Wasm MEM_V128, or VL=1 scalar) before
+   * downstream optimization and target codegen. */
+  if (air_has_svec(f)) {
+    AirFunction lowered;
+    if (!air_lower_svec_copy(target, f, &lowered))
+      return air_compile_fail(error, "scalable SIMD legalization failed", 0);
+    int ok = compile_impl(target, &lowered, out, relocs, error, legalize, vectorize, 0);
+    if (ok) f->x64_frame_base_disp = lowered.x64_frame_base_disp;
+    air_free_svec_copy(&lowered);
+    return ok;
+  }
   /* Counted-loop vectorization runs before scalar unroll so vectorizable
    * counted loops get SIMD widening rather than being shadowed by scalar
    * unrolling; non-vectorizable constant-trip loops still unroll below. */

@@ -18,6 +18,7 @@
 #include "air/block_vectorize_counted.h"
 #include "air/block_slp_f32.h"
 #include "air/integer_lowering.h"
+#include "air/block_svec.h"
 #include "air/emitters/x86_64.h"
 #include "air/emitters/risc64.h"
 #include "air/emitters/s390x.h"
@@ -2118,6 +2119,18 @@ static AirTierEntry *tier_compile_ex(const AirTierObserver *obs,
   if (!f->skip_verify && !air_valid(f)) {
     air_compile_fail(error, "invalid AIR function", 0);
     return NULL;
+  }
+  if (air_has_svec(f)) {
+    AirFunction svec_lowered;
+    if (!air_lower_svec_copy(target, f, &svec_lowered)) {
+      air_compile_fail(error, "scalable SIMD legalization failed", 0);
+      return NULL;
+    }
+    AirTierEntry *res = tier_compile_ex(obs, target, &svec_lowered, blobs, nblobs,
+                                        cfg, cfg ? sizeof cfg_local : 0,
+                                        host, sizeof host_local, error);
+    air_free_svec_copy(&svec_lowered);
+    return res;
   }
 
   AirTierEntry *te = (AirTierEntry *)calloc(1, sizeof *te);

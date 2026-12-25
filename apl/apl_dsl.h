@@ -10,9 +10,48 @@
 #define AIR_APL_DSL_H
 
 #include "jtckdint.h"
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+
+/* ---- Arthur Whitney / K-inspired Core Vocabulary ----
+ * Compact, rhythmic type and control-flow shorthands (chosen to stay 100%
+ * disjoint from air_dsl.h's I()/U()/F() IR immediate emitters). */
+typedef uint8_t  B;   /* boolean / byte */
+typedef int8_t   I8;  /* signed 8-bit int */
+typedef int16_t  H;   /* signed 16-bit halfword */
+typedef uint16_t UH;  /* unsigned 16-bit halfword */
+typedef int32_t  W;   /* signed 32-bit word */
+typedef uint32_t UW;  /* unsigned 32-bit word / bignum limb */
+typedef int64_t  J;   /* signed 64-bit integer (classic K/J) */
+typedef uint64_t UJ;  /* unsigned 64-bit word / bitset word */
+typedef double   E;   /* IEEE-754 double float (classic K) */
+typedef uint32_t C;   /* UTF-32 codepoint */
+typedef void     V;   /* void (classic K) */
+#define Z        static
+#define ZI       static inline
+#define R        return
+#define P(c, x)  do { if (c) return (x); } while (0)
+#define P_REL(c, a, x) do { if (c) { apl_release(&(a)); return (x); } } while (0)
+#define SW(x)    switch (x)
+#define CS(n,...) case n: { __VA_ARGS__; } break
+#define CD       default:
+
+/* Integer-width template dispatchers (collapse repeated 6-arm type switches). */
+#define DISPATCH_INT(e, M) \
+  SW(e) { CS(APL_BOOL, M(B)); CS(APL_I8, M(I8)); CS(APL_I16, M(H)); \
+          CS(APL_I32, M(W)); CS(APL_I64, M(J)); CD break; }
+#define DISPATCH_NARROW(e, M) \
+  SW(e) { CS(APL_I8, M(I8)); CS(APL_I16, M(H)); CS(APL_I32, M(W)); \
+          CS(APL_I64, M(J)); CD break; }
+
+/* Array metadata & bit-vector shorthands. */
+#define RANGE_SET(a, l, h) \
+  do { if ((a)->owner) { (a)->owner->range_known = 1; (a)->owner->lo = (l); (a)->owner->hi = (h); } } while (0)
+#define RANGE_BOOL(a)      RANGE_SET((a), 0, 1)
+#define BIT_TAIL(n)        (((n) & 63u) ? ((UINT64_C(1) << ((n) & 63u)) - 1u) : ~UINT64_C(0))
+#define IDIOM_DONE(ret)    do { ctx->stats.idiom_runs++; *handled = true; return (ret); } while (0)
 
 /* ---- Control-flow & iteration combinators ---- */
 
@@ -20,24 +59,24 @@
  * Variadic bodies let compound literals and multi-declarator statements pass
  * through unparenthesized without triggering macro-argument splitting. */
 #define DO(n, ...) \
-  for (uint64_t i = 0, _do_n = (uint64_t)(n); i < _do_n; ++i) { __VA_ARGS__; }
+  do { for (uint64_t i = 0, _do_n = (uint64_t)(n); i < _do_n; ++i) { __VA_ARGS__; } } while (0)
 
 #define DOK(k, n, ...) \
-  for (uint64_t k = 0, _do_n_##k = (uint64_t)(n); k < _do_n_##k; ++k) { __VA_ARGS__; }
+  do { for (uint64_t k = 0, _do_n_##k = (uint64_t)(n); k < _do_n_##k; ++k) { __VA_ARGS__; } } while (0)
 
 #define DO_RANGE(k, lo, hi, ...) \
-  for (uint64_t k = (uint64_t)(lo), _dr_hi_##k = (uint64_t)(hi); k < _dr_hi_##k; ++k) { __VA_ARGS__; }
+  do { for (uint64_t k = (uint64_t)(lo), _dr_hi_##k = (uint64_t)(hi); k < _dr_hi_##k; ++k) { __VA_ARGS__; } } while (0)
 
 /* Reverse counted loops for Dyalog right-to-left folds (`i/k = n-1 .. 0`). */
 #define DO_REV(n, ...) \
-  for (uint64_t i = (uint64_t)(n); i-- > 0; ) { __VA_ARGS__; }
+  do { for (uint64_t i = (uint64_t)(n); i-- > 0; ) { __VA_ARGS__; } } while (0)
 
 #define DOK_REV(k, n, ...) \
-  for (uint64_t k = (uint64_t)(n); k-- > 0; ) { __VA_ARGS__; }
+  do { for (uint64_t k = (uint64_t)(n); k-- > 0; ) { __VA_ARGS__; } } while (0)
 
 /* Iterate over axes `d = 0 .. rank-1` of array `a`. */
 #define FOR_RANK(a, ...) \
-  for (uint8_t d = 0; d < (a)->rank; ++d) { __VA_ARGS__; }
+  do { for (uint8_t d = 0; d < (a)->rank; ++d) { __VA_ARGS__; } } while (0)
 
 #define MIN2(a, b) ((a) < (b) ? (a) : (b))
 #define MAX2(a, b) ((a) > (b) ? (a) : (b))
@@ -91,7 +130,11 @@ static inline bool apl_interval_mul(int64_t xl, int64_t xh, int64_t yl, int64_t 
 
 /* ---- Typed Array Accessors & Ownership Predicates ---- */
 
+#define PTR_BIT(a)  ((uint64_t *)((a)->owner ? (a)->owner->data : NULL))
 #define PTR_BOOL(a) ((uint8_t *)((a)->owner ? (a)->owner->data : NULL))
+#define PTR_I8(a)   ((int8_t *)((a)->owner ? (a)->owner->data : NULL))
+#define PTR_I16(a)  ((int16_t *)((a)->owner ? (a)->owner->data : NULL))
+#define PTR_I32(a)  ((int32_t *)((a)->owner ? (a)->owner->data : NULL))
 #define PTR_I64(a)  ((int64_t *)((a)->owner ? (a)->owner->data : NULL))
 #define PTR_F64(a)  ((double *)((a)->owner ? (a)->owner->data : NULL))
 #define PTR_C128(a) ((AplC128 *)((a)->owner ? (a)->owner->data : NULL))
@@ -100,7 +143,11 @@ static inline bool apl_interval_mul(int64_t xl, int64_t xh, int64_t yl, int64_t 
 #define PTR_BIGF(a) ((AplBigFloat **)((a)->owner ? (a)->owner->data : NULL))
 #define PTR_BOX(a)  ((AplArray *)((a)->owner ? (a)->owner->data : NULL))
 
+#define AT_BIT(a, off)  ((uint8_t)(((a)->owner->data[(uint64_t)(off) >> 3] >> ((uint64_t)(off) & 7u)) & 1u))
 #define AT_BOOL(a, off) (*(const uint8_t *)((a)->owner->data + (off)))
+#define AT_I8(a, off)   (*(const int8_t *)((a)->owner->data + (off)))
+#define AT_I16(a, off)  (*(const int16_t *)((a)->owner->data + (off)))
+#define AT_I32(a, off)  (*(const int32_t *)((a)->owner->data + (off)))
 #define AT_I64(a, off)  (*(const int64_t *)((a)->owner->data + (off)))
 #define AT_F64(a, off)  (*(const double *)((a)->owner->data + (off)))
 #define AT_C128(a, off) (*(const AplC128 *)((a)->owner->data + (off)))
@@ -108,6 +155,14 @@ static inline bool apl_interval_mul(int64_t xl, int64_t xh, int64_t yl, int64_t 
 #define AT_BIG(a, off)  (*(AplBig *const *)((a)->owner->data + (off)))
 #define AT_BIGF(a, off) (*(AplBigFloat *const *)((a)->owner->data + (off)))
 #define AT_BOX(a, off)  (*(const AplArray *)((a)->owner->data + (off)))
+
+ZI void apl_set_bit(uint8_t *data, uint64_t bi, uint8_t v) {
+  uint8_t m = (uint8_t)(1u << (bi & 7u));
+  if (v) data[bi >> 3] |= m;
+  else   data[bi >> 3] &= (uint8_t)~m;
+}
+
+ZI uint64_t apl_bit_words(uint64_t n) { return n ? ((n + 63u) >> 6) : 0u; }
 
 #define IS_SCALAR(a) ((a)->count == 1)
 #define IS_VEC(a)    ((a)->rank == 1)
@@ -120,8 +175,9 @@ static inline bool apl_interval_mul(int64_t xl, int64_t xh, int64_t yl, int64_t 
   ((a) != NULL && (a)->owner != NULL && (a)->owner->refs == 1u && \
    (a)->contiguous && (a)->origin == 0)
 
-#define IS_INT(e)       ((e) == APL_BOOL || (e) == APL_I64)
-#define IS_EXACT_INT(e) ((e) == APL_BOOL || (e) == APL_I64 || (e) == APL_BIG)
+#define IS_BOOL(e)      ((e) <= APL_BOOL)
+#define IS_INT(e)       ((e) <= APL_I64)
+#define IS_EXACT_INT(e) ((e) <= APL_I64 || (e) == APL_BIG)
 #define IS_REAL(e)      ((e) <= APL_F64 || (e) == APL_BIG || (e) == APL_BIGF)
 #define IS_NUM(e)       ((e) != APL_CHAR && (e) != APL_BOX)
 
@@ -277,9 +333,13 @@ static inline AplC128 c128_pow(AplC128 x, AplC128 y) {
 }
 
 /* ---- X-Macro Table for Primitive Elements ----
- * X(ENUM, C_TYPE, SIZE_BYTES, NAME) */
+ * X(ENUM, C_TYPE, SIZE_UNIT, NAME) — for APL_BIT, SIZE_UNIT is 1 bit. */
 #define APL_ELEM_X(X) \
+  X(APL_BIT,  uint8_t,       1,                     "bit")  \
   X(APL_BOOL, uint8_t,       1,                     "bool") \
+  X(APL_I8,   int8_t,        1,                     "i8")   \
+  X(APL_I16,  int16_t,       2,                     "i16")  \
+  X(APL_I32,  int32_t,       4,                     "i32")  \
   X(APL_I64,  int64_t,       8,                     "i64")  \
   X(APL_F64,  double,        8,                     "f64")  \
   X(APL_C128, AplC128,       sizeof(AplC128),       "c128") \

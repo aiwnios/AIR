@@ -126,7 +126,24 @@ void apl_pool_prewarm(AplCtx *ctx, size_t bytes, uint8_t slots) {
   }
 }
 
-static inline void apl_copy_elem(uint8_t elem, void *dst, const void *src) {
+size_t apl_buf_bytes(B elem, UJ count) {
+  if (elem == APL_BIT) R count ? (size_t)(apl_bit_words(count) << 3) : 0u;
+  R (size_t)count * apl_elem_size(elem);
+}
+
+void apl_write_i64_at(AplArray *dst, UJ di, J v) {
+  SW(dst->elem) {
+    CS(APL_BIT,  apl_set_bit(dst->owner->data, di, (B)(v != 0)));
+    CS(APL_BOOL, PTR_BOOL(dst)[di] = (B)v);
+    CS(APL_I8,   PTR_I8(dst)[di]   = (I8)v);
+    CS(APL_I16,  PTR_I16(dst)[di]  = (H)v);
+    CS(APL_I32,  PTR_I32(dst)[di]  = (W)v);
+    CS(APL_I64,  PTR_I64(dst)[di]  = v);
+    default: break;
+  }
+}
+
+ZI void apl_copy_elem(B elem, void *dst, const void *src) {
   size_t esz = apl_elem_size(elem);
   memcpy(dst, src, esz);
   if (elem == APL_BIG) {
@@ -140,10 +157,21 @@ static inline void apl_copy_elem(uint8_t elem, void *dst, const void *src) {
   }
 }
 
-static void apl_fill_proto(uint8_t elem, void *dst, uint64_t count) {
-  if (count == 0) return;
-  if (elem == APL_CHAR) {
-    uint32_t *p = (uint32_t *)dst;
+void apl_copy_at(AplArray *dst, UJ di, const AplArray *src, J soff) {
+  if (dst->elem == APL_BIT) {
+    apl_set_bit(dst->owner->data, di, AT_BIT(src, soff));
+    R;
+  }
+  size_t esz = apl_elem_size(dst->elem);
+  apl_copy_elem(dst->elem, dst->owner->data + di * esz, src->owner->data + soff);
+}
+
+Z void apl_fill_proto(B elem, void *dst, UJ count) {
+  if (count == 0) R;
+  if (elem == APL_BIT) {
+    memset(dst, 0, (size_t)(apl_bit_words(count) << 3));
+  } else if (elem == APL_CHAR) {
+    C *p = (C *)dst;
     DO(count, p[i] = ' '); /* Dyalog character prototype is space U+0020 */
   } else if (elem == APL_BIG) {
     AplBig **p = (AplBig **)dst;
@@ -232,7 +260,7 @@ AplStatus apl_alloc(AplCtx *ctx, uint8_t elem, uint8_t rank,
   });
   size_t esz = apl_elem_size(elem);
   CHECK(count <= (SIZE_MAX - sizeof(AplBuf)) / esz, APL_ERR_LIMIT, "WS FULL: allocation too large");
-  size_t bytes = (size_t)count * esz;
+  size_t bytes = apl_buf_bytes(elem, count);
   AplBuf *buf = NULL;
   if (bytes > 0) {
     size_t cap = bytes;
@@ -251,6 +279,7 @@ AplStatus apl_alloc(AplCtx *ctx, uint8_t elem, uint8_t rank,
       buf->pool_bucket = b;
       buf->pool_ctx = (b < APL_POOL_BUCKETS) ? ctx : NULL;
     }
+    if (elem == APL_BIT) memset(buf->data + bytes - 8, 0, 8); /* keep tail padding zero */
     buf->refs = 1;
     buf->elem = elem;
     buf->range_known = 0;
@@ -278,10 +307,14 @@ AplStatus apl_alloc_reuse(AplCtx *ctx, uint8_t elem, uint8_t rank,
       if (count > UINT64_MAX / extent[i]) { ok = false; break; }
       count *= extent[i];
     });
-    size_t bytes = ok ? (size_t)count * apl_elem_size(elem) : 0;
+    size_t bytes = ok ? apl_buf_bytes(elem, count) : 0;
     if (ok && bytes > 0 && reuse_cand->owner->cap_bytes >= bytes) {
       AplBuf *buf = reuse_cand->owner;
+      B prev_elem = reuse_cand->elem;
       reuse_cand->owner = NULL; /* transfer exclusive ownership */
+      /* Never clobber live input words when reusing an APL_BIT buffer in place;
+       * only clear tail padding if repurposing a non-bit slab. */
+      if (elem == APL_BIT && prev_elem != APL_BIT) memset(buf->data + bytes - 8, 0, 8);
       buf->elem = elem;
       buf->range_known = 0;
       buf->flags = 0;
@@ -349,7 +382,7 @@ AplStatus apl_squeeze(AplCtx *ctx, AplArray *a) {
           else if (join != APL_BIGF) {
             if (c->elem == APL_F64) join = (join == APL_BIG) ? APL_BIGF : APL_F64;
             else if (c->elem == APL_BIG) join = (join == APL_F64) ? APL_BIGF : APL_BIG;
-            else if (c->elem == APL_I64 && join == APL_BOOL) join = APL_I64;
+            else if (IS_INT(c->elem) && c->elem > join) join = c->elem;
           }
         }
       }
@@ -361,12 +394,8 @@ AplStatus apl_squeeze(AplCtx *ctx, AplArray *a) {
     if (tgt == APL_CHAR) {
       uint32_t *dst = PTR_CHAR(&flat);
       DO(a->count, const AplArray *c = &AT_BOX(a, APL_OFF(a, i)); dst[i] = AT_CHAR(c, c->origin));
-    } else if (tgt == APL_BOOL) {
-      uint8_t *dst = PTR_BOOL(&flat);
-      DO(a->count, const AplArray *c = &AT_BOX(a, APL_OFF(a, i)); dst[i] = (uint8_t)apl_read_i64_at(c, c->origin));
-    } else if (tgt == APL_I64) {
-      int64_t *dst = PTR_I64(&flat);
-      DO(a->count, const AplArray *c = &AT_BOX(a, APL_OFF(a, i)); dst[i] = apl_read_i64_at(c, c->origin));
+    } else if (IS_INT(tgt)) {
+      DO(a->count, const AplArray *c = &AT_BOX(a, APL_OFF(a, i)); apl_write_i64_at(&flat, i, apl_read_i64_at(c, c->origin)));
     } else if (tgt == APL_F64) {
       double *dst = PTR_F64(&flat);
       DO(a->count, const AplArray *c = &AT_BOX(a, APL_OFF(a, i)); dst[i] = apl_read_f64_at(c, c->origin));
@@ -408,69 +437,67 @@ DEF_SCALAR_VAL(apl_scalar_f64,  APL_F64,  double)
 DEF_SCALAR_VAL(apl_scalar_c128, APL_C128, AplC128)
 DEF_SCALAR_VAL(apl_scalar_char, APL_CHAR, uint32_t)
 
-AplStatus apl_scalar_bool(AplCtx *ctx, uint8_t v, AplArray *out) {
+AplStatus apl_scalar_bool(AplCtx *ctx, B v, AplArray *out) {
   TRY(apl_alloc(ctx, APL_BOOL, 0, NULL, out));
-  uint8_t b = v ? 1u : 0u;
-  out->owner->data[0] = b;
-  out->owner->range_known = 1; out->owner->lo = out->owner->hi = b;
-  return APL_OK;
+  B b = v ? 1u : 0u; out->owner->data[0] = b; RANGE_SET(out, b, b);
+  R APL_OK;
 }
-
-AplStatus apl_scalar_i64(AplCtx *ctx, int64_t v, AplArray *out) {
+AplStatus apl_scalar_i64(AplCtx *ctx, J v, AplArray *out) {
   TRY(apl_alloc(ctx, APL_I64, 0, NULL, out));
-  memcpy(out->owner->data, &v, sizeof v);
-  out->owner->range_known = 1; out->owner->lo = out->owner->hi = v;
-  return APL_OK;
+  memcpy(out->owner->data, &v, 8); RANGE_SET(out, v, v);
+  R APL_OK;
 }
-
 AplStatus apl_scalar_big(AplCtx *ctx, AplBig *b, AplArray *out) {
   TRY(apl_alloc(ctx, APL_BIG, 0, NULL, out));
   AplBig *r = apl_big_retain(b); memcpy(out->owner->data, &r, sizeof r);
-  return APL_OK;
+  R APL_OK;
 }
-
 AplStatus apl_scalar_bigf(AplCtx *ctx, AplBigFloat *bf, AplArray *out) {
   TRY(apl_alloc(ctx, APL_BIGF, 0, NULL, out));
   AplBigFloat *r = apl_bigf_retain(bf); memcpy(out->owner->data, &r, sizeof r);
-  return APL_OK;
+  R APL_OK;
 }
 
-uint64_t apl_linear_to_offset(const AplArray *a, uint64_t linear_idx) {
-  if (a->contiguous)
-    return (uint64_t)(a->origin + (int64_t)(linear_idx * apl_elem_size(a->elem)));
-  int64_t off = a->origin;
-  uint64_t rem = linear_idx;
-  for (int d = (int)a->rank - 1; d >= 0; --d) {
-    uint64_t ext = a->extent[d];
-    uint64_t coord = rem % ext;
-    rem /= ext;
-    off += (int64_t)coord * a->stride[d];
+UJ apl_linear_to_offset(const AplArray *a, UJ idx) {
+  P(a->contiguous, (UJ)(a->origin + (J)(idx * apl_elem_size(a->elem))));
+  J off = a->origin; UJ rem = idx;
+  DOK_REV(d, a->rank, { UJ ext = a->extent[d]; off += (J)(rem % ext) * a->stride[d]; rem /= ext; });
+  R (UJ)off;
+}
+
+double apl_read_f64_at(const AplArray *a, int64_t off) {
+  if (a->elem == APL_BIT) return (double)AT_BIT(a, off);
+  const uint8_t *p = a->owner->data + off;
+  SW(a->elem) {
+    CS(APL_F64,  E v; memcpy(&v, p, 8); R v);
+    CS(APL_I64,  J v; memcpy(&v, p, 8); R (E)v);
+    CS(APL_I32,  W v; memcpy(&v, p, 4); R (E)v);
+    CS(APL_I16,  H v; memcpy(&v, p, 2); R (E)v);
+    CS(APL_I8,   I8 v; memcpy(&v, p, 1); R (E)v);
+    CS(APL_BOOL, R (E)p[0]);
+    CS(APL_BIG,  AplBig *b; memcpy(&b, p, sizeof b); R apl_big_to_f64(b));
+    CS(APL_BIGF, AplBigFloat *bf; memcpy(&bf, p, sizeof bf); R apl_bigf_to_f64(bf));
+    CS(APL_C128, AplC128 c; memcpy(&c, p, sizeof c); R c.re);
+    CS(APL_CHAR, C c; memcpy(&c, p, 4); R (E)c);
+    default: R 0.0;
   }
-  return (uint64_t)off;
 }
 
-double apl_read_f64_at(const AplArray *a, int64_t byte_off) {
-  const uint8_t *p = a->owner->data + byte_off;
-  if (a->elem == APL_F64)  { double v; memcpy(&v, p, 8); return v; }
-  if (a->elem == APL_I64)  { int64_t v; memcpy(&v, p, 8); return (double)v; }
-  if (a->elem == APL_BIG)  { AplBig *b; memcpy(&b, p, sizeof b); return apl_big_to_f64(b); }
-  if (a->elem == APL_BIGF) { AplBigFloat *bf; memcpy(&bf, p, sizeof bf); return apl_bigf_to_f64(bf); }
-  if (a->elem == APL_C128) { AplC128 c; memcpy(&c, p, sizeof c); return c.re; }
-  if (a->elem == APL_CHAR) { uint32_t c; memcpy(&c, p, 4); return (double)c; }
-  return (double)p[0];
-}
-
-int64_t apl_read_i64_at(const AplArray *a, int64_t byte_off) {
-  const uint8_t *p = a->owner->data + byte_off;
-  if (a->elem == APL_I64)  { int64_t v; memcpy(&v, p, 8); return v; }
-  if (a->elem == APL_BOOL) return (int64_t)p[0];
-  if (a->elem == APL_CHAR) { uint32_t c; memcpy(&c, p, 4); return (int64_t)c; }
-  if (a->elem == APL_BIG)  {
-    AplBig *b; memcpy(&b, p, sizeof b);
-    int64_t v = 0; return apl_big_to_i64(b, &v) ? v : (int64_t)apl_big_to_f64(b);
+int64_t apl_read_i64_at(const AplArray *a, int64_t off) {
+  if (a->elem == APL_BIT) R (J)AT_BIT(a, off);
+  const uint8_t *p = a->owner->data + off;
+  SW(a->elem) {
+    CS(APL_I64,  J v; memcpy(&v, p, 8); R v);
+    CS(APL_I32,  W v; memcpy(&v, p, 4); R (J)v);
+    CS(APL_I16,  H v; memcpy(&v, p, 2); R (J)v);
+    CS(APL_I8,   I8 v; memcpy(&v, p, 1); R (J)v);
+    CS(APL_BOOL, R (J)p[0]);
+    CS(APL_CHAR, C c; memcpy(&c, p, 4); R (J)c);
+    CS(APL_BIG,  AplBig *b; memcpy(&b, p, sizeof b);
+                 J v = 0; R apl_big_to_i64(b, &v) ? v : (J)apl_big_to_f64(b));
+    CS(APL_BIGF, R (J)apl_read_f64_at(a, off));
+    default: { E v; memcpy(&v, p, 8); R (J)v; }
   }
-  if (a->elem == APL_BIGF) return (int64_t)apl_read_f64_at(a, byte_off);
-  double v; memcpy(&v, p, 8); return (int64_t)v;
 }
 
 AplC128 apl_read_c128_at(const AplArray *a, int64_t byte_off) {
@@ -498,87 +525,60 @@ AplBigFloat *apl_read_bigf_at(const AplArray *a, int64_t byte_off, uint32_t prec
   return apl_bigf_from_f64(apl_read_f64_at(a, byte_off), prec);
 }
 
-void apl_update_i64_range(AplArray *a) {
-  if (!a || !a->owner || !a->contiguous || a->count == 0) return;
-  if (a->elem == APL_BOOL) {
-    a->owner->range_known = 1; a->owner->lo = 0; a->owner->hi = 1;
-    return;
-  }
-  if (a->elem != APL_I64) return;
-  const int64_t *p = (const int64_t *)(a->owner->data + a->origin);
-  int64_t lo = p[0], hi = p[0];
-  DO_RANGE(i, 1, a->count, { if (p[i] < lo) lo = p[i]; if (p[i] > hi) hi = p[i]; });
-  a->owner->range_known = 1; a->owner->lo = lo; a->owner->hi = hi;
+V apl_update_i64_range(AplArray *a) {
+  if (!a || !a->owner || !a->contiguous || !a->count) R;
+  if (IS_BOOL(a->elem)) { RANGE_BOOL(a); R; }
+  if (!IS_INT(a->elem)) R;
+  J lo = INT64_MAX, hi = INT64_MIN;
+  const B *base = a->owner->data + a->origin;
+  #define APL_MM(T) const T *p = (const T *)base; lo = hi = p[0]; \
+    DO_RANGE(i, 1, a->count, { if (p[i] < lo) lo = p[i]; if (p[i] > hi) hi = p[i]; })
+  DISPATCH_NARROW(a->elem, APL_MM);
+  #undef APL_MM
+  RANGE_SET(a, lo, hi);
 }
 
 AplStatus apl_clone_contiguous(AplCtx *ctx, const AplArray *in, AplArray *out) {
   TRY(apl_alloc(ctx, in->elem, in->rank, in->extent, out));
-  if (in->count == 0) return APL_OK;
-  size_t esz = apl_elem_size(in->elem);
-  if (in->contiguous && in->elem != APL_BIG && in->elem != APL_BIGF && in->elem != APL_BOX) {
-    memcpy(out->owner->data, in->owner->data + in->origin, (size_t)in->count * esz);
+  P(!in->count, APL_OK);
+  if (in->elem == APL_BIT) {
+    if (in->contiguous && (in->origin & 7) == 0) {
+      memcpy(out->owner->data, in->owner->data + (in->origin >> 3), (size_t)((in->count + 7u) >> 3));
+      if (in->count & 63u) PTR_BIT(out)[in->count >> 6] &= BIT_TAIL(in->count);
+    } else {
+      memset(out->owner->data, 0, apl_buf_bytes(APL_BIT, in->count));
+      DO(in->count, if (AT_BIT(in, APL_OFF(in, i))) apl_set_bit(out->owner->data, i, 1));
+    }
+  } else if (in->contiguous && in->elem != APL_BIG && in->elem != APL_BIGF && in->elem != APL_BOX) {
+    memcpy(out->owner->data, in->owner->data + in->origin, (size_t)in->count * apl_elem_size(in->elem));
   } else {
-    DO(in->count, {
-      int64_t off = APL_OFF(in, i);
-      apl_copy_elem(in->elem, out->owner->data + i * esz, in->owner->data + off);
-    });
+    DO(in->count, apl_copy_at(out, i, in, APL_OFF(in, i)));
   }
-  if (in->owner && in->owner->range_known) {
-    out->owner->range_known = 1;
-    out->owner->lo = in->owner->lo;
-    out->owner->hi = in->owner->hi;
-  }
-  return APL_OK;
+  if (in->owner && in->owner->range_known) RANGE_SET(out, in->owner->lo, in->owner->hi);
+  R APL_OK;
 }
 
-AplStatus apl_promote_elem(AplCtx *ctx, const AplArray *in, uint8_t target_elem,
-                           AplArray *out) {
-  if (in->elem == target_elem) {
-    *out = *in;
-    apl_retain(out);
-    return APL_OK;
-  }
-  TRY(apl_alloc(ctx, target_elem, in->rank, in->extent, out));
-  if (in->count == 0) return APL_OK;
-  if (target_elem == APL_I64) {
-    int64_t *dst = (int64_t *)out->owner->data;
-    int64_t lo = INT64_MAX, hi = INT64_MIN;
-    DO(in->count, {
-      int64_t v = apl_read_i64_at(in, APL_OFF(in, i));
-      dst[i] = v;
-      if (v < lo) lo = v;
-      if (v > hi) hi = v;
-    });
-    out->owner->range_known = 1;
-    out->owner->lo = lo;
-    out->owner->hi = hi;
-  } else if (target_elem == APL_F64) {
-    double *dst = (double *)out->owner->data;
-    DO(in->count, dst[i] = apl_read_f64_at(in, APL_OFF(in, i)));
-  } else if (target_elem == APL_C128) {
-    AplC128 *dst = (AplC128 *)out->owner->data;
-    DO(in->count, dst[i] = apl_read_c128_at(in, APL_OFF(in, i)));
-  } else if (target_elem == APL_BIG) {
-    AplBig **dst = PTR_BIG(out);
-    DO(in->count, {
-      dst[i] = apl_read_big_at(in, APL_OFF(in, i));
-      if (!dst[i]) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
-    });
-  } else if (target_elem == APL_BIGF) {
-    AplBigFloat **dst = PTR_BIGF(out);
-    uint32_t prec = ctx ? ctx->bigf_prec : 256u;
-    DO(in->count, {
-      dst[i] = apl_read_bigf_at(in, APL_OFF(in, i), prec);
-      if (!dst[i]) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
-    });
-  }
-  return APL_OK;
+AplStatus apl_promote_elem(AplCtx *ctx, const AplArray *in, B te, AplArray *out) {
+  if (in->elem == te) { *out = *in; apl_retain(out); R APL_OK; }
+  TRY(apl_alloc(ctx, te, in->rank, in->extent, out));
+  P(!in->count, APL_OK);
+  if (IS_INT(te)) {
+    if (te == APL_BIT) memset(out->owner->data, 0, apl_buf_bytes(APL_BIT, in->count));
+    J lo = INT64_MAX, hi = INT64_MIN;
+    DO(in->count, { J v = apl_read_i64_at(in, APL_OFF(in, i)); apl_write_i64_at(out, i, v);
+                    if (v < lo) lo = v; if (v > hi) hi = v; });
+    RANGE_SET(out, lo, hi);
+  } else if (te == APL_F64)  { E *dp = PTR_F64(out);  DO(in->count, dp[i] = apl_read_f64_at(in, APL_OFF(in, i))); }
+  else if (te == APL_C128)   { AplC128 *dp = PTR_C128(out); DO(in->count, dp[i] = apl_read_c128_at(in, APL_OFF(in, i))); }
+  else if (te == APL_BIG)    { AplBig **dp = PTR_BIG(out); DO(in->count, { dp[i] = apl_read_big_at(in, APL_OFF(in, i)); if (!dp[i]) FAIL_OUT(out, APL_ERR_OOM, "WS FULL"); }); }
+  else if (te == APL_BIGF)   { AplBigFloat **dp = PTR_BIGF(out); UW pr = ctx ? ctx->bigf_prec : 256u; DO(in->count, { dp[i] = apl_read_bigf_at(in, APL_OFF(in, i), pr); if (!dp[i]) FAIL_OUT(out, APL_ERR_OOM, "WS FULL"); }); }
+  R APL_OK;
 }
 
 bool apl_is_same_shape(const AplArray *a, const AplArray *b) {
-  if (a->rank != b->rank) return false;
-  DO(a->rank, if (a->extent[i] != b->extent[i]) return false);
-  return true;
+  P(a->rank != b->rank, false);
+  FOR_RANK(a, P(a->extent[d] != b->extent[d], false));
+  R true;
 }
 
 static bool apl_elems_equal(const AplArray *a, int64_t oa,
@@ -800,12 +800,18 @@ AplStatus apl_op_iota(AplCtx *ctx, const AplArray *y, AplArray *out) {
   if (!read_exact_int(y, 0, &n) || n < 0)
     return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: iota expects non-negative integer");
   uint64_t ext[1] = {(uint64_t)n};
-  AplStatus st = apl_alloc(ctx, APL_I64, 1, ext, out);
+  J base = (J)ctx->io;
+  B elem = (n >= 64) ? apl_narrow_int_elem(base, base + n - 1, (UJ)n) : APL_I64;
+  if (elem < APL_I8) elem = APL_I8;
+  AplStatus st = apl_alloc(ctx, elem, 1, ext, out);
   if (st != APL_OK) return st;
   if (n > 0) {
-    int64_t *p = (int64_t *)out->owner->data;
-    int64_t base = (int64_t)ctx->io;
-    for (int64_t i = 0; i < n; ++i) p[i] = base + i;
+    SW(elem) {
+      CS(APL_I8,  I8 *p = PTR_I8(out);  DO((UJ)n, p[i] = (I8)(base + (J)i)));
+      CS(APL_I16, H  *p = PTR_I16(out); DO((UJ)n, p[i] = (H)(base + (J)i)));
+      CS(APL_I32, W  *p = PTR_I32(out); DO((UJ)n, p[i] = (W)(base + (J)i)));
+      default:  { J  *p = PTR_I64(out); DO((UJ)n, p[i] = base + (J)i); } break;
+    }
     out->owner->range_known = 1;
     out->owner->lo = base;
     out->owner->hi = base + n - 1;
@@ -875,11 +881,10 @@ AplStatus apl_op_reshape(AplCtx *ctx, const AplArray *x, const AplArray *y,
   AplStatus st = apl_alloc(ctx, y->elem, (uint8_t)x->count, ext, out);
   if (st != APL_OK) return st;
   if (out->count == 0) return APL_OK;
-  size_t esz = apl_elem_size(y->elem);
   if (y->count == 0) {
     /* Dyalog: reshaping an empty array fills with its type prototype (0 or ' '). */
     apl_fill_proto(y->elem, out->owner->data, out->count);
-    if (y->elem == APL_BOOL || y->elem == APL_I64) {
+    if (IS_INT(y->elem)) {
       out->owner->range_known = 1;
       out->owner->lo = 0;
       out->owner->hi = 0;
@@ -889,7 +894,7 @@ AplStatus apl_op_reshape(AplCtx *ctx, const AplArray *x, const AplArray *y,
   /* Cyclic row-major repetition/truncation per Dyalog specification. */
   DO(out->count, {
     uint64_t off = apl_linear_to_offset(y, i % y->count);
-    apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + off);
+    apl_copy_at(out, i, y, (J)off);
   });
   if (y->owner && y->owner->range_known) {
     out->owner->range_known = 1;
@@ -917,10 +922,9 @@ AplStatus apl_op_ravel(AplCtx *ctx, const AplArray *y, AplArray *out) {
   AplStatus st = apl_alloc(ctx, y->elem, 1, ext, out);
   if (st != APL_OK) return st;
   if (y->count == 0) return APL_OK;
-  size_t esz = apl_elem_size(y->elem);
   DO(y->count, {
     uint64_t off = apl_linear_to_offset(y, i);
-    apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + off);
+    apl_copy_at(out, i, y, (J)off);
   });
   if (y->owner && y->owner->range_known) {
     out->owner->range_known = 1;
@@ -945,8 +949,7 @@ static uint8_t catenate_elem(uint8_t a, uint8_t b) {
 static AplStatus write_converted_elem(AplCtx *ctx, AplArray *dst, uint64_t di,
                                       const AplArray *src, int64_t soff) {
   if (dst->elem == src->elem) {
-    size_t esz = apl_elem_size(dst->elem);
-    apl_copy_elem(dst->elem, dst->owner->data + di * esz, src->owner->data + soff);
+    apl_copy_at(dst, di, src, soff);
     return APL_OK;
   }
   if (dst->elem == APL_BOX) {
@@ -977,8 +980,7 @@ static AplStatus write_converted_elem(AplCtx *ctx, AplArray *dst, uint64_t di,
   else if (dst->elem == APL_BIGF) PTR_BIGF(dst)[di] = apl_read_bigf_at(src, soff, ctx ? ctx->bigf_prec : 256u);
   else if (dst->elem == APL_F64)  PTR_F64(dst)[di]  = apl_read_f64_at(src, soff);
   else if (dst->elem == APL_BIG)  PTR_BIG(dst)[di]  = apl_read_big_at(src, soff);
-  else if (dst->elem == APL_I64)  PTR_I64(dst)[di]  = apl_read_i64_at(src, soff);
-  else                            PTR_BOOL(dst)[di] = (uint8_t)apl_read_i64_at(src, soff);
+  else                            apl_write_i64_at(dst, di, apl_read_i64_at(src, soff));
   return APL_OK;
 }
 
@@ -987,8 +989,60 @@ AplStatus apl_op_catenate(AplCtx *ctx, const AplArray *x, const AplArray *y,
   /* Dyalog `,` catenates along the last axis; scalars extend to match other rank. */
   uint8_t elem = catenate_elem(x->elem, y->elem);
   if (x->rank <= 1 && y->rank <= 1) {
+    /* Fast path: scalar bool/bit prepended to contiguous APL_BIT (`1 , (1↓s) ≠ (¯1↓s)`!). */
+    if (x->count == 1 && IS_INT(x->elem) && y->elem == APL_BIT &&
+        y->contiguous && (y->origin & 63) == 0 && y->count >= 64) {
+      J xv = apl_read_i64_at(x, x->origin);
+      if (xv == 0 || xv == 1) {
+        UJ tot = 1 + y->count;
+        UJ ext[1] = {tot};
+        TRY(apl_alloc(ctx, APL_BIT, 1, ext, out));
+        const UJ *sw = (const UJ *)(y->owner->data + (y->origin >> 3));
+        UJ *dw = PTR_BIT(out);
+        UJ nw = apl_bit_words(y->count), carry = (UJ)xv;
+        DO(nw, { UJ w = sw[i]; dw[i] = (w << 1) | carry; carry = w >> 63; });
+        if (apl_bit_words(tot) > nw) dw[nw] = carry;
+        UJ rem = tot & 63u;
+        if (rem) dw[tot >> 6] &= (UINT64_C(1) << rem) - 1u;
+        out->owner->range_known = 1; out->owner->lo = 0; out->owner->hi = 1;
+        R APL_OK;
+      }
+    }
+    /* Preserve narrow int width when appending a scalar whose value fits (`w , ≢s`). */
+    if (y->count == 1 && IS_INT(x->elem) && x->elem >= APL_I8 && x->elem < APL_I64 &&
+        IS_INT(y->elem) && x->count >= 64) {
+      J yv = apl_read_i64_at(y, y->origin);
+      if ((x->elem == APL_I8  && yv >= INT8_MIN  && yv <= INT8_MAX)  ||
+          (x->elem == APL_I16 && yv >= INT16_MIN && yv <= INT16_MAX) ||
+          (x->elem == APL_I32 && yv >= INT32_MIN && yv <= INT32_MAX))
+        elem = x->elem;
+    }
+    /* Fast path: append/prepend scalar or contiguous same-elem unmanaged vector (`w , ≢s`). */
+    if (elem != APL_BIT && elem < APL_BIG &&
+        (x->count == 0 || (x->elem == elem && x->contiguous)) &&
+        (y->count == 0 || (y->elem == elem && y->contiguous) ||
+         (y->count == 1 && IS_INT(elem) && IS_INT(y->elem)))) {
+      UJ tot = x->count + y->count;
+      UJ ext[1] = {tot};
+      TRY(apl_alloc(ctx, elem, 1, ext, out));
+      size_t esz = apl_elem_size(elem);
+      if (x->count) memcpy(out->owner->data, x->owner->data + x->origin, (size_t)x->count * esz);
+      if (y->count == 1 && y->elem != elem)
+        apl_write_i64_at(out, x->count, apl_read_i64_at(y, y->origin));
+      else if (y->count)
+        memcpy(out->owner->data + (size_t)x->count * esz, y->owner->data + y->origin, (size_t)y->count * esz);
+      if (IS_INT(elem) && x->owner && y->owner && x->owner->range_known && y->owner->range_known) {
+        out->owner->range_known = 1;
+        out->owner->lo = MIN2(x->owner->lo, y->owner->lo);
+        out->owner->hi = MAX2(x->owner->hi, y->owner->hi);
+      } else {
+        apl_update_i64_range(out);
+      }
+      R APL_OK;
+    }
     uint64_t ext[1] = {x->count + y->count};
     TRY(apl_alloc(ctx, elem, 1, ext, out));
+    if (elem == APL_BIT) memset(out->owner->data, 0, apl_buf_bytes(APL_BIT, out->count));
     DO(x->count, TRY_OR(write_converted_elem(ctx, out, i, x, APL_OFF(x, i)), apl_release(out)));
     DO(y->count, TRY_OR(write_converted_elem(ctx, out, x->count + i, y, APL_OFF(y, i)), apl_release(out)));
     apl_update_i64_range(out);
@@ -1030,8 +1084,7 @@ AplStatus apl_op_table(AplCtx *ctx, const AplArray *y, AplArray *out) {
     return APL_OK;
   }
   TRY(apl_alloc(ctx, y->elem, 2, ext, out));
-  size_t esz = apl_elem_size(y->elem);
-  DO(y->count, apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + APL_OFF(y, i)));
+  DO(y->count, apl_copy_at(out, i, y, (J)APL_OFF(y, i)));
   apl_update_i64_range(out);
   return APL_OK;
 }
@@ -1179,7 +1232,52 @@ AplStatus apl_op_rotate(AplCtx *ctx, const AplArray *x, const AplArray *y,
   uint64_t len = y->extent[ax];
   int64_t k = shift % (int64_t)len;
   if (k < 0) k += (int64_t)len;
-  size_t esz = apl_elem_size(y->elem);
+
+  /* Fast paths for contiguous unmanaged 2D matrices (`k ⊖ M` and `k ⌽ M`):
+   *  - Axis-0 rotate is 2 bulk memcpys (~20ns for 64×64 APL_BIT!).
+   *  - Axis-1 rotate on 64-col APL_BIT is 1 ror64 per row (~15ns!). */
+  bool unmanaged = (y->elem < APL_BIG);
+  if (unmanaged && y->contiguous && y->rank == 2) {
+    UJ nr = y->extent[0], nc = y->extent[1];
+    if (y->elem == APL_BIT && (y->origin & 7) == 0 && (nc & 7u) == 0) {
+      const B *src = y->owner->data + (y->origin >> 3);
+      B *dst = out->owner->data;
+      UJ rb = nc >> 3;
+      if (ax == 0) {
+        UJ split = (nr - (UJ)k) * rb;
+        if (split) memcpy(dst, src + (UJ)k * rb, (size_t)split);
+        if (k)     memcpy(dst + split, src, (size_t)((UJ)k * rb));
+        goto rot_done;
+      } else if (nc == 64 && (y->origin & 63) == 0) {
+        const UJ *sw = (const UJ *)src;
+        UJ *dw = (UJ *)dst;
+        unsigned sh = (unsigned)k;
+        if (sh == 0) memcpy(dw, sw, (size_t)(nr * 8));
+        else { DO(nr, dw[i] = (sw[i] >> sh) | (sw[i] << (64u - sh))); }
+        goto rot_done;
+      }
+    } else if (y->elem != APL_BIT) {
+      const B *src = y->owner->data + y->origin;
+      B *dst = out->owner->data;
+      size_t esz = apl_elem_size(y->elem), rb = (size_t)nc * esz;
+      if (ax == 0) {
+        size_t split = (size_t)(nr - (UJ)k) * rb;
+        if (split) memcpy(dst, src + (size_t)k * rb, split);
+        if (k)     memcpy(dst + split, src, (size_t)k * rb);
+        goto rot_done;
+      } else {
+        size_t tail = (size_t)(nc - (UJ)k) * esz, head = (size_t)k * esz;
+        DO(nr, {
+          const B *sr = src + i * rb; B *dr = dst + i * rb;
+          if (tail) memcpy(dr, sr + head, tail);
+          if (head) memcpy(dr + tail, sr, head);
+        });
+        goto rot_done;
+      }
+    }
+  }
+
+  if (y->elem == APL_BIT) memset(out->owner->data, 0, apl_buf_bytes(APL_BIT, out->count));
   uint64_t coords[APL_MAX_RANK];
   for (uint64_t i = 0; i < out->count; ++i) {
     uint64_t rem = i;
@@ -1191,8 +1289,9 @@ AplStatus apl_op_rotate(AplCtx *ctx, const AplArray *x, const AplArray *y,
     int64_t src_off = y->origin;
     for (uint8_t d = 0; d < y->rank; ++d)
       src_off += (int64_t)coords[d] * y->stride[d];
-    apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + src_off);
+    apl_copy_at(out, i, y, src_off);
   }
+rot_done:
   if (y->owner && y->owner->range_known) {
     out->owner->range_known = 1;
     out->owner->lo = y->owner->lo;
@@ -1225,7 +1324,7 @@ AplStatus apl_op_first(AplCtx *ctx, const AplArray *y, AplArray *out) {
     if (y->elem == APL_CHAR) return apl_scalar_char(ctx, ' ', out);
     if (y->elem == APL_F64)  return apl_scalar_f64(ctx, 0.0, out);
     if (y->elem == APL_C128) return apl_scalar_c128(ctx, c128_make(0.0, 0.0), out);
-    if (y->elem == APL_BOOL) return apl_scalar_bool(ctx, 0, out);
+    if (IS_BOOL(y->elem)) return apl_scalar_bool(ctx, 0, out);
     return apl_scalar_i64(ctx, 0, out);
   }
   if (y->elem == APL_BOX) {
@@ -1252,209 +1351,137 @@ AplStatus apl_op_first(AplCtx *ctx, const AplArray *y, AplArray *out) {
     return st;
   }
   if (y->elem == APL_F64) return apl_scalar_f64(ctx, apl_read_f64_at(y, y->origin), out);
-  if (y->elem == APL_BOOL) return apl_scalar_bool(ctx, (uint8_t)apl_read_i64_at(y, y->origin), out);
+  if (IS_BOOL(y->elem)) return apl_scalar_bool(ctx, (uint8_t)apl_read_i64_at(y, y->origin), out);
   return apl_scalar_i64(ctx, apl_read_i64_at(y, y->origin), out);
 }
 
-AplStatus apl_op_take(AplCtx *ctx, const AplArray *x, const AplArray *y,
-                      AplArray *out) {
-  if (x->rank > 1)
-    return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: take left arg must be scalar or vector");
-  AplArray yv = *y;
-  bool y_scalar = (y->rank == 0);
-  if (y_scalar) {
-    yv.rank = (uint8_t)(x->count ? x->count : 1);
-    for (uint8_t d = 0; d < yv.rank; ++d) { yv.extent[d] = 1; yv.stride[d] = 0; }
+AplStatus apl_op_take(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out) {
+  CHECK_RANK(x->rank <= 1, "RANK ERROR: take left arg must be scalar or vector");
+  AplArray yv = *y; bool ys = (y->rank == 0);
+  if (ys) {
+    yv.rank = (B)(x->count ? x->count : 1);
+    FOR_RANK(&yv, { yv.extent[d] = 1; yv.stride[d] = 0; });
     yv.contiguous = 0;
   }
-  if (x->count != yv.rank)
-    return apl_set_err(ctx, APL_ERR_LENGTH, "LENGTH ERROR: take count must match rank");
-  int64_t req[APL_MAX_RANK];
-  uint64_t ext[APL_MAX_RANK];
-  for (uint8_t d = 0; d < yv.rank; ++d) {
-    if (!read_exact_int(x, d, &req[d]))
-      return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: take requires integer count");
-    ext[d] = (uint64_t)(req[d] < 0 ? -req[d] : req[d]);
-  }
-  /* Uiua CowSlice-style O(1) zero-copy slice when taking a contiguous in-bounds 1D subrange! */
-  if (!y_scalar && IS_VEC(&yv) && yv.contiguous && ext[0] > 0 && ext[0] <= yv.extent[0]) {
-    *out = yv;
-    apl_retain(out);
-    if (req[0] < 0)
-      out->origin += (int64_t)(yv.extent[0] - ext[0]) * yv.stride[0];
-    out->extent[0] = ext[0];
-    out->count = ext[0];
+  CHECK_LENGTH(x->count == yv.rank, "LENGTH ERROR: take count must match rank");
+  J req[APL_MAX_RANK]; UJ ext[APL_MAX_RANK];
+  FOR_RANK(&yv, {
+    CHECK_DOMAIN(read_exact_int(x, d, &req[d]), "DOMAIN ERROR: take requires integer count");
+    ext[d] = (UJ)(req[d] < 0 ? -req[d] : req[d]);
+  });
+  /* Uiua CowSlice-style O(1) zero-copy slice for contiguous in-bounds 1D take. */
+  if (!ys && IS_VEC(&yv) && yv.contiguous && ext[0] && ext[0] <= yv.extent[0]) {
+    *out = yv; apl_retain(out);
+    if (req[0] < 0) out->origin += (J)(yv.extent[0] - ext[0]) * yv.stride[0];
+    out->extent[0] = out->count = ext[0];
     if (ctx) ctx->stats.zcopy_slices++;
-    return APL_OK;
+    R APL_OK;
   }
-  AplStatus st = apl_alloc(ctx, yv.elem, yv.rank, ext, out);
-  if (st != APL_OK || out->count == 0) return st;
-  size_t esz = apl_elem_size(yv.elem);
+  TRY(apl_alloc(ctx, yv.elem, yv.rank, ext, out));
+  P(!out->count, APL_OK);
   DO(out->count, {
-    uint64_t rem = i;
-    bool in_bounds = true;
-    int64_t src_off = yv.origin;
-    for (int d = (int)yv.rank - 1; d >= 0; --d) {
-      uint64_t c = rem % ext[d];
-      rem /= ext[d];
-      int64_t sc = req[d] >= 0 ? (int64_t)c
-                               : (int64_t)yv.extent[d] - (int64_t)ext[d] + (int64_t)c;
-      if (sc < 0 || (uint64_t)sc >= yv.extent[d]) { in_bounds = false; break; }
-      src_off += sc * yv.stride[d];
-    }
-    if (in_bounds && yv.owner)
-      apl_copy_elem(yv.elem, out->owner->data + i * esz, yv.owner->data + src_off);
-    else
-      apl_fill_proto(yv.elem, out->owner->data + i * esz, 1);
+    UJ rem = i; bool ok = true; J off = yv.origin;
+    DOK_REV(d, yv.rank, {
+      UJ c = rem % ext[d]; rem /= ext[d];
+      J sc = req[d] >= 0 ? (J)c : (J)yv.extent[d] - (J)ext[d] + (J)c;
+      if (sc < 0 || (UJ)sc >= yv.extent[d]) { ok = false; break; }
+      off += sc * yv.stride[d];
+    });
+    if (ok && yv.owner) apl_copy_at(out, i, &yv, off);
+    else if (yv.elem == APL_BIT) apl_set_bit(out->owner->data, i, 0);
+    else apl_fill_proto(yv.elem, out->owner->data + i * apl_elem_size(yv.elem), 1);
   });
   apl_update_i64_range(out);
-  return APL_OK;
+  R APL_OK;
 }
 
-AplStatus apl_op_drop(AplCtx *ctx, const AplArray *x, const AplArray *y,
-                      AplArray *out) {
-  if (x->rank > 1)
-    return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: drop left arg must be scalar or vector");
-  if (x->count != y->rank)
-    return apl_set_err(ctx, APL_ERR_LENGTH, "LENGTH ERROR: drop count must match rank");
-  uint64_t ext[APL_MAX_RANK];
-  int64_t start[APL_MAX_RANK];
-  for (uint8_t d = 0; d < y->rank; ++d) {
-    int64_t k = 0;
-    if (!read_exact_int(x, d, &k))
-      return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: drop requires integer count");
-    uint64_t drop = (uint64_t)(k < 0 ? -k : k);
-    ext[d] = drop >= y->extent[d] ? 0 : y->extent[d] - drop;
-    start[d] = k >= 0 ? (int64_t)drop : 0;
-  }
-  /* Zero-copy slice view when dropping along a non-empty array! */
-  uint64_t total = 1;
-  for (uint8_t d = 0; d < y->rank; ++d) total *= ext[d];
-  if (total == 0) return apl_alloc(ctx, y->elem, y->rank, ext, out);
-  *out = *y;
-  apl_retain(out);
-  out->count = total;
-  out->contiguous = (y->contiguous && (y->rank <= 1));
-  for (uint8_t d = 0; d < y->rank; ++d) {
-    out->origin += start[d] * y->stride[d];
-    out->extent[d] = ext[d];
-  }
-  if (ctx) ctx->stats.zcopy_slices++;
-  return APL_OK;
-}
-
-AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx,
-                       AplArray *out) {
-  if (y->rank != 1)
-    return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: Y[I] prototype supports rank-1 target");
-  /* Prevalidate all indices before allocating to preserve exact error order. */
-  for (uint64_t i = 0; i < idx->count; ++i) {
-    int64_t k = 0;
-    if (!read_exact_int(idx, i, &k))
-      return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: index must be integer");
-    k -= (int64_t)ctx->io;
-    if (k < 0 || (uint64_t)k >= y->extent[0])
-      return apl_set_err(ctx, APL_ERR_INDEX, "INDEX ERROR: index %lld out of range [0..%llu)",
-                         (long long)k, (unsigned long long)y->extent[0]);
-  }
-  AplStatus st = apl_alloc(ctx, y->elem, idx->rank, idx->extent, out);
-  if (st != APL_OK || out->count == 0) return st;
-  size_t esz = apl_elem_size(y->elem);
-  DO(idx->count, {
-    int64_t k = 0;
-    (void)read_exact_int(idx, i, &k);
-    k -= (int64_t)ctx->io;
-    int64_t off = y->origin + k * y->stride[0];
-    apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + off);
+AplStatus apl_op_drop(AplCtx *ctx, const AplArray *x, const AplArray *y, AplArray *out) {
+  CHECK_RANK(x->rank <= 1, "RANK ERROR: drop left arg must be scalar or vector");
+  CHECK_LENGTH(x->count == y->rank, "LENGTH ERROR: drop count must match rank");
+  UJ ext[APL_MAX_RANK], tot = 1; J st[APL_MAX_RANK];
+  FOR_RANK(y, {
+    J k = 0; CHECK_DOMAIN(read_exact_int(x, d, &k), "DOMAIN ERROR: drop requires integer count");
+    UJ dr = (UJ)(k < 0 ? -k : k);
+    ext[d] = dr >= y->extent[d] ? 0 : y->extent[d] - dr;
+    st[d] = k >= 0 ? (J)dr : 0; tot *= ext[d];
   });
-  if (y->owner && y->owner->range_known) {
-    out->owner->range_known = 1;
-    out->owner->lo = y->owner->lo;
-    out->owner->hi = y->owner->hi;
-  }
-  return APL_OK;
+  P(!tot, apl_alloc(ctx, y->elem, y->rank, ext, out));
+  *out = *y; apl_retain(out);
+  out->count = tot; out->contiguous = (y->contiguous && y->rank <= 1);
+  FOR_RANK(y, { out->origin += st[d] * y->stride[d]; out->extent[d] = ext[d]; });
+  if (ctx) ctx->stats.zcopy_slices++;
+  R APL_OK;
+}
+
+AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx, AplArray *out) {
+  CHECK_RANK(IS_VEC(y), "RANK ERROR: Y[I] prototype supports rank-1 target");
+  /* Prevalidate all indices before allocating to preserve exact error order. */
+  DO(idx->count, {
+    J k = 0; CHECK_DOMAIN(read_exact_int(idx, i, &k), "DOMAIN ERROR: index must be integer");
+    k -= (J)ctx->io;
+    CHECK(k >= 0 && (UJ)k < y->extent[0], APL_ERR_INDEX,
+          "INDEX ERROR: index %lld out of range [0..%llu)", (long long)k, (unsigned long long)y->extent[0]);
+  });
+  TRY(apl_alloc(ctx, y->elem, idx->rank, idx->extent, out));
+  P(!out->count, APL_OK);
+  DO(idx->count, { J k = 0; (V)read_exact_int(idx, i, &k);
+                   apl_copy_at(out, i, y, y->origin + (k - (J)ctx->io) * y->stride[0]); });
+  if (y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
+  R APL_OK;
 }
 
 AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
                           int axis, AplArray *out) {
-  if (mask->rank > 1)
-    return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: replicate mask must be scalar or vector");
-  if (y->rank == 0) {
-    /* Scalar y replicated by vector or scalar mask. */
-    uint64_t total = 0;
-    for (uint64_t i = 0; i < mask->count; ++i) {
-      int64_t rep = 0;
-      if (!read_exact_int(mask, i, &rep) || rep < 0)
-        return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: replicate count must be non-negative integer");
-      total += (uint64_t)rep;
-    }
-    uint64_t ext[1] = {total};
-    AplStatus st = apl_alloc(ctx, y->elem, 1, ext, out);
-    if (st != APL_OK || total == 0) return st;
-    size_t esz = apl_elem_size(y->elem);
-    DO(total, apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + y->origin));
-    if (y->owner && y->owner->range_known) {
-      out->owner->range_known = 1;
-      out->owner->lo = y->owner->lo;
-      out->owner->hi = y->owner->hi;
-    }
-    return APL_OK;
+  CHECK_RANK(mask->rank <= 1, "RANK ERROR: replicate mask must be scalar or vector");
+  if (!y->rank) {
+    UJ tot = 0;
+    DO(mask->count, { J r = 0; CHECK_DOMAIN(read_exact_int(mask, i, &r) && r >= 0, "DOMAIN ERROR: replicate count must be non-negative integer"); tot += (UJ)r; });
+    UJ ext[1] = {tot}; TRY(apl_alloc(ctx, y->elem, 1, ext, out));
+    DO(tot, apl_copy_at(out, i, y, y->origin));
+    if (y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
+    R APL_OK;
   }
   int ax = axis < 0 ? (int)y->rank - 1 : axis;
-  if (ax < 0 || ax >= (int)y->rank)
-    return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: invalid compress axis");
-  uint64_t len = y->extent[ax];
-  if (mask->rank == 1 && mask->count != len)
-    return apl_set_err(ctx, APL_ERR_LENGTH, "LENGTH ERROR: mask length %llu != axis %llu",
-                       (unsigned long long)mask->count, (unsigned long long)len);
-  uint64_t new_len = 0;
-  for (uint64_t i = 0; i < len; ++i) {
-    int64_t rep = 0;
-    if (!read_exact_int(mask, mask->rank == 0 ? 0 : i, &rep) || rep < 0)
-      return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: replicate count must be non-negative integer");
-    new_len += (uint64_t)rep;
-  }
-  uint64_t ext[APL_MAX_RANK];
-  for (uint8_t d = 0; d < y->rank; ++d) ext[d] = y->extent[d];
-  ext[ax] = new_len;
-  AplStatus st = apl_alloc(ctx, y->elem, y->rank, ext, out);
-  if (st != APL_OK || out->count == 0) return st;
-  size_t esz = apl_elem_size(y->elem);
-  if (y->rank == 1) {
-    uint64_t w = 0;
-    for (uint64_t i = 0; i < len; ++i) {
-      int64_t rep = 0;
-      (void)read_exact_int(mask, mask->rank == 0 ? 0 : i, &rep);
-      int64_t src_off = y->origin + (int64_t)i * y->stride[0];
-      for (int64_t r = 0; r < rep; ++r)
-        apl_copy_elem(y->elem, out->owner->data + (w++) * esz, y->owner->data + src_off);
+  CHECK_RANK(ax >= 0 && ax < (int)y->rank, "RANK ERROR: invalid compress axis");
+  UJ len = y->extent[ax], nlen = 0;
+  CHECK_LENGTH(mask->rank != 1 || mask->count == len, "LENGTH ERROR: mask length %llu != axis %llu",
+               (unsigned long long)mask->count, (unsigned long long)len);
+  /* Fast 1D packed APL_BIT compress via popcountll + ctzll (zero per-bit read_exact_int!). */
+  if (IS_VEC(y) && IS_VEC(mask) && mask->elem == APL_BIT && mask->contiguous &&
+      (mask->origin & 63) == 0 && y->contiguous && y->elem >= APL_BOOL && y->elem <= APL_F64) {
+    const UJ *mw = PTR_BIT(mask) + (mask->origin >> 6);
+    UJ nw = apl_bit_words(len), tm = BIT_TAIL(len);
+    DO(nw, nlen += (UJ)__builtin_popcountll(i + 1 == nw ? (mw[i] & tm) : mw[i]));
+    UJ ext[1] = {nlen}, w = 0; TRY(apl_alloc(ctx, y->elem, 1, ext, out));
+    if (nlen) {
+      size_t esz = apl_elem_size(y->elem);
+      const B *sp = y->owner->data + y->origin; B *dp = out->owner->data;
+      DO(nw, { UJ m = i + 1 == nw ? (mw[i] & tm) : mw[i], base = i << 6;
+               while (m) { UJ k = base + (UJ)__builtin_ctzll(m); memcpy(dp + w++ * esz, sp + k * esz, esz); m &= m - 1; } });
     }
+    if (y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
+    R APL_OK;
+  }
+  DO(len, { J r = 0; CHECK_DOMAIN(read_exact_int(mask, mask->rank ? i : 0, &r) && r >= 0, "DOMAIN ERROR: replicate count must be non-negative integer"); nlen += (UJ)r; });
+  UJ ext[APL_MAX_RANK]; COPY_SHAPE(ext, y); ext[ax] = nlen;
+  TRY(apl_alloc(ctx, y->elem, y->rank, ext, out));
+  P(!out->count, APL_OK);
+  if (IS_VEC(y)) {
+    UJ w = 0;
+    DO(len, { J r = 0; (V)read_exact_int(mask, mask->rank ? i : 0, &r);
+              J off = y->origin + (J)i * y->stride[0];
+              DOK(k, (UJ)r, apl_copy_at(out, w++, y, off)); });
   } else {
-    /* General multi-dimensional replicate along axis `ax`. */
-    uint64_t outer = 1, inner = 1;
-    for (int d = 0; d < ax; ++d) outer *= y->extent[d];
-    for (int d = ax + 1; d < (int)y->rank; ++d) inner *= y->extent[d];
-    uint64_t w = 0;
-    for (uint64_t o = 0; o < outer; ++o) {
-      for (uint64_t i = 0; i < len; ++i) {
-        int64_t rep = 0;
-        (void)read_exact_int(mask, mask->rank == 0 ? 0 : i, &rep);
-        for (int64_t r = 0; r < rep; ++r) {
-          for (uint64_t j = 0; j < inner; ++j) {
-            uint64_t src_lin = (o * len + i) * inner + j;
-            uint64_t src_off = apl_linear_to_offset(y, src_lin);
-            apl_copy_elem(y->elem, out->owner->data + (w++) * esz, y->owner->data + src_off);
-          }
-        }
-      }
-    }
+    UJ outer = 1, inner = 1, w = 0;
+    DOK(d, (UJ)ax, outer *= y->extent[d]);
+    DO_RANGE(d, ax + 1, y->rank, inner *= y->extent[d]);
+    DOK(o, outer, DO(len, {
+      J r = 0; (V)read_exact_int(mask, mask->rank ? i : 0, &r);
+      DOK(k, (UJ)r, DOK(j, inner, apl_copy_at(out, w++, y, (J)apl_linear_to_offset(y, (o * len + i) * inner + j))));
+    }));
   }
-  if (y->owner && y->owner->range_known) {
-    out->owner->range_known = 1;
-    out->owner->lo = y->owner->lo;
-    out->owner->hi = y->owner->hi;
-  }
-  return APL_OK;
+  if (y->owner && y->owner->range_known) RANGE_SET(out, y->owner->lo, y->owner->hi);
+  R APL_OK;
 }
 
 /* ---- Grade Up (⍋) & Grade Down (⍒) via stable AIR_DEFINE_SORT ---- */
@@ -1637,10 +1664,8 @@ AplStatus apl_op_index_of(AplCtx *ctx, const AplArray *x, const AplArray *y,
 
   /* General fallback for nested boxes, complex, bignums, or tolerant F64 ⎕CT > 0. */
   bool exact_fast =
-      (x->elem == APL_BOOL || x->elem == APL_I64 || x->elem == APL_CHAR ||
-       (x->elem == APL_F64 && ctx->ct == 0.0)) &&
-      (y->elem == APL_BOOL || y->elem == APL_I64 || y->elem == APL_CHAR ||
-       (y->elem == APL_F64 && ctx->ct == 0.0));
+      (IS_INT(x->elem) || x->elem == APL_CHAR || (x->elem == APL_F64 && ctx->ct == 0.0)) &&
+      (IS_INT(y->elem) || y->elem == APL_CHAR || (y->elem == APL_F64 && ctx->ct == 0.0));
   if (!exact_fast) {
     DO(y->count, {
       int64_t oy = APL_OFF(y, i);

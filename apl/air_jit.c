@@ -45,6 +45,8 @@ typedef enum {
   KERN_MATMUL = 4,
   KERN_RANK_RED2D = 5,
   KERN_RANK_MAP2D = 6,
+  KERN_RANK_RED2D_DAG = 7,
+  KERN_STENCIL_BIT = 8,
 } KernKind;
 
 typedef enum {
@@ -285,8 +287,9 @@ static bool prim_jit_supported_dyad(uint8_t p) {
  * so expressions like `A + A × A` share a single base pointer & load! */
 static int dag_add_leaf(AplDag *d, const AplArray *a) {
   if (a->count == 0) return -1;
-  /* AIR JIT targets dense numeric BOOL/I64/F64; complex/char/big/box use eval.c. */
-  if (a->elem > APL_F64) return -1;
+  /* AIR JIT targets dense byte-addressed numeric BOOL/I8..I64/F64; APL_BIT uses
+   * 64-bit word ops / SWAR stencil lowering, and complex/char/big/box use eval.c. */
+  if (a->elem == APL_BIT || a->elem > APL_F64) return -1;
   bool is_scalar = (a->count == 1);
   if (!is_scalar) {
     /* Only 1D strided or contiguous ND arrays flatten cleanly into a single
@@ -336,8 +339,12 @@ static int dag_add_leaf(AplDag *d, const AplArray *a) {
   n->leaf_idx = (uint8_t)lidx;
   if (a->elem == APL_BOOL) {
     n->range_ok = 1; n->lo = 0; n->hi = 1;
-  } else if (a->elem == APL_I64 && a->owner && a->owner->range_known) {
-    n->range_ok = 1; n->lo = a->owner->lo; n->hi = a->owner->hi;
+  } else if (IS_INT(a->elem)) {
+    if (a->owner && a->owner->range_known) {
+      n->range_ok = 1; n->lo = a->owner->lo; n->hi = a->owner->hi;
+    } else if (a->elem == APL_I8)  { n->range_ok = 1; n->lo = INT8_MIN;  n->hi = INT8_MAX; }
+    else if (a->elem == APL_I16)   { n->range_ok = 1; n->lo = INT16_MIN; n->hi = INT16_MAX; }
+    else if (a->elem == APL_I32)   { n->range_ok = 1; n->lo = INT32_MIN; n->hi = INT32_MAX; }
   }
   return nid;
 }
@@ -391,8 +398,28 @@ static int dag_add_monad(const AplCtx *ctx, AplDag *d, uint8_t prim, int a_id) {
 }
 
 static int dag_add_dyad(const AplCtx *ctx, AplDag *d, uint8_t prim, int a_id, int b_id) {
-  if (a_id < 0 || b_id < 0 || !prim_jit_supported_dyad(prim)) return -1;
+  if (a_id < 0 || b_id < 0) return -1;
   const DagNode *ca = &d->nodes[a_id], *cb = &d->nodes[b_id];
+  /* Specialize `x ⋆ 0.5` -> sqrt (vsqrtpd) and `x ⋆ 2` -> x × x directly in DAG. */
+  if (prim == APL_P_POW) {
+    if (cb->kind != D_LEAF || !d->leaves[cb->leaf_idx].is_scalar) return -1;
+    const AplArray *ea = &d->leaves[cb->leaf_idx].arr;
+    double ev = apl_read_f64_at(ea, ea->origin);
+    if (ev == 2.0) return dag_add_dyad(ctx, d, APL_P_MUL, a_id, a_id);
+    if (ev == 0.5) {
+      for (uint8_t i = 0; i < d->nnodes; ++i)
+        if (d->nodes[i].kind == D_MONAD && d->nodes[i].prim == APL_P_POW &&
+            d->nodes[i].a == (uint8_t)a_id)
+          return (int)i;
+      if (d->nnodes >= DAG_MAX_NODES) return -1;
+      int nid = d->nnodes++;
+      d->nodes[nid] = (DagNode){.kind = D_MONAD, .prim = APL_P_POW,
+                                .elem = APL_F64, .a = (uint8_t)a_id};
+      return nid;
+    }
+    return -1;
+  }
+  if (!prim_jit_supported_dyad(prim)) return -1;
   if ((prim == APL_P_AND || prim == APL_P_OR) &&
       (ca->elem != APL_BOOL || cb->elem != APL_BOOL))
     return -1;
@@ -407,9 +434,17 @@ static int dag_add_dyad(const AplCtx *ctx, AplDag *d, uint8_t prim, int a_id, in
   bool is_cmp = (prim >= APL_P_LT && prim <= APL_P_NE);
   bool is_log = (prim == APL_P_AND || prim == APL_P_OR);
   /* Record ⎕CT on the DAG when an F64 comparison is present so ab_emit_dag
-   * emits Dyalog relative tolerance inline and the kernel cache key isolates it. */
-  if (is_cmp && ctx->ct > 0.0 && (ca->elem == APL_F64 || cb->elem == APL_F64))
-    d->ct = ctx->ct;
+   * emits Dyalog relative tolerance inline and the kernel cache key isolates it.
+   * Comparing against exact 0.0 is mathematically invariant to 0 <= ⎕CT < 1
+   * because |x - 0| <= ct * max(|x|, 0) holds iff x == 0. */
+  if (is_cmp && ctx->ct > 0.0 && (ca->elem == APL_F64 || cb->elem == APL_F64)) {
+    bool zero_cmp = ctx->ct < 1.0 &&
+        ((ca->kind == D_LEAF && d->leaves[ca->leaf_idx].is_scalar &&
+          apl_read_f64_at(&d->leaves[ca->leaf_idx].arr, d->leaves[ca->leaf_idx].arr.origin) == 0.0) ||
+         (cb->kind == D_LEAF && d->leaves[cb->leaf_idx].is_scalar &&
+          apl_read_f64_at(&d->leaves[cb->leaf_idx].arr, d->leaves[cb->leaf_idx].arr.origin) == 0.0));
+    if (!zero_cmp) d->ct = ctx->ct;
+  }
   uint8_t elem;
   if (is_cmp || is_log) elem = APL_BOOL;
   else if (prim == APL_P_DIV || ca->elem == APL_F64 || cb->elem == APL_F64) elem = APL_F64;
@@ -437,7 +472,10 @@ static int dag_add_dyad(const AplCtx *ctx, AplDag *d, uint8_t prim, int a_id, in
   return nid;
 }
 
-static int dag_build_expr(AplCtx *ctx, const AplAst *ast, AplExprId id, AplDag *d);
+static int dag_build_expr_d(AplCtx *ctx, const AplAst *ast, AplExprId id, AplDag *d, int depth);
+static int dag_build_expr(AplCtx *ctx, const AplAst *ast, AplExprId id, AplDag *d) {
+  return dag_build_expr_d(ctx, ast, id, d, 0);
+}
 static int dag_apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
                            int y_dag, AplDag *d);
 static int dag_apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
@@ -533,8 +571,63 @@ static int dag_apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   return -1;
 }
 
-static int dag_build_expr(AplCtx *ctx, const AplAst *ast, AplExprId id, AplDag *d) {
-  if (!id || id >= ast->len) return -1;
+static void resolve_fn(const AplCtx *ctx, const AplAst **ast_io, AplExprId *fn_io);
+
+/* Recognize pure, side-effect-free subexpressions guaranteed to evaluate to a
+ * scalar (e.g. `((+/ d × d) ÷ ≢⍵) ⋆ 0.5` inside Z-Score or `(+/ dx × dy) ÷
+ * (+/ dx × dx)` inside OLS). Used in two places:
+ *  1) Case 3 skips pure-scalar roots so we never speculatively execute inner
+ *     reductions inside a vector DAG only to discard them when count == 1.
+ *  2) Inside a genuine vector DAG (depth > 0), dag_build_expr_d evaluates pure
+ *     scalar subexpressions once via apl_eval_opt and binds them as scalar leaves. */
+static bool ast_is_pure_scalar_expr(const AplCtx *ctx, const AplAst *ast,
+                                    AplExprId id, int depth) {
+  if (!id || id >= ast->len || depth > 12) return false;
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_LITERAL) return n->lit.count == 1;
+  if (n->kind == APL_N_DFN_ARG) {
+    if (ctx->dfn_depth == 0) return false;
+    const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+    if (n->flags == 0) return fr->omega.count == 1;
+    if (n->flags == 1 && fr->has_alpha) return fr->alpha.count == 1;
+    return false;
+  }
+  if (n->kind == APL_N_VAR) {
+    if (ctx->dfn_depth > 0) {
+      const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+      for (uint8_t i = 0; i < fr->nlocals; ++i)
+        if (fr->locals[i].hash == n->name_hash && !strcmp(fr->locals[i].name, n->name))
+          return fr->locals[i].val.count == 1;
+    }
+    const AplBinding *b = apl_lookup_var(ctx, n->name, n->name_hash);
+    return (b && !b->is_func && b->val.count == 1);
+  }
+  if (n->kind == APL_N_MONAD) {
+    const AplAst *fast = ast; AplExprId fid = n->a;
+    resolve_fn(ctx, &fast, &fid);
+    const AplNode *fn = &fast->nodes[fid];
+    if (fn->kind == APL_N_PRIM && fn->prim == APL_P_TALLY) return true;
+    if (fn->kind == APL_N_DERIVED1 &&
+        (fn->mod == APL_OP_REDUCE || fn->mod == APL_OP_REDUCE1))
+      return true;
+    if (fn->kind == APL_N_PRIM && fn->prim >= APL_P_ADD && fn->prim <= APL_P_NOT)
+      return ast_is_pure_scalar_expr(ctx, ast, n->b, depth + 1);
+    return false;
+  }
+  if (n->kind == APL_N_DYAD) {
+    const AplAst *fast = ast; AplExprId fid = n->b;
+    resolve_fn(ctx, &fast, &fid);
+    const AplNode *fn = &fast->nodes[fid];
+    if (fn->kind == APL_N_PRIM && fn->prim >= APL_P_ADD && fn->prim <= APL_P_NOT)
+      return ast_is_pure_scalar_expr(ctx, ast, n->a, depth + 1) &&
+             ast_is_pure_scalar_expr(ctx, ast, n->c, depth + 1);
+    return false;
+  }
+  return false;
+}
+
+static int dag_build_expr_d(AplCtx *ctx, const AplAst *ast, AplExprId id, AplDag *d, int depth) {
+  if (!id || id >= ast->len || depth > 24) return -1;
   const AplNode *n = &ast->nodes[id];
   if (n->kind == APL_N_LITERAL) return dag_add_leaf(d, &n->lit);
   if (n->kind == APL_N_DFN_ARG) {
@@ -574,12 +667,30 @@ static int dag_build_expr(AplCtx *ctx, const AplAst *ast, AplExprId id, AplDag *
       }
       return -1;
     }
-    int y = dag_build_expr(ctx, ast, n->b, d);
+    if (depth > 0 && ast_is_pure_scalar_expr(ctx, ast, id, 0)) {
+      AplArray sv;
+      if (apl_eval_opt(ctx, ast, id, &sv) == APL_OK) {
+        int res = (sv.count == 1) ? dag_add_leaf(d, &sv) : -1;
+        apl_release(&sv);
+        return res;
+      }
+      return -1;
+    }
+    int y = dag_build_expr_d(ctx, ast, n->b, d, depth + 1);
     return dag_apply_monad(ctx, ast, n->a, y, d);
   }
   if (n->kind == APL_N_DYAD) {
-    int y = dag_build_expr(ctx, ast, n->c, d);
-    int x = dag_build_expr(ctx, ast, n->a, d);
+    if (depth > 0 && ast_is_pure_scalar_expr(ctx, ast, id, 0)) {
+      AplArray sv;
+      if (apl_eval_opt(ctx, ast, id, &sv) == APL_OK) {
+        int res = (sv.count == 1) ? dag_add_leaf(d, &sv) : -1;
+        apl_release(&sv);
+        return res;
+      }
+      return -1;
+    }
+    int y = dag_build_expr_d(ctx, ast, n->c, d, depth + 1);
+    int x = dag_build_expr_d(ctx, ast, n->a, d, depth + 1);
     return dag_apply_dyad(ctx, ast, n->b, x, y, d);
   }
   return -1;
@@ -617,6 +728,7 @@ static unsigned ab_emit_dag(AirBuilder *ab, const AplDag *d, unsigned idx_val,
         nv[i] = n->prim == APL_P_ADD ? fa
               : n->prim == APL_P_SUB ? FNEG(fa)
               : n->prim == APL_P_MOD ? FABS(fa)
+              : n->prim == APL_P_POW ? FSQRT(fa)
                                      : FDIV(F(1.0), fa);
       } else if (n->prim == APL_P_MOD) {
         nv[i] = SELI(SLT(va, I(0)), INEG(va), va);
@@ -818,9 +930,16 @@ static bool verify_f64_array_finite(const AplArray *a) {
   return true;
 }
 
-/* ---- Direct 2x64-bit AIR_V128 register-SSA SIMD emission (x86-64 SSE2) ---- */
+/* ---- Target-independent scalable SIMD (AIR_SVEC: RVV / std::simd style) ----
+ * Emits one length-agnostic vector loop using SVL/SLD/SST/SSPLAT/SLANE/SFMADD/
+ * SCMPM/SRED. AIR's block_svec.h specializes it to AVX2 V256 (VL=4 F64), SSE2
+ * V128 (VL=2), AArch64 NEON / Wasm SIMD128 (VL=2), or scalar (VL=1) automatically. */
 
-static int prim_to_v128_dyad_op(uint8_t prim, uint8_t elem) {
+static inline AirType apl_to_air_elem(uint8_t elem) {
+  return elem == APL_F64 ? AIR_F64 : AIR_I64;
+}
+
+static int prim_to_vec_dyad_op(uint8_t prim, uint8_t elem) {
   if (elem == APL_F64) {
     switch (prim) {
     case APL_P_ADD: return AIR_LANE_FADD;
@@ -839,11 +958,14 @@ static int prim_to_v128_dyad_op(uint8_t prim, uint8_t elem) {
   return -1;
 }
 
-/* Check whether the entire DAG can execute 2-wide in 128-bit XMM registers
- * with zero per-iteration scalar loads or type conversions. Pointwise 2xF64
- * SSE2 arithmetic is IEEE-754 bit-exact even in strict mode. */
-static bool dag_can_v128(const AplDag *d, int root_id) {
-  if (host_air_target() != AIR_TARGET_X64_SYSV) return false;
+static inline uint8_t rprim_code(uint8_t p) {
+  return p == APL_P_ADD ? 0 : p == APL_P_SUB ? 1 : p == APL_P_MUL ? 2
+       : p == APL_P_MIN ? 3 : 4;
+}
+
+/* Check whether the entire DAG can execute via portable AIR_SVEC registers
+ * with zero per-iteration scalar loads or type conversions. */
+static bool dag_can_vec(const AplDag *d, int root_id) {
   if (d->nnodes == 0 || d->nnodes > 16 || d->count < 2) return false;
   uint8_t elem = d->nodes[root_id].elem;
   if (elem != APL_F64 && elem != APL_I64) return false;
@@ -859,59 +981,135 @@ static bool dag_can_v128(const AplDag *d, int root_id) {
     if (n->kind == D_MONAD) {
       if (elem == APL_F64) {
         if (n->prim != APL_P_ADD && n->prim != APL_P_SUB &&
-            n->prim != APL_P_MOD && n->prim != APL_P_DIV)
+            n->prim != APL_P_MOD && n->prim != APL_P_DIV &&
+            n->prim != APL_P_POW)
           return false;
       } else {
         if (n->prim != APL_P_ADD && n->prim != APL_P_SUB) return false;
       }
     } else if (n->kind == D_DYAD) {
-      if (prim_to_v128_dyad_op(n->prim, elem) < 0) return false;
+      if (prim_to_vec_dyad_op(n->prim, elem) < 0) return false;
     }
   }
   return true;
 }
 
-/* Hoist and splat all scalar leaves once in block 0 so the hot SIMD loop
- * keeps broadcast constants permanently in XMM registers. */
-static void ab_hoist_v128_scalars(AirBuilder *ab, const AplDag *d,
-                                  uint8_t target_elem, const unsigned *ptr_v,
-                                  unsigned *splat_v) {
+/* Check whether every scalar leaf used as the RHS of a floating-point division
+ * in `d` is finite and nonzero, allowing loop-invariant reciprocal hoisting
+ * (`x ÷ s` -> `x × (1.0 / s)` computed once in block 0, turning vdivpd into vmulpd). */
+static bool dag_can_hoist_recip(const AplDag *d, uint8_t target_elem) {
+  if (target_elem != APL_F64) return false;
+  bool any = false;
+  DO(d->nnodes, {
+    const DagNode *n = &d->nodes[i];
+    if (n->kind == D_DYAD && n->prim == APL_P_DIV) {
+      const DagNode *rb = &d->nodes[n->b];
+      if (rb->kind == D_LEAF && d->leaves[rb->leaf_idx].is_scalar) {
+        double v = apl_read_f64_at(&d->leaves[rb->leaf_idx].arr,
+                                   d->leaves[rb->leaf_idx].arr.origin);
+        if (!isfinite(v) || v == 0.0) return false;
+        any = true;
+      }
+    }
+  });
+  return any;
+}
+
+/* Hoist and splat all scalar leaves once in block 0 into scalable AIR_SVEC vars.
+ * When `recip_v != NULL`, also hoist `SSPLAT(1.0 / sv)` for scalar leaves that
+ * appear as divisors of `APL_P_DIV` so inner loops emit FMUL instead of FDIV. */
+static void ab_hoist_svec_scalars_ex(AirBuilder *ab, const AplDag *d,
+                                     uint8_t target_elem, const unsigned *ptr_v,
+                                     unsigned *splat_v, unsigned *recip_v) {
+  AirType et = apl_to_air_elem(target_elem);
+  bool need_recip[DAG_MAX_LEAVES];
+  memset(need_recip, 0, sizeof need_recip);
+  if (recip_v && target_elem == APL_F64) {
+    DO(d->nnodes, {
+      const DagNode *n = &d->nodes[i];
+      if (n->kind == D_DYAD && n->prim == APL_P_DIV &&
+          d->nodes[n->b].kind == D_LEAF && d->leaves[d->nodes[n->b].leaf_idx].is_scalar)
+        need_recip[d->nodes[n->b].leaf_idx] = true;
+    });
+  }
   DO(d->nleaves, {
     splat_v[i] = 0;
+    if (recip_v) recip_v[i] = 0;
     if (!d->leaves[i].is_scalar) continue;
     uint8_t le = d->leaves[i].elem;
     unsigned sv = LD_E(le, VG(ptr_v[i]));
     if (target_elem == APL_F64) sv = TO_F64(sv, le);
-    splat_v[i] = VV128();
-    VS(splat_v[i], VSPLAT(8, sv));
+    splat_v[i] = VSVEC();
+    VS(splat_v[i], SSPLAT(et, sv));
+    if (recip_v && need_recip[i]) {
+      recip_v[i] = VSVEC();
+      VS(recip_v[i], SSPLAT(AIR_F64, FDIV(F(1.0), sv)));
+    }
   });
 }
 
-static unsigned ab_emit_dag_v128(AirBuilder *ab, const AplDag *d,
-                                 uint8_t te, unsigned boff,
-                                 const unsigned *ptr_v, const unsigned *splat_v,
-                                 unsigned *nv) {
-  DO(d->nnodes, {
+static void ab_hoist_svec_scalars(AirBuilder *ab, const AplDag *d,
+                                  uint8_t target_elem, const unsigned *ptr_v,
+                                  unsigned *splat_v) {
+  ab_hoist_svec_scalars_ex(ab, d, target_elem, ptr_v, splat_v, NULL);
+}
+
+static unsigned ab_emit_dag_svec_nr(AirBuilder *ab, const AplDag *d,
+                                    uint8_t te, bool allow_fma, uint8_t limit,
+                                    unsigned boff, const unsigned *ptr_v,
+                                    const unsigned *splat_v, const unsigned *recip_v,
+                                    unsigned *nv) {
+  AirType et = apl_to_air_elem(te);
+  DO(limit, {
     const DagNode *n = &d->nodes[i];
     if (n->kind == D_LEAF) {
       uint8_t l = n->leaf_idx;
-      nv[i] = d->leaves[l].is_scalar ? VG(splat_v[l]) : VLD(ADD(VG(ptr_v[l]), boff));
+      nv[i] = d->leaves[l].is_scalar ? VG(splat_v[l]) : SLD(et, ADD(VG(ptr_v[l]), boff));
     } else if (n->kind == D_MONAD) {
       unsigned va = nv[n->a];
-      if (n->prim == APL_P_ADD)              nv[i] = va;
-      else if (te == APL_F64 && n->prim == APL_P_SUB) nv[i] = VLANE(AIR_LANE_XOR,  8, va, VSPLAT(8, U(UINT64_C(0x8000000000000000))));
-      else if (te == APL_F64 && n->prim == APL_P_MOD) nv[i] = VLANE(AIR_LANE_AND,  8, va, VSPLAT(8, U(UINT64_C(0x7FFFFFFFFFFFFFFF))));
-      else if (te == APL_F64 && n->prim == APL_P_DIV) nv[i] = VLANE(AIR_LANE_FDIV, 8, VSPLAT(8, F(1.0)), va);
-      else                                   nv[i] = VLANE(AIR_LANE_SUB,  8, VSPLAT(8, I(0)), va);
+      if (n->prim == APL_P_ADD) nv[i] = va;
+      else if (te == APL_F64 && n->prim == APL_P_SUB)
+        nv[i] = SLANE(AIR_LANE_XOR, AIR_F64, va, SSPLAT(AIR_I64, U(UINT64_C(0x8000000000000000))));
+      else if (te == APL_F64 && n->prim == APL_P_MOD)
+        nv[i] = SLANE(AIR_LANE_AND, AIR_F64, va, SSPLAT(AIR_I64, U(UINT64_C(0x7FFFFFFFFFFFFFFF))));
+      else if (te == APL_F64 && n->prim == APL_P_DIV)
+        nv[i] = SLANE(AIR_LANE_FDIV, AIR_F64, SSPLAT(AIR_F64, F(1.0)), va);
+      else if (te == APL_F64 && n->prim == APL_P_POW)
+        nv[i] = SLANE(AIR_LANE_FSQRT, AIR_F64, va, va);
+      else
+        nv[i] = SLANE(AIR_LANE_SUB, AIR_I64, SSPLAT(AIR_I64, I(0)), va);
+    } else if (allow_fma && te == APL_F64 && n->prim == APL_P_ADD &&
+               d->nodes[n->a].kind == D_DYAD && d->nodes[n->a].prim == APL_P_MUL) {
+      nv[i] = SFMADD(AIR_F64, nv[d->nodes[n->a].a], nv[d->nodes[n->a].b], nv[n->b]);
+    } else if (allow_fma && te == APL_F64 && n->prim == APL_P_ADD &&
+               d->nodes[n->b].kind == D_DYAD && d->nodes[n->b].prim == APL_P_MUL) {
+      nv[i] = SFMADD(AIR_F64, nv[d->nodes[n->b].a], nv[d->nodes[n->b].b], nv[n->a]);
+    } else if (recip_v && te == APL_F64 && n->prim == APL_P_DIV &&
+               d->nodes[n->b].kind == D_LEAF && recip_v[d->nodes[n->b].leaf_idx]) {
+      nv[i] = SLANE(AIR_LANE_FMUL, AIR_F64, nv[n->a], VG(recip_v[d->nodes[n->b].leaf_idx]));
     } else {
-      nv[i] = VLANE(prim_to_v128_dyad_op(n->prim, te), 8, nv[n->a], nv[n->b]);
+      nv[i] = SLANE(prim_to_vec_dyad_op(n->prim, te), et, nv[n->a], nv[n->b]);
     }
   });
-  return nv[d->nnodes - 1];
+  return limit ? nv[limit - 1] : 0;
 }
 
-/* Verify that any division node in `d` cannot have its NaN/Inf masked by a
- * downstream min/max/comparison/logic op before verify_f64_array_finite runs. */
+static unsigned ab_emit_dag_svec_n(AirBuilder *ab, const AplDag *d,
+                                   uint8_t te, bool allow_fma, uint8_t limit,
+                                   unsigned boff, const unsigned *ptr_v,
+                                   const unsigned *splat_v, unsigned *nv) {
+  return ab_emit_dag_svec_nr(ab, d, te, allow_fma, limit, boff, ptr_v, splat_v, NULL, nv);
+}
+
+static unsigned ab_emit_dag_svec(AirBuilder *ab, const AplDag *d,
+                                 uint8_t te, bool allow_fma, unsigned boff,
+                                 const unsigned *ptr_v, const unsigned *splat_v,
+                                 unsigned *nv) {
+  return ab_emit_dag_svec_nr(ab, d, te, allow_fma, d->nnodes, boff, ptr_v, splat_v, NULL, nv);
+}
+
+/* Verify that any division or sqrt node in `d` cannot have its NaN/Inf masked
+ * by a downstream min/max/comparison/logic op before verify_f64_array_finite. */
 static bool dag_div_is_finite_guarded(const AplCtx *ctx, const AplDag *d) {
   if (ctx->fast_math) return true;
   bool has_div[DAG_MAX_NODES];
@@ -919,7 +1117,7 @@ static bool dag_div_is_finite_guarded(const AplCtx *ctx, const AplDag *d) {
     const DagNode *n = &d->nodes[i];
     bool hd = false;
     if (n->kind == D_MONAD)
-      hd = (n->prim == APL_P_DIV) || has_div[n->a];
+      hd = (n->prim == APL_P_DIV || n->prim == APL_P_POW) || has_div[n->a];
     else if (n->kind == D_DYAD)
       hd = (n->prim == APL_P_DIV) || has_div[n->a] || has_div[n->b];
     if (hd && (n->prim == APL_P_MIN || n->prim == APL_P_MAX ||
@@ -931,7 +1129,7 @@ static bool dag_div_is_finite_guarded(const AplCtx *ctx, const AplDag *d) {
   return true;
 }
 
-/* ---- Kernel 1: Fused Pointwise Map (`A + B × C`, `(⊢ - 1) × (⊢ + 1)`, ...) ---- */
+/* ---- Kernel 1: Fused Pointwise Map (Length-Agnostic AIR_SVEC) ---- */
 
 static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
                              AplArray *out, bool *handled) {
@@ -939,9 +1137,13 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
   if (!ctx->force_jit && d->count < ctx->jit_min_elems) return APL_OK;
   if (!dag_div_is_finite_guarded(ctx, d)) return APL_OK;
   uint8_t out_elem = d->nodes[root_id].elem;
-  bool use_v128 = dag_can_v128(d, root_id);
+  bool use_vec = dag_can_vec(d, root_id);
+  bool allow_fma = use_vec && !ctx->strict_fp_fold;
+  bool allow_recip = use_vec && ctx->fast_math && !ctx->strict_fp_fold &&
+                     dag_can_hoist_recip(d, out_elem);
+  uint8_t extra = (uint8_t)((use_vec ? 1 : 0) | (allow_fma ? 4 : 0) | (allow_recip ? 8 : 0));
   uint8_t key[96];
-  uint32_t klen = build_dag_key(key, sizeof key, KERN_MAP, use_v128 ? 1 : 0,
+  uint32_t klen = build_dag_key(key, sizeof key, KERN_MAP, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
   if (!klen) return APL_OK;
   uint64_t kh = fnv64(key, klen);
@@ -956,32 +1158,74 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
     ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
     unsigned i_v = VI64(); VS(i_v, I(0));
 
-    if (use_v128) {
-      unsigned spl_v[DAG_MAX_LEAVES];
-      ab_hoist_v128_scalars(ab, d, out_elem, ptr_v, spl_v);
-      unsigned nvec_v = VI64(); VS(nvec_v, BAND(VG(n_v), I(-2)));
+    if (use_vec) {
+      AirType et = apl_to_air_elem(out_elem);
+      bool inline_fin = (!ctx->fast_math && out_elem == APL_F64);
+      unsigned spl_v[DAG_MAX_LEAVES], rec_v[DAG_MAX_LEAVES];
+      ab_hoist_svec_scalars_ex(ab, d, out_elem, ptr_v, spl_v, allow_recip ? rec_v : NULL);
+      const unsigned *rvp = allow_recip ? rec_v : NULL;
+      unsigned vl = SVL(et), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
+      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64(), n2_v = VI64(), n1_v = VI64();
+      unsigned v_z = 0, v_chk = 0, s_chk = 0;
+      VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
+      VS(n2_v, BAND(VG(n_v), SUB(I(0), vl2)));
+      VS(n1_v, BAND(VG(n_v), SUB(I(0), vl)));
+      if (inline_fin) {
+        /* IEEE-754 finiteness accumulator: finite * 0.0 = 0.0, ±Inf/NaN * 0.0 = NaN.
+         * Checking NaN once at exit eliminates the 2nd DRAM pass of verify_f64_array_finite! */
+        v_z = VSVEC(); v_chk = VSVEC(); s_chk = VF64();
+        unsigned zv = SSPLAT(AIR_F64, F(0.0));
+        VS(v_z, zv); VS(v_chk, zv); VS(s_chk, F(0.0));
+      }
       END_NEXT(ent);
 
-      BLK(vhead); END_JNZ(vhead, ULT(VG(i_v), VG(nvec_v)));
+      BLK(vh2);   END_JNZ(vh2,   ULT(VG(i_v), VG(n2_v)));
+      BLK(vh1);   END_JNZ(vh1,   ULT(VG(i_v), VG(n1_v)));
       BLK(thead); END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
-      BLK(exit);  END_RET(exit, I(0));
+      BLK(exit);
+      if (inline_fin) {
+        unsigned rchk = FADD(SRED(AIR_LANE_FADD, AIR_F64, VG(v_chk)), VG(s_chk));
+        END_RET(exit, FNE(rchk, rchk)); /* 1 iff any lane was ±Inf or NaN */
+      } else {
+        END_RET(exit, I(0));
+      }
 
-      BLK(vbody);
-      unsigned iv = VG(i_v), boff = SHL(iv, I(3)), vn[DAG_MAX_NODES];
-      (void)ab_emit_dag_v128(ab, d, out_elem, boff, ptr_v, spl_v, vn);
-      VST(ADD(VG(dst_v), boff), vn[root_id]);
-      VS(i_v, ADD(iv, I(2)));
-      END_JMP(vbody, vhead);
+      /* 2x unrolled length-agnostic vector body (2*VL elements per iter). */
+      BLK(vb2);
+      unsigned iv = VG(i_v), bo0 = SHL(iv, I(3)), bo1 = ADD(bo0, VG(v_vb));
+      unsigned vn0[DAG_MAX_NODES], vn1[DAG_MAX_NODES];
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo0, ptr_v, spl_v, rvp, vn0);
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo1, ptr_v, spl_v, rvp, vn1);
+      unsigned dp = VG(dst_v);
+      SST(et, ADD(dp, bo0), vn0[root_id]);
+      SST(et, ADD(dp, bo1), vn1[root_id]);
+      if (inline_fin) {
+        unsigned zv = VG(v_z);
+        unsigned c0 = SFMADD(AIR_F64, vn0[root_id], zv, VG(v_chk));
+        VS(v_chk, SFMADD(AIR_F64, vn1[root_id], zv, c0));
+      }
+      VS(i_v, ADD(iv, VG(v_vl2)));
+      END_JMP(vb2, vh2);
+
+      BLK(vb1);
+      unsigned iv1 = VG(i_v), bo1s = SHL(iv1, I(3)), vn1s[DAG_MAX_NODES];
+      (void)ab_emit_dag_svec_nr(ab, d, out_elem, allow_fma, d->nnodes, bo1s, ptr_v, spl_v, rvp, vn1s);
+      SST(et, ADD(VG(dst_v), bo1s), vn1s[root_id]);
+      if (inline_fin)
+        VS(v_chk, SFMADD(AIR_F64, vn1s[root_id], VG(v_z), VG(v_chk)));
+      VS(i_v, ADD(iv1, VG(v_vl)));
+      END_JMP(vb1, vh1);
 
       BLK(tbody);
       unsigned it = VG(i_v), sn[DAG_MAX_NODES];
       (void)ab_emit_dag(ab, d, it, ptr_v, str_v, sn);
       ST_E(out_elem, IDX8(VG(dst_v), it), sn[root_id]);
+      if (inline_fin)
+        VS(s_chk, FADD(VG(s_chk), FMUL(sn[root_id], F(0.0))));
       VS(i_v, ADD(it, I(1)));
       END_JMP(tbody, thead);
 
-      PATCH(vhead, vbody);
-      PATCH(thead, tbody);
+      PATCH(vh2, vb2); PATCH(vh1, vb1); PATCH(thead, tbody);
     } else {
       END_NEXT(ent);
       BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
@@ -1006,10 +1250,12 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
   const void *ptrs[DAG_MAX_LEAVES];
   int64_t strides[DAG_MAX_LEAVES];
   prepare_leaf_args(d, ptrs, strides);
-  (void)fn(out->owner->data, ptrs, strides, d->count, 0, 0);
-  if (!ctx->fast_math && !verify_f64_array_finite(out)) {
-    apl_release(out);
-    return APL_OK; /* replay on ref evaluator for exact DOMAIN ERROR */
+  int64_t nonfin = fn(out->owner->data, ptrs, strides, d->count, 0, 0);
+  if (!ctx->fast_math && out_elem == APL_F64) {
+    if (use_vec ? (nonfin != 0) : !verify_f64_array_finite(out)) {
+      apl_release(out);
+      return APL_OK; /* replay on ref evaluator for exact DOMAIN ERROR */
+    }
   }
   if (d->nodes[root_id].range_ok && out->owner && out_elem != APL_F64) {
     out->owner->range_known = 1;
@@ -1017,7 +1263,7 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
     out->owner->hi = d->nodes[root_id].hi;
   }
   ctx->stats.jit_runs++;
-  if (use_v128) ctx->stats.simd_runs++;
+  if (use_vec) ctx->stats.simd_runs++;
   ctx->stats.fused_ops += d->nnodes;
   *handled = true;
   return APL_OK;
@@ -1071,15 +1317,18 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       if (d->nodes[i].prim == APL_P_DIV) return APL_OK;
   }
 
-  /* Default (Dyalog-fast): associative forward V128 SIMD for +, *, min, max;
-   * `-/` always keeps exact Dyalog right-fold, and `--strict-fp` restores
-   * exact scalar right-to-left FP rounding for all reductions. */
+  /* Default (Dyalog-fast): length-agnostic forward AIR_SVEC reduction;
+   * `-/` keeps exact Dyalog right-fold, and `--strict-fp` restores scalar fold. */
   bool forward = (!ctx->strict_fp_fold || out_elem == APL_I64) && rprim != APL_P_SUB;
-  int rlop = prim_to_v128_dyad_op(rprim, out_elem);
-  bool use_v128 = forward && rlop >= 0 && d->count >= 4 && dag_can_v128(d, root_id);
+  int rlop = prim_to_vec_dyad_op(rprim, out_elem);
+  bool use_vec = forward && rlop >= 0 && d->count >= 4 && dag_can_vec(d, root_id);
+  bool fuse_fma = use_vec && !ctx->strict_fp_fold && rprim == APL_P_ADD &&
+                  out_elem == APL_F64 && rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
+                  root_id == (int)(d->nnodes - 1);
+  uint8_t extra = (uint8_t)(rprim_code(rprim) | (forward ? 8 : 0) |
+                            (use_vec ? 16 : 0) | (fuse_fma ? 64 : 0));
   uint8_t key[96];
-  uint32_t klen = build_dag_key(key, sizeof key, KERN_REDUCE,
-                                (uint8_t)(rprim | (forward ? 64 : 0) | (use_v128 ? 128 : 0)),
+  uint32_t klen = build_dag_key(key, sizeof key, KERN_REDUCE, extra,
                                 out_elem, ctx->fast_math, d, root_id, -1);
   if (!klen) return APL_OK;
   uint64_t kh = fnv64(key, klen);
@@ -1090,38 +1339,69 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   } else {
     AB_BEGIN(4);
     AirType aty = (out_elem == APL_F64) ? AIR_F64 : AIR_I64;
-    if (use_v128) {
-      ab->f.frame_size = 16; /* 16-byte private frame cell for 2-lane horizontal merge */
+    if (use_vec) {
       BLK(ent);
       unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES], spl_v[DAG_MAX_LEAVES];
       ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
-      ab_hoist_v128_scalars(ab, d, out_elem, ptr_v, spl_v);
-      unsigned i_v = VI64(), nvec_v = VI64(), vacc_v = VV128(), acc_v = VAR(aty);
-      unsigned vn0[DAG_MAX_NODES];
-      VS(nvec_v, BAND(VG(n_v), I(-2)));
-      (void)ab_emit_dag_v128(ab, d, out_elem, I(0), ptr_v, spl_v, vn0);
-      VS(vacc_v, vn0[root_id]);
-      VS(i_v, I(2));
+      ab_hoist_svec_scalars(ab, d, out_elem, ptr_v, spl_v);
+      unsigned vl = SVL(aty), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
+      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64(), n2_v = VI64(), n1_v = VI64();
+      unsigned i_v = VI64(), vacc0_v = VSVEC(), vacc1_v = VSVEC(), acc_v = VAR(aty);
+      VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
+      VS(n2_v, BAND(VG(n_v), SUB(I(0), vl2)));
+      VS(n1_v, BAND(VG(n_v), SUB(I(0), vl)));
+      /* Seed neutral identity (or element 0 for min/max) so any runtime VL works! */
+      unsigned init_s;
+      if (rprim == APL_P_ADD)      init_s = (out_elem == APL_F64) ? F(0.0) : I(0);
+      else if (rprim == APL_P_MUL) init_s = (out_elem == APL_F64) ? F(1.0) : I(1);
+      else {
+        unsigned n0[DAG_MAX_NODES];
+        (void)ab_emit_dag(ab, d, I(0), ptr_v, str_v, n0);
+        init_s = n0[root_id];
+      }
+      unsigned vinit = SSPLAT(aty, init_s);
+      VS(vacc0_v, vinit); VS(vacc1_v, vinit); VS(i_v, I(0));
       END_NEXT(ent);
 
-      BLK(vhead);  END_JNZ(vhead, ULT(VG(i_v), VG(nvec_v)));
+      BLK(vh2); END_JNZ(vh2, ULT(VG(i_v), VG(n2_v)));
+      BLK(vh1); END_JNZ(vh1, ULT(VG(i_v), VG(n1_v)));
 
       BLK(hmerge);
-      unsigned fa = FRAME(-16);
-      VST(fa, VG(vacc_v));
-      VS(acc_v, ab_emit_reduce_step(ab, rprim, out_elem,
-                                    LD_E(out_elem, fa), LD_E(out_elem, ADD(fa, I(8)))));
+      VS(acc_v, SRED(rlop, aty, SLANE(rlop, aty, VG(vacc0_v), VG(vacc1_v))));
       END_NEXT(hmerge);
 
-      BLK(thead);  END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
-      BLK(exit);   ST_E(out_elem, VG(dst_v), VG(acc_v)); END_RET(exit, I(0));
+      BLK(thead); END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
+      BLK(exit);  ST_E(out_elem, VG(dst_v), VG(acc_v)); END_RET(exit, I(0));
 
-      BLK(vbody);
-      unsigned iv = VG(i_v), vn[DAG_MAX_NODES];
-      (void)ab_emit_dag_v128(ab, d, out_elem, SHL(iv, I(3)), ptr_v, spl_v, vn);
-      VS(vacc_v, VLANE(rlop, 8, VG(vacc_v), vn[root_id]));
-      VS(i_v, ADD(iv, I(2)));
-      END_JMP(vbody, vhead);
+      /* Dual-accumulator 2*VL scalable vector loop hides FADD/FMA latency. */
+      BLK(vb2);
+      unsigned iv = VG(i_v), bo0 = SHL(iv, I(3)), bo1 = ADD(bo0, VG(v_vb));
+      unsigned b0[DAG_MAX_NODES], b1[DAG_MAX_NODES];
+      if (fuse_fma) {
+        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo0, ptr_v, spl_v, b0);
+        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo1, ptr_v, spl_v, b1);
+        VS(vacc0_v, SFMADD(AIR_F64, b0[rn->a], b0[rn->b], VG(vacc0_v)));
+        VS(vacc1_v, SFMADD(AIR_F64, b1[rn->a], b1[rn->b], VG(vacc1_v)));
+      } else {
+        (void)ab_emit_dag_svec(ab, d, out_elem, !ctx->strict_fp_fold, bo0, ptr_v, spl_v, b0);
+        (void)ab_emit_dag_svec(ab, d, out_elem, !ctx->strict_fp_fold, bo1, ptr_v, spl_v, b1);
+        VS(vacc0_v, SLANE(rlop, aty, VG(vacc0_v), b0[root_id]));
+        VS(vacc1_v, SLANE(rlop, aty, VG(vacc1_v), b1[root_id]));
+      }
+      VS(i_v, ADD(iv, VG(v_vl2)));
+      END_JMP(vb2, vh2);
+
+      BLK(vb1);
+      unsigned iv1 = VG(i_v), bo1s = SHL(iv1, I(3)), b1s[DAG_MAX_NODES];
+      if (fuse_fma) {
+        (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, bo1s, ptr_v, spl_v, b1s);
+        VS(vacc0_v, SFMADD(AIR_F64, b1s[rn->a], b1s[rn->b], VG(vacc0_v)));
+      } else {
+        (void)ab_emit_dag_svec(ab, d, out_elem, !ctx->strict_fp_fold, bo1s, ptr_v, spl_v, b1s);
+        VS(vacc0_v, SLANE(rlop, aty, VG(vacc0_v), b1s[root_id]));
+      }
+      VS(i_v, ADD(iv1, VG(v_vl)));
+      END_JMP(vb1, vh1);
 
       BLK(tbody);
       unsigned it = VG(i_v), sn[DAG_MAX_NODES];
@@ -1130,8 +1410,7 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
       VS(i_v, ADD(it, I(1)));
       END_JMP(tbody, thead);
 
-      PATCH(vhead, vbody);
-      PATCH(thead, tbody);
+      PATCH(vh2, vb2); PATCH(vh1, vb1); PATCH(thead, tbody);
     } else {
       BLK(ent);
       unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
@@ -1179,7 +1458,7 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   }
   apl_update_i64_range(out);
   ctx->stats.jit_runs++;
-  if (use_v128) ctx->stats.simd_runs++;
+  if (use_vec) ctx->stats.simd_runs++;
   ctx->stats.fused_ops += d->nnodes + 1;
   *handled = true;
   return APL_OK;
@@ -1200,9 +1479,45 @@ static AplStatus run_jit_scan(AplCtx *ctx, uint8_t sprim, const AplDag *d,
       !prove_reduce_i64_safe(sprim, rn, d->count))
     return APL_OK;
 
+  /* Narrow prefix-sum output to APL_I32 when exact bounds prove INT32 fit:
+   * halves output DRAM bandwidth (e.g. 200k I16 -> I32 is 1.2 MB instead of 3.2 MB). */
+  if (out_elem == APL_I64 && sprim == APL_P_ADD && rn->range_ok && d->count >= 64) {
+    int64_t slo = rn->lo, shi = rn->hi;
+    bool ok_lo = (rn->lo >= 0) || (!ckd_mul(&slo, rn->lo, (int64_t)d->count));
+    bool ok_hi = (rn->hi <= 0) || (!ckd_mul(&shi, rn->hi, (int64_t)d->count));
+    if (ok_lo && ok_hi && slo >= INT32_MIN && shi <= INT32_MAX)
+      out_elem = APL_I32;
+  }
+
+  /* Portable AVX2 AIR_SVEC SIMD prefix scan (`vpmovsxwd` + Hillis-Steele
+   * AIR_LANE_SCAN_ADD + AIR_LANE_SPLAT_LAST) for contiguous integer `+\`:
+   * processes 8xI32 or 4xI64 per iteration (~1.25 insns/elem vs 5.75 scalar!). */
+  int wmode = -1;
+  if (sprim == APL_P_ADD && d->nnodes == 1 && d->nodes[0].kind == D_LEAF &&
+      !d->leaves[0].is_scalar && d->leaves[0].arr.contiguous && d->count >= 16) {
+    uint8_t ie = d->leaves[0].elem;
+    if (out_elem == APL_I32) {
+      if (ie == APL_I32)      wmode = 0;
+      else if (ie == APL_I8)  wmode = 1;
+      else if (ie == APL_I16) wmode = 2;
+      else if (ie == APL_BOOL) wmode = 4;
+    } else if (out_elem == APL_I64) {
+      if (ie == APL_I64)      wmode = 0;
+      else if (ie == APL_I32) wmode = 3;
+    }
+  }
+  bool vec_scan = (wmode >= 0);
+
+  /* 4-wide zero-spill Brent-Kung scan fallback for F64 / non-AVX2 widths. */
+  bool tree4 = (!vec_scan && sprim == APL_P_ADD && d->nnodes == 1 &&
+                d->nodes[0].kind == D_LEAF && !d->leaves[0].is_scalar &&
+                d->leaves[0].arr.contiguous &&
+                ((d->leaves[0].elem == APL_F64) == (out_elem == APL_F64)) &&
+                d->count >= 8 && (out_elem != APL_F64 || !ctx->strict_fp_fold));
   uint8_t key[96];
-  uint32_t klen = build_dag_key(key, sizeof key, KERN_SCAN, sprim, out_elem,
-                                ctx->fast_math, d, root_id, -1);
+  uint32_t klen = build_dag_key(key, sizeof key, KERN_SCAN,
+                                (uint8_t)(sprim | (vec_scan ? 128 : tree4 ? 64 : 0)),
+                                out_elem, ctx->fast_math, d, root_id, -1);
   if (!klen) return APL_OK;
   uint64_t kh = fnv64(key, klen);
   AplKernelFn fn = NULL;
@@ -1215,27 +1530,122 @@ static AplStatus run_jit_scan(AplCtx *ctx, uint8_t sprim, const AplDag *d,
     unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
     ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
     unsigned i_v = VI64(), acc_v = VAR(out_elem == APL_F64 ? AIR_F64 : AIR_I64);
-    unsigned n0[DAG_MAX_NODES];
-    (void)ab_emit_dag(ab, d, I(0), ptr_v, str_v, n0);
-    unsigned v0 = (out_elem == APL_F64) ? TO_F64(n0[root_id], rn->elem) : n0[root_id];
-    ST_E(out_elem, VG(dst_v), v0);
-    VS(acc_v, v0);
-    VS(i_v, I(1));
-    END_NEXT(ent);
+    size_t osz = apl_elem_size(out_elem);
+    if (vec_scan) {
+      uint8_t in_elem = d->leaves[0].elem;
+      size_t isz = apl_elem_size(in_elem);
+      AirType et = (out_elem == APL_I32) ? AIR_I32 : AIR_I64;
+      unsigned vl = SVL(et);
+      unsigned v_vl = VI64(), nvec_v = VI64(), sp_v = VI64(), dp_v = VI64();
+      unsigned sstep_v = VI64(), dstep_v = VI64(), carry_v = VSVEC();
+      VS(v_vl, vl);
+      VS(nvec_v, BAND(VG(n_v), SUB(I(0), vl)));
+      VS(sp_v, VG(ptr_v[0]));
+      VS(dp_v, VG(dst_v));
+      VS(sstep_v, SCALE(vl, isz));
+      VS(dstep_v, SCALE(vl, osz));
+      VS(carry_v, SSPLAT(et, I(0)));
+      VS(i_v, I(0));
+      END_NEXT(ent);
 
-    BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
-    BLK(exit); END_RET(exit, I(0));
+      BLK(vh);   END_JNZ(vh, ULT(VG(i_v), VG(nvec_v)));
+      BLK(hm);   VS(acc_v, SEXT(et, VG(carry_v), I(0))); END_NEXT(hm);
+      BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
+      BLK(exit); END_RET(exit, I(0));
 
-    BLK(body);
-    unsigned ib = VG(i_v), nv[DAG_MAX_NODES];
-    (void)ab_emit_dag(ab, d, ib, ptr_v, str_v, nv);
-    unsigned ev = (out_elem == APL_F64) ? TO_F64(nv[root_id], rn->elem) : nv[root_id];
-    unsigned na = ab_emit_reduce_step(ab, sprim, out_elem, VG(acc_v), ev);
-    VS(acc_v, na);
-    ST_E(out_elem, IDX8(VG(dst_v), ib), na);
-    VS(i_v, ADD(ib, I(1)));
-    END_JMP(body, head);
-    PATCH(head, body);
+      BLK(vb);
+      unsigned sp = VG(sp_v), dp = VG(dp_v);
+      unsigned vx = wmode ? SLD_W(et, wmode, sp) : SLD(et, sp);
+      unsigned ps = SLANE(AIR_LANE_SCAN_ADD, et, vx, vx);
+      unsigned res = SLANE(AIR_LANE_ADD, et, ps, VG(carry_v));
+      SST(et, dp, res);
+      VS(carry_v, SLANE(AIR_LANE_SPLAT_LAST, et, res, res));
+      VS(sp_v, ADD(sp, VG(sstep_v)));
+      VS(dp_v, ADD(dp, VG(dstep_v)));
+      VS(i_v, ADD(VG(i_v), VG(v_vl)));
+      END_JMP(vb, vh);
+
+      BLK(body);
+      unsigned it = VG(i_v);
+      unsigned ev = LD_E(in_elem, ADD(VG(ptr_v[0]), SCALE(it, isz)));
+      unsigned na = ADD(VG(acc_v), ev);
+      VS(acc_v, na);
+      ST_E(out_elem, ADD(VG(dst_v), SCALE(it, osz)), na);
+      VS(i_v, ADD(it, I(1)));
+      END_JMP(body, head);
+      PATCH(vh, vb); PATCH(head, body);
+    } else if (tree4) {
+      uint8_t in_elem = d->leaves[0].elem;
+      size_t isz = apl_elem_size(in_elem);
+      unsigned n4_v = VI64(), sp_v = VI64(), dp_v = VI64();
+      VS(n4_v, BAND(VG(n_v), I(-4)));
+      VS(sp_v, VG(ptr_v[0]));
+      VS(dp_v, VG(dst_v));
+      VS(acc_v, out_elem == APL_F64 ? F(0.0) : I(0));
+      VS(i_v, I(0));
+      END_NEXT(ent);
+
+      BLK(h4);   END_JNZ(h4,   ULT(VG(i_v), VG(n4_v)));
+      BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
+      BLK(exit); END_RET(exit, I(0));
+
+      BLK(b4);
+      unsigned sp = VG(sp_v), dp = VG(dp_v), a0 = VG(acc_v);
+      unsigned x0 = LD_E(in_elem, sp);
+      unsigned x1 = LD_E(in_elem, ADD(sp, I((int64_t)(1 * isz))));
+      unsigned x2 = LD_E(in_elem, ADD(sp, I((int64_t)(2 * isz))));
+      unsigned x3 = LD_E(in_elem, ADD(sp, I((int64_t)(3 * isz))));
+      #define SADD(a, b) (out_elem == APL_F64 ? FADD((a), (b)) : ADD((a), (b)))
+      unsigned t01 = SADD(x0, x1);
+      unsigned t23 = SADD(x2, x3);
+      unsigned t03 = SADD(t01, t23);
+      unsigned d3  = SADD(a0, t03);
+      VS(acc_v, d3);
+      unsigned d0  = SADD(a0, x0);
+      unsigned d1  = SADD(a0, t01);
+      unsigned d2  = SADD(d1, x2);
+      ST_E(out_elem, dp, d0);
+      ST_E(out_elem, ADD(dp, I((int64_t)(1 * osz))), d1);
+      ST_E(out_elem, ADD(dp, I((int64_t)(2 * osz))), d2);
+      ST_E(out_elem, ADD(dp, I((int64_t)(3 * osz))), d3);
+      #undef SADD
+      VS(sp_v, ADD(sp, I((int64_t)(4 * isz))));
+      VS(dp_v, ADD(dp, I((int64_t)(4 * osz))));
+      VS(i_v, ADD(VG(i_v), I(4)));
+      END_JMP(b4, h4);
+
+      BLK(body);
+      unsigned it = VG(i_v);
+      unsigned ev = LD_E(in_elem, ADD(VG(ptr_v[0]), SCALE(it, isz)));
+      unsigned na = ab_emit_reduce_step(ab, sprim, out_elem == APL_F64 ? APL_F64 : APL_I64, VG(acc_v), ev);
+      VS(acc_v, na);
+      ST_E(out_elem, ADD(VG(dst_v), SCALE(it, osz)), na);
+      VS(i_v, ADD(it, I(1)));
+      END_JMP(body, head);
+      PATCH(h4, b4); PATCH(head, body);
+    } else {
+      unsigned n0[DAG_MAX_NODES];
+      (void)ab_emit_dag(ab, d, I(0), ptr_v, str_v, n0);
+      unsigned v0 = (out_elem == APL_F64) ? TO_F64(n0[root_id], rn->elem) : n0[root_id];
+      ST_E(out_elem, VG(dst_v), v0);
+      VS(acc_v, v0);
+      VS(i_v, I(1));
+      END_NEXT(ent);
+
+      BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
+      BLK(exit); END_RET(exit, I(0));
+
+      BLK(body);
+      unsigned ib = VG(i_v), nv[DAG_MAX_NODES];
+      (void)ab_emit_dag(ab, d, ib, ptr_v, str_v, nv);
+      unsigned ev = (out_elem == APL_F64) ? TO_F64(nv[root_id], rn->elem) : nv[root_id];
+      unsigned na = ab_emit_reduce_step(ab, sprim, out_elem == APL_F64 ? APL_F64 : APL_I64, VG(acc_v), ev);
+      VS(acc_v, na);
+      ST_E(out_elem, ADD(VG(dst_v), SCALE(ib, osz)), na);
+      VS(i_v, ADD(ib, I(1)));
+      END_JMP(body, head);
+      PATCH(head, body);
+    }
 
     fn = compile_and_cache_ex(ctx, ab, key, klen, kh, KERN_SCAN, d->count);
     AB_END();
@@ -1252,7 +1662,17 @@ static AplStatus run_jit_scan(AplCtx *ctx, uint8_t sprim, const AplDag *d,
     apl_release(out);
     return APL_OK;
   }
-  apl_update_i64_range(out);
+  /* O(1) range for monotonic `+\`: avoids a 2nd full-array DRAM scan. */
+  if (IS_INT(out_elem) && sprim == APL_P_ADD && rn->range_ok && out->owner &&
+      (rn->lo >= 0 || rn->hi <= 0)) {
+    J v0 = apl_read_i64_at(out, 0);
+    J vn = apl_read_i64_at(out, (J)((d->count - 1) * apl_elem_size(out_elem)));
+    out->owner->range_known = 1;
+    if (rn->lo >= 0) { out->owner->lo = v0; out->owner->hi = vn; }
+    else             { out->owner->lo = vn; out->owner->hi = v0; }
+  } else {
+    apl_update_i64_range(out);
+  }
   ctx->stats.jit_runs++;
   ctx->stats.fused_ops += d->nnodes + 1;
   *handled = true;
@@ -1268,8 +1688,28 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
   if (d->nodes[mask_id].elem != APL_BOOL) return APL_OK;
   uint8_t out_elem = d->nodes[val_id].elem;
 
+  /* Length-agnostic AIR_SVEC compare-mask compress: vectorizes `lhs OP rhs`
+   * on contiguous 64-bit leaves for ANY target VL via SCMPM (1 bit per lane),
+   * including exact Dyalog ⎕CT relative tolerance (`|a - b| <= ct * max(|a|, |b|)`). */
+  const DagNode *mn = &d->nodes[mask_id], *vn = &d->nodes[val_id];
+  bool use_vec = false;
+  uint8_t cmp_elem = 0;
+  if (d->count >= 4 &&
+      (out_elem == APL_F64 || out_elem == APL_I64) &&
+      mn->kind == D_DYAD && mn->prim >= APL_P_LT && mn->prim <= APL_P_NE &&
+      vn->kind == D_LEAF && !d->leaves[vn->leaf_idx].is_scalar &&
+      d->leaves[vn->leaf_idx].arr.contiguous &&
+      d->nodes[mn->a].kind == D_LEAF && d->nodes[mn->b].kind == D_LEAF) {
+    uint8_t la = d->nodes[mn->a].leaf_idx, lb = d->nodes[mn->b].leaf_idx;
+    cmp_elem = (d->leaves[la].elem == APL_F64 || d->leaves[lb].elem == APL_F64)
+               ? APL_F64 : APL_I64;
+    if ((d->leaves[la].is_scalar || (d->leaves[la].arr.contiguous && d->leaves[la].elem == cmp_elem)) &&
+        (d->leaves[lb].is_scalar || (d->leaves[lb].arr.contiguous && d->leaves[lb].elem == cmp_elem)))
+      use_vec = true;
+  }
+
   uint8_t key[96];
-  uint32_t klen = build_dag_key(key, sizeof key, KERN_COMPRESS, 0, out_elem,
+  uint32_t klen = build_dag_key(key, sizeof key, KERN_COMPRESS, use_vec ? 1 : 0, out_elem,
                                 ctx->fast_math, d, mask_id, val_id);
   if (!klen) return APL_OK;
   uint64_t kh = fnv64(key, klen);
@@ -1284,29 +1724,155 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
     ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
     unsigned i_v = VI64(), w_v = VI64();
     VS(i_v, I(0)); VS(w_v, I(0));
-    END_NEXT(ent);
 
-    BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
-    BLK(exit); END_RET(exit, VG(w_v));
+    if (use_vec) {
+      uint8_t la = d->nodes[mn->a].leaf_idx, lb = d->nodes[mn->b].leaf_idx;
+      uint8_t lv = vn->leaf_idx;
+      AirType cmp_et = apl_to_air_elem(cmp_elem), out_et = apl_to_air_elem(out_elem);
+      unsigned spl_v[DAG_MAX_LEAVES];
+      ab_hoist_svec_scalars(ab, d, cmp_elem, ptr_v, spl_v);
+      unsigned vl = SVL(cmp_et);
+      unsigned vl2 = SHL(vl, I(1));
+      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vlb = VI64();
+      unsigned nvec_v = VI64(), allm_v = VI64(), m_v = VI64(), k_v = VI64();
+      bool vec_ct = (cmp_elem == APL_F64 && d->ct > 0.0);
+      unsigned v_absm = 0, v_ct = 0, v_absa = 0, v_absb = 0;
+      VS(v_vl, vl);
+      VS(v_vl2, vl2);
+      VS(v_vlb, SHL(vl, I(3)));
+      VS(nvec_v, BAND(VG(n_v), SUB(I(0), vl2)));
+      VS(allm_v, SUB(SHL(I(1), vl2), I(1)));
+      if (vec_ct) {
+        v_absm = VSVEC(); v_ct = VSVEC();
+        unsigned am0 = SSPLAT(AIR_I64, U(UINT64_C(0x7FFFFFFFFFFFFFFF)));
+        VS(v_absm, am0);
+        VS(v_ct,   SSPLAT(AIR_F64, F(d->ct)));
+        /* Hoist |scalar| out of the vector loop when either operand is scalar. */
+        if (d->leaves[la].is_scalar) { v_absa = VSVEC(); VS(v_absa, SLANE(AIR_LANE_AND, AIR_F64, VG(spl_v[la]), am0)); }
+        if (d->leaves[lb].is_scalar) { v_absb = VSVEC(); VS(v_absb, SLANE(AIR_LANE_AND, AIR_F64, VG(spl_v[lb]), am0)); }
+      }
+      END_JNZ(ent, ULT(I(0), VG(nvec_v)));
 
-    /* Branchless push-filter: store into upper-bound dst[w] and bump w += pred. */
-    BLK(body);
-    unsigned ib = VG(i_v), wv = VG(w_v), nv[DAG_MAX_NODES];
-    (void)ab_emit_dag(ab, d, ib, ptr_v, str_v, nv);
-    ST_E(out_elem, ADD(VG(dst_v), SCALE(wv, apl_elem_size(out_elem))), nv[val_id]);
-    VS(w_v, ADD(wv, nv[mask_id]));
-    VS(i_v, ADD(ib, I(1)));
-    END_JMP(body, head);
-    PATCH(head, body);
+      /* 2x-unrolled bottom-tested vector filter (2*VL elements per iteration):
+       * halves taken-branch rate on all-false/all-true runs and keeps two
+       * independent SIMD load/compare chains in flight for OoO hiding. */
+      BLK(thead); END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
+      BLK(exit);  END_RET(exit, VG(w_v));
+
+      /* Vector compare 2*VL elements -> combined 2*VL-bit mask `m0 | (m1 << vl)`. */
+      BLK(vb);
+      unsigned iv = VG(i_v), bo0 = SHL(iv, I(3)), bo1 = ADD(bo0, VG(v_vlb));
+      unsigned m_pair[2];
+      for (int u = 0; u < 2; ++u) {
+        unsigned bou = (u == 0) ? bo0 : bo1;
+        unsigned va = d->leaves[la].is_scalar ? VG(spl_v[la]) : SLD(cmp_et, ADD(VG(ptr_v[la]), bou));
+        unsigned vbv = d->leaves[lb].is_scalar ? VG(spl_v[lb]) : SLD(cmp_et, ADD(VG(ptr_v[lb]), bou));
+        if (vec_ct) {
+          /* Exact Dyalog tolerant vector compare: tol = ct * max(|a|, |b|).
+           *   a > b  <=> a - b > tol     a < b  <=> b - a > tol
+           *   a >= b <=> b - a <= tol    a <= b <=> a - b <= tol
+           *   a = b  <=> |a - b| <= tol  a != b <=> |a - b| > tol */
+          unsigned am = VG(v_absm);
+          unsigned aa = v_absa ? VG(v_absa) : SLANE(AIR_LANE_AND, AIR_F64, va, am);
+          unsigned ab_v = v_absb ? VG(v_absb) : SLANE(AIR_LANE_AND, AIR_F64, vbv, am);
+          unsigned tol = SLANE(AIR_LANE_FMUL, AIR_F64, VG(v_ct),
+                               SLANE(AIR_LANE_FMAX, AIR_F64, aa, ab_v));
+          if (mn->prim == APL_P_GT)
+            m_pair[u] = SCMPM(AIR_CC_SGT, AIR_F64, SLANE(AIR_LANE_FSUB, AIR_F64, va, vbv), tol);
+          else if (mn->prim == APL_P_LT)
+            m_pair[u] = SCMPM(AIR_CC_SGT, AIR_F64, SLANE(AIR_LANE_FSUB, AIR_F64, vbv, va), tol);
+          else if (mn->prim == APL_P_GE)
+            m_pair[u] = SCMPM(AIR_CC_SLE, AIR_F64, SLANE(AIR_LANE_FSUB, AIR_F64, vbv, va), tol);
+          else if (mn->prim == APL_P_LE)
+            m_pair[u] = SCMPM(AIR_CC_SLE, AIR_F64, SLANE(AIR_LANE_FSUB, AIR_F64, va, vbv), tol);
+          else {
+            unsigned ad = SLANE(AIR_LANE_AND, AIR_F64, SLANE(AIR_LANE_FSUB, AIR_F64, va, vbv), am);
+            m_pair[u] = SCMPM(mn->prim == APL_P_EQ ? AIR_CC_SLE : AIR_CC_SGT, AIR_F64, ad, tol);
+          }
+        } else {
+          m_pair[u] = SCMPM(prim_to_air_cc(mn->prim), cmp_et, va, vbv);
+        }
+      }
+      unsigned m = BOR(m_pair[0], SHL(m_pair[1], VG(v_vl)));
+      VS(m_v, m);
+      END_JNZ(vb, INE(m, I(0)));
+
+      /* All-false fast path: skip 2*VL elements with direct back-edge to vb. */
+      BLK(vzero);
+      unsigned iz = ADD(VG(i_v), VG(v_vl2));
+      VS(i_v, iz);
+      END_JNZ(vzero, ULT(iz, VG(nvec_v)));
+      BLK(vzero_end); END_JMP(vzero_end, thead);
+
+      /* Non-zero mask: fall through straight into all-true 2x vector copy! */
+      BLK(vchk);  END_JNZ(vchk, INE(VG(m_v), VG(allm_v)));
+
+      /* All-true fast path: 2x vector load+store and direct back-edge to vb. */
+      BLK(vall);
+      unsigned ia = VG(i_v), wa = VG(w_v), ia_next = ADD(ia, VG(v_vl2));
+      unsigned s0 = ADD(VG(ptr_v[lv]), SHL(ia, I(3))), d0 = IDX8(VG(dst_v), wa);
+      unsigned vlb = VG(v_vlb);
+      unsigned ld0 = SLD(out_et, s0), ld1 = SLD(out_et, ADD(s0, vlb));
+      SST(out_et, d0, ld0);
+      SST(out_et, ADD(d0, vlb), ld1);
+      VS(w_v, ADD(wa, VG(v_vl2)));
+      VS(i_v, ia_next);
+      END_JNZ(vall, ULT(ia_next, VG(nvec_v)));
+      BLK(vall_end); END_JMP(vall_end, thead);
+
+      /* Mixed block (cold for clustered masks): branchlessly scatter 2*VL lanes. */
+      BLK(vmix_init); VS(k_v, I(0)); END_NEXT(vmix_init);
+      BLK(vmix_h);    END_JNZ(vmix_h, ULT(VG(k_v), VG(v_vl2)));
+      BLK(vmix_done);
+      unsigned im_next = ADD(VG(i_v), VG(v_vl2));
+      VS(i_v, im_next);
+      END_JNZ(vmix_done, ULT(im_next, VG(nvec_v)));
+      BLK(vmix_end); END_JMP(vmix_end, thead);
+
+      BLK(vmix_b);
+      unsigned kv = VG(k_v), mv = VG(m_v), wv = VG(w_v);
+      unsigned elem_v = LD_E(out_elem, IDX8(VG(ptr_v[lv]), ADD(VG(i_v), kv)));
+      ST_E(out_elem, IDX8(VG(dst_v), wv), elem_v);
+      VS(w_v, ADD(wv, BAND(mv, I(1))));
+      VS(m_v, SHR(mv, I(1)));
+      VS(k_v, ADD(kv, I(1)));
+      END_JMP(vmix_b, vmix_h);
+
+      BLK(tbody);
+      unsigned it = VG(i_v), wt = VG(w_v), sn[DAG_MAX_NODES];
+      (void)ab_emit_dag(ab, d, it, ptr_v, str_v, sn);
+      ST_E(out_elem, IDX8(VG(dst_v), wt), sn[val_id]);
+      VS(w_v, ADD(wt, sn[mask_id]));
+      VS(i_v, ADD(it, I(1)));
+      END_JMP(tbody, thead);
+
+      PATCH(ent, vb); PATCH(vb, vchk); PATCH(vchk, vmix_init);
+      PATCH(vzero, vb); PATCH(vall, vb); PATCH(vmix_done, vb);
+      PATCH(vmix_h, vmix_b); PATCH(thead, tbody);
+    } else {
+      END_NEXT(ent);
+      BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
+      BLK(exit); END_RET(exit, VG(w_v));
+
+      /* Branchless push-filter: store into upper-bound dst[w] and bump w += pred. */
+      BLK(body);
+      unsigned ib = VG(i_v), wv = VG(w_v), nv[DAG_MAX_NODES];
+      (void)ab_emit_dag(ab, d, ib, ptr_v, str_v, nv);
+      ST_E(out_elem, ADD(VG(dst_v), SCALE(wv, apl_elem_size(out_elem))), nv[val_id]);
+      VS(w_v, ADD(wv, nv[mask_id]));
+      VS(i_v, ADD(ib, I(1)));
+      END_JMP(body, head);
+      PATCH(head, body);
+    }
 
     fn = compile_and_cache_ex(ctx, ab, key, klen, kh, KERN_COMPRESS, d->count);
     AB_END();
     if (!fn) return APL_OK;
   }
 
-  /* Allocate upper-bound buffer (n+1 slots so the final branchless masked store
-   * when w == n-1 and pred == 0 never writes out of bounds), then slice to exact w. */
-  uint64_t cap_ext[1] = {d->count + 1};
+  /* Allocate upper-bound buffer (n+8 slots so AVX-512 64B stores / trailing
+   * branchless stores never write out of bounds), then slice to exact w. */
+  uint64_t cap_ext[1] = {d->count + 8};
   AplArray tmp;
   AplStatus st = apl_alloc(ctx, out_elem, 1, cap_ext, &tmp);
   if (st != APL_OK) { *handled = true; return st; }
@@ -1323,23 +1889,33 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
     if (st != APL_OK) { *handled = true; return st; }
   } else {
     *out = tmp;
-    if (!ctx->fast_math && !verify_f64_array_finite(out)) {
+    /* Filtering an existing finite leaf cannot synthesize Inf/NaN. */
+    if (!ctx->fast_math && vn->kind != D_LEAF && !verify_f64_array_finite(out)) {
       apl_release(out);
       return APL_OK;
     }
-    apl_update_i64_range(out);
+    if (out_elem == APL_I64 && vn->range_ok && out->owner) {
+      out->owner->range_known = 1;
+      out->owner->lo = vn->lo;
+      out->owner->hi = vn->hi;
+    } else {
+      apl_update_i64_range(out);
+    }
   }
   ctx->stats.jit_runs++;
+  if (use_vec) ctx->stats.simd_runs++;
   ctx->stats.fused_ops += d->nnodes + 1;
   *handled = true;
   return APL_OK;
 }
 
-/* ---- Kernel 5: Fused Dense 2D Inner Product `A +.× B` (Zero-Copy Strides) ---- */
+/* ---- Kernel 5: Fused Dense 2D Inner Product `A +.× B` (Scalable AIR_SVEC) ---- */
 
 static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *b,
                                 AplArray *out, bool *handled) {
-  if (a->rank != 2 || b->rank != 2 || a->elem > APL_F64 || b->elem > APL_F64) return APL_OK;
+  if (a->rank != 2 || b->rank != 2 ||
+      a->elem == APL_BIT || b->elem == APL_BIT ||
+      a->elem > APL_F64 || b->elem > APL_F64) return APL_OK;
   uint64_t M = a->extent[0], K = a->extent[1], N = b->extent[1];
   if (b->extent[0] != K || M == 0 || N == 0 || K == 0) return APL_OK;
   if (!ctx->force_jit && M * N * K < ctx->jit_min_elems) return APL_OK;
@@ -1358,7 +1934,16 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
 
   uint8_t out_elem = is_f64 ? APL_F64 : APL_I64;
   bool forward = !ctx->strict_fp_fold || !is_f64;
-  uint8_t key[16] = {KERN_MATMUL, out_elem, a->elem, b->elem, (uint8_t)forward};
+  /* Select optimal length-agnostic AIR_SVEC FMA loop order:
+   *  mode 1 (i-k-j): B has contiguous rows (stride[1]==8) -> broadcast A[i,k], SFMADD B[k, j..]
+   *  mode 2 (i-j-k): A & B have contiguous k (e.g. `X +.× ⍉X`) -> dual-accum SFMADD dot! */
+  uint8_t mode = 0;
+  if (forward && is_f64 && a->elem == APL_F64 && b->elem == APL_F64) {
+    if (b->stride[1] == 8 && N >= 4) mode = 1;
+    else if (a->stride[1] == 8 && b->stride[0] == 8 && K >= 4) mode = 2;
+  }
+
+  uint8_t key[16] = {KERN_MATMUL, out_elem, a->elem, b->elem, (uint8_t)(forward | (mode << 1))};
   uint64_t kh = fnv64(key, 5);
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, 5, kh);
@@ -1372,49 +1957,198 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
     unsigned v_as0 = VI64(), v_as1 = VI64(), v_bs0 = VI64(), v_bs1 = VI64();
     unsigned v_m = VI64(), v_n = VI64(), v_k = VI64();
     unsigned v_i = VI64(), v_j = VI64(), v_kk = VI64();
-    unsigned v_acc = VAR(is_f64 ? AIR_F64 : AIR_I64);
     VS(v_dst, a_dst); VS(v_a, LD_TAB(a_ptrs, 0)); VS(v_b, LD_TAB(a_ptrs, 1));
     VS(v_as0, LD_TAB(a_str, 0)); VS(v_as1, LD_TAB(a_str, 1));
     VS(v_bs0, LD_TAB(a_str, 2)); VS(v_bs1, LD_TAB(a_str, 3));
     VS(v_m, a_m); VS(v_n, a_n); VS(v_k, a_k); VS(v_i, I(0));
-    END_NEXT(ent);
 
-    BLK(ihead); END_JNZ(ihead, ULT(VG(v_i), VG(v_m)));
-    BLK(done);  END_RET(done, I(0));
-    BLK(ibody); VS(v_j, I(0)); END_NEXT(ibody);
-    BLK(jhead); END_JNZ(jhead, ULT(VG(v_j), VG(v_n)));
-    BLK(inext); VS(v_i, ADD(VG(v_i), I(1))); END_JMP(inext, ihead);
+    if (mode == 1) {
+      /* Mode 1 (i-k-j): contiguous L1-resident C[i,:] and B[k,:], 2*VL F64s/iter. */
+      unsigned vl = SVL(AIR_F64), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
+      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64();
+      unsigned v_n2 = VI64(), v_n1 = VI64(), v_crow = VI64(), v_arow = VI64(), v_brow = VI64();
+      unsigned v_sa = VF64(), v_va = VSVEC();
+      VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
+      VS(v_n2, BAND(a_n, SUB(I(0), vl2))); VS(v_n1, BAND(a_n, SUB(I(0), vl)));
+      END_NEXT(ent);
 
-    /* Seed inner product from boundary k (0 forward, K-1 strict right-fold). */
-    BLK(jbody);
-    unsigned k0 = forward ? I(0) : SUB(VG(v_k), I(1));
-    unsigned av0 = LD_E(a->elem, ADD(VG(v_a), ADD(MUL(VG(v_i), VG(v_as0)), MUL(k0, VG(v_as1)))));
-    unsigned bv0 = LD_E(b->elem, ADD(VG(v_b), ADD(MUL(k0, VG(v_bs0)), MUL(VG(v_j), VG(v_bs1)))));
-    VS(v_acc, is_f64 ? FMUL(TO_F64(av0, a->elem), TO_F64(bv0, b->elem)) : MUL(av0, bv0));
-    VS(v_kk, forward ? I(1) : k0);
-    END_NEXT(jbody);
+      BLK(ihead); END_JNZ(ihead, ULT(VG(v_i), VG(v_m)));
+      BLK(done);  END_RET(done, I(0));
 
-    BLK(khead);
-    unsigned kkv = VG(v_kk);
-    END_JNZ(khead, forward ? ULT(kkv, VG(v_k)) : SGT(kkv, I(0)));
+      BLK(ibody);
+      unsigned ii = VG(v_i);
+      unsigned arow = ADD(VG(v_a), MUL(ii, VG(v_as0)));
+      unsigned crow = IDX8(VG(v_dst), MUL(ii, VG(v_n)));
+      unsigned a0 = LDF(arow);
+      VS(v_arow, arow); VS(v_crow, crow); VS(v_brow, VG(v_b));
+      VS(v_sa, a0); VS(v_va, SSPLAT(AIR_F64, a0)); VS(v_j, I(0));
+      END_NEXT(ibody);
 
-    BLK(jstore);
-    unsigned olin = ADD(MUL(VG(v_i), VG(v_n)), VG(v_j));
-    ST_E(out_elem, IDX8(VG(v_dst), olin), VG(v_acc));
-    VS(v_j, ADD(VG(v_j), I(1)));
-    END_JMP(jstore, jhead);
+      BLK(j0h2); END_JNZ(j0h2, ULT(VG(v_j), VG(v_n2)));
+      BLK(j0h1); END_JNZ(j0h1, ULT(VG(v_j), VG(v_n1)));
+      BLK(j0ht); END_JNZ(j0ht, ULT(VG(v_j), VG(v_n)));
+      BLK(kinit); VS(v_kk, I(1)); END_NEXT(kinit);
 
-    BLK(kbody);
-    unsigned kc = VG(v_kk), ku = forward ? kc : SUB(kc, I(1));
-    unsigned av = LD_E(a->elem, ADD(VG(v_a), ADD(MUL(VG(v_i), VG(v_as0)), MUL(ku, VG(v_as1)))));
-    unsigned bv = LD_E(b->elem, ADD(VG(v_b), ADD(MUL(ku, VG(v_bs0)), MUL(VG(v_j), VG(v_bs1)))));
-    unsigned pv = is_f64 ? FMUL(TO_F64(av, a->elem), TO_F64(bv, b->elem)) : MUL(av, bv);
-    unsigned ao = VG(v_acc);
-    VS(v_acc, is_f64 ? (forward ? FADD(ao, pv) : FADD(pv, ao)) : ADD(pv, ao));
-    VS(v_kk, forward ? ADD(kc, I(1)) : ku);
-    END_JMP(kbody, khead);
+      BLK(khead); END_JNZ(khead, ULT(VG(v_kk), VG(v_k)));
+      BLK(inext); VS(v_i, ADD(VG(v_i), I(1))); END_JMP(inext, ihead);
 
-    PATCH(ihead, ibody); PATCH(jhead, jbody); PATCH(khead, kbody);
+      BLK(kbody);
+      unsigned kk = VG(v_kk);
+      unsigned ak = LDF(ADD(VG(v_arow), MUL(kk, VG(v_as1))));
+      VS(v_sa, ak); VS(v_va, SSPLAT(AIR_F64, ak));
+      VS(v_brow, ADD(VG(v_b), MUL(kk, VG(v_bs0))));
+      VS(v_j, I(0));
+      END_NEXT(kbody);
+
+      BLK(jh2); END_JNZ(jh2, ULT(VG(v_j), VG(v_n2)));
+      BLK(jh1); END_JNZ(jh1, ULT(VG(v_j), VG(v_n1)));
+      BLK(jht); END_JNZ(jht, ULT(VG(v_j), VG(v_n)));
+      BLK(knext); VS(v_kk, ADD(VG(v_kk), I(1))); END_JMP(knext, khead);
+
+      BLK(j0b2);
+      unsigned j0 = VG(v_j), bo0 = SHL(j0, I(3)), bo1 = ADD(bo0, VG(v_vb));
+      unsigned va0 = VG(v_va), cr0 = VG(v_crow), br0 = VG(v_brow);
+      SST(AIR_F64, ADD(cr0, bo0), SLANE(AIR_LANE_FMUL, AIR_F64, va0, SLD(AIR_F64, ADD(br0, bo0))));
+      SST(AIR_F64, ADD(cr0, bo1), SLANE(AIR_LANE_FMUL, AIR_F64, va0, SLD(AIR_F64, ADD(br0, bo1))));
+      VS(v_j, ADD(j0, VG(v_vl2)));
+      END_JMP(j0b2, j0h2);
+
+      BLK(j0b1);
+      unsigned j1 = VG(v_j), bo1s = SHL(j1, I(3));
+      SST(AIR_F64, ADD(VG(v_crow), bo1s), SLANE(AIR_LANE_FMUL, AIR_F64, VG(v_va), SLD(AIR_F64, ADD(VG(v_brow), bo1s))));
+      VS(v_j, ADD(j1, VG(v_vl)));
+      END_JMP(j0b1, j0h1);
+
+      BLK(j0bt);
+      unsigned jt0 = VG(v_j), bot0 = SHL(jt0, I(3));
+      STF(ADD(VG(v_crow), bot0), FMUL(VG(v_sa), LDF(ADD(VG(v_brow), bot0))));
+      VS(v_j, ADD(jt0, I(1)));
+      END_JMP(j0bt, j0ht);
+
+      BLK(jb2);
+      unsigned jj = VG(v_j), b0 = SHL(jj, I(3)), b1 = ADD(b0, VG(v_vb));
+      unsigned va = VG(v_va), cr = VG(v_crow), br = VG(v_brow);
+      unsigned c0p = ADD(cr, b0), c1p = ADD(cr, b1);
+      SST(AIR_F64, c0p, SFMADD(AIR_F64, va, SLD(AIR_F64, ADD(br, b0)), SLD(AIR_F64, c0p)));
+      SST(AIR_F64, c1p, SFMADD(AIR_F64, va, SLD(AIR_F64, ADD(br, b1)), SLD(AIR_F64, c1p)));
+      VS(v_j, ADD(jj, VG(v_vl2)));
+      END_JMP(jb2, jh2);
+
+      BLK(jb1);
+      unsigned jj1 = VG(v_j), b1s = SHL(jj1, I(3)), cp1 = ADD(VG(v_crow), b1s);
+      SST(AIR_F64, cp1, SFMADD(AIR_F64, VG(v_va), SLD(AIR_F64, ADD(VG(v_brow), b1s)), SLD(AIR_F64, cp1)));
+      VS(v_j, ADD(jj1, VG(v_vl)));
+      END_JMP(jb1, jh1);
+
+      BLK(jbt);
+      unsigned jjt = VG(v_j), bt = SHL(jjt, I(3)), cpt = ADD(VG(v_crow), bt);
+      STF(cpt, FADD(LDF(cpt), FMUL(VG(v_sa), LDF(ADD(VG(v_brow), bt)))));
+      VS(v_j, ADD(jjt, I(1)));
+      END_JMP(jbt, jht);
+
+      PATCH(ihead, ibody); PATCH(j0h2, j0b2); PATCH(j0h1, j0b1); PATCH(j0ht, j0bt);
+      PATCH(khead, kbody); PATCH(jh2, jb2); PATCH(jh1, jb1); PATCH(jht, jbt);
+    } else if (mode == 2) {
+      /* Mode 2 (i-j-k): A[i,:] and B[:,j] are contiguous along k (e.g. `X +.× ⍉X`). */
+      unsigned vl = SVL(AIR_F64), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
+      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64();
+      unsigned v_k2 = VI64(), v_k1 = VI64(), v_arow = VI64(), v_bcol = VI64();
+      unsigned v_va0 = VSVEC(), v_va1 = VSVEC(), v_acc = VF64();
+      VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
+      VS(v_k2, BAND(a_k, SUB(I(0), vl2))); VS(v_k1, BAND(a_k, SUB(I(0), vl)));
+      END_NEXT(ent);
+
+      BLK(ihead); END_JNZ(ihead, ULT(VG(v_i), VG(v_m)));
+      BLK(done);  END_RET(done, I(0));
+      BLK(ibody);
+      VS(v_arow, ADD(VG(v_a), MUL(VG(v_i), VG(v_as0))));
+      VS(v_j, I(0));
+      END_NEXT(ibody);
+      BLK(jhead); END_JNZ(jhead, ULT(VG(v_j), VG(v_n)));
+      BLK(inext); VS(v_i, ADD(VG(v_i), I(1))); END_JMP(inext, ihead);
+
+      BLK(jbody);
+      unsigned bcol = ADD(VG(v_b), MUL(VG(v_j), VG(v_bs1)));
+      unsigned z = SSPLAT(AIR_F64, F(0.0));
+      VS(v_bcol, bcol); VS(v_va0, z); VS(v_va1, z); VS(v_kk, I(0));
+      END_NEXT(jbody);
+
+      BLK(kh2); END_JNZ(kh2, ULT(VG(v_kk), VG(v_k2)));
+      BLK(kh1); END_JNZ(kh1, ULT(VG(v_kk), VG(v_k1)));
+      BLK(hmerge);
+      VS(v_acc, SRED(AIR_LANE_FADD, AIR_F64, SLANE(AIR_LANE_FADD, AIR_F64, VG(v_va0), VG(v_va1))));
+      END_NEXT(hmerge);
+      BLK(kht); END_JNZ(kht, ULT(VG(v_kk), VG(v_k)));
+
+      BLK(jstore);
+      unsigned olin = ADD(MUL(VG(v_i), VG(v_n)), VG(v_j));
+      STF(IDX8(VG(v_dst), olin), VG(v_acc));
+      VS(v_j, ADD(VG(v_j), I(1)));
+      END_JMP(jstore, jhead);
+
+      BLK(kb2);
+      unsigned kk = VG(v_kk), b0 = SHL(kk, I(3)), b1 = ADD(b0, VG(v_vb));
+      unsigned ar = VG(v_arow), bc = VG(v_bcol);
+      VS(v_va0, SFMADD(AIR_F64, SLD(AIR_F64, ADD(ar, b0)), SLD(AIR_F64, ADD(bc, b0)), VG(v_va0)));
+      VS(v_va1, SFMADD(AIR_F64, SLD(AIR_F64, ADD(ar, b1)), SLD(AIR_F64, ADD(bc, b1)), VG(v_va1)));
+      VS(v_kk, ADD(kk, VG(v_vl2)));
+      END_JMP(kb2, kh2);
+
+      BLK(kb1);
+      unsigned k1 = VG(v_kk), b1s = SHL(k1, I(3));
+      VS(v_va0, SFMADD(AIR_F64, SLD(AIR_F64, ADD(VG(v_arow), b1s)), SLD(AIR_F64, ADD(VG(v_bcol), b1s)), VG(v_va0)));
+      VS(v_kk, ADD(k1, VG(v_vl)));
+      END_JMP(kb1, kh1);
+
+      BLK(kbt);
+      unsigned kt = VG(v_kk), bt = SHL(kt, I(3));
+      VS(v_acc, FADD(VG(v_acc), FMUL(LDF(ADD(VG(v_arow), bt)), LDF(ADD(VG(v_bcol), bt)))));
+      VS(v_kk, ADD(kt, I(1)));
+      END_JMP(kbt, kht);
+
+      PATCH(ihead, ibody); PATCH(jhead, jbody);
+      PATCH(kh2, kb2); PATCH(kh1, kb1); PATCH(kht, kbt);
+    } else {
+      unsigned v_acc = VAR(is_f64 ? AIR_F64 : AIR_I64);
+      END_NEXT(ent);
+
+      BLK(ihead); END_JNZ(ihead, ULT(VG(v_i), VG(v_m)));
+      BLK(done);  END_RET(done, I(0));
+      BLK(ibody); VS(v_j, I(0)); END_NEXT(ibody);
+      BLK(jhead); END_JNZ(jhead, ULT(VG(v_j), VG(v_n)));
+      BLK(inext); VS(v_i, ADD(VG(v_i), I(1))); END_JMP(inext, ihead);
+
+      /* Seed inner product from boundary k (0 forward, K-1 strict right-fold). */
+      BLK(jbody);
+      unsigned k0 = forward ? I(0) : SUB(VG(v_k), I(1));
+      unsigned av0 = LD_E(a->elem, ADD(VG(v_a), ADD(MUL(VG(v_i), VG(v_as0)), MUL(k0, VG(v_as1)))));
+      unsigned bv0 = LD_E(b->elem, ADD(VG(v_b), ADD(MUL(k0, VG(v_bs0)), MUL(VG(v_j), VG(v_bs1)))));
+      VS(v_acc, is_f64 ? FMUL(TO_F64(av0, a->elem), TO_F64(bv0, b->elem)) : MUL(av0, bv0));
+      VS(v_kk, forward ? I(1) : k0);
+      END_NEXT(jbody);
+
+      BLK(khead);
+      unsigned kkv = VG(v_kk);
+      END_JNZ(khead, forward ? ULT(kkv, VG(v_k)) : SGT(kkv, I(0)));
+
+      BLK(jstore);
+      unsigned olin = ADD(MUL(VG(v_i), VG(v_n)), VG(v_j));
+      ST_E(out_elem, IDX8(VG(v_dst), olin), VG(v_acc));
+      VS(v_j, ADD(VG(v_j), I(1)));
+      END_JMP(jstore, jhead);
+
+      BLK(kbody);
+      unsigned kc = VG(v_kk), ku = forward ? kc : SUB(kc, I(1));
+      unsigned av = LD_E(a->elem, ADD(VG(v_a), ADD(MUL(VG(v_i), VG(v_as0)), MUL(ku, VG(v_as1)))));
+      unsigned bv = LD_E(b->elem, ADD(VG(v_b), ADD(MUL(ku, VG(v_bs0)), MUL(VG(v_j), VG(v_bs1)))));
+      unsigned pv = is_f64 ? FMUL(TO_F64(av, a->elem), TO_F64(bv, b->elem)) : MUL(av, bv);
+      unsigned ao = VG(v_acc);
+      VS(v_acc, is_f64 ? (forward ? FADD(ao, pv) : FADD(pv, ao)) : ADD(pv, ao));
+      VS(v_kk, forward ? ADD(kc, I(1)) : ku);
+      END_JMP(kbody, khead);
+
+      PATCH(ihead, ibody); PATCH(jhead, jbody); PATCH(khead, kbody);
+    }
     fn = compile_and_cache_ex(ctx, ab, key, 5, kh, KERN_MATMUL, M * N * K);
     AB_END();
     if (!fn) return APL_OK;
@@ -1432,6 +2166,7 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
   }
   apl_update_i64_range(out);
   ctx->stats.jit_runs++;
+  if (mode) ctx->stats.simd_runs++;
   ctx->stats.fused_ops += 2;
   *handled = true;
   return APL_OK;
@@ -1441,9 +2176,9 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
 
 static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *m,
                                     AplArray *out, bool *handled) {
-  if (m->rank != 2 || m->elem > APL_F64 || m->extent[0] == 0 || m->extent[1] < 2) return APL_OK;
-  uint64_t R = m->extent[0], C = m->extent[1];
-  if (!ctx->force_jit && R * C < ctx->jit_min_elems) return APL_OK;
+  if (m->rank != 2 || m->elem == APL_BIT || m->elem > APL_F64 || m->extent[0] == 0 || m->extent[1] < 2) return APL_OK;
+  uint64_t nr = m->extent[0], nc = m->extent[1];
+  if (!ctx->force_jit && nr * nc < ctx->jit_min_elems) return APL_OK;
   if (rprim != APL_P_ADD && rprim != APL_P_SUB && rprim != APL_P_MUL &&
       rprim != APL_P_MIN && rprim != APL_P_MAX)
     return APL_OK;
@@ -1456,37 +2191,39 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
       int64_t a0 = m->owner->lo == INT64_MIN ? INT64_MAX : (m->owner->lo < 0 ? -m->owner->lo : m->owner->lo);
       int64_t a1 = m->owner->hi < 0 ? -m->owner->hi : m->owner->hi;
       int64_t mv = a0 > a1 ? a0 : a1;
-      if (mv > 0 && C > (uint64_t)(INT64_MAX / mv)) return APL_OK;
+      if (mv > 0 && nc > (uint64_t)(INT64_MAX / mv)) return APL_OK;
     }
   }
 
   bool forward = (!ctx->strict_fp_fold || out_elem == APL_I64) && rprim != APL_P_SUB;
-  int rlop = prim_to_v128_dyad_op(rprim, out_elem);
-  bool use_v128 = forward && rlop >= 0 && m->contiguous && m->elem == out_elem &&
-                  C >= 4 && host_air_target() == AIR_TARGET_X64_SYSV;
+  int rlop = prim_to_vec_dyad_op(rprim, out_elem);
+  bool use_vec = forward && rlop >= 0 && m->contiguous && m->elem == out_elem && nc >= 4;
 
   uint8_t key[16] = {KERN_RANK_RED2D, rprim, out_elem, m->elem,
-                     (uint8_t)((forward ? 1 : 0) | (use_v128 ? 2 : 0))};
+                     (uint8_t)((forward ? 1 : 0) | (use_vec ? 2 : 0))};
   uint64_t kh = fnv64(key, 5);
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, 5, kh);
   if (ce) {
-    fn = cache_hit_fn(ctx, ce, R * C);
+    fn = cache_hit_fn(ctx, ce, nr * nc);
   } else {
     AB_BEGIN(6);
-    if (use_v128) ab->f.frame_size = 16;
     BLK(ent);
     unsigned a_dst = ARG(0), a_ptrs = ARG(1), a_str = ARG(2), a_c = ARG(3), a_r = ARG(4);
     unsigned v_dst = VI64(), v_base = VI64(), v_s0 = VI64(), v_s1 = VI64();
     unsigned v_r = VI64(), v_c = VI64(), v_i = VI64(), v_j = VI64(), v_row = VI64();
-    unsigned v_acc = VAR(out_elem == APL_F64 ? AIR_F64 : AIR_I64);
+    AirType aty = apl_to_air_elem(out_elem);
+    unsigned v_acc = VAR(aty);
     VS(v_dst, a_dst); VS(v_base, LD_TAB(a_ptrs, 0));
     VS(v_s0, LD_TAB(a_str, 0)); VS(v_s1, LD_TAB(a_str, 1));
     VS(v_c, a_c); VS(v_r, a_r); VS(v_i, I(0));
 
-    if (use_v128) {
-      unsigned v_cvec = VI64(), v_vacc = VV128();
-      VS(v_cvec, BAND(a_c, I(-2)));
+    if (use_vec) {
+      unsigned vl = SVL(aty), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
+      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64();
+      unsigned v_c2 = VI64(), v_c1 = VI64(), v_va0 = VSVEC(), v_va1 = VSVEC();
+      VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
+      VS(v_c2, BAND(a_c, SUB(I(0), vl2))); VS(v_c1, BAND(a_c, SUB(I(0), vl)));
       END_NEXT(ent);
 
       BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
@@ -1494,19 +2231,22 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
 
       BLK(rbody);
       unsigned rptr = ADD(VG(v_base), MUL(VG(v_i), VG(v_s0)));
-      VS(v_row, rptr); VS(v_vacc, VLD(rptr)); VS(v_j, I(2));
+      VS(v_row, rptr);
+      unsigned init_s = (rprim == APL_P_ADD) ? (out_elem == APL_F64 ? F(0.0) : I(0))
+                      : (rprim == APL_P_MUL) ? (out_elem == APL_F64 ? F(1.0) : I(1))
+                                             : LD_E(out_elem, rptr);
+      unsigned vinit = SSPLAT(aty, init_s);
+      VS(v_va0, vinit); VS(v_va1, vinit); VS(v_j, I(0));
       END_NEXT(rbody);
 
-      BLK(vhead);  END_JNZ(vhead, ULT(VG(v_j), VG(v_cvec)));
+      BLK(vh2); END_JNZ(vh2, ULT(VG(v_j), VG(v_c2)));
+      BLK(vh1); END_JNZ(vh1, ULT(VG(v_j), VG(v_c1)));
 
       BLK(hmerge);
-      unsigned fa = FRAME(-16);
-      VST(fa, VG(v_vacc));
-      VS(v_acc, ab_emit_reduce_step(ab, rprim, out_elem,
-                                    LD_E(out_elem, fa), LD_E(out_elem, ADD(fa, I(8)))));
+      VS(v_acc, SRED(rlop, aty, SLANE(rlop, aty, VG(v_va0), VG(v_va1))));
       END_NEXT(hmerge);
 
-      BLK(thead);  END_JNZ(thead, ULT(VG(v_j), VG(v_c)));
+      BLK(thead); END_JNZ(thead, ULT(VG(v_j), VG(v_c)));
 
       BLK(rstore);
       unsigned ii = VG(v_i);
@@ -1514,11 +2254,18 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
       VS(v_i, ADD(ii, I(1)));
       END_JMP(rstore, rhead);
 
-      BLK(vbody);
-      unsigned jj = VG(v_j);
-      VS(v_vacc, VLANE(rlop, 8, VG(v_vacc), VLD(IDX8(VG(v_row), jj))));
-      VS(v_j, ADD(jj, I(2)));
-      END_JMP(vbody, vhead);
+      BLK(vb2);
+      unsigned jj = VG(v_j), b0 = SHL(jj, I(3)), rp = VG(v_row);
+      VS(v_va0, SLANE(rlop, aty, VG(v_va0), SLD(aty, ADD(rp, b0))));
+      VS(v_va1, SLANE(rlop, aty, VG(v_va1), SLD(aty, ADD(rp, ADD(b0, VG(v_vb))))));
+      VS(v_j, ADD(jj, VG(v_vl2)));
+      END_JMP(vb2, vh2);
+
+      BLK(vb1);
+      unsigned j1 = VG(v_j);
+      VS(v_va0, SLANE(rlop, aty, VG(v_va0), SLD(aty, IDX8(VG(v_row), j1))));
+      VS(v_j, ADD(j1, VG(v_vl)));
+      END_JMP(vb1, vh1);
 
       BLK(tbody);
       unsigned jt = VG(v_j);
@@ -1527,7 +2274,7 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
       VS(v_j, ADD(jt, I(1)));
       END_JMP(tbody, thead);
 
-      PATCH(rhead, rbody); PATCH(vhead, vbody); PATCH(thead, tbody);
+      PATCH(rhead, rbody); PATCH(vh2, vb2); PATCH(vh1, vb1); PATCH(thead, tbody);
     } else {
       END_NEXT(ent);
       BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
@@ -1564,17 +2311,17 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
       PATCH(rhead, rbody); PATCH(chead, cbody);
     }
 
-    fn = compile_and_cache_ex(ctx, ab, key, 5, kh, KERN_RANK_RED2D, R * C);
+    fn = compile_and_cache_ex(ctx, ab, key, 5, kh, KERN_RANK_RED2D, nr * nc);
     AB_END();
     if (!fn) return APL_OK;
   }
 
-  uint64_t oext[1] = {R};
+  uint64_t oext[1] = {nr};
   AplStatus st = apl_alloc(ctx, out_elem, 1, oext, out);
   if (st != APL_OK) { *handled = true; return st; }
   const void *ptrs[1] = {m->owner->data + m->origin};
   int64_t strides[2] = {m->stride[0], m->stride[1]};
-  (void)fn(out->owner->data, ptrs, strides, C, R, 0);
+  (void)fn(out->owner->data, ptrs, strides, nc, nr, 0);
   if (!ctx->fast_math && !verify_f64_array_finite(out)) {
     apl_release(out);
     return APL_OK;
@@ -1582,8 +2329,157 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
   apl_update_i64_range(out);
   ctx->stats.jit_runs++;
   ctx->stats.rank_runs++;
-  if (use_v128) ctx->stats.simd_runs++;
+  if (use_vec) ctx->stats.simd_runs++;
   ctx->stats.fused_ops += 2;
+  *handled = true;
+  return APL_OK;
+}
+
+/* Fused 2D DAG Row Reduce (`+/⍤1 (D × D)`, `+/⍤1 (X × X)`): avoids materializing
+ * an entire R×C intermediate matrix by fusing the pointwise 2D DAG directly into
+ * a dual-accumulator AVX2 FMA row-reduction loop! */
+static AplStatus run_jit_rank_red2d_dag(AplCtx *ctx, uint8_t rprim, const AplDag *d,
+                                        int root_id, AplArray *out, bool *handled) {
+  if (!d->has_domain || d->rank != 2 || d->nnodes < 2) return APL_OK;
+  uint64_t nr = d->extent[0], nc = d->extent[1];
+  if (nr == 0 || nc < 4) return APL_OK;
+  if (!ctx->force_jit && nr * nc < ctx->jit_min_elems) return APL_OK;
+  if (rprim != APL_P_ADD && rprim != APL_P_MUL && rprim != APL_P_MIN && rprim != APL_P_MAX)
+    return APL_OK;
+  const DagNode *rn = &d->nodes[root_id];
+  uint8_t out_elem = (rn->elem == APL_F64) ? APL_F64 : APL_I64;
+  if (out_elem == APL_I64 && !ctx->fast_math && !prove_reduce_i64_safe(rprim, rn, nc))
+    return APL_OK;
+  if (!dag_div_is_finite_guarded(ctx, d)) return APL_OK;
+  if (ctx->strict_fp_fold && out_elem == APL_F64) return APL_OK;
+  int rlop = prim_to_vec_dyad_op(rprim, out_elem);
+  if (rlop < 0 || !dag_can_vec(d, root_id)) return APL_OK;
+
+  bool fuse_fma = (rprim == APL_P_ADD && out_elem == APL_F64 &&
+                   rn->kind == D_DYAD && rn->prim == APL_P_MUL &&
+                   root_id == (int)(d->nnodes - 1));
+  uint8_t extra = (uint8_t)(rprim_code(rprim) | (fuse_fma ? 64 : 0));
+  uint8_t key[96];
+  uint32_t klen = build_dag_key(key, sizeof key, KERN_RANK_RED2D_DAG, extra,
+                                out_elem, ctx->fast_math, d, root_id, -1);
+  if (!klen) return APL_OK;
+  uint64_t kh = fnv64(key, klen);
+  AplKernelFn fn = NULL;
+  AplKernelEntry *ce = cache_lookup(ctx, key, klen, kh);
+  if (ce) {
+    fn = cache_hit_fn(ctx, ce, nr * nc);
+  } else {
+    AB_BEGIN(6);
+    BLK(ent);
+    AirType aty = apl_to_air_elem(out_elem);
+    unsigned a_dst = ARG(0), a_ptrs = ARG(1), a_str = ARG(2), a_c = ARG(3), a_r = ARG(4);
+    unsigned vl = SVL(aty), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
+    unsigned v_dst = VI64(), v_c = VI64(), v_r = VI64();
+    unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64(), v_c2 = VI64(), v_c1 = VI64();
+    unsigned v_i = VI64(), v_j = VI64(), v_roff = VI64();
+    unsigned v_va0 = VSVEC(), v_va1 = VSVEC(), v_acc = VAR(aty);
+    unsigned ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES], spl_v[DAG_MAX_LEAVES];
+    VS(v_dst, a_dst); VS(v_c, a_c); VS(v_r, a_r);
+    VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
+    VS(v_c2, BAND(a_c, SUB(I(0), vl2))); VS(v_c1, BAND(a_c, SUB(I(0), vl))); VS(v_i, I(0));
+    DO(d->nleaves, {
+      ptr_v[i] = VI64(); VS(ptr_v[i], LD_TAB(a_ptrs, i));
+      str_v[i] = VI64(); VS(str_v[i], LD_TAB(a_str, i));
+    });
+    ab_hoist_svec_scalars(ab, d, out_elem, ptr_v, spl_v);
+    END_NEXT(ent);
+
+    BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
+    BLK(done);  END_RET(done, I(0));
+
+    BLK(rbody);
+    unsigned rbase = MUL(VG(v_i), VG(v_c)), roff = SHL(rbase, I(3));
+    VS(v_roff, roff);
+    unsigned init_s;
+    if (rprim == APL_P_ADD)      init_s = out_elem == APL_F64 ? F(0.0) : I(0);
+    else if (rprim == APL_P_MUL) init_s = out_elem == APL_F64 ? F(1.0) : I(1);
+    else {
+      unsigned sn0[DAG_MAX_NODES];
+      (void)ab_emit_dag(ab, d, rbase, ptr_v, str_v, sn0);
+      init_s = sn0[root_id];
+    }
+    unsigned vinit = SSPLAT(aty, init_s);
+    VS(v_va0, vinit); VS(v_va1, vinit); VS(v_j, I(0));
+    END_NEXT(rbody);
+
+    BLK(vh2); END_JNZ(vh2, ULT(VG(v_j), VG(v_c2)));
+    BLK(vh1); END_JNZ(vh1, ULT(VG(v_j), VG(v_c1)));
+
+    BLK(hmerge);
+    VS(v_acc, SRED(rlop, aty, SLANE(rlop, aty, VG(v_va0), VG(v_va1))));
+    END_NEXT(hmerge);
+
+    BLK(thead); END_JNZ(thead, ULT(VG(v_j), VG(v_c)));
+
+    BLK(rstore);
+    unsigned ii = VG(v_i);
+    ST_E(out_elem, IDX8(VG(v_dst), ii), VG(v_acc));
+    VS(v_i, ADD(ii, I(1)));
+    END_JMP(rstore, rhead);
+
+    BLK(vb2);
+    unsigned jj = VG(v_j), b0 = ADD(VG(v_roff), SHL(jj, I(3))), b1 = ADD(b0, VG(v_vb));
+    unsigned v0[DAG_MAX_NODES], v1[DAG_MAX_NODES];
+    if (fuse_fma) {
+      (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, b0, ptr_v, spl_v, v0);
+      (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, b1, ptr_v, spl_v, v1);
+      VS(v_va0, SFMADD(AIR_F64, v0[rn->a], v0[rn->b], VG(v_va0)));
+      VS(v_va1, SFMADD(AIR_F64, v1[rn->a], v1[rn->b], VG(v_va1)));
+    } else {
+      (void)ab_emit_dag_svec(ab, d, out_elem, true, b0, ptr_v, spl_v, v0);
+      (void)ab_emit_dag_svec(ab, d, out_elem, true, b1, ptr_v, spl_v, v1);
+      VS(v_va0, SLANE(rlop, aty, VG(v_va0), v0[root_id]));
+      VS(v_va1, SLANE(rlop, aty, VG(v_va1), v1[root_id]));
+    }
+    VS(v_j, ADD(jj, VG(v_vl2)));
+    END_JMP(vb2, vh2);
+
+    BLK(vb1);
+    unsigned j1 = VG(v_j), b1s = ADD(VG(v_roff), SHL(j1, I(3))), v1s[DAG_MAX_NODES];
+    if (fuse_fma) {
+      (void)ab_emit_dag_svec_n(ab, d, out_elem, true, (uint8_t)root_id, b1s, ptr_v, spl_v, v1s);
+      VS(v_va0, SFMADD(AIR_F64, v1s[rn->a], v1s[rn->b], VG(v_va0)));
+    } else {
+      (void)ab_emit_dag_svec(ab, d, out_elem, true, b1s, ptr_v, spl_v, v1s);
+      VS(v_va0, SLANE(rlop, aty, VG(v_va0), v1s[root_id]));
+    }
+    VS(v_j, ADD(j1, VG(v_vl)));
+    END_JMP(vb1, vh1);
+
+    BLK(tbody);
+    unsigned jt = VG(v_j), lin = ADD(MUL(VG(v_i), VG(v_c)), jt), sn[DAG_MAX_NODES];
+    (void)ab_emit_dag(ab, d, lin, ptr_v, str_v, sn);
+    VS(v_acc, ab_emit_reduce_step(ab, rprim, out_elem, VG(v_acc), sn[root_id]));
+    VS(v_j, ADD(jt, I(1)));
+    END_JMP(tbody, thead);
+
+    PATCH(rhead, rbody); PATCH(vh2, vb2); PATCH(vh1, vb1); PATCH(thead, tbody);
+    fn = compile_and_cache_ex(ctx, ab, key, klen, kh, KERN_RANK_RED2D_DAG, nr * nc);
+    AB_END();
+    if (!fn) return APL_OK;
+  }
+
+  uint64_t oext[1] = {nr};
+  AplStatus st = apl_alloc(ctx, out_elem, 1, oext, out);
+  if (st != APL_OK) { *handled = true; return st; }
+  const void *ptrs[DAG_MAX_LEAVES];
+  int64_t strides[DAG_MAX_LEAVES];
+  prepare_leaf_args(d, ptrs, strides);
+  (void)fn(out->owner->data, ptrs, strides, nc, nr, 0);
+  if (!ctx->fast_math && !verify_f64_array_finite(out)) {
+    apl_release(out);
+    return APL_OK;
+  }
+  apl_update_i64_range(out);
+  ctx->stats.jit_runs++;
+  ctx->stats.rank_runs++;
+  ctx->stats.simd_runs++;
+  ctx->stats.fused_ops += d->nnodes + 1;
   *handled = true;
   return APL_OK;
 }
@@ -1593,10 +2489,12 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
 static AplStatus run_jit_rank_map2d(AplCtx *ctx, uint8_t prim, const AplArray *vec,
                                     const AplArray *mat, bool vec_on_left,
                                     AplArray *out, bool *handled) {
-  if (vec->rank != 1 || mat->rank != 2 || vec->elem > APL_F64 || mat->elem > APL_F64) return APL_OK;
-  uint64_t R = mat->extent[0], C = mat->extent[1];
-  if (vec->extent[0] != R || R == 0 || C == 0) return APL_OK;
-  if (!ctx->force_jit && R * C < ctx->jit_min_elems) return APL_OK;
+  if (vec->rank != 1 || mat->rank != 2 ||
+      vec->elem == APL_BIT || mat->elem == APL_BIT ||
+      vec->elem > APL_F64 || mat->elem > APL_F64) return APL_OK;
+  uint64_t nr = mat->extent[0], nc = mat->extent[1];
+  if (vec->extent[0] != nr || nr == 0 || nc == 0) return APL_OK;
+  if (!ctx->force_jit && nr * nc < ctx->jit_min_elems) return APL_OK;
   if (prim != APL_P_ADD && prim != APL_P_SUB && prim != APL_P_MUL &&
       prim != APL_P_DIV && prim != APL_P_MIN && prim != APL_P_MAX)
     return APL_OK;
@@ -1617,58 +2515,95 @@ static AplStatus run_jit_rank_map2d(AplCtx *ctx, uint8_t prim, const AplArray *v
       return APL_OK;
   }
 
-  int lop = prim_to_v128_dyad_op(prim, out_elem);
-  bool use_v128 = lop >= 0 && mat->contiguous && mat->elem == out_elem &&
-                  C >= 2 && host_air_target() == AIR_TARGET_X64_SYSV;
+  int lop = prim_to_vec_dyad_op(prim, out_elem);
+  bool use_vec = lop >= 0 && mat->contiguous && mat->elem == out_elem && nc >= 2;
 
   uint8_t key[16] = {KERN_RANK_MAP2D, prim, out_elem, vec->elem, mat->elem,
-                     (uint8_t)((vec_on_left ? 1 : 0) | (use_v128 ? 2 : 0))};
+                     (uint8_t)((vec_on_left ? 1 : 0) | (use_vec ? 2 : 0) |
+                               (!ctx->fast_math && out_elem == APL_F64 ? 4 : 0))};
   uint64_t kh = fnv64(key, 6);
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, 6, kh);
   if (ce) {
-    fn = cache_hit_fn(ctx, ce, R * C);
+    fn = cache_hit_fn(ctx, ce, nr * nc);
   } else {
     AB_BEGIN(6);
     BLK(ent);
+    AirType aty = apl_to_air_elem(out_elem);
     unsigned a_dst = ARG(0), a_ptrs = ARG(1), a_str = ARG(2), a_c = ARG(3), a_r = ARG(4);
     unsigned v_dst = VI64(), v_vp = VI64(), v_mp = VI64();
     unsigned v_vs = VI64(), v_ms0 = VI64(), v_ms1 = VI64();
     unsigned v_r = VI64(), v_c = VI64(), v_i = VI64(), v_j = VI64();
-    unsigned v_rowm = VI64(), v_rowd = VI64(), v_sval = VAR(out_elem == APL_F64 ? AIR_F64 : AIR_I64);
+    unsigned v_rowm = VI64(), v_rowd = VI64(), v_sval = VAR(aty);
     VS(v_dst, a_dst); VS(v_vp, LD_TAB(a_ptrs, 0)); VS(v_mp, LD_TAB(a_ptrs, 1));
     VS(v_vs, LD_TAB(a_str, 0)); VS(v_ms0, LD_TAB(a_str, 1)); VS(v_ms1, LD_TAB(a_str, 2));
     VS(v_c, a_c); VS(v_r, a_r); VS(v_i, I(0));
 
-    if (use_v128) {
-      unsigned v_cvec = VI64(), v_svec = VV128();
-      VS(v_cvec, BAND(a_c, I(-2)));
+    if (use_vec) {
+      bool inline_fin = (!ctx->fast_math && out_elem == APL_F64);
+      unsigned vl = SVL(aty), vl2 = SHL(vl, I(1)), vbytes = SHL(vl, I(3));
+      unsigned v_vl = VI64(), v_vl2 = VI64(), v_vb = VI64();
+      unsigned v_c2 = VI64(), v_c1 = VI64(), v_svec = VSVEC();
+      unsigned v_z = 0, v_chk = 0, s_chk = 0;
+      VS(v_vl, vl); VS(v_vl2, vl2); VS(v_vb, vbytes);
+      VS(v_c2, BAND(a_c, SUB(I(0), vl2))); VS(v_c1, BAND(a_c, SUB(I(0), vl)));
+      if (inline_fin) {
+        v_z = VSVEC(); v_chk = VSVEC(); s_chk = VF64();
+        unsigned zv = SSPLAT(AIR_F64, F(0.0));
+        VS(v_z, zv); VS(v_chk, zv); VS(s_chk, F(0.0));
+      }
       END_NEXT(ent);
 
       BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
-      BLK(done);  END_RET(done, I(0));
+      BLK(done);
+      if (inline_fin) {
+        unsigned rchk = FADD(SRED(AIR_LANE_FADD, AIR_F64, VG(v_chk)), VG(s_chk));
+        END_RET(done, FNE(rchk, rchk));
+      } else {
+        END_RET(done, I(0));
+      }
 
       BLK(rbody);
       unsigned ii = VG(v_i);
       unsigned vv = LD_E(vec->elem, ADD(VG(v_vp), MUL(ii, VG(v_vs))));
       if (out_elem == APL_F64) vv = TO_F64(vv, vec->elem);
       VS(v_sval, vv);
-      VS(v_svec, VSPLAT(8, vv)); /* broadcast V[r] once per row */
+      VS(v_svec, SSPLAT(aty, vv)); /* broadcast V[r] once per row */
       VS(v_rowm, ADD(VG(v_mp), MUL(ii, VG(v_ms0))));
       VS(v_rowd, IDX8(VG(v_dst), MUL(ii, VG(v_c))));
       VS(v_j, I(0));
       END_NEXT(rbody);
 
-      BLK(vhead); END_JNZ(vhead, ULT(VG(v_j), VG(v_cvec)));
+      BLK(vh2);   END_JNZ(vh2,   ULT(VG(v_j), VG(v_c2)));
+      BLK(vh1);   END_JNZ(vh1,   ULT(VG(v_j), VG(v_c1)));
       BLK(thead); END_JNZ(thead, ULT(VG(v_j), VG(v_c)));
       BLK(rnext); VS(v_i, ADD(VG(v_i), I(1))); END_JMP(rnext, rhead);
 
-      BLK(vbody);
-      unsigned jj = VG(v_j), boff = SHL(jj, I(3));
-      unsigned mv = VLD(ADD(VG(v_rowm), boff)), sv = VG(v_svec);
-      VST(ADD(VG(v_rowd), boff), VLANE(lop, 8, vec_on_left ? sv : mv, vec_on_left ? mv : sv));
-      VS(v_j, ADD(jj, I(2)));
-      END_JMP(vbody, vhead);
+      BLK(vb2);
+      unsigned jj = VG(v_j), b0 = SHL(jj, I(3)), b1 = ADD(b0, VG(v_vb));
+      unsigned rm = VG(v_rowm), rd = VG(v_rowd), sv = VG(v_svec);
+      unsigned m0 = SLD(aty, ADD(rm, b0)), m1 = SLD(aty, ADD(rm, b1));
+      unsigned r0 = SLANE(lop, aty, vec_on_left ? sv : m0, vec_on_left ? m0 : sv);
+      unsigned r1 = SLANE(lop, aty, vec_on_left ? sv : m1, vec_on_left ? m1 : sv);
+      SST(aty, ADD(rd, b0), r0);
+      SST(aty, ADD(rd, b1), r1);
+      if (inline_fin) {
+        unsigned zv = VG(v_z);
+        unsigned c0 = SFMADD(AIR_F64, r0, zv, VG(v_chk));
+        VS(v_chk, SFMADD(AIR_F64, r1, zv, c0));
+      }
+      VS(v_j, ADD(jj, VG(v_vl2)));
+      END_JMP(vb2, vh2);
+
+      BLK(vb1);
+      unsigned j1 = VG(v_j), b1s = SHL(j1, I(3));
+      unsigned mv1 = SLD(aty, ADD(VG(v_rowm), b1s)), sv1 = VG(v_svec);
+      unsigned r1s = SLANE(lop, aty, vec_on_left ? sv1 : mv1, vec_on_left ? mv1 : sv1);
+      SST(aty, ADD(VG(v_rowd), b1s), r1s);
+      if (inline_fin)
+        VS(v_chk, SFMADD(AIR_F64, r1s, VG(v_z), VG(v_chk)));
+      VS(v_j, ADD(j1, VG(v_vl)));
+      END_JMP(vb1, vh1);
 
       BLK(tbody);
       unsigned jt = VG(v_j), toff = SHL(jt, I(3));
@@ -1677,10 +2612,12 @@ static AplStatus run_jit_rank_map2d(AplCtx *ctx, uint8_t prim, const AplArray *v
       unsigned res = (prim == APL_P_DIV) ? FDIV(lhs, rhs)
                                          : ab_emit_reduce_step(ab, prim, out_elem, lhs, rhs);
       ST_E(out_elem, ADD(VG(v_rowd), toff), res);
+      if (inline_fin)
+        VS(s_chk, FADD(VG(s_chk), FMUL(res, F(0.0))));
       VS(v_j, ADD(jt, I(1)));
       END_JMP(tbody, thead);
 
-      PATCH(rhead, rbody); PATCH(vhead, vbody); PATCH(thead, tbody);
+      PATCH(rhead, rbody); PATCH(vh2, vb2); PATCH(vh1, vb1); PATCH(thead, tbody);
     } else {
       END_NEXT(ent);
       BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
@@ -1714,25 +2651,27 @@ static AplStatus run_jit_rank_map2d(AplCtx *ctx, uint8_t prim, const AplArray *v
       PATCH(rhead, rbody); PATCH(chead, cbody);
     }
 
-    fn = compile_and_cache_ex(ctx, ab, key, 6, kh, KERN_RANK_MAP2D, R * C);
+    fn = compile_and_cache_ex(ctx, ab, key, 6, kh, KERN_RANK_MAP2D, nr * nc);
     AB_END();
     if (!fn) return APL_OK;
   }
 
-  uint64_t oext[2] = {R, C};
+  uint64_t oext[2] = {nr, nc};
   AplStatus st = apl_alloc(ctx, out_elem, 2, oext, out);
   if (st != APL_OK) { *handled = true; return st; }
   const void *ptrs[2] = {vec->owner->data + vec->origin, mat->owner->data + mat->origin};
   int64_t strides[3] = {vec->stride[0], mat->stride[0], mat->stride[1]};
-  (void)fn(out->owner->data, ptrs, strides, C, R, 0);
-  if (!ctx->fast_math && !verify_f64_array_finite(out)) {
-    apl_release(out);
-    return APL_OK;
+  int64_t nonfin = fn(out->owner->data, ptrs, strides, nc, nr, 0);
+  if (!ctx->fast_math && out_elem == APL_F64) {
+    if (use_vec ? (nonfin != 0) : !verify_f64_array_finite(out)) {
+      apl_release(out);
+      return APL_OK;
+    }
   }
   apl_update_i64_range(out);
   ctx->stats.jit_runs++;
   ctx->stats.rank_runs++;
-  if (use_v128) ctx->stats.simd_runs++;
+  if (use_vec) ctx->stats.simd_runs++;
   ctx->stats.fused_ops += 2;
   *handled = true;
   return APL_OK;
@@ -1753,11 +2692,724 @@ static void resolve_fn(const AplCtx *ctx, const AplAst **ast_io, AplExprId *fn_i
   }
 }
 
+/* ---- General 2D Boolean Stencil Sum Fusion via SWAR Carry-Save Adder ----
+ * Matches any additive tree `e1 + e2 + ... + ek` (2 <= k <= 15) whose leaves
+ * are 2D contiguous 64-bit-aligned APL_BIT matrices or toroidal axis-0/axis-1
+ * shifts (`dr ⊖ M`, `dc ⌽ M`, or compositions thereof). Sums 64 cells per cycle
+ * using a 4-bit bit-sliced vertical adder and unpacks directly into APL_I8. */
+
+typedef struct {
+  const UJ *words;
+  UJ dr, dc;
+} BitStencilTerm;
+
+static bool collect_bit_stencil_leaf(AplCtx *ctx, const AplAst *ast, AplExprId id,
+                                     J dr, J dc, UJ *nr_io, UJ *nc_io,
+                                     BitStencilTerm *terms, int *nterms, int depth) {
+  if (depth > 16 || *nterms >= 15) R false;
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_DYAD) {
+    const AplAst *fast = ast; AplExprId fid = n->b;
+    resolve_fn(ctx, &fast, &fid);
+    const AplNode *fn = &fast->nodes[fid];
+    if (fn->kind == APL_N_PRIM && (fn->prim == APL_P_REVERSE || fn->prim == APL_P_REVERSE1)) {
+      const AplNode *kn = &ast->nodes[n->a];
+      J k = 0;
+      if (kn->kind == APL_N_LITERAL && kn->lit.count == 1 && IS_INT(kn->lit.elem)) {
+        k = apl_read_i64_at(&kn->lit, kn->lit.origin);
+      } else {
+        AplArray ka;
+        if (apl_eval_ref(ctx, ast, n->a, &ka) != APL_OK) R false;
+        bool ok = (ka.count == 1 && IS_INT(ka.elem));
+        if (ok) k = apl_read_i64_at(&ka, ka.origin);
+        apl_release(&ka);
+        if (!ok) R false;
+      }
+      if (fn->prim == APL_P_REVERSE1) dr += k; else dc += k;
+      R collect_bit_stencil_leaf(ctx, ast, n->c, dr, dc, nr_io, nc_io, terms, nterms, depth + 1);
+    }
+    R false;
+  }
+  const AplArray *a = NULL;
+  if (n->kind == APL_N_VAR) {
+    if (ctx->dfn_depth > 0) {
+      const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+      for (uint8_t li = 0; li < fr->nlocals; ++li) {
+        if (fr->locals[li].hash == n->name_hash &&
+            strcmp(fr->locals[li].name, n->name) == 0) {
+          a = &fr->locals[li].val;
+          break;
+        }
+      }
+    }
+    if (!a) {
+      AplBinding *b = apl_lookup_var(ctx, n->name, n->name_hash);
+      if (b && !b->is_func) a = &b->val;
+    }
+  } else if (n->kind == APL_N_DFN_ARG && ctx->dfn_depth > 0) {
+    const AplDfnFrame *f = &ctx->dfn_stack[ctx->dfn_depth - 1];
+    a = (n->flags == 0) ? &f->omega : (f->has_alpha ? &f->alpha : NULL);
+  }
+  if (!a || a->elem != APL_BIT || a->rank != 2 || !a->contiguous ||
+      (a->origin & 63) != 0 || a->extent[0] == 0 || a->extent[1] < 64 ||
+      (a->extent[1] & 63u) != 0)
+    R false;
+  UJ nr = a->extent[0], nc = a->extent[1];
+  if (*nr_io == 0) { *nr_io = nr; *nc_io = nc; }
+  else if (*nr_io != nr || *nc_io != nc) R false;
+  J rm = dr % (J)nr; if (rm < 0) rm += (J)nr;
+  J cm = dc % (J)nc; if (cm < 0) cm += (J)nc;
+  terms[(*nterms)++] = (BitStencilTerm){
+      .words = PTR_BIT(a) + (a->origin >> 6), .dr = (UJ)rm, .dc = (UJ)cm};
+  R true;
+}
+
+static bool collect_bit_stencil_sum(AplCtx *ctx, const AplAst *ast, AplExprId id,
+                                    UJ *nr_io, UJ *nc_io,
+                                    BitStencilTerm *terms, int *nterms, int depth) {
+  if (depth > 32 || *nterms >= 15) R false;
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_DYAD) {
+    const AplAst *fast = ast; AplExprId fid = n->b;
+    resolve_fn(ctx, &fast, &fid);
+    const AplNode *fn = &fast->nodes[fid];
+    if (fn->kind == APL_N_PRIM && fn->prim == APL_P_ADD) {
+      R collect_bit_stencil_sum(ctx, ast, n->a, nr_io, nc_io, terms, nterms, depth + 1) &&
+        collect_bit_stencil_sum(ctx, ast, n->c, nr_io, nc_io, terms, nterms, depth + 1);
+    }
+  }
+  R collect_bit_stencil_leaf(ctx, ast, id, 0, 0, nr_io, nc_io, terms, nterms, 0);
+}
+
+static UJ g_bit8_to_bytes[256];
+static bool g_bit8_init = false;
+
+static AplStatus try_eval_bit_stencil_sum(AplCtx *ctx, const AplAst *ast,
+                                          AplExprId id, AplArray *out,
+                                          bool *handled) {
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind != APL_N_DYAD) R APL_OK;
+  const AplAst *fast = ast; AplExprId fid = n->b;
+  resolve_fn(ctx, &fast, &fid);
+  if (fast->nodes[fid].kind != APL_N_PRIM || fast->nodes[fid].prim != APL_P_ADD)
+    R APL_OK;
+
+  UJ nr = 0, nc = 0;
+  BitStencilTerm terms[15];
+  int nt = 0;
+  if (!collect_bit_stencil_sum(ctx, ast, id, &nr, &nc, terms, &nt, 0) || nt < 2)
+    R APL_OK;
+
+  if (!g_bit8_init) {
+    DOK(m, 256, {
+      UJ v = 0;
+      DOK(j, 8, if ((m >> j) & 1u) v |= UINT64_C(1) << (j * 8u));
+      g_bit8_to_bytes[m] = v;
+    });
+    g_bit8_init = true;
+  }
+
+  UJ oext[2] = {nr, nc};
+  AplStatus st = apl_alloc(ctx, APL_I8, 2, oext, out);
+  if (st != APL_OK) { *handled = true; R st; }
+  B *dst = out->owner->data;
+  UJ nw = nc >> 6;
+
+  if (nw == 1) {
+    /* Fast 64-col path: 1 uint64_t per row, 1 ror64 per horizontal shift! */
+    DOK(r, nr, {
+      UJ b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+      for (int t = 0; t < nt; ++t) {
+        UJ sr = r + terms[t].dr; if (sr >= nr) sr -= nr;
+        UJ w = terms[t].words[sr];
+        unsigned sh = (unsigned)terms[t].dc;
+        if (sh) w = (w >> sh) | (w << (64u - sh));
+        UJ c0 = b0 & w; b0 ^= w;
+        UJ c1 = b1 & c0; b1 ^= c0;
+        UJ c2 = b2 & c1; b2 ^= c1;
+        b3 ^= c2;
+      }
+      B *row_dst = dst + r * 64u;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      for (unsigned g = 0; g < 8; ++g) {
+        unsigned sh = g * 8u;
+        UJ w8 = g_bit8_to_bytes[(b0 >> sh) & 255u]
+              | (g_bit8_to_bytes[(b1 >> sh) & 255u] << 1)
+              | (g_bit8_to_bytes[(b2 >> sh) & 255u] << 2)
+              | (g_bit8_to_bytes[(b3 >> sh) & 255u] << 3);
+        memcpy(row_dst + sh, &w8, 8);
+      }
+#else
+      DOK(c, 64, row_dst[c] = (B)(((b0>>c)&1) | (((b1>>c)&1)<<1) | (((b2>>c)&1)<<2) | (((b3>>c)&1)<<3)));
+#endif
+    });
+  } else {
+    /* General multi-word (nc = 64 * nw) toroidal 2D stencil sum. */
+    DOK(r, nr, {
+      B *row_dst = dst + r * nc;
+      DOK(wi, nw, {
+        UJ b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        for (int t = 0; t < nt; ++t) {
+          UJ sr = r + terms[t].dr; if (sr >= nr) sr -= nr;
+          const UJ *srow = terms[t].words + sr * nw;
+          UJ ws = terms[t].dc >> 6;
+          unsigned bs = (unsigned)(terms[t].dc & 63u);
+          UJ w0 = wi + ws; if (w0 >= nw) w0 -= nw;
+          UJ v = srow[w0];
+          if (bs) {
+            UJ w1 = w0 + 1u; if (w1 >= nw) w1 = 0;
+            v = (v >> bs) | (srow[w1] << (64u - bs));
+          }
+          UJ c0 = b0 & v; b0 ^= v;
+          UJ c1 = b1 & c0; b1 ^= c0;
+          UJ c2 = b2 & c1; b2 ^= c1;
+          b3 ^= c2;
+        }
+        B *wdst = row_dst + (wi << 6);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        for (unsigned g = 0; g < 8; ++g) {
+          unsigned sh = g * 8u;
+          UJ w8 = g_bit8_to_bytes[(b0 >> sh) & 255u]
+                | (g_bit8_to_bytes[(b1 >> sh) & 255u] << 1)
+                | (g_bit8_to_bytes[(b2 >> sh) & 255u] << 2)
+                | (g_bit8_to_bytes[(b3 >> sh) & 255u] << 3);
+          memcpy(wdst + sh, &w8, 8);
+        }
+#else
+        DOK(c, 64, wdst[c] = (B)(((b0>>c)&1) | (((b1>>c)&1)<<1) | (((b2>>c)&1)<<2) | (((b3>>c)&1)<<3)));
+#endif
+      });
+    });
+  }
+  out->owner->range_known = 1;
+  out->owner->lo = 0;
+  out->owner->hi = nt;
+  ctx->stats.jit_runs++;
+  ctx->stats.fused_ops += (uint64_t)nt;
+  *handled = true;
+  R APL_OK;
+}
+
+/* ---- Halide-Style 2D Bit-Stencil Dfn AIR JIT Compiler ----
+ *
+ * Analyzes ANY monadic 2D boolean cellular automaton / morphological filter dfn
+ * (e.g. Conway's Game of Life, HighLife, Day&Night, 3x3/5x5 bit stencils) on a
+ * packed APL_BIT matrix (nc = 64 * nw) and compiles it into ONE cached native
+ * AIR JIT kernel with ZERO intermediate buffers and ZERO APL_I8 unpack:
+ *   1. Halide Inline: symbolic (dr, dc) shift tracking for `k⊖` / `k⌽` locals.
+ *   2. Wallace 3:2 CSA tree: sums 2..15 bit planes into 4 bit planes (b0..b3).
+ *   3. Bit-plane predicates: compiles `n = c`, `<`, `≤`, `>`, `≥`, `~`, `∧`, `∨`
+ *      directly to 64-bit word ops on (b0..b3) and shifted input planes.
+ *   4. Halide PartitionLoops + RotateRegisters: splits row loop into prologue,
+ *      branch-free modulo-free steady-state interior (rotating 3 row words in
+ *      registers for radius-1 nw==1 -> 1 load/64 cells!), and epilogue. */
+
+enum { STV_SHIFT = 1, STV_SUM = 2, STV_EXPR = 3 };
+enum { STE_SHIFT = 1, STE_CMP = 2, STE_NOT = 3, STE_AND = 4, STE_OR = 5, STE_EQ = 6, STE_NE = 7 };
+
+typedef struct { uint8_t nt; int8_t dr[15], dc[15]; } StSum;
+typedef struct { uint8_t op, a, b, c; int8_t dr, dc; } StExpr;
+typedef struct {
+  const char *name; uint32_t hash;
+  uint8_t kind, idx; int8_t dr, dc;
+} StVar;
+
+typedef struct {
+  StSum sums[4]; uint8_t nsums;
+  StExpr exprs[32]; uint8_t nexprs;
+  StVar vars[16]; uint8_t nvars;
+  int8_t udr[16], udc[16]; uint8_t nsh;
+} StPlan;
+
+static int st_find_var(const StPlan *P, const char *name, uint32_t h) {
+  DO(P->nvars, if (P->vars[i].hash == h && strcmp(P->vars[i].name, name) == 0) R (int)i);
+  R -1;
+}
+
+static int st_add_shift(StPlan *P, int8_t dr, int8_t dc) {
+  DO(P->nsh, if (P->udr[i] == dr && P->udc[i] == dc) R (int)i);
+  if (P->nsh >= 16) R -1;
+  P->udr[P->nsh] = dr; P->udc[P->nsh] = dc;
+  R (int)P->nsh++;
+}
+
+static int st_add_expr(StPlan *P, StExpr e) {
+  DO(P->nexprs, {
+    const StExpr *x = &P->exprs[i];
+    if (x->op == e.op && x->a == e.a && x->b == e.b && x->c == e.c &&
+        x->dr == e.dr && x->dc == e.dc) R (int)i;
+  });
+  if (P->nexprs >= 32) R -1;
+  P->exprs[P->nexprs] = e;
+  R (int)P->nexprs++;
+}
+
+static bool st_const_int(const AplAst *ast, AplExprId id, int *out_k) {
+  if (!id || id >= ast->len) R false;
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_LITERAL && n->lit.count == 1 && IS_INT(n->lit.elem)) {
+    J v = apl_read_i64_at(&n->lit, n->lit.origin);
+    if (v >= -64 && v <= 64) { *out_k = (int)v; R true; }
+  }
+  R false;
+}
+
+static bool st_eval_shift(const AplCtx *ctx, const AplAst *ast, AplExprId id,
+                          const StPlan *P, int8_t *dr, int8_t *dc, int dep) {
+  if (!id || id >= ast->len || dep > 12) R false;
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_DFN_ARG && n->flags == 0) { *dr = 0; *dc = 0; R true; }
+  if (n->kind == APL_N_VAR) {
+    int vi = st_find_var(P, n->name, n->name_hash);
+    if (vi >= 0 && P->vars[vi].kind == STV_SHIFT) {
+      *dr = P->vars[vi].dr; *dc = P->vars[vi].dc; R true;
+    }
+    R false;
+  }
+  if (n->kind == APL_N_DYAD) {
+    const AplAst *fast = ast; AplExprId fid = n->b;
+    resolve_fn(ctx, &fast, &fid);
+    const AplNode *fn = &fast->nodes[fid];
+    if (fn->kind == APL_N_PRIM && (fn->prim == APL_P_REVERSE1 || fn->prim == APL_P_REVERSE)) {
+      int k = 0; int8_t r0 = 0, c0 = 0;
+      if (!st_const_int(ast, n->a, &k)) R false;
+      if (!st_eval_shift(ctx, ast, n->c, P, &r0, &c0, dep + 1)) R false;
+      int nr = r0 + (fn->prim == APL_P_REVERSE1 ? k : 0);
+      int nc = c0 + (fn->prim == APL_P_REVERSE  ? k : 0);
+      if (nr < -2 || nr > 2 || nc < -2 || nc > 2) R false;
+      *dr = (int8_t)nr; *dc = (int8_t)nc; R true;
+    }
+  }
+  R false;
+}
+
+static bool st_collect_sum(const AplCtx *ctx, const AplAst *ast, AplExprId id,
+                           const StPlan *P, StSum *s, int dep) {
+  if (!id || id >= ast->len || dep > 20 || s->nt >= 15) R false;
+  int8_t dr = 0, dc = 0;
+  if (st_eval_shift(ctx, ast, id, P, &dr, &dc, 0)) {
+    s->dr[s->nt] = dr; s->dc[s->nt] = dc; s->nt++;
+    R true;
+  }
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_VAR) {
+    int vi = st_find_var(P, n->name, n->name_hash);
+    if (vi >= 0 && P->vars[vi].kind == STV_SUM) {
+      const StSum *sub = &P->sums[P->vars[vi].idx];
+      if ((unsigned)s->nt + sub->nt > 15u) R false;
+      DO(sub->nt, { s->dr[s->nt] = sub->dr[i]; s->dc[s->nt] = sub->dc[i]; s->nt++; });
+      R true;
+    }
+    R false;
+  }
+  if (n->kind == APL_N_DYAD) {
+    const AplAst *fast = ast; AplExprId fid = n->b;
+    resolve_fn(ctx, &fast, &fid);
+    if (fast->nodes[fid].kind == APL_N_PRIM && fast->nodes[fid].prim == APL_P_ADD)
+      R st_collect_sum(ctx, ast, n->a, P, s, dep + 1) &&
+        st_collect_sum(ctx, ast, n->c, P, s, dep + 1);
+  }
+  R false;
+}
+
+static int st_parse_sum_ref(const AplCtx *ctx, const AplAst *ast, AplExprId id, StPlan *P) {
+  if (!id || id >= ast->len) R -1;
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_VAR) {
+    int vi = st_find_var(P, n->name, n->name_hash);
+    if (vi >= 0 && P->vars[vi].kind == STV_SUM) R (int)P->vars[vi].idx;
+    R -1;
+  }
+  if (n->kind == APL_N_DYAD) {
+    StSum tmp = {0};
+    if (st_collect_sum(ctx, ast, id, P, &tmp, 0) && tmp.nt >= 2 && P->nsums < 4) {
+      DO(tmp.nt, if (st_add_shift(P, tmp.dr[i], tmp.dc[i]) < 0) R -1);
+      P->sums[P->nsums] = tmp;
+      R (int)P->nsums++;
+    }
+  }
+  R -1;
+}
+
+static int st_build_expr(const AplCtx *ctx, const AplAst *ast, AplExprId id,
+                         StPlan *P, int dep) {
+  if (!id || id >= ast->len || dep > 24) R -1;
+  int8_t dr = 0, dc = 0;
+  if (st_eval_shift(ctx, ast, id, P, &dr, &dc, 0)) {
+    if (st_add_shift(P, dr, dc) < 0) R -1;
+    R st_add_expr(P, (StExpr){.op = STE_SHIFT, .dr = dr, .dc = dc});
+  }
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_VAR) {
+    int vi = st_find_var(P, n->name, n->name_hash);
+    if (vi >= 0 && P->vars[vi].kind == STV_EXPR) R (int)P->vars[vi].idx;
+    R -1;
+  }
+  if (n->kind == APL_N_MONAD) {
+    const AplAst *fast = ast; AplExprId fid = n->a;
+    resolve_fn(ctx, &fast, &fid);
+    if (fast->nodes[fid].kind == APL_N_PRIM && fast->nodes[fid].prim == APL_P_NOT) {
+      int a = st_build_expr(ctx, ast, n->b, P, dep + 1);
+      R (a < 0) ? -1 : st_add_expr(P, (StExpr){.op = STE_NOT, .a = (B)a});
+    }
+    R -1;
+  }
+  if (n->kind == APL_N_DYAD) {
+    const AplAst *fast = ast; AplExprId fid = n->b;
+    resolve_fn(ctx, &fast, &fid);
+    if (fast->nodes[fid].kind != APL_N_PRIM) R -1;
+    B p = fast->nodes[fid].prim;
+    if (p >= APL_P_LT && p <= APL_P_NE) {
+      int k = 0, si = -1;
+      B p2 = p;
+      if (st_const_int(ast, n->c, &k) && k >= 0 && k <= 15) {
+        si = st_parse_sum_ref(ctx, ast, n->a, P);
+      } else if (st_const_int(ast, n->a, &k) && k >= 0 && k <= 15) {
+        si = st_parse_sum_ref(ctx, ast, n->c, P);
+        p2 = (p == APL_P_LT) ? APL_P_GT : (p == APL_P_LE) ? APL_P_GE
+           : (p == APL_P_GT) ? APL_P_LT : (p == APL_P_GE) ? APL_P_LE : p;
+      }
+      if (si >= 0)
+        R st_add_expr(P, (StExpr){.op = STE_CMP, .a = (B)si, .b = p2, .c = (B)k});
+    }
+    if (p == APL_P_AND || p == APL_P_OR || p == APL_P_EQ || p == APL_P_NE) {
+      int a = st_build_expr(ctx, ast, n->a, P, dep + 1);
+      int b = st_build_expr(ctx, ast, n->c, P, dep + 1);
+      if (a < 0 || b < 0) R -1;
+      B op = (p == APL_P_AND) ? STE_AND : (p == APL_P_OR) ? STE_OR
+           : (p == APL_P_EQ)  ? STE_EQ  : STE_NE;
+      R st_add_expr(P, (StExpr){.op = op, .a = (B)a, .b = (B)b});
+    }
+  }
+  R -1;
+}
+
+static bool st_flatten_seq(const AplAst *ast, AplExprId id,
+                           AplExprId *stmts, int *nstmts) {
+  if (!id || id >= ast->len || *nstmts >= 24) R false;
+  const AplNode *n = &ast->nodes[id];
+  if (n->kind == APL_N_SEQ)
+    R st_flatten_seq(ast, n->a, stmts, nstmts) &&
+      st_flatten_seq(ast, n->b, stmts, nstmts);
+  stmts[(*nstmts)++] = id;
+  R true;
+}
+
+/* Emit a 3:2 Wallace Full-Adder / Half-Adder Carry-Save Adder tree in AIR IR
+ * summing `nt` (2..15) 64-bit bit-planes into 4 exact bit-planes `out_b[0..3]`. */
+static void st_emit_csa(AirBuilder *ab, const unsigned *terms, int nt,
+                        unsigned out_b[4]) {
+  unsigned col[4][16];
+  int cnt[4] = {0, 0, 0, 0};
+  for (int i = 0; i < nt; ++i) col[0][cnt[0]++] = terms[i];
+  for (int p = 0; p < 4; ++p) {
+    while (cnt[p] >= 3) {
+      unsigned x = col[p][--cnt[p]], y = col[p][--cnt[p]], z = col[p][--cnt[p]];
+      unsigned t = BXOR(x, y);
+      col[p][cnt[p]++] = BXOR(t, z);
+      if (p + 1 < 4) col[p + 1][cnt[p + 1]++] = BOR(BAND(x, y), BAND(t, z));
+    }
+    if (cnt[p] == 2) {
+      unsigned x = col[p][0], y = col[p][1];
+      col[p][0] = BXOR(x, y);
+      cnt[p] = 1;
+      if (p + 1 < 4) col[p + 1][cnt[p + 1]++] = BAND(x, y);
+    }
+    out_b[p] = cnt[p] ? col[p][0] : I(0);
+  }
+}
+
+/* Emit exact 64-bit bitwise predicate `b[0..nb-1] OP c` with zero I8 unpack. */
+static unsigned st_emit_ge(AirBuilder *ab, const unsigned b[4], unsigned nb,
+                           unsigned c, unsigned all1) {
+  if (c == 0) R all1;
+  if (c >= (1u << nb)) R I(0);
+  unsigned r = (c & 1u) ? b[0] : all1;
+  for (unsigned k = 1; k < nb; ++k) {
+    if ((c >> k) & 1u) r = (r == all1) ? b[k] : BAND(r, b[k]);
+    else if (r != all1) r = BOR(r, b[k]);
+  }
+  R r;
+}
+
+static unsigned st_emit_cmp(AirBuilder *ab, const unsigned b[4], unsigned nt,
+                            B prim, unsigned c, unsigned all1) {
+  unsigned nb = (nt >= 8u) ? 4u : (nt >= 4u) ? 3u : 2u;
+  if (prim == APL_P_EQ || prim == APL_P_NE) {
+    unsigned eq;
+    if (c > nt) {
+      eq = I(0);
+    } else {
+      eq = ((c & 1u) ? b[0] : BXOR(b[0], all1));
+      for (unsigned k = 1; k < nb; ++k) {
+        unsigned bk = ((c >> k) & 1u) ? b[k] : BXOR(b[k], all1);
+        eq = BAND(eq, bk);
+      }
+    }
+    R (prim == APL_P_EQ) ? eq : BXOR(eq, all1);
+  }
+  if (prim == APL_P_GE) R st_emit_ge(ab, b, nb, c, all1);
+  if (prim == APL_P_GT) R st_emit_ge(ab, b, nb, c + 1u, all1);
+  if (prim == APL_P_LT) R BXOR(st_emit_ge(ab, b, nb, c, all1), all1);
+  R BXOR(st_emit_ge(ab, b, nb, c + 1u, all1), all1); /* APL_P_LE */
+}
+
+/* Evaluate the entire stencil expression DAG on one 64-bit word given the
+ * already-shifted word values `sh_v[0..P->nsh-1]` for each unique (dr, dc). */
+static unsigned st_emit_word_body(AirBuilder *ab, const StPlan *P,
+                                  const unsigned *sh_v, int root_expr) {
+  unsigned all1 = U(~UINT64_C(0));
+  unsigned sum_b[4][4];
+  DO(P->nsums, {
+    const StSum *sm = &P->sums[i];
+    unsigned tv[15];
+    DOK(t, sm->nt, {
+      int si = 0;
+      DOK(u, P->nsh, if (P->udr[u] == sm->dr[t] && P->udc[u] == sm->dc[t]) { si = (int)u; break; });
+      tv[t] = sh_v[si];
+    });
+    st_emit_csa(ab, tv, sm->nt, sum_b[i]);
+  });
+  unsigned ev[32];
+  DO(P->nexprs, {
+    const StExpr *e = &P->exprs[i];
+    if (e->op == STE_SHIFT) {
+      int si = 0;
+      DOK(u, P->nsh, if (P->udr[u] == e->dr && P->udc[u] == e->dc) { si = (int)u; break; });
+      ev[i] = sh_v[si];
+    } else if (e->op == STE_CMP) {
+      ev[i] = st_emit_cmp(ab, sum_b[e->a], P->sums[e->a].nt, e->b, e->c, all1);
+    } else if (e->op == STE_NOT) {
+      ev[i] = BXOR(ev[e->a], all1);
+    } else if (e->op == STE_AND) {
+      ev[i] = BAND(ev[e->a], ev[e->b]);
+    } else if (e->op == STE_OR) {
+      ev[i] = BOR(ev[e->a], ev[e->b]);
+    } else if (e->op == STE_EQ) {
+      ev[i] = BXOR(BXOR(ev[e->a], ev[e->b]), all1);
+    } else {
+      ev[i] = BXOR(ev[e->a], ev[e->b]);
+    }
+  });
+  R ev[root_expr];
+}
+
+/* Compute horizontally rotated 64-bit words for nw==1 from row words rw[0..2] (dr=-1,0,+1). */
+static void st_emit_shifts_nw1(AirBuilder *ab, const StPlan *P,
+                               const unsigned rw[3], unsigned *sh_v) {
+  DO(P->nsh, {
+    unsigned w = rw[P->udr[i] + 1];
+    unsigned sh = (unsigned)((P->udc[i] % 64) + 64) & 63u;
+    sh_v[i] = sh ? BOR(SHR(w, I(sh)), SHL(w, I(64u - sh))) : w;
+  });
+}
+
+static AplStatus try_eval_bit_stencil_dfn(AplCtx *ctx, const AplAst *ast,
+                                          AplExprId body, const AplArray *om,
+                                          AplArray *out, bool *handled) {
+  UJ nr = om->extent[0], nc = om->extent[1], nw = nc >> 6;
+  if (nr < 3 || nw == 0 || (nc & 63u) != 0) R APL_OK;
+
+  AplExprId stmts[24];
+  int nstmts = 0;
+  if (!st_flatten_seq(ast, body, stmts, &nstmts) || nstmts < 1) R APL_OK;
+
+  StPlan P;
+  memset(&P, 0, sizeof P);
+  for (int i = 0; i < nstmts - 1; ++i) {
+    const AplNode *sn = &ast->nodes[stmts[i]];
+    if (sn->kind != APL_N_ASSIGN || sn->flags != 0) R APL_OK;
+    int8_t dr = 0, dc = 0;
+    StVar nv = {.name = sn->name, .hash = sn->name_hash};
+    if (st_eval_shift(ctx, ast, sn->a, &P, &dr, &dc, 0)) {
+      nv.kind = STV_SHIFT; nv.dr = dr; nv.dc = dc;
+    } else {
+      int si = st_parse_sum_ref(ctx, ast, sn->a, &P);
+      if (si >= 0) {
+        nv.kind = STV_SUM; nv.idx = (B)si;
+      } else {
+        int ei = st_build_expr(ctx, ast, sn->a, &P, 0);
+        if (ei < 0) R APL_OK;
+        nv.kind = STV_EXPR; nv.idx = (B)ei;
+      }
+    }
+    int ex = st_find_var(&P, sn->name, sn->name_hash);
+    if (ex >= 0) P.vars[ex] = nv;
+    else if (P.nvars < 16) P.vars[P.nvars++] = nv;
+    else R APL_OK;
+  }
+
+  int root_expr = st_build_expr(ctx, ast, stmts[nstmts - 1], &P, 0);
+  if (root_expr < 0 || P.nsh == 0) R APL_OK;
+
+  int min_dr = 0, max_dr = 0;
+  DO(P.nsh, { if (P.udr[i] < min_dr) min_dr = P.udr[i]; if (P.udr[i] > max_dr) max_dr = P.udr[i]; });
+  int r_top = -min_dr, r_bot = max_dr;
+  if (r_top < 0) r_top = 0;
+  if (r_bot < 0) r_bot = 0;
+  if ((UJ)(r_top + r_bot + 1) > nr) R APL_OK;
+
+  /* Fast register-rotated AIR JIT path for nw == 1 and radius <= 1 (e.g. 64x64). */
+  bool fast_nw1 = (nw == 1 && r_top <= 1 && r_bot <= 1);
+
+  /* Serialize canonical structural cache key (independent of matrix extents). */
+  uint8_t key[96];
+  uint32_t klen = 0;
+  key[klen++] = KERN_STENCIL_BIT;
+  key[klen++] = (B)(fast_nw1 ? 1 : 0);
+  key[klen++] = (B)P.nsums;
+  key[klen++] = (B)P.nexprs;
+  key[klen++] = (B)root_expr;
+  DO(P.nsums, {
+    const StSum *sm = &P.sums[i];
+    if (klen + 1u + (uint32_t)sm->nt * 2u > sizeof key) R APL_OK;
+    key[klen++] = sm->nt;
+    DOK(t, sm->nt, { key[klen++] = (B)sm->dr[t]; key[klen++] = (B)sm->dc[t]; });
+  });
+  DO(P.nexprs, {
+    if (klen + 6u > sizeof key) R APL_OK;
+    const StExpr *e = &P.exprs[i];
+    key[klen++] = e->op; key[klen++] = e->a; key[klen++] = e->b;
+    key[klen++] = e->c;  key[klen++] = (B)e->dr; key[klen++] = (B)e->dc;
+  });
+
+  uint64_t kh = fnv64(key, klen);
+  AplKernelFn fn = NULL;
+  AplKernelEntry *ce = cache_lookup(ctx, key, klen, kh);
+  if (ce) {
+    fn = cache_hit_fn(ctx, ce, om->count);
+  } else {
+    AB_BEGIN(4);
+    BLK(ent);
+    unsigned v_dst = VI64(), v_src = VI64(), v_nr = VI64(), v_nw = VI64();
+    VS(v_dst, ARG(0)); VS(v_src, ARG(1)); VS(v_nr, ARG(2)); VS(v_nw, ARG(3));
+    if (fast_nw1) {
+      /* Halide PartitionLoops + RotateRegisters (nw == 1, radius <= 1):
+       * Prologue (r=0) -> steady-state interior (r=1..nr-2, 1 load/64 cells,
+       * zero modulo, zero wrap branches) -> Epilogue (r=nr-1). */
+      unsigned v_wp = VI64(), v_wc = VI64(), v_wn = VI64(), v_r = VI64(), v_lim = VI64();
+      unsigned src0 = VG(v_src), dst0 = VG(v_dst), nr0 = VG(v_nr);
+      unsigned lim = SUB(nr0, I(1));
+      unsigned wp0 = LD64(IDX8(src0, lim));
+      unsigned wc0 = LD64(src0);
+      unsigned wn0 = LD64(ADD(src0, I(8)));
+      unsigned rw0[3] = {wp0, wc0, wn0}, sh0[16];
+      st_emit_shifts_nw1(ab, &P, rw0, sh0);
+      ST64(dst0, st_emit_word_body(ab, &P, sh0, root_expr));
+      VS(v_wp, wp0); VS(v_wc, wc0); VS(v_wn, wn0);
+      VS(v_r, I(1)); VS(v_lim, lim);
+      END_NEXT(ent);
+
+      BLK(head); END_JNZ(head, ULT(VG(v_r), VG(v_lim)));
+
+      BLK(epi);
+      unsigned rwe[3] = {VG(v_wc), VG(v_wn), LD64(VG(v_src))}, she[16];
+      st_emit_shifts_nw1(ab, &P, rwe, she);
+      ST64(IDX8(VG(v_dst), VG(v_lim)), st_emit_word_body(ab, &P, she, root_expr));
+      END_RET(epi, I(0));
+
+      BLK(body);
+      unsigned r = VG(v_r);
+      unsigned wpb = VG(v_wc), wcb = VG(v_wn);
+      unsigned wnb = LD64(IDX8(VG(v_src), ADD(r, I(1))));
+      VS(v_wp, wpb); VS(v_wc, wcb); VS(v_wn, wnb);
+      unsigned rwb[3] = {wpb, wcb, wnb}, shb[16];
+      st_emit_shifts_nw1(ab, &P, rwb, shb);
+      ST64(IDX8(VG(v_dst), r), st_emit_word_body(ab, &P, shb, root_expr));
+      VS(v_r, ADD(r, I(1)));
+      END_JMP(body, head);
+      PATCH(head, body);
+    } else {
+      /* General multi-word (nw > 1 or radius 2) Halide 3-region row loop:
+       * wrapped prologue/epilogue + zero-modulo interior row pointers. */
+      unsigned v_r = VI64(), v_wi = VI64(), v_rtop = VI64(), v_rlim = VI64();
+      unsigned v_row_b = VI64();
+      VS(v_rtop, I(r_top));
+      VS(v_rlim, SUB(VG(v_nr), I(r_bot)));
+      VS(v_row_b, SHL(VG(v_nw), I(3)));
+      VS(v_r, I(0));
+      END_NEXT(ent);
+
+      BLK(rhead); END_JNZ(rhead, ULT(VG(v_r), VG(v_nr)));
+      BLK(done);  END_RET(done, I(0));
+
+      BLK(rbody);
+      VS(v_wi, I(0));
+      END_NEXT(rbody);
+
+      BLK(whead); END_JNZ(whead, ULT(VG(v_wi), VG(v_nw)));
+      BLK(rnext); VS(v_r, ADD(VG(v_r), I(1))); END_JMP(rnext, rhead);
+
+      BLK(wbody);
+      unsigned r = VG(v_r), wi = VG(v_wi), nrv = VG(v_nr), nwv = VG(v_nw);
+      unsigned srcb = VG(v_src), rb = VG(v_row_b);
+      unsigned sh_v[16];
+      DO(P.nsh, {
+        int dr = P.udr[i], dc = P.udc[i];
+        unsigned sr = (dr == 0) ? r : ADD(r, I(dr));
+        if (dr < 0) sr = SELI(SLT(sr, I(0)), ADD(sr, nrv), sr);
+        else if (dr > 0) sr = SELI(SLT(sr, nrv), sr, SUB(sr, nrv));
+        unsigned srow = ADD(srcb, MUL(sr, rb));
+        if (dc == 0) {
+          sh_v[i] = LD64(IDX8(srow, wi));
+        } else if (dc > 0) {
+          unsigned bs = (unsigned)dc;
+          unsigned w0 = LD64(IDX8(srow, wi));
+          unsigned wi1 = ADD(wi, I(1));
+          wi1 = SELI(ULT(wi1, nwv), wi1, I(0));
+          unsigned w1 = LD64(IDX8(srow, wi1));
+          sh_v[i] = BOR(SHR(w0, I(bs)), SHL(w1, I(64u - bs)));
+        } else {
+          unsigned bs = (unsigned)(-dc);
+          unsigned w0 = LD64(IDX8(srow, wi));
+          unsigned wm1 = SELI(INE(wi, I(0)), SUB(wi, I(1)), SUB(nwv, I(1)));
+          unsigned wp = LD64(IDX8(srow, wm1));
+          sh_v[i] = BOR(SHL(w0, I(bs)), SHR(wp, I(64u - bs)));
+        }
+      });
+      unsigned res_w = st_emit_word_body(ab, &P, sh_v, root_expr);
+      ST64(IDX8(ADD(VG(v_dst), MUL(r, rb)), wi), res_w);
+      VS(v_wi, ADD(wi, I(1)));
+      END_JMP(wbody, whead);
+
+      PATCH(rhead, rbody); PATCH(whead, wbody);
+    }
+
+    fn = compile_and_cache_ex(ctx, ab, key, klen, kh, KERN_STENCIL_BIT, om->count);
+    AB_END();
+    if (!fn) R APL_OK;
+  }
+
+  UJ oext[2] = {nr, nc};
+  AplStatus st = apl_alloc(ctx, APL_BIT, 2, oext, out);
+  if (st != APL_OK) { *handled = true; R st; }
+  const UJ *sw = PTR_BIT(om) + (om->origin >> 6);
+  (void)fn(out->owner->data, (const void *const *)sw, (const int64_t *)(uintptr_t)nr, nw, 0, 0);
+  out->owner->range_known = 1; out->owner->lo = 0; out->owner->hi = 1;
+  ctx->stats.jit_runs++;
+  ctx->stats.fused_ops += (uint64_t)P.nexprs + (uint64_t)P.nsh;
+  *handled = true;
+  R APL_OK;
+}
+
 AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
                            AplArray *out, bool *handled) {
   *handled = false;
   if (!id || id >= ast->len) return APL_OK;
   const AplNode *n = &ast->nodes[id];
+
+  /* Case 0: Halide-style 2D bit-stencil dfn JIT compiler (any monadic cellular
+   * automaton / morphological filter on a packed APL_BIT matrix). */
+  if (ctx->dfn_depth > 0) {
+    const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+    if (!fr->has_alpha && fr->omega.elem == APL_BIT && fr->omega.rank == 2 &&
+        fr->omega.contiguous && (fr->omega.origin & 63) == 0 &&
+        fr->omega.extent[0] >= 3 && fr->omega.extent[1] >= 64 &&
+        (fr->omega.extent[1] & 63u) == 0) {
+      AplStatus st = try_eval_bit_stencil_dfn(ctx, ast, id, &fr->omega, out, handled);
+      if (*handled) return st;
+    }
+  }
 
   /* Case 1: Monadic reduce / scan (`f/ expr`, `f\ expr`), or 2-train atop
    * `(f/ g) y` where `f/` is the outer verb! */
@@ -1792,22 +3444,33 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
       }
     }
 
-    /* Rank-cell fused 2D row reduction: `op/⍤1 M` */
+    /* Rank-cell fused 2D row reduction: `op/⍤1 M` or fused `op/⍤1 (expr)`! */
     if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_RANK) {
       const AplAst *last = fast; AplExprId lid = fn->a;
       resolve_fn(ctx, &last, &lid);
       const AplNode *lfn = &last->nodes[lid];
       if (lfn->kind == APL_N_DERIVED1 && lfn->mod == APL_OP_REDUCE &&
           last->nodes[lfn->a].kind == APL_N_PRIM) {
-        AplArray rspec, my;
+        AplArray rspec;
         if (apl_eval_ref(ctx, fast, fn->b, &rspec) == APL_OK) {
           bool is_rank1 = (rspec.count == 1 &&
                            apl_read_i64_at(&rspec, rspec.origin) == 1);
           apl_release(&rspec);
-          if (is_rank1 && apl_eval_ref(ctx, ast, n->b, &my) == APL_OK) {
-            AplStatus st = run_jit_rank_red2d(ctx, last->nodes[lfn->a].prim, &my, out, handled);
-            apl_release(&my);
+          if (is_rank1) {
+            AplDag d2;
+            memset(&d2, 0, sizeof d2);
+            int r2 = dag_build_expr(ctx, ast, n->b, &d2);
+            AplStatus st = APL_OK;
+            if (r2 >= 0 && d2.rank == 2 && d2.nnodes >= 2)
+              st = run_jit_rank_red2d_dag(ctx, last->nodes[lfn->a].prim, &d2, r2, out, handled);
+            dag_dispose(&d2);
             if (*handled) return st;
+            AplArray my;
+            if (apl_eval_opt(ctx, ast, n->b, &my) == APL_OK) {
+              st = run_jit_rank_red2d(ctx, last->nodes[lfn->a].prim, &my, out, handled);
+              apl_release(&my);
+              if (*handled) return st;
+            }
           }
         }
       }
@@ -1821,17 +3484,21 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
       int r = dag_build_expr(ctx, ast, n->b, &d);
       AplStatus st = APL_OK;
       if (r >= 0) {
-        if (fn->mod == APL_OP_REDUCE)
-          st = run_jit_reduce(ctx, fast->nodes[fn->a].prim, &d, r, out, handled);
-        else
+        if (fn->mod == APL_OP_REDUCE) {
+          if (d.rank == 2 && d.nnodes >= 2)
+            st = run_jit_rank_red2d_dag(ctx, fast->nodes[fn->a].prim, &d, r, out, handled);
+          else
+            st = run_jit_reduce(ctx, fast->nodes[fn->a].prim, &d, r, out, handled);
+        } else {
           st = run_jit_scan(ctx, fast->nodes[fn->a].prim, &d, r, out, handled);
+        }
       }
       dag_dispose(&d);
       if (*handled) return st;
       /* Also fuse 2D matrix row reduction `+/ M` via KERN_RANK_RED2D! */
       if (fn->mod == APL_OP_REDUCE) {
         AplArray my;
-        if (apl_eval_ref(ctx, ast, n->b, &my) == APL_OK) {
+        if (apl_eval_opt(ctx, ast, n->b, &my) == APL_OK) {
           if (my.rank == 2)
             st = run_jit_rank_red2d(ctx, fast->nodes[fn->a].prim, &my, out, handled);
           apl_release(&my);
@@ -1935,8 +3602,8 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
         fast->nodes[fn->a].kind == APL_N_PRIM && fast->nodes[fn->a].prim == APL_P_ADD &&
         fast->nodes[fn->b].kind == APL_N_PRIM && fast->nodes[fn->b].prim == APL_P_MUL) {
       AplArray ax, ay;
-      if (apl_eval_ref(ctx, ast, n->c, &ay) == APL_OK) {
-        if (apl_eval_ref(ctx, ast, n->a, &ax) == APL_OK) {
+      if (apl_eval_opt(ctx, ast, n->c, &ay) == APL_OK) {
+        if (apl_eval_opt(ctx, ast, n->a, &ax) == APL_OK) {
           AplStatus st = run_jit_matmul(ctx, &ax, &ay, out, handled);
           apl_release(&ax);
           apl_release(&ay);
@@ -1966,8 +3633,8 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
           apl_release(&rspec);
           if ((lr == 0 && rr == 1) || (lr == 1 && rr == 0)) {
             AplArray ax, ay;
-            if (apl_eval_ref(ctx, ast, n->c, &ay) == APL_OK) {
-              if (apl_eval_ref(ctx, ast, n->a, &ax) == APL_OK) {
+            if (apl_eval_opt(ctx, ast, n->c, &ay) == APL_OK) {
+              if (apl_eval_opt(ctx, ast, n->a, &ax) == APL_OK) {
                 AplStatus st = APL_OK;
                 if (lr == 0 && rr == 1)
                   st = run_jit_rank_map2d(ctx, lfn->prim, &ax, &ay, true, out, handled);
@@ -1999,16 +3666,31 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
     }
   }
 
-  /* Case 3: General fused pointwise map DAG (covers arbitrary `A + B × C`,
-   * trains like `((⊢ + 1) × (⊢ - 1)) X`, `B × (A > 0)`, etc.). */
+  /* Case 2.5: General 2D boolean stencil sum (`u + d + (¯1⌽⍵) + ...`) via SWAR CSA. */
   {
+    AplStatus st = try_eval_bit_stencil_sum(ctx, ast, id, out, handled);
+    if (*handled) return st;
+  }
+
+  /* Case 3: General fused pointwise map DAG (covers arbitrary `A + B × C`,
+   * trains like `((⊢ + 1) × (⊢ - 1)) X`, `B × (A > 0)`, etc.).
+   * Skip pure-scalar roots (`(+/⍵) ÷ ≢⍵`, `(+/ dx × dy) ÷ (+/ dx × dx)`) BEFORE
+   * dag_build_expr so pure-scalar subexpressions are never evaluated twice!
+   * Keep standalone integer comparisons (`n = 3`, `(1↓s) ≠ ¯1↓s`) on eval.c's
+   * SWAR path so they produce 1-bit packed APL_BIT instead of 1-byte APL_BOOL. */
+  if (!ast_is_pure_scalar_expr(ctx, ast, id, 0)) {
     AplDag d;
     memset(&d, 0, sizeof d);
     int r = dag_build_expr(ctx, ast, id, &d);
     AplStatus st = APL_OK;
-    if (r >= 0 && d.nnodes >= 2)
+    bool simple_int_cmp = (r >= 0 && d.nnodes <= 3 &&
+        d.nodes[r].kind == D_DYAD &&
+        d.nodes[r].prim >= APL_P_LT && d.nodes[r].prim <= APL_P_NE &&
+        IS_INT(d.nodes[d.nodes[r].a].elem) && IS_INT(d.nodes[d.nodes[r].b].elem));
+    if (r >= 0 && d.nnodes >= 2 && !simple_int_cmp)
       st = run_jit_map(ctx, &d, r, out, handled);
     dag_dispose(&d);
     return st;
   }
+  return APL_OK;
 }

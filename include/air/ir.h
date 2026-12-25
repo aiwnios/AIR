@@ -54,9 +54,19 @@ typedef enum {
   AIR_BOOL = 3,
   AIR_F32 = 4,
   AIR_I8, AIR_U8, AIR_I16, AIR_U16, AIR_I32, AIR_U32,
-  AIR_V128, /* opaque 128-bit SIMD payload carried in an XMM home */
+  AIR_SVEC, /* unified vector type: vec_bytes=0 scalable (RVV/std::simd) or 16/32/64 lowered */
   AIR_TYPE_COUNT
 } AirType;
+
+static inline unsigned air_svec_elem_bytes(AirType t) {
+  switch (t) {
+  case AIR_I8:  case AIR_U8:  return 1;
+  case AIR_I16: case AIR_U16: return 2;
+  case AIR_I32: case AIR_U32: case AIR_F32: return 4;
+  case AIR_I64: case AIR_U64: case AIR_F64: return 8;
+  default: return 0;
+  }
+}
 
 static inline unsigned air_int_width(AirType t) {
   switch (t) {
@@ -162,11 +172,13 @@ typedef enum {
    * D[j] += X[j^1] + lo32(X[j]^Y[j])*hi32(X[j]^Y[j]) (PAIR_MUL32).
    * Requires ACCUMULATE flag; these modes consume both b and c. */
   AIR_LANE_PAIR_ADD64=30, AIR_LANE_PAIR_MUL32=31,
-  /* Packed IEEE-754 min/max for register-SSA AIR_V128_LANE_RR (placed above
-   * the AIR_LANE_ACCUMULATE=32 bit so memory-op accumulate flags stay disjoint). */
-  AIR_LANE_FMIN=64, AIR_LANE_FMAX=65
+  /* Packed IEEE-754 min/max/sqrt and intra-vector prefix scan / splat-last
+   * for register-SSA V128/V256/V512 & AIR_SVEC ops (placed above the
+   * AIR_LANE_ACCUMULATE=32 bit so memory-op flags stay disjoint). */
+  AIR_LANE_FMIN=64, AIR_LANE_FMAX=65, AIR_LANE_FSQRT=66,
+  AIR_LANE_SCAN_ADD=67, AIR_LANE_SPLAT_LAST=68
 } AirVecLaneOp;
-enum { AIR_LANE_ACCUMULATE = 32 };
+enum { AIR_LANE_ACCUMULATE = 32, AIR_CMP_MASK_FP = 16 };
 #if AIR_EXPERIMENTAL_E2K_PACKED
 /* Modulo arithmetic within each lane, never carries across lanes. The
  * memory op snapshots both 16-byte inputs before writing any destination
@@ -199,6 +211,7 @@ typedef struct {
   unsigned debug_location; /* opaque optional source location ID, zero means none */
   AirSymbolKind symbol_kind; /* zero: imm is an ordinary number */
   unsigned symbol_id;        /* symbol table index when symbol_kind != 0 */
+  uint8_t vec_bytes;         /* AIR_SVEC width in bytes: 0=scalable, 16=V128, 32=V256, 64=V512 */
 } AirValue;
 
 /* Pure unsigned 32/64-bit rotate on a word carrier. Narrow output is
@@ -269,7 +282,20 @@ typedef struct {
 typedef struct {
   AirType type;
   unsigned uses;
+  uint8_t vec_bytes; /* AIR_SVEC width in bytes: 0=scalable, 16=V128, 32=V256, 64=V512 */
 } AirVar;
+
+/* Concrete vector byte width of a lowered AIR_SVEC value or AirVar (16/32/64).
+ * Producers targeting fixed 128-bit register-SSA that leave vec_bytes==0
+ * default to 16 bytes after ISA lowering. */
+static inline unsigned air_val_vec_bytes(const AirValue *v) {
+  if (!v || v->type != AIR_SVEC) return 0;
+  return v->vec_bytes ? (unsigned)v->vec_bytes : 16u;
+}
+static inline unsigned air_var_vec_bytes(const AirVar *vr) {
+  if (!vr || vr->type != AIR_SVEC) return 0;
+  return vr->vec_bytes ? (unsigned)vr->vec_bytes : 16u;
+}
 
 typedef struct {
   unsigned size, align; /* nonzero size supplies a SysV stack-by-value block */

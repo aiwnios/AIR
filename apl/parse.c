@@ -472,6 +472,7 @@ typedef struct {
   const AplTok *toks;
   size_t len, pos;
   int dfn_depth;
+  uint8_t dfn_shadow[64]; /* bit 0: local `w` assigned; bit 1: local `a` assigned */
 } Parser;
 
 static AplStatus parse_segment(Parser *P, TokKind stop_tok, ParseItem *out);
@@ -628,12 +629,17 @@ static AplStatus parse_atom(Parser *P, ParseItem *out) {
     *out = (ParseItem){(tk->sub == 2) ? ITEM_FN : ITEM_VAL, id};
   } else if (tk->kind == TOK_IDENT) {
     /* Inside dfns `{...}`, accept clean ASCII aliases `w`/`omega`, `a`/`alpha`,
-     * and `rec`/`del` without reserving `a`/`w` as global keywords outside dfns. */
-    if (P->dfn_depth > 0 && (match_kw(tk->start, tk->len, "w") || match_kw(tk->start, tk->len, "omega"))) {
+     * and `rec`/`del` without reserving `a`/`w` as global keywords outside dfns.
+     * Once a dfn assigns local `w ← ...`, subsequent `w` reads the local var
+     * while `⍵` and `omega` continue to refer to the right argument. */
+    uint8_t sh = (P->dfn_depth > 0 && P->dfn_depth <= 64) ? P->dfn_shadow[P->dfn_depth - 1] : 0;
+    if (P->dfn_depth > 0 && (match_kw(tk->start, tk->len, "omega") ||
+                             (!(sh & 1u) && match_kw(tk->start, tk->len, "w")))) {
       P->pos++;
       AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_DFN_ARG, .flags = 0});
       *out = (ParseItem){ITEM_VAL, id};
-    } else if (P->dfn_depth > 0 && (match_kw(tk->start, tk->len, "a") || match_kw(tk->start, tk->len, "alpha"))) {
+    } else if (P->dfn_depth > 0 && (match_kw(tk->start, tk->len, "alpha") ||
+                                    (!(sh & 2u) && match_kw(tk->start, tk->len, "a")))) {
       P->pos++;
       AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_DFN_ARG, .flags = 1});
       *out = (ParseItem){ITEM_VAL, id};
@@ -652,6 +658,7 @@ static AplStatus parse_atom(Parser *P, ParseItem *out) {
   } else if (tk->kind == TOK_LBRACE) {
     /* Dyalog dfn `{ stmt1 ⋄ cond : expr ⋄ ... }` -> first-class function atom. */
     P->pos++;
+    if (P->dfn_depth < 64) P->dfn_shadow[P->dfn_depth] = 0;
     P->dfn_depth++;
     AplExprId body = 0;
     while (P->pos < P->len && P->toks[P->pos].kind != TOK_RBRACE) {
@@ -760,6 +767,8 @@ static AplStatus parse_segment(Parser *P, TokKind stop_tok, ParseItem *out) {
       ParseItem rhs;
       AplStatus st = parse_segment(P, stop_tok, &rhs);
       if (st != APL_OK) return st;
+      if (P->dfn_depth > 0 && P->dfn_depth <= 64 && nt->len == 1 && nt->start[0] == 'w')
+        P->dfn_shadow[P->dfn_depth - 1] |= 1u;
       AplExprId aid = ast_add(P->ast, (AplNode){
           .kind = APL_N_ASSIGN, .a = rhs.id, .name = name, .name_hash = h,
           .flags = (uint8_t)(rhs.cls == ITEM_FN ? 1 : 0)});

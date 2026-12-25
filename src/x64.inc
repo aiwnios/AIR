@@ -29,6 +29,8 @@ static int x64_op_requires_sse(AirOp op) {
   case AIR_V128_BIN_RR:
   case AIR_V128_LANE_RR:
   case AIR_V128_SPLAT_RR:
+  case AIR_V256_FMADD_RR:
+  case AIR_VEC_CMP_MASK:
     return 1;
   default:
     return op >= AIR_X64_V128_CMP && op <= AIR_X64_V128_MOVNTDQ;
@@ -50,7 +52,7 @@ static int x64_validate_fn(const AirFunction *f, AirCompileError *error) {
       if(f->param_f64[p])return air_compile_fail(error,"parameter requires a disabled SSE register",0);
     for(unsigned i=0;i<f->nv;i++){
       const AirValue *v=&f->v[i];
-      if(f->x64_no_sse && (air_is_float_type(v->type) || v->type==AIR_V128 ||
+      if(f->x64_no_sse && (air_is_float_type(v->type) || v->type==AIR_SVEC ||
           x64_op_requires_sse(v->op)))
         return air_compile_fail(error,"SSE instruction required but disabled",v->line);
       if(v->op==AIR_CALL){

@@ -31,15 +31,29 @@ extern "C" {
 #define APL_AXIS_IOTA ((int8_t)-2)
 
 typedef enum {
-  APL_BOOL = 0, /* 1B: canonical 0 or 1 byte */
-  APL_I64  = 1, /* 8B: signed 64-bit integer */
-  APL_F64  = 2, /* 8B: IEEE-754 double */
-  APL_C128 = 3, /* 16B: complex double {re, im} (e.g. 3J4) */
-  APL_CHAR = 4, /* 4B: UTF-32 Unicode scalar value ('hello') */
-  APL_BIG  = 5, /* 8B: refcounted AplBig* arbitrary-precision integer */
-  APL_BIGF = 6, /* 8B: refcounted AplBigFloat* arbitrary-precision float */
-  APL_BOX  = 7, /* sizeof(AplArray): nested/boxed array element (⊂, ragged ¨) */
+  APL_BIT  = 0, /* 1-bit packed (64 bools/uint64_t; origin & stride in BITS!) */
+  APL_BOOL = 1, /* 1B: canonical 0 or 1 byte */
+  APL_I8   = 2, /* 1B: signed 8-bit integer */
+  APL_I16  = 3, /* 2B: signed 16-bit integer */
+  APL_I32  = 4, /* 4B: signed 32-bit integer */
+  APL_I64  = 5, /* 8B: signed 64-bit integer */
+  APL_F64  = 6, /* 8B: IEEE-754 double */
+  APL_C128 = 7, /* 16B: complex double {re, im} (e.g. 3J4) */
+  APL_CHAR = 8, /* 4B: UTF-32 Unicode scalar value ('hello') */
+  APL_BIG  = 9, /* 8B: refcounted AplBig* arbitrary-precision integer */
+  APL_BIGF = 10,/* 8B: refcounted AplBigFloat* arbitrary-precision float */
+  APL_BOX  = 11,/* sizeof(AplArray): nested/boxed array element (⊂, ragged ¨) */
 } AplElem;
+
+/* Choose minimal narrow byte-addressed integer width for a known [lo, hi] range
+ * on bulk arrays (count >= 64); boolean comparisons/logic emit APL_BIT directly. */
+ZI B apl_narrow_int_elem(J lo, J hi, UJ count) {
+  if (count < 64u) R APL_I64;
+  if (lo >= INT8_MIN  && hi <= INT8_MAX)  R APL_I8;
+  if (lo >= INT16_MIN && hi <= INT16_MAX) R APL_I16;
+  if (lo >= INT32_MIN && hi <= INT32_MAX) R APL_I32;
+  R APL_I64;
+}
 
 typedef struct AplBig {
   uint32_t refs;
@@ -439,6 +453,11 @@ void apl_bigf_print(FILE *out, const AplBigFloat *bf);
 void apl_infer_expr(const AplCtx *ctx, const AplAst *ast, AplExprId id,
                     AplTypeFact *out);
 
+/* Narrow/bit-packed storage helpers (array.c) */
+size_t apl_buf_bytes(B elem, UJ count);
+void apl_write_i64_at(AplArray *dst, UJ di, J v);
+void apl_copy_at(AplArray *dst, UJ di, const AplArray *src, J soff);
+
 /* Workspace bindings (array.c) */
 uint32_t apl_hash_name(const char *s);
 AplBinding *apl_lookup_var(const AplCtx *ctx, const char *name, uint32_t hash);
@@ -484,8 +503,10 @@ AplStatus apl_op_index_of(AplCtx *ctx, const AplArray *x, const AplArray *y,
 void apl_ast_dispose(AplAst *ast);
 AplStatus apl_parse(AplCtx *ctx, const char *src, AplAst *ast, AplExprId *root);
 
-/* Scalar reference evaluator (eval.c) */
+/* Scalar reference & optimized evaluators (eval.c) */
 AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
+                       AplArray *out);
+AplStatus apl_eval_opt(AplCtx *ctx, const AplAst *ast, AplExprId id,
                        AplArray *out);
 AplStatus apl_eval_line(AplCtx *ctx, const char *src, AplArray *out,
                         bool *has_value);

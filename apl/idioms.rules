@@ -80,6 +80,39 @@ idiom leading_ones
   action apl_idiom_leading_ones(ctx, ast, $x, out, handled)
 end
 
+# Monotonicity & all-equal checks on adjacent pairs (before generic all_le/ge/eq):
+# ∧/ (¯1↓X) ≤ 1↓X, ∧/ (1↓X) ≥ ¯1↓X, ∧/ (¯1↓X) ≥ 1↓X, ∧/ (1↓X) ≤ ¯1↓X,
+# and ∧/ (1↓X) = ¯1↓X -> O(1) via APL_FL_ASC/DSC metadata or O(n) early-exit.
+idiom is_sorted_asc_lr
+  match monad(reduce(AND), dyad(dyad(lit(-1), DROP, $x), LE, dyad(lit(1), DROP, $x)))
+  action apl_idiom_adj_order(ctx, ast, $x, APL_P_LE, out, handled)
+end
+
+idiom is_sorted_asc_rl
+  match monad(reduce(AND), dyad(dyad(lit(1), DROP, $x), GE, dyad(lit(-1), DROP, $x)))
+  action apl_idiom_adj_order(ctx, ast, $x, APL_P_LE, out, handled)
+end
+
+idiom is_sorted_desc_lr
+  match monad(reduce(AND), dyad(dyad(lit(-1), DROP, $x), GE, dyad(lit(1), DROP, $x)))
+  action apl_idiom_adj_order(ctx, ast, $x, APL_P_GE, out, handled)
+end
+
+idiom is_sorted_desc_rl
+  match monad(reduce(AND), dyad(dyad(lit(1), DROP, $x), LE, dyad(lit(-1), DROP, $x)))
+  action apl_idiom_adj_order(ctx, ast, $x, APL_P_GE, out, handled)
+end
+
+idiom all_equal_lr
+  match monad(reduce(AND), dyad(dyad(lit(1), DROP, $x), EQ, dyad(lit(-1), DROP, $x)))
+  action apl_idiom_adj_order(ctx, ast, $x, APL_P_EQ, out, handled)
+end
+
+idiom all_equal_rl
+  match monad(reduce(AND), dyad(dyad(lit(-1), DROP, $x), EQ, dyad(lit(1), DROP, $x)))
+  action apl_idiom_adj_order(ctx, ast, $x, APL_P_EQ, out, handled)
+end
+
 # Short-circuiting all/any comparisons: ∧/ (X cmp Y) and ∨/ (X cmp Y) without
 # materializing an intermediate boolean array.
 idiom all_eq
@@ -157,4 +190,73 @@ end
 idiom count_divisible
   match monad(reduce(ADD), dyad(lit(0), EQ, dyad($d, MOD, $x)))
   action apl_idiom_count_divisible(ctx, ast, $d, $x, out, handled)
+end
+
+# Mixed scalar-vector / vector-vector comparison counts: +/ (X cmp Y)
+# -> single-pass count without materializing a boolean/bit array.
+idiom count_eq
+  match monad(reduce(ADD), dyad($x, EQ, $y))
+  action apl_idiom_count_cmp(ctx, ast, APL_P_EQ, $x, $y, out, handled)
+end
+
+idiom count_ne
+  match monad(reduce(ADD), dyad($x, NE, $y))
+  action apl_idiom_count_cmp(ctx, ast, APL_P_NE, $x, $y, out, handled)
+end
+
+idiom count_lt
+  match monad(reduce(ADD), dyad($x, LT, $y))
+  action apl_idiom_count_cmp(ctx, ast, APL_P_LT, $x, $y, out, handled)
+end
+
+idiom count_le
+  match monad(reduce(ADD), dyad($x, LE, $y))
+  action apl_idiom_count_cmp(ctx, ast, APL_P_LE, $x, $y, out, handled)
+end
+
+idiom count_gt
+  match monad(reduce(ADD), dyad($x, GT, $y))
+  action apl_idiom_count_cmp(ctx, ast, APL_P_GT, $x, $y, out, handled)
+end
+
+idiom count_ge
+  match monad(reduce(ADD), dyad($x, GE, $y))
+  action apl_idiom_count_cmp(ctx, ast, APL_P_GE, $x, $y, out, handled)
+end
+
+# Filtered count & sum without materializing the compressed array:
+# ≢ (M / V) -> popcount M; +/ (M / V) -> single-pass masked sum.
+idiom count_filter
+  match monad(TALLY, dyad($m, COMPRESS, $v))
+  action apl_idiom_count_filter(ctx, ast, $m, $v, out, handled)
+end
+
+idiom sum_filter
+  match monad(reduce(ADD), dyad($m, COMPRESS, $v))
+  action apl_idiom_sum_filter(ctx, ast, $m, $v, out, handled)
+end
+
+# Classic APLcart run-start / partition-boundary indices (before where_tally):
+# (1 , (1↓X) ≠ ¯1↓X) / ⍳≢X and (1 , (¯1↓X) ≠ 1↓X) / ⍳≢X -> single-pass scan
+# avoiding drop views, bit-array allocation, and bit-shifted `1 ,` prepend.
+idiom run_starts_lr
+  match dyad(dyad(lit(1), COMMA, dyad(dyad(lit(1), DROP, $x), NE, dyad(lit(-1), DROP, $x))), COMPRESS, monad(IOTA, monad(TALLY, $x)))
+  action apl_idiom_run_starts(ctx, ast, $x, out, handled)
+end
+
+idiom run_starts_rl
+  match dyad(dyad(lit(1), COMMA, dyad(dyad(lit(-1), DROP, $x), NE, dyad(lit(1), DROP, $x))), COMPRESS, monad(IOTA, monad(TALLY, $x)))
+  action apl_idiom_run_starts(ctx, ast, $x, out, handled)
+end
+
+# Boolean where / indices of 1s: M / ⍳≢X and M / ⍳N -> direct bitset ctzll
+# extraction without ever materializing the ⍳N index vector.
+idiom where_tally
+  match dyad($m, COMPRESS, monad(IOTA, monad(TALLY, $x)))
+  action apl_idiom_where(ctx, ast, $m, $x, true, out, handled)
+end
+
+idiom where_iota
+  match dyad($m, COMPRESS, monad(IOTA, $n))
+  action apl_idiom_where(ctx, ast, $m, $n, false, out, handled)
 end

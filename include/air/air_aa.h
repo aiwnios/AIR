@@ -380,9 +380,11 @@ static inline int air_aa_wide_op_raw(const AirValue *v,
   unsigned wa = 0, ww = 0;
   switch (v->op) {
   case AIR_V128_LOAD:
-    read_addrs[nr] = v->a; read_widths[nr++] = 16u;
+    read_addrs[nr] = v->a; read_widths[nr++] = air_val_vec_bytes(v) ? air_val_vec_bytes(v) : 16u;
     break;
   case AIR_V128_STORE:
+    wa = v->a; ww = air_val_vec_bytes(v) ? air_val_vec_bytes(v) : 16u; hw = 1;
+    break;
   case AIR_V128_BIN_RR:
     wa = v->a; ww = 16u; hw = 1;
     break;

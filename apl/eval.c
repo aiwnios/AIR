@@ -277,6 +277,30 @@ static AplStatus eval_scalar_monad_ex(AplCtx *ctx, uint8_t prim,
   }
   CHECK_DOMAIN(y->elem != APL_CHAR, "DOMAIN ERROR: scalar numeric op on character array");
   if (prim == APL_P_NOT) {
+    if (y->elem == APL_BIT && y->contiguous && (y->origin & 63) == 0) {
+      /* Capture source word pointer before apl_alloc_reuse steals reuse_y->owner. */
+      const UJ *src = PTR_BIT(y) + (y->origin >> 6);
+      UJ n = y->count, nw = apl_bit_words(n);
+      bool do_in = (reuse_y != NULL && IS_OWNED(reuse_y));
+      TRY(apl_alloc_reuse(ctx, APL_BIT, y->rank, y->extent, do_in ? reuse_y : NULL, out));
+      UJ *dst = PTR_BIT(out);
+      DO(nw, dst[i] = ~src[i]);
+      if (nw && (n & 63)) dst[nw - 1] &= (UINT64_C(1) << (n & 63)) - 1;
+      out->owner->range_known = 1; out->owner->lo = 0; out->owner->hi = 1;
+      R APL_OK;
+    }
+    bool pack = (y->count >= 64 && IS_BOOL(y->elem));
+    if (pack) {
+      TRY(apl_alloc(ctx, APL_BIT, y->rank, y->extent, out));
+      UJ *dst = PTR_BIT(out), n = y->count;
+      for (UJ i = 0; i < n; i += 64) {
+        UJ w = 0, lim = (n - i < 64) ? (n - i) : 64;
+        DOK(b, lim, if (!apl_read_i64_at(y, APL_OFF(y, i + b))) w |= UINT64_C(1) << b);
+        dst[i >> 6] = w;
+      }
+      out->owner->range_known = 1; out->owner->lo = 0; out->owner->hi = 1;
+      R APL_OK;
+    }
     bool do_inplace = (reuse_y != NULL && y->elem == APL_BOOL && IS_OWNED(reuse_y));
     TRY(apl_alloc_reuse(ctx, APL_BOOL, y->rank, y->extent,
                         do_inplace ? reuse_y : NULL, out));
@@ -599,6 +623,177 @@ static AplStatus eval_scalar_dyad_ex(AplCtx *ctx, uint8_t prim,
       apl_update_i64_range(out);
       return APL_OK;
     }
+    /* Pack >=64 integer comparisons into 1-bit APL_BIT (8x smaller, 64-bit word ops downstream). */
+    if (IS_INT(x->elem) && IS_INT(y->elem)) {
+      UJ tot = 1; DO(rank, tot *= ext[i]);
+      if (tot >= 64) {
+        TRY(apl_alloc(ctx, APL_BIT, rank, ext, out));
+        UJ *dst = PTR_BIT(out);
+        bool fast_same = (x->elem == y->elem && x->elem != APL_BIT &&
+                          (xs || x->contiguous) && (ys || y->contiguous));
+        if (fast_same) {
+          /* Fast SWAR equal/not-equal for contiguous same-width integer arrays
+           * (`(1↓s) ≠ (¯1↓s)`): checks 8 bytes per word, skipping equal runs in 1 cycle! */
+          if (!xs && !ys && (prim == APL_P_NE || prim == APL_P_EQ)) {
+            const B *xb = x->owner->data + x->origin;
+            const B *yb = y->owner->data + y->origin;
+            bool is_ne = (prim == APL_P_NE);
+            #define APL_SWAR_EQNE(T, STEP) do { \
+              const T *xp = (const T *)xb, *yp = (const T *)yb; \
+              for (UJ i = 0; i < tot; i += 64) { \
+                UJ w = 0, lim = (tot - i < 64) ? (tot - i) : 64; \
+                UJ b = 0; \
+                /* 32-byte (4-word) fast run skip: 1 branch checks 16 H's or 32 I8's! */ \
+                for (; b + (STEP) * 4 <= lim; b += (STEP) * 4) { \
+                  UJ a0, b0, a1, b1, a2, b2, a3, b3; \
+                  const B *px = (const B *)(xp + i + b), *py = (const B *)(yp + i + b); \
+                  memcpy(&a0, px, 8);      memcpy(&b0, py, 8); \
+                  memcpy(&a1, px + 8, 8);  memcpy(&b1, py + 8, 8); \
+                  memcpy(&a2, px + 16, 8); memcpy(&b2, py + 16, 8); \
+                  memcpy(&a3, px + 24, 8); memcpy(&b3, py + 24, 8); \
+                  if (((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) == 0) { \
+                    if (!is_ne) { \
+                      UJ m = ((STEP) * 4 == 64) ? ~UINT64_C(0) : ((UINT64_C(1) << ((STEP) * 4)) - 1u); \
+                      w |= m << b; \
+                    } \
+                  } else { \
+                    DOK(u, (STEP) * 4, w |= (UJ)(is_ne ? (xp[i+b+u] != yp[i+b+u]) : (xp[i+b+u] == yp[i+b+u])) << (b + u)); \
+                  } \
+                } \
+                for (; b < lim; ++b) \
+                  w |= (UJ)(is_ne ? (xp[i+b] != yp[i+b]) : (xp[i+b] == yp[i+b])) << b; \
+                dst[i >> 6] = w; \
+              } \
+            } while (0)
+            SW(x->elem) {
+              CS(APL_BOOL, APL_SWAR_EQNE(B,  8));
+              CS(APL_I8,   APL_SWAR_EQNE(I8, 8));
+              CS(APL_I16,  APL_SWAR_EQNE(H,  4));
+              CS(APL_I32,  APL_SWAR_EQNE(W,  2));
+              CS(APL_I64,  {
+                const J *xp = (const J *)xb, *yp = (const J *)yb;
+                for (UJ i = 0; i < tot; i += 64) {
+                  UJ w = 0, lim = (tot - i < 64) ? (tot - i) : 64;
+                  if (is_ne) { DOK(b, lim, w |= (UJ)(xp[i+b] != yp[i+b]) << b); }
+                  else       { DOK(b, lim, w |= (UJ)(xp[i+b] == yp[i+b]) << b); }
+                  dst[i >> 6] = w;
+                }
+              });
+              default: break;
+            }
+            #undef APL_SWAR_EQNE
+            out->owner->range_known = 1; out->owner->lo = 0; out->owner->hi = 1;
+            R APL_OK;
+          }
+          /* Typed contiguous/scalar fast loop: branchless bit accumulation. */
+          #define APL_CMP_BIT_LOOP(T) do { \
+            const T *xp = (const T *)(x->owner->data + x->origin); \
+            const T *yp = (const T *)(y->owner->data + y->origin); \
+            T x0 = xs ? xp[0] : 0, y0 = ys ? yp[0] : 0; \
+            for (UJ i = 0; i < tot; i += 64) { \
+              UJ w = 0, lim = (tot - i < 64) ? (tot - i) : 64; \
+              SW(prim) { \
+                CS(APL_P_EQ, DOK(b, lim, w |= (UJ)((xs?x0:xp[i+b]) == (ys?y0:yp[i+b])) << b)); \
+                CS(APL_P_NE, DOK(b, lim, w |= (UJ)((xs?x0:xp[i+b]) != (ys?y0:yp[i+b])) << b)); \
+                CS(APL_P_LT, DOK(b, lim, w |= (UJ)((xs?x0:xp[i+b]) <  (ys?y0:yp[i+b])) << b)); \
+                CS(APL_P_LE, DOK(b, lim, w |= (UJ)((xs?x0:xp[i+b]) <= (ys?y0:yp[i+b])) << b)); \
+                CS(APL_P_GT, DOK(b, lim, w |= (UJ)((xs?x0:xp[i+b]) >  (ys?y0:yp[i+b])) << b)); \
+                CS(APL_P_GE, DOK(b, lim, w |= (UJ)((xs?x0:xp[i+b]) >= (ys?y0:yp[i+b])) << b)); \
+                default: break; \
+              } \
+              dst[i >> 6] = w; \
+            } \
+          } while (0)
+          SW(x->elem) {
+            CS(APL_BOOL, APL_CMP_BIT_LOOP(B));
+            CS(APL_I8,   APL_CMP_BIT_LOOP(I8));
+            CS(APL_I16,  APL_CMP_BIT_LOOP(H));
+            CS(APL_I32,  APL_CMP_BIT_LOOP(W));
+            CS(APL_I64,  APL_CMP_BIT_LOOP(J));
+            default: break;
+          }
+          #undef APL_CMP_BIT_LOOP
+        } else if ((xs && y->elem != APL_BIT && y->contiguous) ||
+                   (ys && x->elem != APL_BIT && x->contiguous)) {
+          /* Scalar vs contiguous narrow int (e.g. `0 = 3 | ⍳4096`, `n = 3`). */
+          const AplArray *vec = xs ? y : x;
+          J sv = apl_read_i64_at(xs ? x : y, (xs ? x : y)->origin);
+          B p2 = xs ? prim
+                    : (prim == APL_P_LT ? APL_P_GT : prim == APL_P_LE ? APL_P_GE
+                     : prim == APL_P_GT ? APL_P_LT : prim == APL_P_GE ? APL_P_LE : prim);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+          /* SWAR 8-byte equality/inequality pack for APL_I8 (`n = 3`, `n = 2`):
+           * compares 8 signed bytes in parallel and packs all 8 bits via one mul! */
+          if (vec->elem == APL_I8 && (p2 == APL_P_EQ || p2 == APL_P_NE)) {
+            const I8 *vp = (const I8 *)(vec->owner->data + vec->origin);
+            bool is_ne = (p2 == APL_P_NE);
+            if (sv < INT8_MIN || sv > INT8_MAX) {
+              UJ nw = apl_bit_words(tot), fill = is_ne ? ~UINT64_C(0) : 0u;
+              DO(nw, dst[i] = fill);
+              if (nw && (tot & 63u)) dst[nw - 1] &= (UINT64_C(1) << (tot & 63u)) - 1u;
+            } else {
+              UJ splat = UINT64_C(0x0101010101010101) * (B)(I8)sv;
+              for (UJ i = 0; i < tot; i += 64) {
+                UJ w = 0, lim = (tot - i < 64) ? (tot - i) : 64, b = 0;
+                for (; b + 8 <= lim; b += 8) {
+                  UJ v; memcpy(&v, vp + i + b, 8);
+                  UJ diff = v ^ splat;
+                  /* Borrow/carry-free per-byte zero test: max (0x7F+0x7F)=0xFE never carries across lanes. */
+                  UJ nz = ((diff & UINT64_C(0x7F7F7F7F7F7F7F7F)) + UINT64_C(0x7F7F7F7F7F7F7F7F)) | diff;
+                  UJ eq80 = ~nz & UINT64_C(0x8080808080808080);
+                  UJ m8 = ((eq80 >> 7) * UINT64_C(0x0102040810204080)) >> 56;
+                  if (is_ne) m8 ^= 0xFFu;
+                  w |= m8 << b;
+                }
+                for (; b < lim; ++b)
+                  if (is_ne ? ((J)vp[i+b] != sv) : ((J)vp[i+b] == sv)) w |= UINT64_C(1) << b;
+                dst[i >> 6] = w;
+              }
+            }
+            out->owner->range_known = 1; out->owner->lo = 0; out->owner->hi = 1;
+            R APL_OK;
+          }
+#endif
+          #define APL_SCMP_BIT_LOOP(T) do { \
+            const T *vp = (const T *)(vec->owner->data + vec->origin); \
+            for (UJ i = 0; i < tot; i += 64) { \
+              UJ w = 0, lim = (tot - i < 64) ? (tot - i) : 64; \
+              SW(p2) { \
+                CS(APL_P_EQ, DOK(b, lim, w |= (UJ)(sv == (J)vp[i+b]) << b)); \
+                CS(APL_P_NE, DOK(b, lim, w |= (UJ)(sv != (J)vp[i+b]) << b)); \
+                CS(APL_P_LT, DOK(b, lim, w |= (UJ)(sv <  (J)vp[i+b]) << b)); \
+                CS(APL_P_LE, DOK(b, lim, w |= (UJ)(sv <= (J)vp[i+b]) << b)); \
+                CS(APL_P_GT, DOK(b, lim, w |= (UJ)(sv >  (J)vp[i+b]) << b)); \
+                CS(APL_P_GE, DOK(b, lim, w |= (UJ)(sv >= (J)vp[i+b]) << b)); \
+                default: break; \
+              } \
+              dst[i >> 6] = w; \
+            } \
+          } while (0)
+          SW(vec->elem) {
+            CS(APL_BOOL, APL_SCMP_BIT_LOOP(B));
+            CS(APL_I8,   APL_SCMP_BIT_LOOP(I8));
+            CS(APL_I16,  APL_SCMP_BIT_LOOP(H));
+            CS(APL_I32,  APL_SCMP_BIT_LOOP(W));
+            CS(APL_I64,  APL_SCMP_BIT_LOOP(J));
+            default: break;
+          }
+          #undef APL_SCMP_BIT_LOOP
+        } else {
+          for (UJ i = 0; i < tot; i += 64) {
+            UJ w = 0, lim = (tot - i < 64) ? (tot - i) : 64;
+            DOK(b, lim, {
+              J vx = apl_read_i64_at(x, APL_OFF_BCAST(x, xs, i + b));
+              J vy = apl_read_i64_at(y, APL_OFF_BCAST(y, ys, i + b));
+              if (scalar_cmp_i64(prim, vx, vy)) w |= UINT64_C(1) << b;
+            });
+            dst[i >> 6] = w;
+          }
+        }
+        out->owner->range_known = 1; out->owner->lo = 0; out->owner->hi = 1;
+        R APL_OK;
+      }
+    }
     TRY(apl_alloc(ctx, APL_BOOL, rank, ext, out));
     if (x->elem == APL_BIGF || y->elem == APL_BIGF) {
       uint32_t prec = ctx->bigf_prec;
@@ -643,6 +838,39 @@ static AplStatus eval_scalar_dyad_ex(AplCtx *ctx, uint8_t prim,
         "DOMAIN ERROR: numeric operation on character array");
 
   if (is_logic_prim(prim)) {
+    /* Fast 64-bit word-at-a-time boolean AND/OR for 1-bit packed APL_BIT arrays. */
+    UJ tot = 1; DO(rank, tot *= ext[i]);
+    if (tot >= 64 && IS_BOOL(x->elem) && IS_BOOL(y->elem)) {
+      bool fast_bit = (x->elem == APL_BIT && y->elem == APL_BIT &&
+                       !xs && !ys && x->contiguous && y->contiguous &&
+                       (x->origin & 63) == 0 && (y->origin & 63) == 0);
+      const UJ *xw = fast_bit ? (PTR_BIT(x) + (x->origin >> 6)) : NULL;
+      const UJ *yw = fast_bit ? (PTR_BIT(y) + (y->origin >> 6)) : NULL;
+      AplArray *rc = NULL;
+      if (fast_bit) {
+        if (reuse_x && IS_OWNED(reuse_x)) rc = reuse_x;
+        else if (reuse_y && IS_OWNED(reuse_y)) rc = reuse_y;
+      }
+      TRY(apl_alloc_reuse(ctx, APL_BIT, rank, ext, rc, out));
+      UJ *dst = PTR_BIT(out);
+      if (fast_bit) {
+        UJ nw = apl_bit_words(tot);
+        if (prim == APL_P_AND) DO(nw, dst[i] = xw[i] & yw[i]);
+        else                   DO(nw, dst[i] = xw[i] | yw[i]);
+      } else {
+        for (UJ i = 0; i < tot; i += 64) {
+          UJ w = 0, lim = (tot - i < 64) ? (tot - i) : 64;
+          DOK(b, lim, {
+            J bx = apl_read_i64_at(x, APL_OFF_BCAST(x, xs, i + b));
+            J by = apl_read_i64_at(y, APL_OFF_BCAST(y, ys, i + b));
+            if (prim == APL_P_AND ? (bx & by) : (bx | by)) w |= UINT64_C(1) << b;
+          });
+          dst[i >> 6] = w;
+        }
+      }
+      out->owner->range_known = 1; out->owner->lo = 0; out->owner->hi = 1;
+      R APL_OK;
+    }
     TRY(apl_alloc(ctx, APL_BOOL, rank, ext, out));
     DO(out->count, {
       double vx = apl_read_f64_at(x, xs ? x->origin : APL_OFF(x, i));
@@ -714,33 +942,115 @@ static AplStatus eval_scalar_dyad_ex(AplCtx *ctx, uint8_t prim,
                  (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
                   prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD);
   if (try_i64) {
-    /* Interval check: if bounds prove overflow-free, enable refcount-1 in-place reuse! */
+    /* Interval check: if bounds prove overflow-free, enable narrow I8/I16/I32
+     * allocation and refcount-1 in-place reuse when output width matches. */
     bool proven_safe = (prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD);
-    if (!proven_safe && x->owner && y->owner && x->owner->range_known && y->owner->range_known) {
-      int64_t rlo = 0, rhi = 0;
-      int64_t xl = x->owner->lo, xh = x->owner->hi, yl = y->owner->lo, yh = y->owner->hi;
-      if (prim == APL_P_ADD)      proven_safe = apl_interval_add(xl, xh, yl, yh, &rlo, &rhi);
-      else if (prim == APL_P_SUB) proven_safe = apl_interval_sub(xl, xh, yl, yh, &rlo, &rhi);
-      else if (prim == APL_P_MUL) proven_safe = apl_interval_mul(xl, xh, yl, yh, &rlo, &rhi);
+    bool have_range = false;
+    J rlo = 0, rhi = 0;
+    if (x->owner && y->owner && x->owner->range_known && y->owner->range_known) {
+      J xl = x->owner->lo, xh = x->owner->hi, yl = y->owner->lo, yh = y->owner->hi;
+      if (prim == APL_P_ADD)      { proven_safe = have_range = apl_interval_add(xl, xh, yl, yh, &rlo, &rhi); }
+      else if (prim == APL_P_SUB) { proven_safe = have_range = apl_interval_sub(xl, xh, yl, yh, &rlo, &rhi); }
+      else if (prim == APL_P_MUL) { proven_safe = have_range = apl_interval_mul(xl, xh, yl, yh, &rlo, &rhi); }
+      else if (prim == APL_P_MIN) { have_range = true; rlo = MIN2(xl, yl); rhi = MIN2(xh, yh); }
+      else if (prim == APL_P_MAX) { have_range = true; rlo = MAX2(xl, yl); rhi = MAX2(xh, yh); }
     }
+    if (prim == APL_P_MOD && xs) {
+      J d = apl_read_i64_at(x, x->origin);
+      if (d > 0) { have_range = true; rlo = 0; rhi = d - 1; }
+    }
+    UJ tot = 1; DO(rank, tot *= ext[i]);
+    B out_elem = (proven_safe && have_range && tot >= 64)
+                     ? apl_narrow_int_elem(rlo, rhi, tot) : APL_I64;
     AplArray *rcand = NULL;
     if (proven_safe) {
-      if (!xs && reuse_x && x->elem == APL_I64 && IS_OWNED(reuse_x)) rcand = reuse_x;
-      else if (!ys && reuse_y && y->elem == APL_I64 && IS_OWNED(reuse_y)) rcand = reuse_y;
+      if (!xs && reuse_x && x->elem == out_elem && IS_OWNED(reuse_x)) rcand = reuse_x;
+      else if (!ys && reuse_y && y->elem == out_elem && IS_OWNED(reuse_y)) rcand = reuse_y;
     }
     bool reuse_xi = (rcand != NULL && rcand == reuse_x);
     bool reuse_yi = (rcand != NULL && rcand == reuse_y);
-    TRY(apl_alloc_reuse(ctx, APL_I64, rank, ext, rcand, out));
-    bool overflowed = false;
-    int64_t *dst = PTR_I64(out);
-    DO(out->count, {
-      int64_t vx = reuse_xi ? dst[i] : apl_read_i64_at(x, APL_OFF_BCAST(x, xs, i));
-      int64_t vy = reuse_yi ? dst[i] : apl_read_i64_at(y, APL_OFF_BCAST(y, ys, i));
-      if (!checked_i64_dyad(prim, vx, vy, &dst[i])) {
-        overflowed = true;
-        break;
+    TRY(apl_alloc_reuse(ctx, out_elem, rank, ext, rcand, out));
+    /* Fast scalar-modulus path `d | vec` for positive `d` on contiguous ints. */
+    if (prim == APL_P_MOD && xs && !ys && y->contiguous && y->elem != APL_BIT &&
+        !reuse_yi && have_range && rhi >= 0) {
+      UJ ud = (UJ)(rhi + 1);
+      bool nonneg = (y->owner && y->owner->range_known && y->owner->lo >= 0);
+      J vlo = INT64_MAX, vhi = INT64_MIN;
+      #define APL_MOD_FAST(DT, ST) do { \
+        DT *dp = (DT *)out->owner->data; \
+        const ST *sp = (const ST *)(y->owner->data + y->origin); \
+        if (nonneg) { \
+          DO(tot, { J r = (J)((UJ)(J)sp[i] % ud); dp[i] = (DT)r; if (r < vlo) vlo = r; if (r > vhi) vhi = r; }); \
+        } else { \
+          J sd = (J)ud; \
+          DO(tot, { J r = (J)sp[i] % sd; if (r < 0) r += sd; dp[i] = (DT)r; if (r < vlo) vlo = r; if (r > vhi) vhi = r; }); \
+        } \
+      } while (0)
+      #define APL_MOD_DISP(DT) do { \
+        SW(y->elem) { \
+          CS(APL_BOOL, APL_MOD_FAST(DT, B)); \
+          CS(APL_I8,   APL_MOD_FAST(DT, I8)); \
+          CS(APL_I16,  APL_MOD_FAST(DT, H)); \
+          CS(APL_I32,  APL_MOD_FAST(DT, W)); \
+          CS(APL_I64,  APL_MOD_FAST(DT, J)); \
+          default: break; \
+        } \
+      } while (0)
+      SW(out_elem) {
+        CS(APL_I8,  APL_MOD_DISP(I8));
+        CS(APL_I16, APL_MOD_DISP(H));
+        CS(APL_I32, APL_MOD_DISP(W));
+        CS(APL_I64, APL_MOD_DISP(J));
+        default: break;
       }
-    });
+      #undef APL_MOD_DISP
+      #undef APL_MOD_FAST
+      if (tot > 0) { out->owner->range_known = 1; out->owner->lo = vlo; out->owner->hi = vhi; }
+      R APL_OK;
+    }
+    /* Fast proven-safe contiguous same-width ADD/SUB for narrow ints (`(1↓idx)-(¯1↓idx)`). */
+    if (proven_safe && !xs && !ys && !reuse_xi && !reuse_yi &&
+        x->contiguous && y->contiguous && x->elem == y->elem && x->elem == out_elem &&
+        x->elem >= APL_I8 && x->elem <= APL_I64 &&
+        (prim == APL_P_ADD || prim == APL_P_SUB)) {
+      #define APL_FAST_ADDSUB(T) do { \
+        const T *xp = (const T *)(x->owner->data + x->origin); \
+        const T *yp = (const T *)(y->owner->data + y->origin); \
+        T *dp = (T *)out->owner->data; \
+        if (prim == APL_P_ADD) { DO(tot, dp[i] = (T)((J)xp[i] + (J)yp[i])); } \
+        else                   { DO(tot, dp[i] = (T)((J)xp[i] - (J)yp[i])); } \
+      } while (0)
+      SW(out_elem) {
+        CS(APL_I8,  APL_FAST_ADDSUB(I8));
+        CS(APL_I16, APL_FAST_ADDSUB(H));
+        CS(APL_I32, APL_FAST_ADDSUB(W));
+        CS(APL_I64, APL_FAST_ADDSUB(J));
+        default: break;
+      }
+      #undef APL_FAST_ADDSUB
+      if (have_range) { out->owner->range_known = 1; out->owner->lo = rlo; out->owner->hi = rhi; }
+      else apl_update_i64_range(out);
+      R APL_OK;
+    }
+    bool overflowed = false;
+    if (out_elem == APL_I64) {
+      int64_t *dst = PTR_I64(out);
+      DO(out->count, {
+        int64_t vx = reuse_xi ? dst[i] : apl_read_i64_at(x, APL_OFF_BCAST(x, xs, i));
+        int64_t vy = reuse_yi ? dst[i] : apl_read_i64_at(y, APL_OFF_BCAST(y, ys, i));
+        if (!checked_i64_dyad(prim, vx, vy, &dst[i])) { overflowed = true; break; }
+      });
+    } else {
+      DO(out->count, {
+        J vx = reuse_xi ? apl_read_i64_at(out, (J)(i * apl_elem_size(out_elem)))
+                        : apl_read_i64_at(x, APL_OFF_BCAST(x, xs, i));
+        J vy = reuse_yi ? apl_read_i64_at(out, (J)(i * apl_elem_size(out_elem)))
+                        : apl_read_i64_at(y, APL_OFF_BCAST(y, ys, i));
+        J res = 0;
+        if (!checked_i64_dyad(prim, vx, vy, &res)) { overflowed = true; break; }
+        apl_write_i64_at(out, i, res);
+      });
+    }
     if (!overflowed) {
       apl_update_i64_range(out);
       return APL_OK;
@@ -854,7 +1164,7 @@ static AplStatus read_scalar_elem(AplCtx *ctx, const AplArray *a, int64_t off,
     return st;
   }
   if (a->elem == APL_F64) return apl_scalar_f64(ctx, apl_read_f64_at(a, off), out);
-  if (a->elem == APL_BOOL) return apl_scalar_bool(ctx, (uint8_t)apl_read_i64_at(a, off), out);
+  if (IS_BOOL(a->elem)) return apl_scalar_bool(ctx, (uint8_t)apl_read_i64_at(a, off), out);
   return apl_scalar_i64(ctx, apl_read_i64_at(a, off), out);
 }
 
@@ -878,7 +1188,7 @@ static AplStatus pack_elements_to_array(AplCtx *ctx, uint8_t rank,
       else if (it->elem == APL_BIGF) any_bigf = true;
       else if (it->elem == APL_F64) any_f64 = true;
       else if (it->elem == APL_BIG) any_big = true;
-      else if (it->elem == APL_I64) any_i64 = true;
+      else if (IS_INT(it->elem) && !IS_BOOL(it->elem)) any_i64 = true;
     }
   });
   if (all_simple_scalar && !(any_char && any_num)) {
@@ -992,14 +1302,35 @@ static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   if (rlen == 1) {
     AplStatus st = apl_alloc(ctx, y->elem, orank, oext, out);
     if (st != APL_OK) return st;
-    size_t esz = apl_elem_size(y->elem);
     for (uint64_t o = 0; o < outer; ++o)
       for (uint64_t j = 0; j < inner; ++j) {
         uint64_t src_off = apl_linear_to_offset(y, o * inner + j);
-        memcpy(out->owner->data + (o * inner + j) * esz, y->owner->data + src_off, esz);
+        apl_copy_at(out, o * inner + j, y, (J)src_off);
       }
     apl_update_i64_range(out);
     return APL_OK;
+  }
+
+  /* Fast 64-bit word reduction on contiguous 1-bit APL_BIT vectors (`+/`, `∨/`, `∧/`). */
+  if (y->elem == APL_BIT && y->rank == 1 && y->contiguous && (y->origin & 63) == 0 &&
+      (prim == APL_P_ADD || prim == APL_P_OR || prim == APL_P_AND)) {
+    const UJ *sw = PTR_BIT(y) + (y->origin >> 6);
+    UJ n = y->count, nw = apl_bit_words(n);
+    UJ tail_mask = (n & 63) ? ((UINT64_C(1) << (n & 63)) - 1) : ~UINT64_C(0);
+    if (prim == APL_P_ADD) {
+      J s = 0;
+      DO(nw, { UJ w = (i + 1 == nw) ? (sw[i] & tail_mask) : sw[i]; s += (J)__builtin_popcountll(w); });
+      R apl_scalar_i64(ctx, s, out);
+    }
+    if (prim == APL_P_OR) {
+      DO(nw, { UJ w = (i + 1 == nw) ? (sw[i] & tail_mask) : sw[i]; if (w) R apl_scalar_bool(ctx, 1, out); });
+      R apl_scalar_bool(ctx, 0, out);
+    }
+    DO(nw, {
+      UJ exp = (i + 1 == nw) ? tail_mask : ~UINT64_C(0);
+      if ((sw[i] & exp) != exp) R apl_scalar_bool(ctx, 0, out);
+    });
+    R apl_scalar_bool(ctx, 1, out);
   }
 
   /* General exact right-fold over each cell slice along `ax`. */
@@ -1107,6 +1438,59 @@ static AplStatus eval_outer(AplCtx *ctx, const AplAst *ast, AplExprId g_id,
   FOR_RANK(y, oext[x->rank + d] = y->extent[d]);
   uint64_t total = x->count * y->count;
   if (total == 0) return apl_alloc(ctx, MAX2(x->elem, y->elem), orank, oext, out);
+
+  /* Fast flat numeric outer product (`A ∘.+ B`, `A ∘.× B`, `A ∘.= B`, etc.):
+   * writes directly into one output buffer with zero per-element AplArray allocs. */
+  const AplNode *gn = &ast->nodes[g_id];
+  if (gn->kind == APL_N_PRIM && x->elem <= APL_F64 && y->elem <= APL_F64) {
+    B gp = gn->prim;
+    if (gp == APL_P_ADD || gp == APL_P_SUB || gp == APL_P_MUL ||
+        gp == APL_P_MIN || gp == APL_P_MAX) {
+      if (x->elem == APL_F64 || y->elem == APL_F64) {
+        TRY(apl_alloc(ctx, APL_F64, orank, oext, out));
+        E *dp = PTR_F64(out);
+        UJ nx = x->count, ny = y->count;
+        if (x->elem == APL_F64 && y->elem == APL_F64 && x->contiguous && y->contiguous) {
+          const E *xp = (const E *)(x->owner->data + x->origin);
+          const E *yp = (const E *)(y->owner->data + y->origin);
+          DO(nx, {
+            E xv = xp[i], *row = dp + i * ny;
+            SW(gp) {
+              CS(APL_P_ADD, DOK(j, ny, row[j] = xv + yp[j]));
+              CS(APL_P_SUB, DOK(j, ny, row[j] = xv - yp[j]));
+              CS(APL_P_MUL, DOK(j, ny, row[j] = xv * yp[j]));
+              CS(APL_P_MIN, DOK(j, ny, row[j] = xv < yp[j] ? xv : yp[j]));
+              CS(APL_P_MAX, DOK(j, ny, row[j] = xv > yp[j] ? xv : yp[j]));
+              default: break;
+            }
+          });
+        } else {
+          DO(nx, {
+            E xv = apl_read_f64_at(x, APL_OFF(x, i)), *row = dp + i * ny;
+            DOK(j, ny, {
+              E yv = apl_read_f64_at(y, APL_OFF(y, j));
+              row[j] = gp==APL_P_ADD ? xv+yv : gp==APL_P_SUB ? xv-yv
+                     : gp==APL_P_MUL ? xv*yv : gp==APL_P_MIN ? (xv<yv?xv:yv) : (xv>yv?xv:yv);
+            });
+          });
+        }
+        DO(total, if (!isfinite(dp[i])) { REL(*out); R apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: non-finite result"); });
+        R APL_OK;
+      }
+    } else if (is_cmp_prim(gp) && x->elem != APL_F64 && y->elem != APL_F64) {
+      TRY(apl_alloc(ctx, APL_BOOL, orank, oext, out));
+      B *dp = PTR_BOOL(out);
+      UJ nx = x->count, ny = y->count;
+      DO(nx, {
+        J xv = apl_read_i64_at(x, APL_OFF(x, i));
+        B *row = dp + i * ny;
+        DOK(j, ny, row[j] = (B)scalar_cmp_i64(gp, xv, apl_read_i64_at(y, APL_OFF(y, j))));
+      });
+      out->owner->range_known = 1; out->owner->lo = 0; out->owner->hi = 1;
+      R APL_OK;
+    }
+  }
+
   AplArray *vals = (AplArray *)calloc((size_t)total, sizeof(AplArray));
   CHECK_OOM(vals);
   AplStatus st = APL_OK;
@@ -1253,10 +1637,10 @@ static AplStatus assemble_frame_cells(AplCtx *ctx, uint8_t frame_rank,
       uint64_t dst_i = c * ccnt + j;
       if (elem == APL_F64)
         ((double *)out->owner->data)[dst_i] = apl_read_f64_at(&cells[c], off);
-      else if (elem == APL_I64)
-        ((int64_t *)out->owner->data)[dst_i] = apl_read_i64_at(&cells[c], off);
+      else if (IS_INT(elem))
+        apl_write_i64_at(out, dst_i, apl_read_i64_at(&cells[c], off));
       else
-        out->owner->data[dst_i] = (uint8_t)apl_read_i64_at(&cells[c], off);
+        apl_copy_at(out, dst_i, &cells[c], off);
     }
   }
   apl_update_i64_range(out);
@@ -1618,8 +2002,8 @@ static AplStatus apl_assign_global(AplCtx *ctx, const char *name, const AplArray
   return apl_bind_array(ctx, name, val);
 }
 
-static AplStatus apl_eval_opt(AplCtx *ctx, const AplAst *ast, AplExprId id,
-                              AplArray *out) {
+AplStatus apl_eval_opt(AplCtx *ctx, const AplAst *ast, AplExprId id,
+                       AplArray *out) {
   if (!id || id >= ast->len) return apl_eval_ref(ctx, ast, id, out);
   uint8_t k = ast->nodes[id].kind;
   /* Fast-path leaves and control-flow wrappers straight to apl_eval_ref;
@@ -1849,10 +2233,10 @@ static void infer_from_array(const AplArray *a, AplTypeFact *out) {
   out->known_shape = true;
   out->rank = a->rank;
   out->count = a->count;
-  out->est_bytes = a->count * apl_elem_size(a->elem);
-  if (a->elem == APL_BOOL) {
+  out->est_bytes = apl_buf_bytes(a->elem, a->count);
+  if (IS_BOOL(a->elem)) {
     out->exact_range = true; out->lo = 0; out->hi = 1; out->max_bits = 1;
-  } else if (a->elem == APL_I64 && a->owner && a->owner->range_known) {
+  } else if (IS_INT(a->elem) && a->owner && a->owner->range_known) {
     out->exact_range = true; out->lo = a->owner->lo; out->hi = a->owner->hi;
     out->max_bits = i64_range_bits(out->lo, out->hi);
   } else if (a->elem == APL_BIG) {

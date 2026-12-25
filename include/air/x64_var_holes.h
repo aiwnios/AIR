@@ -20,7 +20,7 @@ static int x64_share_var_holes(const AirFunction *f, AirAllocation *a, uint64_t 
   if (!f->nvars || f->nvars>64 || !f->nb || f->nb>64 || f->nv>32768) return -1;
   /* The compact slot renumbering below uses one word per scalar. */
   for (unsigned v = 0; v < f->nvars; v++)
-    if (f->vars[v].type == AIR_V128) return -1;
+    if (f->vars[v].type == AIR_SVEC) return -1;
   uint64_t use[64]={0},def[64]={0},in[64]={0},out[64]={0},succ[64]={0},bad[64]={0};
   uint64_t seen=0,pref[64]={0};
   for(unsigned k=0;k<f->nb;k++) {
@@ -121,7 +121,7 @@ static int x64_share_var_holes_wide(const AirFunction *f, AirAllocation *a) {
       f->x64_gnu_setjmp || f->is_vararg)
     return 0;
   for (unsigned v = 0; v < f->nvars; v++)
-    if (f->vars[v].type == AIR_V128) return 0;
+    if (f->vars[v].type == AIR_SVEC) return 0;
   for (unsigned k = 0; k < f->nb; k++)
     if (f->block[k].exit == AIR_JMPI) return 0;
   /* Require at least one already-saved callee-saved GPR hosting a scalar var. */

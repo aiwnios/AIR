@@ -209,7 +209,8 @@ static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
     clone[j] = v;
   }
   AirType type = f->v[root].type;
-  clone[e->count] = (AirValue){.op = AIR_VSET, .type = type,
+  uint8_t vb = f->v[root].vec_bytes;
+  clone[e->count] = (AirValue){.op = AIR_VSET, .type = type, .vec_bytes = vb,
                              .a = cut + e->count - 1, .imm = slot,
                              .line = f->block[pre].line};
   if (f->vcap < f->nv + added) {
@@ -252,12 +253,12 @@ static int air_licm_rewrite(AirFunction *f, unsigned pre, unsigned body,
   }
   f->block[pre].end += added;
   f->nvars++;
-  f->vars[slot] = (AirVar){.type = type, .uses = 2};
+  f->vars[slot] = (AirVar){.type = type, .uses = 2, .vec_bytes = vb};
   for (unsigned j = 0; j < e->count; j++)
     if (clone[j].op == AIR_VGET) f->vars[clone[j].imm].uses++;
   unsigned shift = body > pre ? added : 0;
   AirValue *old = &f->v[root + shift];
-  *old = (AirValue){.op = AIR_VGET, .type = type, .imm = slot, .line = old->line};
+  *old = (AirValue){.op = AIR_VGET, .type = type, .vec_bytes = vb, .imm = slot, .line = old->line};
   air_licm_remove_unused_inputs(f, body, shift, e);
   return 1;
 }

@@ -9,6 +9,7 @@
 #define AIR_APL_AIR_DSL_H
 
 #include "air/air.h"
+#include "air/cpu.h"
 #include "apl.h"
 #include <stdint.h>
 #include <stdlib.h>
@@ -39,6 +40,21 @@ static inline void ab_init(AirBuilder *ab, unsigned argc) {
   ab->f.x64_opt_flags = AIR_X64_OPT_REMAT | AIR_X64_OPT_VAR_HOME_REUSE |
                         AIR_X64_OPT_CMOV_COST | AIR_X64_OPT_STRICT_ALIAS |
                         AIR_X64_OPT_VECTOR_AA;
+#if defined(__x86_64__) || defined(_M_X64)
+  {
+    unsigned feat = air_cpu_features();
+    if (feat & AIR_CPU_AVX2) {
+      ab->f.target_features |= AIR_FEATURE_AVX2;
+      ab->f.use_avx = 1;
+    }
+    if (feat & AIR_CPU_AVX512F) {
+      ab->f.target_features |= AIR_FEATURE_AVX512F;
+      ab->f.use_avx = 1;
+    }
+    if (feat & AIR_CPU_FMA3)
+      ab->f.target_features |= AIR_FEATURE_FMA3;
+  }
+#endif
 }
 
 static inline void ab_dispose(AirBuilder *ab) {
@@ -109,14 +125,20 @@ static inline void ab_seal(AirBuilder *ab, unsigned bid, AirExit exit,
 }
 
 static inline unsigned ab_load_elem(AirBuilder *ab, uint8_t elem, unsigned addr) {
-  if (elem == APL_F64) return ab_emit(ab, AIR_LOAD, AIR_F64, addr, 0, 0, 8 | 32, 0);
-  if (elem == APL_I64) return ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 8, 0);
+  if (elem == APL_F64)  return ab_emit(ab, AIR_LOAD, AIR_F64, addr, 0, 0, 8 | 32, 0);
+  if (elem == APL_I64)  return ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 8, 0);
+  if (elem == APL_I32)  return ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 4 | 16, 0);
+  if (elem == APL_I16)  return ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 2 | 16, 0);
+  if (elem == APL_I8)   return ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 1 | 16, 0);
   return ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 1, 0);
 }
 
 static inline void ab_store_elem(AirBuilder *ab, uint8_t elem, unsigned addr, unsigned val) {
   AirType ty = (elem == APL_F64) ? AIR_F64 : AIR_I64;
-  int aux = (elem == APL_F64) ? (8 | 32) : (elem == APL_I64 ? 8 : 1);
+  int aux = (elem == APL_F64) ? (8 | 32)
+          : (elem == APL_I64) ? 8
+          : (elem == APL_I32) ? 4
+          : (elem == APL_I16) ? 2 : 1;
   (void)ab_emit(ab, AIR_STORE, ty, addr, val, 0, aux, 0);
 }
 
@@ -134,7 +156,6 @@ static inline void ab_store_elem(AirBuilder *ab, uint8_t elem, unsigned addr, un
 #define VAR(ty)    ab_var(ab, (ty))
 #define VI64()     ab_var(ab, AIR_I64)
 #define VF64()     ab_var(ab, AIR_F64)
-#define VV128()    ab_var(ab, AIR_V128)
 #define VG(v)      ab_vget(ab, (v))
 #define VS(v, x)   ab_vset(ab, (v), (x))
 
@@ -146,6 +167,7 @@ static inline void ab_store_elem(AirBuilder *ab, uint8_t elem, unsigned addr, un
 #define BOR(a, b)  ab_emit(ab, AIR_OR,  AIR_I64, (a), (b), 0, 0, 0)
 #define BXOR(a, b) ab_emit(ab, AIR_XOR, AIR_I64, (a), (b), 0, 0, 0)
 #define SHL(a, b)  ab_emit(ab, AIR_SHL, AIR_I64, (a), (b), 0, 0, 0)
+#define SHR(a, b)  ab_emit(ab, AIR_SHR, AIR_I64, (a), (b), 0, 0, 0)
 #define INEG(a)    ab_emit(ab, AIR_NEG, AIR_I64, (a), 0,   0, 0, 0)
 
 /* Integer comparisons & selects */
@@ -163,8 +185,9 @@ static inline void ab_store_elem(AirBuilder *ab, uint8_t elem, unsigned addr, un
 #define FSUB(a, b)   ab_emit(ab, AIR_FSUB, AIR_F64, (a), (b), 0, 0, 0)
 #define FMUL(a, b)   ab_emit(ab, AIR_FMUL, AIR_F64, (a), (b), 0, 0, 0)
 #define FDIV(a, b)   ab_emit(ab, AIR_FDIV, AIR_F64, (a), (b), 0, 0, 0)
-#define FNEG(a)      ab_emit(ab, AIR_FNEG, AIR_F64, (a), 0,   0, 0, 0)
-#define FABS(a)      ab_emit(ab, AIR_FABS, AIR_F64, (a), 0,   0, 0, 0)
+#define FNEG(a)      ab_emit(ab, AIR_FNEG,  AIR_F64, (a), 0,   0, 0, 0)
+#define FABS(a)      ab_emit(ab, AIR_FABS,  AIR_F64, (a), 0,   0, 0, 0)
+#define FSQRT(a)     ab_emit(ab, AIR_FSQRT, AIR_F64, (a), 0,   0, 0, 0)
 #define I2F(a)       ab_emit(ab, AIR_I2F,  AIR_F64, (a), 0,   0, 0, 0)
 #define FC(cc, a, b) ab_emit(ab, AIR_FCMP, AIR_I64, (a), (b), 0, (cc), 0)
 #define FLT(a, b)    FC(AIR_CC_SLT, (a), (b))
@@ -185,14 +208,26 @@ static inline void ab_store_elem(AirBuilder *ab, uint8_t elem, unsigned addr, un
 #define ST_E(e, p, v)  ab_store_elem(ab, (e), (p), (v))
 #define IDX8(base, i)    ADD((base), SHL((i), I(3)))
 #define LD_TAB(base, k)  LD64((k) ? ADD((base), I((int64_t)(k) * 8)) : (base))
-#define SCALE(idx, esz)  ((esz) == 1 ? (idx) : ((esz) == 8 ? SHL((idx), I(3)) : MUL((idx), I(esz))))
+#define SCALE(idx, esz) \
+  ((esz) == 1 ? (idx) : (esz) == 2 ? SHL((idx), I(1)) : (esz) == 4 ? SHL((idx), I(2)) \
+   : (esz) == 8 ? SHL((idx), I(3)) : MUL((idx), I(esz)))
 #define TO_F64(v, elem)  ((elem) == APL_F64 ? (v) : I2F((v)))
 
-/* 128-bit Register-SSA SIMD (AIR_V128) */
-#define VLD(p)            ab_emit(ab, AIR_V128_LOAD,     AIR_V128, (p), 0,   0, 0,    0)
-#define VST(p, v)         ab_emit(ab, AIR_V128_STORE,    AIR_I64,  (p), (v), 0, 0,    0)
-#define VSPLAT(w, s)      ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, (s), 0,   0, 0,    (w))
-#define VLANE(op, w, a,b) ab_emit(ab, AIR_V128_LANE_RR,  AIR_V128, (a), (b), 0, (op), (w))
+/* Portable RVV / std::simd-style length-agnostic scalable SIMD (AIR_SVEC).
+ * Lowered per-ISA by air_lower_svec_copy(): AVX-512F (64B) / AVX2 (32B) /
+ * SSE2 (16B) / NEON & Wasm Relaxed SIMD (16B) / Scalar (VL=1). */
+#define VSVEC()               ab_var(ab, AIR_SVEC)
+#define SVL(et)               ab_emit(ab, AIR_SVEC_VL,       AIR_I64,  0,   0,   0,   0,    (et))
+#define SSETVL(et, rem)       ab_emit(ab, AIR_SVEC_SETVL,    AIR_I64,  (rem),0,  0,   0,    (et))
+#define SLD(et, p)            ab_emit(ab, AIR_SVEC_LOAD,     AIR_SVEC, (p), 0,   0,   0,    (et))
+#define SLD_W(et, wm, p)      ab_emit(ab, AIR_SVEC_LOAD,     AIR_SVEC, (p), 0,   0,   (wm), (et))
+#define SST(et, p, v)         ab_emit(ab, AIR_SVEC_STORE,    AIR_I64,  (p), (v), 0,   0,    (et))
+#define SSPLAT(et, s)         ab_emit(ab, AIR_SVEC_SPLAT,    AIR_SVEC, (s), 0,   0,   0,    (et))
+#define SLANE(op, et, a, b)   ab_emit(ab, AIR_SVEC_LANE,     AIR_SVEC, (a), (b), 0,   (op), (et))
+#define SFMADD(et, a, b, c)   ab_emit(ab, AIR_SVEC_FMADD,    AIR_SVEC, (a), (b), (c), 0,    (et))
+#define SCMPM(cc, et, a, b)   ab_emit(ab, AIR_SVEC_CMP_MASK, AIR_I64,  (a), (b), 0,   (cc), (et))
+#define SRED(op, et, v)       ab_emit(ab, AIR_SVEC_REDUCE,   (et),     (v), 0,   0,   (op), (et))
+#define SEXT(et, v, idx)      ab_emit(ab, AIR_SVEC_EXTRACT,  ((et)==AIR_F64?AIR_F64:(et)==AIR_F32?AIR_F32:AIR_I64), (v), (idx),0, 0, (et))
 
 /* Basic-block framing & forward target patching */
 #define BLK(name)          unsigned b_##name = ab_begin_block(ab)

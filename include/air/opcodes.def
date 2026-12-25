@@ -173,9 +173,27 @@ AIR_OPCODE(AIR_I128_FROM, i128_from)
 AIR_OPCODE(AIR_I128_TO, i128_to)
 AIR_OPCODE(AIR_I128_CMP, i128_cmp)
 
-/* Pure register-SSA 128-bit packed lane ops (no memory traffic):
- * LANE_RR: type=AIR_V128, a=lhs(AIR_V128), b=rhs(AIR_V128), aux=AirVecLaneOp,
- *          imm=lane bytes (1/2/4/8; 4/8 for FP).
- * SPLAT_RR: type=AIR_V128, a=scalar(F32/F64/int), aux=0, imm=lane bytes (4/8). */
+/* Pure register-SSA 128-bit (AIR_V128) & 256-bit AVX2 (AIR_V256) packed ops:
+ * LOAD/STORE/LANE_RR/SPLAT_RR dispatch width by operand/result type (AIR_V128
+ * vs AIR_V256) to keep AIR's opcode table within AEGraph's 128-op dense tag.
+ * V256_FMADD_RR: a*b+c (vfmadd231{ps,pd} when FMA3 set, else mul+add).
+ * VEC_CMP_MASK:  1-bit-per-lane compare bitmask for AIR_V128 or AIR_V256. */
 AIR_OPCODE(AIR_V128_LANE_RR, v128_lane_rr)
 AIR_OPCODE(AIR_V128_SPLAT_RR, v128_splat_rr)
+AIR_OPCODE(AIR_V256_FMADD_RR, v256_fmadd_rr)
+AIR_OPCODE(AIR_VEC_CMP_MASK, vec_cmp_mask)
+
+/* Portable length-agnostic scalable SIMD (RVV / ARM SVE / std::simd style).
+ * Every op carries the scalar lane AirType in `imm` (I8..U64, F32, F64).
+ * Lowered by block_svec.h to native V256 (AVX2), V128 (SSE2/NEON/Wasm),
+ * or VL=1 scalar on every target (and ready for native RVV/SVE backends). */
+AIR_OPCODE(AIR_SVEC_VL, svec_vl)             /* () -> native lane count VL_MAX for elem `imm` */
+AIR_OPCODE(AIR_SVEC_SETVL, svec_setvl)       /* (a=rem) -> min(rem, VL_MAX) (RVV vsetvli) */
+AIR_OPCODE(AIR_SVEC_LOAD, svec_load)         /* (a=addr) -> AIR_SVEC */
+AIR_OPCODE(AIR_SVEC_STORE, svec_store)       /* (a=addr, b=vec) -> effect */
+AIR_OPCODE(AIR_SVEC_SPLAT, svec_splat)       /* (a=scalar) -> AIR_SVEC */
+AIR_OPCODE(AIR_SVEC_LANE, svec_lane)         /* (a=lhs, b=rhs, aux=AirVecLaneOp) -> AIR_SVEC */
+AIR_OPCODE(AIR_SVEC_FMADD, svec_fmadd)       /* (a=m1, b=m2, c=addend) -> a*b+c */
+AIR_OPCODE(AIR_SVEC_CMP_MASK, svec_cmp_mask) /* (a=lhs, b=rhs, aux=AirCc) -> 1-bit/lane mask */
+AIR_OPCODE(AIR_SVEC_REDUCE, svec_reduce)     /* (a=vec, aux=AirVecLaneOp) -> scalar */
+AIR_OPCODE(AIR_SVEC_EXTRACT, svec_extract)   /* (a=vec, b=lane_idx) -> scalar */

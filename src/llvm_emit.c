@@ -632,10 +632,12 @@ static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
   }
 
   for (unsigned i = 0; i < f->nvars; ++i) {
-    if (f->vars[i].type == AIR_V128) return "v128 virtual slot";
+    if (f->vars[i].type == AIR_SVEC)
+      return "vector virtual slot";
   }
   for (unsigned i = 0; i < f->nv; ++i) {
-    if (f->v[i].type == AIR_V128) return "v128 value";
+    if (f->v[i].type == AIR_SVEC)
+      return "vector value";
   }
 
   AirLlvmBuf buf = {.typed_c = sig != NULL};

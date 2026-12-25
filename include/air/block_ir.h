@@ -111,6 +111,7 @@ static inline int air_arity(AirOp op) {
   case AIR_SEG_LOAD:
   case AIR_RAW_ASM:
   case AIR_X64_PAUSE:
+  case AIR_SVEC_VL:
     return 0;
   case AIR_STACK_ALLOC:
   case AIR_SYSV_VA_START:
@@ -149,6 +150,10 @@ static inline int air_arity(AirOp op) {
   case AIR_X64_V256_MOVEMASK:
   case AIR_V128_LOAD:
   case AIR_V128_SPLAT_RR:
+  case AIR_SVEC_SETVL:
+  case AIR_SVEC_LOAD:
+  case AIR_SVEC_SPLAT:
+  case AIR_SVEC_REDUCE:
   case AIR_BOUNDS_CHECK:
   case AIR_WASM_TRY:
   case AIR_WASM_LONGJMP:
@@ -187,6 +192,11 @@ static inline int air_arity(AirOp op) {
   case AIR_MEMCMP_SMALL:
   case AIR_V128_STORE:
   case AIR_V128_LANE_RR:
+  case AIR_VEC_CMP_MASK:
+  case AIR_SVEC_STORE:
+  case AIR_SVEC_LANE:
+  case AIR_SVEC_CMP_MASK:
+  case AIR_SVEC_EXTRACT:
   case AIR_WASM_AOT_YIELD:
     return 2;
   case AIR_SELECT:
@@ -199,6 +209,8 @@ static inline int air_arity(AirOp op) {
   case AIR_V256_LANE_MEM:
   case AIR_X64_V256_CMP:
   case AIR_V128_BIN_RR:
+  case AIR_V256_FMADD_RR:
+  case AIR_SVEC_FMADD:
   case AIR_X64_V128_CMP:
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
@@ -234,6 +246,7 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_LOAD:
   case AIR_STORE:
   case AIR_V128_STORE:
+  case AIR_SVEC_STORE:
   case AIR_SEG_LOAD:
   case AIR_X64_SEG_LOAD:
   case AIR_X64_SEG_STORE:
@@ -250,6 +263,8 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_V256_LANE_MEM:
   case AIR_X64_V256_CMP:
   case AIR_V128_BIN_RR:
+  case AIR_V256_FMADD_RR:
+  case AIR_SVEC_FMADD:
   case AIR_X64_V128_CMP:
   case AIR_X64_V128_MOVEMASK:
   case AIR_X64_V128_SHR_BYTES:
@@ -300,7 +315,7 @@ static inline int air_function_asm_memory_transparent(const AirFunction *f) {
 
 static inline int air_is_f64_type(AirType t) { return t == AIR_F64; }
 static inline int air_is_float_type(AirType t) { return t == AIR_F64 || t == AIR_F32; }
-static inline int air_is_xmm_type(AirType t) { return air_is_float_type(t) || t == AIR_V128; }
+static inline int air_is_xmm_type(AirType t) { return air_is_float_type(t) || t == AIR_SVEC; }
 
 /*@ assigns \nothing;
     ensures \result != 0 ==> lo <= id < use <= AIR_MAX_VALUES;
@@ -361,7 +376,13 @@ static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int a
   case AIR_F2I: case AIR_F2U: case AIR_BITCAST_F2I:
     return !air_is_float_type(v->type) && a == AIR_F32;
   case AIR_V128_SPLAT_RR:
-    return v->type == AIR_V128 && a == AIR_F32 && v->imm == 4 && v->aux == 0;
+    return v->type == AIR_SVEC && a == AIR_F32 && v->imm == 4 && v->aux == 0;
+  case AIR_SVEC_SPLAT:
+    return v->type == AIR_SVEC && a == AIR_F32 && v->imm == (uint64_t)AIR_F32 && v->aux == 0;
+  case AIR_SVEC_REDUCE:
+    return single && a == AIR_SVEC && v->imm == (uint64_t)AIR_F32;
+  case AIR_SVEC_EXTRACT:
+    return single && a == AIR_SVEC && air_int_width(b) == 64 && v->imm == (uint64_t)AIR_F32;
   default: return 0;
   }
 }
@@ -737,12 +758,19 @@ static int air_valid_ex(const AirFunction *f, int image) {
         unsigned lane = (unsigned)v->aux & ~(unsigned)AIR_LANE_ACCUMULATE;
         int is_conv = lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S ||
                       lane == AIR_LANE_NARROW;
-        if (lane > AIR_LANE_PAIR_MUL32 || v->type != AIR_U64 ||
+        int is_fp_ext = (lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX ||
+                         lane == AIR_LANE_FSQRT);
+        if ((lane > AIR_LANE_PAIR_MUL32 && !is_fp_ext) || v->type != AIR_U64 ||
             air_int_width(f->v[v->a].type) != 64 ||
             air_int_width(f->v[v->b].type) != 64 ||
             air_int_width(f->v[v->c].type) != 64)
           return 0;
-        if (lane == AIR_LANE_PAIR_ADD64 || lane == AIR_LANE_PAIR_MUL32) {
+        if (is_fp_ext) {
+          if (v->op != AIR_V128_LANE_MEM ||
+              ((unsigned)v->aux & AIR_LANE_ACCUMULATE) ||
+              (v->imm != 4 && v->imm != 8))
+            return 0;
+        } else if (lane == AIR_LANE_PAIR_ADD64 || lane == AIR_LANE_PAIR_MUL32) {
           if (v->op != AIR_V128_LANE_MEM || v->imm != 8 ||
               !(v->aux & AIR_LANE_ACCUMULATE)) return 0;
         } else if (is_conv) {
@@ -787,7 +815,8 @@ static int air_valid_ex(const AirFunction *f, int image) {
            air_int_width(f->v[v->c].type) != 64))
         return 0;
       if (v->op == AIR_V128_LOAD &&
-          (!air_is_xmm_type(v->type) || air_int_width(f->v[v->a].type) != 64))
+          (!air_is_xmm_type(v->type) || air_int_width(f->v[v->a].type) != 64 ||
+           (v->aux != 0 && (air_val_vec_bytes(v) != 32u || (unsigned)v->aux > 6u))))
         return 0;
       if (v->op == AIR_V128_STORE &&
           (air_int_width(f->v[v->a].type) != 64 ||
@@ -801,16 +830,26 @@ static int air_valid_ex(const AirFunction *f, int image) {
         return 0;
       if (v->op == AIR_V128_LANE_RR) {
         unsigned lane = (unsigned)v->aux;
-        if (v->type != AIR_V128 || f->v[v->a].type != AIR_V128 ||
-            f->v[v->b].type != AIR_V128)
+        unsigned vb = air_val_vec_bytes(v);
+        if (v->type != AIR_SVEC || (vb != 16u && vb != 32u && vb != 64u) ||
+            f->v[v->a].type != AIR_SVEC || f->v[v->b].type != AIR_SVEC ||
+            air_val_vec_bytes(&f->v[v->a]) != vb || air_val_vec_bytes(&f->v[v->b]) != vb)
           return 0;
         if (lane == AIR_LANE_FADD || lane == AIR_LANE_FSUB ||
             lane == AIR_LANE_FMUL || lane == AIR_LANE_FDIV ||
-            lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX) {
+            lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX ||
+            lane == AIR_LANE_FSQRT) {
           if (v->imm != 4 && v->imm != 8) return 0;
+        } else if (lane == AIR_LANE_SCAN_ADD || lane == AIR_LANE_SPLAT_LAST) {
+          if (vb != 32u || (v->imm != 4 && v->imm != 8)) return 0;
+        } else if (lane == AIR_LANE_MUL) {
+          if (vb == 16u) return 0;
+          if (vb == 64u && v->imm != 4) return 0;
+          if (vb == 32u && v->imm != 2 && v->imm != 4) return 0;
         } else if (lane == AIR_LANE_ADD || lane == AIR_LANE_SUB ||
                    lane == AIR_LANE_AND || lane == AIR_LANE_OR ||
                    lane == AIR_LANE_XOR || lane == AIR_LANE_ANDN) {
+          if (vb == 64u && v->imm != 4 && v->imm != 8) return 0;
           if (v->imm != 1 && v->imm != 2 && v->imm != 4 && v->imm != 8)
             return 0;
         } else {
@@ -819,13 +858,133 @@ static int air_valid_ex(const AirFunction *f, int image) {
       }
       if (v->op == AIR_V128_SPLAT_RR) {
         AirType st = f->v[v->a].type;
-        if (v->type != AIR_V128 || v->aux != 0) return 0;
+        unsigned vb = air_val_vec_bytes(v);
+        if (v->type != AIR_SVEC || (vb != 16u && vb != 32u && vb != 64u) || v->aux != 0) return 0;
         if (v->imm == 8) {
           if (st != AIR_F64 && air_int_width(st) != 64) return 0;
         } else if (v->imm == 4) {
           if (st != AIR_F32 && air_int_width(st) < 32) return 0;
+        } else if (vb == 32u && (v->imm == 2 || v->imm == 1)) {
+          if (air_int_width(st) == 0) return 0;
         } else {
           return 0;
+        }
+      }
+      if (v->op == AIR_V256_FMADD_RR) {
+        unsigned vb = air_val_vec_bytes(v);
+        if (v->type != AIR_SVEC || (vb != 32u && vb != 64u) ||
+            f->v[v->a].type != AIR_SVEC || f->v[v->b].type != AIR_SVEC ||
+            f->v[v->c].type != AIR_SVEC ||
+            air_val_vec_bytes(&f->v[v->a]) != vb ||
+            air_val_vec_bytes(&f->v[v->b]) != vb ||
+            air_val_vec_bytes(&f->v[v->c]) != vb ||
+            v->aux != 0 || (v->imm != 4 && v->imm != 8))
+          return 0;
+      }
+      if (v->op == AIR_VEC_CMP_MASK) {
+        AirType vt = f->v[v->a].type;
+        unsigned cc = (unsigned)v->aux & 15u;
+        int is_fp = ((unsigned)v->aux & (unsigned)AIR_CMP_MASK_FP) != 0;
+        /* Accept either register-SSA AIR_SVEC (16/32/64B) or Wasm/MEM_V128 frame addresses (I64/U64). */
+        int is_reg_vec = (vt == AIR_SVEC);
+        unsigned vb = is_reg_vec ? air_val_vec_bytes(&f->v[v->a]) : 0u;
+        int is_mem_vec = (air_int_width(vt) == 64 && air_int_width(f->v[v->b].type) == 64);
+        if ((!is_reg_vec && !is_mem_vec) ||
+            (is_reg_vec && (f->v[v->b].type != AIR_SVEC ||
+                            air_val_vec_bytes(&f->v[v->b]) != vb ||
+                            (vb != 16u && vb != 32u && vb != 64u))) ||
+            air_int_width(v->type) != 64 ||
+            ((unsigned)v->aux & ~(15u | (unsigned)AIR_CMP_MASK_FP)) ||
+            cc > AIR_CC_SGE)
+          return 0;
+        if (is_fp) {
+          if (v->imm != 4 && v->imm != 8) return 0;
+        } else {
+          if (v->imm != 1 && v->imm != 2 && v->imm != 4 && v->imm != 8)
+            return 0;
+          if (vb == 16u && v->imm == 8) return 0;
+          if (vb == 64u && v->imm < 4) return 0;
+        }
+      }
+      if (v->op >= AIR_SVEC_VL && v->op <= AIR_SVEC_EXTRACT) {
+        if (v->imm >= AIR_TYPE_COUNT) return 0;
+        AirType et = (AirType)v->imm;
+        unsigned eb = air_svec_elem_bytes(et);
+        if (!eb) return 0;
+        if (v->op == AIR_SVEC_VL) {
+          if (air_int_width(v->type) != 64 || v->aux != 0) return 0;
+        } else if (v->op == AIR_SVEC_SETVL) {
+          if (air_int_width(v->type) != 64 || air_int_width(f->v[v->a].type) != 64 ||
+              v->aux != 0)
+            return 0;
+        } else if (v->op == AIR_SVEC_LOAD) {
+          if (v->type != AIR_SVEC || air_int_width(f->v[v->a].type) != 64)
+            return 0;
+          /* aux==0: dense load; aux 1..6: widening load (I8/I16/U8/U16->I32, I32/U32->I64). */
+          if (v->aux != 0) {
+            if ((unsigned)v->aux > 6u || air_is_float_type(et)) return 0;
+            unsigned req_eb = (v->aux == 3 || v->aux == 6) ? 8u : 4u;
+            if (eb != req_eb) return 0;
+          }
+        } else if (v->op == AIR_SVEC_STORE) {
+          if (air_int_width(f->v[v->a].type) != 64 || f->v[v->b].type != AIR_SVEC || v->aux != 0)
+            return 0;
+        } else if (v->op == AIR_SVEC_SPLAT) {
+          AirType st = f->v[v->a].type;
+          if (v->type != AIR_SVEC || v->aux != 0) return 0;
+          if (air_is_float_type(et)) { if (st != et) return 0; }
+          else { if (air_int_width(st) == 0) return 0; }
+        } else if (v->op == AIR_SVEC_LANE) {
+          unsigned lane = (unsigned)v->aux;
+          if (v->type != AIR_SVEC || f->v[v->a].type != AIR_SVEC ||
+              f->v[v->b].type != AIR_SVEC)
+            return 0;
+          if (lane == AIR_LANE_FADD || lane == AIR_LANE_FSUB ||
+              lane == AIR_LANE_FMUL || lane == AIR_LANE_FDIV ||
+              lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX ||
+              lane == AIR_LANE_FSQRT) {
+            if (!air_is_float_type(et)) return 0;
+          } else if (lane == AIR_LANE_SCAN_ADD || lane == AIR_LANE_SPLAT_LAST) {
+            if (air_is_float_type(et) || (eb != 4 && eb != 8)) return 0;
+          } else if (lane == AIR_LANE_MUL) {
+            if (air_is_float_type(et) || (eb != 2 && eb != 4 && eb != 8)) return 0;
+          } else if (lane == AIR_LANE_ADD || lane == AIR_LANE_SUB ||
+                     lane == AIR_LANE_AND || lane == AIR_LANE_OR ||
+                     lane == AIR_LANE_XOR || lane == AIR_LANE_ANDN) {
+            /* valid for all lane widths (including bitwise masks on FP regs) */
+          } else {
+            return 0;
+          }
+        } else if (v->op == AIR_SVEC_FMADD) {
+          if (v->type != AIR_SVEC || f->v[v->a].type != AIR_SVEC ||
+              f->v[v->b].type != AIR_SVEC || f->v[v->c].type != AIR_SVEC ||
+              !air_is_float_type(et) || v->aux != 0)
+            return 0;
+        } else if (v->op == AIR_SVEC_CMP_MASK) {
+          if (air_int_width(v->type) != 64 || f->v[v->a].type != AIR_SVEC ||
+              f->v[v->b].type != AIR_SVEC || (unsigned)v->aux > AIR_CC_SGE)
+            return 0;
+        } else if (v->op == AIR_SVEC_REDUCE) {
+          unsigned lane = (unsigned)v->aux;
+          if (f->v[v->a].type != AIR_SVEC) return 0;
+          if (air_is_float_type(et)) {
+            if (v->type != et) return 0;
+            if (lane != AIR_LANE_FADD && lane != AIR_LANE_FMUL &&
+                lane != AIR_LANE_FMIN && lane != AIR_LANE_FMAX)
+              return 0;
+          } else {
+            if (air_int_width(v->type) < eb * 8u) return 0;
+            if (lane != AIR_LANE_ADD && lane != AIR_LANE_MUL &&
+                lane != AIR_LANE_MIN_S && lane != AIR_LANE_MAX_S &&
+                lane != AIR_LANE_AND && lane != AIR_LANE_OR && lane != AIR_LANE_XOR)
+              return 0;
+          }
+        } else if (v->op == AIR_SVEC_EXTRACT) {
+          if (f->v[v->a].type != AIR_SVEC || air_int_width(f->v[v->b].type) != 64 ||
+              v->aux != 0)
+            return 0;
+          if (air_is_float_type(et)) { if (v->type != et) return 0; }
+          else { if (air_int_width(v->type) < eb * 8u) return 0; }
         }
       }
       if (v->op == AIR_X64_V256_MOVEMASK &&
