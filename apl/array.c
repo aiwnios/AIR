@@ -397,53 +397,41 @@ AplStatus apl_squeeze(AplCtx *ctx, AplArray *a) {
   return APL_OK;
 }
 
-AplStatus apl_scalar_bigf(AplCtx *ctx, AplBigFloat *bf, AplArray *out) {
-  TRY(apl_alloc(ctx, APL_BIGF, 0, NULL, out));
-  AplBigFloat *r = apl_bigf_retain(bf);
-  memcpy(out->owner->data, &r, sizeof r);
-  return APL_OK;
-}
+#define DEF_SCALAR_VAL(fn, ELEM, CTY) \
+  AplStatus fn(AplCtx *ctx, CTY v, AplArray *out) { \
+    TRY(apl_alloc(ctx, (ELEM), 0, NULL, out)); \
+    memcpy(out->owner->data, &v, sizeof v); \
+    return APL_OK; \
+  }
+
+DEF_SCALAR_VAL(apl_scalar_f64,  APL_F64,  double)
+DEF_SCALAR_VAL(apl_scalar_c128, APL_C128, AplC128)
+DEF_SCALAR_VAL(apl_scalar_char, APL_CHAR, uint32_t)
 
 AplStatus apl_scalar_bool(AplCtx *ctx, uint8_t v, AplArray *out) {
   TRY(apl_alloc(ctx, APL_BOOL, 0, NULL, out));
-  out->owner->data[0] = v ? 1u : 0u;
-  out->owner->range_known = 1;
-  out->owner->lo = v ? 1 : 0;
-  out->owner->hi = v ? 1 : 0;
+  uint8_t b = v ? 1u : 0u;
+  out->owner->data[0] = b;
+  out->owner->range_known = 1; out->owner->lo = out->owner->hi = b;
   return APL_OK;
 }
 
 AplStatus apl_scalar_i64(AplCtx *ctx, int64_t v, AplArray *out) {
   TRY(apl_alloc(ctx, APL_I64, 0, NULL, out));
   memcpy(out->owner->data, &v, sizeof v);
-  out->owner->range_known = 1;
-  out->owner->lo = v;
-  out->owner->hi = v;
-  return APL_OK;
-}
-
-AplStatus apl_scalar_f64(AplCtx *ctx, double v, AplArray *out) {
-  TRY(apl_alloc(ctx, APL_F64, 0, NULL, out));
-  memcpy(out->owner->data, &v, sizeof v);
-  return APL_OK;
-}
-
-AplStatus apl_scalar_c128(AplCtx *ctx, AplC128 v, AplArray *out) {
-  TRY(apl_alloc(ctx, APL_C128, 0, NULL, out));
-  memcpy(out->owner->data, &v, sizeof v);
-  return APL_OK;
-}
-
-AplStatus apl_scalar_char(AplCtx *ctx, uint32_t cp, AplArray *out) {
-  TRY(apl_alloc(ctx, APL_CHAR, 0, NULL, out));
-  memcpy(out->owner->data, &cp, sizeof cp);
+  out->owner->range_known = 1; out->owner->lo = out->owner->hi = v;
   return APL_OK;
 }
 
 AplStatus apl_scalar_big(AplCtx *ctx, AplBig *b, AplArray *out) {
   TRY(apl_alloc(ctx, APL_BIG, 0, NULL, out));
-  AplBig *r = apl_big_retain(b);
-  memcpy(out->owner->data, &r, sizeof r);
+  AplBig *r = apl_big_retain(b); memcpy(out->owner->data, &r, sizeof r);
+  return APL_OK;
+}
+
+AplStatus apl_scalar_bigf(AplCtx *ctx, AplBigFloat *bf, AplArray *out) {
+  TRY(apl_alloc(ctx, APL_BIGF, 0, NULL, out));
+  AplBigFloat *r = apl_bigf_retain(bf); memcpy(out->owner->data, &r, sizeof r);
   return APL_OK;
 }
 
@@ -513,21 +501,14 @@ AplBigFloat *apl_read_bigf_at(const AplArray *a, int64_t byte_off, uint32_t prec
 void apl_update_i64_range(AplArray *a) {
   if (!a || !a->owner || !a->contiguous || a->count == 0) return;
   if (a->elem == APL_BOOL) {
-    a->owner->range_known = 1;
-    a->owner->lo = 0;
-    a->owner->hi = 1;
+    a->owner->range_known = 1; a->owner->lo = 0; a->owner->hi = 1;
     return;
   }
   if (a->elem != APL_I64) return;
   const int64_t *p = (const int64_t *)(a->owner->data + a->origin);
   int64_t lo = p[0], hi = p[0];
-  for (uint64_t i = 1; i < a->count; ++i) {
-    if (p[i] < lo) lo = p[i];
-    if (p[i] > hi) hi = p[i];
-  }
-  a->owner->range_known = 1;
-  a->owner->lo = lo;
-  a->owner->hi = hi;
+  DO_RANGE(i, 1, a->count, { if (p[i] < lo) lo = p[i]; if (p[i] > hi) hi = p[i]; });
+  a->owner->range_known = 1; a->owner->lo = lo; a->owner->hi = hi;
 }
 
 AplStatus apl_clone_contiguous(AplCtx *ctx, const AplArray *in, AplArray *out) {
@@ -1027,6 +1008,126 @@ AplStatus apl_op_catenate(AplCtx *ctx, const AplArray *x, const AplArray *y,
     DOK(j, lx, TRY_OR(write_converted_elem(ctx, out, r * (lx + ly) + j, x, APL_OFF(x, r * lx + j)), apl_release(out)));
     DOK(j, ly, TRY_OR(write_converted_elem(ctx, out, r * (lx + ly) + lx + j, y, APL_OFF(y, r * ly + j)), apl_release(out)));
   });
+  apl_update_i64_range(out);
+  return APL_OK;
+}
+
+AplStatus apl_op_table(AplCtx *ctx, const AplArray *y, AplArray *out) {
+  /* Dyalog monadic `⍪ Y`: coerce any array to a 2D matrix [rows, cols]. */
+  uint64_t ext[2] = {1, 1};
+  if (y->rank == 1) { ext[0] = y->extent[0]; ext[1] = 1; }
+  else if (y->rank >= 2) {
+    ext[0] = y->extent[0];
+    uint64_t cols = 1;
+    DO_RANGE(d, 1, y->rank, cols *= y->extent[d]);
+    ext[1] = cols;
+  }
+  if (y->contiguous) {
+    *out = *y; apl_retain(out);
+    out->rank = 2; out->extent[0] = ext[0]; out->extent[1] = ext[1];
+    int64_t esz = (int64_t)apl_elem_size(y->elem);
+    out->stride[1] = esz; out->stride[0] = (int64_t)ext[1] * esz;
+    return APL_OK;
+  }
+  TRY(apl_alloc(ctx, y->elem, 2, ext, out));
+  size_t esz = apl_elem_size(y->elem);
+  DO(y->count, apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + APL_OFF(y, i)));
+  apl_update_i64_range(out);
+  return APL_OK;
+}
+
+AplStatus apl_op_catenate_first(AplCtx *ctx, const AplArray *x, const AplArray *y,
+                                AplArray *out) {
+  /* Dyalog dyadic `X ⍪ Y`: catenate along leading axis (0). */
+  if (x->rank <= 1 && y->rank <= 1) return apl_op_catenate(ctx, x, y, out);
+  uint8_t elem = catenate_elem(x->elem, y->elem);
+  uint8_t r = MAX2(x->rank, y->rank);
+  bool x_sc = (x->rank == 0), y_sc = (y->rank == 0);
+  CHECK(x_sc || y_sc || x->rank == y->rank ||
+        x->rank + 1 == y->rank || y->rank + 1 == x->rank,
+        APL_ERR_RANK, "RANK ERROR: catenate-first rank mismatch");
+  const AplArray *hi = (x->rank >= y->rank) ? x : y;
+  uint64_t ext[APL_MAX_RANK], cell = 1;
+  DO_RANGE(d, 1, r, { ext[d] = hi->extent[d]; cell *= ext[d]; });
+  uint64_t rx = x_sc ? 1 : (x->rank == r ? x->extent[0] : 1);
+  uint64_t ry = y_sc ? 1 : (y->rank == r ? y->extent[0] : 1);
+  if (!x_sc) {
+    uint8_t xoff = (x->rank == r) ? 1 : 0;
+    DO_RANGE(d, 1, r, CHECK_LENGTH(x->extent[xoff + d - 1] == ext[d],
+                                   "LENGTH ERROR: catenate-first trailing axes mismatch"));
+  }
+  if (!y_sc) {
+    uint8_t yoff = (y->rank == r) ? 1 : 0;
+    DO_RANGE(d, 1, r, CHECK_LENGTH(y->extent[yoff + d - 1] == ext[d],
+                                   "LENGTH ERROR: catenate-first trailing axes mismatch"));
+  }
+  ext[0] = rx + ry;
+  TRY(apl_alloc(ctx, elem, r, ext, out));
+  uint64_t nx = rx * cell, ny = ry * cell;
+  DO(nx, TRY_OR(write_converted_elem(ctx, out, i, x, x_sc ? x->origin : APL_OFF(x, i)), apl_release(out)));
+  DO(ny, TRY_OR(write_converted_elem(ctx, out, nx + i, y, y_sc ? y->origin : APL_OFF(y, i)), apl_release(out)));
+  apl_update_i64_range(out);
+  return APL_OK;
+}
+
+static uint64_t enlist_count(const AplArray *a, int depth) {
+  if (depth > 64) return 0;
+  if (a->elem != APL_BOX) return a->count;
+  uint64_t n = 0;
+  DO(a->count, n += enlist_count(&AT_BOX(a, APL_OFF(a, i)), depth + 1));
+  return n;
+}
+
+static uint8_t enlist_elem(const AplArray *a, uint8_t cur, bool *has_any, int depth) {
+  if (depth > 64) return cur;
+  if (a->elem != APL_BOX) {
+    if (a->count == 0) return cur;
+    if (!*has_any) { *has_any = true; return a->elem; }
+    return catenate_elem(cur, a->elem);
+  }
+  DO(a->count, cur = enlist_elem(&AT_BOX(a, APL_OFF(a, i)), cur, has_any, depth + 1));
+  return cur;
+}
+
+static AplStatus enlist_write(AplCtx *ctx, const AplArray *a, AplArray *out,
+                              uint64_t *pos, int depth) {
+  CHECK(depth <= 64, APL_ERR_LIMIT, "LIMIT ERROR: enlist nesting too deep");
+  if (a->elem != APL_BOX) {
+    DO(a->count, TRY(write_converted_elem(ctx, out, (*pos)++, a, APL_OFF(a, i))));
+    return APL_OK;
+  }
+  DO(a->count, TRY(enlist_write(ctx, &AT_BOX(a, APL_OFF(a, i)), out, pos, depth + 1)));
+  return APL_OK;
+}
+
+AplStatus apl_op_enlist(AplCtx *ctx, const AplArray *y, AplArray *out) {
+  /* Dyalog monadic `∊ Y`: recursively flatten all simple leaves into a 1D vector. */
+  if (y->elem != APL_BOX) return apl_op_ravel(ctx, y, out);
+  uint64_t total = enlist_count(y, 0);
+  bool has_any = false;
+  uint8_t elem = enlist_elem(y, APL_I64, &has_any, 0);
+  uint64_t ext[1] = {total};
+  TRY(apl_alloc(ctx, elem, 1, ext, out));
+  uint64_t pos = 0;
+  TRY_OR(enlist_write(ctx, y, out, &pos, 0), apl_release(out));
+  apl_update_i64_range(out);
+  return APL_OK;
+}
+
+AplStatus apl_op_member(AplCtx *ctx, const AplArray *x, const AplArray *y,
+                        AplArray *out) {
+  /* Dyalog dyadic `X ∊ Y`: `(,Y) ⍳ X < ≢ ,Y`, inheriting sorted O(log n)
+   * binary search, Bloom-filtered hashing, and full ⎕CT tolerance. */
+  AplArray yf, idx;
+  TRY(apl_op_ravel(ctx, y, &yf));
+  TRY_REL(apl_op_index_of(ctx, &yf, x, &idx), &yf);
+  int64_t miss = (int64_t)yf.count + (int64_t)ctx->io;
+  REL(yf);
+  TRY_REL(apl_alloc(ctx, APL_BOOL, x->rank, x->extent, out), &idx);
+  const int64_t *ip = PTR_I64(&idx);
+  uint8_t *dst = PTR_BOOL(out);
+  DO(x->count, dst[i] = (ip[i] < miss) ? 1u : 0u);
+  REL(idx);
   apl_update_i64_range(out);
   return APL_OK;
 }

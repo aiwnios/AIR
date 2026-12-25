@@ -389,6 +389,13 @@ static unsigned air_slp_f32_clone_val(AirFunction *w, const AirValue *orig_v,
  * end of w (still keeping 0..f->nv-1 and 0..f->nb-1 unshifted). */
 static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget target) {
   int is_x64 = target == AIR_TARGET_X64_SYSV || target == AIR_TARGET_X64_WIN64;
+  /* Register-SSA AIR_V128 values currently bypass x64 global/graph regalloc
+   * (x64_layout.h falls back to block-local RA so 128-bit spills get 16B slots).
+   * Only emit RR chains on small functions (nb <= 6) or when global/graph RA is
+   * disabled; larger multi-block C functions keep global RA + FMA_ACCUM_MEM. */
+  int rr_ok = is_x64 &&
+      (!(f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_GRAPH_REGALLOC)) ||
+       f->nb <= 6);
   int is_arm64 = target == AIR_TARGET_AARCH64;
   int is_wasm = target == AIR_TARGET_WASM32 || target == AIR_TARGET_WASM64;
   /* Strict-IEEE mul-then-add (imm=1 on AIR_V128_FMA_ACCUM_MEM) works on all
@@ -539,7 +546,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
               for (unsigned p = lo; p <= hi; p++)
                 if (dead[p - lo])
                   w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-              if (is_x64 && nslots == 4) {
+              if (rr_ok && nslots == 4) {
                 /* Register-SSA 2xF64 SIMD: keeps vectors in XMM registers so
                  * AIR's regalloc/scheduler avoid hidden scratch traffic. */
                 unsigned va = slots[0], vb = slots[1], vr = slots[2];
@@ -627,7 +634,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
               unsigned p1_a0 = w->v[dl[0].ld1].a;
               unsigned s0_id = dl[0].s0;
               unsigned s1_id = dl[0].s1;
-              int use_rr = is_x64;
+              int use_rr = rr_ok && !(fma_ok && dl[0].accum && !dl[0].is_sub);
               int use_fma_dual = !use_rr && fma_ok && dl[0].accum && !dl[0].is_sub;
               unsigned need = use_rr ? (dl[0].accum ? 10u : 8u)
                             : (use_fma_dual ? 8u : (dl[0].accum ? 12u : 11u));
@@ -766,7 +773,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
               for (unsigned p = lo; p <= hi; p++)
                 if (dead[p - lo])
                   w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-              if (is_x64) {
+              if (rr_ok) {
                 /* Register-SSA 4xF32 mul-accum: zero stack scratch traffic! */
                 unsigned sp0 = slots[0], vs = slots[1], vd = slots[2], m0 = slots[3], sum = slots[4];
                 w->v[sp0] = (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_V128, .a = c_id, .imm = 4, .line = line};
@@ -932,7 +939,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                   w->v[rs] = (AirValue){.op = AIR_VGET, .type = pt, .imm = v_src, .line = line};
                   unsigned rc = w->nv++;
                   w->v[rc] = (AirValue){.op = AIR_VGET, .type = AIR_F32, .imm = v_c, .line = line};
-                  if (is_x64) {
+                  if (rr_ok) {
                     unsigned sp0 = w->nv++;
                     w->v[sp0] = (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_V128, .a = rc, .imm = 4, .line = line};
                     unsigned vs = w->nv++;

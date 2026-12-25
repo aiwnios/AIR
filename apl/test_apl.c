@@ -586,8 +586,10 @@ int main(int argc, char **argv) {
   printf("  row-bias +⍤0 1 (512x512):    ref=%.2fms  air_jit=%.2fms  speedup=%.1fx\n",
          ref_rbias, jit_rbias, ref_rbias / (jit_rbias > 0.001 ? jit_rbias : 0.001));
 
-  if (argc > 1 && run_conformance_file(argv[1]) != 0)
-    return 1;
+  for (int argi = 1; argi < argc; ++argi) {
+    if (run_conformance_file(argv[argi]) != 0)
+      return 1;
+  }
 
   apl_ctx_dispose(&ref);
   apl_ctx_dispose(&jit);

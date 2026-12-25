@@ -39,6 +39,8 @@ static const AplSymEntry g_syms[] = {
   {"⍉", "tr",        "tr transpose flip axes swap",               "transpose",            1},
   {"⌽", "rev",       "rev reverse rotate last axis",              "reverse / rotate",     1},
   {"⊖", "rev1",      "rev1 reverse rotate first axis",            "reverse1 / rotate1",   1},
+  {"⍪", "table",     "table cat1 catenate first axis rows stack", "table / catenate1",    1},
+  {"∊", "in",        "in member enlist flatten membership",       "enlist / member-of",   1},
   {"≢", "tally",     "tally count length rows leading",           "tally (leading dim)",  1},
   {"⍋", "grade",     "grade gradeup sort asc ascending order",    "grade up (sort asc)",  1},
   {"⍒", "gradedown", "gradedown sort desc descending order",      "grade down (sort)",    1},

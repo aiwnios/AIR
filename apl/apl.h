@@ -158,6 +158,8 @@ typedef enum {
   APL_P_RHO,        /* ⍴ rho   shape / reshape */
   APL_P_IOTA,       /* ⍳ iota  index generator / index-of */
   APL_P_COMMA,      /* ,       ravel / catenate */
+  APL_P_CATFIRST,   /* ⍪ table table (monadic) / catenate-first (dyadic) */
+  APL_P_MEMBER,     /* ∊ in    enlist (monadic) / member-of (dyadic) */
   APL_P_TRANSPOSE,  /* ⍉ tr    transpose */
   APL_P_REVERSE,    /* ⌽ rev   reverse / rotate (last axis) */
   APL_P_REVERSE1,   /* ⊖       reverse / rotate (first axis) */
@@ -452,6 +454,12 @@ AplStatus apl_op_reshape(AplCtx *ctx, const AplArray *x, const AplArray *y,
 AplStatus apl_op_ravel(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_catenate(AplCtx *ctx, const AplArray *x, const AplArray *y,
                           AplArray *out);
+AplStatus apl_op_table(AplCtx *ctx, const AplArray *y, AplArray *out);
+AplStatus apl_op_catenate_first(AplCtx *ctx, const AplArray *x, const AplArray *y,
+                                AplArray *out);
+AplStatus apl_op_enlist(AplCtx *ctx, const AplArray *y, AplArray *out);
+AplStatus apl_op_member(AplCtx *ctx, const AplArray *x, const AplArray *y,
+                        AplArray *out);
 AplStatus apl_op_transpose(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_reverse(AplCtx *ctx, const AplArray *y, int axis, AplArray *out);
 AplStatus apl_op_rotate(AplCtx *ctx, const AplArray *x, const AplArray *y,

@@ -1,0 +1,194 @@
+# Ported CBQN & Uiua Edge-Case Conformance Suite (Dyalog APL)
+#
+# Edge cases ported from:
+#   - CBQN/test/cases/{prims,cells,flags,fills,patterns}.bqn
+#   - uiua/tests/{monadic,dyadic,box,loops,optimized}.ua
+# Every case runs 3-mode differential (ref, default AIR JIT+idioms, strict-fp).
+
+# ---- 1. CBQN flags.bqn & Uiua optimized.ua: Sortedness, Slices & Argext ----
+expect: ⊃ ⍋ 1 2 2 1 == 0
+expect: ⊃ ⍒ 1 2 2 1 == 1
+expect: ⊃ ⍋ 1 2 3 4 5 == 0
+expect: ⊃ ⍒ 1 2 3 4 5 == 4
+expect: ⊃ ⍋ 5 4 3 2 1 == 4
+expect: ⊃ ⍒ 5 4 3 2 1 == 0
+expect: ⊃ ⍋ 7 7 7 7 == 0
+expect: ⊃ ⍒ 7 7 7 7 == 0
+expect: ⊃ (2 8 4 9 3)[⍋ 2 8 4 9 3] == 2
+expect: ⊃ (2 8 4 9 3)[⍒ 2 8 4 9 3] == 9
+expect: (1 0 1 0 1)[⍋ 1 0 1 0 1] == 0 0 1 1 1
+expect: (1 0 1 0 1)[⍒ 1 0 1 0 1] == 1 1 1 0 0
+expect: (5 3 1 4 2)[⍋ 5 3 1 4 2] == 1 2 3 4 5
+expect: (5 3 1 4 2)[⍒ 5 3 1 4 2] == 5 4 3 2 1
+expect: (⍳16)[⍋ ⍳16] == ⍳16
+expect: (⌽⍳16)[⍒ ⌽⍳16] == ⌽⍳16
+expect: (⌽⍳16)[⍋ ⌽⍳16] == ⍳16
+expect: (16 ⍴ 3)[⍋ 16 ⍴ 3] == 16 ⍴ 3
+expect: ¯1 ↓ ⍳10 == ⍳9
+expect: ¯1 ↓ ⌽⍳10 == 9 8 7 6 5 4 3 2 1
+expect: 2 ↑ ⍳10 == 0 1
+expect: 2 ↑ ⌽⍳10 == 9 8
+expect: ¯3 ↑ ⍳10 == 7 8 9
+expect: 3 ↓ ¯2 ↓ ⍳10 == 3 4 5 6 7
+expect: (3 ↓ ⍳20) ⍳ 15 == 12
+expect: (3 ↓ ⍳20) ⍳ 2 == 17
+expect: (3 ↓ ⍳20) ⍳ 99 == 17
+expect: (⌽⍳10) ⍳ 4 == 5
+expect: (0 0 1 0) ⍳ 1 == 2
+expect: (0 0 0 0) ⍳ 1 == 4
+expect: 'dcba'[⍋ 'dcba'] == 'abcd'
+expect: 'abcd'[⍒ 'abcd'] == 'dcba'
+expect: ⊃ ⍋ 'dcba' == 3
+expect: ⊃ ⍒ 'dcba' == 0
+
+# ---- 2. CBQN cells.bqn: Rank-Cell Composition, Shapes & Frames ----
+expect: (2∘-)⍤1 (4 4 ⍴ ⍳16) == ({2 - ⍵})⍤1 (4 4 ⍴ ⍳16)
+expect: (-∘2)⍤1 (4 4 ⍴ ⍳16) == ({⍵ - 2})⍤1 (4 4 ⍴ ⍳16)
+expect: (3∘↑)⍤1 (2 5 ⍴ ⍳10) == 2 3 ⍴ 0 1 2 5 6 7
+expect: (1∘↓)⍤1 (2 4 ⍴ ⍳8) == 2 3 ⍴ 1 2 3 5 6 7
+expect: (¯1∘↓)⍤1 (2 4 ⍴ ⍳8) == 2 3 ⍴ 0 1 2 4 5 6
+expect: (3∘↑)⍤1 (2 2 ⍴ 1 2 3 4) == 2 3 ⍴ 1 2 0 3 4 0
+expect: ⌽⍤1 (2 3 ⍴ ⍳6) == 2 3 ⍴ 2 1 0 5 4 3
+expect: ⌽⍤2 (2 2 3 ⍴ ⍳12) == 2 2 3 ⍴ 2 1 0 5 4 3 8 7 6 11 10 9
+expect: ⍉⍤2 (2 2 3 ⍴ ⍳12) == 2 3 2 ⍴ 0 3 1 4 2 5 6 9 7 10 8 11
+expect: +/⍤1 (2 3 4 ⍴ ⍳24) == 2 3 ⍴ 6 22 38 54 70 86
+expect: ×/⍤1 (2 3 ⍴ 1 2 3 4 5 6) == 6 120
+expect: ⌊/⍤1 (2 4 ⍴ 5 1 9 3 8 7 2 6) == 1 2
+expect: ⌈/⍤1 (2 4 ⍴ 5 1 9 3 8 7 2 6) == 9 8
+expect: -/⍤1 (2 4 ⍴ 1 2 3 4 10 3 2 1) == ¯2 8
+expect: 10 20 30 (+⍤0 1) (3 3 ⍴ ⍳9) == 3 3 ⍴ 10 11 12 23 24 25 36 37 38
+expect: (3 3 ⍴ ⍳9) (-⍤1 0) 1 2 3 == 3 3 ⍴ ¯1 0 1 1 2 3 3 4 5
+expect: 2 3 (×⍤0 1) (2 4 ⍴ 1 2 3 4 5 6 7 8) == 2 4 ⍴ 2 4 6 8 15 18 21 24
+expect: 10 20 (+⍤0 2) (2 2 2 ⍴ ⍳8) == 2 2 2 ⍴ 10 11 12 13 24 25 26 27
+expect: ⊃⍤1 (2 3 4 ⍴ ⍳24) == 2 3 ⍴ 0 4 8 12 16 20
+expect: ⊃⍤2 (2 3 4 ⍴ ⍳24) == 0 12
+expect: 1 2 (⊢⍤0 0) 3 4 == 3 4
+expect: 1 2 (⊣⍤0 0) 3 4 == 1 2
+expect: 10 (+⍤0 1) (2 3 ⍴ ⍳6) == 2 3 ⍴ 10 11 12 13 14 15
+expect_err: 'abc' (⊢⍤0) 'ab' => LENGTH
+expect_err: 1 2 3 (+⍤0 1) (2 3 ⍴ ⍳6) => LENGTH
+
+# ---- 3. Uiua optimized.ua: Matmul, Inner/Outer Product & Matrix Shapes ----
+expect: (2 2 ⍴ 1 2 3 4) +.× (2 2 ⍴ 5 6 7 8) == 2 2 ⍴ 19 22 43 50
+expect: (3 3 ⍴ 1+⍳9) +.× (3 3 ⍴ 1+⍳9) == 3 3 ⍴ 30 36 42 66 81 96 102 126 150
+expect: (2 2 ⍴ 1 2 3 4) +.× (2 3 ⍴ 5 6 7 8 9 10) == 2 3 ⍴ 21 24 27 47 54 61
+expect: (1 0 ⍴ 0) +.× (0 1 ⍴ 0) == 1 1 ⍴ 0
+expect: (2 0 ⍴ 0) +.× (0 3 ⍴ 0) == 2 3 ⍴ 0 0 0 0 0 0
+expect: (1 2 3) +.× (4 5 6) == 32
+expect: (2 3 ⍴ 1 2 3 4 5 6) +.× (10 20 30) == 140 320
+expect: (10 20) +.× (2 3 ⍴ 1 2 3 4 5 6) == 90 120 150
+expect: (2 3 ⍴ 1 2 3 4 5 6) +.× (⍉ (2 3 ⍴ 1 2 3 4 5 6)) == 2 2 ⍴ 14 32 32 77
+expect: (1 2) ∘.+ (10 20 30) == 2 3 ⍴ 11 21 31 12 22 32
+expect: (0 ⍴ 1) ∘.+ (1 2 3) == 0 3 ⍴ 0
+expect: (1 2 3) ∘.+ (0 ⍴ 1) == 3 0 ⍴ 0
+expect: (2 2 ⍴ 1 0 0 1) ∨.∧ (2 2 ⍴ 1 1 0 1) == 2 2 ⍴ 1 1 0 1
+expect: (1 2 3) ∧.= (1 2 3) == 1
+expect: (1 2 3) ∧.= (1 9 3) == 0
+expect: (1 2 3) ∨.= (9 2 8) == 1
+
+# ---- 4. Uiua box.ua & CBQN fills.bqn: Boxes, Pervasion & Match ----
+expect: ~ 0 == 1
+expect: (~ ⊂ 0) ≡ (⊂ 1) == 1
+expect: (~ ⊂ ⊂ 0) ≡ (⊂ ⊂ 1) == 1
+expect: ((⊂ 1 2) + (0 0) (¯1 ¯2) (10 20)) ≡ (1 2) (0 0) (11 22) == 1
+expect: (((0 0) (¯1 ¯2) (10 20)) + (⊂ 1 2)) ≡ (1 2) (0 0) (11 22) == 1
+expect: 5 ≡ 5 == 1
+expect: (⊂ 5) ≡ 5 == 1
+expect: (⊂ 1 2) ≡ (1 2) == 0
+expect: (⊂ 1 2) ≡ (⊂ 1 2) == 1
+expect: (⊂ 'apples') ≡ (⊂ 'oranges') == 0
+expect: (⊂ 'apples') ≡ (⊂ 'apples') == 1
+expect: ((⊂ 0 1) = 0) ≡ (⊂ 1 0) == 1
+expect: ((⊂ ⊂ 0 1) = 0) ≡ (⊂ ⊂ 1 0) == 1
+expect: (⊂ 1 2) ≡ (⊂ ⊂ 1 2) == 0
+expect: (⊃¨ (⊂ 10) (⊂ 20) (⊂ 30)) == 10 20 30
+expect: (≢¨ (1 2) (3 4 5) (⊂ 9)) == 2 3 1
+expect: (+/¨ (1 2 3) (4 5) (10 20 30 40)) == 6 9 100
+expect: (⊂¨ 1 2 3) ≡ ((⊂ 1) (⊂ 2) (⊂ 3)) == 1
+expect: ≢ ⍬ == 0
+expect: ⍬ ≡ (0 ⍴ 0) == 1
+expect: 5 ↑ 'ab' == 'ab   '
+expect: ¯5 ↑ 'ab' == '   ab'
+expect: 5 ↑ 1 2 == 1 2 0 0 0
+expect: ¯5 ↑ 1 2 == 0 0 0 1 2
+expect: 0 ↑ 1 2 3 == 0 ⍴ 0
+expect: 10 ↓ 1 2 3 == 0 ⍴ 0
+expect: ¯10 ↓ 1 2 3 == 0 ⍴ 0
+expect: 0 ↓ 1 2 3 == 1 2 3
+expect: 2 3 ↑ (1 2 ⍴ 5 6) == 2 3 ⍴ 5 6 0 0 0 0
+expect: ¯2 ¯3 ↑ (1 2 ⍴ 5 6) == 2 3 ⍴ 0 0 0 0 5 6
+expect: 1 1 ↓ (3 3 ⍴ ⍳9) == 2 2 ⍴ 4 5 7 8
+expect: ¯1 ¯1 ↓ (3 3 ⍴ ⍳9) == 2 2 ⍴ 0 1 3 4
+
+# ---- 5. CBQN prims.bqn & Uiua monadic/dyadic.ua: Structural & Edge Cases ----
+expect: 0 ⌽ 1 2 3 4 == 1 2 3 4
+expect: 4 ⌽ 1 2 3 4 == 1 2 3 4
+expect: 7 ⌽ 1 2 3 4 == 4 1 2 3
+expect: ¯7 ⌽ 1 2 3 4 == 2 3 4 1
+expect: 1 ⌽ (2 3 ⍴ ⍳6) == 2 3 ⍴ 1 2 0 4 5 3
+expect: ¯1 ⌽ (2 3 ⍴ ⍳6) == 2 3 ⍴ 2 0 1 5 3 4
+expect: 1 ⊖ (3 2 ⍴ ⍳6) == 3 2 ⍴ 2 3 4 5 0 1
+expect: ¯1 ⊖ (3 2 ⍴ ⍳6) == 3 2 ⍴ 4 5 0 1 2 3
+expect: ⌽ 0 ⍴ 1 == 0 ⍴ 1
+expect: (⍉ (2 3 4 ⍴ ⍳24)) ≡ (⍉ ⍉ ⍉ (2 3 4 ⍴ ⍳24)) == 1
+expect: ⍴ ⍉ (2 3 4 ⍴ ⍳24) == 4 3 2
+expect: 2 5 ⍴ 1 2 3 == 2 5 ⍴ 1 2 3 1 2 3 1 2 3 1
+expect: (0 ⍴ 0) ⍴ 42 99 == 42
+expect: , 42 == 1 ⍴ 42
+expect: , 0 ⍴ 1 == 0 ⍴ 1
+expect: 1 2 3 , 4 == 1 2 3 4
+expect: 1 , 2 3 4 == 1 2 3 4
+expect: (2 2 ⍴ 1 2 3 4) , (2 1 ⍴ 5 6) == 2 3 ⍴ 1 2 5 3 4 6
+expect: (2 2 ⍴ 1 2 3 4) ⍪ (1 2 ⍴ 5 6) == 3 2 ⍴ 1 2 3 4 5 6
+expect: (2 2 ⍴ 1 2 3 4) ⍪ 5 6 == 3 2 ⍴ 1 2 3 4 5 6
+expect: ⍪ 1 2 3 == 3 1 ⍴ 1 2 3
+expect: ⍪ (2 2 3 ⍴ ⍳12) == 2 6 ⍴ ⍳12
+expect: ∊ ((1 2) (3 (4 5))) == 1 2 3 4 5
+expect: 'aeiou' ∊ 'hello' == 0 1 0 1 0
+expect: 'hello' ∊ 'aeiou' == 0 1 0 0 1
+expect: (0.1 + 0.2) ∊ 0.3 0.5 == 1
+expect: (0 0 0) / 1 2 3 == 0 ⍴ 0
+expect: (2 0 1 3) / 'abcd' == 'aacddd'
+expect: 0 / 1 2 3 == 0 ⍴ 0
+expect: 3 / 1 2 == 1 1 1 2 2 2
+expect: +\ 0 ⍴ 1 == 0 ⍴ 1
+expect: -\ 10 3 2 1 == 10 7 9 8
+expect: ÷\ 8 4 2 == 8.0 2.0 4.0
+expect: 0 ⌊ 5 == 0
+expect: ¯5 ⌈ ¯2 == ¯2
+expect: ¯7 | 2 == ¯5
+expect: 7 | ¯2 == 5
+expect: 0 | 0 == 0
+expect: 0 ⋆ 0 == 1.0
+expect: 0 ⋆ 5 == 0.0
+expect: 1 ⋆ ¯5 == 1.0
+expect: ¯2 ⋆ 3 == ¯8.0
+expect: ¯2 ⋆ 4 == 16.0
+
+# ---- 6. Idioms: Unique/Nub, Membership, Leading Ones, Quantifiers ----
+expect_idiom: ((3 1 4 1 5 9 2 6 5 3 5 ⍳ 3 1 4 1 5 9 2 6 5 3 5) = ⍳ ≢ 3 1 4 1 5 9 2 6 5 3 5) / 3 1 4 1 5 9 2 6 5 3 5 == 3 1 4 5 9 2 6
+expect_idiom: (('banana' ⍳ 'banana') = ⍳ ≢ 'banana') / 'banana' == 'ban'
+expect_idiom: (10 20 30 ⍳ 20 99 10 30) < ≢ 10 20 30 == 1 0 1 1
+expect_idiom: ('hello' ⍳ 'aeiou') < ≢ 'hello' == 0 1 0 1 0
+expect_idiom: ∨/ 'hello' ∘.= 'aeiou' == 0 1 0 0 1
+expect_idiom: +/ ∧\ 1 1 1 0 1 1 == 3
+expect_idiom: +/ ∧\ 0 1 1 1 == 0
+expect_idiom: +/ ∧\ 1 1 1 1 == 4
+expect_idiom: ∧/ (1 2 3 4) < (2 3 4 5) == 1
+expect_idiom: ∧/ (1 2 3 4) < (2 3 3 5) == 0
+expect_idiom: ∨/ (1 2 3 4) = (9 8 3 7) == 1
+expect_idiom: ∨/ (1 2 3 4) = (9 8 7 6) == 0
+expect_idiom: ⌊ 0.5 + 1.2 1.5 2.7 ¯1.2 ¯1.8 == 1.0 2.0 3.0 ¯1.0 ¯2.0
+expect_idiom: +/ 0 = 3 | ⍳15 == 5
+
+# ---- 7. Error Handling (CBQN/Uiua error conformance) ----
+expect_err: 1 ÷ 0 => DOMAIN
+expect_err: (1 2 3) + (1 2) => LENGTH
+expect_err: (2 2 ⍴ ⍳4) + (⍳4) => RANK
+expect_err: (1 2 3)[5] => INDEX
+expect_err: (1 2 3)[¯1] => INDEX
+expect_err: (1 2) / 1 2 3 => LENGTH
+expect_err: ¯1 / 1 2 => DOMAIN
+expect_err: (2 3 ⍴ ⍳6) +.× (2 2 ⍴ ⍳4) => LENGTH
+expect_err: ~ 2 => DOMAIN
+expect_err: 1 + 'a' => DOMAIN

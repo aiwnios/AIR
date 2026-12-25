@@ -28,9 +28,12 @@
 #define DO_RANGE(k, lo, hi, ...) \
   for (uint64_t k = (uint64_t)(lo), _dr_hi_##k = (uint64_t)(hi); k < _dr_hi_##k; ++k) { __VA_ARGS__; }
 
-/* Reverse counted loop for Dyalog right-to-left folds (`i = n-1 .. 0`). */
+/* Reverse counted loops for Dyalog right-to-left folds (`i/k = n-1 .. 0`). */
 #define DO_REV(n, ...) \
   for (uint64_t i = (uint64_t)(n); i-- > 0; ) { __VA_ARGS__; }
+
+#define DOK_REV(k, n, ...) \
+  for (uint64_t k = (uint64_t)(n); k-- > 0; ) { __VA_ARGS__; }
 
 /* Iterate over axes `d = 0 .. rank-1` of array `a`. */
 #define FOR_RANK(a, ...) \
@@ -129,6 +132,20 @@ static inline bool apl_interval_mul(int64_t xl, int64_t xh, int64_t yl, int64_t 
 
 #define TRY_OR(expr, ...) \
   do { AplStatus _st = (expr); if (_st != APL_OK) { __VA_ARGS__; return _st; } } while (0)
+
+#define TRY_REL(expr, a)     TRY_OR((expr), apl_release(a))
+#define TRY_REL2(expr, a, b) TRY_OR((expr), apl_release(a); apl_release(b))
+#define TRY_H(expr)          TRY_OR((expr), *handled = true)
+#define TRY_H_REL(expr, a)   TRY_OR((expr), apl_release(a); *handled = true)
+#define TRY_H_REL2(expr,a,b) TRY_OR((expr), apl_release(a); apl_release(b); *handled = true)
+
+#define REL(a)         apl_release(&(a))
+#define REL2(a, b)     do { apl_release(&(a)); apl_release(&(b)); } while (0)
+#define REL3(a, b, c)  do { apl_release(&(a)); apl_release(&(b)); apl_release(&(c)); } while (0)
+#define COPY_SHAPE(dst_ext, src) FOR_RANK((src), (dst_ext)[d] = (src)->extent[d])
+
+#define FAIL_OUT(out, code, ...) \
+  do { apl_release(out); return apl_set_err(ctx, (code), __VA_ARGS__); } while (0)
 
 #define CHECK(cond, code, ...) \
   do { if (!(cond)) return apl_set_err(ctx, (code), __VA_ARGS__); } while (0)

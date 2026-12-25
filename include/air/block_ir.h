@@ -360,6 +360,8 @@ static int air_f32_operands_valid(const AirFunction *f, const AirValue *v, int a
   case AIR_I2F: case AIR_U2F: case AIR_BITCAST_I2F: return single && !air_is_float_type(a);
   case AIR_F2I: case AIR_F2U: case AIR_BITCAST_F2I:
     return !air_is_float_type(v->type) && a == AIR_F32;
+  case AIR_V128_SPLAT_RR:
+    return v->type == AIR_V128 && a == AIR_F32 && v->imm == 4 && v->aux == 0;
   default: return 0;
   }
 }

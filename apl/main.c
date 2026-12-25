@@ -9,10 +9,24 @@
  *   --ref    disable AIR JIT (run scalar reference evaluator only)
  *   --io=1   set ⎕IO←1 (default ⎕IO←0)
  *   --stats  print JIT compilation/fusion statistics on exit */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "apl.h"
+#include "air/sort.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#define MAIN_LT_F64(a, b) ((a) < (b))
+AIR_DEFINE_SORT(sort_bench_ms, double, MAIN_LT_F64)
+
+static double main_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
 
 static void print_stats(const AplCtx *ctx) {
   fprintf(stderr,
@@ -115,6 +129,43 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
     } else {
       printf("parse error: %s\n", ctx->err);
     }
+  } else if (!strncmp(line, "]bench", 6)) {
+    const char *p = line + 6;
+    while (*p == ' ' || *p == '\t') ++p;
+    char *endp = NULL;
+    long n = strtol(p, &endp, 10);
+    if (endp == p || n < 1) { n = 10; endp = (char *)p; }
+    if (n > 10000) n = 10000;
+    while (*endp == ' ' || *endp == '\t') ++endp;
+    if (!*endp) { puts("usage: ]bench [iters] <expr>"); return true; }
+    /* Warm up once (compiles & caches JIT kernel before timing). */
+    AplArray res; bool hv = false;
+    if (apl_eval_line(ctx, endp, &res, &hv) != APL_OK) {
+      fprintf(stderr, "%s\n", ctx->err[0] ? ctx->err : "ERROR");
+      return true;
+    }
+    if (hv) apl_release(&res);
+    double *ts = (double *)malloc((size_t)n * sizeof *ts);
+    if (!ts) return true;
+    double sum = 0.0;
+    for (long i = 0; i < n; ++i) {
+      double t0 = main_now_ms();
+      AplStatus st = apl_eval_line(ctx, endp, &res, &hv);
+      double dt = main_now_ms() - t0;
+      if (st != APL_OK) {
+        fprintf(stderr, "%s\n", ctx->err[0] ? ctx->err : "ERROR");
+        free(ts); return true;
+      }
+      if (i == n - 1 && hv) {
+        printf("result: "); apl_print(stdout, &res);
+      }
+      if (hv) apl_release(&res);
+      ts[i] = dt; sum += dt;
+    }
+    sort_bench_ms(ts, (size_t)n);
+    printf("BENCH median=%.4fms min=%.4fms mean=%.4fms (n=%ld)\n",
+           ts[n / 2], ts[0], sum / (double)n, n);
+    free(ts);
   } else if (!strncmp(line, "]stats", 6)) {
     print_stats(ctx);
   } else {

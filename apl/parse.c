@@ -320,6 +320,11 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
       else if (match_kw(p, ilen, "tr"))     { t.kind = TOK_PRIM; t.sub = APL_P_TRANSPOSE; }
       else if (match_kw(p, ilen, "rev"))    { t.kind = TOK_PRIM; t.sub = APL_P_REVERSE; }
       else if (match_kw(p, ilen, "rev1"))   { t.kind = TOK_PRIM; t.sub = APL_P_REVERSE1; }
+      else if (match_kw(p, ilen, "table") || match_kw(p, ilen, "cat1")) {
+        t.kind = TOK_PRIM; t.sub = APL_P_CATFIRST;
+      } else if (match_kw(p, ilen, "in") || match_kw(p, ilen, "enlist")) {
+        t.kind = TOK_PRIM; t.sub = APL_P_MEMBER;
+      }
       else if (match_kw(p, ilen, "tally"))  { t.kind = TOK_PRIM; t.sub = APL_P_TALLY; }
       else if (match_kw(p, ilen, "take"))   { t.kind = TOK_PRIM; t.sub = APL_P_TAKE; }
       else if (match_kw(p, ilen, "drop"))   { t.kind = TOK_PRIM; t.sub = APL_P_DROP; }
@@ -361,6 +366,17 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     if (p[0] == '>' && p[1] == '=') { t.kind = TOK_PRIM; t.sub = APL_P_GE; t.len = 2; ts[len++] = t; p += 2; continue; }
     if (p[0] == '!' && p[1] == '=') { t.kind = TOK_PRIM; t.sub = APL_P_NE; t.len = 2; ts[len++] = t; p += 2; continue; }
     if (p[0] == '*' && p[1] == '*') { t.kind = TOK_PRIM; t.sub = APL_P_POW; t.len = 2; ts[len++] = t; p += 2; continue; }
+
+    /* Dyalog quad system names (`⎕CT`, `⎕IO`, etc., U+2395 + ASCII letters). */
+    if (cp == 0x2395 && isalpha((unsigned char)*q)) {
+      const char *r = q;
+      while (isalnum((unsigned char)*r) || *r == '_') ++r;
+      t.kind = TOK_IDENT;
+      t.len = (size_t)(r - p);
+      ts[len++] = t;
+      p = r;
+      continue;
+    }
 
     /* UTF-8 `∘.` outer product vs `∘` beside. */
     if (cp == 0x2218) {
@@ -407,6 +423,8 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     case 0x2374: t.kind = TOK_PRIM; t.sub = APL_P_RHO; break;           /* ⍴ */
     case 0x2373: t.kind = TOK_PRIM; t.sub = APL_P_IOTA; break;          /* ⍳ */
     case ',': t.kind = TOK_PRIM; t.sub = APL_P_COMMA; break;
+    case 0x236A: t.kind = TOK_PRIM; t.sub = APL_P_CATFIRST; break;      /* ⍪ */
+    case 0x220A: t.kind = TOK_PRIM; t.sub = APL_P_MEMBER; break;        /* ∊ */
     case 0x2349: t.kind = TOK_PRIM; t.sub = APL_P_TRANSPOSE; break;     /* ⍉ */
     case 0x233D: t.kind = TOK_PRIM; t.sub = APL_P_REVERSE; break;       /* ⌽ */
     case 0x2296: t.kind = TOK_PRIM; t.sub = APL_P_REVERSE1; break;      /* ⊖ */

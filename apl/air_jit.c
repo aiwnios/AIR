@@ -24,6 +24,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "apl.h"
+#include "air_dsl.h"
 #include "air/cpu.h"
 #include "air/tier.h"
 #include <float.h>
@@ -584,261 +585,101 @@ static int dag_build_expr(AplCtx *ctx, const AplAst *ast, AplExprId id, AplDag *
   return -1;
 }
 
-/* ---- Direct AirFunction builder ---- */
-
-typedef struct {
-  AirFunction f;
-  uint8_t param_f64[6];
-  uint8_t param_restrict[6];
-} AirBuilder;
-
-static void ab_init(AirBuilder *ab, unsigned argc) {
-  memset(ab, 0, sizeof *ab);
-  ab->f.vcap = 256;
-  ab->f.v = (AirValue *)calloc(ab->f.vcap, sizeof(AirValue));
-  ab->f.bcap = 16;
-  ab->f.block = (AirBlock *)calloc(ab->f.bcap, sizeof(AirBlock));
-  ab->f.varcap = 48;
-  ab->f.vars = (AirVar *)calloc(ab->f.varcap, sizeof(AirVar));
-  ab->f.argc = argc;
-  ab->f.param_cap = argc;
-  ab->f.param_f64 = ab->param_f64;
-  ab->f.param_restrict = ab->param_restrict;
-  ab->param_restrict[0] = 1; /* dst is always a freshly allocated disjoint buffer */
-  ab->f.cir_frame_private = 1;
-  ab->f.use_cfg_analysis = 1;
-  ab->f.enable_unroll = 1;
-  ab->f.x64_opt_flags = AIR_X64_OPT_REMAT | AIR_X64_OPT_VAR_HOME_REUSE |
-                        AIR_X64_OPT_CMOV_COST | AIR_X64_OPT_STRICT_ALIAS |
-                        AIR_X64_OPT_VECTOR_AA;
-}
-
-static void ab_dispose(AirBuilder *ab) {
-  free(ab->f.v);
-  free(ab->f.block);
-  free(ab->f.vars);
-  memset(ab, 0, sizeof *ab);
-}
-
-static unsigned ab_var(AirBuilder *ab, AirType ty) {
-  if (ab->f.nvars == ab->f.varcap) {
-    ab->f.varcap *= 2;
-    ab->f.vars = (AirVar *)realloc(ab->f.vars, ab->f.varcap * sizeof(AirVar));
-  }
-  unsigned id = ab->f.nvars++;
-  ab->f.vars[id] = (AirVar){.type = ty, .uses = 1};
-  return id;
-}
-
-static unsigned ab_emit(AirBuilder *ab, AirOp op, AirType ty,
-                        unsigned a, unsigned b, unsigned c,
-                        int aux, uint64_t imm) {
-  if (ab->f.nv == ab->f.vcap) {
-    ab->f.vcap *= 2;
-    ab->f.v = (AirValue *)realloc(ab->f.v, ab->f.vcap * sizeof(AirValue));
-  }
-  unsigned id = ab->f.nv++;
-  ab->f.v[id] = (AirValue){
-      .op = op, .type = ty, .a = a, .b = b, .c = c, .aux = aux, .imm = imm};
-  return id;
-}
-
-static unsigned ab_imm_i64(AirBuilder *ab, int64_t v) {
-  return ab_emit(ab, AIR_IMM, AIR_I64, 0, 0, 0, 0, (uint64_t)v);
-}
-
-static unsigned ab_imm_f64(AirBuilder *ab, double v) {
-  uint64_t bits;
-  memcpy(&bits, &v, 8);
-  return ab_emit(ab, AIR_IMM, AIR_F64, 0, 0, 0, 0, bits);
-}
-
-static unsigned ab_vget(AirBuilder *ab, unsigned var_id) {
-  ab->f.vars[var_id].uses++;
-  return ab_emit(ab, AIR_VGET, ab->f.vars[var_id].type, 0, 0, 0, 0, var_id);
-}
-
-static unsigned ab_vset(AirBuilder *ab, unsigned var_id, unsigned val) {
-  return ab_emit(ab, AIR_VSET, ab->f.vars[var_id].type, val, 0, 0, 0, var_id);
-}
-
-static unsigned ab_begin_block(AirBuilder *ab) {
-  if (ab->f.nb == ab->f.bcap) {
-    ab->f.bcap *= 2;
-    ab->f.block = (AirBlock *)realloc(ab->f.block, ab->f.bcap * sizeof(AirBlock));
-  }
-  unsigned bid = ab->f.nb++;
-  ab->f.block[bid] = (AirBlock){.start = ab->f.nv, .end = ab->f.nv, .exit = AIR_NEXT};
-  return bid;
-}
-
-static void ab_seal(AirBuilder *ab, unsigned bid, AirExit exit, unsigned res,
-                    unsigned target) {
-  ab->f.block[bid].end = ab->f.nv;
-  ab->f.block[bid].exit = exit;
-  ab->f.block[bid].result = res;
-  ab->f.block[bid].target = target;
-}
+/* ---- Direct AirFunction DAG & Scalar/SIMD Emitters (via air_dsl.h) ---- */
 
 static AirCc prim_to_air_cc(uint8_t prim) {
-  switch (prim) {
-  case APL_P_LT: return AIR_CC_SLT;
-  case APL_P_LE: return AIR_CC_SLE;
-  case APL_P_EQ: return AIR_CC_EQ;
-  case APL_P_GE: return AIR_CC_SGE;
-  case APL_P_GT: return AIR_CC_SGT;
-  case APL_P_NE: return AIR_CC_NE;
-  default:       return AIR_CC_EQ;
-  }
+  static const AirCc map[] = {
+      [APL_P_LT] = AIR_CC_SLT, [APL_P_LE] = AIR_CC_SLE, [APL_P_EQ] = AIR_CC_EQ,
+      [APL_P_GE] = AIR_CC_SGE, [APL_P_GT] = AIR_CC_SGT, [APL_P_NE] = AIR_CC_NE,
+  };
+  return (prim >= APL_P_LT && prim <= APL_P_NE) ? map[prim] : AIR_CC_EQ;
 }
 
-static unsigned ab_to_f64(AirBuilder *ab, unsigned v, uint8_t from_elem) {
-  if (from_elem == APL_F64) return v;
-  return ab_emit(ab, AIR_I2F, AIR_F64, v, 0, 0, 0, 0);
-}
-
-/* Emit the entire fused DAG expression inside the current loop body block
- * at logical iteration index `idx_val`. Leaf pointers/strides are read from
- * entry-hoisted AirVars (never raw AIR_ARG across blocks). */
+/* Emit the entire fused DAG inside the current loop body at index `idx_val`.
+ * Leaf pointers/strides are read from entry-hoisted AirVars (never raw ARG). */
 static unsigned ab_emit_dag(AirBuilder *ab, const AplDag *d, unsigned idx_val,
                             const unsigned *ptr_vars, const unsigned *stride_vars,
-                            unsigned *node_vals) {
-  for (uint8_t i = 0; i < d->nnodes; ++i) {
+                            unsigned *nv) {
+  DO(d->nnodes, {
     const DagNode *n = &d->nodes[i];
     if (n->kind == D_LEAF) {
       uint8_t l = n->leaf_idx;
-      unsigned base = ab_vget(ab, ptr_vars[l]);
-      unsigned addr = base;
-      if (!d->leaves[l].is_scalar) {
-        unsigned st = ab_vget(ab, stride_vars[l]);
-        unsigned off = ab_emit(ab, AIR_MUL, AIR_I64, idx_val, st, 0, 0, 0);
-        addr = ab_emit(ab, AIR_ADD, AIR_I64, base, off, 0, 0, 0);
-      }
-      if (n->elem == APL_F64)
-        node_vals[i] = ab_emit(ab, AIR_LOAD, AIR_F64, addr, 0, 0, 8 | 32, 0);
-      else if (n->elem == APL_I64)
-        node_vals[i] = ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 8, 0);
-      else
-        node_vals[i] = ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 1, 0);
+      unsigned base = VG(ptr_vars[l]);
+      unsigned addr = d->leaves[l].is_scalar ? base
+                    : ADD(base, MUL(idx_val, VG(stride_vars[l])));
+      nv[i] = LD_E(n->elem, addr);
     } else if (n->kind == D_MONAD) {
-      const DagNode *ca = &d->nodes[n->a];
-      unsigned va = node_vals[n->a];
+      unsigned va = nv[n->a];
       if (n->prim == APL_P_NOT) {
-        unsigned one = ab_imm_i64(ab, 1);
-        node_vals[i] = ab_emit(ab, AIR_XOR, AIR_I64, va, one, 0, 0, 0);
+        nv[i] = BXOR(va, I(1));
       } else if (n->elem == APL_F64) {
-        unsigned fa = ab_to_f64(ab, va, ca->elem);
-        if (n->prim == APL_P_ADD) node_vals[i] = fa;
-        else if (n->prim == APL_P_SUB) node_vals[i] = ab_emit(ab, AIR_FNEG, AIR_F64, fa, 0, 0, 0, 0);
-        else if (n->prim == APL_P_MOD) node_vals[i] = ab_emit(ab, AIR_FABS, AIR_F64, fa, 0, 0, 0, 0);
-        else if (n->prim == APL_P_DIV) {
-          unsigned one = ab_imm_f64(ab, 1.0);
-          node_vals[i] = ab_emit(ab, AIR_FDIV, AIR_F64, one, fa, 0, 0, 0);
-        }
+        unsigned fa = TO_F64(va, d->nodes[n->a].elem);
+        nv[i] = n->prim == APL_P_ADD ? fa
+              : n->prim == APL_P_SUB ? FNEG(fa)
+              : n->prim == APL_P_MOD ? FABS(fa)
+                                     : FDIV(F(1.0), fa);
+      } else if (n->prim == APL_P_MOD) {
+        nv[i] = SELI(SLT(va, I(0)), INEG(va), va);
       } else {
-        if (n->prim == APL_P_ADD) node_vals[i] = va;
-        else if (n->prim == APL_P_SUB) node_vals[i] = ab_emit(ab, AIR_NEG, AIR_I64, va, 0, 0, 0, 0);
-        else if (n->prim == APL_P_MOD) {
-          unsigned z = ab_imm_i64(ab, 0);
-          unsigned neg = ab_emit(ab, AIR_NEG, AIR_I64, va, 0, 0, 0, 0);
-          unsigned is_neg = ab_emit(ab, AIR_ICMP, AIR_I64, va, z, 0, AIR_CC_SLT, 0);
-          node_vals[i] = ab_emit(ab, AIR_SELECT, AIR_I64, is_neg, neg, va, 0, 0);
-        }
+        nv[i] = n->prim == APL_P_SUB ? INEG(va) : va;
       }
     } else {
       const DagNode *ca = &d->nodes[n->a], *cb = &d->nodes[n->b];
-      unsigned va = node_vals[n->a], vb = node_vals[n->b];
-      bool is_cmp = (n->prim >= APL_P_LT && n->prim <= APL_P_NE);
-      if (is_cmp) {
+      unsigned va = nv[n->a], vb = nv[n->b];
+      if (n->prim >= APL_P_LT && n->prim <= APL_P_NE) {
         AirCc cc = prim_to_air_cc(n->prim);
         if (ca->elem == APL_F64 || cb->elem == APL_F64) {
-          unsigned fa = ab_to_f64(ab, va, ca->elem);
-          unsigned fb = ab_to_f64(ab, vb, cb->elem);
+          unsigned fa = TO_F64(va, ca->elem), fb = TO_F64(vb, cb->elem);
           if (d->ct > 0.0) {
             /* Inline Dyalog ⎕CT tolerance: |a - b| <= ct * max(|a|, |b|). */
-            unsigned sub = ab_emit(ab, AIR_FSUB, AIR_F64, fa, fb, 0, 0, 0);
-            unsigned diff = ab_emit(ab, AIR_FABS, AIR_F64, sub, 0, 0, 0, 0);
-            unsigned aa = ab_emit(ab, AIR_FABS, AIR_F64, fa, 0, 0, 0, 0);
-            unsigned bb = ab_emit(ab, AIR_FABS, AIR_F64, fb, 0, 0, 0, 0);
-            unsigned agb = ab_emit(ab, AIR_FCMP, AIR_I64, aa, bb, 0, AIR_CC_SGT, 0);
-            unsigned scale = ab_emit(ab, AIR_SELECT, AIR_F64, agb, aa, bb, 0, 0);
-            unsigned tol = ab_emit(ab, AIR_FMUL, AIR_F64, ab_imm_f64(ab, d->ct), scale, 0, 0, 0);
-            unsigned eq = ab_emit(ab, AIR_FCMP, AIR_I64, diff, tol, 0, AIR_CC_SLE, 0);
-            unsigned one = ab_imm_i64(ab, 1);
-            if (n->prim == APL_P_EQ) {
-              node_vals[i] = eq;
-            } else if (n->prim == APL_P_NE) {
-              node_vals[i] = ab_emit(ab, AIR_XOR, AIR_I64, eq, one, 0, 0, 0);
-            } else if (n->prim == APL_P_LT || n->prim == APL_P_GT) {
-              unsigned raw = ab_emit(ab, AIR_FCMP, AIR_I64, fa, fb, 0, cc, 0);
-              unsigned neq = ab_emit(ab, AIR_XOR, AIR_I64, eq, one, 0, 0, 0);
-              node_vals[i] = ab_emit(ab, AIR_AND, AIR_I64, raw, neq, 0, 0, 0);
-            } else {
-              unsigned raw = ab_emit(ab, AIR_FCMP, AIR_I64, fa, fb, 0, cc, 0);
-              node_vals[i] = ab_emit(ab, AIR_OR, AIR_I64, raw, eq, 0, 0, 0);
-            }
+            unsigned aa = FABS(fa), bb = FABS(fb);
+            unsigned eq = FLE(FABS(FSUB(fa, fb)), FMUL(F(d->ct), SELF(FGT(aa, bb), aa, bb)));
+            nv[i] = n->prim == APL_P_EQ ? eq
+                  : n->prim == APL_P_NE ? BXOR(eq, I(1))
+                  : (n->prim == APL_P_LT || n->prim == APL_P_GT)
+                      ? BAND(FC(cc, fa, fb), BXOR(eq, I(1)))
+                      : BOR(FC(cc, fa, fb), eq);
           } else {
-            node_vals[i] = ab_emit(ab, AIR_FCMP, AIR_I64, fa, fb, 0, cc, 0);
+            nv[i] = FC(cc, fa, fb);
           }
         } else {
-          node_vals[i] = ab_emit(ab, AIR_ICMP, AIR_I64, va, vb, 0, cc, 0);
+          nv[i] = IC(cc, va, vb);
         }
       } else if (n->prim == APL_P_AND) {
-        node_vals[i] = ab_emit(ab, AIR_AND, AIR_I64, va, vb, 0, 0, 0);
+        nv[i] = BAND(va, vb);
       } else if (n->prim == APL_P_OR) {
-        node_vals[i] = ab_emit(ab, AIR_OR, AIR_I64, va, vb, 0, 0, 0);
+        nv[i] = BOR(va, vb);
       } else if (n->elem == APL_F64) {
-        unsigned fa = ab_to_f64(ab, va, ca->elem);
-        unsigned fb = ab_to_f64(ab, vb, cb->elem);
-        if (n->prim == APL_P_ADD)      node_vals[i] = ab_emit(ab, AIR_FADD, AIR_F64, fa, fb, 0, 0, 0);
-        else if (n->prim == APL_P_SUB) node_vals[i] = ab_emit(ab, AIR_FSUB, AIR_F64, fa, fb, 0, 0, 0);
-        else if (n->prim == APL_P_MUL) node_vals[i] = ab_emit(ab, AIR_FMUL, AIR_F64, fa, fb, 0, 0, 0);
-        else if (n->prim == APL_P_DIV) node_vals[i] = ab_emit(ab, AIR_FDIV, AIR_F64, fa, fb, 0, 0, 0);
-        else if (n->prim == APL_P_MIN || n->prim == APL_P_MAX) {
-          AirCc cc = (n->prim == APL_P_MIN) ? AIR_CC_SLT : AIR_CC_SGT;
-          unsigned cmp = ab_emit(ab, AIR_FCMP, AIR_I64, fa, fb, 0, cc, 0);
-          node_vals[i] = ab_emit(ab, AIR_SELECT, AIR_F64, cmp, fa, fb, 0, 0);
-        }
+        unsigned fa = TO_F64(va, ca->elem), fb = TO_F64(vb, cb->elem);
+        nv[i] = n->prim == APL_P_ADD ? FADD(fa, fb)
+              : n->prim == APL_P_SUB ? FSUB(fa, fb)
+              : n->prim == APL_P_MUL ? FMUL(fa, fb)
+              : n->prim == APL_P_DIV ? FDIV(fa, fb)
+              : SELF(FC(n->prim == APL_P_MIN ? AIR_CC_SLT : AIR_CC_SGT, fa, fb), fa, fb);
       } else {
-        if (n->prim == APL_P_ADD)      node_vals[i] = ab_emit(ab, AIR_ADD, AIR_I64, va, vb, 0, 0, 0);
-        else if (n->prim == APL_P_SUB) node_vals[i] = ab_emit(ab, AIR_SUB, AIR_I64, va, vb, 0, 0, 0);
-        else if (n->prim == APL_P_MUL) node_vals[i] = ab_emit(ab, AIR_MUL, AIR_I64, va, vb, 0, 0, 0);
-        else if (n->prim == APL_P_MIN || n->prim == APL_P_MAX) {
-          AirCc cc = (n->prim == APL_P_MIN) ? AIR_CC_SLT : AIR_CC_SGT;
-          unsigned cmp = ab_emit(ab, AIR_ICMP, AIR_I64, va, vb, 0, cc, 0);
-          node_vals[i] = ab_emit(ab, AIR_SELECT, AIR_I64, cmp, va, vb, 0, 0);
-        }
+        nv[i] = n->prim == APL_P_ADD ? ADD(va, vb)
+              : n->prim == APL_P_SUB ? SUB(va, vb)
+              : n->prim == APL_P_MUL ? MUL(va, vb)
+              : SELI(IC(n->prim == APL_P_MIN ? AIR_CC_SLT : AIR_CC_SGT, va, vb), va, vb);
       }
     }
-  }
-  return node_vals[d->nnodes - 1];
+  });
+  return nv[d->nnodes - 1];
 }
 
 /* Emit block-0 parameter hoisting: dst, n, and each leaf's (ptr, stride). */
 static void ab_hoist_dag_params(AirBuilder *ab, const AplDag *d,
-                                unsigned *dst_var, unsigned *n_var,
-                                unsigned *ptr_vars, unsigned *stride_vars) {
-  unsigned a_dst = ab_emit(ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 0);
-  unsigned a_ptrs = ab_emit(ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 1);
-  unsigned a_strides = ab_emit(ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 2);
-  unsigned a_n = ab_emit(ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 3);
-  *dst_var = ab_var(ab, AIR_I64);
-  *n_var = ab_var(ab, AIR_I64);
-  ab_vset(ab, *dst_var, a_dst);
-  ab_vset(ab, *n_var, a_n);
-  for (uint8_t l = 0; l < d->nleaves; ++l) {
-    unsigned off = ab_imm_i64(ab, (int64_t)l * 8);
-    unsigned pa = l ? ab_emit(ab, AIR_ADD, AIR_I64, a_ptrs, off, 0, 0, 0) : a_ptrs;
-    unsigned pv = ab_emit(ab, AIR_LOAD, AIR_I64, pa, 0, 0, 8, 0);
-    ptr_vars[l] = ab_var(ab, AIR_I64);
-    ab_vset(ab, ptr_vars[l], pv);
-    if (!d->leaves[l].is_scalar) {
-      unsigned sa = l ? ab_emit(ab, AIR_ADD, AIR_I64, a_strides, off, 0, 0, 0) : a_strides;
-      unsigned sv = ab_emit(ab, AIR_LOAD, AIR_I64, sa, 0, 0, 8, 0);
-      stride_vars[l] = ab_var(ab, AIR_I64);
-      ab_vset(ab, stride_vars[l], sv);
+                                unsigned *dst_v, unsigned *n_v,
+                                unsigned *ptr_v, unsigned *str_v) {
+  unsigned a_dst = ARG(0), a_ptrs = ARG(1), a_str = ARG(2), a_n = ARG(3);
+  *dst_v = VI64(); VS(*dst_v, a_dst);
+  *n_v   = VI64(); VS(*n_v,   a_n);
+  DO(d->nleaves, {
+    ptr_v[i] = VI64(); VS(ptr_v[i], LD_TAB(a_ptrs, i));
+    if (!d->leaves[i].is_scalar) {
+      str_v[i] = VI64(); VS(str_v[i], LD_TAB(a_str, i));
     }
-  }
+  });
 }
 
 typedef int64_t (*AplKernelFn)(void *dst, const void *const *ptrs,
@@ -874,6 +715,14 @@ static AplKernelFn compile_and_cache_ex(AplCtx *ctx, AirBuilder *ab,
     air_tier_config_set_t2_threshold(&cfg, 12);
     air_tier_config_set_enable_t3(&cfg, 1);
     air_tier_config_set_direct_patch(&cfg, 1);
+    /* On out-of-order x86-64, AIR_SCHED_MODE_FAST beats EGRAPH on both JIT
+     * compile latency and steady-state kernel throughput (matching Aiwnios's
+     * cross-arch tier policy); keep EGRAPH only on non-x86 targets at T3. */
+    int is_x64 = (tgt == AIR_TARGET_X64_SYSV || tgt == AIR_TARGET_X64_WIN64);
+    air_tier_config_set_t1_sched_mode(&cfg, (int)AIR_SCHED_MODE_FAST);
+    air_tier_config_set_t2_sched_mode(&cfg, (int)AIR_SCHED_MODE_FAST);
+    air_tier_config_set_t3_sched_mode(&cfg, is_x64 ? (int)AIR_SCHED_MODE_FAST
+                                                   : (int)AIR_SCHED_MODE_EGRAPH);
     /* Disable VPlan inside pre-vectorized APL kernels (which already emit
      * direct register-SSA AIR_V128 loops) to keep T1/T2/T3 compile ultra-fast. */
     air_tier_config_set_vectorize_loops(&cfg, -1);
@@ -1025,73 +874,40 @@ static bool dag_can_v128(const AplDag *d, int root_id) {
 /* Hoist and splat all scalar leaves once in block 0 so the hot SIMD loop
  * keeps broadcast constants permanently in XMM registers. */
 static void ab_hoist_v128_scalars(AirBuilder *ab, const AplDag *d,
-                                  uint8_t target_elem, const unsigned *ptr_vars,
-                                  unsigned *splat_vars) {
-  for (uint8_t l = 0; l < d->nleaves; ++l) {
-    splat_vars[l] = 0;
-    if (!d->leaves[l].is_scalar) continue;
-    unsigned addr = ab_vget(ab, ptr_vars[l]);
-    uint8_t le = d->leaves[l].elem;
-    unsigned sv;
-    if (le == APL_F64)
-      sv = ab_emit(ab, AIR_LOAD, AIR_F64, addr, 0, 0, 8 | 32, 0);
-    else if (le == APL_I64)
-      sv = ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 8, 0);
-    else
-      sv = ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 1, 0);
-    if (target_elem == APL_F64 && le != APL_F64)
-      sv = ab_to_f64(ab, sv, le);
-    unsigned vec = ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, sv, 0, 0, 0, 8);
-    splat_vars[l] = ab_var(ab, AIR_V128);
-    ab_vset(ab, splat_vars[l], vec);
-  }
+                                  uint8_t target_elem, const unsigned *ptr_v,
+                                  unsigned *splat_v) {
+  DO(d->nleaves, {
+    splat_v[i] = 0;
+    if (!d->leaves[i].is_scalar) continue;
+    uint8_t le = d->leaves[i].elem;
+    unsigned sv = LD_E(le, VG(ptr_v[i]));
+    if (target_elem == APL_F64) sv = TO_F64(sv, le);
+    splat_v[i] = VV128();
+    VS(splat_v[i], VSPLAT(8, sv));
+  });
 }
 
 static unsigned ab_emit_dag_v128(AirBuilder *ab, const AplDag *d,
-                                 uint8_t target_elem, unsigned byte_off,
-                                 const unsigned *ptr_vars,
-                                 const unsigned *splat_vars,
-                                 unsigned *node_vals) {
-  for (uint8_t i = 0; i < d->nnodes; ++i) {
+                                 uint8_t te, unsigned boff,
+                                 const unsigned *ptr_v, const unsigned *splat_v,
+                                 unsigned *nv) {
+  DO(d->nnodes, {
     const DagNode *n = &d->nodes[i];
     if (n->kind == D_LEAF) {
       uint8_t l = n->leaf_idx;
-      if (d->leaves[l].is_scalar) {
-        node_vals[i] = ab_vget(ab, splat_vars[l]);
-      } else {
-        unsigned base = ab_vget(ab, ptr_vars[l]);
-        unsigned addr = ab_emit(ab, AIR_ADD, AIR_I64, base, byte_off, 0, 0, 0);
-        node_vals[i] = ab_emit(ab, AIR_V128_LOAD, AIR_V128, addr, 0, 0, 0, 0);
-      }
+      nv[i] = d->leaves[l].is_scalar ? VG(splat_v[l]) : VLD(ADD(VG(ptr_v[l]), boff));
     } else if (n->kind == D_MONAD) {
-      unsigned va = node_vals[n->a];
-      if (n->prim == APL_P_ADD) {
-        node_vals[i] = va;
-      } else if (target_elem == APL_F64 && n->prim == APL_P_SUB) {
-        /* Exact IEEE-754 sign-bit flip via packed XOR with -0.0 mask. */
-        unsigned sm = ab_emit(ab, AIR_IMM, AIR_I64, 0, 0, 0, 0, UINT64_C(0x8000000000000000));
-        unsigned sv = ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, sm, 0, 0, 0, 8);
-        node_vals[i] = ab_emit(ab, AIR_V128_LANE_RR, AIR_V128, va, sv, 0, AIR_LANE_XOR, 8);
-      } else if (target_elem == APL_F64 && n->prim == APL_P_MOD) {
-        unsigned am = ab_emit(ab, AIR_IMM, AIR_I64, 0, 0, 0, 0, UINT64_C(0x7FFFFFFFFFFFFFFF));
-        unsigned av = ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, am, 0, 0, 0, 8);
-        node_vals[i] = ab_emit(ab, AIR_V128_LANE_RR, AIR_V128, va, av, 0, AIR_LANE_AND, 8);
-      } else if (target_elem == APL_F64 && n->prim == APL_P_DIV) {
-        unsigned one = ab_imm_f64(ab, 1.0);
-        unsigned ov = ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, one, 0, 0, 0, 8);
-        node_vals[i] = ab_emit(ab, AIR_V128_LANE_RR, AIR_V128, ov, va, 0, AIR_LANE_FDIV, 8);
-      } else {
-        unsigned z = ab_imm_i64(ab, 0);
-        unsigned zv = ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, z, 0, 0, 0, 8);
-        node_vals[i] = ab_emit(ab, AIR_V128_LANE_RR, AIR_V128, zv, va, 0, AIR_LANE_SUB, 8);
-      }
+      unsigned va = nv[n->a];
+      if (n->prim == APL_P_ADD)              nv[i] = va;
+      else if (te == APL_F64 && n->prim == APL_P_SUB) nv[i] = VLANE(AIR_LANE_XOR,  8, va, VSPLAT(8, U(UINT64_C(0x8000000000000000))));
+      else if (te == APL_F64 && n->prim == APL_P_MOD) nv[i] = VLANE(AIR_LANE_AND,  8, va, VSPLAT(8, U(UINT64_C(0x7FFFFFFFFFFFFFFF))));
+      else if (te == APL_F64 && n->prim == APL_P_DIV) nv[i] = VLANE(AIR_LANE_FDIV, 8, VSPLAT(8, F(1.0)), va);
+      else                                   nv[i] = VLANE(AIR_LANE_SUB,  8, VSPLAT(8, I(0)), va);
     } else {
-      int lop = prim_to_v128_dyad_op(n->prim, target_elem);
-      node_vals[i] = ab_emit(ab, AIR_V128_LANE_RR, AIR_V128,
-                             node_vals[n->a], node_vals[n->b], 0, lop, 8);
+      nv[i] = VLANE(prim_to_v128_dyad_op(n->prim, te), 8, nv[n->a], nv[n->b]);
     }
-  }
-  return node_vals[d->nnodes - 1];
+  });
+  return nv[d->nnodes - 1];
 }
 
 /* Verify that any division node in `d` cannot have its NaN/Inf masked by a
@@ -1134,95 +950,54 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
   if (ce) {
     fn = cache_hit_fn(ctx, ce, d->count);
   } else {
-    AirBuilder ab;
-    ab_init(&ab, 4);
-    unsigned b_ent = ab_begin_block(&ab);
-    unsigned dst_var, n_var, ptr_vars[DAG_MAX_LEAVES], stride_vars[DAG_MAX_LEAVES];
-    ab_hoist_dag_params(&ab, d, &dst_var, &n_var, ptr_vars, stride_vars);
-    unsigned i_var = ab_var(&ab, AIR_I64);
-    ab_vset(&ab, i_var, ab_imm_i64(&ab, 0));
+    AB_BEGIN(4);
+    BLK(ent);
+    unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
+    ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
+    unsigned i_v = VI64(); VS(i_v, I(0));
 
     if (use_v128) {
-      unsigned splat_vars[DAG_MAX_LEAVES];
-      ab_hoist_v128_scalars(&ab, d, out_elem, ptr_vars, splat_vars);
-      unsigned nvec_var = ab_var(&ab, AIR_I64);
-      unsigned nv0 = ab_vget(&ab, n_var);
-      unsigned nvec = ab_emit(&ab, AIR_AND, AIR_I64, nv0, ab_imm_i64(&ab, -2), 0, 0, 0);
-      ab_vset(&ab, nvec_var, nvec);
-      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+      unsigned spl_v[DAG_MAX_LEAVES];
+      ab_hoist_v128_scalars(ab, d, out_elem, ptr_v, spl_v);
+      unsigned nvec_v = VI64(); VS(nvec_v, BAND(VG(n_v), I(-2)));
+      END_NEXT(ent);
 
-      /* 2-wide V128 main loop: i = 0, 2, ..., (n & ~1) - 2 */
-      unsigned b_vhead = ab_begin_block(&ab);
-      unsigned vmore = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, i_var),
-                               ab_vget(&ab, nvec_var), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_vhead, AIR_JNZ, vmore, 0);
+      BLK(vhead); END_JNZ(vhead, ULT(VG(i_v), VG(nvec_v)));
+      BLK(thead); END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
+      BLK(exit);  END_RET(exit, I(0));
 
-      /* Scalar tail header (handles odd trailing element when n is odd). */
-      unsigned b_thead = ab_begin_block(&ab);
-      unsigned tmore = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, i_var),
-                               ab_vget(&ab, n_var), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_thead, AIR_JNZ, tmore, 0);
+      BLK(vbody);
+      unsigned iv = VG(i_v), boff = SHL(iv, I(3)), vn[DAG_MAX_NODES];
+      (void)ab_emit_dag_v128(ab, d, out_elem, boff, ptr_v, spl_v, vn);
+      VST(ADD(VG(dst_v), boff), vn[root_id]);
+      VS(i_v, ADD(iv, I(2)));
+      END_JMP(vbody, vhead);
 
-      unsigned b_exit = ab_begin_block(&ab);
-      ab_seal(&ab, b_exit, AIR_RET, ab_imm_i64(&ab, 0), 0);
+      BLK(tbody);
+      unsigned it = VG(i_v), sn[DAG_MAX_NODES];
+      (void)ab_emit_dag(ab, d, it, ptr_v, str_v, sn);
+      ST_E(out_elem, IDX8(VG(dst_v), it), sn[root_id]);
+      VS(i_v, ADD(it, I(1)));
+      END_JMP(tbody, thead);
 
-      unsigned b_vbody = ab_begin_block(&ab);
-      unsigned iv = ab_vget(&ab, i_var);
-      unsigned boff = ab_emit(&ab, AIR_SHL, AIR_I64, iv, ab_imm_i64(&ab, 3), 0, 0, 0);
-      unsigned vnodes[DAG_MAX_NODES];
-      (void)ab_emit_dag_v128(&ab, d, out_elem, boff, ptr_vars, splat_vars, vnodes);
-      unsigned daddr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, dst_var), boff, 0, 0, 0);
-      ab_emit(&ab, AIR_V128_STORE, AIR_I64, daddr, vnodes[root_id], 0, 0, 0);
-      ab_vset(&ab, i_var, ab_emit(&ab, AIR_ADD, AIR_I64, iv, ab_imm_i64(&ab, 2), 0, 0, 0));
-      ab_seal(&ab, b_vbody, AIR_JMP, 0, b_vhead);
-
-      unsigned b_tbody = ab_begin_block(&ab);
-      unsigned it = ab_vget(&ab, i_var);
-      unsigned snodes[DAG_MAX_NODES];
-      (void)ab_emit_dag(&ab, d, it, ptr_vars, stride_vars, snodes);
-      unsigned toff = ab_emit(&ab, AIR_SHL, AIR_I64, it, ab_imm_i64(&ab, 3), 0, 0, 0);
-      unsigned tda = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, dst_var), toff, 0, 0, 0);
-      int st_aux = (out_elem == APL_F64) ? (8 | 32) : 8;
-      ab_emit(&ab, AIR_STORE, out_elem == APL_F64 ? AIR_F64 : AIR_I64,
-              tda, snodes[root_id], 0, st_aux, 0);
-      ab_vset(&ab, i_var, ab_emit(&ab, AIR_ADD, AIR_I64, it, ab_imm_i64(&ab, 1), 0, 0, 0));
-      ab_seal(&ab, b_tbody, AIR_JMP, 0, b_thead);
-
-      ab.f.block[b_vhead].target = b_vbody;
-      ab.f.block[b_thead].target = b_tbody;
+      PATCH(vhead, vbody);
+      PATCH(thead, tbody);
     } else {
-      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+      END_NEXT(ent);
+      BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
+      BLK(exit); END_RET(exit, I(0));
 
-      unsigned b_head = ab_begin_block(&ab);
-      unsigned iv = ab_vget(&ab, i_var);
-      unsigned nv = ab_vget(&ab, n_var);
-      unsigned more = ab_emit(&ab, AIR_ICMP, AIR_I64, iv, nv, 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_head, AIR_JNZ, more, 2);
-
-      unsigned b_exit = ab_begin_block(&ab);
-      unsigned ok0 = ab_imm_i64(&ab, 0);
-      ab_seal(&ab, b_exit, AIR_RET, ok0, 0);
-
-      unsigned b_body = ab_begin_block(&ab);
-      unsigned ib = ab_vget(&ab, i_var);
-      unsigned node_vals[DAG_MAX_NODES];
-      (void)ab_emit_dag(&ab, d, ib, ptr_vars, stride_vars, node_vals);
-      unsigned res = node_vals[root_id];
-      unsigned dst = ab_vget(&ab, dst_var);
-      size_t esz = apl_elem_size(out_elem);
-      unsigned off = (esz == 1) ? ib
-                   : ab_emit(&ab, AIR_MUL, AIR_I64, ib, ab_imm_i64(&ab, (int64_t)esz), 0, 0, 0);
-      unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, dst, off, 0, 0, 0);
-      int st_aux = (out_elem == APL_F64) ? (8 | 32) : (out_elem == APL_I64 ? 8 : 1);
-      ab_emit(&ab, AIR_STORE, out_elem == APL_F64 ? AIR_F64 : AIR_I64, da, res, 0, st_aux, 0);
-      unsigned next_i = ab_emit(&ab, AIR_ADD, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0);
-      ab_vset(&ab, i_var, next_i);
-      ab_seal(&ab, b_body, AIR_JMP, 0, b_head);
-      ab.f.block[b_head].target = b_body;
+      BLK(body);
+      unsigned ib = VG(i_v), nv[DAG_MAX_NODES];
+      (void)ab_emit_dag(ab, d, ib, ptr_v, str_v, nv);
+      ST_E(out_elem, ADD(VG(dst_v), SCALE(ib, apl_elem_size(out_elem))), nv[root_id]);
+      VS(i_v, ADD(ib, I(1)));
+      END_JMP(body, head);
+      PATCH(head, body);
     }
 
-    fn = compile_and_cache_ex(ctx, &ab, key, klen, kh, KERN_MAP, d->count);
-    ab_dispose(&ab);
+    fn = compile_and_cache_ex(ctx, ab, key, klen, kh, KERN_MAP, d->count);
+    AB_END();
     if (!fn) return APL_OK;
   }
 
@@ -1265,19 +1040,15 @@ static bool prove_reduce_i64_safe(uint8_t rprim, const DagNode *n, uint64_t coun
 static unsigned ab_emit_reduce_step(AirBuilder *ab, uint8_t rprim, uint8_t out_elem,
                                     unsigned lhs, unsigned rhs) {
   if (out_elem == APL_F64) {
-    if (rprim == APL_P_ADD) return ab_emit(ab, AIR_FADD, AIR_F64, lhs, rhs, 0, 0, 0);
-    if (rprim == APL_P_SUB) return ab_emit(ab, AIR_FSUB, AIR_F64, lhs, rhs, 0, 0, 0);
-    if (rprim == APL_P_MUL) return ab_emit(ab, AIR_FMUL, AIR_F64, lhs, rhs, 0, 0, 0);
-    AirCc cc = (rprim == APL_P_MIN) ? AIR_CC_SLT : AIR_CC_SGT;
-    unsigned cmp = ab_emit(ab, AIR_FCMP, AIR_I64, lhs, rhs, 0, cc, 0);
-    return ab_emit(ab, AIR_SELECT, AIR_F64, cmp, lhs, rhs, 0, 0);
+    return rprim == APL_P_ADD ? FADD(lhs, rhs)
+         : rprim == APL_P_SUB ? FSUB(lhs, rhs)
+         : rprim == APL_P_MUL ? FMUL(lhs, rhs)
+         : SELF(FC(rprim == APL_P_MIN ? AIR_CC_SLT : AIR_CC_SGT, lhs, rhs), lhs, rhs);
   }
-  if (rprim == APL_P_ADD) return ab_emit(ab, AIR_ADD, AIR_I64, lhs, rhs, 0, 0, 0);
-  if (rprim == APL_P_SUB) return ab_emit(ab, AIR_SUB, AIR_I64, lhs, rhs, 0, 0, 0);
-  if (rprim == APL_P_MUL) return ab_emit(ab, AIR_MUL, AIR_I64, lhs, rhs, 0, 0, 0);
-  AirCc cc = (rprim == APL_P_MIN) ? AIR_CC_SLT : AIR_CC_SGT;
-  unsigned cmp = ab_emit(ab, AIR_ICMP, AIR_I64, lhs, rhs, 0, cc, 0);
-  return ab_emit(ab, AIR_SELECT, AIR_I64, cmp, lhs, rhs, 0, 0);
+  return rprim == APL_P_ADD ? ADD(lhs, rhs)
+       : rprim == APL_P_SUB ? SUB(lhs, rhs)
+       : rprim == APL_P_MUL ? MUL(lhs, rhs)
+       : SELI(IC(rprim == APL_P_MIN ? AIR_CC_SLT : AIR_CC_SGT, lhs, rhs), lhs, rhs);
 }
 
 static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
@@ -1317,138 +1088,82 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   if (ce) {
     fn = cache_hit_fn(ctx, ce, d->count);
   } else {
-    AirBuilder ab;
-    ab_init(&ab, 4);
+    AB_BEGIN(4);
     AirType aty = (out_elem == APL_F64) ? AIR_F64 : AIR_I64;
     if (use_v128) {
-      /* Reserve 16-byte private frame scratch for horizontal 2-lane merge. */
-      ab.f.frame_size = 16;
-      unsigned b_ent = ab_begin_block(&ab);
-      unsigned dst_var, n_var, ptr_vars[DAG_MAX_LEAVES], stride_vars[DAG_MAX_LEAVES];
-      ab_hoist_dag_params(&ab, d, &dst_var, &n_var, ptr_vars, stride_vars);
-      unsigned splat_vars[DAG_MAX_LEAVES];
-      ab_hoist_v128_scalars(&ab, d, out_elem, ptr_vars, splat_vars);
-      unsigned i_var = ab_var(&ab, AIR_I64);
-      unsigned nvec_var = ab_var(&ab, AIR_I64);
-      unsigned vacc_var = ab_var(&ab, AIR_V128);
-      unsigned acc_var = ab_var(&ab, aty);
+      ab->f.frame_size = 16; /* 16-byte private frame cell for 2-lane horizontal merge */
+      BLK(ent);
+      unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES], spl_v[DAG_MAX_LEAVES];
+      ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
+      ab_hoist_v128_scalars(ab, d, out_elem, ptr_v, spl_v);
+      unsigned i_v = VI64(), nvec_v = VI64(), vacc_v = VV128(), acc_v = VAR(aty);
+      unsigned vn0[DAG_MAX_NODES];
+      VS(nvec_v, BAND(VG(n_v), I(-2)));
+      (void)ab_emit_dag_v128(ab, d, out_elem, I(0), ptr_v, spl_v, vn0);
+      VS(vacc_v, vn0[root_id]);
+      VS(i_v, I(2));
+      END_NEXT(ent);
 
-      unsigned nv0 = ab_vget(&ab, n_var);
-      ab_vset(&ab, nvec_var, ab_emit(&ab, AIR_AND, AIR_I64, nv0, ab_imm_i64(&ab, -2), 0, 0, 0));
-      unsigned vnodes0[DAG_MAX_NODES];
-      (void)ab_emit_dag_v128(&ab, d, out_elem, ab_imm_i64(&ab, 0), ptr_vars, splat_vars, vnodes0);
-      ab_vset(&ab, vacc_var, vnodes0[root_id]);
-      ab_vset(&ab, i_var, ab_imm_i64(&ab, 2));
-      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+      BLK(vhead);  END_JNZ(vhead, ULT(VG(i_v), VG(nvec_v)));
 
-      unsigned b_vhead = ab_begin_block(&ab);
-      unsigned vmore = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, i_var),
-                               ab_vget(&ab, nvec_var), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_vhead, AIR_JNZ, vmore, 0);
+      BLK(hmerge);
+      unsigned fa = FRAME(-16);
+      VST(fa, VG(vacc_v));
+      VS(acc_v, ab_emit_reduce_step(ab, rprim, out_elem,
+                                    LD_E(out_elem, fa), LD_E(out_elem, ADD(fa, I(8)))));
+      END_NEXT(hmerge);
 
-      /* Horizontal 2-lane merge via 16-byte private frame cell, then odd tail. */
-      unsigned b_hmerge = ab_begin_block(&ab);
-      unsigned faddr = ab_emit(&ab, AIR_FRAME_ADDR, AIR_I64, 0, 0, 0, 0, (uint64_t)(int64_t)-16);
-      ab_emit(&ab, AIR_V128_STORE, AIR_I64, faddr, ab_vget(&ab, vacc_var), 0, 0, 0);
-      int ld_aux = (out_elem == APL_F64) ? (8 | 32) : 8;
-      unsigned lane0 = ab_emit(&ab, AIR_LOAD, aty, faddr, 0, 0, ld_aux, 0);
-      unsigned faddr8 = ab_emit(&ab, AIR_ADD, AIR_I64, faddr, ab_imm_i64(&ab, 8), 0, 0, 0);
-      unsigned lane1 = ab_emit(&ab, AIR_LOAD, aty, faddr8, 0, 0, ld_aux, 0);
-      ab_vset(&ab, acc_var, ab_emit_reduce_step(&ab, rprim, out_elem, lane0, lane1));
-      ab_seal(&ab, b_hmerge, AIR_NEXT, 0, 0);
+      BLK(thead);  END_JNZ(thead, ULT(VG(i_v), VG(n_v)));
+      BLK(exit);   ST_E(out_elem, VG(dst_v), VG(acc_v)); END_RET(exit, I(0));
 
-      unsigned b_thead = ab_begin_block(&ab);
-      unsigned tmore = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, i_var),
-                               ab_vget(&ab, n_var), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_thead, AIR_JNZ, tmore, 0);
+      BLK(vbody);
+      unsigned iv = VG(i_v), vn[DAG_MAX_NODES];
+      (void)ab_emit_dag_v128(ab, d, out_elem, SHL(iv, I(3)), ptr_v, spl_v, vn);
+      VS(vacc_v, VLANE(rlop, 8, VG(vacc_v), vn[root_id]));
+      VS(i_v, ADD(iv, I(2)));
+      END_JMP(vbody, vhead);
 
-      unsigned b_exit = ab_begin_block(&ab);
-      ab_emit(&ab, AIR_STORE, aty, ab_vget(&ab, dst_var), ab_vget(&ab, acc_var),
-              0, ld_aux, 0);
-      ab_seal(&ab, b_exit, AIR_RET, ab_imm_i64(&ab, 0), 0);
+      BLK(tbody);
+      unsigned it = VG(i_v), sn[DAG_MAX_NODES];
+      (void)ab_emit_dag(ab, d, it, ptr_v, str_v, sn);
+      VS(acc_v, ab_emit_reduce_step(ab, rprim, out_elem, VG(acc_v), sn[root_id]));
+      VS(i_v, ADD(it, I(1)));
+      END_JMP(tbody, thead);
 
-      unsigned b_vbody = ab_begin_block(&ab);
-      unsigned iv = ab_vget(&ab, i_var);
-      unsigned boff = ab_emit(&ab, AIR_SHL, AIR_I64, iv, ab_imm_i64(&ab, 3), 0, 0, 0);
-      unsigned vnodes[DAG_MAX_NODES];
-      (void)ab_emit_dag_v128(&ab, d, out_elem, boff, ptr_vars, splat_vars, vnodes);
-      unsigned next_v = ab_emit(&ab, AIR_V128_LANE_RR, AIR_V128,
-                                ab_vget(&ab, vacc_var), vnodes[root_id], 0, rlop, 8);
-      ab_vset(&ab, vacc_var, next_v);
-      ab_vset(&ab, i_var, ab_emit(&ab, AIR_ADD, AIR_I64, iv, ab_imm_i64(&ab, 2), 0, 0, 0));
-      ab_seal(&ab, b_vbody, AIR_JMP, 0, b_vhead);
-
-      unsigned b_tbody = ab_begin_block(&ab);
-      unsigned it = ab_vget(&ab, i_var);
-      unsigned snodes[DAG_MAX_NODES];
-      (void)ab_emit_dag(&ab, d, it, ptr_vars, stride_vars, snodes);
-      ab_vset(&ab, acc_var, ab_emit_reduce_step(&ab, rprim, out_elem,
-                                                ab_vget(&ab, acc_var), snodes[root_id]));
-      ab_vset(&ab, i_var, ab_emit(&ab, AIR_ADD, AIR_I64, it, ab_imm_i64(&ab, 1), 0, 0, 0));
-      ab_seal(&ab, b_tbody, AIR_JMP, 0, b_thead);
-
-      ab.f.block[b_vhead].target = b_vbody;
-      ab.f.block[b_thead].target = b_tbody;
+      PATCH(vhead, vbody);
+      PATCH(thead, tbody);
     } else {
-      unsigned b_ent = ab_begin_block(&ab);
-      unsigned dst_var, n_var, ptr_vars[DAG_MAX_LEAVES], stride_vars[DAG_MAX_LEAVES];
-      ab_hoist_dag_params(&ab, d, &dst_var, &n_var, ptr_vars, stride_vars);
-      unsigned i_var = ab_var(&ab, AIR_I64);
-      unsigned acc_var = ab_var(&ab, aty);
+      BLK(ent);
+      unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
+      ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
+      unsigned i_v = VI64(), acc_v = VAR(aty);
+      /* Seed accumulator from boundary element (0 forward, n-1 right-fold). */
+      unsigned nv0 = VG(n_v), init_i = forward ? I(0) : SUB(nv0, I(1)), n0[DAG_MAX_NODES];
+      (void)ab_emit_dag(ab, d, init_i, ptr_v, str_v, n0);
+      unsigned v0 = (out_elem == APL_F64) ? TO_F64(n0[root_id], rn->elem) : n0[root_id];
+      VS(acc_v, v0);
+      VS(i_v, forward ? I(1) : init_i);
+      END_NEXT(ent);
 
-      /* Initialize accumulator from the boundary element (index n-1 for strict
-       * right-fold, index 0 for fast forward fold) to avoid spurious +0/-0. */
-      unsigned nv0 = ab_vget(&ab, n_var);
-      unsigned init_idx = forward ? ab_imm_i64(&ab, 0)
-                                  : ab_emit(&ab, AIR_SUB, AIR_I64, nv0, ab_imm_i64(&ab, 1), 0, 0, 0);
-      unsigned node_vals0[DAG_MAX_NODES];
-      (void)ab_emit_dag(&ab, d, init_idx, ptr_vars, stride_vars, node_vals0);
-      unsigned init_val = node_vals0[root_id];
-      if (out_elem == APL_F64 && rn->elem != APL_F64)
-        init_val = ab_to_f64(&ab, init_val, rn->elem);
-      ab_vset(&ab, acc_var, init_val);
-      unsigned start_i = forward ? ab_imm_i64(&ab, 1)
-                                 : ab_emit(&ab, AIR_SUB, AIR_I64, nv0, ab_imm_i64(&ab, 1), 0, 0, 0);
-      ab_vset(&ab, i_var, start_i);
-      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+      BLK(head);
+      unsigned iv = VG(i_v);
+      END_JNZ(head, forward ? ULT(iv, VG(n_v)) : SGT(iv, I(0)));
 
-      unsigned b_head = ab_begin_block(&ab);
-      unsigned iv = ab_vget(&ab, i_var);
-      unsigned cond = forward
-          ? ab_emit(&ab, AIR_ICMP, AIR_I64, iv, ab_vget(&ab, n_var), 0, AIR_CC_ULT, 0)
-          : ab_emit(&ab, AIR_ICMP, AIR_I64, iv, ab_imm_i64(&ab, 0), 0, AIR_CC_SGT, 0);
-      ab_seal(&ab, b_head, AIR_JNZ, cond, 3);
+      BLK(exit); ST_E(out_elem, VG(dst_v), VG(acc_v)); END_RET(exit, I(0));
 
-      unsigned b_exit = ab_begin_block(&ab);
-      unsigned dst = ab_vget(&ab, dst_var);
-      unsigned final_acc = ab_vget(&ab, acc_var);
-      ab_emit(&ab, AIR_STORE, aty, dst, final_acc, 0, out_elem == APL_F64 ? (8 | 32) : 8, 0);
-      ab_seal(&ab, b_exit, AIR_RET, ab_imm_i64(&ab, 0), 0);
-
-      unsigned b_body = ab_begin_block(&ab);
-      unsigned ib = ab_vget(&ab, i_var);
-      unsigned idx_use = forward ? ib : ab_emit(&ab, AIR_SUB, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0);
-      unsigned node_vals[DAG_MAX_NODES];
-      (void)ab_emit_dag(&ab, d, idx_use, ptr_vars, stride_vars, node_vals);
-      unsigned elem_v = node_vals[root_id];
-      if (out_elem == APL_F64 && rn->elem != APL_F64)
-        elem_v = ab_to_f64(&ab, elem_v, rn->elem);
-      unsigned cur_acc = ab_vget(&ab, acc_var);
-      /* Right-fold combines `elem op acc`; forward fold combines `acc op elem`. */
-      unsigned new_acc = forward
-          ? ab_emit_reduce_step(&ab, rprim, out_elem, cur_acc, elem_v)
-          : ab_emit_reduce_step(&ab, rprim, out_elem, elem_v, cur_acc);
-      ab_vset(&ab, acc_var, new_acc);
-      unsigned next_i = forward
-          ? ab_emit(&ab, AIR_ADD, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0)
-          : idx_use;
-      ab_vset(&ab, i_var, next_i);
-      ab_seal(&ab, b_body, AIR_JMP, 0, b_head);
-      ab.f.block[b_head].target = b_body;
+      BLK(body);
+      unsigned ib = VG(i_v), idx = forward ? ib : SUB(ib, I(1)), nv[DAG_MAX_NODES];
+      (void)ab_emit_dag(ab, d, idx, ptr_v, str_v, nv);
+      unsigned ev = (out_elem == APL_F64) ? TO_F64(nv[root_id], rn->elem) : nv[root_id];
+      unsigned cur = VG(acc_v);
+      VS(acc_v, ab_emit_reduce_step(ab, rprim, out_elem, forward ? cur : ev, forward ? ev : cur));
+      VS(i_v, forward ? ADD(ib, I(1)) : idx);
+      END_JMP(body, head);
+      PATCH(head, body);
     }
 
-    fn = compile_and_cache_ex(ctx, &ab, key, klen, kh, KERN_REDUCE, d->count);
-    ab_dispose(&ab);
+    fn = compile_and_cache_ex(ctx, ab, key, klen, kh, KERN_REDUCE, d->count);
+    AB_END();
     if (!fn) return APL_OK;
   }
 
@@ -1495,50 +1210,35 @@ static AplStatus run_jit_scan(AplCtx *ctx, uint8_t sprim, const AplDag *d,
   if (ce) {
     fn = cache_hit_fn(ctx, ce, d->count);
   } else {
-    AirBuilder ab;
-    ab_init(&ab, 4);
-    AirType aty = (out_elem == APL_F64) ? AIR_F64 : AIR_I64;
-    int st_aux = (out_elem == APL_F64) ? (8 | 32) : 8;
-    unsigned b_ent = ab_begin_block(&ab);
-    unsigned dst_var, n_var, ptr_vars[DAG_MAX_LEAVES], stride_vars[DAG_MAX_LEAVES];
-    ab_hoist_dag_params(&ab, d, &dst_var, &n_var, ptr_vars, stride_vars);
-    unsigned i_var = ab_var(&ab, AIR_I64);
-    unsigned acc_var = ab_var(&ab, aty);
+    AB_BEGIN(4);
+    BLK(ent);
+    unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
+    ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
+    unsigned i_v = VI64(), acc_v = VAR(out_elem == APL_F64 ? AIR_F64 : AIR_I64);
+    unsigned n0[DAG_MAX_NODES];
+    (void)ab_emit_dag(ab, d, I(0), ptr_v, str_v, n0);
+    unsigned v0 = (out_elem == APL_F64) ? TO_F64(n0[root_id], rn->elem) : n0[root_id];
+    ST_E(out_elem, VG(dst_v), v0);
+    VS(acc_v, v0);
+    VS(i_v, I(1));
+    END_NEXT(ent);
 
-    unsigned node_vals0[DAG_MAX_NODES];
-    (void)ab_emit_dag(&ab, d, ab_imm_i64(&ab, 0), ptr_vars, stride_vars, node_vals0);
-    unsigned v0 = node_vals0[root_id];
-    if (out_elem == APL_F64 && rn->elem != APL_F64) v0 = ab_to_f64(&ab, v0, rn->elem);
-    ab_emit(&ab, AIR_STORE, aty, ab_vget(&ab, dst_var), v0, 0, st_aux, 0);
-    ab_vset(&ab, acc_var, v0);
-    ab_vset(&ab, i_var, ab_imm_i64(&ab, 1));
-    ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+    BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
+    BLK(exit); END_RET(exit, I(0));
 
-    unsigned b_head = ab_begin_block(&ab);
-    unsigned iv = ab_vget(&ab, i_var);
-    unsigned more = ab_emit(&ab, AIR_ICMP, AIR_I64, iv, ab_vget(&ab, n_var), 0, AIR_CC_ULT, 0);
-    ab_seal(&ab, b_head, AIR_JNZ, more, 3);
+    BLK(body);
+    unsigned ib = VG(i_v), nv[DAG_MAX_NODES];
+    (void)ab_emit_dag(ab, d, ib, ptr_v, str_v, nv);
+    unsigned ev = (out_elem == APL_F64) ? TO_F64(nv[root_id], rn->elem) : nv[root_id];
+    unsigned na = ab_emit_reduce_step(ab, sprim, out_elem, VG(acc_v), ev);
+    VS(acc_v, na);
+    ST_E(out_elem, IDX8(VG(dst_v), ib), na);
+    VS(i_v, ADD(ib, I(1)));
+    END_JMP(body, head);
+    PATCH(head, body);
 
-    unsigned b_exit = ab_begin_block(&ab);
-    ab_seal(&ab, b_exit, AIR_RET, ab_imm_i64(&ab, 0), 0);
-
-    unsigned b_body = ab_begin_block(&ab);
-    unsigned ib = ab_vget(&ab, i_var);
-    unsigned node_vals[DAG_MAX_NODES];
-    (void)ab_emit_dag(&ab, d, ib, ptr_vars, stride_vars, node_vals);
-    unsigned ev = node_vals[root_id];
-    if (out_elem == APL_F64 && rn->elem != APL_F64) ev = ab_to_f64(&ab, ev, rn->elem);
-    unsigned na = ab_emit_reduce_step(&ab, sprim, out_elem, ab_vget(&ab, acc_var), ev);
-    ab_vset(&ab, acc_var, na);
-    unsigned off = ab_emit(&ab, AIR_MUL, AIR_I64, ib, ab_imm_i64(&ab, 8), 0, 0, 0);
-    unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, dst_var), off, 0, 0, 0);
-    ab_emit(&ab, AIR_STORE, aty, da, na, 0, st_aux, 0);
-    ab_vset(&ab, i_var, ab_emit(&ab, AIR_ADD, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0));
-    ab_seal(&ab, b_body, AIR_JMP, 0, b_head);
-    ab.f.block[b_head].target = b_body;
-
-    fn = compile_and_cache_ex(ctx, &ab, key, klen, kh, KERN_SCAN, d->count);
-    ab_dispose(&ab);
+    fn = compile_and_cache_ex(ctx, ab, key, klen, kh, KERN_SCAN, d->count);
+    AB_END();
     if (!fn) return APL_OK;
   }
 
@@ -1578,47 +1278,29 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
   if (ce) {
     fn = cache_hit_fn(ctx, ce, d->count);
   } else {
-    AirBuilder ab;
-    ab_init(&ab, 4);
-    unsigned b_ent = ab_begin_block(&ab);
-    unsigned dst_var, n_var, ptr_vars[DAG_MAX_LEAVES], stride_vars[DAG_MAX_LEAVES];
-    ab_hoist_dag_params(&ab, d, &dst_var, &n_var, ptr_vars, stride_vars);
-    unsigned i_var = ab_var(&ab, AIR_I64);
-    unsigned w_var = ab_var(&ab, AIR_I64);
-    ab_vset(&ab, i_var, ab_imm_i64(&ab, 0));
-    ab_vset(&ab, w_var, ab_imm_i64(&ab, 0));
-    ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+    AB_BEGIN(4);
+    BLK(ent);
+    unsigned dst_v, n_v, ptr_v[DAG_MAX_LEAVES], str_v[DAG_MAX_LEAVES];
+    ab_hoist_dag_params(ab, d, &dst_v, &n_v, ptr_v, str_v);
+    unsigned i_v = VI64(), w_v = VI64();
+    VS(i_v, I(0)); VS(w_v, I(0));
+    END_NEXT(ent);
 
-    unsigned b_head = ab_begin_block(&ab);
-    unsigned iv = ab_vget(&ab, i_var);
-    unsigned more = ab_emit(&ab, AIR_ICMP, AIR_I64, iv, ab_vget(&ab, n_var), 0, AIR_CC_ULT, 0);
-    ab_seal(&ab, b_head, AIR_JNZ, more, 3);
+    BLK(head); END_JNZ(head, ULT(VG(i_v), VG(n_v)));
+    BLK(exit); END_RET(exit, VG(w_v));
 
-    unsigned b_exit = ab_begin_block(&ab);
-    ab_seal(&ab, b_exit, AIR_RET, ab_vget(&ab, w_var), 0);
+    /* Branchless push-filter: store into upper-bound dst[w] and bump w += pred. */
+    BLK(body);
+    unsigned ib = VG(i_v), wv = VG(w_v), nv[DAG_MAX_NODES];
+    (void)ab_emit_dag(ab, d, ib, ptr_v, str_v, nv);
+    ST_E(out_elem, ADD(VG(dst_v), SCALE(wv, apl_elem_size(out_elem))), nv[val_id]);
+    VS(w_v, ADD(wv, nv[mask_id]));
+    VS(i_v, ADD(ib, I(1)));
+    END_JMP(body, head);
+    PATCH(head, body);
 
-    /* Body: evaluate predicate and value, write to dst[w] unconditionally into
-     * an upper-bound buffer (capacity = n) and bump w += pred (branchless!). */
-    unsigned b_body = ab_begin_block(&ab);
-    unsigned ib = ab_vget(&ab, i_var);
-    unsigned node_vals[DAG_MAX_NODES];
-    (void)ab_emit_dag(&ab, d, ib, ptr_vars, stride_vars, node_vals);
-    unsigned pred = node_vals[mask_id];
-    unsigned val = node_vals[val_id];
-    unsigned wv = ab_vget(&ab, w_var);
-    size_t esz = apl_elem_size(out_elem);
-    unsigned off = (esz == 1) ? wv
-                 : ab_emit(&ab, AIR_MUL, AIR_I64, wv, ab_imm_i64(&ab, (int64_t)esz), 0, 0, 0);
-    unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, dst_var), off, 0, 0, 0);
-    int st_aux = (out_elem == APL_F64) ? (8 | 32) : (out_elem == APL_I64 ? 8 : 1);
-    ab_emit(&ab, AIR_STORE, out_elem == APL_F64 ? AIR_F64 : AIR_I64, da, val, 0, st_aux, 0);
-    ab_vset(&ab, w_var, ab_emit(&ab, AIR_ADD, AIR_I64, wv, pred, 0, 0, 0));
-    ab_vset(&ab, i_var, ab_emit(&ab, AIR_ADD, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0));
-    ab_seal(&ab, b_body, AIR_JMP, 0, b_head);
-    ab.f.block[b_head].target = b_body;
-
-    fn = compile_and_cache_ex(ctx, &ab, key, klen, kh, KERN_COMPRESS, d->count);
-    ab_dispose(&ab);
+    fn = compile_and_cache_ex(ctx, ab, key, klen, kh, KERN_COMPRESS, d->count);
+    AB_END();
     if (!fn) return APL_OK;
   }
 
@@ -1681,133 +1363,60 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, 5, kh);
   if (ce) {
-    fn = cache_hit_fn(ctx, ce, 4096u);
+    fn = cache_hit_fn(ctx, ce, M * N * K);
   } else {
-    AirBuilder ab;
-    ab_init(&ab, 6);
-    AirType aty = is_f64 ? AIR_F64 : AIR_I64;
-    int a_aux = a->elem == APL_F64 ? (8 | 32) : (a->elem == APL_I64 ? 8 : 1);
-    int b_aux = b->elem == APL_F64 ? (8 | 32) : (b->elem == APL_I64 ? 8 : 1);
+    AB_BEGIN(6);
+    BLK(ent);
+    unsigned a_dst = ARG(0), a_ptrs = ARG(1), a_str = ARG(2), a_n = ARG(3), a_m = ARG(4), a_k = ARG(5);
+    unsigned v_dst = VI64(), v_a = VI64(), v_b = VI64();
+    unsigned v_as0 = VI64(), v_as1 = VI64(), v_bs0 = VI64(), v_bs1 = VI64();
+    unsigned v_m = VI64(), v_n = VI64(), v_k = VI64();
+    unsigned v_i = VI64(), v_j = VI64(), v_kk = VI64();
+    unsigned v_acc = VAR(is_f64 ? AIR_F64 : AIR_I64);
+    VS(v_dst, a_dst); VS(v_a, LD_TAB(a_ptrs, 0)); VS(v_b, LD_TAB(a_ptrs, 1));
+    VS(v_as0, LD_TAB(a_str, 0)); VS(v_as1, LD_TAB(a_str, 1));
+    VS(v_bs0, LD_TAB(a_str, 2)); VS(v_bs1, LD_TAB(a_str, 3));
+    VS(v_m, a_m); VS(v_n, a_n); VS(v_k, a_k); VS(v_i, I(0));
+    END_NEXT(ent);
 
-    unsigned b_ent = ab_begin_block(&ab);
-    unsigned arg_dst = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 0);
-    unsigned arg_ptrs = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 1);
-    unsigned arg_str = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 2);
-    unsigned arg_n = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 3);
-    unsigned arg_m = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 4);
-    unsigned arg_k = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 5);
+    BLK(ihead); END_JNZ(ihead, ULT(VG(v_i), VG(v_m)));
+    BLK(done);  END_RET(done, I(0));
+    BLK(ibody); VS(v_j, I(0)); END_NEXT(ibody);
+    BLK(jhead); END_JNZ(jhead, ULT(VG(v_j), VG(v_n)));
+    BLK(inext); VS(v_i, ADD(VG(v_i), I(1))); END_JMP(inext, ihead);
 
-    unsigned v_dst = ab_var(&ab, AIR_I64), v_a = ab_var(&ab, AIR_I64), v_b = ab_var(&ab, AIR_I64);
-    unsigned v_as0 = ab_var(&ab, AIR_I64), v_as1 = ab_var(&ab, AIR_I64);
-    unsigned v_bs0 = ab_var(&ab, AIR_I64), v_bs1 = ab_var(&ab, AIR_I64);
-    unsigned v_m = ab_var(&ab, AIR_I64), v_n = ab_var(&ab, AIR_I64), v_k = ab_var(&ab, AIR_I64);
-    unsigned v_i = ab_var(&ab, AIR_I64), v_j = ab_var(&ab, AIR_I64), v_kk = ab_var(&ab, AIR_I64);
-    unsigned v_acc = ab_var(&ab, aty);
+    /* Seed inner product from boundary k (0 forward, K-1 strict right-fold). */
+    BLK(jbody);
+    unsigned k0 = forward ? I(0) : SUB(VG(v_k), I(1));
+    unsigned av0 = LD_E(a->elem, ADD(VG(v_a), ADD(MUL(VG(v_i), VG(v_as0)), MUL(k0, VG(v_as1)))));
+    unsigned bv0 = LD_E(b->elem, ADD(VG(v_b), ADD(MUL(k0, VG(v_bs0)), MUL(VG(v_j), VG(v_bs1)))));
+    VS(v_acc, is_f64 ? FMUL(TO_F64(av0, a->elem), TO_F64(bv0, b->elem)) : MUL(av0, bv0));
+    VS(v_kk, forward ? I(1) : k0);
+    END_NEXT(jbody);
 
-    ab_vset(&ab, v_dst, arg_dst);
-    ab_vset(&ab, v_a, ab_emit(&ab, AIR_LOAD, AIR_I64, arg_ptrs, 0, 0, 8, 0));
-    ab_vset(&ab, v_b, ab_emit(&ab, AIR_LOAD, AIR_I64, ab_emit(&ab, AIR_ADD, AIR_I64, arg_ptrs, ab_imm_i64(&ab, 8), 0, 0, 0), 0, 0, 8, 0));
-    ab_vset(&ab, v_as0, ab_emit(&ab, AIR_LOAD, AIR_I64, arg_str, 0, 0, 8, 0));
-    ab_vset(&ab, v_as1, ab_emit(&ab, AIR_LOAD, AIR_I64, ab_emit(&ab, AIR_ADD, AIR_I64, arg_str, ab_imm_i64(&ab, 8), 0, 0, 0), 0, 0, 8, 0));
-    ab_vset(&ab, v_bs0, ab_emit(&ab, AIR_LOAD, AIR_I64, ab_emit(&ab, AIR_ADD, AIR_I64, arg_str, ab_imm_i64(&ab, 16), 0, 0, 0), 0, 0, 8, 0));
-    ab_vset(&ab, v_bs1, ab_emit(&ab, AIR_LOAD, AIR_I64, ab_emit(&ab, AIR_ADD, AIR_I64, arg_str, ab_imm_i64(&ab, 24), 0, 0, 0), 0, 0, 8, 0));
-    ab_vset(&ab, v_m, arg_m);
-    ab_vset(&ab, v_n, arg_n);
-    ab_vset(&ab, v_k, arg_k);
-    ab_vset(&ab, v_i, ab_imm_i64(&ab, 0));
-    ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+    BLK(khead);
+    unsigned kkv = VG(v_kk);
+    END_JNZ(khead, forward ? ULT(kkv, VG(v_k)) : SGT(kkv, I(0)));
 
-    /* Outer i = 0..M-1 */
-    unsigned b_ihead = ab_begin_block(&ab);
-    unsigned ci = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_m), 0, AIR_CC_ULT, 0);
-    ab_seal(&ab, b_ihead, AIR_JNZ, ci, 3);
+    BLK(jstore);
+    unsigned olin = ADD(MUL(VG(v_i), VG(v_n)), VG(v_j));
+    ST_E(out_elem, IDX8(VG(v_dst), olin), VG(v_acc));
+    VS(v_j, ADD(VG(v_j), I(1)));
+    END_JMP(jstore, jhead);
 
-    unsigned b_done = ab_begin_block(&ab);
-    ab_seal(&ab, b_done, AIR_RET, ab_imm_i64(&ab, 0), 0);
+    BLK(kbody);
+    unsigned kc = VG(v_kk), ku = forward ? kc : SUB(kc, I(1));
+    unsigned av = LD_E(a->elem, ADD(VG(v_a), ADD(MUL(VG(v_i), VG(v_as0)), MUL(ku, VG(v_as1)))));
+    unsigned bv = LD_E(b->elem, ADD(VG(v_b), ADD(MUL(ku, VG(v_bs0)), MUL(VG(v_j), VG(v_bs1)))));
+    unsigned pv = is_f64 ? FMUL(TO_F64(av, a->elem), TO_F64(bv, b->elem)) : MUL(av, bv);
+    unsigned ao = VG(v_acc);
+    VS(v_acc, is_f64 ? (forward ? FADD(ao, pv) : FADD(pv, ao)) : ADD(pv, ao));
+    VS(v_kk, forward ? ADD(kc, I(1)) : ku);
+    END_JMP(kbody, khead);
 
-    unsigned b_ibody = ab_begin_block(&ab);
-    ab_vset(&ab, v_j, ab_imm_i64(&ab, 0));
-    ab_seal(&ab, b_ibody, AIR_NEXT, 0, 0);
-
-    /* Middle j = 0..N-1 */
-    unsigned b_jhead = ab_begin_block(&ab);
-    unsigned cj = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_n), 0, AIR_CC_ULT, 0);
-    ab_seal(&ab, b_jhead, AIR_JNZ, cj, 6);
-
-    unsigned b_inext = ab_begin_block(&ab);
-    ab_vset(&ab, v_i, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_i), ab_imm_i64(&ab, 1), 0, 0, 0));
-    ab_seal(&ab, b_inext, AIR_JMP, 0, b_ihead);
-
-    /* Initialize acc from boundary k (K-1 for strict right-fold, 0 for fast). */
-    unsigned b_jbody = ab_begin_block(&ab);
-    unsigned ii0 = ab_vget(&ab, v_i), jj0 = ab_vget(&ab, v_j), kv0 = ab_vget(&ab, v_k);
-    unsigned k0 = forward ? ab_imm_i64(&ab, 0) : ab_emit(&ab, AIR_SUB, AIR_I64, kv0, ab_imm_i64(&ab, 1), 0, 0, 0);
-    unsigned a0_addr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_a),
-        ab_emit(&ab, AIR_ADD, AIR_I64,
-            ab_emit(&ab, AIR_MUL, AIR_I64, ii0, ab_vget(&ab, v_as0), 0, 0, 0),
-            ab_emit(&ab, AIR_MUL, AIR_I64, k0, ab_vget(&ab, v_as1), 0, 0, 0), 0, 0, 0), 0, 0, 0);
-    unsigned b0_addr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_b),
-        ab_emit(&ab, AIR_ADD, AIR_I64,
-            ab_emit(&ab, AIR_MUL, AIR_I64, k0, ab_vget(&ab, v_bs0), 0, 0, 0),
-            ab_emit(&ab, AIR_MUL, AIR_I64, jj0, ab_vget(&ab, v_bs1), 0, 0, 0), 0, 0, 0), 0, 0, 0);
-    unsigned av0 = ab_emit(&ab, AIR_LOAD, a->elem == APL_F64 ? AIR_F64 : AIR_I64, a0_addr, 0, 0, a_aux, 0);
-    unsigned bv0 = ab_emit(&ab, AIR_LOAD, b->elem == APL_F64 ? AIR_F64 : AIR_I64, b0_addr, 0, 0, b_aux, 0);
-    unsigned p0 = is_f64
-        ? ab_emit(&ab, AIR_FMUL, AIR_F64, ab_to_f64(&ab, av0, a->elem), ab_to_f64(&ab, bv0, b->elem), 0, 0, 0)
-        : ab_emit(&ab, AIR_MUL, AIR_I64, av0, bv0, 0, 0, 0);
-    ab_vset(&ab, v_acc, p0);
-    ab_vset(&ab, v_kk, forward ? ab_imm_i64(&ab, 1) : k0);
-    ab_seal(&ab, b_jbody, AIR_NEXT, 0, 0);
-
-    /* Inner k loop */
-    unsigned b_khead = ab_begin_block(&ab);
-    unsigned kkv = ab_vget(&ab, v_kk);
-    unsigned ck = forward
-        ? ab_emit(&ab, AIR_ICMP, AIR_I64, kkv, ab_vget(&ab, v_k), 0, AIR_CC_ULT, 0)
-        : ab_emit(&ab, AIR_ICMP, AIR_I64, kkv, ab_imm_i64(&ab, 0), 0, AIR_CC_SGT, 0);
-    ab_seal(&ab, b_khead, AIR_JNZ, ck, 9);
-
-    unsigned b_jstore = ab_begin_block(&ab);
-    unsigned olin = ab_emit(&ab, AIR_ADD, AIR_I64,
-        ab_emit(&ab, AIR_MUL, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_n), 0, 0, 0),
-        ab_vget(&ab, v_j), 0, 0, 0);
-    unsigned dst_a = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_dst),
-        ab_emit(&ab, AIR_MUL, AIR_I64, olin, ab_imm_i64(&ab, 8), 0, 0, 0), 0, 0, 0);
-    ab_emit(&ab, AIR_STORE, aty, dst_a, ab_vget(&ab, v_acc), 0, is_f64 ? (8 | 32) : 8, 0);
-    ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_j), ab_imm_i64(&ab, 1), 0, 0, 0));
-    ab_seal(&ab, b_jstore, AIR_JMP, 0, b_jhead);
-
-    unsigned b_kbody = ab_begin_block(&ab);
-    unsigned kk_cur = ab_vget(&ab, v_kk);
-    unsigned ku = forward ? kk_cur : ab_emit(&ab, AIR_SUB, AIR_I64, kk_cur, ab_imm_i64(&ab, 1), 0, 0, 0);
-    unsigned a_addr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_a),
-        ab_emit(&ab, AIR_ADD, AIR_I64,
-            ab_emit(&ab, AIR_MUL, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_as0), 0, 0, 0),
-            ab_emit(&ab, AIR_MUL, AIR_I64, ku, ab_vget(&ab, v_as1), 0, 0, 0), 0, 0, 0), 0, 0, 0);
-    unsigned b_addr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_b),
-        ab_emit(&ab, AIR_ADD, AIR_I64,
-            ab_emit(&ab, AIR_MUL, AIR_I64, ku, ab_vget(&ab, v_bs0), 0, 0, 0),
-            ab_emit(&ab, AIR_MUL, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_bs1), 0, 0, 0), 0, 0, 0), 0, 0, 0);
-    unsigned av = ab_emit(&ab, AIR_LOAD, a->elem == APL_F64 ? AIR_F64 : AIR_I64, a_addr, 0, 0, a_aux, 0);
-    unsigned bv = ab_emit(&ab, AIR_LOAD, b->elem == APL_F64 ? AIR_F64 : AIR_I64, b_addr, 0, 0, b_aux, 0);
-    unsigned pv = is_f64
-        ? ab_emit(&ab, AIR_FMUL, AIR_F64, ab_to_f64(&ab, av, a->elem), ab_to_f64(&ab, bv, b->elem), 0, 0, 0)
-        : ab_emit(&ab, AIR_MUL, AIR_I64, av, bv, 0, 0, 0);
-    unsigned acc_old = ab_vget(&ab, v_acc);
-    unsigned acc_new = is_f64
-        ? (forward ? ab_emit(&ab, AIR_FADD, AIR_F64, acc_old, pv, 0, 0, 0)
-                   : ab_emit(&ab, AIR_FADD, AIR_F64, pv, acc_old, 0, 0, 0))
-        : ab_emit(&ab, AIR_ADD, AIR_I64, pv, acc_old, 0, 0, 0);
-    ab_vset(&ab, v_acc, acc_new);
-    ab_vset(&ab, v_kk, forward ? ab_emit(&ab, AIR_ADD, AIR_I64, kk_cur, ab_imm_i64(&ab, 1), 0, 0, 0) : ku);
-    ab_seal(&ab, b_kbody, AIR_JMP, 0, b_khead);
-
-    ab.f.block[b_ihead].target = b_ibody;
-    ab.f.block[b_jhead].target = b_jbody;
-    ab.f.block[b_khead].target = b_kbody;
-
-    fn = compile_and_cache_ex(ctx, &ab, key, 5, kh, KERN_MATMUL, M * N * K);
-    ab_dispose(&ab);
+    PATCH(ihead, ibody); PATCH(jhead, jbody); PATCH(khead, kbody);
+    fn = compile_and_cache_ex(ctx, ab, key, 5, kh, KERN_MATMUL, M * N * K);
+    AB_END();
     if (!fn) return APL_OK;
   }
 
@@ -1862,167 +1471,101 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
   AplKernelFn fn = NULL;
   AplKernelEntry *ce = cache_lookup(ctx, key, 5, kh);
   if (ce) {
-    fn = cache_hit_fn(ctx, ce, 4096u);
+    fn = cache_hit_fn(ctx, ce, R * C);
   } else {
-    AirBuilder ab;
-    ab_init(&ab, 6);
-    AirType aty = (out_elem == APL_F64) ? AIR_F64 : AIR_I64;
-    int m_aux = (m->elem == APL_F64) ? (8 | 32) : (m->elem == APL_I64 ? 8 : 1);
-    int st_aux = (out_elem == APL_F64) ? (8 | 32) : 8;
-    if (use_v128) ab.f.frame_size = 16;
-
-    unsigned b_ent = ab_begin_block(&ab);
-    unsigned arg_dst = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 0);
-    unsigned arg_ptrs = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 1);
-    unsigned arg_str = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 2);
-    unsigned arg_c = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 3);
-    unsigned arg_r = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 4);
-
-    unsigned v_dst = ab_var(&ab, AIR_I64), v_base = ab_var(&ab, AIR_I64);
-    unsigned v_s0 = ab_var(&ab, AIR_I64), v_s1 = ab_var(&ab, AIR_I64);
-    unsigned v_r = ab_var(&ab, AIR_I64), v_c = ab_var(&ab, AIR_I64);
-    unsigned v_i = ab_var(&ab, AIR_I64), v_j = ab_var(&ab, AIR_I64);
-    unsigned v_row = ab_var(&ab, AIR_I64), v_acc = ab_var(&ab, aty);
-
-    ab_vset(&ab, v_dst, arg_dst);
-    ab_vset(&ab, v_base, ab_emit(&ab, AIR_LOAD, AIR_I64, arg_ptrs, 0, 0, 8, 0));
-    ab_vset(&ab, v_s0, ab_emit(&ab, AIR_LOAD, AIR_I64, arg_str, 0, 0, 8, 0));
-    ab_vset(&ab, v_s1, ab_emit(&ab, AIR_LOAD, AIR_I64,
-                               ab_emit(&ab, AIR_ADD, AIR_I64, arg_str, ab_imm_i64(&ab, 8), 0, 0, 0),
-                               0, 0, 8, 0));
-    ab_vset(&ab, v_c, arg_c);
-    ab_vset(&ab, v_r, arg_r);
-    ab_vset(&ab, v_i, ab_imm_i64(&ab, 0));
+    AB_BEGIN(6);
+    if (use_v128) ab->f.frame_size = 16;
+    BLK(ent);
+    unsigned a_dst = ARG(0), a_ptrs = ARG(1), a_str = ARG(2), a_c = ARG(3), a_r = ARG(4);
+    unsigned v_dst = VI64(), v_base = VI64(), v_s0 = VI64(), v_s1 = VI64();
+    unsigned v_r = VI64(), v_c = VI64(), v_i = VI64(), v_j = VI64(), v_row = VI64();
+    unsigned v_acc = VAR(out_elem == APL_F64 ? AIR_F64 : AIR_I64);
+    VS(v_dst, a_dst); VS(v_base, LD_TAB(a_ptrs, 0));
+    VS(v_s0, LD_TAB(a_str, 0)); VS(v_s1, LD_TAB(a_str, 1));
+    VS(v_c, a_c); VS(v_r, a_r); VS(v_i, I(0));
 
     if (use_v128) {
-      unsigned v_cvec = ab_var(&ab, AIR_I64);
-      unsigned v_vacc = ab_var(&ab, AIR_V128);
-      ab_vset(&ab, v_cvec, ab_emit(&ab, AIR_AND, AIR_I64, arg_c, ab_imm_i64(&ab, -2), 0, 0, 0));
-      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+      unsigned v_cvec = VI64(), v_vacc = VV128();
+      VS(v_cvec, BAND(a_c, I(-2)));
+      END_NEXT(ent);
 
-      unsigned b_rhead = ab_begin_block(&ab);
-      unsigned cr = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_r), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_rhead, AIR_JNZ, cr, 0);
+      BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
+      BLK(done);  END_RET(done, I(0));
 
-      unsigned b_done = ab_begin_block(&ab);
-      ab_seal(&ab, b_done, AIR_RET, ab_imm_i64(&ab, 0), 0);
+      BLK(rbody);
+      unsigned rptr = ADD(VG(v_base), MUL(VG(v_i), VG(v_s0)));
+      VS(v_row, rptr); VS(v_vacc, VLD(rptr)); VS(v_j, I(2));
+      END_NEXT(rbody);
 
-      unsigned b_rbody = ab_begin_block(&ab);
-      unsigned roff = ab_emit(&ab, AIR_MUL, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_s0), 0, 0, 0);
-      unsigned rptr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_base), roff, 0, 0, 0);
-      ab_vset(&ab, v_row, rptr);
-      ab_vset(&ab, v_vacc, ab_emit(&ab, AIR_V128_LOAD, AIR_V128, rptr, 0, 0, 0, 0));
-      ab_vset(&ab, v_j, ab_imm_i64(&ab, 2));
-      ab_seal(&ab, b_rbody, AIR_NEXT, 0, 0);
+      BLK(vhead);  END_JNZ(vhead, ULT(VG(v_j), VG(v_cvec)));
 
-      unsigned b_vhead = ab_begin_block(&ab);
-      unsigned cv = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_cvec), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_vhead, AIR_JNZ, cv, 0);
+      BLK(hmerge);
+      unsigned fa = FRAME(-16);
+      VST(fa, VG(v_vacc));
+      VS(v_acc, ab_emit_reduce_step(ab, rprim, out_elem,
+                                    LD_E(out_elem, fa), LD_E(out_elem, ADD(fa, I(8)))));
+      END_NEXT(hmerge);
 
-      unsigned b_hmerge = ab_begin_block(&ab);
-      unsigned faddr = ab_emit(&ab, AIR_FRAME_ADDR, AIR_I64, 0, 0, 0, 0, (uint64_t)(int64_t)-16);
-      ab_emit(&ab, AIR_V128_STORE, AIR_I64, faddr, ab_vget(&ab, v_vacc), 0, 0, 0);
-      unsigned l0 = ab_emit(&ab, AIR_LOAD, aty, faddr, 0, 0, st_aux, 0);
-      unsigned l1 = ab_emit(&ab, AIR_LOAD, aty,
-                            ab_emit(&ab, AIR_ADD, AIR_I64, faddr, ab_imm_i64(&ab, 8), 0, 0, 0),
-                            0, 0, st_aux, 0);
-      ab_vset(&ab, v_acc, ab_emit_reduce_step(&ab, rprim, out_elem, l0, l1));
-      ab_seal(&ab, b_hmerge, AIR_NEXT, 0, 0);
+      BLK(thead);  END_JNZ(thead, ULT(VG(v_j), VG(v_c)));
 
-      unsigned b_thead = ab_begin_block(&ab);
-      unsigned ct = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_c), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_thead, AIR_JNZ, ct, 0);
+      BLK(rstore);
+      unsigned ii = VG(v_i);
+      ST_E(out_elem, IDX8(VG(v_dst), ii), VG(v_acc));
+      VS(v_i, ADD(ii, I(1)));
+      END_JMP(rstore, rhead);
 
-      unsigned b_rstore = ab_begin_block(&ab);
-      unsigned ii = ab_vget(&ab, v_i);
-      unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_dst),
-                            ab_emit(&ab, AIR_SHL, AIR_I64, ii, ab_imm_i64(&ab, 3), 0, 0, 0), 0, 0, 0);
-      ab_emit(&ab, AIR_STORE, aty, da, ab_vget(&ab, v_acc), 0, st_aux, 0);
-      ab_vset(&ab, v_i, ab_emit(&ab, AIR_ADD, AIR_I64, ii, ab_imm_i64(&ab, 1), 0, 0, 0));
-      ab_seal(&ab, b_rstore, AIR_JMP, 0, b_rhead);
+      BLK(vbody);
+      unsigned jj = VG(v_j);
+      VS(v_vacc, VLANE(rlop, 8, VG(v_vacc), VLD(IDX8(VG(v_row), jj))));
+      VS(v_j, ADD(jj, I(2)));
+      END_JMP(vbody, vhead);
 
-      unsigned b_vbody = ab_begin_block(&ab);
-      unsigned jj = ab_vget(&ab, v_j);
-      unsigned eptr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_row),
-                              ab_emit(&ab, AIR_SHL, AIR_I64, jj, ab_imm_i64(&ab, 3), 0, 0, 0), 0, 0, 0);
-      unsigned vec = ab_emit(&ab, AIR_V128_LOAD, AIR_V128, eptr, 0, 0, 0, 0);
-      ab_vset(&ab, v_vacc, ab_emit(&ab, AIR_V128_LANE_RR, AIR_V128,
-                                   ab_vget(&ab, v_vacc), vec, 0, rlop, 8));
-      ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, jj, ab_imm_i64(&ab, 2), 0, 0, 0));
-      ab_seal(&ab, b_vbody, AIR_JMP, 0, b_vhead);
+      BLK(tbody);
+      unsigned jt = VG(v_j);
+      VS(v_acc, ab_emit_reduce_step(ab, rprim, out_elem, VG(v_acc),
+                                    LD_E(out_elem, IDX8(VG(v_row), jt))));
+      VS(v_j, ADD(jt, I(1)));
+      END_JMP(tbody, thead);
 
-      unsigned b_tbody = ab_begin_block(&ab);
-      unsigned jt = ab_vget(&ab, v_j);
-      unsigned tptr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_row),
-                              ab_emit(&ab, AIR_SHL, AIR_I64, jt, ab_imm_i64(&ab, 3), 0, 0, 0), 0, 0, 0);
-      unsigned tv = ab_emit(&ab, AIR_LOAD, aty, tptr, 0, 0, st_aux, 0);
-      ab_vset(&ab, v_acc, ab_emit_reduce_step(&ab, rprim, out_elem, ab_vget(&ab, v_acc), tv));
-      ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, jt, ab_imm_i64(&ab, 1), 0, 0, 0));
-      ab_seal(&ab, b_tbody, AIR_JMP, 0, b_thead);
-
-      ab.f.block[b_rhead].target = b_rbody;
-      ab.f.block[b_vhead].target = b_vbody;
-      ab.f.block[b_thead].target = b_tbody;
+      PATCH(rhead, rbody); PATCH(vhead, vbody); PATCH(thead, tbody);
     } else {
-      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+      END_NEXT(ent);
+      BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
+      BLK(done);  END_RET(done, I(0));
 
-      unsigned b_rhead = ab_begin_block(&ab);
-      unsigned cr = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_r), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_rhead, AIR_JNZ, cr, 0);
+      BLK(rbody);
+      unsigned rptr = ADD(VG(v_base), MUL(VG(v_i), VG(v_s0)));
+      unsigned j0 = forward ? I(0) : SUB(VG(v_c), I(1));
+      unsigned v0 = LD_E(m->elem, ADD(rptr, MUL(j0, VG(v_s1))));
+      VS(v_row, rptr);
+      VS(v_acc, out_elem == APL_F64 ? TO_F64(v0, m->elem) : v0);
+      VS(v_j, forward ? I(1) : j0);
+      END_NEXT(rbody);
 
-      unsigned b_done = ab_begin_block(&ab);
-      ab_seal(&ab, b_done, AIR_RET, ab_imm_i64(&ab, 0), 0);
+      BLK(chead);
+      unsigned jv = VG(v_j);
+      END_JNZ(chead, forward ? ULT(jv, VG(v_c)) : SGT(jv, I(0)));
 
-      unsigned b_rbody = ab_begin_block(&ab);
-      unsigned roff = ab_emit(&ab, AIR_MUL, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_s0), 0, 0, 0);
-      unsigned rptr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_base), roff, 0, 0, 0);
-      ab_vset(&ab, v_row, rptr);
-      unsigned j0 = forward ? ab_imm_i64(&ab, 0)
-                            : ab_emit(&ab, AIR_SUB, AIR_I64, ab_vget(&ab, v_c), ab_imm_i64(&ab, 1), 0, 0, 0);
-      unsigned a0 = ab_emit(&ab, AIR_ADD, AIR_I64, rptr,
-                            ab_emit(&ab, AIR_MUL, AIR_I64, j0, ab_vget(&ab, v_s1), 0, 0, 0), 0, 0, 0);
-      unsigned v0 = ab_emit(&ab, AIR_LOAD, m->elem == APL_F64 ? AIR_F64 : AIR_I64, a0, 0, 0, m_aux, 0);
-      if (out_elem == APL_F64 && m->elem != APL_F64) v0 = ab_to_f64(&ab, v0, m->elem);
-      ab_vset(&ab, v_acc, v0);
-      ab_vset(&ab, v_j, forward ? ab_imm_i64(&ab, 1) : j0);
-      ab_seal(&ab, b_rbody, AIR_NEXT, 0, 0);
+      BLK(rstore);
+      unsigned ii = VG(v_i);
+      ST_E(out_elem, IDX8(VG(v_dst), ii), VG(v_acc));
+      VS(v_i, ADD(ii, I(1)));
+      END_JMP(rstore, rhead);
 
-      unsigned b_chead = ab_begin_block(&ab);
-      unsigned jv = ab_vget(&ab, v_j);
-      unsigned cc = forward
-          ? ab_emit(&ab, AIR_ICMP, AIR_I64, jv, ab_vget(&ab, v_c), 0, AIR_CC_ULT, 0)
-          : ab_emit(&ab, AIR_ICMP, AIR_I64, jv, ab_imm_i64(&ab, 0), 0, AIR_CC_SGT, 0);
-      ab_seal(&ab, b_chead, AIR_JNZ, cc, 0);
+      BLK(cbody);
+      unsigned jc = VG(v_j), ju = forward ? jc : SUB(jc, I(1));
+      unsigned ev = LD_E(m->elem, ADD(VG(v_row), MUL(ju, VG(v_s1))));
+      if (out_elem == APL_F64) ev = TO_F64(ev, m->elem);
+      unsigned oa = VG(v_acc);
+      VS(v_acc, ab_emit_reduce_step(ab, rprim, out_elem, forward ? oa : ev, forward ? ev : oa));
+      VS(v_j, forward ? ADD(jc, I(1)) : ju);
+      END_JMP(cbody, chead);
 
-      unsigned b_rstore = ab_begin_block(&ab);
-      unsigned ii = ab_vget(&ab, v_i);
-      unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_dst),
-                            ab_emit(&ab, AIR_SHL, AIR_I64, ii, ab_imm_i64(&ab, 3), 0, 0, 0), 0, 0, 0);
-      ab_emit(&ab, AIR_STORE, aty, da, ab_vget(&ab, v_acc), 0, st_aux, 0);
-      ab_vset(&ab, v_i, ab_emit(&ab, AIR_ADD, AIR_I64, ii, ab_imm_i64(&ab, 1), 0, 0, 0));
-      ab_seal(&ab, b_rstore, AIR_JMP, 0, b_rhead);
-
-      unsigned b_cbody = ab_begin_block(&ab);
-      unsigned jc = ab_vget(&ab, v_j);
-      unsigned ju = forward ? jc : ab_emit(&ab, AIR_SUB, AIR_I64, jc, ab_imm_i64(&ab, 1), 0, 0, 0);
-      unsigned ea = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_row),
-                            ab_emit(&ab, AIR_MUL, AIR_I64, ju, ab_vget(&ab, v_s1), 0, 0, 0), 0, 0, 0);
-      unsigned ev = ab_emit(&ab, AIR_LOAD, m->elem == APL_F64 ? AIR_F64 : AIR_I64, ea, 0, 0, m_aux, 0);
-      if (out_elem == APL_F64 && m->elem != APL_F64) ev = ab_to_f64(&ab, ev, m->elem);
-      unsigned oa = ab_vget(&ab, v_acc);
-      unsigned na = forward
-          ? ab_emit_reduce_step(&ab, rprim, out_elem, oa, ev)
-          : ab_emit_reduce_step(&ab, rprim, out_elem, ev, oa);
-      ab_vset(&ab, v_acc, na);
-      ab_vset(&ab, v_j, forward ? ab_emit(&ab, AIR_ADD, AIR_I64, jc, ab_imm_i64(&ab, 1), 0, 0, 0) : ju);
-      ab_seal(&ab, b_cbody, AIR_JMP, 0, b_chead);
-
-      ab.f.block[b_rhead].target = b_rbody;
-      ab.f.block[b_chead].target = b_cbody;
+      PATCH(rhead, rbody); PATCH(chead, cbody);
     }
 
-    fn = compile_and_cache_ex(ctx, &ab, key, 5, kh, KERN_RANK_RED2D, R * C);
-    ab_dispose(&ab);
+    fn = compile_and_cache_ex(ctx, ab, key, 5, kh, KERN_RANK_RED2D, R * C);
+    AB_END();
     if (!fn) return APL_OK;
   }
 
@@ -2086,187 +1629,93 @@ static AplStatus run_jit_rank_map2d(AplCtx *ctx, uint8_t prim, const AplArray *v
   if (ce) {
     fn = cache_hit_fn(ctx, ce, R * C);
   } else {
-    AirBuilder ab;
-    ab_init(&ab, 6);
-    AirType aty = (out_elem == APL_F64) ? AIR_F64 : AIR_I64;
-    int v_aux = (vec->elem == APL_F64) ? (8 | 32) : (vec->elem == APL_I64 ? 8 : 1);
-    int m_aux = (mat->elem == APL_F64) ? (8 | 32) : (mat->elem == APL_I64 ? 8 : 1);
-    int st_aux = (out_elem == APL_F64) ? (8 | 32) : 8;
-
-    unsigned b_ent = ab_begin_block(&ab);
-    unsigned arg_dst = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 0);
-    unsigned arg_ptrs = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 1);
-    unsigned arg_str = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 2);
-    unsigned arg_c = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 3);
-    unsigned arg_r = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 4);
-
-    unsigned v_dst = ab_var(&ab, AIR_I64), v_vp = ab_var(&ab, AIR_I64), v_mp = ab_var(&ab, AIR_I64);
-    unsigned v_vs = ab_var(&ab, AIR_I64), v_ms0 = ab_var(&ab, AIR_I64), v_ms1 = ab_var(&ab, AIR_I64);
-    unsigned v_r = ab_var(&ab, AIR_I64), v_c = ab_var(&ab, AIR_I64);
-    unsigned v_i = ab_var(&ab, AIR_I64), v_j = ab_var(&ab, AIR_I64);
-    unsigned v_rowm = ab_var(&ab, AIR_I64), v_rowd = ab_var(&ab, AIR_I64);
-    unsigned v_sval = ab_var(&ab, aty);
-
-    ab_vset(&ab, v_dst, arg_dst);
-    ab_vset(&ab, v_vp, ab_emit(&ab, AIR_LOAD, AIR_I64, arg_ptrs, 0, 0, 8, 0));
-    ab_vset(&ab, v_mp, ab_emit(&ab, AIR_LOAD, AIR_I64,
-                               ab_emit(&ab, AIR_ADD, AIR_I64, arg_ptrs, ab_imm_i64(&ab, 8), 0, 0, 0),
-                               0, 0, 8, 0));
-    ab_vset(&ab, v_vs, ab_emit(&ab, AIR_LOAD, AIR_I64, arg_str, 0, 0, 8, 0));
-    ab_vset(&ab, v_ms0, ab_emit(&ab, AIR_LOAD, AIR_I64,
-                                ab_emit(&ab, AIR_ADD, AIR_I64, arg_str, ab_imm_i64(&ab, 8), 0, 0, 0),
-                                0, 0, 8, 0));
-    ab_vset(&ab, v_ms1, ab_emit(&ab, AIR_LOAD, AIR_I64,
-                                ab_emit(&ab, AIR_ADD, AIR_I64, arg_str, ab_imm_i64(&ab, 16), 0, 0, 0),
-                                0, 0, 8, 0));
-    ab_vset(&ab, v_c, arg_c);
-    ab_vset(&ab, v_r, arg_r);
-    ab_vset(&ab, v_i, ab_imm_i64(&ab, 0));
+    AB_BEGIN(6);
+    BLK(ent);
+    unsigned a_dst = ARG(0), a_ptrs = ARG(1), a_str = ARG(2), a_c = ARG(3), a_r = ARG(4);
+    unsigned v_dst = VI64(), v_vp = VI64(), v_mp = VI64();
+    unsigned v_vs = VI64(), v_ms0 = VI64(), v_ms1 = VI64();
+    unsigned v_r = VI64(), v_c = VI64(), v_i = VI64(), v_j = VI64();
+    unsigned v_rowm = VI64(), v_rowd = VI64(), v_sval = VAR(out_elem == APL_F64 ? AIR_F64 : AIR_I64);
+    VS(v_dst, a_dst); VS(v_vp, LD_TAB(a_ptrs, 0)); VS(v_mp, LD_TAB(a_ptrs, 1));
+    VS(v_vs, LD_TAB(a_str, 0)); VS(v_ms0, LD_TAB(a_str, 1)); VS(v_ms1, LD_TAB(a_str, 2));
+    VS(v_c, a_c); VS(v_r, a_r); VS(v_i, I(0));
 
     if (use_v128) {
-      unsigned v_cvec = ab_var(&ab, AIR_I64);
-      unsigned v_svec = ab_var(&ab, AIR_V128);
-      ab_vset(&ab, v_cvec, ab_emit(&ab, AIR_AND, AIR_I64, arg_c, ab_imm_i64(&ab, -2), 0, 0, 0));
-      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+      unsigned v_cvec = VI64(), v_svec = VV128();
+      VS(v_cvec, BAND(a_c, I(-2)));
+      END_NEXT(ent);
 
-      unsigned b_rhead = ab_begin_block(&ab);
-      unsigned cr = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_r), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_rhead, AIR_JNZ, cr, 0);
+      BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
+      BLK(done);  END_RET(done, I(0));
 
-      unsigned b_done = ab_begin_block(&ab);
-      ab_seal(&ab, b_done, AIR_RET, ab_imm_i64(&ab, 0), 0);
+      BLK(rbody);
+      unsigned ii = VG(v_i);
+      unsigned vv = LD_E(vec->elem, ADD(VG(v_vp), MUL(ii, VG(v_vs))));
+      if (out_elem == APL_F64) vv = TO_F64(vv, vec->elem);
+      VS(v_sval, vv);
+      VS(v_svec, VSPLAT(8, vv)); /* broadcast V[r] once per row */
+      VS(v_rowm, ADD(VG(v_mp), MUL(ii, VG(v_ms0))));
+      VS(v_rowd, IDX8(VG(v_dst), MUL(ii, VG(v_c))));
+      VS(v_j, I(0));
+      END_NEXT(rbody);
 
-      unsigned b_rbody = ab_begin_block(&ab);
-      unsigned ii = ab_vget(&ab, v_i);
-      unsigned va = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_vp),
-                            ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_vs), 0, 0, 0), 0, 0, 0);
-      unsigned vv = ab_emit(&ab, AIR_LOAD, vec->elem == APL_F64 ? AIR_F64 : AIR_I64, va, 0, 0, v_aux, 0);
-      if (out_elem == APL_F64 && vec->elem != APL_F64) vv = ab_to_f64(&ab, vv, vec->elem);
-      ab_vset(&ab, v_sval, vv);
-      /* Broadcast V[r] once per row into an XMM register for the 2-wide inner loop. */
-      ab_vset(&ab, v_svec, ab_emit(&ab, AIR_V128_SPLAT_RR, AIR_V128, vv, 0, 0, 0, 8));
-      unsigned moff = ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_ms0), 0, 0, 0);
-      ab_vset(&ab, v_rowm, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_mp), moff, 0, 0, 0));
-      unsigned doff = ab_emit(&ab, AIR_SHL, AIR_I64,
-                              ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_c), 0, 0, 0),
-                              ab_imm_i64(&ab, 3), 0, 0, 0);
-      ab_vset(&ab, v_rowd, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_dst), doff, 0, 0, 0));
-      ab_vset(&ab, v_j, ab_imm_i64(&ab, 0));
-      ab_seal(&ab, b_rbody, AIR_NEXT, 0, 0);
+      BLK(vhead); END_JNZ(vhead, ULT(VG(v_j), VG(v_cvec)));
+      BLK(thead); END_JNZ(thead, ULT(VG(v_j), VG(v_c)));
+      BLK(rnext); VS(v_i, ADD(VG(v_i), I(1))); END_JMP(rnext, rhead);
 
-      unsigned b_vhead = ab_begin_block(&ab);
-      unsigned cv = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_cvec), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_vhead, AIR_JNZ, cv, 0);
+      BLK(vbody);
+      unsigned jj = VG(v_j), boff = SHL(jj, I(3));
+      unsigned mv = VLD(ADD(VG(v_rowm), boff)), sv = VG(v_svec);
+      VST(ADD(VG(v_rowd), boff), VLANE(lop, 8, vec_on_left ? sv : mv, vec_on_left ? mv : sv));
+      VS(v_j, ADD(jj, I(2)));
+      END_JMP(vbody, vhead);
 
-      unsigned b_thead = ab_begin_block(&ab);
-      unsigned ct = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_c), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_thead, AIR_JNZ, ct, 0);
+      BLK(tbody);
+      unsigned jt = VG(v_j), toff = SHL(jt, I(3));
+      unsigned mt = LD_E(out_elem, ADD(VG(v_rowm), toff)), stv = VG(v_sval);
+      unsigned lhs = vec_on_left ? stv : mt, rhs = vec_on_left ? mt : stv;
+      unsigned res = (prim == APL_P_DIV) ? FDIV(lhs, rhs)
+                                         : ab_emit_reduce_step(ab, prim, out_elem, lhs, rhs);
+      ST_E(out_elem, ADD(VG(v_rowd), toff), res);
+      VS(v_j, ADD(jt, I(1)));
+      END_JMP(tbody, thead);
 
-      unsigned b_rnext = ab_begin_block(&ab);
-      ab_vset(&ab, v_i, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_i), ab_imm_i64(&ab, 1), 0, 0, 0));
-      ab_seal(&ab, b_rnext, AIR_JMP, 0, b_rhead);
-
-      unsigned b_vbody = ab_begin_block(&ab);
-      unsigned jj = ab_vget(&ab, v_j);
-      unsigned boff = ab_emit(&ab, AIR_SHL, AIR_I64, jj, ab_imm_i64(&ab, 3), 0, 0, 0);
-      unsigned mv = ab_emit(&ab, AIR_V128_LOAD, AIR_V128,
-                            ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowm), boff, 0, 0, 0),
-                            0, 0, 0, 0);
-      unsigned sv = ab_vget(&ab, v_svec);
-      unsigned rv = vec_on_left
-          ? ab_emit(&ab, AIR_V128_LANE_RR, AIR_V128, sv, mv, 0, lop, 8)
-          : ab_emit(&ab, AIR_V128_LANE_RR, AIR_V128, mv, sv, 0, lop, 8);
-      ab_emit(&ab, AIR_V128_STORE, AIR_I64,
-              ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowd), boff, 0, 0, 0),
-              rv, 0, 0, 0);
-      ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, jj, ab_imm_i64(&ab, 2), 0, 0, 0));
-      ab_seal(&ab, b_vbody, AIR_JMP, 0, b_vhead);
-
-      unsigned b_tbody = ab_begin_block(&ab);
-      unsigned jt = ab_vget(&ab, v_j);
-      unsigned toff = ab_emit(&ab, AIR_SHL, AIR_I64, jt, ab_imm_i64(&ab, 3), 0, 0, 0);
-      unsigned mt = ab_emit(&ab, AIR_LOAD, aty,
-                            ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowm), toff, 0, 0, 0),
-                            0, 0, st_aux, 0);
-      unsigned stv = ab_vget(&ab, v_sval);
-      unsigned res;
-      if (prim == APL_P_DIV) {
-        res = vec_on_left ? ab_emit(&ab, AIR_FDIV, AIR_F64, stv, mt, 0, 0, 0)
-                          : ab_emit(&ab, AIR_FDIV, AIR_F64, mt, stv, 0, 0, 0);
-      } else {
-        res = vec_on_left ? ab_emit_reduce_step(&ab, prim, out_elem, stv, mt)
-                          : ab_emit_reduce_step(&ab, prim, out_elem, mt, stv);
-      }
-      ab_emit(&ab, AIR_STORE, aty,
-              ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowd), toff, 0, 0, 0),
-              res, 0, st_aux, 0);
-      ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, jt, ab_imm_i64(&ab, 1), 0, 0, 0));
-      ab_seal(&ab, b_tbody, AIR_JMP, 0, b_thead);
-
-      ab.f.block[b_rhead].target = b_rbody;
-      ab.f.block[b_vhead].target = b_vbody;
-      ab.f.block[b_thead].target = b_tbody;
+      PATCH(rhead, rbody); PATCH(vhead, vbody); PATCH(thead, tbody);
     } else {
-      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+      END_NEXT(ent);
+      BLK(rhead); END_JNZ(rhead, ULT(VG(v_i), VG(v_r)));
+      BLK(done);  END_RET(done, I(0));
 
-      unsigned b_rhead = ab_begin_block(&ab);
-      unsigned cr = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_r), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_rhead, AIR_JNZ, cr, 0);
+      BLK(rbody);
+      unsigned ii = VG(v_i);
+      unsigned vv = LD_E(vec->elem, ADD(VG(v_vp), MUL(ii, VG(v_vs))));
+      if (out_elem == APL_F64) vv = TO_F64(vv, vec->elem);
+      VS(v_sval, vv);
+      VS(v_rowm, ADD(VG(v_mp), MUL(ii, VG(v_ms0))));
+      VS(v_rowd, IDX8(VG(v_dst), MUL(ii, VG(v_c))));
+      VS(v_j, I(0));
+      END_NEXT(rbody);
 
-      unsigned b_done = ab_begin_block(&ab);
-      ab_seal(&ab, b_done, AIR_RET, ab_imm_i64(&ab, 0), 0);
+      BLK(chead); END_JNZ(chead, ULT(VG(v_j), VG(v_c)));
+      BLK(rnext); VS(v_i, ADD(VG(v_i), I(1))); END_JMP(rnext, rhead);
 
-      unsigned b_rbody = ab_begin_block(&ab);
-      unsigned ii = ab_vget(&ab, v_i);
-      unsigned va = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_vp),
-                            ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_vs), 0, 0, 0), 0, 0, 0);
-      unsigned vv = ab_emit(&ab, AIR_LOAD, vec->elem == APL_F64 ? AIR_F64 : AIR_I64, va, 0, 0, v_aux, 0);
-      if (out_elem == APL_F64 && vec->elem != APL_F64) vv = ab_to_f64(&ab, vv, vec->elem);
-      ab_vset(&ab, v_sval, vv);
-      ab_vset(&ab, v_rowm, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_mp),
-                                   ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_ms0), 0, 0, 0), 0, 0, 0));
-      unsigned doff = ab_emit(&ab, AIR_SHL, AIR_I64,
-                              ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_c), 0, 0, 0),
-                              ab_imm_i64(&ab, 3), 0, 0, 0);
-      ab_vset(&ab, v_rowd, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_dst), doff, 0, 0, 0));
-      ab_vset(&ab, v_j, ab_imm_i64(&ab, 0));
-      ab_seal(&ab, b_rbody, AIR_NEXT, 0, 0);
+      BLK(cbody);
+      unsigned jj = VG(v_j);
+      unsigned mv = LD_E(mat->elem, ADD(VG(v_rowm), MUL(jj, VG(v_ms1))));
+      if (out_elem == APL_F64) mv = TO_F64(mv, mat->elem);
+      unsigned sv = VG(v_sval);
+      unsigned lhs = vec_on_left ? sv : mv, rhs = vec_on_left ? mv : sv;
+      unsigned res = (prim == APL_P_DIV) ? FDIV(lhs, rhs)
+                                         : ab_emit_reduce_step(ab, prim, out_elem, lhs, rhs);
+      ST_E(out_elem, IDX8(VG(v_rowd), jj), res);
+      VS(v_j, ADD(jj, I(1)));
+      END_JMP(cbody, chead);
 
-      unsigned b_chead = ab_begin_block(&ab);
-      unsigned cc = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_c), 0, AIR_CC_ULT, 0);
-      ab_seal(&ab, b_chead, AIR_JNZ, cc, 0);
-
-      unsigned b_rnext = ab_begin_block(&ab);
-      ab_vset(&ab, v_i, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_i), ab_imm_i64(&ab, 1), 0, 0, 0));
-      ab_seal(&ab, b_rnext, AIR_JMP, 0, b_rhead);
-
-      unsigned b_cbody = ab_begin_block(&ab);
-      unsigned jj = ab_vget(&ab, v_j);
-      unsigned ma = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowm),
-                            ab_emit(&ab, AIR_MUL, AIR_I64, jj, ab_vget(&ab, v_ms1), 0, 0, 0), 0, 0, 0);
-      unsigned mv = ab_emit(&ab, AIR_LOAD, mat->elem == APL_F64 ? AIR_F64 : AIR_I64, ma, 0, 0, m_aux, 0);
-      if (out_elem == APL_F64 && mat->elem != APL_F64) mv = ab_to_f64(&ab, mv, mat->elem);
-      unsigned sv = ab_vget(&ab, v_sval);
-      unsigned res;
-      if (prim == APL_P_DIV) {
-        res = vec_on_left ? ab_emit(&ab, AIR_FDIV, AIR_F64, sv, mv, 0, 0, 0)
-                          : ab_emit(&ab, AIR_FDIV, AIR_F64, mv, sv, 0, 0, 0);
-      } else {
-        res = vec_on_left ? ab_emit_reduce_step(&ab, prim, out_elem, sv, mv)
-                          : ab_emit_reduce_step(&ab, prim, out_elem, mv, sv);
-      }
-      unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowd),
-                            ab_emit(&ab, AIR_SHL, AIR_I64, jj, ab_imm_i64(&ab, 3), 0, 0, 0), 0, 0, 0);
-      ab_emit(&ab, AIR_STORE, aty, da, res, 0, st_aux, 0);
-      ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, jj, ab_imm_i64(&ab, 1), 0, 0, 0));
-      ab_seal(&ab, b_cbody, AIR_JMP, 0, b_chead);
-
-      ab.f.block[b_rhead].target = b_rbody;
-      ab.f.block[b_chead].target = b_cbody;
+      PATCH(rhead, rbody); PATCH(chead, cbody);
     }
 
-    fn = compile_and_cache_ex(ctx, &ab, key, 6, kh, KERN_RANK_MAP2D, R * C);
-    ab_dispose(&ab);
+    fn = compile_and_cache_ex(ctx, ab, key, 6, kh, KERN_RANK_MAP2D, R * C);
+    AB_END();
     if (!fn) return APL_OK;
   }
 

@@ -4877,9 +4877,12 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
 
   /* On x86-64 128-bit VPlan loops, keep pure AIR_VPR_BIN temp chains in XMM
    * registers (AIR_V128_LOAD -> AIR_V128_LANE_RR -> AIR_V128_STORE) instead of
-   * spilling every intermediate to stack scratch slots. Only materialize a temp
-   * to memory if a non-RR recipe reads or writes it. */
-  int use_rr = p->is_x64 && !p->wide && !f->x64_no_sse;
+   * spilling intermediates to stack scratch slots — but only when the function
+   * is small (nb <= 6) or not using global/graph RA, because AIR_V128 values
+   * force x64_layout.h onto block-local RA to get 16-byte XMM spill slots. */
+  int use_rr = p->is_x64 && !p->wide && !f->x64_no_sse &&
+      (!(f->x64_opt_flags & (AIR_X64_OPT_GLOBAL_REGALLOC | AIR_X64_OPT_GRAPH_REGALLOC)) ||
+       f->nb <= 6);
   uint8_t temp_need_mem[AIR_VP_MAX_TEMPS] = {0};
   if (use_rr) {
     for (unsigned ri = 0; ri < p->nrecipes; ++ri) {
