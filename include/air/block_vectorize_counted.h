@@ -4842,6 +4842,18 @@ static int air_cv_lane_of_bit(AirVecBitOp bit) {
          bit == AIR_VEC_OR ? AIR_LANE_OR : AIR_LANE_XOR;
 }
 
+static int air_vp_lane_rr_ok(int lane, unsigned width) {
+  if (lane == AIR_LANE_FADD || lane == AIR_LANE_FSUB ||
+      lane == AIR_LANE_FMUL || lane == AIR_LANE_FDIV ||
+      lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX)
+    return width == 4 || width == 8;
+  if (lane == AIR_LANE_ADD || lane == AIR_LANE_SUB ||
+      lane == AIR_LANE_AND || lane == AIR_LANE_OR ||
+      lane == AIR_LANE_XOR || lane == AIR_LANE_ANDN)
+    return width == 1 || width == 2 || width == 4 || width == 8;
+  return 0;
+}
+
 static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
                                   const AirVpPlan *p) {
   unsigned i = air_vec_emit(w, (AirValue){.op = AIR_VGET, .type = AIR_U64,
@@ -4863,7 +4875,28 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
                                             .a = base, .b = idx_off[slot]});
   }
 
+  /* On x86-64 128-bit VPlan loops, keep pure AIR_VPR_BIN temp chains in XMM
+   * registers (AIR_V128_LOAD -> AIR_V128_LANE_RR -> AIR_V128_STORE) instead of
+   * spilling every intermediate to stack scratch slots. Only materialize a temp
+   * to memory if a non-RR recipe reads or writes it. */
+  int use_rr = p->is_x64 && !p->wide && !f->x64_no_sse;
+  uint8_t temp_need_mem[AIR_VP_MAX_TEMPS] = {0};
+  if (use_rr) {
+    for (unsigned ri = 0; ri < p->nrecipes; ++ri) {
+      const AirVpRecipe *r = &p->recipes[ri];
+      int rr_bin = (r->kind == AIR_VPR_BIN) &&
+                   air_vp_lane_rr_ok(r->lane < 0 ? air_cv_lane_of_bit(r->bit) : r->lane, r->width);
+      if (!rr_bin) {
+        if (r->dst.kind == AIR_VPO_TEMP && r->dst.idx < AIR_VP_MAX_TEMPS) temp_need_mem[r->dst.idx] = 1;
+        if (r->lhs.kind == AIR_VPO_TEMP && r->lhs.idx < AIR_VP_MAX_TEMPS) temp_need_mem[r->lhs.idx] = 1;
+        if (r->rhs.kind == AIR_VPO_TEMP && r->rhs.idx < AIR_VP_MAX_TEMPS) temp_need_mem[r->rhs.idx] = 1;
+      }
+    }
+  }
+
   for (unsigned u = 0; u < p->uf; ++u) {
+    unsigned temp_reg[AIR_VP_MAX_TEMPS];
+    for (unsigned t = 0; t < AIR_VP_MAX_TEMPS; ++t) temp_reg[t] = UINT_MAX;
     for (unsigned ri = 0; ri < p->nrecipes; ++ri) {
       const AirVpRecipe *r = &p->recipes[ri];
       switch (r->kind) {
@@ -4896,14 +4929,16 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
         break;
       }
       case AIR_VPR_BIN: {
+        int lane = r->lane < 0 ? air_cv_lane_of_bit(r->bit) : r->lane;
+        int lhs_in_reg = use_rr && r->lhs.kind == AIR_VPO_TEMP &&
+                         r->lhs.idx < AIR_VP_MAX_TEMPS && temp_reg[r->lhs.idx] != UINT_MAX;
+        int rhs_in_reg = use_rr && r->rhs.kind == AIR_VPO_TEMP &&
+                         r->rhs.idx < AIR_VP_MAX_TEMPS && temp_reg[r->rhs.idx] != UINT_MAX;
         /* Fuse FMUL(temp, lhs, rhs) + FADD(dst_mem, dst_mem, temp) into a single
-         * strict-IEEE (imm |= 1) AIR_V128_FMA_ACCUM_MEM (128-bit SSE2 / 256-bit
-         * AVX2 on x64, fmul+fadd on AArch64 NEON), eliminating the intermediate
-         * scratch store-to-load forwarding stall while keeping exact IEEE-754
-         * two-rounding semantics. */
+         * strict-IEEE (imm |= 1) AIR_V128_FMA_ACCUM_MEM when operands are in memory. */
         int fma_ok = p->is_x64 || (!p->wide && p->vector_bytes == 16 &&
                                    !(f->target_features & AIR_FEATURE_SIMD128));
-        if (fma_ok && r->lane == AIR_LANE_FMUL &&
+        if (fma_ok && !lhs_in_reg && !rhs_in_reg && r->lane == AIR_LANE_FMUL &&
             (r->width == 4 || r->width == 8) &&
             r->dst.kind == AIR_VPO_TEMP && ri + 1 < p->nrecipes) {
           const AirVpRecipe *r2 = &p->recipes[ri + 1];
@@ -4944,11 +4979,41 @@ static unsigned air_vp_emit_chunk(AirFunction *w, const AirFunction *f,
             }
           }
         }
+        /* Register-SSA x86-64 128-bit chain: eliminate stack temp round-trips! */
+        if (use_rr && air_vp_lane_rr_ok(lane, r->width) &&
+            (r->dst.kind == AIR_VPO_TEMP || lhs_in_reg || rhs_in_reg)) {
+          unsigned lv = lhs_in_reg ? temp_reg[r->lhs.idx] : UINT_MAX;
+          unsigned rv = rhs_in_reg ? temp_reg[r->rhs.idx] : UINT_MAX;
+          if (lv == UINT_MAX) {
+            unsigned la = air_vp_opnd_addr_ex(w, f, p, r->lhs, u, idx_off, acc_ptr);
+            if (la == UINT_MAX) return UINT_MAX;
+            lv = air_vec_emit(w, (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = la});
+          }
+          if (rv == UINT_MAX) {
+            unsigned ra = air_vp_opnd_addr_ex(w, f, p, r->rhs, u, idx_off, acc_ptr);
+            if (ra == UINT_MAX) return UINT_MAX;
+            rv = air_vec_emit(w, (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = ra});
+          }
+          unsigned res = air_vec_emit(w, (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128,
+              .a = lv, .b = rv, .aux = lane, .imm = r->width});
+          if (r->dst.kind == AIR_VPO_TEMP && r->dst.idx < AIR_VP_MAX_TEMPS) {
+            temp_reg[r->dst.idx] = res;
+            if (temp_need_mem[r->dst.idx]) {
+              unsigned da = air_vp_opnd_addr_ex(w, f, p, r->dst, u, idx_off, acc_ptr);
+              if (da == UINT_MAX) return UINT_MAX;
+              air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_V128, .a = da, .b = res});
+            }
+          } else {
+            unsigned da = air_vp_opnd_addr_ex(w, f, p, r->dst, u, idx_off, acc_ptr);
+            if (da == UINT_MAX) return UINT_MAX;
+            air_vec_emit(w, (AirValue){.op = AIR_V128_STORE, .type = AIR_V128, .a = da, .b = res});
+          }
+          break;
+        }
         unsigned dst = air_vp_opnd_addr_ex(w, f, p, r->dst, u, idx_off, acc_ptr);
         unsigned lhs = air_vp_opnd_addr_ex(w, f, p, r->lhs, u, idx_off, acc_ptr);
         unsigned rhs = air_vp_opnd_addr_ex(w, f, p, r->rhs, u, idx_off, acc_ptr);
         if (dst == UINT_MAX || lhs == UINT_MAX || rhs == UINT_MAX) return UINT_MAX;
-        int lane = r->lane < 0 ? air_cv_lane_of_bit(r->bit) : r->lane;
         if (p->wide)
           air_vec_emit(w, (AirValue){.op = AIR_V256_LANE_MEM, .type = AIR_U64,
               .a = dst, .b = lhs, .c = rhs, .aux = lane, .imm = r->width});

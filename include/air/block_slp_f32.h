@@ -442,6 +442,7 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
   int64_t fsz = ((int64_t)w->frame_size + 15) & ~(int64_t)15;
   int64_t scratch = -(fsz + 64);
   unsigned packs = 0;
+  unsigned need_scratch = 0;
   unsigned orig_nb = w->nb;
 
   for (unsigned bk = 0; bk < orig_nb; bk++) {
@@ -526,10 +527,10 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
             unsigned min_pos = dst_a0;
             if (a_a0 > min_pos) min_pos = a_a0;
             if (b_a0 > min_pos) min_pos = b_a0;
-            unsigned slot = UINT_MAX;
-            for (unsigned p = min_pos + 1; p <= hi; p++)
-              if (p >= lo && dead[p - lo]) { slot = p; break; }
-            if (slot != UINT_MAX &&
+            unsigned slots[4], nslots = 0;
+            for (unsigned p = min_pos + 1; p <= hi && nslots < 4; p++)
+              if (p >= lo && dead[p - lo]) slots[nslots++] = p;
+            if (nslots >= 1 &&
                 air_slp_f32_span_safe(w, &fa, lo, hi, dead, &dst_acc, 0)) {
               int lane_op = bop == AIR_FADD ? AIR_LANE_FADD :
                             bop == AIR_FSUB ? AIR_LANE_FSUB :
@@ -538,9 +539,21 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
               for (unsigned p = lo; p <= hi; p++)
                 if (dead[p - lo])
                   w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-              w->v[slot] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
-                                      .a = dst_a0, .b = a_a0, .c = b_a0,
-                                      .aux = lane_op, .imm = 8, .line = line};
+              if (is_x64 && nslots == 4) {
+                /* Register-SSA 2xF64 SIMD: keeps vectors in XMM registers so
+                 * AIR's regalloc/scheduler avoid hidden scratch traffic. */
+                unsigned va = slots[0], vb = slots[1], vr = slots[2];
+                w->v[va] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = a_a0, .line = line};
+                w->v[vb] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = b_a0, .line = line};
+                w->v[vr] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128,
+                                      .a = va, .b = vb, .aux = lane_op, .imm = 8, .line = line};
+                w->v[slots[3]] = (AirValue){.op = AIR_V128_STORE, .type = AIR_V128,
+                                            .a = dst_a0, .b = vr, .line = line};
+              } else {
+                w->v[slots[0]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64,
+                                            .a = dst_a0, .b = a_a0, .c = b_a0,
+                                            .aux = lane_op, .imm = 8, .line = line};
+              }
               packs++;
               air_slp_f32_block_uses(w, b, uses);
               continue;
@@ -614,8 +627,10 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
               unsigned p1_a0 = w->v[dl[0].ld1].a;
               unsigned s0_id = dl[0].s0;
               unsigned s1_id = dl[0].s1;
-              int use_fma_dual = fma_ok && dl[0].accum && !dl[0].is_sub;
-              unsigned need = use_fma_dual ? 8u : (dl[0].accum ? 12u : 11u);
+              int use_rr = is_x64;
+              int use_fma_dual = !use_rr && fma_ok && dl[0].accum && !dl[0].is_sub;
+              unsigned need = use_rr ? (dl[0].accum ? 10u : 8u)
+                            : (use_fma_dual ? 8u : (dl[0].accum ? 12u : 11u));
               unsigned slots[16], nslots = 0;
               unsigned min_pos = dst_a0;
               if (p0_a0 > min_pos) min_pos = p0_a0;
@@ -632,31 +647,59 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                   if (dead[p - lo])
                     w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
                 unsigned n = 0;
-                unsigned sp0 = slots[n++];
-                w->v[sp0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 0), .line = line};
-                w->v[slots[n++]] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp0, .b = s0_id, .aux = 32 | 4, .line = line};
-                w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp0, .b = sp0, .c = sp0, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
-                unsigned sp1 = slots[n++];
-                w->v[sp1] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 16), .line = line};
-                w->v[slots[n++]] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp1, .b = s1_id, .aux = 32 | 4, .line = line};
-                w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp1, .b = sp1, .c = sp1, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
-                if (use_fma_dual) {
-                  /* Strict-IEEE 2x mul-add: dst += p0*sp0; dst += p1*sp1 (zero tmp scratch stalls). */
-                  w->v[slots[n++]] = (AirValue){.op = AIR_V128_FMA_ACCUM_MEM, .type = AIR_U64, .a = dst_a0, .b = p0_a0, .c = sp0, .aux = 4, .imm = 1, .line = line};
-                  w->v[slots[n++]] = (AirValue){.op = AIR_V128_FMA_ACCUM_MEM, .type = AIR_U64, .a = dst_a0, .b = p1_a0, .c = sp1, .aux = 4, .imm = 1, .line = line};
-                } else {
-                  unsigned t0 = slots[n++];
-                  w->v[t0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 32), .line = line};
-                  w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = p0_a0, .c = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
-                  unsigned t1 = slots[n++];
-                  w->v[t1] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 48), .line = line};
-                  w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t1, .b = p1_a0, .c = sp1, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+                if (use_rr) {
+                  /* Register-SSA 4xF32 dual mul-add/sub: zero stack scratch slots! */
                   int comb_op = dl[0].is_sub ? AIR_LANE_FSUB : AIR_LANE_FADD;
-                  if (!dl[0].accum) {
-                    w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = dst_a0, .b = t0, .c = t1, .aux = comb_op, .imm = 4, .line = line};
+                  unsigned sp0 = slots[n++];
+                  w->v[sp0] = (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_V128, .a = s0_id, .imm = 4, .line = line};
+                  unsigned sp1 = slots[n++];
+                  w->v[sp1] = (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_V128, .a = s1_id, .imm = 4, .line = line};
+                  unsigned vp0 = slots[n++];
+                  w->v[vp0] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = p0_a0, .line = line};
+                  unsigned vp1 = slots[n++];
+                  w->v[vp1] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = p1_a0, .line = line};
+                  unsigned m0 = slots[n++];
+                  w->v[m0] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128, .a = vp0, .b = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+                  unsigned m1 = slots[n++];
+                  w->v[m1] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128, .a = vp1, .b = sp1, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+                  unsigned res = slots[n++];
+                  w->v[res] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128, .a = m0, .b = m1, .aux = comb_op, .imm = 4, .line = line};
+                  if (dl[0].accum) {
+                    unsigned vd = slots[n++];
+                    w->v[vd] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = dst_a0, .line = line};
+                    unsigned acc = slots[n++];
+                    w->v[acc] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128, .a = vd, .b = res, .aux = AIR_LANE_FADD, .imm = 4, .line = line};
+                    res = acc;
+                  }
+                  w->v[slots[n++]] = (AirValue){.op = AIR_V128_STORE, .type = AIR_V128, .a = dst_a0, .b = res, .line = line};
+                } else {
+                  need_scratch = 1;
+                  unsigned sp0 = slots[n++];
+                  w->v[sp0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 0), .line = line};
+                  w->v[slots[n++]] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp0, .b = s0_id, .aux = 32 | 4, .line = line};
+                  w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp0, .b = sp0, .c = sp0, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
+                  unsigned sp1 = slots[n++];
+                  w->v[sp1] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 16), .line = line};
+                  w->v[slots[n++]] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp1, .b = s1_id, .aux = 32 | 4, .line = line};
+                  w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp1, .b = sp1, .c = sp1, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
+                  if (use_fma_dual) {
+                    /* Strict-IEEE 2x mul-add: dst += p0*sp0; dst += p1*sp1 (zero tmp scratch stalls). */
+                    w->v[slots[n++]] = (AirValue){.op = AIR_V128_FMA_ACCUM_MEM, .type = AIR_U64, .a = dst_a0, .b = p0_a0, .c = sp0, .aux = 4, .imm = 1, .line = line};
+                    w->v[slots[n++]] = (AirValue){.op = AIR_V128_FMA_ACCUM_MEM, .type = AIR_U64, .a = dst_a0, .b = p1_a0, .c = sp1, .aux = 4, .imm = 1, .line = line};
                   } else {
-                    w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = t0, .c = t1, .aux = comb_op, .imm = 4, .line = line};
-                    w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = dst_a0, .b = t0, .c = t0, .aux = AIR_LANE_FADD | AIR_LANE_ACCUMULATE, .imm = 4, .line = line};
+                    unsigned t0 = slots[n++];
+                    w->v[t0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 32), .line = line};
+                    w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = p0_a0, .c = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+                    unsigned t1 = slots[n++];
+                    w->v[t1] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 48), .line = line};
+                    w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t1, .b = p1_a0, .c = sp1, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+                    int comb_op = dl[0].is_sub ? AIR_LANE_FSUB : AIR_LANE_FADD;
+                    if (!dl[0].accum) {
+                      w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = dst_a0, .b = t0, .c = t1, .aux = comb_op, .imm = 4, .line = line};
+                    } else {
+                      w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = t0, .c = t1, .aux = comb_op, .imm = 4, .line = line};
+                      w->v[slots[n++]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = dst_a0, .b = t0, .c = t0, .aux = AIR_LANE_FADD | AIR_LANE_ACCUMULATE, .imm = 4, .line = line};
+                    }
                   }
                 }
                 packs++;
@@ -723,14 +766,26 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
               for (unsigned p = lo; p <= hi; p++)
                 if (dead[p - lo])
                   w->v[p] = (AirValue){.op = AIR_NOP, .type = AIR_U64};
-              unsigned sp0 = slots[0];
-              w->v[sp0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 0), .line = line};
-              w->v[slots[1]] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp0, .b = c_id, .aux = 32 | 4, .line = line};
-              w->v[slots[2]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp0, .b = sp0, .c = sp0, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
-              unsigned t0 = slots[3];
-              w->v[t0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 32), .line = line};
-              w->v[slots[4]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = src_a0, .c = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
-              w->v[slots[5]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = dst_a0, .b = t0, .c = t0, .aux = AIR_LANE_FADD | AIR_LANE_ACCUMULATE, .imm = 4, .line = line};
+              if (is_x64) {
+                /* Register-SSA 4xF32 mul-accum: zero stack scratch traffic! */
+                unsigned sp0 = slots[0], vs = slots[1], vd = slots[2], m0 = slots[3], sum = slots[4];
+                w->v[sp0] = (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_V128, .a = c_id, .imm = 4, .line = line};
+                w->v[vs]  = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = src_a0, .line = line};
+                w->v[vd]  = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = dst_a0, .line = line};
+                w->v[m0]  = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128, .a = vs, .b = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+                w->v[sum] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128, .a = vd, .b = m0, .aux = AIR_LANE_FADD, .imm = 4, .line = line};
+                w->v[slots[5]] = (AirValue){.op = AIR_V128_STORE, .type = AIR_V128, .a = dst_a0, .b = sum, .line = line};
+              } else {
+                need_scratch = 1;
+                unsigned sp0 = slots[0];
+                w->v[sp0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 0), .line = line};
+                w->v[slots[1]] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp0, .b = c_id, .aux = 32 | 4, .line = line};
+                w->v[slots[2]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp0, .b = sp0, .c = sp0, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
+                unsigned t0 = slots[3];
+                w->v[t0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 32), .line = line};
+                w->v[slots[4]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = src_a0, .c = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+                w->v[slots[5]] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = dst_a0, .b = t0, .c = t0, .aux = AIR_LANE_FADD | AIR_LANE_ACCUMULATE, .imm = 4, .line = line};
+              }
               packs++;
               i = hi;
               air_slp_f32_block_uses(w, b, uses);
@@ -877,17 +932,32 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                   w->v[rs] = (AirValue){.op = AIR_VGET, .type = pt, .imm = v_src, .line = line};
                   unsigned rc = w->nv++;
                   w->v[rc] = (AirValue){.op = AIR_VGET, .type = AIR_F32, .imm = v_c, .line = line};
-                  unsigned sp0 = w->nv++;
-                  w->v[sp0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 0), .line = line};
-                  w->v[w->nv++] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp0, .b = rc, .aux = 32 | 4, .line = line};
-                  w->v[w->nv++] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp0, .b = sp0, .c = sp0, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
-                  if (fma_ok) {
-                    w->v[w->nv++] = (AirValue){.op = AIR_V128_FMA_ACCUM_MEM, .type = AIR_U64, .a = rd, .b = rs, .c = sp0, .aux = 4, .imm = 1, .line = line};
+                  if (is_x64) {
+                    unsigned sp0 = w->nv++;
+                    w->v[sp0] = (AirValue){.op = AIR_V128_SPLAT_RR, .type = AIR_V128, .a = rc, .imm = 4, .line = line};
+                    unsigned vs = w->nv++;
+                    w->v[vs] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = rs, .line = line};
+                    unsigned vd = w->nv++;
+                    w->v[vd] = (AirValue){.op = AIR_V128_LOAD, .type = AIR_V128, .a = rd, .line = line};
+                    unsigned m0 = w->nv++;
+                    w->v[m0] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128, .a = vs, .b = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+                    unsigned sum = w->nv++;
+                    w->v[sum] = (AirValue){.op = AIR_V128_LANE_RR, .type = AIR_V128, .a = vd, .b = m0, .aux = AIR_LANE_FADD, .imm = 4, .line = line};
+                    w->v[w->nv++] = (AirValue){.op = AIR_V128_STORE, .type = AIR_V128, .a = rd, .b = sum, .line = line};
                   } else {
-                    unsigned t0 = w->nv++;
-                    w->v[t0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 32), .line = line};
-                    w->v[w->nv++] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = rs, .c = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
-                    w->v[w->nv++] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = rd, .b = t0, .c = t0, .aux = AIR_LANE_FADD | AIR_LANE_ACCUMULATE, .imm = 4, .line = line};
+                    need_scratch = 1;
+                    unsigned sp0 = w->nv++;
+                    w->v[sp0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 0), .line = line};
+                    w->v[w->nv++] = (AirValue){.op = AIR_STORE, .type = AIR_U64, .a = sp0, .b = rc, .aux = 32 | 4, .line = line};
+                    w->v[w->nv++] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = sp0, .b = sp0, .c = sp0, .aux = AIR_LANE_SPLAT, .imm = 4, .line = line};
+                    if (fma_ok) {
+                      w->v[w->nv++] = (AirValue){.op = AIR_V128_FMA_ACCUM_MEM, .type = AIR_U64, .a = rd, .b = rs, .c = sp0, .aux = 4, .imm = 1, .line = line};
+                    } else {
+                      unsigned t0 = w->nv++;
+                      w->v[t0] = (AirValue){.op = AIR_FRAME_ADDR, .type = AIR_U64, .imm = (uint64_t)(scratch + 32), .line = line};
+                      w->v[w->nv++] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = t0, .b = rs, .c = sp0, .aux = AIR_LANE_FMUL, .imm = 4, .line = line};
+                      w->v[w->nv++] = (AirValue){.op = AIR_V128_LANE_MEM, .type = AIR_U64, .a = rd, .b = t0, .c = t0, .aux = AIR_LANE_FADD | AIR_LANE_ACCUMULATE, .imm = 4, .line = line};
+                    }
                   }
                   unsigned tail_base = w->nv;
                   for (unsigned m = 0; m < tail_len; m++) {
@@ -942,7 +1012,8 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
     *w = (AirFunction){0};
     return 0;
   }
-  w->frame_size = (unsigned)(fsz + 64);
+  if (need_scratch)
+    w->frame_size = (unsigned)(fsz + 64);
   if (!air_valid(w)) {
     if (w->vars != f->vars) free((void *)w->vars);
     free(w->v); free(w->block);
