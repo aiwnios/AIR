@@ -127,7 +127,8 @@ int main(int argc,char **argv) {
   bool heavy=false; /* AOT heavy mode: Tier-3 bucket and aggressive caps */
   unsigned pic_level=0, opt_tier=0;
   int air_multi_address=0;
-  bool scalar_tbaa=false;
+  int scalar_tbaa=-1; /* -1: default on at -O2+ (-fno-strict-aliasing disables). */
+  int vector_aa=-1;   /* -1: default on at -O2+ (--no-air-vector-aa disables). */
   int shared_ssa=0,shared_licm=0,scoped_mem2reg=0,air_remat=0,air_cfg_thread=0,global_regalloc=0,air_strict_aliasing=0,air_skip_verify=-1;
   bool call_affinity=false;
   int var_home_reuse=0;
@@ -374,10 +375,10 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-icache-align16-cold-entry"))cir_options.x64_icache_cold16=false;
     else if(!strcmp(a,"--air-fn-layout"))cir_options.air_fn_layout=true;
     else if(!strcmp(a,"--no-air-fn-layout"))cir_options.air_fn_layout=false;
-    else if(!strcmp(a,"--air-vector-aa"))cir_options.vector_aa=true;
-    else if(!strcmp(a,"--no-air-vector-aa"))cir_options.vector_aa=false;
-    else if(!strcmp(a,"--air-tbaa")||!strcmp(a,"-fstrict-aliasing"))scalar_tbaa=true;
-    else if(!strcmp(a,"--no-air-tbaa")||!strcmp(a,"-fno-strict-aliasing"))scalar_tbaa=false;
+    else if(!strcmp(a,"--air-vector-aa"))vector_aa=1;
+    else if(!strcmp(a,"--no-air-vector-aa"))vector_aa=0;
+    else if(!strcmp(a,"--air-tbaa")||!strcmp(a,"-fstrict-aliasing"))scalar_tbaa=1;
+    else if(!strcmp(a,"--no-air-tbaa")||!strcmp(a,"-fno-strict-aliasing"))scalar_tbaa=0;
     else if(!strcmp(a,"--air-strict-aliasing"))air_strict_aliasing=1;
     else if(!strcmp(a,"--no-air-strict-aliasing"))air_strict_aliasing=-1;
     else if(!strcmp(a,"--air-skip-verify"))air_skip_verify=1;
@@ -1027,12 +1028,14 @@ int main(int argc,char **argv) {
      disable source TBAA for a TU containing any expanded spelling. GNU
      symbol alias declarations likewise fall back to the unknown class.
      This intentionally accepts false positives (ordinary variable names). */
-  if(scalar_tbaa)
+  bool tbaa_on=(scalar_tbaa>0||(scalar_tbaa<0&&opt_tier>=2));
+  bool vec_aa_on=(vector_aa>0||(vector_aa<0&&opt_tier>=2));
+  if(tbaa_on)
     for(size_t j=0;j<t.len;j++)if(t.data[j].kind==T_IDENT){
       const char *name=fe_spelling(t.data[j]);
       if(!strcmp(name,"may_alias")||!strcmp(name,"__may_alias__")||
          !strcmp(name,"alias")||!strcmp(name,"__alias__")){
-        scalar_tbaa=false;break;
+        tbaa_on=false;break;
       }
     }
   Var *program=fe_parse(&t,&o);
@@ -1052,12 +1055,10 @@ int main(int argc,char **argv) {
                       active_abi.preset==AIR_ABI_SYSV&&!o.x64_default_ms_abi&&!o.assembler_i386&&!o.holyc&&!o.jit&&
                       !kernel&&!debug&&!emit_llvm_ir&&!emit_wasm&&!emit_air_bc&&!cir_options.async_unwind,
                     .kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=2))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=opt_tier>=2?2048:96,.peel_loops=peel_loops,.trace_tails=trace_tails};
-  cir_options.vector_aa=cir_options.vector_aa&&o.target==FE_TARGET_X86_64&&
-    active_abi.preset==AIR_ABI_SYSV&&!o.x64_default_ms_abi&&!o.assembler_i386&&
+  cir_options.vector_aa=vec_aa_on&&!o.assembler_i386&&
     !o.holyc&&!o.jit&&!kernel&&!emit_air_bc&&!emit_llvm_ir&&!emit_wasm&&!dump_cir;
-  module.scalar_tbaa=scalar_tbaa&&cir_options.air_strict_aliasing&&
-    o.target==FE_TARGET_X86_64&&active_abi.preset==AIR_ABI_SYSV&&
-    !o.x64_default_ms_abi&&!o.assembler_i386&&!o.holyc&&!o.jit&&!kernel&&
+  module.scalar_tbaa=tbaa_on&&cir_options.air_strict_aliasing&&
+    !o.assembler_i386&&!o.holyc&&!o.jit&&!kernel&&
     !emit_air_bc&&!emit_llvm_ir&&!emit_wasm&&!dump_cir;
   module.inline_residency=module.inline_proven_callbacks&&cir_options.scoped_mem2reg&&inline_residency;
   /* Fast-scheduled C AOT may have is_aot == 0; never infer frontend

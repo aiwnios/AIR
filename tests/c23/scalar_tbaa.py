@@ -14,6 +14,7 @@ enable="--air-tbaa"
 disable="--no-air-tbaa"
 basic=r"""
 static int g;
+struct S { int count; double sum; float *ptr; };
 __attribute__((noinline)) double f(const double *p) {
     double before=*p;
     g=4;
@@ -30,9 +31,16 @@ __attribute__((noinline)) unsigned long width(const unsigned long *p) {
     h=4;
     return before+*p+h;
 }
+__attribute__((noinline)) double struct_tbaa(struct S *s, int *out) {
+    double before=s->sum;
+    *out=s->count+1;
+    return before+s->sum+(double)*out;
+}
 int main(void){
     double x=1.5; float y=0.f; unsigned long z=3;
-    return f(&x)!=7. || reverse(&y)!=8 || y!=2.f || width(&z)!=10;
+    struct S s={5, 2.5, &y}; int out=0;
+    return f(&x)!=7. || reverse(&y)!=8 || y!=2.f || width(&z)!=10 ||
+           struct_tbaa(&s,&out)!=11. || out!=6;
 }
 """
 # No undefined incompatible pointer access in this test. Signed/unsigned
@@ -129,12 +137,16 @@ with tempfile.TemporaryDirectory() as tmp:
             if shutil.which("clang"):execute("clang",tier,lang)
             default,_=build(cc,tier,lang)
             off,_=build(cc,tier,[enable,disable,*lang])
-            assert default==off,(name,tier,"default and off differ")
-            if stock:
-                old,_=build(stock,tier,lang)
-                assert off==old,(name,tier,"stock and off differ")
             active=[enable,*lang]
             on,log=build(cc,tier,active,env=trace)
+            # At -O2/-O3, TBAA defaults ON unless -fno-strict-aliasing is passed.
+            if tier in ("-O2","-O3") and not lang:
+                assert default==on,(name,tier,"default and on differ at -O2/-O3")
+            else:
+                assert default==off,(name,tier,"default and off differ")
+            if stock:
+                old,_=build(stock,tier,[disable,*lang])
+                assert off==old,(name,tier,"stock and off differ")
             # Last option must disable type tags without disabling restrict AA.
             no_proof,proof_log=build(cc,tier,[enable,"-fno-strict-aliasing"],env=trace)
             assert no_proof==off,(name,tier,"-fno-strict-aliasing differs from off")
@@ -144,6 +156,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert not re.search(r"TBAA .*?(?:loads|stores)=[1-9]",log)
             if name=="positive" and tier in ("-O2","-O3"):
                 assert re.search(r"TBAA f loads=[1-9]\d* stores=[1-9]",log),log
+                assert re.search(r"TBAA struct_tbaa loads=[1-9]\d* stores=[1-9]",log),log
                 assert on!=off,(tier,"no actual codegen impact")
                 assert on==build(cc,tier,["-fstrict-aliasing"])[0]
             execute(cc,tier,active)

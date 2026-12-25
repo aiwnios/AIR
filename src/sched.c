@@ -520,15 +520,14 @@ static int mem_may_alias(const AirAaFacts *aa, const MemAccess *a,
 static int mem_may_alias_counted(const AirAaFacts *aa, const MemAccess *a,
                                  const MemAccess *b, AirSchedStats *stats) {
   int may = mem_may_alias(aa, a, b);
-  if(aa&&air_aa_type_disjoint(a->tbaa_tag,b->tbaa_tag)){
-    /* Count tag-only proofs (not already-disjoint exact frame ranges). */
-    if(stats){
-      AirAaAccess x=a->acc,y=b->acc;x.type_tag=y.type_tag=0;
-      if(air_aa_access_may_alias(aa,&x,&y))stats->tbaa_edges_skipped++;
+  if (aa && !may && stats) {
+    if (air_aa_type_disjoint(a->tbaa_tag, b->tbaa_tag)) {
+      AirAaAccess x = a->acc, y = b->acc;
+      x.type_tag = y.type_tag = 0;
+      if (air_aa_access_may_alias(aa, &x, &y)) stats->tbaa_edges_skipped++;
     }
-    may=0;
+    stats->aa_edges_skipped++;
   }
-  if (aa && !may && stats) stats->aa_edges_skipped++;
   return may;
 }
 
@@ -3302,11 +3301,16 @@ static int schedule_window_apter64(const AirFunction *f,
         if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
           APTER_ADD_EDGE(loads[l].node, i, 0, 1);
-      /* Transitive collapse: an opaque store (unknown address, no alias proof
-       * or CIR hazard certificate) already depends on every prior load and
-       * store in the window, so later accesses only need an edge to this store.
-       * This keeps memory-heavy blocks O(N) instead of O(N^2). */
-      if (!cert && !ma.is_frame && (!aa || (!ma.acc.root_clean && !ma.acc.type_tag && !ma.tbaa_tag))) {
+      /* Transitive collapse is only sound when this store cannot be proven
+       * disjoint from ANY prior or future access:
+       *  - !cert && !ma.is_frame
+       *  - no AirAaFacts, or (!aa->frame_no_escape && !ma.acc.frame.known &&
+       *    !ma.acc.root && !ma.acc.type_tag && !ma.tbaa_tag).
+       * When aa->frame_no_escape is 1, even an opaque non-frame store is
+       * disjoint from private-frame entries and must not evict them. */
+      if (!cert && !ma.is_frame &&
+          (!aa || (!aa->frame_no_escape && !ma.acc.frame.known &&
+                   !ma.acc.root && !ma.acc.type_tag && !ma.tbaa_tag))) {
         nloads = 0;
         nstores = 0;
         stores[nstores++] = ma;
@@ -3895,9 +3899,11 @@ static int schedule_window_csr(const AirFunction *f, const AirAllocation *alloc,
         if (mem_may_alias_counted(aa, &ma, &loads[l], stats) &&
             sched_keep_alias_edge(cert, f, win_lo + loads[l].node, win_lo + i, stats))
           ok = dag_add_edge(&d, loads[l].node, i, 0);
-      /* Transitive collapse: opaque store subsumes all prior loads/stores,
-       * keeping large CSR windows O(N) instead of O(N^2) in edges and time. */
-      if (!cert && !ma.is_frame && (!aa || (!ma.acc.root_clean && !ma.acc.type_tag && !ma.tbaa_tag))) {
+      /* Transitive collapse is only sound when this store cannot be proven
+       * disjoint from ANY prior or future access (see Apter-64 comment). */
+      if (!cert && !ma.is_frame &&
+          (!aa || (!aa->frame_no_escape && !ma.acc.frame.known &&
+                   !ma.acc.root && !ma.acc.type_tag && !ma.tbaa_tag))) {
         nloads = 0;
         nstores = 0;
         stores[nstores++] = ma;

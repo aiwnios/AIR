@@ -1,13 +1,14 @@
-# Experimental C23 scalar TBAA and vector frame footprints
+# C23 TBAA and wide vector/small-memory AA
 
-Both experiments are source-native Linux x86-64 SysV opt-ins, disabled by default.
-Use `--air-tbaa` (or an explicit `-fstrict-aliasing`) and
-`--air-vector-aa` independently. `--no-air-tbaa` and
-`-fno-strict-aliasing` disable C type tags; ordinary restrict and frame
-facts remain governed by the existing `--[no-]air-strict-aliasing`.
-The scalar experiment requires the latter analysis (normally O2+).
-The vector option is a separate **byte-range AA** pilot, not C vector
-type-based aliasing.
+Both analyses are enabled by default in `aircc` at `-O2`/`-O3` across
+all native targets (disabled at `-O0`/`-O1`, and opt-in for non-C AIR
+producers). Use `--no-air-tbaa` or `-fno-strict-aliasing` to disable
+C type-based aliasing (matching GCC/Clang), and `--no-air-vector-aa` to
+disable wide-op byte-range/restrict AA; ordinary restrict and frame
+facts remain governed by `--[no-]air-strict-aliasing`.
+The vector option is a separate **byte-range and restrict-root AA**
+pass across `AIR_V128_*`, `AIR_V256_*`, and `AIR_MEM(SET|CPY|CMP)_SMALL`,
+not C vector type-based aliasing.
 
 ## Scalar source contract
 

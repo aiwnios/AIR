@@ -545,7 +545,7 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
 #define AIR_AA_C_SCALAR_TAG UINT32_C(0x80000000)
 #define AIR_AA_C_DECLARED   UINT32_C(0x40000000)
 enum { AIR_AA_C_INT16=1, AIR_AA_C_INT32, AIR_AA_C_INT64,
-       AIR_AA_C_FLOAT32, AIR_AA_C_FLOAT64 };
+       AIR_AA_C_FLOAT32, AIR_AA_C_FLOAT64, AIR_AA_C_PTR };
 static inline int air_aa_type_disjoint(uint32_t a,uint32_t b) {
   if(!a||!b)return 0;
   if((a|b)&AIR_AA_C_SCALAR_TAG) {
@@ -553,8 +553,8 @@ static inline int air_aa_type_disjoint(uint32_t a,uint32_t b) {
        !((a|b)&AIR_AA_C_DECLARED))return 0;
     uint32_t ac=a&~(AIR_AA_C_SCALAR_TAG|AIR_AA_C_DECLARED);
     uint32_t bc=b&~(AIR_AA_C_SCALAR_TAG|AIR_AA_C_DECLARED);
-    return ac>=AIR_AA_C_INT16&&ac<=AIR_AA_C_FLOAT64&&
-           bc>=AIR_AA_C_INT16&&bc<=AIR_AA_C_FLOAT64&&ac!=bc;
+    return ac>=AIR_AA_C_INT16&&ac<=AIR_AA_C_PTR&&
+           bc>=AIR_AA_C_INT16&&bc<=AIR_AA_C_PTR&&ac!=bc;
   }
   return a!=b;
 }
@@ -573,19 +573,21 @@ static inline int air_aa_type_disjoint(uint32_t a,uint32_t b) {
 static inline int air_aa_access_disjoint(const AirAaAccess *a,
                                          const AirAaAccess *b) {
   if (!a->width || !b->width) return 0;
-  if (air_aa_type_disjoint(a->type_tag,b->type_tag)) return 1;
-  if (a->frame.known && b->frame.known &&
-      !air_aa_ranges_overlap(a->frame, b->frame)) return 1;
+  /* Proven exact byte overlap (same frame interval or same root+offset) MUST
+   * override TBAA so explicit in-place reinterpretation never reorders. */
+  if (a->frame.known && b->frame.known)
+    return !air_aa_ranges_overlap(a->frame, b->frame);
   if ((a->frame_private && !b->frame.known) ||
       (b->frame_private && !a->frame.known)) return 1;
   if (a->root && b->root) {
+    if (a->root == b->root && a->exact && b->exact) {
+      return !air_aa_ranges_overlap((AirFrameRange){a->offset, a->width, 1},
+                                    (AirFrameRange){b->offset, b->width, 1});
+    }
     if (a->root != b->root && (a->is_store || b->is_store) &&
         a->root_clean && b->root_clean) return 1;
-    if (a->root == b->root && a->exact && b->exact &&
-        !air_aa_ranges_overlap((AirFrameRange){a->offset, a->width, 1},
-                               (AirFrameRange){b->offset, b->width, 1}))
-      return 1;
   }
+  if (air_aa_type_disjoint(a->type_tag, b->type_tag)) return 1;
   return 0;
 }
 
