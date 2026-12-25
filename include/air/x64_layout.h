@@ -482,8 +482,17 @@ static void x64_plan_scalar_arg_homes(const AirFunction *f, const AirAllocation 
     if (!a->last[i]) continue;
     const AirValue *v = &f->v[i];
     if (v->op != AIR_ARG) {
+      /* Entry prologue parameter-to-frame stores (AIR_FRAME_ADDR + AIR_STORE
+       * into a constant frame slot from an arg/imm) emit a direct [rbp+disp]
+       * store without clobbering any incoming ABI argument register. */
+      int entry_frame_store =
+          v->op == AIR_FRAME_ADDR ||
+          (v->op == AIR_STORE && v->a < f->nv &&
+           f->v[v->a].op == AIR_FRAME_ADDR && v->b < f->nv &&
+           (f->v[v->b].op == AIR_ARG || f->v[v->b].op == AIR_IMM));
       if (i < direct_end && v->op != AIR_IMM && v->op != AIR_NOP &&
-          v->op != AIR_VSET) direct_end = i;
+          v->op != AIR_VSET && !entry_frame_store)
+        direct_end = i;
       continue;
     }
     unsigned arg = (unsigned)v->imm;
