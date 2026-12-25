@@ -56,14 +56,18 @@ with tempfile.TemporaryDirectory() as work:
     run("gcc", "-O2", "unit.c", "driver.c", "-o", "ref")
     expected = run("./ref")
     for level in ("-O2", "-O3"):
-        env = dict(os.environ, AIR_CROSS_SSA="1", AIR_CROSS_SSA_TRACE="1")
-        proc = subprocess.run([cc, level, "--air-dom-gvn", "--air-simple-pre", "-c",
-                               "unit.c", "-o", "unit.o"], cwd=root, env=env,
-                              stderr=subprocess.PIPE, timeout=60, text=True)
-        if proc.returncode or not re.search(r"cross test applied=1 locals=[1-9]\d* phis=[1-9]", proc.stderr):
-            sys.exit(proc.stderr or "cross SSA did not run")
-        run("gcc", "-no-pie", "unit.o", "driver.c", "-o", "test")
-        assert run("./test") == expected, level
+        for mode in ("0", "1"):
+            env = dict(os.environ, AIR_CROSS_SSA="1", AIR_CROSS_SSA_TRACE="1",
+                       AIR_CROSS_SSA_ALLOC=mode)
+            proc = subprocess.run([cc, level, "--air-dom-gvn", "--air-simple-pre", "-c",
+                                   "unit.c", "-o", "unit.o"], cwd=root, env=env,
+                                  stderr=subprocess.PIPE, timeout=60, text=True)
+            if proc.returncode or not re.search(r"cross test applied=1 locals=[1-9]\d* phis=[1-9]", proc.stderr):
+                sys.exit(proc.stderr or "cross SSA did not run")
+            if mode == "1":
+                assert re.search(r"cross-alloc test allocated=1 .*residents=[1-9]", proc.stderr), proc.stderr
+            run("gcc", "-no-pie", "unit.o", "driver.c", "-o", "test")
+            assert run("./test") == expected, (level, mode)
 
     # A volatile access or indirect terminator excludes the entire function.
     for prefix in ("volatile U z=x; x=z;", "void *p=&&L; goto *p; L: ;"):
@@ -71,5 +75,5 @@ with tempfile.TemporaryDirectory() as work:
                                       prefix + body + "return x;}")
         for mode in ("0", "1"):
             run(cc, "-O2", "-std=gnu11", "-c", "guard.c", "-o", mode+".o",
-                env=dict(os.environ, AIR_CROSS_SSA=mode))
+                env=dict(os.environ, AIR_CROSS_SSA=mode, AIR_CROSS_SSA_ALLOC=mode))
         assert (root / "0.o").read_bytes() == (root / "1.o").read_bytes()
