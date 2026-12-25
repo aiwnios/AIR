@@ -44,8 +44,6 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
   AirSchedTarget tgt = air_sched_target_default(sched_target);
   tgt.hazard_certs = f->cir_hazard_certs;
   tgt.nhazard_certs = f->ncir_hazard_certs;
-  AirSchedStats stats = {0};
-  ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode, &stats);
   /* Read once per process: this runs for every RISC compile. */
   static int cir_trace = -1;
   int trace = __atomic_load_n(&cir_trace, __ATOMIC_RELAXED);
@@ -53,6 +51,9 @@ int air_compile_risc(int rv, AirFunction *f, AirMachineCode *out, AirRelocs *rel
     trace = getenv("AIR_SHARED_CIR_TRACE") != NULL;
     __atomic_store_n(&cir_trace, trace, __ATOMIC_RELAXED);
   }
+  AirSchedStats stats = {0};
+  ok = ok && air_schedule_with_target(f, &a, &tgt, sched_mode,
+                                      trace ? &stats : NULL);
   if (trace)
     fprintf(stderr, "risc-sched: cert_edges_skipped=%u blocks=%u reordered=%u\n",
             stats.cert_edges_skipped, stats.blocks_scheduled, stats.blocks_reordered);

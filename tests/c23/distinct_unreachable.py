@@ -17,17 +17,18 @@ unsigned mainlike(unsigned n){return assumed(n)+trapped(n)+zero(0);}
 unsigned side_assume(void){if(++seen>9)__builtin_unreachable();return seen;}
 ''')
     for opt in ('-O0','-O2','-O3'):
-        modes={'off':[],'on':['--air-distinct-unreachable'],'explicitoff':['--air-distinct-unreachable','--no-air-distinct-unreachable']}
+        modes={'off':['--no-air-distinct-unreachable'],'on':[],'expliciton':['--no-air-distinct-unreachable','--air-distinct-unreachable'],'explicitoff':['--air-distinct-unreachable','--no-air-distinct-unreachable']}
         for mode,flags in modes.items():
             cir=d/f'{mode}.cir'
             run([cc,opt,*flags,'--emit-cir',f,'-o',cir])
             text=cir.read_text()
             a=text.split('function @assumed(',1)[1].split('function @trapped(',1)[0]
             b=text.split('function @trapped(',1)[1].split('function @zero(',1)[0]
-            assert ('source_unreachable' in a)==(mode=='on'),a
+            assert ('source_unreachable' in a)==(mode in ('on','expliciton')),a
             assert 'source_unreachable' not in b and 'unreachable' in b,b
             run([cc,opt,*flags,'-c',f,'-o',d/f'{mode}.o'])
         assert (d/'off.o').read_bytes()==(d/'explicitoff.o').read_bytes()
+        assert (d/'on.o').read_bytes()==(d/'expliciton.o').read_bytes()
         harness=d/'harness.c'
         harness.write_text('''extern unsigned mainlike(unsigned),trapped(unsigned),pure_trap(unsigned),zero(unsigned),side_assume(void);
 int main(int argc,char **argv){if(argc>2)return pure_trap(10);if(argc>1)return trapped(10);if(zero(0)!=0)return 9;if(mainlike(3)!=9)return 8;return side_assume()!=1;}

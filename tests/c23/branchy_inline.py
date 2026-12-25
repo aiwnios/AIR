@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as d:
     p=Path(d); src=p/"case.c"; src.write_text(source)
     def run(*a):return sp.check_output([str(x) for x in a],text=True)
     ref=p/"ref"; run(gcc,"-O3",src,"-o",ref);run(ref)
-    for opts,on in ((["-O3"],False),(["-O2",flag],False),(["-O3",flag,"--no-air-inline-branchy"],False),(["-O3",flag,"-fno-inline"],False),(["-O3",flag],True)):
+    for opts,on in ((["-O3"],True),(["-O2",flag],False),(["-O3",flag,"--no-air-inline-branchy"],False),(["-O3",flag,"-fno-inline"],False),(["-O3",flag],True)):
         ir=p/"case.cir";run(cc,*opts,"--emit-cir","-o",ir,src)
         text=ir.read_text()
         def body(name):
@@ -89,6 +89,6 @@ with tempfile.TemporaryDirectory() as d:
             assert "@"+callee in body(name),(opts,name,body(name))
         exe=p/"app";run(cc,*opts,src,"-o",exe);run(exe)
         obj=p/"case.o";run(cc,*opts,"-c",src,"-o",obj)
-        if opts==["-O3"]: stock=obj.read_bytes()
-        if opts==["-O3",flag,"--no-air-inline-branchy"]: assert stock==obj.read_bytes()
+        if opts==["-O3"]: default_on=obj.read_bytes()
+        if opts==["-O3",flag]: assert default_on==obj.read_bytes()
 print("branchy inline options, direct pointer ABI, address paths and boundary checks passed")

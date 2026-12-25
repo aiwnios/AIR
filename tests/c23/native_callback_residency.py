@@ -85,8 +85,9 @@ with tempfile.TemporaryDirectory() as work:
  p=Path(work); c=p/'fixture.c';c.write_text(source)
  for tier in ('-O2','-O3'):
   oracle=p/'gcc';run(gcc,tier,c,'-o',oracle);expected=run(oracle)
-  for mode,flags in (('base',['--air-inline-proven-callbacks']),
+  for mode,flags in (('base',['--air-inline-proven-callbacks','--no-air-c-inline-residency']),
           ('res',['--air-inline-proven-callbacks','--air-c-inline-residency']),
+          ('default',[]),
           ('explicit-off',['--air-inline-proven-callbacks','--air-c-inline-residency','--no-air-c-inline-residency']),
           ('no-proven',['--air-c-inline-residency','--no-air-inline-proven-callbacks'])):
    exe=p/'app';run(cc,tier,*flags,c,'-o',exe);assert run(exe)==expected,(tier,mode)
@@ -97,7 +98,7 @@ with tempfile.TemporaryDirectory() as work:
     if mode!='no-proven':
      assert not re.search(r'call (?:\w+ )?@(?:closed|sibling|call_live|partial|escaped) ',body(text,name)),(mode,name,body(text,name))
    assert re.search(r'call (?:\w+ )?%',body(text,'ambiguous_owner'))
-   if mode=='res':
+   if mode in ('res','default'):
     # New upstream direct/forced inlining can already consume the inner home.
     # The closed private epoch still must be materially promoted by this pass.
     assert metrics['closed_owner'][1]>0,(tier,mode,metrics)
@@ -106,7 +107,10 @@ with tempfile.TemporaryDirectory() as work:
    if mode in ('base','explicit-off','no-proven'): assert not metrics,(tier,mode,metrics)
    obj=p/'fixture.o';run(cc,tier,*flags,'-c',c,'-o',obj)
    if mode=='base':baseline=obj.read_bytes()
-   if mode=='res':assert obj.read_bytes()!=baseline,(tier,mode,metrics)
+   if mode=='res':
+    res_bytes=obj.read_bytes()
+    assert res_bytes!=baseline,(tier,mode,metrics)
+   if mode=='default':assert obj.read_bytes()==res_bytes
    if mode=='explicit-off':assert obj.read_bytes()==baseline
    print(tier,mode,metrics,expected.decode().strip(),flush=True)
 print('callback-origin scoped residency: all GCC outputs and opt-outs match')

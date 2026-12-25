@@ -35,12 +35,15 @@ int main(int argc,char **argv){U a[384],b[384],state=0x9b5726837514ee28ULL;
   # Current upstream legacy branch fold conflates traps with assumptions. Test the
   # paired selector with genuine trap semantics via the separate explicit marker.
   common=[cc,opt,'--air-vplan-early-canonicalize','--air-distinct-unreachable']
-  off=d/'off.o';explicit=d/'explicit.o';on=d/'on.o';n=d/'negative.o'
-  run([*common,'-c',plain,'-o',off],env=env)
+  off=d/'off.o';explicit=d/'explicit.o';on=d/'on.o';n=d/'negative.o';default=d/'default.o'
+  run([*common,'--no-air-vplan-paired-reduce','-c',plain,'-o',off],env=env)
   run([*common,'--air-vplan-paired-reduce','--no-air-vplan-paired-reduce','-c',plain,'-o',explicit],env=env)
   assert off.read_bytes()==explicit.read_bytes()
   r=run([*common,'--air-vplan-paired-reduce','-c',plain,'-o',on],env=env)
   assert b'PAIR_PROOF' in r.stderr and b'shape=paired-reduce' in r.stderr,r.stderr
+  rdef=run([cc,opt,'-c',plain,'-o',default],env=env)
+  assert b'PAIR_PROOF' in rdef.stderr and b'shape=paired-reduce' in rdef.stderr,rdef.stderr
+  assert default.read_bytes()==on.read_bytes()
   r=run([*common,'--air-vplan-paired-reduce','-c',neg,'-o',n],env=env)
   assert b'PAIR_PROOF' not in r.stderr and b'shape=paired-reduce' not in r.stderr,r.stderr
   for obj in (off,on):

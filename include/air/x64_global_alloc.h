@@ -49,13 +49,12 @@ static int x64_units_add(X64UnitSet *us, X64Unit u) {
   return (int)us->n++;
 }
 
-static int x64_cmp_units(const void *pa, const void *pb) {
-  const X64Unit *a = *(const X64Unit *const *)pa;
-  const X64Unit *b = *(const X64Unit *const *)pb;
-  if (a->start != b->start) return a->start < b->start ? -1 : 1;
-  if (a->weight != b->weight) return a->weight > b->weight ? -1 : 1;
-  return a->value < b->value ? -1 : a->value > b->value;
+static inline int x64_unit_less(X64Unit *a, X64Unit *b) {
+  if (a->start != b->start) return a->start < b->start;
+  if (a->weight != b->weight) return a->weight > b->weight;
+  return a->value < b->value;
 }
+AIR_DEFINE_SORT(x64_sort_units, X64Unit *, x64_unit_less)
 
 /* Nearest call-class barrier at or after pos, or UINT_MAX. */
 static unsigned x64_next_call(const unsigned *calls, unsigned ncalls, unsigned pos) {
@@ -155,7 +154,8 @@ static void x64_color_spill_words(const AirFunction *f,AirAllocation *a,const in
   for(unsigned v=0;v<n;v++) if(a->spill[v]>=0) a->spill[v]=map[a->spill[v]];
   for(unsigned j=0;j<a->seg_count;j++) if(a->segments[j].spill>=0)
     a->segments[j].spill=map[a->segments[j].spill];
-  for(unsigned j=0;j<a->nmoves;j++) a->seg_moves[j].slot=map[a->seg_moves[j].slot];
+  for(unsigned j=0;j<a->nmoves;j++) if(a->seg_moves[j].slot>=0)
+    a->seg_moves[j].slot=map[a->seg_moves[j].slot];
   a->slots=count;
   free(mem);
 }
@@ -281,7 +281,7 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     us.end_head[us.u[i].end] = (int)i;
     order[i] = &us.u[i];
   }
-  qsort(order, us.n, sizeof *order, x64_cmp_units);
+  x64_sort_units(order, us.n);
 
   int holders[2][16];
   unsigned busy_g[16] = {0}, busy_x[16] = {0};
@@ -491,12 +491,49 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
   }
   unsigned *pieces = malloc((size_t)maxpieces * sizeof *pieces);
   if (!pieces) goto done;
+  int remat_on = (f->x64_opt_flags & AIR_X64_OPT_REMAT) != 0 &&
+                 !L->abi.explicit_profile && !f->x64_debug && !f->x64_cfi &&
+                 !f->nasms;
+  unsigned remat_budget = 1u << 20;
   for (unsigned v = 0; v < f->nv; v++) {
     unsigned np = 0;
     for (int q = piece_last[v]; q >= 0; q = us.u[q].prev) pieces[np++] = (unsigned)q;
     /* reverse into start order */
     for (unsigned i = 0; i < np / 2; i++) {
       unsigned t = pieces[i]; pieces[i] = pieces[np - 1 - i]; pieces[np - 1 - i] = t;
+    }
+    /* Guarded immutable-address rematerialization parity for the global
+     * allocator: if a one-instruction flag-preserving address (FRAME_ADDR,
+     * DATA_ADDR, SHORT_ADDR, LADDR, ABS_ADDR32) would spill or bridge across
+     * a call/hole, recompute it instead of allocating a stack slot & saving. */
+    int need_spill = 0;
+    for (unsigned j = 0; j < np; j++)
+      if (us.u[pieces[j]].spill >= 0) { need_spill = 1; break; }
+    if (!need_spill && np >= 2) {
+      for (unsigned j = 1; j < np; j++) {
+        X64Unit *pa = &us.u[pieces[j - 1]], *pb = &us.u[pieces[j]];
+        int hole = pb->start > pa->end;
+        int callsplit = pa->save_at && pb->start == pa->end;
+        int survives = pa->reg >= 0 && !air_is_float_type(f->v[v].type) &&
+                       (cs_mask & (1u << (unsigned)pa->reg));
+        if (pb->reg != pa->reg || hole || (callsplit && !survives)) {
+          need_spill = 1;
+          break;
+        }
+      }
+    }
+    int can_remat = 0;
+    if (remat_on && need_spill && a->spill[v] == -1 &&
+        f->v[v].op != AIR_PIN_ADDR && x64_remat_cost(f, v) &&
+        remat_budget >= f->nv + f->nb) {
+      remat_budget -= f->nv + f->nb;
+      if (!x64_remat_blocked(f, v)) can_remat = 1;
+    }
+    if (can_remat) {
+      for (unsigned j = 0; j < np; j++)
+        if (us.u[pieces[j]].reg < 0 && us.u[pieces[j]].spill >= 0)
+          us.u[pieces[j]].spill = X64_REMAT;
+      L->remat_values++;
     }
     /* A value can have several homes over its lifetime. A save before a
        reload is enough to bridge any change; the spill slot is the only
@@ -507,15 +544,14 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
       int hole = pb->start > pa->end;
       int callsplit = pa->save_at && pb->start == pa->end;
       int survives = pa->reg >= 0 && !air_is_float_type(f->v[v].type) && (cs_mask & (1u << (unsigned)pa->reg));
-      int store = !backed && pa->reg >= 0 &&
+      int store = !can_remat && !backed && pa->reg >= 0 &&
                   (pb->reg != pa->reg || hole || (callsplit && !survives));
       int load = pb->reg >= 0 &&
                  (pb->reg != pa->reg || hole || (callsplit && !survives));
       if (!store && !load) continue;
       if(store) backed=1; /* immutable SSA: one save feeds later reloads */
-      int slot = slot_of[v];
-      if (slot < 0) slot_of[v] = (int)nslots++;
-      slot = slot_of[v];
+      int slot = can_remat ? X64_REMAT : slot_of[v];
+      if (!can_remat && slot < 0) slot = slot_of[v] = (int)nslots++;
       unsigned spos = callsplit ? pa->save_at : pa->end;
       if (store || load) {
         if (npend + 2 > pend_cap) {

@@ -997,10 +997,11 @@ static int x64_multi_commit(const AirFunction *f, AirAllocation *a, X64Layout *L
   return 1;
 }
 
-static int x64_multi_cmp(const void *pa,const void *pb) {
-  const X64MultiAddress *a=pa,*b=pb;
-  return a->at<b->at ? -1 : a->at>b->at;
+#include "sort.h"
+static inline int x64_multi_less(X64MultiAddress a, X64MultiAddress b) {
+  return a.at < b.at;
 }
+AIR_DEFINE_SORT(x64_sort_multi_addresses, X64MultiAddress, x64_multi_less)
 static const X64MultiAddress *x64_multi_address_at(const X64Layout *L,unsigned at) {
   unsigned lo=0,hi=L->n_multi_addresses;
   while(lo<hi) {
@@ -1075,7 +1076,7 @@ static void x64_plan_multi_addresses(const AirFunction *f, AirAllocation *a, X64
     }
   }
 done:
-  qsort(L->multi_addresses,L->n_multi_addresses,sizeof *L->multi_addresses,x64_multi_cmp);
+  x64_sort_multi_addresses(L->multi_addresses, L->n_multi_addresses);
 }
 
 static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
@@ -1762,6 +1763,15 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
     graph_done = x64_graph_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
                                     avail_cs, n_cs, incoming_gpr_mask,
                                     incoming_xmm_mask, leaf_reserved);
+  {
+    static int alloc_census = -1;
+    if (alloc_census < 0) alloc_census = getenv("AIR_ALLOC_CENSUS") != NULL;
+    if (alloc_census)
+      fprintf(stderr, "ALLOC_CENSUS kind=%s nv=%u nb=%u slots=%u remats=%u moves=%u\n",
+              global_alloc ? (regions ? "global_region" : "global")
+                           : (graph_done ? "graph" : "local"),
+              f->nv, f->nb, a->slots, L->remat_values, a->nmoves);
+  }
 
   X64ClobberRecord *clobber_records = NULL;
   if (!global_alloc || regions) {
@@ -2344,6 +2354,9 @@ static inline int32_t x64_spill_disp(const X64Layout *L, int slot) {
 }
 
 /* Home changes scheduled for one value position: saves run before reloads. */
+static unsigned x64_remat_gpr(X64Stream *s, const AirFunction *f,
+                              const X64Layout *L, unsigned id, unsigned scratch);
+
 static inline int x64_run_seg_moves(X64Stream *s, const AirFunction *f,
                                      const AirAllocation *a, const X64Layout *L,
                                      unsigned pos) {
@@ -2353,8 +2366,14 @@ static inline int x64_run_seg_moves(X64Stream *s, const AirFunction *f,
     const AirSegMove *m = &a->seg_moves[j];
     int fpr = air_is_float_type(f->v[m->value].type);
     if (m->load) {
-      if (fpr) x64_movsd_load(s, (unsigned)m->reg, 5 /* rbp */, x64_spill_disp(L, m->slot));
-      else x64_load_mem(s, (unsigned)m->reg, 5 /* rbp */, x64_spill_disp(L, m->slot), 8, 0);
+      if (m->slot == X64_REMAT) {
+        (void)x64_remat_gpr(s, f, L, m->value, (unsigned)m->reg);
+        if (s->failed) return 0;
+      } else if (fpr) {
+        x64_movsd_load(s, (unsigned)m->reg, 5 /* rbp */, x64_spill_disp(L, m->slot));
+      } else {
+        x64_load_mem(s, (unsigned)m->reg, 5 /* rbp */, x64_spill_disp(L, m->slot), 8, 0);
+      }
     } else {
       if (fpr) x64_movsd_store(s, 5 /* rbp */, x64_spill_disp(L, m->slot), (unsigned)m->reg);
       else x64_store_mem(s, 5 /* rbp */, x64_spill_disp(L, m->slot), (unsigned)m->reg, 8);

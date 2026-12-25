@@ -139,7 +139,7 @@ with tempfile.TemporaryDirectory() as work:
     td=Path(work)
     run(td,'optimized',src,['-O2'],True)
     run(td,'proven_callback_negative_controls',src,['-O2','--air-inline-proven-callbacks'],True)
-    run_forced(td,'forced_default',['-O2'],True,False)
+    run_forced(td,'forced_default',['-O2'],True,True)
     run_forced(td,'forced_on',['-O2','--air-inline-proven-callbacks'],True,True)
     run_forced(td,'forced_o3',['-O3','--air-inline-proven-callbacks'],True,True)
     run_forced(td,'forced_explicit_off',['-O2','--air-inline-proven-callbacks','--no-air-inline-proven-callbacks'],True,False)
