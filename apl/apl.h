@@ -89,6 +89,9 @@ typedef enum {
   APL_N_DERIVED2,   /* dyadic operator:  f.g  ∘.g  f⍤r  f∘g  A∘f  f∘B */
   APL_N_TRAIN2,     /* 2-train atop: (f g) */
   APL_N_TRAIN3,     /* 3-train fork or A-train: (f g h) or (A g h) */
+  APL_N_DFN,        /* dfn `{ body }` (a = body root, flags = 0) */
+  APL_N_GUARD,      /* dfn guard `cond : result` (a = cond, b = result) */
+  APL_N_DFN_ARG,    /* dfn arg: flags 0=⍵/w, 1=⍺/a, 2=∇/rec self-fn */
 
   /* Function applications */
   APL_N_MONAD,      /* fn y */
@@ -131,6 +134,8 @@ typedef enum {
   APL_P_RIGHT,      /* ⊢ right identity / right */
   APL_P_LEFT,       /* ⊣ left  identity / left */
   APL_P_FIRST,      /* ⊃ first first element */
+  APL_P_GRADE_UP,   /* ⍋ grade     grade up (ascending permutation) */
+  APL_P_GRADE_DOWN, /* ⍒ gradedown grade down (descending permutation) */
   APL_P_COMPRESS,   /* / (dyadic with array left operand: replicate/compress) */
   APL_P_COMPRESS1,  /* ⌿ (dyadic first-axis replicate/compress) */
 } AplPrim;
@@ -205,12 +210,33 @@ typedef struct {
   uint64_t jit_compiles;
   uint64_t jit_cache_hits;
   uint64_t jit_runs;
+  uint64_t simd_runs;
+  uint64_t rank_runs;
   uint64_t ref_fallbacks;
   uint64_t fused_ops;
   double compile_ms;
 } AplStats;
 
 #define APL_BLOOM_WORDS 64
+#define APL_MAX_DFN_DEPTH 64
+#define APL_MAX_DFN_LOCALS 16
+
+typedef struct {
+  const char *name;
+  uint32_t hash;
+  AplArray val;
+} AplDfnLocal;
+
+/* Flat call frame for dfn execution (zero heap-chased scope chains). */
+typedef struct {
+  const AplAst *ast;
+  AplExprId dfn_id;
+  AplArray omega;
+  AplArray alpha;
+  bool has_alpha;
+  uint8_t nlocals;
+  AplDfnLocal locals[APL_MAX_DFN_LOCALS];
+} AplDfnFrame;
 
 typedef struct AplCtx {
   /* Open-addressed workspace bindings + 32-bit blocked Bloom filter. */
@@ -222,6 +248,11 @@ typedef struct AplCtx {
   AplKernelEntry *kernels;
   uint32_t kernel_cap, kernel_len;
   uint32_t kernel_bloom[APL_BLOOM_WORDS];
+
+  /* Flat dfn lexical call stack (allocated lazily on first dfn call). */
+  AplDfnFrame *dfn_stack;
+  uint32_t dfn_depth;
+  bool dfn_returned;
 
   /* Language & codegen policy. */
   int io;                /* ⎕IO index origin: 0 (default) or 1 */
@@ -290,6 +321,10 @@ AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx,
                        AplArray *out);
 AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
                           int axis, AplArray *out);
+AplStatus apl_op_grade(AplCtx *ctx, const AplArray *y, bool descending,
+                       AplArray *out);
+AplStatus apl_op_index_of(AplCtx *ctx, const AplArray *x, const AplArray *y,
+                          AplArray *out);
 
 /* Parser (parse.c) */
 void apl_ast_dispose(AplAst *ast);
@@ -305,6 +340,10 @@ AplStatus apl_eval_line(AplCtx *ctx, const char *src, AplArray *out,
 AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
                            AplArray *out, bool *handled);
 void apl_jit_cache_dispose(AplCtx *ctx);
+
+/* Interactive terminal REPL & refcard (repl.c) */
+void apl_print_refcard(FILE *out);
+int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool));
 
 #ifdef __cplusplus
 }

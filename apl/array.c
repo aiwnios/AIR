@@ -7,6 +7,7 @@
  * sources (iota, literals, bool) so the AIR JIT can prove overflow-free I64
  * loops without per-element checks. */
 #include "apl.h"
+#include "air/sort.h"
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -56,6 +57,7 @@ void apl_ctx_dispose(AplCtx *ctx) {
     else apl_release(&ctx->vars[i].val);
   }
   free(ctx->vars);
+  free(ctx->dfn_stack);
   memset(ctx, 0, sizeof *ctx);
 }
 
@@ -892,6 +894,216 @@ AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
     out->owner->lo = y->owner->lo;
     out->owner->hi = y->owner->hi;
   }
+  return APL_OK;
+}
+
+/* ---- Grade Up (⍋) & Grade Down (⍒) via stable AIR_DEFINE_SORT ---- */
+
+typedef struct { int64_t v; uint64_t idx; } AplGradeI64;
+typedef struct { double  v; uint64_t idx; } AplGradeF64;
+typedef struct {
+  const AplArray *arr;
+  uint64_t row_len;
+  uint64_t idx;
+} AplGradeRow;
+
+#define APL_GI64_ASC(a, b)  ((a).v < (b).v)
+#define APL_GI64_DESC(a, b) ((a).v > (b).v)
+#define APL_GF64_ASC(a, b)  ((a).v < (b).v)
+#define APL_GF64_DESC(a, b) ((a).v > (b).v)
+
+static inline int apl_grade_row_cmp(const AplGradeRow *a, const AplGradeRow *b) {
+  const AplArray *arr = a->arr;
+  uint64_t rl = a->row_len;
+  uint64_t ba = a->idx * rl, bb = b->idx * rl;
+  if (arr->elem == APL_F64) {
+    for (uint64_t j = 0; j < rl; ++j) {
+      double va = apl_read_f64_at(arr, (int64_t)apl_linear_to_offset(arr, ba + j));
+      double vb = apl_read_f64_at(arr, (int64_t)apl_linear_to_offset(arr, bb + j));
+      if (va < vb) return -1;
+      if (va > vb) return 1;
+    }
+  } else {
+    for (uint64_t j = 0; j < rl; ++j) {
+      int64_t va = apl_read_i64_at(arr, (int64_t)apl_linear_to_offset(arr, ba + j));
+      int64_t vb = apl_read_i64_at(arr, (int64_t)apl_linear_to_offset(arr, bb + j));
+      if (va < vb) return -1;
+      if (va > vb) return 1;
+    }
+  }
+  return 0;
+}
+
+#define APL_GROW_ASC(a, b)  (apl_grade_row_cmp(&(a), &(b)) < 0)
+#define APL_GROW_DESC(a, b) (apl_grade_row_cmp(&(a), &(b)) > 0)
+
+AIR_DEFINE_SORT(apl_sort_i64_asc,  AplGradeI64, APL_GI64_ASC)
+AIR_DEFINE_SORT(apl_sort_i64_desc, AplGradeI64, APL_GI64_DESC)
+AIR_DEFINE_SORT(apl_sort_f64_asc,  AplGradeF64, APL_GF64_ASC)
+AIR_DEFINE_SORT(apl_sort_f64_desc, AplGradeF64, APL_GF64_DESC)
+AIR_DEFINE_SORT(apl_sort_row_asc,  AplGradeRow, APL_GROW_ASC)
+AIR_DEFINE_SORT(apl_sort_row_desc, AplGradeRow, APL_GROW_DESC)
+
+AplStatus apl_op_grade(AplCtx *ctx, const AplArray *y, bool descending,
+                       AplArray *out) {
+  if (y->rank == 0)
+    return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: grade requires rank >= 1");
+  uint64_t n = y->extent[0];
+  uint64_t ext[1] = {n};
+  AplStatus st = apl_alloc(ctx, APL_I64, 1, ext, out);
+  if (st != APL_OK) return st;
+  if (n == 0) return APL_OK;
+  int64_t *dst = (int64_t *)out->owner->data;
+  int64_t io = (int64_t)ctx->io;
+
+  if (y->rank == 1) {
+    if (y->elem == APL_F64) {
+      AplGradeF64 *tmp = (AplGradeF64 *)malloc((size_t)n * sizeof *tmp);
+      if (!tmp) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
+      for (uint64_t i = 0; i < n; ++i)
+        tmp[i] = (AplGradeF64){apl_read_f64_at(y, (int64_t)apl_linear_to_offset(y, i)), i};
+      if (descending) apl_sort_f64_desc(tmp, (size_t)n);
+      else apl_sort_f64_asc(tmp, (size_t)n);
+      for (uint64_t i = 0; i < n; ++i) dst[i] = (int64_t)tmp[i].idx + io;
+      free(tmp);
+    } else {
+      AplGradeI64 *tmp = (AplGradeI64 *)malloc((size_t)n * sizeof *tmp);
+      if (!tmp) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
+      for (uint64_t i = 0; i < n; ++i)
+        tmp[i] = (AplGradeI64){apl_read_i64_at(y, (int64_t)apl_linear_to_offset(y, i)), i};
+      if (descending) apl_sort_i64_desc(tmp, (size_t)n);
+      else apl_sort_i64_asc(tmp, (size_t)n);
+      for (uint64_t i = 0; i < n; ++i) dst[i] = (int64_t)tmp[i].idx + io;
+      free(tmp);
+    }
+  } else {
+    uint64_t row_len = y->count / n;
+    AplGradeRow *tmp = (AplGradeRow *)malloc((size_t)n * sizeof *tmp);
+    if (!tmp) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
+    for (uint64_t i = 0; i < n; ++i)
+      tmp[i] = (AplGradeRow){y, row_len, i};
+    if (descending) apl_sort_row_desc(tmp, (size_t)n);
+    else apl_sort_row_asc(tmp, (size_t)n);
+    for (uint64_t i = 0; i < n; ++i) dst[i] = (int64_t)tmp[i].idx + io;
+    free(tmp);
+  }
+  out->owner->range_known = 1;
+  out->owner->lo = io;
+  out->owner->hi = io + (int64_t)n - 1;
+  return APL_OK;
+}
+
+/* ---- Dyadic Index-Of (X ⍳ Y): flat open-addressed table + 32-bit Bloom ---- */
+
+static inline uint64_t apl_canon_f64_bits(double v) {
+  /* Dyalog treats -0.0 and +0.0 as numerically identical keys. */
+  if (v == 0.0) v = 0.0;
+  uint64_t bits = 0;
+  memcpy(&bits, &v, sizeof bits);
+  return bits;
+}
+
+static inline uint64_t apl_mix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= UINT64_C(0xBF58476D1CE4E5B9);
+  x ^= x >> 27;
+  x *= UINT64_C(0x94D049BB133111EB);
+  x ^= x >> 31;
+  return x;
+}
+
+typedef struct {
+  uint64_t key;
+  uint64_t idx_plus1; /* 0 = empty slot; otherwise 1-based first match in X */
+} AplIdxSlot;
+
+AplStatus apl_op_index_of(AplCtx *ctx, const AplArray *x, const AplArray *y,
+                          AplArray *out) {
+  if (x->rank != 1)
+    return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: dyadic index-of requires rank-1 left argument");
+  AplStatus st = apl_alloc(ctx, APL_I64, y->rank, y->extent, out);
+  if (st != APL_OK) return st;
+  if (y->count == 0) return APL_OK;
+  int64_t *dst = (int64_t *)out->owner->data;
+  int64_t io = (int64_t)ctx->io;
+  uint64_t nx = x->extent[0];
+  int64_t miss = (int64_t)nx + io;
+
+  if (nx == 0) {
+    for (uint64_t i = 0; i < y->count; ++i) dst[i] = miss;
+    out->owner->range_known = 1;
+    out->owner->lo = miss;
+    out->owner->hi = miss;
+    return APL_OK;
+  }
+
+  /* Integer-exact mode when neither operand is F64; otherwise canonical double
+   * bits so 3 and 3.0 match identically. */
+  bool int_mode = (x->elem != APL_F64 && y->elem != APL_F64);
+
+  /* Flat power-of-2 open-addressed hash table (<= 50% load) guarded by an array
+   * of 32-bit blocked Bloom filters for O(1) miss rejection. */
+  size_t cap = 16;
+  while (cap < (size_t)nx * 2u) cap <<= 1;
+  size_t mask = cap - 1;
+  size_t bwords = cap / 8;
+  if (bwords < 8) bwords = 8;
+  size_t bmask = bwords - 1;
+
+  AplIdxSlot *tab = (AplIdxSlot *)calloc(cap, sizeof *tab);
+  uint32_t *bloom = (uint32_t *)calloc(bwords, sizeof *bloom);
+  if (!tab || !bloom) {
+    free(tab); free(bloom); apl_release(out);
+    return apl_set_err(ctx, APL_ERR_OOM, "WS FULL: index-of table OOM");
+  }
+
+  for (uint64_t i = 0; i < nx; ++i) {
+    int64_t off = (int64_t)apl_linear_to_offset(x, i);
+    uint64_t key = int_mode ? (uint64_t)apl_read_i64_at(x, off)
+                            : apl_canon_f64_bits(apl_read_f64_at(x, off));
+    uint64_t h = apl_mix64(key);
+    uint32_t bm = (1u << (h & 31u)) | (1u << ((h >> 5) & 31u));
+    bloom[(h >> 10) & bmask] |= bm;
+    size_t slot = (size_t)h & mask;
+    for (;;) {
+      if (!tab[slot].idx_plus1) {
+        tab[slot].key = key;
+        tab[slot].idx_plus1 = i + 1;
+        break;
+      }
+      if (tab[slot].key == key) break; /* Dyalog: keep FIRST occurrence in X */
+      slot = (slot + 1) & mask;
+    }
+  }
+
+  for (uint64_t i = 0; i < y->count; ++i) {
+    int64_t off = (int64_t)apl_linear_to_offset(y, i);
+    uint64_t key = int_mode ? (uint64_t)apl_read_i64_at(y, off)
+                            : apl_canon_f64_bits(apl_read_f64_at(y, off));
+    uint64_t h = apl_mix64(key);
+    uint32_t bm = (1u << (h & 31u)) | (1u << ((h >> 5) & 31u));
+    if ((bloom[(h >> 10) & bmask] & bm) != bm) {
+      dst[i] = miss;
+      continue;
+    }
+    size_t slot = (size_t)h & mask;
+    int64_t res = miss;
+    for (;;) {
+      if (!tab[slot].idx_plus1) break;
+      if (tab[slot].key == key) {
+        res = (int64_t)(tab[slot].idx_plus1 - 1) + io;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+    dst[i] = res;
+  }
+
+  free(tab);
+  free(bloom);
+  out->owner->range_known = 1;
+  out->owner->lo = io;
+  out->owner->hi = miss;
   return APL_OK;
 }
 

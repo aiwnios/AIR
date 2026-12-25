@@ -1749,9 +1749,16 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
 
   /* Opt-in whole-function linear scan. It fills the same reg/spill/
    * saved_gprs/slots fields as the scan below and declines (returning 0)
-   * without touching them when the function does not fit the model. */
+   * without touching them when the function does not fit the model.
+   * Global/graph allocators currently emit 8-byte movsd bridges for XMM
+   * spills, so functions carrying 128-bit AIR_V128 SSA values stay on the
+   * block-local allocator where V128 spills receive aligned 16-byte homes. */
+  int has_v128_val = 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    if (f->v[i].type == AIR_V128) { has_v128_val = 1; break; }
+  }
   unsigned char *regions=NULL;
-  int global_alloc = (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) != 0 &&
+  int global_alloc = !has_v128_val && (f->x64_opt_flags & AIR_X64_OPT_GLOBAL_REGALLOC) != 0 &&
       x64_global_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
                           cs_ssa, n_cs_ssa, leaf_vars, &leaf_reserved, incoming_gpr_mask, &regions);
   if (global_alloc) {
@@ -1763,7 +1770,7 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
    * saved_gprs/slots fields as the scan below and declines (returning 0)
    * without touching them when the function does not fit the model. */
   int graph_done = 0;
-  if (!global_alloc && (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC))
+  if (!has_v128_val && !global_alloc && (f->x64_opt_flags & AIR_X64_OPT_GRAPH_REGALLOC))
     graph_done = x64_graph_allocate(f, a, L, gpr_pool, ngpr, xmm_pool, nxmm,
                                     avail_cs, n_cs, incoming_gpr_mask,
                                     incoming_xmm_mask, leaf_reserved);
@@ -2099,7 +2106,9 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         if (v->op == AIR_COPY || v->op == AIR_FNEG || v->op == AIR_FABS ||
             v->op == AIR_FSQRT || v->op == AIR_FCONVERT ||
             v->op == AIR_FADD || v->op == AIR_FSUB ||
-            v->op == AIR_FMUL || v->op == AIR_FDIV) {
+            v->op == AIR_FMUL || v->op == AIR_FDIV ||
+            v->op == AIR_V128_LANE_RR ||
+            (v->op == AIR_V128_SPLAT_RR && air_is_xmm_type(f->v[v->a].type))) {
           unsigned cand = v->a;
           int r = a->reg[cand];
           if (r >= 0 && a->last[cand] == i + 1 &&
@@ -2201,6 +2210,11 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
         if (x64_remat_eligible(f, a, i)) {
           a->spill[i] = X64_REMAT;
           L->remat_values++;
+        } else if (v->type == AIR_V128) {
+          /* Reserve two aligned 8-byte slots so 128-bit spills never truncate. */
+          if (slots & 1u) slots++;
+          a->spill[i] = (int)slots;
+          slots += 2;
         } else {
           a->spill[i] = (int)(slots++);
         }
@@ -2773,8 +2787,23 @@ static unsigned x64_read_xmm(X64Stream *s, const AirFunction *f,
     x64_movq_i2f(s, scratch_xmm, L->tmp0, f->use_avx);
     return scratch_xmm;
   }
-  x64_movsd_load(s, scratch_xmm, 5 /* rbp */, x64_spill_disp(L, spill));
+  if (f->v[id].type == AIR_V128) {
+    x64_movdqu_ldst(s, scratch_xmm, 5 /* rbp */, x64_spill_disp(L, spill), 0);
+  } else {
+    x64_movsd_load(s, scratch_xmm, 5 /* rbp */, x64_spill_disp(L, spill));
+  }
   return scratch_xmm;
+}
+
+static inline void x64_store_result_v128(X64Stream *s, const AirAllocation *a,
+                                         const X64Layout *L, unsigned id, unsigned xmm) {
+  int home, spill;
+  air_home_at(a, id, s->value_pos, &home, &spill);
+  if (home >= 0) {
+    x64_movapd(s, (unsigned)home, xmm);
+  } else if (spill >= 0) {
+    x64_movdqu_ldst(s, xmm, 5 /* rbp */, x64_spill_disp(L, spill), 1);
+  }
 }
 
 static inline void x64_store_result_gpr(X64Stream *s, const AirAllocation *a,
@@ -3650,6 +3679,7 @@ static inline int x64_op_uses_legacy_sse(const AirFunction *f, const AirValue *v
   case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U: case AIR_FCONVERT:
   case AIR_BITCAST_I2F: case AIR_BITCAST_F2I:
   case AIR_V128_LOAD: case AIR_V128_STORE: case AIR_V128_BIN_RR:
+  case AIR_V128_LANE_RR: case AIR_V128_SPLAT_RR:
   case AIR_V128_BIN_MEM: case AIR_V128_LANE_MEM: case AIR_V128_FMA_ACCUM_MEM:
   case AIR_X64_V128_CMP: case AIR_X64_V128_MOVEMASK:
   case AIR_X64_V128_SHR_BYTES: case AIR_X64_V128_MOVNTDQ:
@@ -4229,7 +4259,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
           unsigned src = x64_read_xmm(s, f, a, L, v->a, dst);
           x64_movapd(s, dst, src);
-          x64_store_result_xmm(s, a, L, i, dst);
+          if (v->type == AIR_V128) x64_store_result_v128(s, a, L, i, dst);
+          else x64_store_result_xmm(s, a, L, i, dst);
         } else {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
           unsigned src = x64_read_gpr(s, f, a, L, v->a, dst);
@@ -4253,7 +4284,8 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           } else {
             x64_movsd_load(s, dst, 5 /* rbp */, x64_var_disp(L, a->var_slot[vid]));
           }
-          x64_store_result_xmm(s, a, L, i, dst);
+          if (v->type == AIR_V128) x64_store_result_v128(s, a, L, i, dst);
+          else x64_store_result_xmm(s, a, L, i, dst);
         } else {
           unsigned dst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : L->tmp0;
           if (a->var_reg[vid] >= 0) {
@@ -5753,7 +5785,7 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
         unsigned addr=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
         x64_movdqu_ldst(s,dst,addr,0,0);
-        x64_store_result_xmm(s,a,L,i,dst);
+        x64_store_result_v128(s,a,L,i,dst);
         break;
       }
       case AIR_V128_STORE: {
@@ -5770,6 +5802,76 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
         x64_pd_op(s,code[v->aux],x,y);
         x64_movdqu_ldst(s,x,addr,0,1);
         x64_store_result_gpr(s,a,L,i,addr);
+        break;
+      }
+      case AIR_V128_LANE_RR: {
+        /* 2-address SSE2 register-SSA lane op: preserve rhs if dst aliases it. */
+        unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
+        unsigned lhs=x64_read_xmm(s,f,a,L,v->a,dst);
+        unsigned rhs=x64_read_xmm(s,f,a,L,v->b,x64_xmm_tmp1);
+        if (dst == rhs && dst != lhs) {
+          x64_movapd(s, x64_xmm_tmp1, rhs);
+          rhs = x64_xmm_tmp1;
+        }
+        x64_movapd(s, dst, lhs);
+        switch ((unsigned)v->aux) {
+        case AIR_LANE_FADD:
+          if (v->imm == 4) x64_ps_op(s, 0x58, dst, rhs);
+          else x64_pd_op(s, 0x58, dst, rhs);
+          break;
+        case AIR_LANE_FSUB:
+          if (v->imm == 4) x64_ps_op(s, 0x5c, dst, rhs);
+          else x64_pd_op(s, 0x5c, dst, rhs);
+          break;
+        case AIR_LANE_FMUL:
+          if (v->imm == 4) x64_ps_op(s, 0x59, dst, rhs);
+          else x64_pd_op(s, 0x59, dst, rhs);
+          break;
+        case AIR_LANE_FDIV:
+          if (v->imm == 4) x64_ps_op(s, 0x5e, dst, rhs);
+          else x64_pd_op(s, 0x5e, dst, rhs);
+          break;
+        case AIR_LANE_FMIN:
+          if (v->imm == 4) x64_ps_op(s, 0x5d, dst, rhs);
+          else x64_pd_op(s, 0x5d, dst, rhs);
+          break;
+        case AIR_LANE_FMAX:
+          if (v->imm == 4) x64_ps_op(s, 0x5f, dst, rhs);
+          else x64_pd_op(s, 0x5f, dst, rhs);
+          break;
+        case AIR_LANE_ADD: {
+          static const uint8_t code[4]={0xfc,0xfd,0xfe,0xd4};
+          x64_pd_op(s, code[__builtin_ctz((unsigned)v->imm)], dst, rhs);
+          break;
+        }
+        case AIR_LANE_SUB: {
+          static const uint8_t code[4]={0xf8,0xf9,0xfa,0xfb};
+          x64_pd_op(s, code[__builtin_ctz((unsigned)v->imm)], dst, rhs);
+          break;
+        }
+        case AIR_LANE_AND:  x64_pd_op(s, 0xdb, dst, rhs); break;
+        case AIR_LANE_ANDN: x64_pd_op(s, 0xdf, dst, rhs); break;
+        case AIR_LANE_OR:   x64_pd_op(s, 0xeb, dst, rhs); break;
+        case AIR_LANE_XOR:  x64_pd_op(s, 0xef, dst, rhs); break;
+        default: s->failed = 1; break;
+        }
+        x64_store_result_v128(s, a, L, i, dst);
+        break;
+      }
+      case AIR_V128_SPLAT_RR: {
+        unsigned dst=a->reg[i]>=0?(unsigned)a->reg[i]:x64_xmm_tmp0;
+        if (air_is_xmm_type(f->v[v->a].type)) {
+          unsigned src=x64_read_xmm(s,f,a,L,v->a,dst);
+          x64_movapd(s,dst,src);
+          if (v->imm == 8) x64_pd_op(s, 0x14, dst, dst); /* unpcklpd */
+          else x64_pd_op_imm(s, 0x70, dst, dst, 0x00);   /* pshufd 0 */
+        } else {
+          unsigned src=x64_read_gpr(s,f,a,L,v->a,L->tmp0);
+          x64_movq_i2f(s,dst,src,f->use_avx);
+          if (v->imm == 8) x64_pd_op(s, 0x6c, dst, dst); /* punpcklqdq */
+          else x64_pd_op_imm(s, 0x70, dst, dst, 0x00);   /* pshufd 0 */
+        }
+        x64_store_result_v128(s, a, L, i, dst);
         break;
       }
       case AIR_X64_V128_CMP: {

@@ -144,6 +144,7 @@ static inline int air_arity(AirOp op) {
   case AIR_STRLEN:
   case AIR_X64_V256_MOVEMASK:
   case AIR_V128_LOAD:
+  case AIR_V128_SPLAT_RR:
   case AIR_BOUNDS_CHECK:
   case AIR_WASM_TRY:
   case AIR_WASM_LONGJMP:
@@ -179,6 +180,7 @@ static inline int air_arity(AirOp op) {
   case AIR_MEMCPY_SMALL:
   case AIR_MEMCMP_SMALL:
   case AIR_V128_STORE:
+  case AIR_V128_LANE_RR:
   case AIR_WASM_AOT_YIELD:
     return 2;
   case AIR_SELECT:
@@ -218,6 +220,7 @@ static inline int air_has_side_effect(AirOp op) {
   case AIR_PIN_SET:
   case AIR_LOAD:
   case AIR_STORE:
+  case AIR_V128_STORE:
   case AIR_SEG_LOAD:
   case AIR_X64_SEG_LOAD:
   case AIR_X64_SEG_STORE:
@@ -717,6 +720,35 @@ static int air_valid_ex(const AirFunction *f, int image) {
            !air_is_xmm_type(f->v[v->c].type) ||
            air_int_width(f->v[v->a].type) != 64))
         return 0;
+      if (v->op == AIR_V128_LANE_RR) {
+        unsigned lane = (unsigned)v->aux;
+        if (v->type != AIR_V128 || f->v[v->a].type != AIR_V128 ||
+            f->v[v->b].type != AIR_V128)
+          return 0;
+        if (lane == AIR_LANE_FADD || lane == AIR_LANE_FSUB ||
+            lane == AIR_LANE_FMUL || lane == AIR_LANE_FDIV ||
+            lane == AIR_LANE_FMIN || lane == AIR_LANE_FMAX) {
+          if (v->imm != 4 && v->imm != 8) return 0;
+        } else if (lane == AIR_LANE_ADD || lane == AIR_LANE_SUB ||
+                   lane == AIR_LANE_AND || lane == AIR_LANE_OR ||
+                   lane == AIR_LANE_XOR || lane == AIR_LANE_ANDN) {
+          if (v->imm != 1 && v->imm != 2 && v->imm != 4 && v->imm != 8)
+            return 0;
+        } else {
+          return 0;
+        }
+      }
+      if (v->op == AIR_V128_SPLAT_RR) {
+        AirType st = f->v[v->a].type;
+        if (v->type != AIR_V128 || v->aux != 0) return 0;
+        if (v->imm == 8) {
+          if (st != AIR_F64 && air_int_width(st) != 64) return 0;
+        } else if (v->imm == 4) {
+          if (st != AIR_F32 && air_int_width(st) < 32) return 0;
+        } else {
+          return 0;
+        }
+      }
       if (v->op == AIR_X64_V256_MOVEMASK &&
           (v->type != AIR_U64 || v->aux ||
            air_int_width(f->v[v->a].type) != 64))

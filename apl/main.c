@@ -17,10 +17,12 @@
 static void print_stats(const AplCtx *ctx) {
   fprintf(stderr,
           "[airpl] jit_compiles=%llu cache_hits=%llu jit_runs=%llu "
-          "ref_fallbacks=%llu fused_ops=%llu compile_ms=%.2f\n",
+          "simd_runs=%llu rank_runs=%llu ref_fallbacks=%llu fused_ops=%llu compile_ms=%.2f\n",
           (unsigned long long)ctx->stats.jit_compiles,
           (unsigned long long)ctx->stats.jit_cache_hits,
           (unsigned long long)ctx->stats.jit_runs,
+          (unsigned long long)ctx->stats.simd_runs,
+          (unsigned long long)ctx->stats.rank_runs,
           (unsigned long long)ctx->stats.ref_fallbacks,
           (unsigned long long)ctx->stats.fused_ops,
           ctx->stats.compile_ms);
@@ -29,9 +31,11 @@ static void print_stats(const AplCtx *ctx) {
 static bool handle_meta(AplCtx *ctx, const char *line) {
   while (*line == ' ' || *line == '\t') ++line;
   if (*line != ']') return false;
-  if (!strncmp(line, "]fast", 5)) {
+  if (!strncmp(line, "]help", 5) || !strncmp(line, "]?", 2)) {
+    apl_print_refcard(stdout);
+  } else if (!strncmp(line, "]fast", 5)) {
     ctx->fast_math = true;
-    puts("mode: fast (associative FP reductions, wrapping I64)");
+    puts("mode: fast (associative FP reductions, V128 reductions, wrapping I64)");
   } else if (!strncmp(line, "]strict", 7)) {
     ctx->fast_math = false;
     puts("mode: strict (Dyalog right-fold, checked I64, finite F64)");
@@ -50,7 +54,7 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
   } else if (!strncmp(line, "]stats", 6)) {
     print_stats(ctx);
   } else {
-    puts("commands: ]fast ]strict ]jit ]ref ]io 0 ]io 1 ]stats");
+    puts("commands: ]help ]fast ]strict ]jit ]ref ]io 0 ]io 1 ]autoconv ]stats");
   }
   return true;
 }
@@ -107,14 +111,7 @@ int main(int argc, char **argv) {
     }
     fclose(f);
   } else {
-    char buf[4096];
-    fputs("AIRPL (Dyalog-referenced APL + trains on AIR; ]stats, ]fast, ]strict)\n", stdout);
-    for (;;) {
-      fputs("      ", stdout);
-      fflush(stdout);
-      if (!fgets(buf, sizeof buf, stdin)) break;
-      (void)run_line(&ctx, buf, true);
-    }
+    rc = apl_repl_run(&ctx, run_line);
   }
   if (show_stats) print_stats(&ctx);
   apl_ctx_dispose(&ctx);

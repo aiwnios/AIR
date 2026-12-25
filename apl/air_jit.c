@@ -41,6 +41,8 @@ typedef enum {
   KERN_SCAN = 2,
   KERN_COMPRESS = 3,
   KERN_MATMUL = 4,
+  KERN_RANK_RED2D = 5,
+  KERN_RANK_MAP2D = 6,
 } KernKind;
 
 typedef enum {
@@ -298,9 +300,12 @@ static bool prove_i64_dyad_range(uint8_t prim, const DagNode *a, const DagNode *
         __builtin_mul_overflow(a->hi, b->hi, &r3)) return false;
     {
       int64_t lo = r0, hi = r0;
-      if (r1 < lo) lo = r1; if (r1 > hi) hi = r1;
-      if (r2 < lo) lo = r2; if (r2 > hi) hi = r2;
-      if (r3 < lo) lo = r3; if (r3 > hi) hi = r3;
+      if (r1 < lo) lo = r1;
+      if (r1 > hi) hi = r1;
+      if (r2 < lo) lo = r2;
+      if (r2 > hi) hi = r2;
+      if (r3 < lo) lo = r3;
+      if (r3 > hi) hi = r3;
       *lo_out = lo; *hi_out = hi;
       return true;
     }
@@ -485,7 +490,22 @@ static int dag_build_expr(AplCtx *ctx, const AplAst *ast, AplExprId id, AplDag *
   if (!id || id >= ast->len) return -1;
   const AplNode *n = &ast->nodes[id];
   if (n->kind == APL_N_LITERAL) return dag_add_leaf(d, &n->lit);
+  if (n->kind == APL_N_DFN_ARG) {
+    if (ctx->dfn_depth == 0) return -1;
+    const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+    if (n->flags == 0) return dag_add_leaf(d, &fr->omega);
+    if (n->flags == 1 && fr->has_alpha) return dag_add_leaf(d, &fr->alpha);
+    return -1;
+  }
   if (n->kind == APL_N_VAR) {
+    if (ctx->dfn_depth > 0) {
+      const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+      for (uint8_t i = 0; i < fr->nlocals; ++i) {
+        if (fr->locals[i].hash == n->name_hash &&
+            strcmp(fr->locals[i].name, n->name) == 0)
+          return dag_add_leaf(d, &fr->locals[i].val);
+      }
+    }
     AplBinding *b = apl_lookup_var(ctx, n->name, n->name_hash);
     if (!b || b->is_func) return -1;
     return dag_add_leaf(d, &b->val);
@@ -817,6 +837,131 @@ static bool verify_f64_array_finite(const AplArray *a) {
   return true;
 }
 
+/* ---- Direct 2x64-bit AIR_V128 register-SSA SIMD emission (x86-64 SSE2) ---- */
+
+static int prim_to_v128_dyad_op(uint8_t prim, uint8_t elem) {
+  if (elem == APL_F64) {
+    switch (prim) {
+    case APL_P_ADD: return AIR_LANE_FADD;
+    case APL_P_SUB: return AIR_LANE_FSUB;
+    case APL_P_MUL: return AIR_LANE_FMUL;
+    case APL_P_DIV: return AIR_LANE_FDIV;
+    case APL_P_MIN: return AIR_LANE_FMIN;
+    case APL_P_MAX: return AIR_LANE_FMAX;
+    default: return -1;
+    }
+  }
+  if (elem == APL_I64) {
+    if (prim == APL_P_ADD) return AIR_LANE_ADD;
+    if (prim == APL_P_SUB) return AIR_LANE_SUB;
+  }
+  return -1;
+}
+
+/* Check whether the entire DAG can execute 2-wide in 128-bit XMM registers
+ * with zero per-iteration scalar loads or type conversions. Pointwise 2xF64
+ * SSE2 arithmetic is IEEE-754 bit-exact even in strict mode. */
+static bool dag_can_v128(const AplDag *d, int root_id) {
+  if (host_air_target() != AIR_TARGET_X64_SYSV) return false;
+  if (d->nnodes == 0 || d->nnodes > 16 || d->count < 2) return false;
+  uint8_t elem = d->nodes[root_id].elem;
+  if (elem != APL_F64 && elem != APL_I64) return false;
+  for (uint8_t l = 0; l < d->nleaves; ++l) {
+    if (d->leaves[l].is_scalar) continue;
+    const AplArray *a = &d->leaves[l].arr;
+    if (!a->contiguous || a->elem != elem) return false;
+  }
+  for (uint8_t i = 0; i < d->nnodes; ++i) {
+    const DagNode *n = &d->nodes[i];
+    if (n->kind == D_LEAF) continue;
+    if (n->elem != elem) return false;
+    if (n->kind == D_MONAD) {
+      if (elem == APL_F64) {
+        if (n->prim != APL_P_ADD && n->prim != APL_P_SUB &&
+            n->prim != APL_P_MOD && n->prim != APL_P_DIV)
+          return false;
+      } else {
+        if (n->prim != APL_P_ADD && n->prim != APL_P_SUB) return false;
+      }
+    } else if (n->kind == D_DYAD) {
+      if (prim_to_v128_dyad_op(n->prim, elem) < 0) return false;
+    }
+  }
+  return true;
+}
+
+/* Hoist and splat all scalar leaves once in block 0 so the hot SIMD loop
+ * keeps broadcast constants permanently in XMM registers. */
+static void ab_hoist_v128_scalars(AirBuilder *ab, const AplDag *d,
+                                  uint8_t target_elem, const unsigned *ptr_vars,
+                                  unsigned *splat_vars) {
+  for (uint8_t l = 0; l < d->nleaves; ++l) {
+    splat_vars[l] = 0;
+    if (!d->leaves[l].is_scalar) continue;
+    unsigned addr = ab_vget(ab, ptr_vars[l]);
+    uint8_t le = d->leaves[l].elem;
+    unsigned sv;
+    if (le == APL_F64)
+      sv = ab_emit(ab, AIR_LOAD, AIR_F64, addr, 0, 0, 8 | 32, 0);
+    else if (le == APL_I64)
+      sv = ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 8, 0);
+    else
+      sv = ab_emit(ab, AIR_LOAD, AIR_I64, addr, 0, 0, 1, 0);
+    if (target_elem == APL_F64 && le != APL_F64)
+      sv = ab_to_f64(ab, sv, le);
+    unsigned vec = ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, sv, 0, 0, 0, 8);
+    splat_vars[l] = ab_var(ab, AIR_V128);
+    ab_vset(ab, splat_vars[l], vec);
+  }
+}
+
+static unsigned ab_emit_dag_v128(AirBuilder *ab, const AplDag *d,
+                                 uint8_t target_elem, unsigned byte_off,
+                                 const unsigned *ptr_vars,
+                                 const unsigned *splat_vars,
+                                 unsigned *node_vals) {
+  for (uint8_t i = 0; i < d->nnodes; ++i) {
+    const DagNode *n = &d->nodes[i];
+    if (n->kind == D_LEAF) {
+      uint8_t l = n->leaf_idx;
+      if (d->leaves[l].is_scalar) {
+        node_vals[i] = ab_vget(ab, splat_vars[l]);
+      } else {
+        unsigned base = ab_vget(ab, ptr_vars[l]);
+        unsigned addr = ab_emit(ab, AIR_ADD, AIR_I64, base, byte_off, 0, 0, 0);
+        node_vals[i] = ab_emit(ab, AIR_V128_LOAD, AIR_V128, addr, 0, 0, 0, 0);
+      }
+    } else if (n->kind == D_MONAD) {
+      unsigned va = node_vals[n->a];
+      if (n->prim == APL_P_ADD) {
+        node_vals[i] = va;
+      } else if (target_elem == APL_F64 && n->prim == APL_P_SUB) {
+        /* Exact IEEE-754 sign-bit flip via packed XOR with -0.0 mask. */
+        unsigned sm = ab_emit(ab, AIR_IMM, AIR_I64, 0, 0, 0, 0, UINT64_C(0x8000000000000000));
+        unsigned sv = ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, sm, 0, 0, 0, 8);
+        node_vals[i] = ab_emit(ab, AIR_V128_LANE_RR, AIR_V128, va, sv, 0, AIR_LANE_XOR, 8);
+      } else if (target_elem == APL_F64 && n->prim == APL_P_MOD) {
+        unsigned am = ab_emit(ab, AIR_IMM, AIR_I64, 0, 0, 0, 0, UINT64_C(0x7FFFFFFFFFFFFFFF));
+        unsigned av = ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, am, 0, 0, 0, 8);
+        node_vals[i] = ab_emit(ab, AIR_V128_LANE_RR, AIR_V128, va, av, 0, AIR_LANE_AND, 8);
+      } else if (target_elem == APL_F64 && n->prim == APL_P_DIV) {
+        unsigned one = ab_imm_f64(ab, 1.0);
+        unsigned ov = ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, one, 0, 0, 0, 8);
+        node_vals[i] = ab_emit(ab, AIR_V128_LANE_RR, AIR_V128, ov, va, 0, AIR_LANE_FDIV, 8);
+      } else {
+        unsigned z = ab_imm_i64(ab, 0);
+        unsigned zv = ab_emit(ab, AIR_V128_SPLAT_RR, AIR_V128, z, 0, 0, 0, 8);
+        node_vals[i] = ab_emit(ab, AIR_V128_LANE_RR, AIR_V128, zv, va, 0, AIR_LANE_SUB, 8);
+      }
+    } else {
+      int lop = prim_to_v128_dyad_op(n->prim, target_elem);
+      node_vals[i] = ab_emit(ab, AIR_V128_LANE_RR, AIR_V128,
+                             node_vals[n->a], node_vals[n->b], 0, lop, 8);
+    }
+  }
+  return node_vals[d->nnodes - 1];
+}
+
 /* ---- Kernel 1: Fused Pointwise Map (`A + B × C`, `(⊢ - 1) × (⊢ + 1)`, ...) ---- */
 
 static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
@@ -824,9 +969,10 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
   if (!d->has_domain || d->count == 0) return APL_OK;
   if (!ctx->force_jit && d->count < ctx->jit_min_elems) return APL_OK;
   uint8_t out_elem = d->nodes[root_id].elem;
+  bool use_v128 = dag_can_v128(d, root_id);
   uint8_t key[96];
-  uint32_t klen = build_dag_key(key, sizeof key, KERN_MAP, 0, out_elem, ctx->fast_math,
-                                d, root_id, -1);
+  uint32_t klen = build_dag_key(key, sizeof key, KERN_MAP, use_v128 ? 1 : 0,
+                                out_elem, ctx->fast_math, d, root_id, -1);
   if (!klen) return APL_OK;
   uint64_t kh = fnv64(key, klen);
   AplKernelFn fn = NULL;
@@ -843,34 +989,85 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
     ab_hoist_dag_params(&ab, d, &dst_var, &n_var, ptr_vars, stride_vars);
     unsigned i_var = ab_var(&ab, AIR_I64);
     ab_vset(&ab, i_var, ab_imm_i64(&ab, 0));
-    ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
 
-    unsigned b_head = ab_begin_block(&ab);
-    unsigned iv = ab_vget(&ab, i_var);
-    unsigned nv = ab_vget(&ab, n_var);
-    unsigned more = ab_emit(&ab, AIR_ICMP, AIR_I64, iv, nv, 0, AIR_CC_ULT, 0);
-    ab_seal(&ab, b_head, AIR_JNZ, more, 2);
+    if (use_v128) {
+      unsigned splat_vars[DAG_MAX_LEAVES];
+      ab_hoist_v128_scalars(&ab, d, out_elem, ptr_vars, splat_vars);
+      unsigned nvec_var = ab_var(&ab, AIR_I64);
+      unsigned nv0 = ab_vget(&ab, n_var);
+      unsigned nvec = ab_emit(&ab, AIR_AND, AIR_I64, nv0, ab_imm_i64(&ab, -2), 0, 0, 0);
+      ab_vset(&ab, nvec_var, nvec);
+      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
 
-    unsigned b_exit = ab_begin_block(&ab);
-    unsigned ok0 = ab_imm_i64(&ab, 0);
-    ab_seal(&ab, b_exit, AIR_RET, ok0, 0);
+      /* 2-wide V128 main loop: i = 0, 2, ..., (n & ~1) - 2 */
+      unsigned b_vhead = ab_begin_block(&ab);
+      unsigned vmore = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, i_var),
+                               ab_vget(&ab, nvec_var), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_vhead, AIR_JNZ, vmore, 0);
 
-    unsigned b_body = ab_begin_block(&ab);
-    unsigned ib = ab_vget(&ab, i_var);
-    unsigned node_vals[DAG_MAX_NODES];
-    (void)ab_emit_dag(&ab, d, ib, ptr_vars, stride_vars, node_vals);
-    unsigned res = node_vals[root_id];
-    unsigned dst = ab_vget(&ab, dst_var);
-    size_t esz = apl_elem_size(out_elem);
-    unsigned off = (esz == 1) ? ib
-                 : ab_emit(&ab, AIR_MUL, AIR_I64, ib, ab_imm_i64(&ab, (int64_t)esz), 0, 0, 0);
-    unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, dst, off, 0, 0, 0);
-    int st_aux = (out_elem == APL_F64) ? (8 | 32) : (out_elem == APL_I64 ? 8 : 1);
-    ab_emit(&ab, AIR_STORE, out_elem == APL_F64 ? AIR_F64 : AIR_I64, da, res, 0, st_aux, 0);
-    unsigned next_i = ab_emit(&ab, AIR_ADD, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0);
-    ab_vset(&ab, i_var, next_i);
-    ab_seal(&ab, b_body, AIR_JMP, 0, b_head);
-    ab.f.block[b_head].target = b_body;
+      /* Scalar tail header (handles odd trailing element when n is odd). */
+      unsigned b_thead = ab_begin_block(&ab);
+      unsigned tmore = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, i_var),
+                               ab_vget(&ab, n_var), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_thead, AIR_JNZ, tmore, 0);
+
+      unsigned b_exit = ab_begin_block(&ab);
+      ab_seal(&ab, b_exit, AIR_RET, ab_imm_i64(&ab, 0), 0);
+
+      unsigned b_vbody = ab_begin_block(&ab);
+      unsigned iv = ab_vget(&ab, i_var);
+      unsigned boff = ab_emit(&ab, AIR_SHL, AIR_I64, iv, ab_imm_i64(&ab, 3), 0, 0, 0);
+      unsigned vnodes[DAG_MAX_NODES];
+      (void)ab_emit_dag_v128(&ab, d, out_elem, boff, ptr_vars, splat_vars, vnodes);
+      unsigned daddr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, dst_var), boff, 0, 0, 0);
+      ab_emit(&ab, AIR_V128_STORE, AIR_I64, daddr, vnodes[root_id], 0, 0, 0);
+      ab_vset(&ab, i_var, ab_emit(&ab, AIR_ADD, AIR_I64, iv, ab_imm_i64(&ab, 2), 0, 0, 0));
+      ab_seal(&ab, b_vbody, AIR_JMP, 0, b_vhead);
+
+      unsigned b_tbody = ab_begin_block(&ab);
+      unsigned it = ab_vget(&ab, i_var);
+      unsigned snodes[DAG_MAX_NODES];
+      (void)ab_emit_dag(&ab, d, it, ptr_vars, stride_vars, snodes);
+      unsigned toff = ab_emit(&ab, AIR_SHL, AIR_I64, it, ab_imm_i64(&ab, 3), 0, 0, 0);
+      unsigned tda = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, dst_var), toff, 0, 0, 0);
+      int st_aux = (out_elem == APL_F64) ? (8 | 32) : 8;
+      ab_emit(&ab, AIR_STORE, out_elem == APL_F64 ? AIR_F64 : AIR_I64,
+              tda, snodes[root_id], 0, st_aux, 0);
+      ab_vset(&ab, i_var, ab_emit(&ab, AIR_ADD, AIR_I64, it, ab_imm_i64(&ab, 1), 0, 0, 0));
+      ab_seal(&ab, b_tbody, AIR_JMP, 0, b_thead);
+
+      ab.f.block[b_vhead].target = b_vbody;
+      ab.f.block[b_thead].target = b_tbody;
+    } else {
+      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+
+      unsigned b_head = ab_begin_block(&ab);
+      unsigned iv = ab_vget(&ab, i_var);
+      unsigned nv = ab_vget(&ab, n_var);
+      unsigned more = ab_emit(&ab, AIR_ICMP, AIR_I64, iv, nv, 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_head, AIR_JNZ, more, 2);
+
+      unsigned b_exit = ab_begin_block(&ab);
+      unsigned ok0 = ab_imm_i64(&ab, 0);
+      ab_seal(&ab, b_exit, AIR_RET, ok0, 0);
+
+      unsigned b_body = ab_begin_block(&ab);
+      unsigned ib = ab_vget(&ab, i_var);
+      unsigned node_vals[DAG_MAX_NODES];
+      (void)ab_emit_dag(&ab, d, ib, ptr_vars, stride_vars, node_vals);
+      unsigned res = node_vals[root_id];
+      unsigned dst = ab_vget(&ab, dst_var);
+      size_t esz = apl_elem_size(out_elem);
+      unsigned off = (esz == 1) ? ib
+                   : ab_emit(&ab, AIR_MUL, AIR_I64, ib, ab_imm_i64(&ab, (int64_t)esz), 0, 0, 0);
+      unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, dst, off, 0, 0, 0);
+      int st_aux = (out_elem == APL_F64) ? (8 | 32) : (out_elem == APL_I64 ? 8 : 1);
+      ab_emit(&ab, AIR_STORE, out_elem == APL_F64 ? AIR_F64 : AIR_I64, da, res, 0, st_aux, 0);
+      unsigned next_i = ab_emit(&ab, AIR_ADD, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0);
+      ab_vset(&ab, i_var, next_i);
+      ab_seal(&ab, b_body, AIR_JMP, 0, b_head);
+      ab.f.block[b_head].target = b_body;
+    }
 
     fn = compile_and_cache(ctx, &ab, key, klen, kh, KERN_MAP);
     ab_dispose(&ab);
@@ -893,6 +1090,7 @@ static AplStatus run_jit_map(AplCtx *ctx, const AplDag *d, int root_id,
     out->owner->hi = d->nodes[root_id].hi;
   }
   ctx->stats.jit_runs++;
+  if (use_v128) ctx->stats.simd_runs++;
   ctx->stats.fused_ops += d->nnodes;
   *handled = true;
   return APL_OK;
@@ -945,11 +1143,13 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
     return APL_OK;
 
   /* Exact Dyalog right-fold when strict; fast_math enables forward left-fold
-   * for associative ops (+, *, min, max). */
+   * and 2-wide V128 SIMD reduction for associative ops (+, *, min, max). */
   bool forward = ctx->fast_math && rprim != APL_P_SUB;
+  int rlop = prim_to_v128_dyad_op(rprim, out_elem);
+  bool use_v128 = forward && rlop >= 0 && d->count >= 4 && dag_can_v128(d, root_id);
   uint8_t key[96];
   uint32_t klen = build_dag_key(key, sizeof key, KERN_REDUCE,
-                                (uint8_t)(rprim | (forward ? 128 : 0)),
+                                (uint8_t)(rprim | (forward ? 64 : 0) | (use_v128 ? 128 : 0)),
                                 out_elem, ctx->fast_math, d, root_id, -1);
   if (!klen) return APL_OK;
   uint64_t kh = fnv64(key, klen);
@@ -963,61 +1163,132 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
     AirBuilder ab;
     ab_init(&ab, 4);
     AirType aty = (out_elem == APL_F64) ? AIR_F64 : AIR_I64;
-    unsigned b_ent = ab_begin_block(&ab);
-    unsigned dst_var, n_var, ptr_vars[DAG_MAX_LEAVES], stride_vars[DAG_MAX_LEAVES];
-    ab_hoist_dag_params(&ab, d, &dst_var, &n_var, ptr_vars, stride_vars);
-    unsigned i_var = ab_var(&ab, AIR_I64);
-    unsigned acc_var = ab_var(&ab, aty);
+    if (use_v128) {
+      /* Reserve 16-byte private frame scratch for horizontal 2-lane merge. */
+      ab.f.frame_size = 16;
+      unsigned b_ent = ab_begin_block(&ab);
+      unsigned dst_var, n_var, ptr_vars[DAG_MAX_LEAVES], stride_vars[DAG_MAX_LEAVES];
+      ab_hoist_dag_params(&ab, d, &dst_var, &n_var, ptr_vars, stride_vars);
+      unsigned splat_vars[DAG_MAX_LEAVES];
+      ab_hoist_v128_scalars(&ab, d, out_elem, ptr_vars, splat_vars);
+      unsigned i_var = ab_var(&ab, AIR_I64);
+      unsigned nvec_var = ab_var(&ab, AIR_I64);
+      unsigned vacc_var = ab_var(&ab, AIR_V128);
+      unsigned acc_var = ab_var(&ab, aty);
 
-    /* Initialize accumulator from the boundary element (index n-1 for strict
-     * right-fold, index 0 for fast forward fold) to avoid spurious +0/-0. */
-    unsigned nv0 = ab_vget(&ab, n_var);
-    unsigned init_idx = forward ? ab_imm_i64(&ab, 0)
-                                : ab_emit(&ab, AIR_SUB, AIR_I64, nv0, ab_imm_i64(&ab, 1), 0, 0, 0);
-    unsigned node_vals0[DAG_MAX_NODES];
-    (void)ab_emit_dag(&ab, d, init_idx, ptr_vars, stride_vars, node_vals0);
-    unsigned init_val = node_vals0[root_id];
-    if (out_elem == APL_F64 && rn->elem != APL_F64)
-      init_val = ab_to_f64(&ab, init_val, rn->elem);
-    ab_vset(&ab, acc_var, init_val);
-    unsigned start_i = forward ? ab_imm_i64(&ab, 1)
-                               : ab_emit(&ab, AIR_SUB, AIR_I64, nv0, ab_imm_i64(&ab, 1), 0, 0, 0);
-    ab_vset(&ab, i_var, start_i);
-    ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+      unsigned nv0 = ab_vget(&ab, n_var);
+      ab_vset(&ab, nvec_var, ab_emit(&ab, AIR_AND, AIR_I64, nv0, ab_imm_i64(&ab, -2), 0, 0, 0));
+      unsigned vnodes0[DAG_MAX_NODES];
+      (void)ab_emit_dag_v128(&ab, d, out_elem, ab_imm_i64(&ab, 0), ptr_vars, splat_vars, vnodes0);
+      ab_vset(&ab, vacc_var, vnodes0[root_id]);
+      ab_vset(&ab, i_var, ab_imm_i64(&ab, 2));
+      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
 
-    unsigned b_head = ab_begin_block(&ab);
-    unsigned iv = ab_vget(&ab, i_var);
-    unsigned cond = forward
-        ? ab_emit(&ab, AIR_ICMP, AIR_I64, iv, ab_vget(&ab, n_var), 0, AIR_CC_ULT, 0)
-        : ab_emit(&ab, AIR_ICMP, AIR_I64, iv, ab_imm_i64(&ab, 0), 0, AIR_CC_SGT, 0);
-    ab_seal(&ab, b_head, AIR_JNZ, cond, 3);
+      unsigned b_vhead = ab_begin_block(&ab);
+      unsigned vmore = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, i_var),
+                               ab_vget(&ab, nvec_var), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_vhead, AIR_JNZ, vmore, 0);
 
-    unsigned b_exit = ab_begin_block(&ab);
-    unsigned dst = ab_vget(&ab, dst_var);
-    unsigned final_acc = ab_vget(&ab, acc_var);
-    ab_emit(&ab, AIR_STORE, aty, dst, final_acc, 0, out_elem == APL_F64 ? (8 | 32) : 8, 0);
-    ab_seal(&ab, b_exit, AIR_RET, ab_imm_i64(&ab, 0), 0);
+      /* Horizontal 2-lane merge via 16-byte private frame cell, then odd tail. */
+      unsigned b_hmerge = ab_begin_block(&ab);
+      unsigned faddr = ab_emit(&ab, AIR_FRAME_ADDR, AIR_I64, 0, 0, 0, 0, (uint64_t)(int64_t)-16);
+      ab_emit(&ab, AIR_V128_STORE, AIR_I64, faddr, ab_vget(&ab, vacc_var), 0, 0, 0);
+      int ld_aux = (out_elem == APL_F64) ? (8 | 32) : 8;
+      unsigned lane0 = ab_emit(&ab, AIR_LOAD, aty, faddr, 0, 0, ld_aux, 0);
+      unsigned faddr8 = ab_emit(&ab, AIR_ADD, AIR_I64, faddr, ab_imm_i64(&ab, 8), 0, 0, 0);
+      unsigned lane1 = ab_emit(&ab, AIR_LOAD, aty, faddr8, 0, 0, ld_aux, 0);
+      ab_vset(&ab, acc_var, ab_emit_reduce_step(&ab, rprim, out_elem, lane0, lane1));
+      ab_seal(&ab, b_hmerge, AIR_NEXT, 0, 0);
 
-    unsigned b_body = ab_begin_block(&ab);
-    unsigned ib = ab_vget(&ab, i_var);
-    unsigned idx_use = forward ? ib : ab_emit(&ab, AIR_SUB, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0);
-    unsigned node_vals[DAG_MAX_NODES];
-    (void)ab_emit_dag(&ab, d, idx_use, ptr_vars, stride_vars, node_vals);
-    unsigned elem_v = node_vals[root_id];
-    if (out_elem == APL_F64 && rn->elem != APL_F64)
-      elem_v = ab_to_f64(&ab, elem_v, rn->elem);
-    unsigned cur_acc = ab_vget(&ab, acc_var);
-    /* Right-fold combines `elem op acc`; forward fold combines `acc op elem`. */
-    unsigned new_acc = forward
-        ? ab_emit_reduce_step(&ab, rprim, out_elem, cur_acc, elem_v)
-        : ab_emit_reduce_step(&ab, rprim, out_elem, elem_v, cur_acc);
-    ab_vset(&ab, acc_var, new_acc);
-    unsigned next_i = forward
-        ? ab_emit(&ab, AIR_ADD, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0)
-        : idx_use;
-    ab_vset(&ab, i_var, next_i);
-    ab_seal(&ab, b_body, AIR_JMP, 0, b_head);
-    ab.f.block[b_head].target = b_body;
+      unsigned b_thead = ab_begin_block(&ab);
+      unsigned tmore = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, i_var),
+                               ab_vget(&ab, n_var), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_thead, AIR_JNZ, tmore, 0);
+
+      unsigned b_exit = ab_begin_block(&ab);
+      ab_emit(&ab, AIR_STORE, aty, ab_vget(&ab, dst_var), ab_vget(&ab, acc_var),
+              0, ld_aux, 0);
+      ab_seal(&ab, b_exit, AIR_RET, ab_imm_i64(&ab, 0), 0);
+
+      unsigned b_vbody = ab_begin_block(&ab);
+      unsigned iv = ab_vget(&ab, i_var);
+      unsigned boff = ab_emit(&ab, AIR_SHL, AIR_I64, iv, ab_imm_i64(&ab, 3), 0, 0, 0);
+      unsigned vnodes[DAG_MAX_NODES];
+      (void)ab_emit_dag_v128(&ab, d, out_elem, boff, ptr_vars, splat_vars, vnodes);
+      unsigned next_v = ab_emit(&ab, AIR_V128_LANE_RR, AIR_V128,
+                                ab_vget(&ab, vacc_var), vnodes[root_id], 0, rlop, 8);
+      ab_vset(&ab, vacc_var, next_v);
+      ab_vset(&ab, i_var, ab_emit(&ab, AIR_ADD, AIR_I64, iv, ab_imm_i64(&ab, 2), 0, 0, 0));
+      ab_seal(&ab, b_vbody, AIR_JMP, 0, b_vhead);
+
+      unsigned b_tbody = ab_begin_block(&ab);
+      unsigned it = ab_vget(&ab, i_var);
+      unsigned snodes[DAG_MAX_NODES];
+      (void)ab_emit_dag(&ab, d, it, ptr_vars, stride_vars, snodes);
+      ab_vset(&ab, acc_var, ab_emit_reduce_step(&ab, rprim, out_elem,
+                                                ab_vget(&ab, acc_var), snodes[root_id]));
+      ab_vset(&ab, i_var, ab_emit(&ab, AIR_ADD, AIR_I64, it, ab_imm_i64(&ab, 1), 0, 0, 0));
+      ab_seal(&ab, b_tbody, AIR_JMP, 0, b_thead);
+
+      ab.f.block[b_vhead].target = b_vbody;
+      ab.f.block[b_thead].target = b_tbody;
+    } else {
+      unsigned b_ent = ab_begin_block(&ab);
+      unsigned dst_var, n_var, ptr_vars[DAG_MAX_LEAVES], stride_vars[DAG_MAX_LEAVES];
+      ab_hoist_dag_params(&ab, d, &dst_var, &n_var, ptr_vars, stride_vars);
+      unsigned i_var = ab_var(&ab, AIR_I64);
+      unsigned acc_var = ab_var(&ab, aty);
+
+      /* Initialize accumulator from the boundary element (index n-1 for strict
+       * right-fold, index 0 for fast forward fold) to avoid spurious +0/-0. */
+      unsigned nv0 = ab_vget(&ab, n_var);
+      unsigned init_idx = forward ? ab_imm_i64(&ab, 0)
+                                  : ab_emit(&ab, AIR_SUB, AIR_I64, nv0, ab_imm_i64(&ab, 1), 0, 0, 0);
+      unsigned node_vals0[DAG_MAX_NODES];
+      (void)ab_emit_dag(&ab, d, init_idx, ptr_vars, stride_vars, node_vals0);
+      unsigned init_val = node_vals0[root_id];
+      if (out_elem == APL_F64 && rn->elem != APL_F64)
+        init_val = ab_to_f64(&ab, init_val, rn->elem);
+      ab_vset(&ab, acc_var, init_val);
+      unsigned start_i = forward ? ab_imm_i64(&ab, 1)
+                                 : ab_emit(&ab, AIR_SUB, AIR_I64, nv0, ab_imm_i64(&ab, 1), 0, 0, 0);
+      ab_vset(&ab, i_var, start_i);
+      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+
+      unsigned b_head = ab_begin_block(&ab);
+      unsigned iv = ab_vget(&ab, i_var);
+      unsigned cond = forward
+          ? ab_emit(&ab, AIR_ICMP, AIR_I64, iv, ab_vget(&ab, n_var), 0, AIR_CC_ULT, 0)
+          : ab_emit(&ab, AIR_ICMP, AIR_I64, iv, ab_imm_i64(&ab, 0), 0, AIR_CC_SGT, 0);
+      ab_seal(&ab, b_head, AIR_JNZ, cond, 3);
+
+      unsigned b_exit = ab_begin_block(&ab);
+      unsigned dst = ab_vget(&ab, dst_var);
+      unsigned final_acc = ab_vget(&ab, acc_var);
+      ab_emit(&ab, AIR_STORE, aty, dst, final_acc, 0, out_elem == APL_F64 ? (8 | 32) : 8, 0);
+      ab_seal(&ab, b_exit, AIR_RET, ab_imm_i64(&ab, 0), 0);
+
+      unsigned b_body = ab_begin_block(&ab);
+      unsigned ib = ab_vget(&ab, i_var);
+      unsigned idx_use = forward ? ib : ab_emit(&ab, AIR_SUB, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0);
+      unsigned node_vals[DAG_MAX_NODES];
+      (void)ab_emit_dag(&ab, d, idx_use, ptr_vars, stride_vars, node_vals);
+      unsigned elem_v = node_vals[root_id];
+      if (out_elem == APL_F64 && rn->elem != APL_F64)
+        elem_v = ab_to_f64(&ab, elem_v, rn->elem);
+      unsigned cur_acc = ab_vget(&ab, acc_var);
+      /* Right-fold combines `elem op acc`; forward fold combines `acc op elem`. */
+      unsigned new_acc = forward
+          ? ab_emit_reduce_step(&ab, rprim, out_elem, cur_acc, elem_v)
+          : ab_emit_reduce_step(&ab, rprim, out_elem, elem_v, cur_acc);
+      ab_vset(&ab, acc_var, new_acc);
+      unsigned next_i = forward
+          ? ab_emit(&ab, AIR_ADD, AIR_I64, ib, ab_imm_i64(&ab, 1), 0, 0, 0)
+          : idx_use;
+      ab_vset(&ab, i_var, next_i);
+      ab_seal(&ab, b_body, AIR_JMP, 0, b_head);
+      ab.f.block[b_head].target = b_body;
+    }
 
     fn = compile_and_cache(ctx, &ab, key, klen, kh, KERN_REDUCE);
     ab_dispose(&ab);
@@ -1036,6 +1307,7 @@ static AplStatus run_jit_reduce(AplCtx *ctx, uint8_t rprim, const AplDag *d,
   }
   apl_update_i64_range(out);
   ctx->stats.jit_runs++;
+  if (use_v128) ctx->stats.simd_runs++;
   ctx->stats.fused_ops += d->nnodes + 1;
   *handled = true;
   return APL_OK;
@@ -1411,6 +1683,472 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
   return APL_OK;
 }
 
+/* ---- Kernel 6: Rank-Cell Fused 2D Row Reduce (`op/⍤1 M`, `op/ M`) ---- */
+
+static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *m,
+                                    AplArray *out, bool *handled) {
+  if (m->rank != 2 || m->extent[0] == 0 || m->extent[1] < 2) return APL_OK;
+  uint64_t R = m->extent[0], C = m->extent[1];
+  if (!ctx->force_jit && R * C < ctx->jit_min_elems) return APL_OK;
+  if (rprim != APL_P_ADD && rprim != APL_P_SUB && rprim != APL_P_MUL &&
+      rprim != APL_P_MIN && rprim != APL_P_MAX)
+    return APL_OK;
+
+  uint8_t out_elem = (m->elem == APL_F64) ? APL_F64 : APL_I64;
+  if (out_elem == APL_I64 && !ctx->fast_math) {
+    if (!m->owner || !m->owner->range_known) return APL_OK;
+    if (rprim == APL_P_MUL) return APL_OK;
+    if (rprim == APL_P_ADD || rprim == APL_P_SUB) {
+      int64_t a0 = m->owner->lo == INT64_MIN ? INT64_MAX : (m->owner->lo < 0 ? -m->owner->lo : m->owner->lo);
+      int64_t a1 = m->owner->hi < 0 ? -m->owner->hi : m->owner->hi;
+      int64_t mv = a0 > a1 ? a0 : a1;
+      if (mv > 0 && C > (uint64_t)(INT64_MAX / mv)) return APL_OK;
+    }
+  }
+
+  bool forward = ctx->fast_math && rprim != APL_P_SUB;
+  int rlop = prim_to_v128_dyad_op(rprim, out_elem);
+  bool use_v128 = forward && rlop >= 0 && m->contiguous && m->elem == out_elem &&
+                  C >= 4 && host_air_target() == AIR_TARGET_X64_SYSV;
+
+  uint8_t key[16] = {KERN_RANK_RED2D, rprim, out_elem, m->elem,
+                     (uint8_t)((forward ? 1 : 0) | (use_v128 ? 2 : 0))};
+  uint64_t kh = fnv64(key, 5);
+  AplKernelFn fn = NULL;
+  AplKernelEntry *ce = cache_lookup(ctx, key, 5, kh);
+  if (ce) {
+    ce->calls++;
+    ctx->stats.jit_cache_hits++;
+    fn = (AplKernelFn)(uintptr_t)ce->code_rx;
+  } else {
+    AirBuilder ab;
+    ab_init(&ab, 6);
+    AirType aty = (out_elem == APL_F64) ? AIR_F64 : AIR_I64;
+    int m_aux = (m->elem == APL_F64) ? (8 | 32) : (m->elem == APL_I64 ? 8 : 1);
+    int st_aux = (out_elem == APL_F64) ? (8 | 32) : 8;
+    if (use_v128) ab.f.frame_size = 16;
+
+    unsigned b_ent = ab_begin_block(&ab);
+    unsigned arg_dst = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 0);
+    unsigned arg_ptrs = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 1);
+    unsigned arg_str = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 2);
+    unsigned arg_c = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 3);
+    unsigned arg_r = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 4);
+
+    unsigned v_dst = ab_var(&ab, AIR_I64), v_base = ab_var(&ab, AIR_I64);
+    unsigned v_s0 = ab_var(&ab, AIR_I64), v_s1 = ab_var(&ab, AIR_I64);
+    unsigned v_r = ab_var(&ab, AIR_I64), v_c = ab_var(&ab, AIR_I64);
+    unsigned v_i = ab_var(&ab, AIR_I64), v_j = ab_var(&ab, AIR_I64);
+    unsigned v_row = ab_var(&ab, AIR_I64), v_acc = ab_var(&ab, aty);
+
+    ab_vset(&ab, v_dst, arg_dst);
+    ab_vset(&ab, v_base, ab_emit(&ab, AIR_LOAD, AIR_I64, arg_ptrs, 0, 0, 8, 0));
+    ab_vset(&ab, v_s0, ab_emit(&ab, AIR_LOAD, AIR_I64, arg_str, 0, 0, 8, 0));
+    ab_vset(&ab, v_s1, ab_emit(&ab, AIR_LOAD, AIR_I64,
+                               ab_emit(&ab, AIR_ADD, AIR_I64, arg_str, ab_imm_i64(&ab, 8), 0, 0, 0),
+                               0, 0, 8, 0));
+    ab_vset(&ab, v_c, arg_c);
+    ab_vset(&ab, v_r, arg_r);
+    ab_vset(&ab, v_i, ab_imm_i64(&ab, 0));
+
+    if (use_v128) {
+      unsigned v_cvec = ab_var(&ab, AIR_I64);
+      unsigned v_vacc = ab_var(&ab, AIR_V128);
+      ab_vset(&ab, v_cvec, ab_emit(&ab, AIR_AND, AIR_I64, arg_c, ab_imm_i64(&ab, -2), 0, 0, 0));
+      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+
+      unsigned b_rhead = ab_begin_block(&ab);
+      unsigned cr = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_r), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_rhead, AIR_JNZ, cr, 0);
+
+      unsigned b_done = ab_begin_block(&ab);
+      ab_seal(&ab, b_done, AIR_RET, ab_imm_i64(&ab, 0), 0);
+
+      unsigned b_rbody = ab_begin_block(&ab);
+      unsigned roff = ab_emit(&ab, AIR_MUL, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_s0), 0, 0, 0);
+      unsigned rptr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_base), roff, 0, 0, 0);
+      ab_vset(&ab, v_row, rptr);
+      ab_vset(&ab, v_vacc, ab_emit(&ab, AIR_V128_LOAD, AIR_V128, rptr, 0, 0, 0, 0));
+      ab_vset(&ab, v_j, ab_imm_i64(&ab, 2));
+      ab_seal(&ab, b_rbody, AIR_NEXT, 0, 0);
+
+      unsigned b_vhead = ab_begin_block(&ab);
+      unsigned cv = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_cvec), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_vhead, AIR_JNZ, cv, 0);
+
+      unsigned b_hmerge = ab_begin_block(&ab);
+      unsigned faddr = ab_emit(&ab, AIR_FRAME_ADDR, AIR_I64, 0, 0, 0, 0, (uint64_t)(int64_t)-16);
+      ab_emit(&ab, AIR_V128_STORE, AIR_I64, faddr, ab_vget(&ab, v_vacc), 0, 0, 0);
+      unsigned l0 = ab_emit(&ab, AIR_LOAD, aty, faddr, 0, 0, st_aux, 0);
+      unsigned l1 = ab_emit(&ab, AIR_LOAD, aty,
+                            ab_emit(&ab, AIR_ADD, AIR_I64, faddr, ab_imm_i64(&ab, 8), 0, 0, 0),
+                            0, 0, st_aux, 0);
+      ab_vset(&ab, v_acc, ab_emit_reduce_step(&ab, rprim, out_elem, l0, l1));
+      ab_seal(&ab, b_hmerge, AIR_NEXT, 0, 0);
+
+      unsigned b_thead = ab_begin_block(&ab);
+      unsigned ct = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_c), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_thead, AIR_JNZ, ct, 0);
+
+      unsigned b_rstore = ab_begin_block(&ab);
+      unsigned ii = ab_vget(&ab, v_i);
+      unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_dst),
+                            ab_emit(&ab, AIR_SHL, AIR_I64, ii, ab_imm_i64(&ab, 3), 0, 0, 0), 0, 0, 0);
+      ab_emit(&ab, AIR_STORE, aty, da, ab_vget(&ab, v_acc), 0, st_aux, 0);
+      ab_vset(&ab, v_i, ab_emit(&ab, AIR_ADD, AIR_I64, ii, ab_imm_i64(&ab, 1), 0, 0, 0));
+      ab_seal(&ab, b_rstore, AIR_JMP, 0, b_rhead);
+
+      unsigned b_vbody = ab_begin_block(&ab);
+      unsigned jj = ab_vget(&ab, v_j);
+      unsigned eptr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_row),
+                              ab_emit(&ab, AIR_SHL, AIR_I64, jj, ab_imm_i64(&ab, 3), 0, 0, 0), 0, 0, 0);
+      unsigned vec = ab_emit(&ab, AIR_V128_LOAD, AIR_V128, eptr, 0, 0, 0, 0);
+      ab_vset(&ab, v_vacc, ab_emit(&ab, AIR_V128_LANE_RR, AIR_V128,
+                                   ab_vget(&ab, v_vacc), vec, 0, rlop, 8));
+      ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, jj, ab_imm_i64(&ab, 2), 0, 0, 0));
+      ab_seal(&ab, b_vbody, AIR_JMP, 0, b_vhead);
+
+      unsigned b_tbody = ab_begin_block(&ab);
+      unsigned jt = ab_vget(&ab, v_j);
+      unsigned tptr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_row),
+                              ab_emit(&ab, AIR_SHL, AIR_I64, jt, ab_imm_i64(&ab, 3), 0, 0, 0), 0, 0, 0);
+      unsigned tv = ab_emit(&ab, AIR_LOAD, aty, tptr, 0, 0, st_aux, 0);
+      ab_vset(&ab, v_acc, ab_emit_reduce_step(&ab, rprim, out_elem, ab_vget(&ab, v_acc), tv));
+      ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, jt, ab_imm_i64(&ab, 1), 0, 0, 0));
+      ab_seal(&ab, b_tbody, AIR_JMP, 0, b_thead);
+
+      ab.f.block[b_rhead].target = b_rbody;
+      ab.f.block[b_vhead].target = b_vbody;
+      ab.f.block[b_thead].target = b_tbody;
+    } else {
+      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+
+      unsigned b_rhead = ab_begin_block(&ab);
+      unsigned cr = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_r), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_rhead, AIR_JNZ, cr, 0);
+
+      unsigned b_done = ab_begin_block(&ab);
+      ab_seal(&ab, b_done, AIR_RET, ab_imm_i64(&ab, 0), 0);
+
+      unsigned b_rbody = ab_begin_block(&ab);
+      unsigned roff = ab_emit(&ab, AIR_MUL, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_s0), 0, 0, 0);
+      unsigned rptr = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_base), roff, 0, 0, 0);
+      ab_vset(&ab, v_row, rptr);
+      unsigned j0 = forward ? ab_imm_i64(&ab, 0)
+                            : ab_emit(&ab, AIR_SUB, AIR_I64, ab_vget(&ab, v_c), ab_imm_i64(&ab, 1), 0, 0, 0);
+      unsigned a0 = ab_emit(&ab, AIR_ADD, AIR_I64, rptr,
+                            ab_emit(&ab, AIR_MUL, AIR_I64, j0, ab_vget(&ab, v_s1), 0, 0, 0), 0, 0, 0);
+      unsigned v0 = ab_emit(&ab, AIR_LOAD, m->elem == APL_F64 ? AIR_F64 : AIR_I64, a0, 0, 0, m_aux, 0);
+      if (out_elem == APL_F64 && m->elem != APL_F64) v0 = ab_to_f64(&ab, v0, m->elem);
+      ab_vset(&ab, v_acc, v0);
+      ab_vset(&ab, v_j, forward ? ab_imm_i64(&ab, 1) : j0);
+      ab_seal(&ab, b_rbody, AIR_NEXT, 0, 0);
+
+      unsigned b_chead = ab_begin_block(&ab);
+      unsigned jv = ab_vget(&ab, v_j);
+      unsigned cc = forward
+          ? ab_emit(&ab, AIR_ICMP, AIR_I64, jv, ab_vget(&ab, v_c), 0, AIR_CC_ULT, 0)
+          : ab_emit(&ab, AIR_ICMP, AIR_I64, jv, ab_imm_i64(&ab, 0), 0, AIR_CC_SGT, 0);
+      ab_seal(&ab, b_chead, AIR_JNZ, cc, 0);
+
+      unsigned b_rstore = ab_begin_block(&ab);
+      unsigned ii = ab_vget(&ab, v_i);
+      unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_dst),
+                            ab_emit(&ab, AIR_SHL, AIR_I64, ii, ab_imm_i64(&ab, 3), 0, 0, 0), 0, 0, 0);
+      ab_emit(&ab, AIR_STORE, aty, da, ab_vget(&ab, v_acc), 0, st_aux, 0);
+      ab_vset(&ab, v_i, ab_emit(&ab, AIR_ADD, AIR_I64, ii, ab_imm_i64(&ab, 1), 0, 0, 0));
+      ab_seal(&ab, b_rstore, AIR_JMP, 0, b_rhead);
+
+      unsigned b_cbody = ab_begin_block(&ab);
+      unsigned jc = ab_vget(&ab, v_j);
+      unsigned ju = forward ? jc : ab_emit(&ab, AIR_SUB, AIR_I64, jc, ab_imm_i64(&ab, 1), 0, 0, 0);
+      unsigned ea = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_row),
+                            ab_emit(&ab, AIR_MUL, AIR_I64, ju, ab_vget(&ab, v_s1), 0, 0, 0), 0, 0, 0);
+      unsigned ev = ab_emit(&ab, AIR_LOAD, m->elem == APL_F64 ? AIR_F64 : AIR_I64, ea, 0, 0, m_aux, 0);
+      if (out_elem == APL_F64 && m->elem != APL_F64) ev = ab_to_f64(&ab, ev, m->elem);
+      unsigned oa = ab_vget(&ab, v_acc);
+      unsigned na = forward
+          ? ab_emit_reduce_step(&ab, rprim, out_elem, oa, ev)
+          : ab_emit_reduce_step(&ab, rprim, out_elem, ev, oa);
+      ab_vset(&ab, v_acc, na);
+      ab_vset(&ab, v_j, forward ? ab_emit(&ab, AIR_ADD, AIR_I64, jc, ab_imm_i64(&ab, 1), 0, 0, 0) : ju);
+      ab_seal(&ab, b_cbody, AIR_JMP, 0, b_chead);
+
+      ab.f.block[b_rhead].target = b_rbody;
+      ab.f.block[b_chead].target = b_cbody;
+    }
+
+    fn = compile_and_cache(ctx, &ab, key, 5, kh, KERN_RANK_RED2D);
+    ab_dispose(&ab);
+    if (!fn) return APL_OK;
+  }
+
+  uint64_t oext[1] = {R};
+  AplStatus st = apl_alloc(ctx, out_elem, 1, oext, out);
+  if (st != APL_OK) { *handled = true; return st; }
+  const void *ptrs[1] = {m->owner->data + m->origin};
+  int64_t strides[2] = {m->stride[0], m->stride[1]};
+  (void)fn(out->owner->data, ptrs, strides, C, R, 0);
+  if (!ctx->fast_math && !verify_f64_array_finite(out)) {
+    apl_release(out);
+    return APL_OK;
+  }
+  apl_update_i64_range(out);
+  ctx->stats.jit_runs++;
+  ctx->stats.rank_runs++;
+  if (use_v128) ctx->stats.simd_runs++;
+  ctx->stats.fused_ops += 2;
+  *handled = true;
+  return APL_OK;
+}
+
+/* ---- Kernel 7: Rank-Cell Fused 2D Row Broadcast (`V (op⍤0 1) M`, `M (op⍤1 0) V`) ---- */
+
+static AplStatus run_jit_rank_map2d(AplCtx *ctx, uint8_t prim, const AplArray *vec,
+                                    const AplArray *mat, bool vec_on_left,
+                                    AplArray *out, bool *handled) {
+  if (vec->rank != 1 || mat->rank != 2) return APL_OK;
+  uint64_t R = mat->extent[0], C = mat->extent[1];
+  if (vec->extent[0] != R || R == 0 || C == 0) return APL_OK;
+  if (!ctx->force_jit && R * C < ctx->jit_min_elems) return APL_OK;
+  if (prim != APL_P_ADD && prim != APL_P_SUB && prim != APL_P_MUL &&
+      prim != APL_P_MIN && prim != APL_P_MAX &&
+      !(prim == APL_P_DIV && ctx->fast_math))
+    return APL_OK;
+
+  uint8_t out_elem = (vec->elem == APL_F64 || mat->elem == APL_F64 || prim == APL_P_DIV)
+                     ? APL_F64 : APL_I64;
+  if (out_elem == APL_I64 && !ctx->fast_math) {
+    DagNode dv = {.elem = vec->elem,
+                  .range_ok = (vec->elem == APL_BOOL || (vec->owner && vec->owner->range_known)) ? 1 : 0,
+                  .lo = vec->elem == APL_BOOL ? 0 : (vec->owner ? vec->owner->lo : 0),
+                  .hi = vec->elem == APL_BOOL ? 1 : (vec->owner ? vec->owner->hi : 0)};
+    DagNode dm = {.elem = mat->elem,
+                  .range_ok = (mat->elem == APL_BOOL || (mat->owner && mat->owner->range_known)) ? 1 : 0,
+                  .lo = mat->elem == APL_BOOL ? 0 : (mat->owner ? mat->owner->lo : 0),
+                  .hi = mat->elem == APL_BOOL ? 1 : (mat->owner ? mat->owner->hi : 0)};
+    int64_t lo, hi;
+    if (!prove_i64_dyad_range(prim, vec_on_left ? &dv : &dm, vec_on_left ? &dm : &dv, &lo, &hi))
+      return APL_OK;
+  }
+
+  int lop = prim_to_v128_dyad_op(prim, out_elem);
+  bool use_v128 = lop >= 0 && mat->contiguous && mat->elem == out_elem &&
+                  C >= 2 && host_air_target() == AIR_TARGET_X64_SYSV;
+
+  uint8_t key[16] = {KERN_RANK_MAP2D, prim, out_elem, vec->elem, mat->elem,
+                     (uint8_t)((vec_on_left ? 1 : 0) | (use_v128 ? 2 : 0))};
+  uint64_t kh = fnv64(key, 6);
+  AplKernelFn fn = NULL;
+  AplKernelEntry *ce = cache_lookup(ctx, key, 6, kh);
+  if (ce) {
+    ce->calls++;
+    ctx->stats.jit_cache_hits++;
+    fn = (AplKernelFn)(uintptr_t)ce->code_rx;
+  } else {
+    AirBuilder ab;
+    ab_init(&ab, 6);
+    AirType aty = (out_elem == APL_F64) ? AIR_F64 : AIR_I64;
+    int v_aux = (vec->elem == APL_F64) ? (8 | 32) : (vec->elem == APL_I64 ? 8 : 1);
+    int m_aux = (mat->elem == APL_F64) ? (8 | 32) : (mat->elem == APL_I64 ? 8 : 1);
+    int st_aux = (out_elem == APL_F64) ? (8 | 32) : 8;
+
+    unsigned b_ent = ab_begin_block(&ab);
+    unsigned arg_dst = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 0);
+    unsigned arg_ptrs = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 1);
+    unsigned arg_str = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 2);
+    unsigned arg_c = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 3);
+    unsigned arg_r = ab_emit(&ab, AIR_ARG, AIR_I64, 0, 0, 0, 0, 4);
+
+    unsigned v_dst = ab_var(&ab, AIR_I64), v_vp = ab_var(&ab, AIR_I64), v_mp = ab_var(&ab, AIR_I64);
+    unsigned v_vs = ab_var(&ab, AIR_I64), v_ms0 = ab_var(&ab, AIR_I64), v_ms1 = ab_var(&ab, AIR_I64);
+    unsigned v_r = ab_var(&ab, AIR_I64), v_c = ab_var(&ab, AIR_I64);
+    unsigned v_i = ab_var(&ab, AIR_I64), v_j = ab_var(&ab, AIR_I64);
+    unsigned v_rowm = ab_var(&ab, AIR_I64), v_rowd = ab_var(&ab, AIR_I64);
+    unsigned v_sval = ab_var(&ab, aty);
+
+    ab_vset(&ab, v_dst, arg_dst);
+    ab_vset(&ab, v_vp, ab_emit(&ab, AIR_LOAD, AIR_I64, arg_ptrs, 0, 0, 8, 0));
+    ab_vset(&ab, v_mp, ab_emit(&ab, AIR_LOAD, AIR_I64,
+                               ab_emit(&ab, AIR_ADD, AIR_I64, arg_ptrs, ab_imm_i64(&ab, 8), 0, 0, 0),
+                               0, 0, 8, 0));
+    ab_vset(&ab, v_vs, ab_emit(&ab, AIR_LOAD, AIR_I64, arg_str, 0, 0, 8, 0));
+    ab_vset(&ab, v_ms0, ab_emit(&ab, AIR_LOAD, AIR_I64,
+                                ab_emit(&ab, AIR_ADD, AIR_I64, arg_str, ab_imm_i64(&ab, 8), 0, 0, 0),
+                                0, 0, 8, 0));
+    ab_vset(&ab, v_ms1, ab_emit(&ab, AIR_LOAD, AIR_I64,
+                                ab_emit(&ab, AIR_ADD, AIR_I64, arg_str, ab_imm_i64(&ab, 16), 0, 0, 0),
+                                0, 0, 8, 0));
+    ab_vset(&ab, v_c, arg_c);
+    ab_vset(&ab, v_r, arg_r);
+    ab_vset(&ab, v_i, ab_imm_i64(&ab, 0));
+
+    if (use_v128) {
+      unsigned v_cvec = ab_var(&ab, AIR_I64);
+      unsigned v_svec = ab_var(&ab, AIR_V128);
+      ab_vset(&ab, v_cvec, ab_emit(&ab, AIR_AND, AIR_I64, arg_c, ab_imm_i64(&ab, -2), 0, 0, 0));
+      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+
+      unsigned b_rhead = ab_begin_block(&ab);
+      unsigned cr = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_r), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_rhead, AIR_JNZ, cr, 0);
+
+      unsigned b_done = ab_begin_block(&ab);
+      ab_seal(&ab, b_done, AIR_RET, ab_imm_i64(&ab, 0), 0);
+
+      unsigned b_rbody = ab_begin_block(&ab);
+      unsigned ii = ab_vget(&ab, v_i);
+      unsigned va = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_vp),
+                            ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_vs), 0, 0, 0), 0, 0, 0);
+      unsigned vv = ab_emit(&ab, AIR_LOAD, vec->elem == APL_F64 ? AIR_F64 : AIR_I64, va, 0, 0, v_aux, 0);
+      if (out_elem == APL_F64 && vec->elem != APL_F64) vv = ab_to_f64(&ab, vv, vec->elem);
+      ab_vset(&ab, v_sval, vv);
+      /* Broadcast V[r] once per row into an XMM register for the 2-wide inner loop. */
+      ab_vset(&ab, v_svec, ab_emit(&ab, AIR_V128_SPLAT_RR, AIR_V128, vv, 0, 0, 0, 8));
+      unsigned moff = ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_ms0), 0, 0, 0);
+      ab_vset(&ab, v_rowm, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_mp), moff, 0, 0, 0));
+      unsigned doff = ab_emit(&ab, AIR_SHL, AIR_I64,
+                              ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_c), 0, 0, 0),
+                              ab_imm_i64(&ab, 3), 0, 0, 0);
+      ab_vset(&ab, v_rowd, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_dst), doff, 0, 0, 0));
+      ab_vset(&ab, v_j, ab_imm_i64(&ab, 0));
+      ab_seal(&ab, b_rbody, AIR_NEXT, 0, 0);
+
+      unsigned b_vhead = ab_begin_block(&ab);
+      unsigned cv = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_cvec), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_vhead, AIR_JNZ, cv, 0);
+
+      unsigned b_thead = ab_begin_block(&ab);
+      unsigned ct = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_c), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_thead, AIR_JNZ, ct, 0);
+
+      unsigned b_rnext = ab_begin_block(&ab);
+      ab_vset(&ab, v_i, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_i), ab_imm_i64(&ab, 1), 0, 0, 0));
+      ab_seal(&ab, b_rnext, AIR_JMP, 0, b_rhead);
+
+      unsigned b_vbody = ab_begin_block(&ab);
+      unsigned jj = ab_vget(&ab, v_j);
+      unsigned boff = ab_emit(&ab, AIR_SHL, AIR_I64, jj, ab_imm_i64(&ab, 3), 0, 0, 0);
+      unsigned mv = ab_emit(&ab, AIR_V128_LOAD, AIR_V128,
+                            ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowm), boff, 0, 0, 0),
+                            0, 0, 0, 0);
+      unsigned sv = ab_vget(&ab, v_svec);
+      unsigned rv = vec_on_left
+          ? ab_emit(&ab, AIR_V128_LANE_RR, AIR_V128, sv, mv, 0, lop, 8)
+          : ab_emit(&ab, AIR_V128_LANE_RR, AIR_V128, mv, sv, 0, lop, 8);
+      ab_emit(&ab, AIR_V128_STORE, AIR_I64,
+              ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowd), boff, 0, 0, 0),
+              rv, 0, 0, 0);
+      ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, jj, ab_imm_i64(&ab, 2), 0, 0, 0));
+      ab_seal(&ab, b_vbody, AIR_JMP, 0, b_vhead);
+
+      unsigned b_tbody = ab_begin_block(&ab);
+      unsigned jt = ab_vget(&ab, v_j);
+      unsigned toff = ab_emit(&ab, AIR_SHL, AIR_I64, jt, ab_imm_i64(&ab, 3), 0, 0, 0);
+      unsigned mt = ab_emit(&ab, AIR_LOAD, aty,
+                            ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowm), toff, 0, 0, 0),
+                            0, 0, st_aux, 0);
+      unsigned stv = ab_vget(&ab, v_sval);
+      unsigned res;
+      if (prim == APL_P_DIV) {
+        res = vec_on_left ? ab_emit(&ab, AIR_FDIV, AIR_F64, stv, mt, 0, 0, 0)
+                          : ab_emit(&ab, AIR_FDIV, AIR_F64, mt, stv, 0, 0, 0);
+      } else {
+        res = vec_on_left ? ab_emit_reduce_step(&ab, prim, out_elem, stv, mt)
+                          : ab_emit_reduce_step(&ab, prim, out_elem, mt, stv);
+      }
+      ab_emit(&ab, AIR_STORE, aty,
+              ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowd), toff, 0, 0, 0),
+              res, 0, st_aux, 0);
+      ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, jt, ab_imm_i64(&ab, 1), 0, 0, 0));
+      ab_seal(&ab, b_tbody, AIR_JMP, 0, b_thead);
+
+      ab.f.block[b_rhead].target = b_rbody;
+      ab.f.block[b_vhead].target = b_vbody;
+      ab.f.block[b_thead].target = b_tbody;
+    } else {
+      ab_seal(&ab, b_ent, AIR_NEXT, 0, 0);
+
+      unsigned b_rhead = ab_begin_block(&ab);
+      unsigned cr = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_i), ab_vget(&ab, v_r), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_rhead, AIR_JNZ, cr, 0);
+
+      unsigned b_done = ab_begin_block(&ab);
+      ab_seal(&ab, b_done, AIR_RET, ab_imm_i64(&ab, 0), 0);
+
+      unsigned b_rbody = ab_begin_block(&ab);
+      unsigned ii = ab_vget(&ab, v_i);
+      unsigned va = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_vp),
+                            ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_vs), 0, 0, 0), 0, 0, 0);
+      unsigned vv = ab_emit(&ab, AIR_LOAD, vec->elem == APL_F64 ? AIR_F64 : AIR_I64, va, 0, 0, v_aux, 0);
+      if (out_elem == APL_F64 && vec->elem != APL_F64) vv = ab_to_f64(&ab, vv, vec->elem);
+      ab_vset(&ab, v_sval, vv);
+      ab_vset(&ab, v_rowm, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_mp),
+                                   ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_ms0), 0, 0, 0), 0, 0, 0));
+      unsigned doff = ab_emit(&ab, AIR_SHL, AIR_I64,
+                              ab_emit(&ab, AIR_MUL, AIR_I64, ii, ab_vget(&ab, v_c), 0, 0, 0),
+                              ab_imm_i64(&ab, 3), 0, 0, 0);
+      ab_vset(&ab, v_rowd, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_dst), doff, 0, 0, 0));
+      ab_vset(&ab, v_j, ab_imm_i64(&ab, 0));
+      ab_seal(&ab, b_rbody, AIR_NEXT, 0, 0);
+
+      unsigned b_chead = ab_begin_block(&ab);
+      unsigned cc = ab_emit(&ab, AIR_ICMP, AIR_I64, ab_vget(&ab, v_j), ab_vget(&ab, v_c), 0, AIR_CC_ULT, 0);
+      ab_seal(&ab, b_chead, AIR_JNZ, cc, 0);
+
+      unsigned b_rnext = ab_begin_block(&ab);
+      ab_vset(&ab, v_i, ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_i), ab_imm_i64(&ab, 1), 0, 0, 0));
+      ab_seal(&ab, b_rnext, AIR_JMP, 0, b_rhead);
+
+      unsigned b_cbody = ab_begin_block(&ab);
+      unsigned jj = ab_vget(&ab, v_j);
+      unsigned ma = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowm),
+                            ab_emit(&ab, AIR_MUL, AIR_I64, jj, ab_vget(&ab, v_ms1), 0, 0, 0), 0, 0, 0);
+      unsigned mv = ab_emit(&ab, AIR_LOAD, mat->elem == APL_F64 ? AIR_F64 : AIR_I64, ma, 0, 0, m_aux, 0);
+      if (out_elem == APL_F64 && mat->elem != APL_F64) mv = ab_to_f64(&ab, mv, mat->elem);
+      unsigned sv = ab_vget(&ab, v_sval);
+      unsigned res;
+      if (prim == APL_P_DIV) {
+        res = vec_on_left ? ab_emit(&ab, AIR_FDIV, AIR_F64, sv, mv, 0, 0, 0)
+                          : ab_emit(&ab, AIR_FDIV, AIR_F64, mv, sv, 0, 0, 0);
+      } else {
+        res = vec_on_left ? ab_emit_reduce_step(&ab, prim, out_elem, sv, mv)
+                          : ab_emit_reduce_step(&ab, prim, out_elem, mv, sv);
+      }
+      unsigned da = ab_emit(&ab, AIR_ADD, AIR_I64, ab_vget(&ab, v_rowd),
+                            ab_emit(&ab, AIR_SHL, AIR_I64, jj, ab_imm_i64(&ab, 3), 0, 0, 0), 0, 0, 0);
+      ab_emit(&ab, AIR_STORE, aty, da, res, 0, st_aux, 0);
+      ab_vset(&ab, v_j, ab_emit(&ab, AIR_ADD, AIR_I64, jj, ab_imm_i64(&ab, 1), 0, 0, 0));
+      ab_seal(&ab, b_cbody, AIR_JMP, 0, b_chead);
+
+      ab.f.block[b_rhead].target = b_rbody;
+      ab.f.block[b_chead].target = b_cbody;
+    }
+
+    fn = compile_and_cache(ctx, &ab, key, 6, kh, KERN_RANK_MAP2D);
+    ab_dispose(&ab);
+    if (!fn) return APL_OK;
+  }
+
+  uint64_t oext[2] = {R, C};
+  AplStatus st = apl_alloc(ctx, out_elem, 2, oext, out);
+  if (st != APL_OK) { *handled = true; return st; }
+  const void *ptrs[2] = {vec->owner->data + vec->origin, mat->owner->data + mat->origin};
+  int64_t strides[3] = {vec->stride[0], mat->stride[0], mat->stride[1]};
+  (void)fn(out->owner->data, ptrs, strides, C, R, 0);
+  if (!ctx->fast_math && !verify_f64_array_finite(out)) {
+    apl_release(out);
+    return APL_OK;
+  }
+  apl_update_i64_range(out);
+  ctx->stats.jit_runs++;
+  ctx->stats.rank_runs++;
+  if (use_v128) ctx->stats.simd_runs++;
+  ctx->stats.fused_ops += 2;
+  *handled = true;
+  return APL_OK;
+}
+
 /* ---- Top-level JIT pattern dispatcher ---- */
 
 /* Unwrap bound function names so `mean X` or `A dot B` fuses identically to
@@ -1465,6 +2203,27 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
       }
     }
 
+    /* Rank-cell fused 2D row reduction: `op/⍤1 M` */
+    if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_RANK) {
+      const AplAst *last = fast; AplExprId lid = fn->a;
+      resolve_fn(ctx, &last, &lid);
+      const AplNode *lfn = &last->nodes[lid];
+      if (lfn->kind == APL_N_DERIVED1 && lfn->mod == APL_OP_REDUCE &&
+          last->nodes[lfn->a].kind == APL_N_PRIM) {
+        AplArray rspec, my;
+        if (apl_eval_ref(ctx, fast, fn->b, &rspec) == APL_OK) {
+          bool is_rank1 = (rspec.count == 1 &&
+                           apl_read_i64_at(&rspec, rspec.origin) == 1);
+          apl_release(&rspec);
+          if (is_rank1 && apl_eval_ref(ctx, ast, n->b, &my) == APL_OK) {
+            AplStatus st = run_jit_rank_red2d(ctx, last->nodes[lfn->a].prim, &my, out, handled);
+            apl_release(&my);
+            if (*handled) return st;
+          }
+        }
+      }
+    }
+
     if (fn->kind == APL_N_DERIVED1 &&
         (fn->mod == APL_OP_REDUCE || fn->mod == APL_OP_SCAN) &&
         fast->nodes[fn->a].kind == APL_N_PRIM) {
@@ -1480,6 +2239,16 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
       }
       dag_dispose(&d);
       if (*handled) return st;
+      /* Also fuse 2D matrix row reduction `+/ M` via KERN_RANK_RED2D! */
+      if (fn->mod == APL_OP_REDUCE) {
+        AplArray my;
+        if (apl_eval_ref(ctx, ast, n->b, &my) == APL_OK) {
+          if (my.rank == 2)
+            st = run_jit_rank_red2d(ctx, fast->nodes[fn->a].prim, &my, out, handled);
+          apl_release(&my);
+          if (*handled) return st;
+        }
+      }
     }
 
     /* Fork `(f/ g h) y` (e.g. mean `(+/ ÷ ≢) X` or centering `(⊢ - +/ ÷ ≢) X`):
@@ -1585,6 +2354,44 @@ AplStatus apl_try_eval_jit(AplCtx *ctx, const AplAst *ast, AplExprId id,
           if (*handled) return st;
         } else {
           apl_release(&ay);
+        }
+      }
+    }
+
+    /* Rank-cell fused 2D row broadcast: `V (op⍤0 1) M` or `M (op⍤1 0) V` */
+    if (fn->kind == APL_N_DERIVED2 && fn->mod == APL_OP_RANK) {
+      const AplAst *last = fast; AplExprId lid = fn->a;
+      resolve_fn(ctx, &last, &lid);
+      const AplNode *lfn = &last->nodes[lid];
+      if (lfn->kind == APL_N_PRIM) {
+        AplArray rspec;
+        if (apl_eval_ref(ctx, fast, fn->b, &rspec) == APL_OK) {
+          int64_t lr = -99, rr = -99;
+          if (rspec.count == 2) {
+            lr = apl_read_i64_at(&rspec, (int64_t)apl_linear_to_offset(&rspec, 0));
+            rr = apl_read_i64_at(&rspec, (int64_t)apl_linear_to_offset(&rspec, 1));
+          } else if (rspec.count == 3) {
+            lr = apl_read_i64_at(&rspec, (int64_t)apl_linear_to_offset(&rspec, 1));
+            rr = apl_read_i64_at(&rspec, (int64_t)apl_linear_to_offset(&rspec, 2));
+          }
+          apl_release(&rspec);
+          if ((lr == 0 && rr == 1) || (lr == 1 && rr == 0)) {
+            AplArray ax, ay;
+            if (apl_eval_ref(ctx, ast, n->c, &ay) == APL_OK) {
+              if (apl_eval_ref(ctx, ast, n->a, &ax) == APL_OK) {
+                AplStatus st = APL_OK;
+                if (lr == 0 && rr == 1)
+                  st = run_jit_rank_map2d(ctx, lfn->prim, &ax, &ay, true, out, handled);
+                else
+                  st = run_jit_rank_map2d(ctx, lfn->prim, &ay, &ax, false, out, handled);
+                apl_release(&ax);
+                apl_release(&ay);
+                if (*handled) return st;
+              } else {
+                apl_release(&ay);
+              }
+            }
+          }
         }
       }
     }

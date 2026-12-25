@@ -27,6 +27,8 @@ static int x64_op_requires_sse(AirOp op) {
   case AIR_V128_LOAD:
   case AIR_V128_STORE:
   case AIR_V128_BIN_RR:
+  case AIR_V128_LANE_RR:
+  case AIR_V128_SPLAT_RR:
     return 1;
   default:
     return op >= AIR_X64_V128_CMP && op <= AIR_X64_V128_MOVNTDQ;

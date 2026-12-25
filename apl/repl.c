@@ -1,0 +1,582 @@
+/* Interactive UTF-8 terminal REPL for AIRPL.
+ *
+ * Features:
+ *  - Live ASCII -> APL glyph conversion: exact keyword spellings (`iota`, `rho`,
+ *    `grade`, `rank`, `tr`, `<-`, `<=`, ...) convert cleanly to UTF-8 APL glyphs
+ *    as you type (on Space when autoconv is enabled, or on Tab at any time).
+ *  - Live fuzzy + prefix symbol suggestion bar below the prompt as you type
+ *    ASCII, ranked over a flat static catalog (exact > prefix > word > fuzzy).
+ *  - Subtle right-aligned bottom status hint (`Ctrl+? help · Tab→glyph`) sized
+ *    to the live terminal width via TIOCGWINSZ.
+ *  - Boxed quick-reference card popup triggered by Ctrl+? (0x1F), Alt+?, F1,
+ *    or `]help`, preserving the active input buffer on return.
+ *  - UTF-8 codepoint-aware line editing and flat ring-buffer history (no linked
+ *    lists), with automatic non-TTY fallback when stdin is redirected. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "apl.h"
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+
+typedef struct {
+  const char *glyph;     /* UTF-8 APL glyph */
+  const char *ascii;     /* canonical ASCII spelling */
+  const char *keywords;  /* space-separated search terms */
+  const char *brief;     /* short monadic / dyadic summary */
+  uint8_t auto_space;    /* 1 = auto-convert exact ASCII word on Space */
+} AplSymEntry;
+
+static const AplSymEntry g_syms[] = {
+  {"⍳", "iota",      "iota index range generator of find lookup", "index gen / index-of", 1},
+  {"⍴", "rho",       "rho shape reshape dim size",                "shape / reshape",      1},
+  {"⍉", "tr",        "tr transpose flip axes swap",               "transpose",            1},
+  {"⌽", "rev",       "rev reverse rotate last axis",              "reverse / rotate",     1},
+  {"⊖", "rev1",      "rev1 reverse rotate first axis",            "reverse1 / rotate1",   1},
+  {"≢", "tally",     "tally count length rows leading",           "tally (leading dim)",  1},
+  {"⍋", "grade",     "grade gradeup sort asc ascending order",    "grade up (sort asc)",  1},
+  {"⍒", "gradedown", "gradedown sort desc descending order",      "grade down (sort)",    1},
+  {"↑", "take",      "take head prefix first",                    "first / take",         1},
+  {"↓", "drop",      "drop tail skip",                            "drop",                 1},
+  {"⊃", "first",     "first head elem scalar",                    "first element",        1},
+  {"⊢", "right",     "right identity dex id",                     "same / right",         1},
+  {"⊣", "left",      "left identity lev",                         "same / left",          1},
+  {"×", "*",         "mul times multiply signum prod",            "signum / times",       0},
+  {"÷", "%",         "div divide reciprocal quot",                "recip / divide",       0},
+  {"⋆", "**",        "pow power exp exponent star",               "exp / power",          1},
+  {"⍟", "ln",        "ln log logarithm base",                     "ln / log base",        1},
+  {"⌊", "min",       "min floor lesser minimum",                  "floor / min",          1},
+  {"⌈", "max",       "max ceil ceiling greater maximum",          "ceil / max",           1},
+  {"|", "abs",       "abs mod residue modulo magnitude",          "abs / residue",        1},
+  {"≤", "<=",        "le lte less equal",                         "less or equal",        1},
+  {"≥", ">=",        "ge gte greater equal",                      "greater or equal",     1},
+  {"≠", "!=",        "ne neq not equal diff",                     "not equal",            1},
+  {"∧", "and",       "and logic bool",                            "logical and",          1},
+  {"∨", "or",        "or logic bool",                             "logical or",           1},
+  {"~", "not",       "not negate invert bool",                    "logical not",          1},
+  {"←", "<-",        "assign bind set arrow",                     "assignment",           1},
+  {"⋄", ";",         "diamond sep statement next",                "statement separator",  0},
+  {"⍨", "self",      "self commute selfie swap dup",              "commute / selfie",     1},
+  {"¨", "each",      "each map apply",                            "each",                 1},
+  {"⍤", "rank",      "rank cell atop frame",                      "rank operator",        1},
+  {"∘.", "o.",       "outer product cartesian table",             "outer product",        1},
+  {"∘", "beside",    "beside compose curry bind jot",             "beside / bind",        1},
+  {"⌿", "/1",        "reduce1 first axis compress1",              "reduce1 / compress1",  0},
+  {"⍀", "\\1",       "scan1 first axis prefix",                   "scan1",                0},
+  {"¯", "neg",       "high minus negative literal",               "negative literal",     0},
+  {"⍵", "omega",     "omega right arg dfn w",                     "dfn right arg",        1},
+  {"⍺", "alpha",     "alpha left arg dfn a",                      "dfn left arg",         1},
+  {"∇", "rec",       "rec del self recurse dfn",                  "dfn self-recursion",   1},
+  {"⍝", "//",        "comment lamp note",                         "line comment",         0},
+};
+#define NUM_SYMS (sizeof(g_syms) / sizeof(g_syms[0]))
+
+/* Fuzzy + prefix matcher: exact ASCII > ASCII prefix > keyword word prefix >
+ * ordered subsequence match (prefers consecutive runs). Returns 0 on miss. */
+static int score_sym(const AplSymEntry *e, const char *q, size_t qlen) {
+  if (qlen == 0) return 0;
+  size_t alen = strlen(e->ascii);
+  if (alen == qlen && strncasecmp(e->ascii, q, qlen) == 0)
+    return 1000;
+  if (alen > qlen && strncasecmp(e->ascii, q, qlen) == 0)
+    return 600 - (int)(alen - qlen) * 8;
+  /* Word-start prefix in keywords */
+  const char *p = e->keywords;
+  while (*p) {
+    while (*p == ' ') ++p;
+    if (!*p) break;
+    const char *w = p;
+    while (*p && *p != ' ') ++p;
+    size_t wlen = (size_t)(p - w);
+    if (wlen >= qlen && strncasecmp(w, q, qlen) == 0)
+      return (wlen == qlen ? 500 : 380) - (int)(wlen - qlen) * 4;
+  }
+  /* Ordered subsequence fuzzy match over ascii + keywords */
+  const char *hay = e->keywords;
+  size_t qi = 0;
+  int score = 120, streak = 0;
+  for (const char *h = hay; *h && qi < qlen; ++h) {
+    if (tolower((unsigned char)*h) == tolower((unsigned char)q[qi])) {
+      qi++;
+      streak++;
+      score += streak * 10;
+      if (h == hay || h[-1] == ' ') score += 20;
+    } else {
+      streak = 0;
+    }
+  }
+  return (qi == qlen) ? score : 0;
+}
+
+typedef struct {
+  int idx;
+  int score;
+} SymMatch;
+
+static size_t find_sym_matches(const char *q, size_t qlen, SymMatch *out,
+                               size_t max_out) {
+  size_t n = 0;
+  for (size_t i = 0; i < NUM_SYMS; ++i) {
+    int sc = score_sym(&g_syms[i], q, qlen);
+    if (sc <= 0) continue;
+    /* Insert sorted descending into tiny flat top-K array (max_out <= 8). */
+    size_t pos = n;
+    while (pos > 0 && out[pos - 1].score < sc) {
+      if (pos < max_out) out[pos] = out[pos - 1];
+      pos--;
+    }
+    if (pos < max_out) {
+      out[pos] = (SymMatch){(int)i, sc};
+      if (n < max_out) n++;
+    }
+  }
+  return n;
+}
+
+/* Compute UTF-8 visual display columns (all APL glyphs & ASCII are width 1). */
+static size_t utf8_cols(const char *s, size_t bytes) {
+  size_t cols = 0;
+  for (size_t i = 0; i < bytes; ++i)
+    if (((unsigned char)s[i] & 0xC0) != 0x80) cols++;
+  return cols;
+}
+
+static size_t utf8_prev_char(const char *buf, size_t pos) {
+  if (pos == 0) return 0;
+  pos--;
+  while (pos > 0 && (((unsigned char)buf[pos] & 0xC0) == 0x80)) pos--;
+  return pos;
+}
+
+static size_t utf8_next_char(const char *buf, size_t len, size_t pos) {
+  if (pos >= len) return len;
+  pos++;
+  while (pos < len && (((unsigned char)buf[pos] & 0xC0) == 0x80)) pos++;
+  return pos;
+}
+
+static int term_cols(void) {
+  struct winsize ws;
+  if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40)
+    return (int)ws.ws_col;
+  return 80;
+}
+
+/* Find the ASCII word or multi-char ASCII operator immediately before `cur`. */
+static size_t active_ascii_token(const char *buf, size_t cur, size_t *tok_start) {
+  if (cur == 0) { *tok_start = 0; return 0; }
+  /* Check 2-char ASCII operator tokens (`<-`, `<=`, `>=`, `!=`, `**`, `o.`). */
+  if (cur >= 2) {
+    const char *p = buf + cur - 2;
+    if ((p[0] == '<' && p[1] == '-') || (p[0] == '<' && p[1] == '=') ||
+        (p[0] == '>' && p[1] == '=') || (p[0] == '!' && p[1] == '=') ||
+        (p[0] == '*' && p[1] == '*') || (p[0] == 'o' && p[1] == '.')) {
+      *tok_start = cur - 2;
+      return 2;
+    }
+  }
+  /* Otherwise scan backwards across ASCII letters/digits/underscore. */
+  size_t s = cur;
+  while (s > 0 && (isalnum((unsigned char)buf[s - 1]) || buf[s - 1] == '_')) s--;
+  if (s < cur && isalpha((unsigned char)buf[s])) {
+    *tok_start = s;
+    return cur - s;
+  }
+  *tok_start = cur;
+  return 0;
+}
+
+/* Check whether `cur` is currently inside `{ ... }` (used for `a`/`w` Tab hints). */
+static bool inside_braces(const char *buf, size_t cur) {
+  int d = 0;
+  for (size_t i = 0; i < cur; ++i) {
+    if (buf[i] == '{') d++;
+    else if (buf[i] == '}' && d > 0) d--;
+  }
+  return d > 0;
+}
+
+void apl_print_refcard(FILE *out) {
+  fputs(
+      "\n"
+      "\x1b[1;36m╭─────────────────────── AIRPL Quick Reference (Dyalog + ASCII) ───────────────────────╮\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m \x1b[1mScalar & Logic\x1b[0m    +  -  ×(*)  ÷(%)  ⋆(**)  ⍟(ln)  ⌊(min)  ⌈(max)  |(abs/mod)       \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m                   <  ≤(<=)  =  ≥(>=)  >  ≠(!=)  ∧(and)  ∨(or)  ~(not)  ¯(neg lit)    \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m \x1b[1mStructural\x1b[0m        ⍴(rho) shape/reshape   ⍳(iota) range / X⍳Y index-of   ,(ravel/cat) \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m                   ⍉(tr) transpose   ⌽(rev) reverse/rot   ≢(tally)   ↑(take)  ↓(drop) \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m                   ⊃(first)   ⊢(right)   ⊣(left)   ⍋(grade) asc   ⍒(gradedown) desc   \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m \x1b[1mOperators\x1b[0m         f/ reduce  f\\ scan  A/Y compress  f⍨(self)  f¨(each)  f⍤r(rank)    \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m                   f.g inner (A +.× B)   ∘.g(o.g) outer   f∘g(beside)   ←(<-) assign  \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m \x1b[1mTrains & Dfns\x1b[0m     (f g) atop   (f g h) fork   (A g h) A-train   mean ← (+/ ÷ ≢)      \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m                   { ⍵(w)  ⍺(a)  ∇(rec)  cond : expr ⋄ ... }   fact ← {⍵≤1:1 ⋄ ⍵×∇⍵-1}\x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m \x1b[1mREPL Keys\x1b[0m         \x1b[33mTab\x1b[0m convert ASCII→glyph  \x1b[33mSpace\x1b[0m auto-glyph (]autoconv)  \x1b[33m↑/↓\x1b[0m history   \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m                   \x1b[33mCtrl+?\x1b[0m / \x1b[33mF1\x1b[0m / \x1b[33m]help\x1b[0m refcard  \x1b[33m]fast ]strict ]io 0|1 ]jit ]ref ]stats\x1b[0m \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m╰──────────────────────────────────────────────────────────────────────────────────────╯\x1b[0m\n",
+      out);
+  fflush(out);
+}
+
+static bool repl_replace_range(char *buf, size_t *len, size_t *cur, size_t cap,
+                               size_t start, size_t end, const char *rep) {
+  size_t rlen = strlen(rep);
+  size_t old_len = end - start;
+  if (*len - old_len + rlen + 1 >= cap) return false;
+  memmove(buf + start + rlen, buf + end, *len - end + 1);
+  memcpy(buf + start, rep, rlen);
+  *len = *len - old_len + rlen;
+  *cur = start + rlen;
+  return true;
+}
+
+static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
+                                  size_t len, size_t cur, bool autoconv,
+                                  int tab_idx) {
+  int cols = term_cols();
+  /* 1. Prompt line: `      <buf>` */
+  fputs("\r\x1b[2K\x1b[36m      \x1b[0m", stdout);
+  fwrite(buf, 1, len, stdout);
+
+  /* 2. Status / live fuzzy suggestion bar on the line immediately below. */
+  fputs("\r\n\x1b[2K", stdout);
+  size_t ts = 0;
+  size_t tlen = active_ascii_token(buf, cur, &ts);
+  SymMatch matches[6];
+  size_t nm = 0;
+  if (tlen > 0) {
+    /* Special-case single-letter `w`/`a` inside `{...}` as dfn arg hints. */
+    if (tlen == 1 && inside_braces(buf, cur) &&
+        (buf[ts] == 'w' || buf[ts] == 'a')) {
+      const char *full = (buf[ts] == 'w') ? "omega" : "alpha";
+      nm = find_sym_matches(full, strlen(full), matches, 6);
+    } else {
+      nm = find_sym_matches(buf + ts, tlen, matches, 6);
+    }
+  }
+
+  const char *right_hint = "Ctrl+? help · Tab→glyph";
+  size_t right_vis = utf8_cols(right_hint, strlen(right_hint));
+  int budget = cols - (int)right_vis - 3;
+  if (budget < 12) budget = 12;
+
+  char left_plain[512];
+  size_t left_vis = 0;
+  left_plain[0] = 0;
+  if (nm > 0) {
+    int sel = (tab_idx >= 0 && (size_t)tab_idx < nm) ? tab_idx : 0;
+    for (size_t i = 0; i < nm; ++i) {
+      const AplSymEntry *e = &g_syms[matches[i].idx];
+      char item[96];
+      int n = snprintf(item, sizeof item, "%s%s %s (%s)",
+                       i ? "  " : "", e->glyph, e->ascii, e->brief);
+      if (n <= 0) break;
+      size_t ivis = utf8_cols(item, (size_t)n);
+      if ((int)(left_vis + ivis) > budget) {
+        /* Try shorter `glyph ascii` form if full description won't fit. */
+        n = snprintf(item, sizeof item, "%s%s %s", i ? "  " : "", e->glyph, e->ascii);
+        ivis = utf8_cols(item, (size_t)n);
+        if ((int)(left_vis + ivis) > budget) break;
+      }
+      if ((int)i == sel) {
+        fputs(i ? "  " : "", stdout);
+        fprintf(stdout, "\x1b[1;36m%s\x1b[0m \x1b[33m%s\x1b[0m\x1b[2m(%s)\x1b[0m",
+                e->glyph, e->ascii, e->brief);
+        /* Approximate printed width accurately for right-alignment. */
+        left_vis += (i ? 2 : 0) + utf8_cols(e->glyph, strlen(e->glyph)) + 1 +
+                    strlen(e->ascii) + 2 + strlen(e->brief);
+      } else {
+        fputs(i ? "  " : "", stdout);
+        fprintf(stdout, "\x1b[36m%s\x1b[0m \x1b[2m%s\x1b[0m", e->glyph, e->ascii);
+        left_vis += (i ? 2 : 0) + utf8_cols(e->glyph, strlen(e->glyph)) + 1 +
+                    strlen(e->ascii);
+      }
+    }
+  } else {
+    int n = snprintf(left_plain, sizeof left_plain,
+                     "%s · ⎕IO←%d · %s · auto:%s",
+                     ctx->fast_math ? "fast" : "strict",
+                     ctx->io,
+                     ctx->use_jit ? "jit" : "ref",
+                     autoconv ? "on" : "off");
+    if (n > 0) {
+      left_vis = utf8_cols(left_plain, (size_t)n);
+      if ((int)left_vis <= budget)
+        fprintf(stdout, "\x1b[2m%s\x1b[0m", left_plain);
+      else
+        left_vis = 0;
+    }
+  }
+
+  /* Pad cleanly so the help hint sits at the bottom-right corner. */
+  int pad = cols - (int)left_vis - (int)right_vis - 1;
+  if (pad > 0) {
+    for (int k = 0; k < pad; ++k) fputc(' ', stdout);
+    fprintf(stdout, "\x1b[2m%s\x1b[0m", right_hint);
+  }
+
+  /* Move cursor back up to the prompt line at exact visual column `6 + cur_cols`. */
+  size_t ccol = 6 + utf8_cols(buf, cur);
+  fprintf(stdout, "\x1b[1A\r\x1b[%zuC", ccol);
+  fflush(stdout);
+}
+
+#define REPL_HIST_MAX 128
+#define REPL_LINE_CAP 4096
+
+int apl_repl_run(AplCtx *ctx, int (*exec_line)(AplCtx *, const char *, bool)) {
+  if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+    char buf[REPL_LINE_CAP];
+    while (fgets(buf, sizeof buf, stdin)) {
+      (void)exec_line(ctx, buf, true);
+    }
+    return 0;
+  }
+
+  struct termios orig_tio, raw_tio;
+  if (tcgetattr(STDIN_FILENO, &orig_tio) != 0) {
+    char buf[REPL_LINE_CAP];
+    while (fgets(buf, sizeof buf, stdin))
+      (void)exec_line(ctx, buf, true);
+    return 0;
+  }
+  raw_tio = orig_tio;
+  raw_tio.c_iflag &= ~(unsigned)(ICRNL | IXON);
+  raw_tio.c_lflag &= ~(unsigned)(ECHO | ICANON | IEXTEN);
+  raw_tio.c_cc[VMIN] = 1;
+  raw_tio.c_cc[VTIME] = 0;
+
+  char *hist[REPL_HIST_MAX];
+  memset(hist, 0, sizeof hist);
+  size_t hist_len = 0;
+  bool autoconv = true;
+
+  fputs("\x1b[1;36mAIRPL\x1b[0m \x1b[2m(Dyalog-referenced APL + trains + V128 AIR JIT · type ASCII or UTF-8 · Ctrl+? help)\x1b[0m\n",
+        stdout);
+  fflush(stdout);
+
+  char buf[REPL_LINE_CAP];
+  for (;;) {
+    size_t len = 0, cur = 0;
+    buf[0] = 0;
+    int hist_pos = (int)hist_len;
+    int tab_idx = -1;
+
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw_tio);
+    render_prompt_and_bar(ctx, buf, len, cur, autoconv, tab_idx);
+
+    bool eof = false;
+    bool submit = false;
+    while (!eof && !submit) {
+      unsigned char ch = 0;
+      ssize_t nr = read(STDIN_FILENO, &ch, 1);
+      if (nr <= 0) { eof = true; break; }
+
+      if (ch == 4) { /* Ctrl+D */
+        if (len == 0) { eof = true; break; }
+        if (cur < len) {
+          size_t nxt = utf8_next_char(buf, len, cur);
+          memmove(buf + cur, buf + nxt, len - nxt + 1);
+          len -= (nxt - cur);
+        }
+        tab_idx = -1;
+      } else if (ch == 3) { /* Ctrl+C: clear current line */
+        len = 0; cur = 0; buf[0] = 0; tab_idx = -1;
+      } else if (ch == 13 || ch == 10) { /* Enter */
+        submit = true;
+        break;
+      } else if (ch == 31) { /* Ctrl+? (POSIX Ctrl+_/Ctrl+? = 0x1F) */
+        fputs("\r\n\x1b[2K", stdout);
+        apl_print_refcard(stdout);
+        fputs("\x1b[2mPress any key to return...\x1b[0m", stdout);
+        fflush(stdout);
+        unsigned char dummy = 0;
+        (void)read(STDIN_FILENO, &dummy, 1);
+        fputs("\r\x1b[2K", stdout);
+      } else if (ch == 9) { /* Tab: convert ASCII token to top fuzzy/prefix APL glyph */
+        size_t ts = 0;
+        size_t tlen = active_ascii_token(buf, cur, &ts);
+        if (tlen > 0) {
+          SymMatch matches[6];
+          size_t nm = 0;
+          if (tlen == 1 && inside_braces(buf, cur) &&
+              (buf[ts] == 'w' || buf[ts] == 'a')) {
+            const char *full = (buf[ts] == 'w') ? "omega" : "alpha";
+            nm = find_sym_matches(full, strlen(full), matches, 6);
+          } else {
+            nm = find_sym_matches(buf + ts, tlen, matches, 6);
+          }
+          if (nm > 0) {
+            const AplSymEntry *e = &g_syms[matches[0].idx];
+            (void)repl_replace_range(buf, &len, &cur, sizeof buf, ts, cur, e->glyph);
+          }
+        }
+        tab_idx = -1;
+      } else if (ch == ' ') {
+        if (autoconv) {
+          size_t ts = 0;
+          size_t tlen = active_ascii_token(buf, cur, &ts);
+          if (tlen > 0) {
+            for (size_t i = 0; i < NUM_SYMS; ++i) {
+              if (g_syms[i].auto_space && strlen(g_syms[i].ascii) == tlen &&
+                  memcmp(g_syms[i].ascii, buf + ts, tlen) == 0) {
+                (void)repl_replace_range(buf, &len, &cur, sizeof buf, ts, cur,
+                                         g_syms[i].glyph);
+                break;
+              }
+            }
+          }
+        }
+        if (len + 2 < sizeof buf) {
+          memmove(buf + cur + 1, buf + cur, len - cur + 1);
+          buf[cur++] = ' ';
+          len++;
+        }
+        tab_idx = -1;
+      } else if (ch == 127 || ch == 8) { /* Backspace */
+        if (cur > 0) {
+          size_t prev = utf8_prev_char(buf, cur);
+          memmove(buf + prev, buf + cur, len - cur + 1);
+          len -= (cur - prev);
+          cur = prev;
+        }
+        tab_idx = -1;
+      } else if (ch == 1) { /* Ctrl+A Home */
+        cur = 0;
+      } else if (ch == 5) { /* Ctrl+E End */
+        cur = len;
+      } else if (ch == 11) { /* Ctrl+K kill to end */
+        buf[cur] = 0; len = cur;
+      } else if (ch == 21) { /* Ctrl+U kill to start */
+        memmove(buf, buf + cur, len - cur + 1);
+        len -= cur; cur = 0;
+      } else if (ch == 12) { /* Ctrl+L clear screen */
+        fputs("\x1b[2J\x1b[H", stdout);
+      } else if (ch == 27) { /* Escape sequence (arrows, F1, Alt+?) */
+        unsigned char s1 = 0;
+        if (read(STDIN_FILENO, &s1, 1) == 1) {
+          if (s1 == '?') { /* Alt+? -> refcard */
+            fputs("\r\n\x1b[2K", stdout);
+            apl_print_refcard(stdout);
+            fputs("\x1b[2mPress any key to return...\x1b[0m", stdout);
+            fflush(stdout);
+            unsigned char dummy = 0;
+            (void)read(STDIN_FILENO, &dummy, 1);
+            fputs("\r\x1b[2K", stdout);
+          } else if (s1 == 'O') {
+            unsigned char s2 = 0;
+            if (read(STDIN_FILENO, &s2, 1) == 1 && s2 == 'P') { /* F1 */
+              fputs("\r\n\x1b[2K", stdout);
+              apl_print_refcard(stdout);
+              fputs("\x1b[2mPress any key to return...\x1b[0m", stdout);
+              fflush(stdout);
+              unsigned char dummy = 0;
+              (void)read(STDIN_FILENO, &dummy, 1);
+              fputs("\r\x1b[2K", stdout);
+            }
+          } else if (s1 == '[') {
+            unsigned char s2 = 0;
+            if (read(STDIN_FILENO, &s2, 1) == 1) {
+              if (s2 == 'D') { /* Left */
+                cur = utf8_prev_char(buf, cur);
+              } else if (s2 == 'C') { /* Right */
+                cur = utf8_next_char(buf, len, cur);
+              } else if (s2 == 'A') { /* Up history */
+                if (hist_pos > 0) {
+                  hist_pos--;
+                  len = strlen(hist[hist_pos]);
+                  memcpy(buf, hist[hist_pos], len + 1);
+                  cur = len;
+                }
+              } else if (s2 == 'B') { /* Down history */
+                if (hist_pos + 1 < (int)hist_len) {
+                  hist_pos++;
+                  len = strlen(hist[hist_pos]);
+                  memcpy(buf, hist[hist_pos], len + 1);
+                  cur = len;
+                } else {
+                  hist_pos = (int)hist_len;
+                  len = 0; cur = 0; buf[0] = 0;
+                }
+              } else if (s2 == 'H') {
+                cur = 0;
+              } else if (s2 == 'F') {
+                cur = len;
+              } else if (s2 == '3') { /* Delete `\x1b[3~` */
+                unsigned char tilde = 0;
+                (void)read(STDIN_FILENO, &tilde, 1);
+                if (cur < len) {
+                  size_t nxt = utf8_next_char(buf, len, cur);
+                  memmove(buf + cur, buf + nxt, len - nxt + 1);
+                  len -= (nxt - cur);
+                }
+              }
+            }
+          }
+        }
+        tab_idx = -1;
+      } else if (ch >= 32) {
+        /* Insert single ASCII byte or full multi-byte UTF-8 sequence. */
+        unsigned char seq[4] = {ch, 0, 0, 0};
+        size_t slen = 1;
+        if ((ch & 0xE0) == 0xC0) slen = 2;
+        else if ((ch & 0xF0) == 0xE0) slen = 3;
+        else if ((ch & 0xF8) == 0xF0) slen = 4;
+        for (size_t k = 1; k < slen; ++k) {
+          if (read(STDIN_FILENO, &seq[k], 1) != 1) { slen = k; break; }
+        }
+        if (len + slen + 1 < sizeof buf) {
+          memmove(buf + cur + slen, buf + cur, len - cur + 1);
+          memcpy(buf + cur, seq, slen);
+          len += slen;
+          cur += slen;
+        }
+        tab_idx = -1;
+      }
+
+      render_prompt_and_bar(ctx, buf, len, cur, autoconv, tab_idx);
+    }
+
+    /* Clear the suggestion bar below the prompt and restore cooked TTY mode. */
+    fputs("\r\n\x1b[2K\x1b[1A\r\x1b[2K", stdout);
+    if (!eof) {
+      fputs("\x1b[36m      \x1b[0m", stdout);
+      fwrite(buf, 1, len, stdout);
+      fputc('\n', stdout);
+    }
+    fflush(stdout);
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_tio);
+
+    if (eof) { fputc('\n', stdout); break; }
+    if (len == 0) continue;
+
+    /* Handle REPL-only `]autoconv` toggle inline before forwarding to exec_line. */
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (!strncmp(p, "]autoconv", 9)) {
+      autoconv = !autoconv;
+      printf("autoconv: %s\n", autoconv ? "on (Space converts ASCII keywords to APL glyphs)"
+                                        : "off (use Tab to convert)");
+      continue;
+    }
+
+    /* Push to flat history ring buffer. */
+    if (hist_len == 0 || strcmp(hist[hist_len - 1], buf) != 0) {
+      if (hist_len == REPL_HIST_MAX) {
+        free(hist[0]);
+        memmove(&hist[0], &hist[1], (REPL_HIST_MAX - 1) * sizeof(char *));
+        hist_len--;
+      }
+      hist[hist_len++] = strdup(buf);
+    }
+
+    (void)exec_line(ctx, buf, true);
+  }
+
+  for (size_t i = 0; i < hist_len; ++i) free(hist[i]);
+  return 0;
+}

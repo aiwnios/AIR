@@ -144,3 +144,9 @@ AIR_OPCODE(AIR_V128_BIN_RR, v128_bin_rr)
 
 /* Native x64 rotate-right immediate, aux = width in bits << 8 | count. */
 AIR_OPCODE(AIR_X64_ROR_IMM, x64_ror_imm)
+/* Pure register-SSA 128-bit packed lane ops (no memory traffic):
+ * LANE_RR: type=AIR_V128, a=lhs(AIR_V128), b=rhs(AIR_V128), aux=AirVecLaneOp,
+ *          imm=lane bytes (1/2/4/8; 4/8 for FP).
+ * SPLAT_RR: type=AIR_V128, a=scalar(F32/F64/int), aux=0, imm=lane bytes (4/8). */
+AIR_OPCODE(AIR_V128_LANE_RR, v128_lane_rr)
+AIR_OPCODE(AIR_V128_SPLAT_RR, v128_splat_rr)

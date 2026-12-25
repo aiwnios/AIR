@@ -222,17 +222,123 @@ int main(void) {
   assert(jit.stats.jit_cache_hits > hits_before);
   assert(jit.stats.jit_compiles == comp_before); /* reused cached dist2 kernel! */
 
-  /* 5. Quick paired throughput check (N=200,000, ref vs AIR JIT on SAXPY + dist2) */
+  /* 4b. Odd-length V128 SIMD + tail path (strict bit-exact + fast V128 reduce) */
+  must_exec(&ref, "OA <- 1.25 + 0.5 * iota 257");
+  must_exec(&ref, "OB <- 3.5 - 0.25 * iota 257");
+  must_exec(&jit, "OA <- 1.25 + 0.5 * iota 257");
+  must_exec(&jit, "OB <- 3.5 - 0.25 * iota 257");
+  uint64_t simd_before = jit.stats.simd_runs;
+  diff_check(&ref, &jit, "OA + OB * 2.5", true);
+  diff_check(&ref, &jit, "(OA min OB) + (abs - OA)", true);
+  diff_check(&ref, &jit, "OA max OB", true);
+  assert(jit.stats.simd_runs > simd_before);
+
+  /* Fast-math V128 SIMD reductions (even + odd length) */
+  jit.fast_math = true;
+  uint64_t simd_fast_before = jit.stats.simd_runs;
+  {
+    AplArray rr, rj;
+    bool h1 = false, h2 = false;
+    assert(apl_eval_line(&ref, "OA dist2 OB", &rr, &h1) == APL_OK && h1);
+    assert(apl_eval_line(&jit, "OA dist2 OB", &rj, &h2) == APL_OK && h2);
+    assert(apl_arrays_equal(&rr, &rj, 1e-8));
+    apl_release(&rr); apl_release(&rj);
+    assert(apl_eval_line(&ref, "+/ A * B", &rr, &h1) == APL_OK && h1);
+    assert(apl_eval_line(&jit, "+/ A * B", &rj, &h2) == APL_OK && h2);
+    assert(apl_arrays_equal(&rr, &rj, 1e-8));
+    apl_release(&rr); apl_release(&rj);
+  }
+  assert(jit.stats.simd_runs > simd_fast_before);
+  jit.fast_math = false;
+
+  /* 4c. Rank-cell fusion: `V (op⍤0 1) M`, `M (op⍤1 0) V`, `op/⍤1 M`, `+/⍤1 ⍉M` */
+  must_exec(&ref, "RM <- 15 17 rho 0.5 * iota 255");
+  must_exec(&ref, "RV <- 10.0 + iota 15");
+  must_exec(&jit, "RM <- 15 17 rho 0.5 * iota 255");
+  must_exec(&jit, "RV <- 10.0 + iota 15");
+  uint64_t rank_before = jit.stats.rank_runs;
+  diff_check(&ref, &jit, "RV (+⍤0 1) RM", true);
+  diff_check(&ref, &jit, "RM (-⍤1 0) RV", true);
+  diff_check(&ref, &jit, "RV (×⍤0 1) RM", true);
+  diff_check(&ref, &jit, "+/⍤1 RM", true);
+  diff_check(&ref, &jit, "⌊/⍤1 RM", true);
+  diff_check(&ref, &jit, "⌈/⍤1 RM", true);
+  diff_check(&ref, &jit, "+/⍤1 (⍉ RM)", true);
+  diff_check(&ref, &jit, "+/ RM", true);
+  assert(jit.stats.rank_runs >= rank_before + 8);
+
+  /* 4d. Dfns `{ ... }`: UTF-8 & ASCII, guards, default ⍺, recursion, local scope, JIT fusion */
+  assert_scalar_i64(&jit, "{⍵ + 1} 41", 42);
+  assert_scalar_i64(&jit, "{w + 1} 41", 42);
+  assert_scalar_i64(&jit, "10 {⍺ + 2 × ⍵} 16", 42);
+  assert_scalar_i64(&jit, "10 {a + 2 * w} 16", 42);
+  must_exec(&jit, "fact <- {⍵ ≤ 1 : 1 ⋄ ⍵ × ∇ ⍵ - 1}");
+  assert_scalar_i64(&jit, "fact 0", 1);
+  assert_scalar_i64(&jit, "fact 10", 3628800);
+  must_exec(&jit, "fib <- {w <= 1 : w ; (rec w - 1) + rec w - 2}");
+  assert_scalar_i64(&jit, "fib 10", 55);
+  must_exec(&jit, "axpy <- {⍺ ← 2.0 ⋄ ⍺ × ⍵ + 1.0}");
+  assert_scalar_f64(&jit, "axpy 5.0", 12.0, 0.0);
+  assert_scalar_f64(&jit, "3.0 axpy 5.0", 18.0, 0.0);
+  /* Local variable isolation: inner `t ←` must NOT clobber outer `t`! */
+  must_exec(&jit, "t <- 999");
+  must_exec(&jit, "locfn <- {t <- ⍵ + 1 ⋄ t × 2}");
+  assert_scalar_i64(&jit, "locfn 20", 42);
+  assert_scalar_i64(&jit, "t", 999);
+  /* Dfn body JIT fusion: `{+/ ⍵ × ⍵}` and `{⍺ + 2.0 × ⍵}` run natively via AIR! */
+  must_exec(&ref, "sqsum <- {+/ ⍵ × ⍵}");
+  must_exec(&jit, "sqsum <- {+/ ⍵ × ⍵}");
+  must_exec(&ref, "daxpy <- {⍺ + 2.0 × ⍵}");
+  must_exec(&jit, "daxpy <- {⍺ + 2.0 × ⍵}");
+  diff_check(&ref, &jit, "sqsum A", true);
+  diff_check(&ref, &jit, "A daxpy B", true);
+
+  /* 4e. Stable Grade Up (`⍋`/`grade`) & Grade Down (`⍒`/`gradedown`) via AIR_DEFINE_SORT */
+  must_exec(&jit, "G <- 30 10 20 10 5");
+  must_exec(&jit, "GU <- ⍋ G");
+  must_exec(&jit, "GD <- ⍒ G");
+  /* Stability: index 1 (first 10) must precede index 3 (second 10) in both! */
+  assert_scalar_i64(&jit, "+/ (GU = 4 1 3 2 0)", 5);
+  assert_scalar_i64(&jit, "+/ (GD = 0 2 1 3 4)", 5);
+  assert_scalar_i64(&jit, "+/ (G[⍋G] = 5 10 10 20 30)", 5);
+  assert_scalar_i64(&jit, "+/ (G[⍒G] = 30 20 10 10 5)", 5);
+  /* Floating-point + 2D matrix lexicographical row grade */
+  assert_scalar_i64(&jit, "+/ ((grade 2.5 ¯1.0 0.0 2.5) = 1 2 0 3)", 4);
+  must_exec(&jit, "GM <- 3 2 ⍴ 2 5 1 9 2 3");
+  assert_scalar_i64(&jit, "+/ ((⍋ GM) = 1 2 0)", 3);
+  assert_scalar_i64(&jit, "+/ ((⍒ GM) = 0 2 1)", 3);
+
+  /* 4f. Dyadic Index-Of (`X ⍳ Y`) via flat open-addressed table + 32-bit Bloom */
+  assert_scalar_i64(&jit, "+/ ((10 20 30 20 ⍳ 20 99 10 30) = 1 4 0 2)", 4);
+  assert_scalar_i64(&jit, "+/ ((1 2 3 ⍳ 2.0 4.0 1.0 ¯0.0) = 1 3 0 3)", 4);
+  assert_scalar_i64(&jit, "10 20 30 ⍳ 20", 1);
+  assert_scalar_i64(&jit, "10 20 30 ⍳ 77", 3);
+  /* Large table (>1000 keys) exercising Bloom filter miss rejection + ⎕IO←1 */
+  must_exec(&jit, "BIGX <- 2 * iota 1024");
+  must_exec(&jit, "BIGY <- iota 100");
+  assert_scalar_i64(&jit, "+/ (BIGX ⍳ BIGY) = 1024", 50); /* 50 odd misses */
+  jit.io = 1;
+  assert_scalar_i64(&jit, "+/ ((10 20 30 20 ⍳ 20 99 10) = 2 5 1)", 3);
+  assert_scalar_i64(&jit, "+/ ((⍋ 30 10 20) = 2 3 1)", 3);
+  jit.io = 0;
+
+  /* 5. Quick paired throughput check (N=200,000, ref vs AIR JIT on SAXPY + dist2 + rank) */
   must_exec(&ref, "BA <- 1.0 + 0.001 * iota 200000");
   must_exec(&ref, "BB <- 2.0 + 0.002 * iota 200000");
   must_exec(&ref, "BC <- 0.5 + 0.001 * iota 200000");
+  must_exec(&ref, "BM <- 512 512 rho 0.001 * iota 262144");
+  must_exec(&ref, "BV <- 1.0 + 0.01 * iota 512");
   must_exec(&jit, "BA <- 1.0 + 0.001 * iota 200000");
   must_exec(&jit, "BB <- 2.0 + 0.002 * iota 200000");
   must_exec(&jit, "BC <- 0.5 + 0.001 * iota 200000");
+  must_exec(&jit, "BM <- 512 512 rho 0.001 * iota 262144");
+  must_exec(&jit, "BV <- 1.0 + 0.01 * iota 512");
 
   /* Warmup JIT cache */
   diff_check(&ref, &jit, "BA + BB * BC", true);
   diff_check(&ref, &jit, "BA dist2 BB", true);
+  diff_check(&ref, &jit, "BV (+⍤0 1) BM", true);
+  diff_check(&ref, &jit, "+/⍤1 BM", true);
 
   const int iters = 10;
   double t0 = clock_ms();
@@ -251,16 +357,37 @@ int main(void) {
   for (int i = 0; i < iters; ++i) must_exec(&jit, "BA dist2 BB");
   double jit_dist = (clock_ms() - t0) / iters;
 
-  printf("AIRPL_TEST_PASS (compiles=%llu cache_hits=%llu jit_runs=%llu fused_ops=%llu compile_ms=%.2f)\n",
+  jit.fast_math = true;
+  must_exec(&jit, "BA dist2 BB"); /* warmup fast V128 reduction kernel */
+  t0 = clock_ms();
+  for (int i = 0; i < iters; ++i) must_exec(&jit, "BA dist2 BB");
+  double jit_dist_v128 = (clock_ms() - t0) / iters;
+  jit.fast_math = false;
+
+  t0 = clock_ms();
+  for (int i = 0; i < iters; ++i) must_exec(&ref, "BV (+⍤0 1) BM");
+  double ref_rbias = (clock_ms() - t0) / iters;
+
+  t0 = clock_ms();
+  for (int i = 0; i < iters; ++i) must_exec(&jit, "BV (+⍤0 1) BM");
+  double jit_rbias = (clock_ms() - t0) / iters;
+
+  printf("AIRPL_TEST_PASS (compiles=%llu cache_hits=%llu jit_runs=%llu simd_runs=%llu rank_runs=%llu fused_ops=%llu compile_ms=%.2f)\n",
          (unsigned long long)jit.stats.jit_compiles,
          (unsigned long long)jit.stats.jit_cache_hits,
          (unsigned long long)jit.stats.jit_runs,
+         (unsigned long long)jit.stats.simd_runs,
+         (unsigned long long)jit.stats.rank_runs,
          (unsigned long long)jit.stats.fused_ops,
          jit.stats.compile_ms);
-  printf("  SAXPY (200k F64): ref=%.2fms  air_jit=%.2fms  speedup=%.1fx\n",
+  printf("  SAXPY (200k F64, V128):      ref=%.2fms  air_jit=%.2fms  speedup=%.1fx\n",
          ref_saxpy, jit_saxpy, ref_saxpy / (jit_saxpy > 0.001 ? jit_saxpy : 0.001));
-  printf("  dist2 (200k F64): ref=%.2fms  air_jit=%.2fms  speedup=%.1fx\n",
+  printf("  dist2 (200k F64, strict):    ref=%.2fms  air_jit=%.2fms  speedup=%.1fx\n",
          ref_dist, jit_dist, ref_dist / (jit_dist > 0.001 ? jit_dist : 0.001));
+  printf("  dist2 (200k F64, fast V128): ref=%.2fms  air_jit=%.2fms  speedup=%.1fx\n",
+         ref_dist, jit_dist_v128, ref_dist / (jit_dist_v128 > 0.001 ? jit_dist_v128 : 0.001));
+  printf("  row-bias +⍤0 1 (512x512):    ref=%.2fms  air_jit=%.2fms  speedup=%.1fx\n",
+         ref_rbias, jit_rbias, ref_rbias / (jit_rbias > 0.001 ? jit_rbias : 0.001));
 
   apl_ctx_dispose(&ref);
   apl_ctx_dispose(&jit);

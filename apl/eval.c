@@ -833,11 +833,62 @@ static AplStatus eval_rank_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   return st;
 }
 
+/* ---- Dfn lexical frame evaluation (flat call stack, zero linked lists) ---- */
+
+static AplStatus eval_dfn(AplCtx *ctx, const AplAst *ast, AplExprId dfn_id,
+                          const AplArray *x, const AplArray *y, AplArray *out) {
+  if (!ctx->dfn_stack) {
+    ctx->dfn_stack = (AplDfnFrame *)calloc(APL_MAX_DFN_DEPTH, sizeof(AplDfnFrame));
+    if (!ctx->dfn_stack) return apl_set_err(ctx, APL_ERR_OOM, "WS FULL: dfn stack OOM");
+  }
+  if (ctx->dfn_depth >= APL_MAX_DFN_DEPTH)
+    return apl_set_err(ctx, APL_ERR_LIMIT, "LIMIT ERROR: dfn recursion depth > %u", APL_MAX_DFN_DEPTH);
+
+  AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth++];
+  memset(fr, 0, sizeof *fr);
+  fr->ast = ast;
+  fr->dfn_id = dfn_id;
+  fr->omega = *y;
+  apl_retain(&fr->omega);
+  if (x) {
+    fr->alpha = *x;
+    apl_retain(&fr->alpha);
+    fr->has_alpha = true;
+  }
+  bool saved_ret = ctx->dfn_returned;
+  ctx->dfn_returned = false;
+
+  AplExprId body = ast->nodes[dfn_id].a;
+  AplStatus st = APL_OK;
+  bool handled = false;
+  if (ctx->use_jit) {
+    st = apl_try_eval_jit(ctx, ast, body, out, &handled);
+  }
+  if (!handled)
+    st = apl_eval_ref(ctx, ast, body, out);
+  ctx->dfn_returned = saved_ret;
+
+  for (uint8_t i = 0; i < fr->nlocals; ++i)
+    apl_release(&fr->locals[i].val);
+  apl_release(&fr->omega);
+  if (fr->has_alpha) apl_release(&fr->alpha);
+  ctx->dfn_depth--;
+  return st;
+}
+
 /* ---- Function application (primitives, derived operators, Dyalog trains) ---- */
 
 static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
                              const AplArray *y, AplArray *out) {
   const AplNode *fn = &ast->nodes[fn_id];
+  if (fn->kind == APL_N_DFN)
+    return eval_dfn(ctx, ast, fn_id, NULL, y, out);
+  if (fn->kind == APL_N_DFN_ARG && fn->flags == 2) {
+    if (ctx->dfn_depth == 0)
+      return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: '∇' outside dfn");
+    const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+    return eval_dfn(ctx, fr->ast, fr->dfn_id, NULL, y, out);
+  }
   if (fn->kind == APL_N_VAR) {
     AplBinding *b = apl_lookup_var(ctx, fn->name, fn->name_hash);
     if (!b || !b->is_func)
@@ -855,7 +906,9 @@ static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     case APL_P_REVERSE1:  return apl_op_reverse(ctx, y, 0, out);
     case APL_P_TALLY:     return apl_op_tally(ctx, y, out);
     case APL_P_FIRST:
-    case APL_P_TAKE:      return apl_op_first(ctx, y, out);
+    case APL_P_TAKE:       return apl_op_first(ctx, y, out);
+    case APL_P_GRADE_UP:   return apl_op_grade(ctx, y, false, out);
+    case APL_P_GRADE_DOWN: return apl_op_grade(ctx, y, true, out);
     case APL_P_RIGHT:
     case APL_P_LEFT:      *out = *y; apl_retain(out); return APL_OK;
     default:
@@ -931,6 +984,14 @@ static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
 static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
                             const AplArray *x, const AplArray *y, AplArray *out) {
   const AplNode *fn = &ast->nodes[fn_id];
+  if (fn->kind == APL_N_DFN)
+    return eval_dfn(ctx, ast, fn_id, x, y, out);
+  if (fn->kind == APL_N_DFN_ARG && fn->flags == 2) {
+    if (ctx->dfn_depth == 0)
+      return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: '∇' outside dfn");
+    const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+    return eval_dfn(ctx, fr->ast, fr->dfn_id, x, y, out);
+  }
   if (fn->kind == APL_N_VAR) {
     AplBinding *b = apl_lookup_var(ctx, fn->name, fn->name_hash);
     if (!b || !b->is_func)
@@ -942,6 +1003,7 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
       return eval_scalar_dyad(ctx, fn->prim, x, y, out);
     switch (fn->prim) {
     case APL_P_RHO:       return apl_op_reshape(ctx, x, y, out);
+    case APL_P_IOTA:      return apl_op_index_of(ctx, x, y, out);
     case APL_P_COMMA:     return apl_op_catenate(ctx, x, y, out);
     case APL_P_REVERSE:   return apl_op_rotate(ctx, x, y, -1, out);
     case APL_P_REVERSE1:  return apl_op_rotate(ctx, x, y, 0, out);
@@ -1012,7 +1074,36 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     *out = n->lit;
     apl_retain(out);
     return APL_OK;
+  case APL_N_DFN_ARG: {
+    if (ctx->dfn_depth == 0)
+      return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: dfn arg outside '{...}'");
+    const AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+    if (n->flags == 0) {
+      *out = fr->omega;
+      apl_retain(out);
+      return APL_OK;
+    }
+    if (n->flags == 1) {
+      if (!fr->has_alpha)
+        return apl_set_err(ctx, APL_ERR_VALUE, "VALUE ERROR: dyadic left arg '⍺' missing");
+      *out = fr->alpha;
+      apl_retain(out);
+      return APL_OK;
+    }
+    return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: cannot evaluate bare '∇'");
+  }
   case APL_N_VAR: {
+    if (ctx->dfn_depth > 0) {
+      AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+      for (uint8_t i = 0; i < fr->nlocals; ++i) {
+        if (fr->locals[i].hash == n->name_hash &&
+            strcmp(fr->locals[i].name, n->name) == 0) {
+          *out = fr->locals[i].val;
+          apl_retain(out);
+          return APL_OK;
+        }
+      }
+    }
     AplBinding *b = apl_lookup_var(ctx, n->name, n->name_hash);
     if (!b)
       return apl_set_err(ctx, APL_ERR_VALUE, "VALUE ERROR: undefined name '%s'", n->name);
@@ -1023,6 +1114,25 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     return APL_OK;
   }
   case APL_N_ASSIGN: {
+    if (n->flags == 2) {
+      /* Dyalog default left-arg assignment `⍺ ← default` inside dfn. */
+      if (ctx->dfn_depth == 0)
+        return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: '⍺←' outside dfn");
+      AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+      if (fr->has_alpha) {
+        *out = fr->alpha;
+        apl_retain(out);
+        return APL_OK;
+      }
+      AplArray defv;
+      AplStatus st = apl_eval_ref(ctx, ast, n->a, &defv);
+      if (st != APL_OK) return st;
+      fr->alpha = defv;
+      fr->has_alpha = true;
+      *out = defv;
+      apl_retain(out);
+      return APL_OK;
+    }
     if (n->flags & 1) {
       AplStatus st = apl_bind_func(ctx, n->name, ast, n->a);
       if (st != APL_OK) return st;
@@ -1032,15 +1142,61 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     AplArray val;
     AplStatus st = apl_eval_ref(ctx, ast, n->a, &val);
     if (st != APL_OK) return st;
+    if (ctx->dfn_depth > 0) {
+      /* Assignments inside dfns are strictly local to the active call frame. */
+      AplDfnFrame *fr = &ctx->dfn_stack[ctx->dfn_depth - 1];
+      for (uint8_t i = 0; i < fr->nlocals; ++i) {
+        if (fr->locals[i].hash == n->name_hash &&
+            strcmp(fr->locals[i].name, n->name) == 0) {
+          apl_release(&fr->locals[i].val);
+          fr->locals[i].val = val;
+          apl_retain(&fr->locals[i].val);
+          *out = val;
+          return APL_OK;
+        }
+      }
+      if (fr->nlocals >= APL_MAX_DFN_LOCALS) {
+        apl_release(&val);
+        return apl_set_err(ctx, APL_ERR_LIMIT, "LIMIT ERROR: too many local variables in dfn");
+      }
+      fr->locals[fr->nlocals++] = (AplDfnLocal){n->name, n->name_hash, val};
+      apl_retain(&val);
+      *out = val;
+      return APL_OK;
+    }
     st = apl_bind_array(ctx, n->name, &val);
     if (st != APL_OK) { apl_release(&val); return st; }
     *out = val;
+    return APL_OK;
+  }
+  case APL_N_GUARD: {
+    AplArray cond;
+    AplStatus st = apl_eval_ref(ctx, ast, n->a, &cond);
+    if (st != APL_OK) return st;
+    if (cond.count != 1) {
+      apl_release(&cond);
+      return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: dfn guard must be scalar 0 or 1");
+    }
+    double cv = apl_read_f64_at(&cond, cond.origin);
+    apl_release(&cond);
+    if (cv != 0.0 && cv != 1.0)
+      return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: dfn guard must be 0 or 1");
+    if (cv == 1.0) {
+      st = apl_eval_ref(ctx, ast, n->b, out);
+      if (st == APL_OK) ctx->dfn_returned = true;
+      return st;
+    }
+    *out = apl_empty_array();
     return APL_OK;
   }
   case APL_N_SEQ: {
     AplArray a;
     AplStatus st = apl_eval_ref(ctx, ast, n->a, &a);
     if (st != APL_OK) return st;
+    if (ctx->dfn_returned) {
+      *out = a;
+      return APL_OK;
+    }
     apl_release(&a);
     return apl_eval_ref(ctx, ast, n->b, out);
   }
@@ -1187,8 +1343,8 @@ AplStatus apl_eval_line(AplCtx *ctx, const char *src, AplArray *out,
       seg = p;
       continue;
     }
-    if (*p == '(' || *p == '[') depth++;
-    else if ((*p == ')' || *p == ']') && depth > 0) depth--;
+    if (*p == '(' || *p == '[' || *p == '{') depth++;
+    else if ((*p == ')' || *p == ']' || *p == '}') && depth > 0) depth--;
     ++p;
   }
   if (last_has) {

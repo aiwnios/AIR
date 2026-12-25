@@ -28,6 +28,10 @@ typedef enum {
   TOK_RPAREN,
   TOK_LBRACK,
   TOK_RBRACK,
+  TOK_LBRACE,
+  TOK_RBRACE,
+  TOK_COLON,
+  TOK_DFN_ARG,  /* ⍵ (0), ⍺ (1), ∇ (2) */
   TOK_SEP,      /* ⋄ or ; */
 } TokKind;
 
@@ -219,6 +223,11 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
       else if (match_kw(p, ilen, "take"))   { t.kind = TOK_PRIM; t.sub = APL_P_TAKE; }
       else if (match_kw(p, ilen, "drop"))   { t.kind = TOK_PRIM; t.sub = APL_P_DROP; }
       else if (match_kw(p, ilen, "first"))  { t.kind = TOK_PRIM; t.sub = APL_P_FIRST; }
+      else if (match_kw(p, ilen, "grade") || match_kw(p, ilen, "gradeup")) {
+        t.kind = TOK_PRIM; t.sub = APL_P_GRADE_UP;
+      } else if (match_kw(p, ilen, "gradedown")) {
+        t.kind = TOK_PRIM; t.sub = APL_P_GRADE_DOWN;
+      }
       else if (match_kw(p, ilen, "right"))  { t.kind = TOK_PRIM; t.sub = APL_P_RIGHT; }
       else if (match_kw(p, ilen, "left"))   { t.kind = TOK_PRIM; t.sub = APL_P_LEFT; }
       else if (match_kw(p, ilen, "min"))    { t.kind = TOK_PRIM; t.sub = APL_P_MIN; }
@@ -261,6 +270,12 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     case ')': t.kind = TOK_RPAREN; break;
     case '[': t.kind = TOK_LBRACK; break;
     case ']': t.kind = TOK_RBRACK; break;
+    case '{': t.kind = TOK_LBRACE; break;
+    case '}': t.kind = TOK_RBRACE; break;
+    case ':': t.kind = TOK_COLON; break;
+    case 0x2375: t.kind = TOK_DFN_ARG; t.sub = 0; break; /* ⍵ right arg */
+    case 0x237A: t.kind = TOK_DFN_ARG; t.sub = 1; break; /* ⍺ left arg */
+    case 0x2207: t.kind = TOK_DFN_ARG; t.sub = 2; break; /* ∇ self-recursion */
     case ';': case 0x22C4: t.kind = TOK_SEP; break;     /* ; or ⋄ */
     case 0x2190: t.kind = TOK_ASSIGN; break;            /* ← */
     case '+': t.kind = TOK_PRIM; t.sub = APL_P_ADD; break;
@@ -293,6 +308,8 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     case 0x22A2: t.kind = TOK_PRIM; t.sub = APL_P_RIGHT; break;         /* ⊢ */
     case 0x22A3: t.kind = TOK_PRIM; t.sub = APL_P_LEFT; break;          /* ⊣ */
     case 0x2283: t.kind = TOK_PRIM; t.sub = APL_P_FIRST; break;         /* ⊃ */
+    case 0x234B: t.kind = TOK_PRIM; t.sub = APL_P_GRADE_UP; break;      /* ⍋ */
+    case 0x2352: t.kind = TOK_PRIM; t.sub = APL_P_GRADE_DOWN; break;    /* ⍒ */
     case '/': t.kind = TOK_MOP; t.sub = APL_OP_REDUCE; break;
     case 0x233F: t.kind = TOK_MOP; t.sub = APL_OP_REDUCE1; break;       /* ⌿ */
     case '\\': t.kind = TOK_MOP; t.sub = APL_OP_SCAN; break;
@@ -325,6 +342,7 @@ typedef struct {
   AplAst *ast;
   const AplTok *toks;
   size_t len, pos;
+  int dfn_depth;
 } Parser;
 
 static AplStatus parse_segment(Parser *P, TokKind stop_tok, ParseItem *out);
@@ -395,13 +413,65 @@ static AplStatus parse_atom(Parser *P, ParseItem *out) {
   if (tk->kind == TOK_NUM) {
     AplStatus st = parse_num_strand(P, out);
     if (st != APL_OK) return st;
-  } else if (tk->kind == TOK_IDENT) {
-    const char *name = ast_strdup(P->ast, tk->start, tk->len);
-    if (!name) return apl_set_err(P->ctx, APL_ERR_OOM, "WS FULL");
-    uint32_t h = apl_hash_name(name);
+  } else if (tk->kind == TOK_DFN_ARG) {
+    if (P->dfn_depth <= 0)
+      return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: dfn argument outside '{...}'");
     P->pos++;
-    AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_VAR, .name = name, .name_hash = h});
-    *out = (ParseItem){is_bound_func(P->ctx, name, h) ? ITEM_FN : ITEM_VAL, id};
+    AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_DFN_ARG, .flags = tk->sub});
+    *out = (ParseItem){(tk->sub == 2) ? ITEM_FN : ITEM_VAL, id};
+  } else if (tk->kind == TOK_IDENT) {
+    /* Inside dfns `{...}`, accept clean ASCII aliases `w`/`omega`, `a`/`alpha`,
+     * and `rec`/`del` without reserving `a`/`w` as global keywords outside dfns. */
+    if (P->dfn_depth > 0 && (match_kw(tk->start, tk->len, "w") || match_kw(tk->start, tk->len, "omega"))) {
+      P->pos++;
+      AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_DFN_ARG, .flags = 0});
+      *out = (ParseItem){ITEM_VAL, id};
+    } else if (P->dfn_depth > 0 && (match_kw(tk->start, tk->len, "a") || match_kw(tk->start, tk->len, "alpha"))) {
+      P->pos++;
+      AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_DFN_ARG, .flags = 1});
+      *out = (ParseItem){ITEM_VAL, id};
+    } else if (P->dfn_depth > 0 && (match_kw(tk->start, tk->len, "rec") || match_kw(tk->start, tk->len, "del"))) {
+      P->pos++;
+      AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_DFN_ARG, .flags = 2});
+      *out = (ParseItem){ITEM_FN, id};
+    } else {
+      const char *name = ast_strdup(P->ast, tk->start, tk->len);
+      if (!name) return apl_set_err(P->ctx, APL_ERR_OOM, "WS FULL");
+      uint32_t h = apl_hash_name(name);
+      P->pos++;
+      AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_VAR, .name = name, .name_hash = h});
+      *out = (ParseItem){is_bound_func(P->ctx, name, h) ? ITEM_FN : ITEM_VAL, id};
+    }
+  } else if (tk->kind == TOK_LBRACE) {
+    /* Dyalog dfn `{ stmt1 ⋄ cond : expr ⋄ ... }` -> first-class function atom. */
+    P->pos++;
+    P->dfn_depth++;
+    AplExprId body = 0;
+    while (P->pos < P->len && P->toks[P->pos].kind != TOK_RBRACE) {
+      if (P->toks[P->pos].kind == TOK_SEP) { P->pos++; continue; }
+      ParseItem stmt;
+      AplStatus st = parse_segment(P, TOK_RBRACE, &stmt);
+      if (st != APL_OK) { P->dfn_depth--; return st; }
+      AplExprId sid = stmt.id;
+      if (P->pos < P->len && P->toks[P->pos].kind == TOK_COLON) {
+        P->pos++;
+        ParseItem res;
+        st = parse_segment(P, TOK_RBRACE, &res);
+        if (st != APL_OK) { P->dfn_depth--; return st; }
+        sid = ast_add(P->ast, (AplNode){.kind = APL_N_GUARD, .a = stmt.id, .b = res.id});
+      }
+      if (!body) body = sid;
+      else body = ast_add(P->ast, (AplNode){.kind = APL_N_SEQ, .a = body, .b = sid});
+      if (P->pos < P->len && P->toks[P->pos].kind == TOK_SEP) P->pos++;
+    }
+    P->dfn_depth--;
+    if (P->pos >= P->len || P->toks[P->pos].kind != TOK_RBRACE)
+      return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: missing '}'");
+    P->pos++;
+    if (!body)
+      return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: empty dfn '{}'");
+    AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_DFN, .a = body});
+    *out = (ParseItem){ITEM_FN, id};
   } else if (tk->kind == TOK_PRIM) {
     P->pos++;
     AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_PRIM, .prim = tk->sub});
@@ -452,7 +522,27 @@ static AplStatus parse_segment(Parser *P, TokKind stop_tok, ParseItem *out) {
   size_t nitems = 0;
 
   while (P->pos < P->len && P->toks[P->pos].kind != stop_tok &&
-         P->toks[P->pos].kind != TOK_SEP) {
+         P->toks[P->pos].kind != TOK_SEP &&
+         !(stop_tok == TOK_RBRACE && P->toks[P->pos].kind == TOK_COLON)) {
+    /* Dyalog default-alpha assignment inside dfn: `⍺ ← expr` / `a ← expr`. */
+    if (P->dfn_depth > 0 && P->pos + 1 < P->len &&
+        P->toks[P->pos + 1].kind == TOK_ASSIGN &&
+        ((P->toks[P->pos].kind == TOK_DFN_ARG && P->toks[P->pos].sub == 1) ||
+         (P->toks[P->pos].kind == TOK_IDENT &&
+          (match_kw(P->toks[P->pos].start, P->toks[P->pos].len, "a") ||
+           match_kw(P->toks[P->pos].start, P->toks[P->pos].len, "alpha"))))) {
+      P->pos += 2;
+      ParseItem rhs;
+      AplStatus st = parse_segment(P, stop_tok, &rhs);
+      if (st != APL_OK) return st;
+      AplExprId aid = ast_add(P->ast, (AplNode){
+          .kind = APL_N_ASSIGN, .a = rhs.id, .flags = 2});
+      if (nitems == 0) { *out = (ParseItem){ITEM_VAL, aid}; return APL_OK; }
+      if (nitems >= 128)
+        return apl_set_err(P->ctx, APL_ERR_LIMIT, "SYNTAX ERROR: expression too long");
+      items[nitems++] = (ParseItem){ITEM_VAL, aid};
+      break;
+    }
     /* Assignment `name ← rhs` binds everything to the right of `←`. */
     if (P->toks[P->pos].kind == TOK_IDENT && P->pos + 1 < P->len &&
         P->toks[P->pos + 1].kind == TOK_ASSIGN) {

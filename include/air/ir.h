@@ -134,7 +134,10 @@ typedef enum {
    * D[j] += X[j^1] + Y[j] (PAIR_ADD64), or
    * D[j] += X[j^1] + lo32(X[j]^Y[j])*hi32(X[j]^Y[j]) (PAIR_MUL32).
    * Requires ACCUMULATE flag; these modes consume both b and c. */
-  AIR_LANE_PAIR_ADD64=30, AIR_LANE_PAIR_MUL32=31
+  AIR_LANE_PAIR_ADD64=30, AIR_LANE_PAIR_MUL32=31,
+  /* Packed IEEE-754 min/max for register-SSA AIR_V128_LANE_RR (placed above
+   * the AIR_LANE_ACCUMULATE=32 bit so memory-op accumulate flags stay disjoint). */
+  AIR_LANE_FMIN=64, AIR_LANE_FMAX=65
 } AirVecLaneOp;
 enum { AIR_LANE_ACCUMULATE = 32 };
 #if AIR_EXPERIMENTAL_E2K_PACKED
