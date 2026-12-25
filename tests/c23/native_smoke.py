@@ -79,6 +79,10 @@ def main():
                 assert "# AIR SSA" not in listing and "# AIR LICM" not in listing, (command, opt)
             for opt in ("-O", "-O1"):
                 listing = pass_listing(command, shared_ssa, opt)
+                assert "# AIR SSA" not in listing and "# AIR LICM" not in listing, (command,opt)
+                # O1's default is scoped C promotion, not shared AIR SSA.
+                # Explicit O1 SSA remains bounded to small leaves.
+                listing = pass_listing(command, shared_ssa, opt, "--air-global-ssa")
                 assert ssa_folded(listing, "small_leaf"), listing
                 for omitted in ("across", "large_leaf", "noipa_leaf", "opaque_asm", "observable"):
                     assert f"# AIR SSA {omitted}:" not in listing, listing

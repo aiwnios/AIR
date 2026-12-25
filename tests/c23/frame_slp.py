@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory() as tmp:
         a=compile_obj(d,'explicit-off.o',['--no-air-frame-slp'],tier)
         b=compile_obj(d,'explicit-on.o',['--air-frame-slp'],tier)
         default=compile_obj(d,'default.o',[],tier)
-        enabled=tier in ['-O','-O1','-O2','-O3']
+        enabled=tier in ['-O2','-O3']
         assert a != b and default == (b if enabled else a), tier
 
     for disabled in ['-mno-sse','-mno-sse2','-mgeneral-regs-only','-g']:

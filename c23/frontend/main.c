@@ -671,9 +671,9 @@ int main(int argc,char **argv) {
   cir_options.indirect_sccp=opt_tier>=2&&indirect_sccp>0;
   cir_options.indirect_gvn=opt_tier>=2&&indirect_gvn>0;
   cir_options.scalar_mem2reg &= opt_tier>=2;
-  /* Cheap Tier-1+ transforms: bounded known-trip unroll and guarded SLP.
+  /* Tier-2+ defaults: bounded known-trip unroll and guarded SLP.
      An explicit -f(no-)unroll-loops / -f(no-)slp-vectorize wins; otherwise
-     both are selected from -O1 upward. SLP stays a no-op until a client
+     both are selected from -O2 upward. SLP stays a no-op until a client
      supplies a typed-CIR provenance certificate. */
   cir_options.air_unroll=(unroll_loops>0||(unroll_loops<0&&(opt_tier>=2||heavy)))&&
     !kernel&&!cir_options.async_unwind;
@@ -693,15 +693,17 @@ int main(int argc,char **argv) {
   /* Native-only policy. The emitter still certifies each C function. */
   cir_options.frame_slp=!cir_options.no_sse && !o.no_sse2 &&
     (frame_slp>0 || (!frame_slp && opt_tier>=2));
-  cir_options.shared_ssa=opt_tier>=2&&shared_ssa>=0;
-  cir_options.leaf_ssa=0;
+  /* Ordinary -O1 stays lean. Its explicit SSA switch still means the
+     bounded leaf-only contract rather than a silently ignored request. */
+  cir_options.shared_ssa=shared_ssa>=0 && (opt_tier>=2 || (opt_tier==1&&shared_ssa>0));
+  cir_options.leaf_ssa=opt_tier==1;
   cir_options.shared_licm=opt_tier>=2&&shared_licm>=0;
   cir_options.call_affinity=call_affinity;
   cir_options.block_provenance=opt_tier>=2 && block_provenance>0
     ? CIR_HOME_BLOCK_ALL : (opt_tier>=3 && !block_provenance
     ? CIR_HOME_BLOCK_DISPATCH : CIR_HOME_BLOCK_OFF);
   cir_options.var_home_reuse=var_home_reuse>0;
-  cir_options.dispatch_homes &= cir_options.scoped_mem2reg&&block_provenance>=0&&var_home_reuse>=0;
+  cir_options.dispatch_homes &= opt_tier>=2 && cir_options.scoped_mem2reg&&block_provenance>=0&&var_home_reuse>=0;
   cir_options.inner_mem2reg=inner_mem2reg&&opt_tier>=2;
   cir_options.graph_labels=graph_labels;
   cir_options.graph_regalloc=graph_regalloc<0 ? opt_tier==3 : graph_regalloc!=0;

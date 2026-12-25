@@ -51,7 +51,15 @@ unsigned scoped(unsigned sel, unsigned a, volatile unsigned *v) {
             assert not promoted(legacy)
             assert legacy == build(tier, "--air-c-mem2reg", disable, compiler=compiler)
             assert promoted(build(tier, "--air-c-mem2reg", enable, compiler=compiler))
-        for tier in ("-O0", "-O1", "-Og", "-Os", "-Oz"):
+        # -O/-O1 use the inexpensive scoped planner by default. Check
+        # effective promotion and last-tier/last-switch behavior, not
+        # just output equality for a silently disabled pass.
+        for tier in ("-O", "-O1"):
+            default = build(tier, compiler=compiler)
+            assert promoted(default) > 0, (compiler, tier)
+            assert default == build("-O2", tier, disable, enable, compiler=compiler)
+            assert not promoted(build(tier, enable, disable, compiler=compiler))
+        for tier in ("-O0", "-Og", "-Os", "-Oz"):
             assert build(tier, compiler=compiler) == build(tier, enable, compiler=compiler)
             assert not promoted(build("-O2", tier, compiler=compiler))
 
