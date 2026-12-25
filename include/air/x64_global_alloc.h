@@ -363,12 +363,18 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
     if(p==u->value) switch(def->op) {
     case AIR_ADD:case AIR_AND:case AIR_OR:case AIR_XOR:case AIR_MUL:
       candidates[1]=def->b; ncopy=2; candidates[0]=def->a;break;
-    /* These read their left GPR before writing the result. A cast still
+    case AIR_SELECT:
+      /* Inheriting fv (c) or tv (b) turns mov+cmovcc into a single cmovcc. */
+      candidates[0]=def->c; candidates[1]=def->b; ncopy=2; break;
+    /* These read their left GPR/XMM before writing the result. A cast still
      * emits its conversion; it need not copy merely for changing IR type.
      * Variable shifts continue to exclude RCX via the fixed-register mask. */
     case AIR_SHL:case AIR_SHR:case AIR_SAR:case AIR_ZERO:case AIR_LOAD:
     case AIR_NEG:case AIR_BNOT:case AIR_SEXT:case AIR_ZEXT:
+    case AIR_X64_ROR_IMM:case AIR_X64_BMI:case AIR_X64_CRC32:
+    case AIR_X64_TZCNT:case AIR_X64_CTZ:case AIR_X64_BSR32:case AIR_X64_BSR64:
     case AIR_COPY:case AIR_SUB:case AIR_FADD:case AIR_FSUB:case AIR_FMUL:case AIR_FDIV:
+    case AIR_FNEG:case AIR_FABS:case AIR_FSQRT:case AIR_FCONVERT:
       candidates[0]=def->a;ncopy=1;break;
     default:break;
     }
@@ -411,23 +417,33 @@ static int x64_global_allocate_impl(const AirFunction *f, AirAllocation *a, X64L
         }
       }
     }
-    /* Prefer a long-lived occupant with no immediate read. If its
-     * register already served a use, spill only the remaining suffix. */
+    /* Prefer a rematerializable occupant (zero spill store/slot) or a
+     * long-lived occupant with no immediate read. If its register already
+     * served a use, spill only the remaining suffix. */
     if (pick < 0) {
-      int victim = -1;
+      int victim = -1, victim_remat = 0;
       unsigned farthest = 0;
       unsigned limit = p + 8 < u->end ? p + 8 : u->end;
       if (limit > f->nv) limit = f->nv;
+      int remat_evict = !is_fpr && (f->x64_opt_flags & AIR_X64_OPT_REMAT) != 0 &&
+                        !L->abi.explicit_profile && !f->x64_debug &&
+                        !f->x64_cfi && !f->nasms;
       for (int r = 0; r < 16; r++) {
         if (holder[r] < 0 || (is_fpr ? busy_x[r] : busy_g[r]) > p ||
             (forbid & (1u << r)) ||
             (need_cs && (is_fpr || !(cs_mask & (1u << r))))) continue;
         X64Unit *old = &us.u[holder[r]];
         if (old->end <= u->end || old->start == p) continue;
+        int old_remat = remat_evict && a->spill[old->value] == -1 &&
+                        f->v[old->value].op != AIR_PIN_ADDR &&
+                        x64_remat_cost(f, old->value) != 0;
         unsigned next = x64_next_direct_use(f, a, old->value, p, limit);
-        if (victim < 0 || next > farthest ||
-            (next == farthest && old->end > us.u[holder[victim]].end)) {
+        if (victim < 0 || old_remat > victim_remat ||
+            (old_remat == victim_remat &&
+             (next > farthest ||
+              (next == farthest && old->end > us.u[holder[victim]].end)))) {
           victim = r;
+          victim_remat = old_remat;
           farthest = next;
         }
       }

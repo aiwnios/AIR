@@ -367,9 +367,15 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
           if (v->op == AIR_STORE && air_aa_frame_offset(f, v->a, &off)) {
             ww = (unsigned)v->aux & 15u;
             hw = 1;
-          } else if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw) &&
-                     hw && !air_aa_frame_offset(f, wa, &off)) {
-            hw = 0;
+          } else if (air_aa_wide_op_raw(v, raddr, rw, &nr, &wa, &ww, &hw)) {
+            if (hw && !air_aa_frame_offset(f, wa, &off)) hw = 0;
+          } else if (inside &&
+                     (v->op == AIR_V128_STORE || v->op == AIR_V128_BIN_RR ||
+                      v->op == AIR_V128_BIN_MEM || v->op == AIR_V128_LANE_MEM ||
+                      v->op == AIR_V256_LANE_MEM || v->op == AIR_X64_V256_CMP ||
+                      v->op == AIR_V128_FMA_ACCUM_MEM ||
+                      v->op == AIR_MEMSET_SMALL || v->op == AIR_MEMCPY_SMALL)) {
+            modified = UINT32_MAX;
           }
           if (hw) {
             AirFrameRange access = {off, ww, 1};

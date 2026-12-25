@@ -409,17 +409,17 @@ static inline int air_aa_wide_op_raw(const AirValue *v,
     int acc = ((unsigned)v->aux & AIR_LANE_ACCUMULATE) != 0;
     if (lane == AIR_LANE_SPLAT) {
       unsigned sw = (unsigned)v->imm;
-      if (sw != 1u && sw != 2u && sw != 4u && sw != 8u) return 0;
+      if (acc || (sw != 1u && sw != 2u && sw != 4u && sw != 8u)) return 0;
       wa = v->a; ww = vb; hw = 1;
       read_addrs[nr] = v->b; read_widths[nr++] = sw;
     } else if (lane == AIR_LANE_WIDEN_Z || lane == AIR_LANE_WIDEN_S) {
       unsigned sw = (unsigned)v->imm & 15u, dw = ((unsigned)v->imm >> 4) & 15u;
-      if (!sw || !dw || dw <= sw || (vb % dw)) return 0;
+      if (acc || !sw || !dw || dw <= sw || (vb % dw)) return 0;
       wa = v->a; ww = vb; hw = 1;
       read_addrs[nr] = v->b; read_widths[nr++] = (vb / dw) * sw;
     } else if (lane == AIR_LANE_NARROW) {
       unsigned sw = (unsigned)v->imm & 15u, dw = ((unsigned)v->imm >> 4) & 15u;
-      if (!sw || !dw || sw <= dw || (vb % sw)) return 0;
+      if (acc || !sw || !dw || sw <= dw || (vb % sw)) return 0;
       wa = v->a; ww = (vb / sw) * dw; hw = 1;
       read_addrs[nr] = v->b; read_widths[nr++] = vb;
     } else if (lane == AIR_LANE_ADDW32_LO || lane == AIR_LANE_ADDW32_HI) {
@@ -436,7 +436,9 @@ static inline int air_aa_wide_op_raw(const AirValue *v,
       wa = v->a; ww = vb; hw = 1;
       read_addrs[nr] = v->b; read_widths[nr++] = vb;
       read_addrs[nr] = v->c; read_widths[nr++] = vb;
-      if (acc) { read_addrs[nr] = v->a; read_widths[nr++] = vb; }
+      if (acc || lane == AIR_LANE_PAIR_ADD64 || lane == AIR_LANE_PAIR_MUL32) {
+        read_addrs[nr] = v->a; read_widths[nr++] = vb;
+      }
     }
     break;
   }

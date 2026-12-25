@@ -1,5 +1,6 @@
 #include "private.h"
 #include "air/block_sched.h"
+#include "air/block_aa.h"
 #include "air/x64_layout.h"
 #include "air/block_ssa.h"
 #include "air/block_licm.h"
@@ -214,8 +215,15 @@ int AIR_X64_ENTRY(AirFunction *f, AirMachineCode *out, AirRelocs *relocs, AirCom
                                       tbaa_trace ? &tbaa_stats : NULL);
   if(tbaa_trace){
     unsigned vranges=0;
-    for(unsigned vi=0;vi<f->nv;vi++)
-      if(air_aa_v128_frame_access(f,vi,NULL))vranges++;
+    AirAaFacts tfa={0};
+    int has_tfa=(f->x64_opt_flags&AIR_X64_OPT_VECTOR_AA)&&air_aa_facts_build(f,&tfa);
+    for(unsigned vi=0;vi<f->nv;vi++){
+      AirAaAccess wrds[3],wwr;unsigned wnrd=0;int whw=0;
+      if(air_aa_v128_frame_access_ex(has_tfa?&tfa:NULL,f,vi,NULL)||
+         (has_tfa&&air_aa_wide_op_accesses(&tfa,f,vi,wrds,&wnrd,&wwr,&whw)))
+        vranges++;
+    }
+    if(has_tfa)air_aa_facts_dispose(&tfa);
     fprintf(stderr,"TBAA_AA forwarded=%u edges=%u regions=%u type_edges=%u vector_ranges=%u\n",
             tbaa_stats.aa_loads_forwarded,tbaa_stats.aa_edges_skipped,
             tbaa_stats.apter64_regions+tbaa_stats.csr_regions,

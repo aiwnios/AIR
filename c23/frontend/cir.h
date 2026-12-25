@@ -315,7 +315,11 @@ typedef struct {
   bool x64_icache_elf_entry; /* already opted-in native SysV C ELF layout only */
   bool x64_icache_selective16; /* independent native ELF placement pilot */
   bool x64_icache_switch; /* native ELF explicit-switch placement */
+  bool x64_icache_switch_explicit_off; /* user passed --no-air-icache-switch */
   bool x64_icache_cold16; /* allow proved cold single-entry preheaders */
+  const char *pgo_gen_path; /* non-NULL: emit PGO block counters + descriptors */
+  const char *pgo_use_path; /* non-NULL: load AIPGO001 profile & attach hints */
+  uint64_t pgo_build_id;    /* build identity shared across gen and use runs */
   bool lowbits_operands, lowbits_guard_loops;
   bool rotate_idioms; /* native x64 constant-count rotate selector */
   bool air_cfg_cleanup; /* remove blocks unreachable after CFG/slot folding */

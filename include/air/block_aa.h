@@ -784,7 +784,12 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
           v->op == AIR_X64_ATOMIC_EXCHANGE ||
           v->op == AIR_X64_V128_CMP || v->op == AIR_X64_V128_MOVEMASK ||
           v->op == AIR_X64_V128_SHR_BYTES || v->op == AIR_X64_V128_MOVNTDQ ||
-          v->op == AIR_X64_V256_MOVEMASK) {
+          v->op == AIR_X64_V256_MOVEMASK ||
+          v->op == AIR_V128_LOAD || v->op == AIR_V128_BIN_MEM ||
+          v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM ||
+          v->op == AIR_V128_FMA_ACCUM_MEM || v->op == AIR_X64_V256_CMP ||
+          v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMCMP_SMALL) {
+        /* Any wide op that air_aa_wide_op_raw() declined must abort DSE. */
         overflow = 1;
       }
     }

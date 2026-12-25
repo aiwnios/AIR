@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "air/air_aa.h"
+#include "air/pgo.h"
 /* Translate the C frontend's storage-and-CFG IR directly into AIR. No AST,
    external IR, or external C frontend participates in this pass. */
 #include "air/slp.h"
@@ -2757,6 +2758,37 @@ static int fn_layout_plan_module(const CirModule *m,AirFnLayoutPlan *plan){
   return ok;
 }
 
+typedef struct {
+  const char *name;
+  const char *cnt_sym;
+  uint64_t cfg_hash;
+  unsigned nblocks;
+} CirPgoRec;
+
+typedef struct {
+  unsigned cnt_sym_id;
+} CirPgoEmitCtx;
+
+static unsigned cir_pgo_emit_counter_ptr(void *ctx, AirFunction *f, unsigned block_idx) {
+  const CirPgoEmitCtx *p = (const CirPgoEmitCtx *)ctx;
+  return air_pgo_emit_value(f, (AirValue){
+      .op = AIR_DATA_ADDR,
+      .type = AIR_U64,
+      .aux = (int)p->cnt_sym_id,
+      .imm = (uint64_t)block_idx * 8u,
+  });
+}
+
+static void cir_emit_pgo_cstr(FILE *out, const char *s) {
+  size_t len = strlen(s) + 1u;
+  for (size_t i = 0; i < len; i++) {
+    if (i % 16u == 0) fputs("\t.byte ", out);
+    else fputc(',', out);
+    fprintf(out, "%u", (unsigned)(unsigned char)s[i]);
+    if (i % 16u == 15u || i + 1u == len) fputc('\n', out);
+  }
+}
+
 static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *options,
                               bool no_source_file_asm){
   if(options&&options->target==CIR_TARGET_AIRBC)
@@ -2849,6 +2881,22 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   }
   AirCirArena shared_cir;
   air_cir_init(&shared_cir,AIR_CIR_DIALECT_C23);
+  AirPgoProfile pgo_prof;
+  air_pgo_profile_init(&pgo_prof);
+  bool pgo_use_loaded=false;
+  if(options&&options->pgo_use_path&&!wasm_target){
+    pgo_use_loaded=air_pgo_profile_load(&pgo_prof,options->pgo_use_path)!=0;
+    if(!pgo_use_loaded)
+      fprintf(stderr,"aircc: warning: could not load PGO profile '%s'\n",options->pgo_use_path);
+    else if(options->pgo_build_id&&pgo_prof.build_id&&pgo_prof.build_id!=options->pgo_build_id)
+      fprintf(stderr,"aircc: warning: PGO profile '%s' build_id mismatch (profile=%#llx, build=%#llx)\n",
+              options->pgo_use_path,(unsigned long long)pgo_prof.build_id,
+              (unsigned long long)options->pgo_build_id);
+  }
+  bool pgo_trace=getenv("AIR_PGO_TRACE")!=NULL;
+  unsigned pgo_matched=0,pgo_missed=0,pgo_sw_enabled=0;
+  CirPgoRec *pgo_recs=NULL;
+  unsigned npgo_recs=0,cap_pgo_recs=0;
   RetainedWasmFn *wasm_fns=NULL;
   unsigned wasm_nfns=0,wasm_capfns=0;
   /* Function-level layout needs whole functions in one plain .text stream.
@@ -3167,6 +3215,52 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       memset(&s.f,0,sizeof s.f); /* ownership moved */
     } else {
     AirMachineCode code={0};AirRelocs rel={0};AirCompileError err={0};
+    AirPgoHints pgo_hints={0};
+    bool pgo_pop_sym=false;
+    if(pgo_use_loaded){
+      if(air_pgo_attach(&s.f,&pgo_prof,s.src->name,&pgo_hints)){
+        pgo_matched++;
+        /* Proven cold function (0 entry executions in matching profile):
+         * move to .text.unlikely so hot functions pack densely in L1i. */
+        if(pgo_hints.block_counts&&pgo_hints.block_counts[0]==0&&
+           !s.src->section&&!s.function_sections&&!options->debug_input){
+          s.cold_text=true;
+          s.fn_align=0;
+        }
+        /* Profile-driven i-cache layout & automatic switch layout on non-E2K
+         * small-icache ISAs when measured counts are present. */
+        if(s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&!s.src->section&&
+           !s.f.x64_cfi&&!s.f.x64_debug&&s.fn_align>=4&&s.fn_align<=6){
+          s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_LAYOUT|AIR_X64_OPT_ICACHE_ELF_ENTRY;
+          s.f.x64_icache_entry_align=(uint8_t)(1u<<s.fn_align);
+          if(s.f.nswitches>0&&!options->x64_icache_switch_explicit_off){
+            s.f.x64_opt_flags|=AIR_X64_OPT_ICACHE_SWITCH;
+            pgo_sw_enabled++;
+          }
+        }
+      }else{
+        pgo_missed++;
+      }
+    }else if(options&&options->pgo_gen_path&&s.f.nb>0&&
+             s.f.nb<=AIR_PGO_MAX_INSTRUMENT_BLOCKS&&!s.f.nasms&&!s.src->ms_abi&&
+             s.target!=CIR_TARGET_E2K){
+      uint64_t fp=air_pgo_fn_fingerprint(&s.f,s.src->name,options->pgo_build_id);
+      char cnt_buf[48];
+      snprintf(cnt_buf,sizeof cnt_buf,".Lair_pgo_cnt_%u",npgo_recs);
+      const char *cnt_name=fe_copy(cnt_buf,strlen(cnt_buf));
+      /* Append transient counter symbol outside names.slots and pop after
+       * function_output so subsequent functions keep identical symbol IDs. */
+      unsigned cnt_sym=s.symbols->len;
+      s.symbols->data=more(s.symbols->data,&s.symbols->cap,cnt_sym+1,sizeof *s.symbols->data);
+      s.symbols->data[s.symbols->len++]=(Sym){cnt_name,0,false};
+      pgo_pop_sym=true;
+      CirPgoEmitCtx pctx={cnt_sym};
+      unsigned orig_nb=s.f.nb;
+      if(air_pgo_instrument_cb(&s.f,cir_pgo_emit_counter_ptr,&pctx)){
+        pgo_recs=more(pgo_recs,&cap_pgo_recs,npgo_recs+1,sizeof *pgo_recs);
+        pgo_recs[npgo_recs++]=(CirPgoRec){s.src->name,cnt_name,fp,orig_nb};
+      }
+    }
     AirTarget air_target;
     switch(s.target){
       case CIR_TARGET_X86_64: air_target=AIR_TARGET_X64_SYSV;break;
@@ -3179,9 +3273,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       default: fe_error((SrcLoc){0},"CIR backend: no AIR target for this CIR target");air_target=AIR_TARGET_X64_SYSV;break;
     }
     if(!air_compile_detailed(air_target,&s.f,&code,&rel,&err)){
+      air_pgo_hints_free(&pgo_hints);
       SrcLoc l=s.at;if(err.line)l.line=err.line;
       fe_error(l,"CIR to AIR: %s: %s",s.src->name,err.message?err.message:"backend failure");
     }
+    air_pgo_hints_free(&pgo_hints);
     if(options && options->opt_stats && s.target==CIR_TARGET_X86_64)
       fprintf(out,"\t# AIR x64 selectors %s: requested=0x%x\n",s.src->name,(unsigned)s.f.x64_select);
     if(s.f.x64_opt_stats){
@@ -3227,7 +3323,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         fprintf(out,"\t# AIR x64 %s: spill_slots=%u remat_values=%u\n",s.src->name,
                 shared_stats.spill_slots,shared_stats.remat_values);
     }
-    function_output(out,&s,&code,&rel,j);air_machine_code_dispose(&code);air_relocs_dispose(&rel);
+    function_output(out,&s,&code,&rel,j);
+    if(pgo_pop_sym)s.symbols->len--;
+    air_machine_code_dispose(&code);air_relocs_dispose(&rel);
     }
     free(s.f.v);free(s.f.block);free(s.f.vars);free(s.f.calls);free(s.f.call_args);free(s.f.param_f64);free(s.f.param_restrict);free((void *)s.f.param_stack);
     free(s.f.switches);free(s.f.switch_cases);
@@ -3337,6 +3435,35 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     fprintf(out,"\t.p2align 3\n.Lair_cir_slot_%u:\n\t.quad ",i);
     quoted(out,names.data[i].name);fputc('\n',out);
   }
+  if(pgo_trace&&(pgo_use_loaded||npgo_recs))
+    fprintf(stderr,"AIR_PGO_TRACE gen=%u matched=%u missed=%u icache_switch_auto=%u\n",
+            npgo_recs,pgo_matched,pgo_missed,pgo_sw_enabled);
+  if(npgo_recs>0&&!wasm_target){
+    fputs("\t.bss\n\t.p2align 3\n",out);
+    for(unsigned pi=0;pi<npgo_recs;pi++)
+      fprintf(out,"%s:\n\t.zero %zu\n",pgo_recs[pi].cnt_sym,(size_t)pgo_recs[pi].nblocks*8u);
+    fputs("\t.section .rodata\n",out);
+    fputs(".Lair_pgo_path:\n",out);
+    cir_emit_pgo_cstr(out,options->pgo_gen_path);
+    for(unsigned pi=0;pi<npgo_recs;pi++){
+      fprintf(out,".Lair_pgo_str_%u:\n",pi);
+      cir_emit_pgo_cstr(out,pgo_recs[pi].name);
+    }
+    fputs("\t.section __air_pgo_recs,\"aw\",@progbits\n\t.p2align 3\n",out);
+    for(unsigned pi=0;pi<npgo_recs;pi++){
+      fprintf(out,"\t.quad .Lair_pgo_str_%u\n"
+                  "\t.quad %llu\n"
+                  "\t.quad %u\n"
+                  "\t.quad %s\n"
+                  "\t.quad %llu\n"
+                  "\t.quad .Lair_pgo_path\n",
+              pi,(unsigned long long)pgo_recs[pi].cfg_hash,
+              pgo_recs[pi].nblocks,pgo_recs[pi].cnt_sym,
+              (unsigned long long)options->pgo_build_id);
+    }
+  }
+  free(pgo_recs);
+  air_pgo_profile_free(&pgo_prof);
   cir_emit_links(out,m);
   fputs("\t.section .note.GNU-stack,\"\",@progbits\n",out);free(names.local_data);free(names.slots);free(names.data);free(debug_files.paths.data);
   if(verify_placement){

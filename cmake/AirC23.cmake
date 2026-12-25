@@ -166,6 +166,9 @@ target_compile_definitions(aircc_posit PRIVATE
 # archive members permit independently supplied memcpy/memmove/etc.
 # The implementation is SSE2 x86-64 code, so it is built only on x86-64 hosts;
 # the compiler itself uses the host libc elsewhere.
+add_library(aircc_pgo STATIC c23/pgo_runtime.c src/pgo.c)
+set_target_properties(aircc_pgo PROPERTIES OUTPUT_NAME "aircc-pgo" POSITION_INDEPENDENT_CODE ON)
+target_include_directories(aircc_pgo PRIVATE include)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   add_library(aircc_memory STATIC
     runtime/mem/scalar/cosmo/memmove.c
@@ -177,16 +180,20 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
   target_compile_options(aircc_memory PRIVATE -O2 -march=x86-64 -mno-avx -msse2 -ffreestanding
     -fno-builtin -fno-stack-protector -fno-lto
     $<$<C_COMPILER_ID:GNU>:-fno-tree-loop-distribute-patterns>)
-  add_dependencies(aircc airc23-fe aircc_headers aircc_posit aircc_memory)
+  add_dependencies(aircc airc23-fe aircc_headers aircc_posit aircc_memory aircc_pgo)
 else()
   message(STATUS "aircc-memory: skipped (SSE2 x86-64 implementation); host libc is used")
-  add_dependencies(aircc airc23-fe aircc_headers aircc_posit)
+  add_dependencies(aircc airc23-fe aircc_headers aircc_posit aircc_pgo)
 endif()
 if(AIR_BUILD_TESTS)
   add_test(NAME airfmt_roundtrip COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/airfmt.py"
     "$<TARGET_FILE:airfmt>" "$<TARGET_FILE:airc23-fe>" "${CMAKE_C_COMPILER}")
   set_tests_properties(airfmt_roundtrip PROPERTIES TIMEOUT 90)
+  add_test(NAME air_c23_native_pgo COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_pgo.py"
+    "$<TARGET_FILE:aircc>" "${CMAKE_C_COMPILER}")
+  set_tests_properties(air_c23_native_pgo PROPERTIES TIMEOUT 90)
   add_test(NAME air_c23_host_allocator COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/host_allocator.py"
     "$<TARGET_FILE:aircc>" "$<TARGET_FILE:airc23-fe>" "$<BOOL:${AIR_USE_MIMALLOC}>")

@@ -1,5 +1,6 @@
 #include "air/isa_features.h"
 #include "cir.h"
+#include "air/pgo.h"
 #include "cir_llvm.h"
 #include "static_image.h"
 #include "../debug_flags.h"
@@ -370,8 +371,13 @@ int main(int argc,char **argv) {
     else if(!strcmp(a,"--no-air-icache-layout"))cir_options.air_icache_layout=false;
     else if(!strcmp(a,"--air-icache-align16"))cir_options.x64_icache_selective16=true;
     else if(!strcmp(a,"--no-air-icache-align16"))cir_options.x64_icache_selective16=false;
-    else if(!strcmp(a,"--air-icache-switch"))cir_options.x64_icache_switch=true;
-    else if(!strcmp(a,"--no-air-icache-switch"))cir_options.x64_icache_switch=false;
+    else if(!strcmp(a,"--air-icache-switch")){cir_options.x64_icache_switch=true;cir_options.x64_icache_switch_explicit_off=false;}
+    else if(!strcmp(a,"--no-air-icache-switch")){cir_options.x64_icache_switch=false;cir_options.x64_icache_switch_explicit_off=true;}
+    else if(!strcmp(a,"-fprofile-generate")||!strcmp(a,"--air-pgo-gen"))cir_options.pgo_gen_path="default.airpgo";
+    else if(pref(a,"-fprofile-generate="))cir_options.pgo_gen_path=a+sizeof("-fprofile-generate=")-1;
+    else if(pref(a,"--air-pgo-gen="))cir_options.pgo_gen_path=a+sizeof("--air-pgo-gen=")-1;
+    else if(pref(a,"-fprofile-use="))cir_options.pgo_use_path=a+sizeof("-fprofile-use=")-1;
+    else if(pref(a,"--air-pgo-use="))cir_options.pgo_use_path=a+sizeof("--air-pgo-use=")-1;
     else if(!strcmp(a,"--air-icache-align16-cold-entry"))cir_options.x64_icache_cold16=true;
     else if(!strcmp(a,"--no-air-icache-align16-cold-entry"))cir_options.x64_icache_cold16=false;
     else if(!strcmp(a,"--air-fn-layout"))cir_options.air_fn_layout=true;
@@ -1068,6 +1074,26 @@ int main(int argc,char **argv) {
   module.scalar_tbaa=tbaa_on&&cir_options.air_strict_aliasing&&
     !o.assembler_i386&&!o.holyc&&!o.jit&&!kernel&&
     !emit_air_bc&&!emit_llvm_ir&&!emit_wasm&&!dump_cir;
+  if(cir_options.pgo_gen_path && cir_options.pgo_use_path)
+    fe_error((SrcLoc){0},"cannot combine -fprofile-generate and -fprofile-use");
+  {
+    uint64_t pgo_cfg = ((uint64_t)o.target) | ((uint64_t)opt_tier << 8) |
+      ((uint64_t)cir_options.code_model << 12) |
+      ((uint64_t)(cir_options.loop_vectorize ? 1 : 0) << 16) |
+      ((uint64_t)(cir_options.air_unroll ? 1 : 0) << 17) |
+      ((uint64_t)(cir_options.slp ? 1 : 0) << 18) |
+      ((uint64_t)(cir_options.scoped_mem2reg ? 1 : 0) << 19) |
+      ((uint64_t)(cir_options.shared_ssa ? 1 : 0) << 20) |
+      ((uint64_t)(cir_options.shared_licm ? 1 : 0) << 21) |
+      ((uint64_t)(cir_options.air_strict_aliasing ? 1 : 0) << 22) |
+      ((uint64_t)(cir_options.vector_aa ? 1 : 0) << 23) |
+      ((uint64_t)(module.scalar_tbaa ? 1 : 0) << 24) |
+      ((uint64_t)(cir_options.vplan_early_canonicalize ? 1 : 0) << 25) |
+      ((uint64_t)(cir_options.vplan_paired_reduce ? 1 : 0) << 26) |
+      ((uint64_t)(o.distinct_unreachable ? 1 : 0) << 27) |
+      ((uint64_t)cir_options.target_features << 32);
+    cir_options.pgo_build_id = air_pgo_build_id(pgo_cfg);
+  }
   module.inline_residency=module.inline_proven_callbacks&&cir_options.scoped_mem2reg&&
     (inline_residency>0||(inline_residency<0&&opt_tier>=2));
   /* Fast-scheduled C AOT may have is_aot == 0; never infer frontend

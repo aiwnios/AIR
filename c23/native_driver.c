@@ -67,7 +67,7 @@ typedef struct {
     Args frontend, assembler_flags, dep_targets;
     Input *inputs;
     size_t count, capacity;
-    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *memory_archive, *llvm_clang, *llvm_opt;
+    const char *fe, *assembler, *linker, *runtime, *posit_runtime, *memory_archive, *pgo_archive, *llvm_clang, *llvm_opt;
     const char *output, *standard, *gnuc_version, *schedule, *dep, *depfile, *x64_abi, *tls_model;
     const char *target_triple, *sysroot, *airbc_entry;
 #if defined(AIR_ENABLE_REFLECTION) && !defined(AIR_C23_WASI_HOST)
@@ -81,7 +81,7 @@ typedef struct {
     bool scalar_mem2reg, emit_llvm, integrated_as, explicit_integrated_as;
     int unroll_loops, slp; /* -1 unset, 0 off, 1 on */
     bool debug, mode16, march_i386, regparm3, stack_boundary2, basic_opt;
-    bool memory_profile, freestanding, nostdinc, explicit_fe, explicit_as, explicit_linker, holyc, jit, wasm_object;
+    bool memory_profile, pgo_gen, freestanding, nostdinc, explicit_fe, explicit_as, explicit_linker, holyc, jit, wasm_object;
     int sibling_calls, shared_ssa, shared_licm, scoped_mem2reg, global_regalloc;
     bool air_cmov, air_local_slots, air_shared_epilogue, opt_stats;
     int air_cfg_cleanup;
@@ -538,6 +538,14 @@ static void parse(Options *o, const Args *a) {
         else if (eq(s,"-ansi")) o->standard="-std=c89";
         else if (prefix(s,"-fmacro-prefix-map=")) {
             if (!strchr(s+sizeof("-fmacro-prefix-map=")-1,'=')) error("invalid -fmacro-prefix-map; expected OLD=NEW",s);
+            push(&o->frontend,s);
+        }
+        else if (eq(s,"-fprofile-generate") || prefix(s,"-fprofile-generate=") ||
+                 eq(s,"--air-pgo-gen") || prefix(s,"--air-pgo-gen=")) {
+            o->pgo_gen=true;
+            push(&o->frontend,s);
+        }
+        else if (prefix(s,"-fprofile-use=") || prefix(s,"--air-pgo-use=")) {
             push(&o->frontend,s);
         }
         else if (among(s,frontend_flags) || prefix(s,"-ffp-contract=") || eq(s,"-Wunused-const-variable") ||
@@ -1539,6 +1547,11 @@ static void compile(const Options *o) {
             push(&link,o->memory_archive);
             push(&link,"-Wl,--pop-state");
         }
+        if(o->pgo_gen){
+            if(!o->pgo_archive)error("cannot locate libaircc-pgo.a next to aircc or in its libexec directory",NULL);
+            push(&link,"-Wl,-u,__air_pgo_rt_anchor");
+            push(&link,o->pgo_archive);
+        }
         if (o->runtime && use_runtime) {
             push(&link,o->dry?o->runtime:prebuilt(o,o->runtime,NULL));
             push(&link,"-lm");
@@ -1668,6 +1681,9 @@ static void default_tools(Options *o) {
     const char *mem_archive=joinpath(dir,"libaircc-memory.a");
     if(access(mem_archive,R_OK))mem_archive=joinpath(installed,"libaircc-memory.a");
     if(!access(mem_archive,R_OK))o->memory_archive=mem_archive;
+    const char *pgo_archive=joinpath(dir,"libaircc-pgo.a");
+    if(access(pgo_archive,R_OK))pgo_archive=joinpath(installed,"libaircc-pgo.a");
+    if(!access(pgo_archive,R_OK))o->pgo_archive=pgo_archive;
     const char *posit_archive=joinpath(dir,C23_POSIT_RT_ARCHIVE);
     if(access(posit_archive,R_OK))posit_archive=joinpath(installed,C23_POSIT_RT_ARCHIVE);
     if(!access(posit_archive,R_OK))o->posit_runtime=posit_archive;
