@@ -60,7 +60,7 @@ def main():
 
         for cmd in (["-O0"], ["-O2", "-g"], ["-O2", "-mcmodel=kernel", "-fno-pic", "-fno-pie"]):
             run([args.aircc.resolve(), *cmd, FLAG, "-c", source, "-o", work / "denied.o"],
-                reject="requires optimized native source CIR without debug or LTO")
+                reject="requires optimized source CIR without debug or kernel")
 
         for mode, compiler, extra in (
             ("host", args.cc, []),
