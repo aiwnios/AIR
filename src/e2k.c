@@ -2781,7 +2781,8 @@ static int generate(Emitter *e) {
    * and (on AOT/CFG-enabled functions) #5 cheap sparse MemorySSA even though
    * E2K skips pre-RA sched.c: cuts redundant ALC2/ALC5 memory traffic before
    * E2K's post-RA VLIW scheduler packs bundles. */
-  if (!f->has_setjmp && !f->bc_fail_fn && f->nb <= 64) {
+  if ((f->use_cfg_analysis || f->e2k_opt_flags) && !f->has_setjmp &&
+      !f->bc_fail_fn && f->nb <= 64) {
     AirAaFacts aa = {0};
     if (air_aa_facts_build(f, &aa)) {
       unsigned fwd = 0;

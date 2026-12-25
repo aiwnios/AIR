@@ -1319,7 +1319,7 @@ static void prepare(Fn *s) {
         Value *v=&s->values[i->id];
         *v=(Value){.type=i->type,.block=(unsigned)j+1};
         v->fixed_frame=s->rematerialize_frame&&!j&&i->op==CIR_LOCAL&&i->hi<=8&&i->imm<=8;
-        if(i->op==CIR_LOCAL&&!(i->subop&CIR_LOCAL_NO_ESCAPE))
+        if(i->op==CIR_LOCAL&&(!(i->subop&CIR_LOCAL_NO_ESCAPE)||i->hi>8))
           all_locals_no_escape=false;
         if(s->forward_local_stores&&i->op==CIR_LOCAL&&
            (i->imm==1||i->imm==2||i->imm==4||i->imm==8)&&
@@ -1341,7 +1341,7 @@ static void prepare(Fn *s) {
         all_locals_no_escape=false;
       }
       if(all_locals_no_escape&&i->op==CIR_CALL){
-        if(byref(i->type))all_locals_no_escape=false;
+        if(byref(i->type)||empty_abi(i->type))all_locals_no_escape=false;
         else if(i->call){
           for(size_t a=0;a<i->call->nargs;a++)
             if(byref(i->call->arg_types[a])){all_locals_no_escape=false;break;}
