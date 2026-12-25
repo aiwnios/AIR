@@ -44,7 +44,10 @@ static const AplSymEntry g_syms[] = {
   {"⍒", "gradedown", "gradedown sort desc descending order",      "grade down (sort)",    1},
   {"↑", "take",      "take head prefix first",                    "first / take",         1},
   {"↓", "drop",      "drop tail skip",                            "drop",                 1},
-  {"⊃", "first",     "first head elem scalar",                    "first element",        1},
+  {"⊃", "first",     "first head elem scalar disclose unbox",     "first / disclose",     1},
+  {"⊂", "box",       "box enclose nest wrap",                     "enclose (box)",        1},
+  {"≡", "match",     "match depth equal structural deep",         "depth / match",        1},
+  {"⍬", "zilde",     "zilde empty numeric vector",                "empty numeric vector", 1},
   {"⊢", "right",     "right identity dex id",                     "same / right",         1},
   {"⊣", "left",      "left identity lev",                         "same / left",          1},
   {"×", "*",         "mul times multiply signum prod",            "signum / times",       0},
@@ -210,13 +213,14 @@ void apl_print_refcard(FILE *out) {
       "\x1b[1;36m│\x1b[0m                   <  ≤(<=)  =  ≥(>=)  >  ≠(!=)  ∧(and)  ∨(or)  ~(not)  ¯(neg lit)    \x1b[1;36m│\x1b[0m\n"
       "\x1b[1;36m│\x1b[0m \x1b[1mStructural\x1b[0m        ⍴(rho) shape/reshape   ⍳(iota) range / X⍳Y index-of   ,(ravel/cat) \x1b[1;36m│\x1b[0m\n"
       "\x1b[1;36m│\x1b[0m                   ⍉(tr) transpose   ⌽(rev) reverse/rot   ≢(tally)   ↑(take)  ↓(drop) \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m                   ⊃(first)   ⊢(right)   ⊣(left)   ⍋(grade) asc   ⍒(gradedown) desc   \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m                   ⊃(first/disclose)  ⊂(box)  ≡(match/depth)  ⍬(zilde)  ⍋/⍒ grade \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m \x1b[1mLiterals & Types\x1b[0m  'str' chars  '' escape  3J4 complex  auto-bignum  (1 2)(3 4) nest  \x1b[1;36m│\x1b[0m\n"
       "\x1b[1;36m│\x1b[0m \x1b[1mOperators\x1b[0m         f/ reduce  f\\ scan  A/Y compress  f⍨(self)  f¨(each)  f⍤r(rank)    \x1b[1;36m│\x1b[0m\n"
       "\x1b[1;36m│\x1b[0m                   f.g inner (A +.× B)   ∘.g(o.g) outer   f∘g(beside)   ←(<-) assign  \x1b[1;36m│\x1b[0m\n"
       "\x1b[1;36m│\x1b[0m \x1b[1mTrains & Dfns\x1b[0m     (f g) atop   (f g h) fork   (A g h) A-train   mean ← (+/ ÷ ≢)      \x1b[1;36m│\x1b[0m\n"
       "\x1b[1;36m│\x1b[0m                   { ⍵(w)  ⍺(a)  ∇(rec)  cond : expr ⋄ ... }   fact ← {⍵≤1:1 ⋄ ⍵×∇⍵-1}\x1b[1;36m│\x1b[0m\n"
       "\x1b[1;36m│\x1b[0m \x1b[1mREPL Keys\x1b[0m         \x1b[33mTab\x1b[0m convert ASCII→glyph  \x1b[33mSpace\x1b[0m auto-glyph (]autoconv)  \x1b[33m↑/↓\x1b[0m history   \x1b[1;36m│\x1b[0m\n"
-      "\x1b[1;36m│\x1b[0m                   \x1b[33mCtrl+?\x1b[0m / \x1b[33mF1\x1b[0m / \x1b[33m]help\x1b[0m refcard  \x1b[33m]fast ]strict ]io 0|1 ]jit ]ref ]stats\x1b[0m \x1b[1;36m│\x1b[0m\n"
+      "\x1b[1;36m│\x1b[0m                   \x1b[33mCtrl+?\x1b[0m / \x1b[33mF1\x1b[0m / \x1b[33m]help\x1b[0m refcard  \x1b[33m]ct ]bignum ]fast ]strict-fp ]io ]stats\x1b[0m \x1b[1;36m│\x1b[0m\n"
       "\x1b[1;36m╰──────────────────────────────────────────────────────────────────────────────────────╯\x1b[0m\n",
       out);
   fflush(out);
@@ -298,11 +302,13 @@ static void render_prompt_and_bar(const AplCtx *ctx, const char *buf,
     }
   } else {
     int n = snprintf(left_plain, sizeof left_plain,
-                     "%s · ⎕IO←%d · %s · auto:%s",
-                     ctx->fast_math ? "fast" : "strict",
+                     "%s · ⎕IO←%d · ⎕CT←%.0e · %s · big:%s",
+                     ctx->fast_math ? "fast" : (ctx->strict_fp_fold ? "strict-fp" : "dyalog"),
                      ctx->io,
+                     ctx->ct,
                      ctx->use_jit ? "jit" : "ref",
-                     autoconv ? "on" : "off");
+                     ctx->auto_bignum ? "on" : "off");
+    (void)autoconv;
     if (n > 0) {
       left_vis = utf8_cols(left_plain, (size_t)n);
       if ((int)left_vis <= budget)

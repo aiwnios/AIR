@@ -16,6 +16,7 @@
 #define AIR_APL_H
 
 #include "air/air.h"
+#include "apl_dsl.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -30,10 +31,21 @@ extern "C" {
 #define APL_AXIS_IOTA ((int8_t)-2)
 
 typedef enum {
-  APL_BOOL = 0, /* canonical 0 or 1 byte */
-  APL_I64  = 1,
-  APL_F64  = 2,
+  APL_BOOL = 0, /* 1B: canonical 0 or 1 byte */
+  APL_I64  = 1, /* 8B: signed 64-bit integer */
+  APL_F64  = 2, /* 8B: IEEE-754 double */
+  APL_C128 = 3, /* 16B: complex double {re, im} (e.g. 3J4) */
+  APL_CHAR = 4, /* 4B: UTF-32 Unicode scalar value ('hello') */
+  APL_BIG  = 5, /* 8B: refcounted AplBig* arbitrary-precision integer */
+  APL_BOX  = 6, /* sizeof(AplArray): nested/boxed array element (⊂, ragged ¨) */
 } AplElem;
+
+typedef struct AplBig {
+  uint32_t refs;
+  uint8_t neg;    /* 0 = non-negative, 1 = strictly negative (never -0) */
+  uint32_t len;   /* active base-2^32 limbs (0 == numeric zero) */
+  uint32_t limbs[];
+} AplBig;
 
 typedef enum {
   APL_OK = 0,
@@ -52,12 +64,14 @@ typedef enum {
 /* Refcounted homogeneous payload buffer.
  * Storing lazy exact min/max bounds (`lo`, `hi`) on integer buffers lets the
  * AIR emitter prove I64 pointwise/reduction loops overflow-free without adding
- * per-element overflow branches inside hot loops. */
+ * per-element overflow branches inside hot loops. `nelems` tracks initialized
+ * element slots so APL_BIG / APL_BOX buffers release owned children cleanly. */
 typedef struct AplBuf {
   uint32_t refs;
   uint8_t elem;
   uint8_t range_known; /* 1 if lo..hi bounds every element in this buffer */
   size_t cap_bytes;
+  uint64_t nelems;     /* initialized elements (used by APL_BIG / APL_BOX free) */
   int64_t lo, hi;
   uint8_t data[];
 } AplBuf;
@@ -97,6 +111,7 @@ typedef enum {
   APL_N_MONAD,      /* fn y */
   APL_N_DYAD,       /* x fn y */
   APL_N_INDEX,      /* y[i] (vector / scalar indexing) */
+  APL_N_STRAND,     /* general nested strand `(1 2) (3 4 5)` -> APL_BOX vector */
 } AplNodeKind;
 
 typedef enum {
@@ -133,8 +148,10 @@ typedef enum {
   APL_P_DROP,       /* ↓ drop  drop */
   APL_P_RIGHT,      /* ⊢ right identity / right */
   APL_P_LEFT,       /* ⊣ left  identity / left */
-  APL_P_FIRST,      /* ⊃ first first element */
-  APL_P_GRADE_UP,   /* ⍋ grade     grade up (ascending permutation) */
+  APL_P_FIRST,      /* ⊃ first/disclose first element or unbox */
+  APL_P_ENCLOSE,    /* ⊂ box/enclose    enclose array into rank-0 box */
+  APL_P_MATCH,      /* ≡ match/depth    depth (monadic) / structural match (dyadic) */
+  APL_P_GRADE_UP,   /* ⍋ grade          grade up (ascending permutation) */
   APL_P_GRADE_DOWN, /* ⍒ gradedown grade down (descending permutation) */
   APL_P_COMPRESS,   /* / (dyadic with array left operand: replicate/compress) */
   APL_P_COMPRESS1,  /* ⌿ (dyadic first-axis replicate/compress) */
@@ -257,9 +274,11 @@ typedef struct AplCtx {
 
   /* Language & codegen policy. */
   int io;                /* ⎕IO index origin: 0 (default) or 1 */
+  double ct;             /* ⎕CT comparison tolerance: 1e-14 (Dyalog default), 0 = exact */
   bool fast_math;        /* opt-in wrapping I64 & skip post-kernel finiteness checks */
   bool strict_fp_fold;   /* opt-in strict scalar right-fold FP reductions (default: false = Dyalog SIMD) */
-  bool dyalog_promote;   /* promote I64 overflow to F64 (Dyalog default) */
+  bool auto_bignum;      /* auto-promote overflowing I64 -> exact AplBig (default: true) */
+  bool dyalog_promote;   /* fallback: promote I64 overflow to F64 when auto_bignum=false */
   bool use_jit;          /* enable AIR JIT fusion (1 default, 0 for ref oracle) */
   bool use_idioms;       /* enable APLcart/Dyalog idiom rewrites (1 default) */
   bool force_jit;        /* bypass tiny-array threshold (for differential tests) */
@@ -284,6 +303,9 @@ AplStatus apl_alloc(AplCtx *ctx, uint8_t elem, uint8_t rank,
 AplStatus apl_scalar_bool(AplCtx *ctx, uint8_t v, AplArray *out);
 AplStatus apl_scalar_i64(AplCtx *ctx, int64_t v, AplArray *out);
 AplStatus apl_scalar_f64(AplCtx *ctx, double v, AplArray *out);
+AplStatus apl_scalar_c128(AplCtx *ctx, AplC128 v, AplArray *out);
+AplStatus apl_scalar_char(AplCtx *ctx, uint32_t cp, AplArray *out);
+AplStatus apl_scalar_big(AplCtx *ctx, AplBig *b, AplArray *out);
 AplStatus apl_clone_contiguous(AplCtx *ctx, const AplArray *in, AplArray *out);
 AplStatus apl_promote_elem(AplCtx *ctx, const AplArray *in, uint8_t target_elem,
                            AplArray *out);
@@ -291,9 +313,32 @@ void apl_update_i64_range(AplArray *a);
 uint64_t apl_linear_to_offset(const AplArray *a, uint64_t linear_idx);
 double apl_read_f64_at(const AplArray *a, int64_t byte_off);
 int64_t apl_read_i64_at(const AplArray *a, int64_t byte_off);
+AplC128 apl_read_c128_at(const AplArray *a, int64_t byte_off);
+AplBig *apl_read_big_at(const AplArray *a, int64_t byte_off);
 bool apl_is_same_shape(const AplArray *a, const AplArray *b);
 bool apl_arrays_equal(const AplArray *a, const AplArray *b, double tol);
+bool apl_arrays_match(const AplArray *a, const AplArray *b, double ct);
+int64_t apl_array_depth(const AplArray *a);
 void apl_print(FILE *out, const AplArray *a);
+
+/* Zero-dependency arbitrary-precision bignum engine (bignum.c) */
+AplBig *apl_big_retain(AplBig *b);
+void apl_big_release(AplBig *b);
+AplBig *apl_big_from_u64(uint64_t v);
+AplBig *apl_big_from_i64(int64_t v);
+AplBig *apl_big_from_dec(const char *digits, size_t n, bool neg);
+AplBig *apl_big_neg(const AplBig *a);
+AplBig *apl_big_abs(const AplBig *a);
+int apl_big_cmp(const AplBig *a, const AplBig *b);
+double apl_big_to_f64(const AplBig *b);
+bool apl_big_to_i64(const AplBig *b, int64_t *out);
+uint64_t apl_big_hash(const AplBig *b);
+AplBig *apl_big_add(const AplBig *a, const AplBig *b);
+AplBig *apl_big_sub(const AplBig *a, const AplBig *b);
+AplBig *apl_big_mul(const AplBig *a, const AplBig *b);
+AplBig *apl_big_pow_u64(const AplBig *base, uint64_t exp);
+AplBig *apl_big_mod_euclid(const AplBig *d, const AplBig *x);
+void apl_big_print(FILE *out, const AplBig *b);
 
 /* Workspace bindings (array.c) */
 uint32_t apl_hash_name(const char *s);
@@ -320,6 +365,7 @@ AplStatus apl_op_take(AplCtx *ctx, const AplArray *x, const AplArray *y,
 AplStatus apl_op_drop(AplCtx *ctx, const AplArray *x, const AplArray *y,
                       AplArray *out);
 AplStatus apl_op_first(AplCtx *ctx, const AplArray *y, AplArray *out);
+AplStatus apl_op_enclose(AplCtx *ctx, const AplArray *y, AplArray *out);
 AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx,
                        AplArray *out);
 AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,

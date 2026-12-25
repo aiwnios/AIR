@@ -1,7 +1,7 @@
 # AIRPL — Dyalog-Referenced APL on AIR
 
-`apl/` is a dense numeric APL prototype built directly on top of **AIR** (`libair.a`), parallel to `c23/`.
-It pairs **Dyalog APL semantics and trains** with **clean ASCII spellings** (zero J digraphs), **dfns**, an **interactive UTF-8 terminal REPL with live ASCII→glyph conversion**, and **direct fused lowering to native `AIR_V128` SIMD machine code** without introducing a second SSA IR.
+`apl/` is a Dyalog-referenced APL prototype built directly on top of **AIR** (`libair.a`), parallel to `c23/`.
+It pairs **Dyalog APL semantics, trains, dfns, tolerant comparison (`⎕CT ← 1e¯14`), nested/boxed arrays, strings, complex numbers, and zero-dependency automatic bignums** with **clean ASCII spellings** (zero J digraphs), an **interactive UTF-8 terminal REPL**, a **readable Whitney-inspired C macro DSL (`apl/apl_dsl.h`)**, a **compiled 26-idiom recognizer**, and **direct fused lowering to native `AIR_V128` SIMD machine code** without introducing a second SSA IR.
 
 ---
 
@@ -28,6 +28,8 @@ cmake --build build --target airpl test_air_apl -j
 | `--ref` / `]ref` | Disable AIR JIT (run scalar reference evaluator only) |
 | `]jit` | Re-enable AIR JIT |
 | `--io=0` / `--io=1` / `]io 0` / `]io 1` | Set index origin `⎕IO` (default `0`) |
+| `--ct=<val>` / `]ct <val>` | Set comparison tolerance `⎕CT` (default `1e¯14`, matching Dyalog; `0` = exact IEEE) |
+| `--no-bignum` / `]bignum` | Toggle automatic `I64 → BIG` arbitrary-precision overflow promotion (default `on`; `off` promotes to `F64`) |
 | `]autoconv` | Toggle automatic ASCII keyword → APL glyph conversion on Space in the REPL (default `on`) |
 | `--stats` / `]stats` | Print JIT compile count, cache hits, SIMD runs, rank-cell runs, idiom hits, and compile time |
 | `Ctrl+?` / `F1` / `Alt+?` / `]help` | Pop up the boxed quick-reference card in the REPL |
@@ -51,16 +53,16 @@ Every primitive and operator works interchangeably in **standard UTF-8 APL** or 
 
 | UTF-8 | ASCII | Monadic (`f Y`) | Dyadic (`X f Y`) |
 |---|---|---|---|
-| `+` | `+` | identity | add |
+| `+` | `+` | identity (complex conjugate for `C128`) | add |
 | `-` | `-` | negate | subtract |
 | `×` | `*` | signum (`¯1`, `0`, `1`) | multiply |
-| `÷` | `%` | reciprocal (`1 ÷ Y`) | divide (`0 ÷ 0 = 1`) |
-| `⋆` | `**` | exponential (`e^Y`) | power (`X^Y`) |
-| `⍟` | `ln` | natural log (`ln Y`) | base-`X` log (`log_X Y`) |
-| `⌊` | `min` | floor | minimum |
-| `⌈` | `max` | ceiling | maximum |
-| `\|` | `abs` | absolute value | Euclidean residue (`0 \| Y = Y`) |
-| `<` `≤` `=` `≥` `>` `≠` | `<` `<=` `=` `>=` `>` `!=` | — | exact boolean (`0`/`1`) comparison |
+| `÷` | `%` | reciprocal (`1 ÷ Y`) | divide (`0 ÷ 0 = 1`, Smith's formula for complex) |
+| `⋆` | `**` | exponential (`e^Y`) | power (`X^Y`; negative real fractional power → `C128`, e.g. `¯1 ⋆ 0.5 → 0J1`) |
+| `⍟` | `ln` | natural log (`ln Y`; negative real → `0Jπ`) | base-`X` log (`log_X Y`) |
+| `⌊` | `min` | tolerant floor (`⎕CT`) | minimum |
+| `⌈` | `max` | tolerant ceiling (`⎕CT`) | maximum |
+| `\|` | `abs` | magnitude / absolute value (`C128 → F64`) | Euclidean residue (`0 \| Y = Y`) |
+| `<` `≤` `=` `≥` `>` `≠` | `<` `<=` `=` `>=` `>` `!=` | — | `⎕CT`-tolerant boolean (`0`/`1`) comparison |
 | `∧` `∨` | `and` `or` | — | boolean AND / OR |
 | `~` | `not` | boolean NOT | — |
 | `¯` | `¯` | negative numeric literal (`¯3.5`, `1e¯4`) | — |
@@ -80,7 +82,12 @@ Every primitive and operator works interchangeably in **standard UTF-8 APL** or 
 | `⍒` | `gradedown` | stable descending grade permutation | — |
 | `↑` | `take` | first element | take (zero-pads if `|X| > extent`) |
 | `↓` | `drop` | — | drop |
-| `⊃` | `first` | first element | — |
+| `⊃` | `first` | first / disclose (unbox rank-0 `BOX`) | — |
+| `⊂` | `box` / `enclose` | enclose (no-op on simple scalars, matching Dyalog) | — |
+| `≡` | `match` / `depth` | array nesting depth (`0` scalar, `1` simple, `2+` nested) | deep structural match (`0`/`1`) |
+| `⍬` | `zilde` | empty numeric vector (`0 ⍴ 0`) | — |
+| `'text'` | `'text'` | character scalar (`'a'`) or UTF-32 vector (`'hello'`, `''` escape, `' '` prototype) | — |
+| `3J4` | `3J4` | complex scalar/vector literal (`¯1.5J¯2.5`, `0J1`) | — |
 | `⊢` / `⊣` | `right` / `left` | identity | return right / left argument |
 | `Y[I]` | `Y[I]` | — | 1D/major-cell indexing (`⎕IO`-adjusted) |
 | `←` | `<-` | — | bind array, train, or dfn |
@@ -196,6 +203,27 @@ Modeled after `AIRRules`, [`tools/gen_apl_idioms.py`](../tools/gen_apl_idioms.py
 - `∧/ X cmp Y` / `∨/ X cmp Y` → short-circuiting single-pass comparison
 - `⌊ 0.5 + X` → single-pass nearest-integer round; `+/ 0 = d | X` → single-pass divisibility count; `X ⋆ 2` → V128 `X × X`
 
+### Readable Whitney-Inspired C Macro DSL (`apl/apl_dsl.h`)
+
+Array runtimes repeat the same structural patterns everywhere (shape loops, strided indexing, `AplElem` dispatch, status propagation, and tolerant comparisons). Rather than obscuring C behind single-letter macro soup, [`apl/apl_dsl.h`](apl_dsl.h) captures the productive core cleanly:
+
+- **Variadic counted loops**: `DO(n, ...)`, `DOK(k, n, ...)`, `DO_REV(n, ...)` (for right-to-left folds) and `APL_OFF(a, idx)` for fast contiguous/strided byte offsets.
+- **Error & domain guards**: `TRY(...)`, `TRY_OR(expr, cleanup)`, `CHECK(cond, code, ...)`, `CHECK_FINITE(v, op)`.
+- **Single source of truth element table**: `APL_ELEM_X(X)` drives `apl_elem_size()` and element metadata for all 7 representations (`BOOL`, `I64`, `F64`, `C128`, `CHAR`, `BIG`, `BOX`).
+- **Typed element loop generators**: `APL_MAP_F64`, `APL_ZIP_F64`, `APL_ZIP_C128`, plus inline `⎕CT` and `AplC128` math helpers.
+
+### Data Types & Zero-Dependency Automatic Bignums
+
+| `AplElem` | Storage | Notes |
+|---|---|---|
+| `APL_BOOL` | `uint8_t` (1B) | Canonical `0`/`1`, JIT & V128 |
+| `APL_I64` | `int64_t` (8B) | Lazy `[lo, hi]` interval proofs for zero-overhead overflow-safe JIT |
+| `APL_F64` | `double` (8B) | 2-wide SSE2 `AIR_V128` SIMD + inline `⎕CT` comparison in AIR JIT |
+| `APL_C128` | `{double re, im}` (16B) | `3J4` literals, `+` conjugate, `\|` real magnitude, `¯1⋆0.5→0J1`, `⍟¯1→0Jπ` |
+| `APL_CHAR` | `uint32_t` (4B UTF-32) | `'a'` rank-0 scalar, `''` space-fill prototype, UTF-8 printing, direct idiom sort |
+| `APL_BIG` | refcounted `AplBig*` | Pure-C base-`2^32` arbitrary-precision integers (zero external libs); auto-promoted on `I64` `+ - × ⋆` overflow and >18-digit literals |
+| `APL_BOX` | nested `AplArray` | `⊂`, `⊃`, `≡`, ragged `f¨`, Dyalog stranding `(1 2) (3 4 5)`, scalar pervasion, Unicode `┌───┬───┐` box printing |
+
 ### Key Data-Structure Choices
 
 - **Zero linked lists**: `AplAst`, `AplDag`, `AplDfnFrame` stack, workspace bindings, compiled kernel cache, REPL history, and dyadic `X ⍳ Y` lookup table are all flat contiguous arrays or power-of-2 open-addressed tables.
@@ -206,11 +234,11 @@ Modeled after `AIRRules`, [`tools/gen_apl_idioms.py`](../tools/gen_apl_idioms.py
 
 ## Divergences from Dyalog APL
 
-AIRPL targets the high-performance numeric array core of Dyalog APL and intentionally diverges in a few well-defined ways:
+AIRPL covers Dyalog's array core, trains, dfns, `⎕CT`, strings, complex numbers, automatic bignums, and nested/boxed arrays while intentionally diverging in a few well-defined ways:
 
-1. **Dense homogeneous numeric arrays only**: elements are `bool` (1B), `I64` (8B), or `F64` (8B), rank `0..8`. Nested/boxed arrays (`⊂`, general `¨` returning ragged shapes), character arrays/strings, complex numbers, and object-oriented namespaces are out of scope for this prototype.
-2. **Default `⎕IO ← 0`**: index origin defaults to `0` (matching C/AIR indexing); switch to Dyalog's `1` anytime with `--io=1` or `]io 1`.
-3. **Exact comparisons (`⎕CT ← 0`)**: comparisons (`=`, `≠`, `<`, `≤`, `>`, `≥`, `X ⍳ Y`) use exact numeric equality with `-0.0 ≡ +0.0` and no floating-point tolerance fuzz (`1e¯14`).
-4. **Strict finite `F64`**: operations producing `NaN` or `±Inf` raise `DOMAIN ERROR` in strict mode (and `-0.0`/`+0.0` are checked bit-for-bit in differential tests).
-5. **ASCII spellings alongside UTF-8**: lowercase keywords (`iota`, `rho`, `tr`, `rev`, `tally`, `grade`, `gradedown`, `rank`, `self`, `beside`, etc.) are reserved as primitive/operator spellings so the language is comfortable to type on any keyboard without J digraphs. Inside `{ ... }`, `w`/`omega`, `a`/`alpha`, and `rec`/`del` alias `⍵`, `⍺`, and `∇` without shadowing global `a`/`w` variables outside dfns.
+1. **Default `⎕IO ← 0`**: index origin defaults to `0` (matching C/AIR indexing); switch to Dyalog's `1` anytime with `--io=1` or `]io 1`.
+2. **Automatic arbitrary-precision integers (on by default)**: `I64` overflow in `+`, `-`, `×`, and non-negative integer `⋆` promotes transparently to exact base-`2^32` bignums (`APL_BIG`) rather than losing precision in `F64` (e.g. `fact 50` and `2 ⋆ 128` are exact). Pass `--no-bignum` or `]bignum` for Dyalog's `I64 → F64` promotion.
+3. **Dense JIT boundary**: AIR JIT compiles `BOOL`/`I64`/`F64` kernels (including inline `⎕CT` tolerant `F64` comparisons!) natively to machine code; `C128`, `CHAR`, `BIG`, and `BOX` arrays seamlessly dispatch through the reference runtime and compiled idioms (`'banana'[⍋'banana']` still hits the direct `uint32_t` `AIR_DEFINE_SORT` idiom).
+4. **Strict finite `F64`**: operations producing `NaN` or `±Inf` raise `DOMAIN ERROR` in default/strict modes; OOP classes, namespaces, and `⎕`-system I/O remain out of scope for this prototype.
+5. **ASCII spellings alongside UTF-8**: lowercase keywords (`iota`, `rho`, `tr`, `rev`, `tally`, `grade`, `gradedown`, `rank`, `self`, `beside`, `box`, `match`, `zilde`, etc.) are reserved as primitive/operator spellings so the language is comfortable to type on any keyboard without J digraphs. Inside `{ ... }`, `w`/`omega`, `a`/`alpha`, and `rec`/`del` alias `⍵`, `⍺`, and `∇` without shadowing global `a`/`w` variables outside dfns.
 6. **Guarded V128 division (`÷`)**: pointwise and rank-cell `÷` runs on 2-wide SSE2 `divpd` by default; any zero divisor produces IEEE `NaN` (`0÷0`) or `±Inf` (`x÷0`), which the post-kernel finiteness check catches and replays on `eval.c` for exact Dyalog `0÷0=1` or `DOMAIN ERROR`.

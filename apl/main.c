@@ -61,10 +61,22 @@ static bool handle_meta(AplCtx *ctx, const char *line) {
   } else if (!strncmp(line, "]io 0", 5)) {
     ctx->io = 0;
     puts("⎕IO ← 0");
+  } else if (!strncmp(line, "]ct", 3)) {
+    const char *p = line + 3;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p) {
+      double v = strtod(p, NULL);
+      if (v < 0.0) v = 0.0;
+      ctx->ct = v;
+    }
+    printf("⎕CT ← %.17g\n", ctx->ct);
+  } else if (!strncmp(line, "]bignum", 7)) {
+    ctx->auto_bignum = !ctx->auto_bignum;
+    printf("auto_bignum: %s\n", ctx->auto_bignum ? "on" : "off");
   } else if (!strncmp(line, "]stats", 6)) {
     print_stats(ctx);
   } else {
-    puts("commands: ]help ]fast ]strict ]strict-fp ]idioms ]jit ]ref ]io 0 ]io 1 ]autoconv ]stats");
+    puts("commands: ]help ]fast ]strict ]strict-fp ]idioms ]jit ]ref ]io 0|1 ]ct <val> ]bignum ]autoconv ]stats");
   }
   return true;
 }
@@ -100,10 +112,14 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--force-jit")) ctx.force_jit = true;
     else if (!strcmp(argv[i], "--io=1")) ctx.io = 1;
     else if (!strcmp(argv[i], "--io=0")) ctx.io = 0;
+    else if (!strncmp(argv[i], "--ct=", 5)) {
+      double v = strtod(argv[i] + 5, NULL);
+      ctx.ct = v < 0.0 ? 0.0 : v;
+    } else if (!strcmp(argv[i], "--no-bignum")) ctx.auto_bignum = false;
     else if (!strcmp(argv[i], "--stats")) show_stats = true;
     else if (!strcmp(argv[i], "-e") && i + 1 < argc) expr = argv[++i];
     else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-      puts("usage: airpl [--fast|--strict-fp] [--no-idioms] [--ref] [--io=0|1] [--stats] [-e expr | file]");
+      puts("usage: airpl [--fast|--strict-fp] [--no-idioms] [--ref] [--io=0|1] [--ct=<val>] [--no-bignum] [--stats] [-e expr | file]");
       apl_ctx_dispose(&ctx);
       return 0;
     } else {

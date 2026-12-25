@@ -34,7 +34,6 @@ static AplStatus check_finite(AplCtx *ctx, double v, const char *opname) {
   return APL_OK;
 }
 
-/* Evaluate one scalar monadic operation in F64 or I64 domain per Dyalog rules. */
 static AplStatus scalar_monad_f64(AplCtx *ctx, uint8_t prim, double y, double *out) {
   double r = 0.0;
   switch (prim) {
@@ -42,26 +41,24 @@ static AplStatus scalar_monad_f64(AplCtx *ctx, uint8_t prim, double y, double *o
   case APL_P_SUB: r = -y; break;
   case APL_P_MUL: r = (y > 0.0) ? 1.0 : (y < 0.0 ? -1.0 : 0.0); break;
   case APL_P_DIV:
-    if (y == 0.0) return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: divide by zero");
+    CHECK(y != 0.0, APL_ERR_DOMAIN, "DOMAIN ERROR: divide by zero");
     r = 1.0 / y;
     break;
   case APL_P_POW: r = exp(y); break;
   case APL_P_LOG:
-    if (y <= 0.0) return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: log of non-positive");
+    CHECK(y > 0.0, APL_ERR_DOMAIN, "DOMAIN ERROR: log of non-positive");
     r = log(y);
     break;
-  case APL_P_MIN: r = floor(y); break;
-  case APL_P_MAX: r = ceil(y); break;
+  case APL_P_MIN: r = apl_ct_floor(y, ctx->ct); break;
+  case APL_P_MAX: r = apl_ct_ceil(y, ctx->ct); break;
   case APL_P_MOD: r = fabs(y); break;
   default: return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: unsupported monadic scalar op");
   }
-  AplStatus st = check_finite(ctx, r, "monadic op");
-  if (st != APL_OK) return st;
+  TRY(check_finite(ctx, r, "monadic op"));
   *out = r;
   return APL_OK;
 }
 
-/* Evaluate one scalar dyadic operation in F64 domain per Dyalog rules. */
 static AplStatus scalar_dyad_f64(AplCtx *ctx, uint8_t prim, double x, double y,
                                  double *out) {
   double r = 0.0;
@@ -78,32 +75,30 @@ static AplStatus scalar_dyad_f64(AplCtx *ctx, uint8_t prim, double x, double y,
     break;
   case APL_P_POW: r = pow(x, y); break;
   case APL_P_LOG:
-    if (x <= 0.0 || x == 1.0 || y <= 0.0)
-      return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: invalid log base/arg");
+    CHECK(x > 0.0 && x != 1.0 && y > 0.0, APL_ERR_DOMAIN, "DOMAIN ERROR: invalid log base/arg");
     r = log(y) / log(x);
     break;
   case APL_P_MIN: r = x < y ? x : y; break;
   case APL_P_MAX: r = x > y ? x : y; break;
   case APL_P_MOD:
     if (x == 0.0) { *out = y; return APL_OK; } /* Dyalog: 0 | y = y */
-    r = y - x * floor(y / x);
+    r = y - x * apl_ct_floor(y / x, ctx->ct);
     break;
   default: return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: unsupported dyadic scalar op");
   }
-  AplStatus st = check_finite(ctx, r, "dyadic op");
-  if (st != APL_OK) return st;
+  TRY(check_finite(ctx, r, "dyadic op"));
   *out = r;
   return APL_OK;
 }
 
-static bool scalar_cmp_f64(uint8_t prim, double x, double y) {
+static bool scalar_cmp_f64(uint8_t prim, double x, double y, double ct) {
   switch (prim) {
-  case APL_P_LT: return x < y;
-  case APL_P_LE: return x <= y;
-  case APL_P_EQ: return x == y;
-  case APL_P_GE: return x >= y;
-  case APL_P_GT: return x > y;
-  case APL_P_NE: return x != y;
+  case APL_P_LT: return apl_ct_lt(x, y, ct);
+  case APL_P_LE: return apl_ct_le(x, y, ct);
+  case APL_P_EQ: return apl_ct_eq(x, y, ct);
+  case APL_P_GE: return apl_ct_ge(x, y, ct);
+  case APL_P_GT: return apl_ct_gt(x, y, ct);
+  case APL_P_NE: return !apl_ct_eq(x, y, ct);
   default: return false;
   }
 }
@@ -140,33 +135,134 @@ static bool checked_i64_dyad(uint8_t prim, int64_t x, int64_t y, int64_t *out) {
   }
 }
 
+static AplStatus pack_elements_to_array(AplCtx *ctx, uint8_t rank,
+                                        const uint64_t *ext,
+                                        const AplArray *items, uint64_t count,
+                                        AplArray *out);
+static AplStatus eval_scalar_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
+                                   AplArray *out);
+static AplStatus eval_scalar_dyad(AplCtx *ctx, uint8_t prim, const AplArray *x,
+                                  const AplArray *y, AplArray *out);
+
+static AplStatus eval_c128_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
+                                 AplArray *out) {
+  if (prim == APL_P_MOD) {
+    /* Monadic `| z` returns real F64 magnitude `hypot(re, im)` per Dyalog. */
+    TRY(apl_alloc(ctx, APL_F64, y->rank, y->extent, out));
+    double *dst = out->owner ? (double *)out->owner->data : NULL;
+    DO(y->count, {
+      double m = c128_abs(apl_read_c128_at(y, APL_OFF(y, i)));
+      if (!isfinite(m)) { apl_release(out); return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: non-finite |z|"); }
+      dst[i] = m;
+    });
+    return APL_OK;
+  }
+  TRY(apl_alloc(ctx, APL_C128, y->rank, y->extent, out));
+  AplC128 *dst = out->owner ? (AplC128 *)out->owner->data : NULL;
+  DO(y->count, {
+    AplC128 z = apl_read_c128_at(y, APL_OFF(y, i));
+    AplC128 r = z;
+    switch (prim) {
+    case APL_P_ADD: r = c128_conj(z); break; /* Dyalog: monadic `+` is conjugate! */
+    case APL_P_SUB: r = c128_make(-z.re, -z.im); break;
+    case APL_P_MUL: {
+      double m = c128_abs(z);
+      r = (m == 0.0) ? c128_make(0.0, 0.0) : c128_make(z.re / m, z.im / m);
+      break;
+    }
+    case APL_P_DIV:
+      if (z.re == 0.0 && z.im == 0.0) { apl_release(out); return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: divide by zero"); }
+      r = c128_div(c128_make(1.0, 0.0), z);
+      break;
+    case APL_P_POW: r = c128_exp(z); break;
+    case APL_P_LOG:
+      if (z.re == 0.0 && z.im == 0.0) { apl_release(out); return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: log of zero"); }
+      r = c128_log(z);
+      break;
+    default:
+      apl_release(out);
+      return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: unsupported complex monadic op");
+    }
+    if (!c128_is_finite(r)) { apl_release(out); return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: non-finite complex op"); }
+    dst[i] = r;
+  });
+  return APL_OK;
+}
+
+static AplStatus eval_big_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
+                                AplArray *out) {
+  if (prim == APL_P_MUL) {
+    TRY(apl_alloc(ctx, APL_I64, y->rank, y->extent, out));
+    int64_t *dst = out->owner ? (int64_t *)out->owner->data : NULL;
+    DO(y->count, {
+      AplBig *b = apl_read_big_at(y, APL_OFF(y, i));
+      dst[i] = (b->len == 0) ? 0 : (b->neg ? -1 : 1);
+      apl_big_release(b);
+    });
+    apl_update_i64_range(out);
+    return APL_OK;
+  }
+  TRY(apl_alloc(ctx, APL_BIG, y->rank, y->extent, out));
+  AplBig **dst = out->owner ? (AplBig **)out->owner->data : NULL;
+  DO(y->count, {
+    AplBig *b = apl_read_big_at(y, APL_OFF(y, i));
+    AplBig *r = NULL;
+    if (prim == APL_P_SUB) r = apl_big_neg(b);
+    else if (prim == APL_P_MOD) r = apl_big_abs(b);
+    else r = apl_big_retain(b); /* +, ⌊, ⌈ are identity on integers */
+    apl_big_release(b);
+    if (!r) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
+    dst[i] = r;
+  });
+  return APL_OK;
+}
+
 static AplStatus eval_scalar_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
                                    AplArray *out) {
+  /* Dyalog scalar pervasion into nested/boxed arrays. */
+  if (y->elem == APL_BOX) {
+    AplArray *items = (AplArray *)calloc((size_t)(y->count ? y->count : 1), sizeof(AplArray));
+    CHECK(items != NULL, APL_ERR_OOM, "WS FULL");
+    DO(y->count, {
+      const AplArray *inner = (const AplArray *)(y->owner->data + APL_OFF(y, i));
+      AplStatus st = eval_scalar_monad(ctx, prim, inner, &items[i]);
+      if (st != APL_OK) { DOK(k, i, apl_release(&items[k])); free(items); return st; }
+    });
+    AplStatus st = pack_elements_to_array(ctx, y->rank, y->extent, items, y->count, out);
+    DO(y->count, apl_release(&items[i]));
+    free(items);
+    return st;
+  }
+  CHECK(y->elem != APL_CHAR, APL_ERR_DOMAIN, "DOMAIN ERROR: scalar numeric op on character array");
   if (prim == APL_P_NOT) {
-    AplStatus st = apl_alloc(ctx, APL_BOOL, y->rank, y->extent, out);
-    if (st != APL_OK) return st;
-    for (uint64_t i = 0; i < y->count; ++i) {
-      int64_t off = (int64_t)apl_linear_to_offset(y, i);
-      double v = apl_read_f64_at(y, off);
+    TRY(apl_alloc(ctx, APL_BOOL, y->rank, y->extent, out));
+    DO(y->count, {
+      double v = apl_read_f64_at(y, APL_OFF(y, i));
       if (v != 0.0 && v != 1.0) {
         apl_release(out);
         return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: '~' requires boolean 0/1");
       }
       out->owner->data[i] = (v == 0.0) ? 1u : 0u;
-    }
+    });
     apl_update_i64_range(out);
     return APL_OK;
   }
-  bool stay_i64 = (y->elem != APL_F64) &&
+  if (y->elem == APL_C128)
+    return eval_c128_monad(ctx, prim, y, out);
+  if (y->elem == APL_BIG &&
+      (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
+       prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD))
+    return eval_big_monad(ctx, prim, y, out);
+
+  bool stay_i64 = (y->elem == APL_BOOL || y->elem == APL_I64) &&
                   (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
                    prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD);
   if (stay_i64) {
-    AplStatus st = apl_alloc(ctx, APL_I64, y->rank, y->extent, out);
-    if (st != APL_OK) return st;
+    TRY(apl_alloc(ctx, APL_I64, y->rank, y->extent, out));
     bool overflowed = false;
     int64_t *dst = out->owner ? (int64_t *)out->owner->data : NULL;
-    for (uint64_t i = 0; i < y->count; ++i) {
-      int64_t v = apl_read_i64_at(y, (int64_t)apl_linear_to_offset(y, i));
+    DO(y->count, {
+      int64_t v = apl_read_i64_at(y, APL_OFF(y, i));
       int64_t r = v;
       if (prim == APL_P_SUB) {
         if (v == INT64_MIN) { overflowed = true; break; }
@@ -178,23 +274,31 @@ static AplStatus eval_scalar_monad(AplCtx *ctx, uint8_t prim, const AplArray *y,
         r = v < 0 ? -v : v;
       }
       dst[i] = r;
-    }
+    });
     if (!overflowed) {
       apl_update_i64_range(out);
       return APL_OK;
     }
     apl_release(out);
-    if (!ctx->dyalog_promote)
-      return apl_set_err(ctx, APL_ERR_OVERFLOW, "DOMAIN ERROR: integer overflow");
+    if (ctx->auto_bignum) return eval_big_monad(ctx, prim, y, out);
+    CHECK(ctx->dyalog_promote, APL_ERR_OVERFLOW, "DOMAIN ERROR: integer overflow");
   }
-  AplStatus st = apl_alloc(ctx, APL_F64, y->rank, y->extent, out);
-  if (st != APL_OK) return st;
+  /* Dyalog: natural log of negative real promotes seamlessly to complex C128. */
+  if (prim == APL_P_LOG) {
+    bool any_neg = false;
+    DO(y->count, {
+      double v = apl_read_f64_at(y, APL_OFF(y, i));
+      if (v < 0.0) { any_neg = true; break; }
+    });
+    if (any_neg) return eval_c128_monad(ctx, prim, y, out);
+  }
+  TRY(apl_alloc(ctx, APL_F64, y->rank, y->extent, out));
   double *dst = out->owner ? (double *)out->owner->data : NULL;
-  for (uint64_t i = 0; i < y->count; ++i) {
-    double v = apl_read_f64_at(y, (int64_t)apl_linear_to_offset(y, i));
-    st = scalar_monad_f64(ctx, prim, v, &dst[i]);
+  DO(y->count, {
+    double v = apl_read_f64_at(y, APL_OFF(y, i));
+    AplStatus st = scalar_monad_f64(ctx, prim, v, &dst[i]);
     if (st != APL_OK) { apl_release(out); return st; }
-  }
+  });
   return APL_OK;
 }
 
@@ -234,82 +338,279 @@ static AplStatus check_scalar_conform(AplCtx *ctx, const AplArray *x,
   return apl_set_err(ctx, APL_ERR_LENGTH, "LENGTH ERROR: shape mismatch");
 }
 
+static AplStatus eval_c128_dyad(AplCtx *ctx, uint8_t prim, uint8_t rank,
+                                const uint64_t *ext, const AplArray *x, bool xs,
+                                const AplArray *y, bool ys, AplArray *out) {
+  TRY(apl_alloc(ctx, APL_C128, rank, ext, out));
+  AplC128 *dst = out->owner ? (AplC128 *)out->owner->data : NULL;
+  DO(out->count, {
+    AplC128 a = apl_read_c128_at(x, xs ? x->origin : APL_OFF(x, i));
+    AplC128 b = apl_read_c128_at(y, ys ? y->origin : APL_OFF(y, i));
+    AplC128 r = c128_make(0.0, 0.0);
+    switch (prim) {
+    case APL_P_ADD: r = c128_add(a, b); break;
+    case APL_P_SUB: r = c128_sub(a, b); break;
+    case APL_P_MUL: r = c128_mul(a, b); break;
+    case APL_P_DIV:
+      if (b.re == 0.0 && b.im == 0.0) {
+        if (a.re == 0.0 && a.im == 0.0) { r = c128_make(1.0, 0.0); break; }
+        apl_release(out);
+        return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: complex divide by zero");
+      }
+      r = c128_div(a, b);
+      break;
+    case APL_P_POW: r = c128_pow(a, b); break;
+    case APL_P_LOG:
+      if ((a.re == 0.0 && a.im == 0.0) || (b.re == 0.0 && b.im == 0.0) ||
+          (a.re == 1.0 && a.im == 0.0)) {
+        apl_release(out);
+        return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: invalid complex log");
+      }
+      r = c128_div(c128_log(b), c128_log(a));
+      break;
+    default:
+      apl_release(out);
+      return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: unsupported complex dyadic op");
+    }
+    if (!c128_is_finite(r)) { apl_release(out); return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: non-finite complex result"); }
+    dst[i] = r;
+  });
+  return APL_OK;
+}
+
+static AplStatus eval_big_dyad(AplCtx *ctx, uint8_t prim, uint8_t rank,
+                               const uint64_t *ext, const AplArray *x, bool xs,
+                               const AplArray *y, bool ys, AplArray *out) {
+  TRY(apl_alloc(ctx, APL_BIG, rank, ext, out));
+  AplBig **dst = out->owner ? (AplBig **)out->owner->data : NULL;
+  DO(out->count, {
+    AplBig *a = apl_read_big_at(x, xs ? x->origin : APL_OFF(x, i));
+    AplBig *b = apl_read_big_at(y, ys ? y->origin : APL_OFF(y, i));
+    AplBig *r = NULL;
+    switch (prim) {
+    case APL_P_ADD: r = apl_big_add(a, b); break;
+    case APL_P_SUB: r = apl_big_sub(a, b); break;
+    case APL_P_MUL: r = apl_big_mul(a, b); break;
+    case APL_P_MIN: r = apl_big_cmp(a, b) <= 0 ? apl_big_retain(a) : apl_big_retain(b); break;
+    case APL_P_MAX: r = apl_big_cmp(a, b) >= 0 ? apl_big_retain(a) : apl_big_retain(b); break;
+    case APL_P_MOD: r = apl_big_mod_euclid(a, b); break;
+    case APL_P_POW: {
+      int64_t ev = 0;
+      if (!apl_big_to_i64(b, &ev) || ev < 0) {
+        apl_big_release(a); apl_big_release(b); apl_release(out);
+        return apl_set_err(ctx, APL_ERR_LIMIT, "LIMIT ERROR: bignum exponent out of range");
+      }
+      r = apl_big_pow_u64(a, (uint64_t)ev);
+      break;
+    }
+    default: break;
+    }
+    apl_big_release(a);
+    apl_big_release(b);
+    if (!r) { apl_release(out); return apl_set_err(ctx, APL_ERR_LIMIT, "LIMIT ERROR: bignum overflow/OOM"); }
+    dst[i] = r;
+  });
+  return APL_OK;
+}
+
+static AplStatus read_scalar_elem(AplCtx *ctx, const AplArray *a, int64_t off,
+                                  AplArray *out);
+
 static AplStatus eval_scalar_dyad(AplCtx *ctx, uint8_t prim, const AplArray *x,
                                   const AplArray *y, AplArray *out) {
   uint8_t rank = 0;
   uint64_t ext[APL_MAX_RANK];
   bool xs = false, ys = false;
-  AplStatus st = check_scalar_conform(ctx, x, y, &rank, ext, &xs, &ys);
-  if (st != APL_OK) return st;
+  TRY(check_scalar_conform(ctx, x, y, &rank, ext, &xs, &ys));
+
+  /* Dyalog scalar pervasion into nested/boxed arrays. */
+  if (x->elem == APL_BOX || y->elem == APL_BOX) {
+    uint64_t n = 1;
+    DO(rank, n *= ext[i]);
+    AplArray *items = (AplArray *)calloc((size_t)(n ? n : 1), sizeof(AplArray));
+    CHECK(items != NULL, APL_ERR_OOM, "WS FULL");
+    DO(n, {
+      AplArray ex, ey;
+      AplStatus st = read_scalar_elem(ctx, x, xs ? x->origin : APL_OFF(x, i), &ex);
+      if (st == APL_OK) st = read_scalar_elem(ctx, y, ys ? y->origin : APL_OFF(y, i), &ey);
+      if (st == APL_OK) st = eval_scalar_dyad(ctx, prim, &ex, &ey, &items[i]);
+      apl_release(&ex); apl_release(&ey);
+      if (st != APL_OK) { DOK(k, i, apl_release(&items[k])); free(items); return st; }
+    });
+    AplStatus st = pack_elements_to_array(ctx, rank, ext, items, n, out);
+    DO(n, apl_release(&items[i]));
+    free(items);
+    return st;
+  }
 
   if (is_cmp_prim(prim)) {
-    st = apl_alloc(ctx, APL_BOOL, rank, ext, out);
-    if (st != APL_OK) return st;
-    bool use_f64 = (x->elem == APL_F64 || y->elem == APL_F64);
-    for (uint64_t i = 0; i < out->count; ++i) {
-      int64_t ox = xs ? x->origin : (int64_t)apl_linear_to_offset(x, i);
-      int64_t oy = ys ? y->origin : (int64_t)apl_linear_to_offset(y, i);
-      bool b = use_f64 ? scalar_cmp_f64(prim, apl_read_f64_at(x, ox), apl_read_f64_at(y, oy))
-                       : scalar_cmp_i64(prim, apl_read_i64_at(x, ox), apl_read_i64_at(y, oy));
-      out->owner->data[i] = b ? 1u : 0u;
+    bool is_eq = (prim == APL_P_EQ || prim == APL_P_NE);
+    if (x->elem == APL_CHAR || y->elem == APL_CHAR) {
+      CHECK(is_eq, APL_ERR_DOMAIN, "DOMAIN ERROR: ordered comparison on character array");
+      TRY(apl_alloc(ctx, APL_BOOL, rank, ext, out));
+      DO(out->count, {
+        bool eq = false;
+        if (x->elem == APL_CHAR && y->elem == APL_CHAR) {
+          uint32_t cx = 0, cy = 0;
+          memcpy(&cx, x->owner->data + (xs ? x->origin : APL_OFF(x, i)), 4);
+          memcpy(&cy, y->owner->data + (ys ? y->origin : APL_OFF(y, i)), 4);
+          eq = (cx == cy);
+        }
+        out->owner->data[i] = (prim == APL_P_EQ ? eq : !eq) ? 1u : 0u;
+      });
+      apl_update_i64_range(out);
+      return APL_OK;
+    }
+    if (x->elem == APL_C128 || y->elem == APL_C128) {
+      CHECK(is_eq, APL_ERR_DOMAIN, "DOMAIN ERROR: ordered comparison on complex number");
+      TRY(apl_alloc(ctx, APL_BOOL, rank, ext, out));
+      DO(out->count, {
+        AplC128 cx = apl_read_c128_at(x, xs ? x->origin : APL_OFF(x, i));
+        AplC128 cy = apl_read_c128_at(y, ys ? y->origin : APL_OFF(y, i));
+        bool eq = c128_ct_eq(cx, cy, ctx->ct);
+        out->owner->data[i] = (prim == APL_P_EQ ? eq : !eq) ? 1u : 0u;
+      });
+      apl_update_i64_range(out);
+      return APL_OK;
+    }
+    TRY(apl_alloc(ctx, APL_BOOL, rank, ext, out));
+    if ((x->elem == APL_BIG || y->elem == APL_BIG) &&
+        x->elem != APL_F64 && y->elem != APL_F64) {
+      DO(out->count, {
+        AplBig *bx = apl_read_big_at(x, xs ? x->origin : APL_OFF(x, i));
+        AplBig *by = apl_read_big_at(y, ys ? y->origin : APL_OFF(y, i));
+        int c = apl_big_cmp(bx, by);
+        apl_big_release(bx); apl_big_release(by);
+        bool b = (prim == APL_P_LT) ? (c < 0) : (prim == APL_P_LE) ? (c <= 0)
+               : (prim == APL_P_EQ) ? (c == 0) : (prim == APL_P_GE) ? (c >= 0)
+               : (prim == APL_P_GT) ? (c > 0) : (c != 0);
+        out->owner->data[i] = b ? 1u : 0u;
+      });
+    } else {
+      bool use_f64 = (x->elem == APL_F64 || y->elem == APL_F64);
+      DO(out->count, {
+        int64_t ox = xs ? x->origin : APL_OFF(x, i);
+        int64_t oy = ys ? y->origin : APL_OFF(y, i);
+        bool b = use_f64 ? scalar_cmp_f64(prim, apl_read_f64_at(x, ox), apl_read_f64_at(y, oy), ctx->ct)
+                         : scalar_cmp_i64(prim, apl_read_i64_at(x, ox), apl_read_i64_at(y, oy));
+        out->owner->data[i] = b ? 1u : 0u;
+      });
     }
     apl_update_i64_range(out);
     return APL_OK;
   }
 
+  CHECK(x->elem != APL_CHAR && y->elem != APL_CHAR, APL_ERR_DOMAIN,
+        "DOMAIN ERROR: numeric operation on character array");
+
   if (is_logic_prim(prim)) {
-    st = apl_alloc(ctx, APL_BOOL, rank, ext, out);
-    if (st != APL_OK) return st;
-    for (uint64_t i = 0; i < out->count; ++i) {
-      int64_t ox = xs ? x->origin : (int64_t)apl_linear_to_offset(x, i);
-      int64_t oy = ys ? y->origin : (int64_t)apl_linear_to_offset(y, i);
-      double vx = apl_read_f64_at(x, ox), vy = apl_read_f64_at(y, oy);
+    TRY(apl_alloc(ctx, APL_BOOL, rank, ext, out));
+    DO(out->count, {
+      double vx = apl_read_f64_at(x, xs ? x->origin : APL_OFF(x, i));
+      double vy = apl_read_f64_at(y, ys ? y->origin : APL_OFF(y, i));
       if ((vx != 0.0 && vx != 1.0) || (vy != 0.0 && vy != 1.0)) {
         apl_release(out);
         return apl_set_err(ctx, APL_ERR_DOMAIN, "DOMAIN ERROR: logical op requires boolean 0/1");
       }
       uint8_t bx = vx != 0.0, by = vy != 0.0;
       out->owner->data[i] = (prim == APL_P_AND) ? (bx & by) : (bx | by);
-    }
+    });
     apl_update_i64_range(out);
     return APL_OK;
   }
 
-  bool try_i64 = (x->elem != APL_F64 && y->elem != APL_F64) &&
+  if (x->elem == APL_C128 || y->elem == APL_C128)
+    return eval_c128_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
+
+  /* Exact arbitrary-precision integer arithmetic when either arg is APL_BIG
+   * (and neither is F64) or when integer `x ⋆ y` has a large non-negative exp. */
+  bool both_int = (x->elem == APL_BOOL || x->elem == APL_I64 || x->elem == APL_BIG) &&
+                  (y->elem == APL_BOOL || y->elem == APL_I64 || y->elem == APL_BIG);
+  if (both_int && (x->elem == APL_BIG || y->elem == APL_BIG) &&
+      (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
+       prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD ||
+       prim == APL_P_POW)) {
+    bool ok_pow = true;
+    if (prim == APL_P_POW) {
+      DO(out->count ? out->count : 1, {
+        if (i >= (ys ? 1 : y->count)) break;
+        AplBig *by = apl_read_big_at(y, ys ? y->origin : APL_OFF(y, i));
+        if (by->neg) ok_pow = false;
+        apl_big_release(by);
+        if (!ok_pow) break;
+      });
+    }
+    if (ok_pow) return eval_big_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
+  }
+
+  /* Integer power `I64 ⋆ non-negative I64` promotes to exact APL_BIG on overflow! */
+  if (ctx->auto_bignum && prim == APL_P_POW &&
+      (x->elem == APL_BOOL || x->elem == APL_I64) &&
+      (y->elem == APL_BOOL || y->elem == APL_I64)) {
+    bool all_nonneg_int = true, needs_big = false;
+    uint64_t total = 1;
+    DO(rank, total *= ext[i]);
+    DO(total, {
+      int64_t vx = apl_read_i64_at(x, xs ? x->origin : APL_OFF(x, i));
+      int64_t vy = apl_read_i64_at(y, ys ? y->origin : APL_OFF(y, i));
+      if (vy < 0) { all_nonneg_int = false; break; }
+      if (vy > 62 && vx != 0 && vx != 1 && vx != -1) needs_big = true;
+      else if (vy >= 2 && vx != 0 && vx != 1 && vx != -1) {
+        double est = (double)vy * log2(fabs((double)vx));
+        if (est >= 62.0) needs_big = true;
+      }
+    });
+    if (all_nonneg_int && needs_big)
+      return eval_big_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
+  }
+
+  bool try_i64 = (x->elem == APL_BOOL || x->elem == APL_I64) &&
+                 (y->elem == APL_BOOL || y->elem == APL_I64) &&
                  (prim == APL_P_ADD || prim == APL_P_SUB || prim == APL_P_MUL ||
                   prim == APL_P_MIN || prim == APL_P_MAX || prim == APL_P_MOD);
   if (try_i64) {
-    st = apl_alloc(ctx, APL_I64, rank, ext, out);
-    if (st != APL_OK) return st;
+    TRY(apl_alloc(ctx, APL_I64, rank, ext, out));
     bool overflowed = false;
     int64_t *dst = out->owner ? (int64_t *)out->owner->data : NULL;
-    for (uint64_t i = 0; i < out->count; ++i) {
-      int64_t ox = xs ? x->origin : (int64_t)apl_linear_to_offset(x, i);
-      int64_t oy = ys ? y->origin : (int64_t)apl_linear_to_offset(y, i);
-      int64_t vx = apl_read_i64_at(x, ox), vy = apl_read_i64_at(y, oy);
+    DO(out->count, {
+      int64_t vx = apl_read_i64_at(x, xs ? x->origin : APL_OFF(x, i));
+      int64_t vy = apl_read_i64_at(y, ys ? y->origin : APL_OFF(y, i));
       if (!checked_i64_dyad(prim, vx, vy, &dst[i])) {
         overflowed = true;
         break;
       }
-    }
+    });
     if (!overflowed) {
       apl_update_i64_range(out);
       return APL_OK;
     }
     apl_release(out);
-    if (!ctx->dyalog_promote)
-      return apl_set_err(ctx, APL_ERR_OVERFLOW, "DOMAIN ERROR: integer overflow");
+    if (ctx->auto_bignum)
+      return eval_big_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
+    CHECK(ctx->dyalog_promote, APL_ERR_OVERFLOW, "DOMAIN ERROR: integer overflow");
   }
 
-  st = apl_alloc(ctx, APL_F64, rank, ext, out);
-  if (st != APL_OK) return st;
-  double *dst = out->owner ? (double *)out->owner->data : NULL;
-  for (uint64_t i = 0; i < out->count; ++i) {
-    int64_t ox = xs ? x->origin : (int64_t)apl_linear_to_offset(x, i);
-    int64_t oy = ys ? y->origin : (int64_t)apl_linear_to_offset(y, i);
-    st = scalar_dyad_f64(ctx, prim, apl_read_f64_at(x, ox), apl_read_f64_at(y, oy), &dst[i]);
-    if (st != APL_OK) { apl_release(out); return st; }
+  /* Dyalog: `negative ⋆ non-integer` (e.g. `¯1 ⋆ 0.5`) promotes to complex C128! */
+  if (prim == APL_P_POW) {
+    bool needs_c128 = false;
+    uint64_t total = 1;
+    DO(rank, total *= ext[i]);
+    DO(total, {
+      double vx = apl_read_f64_at(x, xs ? x->origin : APL_OFF(x, i));
+      double vy = apl_read_f64_at(y, ys ? y->origin : APL_OFF(y, i));
+      if (vx < 0.0 && floor(vy) != vy) { needs_c128 = true; break; }
+    });
+    if (needs_c128) return eval_c128_dyad(ctx, prim, rank, ext, x, xs, y, ys, out);
   }
+
+  TRY(apl_alloc(ctx, APL_F64, rank, ext, out));
+  double *dst = out->owner ? (double *)out->owner->data : NULL;
+  DO(out->count, {
+    double vx = apl_read_f64_at(x, xs ? x->origin : APL_OFF(x, i));
+    double vy = apl_read_f64_at(y, ys ? y->origin : APL_OFF(y, i));
+    AplStatus st = scalar_dyad_f64(ctx, prim, vx, vy, &dst[i]);
+    if (st != APL_OK) { apl_release(out); return st; }
+  });
   return APL_OK;
 }
 
@@ -339,9 +640,129 @@ static AplStatus reduce_identity(AplCtx *ctx, uint8_t prim, uint8_t elem,
 
 static AplStatus read_scalar_elem(AplCtx *ctx, const AplArray *a, int64_t off,
                                   AplArray *out) {
+  if (a->elem == APL_BOX) {
+    const AplArray *inner = (const AplArray *)(a->owner->data + off);
+    *out = *inner;
+    apl_retain(out);
+    return APL_OK;
+  }
+  if (a->elem == APL_CHAR) {
+    uint32_t cp = 0; memcpy(&cp, a->owner->data + off, 4);
+    return apl_scalar_char(ctx, cp, out);
+  }
+  if (a->elem == APL_C128) return apl_scalar_c128(ctx, apl_read_c128_at(a, off), out);
+  if (a->elem == APL_BIG) {
+    AplBig *b = apl_read_big_at(a, off);
+    AplStatus st = apl_scalar_big(ctx, b, out);
+    apl_big_release(b);
+    return st;
+  }
   if (a->elem == APL_F64) return apl_scalar_f64(ctx, apl_read_f64_at(a, off), out);
   if (a->elem == APL_BOOL) return apl_scalar_bool(ctx, (uint8_t)apl_read_i64_at(a, off), out);
   return apl_scalar_i64(ctx, apl_read_i64_at(a, off), out);
+}
+
+/* Pack `count` evaluated element arrays into a flat dense array when every item
+ * is a compatible simple scalar, or into a nested APL_BOX array when items are
+ * arrays/ragged/mixed char+num — matching Dyalog's strand, ¨, /, \, and ∘. rules. */
+static AplStatus pack_elements_to_array(AplCtx *ctx, uint8_t rank,
+                                        const uint64_t *ext,
+                                        const AplArray *items, uint64_t count,
+                                        AplArray *out) {
+  if (count == 0) return apl_alloc(ctx, APL_I64, rank, ext, out);
+  bool all_simple_scalar = true, any_char = false, any_num = false;
+  bool any_c128 = false, any_f64 = false, any_big = false, any_i64 = false;
+  DO(count, {
+    const AplArray *it = &items[i];
+    if (it->rank != 0 || it->elem == APL_BOX) { all_simple_scalar = false; break; }
+    if (it->elem == APL_CHAR) any_char = true;
+    else {
+      any_num = true;
+      if (it->elem == APL_C128) any_c128 = true;
+      else if (it->elem == APL_F64) any_f64 = true;
+      else if (it->elem == APL_BIG) any_big = true;
+      else if (it->elem == APL_I64) any_i64 = true;
+    }
+  });
+  if (all_simple_scalar && !(any_char && any_num)) {
+    uint8_t elem = any_char ? APL_CHAR
+                 : any_c128 ? APL_C128
+                 : any_f64  ? APL_F64
+                 : any_big  ? APL_BIG
+                 : any_i64  ? APL_I64 : APL_BOOL;
+    TRY(apl_alloc(ctx, elem, rank, ext, out));
+    DO(count, {
+      const AplArray *it = &items[i];
+      if (elem == APL_CHAR) {
+        uint32_t cp = 0; memcpy(&cp, it->owner->data + it->origin, 4);
+        ((uint32_t *)out->owner->data)[i] = cp;
+      } else if (elem == APL_C128) {
+        ((AplC128 *)out->owner->data)[i] = apl_read_c128_at(it, it->origin);
+      } else if (elem == APL_F64) {
+        ((double *)out->owner->data)[i] = apl_read_f64_at(it, it->origin);
+      } else if (elem == APL_BIG) {
+        ((AplBig **)out->owner->data)[i] = apl_read_big_at(it, it->origin);
+      } else if (elem == APL_I64) {
+        ((int64_t *)out->owner->data)[i] = apl_read_i64_at(it, it->origin);
+      } else {
+        out->owner->data[i] = (uint8_t)apl_read_i64_at(it, it->origin);
+      }
+    });
+    apl_update_i64_range(out);
+    return APL_OK;
+  }
+  TRY(apl_alloc(ctx, APL_BOX, rank, ext, out));
+  AplArray *dst = (AplArray *)out->owner->data;
+  DO(count, {
+    dst[i] = items[i];
+    apl_retain(&dst[i]);
+  });
+  return APL_OK;
+}
+
+/* General Dyalog `f¨` (each): supports simple and nested/ragged arrays. */
+static AplStatus eval_each_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
+                                 const AplArray *y, AplArray *out) {
+  if (y->count == 0) return apl_alloc(ctx, y->elem, y->rank, y->extent, out);
+  AplArray *items = (AplArray *)calloc((size_t)y->count, sizeof(AplArray));
+  CHECK(items != NULL, APL_ERR_OOM, "WS FULL");
+  DO(y->count, {
+    AplArray elem_y;
+    AplStatus st = read_scalar_elem(ctx, y, APL_OFF(y, i), &elem_y);
+    if (st == APL_OK) st = apply_monad(ctx, ast, fn_id, &elem_y, &items[i]);
+    apl_release(&elem_y);
+    if (st != APL_OK) { DOK(k, i, apl_release(&items[k])); free(items); return st; }
+  });
+  AplStatus st = pack_elements_to_array(ctx, y->rank, y->extent, items, y->count, out);
+  DO(y->count, apl_release(&items[i]));
+  free(items);
+  return st;
+}
+
+static AplStatus eval_each_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
+                                const AplArray *x, const AplArray *y,
+                                AplArray *out) {
+  uint8_t rank = 0;
+  uint64_t ext[APL_MAX_RANK];
+  bool xs = false, ys = false;
+  TRY(check_scalar_conform(ctx, x, y, &rank, ext, &xs, &ys));
+  uint64_t count = 1;
+  DO(rank, count *= ext[i]);
+  if (count == 0) return apl_alloc(ctx, APL_I64, rank, ext, out);
+  AplArray *items = (AplArray *)calloc((size_t)count, sizeof(AplArray));
+  CHECK(items != NULL, APL_ERR_OOM, "WS FULL");
+  DO(count, {
+    AplArray ex, ey;
+    AplStatus st = read_scalar_elem(ctx, x, xs ? x->origin : APL_OFF(x, i), &ex);
+    if (st == APL_OK) st = read_scalar_elem(ctx, y, ys ? y->origin : APL_OFF(y, i), &ey);
+    if (st == APL_OK) st = apply_dyad(ctx, ast, fn_id, &ex, &ey, &items[i]);
+    apl_release(&ex); apl_release(&ey);
+    if (st != APL_OK) { DOK(k, i, apl_release(&items[k])); free(items); return st; }
+  });
+  AplStatus st = pack_elements_to_array(ctx, rank, ext, items, count, out);
+  DO(count, apl_release(&items[i]));
+  free(items);
+  return st;
 }
 
 static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
@@ -393,7 +814,6 @@ static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
   /* General exact right-fold over each cell slice along `ax`. */
   AplArray *cell_res = (AplArray *)calloc((size_t)ncells, sizeof(AplArray));
   if (!cell_res) return apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
-  uint8_t out_elem = APL_BOOL;
   for (uint64_t o = 0; o < outer; ++o) {
     for (uint64_t j = 0; j < inner; ++j) {
       uint64_t ci = o * inner + j;
@@ -419,23 +839,15 @@ static AplStatus eval_reduce(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
         }
         acc = next;
       }
-      if (acc.elem > out_elem) out_elem = acc.elem;
       cell_res[ci] = acc;
     }
   }
-  AplStatus st = apl_alloc(ctx, out_elem, orank, oext, out);
-  if (st == APL_OK) {
-    for (uint64_t ci = 0; ci < ncells; ++ci) {
-      if (out_elem == APL_F64)
-        ((double *)out->owner->data)[ci] = apl_read_f64_at(&cell_res[ci], cell_res[ci].origin);
-      else if (out_elem == APL_I64)
-        ((int64_t *)out->owner->data)[ci] = apl_read_i64_at(&cell_res[ci], cell_res[ci].origin);
-      else
-        out->owner->data[ci] = (uint8_t)apl_read_i64_at(&cell_res[ci], cell_res[ci].origin);
-    }
-    apl_update_i64_range(out);
-  }
-  for (uint64_t ci = 0; ci < ncells; ++ci) apl_release(&cell_res[ci]);
+  /* If reducing a 1D nested array down to rank-0, Dyalog `f/` unboxes a single
+   * scalar result (e.g. `,/ (1 2) (3 4)` -> `1 2 3 4` boxed as rank-0, wait:
+   * in Dyalog `,/ (1 2) (3 4)` returns `⊂ 1 2 3 4`, while `⊃,/ (1 2) (3 4)` is `1 2 3 4`!
+   * `pack_elements_to_array` handles BOTH simple scalars and rank-0 boxes cleanly). */
+  AplStatus st = pack_elements_to_array(ctx, orank, oext, cell_res, ncells, out);
+  DO(ncells, apl_release(&cell_res[i]));
   free(cell_res);
   return st;
 }
@@ -454,7 +866,6 @@ static AplStatus eval_scan(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
 
   AplArray *vals = (AplArray *)calloc((size_t)y->count, sizeof(AplArray));
   if (!vals) return apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
-  uint8_t out_elem = APL_BOOL;
   for (uint64_t o = 0; o < outer; ++o) {
     for (uint64_t j = 0; j < inner; ++j) {
       if (assoc) {
@@ -464,7 +875,6 @@ static AplStatus eval_scan(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
         AplStatus st = read_scalar_elem(ctx, y, (int64_t)apl_linear_to_offset(y, lin0), &acc);
         if (st != APL_OK) goto fail_scan;
         vals[lin0] = acc;
-        if (acc.elem > out_elem) out_elem = acc.elem;
         for (uint64_t r = 1; r < rlen; ++r) {
           uint64_t lin = (o * rlen + r) * inner + j;
           AplArray rhs, next;
@@ -473,7 +883,6 @@ static AplStatus eval_scan(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
           apl_release(&rhs);
           if (st != APL_OK) goto fail_scan;
           vals[lin] = next;
-          if (next.elem > out_elem) out_elem = next.elem;
         }
       } else {
         /* Exact Dyalog right-fold over each prefix [0..r] for non-associative ops (-, ÷). */
@@ -493,25 +902,13 @@ static AplStatus eval_scan(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
             acc = next;
           }
           vals[lin_r] = acc;
-          if (acc.elem > out_elem) out_elem = acc.elem;
         }
       }
     }
   }
   {
-    AplStatus st = apl_alloc(ctx, out_elem, y->rank, y->extent, out);
-    if (st == APL_OK) {
-      for (uint64_t i = 0; i < y->count; ++i) {
-        if (out_elem == APL_F64)
-          ((double *)out->owner->data)[i] = apl_read_f64_at(&vals[i], vals[i].origin);
-        else if (out_elem == APL_I64)
-          ((int64_t *)out->owner->data)[i] = apl_read_i64_at(&vals[i], vals[i].origin);
-        else
-          out->owner->data[i] = (uint8_t)apl_read_i64_at(&vals[i], vals[i].origin);
-      }
-      apl_update_i64_range(out);
-    }
-    for (uint64_t i = 0; i < y->count; ++i) apl_release(&vals[i]);
+    AplStatus st = pack_elements_to_array(ctx, y->rank, y->extent, vals, y->count, out);
+    DO(y->count, apl_release(&vals[i]));
     free(vals);
     return st;
   }
@@ -535,7 +932,6 @@ static AplStatus eval_outer(AplCtx *ctx, const AplAst *ast, AplExprId g_id,
   if (total == 0) return apl_alloc(ctx, x->elem > y->elem ? x->elem : y->elem, orank, oext, out);
   AplArray *vals = (AplArray *)calloc((size_t)total, sizeof(AplArray));
   if (!vals) return apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
-  uint8_t out_elem = APL_BOOL;
   for (uint64_t i = 0; i < x->count; ++i) {
     AplArray lx;
     AplStatus st = read_scalar_elem(ctx, x, (int64_t)apl_linear_to_offset(x, i), &lx);
@@ -551,24 +947,12 @@ static AplStatus eval_outer(AplCtx *ctx, const AplAst *ast, AplExprId g_id,
         free(vals);
         return st;
       }
-      if (res.elem > out_elem) out_elem = res.elem;
       vals[i * y->count + j] = res;
     }
     apl_release(&lx);
   }
-  AplStatus st = apl_alloc(ctx, out_elem, orank, oext, out);
-  if (st == APL_OK) {
-    for (uint64_t i = 0; i < total; ++i) {
-      if (out_elem == APL_F64)
-        ((double *)out->owner->data)[i] = apl_read_f64_at(&vals[i], vals[i].origin);
-      else if (out_elem == APL_I64)
-        ((int64_t *)out->owner->data)[i] = apl_read_i64_at(&vals[i], vals[i].origin);
-      else
-        out->owner->data[i] = (uint8_t)apl_read_i64_at(&vals[i], vals[i].origin);
-    }
-    apl_update_i64_range(out);
-  }
-  for (uint64_t i = 0; i < total; ++i) apl_release(&vals[i]);
+  AplStatus st = pack_elements_to_array(ctx, orank, oext, vals, total, out);
+  DO(total, apl_release(&vals[i]));
   free(vals);
   return st;
 }
@@ -611,7 +995,6 @@ static AplStatus eval_inner(AplCtx *ctx, const AplAst *ast, AplExprId f_id,
   if (total == 0) return apl_alloc(ctx, x->elem > y->elem ? x->elem : y->elem, orank, oext, out);
   AplArray *vals = (AplArray *)calloc((size_t)total, sizeof(AplArray));
   if (!vals) return apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
-  uint8_t out_elem = APL_BOOL;
   for (uint64_t i = 0; i < nx; ++i) {
     for (uint64_t j = 0; j < ny; ++j) {
       AplArray acc;
@@ -646,23 +1029,11 @@ static AplStatus eval_inner(AplCtx *ctx, const AplAst *ast, AplExprId f_id,
           acc = next;
         }
       }
-      if (acc.elem > out_elem) out_elem = acc.elem;
       vals[i * ny + j] = acc;
     }
   }
-  AplStatus st = apl_alloc(ctx, out_elem, orank, oext, out);
-  if (st == APL_OK) {
-    for (uint64_t i = 0; i < total; ++i) {
-      if (out_elem == APL_F64)
-        ((double *)out->owner->data)[i] = apl_read_f64_at(&vals[i], vals[i].origin);
-      else if (out_elem == APL_I64)
-        ((int64_t *)out->owner->data)[i] = apl_read_i64_at(&vals[i], vals[i].origin);
-      else
-        out->owner->data[i] = (uint8_t)apl_read_i64_at(&vals[i], vals[i].origin);
-    }
-    apl_update_i64_range(out);
-  }
-  for (uint64_t i = 0; i < total; ++i) apl_release(&vals[i]);
+  AplStatus st = pack_elements_to_array(ctx, orank, oext, vals, total, out);
+  DO(total, apl_release(&vals[i]));
   free(vals);
   return st;
 }
@@ -908,6 +1279,8 @@ static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     case APL_P_TALLY:     return apl_op_tally(ctx, y, out);
     case APL_P_FIRST:
     case APL_P_TAKE:       return apl_op_first(ctx, y, out);
+    case APL_P_ENCLOSE:    return apl_op_enclose(ctx, y, out);
+    case APL_P_MATCH:      return apl_scalar_i64(ctx, apl_array_depth(y), out);
     case APL_P_GRADE_UP:   return apl_op_grade(ctx, y, false, out);
     case APL_P_GRADE_DOWN: return apl_op_grade(ctx, y, true, out);
     case APL_P_RIGHT:
@@ -923,7 +1296,7 @@ static AplStatus apply_monad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     case APL_OP_SCAN:    return eval_scan(ctx, ast, fn->a, y, -1, out);
     case APL_OP_SCAN1:   return eval_scan(ctx, ast, fn->a, y, 0, out);
     case APL_OP_COMMUTE: return apply_dyad(ctx, ast, fn->a, y, y, out); /* f⍨ y <=> y f y */
-    case APL_OP_EACH:    return apply_monad(ctx, ast, fn->a, y, out);
+    case APL_OP_EACH:    return eval_each_monad(ctx, ast, fn->a, y, out);
     default: return apl_set_err(ctx, APL_ERR_UNSUPPORTED, "unsupported monadic operator");
     }
   }
@@ -1010,6 +1383,7 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     case APL_P_REVERSE1:  return apl_op_rotate(ctx, x, y, 0, out);
     case APL_P_TAKE:      return apl_op_take(ctx, x, y, out);
     case APL_P_DROP:      return apl_op_drop(ctx, x, y, out);
+    case APL_P_MATCH:     return apl_scalar_bool(ctx, apl_arrays_match(x, y, ctx->ct) ? 1u : 0u, out);
     case APL_P_RIGHT:     *out = *y; apl_retain(out); return APL_OK;
     case APL_P_LEFT:      *out = *x; apl_retain(out); return APL_OK;
     case APL_P_COMPRESS:  return apl_op_compress(ctx, x, y, -1, out);
@@ -1022,7 +1396,7 @@ static AplStatus apply_dyad(AplCtx *ctx, const AplAst *ast, AplExprId fn_id,
     if (fn->mod == APL_OP_COMMUTE)
       return apply_dyad(ctx, ast, fn->a, y, x, out); /* x f⍨ y <=> y f x */
     if (fn->mod == APL_OP_EACH)
-      return apply_dyad(ctx, ast, fn->a, x, y, out);
+      return eval_each_dyad(ctx, ast, fn->a, x, y, out);
     return apl_set_err(ctx, APL_ERR_UNSUPPORTED, "unsupported dyadic use of monadic operator");
   }
   if (fn->kind == APL_N_DERIVED2) {
@@ -1232,6 +1606,30 @@ AplStatus apl_eval_ref(AplCtx *ctx, const AplAst *ast, AplExprId id,
     apl_release(&idx);
     return st;
   }
+  case APL_N_STRAND: {
+    /* Flatten right-nested APL_N_STRAND chain into a contiguous strand array. */
+    uint64_t cnt = 0;
+    for (AplExprId cur = id; cur && ast->nodes[cur].kind == APL_N_STRAND; cur = ast->nodes[cur].b)
+      cnt++;
+    cnt++; /* final tail element */
+    AplArray *items = (AplArray *)calloc((size_t)cnt, sizeof(AplArray));
+    CHECK(items != NULL, APL_ERR_OOM, "WS FULL");
+    uint64_t idx = 0;
+    AplExprId cur = id;
+    while (cur && ast->nodes[cur].kind == APL_N_STRAND) {
+      AplStatus st = apl_eval_ref(ctx, ast, ast->nodes[cur].a, &items[idx]);
+      if (st != APL_OK) { DOK(k, idx, apl_release(&items[k])); free(items); return st; }
+      idx++;
+      cur = ast->nodes[cur].b;
+    }
+    AplStatus st = apl_eval_ref(ctx, ast, cur, &items[idx]);
+    if (st != APL_OK) { DOK(k, idx, apl_release(&items[k])); free(items); return st; }
+    uint64_t ext[1] = {cnt};
+    st = pack_elements_to_array(ctx, 1, ext, items, cnt, out);
+    DO(cnt, apl_release(&items[i]));
+    free(items);
+    return st;
+  }
   default:
     return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: cannot evaluate bare function");
   }
@@ -1323,8 +1721,16 @@ AplStatus apl_eval_line(AplCtx *ctx, const char *src, AplArray *out,
   bool last_has = false;
   const char *p = src, *seg = src;
   int depth = 0;
+  bool in_str = false;
   for (;;) {
     bool is_end = (*p == 0);
+    if (!is_end && *p == '\'') {
+      if (in_str && p[1] == '\'') { p += 2; continue; }
+      in_str = !in_str;
+      ++p;
+      continue;
+    }
+    if (in_str && !is_end) { ++p; continue; }
     bool is_comment = (!is_end && ((p[0] == '/' && p[1] == '/') ||
                        ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x8D &&
                         (unsigned char)p[2] == 0x9D))); /* ⍝ */

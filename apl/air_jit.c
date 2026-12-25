@@ -76,6 +76,7 @@ typedef struct {
   uint8_t rank;
   uint64_t extent[APL_MAX_RANK];
   uint64_t count;
+  double ct;          /* non-zero when any F64 comparison uses ⎕CT tolerance */
 } AplDag;
 
 static void dag_dispose(AplDag *d) {
@@ -222,6 +223,8 @@ static bool prim_jit_supported_dyad(uint8_t p) {
  * so expressions like `A + A × A` share a single base pointer & load! */
 static int dag_add_leaf(AplDag *d, const AplArray *a) {
   if (a->count == 0) return -1;
+  /* AIR JIT targets dense numeric BOOL/I64/F64; complex/char/big/box use eval.c. */
+  if (a->elem > APL_F64) return -1;
   bool is_scalar = (a->count == 1);
   if (!is_scalar) {
     /* Only 1D strided or contiguous ND arrays flatten cleanly into a single
@@ -372,6 +375,10 @@ static int dag_add_dyad(const AplCtx *ctx, AplDag *d, uint8_t prim, int a_id, in
 
   bool is_cmp = (prim >= APL_P_LT && prim <= APL_P_NE);
   bool is_log = (prim == APL_P_AND || prim == APL_P_OR);
+  /* Record ⎕CT on the DAG when an F64 comparison is present so ab_emit_dag
+   * emits Dyalog relative tolerance inline and the kernel cache key isolates it. */
+  if (is_cmp && ctx->ct > 0.0 && (ca->elem == APL_F64 || cb->elem == APL_F64))
+    d->ct = ctx->ct;
   uint8_t elem;
   if (is_cmp || is_log) elem = APL_BOOL;
   else if (prim == APL_P_DIV || ca->elem == APL_F64 || cb->elem == APL_F64) elem = APL_F64;
@@ -717,7 +724,32 @@ static unsigned ab_emit_dag(AirBuilder *ab, const AplDag *d, unsigned idx_val,
         if (ca->elem == APL_F64 || cb->elem == APL_F64) {
           unsigned fa = ab_to_f64(ab, va, ca->elem);
           unsigned fb = ab_to_f64(ab, vb, cb->elem);
-          node_vals[i] = ab_emit(ab, AIR_FCMP, AIR_I64, fa, fb, 0, cc, 0);
+          if (d->ct > 0.0) {
+            /* Inline Dyalog ⎕CT tolerance: |a - b| <= ct * max(|a|, |b|). */
+            unsigned sub = ab_emit(ab, AIR_FSUB, AIR_F64, fa, fb, 0, 0, 0);
+            unsigned diff = ab_emit(ab, AIR_FABS, AIR_F64, sub, 0, 0, 0, 0);
+            unsigned aa = ab_emit(ab, AIR_FABS, AIR_F64, fa, 0, 0, 0, 0);
+            unsigned bb = ab_emit(ab, AIR_FABS, AIR_F64, fb, 0, 0, 0, 0);
+            unsigned agb = ab_emit(ab, AIR_FCMP, AIR_I64, aa, bb, 0, AIR_CC_SGT, 0);
+            unsigned scale = ab_emit(ab, AIR_SELECT, AIR_F64, agb, aa, bb, 0, 0);
+            unsigned tol = ab_emit(ab, AIR_FMUL, AIR_F64, ab_imm_f64(ab, d->ct), scale, 0, 0, 0);
+            unsigned eq = ab_emit(ab, AIR_FCMP, AIR_I64, diff, tol, 0, AIR_CC_SLE, 0);
+            unsigned one = ab_imm_i64(ab, 1);
+            if (n->prim == APL_P_EQ) {
+              node_vals[i] = eq;
+            } else if (n->prim == APL_P_NE) {
+              node_vals[i] = ab_emit(ab, AIR_XOR, AIR_I64, eq, one, 0, 0, 0);
+            } else if (n->prim == APL_P_LT || n->prim == APL_P_GT) {
+              unsigned raw = ab_emit(ab, AIR_FCMP, AIR_I64, fa, fb, 0, cc, 0);
+              unsigned neq = ab_emit(ab, AIR_XOR, AIR_I64, eq, one, 0, 0, 0);
+              node_vals[i] = ab_emit(ab, AIR_AND, AIR_I64, raw, neq, 0, 0, 0);
+            } else {
+              unsigned raw = ab_emit(ab, AIR_FCMP, AIR_I64, fa, fb, 0, cc, 0);
+              node_vals[i] = ab_emit(ab, AIR_OR, AIR_I64, raw, eq, 0, 0, 0);
+            }
+          } else {
+            node_vals[i] = ab_emit(ab, AIR_FCMP, AIR_I64, fa, fb, 0, cc, 0);
+          }
         } else {
           node_vals[i] = ab_emit(ab, AIR_ICMP, AIR_I64, va, vb, 0, cc, 0);
         }
@@ -812,11 +844,15 @@ static uint32_t build_dag_key(uint8_t *buf, size_t cap, uint8_t kkind,
   buf[pos++] = kkind;
   buf[pos++] = extra_op;
   buf[pos++] = out_elem;
-  buf[pos++] = (uint8_t)(fast ? 1 : 0);
+  buf[pos++] = (uint8_t)((fast ? 1u : 0u) | (d->ct > 0.0 ? 2u : 0u));
   buf[pos++] = d->nnodes;
   buf[pos++] = d->nleaves;
   buf[pos++] = (uint8_t)(root_a >= 0 ? root_a : 255);
   buf[pos++] = (uint8_t)(root_b >= 0 ? root_b : 255);
+  if (d->ct > 0.0 && pos + 8 <= cap) {
+    memcpy(buf + pos, &d->ct, 8);
+    pos += 8;
+  }
   for (uint8_t l = 0; l < d->nleaves && pos + 2 < cap; ++l)
     buf[pos++] = (uint8_t)((d->leaves[l].elem & 7u) | (d->leaves[l].is_scalar << 3));
   for (uint8_t i = 0; i < d->nnodes && pos + 5 < cap; ++i) {
@@ -1542,7 +1578,7 @@ static AplStatus run_jit_compress(AplCtx *ctx, const AplDag *d, int mask_id,
 
 static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *b,
                                 AplArray *out, bool *handled) {
-  if (a->rank != 2 || b->rank != 2) return APL_OK;
+  if (a->rank != 2 || b->rank != 2 || a->elem > APL_F64 || b->elem > APL_F64) return APL_OK;
   uint64_t M = a->extent[0], K = a->extent[1], N = b->extent[1];
   if (b->extent[0] != K || M == 0 || N == 0 || K == 0) return APL_OK;
   if (!ctx->force_jit && M * N * K < ctx->jit_min_elems) return APL_OK;
@@ -1725,7 +1761,7 @@ static AplStatus run_jit_matmul(AplCtx *ctx, const AplArray *a, const AplArray *
 
 static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *m,
                                     AplArray *out, bool *handled) {
-  if (m->rank != 2 || m->extent[0] == 0 || m->extent[1] < 2) return APL_OK;
+  if (m->rank != 2 || m->elem > APL_F64 || m->extent[0] == 0 || m->extent[1] < 2) return APL_OK;
   uint64_t R = m->extent[0], C = m->extent[1];
   if (!ctx->force_jit && R * C < ctx->jit_min_elems) return APL_OK;
   if (rprim != APL_P_ADD && rprim != APL_P_SUB && rprim != APL_P_MUL &&
@@ -1945,7 +1981,7 @@ static AplStatus run_jit_rank_red2d(AplCtx *ctx, uint8_t rprim, const AplArray *
 static AplStatus run_jit_rank_map2d(AplCtx *ctx, uint8_t prim, const AplArray *vec,
                                     const AplArray *mat, bool vec_on_left,
                                     AplArray *out, bool *handled) {
-  if (vec->rank != 1 || mat->rank != 2) return APL_OK;
+  if (vec->rank != 1 || mat->rank != 2 || vec->elem > APL_F64 || mat->elem > APL_F64) return APL_OK;
   uint64_t R = mat->extent[0], C = mat->extent[1];
   if (vec->extent[0] != R || R == 0 || C == 0) return APL_OK;
   if (!ctx->force_jit && R * C < ctx->jit_min_elems) return APL_OK;

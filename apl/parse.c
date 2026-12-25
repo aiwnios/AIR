@@ -18,7 +18,9 @@
 
 typedef enum {
   TOK_EOF = 0,
-  TOK_NUM,      /* single number literal (int64 or double) */
+  TOK_NUM,      /* single number literal (int64, double, complex, or bignum) */
+  TOK_STR,      /* single-quoted Dyalog string literal `'hello'` */
+  TOK_ZILDE,    /* ⍬ empty numeric vector (0⍴0) */
   TOK_IDENT,    /* variable or bound function name */
   TOK_PRIM,     /* primitive verb */
   TOK_MOP,      /* monadic operator (/ ⌿ \ ⍀ ⍨ ¨) */
@@ -39,8 +41,12 @@ typedef struct {
   uint8_t kind;
   uint8_t sub;    /* AplPrim or AplMod */
   uint8_t is_f64; /* for TOK_NUM */
+  uint8_t is_c128;/* for TOK_NUM (3J4) */
+  uint8_t is_big; /* for TOK_NUM (decimal > INT64_MAX) */
+  uint8_t big_neg;
   int64_t i64;
   double f64;
+  double im;
   const char *start;
   size_t len;
 } AplTok;
@@ -141,6 +147,31 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     AplTok t;
     memset(&t, 0, sizeof t);
     t.start = p;
+
+    /* Dyalog single-quoted string literal `'hello'`, `'it''s'`. */
+    if (*p == '\'') {
+      const char *r = p + 1;
+      bool closed = false;
+      while (*r) {
+        if (*r == '\'') {
+          if (r[1] == '\'') { r += 2; continue; } /* doubled '' escapes ' */
+          closed = true;
+          break;
+        }
+        ++r;
+      }
+      if (!closed) {
+        free(ts);
+        return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: unterminated string literal");
+      }
+      t.kind = TOK_STR;
+      t.start = p + 1;
+      t.len = (size_t)(r - (p + 1));
+      ts[len++] = t;
+      p = r + 1;
+      continue;
+    }
+
     /* High-minus `¯` (U+00AF) starts a negative numeric literal. */
     bool high_minus = (cp == 0x00AF && (isdigit((unsigned char)*q) || *q == '.'));
     if (high_minus || isdigit((unsigned char)*p) ||
@@ -165,8 +196,76 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
         else if ((unsigned char)r[0] == 0xC2 && (unsigned char)r[1] == 0xAF) r += 2;
         while (isdigit((unsigned char)*r)) ++r;
       }
-      char tmp[128];
+      /* Check for Dyalog complex literal suffix `J<imag>` / `j<imag>` (e.g. 3J4, ¯1.5J¯2). */
+      const char *im_start = NULL;
+      bool im_neg = false;
+      if (*r == 'J' || *r == 'j') {
+        const char *ir = r + 1;
+        bool ihn = ((unsigned char)ir[0] == 0xC2 && (unsigned char)ir[1] == 0xAF);
+        if (ihn) { im_neg = true; ir += 2; }
+        if (isdigit((unsigned char)*ir) || (*ir == '.' && isdigit((unsigned char)ir[1]))) {
+          im_start = ir;
+          while (isdigit((unsigned char)*ir)) ++ir;
+          if (*ir == '.' && (isdigit((unsigned char)ir[1]) || ir > im_start)) {
+            ++ir;
+            while (isdigit((unsigned char)*ir)) ++ir;
+          }
+          if ((*ir == 'e' || *ir == 'E') &&
+              (isdigit((unsigned char)ir[1]) ||
+               ((ir[1] == '+' || ir[1] == '-') && isdigit((unsigned char)ir[2])) ||
+               ((unsigned char)ir[1] == 0xC2 && (unsigned char)ir[2] == 0xAF &&
+                isdigit((unsigned char)ir[3])))) {
+            ++ir;
+            if (*ir == '+' || *ir == '-') ++ir;
+            else if ((unsigned char)ir[0] == 0xC2 && (unsigned char)ir[1] == 0xAF) ir += 2;
+            while (isdigit((unsigned char)*ir)) ++ir;
+          }
+          char re_buf[128], im_buf[128];
+          size_t rlen = (size_t)(r - num_start), ilen2 = (size_t)(ir - im_start);
+          if (rlen >= sizeof re_buf - 2 || ilen2 >= sizeof im_buf - 2) {
+            free(ts);
+            return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: complex literal too long");
+          }
+          size_t w = 0;
+          if (high_minus) re_buf[w++] = '-';
+          for (size_t k = 0; k < rlen; ++k) {
+            if ((unsigned char)num_start[k] == 0xC2 && k + 1 < rlen &&
+                (unsigned char)num_start[k + 1] == 0xAF) { re_buf[w++] = '-'; ++k; }
+            else re_buf[w++] = num_start[k];
+          }
+          re_buf[w] = 0;
+          w = 0;
+          if (im_neg) im_buf[w++] = '-';
+          for (size_t k = 0; k < ilen2; ++k) {
+            if ((unsigned char)im_start[k] == 0xC2 && k + 1 < ilen2 &&
+                (unsigned char)im_start[k + 1] == 0xAF) { im_buf[w++] = '-'; ++k; }
+            else im_buf[w++] = im_start[k];
+          }
+          im_buf[w] = 0;
+          t.kind = TOK_NUM;
+          t.is_c128 = 1;
+          t.f64 = strtod(re_buf, NULL);
+          t.im = strtod(im_buf, NULL);
+          t.len = (size_t)(ir - p);
+          ts[len++] = t;
+          p = ir;
+          continue;
+        }
+      }
+
       size_t nlen = (size_t)(r - num_start);
+      if (!is_fp && nlen > 18) {
+        /* Large exact integer literal: parse as arbitrary-precision AplBig. */
+        t.kind = TOK_NUM;
+        t.is_big = 1;
+        t.big_neg = high_minus ? 1 : 0;
+        t.start = num_start;
+        t.len = nlen;
+        ts[len++] = t;
+        p = r;
+        continue;
+      }
+      char tmp[128];
       if (nlen >= sizeof tmp - 2) {
         free(ts);
         return apl_set_err(ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: numeric literal too long");
@@ -192,8 +291,10 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
         errno = 0;
         long long v = strtoll(tmp, NULL, 10);
         if (errno == ERANGE) {
-          t.is_f64 = 1;
-          t.f64 = strtod(tmp, NULL);
+          t.is_big = 1;
+          t.big_neg = high_minus ? 1 : 0;
+          t.start = num_start;
+          t.len = nlen;
         } else {
           t.i64 = (int64_t)v;
         }
@@ -223,6 +324,13 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
       else if (match_kw(p, ilen, "take"))   { t.kind = TOK_PRIM; t.sub = APL_P_TAKE; }
       else if (match_kw(p, ilen, "drop"))   { t.kind = TOK_PRIM; t.sub = APL_P_DROP; }
       else if (match_kw(p, ilen, "first"))  { t.kind = TOK_PRIM; t.sub = APL_P_FIRST; }
+      else if (match_kw(p, ilen, "box") || match_kw(p, ilen, "enclose")) {
+        t.kind = TOK_PRIM; t.sub = APL_P_ENCLOSE;
+      } else if (match_kw(p, ilen, "match") || match_kw(p, ilen, "depth")) {
+        t.kind = TOK_PRIM; t.sub = APL_P_MATCH;
+      } else if (match_kw(p, ilen, "zilde")) {
+        t.kind = TOK_ZILDE;
+      }
       else if (match_kw(p, ilen, "grade") || match_kw(p, ilen, "gradeup")) {
         t.kind = TOK_PRIM; t.sub = APL_P_GRADE_UP;
       } else if (match_kw(p, ilen, "gradedown")) {
@@ -308,6 +416,9 @@ static AplStatus lex_all(AplCtx *ctx, const char *src, AplTok **out_toks,
     case 0x22A2: t.kind = TOK_PRIM; t.sub = APL_P_RIGHT; break;         /* ⊢ */
     case 0x22A3: t.kind = TOK_PRIM; t.sub = APL_P_LEFT; break;          /* ⊣ */
     case 0x2283: t.kind = TOK_PRIM; t.sub = APL_P_FIRST; break;         /* ⊃ */
+    case 0x2282: t.kind = TOK_PRIM; t.sub = APL_P_ENCLOSE; break;       /* ⊂ */
+    case 0x2261: t.kind = TOK_PRIM; t.sub = APL_P_MATCH; break;         /* ≡ */
+    case 0x236C: t.kind = TOK_ZILDE; break;                             /* ⍬ */
     case 0x234B: t.kind = TOK_PRIM; t.sub = APL_P_GRADE_UP; break;      /* ⍋ */
     case 0x2352: t.kind = TOK_PRIM; t.sub = APL_P_GRADE_DOWN; break;    /* ⍒ */
     case '/': t.kind = TOK_MOP; t.sub = APL_OP_REDUCE; break;
@@ -352,34 +463,67 @@ static bool is_bound_func(const AplCtx *ctx, const char *name, uint32_t hash) {
   return b && b->is_func;
 }
 
-/* Collapse adjacent numeric literals `1 2 3` into one dense vector literal. */
+/* Collapse adjacent numeric literals `1 2 3`, `1J2 3J4`, or huge bignums
+ * into one dense homogeneous vector literal. */
 static AplStatus parse_num_strand(Parser *P, ParseItem *out) {
   size_t start = P->pos;
-  bool any_f64 = false;
-  bool all_bool = true;
+  bool any_c128 = false, any_f64 = false, any_big = false, all_bool = true;
   while (P->pos < P->len && P->toks[P->pos].kind == TOK_NUM) {
     const AplTok *tk = &P->toks[P->pos];
-    if (tk->is_f64) { any_f64 = true; all_bool = false; }
+    if (tk->is_c128)     { any_c128 = true; all_bool = false; }
+    else if (tk->is_f64) { any_f64 = true;  all_bool = false; }
+    else if (tk->is_big) { any_big = true;  all_bool = false; }
     else if (tk->i64 != 0 && tk->i64 != 1) all_bool = false;
     P->pos++;
   }
   size_t cnt = P->pos - start;
   AplArray arr;
-  AplStatus st;
+  AplStatus st = APL_OK;
   if (cnt == 1) {
     const AplTok *tk = &P->toks[start];
-    if (tk->is_f64) st = apl_scalar_f64(P->ctx, tk->f64, &arr);
-    else st = apl_scalar_i64(P->ctx, tk->i64, &arr);
+    if (tk->is_c128) st = apl_scalar_c128(P->ctx, c128_make(tk->f64, tk->im), &arr);
+    else if (tk->is_f64) st = apl_scalar_f64(P->ctx, tk->f64, &arr);
+    else if (tk->is_big) {
+      AplBig *b = apl_big_from_dec(tk->start, tk->len, tk->big_neg != 0);
+      if (!b) return apl_set_err(P->ctx, APL_ERR_OOM, "WS FULL");
+      int64_t sv = 0;
+      if (apl_big_to_i64(b, &sv)) st = apl_scalar_i64(P->ctx, sv, &arr);
+      else st = apl_scalar_big(P->ctx, b, &arr);
+      apl_big_release(b);
+    } else st = apl_scalar_i64(P->ctx, tk->i64, &arr);
   } else {
     uint64_t ext[1] = {cnt};
-    uint8_t elem = any_f64 ? APL_F64 : (all_bool ? APL_BOOL : APL_I64);
+    uint8_t elem = any_c128 ? APL_C128
+                 : any_f64  ? APL_F64
+                 : any_big  ? APL_BIG
+                 : all_bool ? APL_BOOL : APL_I64;
     st = apl_alloc(P->ctx, elem, 1, ext, &arr);
     if (st == APL_OK) {
       int64_t lo = INT64_MAX, hi = INT64_MIN;
       for (size_t i = 0; i < cnt; ++i) {
         const AplTok *tk = &P->toks[start + i];
-        if (elem == APL_F64) {
-          ((double *)arr.owner->data)[i] = tk->is_f64 ? tk->f64 : (double)tk->i64;
+        if (elem == APL_C128) {
+          double re = tk->is_c128 || tk->is_f64 ? tk->f64 : (double)tk->i64;
+          double im = tk->is_c128 ? tk->im : 0.0;
+          if (tk->is_big) {
+            AplBig *b = apl_big_from_dec(tk->start, tk->len, tk->big_neg != 0);
+            re = b ? apl_big_to_f64(b) : 0.0;
+            apl_big_release(b);
+          }
+          ((AplC128 *)arr.owner->data)[i] = c128_make(re, im);
+        } else if (elem == APL_F64) {
+          double v = tk->is_f64 ? tk->f64 : (double)tk->i64;
+          if (tk->is_big) {
+            AplBig *b = apl_big_from_dec(tk->start, tk->len, tk->big_neg != 0);
+            v = b ? apl_big_to_f64(b) : 0.0;
+            apl_big_release(b);
+          }
+          ((double *)arr.owner->data)[i] = v;
+        } else if (elem == APL_BIG) {
+          AplBig *b = tk->is_big ? apl_big_from_dec(tk->start, tk->len, tk->big_neg != 0)
+                                 : apl_big_from_i64(tk->i64);
+          if (!b) { apl_release(&arr); return apl_set_err(P->ctx, APL_ERR_OOM, "WS FULL"); }
+          ((AplBig **)arr.owner->data)[i] = b;
         } else if (elem == APL_BOOL) {
           arr.owner->data[i] = (uint8_t)tk->i64;
           if (tk->i64 < lo) lo = tk->i64;
@@ -390,10 +534,43 @@ static AplStatus parse_num_strand(Parser *P, ParseItem *out) {
           if (tk->i64 > hi) hi = tk->i64;
         }
       }
-      if (elem != APL_F64 && arr.owner) {
+      if ((elem == APL_BOOL || elem == APL_I64) && arr.owner) {
         arr.owner->range_known = 1;
         arr.owner->lo = lo;
         arr.owner->hi = hi;
+      }
+    }
+  }
+  if (st != APL_OK) return st;
+  AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_LITERAL, .lit = arr});
+  if (!id) { apl_release(&arr); return apl_set_err(P->ctx, APL_ERR_OOM, "WS FULL"); }
+  *out = (ParseItem){ITEM_VAL, id};
+  return APL_OK;
+}
+
+static AplStatus parse_str_lit(Parser *P, const AplTok *tk, ParseItem *out) {
+  /* Count UTF-8 codepoints while unescaping doubled `''` -> `'`. */
+  const char *p = tk->start, *end = tk->start + tk->len;
+  uint64_t ncp = 0;
+  for (const char *s = p; s < end;) {
+    if (*s == '\'' && s + 1 < end && s[1] == '\'') { s += 2; ncp++; }
+    else { (void)utf8_next(&s); ncp++; }
+  }
+  AplArray arr;
+  AplStatus st;
+  if (ncp == 1) {
+    const char *s = p;
+    uint32_t cp = (*s == '\'' && s + 1 < end && s[1] == '\'') ? '\'' : utf8_next(&s);
+    st = apl_scalar_char(P->ctx, cp, &arr);
+  } else {
+    uint64_t ext[1] = {ncp};
+    st = apl_alloc(P->ctx, APL_CHAR, 1, ext, &arr);
+    if (st == APL_OK && ncp > 0) {
+      uint32_t *dst = (uint32_t *)arr.owner->data;
+      uint64_t w = 0;
+      for (const char *s = p; s < end;) {
+        if (*s == '\'' && s + 1 < end && s[1] == '\'') { dst[w++] = '\''; s += 2; }
+        else dst[w++] = utf8_next(&s);
       }
     }
   }
@@ -413,6 +590,18 @@ static AplStatus parse_atom(Parser *P, ParseItem *out) {
   if (tk->kind == TOK_NUM) {
     AplStatus st = parse_num_strand(P, out);
     if (st != APL_OK) return st;
+  } else if (tk->kind == TOK_STR) {
+    P->pos++;
+    AplStatus st = parse_str_lit(P, tk, out);
+    if (st != APL_OK) return st;
+  } else if (tk->kind == TOK_ZILDE) {
+    P->pos++;
+    uint64_t z[1] = {0};
+    AplArray arr;
+    AplStatus st = apl_alloc(P->ctx, APL_I64, 1, z, &arr);
+    if (st != APL_OK) return st;
+    AplExprId id = ast_add(P->ast, (AplNode){.kind = APL_N_LITERAL, .lit = arr});
+    *out = (ParseItem){ITEM_VAL, id};
   } else if (tk->kind == TOK_DFN_ARG) {
     if (P->dfn_depth <= 0)
       return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: dfn argument outside '{...}'");
@@ -617,6 +806,29 @@ static AplStatus parse_segment(Parser *P, TokKind stop_tok, ParseItem *out) {
 
   if (nitems == 0)
     return apl_set_err(P->ctx, APL_ERR_SYNTAX, "SYNTAX ERROR: empty expression");
+
+  /* Dyalog general stranding: collapse runs of 2+ adjacent value atoms
+   * (e.g. `(1 2) (3 4 5)`, `'cat' 'dog'`, `x y`) into an APL_N_STRAND chain. */
+  {
+    size_t w = 0, i = 0;
+    while (i < nitems) {
+      if (items[i].cls == ITEM_VAL && i + 1 < nitems && items[i + 1].cls == ITEM_VAL) {
+        size_t j = i + 1;
+        while (j < nitems && items[j].cls == ITEM_VAL) ++j;
+        AplExprId strand = items[j - 1].id;
+        for (size_t k = j - 1; k-- > i;) {
+          strand = ast_add(P->ast, (AplNode){
+              .kind = APL_N_STRAND, .a = items[k].id, .b = strand});
+        }
+        items[w++] = (ParseItem){ITEM_VAL, strand};
+        i = j;
+      } else {
+        items[w++] = items[i++];
+      }
+    }
+    nitems = w;
+  }
+
   if (nitems == 1) {
     *out = items[0];
     return APL_OK;

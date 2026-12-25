@@ -72,17 +72,22 @@ static bool apl_ast_is_scalar_lit(const AplAst *ast, AplExprId id, double want) 
 
 #define APL_LT(a, b) ((a) < (b))
 #define APL_GT(a, b) ((a) > (b))
-AIR_DEFINE_SORT(apl_dir_sort_i64_asc,  int64_t, APL_LT)
-AIR_DEFINE_SORT(apl_dir_sort_i64_desc, int64_t, APL_GT)
-AIR_DEFINE_SORT(apl_dir_sort_f64_asc,  double,  APL_LT)
-AIR_DEFINE_SORT(apl_dir_sort_f64_desc, double,  APL_GT)
+AIR_DEFINE_SORT(apl_dir_sort_i64_asc,  int64_t,  APL_LT)
+AIR_DEFINE_SORT(apl_dir_sort_i64_desc, int64_t,  APL_GT)
+AIR_DEFINE_SORT(apl_dir_sort_f64_asc,  double,   APL_LT)
+AIR_DEFINE_SORT(apl_dir_sort_f64_desc, double,   APL_GT)
+AIR_DEFINE_SORT(apl_dir_sort_u32_asc,  uint32_t, APL_LT)
+AIR_DEFINE_SORT(apl_dir_sort_u32_desc, uint32_t, APL_GT)
 
 static AplStatus apl_idiom_sort(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
                                 bool desc, AplArray *out, bool *handled) {
   AplArray x;
   AplStatus st = apl_eval_ref(ctx, ast, x_id, &x);
   if (st != APL_OK) { *handled = true; return st; }
-  if (x.rank != 1) { apl_release(&x); return APL_OK; }
+  if (x.rank != 1 || (x.elem > APL_F64 && x.elem != APL_CHAR)) {
+    apl_release(&x);
+    return APL_OK;
+  }
 
   st = apl_clone_contiguous(ctx, &x, out);
   apl_release(&x);
@@ -98,6 +103,10 @@ static AplStatus apl_idiom_sort(AplCtx *ctx, const AplAst *ast, AplExprId x_id,
       int64_t *p = (int64_t *)out->owner->data;
       if (desc) apl_dir_sort_i64_desc(p, (size_t)n);
       else apl_dir_sort_i64_asc(p, (size_t)n);
+    } else if (out->elem == APL_CHAR) {
+      uint32_t *p = (uint32_t *)out->owner->data;
+      if (desc) apl_dir_sort_u32_desc(p, (size_t)n);
+      else apl_dir_sort_u32_asc(p, (size_t)n);
     } else {
       /* Canonical bool vector: O(n) counting sort! */
       uint8_t *p = out->owner->data;
@@ -125,13 +134,22 @@ static AplStatus apl_idiom_argext(AplCtx *ctx, const AplAst *ast, AplExprId x_id
   AplArray x;
   AplStatus st = apl_eval_ref(ctx, ast, x_id, &x);
   if (st != APL_OK) { *handled = true; return st; }
-  if (x.rank != 1 || x.count == 0) { apl_release(&x); return APL_OK; }
+  if (x.rank != 1 || x.count == 0 || (x.elem > APL_F64 && x.elem != APL_CHAR)) {
+    apl_release(&x);
+    return APL_OK;
+  }
 
   uint64_t best = 0;
   if (x.elem == APL_F64) {
     double bv = apl_read_f64_at(&x, x.origin);
     for (uint64_t i = 1; i < x.count; ++i) {
       double v = apl_read_f64_at(&x, (int64_t)apl_linear_to_offset(&x, i));
+      if (is_max ? (v > bv) : (v < bv)) { bv = v; best = i; }
+    }
+  } else if (x.elem == APL_CHAR) {
+    uint32_t bv = *(const uint32_t *)(x.owner->data + x.origin);
+    for (uint64_t i = 1; i < x.count; ++i) {
+      uint32_t v = *(const uint32_t *)(x.owner->data + apl_linear_to_offset(&x, i));
       if (is_max ? (v > bv) : (v < bv)) { bv = v; best = i; }
     }
   } else {
@@ -171,7 +189,10 @@ static AplStatus apl_idiom_unique(AplCtx *ctx, const AplAst *ast, AplExprId x_id
   AplArray x;
   AplStatus st = apl_eval_ref(ctx, ast, x_id, &x);
   if (st != APL_OK) { *handled = true; return st; }
-  if (x.rank != 1) { apl_release(&x); return APL_OK; }
+  if (x.rank != 1 || (x.elem > APL_F64 && x.elem != APL_CHAR)) {
+    apl_release(&x);
+    return APL_OK;
+  }
 
   uint64_t n = x.extent[0];
   if (n == 0) {
@@ -181,6 +202,32 @@ static AplStatus apl_idiom_unique(AplCtx *ctx, const AplAst *ast, AplExprId x_id
     ctx->stats.idiom_runs++;
     *handled = true;
     return st;
+  }
+
+  /* Tolerant ⎕CT F64 nub: direct single-buffer pass (no intermediate X⍳X). */
+  if (x.elem == APL_F64 && ctx->ct > 0.0) {
+    if (n > 512) { apl_release(&x); return APL_OK; }
+    uint64_t ext[1] = {n};
+    AplArray tmp;
+    st = apl_alloc(ctx, APL_F64, 1, ext, &tmp);
+    if (st != APL_OK) { apl_release(&x); *handled = true; return st; }
+    double *kept = (double *)tmp.owner->data;
+    uint64_t w = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+      double v = apl_read_f64_at(&x, (int64_t)apl_linear_to_offset(&x, i));
+      bool seen = false;
+      for (uint64_t k = 0; k < w; ++k) {
+        if (apl_ct_eq(v, kept[k], ctx->ct)) { seen = true; break; }
+      }
+      if (!seen) kept[w++] = v;
+    }
+    apl_release(&x);
+    tmp.extent[0] = w;
+    tmp.count = w;
+    *out = tmp;
+    ctx->stats.idiom_runs++;
+    *handled = true;
+    return APL_OK;
   }
 
   size_t cap = 16;
@@ -203,13 +250,15 @@ static AplStatus apl_idiom_unique(AplCtx *ctx, const AplAst *ast, AplExprId x_id
     return st != APL_OK ? st : apl_set_err(ctx, APL_ERR_OOM, "WS FULL");
   }
 
-  bool int_mode = (x.elem != APL_F64);
+  bool char_mode = (x.elem == APL_CHAR);
+  bool int_mode = (x.elem != APL_F64 && !char_mode);
   size_t esz = apl_elem_size(x.elem);
   uint64_t w = 0;
   for (uint64_t i = 0; i < n; ++i) {
     int64_t off = (int64_t)apl_linear_to_offset(&x, i);
-    uint64_t key = int_mode ? (uint64_t)apl_read_i64_at(&x, off)
-                            : idiom_canon_f64(apl_read_f64_at(&x, off));
+    uint64_t key = char_mode ? (uint64_t)*(const uint32_t *)(x.owner->data + off)
+                 : int_mode  ? (uint64_t)apl_read_i64_at(&x, off)
+                             : idiom_canon_f64(apl_read_f64_at(&x, off));
     uint64_t h = idiom_mix64(key);
     uint32_t bm = (1u << (h & 31u)) | (1u << ((h >> 5) & 31u));
     bool seen = false;
@@ -249,7 +298,13 @@ static AplStatus apl_idiom_member(AplCtx *ctx, const AplAst *ast, AplExprId x_id
   if (st != APL_OK) { *handled = true; return st; }
   st = apl_eval_ref(ctx, ast, x_id, &x);
   if (st != APL_OK) { apl_release(&y); *handled = true; return st; }
-  if (x.rank != 1) { apl_release(&x); apl_release(&y); return APL_OK; }
+  if (x.rank != 1 ||
+      (x.elem > APL_F64 && x.elem != APL_CHAR) ||
+      (y.elem > APL_F64 && y.elem != APL_CHAR) ||
+      ((x.elem == APL_CHAR) != (y.elem == APL_CHAR))) {
+    apl_release(&x); apl_release(&y);
+    return APL_OK;
+  }
 
   st = apl_alloc(ctx, APL_BOOL, y.rank, y.extent, out);
   if (st != APL_OK) { apl_release(&x); apl_release(&y); *handled = true; return st; }
@@ -270,7 +325,28 @@ static AplStatus apl_idiom_member(AplCtx *ctx, const AplAst *ast, AplExprId x_id
     return APL_OK;
   }
 
-  bool int_mode = (x.elem != APL_F64 && y.elem != APL_F64);
+  if ((x.elem == APL_F64 || y.elem == APL_F64) && ctx->ct > 0.0) {
+    if (nx > 512) { apl_release(out); apl_release(&x); apl_release(&y); return APL_OK; }
+    for (uint64_t i = 0; i < y.count; ++i) {
+      double vy = apl_read_f64_at(&y, (int64_t)apl_linear_to_offset(&y, i));
+      uint8_t found = 0;
+      for (uint64_t j = 0; j < nx; ++j) {
+        if (apl_ct_eq(vy, apl_read_f64_at(&x, (int64_t)apl_linear_to_offset(&x, j)), ctx->ct)) {
+          found = 1;
+          break;
+        }
+      }
+      out->owner->data[i] = found;
+    }
+    apl_release(&x); apl_release(&y);
+    apl_update_i64_range(out);
+    ctx->stats.idiom_runs++;
+    *handled = true;
+    return APL_OK;
+  }
+
+  bool char_mode = (x.elem == APL_CHAR);
+  bool int_mode = (!char_mode && x.elem != APL_F64 && y.elem != APL_F64);
   size_t cap = 16;
   while (cap < (size_t)nx * 2u) cap <<= 1;
   size_t mask = cap - 1;
@@ -288,8 +364,9 @@ static AplStatus apl_idiom_member(AplCtx *ctx, const AplAst *ast, AplExprId x_id
 
   for (uint64_t i = 0; i < nx; ++i) {
     int64_t off = (int64_t)apl_linear_to_offset(&x, i);
-    uint64_t key = int_mode ? (uint64_t)apl_read_i64_at(&x, off)
-                            : idiom_canon_f64(apl_read_f64_at(&x, off));
+    uint64_t key = char_mode ? (uint64_t)*(const uint32_t *)(x.owner->data + off)
+                 : int_mode  ? (uint64_t)apl_read_i64_at(&x, off)
+                             : idiom_canon_f64(apl_read_f64_at(&x, off));
     uint64_t h = idiom_mix64(key);
     uint32_t bm = (1u << (h & 31u)) | (1u << ((h >> 5) & 31u));
     bloom[(h >> 10) & bmask] |= bm;
@@ -303,8 +380,9 @@ static AplStatus apl_idiom_member(AplCtx *ctx, const AplAst *ast, AplExprId x_id
 
   for (uint64_t i = 0; i < y.count; ++i) {
     int64_t off = (int64_t)apl_linear_to_offset(&y, i);
-    uint64_t key = int_mode ? (uint64_t)apl_read_i64_at(&y, off)
-                            : idiom_canon_f64(apl_read_f64_at(&y, off));
+    uint64_t key = char_mode ? (uint64_t)*(const uint32_t *)(y.owner->data + off)
+                 : int_mode  ? (uint64_t)apl_read_i64_at(&y, off)
+                             : idiom_canon_f64(apl_read_f64_at(&y, off));
     uint64_t h = idiom_mix64(key);
     uint32_t bm = (1u << (h & 31u)) | (1u << ((h >> 5) & 31u));
     uint8_t found = 0;
@@ -357,14 +435,14 @@ static AplStatus apl_idiom_leading_ones(AplCtx *ctx, const AplAst *ast,
 
 /* ---- Short-circuiting all/any comparisons (`∧/ X cmp Y`, `∨/ X cmp Y`) ---- */
 
-static inline bool idiom_cmp_f64(uint8_t prim, double a, double b) {
+static inline bool idiom_cmp_f64_ct(uint8_t prim, double a, double b, double ct) {
   switch (prim) {
-  case APL_P_LT: return a < b;
-  case APL_P_LE: return a <= b;
-  case APL_P_EQ: return a == b;
-  case APL_P_GE: return a >= b;
-  case APL_P_GT: return a > b;
-  case APL_P_NE: return a != b;
+  case APL_P_LT: return apl_ct_lt(a, b, ct);
+  case APL_P_LE: return apl_ct_le(a, b, ct);
+  case APL_P_EQ: return apl_ct_eq(a, b, ct);
+  case APL_P_GE: return apl_ct_ge(a, b, ct);
+  case APL_P_GT: return apl_ct_gt(a, b, ct);
+  case APL_P_NE: return !apl_ct_eq(a, b, ct);
   default: return false;
   }
 }
@@ -391,6 +469,10 @@ static AplStatus apl_idiom_quant_cmp(AplCtx *ctx, const AplAst *ast, bool is_all
   st = apl_eval_ref(ctx, ast, x_id, &x);
   if (st != APL_OK) { apl_release(&y); *handled = true; return st; }
 
+  if (x.elem > APL_F64 || y.elem > APL_F64) {
+    apl_release(&x); apl_release(&y);
+    return APL_OK;
+  }
   bool xs = (x.count == 1), ys = (y.count == 1);
   if (!((x.rank == 1 && y.rank == 1 && x.extent[0] == y.extent[0]) ||
         (x.rank == 1 && ys) || (y.rank == 1 && xs))) {
@@ -403,7 +485,7 @@ static AplStatus apl_idiom_quant_cmp(AplCtx *ctx, const AplAst *ast, bool is_all
   for (uint64_t i = 0; i < n; ++i) {
     int64_t ox = xs ? x.origin : (int64_t)apl_linear_to_offset(&x, i);
     int64_t oy = ys ? y.origin : (int64_t)apl_linear_to_offset(&y, i);
-    bool c = use_f64 ? idiom_cmp_f64(cmp_prim, apl_read_f64_at(&x, ox), apl_read_f64_at(&y, oy))
+    bool c = use_f64 ? idiom_cmp_f64_ct(cmp_prim, apl_read_f64_at(&x, ox), apl_read_f64_at(&y, oy), ctx->ct)
                      : idiom_cmp_i64(cmp_prim, apl_read_i64_at(&x, ox), apl_read_i64_at(&y, oy));
     if (is_all && !c) { res = false; break; }
     if (!is_all && c) { res = true; break; }
@@ -424,11 +506,12 @@ static AplStatus apl_idiom_round_nearest(AplCtx *ctx, const AplAst *ast,
   AplArray x;
   AplStatus st = apl_eval_ref(ctx, ast, x_id, &x);
   if (st != APL_OK) { *handled = true; return st; }
+  if (x.elem > APL_F64) { apl_release(&x); return APL_OK; }
   st = apl_alloc(ctx, APL_F64, x.rank, x.extent, out);
   if (st != APL_OK) { apl_release(&x); *handled = true; return st; }
   double *dst = out->owner ? (double *)out->owner->data : NULL;
   for (uint64_t i = 0; i < x.count; ++i) {
-    double v = floor(apl_read_f64_at(&x, (int64_t)apl_linear_to_offset(&x, i)) + 0.5);
+    double v = apl_ct_floor(apl_read_f64_at(&x, (int64_t)apl_linear_to_offset(&x, i)) + 0.5, ctx->ct);
     if (!ctx->fast_math && !isfinite(v)) {
       apl_release(out); apl_release(&x);
       return APL_OK;
@@ -451,7 +534,7 @@ static AplStatus apl_idiom_count_divisible(AplCtx *ctx, const AplAst *ast,
   if (st != APL_OK) { *handled = true; return st; }
   st = apl_eval_ref(ctx, ast, d_id, &d);
   if (st != APL_OK) { apl_release(&x); *handled = true; return st; }
-  if (x.rank != 1 || x.elem == APL_F64 || d.count != 1 || d.elem == APL_F64) {
+  if (x.rank != 1 || x.elem > APL_I64 || d.count != 1 || d.elem > APL_I64) {
     apl_release(&d); apl_release(&x);
     return APL_OK;
   }

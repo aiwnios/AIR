@@ -172,7 +172,6 @@ expect_idiom: +/ 0 = 3 | ⍳ 100 == 34
 expect_err: 5 ÷ 0 => DOMAIN
 expect_err: ÷ 0 => DOMAIN
 expect_err: ⍟ 0 => DOMAIN
-expect_err: ⍟ ¯1 => DOMAIN
 expect_err: ~ 2 => DOMAIN
 expect_err: 1 2 + 1 2 3 => LENGTH
 expect_err: ⍋ 5 => RANK
@@ -180,3 +179,95 @@ expect_err: 5 ⍳ 1 => RANK
 expect_err: (1 2 3)[5] => INDEX
 expect_err: (1 2 3)[¯1] => INDEX
 expect_err: undefined_symbol_xyz => VALUE
+expect_err: 'a' + 1 => DOMAIN
+expect_err: 'a' < 97 => DOMAIN
+
+# ---- 10. Default Comparison Tolerance (⎕CT ← 1e¯14) ----
+expect: (0.1 + 0.2) = 0.3 == 1
+expect: (0.1 + 0.2) ≠ 0.3 == 0
+expect: (0.1 + 0.2) ≤ 0.3 == 1
+expect: (0.1 + 0.2) ≥ 0.3 == 1
+expect: (0.1 + 0.2) < 0.3 == 0
+expect: (0.1 + 0.2) > 0.3 == 0
+expect: ⌊ (3.0 - 1e¯15) == 3.0
+expect: ⌈ (3.0 + 1e¯15) == 3.0
+expect: (1.0 2.0 3.0) = (1.0 + 1e¯15) , 2.0 3.0 == 1 1 1
+ct: 0
+expect: (0.1 + 0.2) = 0.3 == 0
+expect: (0.1 + 0.2) > 0.3 == 1
+expect: ⌊ (3.0 - 1e¯15) == 2.0
+ct: 1e-14
+
+# ---- 11. Character Arrays & Strings (UTF-32 codepoints, '' escape, space proto) ----
+expect: 'hello' == 'hello'
+expect: ⍴ 'a' == 0 ⍴ 0
+expect: ⍴ 'hello' == 1 ⍴ 5
+expect: ≢ 'hello' == 5
+expect: ≢ '' == 0
+expect: 'it''s' == 'it''s'
+expect: ≢ 'it''s' == 4
+expect: ⌽ 'stressed' == 'desserts'
+expect: 2 ⌽ 'abcdef' == 'cdefab'
+expect: 'hi' , '!' == 'hi!'
+expect: 5 ↑ 'hi' == 'hi   '
+expect: ¯4 ↑ 'hi' == '  hi'
+expect: 2 ↓ 'hello' == 'llo'
+expect: 'a' = 97 == 0
+expect: 'a' ≠ 97 == 1
+expect: 'abc' = 'axc' == 1 0 1
+expect: 'abc' ⍳ 'cabz' == 2 0 1 3
+expect: 'banana'[⍋'banana'] == 'aaabnn'
+expect_idiom: 'banana'[⍋'banana'] == 'aaabnn'
+expect_idiom: 'banana'[⍒'banana'] == 'nnbaaa'
+expect: ⊃ 'xyz' == 'x'
+expect: (2 3 ⍴ '') == 2 3 ⍴ '      '
+
+# ---- 12. Complex Numbers (3J4, conjugate, magnitude, branch cuts) ----
+expect: 3J4 + 1J¯2 == 4J2
+expect: 3J4 - 1J2 == 2J2
+expect: 0J1 × 0J1 == ¯1J0
+expect: (3J4) × (3J¯4) == 25J0
+expect: + 3J4 == 3J¯4
+expect: | 3J4 == 5.0
+expect: (1J2) ÷ (1J2) == 1J0
+expect: 0J0 ÷ 0J0 == 1J0
+expect: ¯1 ⋆ 0.5 == 0J1
+expect: ¯4 ⋆ 0.5 == 0J2
+expect: ⍟ ¯1 == 0J3.14159265358979323846
+expect: (1J0) = 1 == 1
+expect: (3J4) = (3J4) == 1
+expect: (3J4) ≠ (3J5) == 1
+
+# ---- 13. Zero-Dependency Automatic Bignums (I64 overflow promotion) ----
+expect: 9223372036854775807 + 2 == 9223372036854775809
+expect: 1000000000000000000000000 + 1 == 1000000000000000000000001
+expect: 1000000000000000000000000 - 1 == 999999999999999999999999
+expect: 2 ⋆ 128 == 340282366920938463463374607431768211456
+expect: 10 | (2 ⋆ 100) == 6
+expect: fact 30 == 265252859812191058636308480000000
+expect: ×/ 1 + ⍳ 25 == 15511210043330985984000000
+expect: (2 ⋆ 100) > (2 ⋆ 99) == 1
+expect: (2 ⋆ 100) = (2 ⋆ 100) == 1
+expect: ⍋ (2 ⋆ 100) (2 ⋆ 80) (2 ⋆ 90) == 1 2 0
+bignum: 0
+expect: 9223372036854775807 + 1 == 9223372036854775808.0
+bignum: 1
+
+# ---- 14. Nested / Boxed Arrays (⊂, ⊃, ≡, ⍬, ragged ¨, stranding, pervasion) ----
+expect: (⊂ 5) ≡ 5 == 1
+expect: (⊃ ⊂ 1 2 3) ≡ 1 2 3 == 1
+expect: ≡ 5 == 0
+expect: ≡ 1 2 3 == 1
+expect: ≡ (1 2) (3 4 5) == 2
+expect: ≡ 'hello' == 1
+expect: ≡ 'cat' 'dog' == 2
+expect: ≢ ⍬ == 0
+expect: ⍴ ⍬ == 1 ⍴ 0
+expect: ≢¨ (1 2) (3 4 5) (6) == 2 3 1
+expect: +/¨ (1 2 3) (10 20) == 6 30
+expect: ≢¨ (⍳¨ 1 2 3) == 1 2 3
+expect: (10 + (1 2) (3 4 5)) ≡ (11 12) (13 14 15) == 1
+expect: ('cat' 'dog' 'fox') ⍳ (⊂ 'dog') == 1
+expect: ('cat' 'dog' 'fox') ⍳ (⊂ 'owl') == 3
+expect: (⊃ ,/ (1 2) (3 4 5)) ≡ 1 2 3 4 5 == 1
+expect: (⌽ (1 2) (3 4 5)) ≡ (3 4 5) (1 2) == 1

@@ -1884,6 +1884,7 @@ if(AIR_BUILD_TESTS)
 
   # Original Dyalog-referenced dense APL prototype frontend (`apl/`) targeting AIR.
   add_library(airpl_core STATIC
+    apl/bignum.c
     apl/array.c
     apl/parse.c
     apl/eval.c

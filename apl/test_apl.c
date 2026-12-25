@@ -163,6 +163,17 @@ static int run_conformance_file(const char *path) {
       c_ref.io = c_jit.io = c_strict.io = io;
       continue;
     }
+    if (!strncmp(p, "ct:", 3)) {
+      double ct = strtod(p + 3, NULL);
+      if (ct < 0.0) ct = 0.0;
+      c_ref.ct = c_jit.ct = c_strict.ct = ct;
+      continue;
+    }
+    if (!strncmp(p, "bignum:", 7)) {
+      bool on = atoi(p + 7) != 0;
+      c_ref.auto_bignum = c_jit.auto_bignum = c_strict.auto_bignum = on;
+      continue;
+    }
     if (!strncmp(p, "setup:", 6)) {
       const char *stmt = p + 6;
       must_exec(&c_ref, stmt);

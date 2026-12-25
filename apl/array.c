@@ -6,6 +6,9 @@
  * Integer buffers track exact [lo, hi] bounds when constructed from known
  * sources (iota, literals, bool) so the AIR JIT can prove overflow-free I64
  * loops without per-element checks. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "apl.h"
 #include "air/sort.h"
 #include <math.h>
@@ -40,8 +43,10 @@ AplStatus apl_set_err(AplCtx *ctx, AplStatus st, const char *fmt, ...) {
 void apl_ctx_init(AplCtx *ctx) {
   memset(ctx, 0, sizeof *ctx);
   ctx->io = 0;
+  ctx->ct = 1e-14; /* Dyalog default comparison tolerance (⎕CT) */
   ctx->fast_math = false;
   ctx->strict_fp_fold = false;
+  ctx->auto_bignum = true;
   ctx->dyalog_promote = true;
   ctx->use_jit = true;
   ctx->use_idioms = true;
@@ -65,10 +70,41 @@ void apl_ctx_dispose(AplCtx *ctx) {
 
 size_t apl_elem_size(uint8_t elem) {
   switch (elem) {
-  case APL_BOOL: return 1;
-  case APL_I64:  return 8;
-  case APL_F64:  return 8;
-  default:       return 8;
+#define X_SZ(EN, CTY, SZ, NM) case EN: return (SZ);
+    APL_ELEM_X(X_SZ)
+#undef X_SZ
+  default: return 8;
+  }
+}
+
+static inline void apl_copy_elem(uint8_t elem, void *dst, const void *src) {
+  size_t esz = apl_elem_size(elem);
+  memcpy(dst, src, esz);
+  if (elem == APL_BIG) {
+    AplBig *b = NULL;
+    memcpy(&b, dst, sizeof b);
+    apl_big_retain(b);
+  } else if (elem == APL_BOX) {
+    AplArray *inner = (AplArray *)dst;
+    apl_retain(inner);
+  }
+}
+
+static void apl_fill_proto(uint8_t elem, void *dst, uint64_t count) {
+  if (count == 0) return;
+  if (elem == APL_CHAR) {
+    uint32_t *p = (uint32_t *)dst;
+    DO(count, p[i] = ' '); /* Dyalog character prototype is space U+0020 */
+  } else if (elem == APL_BIG) {
+    AplBig **p = (AplBig **)dst;
+    AplBig *z = apl_big_from_i64(0);
+    DO(count, p[i] = apl_big_retain(z));
+    apl_big_release(z);
+  } else if (elem == APL_BOX) {
+    AplArray *p = (AplArray *)dst;
+    DO(count, p[i] = apl_empty_array());
+  } else {
+    memset(dst, 0, (size_t)count * apl_elem_size(elem));
   }
 }
 
@@ -87,37 +123,47 @@ void apl_retain(AplArray *a) {
 void apl_release(AplArray *a) {
   if (!a) return;
   if (a->owner) {
-    if (--a->owner->refs == 0) free(a->owner);
+    if (--a->owner->refs == 0) {
+      AplBuf *buf = a->owner;
+      if (buf->elem == APL_BIG) {
+        AplBig **p = (AplBig **)buf->data;
+        DO(buf->nelems, apl_big_release(p[i]));
+      } else if (buf->elem == APL_BOX) {
+        AplArray *p = (AplArray *)buf->data;
+        DO(buf->nelems, apl_release(&p[i]));
+      }
+      free(buf);
+    }
     a->owner = NULL;
   }
 }
 
 AplStatus apl_alloc(AplCtx *ctx, uint8_t elem, uint8_t rank,
                     const uint64_t *extent, AplArray *out) {
-  if (rank > APL_MAX_RANK)
-    return apl_set_err(ctx, APL_ERR_LIMIT, "RANK LIMIT: rank %u exceeds %u",
-                       rank, APL_MAX_RANK);
+  CHECK(rank <= APL_MAX_RANK, APL_ERR_LIMIT, "RANK LIMIT: rank %u exceeds %u",
+        rank, APL_MAX_RANK);
   uint64_t count = 1;
-  for (uint8_t i = 0; i < rank; ++i) {
+  DO(rank, {
     if (extent[i] == 0) { count = 0; break; }
-    if (count > UINT64_MAX / extent[i])
-      return apl_set_err(ctx, APL_ERR_LIMIT, "WS FULL: array count overflow");
+    CHECK(count <= UINT64_MAX / extent[i], APL_ERR_LIMIT, "WS FULL: array count overflow");
     count *= extent[i];
-  }
+  });
   size_t esz = apl_elem_size(elem);
-  if (count > (SIZE_MAX - sizeof(AplBuf)) / esz)
-    return apl_set_err(ctx, APL_ERR_LIMIT, "WS FULL: allocation too large");
+  CHECK(count <= (SIZE_MAX - sizeof(AplBuf)) / esz, APL_ERR_LIMIT, "WS FULL: allocation too large");
   size_t bytes = (size_t)count * esz;
-  /* Zero-length arrays still allocate a header-only owner? No, owner=NULL is
-   * valid when count==0 so empty arrays never touch heap allocation or load. */
   AplBuf *buf = NULL;
   if (bytes > 0) {
-    buf = (AplBuf *)malloc(sizeof(AplBuf) + bytes);
-    if (!buf) return apl_set_err(ctx, APL_ERR_OOM, "WS FULL: out of memory");
+    /* Zero-initialize managed pointer/box slabs so early error cleanup never
+     * releases uninitialized AplBig* or AplArray slots. */
+    buf = (elem == APL_BIG || elem == APL_BOX)
+        ? (AplBuf *)calloc(1, sizeof(AplBuf) + bytes)
+        : (AplBuf *)malloc(sizeof(AplBuf) + bytes);
+    CHECK(buf != NULL, APL_ERR_OOM, "WS FULL: out of memory");
     buf->refs = 1;
     buf->elem = elem;
     buf->range_known = 0;
     buf->cap_bytes = bytes;
+    buf->nelems = count;
     buf->lo = 0;
     buf->hi = 0;
   }
@@ -139,8 +185,7 @@ AplStatus apl_alloc(AplCtx *ctx, uint8_t elem, uint8_t rank,
 }
 
 AplStatus apl_scalar_bool(AplCtx *ctx, uint8_t v, AplArray *out) {
-  AplStatus st = apl_alloc(ctx, APL_BOOL, 0, NULL, out);
-  if (st != APL_OK) return st;
+  TRY(apl_alloc(ctx, APL_BOOL, 0, NULL, out));
   out->owner->data[0] = v ? 1u : 0u;
   out->owner->range_known = 1;
   out->owner->lo = v ? 1 : 0;
@@ -149,8 +194,7 @@ AplStatus apl_scalar_bool(AplCtx *ctx, uint8_t v, AplArray *out) {
 }
 
 AplStatus apl_scalar_i64(AplCtx *ctx, int64_t v, AplArray *out) {
-  AplStatus st = apl_alloc(ctx, APL_I64, 0, NULL, out);
-  if (st != APL_OK) return st;
+  TRY(apl_alloc(ctx, APL_I64, 0, NULL, out));
   memcpy(out->owner->data, &v, sizeof v);
   out->owner->range_known = 1;
   out->owner->lo = v;
@@ -159,9 +203,27 @@ AplStatus apl_scalar_i64(AplCtx *ctx, int64_t v, AplArray *out) {
 }
 
 AplStatus apl_scalar_f64(AplCtx *ctx, double v, AplArray *out) {
-  AplStatus st = apl_alloc(ctx, APL_F64, 0, NULL, out);
-  if (st != APL_OK) return st;
+  TRY(apl_alloc(ctx, APL_F64, 0, NULL, out));
   memcpy(out->owner->data, &v, sizeof v);
+  return APL_OK;
+}
+
+AplStatus apl_scalar_c128(AplCtx *ctx, AplC128 v, AplArray *out) {
+  TRY(apl_alloc(ctx, APL_C128, 0, NULL, out));
+  memcpy(out->owner->data, &v, sizeof v);
+  return APL_OK;
+}
+
+AplStatus apl_scalar_char(AplCtx *ctx, uint32_t cp, AplArray *out) {
+  TRY(apl_alloc(ctx, APL_CHAR, 0, NULL, out));
+  memcpy(out->owner->data, &cp, sizeof cp);
+  return APL_OK;
+}
+
+AplStatus apl_scalar_big(AplCtx *ctx, AplBig *b, AplArray *out) {
+  TRY(apl_alloc(ctx, APL_BIG, 0, NULL, out));
+  AplBig *r = apl_big_retain(b);
+  memcpy(out->owner->data, &r, sizeof r);
   return APL_OK;
 }
 
@@ -181,16 +243,36 @@ uint64_t apl_linear_to_offset(const AplArray *a, uint64_t linear_idx) {
 
 double apl_read_f64_at(const AplArray *a, int64_t byte_off) {
   const uint8_t *p = a->owner->data + byte_off;
-  if (a->elem == APL_F64) { double v; memcpy(&v, p, 8); return v; }
-  if (a->elem == APL_I64) { int64_t v; memcpy(&v, p, 8); return (double)v; }
+  if (a->elem == APL_F64)  { double v; memcpy(&v, p, 8); return v; }
+  if (a->elem == APL_I64)  { int64_t v; memcpy(&v, p, 8); return (double)v; }
+  if (a->elem == APL_BIG)  { AplBig *b; memcpy(&b, p, sizeof b); return apl_big_to_f64(b); }
+  if (a->elem == APL_C128) { AplC128 c; memcpy(&c, p, sizeof c); return c.re; }
+  if (a->elem == APL_CHAR) { uint32_t c; memcpy(&c, p, 4); return (double)c; }
   return (double)p[0];
 }
 
 int64_t apl_read_i64_at(const AplArray *a, int64_t byte_off) {
   const uint8_t *p = a->owner->data + byte_off;
-  if (a->elem == APL_I64) { int64_t v; memcpy(&v, p, 8); return v; }
+  if (a->elem == APL_I64)  { int64_t v; memcpy(&v, p, 8); return v; }
   if (a->elem == APL_BOOL) return (int64_t)p[0];
+  if (a->elem == APL_CHAR) { uint32_t c; memcpy(&c, p, 4); return (int64_t)c; }
+  if (a->elem == APL_BIG)  {
+    AplBig *b; memcpy(&b, p, sizeof b);
+    int64_t v = 0; return apl_big_to_i64(b, &v) ? v : (int64_t)apl_big_to_f64(b);
+  }
   double v; memcpy(&v, p, 8); return (int64_t)v;
+}
+
+AplC128 apl_read_c128_at(const AplArray *a, int64_t byte_off) {
+  const uint8_t *p = a->owner->data + byte_off;
+  if (a->elem == APL_C128) { AplC128 c; memcpy(&c, p, sizeof c); return c; }
+  return c128_make(apl_read_f64_at(a, byte_off), 0.0);
+}
+
+AplBig *apl_read_big_at(const AplArray *a, int64_t byte_off) {
+  const uint8_t *p = a->owner->data + byte_off;
+  if (a->elem == APL_BIG) { AplBig *b; memcpy(&b, p, sizeof b); return apl_big_retain(b); }
+  return apl_big_from_i64(apl_read_i64_at(a, byte_off));
 }
 
 void apl_update_i64_range(AplArray *a) {
@@ -214,22 +296,16 @@ void apl_update_i64_range(AplArray *a) {
 }
 
 AplStatus apl_clone_contiguous(AplCtx *ctx, const AplArray *in, AplArray *out) {
-  AplStatus st = apl_alloc(ctx, in->elem, in->rank, in->extent, out);
-  if (st != APL_OK) return st;
+  TRY(apl_alloc(ctx, in->elem, in->rank, in->extent, out));
   if (in->count == 0) return APL_OK;
   size_t esz = apl_elem_size(in->elem);
-  if (in->contiguous) {
+  if (in->contiguous && in->elem != APL_BIG && in->elem != APL_BOX) {
     memcpy(out->owner->data, in->owner->data + in->origin, (size_t)in->count * esz);
-    if (in->owner->range_known) {
-      out->owner->range_known = 1;
-      out->owner->lo = in->owner->lo;
-      out->owner->hi = in->owner->hi;
-    }
-    return APL_OK;
-  }
-  for (uint64_t i = 0; i < in->count; ++i) {
-    uint64_t off = apl_linear_to_offset(in, i);
-    memcpy(out->owner->data + i * esz, in->owner->data + off, esz);
+  } else {
+    DO(in->count, {
+      int64_t off = APL_OFF(in, i);
+      apl_copy_elem(in->elem, out->owner->data + i * esz, in->owner->data + off);
+    });
   }
   if (in->owner && in->owner->range_known) {
     out->owner->range_known = 1;
@@ -246,57 +322,110 @@ AplStatus apl_promote_elem(AplCtx *ctx, const AplArray *in, uint8_t target_elem,
     apl_retain(out);
     return APL_OK;
   }
-  AplStatus st = apl_alloc(ctx, target_elem, in->rank, in->extent, out);
-  if (st != APL_OK) return st;
+  TRY(apl_alloc(ctx, target_elem, in->rank, in->extent, out));
   if (in->count == 0) return APL_OK;
   if (target_elem == APL_I64) {
     int64_t *dst = (int64_t *)out->owner->data;
     int64_t lo = INT64_MAX, hi = INT64_MIN;
-    for (uint64_t i = 0; i < in->count; ++i) {
-      int64_t v = apl_read_i64_at(in, (int64_t)apl_linear_to_offset(in, i));
+    DO(in->count, {
+      int64_t v = apl_read_i64_at(in, APL_OFF(in, i));
       dst[i] = v;
       if (v < lo) lo = v;
       if (v > hi) hi = v;
-    }
+    });
     out->owner->range_known = 1;
     out->owner->lo = lo;
     out->owner->hi = hi;
   } else if (target_elem == APL_F64) {
     double *dst = (double *)out->owner->data;
-    for (uint64_t i = 0; i < in->count; ++i)
-      dst[i] = apl_read_f64_at(in, (int64_t)apl_linear_to_offset(in, i));
+    DO(in->count, dst[i] = apl_read_f64_at(in, APL_OFF(in, i)));
+  } else if (target_elem == APL_C128) {
+    AplC128 *dst = (AplC128 *)out->owner->data;
+    DO(in->count, dst[i] = apl_read_c128_at(in, APL_OFF(in, i)));
+  } else if (target_elem == APL_BIG) {
+    AplBig **dst = (AplBig **)out->owner->data;
+    DO(in->count, {
+      dst[i] = apl_read_big_at(in, APL_OFF(in, i));
+      if (!dst[i]) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
+    });
   }
   return APL_OK;
 }
 
 bool apl_is_same_shape(const AplArray *a, const AplArray *b) {
   if (a->rank != b->rank) return false;
-  for (uint8_t i = 0; i < a->rank; ++i)
-    if (a->extent[i] != b->extent[i]) return false;
+  DO(a->rank, if (a->extent[i] != b->extent[i]) return false);
   return true;
+}
+
+static bool apl_elems_equal(const AplArray *a, int64_t oa,
+                            const AplArray *b, int64_t ob, double tol) {
+  if (a->elem == APL_BOX || b->elem == APL_BOX) {
+    if (a->elem != APL_BOX || b->elem != APL_BOX) return false;
+    const AplArray *ia = (const AplArray *)(a->owner->data + oa);
+    const AplArray *ib = (const AplArray *)(b->owner->data + ob);
+    return apl_arrays_equal(ia, ib, tol);
+  }
+  if (a->elem == APL_CHAR || b->elem == APL_CHAR) {
+    if (a->elem != APL_CHAR || b->elem != APL_CHAR) return false;
+    uint32_t ca = 0, cb = 0;
+    memcpy(&ca, a->owner->data + oa, 4);
+    memcpy(&cb, b->owner->data + ob, 4);
+    return ca == cb;
+  }
+  if (a->elem == APL_C128 || b->elem == APL_C128) {
+    AplC128 ca = apl_read_c128_at(a, oa), cb = apl_read_c128_at(b, ob);
+    return c128_ct_eq(ca, cb, tol);
+  }
+  if (a->elem == APL_BIG || b->elem == APL_BIG) {
+    if (a->elem == APL_F64 || b->elem == APL_F64)
+      return apl_ct_eq(apl_read_f64_at(a, oa), apl_read_f64_at(b, ob), tol);
+    AplBig *ba = apl_read_big_at(a, oa), *bb = apl_read_big_at(b, ob);
+    bool eq = (ba && bb && apl_big_cmp(ba, bb) == 0);
+    apl_big_release(ba); apl_big_release(bb);
+    return eq;
+  }
+  if (a->elem == APL_F64 || b->elem == APL_F64) {
+    double va = apl_read_f64_at(a, oa), vb = apl_read_f64_at(b, ob);
+    if (tol == 0.0) {
+      if (va != vb) return false;
+      if (va == 0.0 && signbit(va) != signbit(vb)) return false;
+      return true;
+    }
+    return apl_ct_eq(va, vb, tol);
+  }
+  return apl_read_i64_at(a, oa) == apl_read_i64_at(b, ob);
 }
 
 bool apl_arrays_equal(const AplArray *a, const AplArray *b, double tol) {
   if (!apl_is_same_shape(a, b)) return false;
-  for (uint64_t i = 0; i < a->count; ++i) {
-    int64_t oa = (int64_t)apl_linear_to_offset(a, i);
-    int64_t ob = (int64_t)apl_linear_to_offset(b, i);
-    if (a->elem == APL_F64 || b->elem == APL_F64) {
-      double va = apl_read_f64_at(a, oa), vb = apl_read_f64_at(b, ob);
-      if (tol == 0.0) {
-        if (va != vb) return false;
-        /* Preserve IEEE -0.0 vs +0.0 distinction in strict equality checks. */
-        if (va == 0.0 && signbit(va) != signbit(vb)) return false;
-      } else {
-        double scale = fabs(va) > fabs(vb) ? fabs(va) : fabs(vb);
-        if (scale < 1.0) scale = 1.0;
-        if (fabs(va - vb) > tol * scale) return false;
-      }
-    } else {
-      if (apl_read_i64_at(a, oa) != apl_read_i64_at(b, ob)) return false;
-    }
-  }
+  if (a->count == 0) return (a->elem == APL_CHAR) == (b->elem == APL_CHAR);
+  DO(a->count, {
+    if (!apl_elems_equal(a, APL_OFF(a, i), b, APL_OFF(b, i), tol))
+      return false;
+  });
   return true;
+}
+
+bool apl_arrays_match(const AplArray *a, const AplArray *b, double ct) {
+  return apl_arrays_equal(a, b, ct);
+}
+
+int64_t apl_array_depth(const AplArray *a) {
+  if (a->elem != APL_BOX) return (a->rank == 0) ? 0 : 1;
+  int64_t max_d = 0;
+  bool ragged = false;
+  int64_t first_d = -1;
+  DO(a->count, {
+    const AplArray *inner = (const AplArray *)(a->owner->data + APL_OFF(a, i));
+    int64_t d = apl_array_depth(inner);
+    if (d < 0) { ragged = true; d = -d; }
+    if (first_d < 0) first_d = d;
+    else if (d != first_d) ragged = true;
+    if (d > max_d) max_d = d;
+  });
+  int64_t res = max_d + 1;
+  return ragged ? -res : res;
 }
 
 /* ---- Flat open-addressed workspace variable table + 32-bit Bloom ---- */
@@ -517,9 +646,9 @@ AplStatus apl_op_reshape(AplCtx *ctx, const AplArray *x, const AplArray *y,
   if (out->count == 0) return APL_OK;
   size_t esz = apl_elem_size(y->elem);
   if (y->count == 0) {
-    /* Dyalog: reshaping an empty numeric array fills with prototype 0. */
-    memset(out->owner->data, 0, (size_t)out->count * esz);
-    if (y->elem != APL_F64) {
+    /* Dyalog: reshaping an empty array fills with its type prototype (0 or ' '). */
+    apl_fill_proto(y->elem, out->owner->data, out->count);
+    if (y->elem == APL_BOOL || y->elem == APL_I64) {
       out->owner->range_known = 1;
       out->owner->lo = 0;
       out->owner->hi = 0;
@@ -527,10 +656,10 @@ AplStatus apl_op_reshape(AplCtx *ctx, const AplArray *x, const AplArray *y,
     return APL_OK;
   }
   /* Cyclic row-major repetition/truncation per Dyalog specification. */
-  for (uint64_t i = 0; i < out->count; ++i) {
+  DO(out->count, {
     uint64_t off = apl_linear_to_offset(y, i % y->count);
-    memcpy(out->owner->data + i * esz, y->owner->data + off, esz);
-  }
+    apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + off);
+  });
   if (y->owner && y->owner->range_known) {
     out->owner->range_known = 1;
     out->owner->lo = y->owner->lo;
@@ -558,10 +687,10 @@ AplStatus apl_op_ravel(AplCtx *ctx, const AplArray *y, AplArray *out) {
   if (st != APL_OK) return st;
   if (y->count == 0) return APL_OK;
   size_t esz = apl_elem_size(y->elem);
-  for (uint64_t i = 0; i < y->count; ++i) {
+  DO(y->count, {
     uint64_t off = apl_linear_to_offset(y, i);
-    memcpy(out->owner->data + i * esz, y->owner->data + off, esz);
-  }
+    apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + off);
+  });
   if (y->owner && y->owner->range_known) {
     out->owner->range_known = 1;
     out->owner->lo = y->owner->lo;
@@ -570,59 +699,83 @@ AplStatus apl_op_ravel(AplCtx *ctx, const AplArray *y, AplArray *out) {
   return APL_OK;
 }
 
+static uint8_t catenate_elem(uint8_t a, uint8_t b) {
+  if (a == b) return a;
+  if (a == APL_BOX || b == APL_BOX) return APL_BOX;
+  if (a == APL_CHAR || b == APL_CHAR) return APL_BOX; /* mixed char+num -> nested */
+  if (a == APL_C128 || b == APL_C128) return APL_C128;
+  if (a == APL_F64 || b == APL_F64) return APL_F64;
+  if (a == APL_BIG || b == APL_BIG) return APL_BIG;
+  return a > b ? a : b;
+}
+
+static AplStatus write_converted_elem(AplCtx *ctx, AplArray *dst, uint64_t di,
+                                      const AplArray *src, int64_t soff) {
+  if (dst->elem == src->elem) {
+    size_t esz = apl_elem_size(dst->elem);
+    apl_copy_elem(dst->elem, dst->owner->data + di * esz, src->owner->data + soff);
+    return APL_OK;
+  }
+  if (dst->elem == APL_BOX) {
+    AplArray elem_arr;
+    if (src->elem == APL_CHAR) {
+      uint32_t cp = 0; memcpy(&cp, src->owner->data + soff, 4);
+      TRY(apl_scalar_char(ctx, cp, &elem_arr));
+    } else if (src->elem == APL_F64) {
+      TRY(apl_scalar_f64(ctx, apl_read_f64_at(src, soff), &elem_arr));
+    } else if (src->elem == APL_C128) {
+      TRY(apl_scalar_c128(ctx, apl_read_c128_at(src, soff), &elem_arr));
+    } else if (src->elem == APL_BIG) {
+      AplBig *b = apl_read_big_at(src, soff);
+      AplStatus st = apl_scalar_big(ctx, b, &elem_arr);
+      apl_big_release(b);
+      TRY(st);
+    } else {
+      TRY(apl_scalar_i64(ctx, apl_read_i64_at(src, soff), &elem_arr));
+    }
+    ((AplArray *)dst->owner->data)[di] = elem_arr;
+    return APL_OK;
+  }
+  if (dst->elem == APL_C128) {
+    ((AplC128 *)dst->owner->data)[di] = apl_read_c128_at(src, soff);
+  } else if (dst->elem == APL_F64) {
+    ((double *)dst->owner->data)[di] = apl_read_f64_at(src, soff);
+  } else if (dst->elem == APL_BIG) {
+    ((AplBig **)dst->owner->data)[di] = apl_read_big_at(src, soff);
+  } else if (dst->elem == APL_I64) {
+    ((int64_t *)dst->owner->data)[di] = apl_read_i64_at(src, soff);
+  } else {
+    dst->owner->data[di] = (uint8_t)apl_read_i64_at(src, soff);
+  }
+  return APL_OK;
+}
+
 AplStatus apl_op_catenate(AplCtx *ctx, const AplArray *x, const AplArray *y,
                           AplArray *out) {
   /* Dyalog `,` catenates along the last axis; scalars extend to match other rank. */
-  uint8_t elem = x->elem > y->elem ? x->elem : y->elem;
+  uint8_t elem = catenate_elem(x->elem, y->elem);
   if (x->rank <= 1 && y->rank <= 1) {
     uint64_t ext[1] = {x->count + y->count};
-    AplStatus st = apl_alloc(ctx, elem, 1, ext, out);
-    if (st != APL_OK) return st;
-    for (uint64_t i = 0; i < x->count; ++i) {
-      int64_t off = (int64_t)apl_linear_to_offset(x, i);
-      if (elem == APL_F64) ((double *)out->owner->data)[i] = apl_read_f64_at(x, off);
-      else if (elem == APL_I64) ((int64_t *)out->owner->data)[i] = apl_read_i64_at(x, off);
-      else out->owner->data[i] = (uint8_t)apl_read_i64_at(x, off);
-    }
-    for (uint64_t i = 0; i < y->count; ++i) {
-      int64_t off = (int64_t)apl_linear_to_offset(y, i);
-      uint64_t d = x->count + i;
-      if (elem == APL_F64) ((double *)out->owner->data)[d] = apl_read_f64_at(y, off);
-      else if (elem == APL_I64) ((int64_t *)out->owner->data)[d] = apl_read_i64_at(y, off);
-      else out->owner->data[d] = (uint8_t)apl_read_i64_at(y, off);
-    }
+    TRY(apl_alloc(ctx, elem, 1, ext, out));
+    DO(x->count, TRY_OR(write_converted_elem(ctx, out, i, x, APL_OFF(x, i)), apl_release(out)));
+    DO(y->count, TRY_OR(write_converted_elem(ctx, out, x->count + i, y, APL_OFF(y, i)), apl_release(out)));
     apl_update_i64_range(out);
     return APL_OK;
   }
-  if (x->rank != y->rank)
-    return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: catenate rank mismatch");
+  CHECK(x->rank == y->rank, APL_ERR_RANK, "RANK ERROR: catenate rank mismatch");
   uint64_t ext[APL_MAX_RANK];
-  for (uint8_t d = 0; d + 1 < x->rank; ++d) {
-    if (x->extent[d] != y->extent[d])
-      return apl_set_err(ctx, APL_ERR_LENGTH, "LENGTH ERROR: catenate leading axes mismatch");
-    ext[d] = x->extent[d];
-  }
+  DO(x->rank - 1, {
+    CHECK(x->extent[i] == y->extent[i], APL_ERR_LENGTH, "LENGTH ERROR: catenate leading axes mismatch");
+    ext[i] = x->extent[i];
+  });
   uint64_t lx = x->extent[x->rank - 1], ly = y->extent[y->rank - 1];
   ext[x->rank - 1] = lx + ly;
-  AplStatus st = apl_alloc(ctx, elem, x->rank, ext, out);
-  if (st != APL_OK) return st;
+  TRY(apl_alloc(ctx, elem, x->rank, ext, out));
   uint64_t rows = (lx + ly) ? (out->count / (lx + ly)) : 0;
-  for (uint64_t r = 0; r < rows; ++r) {
-    for (uint64_t j = 0; j < lx; ++j) {
-      int64_t off = (int64_t)apl_linear_to_offset(x, r * lx + j);
-      uint64_t d = r * (lx + ly) + j;
-      if (elem == APL_F64) ((double *)out->owner->data)[d] = apl_read_f64_at(x, off);
-      else if (elem == APL_I64) ((int64_t *)out->owner->data)[d] = apl_read_i64_at(x, off);
-      else out->owner->data[d] = (uint8_t)apl_read_i64_at(x, off);
-    }
-    for (uint64_t j = 0; j < ly; ++j) {
-      int64_t off = (int64_t)apl_linear_to_offset(y, r * ly + j);
-      uint64_t d = r * (lx + ly) + lx + j;
-      if (elem == APL_F64) ((double *)out->owner->data)[d] = apl_read_f64_at(y, off);
-      else if (elem == APL_I64) ((int64_t *)out->owner->data)[d] = apl_read_i64_at(y, off);
-      else out->owner->data[d] = (uint8_t)apl_read_i64_at(y, off);
-    }
-  }
+  DOK(r, rows, {
+    DOK(j, lx, TRY_OR(write_converted_elem(ctx, out, r * (lx + ly) + j, x, APL_OFF(x, r * lx + j)), apl_release(out)));
+    DOK(j, ly, TRY_OR(write_converted_elem(ctx, out, r * (lx + ly) + lx + j, y, APL_OFF(y, r * ly + j)), apl_release(out)));
+  });
   apl_update_i64_range(out);
   return APL_OK;
 }
@@ -686,7 +839,7 @@ AplStatus apl_op_rotate(AplCtx *ctx, const AplArray *x, const AplArray *y,
     int64_t src_off = y->origin;
     for (uint8_t d = 0; d < y->rank; ++d)
       src_off += (int64_t)coords[d] * y->stride[d];
-    memcpy(out->owner->data + i * esz, y->owner->data + src_off, esz);
+    apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + src_off);
   }
   if (y->owner && y->owner->range_known) {
     out->owner->range_known = 1;
@@ -701,11 +854,44 @@ AplStatus apl_op_tally(AplCtx *ctx, const AplArray *y, AplArray *out) {
   return apl_scalar_i64(ctx, n, out);
 }
 
+AplStatus apl_op_enclose(AplCtx *ctx, const AplArray *y, AplArray *out) {
+  /* Dyalog rule: enclosing a simple (non-boxed) scalar is a no-op (`⊂ 5 ≡ 5`). */
+  if (y->rank == 0 && y->elem != APL_BOX) {
+    *out = *y;
+    apl_retain(out);
+    return APL_OK;
+  }
+  TRY(apl_alloc(ctx, APL_BOX, 0, NULL, out));
+  AplArray inner = *y;
+  apl_retain(&inner);
+  ((AplArray *)out->owner->data)[0] = inner;
+  return APL_OK;
+}
+
 AplStatus apl_op_first(AplCtx *ctx, const AplArray *y, AplArray *out) {
   if (y->count == 0) {
-    if (y->elem == APL_F64) return apl_scalar_f64(ctx, 0.0, out);
+    if (y->elem == APL_CHAR) return apl_scalar_char(ctx, ' ', out);
+    if (y->elem == APL_F64)  return apl_scalar_f64(ctx, 0.0, out);
+    if (y->elem == APL_C128) return apl_scalar_c128(ctx, c128_make(0.0, 0.0), out);
     if (y->elem == APL_BOOL) return apl_scalar_bool(ctx, 0, out);
     return apl_scalar_i64(ctx, 0, out);
+  }
+  if (y->elem == APL_BOX) {
+    const AplArray *inner = (const AplArray *)(y->owner->data + y->origin);
+    *out = *inner;
+    apl_retain(out);
+    return APL_OK;
+  }
+  if (y->elem == APL_CHAR) {
+    uint32_t cp = 0; memcpy(&cp, y->owner->data + y->origin, 4);
+    return apl_scalar_char(ctx, cp, out);
+  }
+  if (y->elem == APL_C128) return apl_scalar_c128(ctx, apl_read_c128_at(y, y->origin), out);
+  if (y->elem == APL_BIG) {
+    AplBig *b = apl_read_big_at(y, y->origin);
+    AplStatus st = apl_scalar_big(ctx, b, out);
+    apl_big_release(b);
+    return st;
   }
   if (y->elem == APL_F64) return apl_scalar_f64(ctx, apl_read_f64_at(y, y->origin), out);
   if (y->elem == APL_BOOL) return apl_scalar_bool(ctx, (uint8_t)apl_read_i64_at(y, y->origin), out);
@@ -735,8 +921,7 @@ AplStatus apl_op_take(AplCtx *ctx, const AplArray *x, const AplArray *y,
   AplStatus st = apl_alloc(ctx, yv.elem, yv.rank, ext, out);
   if (st != APL_OK || out->count == 0) return st;
   size_t esz = apl_elem_size(yv.elem);
-  memset(out->owner->data, 0, (size_t)out->count * esz);
-  for (uint64_t i = 0; i < out->count; ++i) {
+  DO(out->count, {
     uint64_t rem = i;
     bool in_bounds = true;
     int64_t src_off = yv.origin;
@@ -749,8 +934,10 @@ AplStatus apl_op_take(AplCtx *ctx, const AplArray *x, const AplArray *y,
       src_off += sc * yv.stride[d];
     }
     if (in_bounds && yv.owner)
-      memcpy(out->owner->data + i * esz, yv.owner->data + src_off, esz);
-  }
+      apl_copy_elem(yv.elem, out->owner->data + i * esz, yv.owner->data + src_off);
+    else
+      apl_fill_proto(yv.elem, out->owner->data + i * esz, 1);
+  });
   apl_update_i64_range(out);
   return APL_OK;
 }
@@ -803,13 +990,13 @@ AplStatus apl_op_index(AplCtx *ctx, const AplArray *y, const AplArray *idx,
   AplStatus st = apl_alloc(ctx, y->elem, idx->rank, idx->extent, out);
   if (st != APL_OK || out->count == 0) return st;
   size_t esz = apl_elem_size(y->elem);
-  for (uint64_t i = 0; i < idx->count; ++i) {
+  DO(idx->count, {
     int64_t k = 0;
     (void)read_exact_int(idx, i, &k);
     k -= (int64_t)ctx->io;
     int64_t off = y->origin + k * y->stride[0];
-    memcpy(out->owner->data + i * esz, y->owner->data + off, esz);
-  }
+    apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + off);
+  });
   if (y->owner && y->owner->range_known) {
     out->owner->range_known = 1;
     out->owner->lo = y->owner->lo;
@@ -835,8 +1022,7 @@ AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
     AplStatus st = apl_alloc(ctx, y->elem, 1, ext, out);
     if (st != APL_OK || total == 0) return st;
     size_t esz = apl_elem_size(y->elem);
-    for (uint64_t i = 0; i < total; ++i)
-      memcpy(out->owner->data + i * esz, y->owner->data + y->origin, esz);
+    DO(total, apl_copy_elem(y->elem, out->owner->data + i * esz, y->owner->data + y->origin));
     if (y->owner && y->owner->range_known) {
       out->owner->range_known = 1;
       out->owner->lo = y->owner->lo;
@@ -871,7 +1057,7 @@ AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
       (void)read_exact_int(mask, mask->rank == 0 ? 0 : i, &rep);
       int64_t src_off = y->origin + (int64_t)i * y->stride[0];
       for (int64_t r = 0; r < rep; ++r)
-        memcpy(out->owner->data + (w++) * esz, y->owner->data + src_off, esz);
+        apl_copy_elem(y->elem, out->owner->data + (w++) * esz, y->owner->data + src_off);
     }
   } else {
     /* General multi-dimensional replicate along axis `ax`. */
@@ -887,7 +1073,7 @@ AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
           for (uint64_t j = 0; j < inner; ++j) {
             uint64_t src_lin = (o * len + i) * inner + j;
             uint64_t src_off = apl_linear_to_offset(y, src_lin);
-            memcpy(out->owner->data + (w++) * esz, y->owner->data + src_off, esz);
+            apl_copy_elem(y->elem, out->owner->data + (w++) * esz, y->owner->data + src_off);
           }
         }
       }
@@ -905,6 +1091,7 @@ AplStatus apl_op_compress(AplCtx *ctx, const AplArray *mask, const AplArray *y,
 
 typedef struct { int64_t v; uint64_t idx; } AplGradeI64;
 typedef struct { double  v; uint64_t idx; } AplGradeF64;
+typedef struct { const AplBig *v; uint64_t idx; } AplGradeBig;
 typedef struct {
   const AplArray *arr;
   uint64_t row_len;
@@ -915,25 +1102,35 @@ typedef struct {
 #define APL_GI64_DESC(a, b) ((a).v > (b).v)
 #define APL_GF64_ASC(a, b)  ((a).v < (b).v)
 #define APL_GF64_DESC(a, b) ((a).v > (b).v)
+#define APL_GBIG_ASC(a, b)  (apl_big_cmp((a).v, (b).v) < 0)
+#define APL_GBIG_DESC(a, b) (apl_big_cmp((a).v, (b).v) > 0)
 
 static inline int apl_grade_row_cmp(const AplGradeRow *a, const AplGradeRow *b) {
   const AplArray *arr = a->arr;
   uint64_t rl = a->row_len;
   uint64_t ba = a->idx * rl, bb = b->idx * rl;
   if (arr->elem == APL_F64) {
-    for (uint64_t j = 0; j < rl; ++j) {
-      double va = apl_read_f64_at(arr, (int64_t)apl_linear_to_offset(arr, ba + j));
-      double vb = apl_read_f64_at(arr, (int64_t)apl_linear_to_offset(arr, bb + j));
+    DOK(j, rl, {
+      double va = apl_read_f64_at(arr, APL_OFF(arr, ba + j));
+      double vb = apl_read_f64_at(arr, APL_OFF(arr, bb + j));
       if (va < vb) return -1;
       if (va > vb) return 1;
-    }
+    });
+  } else if (arr->elem == APL_BIG) {
+    DOK(j, rl, {
+      const AplBig *va = NULL, *vb = NULL;
+      memcpy(&va, arr->owner->data + APL_OFF(arr, ba + j), sizeof va);
+      memcpy(&vb, arr->owner->data + APL_OFF(arr, bb + j), sizeof vb);
+      int c = apl_big_cmp(va, vb);
+      if (c != 0) return c;
+    });
   } else {
-    for (uint64_t j = 0; j < rl; ++j) {
-      int64_t va = apl_read_i64_at(arr, (int64_t)apl_linear_to_offset(arr, ba + j));
-      int64_t vb = apl_read_i64_at(arr, (int64_t)apl_linear_to_offset(arr, bb + j));
+    DOK(j, rl, {
+      int64_t va = apl_read_i64_at(arr, APL_OFF(arr, ba + j));
+      int64_t vb = apl_read_i64_at(arr, APL_OFF(arr, bb + j));
       if (va < vb) return -1;
       if (va > vb) return 1;
-    }
+    });
   }
   return 0;
 }
@@ -945,17 +1142,19 @@ AIR_DEFINE_SORT(apl_sort_i64_asc,  AplGradeI64, APL_GI64_ASC)
 AIR_DEFINE_SORT(apl_sort_i64_desc, AplGradeI64, APL_GI64_DESC)
 AIR_DEFINE_SORT(apl_sort_f64_asc,  AplGradeF64, APL_GF64_ASC)
 AIR_DEFINE_SORT(apl_sort_f64_desc, AplGradeF64, APL_GF64_DESC)
+AIR_DEFINE_SORT(apl_sort_big_asc,  AplGradeBig, APL_GBIG_ASC)
+AIR_DEFINE_SORT(apl_sort_big_desc, AplGradeBig, APL_GBIG_DESC)
 AIR_DEFINE_SORT(apl_sort_row_asc,  AplGradeRow, APL_GROW_ASC)
 AIR_DEFINE_SORT(apl_sort_row_desc, AplGradeRow, APL_GROW_DESC)
 
 AplStatus apl_op_grade(AplCtx *ctx, const AplArray *y, bool descending,
                        AplArray *out) {
-  if (y->rank == 0)
-    return apl_set_err(ctx, APL_ERR_RANK, "RANK ERROR: grade requires rank >= 1");
+  CHECK(y->rank > 0, APL_ERR_RANK, "RANK ERROR: grade requires rank >= 1");
+  CHECK(y->elem != APL_C128 && y->elem != APL_BOX, APL_ERR_DOMAIN,
+        "DOMAIN ERROR: grade requires ordered real, integer, or character elements");
   uint64_t n = y->extent[0];
   uint64_t ext[1] = {n};
-  AplStatus st = apl_alloc(ctx, APL_I64, 1, ext, out);
-  if (st != APL_OK) return st;
+  TRY(apl_alloc(ctx, APL_I64, 1, ext, out));
   if (n == 0) return APL_OK;
   int64_t *dst = (int64_t *)out->owner->data;
   int64_t io = (int64_t)ctx->io;
@@ -964,31 +1163,40 @@ AplStatus apl_op_grade(AplCtx *ctx, const AplArray *y, bool descending,
     if (y->elem == APL_F64) {
       AplGradeF64 *tmp = (AplGradeF64 *)malloc((size_t)n * sizeof *tmp);
       if (!tmp) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
-      for (uint64_t i = 0; i < n; ++i)
-        tmp[i] = (AplGradeF64){apl_read_f64_at(y, (int64_t)apl_linear_to_offset(y, i)), i};
+      DO(n, tmp[i] = (AplGradeF64){apl_read_f64_at(y, APL_OFF(y, i)), i});
       if (descending) apl_sort_f64_desc(tmp, (size_t)n);
       else apl_sort_f64_asc(tmp, (size_t)n);
-      for (uint64_t i = 0; i < n; ++i) dst[i] = (int64_t)tmp[i].idx + io;
+      DO(n, dst[i] = (int64_t)tmp[i].idx + io);
+      free(tmp);
+    } else if (y->elem == APL_BIG) {
+      AplGradeBig *tmp = (AplGradeBig *)malloc((size_t)n * sizeof *tmp);
+      if (!tmp) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
+      DO(n, {
+        const AplBig *bp = NULL;
+        memcpy(&bp, y->owner->data + APL_OFF(y, i), sizeof bp);
+        tmp[i] = (AplGradeBig){bp, i};
+      });
+      if (descending) apl_sort_big_desc(tmp, (size_t)n);
+      else apl_sort_big_asc(tmp, (size_t)n);
+      DO(n, dst[i] = (int64_t)tmp[i].idx + io);
       free(tmp);
     } else {
       AplGradeI64 *tmp = (AplGradeI64 *)malloc((size_t)n * sizeof *tmp);
       if (!tmp) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
-      for (uint64_t i = 0; i < n; ++i)
-        tmp[i] = (AplGradeI64){apl_read_i64_at(y, (int64_t)apl_linear_to_offset(y, i)), i};
+      DO(n, tmp[i] = (AplGradeI64){apl_read_i64_at(y, APL_OFF(y, i)), i});
       if (descending) apl_sort_i64_desc(tmp, (size_t)n);
       else apl_sort_i64_asc(tmp, (size_t)n);
-      for (uint64_t i = 0; i < n; ++i) dst[i] = (int64_t)tmp[i].idx + io;
+      DO(n, dst[i] = (int64_t)tmp[i].idx + io);
       free(tmp);
     }
   } else {
     uint64_t row_len = y->count / n;
     AplGradeRow *tmp = (AplGradeRow *)malloc((size_t)n * sizeof *tmp);
     if (!tmp) { apl_release(out); return apl_set_err(ctx, APL_ERR_OOM, "WS FULL"); }
-    for (uint64_t i = 0; i < n; ++i)
-      tmp[i] = (AplGradeRow){y, row_len, i};
+    DO(n, tmp[i] = (AplGradeRow){y, row_len, i});
     if (descending) apl_sort_row_desc(tmp, (size_t)n);
     else apl_sort_row_asc(tmp, (size_t)n);
-    for (uint64_t i = 0; i < n; ++i) dst[i] = (int64_t)tmp[i].idx + io;
+    DO(n, dst[i] = (int64_t)tmp[i].idx + io);
     free(tmp);
   }
   out->owner->range_known = 1;
@@ -1034,15 +1242,49 @@ AplStatus apl_op_index_of(AplCtx *ctx, const AplArray *x, const AplArray *y,
   int64_t miss = (int64_t)nx + io;
 
   if (nx == 0) {
-    for (uint64_t i = 0; i < y->count; ++i) dst[i] = miss;
+    DO(y->count, dst[i] = miss);
     out->owner->range_known = 1;
     out->owner->lo = miss;
     out->owner->hi = miss;
     return APL_OK;
   }
 
-  /* Integer-exact mode when neither operand is F64; otherwise canonical double
-   * bits so 3 and 3.0 match identically. */
+  /* Disjoint char vs numeric domains can never match. */
+  if ((x->elem == APL_CHAR) != (y->elem == APL_CHAR) &&
+      x->elem != APL_BOX && y->elem != APL_BOX) {
+    DO(y->count, dst[i] = miss);
+    out->owner->range_known = 1;
+    out->owner->lo = miss;
+    out->owner->hi = miss;
+    return APL_OK;
+  }
+
+  /* General fallback for nested boxes, complex, bignums, or tolerant F64 ⎕CT > 0. */
+  bool exact_fast =
+      (x->elem == APL_BOOL || x->elem == APL_I64 || x->elem == APL_CHAR ||
+       (x->elem == APL_F64 && ctx->ct == 0.0)) &&
+      (y->elem == APL_BOOL || y->elem == APL_I64 || y->elem == APL_CHAR ||
+       (y->elem == APL_F64 && ctx->ct == 0.0));
+  if (!exact_fast) {
+    DO(y->count, {
+      int64_t oy = APL_OFF(y, i);
+      int64_t found = miss;
+      DOK(j, nx, {
+        if (apl_elems_equal(x, APL_OFF(x, j), y, oy, ctx->ct)) {
+          found = (int64_t)j + io;
+          break;
+        }
+      });
+      dst[i] = found;
+    });
+    out->owner->range_known = 1;
+    out->owner->lo = io;
+    out->owner->hi = miss;
+    return APL_OK;
+  }
+
+  /* Integer/char-exact mode when neither operand is F64; otherwise canonical
+   * double bits (ct == 0) so 3 and 3.0 match identically. */
   bool int_mode = (x->elem != APL_F64 && y->elem != APL_F64);
 
   /* Flat power-of-2 open-addressed hash table (<= 50% load) guarded by an array
@@ -1111,12 +1353,53 @@ AplStatus apl_op_index_of(AplCtx *ctx, const AplArray *x, const AplArray *y,
   return APL_OK;
 }
 
+static void put_utf8_cp(FILE *out, uint32_t cp) {
+  if (cp < 0x80) {
+    fputc((int)cp, out);
+  } else if (cp < 0x800) {
+    fputc((int)(0xC0 | (cp >> 6)), out);
+    fputc((int)(0x80 | (cp & 0x3F)), out);
+  } else if (cp < 0x10000) {
+    fputc((int)(0xE0 | (cp >> 12)), out);
+    fputc((int)(0x80 | ((cp >> 6) & 0x3F)), out);
+    fputc((int)(0x80 | (cp & 0x3F)), out);
+  } else {
+    fputc((int)(0xF0 | (cp >> 18)), out);
+    fputc((int)(0x80 | ((cp >> 12) & 0x3F)), out);
+    fputc((int)(0x80 | ((cp >> 6) & 0x3F)), out);
+    fputc((int)(0x80 | (cp & 0x3F)), out);
+  }
+}
+
+static void print_f64_val(FILE *out, double v) {
+  if (v == 0.0 && signbit(v)) fputs("¯0", out);
+  else if (v < 0.0) fprintf(out, "¯%.10g", -v);
+  else fprintf(out, "%.10g", v);
+}
+
+static void print_compact_array(FILE *out, const AplArray *a);
+
 static void print_elem(FILE *out, const AplArray *a, int64_t off) {
-  if (a->elem == APL_F64) {
-    double v = apl_read_f64_at(a, off);
-    if (v == 0.0 && signbit(v)) fputs("¯0", out);
-    else if (v < 0.0) fprintf(out, "¯%.10g", -v);
-    else fprintf(out, "%.10g", v);
+  if (a->elem == APL_CHAR) {
+    uint32_t cp = 0; memcpy(&cp, a->owner->data + off, 4);
+    put_utf8_cp(out, cp);
+  } else if (a->elem == APL_F64) {
+    print_f64_val(out, apl_read_f64_at(a, off));
+  } else if (a->elem == APL_C128) {
+    AplC128 c = apl_read_c128_at(a, off);
+    print_f64_val(out, c.re);
+    if (c.im != 0.0) {
+      fputc('J', out);
+      print_f64_val(out, c.im);
+    }
+  } else if (a->elem == APL_BIG) {
+    const AplBig *b = NULL; memcpy(&b, a->owner->data + off, sizeof b);
+    apl_big_print(out, b);
+  } else if (a->elem == APL_BOX) {
+    const AplArray *inner = (const AplArray *)(a->owner->data + off);
+    fputc('[', out);
+    print_compact_array(out, inner);
+    fputc(']', out);
   } else {
     int64_t v = apl_read_i64_at(a, off);
     if (v < 0) fprintf(out, "¯%llu", (unsigned long long)(-(uint64_t)v));
@@ -1124,9 +1407,76 @@ static void print_elem(FILE *out, const AplArray *a, int64_t off) {
   }
 }
 
+static void print_compact_array(FILE *out, const AplArray *a) {
+  if (a->count == 0) {
+    fputs(a->elem == APL_CHAR ? "''" : "⍬", out);
+    return;
+  }
+  if (a->elem == APL_CHAR) {
+    DO(a->count, print_elem(out, a, APL_OFF(a, i)));
+    return;
+  }
+  DO(a->count, {
+    if (i > 0) fputc(' ', out);
+    print_elem(out, a, APL_OFF(a, i));
+  });
+}
+
+/* Measure UTF-8 visual width of a string for Unicode box drawing. */
+static size_t box_utf8_cols(const char *s) {
+  size_t c = 0;
+  for (; *s; ++s) if (((unsigned char)*s & 0xC0) != 0x80) c++;
+  return c;
+}
+
+static void print_boxed_1d(FILE *out, const AplArray *a) {
+  uint64_t n = a->count;
+  char **cells = (char **)calloc((size_t)n, sizeof(char *));
+  size_t *widths = (size_t *)calloc((size_t)n, sizeof(size_t));
+  if (!cells || !widths) { free(cells); free(widths); return; }
+  DO(n, {
+    size_t sz = 0;
+    FILE *mf = open_memstream(&cells[i], &sz);
+    if (mf) {
+      const AplArray *inner = (const AplArray *)(a->owner->data + APL_OFF(a, i));
+      print_compact_array(mf, inner);
+      fclose(mf);
+    }
+    widths[i] = cells[i] ? box_utf8_cols(cells[i]) : 0;
+    if (widths[i] == 0) widths[i] = 1;
+  });
+  /* Top border: ┌───┬───┐ */
+  fputs("┌", out);
+  DO(n, {
+    if (i > 0) fputs("┬", out);
+    DOK(k, widths[i] + 2, fputs("─", out));
+  });
+  fputs("┐\n│", out);
+  DO(n, {
+    if (i > 0) fputs("│", out);
+    fputc(' ', out);
+    if (cells[i]) fputs(cells[i], out);
+    size_t w = cells[i] ? box_utf8_cols(cells[i]) : 0;
+    DOK(k, widths[i] - w + 1, fputc(' ', out));
+  });
+  fputs("│\n└", out);
+  DO(n, {
+    if (i > 0) fputs("┴", out);
+    DOK(k, widths[i] + 2, fputs("─", out));
+  });
+  fputs("┘\n", out);
+  DO(n, free(cells[i]));
+  free(cells);
+  free(widths);
+}
+
 void apl_print(FILE *out, const AplArray *a) {
   if (a->count == 0) {
     fputc('\n', out);
+    return;
+  }
+  if (a->elem == APL_BOX && a->rank <= 1) {
+    print_boxed_1d(out, a);
     return;
   }
   if (a->rank == 0) {
@@ -1137,13 +1487,13 @@ void apl_print(FILE *out, const AplArray *a) {
   uint64_t cols = a->extent[a->rank - 1];
   uint64_t rows = a->count / cols;
   uint64_t plane = a->rank >= 2 ? a->extent[a->rank - 2] : rows;
-  for (uint64_t r = 0; r < rows; ++r) {
+  bool is_char = (a->elem == APL_CHAR);
+  DOK(r, rows, {
     if (a->rank >= 3 && r > 0 && (r % plane) == 0) fputc('\n', out);
-    for (uint64_t c = 0; c < cols; ++c) {
-      if (c > 0) fputc(' ', out);
-      int64_t off = (int64_t)apl_linear_to_offset(a, r * cols + c);
-      print_elem(out, a, off);
-    }
+    DOK(c, cols, {
+      if (c > 0 && !is_char) fputc(' ', out);
+      print_elem(out, a, APL_OFF(a, r * cols + c));
+    });
     fputc('\n', out);
-  }
+  });
 }
