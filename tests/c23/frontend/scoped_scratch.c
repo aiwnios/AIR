@@ -1,0 +1,105 @@
+/* Exercise the production scoped planner in isolation with real CIR records.
+ * Only its private scratch allocator is wrapped, so failure ordinals cannot
+ * accidentally hit earlier frontend allocations. */
+#include "cir.h"
+#include "air/ir.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define CHECK(x) do { if(!(x)){fprintf(stderr,"%d: %s\n",__LINE__,#x);exit(1);} } while(0)
+typedef struct {
+  unsigned block,entry_writer;
+  uint8_t private_bytes;
+  bool exported,virtual_local;
+  CirType type;
+} Value;
+typedef struct {
+  const CirFn *src;
+  Value *values;
+  struct {uint32_t x64_opt_flags;} f;
+  unsigned promoted_locals,inner_promoted,dispatch_promoted;
+  bool dispatch_homes,block_provenance,indirect_mem2reg,indirect_ssa,inner_mem2reg;
+  uint8_t *inline_local;
+} Fn;
+static bool same_forwarded_type(CirType a,CirType b){
+  return a.kind==b.kind&&a.bits==b.bits&&a.size==b.size&&a.flags==b.flags;
+}
+static unsigned attempts,live,fail;
+static size_t requested;
+static void *tracked_calloc(size_t n,size_t width){
+  ++attempts;
+  if(fail==attempts)return NULL;
+  void *p=calloc(n,width);if(p){++live;requested+=n*width;}return p;
+}
+static void tracked_free(void *p){if(p){CHECK(live);--live;}free(p);}
+#define calloc tracked_calloc
+#define free tracked_free
+#include "cir_air_scoped_mem2reg.inc"
+#undef calloc
+#undef free
+static CirType word={.kind=CIR_INT,.bits=32,.size=4,.align=4};
+static void reset(unsigned failure){CHECK(!live);attempts=0;requested=0;fail=failure;}
+static void entry_case(unsigned n,unsigned highest,unsigned failure,bool split){
+  unsigned max=highest?65536:2*n+2;
+  Value *values=calloc(max,sizeof *values);
+  CirInst *stores=calloc(n+1,sizeof *stores),*loads=calloc(n+1,sizeof *loads);
+  CHECK(values&&stores&&loads);
+  values[highest?1:n+1].type=word;
+  for(unsigned j=0;j<n;++j){
+    unsigned id=highest?65535:j+1;
+    values[id]=(Value){.block=1,.private_bytes=4,.exported=true};
+    stores[j]=(CirInst){.op=CIR_STORE,.a=id,.b=highest?1:n+1,.type=word};
+    loads[j]=(CirInst){.op=CIR_LOAD,.id=highest?2:n+2+j,.a=id,.type=word};
+  }
+  stores[n]=(CirInst){.op=CIR_JUMP,.yes=2};
+  loads[n]=(CirInst){.op=CIR_RETURN};
+  CirBlock blocks[]={{stores,n+1,n+1},{loads,n+1,n+1}};
+  CirFn fn={.blocks=blocks,.len=2,.next_id=max};
+  Fn s={.src=&fn,.values=values};
+  reset(failure);plan_scoped_mem2reg(&s);
+  unsigned want=n>2048||failure||!split?0:n;
+  CHECK(s.promoted_locals==want);CHECK(!live);
+  CHECK(attempts==(n&&n<=2048?1:0));
+  for(unsigned j=0;j<n;++j)CHECK(values[highest?65535:j+1].virtual_local==(want!=0));
+  if(n<=64&&!highest&&n&&!failure)CHECK(requested<8192);
+  free(stores);free(loads);free(values);
+}
+static void inner_case(unsigned failure){
+  Value v[7]={0};v[1]=(Value){.block=1,.private_bytes=4,.exported=true};
+  v[2]=(Value){.block=2,.private_bytes=4,.exported=true};v[3].type=word;
+  CirInst a[]={{.op=CIR_STORE,.a=1,.b=3,.type=word},{.op=CIR_JUMP,.yes=2}};
+  CirInst b[]={{.op=CIR_LOCAL,.id=2},{.op=CIR_STORE,.a=2,.b=3,.type=word},{.op=CIR_JUMP,.yes=3}};
+  CirInst c[]={{.op=CIR_LOAD,.a=1,.id=4,.type=word},{.op=CIR_LOAD,.a=2,.id=5,.type=word},{.op=CIR_RETURN}};
+  CirBlock blocks[]={{a,2,2},{b,3,3},{c,3,3}};
+  CirFn fn={.blocks=blocks,.len=3,.next_id=7};
+  Fn s={.src=&fn,.values=v,.inner_mem2reg=true};
+  reset(failure);plan_scoped_mem2reg(&s);
+  CHECK(s.promoted_locals==(failure==1?0:failure==2?1:2));
+  CHECK(s.inner_promoted==(failure?0:1));
+  CHECK(v[1].virtual_local==(failure!=1));CHECK(v[2].virtual_local==(!failure));
+  CHECK(attempts==(failure==1?1:2));CHECK(!live);
+}
+static void edge_case(unsigned cases,bool bad_target){
+  CirSwitchCase *rows=calloc(cases,sizeof *rows);CHECK(rows);
+  for(unsigned i=0;i<cases;i++)rows[i]=(CirSwitchCase){.key=i,.target=2};
+  if(bad_target)rows[cases-1].target=3;
+  CirSwitch dispatch={.fallback=2,.count=cases,.cases=rows};
+  Value v[5]={0};v[1]=(Value){.block=1,.private_bytes=4,.exported=true};v[2].type=word;
+  CirInst a[]={{.op=CIR_STORE,.a=1,.b=2,.type=word},{.op=CIR_SWITCH,.dispatch=&dispatch}};
+  CirInst b[]={{.op=CIR_LOAD,.a=1,.id=3,.type=word},{.op=CIR_RETURN}};
+  CirBlock blocks[]={{a,2,2},{b,2,2}};
+  CirFn fn={.blocks=blocks,.len=2,.next_id=5};
+  Fn s={.src=&fn,.values=v};
+  reset(0);plan_scoped_mem2reg(&s);
+  CHECK(s.promoted_locals==(cases<4096&&!bad_target?1:0));
+  CHECK(attempts==(cases<4096?1:0));CHECK(!live);
+  free(rows);
+}
+int main(void){
+  const unsigned counts[]={0,1,63,64,65,127,128,129,2047,2048,2049};
+  for(unsigned i=0;i<sizeof counts/sizeof *counts;i++)entry_case(counts[i],0,0,true);
+  entry_case(1,1,0,true);entry_case(65,0,1,true);
+  inner_case(0);inner_case(1);inner_case(2);
+  edge_case(4095,false);edge_case(4096,false);edge_case(10,true);
+  puts("scoped scratch: exact cohort/word/edge limits and two allocation failures passed");
+}

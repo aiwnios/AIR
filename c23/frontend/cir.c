@@ -78,6 +78,14 @@ CirId cir_block(CirFn *f) {
 static bool terminator(CirOp op) {
   return (op>=CIR_JUMP&&op<=CIR_UNREACHABLE)||op==CIR_INDIRECT_JUMP||op==CIR_SWITCH||op==CIR_SOURCE_UNREACHABLE;
 }
+/* A block which starts with a terminator is already closed; only entry
+   locals may be inserted before an existing terminator. Load/local-leading
+   blocks usually grow beyond four instructions on real C translation units.
+   Keep the old small reserve for other shapes. */
+static size_t first_block_capacity(CirId block,CirOp first){
+  if(block!=1&&terminator(first))return 1;
+  return first==CIR_LOAD||first==CIR_LOCAL?8:4;
+}
 
 CirCall *cir_call_alloc(size_t nargs, size_t nfixed, bool with_types) {
   if (nargs > UINT32_MAX || nfixed > nargs) fe_error((SrcLoc){0}, "CIR: too many call arguments");
@@ -113,7 +121,7 @@ CirId cir_push(CirFn *f, CirId block, CirInst inst) {
   if (value && f->next_id==UINT_MAX) fe_error(inst.loc,"CIR: too many values");
   inst.id=value ? f->next_id++ : 0;
   if(b->len==b->cap){
-    size_t n=b->cap?b->cap*2:4;
+    size_t n=b->cap?b->cap*2:first_block_capacity(block,inst.op);
     if(b->cap>SIZE_MAX/2||n>SIZE_MAX/sizeof *b->inst)fe_error(inst.loc,"CIR: vector size overflow");
     void *p=realloc(b->inst,n*sizeof *b->inst);
     if(!p)fe_error(inst.loc,"CIR: out of memory");
@@ -132,7 +140,7 @@ CirId cir_push_entry_local(CirFn *f, CirInst inst) {
   if (f->next_id==UINT_MAX) fe_error(inst.loc,"CIR: too many values");
   inst.id=f->next_id++;
   if(b->len==b->cap){
-    size_t n=b->cap?b->cap*2:4;
+    size_t n=b->cap?b->cap*2:first_block_capacity(1,inst.op);
     if(b->cap>SIZE_MAX/2||n>SIZE_MAX/sizeof *b->inst)fe_error(inst.loc,"CIR: vector size overflow");
     void *p=realloc(b->inst,n*sizeof *b->inst);
     if(!p)fe_error(inst.loc,"CIR: out of memory");

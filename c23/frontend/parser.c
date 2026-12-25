@@ -49,8 +49,13 @@ typedef struct InlineStorage InlineStorage;
 typedef struct UnusedConst UnusedConst;
 struct UnusedConst { Var *var; SrcLoc loc; UnusedConst *next; };
 enum { UNUSED_CONST_RECORDED = 1u<<8 };
+enum { BINDING_BLOCK_N=256 };
+typedef struct BindingBlock { struct BindingBlock *next; Binding nodes[BINDING_BLOCK_N]; } BindingBlock;
 typedef struct {
   Bindings linkage;
+  BindingBlock *binding_blocks;
+  unsigned binding_used;
+  Scope *free_scopes;
   InlineStorage *inline_storage;
   UnusedConst *unused_consts;
   unsigned loop_depth, unique;
@@ -131,14 +136,21 @@ static void free_binding_indexes(Bindings *table) {
   free(table->ordered);
   free(table->expanded);
 }
-static Binding *bind(Bindings *table,const char *name) {
+static Binding *new_binding(Context *ctx) {
+  if(!ctx->binding_blocks||ctx->binding_used==BINDING_BLOCK_N){
+    BindingBlock *block=fe_alloc(sizeof *block);
+    block->next=ctx->binding_blocks;ctx->binding_blocks=block;ctx->binding_used=0;
+  }
+  return &ctx->binding_blocks->nodes[ctx->binding_used++];
+}
+static Binding *bind(Context *ctx,Bindings *table,const char *name) {
   uint32_t h=fe_name_hash(name);
   Binding *b=find_hashed(table,name,h);
   if(b)return b;
   if(!table->ordered&&table->count==SMALL_BINDINGS)promote_bindings(table);
   if(table->count>=(table->capacity?table->capacity:BUCKETS*2))grow_bindings(table);
   unsigned i=h&(BUCKETS-1);
-  b=fe_alloc(sizeof(*b));b->name=name;b->hash=h;
+  b=new_binding(ctx);b->name=name;b->hash=h;
   if(table->ordered){
     b->next=table->ordered[i];table->ordered[i]=b;
   }else{
@@ -162,9 +174,12 @@ static Scope *root(Parser *p) {
   return s;
 }
 void p_enter(Parser *p) {
-  Scope *s=fe_alloc(sizeof(*s)); s->parent=p->scope;
-  s->ctx=s->parent?s->parent->ctx:fe_alloc(sizeof(Context));
-  if (!s->parent) s->ctx->global_tail=&p->globals; else s->vm=s->parent->vm;
+  Context *ctx=p->scope?p->scope->ctx:fe_alloc(sizeof(Context));
+  Scope *s=ctx->free_scopes;
+  if(s){ctx->free_scopes=s->parent;memset(s,0,sizeof *s);}
+  else s=fe_alloc(sizeof(*s));
+  s->parent=p->scope;s->ctx=ctx;
+  if (!s->parent) ctx->global_tail=&p->globals; else s->vm=s->parent->vm;
   p->scope=s;
 }
 bool p_file_scope(Parser *p) { return p->scope && !p->scope->parent; }
@@ -223,10 +238,23 @@ void p_leave(Parser *p) {
         fe_warn(a->loc,"'%s' defined but not used [-Wunused-const-variable=]",v->name);
       free(a);a=next;
     }
-    free_binding_indexes(&leaving->ctx->linkage);
-    free(leaving->ctx);
+    Context *ctx=leaving->ctx;
+    free_binding_indexes(&ctx->linkage);
+    while(ctx->binding_blocks){
+      BindingBlock *next=ctx->binding_blocks->next;
+      free(ctx->binding_blocks);ctx->binding_blocks=next;
+    }
+    while(ctx->free_scopes){
+      Scope *next=ctx->free_scopes->parent;
+      free(ctx->free_scopes);ctx->free_scopes=next;
+    }
+    free(ctx);free(leaving);
+  }else{
+    /* Namespace indexes and AST-independent warnings have been consumed.
+       Recycle the inactive Scope at the next sibling block. */
+    leaving->parent=leaving->ctx->free_scopes;
+    leaving->ctx->free_scopes=leaving;
   }
-  free(leaving);
 }
 Var *p_lookup(Parser *p,const char *name) {
   uint32_t h=fe_name_hash(name);
@@ -252,7 +280,7 @@ void p_bind(Parser *p,Var *v) {
   if (!v->name) fe_error(v->loc,"declaration requires a name");
   Binding *old=find(&p->scope->names,v->name);
   if (old && old->var!=v) fe_error(v->loc,"redeclaration of '%s' in the same scope",v->name);
-  bind(&p->scope->names,v->name)->var=v;
+  bind(p->scope->ctx,&p->scope->names,v->name)->var=v;
 }
 void p_bind_enumerator(Parser *p,Var *v) {
   Binding *old=find(&p->scope->names,v->name);
@@ -263,7 +291,7 @@ void p_bind_enumerator(Parser *p,Var *v) {
     fe_note(old->var->loc,"previous declaration of '%s'",v->name);
     return;
   }
-  bind(&p->scope->names,v->name)->var=v;
+  bind(p->scope->ctx,&p->scope->names,v->name)->var=v;
 }
 Type *p_tag(Parser *p,const char *name) {
   uint32_t h=fe_name_hash(name);
@@ -273,17 +301,22 @@ Type *p_tag(Parser *p,const char *name) {
   return NULL;
 }
 void p_bind_tag(Parser *p,const char *name,Type *t) {
-  bind(&p->scope->tags,name)->tag=t;
+  bind(p->scope->ctx,&p->scope->tags,name)->tag=t;
 }
 Type *p_current_tag(Parser *p,const char *name) {
   Binding *b=find(&p->scope->tags,name); return b?b->tag:NULL;
 }
 
 static Stmt *statement(StmtKind k,SrcLoc l) {
-  Stmt *s=fe_alloc(sizeof(*s)); s->kind=k; s->loc=l; return s;
+  /* Same stable TU-lifetime policy as Expr and Type slabs. */
+  static Stmt *next;static unsigned left;
+  if(!left){left=256;next=fe_alloc(left*sizeof *next);}
+  Stmt *s=next++;--left;s->kind=k;s->loc=l;return s;
 }
 static Var *variable(VarKind k,const char *name,Type *t,SrcLoc l) {
-  Var *v=fe_alloc(sizeof(*v)); v->kind=k; v->name=name; v->type=t; v->loc=l; v->link_alignment=t?t->align:0; return v;
+  static Var *next;static unsigned left;
+  if(!left){left=128;next=fe_alloc(left*sizeof *next);}
+  Var *v=next++;--left;v->kind=k;v->name=name;v->type=t;v->loc=l;v->link_alignment=t?t->align:0;return v;
 }
 static void append_global(Parser *p,Var *v) {
   Context *ctx=p->scope->ctx; *ctx->global_tail=v; ctx->global_tail=&v->next;
@@ -317,13 +350,13 @@ static Var *global(Parser *p,VarKind k,const char *name,Type *t,SrcLoc loc,unsig
     unsigned effects=v->type->fn_effects|t->fn_effects;
     if ((v->type->incomplete && !t->incomplete) || (k==V_FUNCTION && t->prototype && (!v->defined || !v->type->prototype))) v->type=t;
     if(k==V_FUNCTION)v->type=fe_function_effects(v->type,effects);
-    if (p->scope==file) bind(&file->names,name)->var=v;
+    if (p->scope==file) bind(file->ctx,&file->names,name)->var=v;
     return v;
   }
   Var *v=variable(k,name,t,loc);
   v->internal=!!(sc&SC_STATIC); v->external=true; v->tls=!!(sc&SC_TLS);
-  bind(&p->scope->ctx->linkage,name)->var=v;
-  if (p->scope==file) bind(&file->names,name)->var=v;
+  bind(p->scope->ctx,&p->scope->ctx->linkage,name)->var=v;
+  if (p->scope==file) bind(file->ctx,&file->names,name)->var=v;
   append_global(p,v); return v;
 }
 /* GNU89 treats a call to an undeclared name as if the innermost
@@ -339,7 +372,7 @@ Var *p_implicit_function(Parser *p,Tok name,Type **view) {
     fe_group_warn(name.loc,p->options->implicit_function_severity,
                   "implicit declaration of function '%s' [-Wimplicit-function-declaration]",name.text);
   p_bind(p,v);
-  bind(&p->scope->names,name.text)->declaration_type=t;
+  bind(p->scope->ctx,&p->scope->names,name.text)->declaration_type=t;
   *view=t;
   return v;
 }
@@ -686,7 +719,7 @@ static void bind_global_rsp(Parser *p,const char *name,Type *t,FeAttrs *attrs,Sr
   p_bind(p,v);
   /* Keep same-TU conflicting extern declarations visible to global(), but
      deliberately do not append any relocatable symbol or static storage. */
-  bind(&p->scope->ctx->linkage,name)->var=v;
+  bind(p->scope->ctx,&p->scope->ctx->linkage,name)->var=v;
 }
 /* Once an inferred declarator has a constraint error, do not bind any
    guessed type. Synchronize at a declaration end, respecting initializer

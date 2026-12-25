@@ -11,7 +11,7 @@ static void plan_scoped_mem2reg(Fn *s) {
   typedef struct {
     unsigned succ, pred;
     bool reached;
-    Bits defs, needs, out, live;
+    uint64_t *defs,*needs,*out,*live;
   } BlockInfo;
   typedef struct {
     Value *v;
@@ -22,48 +22,97 @@ static void plan_scoped_mem2reg(Fn *s) {
   } Slot;
   const CirFn *c=s->src;
   if(c->len<2||c->len>MAX_BLOCKS||c->next_id>MAX_VALUES)return;
-  BlockInfo *blocks=calloc(c->len,sizeof *blocks);
-  Edge *edges=calloc(MAX_EDGES+1,sizeof *edges);
-  unsigned *by_id=calloc(c->next_id,sizeof *by_id), *queue=calloc(c->len,sizeof *queue);
-  Slot *slots=calloc(MAX_SLOTS+1,sizeof *slots);
+  /* Enumerate precisely the same entry-first cohort before acquiring any
+     scratch. No private candidate means no planner allocations at all.
+     A value ID is <=65535 and the slot budget is <=2048. */
+  uint16_t ids[MAX_SLOTS];
   unsigned count=0,nedges=0,nindirect=0;
+  for(unsigned id=1;id<c->next_id;++id){
+    Value *v=&s->values[id];
+    if(!v->private_bytes||v->entry_writer||v->block!=1)continue;
+    if(count==MAX_SLOTS)return;
+    ids[count++]=(uint16_t)id;
+  }
+  unsigned entry_count=count;
+  if(s->inner_mem2reg||s->inline_local)
+    for(unsigned id=1;id<c->next_id&&count<MAX_SLOTS;++id){
+      Value *v=&s->values[id];
+      if(!v->private_bytes||v->entry_writer||v->block<=1||
+         (!s->inner_mem2reg&&!s->inline_local[id]))continue;
+      ids[count++]=(uint16_t)id;
+    }
+  if(!count)return;
+  unsigned edge_capacity=0;
+  for(unsigned b=0;b<c->len;++b){
+    const CirBlock *cb=&c->blocks[b];
+    if(!cb->len)return;
+    const CirInst *term=&cb->inst[cb->len-1];
+    unsigned n=0;
+    if(term->op==CIR_BRANCH)n=2;
+    else if(term->op==CIR_JUMP)n=1;
+    else if(term->op==CIR_SWITCH){
+      if(!term->dispatch||term->dispatch->count>=MAX_EDGES)return;
+      n=(unsigned)term->dispatch->count+1;
+    }else if(term->op==CIR_INDIRECT_JUMP){
+      if(!s->indirect_mem2reg)return;
+    }else if(term->op!=CIR_RETURN&&term->op!=CIR_UNREACHABLE&&term->op!=CIR_SOURCE_UNREACHABLE)return;
+    if(n>MAX_EDGES-edge_capacity)return;
+    edge_capacity+=n;
+  }
+  unsigned stride=(count+63)/64;
+  /* All extents are bounded above by the existing planner limits. Align
+     each region explicitly; one zeroed allocation covers all mandatory
+     scratch, including the liveness worklist. In the common <=64-slot
+     case each block now needs four words rather than 4*MAX_SLOTS/64. */
+  size_t size=0;
+#define SCOPED_REGION(type,name,n) \
+  size=(size+_Alignof(type)-1)/_Alignof(type)*_Alignof(type); \
+  size_t name##_off=size;size+=(size_t)(n)*sizeof(type)
+  SCOPED_REGION(BlockInfo,blocks,c->len);
+  SCOPED_REGION(Edge,edges,edge_capacity+1);
+  SCOPED_REGION(Slot,slots,count+1);
+  SCOPED_REGION(uint64_t,bits,c->len*stride*4);
+  SCOPED_REGION(uint16_t,by_id,c->next_id);
+  SCOPED_REGION(unsigned,queue,c->len);
+  SCOPED_REGION(unsigned,wq,c->len);
+  SCOPED_REGION(bool,queued,c->len);
+#undef SCOPED_REGION
+  unsigned char *scratch=calloc(1,size);
+  if(!scratch)return;
+  BlockInfo *blocks=(BlockInfo *)(scratch+blocks_off);
+  Edge *edges=(Edge *)(scratch+edges_off);
+  Slot *slots=(Slot *)(scratch+slots_off);
+  uint64_t *bits=(uint64_t *)(scratch+bits_off);
+  uint16_t *by_id=(uint16_t *)(scratch+by_id_off);
+  unsigned *queue=(unsigned *)(scratch+queue_off),*wq=(unsigned *)(scratch+wq_off);
+  bool *queued=(bool *)(scratch+queued_off);
+  for(unsigned b=0;b<c->len;++b){
+    blocks[b].defs=bits+(size_t)b*stride*4;
+    blocks[b].needs=blocks[b].defs+stride;
+    blocks[b].out=blocks[b].needs+stride;
+    blocks[b].live=blocks[b].out+stride;
+  }
   bool dispatch=false;
   unsigned indirect_src[MAX_BLOCKS];
   uint8_t indirect_dst[MAX_BLOCKS]={0};
   unsigned ntargets=0;
   Bits candidates={0},reads={0},inner={0};
-  Bits *birth=NULL;bool labelled=false;
-  if(!blocks||!edges||!by_id||!queue||!slots)goto done;
-  for(unsigned id=1;id<c->next_id;++id){
-    Value *v=&s->values[id];
-    if(!v->private_bytes||v->entry_writer||v->block!=1)continue;
-    if(count==MAX_SLOTS)goto done;
-    slots[++count].v=v;by_id[id]=count;
-    candidates[(count-1)/64]|=UINT64_C(1)<<((count-1)%64);
+  uint64_t *birth=NULL;bool labelled=false;
+  for(unsigned i=0;i<count;++i){
+    unsigned id=ids[i];
+    slots[i+1].v=&s->values[id];by_id[id]=(uint16_t)(i+1);
+    unsigned w=i/64;uint64_t bit=UINT64_C(1)<<(i%64);
+    candidates[w]|=bit;
+    if(i>=entry_count)inner[w]|=bit;
   }
-  /* Native C inlining creates a helper's local at the call site, often
-     in an outer loop. A physical-home identity in bb1 is not necessary:
-     what matters is that this dynamic initialization reaches every use.
-     Keep the old candidate budget first; an optional cohort cannot evict
-     an entry home when the planner reaches its cap. */
-  unsigned entry_count=count;
-  if(s->inner_mem2reg||s->inline_local){
-    for(unsigned id=1;id<c->next_id&&count<MAX_SLOTS;++id){
-      Value *v=&s->values[id];
-      if(!v->private_bytes||v->entry_writer||v->block<=1||
-         (!s->inner_mem2reg&&!s->inline_local[id]))continue;
-      slots[++count].v=v;by_id[id]=count;
-      unsigned w=(count-1)/64;uint64_t bit=UINT64_C(1)<<((count-1)%64);
-      inner[w]|=bit;candidates[w]|=bit;
-    }
-    if(count!=entry_count){
-      birth=calloc(c->len,sizeof *birth);
-      if(!birth){
-        /* Fail closed for optional homes; preserve entry-home planning. */
-        for(unsigned id=1;id<c->next_id;id++)if(by_id[id]>entry_count)by_id[id]=0;
-        count=entry_count;
-        for(unsigned w=0;w<WORDS;w++){candidates[w]&=~inner[w];inner[w]=0;}
-      }
+  if(count!=entry_count){
+    birth=calloc((size_t)c->len*stride,sizeof *birth);
+    if(!birth){
+      /* Fail closed for optional homes; preserve entry-home planning.
+         The already allocated stride remains a safe upper bound. */
+      for(unsigned i=entry_count;i<count;++i)by_id[ids[i]]=0;
+      count=entry_count;
+      for(unsigned w=0;w<WORDS;w++){candidates[w]&=~inner[w];inner[w]=0;}
     }
   }
   if(!count)goto done;
@@ -87,7 +136,7 @@ static void plan_scoped_mem2reg(Fn *s) {
       if(!s->indirect_mem2reg)goto done;
       indirect_src[nindirect++]=b;
     }else if(term->op!=CIR_RETURN&&term->op!=CIR_UNREACHABLE&&term->op!=CIR_SOURCE_UNREACHABLE)goto done;
-    if(n>MAX_EDGES-nedges)goto done;
+    if(n>edge_capacity-nedges)goto done;
     for(unsigned j=0;j<n;++j){
       unsigned target=term->op==CIR_SWITCH?(j?term->dispatch->cases[j-1].target:term->dispatch->fallback):
                       (j?term->no:term->yes);
@@ -124,9 +173,9 @@ static void plan_scoped_mem2reg(Fn *s) {
         if(i->type.abi||(i->op==CIR_STORE&&s->values[i->b].type.abi)){
           candidates[word]&=~bit;continue;
         }
-        if(b+1==slot->v->block&&!(birth[b][word]&bit)){
+        if(b+1==slot->v->block&&!(birth[(size_t)b*stride+word]&bit)){
           if(!slot->decl_seen||i->op!=CIR_STORE){candidates[word]&=~bit;continue;}
-          birth[b][word]|=bit;
+          birth[(size_t)b*stride+word]|=bit;
         }
       }
       if(s->dispatch_homes && slot->accesses<HOT_ACCESSES)++slot->accesses;
@@ -183,7 +232,7 @@ static void plan_scoped_mem2reg(Fn *s) {
            only its full initializer in the declaring block starts the
            lifetime. A different store cannot justify a bypassed entry. */
         uint64_t gen=g->defs[w];
-        if(birth)gen=(gen&~inner[w])|birth[queue[q]][w];
+        if(birth)gen=(gen&~inner[w])|birth[(size_t)queue[q]*stride+w];
         uint64_t out=in|gen;changed|=out!=g->out[w];g->out[w]=out;
       }
     }
@@ -202,7 +251,7 @@ static void plan_scoped_mem2reg(Fn *s) {
         if(blocks[edges[e].from].reached)in&=blocks[edges[e].from].out[w];
       if(precise&&indirect_reached&&b&&indirect_dst[b])in&=indirect_in[w];
       uint64_t needs=blocks[b].needs[w];
-      if(birth)needs|=inner[w]&blocks[b].defs[w]&~birth[b][w];
+      if(birth)needs|=inner[w]&blocks[b].defs[w]&~birth[(size_t)b*stride+w];
       candidates[w]&=~((needs&~in)|(!blocks[b].reached?blocks[b].defs[w]:0));
     }
   if(birth&&(nindirect||labelled))
@@ -219,9 +268,6 @@ static void plan_scoped_mem2reg(Fn *s) {
    * block visits; failing to converge disables promotion for this function. */
   Bits jump_live={0};
   {
-    unsigned *wq=malloc(nqueue*sizeof *wq);
-    bool *queued=calloc(c->len,sizeof *queued);
-    if(!wq||!queued){free(wq);free(queued);goto done;}
     unsigned nw=nqueue,remaining=MAX_PASSES*nqueue;
     for(unsigned q=0;q<nqueue;++q){wq[q]=queue[q];queued[queue[q]]=true;}
     while(nw&&remaining){
@@ -254,7 +300,6 @@ static void plan_scoped_mem2reg(Fn *s) {
         }
       }
     }
-    free(queued);free(wq);
     if(nw)goto done;
   }
   /* With computed gotos or any non-ms_abi target, the must-def closure above
@@ -307,7 +352,7 @@ static void plan_scoped_mem2reg(Fn *s) {
     if(!(bit&candidates[w])||(!relax_calls&&(bit&call_live[w])))continue;
     Value *v=slots[i].v;
     if(i>entry_count){
-      if(!birth||!(birth[v->block-1][w]&bit)||!slots[i].crosses_blocks||
+      if(!birth||!(birth[(size_t)(v->block-1)*stride+w]&bit)||!slots[i].crosses_blocks||
          !blocks[v->block-1].reached)continue;
       ++s->inner_promoted;
     }
@@ -315,5 +360,5 @@ static void plan_scoped_mem2reg(Fn *s) {
     s->promoted_locals++;
   }
 done:
-  free(birth);free(slots);free(queue);free(by_id);free(edges);free(blocks);
+  free(birth);free(scratch);
 }

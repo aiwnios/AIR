@@ -977,6 +977,15 @@ if(AIR_BUILD_TESTS)
       --cc "$<TARGET_FILE:airc23-fe>")
     add_test(NAME air_c23_macro_hash_index COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/hash_index.py" --cc "$<TARGET_FILE:airc23-fe>")
+    add_test(NAME air_c23_allocation_stage COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frontend/allocation_stage.py" "$<TARGET_FILE:aircc>")
+    add_test(NAME air_c23_macro_shape_scratch COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/frontend/macro_shape_scratch.py" "$<TARGET_FILE:aircc>")
+    add_executable(air_c23_scoped_scratch tests/c23/frontend/scoped_scratch.c)
+    target_include_directories(air_c23_scoped_scratch PRIVATE c23/frontend)
+    target_link_libraries(air_c23_scoped_scratch PRIVATE AIR::headers)
+    target_compile_features(air_c23_scoped_scratch PRIVATE c_std_11)
+    add_test(NAME air_c23_scoped_scratch COMMAND "$<TARGET_FILE:air_c23_scoped_scratch>")
     add_executable(air_c23_small_string tests/c23/frontend/small_string.c c23/frontend/common.c)
     target_include_directories(air_c23_small_string PRIVATE c23/frontend)
     target_link_libraries(air_c23_small_string PRIVATE AIR::headers)

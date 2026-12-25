@@ -27,6 +27,8 @@ typedef struct CRegion {
 typedef struct CDim { const Expr *expr; CV bound; struct CDim *next; } CDim;
 typedef struct CTypeEval { const Expr *expr; struct CTypeEval *next; } CTypeEval;
 typedef struct CHome {const Var *var;CV ptr,value;bool value_only,has_const;int64_t const_val;struct CHome *next;} CHome;
+enum { C_HOME_INLINE=16,C_HOME_BLOCK=128 };
+typedef struct CHomeBlock {struct CHomeBlock *next;CHome nodes[C_HOME_BLOCK];} CHomeBlock;
 #if AIR_EXPERIMENTAL_C23_HOME_VECTOR
 typedef struct {uintptr_t key;CHome *home;} CHomeEntry;
 static inline int chome_less(CHomeEntry a,CHomeEntry b){return a.key<b.key;}
@@ -62,6 +64,9 @@ typedef struct {
   const Var *unroll_index;
   int64_t unroll_value;
   unsigned *asmserial;Type *i64,*u64,*u8,*ptr,*boolean,*sint;CHome *homes;CLabel *labels;CSwitch *sw;
+  CHome *home_inline;
+  CHomeBlock *home_blocks;
+  unsigned home_inline_used,home_used;
 #if AIR_EXPERIMENTAL_C23_HOME_VECTOR
   size_t home_count,home_capacity,home_sorted;
   CHomeEntry *home_entries;
@@ -405,8 +410,25 @@ static CV chome_resolved(CL *c,const Var *v,const CHome *h){
 static CV chome(CL *c,const Var *v){
   return chome_resolved(c,v,v->local?cfind_home(c,v):NULL);
 }
+static CHome *chome_alloc(CL *c){
+  if(c->home_inline_used<C_HOME_INLINE)return &c->home_inline[c->home_inline_used++];
+  if(!c->home_blocks||c->home_used==C_HOME_BLOCK){
+    CHomeBlock *block=malloc(sizeof *block);
+    if(!block)fe_error(c->fn->loc,"out of memory");
+    block->next=c->home_blocks;c->home_blocks=block;c->home_used=0;
+  }
+  return &c->home_blocks->nodes[c->home_used++];
+}
+static void chome_dispose(CL *c){
+  /* The authoritative binding stack and optional sorted index are private
+     to this one lowering context. CIR stores the resolved IDs, not homes. */
+  while(c->home_blocks){
+    CHomeBlock *next=c->home_blocks->next;
+    free(c->home_blocks);c->home_blocks=next;
+  }
+}
 static void cbind_at(CL *c,Var *v,CV ptr){
-  CHome *h=fe_alloc(sizeof(*h));*h=(CHome){.var=v,.ptr=ptr,.next=c->homes};c->homes=h;
+  CHome *h=chome_alloc(c);*h=(CHome){.var=v,.ptr=ptr,.next=c->homes};c->homes=h;
 #if AIR_EXPERIMENTAL_C23_HOME_VECTOR
   chome_append(c,h);
 #endif
@@ -1124,7 +1146,8 @@ void fe_lower_cir(CirModule *m,Var *globals){
     if(v->lexical_owner)params[j++]=cir_type(pointer);
     for(Var *p=ft->params;p;p=p->next)params[j++]=cir_type(p->type->transparent_union?p->type->fields->type:
         ft->old_style?fe_default_arg_type(p->type):p->type);
-    CL c={.m=m,.fn=v,.callbacks=callbacks,.inline_budget=m->inline_small?4096u:512u,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
+    CHome inline_homes[C_HOME_INLINE];
+    CL c={.home_inline=inline_homes,.m=m,.fn=v,.callbacks=callbacks,.inline_budget=m->inline_small?4096u:512u,.asmserial=&asmserial,.i64=fe_integer(64,false,4),.u64=fe_integer(64,true,4),
       .u8=fe_integer(8,true,1),.ptr=pointer,.boolean=fe_basic(TY_BOOL,1),.sint=fe_integer(32,false,3)};
     c.unroll_budget=m->unroll_loops&&cunroll_eligible(v->body)?
       (m->unroll_budget?m->unroll_budget:96):0;
@@ -1192,6 +1215,7 @@ void fe_lower_cir(CirModule *m,Var *globals){
 #if AIR_EXPERIMENTAL_C23_HOME_VECTOR
     free(c.home_entries);
 #endif
+    chome_dispose(&c);
   }
   free(callbacks);
   cprivate_bool_branches(m);

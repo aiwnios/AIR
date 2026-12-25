@@ -1214,14 +1214,30 @@ struct Shape {
   bool unspecified,vararg,prototype,old_style,vla_star,prototype_vla_star,has_static,posit_params;
   size_t count; Expr *bound; Var *params; SrcLoc loc; Tok grouped_abi; Shape *next;
 };
+enum { SHAPE_INLINE=2,SHAPE_BLOCK=8 };
+typedef struct ShapeBlock {struct ShapeBlock *next;unsigned used;Shape nodes[SHAPE_BLOCK];} ShapeBlock;
 typedef struct {
-  Shape *head, **tail;
+  Shape *head, **tail,*inline_nodes;
+  unsigned inline_used;
+  ShapeBlock *blocks;
   Attrs attrs;
   FunctionEffectAttr *entity_effect_at;
   bool has_entity;
 } Chain;
 static Shape *append(Chain *s,TypeKind k,SrcLoc loc) {
-  Shape *d=fe_alloc(sizeof *d); *d=(Shape){.k=k,.loc=loc};
+  /* Declarator shapes are temporary; only their resolved types and AST
+     operands escape apply(). Keep shallow chains on the caller's stack. */
+  Shape *d;
+  if(s->inline_used<SHAPE_INLINE)d=&s->inline_nodes[s->inline_used++];
+  else{
+    if(!s->blocks||s->blocks->used==SHAPE_BLOCK){
+      ShapeBlock *block=malloc(sizeof *block);
+      if(!block)fe_error(loc,"out of memory");
+      block->used=0;block->next=s->blocks;s->blocks=block;
+    }
+    d=&s->blocks->nodes[s->blocks->used++];
+  }
+  *d=(Shape){.k=k,.loc=loc};
   *s->tail=d; s->tail=&d->next; return d;
 }
 Type *fe_adjust_parameter(Type *t){
@@ -1517,7 +1533,8 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
   parse_attributes(p,&prefix,false,NULL,&prefix.diagnostics,attrs_out?ALIAS_BRACKET_TYPE:ALIAS_TYPE);
   reject_standard_effects(p,prefix.standard_effect_at,EFFECT_IGNORED);
   prefix.standard_effects=0;prefix.standard_effect_at=NULL;
-  Chain c={.attrs=prefix,.has_entity=attrs_out!=NULL}; c.tail=&c.head; shape(p,&c,name,abstr);
+  Shape inline_shapes[SHAPE_INLINE];
+  Chain c={.inline_nodes=inline_shapes,.attrs=prefix,.has_entity=attrs_out!=NULL}; c.tail=&c.head; shape(p,&c,name,abstr);
   for(Shape *s=c.head;s;s=s->next)if(s->k==TY_ARRAY&&(!param||s!=c.head)){
     if(s->has_static)
       fe_semantic_error(s->loc,"'static' used in array declarator %s",
@@ -1545,6 +1562,7 @@ static Type *declarator_attrs(Parser *p,Type *base,const char **name,bool abstr,
   else fe_attr_validate(p,c.attrs.diagnostics,ATTR_TYPE_ONLY);
   c.attrs.diagnostics=NULL;
   Type *t=apply(c.head,base,p->options&&p->options->x64_default_ms_abi);
+  while(c.blocks){ShapeBlock *next=c.blocks->next;free(c.blocks);c.blocks=next;}
   /* The complete declarator distinguishes a function from an object which
      points to one. GNU aligned on a function is a separate extension. */
   if(t->kind==TY_FN&&c.attrs.standard_align.text)
