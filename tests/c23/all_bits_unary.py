@@ -32,6 +32,8 @@ long signed_complement(long,long), signed_negate(long,long);
 W narrow_xor(unsigned), narrow_mul(unsigned), shared(W,W*);
 W volatile_xor(volatile W*), volatile_mul(volatile W*);
 W guarded(W,W), call_negate(W);
+W dirty_xor(W), dirty_mul(W);
+__asm__(".text\n.globl dirty_xor\ndirty_xor: jmp narrow_xor\n.globl dirty_mul\ndirty_mul: jmp narrow_mul\n");
 static unsigned calls;
 W producer(W x) { ++calls; return x + 1; }
 int main(void) {
@@ -48,6 +50,7 @@ int main(void) {
             partial_xor(x)!=((x+17)^0xffffffffUL) ||
             partial_mul(x)!=(x+17)*0xffffffffUL ||
             narrow_xor(n)!=(W)~n || narrow_mul(n)!=(W)(0u-n) ||
+            dirty_xor(x)!=(W)~n || dirty_mul(x)!=(W)(0u-n) ||
             shared(x,&copy)!=0UL-x || copy!=x ||
             volatile_xor(&v)!=~0UL || volatile_mul(&v)!=0UL-x ||
             guarded(x,0)!=7 || guarded(x,y?y:1)!=0UL-x/(y?y:1) ||
@@ -81,10 +84,30 @@ def main(air, gcc):
             code = body(name)
             if not re.search(rf"\b{unary}[lq]?\s", code) or re.search(rf"\b{binary}[lq]?\s", code):
                 raise RuntimeError(f"{name}: retained binary form\n{code}")
-        for name, opcode in (("partial_xor", "xor"), ("partial_mul", "imul"),
-                             ("narrow_xor", "xor"), ("narrow_mul", "imul")):
+        for name, opcode in (("partial_xor", "xor"), ("partial_mul", "imul")):
             if not re.search(rf"\b{opcode}[lq]?\s", body(name)):
-                raise RuntimeError(f"{name}: lost the non-full-carrier binary operation")
+                raise RuntimeError(f"{name}: lost the full-width partial-mask binary operation")
+        for name, opcode, unary in (("narrow_xor","xor","not"),("narrow_mul","imul","neg")):
+            code=body(name)
+            # Narrow arithmetic may now use a full-width unary followed by
+            # mandatory dword normalization. The dirty-ABI oracle above
+            # independently checks that unspecified upper bits cannot escape.
+            if re.search(rf"\b{unary}[lq]?\s+%r",code):
+                if not re.search(rf"\b{unary}[lq]?\s+%r[^\n]*\n[^\n]*\bmov[l]?\s+%e\w+,%e\w+",code):
+                    raise RuntimeError(f"{name}: lost normalization after wide unary\n{code}")
+            elif not re.search(rf"\b{opcode}[lq]?\s",code):
+                raise RuntimeError(f"{name}: no narrow binary or normalized unary\n{code}")
+        # Preserve the old non-full-carrier negative fixture verbatim when
+        # low-bit operand lowering is explicitly disabled.
+        sp.run([air,"-std=gnu23","-O2","--no-air-lowbits-operands","-c","rules.c","-o","off.o"],
+               cwd=d,check=True,timeout=90)
+        off_dis=sp.check_output(["objdump","-d","--no-show-raw-insn","off.o"],cwd=d,text=True,timeout=30)
+        for name,opcode in (("narrow_xor","xor"),("narrow_mul","imul")):
+            off_body=off_dis.split(f"<{name}>:\n",1)[1].split("\n\n",1)[0]
+            if not re.search(rf"\b{opcode}[lq]?\s",off_body):
+                raise RuntimeError(f"{name}: explicit-off carrier guard regressed")
+        sp.run([gcc,"-O2","driver.c","off.o","-o","verify-off"],cwd=d,check=True,timeout=90)
+        sp.run([d/"verify-off"],cwd=d,check=True,timeout=30)
         for name, count in (("volatile_xor", 2), ("volatile_mul", 1)):
             if len(re.findall(r"\bmov[q]?\s+\(%rdi\)", body(name))) != count:
                 raise RuntimeError(f"{name}: wrong observable read count\n{body(name)}")

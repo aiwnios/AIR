@@ -15,11 +15,13 @@ arrives in a register with unspecified upper bits.
 The output keeps its normal signed/unsigned extension. Division,
 comparison, right shift, pointer offset, boolean, padded integer,
 floating-point and checked-overflow operations do not use this proof.
-Debug/unwind builds, MS ABI, kernel code model, and targets other than
-x86-64 SysV keep their normal lowering.
+Unwind builds, MS ABI, kernel code model, and targets other than
+x86-64 SysV keep their normal lowering. Debug information does not
+change eligibility: optimized -g and -g0 function bytes remain equal.
 
 Counted-loop vectorization has priority over changing its scalar input
-shape. With loop vectorization enabled, functions with possible back
+shape. With loop vectorization requested (including debug builds where
+the vectorizer itself declines), functions with possible back
 edges are left alone, apart from ELF-marked indirect-dispatch functions
 that already categorically decline counted SIMD. This loop guard is a
 profitability rule, not part of the arithmetic proof: removing the

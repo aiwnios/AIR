@@ -105,11 +105,16 @@ with tempfile.TemporaryDirectory() as td:
         assert obj("negative.c",tier)==obj("negative.c",tier,off)
     (t/"loop.c").write_text(cyclic)
     assert obj("loop.c","-O2")==obj("loop.c","-O2",off)
+    run(cc,"-O2","-g","-S","-fverbose-asm","loop.c","-o","a.s")
+    assert "# AIR low-bits operands walk" not in (t/"a.s").read_text()
     run(cc,"-O2",on,"--no-air-loop-vectorize","-S","-fverbose-asm","loop.c","-o","a.s")
     assert "# AIR low-bits operands walk" in (t/"a.s").read_text()
     (t/"loop.c").write_text(dispatch)
     run(cc,"-O2",on,"-S","-fverbose-asm","loop.c","-o","a.s")
     assert "# AIR low-bits operands walk" in (t/"a.s").read_text()
-    for flags in (("-O0",),("-O1",),("-O2","-g"),("-O2","-fasynchronous-unwind-tables")):
+    for flags in (("-O0",),("-O1",),("-O2","-fasynchronous-unwind-tables")):
         assert obj("unit.c",*flags)==obj("unit.c",*flags,on)==obj("unit.c",*flags,off),flags
+    for tier in ("-O2","-O3"):
+        assert obj("unit.c",tier,"-g")==obj("unit.c",tier,"-g",on)
+        assert obj("unit.c",tier,"-g")!=obj("unit.c",tier,"-g",off)
     print("GCC parity, poisoned ABI high halves, width and effect checks:",expected.strip())

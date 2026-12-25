@@ -123,7 +123,7 @@ typedef struct {
   unsigned dispatch_promoted;
   unsigned inner_promoted,inline_epochs;
   uint8_t *inline_local;
-  bool inner_mem2reg,rotate_idioms,lowbits_operands;
+  bool inner_mem2reg,rotate_idioms,lowbits_operands,lowbits_guard_loops;
   unsigned lowbits_edges;
   bool rematerialize_frame;
   bool wasm_table; /* function address taken or indirect call lowered */
@@ -1242,7 +1242,8 @@ static void prepare(Fn *s) {
   bool private_frame_only=false,large_switch=false;
   unsigned label_blocks=0;
   bool indirect_dispatch=false,lowbits_may_cycle=false;
-  const bool guard_lowbits=s->lowbits_operands&&f->loop_vectorize;
+  const bool guard_lowbits=s->lowbits_operands&&
+    (f->loop_vectorize||s->lowbits_guard_loops);
   s->at=c->loc;
   if(s->target!=CIR_TARGET_X86_64){
     if(c->variadic&&!(s->target==CIR_TARGET_AARCH64||s->target==CIR_TARGET_RV64))fe_error(c->loc,"variadic function definitions are not supported for this target");
@@ -2896,8 +2897,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       s.scoped_mem2reg=options->scoped_mem2reg&&c23_passes_safe(s.src,options,true,false);
       s.dispatch_homes=options->dispatch_homes&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
       s.block_provenance=options->block_provenance&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;
+      /* Operand use-edge changes neither source locations nor evaluation
+         order. Keep optimized -g and -g0 function bytes in parity. */
       s.lowbits_operands=options->lowbits_operands&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&
-        !options->debug_input&&!options->async_unwind&&!s.src->noipa&&s.code_model!=CIR_ABSOLUTE_KERNEL;
+        !options->async_unwind&&!s.src->noipa&&s.code_model!=CIR_ABSOLUTE_KERNEL;
+      s.lowbits_guard_loops=options->lowbits_guard_loops;
       s.rotate_idioms=options->rotate_idioms&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi&&
         !options->debug_input&&!options->async_unwind&&!s.src->noipa&&!(options->loop_vectorize&&options->use_avx);
       s.inner_mem2reg=options->inner_mem2reg&&s.target==CIR_TARGET_X86_64&&!s.src->ms_abi;

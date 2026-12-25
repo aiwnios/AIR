@@ -682,6 +682,7 @@ int main(int argc,char **argv) {
   /* Enable scoped_mem2reg from -O1 so -O1 promotes locals out of the stack
      (beating tcc at runtime) while skipping heavier -O2/-O3 passes. */
   cir_options.lowbits_operands=opt_tier>=2&&lowbits_operands;
+  cir_options.lowbits_guard_loops=loop_vectorize!=0;
   cir_options.rotate_idioms=opt_tier>=2&&rotate_idioms>0;
   cir_options.scoped_mem2reg=opt_tier>=1 &&
     (scoped_mem2reg>0 || (!scoped_mem2reg && !cir_options.scalar_mem2reg));
