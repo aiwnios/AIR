@@ -161,6 +161,17 @@ static const char *save_spelling(SpellPool *pool,const char *s,size_t n) {
   return out;
 }
 
+/* 1 = ASCII identifier-start [A-Za-z_], 2 = ASCII digit [0-9]. */
+static const unsigned char lex_char_tab[256] = {
+  ['0']=2,['1']=2,['2']=2,['3']=2,['4']=2,['5']=2,['6']=2,['7']=2,['8']=2,['9']=2,
+  ['A']=1,['B']=1,['C']=1,['D']=1,['E']=1,['F']=1,['G']=1,['H']=1,['I']=1,['J']=1,
+  ['K']=1,['L']=1,['M']=1,['N']=1,['O']=1,['P']=1,['Q']=1,['R']=1,['S']=1,['T']=1,
+  ['U']=1,['V']=1,['W']=1,['X']=1,['Y']=1,['Z']=1,['_']=1,
+  ['a']=1,['b']=1,['c']=1,['d']=1,['e']=1,['f']=1,['g']=1,['h']=1,['i']=1,['j']=1,
+  ['k']=1,['l']=1,['m']=1,['n']=1,['o']=1,['p']=1,['q']=1,['r']=1,['s']=1,['t']=1,
+  ['u']=1,['v']=1,['w']=1,['x']=1,['y']=1,['z']=1,
+};
+
 Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool keep_comments) {
   Source s=prepare(input); size_t i=0,line=0,bol=0; Tokens v={0}; bool spaced=false;
   /* Pre-size token storage from source length (capped at 2M tokens) to avoid
@@ -210,6 +221,47 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
       *t=(Tok){.kind=T_PUNCT,.text=single_byte_text[c],.loc=loc,.spaced=spaced};
       ++i; spaced=false; continue;
     }
+    /* High-frequency C operators & single-byte punctuators when unambiguous. */
+    if(c=='=' || c=='!' || c=='*' || c=='^') {
+      if(p[1]=='=') {
+        static const char *const eq2[4]={"==","!=","*=","^="};
+        int idx=c=='='?0:c=='!'?1:c=='*'?2:3;
+        Tok *t=fe_append_token(&v);
+        *t=(Tok){.kind=T_PUNCT,.text=eq2[idx],.loc=loc,.spaced=spaced};
+        i+=2; spaced=false; continue;
+      }
+      Tok *t=fe_append_token(&v);
+      *t=(Tok){.kind=T_PUNCT,.text=single_byte_text[c],.loc=loc,.spaced=spaced};
+      ++i; spaced=false; continue;
+    }
+    if(c=='+' || c=='-' || c=='&' || c=='|') {
+      unsigned char c1=(unsigned char)p[1];
+      if(c1!=c && c1!='=' && !(c=='-' && c1=='>')) {
+        Tok *t=fe_append_token(&v);
+        *t=(Tok){.kind=T_PUNCT,.text=single_byte_text[c],.loc=loc,.spaced=spaced};
+        ++i; spaced=false; continue;
+      }
+      if(c=='-' && c1=='>') {
+        Tok *t=fe_append_token(&v);
+        *t=(Tok){.kind=T_PUNCT,.text="->",.loc=loc,.spaced=spaced};
+        i+=2; spaced=false; continue;
+      }
+    }
+    if(c=='#' && p[1]!='#') {
+      Tok *t=fe_append_token(&v);
+      *t=(Tok){.kind=T_PUNCT,.text=single_byte_text['#'],.loc=loc,.spaced=spaced};
+      ++i; spaced=false; continue;
+    }
+    if(c==':' && p[1]!=':' && p[1]!='>') {
+      Tok *t=fe_append_token(&v);
+      *t=(Tok){.kind=T_PUNCT,.text=single_byte_text[':'],.loc=loc,.spaced=spaced};
+      ++i; spaced=false; continue;
+    }
+    if(c=='.' && !(p[1]>='0' && p[1]<='9') && p[1]!='.') {
+      Tok *t=fe_append_token(&v);
+      *t=(Tok){.kind=T_PUNCT,.text=single_byte_text['.'],.loc=loc,.spaced=spaced};
+      ++i; spaced=false; continue;
+    }
     if(c=='/' && !keep_comments) {
       if(p[1]=='/') {
         const char *nl=strchr(p+2,'\n');
@@ -233,15 +285,9 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
         i=(size_t)(cur-text); spaced=true; continue;
       }
     }
-    if(c>='0' && c<='9') {
+    if(lex_char_tab[c]==2) {
       q=p+1;
-      for(;;) {
-        unsigned char ch=(unsigned char)*q;
-        if((ch>='0' && ch<='9') || (ch>='a' && ch<='z') || (ch>='A' && ch<='Z') || ch=='_') {
-          ++q; continue;
-        }
-        break;
-      }
+      while(lex_char_tab[(unsigned char)*q]) ++q;
       unsigned char stop=(unsigned char)*q;
       if(stop!='.' && stop!='\'' && stop!='+' && stop!='-' && stop<128) {
         size_t len=(size_t)(q-p);
@@ -251,14 +297,9 @@ Tokens fe_lex_source(const char *path,const char *input,bool assembler_cpp,bool 
         i+=len; spaced=false; continue;
       }
     }
-    if((c>='a' && c<='z') || (c>='A' && c<='Z') || c=='_') {
+    if(lex_char_tab[c]==1) {
       q=p+1;
-      for(;;) {
-        unsigned char ch=(unsigned char)*q;
-        if((ch>='a' && ch<='z') || (ch>='A' && ch<='Z') ||
-           (ch>='0' && ch<='9') || ch=='_') { ++q; continue; }
-        break;
-      }
+      while(lex_char_tab[(unsigned char)*q]) ++q;
       unsigned char stop=(unsigned char)*q;
       size_t len=(size_t)(q-p);
       if(stop<128 && stop!='\\' && stop!='$' &&

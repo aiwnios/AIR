@@ -198,11 +198,13 @@ static inline int air_aa_call_may_write_frame(const AirCall *c) {
  * ------------------------------------------------------------------------- */
 
 typedef struct {
-  unsigned nvalues, nroots;
+  unsigned nvalues, nroots, nvars;
   uint32_t *value_root;  /* nvalues: 0 unknown, else root + 1 */
   int64_t *value_offset; /* nvalues: meaningful only when value_exact[id] */
   uint8_t *value_exact;  /* nvalues: the offset is a constant byte offset */
   uint8_t *root_clean;   /* nroots: restrict-qualified and never escaped */
+  uint8_t *var_frame_known; /* nvars: 1 when slot has sole VSET of const frame off */
+  int64_t *var_frame_off;   /* nvars: frame offset when var_frame_known[s] == 1 */
   uint8_t frame_no_escape; /* 1 when no AIR_FRAME_ADDR escapes or uses var idx */
 } AirAaFacts;
 
@@ -212,6 +214,8 @@ static inline void air_aa_facts_dispose(AirAaFacts *facts) {
   free(facts->value_offset);
   free(facts->value_exact);
   free(facts->root_clean);
+  free(facts->var_frame_known);
+  free(facts->var_frame_off);
   *facts = (AirAaFacts){0};
 }
 
@@ -256,16 +260,25 @@ typedef struct {
   uint8_t frame_private;
 } AirAaAccess;
 
-/* Resolve a COPY/ADD/SUB chain over AIR_FRAME_ADDR to a constant byte offset.
- * Anything else, a width-invalid use, or an unrepresentable sum fails closed. */
-static inline int air_aa_frame_offset(const AirFunction *f, unsigned addr,
-                                      int64_t *offset) {
+/* Resolve a COPY/ADD/SUB chain over AIR_FRAME_ADDR (or a single-def AirVar
+ * holding a constant frame address when fa != NULL) to a constant byte offset. */
+static inline int air_aa_frame_offset_ex(const AirAaFacts *fa,
+                                         const AirFunction *f, unsigned addr,
+                                         int64_t *offset) {
   int64_t extra = 0;
   for (unsigned steps = 0; steps < 32; steps++) {
     if (addr >= f->nv) return 0;
     const AirValue *p = &f->v[addr];
     if (p->op == AIR_FRAME_ADDR) {
       int64_t base = (int64_t)p->imm;
+      if ((extra > 0 && base > INT64_MAX - extra) ||
+          (extra < 0 && base < INT64_MIN - extra)) return 0;
+      if (offset) *offset = base + extra;
+      return 1;
+    }
+    if (p->op == AIR_VGET && fa && fa->var_frame_known &&
+        p->imm < fa->nvars && fa->var_frame_known[p->imm]) {
+      int64_t base = fa->var_frame_off[p->imm];
       if ((extra > 0 && base > INT64_MAX - extra) ||
           (extra < 0 && base < INT64_MIN - extra)) return 0;
       if (offset) *offset = base + extra;
@@ -295,6 +308,11 @@ static inline int air_aa_frame_offset(const AirFunction *f, unsigned addr,
   return 0;
 }
 
+static inline int air_aa_frame_offset(const AirFunction *f, unsigned addr,
+                                      int64_t *offset) {
+  return air_aa_frame_offset_ex(NULL, f, addr, offset);
+}
+
 /* Classify one AIR_LOAD/AIR_STORE. The address may be a COPY, ADD or SUB
  * chain over a direct frame address or a rooted pointer. */
 static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
@@ -307,7 +325,7 @@ static inline int air_aa_access(const AirAaFacts *fa, const AirFunction *f,
   AirAaAccess a = {air_aa_unknown(), 0, 0, width, 0, v->op == AIR_STORE,
                    (uint32_t)v->imm, 0, 0};
   int64_t frame_off;
-  if (air_aa_frame_offset(f, v->a, &frame_off)) {
+  if (air_aa_frame_offset_ex(fa, f, v->a, &frame_off)) {
     a.frame = (AirFrameRange){frame_off, width, 1};
     if (fa && fa->frame_no_escape) a.frame_private = 1;
   }

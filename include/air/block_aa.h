@@ -89,10 +89,44 @@ static inline const AirCall *aa_call_record(const AirFunction *f,
   return c;
 }
 
+/* Identify AirVars that have a single AIR_VSET in the entry block (block 0)
+ * storing a constant AIR_FRAME_ADDR offset (e.g. &local_array[0] hoisted into
+ * a register across a loop, like scratch[6] in kissfft kf_bfly4). */
+static inline void aa_build_var_frame_bases(const AirFunction *f, AirAaFacts *fa) {
+  if (!f || !f->nv || !f->v || !f->nvars || !f->nb || !f->block) return;
+  uint8_t *cnt = aa_array(f->nvars, 1);
+  uint8_t *known = aa_array(f->nvars, 1);
+  int64_t *offs = aa_array(f->nvars, sizeof *offs);
+  if (!cnt || !known || !offs) { free(cnt); free(known); free(offs); return; }
+  unsigned entry_end = f->block[0].end;
+  int any = 0;
+  for (unsigned i = 0; i < f->nv; i++) {
+    const AirValue *v = &f->v[i];
+    if (v->op != AIR_VSET || v->imm >= f->nvars) continue;
+    unsigned s = (unsigned)v->imm;
+    if (cnt[s] < 2) cnt[s]++;
+    if (cnt[s] == 1 && i < entry_end) {
+      int64_t off = 0;
+      if (air_aa_frame_offset(f, v->a, &off)) {
+        known[s] = 1;
+        offs[s] = off;
+        any = 1;
+      }
+    } else {
+      known[s] = 0;
+    }
+  }
+  free(cnt);
+  if (!any) { free(known); free(offs); return; }
+  fa->nvars = f->nvars;
+  fa->var_frame_known = known;
+  fa->var_frame_off = offs;
+}
+
 /* Prove that no AIR_FRAME_ADDR (or derived pointer) escapes the function or is
  * accessed through a non-constant offset. When true, every frame access has
  * frame.known == 1 and can never alias any non-frame (frame.known == 0) access. */
-static inline uint8_t aa_frame_no_escape(const AirFunction *f) {
+static inline uint8_t aa_frame_no_escape(const AirFunction *f, const AirAaFacts *fa) {
   if (!f || !f->nv || !f->v || f->has_setjmp || f->nasms || f->is_vararg)
     return 0;
   uint8_t *taint = aa_array(f->nv, 1);
@@ -102,6 +136,15 @@ static inline uint8_t aa_frame_no_escape(const AirFunction *f) {
     const AirValue *v = &f->v[i];
     if (v->op == AIR_NOP) continue;
     if (v->op == AIR_FRAME_ADDR) { taint[i] = 1; continue; }
+    if (v->op == AIR_VGET && fa && fa->var_frame_known &&
+        v->imm < fa->nvars && fa->var_frame_known[v->imm]) {
+      taint[i] = 1;
+      continue;
+    }
+    if (v->op == AIR_VSET && fa && fa->var_frame_known &&
+        v->imm < fa->nvars && fa->var_frame_known[v->imm]) {
+      continue; /* Sole entry VSET of a tracked constant frame base. */
+    }
     if (v->op == AIR_COPY) {
       if (v->a < f->nv && taint[v->a]) taint[i] = 1;
       continue;
@@ -112,13 +155,13 @@ static inline uint8_t aa_frame_no_escape(const AirFunction *f) {
       continue;
     }
     if (v->op == AIR_LOAD) {
-      if (v->a < f->nv && taint[v->a] && !air_aa_frame_offset(f, v->a, NULL))
+      if (v->a < f->nv && taint[v->a] && !air_aa_frame_offset_ex(fa, f, v->a, NULL))
         escaped = 1;
       continue;
     }
     if (v->op == AIR_STORE) {
       if (v->b < f->nv && taint[v->b]) escaped = 1;
-      else if (v->a < f->nv && taint[v->a] && !air_aa_frame_offset(f, v->a, NULL))
+      else if (v->a < f->nv && taint[v->a] && !air_aa_frame_offset_ex(fa, f, v->a, NULL))
         escaped = 1;
       continue;
     }
@@ -154,10 +197,14 @@ static inline int air_aa_facts_build(const AirFunction *f, AirAaFacts *out) {
   if (!out) return 0;
   *out = (AirAaFacts){0};
   if (!f || !f->nv) return 1;
-  out->frame_no_escape = aa_frame_no_escape(f);
+  aa_build_var_frame_bases(f, out);
+  out->frame_no_escape = aa_frame_no_escape(f, out);
   if (!f->argc || !f->param_restrict) return 1;
   unsigned nv = f->nv, nr = f->argc;
-  AirAaFacts fa = {nv, nr, NULL, NULL, NULL, NULL, out->frame_no_escape};
+  AirAaFacts fa = {nv, nr, out->nvars, NULL, NULL, NULL, NULL,
+                   out->var_frame_known, out->var_frame_off, out->frame_no_escape};
+  out->var_frame_known = NULL;
+  out->var_frame_off = NULL;
   fa.value_root = aa_array(nv, sizeof *fa.value_root);
   fa.value_offset = aa_array(nv, sizeof *fa.value_offset);
   fa.value_exact = aa_array(nv, 1);
@@ -447,6 +494,49 @@ typedef struct {
   AirAaAccess acc;
 } AaLoad;
 
+/* Structural same-block address equivalence: proves two address value IDs
+ * in block b compute the exact same pointer (e.g. Fout + (m<<3) + 4 emitted
+ * twice before AEGraph CSE). For AIR_VGET, verifies no intervening AIR_VSET
+ * writes the same slot between the two reads. */
+static inline int aa_same_addr_expr(const AirFunction *f, const AirBlock *b,
+                                    unsigned x, unsigned y, unsigned depth) {
+  if (depth > 4 || x >= f->nv || y >= f->nv) return 0;
+  while (f->v[x].op == AIR_COPY && f->v[x].a < f->nv) x = f->v[x].a;
+  while (f->v[y].op == AIR_COPY && f->v[y].a < f->nv) y = f->v[y].a;
+  if (x == y) return 1;
+  const AirValue *vx = &f->v[x], *vy = &f->v[y];
+  if (vx->op != vy->op || vx->type != vy->type) return 0;
+  switch (vx->op) {
+  case AIR_IMM:
+  case AIR_ARG:
+  case AIR_FRAME_ADDR:
+    return vx->imm == vy->imm;
+  case AIR_VGET: {
+    if (vx->imm != vy->imm) return 0;
+    if (x < b->start || x >= b->end || y < b->start || y >= b->end) return 0;
+    unsigned lo = x < y ? x : y, hi = x < y ? y : x;
+    for (unsigned p = lo + 1; p < hi; p++)
+      if (f->v[p].op == AIR_VSET && f->v[p].imm == vx->imm) return 0;
+    return 1;
+  }
+  case AIR_SEXT:
+  case AIR_ZEXT:
+    return vx->aux == vy->aux && aa_same_addr_expr(f, b, vx->a, vy->a, depth + 1);
+  case AIR_ADD:
+  case AIR_MUL:
+    return (aa_same_addr_expr(f, b, vx->a, vy->a, depth + 1) &&
+            aa_same_addr_expr(f, b, vx->b, vy->b, depth + 1)) ||
+           (aa_same_addr_expr(f, b, vx->a, vy->b, depth + 1) &&
+            aa_same_addr_expr(f, b, vx->b, vy->a, depth + 1));
+  case AIR_SUB:
+  case AIR_SHL:
+    return aa_same_addr_expr(f, b, vx->a, vy->a, depth + 1) &&
+           aa_same_addr_expr(f, b, vx->b, vy->b, depth + 1);
+  default:
+    return 0;
+  }
+}
+
 static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFacts *facts,
                                      unsigned *forwarded) {
   if (forwarded) *forwarded = 0;
@@ -482,7 +572,8 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
                         (e->aux & ~16u) == ((unsigned)v->aux & ~16u));
           if (!aux_ok) continue;
           if (e->addr == v->a ||
-              air_aa_access_same_location(facts, &e->acc, &acc)) {
+              air_aa_access_same_location(facts, &e->acc, &acc) ||
+              aa_same_addr_expr(f, b, e->addr, v->a, 0)) {
             hit = e->value;
             break;
           }

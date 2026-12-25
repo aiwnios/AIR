@@ -71,11 +71,6 @@ Tok p_next(Parser *p) {
   if(t.kind==T_X64_TARGET_PRAGMA)fe_error(t.loc,"#pragma GCC target option must be between file-scope declarations");
   return t;
 }
-bool p_accept(Parser *p,const char *s) {
-  if (!fe_eq(p_peek(p),s)) return false;
-  if(p->pos<p->len)++p->pos;
-  return true;
-}
 Tok p_expect(Parser *p,const char *s) {
   Tok t=p_next(p);
   if (!fe_eq(t,s)) fe_error(t.loc,"expected '%s', got '%s'",s,t.text);

@@ -377,7 +377,11 @@ static inline void p_check_c23_identifier(const Parser *p, Tok t) {
     fe_error(t.loc,"predefined constant '%s' cannot be used as an identifier",t.text);
 }
 Tok p_next(Parser *p);
-bool p_accept(Parser *p,const char *s);
+static inline bool p_accept(Parser *p,const char *s) {
+  if (!fe_token_eq(p_current(p),s)) return false;
+  if (p->pos<p->len) ++p->pos;
+  return true;
+}
 Tok p_expect(Parser *p,const char *s);
 bool p_file_scope(Parser *p);
 void p_enter(Parser *p);

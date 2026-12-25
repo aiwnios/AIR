@@ -38,6 +38,11 @@ static inline unsigned air_slp_f32_key(const AirFunction *f, unsigned id) {
     break;
   }
   if (f->v[id].op == AIR_VGET) return 0x80000000u | (unsigned)f->v[id].imm;
+  if (f->v[id].op == AIR_LOAD) {
+    int64_t home = 0;
+    if (air_aa_frame_offset(f, f->v[id].a, &home))
+      return 0x40000000u | ((unsigned)home & 0x3fffffffu);
+  }
   return id;
 }
 
@@ -68,21 +73,32 @@ static int air_slp_f32_addr(const AirFunction *f, const AirBlock *b,
       return 1;
     }
     if (v->op == AIR_ADD) {
-      /* Check base + (scaled_idx << 2) or (scaled_idx << 2) + base. */
+      /* Check base + (scaled_idx << {2,3}) or (scaled_idx * {4,8}) + base. */
       for (int swap = 0; swap < 2; swap++) {
         unsigned base_id = swap ? rhs : a;
         unsigned sh_id = swap ? a : rhs;
         if (sh_id < b->start || sh_id >= b->end) continue;
         const AirValue *sh = &f->v[sh_id];
-        if ((sh->op == AIR_SHL && sh->b >= b->start && sh->b < b->end &&
-             f->v[sh->b].op == AIR_IMM && f->v[sh->b].imm == 2) ||
-            (sh->op == AIR_MUL && sh->b >= b->start && sh->b < b->end &&
-             f->v[sh->b].op == AIR_IMM && f->v[sh->b].imm == 4)) {
+        int64_t scale = 0;
+        if (sh->op == AIR_SHL && sh->b >= b->start && sh->b < b->end &&
+            f->v[sh->b].op == AIR_IMM && (f->v[sh->b].imm == 2 || f->v[sh->b].imm == 3))
+          scale = (int64_t)1 << f->v[sh->b].imm;
+        else if (sh->op == AIR_MUL && sh->b >= b->start && sh->b < b->end &&
+                 f->v[sh->b].op == AIR_IMM && (f->v[sh->b].imm == 4 || f->v[sh->b].imm == 8))
+          scale = (int64_t)f->v[sh->b].imm;
+        if (scale) {
           unsigned inner = sh->a;
           while (inner >= b->start && inner < b->end &&
                  (f->v[inner].op == AIR_COPY || f->v[inner].op == AIR_SEXT ||
                   f->v[inner].op == AIR_ZEXT))
             inner = f->v[inner].a;
+          if (inner >= b->start && inner < b->end && f->v[inner].op == AIR_IMM) {
+            AirSlpF32Addr base_a;
+            if (!air_slp_f32_addr(f, b, base_id, depth + 1, &base_a)) continue;
+            base_a.off += (int64_t)f->v[inner].imm * scale;
+            *out = base_a;
+            return 1;
+          }
           int64_t elem_off = 0;
           if (inner >= b->start && inner < b->end && f->v[inner].op == AIR_ADD) {
             unsigned ia = f->v[inner].a, ib = f->v[inner].b;
@@ -98,7 +114,7 @@ static int air_slp_f32_addr(const AirFunction *f, const AirBlock *b,
           if (!air_slp_f32_addr(f, b, base_id, depth + 1, &base_a)) continue;
           if (base_a.idx_key != UINT_MAX) continue;
           base_a.idx_key = air_slp_f32_key(f, inner);
-          base_a.off += elem_off * 4;
+          base_a.off += elem_off * scale;
           *out = base_a;
           return 1;
         }
