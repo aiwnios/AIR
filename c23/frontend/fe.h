@@ -208,14 +208,32 @@ static inline bool fe_token_eq(const Tok *t,const char *s) {
 }
 /* Borrow the token once, even for calls such as fe_eq(ts[i++], ","). */
 #  define fe_eq(t,s) fe_token_eq(&(t),(s))
-static inline unsigned fe_posit_repr_builtin(Tok t,bool *into) {
-  if (strncmp(t.text,"__builtin_air_posit",19))return 0;
-  bool from = fe_eq(t,"__builtin_air_posit32_from_bits") ||
-  fe_eq(t,"__builtin_air_posit64_from_bits");
-  if (!from&&!fe_eq(t,"__builtin_air_posit32_to_bits")&&
-            !fe_eq(t,"__builtin_air_posit64_to_bits"))return 0;
-  if (into)*into = from;
-  return t.text[19] == '3' ? 32 : 64;
+/* Match the suffix following "__builtin_". */
+static inline unsigned fe_posit_repr_builtin_suffix(const char *s, bool *into) {
+  if (strncmp(s, "air_posit", 9))
+  return 0;
+  unsigned bits;
+  if (s[9] == '3' && s[10] == '2')
+  bits = 32;
+  else if (s[9] == '6' && s[10] == '4')
+  bits = 64;
+  else
+  return 0;
+  bool from;
+  if (!strcmp(s + 11, "_from_bits"))
+  from = true;
+  else if (!strcmp(s + 11, "_to_bits"))
+  from = false;
+  else
+  return 0;
+  if (into)
+  *into = from;
+  return bits;
+}
+static inline unsigned fe_posit_repr_builtin(Tok t, bool *into) {
+  return strncmp(t.text, "__builtin_", 10)
+      ? 0
+  : fe_posit_repr_builtin_suffix(t.text + 10, into);
 }
 /* Lex has significant newlines and appends exactly one EOF. PP output no NL. */
 /* Line-by-line lexer cursor so pp.c can stream clean non-directive lines

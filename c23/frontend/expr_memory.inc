@@ -1,6 +1,6 @@
 #include "memory_builtin.h"
-static Expr *memory_builtin(Parser *p,Tok token){
-    int name=memory_name(token.text);
+static Expr *memory_builtin(Parser *p,Tok token,const char *suffix){
+    int name=memory_name_suffix(suffix);
     if(name<0)return NULL;
     MemBuiltin op=(MemBuiltin)name;
     if(op==BM_STRLEN){
