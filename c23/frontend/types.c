@@ -1385,13 +1385,23 @@ static void shape_attrs(Parser *p,Chain *c,bool entity,Shape *appertains) {
     if(a->diagnostics){
       FeAttrs *at=a->diagnostics;
       bool function_noipa=appertains&&appertains->k==TY_FN&&at->noipa_at.path;
+      /* In the opt-in AIR LLVM route, do not lose an ordinary GNU inlining
+         policy written after the declared function's parameter suffix.
+         A derived function-pointer type is not itself a function symbol. */
+      bool function_inline=p->options&&p->options->llvm_inline_policies&&
+        c->has_entity&&appertains&&appertains->k==TY_FN&&(at->always_inline||at->noinline);
+      if(function_inline&&appertains!=c->head)
+        fe_error(at->loc,"AIR LLVM: inlining attributes on a derived function type are unsupported");
       if(at->cleanup.text||at->section||at->used||at->retain||at->weak||
-         at->returns_twice||at->visibility||at->ctor_priority||at->dtor_priority||function_noipa){
+         at->returns_twice||at->visibility||at->ctor_priority||at->dtor_priority||function_noipa||function_inline){
         FeAttrs link={.loc=at->loc,.cleanup=at->cleanup,.section=at->section,
                       .used=at->used,.retain=at->retain,.weak=at->weak,.returns_twice=at->returns_twice,
                       .visibility=at->visibility,.noipa_at=function_noipa?at->noipa_at:(SrcLoc){0},
+                      .always_inline=function_inline&&at->always_inline,
+                      .noinline=function_inline&&at->noinline,
                       .ctor_priority=at->ctor_priority,.dtor_priority=at->dtor_priority};
         if(function_noipa)at->noipa_at=(SrcLoc){0};
+        if(function_inline)at->always_inline=at->noinline=false;
         at->section=NULL;at->used=at->retain=at->weak=at->returns_twice=false;
         at->visibility=FE_VIS_NONE;at->cleanup=(Tok){0};at->ctor_priority=at->dtor_priority=0;
         fe_attr_merge(&previous,&link);

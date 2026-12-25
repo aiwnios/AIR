@@ -28,10 +28,10 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-abi-") as directory:
     text = ll.read_text()
     assert "target triple" in text and "load volatile i8" in text and "store volatile i8" in text
     assert "signext i8" in text and "zeroext i16" in text and "zeroext i1" in text
-    assert "switch i32" in text and "getelementptr i8" in text and "align 1" in text
-    assert re.search(r"call signext i8 %v\d+\(", text), text
+    assert "switch i64" in text and "getelementptr i8" in text and "align 1" in text
+    assert re.search(r"call signext i8 %cfn\d+\(", text), text
     assert 'declare signext i8 @"native_address_only"(i8 signext, i16 zeroext, i1 zeroext)' in text
-    assert 'ptr @"native_address_only"' in text and 'global i8' not in text
+    assert re.search(r'ptr @"?native_address_only"?\b',text) and 'global i8' not in text
     assert not re.search(r"\b(?:nsw|nuw)\b", text), text
 
     obj = d / "producer.o"
@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-abi-") as directory:
 
     negatives = [
         ("", "extern int variadic(int,...); int call(void){return variadic(0,42.0L);}",
-         "unsupported promoted LLVM variadic argument type"),
+         "unsupported scalar or exact aggregate call argument"),
         ("", "extern int alt(int) __attribute__((ms_abi)); __typeof__(&alt) get(void){return alt;}",
          "unsupported calling convention or target ABI"),
         ("-std=gnu17", "extern int old(); __typeof__(&old) get(void){return old;}",
@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix="air-llvm-abi-") as directory:
              '__typeof__(&exact) get(void){return exact;} int invoke(int n){return other(n);}',
          "inconsistent C prototypes"),
         ("", "extern signed char target(signed char); int call(int n){return ((int (*)(int))target)(n);}",
-         "inconsistent function signature"),
+         "call signature differs from declared source prototype"),
     ]
     for std,source_text,diagnostic in negatives:
         src,bad = d / "unsupported.c", d / "unsupported.bc"

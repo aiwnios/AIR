@@ -93,6 +93,23 @@ The exact opcode's width is 1, 2, 4 or 8 bytes. The address must be naturally
 aligned. The result is the zero-extended prior value. CAS is strong and
 sequentially consistent.
 
+## Typed C semantic records
+
+The numbered syntax also accepts `va_arg`, `va_copy`, `va_end`,
+`c_reg_guard`, and the `f80_*` operations defined in `opcodes.def`.
+Their fields must satisfy the typed AIR validator, including zero unused
+operands and exact scalar carriers, cursor kinds, widths or F80 conversion
+kinds. An F80 literal stores its exponent/sign in AUX and its complete
+64-bit significand in IMM; hexadecimal IMM preserves every bit.
+
+These are pre-native C semantic operations, not machine instructions or
+AIRBC wire opcodes. Text validation preserves the records but does not
+supply the separate authoritative C ABI signature (`AirLlvmCSignature`).
+The typed LLVM consumer requires that signature from the caller; generic
+LLVM emission, native compilation and AIRBC encoding refuse these records.
+Neither the text parser nor the scalar memory-record formatter invents a
+C ABI or provides a full module serializer.
+
 ## Switches
 
 A switch's selector is a word-sized integer or boolean. A map counts

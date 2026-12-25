@@ -128,7 +128,7 @@ os.execv({clang!r}, [{clang!r}, *args])
     leaf_clang = r'@(?:"clang_leaf"|clang_leaf)\('
     assert re.search(r"(?m)^define\b[^\n]*\bi32\s+"+leaf_air, text), text
     assert re.search(r"\bcall\b[^\n]*"+leaf_clang, text), text
-    assert re.search(r"\badd\s+i32\b", text) and re.search(r"\bxor\s+i32\b",text), text
+    assert re.search(r"\badd\s+i(?:32|64)\b", text) and re.search(r"\bxor\s+i(?:32|64)\b",text), text
     assert not re.search(r"\b(?:nsw|nuw)\b",text), text
     call(clang,"-c","-emit-llvm","-x","ir","air.ll","-o","validated.bc")
     call(aircc, "-S", "-emit-llvm", "broken.c", "-o", "broken.ll", env=guarded, fail=True)

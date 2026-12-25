@@ -3,6 +3,9 @@
 #include "air/air.h"
 #include "air/text.h"
 #include "air/x64_abi_profile.h"
+#include "air/llvm_emit.h"
+#include "air/bytecode.h"
+#include <stdlib.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -121,6 +124,29 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
         "2 = atomic_cas u64 0 1 1 8 0\nret 2\n");
+    /* Typed semantic records have exact operand, carrier and aux contracts.
+       Generic unused fields must be zero; these are not native opcodes. */
+    switch (op) {
+    case AIR_VA_ARG: case AIR_VA_COPY: case AIR_VA_END:
+    case AIR_C_REG_GUARD:
+    case AIR_F80_LITERAL: case AIR_F80_BIN: case AIR_F80_FROM:
+    case AIR_F80_TO: case AIR_F80_CMP: {
+      const char *carrier = op == AIR_VA_ARG || op == AIR_F80_TO ? "i64" : "u64";
+      int b = op == AIR_VA_COPY || op == AIR_F80_BIN ||
+              op == AIR_F80_FROM || op == AIR_F80_CMP;
+      int c = op == AIR_F80_BIN;
+      int kind = op == AIR_VA_ARG ? AIR_VA_I32 :
+                 op == AIR_C_REG_GUARD ? 32 :
+                 op == AIR_F80_LITERAL ? 0x3fff : 0;
+      const char *bits = op == AIR_F80_LITERAL ? "0x8000000000000001" :
+                         op == AIR_C_REG_GUARD ? "1" : "0";
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+        "2 = %s %s 0 %d %d %d %s\nret 0\n",name,carrier,b,c,kind,bits);
+      break;
+    }
+    default: break;
+    }
     assert(n>0 && n<(int)sizeof text);
     AirTextError error;
     AirTextProgram *p=air_text_parse(text,n,&error);
@@ -163,6 +189,81 @@ static void all_opcodes(void) {
     AirTextProgram *p=air_text_parse(text,n,NULL);
     assert(p && air_text_function(p)->block[0].exit == (AirExit)k);
     air_text_free(p);
+  }
+}
+
+/* AIR text transports the exact typed value records, not the C ABI sidecar.
+   Supply the typed signature explicitly and prove that only that consumer
+   accepts these semantic operations. In particular, textual acceptance must
+   not silently imply native or AIRBC support. */
+static void semantic_text(void) {
+  static const AirLlvmCType word_param[]={AIR_LLVM_C_U64};
+  static const struct {
+    const char *source, *expected;
+    AirLlvmCSignature sig;
+  } cases[] = {
+    {"air 3\nfn f i64\nframe 48 0 0\nflags 1 0 0 0\nblock 0\n"
+     "0 = frame_addr u64 0 0 0 0 -24\n"
+     "1 = frame_addr u64 0 0 0 0 -48\n"
+     "2 = sysv_va_start u64 0 0 0 0 0\n"
+     "3 = va_copy u64 1 0 0 0 0\n"
+     "4 = va_arg i64 1 0 0 1 0\n"
+     "5 = va_end u64 1 0 0 0 0\n"
+     "6 = va_end u64 0 0 0 0 0\nret 4\n",
+     " = va_arg ptr ", {.result=AIR_LLVM_C_I32,.variadic=1}},
+    {"air 3\nfn f u64 u64\nblock 0\n0 = arg u64 0 0 0 0 0\n"
+     "1 = c_reg_guard u64 0 0 0 32 1\nret 1\n",
+     "call i32 asm sideeffect", {.result=AIR_LLVM_C_U64,.argc=1,
+       .params=word_param}},
+    {"air 3\nfn f u64\nframe 48 0 0\nblock 0\n"
+     "0 = frame_addr u64 0 0 0 0 -16\n"
+     "1 = frame_addr u64 0 0 0 0 -32\n"
+     "2 = frame_addr u64 0 0 0 0 -48\n"
+     "3 = f80_literal u64 0 0 0 16383 0x8000000000000001\n"
+     "4 = imm i64 0 0 0 0 2\n"
+     "5 = f80_from u64 1 4 0 0 0\n"
+     "6 = f80_bin u64 2 3 5 0 0\n"
+     "7 = f80_cmp u64 6 3 0 4 0\n"
+     "8 = f80_to u64 6 0 0 1 0\nret 8\n",
+     "0xK3FFF8000000000000001", {.result=AIR_LLVM_C_U64}}
+  };
+  AirLlvmOptions opt={.fn_name="f"};
+  for (unsigned i=0;i<sizeof cases/sizeof cases[0];++i) {
+    AirTextError e;
+    AirTextProgram *p=air_text_parse(cases[i].source,strlen(cases[i].source),&e);
+    if (!p) fprintf(stderr,"semantic text: %u %s\n",e.line,e.message);
+    assert(p);
+    AirFunction *f=air_text_function(p);
+    char *ir=NULL; size_t len=0;
+    assert(!air_emit_llvm_c_fn_str(&ir,&len,f,&opt,NULL,&cases[i].sig,NULL,NULL));
+    assert(ir && strstr(ir,cases[i].expected));
+    if (i==0) assert(strstr(ir,"@llvm.va_copy.p0(") && strstr(ir,"@llvm.va_end.p0("));
+    if (i==2) assert(strstr(ir,"fadd x86_fp80") && strstr(ir,"sitofp i64") &&
+                     strstr(ir,"fcmp ogt x86_fp80") && strstr(ir,"fptoui x86_fp80"));
+    free(ir); ir=NULL;
+    assert(air_emit_llvm_fn_str(&ir,&len,f,&opt,NULL) && !ir);
+    AirMachineCode mc={0}; AirCompileError ce={0};
+    assert(!air_compile_detailed(AIR_TARGET_X64_SYSV,f,&mc,NULL,&ce) && !mc.bytes);
+    AirBytecodeBuffer bc={0}; AirBytecodeError be={0};
+    assert(air_bytecode_encode(f,&bc,&be)!=AIR_BYTECODE_OK);
+    air_bytecode_buffer_dispose(&bc);
+    air_text_free(p);
+  }
+  /* Bad metadata for every newly appended semantic opcode stays rejected. */
+  const char *invalid[]={
+    "va_arg i64 0 0 0 0 0", "va_copy u64 0 1 1 0 0",
+    "va_end u64 0 1 0 0 0", "c_reg_guard u64 0 0 0 16 1",
+    "f80_literal u64 0 0 0 65536 0", "f80_bin u64 0 1 1 5 0",
+    "f80_from u64 0 1 0 2 0", "f80_to u64 0 0 0 0 0",
+    "f80_cmp u64 0 1 0 6 0"
+  };
+  for (unsigned i=0;i<sizeof invalid/sizeof invalid[0];++i) {
+    char text[256];
+    int n=snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+      "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n2 = %s\nret 0\n",invalid[i]);
+    assert(n>0 && n<(int)sizeof text);
+    AirTextError e;
+    assert(!air_text_parse(text,n,&e) && e.message);
   }
 }
 
@@ -302,6 +403,7 @@ static uint32_t instruction(const unsigned char *p) {
 }
 
 static void risc_leaf_frames(void) {
+  static const AirLlvmCType word_param[]={AIR_LLVM_C_U64};
   static const struct {
     const char *ir;
     int framed;
@@ -593,6 +695,7 @@ int main(void) {
   x64_abi_stack_contract();
   x64_abi_register_homes();
   all_opcodes();
+  semantic_text();
   explicit_segments();
   explicit_atomic_exchange();
   explicit_x64_pause();

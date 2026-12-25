@@ -606,9 +606,7 @@ static CV ccall(CL *c,const Expr *e){
        !(callee->attrs&&(callee->attrs->weak||callee->attrs->alias)))
       return calloca(c,e->b,e->loc);
     i.sym=linkname(callee);
-    if((callee->attrs&&callee->attrs->returns_twice)||
-       !strcmp(i.sym,"setjmp")||!strcmp(i.sym,"_setjmp")||
-       !strcmp(i.sym,"sigsetjmp")||!strcmp(i.sym,"__sigsetjmp"))
+    if((callee->attrs&&callee->attrs->returns_twice)||cir_setjmp_symbol_arity(i.sym))
       i.call_flags|=CIR_CALL_RETURNS_TWICE;
     if(!lexical_owner&&callee->internal&&callee->body&&!cnoipa(callee)&&
        !(callee->attrs&&(callee->attrs->weak||callee->attrs->alias))&&
@@ -657,6 +655,19 @@ static CV ccall(CL *c,const Expr *e){
   size_t n=0;
   if(lexical_owner){call->args[n]=cframe_for(c,lexical_owner,i.loc);call->arg_types[n++]=cir_type(c->ptr);}
   for(const Expr *p=e->b;p;p=p->next){call->args[n]=cexpr(c,p);call->arg_types[n++]=cir_type(p->type);}
+  if(c->m->llvm_source_name){
+    bool aggregate=i.type.kind==CIR_AGG;
+    for(size_t j=0;j<nargs;j++)aggregate|=call->arg_types[j].kind==CIR_AGG;
+    if(aggregate){
+      if(!call)call=fe_alloc(sizeof *call);
+      unsigned char *shape=fe_alloc(nargs+1);
+      shape[0]=cir_llvm_shape(e->type);
+      size_t j=lexical_owner?2:1;
+      for(const Expr *p=e->b;p;p=p->next)shape[j++]=cir_llvm_shape(p->type);
+      call->llvm_shape_index=cir_llvm_call_shapes(c->m,shape,nargs+1);
+      free(shape);
+    }
+  }
   if(call)call->native_ieee_fma=direct&&direct->ieee_fma_builtin&&!callback&&ft==direct->type;
   i.call=call;
   return ci(c,i);
@@ -1272,7 +1283,7 @@ static bool cclassify_direct_scalars(const CirModule *m,const Var *fn,const Type
                                      bool enable_direct,CMemOriginCensus *census){
   for(Var *p=ft->params;p;p=p->next){p->cir_addr_taken=false;p->cir_mutated_or_addr=false;p->cir_direct_scalar=false;}
   for(Var *l=fn->locals;l;l=l->next){l->cir_addr_taken=false;l->cir_mutated_or_addr=false;l->cir_direct_scalar=false;}
-  bool fn_barrier=ft->vararg||fn->has_nested||m->llvm_source_name!=NULL||
+  bool fn_barrier=ft->vararg||fn->has_nested||
                   cbyte_loop_wrapper_candidate(m,fn,ft);
   if(!fn_barrier||census){
     for(const Var *p=ft->params;p;p=p->next){
@@ -1366,6 +1377,17 @@ void fe_lower_cir(CirModule *m,Var *globals){
     c.peel_budget=m->peel_loops?64:0;
     c.trace_budget=m->trace_tails?24:0;
     c.f=cir_function(m,linkname(v),cir_type(ft->base),params,n,v->internal,ft->vararg);
+    if(m->llvm_source_name){
+      bool aggregate=c.f->result.kind==CIR_AGG;
+      for(size_t j=0;j<n;j++)aggregate|=params[j].kind==CIR_AGG;
+      if(aggregate){
+        unsigned char *shape=fe_alloc(n+1);shape[0]=cir_llvm_shape(ft->base);
+        size_t j=v->lexical_owner?2:1;
+        for(Var *p=ft->params;p;p=p->next)shape[j++]=cir_llvm_shape(p->type);
+        c.f->llvm_shapes=shape;
+      }
+    }
+
     c.f->x64_isa=v->x64_isa;
     c.f->source_restrict_byte_pair=crestrict_byte_pair(v,ft);
     /* Keep source `restrict` qualifiers on pointer parameters. This is a

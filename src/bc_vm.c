@@ -1311,7 +1311,16 @@ AirInterpretStatus air_vm_add_function(AirBcVm *vm,
   if (fn->nv) {
     e->arity = malloc(fn->nv * sizeof *e->arity);
     if (!e->arity) return AIR_INTERPRET_NO_MEMORY;
-    for (unsigned k = 0; k < fn->nv; ++k) e->arity[k] = (int8_t)air_arity(fn->v[k].op);
+    for (unsigned k = 0; k < fn->nv; ++k) {
+      AirOp op = fn->v[k].op;
+      /* These are pre-native semantic C operations, not a bytecode
+       * cursor ABI. Refuse before publishing/executing the function. */
+      if (op == AIR_C_REG_GUARD || air_is_f80_semantic(op) || op == AIR_VA_ARG || op == AIR_VA_COPY || op == AIR_VA_END) {
+        free(e->arity); e->arity = NULL;
+        return AIR_INTERPRET_UNSUPPORTED;
+      }
+      e->arity[k] = (int8_t)air_arity(op);
+    }
   }
   for (unsigned k = 0; k < fn->nv; ++k)
     if (fn->v[k].op == AIR_SYSV_VA_START) { e->uses_va_start = 1; break; }

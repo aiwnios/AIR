@@ -637,6 +637,9 @@ static void parse(Options *o, const Args *a) {
     if (!*o->fe || !*o->assembler || !*o->linker || !*o->llvm_clang ||
         (o->runtime && !*o->runtime))
         error("empty tool or runtime path",NULL);
+#if !defined(__linux__) || !defined(__x86_64__) || defined(AIR_C23_WASI_HOST)
+    if (o->emit_llvm) error("LLVM emission requires a Linux x86-64 host",NULL);
+#endif
     if (eq(o->dep,"-M") || eq(o->dep,"-MM")) o->stage=DEPENDENCIES;
     if (o->cir) {
         if (o->stage>ASSEMBLY) error("--emit-cir conflicts with the selected frontend mode",NULL);
@@ -1242,6 +1245,11 @@ static void assemble_native(const Options *o,InputKind kind,
 }
 
 static void check_llvm(const Options *o) {
+    if(o->holyc||o->jit||o->freestanding||o->tls_model||
+       o->pgo_gen||o->opt_stats)
+        error("AIR LLVM requires hosted SysV C without native backend controls",NULL);
+    /* Native assembler selection is irrelevant: LLVM uses neither assembler
+       route. Preserve the existing IR-only Clang assembly contract. */
     if (o->stage!=ASSEMBLY && o->stage!=OBJECT)
         error("-emit-llvm requires -S (LLVM IR) or -c (LLVM bitcode)",NULL);
     if (o->stage==ASSEMBLY&&o->lto)
@@ -1602,7 +1610,7 @@ static void help(void) {
          "  -fsyntax-only       check syntax and types\n"
          "  --emit-cir          dump typed C IR\n"
          "  --airbc-entry=NAME  select C symbol as entry 0 of an AIRBC bundle\n"
-         "  -emit-llvm -S       write AIR-generated LLVM IR (experimental)\n"
+         "  -emit-llvm -S       write LLVM IR via the common CIR->AIR scalar backend\n"
          "  -emit-llvm -c       write LLVM bitcode via Clang (LTO mode optional)\n"
          "  -flto[=thin|full]   LLVM bitcode only: requires -emit-llvm -c on hosted x86-64\n"
          "                    native AIR LTO is not supported\n"

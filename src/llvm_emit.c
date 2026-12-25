@@ -1,5 +1,7 @@
 #include "air/llvm_emit.h"
 #include "air/atomic_rmw.h"
+#include "air/block_ir.h"
+#include "air/small_copy.h"
 #include "air/text.h"
 #include <stdarg.h>
 #include <stdint.h>
@@ -10,6 +12,7 @@ typedef struct {
   char *data;
   size_t len, cap;
   int oom;
+  int typed_c; /* exact scalar ABI path avoids floating identity arithmetic */
 } AirLlvmBuf;
 
 static void lb_printf(AirLlvmBuf *b, const char *fmt, ...) {
@@ -131,7 +134,10 @@ static void lb_coerce_to_i64(AirLlvmBuf *b, unsigned dst_tmp, unsigned src_id,
 static void lb_coerce_to_f64(AirLlvmBuf *b, unsigned dst_tmp, unsigned src_id,
                              AirType src_t) {
   if (src_t == AIR_F64) {
-    lb_printf(b, "  %%cf%u = fadd double %%v%u, -0.0\n", dst_tmp, src_id);
+    if (b->typed_c)
+      lb_printf(b, "  %%cf%u = select i1 true, double %%v%u, double %%v%u\n",
+                dst_tmp, src_id, src_id);
+    else lb_printf(b, "  %%cf%u = fadd double %%v%u, -0.0\n", dst_tmp, src_id);
   } else if (src_t == AIR_F32) {
     lb_printf(b, "  %%cf%u = fpext float %%v%u to double\n", dst_tmp, src_id);
   } else {
@@ -142,7 +148,10 @@ static void lb_coerce_to_f64(AirLlvmBuf *b, unsigned dst_tmp, unsigned src_id,
 static void lb_coerce_to_f32(AirLlvmBuf *b, unsigned dst_tmp, unsigned src_id,
                              AirType src_t) {
   if (src_t == AIR_F32) {
-    lb_printf(b, "  %%cf%u = fadd float %%v%u, -0.0\n", dst_tmp, src_id);
+    if (b->typed_c)
+      lb_printf(b, "  %%cf%u = select i1 true, float %%v%u, float %%v%u\n",
+                dst_tmp, src_id, src_id);
+    else lb_printf(b, "  %%cf%u = fadd float %%v%u, -0.0\n", dst_tmp, src_id);
   } else if (src_t == AIR_F64) {
     lb_printf(b, "  %%cf%u = fptrunc double %%v%u to float\n", dst_tmp, src_id);
   } else {
@@ -152,10 +161,362 @@ static void lb_coerce_to_f32(AirLlvmBuf *b, unsigned dst_tmp, unsigned src_id,
   }
 }
 
-const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
+/* Keep C ABI boundary types separate from AIR's normalized word/FP
+ * representation. This is intentionally a fixed-scalar SysV x64 profile;
+ * a producer must supply an exact source-proven signature, including
+ * unused formal parameters and every call site. */
+static unsigned llvm_c_int_bits(AirLlvmCType t) {
+  switch (t) {
+  case AIR_LLVM_C_BOOL: return 1;
+  case AIR_LLVM_C_I8: case AIR_LLVM_C_U8: return 8;
+  case AIR_LLVM_C_I16: case AIR_LLVM_C_U16: return 16;
+  case AIR_LLVM_C_I32: case AIR_LLVM_C_U32: return 32;
+  case AIR_LLVM_C_I64: case AIR_LLVM_C_U64: return 64;
+  default: return 0;
+  }
+}
+static int llvm_c_signed(AirLlvmCType t) {
+  return t == AIR_LLVM_C_I8 || t == AIR_LLVM_C_I16 ||
+         t == AIR_LLVM_C_I32 || t == AIR_LLVM_C_I64;
+}
+static int llvm_c_fp(AirLlvmCType t) {
+  return t == AIR_LLVM_C_F32 || t == AIR_LLVM_C_F64;
+}
+const char *air_llvm_c_type_name(AirLlvmCType t) {
+  switch (t) {
+  case AIR_LLVM_C_VOID: return "void";
+  case AIR_LLVM_C_BOOL: return "i1";
+  case AIR_LLVM_C_I8: case AIR_LLVM_C_U8: return "i8";
+  case AIR_LLVM_C_I16: case AIR_LLVM_C_U16: return "i16";
+  case AIR_LLVM_C_I32: case AIR_LLVM_C_U32: return "i32";
+  case AIR_LLVM_C_I64: case AIR_LLVM_C_U64: return "i64";
+  case AIR_LLVM_C_PTR: return "ptr";
+  case AIR_LLVM_C_F32: return "float";
+  case AIR_LLVM_C_F64: return "double";
+  case AIR_LLVM_C_PAIR: return "{ i64, i64 }";
+  case AIR_LLVM_C_I64_I32: return "{ i64, i32 }";
+  case AIR_LLVM_C_PTR_I32: return "{ ptr, i32 }";
+  case AIR_LLVM_C_BYVAL16: return "ptr";
+  default: return NULL;
+  }
+}
+const char *air_llvm_c_ext_attr(AirLlvmCType t) {
+  if(t==AIR_LLVM_C_BYVAL16)return "byval([16 x i8]) align 8";
+  unsigned n = llvm_c_int_bits(t);
+  return n && n < 32 ? (llvm_c_signed(t) ? "signext" : "zeroext") : "";
+}
+static int llvm_valid_c_ident(const char *s) {
+  return llvm_valid_ident(s) && !(s[0] >= '0' && s[0] <= '9') &&
+         strncmp(s, "llvm.", 5) != 0;
+}
+const char *air_llvm_c_visibility_spelling(AirLlvmCVisibility v) {
+  switch(v) {
+  case AIR_LLVM_C_VIS_DEFAULT:return "";
+  case AIR_LLVM_C_VIS_HIDDEN:return "hidden ";
+  case AIR_LLVM_C_VIS_PROTECTED:return "protected ";
+  default:return NULL;
+  }
+}
+int air_llvm_c_promoted_vararg(AirLlvmCType t) {
+  /* Default C argument promotions already occurred in the source frontend.
+   * In particular never widen f32 or extend narrow integers at this layer. */
+  return t == AIR_LLVM_C_I32 || t == AIR_LLVM_C_U32 ||
+         t == AIR_LLVM_C_I64 || t == AIR_LLVM_C_U64 ||
+         t == AIR_LLVM_C_PTR || t == AIR_LLVM_C_F64;
+}
+int air_llvm_c_is_aggregate(AirLlvmCType t) {
+  return t==AIR_LLVM_C_PAIR||t==AIR_LLVM_C_I64_I32||t==AIR_LLVM_C_PTR_I32;
+}
+static AirLlvmCType llvm_c_piece(AirLlvmCType t,unsigned lane) {
+  return lane?(t==AIR_LLVM_C_PAIR?AIR_LLVM_C_U64:AIR_LLVM_C_U32):
+    (t==AIR_LLVM_C_PTR_I32?AIR_LLVM_C_PTR:AIR_LLVM_C_U64);
+}
+int air_llvm_c_flatten_signature(const AirLlvmCSignature *s,
+    AirLlvmCSignature *flat,AirLlvmCType params[64]) {
+  if(!s||!flat||!params||s->argc>64||(s->argc&&!s->params)||
+     !air_llvm_c_type_name(s->result)||s->result==AIR_LLVM_C_BYVAL16||
+     (s->variadic!=0&&s->variadic!=1)||s->fixed_argc>s->argc||
+     (!s->variadic&&s->fixed_argc)||
+     ((s->variadic||s->returns_twice)&&air_llvm_c_is_aggregate(s->result))||
+     (s->returns_twice!=0&&s->returns_twice!=1)||(s->returns_twice&&s->variadic))return 0;
+  unsigned gp=0,n=0;
+  for(unsigned j=0;j<s->argc;j++){
+    AirLlvmCType t=s->params[j];
+    if(!air_llvm_c_type_name(t)||t==AIR_LLVM_C_VOID||t==AIR_LLVM_C_BYVAL16)return 0;
+    if(air_llvm_c_is_aggregate(t)){
+      if(s->variadic||s->returns_twice||n==64)return 0;
+      if(gp<=4){
+        if(n>62)return 0;
+        params[n++]=llvm_c_piece(t,0);params[n++]=llvm_c_piece(t,1);gp+=2;
+      }else params[n++]=AIR_LLVM_C_BYVAL16; /* no partial GP consumption */
+    }else{
+      if(n==64)return 0;
+      params[n++]=t;
+      if(!llvm_c_fp(t)&&gp<6)gp++;
+    }
+  }
+  *flat=*s;flat->params=params;flat->argc=n;return 1;
+}
+static int llvm_c_signature_valid(const AirLlvmCSignature *s, unsigned argc) {
+  if (!s || s->argc != argc || argc > 64 || (!air_llvm_c_type_name(s->result)||s->result==AIR_LLVM_C_BYVAL16) ||
+      (argc && !s->params) || (s->variadic != 0 && s->variadic != 1) ||
+      s->fixed_argc > argc || (!s->variadic && s->fixed_argc) ||
+      ((s->variadic||s->returns_twice)&&air_llvm_c_is_aggregate(s->result)) ||
+      (s->returns_twice != 0 && s->returns_twice != 1) || (s->returns_twice && s->variadic))
+    return 0;
+  for (unsigned j = 0; j < argc; ++j)
+    if (s->params[j] == AIR_LLVM_C_VOID || ((s->returns_twice||s->variadic) && s->params[j]==AIR_LLVM_C_BYVAL16) || air_llvm_c_is_aggregate(s->params[j]) || !air_llvm_c_type_name(s->params[j]) ||
+        (s->variadic && j >= s->fixed_argc && !air_llvm_c_promoted_vararg(s->params[j])))
+      return 0;
+  return 1;
+}
+static int llvm_c_carrier_matches(AirLlvmCType t, AirType a) {
+  if (t == AIR_LLVM_C_F32) return a == AIR_F32;
+  if (t == AIR_LLVM_C_F64) return a == AIR_F64;
+  return a == AIR_BOOL || air_int_width(a) != 0;
+}
+static void lb_c_abi_type(AirLlvmBuf *b, AirLlvmCType t, int result) {
+  const char *ext = air_llvm_c_ext_attr(t);
+  if (result && *ext) lb_printf(b, "%s ", ext);
+  lb_printf(b, "%s", air_llvm_c_type_name(t));
+  if (!result && *ext) lb_printf(b, " %s", ext);
+}
+/* ABI -> AIR: extend narrow integer bits according to the C type, never
+ * infer a sign from an incoming register's undefined high part. Pointers
+ * become numeric AIR addresses. Identity on FP must not add an extra
+ * floating-point operation (which could alter signaling NaN payloads). */
+static int lb_c_from_abi(AirLlvmBuf *b, unsigned dst, AirLlvmCType t,
+                         AirType carrier, const char *source) {
+  if (t == AIR_LLVM_C_VOID || !llvm_c_carrier_matches(t, carrier)) return 0;
+  if (llvm_c_fp(t)) {
+    const char *ty = air_llvm_c_type_name(t);
+    lb_printf(b, "  %%v%u = select i1 true, %s %s, %s %s\n",
+              dst, ty, source, ty, source);
+  } else if (t == AIR_LLVM_C_PTR || t==AIR_LLVM_C_BYVAL16) {
+    lb_printf(b, "  %%v%u = ptrtoint ptr %s to i64\n", dst, source);
+  } else if (llvm_c_int_bits(t) == 64) {
+    lb_printf(b, "  %%v%u = add i64 %s, 0\n", dst, source);
+  } else {
+    unsigned bits = llvm_c_int_bits(t);
+    if (!bits) return 0;
+    lb_printf(b, "  %%v%u = %s i%u %s to i64\n", dst,
+              llvm_c_signed(t) ? "sext" : "zext", bits, source);
+  }
+  return 1;
+}
+/* AIR -> ABI: the frontend already applied the actual C conversion.
+ * Re-express the normalized word at the exact ABI width; no new arithmetic
+ * conversion or widening from f32 to double is allowed at fixed calls. */
+static int lb_c_to_abi(AirLlvmBuf *b, char *out, size_t cap, unsigned tmp,
+                       AirLlvmCType t, unsigned src, AirType carrier) {
+  if (t == AIR_LLVM_C_VOID || !llvm_c_carrier_matches(t, carrier)) return 0;
+  if (llvm_c_fp(t) || llvm_c_int_bits(t) == 64) {
+    snprintf(out, cap, "%%v%u", src);
+  } else if (t == AIR_LLVM_C_PTR || t==AIR_LLVM_C_BYVAL16) {
+    lb_printf(b, "  %%cab%u = inttoptr i64 %%v%u to ptr\n", tmp, src);
+    snprintf(out, cap, "%%cab%u", tmp);
+  } else {
+    unsigned bits = llvm_c_int_bits(t);
+    if (!bits) return 0;
+    lb_printf(b, "  %%cab%u = trunc i64 %%v%u to i%u\n", tmp, src, bits);
+    snprintf(out, cap, "%%cab%u", tmp);
+  }
+  return 1;
+}
+static int llvm_c_indirect_target(const AirLlvmCSignature *sig,unsigned block) {
+  if(!sig||!sig->indirect_targets)return 0;
+  for(unsigned j=0;j<sig->nindirect_targets;j++)if(sig->indirect_targets[j]==block)return 1;
+  return 0;
+}
+static const char *llvm_c_check_fn(const AirFunction *f,
+                                   const AirLlvmOptions *opts,
+                                   const AirLlvmCSignature *sig) {
+  if (!llvm_c_signature_valid(sig, f->argc) ||
+      sig->variadic != !!f->is_vararg || (sig->variadic && sig->fixed_argc != f->argc))
+    return "typed C LLVM: invalid function signature or variadic prefix";
+  if(sig->returns_twice)return "typed C LLVM: unsupported returns-twice definition";
+  if(sig->nindirect_targets>f->nb||!!sig->nindirect_targets!=!!sig->indirect_targets)
+    return "typed C LLVM: invalid indirect target list";
+  for(unsigned j=0;j<sig->nindirect_targets;j++){
+    unsigned target=sig->indirect_targets[j];
+    if(!target||target>=f->nb||(j&&sig->indirect_targets[j-1]>=target))
+      return "typed C LLVM: invalid or duplicate indirect target";
+  }
+  for(unsigned j=0;j<f->nb;j++)if(f->block[j].exit==AIR_JMPI){
+    unsigned v=f->block[j].result;
+    if(!sig->nindirect_targets||v>=f->nv||air_int_width(f->v[v].type)!=64)
+      return "typed C LLVM: invalid indirect branch source or missing target set";
+  }
+  if(sig->inline_policy!=AIR_LLVM_C_INLINE_NONE&&
+     sig->inline_policy!=AIR_LLVM_C_INLINE_ALWAYS&&
+     sig->inline_policy!=AIR_LLVM_C_INLINE_NEVER)
+    return "typed C LLVM: invalid function inlining policy";
+  if (!air_llvm_c_visibility_spelling(sig->visibility) ||
+      (opts->is_internal && sig->visibility != AIR_LLVM_C_VIS_DEFAULT))
+    return "typed C LLVM: invalid function visibility";
+  if (!llvm_valid_c_ident(opts->fn_name))
+    return "typed C LLVM: unsupported function symbol spelling";
+  if (opts->win64_cc || opts->tls_fs_segment || opts->tls_aarch64_x28 ||
+      f->has_setjmp || f->npins || f->nasms ||
+      f->x64_realign_rsp || f->sysv_ret_abi!=(air_llvm_c_is_aggregate(sig->result)?(AIR_ABI_INTEGER|(AIR_ABI_INTEGER<<2)):0))
+    return "typed C LLVM: unsupported function ABI, nonlocal, TLS or asm state";
+  if (f->ret_f64 != llvm_c_fp(sig->result))
+    return "typed C LLVM: result ABI disagrees with AIR";
+  for (unsigned j = 0; j < f->argc; ++j) {
+    AirStackArg a=f->param_stack?f->param_stack[j]:(AirStackArg){0};
+    bool byval=sig->params[j]==AIR_LLVM_C_BYVAL16;
+    if ((f->param_f64 ? f->param_f64[j] : 0) != llvm_c_fp(sig->params[j]) ||
+        (byval?(a.size!=16||a.align!=8):(a.size!=0)))
+      return "typed C LLVM: parameter ABI disagrees with AIR";
+  }
+  int va_checked=0;
+  for (unsigned i = 0; i < f->nv; ++i) {
+    const AirValue *v = f->v + i;
+    if(!va_checked&&(v->op==AIR_C_REG_GUARD||air_is_f80_semantic(v->op)||v->op==AIR_VA_ARG||v->op==AIR_VA_COPY||v->op==AIR_VA_END||
+                     v->op==AIR_SYSV_VA_START)){
+      if(!air_valid(f))return "invalid AIR semantic operation or function";
+      va_checked=1;
+    }
+    if (v->op == AIR_SEG_LOAD || v->op == AIR_RAW_ASM ||
+        v->op == AIR_PIN_GET || v->op == AIR_PIN_SET || v->op == AIR_PIN_ADDR ||
+        (v->op == AIR_IMM && v->symbol_kind != AIR_SYMBOL_NONE) ||
+        (v->op == AIR_FRAME_ADDR && v->aux) || air_mem_has_unknown_mode(v))
+      return "typed C LLVM: unsupported machine address/effect";
+  }
+  return NULL;
+}
+static const char *llvm_c_emit_call(AirLlvmBuf *b, unsigned *tmp_seq,
+    const AirFunction *f, unsigned i, const AirValue *v,
+    const AirLlvmCallbacks *cb, AirLlvmCCallSignature sig_cb, void *sig_ctx) {
+  if ((unsigned)v->aux >= f->ncalls)
+    return "typed C LLVM: call index out of range";
+  const AirCall *c = &f->calls[v->aux];
+  if (c->is_short > 1 ||
+      c->has_vargc_val || c->x64_ms_abi || c->x64_tls_gd)
+    return "typed C LLVM: unsupported call ABI";
+  if (c->arg_start > f->ncall_args || c->nargs > f->ncall_args - c->arg_start)
+    return "typed C LLVM: call arguments out of range";
+  const AirLlvmCSignature *sig = sig_cb ? sig_cb(sig_ctx, c, i) : NULL;
+  if (!llvm_c_signature_valid(sig, c->nargs)||sig->nindirect_targets||sig->indirect_targets)
+    return "typed C LLVM: missing or invalid source call signature";
+  if (sig->returns_twice && !c->is_short)
+    return "typed C LLVM: unsupported indirect returns-twice call";
+  /* This typed signature is the source-proven physical slot plan. */
+  if (sig->variadic != c->is_vararg ||
+      c->vararg_fixed != (sig->variadic ? sig->fixed_argc : 0))
+    return "typed C LLVM: variadic call prefix disagrees with AIR";
+  bool aggregate=air_llvm_c_is_aggregate(sig->result);
+  if (c->sysv_ret_abi!=(aggregate?(AIR_ABI_INTEGER|(AIR_ABI_INTEGER<<2)):0)||c->ret_f64 != llvm_c_fp(sig->result) ||
+      !llvm_c_carrier_matches(sig->result, v->type))
+    return "typed C LLVM: call result disagrees with AIR";
+  char callee[224], args[64][32];
+  int semantic_memmove=0;
+  if (c->is_short) {
+    char sym[192]={0};
+    AirLlvmSymKind kind=cb&&cb->resolve_call?cb->resolve_call(cb->ctx,c,sym,sizeof sym):AIR_LLVM_SYM_NONE;
+    if(kind==AIR_LLVM_SYM_C_MEMMOVE){
+      /* The producer's distinct resolver kind is the semantic provenance,
+       * never just a C symbol called memmove. Validate the exact fixed
+       * signature and constant bound again at the shared LLVM boundary. */
+      if(strcmp(sym,"memmove")||c->nargs!=3||sig->variadic||
+         sig->result!=AIR_LLVM_C_PTR||sig->params[0]!=AIR_LLVM_C_PTR||
+         sig->params[1]!=AIR_LLVM_C_PTR||sig->params[2]!=AIR_LLVM_C_U64)
+        return "typed C LLVM: invalid synthetic fixed memmove signature";
+      unsigned n=f->call_args[c->arg_start+2].val;
+      if(n>=i||f->v[n].op!=AIR_IMM||f->v[n].imm<=AIR_SMALL_COPY_MAX||
+         f->v[n].imm>AIR_LLVM_C_MEMMOVE_MAX)
+        return "typed C LLVM: invalid synthetic fixed memmove size";
+      semantic_memmove=1;
+    }else{
+      if(kind!=AIR_LLVM_SYM_DIRECT||!llvm_valid_c_ident(sym))
+        return "typed C LLVM: unresolved or non-direct C call symbol";
+      snprintf(callee, sizeof callee, "@%s", sym);
+    }
+  } else {
+    if (v->a >= i || air_int_width(f->v[v->a].type) != 64)
+      return "typed C LLVM: invalid indirect callee address";
+    lb_printf(b, "  %%cfn%u = inttoptr i64 %%v%u to ptr\n", i, v->a);
+    snprintf(callee, sizeof callee, "%%cfn%u", i);
+  }
+  for (unsigned j = 0; j < c->nargs; ++j) {
+    const AirCallArg *a = &f->call_args[c->arg_start + j];
+    bool byval=sig->params[j]==AIR_LLVM_C_BYVAL16;
+    if ((byval?(a->on_stack.size!=16||a->on_stack.align!=8):(a->on_stack.size!=0)) ||
+        a->val >= i || a->is_f64 != llvm_c_fp(sig->params[j]) ||
+        !lb_c_to_abi(b, args[j], sizeof(args[j]), ++*tmp_seq, sig->params[j],
+                     a->val, f->v[a->val].type))
+      return "typed C LLVM: call argument disagrees with AIR";
+    if(byval){
+      /* A packed containing object can underalign this address. Materialize
+       * private aligned storage before passing a byval align 8 pointer. */
+      lb_printf(b,"  call void @llvm.memmove.p0.p0.i64(ptr %%abv%u, ptr %s, i64 16, i1 false)\n",j,args[j]);
+      snprintf(args[j],sizeof args[j],"%%abv%u",j);
+    }
+  }
+  if(semantic_memmove){
+    /* Alignment is deliberately not strengthened; LLVM memmove preserves
+     * overlap including self copy, and returns no value. Recreate AIR's
+     * ordinary memmove destination-pointer result without a library call. */
+    unsigned n=f->call_args[c->arg_start+2].val;
+    lb_printf(b,"  call void @llvm.memmove.p0.p0.i64(ptr %s, ptr %s, i64 %llu, i1 false)\n",
+              args[0],args[1],(unsigned long long)f->v[n].imm);
+    if(!lb_c_from_abi(b,i,AIR_LLVM_C_PTR,v->type,args[0]))
+      return "typed C LLVM: synthetic memmove result conversion failed";
+    return NULL;
+  }
+  if (sig->result == AIR_LLVM_C_VOID) lb_printf(b, "  call ");
+  else lb_printf(b, "  %%cr%u = call ", i);
+  lb_c_abi_type(b, sig->result, 1);
+  if (sig->variadic) {
+    /* The variadic call-site function type is an ABI requirement, e.g.
+     * LLVM's x86-64 lowering uses it to set AL for vector arguments. The
+     * type has the exact fixed prefix; only the actual operands carry
+     * parameter attributes such as signext. */
+    lb_printf(b, " (");
+    for (unsigned j = 0; j < sig->fixed_argc; ++j)
+      lb_printf(b, "%s, ", air_llvm_c_type_name(sig->params[j]));
+    lb_printf(b, "...)");
+  }
+  lb_printf(b, " %s(", callee);
+  for (unsigned j = 0; j < c->nargs; ++j) {
+    if (j) lb_printf(b, ", ");
+    lb_c_abi_type(b, sig->params[j], 0);
+    lb_printf(b, " %s", args[j]);
+  }
+  lb_printf(b, ")%s\n",sig->returns_twice?" returns_twice":"");
+  /* Native AIR represents an effect-only void call with a word placeholder;
+   * the source signature producer guarantees that C does not read it as
+   * an actual return value. Preserve a well-defined AIR placeholder. */
+  if (sig->result == AIR_LLVM_C_VOID) lb_printf(b, "  %%v%u = add i64 0, 0\n", i);
+  else if(aggregate){
+    int64_t off=(int64_t)f->frame_size+c->sysv_ret_offset;
+    if(off<0||off+16>f->frame_size||c->sysv_ret_offset>=0)
+      return "typed C LLVM: aggregate call result home out of frame";
+    const char *rt=air_llvm_c_type_name(sig->result);
+    lb_printf(b,"  %%arh%u = getelementptr i8, ptr %%frame, i64 %lld\n",i,(long long)off);
+    for(unsigned lane=0;lane<2;lane++){
+      const char *ty=air_llvm_c_type_name(llvm_c_piece(sig->result,lane));
+      lb_printf(b,"  %%are%u_%u = extractvalue %s %%cr%u, %u\n"
+                  "  %%arp%u_%u = getelementptr i8, ptr %%arh%u, i64 %u\n"
+                  "  store %s %%are%u_%u, ptr %%arp%u_%u, align 1\n",
+                  i,lane,rt,i,lane,i,lane,i,lane*8,ty,i,lane,i,lane);
+    }
+    lb_printf(b,"  %%v%u = ptrtoint ptr %%arh%u to i64\n",i,i);
+  }else {
+    char source[32];
+    snprintf(source, sizeof source, "%%cr%u", i);
+    if (!lb_c_from_abi(b, i, sig->result, v->type, source))
+      return "typed C LLVM: call result conversion failed";
+  }
+  return NULL;
+}
+
+static const char *air_emit_llvm_fn_str_impl(char **out_str, size_t *out_len,
                                  const AirFunction *f,
                                  const AirLlvmOptions *opts,
-                                 const AirLlvmCallbacks *cb) {
+                                 const AirLlvmCallbacks *cb,
+                                 const AirLlvmCSignature *sig,
+                                 AirLlvmCCallSignature sig_cb, void *sig_ctx) {
   if (!out_str || !out_len || !f || !opts || !opts->fn_name || !llvm_valid_ident(opts->fn_name))
     return "invalid arguments";
   if (opts->is_internal < 0 || opts->is_internal > 1 ||
@@ -167,8 +528,12 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
   if (!f->nb || !f->nv) return "empty function";
   if (f->npins && f->nasms) return "pinned registers with inline asm";
   if (f->bc_fail_fn) return "bounds check";
-  if (f->sysv_ret_abi || f->param_stack) return "aggregate ABI";
+  if (!sig&&(f->sysv_ret_abi || f->param_stack)) return "aggregate ABI";
   if (f->argc > 64) return "too many parameters";
+  if (sig) {
+    const char *why = llvm_c_check_fn(f, opts, sig);
+    if (why) return why;
+  }
 
   for (unsigned i = 0; i < f->nvars; ++i) {
     if (f->vars[i].type == AIR_V128) return "v128 virtual slot";
@@ -177,23 +542,39 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
     if (f->v[i].type == AIR_V128) return "v128 value";
   }
 
-  AirLlvmBuf buf = {0};
+  AirLlvmBuf buf = {.typed_c = sig != NULL};
   const char *err = NULL;
   unsigned tmp_seq = 0;
+  unsigned switch_budget=AIR_MAX_VALUES, switch_keys=AIR_MAX_VALUES;
 
-  /* Function header */
-  lb_printf(&buf, "define %s%s%s @%s(",
-            opts->is_internal ? "internal " : "dso_local ",
-            opts->win64_cc ? "win64cc " : "",
-            f->ret_f64 ? "double" : "i64",
-            opts->fn_name);
-  for (unsigned i = 0; i < f->argc; ++i) {
-    int is_f64 = f->param_f64 && f->param_f64[i];
-    lb_printf(&buf, "%s%s %%p%u", i ? ", " : "", is_f64 ? "double" : "i64", i);
+  /* Function header. An externally visible C definition must remain
+   * preemptible unless the module contract explicitly says otherwise. */
+  if (sig) {
+    lb_printf(&buf, "define %s%s", opts->is_internal ? "internal " : "",
+              air_llvm_c_visibility_spelling(sig->visibility));
+    lb_c_abi_type(&buf, sig->result, 1);
+    lb_printf(&buf, " @%s(", opts->fn_name);
+    for (unsigned i = 0; i < f->argc; ++i) {
+      if (i) lb_printf(&buf, ", ");
+      lb_c_abi_type(&buf, sig->params[i], 0);
+      lb_printf(&buf, " %%p%u", i);
+    }
+    if(sig->variadic)lb_printf(&buf, f->argc?", ...":"...");
+  } else {
+    lb_printf(&buf, "define %s%s%s @%s(",
+              opts->is_internal ? "internal " : "dso_local ",
+              opts->win64_cc ? "win64cc " : "",
+              f->ret_f64 ? "double" : "i64", opts->fn_name);
+    for (unsigned i = 0; i < f->argc; ++i) {
+      int is_f64 = f->param_f64 && f->param_f64[i];
+      lb_printf(&buf, "%s%s %%p%u", i ? ", " : "", is_f64 ? "double" : "i64", i);
+    }
   }
-  lb_printf(&buf, ") \"frame-pointer\"=\"all\"%s%s {\nentry:\n",
+  lb_printf(&buf, ") \"frame-pointer\"=\"all\"%s%s%s {\nentry:\n",
             opts->no_red_zone ? " noredzone" : "",
-            opts->tls_aarch64_x28 ? " \"target-features\"=\"+reserve-x28\"" : "");
+            opts->tls_aarch64_x28 ? " \"target-features\"=\"+reserve-x28\"" : "",
+            sig&&sig->inline_policy==AIR_LLVM_C_INLINE_ALWAYS ? " alwaysinline" :
+            sig&&sig->inline_policy==AIR_LLVM_C_INLINE_NEVER ? " noinline" : "");
 
   /* Logical frame alloca: covers [-frame_size .. +neg_span + 16 + extra_frame]. */
   int64_t frame_neg = f->frame_size > 0 ? (int64_t)f->frame_size : 0;
@@ -204,6 +585,20 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
   lb_printf(&buf, "  %%frame = alloca [%lld x i8], align 16\n",
             (long long)frame_total);
 
+  /* Reusable private byval temporaries, one per physical argument slot.
+   * Their lifetime is this C function, not an iteration of a call loop. */
+  if(sig){
+    uint64_t byval_slots=0;
+    for(unsigned j=0;j<f->ncalls;j++){
+      const AirCall *c=&f->calls[j];
+      if(c->nargs>64||c->arg_start>f->ncall_args||c->nargs>f->ncall_args-c->arg_start)continue;
+      for(unsigned k=0;k<c->nargs;k++)
+        if(f->call_args[c->arg_start+k].on_stack.size)
+          byval_slots|=UINT64_C(1)<<k;
+    }
+    for(unsigned j=0;j<64;j++)if(byval_slots&(UINT64_C(1)<<j))
+      lb_printf(&buf,"  %%abv%u = alloca [16 x i8], align 8\n",j);
+  }
   /* Virtual slot allocas */
   for (unsigned s = 0; s < f->nvars; ++s) {
     const char *st = llvm_val_type(f->vars[s].type);
@@ -235,9 +630,24 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
       AirType vt = v->type;
 
       switch (v->op) {
+      case AIR_LADDR:
+        if(!sig||v->type!=AIR_U64||v->a||v->b||v->c||v->imm||v->aux<0||
+           !llvm_c_indirect_target(sig,(unsigned)v->aux)){
+          err="unproven LLVM label address";break;
+        }
+        lb_printf(&buf,"  %%v%u = ptrtoint ptr blockaddress(@%s, %%b%u) to i64\n",
+                  i,opts->fn_name,(unsigned)v->aux);
+        break;
       case AIR_ARG: {
         unsigned idx = (unsigned)v->imm;
         if (idx >= f->argc) { err = "arg index out of range"; break; }
+        if (sig) {
+          char source[32];
+          snprintf(source, sizeof source, "%%p%u", idx);
+          if (!lb_c_from_abi(&buf, i, sig->params[idx], vt, source))
+            err = "typed C LLVM: parameter carrier disagrees with signature";
+          break;
+        }
         int param_f64 = f->param_f64 && f->param_f64[idx];
         if (vt == AIR_F64) {
           if (param_f64)
@@ -275,6 +685,12 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
       }
       case AIR_COPY: {
         AirType at = f->v[v->a].type;
+        if (sig && vt == at && llvm_is_float_type(vt)) {
+          const char *ty = llvm_val_type(vt);
+          lb_printf(&buf, "  %%v%u = select i1 true, %s %%v%u, %s %%v%u\n",
+                    i, ty, v->a, ty, v->a);
+          break;
+        }
         if (vt == AIR_F64) {
           if (at == AIR_F64)
             lb_printf(&buf, "  %%v%u = fadd double %%v%u, -0.0\n", i, v->a);
@@ -393,7 +809,8 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
         AirLlvmSymKind sk = cb->resolve_data(cb->ctx, v->aux,
                                              v->op == AIR_SHORT_ADDR,
                                              sym, sizeof(sym));
-        if (sk == AIR_LLVM_SYM_NONE || !llvm_valid_ident(sym)) {
+        if (sk == AIR_LLVM_SYM_NONE || sk == AIR_LLVM_SYM_C_MEMMOVE || !llvm_valid_ident(sym) ||
+            (sig && (!llvm_valid_c_ident(sym) || sk == AIR_LLVM_SYM_SLOT))) {
           err = "unresolved data symbol";
           break;
         }
@@ -639,6 +1056,99 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
           lb_coerce_to_f64(&buf, ta, v->a, f->v[v->a].type);
           lb_printf(&buf, "  %%v%u = bitcast double %%cf%u to i64\n", i, ta);
         }
+        break;
+      }
+      case AIR_C_REG_GUARD: {
+        if(!sig||v->a>=i||air_int_width(f->v[v->a].type)!=64||vt!=AIR_U64||
+           (v->aux!=32&&v->aux!=64)||v->imm>1||v->b||v->c){
+          err="invalid typed LLVM tied register guard";break;
+        }
+        const char *effect=v->imm?"sideeffect ":"";
+        if(v->aux==64)
+          lb_printf(&buf,"  %%v%u = call i64 asm %s\"\", \"=r,0,~{dirflag},~{fpsr},~{flags}\"(i64 %%v%u)\n",
+                    i,effect,v->a);
+        else
+          lb_printf(&buf,"  %%rg.in%u = trunc i64 %%v%u to i32\n"
+                         "  %%rg.out%u = call i32 asm %s\"\", \"=r,0,~{dirflag},~{fpsr},~{flags}\"(i32 %%rg.in%u)\n"
+                         "  %%v%u = zext i32 %%rg.out%u to i64\n",
+                    i,v->a,i,effect,i,i,i);
+        break;
+      }
+      case AIR_SYSV_VA_START: case AIR_VA_COPY: case AIR_VA_END: case AIR_VA_ARG: {
+        if(!sig || (v->op==AIR_SYSV_VA_START&&!sig->variadic) ||
+           v->a>=i || air_int_width(f->v[v->a].type)!=64 || v->imm ||
+           (v->op==AIR_VA_COPY && (v->b>=i || air_int_width(f->v[v->b].type)!=64))){
+          err="invalid typed C variadic cursor operation";break;
+        }
+        lb_printf(&buf,"  %%vap%u = inttoptr i64 %%v%u to ptr\n",i,v->a);
+        if(v->op==AIR_VA_ARG){
+          AirLlvmCType t;
+          switch(v->aux){
+          case AIR_VA_I32:t=AIR_LLVM_C_I32;break;
+          case AIR_VA_U32:t=AIR_LLVM_C_U32;break;
+          case AIR_VA_I64:t=AIR_LLVM_C_I64;break;
+          case AIR_VA_U64:t=AIR_LLVM_C_U64;break;
+          case AIR_VA_PTR:t=AIR_LLVM_C_PTR;break;
+          case AIR_VA_F64:t=AIR_LLVM_C_F64;break;
+          default:err="unsupported typed scalar va_arg";break;
+          }
+          if(err)break;
+          if(vt!=(t==AIR_LLVM_C_F64?AIR_F64:
+                  t==AIR_LLVM_C_I32||t==AIR_LLVM_C_I64?AIR_I64:AIR_U64) || v->b || v->c){
+            err="typed va_arg carrier mismatch";break;
+          }
+          /* LLVM 19 x86 va_arg's custom inserter splits a machine
+           * block. At O0 an input produced by a same-block load may otherwise
+           * be reloaded from an uninitialized spill in the new blocks.
+           * Force the cursor and outstanding values over an explicit IR edge;
+           * optimized tiers may merge it after selecting the regular path. */
+          lb_printf(&buf,"  br label %%vargsplit%u\nvargsplit%u:\n"
+                        "  %%vaa%u = va_arg ptr %%vap%u, %s\n",
+                    i,i,i,i,air_llvm_c_type_name(t));
+          snprintf(cur_bb,sizeof cur_bb,"vargsplit%u",i);
+          char from[32];snprintf(from,sizeof from,"%%vaa%u",i);
+          if(!lb_c_from_abi(&buf,i,t,vt,from))err="typed va_arg result mismatch";
+        }else{
+          if(vt!=AIR_U64||v->aux||v->c||(v->op!=AIR_VA_COPY&&v->b)){
+            err="invalid typed variadic cursor effect";break;
+          }
+          if(v->op==AIR_VA_COPY){
+            lb_printf(&buf,"  %%vas%u = inttoptr i64 %%v%u to ptr\n"
+                          "  call void @llvm.va_copy.p0(ptr %%vap%u, ptr %%vas%u)\n",i,v->b,i,i);
+          }else lb_printf(&buf,"  call void @llvm.va_%s.p0(ptr %%vap%u)\n",
+                         v->op==AIR_SYSV_VA_START?"start":"end",i);
+          lb_printf(&buf,"  %%v%u = add i64 0, 0\n",i);
+        }
+        break;
+      }
+      case AIR_F80_LITERAL:case AIR_F80_BIN:case AIR_F80_FROM:case AIR_F80_TO:case AIR_F80_CMP:{
+        if(!sig){err="F80 requires typed C LLVM";break;}
+        lb_printf(&buf,"  %%exap%u = inttoptr i64 %%v%u to ptr\n",i,v->a);
+        if(v->op==AIR_F80_LITERAL)
+          lb_printf(&buf,"  store x86_fp80 0xK%04X%016llX, ptr %%exap%u, align 1\n", (unsigned)v->aux,(unsigned long long)v->imm,i);
+        else if(v->op==AIR_F80_FROM){
+          AirType bt=f->v[v->b].type;
+          lb_printf(&buf,"  %%exr%u = %s %s %%v%u to x86_fp80\n",i,v->aux==AIR_F80_FLOAT?"fpext":v->aux==AIR_F80_SIGNED?"sitofp":"uitofp",llvm_val_type(bt),v->b);
+          lb_printf(&buf,"  store x86_fp80 %%exr%u, ptr %%exap%u, align 1\n",i,i);
+        }else if(v->op==AIR_F80_BIN||v->op==AIR_F80_CMP){
+          lb_printf(&buf,"  %%exbp%u = inttoptr i64 %%v%u to ptr\n  %%exb%u = load x86_fp80, ptr %%exbp%u, align 1\n",i,v->b,i,i);
+          if(v->op==AIR_F80_CMP){
+            const char *pred[]={"oeq","une","olt","ole","ogt","oge"};
+            lb_printf(&buf,"  %%exa%u = load x86_fp80, ptr %%exap%u, align 1\n  %%excmp%u = fcmp %s x86_fp80 %%exa%u, %%exb%u\n  %%v%u = zext i1 %%excmp%u to i64\n",i,i,i,pred[v->aux],i,i,i,i);
+          }else{
+            if(v->aux==AIR_F80_NEG)lb_printf(&buf,"  %%exr%u = fneg x86_fp80 %%exb%u\n",i,i);
+            else{
+              const char *op[]={"fadd","fsub","fmul","fdiv"};
+              lb_printf(&buf,"  %%excp%u = inttoptr i64 %%v%u to ptr\n  %%exc%u = load x86_fp80, ptr %%excp%u, align 1\n  %%exr%u = %s x86_fp80 %%exb%u, %%exc%u\n",i,v->c,i,i,i,op[v->aux],i,i);
+            }
+            lb_printf(&buf,"  store x86_fp80 %%exr%u, ptr %%exap%u, align 1\n",i,i);
+          }
+        }else{
+          lb_printf(&buf,"  %%exa%u = load x86_fp80, ptr %%exap%u, align 1\n",i,i);
+          if(v->aux==AIR_F80_TRUTH)lb_printf(&buf,"  %%excmp%u = fcmp une x86_fp80 %%exa%u, 0xK00000000000000000000\n  %%v%u = zext i1 %%excmp%u to i64\n",i,i,i,i);
+          else lb_printf(&buf,"  %%v%u = %s x86_fp80 %%exa%u to %s\n",i,v->aux==AIR_F80_FLOAT?"fptrunc":v->aux==AIR_F80_SIGNED?"fptosi":"fptoui",i,llvm_val_type(vt));
+        }
+        if(v->op!=AIR_F80_TO&&v->op!=AIR_F80_CMP)lb_printf(&buf,"  %%v%u = add i64 %%v%u, 0\n",i,v->a);
         break;
       }
       case AIR_LOAD: {
@@ -1163,6 +1673,10 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
         break;
       }
       case AIR_CALL: {
+        if (sig) {
+          err = llvm_c_emit_call(&buf, &tmp_seq, f, i, v, cb, sig_cb, sig_ctx);
+          break;
+        }
         if ((unsigned)v->aux >= f->ncalls) { err = "call index out of range"; break; }
         const AirCall *c = &f->calls[v->aux];
         if (c->sysv_ret_abi || c->x64_ms_abi || c->x64_tls_gd) {
@@ -1195,7 +1709,7 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
           if (!cb || !cb->resolve_call) { err = "no call resolver"; break; }
           char sym[192];
           AirLlvmSymKind sk = cb->resolve_call(cb->ctx, c, sym, sizeof(sym));
-          if (sk == AIR_LLVM_SYM_NONE || !llvm_valid_ident(sym)) {
+          if (sk == AIR_LLVM_SYM_NONE || sk == AIR_LLVM_SYM_C_MEMMOVE || !llvm_valid_ident(sym)) {
             err = "unresolved call target";
             break;
           }
@@ -1252,6 +1766,35 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
     /* Block terminator */
     switch (blk->exit) {
     case AIR_RET: {
+      if (sig) {
+        if (sig->result == AIR_LLVM_C_VOID) lb_printf(&buf, "  ret void\n");
+        else if(air_llvm_c_is_aggregate(sig->result)){
+          if(blk->result>=f->nv||air_int_width(f->v[blk->result].type)!=64){
+            err="typed C LLVM: invalid aggregate return home";break;
+          }
+          const char *rt=air_llvm_c_type_name(sig->result);
+          lb_printf(&buf,"  %%rrh%u = inttoptr i64 %%v%u to ptr\n",k,blk->result);
+          for(unsigned lane=0;lane<2;lane++){
+            const char *ty=air_llvm_c_type_name(llvm_c_piece(sig->result,lane));
+            lb_printf(&buf,"  %%rrp%u_%u = getelementptr i8, ptr %%rrh%u, i64 %u\n"
+                          "  %%rre%u_%u = load %s, ptr %%rrp%u_%u, align 1\n",
+                      k,lane,k,lane*8,k,lane,ty,k,lane);
+            if(!lane)lb_printf(&buf,"  %%rrv%u_0 = insertvalue %s poison, %s %%rre%u_0, 0\n",k,rt,ty,k);
+            else lb_printf(&buf,"  %%rrv%u_1 = insertvalue %s %%rrv%u_0, %s %%rre%u_1, 1\n",k,rt,k,ty,k);
+          }
+          lb_printf(&buf,"  ret %s %%rrv%u_1\n",rt,k);
+        }else {
+          char operand[32];
+          if (blk->result >= f->nv ||
+              !lb_c_to_abi(&buf, operand, sizeof operand, ++tmp_seq,
+                           sig->result, blk->result, f->v[blk->result].type)) {
+            err = "typed C LLVM: return carrier disagrees with signature";
+            break;
+          }
+          lb_printf(&buf, "  ret %s %s\n", air_llvm_c_type_name(sig->result), operand);
+        }
+        break;
+      }
       if (f->ret_f64) {
         unsigned tr = ++tmp_seq;
         lb_coerce_to_f64(&buf, tr, blk->result, f->v[blk->result].type);
@@ -1263,6 +1806,15 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
       }
       break;
     }
+    case AIR_JMPI:
+      if(!sig||!sig->nindirect_targets||blk->result>=f->nv||
+         air_int_width(f->v[blk->result].type)!=64){err="unproven LLVM indirect branch";break;}
+      lb_printf(&buf,"  %%jptr%u = inttoptr i64 %%v%u to ptr\n"
+                    "  indirectbr ptr %%jptr%u, [",k,blk->result,k);
+      for(unsigned j=0;j<sig->nindirect_targets;j++)
+        lb_printf(&buf,"%slabel %%b%u",j?", ":"",sig->indirect_targets[j]);
+      lb_printf(&buf,"]\n");
+      break;
     case AIR_JMP:
       lb_printf(&buf, "  br label %%b%u\n", blk->target);
       break;
@@ -1279,8 +1831,18 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
       break;
     }
     case AIR_SWITCH: {
-      if (blk->target >= f->nswitches) { err = "switch index out of range"; break; }
+      /* Revalidate even generic AIR functions, which need not have passed
+       * source CIR checking. Bound the total table and expanded range keys,
+       * reject invalid target/key order/overlap before emitting anything. */
+      if (blk->result>=f->nv||blk->result<blk->start||blk->result>=blk->end||
+          !air_switch_valid(f,blk,&switch_budget)) { err = "invalid or oversized AIR switch"; break; }
       const AirSwitch *sw = &f->switches[blk->target];
+      for(unsigned j=0;j<sw->count;j++){
+        const AirSwitchCase *sc=&f->switch_cases[sw->start+j];
+        if(sc->span>256||sc->span>=switch_keys){err="large switch key expansion";break;}
+        switch_keys-=(unsigned)sc->span+1;
+      }
+      if(err)break;
       unsigned tc = ++tmp_seq;
       lb_coerce_to_i64(&buf, tc, blk->result, f->v[blk->result].type);
       lb_printf(&buf, "  switch i64 %%ci%u, label %%b%u [\n", tc, sw->default_block);
@@ -1313,6 +1875,33 @@ const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
   }
   free(buf.data);
   return err;
+}
+
+const char *air_emit_llvm_fn_str(char **out_str, size_t *out_len,
+                                 const AirFunction *f,
+                                 const AirLlvmOptions *opts,
+                                 const AirLlvmCallbacks *cb) {
+  return air_emit_llvm_fn_str_impl(out_str, out_len, f, opts, cb, NULL, NULL, NULL);
+}
+
+const char *air_emit_llvm_c_fn_str(char **out_str, size_t *out_len,
+    const AirFunction *f, const AirLlvmOptions *opts,
+    const AirLlvmCallbacks *cb, const AirLlvmCSignature *sig,
+    AirLlvmCCallSignature sig_cb, void *sig_ctx) {
+  if (!sig) return "typed C LLVM: missing function signature";
+  return air_emit_llvm_fn_str_impl(out_str, out_len, f, opts, cb, sig, sig_cb, sig_ctx);
+}
+
+const char *air_emit_llvm_c_fn(FILE *out, const AirFunction *f,
+    const AirLlvmOptions *opts, const AirLlvmCallbacks *cb,
+    const AirLlvmCSignature *sig, AirLlvmCCallSignature sig_cb, void *sig_ctx) {
+  if (!out) return "invalid arguments";
+  char *str = NULL; size_t len = 0;
+  const char *why = air_emit_llvm_c_fn_str(&str, &len, f, opts, cb, sig, sig_cb, sig_ctx);
+  if (why) return why;
+  if (fwrite(str, 1, len, out) != len) why = "write failed";
+  free(str);
+  return why;
 }
 
 const char *air_emit_llvm_fn(FILE *out, const AirFunction *f,

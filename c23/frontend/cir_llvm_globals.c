@@ -74,7 +74,7 @@ static bool known_target(const CirModule *m,DataSymbol *symbols,size_t n,const c
   d->referenced=true;
   return true;
 }
-static const char *check_globals(const CirModule *m,DataSymbol *symbols,size_t n) {
+static const char *check_globals(const CirModule *m,DataSymbol *symbols,size_t n,CirLLVMResolveLabel label,void *ctx) {
   if(m->nlinks)return "AIR LLVM IR does not support ELF aliases or weak undefined symbols";
   if(m->file_asm.len)return "AIR LLVM IR does not support file-scope assembly";
   for(size_t j=0;j<m->ndata;++j){
@@ -96,7 +96,10 @@ static const char *check_globals(const CirModule *m,DataSymbol *symbols,size_t n
         return "AIR LLVM IR requires full-width single-symbol data relocations";
       if(r->offset<cursor||r->offset>d->size||r->width>d->size-r->offset)
         return "invalid AIR LLVM IR data relocation range";
-      if(!known_target(m,symbols,n,r->symbol))
+      char fn[192];unsigned block;
+      if(label&&label(ctx,r->symbol,fn,sizeof fn,&block)){
+        if(r->addend)return "unsupported nonzero source label relocation addend";
+      }else if(!known_target(m,symbols,n,r->symbol))
         return "AIR LLVM IR cannot classify an external data relocation target";
       cursor=r->offset+r->width;
     }
@@ -135,7 +138,7 @@ static void byte_field(FILE *out,size_t *count,const unsigned char *p,size_t a,s
   field(out,count);byte_type(out,b-a);
   if(init){fputc(' ',out);byte_init(out,p?p+a:NULL,b-a);}
 }
-static void packed(FILE *out,const CirData *d,bool init) {
+static void packed(FILE *out,const CirData *d,bool init,CirLLVMResolveLabel label,void *ctx) {
   size_t cursor=0,count=0;
   fputs("<{ ",out);
   for(size_t j=0;j<d->nrelocs;++j){
@@ -143,21 +146,26 @@ static void packed(FILE *out,const CirData *d,bool init) {
     byte_field(out,&count,d->bytes,cursor,r->offset,init);
     field(out,&count);fputs("ptr",out);
     if(init){
-      if(r->addend)fputs(" getelementptr (i8, ptr ",out);
-      else fputc(' ',out);
-      cir_llvm_print_symbol(out,r->symbol);
-      if(r->addend)fprintf(out,", i64 %" PRId64 ")",r->addend);
+      char fn[192];unsigned block;
+      if(label&&label(ctx,r->symbol,fn,sizeof fn,&block))
+        fprintf(out," blockaddress(@%s, %%b%u)",fn,block);
+      else{
+        if(r->addend)fputs(" getelementptr (i8, ptr ",out);
+        else fputc(' ',out);
+        cir_llvm_print_symbol(out,r->symbol);
+        if(r->addend)fprintf(out,", i64 %" PRId64 ")",r->addend);
+      }
     }
     cursor=r->offset+r->width;
   }
   byte_field(out,&count,d->bytes,cursor,d->size,init);
   fputs(" }>",out);
 }
-const char *cir_llvm_globals(FILE *out,const CirModule *m) {
+const char *cir_llvm_globals(FILE *out,const CirModule *m,CirLLVMResolveLabel label,void *ctx) {
   DataSymbol *symbols=NULL;
   size_t count=0;
   const char *why=build_index(m,&symbols,&count);
-  if(!why)why=check_globals(m,symbols,count);
+  if(!why)why=check_globals(m,symbols,count,label,ctx);
   if(why){free(symbols);return why;}
   for(size_t j=0;j<count;++j)if(!symbols[j].definition&&symbols[j].referenced){
     const char *name=symbols[j].name;
@@ -174,7 +182,7 @@ const char *cir_llvm_globals(FILE *out,const CirModule *m) {
     else if(d->weak)fputs("weak ",out);
     fputs(data_visibility(m,d->name),out);
     fputs(d->readonly?"constant ":"global ",out);
-    if(d->nrelocs){packed(out,d,false);fputc(' ',out);packed(out,d,true);}
+    if(d->nrelocs){packed(out,d,false,label,ctx);fputc(' ',out);packed(out,d,true,label,ctx);}
     else{byte_type(out,d->size);fputc(' ',out);byte_init(out,d->bytes,d->size);}
     /* The SysV AMD64 ABI gives array variables of at least 16 bytes
      * 16-byte alignment. The erased LLVM storage type cannot distinguish

@@ -77,6 +77,15 @@ int main(void) {
   CHECK(air_fp_arith(8,4,3)==34);
   CHECK(air_fp_i64(-30000000005.75)==-30000000005L);
   CHECK(air_fp_u64(0x1.0000000000001p63)==UINT64_C(0x8000000000000800));
+  /* C permits these conversions: integer truncation lies in the target
+     range, including -0.75 -> 0 for unsigned. Do not execute NaN/Inf or
+     out-of-range float-to-int conversions (undefined by C). */
+  const double si[] = {-0x1p63, -0x1.fffffffffffffp62, -0.75, -0.0, 0.0,
+                       0.75, 0x1.fffffffffffffp62};
+  const double ui[] = {-0.75, -0.0, 0.0, 0.75, 0x1p63,
+                       0x1.fffffffffffffp63};
+  for(unsigned i=0;i<sizeof(si)/sizeof(*si);i++)CHECK(air_fp_i64(si[i])==(long)si[i]);
+  for(unsigned i=0;i<sizeof(ui)/sizeof(*ui);i++)CHECK(air_fp_u64(ui[i])==(unsigned long)ui[i]);
   CHECK(air_fp_from_i64(-1234567890123456L)==-1234567890123456.0);
   CHECK(air_fp_from_u64(UINT64_C(0x8000000000000800))==0x1.0000000000001p63);
   CHECK(air_fp_narrow(0x1.000001p0)==1.0f);

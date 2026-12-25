@@ -73,7 +73,263 @@ static void check_f32_ops(void) {
   free(ir);
 }
 
-int main(void) {
+/* Typed C ABI tests exercise exact LLVM boundary types, not lossier
+ * native register classes. Optionally dump a standalone module for a
+ * verifier/GCC interoperability oracle. */
+typedef struct {
+  const AirLlvmCSignature *sig;
+  const char *target;
+  int slot;
+} TypedCall;
+static const AirLlvmCSignature *typed_call_signature(void *ctx,
+    const AirCall *call, unsigned value_id) {
+  TypedCall *c = ctx;
+  assert(call->nargs <= value_id);
+  return c->sig;
+}
+static AirLlvmSymKind typed_resolve_call(void *ctx, const AirCall *call,
+    char *buf, size_t cap) {
+  (void)call;
+  TypedCall *c = ctx;
+  snprintf(buf, cap, "%s", c->target);
+  return c->slot ? AIR_LLVM_SYM_SLOT : AIR_LLVM_SYM_DIRECT;
+}
+static AirType typed_carrier(AirLlvmCType t) {
+  if (t == AIR_LLVM_C_F32) return AIR_F32;
+  if (t == AIR_LLVM_C_F64) return AIR_F64;
+  return AIR_U64;
+}
+static void typed_decl(FILE *out, const char *name, const AirLlvmCSignature *sig) {
+  const char *attr = air_llvm_c_ext_attr(sig->result);
+  fprintf(out, "declare %s%s%s @%s(", attr, *attr ? " " : "",
+          air_llvm_c_type_name(sig->result), name);
+  for (unsigned j = 0; j < sig->argc; ++j) {
+    attr = air_llvm_c_ext_attr(sig->params[j]);
+    fprintf(out, "%s%s%s%s", j ? ", " : "", air_llvm_c_type_name(sig->params[j]),
+            *attr ? " " : "", attr);
+  }
+  fputs(")\n", out);
+}
+static void check_typed_case(FILE *out, const char *suffix,
+                            const AirLlvmCSignature *sig, int call) {
+  AirValue values[65] = {0};
+  uint8_t param_f64[64] = {0};
+  AirCallArg args[64] = {0};
+  unsigned n = sig->argc;
+  assert(n < 64);
+  for (unsigned j = 0; j < n; ++j) {
+    AirType ty = typed_carrier(sig->params[j]);
+    values[j] = (AirValue){.op=AIR_ARG, .type=ty, .imm=j};
+    args[j] = (AirCallArg){.val=j, .is_f64=ty==AIR_F32||ty==AIR_F64};
+    param_f64[j] = args[j].is_f64;
+  }
+  char name[64], ref[64];
+  snprintf(name, sizeof name, "air_%s_%s", call ? "bridge" : "identity", suffix);
+  snprintf(ref, sizeof ref, "ref_%s", suffix);
+  AirType rt = typed_carrier(sig->result);
+  AirCall record = {.arg_start=0, .nargs=n, .is_short=1,
+                    .ret_f64=rt==AIR_F32||rt==AIR_F64};
+  TypedCall tc = {sig, ref, 0};
+  AirLlvmCallbacks cb = {.ctx=&tc, .resolve_call=typed_resolve_call};
+  unsigned count = n, result = 0;
+  if (call) {
+    result = count++;
+    values[result] = (AirValue){.op=AIR_CALL, .type=rt, .aux=0};
+  } else if (!n) {
+    values[count++] = (AirValue){.op=AIR_IMM, .type=AIR_U64};
+  }
+  AirBlock block = {.start=0, .end=count, .exit=AIR_RET, .result=result};
+  AirFunction f = {.v=values,.nv=count,.block=&block,.nb=1,.argc=n,
+    .param_f64=param_f64,.ret_f64=rt==AIR_F32||rt==AIR_F64,
+    .calls=call?&record:NULL,.ncalls=call?1:0,
+    .call_args=call?args:NULL,.ncall_args=call?n:0};
+  AirLlvmOptions opts = {.fn_name=name};
+  char *ir = NULL;
+  size_t len = 0;
+  assert(air_valid(&f));
+  const char *why=air_emit_llvm_c_fn_str(&ir,&len,&f,&opts,&cb,sig,
+                                       typed_call_signature,&tc);
+  if (why) fprintf(stderr, "typed ABI %s: %s\n", name, why);
+  assert(!why);
+  assert(ir && len && !strstr(ir, "dso_local"));
+  char marker[128];
+  const char *attr=air_llvm_c_ext_attr(sig->result);
+  snprintf(marker,sizeof marker,"define %s%s%s @%s(",attr,*attr?" ":"",
+           air_llvm_c_type_name(sig->result),name);
+  assert(strstr(ir,marker));
+  snprintf(marker,sizeof marker,"ret %s",air_llvm_c_type_name(sig->result));
+  assert(strstr(ir,marker));
+  if (call) {
+    snprintf(marker,sizeof marker,"call %s%s%s @%s(",attr,*attr?" ":"",
+             air_llvm_c_type_name(sig->result),ref);
+    assert(strstr(ir,marker));
+  }
+  if (sig->result == AIR_LLVM_C_F32 || sig->result == AIR_LLVM_C_F64)
+    assert(!strstr(ir,"fadd")); /* identity does not alter FP bits */
+  if (out) {
+    if (call) typed_decl(out,ref,sig);
+    fputs(ir,out);
+  }
+  free(ir);
+  /* Refuse bad descriptors without transferring an output buffer. */
+  char *sentinel=(char *)"untouched";
+  ir=sentinel;len=321;
+  f.is_vararg=1;
+  assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opts,&cb,sig,
+                                typed_call_signature,&tc));
+  assert(ir==sentinel && len==321);
+  f.is_vararg=0;
+  if (call) {
+    assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opts,&cb,sig,NULL,NULL));
+    assert(ir==sentinel && len==321);
+    tc.slot=1;
+    assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opts,&cb,sig,
+                                  typed_call_signature,&tc));
+    assert(ir==sentinel && len==321);
+    tc.slot=0;
+    record.is_short=0;values[result].a=count; /* malformed indirect target */
+    assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opts,&cb,sig,
+                                  typed_call_signature,&tc));
+    assert(ir==sentinel && len==321);
+  }
+}
+static void check_typed_c_abi(FILE *out) {
+  static const char *names[] = {"void","bool","i8","u8","i16","u16","i32","u32",
+                                "i64","u64","ptr","f32","f64"};
+  for (unsigned j=0;j<sizeof(names)/sizeof(names[0]);++j) {
+    AirLlvmCType ty=(AirLlvmCType)j;
+    AirLlvmCSignature sig={.result=ty,.params=j?&ty:NULL,.argc=j?1u:0u};
+    check_typed_case(out,names[j],&sig,0);
+    check_typed_case(out,names[j],&sig,1);
+  }
+  static const AirLlvmCType mix[] = {
+    AIR_LLVM_C_I8,AIR_LLVM_C_U16,AIR_LLVM_C_PTR,AIR_LLVM_C_I32,AIR_LLVM_C_U64,
+    AIR_LLVM_C_F32,AIR_LLVM_C_F64,AIR_LLVM_C_I64,AIR_LLVM_C_U64,
+    AIR_LLVM_C_I32,AIR_LLVM_C_F32,AIR_LLVM_C_F64,AIR_LLVM_C_U8,AIR_LLVM_C_I64
+  };
+  AirLlvmCSignature sig={.result=AIR_LLVM_C_I64,.params=mix,.argc=sizeof(mix)/sizeof(mix[0])};
+  check_typed_case(out,"mix",&sig,1);
+}
+
+static void check_typed_call_modes(void) {
+  /* Native AIR has only normalized words/classes; the source callback is
+   * the authority for the fixed prototype and actual promoted tail. */
+  AirLlvmCType params[]={AIR_LLVM_C_PTR,AIR_LLVM_C_I32,AIR_LLVM_C_F64};
+  AirLlvmCSignature fn_sig={.result=AIR_LLVM_C_I32,.params=params,.argc=3};
+  AirLlvmCSignature call_sig=fn_sig;call_sig.variadic=1;call_sig.fixed_argc=1;
+  TypedCall tc={&call_sig,"ref_variadic",0};
+  AirLlvmCallbacks cb={.ctx=&tc,.resolve_call=typed_resolve_call};
+  AirCall record={.nargs=3,.is_short=1,.is_vararg=1,.vararg_fixed=1};
+  uint8_t param_f64[]={0,0,1};
+  AirCallArg args[]={{.val=0},{.val=1},{.val=2,.is_f64=1}};
+  AirValue values[]={
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_ARG,.type=AIR_I64,.imm=1},
+    {.op=AIR_ARG,.type=AIR_F64,.imm=2},
+    {.op=AIR_CALL,.type=AIR_I64,.aux=0}
+  };
+  AirBlock block={.start=0,.end=4,.exit=AIR_RET,.result=3};
+  AirFunction f={.v=values,.nv=4,.block=&block,.nb=1,.argc=3,
+    .param_f64=param_f64,.calls=&record,.ncalls=1,.call_args=args,.ncall_args=3};
+  AirLlvmOptions opt={.fn_name="air_variadic_bridge"};
+  char *ir=NULL;size_t len=0;
+  assert(air_valid(&f));
+  assert(!air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc));
+  assert(strstr(ir,"call i32 (ptr, ...) @ref_variadic(ptr "));
+  assert(strstr(ir,"double %v2"));
+  free(ir);ir=NULL;
+  /* Distinguish machine argument count from source fixed prefix. */
+  record.vararg_fixed=2;
+  assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc));
+  record.vararg_fixed=1;
+  AirLlvmCType bad[]={AIR_LLVM_C_PTR,AIR_LLVM_C_I8,AIR_LLVM_C_F64};
+  call_sig.params=bad;
+  assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc));
+  call_sig.params=params;
+  record.is_short=0;values[3].a=0;
+  /* Indirect variadic: the existing physical source callback supplies the
+   * prototype prefix, not an inferred type from the callee carrier. */
+  record.nargs=2;record.arg_start=1;
+  call_sig=(AirLlvmCSignature){.result=AIR_LLVM_C_I32,.params=params+1,.argc=2,.variadic=1,.fixed_argc=1};
+  assert(air_valid(&f));
+  assert(!air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc));
+  assert(strstr(ir,"call i32 (i32, ...) %cfn3("));
+  free(ir);ir=NULL;
+  call_sig.fixed_argc=0;
+  assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc));
+  call_sig.fixed_argc=1;call_sig.returns_twice=1;
+  assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc));
+  /* Same values: caller's first parameter is now a source function
+   * pointer; only following two args belong to the indirect prototype. */
+  record.is_vararg=0;record.vararg_fixed=0;record.nargs=2;record.arg_start=1;
+  call_sig=(AirLlvmCSignature){.result=AIR_LLVM_C_I32,.params=params+1,.argc=2};
+  opt.fn_name="air_indirect_bridge";
+  assert(air_valid(&f));
+  assert(!air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc));
+  assert(strstr(ir,"inttoptr i64 %v0 to ptr"));
+  assert(strstr(ir,"call i32 %cfn3(i32 "));
+  assert(strstr(ir,"double %v2"));
+  free(ir);
+}
+
+static AirLlvmSymKind move_resolver(void *ctx,const AirCall *call,char *buf,size_t cap){
+  (void)call;
+  snprintf(buf,cap,"memmove");
+  return *(AirLlvmSymKind *)ctx;
+}
+static void check_typed_large_copy(void){
+  AirLlvmCType params[]={AIR_LLVM_C_PTR,AIR_LLVM_C_PTR,AIR_LLVM_C_U64};
+  AirLlvmCSignature fn_sig={.result=AIR_LLVM_C_PTR,.params=params,.argc=2};
+  AirLlvmCSignature call_sig={.result=AIR_LLVM_C_PTR,.params=params,.argc=3};
+  TypedCall tc={&call_sig,"memmove",0};
+  AirLlvmSymKind kind=AIR_LLVM_SYM_C_MEMMOVE;
+  AirLlvmCallbacks cb={.ctx=&kind,.resolve_call=move_resolver};
+  AirCall call={.nargs=3,.is_short=1};
+  AirCallArg args[]={{.val=0},{.val=1},{.val=2}};
+  AirValue values[]={
+    {.op=AIR_ARG,.type=AIR_U64,.imm=0},
+    {.op=AIR_ARG,.type=AIR_U64,.imm=1},
+    {.op=AIR_IMM,.type=AIR_U64,.imm=304},
+    {.op=AIR_CALL,.type=AIR_U64,.aux=0}
+  };
+  AirBlock block={.start=0,.end=4,.exit=AIR_RET,.result=3};
+  AirFunction f={.v=values,.nv=4,.block=&block,.nb=1,.argc=2,
+    .calls=&call,.ncalls=1,.call_args=args,.ncall_args=3};
+  AirLlvmOptions opt={.fn_name="air_copy_bridge"};char *ir=NULL;size_t len=0;
+  assert(air_valid(&f));
+  assert(!air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc));
+  assert(strstr(ir,"call void @llvm.memmove.p0.p0.i64"));
+  assert(strstr(ir,"i64 304, i1 false)"));assert(!strstr(ir,"call ptr @memmove("));free(ir);ir=NULL;
+  /* The same user symbol and signature do not imply synthetic provenance. */
+  kind=AIR_LLVM_SYM_DIRECT;
+  assert(!air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc));
+  assert(strstr(ir,"call ptr @memmove("));assert(!strstr(ir,"call void @llvm.memmove"));free(ir);ir=NULL;
+  kind=AIR_LLVM_SYM_C_MEMMOVE;
+  values[2].imm=128;
+  assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc)&&!ir);
+  values[2].imm=AIR_LLVM_C_MEMMOVE_MAX+1u;
+  assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc)&&!ir);
+  values[2]=(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=0,.b=1};
+  assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc)&&!ir);
+  values[2]=(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=304};
+  call_sig.result=AIR_LLVM_C_U64;
+  assert(air_emit_llvm_c_fn_str(&ir,&len,&f,&opt,&cb,&fn_sig,typed_call_signature,&tc)&&!ir);
+  call_sig.result=AIR_LLVM_C_PTR;
+  assert(air_emit_llvm_fn_str(&ir,&len,&f,&opt,&cb)&&!ir);
+}
+
+int main(int argc, char **argv) {
+  FILE *typed=NULL;
+  if (argc==2) {
+    typed=fopen(argv[1],"w");
+    assert(typed);
+    fputs("target triple = \"x86_64-unknown-linux-gnu\"\n\n",typed);
+    air_emit_llvm_intrinsics(typed);
+  }
+  check_typed_c_abi(typed);
+  check_typed_call_modes();
+  check_typed_large_copy();
+  if (typed) assert(!fclose(typed));
   check_frame_offset(AIR_ADD, 7, 8, 0, 1);
   check_f32_ops();
   check_frame_offset(AIR_ADD, (uint64_t)-16, 2, COMMUTE, 1);

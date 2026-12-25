@@ -188,6 +188,9 @@ static MemKind classify_mem(const AirFunction *f, const AirValue *v) {
   case AIR_RAW_ASM:
   case AIR_X64_PAUSE:
   case AIR_SYSV_VA_START:
+  case AIR_C_REG_GUARD:
+  case AIR_F80_LITERAL:case AIR_F80_BIN:case AIR_F80_FROM:case AIR_F80_TO:case AIR_F80_CMP:
+  case AIR_VA_ARG: case AIR_VA_COPY: case AIR_VA_END:
   case AIR_STACK_ALLOC:
   case AIR_STACK_SAVE:
   case AIR_STACK_RESTORE:

@@ -76,12 +76,21 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
   if (input_verified && !f->skip_verify && !air_valid(f))
     return air_compile_fail(error,"invalid AIR function after internal transform",0);
 #endif
-  for (unsigned i=0;i<f->nv;++i)
+  for (unsigned i=0;i<f->nv;++i) {
+    if(f->v[i].op==AIR_C_REG_GUARD)
+      return air_compile_fail(error,"semantic C register guard requires typed LLVM lowering",
+                              (unsigned)f->v[i].line);
+    if (air_is_f80_semantic(f->v[i].op))
+      return air_compile_fail(error,"semantic F80 requires typed LLVM lowering",(unsigned)f->v[i].line);
+    if (f->v[i].op==AIR_VA_ARG || f->v[i].op==AIR_VA_COPY || f->v[i].op==AIR_VA_END)
+      return air_compile_fail(error,"semantic C variadic traversal requires typed ABI lowering",
+                              (unsigned)f->v[i].line);
     if (f->v[i].op==AIR_FMA &&
         target!=AIR_TARGET_AARCH64 && target!=AIR_TARGET_RV64 &&
         !(target==AIR_TARGET_X64_SYSV && relocs && (f->target_features & AIR_FEATURE_X64_FMA3_AOT) && !f->x64_no_sse))
       return air_compile_fail(error,"explicit IEEE FMA requires AArch64, RV64GC or x64 SysV FMA3 AOT target",
                               (unsigned)f->v[i].line);
+  }
   for(unsigned i=0;i<f->nv;++i)
     if(f->v[i].op==AIR_V128_FMA_ACCUM_MEM) {
       int strict=(f->v[i].imm & 1u)!=0;

@@ -447,6 +447,51 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_native_emit_llvm COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/native_emit_llvm.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_native_emit_llvm PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME air_c23_llvm_via_air COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_via_air.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_via_air PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_air_module COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_module.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_air_module PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
+    add_test(NAME air_c23_llvm_air_copy COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_copy.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_air_copy PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_air_large_copy COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_large_copy.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_air_large_copy PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_air_f80 COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_f80.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_air_f80 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_large_switch COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_large_switch.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_large_switch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_test(NAME air_c23_llvm_scalar_calls COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_scalar_calls.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_scalar_calls PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_air_va_definitions COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_va_definitions.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_air_va_definitions PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_air_aggregate_transport COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_aggregate_transport.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_air_aggregate_transport PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_returns_twice COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_returns_twice.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_returns_twice PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
+    add_test(NAME air_c23_llvm_inline_attrs COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_inline_attrs.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_inline_attrs PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
+    add_test(NAME air_c23_llvm_air_large_cfg COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_large_cfg.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_air_large_cfg PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_air_labels COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_air_labels.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_air_labels PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_empty_reg_guard COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_empty_reg_guard.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_empty_reg_guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME air_c23_llvm_function_visibility COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_function_visibility.py" "$<TARGET_FILE:aircc>")
+    set_tests_properties(air_c23_llvm_function_visibility PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     add_test(NAME air_c23_llvm_multilink COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/llvm_multilink.py" "$<TARGET_FILE:aircc>")
     set_tests_properties(air_c23_llvm_multilink PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 150)
@@ -1124,6 +1169,21 @@ if(AIR_BUILD_TESTS)
   add_executable(test_air_llvm_emit tests/test_air_llvm_emit.c)
   target_link_libraries(test_air_llvm_emit PRIVATE AIR::air)
   add_test(NAME air_llvm_emit COMMAND test_air_llvm_emit)
+  add_executable(test_air_llvm_large_switch tests/test_air_llvm_large_switch.c)
+  target_link_libraries(test_air_llvm_large_switch PRIVATE AIR::air)
+  add_test(NAME air_llvm_large_switch COMMAND test_air_llvm_large_switch)
+  add_executable(test_air_llvm_labels tests/test_air_llvm_labels.c)
+  target_link_libraries(test_air_llvm_labels PRIVATE AIR::air)
+  add_test(NAME air_llvm_labels COMMAND test_air_llvm_labels)
+  add_executable(test_air_va_semantic tests/test_air_va_semantic.c)
+  target_link_libraries(test_air_va_semantic PRIVATE AIR::air)
+  add_test(NAME air_va_semantic COMMAND test_air_va_semantic)
+  add_executable(test_air_f80_semantic tests/test_air_f80_semantic.c)
+  target_link_libraries(test_air_f80_semantic PRIVATE AIR::air)
+  add_test(NAME air_f80_semantic COMMAND test_air_f80_semantic)
+  add_executable(test_air_llvm_inline_policy tests/test_air_llvm_inline_policy.c)
+  target_link_libraries(test_air_llvm_inline_policy PRIVATE AIR::air)
+  add_test(NAME air_llvm_inline_policy COMMAND test_air_llvm_inline_policy)
   add_executable(test_text_api tests/test_text_api.c)
   target_link_libraries(test_text_api PRIVATE AIR::air)
   add_test(NAME air_text_api COMMAND test_text_api)

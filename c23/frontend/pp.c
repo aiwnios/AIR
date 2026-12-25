@@ -966,7 +966,10 @@ static unsigned feature(PP *p, Tok op, Seq a) {
   if (fe_eq(op, "__has_builtin")) {
     if (gnu)
       return 0;
-    if(fe_eq(t,"__builtin_air_llvm_va_arg"))return p->opt->llvm_ir;
+    /* The canonical builtin (and the old private spelling retained for
+       preprocessed sources) describe an ABI capability, not output mode. */
+    if(fe_eq(t,"__builtin_va_arg")||fe_eq(t,"__builtin_air_llvm_va_arg"))
+      return p->opt->target==FE_TARGET_X86_64;
     if(p->opt->posit_types&&fe_posit_repr_builtin(t,NULL))return 1;
     if(fe_eq(t,"__builtin_ia32_movntdq"))return !p->opt->no_sse && !p->opt->no_sse2;
     if(fe_x64_crc32(t.text))return (p->x64_isa&FE_X64_CRC32)!=0;
@@ -1009,7 +1012,7 @@ static unsigned feature(PP *p, Tok op, Seq a) {
                            "__builtin_cimagf", "__builtin_cimag", "__builtin_cimagl",
                            "__builtin_unreachable",
                            "__builtin_va_start", "__builtin_c23_va_start",
-                           "__builtin_va_arg", "__builtin_va_copy", "__builtin_va_end",
+                           "__builtin_va_copy", "__builtin_va_end",
                            NULL};
     for (size_t j = 0; names[j]; j++)
       if (fe_eq(t, names[j]))

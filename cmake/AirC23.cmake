@@ -37,7 +37,7 @@ set(AIRC23_FE_CORE
   "${AIRC23_SRC}/reflect.c"
   "${AIRC23_SRC}/static_image.c" "${AIRC23_SRC}/emit_cir.c"
   "${AIRC23_SRC}/cir_x87.c" "${AIRC23_SRC}/cir_air.c" "${AIRC23_SRC}/wasm_module.c" "${AIRC23_SRC}/asm_air.c" "${AIRC23_SRC}/asm_registers.c"
-  "${AIRC23_SRC}/cir_llvm.c" "${AIRC23_SRC}/cir_llvm_globals.c"
+  "${AIRC23_SRC}/cir_llvm_symbols.c" "${AIRC23_SRC}/cir_llvm_globals.c"
   ${AIRC23_IAS})
 if(AIR_C23_WASI_HOST)
   add_library(airc23_wasi_core OBJECT ${AIRC23_FE_CORE})

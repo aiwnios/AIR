@@ -59,6 +59,43 @@ static bool x64_selector_option(const char *arg,unsigned *enabled,unsigned *disa
 
 static bool pref(const char *s,const char *p) { return !strncmp(s,p,strlen(p)); }
 
+static int llvm_inline_attr_order(const void *a,const void *b){
+  return strcmp(((const CirLLVMInlineAttr *)a)->name,((const CirLLVMInlineAttr *)b)->name);
+}
+static unsigned llvm_inline_attr_policy(const Var *v){
+  return !v->attrs?0:(v->attrs->always_inline?CIR_LLVM_INLINE_ALWAYS:0)|
+                      (v->attrs->noinline?CIR_LLVM_INLINE_NEVER:0);
+}
+static void llvm_collect_inline_attrs(CirModule *m,const Var *program){
+  size_t n=0,marked=0;
+  for(const Var *v=program;v;v=v->next)if(v->kind==V_FUNCTION&&v->name){
+    unsigned policy=llvm_inline_attr_policy(v);
+    if(policy==(CIR_LLVM_INLINE_ALWAYS|CIR_LLVM_INLINE_NEVER))
+      fe_error(v->loc,"AIR LLVM: conflicting always_inline/noinline attributes: %s",v->name);
+    ++n;marked+=policy!=0;
+  }
+  if(!marked)return;
+  if(n>SIZE_MAX/sizeof(CirLLVMInlineAttr))
+    fe_error((SrcLoc){0},"AIR LLVM: too many function attributes");
+  CirLLVMInlineAttr *attrs=fe_alloc(n*sizeof(*attrs));size_t j=0;
+  for(const Var *v=program;v;v=v->next)if(v->kind==V_FUNCTION&&v->name)
+    attrs[j++]=(CirLLVMInlineAttr){v->asm_name?v->asm_name:v->name,llvm_inline_attr_policy(v)};
+  qsort(attrs,n,sizeof(*attrs),llvm_inline_attr_order);
+  size_t kept=0;
+  for(size_t k=0;k<n;){
+    const CirLLVMInlineAttr a=attrs[k++];
+    while(k<n&&!strcmp(a.name,attrs[k].name)){
+      /* Distinct source declarations sharing one assembler spelling are not
+         allowed to silently strengthen/erase each other's inlining policy. */
+      if(a.policy!=attrs[k].policy)
+        fe_error((SrcLoc){0},"AIR LLVM: inconsistent inlining policy for source symbol %s",a.name);
+      ++k;
+    }
+    if(a.policy)attrs[kept++]=a;
+  }
+  m->llvm_inline_attrs=attrs;m->llvm_ninline_attrs=kept;
+}
+
 static void parse_gnuc_version(FeOptions *o, const char *s) {
   unsigned v[3] = {0, 0, 0};
   for (unsigned i = 0;; ++i) {
@@ -712,7 +749,7 @@ int main(int argc,char **argv) {
   cir_options.call_affinity=call_affinity;
   bool is_native_air=!emit_llvm_ir&&!emit_air_bc&&o.target!=FE_TARGET_AIRBC;
   o.distinct_unreachable=distinct_unreachable>0||
-    (distinct_unreachable<0&&is_native_air);
+    (distinct_unreachable<0&&(is_native_air||emit_llvm_ir));
   cir_options.block_provenance=opt_tier>=2 && block_provenance>0
     ? CIR_HOME_BLOCK_ALL : (opt_tier>=3 && !block_provenance
     ? CIR_HOME_BLOCK_DISPATCH : CIR_HOME_BLOCK_OFF);
@@ -766,6 +803,12 @@ int main(int argc,char **argv) {
   }
   fe_strpush(&o.defines,kernel?"__code_model_kernel__=1":"__code_model_small__=1");
   if (!in) fe_error((SrcLoc){0},"missing input translation unit");
+#if !defined(__linux__) || !defined(__x86_64__) || defined(AIR_C23_WASI_HOST)
+  if(emit_llvm_ir)fe_error((SrcLoc){0},"LLVM emission requires a Linux x86-64 host");
+#endif
+  if(emit_llvm_ir&&(o.holyc||o.jit||emit_air_obj||emit_wasm||o.tls_model_spec||
+       cir_options.pgo_gen_path||cir_options.pgo_use_path||cir_options.opt_stats))
+    fe_error((SrcLoc){0},"AIR LLVM requires hosted SysV C without native backend controls");
   if (o.abi_spec && !*o.abi_spec) fe_error((SrcLoc){0},"empty -mabi= value");
   if(emit_air_bc&&(o.target!=FE_TARGET_AIRBC||o.hosted||o.holyc||o.jit||
      o.assembler_cpp||preprocess||syntax||dep||dump_cir||emit_llvm_ir||emit_air_obj))
@@ -892,8 +935,8 @@ int main(int argc,char **argv) {
 #endif
   o.standard_year=standard?(unsigned)strtoul(standard,NULL,10)/100:1989;
   if(o.standard_year<1999&&o.gnu89_inline<0)fe_error((SrcLoc){0},"ISO inline rules require C99 or later");
-  if(private_copy_loop&&(opt_tier<2||debug||kernel||emit_llvm_ir))
-    fe_error((SrcLoc){0},"--air-c-private-copy-loop requires optimized native source CIR without debug or LTO");
+  if(private_copy_loop&&(opt_tier<2||debug||kernel))
+    fe_error((SrcLoc){0},"--air-c-private-copy-loop requires optimized source CIR without debug or kernel");
   {
     /* The experimental branch enables loop idioms by default, but only in a
        mode that can carry the AirFunction option. An explicit request in an
@@ -994,7 +1037,7 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"-ffp-contract=on requires native x64/AArch64/RV64 without -fsignaling-nans");
   cir_options.fma_frame_slp=o.fp_contract&&cir_options.fp_no_traps;
   o.reject_fp_env_pragmas=emit_llvm_ir;
-  o.llvm_ir=emit_llvm_ir;
+  o.llvm_inline_policies=emit_llvm_ir;
 #if defined(AIR_ENABLE_REFLECTION)
   if(reflect_output) {
     if(o.target!=FE_TARGET_X86_64||o.holyc||o.jit||o.assembler_cpp||kernel||
@@ -1034,8 +1077,8 @@ int main(int argc,char **argv) {
   }
   if(cir_options.vplan_paired_reduce&&(emit_llvm_ir||emit_air_bc))
     fe_error((SrcLoc){0},"--air-vplan-paired-reduce requires source-native AIR (no LLVM/AIRBC serialization)");
-  if(o.distinct_unreachable&&(emit_llvm_ir||emit_air_bc))
-    fe_error((SrcLoc){0},"--air-distinct-unreachable requires source-native AIR (no LLVM/AIRBC serialization)");
+  if(o.distinct_unreachable&&emit_air_bc)
+    fe_error((SrcLoc){0},"--air-distinct-unreachable requires source AIR (no AIRBC serialization)");
   if(syntax)o.unused_const=-1; /* GCC diagnoses unused file objects when emitting. */
   /* GNU may_alias is accepted but not retained by the current type parser.
      Until that metadata survives typedefs and qualifiers, conservatively
@@ -1064,16 +1107,16 @@ int main(int argc,char **argv) {
   CirModule module={.fp_contract=o.fp_contract&&!cir_options.no_sse&&o.target==FE_TARGET_X86_64,
                     .fp_contract_risc=o.fp_contract&&(o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64),
                     .fp_contract_private_array=o.fp_contract&&o.target==FE_TARGET_X86_64,
-                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.inline_branchy=(inline_branchy>0||(inline_branchy<0&&opt_tier>=3))&&opt_tier>=3&&o.target==FE_TARGET_X86_64&&!kernel&&!emit_llvm_ir&&!cir_options.async_unwind,
+                    .prune_orphan_statics=prune_orphan_statics,.optimize_switches=optimize_switches,.inline_small=!kernel&&(inline_small>=0?inline_small:opt_tier>=2),.inline_branchy=(inline_branchy>0||(inline_branchy<0&&opt_tier>=3))&&opt_tier>=3&&o.target==FE_TARGET_X86_64&&!kernel&&!cir_options.async_unwind,
                     .inline_proven_callbacks=(inline_proven_callbacks>0||(inline_proven_callbacks<0&&opt_tier>=2))&&opt_tier>=2&&o.target==FE_TARGET_X86_64&&
                       active_abi.preset==AIR_ABI_SYSV&&!o.x64_default_ms_abi&&!o.assembler_i386&&!o.holyc&&!o.jit&&
-                      !kernel&&!emit_llvm_ir&&!emit_wasm&&!emit_air_bc&&!cir_options.async_unwind,
+                      !kernel&&!emit_wasm&&!emit_air_bc&&!cir_options.async_unwind,
                     .kernel_image=kernel,.conserve_stack=conserve_stack,.unroll_loops=(unroll_loops>0||(unroll_loops<0&&opt_tier>=2))&&!kernel&&!cir_options.async_unwind,.unroll_max_trip=8,.unroll_budget=opt_tier>=2?2048:96,.peel_loops=peel_loops,.trace_tails=trace_tails};
   cir_options.vector_aa=vec_aa_on&&!o.assembler_i386&&
     !o.holyc&&!o.jit&&!kernel&&!emit_air_bc&&!emit_llvm_ir&&!emit_wasm&&!dump_cir;
   module.scalar_tbaa=tbaa_on&&cir_options.air_strict_aliasing&&
     !o.assembler_i386&&!o.holyc&&!o.jit&&!kernel&&
-    !emit_air_bc&&!emit_llvm_ir&&!emit_wasm&&!dump_cir;
+    !emit_air_bc&&!emit_wasm&&!dump_cir;
   if(cir_options.pgo_gen_path && cir_options.pgo_use_path)
     fe_error((SrcLoc){0},"cannot combine -fprofile-generate and -fprofile-use");
   {
@@ -1127,7 +1170,7 @@ int main(int argc,char **argv) {
   if((o.target==FE_TARGET_AARCH64||o.target==FE_TARGET_RV64)&&
      (!native_risc_tail||o.holyc||o.jit))cir_options.sibling_calls=false;
   module.tail_cond_returns=cir_options.sibling_calls&&!debug&&!kernel&&
-                          !cir_options.async_unwind&&!emit_llvm_ir&&!emit_air_bc&&
+                          !cir_options.async_unwind&&!emit_air_bc&&
                           !emit_wasm&&!o.holyc&&!o.jit&&!o.assembler_i386&&
                           ((active_abi.preset==AIR_ABI_SYSV&&o.target==FE_TARGET_X86_64)||
                            native_risc_tail);
@@ -1137,30 +1180,42 @@ int main(int argc,char **argv) {
     fe_error((SrcLoc){0},"--air-freestanding-memory requires -ffreestanding native Linux x86-64 SysV userspace with SSE2");
   module.freestanding_memory=freestanding_memory;
   module.fixed_memory_builtins=fixed_memory_builtins && o.target==FE_TARGET_X86_64 &&
-    !o.assembler_i386 && !emit_llvm_ir && !emit_air_bc && !emit_wasm;
+    !o.assembler_i386 && !emit_air_bc && !emit_wasm;
   /* Native C emission is x86-64. Assembler preprocessing profiles have
      already returned. Do not infer this from overridable source macros. */
   if(opt_tier>=2&&!kernel&&!debug)
     module.constant_byte_order=o.target==FE_TARGET_S390X?CIR_BYTES_BIG:CIR_BYTES_LITTLE;
   if(emit_llvm_ir) {
     module.llvm_source_name=o.diagnostic_main_file?o.diagnostic_main_file:in;
-    cir_llvm_collect_prototypes(&module,program);
+    cir_llvm_collect_prototypes(&module,program,o.hosted);
+    llvm_collect_inline_attrs(&module,program);
     for(Var *v=program;v;v=v->next){
-      if(v->kind==V_FUNCTION&&v->internal&&v->defined&&v->referenced&&
-         v->name&&!strcmp(v->name,"__air_va_take"))
-        fe_error(v->loc,"LLVM emission cannot reuse preexpanded native va_arg; compile the C source directly");
+      /* AIR's function descriptors no longer retain old-style definition,
+         nested/static-chain, transparent-union or address-space spelling.
+         Decline these at the source boundary rather than silently accepting
+         an ABI after its identifying metadata has been erased. */
+      if(v->kind==V_FUNCTION&&v->defined){
+        const Type *t=v->type;
+        if(!t||t->kind!=TY_FN||!t->prototype||t->old_style||v->lexical_owner)
+          fe_error(v->loc,"AIR LLVM requires a fixed C prototype and no nested function: %s",v->name);
+        if(t->base->address_space)
+          fe_error(v->loc,"AIR LLVM does not support address-space results: %s",v->name);
+        for(const Var *p=t->params;p;p=p->next)
+          if(p->type->transparent_union||p->type->address_space)
+            fe_error(v->loc,"AIR LLVM does not support this parameter ABI: %s",v->name);
+      }
       if(v->kind==V_OBJECT&&!v->defined&&!v->internal&&!v->tls&&v->name)
         fe_strpush(&module.llvm_external_objects,v->asm_name?v->asm_name:v->name);
       if(v->attrs&&(v->attrs->used||v->attrs->retain||
-         (v->kind==V_FUNCTION&&(v->attrs->always_inline||v->attrs->noinline||
-          v->attrs->noipa_at.path||v->attrs->returns_twice))))
+         (v->kind==V_FUNCTION&&(v->attrs->noipa_at.path||
+          (v->attrs->returns_twice&&v->defined&&!v->inline_only)))))
         fe_error(v->loc,"LLVM emission does not support this symbol attribute: %s",
                  v->name?v->name:"<anonymous>");
     }
   }
   /* Native fixed byte wrappers must reach the CIR proof before the
      bounded AST unroller erases their exact counted-loop shape. */
-  bool native_byte_loops=opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir&&
+  bool native_byte_loops=opt_tier>=2&&!debug&&!kernel&&
                          o.target==FE_TARGET_X86_64;
   module.native_byte_loops=native_byte_loops;
   {
@@ -1172,13 +1227,14 @@ int main(int argc,char **argv) {
       mem_origin_census=(e2&&*e2&&strcmp(e2,"0")!=0)?1:0;
       env_inited=1;
     }
-    module.direct_scalar_params=(opt_tier>=1&&!debug&&!emit_llvm_ir&&!no_direct_scalar);
+    module.direct_scalar_params=(opt_tier>=1&&!debug&&!no_direct_scalar);
     module.mem_origin_census=(mem_origin_census!=0);
   }
   fe_lower_cir(&module,program);
   /* Reuse upstream branch/empty-forwarder discovery, but admit only
      explicit source UB terminators in the source-owned proof path. */
-  if(cir_options.vplan_early_canonicalize&&o.distinct_unreachable&&cir_options.loop_vectorize){
+  if((cir_options.vplan_early_canonicalize&&o.distinct_unreachable&&cir_options.loop_vectorize)||
+     (emit_llvm_ir&&o.distinct_unreachable&&opt_tier>=2&&!debug&&!kernel)){
     cir_verify(&module);
     cir_optimize_source_unreachable_branches(&module);
     cir_verify(&module);
@@ -1189,11 +1245,11 @@ int main(int argc,char **argv) {
     for(size_t j=0;j<module.len;j++)changed|=cir_popcount_loop(module.fns[j]);
     if(changed)cir_verify(&module);
   }
-  if(opt_tier>=2&&!debug&&!kernel&&!emit_llvm_ir){
+  if(opt_tier>=2&&!debug&&!kernel){
     /* Legacy CIR conflates source UB and genuine traps. Preserve old bytes
        only in explicit legacy mode; the distinct-marker mode must never
        delete a real trap using the old indiscriminate branch fold. */
-    if(!o.distinct_unreachable)cir_optimize_unreachable_branches(&module);
+    if(!o.distinct_unreachable&&!emit_llvm_ir)cir_optimize_unreachable_branches(&module);
     cir_optimize_terminal_returns(&module);
   }
   /* cir_options.target is the native backend selector, and remains x86
@@ -1213,10 +1269,15 @@ int main(int argc,char **argv) {
   }
   if(emit_llvm_ir){
     cir_verify(&module);
+    /* The common backend builds and validates the whole module once.  Only
+       open the final output after acceptance; no legacy emitter or extra
+       temp-file roundtrip. */
+    char *text=NULL;size_t len=0;
+    const char *why=cir_emit_air_llvm_str(&text,&len,&module);
+    if(why)fe_error((SrcLoc){0},"AIR LLVM emission: %s",why);
     FILE *f=fe_open_output(out);
-    const char *why=cir_emit_llvm(f,&module);
-    if(why)fe_error((SrcLoc){0},"LLVM emission: %s",why);
-    finish(f);return 0;
+    if(fwrite(text,1,len,f)!=len){free(text);fe_error((SrcLoc){0},"output write failed");}
+    free(text);finish(f);return 0;
   }
   if (dump_cir) {
     cir_verify(&module);

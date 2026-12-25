@@ -144,6 +144,28 @@ AIR_OPCODE(AIR_V128_BIN_RR, v128_bin_rr)
 
 /* Native x64 rotate-right immediate, aux = width in bits << 8 | count. */
 AIR_OPCODE(AIR_X64_ROR_IMM, x64_ror_imm)
+
+/* Semantic C variadic traversal. These appended operations preserve the
+ * source type and cursor effects for a typed ABI consumer; currently the
+ * checked C LLVM module is the only producer/consumer. Native C lowering
+ * still expands its target-specific cursor recipe, and AIRBC has no wire
+ * mapping for these operations. a=cursor; copy b=source cursor. */
+AIR_OPCODE(AIR_VA_ARG, va_arg) /* aux=AirVaArgKind; returns scalar carrier */
+AIR_OPCODE(AIR_VA_COPY, va_copy)
+AIR_OPCODE(AIR_VA_END, va_end)
+
+/* Typed C LLVM-only empty tied register compiler guard. a=input word,
+ * aux=32 or 64 bits, imm=source volatile flag. Returns low-width identity
+ * with the compiler opacity of an empty register asm. No native/BC wire mapping. */
+AIR_OPCODE(AIR_C_REG_GUARD, c_reg_guard)
+
+/* Typed SysV extended precision, exact 10B payload in address-carried homes. */
+AIR_OPCODE(AIR_F80_LITERAL, f80_literal)
+AIR_OPCODE(AIR_F80_BIN, f80_bin)
+AIR_OPCODE(AIR_F80_FROM, f80_from)
+AIR_OPCODE(AIR_F80_TO, f80_to)
+AIR_OPCODE(AIR_F80_CMP, f80_cmp)
+
 /* Pure register-SSA 128-bit packed lane ops (no memory traffic):
  * LANE_RR: type=AIR_V128, a=lhs(AIR_V128), b=rhs(AIR_V128), aux=AirVecLaneOp,
  *          imm=lane bytes (1/2/4/8; 4/8 for FP).

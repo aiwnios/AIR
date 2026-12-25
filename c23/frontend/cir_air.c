@@ -8,6 +8,8 @@
 #include "air/block_sccp.h"
 #include "air/block_vplan_early.h"
 #include "cir.h"
+#include "cir_llvm.h"
+#include "air/llvm_emit.h"
 #include "../ias/ias.h"
 #include "wasm_module.h"
 #include "air/air.h"
@@ -130,6 +132,8 @@ typedef struct {
   bool inner_mem2reg,rotate_idioms,lowbits_operands,lowbits_guard_loops;
   unsigned lowbits_edges;
   bool rematerialize_frame;
+  bool llvm_module; /* LLVM owns symbol addresses, not native ELF GOT cells. */
+  const CirInst **llvm_calls; unsigned llvm_call_cap;
   bool wasm_table; /* function address taken or indirect call lowered */
   bool wasm_object; /* relocatable Wasm object output */
   CirId stored_local;
@@ -234,7 +238,9 @@ static unsigned alloc_regabi(AbiBank *b,CirType t){
 }
 static bool fp(CirType t){return t.kind==CIR_FLOAT;}
 static bool uns(CirType t){return t.kind==CIR_PTR || (t.flags&CIR_UNSIGNED);}
+static bool llvm_ext_type(CirType t){return t.kind==CIR_FLOAT&&t.bits==80&&t.size==16&&t.align==16&&!t.abi&&!t.flags;}
 static AirType word(Fn *s,CirType t) {
+  if(s->llvm_module&&llvm_ext_type(t))return AIR_U64;
   if(awide(t))return AIR_U64; /* private address of the full two-limb value */
   if(fp(t)){if(t.bits==32)return AIR_F32;if(t.bits==64)return AIR_F64;}
   else if(t.kind==CIR_VOID)return AIR_U64;
@@ -285,6 +291,7 @@ static unsigned cir_emit_scalar(void *ctx,AirValue v) {
   return id;
 }
 static unsigned truth(Fn *s,unsigned a,CirType t){
+  if(s->llvm_module&&llvm_ext_type(t))return put(s,AIR_F80_TO,AIR_U64,a,0,AIR_F80_TRUTH,0);
   return air_lower_scalar_truth(s,cir_emit_scalar,word(s,t),AIR_U64,a);
 }
 /* Integer temporaries are canonical sign/zero-extended words. This also covers
@@ -783,6 +790,48 @@ static unsigned lowbits_operand(Fn *s,unsigned id,unsigned bytes){
   }
   return id;
 }
+/* Source va_arg is typed; only default-promoted scalar ABI forms are
+ * admitted to the initial semantic AIR consumer. The CIR address result
+ * is a private temporary, not a byte-offset guess into the ABI register image. */
+static AirVaArgKind cir_va_scalar_kind(CirType t){
+  if(t.abi || t.flags&~CIR_UNSIGNED || t.align!=t.size)return 0;
+  if(t.kind==CIR_PTR&&t.bits==64&&t.size==8)return AIR_VA_PTR;
+  if(t.kind==CIR_FLOAT&&t.bits==64&&t.size==8&&!t.flags)return AIR_VA_F64;
+  if(t.kind==CIR_INT&&t.bits==32&&t.size==4)return uns(t)?AIR_VA_U32:AIR_VA_I32;
+  if(t.kind==CIR_INT&&t.bits==64&&t.size==8)return uns(t)?AIR_VA_U64:AIR_VA_I64;
+  return 0;
+}
+static unsigned lower_llvm_va_arg(Fn *s,unsigned cursor,CirType t){
+  AirVaArgKind k=cir_va_scalar_kind(t);
+  if(!k)fe_error(s->at,"unsupported semantic scalar va_arg");
+  unsigned result=put(s,AIR_VA_ARG,word(s,t),cursor,0,k,0);
+  unsigned dst=frame(s,t.size,t.align);
+  put(s,AIR_STORE,AIR_U64,dst,result,(int)scalar_mem_aux(t,t.size,false),0);
+  return dst;
+}
+/* Only the exact empty gcc-compatible tied +r compiler guard is
+ * admitted by typed LLVM. Do not reuse native pin/raw assembly state. */
+static bool cir_llvm_reg_guard(const CirInst *i){
+  const CirAsm *a=i->asm_data;
+  if(!a||!a->extended||!a->text||*a->text||a->nops!=1||!a->ops||
+     a->clobbers.len||a->labels.len||a->label_spellings.len||i->a||i->b||i->id)
+    return false;
+  const CirAsmOperand *o=a->ops;CirType t=o->type;
+  return o->output&&o->address&&!o->value&&!o->fixed_register&&!o->symbol&&
+    !o->stack_pointer&&!o->integer_const&&o->constraint&&!strcmp(o->constraint,"+r")&&
+    !t.abi&&!(t.flags&~CIR_UNSIGNED)&&
+    ((t.kind==CIR_PTR&&t.bits==64&&t.size==8)||
+     (t.kind==CIR_INT&&(t.bits==32||t.bits==64)&&t.size==t.bits/8));
+}
+static unsigned lower_llvm_reg_guard(Fn *s,const CirInst *i){
+  if(!cir_llvm_reg_guard(i))fe_error(i->loc,"unsupported typed LLVM inline assembler");
+  const CirAsmOperand *o=i->asm_data->ops;CirType t=o->type;
+  unsigned addr=get(s,o->address),n=t.size;
+  unsigned in=put(s,AIR_LOAD,AIR_U64,addr,0,(int)scalar_mem_aux(t,n,true),0);
+  unsigned out=put(s,AIR_C_REG_GUARD,AIR_U64,in,0,(int)t.bits,i->asm_data->is_volatile);
+  put(s,AIR_STORE,AIR_U64,addr,out,(int)scalar_mem_aux(t,n,false),0);
+  return 0;
+}
 static unsigned lower(Fn *s,const CirInst *i) {
   if(s->stored_local){
     bool forward=i->op==CIR_LOAD&&s->stored_local==i->a&&same_forwarded_type(s->stored_type,i->type);
@@ -823,6 +872,28 @@ static unsigned lower(Fn *s,const CirInst *i) {
   unsigned wide_result=0;if(wlower(s,i,&wide_result))return wide_result;
   CirType t=i->type,l=i->a?s->values[i->a].type:(CirType){0};
   unsigned a=i->a?get(s,i->a):0,b=i->b?get(s,i->b):0;
+  if(s->llvm_module&&(llvm_ext_type(t)||llvm_ext_type(l))){
+    const bool dst_ext=llvm_ext_type(t),src_ext=llvm_ext_type(l);
+    if(dst_ext&&i->op==CIR_STORE){put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,10);return 0;}
+    if(dst_ext&&i->op==CIR_LOAD){unsigned d=frame(s,16,16);return put(s,AIR_MEMCPY_SMALL,AIR_U64,d,a,0,10);}
+    if(dst_ext&&i->op==CIR_FCONST){unsigned d=frame(s,16,16);return put(s,AIR_F80_LITERAL,AIR_U64,d,0,(int)i->hi,i->imm);}
+    if(i->op==CIR_CAST){
+      if(dst_ext){unsigned d=frame(s,16,16);
+        if(src_ext)return put(s,AIR_MEMCPY_SMALL,AIR_U64,d,a,0,10);
+        return put(s,AIR_F80_FROM,AIR_U64,d,a,fp(l)?AIR_F80_FLOAT:uns(l)?AIR_F80_UNSIGNED:AIR_F80_SIGNED,0);
+      }
+      return normalize(s,put(s,AIR_F80_TO,(t.flags&CIR_BOOL)?AIR_U64:word(s,t),a,0,
+                        (t.flags&CIR_BOOL)?AIR_F80_TRUTH:fp(t)?AIR_F80_FLOAT:uns(t)?AIR_F80_UNSIGNED:AIR_F80_SIGNED,0),t);
+    }
+    if(dst_ext&&(i->op==CIR_ADD||i->op==CIR_SUB||i->op==CIR_MUL||i->op==CIR_DIV||i->op==CIR_NEG)){
+      unsigned d=frame(s,16,16),v=put(s,AIR_F80_BIN,AIR_U64,d,a,
+            i->op==CIR_ADD?AIR_F80_ADD:i->op==CIR_SUB?AIR_F80_SUB:i->op==CIR_MUL?AIR_F80_MUL:i->op==CIR_DIV?AIR_F80_DIV:AIR_F80_NEG,0);
+      s->f.v[v].c=i->op==CIR_NEG?a:b;return v;
+    }
+    if(src_ext&&i->op>=CIR_EQ&&i->op<=CIR_GE)
+      return put(s,AIR_F80_CMP,AIR_U64,a,b,i->op==CIR_EQ?AIR_CC_EQ:i->op==CIR_NE?AIR_CC_NE:AIR_CC_SLT+(int)(i->op-CIR_LT),0);
+    fe_error(i->loc,"unsupported typed F80 CIR operation");
+  }
   if(s->lowbits_operands&&t.kind==CIR_INT&&!(t.flags&~CIR_UNSIGNED)&&
      (t.bits==8||t.bits==16||t.bits==32)&&t.size==t.bits/8&&
      (i->op==CIR_ADD||i->op==CIR_SUB||i->op==CIR_MUL||
@@ -861,6 +932,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
   AirOp op=AIR_NOP;
   switch(i->op) {
   case CIR_ASM:
+    if(s->llvm_module)return lower_llvm_reg_guard(s,i);
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"inline assembly is not supported for this target");
     return lower_asm(s,i);
   case CIR_X64_PAUSE:
@@ -902,7 +974,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
     if(i->op==CIR_VECTOR_CMP)s->f.v[out].c=b;
     return out;
   }
-  case CIR_LABEL_MARK:mark_elf_label(s,i->sym);return 0;
+  case CIR_LABEL_MARK:if(!s->llvm_module)mark_elf_label(s,i->sym);return 0;
   case CIR_LABEL_ADDR:return put(s,AIR_LADDR,AIR_U64,0,0,(int)s->blockmap[i->yes],0);
   case CIR_RETURN_ADDRESS:case CIR_FRAME_ADDRESS:{
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"__builtin_return_address/__builtin_frame_address is not supported for this target");
@@ -925,13 +997,16 @@ static unsigned lower(Fn *s,const CirInst *i) {
     if(s->target!=CIR_TARGET_X86_64&&s->target!=CIR_TARGET_AARCH64&&s->target!=CIR_TARGET_RV64)fe_error(i->loc,"va_start/stdarg is not supported for this target");
     put(s,AIR_SYSV_VA_START,AIR_U64,a,0,0,0);return 0;
   case CIR_VA_COPY:
+    if(s->llvm_module){put(s,AIR_VA_COPY,AIR_U64,a,b,0,0);return 0;}
     if(s->target!=CIR_TARGET_X86_64&&s->target!=CIR_TARGET_AARCH64&&s->target!=CIR_TARGET_RV64)fe_error(i->loc,"va_copy/stdarg is not supported for this target");
     put(s,AIR_MEMCPY_SMALL,AIR_U64,a,b,0,
         s->target==CIR_TARGET_AARCH64?32:s->target==CIR_TARGET_RV64?8:24);return 0;
   case CIR_VA_END:
+    if(s->llvm_module){put(s,AIR_VA_END,AIR_U64,a,0,0,0);return 0;}
     if(s->target!=CIR_TARGET_X86_64&&s->target!=CIR_TARGET_AARCH64&&s->target!=CIR_TARGET_RV64)fe_error(i->loc,"va_end/stdarg is not supported for this target");
     return 0;
   case CIR_VA_ARG:
+    if(s->llvm_module)return lower_llvm_va_arg(s,a,*i->va_type);
     if(s->target!=CIR_TARGET_X86_64)fe_error(i->loc,"direct __builtin_va_arg is not supported for this target; use va_arg from <stdarg.h>");
     return va_arg_address(s,a,*i->va_type);
   case CIR_PARAM:return awide(t)?widen_abi(s,s->args[i->imm],t):normalize_abi(s,s->args[i->imm],t);
@@ -990,6 +1065,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
     return put(s,AIR_CALL,AIR_U64,0,0,(int)idx,0);
   }
   case CIR_SYMBOL:{
+    if(s->llvm_module)
+      return put(s,AIR_DATA_ADDR,AIR_U64,0,0,(int)symbol(s->symbols,i->sym,false),i->sym_imm);
     if(s->target==CIR_TARGET_WASM64||s->target==CIR_TARGET_WASM32){
       unsigned sid=symbol(s->symbols,i->sym,false);
       for(size_t j=0;j<s->module->len;j++)
@@ -1063,7 +1140,25 @@ static unsigned lower(Fn *s,const CirInst *i) {
     }
     return 0;
   }
-  case CIR_COPY:return copy_object(s,t,a,b);
+  case CIR_COPY:{
+    unsigned before=s->f.ncalls;
+    unsigned result=copy_object(s,t,a,b);
+    /* Record only the single compiler-synthesized call produced by this
+     * validated ordinary CIR_COPY, with exact pointer operands and size.
+     * Aggregate-return copies or any other synthesized calls remain outside
+     * this boundary; matching a symbol spelling is never sufficient. */
+    if(s->llvm_module&&t.size>AIR_SMALL_COPY_MAX&&t.size<=AIR_LLVM_C_MEMMOVE_MAX&&
+       s->f.ncalls==before+1&&before<s->llvm_call_cap){
+      const AirCall *c=s->f.calls+before;
+      if(c->nargs==3&&c->arg_start<=s->f.ncall_args&&s->f.ncall_args-c->arg_start>=3){
+        const AirCallArg *args=s->f.call_args+c->arg_start;
+        if(args[0].val==a&&args[1].val==b&&args[2].val<s->f.nv&&
+           s->f.v[args[2].val].op==AIR_IMM&&s->f.v[args[2].val].imm==t.size)
+          s->llvm_calls[before]=i;
+      }
+    }
+    return result;
+  }
   case CIR_CAST:return cast(s,a,l,t);
   case CIR_ADD: case CIR_PTRADD:op=fp(t)?AIR_FADD:AIR_ADD;break;
   case CIR_SUB:op=fp(t)?AIR_FSUB:AIR_SUB;break;
@@ -1099,6 +1194,7 @@ static unsigned lower(Fn *s,const CirInst *i) {
     return put(s,fp(l)?AIR_FCMP:AIR_ICMP,AIR_U64,a,b,cc,0);
   }
   case CIR_CALL:{
+    unsigned llvm_before=s->f.ncalls;
     size_t nargs=cir_nargs(i);
     const CirId *cargs=cir_args(i);
     if(s->target==CIR_TARGET_AIRBC){
@@ -1174,6 +1270,8 @@ static unsigned lower(Fn *s,const CirInst *i) {
       }
       out=x;
     }
+    if(s->llvm_module&&s->f.ncalls==llvm_before+1&&llvm_before<s->llvm_call_cap)
+      s->llvm_calls[llvm_before]=i;
     if(nargs>16){free(args);free(types);}
     return out;
   }
@@ -1884,6 +1982,8 @@ static void translate(Fn *s) {
             c->name,s->shared_cir->n,s->shared_cir->nhomes,
             s->shared_cir->nhazards,s->shared_lowered_count);
 }
+#include "cir_air_llvm_module.inc"
+
 static void quoted(FILE *out,const char *sym){
   fputc('"',out);for(const char *p=sym;*p;p++){
     unsigned char c=(unsigned char)*p;if(c<' '||c==127)fe_error((SrcLoc){0},"invalid assembler symbol");

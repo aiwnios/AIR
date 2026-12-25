@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""Mixed AIR/Clang link over 128-bit integer calls, arithmetic, atomics,
-variadics and aggregate arguments.
-
-Some units are lowered by AIRcc to LLVM IR and assembled by Clang, the
-others go through the native AIR backend; the linked program's output must
-match an all-Clang build. The two link combinations swap which side is
-LLVM-emitted, so calls cross the boundary in both directions.
+"""Native AIR i128 ABI oracle and explicit typed LLVM rejection.
+The sole LLVM exporter currently supports scalar ABI widths up to 64 bits.
+Retain the complete i128 fixture in native tests until that capability lands.
 """
 import shutil
 import subprocess as sp
@@ -173,29 +169,22 @@ def main():
             ref.append(obj.name)
         invoke([clang, *ref, "-latomic", "-o", "reference"], d)
         expected = invoke([str(d / "reference")], d)
-        # Mixed: half through AIRcc's LLVM IR -> Clang, the other half through
-        # the native AIR backend. Swapping the halves crosses the boundary in
-        # both directions for every feature used by the entries.
-        for llvm_units in ("clang_leaf.c clang_entry.c", "air_leaf.c air_entry.c"):
-            objects = []
-            for name in names:
-                obj = d / (name + (".llvm.o" if name in llvm_units else ".air.o"))
-                if name in llvm_units:
-                    ll = d / (name + ".ll")
-                    invoke([aircc, "-std=gnu11", "-O2", "-emit-llvm", "-S", name, "-o", ll.name], d)
-                    if "i128" not in ll.read_text():
-                        raise SystemExit(f"{ll.name}: no i128 in the emitted LLVM IR")
-                    invoke([clang, "-O2", "-c", ll.name, "-o", obj.name], d)
-                else:
-                    invoke([aircc, "-std=gnu11", "-O2", "-c", name, "-o", obj.name], d)
-                objects.append(obj.name)
-            invoke([clang, *objects, "-latomic", "-o", "mixed"], d)
-            got = invoke([str(d / "mixed")], d)
-            if got != expected:
-                raise SystemExit(f"mixed AIR/Clang 128-bit output differs ({llvm_units}):\n"
-                                 f"--- clang\n{expected}\n--- mixed\n{got}")
-    print("mixed AIR/Clang __int128 calls, atomics, variadics and aggregates "
-          "match the all-Clang build in both directions")
+        # Retain this complete fixture as an independent native AIR oracle.
+        # Typed AIR LLVM does not yet admit i128/aggregate ABI or atomics.
+        objects=[]
+        for name in names:
+            obj=name+".air.o"
+            invoke([aircc,"-std=gnu11","-O2","-c",name,"-o",obj],d)
+            objects.append(obj)
+        invoke([clang,*objects,"-latomic","-o","native"],d)
+        got=invoke([str(d/"native")],d)
+        assert got==expected,(got,expected)
+        for name in names:
+            for stage,ext in (("-S",".ll"),("-c",".bc")):
+                out=d/("rejected"+ext)
+                r=sp.run([aircc,"-std=gnu11","-O2","-emit-llvm",stage,name,"-o",str(out)],cwd=d,capture_output=True,text=True,timeout=60)
+                assert r.returncode and not out.exists() and r.stderr.strip(),(name,r.stderr)
+    print("Native AIR i128 fixture matches all-Clang; LLVM wide ABI explicitly rejected")
     return 0
 
 
