@@ -366,7 +366,7 @@ enum { AIR_SHORT_NONE = -1, AIR_SHORT_PSEUDO_MIN = -3 };
 static int air_call_descriptor_valid_ex(const AirCall *c, int image) {
   if (!c) return 0;
   if (c->ret_f64 > 1 || c->is_vararg > 1 || c->is_short > 2 ||
-      c->has_vargc_val > 1 || c->frame_read_only > 1 ||
+      c->has_vargc_val > 1 || c->frame_read_only > 1 || c->mem_read_only > 1 ||
       c->is_self_tail > 1 || c->is_sibling_tail > 1 ||
       c->x64_skip_rax_setup > 1 || c->x64_ms_abi > 1 || c->x64_tls_gd > 1)
     return 0;

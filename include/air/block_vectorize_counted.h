@@ -5625,6 +5625,77 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
 
   if (w->nb != w->bcap || w->nv > w->vcap || w->nv - f->nv > p->max_new_values)
     goto fail;
+
+  /* Preserve & remap PGO block counts and branch probabilities across VPlan
+   * cloning (b.txt §4): unchanged blocks inherit exact counts; synthesized
+   * vector/guard/tail blocks receive conservative derived weights so register
+   * allocation and i-cache layout keep hot vector paths prioritized. */
+  if (f->block_counts && f->nb > 0) {
+    uint32_t *nbc = (uint32_t *)calloc(w->nb, sizeof *nbc);
+    uint16_t *nbp = f->branch_prob ? (uint16_t *)malloc(w->nb * sizeof *nbp) : NULL;
+    if (nbc && (!f->branch_prob || nbp)) {
+      if (nbp)
+        for (unsigned k = 0; k < w->nb; ++k) nbp[k] = 32768u;
+      uint32_t pre_w = p->pre < f->nb ? f->block_counts[p->pre] : 0u;
+      uint32_t head_w = p->head < f->nb ? f->block_counts[p->head] : 0u;
+      uint32_t body_w = p->body < f->nb ? f->block_counts[p->body] : 0u;
+      uint32_t entry_w = pre_w && head_w ? (pre_w < head_w ? pre_w : head_w)
+                                         : (pre_w ? pre_w : head_w);
+      unsigned step = p->vf * p->uf * (p->unroll_lanes ? p->unroll_lanes : 1u);
+      if (!step) step = 1u;
+      uint32_t vec_w = body_w / step;
+      if (body_w > 0 && vec_w == 0) vec_w = 1u;
+      uint64_t tail_cap = (uint64_t)entry_w * (uint64_t)(step > 1u ? step / 2u : 1u);
+      uint32_t tail_w = body_w < tail_cap ? body_w : (uint32_t)(tail_cap > UINT32_MAX ? UINT32_MAX : tail_cap);
+
+      /* Copy unchanged original blocks to their new positions. */
+      for (unsigned k = 0; k < f->nb; ++k) {
+        unsigned dst = p->append_mode ? k : air_cv_shift(p->head, k, inserted);
+        if (dst < w->nb) {
+          nbc[dst] = f->block_counts[k];
+          if (nbp) nbp[dst] = f->branch_prob[k];
+        }
+      }
+      /* Cap scalar tail loop blocks so hot vector loop dominates layout/RA. */
+      for (unsigned mi = 0; mi < p->nmembers; ++mi) {
+        unsigned orig = p->members[mi];
+        unsigned dst = p->append_mode ? orig : air_cv_shift(p->head, orig, inserted);
+        if (dst < w->nb && nbc[dst] > tail_w) nbc[dst] = tail_w;
+      }
+      /* Assign derived weights to synthesized vector region [vbase, vbase + vec_blks). */
+      unsigned vbase = p->append_mode ? f->nb : p->head;
+      for (unsigned vi = 0; vi < vec_blks && vbase + vi < w->nb; ++vi) {
+        unsigned bk = vbase + vi;
+        const AirBlock *vb = &w->block[bk];
+        int is_vec_loop = (vb->exit == AIR_JNZ && vb->target == bk);
+        if (vi == 0) {
+          nbc[bk] = entry_w;
+        } else if (is_vec_loop) {
+          nbc[bk] = vec_w;
+          if (nbp && (vec_w + entry_w) > 0) {
+            uint64_t q16 = ((uint64_t)vec_w * 65535u) / ((uint64_t)vec_w + entry_w);
+            nbp[bk] = (uint16_t)(q16 > 65535u ? 65535u : q16);
+          }
+        } else {
+          nbc[bk] = entry_w;
+        }
+      }
+      if (p->append_mode && p->append_trampoline) {
+        if (p->head < w->nb) nbc[p->head] = entry_w;
+        if (vbase + vec_blks < w->nb) {
+          nbc[vbase + vec_blks] = tail_w;
+          if (nbp && p->head < f->nb) nbp[vbase + vec_blks] = f->branch_prob[p->head];
+        }
+        if (vbase + vec_blks + 1u < w->nb) nbc[vbase + vec_blks + 1u] = entry_w;
+      }
+      w->block_counts = nbc;
+      w->branch_prob = nbp;
+    } else {
+      free(nbc);
+      free(nbp);
+    }
+  }
+
   if (air_valid(w)) {
     if (air_cv_trace_on()) {
       const char *shape = p->is_countdown ? "countdown" :
@@ -5648,8 +5719,24 @@ static int air_vp_execute(const AirFunction *f, AirFunction *w, const AirVpPlan 
 fail:
   free(w->v);
   free(w->block);
+  if (w->block_counts && w->block_counts != f->block_counts) free((void *)w->block_counts);
+  if (w->branch_prob && w->branch_prob != f->branch_prob) free((void *)w->branch_prob);
   *w = (AirFunction){0};
   return 0;
+}
+
+static inline void air_vectorize_dispose(const AirFunction *orig, AirFunction *w) {
+  if (!w) return;
+  free(w->v);
+  free(w->block);
+  if (w->block_counts && (!orig || w->block_counts != orig->block_counts))
+    free((void *)w->block_counts);
+  if (w->branch_prob && (!orig || w->branch_prob != orig->branch_prob))
+    free((void *)w->branch_prob);
+  w->v = NULL;
+  w->block = NULL;
+  w->block_counts = NULL;
+  w->branch_prob = NULL;
 }
 
 /* ---------------------------------------------------------------------------
@@ -5792,7 +5879,7 @@ static inline int air_vectorize_counted_loop_policy(const AirFunction *f,
     AirFunction next;
     if (!air_cv_try_one(&cur, &next, target, features, policy, rem)) break;
     unsigned grew = next.nv > cur.nv ? next.nv - cur.nv : 0;
-    if (owned) { free(cur.v); free(cur.block); }
+    if (owned) air_vectorize_dispose(f, &cur);
     cur = next;
     owned = 1;
     nvec++;

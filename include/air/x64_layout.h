@@ -1393,6 +1393,10 @@ static int x64_remat_eligible(const AirFunction *f, const AirAllocation *a,
 #include "x64_var_holes.h"
 #include "x64_global_alloc.h"
 
+static inline int x64_verify_allocation(const AirFunction *f,
+                                        const AirAllocation *a,
+                                        const X64Layout *L);
+
 static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                               X64Layout *L, X64ArgScratch *scratch, int classic) {
   air_allocation_segments_dispose(a);
@@ -2337,6 +2341,209 @@ static int x64_allocate_mode(const AirFunction *f, AirAllocation *a,
                     f->nasms == 0 && !L->fma_lit_disp;
   free(regions);
   free(clobber_records);
+  {
+    static int alloc_verify_on = -1;
+    if (alloc_verify_on < 0)
+      alloc_verify_on = getenv("AIR_ALLOC_VERIFY") != NULL;
+    if (alloc_verify_on && !x64_verify_allocation(f, a, L))
+      return 0;
+  }
+  return 1;
+}
+
+/* Check whether a->seg_moves explicitly reloads value `v` after `call_pos`
+ * (covering merged pre-call/post-call segments that share the same volatile reg
+ * across a save/reload bridge). */
+static inline int x64_seg_bridged_after_call(const AirFunction *f,
+                                             const AirAllocation *a,
+                                             unsigned v, unsigned call_pos,
+                                             unsigned seg_end) {
+  if (!a->nmoves || !a->move_off || !a->seg_moves) return 0;
+  unsigned lim = seg_end < f->nv ? seg_end : f->nv;
+  for (unsigned pos = call_pos + 1u; pos < lim; pos++) {
+    for (unsigned j = a->move_off[pos]; j < a->move_off[pos + 1u]; j++) {
+      if (a->seg_moves[j].value == v && a->seg_moves[j].load) return 1;
+    }
+  }
+  return 0;
+}
+
+/* CompCert Allocation.v-style post-RA validator (opt-in via AIR_ALLOC_VERIFY=1
+ * or direct unit test calls; zero overhead in normal compiles). Verifies:
+ *  - Every live value has a valid register (outside rsp/rbp/scratch/pinned) or
+ *    in-bounds spill slot (or valid segment entries).
+ *  - No two simultaneously live values (excluding same-var stable-home VGETs)
+ *    overlap in the same physical register.
+ *  - No non-bridged value live strictly across an AIR_CALL resides in a
+ *    caller-saved register.
+ *  - No value live across DIV/MOD/UMULHI occupies RAX/RDX, nor RCX across var shift. */
+static inline int x64_verify_allocation(const AirFunction *f,
+                                        const AirAllocation *a,
+                                        const X64Layout *L) {
+  if (!f || !a || !L || !f->v || !f->block) return 0;
+  uint16_t forbidden_gpr = (uint16_t)((1u << 4) | (1u << 5) |
+      (1u << L->tmp0) | (1u << L->tmp1) | (1u << L->tmp2) | L->pinned_mask);
+  uint16_t forbidden_xmm = (uint16_t)((1u << x64_xmm_tmp0) | (1u << x64_xmm_tmp1));
+  uint16_t cs_gpr_mask = a->saved_gprs;
+  uint16_t cs_xmm_mask = a->saved_xmms;
+  /* Persistent var_reg/frame_reg homes may be legitimately aliased by multiple
+   * simultaneous AIR_VGETs or promoted AIR_LOADs of the same stable home. */
+  uint16_t home_gpr_mask = 0, home_xmm_mask = 0;
+  for (unsigned vi = 0; vi < f->nvars && a->var_reg; vi++) {
+    int vr = a->var_reg[vi];
+    if (vr >= 0 && vr < 16) {
+      if (air_is_xmm_type(f->vars[vi].type)) home_xmm_mask |= (uint16_t)(1u << (unsigned)vr);
+      else home_gpr_mask |= (uint16_t)(1u << (unsigned)vr);
+    }
+  }
+  for (unsigned s = 0; s < X64_FRAME_WORDS; s++) {
+    if (L->registered_frame_slots & (UINT64_C(1) << s))
+      home_gpr_mask |= (uint16_t)(1u << L->frame_regs[s]);
+  }
+
+  for (unsigned k = 0; k < f->nb; k++) {
+    const AirBlock *b = &f->block[k];
+    unsigned call_pos[64], div_pos[64], sh_pos[64];
+    unsigned ncalls = 0, ndivs = 0, nsh = 0;
+    for (unsigned i = b->start; i < b->end; i++) {
+      AirOp op = f->v[i].op;
+      if (op == AIR_CALL || op == AIR_BOUNDS_CHECK) {
+        if (ncalls < 64) call_pos[ncalls++] = i;
+      } else if (op == AIR_SDIV || op == AIR_UDIV || op == AIR_SMOD ||
+                 op == AIR_UMOD || op == AIR_UMULHI) {
+        if (ndivs < 64) div_pos[ndivs++] = i;
+      } else if ((op == AIR_SHL || op == AIR_SHR || op == AIR_SAR) &&
+                 f->v[i].b < f->nv && f->v[f->v[i].b].op != AIR_IMM) {
+        if (nsh < 64) sh_pos[nsh++] = i;
+      }
+    }
+
+    int gpr_own[16], xmm_own[16];
+    unsigned gpr_end[16], xmm_end[16];
+    for (int r = 0; r < 16; r++) {
+      gpr_own[r] = xmm_own[r] = -1;
+      gpr_end[r] = xmm_end[r] = 0;
+    }
+
+    for (unsigned i = b->start; i < b->end; i++) {
+      for (int r = 0; r < 16; r++) {
+        if (gpr_own[r] >= 0 && gpr_end[r] <= i) gpr_own[r] = -1;
+        if (xmm_own[r] >= 0 && xmm_end[r] <= i) xmm_own[r] = -1;
+      }
+      if (!a->last[i]) continue;
+      const AirValue *v = &f->v[i];
+      if (v->op == AIR_NOP || v->op == AIR_IMM ||
+          v->op == AIR_STORE || v->op == AIR_VSET || v->op == AIR_PIN_SET ||
+          v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE ||
+          v->op == AIR_MEMCPY_SMALL || v->op == AIR_MEMSET_SMALL ||
+          v->op == AIR_V128_STORE || v->op == AIR_V128_BIN_MEM ||
+          v->op == AIR_V128_LANE_MEM || v->op == AIR_V256_LANE_MEM ||
+          v->op == AIR_V128_FMA_ACCUM_MEM || v->op == AIR_X64_V128_MOVNTDQ)
+        continue;
+      int sp = a->spill[i];
+      if (sp < -1) continue; /* Folded/remat/fused sentinel. */
+
+      int is_xmm = air_is_xmm_type(v->type);
+      if (a->seg_off && a->seg_off[i] < a->seg_off[i + 1]) {
+        for (unsigned si = a->seg_off[i]; si < a->seg_off[i + 1]; si++) {
+          const AirSegment *sg = &a->segments[si];
+          if (sg->end <= sg->start) {
+            fprintf(stderr, "AIR_ALLOC_VERIFY fail: empty seg v=%u\n", i);
+            return 0;
+          }
+          if (sg->reg >= 0) {
+            if (sg->reg >= 16) return 0;
+            uint16_t bit = (uint16_t)(1u << (unsigned)sg->reg);
+            if ((is_xmm ? forbidden_xmm : forbidden_gpr) & bit) {
+              fprintf(stderr, "AIR_ALLOC_VERIFY fail: forbidden seg reg=%d v=%u\n", sg->reg, i);
+              return 0;
+            }
+            if (!L->graph_splits) {
+              for (unsigned ci = 0; ci < ncalls; ci++) {
+                if (sg->start < call_pos[ci] && sg->end > call_pos[ci] + 1u &&
+                    !((is_xmm ? cs_xmm_mask : cs_gpr_mask) & bit) &&
+                    !x64_seg_bridged_after_call(f, a, i, call_pos[ci], sg->end)) {
+                  fprintf(stderr, "AIR_ALLOC_VERIFY fail: seg reg=%d crosses call=%u v=%u\n", sg->reg, call_pos[ci], i);
+                  return 0;
+                }
+              }
+            }
+            if (!is_xmm) {
+              for (unsigned di = 0; di < ndivs; di++)
+                if (sg->start < div_pos[di] && sg->end > div_pos[di] + 1u &&
+                    (AIR_X64_WORD_DIV_FIXED_MASK & bit)) {
+                  fprintf(stderr, "AIR_ALLOC_VERIFY fail: seg reg=%d crosses div=%u v=%u\n", sg->reg, div_pos[di], i);
+                  return 0;
+                }
+              for (unsigned hi = 0; hi < nsh; hi++)
+                if (sg->start < sh_pos[hi] && sg->end > sh_pos[hi] + 1u &&
+                    sg->reg == 1) {
+                  fprintf(stderr, "AIR_ALLOC_VERIFY fail: seg rcx crosses shift=%u v=%u\n", sh_pos[hi], i);
+                  return 0;
+                }
+            }
+          } else if (sg->spill >= 0 && (unsigned)sg->spill >= a->slots) {
+            fprintf(stderr, "AIR_ALLOC_VERIFY fail: seg spill=%d >= slots=%u v=%u\n", sg->spill, a->slots, i);
+            return 0;
+          }
+        }
+        continue;
+      }
+
+      int r = a->reg[i];
+      unsigned end = a->last[i];
+      if (r >= 0) {
+        if (r >= 16) return 0;
+        uint16_t bit = (uint16_t)(1u << (unsigned)r);
+        if ((is_xmm ? forbidden_xmm : forbidden_gpr) & bit) {
+          fprintf(stderr, "AIR_ALLOC_VERIFY fail: forbidden reg=%d v=%u op=%d\n", r, i, (int)v->op);
+          return 0;
+        }
+        int is_home_alias = ((is_xmm ? home_xmm_mask : home_gpr_mask) & bit) != 0;
+        if (!is_home_alias) {
+          int *own = is_xmm ? xmm_own : gpr_own;
+          unsigned *oend = is_xmm ? xmm_end : gpr_end;
+          int same_arg = own[r] >= 0 && f->v[own[r]].op == AIR_ARG &&
+                         v->op == AIR_ARG && f->v[own[r]].imm == v->imm;
+          if (!same_arg && own[r] >= 0 && oend[r] > i + 1u) {
+            fprintf(stderr, "AIR_ALLOC_VERIFY fail: reg=%d overlap v1=%d(end=%u) v2=%u\n",
+                    r, own[r], oend[r], i);
+            return 0;
+          }
+          own[r] = (int)i;
+          oend[r] = (same_arg && oend[r] > end) ? oend[r] : end;
+        }
+        if (!L->graph_splits) {
+          for (unsigned ci = 0; ci < ncalls; ci++) {
+            if (i < call_pos[ci] && end > call_pos[ci] + 1u &&
+                !((is_xmm ? cs_xmm_mask : cs_gpr_mask) & bit)) {
+              fprintf(stderr, "AIR_ALLOC_VERIFY fail: reg=%d crosses call=%u v=%u end=%u\n",
+                      r, call_pos[ci], i, end);
+              return 0;
+            }
+          }
+        }
+        if (!is_xmm) {
+          for (unsigned di = 0; di < ndivs; di++)
+            if (i < div_pos[di] && end > div_pos[di] + 1u &&
+                (AIR_X64_WORD_DIV_FIXED_MASK & bit)) {
+              fprintf(stderr, "AIR_ALLOC_VERIFY fail: reg=%d crosses div=%u v=%u\n", r, div_pos[di], i);
+              return 0;
+            }
+          for (unsigned hi = 0; hi < nsh; hi++)
+            if (i < sh_pos[hi] && end > sh_pos[hi] + 1u && r == 1) {
+              fprintf(stderr, "AIR_ALLOC_VERIFY fail: rcx crosses shift=%u v=%u\n", sh_pos[hi], i);
+              return 0;
+            }
+        }
+      } else if (sp >= 0) {
+        if ((unsigned)sp >= a->slots) {
+          fprintf(stderr, "AIR_ALLOC_VERIFY fail: spill=%d >= slots=%u v=%u\n", sp, a->slots, i);
+          return 0;
+        }
+      }
+    }
+  }
   return 1;
 }
 

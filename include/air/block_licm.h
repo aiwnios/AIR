@@ -357,7 +357,9 @@ static __attribute__((noinline)) int air_licm_policy_mode(AirFunction *f, AirAll
         /* Calls never access compiler-owned virtual slots. They may change
          * memory, so a call inside this loop disables frame-load speculation. */
         if (inside && v->op == AIR_CALL) {
-          if (level >= 3 && f->calls[v->aux].frame_read_only) read_only_calls++;
+          if (level >= 3 && (f->calls[v->aux].frame_read_only ||
+                             f->calls[v->aux].mem_read_only))
+            read_only_calls++;
           else modified = UINT32_MAX;
         }
         if (ns) {

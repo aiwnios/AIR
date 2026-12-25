@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cir_air_pre.inc"
+#include "cir_callee_effects.inc"
 
 #if defined(__GNUC__)
 /* Supplied by the AIRcc SLP lane when that patch is linked. An undefined
@@ -121,6 +122,7 @@ typedef struct {
   unsigned retbuf,alloca_floor;bool memret,prefer_c_fallthrough;
   bool forward_local_stores,promote_entry_locals,scalar_mem2reg,scoped_mem2reg,indirect_mem2reg,indirect_ssa;
   unsigned promoted_locals,block_homes,block_reads,block_writes;
+  const CirCalleeEffects *callee_effects;
   bool block_provenance, dispatch_only_provenance, dispatch_homes;
   unsigned dispatch_promoted;
   unsigned inner_promoted,inline_epochs;
@@ -1164,6 +1166,11 @@ static unsigned lower(Fn *s,const CirInst *i) {
         if(s->f.x64_skip_rax_setup&&cir_variadic(i)&&cir_private_direct_call(i))
           s->f.calls[s->f.ncalls-1].x64_skip_rax_setup=1;
         if(awide(t))x=widen_abi(s,x,t);
+      }
+      if(s->f.ncalls&&cir_private_direct_call(i)&&i->sym&&s->callee_effects&&
+         cir_callee_is_readonly(s->callee_effects,i->sym)){
+        s->f.calls[s->f.ncalls-1].mem_read_only=1;
+        s->f.calls[s->f.ncalls-1].frame_read_only=1;
       }
       out=x;
     }
@@ -2916,6 +2923,9 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   }
   AirCirArena shared_cir;
   air_cir_init(&shared_cir,AIR_CIR_DIALECT_C23);
+  CirCalleeEffects callee_eff={0};
+  if(options&&options->scoped_mem2reg&&!options->async_unwind&&!wasm_target)
+    cir_callee_effects_build(m,&callee_eff);
   AirPgoProfile pgo_prof;
   air_pgo_profile_init(&pgo_prof);
   bool pgo_use_loaded=false;
@@ -2964,6 +2974,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     Fn s={.src=m->fns[j],.symbols=&names,.module=m,
       .target=fn_target,.fn_align=fn_target!=CIR_TARGET_X86_64?2:4,
       .placement=placement[j],.asm_proof=&proof,.shared_cir=&shared_cir,
+      .callee_effects=callee_eff.nro?&callee_eff:NULL,
       .wasm_object=wasm_object};
     if(fn_layout){
       s.cold_text=fnplan.cold[j]!=0;
@@ -3404,6 +3415,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
   }
   if(opt_report_fp&&opt_report_fp!=stderr)fclose(opt_report_fp);
   if(fn_layout)air_fn_layout_plan_dispose(&fnplan);
+  cir_callee_effects_dispose(&callee_eff);
   air_cir_free(&shared_cir);
   if(wasm_target){
     WasmSigCtx ctx={.names=&names,.fns=wasm_fns,.nfns=wasm_nfns};

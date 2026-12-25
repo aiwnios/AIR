@@ -738,6 +738,9 @@ static inline int air_aa_eliminate_redundant_loads(AirFunction *f, const AirAaFa
         } else {
           navail = 0;
         }
+      } else if (v->op == AIR_CALL) {
+        const AirCall *cr = aa_call_record(f, v);
+        if (!cr || !cr->mem_read_only) navail = 0;
       } else if (air_value_memory_barrier(f, v) || v->op == AIR_X64_PAUSE) {
         /* Calls, atomics, memory-touching asm, stack changes and opaque
          * effects may touch anything the facts do not model. Memory-transparent

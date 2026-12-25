@@ -693,12 +693,39 @@ static void test_memcpy_equation_transport(void) {
   air_aa_facts_dispose(&facts);
 }
 
+/* Proven mem_read_only callees preserve RLE availability across AIR_CALL,
+ * while ordinary calls still flush avail[]. */
+static void test_readonly_callee_rle(void) {
+  for (int ro = 0; ro < 2; ro++) {
+    AirValue v[] = {
+      {.op = AIR_ARG, .type = AIR_U64, .imm = 0},                   /* 0: ptr */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8},          /* 1: *ptr */
+      {.op = AIR_IMM, .type = AIR_U64, .imm = 0x1000},              /* 2: callee */
+      {.op = AIR_CALL, .type = AIR_U64, .a = 2, .aux = 0},          /* 3: call */
+      {.op = AIR_LOAD, .type = AIR_U64, .a = 0, .aux = 8},          /* 4: *ptr again */
+      {.op = AIR_ADD, .type = AIR_U64, .a = 1, .b = 4},             /* 5 */
+    };
+    AirCall call = {.nargs = 0, .mem_read_only = (uint8_t)ro, .frame_read_only = (uint8_t)ro};
+    AirBlock bb = {.start = 0, .end = 6, .exit = AIR_RET, .result = 5};
+    AirFunction f = {.v = v, .nv = 6, .vcap = 6, .block = &bb, .nb = 1, .bcap = 1,
+                     .calls = &call, .ncalls = 1, .callcap = 1, .argc = 1};
+    AirAaFacts facts = {0};
+    assert(air_aa_facts_build(&f, &facts));
+    unsigned fwd = 0;
+    assert(air_aa_eliminate_redundant_loads(&f, &facts, &fwd));
+    if (ro) assert(fwd == 1 && f.v[4].op == AIR_NOP);
+    else assert(fwd == 0 && f.v[4].op == AIR_LOAD);
+    air_aa_facts_dispose(&facts);
+  }
+}
+
 int main(void) {
   test_c_scalar_classes();
   test_v128_explicit_ranges();
   test_v128_schedule();
   test_wide_op_aa_and_dse();
   test_memcpy_equation_transport();
+  test_readonly_callee_rle();
   test_overlap();
   test_equal();
   test_contains();

@@ -146,8 +146,7 @@ static int compile_impl(AirTarget target, AirFunction *f, AirMachineCode *out,
         free(packed.v);
         free(packed.block);
       }
-      free(widened.v);
-      free(widened.block);
+      air_vectorize_dispose(f, &widened);
       if (ok) {
         f->x64_frame_base_disp = use_packed ? packed.x64_frame_base_disp : widened.x64_frame_base_disp;
         return 1;

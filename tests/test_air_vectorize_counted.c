@@ -1561,6 +1561,33 @@ int main(void) {
   }
 #endif
   test_vplan_lite(real);
+  /* Verify PGO block_counts & branch_prob preservation across VPlan cloning. */
+  {
+    build_map(&x, 4, AIR_ADD, 0, 0);
+    uint32_t orig_bc[16] = {0};
+    uint16_t orig_bp[16] = {0};
+    assert(x.f.nb <= 16);
+    for (unsigned k = 0; k < x.f.nb; k++) {
+      orig_bc[k] = (k == 0 || k + 1 == x.f.nb) ? 10u : 10000u;
+      orig_bp[k] = 50000u;
+    }
+    x.f.block_counts = orig_bc;
+    x.f.branch_prob = orig_bp;
+    AirFunction wp = {0};
+    assert(air_vectorize_counted_loop(&x.f, &wp, AIR_TARGET_X64_SYSV));
+    assert(wp.block_counts != NULL && wp.block_counts != orig_bc);
+    assert(wp.branch_prob != NULL && wp.branch_prob != orig_bp);
+    /* Entry & exit blocks keep exact original counts; synthesized vector loop
+     * gets non-zero derived weight > capped scalar tail. */
+    assert(wp.block_counts[0] == 10u);
+    assert(wp.block_counts[wp.nb - 1] == 10u);
+    unsigned hot_vec = 0;
+    for (unsigned k = 1; k + 1 < wp.nb; k++)
+      if (wp.block[k].exit == AIR_JNZ && wp.block[k].target == k && wp.block_counts[k] > 0)
+        hot_vec++;
+    assert(hot_vec >= 1);
+    air_vectorize_dispose(&x.f, &wp);
+  }
   air_cpu_features_override(real);
   puts("counted-loop vectorization passed");
   return 0;

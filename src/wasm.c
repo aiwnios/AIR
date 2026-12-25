@@ -2911,7 +2911,7 @@ int air_compile_wasm_jit_runtime(AirFunction *f,AirMachineCode *out,AirRelocs *r
   if (cand != src) {
     int ok = compile_wasm(1, 1, cand, out, relocs, error, poll, 0, NULL);
     if (has_pack) { free(packed.v); free(packed.block); }
-    if (has_wide) { free(widened.v); free(widened.block); }
+    if (has_wide) air_vectorize_dispose(src, &widened);
     if (ok) { if (has_prom) { free(promoted.v); free(pvars); } return 1; }
     if (error) *error = (AirCompileError){0};
   }
@@ -2972,7 +2972,7 @@ int air_compile_wasm_bundle_body_ex(AirFunction *f,AirMachineCode *out,
     int ok = compile_wasm(profile && profile->memory32 ? 0 : 1, 1, cand,
                           out, relocs, error, &opt, 1, NULL);
     if (has_pack) { free(packed.v); free(packed.block); }
-    if (has_wide) { free(widened.v); free(widened.block); }
+    if (has_wide) air_vectorize_dispose(src, &widened);
     if (ok) { if (has_prom) { free(promoted.v); free(pvars); } return 1; }
     if (error) *error = (AirCompileError){0};
   }

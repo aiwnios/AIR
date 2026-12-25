@@ -1008,14 +1008,28 @@ static int tier_vectorize_function(const AirTierEntry *te, AirFunction *f,
   f->bcap = widened.bcap;
   f->frame_size = widened.frame_size;
   f->target_features = widened.target_features;
-  f->block_counts = NULL;
-  f->branch_prob = NULL;
   f->cir_hazard_certs = NULL;
   f->ncir_hazard_certs = 0;
   stats->vectorized_loops += (unsigned)nvec;
-  if (have_real_pgo && *have_real_pgo) {
-    *have_real_pgo = 0;
+  if (have_real_pgo && *have_real_pgo && live_hints && widened.block_counts &&
+      widened.block_counts != f->block_counts) {
     air_pgo_hints_free(live_hints);
+    live_hints->block_counts = (uint32_t *)(uintptr_t)widened.block_counts;
+    live_hints->branch_prob = (uint16_t *)(uintptr_t)widened.branch_prob;
+    live_hints->nb = widened.nb;
+    f->block_counts = live_hints->block_counts;
+    f->branch_prob = live_hints->branch_prob;
+  } else {
+    if (widened.block_counts && widened.block_counts != f->block_counts)
+      free((void *)widened.block_counts);
+    if (widened.branch_prob && widened.branch_prob != f->branch_prob)
+      free((void *)widened.branch_prob);
+    f->block_counts = NULL;
+    f->branch_prob = NULL;
+    if (have_real_pgo && *have_real_pgo) {
+      *have_real_pgo = 0;
+      air_pgo_hints_free(live_hints);
+    }
   }
   return nvec;
 }
