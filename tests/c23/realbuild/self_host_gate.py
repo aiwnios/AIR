@@ -13,7 +13,8 @@ import sys
 
 import clean_project_gate as audit
 
-TARGETS = {"air", "airc23-fe", "aircc"}
+TARGETS = {"air", "airc23-fe", "aircc", "airc23_native_core",
+           "airc23_fe_embedded"}
 
 
 def clean_env():
@@ -117,17 +118,27 @@ def bootstrap_plan(stage0, source):
         links[target] = [
             x for x in argv[1:] if not x.startswith("-Wl,--dependency-file=")
         ]
-    seen = [p for group in groups.values() for p in group]
-    if (
-        len(groups["air"]) < 4
-        or len(groups["airc23-fe"]) < 5
-        or set(seen) != set(units)
-        or len(seen) != len(units)
-    ):
+    # CMake now builds the common frontend as an object library. Its exact
+    # objects must be used by both the standalone and embedded frontend; the
+    # two main.c compilations are distinct (the embedded entry is renamed).
+    # Audit each closure, not just the union: a missing shared object or a
+    # duplicate/misowned object in either link is still a hard failure.
+    by_owner = {t: {p for p, u in units.items() if u["target"] == t}
+                for t in TARGETS}
+    core = by_owner["airc23_native_core"]
+    embedded = by_owner["airc23_fe_embedded"]
+    expected = {"air": by_owner["air"],
+                "airc23-fe": by_owner["airc23-fe"] | core}
+    if "aircc" in links:
+        expected["aircc"] = by_owner["aircc"] | embedded | (core if embedded else set())
+    seen = set().union(*(set(g) for g in groups.values()))
+    if (len(groups["air"]) < 4 or len(groups["airc23-fe"]) < 5
+            or seen != set(units) or set(groups) != set(expected)
+            or (embedded and ("aircc" not in links or not core))):
         raise RuntimeError("CMake link closure differs from the translation unit plan")
     for target, group in groups.items():
-        if any(units[x]["target"] != target for x in group):
-            raise RuntimeError(f"mixed object owners in target closure {target}")
+        if len(group) != len(set(group)) or set(group) != expected[target]:
+            raise RuntimeError(f"mixed, duplicated or missing object owners in target closure {target}")
     return units, groups, links
 
 
@@ -191,7 +202,9 @@ def stage_build(stage, previous, source, plan, args, env):
     new_stage(stage)
     units, groups, links = plan
     archive = groups["air"]
-    objects = [o for group in groups.values() for o in group]
+    # Build each production object exactly once; shared frontend objects
+    # remain separately witnessed in both link commands.
+    objects = list(dict.fromkeys(o for group in groups.values() for o in group))
     native_driver = "aircc" in links
     driver = launcher(source, previous, stage / "bootstrap-driver", native_driver)
     cc = audit.mk_wrapper(stage, driver, "target", [], True, assembly_witness=native_driver)
@@ -201,7 +214,9 @@ def stage_build(stage, previous, source, plan, args, env):
         relative_file = Path(spec["file"]).relative_to(source)
         dst = stage / obj
         dst.parent.mkdir(parents=True, exist_ok=True)
-        log = stage / "logs" / (str(relative_file).replace("/", "_") + ".log")
+        # The standalone and embedded entry can compile the same source
+        # with different definitions; keep their logs separate by object.
+        log = stage / "logs" / (str(obj).replace("/", "_") + ".log")
         command = [cc, *args.cflag, *spec["flags"], "-c", spec["file"], "-o", dst]
         rc = cmdlog(log, command, cwd=stage, env=env, timeout=args.timeout)
         return str(relative_file), str(obj), rc, str(log.relative_to(stage))

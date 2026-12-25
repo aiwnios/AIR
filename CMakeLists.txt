@@ -994,6 +994,8 @@ if(AIR_BUILD_TESTS)
     add_test(NAME air_c23_provenance_harness COMMAND "${CMAKE_COMMAND}" -E env
       "AIR_TEST_PROVENANCE_CC=$<TARGET_FILE:aircc>" "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/realbuild/clean_project_gate_test.py")
+    add_test(NAME air_c23_self_host_plan COMMAND "${Python3_EXECUTABLE}" -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/realbuild/self_host_gate_test.py")
     add_test(NAME air_c23_gcc_harness COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/c23/gcc_suite_test.py")
     add_test(NAME air_c23_gcc_dejagnu_selector COMMAND "${Python3_EXECUTABLE}"
