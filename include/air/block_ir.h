@@ -2043,6 +2043,8 @@ static void air_prune_unread_slot_writes(AirFunction *f, AirAllocation *a) {
     if (v->op==AIR_VGET) reads |= UINT64_C(1) << v->imm;
   }
   if (f->nvars && reads == (UINT64_MAX >> (64-f->nvars))) return;
+  for (unsigned v = 0; v < f->nvars; v++)
+    if (!(reads & (UINT64_C(1) << v))) f->vars[v].uses = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
     int changed = 0;
@@ -2890,7 +2892,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
     for (unsigned k = 0; k < f->nb; k++) exit_var[k] = UINT32_MAX;
     air_thread_jumps(f, alloc, exit_var, exit_imm, source);
   }
-  if (f->nvars && f->nvars <= 64 && f->nb <= 32 && f->nv <= 256 &&
+  if (f->nvars && f->nvars <= 64 && f->nb <= 256 && f->nv <= 4096 &&
       !f->nasms && !f->npins && !f->bc_fail_fn && !f->is_vararg)
     air_prune_unread_slot_writes(f, alloc);
   if (f->nb > 1)

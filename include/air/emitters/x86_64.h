@@ -652,6 +652,22 @@ static inline void x64_scalar_store(X64Stream *s, unsigned base, int32_t disp, u
   x64_put(s, 0x110f, 2);
   x64_mem_disp(s, src, base, disp);
 }
+static inline void x64_scalar_load_scaled_disp(X64Stream *s, unsigned dst, unsigned base,
+                                               unsigned idx, unsigned scale, int32_t disp, int single) {
+  if (dst >= 16 || base >= 16 || idx >= 16 || idx == 4 || scale > 3) { s->failed = 1; return; }
+  x64_put(s, single ? 0xf3 : 0xf2, 1);
+  x64_put_rex_opt(s, 0, dst, idx, base);
+  x64_put(s, 0x100f, 2);
+  x64_mem_scaled_disp(s, dst, base, idx, scale, disp);
+}
+static inline void x64_scalar_store_scaled_disp(X64Stream *s, unsigned base, unsigned idx,
+                                                unsigned scale, int32_t disp, unsigned src, int single) {
+  if (src >= 16 || base >= 16 || idx >= 16 || idx == 4 || scale > 3) { s->failed = 1; return; }
+  x64_put(s, single ? 0xf3 : 0xf2, 1);
+  x64_put_rex_opt(s, 0, src, idx, base);
+  x64_put(s, 0x110f, 2);
+  x64_mem_scaled_disp(s, src, base, idx, scale, disp);
+}
 static inline void x64_scalar_op(X64Stream *s, unsigned op, unsigned dst, unsigned src, int single) {
   if (dst >= 16 || src >= 16) { s->failed = 1; return; }
   x64_put(s, single ? 0xf3 : 0xf2, 1);

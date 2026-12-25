@@ -124,19 +124,32 @@ static int air_tco_function_eligible(const AirFunction *f) {
   return 1;
 }
 
-/* True if block `tgt` has no side effects and immediately returns constant 0. */
+/* True if block `tgt` has no side effects and immediately returns constant 0
+ * (following empty forwarding blocks from structured `if (...) call(); }`). */
 static int air_tco_is_trivial_void_ret(const AirFunction *f, unsigned tgt) {
-  if (tgt >= f->nb) return 0;
-  const AirBlock *b = &f->block[tgt];
-  if (b->exit != AIR_RET) return 0;
-  for (unsigned i = b->start; i < b->end; i++) {
-    AirOp op = f->v[i].op;
-    if (op != AIR_NOP && op != AIR_IMM && op != AIR_COPY)
-      return 0;
+  for (unsigned hops = 0; hops < 8 && tgt < f->nb; hops++) {
+    const AirBlock *b = &f->block[tgt];
+    int empty = 1;
+    for (unsigned i = b->start; i < b->end; i++) {
+      if (f->v[i].op != AIR_NOP) { empty = 0; break; }
+    }
+    if (empty && (b->exit == AIR_NEXT || b->exit == AIR_JMP)) {
+      unsigned next = (b->exit == AIR_NEXT) ? (tgt + 1) : b->target;
+      if (next == tgt) return 0;
+      tgt = next;
+      continue;
+    }
+    if (b->exit != AIR_RET) return 0;
+    for (unsigned i = b->start; i < b->end; i++) {
+      AirOp op = f->v[i].op;
+      if (op != AIR_NOP && op != AIR_IMM && op != AIR_COPY)
+        return 0;
+    }
+    unsigned r = b->result;
+    while (f->v[r].op == AIR_COPY) r = f->v[r].a;
+    return f->v[r].op == AIR_IMM && f->v[r].imm == 0;
   }
-  unsigned r = b->result;
-  while (f->v[r].op == AIR_COPY) r = f->v[r].a;
-  return f->v[r].op == AIR_IMM && f->v[r].imm == 0;
+  return 0;
 }
 
 /* True if block `k` ends in a tail call at `*out_call_id` with no intervening

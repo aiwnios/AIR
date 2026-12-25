@@ -835,7 +835,7 @@ static int x64_plan_struct_address(const AirFunction *f, AirAllocation *a, unsig
   int32_t disp;
   int disp_inner = 0;
   X64ScaledAddress d;
-  if ((m->aux & 32) || !x64_struct_address(f, NULL, outer, &d, &inner, &disp, &disp_inner))
+  if (!x64_struct_address(f, NULL, outer, &d, &inner, &disp, &disp_inner))
     return 0;
   unsigned shift_user = disp_inner ? outer : inner;
   if (disp_inner && d.shift != UINT32_MAX &&
@@ -1093,11 +1093,11 @@ static void x64_plan_scaled_addresses(const AirFunction *f, AirAllocation *a) {
     const AirValue *addr = &f->v[m->a];
     if ((addr->op != AIR_ADD && addr->op != AIR_SUB) ||
         air_int_width(addr->type) != 64 || addr->a == addr->b) continue;
-    if (!(m->aux & 32) && x64_plan_struct_address(f,a,i)) continue;
+    if (x64_plan_struct_address(f,a,i)) continue;
     X64ScaledAddress d = {.shift = UINT32_MAX};
     int32_t ignored;
     int disp = x64_displaced_address(f, m->a, &d.base, &ignored);
-    if (!disp && ((m->aux & 32) || !x64_scaled_address(f, m->a, &d))) continue;
+    if (!disp && !x64_scaled_address(f, m->a, &d)) continue;
     if (d.shift != UINT32_MAX && (i - d.shift > 48 ||
         a->last[d.shift] != m->a + 1 || (m->op == AIR_STORE && m->b == d.shift))) {
       /* The shift is shared; it can remain as an unscaled input. */
@@ -4948,8 +4948,14 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned base = literal && base_end == s->len && base_literal == bits ?
               L->tmp1 : x64_read_gpr(s, f, a, L, d.base, L->tmp1);
           unsigned idx = x64_read_gpr(s, f, a, L, d.index, L->tmp2);
-          x64_load_scaled_disp(s, dst, base, idx, d.scale, width, is_signed, disp);
-          x64_store_result_gpr(s, a, L, i, dst);
+          if (is_f64) {
+            unsigned xdst = a->reg[i] >= 0 ? (unsigned)a->reg[i] : x64_xmm_tmp0;
+            x64_scalar_load_scaled_disp(s, xdst, base, idx, d.scale, disp, v->type == AIR_F32);
+            x64_store_result_xmm(s, a, L, i, xdst);
+          } else {
+            x64_load_scaled_disp(s, dst, base, idx, d.scale, width, is_signed, disp);
+            x64_store_result_gpr(s, a, L, i, dst);
+          }
           base_end = literal ? s->len : UINT_MAX;
           base_literal = bits;
           break;
@@ -5024,7 +5030,12 @@ static int x64_generate_mode(AirFunction *f, const AirAllocation *a,
           unsigned base = literal && base_end == s->len && base_literal == bits ?
               L->tmp1 : x64_read_gpr(s, f, a, L, d.base, L->tmp1);
           unsigned idx = x64_read_gpr(s, f, a, L, d.index, L->tmp2);
-          x64_store_integer_value(s, f, a, L, &store_literal, v->b, base, (int)idx, d.scale, disp, width);
+          if (is_f64) {
+            unsigned xval = x64_read_xmm(s, f, a, L, v->b, x64_xmm_tmp0);
+            x64_scalar_store_scaled_disp(s, base, idx, d.scale, disp, xval, f->v[v->b].type == AIR_F32);
+          } else {
+            x64_store_integer_value(s, f, a, L, &store_literal, v->b, base, (int)idx, d.scale, disp, width);
+          }
           base_end = literal ? s->len : UINT_MAX;
           base_literal = bits;
           break;
